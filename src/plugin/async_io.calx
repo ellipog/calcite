@@ -32,11 +32,13 @@ import plugin.abi_v1.{
     STATUS_STALE_HANDLE,
 }
 import plugin.bundle.{device_name}
-import plugin.local_sql.{Database, MAX_PARAMS, MAX_STATEMENT}
+import plugin.local_sql.{Database, MAX_PARAMS, MAX_STATEMENT, asks_wal, use_wal}
 import plugin.manifest.{id_problem}
 import plugin.packs.{MAX_PACK, Pack, PackTable, make_pack, named, plain_file_name, published, read_published, valid_pack_name}
 import server.link.{Link, PlayerFileTape}
 import protocol.wire.{DecodeError, Reader, Writer}
+import std.bytes.{hex}
+import std.crypto.{random_bytes}
 import std.fs.{File, FsError, Kind, append, create_new, kind, list, make_dir_all, read_part, remove_file, rename}
 import std.http.{Header, Request, request}
 import std.http.websocket.{Message as WsMessage, WebSocket, open as ws_open}
@@ -58,6 +60,8 @@ const MAX_PACK_WAITING: u64 = 134217728
 
 /// How long an HTTP request may take, in milliseconds.
 pub const HTTP_TIMEOUT_MS: u32 = 30000
+/// The most redirects a request follows.
+pub const MAX_REDIRECTS: u32 = 10
 
 // --- the tape --------------------------------------------------------------------------------------
 
@@ -66,6 +70,7 @@ pub interface IoTape {
     /// True only for a server that neither records nor replays its inputs.
     fn allows_live_services(self) -> bool { return false }
     fn player_file_tape(mut self) -> PlayerFileTape { return PlayerFileTape {} }
+    fn data_folder_tape(mut self) -> PlayerFileTape { return PlayerFileTape {} }
     fn records_load_clocks(self) -> bool { return false }
     fn take_load_clocks(mut self) -> List<u8>? { return none }
     /// Recording, keeps `live`, the cut's completions, and gives them back; replaying, gives the
@@ -80,6 +85,7 @@ pub interface IoTape {
 impl IoTape for Link {
     fn allows_live_services(self) -> bool { return not self.checks_sent() }
     fn player_file_tape(mut self) -> PlayerFileTape { return self.take_player_file_tape() }
+    fn data_folder_tape(mut self) -> PlayerFileTape { return self.take_data_folder_tape() }
     fn records_load_clocks(self) -> bool { return self.recording() }
     fn take_load_clocks(mut self) -> List<u8>? { return self.take_load_clock_log() }
     fn tape_pass(mut self, live: own List<u8>) -> List<u8> {
@@ -223,8 +229,10 @@ fn value_tag(v: Value) -> Tag {
 
 // --- the sandbox ---------------------------------------------------------------------------------
 
-// Admission must give the same answer on replay, without consulting the filesystem.
-fn valid_relative(rel: String) -> bool {
+/// Whether `rel` can name something under a folder: at most 512 bytes of names with `/` between
+/// them, none that climbs out or that some system reads as another. It must give the same answer on
+/// a replay, so it never looks at the disk.
+pub fn valid_relative(rel: String) -> bool {
     if rel.is_empty() or rel.len() > 512 or rel.starts_with("/") or rel.contains("\\") or rel.contains(":") or rel.contains("\u{0}") {
         return false
     }
@@ -280,9 +288,14 @@ pub struct HttpAsk {
     pub url: String
     pub headers: List<Header>
     pub body: List<u8>
+    /// The most redirects it follows. With 0 the answer is the redirect itself (CAL-2839).
+    pub redirects: u32 = MAX_REDIRECTS
+    /// How long the whole request may take, in milliseconds.
+    pub timeout_ms: u32 = HTTP_TIMEOUT_MS
 }
 
-/// The request `nbt` holds, `method`, `url`, `headers` and `body`, or why it can't be sent: a URL
+/// The request `nbt` holds, `method`, `url`, `headers` and `body`, and `redirects` and
+/// `timeout_ms` where it wants fewer or less than the host's own, or why it can't be sent: a URL
 /// that isn't `http://` or `https://`, a method or header HTTP doesn't allow, a header the host
 /// sets itself, or a body on a `GET` or `HEAD`.
 pub fn read_request(nbt: List<u8>) -> HttpAsk ! String {
@@ -318,6 +331,12 @@ pub fn read_request(nbt: List<u8>) -> HttpAsk ! String {
     }
     if let Tag.ByteArray(b) = tag_at(m, "body") ?? Tag.End {
         ask.body = unsigned(b)
+    }
+    if let Tag.Int(n) = tag_at(m, "redirects") ?? Tag.End {
+        ask.redirects = u32.wrap(n.max(0)).min(MAX_REDIRECTS)
+    }
+    if let Tag.Int(n) = tag_at(m, "timeout_ms") ?? Tag.End {
+        if n > 0 { ask.timeout_ms = u32.wrap(n).min(HTTP_TIMEOUT_MS) }
     }
     if (ask.method == "GET" or ask.method == "HEAD") and not ask.body.is_empty() {
         fail "a {ask.method} has no body"
@@ -571,6 +590,7 @@ impl Task for Worker {
         thread_name("Plugin worker")
         var me = self
         var dbs = Map<String, Database>()
+        var cleared = Set<String>()
         while let job = me.jobs.wait() {
             match job {
                 Job.PauseForTest(resume) => {
@@ -598,12 +618,16 @@ impl Task for Worker {
                 },
                 Job.File(h, op, root, rel, data, cancel) => {
                     var signal = cancel
-                    me.back.send((h, if signal.next() == none { file_job(op, root, rel, data) } else { List<u8>() }))
+                    me.back.send((h, if signal.next() == none { file_job(op, root, rel, data, mut cleared) } else { List<u8>() }))
                 },
                 Job.Sql(h, db, sql, params, cancel) => {
                     var signal = cancel
                     if signal.next() != none {
                         me.back.send((h, []))
+                        continue
+                    }
+                    if params.is_empty() and asks_wal(sql) {
+                        me.back.send((h, wal_job(dbs, db)))
                         continue
                     }
                     if not dbs.contains(db) {
@@ -782,7 +806,7 @@ impl DriverState {
                     return
                 }
                 self.requests += 1
-                self.live.insert(h, Live.Http(request(ask.method, ask.url, ask.headers, ask.body, HTTP_TIMEOUT_MS, MAX_BYTES, trust: self.trust.copy()), false))
+                self.live.insert(h, Live.Http(request(ask.method, ask.url, ask.headers, ask.body, ask.timeout_ms, MAX_BYTES, redirects: ask.redirects, trust: self.trust.copy()), false))
             },
             Command.Work(h, job) => {
                 self.wanted.insert(h)
@@ -1171,10 +1195,36 @@ pub fn http_result(status: u32, headers: List<Header>, body: List<u8>) -> List<u
     return nbt_bytes(Tag.Compound(m))
 }
 
-fn file_job(op: u32, root: String, rel: String, data: List<u8>) -> List<u8> {
+// What a write goes to before it's moved over its file, with 32 hex digits after it. A plugin can't
+// use such a name, so a file that has one is from a write the server was killed in.
+const TEMP: str = ".calcite-write-"
+
+fn is_temp(name: String) -> bool {
+    if name.len() != TEMP.len() + 32 or not name.starts_with(TEMP) { return false }
+    for b in name[TEMP.len()..].to_bytes() {
+        if b < 48 or (b > 57 and b < 97) or b > 102 { return false }
+    }
+    return true
+}
+
+// Removes what writes the server was killed in left in `folder`. A link or a folder isn't theirs.
+fn clear_temps(folder: String) {
+    let ok(names) = list(folder.copy()) else return
+    for name in names {
+        if not is_temp(name) { continue }
+        let at = path.join(folder.copy(), name.copy())
+        if let ok(some(Kind.File)) = kind(at.copy()) {
+            if let err(_) = remove_file(at) {}
+        }
+    }
+}
+
+// `cleared` has the folders `clear_temps` went through since the start.
+fn file_job(op: u32, root: String, rel: String, data: List<u8>, cleared: mut Set<String>) -> List<u8> {
     // Check both the plugin directory and files/ for links, on the worker.
     let files = sandboxed(root, String("files")) else return failure(String("path outside plugin folder"))
     let file = sandboxed(files, rel) else return failure(String("path outside plugin folder"))
+    if rel.split("/").any(|part| is_temp(part)) { return failure(String("a name the server keeps for itself")) }
     if op == FILE_OP_READ or op == FILE_OP_APPEND {
         match kind(file) {
             ok(some(Kind.File)) => {},
@@ -1193,6 +1243,7 @@ fn file_job(op: u32, root: String, rel: String, data: List<u8>) -> List<u8> {
         return match list(file) {
             ok(names) => {
                 var sorted = names.copy()
+                sorted.retain(|name| not is_temp(name))
                 sorted.sort()
                 success(some(sorted.join("\n").to_bytes()))
             },
@@ -1205,7 +1256,8 @@ fn file_job(op: u32, root: String, rel: String, data: List<u8>) -> List<u8> {
             err(e) => failure("{e}"),
         }
     }
-    if let err(e) = make_dir_all(path.parent_dir(file.copy()) ?? String(".")) {
+    let folder = path.parent_dir(file.copy()) ?? String(".")
+    if let err(e) = make_dir_all(folder.copy()) {
         return failure("{e}")
     }
     if op == FILE_OP_APPEND {
@@ -1214,8 +1266,15 @@ fn file_job(op: u32, root: String, rel: String, data: List<u8>) -> List<u8> {
             err(e) => failure("{e}"),
         }
     }
-    // Replaced whole: written beside it, then moved over it.
-    let temp = "{file}.calcite-tmp"
+    if not cleared.contains(folder) {
+        clear_temps(folder.copy())
+        // A plugin can have any number of folders, so they're not all kept.
+        if cleared.len() == 4096 { cleared.clear() }
+        cleared.insert(folder.copy())
+    }
+    // Replaced whole: written beside it, then moved over it. A fixed name would be taken for good
+    // once the server is killed before the move, and would be too long for a long file name.
+    let temp = path.join(folder, "{TEMP}{hex(random_bytes(16))}")
     let handle = match create_new(temp.copy(), 0o600) {
         ok(f) => f,
         err(e) => return failure("{e}"),
@@ -1249,11 +1308,25 @@ fn finish_write(handle: own File, temp: String, file: String, data: List<u8>) ! 
     try rename(temp, file)
 }
 
-fn sql_job(db: Database, sql: String, params: List<Value>, cancel: own Receiver<bool>) -> List<u8> {
-    let rows = match db.query(sql, params, cancel, MAX_BYTES) {
-        ok(r) => r,
-        err(e) => return failure(e),
+// Gives a plugin's database a write-ahead log. The plugin's connection finds it at its next statement.
+fn wal_job(dbs: Map<String, Database>, file: String) -> List<u8> {
+    if dbs.contains(file) and dbs[file].in_transaction() {
+        return failure("the journal mode can't be changed in a transaction")
     }
+    return match use_wal(file) {
+        ok => rows_result([[Value.Text(String("wal"))]], if dbs.contains(file) { dbs[file].last_insert_id() } else { 0 }),
+        err(e) => failure(e),
+    }
+}
+
+fn sql_job(db: Database, sql: String, params: List<Value>, cancel: own Receiver<bool>) -> List<u8> {
+    return match db.query(sql, params, cancel, MAX_BYTES) {
+        ok(rows) => rows_result(rows, db.last_insert_id()),
+        err(e) => failure(e),
+    }
+}
+
+fn rows_result(rows: List<List<Value>>, last_insert_id: i64) -> List<u8> {
     var table = List<Tag>()
     for row in rows {
         var values = List<Tag>()
@@ -1265,7 +1338,7 @@ fn sql_job(db: Database, sql: String, params: List<Value>, cancel: own Receiver<
     var m = LinkedMap<String, Tag>()
     m.insert(String("ok"), Tag.Byte(1))
     m.insert(String("rows"), Tag.List(table))
-    m.insert(String("last_insert_id"), Tag.Long(db.last_insert_id()))
+    m.insert(String("last_insert_id"), Tag.Long(last_insert_id))
     return nbt_bytes(Tag.Compound(m))
 }
 
@@ -1327,6 +1400,33 @@ enum Submission {
     Withdraw(String, String)
 }
 
+// What calls asked of an operation that the driver doesn't know yet: whether they start it, as
+// what, and whether they cancel it.
+struct Staged {
+    plugin: String
+    starts: bool = false
+    socket: bool = false
+    listening: bool = false
+    cancelled: bool = false
+}
+
+impl Staged {
+    // What a call finds of the operation, for one of `plugin`'s.
+    fn see(self, plugin: String) -> OpSeen {
+        if self.cancelled { return OpSeen { status: STATUS_STALE_HANDLE } }
+        if self.plugin != plugin { return OpSeen { status: STATUS_NOT_FOUND } }
+        return OpSeen { status: STATUS_PENDING, open: self.socket, listening: self.listening }
+    }
+}
+
+/// What a call finds of an operation: `ok`, `pending` for one that hasn't started, or why it can't
+/// use it, and whether that's an open socket and a UDP listener.
+pub struct OpSeen {
+    pub status: i32
+    open: bool = false
+    listening: bool = false
+}
+
 /// Requests staged by a guarded call or waiting for a region's barrier.
 pub struct IoQueue {
     player: u64 = 0
@@ -1339,6 +1439,8 @@ pub struct IoQueue {
     count: u32
     asks: List<Ask>
     queued: Map<String, usize>
+    // What it starts and cancels, until `AsyncIo.expect` takes it.
+    staged: Map<u64, Staged> = Map<u64, Staged>()
 }
 
 impl IoQueue {
@@ -1357,42 +1459,11 @@ impl IoQueue {
         return q
     }
 
-    // Global operations are visible to their caller before the driver sees them.
-    pub fn staged_status(self, handle: u64, otherwise: i32, sending: String? = none) -> i32 {
-        if not self.global and sending == none { return otherwise }
-        var status = otherwise
-        for ask in self.asks {
-            let other = if sending != none { STATUS_BAD_HANDLE } else { STATUS_PENDING }
-            let (h, code) = match ask {
-                Ask.Cancel(_, h) => (h, STATUS_STALE_HANDLE),
-                Ask.Socket(h, owner, _, _, _) => (h, if sending != none and sending! != owner { STATUS_NOT_FOUND } else { STATUS_PENDING }),
-                Ask.Http(h, _, _, _) => (h, other),
-                Ask.File(h, _, _, _, _, _) => (h, other),
-                Ask.Sql(h, _, _, _, _) => (h, other),
-                Ask.Pack(h, _, _, _, _, _, _) => (h, other),
-                Ask.BigPack(h, _, _, _, _) => (h, other),
-                Ask.Send(_, _, _) => continue,
-                Ask.Withdraw(_, _) => continue,
-            }
-            if h == handle { status = code }
-        }
-        return status
-    }
-
-    pub fn staged_listening(self, handle: u64, owner: String) -> bool {
-        var listening = false
-        for ask in self.asks {
-            match ask {
-                Ask.Socket(h, plugin, _, kind_of, _) => {
-                    if h == handle { listening = plugin == owner and kind_of == LISTEN_UDP }
-                },
-                Ask.Cancel(_, h) => {
-                    if h == handle { listening = false }
-                },
-                _ => {},
-            }
-        }
-        return listening
+    /// What a call finds of `plugin`'s operation `handle` after what this queue asks for, `seen`
+    /// before it.
+    pub fn see(self, plugin: String, handle: u64, seen: OpSeen) -> OpSeen {
+        let op = self.staged.find(handle) else return seen
+        return op.see(plugin)
     }
 
     // Reserve handles immediately, even for a call that later faults. Nested calls
@@ -1476,9 +1547,14 @@ impl IoQueue {
         })
     }
 
-    fn note(mut self, plugin: String) {
+    fn note(mut self, plugin: String, handle: u64, socket: bool = false, listening: bool = false) {
         let n = (self.queued.get(plugin) ?? 0) + 1
         self.queued.insert(plugin.copy(), n)
+        self.staged.insert(handle, Staged { plugin: plugin.copy(), starts: true, socket: socket, listening: listening })
+    }
+
+    fn note_cancel(mut self, plugin: String, handle: u64) {
+        if let op = mut self.staged.find(handle) { op.cancelled = true } else { self.staged.insert(handle, Staged { plugin: plugin.copy(), cancelled: true }) }
     }
 }
 
@@ -1497,6 +1573,12 @@ pub struct AsyncIo {
     held: List<(u64, Submission)> = []
     // One budget per plugin, shared by guarded calls, regions and the held list.
     deferred: Map<String, (usize, usize)> = Map<String, (usize, usize)>()
+    // What the regions' queues start and cancel, by handle, until the barrier.
+    staged: Map<u64, Staged> = Map<u64, Staged>()
+    // The sends and cancels that wait for the barrier, in the order they were asked for.
+    later: List<Ask> = []
+    /// The sockets that had closed by the time a queue's sends got to them: whose, and how many sends.
+    pub lost: SortedMap<u64, (String, usize)> = SortedMap<u64, (String, usize)>()
     /// The resource packs the plugins have up.
     pub packs: PackTable = PackTable {}
     // Tests only: the roots the driver's HTTPS requests trust in place of the system's.
@@ -1728,7 +1810,7 @@ impl AsyncIo {
         }
         if let q = mut queue {
             let h = self.reserve_handle(mut q) else return (STATUS_DENIED, 0)
-            q.note(plugin)
+            q.note(plugin, h)
             q.asks.push(Ask.Http(h, plugin.copy(), callback, ask))
             return (STATUS_OK, h)
         }
@@ -1754,7 +1836,7 @@ impl AsyncIo {
         }
         if let q = mut queue {
             let h = self.reserve_handle(mut q) else return (STATUS_DENIED, 0)
-            q.note(plugin)
+            q.note(plugin, h)
             q.asks.push(Ask.File(h, plugin.copy(), callback, op, rel.copy(), data.copy()))
             return (STATUS_OK, h)
         }
@@ -1799,7 +1881,7 @@ impl AsyncIo {
         }
         if let q = mut queue {
             let h = self.reserve_handle(mut q) else return (STATUS_DENIED, 0)
-            q.note(plugin)
+            q.note(plugin, h)
             q.asks.push(Ask.Sql(h, plugin.copy(), callback, statement.copy(), values))
             return (STATUS_OK, h)
         }
@@ -1828,7 +1910,7 @@ impl AsyncIo {
         let shown = plain_file_name(file_name, name)
         if let q = mut queue {
             let h = self.reserve_handle(mut q) else return (STATUS_DENIED, 0)
-            q.note(plugin)
+            q.note(plugin, h)
             let waiting = self.pack_bytes_of(plugin) + q.pack_bytes_of(plugin) + u64(data.len())
             q.asks.push(if waiting > MAX_PACK_WAITING { Ask.BigPack(h, plugin.copy(), callback, name.copy(), shown) } else { Ask.Pack(h, plugin.copy(), callback, name.copy(), shown, source, data.copy()) })
             return (STATUS_OK, h)
@@ -1911,7 +1993,7 @@ impl AsyncIo {
         }
         if let q = mut queue {
             let h = self.reserve_handle(mut q) else return (STATUS_DENIED, 0)
-            q.note(plugin)
+            q.note(plugin, h, socket: true, listening: kind_of == LISTEN_UDP)
             q.asks.push(Ask.Socket(h, plugin.copy(), callback, kind_of, address.copy()))
             return (STATUS_OK, h)
         }
@@ -1928,6 +2010,38 @@ impl AsyncIo {
         }
         let op = self.ops.find(handle) else return STATUS_STALE_HANDLE
         return if op.plugin == plugin { STATUS_OK } else { STATUS_NOT_FOUND }
+    }
+
+    /// Takes note of what `queue`, a region's or on its way to one, starts and cancels, so that every
+    /// call finds it from now on, and takes its sends and cancels. Regions are numbered anew within a
+    /// tick, so neither what a call finds nor their order can go by the region.
+    pub fn expect(mut self, queue: mut IoQueue) {
+        for (h, asked) in queue.staged {
+            if let op = mut self.staged.find(h) {
+                op.cancelled = op.cancelled or asked.cancelled
+            } else { self.staged.insert(h, asked.copy()) }
+        }
+        queue.staged.clear()
+        queue.asks.reverse()
+        var starts = List<Ask>()
+        while let a = queue.asks.pop() {
+            let waits = match a {
+                Ask.Send(_, _, _) => true,
+                Ask.Cancel(_, _) => true,
+                _ => false,
+            }
+            if waits { self.later.push(a) } else { starts.push(a) }
+        }
+        queue.asks = starts
+    }
+
+    /// What a call finds of `plugin`'s operation `handle`, with what `expect` took note of.
+    pub fn see(self, plugin: String, handle: u64) -> OpSeen {
+        if let op = self.staged.find(handle) { return op.see(plugin) }
+        let status = self.owned(plugin, handle)
+        let op = self.ops.find(handle) else return OpSeen { status: status }
+        if status != STATUS_OK { return OpSeen { status: status } }
+        return OpSeen { status: status, open: op.socket and not op.ended, listening: op.listening }
     }
 
     // Reserve before copying the payload. Adopting an accepted write transfers
@@ -1952,39 +2066,81 @@ impl AsyncIo {
         }
     }
 
-    /// `async_send`: bytes on `plugin`'s open socket.
-    pub fn send(mut self, queue: mut IoQueue?, plugin: String, handle: u64, data: List<u8>, prior: i32? = none, prior_listening: bool = false) -> i32 {
-        let status = self.owned(plugin, handle)
-        if let q = mut queue {
-            // One a region started this tick isn't in the table till the barrier.
-            if q.global or self.holding {
-                let current = q.staged_status(handle, prior ?? status, some(plugin.copy()))
-                if current == STATUS_OK {
-                    if status != STATUS_OK or not self.ops[handle].socket or self.ops[handle].ended { return STATUS_BAD_HANDLE }
-                } else if current != STATUS_PENDING { return current }
-                let listening = (current == STATUS_OK and status == STATUS_OK and self.ops[handle].listening) or q.staged_listening(handle, plugin) or prior_listening
-                if listening and (data.len() < 8 or data.len() > MAX_DATAGRAM + 8) { return STATUS_BAD_ARGUMENT }
-            } else {
-                if status != STATUS_OK and status != STATUS_STALE_HANDLE {
-                    return status
-                }
-                let listening = (status == STATUS_OK and self.ops[handle].listening) or q.staged_listening(handle, plugin) or prior_listening
-                if listening and (data.len() < 8 or data.len() > MAX_DATAGRAM + 8) { return STATUS_BAD_ARGUMENT }
-            }
-            if not self.reserve_send(plugin, data.len()) { return STATUS_DENIED }
-            q.asks.push(Ask.Send(plugin.copy(), handle, data.copy()))
-            return STATUS_OK
-        }
-        if status != STATUS_OK {
-            return status
-        }
-        if not self.ops[handle].socket or self.ops[handle].ended {
-            return STATUS_BAD_HANDLE
-        }
-        if self.ops[handle].listening and (data.len() < 8 or data.len() > MAX_DATAGRAM + 8) { return STATUS_BAD_ARGUMENT }
+    /// `async_send`: bytes on `plugin`'s open socket. `seen` is what the call finds of it where a queue
+    /// has something of it.
+    pub fn send(mut self, queue: mut IoQueue?, plugin: String, handle: u64, data: List<u8>, seen: OpSeen? = none) -> i32 {
+        let op = seen ?? self.see(plugin, handle)
+        if op.status != STATUS_OK and op.status != STATUS_PENDING { return op.status }
+        if not op.open { return STATUS_BAD_HANDLE }
+        if op.listening and (data.len() < 8 or data.len() > MAX_DATAGRAM + 8) { return STATUS_BAD_ARGUMENT }
         if not self.reserve_send(plugin, data.len()) { return STATUS_DENIED }
-        self.submit(handle, Submission.Send(data.copy()))
+        if let q = mut queue {
+            q.asks.push(Ask.Send(plugin.copy(), handle, data.copy()))
+        } else {
+            self.write(plugin, handle, data)
+        }
         return STATUS_OK
+    }
+
+    // Sends `data` on, after the start it waits for where a region has yet to start the socket.
+    fn write(mut self, plugin: String, handle: u64, data: List<u8>) {
+        if self.starts_later(handle) {
+            self.later.push(Ask.Send(plugin.copy(), handle, data.copy()))
+        } else if self.owned(plugin, handle) == STATUS_OK and self.ops[handle].socket and not self.ops[handle].ended {
+            self.submit(handle, Submission.Send(data.copy()))
+        } else {
+            if let lost = mut self.lost.find(handle) { lost.1 += 1 } else { self.lost.insert(handle, (plugin.copy(), 1)) }
+            if self.holding { self.forget_send(plugin, data.len()) }
+        }
+    }
+
+    // As `write`, for a cancel.
+    fn stop_op(mut self, plugin: String, handle: u64) {
+        if self.starts_later(handle) {
+            self.staged[handle].cancelled = true
+            self.later.push(Ask.Cancel(plugin.copy(), handle))
+        } else if self.owned(plugin, handle) == STATUS_OK { self.end(handle) }
+    }
+
+    fn starts_later(self, handle: u64) -> bool {
+        let op = self.staged.find(handle) else return false
+        return op.starts
+    }
+
+    /// At the barrier: sends on and cancels what has started, starts what each region's tick asked
+    /// for, in ascending region order, and then sends on and cancels that.
+    pub fn barrier(mut self, queues: mut SortedMap<u32, IoQueue>) {
+        self.settle()
+        for q in mut queues.values() { self.adopt(mut q) }
+        self.staged.clear()
+        self.settle()
+    }
+
+    // What waits, but for the starts still to come.
+    fn settle(mut self) {
+        var asks = List<Ask>()
+        while let a = self.later.pop() { asks.push(a) }
+        while let a = asks.pop() {
+            match a {
+                Ask.Send(plugin, h, data) => self.write(plugin, h, data),
+                Ask.Cancel(plugin, h) => self.stop_op(plugin, h),
+                _ => {},
+            }
+        }
+    }
+
+    // Forgets what the regions asked for as `plugin`.
+    fn forget_staged(mut self, plugin: String) {
+        var gone = List<u64>()
+        for (h, op) in self.staged {
+            if op.plugin == plugin { gone.push(h) }
+        }
+        for h in gone { _ = self.staged.remove(h) }
+        self.later.retain(|a| match a {
+            Ask.Send(p, _, _) => p != plugin,
+            Ask.Cancel(p, _) => p != plugin,
+            _ => true,
+        })
     }
 
     /// `async_result`: the result of `plugin`'s operation, as the input log recorded it, into
@@ -2001,23 +2157,16 @@ impl AsyncIo {
     }
 
     /// `async_cancel`: stops `plugin`'s operation, or closes its socket. A result that comes for it
-    /// afterwards is dropped.
-    pub fn cancel(mut self, queue: mut IoQueue?, plugin: String, handle: u64) -> i32 {
-        let status = self.owned(plugin, handle)
+    /// afterwards is dropped. `seen` is as in `send`.
+    pub fn cancel(mut self, queue: mut IoQueue?, plugin: String, handle: u64, seen: OpSeen? = none) -> i32 {
+        let op = seen ?? self.see(plugin, handle)
+        if op.status != STATUS_OK and op.status != STATUS_PENDING { return op.status }
         if let q = mut queue {
-            if q.global {
-                let current = q.staged_status(handle, status)
-                if current != STATUS_OK and current != STATUS_PENDING { return current }
-            } else if status != STATUS_OK and status != STATUS_STALE_HANDLE {
-                return status
-            }
+            q.note_cancel(plugin, handle)
             q.asks.push(Ask.Cancel(plugin.copy(), handle))
-            return STATUS_OK
+        } else {
+            self.stop_op(plugin, handle)
         }
-        if status != STATUS_OK {
-            return status
-        }
-        self.end(handle)
         return STATUS_OK
     }
 
@@ -2083,8 +2232,8 @@ impl AsyncIo {
             _ = stopped.wait()
         }
         self.to = none
-        // On probation the copies are still the old process's.
-        if not self.holding { self.packs.clear() }
+        // On probation the copies are still the old process's, but for the plugins' assets.
+        if self.holding { self.packs.drop_assets() } else { self.packs.clear() }
     }
 
     /// The handles of `plugin`'s operations.
@@ -2129,6 +2278,7 @@ impl AsyncIo {
             return
         }
         self.release()
+        self.forget_staged(plugin)
         var gone = List<(u64, u64)>()
         for h in old {
             if let op = self.ops.find(h) { gone.push((op.submitted, h)) }
@@ -2151,6 +2301,7 @@ impl AsyncIo {
     /// Drops every operation `plugin` has, as it unloads, and its resource packs.
     pub fn drop_plugin(mut self, plugin: String) {
         self.cancel_all(some(plugin.copy()))
+        self.forget_staged(plugin)
         _ = self.deferred.remove(plugin.copy())
         self.take_packs(plugin, String())
         if id_problem(plugin) != none {
@@ -2162,14 +2313,12 @@ impl AsyncIo {
         }
     }
 
-    /// At the barrier: starts what each region's tick asked for, in the order it asked. Call it for
-    /// each region in ascending region order.
+    /// Does what `queue` asked for, in the order it asked.
     pub fn adopt(mut self, queue: mut IoQueue) {
         let asks = queue.asks.copy()
         queue.asks.clear()
         queue.queued.clear()
         for a in asks {
-            var direct: IoQueue? = none
             match a {
                 Ask.Http(h, plugin, cb, ask) => {
                     if self.ops.contains(h) {
@@ -2213,14 +2362,8 @@ impl AsyncIo {
                         self.start_socket(h, plugin, cb, k, address)
                     }
                 },
-                Ask.Send(plugin, h, data) => {
-                    if self.owned(plugin, h) == STATUS_OK and self.ops[h].socket and not self.ops[h].ended and (not self.ops[h].listening or (data.len() >= 8 and data.len() <= MAX_DATAGRAM + 8)) {
-                        self.submit(h, Submission.Send(data.copy()))
-                    } else if self.holding {
-                        self.forget_send(plugin, data.len())
-                    }
-                },
-                Ask.Cancel(plugin, h) => _ = self.cancel(mut direct, plugin, h),
+                Ask.Send(plugin, h, data) => self.write(plugin, h, data),
+                Ask.Cancel(plugin, h) => self.stop_op(plugin, h),
                 Ask.Pack(h, plugin, cb, name, file_name, source, data) => {
                     if self.ops.contains(h) {
                         continue
@@ -2248,6 +2391,7 @@ impl AsyncIo {
     }
 
     fn add(mut self, h: u64, plugin: String, callback: u32, socket: bool) {
+        _ = self.staged.remove(h)
         self.submitted += 1
         self.ops.insert(h, Op { plugin: plugin.copy(), callback: callback, socket: socket, last: none, ended: false, submitted: self.submitted })
     }
@@ -2394,8 +2538,14 @@ impl AsyncIo {
                 _ => continue,
             }
             let ends = tag_at(m, "end") == some(Tag.Byte(1))
-            // One cancelled since is dropped.
+            // One cancelled since is dropped, and so is the pack it made where a region did, as the
+            // driver hasn't been told.
             if not self.ops.contains(h) {
+                continue
+            }
+            if self.staged.contains(h) {
+                let file = self.ops[h].pack_file.copy()
+                self.discard_packs([file])
                 continue
             }
             result = self.put_up(h, result)

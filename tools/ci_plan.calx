@@ -35,6 +35,8 @@ struct Graph {
     dependents: Map<String, List<String>>
     // test/support modules that read or publish prebuilt CALCITE_*_FIXTURES directories
     fixture_seeds: Set<String>
+    // test/support modules that name the plugin SDK's folder, to build plugins on it or to read it
+    sdk_seeds: Set<String>
 }
 
 fn regex(pattern: String) -> Regex {
@@ -63,6 +65,7 @@ fn build_graph() -> Graph {
     var imports = Map<String, List<String>>()
     var dependents = Map<String, List<String>>()
     var fixture_seeds = Set<String>()
+    var sdk_seeds = Set<String>()
 
     for dir in ["src", "rig", "oracle", "tools"] {
         let pattern = "{under(String(dir))}/**/*.calx"
@@ -88,6 +91,9 @@ fn build_graph() -> Graph {
             if rel.starts_with("src/test/") and fx_re.is_match(text) {
                 fixture_seeds.insert(mod_name.copy())
             }
+            if rel.starts_with("src/test/") and text.contains("\"plugins/sdk") {
+                sdk_seeds.insert(mod_name.copy())
+            }
             for target in imps {
                 if not dependents.contains(target) {
                     dependents.insert(target.copy(), [])
@@ -97,7 +103,7 @@ fn build_graph() -> Graph {
             imports.insert(mod_name, imps)
         }
     }
-    return Graph { file_to_mod: file_to_mod, mod_to_file: mod_to_file, imports: imports, dependents: dependents, fixture_seeds: fixture_seeds }
+    return Graph { file_to_mod: file_to_mod, mod_to_file: mod_to_file, imports: imports, dependents: dependents, fixture_seeds: fixture_seeds, sdk_seeds: sdk_seeds }
 }
 
 /// All modules transitively reachable from `seeds` following reverse dependency edges.
@@ -177,14 +183,27 @@ fn is_chatfilter_sample_path(p: String) -> bool {
     return p == "plugins/samples/chatfilter/chatfilter.calx" or p == "plugins/samples/chatfilter/chatfilter.toml" or p == "plugins/samples/chatfilter/calx.toml"
 }
 
+/// The test that reads `p`, a file no program imports and that would skip CI otherwise.
+fn doc_reader(p: String) -> str? {
+    if p == "docs/plugins/DESIGN.md" { return some("test.plugin_sdk") }
+    if p == ".github/nightly/start.cmd" { return some("test.updater") }
+    return none
+}
+
+/// Whether test.thread_names reads `p`: it looks for the threads each source file starts, but for
+/// those of the tests and the rig.
+fn is_thread_names_path(p: String) -> bool {
+    return p.starts_with("src/") and p.ends_with(".calx") and not p.starts_with("src/test/") and not p.starts_with("src/rig/")
+}
+
 fn is_non_code_path(p: String) -> bool {
-    if is_plugin_abi_path(p) or is_homes_sample_path(p) or is_chatfilter_sample_path(p) or is_tpa_sample_path(p) or packlink_sample_path(p) or zombieheart_sample_path(p) or supplydrop_sample_path(p) or is_modded_showcase_sample_path(p) or provider_showcase_test(p) != none {
+    if doc_reader(p) != none or is_plugin_abi_path(p) or is_homes_sample_path(p) or is_chatfilter_sample_path(p) or is_tpa_sample_path(p) or packlink_sample_path(p) or zombieheart_sample_path(p) or supplydrop_sample_path(p) or is_modded_showcase_sample_path(p) or provider_showcase_test(p) != none {
         return false
     }
     if p.starts_with("docs/") or p.starts_with("site/") or p.starts_with("assets/") or p.starts_with("bench/") or p.starts_with("plugins/") or p.starts_with("docker/") or p.starts_with("prototypes/") or p.starts_with(".github/nightly/") or p.starts_with(".github/ISSUE_TEMPLATE/") {
         return true
     }
-    if p == "README.md" or p == "CONTRIBUTING.md" or p == "CLAUDE.md" or p == "LICENSE" or p == "NOTICE" or p == "THIRD_PARTY.txt" or p == ".gitignore" or p == ".gitattributes" or p == ".github/workflows/docker.yml" or p == ".github/workflows/install.yml" or p == ".github/workflows/nightly.yml" or p == ".github/workflows/panel.yml" or p == ".github/workflows/pr-checks.yml" or p == ".github/workflows/pr-standards.yml" or p == ".github/workflows/publish-plugin.yml" or p == ".github/workflows/publish-plugin-check.yml" or p == ".github/workflows/refresh-calx-baseline.yml" or p == ".github/PULL_REQUEST_TEMPLATE.md" {
+    if p == "README.md" or p == "CONTRIBUTING.md" or p == "CLAUDE.md" or p == "LICENSE" or p == "NOTICE" or p == "THIRD_PARTY.txt" or p == ".gitignore" or p == ".gitattributes" or p == ".github/actions/deep-pause.sh" or p == ".github/workflows/docker.yml" or p == ".github/workflows/install.yml" or p == ".github/workflows/keep-workflow-files.yml" or p == ".github/workflows/nightly.yml" or p == ".github/workflows/panel.yml" or p == ".github/workflows/pr-checks.yml" or p == ".github/workflows/pr-standards.yml" or p == ".github/workflows/publish-plugin.yml" or p == ".github/workflows/publish-plugin-check.yml" or p == ".github/workflows/refresh-calx-baseline.yml" or p == ".github/workflows/rig-deep-retry.yml" or p == ".github/PULL_REQUEST_TEMPLATE.md" {
         return true
     }
     return false
@@ -643,12 +662,20 @@ struct Plan {
     need_jar: bool
     need_wasmtime: bool
     need_plugin_fixtures: bool
-    need_compiler_tests: bool
     release_shards: List<String>
 }
 
-fn plan_release_shards(run_tests: bool, mode: String, test_scope: String, test_count: usize) -> List<String> {
-    if run_tests and mode == "full" and (test_scope == "all" or test_count >= 40) {
+/// The test time from which a smart plan's release tests get jobs of their own (CAL-2854): with four
+/// tests at once, about eight minutes in the Windows build job. Splitting it in two then saves more
+/// than the two minutes the extra jobs spend on setup and on waiting for a runner.
+const RELEASE_SPLIT_MS: u64 = 1500000
+
+/// The shards of `Release tests` for a smart plan. With only one, `Build release` runs the tests
+/// itself (see plan_inline_release).
+fn plan_release_shards(run_tests: bool, test_scope: String, tests: List<String>, weights: Map<String, TestWeight>) -> List<String> {
+    var ms = 0u64
+    for stem in tests { ms += test_ms(weights, stem.copy(), true) }
+    if run_tests and (test_scope == "all" or ms >= RELEASE_SPLIT_MS) {
         return [String("1/2"), String("2/2")]
     }
     return [String("1/1")]
@@ -675,23 +702,15 @@ fn plan_need_plugin_fixtures(g: Graph, run_tests: bool, test_scope: String, test
     return tests.any(|t| fixture_mods.contains("test.{t}"))
 }
 
-fn is_compiler_dependent_test(stem: String) -> bool {
-    return stem == "plugin_abi" or stem == "plugin_bans" or stem == "plugin_bundle_packs" or stem == "plugin_chatfilter" or stem == "plugin_loader" or stem == "plugin_mob_ai_showcase" or stem == "plugin_modded_showcase" or stem == "plugin_packlink" or stem == "plugin_sdk" or stem == "plugin_supplydrop" or stem == "plugin_tpa" or stem == "plugin_wasm" or stem == "plugin_wasm_bundle" or stem == "plugin_wasm_forced_replay" or stem == "plugin_worldgen_showcase" or stem == "plugin_zombieheart"
-}
-
-fn plan_need_compiler_tests(run_tests: bool, test_scope: String, tests: List<String>) -> bool {
-    if not run_tests {
-        return false
-    }
-    if test_scope == "all" {
-        return true
-    }
-    return tests.any(|t| is_compiler_dependent_test(t.copy()))
-}
-
 /// Whether a run builds release binaries at all.
 fn plan_need_release_bin(plan: Plan) -> bool {
     return plan.run_tests or plan.run_packets or plan.run_score or plan.run_lockstep or plan.run_signals or plan.run_build_checks or plan.run_bot_build
+}
+
+/// Whether a run checks the planner itself. Its tests plan changes to the repo's own files, so a new
+/// import in a test is enough to break one (CAL-2941).
+fn plan_run_planner_tests(plan: Plan) -> bool {
+    return plan.run_ci and (plan.run_tests or plan.run_oracle_tests)
 }
 
 /// Which CI release suites a run builds, (server, unit), by the tests it runs on them (CAL-1883).
@@ -758,8 +777,8 @@ struct PrJobs {
     unit_tests: List<String>
     /// The tests whose packets the packet check reads back. `PR server checks` runs them first.
     packet_tests: List<String>
-    /// Whether `PR unit tests` has anything to run: `unit_tests`, or the inline source, rig or
-    /// oracle tests or the doc examples.
+    /// Whether `PR unit tests` has anything to run: `unit_tests`, or the inline source, rig, oracle
+    /// or planner tests or the doc examples.
     run_unit: bool
     /// Whether `PR server checks` does.
     run_checks: bool
@@ -799,7 +818,7 @@ fn plan_pr_jobs(plan: Plan, groups: Map<String, String>, weights: Map<String, Te
         let n = ((server_ms + PR_SHARD_MS - 1) / PR_SHARD_MS).max(1).min(PR_SHARDS_MOST)
         for k in 1..n + 1 { jobs.server_shards.push("{k}/{n}") }
     }
-    jobs.run_unit = not jobs.unit_tests.is_empty() or plan.run_inline_tests or plan.run_rig_tests or plan.run_oracle_tests or plan.run_docs
+    jobs.run_unit = not jobs.unit_tests.is_empty() or plan.run_inline_tests or plan.run_rig_tests or plan_run_planner_tests(plan) or plan.run_docs
     jobs.run_checks = plan.run_packets or plan.run_score or plan.run_lockstep or plan.run_signals or plan.run_bot_build
     return jobs
 }
@@ -860,7 +879,6 @@ fn full_plan(reason: own String) -> Plan {
         need_jar: true,
         need_wasmtime: true,
         need_plugin_fixtures: true,
-        need_compiler_tests: true,
         release_shards: [String("1/2"), String("2/2")],
     }
 }
@@ -894,7 +912,6 @@ fn empty_plan(reason: own String) -> Plan {
         need_jar: false,
         need_wasmtime: false,
         need_plugin_fixtures: false,
-        need_compiler_tests: false,
         release_shards: [String("1/1")],
     }
 }
@@ -942,7 +959,6 @@ fn apply_pr_policy(plan: own Plan, changed: List<String>) -> Plan {
         need_jar: plan.need_jar,
         need_wasmtime: plan.need_wasmtime,
         need_plugin_fixtures: plan.need_plugin_fixtures,
-        need_compiler_tests: plan.need_compiler_tests,
         release_shards: plan.release_shards,
     }
 }
@@ -1048,10 +1064,9 @@ fn plan_code_changes(repo_dir: String, g: Graph, changed: List<String>, base: St
         if is_plugin_abi_path(p) {
             changed_mods.insert(String("test.plugin_abi"))
             if p.starts_with("plugins/sdk/") {
-                changed_mods.insert(String("test.plugin_sdk"))
-                changed_mods.insert(String("test.plugin_sdk_content"))
-                changed_mods.insert(String("test.plugin_events"))
-                changed_mods.insert(String("test.plugin_service_calls"))
+                // The prebuilt fixtures are built on it too.
+                for m in g.fixture_seeds { changed_mods.insert(m.copy()) }
+                for m in g.sdk_seeds { changed_mods.insert(m.copy()) }
             }
             if not p.starts_with("docs/") {
                 changed_mods.insert(String("test.plugin_loader"))
@@ -1117,6 +1132,10 @@ fn plan_code_changes(repo_dir: String, g: Graph, changed: List<String>, base: St
                 changed_mods.insert(String("test.support.plugin_layer_fixtures"))
                 changed_mods.insert(String("test.support.plugin_combat_fixtures"))
             }
+            continue
+        }
+        if let test = doc_reader(p) {
+            changed_mods.insert(String(test))
             continue
         }
         if is_non_code_path(p) {
@@ -1193,6 +1212,9 @@ fn plan_code_changes(repo_dir: String, g: Graph, changed: List<String>, base: St
             if g.file_to_mod.contains(p) {
                 changed_mods.insert(g.file_to_mod[p].copy())
             }
+            if p == "rig/runner/tests/command_list_cases.json" {
+                changed_mods.insert(String("test.command_list"))
+            }
             continue
         }
         if p.starts_with("cases/") {
@@ -1219,7 +1241,7 @@ fn plan_code_changes(repo_dir: String, g: Graph, changed: List<String>, base: St
             stack_tools_changed = true
             continue
         }
-        if p == "tools/check_pr.calx" or p == "tools/ci_red_main.calx" or p == "tools/touch_cc.calx" or p == "tools/touch_hook.c" {
+        if p == "tools/check_pr.calx" or p == "tools/ci_red_main.calx" or p == "tools/update_test_weights.calx" or p == "tools/touch_cc.calx" or p == "tools/touch_hook.c" {
             run_rig_tests_flag = true
             continue
         }
@@ -1255,6 +1277,9 @@ fn plan_code_changes(repo_dir: String, g: Graph, changed: List<String>, base: St
         }
         if p == "src/rig/adapter.calx" or p == "src/rig/frame.calx" {
             adapter_core_changed = true
+        }
+        if is_thread_names_path(p) {
+            changed_mods.insert(String("test.thread_names"))
         }
         if g.file_to_mod.contains(p) {
             changed_mods.insert(g.file_to_mod[p].copy())
@@ -1417,8 +1442,7 @@ fn plan_code_changes(repo_dir: String, g: Graph, changed: List<String>, base: St
 
     let run_debug = run_tests or run_docs or run_rig_tests or run_oracle_tests or run_bot_build
     let need_plugin_fixtures = plan_need_plugin_fixtures(g, run_tests, test_scope.copy(), selected_tests.copy())
-    let need_compiler_tests = plan_need_compiler_tests(run_tests, test_scope.copy(), selected_tests.copy())
-    let release_shards = plan_release_shards(run_tests, String("smart"), test_scope.copy(), selected_tests.len())
+    let release_shards = plan_release_shards(run_tests, test_scope.copy(), selected_tests.copy(), test_weights())
 
     let tests_desc = if test_scope == "all" { String("all tests") } else { "{selected_tests.len()} tests" }
     let inline_desc = if not run_inline_tests { String("") } else if inline_test_scope == "all" { String(", all inline") } else { ", {selected_inline_tests.len()} inline" }
@@ -1452,7 +1476,6 @@ fn plan_code_changes(repo_dir: String, g: Graph, changed: List<String>, base: St
         need_jar: need_jar,
         need_wasmtime: need_wasmtime,
         need_plugin_fixtures: need_plugin_fixtures,
-        need_compiler_tests: need_compiler_tests,
         release_shards: release_shards,
     }
 }
@@ -3736,6 +3759,7 @@ pub fn main() {
         "run_packets={bstr(plan.run_packets)}",
         "run_oracle_tests={bstr(plan.run_oracle_tests)}",
         "run_rig_tests={bstr(plan.run_rig_tests)}",
+        "run_planner_tests={bstr(plan_run_planner_tests(plan))}",
         "run_score={bstr(plan.run_score)}",
         "score_scope={plan.score_scope}",
         "score_probes={plan.score_probes.join(" ")}",
@@ -3750,7 +3774,6 @@ pub fn main() {
         "need_jar={bstr(plan.need_jar)}",
         "need_wasmtime={bstr(plan.need_wasmtime)}",
         "need_plugin_fixtures={bstr(plan.need_plugin_fixtures)}",
-        "need_compiler_tests={bstr(plan.need_compiler_tests)}",
         "need_release_bin={bstr(need_release_bin)}",
         "build_server_suite={bstr(build_server_suite)}",
         "build_unit_suite={bstr(build_unit_suite)}",
@@ -3814,6 +3837,11 @@ fn docs_only_skips_ci() {
         String(".github/workflows/pr-standards.yml"),
         String(".github/workflows/publish-plugin.yml"),
         String(".github/workflows/publish-plugin-check.yml"),
+        String(".github/workflows/keep-workflow-files.yml"),
+        String(".github/workflows/nightly.yml"),
+        String(".github/workflows/rig-deep-retry.yml"),
+        String(".github/actions/deep-pause.sh"),
+        String(".github/nightly/test-pick.calx"),
     ])
     assert(not p.run_ci, "docs-only should skip CI")
     assert(p.mode == "skip", p.mode)
@@ -3909,13 +3937,79 @@ fn plugin_abi_paths_run_the_abi_test() {
         assert(p.tests == want, "{changed}: {p.tests}")
         assert(not p.run_score and not p.run_rig_tests, "{changed} needs no rig run")
     }
-    for file in ["abi", "attrs", "kit"] {
-        let sdk = compute_plan(["plugins/sdk/{file}.calx"])
-        assert(sdk.run_ci and sdk.run_tests and sdk.test_scope == "subset", "{file} should run selected plugin tests")
-        assert(sdk.tests == [String("plugin_abi"), String("plugin_clock_replay"), String("plugin_connection_events"), String("plugin_events"), String("plugin_loader"), String("plugin_manifest_digest"), String("plugin_packet_events"), String("plugin_quarantine"), String("plugin_sdk"), String("plugin_sdk_content"), String("plugin_service_calls"), String("plugin_warden_events"), String("replay")], "{file}: {sdk.tests}")
+    // Every test that builds plugins on the SDK, with the prebuilt fixtures or on its own.
+    let sdk = compute_plan([String("plugins/sdk/kit.calx")])
+    assert(sdk.run_tests and sdk.test_scope == "subset" and not sdk.run_lockstep, sdk.test_scope)
+    for t in ["plugin_abi", "plugin_loader", "plugin_events", "plugin_spawning", "plugin_boot", "plugin_sdk", "plugin_sdk_content", "plugin_protocol_translate", "plugin_wasm_bundle"] {
+        assert(sdk.tests.any(|s| s == t), "the SDK should run {t}: {sdk.tests}")
     }
-    let docs = compute_plan([String("docs/plugins/DESIGN.md")])
-    assert(not docs.run_ci, "the plugin design doc is docs alone")
+    assert(not sdk.tests.any(|s| s == "anvil" or s == "thread_names"), "the SDK runs plugin tests alone: {sdk.tests}")
+}
+
+@test
+fn source_changes_run_the_thread_names_test() {
+    for changed in ["src/calcite.calx", "src/server/light_service.calx", "src/world/anvil.calx"] {
+        let p = compute_pr_plan([String(changed)], false)
+        assert(p.tests.any(|t| t == "thread_names"), "{changed} should run thread_names: {p.tests}")
+    }
+    // The tests' and the rig's threads aren't in its list.
+    for changed in ["src/test/anvil.calx", "src/rig/session.calx", "rig/runner/rig.calx"] {
+        let p = compute_pr_plan([String(changed)], false)
+        assert(not p.tests.any(|t| t == "thread_names"), "{changed} doesn't need thread_names: {p.tests}")
+    }
+}
+
+/// What the tests' sources quote of the repository: the module, and the file, folder or pattern.
+fn quoted_repo_paths(g: Graph) -> List<(String, String)> {
+    var out = List<(String, String)>()
+    for (m, file) in g.mod_to_file {
+        // The runner reads the tests themselves, and is a global trigger.
+        if not file.starts_with("src/test/") or file == "src/test/run.calx" { continue }
+        for line in (read_text(under(file.copy()))! ?? String()).lines() {
+            if line.trim().starts_with("//") { continue }
+            let parts = line.split("\"")
+            for i in 0..parts.len() {
+                let quoted = parts[i].copy()
+                if i % 2 == 0 or quoted.contains("\{") or quoted.contains(" ") or quoted.ends_with("/") { continue }
+                if ["src/", "rig/", "oracle/", "tools/", "plugins/", "docs/", ".github/"].any(|d| quoted.starts_with(d)) {
+                    out.push((m.copy(), quoted))
+                }
+            }
+        }
+    }
+    return out
+}
+
+// A test that opens a file of the repository has no import that leads to it, so the plan needs a
+// rule for the file. Without one, a pull request that breaks the test is green and main turns red
+// (CAL-3002).
+@test
+fn tests_run_for_the_files_they_read() {
+    let g = build_graph()
+    let stems = discover_test_stems()
+    // Only what a pull request can change: CI puts vanilla's jar in the tree too.
+    let listed = Command.new("git").args(["ls-files"]).dir(root()).output()!
+    assert(listed.status.success(), listed.error_text())
+    let tracked = listed.text().lines()
+    var checked: usize = 0
+    for (m, quoted) in quoted_repo_paths(g) {
+        if quoted.contains("*") {
+            assert(m == "test.thread_names" and quoted == "src/**/*.calx", "{m} reads every {quoted}: give it a rule like is_thread_names_path, and name it here")
+            continue
+        }
+        let changed = tracked.find(|f| f == quoted or f.starts_with("{quoted}/")) else continue
+        if is_global_trigger(changed) { continue }
+        assert(not is_effectively_non_code(changed), "{m} reads {quoted}, which skips CI: give it a rule in doc_reader")
+        let p = plan_code_changes(root(), g, [changed.copy()], String(""), none, [])
+        var reader = Set<String>()
+        reader.insert(m.copy())
+        let needed = affected_modules(g, reader)
+        for t in stems {
+            assert(p.test_scope == "all" or not needed.contains("test.{t}") or p.tests.contains(t), "{m} reads {quoted}, and a change to {changed} doesn't run {t}: give it a rule in plan_code_changes")
+        }
+        checked += 1
+    }
+    assert(checked > 30, "only {checked} files and folders the tests read were found")
 }
 
 @test
@@ -3954,7 +4048,7 @@ fn chatfilter_sample_runs_both_runtimes() {
     for file in ["chatfilter.calx", "chatfilter.toml", "calx.toml"] {
         let p = compute_pr_plan(["plugins/samples/chatfilter/{file}"], false)
         assert(p.run_tests and p.test_scope == "subset", file)
-        assert(p.tests == [String("plugin_chatfilter")] and p.need_compiler_tests, "{file}: {p.tests}")
+        assert(p.tests == [String("plugin_chatfilter")], "{file}: {p.tests}")
     }
 }
 
@@ -3963,7 +4057,7 @@ fn tpa_changes_run_both_fixture_runtimes() {
     for changed in ["plugins/samples/tpa/tpa.calx", "plugins/samples/tpa/tpa.toml", "plugins/samples/tpa/calx.toml", "src/test/plugin_tpa.calx"] {
         let p = compute_pr_plan([String(changed)], false)
         assert(p.run_tests and p.test_scope == "subset" and p.tests == [String("plugin_tpa")], "{changed}: {p.tests}")
-        assert(p.need_plugin_fixtures and p.need_compiler_tests, "{changed} needs both fixture prerequisites")
+        assert(p.need_plugin_fixtures, "{changed} needs the plugin fixtures")
     }
 }
 
@@ -3972,7 +4066,7 @@ fn packlink_changes_run_both_fixture_runtimes() {
     for changed in ["plugins/samples/packlink/packlink.calx", "plugins/samples/packlink/packlink.toml", "plugins/samples/packlink/calx.toml", "src/test/plugin_packlink.calx"] {
         let p = compute_pr_plan([String(changed)], false)
         assert(p.run_tests and p.test_scope == "subset" and p.tests == [String("plugin_packlink")], "{changed}: {p.tests}")
-        assert(p.need_plugin_fixtures and p.need_compiler_tests, "{changed} needs both fixture prerequisites")
+        assert(p.need_plugin_fixtures, "{changed} needs the plugin fixtures")
     }
 }
 
@@ -3981,7 +4075,7 @@ fn zombieheart_changes_run_both_fixture_runtimes() {
     for changed in ["plugins/samples/zombieheart/zombieheart.calx", "plugins/samples/zombieheart/zombieheart.toml", "plugins/samples/zombieheart/calx.toml", "src/test/plugin_zombieheart.calx"] {
         let p = compute_pr_plan([String(changed)], false)
         assert(p.run_tests and p.test_scope == "subset" and p.tests == [String("plugin_zombieheart")], "{changed}: {p.tests}")
-        assert(p.need_wasmtime and p.need_compiler_tests, "{changed} needs both runtimes")
+        assert(p.need_wasmtime, "{changed} needs Wasmtime")
     }
 }
 
@@ -3990,7 +4084,7 @@ fn modded_showcase_changes_run_both_fixture_runtimes() {
     for changed in ["plugins/samples/modded_showcase/modded_showcase.calx", "plugins/samples/modded_showcase/modded_showcase.toml", "plugins/samples/modded_showcase/calx.toml", "src/test/plugin_modded_showcase.calx"] {
         let p = compute_pr_plan([String(changed)], false)
         assert(p.run_tests and p.test_scope == "subset" and p.tests == [String("plugin_modded_showcase")], "{changed}: {p.tests}")
-        assert(p.need_plugin_fixtures and p.need_compiler_tests, "{changed} needs both fixture prerequisites")
+        assert(p.need_plugin_fixtures, "{changed} needs the plugin fixtures")
     }
 }
 
@@ -4002,7 +4096,7 @@ fn provider_showcase_changes_select_packaged_and_shared_fixture_tests() {
     ] {
         let p = compute_pr_plan([String(changed)], false)
         assert(p.run_tests and p.test_scope == "subset" and p.tests.contains(String(showcase)) and p.tests.contains(String(fixture)), "{changed}: {p.tests}")
-        assert(p.need_jar and p.need_wasmtime and p.need_compiler_tests and p.need_plugin_fixtures, "{changed} needs the plugin test prerequisites")
+        assert(p.need_jar and p.need_wasmtime and p.need_plugin_fixtures, "{changed} needs the plugin test prerequisites")
     }
 }
 
@@ -4011,7 +4105,7 @@ fn supplydrop_changes_run_both_fixture_runtimes() {
     for changed in ["plugins/samples/supplydrop/supplydrop.calx", "plugins/samples/supplydrop/supplydrop.toml", "plugins/samples/supplydrop/calx.toml", "src/test/plugin_supplydrop.calx", "plugins/samples/supplydrop/data/supplydrop/loot_table/crate.json"] {
         let p = compute_pr_plan([String(changed)], false)
         assert(p.run_tests and p.test_scope == "subset" and p.tests == [String("plugin_supplydrop")], "{changed}: {p.tests}")
-        assert(p.need_wasmtime and p.need_compiler_tests, "{changed} needs both runtimes")
+        assert(p.need_wasmtime, "{changed} needs Wasmtime")
     }
 }
 
@@ -4066,7 +4160,12 @@ fn scheduler_change_selects_forced_generation() {
 fn test_fixture_selects_its_test() {
     let p = compute_plan([String("src/test/forced_generation.json")])
     assert(p.test_scope == "subset", p.test_scope)
-    assert(p.tests == [String("forced_generation")], "{p.tests}")
+    assert(p.tests.any(|t| t == "forced_generation"), "{p.tests}")
+    // Tests that import from it use the fixture too, so it selects what a change to the test does
+    // (CAL-2936).
+    let test = compute_plan([String("src/test/forced_generation.calx")])
+    assert(test.test_scope == "subset", test.test_scope)
+    assert(p.tests == test.tests, "{p.tests}, not {test.tests}")
     let unknown = compute_plan([String("src/test/no_such_test.json")])
     assert(unknown.test_scope == "all", unknown.test_scope)
     // The runner is no test the suite runs, nor is a support module.
@@ -4164,7 +4263,21 @@ fn main_workflows_coalesce_and_skip_unplanned_deep_finalization() {
     let deep = read_text(under(String(".github/workflows/rig-deep.yml")))! ?? String()
     assert(deep.contains("if: always() && !cancelled() && github.event_name != 'pull_request' && needs.plan.result == 'success' && needs.plan.outputs.run_ci == 'true'"), "finalize must report failed shards, but must not allocate a runner for a skipped or failed plan")
     assert(deep.contains(#"format('rig-deep-{0}', github.event.workflow_run.head_branch)"#) and deep.contains(#"cancel-in-progress: ${{ github.event_name == 'pull_request' }}"#), "rig-deep.yml must coalesce pending main runs without cancelling active runs")
+    let waits = #"
+        (github.event_name == 'workflow_run' && github.run_attempt == '1' &&
+               github.event.workflow_run.event == 'push' &&
+               github.event.workflow_run.head_repository.full_name == github.repository &&
+               github.event.workflow_run.conclusion == 'success') && format('rig-deep-{0}', github.event.workflow_run.head_branch) ||
+              format('rig-deep-run-{0}', github.run_id)
+        "#
+    assert(deep.contains(waits.trim()), "only the first attempt of a run with something to test may wait in its branch's group, so a retry or a skipped run never replaces one (CAL-2778)")
     assert(deep.contains("build-debug:") and deep.contains("build-stack:") and deep.contains("prune-caches:"), "rig-deep.yml must build each suite once before sharding and prune caches in a dedicated job")
+    for (build, tests, out) in [("\n  build-debug:\n", "\n  debug:\n", "debug-bin"), ("\n  build-stack:\n", "\n  stack:\n", "stack-bin")] {
+        let builds = deep.split(build)[1].split(tests)[0].copy()
+        assert(builds.contains("plugin-fixtures-v2-") and builds.contains(#"cp -r build/plugin-fixtures "$out/plugin-fixtures""#), "the build job puts the test plugins in {out}")
+        let runs = deep.split(tests)[1].split("\n  prune-caches:\n")[0].split("\n  build-stack:\n")[0].copy()
+        assert(runs.contains("--plugin-fixtures-dir build/{out}/plugin-fixtures") and not runs.contains("plugin-fixtures-v2-"), "the test jobs take their plugins from {out}: another run may have deleted the cache entry the build job found (CAL-3058)")
+    }
 }
 
 @test
@@ -4181,12 +4294,11 @@ fn main_rig_coalesces_pushes_and_folds_ordinary_prs() {
 
 @test
 fn smart_runs_build_only_the_suites_they_use() {
-    assert(suites_of([String("src/server/level.calx")]) == (true, false), "server module builds the server suite only")
+    assert(suites_of([String("src/server/level.calx")]) == (true, true), "a server module builds both suites: thread_names is in the unit suite")
     assert(suites_of([String("src/test/restart_transfer.calx")]) == (true, false), "server test builds the server suite only")
     assert(suites_of([String("src/test/anvil.calx")]) == (false, true), "unit test builds the unit suite only")
     assert(suites_of([String("src/test/play_updates.calx")]) == (true, false), "the packet check's tests are in the server suite")
     assert(suites_of([String("src/test/anvil.calx"), String("src/test/play.calx")]) == (true, true), "mixed tests build both")
-    assert(suites_of([String("src/server/waypoints.calx"), String("src/server/network.calx")]) == (true, true), "waypoints reaches unit tests")
     assert(suites_of([String("src/test/plugin_homes.calx")]) == (true, false), "plugin fixtures need the server suite")
     let dir_entry = compute_pr_plan([String("src/test/plugin_directory_entry.calx")], false)
     assert(not dir_entry.need_plugin_fixtures and plan_suite_builds(dir_entry, classify_all_test_groups()) == (false, true), "standalone plugin unit test builds unit suite only")
@@ -4772,19 +4884,16 @@ fn pr_policy_defers_debug_and_stack_by_default_and_main_push_runs_full() {
     assert(not anvil.run_debug, "ordinary PR defers Debug to main")
     assert(not anvil.run_stack and anvil.stack_scope == "none", "ordinary PR defers Stack depth to main")
 
-    // Single non-plugin test skips plugin fixtures and compiler-dependent tests, and uses 1 shard.
+    // Single non-plugin test skips plugin fixtures, and uses 1 shard.
     let anvil_test = compute_pr_plan([String("src/test/anvil.calx")], false)
-    assert(anvil_test.run_ci and anvil_test.run_tests and not anvil_test.need_plugin_fixtures and not anvil_test.need_compiler_tests, "anvil test needs no plugin fixtures or compiler")
+    assert(anvil_test.run_ci and anvil_test.run_tests and not anvil_test.need_plugin_fixtures, "anvil test needs no plugin fixtures")
     assert(anvil_test.release_shards == [String("1/1")], "single test uses 1 shard")
 
-    // PR touching a plugin test needs plugin fixtures; compiler-dependent plugin test sets need_compiler_tests.
+    // PR touching a plugin test needs plugin fixtures.
     let plugin_pr = compute_pr_plan([String("src/test/plugin_homes.calx")], false)
-    assert(plugin_pr.run_ci and plugin_pr.run_tests and plugin_pr.need_plugin_fixtures and not plugin_pr.need_compiler_tests, "plugin_homes needs fixtures only")
+    assert(plugin_pr.run_ci and plugin_pr.run_tests and plugin_pr.need_plugin_fixtures, "plugin_homes needs fixtures")
     assert(plugin_pr.release_shards == [String("1/1")], "small subset uses 1 shard")
     assert(not plugin_pr.run_debug and not plugin_pr.run_stack, "plugin test PR defers Debug and Stack depth")
-
-    let sdk_pr = compute_pr_plan([String("src/test/plugin_sdk.calx")], false)
-    assert(sdk_pr.run_ci and sdk_pr.run_tests and sdk_pr.need_compiler_tests, "plugin_sdk requires compiler on release test worker")
 
     let mc264_pr = compute_pr_plan([String("src/test/mc264_entities.calx")], false)
     assert(mc264_pr.run_ci and mc264_pr.run_tests and mc264_pr.run_packets, "mc264_entities enables packet check")
@@ -4814,9 +4923,11 @@ fn pr_policy_defers_debug_and_stack_by_default_and_main_push_runs_full() {
     assert(wf.release_shards == [String("1/2"), String("2/2")], "full release tests use 2 shards")
     assert(not wf.run_debug and not wf.run_stack, "rig.yml PR defers Debug and Stack depth to rig-deep.yml")
 
-    // PR touching tools/ci_red_main.calx runs rig tests only.
-    let red_tool = compute_pr_plan([String("tools/ci_red_main.calx")], false)
-    assert(red_tool.run_ci and red_tool.run_rig_tests and not red_tool.run_tests and not red_tool.run_score, "ci_red_main change runs rig tests only")
+    // A PR touching tools/ci_red_main.calx or tools/update_test_weights.calx runs rig tests only.
+    for tool in ["tools/ci_red_main.calx", "tools/update_test_weights.calx"] {
+        let p = compute_pr_plan([String(tool)], false)
+        assert(p.run_ci and p.run_rig_tests and not p.run_tests and not p.run_score, "a change to {tool} runs rig tests only")
+    }
 
     // Main push: docs-only still skips, any code change runs full (Release + Debug + Stack depth).
     let main_docs = compute_main_push_plan([String("docs/decisions.md"), String("site/index.html")])
@@ -4824,14 +4935,20 @@ fn pr_policy_defers_debug_and_stack_by_default_and_main_push_runs_full() {
     let main_code = compute_main_push_plan([String("src/world/anvil.calx")])
     assert(main_code.run_ci and main_code.mode == "full" and main_code.run_debug and main_code.run_stack and main_code.test_scope == "all" and main_code.score_scope == "all", "code main push runs full matrix")
 
-    // All smart PR runs execute inline (1 job per OS, 1 shard) regardless of subset size,
-    // while full/main runs keep 2-shard parallelism unless --inline-all is requested (folded PR gate).
-    assert(anvil.release_shards == [String("1/1")], "smart PR runs inline in 1 shard even with large subsets")
-    assert(plan_inline_release(anvil.run_ci, anvil.mode.copy(), anvil.release_shards.copy(), false), "smart PR runs inline")
+    // A smart plan's tests run in the build jobs while they're few, and in two shards of their own
+    // when they take long. Full and main runs always have the two shards. --inline-all, for the jobs
+    // of an ordinary PR, has none.
     assert(plan_inline_release(anvil_test.run_ci, anvil_test.mode.copy(), anvil_test.release_shards.copy(), false), "1-shard smart PR runs inline")
-    assert(plan_release_shards(true, String("smart"), String("subset"), 200) == [String("1/1")], "large smart subset stays 1 shard inline")
-    assert(plan_release_shards(true, String("smart"), String("all"), 0) == [String("1/1")], "smart mode stays 1 shard inline")
-    assert(plan_release_shards(true, String("full"), String("all"), 0) == [String("1/2"), String("2/2")], "full mode keeps 2 shards")
+    assert(anvil.mode == "smart" and anvil.release_shards == [String("1/2"), String("2/2")], "a smart PR with most of the suite uses 2 shards: {anvil.tests.len()} tests")
+    assert(not plan_inline_release(anvil.run_ci, anvil.mode.copy(), anvil.release_shards.copy(), false), "a smart PR with 2 shards doesn't run them inline")
+    assert(plan_inline_release(anvil.run_ci, anvil.mode.copy(), anvil.release_shards.copy(), true), "--inline-all keeps a long smart plan inline")
+    let two: List<String> = [String("a"), String("b")]
+    var split = Map<String, TestWeight>()
+    for stem in two { split.insert(stem.copy(), TestWeight { release: RELEASE_SPLIT_MS / 2, debug: 0 }) }
+    assert(plan_release_shards(true, String("subset"), two.copy(), split.copy()).len() == 2, "tests as long as RELEASE_SPLIT_MS get two shards")
+    assert(plan_release_shards(true, String("subset"), [String("a")], split.copy()).len() == 1, "shorter ones stay in the build jobs")
+    assert(plan_release_shards(true, String("all"), [], split.copy()).len() == 2, "every test gets two shards")
+    assert(plan_release_shards(false, String("none"), [], split).len() == 1, "no tests need none")
     assert(not plan_inline_release(wf.run_ci, wf.mode.copy(), wf.release_shards.copy(), false), "full PR keeps separate shards when not forced inline")
     assert(plan_inline_release(wf.run_ci, wf.mode.copy(), wf.release_shards.copy(), true), "folded PR gate forces full PR inline so Rig gate waits for all tests")
     assert(not plan_inline_release(main_code.run_ci, main_code.mode.copy(), main_code.release_shards.copy(), false), "main push keeps separate shards")
@@ -5666,7 +5783,7 @@ fn source_files_with_inline_tests_build() {
     var dependents = Map<String, List<String>>()
     dependents.insert(String("helper"), [String("tested")])
     dependents.insert(String("plain"), [String("test.suite")])
-    let g = Graph { file_to_mod: file_to_mod, mod_to_file: mod_to_file, imports: imports, dependents: dependents, fixture_seeds: Set<String>() }
+    let g = Graph { file_to_mod: file_to_mod, mod_to_file: mod_to_file, imports: imports, dependents: dependents, fixture_seeds: Set<String>(), sdk_seeds: Set<String>() }
     var helper = Set<String>()
     helper.insert(String("helper"))
     var plain = Set<String>()
@@ -5733,6 +5850,83 @@ fn rig_gate_passes_only_when_each_planned_pr_job_did() {
     assert(not gate_passes(script, ("success", "success", "success", "success"), two, "true", ("", "")), "no plans")
 }
 
+/// Whether Rig gate passes a labelled pull request or a push whose builds passed and whose jobs in
+/// `jobs` ended so, where the plan asked for all of them (`planned`) or for none.
+fn release_gate_passes(script: String, jobs: List<(String, String)>, planned: bool) -> bool {
+    var cmd = Command.new("bash").args(["-c", script.copy()]).env("LINUX_RESULT", "success").env("WINDOWS_RESULT", "success").env("INLINE_REQUIRED", "true").env("INLINE_RESULT", "success")
+    for system in ["LINUX", "WINDOWS"] {
+        cmd = cmd.env("{system}_CALX_SHA", "a1").env("{system}_MODE", "smart").env("{system}_INLINE", "false").env("{system}_SUITES", "true/true")
+    }
+    var results: List<String> = [String("success"), String("success"), String("success")]
+    for i in 0..jobs.len() {
+        let (name, result) = jobs[i].copy()
+        results.push(result.copy())
+        cmd = cmd.env("{name}_PLANNED", bstr(planned)).env("{name}_RESULT", result)
+    }
+    return cmd.env("RESULTS", json_string_array(results)).output()!.status.success()
+}
+
+/// The separate release jobs as release_gate_passes takes them, each ended as `result`.
+fn release_jobs(result: str) -> List<(String, String)> {
+    var out: List<(String, String)> = []
+    for name in ["LINUX_TESTS", "LINUX_CHECKS", "WINDOWS_TESTS", "WINDOWS_CHECKS"] { out.push((String(name), String(result))) }
+    return out
+}
+
+@test
+fn rig_gate_passes_only_when_each_planned_release_job_did() {
+    let names = [("LINUX_TESTS", "release-tests-linux"), ("LINUX_CHECKS", "release-checks-linux"), ("WINDOWS_TESTS", "release-tests-windows"), ("WINDOWS_CHECKS", "release-checks-windows")]
+    // The gate reads each job's own result, and expects it exactly when the job's `if` holds.
+    let rig = read_text(under(String(".github/workflows/rig.yml")))! ?? String()
+    let open = #"${{ "#
+    let close = #" }}"#
+    for (name, job) in names {
+        let (_, after) = rig.split_once("\n  {job}:\n") else panic("rig.yml has no job {job}")
+        let (_, tail) = after.split_once("\n    if: ") else panic("{job} has no if")
+        let (condition, _) = tail.split_once("\n") else panic("{job} ends at its if")
+        assert(rig.contains("\n          {name}_PLANNED: {open}{condition}{close}\n"), "{name}_PLANNED isn't {job}'s if")
+        assert(rig.contains("\n          {name}_RESULT: {open}needs.{job}.result{close}\n"), "{name}_RESULT isn't {job}'s")
+    }
+    if os() == "windows" { return }
+    let script = rig_step_script("Verify rig workflow result")
+    assert(release_gate_passes(script.copy(), release_jobs("success"), true), "every job passed")
+    assert(release_gate_passes(script.copy(), release_jobs("skipped"), false), "the build jobs ran everything")
+    for i in 0..names.len() {
+        for bad in ["failure", "cancelled", "skipped", ""] {
+            var jobs = release_jobs("success")
+            jobs[i].1 = String(bad)
+            assert(not release_gate_passes(script.copy(), jobs, true), "{names[i].1}: {bad}")
+        }
+        for bad in ["failure", "cancelled", ""] {
+            var jobs = release_jobs("skipped")
+            jobs[i].1 = String(bad)
+            assert(not release_gate_passes(script.copy(), jobs, false), "unplanned {names[i].1}: {bad}")
+        }
+    }
+}
+
+@test
+fn rig_gate_says_which_tests_ran_on_windows() {
+    if os() == "windows" { return }
+    let script = rig_step_script("Say which tests ran on Windows")
+    let dir = temp_dir()!
+    for (run_tests, scope, tests, inline, want) in [
+        ("true", "subset", "plugin_world_tools play", "true", "Passed on Windows, in Build release (windows-latest): plugin_world_tools, play."),
+        ("true", "subset", "play", "false", "Passed on Windows, in Release tests (windows-latest): play."),
+        ("true", "all", "", "false", "Every test in src/test/ passed on Windows, in Release tests (windows-latest)."),
+        ("false", "none", "", "true", "No test in src/test/ ran on Windows, as this change needs none."),
+    ] {
+        let summary = path.join(dir.copy(), "summary-{want.len()}")
+        let out = Command.new("bash").args(["-c", script.copy()]).env("RUN_TESTS", run_tests).env("TEST_SCOPE", scope).env("TESTS", tests).env("INLINE", inline).env("TESTS_RESULT", if inline == "true" { "skipped" } else { "success" }).env("GITHUB_STEP_SUMMARY", summary.copy()).output()!
+        assert(out.status.success() and out.text() == "::notice::{want}\n", "{out.text()}{out.error_text()}")
+        assert(read_text(summary)! == some("{want}\n"))
+    }
+    // Tests that were planned and then skipped are no pass.
+    let skipped = Command.new("bash").args(["-c", script]).env("RUN_TESTS", "true").env("TEST_SCOPE", "all").env("TESTS", "").env("INLINE", "false").env("TESTS_RESULT", "skipped").env("GITHUB_STEP_SUMMARY", path.join(dir.copy(), "summary")).output()!
+    assert(not skipped.status.success() and skipped.text().contains("::error::"), skipped.text())
+    remove_dir_all(dir)!
+}
+
 @test
 fn pr_jobs_run_each_planned_test_once() {
     let groups = classify_all_test_groups()
@@ -5770,11 +5964,12 @@ fn pr_jobs_run_every_planned_check() {
     assert(one.server_shards.is_empty() and one.run_unit and not one.run_checks, "a unit test needs only its own job")
     let bot = plan_pr_jobs(compute_pr_plan([String("src/rig/session.calx")], false), groups.copy(), weights.copy())
     assert(bot.run_checks, "the protocol bot builds in the server checks")
-    // Every check alone starts the job that runs it.
+    // Every check alone starts the job that runs it. Tests bring the planner's along (CAL-2941).
     let none_planned = empty_plan(String("test"))
-    for (name, unit) in [("inline", true), ("docs", true), ("rig", true), ("oracle", true), ("packets", false), ("score", false), ("lockstep", false), ("signals", false), ("bot", false)] {
+    for (name, unit) in [("tests", true), ("inline", true), ("docs", true), ("rig", true), ("oracle", true), ("packets", false), ("score", false), ("lockstep", false), ("signals", false), ("bot", false)] {
         var p = none_planned.copy()
         p.run_ci = true
+        p.run_tests = name == "tests"
         p.run_inline_tests = name == "inline"
         p.run_docs = name == "docs"
         p.run_rig_tests = name == "rig"
@@ -5786,7 +5981,9 @@ fn pr_jobs_run_every_planned_check() {
         p.run_bot_build = name == "bot"
         let jobs = plan_pr_jobs(p, groups.copy(), weights.copy())
         assert(jobs.run_unit == unit and jobs.run_checks == not unit, "{name}: unit={jobs.run_unit}, checks={jobs.run_checks}")
+        assert(plan_run_planner_tests(p) == (name == "tests" or name == "oracle"), "{name} and the planner's tests")
     }
+    assert(not plan_run_planner_tests(none_planned), "a skipped run checks nothing")
 }
 
 @test

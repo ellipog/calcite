@@ -1,0 +1,284 @@
+module test.cal_2677
+
+// The hot rows, a short summary of each entity's live row, stay in use while a level's tick is
+// split. A read goes by one only where it'd find the live row: an owner's own rows, and every row
+// between turns, but not another owner's in a turn that reads the cut, nor the entity an arrow or a
+// blast came from, `observe_cause`, which an owner reads as the cut held it even once its cut is
+// closed. They're all made as a tick begins, and a push in place marks one to be sent (CAL-2677).
+//
+// Then a mixed scene with one region and with two, where CALCITE_CHECK_ENTITIES holds every hot row
+// against its live row as each tick begins and each owner's turn ends. With two regions, 1 and 4
+// workers send the same raw play bytes. So does a run where no read goes by a hot row, with one
+// region and with two (CAL-2812).
+
+import nbt.tag.{Tag}
+import std.crypto.{RsaKey}
+import std.pool.{set_workers, workers}
+import test.support.hostile.{Rig, Vanilla, answer, load_vanilla_data, one_player, stopped}
+import world.chunk.{BlockStates}
+import world.collision.{Aabb}
+import world.entities.{Entities}
+import world.living.{LivingFacts}
+import world.mob.{Mob, PIG}
+import world.tnt.{PrimedTnt}
+import world.variants.{MobFacts}
+import worldgen.facts.{Facts}
+
+fn check(good: bool, what: String) {
+    if not good {
+        panic(what)
+    }
+}
+
+fn load_facts(v: Vanilla) -> Facts {
+    let blocks = v.registries.value.find_builtin(String("block"))!
+    let fluids = v.registries.value.find_builtin(String("fluid"))!
+    return Facts.new(v.registries.value.builtin[blocks].copy(), v.registries.value.builtin[fluids].copy(), BlockStates.new([1], [1], 1))!
+}
+
+// Pig 101 of owner 1 and pig 201 of owner 2, with TNT 102 by the first.
+fn made(v: Vanilla, size: usize) -> Entities {
+    let lf = LivingFacts.new(load_facts(v))
+    let mf = MobFacts.vanilla(4, [1], [2])
+    var es = Entities.new()
+    es.add_mob(Mob.made(lf, mf, PIG, 0u32, 101, 1001i64, 2.5, 64.0, 2.5))
+    es.add_tnt(PrimedTnt.primed(102, 1002i64, 4.5, 64.0, 2.5, 0.0, none, 0u32, Tag.Compound(JavaHashMap<String, Tag>())))
+    es.add_mob(Mob.made(lf, mf, PIG, 0u32, 201, 2001i64, 1025.5, 64.0, 2.5))
+    if size > 1 {
+        var homes = Map<i32, usize>()
+        homes.insert(101, 1)
+        homes.insert(102, 1)
+        homes.insert(201, 2)
+        es.migrate(homes, size)
+    }
+    es.set_check_entities(true)
+    return es
+}
+
+// A read of the entity `id` goes by its hot row where `hot`, and finds it in section `x` along.
+fn finds(es: Entities, id: i32, hot: bool, x: i32, when: str) {
+    check(es.reads_hot_for_test(id) == hot, "{when}: a read of {id} goes by its hot row {not hot}, want {hot}")
+    let (at, _, _, _) = es.track_state(id) ?? panic("{when}: no {id}")
+    check(at == x, "{when}: {id} is in section {at}, want {x}")
+}
+
+fn move_to(es: mut Entities, id: i32, x: f64) {
+    var m = es.lend_mob(id) ?? panic("no mob {id}")
+    m.living.body.x = x
+    es.give_back_mob(m)
+}
+
+fn reads(v: Vanilla) {
+    var es = made(v, 3)
+    es.set_portal_cooldown(101, 5)
+    finds(es, 101, false, 0, "changed since its hot row was made")
+    es.begin_tick()
+    es.begin_owner(1)
+    es.read_cut(1)
+    finds(es, 101, true, 0, "owner 1 reading its own")
+    finds(es, 201, false, 64, "owner 1 reading the cut")
+    move_to(mut es, 101, 50.5)
+    finds(es, 101, true, 3, "owner 1 reading its own, moved")
+    es.close_cut()
+    es.end_owner()
+
+    es.begin_owner(2)
+    es.read_cut(2)
+    finds(es, 101, false, 0, "owner 2 reading the cut")
+    finds(es, 201, true, 64, "owner 2 reading its own")
+    es.close_cut()
+    finds(es, 101, true, 3, "owner 2 with its cut closed")
+    // What pig 101 shot or blew up reaches owner 2, whose callback reads the pig as the cut held it.
+    es.observe_cause(some(101))
+    finds(es, 101, false, 0, "owner 2 reading what a shot came from")
+    finds(es, 201, true, 64, "owner 2 reading its own as a shot lands")
+    es.observe_cause(none)
+    finds(es, 101, true, 3, "owner 2 after the shot")
+    es.end_owner()
+
+    finds(es, 101, true, 3, "between turns")
+    // A search of a whole section goes by the hot rows where one entity's read does (CAL-2972).
+    let about = Aabb { min_x: 50.0, min_y: 64.0, min_z: 2.0, max_x: 51.0, max_y: 65.0, max_z: 3.0 }
+    let (found, _, _) = es.finds_for_test(about, -1, [])
+    check(found == [101], "between turns {found} was found where pig 101 went")
+    es.read_cut(1)
+    finds(es, 101, false, 0, "between turns, reading the cut")
+    let (left, _, _) = es.finds_for_test(about, -1, [])
+    check(left == [], "between turns, reading the cut, {left} was found where pig 101 has gone since")
+    es.close_cut()
+    es.end_tick()
+    es.begin_tick()
+    finds(es, 101, true, 3, "as the next tick began")
+    finds(es, 201, true, 64, "as the next tick began")
+    es.end_tick()
+}
+
+// An entity pushed in place is to be sent, `Entity.push` setting `needsSync`, though its chunk
+// doesn't tick.
+fn pushed(v: Vanilla, size: usize) {
+    var es = made(v, size)
+    es.begin_tick()
+    for id in [101, 102, 201] {
+        let (_, _, _, due) = es.track_state(id)!
+        check(es.reads_hot_for_test(id) and not due, "{size} owners: {id} was to be sent before its push")
+    }
+    es.push_entity(101, 0.1, 0.0, 0.0)
+    check(es.push_tnt_free(102, 0.1, 0.0, 0.0), String("the TNT wasn't pushed"))
+    for id in [101, 102] {
+        let (_, _, _, due) = es.track_state(id)!
+        check(due, "{size} owners: {id} isn't to be sent after its push")
+    }
+    let (_, _, _, other) = es.track_state(201)!
+    check(not other, "{size} owners: 201 is to be sent with no push")
+    es.end_tick()
+    // The next tick's start holds each hot row against its row.
+    es.begin_tick()
+    es.end_tick()
+}
+
+// What the player at `x` has about them: a crowd in a pit that push each other and the player,
+// things that move on their own, things that only stand, riders, and TNT that throws them about.
+fn furnish(rig: mut Rig, x: i32) {
+    rig.console("fill {x + 2} -60 2 {x + 5} -59 5 minecraft:glass hollow")
+    for i in 0..14 {
+        rig.console("summon cow {x + 3}.{3 + i % 5} -60 3.{3 + i % 4}")
+    }
+    rig.console("summon pig {x + 3}.5 -60 4.5 \{Passengers:[\{id:\"minecraft:zombie\",IsBaby:1b\}]\}")
+    for i in 0..4 {
+        rig.console("summon item {x - 3}.{i} -58 3 \{Item:\{id:\"minecraft:stone\",count:1\}\}")
+        rig.console("summon experience_orb {x - 5}.{i} -58 3 \{Value:3\}")
+        rig.console("summon falling_block {x - 7} {-50 + i * 2} 3 \{BlockState:\{Name:\"minecraft:sand\"\}\}")
+        rig.console("summon arrow {x - 4} -55 {5 + i} \{Motion:[0.3,0.2,0.0]\}")
+        rig.console("summon armor_stand {x - 6 + i} -60 -4")
+        rig.console("summon block_display {x - 6 + i} -58 -4 \{block_state:\{Name:\"minecraft:stone\"\}\}")
+        rig.console("summon marker {x - 6 + i} -58 -6")
+        rig.console("summon slime {x + 8 + i} -60 -4 \{Size:1\}")
+        rig.console("summon wolf {x + 8} -60 {4 + i}")
+        rig.console("summon villager {x + 8} -60 {10 + i}")
+    }
+    rig.console("summon oak_boat {x - 8} -60 -8")
+    rig.console("summon oak_boat {x - 8}.5 -60 -8.5")
+    rig.console("summon minecart {x - 8} -60 8 \{Passengers:[\{id:\"minecraft:chicken\"\}]\}")
+    rig.console("summon minecart {x - 8}.5 -60 8.5")
+    rig.console("summon interaction {x + 1} -60 -3")
+    rig.console("summon zombie {x + 10} -60 -10")
+    rig.console("summon iron_golem {x + 12} -60 -10")
+    rig.console("summon tnt {x - 4} -60 1 \{fuse:18\}")
+    rig.console("summon tnt {x - 5} -60 1 \{fuse:21\}")
+}
+
+// What each player was sent, and where the mobs ended up.
+struct Run {
+    bytes: List<List<(i32, List<u8>)>>
+    state: String
+}
+
+fn scene(v: Vanilla, rsa: RsaKey, threads: usize, split: bool, hot: bool = true) -> Run {
+    set_workers(threads)
+    let (first, at) = one_player(v, rsa, "cal2677-{threads}-{split}-{hot}", String("Hub"), true, some(100))
+    var rig = first
+    var players: List<usize> = [at]
+    if split {
+        rig.server.enable_live_actors()
+        let far = rig.join(String("Far"), some(200))
+        rig.console(String("tp Far 2000 -60 0"))
+        rig.accept_pending(far)
+        players.push(far)
+    }
+    rig.console(String("time set 18000"))
+    rig.console(String("tp Hub 3.5 -60 3.5"))
+    rig.tick_n(3)
+    let (regions, _) = rig.server.lockstep_region_counts()
+    check(regions == players.len(), "{regions} regions, want {players.len()}")
+    rig.server.check_entities(true)
+    rig.server.set_hot_reads(hot)
+    for c in players {
+        rig.clients[c].play_bytes = some(List<(i32, List<u8>)>())
+    }
+    furnish(mut rig, 0)
+    if split {
+        furnish(mut rig, 2000)
+    }
+    rig.tick_n(60)
+    var state = String()
+    for kind in ["cow", "pig", "wolf", "villager", "slime", "item", "zombie", "iron_golem", "minecart", "oak_boat", "armor_stand"] {
+        state.push_str("{answer(mut rig, "execute as @e[type={kind}] run data get entity @s Pos")}\n")
+    }
+    var bytes = List<List<(i32, List<u8>)>>()
+    for c in players {
+        bytes.push(rig.clients[c].play_bytes.take() ?? List<(i32, List<u8>)>())
+    }
+    stopped(mut rig)
+    return Run { bytes: bytes, state: state }
+}
+
+// A falling block's turn and a resting item's leave their hot rows in use, so what changed in the
+// turn is in them: whether portals take it, `allow_entering_nether_using_portals`, and what it
+// rode. Sand summoned while the rule is off, which turns on as it falls, goes through the portal it
+// reaches.
+fn fast_turns(v: Vanilla, rsa: RsaKey, split: bool, checked: bool) {
+    let (first, _) = one_player(v, rsa, "cal2677-fast-{split}-{checked}", String("Hub"), true, some(100))
+    var rig = first
+    if split {
+        rig.server.enable_live_actors()
+        let far = rig.join(String("Far"), some(200))
+        rig.console(String("tp Far 2000 -60 0"))
+        rig.accept_pending(far)
+    }
+    rig.console(String("tp Hub 8.5 -60 0.5"))
+    rig.tick_n(3)
+    let (regions, _) = rig.server.lockstep_region_counts()
+    check(regions == (if split { 2 } else { 1 }), "{regions} regions with split {split}")
+    rig.server.check_entities(checked)
+    for y in -60..-54 {
+        rig.console("setblock 0 {y} 0 minecraft:nether_portal")
+    }
+    rig.console(String("gamerule allow_entering_nether_using_portals false"))
+    rig.tick()
+    rig.console(String("summon falling_block 0.5 0 0.5 \{BlockState:\{Name:\"minecraft:sand\"\}\}"))
+    rig.console(String("summon item 4.5 0 0.5 \{Item:\{id:\"minecraft:stone\",count:1\}\}"))
+    rig.console(String("summon area_effect_cloud 4.5 0 4.5 \{Duration:4,Passengers:[\{id:\"minecraft:item\",Item:\{id:\"minecraft:dirt\",count:1\}\}]\}"))
+    rig.tick_n(8)
+    rig.console(String("gamerule allow_entering_nether_using_portals true"))
+    var through = false
+    for _ in 0..70 {
+        rig.tick()
+        if answer(mut rig, String("execute in minecraft:the_nether if entity @e[type=falling_block,distance=0..]")).contains("Test passed") {
+            through = true
+            break
+        }
+    }
+    check(through, "split {split}, checked {checked}: the portal didn't take the sand")
+    stopped(mut rig)
+}
+
+fn same(a: Run, b: Run, what: str) {
+    for c in 0..a.bytes.len() {
+        check(not a.bytes[c].is_empty(), "{what}: player {c} was sent nothing")
+        check(a.bytes[c] == b.bytes[c], "{what} sent player {c} different packets, {a.bytes[c].len()} and {b.bytes[c].len()}")
+    }
+    check(a.state == b.state, "{what} left the entities apart:\n{a.state}\n----\n{b.state}")
+}
+
+pub fn main() {
+    let v = load_vanilla_data()
+    reads(v)
+    pushed(v, 1)
+    pushed(v, 3)
+    let rsa = RsaKey.generate(1024)
+    for split in [false, true] {
+        fast_turns(v, rsa, split, false)
+        fast_turns(v, rsa, split, true)
+    }
+    let original = unsafe { workers() }
+    let whole = scene(v, rsa, 1, false)
+    let one = scene(v, rsa, 1, true)
+    let four = scene(v, rsa, 4, true)
+    let whole_rows = scene(v, rsa, 1, false, false)
+    let rows = scene(v, rsa, 1, true, false)
+    set_workers(original)
+    same(one, four, "1 and 4 workers")
+    same(whole, whole_rows, "one region's hot rows and the rows themselves")
+    same(one, rows, "two regions' hot rows and the rows themselves")
+    println("ok")
+}

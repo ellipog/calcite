@@ -34,7 +34,7 @@ Avbryter den aktuella händelsen eller häver avbrottet. En avbruten händelse f
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 75 | 1.0 | region, global, net | ingen | `core` | versionstålig |
+| 75 | 1.0 | region, global, net, server | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_event_cancel(uint64_t ctx, uint32_t cancelled);
@@ -52,7 +52,7 @@ Om den aktuella händelsen hittills är avbruten.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 76 | 1.0 | region, global, net | ingen | `core` | versionstålig |
+| 76 | 1.0 | region, global, net, server | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_event_cancelled(uint64_t ctx);
@@ -62,11 +62,11 @@ Returnerar 1 för ja och 0 för nej.
 
 ## event_set_field
 
-Ändrar ett av den aktuella händelsens ändringsbara fält, som senare hanterare ser, och för en pluginhändelse även dess utlösare. Returnerar `denied` i en hanterare för `observe`, för en pluginhändelses skrivskyddade fält, eller för ett fält som inte längre kan ändras, som en `block_break`s `drops` när en del har spawnat. För en pluginhändelse returneras `not_found` för ett fält som dess schema inte anger och `bad_argument` för ett värde vars NBT-tagg skiljer sig från fältets.
+Ändrar ett av den aktuella händelsens ändringsbara fält, som senare hanterare ser, och för en pluginhändelse även dess utlösare. Returnerar `denied` i en hanterare för `observe`, för en pluginhändelses skrivskyddade fält, eller för ett fält som inte längre kan ändras, som en `block_break`s `drops` när en del har spawnat. För en inbyggd händelse returneras `bad_argument` för ett värde av fel typ eller utanför fältets gränser, och för ett föremål, ensamt eller i en lista, som är ogiltigt eller inte kan sparas, till exempel för att det saknar `id`, är okänt eller har för djupt nästlade data. `drops` i `block_break` kan inte heller ha ett verktyg utan hållbarhet kvar. För en pluginhändelse returneras `not_found` för ett fält som dess schema inte anger och `bad_argument` för ett värde vars NBT-tagg skiljer sig från fältets.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 77 | 1.0 | region, global, net | ingen | `core` | versionstålig |
+| 77 | 1.0 | region, global, net, server | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_event_set_field(uint64_t ctx, const uint8_t* field_ptr, size_t field_len, const uint8_t* value_ptr, size_t value_len);
@@ -104,7 +104,7 @@ Utlöser en pluginhändelse som pluginen definierat, och kör dess prenumeranter
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 79 | 1.0 | region, global | `messaging` | `plugin_events` | versionstålig |
+| 79 | 1.0 | region, global, server | `messaging` | `plugin_events` | versionstålig |
 
 ```c
 int32_t calcite_v1_event_fire(uint64_t ctx, uint32_t event, const uint8_t* payload_ptr, size_t payload_len, uint8_t* out_ptr, size_t out_cap);
@@ -135,3 +135,17 @@ int32_t calcite_v1_event_lookup(uint64_t ctx, const uint8_t* plugin_ptr, size_t 
 | `name` | `str` | Händelsens namn. |
 
 Resultat: `u32`. Händelsens id.
+
+## event_flags
+
+Vad hanteraren kan göra med den aktuella händelsen: om den kan avbryta den eller ändra ett av dess fält, och om den hittills är avbruten. Läs det före en åtgärd som kräver att händelsen avbryts, eftersom vissa händelser inte alltid kan avbrytas, som en `block_break`. En hanterare för `observe` får varken `cancellable` eller `writable`. Returnerar `wrong_phase` utanför en händelsehanterare.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 275 | 1.17 | region, global, net, server | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_event_flags(uint64_t ctx, uint32_t* out);
+```
+
+Resultat: [`enum:EventFlag`](types.md#eventflag). Bitarna i `EventFlag`.

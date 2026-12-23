@@ -58,6 +58,7 @@ import storage.level.{DataPacks, LevelData, VANILLA_FEATURES}
 import storage.symlinks.{AllowList}
 import test.support.hostile.{Client, Rig, answer as console_answer, check_before, chunks_received, load_vanilla_data, open_server_on, packet, stopped}
 import test.support.loopback
+import test.support.plugin_compiler.{has_wasm_ld}
 import test.support.plugin_fixture.{case_workers, closed as client_closed, run_child, run_child_on, system_chats}
 import test.support.plugin_player_input_events.{input_events, input_events_child}
 import world.clocks.{Clocks}
@@ -68,7 +69,7 @@ import world.tickets.{TicketStorage}
 import world.weather.{Weather}
 
 const MIXED: str = #"
-import calcite.{AbiError, DATA_OWNER_GLOBAL, GlobalCtx, LIFETIME_SAVED, LIFETIME_SESSION, LOG_LEVEL_INFO, RegionCtx, STATUS_DENIED, STATUS_NOT_FOUND, World}
+import calcite.{AbiError, DATA_OWNER_GLOBAL, EVENT_FLAG_CANCELLABLE, GlobalCtx, LIFETIME_SAVED, LIFETIME_SESSION, LOG_LEVEL_INFO, RegionCtx, STATUS_DENIED, STATUS_NOT_FOUND, World}
 import calcite.attrs.{Priority, on, plugin}
 import calcite.kit.{Event, to_bytes}
 import std.nbt.{Tag}
@@ -95,6 +96,8 @@ pub struct Mixed {
     up_watch: UpWatch
     down_early: DownEarly
     down_watch: DownWatch
+    broke_early: BrokeEarly
+    broke_watch: BrokeWatch
 }
 
 // These hooks share the existing two event fixtures. Only the lifecycle
@@ -218,8 +221,25 @@ pub fn watch(ctx: RegionCtx, _e: Event) ! AbiError {
     }
 }
 
+// Asks before it acts: a break it can't cancel is left alone, with no call to `event_cancel`.
+@on("block_break", priority: Priority.Early)
+pub fn broke_early(ctx: RegionCtx, _e: Event) ! AbiError {
+    let flags = try ctx.event_flags()
+    if flags & EVENT_FLAG_CANCELLABLE == 0 {
+        try ctx.log(LOG_LEVEL_INFO, "break {flags} left")
+        return
+    }
+    try Event.cancel(ctx, true)
+    try ctx.log(LOG_LEVEL_INFO, "break {flags} cancelled {try ctx.event_flags()}")
+}
+
+@on("block_break", priority: Priority.Observe)
+pub fn broke_watch(ctx: RegionCtx, _e: Event) ! AbiError {
+    try ctx.log(LOG_LEVEL_INFO, "seen {try ctx.event_flags()}")
+}
+
 fn notice(ctx: GlobalCtx, e: Event, name: str) ! AbiError {
-    assert(e.fields.is_empty() and not (try ctx.event_cancelled()))
+    assert(e.fields.is_empty() and not (try ctx.event_cancelled()) and (try ctx.event_flags()) == 0)
     let err(refused) = Event.cancel(ctx, true) else panic("cancelled a notification")
     assert(refused.code == STATUS_DENIED)
     let world = try ctx.world_by_name("minecraft:overworld")
@@ -353,7 +373,7 @@ fn call(ctx: u64, kind: u32, target: u64, len: u32) -> i32 {
 // The net events' first handlers, native on the live server. The porter hooks nothing else, yet
 // its net calls read the directory.
 const PORTER: str = #"
-import calcite.{AbiError, Connection, GlobalCtx, LOG_LEVEL_INFO, NetCtx, Player, PROTOCOL_STATE_LOGIN, STATUS_DENIED}
+import calcite.{AbiError, Connection, EVENT_FLAG_CANCELLED, EVENT_FLAG_WRITABLE, GlobalCtx, LOG_LEVEL_INFO, NetCtx, Player, PROTOCOL_STATE_LOGIN, STATUS_DENIED}
 import calcite.attrs.{Priority, on, plugin}
 import calcite.kit.{Event, to_bytes}
 import std.nbt.{Tag}
@@ -388,6 +408,7 @@ pub fn ping(ctx: NetCtx, e: Event) ! AbiError {
     let protocol: u32? = e.get("protocol")
     let online: i32? = e.get("online")
     let version = protocol ?? 0
+    assert((try ctx.event_flags()) == EVENT_FLAG_WRITABLE, "a ping can be changed, not cancelled")
     let players = match ctx.server_players() {
         ok(list) => "{list.len()}",
         err(f) => "error {f.code}",
@@ -416,6 +437,7 @@ pub fn watch(ctx: NetCtx, e: Event) ! AbiError {
         ok => false,
         err(f) => f.code == STATUS_DENIED,
     }
+    assert((try ctx.event_flags()) & ~EVENT_FLAG_CANCELLED == 0, "an observer changes nothing")
     try ctx.log(LOG_LEVEL_INFO, "observe {text(e, "name")} {text(e, "address")} {try ctx.event_cancelled()} {denied}")
 }
 
@@ -1319,6 +1341,32 @@ fn quit_fields(host: mut PluginHost, fault: bool) {
     assert(not outcome.changed("player") and outcome.field("player") == some(Tag.Long(player)), "player kept")
 }
 
+// `event_flags` says up front what a break's handlers can do about it (CAL-1725): one the server
+// can still take back, one it can't with its XP still to come, and one of which all has spawned.
+fn break_flags(host: mut PluginHost) {
+    let cases: List<(bool, List<String>, str)> = [
+        (true, [], "break 3 cancelled 7, seen 4"),
+        (false, [String("drops")], "break 2 left, seen 0"),
+        (false, [String("drops"), String("xp")], "break 0 left, seen 0"),
+    ]
+    for (cancellable, fixed, wanted) in cases {
+        host.new_tick()
+        var fields = JavaHashMap<String, Tag>()
+        fields.insert(String("drops"), Tag.List([]))
+        fields.insert(String("xp"), Tag.Int(3))
+        let outcome = host.dispatch_break(fields, cancellable, fixed.copy())
+        var lines = List<String>()
+        for n in host.take_notices() {
+            match n {
+                Notice.Log(_, _, text) => lines.push(text.copy()),
+                Notice.Faulted(f) => lines.push("{f.plugin} faulted"),
+                _ => {},
+            }
+        }
+        assert(lines.join(", ") == wanted and outcome.cancelled == cancellable, "break flags, cancellable {cancellable}, fixed {fixed}: {lines}, cancelled {outcome.cancelled}")
+    }
+}
+
 // Reuse the event fixture binaries in a private directory. The SDK observer
 // runs at both ends of each event, and a v1 observer in the middle.
 fn change_lines(host: mut PluginHost) -> List<String> {
@@ -1504,6 +1552,7 @@ fn exercise(dir: String) {
     assert(host.listens(EVENT_PLAYER_MOVE_BLOCK), "zeta still subscribes to moves")
     quit_fields(mut host, false)
     quit_fields(mut host, true)
+    break_flags(mut host)
     host.shutdown()
     assert(not host.dispatch_event(EVENT_PLAYER_MOVE_BLOCK, SCOPE_REGION, input), "unloaded")
     assert(not host.listens(EVENT_PLAYER_MOVE_BLOCK) and host.hooks.is_empty(), "unloaded hooks")
@@ -1670,7 +1719,10 @@ import std.nbt.{Tag}
 @plugin(id: "pulse")
 pub struct Pulse {
     beginning: Beginning
+    began: Began
     finished: Finished
+    each_region: EachRegion
+    once_a_tick: OnceATick
     observed: Observed
 }
 
@@ -1684,6 +1736,14 @@ pub fn beginning(ctx: GlobalCtx, e: Event) ! AbiError {
     let n = try time_field(e)
     assert((try ctx.server_tick()) == n)
     try ctx.log(LOG_LEVEL_INFO, "start {n}")
+}
+
+@on("tick_start", priority: Priority.Observe)
+pub fn began(token: u64, e: Event) ! AbiError {
+    assert(u32.wrap((token >> 56) & 15) == SCOPE_GLOBAL)
+    let ctx = GlobalCtx { token: token }
+    let n = try time_field(e)
+    try ctx.log(LOG_LEVEL_INFO, "began {n}")
 }
 
 // Loading is deliberately asynchronous. The owner may read a state or see an unloaded chunk.
@@ -1733,6 +1793,17 @@ pub fn finished(token: u64, e: Event) ! AbiError {
         assert(scope == SCOPE_GLOBAL)
         try ctx.log(LOG_LEVEL_INFO, "global {n}")
     }
+}
+
+// With a context, a handler gets only the calls of its own scope.
+@on("tick_end", priority: Priority.Late)
+pub fn each_region(ctx: RegionCtx, e: Event) ! AbiError {
+    try ctx.log(LOG_LEVEL_INFO, "region {try time_field(e)}")
+}
+
+@on("tick_end", priority: Priority.Late)
+pub fn once_a_tick(ctx: GlobalCtx, e: Event) ! AbiError {
+    try ctx.log(LOG_LEVEL_INFO, "once {try time_field(e)}")
 }
 
 @on("tick_end", priority: Priority.Observe)
@@ -1803,16 +1874,16 @@ fn edge_tick(rig: mut Rig, expected: String) {
 // While frozen, two steps have the same game time but a different owner snapshot.
 fn edge_expectations() -> List<String> {
     var lines: List<String> = [
-        "start 100, global 101, observe 101",
-        "start 101, faulted misfire, global 102, observe 102",
-        "start 102, global 103, observe 103",
-        "start 103, west 104, observe 104, east 104, observe 104, global 104, observe 104",
-        "start 104, west 104, observe 104, east 104, observe 104, global 104, observe 104",
-        "start 104, both 104, observe 104, global 104, observe 104",
+        "start 100, began 100, global 101, once 101, observe 101",
+        "start 101, began 101, faulted misfire, global 102, once 102, observe 102",
+        "start 102, began 102, global 103, once 103, observe 103",
+        "start 103, began 103, west 104, region 104, observe 104, east 104, region 104, observe 104, global 104, once 104, observe 104",
+        "start 104, began 104, west 104, region 104, observe 104, east 104, region 104, observe 104, global 104, once 104, observe 104",
+        "start 104, began 104, both 104, region 104, observe 104, global 104, once 104, observe 104",
     ]
-    for n in 104..117 { lines.push("start {n}, global {n + 1}, observe {n + 1}") }
-    lines.push("start 117")
-    lines.push("start 117")
+    for n in 104..117 { lines.push("start {n}, began {n}, global {n + 1}, once {n + 1}, observe {n + 1}") }
+    lines.push("start 117, began 117")
+    lines.push("start 117, began 117")
     return lines
 }
 
@@ -1890,7 +1961,7 @@ fn tick_edges(prebuilt: String?, publish: String?) {
             }
             copy_dir_all(join(root.copy(), name.copy()), plugins.copy())!
         } else {
-            if wasm and ((variable("CALCITE_WASMTIME") == none and variable("CI") == none) or which("wasm-ld") == none) {
+            if wasm and ((variable("CALCITE_WASMTIME") == none and variable("CI") == none) or not has_wasm_ld()) {
                 remove_dir_all(dir)!
                 println("WASM tick_end checks skipped: need wasm-ld and Wasmtime")
                 continue
@@ -2275,7 +2346,7 @@ fn chunk_cases(prebuilt: String?, publish: String?) {
         let kind = if wasm { String("chunks-wasm") } else { String("chunks-native") }
         if let root = prebuilt {
             if wasm and not is_dir(join(root.copy(), kind.copy())) { continue }
-        } else if wasm and (which("wasm-ld") == none or (variable("CALCITE_WASMTIME") == none and variable("CI") == none)) {
+        } else if wasm and (not has_wasm_ld() or (variable("CALCITE_WASMTIME") == none and variable("CI") == none)) {
             continue
         }
         let dir = temp_dir()!
@@ -3566,7 +3637,7 @@ fn flooded(dir: String) {
 
 // The calls on the clock tape `bytes`, and how many of them were given no time: skipped, as a
 // flooding client's past its part are. A call whose turn took a run ahead is a kind of its own
-// (CAL-2551); a gate holds a bool; `CPU_MARK`, nothing.
+// (CAL-2551); a gate holds a bool; the marks it begins with, nothing.
 fn untimed_calls(bytes: own List<u8>) -> (usize, usize) {
     var r = Reader.new(bytes)
     var calls = 0usize
@@ -3595,7 +3666,7 @@ fn warden_replayed(dir: String) {
     let log = read(join(dir.copy(), "warden.log"))!
     var probe = Link.replay(log.copy())!
     // Made charging CPU time, the recording says so, and its replay charges it too.
-    assert(probe.clocks_begin_with(CPU_MARK), "the recording's tape doesn't begin with its CPU mark")
+    assert(probe.clocks_begin_with([CPU_MARK]), "the recording's tape doesn't begin with its CPU mark")
     let kept = probe.take_clocks() else panic("the recording kept no record of its clock")
     let (calls, skipped) = untimed_calls(kept)
     assert(skipped > 0 and skipped < calls, "of the recording's {calls} taped calls, {skipped} were skipped")
@@ -3615,7 +3686,7 @@ fn kick_watchers(prebuilt: String?, publish: String?) {
         let name = "kickwatch-{kind}"
         if let root = prebuilt {
             if wasm and not is_dir(join(root.copy(), name.copy())) { continue }
-        } else if wasm and ((variable("CALCITE_WASMTIME") == none and variable("CI") == none) or which("wasm-ld") == none) {
+        } else if wasm and ((variable("CALCITE_WASMTIME") == none and variable("CI") == none) or not has_wasm_ld()) {
             continue
         }
         let dir = temp_dir()!
@@ -3798,7 +3869,7 @@ fn chat_watch(dir: String) {
 fn chat_watches(prebuilt: String?, publish: String?) {
     for wasm in [false, true] {
         let key = if wasm { "chatwatch-wasm" } else { "chatwatch-native" }
-        if wasm and prebuilt == none and ((variable("CALCITE_WASMTIME") == none and variable("CI") == none) or which("wasm-ld") == none) { continue }
+        if wasm and prebuilt == none and ((variable("CALCITE_WASMTIME") == none and variable("CI") == none) or not has_wasm_ld()) { continue }
         let dir = temp_dir()!
         let plugins = join(dir.copy(), "plugins")
         if let root = prebuilt {
@@ -4042,7 +4113,7 @@ fn handshake_watches(prebuilt: String?, publish: String?) {
         let name = "handshake-{kind}"
         if let root = prebuilt {
             if wasm and not is_dir(join(root.copy(), name.copy())) { continue }
-        } else if wasm and ((variable("CALCITE_WASMTIME") == none and variable("CI") == none) or which("wasm-ld") == none) {
+        } else if wasm and ((variable("CALCITE_WASMTIME") == none and variable("CI") == none) or not has_wasm_ld()) {
             continue
         }
         let dir = temp_dir()!
@@ -4599,7 +4670,7 @@ fn gates(prebuilt: String?, publish: String?) {
         make_dir_all(plugins.copy())!
         copy_dir_all("plugins/sdk", join(dir.copy(), "sdk"))!
         // As the WASM event checks decide, so the workers have Wasmtime where it's WASM.
-        let wasm = which("wasm-ld") != none and (variable("CALCITE_WASMTIME") != none or variable("CI") != none)
+        let wasm = has_wasm_ld() and (variable("CALCITE_WASMTIME") != none or variable("CI") != none)
         if not wasm { println("the net events' keeper runs native: need wasm-ld and Wasmtime") }
         build(dir.copy(), calx.copy(), "porter", PORTER, "", false, caps: "\"events\", \"modded_clients\"")
         build(dir.copy(), calx, "keeper", KEEPER, "[dependencies]\nporter = \"*\"", wasm)
@@ -4919,7 +4990,7 @@ pub fn run_events(part: EventSteps) {
                 println("WASM event checks skipped: no prebuilt WASM fixtures")
                 continue
             }
-        } else if wasm and ((variable("CALCITE_WASMTIME") == none and variable("CI") == none) or which("wasm-ld") == none) {
+        } else if wasm and ((variable("CALCITE_WASMTIME") == none and variable("CI") == none) or not has_wasm_ld()) {
             println("WASM event checks skipped: need wasm-ld and Wasmtime")
             continue
         }

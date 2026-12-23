@@ -26,7 +26,7 @@ import random.source.{RandomSource}
 import world.collision.{Aabb, CollisionBlocks, PathCalls, PathSubject}
 import world.entity_facts.{COMPUTATION_LAND, COMPUTATION_WATER, PATH_BIG_MOBS_CLOSE_TO_DANGER, PATH_BLOCKED, PATH_BREACH, PATH_AVOID_IN_AIR, PATH_DAMAGING, PATH_DOOR_IRON_CLOSED, PATH_DOOR_OPEN, PATH_DOOR_WOOD_CLOSED, PATH_FENCE, PATH_FIRE, PATH_LAVA, PATH_OPEN, PATH_POWDER_SNOW, PATH_RAIL, PATH_STICKY, PATH_DROP_DOWN, PATH_UNPASSABLE_RAIL, PATH_WALKABLE, PATH_WALKABLE_DOOR, PATH_WATER, PATH_WATER_BORDER, path_maluses}
 import world.movement.{MovementStates, Mover, moved}
-import world.paths.{FloorSlot, HashSlot, PathSearchScratch, PathStates, PathTypeCache, TypeSlot, state_at}
+import world.paths.{FloorSlot, HashSlot, PathSearchScratch, PathStates, PathTypeCache, STEP_CLOSED, STEP_DIAGONAL, STEP_RAISED, STEP_SHUT, STEP_SIDE, TypeSlot, TypedPlace, STEP_VERTICAL, state_at}
 import worldgen.facts.{BlockSet, EMPTY_FLUID, Facts, LAVA_FLUID}
 
 fn filled_hash(n: usize) -> List<HashSlot> {
@@ -377,17 +377,49 @@ fn partial(t: u8) -> bool {
 /// than `max_length` from the mob, and a target is reached by a node within `reach` of it.
 /// `targets` are in the order vanilla's map of them goes over them, which for one is no matter.
 /// A flying search draws the places it may start at from `random`, the mob's, where it can't start
-/// where it is.
+/// where it is. Where `cache` keeps one mob's searches, `keep_searches`, it goes by what the ones before
+/// it found of the same nodes (CAL-2756), and finds the same path.
 pub fn find_path<B: CollisionBlocks, R: RandomSource>(p: PathStates, m: MovementStates, f: Facts, blocks: B, cache: mut PathTypeCache, random: mut R, mob: own Seeker, min_y: i32, targets: List<(i32, i32, i32)>, max_length: f32, reach: i32, max_visited: i32, multiplier: f32) -> Path? {
     if targets.is_empty() {
         return none
     }
     var scratch = cache.take_scratch()
-    scratch.reset()
+    let keeps = scratch.kept.on
+    if keeps {
+        cache.account_reads(scratch.kept.search, false)
+        scratch.kept.search += 1
+        scratch.kept.order = 0
+    } else {
+        scratch.reset()
+    }
     var s = Search.new(f, p, mob, min_y, scratch)
     let found = s.find(p, m, blocks, mut cache, mut random, targets, max_length, reach, max_visited, multiplier)
     cache.put_scratch(s.scratch)
+    if keeps {
+        cache.account_reads(0, true)
+    }
     return found
+}
+
+/// Whether two searches found the same path and left the same of each of its nodes (CAL-2756). Where a
+/// node keeps the one before it isn't compared, as that's its place among all the nodes its search kept,
+/// which are more where searches share them, and the path itself has them in order.
+pub fn same_found(a: Path?, b: Path?) -> bool {
+    let p = a else return b == none
+    let q = b else return false
+    if p.reached != q.reached or p.target != q.target or p.dist_to_target != q.dist_to_target or p.nodes.len() != q.nodes.len() {
+        return false
+    }
+    for i in 0..p.nodes.len() {
+        var n = p.nodes[i]
+        var o = q.nodes[i]
+        n.came_from = none
+        o.came_from = none
+        if n != o {
+            return false
+        }
+    }
+    return true
 }
 
 pub struct PricedNodes {
@@ -576,6 +608,9 @@ impl Search {
                     break
                 }
                 if cur.key == h {
+                    if self.scratch.kept.on {
+                        self.start_over(usize(cur.val))
+                    }
                     return usize(cur.val)
                 }
                 s = (s + 1) & mask
@@ -606,11 +641,33 @@ impl Search {
         self.scratch.node_h.push(0.0f32)
         self.scratch.node_f.push(0.0f32)
         self.scratch.node_from.push(-1)
+        if self.scratch.kept.on {
+            self.scratch.kept.node_search.push(self.scratch.kept.search)
+            self.scratch.kept.node_near.push(-1)
+        }
         unsafe {
             self.scratch.hash_slots.as_mut_ptr().add(s).write(HashSlot { key: h, gen: gen, val: u32.wrap(i) })
         }
         self.scratch.hash_len += 1
         return i
+    }
+
+    // Sets the node `n` an earlier search made as `getNode` makes one, where this one hasn't reached
+    // it yet (CAL-2756).
+    fn start_over(mut self, n: usize) {
+        if self.scratch.kept.node_search[n] == self.scratch.kept.search {
+            return
+        }
+        self.scratch.kept.node_search[n] = self.scratch.kept.search
+        self.scratch.node_kind[n] = PATH_BLOCKED
+        self.scratch.node_malus[n] = 0.0f32
+        self.scratch.node_closed[n] = 0u8
+        self.scratch.node_walked[n] = 0.0f32
+        self.scratch.node_heap_at[n] = -1
+        self.scratch.node_g[n] = 0.0f32
+        self.scratch.node_h[n] = 0.0f32
+        self.scratch.node_f[n] = 0.0f32
+        self.scratch.node_from[n] = -1
     }
 
     fn find_by_hash(self, h: i32) -> usize {
@@ -628,7 +685,17 @@ impl Search {
 
     // `PathFinder.findPath`'s search, once the mob's node is found.
     fn find<B: CollisionBlocks, R: RandomSource>(mut self, p: PathStates, m: MovementStates, blocks: B, cache: mut PathTypeCache, random: mut R, targets: List<(i32, i32, i32)>, max_length: f32, reach: i32, max_visited: i32, multiplier: f32) -> Path? {
+        // Kept searches all start from the same node, asking for the same places (CAL-2756).
+        let first_kept = self.scratch.kept.on and self.scratch.kept.near.is_empty()
+        if first_kept {
+            self.scratch.kept.record()
+        }
         let from = if self.mob.flying { self.fly_start(p, blocks, mut cache, mut random) } else if self.mob.swimming { self.swim_start() } else { self.start(p, blocks, mut cache) }
+        if first_kept {
+            _ = self.scratch.kept.recorded()
+        } else if self.scratch.kept.on {
+            self.scratch.kept.near[0].search = self.scratch.kept.search
+        }
         var ts = List<Target>()
         ts.reserve(targets.len())
         for (x, y, z) in targets {
@@ -1453,12 +1520,28 @@ impl Search {
                     break
                 }
                 if cur.key == key {
+                    if self.scratch.kept.recording {
+                        self.scratch.kept.asks.push(cur.at)
+                    }
                     return cur.val
                 }
                 s = (s + 1) & mask
             }
         }
+        var at = 0u16
+        let reads_from = cache.reads_held()
         let t = self.type_of_mob(p, blocks, mut cache, x, y, z)
+        if self.scratch.kept.on {
+            if self.scratch.kept.typed.len() > usize(u16.MAX) {
+                cache.doubt_kept()
+            } else {
+                at = u16.wrap(self.scratch.kept.typed.len())
+                self.scratch.kept.typed.push(TypedPlace { from: reads_from, to: cache.reads_held() })
+            }
+            if self.scratch.kept.recording {
+                self.scratch.kept.asks.push(at)
+            }
+        }
         if (self.scratch.type_len + 1) * 2 >= cap {
             self.grow_types()
             cap = self.scratch.type_slots.len()
@@ -1472,7 +1555,7 @@ impl Search {
             }
         }
         unsafe {
-            self.scratch.type_slots.as_mut_ptr().add(s).write(TypeSlot { key: key, gen: gen, val: t })
+            self.scratch.type_slots.as_mut_ptr().add(s).write(TypeSlot { key: key, gen: gen, at: at, val: t })
         }
         self.scratch.type_len += 1
         return t
@@ -1675,6 +1758,84 @@ impl Search {
     // let it, stepping up as far as the mob steps where the block above it doesn't stop it and
     // it isn't on honey.
     fn neighbours<B: CollisionBlocks>(mut self, p: PathStates, m: MovementStates, blocks: B, cache: mut PathTypeCache, cur: usize) {
+        if self.scratch.kept.on {
+            self.scratch.kept.order += 1
+            let near = self.scratch.kept.node_near[cur]
+            if near >= 0 {
+                self.neighbours_again(cur, usize.wrap(near))
+            } else {
+                self.scratch.kept.record()
+                self.find_neighbours(p, m, blocks, mut cache, cur)
+                self.scratch.kept.node_near[cur] = i32.wrap(self.scratch.kept.recorded())
+            }
+        } else {
+            self.find_neighbours(p, m, blocks, mut cache, cur)
+        }
+        if self.mob.frog and self.mob.amphibious {
+            // Preferring shallow water, each in water more than 10 under the sea level a step
+            // dearer, each time it's found (CAL-207).
+            let shallow_y = self.mob.sea_level - 10
+            for k in 0..self.around_len {
+                let i = self.around[k]
+                if self.scratch.node_kind[i] == PATH_WATER and self.scratch.node_y[i] < shallow_y {
+                    self.scratch.node_malus[i] = self.scratch.node_malus[i] + 1.0f32
+                }
+            }
+        }
+    }
+
+    // `getNeighbors` of a node an earlier search of its mob went on from, whose steps `near` has
+    // (CAL-2756): each node's type and malus set again and each looked at again, in the same order. What
+    // the steps are follows from the blocks and the mob alone, as whether a node there costs less than 0
+    // does; whether it's closed doesn't.
+    fn neighbours_again(mut self, cur: usize, near: usize) {
+        self.scratch.kept.near[near].search = self.scratch.kept.search
+        self.scratch.kept.near[near].order = self.scratch.kept.order
+        let cur_malus_neg = self.scratch.node_malus[cur] < 0.0f32
+        for j in self.scratch.kept.near[near].steps_from..self.scratch.kept.near[near].steps_to {
+            let step = self.scratch.kept.steps[j]
+            let i = usize(step.node)
+            if step.what == STEP_RAISED {
+                self.start_over(i)
+                self.scratch.node_kind[i] = step.kind
+                if step.cost > self.scratch.node_malus[i] {
+                    self.scratch.node_malus[i] = step.cost
+                }
+                continue
+            }
+            if step.what == STEP_SHUT or step.what == STEP_CLOSED {
+                self.start_over(i)
+                self.scratch.node_kind[i] = step.kind
+                self.scratch.node_malus[i] = step.cost
+                if step.what == STEP_CLOSED {
+                    self.scratch.node_closed[i] = 1u8
+                }
+                continue
+            }
+            let goes = if step.what == STEP_SIDE {
+                self.side_open(i, cur_malus_neg)
+            } else if step.what == STEP_DIAGONAL {
+                self.diagonal_open(i)
+            } else {
+                self.vertical(cur, some(i))
+            }
+            if goes {
+                self.around[self.around_len] = i
+                self.around_len += 1
+            }
+        }
+    }
+
+    fn side_open(self, i: usize, cur_malus_neg: bool) -> bool {
+        return self.scratch.node_closed[i] == 0 and (self.scratch.node_malus[i] >= 0.0f32 or cur_malus_neg)
+    }
+
+    fn diagonal_open(self, i: usize) -> bool {
+        return self.scratch.node_closed[i] == 0 and self.scratch.node_kind[i] != PATH_WALKABLE_DOOR and self.scratch.node_malus[i] >= 0.0f32
+    }
+
+    // `neighbours` of a node, found.
+    fn find_neighbours<B: CollisionBlocks>(mut self, p: PathStates, m: MovementStates, blocks: B, cache: mut PathTypeCache, cur: usize) {
         let cx = self.scratch.node_x[cur]
         let cy = self.scratch.node_y[cur]
         let cz = self.scratch.node_z[cur]
@@ -1691,7 +1852,8 @@ impl Search {
             let n = self.accepted(p, m, blocks, mut cache, cx + step_x(d), cy, cz + step_z(d), jump, height, d, here)
             if let i = n {
                 self.sides[usize.wrap(d)] = i32.wrap(i)
-                if self.scratch.node_closed[i] == 0 and (self.scratch.node_malus[i] >= 0.0f32 or cur_malus_neg) {
+                self.scratch.kept.step(i, STEP_SIDE, 0, 0.0f32)
+                if self.side_open(i, cur_malus_neg) {
                     self.around[self.around_len] = i
                     self.around_len += 1
                 }
@@ -1704,7 +1866,8 @@ impl Search {
             if self.diagonal_between(cur, self.sides[usize.wrap(d)], self.sides[usize.wrap(second)]) {
                 let n = self.accepted(p, m, blocks, mut cache, cx + step_x(d) + step_x(second), cy, cz + step_z(d) + step_z(second), jump, height, d, here)
                 if let i = n {
-                    if self.scratch.node_closed[i] == 0 and self.scratch.node_kind[i] != PATH_WALKABLE_DOOR and self.scratch.node_malus[i] >= 0.0f32 {
+                    self.scratch.kept.step(i, STEP_DIAGONAL, 0, 0.0f32)
+                    if self.diagonal_open(i) {
                         self.around[self.around_len] = i
                         self.around_len += 1
                     }
@@ -1717,26 +1880,19 @@ impl Search {
             // trapdoor's (CAL-175).
             let up = self.accepted(p, m, blocks, mut cache, cx, cy + 1, cz, if jump > 1 { jump - 1 } else { 0 }, height, UP_STEP, here)
             let down = self.accepted(p, m, blocks, mut cache, cx, cy - 1, cz, jump, height, DOWN_STEP, here)
-            if self.vertical(cur, up) {
-                if let i = up {
+            if let i = up {
+                self.scratch.kept.step(i, STEP_VERTICAL, 0, 0.0f32)
+                if self.vertical(cur, up) {
                     self.around[self.around_len] = i
                     self.around_len += 1
                 }
             }
-            if self.vertical(cur, down) and here != PATH_DROP_DOWN {
-                if let i = down {
-                    self.around[self.around_len] = i
-                    self.around_len += 1
-                }
-            }
-            if self.mob.frog {
-                // Preferring shallow water, each in water more than 10 under the sea level a step
-                // dearer, each time it's found (CAL-207).
-                let shallow_y = self.mob.sea_level - 10
-                for k in 0..self.around_len {
-                    let i = self.around[k]
-                    if self.scratch.node_kind[i] == PATH_WATER and self.scratch.node_y[i] < shallow_y {
-                        self.scratch.node_malus[i] = self.scratch.node_malus[i] + 1.0f32
+            if let i = down {
+                if here != PATH_DROP_DOWN {
+                    self.scratch.kept.step(i, STEP_VERTICAL, 0, 0.0f32)
+                    if self.vertical(cur, down) {
+                        self.around[self.around_len] = i
+                        self.around_len += 1
                     }
                 }
             }
@@ -1890,6 +2046,7 @@ impl Search {
         if cost > self.scratch.node_malus[n] {
             self.scratch.node_malus[n] = cost
         }
+        self.scratch.kept.step(n, STEP_RAISED, t, cost)
         return n
     }
 
@@ -1898,6 +2055,7 @@ impl Search {
         let n = self.node(x, y, z)
         self.scratch.node_kind[n] = PATH_BLOCKED
         self.scratch.node_malus[n] = -1.0f32
+        self.scratch.kept.step(n, STEP_SHUT, PATH_BLOCKED, -1.0f32)
         return n
     }
 
@@ -1907,6 +2065,7 @@ impl Search {
         self.scratch.node_closed[n] = 1u8
         self.scratch.node_kind[n] = t
         self.scratch.node_malus[n] = DEFAULT_MALUSES[usize(t)]
+        self.scratch.kept.step(n, STEP_CLOSED, t, DEFAULT_MALUSES[usize(t)])
         return n
     }
 
@@ -1939,7 +2098,7 @@ impl Search {
     // world border, `noBorderCollision` (CAL-490, CAL-1481).
     fn collides<B: CollisionBlocks>(self, m: MovementStates, blocks: B, b: Aabb) -> bool {
         let mover = Mover { y: self.mob.y, fall: self.mob.fall, walks_on_snow: self.mob.walks_on_snow, stands_on_lava: self.mob.on_lava }
-        if not m.colliders(self.f, blocks, b, mover).is_empty() {
+        if m.has_collider(self.f, blocks, b, mover) {
             return true
         }
         return self.meets_border(b)

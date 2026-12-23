@@ -14,7 +14,7 @@ description: Finn, installer, oppdater, fjern og angre plugins med /plugin.
 | `/plugin list` eller `/plugin` | Viser de installerte pluginene: versjonene, hvilke som har en oppdatering, hvilke butikken har trukket tilbake, og hva som venter på omstart |
 | `/plugin browse [<page>]` | Viser pluginene i butikken |
 | `/plugin search <words>` | Søker i butikken. Skriv `--page 2` til slutt for neste side |
-| `/plugin info <id>` | Viser versjonene av en plugin, hva den virker med, hva den trenger og hva den ber om |
+| `/plugin info <id>` | Viser utvikleren og versjonene av en plugin, hva den virker med, hva den trenger og hva den ber om |
 | `/plugin install <id>[@<version>]` | Installerer en plugin i nyeste versjon for serveren din, med mindre du velger en annen |
 | `/plugin update check` | Viser hvilke oppdateringer som finnes |
 | `/plugin update <id>`, `/plugin update all` | Oppdaterer én plugin eller alle |
@@ -41,6 +41,7 @@ Bare en rollback starter serveren på nytt av seg selv. Ellers bruker du `/resta
 
 - **Andre plugins den trenger**, installeres sammen med den, i versjoner som fungerer sammen, og nevnes først. Finnes det ingen versjoner som passer både serveren din og hverandre, installeres ingenting.
 - **Hva den ber om**, får du vite før filen legges inn. Ved en oppdatering nevnes bare det versjonen du har, ikke ba om.
+- **En versjon som trenger en nyere Calcite**, installeres ikke. Serveren sier fra, og bruker den nyeste versjonen din Calcite støtter, hvis det finnes en. Bruk `/update` for å få en nyere Calcite.
 - **Med `require-trusted-plugins=true`** sier serveren fra hvis pluginen ikke lastes inn før du legger den til i `trusted-plugins`, eller hvilke rettigheter du må gi den. Se [Plugins](configuration.md#plugins).
 
 Alt kommer fra den offisielle butikken. Serveren sjekker signaturen til butikken og SHA-256 for filen før den legger inn en plugin, og sjekken kan ikke hoppes over. Har du satt opp en egen [pluginkatalog](configuration.md#the-plugin-directory), installerer ikke `/plugin` fra den. Bruk `/update --plugins` i stedet.

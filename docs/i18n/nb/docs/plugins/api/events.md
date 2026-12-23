@@ -182,7 +182,7 @@ En kommando skal kjøres fra en spiller i spillerens region eller fra konsollen 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | nei | Spilleren som sendte kommandoen. Utelates for konsollen. Valgfritt. |
-| `command` | `str` | ja | Kommandoen uten `/`. |
+| `command` | `str` | ja | Kommandoen uten den `/`-en en spiller taster inn. En som er endret til å begynne med `/`, kjøres bare hvis en plugin har en kommando med det navnet, for eksempel `//set`. Ellers forkastes den. |
 
 ## player_interact_block
 
@@ -377,7 +377,7 @@ En entitet ble fjernet fordi den ble drept, forkastet eller despawnet. Serveren 
 
 ## entity_damage
 
-En entitet skal ta skade. Serveren utløser ikke denne hendelsen ennå.
+En spiller eller en mob er i ferd med å bli skadet. Avbryter du, er det som om treffet aldri kom.
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
@@ -388,8 +388,8 @@ En entitet skal ta skade. Serveren utløser ikke denne hendelsen ennå.
 | `entity` | [`handle:entity`](README.md#handles) | nei | Entiteten. |
 | `source` | [`handle:registry_entry`](README.md#handles) | nei | Skadetype. |
 | `attacker` | [`handle:entity`](README.md#handles) | nei | Entiteten som angriper, hvis det er en. Valgfritt. |
-| `amount` | `f32` | ja | Skaden før rustning. |
-| `knockback` | `f64` | ja | Styrken på knockback. |
+| `amount` | `f32` | ja | Skaden før skjold og rustning. I ventetiden mellom skader er det bare det som overstiger forrige treff. Et endelig tall på minst 0. |
+| `knockback` | `f64` | ja | Styrken på skyvet som følger med skaden. Et endelig tall på minst 0. |
 
 ## entity_death
 
@@ -412,7 +412,7 @@ En mob døde.
 
 ## entity_heal
 
-En spiller er i ferd med å få tilbake helse. Andre entiteter utløser den ikke ennå.
+En spiller eller en mob er i ferd med å få tilbake helse.
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
@@ -451,7 +451,7 @@ Før en effekt fra en eliksir eller et item som forbrukes, gis til én mottaker.
 
 ## projectile_hit
 
-Et prosjektil traff en entitet eller blokk. Avbryter du, fortsetter det gjennom. Serveren utløser ikke denne hendelsen ennå.
+Et prosjektil er i ferd med å treffe en entitet eller en blokk. Avbryter du et treff på en entitet, flyr det videre forbi den. Avbryter du et treff på en blokk, forblir blokken som den er, og prosjektilet gjør ikke det det ellers ville gjort der.
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
@@ -497,7 +497,7 @@ En mob velger et nytt mål. Serveren utløser ikke denne hendelsen ennå.
 
 ## portal_use
 
-En spiller er på vei gjennom en portal, før utgangen bygges. Andre entiteter utløser den ikke ennå.
+En spiller eller en annen entitet er på vei gjennom en portal, før utgangen bygges.
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
@@ -507,7 +507,7 @@ En spiller er på vei gjennom en portal, før utgangen bygges. Andre entiteter u
 | --- | --- | --- | --- |
 | `entity` | [`handle:entity`](README.md#handles) | nei | Entiteten. |
 | `from` | [`handle:world`](README.md#handles) | nei | Verdenen den forlater. |
-| `to` | [`handle:world`](README.md#handles) | nei | Verdenen spilleren skal til. |
+| `to` | [`handle:world`](README.md#handles) | nei | Verdenen den skal til. |
 
 ## chunk_load
 
@@ -599,11 +599,11 @@ Været i en verden endres.
 
 ## tick_start
 
-En tick starter. En regionhåndterer kan abonnere, men foreløpig utløser serveren hendelsen bare i den globale fasen.
+En tick starter.
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 39 | 1.0 | region, global | nei | `core` |
+| 39 | 1.0 | global | nei | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |

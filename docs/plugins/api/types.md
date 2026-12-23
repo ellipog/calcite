@@ -128,6 +128,15 @@ When a handler runs among others for the same event or packet. Within a priority
 | `late` | 2 | After `normal`. Can change and cancel the outcome. |
 | `observe` | 3 | Last, seeing the final outcome. Can't change it. |
 
+### CommandAnswer
+
+What a plugin's command call returns when it didn't fail.
+
+| Value | Number | Means |
+| --- | --- | --- |
+| `done` | 0 | It ran, as any other value of zero or more says. |
+| `unknown` | 1313820229 | There's no such command for whoever gave it, who gets the server's own answer for an unknown command. It's a number nobody returns by accident. |
+
 ### PermissionDefault
 
 Who has a permission node when no permission provider says otherwise.
@@ -140,6 +149,7 @@ Who has a permission node when no permission provider says otherwise.
 | `op_level_3` | 3 | Operators of level 3 and up. |
 | `op_level_4` | 4 | Operators of level 4. |
 | `nobody` | 5 | No one, until granted. |
+| `not_op` | 6 | Every player who isn't an operator. |
 
 ### DataOwner
 
@@ -302,7 +312,7 @@ Why the host calls a plugin's `calcite_v1_on_call`. The input, if any, is read w
 | `reload` | 9 | The plugin was reloaded live, after its new version's `calcite_v1_on_load` succeeded and it took over. The target is 0 and the input the version it replaced, as UTF-8. |
 | `rpc` | 10 | A management server client called a method registered with `rpc_register`. The target is the method handle and the input the request's `params` as JSON text, empty when it has none. The result, set with `invocation_output`, is JSON text, and none answers `null`. A negative status answers error -32603, with the output text, at most 1 KiB, as its `data`, and isn't a fault, as a service's failure isn't; a panic or a budget stop answers it with no `data`. |
 | `callback` | 11 | A custom block's or entity type's callback, one its `callbacks` names, called on the plugin that registered the type. The target is the type's registry entry handle. The input is the callback's bit, a `BlockCallback` or `EntityCallback`, as a little-endian u32, then the layout that callback names. It runs on the tick thread, in the block's or entity's region, on the tick budget: `use`, `break` and `interact` as the player acts, an entity's `tick` and then its `physics` as its turn ends, its `hurt` after the combat chain, and a block's `neighbor`, `place`, `tick` and `random_tick` as the step that brought them about ends, in the order they were brought about. It can read and set the blocks of its region. The answer is empty, or for `use` and `interact` one byte, 1 when the plugin handled it and the template's own doesn't run, or for `hurt` one byte, 1 to accept the hit, or for `physics` a `Vec3`, or for `neighbor`, `tick`, `random_tick` and `place` a little-endian u32 delay of 1 to 72000 ticks, which schedules a tick at the block's position when the block there is still that state. Any other answer is a failure, and a call that fails does nothing more. |
-| `dialog` | 12 | The player's first valid answer to a virtual dialog, sent only to its owner on the client budget. The target is the virtual object handle. Input is an NBT compound with player (a Long player handle), button (an Int, zero-based) and fields (a compound of untrusted Strings). Its return value is a status, not a packet. |
+| `dialog` | 12 | The player's first valid answer to a virtual dialog, sent only to its owner on the client budget. The target is the virtual object handle. Input is an NBT compound with player (a Long player handle), button (an Int, zero-based) and fields (a compound of the dialog's inputs by name: an untrusted String for a text box, the chosen ID as a String for a choice, 0 or 1 as a Byte for a checkbox and a Float for a slider). Its return value is a status, not a packet. |
 | `service_undo` | 13 | An opted-in service invocation was undone. Delivered after the outermost call ends, in the invocation's scope, with the original service handle and input. |
 | `frame` | 14 | A raw protocol frame on a connection this plugin claimed with `connection_translate`, or its close or login-accepted notice. `target` packs the protocol state (`target & 0xFF`), `FrameDirection` (`(target >> 8) & 0xFF`: 0 serverbound, 1 clientbound, 2 closed, 3 accepted) and wire packet ID (`target >> 16`, or 0 on `closed` and `accepted`). The input (`packet_read` or `invocation_input`) is the packet body without its length or packet ID, empty on `closed`, or the resolved profile NBT on `accepted`. Use `packet_cancel` to drop, `packet_replace` to keep the same packet ID with a new body, `frame_replace` to change both packet ID and body, and `frame_emit` to emit extra frames in either direction (`clientbound` only on `accepted`). On `closed`, the call is read-only. If a `frame` call fails or traps, Calcite fails closed and disconnects the client. |
 
@@ -316,6 +326,25 @@ Options passed to `connection_translate` when claiming a connection for raw-fram
 | `connection_heap` | 2 | Native Calx SDK only. Dispatch frame calls in a private heap per claimed connection, capped at 256 active connection heaps across the server. Use calcite.abi.connection_frame for persistent state. The plugin heap limit applies to each connection. Close, failure or unload frees it. Other runtimes return unsupported. |
 | `notify_accepted` | 4 | Requires `own_login`. Request one `accepted` frame after all admission checks and any duplicate login wait. No notice on refusal. |
 | `legacy_login` | 8 | Have Calcite authenticate translated release clients from 1.8 through 26.3 using their protocol's key exchange. Incompatible with `own_login`. |
+| `resume` | 16 | The plugin can take the connection up again in play after a hot restart, so the player stays connected. The new process shows the client's handshake to the plugins again. The one that claims it with this flag gets clientbound `play` frames that clear the client's boss bars and tab list, then `start_configuration`, configuration and `login` as for a new player. `connection_state_read` gives it what the plugin with the same ID last stored in the old process. Without this flag the player has to join again. |
+
+### EventFlag
+
+What `event_flags` says of the current event. A bit set.
+
+| Value | Number | Means |
+| --- | --- | --- |
+| `cancellable` | 1 | The handler can cancel it. Without this bit, `event_cancel` returns `denied`. A veto in `player_break_check` or `block_break_check` still can't be taken back. |
+| `writable` | 2 | The handler can change at least one of its fields. `event_set_field` can still refuse another, such as a `block_break`'s `drops` once some have spawned. |
+| `cancelled` | 4 | It's cancelled so far, as `event_cancelled` says. |
+
+### ParticleFlag
+
+How `particle_show` shows a particle. A bit set.
+
+| Value | Number | Means |
+| --- | --- | --- |
+| `force` | 1 | As `/particle` with `force`: up to 512 blocks away, and also to players who have particles turned down. Without it, a client shows none that are over 32 blocks away. |
 
 ### BlockCallback
 
@@ -572,6 +601,33 @@ How much `hide-ores-raycast` shows one player, for `player_set_visibility_profil
 | --- | --- | --- |
 | `ordinary` | 0 | The operator's settings. |
 | `strict_rays` | 1 | Lines are drawn from where the player's eyes are, and not from where they'll soon be. |
+
+### DataFolderKind
+
+What a path in the plugin's data folder is.
+
+| Value | Number | Means |
+| --- | --- | --- |
+| `file` | 0 | A file. |
+| `folder` | 1 | A folder. |
+
+### SoundCategory
+
+The volume slider a client plays a sound under.
+
+| Value | Number | Means |
+| --- | --- | --- |
+| `master` | 0 | Master volume alone. |
+| `music` | 1 | Music. |
+| `record` | 2 | Jukeboxes and note blocks. |
+| `weather` | 3 | Weather. |
+| `block` | 4 | Blocks. |
+| `hostile` | 5 | Hostile creatures. |
+| `neutral` | 6 | Friendly creatures. |
+| `player` | 7 | Players. |
+| `ambient` | 8 | Ambient and environment. |
+| `voice` | 9 | Voice and speech. |
+| `ui` | 10 | The interface. |
 
 ## Layouts
 
@@ -1027,3 +1083,33 @@ A player's experience at the start of the callback. 12 bytes, aligned to 4.
 | `level` | `i32` | 0 | Current level. |
 | `progress` | `f32` | 4 | Fraction of the bar filled toward the next level. |
 | `total` | `i32` | 8 | The stored `XpTotal` counter, independent of the level and progress. |
+
+### WorldInfo
+
+A loaded world and its build height. 16 bytes, aligned to 8.
+
+| Field | Type | Offset | Means |
+| --- | --- | --- | --- |
+| `world` | `u64` | 0 | The world's handle. |
+| `min_y` | `i32` | 8 | The lowest block Y. |
+| `height` | `i32` | 12 | How many blocks high it is: the highest block Y is `min_y + height - 1`. |
+
+### PluginLimits
+
+What a plugin's code may use on this server. 16 bytes, aligned to 8.
+
+| Field | Type | Offset | Means |
+| --- | --- | --- | --- |
+| `memory_bytes` | `u64` | 0 | The most memory it may have, in bytes. One that needs more is stopped. |
+| `stack_bytes` | `u64` | 8 | How much of the stack a call may use, in bytes, 0 for a native plugin, whose calls run on the server's own. A call that goes deeper is stopped. |
+
+### DataFolderStat
+
+What `data_folder_stat` found. 24 bytes, aligned to 8.
+
+| Field | Type | Offset | Means |
+| --- | --- | --- | --- |
+| `size` | `u64` | 0 | The file's size in bytes, 0 for a folder. |
+| `modified` | `i64` | 8 | When it was last changed, in milliseconds since 1970. |
+| `kind` | `u32` | 16 | A `DataFolderKind`. |
+| `reserved` | `u32` | 20 | Zero. |

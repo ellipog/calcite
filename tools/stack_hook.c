@@ -13,9 +13,14 @@
 // llvm-symbolizer, and the stack in use as it started, past its own frame, since the call to the
 // hook comes after the function's prologue. A function's frame is its line's bytes less the
 // line before's. This file is built without the instrumentation, so it never calls itself.
+//
+// A signal handler that runs on a stack of its own, as the one that reads another thread's calls
+// does, isn't counted: how far that stack is from the thread's says nothing of either's depth.
 #define _GNU_SOURCE
 #include <dlfcn.h>
 #include <pthread.h>
+#include <signal.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -38,11 +43,19 @@ static int best_depth;
 static void* best_fns[MAX_DEPTH];
 static size_t best_at[MAX_DEPTH];
 
+static int on_signal_stack(void) {
+    stack_t now;
+    return sigaltstack(NULL, &now) == 0 && (now.ss_flags & SS_ONSTACK) != 0;
+}
+
 void __cyg_profile_func_enter(void* fn, void* site) {
     (void)site;
     char* sp = (char*)__builtin_frame_address(0);
     Track* t = track;
     if (!t) {
+        if (on_signal_stack()) {
+            return;
+        }
         t = (Track*)calloc(1, sizeof(Track));
         if (!t) {
             return;
@@ -51,12 +64,14 @@ void __cyg_profile_func_enter(void* fn, void* site) {
         track = t;
     }
     size_t used = sp > t->base ? 0 : (size_t)(t->base - sp);
-    if (t->depth < MAX_DEPTH) {
-        t->fns[t->depth] = fn;
-        t->used[t->depth] = used;
+    // Taken before it's filled in, so a signal in between uses the places after it.
+    int at = t->depth++;
+    atomic_signal_fence(memory_order_seq_cst);
+    if (at < MAX_DEPTH) {
+        t->fns[at] = fn;
+        t->used[at] = used;
     }
-    t->depth++;
-    if (used > best_used) {
+    if (used > best_used && !on_signal_stack()) {
         pthread_mutex_lock(&lock);
         if (used > best_used) {
             best_used = used;

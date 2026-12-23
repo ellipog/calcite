@@ -6,13 +6,15 @@
 /// waits for comes back: the provider's answers to a sign-in, the CI key set, the store, or an
 /// upload's inspection. The store has a thread of its own, since its calls read files and the
 /// remote blob store. Each inspection, and each listing image taken in, runs on a thread of its
-/// own, as many at once as the limits allow. Nothing waits in a queue: what's over a limit is
+/// own, as many at once as the limits allow. An image's thread starts a process of its own to
+/// decode it (`directory.media_process`). Nothing waits in a queue: what's over a limit is
 /// refused, with when to try again.
 ///
 /// With a `[media]` table, listing images are served by a second listener on a thread of its own
 /// (`directory.media_host`), at an origin apart from the directory's, so an image can never run
 /// as the directory's page. It asks the store's thread for each image and streams the file, and
-/// answers 503 once 32 requests wait.
+/// answers 503 once 32 requests wait. An image the cache has no copy of is read from the remote
+/// store on one more thread, so the store's thread never waits for one (CAL-2114).
 ///
 /// The store's thread holds the online key, loaded at start against the key list the service
 /// serves. It signs every published entry with it again, then the first index, and a new index
@@ -41,32 +43,36 @@
 /// Run it with the settings file: `calx src/directory/service.calx directory.toml`.
 module directory.service
 
-import directory.blob_cache.{CachedBlobs}
-import directory.blobs.{DiskBlobs, MediaCopy}
-import directory.ci_gate.{KEY_SET_BYTES_MAX, KeyRing, KeyStep, key_set, trigger_ok}
+import directory.blob_cache.{CachedBlobs, FetchedMedia, MediaFetcher}
+import directory.blob_log.{BlobLog}
+import directory.blobs.{BlobNote, DiskBlobs, MediaCopy, MediaPlace, MediaType}
+import directory.ci_gate.{FetchedKeys, KEY_SET_BYTES_MAX, KeyRing, KeyStep, key_set, trigger_ok}
 import directory.ci_token.{CiKeys, CiToken, CiTokenProblem, official, verify_ci_token}
 import directory.limits.{Inspections, Over}
-import directory.media.{Intake, MediaKind, MediaLimits, MediaRefusal, alt_text, take_media}
+import directory.logins.{Logins}
+import directory.media.{Intake, MediaKind, MediaLimits, MediaRefusal, alt_text}
 import directory.media_host.{ImageRequest, ImageRoute, WAITING_MAX, busy as image_busy, image_bytes, image_headers, image_route, not_found as image_not_found, preview_headers, wrong_method as image_wrong_method}
+import directory.media_process.{Jail, TakeProblem, take_if_asked, take_upload}
 import directory.online_key.{OnlineKey}
 import directory.public_blobs.{PublicBlobs}
 import directory.admin_mcp
 import directory.mcp
 import directory.remote_blobs.{Credentials, RemoteBlobs}
-import directory.routes.{FORM_TOKEN_HEADER, LONG_BODY_MAX, PROJECT_BODY_MAX, Route, SESSION_COOKIE, SIGN_IN_COOKIE, account_json, activity_days, activity_json, answer, bearer, blob, blob_head, body_json, decision_in, details_json, document, empty_profile, event_in, focus_in, forced_in, handover_page_of, handovers_json, hook_in, listed_json, locale_of, long_body_json, media_array, media_decision_in, media_json, media_page_of, mine_json, named, order_in, over_limit, owner_in, page_of, path_of, profile_in, reason_in, refusal, refused_upload, repositories_in, review_json, route, same_site, too_busy, upload_json, view_source, wrapped}
+import directory.routes.{FORM_TOKEN_HEADER, LONG_BODY_MAX, PROJECT_BODY_MAX, Route, SESSION_COOKIE, SIGN_IN_COOKIE, account_json, activity_days, activity_json, answer, bearer, blob, blob_head, body_json, body_problem, decision_in, details_json, document, empty_profile, event_in, field_refusal, focus_in, forced_in, handover_page_of, handovers_json, hook_in, listed_json, locale_of, long_body_json, media_array, media_decision_in, media_json, media_page_of, mine_json, named, order_in, over_limit, owner_in, page_of, path_of, profile_in, reason_in, refusal, refused_upload, repositories_in, review_json, route, same_site, too_busy, upload_json, view_source, wrapped}
 import directory.sessions.{AdminKey, CreatorKey, SESSION_SECONDS, SIGN_IN_SECONDS, ServiceDb, Session, SweepClock, cookie, set_cookie}
 import directory.settings.{Account, Backend, CiSettings, MediaSettings, Settings, read_credentials, read_settings}
 import directory.sign_timer.{CHANGE_RETRY_SECONDS, SignTimer}
 import directory.sign_in.{SignIn, store_return, token_of, unanswered, user_of}
-import directory.webhooks.{ANSWER_MAX, CONNECT_TIMEOUT_MS, EventKind, LIST_MAX, SEND_TIMEOUT_MS, Saved, WebhookDb, delivery_json, event_json, hook_json, project_data, review_data, revoked_data, url_ok}
+import directory.webhooks.{EventKind, LIST_MAX, Saved, WebhookDb, answer_status, delivery_json, event_json, hook_json, project_data, review_data, revoked_data, url_ok}
 import plugin.directory_featured.{Event, Shelf, ShelfProblem, event_of, shelves_of}
 import plugin.directory_handover.{ForcedReason, Owner}
 import plugin.directory_inspect.{Inspection, inspect_upload}
+import plugin.directory_listing.{field_problem}
 import plugin.directory_mcp.{Result as McpResult, Tool, field, projects, valid_said}
 import plugin.directory_review.{Decision, Review}
 import plugin.directory_store.{CiSource, DECIDED_MAX, DayCounts, DirectoryStore, Download, FEEDBACK_MAX, HandoverPage, LISTINGS_MAX, Listed, MediaRow, MediaStaged, PAGE_MAX, ReviewDetails, Source, Staged, StoreError, UploadDraft, feedback_problem, unix_day}
 import plugin.escape.{escaped}
-import server.i18n.{Locale, directory_admins_only, directory_log_admin_mcp, directory_bad_request, directory_bad_upload, directory_cannot_start, directory_ci_keys, directory_ci_off, directory_ci_replay, directory_ci_token, directory_ci_trigger, directory_cross_site, directory_feedback, directory_listening, directory_log_ci_keys, directory_log_error, directory_log_index_reset, directory_log_sign_in, directory_log_sweep_clock_behind, directory_media_blocked, directory_media_full, directory_media_off, directory_media_other_kind, directory_media_owner, directory_not_found, directory_project_exists, directory_sign_in_expired, directory_sign_in_failed, directory_signed_out, directory_stopping, directory_unavailable, directory_revision_conflict, directory_unchanged, directory_wrong_method}
+import server.i18n.{Locale, directory_admins_only, directory_log_admin_mcp, directory_bad_request, directory_bad_upload, directory_cannot_start, directory_ci_keys, directory_ci_off, directory_ci_replay, directory_ci_token, directory_ci_trigger, directory_cross_site, directory_feedback, directory_listening, directory_log_ci_key_skipped, directory_log_ci_keys, directory_log_error, directory_log_index_reset, directory_log_sign_in, directory_log_sweep_clock_behind, directory_media_blocked, directory_media_full, directory_media_off, directory_media_other_kind, directory_media_owner, directory_not_found, directory_project_exists, directory_sign_in_expired, directory_sign_in_failed, directory_signed_out, directory_stopping, directory_unavailable, directory_revision_conflict, directory_unchanged, directory_wrong_method}
 import std.bytes.{from_base64, hex}
 import std.crypto.{compare_digest, random_bytes}
 import std.env.{args}
@@ -155,8 +161,11 @@ enum StudioAsk {
 // A draft listing saved as the MCP tools save it, answered as `GET /api/v1/projects` lists it.
 fn save_project(store: DirectoryStore, owner: Owner, id: String, revision: i64, fields: Json) -> McpResult ! StoreError {
     let call = if revision == 0 { Tool.Create(id.copy(), fields.copy()) } else { Tool.Update(id.copy(), revision, fields.copy()) }
-    if let McpResult.Error(code) = try projects(store, owner.copy(), call) {
-        return McpResult.Error(code)
+    match try projects(store, owner.copy(), call) {
+        McpResult.Data(_) => {},
+        McpResult.Error(code) => return McpResult.Error(code),
+        // The ID is the address's here, and the MCP tools' `project`.
+        McpResult.Invalid(problem) => return McpResult.Invalid(if problem.at == "project" { field_problem(String("id"), problem.why) } else { problem.copy() }),
     }
     let rows = try store.studio_projects(owner, id)
     return if rows.is_empty() { McpResult.Error("project_not_found") } else { McpResult.Data(rows[0].copy()) }
@@ -184,7 +193,7 @@ fn studio_store(store: DirectoryStore, ask: own StudioAsk) -> McpResult ! StoreE
 fn studio_answer(key: str, value: own McpResult, loc: Locale) -> Response {
     return match value {
         McpResult.Data(v) => answer(200, wrapped(key, v)),
-        McpResult.Error("invalid_listing") => refusal(400, "bad_request", directory_bad_request(loc)),
+        McpResult.Invalid(problem) => field_refusal(problem, loc),
         McpResult.Error("project_exists_or_limit") => refusal(409, "project_exists", directory_project_exists(loc)),
         McpResult.Error("revision_conflict") => refusal(409, "revision_conflict", directory_revision_conflict(loc)),
         McpResult.Error(_) => refusal(404, "not_found", directory_not_found(loc)),
@@ -261,12 +270,15 @@ enum StoreAsk {
     DecideMedia(u64, String, String, bool, String?, Owner, i64)
     // An admin's takedown of the image of this digest, for this reason.
     Takedown(u64, String, String, Owner, i64)
-    // An image the media host was asked for.
+    // An image the media host was asked for, and what came of the fetch of one that was away.
     Image(u64, ImageRequest)
+    Fetched(ImageFetch)
     // The plugin ID's pending trailer of this digest, for this account, an admin's or not.
     PendingTrailer(u64, String, String, Owner, bool)
     // A new index, the one served being halfway to its end.
     Sign(i64)
+    // Tests only: leaves the catalog as a rollback that failed does.
+    Jam
     Stop
 }
 
@@ -365,9 +377,99 @@ impl StoreAnswer {
     }
 }
 
+// What came of fetching an image from the remote store: none when it has none, or why it failed,
+// in English.
+enum ImageFetch {
+    Done(FetchedMedia?)
+    Failed(String)
+}
+
+// Fetches one image after another from the remote store, for the store's thread, until its queue
+// closes.
+struct FetchTask {
+    fetcher: MediaFetcher<RemoteBlobs>
+    // The most bytes an image has.
+    limit: u64
+    asks: Receiver<(String, MediaType)>
+    out: Sender<StoreAsk>
+}
+
+impl Task for FetchTask {
+    fn run(own self) {
+        thread_name("Dir images")
+        var asks = self.asks
+        var out = self.out
+        while let (digest, ty) = asks.wait() {
+            out.send(StoreAsk.Fetched(match self.fetcher.fetch(digest, ty, self.limit) {
+                ok(image) => ImageFetch.Done(image),
+                err(e) => ImageFetch.Failed("media/{digest}.{ty.ext()}: {e.describe()}"),
+            }))
+        }
+    }
+}
+
+// An image that's away, and the tickets of the requests waiting for it.
+struct AwayImage {
+    digest: String
+    ty: MediaType
+    tickets: List<u64>
+}
+
+// The images on their way from the remote store. Requests for the same one share a fetch.
+struct ImageFetches {
+    to: Sender<(String, MediaType)>
+    thread: Thread
+    // Each is fetched in turn, and the first is on its way now.
+    away: List<AwayImage> = List<AwayImage>()
+}
+
+impl ImageFetches {
+    fn start(fetcher: own MediaFetcher<RemoteBlobs>, limit: u64, out: own Sender<StoreAsk>) -> ImageFetches {
+        let asks = Receiver<(String, MediaType)>()
+        let to = asks.sender()
+        let thread = unsafe { Thread.spawn(FetchTask { fetcher: fetcher, limit: limit, asks: asks, out: out }) }
+        return ImageFetches { to: to, thread: thread }
+    }
+
+    // Has the request with ticket `t` wait for the image.
+    fn want(mut self, t: u64, digest: String, ty: MediaType) {
+        for i in 0..self.away.len() {
+            if self.away[i].digest == digest and self.away[i].ty == ty {
+                self.away[i].tickets.push(t)
+                return
+            }
+        }
+        self.away.push(AwayImage { digest: digest.copy(), ty: ty, tickets: [t] })
+        if self.away.len() == 1 {
+            self.send_first()
+        }
+    }
+
+    fn send_first(mut self) {
+        if not self.away.is_empty() {
+            self.to.send((self.away[0].digest.copy(), self.away[0].ty))
+        }
+    }
+
+    // The image whose fetch just ended. The next one is sent for.
+    fn ended(mut self) -> AwayImage {
+        let first = self.away.remove(0)
+        self.send_first()
+        return first
+    }
+
+    // Waits for the fetch on its way, and drops the rest.
+    fn stop(own self) {
+        self.to.close()
+        self.thread.join()
+    }
+}
+
 struct StoreTask {
     root: String
     blobs: Backend
+    // Where the store's notes about its blobs go.
+    notes: Sender<BlobNote>
     signer: OnlineKey
     // How long each index stays good, in seconds.
     lifetime: i64
@@ -390,12 +492,19 @@ impl Task for StoreTask {
         var answers = self.answers
         var asks = self.asks
         var images = self.images
-        let store = match open_store(self.root.copy(), self.blobs.copy()) {
+        let (catalog, fetcher) = match open_store(self.root.copy(), self.blobs.copy(), self.notes) {
             ok(s) => s,
             err(why) => {
                 opened.send(some(why))
                 return
             },
+        }
+        var store = catalog
+        var fetches: ImageFetches? = none
+        if self.image_waker != none {
+            if let f = fetcher {
+                fetches = some(ImageFetches.start(f, self.image_max, asks.sender()))
+            }
         }
         opened.send(none)
         // The loop waits for this answer before it serves.
@@ -405,7 +514,8 @@ impl Task for StoreTask {
             if let StoreAsk.Stop = ask {
                 break
             }
-            var out = answered(store, self.signer, self.lifetime, self.image_max, ask, mut resigned)
+            store.mend()
+            var out = answered(store, self.signer, self.lifetime, ask, mut resigned, mut fetches)
             while not out.is_empty() {
                 let a = out.remove(0)
                 if a.for_images() {
@@ -418,6 +528,9 @@ impl Task for StoreTask {
                     self.waker.wake()
                 }
             }
+        }
+        if let f = fetches {
+            f.stop()
         }
         if let err(e) = store.close() {
             answers.send(StoreAnswer.Failed(0, store_problem(e)))
@@ -455,7 +568,7 @@ fn signed_index(store: DirectoryStore, signer: OnlineKey, now: i64, lifetime: i6
 
 // What the store answers `ask`, which isn't `Stop`: after a publish or revoke that changed what
 // the index lists, a new index first, so the loop serves it before it answers.
-fn answered(store: DirectoryStore, signer: OnlineKey, lifetime: i64, image_max: u64, ask: own StoreAsk, resigned: mut bool) -> List<StoreAnswer> {
+fn answered(store: DirectoryStore, signer: OnlineKey, lifetime: i64, ask: own StoreAsk, resigned: mut bool, fetches: mut ImageFetches?) -> List<StoreAnswer> {
     return match ask {
         StoreAsk.Download(t, digest, now) => match store.download(digest) {
             ok(some(d)) => {
@@ -466,7 +579,7 @@ fn answered(store: DirectoryStore, signer: OnlineKey, lifetime: i64, image_max: 
             ok(none) => [StoreAnswer.Blob(t, none)],
             err(e) => [failed(t, e)],
         },
-        StoreAsk.Head(t, digest) => match store.published_blob(digest) {
+        StoreAsk.Head(t, digest) => match store.blob_head(digest) {
             ok(info) => [StoreAnswer.BlobHead(t, info)],
             err(e) => [failed(t, e)],
         },
@@ -739,7 +852,11 @@ fn answered(store: DirectoryStore, signer: OnlineKey, lifetime: i64, image_max: 
             ok(b) => [StoreAnswer.Changed(t, some(b))],
             err(e) => [failed(t, e)],
         },
-        StoreAsk.Image(t, asked) => [image_found(store, t, asked, image_max)],
+        StoreAsk.Image(t, asked) => image_found(store, t, asked, mut fetches),
+        StoreAsk.Fetched(got) => {
+            let f = mut fetches else return List<StoreAnswer>()
+            image_fetched(store, f.ended(), got)
+        },
         StoreAsk.PendingTrailer(t, id, digest, asker, admin) => match store.pending_trailer(id, digest, asker, admin) {
             ok(path) => [StoreAnswer.Trailer(t, path)],
             err(e) => [failed(t, e)],
@@ -752,6 +869,10 @@ fn answered(store: DirectoryStore, signer: OnlineKey, lifetime: i64, image_max: 
         StoreAsk.RemoveOwed(now) => match store.remove_owed(now) {
             ok => List<StoreAnswer>(),
             err(e) => [StoreAnswer.Failed(0, "removing a public file, to be tried again: {store_problem(e)}")],
+        },
+        StoreAsk.Jam => match store.jam() {
+            ok => List<StoreAnswer>(),
+            err(e) => [failed(0, e)],
         },
         StoreAsk.Stop => List<StoreAnswer>(),
     }
@@ -919,23 +1040,48 @@ fn revoke_event(store: DirectoryStore, digest: String, change: str) -> StoreAnsw
 }
 
 // Where the image the media host was asked for with ticket `t` is: an approved one shown on a
-// published listing, or a pending one by its preview token.
-fn image_found(store: DirectoryStore, t: u64, asked: own ImageRequest, image_max: u64) -> StoreAnswer {
+// published listing, or a pending one by its preview token. No answer yet for one that's away: the
+// ticket waits in `fetches`.
+fn image_found(store: DirectoryStore, t: u64, asked: own ImageRequest, fetches: mut ImageFetches?) -> List<StoreAnswer> {
     return match asked {
-        ImageRequest.Public(digest, ty) => match store.public_media(digest, ty, image_max) {
-            ok(copy) => StoreAnswer.Image(t, copy),
-            err(e) => StoreAnswer.ImageFailed(t, store_problem(e)),
+        ImageRequest.Public(digest, ty) => match store.public_media(digest, ty) {
+            ok(some(MediaPlace.File(path))) => [StoreAnswer.Image(t, some(MediaCopy.File(path)))],
+            ok(some(MediaPlace.Away)) => {
+                let f = mut fetches else return [StoreAnswer.Image(t, none)]
+                f.want(t, digest, ty)
+                List<StoreAnswer>()
+            },
+            ok(none) => [StoreAnswer.Image(t, none)],
+            err(e) => [StoreAnswer.ImageFailed(t, store_problem(e))],
         },
         ImageRequest.Preview(token, digest, ty) => match store.preview_media(token, digest, ty) {
-            ok(some(path)) => StoreAnswer.Image(t, some(MediaCopy.File(path))),
-            ok(none) => StoreAnswer.Image(t, none),
-            err(e) => StoreAnswer.ImageFailed(t, store_problem(e)),
+            ok(some(path)) => [StoreAnswer.Image(t, some(MediaCopy.File(path)))],
+            ok(none) => [StoreAnswer.Image(t, none)],
+            err(e) => [StoreAnswer.ImageFailed(t, store_problem(e))],
         },
     }
 }
 
-// The store under `root`, with its public blobs where the settings put them.
-fn open_store(root: String, blobs: Backend) -> DirectoryStore ! String {
+// The answers to everyone waiting for `image`, now that its fetch gave `got`.
+fn image_fetched(store: DirectoryStore, image: AwayImage, got: own ImageFetch) -> List<StoreAnswer> {
+    let found = match got {
+        ImageFetch.Done(f) => f,
+        ImageFetch.Failed(why) => return image.tickets.map(|t| StoreAnswer.ImageFailed(t, why.copy())),
+    }
+    return match store.keep_media(image.digest, image.ty, found) {
+        ok(copy) => image.tickets.map(|t| StoreAnswer.Image(t, copy.copy())),
+        err(e) => {
+            let why = store_problem(e)
+            image.tickets.map(|t| StoreAnswer.ImageFailed(t, why.copy()))
+        },
+    }
+}
+
+// The store under `root`, with its public blobs where the settings put them, telling `notes` of
+// what the operator should know, and what fetches its images when they're on a remote store. The
+// service has opened its own database there, which has the logins.
+fn open_store(root: String, blobs: Backend, notes: Sender<BlobNote>) -> (DirectoryStore, MediaFetcher<RemoteBlobs>?) ! String {
+    var fetcher: MediaFetcher<RemoteBlobs>? = none
     let public = match blobs {
         Backend.Disk(dir) => match DiskBlobs.open(dir.copy()) {
             ok(d) => PublicBlobs.Disk(d),
@@ -950,18 +1096,27 @@ fn open_store(root: String, blobs: Backend) -> DirectoryStore ! String {
                 ok(o) => o,
                 err(e) => fail e.describe(),
             }
-            match CachedBlobs.open(r.cache.copy(), r.cache_bytes, origin) {
-                ok(c) => PublicBlobs.Remote(c),
+            fetcher = some(MediaFetcher.new(r.cache, r.cache_bytes, origin.copy()))
+            var cache = match CachedBlobs.open(r.cache.copy(), r.cache_bytes, origin) {
+                ok(c) => c,
                 err(e) => fail "{r.cache}: {e.describe()}",
             }
+            cache.notes = some(notes.copy())
+            PublicBlobs.Remote(cache)
         },
     }
-    return match DirectoryStore.open_with(root.copy(), public) {
+    var store = match DirectoryStore.open_with(root.copy(), public) {
         ok(s) => s,
         // A catalog the store won't open names itself and says what to do.
         err(StoreError.Refused(r)) => fail r.describe(Locale.En, root.copy()),
         err(e) => fail "{root}: {store_problem(e)}",
     }
+    store.notes = some(notes.copy())
+    store.logins = match Logins.open("{root}/service.sqlite") {
+        ok(l) => some(l),
+        err(e) => fail "{root}/service.sqlite: {e}",
+    }
+    return (store, fetcher)
 }
 
 // A store error in English for the operator's log. Every one is the service's own failure, never
@@ -1007,7 +1162,7 @@ impl Task for InspectTask {
 // An image upload's intake, from its thread.
 enum Taken {
     Good(u64, Intake)
-    Bad(u64, MediaRefusal)
+    Bad(u64, TakeProblem)
     Fetched(u64, List<u8>?)
 }
 
@@ -1038,6 +1193,9 @@ struct MediaTask {
     what: MediaKind
     bytes: List<u8>
     limits: MediaLimits
+    jail: Jail
+    // What a test starts this program with to take an image in (`take_upload`).
+    start: List<String>
     out: Sender<Taken>
     waker: Waker
 }
@@ -1046,7 +1204,7 @@ impl Task for MediaTask {
     fn run(own self) {
         thread_name("Dir media in")
         var out = self.out
-        let result = match take_media(self.what, self.bytes, self.limits) {
+        let result = match take_upload(self.what, self.bytes, self.limits, self.jail, self.start) {
             ok(intake) => Taken.Good(self.ticket, intake),
             err(why) => Taken.Bad(self.ticket, why),
         }
@@ -1341,6 +1499,9 @@ struct Loop {
     store_asks: Sender<StoreAsk>
     store_answers: Receiver<StoreAnswer>
     store_thread: Thread
+    // What the store notes about its blobs, and the log's lines about them.
+    blob_notes: Receiver<BlobNote>
+    blob_log: BlobLog
     calls: List<Call> = List<Call>()
     ci_waits: List<CiWait> = List<CiWait>()
     uploads: List<Upload> = List<Upload>()
@@ -1361,6 +1522,9 @@ struct Loop {
     sends: List<Outgoing> = List<Outgoing>()
     // Image uploads being taken in, and the media host, when the settings have one.
     media_limits: MediaLimits
+    // What a test starts this program with to take an image in (`take_upload`).
+    image_start: List<String> = []
+    image_jail: Jail
     taken: Receiver<Taken>
     taken_to: Sender<Taken>
     media_uploads: List<MediaUpload> = List<MediaUpload>()
@@ -1422,6 +1586,8 @@ impl Loop {
         let store_asks = asks.sender()
         var store_answers = Receiver<StoreAnswer>()
         var opened = Receiver<String?>()
+        let blob_notes = Receiver<BlobNote>()
+        let blob_log = BlobLog.new(if let m = settings.media { some(m.public_url.copy()) } else { none })
         let media_limits = MediaLimits {}
         // The media host starts first, so the store's thread can wake it.
         let image_answers = Receiver<StoreAnswer>()
@@ -1443,7 +1609,7 @@ impl Loop {
             })
         }
         let image_waker = if let h = image_host { some(h.waker) } else { none }
-        let store_thread = unsafe { Thread.spawn(StoreTask { root: settings.store.copy(), blobs: settings.blobs.copy(), signer: signer, lifetime: settings.index_lifetime, asks: asks, answers: store_answers.sender(), opened: opened.sender(), waker: waker, images: images, image_waker: image_waker, image_max: media_limits.output_bytes.max(media_limits.trailer_bytes) }) }
+        let store_thread = unsafe { Thread.spawn(StoreTask { root: settings.store.copy(), blobs: settings.blobs.copy(), notes: blob_notes.sender(), signer: signer, lifetime: settings.index_lifetime, asks: asks, answers: store_answers.sender(), opened: opened.sender(), waker: waker, images: images, image_waker: image_waker, image_max: media_limits.output_bytes.max(media_limits.trailer_bytes) }) }
         if let why = opened.wait() ?? some(String("the store's thread ended")) {
             store_thread.join()
             if let h = image_host.take() {
@@ -1465,8 +1631,10 @@ impl Loop {
         let inspected_to = inspected.sender()
         let taken = Receiver<Taken>()
         let taken_to = taken.sender()
+        let jail = if let _ = settings.media { Jail.find() } else { Jail {} }
         var l = Loop {
             media_limits: media_limits,
+            image_jail: jail,
             taken: taken,
             taken_to: taken_to,
             image_host: image_host,
@@ -1487,11 +1655,16 @@ impl Loop {
             store_asks: store_asks,
             store_answers: store_answers,
             store_thread: store_thread,
+            blob_notes: blob_notes,
+            blob_log: blob_log,
             timer: SignTimer.new(),
             log: Locale.detect_system(),
             hooks: hooks,
         }
         l.signed(first, unix_now())
+        if not l.image_jail.trouble.is_empty() {
+            l.note(l.image_jail.trouble)
+        }
         return l
     }
 
@@ -1499,6 +1672,8 @@ impl Loop {
     fn run(mut self, stop: own Receiver<bool>) {
         var told = stop
         loop {
+            self.db.mend()
+            self.hooks.mend()
             if let ServerEvent.Request(req) = self.server.next_event(TICK_MS) {
                 self.take(req, unix_now())
             }
@@ -1507,6 +1682,9 @@ impl Loop {
             }
             let now = unix_now()
             self.store_done(now)
+            while let note = self.blob_notes.next() {
+                if let line = self.blob_log.line(self.log, note, now) { eprintln(line) }
+            }
             self.inspections_done(now)
             self.media_done(now)
             self.calls_done(now)
@@ -1551,6 +1729,7 @@ impl Loop {
             u.thread.join()
             l.unavailable(u.at)
         }
+        l.image_jail.close()
         while not l.calls.is_empty() {
             let c = l.calls.remove(0)
             l.unavailable(c.at)
@@ -1565,7 +1744,11 @@ impl Loop {
         }
         l.server.shutdown(SHUTDOWN_MS)
         l.store_thread.join()
+        l.hooks.mend()
         let now = unix_now()
+        while let note = l.blob_notes.next() {
+            if let line = l.blob_log.line(l.log, note, now) { eprintln(line) }
+        }
         while let a = l.store_answers.next() {
             match a {
                 StoreAnswer.Failed(_, why) => eprintln(directory_log_error(l.log, why)),
@@ -2033,7 +2216,8 @@ impl Loop {
             },
             Route.Session => {
                 let verified = self.verified(session.account)
-                self.send(at, answer(200, session_json(session, admin, verified)))
+                let login = self.login_of(Owner { provider: session.account.provider.copy(), account: session.account.account.copy() })
+                self.send(at, answer(200, session_json(session, admin, verified, login)))
             },
             Route.CreatorKeys | Route.IssueCreatorKey | Route.RevokeCreatorKey(_) => {
                 match self.creator_key_reply(r, session.account.copy(), loc, now) {
@@ -2093,7 +2277,7 @@ impl Loop {
             Route.Projects => self.studio(at, StudioAsk.Projects(owner_of(session.account))),
             Route.SaveProject(id) => {
                 let fields = long_body_json(at.req.body, PROJECT_BODY_MAX) else {
-                    self.bad_request(at)
+                    self.send(at, field_refusal(body_problem(PROJECT_BODY_MAX), loc))
                     return
                 }
                 let revision: i64 = match fields.get(String("revision")) ?? Json.Null {
@@ -2102,7 +2286,8 @@ impl Loop {
                     _ => -1,
                 }
                 if revision < 0 {
-                    self.bad_request(at)
+                    let problem = field_problem(String("revision"), String("it isn't a whole number from 1 to 2147483647"))
+                    self.send(at, field_refusal(problem, loc))
                     return
                 }
                 self.studio(at, StudioAsk.Save(owner_of(session.account), id.copy(), revision, fields))
@@ -2110,9 +2295,12 @@ impl Loop {
             Route.RemoveProject(id) => self.studio(at, StudioAsk.Remove(owner_of(session.account), id.copy())),
             Route.Profile => self.studio(at, StudioAsk.Profile(owner_of(session.account))),
             Route.SetProfile => {
-                let profile = profile_in(body_json(at.req.body) ?? Json.Null) else {
-                    self.bad_request(at)
-                    return
+                let profile = match profile_in(body_json(at.req.body) ?? Json.Null) {
+                    ok(p) => p,
+                    err(problem) => {
+                        self.send(at, field_refusal(problem, loc))
+                        return
+                    },
                 }
                 self.studio(at, StudioAsk.SetProfile(owner_of(session.account), profile, now))
             },
@@ -2442,16 +2630,13 @@ impl Loop {
     }
 
     // Keeps an event the store reported, for the webhooks sent its kind.
-    fn emit(self, kind: EventKind, data: own Json, now: i64) {
+    fn emit(mut self, kind: EventKind, data: own Json, now: i64) {
         if let err(e) = self.hooks.emit(kind, data, now) {
             self.note("{e}")
         }
     }
 
-    // Starts the webhook attempts that are due, up to `SENDS_MAX` on their way at once. Each
-    // goes to its destination with no redirect, and the HTTP client connects only to a public
-    // address, checked on the address it connects to, whatever the name resolved to. Where it
-    // can't check (Windows, CLX-695) the attempt fails without connecting.
+    // Starts the webhook attempts that are due, up to `SENDS_MAX` on their way at once.
     fn send_due(mut self, now: i64) {
         if self.sends.len() >= SENDS_MAX {
             return
@@ -2464,7 +2649,7 @@ impl Loop {
             },
         }
         for a in due {
-            let call = http.post(a.url.copy(), a.headers(), a.body.to_bytes(), SEND_TIMEOUT_MS, ANSWER_MAX, http.Version.Http1, 0, CONNECT_TIMEOUT_MS, 0, true)
+            let call = a.send()
             call.wake_on(self.waker)
             self.sends.push(Outgoing { hook: a.hook, event: a.event.copy(), call: call })
         }
@@ -2478,12 +2663,8 @@ impl Loop {
                 i += 1
                 continue
             }
-            var s = self.sends.remove(i)
-            let status: u32? = match s.call.wait() {
-                ok(r) => some(r.status),
-                err(_) => none,
-            }
-            if let err(e) = self.hooks.finish(s.hook, s.event, status, now) {
+            let s = self.sends.remove(i)
+            if let err(e) = self.hooks.finish(s.hook, s.event, answer_status(s.call), now) {
                 self.note("{e}")
             }
         }
@@ -2709,7 +2890,12 @@ impl Loop {
         }
         let call = self.key_fetch.take() else return
         match fetched_keys(call) {
-            ok(keys) => self.ring.fetched(keys, self.key_fetch_at),
+            ok(got) => {
+                for why in got.skipped {
+                    eprintln(directory_log_ci_key_skipped(self.log, why))
+                }
+                self.ring.fetched(got.keys, self.key_fetch_at)
+            },
             err(why) => {
                 eprintln(directory_log_ci_keys(self.log, why))
                 self.ring.fetch_failed()
@@ -2946,7 +3132,7 @@ impl Loop {
         parked.req.body = List<u8>()
         let ticket = self.ticket()
         let thread = if url.is_empty() {
-            unsafe { Thread.spawn(MediaTask { ticket: ticket, what: what, bytes: bytes, limits: self.media_limits, out: self.taken_to.copy(), waker: self.waker }) }
+            unsafe { Thread.spawn(MediaTask { ticket: ticket, what: what, bytes: bytes, limits: self.media_limits, jail: self.image_jail.copy(), start: self.image_start.copy(), out: self.taken_to.copy(), waker: self.waker }) }
         } else {
             unsafe { Thread.spawn(MediaFetch { ticket: ticket, url: url, limit: usize.wrap(self.media_limits.bytes_for(what)), out: self.taken_to.copy(), waker: self.waker }) }
         }
@@ -2978,14 +3164,24 @@ impl Loop {
                             self.send(u.at, over_limit(over, loc))
                         } else {
                             let next = self.ticket()
-                            let thread = unsafe { Thread.spawn(MediaTask { ticket: next, what: u.what, bytes: data, limits: self.media_limits, out: self.taken_to.copy(), waker: self.waker }) }
+                            let thread = unsafe { Thread.spawn(MediaTask { ticket: next, what: u.what, bytes: data, limits: self.media_limits, jail: self.image_jail.copy(), start: self.image_start.copy(), out: self.taken_to.copy(), waker: self.waker }) }
                             self.media_uploads.push(MediaUpload { ticket: next, at: u.at, account: u.account, id: u.id, what: u.what, alt: u.alt, thread: thread })
                         }
                     } else {
                         self.send(u.at, refusal(400, "media_fetch_failed", directory_bad_request(loc)))
                     }
                 },
-                Taken.Bad(_, why) => {
+                // The log says how its process ended, and the uploader that it can't be read.
+                Taken.Bad(_, TakeProblem.Ended(how)) => {
+                    self.note(how)
+                    let why = MediaRefusal.Unreadable(String("decoding it failed"))
+                    self.send(u.at, refusal(400, why.code(), why.describe(loc)))
+                },
+                Taken.Bad(_, TakeProblem.NotStarted(why)) => {
+                    self.note(why)
+                    self.unavailable(u.at)
+                },
+                Taken.Bad(_, TakeProblem.Refused(why)) => {
                     let status: u16 = match why {
                         MediaRefusal.TooLarge(_) => 413,
                         _ => 400,
@@ -3446,7 +3642,7 @@ fn ci_source(f: CiFacts) -> CiSource {
 }
 
 // The key set a fetch gave.
-fn fetched_keys(call: own http.Request) -> CiKeys ! String {
+fn fetched_keys(call: own http.Request) -> FetchedKeys ! String {
     var c = call
     let resp = match c.wait() {
         ok(r) => r,
@@ -3468,14 +3664,16 @@ fn param(pairs: List<(String, String)>, name: str) -> String {
     return String()
 }
 
-// `GET /api/v1/session`: who is signed in, the form token their writes send, whether they're an
-// admin and whether one verified them, and when the session ends.
-fn session_json(s: Session, admin: bool, verified: bool) -> Json {
+// `GET /api/v1/session`: who is signed in, by account and the login it last signed in with, the
+// form token their writes send, whether they're an admin and whether one verified them, and when
+// the session ends.
+fn session_json(s: Session, admin: bool, verified: bool, login: String?) -> Json {
     var account = LinkedMap<String, Json>()
     account.insert(String("provider"), Json.Str(s.account.provider.copy()))
     account.insert(String("account_id"), Json.Str(s.account.account.copy()))
     var body = LinkedMap<String, Json>()
     body.insert(String("account"), Json.Object(account))
+    body.insert(String("login"), if let l = login { Json.Str(l.copy()) } else { Json.Null })
     body.insert(String("form_token"), Json.Str(s.form_token.copy()))
     body.insert(String("admin"), Json.Bool(admin))
     body.insert(String("verified"), Json.Bool(verified))
@@ -3486,6 +3684,8 @@ fn session_json(s: Session, admin: bool, verified: bool) -> Json {
 // The loop on a thread of its own, for tests.
 struct LoopTask {
     settings: Settings
+    jammed: bool
+    image_start: List<String>
     ready: Sender<Ready>
     stop: Receiver<bool>
 }
@@ -3508,6 +3708,12 @@ impl Task for LoopTask {
                 return
             },
         }
+        if self.jammed {
+            l.db.jam()!
+            l.hooks.jam()!
+            l.store_asks.send(StoreAsk.Jam)
+        }
+        l.image_start = self.image_start
         let media_port = if let h = l.image_host { h.port } else { 0 }
         ready.send(Ready.Up(l.server.port, media_port, l.waker))
         l.run(self.stop)
@@ -3527,12 +3733,14 @@ pub struct Service {
 }
 
 impl Service {
-    /// The service the settings describe, listening, or why it can't start.
-    pub fn start(settings: own Settings) -> Service ! String {
+    /// The service the settings describe, listening, or why it can't start. `jammed` leaves each of
+    /// its databases as a rollback that failed does. `image_start` is what it starts this program
+    /// with to take each image in, instead of `TAKE_ARG`.
+    pub fn start(settings: own Settings, jammed: bool = false, image_start: List<String> = []) -> Service ! String {
         var ready = Receiver<Ready>()
         let stop = Receiver<bool>()
         let stop_to = stop.sender()
-        let thread = unsafe { Thread.spawn(LoopTask { settings: settings, ready: ready.sender(), stop: stop }) }
+        let thread = unsafe { Thread.spawn(LoopTask { settings: settings, jammed: jammed, image_start: image_start.copy(), ready: ready.sender(), stop: stop }) }
         return match ready.wait() {
             some(Ready.Up(port, media_port, waker)) => Service { port: port, media_port: media_port, stopping: stop_to, waker: waker, thread: thread },
             some(Ready.Failed(why)) => {
@@ -3556,6 +3764,7 @@ impl Service {
 }
 
 pub fn main() {
+    take_if_asked()
     let loc = Locale.detect_system()
     let given = args()
     if given.len() != 1 {

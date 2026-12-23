@@ -70,3 +70,105 @@ test('reads the anti-xray section, its summary and the part a spike names', () =
 	assert.equal(parsed.spikes[0].xray_part_ns, 30_000_000);
 	assert.equal('hide_ores' in validateProfile(sample)!, false);
 });
+
+test('keeps the steps and the CPU readings, and adds none to an older profile', () => {
+	const sample = makeSampleProfile();
+	const steps = [{ id: 'settle', phase: 'between', total_ns: 4_000_000, max_ns: 3_000_000, ticks: 12 }];
+	const cpu = {
+		process_ns: 9_000_000_000, ticks: 60, tick_run_ns: 700_000_000, tick_wait_ns: 90_000_000,
+		quota_cpus: 1.5, quota_period_us: 100_000, periods: 30, throttled_periods: 4, throttled_us: 120_000, processors: 8, stolen_us: 40_000,
+	};
+	const tickCpu = { run_ns: 11_000_000, wait_ns: 2_000_000, throttled_us: 1500, stolen_us: 0 };
+	const parsed = validateProfile({
+		...sample,
+		revision: 2,
+		steps: [...steps, 'odd'],
+		cpu: { ...cpu, cgroup: '/user.slice' },
+		ticks: [{ ...sample.ticks[0], ...tickCpu }, sample.ticks[1]],
+		spikes: [{ ...sample.spikes[0], ...tickCpu, steps: [{ id: 'settle', ns: 3_000_000, extra: 1 }] }],
+	});
+	assert.ok(parsed);
+	assert.equal(parsed.revision, 2);
+	assert.deepEqual(parsed.steps, steps);
+	assert.deepEqual(parsed.cpu, cpu);
+	assert.deepEqual(parsed.ticks[0], { ...sample.ticks[0], ...tickCpu });
+	assert.equal('run_ns' in parsed.ticks[1], false);
+	assert.deepEqual(parsed.spikes[0], { ...sample.spikes[0], ...tickCpu, steps: [{ id: 'settle', ns: 3_000_000 }] });
+	assert.deepEqual(validateProfile({ ...sample, cpu: { process_ns: 5, quota_cpus: 'odd' } })?.cpu, { process_ns: 5 });
+	const older = validateProfile(sample);
+	assert.ok(older);
+	for (const key of ['revision', 'steps', 'cpu']) assert.equal(key in older, false);
+});
+
+test('keeps what the pools did and what ticks waited for, and adds none to an older profile', () => {
+	const sample = makeSampleProfile();
+	const pools = [
+		{ id: 'packets', threads: 7, run_ns: 3_000_000_000, wait_ns: 20_000_000, idle_ns: 4_000_000_000, queue_mean: 2.5, queue_max: 40 },
+		{ id: 'light', queue_mean: 0, queue_max: 0 },
+	];
+	const waits = [{ id: 'chunk', total_ns: 80_000_000, max_ns: 60_000_000, times: 3 }];
+	const parsed = validateProfile({
+		...sample,
+		revision: 4,
+		pools: [{ ...pools[0], names: ['calcite-gen-0'] }, 'odd', { ...pools[1], run_ns: 'odd' }],
+		chunks_away: { mean: 281.94, max: 529, extra: 1 },
+		waits: [...waits, 7],
+		spikes: [{ ...sample.spikes[0], waits: [{ id: 'chunk', ns: 60_000_000, extra: 1 }] }],
+	});
+	assert.ok(parsed);
+	assert.deepEqual(parsed.pools, pools);
+	assert.deepEqual(parsed.waits, waits);
+	assert.deepEqual(parsed.chunks_away, { mean: 281.94, max: 529 });
+	assert.deepEqual(parsed.spikes[0], { ...sample.spikes[0], waits: [{ id: 'chunk', ns: 60_000_000 }] });
+	const older = validateProfile(sample);
+	assert.ok(older);
+	for (const key of ['pools', 'chunks_away', 'waits']) assert.equal(key in older || key in older.spikes[0], false);
+});
+
+test('opens a profile with steps from a system without the CPU readings', () => {
+	const sample = makeSampleProfile();
+	const steps = [{ id: 'services', phase: 'other', total_ns: 9_000_000, max_ns: 4_000_000, ticks: 60 }];
+	const parsed = validateProfile({
+		...sample,
+		revision: 2,
+		steps,
+		spikes: [{ ...sample.spikes[0], steps: [{ id: 'services', ns: 4_000_000 }] }],
+	});
+	assert.ok(parsed);
+	assert.deepEqual(parsed.steps, steps);
+	assert.equal('cpu' in parsed, false);
+	assert.deepEqual(parsed.ticks, sample.ticks);
+	for (const row of [...parsed.ticks, ...parsed.spikes]) {
+		for (const key of ['run_ns', 'wait_ns', 'throttled_us', 'stolen_us']) assert.equal(key in row, false);
+	}
+});
+
+test('keeps what the server ran with, drops what no server writes, and adds none to an older profile', () => {
+	const sample = makeSampleProfile();
+	const run = {
+		build: { mode: 'release', commit: '0123456789abcdef0123456789abcdef01234567', branch: 'main', changed: false, built_at: 1_766_000_000_000, calx_version: '0.1.0', calx_commit: 'fedcba9' },
+		cpu_model: 'AMD EPYC 7763 64-Core Processor',
+		container: true,
+		pools: [{ id: 'generators', threads: 7, per_dimension: true }],
+		settings: { 'sync-chunk-writes': true, 'chunk-send-multiplier': 1.1, 'region-file-compression': 'lz4' },
+		game_rules: { random_tick_speed: 3, spawn_mobs: false },
+		packs: ['vanilla'],
+		other_packs: 2,
+	};
+	const parsed = validateProfile({
+		...sample,
+		revision: 3,
+		server: {
+			...sample.server,
+			...run,
+			build: { ...run.build, path: '/srv/world' },
+			settings: { ...run.settings, motd: 'Come and play!', 'Bad key': 1, list: [1] },
+			game_rules: { ...run.game_rules, odd: null },
+			packs: ['vanilla', 'file/mine.zip', 4],
+		},
+	});
+	assert.deepEqual(parsed?.server, { ...sample.server, ...run });
+	const older = validateProfile(sample);
+	assert.ok(older);
+	for (const key of Object.keys(run)) assert.equal(key in older.server, false);
+});

@@ -1,13 +1,66 @@
 /// A storage call reads its live store handle without keeping it from open.
 module test.plugin_storage_handle
 
-import plugin.abi_v1.{CAP_DYNAMIC_WORLDS, FEATURES_ALL, SCOPE_REGION, SCOPE_STORAGE, STATUS_OK, STATUS_STALE_CONTEXT, STATUS_STALE_HANDLE, STATUS_WRONG_PHASE}
+import plugin.abi_v1.{CAP_DYNAMIC_WORLDS, CtxToken, FEATURES_ALL, HostV1, SCOPE_REGION, SCOPE_STORAGE, STATUS_OK, STATUS_STALE_CONTEXT, STATUS_STALE_HANDLE, STATUS_WRONG_PHASE}
 import plugin.host.{HostBox}
 import plugin.storage_files.{StorageFiles}
 import std.fs.{remove_dir_all, temp_dir}
+import std.thread.{Task}
+import test.support.rescue_handles.{check_rescue_handles_closed}
 
 fn same(got: i32, want: i32, what: str) {
     if got != want { panic("{what}: got {got}, want {want}") }
+}
+
+fn storing(handle: u64, dir: String) -> HostBox {
+    var h = HostBox.new(String("store"), 1u64 << u64(CAP_DYNAMIC_WORLDS), FEATURES_ALL)
+    h.hold_storage(StorageFiles { handle: handle, root: dir.copy() })
+    return h
+}
+
+// A session that ends without letting go of its store, as after a fault, leaves no file open, nor
+// does one given another store.
+fn closed_when_dropped(dir: String) {
+    var h = storing(51, dir)
+    var api = h.wasm_host()
+    let call = h.begin(SCOPE_STORAGE, false, [])
+    same(api.storage_file_write_at(call, 51, String("dropped"), 0, [1u8]), STATUS_OK, "write to a store that's dropped")
+    h.end()
+    h.hold_storage(StorageFiles { handle: 52, root: dir.copy() })
+    check_rescue_handles_closed(dir)
+    let later = h.begin(SCOPE_STORAGE, false, [])
+    same(api.storage_file_write_at(later, 52, String("dropped"), 0, [2u8]), STATUS_OK, "write to the next store")
+    h.end()
+    h = storing(53, dir)
+    check_rescue_handles_closed(dir)
+}
+
+struct Elsewhere {
+    api: dyn HostV1
+    call: CtxToken
+    out: Sender<i32>
+}
+
+unsafe impl Send for Elsewhere {}
+
+impl Task for Elsewhere {
+    fn run(own self) {
+        var api = self.api
+        var out = self.out
+        out.send(api.storage_file_write_at(self.call, 61, String("elsewhere"), 0, [1u8]))
+    }
+}
+
+// A thread that isn't the store's is refused, and the store's own goes on as before.
+fn only_its_thread(dir: String) {
+    var h = storing(61, dir)
+    var api = h.wasm_host()
+    let call = h.begin(SCOPE_STORAGE, false, [])
+    var told = Receiver<i32>()
+    _ = unsafe { Thread.spawn(Elsewhere { api: h.wasm_host(), call: call, out: told.sender() }) }
+    same(told.wait()!, STATUS_WRONG_PHASE, "a write from another thread")
+    same(api.storage_file_write_at(call, 61, String("elsewhere"), 0, [2u8]), STATUS_OK, "a write from its own thread after")
+    h.end()
 }
 
 pub fn main() {
@@ -45,11 +98,15 @@ pub fn main() {
     same(api.storage_current_handle(region, mut handle), STATUS_WRONG_PHASE, "outside a storage call")
     h.end()
 
-    h.release_storage()
+    let left = h.end_storage() ?? panic("no store's files to close")
+    assert(left.names() == [String("records")] and left.owes("records"), "the store ended without what it hadn't synced: {left.names()}")
     let released = h.begin(SCOPE_STORAGE, false, [])
     same(api.storage_current_handle(released, mut handle), STATUS_STALE_HANDLE, "released store")
     assert(handle == 0, "a released store left a handle")
     h.end()
+    check_rescue_handles_closed(dir)
+    closed_when_dropped(dir)
+    only_its_thread(dir)
     remove_dir_all(dir)!
     println("ok")
 }

@@ -9,28 +9,38 @@ module test.directory_media_e2e
 // for an ID the uploader doesn't own, one that isn't an image, one too large, and a gallery image
 // with no alt text. A takedown removes the image everywhere and blocks it. A trailer (CAL-2108) goes
 // the same way as WebM, with its metadata voided. A service without a
-// media host has no image routes. An image taken down while the WebDAV store is away is gone from
+// media host has no image routes. While an image is on its way from the WebDAV store, the directory
+// and the media host answer everything else, and one that doesn't come leaves nothing in the cache
+// (CAL-2114). The service's log names an image the cache couldn't keep and a release WebDAV has the
+// wrong bytes of, each once (CAL-1960), and the address of each public image taken down, to purge
+// from caches (CAL-2115). An image taken down while the WebDAV store is away is gone from
 // the media host at once, and from the WebDAV store when the service next starts (CAL-2113). So is
 // a release (CAL-2758).
 
+import directory.media_process.{take_if_asked}
 import directory.settings.{MediaSettings}
+import server.i18n.{Locale, directory_log_blob_occupied, directory_log_blob_unkept, directory_log_media_purge}
 import std.bytes.{hex}
-import std.fs.{exists, make_dir_all, read, remove_dir_all, remove_file, temp_dir, write}
+import std.env.{variable}
+import std.fs.{exists, list, make_dir_all, read, remove_dir_all, remove_file, temp_dir, write}
 import std.hash.{sha256}
 import std.http
 import std.http.{Header}
 import std.image.{Color, Image, Kind}
 import std.json.{Json}
+import std.process.{Command, current_exe}
 import std.thread.{sleep}
 import std.time.{Instant}
 import test.support.directory_uploads.{upload}
-import test.support.directory_web.{ADMIN, DISK_BLOBS, h, header, json_of, refused, send, service_settings, signed_in, started, write_headers}
+import test.support.directory_web.{ADMIN, ANSWER_MS, DISK_BLOBS, WAIT_MS, answer, h, header, json_of, overdue, refused, send, service_settings, signed_in, started, write_headers}
 import test.support.fake_dav.{Fake, finish, requests, start, start_with_image_gate}
 import test.support.fake_github.{FakeGitHub}
 import test.support.webm_files.{trailer}
 
 const PUBLISHER: str = "8999999999990001"
 const OTHER: str = "88"
+// Set for the process `remote_log` starts.
+const REMOTE_CHILD: str = "CALCITE_DIRECTORY_MEDIA_REMOTE"
 // Where the media host is served, which is never the directory's own host.
 const MEDIA: str = "https://media.example.net/"
 
@@ -106,26 +116,77 @@ fn at_media(method: str, port: u16, url: String, headers: List<Header>) -> http.
     return send(method, port, url[MEDIA.len() - 1..].copy(), headers, [])
 }
 
-fn media_waiting(port: u16, icon_sha: String, fake: mut Fake, release_get: mut Sender<bool>) {
+// Whether `url` answers 200 while WebDAV holds its answer.
+fn answered(url: String) -> bool {
+    var asked = http.get(url, [], WAIT_MS, 1 << 20)
+    return match asked.wait() {
+        ok(resp) => resp.status == 200,
+        err(_) => false,
+    }
+}
+
+// Whether WebDAV comes to hold its answer to the request for `path`.
+fn held_at(path: String, fake: mut Fake) -> bool {
+    let began = unsafe { Instant.now() }
+    while not overdue(began) {
+        if requests(mut fake).contains("held /dav{path}") {
+            return true
+        }
+        unsafe { sleep(1000000) }
+    }
+    return false
+}
+
+// Two images only WebDAV has, asked for at once: the second is fetched after the first, which
+// WebDAV holds its answer for.
+fn both_fetched(port: u16, first: (String, String), second: (String, String), fake: mut Fake, release_get: mut Sender<bool>) {
+    release_get.send(true)
+    let one = http.get("http://127.0.0.1:{port}/media/{first.0}.{first.1}", [], ANSWER_MS, 1 << 20)
+    let held = held_at("/media/{first.0}.{first.1}", mut fake)
+    let two = http.get("http://127.0.0.1:{port}/media/{second.0}.{second.1}", [], ANSWER_MS, 1 << 20)
+    unsafe { sleep(300000000) }
+    let waited = not one.done() and not two.done()
+    release_get.send(true)
+    check(held and waited, "both wait for WebDAV")
+    let (a, b) = (answer(one, String("the first image")), answer(two, String("the second image")))
+    check(a.status == 200 and digest(a.body) == first.0, "the first image: HTTP {a.status}")
+    check(b.status == 200 and digest(b.body) == second.0, "the second image: HTTP {b.status}")
+}
+
+// A release WebDAV has the wrong bytes of is refused until it has the right ones back.
+fn occupied_release(port: u16, sha: String, origin: String, cached: String) {
+    let original = read(origin)!
+    var wrong = original.copy()
+    wrong[0] = wrong[0] ^ 1u8
+    write(origin, wrong)!
+    if exists(cached) { remove_file(cached)! }
+    for _ in 0..2 {
+        refused(send("GET", port, "/blobs/{sha}.calcite", [], []), 404, "not_found", "a release WebDAV has the wrong bytes of")
+    }
+    write(origin, original)!
+    let back = send("GET", port, "/blobs/{sha}.calcite", [], [])
+    check(back.status == 200 and back.body == original, "the release once WebDAV has it back: HTTP {back.status}")
+}
+
+// The icon's first request reaches WebDAV, which holds its answer. `other`, an image that needs no
+// WebDAV, and the listings on `site_port` are answered meanwhile.
+fn media_waiting(site_port: u16, port: u16, icon_sha: String, other: String, fake: mut Fake, release_get: mut Sender<bool>) {
     let path = "/media/{icon_sha}.png"
     let url = "http://127.0.0.1:{port}{path}"
     release_get.send(true)
-    let first = http.request(String("GET"), url.copy(), [], [], 10000, 1 << 20)
-    let began = unsafe { Instant.now() }
-    var held = false
-    while not held and unsafe { Instant.now() }.nanos_since(began) < 3000000000 {
-        held = requests(mut fake).contains("held /dav{path}")
-        if not held { unsafe { sleep(1000000) } }
-    }
+    let first = http.request(String("GET"), url.copy(), [], [], ANSWER_MS, 1 << 20)
+    let held = held_at(path, mut fake)
     if not held { release_get.send(true) }
     check(held, "the first image request reached WebDAV")
+    check(answered("http://127.0.0.1:{site_port}/api/v1/listings"), "the listings don't wait for WebDAV")
+    check(answered("http://127.0.0.1:{port}{other[MEDIA.len() - 1..]}"), "another image doesn't wait for WebDAV")
 
     var waiting: List<http.Request> = [first]
     for _ in 0..32 {
-        waiting.push(http.request(String("GET"), url.copy(), [], [], 10000, 1 << 20))
+        waiting.push(http.request(String("GET"), url.copy(), [], [], ANSWER_MS, 1 << 20))
     }
     let queued = unsafe { Instant.now() }
-    while not waiting.any(|r| r.done()) and unsafe { Instant.now() }.nanos_since(queued) < 3000000000 {
+    while not waiting.any(|r| r.done()) and not overdue(queued) {
         unsafe { sleep(1000000) }
     }
     let refused_while_held = waiting.any(|r| r.done())
@@ -134,8 +195,7 @@ fn media_waiting(port: u16, icon_sha: String, fake: mut Fake, release_get: mut S
     var busy = 0
     var received = 0
     for r in waiting {
-        var req = r
-        let resp = req.wait()!
+        let resp = answer(r, String("a waiting image request"))
         if resp.status == 503 {
             check(header(resp.headers.copy(), "Retry-After") == some(String("10")), "a busy media response says when to retry")
             check(header(resp.headers.copy(), "Cache-Control") == some(String("no-store")), "a busy media response is not cacheable")
@@ -189,6 +249,32 @@ fn uncached_image(port: u16, url: String, sha: String) {
     check(unmatched.status == 206 and unmatched.body == whole.body[size - 2..].copy() and header(unmatched.headers.copy(), "Content-Range") == some("bytes {size - 2}-{size - 1}/{size}"), "a nonmatching validator leaves the clamped range in effect")
     let wildcard = at_media("HEAD", port, url, [h("Range", "bytes={size}-"), h("If-None-Match", "*")])
     check(wildcard.status == 304 and wildcard.body.is_empty() and header(wildcard.headers.copy(), "Content-Range") == none, "the wildcard on HEAD takes precedence over an unsatisfiable range")
+}
+
+// An image WebDAV has the wrong bytes of, asked for more often than the media host lets requests
+// wait: nothing of it is served or cached, and it's served again once WebDAV has it back.
+fn failed_media_fills(port: u16, url: String, sha: String, origin: String, cached: String, fake: mut Fake) {
+    let original = read(origin.copy())!
+    var corrupt = original.copy()
+    corrupt[0] = corrupt[0] ^ 1u8
+    write(origin.copy(), corrupt)!
+    _ = requests(mut fake)
+    for _ in 0..33 {
+        let failed = at_media("GET", port, url.copy(), [])
+        check(failed.status == 503 and header(failed.headers.copy(), "Cache-Control") == some(String("no-store")), "a failed fill is not cacheable: HTTP {failed.status}")
+    }
+    let get = "GET /dav/media/{sha}.jpg anonymous"
+    let attempts = requests(mut fake)
+    check(attempts.len() == 33 and attempts.all(|request| request == get), "every failed fill reached WebDAV")
+    check(not exists(cached.copy()), "no corrupt image was cached")
+
+    write(origin, original.copy())!
+    let recovered = at_media("GET", port, url.copy(), [])
+    check(recovered.status == 200 and recovered.body == original, "the media host serves the restored image")
+    check(read(cached)! == original, "the recovered fill caches the restored bytes")
+    let warm = at_media("GET", port, url, [])
+    check(warm.status == 200 and warm.body == original, "the next request serves the cached image")
+    check(requests(mut fake) == [get], "only the recovered fill reached WebDAV")
 }
 
 fn no_stale_media(port: u16, url: String, sha: String, what: str) {
@@ -282,7 +368,7 @@ fn served(dir: String, tables: String, media_dir: String, remote: mut (Fake, Sen
     check(at_media("GET", mport, preview_url.copy(), []).status == 404, "no preview once decided")
     changed(port, admin.copy(), "POST", "/api/v1/admin/publish/{release_sha}", String(), "publishing the approved release again")
     if let pair = mut remote {
-        media_waiting(mport, icon_sha.copy(), mut pair.0, mut pair.1)
+        media_waiting(port, mport, icon_sha.copy(), str_at(photo.copy(), "/url"), mut pair.0, mut pair.1)
     }
     let got = at_media("GET", mport, public_url.copy(), [])
     check(got.status == 200 and digest(got.body.copy()) == icon_sha, "public: HTTP {got.status}")
@@ -323,7 +409,18 @@ fn served(dir: String, tables: String, media_dir: String, remote: mut (Fake, Sen
         remove_dir_all(cache_path.copy())!
         let refilled = at_media("GET", mport, photo_url.copy(), [])
         check(refilled.status == 200 and digest(refilled.body.copy()) == photo_sha, "the next request serves the verified photo")
-        check(read(cache_path)! == refilled.body, "the cache fills once its destination is free")
+        check(read(cache_path.copy())! == refilled.body, "the cache fills once its destination is free")
+        remove_file(cache_path.copy())!
+        if let pair = mut remote {
+            failed_media_fills(mport, photo_url.copy(), photo_sha.copy(), "{media_dir}/{photo_sha}.jpg", cache_path, mut pair.0)
+            for file in list("{dir}/cache/media")! {
+                remove_file("{dir}/cache/media/{file}")!
+            }
+            both_fetched(mport, (icon_sha.copy(), String("png")), (photo_sha.copy(), String("jpg")), mut pair.0, mut pair.1)
+            occupied_release(port, release_sha.copy(), "{pair.0.root}/blobs/{release_sha}.calcite", "{dir}/cache/blobs/{release_sha}.calcite")
+            println("unkept media/{photo_sha}.jpg")
+            println("occupied blobs/{release_sha}.calcite")
+        }
     }
     check(at_media("GET", mport, photo_url.copy(), []).status == 200, "the photo public")
 
@@ -359,7 +456,8 @@ fn served(dir: String, tables: String, media_dir: String, remote: mut (Fake, Sen
     check(tail.status == 206 and tail.body == whole.body[20..].copy(), "a range to seek: HTTP {tail.status}")
     changed(port, admin.copy(), "POST", "/api/v1/admin/media/{clip_sha}/takedown", String(#"{"reason":"not theirs to post"}"#), "the trailer taken down")
     check(at_media("GET", mport, clip_url.copy(), []).status == 404 and not exists("{media_dir}/{clip_sha}.webm"), "the trailer gone")
-    no_stale_media(mport, clip_url, clip_sha.copy(), "the trailer")
+    no_stale_media(mport, clip_url.copy(), clip_sha.copy(), "the trailer")
+    println("purge {clip_url}")
     check(listing(port).get(String("video")) == some(Json.Null), "the listing has no video")
     refused(post_image(port, mine.copy(), "kind=trailer", clip_in.copy()), 403, "blocked", "the trailer uploaded again")
 
@@ -380,7 +478,8 @@ fn served(dir: String, tables: String, media_dir: String, remote: mut (Fake, Sen
     check(not exists("{media_dir}/{second_sha}.png"), "a pending image removed was never public")
 
     changed(port, admin.copy(), "POST", "/api/v1/admin/media/{photo_sha}/takedown", String(#"{"reason":"not theirs to post"}"#), "the gallery image taken down")
-    no_stale_media(mport, photo_url, photo_sha.copy(), "the gallery image")
+    no_stale_media(mport, photo_url.copy(), photo_sha.copy(), "the gallery image")
+    println("purge {photo_url}")
     check(not exists("{media_dir}/{photo_sha}.jpg") and items(listing(port).get(String("gallery"))).is_empty(), "the gallery image is gone from storage and the listing")
     check(digest(at_media("GET", mport, public_url.copy(), []).body) == icon_sha, "taking down the gallery image leaves the icon intact")
 
@@ -438,6 +537,34 @@ fn on_remote() {
     println("ok on_remote")
 }
 
+// Runs `on_remote` in a process of its own, and checks its log.
+fn remote_log() {
+    let out = Command.new(current_exe()).arg("directory_media_e2e").env(REMOTE_CHILD, "1").timeout(300000).output()!
+    let log = String.from_utf8(out.stderr) ?? panic("a log that isn't UTF-8")
+    let said = String.from_utf8(out.stdout) ?? panic("output that isn't UTF-8")
+    eprintln(log)
+    println(said)
+    check(out.status.success(), "on_remote: {out.status}")
+    let loc = Locale.detect_system()
+    var named = 0
+    for line in said.lines() {
+        let words = line.split(" ")
+        let wanted = if words[0] == "unkept" {
+            directory_log_blob_unkept(loc, words[1], "")
+        } else if words[0] == "occupied" {
+            directory_log_blob_occupied(loc, words[1])
+        } else if words[0] == "purge" {
+            directory_log_media_purge(loc, words[1])
+        } else {
+            continue
+        }
+        named += 1
+        let times = log.lines().filter(|l| l.starts_with(wanted)).len()
+        check(times == 1, "in the log {times} times: {wanted}")
+    }
+    check(named == 4, "two images, a release and a trailer to look for, not {named}")
+}
+
 fn taken_down_while_away() {
     let fake = start("fail-delete", String())
     let dir = temp_dir()!
@@ -475,7 +602,7 @@ fn taken_down_while_away() {
     remove_file(away)!
     svc = started(settings)
     let began = unsafe { Instant.now() }
-    while (exists(file.copy()) or exists(bundle.copy())) and unsafe { Instant.now() }.nanos_since(began) < 30000000000 {
+    while (exists(file.copy()) or exists(bundle.copy())) and not overdue(began) {
         unsafe { sleep(10000000) }
     }
     check(not exists(file) and not exists(bundle), "both files go when the service starts")
@@ -488,8 +615,13 @@ fn taken_down_while_away() {
 }
 
 pub fn main() {
+    take_if_asked()
+    if variable(REMOTE_CHILD) != none {
+        on_remote()
+        return
+    }
     on_disk()
-    on_remote()
+    remote_log()
     taken_down_while_away()
     println("ok")
 }

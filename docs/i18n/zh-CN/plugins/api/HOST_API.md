@@ -86,22 +86,22 @@ capabilities = ["files", "net_http"]
 
 默认情况下，插件会获得它申请的所有能力，除非管理员在 `plugins/capabilities.toml` 的 `deny` 中列出了该能力。
 
-在 `calcite.properties` 中设置 `require-trusted-plugins=true` 时，28 种能力中只有 9 种在申请后即授予，例如 `files`。另外 19 种（如 `providers`、`console` 或 `net_http`）还需要管理员在 `plugins/capabilities.toml` 中授予：
+在 `calcite.properties` 中设置 `require-trusted-plugins=true` 时，31 种能力中只有 9 种在申请后即授予，例如 `files`。另外 22 种（如 `providers`、`console` 或 `net_http`）还需要管理员在 `plugins/capabilities.toml` 中授予：
 
 ```toml
 [plugins.notes]
 grant = ["net_http"]
 ```
 
-在该模式下，`trusted-plugins` 中的 ID 无需授予即可获得这些能力，但其中六种始终需要授予。[参考文档](../../../../../docs/plugins/api/README.md#capabilities)列出了哪些能力在申请后即授予，规则见[能力与预算](../../docs/plugins/capabilities-and-budgets.md)。未启用严格设置时，服务器会在启动时记录插件未经授予就获得了这 17 种能力中的哪些。
+在该模式下，`trusted-plugins` 中的 ID 无需授予即可获得这些能力，但始终需要授予的能力除外。[参考文档](../../../../../docs/plugins/api/README.md#capabilities)列出了哪些能力在申请后即授予，规则见[能力与预算](../../docs/plugins/capabilities-and-budgets.md)。未启用严格设置时，服务器会在启动时记录插件未经授予就获得了其中哪些能力。
 
 ## 版本 {#versions}
 
-ABI 的当前版本为 1.11。为 `calcite_v1` 构建的插件可以在 ABI 主版本为 1 的任何 Calcite 上加载：服务器只检查 `api_version` 的主版本，因此 `"1.0"` 适用于所有插件。次版本只会新增函数、事件和提供者，参考文档会注明各项从哪个版本开始提供。在较旧的服务器上，较新的函数返回 `unsupported`，因此插件在依赖这类函数之前，应先用 `has_feature` 或 `abi_version` 检查。ID 在加载时按名称解析，从不编译进插件，因此插件在 Minecraft 更新后仍能正常工作。
+ABI 的当前版本为 1.21。为 `calcite_v1` 构建的插件可以在 ABI 主版本为 1 的任何 Calcite 上加载：服务器只检查 `api_version` 的主版本。如果 WASM 插件调用的函数比其 `api_version` 更新，插件商店会拒绝该插件，因此请填写所用最新函数开始提供的版本。次版本只会新增函数、事件和提供者，参考文档会注明各项从哪个版本开始提供。在较旧的服务器上，较新的函数返回 `unsupported`，因此插件在依赖这类函数之前，应先用 `has_feature` 或 `abi_version` 检查。ID 在加载时按名称解析，从不编译进插件，因此插件在 Minecraft 更新后仍能正常工作。
 
 ## 状态 {#status}
 
-这些页面描述的是 ABI 1.11。宿主尚未实现所有函数，也尚未触发所有事件。未实现的函数返回 `unsupported`，每个页面都会用一行说明其中哪些调用、事件和提供者尚不可用。
+这些页面描述的是 ABI 1.21。宿主尚未实现所有函数，也尚未触发所有事件。未实现的函数返回 `unsupported`，每个页面都会用一行说明其中哪些调用、事件和提供者尚不可用。
 
 ## 页面 {#pages}
 

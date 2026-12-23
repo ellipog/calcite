@@ -34,7 +34,7 @@ Cancels or uncancels the current event. A cancelled event stays cancelled unless
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 75 | 1.0 | region, global, net | none | `core` | version-resilient |
+| 75 | 1.0 | region, global, net, server | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_event_cancel(uint64_t ctx, uint32_t cancelled);
@@ -52,7 +52,7 @@ Whether the current event is cancelled so far.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 76 | 1.0 | region, global, net | none | `core` | version-resilient |
+| 76 | 1.0 | region, global, net, server | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_event_cancelled(uint64_t ctx);
@@ -62,11 +62,11 @@ Returns 1 for yes and 0 for no.
 
 ## event_set_field
 
-Changes one of the current event's mutable fields, which later handlers see, and for a plugin event its firer too. Returns `denied` in an `observe` handler, for a plugin event's read-only field, or for a field that can't be changed any more, such as a `block_break`'s `drops` once some have spawned. For a plugin event, returns `not_found` for a field its schema doesn't name and `bad_argument` for a value whose NBT tag differs from the field's.
+Changes one of the current event's mutable fields, which later handlers see, and for a plugin event its firer too. Returns `denied` in an `observe` handler, for a plugin event's read-only field, or for a field that can't be changed any more, such as a `block_break`'s `drops` once some have spawned. For a built-in event, returns `bad_argument` for a value of the wrong type or out of the field's range, and for an item, alone or in a list, that isn't valid or can't be saved, such as one with no `id`, an unknown one or one with data nested too deeply. A `block_break`'s `drops` can't have a tool with no durability left either. For a plugin event, returns `not_found` for a field its schema doesn't name and `bad_argument` for a value whose NBT tag differs from the field's.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 77 | 1.0 | region, global, net | none | `core` | version-resilient |
+| 77 | 1.0 | region, global, net, server | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_event_set_field(uint64_t ctx, const uint8_t* field_ptr, size_t field_len, const uint8_t* value_ptr, size_t value_len);
@@ -104,7 +104,7 @@ Fires a plugin event the plugin defined, running its subscribers in this scope b
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 79 | 1.0 | region, global | `messaging` | `plugin_events` | version-resilient |
+| 79 | 1.0 | region, global, server | `messaging` | `plugin_events` | version-resilient |
 
 ```c
 int32_t calcite_v1_event_fire(uint64_t ctx, uint32_t event, const uint8_t* payload_ptr, size_t payload_len, uint8_t* out_ptr, size_t out_cap);
@@ -135,3 +135,17 @@ int32_t calcite_v1_event_lookup(uint64_t ctx, const uint8_t* plugin_ptr, size_t 
 | `name` | `str` | The event's name. |
 
 Result: `u32`. The event's ID.
+
+## event_flags
+
+What the handler can do about the current event: whether it can cancel it or change one of its fields, and whether it's cancelled so far. Read it before an effect that needs the event cancelled, since some events can't always be, such as a `block_break`. An `observe` handler gets neither `cancellable` nor `writable`. Returns `wrong_phase` outside an event handler.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 275 | 1.17 | region, global, net, server | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_event_flags(uint64_t ctx, uint32_t* out);
+```
+
+Result: [`enum:EventFlag`](types.md#eventflag). The `EventFlag` bits.

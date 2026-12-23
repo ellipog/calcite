@@ -7,7 +7,7 @@ import server.counters.{Seeds}
 import server.layout.{Layout}
 import server.lent.{Common, Lent, MobCounts, Retired}
 import server.regions.{GLOBAL, Owners}
-import world.entities.{Entities}
+import world.entities.{Entities, same_place}
 import world.entity_facts.{MISC}
 import world.experience_orb.{Follower}
 import plugin.spawning.{SpawnCaps}
@@ -28,13 +28,108 @@ pub struct EntityRegions {
     pub streams: Map<u32, TapedRandom> = Map<u32, TapedRandom>()
     pub mob_width: usize = 0
     pub mob_views: usize = 0
+    // How many lists of players the owners' turns were given this tick, for tests (CAL-2766).
+    pub player_lists: usize = 0
     initialized: bool = false
     prev_live_len: usize = 0
     removed_since_migrate: usize = 0
 }
 
+// The categories a region may spawn in this tick under plugins' `caps`: `mobs` its own, `total` the
+// level's as the region counts them and `global` as they are now, by category.
+fn allowed_with_caps(chunks: i32, enemies: bool, persistent_too: bool, global: List<i32>, total: List<i32>, mobs: List<i32>, caps: List<SpawnCaps>) -> List<i32> {
+    var allowed = List<i32>()
+    for (i, cap) in caps.enumerate() {
+        let c = i32.wrap(i)
+        if (not enemies and not friendly(c)) or (not persistent_too and persistent_category(c)) { continue }
+        if let total_limit = cap.global_limit {
+            if global[i] >= total_limit { continue }
+        }
+        if let limit = cap.region_limit {
+            if mobs[i] < limit { allowed.push(c) }
+        } else if cap.global_limit != none or total[i] < max_per_chunk(c) * chunks / 289 {
+            allowed.push(c)
+        }
+    }
+    return allowed
+}
+
+/// A level's mobs by the region whose chunk each is in, for a plugin's limit on a region's mobs
+/// (D2480) in a level whose entities tick in one pass. Slot zero is the chunks no region has.
+pub struct RegionTally {
+    slots: Map<u32, usize> = Map<u32, usize>()
+    counts: List<List<i32>> = List<List<i32>>()
+}
+
+impl RegionTally {
+    pub fn new(ids: List<u32>) -> RegionTally {
+        var out = RegionTally()
+        let empty: List<i32> = [0; usize.wrap(MISC)]
+        out.counts.push(empty.copy())
+        for id in ids {
+            out.slots.insert(id, out.counts.len())
+            out.counts.push(empty.copy())
+        }
+        return out
+    }
+
+    pub fn slot(self, id: u32) -> usize {
+        return self.slots.get(id) ?? 0
+    }
+
+    pub fn count(mut self, id: u32, category: i32) {
+        if category >= 0 and category < MISC {
+            self.counts[self.slot(id)][usize.wrap(category)] += 1
+        }
+    }
+
+    /// The categories any region may spawn in this tick, and each region's, by slot, `level` being
+    /// the level's mobs.
+    pub fn categories(self, chunks: i32, enemies: bool, persistent_too: bool, level: List<i32>, caps: List<SpawnCaps>) -> (List<i32>, List<List<i32>>) {
+        var union = List<i32>()
+        var each = List<List<i32>>()
+        for mobs in self.counts {
+            let allowed = allowed_with_caps(chunks, enemies, persistent_too, level, level, mobs, caps)
+            for c in allowed {
+                if not union.contains(c) { union.push(c) }
+            }
+            each.push(allowed)
+        }
+        return (union, each)
+    }
+
+    /// The mobs each category's cap goes by in the region in `slot`: its own where `caps` limits a
+    /// region's, else the level's, `level`.
+    pub fn counts_with_caps(self, slot: usize, level: List<i32>, caps: List<SpawnCaps>) -> List<i32> {
+        var counts = level.copy()
+        for (i, count) in self.counts[slot].enumerate() {
+            if i < caps.len() and caps[i].region_limit != none { counts[i] = count }
+        }
+        return counts
+    }
+
+    pub fn record(mut self, slot: usize, before: List<i32>, after: List<i32>) {
+        for i in 0..usize.wrap(MISC) {
+            self.counts[slot][i] += after[i] - before[i]
+        }
+    }
+}
+
 fn fork(seed: i64, id: u32) -> TapedRandom {
     return TapedRandom.new(mix_stafford13(seed ^ i64(id).wrapping_mul(-7046029254386353131)))
+}
+
+// Where the player `id` is in `now`, looked for first at `hint`, their place at the cut.
+fn place_of(now: List<Follower>, id: i32, hint: usize) -> usize? {
+    if hint < now.len() and now[hint].id == id {
+        return some(hint)
+    }
+    for (i, live) in now.enumerate() {
+        if live.id == id {
+            return some(i)
+        }
+    }
+    return none
 }
 
 impl EntityRegions {
@@ -53,6 +148,32 @@ impl EntityRegions {
             }
             self.streams.insert(r.id, fork(seed, r.id))
         }
+    }
+
+    /// Takes `layout`'s regions of the dimension `d` for natural spawning alone, with no entity
+    /// given an owner: their slots, and the randoms and seeds of those still there.
+    pub fn split_spawning(mut self, d: usize, layout: Layout) {
+        self.ids = [GLOBAL]
+        self.slots.clear()
+        for r in layout.regions {
+            if r.dim == d {
+                self.slots.insert(r.id, self.ids.len())
+                self.ids.push(r.id)
+            }
+        }
+        self.drop_gone()
+    }
+
+    // Lets go of the randoms and seeds of regions that are gone.
+    fn drop_gone(mut self) {
+        var streams = Map<u32, TapedRandom>()
+        var seeds = Map<u32, Seeds>()
+        for id in self.ids {
+            if let stream = self.streams.remove(id) { streams.insert(id, stream) }
+            if let seed = self.spawn_seeds.remove(id) { seeds.insert(id, seed) }
+        }
+        self.streams = streams
+        self.spawn_seeds = seeds
     }
 
     pub fn merged_random(mut self, id: u32, base: own TapedRandom) -> TapedRandom {
@@ -80,34 +201,49 @@ impl EntityRegions {
         return self.slots.get(actor) ?? 0
     }
 
+    // Whether the players `ids`, in the order they came into the level, are the ones of the cut, so no
+    // owner's left or came since.
+    pub fn same_players(self, ids: List<i32>) -> bool {
+        if ids.len() != self.players.len() {
+            return false
+        }
+        for (i, id) in ids.enumerate() {
+            if self.players[i].id != id {
+                return false
+            }
+        }
+        return true
+    }
+
     // Keep player order, but refresh only the players this owner can observe
     // directly. A remote player killed during this phase is still in the cut. Tells `list`, which
-    // keeps their places in it, whether one of this owner's has left or come since (CAL-2682).
-    pub fn followers(self, k: usize, now: List<Follower>, list: mut Entities) -> List<Follower> {
+    // keeps their places in it, whether one of this owner's has left, come or changed since
+    // (CAL-2682, CAL-2810).
+    pub fn followers(mut self, k: usize, now: List<Follower>, list: mut Entities) -> List<Follower> {
+        self.player_lists += 1
         var out = List<Follower>()
-        var moved = false
-        for p in self.players {
-            if self.homes.get(p.id) == some(k) {
-                var found = false
-                for live in now {
-                    if live.id == p.id {
-                        out.push(live.copy())
-                        found = true
-                        break
-                    }
-                }
-                moved = moved or not found
-            } else {
+        out.reserve(self.players.len())
+        var changed = false
+        for (i, p) in self.players.enumerate() {
+            if self.homes.get(p.id) != some(k) {
                 out.push(p.copy())
+            } else if let at = place_of(now, p.id, i) {
+                changed = changed or not same_place(p, now[at])
+                out.push(now[at].copy())
+            } else {
+                changed = true
             }
         }
-        for live in now {
+        for (i, live) in now.enumerate() {
+            if i < self.players.len() and self.players[i].id == live.id {
+                continue
+            }
             if (self.homes.get(live.id) ?? 0) == k and not self.players.any(|p| p.id == live.id) {
                 out.push(live.copy())
-                moved = true
+                changed = true
             }
         }
-        list.new_owner_players(k, moved)
+        list.new_owner_players(k, changed)
         return out
     }
 
@@ -131,15 +267,21 @@ impl EntityRegions {
                     slot_k += 1
                 }
             }
-            let live = list.ids()
+            let live = list.owned_rows()
             var can_skip = true
             var new_seen: usize = 0
             var path = List<i32>()
-            for id in live {
+            for row in live {
+                let id = row.id
                 if not self.homes.contains(id) {
                     new_seen += 1
                 }
-                if not new_homes.contains(id) {
+                var home = new_homes.get(id)
+                if home == none and not row.linked {
+                    let here = self.slot(owners.of(d, row.chunk_x, row.chunk_z))
+                    new_homes.insert(id, here)
+                    home = some(here)
+                } else if home == none {
                     path.clear()
                     var at = id
                     var hk: usize = 0
@@ -161,9 +303,9 @@ impl EntityRegions {
                     for member in path {
                         new_homes.insert(member, hk)
                     }
+                    home = new_homes.get(id)
                 }
-                let hk = new_homes.get(id) ?? 0
-                if list.owner_slot(id) != some(hk) {
+                if row.owner != (home ?? 0) {
                     can_skip = false
                 }
             }
@@ -197,20 +339,7 @@ impl EntityRegions {
                 }
             }
         }
-        var retained = Map<u32, TapedRandom>()
-        for id in self.ids {
-            if let stream = self.streams.remove(id) {
-                retained.insert(id, stream)
-            }
-        }
-        self.streams = retained
-        var retained_seeds = Map<u32, Seeds>()
-        for id in self.ids {
-            if let seed = self.spawn_seeds.remove(id) {
-                retained_seeds.insert(id, seed)
-            }
-        }
-        self.spawn_seeds = retained_seeds
+        self.drop_gone()
         self.assign(d, owners, mut list, false)
         list.migrate(self.homes, self.ids.len())
         self.initialized = true
@@ -345,19 +474,7 @@ impl EntityRegions {
         for k in 0..self.ids.len() {
             var total = self.previous.others(self.ids[k], d)
             total.add(self.counts[k].counts[0].1)
-            var allowed = List<i32>()
-            for (i, cap) in caps.enumerate() {
-                let c = i32.wrap(i)
-                if (not enemies and not friendly(c)) or (not persistent_too and persistent_category(c)) { continue }
-                if let total_limit = cap.global_limit {
-                    if global[i] >= total_limit { continue }
-                }
-                if let limit = cap.region_limit {
-                    if self.counts[k].counts[0].1.counts[i] < limit { allowed.push(c) }
-                } else if cap.global_limit != none or total.counts[i] < max_per_chunk(c) * chunks / 289 {
-                    allowed.push(c)
-                }
-            }
+            let allowed = allowed_with_caps(chunks, enemies, persistent_too, global, total.counts, self.counts[k].counts[0].1.counts, caps)
             for c in allowed {
                 if not union.contains(c) {
                     union.push(c)

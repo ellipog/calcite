@@ -46,7 +46,7 @@ Bugs and requests go to [GitHub issues](https://github.com/ellipog/calcite/issue
 
 - **Test first.** A feature starts as failing rig cases and is done when they pass. Progress is measured by the scoreboard, not by lines written.
 - **Docs as you go.** A Calx feature isn't done until its reference page is written and the examples on it pass as tests (D40, D41). From Phase 7 the same applies to every host API function. Docs are never a later task.
-- **You own the design, the model writes the code.** This plan, `decisions.md` and `CALX_SPEC.md` are the source of truth. Give Opus small tasks against them, and let the rig, the compiler tests and the doc tests judge the result.
+- **You own the design, the model writes the code.** This plan, the decision log and `CALX_SPEC.md` are the source of truth. Give Opus small tasks against them, and let the rig, the compiler tests and the doc tests judge the result.
 - **Bit-exact, not close.** Floats are compared as raw bits, so a near miss counts as a failure. The only exceptions are deliberate differences, such as fixed bugs and exploits, which the rig lists by name.
 - **Keep vanilla material local.** The jar, any decompiled source and the full goldens stay out of both repos (D30). Commit only case inputs and hashes.
 - **Grow Calx on demand.** Add a language feature when a Calcite phase needs it, with tests and docs, instead of building the whole language up front. The foundations Phase 0 settles are the exception.
@@ -236,7 +236,7 @@ Make the world real: storage that vanilla can read, Folia-style regions on a loc
   - Every tick runs the global phase, the region phase and then message exchange (D19, D20).
   - Global state such as world time, weather, entity IDs, scoreboards and the player list lives in the central world actor.
   - Run every test with one thread and with many.
-  - Done in Phase 5 (D283): the layout, which splits and merges as players move, the world phase by region, and the check that a session recorded on many threads replays on one. In the server, one owner holds every chunk and player by default (D2279), and only entity work follows the layout: their turns, random streams and mob caps are each region's (CAL-1580). Giving regions their own spawning, random ticks and precipitation is behind `--live-region-actors` and isn't finished (CAL-101). [`global-systems.md`](global-systems.md) says what runs where.
+  - Done in Phase 5 (D283): the layout, which splits and merges as players move, the world phase by region, and the check that a session recorded on many threads replays on one. In the server, one owner holds every chunk, entity and player by default (D2279, D2568). `parallel-regions`, off by default for now, runs natural spawning, random ticks and precipitation by region (CAL-2804, [D2575](decisions/D2575.md)). Giving regions their own entity turns, random streams and mob caps (CAL-1580) is only for tests (CAL-101). [`global-systems.md`](global-systems.md) says what runs where.
 - **P5.5** Chunk tickets and load levels as vanilla has them: view distance, simulation distance, entity ticking range, forced chunks, and portal and ender pearl tickets. What's loaded and ticking decides how farms behave, so this gets its own parity suite.
 - **P5.6** Chunk loading and generation run as jobs off the region threads, and their completions go into the input log (D21).
 - **P5.7** Lighting: sky light and block light, checked by the light probe.
@@ -376,7 +376,7 @@ New drops arrive roughly quarterly, so treat each one as a routine update rather
 
 ## Decisions
 
-Every decision is in [`decisions.md`](decisions.md), with the date and the phase it applies from. New questions go there too.
+Every decision is in [`decisions.md`](decisions.md), or from D2560 on in a file of its own in [`decisions/`](decisions/README.md), with the date and the phase it applies from. New ones go in `decisions/`.
 
 Notes on licensing and legal questions:
 
@@ -443,7 +443,8 @@ calcite/
 ├─ prototypes/           # design prototypes
 └─ docs/
    ├─ PLAN.md            # this file
-   ├─ decisions.md       # the decision log
+   ├─ decisions.md       # the decision log up to D2559
+   ├─ decisions/         # the later decisions, a file each
    ├─ global-systems.md  # Phase 0: world-wide systems and where each runs
    ├─ sketches/          # Phase 0: the tick loop, a region and a packet handler in imagined Calx
    ├─ guide/             # the server guide
@@ -483,7 +484,7 @@ The plan's working vocabulary, so it reads the same wherever you take it.
 | Native plugin | A Calx plugin compiled to a shared library and loaded at startup |
 | Oracle rig | The test harness that runs the same inputs through vanilla and Calcite and compares the outputs |
 | Probe | One named function both rig adapters implement, such as an RNG sequence or one generated chunk |
-| Region | A group of chunks ticked by its own actor, Folia-style; regions split and merge as players move. By default the server runs one owner, `WHOLE`, that holds the world, with only entity work split by region. Splitting the rest is opt-in and unfinished |
+| Region | A group of chunks ticked by its own actor, Folia-style; regions split and merge as players move. By default the server runs one owner, `WHOLE`, that holds the world. Splitting it by region is opt-in and unfinished |
 | RNG tape | A log of every random draw with its call site, used to find where two runs diverge |
 | Scoreboard | The rig's report of passing cases per suite, and the only measure of progress |
 | Trusted plugin | A plugin listed in `trusted-plugins`: its source may be built with `unsafe` and `extern`, and with `require-trusted-plugins=true` only a listed plugin's prebuilt library loads |

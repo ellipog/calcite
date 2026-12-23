@@ -5,7 +5,11 @@ module test.plugin_directory_catalog
 // listings the site reads.
 
 import directory.key_lists.{signed_list}
+import directory.logins.{Logins}
 import directory.online_key.{OnlineKey}
+import directory.sessions.{ServiceDb}
+import directory.settings.{Account}
+import plugin.capabilities.{CAPABILITY_NAMES}
 import plugin.directory_canonical.{canonical, parse_strict}
 import plugin.directory_handover.{Owner}
 import plugin.directory_index.{Directory, Seen, verify_text}
@@ -14,6 +18,7 @@ import plugin.directory_sign.{DocType, INDEX_LIFETIME_MAX}
 import plugin.directory_store.{ACTIVITY_DAYS, CiSource, DAY_COUNT_MAX, DirectoryStore, INDEX_ISSUED_AHEAD_MAX, ReleasePin, Source, Staged, StoreError, trend_score, unix_day}
 import server.i18n.{Locale}
 import std.fs.{is_file, make_dir_all, remove_dir_all, temp_dir}
+import std.json
 import std.json.{Json}
 import std.sqlite.{Database, Value}
 import test.support.directory_uploads.{DIRECTORY, NOW, ROOT_ID, account, admin, ci_run, described_upload, inspected, key, key_list, loaded, native_upload, online, port_upload, refusal, root, stage_from, staged, unlisted, upload}
@@ -242,12 +247,157 @@ fn signing() {
     remove_dir_all(dir)!
 }
 
-fn legacy_grants(doc: Json) -> Json {
+// The creator `entry` names, as JSON, or "" when it names none.
+fn creator_in(entry: Json) -> String {
+    return if let c = entry.get(String("creator")) { "{c}" } else { String() }
+}
+
+// The creators of the releases of `id`, newest first.
+fn creators_of(store: DirectoryStore, id: str) -> List<String> {
+    var out = List<String>()
+    for l in store.listing(id)! { out.push(creator_in(l.entry)) }
+    return out
+}
+
+// `who`'s creator with `names` beside their account, as the entry has it.
+fn named(who: Owner, names: str) -> String {
+    return #"{"account_id":"#{who.account}"#{names},"provider":"github"}"#
+}
+
+// An entry names its creator as the directory knows them when it signs it: by their account, the
+// login they last signed in with, and the name on their profile (CAL-2694). It keeps that when
+// they rename themselves, when the ID gets another owner and when another key signs it.
+fn creators() {
+    let dir = temp_dir()!
+    make_dir_all("{dir}/keys")!
+    let signer = loaded("{dir}/keys", 7, "online-1", key_list(1, 1, NOW - 100, 90, [online(7, "online-1", NOW + MONTH)]), NOW)
+    let people = ServiceDb.open("{dir}/service.sqlite")!
+    var store = DirectoryStore.open("{dir}/store")!
+    let ada = Account { provider: alice().provider, account: alice().account }
+    var published: i64 = 0
+    // Without the logins an entry has no creator, and without one for the publisher only their
+    // account, whatever their profile says.
+    store.set_creator_profile(alice(), json.parse(String(#"{"name":"Ada","bio":""}"#))!, NOW)!
+    for (version, step) in [("1.0.0", "no logins"), ("1.1.0", "no login"), ("1.2.0", "a login and a name"), ("1.3.0", "both renamed"), ("1.4.0", "no name")] {
+        match version {
+            "1.1.0" => { store.logins = some(Logins.open("{dir}/service.sqlite")!) },
+            "1.2.0" => { people.set_login(ada, String("ada-l"))! },
+            "1.3.0" => {
+                people.set_login(ada, String("countess"))!
+                store.set_creator_profile(alice(), json.parse(String(#"{"name":"Ada (Lovelace)","bio":""}"#))!, NOW)!
+            },
+            "1.4.0" => { store.set_creator_profile(alice(), json.parse(String(#"{"name":"","bio":""}"#))!, NOW)! },
+            _ => {},
+        }
+        let r = staged(store, upload("sample", version, step), alice())
+        published += 1
+        check(approve(store, r) and store.publish(r.sha256, signer, NOW + published)!, "publish with {step}")
+    }
+    var want = [
+        named(alice(), #","login":"countess""#), named(alice(), #","login":"countess","name":"Ada (Lovelace)""#),
+        named(alice(), #","login":"ada-l","name":"Ada""#), named(alice(), ""), String(),
+    ].to_list()
+    check(creators_of(store, "sample") == want, "each as it was then: {creators_of(store, "sample")}")
+
+    // Another creator can take the same name, and the login the first one gave up. The account
+    // tells them apart.
+    people.set_login(Account { provider: bob().provider, account: bob().account }, String("ada-l"))!
+    store.set_creator_profile(bob(), json.parse(String(#"{"name":"Ada","bio":""}"#))!, NOW)!
+    let other = staged(store, upload("another", "1.0.0", "bob's"), bob())
+    check(approve(store, other) and store.publish(other.sha256, signer, NOW + 10)!, "publish another's")
+    let theirs = [named(bob(), #","login":"ada-l","name":"Ada""#)].to_list()
+    check(creators_of(store, "another") == theirs, "its creator: {creators_of(store, "another")}")
+
+    // Nothing is signed while the logins can't be read, or with a login no client takes, and
+    // publishing again is all it needs then. Runs of spaces in the name are one space.
+    let held = staged(store, upload("sample", "1.5.0", "a retry"), alice())
+    check(approve(store, held), "approve the one to retry")
+    let raw = Database.open("{dir}/service.sqlite")!
+    _ = raw.execute("ALTER TABLE logins RENAME TO away", [])!
+    check(match store.publish(held.sha256, signer, NOW + 11) { ok(_) => false, err(_) => true }, "a publish without the logins")
+    _ = raw.execute("ALTER TABLE away RENAME TO logins", [])!
+    raw.close()!
+    people.set_login(ada, String("ada--l"))!
+    check(match store.publish(held.sha256, signer, NOW + 11) { ok(_) => false, err(_) => true }, "a publish with a login GitHub doesn't give")
+    check(creators_of(store, "sample") == want, "neither is listed")
+    people.set_login(ada, String("countess"))!
+    store.set_creator_profile(alice(), json.parse(String(#"{"name":"Ada   (ada-l) 　  ⠀⠀.","bio":""}"#))!, NOW)!
+    check(store.publish(held.sha256, signer, NOW + 11)!, "the publish again")
+    want.insert(0, named(alice(), #","login":"countess","name":"Ada (ada-l) .""#))
+    check(creators_of(store, "sample") == want, "signed with the login there now: {creators_of(store, "sample")}")
+
+    // An upload from a repository of someone else's that the owner listed is the owner's.
+    check(store.set_ci_repositories("sample", alice(), [77])!, "the owner lists bob's repository")
+    let from_ci = match stage_from(store, upload("sample", "1.6.0", "bob's CI"), bob(), ci_run(77, bob(), "creator")) {
+        Staged.Accepted(r) => r,
+        Staged.Refused(why) => panic("refused: {why}"),
+    }
+    check(approve(store, from_ci) and store.publish(from_ci.sha256, signer, NOW + 12)!, "publish bob's CI upload")
+    want.insert(0, want[0].copy())
+    check(creators_of(store, "sample") == want, "the owner's: {creators_of(store, "sample")}")
+
+    // After a hand-over the next release has the new owner, also when its bytes were approved for
+    // the old one.
+    let waiting = upload("sample", "1.7.0", "approved for alice")
+    check(approve(store, staged(store, waiting, alice())), "approve one before the hand-over")
+    check(store.offer_handover("sample", alice(), bob(), NOW + 13)! and store.accept_handover("sample", bob(), signer, NOW + 14)!, "the hand-over")
+    check(store.publish(staged(store, waiting, bob()).sha256, signer, NOW + 15)!, "publish it for bob")
+    want.insert(0, theirs[0].copy())
+    check(creators_of(store, "sample") == want, "only the last is bob's: {creators_of(store, "sample")}")
+
+    // Another key signs what was signed before.
+    check(store.resign(unlisted(8, "online-2"), NOW + 20)! == 9 and creators_of(store, "sample") == want, "the same after another key signs them")
+    store.close()!
+
+    // It's signed once, so publishing again changes nothing either.
+    let again = DirectoryStore.open("{dir}/store")!
+    check(again.publish(other.sha256, signer, NOW + 30)! and creators_of(again, "another") == theirs, "the same after a second publish")
+    again.close()!
+    people.close()!
+    check(match Logins.open("{dir}/none.sqlite") { ok(_) => false, err(_) => true }, "no logins to open")
+    remove_dir_all(dir)!
+}
+
+// The strings of the list `name` in `entry`.
+fn listed_in(entry: Json, name: str) -> List<String> {
+    let Json.Array(items) = entry.get(String(name)) ?? Json.Null else return []
+    var out: List<String> = []
+    for item in items {
+        out.push(item.as_str() ?? panic("{name} has {item}"))
+    }
+    return out
+}
+
+// `names` as a JSON list.
+fn json_list(names: List<String>) -> Json {
+    var out: List<Json> = []
+    for name in names {
+        out.push(Json.Str(name.copy()))
+    }
+    return Json.Array(out)
+}
+
+// `doc`, an entry, as an older directory saved it: `capabilities` with names that are listed apart
+// now, and `apart` beside them, which an entry without any doesn't have.
+fn old_layout(doc: Json, capabilities: List<String>, apart: List<String> = []) -> Json {
     let Json.Object(fields) = doc else panic("expected entry object")
     var old = fields.copy()
     _ = old.remove(String("owner_granted_capabilities"))
-    old.insert(String("capabilities"), Json.Array([Json.Str(String("commands")), Json.Str(String("management_rpc")), Json.Str(String("session_op"))].to_list()))
+    old.insert(String("capabilities"), json_list(capabilities))
+    if not apart.is_empty() {
+        old.insert(String("owner_granted_capabilities"), json_list(apart))
+    }
     return Json.Object(old)
+}
+
+// Every capability `entry` lists, sorted.
+fn asks_for(entry: Json) -> List<String> {
+    var out = listed_in(entry, "capabilities")
+    for name in listed_in(entry, "owner_granted_capabilities") {
+        out.push(name.copy())
+    }
+    out.sort()
+    return out
 }
 
 fn saved_owner_grants() {
@@ -257,16 +407,17 @@ fn saved_owner_grants() {
     let list = key_list(1, 1, NOW - 100, 90, [online(7, "online-1", NOW + MONTH)])
     let signer = loaded(keys, 7, "online-1", list.copy(), NOW)
     let store = DirectoryStore.open("{dir}/store")!
-    let capabilities = #"["commands", "management_rpc", "session_op"]"#
+    let capabilities = #"["commands", "management_rpc", "session_op", "moderation"]"#
+    let saved: List<String> = ["commands", "management_rpc", "session_op", "moderation"]
     let published = staged(store, upload("sample", "1.0.0", "published", capabilities), alice())
     let pending = staged(store, upload("sample", "1.1.0", "pending", capabilities), alice())
     check(approve(store, published) and store.publish(published.sha256, signer, NOW)!, "publish the first release")
     check(approve(store, pending), "approve the second release")
     let catalog = Database.open("{dir}/store/catalog.sqlite")!
     let draft = catalog.query_one("SELECT draft FROM reviews WHERE sha256=?", [Value.Text(pending.sha256.copy())])!![0].as_text()!
-    let signed = signer.sign(legacy_grants(store.listing("sample")![0].entry), DocType.Entry)!
+    let signed = signer.sign(old_layout(store.listing("sample")![0].entry, saved), DocType.Entry)!
     check(catalog.execute("UPDATE reviews SET entry=? WHERE sha256=?", [Value.Text(canonical(signed)!), Value.Text(published.sha256.copy())])! == 1, "save an old-layout signed entry")
-    check(catalog.execute("UPDATE reviews SET draft=? WHERE sha256=?", [Value.Text(canonical(legacy_grants(parse_strict(draft)!))!), Value.Text(pending.sha256.copy())])! == 1, "save an old-layout draft")
+    check(catalog.execute("UPDATE reviews SET draft=? WHERE sha256=?", [Value.Text(canonical(old_layout(parse_strict(draft)!, saved))!), Value.Text(pending.sha256.copy())])! == 1, "save an old-layout draft")
     catalog.close()!
 
     let published_draft = match store.publish(pending.sha256, signer, NOW + 1) {
@@ -282,7 +433,110 @@ fn saved_owner_grants() {
     check(index.release_count() == 2, "both old-layout releases are in the index")
     for release in index.releases() {
         check(release.entry.get(String("capabilities")) == some(Json.Array([Json.Str(String("commands"))].to_list())), "ordinary capabilities stay in the legacy field")
-        check(release.entry.get(String("owner_granted_capabilities")) == some(Json.Array([Json.Str(String("management_rpc")), Json.Str(String("session_op"))].to_list())), "both owner grants survive")
+        check(listed_in(release.entry, "owner_granted_capabilities") == ["management_rpc", "session_op", "moderation"], "both owner grants and the newer capability survive")
+    }
+    store.close()!
+    remove_dir_all(dir)!
+}
+
+// What `nightly-2026-12-18`, the first build to read the store, has as `CAPABILITY_NAMES`. It's
+// out, so this list stays as it is.
+const FIRST_BUILD: [str; 20] = [
+    "events", "commands", "world_write", "player_admin", "persistence", "messaging", "virtual", "files", "sqlite",
+    "registries", "providers", "dynamic_worlds", "console", "net_http", "sockets", "raw_packets", "auth",
+    "modded_clients", "session_op", "management_rpc",
+]
+
+// Whether every build so far takes the capabilities of `entry`, and with it the index: names that
+// first build has, none of them twice, and neither of the two only an owner grants, which later
+// ones refuse. None of them looks at `owner_granted_capabilities`.
+fn older_builds_take(entry: Json) -> bool {
+    var asked = Set<String>()
+    for name in listed_in(entry, "capabilities") {
+        var known = false
+        for one in FIRST_BUILD {
+            known = known or name == one
+        }
+        if not known or name == "session_op" or name == "management_rpc" or asked.contains(name.copy()) {
+            return false
+        }
+        asked.insert(name.copy())
+    }
+    return true
+}
+
+// Checks that older builds take `entry`, and that it lists what `asked` has for its version, or
+// `every` name where that has none.
+fn lists_all(entry: Json, every: List<String>, asked: List<(str, List<String>)>) {
+    let version = version_of(entry) ?? String()
+    var want = every.copy()
+    for (of, names) in asked {
+        if version == of {
+            want = names.copy()
+        }
+    }
+    want.sort()
+    check(older_builds_take(entry), "{version}: older builds refuse the index over it")
+    check(asks_for(entry) == want, "{version} lists {asks_for(entry)}, and it asks for {want}")
+}
+
+// Builds that are out read an index of plugins that ask for capabilities they don't know, also
+// where it's made from entries an older directory saved, and no name is lost or listed twice. One
+// of them has a name this build doesn't know either (CAL-2952).
+fn older_builds_read_it() {
+    let dir = temp_dir()!
+    let keys = "{dir}/keys"
+    make_dir_all(keys.copy())!
+    let list = key_list(1, 1, NOW - 100, 90, [online(7, "online-1", NOW + MONTH)])
+    let signer = loaded(keys, 7, "online-1", list.copy(), NOW)
+    let store = DirectoryStore.open("{dir}/store")!
+    var every: List<String> = []
+    var but_owners: List<String> = []
+    for name in CAPABILITY_NAMES {
+        every.push(String(name))
+        if name != "session_op" and name != "management_rpc" {
+            but_owners.push(String(name))
+        }
+    }
+    let new = staged(store, upload("sample", "1.0.0", "new", canonical(json_list(every))!), alice())
+    check(approve(store, new) and store.publish(new.sha256, signer, NOW)!, "publish the new one")
+    check(older_builds_take(store.listing("sample")![0].entry), "the entry isn't signed with only the first names in capabilities")
+
+    // As the first entries were saved, as they were from `nightly-2026-12-21` on, and with a name
+    // in both lists.
+    var later = every.copy()
+    later.push(String("one_added_later"))
+    let catalog = Database.open("{dir}/store/catalog.sqlite")!
+    for (bytes, capabilities, apart) in [
+        (upload("sample", "1.1.0", "saved"), later.copy(), List<String>()),
+        (upload("sample", "1.2.0", "saved"), but_owners, [String("session_op"), String("management_rpc")].to_list()),
+        (upload("sample", "1.3.0", "saved"), [String("commands"), String("moderation"), String("session_op")].to_list(), [String("moderation"), String("management_rpc")].to_list()),
+    ] {
+        let saved = staged(store, bytes, alice())
+        check(approve(store, saved) and store.publish(saved.sha256, signer, NOW + 1)!, "publish {saved.version}")
+        let old = signer.sign(old_layout(store.listing("sample")![0].entry, capabilities, apart), DocType.Entry)!
+        check(version_of(old) == some(saved.version.copy()) and not older_builds_take(old), "{saved.version} already has only the first names in capabilities")
+        check(catalog.execute("UPDATE reviews SET entry=? WHERE sha256=?", [Value.Text(canonical(old)!), Value.Text(saved.sha256.copy())])! == 1, "save {saved.version} as an older directory signed it")
+    }
+    catalog.close()!
+
+    // The index moves them, and signing every entry again, which the service does as it starts,
+    // saves them that way.
+    let asked: List<(str, List<String>)> = [("1.1.0", later), ("1.3.0", ["commands", "management_rpc", "moderation", "session_op"])]
+    for again in [false, true] {
+        let by = if again { unlisted(8, "online-2") } else { signer.copy() }
+        if again {
+            check(store.resign(by, NOW + 3)! == 4, "each is signed again")
+            for listed in store.listing("sample")! {
+                lists_all(listed.entry, every, asked)
+            }
+        }
+        let doc = parse_strict(store.sign_index(by, NOW + 4, 3600)!)!
+        let Json.Array(releases) = doc.get(String("releases")) ?? Json.Null else panic("no releases")
+        check(releases.len() == 4, "every release is in the index")
+        for item in releases {
+            lists_all(item.get(String("entry")) ?? Json.Null, every, asked)
+        }
     }
     store.close()!
     remove_dir_all(dir)!
@@ -384,6 +638,41 @@ fn issue_times() {
     remove_dir_all(dir)!
 }
 
+// After a rollback fails, the catalog saves and signs nothing until it's mended. Whatever it said
+// it saved would go with the transaction that's still open, and so would the sequence of an index,
+// which the next one would then have too (CAL-2816).
+fn failed_rollback() {
+    let dir = temp_dir()!
+    let keys = "{dir}/keys"
+    make_dir_all(keys.copy())!
+    let list = key_list(1, 1, NOW - 100, 90, [online(7, "online-1", NOW + MONTH)])
+    let signer = loaded(keys, 7, "online-1", list.copy(), NOW)
+    var store = DirectoryStore.open("{dir}/store")!
+    let r = staged(store, upload("sample", "1.0.0", "kept"), alice())
+    check(approve(store, r) and store.publish(r.sha256, signer, NOW)!, "published")
+    let before = match verify_text(trusting(1), list.copy(), store.sign_index(signer, NOW, 3600)!, NOW, Seen()) {
+        ok(i) => i,
+        err(e) => panic("the index before: {e.describe()}"),
+    }
+    store.jam()!
+    check(match store.sign_index(signer, NOW, 3600) { err(StoreError.Catalog(_)) => true, _ => false }, "no index is signed")
+    check(match store.revoke(r.sha256, admin(), none, NOW) { err(StoreError.Catalog(_)) => true, _ => false }, "a revoke isn't saved, and says so")
+    check(match store.take_down(r.sha256, admin(), String("Malware"), NOW) { err(StoreError.Catalog(_)) => true, _ => false }, "nor is a takedown")
+
+    store.mend()
+    let after = match verify_text(trusting(1), list, store.sign_index(signer, NOW, 3600)!, NOW, before.seen.copy()) {
+        ok(i) => i,
+        err(e) => panic("the index after: {e.describe()}"),
+    }
+    check(after.sequence == before.sequence + 1 and after.release_count() == 1, "the next index lists the release, which the failed transaction had hidden")
+    check(store.revoke(r.sha256, admin(), none, NOW + 1)!, "a revoke")
+    store.close()!
+    let again = DirectoryStore.open("{dir}/store")!
+    check((again.details(r.sha256)! ?? panic("no release")).revoked_at == some(NOW + 1), "is saved")
+    again.close()!
+    remove_dir_all(dir)!
+}
+
 // The store signs an entry only when no build's badge in it is stronger than the one inspection
 // gives the staged bytes, whatever the catalog's draft says (CAL-1837).
 fn stronger_badges() {
@@ -481,10 +770,13 @@ pub fn main() {
     ci_uploads()
     queue()
     signing()
+    creators()
     saved_owner_grants()
+    older_builds_read_it()
     signing_times()
     entry_members_checked()
     issue_times()
+    failed_rollback()
     stronger_badges()
     pages_and_downloads()
     visits()

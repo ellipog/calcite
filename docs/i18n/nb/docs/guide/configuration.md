@@ -46,7 +46,7 @@ Dette gjør hver innstilling:
 | `bug-report-link` | Lenken som pausemenyen i spillet viser for å rapportere en feil |
 | `region-file-compression`, `sync-chunk-writes` | Hvordan regionfiler skrives |
 | `entity-broadcast-range-percentage` | Hvor langt unna spillere ser entiteter, i prosent av rekkevidden for hver type |
-| `max-tick-time` | En tick som blir så mange millisekunder forsinket, stopper serveren og skriver en krasjrapport til `crash-reports/`. 60 000 som standard, `-1` slår det av |
+| `max-tick-time` | En tick som tar så mange millisekunder for lang tid, stopper serveren og skriver en krasjrapport til `crash-reports/`. En server som bare ligger etter, fortsetter. 60 000 som standard, `-1` slår det av |
 | `enable-rcon`, `rcon.port`, `rcon.password` | Fjernkonsoll. Av som standard, og av så lenge passordet er tomt. Port 25575 |
 | `enable-query`, `query.port` | Svarer på GameSpy 4-spørringer over UDP. Av som standard. Port 25565. `query-plugins` i `calcite.properties` bestemmer om svaret viser plugins |
 | `management-server-enabled`, `management-server-host`, `management-server-port`, `management-server-secret`, `management-server-allowed-origins`, `status-heartbeat-interval` | Administrasjonsserveren: adressen (`localhost` som standard), porten (0 velger en ledig), de 40 bokstavene og sifrene en klient logger inn med (lages første gang filen skrives), nettstedene (origins) som slipper inn, og antall sekunder mellom statusmeldingene den sender (0 sender ingen). Av som standard |
@@ -87,6 +87,10 @@ Spillerne får de samme beskjedene som i vanilla: at de er bannet, hvorfor og ti
 
 Vanilla lar en adresse prøve å logge inn så ofte den vil. På en offentlig server avviser `login-throttle=4000` i `calcite.properties` et forsøk fra en adresse som prøvde for mindre enn 4 sekunder siden, og ber spilleren vente litt.
 
+En adresse kan også ha høyst 32 åpne tilkoblinger der spilleren ikke har blitt med ennå, også forespørsler fra serverlisten. Flere enn det lukkes med en gang, og loggen sier fra høyst én gang i minuttet for hver adresse. En IPv6-adresse telles sammen med resten av sitt /48-nett. Spillere som har blitt med, telles ikke, så så mange som helst kan spille fra samme adresse. `pending-connections-per-address` setter grensen, og `0` betyr ingen grense, som i vanilla.
+
+`127.0.0.1` og adressene i private nettverk, også Tailscales `100.64.0.0/10`, har ingen grense, siden en proxy eller tunnel du selv kjører, kan gi alle spillere en slik adresse. Med `velocity-forwarding` på har ingen adresser noen grense. Hvis en proxy eller tunnel et annet sted gir alle spillere én offentlig adresse, bør du øke grensen.
+
 ## Anti-xray {#anti-xray}
 
 En klient med x-ray tegner verdenen uten stein. Da ser spilleren all malm og alle nedgravde kister som serveren sender. Med anti-xray lar Calcite være å sende det ingen kan se. Funksjonen er av som standard. Du slår på hvert lag for seg i `calcite.properties`. De andre lagene krever `hide-ores=true`.
@@ -121,6 +125,17 @@ Med `seed-protection=true` i `calcite.properties` bruker Calcite en hemmelig nø
 - Operatører kan fortsatt se seedet med `/seed`.
 - Funksjonen bruker noen få mikrosekunder per chunk, og bare når den genereres.
 
+## Store TNT-eksplosjoner {#big-tnt-explosions}
+
+Når tusenvis av TNT går av samtidig, regner vanilla ut hver eksplosjon i den ticken den skal skje i, og serveren står stille til alt er ferdig. `tnt-max-tick-time=20` i `calcite.properties` holder den i gang: når en tick har tatt 20 millisekunder, venter TNT som ikke har hatt sin tur, til neste tick.
+
+- All TNT går av til slutt, og eksplosjoner dytter fortsatt TNT som venter. Det tar lengre tid før den siste går av, og spillerne ser TNT som venter, henge i lufta.
+- Hver TNT venter like mange tick som de andre, og TNT får alltid minst 5 millisekunder av en tick.
+- Resten av ticken kommer etter TNT-en, så tickene tar lengre tid enn innstillingen sier. Derfor passer 20 for de fleste servere, ikke 50.
+- Så lenge all TNT får plass i tiden den har, går alt av i samme tick som i vanilla. Når den ikke gjør det, kan en TNT-kanon bomme. La innstillingen være av der det betyr mer enn lagg.
+
+Den er av som standard, og gjør ingenting mens serveren tar opp det den mottar.
+
 ## Språk {#language}
 
 Calcites egne kommandoer, varsler i spillet (meldinger om omstart og krasj over hotbaren, beskjeden spillere får når de må koble til på nytt eller ved en oppgradering, fremdrift for forhåndsgenerering) og Calcites egen konsollvisning og serverlogger finnes på engelsk (`en`), forenklet kinesisk (`zh`), japansk (`ja`), spansk (`es`), brasiliansk portugisisk (`pt`), norsk bokmål (`nb`) og svensk (`sv`).
@@ -149,18 +164,17 @@ Heartbeat-en kjører på en bakgrunnstråd med korte tidsavbrudd, gir ingen feil
 
 Calcite skiller mellom oppdateringer innenfor samme Minecraft-versjon og oppgraderinger til en ny Minecraft-versjon:
 
-- `update` henter nyeste utgave for Minecraft-versjonen din og sjekker SHA-256 direkte mot `https://github.com/ellipog/calcite/releases/download/<tag>/SHA256SUMS`. Programmet og Wasmtime-biblioteket lagres som `calcite.prev` og `libwasmtime.so.prev` (`wasmtime.dll.prev` eller `libwasmtime.dylib.prev`). Begge filene byttes ut samtidig. På Linux og macOS skjer det med hot restart uten at spillerne kobles fra. Windows gir den aktive `.exe`-filen nytt navn og starter serveren på nytt på vanlig måte. Utgaver uten Wasmtime, som 26.3, lar det gamle biblioteket ligge. Med `update check` kan du sjekke uten å installere. Bruk `update <tag>` for å velge en bestemt utgave og `update rollback` for å få tilbake forrige program og bibliotek. Ble en oppdatering avbrutt og angret, kjører du allerede forrige versjon. Da sier `update rollback` at det ikke er noe å angre og lar filene være. Hvis siste endring omfattet plugins, gjenoppretter `update rollback` også `plugins/` og `plugins-data/` ved omstart. Gjaldt den bare plugins, lar den programfilen være (se [Plugins ved oppgradering og rollback](../hosting.md#plugins-across-upgrades-and-rollbacks)). `update --plugins` oppdaterer også de installerte pluginene. Den sjekker først [pluginkatalogen](#the-plugin-directory) valgt i `calcite.properties` og avbryter hvis sjekken mislykkes.
+- `update` henter nyeste utgave for Minecraft-versjonen din og sjekker SHA-256 direkte mot `https://github.com/ellipog/calcite/releases/download/<tag>/SHA256SUMS`. Programmet og Wasmtime-biblioteket lagres som `calcite.prev` og `libwasmtime.so.prev` (på Windows `wasmtime.dll.prev` og `calcite.pdb.prev`, på macOS `libwasmtime.dylib.prev`). Begge filene byttes ut samtidig. På Linux og macOS skjer det med hot restart uten at spillerne kobles fra. Windows gir den aktive `.exe`-filen nytt navn og starter serveren på nytt på vanlig måte. Utgaver uten Wasmtime, som 26.3, lar det gamle biblioteket ligge. Med `update check` kan du sjekke uten å installere. Bruk `update <tag>` for å velge en bestemt utgave og `update rollback` for å få tilbake forrige program og bibliotek. Ble en oppdatering avbrutt og angret, kjører du allerede forrige versjon. Da sier `update rollback` at det ikke er noe å angre og lar filene være. Hvis siste endring omfattet plugins, gjenoppretter `update rollback` også `plugins/` og `plugins-data/` ved omstart. Gjaldt den bare plugins, lar den programfilen være (se [Plugins ved oppgradering og rollback](../hosting.md#plugins-across-upgrades-and-rollbacks)). `update --plugins` oppdaterer også de installerte pluginene. Den sjekker først [pluginkatalogen](#the-plugin-directory) valgt i `calcite.properties` og avbryter hvis sjekken mislykkes.
 - `upgrade` eller `upgrade <version>` oppgraderer til en nyere Minecraft-versjon. Du kan ikke nedgradere. Før serveren tar sikkerhetskopi eller laster ned noe, sjekker den hovedversjonen av plugin-API-et i `api_version` og eventuelle låste verdier for `mc_version` og `protocol` for hver plugin i `plugins/`. Den lister opp hvilke plugins som ikke passer og hvorfor, og viser på egne linjer hvilke den ikke kan sjekke fordi API-versjonen eller protokollen er ukjent. Deretter stopper den. Utgaver fra før `releases.json` fikk protokollnummer, mangler dette nummeret. Da stopper en plugin med låst `protocol` alltid oppgraderingen. `upgrade <version> --force` fortsetter likevel. `--no-plugins` hopper ikke over sjekken. Kjører noen av pluginene som WASM, laster serveren deretter ned utgivelsen og sjekker at hver av dem fortsatt lar seg kompilere med Wasmtime-biblioteket i den. Hvis en av dem ikke gjør det, stopper oppgraderingen, og `--force` hopper ikke over dette. Som standard kopieres så verdensmappen til `backups/pre-upgrade-<from>-<timestamp>/`. Har du plugins, kopieres `plugins/` og `plugins-data/` til `backups/pre-upgrade-<from>-<timestamp>-plugins/`. `--no-backup` hopper over begge kopiene. Spillerne kobles fra med beskjed om ny versjon, og det nye programmet starter. Plugins oppdateres foreløpig ikke ved oppgradering. `upgrade check` viser nyere Minecraft-versjoner.
 
 En Legacy-utgave for x86-64-v2 (se [Last ned en nightly](start.md#download-a-nightly)) kan bare oppdateres eller oppgraderes til andre Legacy-utgaver. Hvis utgivelsen mangler et Legacy-arkiv, stopper både `update` og `upgrade` med en melding før de tar sikkerhetskopi eller laster ned noe. De installerer aldri standardutgaven for x86-64-v3, som krever AVX2.
 
 For å finne nye utgivelser leser Calcite `https://calcitemc.com/api/releases.json`, slik at servere på delte hosting-IP-er slipper unna grensen for kall til GitHubs API. Alle arkiver og sjekksummer lastes likevel ned direkte fra GitHub Releases.
 
-Tre innstillinger i `calcite.properties` styrer automatiske oppdateringer:
+Bare `upgrade` går over til en nyere Minecraft-versjon. `update` kan kjøre av seg selv, med to innstillinger i `calcite.properties`:
 
 - `auto-update` er `check` som standard. Da sier konsollen fra når det finnes en nyere versjon. `apply` installerer den, og `off` gjør ingen av delene. Serveren sjekker 15 sekunder etter oppstart og deretter hver 6. time. Er miljøvariabelen `CI` eller `GITHUB_ACTIONS` satt, er det slått av.
 - `auto-update-when` er `anytime` som standard. Med `empty` venter `apply` til ingen er pålogget.
-- `auto-upgrade` gjør ingenting ennå. Bruk `upgrade` for å gå over til en nyere Minecraft-versjon.
 
 Fra RCON krever både `update` og `upgrade` at `restart-into-from-rcon=true` er satt. Det gjør ikke `update check` og `upgrade check`.
 
@@ -194,7 +208,7 @@ En plugin som tvinges til å bruke WASM, beholder rettighetene sine. Med `requir
 - `usize` og `isize` er 32 bit i stedet for 64.
 - `plugin-heap-mb` begrenser minnet til hver instans i stedet for minnet til ett kall. Minnet beholdes mellom kall og krymper aldri. Alle kall deler én instans. En terrengplugin har i tillegg opptil 16 instanser for trinnene i verdensgenereringen.
 - Et kall som går over tidsbudsjettet, avbrytes der det er, omtrent 1 ms etter grensen (16 ms på Windows). Et native-kall avbrytes bare hvis det går tomt for drivstoff og er bygd med drivstoffmåling. Returnerer det for sent, regnes det som en feil.
-- Etter en panic, en felle eller et kall som stoppes fordi det overskrider budsjettet, feiler alle nye kall fram til pluginen lastes inn på nytt. Trinnene i verdensgenereringen får likevel en ny instans. Neste kall til en native-plugin kjører som vanlig.
+- Etter en panic, en felle eller et kall som stoppes fordi det overskrider budsjettet, kjører neste kall til pluginen i en ny instans. Da er alt pluginen hadde i sitt eget minne, borte. Det serveren tar vare på for den, for eksempel data og oppgaver, beholdes. En plugin som ber om `hold_tick`, får ingen ny instans: De neste kallene feiler til den lastes inn på nytt eller slås av.
 
 Ved avspilling brukes pluginene i `plugins/` og dagens `calcite.properties`, uansett hva som ble brukt under opptaket. Med en annen verdi for `wasm-plugins` får du bare samme resultat hvis begge utgavene oppfører seg likt.
 
@@ -202,7 +216,7 @@ Wasmtime er et delt bibliotek, atskilt fra pluginmanifestet. Når den første WA
 
 Pluginpakker må ha unike navn på oppføringene og holde seg innenfor 512 MiB både på disk og utpakket. Hver utpakket oppføring kan være på høyst 128 MiB, eller 1 MiB for `plugin.toml`. En native plugin kan logge opptil 128 linjer og 64 KiB per kall, medregnet linjeskift inne i meldingene.
 
-Pluginene leses parallelt når serveren starter, og lastes i den rekkefølgen avhengighetene krever. Konsollen viser hvor lang tid hver av dem brukte. Et kall til en plugin som får panic eller går over `plugin-tick-budget-ms`, stoppes uten at serveren stopper, og etterlater en rapport i `crash-reports/plugin-<time>-<id>.txt`. Etter `plugin-fault-limit` slike feil innenfor `plugin-fault-window-seconds` blir pluginen slått av, og operatørene får beskjed i chatten. Med `plugin-fault-limit=0` slås ingen av, og `fault-limit` i `plugins/capabilities.toml` setter grensen for én enkelt plugin ([Feil](../plugins/capabilities-and-budgets.md#faults)).
+Pluginene leses parallelt når serveren starter, og lastes i den rekkefølgen avhengighetene krever. Konsollen viser hvor lang tid hver av dem brukte. Et kall til en plugin som får panic eller går over `plugin-tick-budget-ms`, stoppes uten at serveren stopper, og etterlater en rapport i `crash-reports/plugin-<time>-<id>.txt`. Etter `plugin-fault-limit` slike feil innenfor `plugin-fault-window-seconds` blir pluginen slått av, og operatørene får beskjed i chatten. Med `plugin-fault-limit=0` slås ingen av, og `fault-limit` i `plugins/capabilities.toml` setter grensen for én enkelt plugin ([Feil](../plugins/capabilities-and-budgets.md#faults)). Er det pluginen som styrer tillatelsene som slås av, har bare operatører på nivå 4 tillatelsene fra plugins til serveren startes på nytt. Sett `plugin-permission-fallback=true` for å følge standardverdien til hver tillatelse i stedet. Da kan spillere få noen de var nektet.
 
 Budsjettene måler CPU-tiden kallene bruker på tråden sin. Tid maskinen bruker på annet arbeid, for eksempel ved overbelastning eller veksling til disk, belastes ikke pluginen. Tar kallet mer enn fire ganger budsjettet i faktisk tid og minst 50 ms, regnes budsjettet likevel som overskredet. Slik fanges også plugins som sover eller venter på en lås eller I/O. Hvis serveren stopper et kall for å holde sin egen tick-frist før budsjettet til pluginen er brukt opp, forkastes virkningene av kallet, men det regnes ikke som en feil. `plugin-worldgen-budget-ms` (500 som standard) er budsjettet for hvert trinn når en plugin genererer en chunk.
 
@@ -230,24 +244,26 @@ Verken `--dev` eller `compile-source-plugins` gjør en plugin klarert. Calcite s
 
 ### Resource packs for plugins {#plugin-resource-packs}
 
-Plugins kan gi spillerne resource packs på to måter.
+Plugins kan gi spillerne resource packs på to måter. Spillerne laster ned begge fra porten spillet bruker, så du trenger ikke å sette opp noe.
 
-**Pakker en plugin publiserer** mens serveren kjører, lastes ned fra porten spillet bruker, så du trenger ikke å sette opp noe. Calcite har en kopi av hver pakke i `cache/plugins/packs/` og sletter den når pluginen trekker pakken tilbake eller slutter å kjøre. Fjerner du en plugin, blir ingen kopier liggende. Lager du plugins, se [Resource packs](../plugins/resource-packs.md). To innstillinger i `calcite.properties` gjelder for disse pakkene:
+**Pakken laget av `assets/`-mappene til plugins** tilbys alle spillere som kobler til, separat fra serverens `resource-pack`. Spilleren kan takke nei. Calcite slår sammen `assets/` fra pakkene eller kildemappene til aktive plugins. Hvis to plugins har samme filsti, bruker Calcite filen fra den som lastes inn sist, og logger konflikten. Når en plugin lastes inn på nytt, erstattes pakken hvis innholdet har endret seg. Kommandoen `/reload` fra vanilla bygger den ikke på nytt. Vil du ikke ha pakken, setter du `plugin-resource-pack-assets` til `false`.
+
+**Pakker en plugin publiserer** mens serveren kjører, går til spillerne pluginen gir adressen til. Lager du plugins, se [Resource packs](../plugins/resource-packs.md).
+
+Calcite har en kopi av hver pakke som deles fra porten til spillet, i `cache/plugins/packs/`, og sletter den når pakken erstattes eller trekkes tilbake, pluginen slutter å kjøre eller serveren stopper. Fjerner du en plugin, blir ingen kopier liggende. Disse innstillingene i `calcite.properties` gjelder for pakkene:
 
 | Innstilling | Standard | Hva den styrer |
 | --- | --- | --- |
-| `plugin-resource-pack-url` | tom | Starten på adressen til alle publiserte pakker. Bruk den når spillerne ikke kan laste ned fra adressen de kobler til med. Porten til spillet svarer på forespørsler under den, og det gjør også adressen i `plugin-resource-pack-bind` hvis den er satt |
-| `plugin-resource-pack-downloads-per-address` | `16` | Hvor mange publiserte pakker én IP-adresse kan laste ned samtidig fra porten til spillet. `0` betyr ingen grense |
+| `plugin-resource-pack-assets` | `true` | Om spillerne tilbys pakken laget av `assets/`-mappene til plugins |
+| `plugin-resource-pack-url` | tom | Starten på adressen til alle pakker. Bruk den når spillerne ikke kan laste ned fra adressen de kobler til med. Porten til spillet svarer på forespørsler under den, eller adressen i `plugin-resource-pack-bind` hvis den er satt |
+| `plugin-resource-pack-bind` | tom | En egen adresse og port for pakkene, for eksempel `127.0.0.1:8660`, for en webserver eller omvendt proxy som sender forespørslene videre dit. Sett også `plugin-resource-pack-url` til adressen spillerne når. Proxyen må sende stien i URL-en videre uendret |
+| `plugin-resource-pack-downloads-per-address` | `16` | Hvor mange pakker én IP-adresse kan laste ned samtidig fra porten til spillet. `0` betyr ingen grense |
 
-- **Velocity:** Klientene kobler til proxyen, som ikke kan dele ut pakker. Plugins får derfor ingen adresse før du setter `plugin-resource-pack-url`. Bruk en adresse som går rett til denne serveren, for eksempel `http://203.0.113.5:25566/`, eller en webserver som sender forespørslene videre til den.
-- **Tunneler og andre TCP-proxyer:** Du trenger ikke å sette opp noe hvis de sender tilkoblingene videre uendret. Ser det ut som om alle spillerne kommer fra samme IP-adresse, øker du `plugin-resource-pack-downloads-per-address` eller setter den til `0`.
+- **Velocity:** Klientene kobler til proxyen, som ikke kan dele ut pakker. Før du setter `plugin-resource-pack-url`, tilbys ikke spillerne pakken laget av `assets/`-mappene, og plugins får ingen adresse til sine. Bruk en adresse som går rett til denne serveren, for eksempel `http://203.0.113.5:25566/`, eller en webserver som sender forespørslene videre til den.
+- **Tunneler og andre TCP-proxyer:** Du trenger ikke å sette opp noe hvis de sender tilkoblingene videre uendret. Ser det ut som om alle spillerne kommer fra samme IP-adresse, øker du `plugin-resource-pack-downloads-per-address` eller setter den til `0`. Slipper de bare gjennom Minecraft-trafikk, mislykkes nedlastingene, og du trenger `plugin-resource-pack-url`.
 - **Båndbredde:** Nedlastingene deler serverens tilkobling med spillet. Til sammen får de høyst 80 MiB i sekundet, og høyst 256 kan pågå samtidig. Det er denne grensen som beskytter serveren. Grensen per adresse hindrer bare at én klient tar alle plassene.
 - **Omstart:** Når `crash-keep-players` er på, fortsetter en nedlasting gjennom en hot restart. Ellers blir den brutt, og spilleren må starte den på nytt.
 - **Tilgang:** Porten til spillet sender pakkene over HTTP uten kryptering, og alle som har adressen til en pakke, kan laste den ned.
-
-**Pakker laget av `assets/`-mappene til plugins** trenger en egen adresse å lytte på. For å gjøre ressursene til pluginene tilgjengelige må du sette både `plugin-resource-pack-bind` (for eksempel `127.0.0.1:8660`) og `plugin-resource-pack-url` (for eksempel `https://packs.example.org/`) i `calcite.properties`. Begge er tomme som standard. Den første adressen er lokal på serveren. Spillerne må kunne nå URL-en. Bruker du en omvendt proxy, må den videresende stien i URL-en uendret til adressen serveren lytter på.
-
-Calcite slår sammen `assets/` fra pakkene eller kildemappene til aktive plugins. Hvis to plugins har samme filsti, bruker Calcite filen fra den som lastes inn sist, og logger konflikten. Spillerne får den genererte pakken når de kobler til, separat fra serverens `resource-pack`. Når en plugin er lastet inn på nytt og innholdet har endret seg, erstattes bare den genererte pakken. Endringer i `data/` krever fortsatt omstart. Kommandoen `/reload` fra vanilla bygger ikke den genererte pakken på nytt.
 
 ### Pluginkatalogen {#the-plugin-directory}
 

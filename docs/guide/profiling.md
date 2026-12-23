@@ -31,12 +31,17 @@ Start a recording in chat or the console:
 
 While running, Calcite measures every tick phase per dimension (between ticks, scheduled tasks, datapack functions, block and fluid ticks, chunk ticking subphases, block events, entities, block entities, network, and persistence), every ticked entity type, every ticking block entity type, per-chunk spatial hotspots, datapack functions, each plugin's time per handler, and anti-xray's time by part.
 
+It also times the steps that fill the rest of a tick, such as plugins' turns and the checks with Mojang's services, and the longest steps inside the phases, such as saves and sending chunks. On Linux the report also has how long the tick thread ran and how long it waited for a processor in each tick, and how often the server used up its CPU quota, if it has one. When a slow tick mostly waited, the machine was short of CPU or the server had used up its quota. When it neither ran nor waited, a disk or another thread held it up, or the host of a virtual server took the time. The report has the most the host can have taken of such a tick. The viewer says which it was on each slow tick whose readings settle it, and lists the tick's longest steps. All of this adds about 0.01 ms to each tick while a profile runs, or 0.03 ms under a CPU quota.
+
+The report also has what the server's other threads did. For each group of them, such as those that generate chunks or write region files, it has how many threads there were and, for some, how much work the group had in hand at the end of each tick. On Linux it also has how much of the time they were busy, and how much they waited for a processor. It has how many chunks the server had asked for that weren't ready yet. And it has what the tick thread itself waited for, such as a chunk it needed at once or files written to the disk, with how often and for how long. The viewer shows a wait on a slow tick where it was a tenth of the tick or more. On Linux, the threads are read every 10 seconds, which takes about 0.5 ms with 60 of them. No tick in the report is longer for it.
+
 When stopped:
 
 - The full report is saved locally under `debug/profiling/calcite-<timestamp>.calcite-profile.json`.
 - Unless `--local` is passed or `profile-upload=false` is set in `calcite.properties`, Calcite uploads a gzipped copy in the background (never blocking a tick) to `profile-url` (default `https://calcitemc.com`) and prints a clickable link.
 - By default, uploaded profiles are **ephemeral**: anyone with the random URL can read the link while open (up to 2 hours), and the first browser tab that opens it owns the session and deletes it 15 seconds after closing. A link nobody opens is deleted after 15 minutes. Click **Share for 24h** in the viewer (or run `/profile stop --share`) to create a world-readable link that lasts 24 hours.
 - Profiles never include player names, UUIDs, or IP addresses. They do include busy chunk coordinates, dimension IDs, datapack function IDs, OS/CPU/RAM counts, and the server commit.
+- They also say what the server ran with: its build, with the commit, the branch and whether it had local changes, the processor's name, whether it could tell it was in a container, how many threads each pool has, and the settings and game rules that affect speed. No setting that holds free text, a path, an address or a port is ever included, nor the world's name. Vanilla's data packs are named, and others only counted.
 
 Other `/profile` subcommands:
 
@@ -53,13 +58,32 @@ Other `/profile` subcommands:
 
 Vanilla `/perf start|stop` uses the same scoped profiler, writing full hierarchical breakdowns into `server/profiling.txt` and `server/profile.json` inside `debug/profiling/*.zip` (which can be dropped directly onto `calcitemc.com/profile`).
 
+## A file to hand over
+
+When a server lags, stalls or has crashed, `/diag` writes one text file for whoever looks into it. It needs permission level 4, and works from the console too. It profiles the server for 10 seconds, then writes `debug/diag/diag-<time>.txt` in the server's folder and says which part of the ticks took the longest. Nothing is uploaded.
+
+The file has:
+
+- the version, the machine, the memory, the threads, and the settings and game rules a profile has
+- the ticks' times, the last lag spikes, the entities and the busiest chunks with their coordinates, and each plugin's time
+- the last three crash reports from the past 30 days
+- the last three snapshots of a long tick from the past 30 days
+- the log's last warnings and errors, up to 500 lines, and those of the log before it if the server started less than half an hour ago
+- the profile, which opens in the viewer if you save that part as a file of its own
+
+If another profile is running, the file is written at once, without one.
+
+It leaves out players' names, UUIDs and addresses, chat, commands, the world's seed, and paths outside the server's folder. Of the log it shows only the lines Calcite knows are fit to share. Any other warning, such as one from a plugin, is there by its time, with `[left out]` for its text, so you can find it in the server's own log. Where a line repeats a setting that isn't shared, such as a password, it says `[setting]`. Read the file before you share it.
+
+`/diag full` keeps every line of the log, with the names, addresses, chat, commands and paths in it. It still leaves out the seed and what the settings hold.
+
 ## Plugins
 
 Every call into a plugin is timed, always, whether or not a profile is running. A plugin's time is its own: when its handler calls another plugin's service, the service's time goes on the provider's row, not the caller's. This differs from `plugin-tick-budget-ms`, which charges the caller for the services it waits on, since the caller chose to make them. Worker stages, such as world generation, run off the tick and are counted apart.
 
 Each plugin keeps a row per handler (`on_load`, `command`, `task`, each event, and the rest) with its calls, time, longest call, budget hits, and faults. Its time per tick is a moving average over about the last minute.
 
-A plugin's heap, which `/health`, `/profile plugins`, a profile's report and `calcite:plugins` show, is the most memory it has held at once. A native plugin's heap is emptied when each call returns, so it's the most any one call held since the plugin loaded, its worldgen stages' scratch heaps included. A WASM plugin's memory only grows, so its size is the same measure. `/health` adds the plugins' heaps up, so its total can be more than they ever held at the same time.
+A plugin's heap, which `/health`, `/profile plugins`, a profile's report and `calcite:plugins` show, is the most memory it has held at once. A native plugin's heap is emptied when each call returns, so it's the most any one call held since the plugin loaded, its worldgen stages' scratch heaps included. A WASM plugin's is the most its memory has held since it loaded, even if a fault has given it a new instance since. `/health` adds the plugins' heaps up, so its total can be more than they ever held at the same time.
 
 - A lag spike or a `/profile monitor` line names the plugin that took most of that tick, and its slowest handler, when plugins took any of it.
 - A profile's report has a `plugins` list with each plugin's rows for the recording, its worker stages' time, budget hits and faults among them, and each tick's and spike's plugin time. In its summary, `plugin_ns` is plugin time inside the ticks and `plugin_between_ns` the time between them, such as events from players' packets; the two add up to the rows' time.
@@ -81,7 +105,7 @@ When anti-xray is on, its time is measured always, whether or not a profile is r
 - `/mspt` shows anti-xray's share of the tick thread's work over 10s, 1m, and 5m, and its time per tick on the ray threads and chunk writers.
 - `/health` shows its layers, its time per tick over the last minute on each, and the memory it holds now, with a button for `/profile xray`.
 - A lag spike or a `/profile monitor` line names anti-xray and its slowest part when it took a tenth of that tick or more.
-- A profile's report has an `hide_ores` section: its mode and layers, its time on the tick thread in all, per tick, as a share of the ticks' work and in its slowest tick, its time on the ray threads and chunk writers, each part's time, ticks and longest, what it counted during the recording, and its memory now and at most since the server started. Its summary has `xray_ns`, `xray_share`, and `xray_off_tick_ns`, each tick its `xray_ns`, and each spike its `xray_ns`, `xray_part`, and `xray_part_ns`. The tree puts the parts that run in the network phase under it, as `hide_ores`.
+- A profile's report has an `hide_ores` section: its mode and layers, its time on the tick thread in all, per tick, as a share of the ticks' work and in its slowest tick, its time on the ray threads and chunk writers, each part's time, ticks and longest, what it counted during the recording, and its memory now and at most since the server started. Its summary has `xray_ns`, `xray_share`, and `xray_off_tick_ns`, each tick its `xray_ns`, and each spike its `xray_ns`, `xray_part`, and `xray_part_ns`. The tree puts the parts that run as chunks are sent under that step of the network phase, `send_chunks`, as `hide_ores`.
 - What it counts: the chunks sent hiding blocks, the blocks they sent as another, and the fake ores they were sent with; line of sight's steps, the lines it tried, the steps cut short by its time budget, and its far sections' walks; the blocks it showed and hid again, the sections it showed at once, the block entities it sent, and their bytes; the changes it showed a tick late; and how often it answered a client asking after a block hidden from it, and how often that was capped.
 - Its memory: line of sight's watches and far sections, the terrain its rays read, the levels' reveal caches, and the chunk packets they keep, with the most each held, and how many blocks players were shown that their chunk hid.
 - With anti-xray off, none of this is measured or shown, and a profile has no `hide_ores` section.
@@ -102,6 +126,10 @@ Drop `before.calcite-profile.json` onto `calcitemc.com/profile` and click **Comp
 Like vanilla, Calcite warns when the tick loop falls more than `1 s + 20 * step` behind (2 s at 20 TPS) and at least `10 s + 100 * step` of game time (15 s, or 300 ticks at 20 TPS) has passed since the previous warning. `logs/latest.log` and `console-style=vanilla` keep vanilla's exact `Can't keep up! Is the server overloaded? Running Xms or Y ticks behind` line.
 
 Because of that 300-tick throttle window, a steady overload reports the accumulated backlog across the whole window rather than a single freeze: at an average of 85 ms/tick, 300 ticks take about 25.5 s of wall time while advancing 15 s of game time, producing a ~10,500 ms (~210 tick) warning roughly every 25 s. In `console-style=calcite`, the warning shows the window duration and average tick time directly (for example, `10500 ms behind over the last 25 s (avg 85 ms/tick), skipping 210 ticks`). Use `/mspt` or `/profile spikes` to tell steady overload apart from isolated stalls.
+
+The warning also says what took the time: the part of the tick that took most while the server fell behind and its share, the longest tick, the loaded chunks and the memory the server uses. The part and the longest tick are from the last 600 ticks at most. In `logs/latest.log` and `console-style=vanilla` that's a line of its own right after vanilla's, for example `Slowest part: entities, 62%. Worst tick: 412 ms. Loaded chunks: 2304. Memory: 3.10 GB`. In `console-style=calcite` it's the end of the same line. `The delay came between two ticks` means that most of the delay came while no tick was running, for example because the machine was paused.
+
+When one tick takes 5 seconds or more and the server gets through it, Calcite also writes `debug/snapshots/stall-<time>.txt` and says so in the log. The file has the time of each part of that tick and of the 100 ticks before it, from the recorder that's always on, so you don't have to make it happen again with a profile running. At most one is written a minute, and the newest five are kept. A tick the server never gets through is in the watchdog's crash report instead.
 
 ## Native CPU profiling with Linux `perf`
 

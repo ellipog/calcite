@@ -89,14 +89,14 @@ En typ som pluginen själv har implementerar `Argument`: `READS` (`"word"`, `"ph
 
 | Hjälpfunktion | Gör |
 | --- | --- |
-| `CommandInput.read(data)` | Läser ett kommandoanrops indata: `command` (namnet det registrerades under), `sender` (en `Source`), `args` efter namn, och `suggest`, argumentet och den partiella texten i en kompletteringsbegäran. |
+| `CommandInput.read(data)` | Läser ett kommandoanrops indata: `command` (namnet det registrerades under), `path` (alla ord i dess sökväg), `sender` (en `Source`), `args` efter namn, och `suggest`, argumentet och den partiella texten i en kompletteringsbegäran. |
 | `arg_text(cmd, name)` | Ett `String`-argument, eller ett pluginarguments råa text. |
 | `arg_value<T>(cmd, name)` | Ett argument läst som `T`, som `i32`, `BlockPos` eller `Greedy`. |
 | `arg_player(cmd, name)` | Ett `Player`-argument. |
 | `arg_parsed<T>(cmd, name)` | Ett pluginargument, läst av `T.parse_arg`. |
 | `need(value, name)` | Värdet, eller felet "missing argument" för ett obligatoriskt som saknas. |
 | `reply(ctx, text, failure)` | Skickar `text` till avsändaren, i rött när `failure` är true. |
-| `suggest(ctx, options)` | Besvarar en kompletteringsbegäran. De första 256 alternativen skickas. |
+| `suggest(ctx, options)` | Besvarar en kompletteringsbegäran. De första 256 alternativen skickas och ersätter hela argumentet. För att komplettera ett senare ord i ett `greedy`-argument sätter du resultatet till ett compound med `options` och `from`, antalet UTF-16-enheter före det ordet. |
 | `command_spec(path, args, optional_from, permission, scope)` | Bygger specen som `command_register` tar. `arg_spec` bygger varje argument. |
 
 `arg_`-hjälpfunktionerna returnerar `none` för ett argument som inte angavs, och misslyckas med en `Text` för ett som inte går att läsa som typen.
@@ -107,11 +107,14 @@ En spec ger kommandon mer än vad `@command` kan, som en sökväg med flera ord 
 
 | Nyckel | Innehåller |
 | --- | --- |
-| `path` | En lista med kommandots literala ord, 1 till 8. |
+| `path` | En lista med kommandots literala ord, 1 till 8. Det första får börja med ett `/`, vilket ger ett kommando som `//set`. |
 | `args` | En lista med dess argument, upp till 16. |
 | `optional_from` | Index för det första argumentet som får utelämnas, eller antalet argument om inget får det. |
 | `permission` | Noden som det kräver, eller en tom sträng. |
 | `scope` | `"region"` för bara spelare, i deras region, eller `"global"` för den globala instansen, även för konsolen och RCON. |
+| `replace` | En bool för en plugin med `whole_world`: ta `/<name>` fast vanilla har namnet, som en Bukkit-plugins kommando gör. Vanillas heter då `/minecraft:<name>`, och funktioner behåller det som förut. Calcites egna namn kan inte tas. |
+
+Ett kommandoanrop som returnerar `COMMAND_ANSWER_UNKNOWN` säger att kommandot inte finns för avsändaren, som får serverns eget svar på ett okänt kommando.
 
 Varje argument har ett `name`, en `parser`, valfria `props` och, med `suggest: "ask_server"`, kompletteringar från pluginen. Tolkarna är vanillas: `angle`, `block_pos`, `block_state`, `bool`, `column_pos`, `component`, `dimension`, `double`, `entity`, `float`, `game_profile`, `gamemode`, `greedy_string`, `hex_color`, `integer`, `item_stack`, `long`, `message`, `nbt_compound_tag`, `nbt_tag`, `objective`, `quoted_string`, `resource`, `resource_location`, `rotation`, `swizzle`, `team`, `uuid`, `vec2`, `vec3` och `word`.
 
@@ -144,7 +147,9 @@ impl Part for KitCommand {
 }
 ```
 
-Dess `part_call` hanterar sedan anropet, som i Homes-exemplet.
+Dess `part_call` hanterar sedan anropet, som i Homes-exemplet. `CommandInput.read` ger alla ord i sökvägen i `path`, så att kommandon med samma första ord går att skilja åt. `command` är bara det första ordet. En äldre server skickar inget mer än det, och då har `path` ett enda ord. Jämför i så fall anropets `target` med handtaget som `command_register` returnerade.
+
+Ett kommando som registrerats med sökvägen `["/set"]`, eller med `@command("/set")`, är `//set` i chatten och `/<plugin>:/set` med pluginens id. Konsolen och RCON tar bort ett `/` i början av en rad, så där är det också `//set`. En rad i en funktionsfil kan inte börja med `/`, så skriv `<plugin>:/set` där. `command_run_console` använder raden som den är, så där är det `/set`. En äldre server avvisar ett sådant namn med `bad_layout`.
 
 ## Behörighetsnoder {#permission-nodes}
 
@@ -168,7 +173,7 @@ Svar cachas i varje region resten av ticken, så att kontrollera samma nod för 
 
 | Anrop | Gör | Misslyckas med |
 | --- | --- | --- |
-| `command_register(spec)` | Registrerar ett kommando från en NBT-spec: dess literala sökväg, dess argument med deras tolkar, det första valfria argumentet, dess behörighetsnod och dess omfång. Returnerar kommandots handtag. `@command` anropar det. Global instans, bara i laddningsfasen. Kräver `commands`. | `bad_layout` för en spec som inte går att läsa, med orsaken i serverloggen: en sökväg med fler än 8 ord, ett ord som inte är 1 till 64 gemena bokstäver, siffror, `_`, `-` eller `.`, fler än 16 argument, två argument med samma namn, ett `message`-argument vars namn är över 16 tecken, gränser som inte passar tolken, eller en tolk som en plugins kommando inte kan använda. `conflict` för en sökväg som pluginen redan registrerat, eller en literal och ett argument med samma namn på ett ställe. `bad_argument` för ett plugin-id med en `.`, som inte kan inleda ett kommando. `wrong_phase` efter laddningen. |
+| `command_register(spec)` | Registrerar ett kommando från en NBT-spec: dess literala sökväg, dess argument med deras tolkar, det första valfria argumentet, dess behörighetsnod och dess omfång. Returnerar kommandots handtag. `@command` anropar det. Global instans, bara i laddningsfasen. Kräver `commands`. | `bad_layout` för en spec som inte går att läsa, med orsaken i serverloggen: en sökväg med fler än 8 ord, ett ord som inte är 1 till 64 gemena bokstäver, siffror, `_`, `-` eller `.` (det första får ha ett `/` framför sig), fler än 16 argument, två argument med samma namn, ett `message`-argument vars namn är över 16 tecken, gränser som inte passar tolken, eller en tolk som en plugins kommando inte kan använda. `conflict` för en sökväg som pluginen redan registrerat, eller en literal och ett argument med samma namn på ett ställe. `bad_argument` för ett plugin-id med en `.`, som inte kan inleda ett kommando. `wrong_phase` efter laddningen. |
 | `command_reply(text, failure)` | Svarar den som körde det aktuella kommandot, i rött när `failure` är true. `text` är en NBT-textkomponent. Svar skickas i ordning när anropet returnerar, och kastas om det misslyckas. Region eller global instans. | `bad_argument` om `text` inte är en textkomponent eller är över 1 MiB. `budget_exceeded` när anropets köade ändringar passerar 8 MiB. |
 | `command_run_console(line)` | Ställer ett kommando, utan `/`, i kö för att köras som konsolen vid barriären. Kommandon som köats av ett misslyckat återanrop kastas. Global instans. Kräver `console`, som kör vilket kommando som helst, så med `require-trusted-plugins=true` måste en operatör [bevilja den](capabilities-and-budgets.md#capabilities) eller lita på pluginen. | `bad_argument` för en tom rad eller en som innehåller en radbrytning; `budget_exceeded` när anropet får slut på effektbytes. |
 | `permission_register(node, granted_to)` | Registrerar en nod med dess `PermissionDefault`. Att registrera den igen ändrar dess standardvärde. `@permission` anropar det. Global instans, bara i laddningsfasen. | `bad_argument` för en nod som inte är giltig eller ett standardvärde över 5. `conflict` för en nod som en annan plugin registrerat. `wrong_phase` efter laddningen. |

@@ -182,7 +182,7 @@ A command is about to run, from a player in their region or from the console at 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | no | The player who sent it, left out for the console. Optional. |
-| `command` | `str` | yes | The command, without the `/`. |
+| `command` | `str` | yes | The command, without the `/` a player types. One changed to start with a `/` runs only if a plugin's command has that name, such as `//set`, and is dropped otherwise. |
 
 ## player_interact_block
 
@@ -377,7 +377,7 @@ An entity was removed: killed, discarded or despawned. The server doesn't fire t
 
 ## entity_damage
 
-An entity is about to take damage. The server doesn't fire this event yet.
+A player or a mob is about to be hurt. Cancelling it undoes the hit as if it never came.
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
@@ -388,8 +388,8 @@ An entity is about to take damage. The server doesn't fire this event yet.
 | `entity` | [`handle:entity`](README.md#handles) | no | The entity. |
 | `source` | [`handle:registry_entry`](README.md#handles) | no | The damage type. |
 | `attacker` | [`handle:entity`](README.md#handles) | no | The attacking entity, if any. Optional. |
-| `amount` | `f32` | yes | The damage, before armor. |
-| `knockback` | `f64` | yes | The knockback strength. |
+| `amount` | `f32` | yes | The damage before a shield and armor, and during the damage cooldown only what's past the last hit. Finite and at least 0. |
+| `knockback` | `f64` | yes | The strength of the push that comes with the damage. Finite and at least 0. |
 
 ## entity_death
 
@@ -412,7 +412,7 @@ A mob died.
 
 ## entity_heal
 
-A player is about to heal. Other entities don't fire it yet.
+A player or a mob is about to heal.
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
@@ -451,7 +451,7 @@ Before a potion or consumable effect reaches one target. Cancelling skips this d
 
 ## projectile_hit
 
-A projectile hit an entity or a block. Cancelling lets it pass. The server doesn't fire this event yet.
+A projectile is about to hit an entity or a block. Cancelling an entity hit lets it fly on past that entity. Cancelling a block hit leaves the block alone and stops what the projectile would do there.
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
@@ -497,7 +497,7 @@ A mob is choosing a new target. The server doesn't fire this event yet.
 
 ## portal_use
 
-A player is about to go through a portal, before the way out is built. Other entities don't fire it yet.
+A player or another entity is about to go through a portal, before the way out is built.
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
@@ -599,11 +599,11 @@ A world's weather is changing.
 
 ## tick_start
 
-A tick is starting. A region handler can subscribe, but the server fires it only in the global phase today.
+A tick is starting.
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
-| 39 | 1.0 | region, global | no | `core` |
+| 39 | 1.0 | global | no | `core` |
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |

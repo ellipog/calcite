@@ -80,7 +80,7 @@ Generación natural y especial: qué aparece, dónde y cuándo.
 | `special` | 1 | Ejecuta un generador especial. | ID de operación seguido de un compuesto NBT: `world` (long), `spawner` (cadena con espacio de nombres) y `origin` opcional (lista double XYZ). | Byte `0` para el comportamiento original o una lista NBT de hasta 16 compuestos con `type` (cadena), `pos` (lista double XYZ) y `nbt` (compuesto). Una lista vacía suprime el intento. |
 | `spawner_block` | 2 | Se ejecuta una vez por ciclo de un bloque `minecraft:spawner`, no de una vagoneta. Se conservan los tiempos, los límites de proximidad y los efectos. Omitir cuenta como intentos fallidos. | ID de operación little-endian seguido de un compuesto NBT sin nombre: `world` (long), `pos` (arreglo int XYZ) y `spawn_data` (compuesto). | Byte `0` para vanilla, byte `1` para omitir o un compuesto NBT SpawnData sin nombre de hasta 16384 bytes, solo para este ciclo. |
 | `trial_spawner` | 3 | Se ejecuta una vez por intento de un bloque `minecraft:trial_spawner`. Se conservan los efectos, los tiempos y el seguimiento de UUID. Omitir cuenta como intento fallido. | Igual que `spawner_block`, con `ominous` (byte). | Byte `0` para vanilla, byte `1` para omitir o un compuesto NBT SpawnData sin nombre de hasta 16384 bytes, solo para este intento. |
-| `caps` | 4 | Fija los límites de la categoría reclamada una vez por tick del nivel, antes de filtrar los chunks. El límite regional solo se aplica a niveles divididos. Selecciona esta operación con `provider_claim_ops`. | ID de operación little-endian seguido de un compuesto NBT sin nombre: `world` (long), `category` (cadena con espacio de nombres), `count`, `global`, `region` y `local` (int) y `regional` (byte). | Byte `0` para vanilla o un compuesto NBT sin nombre con límites int opcionales `global`, `region` y `local` de 0 a 1024. Los límites omitidos se conservan. |
+| `caps` | 4 | Fija los límites de la categoría reclamada una vez por tick del nivel, antes de filtrar los chunks. El límite regional solo se aplica mientras los jugadores del nivel estén lo bastante lejos entre sí como para estar en varias regiones. Selecciona esta operación con `provider_claim_ops`. | ID de operación little-endian seguido de un compuesto NBT sin nombre: `world` (long), `category` (cadena con espacio de nombres), `count`, `global`, `region` y `local` (int) y `regional` (byte). | Byte `0` para vanilla o un compuesto NBT sin nombre con límites int opcionales `global`, `region` y `local` de 0 a 1024. Los límites omitidos se conservan. |
 | `raid_wave` | 5 | Reclama `minecraft:raid`. Se llama una vez por oleada, antes de sortear su composición. La delegación devuelve el marcador de vanilla. Omitir cuenta una oleada y conserva la espera normal. El servidor valida toda la lista, incluidos los jinetes que añade, y conserva el estado de la incursión y sus capitanes. | ID de operación little-endian y compuesto NBT sin nombre: `world` (long), `raid`, `wave` (desde uno), `difficulty` y `omen` (int), `bonus` (byte), `pos` (array int XYZ) y `limits` (array int en orden vindicador, evocador, saqueador, bruja, devastador, incluidos los jinetes). | Byte `0` para vanilla, `1` para omitir o `2` seguido de registros de nueve bytes: índice de tipo y desplazamientos X y Z f32 little-endian en [0, 1) respecto al bloque. La altura no cambia. |
 
 ## combat
@@ -128,7 +128,7 @@ Comportamiento de bloques de vanilla y personalizados. El objetivo es el ID de u
 
 ## loot
 
-Sorteos de tablas de botín.
+Tiradas de la tabla de botín que nombra la reclamación.
 
 | ID | Desde | Ámbito | Funcionalidad | Exclusivo |
 | --- | --- | --- | --- | --- |
@@ -136,7 +136,7 @@ Sorteos de tablas de botín.
 
 | Operación | ID | Descripción | Entrada | Salida |
 | --- | --- | --- | --- | --- |
-| `roll` | 0 | Sortea una tabla de botín. | ID de operación, seguido de un compuesto NBT con `table`, `seed` y el contexto del botín. | Una lista NBT de pilas de objetos. |
+| `roll` | 0 | Se llama después de que vanilla tire la tabla. Si falla, se usan las pilas de vanilla. | El ID de operación seguido de un compuesto NBT sin campo de nombre: `table` (cadena), `seed` y `world` (longs), `luck` (float) y, si la tirada los tiene, `origin`, `tool`, `state`, `damage_type` y las entidades del contexto del botín con sus nombres de vanilla. | Una lista NBT sin campo de nombre de pilas de objetos guardadas. Una lista vacía no suelta nada. |
 
 ## recipes
 

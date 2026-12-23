@@ -15,7 +15,7 @@ description: calcite_v1 方块组中的函数。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 58 | 1.0 | region | 无 | `core` | 不绑定协议版本 |
+| 58 | 1.0 | region, server | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_block_get(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t* out);
@@ -34,7 +34,7 @@ int32_t calcite_v1_block_get(uint64_t ctx, uint64_t world, const uint8_t* pos_pt
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 59 | 1.0 | region | `world_write` | `core` | 不绑定协议版本 |
+| 59 | 1.0 | region, server | `world_write` | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_block_set(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t state, uint32_t flags);
@@ -55,7 +55,7 @@ int32_t calcite_v1_block_set(uint64_t ctx, uint64_t world, const uint8_t* pos_pt
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 60 | 1.0 | region | 无 | `core` | 不绑定协议版本 |
+| 60 | 1.0 | region, server | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_blocks_read(uint64_t ctx, uint64_t world, const uint8_t* box_ptr, size_t box_len, uint8_t* out_ptr, size_t out_cap);
@@ -74,7 +74,7 @@ int32_t calcite_v1_blocks_read(uint64_t ctx, uint64_t world, const uint8_t* box_
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 61 | 1.0 | region | `world_write` | `core` | 不绑定协议版本 |
+| 61 | 1.0 | region, server | `world_write` | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_blocks_write(uint64_t ctx, uint64_t world, const uint8_t* box_ptr, size_t box_len, const uint8_t* states_ptr, size_t states_len, uint32_t flags);
@@ -95,7 +95,7 @@ int32_t calcite_v1_blocks_write(uint64_t ctx, uint64_t world, const uint8_t* box
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 62 | 1.0 | region | 无 | `core` | 不绑定协议版本 |
+| 62 | 1.0 | region, server | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_block_entity_nbt_read(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint8_t* out_ptr, size_t out_cap);
@@ -114,7 +114,7 @@ int32_t calcite_v1_block_entity_nbt_read(uint64_t ctx, uint64_t world, const uin
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 63 | 1.0 | region | `world_write` | `core` | 不绑定协议版本 |
+| 63 | 1.0 | region, server | `world_write` | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_block_entity_nbt_merge(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, const uint8_t* nbt_ptr, size_t nbt_len);
@@ -134,7 +134,7 @@ int32_t calcite_v1_block_entity_nbt_merge(uint64_t ctx, uint64_t world, const ui
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 64 | 1.0 | region | 无 | `core` | 不绑定协议版本 |
+| 64 | 1.0 | region, server | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_chunk_section_read(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t section_y, int32_t chunk_z, uint8_t* out_ptr, size_t out_cap);
@@ -155,7 +155,7 @@ int32_t calcite_v1_chunk_section_read(uint64_t ctx, uint64_t world, int32_t chun
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 65 | 1.0 | region | `world_write` | `core` | 不绑定协议版本 |
+| 65 | 1.0 | region, server | `world_write` | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_chunk_section_write(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t section_y, int32_t chunk_z, const uint8_t* section_ptr, size_t section_len, uint32_t flags);
@@ -178,7 +178,7 @@ int32_t calcite_v1_chunk_section_write(uint64_t ctx, uint64_t world, int32_t chu
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 66 | 1.0 | region | 无 | `core` | 不绑定协议版本 |
+| 66 | 1.0 | region, server | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_chunk_at(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z, uint64_t* out);
@@ -198,7 +198,7 @@ int32_t calcite_v1_chunk_at(uint64_t ctx, uint64_t world, int32_t chunk_x, int32
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 67 | 1.0 | region | 无 | `core` | 不绑定协议版本 |
+| 67 | 1.0 | region, server | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_chunk_nbt_read(uint64_t ctx, uint64_t chunk, uint64_t* out);
@@ -216,7 +216,7 @@ int32_t calcite_v1_chunk_nbt_read(uint64_t ctx, uint64_t chunk, uint64_t* out);
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 165 | 1.0 | region | `world_write` | `core` | 不绑定协议版本 |
+| 165 | 1.0 | region, server | `world_write` | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_container_set_loot_table(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, const uint8_t* table_ptr, size_t table_len, int64_t seed);
@@ -233,11 +233,11 @@ int32_t calcite_v1_container_set_loot_table(uint64_t ctx, uint64_t world, const 
 
 ## try_break_as_player
 
-将一个方块加入队列，留待之后的游戏刻处理。请先订阅 `player_mined` 和 `player_break_result`。玩家在生存模式下最近一次成功的直接挖掘可授权最多 200 个游戏刻内的请求。服务器会在挖掘前重新检查在线玩家、世界、区域、触及距离、方块和工具。被拒绝的请求不会挖掘方块。拥有 `mine_from_origin` 时，也可以选择正常触及范围外与最初采掘位置的三维距离不超过 16 格的目标。后续采掘不会移动中心或延长期限。
+将一个方块加入队列，留待之后的游戏刻处理。请先订阅 `player_mined` 和 `player_break_result`。玩家在生存模式下最近一次成功的直接挖掘可授权最多 200 个游戏刻内的请求。服务器会在挖掘前重新检查在线玩家、世界、区域、触及距离、方块和工具。被拒绝的请求不会挖掘方块。拥有 `mine_from_origin` 时，也可以选择正常触及范围外与最初采掘位置的三维距离不超过 16 格，或不超过管理员为该插件设置的距离的目标。后续采掘不会移动中心或延长期限。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 205 | 1.2 | region | `mine_as_player` | `core` | 不绑定协议版本 |
+| 205 | 1.2 | region, server | `mine_as_player` | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_try_break_as_player(uint64_t ctx, uint64_t player, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t expected, int64_t origin, int64_t* out);
@@ -259,7 +259,7 @@ int32_t calcite_v1_try_break_as_player(uint64_t ctx, uint64_t player, uint64_t w
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 224 | 1.5 | region, global | 无 | `core` | 不绑定协议版本 |
+| 224 | 1.5 | region, global, server | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_terrain_block_get(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t* out);
@@ -278,7 +278,7 @@ int32_t calcite_v1_terrain_block_get(uint64_t ctx, uint64_t world, const uint8_t
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 239 | 1.6 | region | 无 | `core` | 不绑定协议版本 |
+| 239 | 1.6 | region, server | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_blocks_transform(uint64_t ctx, const uint8_t* box_ptr, size_t box_len, const uint8_t* states_ptr, size_t states_len, uint32_t mirror, uint32_t rotation, uint8_t* out_ptr, size_t out_cap);
@@ -299,7 +299,7 @@ int32_t calcite_v1_blocks_transform(uint64_t ctx, const uint8_t* box_ptr, size_t
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 244 | 1.6 | region | `mine_as_player` | `core` | 不绑定协议版本 |
+| 244 | 1.6 | region, server | `mine_as_player` | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_break_blocks_as_player(uint64_t ctx, uint64_t player, uint64_t world, int64_t origin, const uint8_t* targets_ptr, size_t targets_len, int32_t reserve, int64_t* out);
@@ -321,7 +321,7 @@ int32_t calcite_v1_break_blocks_as_player(uint64_t ctx, uint64_t player, uint64_
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 245 | 1.6 | region, global | `mine_as_player` | `core` | 不绑定协议版本 |
+| 245 | 1.6 | region, global, server | `mine_as_player` | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_break_batch_result(uint64_t ctx, int64_t ticket, int32_t offset, uint8_t* out_ptr, size_t out_cap);
@@ -333,3 +333,23 @@ int32_t calcite_v1_break_batch_result(uint64_t ctx, int64_t ticket, int32_t offs
 | `offset` | `i32` | 起始索引从零开始。负值或超过 `count` 的值返回 `bad_argument`。若有效索引大于或等于已确定的结果数，则返回空页。 |
 
 结果： `bytes`. 未命名的 NBT 复合标签，包含 `origin:Long`、`count:Int`、`offset:Int` 和 `results:List<Compound>`。每条结果包含 `pos:IntArray`、`op:Long` 和 `reason:String`。除 `player_break_result` 的原因外，还包括父方块挖掘失败时的 `blocked` 和保留最低耐久度时的 `tool_reserve`。
+
+## block_decay_leaves
+
+为距离为 7 的非持久树叶安排一次自然刻。检查、预算和顺序与 block_set 相同。成功仅表示请求入队。执行时跳过状态已变的位置、其他方块、有支撑或持久的树叶以及受保护的位置。遵循正常的刻和掉落规则。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 277 | 1.19 | region, server | `world_write` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_block_decay_leaves(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t state);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 世界。 |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | 本区域内的位置。 |
+| `state` | `u32` | 运行时方块状态 ID。 |
+
+成功时返回 0。

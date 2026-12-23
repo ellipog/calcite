@@ -1,0 +1,486 @@
+/// Test for CAL-2684: mobs whose goals look for others find them only as a goal looks, and do what
+/// they do where all of them are found as each tick begins.
+///
+/// Two servers take the same commands and tick the same crowd, by night and then by day, with mobs
+/// hurt, killed, moved and pushed as they go. One finds them early; the other waits, with every
+/// check on, which panics where a goal asks for one it hasn't looked for or finds others than
+/// there were as the tick began. Their entity traces are the same, line by line.
+///
+/// An iron golem walks on toward the wolf that hurt it once another has, and the first is out of its
+/// follow range: its goal alone still names that wolf, a kind golems don't look for.
+///
+/// A zombie whose spear meets a husk whose thorns hurt it takes the husk up as its goals next start,
+/// in the same tick where they do then, also where its level splits its tick.
+///
+/// An enderman that burns teleports before its goals look for an endermite, and takes up one near where it
+/// is then, also where all it may take up are found as its tick begins (CAL-2734).
+///
+/// A falling warden hears each event from where it is as the event comes: before its turn, after it,
+/// or once the tick is done.
+module test.cal_2684
+
+import std.crypto.{RsaKey}
+import test.cal_1580.{tagged}
+import test.support.hostile.{Rig, Vanilla, answer, answer_fast, load_vanilla_data, one_player, stopped}
+import world.event_source.{EventSource}
+import world.goals.{Goal}
+import world.living.{Shown}
+
+fn check(good: bool, what: String) {
+    if not good {
+        panic("cal_2684: {what}")
+    }
+}
+
+// Each kind of mob whose goals look for others, with those they look for; the wolves of the player
+// of the UUID `who`, and villagers who hate them, for whom an iron golem takes them up.
+fn kinds(who: String) -> List<(str, String, i32)> {
+    var all: List<(str, String, i32)> = [
+        ("wolf", "Owner:{who}", 4),
+        ("villager", "Gossips:[\{Target:{who},Type:\"major_negative\",Value:100\}]", 2),
+    ]
+    let wild: List<(str, str, i32)> = [
+        ("pillager", "PersistenceRequired:1b", 8),
+        ("vindicator", "PersistenceRequired:1b", 4),
+        ("vindicator", "PersistenceRequired:1b,Johnny:1b,CustomName:\"Johnny\"", 1),
+        ("evoker", "PersistenceRequired:1b", 3),
+        ("illusioner", "PersistenceRequired:1b", 2),
+        ("ravager", "PersistenceRequired:1b", 1),
+        ("witch", "PersistenceRequired:1b", 2),
+        ("vex", "PersistenceRequired:1b", 3),
+        ("fox", "", 8),
+        ("wolf", "", 5),
+        ("polar_bear", "", 2),
+        ("polar_bear", "Age:-20000", 2),
+        ("rabbit", "", 6),
+        ("panda", "MainGene:\"worried\",HiddenGene:\"worried\"", 2),
+        ("llama", "", 3),
+        ("wandering_trader", "DespawnDelay:0", 2),
+        ("trader_llama", "", 1),
+        ("iron_golem", "", 5),
+        ("snow_golem", "", 3),
+        ("zombie", "PersistenceRequired:1b", 4),
+        ("drowned", "PersistenceRequired:1b", 2),
+        ("skeleton", "PersistenceRequired:1b", 4),
+        ("wither_skeleton", "PersistenceRequired:1b", 2),
+        ("spider", "PersistenceRequired:1b", 4),
+        ("enderman", "PersistenceRequired:1b", 3),
+        ("endermite", "PersistenceRequired:1b", 2),
+        ("creeper", "PersistenceRequired:1b,Fuse:32000s", 2),
+        ("strider", "", 3),
+        ("dolphin", "", 1),
+        ("guardian", "PersistenceRequired:1b", 2),
+        ("creaking", "PersistenceRequired:1b", 1),
+        ("villager", "", 6),
+        ("sheep", "Color:11b", 4),
+        ("chicken", "", 4),
+        ("turtle", "Age:-20000", 3),
+        ("armadillo", "", 2),
+        ("cat", "", 2),
+        ("copper_golem", "", 1),
+        ("armor_stand", "", 2),
+        ("piglin", "IsImmuneToZombification:1b,PersistenceRequired:1b", 2),
+    ]
+    for (kind, data, count) in wild {
+        all.push((kind, String(data), count))
+    }
+    return all
+}
+
+// A few kinds alone, for what they seldom do in a crowd: evokers that count their vexes before they
+// summon more, evokers with no target who turn blue sheep red, iron golems who stroll to villagers
+// who slept and see no golem yet, 38 blocks off, and foxes with monsters by them that alert them but
+// nobody they look for each tick, as the wolves they avoid. Those of "sky" are `sky`'s.
+fn few(scene: str) -> List<(str, String, i32)> {
+    return match scene {
+        "sky" => [],
+        "vexes" => [("evoker", String("PersistenceRequired:1b"), 8), ("vex", String("PersistenceRequired:1b"), 12)],
+        "sheep" => [("evoker", String("PersistenceRequired:1b"), 8), ("sheep", String("Color:11b"), 12)],
+        "village" => [("iron_golem", String(""), 12), ("villager", String("Brain:\{memories:\{\"minecraft:last_slept\":\{value:1L\}\}\}"), 12)],
+        "foxes" => [("fox", String(""), 12), ("zombie", String("PersistenceRequired:1b,NoAI:1b"), 12)],
+        _ => panic("no scene {scene}"),
+    }
+}
+
+// Iron golems up in the air by two villagers who hate Alice, on a block among them. They take her up
+// but find no way to her, so they ask to stroll to a villager as their village's defence goes on,
+// which looks for villagers only until it starts.
+fn sky(rig: mut Rig, who: String) {
+    rig.console(String("setblock 0 99 0 minecraft:stone"))
+    rig.console(String("tp Alice 0 100 0"))
+    for k in 0..14 {
+        rig.console_fast("summon minecraft:iron_golem {k % 2 * 12 - 6} 100 {k / 2 * 3 - 9} \{NoGravity:1b\}")
+    }
+    for z in [-3, 3] {
+        rig.console_fast("summon minecraft:villager 0 100 {z} \{NoGravity:1b,NoAI:1b,Gossips:[\{Target:{who},Type:\"major_negative\",Value:100\}],Brain:\{memories:\{\"minecraft:last_slept\":\{value:1L\}\}\}\}")
+    }
+}
+
+// The scene's entity trace, and how many had another as their target as each round ended. The crowd's
+// is also taken where its level splits its tick, a smaller one around each of two players far apart.
+fn traced(v: Vanilla, early: bool, scene: str) -> (List<String>, i32) {
+    let (made, _) = one_player(v, RsaKey.generate(1024), "cal2684-{scene}-{early}", String("Alice"))
+    var rig = made
+    for rule in ["spawn_mobs false", "advance_time false", "advance_weather false", "mob_griefing true", "mob_drops false"] {
+        rig.console("gamerule {rule}")
+    }
+    rig.console(String("difficulty normal"))
+    rig.console(String("time set 18000"))
+    rig.console(String("tp Alice 0 -60 0"))
+    let split = scene == "split"
+    var places: List<i32> = [0]
+    if split {
+        rig.server.split_entities_for_test()
+        let bob = rig.join("Bob")
+        rig.console(String("gamemode creative Bob"))
+        rig.console(String("tp Bob 720 -60 0"))
+        rig.accept_pending(bob)
+        places.push(720)
+    }
+    // Hurt, but not killed, by those that attack them.
+    rig.console("gamemode {if scene == "sheep" { "creative" } else { "survival" }} Alice")
+    rig.console(String("effect give Alice minecraft:resistance infinite 3"))
+    rig.console(String("effect give Alice minecraft:regeneration infinite 9"))
+    let named = answer(mut rig, String("data get entity Alice UUID"))
+    let who = named[(named.find("[I;") ?? panic("Alice's UUID is {named}"))..].copy()
+    rig.server.find_prey_early(early)
+    rig.server.check_entities(not early)
+    var n = 0
+    let crowd = scene == "crowd" or split
+    for (kind, data, most) in if crowd { kinds(who) } else { few(scene) } {
+        for _ in 0..if split { (most + 2) / 3 } else { most } {
+            // Two blocks apart, in rows of twelve, the kinds spread among each other.
+            let at = n * 7 % 144
+            let off = if scene == "village" and kind == "villager" { 38 } else { 0 }
+            for x in places {
+                rig.console_fast("summon minecraft:{kind} {x + off + at % 12 * 2 - 11} -60 {at / 12 * 2 - 11} \{{data}\}")
+            }
+            n += 1
+        }
+    }
+    if scene == "sky" {
+        sky(mut rig, who)
+    }
+    rig.server.trace_entities()
+    rig.server.trace_mob_controls()
+    var lines = List<String>()
+    var targets = 0
+    var width = 0usize
+    for round in 0..if split { 4 } else { 8 } {
+        if round == 4 {
+            rig.console(String("time set 6000"))
+        }
+        for _ in 0..if split { 15 } else { 30 } {
+            rig.tick()
+            width = width.max(rig.server.mob_turn_width(0))
+        }
+        for id in 1..1000 {
+            if rig.server.mob_target(0, id) != none {
+                targets += 1
+            }
+        }
+        for line in rig.server.take_trace().split("\n") {
+            lines.push(line.copy())
+        }
+        if not crowd {
+            continue
+        }
+        // Someone for the player's wolves to take up: whoever hurts the player, or is hurt by them.
+        rig.console_fast("damage {if round % 2 == 0 { "Alice" } else { "@e[type=minecraft:enderman,limit=1,sort=nearest,x=0,y=-60,z=0]" }} 1 minecraft:mob_attack by {if round % 2 == 0 { "@e[type=minecraft:witch,limit=1,sort=nearest,x=0,y=-60,z=0]" } else { "Alice" }}")
+        for kind in ["pillager", "fox", "iron_golem", "wolf", "zombie", "villager"] {
+            if round % 3 == 0 {
+                rig.console_fast("damage @e[type=minecraft:{kind},limit=1,sort=nearest,x=0,y=-60,z=0] 1 minecraft:mob_attack by @e[type=minecraft:skeleton,limit=1,sort=nearest,x=0,y=-60,z=0]")
+            } else if round % 3 == 1 {
+                rig.console_fast("tp @e[type=minecraft:{kind},limit=1,sort=furthest,x=0,y=-60,z=0] {round * 3 - 9} -60 4")
+            } else {
+                rig.console_fast("kill @e[type=minecraft:{kind},limit=1,sort=nearest,x=0,y=-60,z=0]")
+            }
+        }
+    }
+    check(width == if split { 2usize } else { 0usize }, "{scene}: {width} regions' mobs took their turns")
+    stopped(mut rig)
+    return (lines, targets)
+}
+
+// The one the iron golem `id` walks toward, where its goal to does.
+fn walks_toward(rig: mut Rig, id: i32) -> i32? {
+    let (goals, _, _) = rig.server.mob_goals_for_test(0, id)
+    let entries = goals.entries_for_test()
+    for i in 0..entries.len() {
+        if let g = entries[i].2 {
+            if let Goal.Towards(t) = g {
+                return if goals.running(i) { t.target } else { none }
+            }
+        }
+    }
+    return none
+}
+
+// Eight iron golems, one after another, each hurt by a wolf it walks toward, then by a second as the
+// first is taken 24 blocks off: it takes up the second and walks on toward the first.
+fn golems_walk_on(v: Vanilla, early: bool) {
+    let (made, _) = one_player(v, RsaKey.generate(1024), "cal2684-walk-{early}", String("Alice"))
+    var rig = made
+    for rule in ["spawn_mobs false", "advance_time false", "advance_weather false", "mob_drops false"] {
+        rig.console("gamerule {rule}")
+    }
+    rig.console(String("tp Alice 0 -60 8"))
+    rig.console(String("gamemode creative Alice"))
+    rig.server.find_prey_early(early)
+    rig.server.check_entities(not early)
+    var walked = 0
+    var kept = 0
+    for _ in 0..8 {
+        rig.console(String("kill @e[type=!minecraft:player]"))
+        rig.tick_n(30)
+        rig.console_fast(String("summon minecraft:iron_golem 0 -60 0"))
+        rig.console_fast(String("summon minecraft:wolf 6 -60 0 \{NoAI:1b,Tags:[\"first\"]\}"))
+        rig.console_fast(String("summon minecraft:wolf -6 -60 0 \{NoAI:1b,Tags:[\"second\"]\}"))
+        var ids = rig.server.mob_ids_for_test(0)
+        ids.sort()
+        check(ids.len() == 3, "{ids.len()} mobs, not a golem and two wolves")
+        let (golem, first, second) = (ids[0], ids[1], ids[2])
+        rig.tick_n(2)
+        rig.console_fast(String("damage @e[type=minecraft:iron_golem,limit=1] 1 minecraft:mob_attack by @e[tag=first,limit=1]"))
+        for _ in 0..6 {
+            if walks_toward(mut rig, golem) == none {
+                rig.tick()
+            }
+        }
+        if walks_toward(mut rig, golem) != some(first) {
+            continue
+        }
+        walked += 1
+        rig.console_fast(String("tp @e[tag=first,limit=1] 24 -60 0"))
+        rig.console_fast(String("damage @e[type=minecraft:iron_golem,limit=1] 2 minecraft:mob_attack by @e[tag=second,limit=1]"))
+        // Its attack starts instead a second after it last looked to.
+        var on = true
+        for _ in 0..6 {
+            rig.tick()
+            on = on and walks_toward(mut rig, golem) == some(first)
+        }
+        if on and rig.server.mob_target_for_test(0, golem) == some(second) {
+            kept += 1
+        }
+    }
+    // Some places it finds to walk to are so near that it's there before then.
+    check(walked >= 6 and kept * 2 >= walked, "early {early}: {walked} golems walked toward the first wolf, {kept} on toward it")
+    stopped(mut rig)
+    println("ok golems: {kept} of {walked} walked on toward a wolf only their walk still names (early {early})")
+}
+
+// Zombies with spears after a villager, a husk with thorns in their way: how many ticks after the
+// thorns each took the husk up. Goals start every other tick, so never more than one, and as they
+// start the spear's use too, some in the same tick. Around each of two players far apart where
+// `split`.
+fn thorns_answered(v: Vanilla, early: bool, split: bool) {
+    let (made, _) = one_player(v, RsaKey.generate(1024), "cal2684-thorns-{early}-{split}", String("Alice"))
+    var rig = made
+    for rule in ["spawn_mobs false", "advance_time false", "advance_weather false", "mob_drops false"] {
+        rig.console("gamerule {rule}")
+    }
+    rig.console(String("difficulty normal"))
+    rig.console(String("time set 18000"))
+    rig.console(String("tp Alice 0 -60 12"))
+    rig.console(String("gamemode creative Alice"))
+    var places: List<i32> = [0]
+    if split {
+        rig.server.split_entities_for_test()
+        let bob = rig.join("Bob")
+        rig.console(String("gamemode creative Bob"))
+        rig.console(String("tp Bob 720 -60 12"))
+        rig.accept_pending(bob)
+        places.push(720)
+    }
+    rig.server.find_prey_early(early)
+    rig.server.check_entities(not early)
+    var answers: List<i32> = [0, 0]
+    var width = 0usize
+    for round in 0..8 {
+        rig.console(String("kill @e[type=!minecraft:player]"))
+        rig.tick_n(30 + round % 2)
+        for x in places {
+            rig.console_fast("summon minecraft:zombie {x} -60 0 \{PersistenceRequired:1b,Tags:[\"at{x}\"],equipment:\{mainhand:\{id:\"minecraft:iron_spear\",count:1\}\}\}")
+            rig.console_fast("summon minecraft:husk {x + 6} -60 0 \{NoAI:1b,PersistenceRequired:1b,equipment:\{chest:\{id:\"minecraft:netherite_chestplate\",count:1,components:\{\"minecraft:enchantments\":\{\"minecraft:thorns\":7\}\}\}\}\}")
+            rig.console_fast("summon minecraft:villager {x + 10} -60 0 \{NoAI:1b\}")
+        }
+        var ids = rig.server.mob_ids_for_test(0)
+        ids.sort()
+        check(ids.len() == places.len() * 3, "{ids.len()} mobs around {places.len()} players")
+        var waiting = places.copy()
+        for _ in 0..200 {
+            if waiting.is_empty() {
+                break
+            }
+            rig.tick()
+            width = width.max(rig.server.mob_turn_width(0))
+            var still = List<i32>()
+            for x in waiting {
+                let at = if x == 0 { 0usize } else { 3usize }
+                if rig.server.mob_target_for_test(0, ids[at]) != some(ids[at + 1]) {
+                    still.push(x)
+                    continue
+                }
+                let said = answer_fast(mut rig, "data get entity @e[tag=at{x},limit=1] ticks_since_last_hurt_by_mob")
+                let words = said.trim().split(" ")
+                let after = i32.parse(words[words.len() - 1]) ?? panic("the zombie's hurt is {said}")
+                check(after == 0 or after == 1, "early {early}, split {split}: a zombie took up the husk {after} ticks after its thorns")
+                answers[usize.wrap(after)] += 1
+            }
+            waiting = still
+        }
+    }
+    check(width == if split { 2usize } else { 0usize }, "thorns: {width} regions' mobs took their turns")
+    check(answers[0] > 0 and answers[0] + answers[1] >= i32.wrap(places.len()) * 4, "early {early}, split {split}: zombies took up husks {answers[0]} times in the tick of their thorns and {answers[1]} in the next")
+    stopped(mut rig)
+    println("ok thorns: taken up in the same tick {answers[0]} times, in the next {answers[1]} (early {early}, split {split})")
+}
+
+// The number at `path` of the warden's data.
+fn of_warden(rig: mut Rig, path: str) -> f64 {
+    let said = answer_fast(mut rig, "data get entity @e[type=minecraft:warden,limit=1] {path}")
+    let words = said.trim().split(" ")
+    return f64.parse(words[words.len() - 1].replace("d", "").replace("f", "")) ?? panic("the warden's {path} is {said}")
+}
+
+// How far off a falling warden hears a cow's hurt: in the turn of a cow that ticks before it, in that
+// of one that ticks after it, and by a command between two ticks. Where `slow`, no mob ticks on
+// the quick way.
+fn falling_warden_hears(v: Vanilla, slow: bool) {
+    let (made, _) = one_player(v, RsaKey.generate(1024), "cal2684-falling-{slow}", String("Alice"))
+    var rig = made
+    for rule in ["spawn_mobs false", "advance_time false", "advance_weather false", "mob_drops false"] {
+        rig.console("gamerule {rule}")
+    }
+    rig.console(String("tp Alice 0 -60 8"))
+    rig.console(String("gamemode creative Alice"))
+    if slow {
+        rig.server.trace_entities()
+    }
+    let turns: List<str> = ["before", "after", "between"]
+    for turn in turns {
+        rig.console(String("kill @e[type=!minecraft:player]"))
+        rig.tick_n(30)
+        if turn != "after" {
+            rig.console_fast(String("summon minecraft:cow 6 50 0 \{NoAI:1b,NoGravity:1b,Tags:[\"cow\"]\}"))
+        }
+        rig.console_fast(String("summon minecraft:warden 0 60 0 \{Brain:\{memories:\{\"minecraft:dig_cooldown\":\{value:\{\},ttl:1200L\}\}\}\}"))
+        if turn == "after" {
+            rig.console_fast(String("summon minecraft:cow 6 50 0 \{NoAI:1b,NoGravity:1b,Tags:[\"cow\"]\}"))
+        }
+        rig.tick_n(10)
+        let from = of_warden(mut rig, "Pos[1]")
+        if turn == "between" {
+            rig.console_fast(String("damage @e[tag=cow,limit=1] 1 minecraft:generic"))
+        } else {
+            let cow = tagged(rig, "cow")
+            let by = EventSource { id: cow.id, uuid: some(cow.uuid), living: true }
+            rig.server.stage_mob_callback(0, cow.id, Shown.GameEvent((String("minecraft:entity_damage"), (6.5, 50.0, 0.5), none, by, false)))
+            rig.tick()
+        }
+        let to = of_warden(mut rig, "Pos[1]")
+        check(turn == "between" or from - to > 0.3, "the warden fell only from {from} to {to}")
+        let up = (if turn == "before" { from } else { to }) + 2.465 - 50.0
+        let far = (36.0 + up * up).sqrt()
+        if turn == "between" {
+            // It's told what it heard as the next tick begins, in which it takes it up.
+            rig.tick()
+        }
+        let heard = of_warden(mut rig, if turn == "between" { "listener.event.distance" } else { "listener.selector.event.distance" })
+        check((heard - far).abs() < 0.01, "slow {slow}, {turn} its turn: the warden heard the cow {heard} blocks off, not {far}")
+    }
+    stopped(mut rig)
+    println("ok warden: it hears each event from where it is then (slow {slow})")
+}
+
+// Endermen among endermites 9 blocks apart, which they see no farther off than 10, put back every third
+// tick with their heads in stone so that they're hurt and teleport: the trace, and how many times one
+// took up another endermite in the tick it teleported in.
+fn walled_endermen(v: Vanilla, early: bool) -> (List<String>, i32) {
+    let (made, _) = one_player(v, RsaKey.generate(1024), "cal2684-walled-{early}", String("Alice"))
+    var rig = made
+    for rule in ["spawn_mobs false", "advance_time false", "advance_weather false", "mob_griefing false", "mob_drops false"] {
+        rig.console("gamerule {rule}")
+    }
+    rig.console(String("difficulty normal"))
+    rig.console(String("time set 18000"))
+    rig.console(String("gamemode creative Alice"))
+    rig.console(String("tp Alice 0 -60 0"))
+    rig.server.find_prey_early(early)
+    rig.server.check_entities(not early)
+    for i in 0..225 {
+        rig.console_fast("summon minecraft:endermite {i % 15 * 9 - 63} -60 {i / 15 * 9 - 63} \{NoAI:1b,PersistenceRequired:1b,Health:1000.0f,attributes:[\{id:\"minecraft:max_health\",base:1000.0d\}]\}")
+    }
+    let others = rig.server.mob_ids_for_test(0)
+    rig.console(String("fill -1 -58 -1 1 -58 1 minecraft:stone"))
+    for i in 0..16 {
+        rig.console_fast("summon minecraft:enderman {i % 4 * 8 - 12} -60 {i / 4 * 8 - 12} \{Health:1000.0f,PersistenceRequired:1b,attributes:[\{id:\"minecraft:max_health\",base:1000.0d\},\{id:\"minecraft:follow_range\",base:10.0d\}]\}")
+    }
+    let endermen = rig.server.mob_ids_for_test(0).filter(|id| not others.contains(id))
+    check(endermen.len() == 16, "{endermen.len()} endermen")
+    rig.server.trace_entities()
+    rig.server.trace_mob_controls()
+    var jumped = 0
+    var was = List<((f64, f64, f64), i32?)>()
+    for t in 0..600 {
+        // Their heads in the stone, which hurts them as their turn begins.
+        let back = t % 3 == 0
+        if back {
+            rig.console_fast(String("tp @e[type=minecraft:enderman] 0.5 -60 0.5"))
+        }
+        rig.tick()
+        var now = List<((f64, f64, f64), i32?)>()
+        for (id, _, x, y, z, _, _) in rig.server.mob_rows_for_test(0) {
+            if endermen.contains(id) {
+                now.push(((x, y, z), rig.server.mob_target(0, id)))
+            }
+        }
+        check(now.len() == 16, "{now.len()} endermen are left")
+        if t > 0 {
+            for i in 0..now.len() {
+                let ((wx, _, wz), had) = was[i]
+                let (x, z) = if back { (0.5, 0.5) } else { (wx, wz) }
+                let ((nx, _, nz), has) = now[i]
+                if has != none and has != had and (nx - x).abs() + (nz - z).abs() > 4.0 {
+                    jumped += 1
+                }
+            }
+        }
+        was = now
+    }
+    let lines = rig.server.take_trace().split("\n").map(|l| l.copy())
+    stopped(mut rig)
+    return (lines, jumped)
+}
+
+pub fn main() {
+    let v = load_vanilla_data()
+    golems_walk_on(v, true)
+    golems_walk_on(v, false)
+    thorns_answered(v, true, false)
+    thorns_answered(v, false, false)
+    thorns_answered(v, false, true)
+    falling_warden_hears(v, false)
+    falling_warden_hears(v, true)
+    let (walled, jumped) = walled_endermen(v, true)
+    let (walled_late, jumped_late) = walled_endermen(v, false)
+    for i in 0..walled.len().min(walled_late.len()) {
+        check(walled[i] == walled_late[i], "endermen in a wall: line {i} is\n{walled_late[i]}\nand with all found early\n{walled[i]}")
+    }
+    check(walled.len() == walled_late.len() and jumped > 20 and jumped == jumped_late, "endermen in a wall: {walled_late.len()} lines and {jumped_late} took one up as they teleported, and with all found early {walled.len()} and {jumped}")
+    println("ok endermen: {jumped} took up an endermite as they teleported, however they're found")
+    let scenes: List<str> = ["crowd", "vexes", "sheep", "village", "sky", "foxes", "split"]
+    for scene in scenes {
+        let (early, wanted) = traced(v, true, scene)
+        let (late, found) = traced(v, false, scene)
+        check(early.len() > 4000, "{scene}: only {early.len()} lines traced")
+        check(wanted > 20 or scene == "sheep" or scene == "village" or scene == "foxes", "{scene}: only {wanted} targets")
+        for i in 0..early.len().min(late.len()) {
+            check(early[i] == late[i], "{scene}: line {i} is\n{late[i]}\nand with all found early\n{early[i]}")
+        }
+        check(early.len() == late.len(), "{scene}: {late.len()} lines, not {early.len()}")
+        check(wanted == found, "{scene}: {found} targets, not {wanted}")
+        println("ok {scene}: mobs do the same with those they look for found late ({early.len()} lines, {wanted} targets)")
+    }
+    println("ok")
+}

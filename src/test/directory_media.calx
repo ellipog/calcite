@@ -8,8 +8,8 @@ module test.directory_media
 // Trailers (CAL-2108) go the same way through the catalog, and a format 10 catalog takes them once
 // it opens. Also covered: the API's and the media host's addresses for images.
 
-import directory.blob_cache.{CachedBlobs}
-import directory.blobs.{BlobError, DiskBlobs, MediaCopy, MediaType, media_key, media_path}
+import directory.blob_cache.{CachedBlobs, MediaFetcher}
+import directory.blobs.{BlobError, BlobNote, DiskBlobs, MediaCopy, MediaPlace, MediaType, media_key, media_path}
 import directory.limits.{Limits, Over, Usage}
 import directory.media.{Intake, JPEG_HUFFMAN_SEGMENTS_MAX, JPEG_SCANS_MAX, MediaKind, MediaLimits, MediaRefusal, alt_text, header_size, own_width, take_image, take_trailer}
 import directory.media_host.{ImageRequest, ImageRoute, image_headers, image_route, preview_headers, token_shaped}
@@ -20,7 +20,7 @@ import plugin.directory_review.{Decision}
 import plugin.directory_store.{CATALOG_FORMAT, DirectoryStore, MediaRow, MediaStaged, StoreError}
 import server.i18n.{Locale}
 import std.bytes.{hex}
-import std.fs.{exists, make_dir_all, read, remove_dir_all, remove_file, temp_dir, write}
+import std.fs.{exists, list, make_dir_all, read, remove_dir, remove_dir_all, remove_file, temp_dir, write}
 import std.hash.{sha256}
 import std.http.{Header}
 import std.image.{Color, Filter, Image, Kind, Paint}
@@ -28,6 +28,7 @@ import std.json
 import std.json.{Json}
 import std.sqlite.{Database, Value}
 import std.zlib.{crc32_range}
+import test.support.cached_media.{media_copy, noted}
 import test.support.directory_catalog_v2.{SCHEMA as CATALOG_V2}
 import test.support.directory_uploads.{NOW, account, admin, key_list, loaded, online, staged, upload}
 import test.support.fake_dav.{finish, requests, start}
@@ -366,6 +367,12 @@ fn refusals() {
     for gap in gaps {
         check(unreadable(refusal_of(MediaKind.Gallery, scanned(JPEG_SCANS_MAX + 1, gap), std), "scan markers"), "scans after a skipped end of image")
     }
+    // A second frame header is found where the decoder skips it too, of any kind.
+    for sof in [0xC0u8, 0xC2, 0xC3, 0xC9] {
+        var hidden: List<u8> = [0xFF, 0xD0, 0xFF, 0x00, 0, 15]
+        hidden.extend(jpeg_header(sof, 640, 360)[8..])
+        check(unreadable(refusal_of(MediaKind.Gallery, scanned(2, hidden), std), "two frames"), "a second frame header, {sof}, in a skipped segment")
+    }
     var tables = List<u8>()
     for _ in 1usize..JPEG_HUFFMAN_SEGMENTS_MAX {
         tables.extend(dc_table())
@@ -406,7 +413,7 @@ fn refusals() {
     for x in jpeg_header(0xC0, 640, 360)[2..] {
         two_frames.push(x)
     }
-    check(unreadable(refusal_of(MediaKind.Gallery, two_frames, std), "two frame headers"), "a second frame header")
+    check(unreadable(refusal_of(MediaKind.Gallery, two_frames, std), "two frames"), "a second frame header")
     println("ok refusals")
 }
 
@@ -508,8 +515,8 @@ fn alt() {
 }
 
 // The copy `cache` serves of the image, which must be a file.
-fn cached_file(cache: CachedBlobs<DiskBlobs>, d: String) -> String {
-    return match cache.media_copy(d, MediaType.Png, LIMIT)! {
+fn cached_file(cache: CachedBlobs<DiskBlobs>, fetcher: MediaFetcher<DiskBlobs>, d: String) -> String {
+    return match media_copy(cache, fetcher, d, MediaType.Png, LIMIT)! {
         some(MediaCopy.File(path)) => path,
         _ => panic("not a cached file"),
     }
@@ -530,7 +537,7 @@ fn backends() {
 
     let disk = DiskBlobs.open("{dir}/disk")!
     write("{dir}/in", image.copy())!
-    disk.take_media(d.copy(), MediaType.Png, "{dir}/in")!
+    check(disk.take_media(d.copy(), MediaType.Png, "{dir}/in")!, "taken")
     check(not exists("{dir}/in"), "taken by moving")
     check(disk.media_file(d.copy(), MediaType.Png)! == some("{dir}/disk/media/{d}.png"), "its file")
     check(disk.get_media(d.copy(), MediaType.Png, LIMIT)! == some(image.copy()), "its bytes")
@@ -540,40 +547,64 @@ fn backends() {
     // The cache fills from the origin, checks a file's length on each serve, and refills one cut
     // short.
     let cache = CachedBlobs.open("{dir}/cache", 1 << 20, disk)!
-    let path = cached_file(cache, d.copy())
+    let fetcher = MediaFetcher.new("{dir}/cache", 1 << 20, DiskBlobs.open("{dir}/disk")!)
+    let path = cached_file(cache, fetcher, d.copy())
     check(path.starts_with("{dir}/cache/") and read(path.copy())! == image, "filled from the origin")
     write(path.copy(), image[..10].copy())!
-    check(read(cached_file(cache, d.copy()))! == image, "a file cut short is filled again")
+    check(read(cached_file(cache, fetcher, d.copy()))! == image, "a file cut short is filled again")
     // A removal evicts the cached copy and removes the origin's.
     cache.remove_media(d.copy(), MediaType.Png)!
-    check(cache.media_copy(d.copy(), MediaType.Png, LIMIT)! == none and not exists(path), "removed everywhere")
+    check(media_copy(cache, fetcher, d.copy(), MediaType.Png, LIMIT)! == none and not exists(path), "removed everywhere")
     cache.close()!
 
     // A cache too small to keep the image hands its checked bytes over instead.
     let origin = DiskBlobs.open("{dir}/disk")!
     write("{dir}/in", image.copy())!
-    origin.take_media(d.copy(), MediaType.Png, "{dir}/in")!
-    let small = CachedBlobs.open("{dir}/small", 10, origin)!
-    check(match small.media_copy(d.copy(), MediaType.Png, LIMIT)! { some(MediaCopy.Bytes(b)) => b == image, _ => false }, "the bytes when nothing's kept")
+    check(origin.take_media(d.copy(), MediaType.Png, "{dir}/in")!, "taken")
+    var notes = Receiver<BlobNote>()
+    var small = CachedBlobs.open("{dir}/small", 10, origin)!
+    small.notes = some(notes.sender())
+    let for_small = MediaFetcher.new("{dir}/small", 10, DiskBlobs.open("{dir}/disk")!)
+    check(match media_copy(small, for_small, d.copy(), MediaType.Png, LIMIT)! { some(MediaCopy.Bytes(b)) => b == image, _ => false }, "the bytes when nothing's kept")
+    check(noted(mut notes) == "", "which is as the operator set it")
     small.close()!
 
-    let unchecked = CachedBlobs.open("{dir}/unchecked", 1 << 20, UncheckedMediaOrigin { bytes: other })!
-    check(match unchecked.media_copy(d.copy(), MediaType.Png, LIMIT) { err(BlobError.Mismatch) => true, _ => false }, "the cache refuses mismatched bytes itself")
+    let unchecked = CachedBlobs.open("{dir}/unchecked", 1 << 20, UncheckedMediaOrigin { bytes: other.copy() })!
+    let for_unchecked = MediaFetcher.new("{dir}/unchecked", 1 << 20, UncheckedMediaOrigin { bytes: other })
+    check(match media_copy(unchecked, for_unchecked, d.copy(), MediaType.Png, LIMIT) { err(BlobError.Mismatch) => true, _ => false }, "the cache refuses mismatched bytes itself")
     check(unchecked.usage()!.entries == 0 and not exists("{dir}/unchecked/media/{d}.png"), "the mismatched image was not cached")
     unchecked.close()!
 
-    let checked_fill = CachedBlobs.open("{dir}/checked-fill", 1 << 20, UncheckedMediaOrigin { bytes: image.copy() })!
+    var checked_fill = CachedBlobs.open("{dir}/checked-fill", 1 << 20, UncheckedMediaOrigin { bytes: image.copy() })!
+    checked_fill.notes = some(notes.sender())
+    let for_fill = MediaFetcher.new("{dir}/checked-fill", 1 << 20, UncheckedMediaOrigin { bytes: image.copy() })
     let key = "{d}.png"
     let destination = "{dir}/checked-fill/media/{key}"
     let size = u64(image.len())
-    check(match checked_fill.media_copy(d.copy(), MediaType.Png, size - 1) { err(BlobError.TooLarge) => true, _ => false }, "the cache enforces the limit even when the origin does not")
+    check(match media_copy(checked_fill, for_fill, d.copy(), MediaType.Png, size - 1) { err(BlobError.TooLarge) => true, _ => false }, "the cache enforces the limit even when the origin does not")
     check(not checked_fill.holds(key.copy())! and not exists(destination.copy()), "the oversized response leaves no entry or file")
 
     make_dir_all("{destination}/occupied")!
-    check(match checked_fill.media_copy(d.copy(), MediaType.Png, size)! { some(MediaCopy.Bytes(b)) => b == image, _ => false }, "a failed fill returns the verified image at the exact size limit")
+    check(match media_copy(checked_fill, for_fill, d.copy(), MediaType.Png, size)! { some(MediaCopy.Bytes(b)) => b == image, _ => false }, "a failed fill returns the verified image at the exact size limit")
     check(not checked_fill.holds(key.copy())! and checked_fill.usage()!.entries == 0, "a failed fill leaves no indexed entry")
+    let unplaced = noted(mut notes)
+    check(unplaced.starts_with("unkept media/{key}: files: ") and list("{dir}/checked-fill/incoming")!.is_empty(), "it's noted, and leaves no file: {unplaced}")
     remove_dir_all(destination.copy())!
-    check(match checked_fill.media_copy(d.copy(), MediaType.Png, size)! { some(MediaCopy.File(filled)) => filled == destination, _ => false }, "the next read fills the cache once the destination is available")
+    // Nothing can be written for the cache while a file has its folder's name.
+    let incoming = "{dir}/checked-fill/incoming"
+    remove_dir(incoming)!
+    write(incoming, [1])!
+    check(match media_copy(checked_fill, for_fill, d.copy(), MediaType.Png, size)! { some(MediaCopy.Bytes(b)) => b == image, _ => false }, "served when it can't be written")
+    let unwritten = noted(mut notes)
+    check(unwritten.starts_with("unkept media/{key}: ") and not unwritten.contains(", ") and checked_fill.usage()!.entries == 0, "noted too, once: {unwritten}")
+    // One the fetcher couldn't write, as on a full disk, is written once the cache has made room.
+    let unfiled = for_fill.fetch(d.copy(), MediaType.Png, size)!!
+    remove_file(incoming)!
+    make_dir_all(incoming)!
+    check(match checked_fill.keep_media(d, MediaType.Png, unfiled) { MediaCopy.File(filled) => filled == destination, _ => false }, "kept after all")
+    check(read(destination.copy())! == image and noted(mut notes) == "" and list(incoming)!.is_empty(), "whole, with nothing to note")
+    remove_file(destination.copy())!
+    check(match media_copy(checked_fill, for_fill, d.copy(), MediaType.Png, size)! { some(MediaCopy.File(filled)) => filled == destination, _ => false }, "the next read fills the cache once the destination is available")
     check(read(destination.copy())! == image, "the retried fill writes the verified bytes")
     check(checked_fill.holds(key)! and checked_fill.usage()!.bytes == i64.wrap(size), "the retried fill indexes the verified bytes")
     checked_fill.close()!
@@ -583,7 +614,7 @@ fn backends() {
     let fake = start("", String())
     let remote = RemoteBlobs.new(fake.base.copy(), Credentials.Anonymous)!
     write("{dir}/in", image.copy())!
-    remote.take_media(d.copy(), MediaType.Png, "{dir}/in")!
+    check(remote.take_media(d.copy(), MediaType.Png, "{dir}/in")!, "taken")
     check(read("{fake.root}/media/{d}.png")! == image and not exists("{dir}/in"), "stored on WebDAV")
     check(remote.get_media(d.copy(), MediaType.Png, LIMIT)! == some(image.copy()), "read back")
     remote.remove_media(d.copy(), MediaType.Png)!
@@ -594,7 +625,8 @@ fn backends() {
     make_dir_all("{wrong.root}/media")!
     write("{wrong.root}/media/{d}.png", image.copy())!
     let lying = CachedBlobs.open("{dir}/lying", 1 << 20, RemoteBlobs.new(wrong.base.copy(), Credentials.Anonymous)!)!
-    check(match lying.media_copy(d.copy(), MediaType.Png, LIMIT) { err(_) => true, ok(_) => false }, "other bytes from the store are refused")
+    let for_lying = MediaFetcher.new("{dir}/lying", 1 << 20, RemoteBlobs.new(wrong.base.copy(), Credentials.Anonymous)!)
+    check(match media_copy(lying, for_lying, d.copy(), MediaType.Png, LIMIT) { err(_) => true, ok(_) => false }, "other bytes from the store are refused")
     check(not exists("{dir}/lying/media/{d}.png"), "and not cached")
     lying.close()!
     _ = finish(wrong)
@@ -613,7 +645,8 @@ fn retry_remote_removal() {
     make_dir_all("{fake.root}/media")!
     write(origin.copy(), image.copy())!
     let cache = CachedBlobs.open("{dir}/cache", 1 << 20, RemoteBlobs.new(fake.base.copy(), Credentials.Anonymous)!)!
-    check(match cache.media_copy(d.copy(), MediaType.Png, LIMIT)! { some(MediaCopy.File(filled)) => filled == path, _ => false }, "the image is cached before removal")
+    let fetcher = MediaFetcher.new("{dir}/cache", 1 << 20, RemoteBlobs.new(fake.base.copy(), Credentials.Anonymous)!)
+    check(match media_copy(cache, fetcher, d.copy(), MediaType.Png, LIMIT)! { some(MediaCopy.File(filled)) => filled == path, _ => false }, "the image is cached before removal")
     check(read(path.copy())! == image and cache.holds(key.copy())!, "the cache holds the verified image")
     _ = requests(mut fake)
 
@@ -686,9 +719,9 @@ fn owned_media(store: DirectoryStore) -> List<String> {
 }
 
 fn public_file(store: DirectoryStore, d: String, ty: MediaType) -> String? {
-    return match store.public_media(d, ty, LIMIT)! {
-        some(MediaCopy.File(p)) => some(p),
-        some(MediaCopy.Bytes(_)) => panic("bytes from disk"),
+    return match store.public_media(d, ty)! {
+        some(MediaPlace.File(p)) => some(p),
+        some(MediaPlace.Away) => panic("away from the disk"),
         none => none,
     }
 }
@@ -731,7 +764,7 @@ fn from_format_2() {
 fn catalog() {
     let dir = temp_dir()!
     let root = "{dir}/store"
-    let store = DirectoryStore.open(root.copy())!
+    var store = DirectoryStore.open(root.copy())!
     let alice = account("70000001")
     let bob = account("70000002")
     let first = staged(store, upload("sample", "1.0.0", "media"), alice.copy())
@@ -832,16 +865,23 @@ fn catalog() {
     check(shown(store) == ["icon {icon3.sha256}", "gallery {g1}"], "the new icon shown: {shown(store)}")
     check(not exists("{root}/media/{icon2.sha256}.png") and public_file(store, icon2.sha256.copy(), MediaType.Png) == none, "the old icon's file goes")
 
-    // Taken down: out of every listing and storage, and blocked, with the file it came from.
+    // Taken down: out of every listing and storage, and blocked, with the file it came from. The
+    // operator is told what caches may still have, which is only what was public.
+    var notes = Receiver<BlobNote>()
+    store.notes = some(notes.sender())
     check(store.takedown_media(g1.copy(), String("not theirs to post"), admin(), NOW)!, "taken down")
+    check(noted(mut notes) == "hidden media/{g1}.jpg", "noted once")
     check(not store.takedown_media(g1.copy(), String("again"), admin(), NOW)!, "once")
+    let waiting = taken(MediaKind.Gallery, png(500, 400, 23))
+    _ = accepted(stage(store, MediaKind.Gallery, waiting.copy(), "Waiting", alice.copy(), 8, fresh(waiting)))
+    check(store.takedown_media(waiting.sha256.copy(), String("not theirs to post"), admin(), NOW)! and noted(mut notes) == "", "one that was never public has no address to purge")
     check(shown(store) == ["icon {icon3.sha256}"] and not exists("{root}/media/{g1}.jpg"), "gone: {shown(store)}")
     check(outcome(stage(store, MediaKind.Gallery, gallery[1].copy(), "Back", alice.copy(), 8, String(OTHER_TOKEN))) == "blocked", "its bytes blocked")
     let again = taken_with(MediaKind.Gallery, jpeg(640, 360, 31), MediaLimits { gallery_long: 600, gallery_short: 400 })
     check(again.sha256 != g1 and outcome(stage(store, MediaKind.Gallery, again, "Back", alice.copy(), 8, String(OTHER_TOKEN))) == "blocked", "the file it was made from blocked")
 
     // A revoked release shows nothing.
-    check(store.revoke(first.sha256.copy(), admin(), none, NOW)!, "revoked")
+    check(store.revoke(first.sha256.copy(), admin(), none, NOW)! and noted(mut notes) == "hidden media/{icon3.sha256}.png", "revoked")
     check(public_file(store, icon3.sha256.copy(), MediaType.Png) == none, "not served once revoked")
     store.close()!
 
@@ -1187,6 +1227,61 @@ fn derived_from_taken() {
     println("ok derived_from_taken")
 }
 
+// Images stop being public with the last release their plugin shows, revoked or taken down, and the
+// operator is told which addresses to purge: only those no other plugin's listing still shows.
+fn hidden_with_its_release() {
+    let dir = temp_dir()!
+    var store = DirectoryStore.open("{dir}/store")!
+    let alice = account("70000001")
+    let keys = "{dir}/keys"
+    make_dir_all(keys.copy())!
+    let signer = loaded(keys, 7, "online-1", key_list(1, 1, NOW - 100, 90, [online(7, "online-1", NOW + MONTH)]), NOW)
+    var releases: List<String> = []
+    for (id, version) in [("sample", "1.0.0"), ("sample", "1.1.0"), ("other", "1.0.0")] {
+        let r = staged(store, upload(id, version, version), alice.copy())
+        check(store.decide(r.copy(), Decision.ManuallyApproved, false, admin(), NOW)! and store.publish(r.sha256.copy(), signer, NOW)!, "{id} {version} published")
+        releases.push(r.sha256.copy())
+    }
+    let icon = taken(MediaKind.Icon, png(256, 256, 40))
+    let both = taken(MediaKind.Gallery, jpeg(640, 360, 41))
+    let waiting = taken(MediaKind.Gallery, jpeg(640, 360, 42))
+    let refused = taken(MediaKind.Gallery, jpeg(640, 360, 43))
+    for (id, what, image) in [("sample", MediaKind.Icon, icon.copy()), ("sample", MediaKind.Gallery, both.copy()), ("other", MediaKind.Gallery, both.copy()), ("sample", MediaKind.Gallery, waiting), ("sample", MediaKind.Gallery, refused.copy())] {
+        let text = if what == MediaKind.Icon { "" } else { "A view" }
+        _ = accepted(store.stage_media(String(id), what, image, String(text), alice.copy(), 8, digest("{id} {image.sha256}".to_bytes())[..32].copy(), NOW)!)
+    }
+    for (id, image) in [("sample", icon.copy()), ("sample", both.copy()), ("other", both.copy())] {
+        check(store.decide_media(String(id), image.sha256.copy(), true, none, admin(), NOW)!, "an image of {id} approved")
+    }
+    check(store.decide_media(String("sample"), refused.sha256, false, some(String("blurry")), admin(), NOW)!, "one rejected")
+    var notes = Receiver<BlobNote>()
+    store.notes = some(notes.sender())
+    check(store.revoke(releases[0].copy(), admin(), none, NOW)! and noted(mut notes) == "", "the other release still shows them all")
+    check(store.take_down(releases[1].copy(), admin(), String("Malware"), NOW)!, "the last release taken down")
+    let gone = noted(mut notes)
+    check(gone == "hidden media/{icon.sha256}.png", "the icon to purge, not the image the other plugin shows: {gone}")
+    check(store.take_down(releases[0].copy(), admin(), String("Malware too"), NOW)! and noted(mut notes) == "", "nothing was public any more")
+    check(store.revoke(releases[2].copy(), admin(), none, NOW)!, "the other plugin's only release revoked")
+    let shared = noted(mut notes)
+    check(shared == "hidden media/{both.sha256}.jpg", "now the image they shared too: {shared}")
+    check(store.take_down(releases[2].copy(), admin(), String("Malware"), NOW)! and noted(mut notes) == "", "noted by the revoke before")
+
+    // Images that can't be looked up don't keep a release from being withdrawn.
+    for (version, takes_down) in [("2.0.0", false), ("2.1.0", true)] {
+        let r = staged(store, upload("other", version, version), alice.copy())
+        check(store.decide(r.copy(), Decision.ManuallyApproved, false, admin(), NOW)! and store.publish(r.sha256.copy(), signer, NOW)!, "other {version} published")
+        let db = Database.open("{dir}/store/catalog.sqlite")!
+        db.execute_script("ALTER TABLE listing_media RENAME TO away;")!
+        let done = if takes_down { store.take_down(r.sha256.copy(), admin(), String("Malware"), NOW)! } else { store.revoke(r.sha256.copy(), admin(), none, NOW)! }
+        db.execute_script("ALTER TABLE away RENAME TO listing_media;")!
+        db.close()!
+        check(done and store.published_blob(r.sha256)! == none, "other {version} withdrawn without its images")
+    }
+    store.close()!
+    remove_dir_all(dir)!
+    println("ok hidden_with_its_release")
+}
+
 // A former owner's pending listing image belongs to the old owner and must not be approved onto
 // the new owner's listing after a hand-over. The new owner can stage the same bytes again.
 fn handover_media() {
@@ -1407,6 +1502,7 @@ pub fn main() {
     same_input()
     derived_from_taken()
     handover_media()
+    hidden_with_its_release()
     addresses()
     println("ok")
 }

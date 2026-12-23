@@ -128,6 +128,15 @@ När en hanterare körs bland andra för samma händelse eller paket. Inom en pr
 | `late` | 2 | Efter `normal`. Kan ändra och avbryta utfallet. |
 | `observe` | 3 | Sist, och ser det slutliga utfallet. Kan inte ändra det. |
 
+### CommandAnswer
+
+Vad ett anrop till en plugins kommando returnerar när det inte misslyckades.
+
+| Värde | Nummer | Betydelse |
+| --- | --- | --- |
+| `done` | 0 | Det kördes, vilket varje annat värde från noll och uppåt också säger. |
+| `unknown` | 1313820229 | Kommandot finns inte för den som gav det, och servern svarar som för ett okänt kommando. Det är ett tal som ingen returnerar av misstag. |
+
 ### PermissionDefault
 
 Vem som har en behörighetsnod när ingen behörighetsleverantör säger något annat.
@@ -140,6 +149,7 @@ Vem som har en behörighetsnod när ingen behörighetsleverantör säger något 
 | `op_level_3` | 3 | Operatörer på nivå 3 och uppåt. |
 | `op_level_4` | 4 | Operatörer på nivå 4. |
 | `nobody` | 5 | Ingen, tills den tilldelas. |
+| `not_op` | 6 | Alla spelare som inte är operatörer. |
 
 ### DataOwner
 
@@ -302,7 +312,7 @@ Varför värden anropar en plugins `calcite_v1_on_call`. Eventuell indata läses
 | `reload` | 9 | Pluginen laddades om under drift, efter att dess nya versions `calcite_v1_on_load` lyckats och den tagit över. Målet är 0 och indata versionen den ersatte, som UTF-8. |
 | `rpc` | 10 | En klient till hanteringsservern anropade en metod som registrerats med `rpc_register`. Målet är metodens handtag och indata förfrågans `params` som JSON-text, tom när den inte har några. Resultatet, som sätts med `invocation_output`, är JSON-text, och inget resultat svarar `null`. En negativ status svarar fel -32603, med utdatatexten, högst 1 KiB, som dess `data`, och är inget fel för pluginen, liksom en tjänsts misslyckande inte är det; en panik eller ett budgetstopp svarar utan `data`. |
 | `callback` | 11 | Ett eget blocks eller en egen entitetstyps återanrop, ett som dess `callbacks` anger, anropat på den plugin som registrerade typen. Målet är typens registerposthandtag. Indata är återanropets bit, ett `BlockCallback` eller `EntityCallback`, som en little-endian u32, och sedan den layout som återanropet anger. Det körs på ticktråden, i blockets eller entitetens region, på tickbudgeten: `use`, `break` och `interact` när spelaren agerar, en entitets `tick` och sedan dess `physics` när dess tur slutar, dess `hurt` efter stridskedjan, och ett blocks `neighbor`, `place`, `tick` och `random_tick` när steget som orsakade dem slutar, i den ordning de orsakades. Det kan läsa och sätta blocken i sin region. Svaret är tomt, eller för `use` och `interact` en byte, 1 när pluginen hanterade det och mallens egen inte körs, eller för `hurt` en byte, 1 för att godta träffen, eller för `physics` en `Vec3`, eller för `neighbor`, `tick`, `random_tick` och `place` en little-endian u32-fördröjning på 1 till 72000 tickar, som schemalägger en tick på blockets position när blocket där fortfarande har det tillståndet. Alla andra svar är ett misslyckande, och ett anrop som misslyckas gör inget mer. |
-| `dialog` | 12 | Spelarens första giltiga svar på en virtuell dialog, skickat bara till dess ägare på klientbudgeten. Målet är det virtuella objektets handtag. Indata är en NBT-compound med player (ett Long-spelarhandtag), button (en Int, nollbaserad) och fields (en compound av obetrodda Strings). Dess returvärde är en status, inte ett paket. |
+| `dialog` | 12 | Spelarens första giltiga svar på en virtuell dialog, skickat bara till dess ägare på klientbudgeten. Målet är det virtuella objektets handtag. Indata är en NBT-compound med player (ett Long-spelarhandtag), button (en Int, nollbaserad) och fields (en compound av dialogens fält efter namn: en obetrodd String för ett textfält, det valda ID:t som String för ett val, 0 eller 1 som Byte för en kryssruta och en Float för ett skjutreglage). Dess returvärde är en status, inte ett paket. |
 | `service_undo` | 13 | Ett tjänsteanrop som valt att delta ångrades. Levereras efter att det yttersta anropet slutat, i anropets omfång, med det ursprungliga tjänstehandtaget och indata. |
 | `frame` | 14 | En rå protokollram på en anslutning som den här pluginen gjort anspråk på med `connection_translate`, eller dess besked om stängning eller godkänd inloggning. `target` packar protokolltillståndet (`target & 0xFF`), `FrameDirection` (`(target >> 8) & 0xFF`: 0 till servern, 1 till klienten, 2 stängd, 3 godkänd) och paket-id:t på tråden (`target >> 16`, eller 0 vid `closed` och `accepted`). Indata (`packet_read` eller `invocation_input`) är paketets kropp utan dess längd eller paket-id, tom vid `closed`, eller den färdiga NBT-profilen vid `accepted`. Använd `packet_cancel` för att släppa, `packet_replace` för att behålla samma paket-id med en ny kropp, `frame_replace` för att ändra både paket-id och kropp, och `frame_emit` för att skicka extra ramar i endera riktningen (bara `clientbound` vid `accepted`). Vid `closed` är anropet skrivskyddat. Om ett `frame`-anrop misslyckas eller får en trap stänger Calcite säkert och kopplar från klienten. |
 
@@ -316,6 +326,25 @@ Flaggor som skickas till `connection_translate` vid anspråk på en anslutning f
 | `connection_heap` | 2 | Bara för native Calx SDK. Kör ramanrop i en privat heap per anslutning som det gjorts anspråk på, med en gräns på 256 aktiva anslutningsheapar över hela servern. Använd `calcite.abi.connection_frame` för beständigt tillstånd. Pluginens heapgräns gäller för varje anslutning. Stängning, fel eller urladdning frigör den. Andra körmiljöer returnerar `unsupported`. |
 | `notify_accepted` | 4 | Kräver `own_login`. Begär en `accepted`-ram efter alla åtkomstkontroller och eventuell väntan på dubbel inloggning. Inget besked vid nekande. |
 | `legacy_login` | 8 | Låt Calcite autentisera översatta utgåvor från 1.8 till och med 26.3 med deras protokolls nyckelutbyte. Kan inte kombineras med `own_login`. |
+| `resume` | 16 | Pluginen kan ta över anslutningen igen i play efter en varm omstart, så att spelaren förblir ansluten. Den nya processen visar klientens handskakning för pluginerna på nytt. Den som gör anspråk på anslutningen med den här flaggan får ramar till klienten i `play` som tar bort bossmätarna och spelarlistan, och sedan `start_configuration`, konfiguration och `login` som för en ny spelare. `connection_state_read` ger den det som pluginen med samma ID senast sparade i den gamla processen. Utan flaggan måste spelaren ansluta igen. |
+
+### EventFlag
+
+Vad `event_flags` säger om den aktuella händelsen. En bitmängd.
+
+| Värde | Nummer | Betydelse |
+| --- | --- | --- |
+| `cancellable` | 1 | Hanteraren kan avbryta den. Utan den här biten returnerar `event_cancel` `denied`. Ett veto i `player_break_check` eller `block_break_check` kan ändå inte hävas. |
+| `writable` | 2 | Hanteraren kan ändra minst ett av dess fält. `event_set_field` kan ändå neka ett annat, som en `block_break`s `drops` när en del har spawnat. |
+| `cancelled` | 4 | Den är hittills avbruten, som `event_cancelled` säger. |
+
+### ParticleFlag
+
+Hur `particle_show` visar en partikel. En bitmängd.
+
+| Värde | Nummer | Betydelse |
+| --- | --- | --- |
+| `force` | 1 | Som `/particle` med `force`: upp till 512 block bort, även för spelare som har dragit ner på partiklar. Utan den här biten visar en klient inga som är över 32 block bort. |
 
 ### BlockCallback
 
@@ -572,6 +601,33 @@ Hur mycket `hide-ores-raycast` visar en spelare, för `player_set_visibility_pro
 | --- | --- | --- |
 | `ordinary` | 0 | Operatörens inställningar. |
 | `strict_rays` | 1 | Linjerna dras från där spelarens ögon är, inte från där de snart kommer att vara. |
+
+### DataFolderKind
+
+Vad en sökväg i pluginens datamapp är.
+
+| Värde | Nummer | Betydelse |
+| --- | --- | --- |
+| `file` | 0 | En fil. |
+| `folder` | 1 | En mapp. |
+
+### SoundCategory
+
+Volymreglaget en klient spelar ett ljud under.
+
+| Värde | Nummer | Betydelse |
+| --- | --- | --- |
+| `master` | 0 | Bara huvudvolymen. |
+| `music` | 1 | Musik. |
+| `record` | 2 | Jukeboxar och notblock. |
+| `weather` | 3 | Väder. |
+| `block` | 4 | Block. |
+| `hostile` | 5 | Fientliga varelser. |
+| `neutral` | 6 | Vänliga varelser. |
+| `player` | 7 | Spelare. |
+| `ambient` | 8 | Omgivningen. |
+| `voice` | 9 | Röster och tal. |
+| `ui` | 10 | Gränssnittet. |
 
 ## Layouter {#layouts}
 
@@ -1027,3 +1083,33 @@ En spelares erfarenhet i början av återanropet. 12 byte, justerat till 4.
 | `level` | `i32` | 0 | Nuvarande nivå. |
 | `progress` | `f32` | 4 | Andelen av mätaren som är fylld mot nästa nivå. |
 | `total` | `i32` | 8 | Den lagrade räknaren `XpTotal`, oberoende av nivån och framsteget. |
+
+### WorldInfo
+
+En inläst värld och dess bygghöjd. 16 byte, justerat till 8.
+
+| Fält | Typ | Förskjutning | Betydelse |
+| --- | --- | --- | --- |
+| `world` | `u64` | 0 | Världens handtag. |
+| `min_y` | `i32` | 8 | Lägsta Y för ett block. |
+| `height` | `i32` | 12 | Hur många block hög den är: högsta Y för ett block är `min_y + height - 1`. |
+
+### PluginLimits
+
+Vad ett plugins kod får använda på den här servern. 16 byte, justerat till 8.
+
+| Fält | Typ | Förskjutning | Betydelse |
+| --- | --- | --- | --- |
+| `memory_bytes` | `u64` | 0 | Hur mycket minne det får ha, i byte. Behöver det mer stoppas det. |
+| `stack_bytes` | `u64` | 8 | Hur mycket av stacken ett anrop får använda, i byte, 0 för ett native plugin, vars anrop använder serverns egen. Ett anrop som går djupare stoppas. |
+
+### DataFolderStat
+
+Det `data_folder_stat` hittade. 24 byte, justerat till 8.
+
+| Fält | Typ | Förskjutning | Betydelse |
+| --- | --- | --- | --- |
+| `size` | `u64` | 0 | Filens storlek i byte, 0 för en mapp. |
+| `modified` | `i64` | 8 | När den senast ändrades, i millisekunder sedan 1970. |
+| `kind` | `u32` | 16 | En `DataFolderKind`. |
+| `reserved` | `u32` | 20 | Noll. |

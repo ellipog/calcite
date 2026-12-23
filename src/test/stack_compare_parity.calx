@@ -3,7 +3,10 @@
 /// color/raw-NBT/nested-component rules, custom stack limits, and merge ordering.
 module test.stack_compare_parity
 
+import std.random.{Random}
 import nbt.tag.{Tag}
+import registry.codec.{same}
+import chat.component.{TextColor}
 import world.equal.{same_patch}
 import world.entities.{Entities, StackSizes}
 import world.item_entity.{ItemEntity}
@@ -203,6 +206,148 @@ fn patch_parity_checks() {
     check_pair(arr_a, arr_b, false, "differing array component")
 }
 
+// `same_patch` spelled out, each value of each component looked at by its key: what it has to say
+// of any two patches (CAL-2861).
+fn spelled(a: Tag, b: Tag, components: bool) -> bool {
+    match a {
+        Tag.Compound(x) => {
+            let Tag.Compound(y) = b else return false
+            if x.len() != y.len() {
+                return false
+            }
+            for (k, v) in x {
+                let w = y.find(k) else return false
+                let name = if k.starts_with("minecraft:") { k[10..] } else { k.copy() }
+                let raw = name == "custom_data" or name == "entity_data" or name == "bucket_entity_data" or name == "block_entity_data"
+                let kept = if raw {
+                    same(v, w)
+                } else if components {
+                    spelled(v, w, false)
+                } else if k == "components" {
+                    spelled_patch(v, w)
+                } else if k == "color" {
+                    colored(v, w)
+                } else {
+                    spelled(v, w, false)
+                }
+                if not kept {
+                    return false
+                }
+            }
+            return true
+        },
+        Tag.List(x) => {
+            let Tag.List(y) = b else return false
+            if x.len() != y.len() {
+                return false
+            }
+            for i in 0..x.len() {
+                if not spelled(x[i], y[i], false) {
+                    return false
+                }
+            }
+            return true
+        },
+        _ => return same(a, b),
+    }
+}
+
+// The components a stack in a component has, anything but a compound as it is.
+fn spelled_patch(a: Tag, b: Tag) -> bool {
+    let Tag.Compound(_) = a else return same(a, b)
+    return spelled(a, b, true)
+}
+
+fn colored(a: Tag, b: Tag) -> bool {
+    let Tag.Str(x) = a else return same(a, b)
+    let Tag.Str(y) = b else return false
+    let ok(p) = TextColor.parse(x.copy()) else return x == y
+    let ok(q) = TextColor.parse(y.copy()) else return x == y
+    return p == q
+}
+
+// A value of a component, or of what's in one, `deep` levels of compounds and lists at most.
+fn any_value(rng: mut Random, deep: i32) -> Tag {
+    let kind = rng.range(0, if deep > 0 { 9 } else { 6 })
+    return match kind {
+        0 => Tag.Int(i32.wrap(rng.range(0, 2))),
+        1 => Tag.Byte(i8.wrap(rng.range(0, 2))),
+        2 => Tag.Float(if rng.range(0, 2) == 0 { 0.0f32 } else { -0.0f32 }),
+        3 => Tag.Double(if rng.range(0, 2) == 0 { 0.0 } else { -0.0 }),
+        4 => Tag.IntArray([i32.wrap(rng.range(0, 2))]),
+        5 => Tag.Str(String(["red", "#FF5555", "#ff5555", "blue", "no color"][usize.wrap(rng.range(0, 5))])),
+        6 => {
+            var l = List<Tag>()
+            for _ in 0..rng.range(0, 3) {
+                l.push(any_value(mut rng, deep - 1))
+            }
+            Tag.List(l)
+        },
+        _ => any_compound(mut rng, deep - 1),
+    }
+}
+
+fn any_compound(rng: mut Random, deep: i32) -> Tag {
+    let keys: List<str> = ["color", "text", "components", "minecraft:custom_data", "custom_data", "minecraft:entity_data", "block_entity_data", "minecraft:lore", "id", "minecraft:color"]
+    var c = JavaHashMap<String, Tag>()
+    for _ in 0..rng.range(0, 4) {
+        // Half of them a color where a text has its own.
+        let key = keys[usize.wrap(rng.range(0, 20).min(10) % 10)]
+        c.insert(String(key), if key == "color" { Tag.Str(String(if rng.coin() { "red" } else { "#FF5555" })) } else { any_value(mut rng, deep) })
+    }
+    return Tag.Compound(c)
+}
+
+// `of` with half of its reds written the other way, and now and then something else.
+fn nearly(rng: mut Random, of: Tag) -> Tag {
+    return match of {
+        Tag.Compound(x) => {
+            var c = JavaHashMap<String, Tag>()
+            for (k, v) in x {
+                c.insert(k.copy(), nearly(mut rng, v))
+            }
+            Tag.Compound(c)
+        },
+        Tag.List(x) => {
+            var l = List<Tag>()
+            for v in x {
+                l.push(nearly(mut rng, v))
+            }
+            Tag.List(l)
+        },
+        Tag.Str(s) => Tag.Str(if s == "red" and rng.coin() { String("#FF5555") } else { s.copy() }),
+        _ => if rng.range(0, 40) == 0 { any_value(mut rng, 0) } else { of.copy() },
+    }
+}
+
+// Patches of anything, against themselves and ones nearly the same: `same_patch` says of each two
+// what each of their values says (CAL-2861).
+fn random_patches() {
+    var rng = Random.new(2861)
+    var alike = 0
+    var folded = 0
+    var other = 0
+    for round in 0..20000 {
+        let a = any_compound(mut rng, 3)
+        let b = if rng.range(0, 8) == 0 { any_compound(mut rng, 3) } else { nearly(mut rng, a) }
+        let want = spelled(a, b, true)
+        let (ab, ba) = (same_patch(a, b), same_patch(b, a))
+        if ab != want or ba != want {
+            panic("stack_compare_parity: round {round}: same_patch says {ab} and {ba}, their values {want}, of {a} and {b}")
+        }
+        if not want {
+            other += 1
+        } else if same(a, b) {
+            alike += 1
+        } else {
+            folded += 1
+        }
+    }
+    if alike < 1000 or folded < 200 or other < 1000 {
+        panic("stack_compare_parity: {alike} patches the same, {folded} only by their colors, {other} not")
+    }
+}
+
 fn merge_behavior_checks() {
     let sizes = CustomSizes {}
 
@@ -275,6 +420,7 @@ fn merge_behavior_checks() {
 pub fn main() {
     air_and_invalid_nbt_checks()
     patch_parity_checks()
+    random_patches()
     merge_behavior_checks()
     println("ok")
 }

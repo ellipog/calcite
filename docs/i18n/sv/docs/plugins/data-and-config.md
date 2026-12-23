@@ -64,7 +64,7 @@ En post hittas via sin ägare, sin livslängd och sitt namn. Ägaren är en `Dat
 | `chunk` | Ett chunkhandtag | Chunkens värld och position. Den flyttar med chunken när regioner delas och slås ihop. |
 | `world` | Ett världshandtag | Världens namn. |
 
-En `entity`-nyckel är handtaget för en entitet i vilken värld som helst, eller för en som samma anrop nyss har spawnat. En spelares entitet räknas som spelaren, och en del av en enderdrake som draken. En entitets sparade poster tas bort när den är borta för gott: dödad, despawnad eller kasserad. De finns kvar när den laddas ur med sin chunk eller byter dimension. En papegoja som sätter sig på en spelares axel kasseras, så dess poster tas bort. En chunknyckel är ett handtag från [`chunk_at`](worlds-and-blocks.md#chunks) eller en chunkhändelse.
+En `entity`-nyckel är handtaget för en entitet i vilken värld som helst, eller för en som samma anrop nyss har spawnat. En spelares entitet räknas som spelaren, och en del av en enderdrake som draken. En entitets sparade poster tas bort när den är borta för gott: dödad, despawnad eller kasserad, oavsett om pluginen är inläst just då. Om världen avvisar en entitet som ett anrop har spawnat tas dess sparade poster bort efter 30 sekunder. De finns kvar när den laddas ur med sin chunk eller byter dimension. En papegoja som sätter sig på en spelares axel kasseras, så dess poster tas bort. En chunknyckel är ett handtag från [`chunk_at`](worlds-and-blocks.md#chunks) eller en chunkhändelse.
 
 Livslängden är en `Lifetime`:
 
@@ -120,6 +120,48 @@ Värden läser filen när pluginen laddas, och igen när en [live-omladdning](re
 | `config_read()` | Texten i `config.toml` som den är den här ticken. Region eller global instans. | |
 | `config_write_default(toml)` | Skriver `toml` som konfigurationen om det inte finns någon fil ännu, eller lägger till nycklarna från den som filen saknar. Filen skrivs när laddningen lyckas. `@config` anropar det. Global instans, bara i laddningsfasen. | `bad_argument` om `toml` inte är TOML. `io_error` om den befintliga filen inte kan läsas. En fil som inte kan skrivas loggas. `wrong_phase` efter laddningen. |
 
+## Datamappen {#the-data-folder}
+
+En plugin som var en Java-plugin har sina filer i `plugins/<Name>/` och läser och skriver dem mitt i sin kod. Den kan fortsätta med båda. `data_folder` i `plugin.toml` anger en mapp i `plugins/`, och anropen nedan arbetar i den och svarar direkt, även i `on_load`:
+
+```toml
+id = "sethome"
+version = "1.0.0"
+api_version = "1.0"
+capabilities = ["data_folder"]
+data_folder = "SetHome"
+```
+
+En plugin som är skriven för Calcite klarar sig bättre med posterna och konfigurationen ovan, eller med [`async_file`](async-io.md), som inte håller upp ticken.
+
+Namnet är 1 till 64 bokstäver, siffror, `_`, `-` och `.`, stavat som mappen heter. En plugin läses inte in om mappen tillhör en annan plugin eller innehåller en plugins källkod, oavsett stora och små bokstäver. Om två pluginer anger samma mapp läses ingen av dem in. Ta bort en av dem, eller lägg `data_folder` under `deny` för en av dem i `plugins/capabilities.toml`. Med `require-trusted-plugins=true` måste operatören bevilja behörigheten eller lita på pluginen.
+
+| Anrop | Gör |
+| --- | --- |
+| `data_folder_read(path)` | Läser en hel fil på upp till 16 MiB. |
+| `data_folder_write(path, data)` | Ersätter eller skapar en fil på upp till 16 MiB. Innehållet skrivs bredvid filen och byter sedan namn över den, så en serverkrasch lämnar kvar den gamla filen eller den nya. |
+| `data_folder_append(path, data)` | Lägger till i slutet av en fil, eller skapar den. |
+| `data_folder_stat(path)` | En `DataFolderStat`: fil eller mapp, storlek och när den senast ändrades. |
+| `data_folder_list(path)` | Namnen i en mapp, sorterade, med en nollbyte emellan. |
+| `data_folder_make(path)` | Skapar en mapp och de som saknas på vägen. 1 om den skapades, 0 om den fanns. |
+| `data_folder_remove(path)` | Tar bort en fil eller en tom mapp. |
+| `data_folder_rename(from, to)` | Flyttar en fil eller mapp. En fil ersätter en fil. |
+
+De fungerar i en region, i den globala instansen och i `NetCtx`. En sökväg är relativ till mappen, har `/` mellan namnen och är högst 512 byte. En tom sökväg är själva mappen, för `stat`, `list` och `make`. `write`, `append` och `rename` skapar inte mappen som en fil ska ligga i. När ett anrop misslyckas säger `last_error` varför, till exempel `plugins/SetHome/homes.yml: not found`:
+
+| Status | När |
+| --- | --- |
+| `not_found` | Filen, eller en mapp på vägen dit, finns inte. |
+| `denied` | Sökvägen lämnar mappen eller går genom en länk, systemet nekar, filen är skrivskyddad, eller så är det `plugin.toml` direkt i mappen. |
+| `io_error` | Allt annat: en full disk, en mapp där det ska vara en fil, en mapp som inte är tom eller en fil över 16 MiB. |
+| `budget_exceeded` | Pluginen har gjort 4 096 anrop eller flyttat 64 MiB i den här ticken, eller så har ticken väntat 15 sekunder på pluginernas filer och [chunkar](calling-the-host.md), alla tillsammans. Det är mindre när `crash-hang-seconds` eller `max-tick-time` är under 25 sekunder. I `on_load` och `on_unload` är gränsen 65 536 anrop och 1 GiB, utan tidsgräns medan servern startar och stannar. |
+
+Servern väntar på disken, som Paper gör, så en långsam disk ger en långsam tick. Pluginen belastas inte för den tiden: den räknas inte mot dess [budgetar](capabilities-and-budgets.md#what-a-budget-measures) och kan inte få ett anrop att fallera.
+
+Det ett anrop skriver finns kvar även om anropet sedan misslyckas. Medan en [omladdning](reloading.md) läser in en ny version, eller den nya processen i en hot restart är på prov, hålls ändringarna i minnet, där pluginens egna anrop ser dem. De skrivs när versionen har tagit över. En inspelning sparar vad varje anrop gav, även filinnehåll, och en uppspelning varken läser eller skriver något.
+
+Om mappen heter som pluginens eget id, oavsett stora och små bokstäver, läses inget datapaket från `plugins/<id>/data/`.
+
 Plugindata är skild från var världens chunkar förvaras. En plugin kan också lagra chunkarna i världar som skapats med `world_create`: se [skapa världar](worlds-and-blocks.md#storage) och [kontraktet för leverantörer av världslagring](../../../../../docs/plugins/STORAGE.md) (på engelska).
 
-Referens: [data](api/data.md), [config](api/config.md).
+Referens: [data](api/data.md), [config](api/config.md), [datamapp](api/data_folder.md).

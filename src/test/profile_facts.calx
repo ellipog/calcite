@@ -1,0 +1,264 @@
+/// What a profile says the server ran with (CAL-2869). Every setting of both files that isn't on the
+/// profile's list is given a value of its own, and so are the world's folder, a player and a data pack:
+/// a running server's profile has none of them. A setting that's a switch or is held to a range can't be
+/// told from another by its value, but text and the ports can. Those on the list are there as they're in
+/// effect, and text that's no value of its setting isn't.
+module test.profile_facts
+
+import java.properties.{Properties}
+import protocol.play.{ServerboundClientTickEnd}
+import protocol.state.{State}
+import server.config.{CalciteConfig, default_text}
+import server.link.{Link}
+import server.play.{PlaySettings}
+import server.profile_facts.{BuildFacts, Fact, FactValue, PROFILED_RULES, is_on, live_settings, pack_facts, pool_facts, rule_facts, start_settings}
+import server.properties.{ServerProperties, settled}
+import server.threads.{plan}
+import std.fs.{read_text}
+import std.json.{Json, parse}
+import std.net.{Net}
+import test.support.hostile.{Rig, WORLDS, chunks_received, load_vanilla_data, open_server_on, packet, stopped}
+import world.game_rule_map.{GameRuleMap, RULES}
+
+// What the values that mustn't get out have in them, and the first number none is above.
+const MARK: str = "zqmarked"
+const MARKED: i32 = -7310000
+
+// The settings a profile had before, in fields of their own, so they aren't on its list.
+const FIELDS: [str; 4] = ["view-distance", "simulation-distance", "max-players", "profile-spike-ms"]
+
+// What a file's setting is given where it mustn't get out, by what its default looks like.
+fn marked(default: String, n: i32) -> String {
+    if default == "true" or default == "false" {
+        return String(if default == "true" { "false" } else { "true" })
+    }
+    if f64.parse(default) != none {
+        return "{MARKED - n}"
+    }
+    return "{MARK}{n}"
+}
+
+// `file` with each setting `listed` doesn't have marked, and how many were.
+fn mark(file: Properties, listed: Set<String>, from: i32) -> (Properties, i32) {
+    var out = file.copy()
+    var n = from
+    for p in file.entries() {
+        if listed.contains(p.key) {
+            continue
+        }
+        n += 1
+        out.set(p.key.copy(), marked(p.value.copy(), n))
+    }
+    return (out, n)
+}
+
+fn shown(v: FactValue) -> String {
+    return match v {
+        FactValue.Flag(on) => "{on}",
+        FactValue.Whole(n) => "{n}",
+        FactValue.Part(x) => "{x}",
+        FactValue.Word(w) => String(w),
+    }
+}
+
+// The names of `facts`, which are all in `known` and each there once.
+fn names(facts: List<Fact>, known: Set<String>) -> Set<String> {
+    var out = Set<String>()
+    for f in facts {
+        let name = String(f.name)
+        assert(known.contains(name), "profile_facts: {name} isn't a setting")
+        assert(not out.contains(name), "profile_facts: {name} is there twice")
+        out.insert(name.copy())
+    }
+    return out
+}
+
+// Fails where `j` or something in it is a marked value.
+fn clean(j: Json, at: String) {
+    match j {
+        Json.Str(s) => assert(not s.contains(MARK), "profile_facts: {at} is {s}"),
+        Json.Int(n) => assert(n > i64(MARKED) or n < i64(MARKED) - 1000, "profile_facts: {at} is {n}"),
+        Json.Array(xs) => {
+            for i in 0..xs.len() {
+                clean(xs[i], "{at}/{i}")
+            }
+        },
+        Json.Object(members) => {
+            for (key, value) in members {
+                assert(not key.contains(MARK), "profile_facts: {at} has {key}")
+                clean(value, "{at}/{key}")
+            }
+        },
+        _ => {},
+    }
+}
+
+fn field(j: Json, path: str) -> Json {
+    return j.pointer(path) ?? panic("profile_facts: no {path}")
+}
+
+// The settings given a value of their own each show it, and a word that isn't one its setting takes, or
+// is in other letters, shows as the one in effect.
+fn check_lists() {
+    var p = Properties.new()
+    let given = [
+        ("online-mode", "false"), ("network-compression-threshold", "512"), ("rate-limit", "7"),
+        ("sync-chunk-writes", "false"), ("region-file-compression", "lz4"),
+        ("max-chained-neighbor-updates", "99"), ("max-tick-time", "1234"), ("difficulty", "hard"),
+        ("entity-broadcast-range-percentage", "150"), ("chunk-workers", "3"), ("parallel-regions", "true"),
+        ("force-view-distance", "40"), ("chunk-send-cap", "11"), ("chunk-send-multiplier", "1.1"),
+        ("chunk-send-boost", "2.5"), ("chunk-send-batches", "2"), ("player-chunk-loads", "13"),
+        ("rescue-journal", "false"), ("rescue-interval-ticks", "17"), ("rescue-journal-max-mb", "19"),
+        ("record-inputs", "true"), ("rig-gate", "true"), ("hide-ores", "true"),
+        ("hide-ores-raycast", "true"), ("hide-ores-decoys", "veins"), ("plugin-tick-budget-ms", "23"),
+        ("plugin-worldgen-budget-ms", "29"), ("plugin-heap-mb", "31"), ("plugin-terrain-tickets", "37"),
+        ("plugin-terrain-ready-ticks", "41"),
+    ]
+    for (key, value) in given {
+        p.set(String(key), String(value))
+    }
+    let props = ServerProperties.from(p)
+    var facts = start_settings(props, CalciteConfig.from(p))
+    facts.extend(live_settings(PlaySettings.from(props, 0, []), 43))
+    assert(facts.len() == given.len() + 1, "profile_facts: {facts.len()} settings, and {given.len()} are given a value here")
+    for f in facts {
+        let want = if f.name == "pause-when-empty-seconds" { String("43") } else { p.get(String(f.name)) ?? panic("profile_facts: {f.name} isn't given a value here") }
+        let got = match f.value {
+            // As the profile rounds it.
+            FactValue.Part(x) => "{(x * 100.0 + 0.5).floor() / 100.0}",
+            _ => shown(f.value),
+        }
+        assert(got == want, "profile_facts: {f.name} is {got}, want {want}")
+    }
+
+    for key in ["region-file-compression", "hide-ores-decoys", "difficulty"] {
+        p.set(String(key), "/srv/{MARK}")
+    }
+    let odd = ServerProperties.from(p)
+    var words = start_settings(odd, CalciteConfig.from(p))
+    words.extend(live_settings(PlaySettings.from(odd, 0, []), 43))
+    var said = String()
+    for f in words {
+        if let FactValue.Word(w) = f.value {
+            said.push_str("{f.name} {w}, ")
+        }
+    }
+    assert(said == "region-file-compression deflate, hide-ores-decoys false, difficulty easy, ", "profile_facts: {said}")
+    for (given_text, want) in [("true", "veins"), ("VEINS", "veins"), (" Full ", "full"), ("FALSE", "false")] {
+        p.set(String("hide-ores-decoys"), String(given_text))
+        for f in start_settings(odd, CalciteConfig.from(p)) {
+            assert(f.name != "hide-ores-decoys" or shown(f.value) == want, "profile_facts: decoys of {given_text} are {shown(f.value)}")
+        }
+    }
+}
+
+fn check_rules() {
+    var rules = GameRuleMap.fresh(false)
+    rules.set(String("random_tick_speed"), 77)
+    rules.set(String("spawn_mobs"), 0)
+    let facts = rule_facts(rules)
+    assert(facts.len() == PROFILED_RULES.len(), "profile_facts: {facts.len()} rules of {PROFILED_RULES.len()}")
+    for f in facts {
+        for (name, number, default, _, _) in RULES {
+            if name != f.name {
+                continue
+            }
+            let value = if name == "random_tick_speed" { 77 } else if name == "spawn_mobs" { 0 } else { default }
+            let want = if number { "{value}" } else { "{value != 0}" }
+            assert(shown(f.value) == want, "profile_facts: {name} is {shown(f.value)}, want {want}")
+        }
+    }
+
+    let (named, others) = pack_facts(["vanilla", "file/{MARK}.zip", "trade_rebalance", "file/vanilla"])
+    assert(named == ["vanilla", "trade_rebalance"] and others == 2, "profile_facts: packs {named} and {others} more")
+
+    // What `ChunkJobs` starts comes from the same two functions.
+    for (cpus, bulk, want) in [
+        (8usize, false, "tick_work 8, generators 7 each, chunk_readers 2 each, chunk_savers 2 each, packets 4, rays 0, save_writers 6, "),
+        (8usize, true, "tick_work 8, generators 7 each, chunk_readers 4 each, chunk_savers 3 each, packets 4, rays 0, save_writers 6, "),
+        (32usize, true, "tick_work 32, generators 31 each, chunk_readers 4 each, chunk_savers 4 each, packets 4, rays 0, save_writers 6, "),
+        (1usize, false, "tick_work 1, generators 1 each, chunk_readers 1 each, chunk_savers 1 each, packets 4, rays 0, save_writers 6, "),
+    ] {
+        var line = String()
+        for p in pool_facts(plan(cpus, 0), bulk, 4, 0, 6) {
+            line.push_str("{p.id} {p.threads}{if p.per_dimension { " each" } else { "" }}, ")
+        }
+        assert(line == want, "profile_facts: pools {line}")
+    }
+    let on: List<Fact> = [Fact { name: "hide-ores", value: FactValue.Flag(true) }, Fact { name: "rig-gate", value: FactValue.Flag(false) }]
+    assert(is_on(on, "hide-ores") and not is_on(on, "rig-gate") and not is_on(on, "record-inputs"), "profile_facts: a setting's switch")
+}
+
+pub fn main() {
+    check_lists()
+    check_rules()
+
+    // Both files as a server writes them, every setting in them but `parallel-regions`, which isn't
+    // written while it's off unless somebody turns it on.
+    let server_file = settled(Properties.new(), "{MARK}secret")!
+    let own_file = Properties.parse(default_text())!
+    var known = Set<String>()
+    known.insert(String("parallel-regions"))
+    for p in server_file.entries() {
+        known.insert(p.key.copy())
+    }
+    for p in own_file.entries() {
+        known.insert(p.key.copy())
+    }
+    let plain = ServerProperties.from(server_file)
+    var every = start_settings(plain, CalciteConfig.from(own_file))
+    every.extend(live_settings(PlaySettings.from(plain, 0, []), 60))
+    let listed = names(every, known)
+    var kept = listed.copy()
+    for name in FIELDS {
+        assert(known.contains(String(name)) and not listed.contains(String(name)), "profile_facts: {name} isn't a setting, or is on the list too")
+        kept.insert(String(name))
+    }
+    let (server_marked, some_marked) = mark(server_file, kept, 0)
+    let (own_marked, all_marked) = mark(own_file, kept, some_marked)
+    println("{known.len()} settings, {listed.len()} in a profile, {all_marked} marked")
+    assert(usize.wrap(all_marked) + kept.len() == known.len() and all_marked > 80, "profile_facts: {all_marked} settings were marked")
+    let props = ServerProperties.from(server_marked)
+    let config = CalciteConfig.from(own_marked)
+    assert(props.motd.contains(MARK) and props.rcon_password.contains(MARK) and props.server_port < MARKED and config.velocity_secret.contains(MARK), "profile_facts: the marks didn't reach the settings")
+
+    let net = Net.new()!
+    var world = load_vanilla_data()
+    world.world.settings = PlaySettings.from(props, 0, world.world.settings.clocks.copy())
+    let server = open_server_on(world, Link.live(net), "{WORLDS}/profile_facts_{MARK}", true)
+    let port = server.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    let a = rig.join(MARK)
+    let built = BuildFacts { commit: String("0123456789abcdef0123456789abcdef01234567"), branch: String("a-branch"), changed: true, built_ms: 1766000000000, release: true, calx_version: String("0.1.0"), calx_commit: String("fedcba") }
+    rig.server.describe_to_profiles(built, start_settings(props, config))
+    rig.server.start_cli_profile("{WORLDS}/profile_facts_{MARK}/facts.json")
+    for _ in 0..20 {
+        rig.send(a, chunks_received())
+        rig.send(a, packet(ServerboundClientTickEnd {}, State.Play))
+        rig.now += 50000000
+        rig.server.open_tick(rig.now)
+        rig.server.tick(rig.now)
+        rig.server.tick_took(5000000)
+        rig.settle()
+    }
+    let saved = rig.server.finish_cli_profile() else panic("profile_facts: no profile was saved")
+    let profile = parse(read_text(saved)!!)!
+    clean(profile, String())
+    assert(field(profile, "/server/players") == Json.Int(1), "profile_facts: the player isn't in the profile's count")
+    let Json.Object(settings) = field(profile, "/server/settings") else panic("profile_facts: the settings aren't an object")
+    var got = Set<String>()
+    for (key, _) in settings {
+        got.insert(key.copy())
+    }
+    assert(got == listed, "profile_facts: the profile has {got}, want {listed}")
+    // `hardcore` is turned on with the marks, which makes it hard.
+    assert(field(profile, "/server/settings/sync-chunk-writes") == Json.Bool(true) and field(profile, "/server/settings/difficulty") == Json.Str(String("hard")), "profile_facts: {field(profile, "/server/settings")}")
+    assert(field(profile, "/server/game_rules/random_tick_speed") == Json.Int(3) and field(profile, "/server/game_rules/spawn_mobs") == Json.Bool(true), "profile_facts: {field(profile, "/server/game_rules")}")
+    assert(field(profile, "/server/calcite_commit") == Json.Str(String("0123456")), "profile_facts: the commit is {field(profile, "/server/calcite_commit")}")
+    let want = String(#"{"mode":"release","commit":"0123456789abcdef0123456789abcdef01234567","branch":"a-branch","changed":true,"built_at":1766000000000,"calx_version":"0.1.0","calx_commit":"fedcba"}"#)
+    assert(field(profile, "/server/build") == parse(want)!, "profile_facts: the build is {field(profile, "/server/build")}")
+    println("{field(profile, "/server/pools")}")
+    println("{field(profile, "/server/packs")} and {field(profile, "/server/other_packs")} more")
+    stopped(mut rig)
+    println("ok")
+}

@@ -14,11 +14,13 @@ import server.i18n.{Locale}
 import server.log.{Entry}
 import std.bytes.{from_hex, u64_le}
 import std.crypto.{random_bytes}
-import std.fs.{make_dir_all}
-import storage.rescue.{LiveJournal, RecoveryStores, StoreFor, dimension_of}
+import std.fs.{is_dir, make_dir_all}
+import storage.rescue.{RecoveryStores, StoreFor, dimension_of}
 import storage.chunk.{join_chunk_sections}
+import storage.held.{Known}
 import storage.section_delta.{read_section_state, wire_section_revision}
-import storage.store.{DimensionStores, InstanceFactory, InstanceRead, JournalWrite, RecordKind, RevisionRead, RevisionWrite, StorageInstance, StoreId, StoreOwners, WorldId}
+import storage.store.{DimensionStores, InstanceFactory, InstanceRead, JournalReplay, JournalWrite, RecordKind, RevisionRead, RevisionWrite, StorageInstance, StoreId, StoreOwners, WorldId}
+import storage.unsynced.{Unsynced}
 import storage.world.{join}
 import world.pos.{ChunkPos}
 
@@ -40,6 +42,10 @@ pub struct StorageFactory {
     pub seconds: i32
     pub watch: Shared<DeadlineWatch>?
     pub account: StageAccount
+    /// Whether its stores are opened to recover from a crash, `StorageFiles.recovering`.
+    pub recovering: bool = false
+    /// For tests, the faults of its stores' disk, `StorageFiles.faults`.
+    pub faults: String? = none
 }
 
 impl InstanceFactory for StorageFactory {
@@ -58,6 +64,11 @@ impl StorageFactory {
     }
 }
 
+// How many milliseconds of CPU time a storage call may take in a crash recovery, unless its budget
+// is more, and so four times that on the clock: nobody is playing, and one that runs out stops the
+// server from starting (CAL-2855).
+const RECOVERY_CALL_MS: i32 = 30000
+
 pub struct PinnedRecovery {
     factory: StorageFactory?
     folder: String
@@ -68,13 +79,22 @@ pub struct PinnedRecovery {
     pub notices: List<Entry> = []
 }
 
+// A recovery gives up once a call to its store fails, and the next start begins it again. So the instance
+// that failed isn't replaced: another would be at the plugin's files with nobody waiting for it, as the
+// next recovery opens them or as the process ends.
+struct NotReplaced {}
+
+impl JournalReplay for NotReplaced {
+    fn snapshot(self, id: StoreId) -> List<JournalWrite> ! String { fail "a recovery that failed doesn't go on" }
+}
+
 impl PinnedRecovery {
     pub fn new(factory: own StorageFactory, folder: String, world: own WorldId) -> PinnedRecovery {
-        return PinnedRecovery { factory: some(factory), folder: folder.copy(), world: some(world), owners: StoreOwners.new() }
+        return PinnedRecovery { factory: some(factory), folder: folder.copy(), world: some(world), owners: StoreOwners.for_recovery() }
     }
 
     pub fn shared(folder: String, dynamic: own Map<String, (WorldId, StorageFactory)>) -> PinnedRecovery {
-        return PinnedRecovery { factory: none, folder: folder.copy(), world: none, dynamic: dynamic, owners: StoreOwners.new() }
+        return PinnedRecovery { factory: none, folder: folder.copy(), world: none, dynamic: dynamic, owners: StoreOwners.for_recovery() }
     }
 }
 
@@ -84,14 +104,17 @@ impl RecoveryStores for PinnedRecovery {
         var stores = if let opened = self.dimensions.remove(dimension) {
             opened
         } else {
-            let (world, factory) = if let entry = self.dynamic.find(dimension) {
+            let (world, given) = if let entry = self.dynamic.find(dimension) {
                 entry.copy()
-            } else if let factory = self.factory {
-                (self.world.copy()!, try factory.in_dimension(self.folder, dimension))
+            } else if let pinned = self.factory {
+                (self.world.copy()!, try pinned.in_dimension(self.folder, dimension))
             } else {
                 return StoreFor.Anvil
             }
-            match self.owners.open_pinned(self.folder, world, dimension, factory, LiveJournal.new("", world.to_string())) {
+            var factory = given
+            if factory.budgets.worldgen_ms < RECOVERY_CALL_MS { factory.budgets.worldgen_ms = RECOVERY_CALL_MS }
+            factory.recovering = true
+            match self.owners.open_pinned(self.folder, world, dimension, factory, NotReplaced {}) {
                 ok(opened) => opened,
                 err(refused) => fail refused.words(Locale.En),
             }
@@ -144,6 +167,13 @@ struct ProviderInstance {
     opened: bool = false
     sections: bool = false
     callback_fault: String? = none
+    // What the last load read of its record's revision.
+    read: Known? = none
+    // What a session wrote that may not be on the disk, for the next one to write again: that of the
+    // instance before this one, then of its own as it ended. `adrift` where a call that never came back
+    // had it.
+    left: Unsynced = Unsynced()
+    adrift: bool = false
 }
 
 impl ProviderInstance {
@@ -157,11 +187,38 @@ impl ProviderInstance {
         queue.send(session)
     }
 
+    // After a flush the plugin says made everything durable: why the host knows it didn't.
+    fn finish(self) -> String? {
+        var live = self.take() else return some(String("the storage instance is not live"))
+        let why = live.host.finish_storage()
+        self.put(live)
+        return why
+    }
+
+    // Ends the session of `host`, keeping what it wrote that may not be on the disk.
+    fn end(mut self, host: mut HostBox) {
+        if let left = host.end_storage() { self.left = left } else { self.adrift = true }
+    }
+
+    // Ends the session, where there's one.
+    fn let_go(mut self) {
+        if let session = self.take() {
+            var live = session
+            self.end(mut live.host)
+        }
+    }
+
     fn call(mut self, request: StorageRequest) -> StorageReply ! String {
         var live = self.take() else fail "the storage instance is not live"
         if self.factory.account.disabled() {
-            live.host.release_storage()
+            self.end(mut live.host)
             fail "the storage plugin is disabled"
+        }
+        // What a failed sync or close may have lost is written again before anything reads it, and
+        // outside the call that failed, whose time it isn't.
+        if let why = live.host.mend_storage() {
+            self.put(live)
+            fail why
         }
         let input = encode_request(request)
         let len = u32.wrap(input.len())
@@ -190,17 +247,17 @@ impl ProviderInstance {
             } else {
                 fault.message.copy()
             }
-            live.host.release_storage()
+            self.end(mut live.host)
             self.callback_fault = some(reason.copy())
             fail reason
         }
         if outcome.status == none or outcome.code() < 0 {
-            live.host.release_storage()
+            self.end(mut live.host)
             self.callback_fault = some(String("the storage callback did not finish"))
             fail "the storage callback did not finish"
         }
         let result = decode_reply(request, live.host.output()) else {
-            live.host.release_storage()
+            self.end(mut live.host)
             self.callback_fault = some(String("invalid storage wire v1 reply"))
             fail "invalid storage wire v1 reply"
         }
@@ -225,6 +282,8 @@ impl StorageInstance for ProviderInstance {
         if world.len() != 16 { return some(String("invalid provider world ID")) }
         var revision: Revision = [0; 16]
         for i in 0usize..16 { revision[i] = world[i] }
+        // Where its drive is away, a new folder would say that each file the last instance wrote was removed.
+        if not self.left.is_empty() and not is_dir(self.factory.root) { return some(String("the store's folder can't be reached")) }
         if let err(e) = make_dir_all(self.factory.root) { return some("{e}") }
         let native = match self.factory.runner {
             StorageRunner.Native(_, _) => true,
@@ -244,17 +303,17 @@ impl StorageInstance for ProviderInstance {
                 }
             },
         }
-        var host = HostBox.new(self.factory.plugin.copy(), self.factory.granted, self.factory.features)
+        var host = HostBox.new(self.factory.plugin.copy(), self.factory.granted, self.factory.features, self.factory.budgets.limits(native))
         let words = if native { native_table(host.addr(), self.factory.features) } else { [] }
         var handle = u64_le(random_bytes(8), 0)
         while handle == 0 { handle = u64_le(random_bytes(8), 0) }
-        host.hold_storage(StorageFiles { handle: handle, root: self.factory.root.copy() })
+        host.hold_storage(StorageFiles { handle: handle, root: self.factory.root.copy(), kept: self.left.take(), recovering: self.factory.recovering, faults: self.factory.faults.copy() })
         self.put(ProviderSession { host: host, guard: guard, table: words, store: store })
         self.sequence = 0
         self.sections = false
         self.callback_fault = none
         let request = StorageRequest.Open(revision, id.dimension.copy(), self.factory.format, handle)
-        match self.call(request) {
+        let why = match self.call(request) {
             ok(StorageReply.Ok) => {
                 self.opened = true
                 return none
@@ -264,16 +323,22 @@ impl StorageInstance for ProviderInstance {
                 self.opened = true
                 return none
             },
-            ok(r) => {
-                _ = self.take()
-                return some(problem(r))
-            },
-            err(e) => return some(e),
+            ok(r) => problem(r),
+            err(e) => e,
         }
+        self.let_go()
+        return some(why)
     }
 
     fn load(mut self, kind: RecordKind, pos: ChunkPos) -> InstanceRead {
-        return match self.load_revision(kind, pos) {
+        let got = self.load_revision(kind, pos)
+        self.read = match got {
+            RevisionRead.Absent => some(Known { revision: none }),
+            RevisionRead.Found(revision, _) => some(Known { revision: some(revision) }),
+            RevisionRead.Sections(revision, _) => some(Known { revision: some(revision) }),
+            _ => none,
+        }
+        return match got {
             RevisionRead.Absent | RevisionRead.Found(_, none) => InstanceRead.Absent,
             RevisionRead.Found(_, some(bytes)) => InstanceRead.Present(bytes),
             RevisionRead.Sections(_, state) => InstanceRead.Present(join_chunk_sections(state)),
@@ -281,6 +346,8 @@ impl StorageInstance for ProviderInstance {
             RevisionRead.Failed(_, why) => InstanceRead.Corrupt(why),
         }
     }
+
+    fn last_revision(self) -> Known? { return self.read }
 
     fn load_revision(mut self, kind: RecordKind, pos: ChunkPos) -> RevisionRead {
         let sections = self.sections and kind == RecordKind.Chunk
@@ -306,6 +373,8 @@ impl StorageInstance for ProviderInstance {
     }
 
     fn batches(self) -> bool { return false }
+
+    fn takes_raw_sections(self) -> bool { return self.sections }
 
     fn instance_fault(self) -> String? {
         if not self.opened { return none }
@@ -334,7 +403,12 @@ impl StorageInstance for ProviderInstance {
     fn write_revision_checked(mut self, mutation: JournalWrite) -> RevisionWrite {
         let revision = mutation.provider else return RevisionWrite.Failed(String("the provider requires a synced revision"))
         let seq = self.sequence + 1
-        let request = if let entry = mutation.sections {
+        let request = if let raw = mutation.section_bytes {
+            if not self.sections { return RevisionWrite.Failed(String("the provider did not negotiate section saves")) }
+            if raw.len() > MAX_BYTES - 63 { return RevisionWrite.Failed(String("section mutation is too large")) }
+            let snapshot = if let entry = mutation.sections { entry.snapshot } else { true }
+            StorageRequest.SaveSections(mutation.pos, seq, revision.base, revision.next, snapshot, raw.copy())
+        } else if let entry = mutation.sections {
             if not self.sections { return RevisionWrite.Failed(String("the provider did not negotiate section saves")) }
             if entry.encoded_size() > MAX_BYTES - 63 { return RevisionWrite.Failed(String("section mutation is too large")) }
             let payload = match entry.encode() {
@@ -377,7 +451,7 @@ impl StorageInstance for ProviderInstance {
     fn flush(mut self) -> String? {
         let seq = self.sequence
         return match self.call(StorageRequest.Flush(seq)) {
-            ok(StorageReply.Durable(durable)) => if durable == seq { none } else { some(String("incorrect provider durability sequence")) },
+            ok(StorageReply.Durable(durable)) => if durable == seq { self.finish() } else { some(String("incorrect provider durability sequence")) },
             ok(r) => some(problem(r)),
             err(e) => some(e),
         }
@@ -394,7 +468,18 @@ impl StorageInstance for ProviderInstance {
             ok(r) => some(problem(r)),
             err(e) => some(e),
         }
-        _ = self.take()
-        return why
+        self.let_go()
+        if why != none { return why }
+        // What the plugin wrote as it closed, or a file that failed to close.
+        return self.left.why_any_lost() ?? self.left.in_doubt()
+    }
+
+    fn unsynced(mut self) -> Unsynced ! String {
+        if self.adrift { fail "a storage call that never came back had the store's files" }
+        return self.left.take()
+    }
+
+    fn carry(mut self, left: own Unsynced) {
+        self.left = left
     }
 }

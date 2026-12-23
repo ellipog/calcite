@@ -16,18 +16,18 @@ import plugin.abi_v1.{
     AbiHandle, CAPS_GRANTED, CAP_NET_HTTP, CAP_PERSISTENCE, DATA_OWNER_CHUNK, DATA_OWNER_ENTITY, DATA_OWNER_GLOBAL, DATA_OWNER_PLAYER, DATA_OWNER_WORLD,
     FEATURES_ALL, FN_ASYNC_HTTP, FN_CONFIG_READ, FN_DATA_READ, FN_DATA_WRITE, FN_PERMISSION_REGISTER, FN_RANDOM_U64, HANDLE_CHUNK, HANDLE_COMMAND,
     HANDLE_ENTITY, HANDLE_PLAYER, HANDLE_WORLD, HostV1, LIFETIME_SAVED, LIFETIME_SESSION, MESSAGE_TARGET_PLAYER, Memory,
-    PERMISSION_DEFAULT_EVERYONE, PERMISSION_DEFAULT_NOBODY, PERMISSION_DEFAULT_OP_LEVEL_2, PERMISSION_DEFAULT_OP_LEVEL_3,
+    PERMISSION_DEFAULT_EVERYONE, PERMISSION_DEFAULT_NOBODY, PERMISSION_DEFAULT_NOT_OP, PERMISSION_DEFAULT_OP_LEVEL_2, PERMISSION_DEFAULT_OP_LEVEL_3, PERMISSION_DEFAULT_OP_LEVEL_4,
     REGISTRY_COMMAND_ARGUMENT_TYPE, SCOPE_GLOBAL, SCOPE_REGION, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_BAD_LAYOUT, STATUS_CONFLICT,
     STATUS_BUDGET_EXCEEDED, STATUS_DENIED, STATUS_IO_ERROR, STATUS_MISSING_CAPABILITY, STATUS_NOT_FOUND, STATUS_OK, STATUS_STALE_HANDLE, STATUS_UNSUPPORTED, STATUS_WRONG_PHASE, TASK_OWNER_CHUNK, TASK_OWNER_ENTITY, TASK_OWNER_GLOBAL,
     TASK_OWNER_PLAYER, dispatch,
 }
-import plugin.commands.{CommandRegistry, CommandSpec, PlayerFinder, Resync, Source, read_suggestions}
+import plugin.commands.{CommandRegistry, CommandSpec, PlayerFinder, Resync, Source, VanillaParsers, read_suggestions}
 import plugin.host.{Bindings, EFFECT_BYTES, HostBox, MobCall, MobView, collect_effects}
 import plugin.net_hooks.{MAX_PAYLOAD}
 import plugin.config.{PluginConfig}
 import plugin.permissions.{Answer, PermissionProvider, Permissions, RegionCache, default_allows, valid_node}
 import plugin.registries.{PluginRegistries}
-import plugin.service_host.{Departures, ServiceHost, Snapshot, World, field_fits}
+import plugin.service_host.{Departures, OwnWorld, ServerFacts, ServiceHost, Snapshot, World, field_fits}
 import plugin.storage.{Owner}
 import plugin.services.{Finder, Follows, KEEP_OFFLINE, LOAD_CHUNK, MAX_RETAINED, Message, Place, Post, Randoms, Scheduler, Target, mix}
 import plugin.text.{combine, component_bytes, mask_ranges, mask_words, markup, masked}
@@ -38,9 +38,10 @@ import registry.registries.{Registries}
 import registry.registry.{Registry}
 import resources.identifier.{Identifier}
 import server.commands.{packet as vanilla_packet}
+import server.link.{PlayerFileTape}
 import server.saving.{Saving}
 import std.bytes
-import std.fs.{is_file, make_dir_all, read_text, remove_dir_all, temp_dir, write_text}
+import std.fs.{is_file, make_dir_all, read_text, remove_dir_all, remove_file, temp_dir, write as write_bytes, write_text}
 import std.nbt.{Tag, decode_any, encode_any}
 import std.net.{Net}
 import std.path
@@ -109,10 +110,25 @@ fn permissions() {
     check(p.version() == v, String("registering the same again changes nothing"))
     same(p.register(String("tpa"), String("homes.use"), PERMISSION_DEFAULT_EVERYONE), STATUS_CONFLICT, "another plugin's node")
     same(p.register(String("homes"), String("Homes.Use"), PERMISSION_DEFAULT_EVERYONE), STATUS_BAD_ARGUMENT, "a node in capitals")
-    same(p.register(String("homes"), String("homes.x"), 6), STATUS_BAD_ARGUMENT, "a default there isn't")
+    same(p.register(String("homes"), String("homes.x"), 7), STATUS_BAD_ARGUMENT, "a default there isn't")
     check(valid_node(String("a.b-c_d.e2")) and not valid_node(String("a..b")) and not valid_node(String(".a")) and not valid_node(String("a b")), String("nodes"))
     check(default_allows(PERMISSION_DEFAULT_EVERYONE, 0) and not default_allows(PERMISSION_DEFAULT_OP_LEVEL_2, 1) and default_allows(PERMISSION_DEFAULT_OP_LEVEL_2, 4) and not default_allows(PERMISSION_DEFAULT_NOBODY, 4), String("defaults by op level"))
     check(p.default_of(String("unknown.node")) == 4, String("a node no plugin registered is level 4's"))
+
+    // Once the plugin that decided is gone, what's for everyone but operators is as closed as the
+    // rest, though its number is above level 4's, and so is the default a caller gives for a node of
+    // its own making (CAL-2799, CAL-2839).
+    var lost = Permissions.new()
+    same(lost.register(String("perks"), String("perks.newcomer"), PERMISSION_DEFAULT_NOT_OP), STATUS_OK, "a node for those who aren't operators")
+    check(lost.any_open() and lost.default_of(String("perks.newcomer")) == PERMISSION_DEFAULT_NOT_OP and lost.default_or(String("made.later"), PERMISSION_DEFAULT_EVERYONE) == PERMISSION_DEFAULT_EVERYONE, "open while plugins' own defaults count")
+    lost.lose_provider(true)
+    check(lost.default_of(String("perks.newcomer")) == PERMISSION_DEFAULT_OP_LEVEL_4, "not_op once the provider is lost")
+    for given in [PERMISSION_DEFAULT_EVERYONE, PERMISSION_DEFAULT_OP_LEVEL_2, PERMISSION_DEFAULT_NOT_OP] {
+        check(lost.default_or(String("made.later"), given) == PERMISSION_DEFAULT_OP_LEVEL_4, "a caller's default of {given} once the provider is lost")
+    }
+    check(lost.default_or(String("made.later"), PERMISSION_DEFAULT_NOBODY) == PERMISSION_DEFAULT_NOBODY, "and no one's stays no one's")
+    lost.lose_provider(false)
+    check(lost.default_or(String("made.later"), PERMISSION_DEFAULT_NOT_OP) == PERMISSION_DEFAULT_NOT_OP, "until another decides")
 
     // By defaults alone.
     var cache = RegionCache.new()
@@ -746,11 +762,74 @@ fn resource_arguments() {
     same(found, 2, "both lookup roots keep the full registry")
 }
 
+// The spec of a command that takes `name` from vanilla.
+fn taking(name: str, permission: str) -> List<u8> {
+    var at: usize = 0
+    let Tag.Compound(m) = decode_any(spec([name], [("args", "greedy_string", true)], 0, permission, "global"), mut at)! else panic("not a compound")
+    var out = m.copy()
+    out.insert(String("replace"), Tag.Byte(1))
+    return nbt(Tag.Compound(out))
+}
+
+// Commands with vanilla's names, as Bukkit plugins have them (CAL-2839).
+fn replaced_commands() {
+    var reg = CommandRegistry.new()
+    same(reg.register(String("tpa"), 1, taking("return", "")).0, STATUS_MISSING_CAPABILITY, "without whole_world")
+    same(reg.register_with(String("tpa"), 1, taking("return", ""), VanillaParsers {}, true).0, STATUS_OK, "/return")
+    same(reg.register_with(String("tpa"), 2, taking("msg", ""), VanillaParsers {}, true).0, STATUS_OK, "/msg")
+    same(reg.register_with(String("tpa"), 3, taking("give", "tpa.give"), VanillaParsers {}, true).0, STATUS_OK, "/give, for some")
+    same(reg.register_with(String("zeta"), 4, taking("msg", ""), VanillaParsers {}, true).0, STATUS_OK, "/msg again")
+    let merged = reg.merge(Tree.vanilla())
+    let player = Source.Player(pl(1), Set<String>())
+
+    // Functions and the like have vanilla's as it was.
+    var hidden = merged.tree.copy()
+    merged.hide(mut hidden)
+    check(hidden.nodes[0].children == Tree.vanilla().nodes[0].children, "functions keep vanilla's commands")
+    check(merged.call(parsed(hidden, String("return 5"), 4), String("return 5"), Source.Console, Names {}) == none, "and vanilla's /return")
+
+    // A player and the console have the plugin's, and vanilla's by its full name.
+    for (console, sender) in [(false, player), (true, Source.Console)] {
+        var theirs = merged.tree.copy()
+        merged.project(mut theirs, Set<String>(), console)
+        let ran = merged.call(parsed(theirs, String("return 5"), 4), String("return 5"), sender, Names {}) ?? panic("/return isn't the plugin's")
+        check(ran.plugin == "tpa" and ran.handle == 1, "/return is the plugin's")
+        let msg = merged.call(parsed(theirs, String("msg Steve hi"), 4), String("msg Steve hi"), sender, Names {}) ?? panic("/msg isn't the plugin's")
+        check(msg.plugin == "tpa" and msg.handle == 2, "/msg is the first plugin's")
+        for line in ["minecraft:return 5", "minecraft:msg @s hi", "w @s hi", "tell @s hi"] {
+            check(merged.call(parsed(theirs, String(line), 4), String(line), sender, Names {}) == none, "/{line} is vanilla's")
+        }
+    }
+
+    // What the client's told: a shortcut still leads somewhere, and a name taken from vanilla is
+    // hidden from those who may not use it.
+    for (level, full) in [(4, true), (0, false)] {
+        let p = merged.packet_for(level, Set<String>())
+        var names = List<String>()
+        var shortcut = false
+        for c in p.nodes[0].children {
+            if let NodeKind.Literal(name) = p.nodes[usize.wrap(c)].kind {
+                names.push(name.copy())
+                if name == "w" { shortcut = p.nodes[usize.wrap(c)].redirect != none }
+            }
+        }
+        check(names.contains("return") and names.contains("msg") and names.contains("minecraft:msg") and shortcut, "level {level} has {names}")
+        check(names.contains("minecraft:return") == full and names.contains("minecraft:give") == full and not names.contains("give"), "level {level} has {names}")
+        check(names.filter(|n| n == "return" or n == "msg").len() == 2, "each name once")
+    }
+}
+
 fn commands() {
     // Specs that don't read.
     for (bad, why) in [
         (spec([], [], -1, "", "region"), "no words"),
         (spec(["Home"], [], -1, "", "region"), "a capital"),
+        (spec(["/"], [], -1, "", "region"), "a slash alone"),
+        (spec(["//set"], [], -1, "", "region"), "two slashes"),
+        (spec(["set/all"], [], -1, "", "region"), "a slash inside a word"),
+        (spec(["set/"], [], -1, "", "region"), "a slash after a word"),
+        (spec(["edit", "/set"], [], -1, "", "region"), "a slash before a later word"),
+        (spec(["home"], [("/n", "word", false)], -1, "", "region"), "a slash before an argument's name"),
         (spec(["home"], [("n", "nonsense", false)], -1, "", "region"), "a parser there isn't"),
         (spec(["home"], [("n", "word", false), ("n", "word", false)], -1, "", "region"), "two arguments with one name"),
         (spec(["home"], [], -1, "", "elsewhere"), "a scope there isn't"),
@@ -797,17 +876,24 @@ fn commands() {
     same(reg.register(String("homes"), 110, spec(["mark"], [("pos", "block_pos", false), ("at", "vec3", false), ("column", "column_pos", false), ("turn", "rotation", false)], 2, "", "region")).0, STATUS_OK, "position and rotation arguments")
     same(reg.register(String("homes"), 107, [1, 2]).0, STATUS_BAD_LAYOUT, "a spec that isn't NBT")
     same(reg.register(String("homes"), 113, spec(["note"], [("body", "greedy_string", true)], -1, "homes.use", "global")).0, STATUS_OK, "restricted text command")
+    same(reg.register(String("homes"), 114, spec(["/set"], [("block", "word", true)], -1, "homes.use", "global")).0, STATUS_OK, "a name with a slash")
+    same(reg.register(String("homes"), 115, spec(["set"], [("block", "word", false)], -1, "", "global")).0, STATUS_OK, "the same name without it")
+    same(reg.register(String("homes"), 116, spec(["/set"], [], -1, "", "global")).0, STATUS_CONFLICT, "a name with a slash twice")
     let v = reg.version()
     let merged = reg.merge(Tree.vanilla())
     // A player with every node sees each command; the first plugin by ID has the bare /home.
     var all = Set<String>()
     all.insert(String("homes.use"))
     let names = root_names(merged.packet_for(0, all))
-    for want in ["home", "alpha:home", "homes:home", "homes", "homes:homes", "homes:give", "visit", "homes:visit"] {
+    for want in ["home", "alpha:home", "homes:home", "homes", "homes:homes", "homes:give", "visit", "homes:visit", "/set", "homes:/set", "set"] {
         check(names.contains(String(want)), "the tree has {want}: {names}")
     }
     check(not names.contains(String("give")) and root_names(merged.packet_for(4, all)).contains(String("give")), String("vanilla's /give, by op level, as vanilla sends it"))
     let none_allowed = root_names(merged.packet_for(0, Set<String>()))
+    check(not none_allowed.contains(String("/set")) and none_allowed.contains(String("set")), String("a name with a slash is filtered by its node"))
+    for (line, named) in [("/set stone", true), ("/set", true), ("set stone", true), ("homes:/set x", true), ("give @s stone", true), ("/give @s stone", false), ("//set stone", false), ("/", false), ("", false)] {
+        check(merged.names(String(line)) == named, "`{line}` starts with a command's name: {not named}")
+    }
     for granted in [false, true] {
         let pkt = merged.packet_for(0, if granted { all.copy() } else { Set<String>() })
         var checked = 0
@@ -856,7 +942,7 @@ fn commands() {
     check(call.plugin == "homes" and call.handle == 101 and not call.global, String("the call's plugin and command"))
     var at: usize = 0
     let sent = decode_any(call.input, mut at)!
-    check(sent.to_snbt() == #"{args:{name:"base",times:3},command:"home",player:72057598332895233L,raw:{name:"base",times:"3"},sender:"player"}"#, "the input: {sent.to_snbt()}")
+    check(sent.to_snbt() == #"{args:{name:"base",times:3},command:"home",path:["home"],player:72057598332895233L,raw:{name:"base",times:"3"},sender:"player"}"#, "the input: {sent.to_snbt()}")
     if let ok(_) = finish(parse(merged.tree, String("homes:home base 11"), 0, entity_types())) {
         panic("an integer past its max parses")
     }
@@ -870,6 +956,24 @@ fn commands() {
     let list_ctx = parsed(merged.tree, String("homes list"), 4)
     let list_call = merged.call(list_ctx, String("homes list"), Source.Console, Names {}) ?? panic("homes list")
     check(list_call.plugin == "homes" and list_call.handle == 103, String("bare /homes list runs homes"))
+    // Each says its whole path, in a call and in a request for suggestions.
+    for (line, handle, words) in [
+        ("homes list", 103u64, #"command:"homes",path:["homes","list"],"#), ("homes:homes delete", 111, #"command:"homes",path:["homes","delete"],"#),
+        ("homes", 112, #"command:"homes",path:["homes"],"#), ("/set stone", 114, #"command:"/set",path:["/set"],"#),
+        ("homes:/set stone", 114, #"command:"/set",path:["/set"],"#), ("set stone", 115, #"command:"set",path:["set"],"#),
+    ] {
+        let direct = parsed(merged.tree, String(line), 0)
+        let made = merged.call(direct, String(line), player, Names {}) ?? panic("{line} isn't a plugin's")
+        var from: usize = 0
+        let told = decode_any(made.input, mut from)!.to_snbt()
+        check(made.handle == handle and told.contains(words), "{line} ran {made.handle} with {told}")
+        if handle == 114 {
+            let asked = merged.suggest_call(direct.command!, String("st"), player) ?? panic("{line} has no suggestions")
+            var start: usize = 0
+            let request = decode_any(asked.input, mut start)!.to_snbt()
+            check(asked.handle == 114 and request.contains(words) and request.contains(#"suggest:{arg:"block",partial:"st"}"#), "suggestions for {line}: {request}")
+        }
+    }
     let set_ctx = parsed(merged.tree, String("homes set"), 4)
     let set_call = merged.call(set_ctx, String("homes set"), Source.Console, Names {}) ?? panic("homes set")
     check(set_call.plugin == "homes" and set_call.handle == 108, String("second subcommand /homes set also reachable bare"))
@@ -915,7 +1019,12 @@ fn commands() {
     let ask = merged.suggest_call(name_arg, String("ba"), player) ?? panic("no suggestion call")
     var at3: usize = 0
     check(decode_any(ask.input, mut at3)!.to_snbt().contains(#"suggest:{arg:"name",partial:"ba"}"#), String("the suggestion request"))
-    check(read_suggestions(nbt(Tag.List([Tag.String(String("base")), Tag.Int(1), Tag.String(String("bay"))]))) == ["base", "bay"], String("its answer"))
+    check(read_suggestions(nbt(Tag.List([Tag.String(String("base")), Tag.Int(1), Tag.String(String("bay"))]))) == (0, ["base", "bay"]), String("its answer"))
+    // One that completes a later word of the argument says how much of it comes before (CAL-2839).
+    var later = LinkedMap<String, Tag>()
+    later.insert(String("from"), Tag.Int(4))
+    later.insert(String("options"), Tag.List([Tag.String(String("home"))]))
+    check(read_suggestions(nbt(Tag.Compound(later))) == (4, ["home"]), String("its answer for the second word"))
     // The packet's limit is 32767 UTF-16 units, not UTF-8 bytes; a surrogate pair counts two, and
     // what's too long still takes its place among the first 256 (CAL-1714).
     let a = "a"
@@ -923,21 +1032,22 @@ fn commands() {
     var long = List<Tag>()
     for s in fit { long.push(Tag.String(s.copy())) }
     for s in [a.repeat(32768), "é{a.repeat(32767)}", "{a.repeat(32766)}😀"] { long.push(Tag.String(s.copy())) }
-    check(read_suggestions(nbt(Tag.List(long))) == fit, String("suggestions up to 32767 UTF-16 units"))
+    check(read_suggestions(nbt(Tag.List(long))).1 == fit, String("suggestions up to 32767 UTF-16 units"))
     var crowded = List<Tag>()
     crowded.push(Tag.String(a.repeat(32768)))
     for i in 0..256 { crowded.push(Tag.String("s{i}")) }
-    let first = read_suggestions(nbt(Tag.List(crowded)))
+    let (_, first) = read_suggestions(nbt(Tag.List(crowded)))
     check(first.len() == 255 and first[0] == "s0" and first[254] == "s254", String("an overlong suggestion counts toward 256"))
     // Resync: once, then again only when something changed.
     var r = Resync.new()
+    check(r.last(9) == none, "nobody was sent any")
     check(r.due(pl(1), v, 0, 0) and not r.due(pl(1), v, 0, 0), String("sent once"))
     check(r.due(pl(1), v, 1, 0) and r.due(pl(1), v, 1, 4) and r.due(pl(1), v + 1, 1, 4), String("sent again when the commands, permissions or op level change"))
     r.forget(pl(1))
     check(r.due(pl(1), v + 1, 1, 4), String("a player who rejoins is sent it"))
     reg.unregister(String("alpha"))
     reg.unregister(String("zeta"))
-    check(reg.version() > v and reg.len() == 9, String("unloading drops a plugin's commands"))
+    check(reg.version() > v and reg.len() == 11, String("unloading drops a plugin's commands"))
 }
 
 // --- random, clock, tasks, mail ------------------------------------------------------------------
@@ -1696,8 +1806,12 @@ struct Kept {
 
 impl Kept {
     fn new(dir: String) -> Kept {
+        return Kept.running(dir, ["homes", "tpa"])
+    }
+
+    fn running(dir: String, plugins: List<str>) -> Kept {
         var h = ServiceHost.new(dir.copy(), "{dir}/plugins", 7, false, TestWorld {})
-        for id in ["homes", "tpa"] { check(h.add_plugin(String(id), "{dir}/plugins/{id}", CAPS_GRANTED) == none, "{id} added") }
+        for id in plugins { check(h.add_plugin(String(id), "{dir}/plugins/{id}", CAPS_GRANTED) == none, "{id} added") }
         h.start_tick(1, 1, 0)
         return Kept { host: h, chunk: AbiHandle.make(HANDLE_CHUNK, 9, 1).raw, entity: AbiHandle.make(HANDLE_ENTITY, 5, 1).raw }
     }
@@ -1790,6 +1904,24 @@ fn owners_go(dir: String) {
     check(k.left() == "1000 0", "the chunk's saved record is still there: {k.left()}")
     k.host.stop()
 
+    // Dead while the plugin that wrote them isn't loaded, only another (CAL-2746).
+    k = Kept.new("{dir}/without")
+    k.attach()
+    _ = k.host.barrier(both)
+    k.save("{dir}/without")
+    k.host.stop()
+    let kept = "{dir}/without/plugins-data/homes/entities/{ALEX}.dat"
+    k = Kept.running("{dir}/without", ["tpa"])
+    check(k.host.keeps_owners(), String("an entity to watch for a plugin that isn't loaded"))
+    _ = k.host.barrier_after(nothing, Departures { entities: [uid(ALEX)], destroyed: [uid(STEVE)] })
+    k.save("{dir}/without")
+    check(is_file(kept), String("the unloaded entity's file"))
+    _ = k.host.barrier_after(nothing, Departures { destroyed: [uid(ALEX)] })
+    check(not k.host.keeps_owners(), String("none left without the plugin"))
+    k.save("{dir}/without")
+    check(not is_file(kept), String("the dead entity's file is gone without its plugin"))
+    k.host.stop()
+
     // Dead in the run that wrote them, with a write in the same tick, and never on the disk.
     k = Kept.new("{dir}/dead")
     k.attach()
@@ -1815,7 +1947,8 @@ fn owners_go(dir: String) {
     check(read_text(bad)! == some(String("not NBT")), String("the file is as it was"))
     k.host.stop()
 
-    // Not here yet: 600 ticks to come, as a hot restart's are.
+    // Not here yet: 600 ticks to come, as a hot restart's are. What a call saved on an entity that
+    // never comes, as the world refused it, goes too (CAL-2746).
     k = Kept.new("{dir}/late")
     k.attach()
     _ = k.host.barrier(nothing)
@@ -1826,10 +1959,12 @@ fn owners_go(dir: String) {
     _ = k.host.barrier(chunk_only)
     k.host.start_tick(601, 601, 0)
     _ = k.host.barrier(chunk_only)
-    check(k.left() == "1110 1", "the entity never came: {k.left()}")
+    check(k.left() == "1100 1", "the entity never came: {k.left()}")
+    k.save("{dir}/late")
+    check(not is_file("{dir}/late/plugins-data/homes/entities/{ALEX}.dat"), String("no file for the entity that never came"))
     k.host.start_tick(5000, 5000, 0)
     _ = k.host.barrier(nothing)
-    check(k.left() == "1110 1", "a chunk goes only as it unloads: {k.left()}")
+    check(k.left() == "1100 1", "a chunk goes only as it unloads: {k.left()}")
 
     // A world that closes takes its chunks, and the entities no longer anywhere.
     k.attach()
@@ -1841,7 +1976,23 @@ fn owners_go(dir: String) {
     k.host.left(Owner.World(String("minecraft:overworld")))
     _ = k.host.barrier(nothing)
     check(k.left() == "1010 0", "its own: {k.left()}")
+    k.save("{dir}/late")
     k.host.stop()
+
+    // An entity with saved records from before that doesn't come keeps those, whatever this run
+    // writes, and so does one whose world closes as it's spawned.
+    for closes in [false, true] {
+        let from = if closes { "{dir}/closes" } else { "{dir}/late" }
+        k = Kept.new(from)
+        k.attach()
+        if closes { k.host.left(Owner.World(String("minecraft:overworld"))) }
+        _ = k.host.barrier(nothing)
+        k.host.start_tick(601, 601, 0)
+        _ = k.host.barrier(nothing)
+        let left = k.left()
+        check(left == "1010 0", "{if closes { "its world closed" } else { "it had records" }}: {left}")
+        k.host.stop()
+    }
 }
 
 fn service_host(dir: String) {
@@ -2184,8 +2335,53 @@ fn message_argument_names() {
     check(wrong.is_empty(), "message argument names:\n{wrong.join("\n")}")
 }
 
+// Each world's own UUID (CAL-2839): the one Bukkit left in `uid.dat`, or the one made for it. What the
+// file says is recorded as a plugin first asks, and a replay takes it from there and never the disk.
+fn world_ids(dir: String) {
+    let file = path.join(dir, "uid.dat")
+    let left = Uuid.parse("3f2b8c1d-7a45-4e09-b6d2-90c1e5a7f348")!
+    var saved = List<u8>()
+    for half in [left.most, left.least] {
+        for i in 0..8 { saved.push(u8.wrap(u64.wrap(half) >> u64.wrap(56 - i * 8))) }
+    }
+    write_bytes(file, saved)!
+    let made = Uuid.name_based("made".to_bytes())
+    let worlds: List<OwnWorld> = [
+        OwnWorld { handle: 5, name: "minecraft:overworld", made: made, file: file.copy() },
+        OwnWorld { handle: 6, name: "minecraft:the_nether", made: made, file: path.join(dir, "none") },
+        OwnWorld { handle: 7, name: "minecraft:the_end", made: made, file: "" },
+    ]
+    let facts = Shared(ServerFacts { worlds: worlds })
+    var h = ServiceHost.new(dir.copy(), "{dir}/plugins", 7, false, Snapshot {})
+    check(h.own_world_uuid(5) == none, String("before the server said what worlds it has"))
+    h.facts = some(facts.copy())
+    h.player_files = PlayerFileTape { recording: true }
+    check(h.own_world_uuid(5) == some(left) and h.own_world_uuid(6) == some(made) and h.own_world_uuid(7) == some(made) and h.own_world_uuid(8) == none, "from the file, or made")
+    remove_file(file)!
+    check(h.own_world_uuid(5) == some(left), "asked again: it's the same while the server runs")
+    let kept = h.player_files.kept.copy()
+    check(kept.len() == 3, "each world's is recorded once: {kept.len()}")
+    h.stop()
+
+    // The file has gone, and the replay's plugin gets what the recording's did.
+    var again = ServiceHost.new(dir.copy(), "{dir}/plugins", 7, true, Snapshot {})
+    again.facts = some(facts.copy())
+    again.player_files = PlayerFileTape { replay: some(kept.copy()) }
+    check(again.own_world_uuid(5) == some(left) and again.own_world_uuid(6) == some(made) and again.own_world_uuid(7) == some(made), "a replay's UUIDs are the recording's")
+    check(again.player_files.mismatch == none and again.player_files.next == 3, "it asked for what was recorded")
+    again.stop()
+    // One that asks in another order isn't doing what was recorded.
+    var other = ServiceHost.new(dir.copy(), "{dir}/plugins", 7, true, Snapshot {})
+    other.facts = some(facts)
+    other.player_files = PlayerFileTape { replay: some(kept) }
+    _ = other.own_world_uuid(6)
+    check((other.player_files.mismatch.copy() ?? "").contains("minecraft:the_nether/uid.dat out of order"), "a replay that asks in another order says so")
+    other.stop()
+}
+
 pub fn main() {
     let dir = temp_dir()!
+    world_ids(dir)
     aborted(dir)
     permissions()
     config(dir.copy())
@@ -2195,6 +2391,7 @@ pub fn main() {
     mob_services()
     resource_arguments()
     commands()
+    replaced_commands()
     sibling_kinds()
     message_argument_names()
     deterministic()

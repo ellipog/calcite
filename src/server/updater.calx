@@ -44,7 +44,7 @@ import server.i18n.{
 }
 import server.plugin_set.{BACKUPS, InstallProblem, PluginPaths, RemoveProblem, free_path, install_verified, mark_restore, note_build, note_newer_build, own_bundle, remove as remove_plugin, restore_pending, rollback_plugins_only, rollback_point, snapshot, unmark_restore, update_rollback_point}
 import server.commands.{PluginAsk}
-import server.plugin_store.{HostPlugin, InstalledPlugin, Installation, PlanProblem, PluginState, Row, Shelf, Step, StoreLine, StoreNames, browse_lines, changed_since, files_of, host_plugin, info_lines, installed_plugins, list_lines, names_row, plain_line, plan_install, plan_update, release_asks_for, release_name, search_lines, shown, slot, standing, update_lines}
+import server.plugin_store.{HostPlugin, InstalledPlugin, Installation, PlanProblem, PluginState, Row, Shelf, Step, StoreLine, StoreNames, browse_lines, changed_since, files_of, held_back, host_plugin, info_lines, installed_plugins, list_lines, names_row, plain_line, plan_install, plan_update, release_asks_for, release_name, search_lines, shown, slot, standing, update_lines}
 import server.log.{Level, Log, Look}
 import std.bytes.{hex}
 import std.env.{os}
@@ -77,6 +77,8 @@ pub const MAX_ARCHIVE_BYTES: usize = 134217728
 
 /// Maximum `releases.json` or `SHA256SUMS` response size (2 MiB).
 const MAX_META_BYTES: usize = 2097152
+/// The name a Windows release's program looks for its PDB by.
+const PROGRAM_PDB: str = "calcite.pdb"
 
 /// One release entry listed under a Minecraft version line.
 pub struct BuildEntry {
@@ -430,6 +432,25 @@ pub fn no_prev_library_path(exe_path: String) -> String {
     return "{library_path(exe_path)}.prev-none"
 }
 
+/// The program's PDB beside `exe_path`, where a Windows release puts it: the only place a trace
+/// there gets its names and lines from. Windows looks for it by this name whatever the program is
+/// called, and passes over one from another build (CAL-2670).
+pub fn symbols_path(exe_path: String) -> String {
+    let dir = path.parent_dir(exe_path) ?? String(".")
+    return path.join(dir, PROGRAM_PDB)
+}
+
+/// Where an update keeps the PDB of the program it replaced, for `rollback_binary`.
+pub fn prev_symbols_path(exe_path: String) -> String {
+    return "{symbols_path(exe_path)}.prev"
+}
+
+/// Where an update stages the release's PDB, and where it stays till the next start puts it in: the
+/// server running till then prints its traces from the one there.
+pub fn staging_symbols_path(exe_path: String) -> String {
+    return "{symbols_path(exe_path)}.new"
+}
+
 /// There while a swap runs, so a start after one that was cut short can finish or undo it.
 pub fn swap_journal_path(exe_path: String) -> String {
     return "{exe_path}.swapping"
@@ -484,15 +505,18 @@ fn is_program_name(name: String) -> bool {
     return name == "calcite" or name == "calcite.exe"
 }
 
-// The program from a release archive, and the Wasmtime library when the archive has one.
+// The program from a release archive, and the Wasmtime library and the program's PDB when the
+// archive has them.
 struct ReleaseFiles {
     program: List<u8>
     library: List<u8>?
+    symbols: List<u8>?
 }
 
 fn read_release(archive_bytes: own List<u8>, is_zip: bool, library: str) -> ReleaseFiles ! String {
     var program: List<u8>? = none
     var lib: List<u8>? = none
+    var symbols: List<u8>? = none
     if is_zip {
         let z = match Zip.open(archive_bytes) {
             ok(v) => v,
@@ -506,13 +530,16 @@ fn read_release(archive_bytes: own List<u8>, is_zip: bool, library: str) -> Rele
                 let name = base_name(e.name.copy())
                 let want_program = program == none and is_program_name(name.copy())
                 let want_library = lib == none and name == library
-                if want_program or want_library {
+                let want_symbols = symbols == none and name == PROGRAM_PDB
+                if want_program or want_library or want_symbols {
                     match z.read(i) {
                         ok(data) => {
                             if want_program {
                                 program = some(data)
-                            } else {
+                            } else if want_library {
                                 lib = some(data)
+                            } else {
+                                symbols = some(data)
                             }
                         },
                         err(err_msg) => fail ("can't read {e.name} from zip: {err_msg}"),
@@ -536,6 +563,8 @@ fn read_release(archive_bytes: own List<u8>, is_zip: bool, library: str) -> Rele
                     program = some(t.read(i))
                 } else if lib == none and name == library {
                     lib = some(t.read(i))
+                } else if symbols == none and name == PROGRAM_PDB {
+                    symbols = some(t.read(i))
                 }
             }
             i += 1
@@ -550,7 +579,7 @@ fn read_release(archive_bytes: own List<u8>, is_zip: bool, library: str) -> Rele
             fail ("the release's {library} is empty")
         }
     }
-    return ReleaseFiles { program: data, library: lib }
+    return ReleaseFiles { program: data, library: lib, symbols: symbols }
 }
 
 // Writes `data` to `out_path` and returns once it's on the disk, so a rename of it after a power
@@ -586,34 +615,55 @@ pub fn extract_binary(archive_bytes: own List<u8>, is_zip: bool, out_path: Strin
 }
 
 /// Extracts a release archive's program to `staging_binary_path(exe_path)` and, when the archive
-/// has one, its Wasmtime library to `staging_library_path(exe_path)`. Returns whether it had the
-/// library.
+/// has them, its Wasmtime library to `staging_library_path(exe_path)` and its PDB to
+/// `staging_symbols_path(exe_path)`. Returns whether it had the library.
 pub fn extract_release(archive_bytes: own List<u8>, is_zip: bool, exe_path: String) -> bool ! String {
     let files = try read_release(archive_bytes, is_zip, library_name())
     return try stage_release(files, exe_path)
 }
 
 fn stage_release(files: own ReleaseFiles, exe_path: String) -> bool ! String {
-    let staged_exe = staging_binary_path(exe_path.copy())
     let staged_lib = staging_library_path(exe_path.copy())
+    let staged_pdb = staging_symbols_path(exe_path.copy())
+    // One waiting for a start that hasn't come is the PDB of the program this release replaces, so
+    // it goes in now, for the swap to keep.
+    place_symbols(exe_path.copy())
     _ = try drop_file(staged_lib.copy())
+    _ = try drop_file(staged_pdb.copy())
     let lib = files.library
-    _ = try write_staged(staged_exe.copy(), files.program, true)
-    let library = lib else return false
-    match write_staged(staged_lib.copy(), library, false) {
-        ok(_) => return true,
+    let symbols = files.symbols
+    // The program goes first: a staged PDB with no staged program is one whose program is in
+    // already (`place_symbols`).
+    _ = try write_staged(staging_binary_path(exe_path.copy()), files.program, true)
+    match stage_beside(lib, staged_lib, symbols, staged_pdb) {
+        ok(had_library) => return had_library,
         err(e) => {
-            match remove_file(staged_exe) {
-                ok => {},
-                err(_) => {},
-            }
-            match remove_file(staged_lib) {
-                ok => {},
-                err(_) => {},
-            }
+            forget_staged(exe_path)
             fail e
         },
     }
+}
+
+// Clears a release that was staged and won't go in. Its program stays when its PDB can't go, as
+// `place_symbols` would take that one for the PDB of the program there.
+fn forget_staged(exe_path: String) {
+    let staged_pdb = staging_symbols_path(exe_path.copy())
+    forget_file(staged_pdb.copy())
+    if not is_file(staged_pdb) { forget_file(staging_binary_path(exe_path.copy())) }
+    forget_file(staging_library_path(exe_path))
+}
+
+// Stages what goes in beside a release's program. Returns whether it had the library.
+fn stage_beside(library: own List<u8>?, staged_lib: String, symbols: own List<u8>?, staged_pdb: String) -> bool ! String {
+    var had_library = false
+    if let l = library {
+        _ = try write_staged(staged_lib, l, false)
+        had_library = true
+    }
+    if let s = symbols {
+        _ = try write_staged(staged_pdb, s, false)
+    }
+    return had_library
 }
 
 /// Checks whether the folder containing `exe_path` is writable before downloading an archive.
@@ -778,8 +828,7 @@ fn run_swap(exe_path: String, mode: str, step: LibraryStep) -> String? ! String 
     match write_journal(exe_path.copy(), mode, step) {
         ok(_) => {},
         err(e) => {
-            forget_file(staging_binary_path(exe_path.copy()))
-            forget_file(staging_library_path(exe_path))
+            forget_staged(exe_path)
             fail e
         },
     }
@@ -821,6 +870,41 @@ fn swap_steps(exe_path: String, step: LibraryStep) -> bool ! String {
         _ = try keep_live(exe_path.copy(), exe_kept, true)
     }
     return try move_file(staging_binary_path(exe_path.copy()), exe_path)
+}
+
+// Puts a staged PDB in once its program is, in place of the one there. A program that has that one
+// open can stop it, such as a debugger. Then it stays staged and the next start tries again. Nothing
+// but the names in a trace hangs on it, so an update, a rollback or a start never fails over it.
+fn place_symbols(exe_path: String) {
+    let staged = staging_symbols_path(exe_path.copy())
+    if not is_file(staged.copy()) or is_file(staging_binary_path(exe_path.copy())) {
+        return
+    }
+    let live = symbols_path(exe_path)
+    match drop_file(live.copy()) {
+        ok(_) => {},
+        err(_) => return,
+    }
+    match move_file(staged, live) {
+        ok(_) => {},
+        err(_) => {},
+    }
+}
+
+// Keeps the PDB of the program an update replaced, for a rollback. It's copied, as that one stays
+// where it is till the next start (`place_symbols`). Where the release had none, it stays for good,
+// so there's none to put back.
+fn keep_symbols(exe_path: String) {
+    let live = symbols_path(exe_path.copy())
+    let prev = prev_symbols_path(exe_path.copy())
+    if not is_file(staging_symbols_path(exe_path)) or not is_file(live.copy()) {
+        forget_file(prev)
+        return
+    }
+    match copy_file(live, prev.copy(), false) {
+        ok(_) => {},
+        err(_) => forget_file(prev),
+    }
 }
 
 // Puts `kept` back at `live` in place of what's there.
@@ -883,7 +967,8 @@ pub fn swap_mixed(exe_path: String) -> bool {
 /// it was, but marks it at `update_undone_path` so a rollback doesn't go back past the program
 /// there; so does an `undo` from an older build, which may have been an update's. A swap that
 /// finishes clears that mark. Each step is skipped once done, so a settle cut short can run
-/// again. None when no swap was under way.
+/// again. The new program's PDB stays staged for `settle_update` (CAL-2670). None when no swap was
+/// under way.
 pub fn settle_swap(exe_path: String) -> Settled? ! String {
     let found = try read_journal(exe_path.copy())
     let (mode, step) = found else return none
@@ -910,6 +995,8 @@ pub fn settle_swap(exe_path: String) -> Settled? ! String {
             _ = try drop_file(staged_lib.copy())
             _ = try drop_file(lib.copy())
         }
+        // The PDB there was never touched. One staged that can't go doesn't stop the undo.
+        forget_file(staging_symbols_path(exe_path.copy()))
         _ = try drop_file(staged_exe)
         if not is_file(exe_path.copy()) and is_file(exe_kept.copy()) {
             _ = try move_file(exe_kept.copy(), exe_path.copy())
@@ -954,6 +1041,7 @@ pub fn settle_swap(exe_path: String) -> Settled? ! String {
             _ = try drop_file(prev_lib)
             _ = try drop_file(none_before)
         }
+        keep_symbols(exe_path)
         // The `.prev` pair is now the one this update replaced.
         _ = try drop_file(undone_mark)
     }
@@ -966,7 +1054,9 @@ pub fn settle_swap(exe_path: String) -> Settled? ! String {
 /// stop before it touches plugins. A cold start finishes or undoes an update's swap that was cut
 /// short (CAL-1915); one that fails but leaves the pair matching lets the server start. A hot
 /// restart's new process (`handed_over`) leaves the swap to the old server, whose updater may still
-/// be running, and stops where the pair may be mixed, so the old server runs on (CAL-1732).
+/// be running, and stops where the pair may be mixed, so the old server runs on (CAL-1732). Once
+/// settled, a cold start puts in the PDB the last update or rollback staged: Windows, the one
+/// system with one, has no hot restart (CAL-2670).
 pub fn settle_update(exe: String, handed_over: bool, loc: Locale, out: mut Log) -> bool {
     if handed_over {
         if swap_mixed(exe.copy()) {
@@ -983,6 +1073,7 @@ pub fn settle_update(exe: String, handed_over: bool, loc: Locale, out: mut Log) 
                     Settled.Finished => out.write("Server thread", Level.Info, updater_swap_finished(loc, exe), Look.Plain),
                 }
             }
+            place_symbols(exe)
         },
         err(e) => {
             out.write("Server thread", Level.Error, updater_swap_settle_failed(loc, exe.copy(), e), Look.Plain)
@@ -1000,7 +1091,8 @@ pub fn settle_update(exe: String, handed_over: bool, loc: Locale, out: mut Log) 
 /// library they replace as `.prev` for `rollback_binary`. A failure part way puts the old pair
 /// back. A running program and a loaded library keep running from the files they opened: on Linux
 /// and macOS the new files are renamed over them, and on Windows the old ones are renamed aside
-/// first (CAL-1915).
+/// first (CAL-1915). A PDB staged at `staging_symbols_path(exe_path)` stays there till the next
+/// start (CAL-2670).
 pub fn swap_in_release(exe_path: String, library: bool) -> Swapped ! String {
     let step = if not library {
         LibraryStep.Leave
@@ -1046,6 +1138,16 @@ pub fn rollback_binary(exe_path: String, past_undone: bool = false) -> String? !
             forget_file(staged_lib)
             fail e
         },
+    }
+    // One still staged is the PDB of the program going out.
+    let staged_pdb = staging_symbols_path(exe_path.copy())
+    forget_file(staged_pdb.copy())
+    let prev_pdb = prev_symbols_path(exe_path.copy())
+    if is_file(prev_pdb.copy()) {
+        match copy_file(prev_pdb, staged_pdb.copy(), false) {
+            ok(_) => {},
+            err(_) => forget_file(staged_pdb),
+        }
     }
     return try run_swap(exe_path, "rollback", step)
 }
@@ -1567,7 +1669,6 @@ pub struct UpdaterSetup {
     pub world_dir: String
     pub backups_dir: String
     pub auto_update: String
-    pub auto_upgrade: bool
     pub initial_delay_ms: u64
     pub check_interval_ms: u64
     pub current_version: String
@@ -1933,7 +2034,10 @@ impl UpdaterWorker {
         var left = List<PlanProblem>()
         if let wanted = asked {
             match plan_install(index, shelf, disk, wanted.copy()) {
-                ok(plan) => steps = plan,
+                ok(plan) => {
+                    steps = plan
+                    left = held_back(shelf, steps, wanted.copy())
+                },
                 err(p) => refused = some(p),
             }
         } else {
@@ -1946,7 +2050,11 @@ impl UpdaterWorker {
             }
         }
         if let p = refused {
-            let level = if let PlanProblem.Newest(_, _) = p { Level.Info } else { Level.Error }
+            let level = match p {
+                PlanProblem.Newest(_, _) => Level.Info,
+                PlanProblem.NeedsNewer(_, _) => if asked == none { Level.Warn } else { Level.Error },
+                _ => Level.Error,
+            }
             self.say(true, |loc| [plain_line(p.words(loc), level)])
             return
         }
@@ -2707,13 +2815,13 @@ pub struct Updater {
 
 impl Updater {
     /// Spawns the background updater thread with default endpoints for the running binary.
-    pub fn start(exe_path: String, world_dir: String, auto_update: String, auto_upgrade: bool) -> Updater {
-        return Updater.start_in(exe_path, world_dir, auto_update, auto_upgrade, Locale.En, DirectorySettings {}, Settings {})
+    pub fn start(exe_path: String, world_dir: String, auto_update: String) -> Updater {
+        return Updater.start_in(exe_path, world_dir, auto_update, Locale.En, DirectorySettings {}, Settings {})
     }
 
     /// Spawns the background updater thread with default endpoints, `locale`, and the plugin
     /// directory that calcite.properties' settings in `plugins` pick.
-    pub fn start_in(exe_path: String, world_dir: String, auto_update: String, auto_upgrade: bool, locale: Locale, plugins: DirectorySettings, plugin_settings: Settings, restarting: bool = false, test_port: u16? = none) -> Updater {
+    pub fn start_in(exe_path: String, world_dir: String, auto_update: String, locale: Locale, plugins: DirectorySettings, plugin_settings: Settings, restarting: bool = false, test_port: u16? = none) -> Updater {
         let setup = UpdaterSetup {
             manifest_url: if let port = test_port { "http://127.0.0.1:{port}/api/releases.json" } else { String(DEFAULT_MANIFEST_URL) },
             release_base: if let port = test_port { "http://127.0.0.1:{port}/releases/download" } else { String(DEFAULT_RELEASE_BASE) },
@@ -2721,7 +2829,6 @@ impl Updater {
             world_dir: world_dir.copy(),
             backups_dir: String(BACKUPS),
             auto_update: auto_update.copy(),
-            auto_upgrade: auto_upgrade,
             initial_delay_ms: AUTO_CHECK_INITIAL_MS,
             check_interval_ms: AUTO_CHECK_INTERVAL_MS,
             current_version: game_version(),

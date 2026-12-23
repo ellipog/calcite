@@ -15,7 +15,7 @@ Sends a message to one of the plugin's own instances, delivered at the barrier. 
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 92 | 1.0 | region, global, net | none | `core` | version-resilient |
+| 92 | 1.0 | region, global, net, server | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_message_send(uint64_t ctx, uint32_t target, uint64_t key, uint32_t channel, const uint8_t* payload_ptr, size_t payload_len, uint32_t flags);
@@ -37,7 +37,7 @@ Sends a message to another plugin's global instance, delivered at the barrier.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 93 | 1.0 | region, global | `messaging` | `core` | version-resilient |
+| 93 | 1.0 | region, global, server | `messaging` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_message_send_plugin(uint64_t ctx, const uint8_t* plugin_ptr, size_t plugin_len, uint32_t channel, const uint8_t* payload_ptr, size_t payload_len);

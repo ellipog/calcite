@@ -17,25 +17,27 @@ import java.uuid.{Uuid}
 import nbt.tag.{CompoundScan, DEFAULT_QUOTA, Tag}
 import plugin.carry.{MAX_CHUNK_HANDLES}
 import plugin.abi_v1.{
-    ABI_VERSION, AbiHandle, CtxToken, DATA_OWNER_CHUNK, DATA_OWNER_ENTITY, DATA_OWNER_GLOBAL, DATA_OWNER_PLAYER,
+    ABI_VERSION, AbiHandle, CAP_WHOLE_WORLD, CtxToken, DATA_OWNER_CHUNK, DATA_OWNER_ENTITY, DATA_OWNER_GLOBAL, DATA_OWNER_PLAYER,
     DATA_OWNER_WORLD, FEATURES_ALL, HANDLE_CHUNK, HANDLE_COMMAND, HANDLE_ENTITY, HANDLE_PLAYER, HANDLE_RPC_METHOD, HANDLE_SERVICE, HANDLE_TASK,
     HANDLE_WORLD, HostV1, Invocation, LIFETIME_SAVED, LIFETIME_SESSION, MESSAGE_TARGET_CHUNK, MESSAGE_TARGET_ENTITY, MESSAGE_TARGET_GLOBAL,
     MESSAGE_TARGET_PLAYER, PLUGIN_EVENT_BASE, SCOPE_REGION, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_BUDGET_EXCEEDED, STATUS_CONFLICT,
     STATUS_DENIED, STATUS_INTERNAL, STATUS_IO_ERROR, STATUS_NOT_FOUND, STATUS_OK, STATUS_STALE_HANDLE, STATUS_WRONG_PHASE, TASK_OWNER_CHUNK,
     TASK_OWNER_ENTITY, TASK_OWNER_GLOBAL, TASK_OWNER_PLAYER,
 }
-import plugin.async_io.{AsyncIo, Completion, IoQueue, IoTape, MemoryTape}
+import plugin.async_io.{AsyncIo, Completion, IoQueue, IoTape, MemoryTape, OpSeen}
 import plugin.packs.{listed, pack_address}
 import plugin.abi_v1.{Uuid as PluginUuid}
+import std.fs.{is_file, read_part}
 import plugin.commands.{ArgumentParsers, CommandRegistry, VanillaParsers}
 import plugin.config.{PluginConfig}
+import plugin.data_folder.{Answer as FolderAnswer, Ask as FolderAsk, DataFolders}
 import plugin.manifest.{ID_MAX, Version, VersionReq, id_problem}
-import plugin.permissions.{Answer, PermissionProvider, Permissions, RegionCache, valid_node}
+import plugin.permissions.{Answer, PermissionProvider, Permissions, RegionCache, default_allows, valid_node}
 import plugin.rpc_methods.{RpcMethod, RpcMethods}
 import plugin.services.{Clock, Delivery, Finder, Firing, Follows, Message, Place, Post, Randoms, Scheduler, Target, TaskBatch}
 import plugin.storage.{DataFiles, DiskFiles, Owner, Pending, RegionalWrites, SetAside, Store}
 import plugin.text.{checked_wire, component_bytes, component_tag, markup as parse_markup, read_component}
-import plugin.virtual.{Draft, VirtualTable, object_handle, object_id, read_spec}
+import plugin.virtual.{Draft, VirtualTable, object_handle, object_id, read_spec_with}
 import registry.components.{ItemCodecs}
 import registry.registries.{Registries, builtin_registries}
 import server.link.{PlayerFileInput, PlayerFileTape}
@@ -162,6 +164,26 @@ pub interface World {
 
     /// The name of the world `handle` names, or `none`.
     fn world_name(self, handle: u64) -> String?
+}
+
+/// What the server says of itself to plugins that ask, as Bukkit's do (CAL-2839).
+pub struct ServerFacts {
+    pub online_mode: bool = false
+    pub max_players: i32 = 0
+    pub level_name: String = ""
+    /// The operators and their levels, online or not.
+    pub ops: List<(Uuid, i32)> = []
+    pub worlds: List<OwnWorld> = []
+}
+
+/// A world as `world_uuid` needs it (CAL-2839).
+pub struct OwnWorld {
+    pub handle: u64
+    pub name: String
+    /// Its own UUID where Bukkit left none, and the file Bukkit would have left it in, empty where the
+    /// world isn't on a disk.
+    pub made: Uuid
+    pub file: String
 }
 
 /// The server's players as the services see them at the start of a tick: each player's handle,
@@ -617,6 +639,17 @@ pub struct ServiceHost {
     pub console: List<String>
     pub broadcasts: List<Broadcast> = []
     pub player_files: PlayerFileTape = PlayerFileTape {}
+    /// The folder of the players' saved data, once the server knows it, and the players known to
+    /// have some: those it was asked of, and those who have been here since it started, whose save
+    /// may still be on its way to the disk (CAL-2839).
+    pub players_folder: String? = none
+    pub visited: Set<Uuid> = Set<Uuid>()
+    /// What the server says of itself, once it knows (CAL-2839).
+    pub facts: Shared<ServerFacts>? = none
+    // Each world's own UUID, by its name, once a plugin asked.
+    world_uuids: Map<String, Uuid> = Map<String, Uuid>()
+    /// The folders plugins read and write at once (CAL-2839).
+    pub folders: DataFolders
     files: DiskFiles
     world: dyn World
     // The entity the call under way names, by its handle and UUID, set around each such call.
@@ -627,6 +660,9 @@ pub struct ServiceHost {
     attached: Set<Owner> = Set<Owner>()
     fresh: List<Owner> = []
     unseen: List<(Owner, i64)> = []
+    // The entities that got their first saved records of a plugin since they were last looked for,
+    // which take them along if they never come, as one a call spawned that its world refused.
+    born: List<(String, Uuid)> = []
     // A world went, and its entities may have gone with it untold.
     recheck: bool = false
     chunks: List<(String, i32, i32)> = []
@@ -718,10 +754,10 @@ impl ServiceHost {
     }
 
     /// Stages call `ctx`'s new packet-only object of `kind`, read from `bytes` with `states`
-    /// block states, in one of `worlds` where the call knows them.
-    pub fn stage_virtual_create(mut self, ctx: CtxToken, kind: u32, bytes: List<u8>, states: u32, worlds: List<String>?, out: mut AbiHandle) -> i32 {
+    /// block states and the items' codecs `items`, in one of `worlds` where the call knows them.
+    pub fn stage_virtual_create(mut self, ctx: CtxToken, kind: u32, bytes: List<u8>, states: u32, worlds: List<String>?, items: Shared<ItemCodecs>?, out: mut AbiHandle) -> i32 {
         if not self.has_call(ctx.slot()) { return STATUS_INTERNAL }
-        let spec = match read_spec(kind, bytes, states, none) {
+        let spec = match read_spec_with(kind, bytes, states, none, items) {
             ok(s) => s,
             err(s) => return s,
         }
@@ -747,7 +783,7 @@ impl ServiceHost {
     }
 
     /// Stages call `ctx`'s change to `object` from `bytes`, as `stage_virtual_create` reads them.
-    pub fn stage_virtual_update(mut self, ctx: CtxToken, object: AbiHandle, bytes: List<u8>, states: u32, worlds: List<String>?) -> i32 {
+    pub fn stage_virtual_update(mut self, ctx: CtxToken, object: AbiHandle, bytes: List<u8>, states: u32, worlds: List<String>?, items: Shared<ItemCodecs>?) -> i32 {
         let id = object_id(object) else return STATUS_BAD_HANDLE
         if not self.has_call(ctx.slot()) { return STATUS_INTERNAL }
         let plugin = self.plugin_of(ctx)
@@ -756,7 +792,7 @@ impl ServiceHost {
         if let c = mut self.calls[i] {
             draft = c.virtuals.take() ?? Draft {}
         }
-        let status = self.update_virtual(plugin, mut draft, id, bytes, states, worlds)
+        let status = self.update_virtual(plugin, mut draft, id, bytes, states, worlds, items)
         if draft.take_over_total() { self.warn_over_total(plugin) }
         if let c = mut self.calls[i] {
             c.virtuals = some(draft)
@@ -776,12 +812,12 @@ impl ServiceHost {
         self.over_total.push(plugin.copy())
     }
 
-    fn update_virtual(self, plugin: String, draft: mut Draft, id: u64, bytes: List<u8>, states: u32, worlds: List<String>?) -> i32 {
+    fn update_virtual(self, plugin: String, draft: mut Draft, id: u64, bytes: List<u8>, states: u32, worlds: List<String>?, items: Shared<ItemCodecs>?) -> i32 {
         let (kind, before) = match self.virtuals.before_update(plugin, draft, id) {
             ok(b) => b,
             err(s) => return s,
         }
-        let spec = match read_spec(kind, bytes, states, some(before)) {
+        let spec = match read_spec_with(kind, bytes, states, some(before), items) {
             ok(s) => s,
             err(s) => return s,
         }
@@ -839,7 +875,8 @@ impl ServiceHost {
     pub fn register_command<T: ArgumentParsers>(mut self, ctx: CtxToken, spec: List<u8>, out: mut AbiHandle, definitions: T) -> i32 {
         let plugin = self.plugin_of(ctx)
         let h = handle_of(HANDLE_COMMAND, u64(self.next_command))
-        let (status, why) = self.commands.register_with(plugin, h.raw, spec, definitions)
+        let whole = self.has_capability(ctx, CAP_WHOLE_WORLD) == 1
+        let (status, why) = self.commands.register_with(plugin, h.raw, spec, definitions, whole)
         if status != STATUS_OK {
             if let w = why {
                 self.logs.push((plugin, 3, w))
@@ -875,6 +912,7 @@ impl ServiceHost {
             io: AsyncIo.new(plugins.copy(), replays),
             logs: [],
             console: [],
+            folders: DataFolders.new(plugins, replays),
             files: DiskFiles { root: universe.copy(), replay: replays },
             world: world,
             provider: none,
@@ -910,7 +948,7 @@ impl ServiceHost {
         self.plugins.insert(id.copy(), Plugin { folder: folder.copy(), config: config, granted: granted })
         let data = file_input(self.files, Owner.Global.file(id), mut tape)
         let loaded = self.store.load(data, id, Owner.Global)
-        if not self.files.replay { self.store.find_entities(self.files, id) }
+        if not self.files.replay { self.store.find_entities(self.files) }
         return problem ?? loaded
     }
 
@@ -951,6 +989,7 @@ impl ServiceHost {
             queue.drop_plugin(id)
         }
         self.io.drop_plugin(id)
+        self.folders.drop_plugin(id)
         self.randoms.forget(id)
         self.drop_events(id)
         self.virtuals.drop_plugin(id)
@@ -1038,6 +1077,7 @@ impl ServiceHost {
     /// `let_go` keeps the new version's where it took over.
     pub fn set_aside(mut self, id: String) -> Aside? {
         if not self.io.hold_reload() { return none }
+        self.folders.hold()
         self.invalidate_calls(id)
         var aside = Aside {
             commands: self.commands.copy(),
@@ -1085,6 +1125,7 @@ impl ServiceHost {
     pub fn put_back(mut self, id: String, aside: own Aside) {
         self.invalidate_calls(id)
         self.io.end_reload(id, aside.io, false)
+        self.folders.forget()
         self.commands.restore_plugin(id.copy(), aside.commands)
         self.rpc.restore_plugin(id.copy(), aside.rpc)
         self.permissions.restore_plugin(id.copy(), aside.permissions)
@@ -1124,6 +1165,7 @@ impl ServiceHost {
     /// version wrote as it loaded are saved now (CAL-2052).
     pub fn let_go(mut self, id: String, aside: own Aside) {
         self.io.end_reload(id, aside.io, true)
+        self.release_folders()
         for queue in mut self.queues.values() {
             queue.drop_plugin(id)
         }
@@ -1222,6 +1264,8 @@ impl ServiceHost {
                 }
             }
             self.recheck = not self.attached.is_empty()
+            // One spawned there just before may be in what the world saved.
+            self.born.clear()
         }
         self.left_all(gone)
         if let Owner.Player(who) = owner { self.virtuals.left(who) }
@@ -1265,7 +1309,8 @@ impl ServiceHost {
     /// Lets go of the entities and chunks that went since the last barrier, those `gone` has that
     /// `finder` doesn't find (CAL-2714). An entity that went for good takes its saved records with
     /// it. One that only unloaded keeps those, as a chunk does, and loses the rest, and one that
-    /// changed dimension keeps everything, as it's here again with the same UUID.
+    /// changed dimension keeps everything, as it's here again with the same UUID. One that never
+    /// came, as its world refused it, takes what was saved on it since along (CAL-2746).
     pub fn settle_owners(mut self, finder: dyn Finder, gone: Departures) {
         if self.attached.is_empty() and (gone.destroyed.is_empty() or not self.store.has_entities()) { return }
         var leaving = Set<Owner>()
@@ -1296,14 +1341,24 @@ impl ServiceHost {
             if not here(finder, owner) { self.unseen.push((owner.copy(), self.elapsed + ATTACH_WAIT)) }
         }
         self.fresh.clear()
+        var never = Set<Owner>()
         if not self.unseen.is_empty() {
             var waiting = List<(Owner, i64)>()
             for (owner, until) in self.unseen {
                 if leaving.contains(owner) or here(finder, owner) { continue }
-                if self.elapsed < until { waiting.push((owner.copy(), until)) } else { leaving.insert(owner.copy()) }
+                if self.elapsed < until { waiting.push((owner.copy(), until)) } else { never.insert(owner.copy()) }
             }
             self.unseen = waiting
         }
+        if not self.born.is_empty() {
+            var waiting = List<(String, Uuid)>()
+            for (plugin, id) in self.born {
+                let owner = Owner.Entity(id)
+                if never.contains(owner) { self.store.erase(plugin, id) } else if self.awaited(owner) { waiting.push((plugin.copy(), id)) }
+            }
+            self.born = waiting
+        }
+        for owner in never { leaving.insert(owner.copy()) }
         if not leaving.is_empty() { self.left_all(leaving) }
     }
 
@@ -1385,6 +1440,35 @@ impl ServiceHost {
     /// Limits the features this host gives, as `has_feature` and `check_call` see them.
     pub fn set_features(mut self, features: u64) {
         self.features = features
+    }
+
+    /// `permission_check` with `granted_to` for who has a node no plugin registered, given what the
+    /// permission provider said (CAL-2839). It isn't kept for the tick, as another caller's default
+    /// can differ.
+    pub fn permission_vote_default(self, player: AbiHandle, node: String, granted_to: u32, answer: Answer) -> i32 {
+        let has = match answer {
+            Answer.Granted => true,
+            Answer.Denied => false,
+            Answer.Default => default_allows(self.permissions.default_or(node, granted_to), self.world.op_level(player.raw)),
+        }
+        return if has { 1 } else { 0 }
+    }
+
+    /// The UUID of the player `player` names, for a permission provider to be asked about.
+    pub fn permission_subject(self, player: AbiHandle) -> Uuid ! i32 {
+        if not player.is(HANDLE_PLAYER) { fail STATUS_BAD_HANDLE }
+        let id = self.world.player_uuid(player.raw) else fail STATUS_STALE_HANDLE
+        return id
+    }
+
+    /// The operator level of the player `id`, whose handle is `online` where they're on the server.
+    pub fn op_level_of(self, id: Uuid, online: u64?) -> i32? {
+        if let raw = online { return some(self.world.op_level(raw)) }
+        let facts = self.facts else return none
+        for (op, level) in facts.value.ops {
+            if op == id { return some(level) }
+        }
+        return some(0)
     }
 
     /// Starts an invocation of `plugin` in `scope`, in region `region` for a region's, during its
@@ -1599,12 +1683,11 @@ impl ServiceHost {
         }
         if success {
             if let staged = call.staged.take() {
+                var asked = staged
                 if let r = call.region {
-                    self.queues[r].commit(staged)
-                } else {
-                    var direct = staged
-                    self.io.adopt(mut direct)
-                }
+                    self.io.expect(mut asked)
+                    self.queues[r].commit(asked)
+                } else { self.io.adopt(mut asked) }
             }
             if let writes = call.writes.take() {
                 if let r = call.region {
@@ -1687,18 +1770,30 @@ impl ServiceHost {
     pub fn inherit_work(mut self, global: u32, regions: List<(u32, u32)>, holding: bool) {
         if holding { self.task_origin = none }
         self.io.inherit(global, holding)
+        if holding { self.folders.hold() }
         for (region, serial) in regions { self.queues.insert(region, IoQueue.new(region, serial)) }
     }
 
     pub fn release_work(mut self) {
         self.task_origin = some(if self.elapsed > 0 { self.elapsed - 1 } else { 0 })
         self.io.release()
+        self.release_folders()
+    }
+
+    fn release_folders(mut self) {
+        for (id, why) in self.folders.release() { self.logs.push((id.copy(), 4, why.copy())) }
+    }
+
+    /// Does what the plugin of call `ctx` asks of its data folder (CAL-2839).
+    pub fn data_folder(mut self, ctx: CtxToken, ask: FolderAsk) -> FolderAnswer {
+        return self.folders.run(self.plugin_of(ctx), ask)
     }
 
     // Packet callbacks can schedule work before the global phase extracts due tasks.
     pub fn start_tick(mut self, elapsed: i64, game_time: i64, now_ms: i64) {
         self.elapsed = elapsed
         self.clock.begin(game_time, now_ms)
+        self.folders.begin_tick()
         for c in mut self.caches.values() {
             c.begin(u64.wrap(elapsed))
         }
@@ -1753,13 +1848,13 @@ impl ServiceHost {
         self.settle_tasks()
         self.commit_writes()
         self.settle_owners(finder, gone)
-        var io_regions = List<u32>()
-        for (r, _) in self.queues {
-            io_regions.push(r)
+        self.io.barrier(mut self.queues)
+        for (h, lost) in self.io.lost {
+            let (plugin, n) = lost
+            let sends = if n == 1 { String("Send") } else { "{n} sends" }
+            self.logs.push((plugin.copy(), 3, "{sends} on async operation {h} dropped at the barrier: the socket had closed"))
         }
-        for r in io_regions {
-            self.io.adopt(mut self.queues[r])
-        }
+        self.io.lost.clear()
         for p in mut self.plugins.values() {
             _ = p.config.barrier()
         }
@@ -1871,6 +1966,9 @@ impl ServiceHost {
         if lifetime == LIFETIME_SAVED and not self.reach_saved(plugin, o) { return STATUS_IO_ERROR }
         self.attach(o)
         if lifetime == LIFETIME_SAVED and self.region_of(ctx) == none and self.store.load(self.files, plugin, o) != none { return STATUS_IO_ERROR }
+        if let Owner.Entity(id) = o {
+            if lifetime == LIFETIME_SAVED and not self.store.has_records(plugin, o) { self.born.push((plugin.copy(), id)) }
+        }
         let ci = usize(ctx.slot())
         var writes: Pending? = none
         if let c = mut self.calls[ci] {
@@ -1941,6 +2039,71 @@ impl ServiceHost {
             return true
         }
         return self.store.load(self.files, plugin, owner) == none
+    }
+
+    /// The own UUID of the world `handle`: the one Bukkit left in `uid.dat`, or the one made for it.
+    /// None for a world that isn't there. What the file says is recorded the first time a plugin asks,
+    /// so a replay answers the same (CAL-2839).
+    pub fn own_world_uuid(mut self, handle: u64) -> Uuid? {
+        let facts = self.facts.copy() else return none
+        let at = facts.value.worlds.position(|w| w.handle == handle) else return none
+        let name = facts.value.worlds[at].name.copy()
+        if let known = self.world_uuids.get(name) { return some(known) }
+        let key = "worlds/{name}/uid.dat"
+        var left = List<u8>()
+        if self.player_files.replay != none {
+            let next = self.player_files.next
+            if next < self.player_files.replay!.len() and self.player_files.replay![next].key == key {
+                left = self.player_files.replay![next].data.copy()
+                self.player_files.next += 1
+            } else if self.player_files.mismatch == none {
+                self.player_files.mismatch = some("the replay read {key} out of order")
+            }
+        } else if not self.files.replay {
+            let file = facts.value.worlds[at].file.copy()
+            // One with another size isn't Bukkit's.
+            if not file.is_empty() {
+                if let ok(bytes) = read_part(file, 0, 17) {
+                    if bytes.len() == 16 { left = bytes }
+                }
+            }
+            if self.player_files.recording { self.player_files.kept.push(PlayerFileInput { key: key, data: left.copy() }) }
+        }
+        var id = facts.value.worlds[at].made
+        if left.len() == 16 {
+            var b: [u8; 16] = [0; 16]
+            for i in 0usize..16 { b[i] = left[i] }
+            id = Uuid.from_bytes(b)
+        }
+        self.world_uuids.insert(name, id)
+        return some(id)
+    }
+
+    /// Whether the player `id`, who isn't online, has saved data here (CAL-2839), none where a
+    /// replay can't tell. What the disk says is recorded, so a replay answers the same.
+    pub fn has_played(mut self, id: Uuid) -> bool? {
+        if self.visited.contains(id) { return some(true) }
+        let name = id.to_string()
+        let key = "players/data/{name}"
+        var there = false
+        if self.player_files.replay != none {
+            let next = self.player_files.next
+            if next >= self.player_files.replay!.len() or self.player_files.replay![next].key != key {
+                if self.player_files.mismatch == none {
+                    self.player_files.mismatch = some("the replay read player file {key} out of order")
+                }
+                return none
+            }
+            there = self.player_files.replay![next].data == [1u8]
+            self.player_files.next += 1
+        } else if self.files.replay {
+            return none
+        } else {
+            if let folder = self.players_folder { there = is_file(join(folder.copy(), "{name}.dat")) or is_file(join(folder, "{name}.dat_old")) }
+            if self.player_files.recording { self.player_files.kept.push(PlayerFileInput { key: key, data: [if there { 1u8 } else { 0u8 }] }) }
+        }
+        if there { self.visited.insert(id) }
+        return some(there)
     }
 
     fn session(self, player: u64?) -> (u64, Uuid)? {
@@ -2643,41 +2806,25 @@ impl HostV1 for ServiceHost {
 
     fn async_send(mut self, ctx: CtxToken, op: AbiHandle, data: List<u8>) -> i32 {
         let plugin = self.plugin_of(ctx)
+        let seen = self.see_op(ctx, plugin, op.raw)
         var q = self.queue_for(ctx)
-        // During probation a guarded region can also send on a socket an
-        // earlier call committed to its queue, before the barrier adopts it.
-        var prior: i32? = none
-        var prior_listening = false
-        if self.task_origin == none {
-            if let r = self.region_of(ctx) {
-                if let parent = self.queues.find(r) {
-                    prior = some(parent.staged_status(op.raw, self.io.owned(plugin, op.raw), some(plugin.copy())))
-                    prior_listening = parent.staged_listening(op.raw, plugin)
-                }
-            }
-        }
-        let status = self.io.send(mut q, plugin, op.raw, data, prior, prior_listening)
+        let status = self.io.send(mut q, plugin, op.raw, data, some(seen))
         self.put_queue(ctx, q)
         return status
     }
 
     fn async_result(mut self, ctx: CtxToken, op: AbiHandle, out: mut List<u8>) -> i32 {
-        let i = usize(ctx.slot())
-        if i < self.calls.len() {
-            if let call = self.calls[i] {
-                if let q = call.staged {
-                    let status = q.staged_status(op.raw, STATUS_OK)
-                    if status != STATUS_OK { return status }
-                }
-            }
-        }
-        return self.io.result(self.plugin_of(ctx), op.raw, mut out)
+        let plugin = self.plugin_of(ctx)
+        let seen = self.see_op(ctx, plugin, op.raw)
+        if seen.status != STATUS_OK { return seen.status }
+        return self.io.result(plugin, op.raw, mut out)
     }
 
     fn async_cancel(mut self, ctx: CtxToken, op: AbiHandle) -> i32 {
         let plugin = self.plugin_of(ctx)
+        let seen = self.see_op(ctx, plugin, op.raw)
         var q = self.queue_for(ctx)
-        let status = self.io.cancel(mut q, plugin, op.raw)
+        let status = self.io.cancel(mut q, plugin, op.raw, some(seen))
         self.put_queue(ctx, q)
         return status
     }
@@ -2690,6 +2837,22 @@ impl ServiceHost {
         let pack = self.io.packs.find(self.plugin_of(ctx), name) else fail STATUS_NOT_FOUND
         let url = pack_address(self.io.packs.base, host, port, proxied, pack.sha1) else fail STATUS_DENIED
         return url
+    }
+
+    // What the call `ctx` finds of its plugin's operation `handle`. The services' calls its outermost
+    // call has kept and it itself may have started or cancelled it without `io` knowing yet.
+    fn see_op(self, ctx: CtxToken, plugin: String, handle: u64) -> OpSeen {
+        var seen = self.io.see(plugin, handle)
+        if not self.has_call(ctx.slot()) { return seen }
+        let call = self.calls[usize(ctx.slot())] else return seen
+        if let kept = self.nested.find(call.root ?? ctx.slot()) {
+            for t in kept {
+                let earlier = self.calls[usize(t.slot())] else continue
+                if let q = earlier.staged { seen = q.see(plugin, handle, seen) }
+            }
+        }
+        if let q = call.staged { seen = q.see(plugin, handle, seen) }
+        return seen
     }
 
     // Native invocations cannot send to the driver's queue from the plugin heap.
@@ -2724,7 +2887,9 @@ impl ServiceHost {
                 c.dirty = true
             }
         } else if let r = self.region_of(ctx) {
-            self.queues.insert(r, queue)
+            var asked = queue
+            self.io.expect(mut asked)
+            self.queues.insert(r, asked)
         }
     }
 

@@ -20,7 +20,7 @@ capabilities = ["files", "net_http"]
 
 By default (`require-trusted-plugins=false`), any known capability listed in `plugin.toml` is granted unless listed under `deny` in `plugins/capabilities.toml`. When a plugin is automatically granted elevated capabilities (outside the 9 basic ones and not already granted by the operator), Calcite logs them at startup.
 
-Set `require-trusted-plugins=true` in `calcite.properties` for strict mode. In strict mode, 9 of the 28 capabilities are granted on request, and the other 19 require the operator to grant them in `plugins/capabilities.toml`, where `deny` revokes a capability:
+Set `require-trusted-plugins=true` in `calcite.properties` for strict mode. In strict mode, 9 of the 31 capabilities are granted on request, and the other 22 require the operator to grant them in `plugins/capabilities.toml`, where `deny` revokes a capability:
 
 ```toml
 [plugins.notes]
@@ -37,12 +37,13 @@ A plugin that asks for a capability it isn't granted still loads. The console na
 | Call | Budget |
 |---|---|
 | Most calls in a tick: events, commands, tasks | The tick budget, 10 ms by default, shared by the plugin's calls in the tick. Each call gets what the tick has left of it. |
+| The same calls of a plugin with [`hold_tick`](#plugins-that-may-be-slow), and those for what a client sent | 5 s, or a fifth of `crash-hang-seconds` or `max-tick-time` where that's less |
 | A call for what a client sent, such as a `"player_move"` handler, or a management client's call of a plugin's [RPC method](services.md#management-rpc-methods) | The tick budget for each call, with each client's calls held to a share of one more tick budget ([floods](events.md#floods)) |
 | A world generation stage | The worldgen budget, 500 ms by default, for each chunk stage |
 | A raw network hook's call for a packet the server sends | The tick budget, shared by the plugin's calls for packets the server sends in the tick, apart from its other calls ([raw packets](raw-packets.md#budget)) |
 | Another plugin's call of one of its [services](services.md#time) | The tick budget for each call, apart from its own calls in the tick, and no more than its caller has left less 1 ms |
 | A `"mob_ai"` [layer](providers.md#wraps) that the layer before it hands a call on to | What the plugin's tick budget has left, as for its other calls in the tick, and no more than its caller has left less 1 ms. Its time isn't charged to its caller. |
-| `on_load` and `on_unload` | 5 s |
+| `on_load`, `on_unload`, `on_reload`, and the `"server_started"` and `"server_stopping"` handlers | 5 s |
 
 Once a plugin's calls in a tick have spent its tick budget, its later calls in that tick are skipped, with no fault. Messages and tasks that run once aren't lost: they [wait for the next tick](tasks-and-messages.md#messages).
 
@@ -59,9 +60,17 @@ heap-mb = 512
 
 For a protocol translator, `frame-budget-ms` sets a separate limit for each incoming or outgoing frame and the close notice (1 to 60000 ms). A fresh install allows 20 ms per translator frame and 10 ms for ordinary tick work. If `frame-budget-ms` is absent, an explicit `tick-budget-ms` for this plugin still applies, followed by a non-default server tick limit. Incoming frames still count against the sending client's share. A translator fault still disconnects the client.
 
+### Plugins that may be slow
+
+Code written for Paper holds the server up while it works, and nothing stops it. A plugin converted from Java therefore asks for `hold_tick`. The server then waits up to 5 seconds for its calls in a tick instead of stopping one at 10 ms, and its tick deadline doesn't stop them either. A `tick-budget-ms` you give the plugin by name counts in place of the 5 seconds. Every other plugin keeps the budget it had.
+
+When such a plugin holds the server up for 50 ms or more in a tick, the log says for how long and in which handler, at most once in 10 seconds. A call that never ends is stopped after the 5 seconds, which is well before `crash-hang-seconds` restarts the server. Once these plugins have held a tick up for a second in all, their later calls in it are skipped, as after a spent budget.
+
+With `require-trusted-plugins=true`, `hold_tick` needs your grant or a trusted plugin. Without it the plugin still loads, on the usual 10 ms, and the console warns that it may stop working.
+
 ### What a budget measures
 
-A budget counts the CPU time the plugin's thread spends on the call, the host functions it calls included. Time the thread spends waiting to run, as when the machine is overloaded or swapping, doesn't count. A call that takes more than four times its budget in real time, and at least 50 ms, is over budget whatever its CPU time, so one that sleeps or waits on a lock or I/O still can't hold the tick up. A translator frame has at least 1 second of real time, since each one over budget disconnects a player.
+A budget counts the CPU time the plugin's thread spends on the call, the host functions it calls included. Time the thread spends waiting to run, as when the machine is overloaded or swapping, doesn't count. A call that takes more than four times its budget in real time, and at least 50 ms, is over budget whatever its CPU time, so one that sleeps or waits on a lock or I/O still can't hold the tick up. A translator frame has at least 1 second of real time, since each one over budget disconnects a player. Time spent in the [data folder](data-and-config.md#the-data-folder)'s calls counts toward neither.
 
 ### How a call is stopped
 
@@ -70,7 +79,7 @@ A budget counts the CPU time the plugin's thread spends on the call, the host fu
 
 ## Memory
 
-`plugin-heap-mb` in `calcite.properties` (256 MiB by default, 1 to 1024) or a plugin's own `heap-mb` caps its memory.
+`plugin-heap-mb` in `calcite.properties` (256 MiB by default, 1 to 1024) or a plugin's own `heap-mb` caps its memory. While `plugin-heap-mb` is 256, a plugin with [`hold_tick`](#plugins-that-may-be-slow) and no `heap-mb` of its own has 512.
 
 - **Native.** Each call runs in a heap of the plugin's own that holds up to the cap and is reset when the call returns. A call that fills it panics, which is a fault. What a plugin keeps between calls lives in the host, such as its [data and config](data-and-config.md), and in the registration handles it sets in `on_load`.
 - **WebAssembly.** The cap is on each instance's linear memory, which lasts between calls and never shrinks. The plugin's calls share one instance, and a terrain plugin has up to 16 more for its worldgen stages. The module can't grow its memory past the cap: a Calx plugin panics, which is a fault.
@@ -83,15 +92,24 @@ A call faults when:
 - it runs out of fuel or past its budget,
 - its `on_call` returns a negative status, except a service's or a handler's for another plugin's event, whose status goes back to its caller.
 
-All but a negative status write `crash-reports/plugin-<time>-<id>.txt`, laid out as vanilla's crash reports are. After a panic, a trap or a call stopped over its budget, a WebAssembly plugin's instance refuses every later call, which faults, until the plugin is reloaded, though its worldgen stages get a fresh instance. A native plugin's next call runs as usual.
+All but a negative status write `crash-reports/plugin-<time>-<id>.txt`, laid out as vanilla's crash reports are.
+
+A fault costs a plugin that one call, and its next call runs as usual. After a panic, a trap or a call stopped over its budget, a WebAssembly plugin gets a new instance for it:
+
+- What the host keeps stays: the plugin's records, tasks, handlers, commands, claims, services and handles, and whatever it's waiting for, such as a file.
+- What the module kept in its own memory between calls is gone. A Calx plugin keeps something there only if it uses `Global` from `std.memory`, which is then empty. In a C or Rust plugin every static goes back to its first value, and `on_load` doesn't run again to set it. Keep what has to last in a [record](data-and-config.md), and have the code that needs a cached value read it again when it isn't there. `on_unload` runs in the new instance too, so one that saves statics has to check first that they were loaded, or it writes their first values over the record.
+
+A plugin that asks for [`hold_tick`](#plugins-that-may-be-slow) isn't given a new instance after a fault. One converted from Java has everything it knows in that memory, so in a new instance it would do nothing and report no fault. Its later calls fault instead, until you reload it or the fault limit disables it.
+
+A plugin that [stores worlds](STORAGE.md) does so in an instance apart from its other calls. A fault in a storage call closes that instance, native or WebAssembly, and the server opens a new one.
 
 When a protocol translator faults on a frame, the line in the log and the report also say what it was working on: the packet, the player and the size of the packet's body, such as `in play/minecraft:container_set_content to Steve, 214312 bytes`. A packet from an older client is given by its number in that client's protocol.
 
-After `plugin-fault-limit` faults (5 by default) within `plugin-fault-window-seconds` (60 by default), the plugin is disabled: it's called no more, its heap is freed, and the terminal, the log and the operators in chat are told. It stays disabled until the server restarts, since `/plugin reload` takes only a running plugin. A plugin with world generation in flight is disabled once that settles.
+After `plugin-fault-limit` faults (5 by default) within `plugin-fault-window-seconds` (60 by default), the plugin is disabled: it's called no more, its heap is freed, and the terminal, the log and the operators in chat are told. It stays disabled until the server restarts, since `/plugin reload` takes only a running plugin. A plugin with world generation in flight is disabled once that settles. While the plugin that decides permissions is disabled, only operators of level 4 have plugins' permissions, unless `plugin-permission-fallback=true` is set.
 
 Set `plugin-fault-limit=0` to never disable a plugin for its faults, for example a translator that every player on an older version depends on. For one plugin, set `fault-limit` (0 to 1000) under `[plugins.<id>]` in `plugins/capabilities.toml`. It takes the place of the server's limit for that plugin.
 
-With a limit of 0, a call that faults is still stopped, and a client whose frame a translator faulted on is still disconnected. In each window, only the first 5 faults get a line in the log and a crash report. One line then says how many more there were. A WebAssembly plugin that has stopped answering after a panic keeps faulting until it's reloaded.
+With a limit of 0, a call that faults is still stopped, and a client whose frame a translator faulted on is still disconnected. In each window, only the first 5 faults get a line in the log and a crash report. One line then says how many more there were.
 
 ## Quarantine
 

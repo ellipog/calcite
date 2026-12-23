@@ -4,12 +4,12 @@ import command.dispatcher.{entity_types}
 import java.uuid.{Uuid as PlayerId}
 import plugin.abi_v1.{
     AbiHandle, CALL_KIND_TASK, EVENT_PLAYER_JOIN, HANDLE_PLAYER, HANDLE_WORLD, Location, PERMISSION_DEFAULT_EVERYONE,
-    PERMISSION_DEFAULT_NOBODY, PERMISSION_DEFAULT_OP_LEVEL_4, SCOPE_REGION, STATUS_BAD_ARGUMENT, STATUS_OK, Uuid,
+    PERMISSION_DEFAULT_NOBODY, PERMISSION_DEFAULT_OP_LEVEL_2, PERMISSION_DEFAULT_OP_LEVEL_4, SCOPE_REGION, STATUS_BAD_ARGUMENT, STATUS_OK, Uuid,
 }
 import plugin.bundle.{native_ext}
 import plugin.host.{PermissionSubject}
 import plugin.isolation.{Budget}
-import plugin.loader.{Notice, PluginHost, Settings}
+import plugin.loader.{Notice, PluginHost, ReloadAsked, Settings}
 import plugin.notices.{entries, ops_chat}
 import plugin.permissions.{Answer, Permissions, RegionCache}
 import plugin.service_host.{Snapshot}
@@ -27,16 +27,19 @@ import std.fs.{copy_dir_all, current_dir, is_dir, make_dir_all, remove_dir_all, 
 import std.net.{Net}
 import std.path.{join}
 import std.process.{Command, current_exe, which}
+import std.thread.{sleep}
+import std.time.{Instant}
 import test.play.{permission_adoption, permission_commands, typed_border_commands}
 import test.support.hostile.{Rig, answer, load_vanilla_data, open_server, packet, stopped, use_on}
+import test.support.plugin_compiler.{has_wasm_ld}
 import test.support.plugin_fixture.{build_plugin, fixture_runtimes}
 import world.pos.{BlockPos}
 
 fn sdk_provider() -> String {
     return String(#"
-import calcite.{AbiError, GlobalCtx, Player, RegionCtx, STATUS_BAD_ARGUMENT, TELEPORT_CAUSE_COMMAND, Vec3}
+import calcite.{AbiError, CALL_KIND_COMMAND, GlobalCtx, Player, RegionCtx, STATUS_BAD_ARGUMENT, TELEPORT_CAUSE_COMMAND, Vec3}
 import calcite.attrs.{command, on, override, plugin}
-import calcite.kit.{Event, Text, to_bytes}
+import calcite.kit.{CommandInput, Event, Part, Text, arg_spec, arg_text, command_spec, reply, suggest, to_bytes}
 import std.bytes
 import std.nbt.{Tag}
 
@@ -50,11 +53,57 @@ pub struct Policy {
     reject: Reject
     preprocess: Preprocess
     teleporting: Teleporting
+    edits: Edits
+    wand: Wand
+}
+
+@command("/wand")
+pub fn wand(_ctx: GlobalCtx) -> Text { return Text.plain("the wand is yours") }
+
+/// `//edit set` and `//edit undo`, told apart by the call's `path`.
+pub struct Edits {}
+
+impl Part for Edits {
+    fn part_load(ctx: GlobalCtx) ! AbiError {
+        for name in ["set", "undo"] {
+            let word = arg_spec("word", String("word"), LinkedMap<String, Tag>(), true)
+            _ = try ctx.command_register(command_spec([String("/edit"), String(name)], [word], -1, String(), "global"))
+        }
+        // An older server sends no path, and the name is then all there is.
+        var old = LinkedMap<String, Tag>()
+        old.insert("command", Tag.String("edit"))
+        let read = CommandInput.read(to_bytes(Tag.Compound(old)))!
+        assert(read.path.len() == 1 and read.path[0] == "edit", "an older server's path: {read.path}")
+    }
+
+    fn part_call(token: u64, kind: u32, target: u64, data: List<u8>) -> i32? {
+        _ = target
+        if kind != CALL_KIND_COMMAND { return none }
+        let cmd = CommandInput.read(data)!
+        if cmd.command != "/edit" { return none }
+        assert(cmd.path.len() == 2 and cmd.path[0] == "/edit", "the path {cmd.path}")
+        let second = cmd.path[1].copy()
+        let ctx = GlobalCtx { token: token }
+        if cmd.suggest != none {
+            suggest(ctx, ["{second}-more"])!
+        } else {
+            reply(ctx, Text.plain("{cmd.command} {second} ran with {arg_text(cmd, "word")!!}"), false)!
+        }
+        return some(0)
+    }
 }
 
 @on("command_preprocess")
 pub fn preprocess(token: u64, event: Event) ! AbiError {
     let Tag.String(line) = event.fields.find(String("command")) else return
+    // The second is no command's name with its slash.
+    for (from, to) in [("/edit set original", "/edit undo rewritten"), ("/edit set foreign", "/say foreign")] {
+        if line == from {
+            let ctx = GlobalCtx { token: token }
+            try ctx.event_set_field("command", to_bytes(Tag.String(String(to))))
+            return
+        }
+    }
     if event.player("player") == none {
         let ctx = GlobalCtx { token: token }
         if line == "say hook-console-original" {
@@ -132,6 +181,7 @@ pub fn check(ctx: RegionCtx, op: u32, input: List<u8>) -> List<u8> ! AbiError {
     for node in ["ranks.warps.spawn", "ranks.warps.open", "ranks.warps.open_after"] {
         if input[8..] == String(node).to_bytes() { return [2] }
     }
+    if input[8..] == String("ranks.warps.staff.open").to_bytes() { return [2] }
     if input[8..] == String("ranks.warps.refused").to_bytes() { fail AbiError { code: STATUS_BAD_ARGUMENT } }
     if input[8..] == String("ranks.warps.broken").to_bytes() { panic("broken check") }
     if input[8..] == String("ranks.blocked").to_bytes() {
@@ -233,7 +283,7 @@ fn typed_border_fixtures(prebuilt: String?, publish: String?) {
 
 fn events_only() -> String {
     return String(#"
-import calcite.{GlobalCtx, STATUS_MISSING_CAPABILITY}
+import calcite.{EVENT_FLAG_CANCELLABLE, EVENT_FLAG_WRITABLE, GlobalCtx, STATUS_MISSING_CAPABILITY}
 import calcite.attrs.{on, plugin}
 import calcite.kit.{Event, to_bytes}
 import std.nbt.{Tag}
@@ -244,11 +294,15 @@ pub struct EventsOnly {
 }
 
 @on("command_preprocess")
-pub fn preprocess(ctx: GlobalCtx, event: Event) {
+pub fn preprocess(token: u64, event: Event) {
+    let ctx = GlobalCtx { token: token }
     let Tag.String(line) = event.fields.find(String("command")) else return
     if line == "say hook-events-original" {
+        let flags = ctx.event_flags()!
         if let err(e) = ctx.event_set_field("command", to_bytes(Tag.String("say hook-events-rewritten"))) {
-            assert(e.code == STATUS_MISSING_CAPABILITY)
+            assert(e.code == STATUS_MISSING_CAPABILITY and flags == EVENT_FLAG_CANCELLABLE)
+        } else {
+            assert(flags == EVENT_FLAG_CANCELLABLE | EVENT_FLAG_WRITABLE)
         }
     } else if line == "say hook-events-cancel" {
         Event.cancel(ctx, true)!
@@ -262,7 +316,7 @@ fn provider(wasm: bool) -> String {
     let rank = if wasm { String("false") } else { String(#"fs.is_file(path.join(env.variable("CALCITE_PERMISSION_NATIVE_DIR")!, "revoked"))"#) }
     let code = String(#"
 import calcite.abi
-import calcite.{CALL_KIND_MESSAGE, CALL_KIND_PROVIDER, CALL_KIND_TASK, PROTOCOL_STATE_PLAY, PROVIDER_MODE_REPLACE, PROVIDER_PERMISSIONS, STATUS_BAD_ARGUMENT, STATUS_DENIED}
+import calcite.{CALL_KIND_MESSAGE, CALL_KIND_PROVIDER, CALL_KIND_RELOAD, CALL_KIND_TASK, PROTOCOL_STATE_PLAY, PROVIDER_MODE_REPLACE, PROVIDER_PERMISSIONS, STATUS_BAD_ARGUMENT, STATUS_DENIED}
 import std.bytes
 
 @export_c("calcite_v1_on_load")
@@ -280,6 +334,7 @@ fn on_load(ctx: u64) -> i32 {
 @export_c("calcite_v1_on_call")
 fn on_call(ctx: u64, kind: u32, target: u64, input_len: u32) -> i32 {
     if kind == CALL_KIND_MESSAGE { return abi.permission_invalidate(ctx) }
+    if kind == CALL_KIND_RELOAD { return 0 }
     if kind == CALL_KIND_TASK {
         if input_len > 1 {
             var asked = List<u8>()
@@ -500,13 +555,14 @@ fn build(scratch: String, dir: String, wasm: bool, id: String, code: String) {
         args.push(String("--plugin"))
     }
     args.extend(["{id}.calx", String("-o"), join(dir.copy(), "{id}.{ext}")])
-    let built = Command.new(variable("CALX") ?? which("calx")!).args(args).dir(scratch.copy()).env_remove(String("CALX_CC")).env_remove(String("STACK_REAL_CLANG")).env_remove(String("STACK_HOOK_OBJ")).env_remove(String("STACK_REPORT_DIR")).output()!
+    let calx = variable("CALX") ?? which("calx") else panic("the permission fixtures need calx")
+    let built = Command.new(calx).args(args).dir(scratch.copy()).env_remove(String("CALX_CC")).env_remove(String("STACK_REAL_CLANG")).env_remove(String("STACK_HOOK_OBJ")).env_remove(String("STACK_REPORT_DIR")).output()!
     if not built.status.success() { panic("{built.text()}{built.error_text()}") }
 }
 
 // Every player has the `ranks.warps` nodes by default. The provider having no opinion leaves them
 // that, but one with no time left, or whose check fails, refuses them.
-fn unanswered(host: mut PluginHost, owner: usize, caller: usize, raw: u64, wasm: bool) {
+fn unanswered(host: mut PluginHost, owner: usize, caller: usize, raw: u64) {
     assert(asked(mut host, caller, raw, "ranks.warps.open") == some(1), "no opinion uses the default")
     let budget = host.plugins[owner].guard.budgets.tick_ms
     let calls = host.plugins[owner].guard.calls
@@ -516,18 +572,15 @@ fn unanswered(host: mut PluginHost, owner: usize, caller: usize, raw: u64, wasm:
     host.plugins[owner].guard.budgets.tick_ms = budget
     assert(asked(mut host, caller, raw, "ranks.warps.refused") == some(0), "a check returning an error refuses")
     assert(host.plugins[owner].enabled and host.plugins[owner].guard.calls == calls + 1, "it was asked once and stays enabled")
-    // A WASM plugin can't run again after a panic until it's reloaded.
-    if not wasm {
-        _ = host.take_notices()
-        assert(asked(mut host, caller, raw, "ranks.warps.broken") == some(0), "a check that panics refuses")
-        var faulted = false
-        for n in host.take_notices() {
-            if let Notice.Faulted(f) = n {
-                if f.handler == "permissions.check" { faulted = true }
-            }
+    _ = host.take_notices()
+    assert(asked(mut host, caller, raw, "ranks.warps.broken") == some(0), "a check that panics refuses")
+    var faulted = false
+    for n in host.take_notices() {
+        if let Notice.Faulted(f) = n {
+            if f.handler == "permissions.check" { faulted = true }
         }
-        assert(faulted, "the panic is reported")
     }
+    assert(faulted, "the panic is reported")
     assert(asked(mut host, caller, raw, "ranks.warps.open_after") == some(1), "the next check with no opinion uses the default")
 }
 
@@ -535,9 +588,68 @@ fn asked(host: mut PluginHost, caller: usize, raw: u64, node: str) -> i32? {
     return host.call(caller, "check", SCOPE_REGION, Budget.Tick, CALL_KIND_TASK, raw, String(node).to_bytes()).status
 }
 
-fn exercise(scratch: String, wasm: bool, pinned: bool) {
+// Once the provider is disabled for its faults, what it denied stays refused, and so does the rest
+// but to operators of level 4, until another plugin claims permissions (CAL-2799). With
+// `plugin-permission-fallback` each node goes by its default instead.
+fn lost(host: mut PluginHost, fallback: bool) {
+    let raw = player().player
+    let caller = host.find("ranks")!
+    let owner = host.find("policy")!
+    host.begin_services(1, 50, Snapshot { players: [(raw, PlayerId.new(0, 7), 0)] })
+    assert(host.bindings.permissions == some(u32.wrap(owner)), "policy decides")
+    assert(asked(mut host, caller, raw, "ranks.warps.open") == some(1) and asked(mut host, caller, raw, "ranks.warps.denied") == some(0), "while it answers")
+    assert(host.command_default("ranks.warps.open", 0), "a default while it answers")
+    _ = host.take_notices()
+    assert(asked(mut host, caller, raw, "ranks.warps.broken") == some(0) and not host.plugins[owner].enabled and host.bindings.permissions == none, "a fault disables it")
+    let notices = host.take_notices()
+    let told = Notice.PermissionsLost(String("policy"), fallback)
+    assert(notices.contains(told.copy()), "the owner isn't told: {notices}")
+    for loc in Locale.all() {
+        let logged = entries(told.copy(), loc, 60)
+        assert(logged.len() == 1 and logged[0].level == Level.Error, "{logged}")
+        let chat = ops_chat(told.copy(), loc, 60)!
+        assert(chat.contains("policy") and chat.contains("plugin-permission-fallback") != fallback, chat)
+    }
+
+    let open = if fallback { some(1) } else { some(0) }
+    for node in ["ranks.warps.open", "ranks.warps.denied", "ranks.warps.other"] {
+        assert(asked(mut host, caller, raw, node) == open, "{node} for a player who isn't an operator")
+        for level in 0..5 {
+            assert(host.command_default(node, level) == (fallback or level == 4), "{node} for level {level}")
+        }
+    }
+    assert(asked(mut host, caller, raw, "ranks.warps.staff.open") == some(0) and not host.command_default("ranks.warps.staff.open", 4), "no one's node")
+    host.begin_services(2, 100, Snapshot { players: [(raw, PlayerId.new(0, 7), 4)] })
+    assert(asked(mut host, caller, raw, "ranks.warps.open") == some(1), "an operator of level 4 has it")
+    assert(asked(mut host, caller, raw, "ranks.warps.staff.open") == some(0), "no one's node for an operator")
+    host.begin_services(3, 150, Snapshot { players: [(raw, PlayerId.new(0, 7), 3)] })
+    assert(asked(mut host, caller, raw, "ranks.warps.open") == open, "an operator of level 3 is like the rest")
+
+    // ranks claims permissions too, and does once more as it's reloaded. The one disabled doesn't
+    // get them back, though its priority is higher.
+    let ReloadAsked.Readying(_) = host.ask_reload(some([String("ranks")]), false) else panic("ranks can't be reloaded")
+    let began = unsafe { Instant.now() }
+    while host.reloading() {
+        assert(unsafe { Instant.now() }.secs_since(began) < 60.0, "the reload takes too long")
+        _ = host.finish_reloads()
+        unsafe { sleep(5000000) }
+    }
+    let again = host.find("ranks")!
+    assert(host.bindings.permissions == some(u32.wrap(again)), "ranks doesn't decide: {host.take_notices()}")
+    for (level, has) in [(0, true), (4, true)] {
+        assert(host.command_default("ranks.warps.open", level) == has, "the default for level {level} once a plugin decides again")
+    }
+    assert(not host.command_default("ranks.warps.staff.open", 4))
+    host.shutdown()
+}
+
+fn exercise(scratch: String, wasm: bool, pinned: bool, gone: bool? = none) {
     var settings = Settings { dir: join(scratch.copy(), "plugins"), cache: join(scratch.copy(), "cache"), trusted: ["ranks", "policy", "events_only"] }
     settings.budgets.tick_ms = 5000
+    if let fallback = gone {
+        settings.fault_limit = 1
+        settings.permission_fallback = fallback
+    }
     if wasm {
         var notes = List<String>()
         let lib = match locate(none, true, join(current_dir()!, "cache"), mut notes) {
@@ -552,6 +664,10 @@ fn exercise(scratch: String, wasm: bool, pinned: bool) {
     }
     var host = PluginHost.start(settings, [])
     if host.bindings.permissions == none { panic("provider failed to load: {host.take_notices()}") }
+    if let fallback = gone {
+        lost(mut host, fallback)
+        return
+    }
     let order: List<String> = if wasm { ["ranks", "policy", "events_only"] } else { ["policy", "ranks", "events_only"] }
     assert(host.load_order == order, "claims must coexist: {host.take_notices()}")
     let winner = if pinned { String("ranks") } else { String("policy") }
@@ -577,7 +693,7 @@ fn exercise(scratch: String, wasm: bool, pinned: bool) {
         assert(host.plugins[owner].guard.calls == before + 2, "one provider vote per node, no recursion")
         let dynamic = host.call(caller, "check", SCOPE_REGION, Budget.Tick, CALL_KIND_TASK, raw, [1])
         assert(dynamic.status == some(0) and dynamic.fault == none, "dynamic fallback and provider overrides: {dynamic.status}")
-        unanswered(mut host, owner, caller, raw, wasm)
+        unanswered(mut host, owner, caller, raw)
         let version = host.bindings.permission_version
         _ = host.dispatch_event(EVENT_PLAYER_JOIN, SCOPE_REGION, [10, 0])
         assert(host.bindings.permission_version > version, "the selected provider invalidated its answers")
@@ -620,11 +736,22 @@ fn dynamic_defaults() {
     assert(permissions.default_of("homes.warps.staff.vault") == PERMISSION_DEFAULT_OP_LEVEL_4)
     assert(permissions.register_namespace("homes", "homes.kits", PERMISSION_DEFAULT_EVERYONE) == STATUS_OK)
     assert(permissions.register_namespace("shops", "shops", PERMISSION_DEFAULT_EVERYONE) == STATUS_OK)
+    assert(permissions.register("shops", "tools.fix", PERMISSION_DEFAULT_OP_LEVEL_2) == STATUS_OK)
     permissions.restore_plugin("homes", saved)
     assert(permissions.default_of(node) == PERMISSION_DEFAULT_NOBODY)
     assert(permissions.default_of("homes.warps.mine") == PERMISSION_DEFAULT_EVERYONE)
     assert(permissions.default_of("homes.kits.starter") == PERMISSION_DEFAULT_OP_LEVEL_4)
     assert(permissions.default_of("shops.use") == PERMISSION_DEFAULT_EVERYONE)
+    assert(permissions.decide(mut cache, 1, 0, "shops.use", Answer.Default) and permissions.any_open())
+    permissions.lose_provider(true)
+    assert(permissions.cached(mut cache, 1, "shops.use") == none, "an answer from before the provider was lost")
+    assert(permissions.default_of("shops.use") == PERMISSION_DEFAULT_OP_LEVEL_4 and permissions.default_of(node) == PERMISSION_DEFAULT_NOBODY)
+    assert(permissions.default_of("tools.fix") == PERMISSION_DEFAULT_OP_LEVEL_4, "a node of level 2, with a name of its own")
+    permissions.lose_provider(false)
+    assert(permissions.default_of("shops.use") == PERMISSION_DEFAULT_EVERYONE and permissions.default_of("tools.fix") == PERMISSION_DEFAULT_OP_LEVEL_2)
+    permissions.unregister("shops")
+    permissions.unregister("homes")
+    assert(not permissions.any_open())
 }
 
 pub fn main() {
@@ -634,7 +761,8 @@ pub fn main() {
         return
     }
     if let dir = variable("CALCITE_PERMISSION_NATIVE_DIR") {
-        exercise(dir, false, variable("CALCITE_PERMISSION_PINNED") != none)
+        let gone = if let value = variable("CALCITE_PERMISSION_LOST") { some(value == "fallback") } else { none }
+        exercise(dir, variable("CALCITE_PERMISSION_WASM") != none, variable("CALCITE_PERMISSION_PINNED") != none, gone)
         return
     }
     let prebuilt = variable("CALCITE_PERMISSION_FIXTURES")
@@ -644,7 +772,7 @@ pub fn main() {
         let kind = if wasm { String("wasm") } else { String("native") }
         if let root = prebuilt {
             if wasm and not is_dir(join(root.copy(), kind.copy())) { continue }
-        } else if wasm and which("wasm-ld") == none { continue }
+        } else if wasm and not has_wasm_ld() { continue }
         let scratch = temp_dir()!
         let plugins = join(scratch.copy(), "plugins")
         if let root = prebuilt {
@@ -659,6 +787,14 @@ pub fn main() {
         if let root = publish {
             copy_dir_all(plugins, join(root.copy(), kind.copy()))!
         } else {
+            for fallback in [false, true] {
+                // This reloads a plugin, and the lock on a reload's copies is held until the process
+                // ends. Windows removes no file that's open.
+                var cmd = Command.new(current_exe()).arg("plugin_command_permissions").env("CALCITE_PERMISSION_NATIVE_DIR", scratch.copy()).env("CALCITE_PERMISSION_LOST", if fallback { "fallback" } else { "refuse" })
+                if wasm { cmd = cmd.env("CALCITE_PERMISSION_WASM", "1") }
+                let child = cmd.output()!
+                assert(child.status.success(), "{child.text()}{child.error_text()}")
+            }
             for pinned in [false, true] {
                 if pinned { write_text(join(plugins.copy(), "overrides.toml"), String("permissions = \"ranks\"\n"))! }
                 if wasm {

@@ -82,7 +82,7 @@ Sender en pakke pluginen har laget, over en tilkobling.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 126 | 1.0 | region, global, net | `raw_packets` | `raw_packets` | bundet til protokollversjonen |
+| 126 | 1.0 | region, global, net, server | `raw_packets` | `raw_packets` | bundet til protokollversjonen |
 
 ```c
 int32_t calcite_v1_packet_send(uint64_t ctx, uint64_t connection, uint32_t state, uint32_t packet, const uint8_t* data_ptr, size_t data_len);
@@ -154,7 +154,7 @@ Sender en egendefinert nyttelast på en registrert kanal. I regionale og globale
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 130 | 1.0 | region, global, net | `modded_clients` | `modded_clients` | versjonsuavhengig |
+| 130 | 1.0 | region, global, net, server | `modded_clients` | `modded_clients` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_custom_payload_send(uint64_t ctx, uint64_t connection, const uint8_t* channel_ptr, size_t channel_len, const uint8_t* payload_ptr, size_t payload_len);
@@ -233,7 +233,7 @@ Avgjør en innlogging håndtert av en autentiseringsleverandør. Bruk tilkobling
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 134 | 1.0 | net, global | `auth` | `providers` | versjonsuavhengig |
+| 134 | 1.0 | net, global, server | `auth` | `providers` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_auth_complete(uint64_t ctx, uint64_t connection, uint32_t accept, const uint8_t* profile_ptr, size_t profile_len);
@@ -253,7 +253,7 @@ Slår av eller på én av pluginens avlyttinger av pakker til klienten. Endringe
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 160 | 1.0 | global, region, net | `raw_packets` | `raw_packets` | bundet til protokollversjonen |
+| 160 | 1.0 | global, region, net, server | `raw_packets` | `raw_packets` | bundet til protokollversjonen |
 
 ```c
 int32_t calcite_v1_packet_intercept_for(uint64_t ctx, uint64_t subscription, uint64_t connection, uint32_t on);
@@ -312,7 +312,7 @@ Sender en rå protokollramme på en tilkobling denne pluginen har tatt over med 
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 208 | 1.3 | net, global | `raw_packets` | `raw_packets` | bundet til protokollversjonen |
+| 208 | 1.3 | net, global, server | `raw_packets` | `raw_packets` | bundet til protokollversjonen |
 
 ```c
 int32_t calcite_v1_frame_emit(uint64_t ctx, uint64_t connection, uint32_t direction, uint32_t packet, const uint8_t* data_ptr, size_t data_len);
@@ -333,7 +333,7 @@ Leser denne pluginens private bytebuffer per tilkobling lagret på `connection`,
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 209 | 1.3 | net, region, global | ingen | `core` | versjonsuavhengig |
+| 209 | 1.3 | net, region, global, server | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_connection_state_read(uint64_t ctx, uint64_t connection, uint8_t* out_ptr, size_t out_cap);
@@ -351,7 +351,7 @@ Lagrer denne pluginens private bytebuffer per tilkobling på `connection` (oppti
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 210 | 1.3 | net, region, global | ingen | `core` | versjonsuavhengig |
+| 210 | 1.3 | net, region, global, server | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_connection_state_write(uint64_t ctx, uint64_t connection, const uint8_t* data_ptr, size_t data_len);
@@ -385,11 +385,11 @@ Returnerer 0 når kallet lykkes.
 
 ## connection_info
 
-Returnerer metadata for `connection` som en navnløs binær NBT-compound med `handle` (Long), `protocol` (Int), `server_protocol` (Int), `server_version` (String), `state` (Int, `ProtocolState`), `online_mode` (Byte), `velocity_forwarding` (Byte), `compression_threshold` (Int, serverens konfigurerte terskel, -1 hvis avslått), `encrypted` (Byte), `compressed` (Byte), `translated` (Byte), `host` (String), `port` (Int), `peer_ip` (String) og `peer_port` (Int).
+Returnerer metadata for `connection` som en navnløs binær NBT-compound med `handle` (Long), `protocol` (Int), `server_protocol` (Int), `server_version` (String), `state` (Int, `ProtocolState`), `online_mode` (Byte), `velocity_forwarding` (Byte), `compression_threshold` (Int, serverens konfigurerte terskel, -1 hvis avslått), `encrypted` (Byte), `compressed` (Byte), `translated` (Byte), `host` (String, der klienten koblet seg til), `typed_host` (String, det spilleren skrev inn, som er noe annet enn `host` når en SRV-oppføring sendte dem videre; bare klienter fra og med 26.4 oppgir det, og ellers er det `host`), `port` (Int), `peer_ip` (String) og `peer_port` (Int).
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 212 | 1.3 | net, region, global | ingen | `core` | versjonsuavhengig |
+| 212 | 1.3 | net, region, global, server | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_connection_info(uint64_t ctx, uint64_t connection, uint8_t* out_ptr, size_t out_cap);
@@ -407,7 +407,7 @@ Kobler fra `connection` på en ryddig måte med `reason`, og sender riktig frako
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 213 | 1.3 | net, global | `raw_packets` | `core` | versjonsuavhengig |
+| 213 | 1.3 | net, global, server | `raw_packets` | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_connection_disconnect(uint64_t ctx, uint64_t connection, const uint8_t* reason_ptr, size_t reason_len);
@@ -426,7 +426,7 @@ Slår på AES-128-CFB8-transportkryptering på en tilkobling tatt over med `conn
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 214 | 1.3 | net, global | `raw_packets` | `raw_packets` | bundet til protokollversjonen |
+| 214 | 1.3 | net, global, server | `raw_packets` | `raw_packets` | bundet til protokollversjonen |
 
 ```c
 int32_t calcite_v1_connection_set_encryption(uint64_t ctx, uint64_t connection, const uint8_t* keys_ptr, size_t keys_len);
@@ -445,7 +445,7 @@ Setter zlib-komprimering på en tilkobling tatt over med `connection_translate`,
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 215 | 1.3 | net, global | `raw_packets` | `raw_packets` | bundet til protokollversjonen |
+| 215 | 1.3 | net, global, server | `raw_packets` | `raw_packets` | bundet til protokollversjonen |
 
 ```c
 int32_t calcite_v1_connection_set_compression(uint64_t ctx, uint64_t connection, int32_t threshold);
@@ -464,7 +464,7 @@ Fullfører innlogging for en tilkobling tatt over med `connection_translate` og 
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 216 | 1.3 | net, global | `raw_packets` | `raw_packets` | bundet til protokollversjonen |
+| 216 | 1.3 | net, global, server | `raw_packets` | `raw_packets` | bundet til protokollversjonen |
 
 ```c
 int32_t calcite_v1_connection_login_complete(uint64_t ctx, uint64_t connection, const uint8_t* profile_ptr, size_t profile_len);
@@ -551,7 +551,7 @@ Returnerer 0 når kallet lykkes.
 
 ## connection_use_once
 
-Setter om ett klikk fra en oversatt klient bare bruker én ting. Et klikk er opptil fire bruk, i denne rekkefølgen: hovedhånden på blokken eller enheten, hovedhånden alene, den andre hånden på den, den andre hånden alene. En klient på serverens versjon stopper ved den første som blir tatt imot, eller som mislykkes på en blokk. En eldre klient som får vist en annen blokk eller gjenstand i stedet for en den ikke kjenner, tar feil og går videre. Mens det er på, gjør de senere brukene i et klikk som er over, ingenting: sekvensen deres bekreftes, og inventaret og de klikkede blokkene sendes på nytt. Slippes en bruk forbi, er det den neste sin tur. De regnes som samme klikk i samme tick eller den neste, uten noe annet imellom enn armbevegelser, svar på keep-alive og ping, kvitteringer for chunk-bunker og, før en `use_item`, én `move_player_pos_rot` til der spilleren er, med sin `client_tick_end`. En bruk som en plugin avbrøt, regnes ikke som tatt imot. Av til det settes, og beholdes til det settes igjen eller tilkoblingen lukkes. Gir `denied` i `PRIORITY_OBSERVE` eller hvis denne pluginen ikke tok tilkoblingen med `connection_translate`, `wrong_phase` utenfor play og ved `closed`, `accepted` og autentiseringsleverandørkall, og `stale_handle` for en annen tilkobling.
+Setter om ett klikk fra en oversatt klient bare bruker én ting. Et klikk er opptil fire bruk, i denne rekkefølgen: hovedhånden på blokken eller enheten, hovedhånden alene, den andre hånden på den, den andre hånden alene. En klient på serverens versjon stopper ved den første som blir tatt imot, eller som mislykkes på en blokk. En eldre klient som får vist en annen blokk eller gjenstand i stedet for en den ikke kjenner, tar feil og går videre. Mens det er på, gjør de senere brukene i et klikk som er over, ingenting: sekvensen deres bekreftes, og inventaret og de klikkede blokkene sendes på nytt. Slippes en bruk forbi, er det den neste sin tur. De regnes som samme klikk i samme tick eller den neste, uten noe annet imellom enn armbevegelser, svar på keep-alive og ping, kvitteringer for chunk-bunker og, før en `use_item`, én `move_player_pos_rot` til der spilleren er, eller til hvor som helst mens spilleren sitter i eller på noe, med sin `client_tick_end`. En bruk som en plugin avbrøt, regnes ikke som tatt imot. Av til det settes, og beholdes til det settes igjen eller tilkoblingen lukkes. Gir `denied` i `PRIORITY_OBSERVE` eller hvis denne pluginen ikke tok tilkoblingen med `connection_translate`, `wrong_phase` utenfor play og ved `closed`, `accepted` og autentiseringsleverandørkall, og `stale_handle` for en annen tilkobling.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
@@ -565,5 +565,23 @@ int32_t calcite_v1_connection_use_once(uint64_t ctx, uint64_t connection, uint32
 | --- | --- | --- |
 | `connection` | [`handle:connection`](README.md#handles) | Gjeldende tilkobling, tatt av denne pluginen. |
 | `on` | `bool` | Om brukene bak en som ble tatt imot, utelates til klikket er over. |
+
+Returnerer 0 når kallet lykkes.
+
+## connection_resend
+
+Sender en oversatt klient chunkene og tingene den har én gang til, for en som får se dem annerledes fra nå av, for eksempel når den har tatt imot en ressurspakke. Etter et vellykket kall går de nærmeste først, i det tempoet klienten tar imot chunker, på plassen de chunkene den ennå ikke har fått, lar være igjen. Tingene i inventaret, og i menyen den har åpen, går med en gang. Hver chunk er en `level_chunk_with_light` med det chunken inneholder når den sendes, og når pluginen som en frame som alle andre. Klienten beholder chunkene sine imens, så det som endrer og beveger seg i dem, sendes som før. Chunker mer enn 33 fra spilleren langs en av aksene sendes ikke på nytt. Et kall mens noen fortsatt gjenstår, begynner forfra. Gir `denied` i `PRIORITY_OBSERVE` eller hvis denne pluginen ikke tok tilkoblingen med `connection_translate`, `wrong_phase` utenfor play og ved `closed`, `accepted` og autentiseringsleverandørkall, og `stale_handle` for en annen tilkobling.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 274 | 1.16 | net | `raw_packets` | `raw_packets` | bundet til protokollversjonen |
+
+```c
+int32_t calcite_v1_connection_resend(uint64_t ctx, uint64_t connection);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | Gjeldende tilkobling, tatt av denne pluginen. |
 
 Returnerer 0 når kallet lykkes.

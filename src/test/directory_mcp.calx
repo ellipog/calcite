@@ -1,6 +1,7 @@
 module test.directory_mcp
 
 import directory.agent.{run as run_agent}
+import directory.media_process.{take_if_asked}
 import directory.routes.{SESSION_COOKIE}
 import directory.settings.{MediaSettings}
 import plugin.directory_mcp.{valid_said, valid_tag}
@@ -214,6 +215,7 @@ fn admin_tools(port: u16, admin_headers: List<Header>, alice_headers: List<Heade
 }
 
 pub fn main() {
+    take_if_asked()
     for tag in ["v1.0.0", "release/2.1", "1.0.0+build.5", "a_b-c", "v1.x/rc.1", "a.b/c"] {
         assert(valid_tag(String(tag)), "{tag} is a tag")
     }
@@ -275,8 +277,35 @@ pub fn main() {
     assert(rejected(call(port, token, "update_project", #"{"project":"wide","revision":1,"summary":"#{long}字"}"#)), "and one of 257 is refused")
     assert(data(call(port, token, "delete_project", #"{"project":"wide"}"#)) == Json.Bool(true))
     let ported = #""project":"ported","kind":"port","name":"Ported","summary":"Draft","upstream":"https://example.org/mod","license":"MIT""#
-    assert(rejected(call(port, token, "create_project", #"{#{ported}}"#)), "a port without its authors is refused")
-    _ = data(call(port, token, "create_project", #"{#{ported},"authors":"Ann"}"#))
+    let unnamed = call(port, token, "create_project", #"{#{ported}}"#)
+    assert(rejected(unnamed) and unnamed.pointer("/result/content/0/text") == some(Json.Str(String("invalid_listing: authors: it's missing, and a port has one"))), "a port without its authors is refused: {unnamed}")
+    let long_name = "x".repeat(200)
+    for (tool, args, why) in [
+        ("create_project", String(#"{"project":"admin","kind":"plugin","name":"A","summary":"B"}"#), String("project: no plugin can have it")),
+        ("create_project", #"{"project":"odd","kind":"plugin","name":"A","summary":"B","#{long_name}":1}"#, "{"x".repeat(128)}…: there's no such field"),
+        ("create_project", String(#"{"project":"odd","kind":"plugin","name":"A","summary":"B","revision":1}"#), String("revision: a new draft has none")),
+        ("update_project", String(#"{"project":"sample","revision":1,"translations":{"nb":{"name":7}}}"#), String("translations.nb.name: a translation must be text")),
+    ] {
+        let refused = call(port, token, tool, args)
+        assert(rejected(refused) and refused.pointer("/result/content/0/text") == some(Json.Str("invalid_listing: {why}")), "refused for {why}: {refused}")
+    }
+    // A port's maintainers are kept beside its authors, and a draft from before it had them is still edited.
+    let nameless = data(call(port, token, "create_project", #"{#{ported},"authors":"Ann"}"#))
+    assert(nameless.pointer("/maintainers") == none, "a port draft without maintainers: {nameless}")
+    let retold = data(call(port, token, "update_project", #"{"project":"ported","revision":1,"summary":"Edited"}"#))
+    assert(retold.pointer("/summary") == some(Json.Str(String("Edited"))) and retold.pointer("/maintainers") == none, "and edited: {retold}")
+    let kept = data(call(port, token, "update_project", #"{"project":"ported","revision":2,"maintainers":"Bo, Cy"}"#))
+    assert(kept.pointer("/maintainers") == some(Json.Str(String("Bo, Cy"))) and kept.pointer("/authors") == some(Json.Str(String("Ann"))), "maintainers kept: {kept}")
+    let blank = call(port, token, "update_project", #"{"project":"ported","revision":3,"maintainers":" "}"#)
+    assert(rejected(blank) and blank.pointer("/result/content/0/text") == some(Json.Str(String("invalid_listing: maintainers: it's blank"))), "blank maintainers: {blank}")
+    let cleared = data(call(port, token, "update_project", #"{"project":"ported","revision":3,"maintainers":null}"#))
+    assert(cleared.pointer("/maintainers") == none and cleared.pointer("/authors") != none, "maintainers cleared: {cleared}")
+    let Json.Array(tools) = json_of(request(port, token, String(#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#))).pointer("/result/tools")! else panic("no tools")
+    var takes_null = 0
+    for tool in tools {
+        if tool.pointer("/inputSchema/properties/maintainers/type/1") == some(Json.Str(String("null"))) { takes_null += 1 }
+    }
+    assert(takes_null == 2, "create_project and update_project say null is allowed")
     assert(data(call(port, token, "delete_project", #"{"project":"ported"}"#)) == Json.Bool(true))
     let updated = #"{"project":"sample","revision":1,"summary":"Edited","translations":{"ja":{"name":"Draft Japanese"},"nb":{"name":"Norsk utkast"}}}"#
     let edited = data(call(port, token, "update_project", updated))

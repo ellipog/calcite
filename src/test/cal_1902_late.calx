@@ -1,0 +1,911 @@
+/// What happens to a chunk's entities while the read of those saved there is still out (CAL-1902). A tick
+/// goes on without it, so a chunk can unload, be saved, be walked into, or the server stop before it's in.
+/// Each case keeps the read of one chunk back and checks that each entity is there once: in the world, on
+/// the disk, and after a crash. Others have an entity in a chunk nobody asked for, which the server asks for
+/// itself (CAL-2914), and the pregens' cases one in a chunk made after it came there (CAL-2913).
+module test.cal_1902_late
+
+import java.uuid.{Uuid}
+import nbt.snbt.{parse_compound}
+import nbt.tag.{Accounter, Tag}
+import resources.identifier.{Identifier}
+import server.link.{Link}
+import server.log.{Entry}
+import server.network.{RestartDeadline, RestartSettle}
+import std.bytes.{u32_be}
+import std.env.{os, variable}
+import std.fs.{copy, is_dir, is_file, list, make_dir_all, read, remove_dir_all, rename, write}
+import std.net.{Net}
+import std.pool.{set_workers, workers}
+import std.thread.{sleep}
+import std.time.{Instant}
+import storage.entities.{write_entities}
+import storage.level.{Spawn}
+import storage.players.{PlayerFiles}
+import storage.region.{Compression}
+import storage.regions.{RegionStorage, encode_tag}
+import storage.rescue.{JournalSetup, Recovery, recover}
+import storage.world.{read_compressed}
+import test.support.hostile.{Rig, Vanilla, WORLDS, answer, load_vanilla_data, open_server_on}
+import world.pos.{BlockPos, ChunkPos}
+
+// The chunk whose read is slow, with a pig saved in it. A cow's in chunk 60, which is always loaded.
+const SLOW: ChunkPos = ChunkPos { x: 64, z: 0 }
+// The chunk a pregen makes.
+const MADE: ChunkPos = ChunkPos { x: 70, z: 0 }
+const PIG: str = "\"stored\""
+const COW: str = "\"came\""
+const ITEM: str = "minecraft:emerald"
+// The levels, in the order the server has them.
+const LEVELS: [str; 3] = ["overworld", "the_nether", "the_end"]
+
+fn fresh(folder: String) {
+    if is_dir(folder.copy()) { remove_dir_all(folder.copy())! }
+    make_dir_all(folder)!
+}
+
+fn times(s: String, what: str) -> usize {
+    return s.split(what).len() - 1
+}
+
+// What's saved of the entities of chunks 56 to 76, one after the other, in the region files of `folder`.
+fn saved(folder: String) -> String {
+    if not is_dir(folder.copy()) { return String() }
+    var storage = RegionStorage.new(folder, false)
+    var lines = List<Entry>()
+    var out = String()
+    for x in 56..77 {
+        if let t = storage.read(ChunkPos { x: x, z: 0 }, mut lines)! { out.push_str("chunk {x}: {t.to_snbt()}\n") }
+    }
+    storage.close()!
+    return out
+}
+
+struct Case {
+    rig: Rig
+    base: String
+}
+
+impl Case {
+    fn run(mut self, command: str) {
+        self.rig.console(String(command))
+    }
+
+    fn live(mut self, what: str, count: i32, at: String) {
+        let found = answer(mut self.rig, "execute if entity @e[{what}]")
+        assert(if count == 0 { found.contains("failed") } else { found.contains("Count: {count}") }, "{at}: {what} should be in the world {count} times: {found}")
+    }
+
+    // A read of `SLOW` is asked for as it's loaded, and doesn't come back.
+    fn load_slow(mut self) {
+        self.rig.server.slow_entity_read_for_test(0, some(SLOW))
+        self.run("forceload add 1024 0")
+        self.wait_asked()
+    }
+
+    fn wait_asked(mut self) {
+        for _ in 0..200 {
+            if self.rig.server.entity_reads_away_for_test(0) == 1 { return }
+            self.rig.tick()
+        }
+        panic("the chunk's entities weren't asked for")
+    }
+
+    fn unload(mut self) {
+        self.run("forceload remove 1024 0")
+        for _ in 0..200 {
+            self.rig.tick()
+            if answer(mut self.rig, String("execute if loaded 1030 -60 8")).contains("failed") {
+                self.rig.tick_n(3)
+                return
+            }
+        }
+        panic("the chunk didn't unload")
+    }
+
+    fn still_out(self, at: str) {
+        assert(self.rig.server.entity_reads_away_for_test(0) == 1, "{at}: the read isn't out any more")
+    }
+
+    fn read_in(mut self) {
+        self.rig.server.slow_entity_read_for_test(0, none)
+        self.rig.tick_n(3)
+        assert(self.rig.server.entity_reads_away_for_test(0) == 0, "the read didn't come in")
+    }
+
+    fn on_disk(mut self) -> String {
+        self.run("save-all flush")
+        return saved("{self.base}/world/dim0/entities")
+    }
+
+    // What a start after a crash now would find: the disk as it is, with the rescue journal put into it. The
+    // overworld's chunks, then the other levels' after their names, where they have any.
+    fn after_crash(mut self) -> String {
+        var waits = 0
+        while self.rig.server.saves_away() > 0 {
+            assert(waits < 5000, "the journal's batch didn't get to the disk")
+            self.rig.wait_step()
+            waits += 1
+        }
+        let world = "{self.base}/crashed"
+        fresh(world.copy())
+        write("{world}/level.dat", [1u8, 2u8, 3u8])!
+        var folders: List<(String, String)> = [("{self.base}/rescue", "{self.base}/crashed-rescue")]
+        for d in 0..LEVELS.len() { folders.push(("{self.base}/world/dim{d}/entities", "{world}/dimensions/minecraft/{LEVELS[d]}/entities")) }
+        for (from, to) in folders {
+            fresh(to.copy())
+            if not is_dir(from.copy()) { continue }
+            for name in list(from.copy())! {
+                if name.ends_with(".mca") or name.ends_with(".bin") { copy("{from}/{name}", "{to}/{name}")! }
+            }
+        }
+        var lines = List<Entry>()
+        match recover("{self.base}/crashed-rescue", world, String("world"), String("test"), none, mut lines) {
+            Recovery.Done(_) => {},
+            Recovery.Refused(why) => panic("the journal was refused: {why}"),
+            _ => panic("the journal had nothing"),
+        }
+        var out = String()
+        for level in LEVELS {
+            let there = saved("{world}/dimensions/minecraft/{level}/entities")
+            if level != "overworld" and not there.is_empty() { out.push_str("{level}:\n") }
+            out.push_str(there)
+        }
+        return out
+    }
+
+    fn stop(mut self) {
+        self.rig.server.halt()
+        self.wait_stopped()
+    }
+
+    fn settle_restart(mut self, deadline: RestartDeadline) {
+        loop {
+            match self.rig.server.restart_settle(some(deadline)) {
+                RestartSettle.Settled => break,
+                RestartSettle.Waiting => self.rig.wait_step(),
+                _ => panic("the world's save failed"),
+            }
+            assert(deadline.left_ns() > 0, "the world wasn't saved in 30 seconds")
+        }
+        assert(self.rig.server.seal_world().is_empty(), "a store didn't let go")
+    }
+
+    // A pregen makes `MADE` with a pig in it and lets go of it at once. With `large`, the pig takes over a
+    // megabyte, so its chunk is saved in a file of its own.
+    fn make(mut self, large: bool = false) {
+        let whole = parse_compound("\{id:\"minecraft:pig\",Pos:[1126.5d,-60.0d,8.5d],UUID:[I;1,2,3,4],NoAI:1b,PersistenceRequired:1b,Tags:[\"stored\"]\}")!
+        let Tag.Compound(m) = whole else panic("a pig that's no compound")
+        var pig = m.copy()
+        if large {
+            var noise = List<i32>()
+            var x: u32 = 2463534242
+            for _ in 0..300000 {
+                x ^= x << 13
+                x ^= x >> 17
+                x ^= x << 5
+                noise.push(i32.wrap(x))
+            }
+            pig.insert(String("noise"), Tag.IntArray(noise))
+        }
+        self.rig.server.stash_generated_entities(0, MADE, [Tag.Compound(pig)])
+        self.rig.server.flush_unloaded_generated(0)
+    }
+
+    fn wait_stopped(mut self) {
+        let began = unsafe { Instant.now() }
+        while self.rig.server.saves_away() > 0 or self.rig.server.closing() > 0 {
+            assert(unsafe { Instant.now() }.secs_since(began) < 60.0, "the server didn't stop")
+            self.rig.wait_step()
+            self.rig.server.settle_journal()
+        }
+    }
+}
+
+fn once(s: String, what: List<str>, at: String) {
+    for w in what { assert(times(s, w) == 1, "{at}: {w} is there {times(s, w)} times, not once:\n{s}") }
+}
+
+// A server with a pig saved in `SLOW`, which isn't loaded, or nothing where it's `empty`, and a cow in chunk
+// 60, which is. With `journal`, a batch every 5 ticks. With `records`, it keeps a log to replay.
+fn start(v: Vanilla, name: String, journal: bool, empty: bool = false, records: bool = false) -> Case {
+    let base = "{WORLDS}/cal1902-{name}"
+    let folder = "{base}/world"
+    fresh(base.copy())
+    fresh("{base}/rescue")
+    let net = Net.new()!
+    var server = open_server_on(v, if records { Link.record(net) } else { Link.live(net) }, folder.copy(), true)
+    make_dir_all("{folder}/players/data")!
+    let players = PlayerFiles { folder: "{folder}/players/data" }
+    if not records {
+        server.set_spawn(Spawn { dimension: Identifier { namespace: "minecraft", path: "overworld" }, pos: BlockPos { x: 0, y: -60, z: 0 }, yaw: 0.0f32, pitch: 0.0f32 }, 0, some(players.copy()))
+    }
+    server.open_saving(players, folder.copy())
+    let port = server.listen("127.0.0.1", 0)!
+    var c = Case { rig: Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }, base: base.copy() }
+    c.run("gamerule spawn_mobs false")
+    c.run("forceload add 960 0")
+    c.run("forceload add 1024 0")
+    c.rig.tick_n(30)
+    if not empty { c.run("summon pig 1030.5 -60 8.5 \{NoAI:1b,PersistenceRequired:1b,Tags:[\"stored\"]\}") }
+    c.run("summon cow 966.5 -60 8.5 \{NoAI:1b,PersistenceRequired:1b,Tags:[\"came\"]\}")
+    c.rig.tick_n(3)
+    c.unload()
+    once(c.on_disk(), if empty { [COW] } else { [PIG, COW] }, "before")
+    write("{folder}/level.dat", [1u8, 2u8, 3u8])!
+    if journal {
+        c.rig.server.open_journal(JournalSetup { folder: "{base}/rescue", level: String("world"), max_bytes: 1 << 30, id: String("late"), started_ms: 0, prefix: String("journal") }, 5)
+        c.rig.tick_n(10)
+    }
+    return c
+}
+
+// The chunk unloads with the read out, and does so and comes back.
+fn unloads(v: Vanilla) {
+    var c = start(v, String("unloads"), false)
+    c.load_slow()
+    c.run("tp @e[type=cow] 1028.5 -60 4.5")
+    c.unload()
+    c.still_out("unloaded")
+    c.read_in()
+    once(c.on_disk(), [PIG, COW], "unloaded before its read was in")
+
+    c.load_slow()
+    c.unload()
+    c.run("forceload add 1024 0")
+    c.rig.tick_n(10)
+    c.still_out("back again")
+    c.read_in()
+    c.live("tag=stored", 1, "back once its read was in")
+    c.live("tag=came", 1, "back once its read was in")
+    once(c.on_disk(), [PIG, COW], "unloaded and back before its read was in")
+    c.stop()
+    println("ok unloads")
+}
+
+// Every kind of save comes with the read out, and none has the chunk, not with a cow in it either: a full
+// save's batch doesn't wait, so the cow's on the disk only once the chunk was read.
+fn saves(v: Vanilla) {
+    var c = start(v, String("saves"), true)
+    c.load_slow()
+    c.run("save-all")
+    c.rig.tick_n(6)
+    once(c.after_crash(), [PIG, COW], "after a save-all")
+    once(c.on_disk(), [PIG, COW], "after a save-all flush")
+    c.rig.server.set_autosave_in(1)
+    c.rig.tick_n(12)
+    once(c.after_crash(), [PIG, COW], "after an autosave and two batches")
+    c.run("tp @e[type=cow] 1028.5 -60 4.5")
+    c.run("save-all")
+    c.rig.tick_n(6)
+    once(c.after_crash(), [PIG], "after a save-all with a cow in the chunk")
+    once(c.on_disk(), [PIG], "after a save-all flush with a cow in the chunk")
+    c.still_out("saved")
+    c.read_in()
+    c.rig.tick_n(12)
+    once(c.after_crash(), [PIG, COW], "once it was read")
+    c.stop()
+    println("ok saves")
+}
+
+// A cow's teleported into the chunk and an item drifts in with the read out. A crash at any batch finds
+// each once: a batch waits for the read, as it would have the chunk they left without them. It doesn't wait
+// for ever, and then the first after the read has the chunk. With `threads`, in a world in two regions.
+fn moves(v: Vanilla, threads: usize?, empty: bool = false) {
+    let name = if let n = threads { "moves-{n}" } else { "moves-{empty}" }
+    let all: List<str> = if empty { [COW, ITEM] } else { [PIG, COW, ITEM] }
+    var c = start(v, name.copy(), true, empty)
+    c.load_slow()
+    if let n = threads {
+        set_workers(n)
+        c.rig.server.enable_live_actors()
+        _ = c.rig.join(String("Hub"))
+        let far = c.rig.join(String("Far"))
+        c.run("tp Far 970.5 -60 12.5")
+        c.rig.accept_pending(far)
+        c.rig.tick_n(10)
+        let (regions, _) = c.rig.server.lockstep_region_counts()
+        assert(regions == 2, "{regions} regions, not 2")
+    }
+    c.run("forceload add 1008 0")
+    c.run("summon item 1022.5 -59.9 8.5 \{Item:\{id:\"minecraft:emerald\",count:1\},PickupDelay:32767s,Age:-32768s\}")
+    c.rig.tick_n(12)
+    c.still_out("before anything moved")
+    once(c.after_crash(), all, "before anything moved")
+    c.run("tp @e[type=cow] 1028.5 -60 4.5")
+    c.run("data merge entity @e[type=item,limit=1] \{Motion:[0.6d,0.0d,0.0d]\}")
+    for i in 0..8 {
+        c.rig.tick_n(6)
+        once(c.after_crash(), all, "{(i + 1) * 6} ticks after they moved")
+    }
+    c.live("type=item,x=1024,y=-64,z=0,dx=15,dy=300,dz=15", 1, "having drifted")
+    c.live("type=cow,x=1024,y=-64,z=0,dx=15,dy=300,dz=15", 1, "teleported")
+    c.rig.tick_n(60)
+    c.still_out("after a batch that waited no longer")
+    c.read_in()
+    c.rig.tick_n(6)
+    once(c.after_crash(), all, "in the first batch after the read")
+    c.live("tag=stored", if empty { 0 } else { 1 }, "once it was read")
+    once(c.on_disk(), all, "once it was read")
+    c.stop()
+    once(saved("{c.base}/world/dim0/entities"), all, "once it stopped")
+    println("ok {name}")
+}
+
+// A cow's teleported into the chunk, and a sheep's summoned there, with nobody having asked for it. The server
+// does as the tick ends, so a crash at any batch finds each once, with no save in between. With `slow`, the
+// read takes 30 ticks, and the batches wait for it (CAL-2914).
+fn teleports(v: Vanilla, slow: bool) {
+    let name = "teleports-{slow}"
+    let all: List<str> = [PIG, COW]
+    var c = start(v, name.copy(), true)
+    if slow { c.rig.server.slow_entity_read_for_test(0, some(SLOW)) }
+    c.run("tp @e[type=cow] 1028.5 -60 4.5")
+    c.rig.tick()
+    if slow {
+        c.still_out("teleported")
+        for i in 0..5 {
+            c.rig.tick_n(6)
+            once(c.after_crash(), all, "{i * 6 + 7} ticks after the cow left, with the read out")
+        }
+        c.still_out("waiting")
+        c.read_in()
+    }
+    c.rig.tick_n(12)
+    let found = c.after_crash()
+    once(found.copy(), all, "in the chunk it came into")
+    assert(times(found.split("chunk 64: ")[1].copy(), COW) == 1, "the cow isn't in chunk 64: {found}")
+    c.run("summon sheep 1124.5 -60 4.5 \{NoAI:1b,PersistenceRequired:1b,Tags:[\"away\"]\}")
+    c.rig.tick_n(12)
+    once(c.after_crash(), [PIG, COW, "\"away\""], "summoned where nothing's saved")
+    once(c.on_disk(), [PIG, COW, "\"away\""], "saved")
+    c.stop()
+    once(saved("{c.base}/world/dim0/entities"), [PIG, COW, "\"away\""], "stopped")
+    println("ok {name}")
+}
+
+// A boat in the last chunk that's loaded has its rider over the border, in a chunk nobody asked for. The rider
+// is saved with the boat till that's killed, and then by itself in the chunk it's in (CAL-2977). Not `far`,
+// the next chunk is loaded too.
+fn dismounts(v: Vanilla, far: bool) {
+    var c = start(v, "dismounts-{far}", true)
+    let all: List<str> = [PIG, COW, "\"rider\""]
+    let edge = if far { 1008 } else { 976 }
+    // It sits 0.15 blocks before the boat's middle, to the east, which the boat has it do as it ticks.
+    c.run("summon oak_chest_boat 966.5 -60 4.5 \{Rotation:[-90f,0f],Tags:[\"boat\"],Passengers:[\{id:\"minecraft:item_display\",Tags:[\"rider\"]\}]\}")
+    c.rig.tick_n(2)
+    c.rig.console("tp @e[tag=boat] {edge - 1}.9 -60 4.5")
+    c.rig.tick_n(12)
+    // No selector finds the rider where the chunk isn't loaded, but the boat has it. Its saved place is the
+    // boat's, so where it is takes a distance.
+    let at = answer(mut c.rig, String("data get entity @e[tag=boat,limit=1] Pos[0]"))
+    let riding = answer(mut c.rig, "execute as @e[tag=boat] on passengers positioned {edge}.05 -59.8 4.5 if entity @s[distance=..0.1]")
+    assert(at.contains(" {edge - 1}.") and riding.contains("passed"), "the rider isn't alone over the border: {at} {riding}")
+    once(c.after_crash(), all, "riding")
+    if not far {
+        // Off and on again: each batch of the 10 seconds in which every chunk has its turn has it once.
+        c.run("ride @e[tag=rider,limit=1] dismount")
+        for i in 1..45 {
+            c.rig.tick_n(5)
+            once(c.after_crash(), all, "{i * 5} ticks after it got off")
+        }
+        c.run("ride @e[tag=rider,limit=1] mount @e[tag=boat,limit=1]")
+        for i in 1..45 {
+            c.rig.tick_n(5)
+            once(c.after_crash(), all, "{i * 5} ticks after it got on")
+        }
+    }
+    c.run("kill @e[tag=boat]")
+    c.rig.tick_n(12)
+    let found = c.after_crash()
+    once(found.copy(), all, "with the boat gone")
+    assert(times(found.split("chunk {edge / 16}: ")[1].copy(), "\"rider\"") == 1, "the rider isn't in chunk {edge / 16}: {found}")
+    c.stop()
+    once(saved("{c.base}/world/dim0/entities"), all, "stopped")
+    println("ok dismounts-{far}")
+}
+
+// A mount with only a player on it is saved with the player, not in its chunk. They teleport off it, and it's
+// in its chunk from then on (CAL-2977).
+fn player_dismounts(v: Vanilla, mount: str) {
+    var c = start(v, "dismounts-{mount}", true)
+    let mounted = "\"mount\""
+    let hub = c.rig.join(String("Hub"))
+    c.run("tp Hub 966.5 -60 5.5")
+    c.rig.accept_pending(hub)
+    c.rig.tick_n(10)
+    c.rig.console("summon {mount} 966.5 -60 6.5 \{NoAI:1b,PersistenceRequired:1b,Tags:[\"mount\"]\}")
+    c.rig.tick_n(12)
+    c.run("ride Hub mount @e[tag=mount,limit=1]")
+    c.rig.tick_n(12)
+    let riding = c.after_crash()
+    assert(times(riding, mounted) == 0 and times(player_file(c, "Hub"), mounted) == 1, "the {mount} isn't saved with the player on it: {riding}")
+    c.run("tp Hub 200.5 -60 5.5")
+    c.rig.accept_pending(hub)
+    for i in 1..16 {
+        c.rig.tick_n(4)
+        let (there, with) = (times(c.after_crash(), mounted), times(player_file(c, "Hub"), mounted))
+        assert(there + with == 1, "{i * 4} ticks after the player left it, the {mount} is in its chunk {there} times and with them {with} times")
+    }
+    c.live("tag=mount", 1, String("left behind"))
+    c.stop()
+    println("ok dismounts-{mount}")
+}
+
+// What a start after a crash has of the player `name`, right after `after_crash`.
+fn player_file(c: Case, name: str) -> String {
+    let id = Uuid.name_based("OfflinePlayer:{name}".to_bytes()).to_string()
+    let path = "{c.base}/crashed/players/data/{id}.dat"
+    if not is_file(path.copy()) { return String() }
+    var acc = Accounter.unlimited()
+    return Tag.Compound(read_compressed(path, mut acc)!).to_snbt()
+}
+
+// An empty server pauses with a cow teleported into a chunk nobody asked for, 5 ticks before at the first and
+// none at the last, and then others while it's paused, with a save asked for after. Then a boat's destroyed
+// in the pause, whose rider is over the border of the loaded chunks (CAL-2978).
+fn pauses(v: Vanilla) {
+    var c = start(v, String("pauses"), true)
+    for i in 0..10 { c.rig.console("summon cow {962 + i}.5 -60 4.5 \{NoAI:1b,PersistenceRequired:1b,Tags:[\"cow{i}\"]\}") }
+    var before = 0
+    var during = 0
+    for i in 0..10 {
+        let hub = c.rig.join(String("Hub"))
+        c.rig.accept_pending(hub)
+        c.rig.server.set_pause_when_empty(1)
+        c.rig.tick_n(10)
+        c.rig.net.close(c.rig.clients[hub].conn)
+        c.rig.clients[hub].closed = true
+        while c.rig.server.players_online() > 0 { c.rig.tick() }
+        _ = c.rig.server.take_logs()
+        c.rig.tick_n(14 + i)
+        let paused = c.rig.server.take_logs().any(|e| e.message.contains("pausing"))
+        if paused { during += 1 } else { before += 1 }
+        let told = answer(mut c.rig, "tp @e[tag=cow{i}] {1060 + 16 * i}.5 -60 4.5")
+        assert(told.contains("Teleported"), "teleport {i}: {told}")
+        if paused { c.run("save-all") }
+        c.rig.tick_n(30)
+        let found = c.after_crash()
+        once(found.copy(), [PIG, COW], "teleport {i}, paused: {paused}")
+        let there = found.split("\"cow{i}\"").len() - 1
+        assert(there == 1, "teleport {i}, paused: {paused}: its cow is there {there} times:\n{found}")
+        assert(found.split("chunk {66 + i}: ")[1].split("\n")[0].contains("\"cow{i}\""), "cow {i} isn't in chunk {66 + i}: {found}")
+        c.rig.server.set_pause_when_empty(0)
+    }
+    assert(before >= 3 and during >= 3, "{before} teleports before a pause and {during} in one")
+    c.run("summon oak_chest_boat 966.5 -60 4.5 \{Rotation:[-90f,0f],Tags:[\"boat\"],Passengers:[\{id:\"minecraft:item_display\",Tags:[\"rider\"]\}]\}")
+    c.rig.tick_n(2)
+    c.run("tp @e[tag=boat] 1007.9 -60 4.5")
+    c.rig.tick_n(12)
+    // It's been empty for long enough, so it pauses again right away.
+    c.rig.server.set_pause_when_empty(1)
+    c.rig.tick_n(2)
+    let time = answer(mut c.rig, String("time query gametime"))
+    c.rig.tick_n(10)
+    assert(answer(mut c.rig, String("time query gametime")) == time, "the server isn't paused with the boat: {time}")
+    c.run("kill @e[tag=boat]")
+    c.run("save-all")
+    c.rig.tick_n(4)
+    let left = c.after_crash()
+    assert(times(left, "\"boat\"") == 0, "the boat's still there: {left}")
+    once(left, [PIG, COW, "\"rider\""], "with the boat destroyed in a pause")
+    c.stop()
+    println("ok pauses")
+}
+
+// Nothing has loaded in the Nether since the start as the cow's teleported there. What's saved in its chunk is
+// read then, and like the cow no selector finds it till the chunk loads (CAL-3000).
+fn teleports_away(v: Vanilla) {
+    var c = start(v, String("teleports-away"), true)
+    let sheep = parse_compound("\{id:\"minecraft:sheep\",Pos:[1030.5d,70.0d,4.5d],NoAI:1b,PersistenceRequired:1b,Tags:[\"away\"]\}")!
+    var lines = List<Entry>()
+    var there = RegionStorage.new("{c.base}/world/dim1/entities", false)
+    there.write([(SLOW, some(encode_tag(write_entities(SLOW, some([sheep]))!, Compression.Deflate)))], 0, mut lines)!
+    there.close()!
+    c.run("execute in minecraft:the_nether run tp @e[type=cow] 1028.5 70 4.5")
+    c.live("type=cow", 0, "just gone to the Nether")
+    c.rig.tick_n(12)
+    let found = c.after_crash()
+    once(found.copy(), [PIG, COW, "\"away\""], "in the Nether")
+    assert(times(found.split("the_nether:\n")[1].copy(), COW) == 1, "the cow isn't in the Nether: {found}")
+    c.live("type=cow", 0, "in the Nether, where nothing's loaded")
+    c.live("type=sheep", 0, "read in the Nether, where nothing's loaded")
+    c.run("execute in minecraft:the_nether run forceload add 1028 4")
+    for _ in 0..400 {
+        if answer(mut c.rig, String("execute if entity @e[type=cow]")).contains("Count: 1") { break }
+        c.rig.tick()
+    }
+    c.live("type=cow", 1, "in the Nether, with its chunk loaded")
+    c.live("type=sheep", 1, "in the Nether, with its chunk loaded")
+    c.stop()
+    println("ok teleports-away")
+}
+
+// A cow's teleported into such a chunk, and another into the next, on each of the 5 ticks from one batch to the
+// next, and a crash right after the tick finds it once.
+fn teleports_each_tick(v: Vanilla) {
+    var c = start(v, String("teleports-ticks"), true)
+    for i in 0..6 { c.rig.console("summon cow {962 + 2 * i}.5 -60 4.5 \{NoAI:1b,PersistenceRequired:1b,Tags:[\"cow{i}\"]\}") }
+    c.rig.tick_n(10)
+    for i in 0..6 {
+        let told = answer(mut c.rig, "tp @e[tag=cow{i}] {1060 + 16 * i}.5 -60 4.5")
+        assert(told.contains("Teleported"), "teleport {i}: {told}")
+        for t in 1..12 {
+            c.rig.tick()
+            let found = c.after_crash()
+            once(found.copy(), [PIG, COW], "{t} ticks after teleport {i}")
+            let there = found.split("\"cow{i}\"").len() - 1
+            assert(there == 1, "{t} ticks after teleport {i}: its cow is there {there} times:\n{found}")
+        }
+    }
+    c.stop()
+    println("ok teleports-ticks")
+}
+
+// A player leaves the game in the chunk on a boat with the read out: it goes with them, and comes back with
+// them.
+fn leaves(v: Vanilla) {
+    var c = start(v, String("leaves"), true)
+    let first = c.rig.join(String("Alice"))
+    c.rig.server.slow_entity_read_for_test(0, some(SLOW))
+    c.run("tp Alice 1030.5 -60 10.5")
+    c.rig.accept_pending(first)
+    c.wait_asked()
+    c.run("summon oak_boat 1031.5 -60 11.5 \{Tags:[\"boat\"]\}")
+    c.run("ride Alice mount @e[tag=boat,limit=1]")
+    c.rig.tick_n(6)
+    c.live("tag=boat", 1, "ridden")
+    c.rig.net.close(c.rig.clients[first].conn)
+    c.rig.clients[first].closed = true
+    for _ in 0..10 { c.rig.wait_step() }
+    c.rig.tick_n(6)
+    c.live("tag=boat", 0, "with its rider gone")
+    c.still_out("with the player gone")
+    let crashed = c.after_crash()
+    once(crashed.copy(), [PIG, COW], "with the player gone")
+    assert(not crashed.contains("\"boat\""), "the boat's in its chunk too: {crashed}")
+    c.read_in()
+    let disk = c.on_disk()
+    once(disk.copy(), [PIG, COW], "saved with the player gone")
+    assert(not disk.contains("\"boat\""), "the boat's saved in its chunk too: {disk}")
+    let second = c.rig.join(String("Alice"))
+    c.rig.accept_pending(second)
+    c.rig.tick_n(10)
+    c.live("tag=boat", 1, "with its rider back")
+    c.live("tag=stored", 1, "with the player back")
+    c.stop()
+    println("ok leaves")
+}
+
+// The server stops with the read out and a cow in the chunk: it ends only once that's in and the chunk saved.
+fn stops(v: Vanilla, journal: bool) {
+    var c = start(v, "stops-{journal}", journal)
+    c.load_slow()
+    c.run("tp @e[type=cow] 1028.5 -60 4.5")
+    c.rig.tick_n(2)
+    c.rig.server.halt()
+    for _ in 0..100 { c.rig.wait_step() }
+    c.still_out("stopping")
+    assert(c.rig.server.saves_away() > 0, "the server stopped without the chunk")
+    c.rig.server.slow_entity_read_for_test(0, none)
+    c.wait_stopped()
+    once(saved("{c.base}/world/dim0/entities"), [PIG, COW], "stopped")
+    println("ok stops with {if journal { "a" } else { "no" }} journal")
+}
+
+// The server stops with several chunks' entities asked for, which come in at once: eight a pregen made, each
+// with a pig, and a cow in four of them. Each is saved, not only those of the first to come (CAL-2913).
+fn stops_with_many(v: Vanilla, made: bool) {
+    var c = start(v, "stops-with-many-{made}", false)
+    for x in 65..73 {
+        c.rig.console("summon cow 966.5 -60 4.5 \{NoAI:1b,PersistenceRequired:1b,Tags:[\"cow{x}\"]\}")
+    }
+    c.rig.tick_n(2)
+    for x in 65..73 {
+        if not made or x % 2 == 0 { c.rig.console("tp @e[tag=cow{x}] {x * 16 + 4}.5 -60 4.5") }
+        if made {
+            c.rig.server.stash_generated_entities(0, ChunkPos { x: x, z: 0 }, [parse_compound("\{id:\"minecraft:pig\",Pos:[{x * 16 + 6}.5d,-60.0d,8.5d],UUID:[I;1,2,4,{x}],NoAI:1b,PersistenceRequired:1b,Tags:[\"pig{x}\"]\}")!])
+        }
+    }
+    c.rig.server.flush_unloaded_generated(0)
+    // Long enough for the reads to all be back before the server looks.
+    unsafe { sleep(300000000) }
+    c.rig.server.halt()
+    unsafe { sleep(300000000) }
+    c.wait_stopped()
+    let disk = saved("{c.base}/world/dim0/entities")
+    for x in 65..73 {
+        for kind in ["cow", "pig"] {
+            if kind == "pig" and not made { continue }
+            let n = disk.split("\"{kind}{x}\"").len() - 1
+            assert(n == 1, "stopped with many, made {made}: {kind}{x} is saved {n} times:\n{disk}")
+        }
+    }
+    println("ok stops with many chunks {if made { "a pregen made" } else { "nobody asked for" }}")
+}
+
+// A hot restart comes with the read out and a cow in the chunk, and a sheep in one nobody asked for. The new
+// process has only the files, so this one hands on once both are in them.
+fn restarts(v: Vanilla, journal: bool) {
+    var c = start(v, "restarts-{journal}", journal)
+    c.run("summon sheep 966.5 -60 4.5 \{NoAI:1b,PersistenceRequired:1b,Tags:[\"away\"]\}")
+    c.load_slow()
+    c.rig.tick_n(6)
+    c.run("tp @e[type=cow] 1028.5 -60 4.5")
+    c.run("tp @e[type=sheep] 1124.5 -60 4.5")
+    c.rig.server.freeze_for_restart(c.rig.now)
+    let deadline = RestartDeadline { frozen: unsafe { Instant.now() }, budget_ns: 30000000000 }
+    for _ in 0..50 {
+        let RestartSettle.Waiting = c.rig.server.restart_settle(some(deadline)) else panic("the world was handed on without the chunk")
+        c.rig.wait_step()
+    }
+    c.still_out("frozen")
+    c.rig.server.slow_entity_read_for_test(0, none)
+    c.settle_restart(deadline)
+    once(saved("{c.base}/world/dim0/entities"), [PIG, COW, "\"away\""], "handed on")
+    println("ok restarts with {if journal { "a" } else { "no" }} journal")
+}
+
+// A pregen makes a chunk with a pig in it, and lets go of it at once, after a cow was teleported there. Each
+// is saved once, whether the cow's only in the world, a save has asked for the chunk, or it's been saved
+// there and unloaded, and after a crash too (CAL-2913).
+fn pregens(v: Vanilla, journal: bool) {
+    for before in ["in the world", "asked for", "on the disk"] {
+        var c = start(v, "pregens-{journal}", journal, true)
+        c.run("tp @e[type=cow] 1124.5 -60 4.5")
+        c.rig.tick_n(12)
+        if before == "asked for" {
+            c.run("save-all")
+            c.rig.tick_n(6)
+        }
+        if before == "on the disk" {
+            c.run("save-all")
+            c.rig.tick_n(6)
+            once(c.on_disk(), [COW], String(before))
+        }
+        c.make()
+        c.rig.tick_n(6)
+        if journal { once(c.after_crash(), [PIG, COW], "{before}, and a crash") }
+        once(c.on_disk(), [PIG, COW], "{before}, and a save")
+        c.rig.server.flush_unloaded_generated(0)
+        c.rig.tick_n(6)
+        once(c.on_disk(), [PIG, COW], "{before}, and the pregen's next chunk")
+        c.run("forceload add 1120 0")
+        c.rig.tick_n(20)
+        c.live("tag=came", 1, "with the cow {before}, loaded")
+        c.live("tag=stored", 1, "with the cow {before}, loaded")
+        c.stop()
+        once(saved("{c.base}/world/dim0/entities"), [PIG, COW], "{before}, and stopped")
+        println("ok pregens with the cow {before} and {if journal { "a" } else { "no" }} journal")
+    }
+}
+
+// A pregen makes a chunk while the read of what's saved there is out: a full save, a stop and a hot restart
+// each have what it made once that's in, and none before, as it would be written over what's there.
+fn pregens_wait(v: Vanilla, how: str) {
+    var c = start(v, "pregens-{how}", true, true)
+    c.run("tp @e[type=cow] 1124.5 -60 4.5")
+    c.run("save-all")
+    c.rig.tick_n(6)
+    once(c.on_disk(), [COW], "before the pregen")
+    c.rig.server.slow_entity_read_for_test(0, some(MADE))
+    c.make()
+    c.rig.tick_n(30)
+    c.still_out("made")
+    once(c.on_disk(), [COW], "saved with the read out")
+    let deadline = RestartDeadline { frozen: unsafe { Instant.now() }, budget_ns: 30000000000 }
+    match how {
+        "restart" => {
+            c.rig.server.freeze_for_restart(c.rig.now)
+            for _ in 0..50 {
+                let RestartSettle.Waiting = c.rig.server.restart_settle(some(deadline)) else panic("the world was handed on without the chunk")
+                c.rig.wait_step()
+            }
+        },
+        "stop" => {
+            c.rig.server.halt()
+            for _ in 0..100 { c.rig.wait_step() }
+            assert(c.rig.server.saves_away() > 0, "the server stopped without the chunk")
+        },
+        _ => {},
+    }
+    c.still_out(how)
+    match how {
+        "restart" => {
+            c.rig.server.slow_entity_read_for_test(0, none)
+            c.settle_restart(deadline)
+        },
+        "stop" => {
+            c.rig.server.slow_entity_read_for_test(0, none)
+            c.wait_stopped()
+        },
+        "stop once it's in" => {
+            c.rig.server.slow_entity_read_for_test(0, none)
+            while c.rig.server.entity_reads_away_for_test(0) > 0 { c.rig.tick() }
+            c.stop()
+        },
+        _ => {
+            c.read_in()
+            _ = c.on_disk()
+        },
+    }
+    once(saved("{c.base}/world/dim0/entities"), [PIG, COW], how)
+    println("ok pregens with the read out, then a {how}")
+}
+
+// The write of what a pregen made with what was there fails, and what was there is still on the disk. Not on
+// Windows, which won't move a folder with an open file in it.
+fn pregens_refused(v: Vanilla) {
+    var c = start(v, String("pregens-refused"), true, true)
+    c.run("tp @e[type=cow] 1124.5 -60 4.5")
+    c.run("save-all")
+    c.rig.tick_n(6)
+    once(c.on_disk(), [COW], "before the pregen")
+    // The chunk's own file can't be made while its folder's somewhere else.
+    let (folder, aside) = ("{c.base}/world/dim0/entities", "{c.base}/world/dim0/aside")
+    rename(folder.copy(), aside.copy())!
+    c.make(true)
+    c.rig.tick_n(12)
+    c.run("save-all flush")
+    rename(aside, folder.copy())!
+    let disk = saved(folder)
+    assert(times(disk, COW) == 1 and times(disk, PIG) == 0, "with the write refused, the disk has the cow {times(disk, COW)} times and the pig {times(disk, PIG)}")
+    let logged = c.rig.server.take_logs()
+    assert(logged.any(|e| "{e.message}".contains("Failed to store entity chunk [{MADE.x}, {MADE.z}]")), "the write wasn't refused")
+    c.stop()
+    println("ok pregens with a write that's refused")
+}
+
+// A chunk whose saved entities can't be read stays as it is on the disk when a pregen makes it. Not on
+// Windows, which won't write over a file another has open.
+fn pregens_unreadable(v: Vanilla) {
+    var c = start(v, String("pregens-unreadable"), false, true)
+    c.run("tp @e[type=cow] 1124.5 -60 4.5")
+    c.run("save-all")
+    c.rig.tick_n(6)
+    once(c.on_disk(), [COW], "before the pregen")
+    let file = "{c.base}/world/dim0/entities/r.2.0.mca"
+    var bytes = read(file.copy())!
+    // The first byte of the chunk's zlib stream, after its length and compression. A compression there
+    // isn't would do for no chunk at all, in vanilla too, and be written over.
+    let place = usize.wrap(MADE.x & 31) * 4
+    let sectors = u32_be(bytes, place)
+    let at = usize(sectors >> 8) * 4096 + 5
+    assert(bytes[at - 1] == 2 and bytes[at] == 0x78, "the chunk's compressed as {bytes[at - 1]}, {bytes[at]}")
+    bytes[at] = 0xFF
+    write(file.copy(), bytes)!
+    c.make()
+    c.rig.tick_n(6)
+    c.run("save-all flush")
+    c.rig.server.flush_unloaded_generated(0)
+    let logged = c.rig.server.take_logs()
+    assert(logged.any(|e| "{e.message}".contains("Failed to load entity chunk [{MADE.x}, {MADE.z}]")), "the chunk was read")
+    c.stop()
+    bytes = read(file.copy())!
+    assert(u32_be(bytes, place) == sectors and bytes[at] == 0xFF, "the pregen wrote over a chunk that can't be read")
+    bytes[at] = 0x78
+    write(file, bytes)!
+    once(saved("{c.base}/world/dim0/entities"), [COW], "once it can be read")
+    println("ok pregens with a chunk that can't be read")
+}
+
+// A recording of a cow teleported into the chunk with the read out, and out of it again, and of a sheep
+// into one nobody asked for, replays the same, though a replay has no journal.
+fn replays(v: Vanilla) {
+    var c = start(v, String("replays"), true, false, true)
+    _ = c.rig.join(String("Alice"))
+    c.run("summon sheep 966.5 -60 4.5 \{NoAI:1b,PersistenceRequired:1b,Tags:[\"away\"]\}")
+    // With no other read out, as a replay with one out takes whatever else came in with it.
+    c.rig.tick_n(5)
+    c.run("tp @e[type=sheep] 1124.5 -60 4.5")
+    c.rig.tick_n(30)
+    c.load_slow()
+    c.run("tp @e[type=cow] 1028.5 -60 4.5")
+    c.rig.tick_n(30)
+    c.still_out("recording")
+    c.run("tp @e[type=cow] 966.5 -60 8.5")
+    c.rig.tick_n(10)
+    c.read_in()
+    c.live("tag=stored", 1, "recorded")
+    c.rig.tick_n(20)
+    _ = c.rig.server.take_logs()
+    let log = c.rig.server.take_log()
+    c.stop()
+    var server = open_server_on(v, Link.replay(log)!, "{c.base}/replay", true, false)
+    let report = server.replay_all()
+    assert(report.same() and report.compared > 0, "the replay: {report.to_string()}")
+    println("ok replays")
+}
+
+// An empty server that pauses, and what it reads first, replays the same.
+fn replays_a_pause(v: Vanilla) {
+    var c = start(v, String("replays-a-pause"), true, false, true)
+    for i in 0..10 { c.rig.console("summon cow {962 + i}.5 -60 4.5 \{NoAI:1b,PersistenceRequired:1b,Tags:[\"cow{i}\"]\}") }
+    c.rig.server.set_pause_when_empty(15)
+    // A replay counts the empty ticks from its start, so both count from when a player leaves.
+    let hub = c.rig.join(String("Hub"))
+    c.rig.tick_n(5)
+    c.rig.net.close(c.rig.clients[hub].conn)
+    c.rig.clients[hub].closed = true
+    while c.rig.server.players_online() > 0 { c.rig.tick() }
+    c.rig.tick_n(293)
+    _ = c.rig.server.take_logs()
+    var before = 0
+    var during = 0
+    for i in 0..10 {
+        c.rig.console("tp @e[tag=cow{i}] {1060 + 16 * i}.5 -60 4.5")
+        c.rig.tick()
+        if during > 0 or c.rig.server.take_logs().any(|e| e.message.contains("pausing")) { during += 1 } else { before += 1 }
+        if during > 1 { c.run("save-all") }
+    }
+    assert(before >= 2 and during >= 2, "{before} teleports before the recorded pause and {during} in it")
+    c.rig.tick_n(5)
+    _ = c.rig.join(String("Alice"))
+    c.rig.tick_n(20)
+    _ = c.rig.server.take_logs()
+    let log = c.rig.server.take_log()
+    c.stop()
+    var server = open_server_on(v, Link.replay(log)!, "{c.base}/replay", true, false)
+    server.set_pause_when_empty(15)
+    let report = server.replay_all()
+    assert(report.same() and report.compared > 0, "the replay of a pause: {report.to_string()}")
+    println("ok replays-a-pause")
+}
+
+pub fn main() {
+    var v = load_vanilla_data()
+    v.world.settings.entities_wait_ns = 5000000
+    // Not an argument: CI's suite is one program, whose arguments are the names of the tests it runs.
+    let only = variable("CALCITE_CAL1902_CASE") ?? String()
+    assert(only.is_empty() or ["unloads", "saves", "moves", "teleports", "dismounts", "pauses", "leaves", "stops", "restarts", "regions", "pregens", "replays"].any(|name| only == name), "there's no case {only}")
+    if only.is_empty() or only == "unloads" { unloads(v) }
+    if only.is_empty() or only == "saves" { saves(v) }
+    if only.is_empty() or only == "moves" {
+        moves(v, none)
+        moves(v, none, true)
+    }
+    if only.is_empty() or only == "teleports" {
+        teleports(v, false)
+        teleports(v, true)
+        teleports_away(v)
+        teleports_each_tick(v)
+    }
+    if only.is_empty() or only == "dismounts" {
+        dismounts(v, true)
+        dismounts(v, false)
+        player_dismounts(v, "pig")
+        player_dismounts(v, "oak_boat")
+    }
+    if only.is_empty() or only == "pauses" { pauses(v) }
+    if only.is_empty() or only == "leaves" { leaves(v) }
+    if only.is_empty() or only == "stops" {
+        stops(v, false)
+        stops(v, true)
+        stops_with_many(v, false)
+        stops_with_many(v, true)
+    }
+    if only.is_empty() or only == "restarts" {
+        restarts(v, false)
+        restarts(v, true)
+    }
+    if only.is_empty() or only == "regions" {
+        let original = unsafe { workers() }
+        moves(v, some(1))
+        moves(v, some(4))
+        set_workers(original)
+    }
+    if only.is_empty() or only == "pregens" {
+        pregens(v, false)
+        pregens(v, true)
+        for how in ["save", "stop", "stop once it's in", "restart"] { pregens_wait(v, how) }
+        if os() != "windows" {
+            pregens_refused(v)
+            pregens_unreadable(v)
+        }
+    }
+    if only.is_empty() or only == "replays" {
+        replays(v)
+        replays_a_pause(v)
+    }
+    println("ok")
+}

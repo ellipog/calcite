@@ -12,18 +12,21 @@
 # goes in an archive: the server reads vanilla's data from the game, or downloads it from Mojang,
 # the first time it starts.
 name: nightly
+run-name: nightly ${{ inputs.branch || github.event.workflow_run.head_branch || github.ref_name }}
 
 on:
   # GitHub started each of the 20 scheduled runs from 2026-11-10 to 11-29 between 7 and 10.5
   # hours after its 03:17 UTC, so main's daily build is dispatched by rig-deep.yml once Debug and
-  # Stack depth pass (passing branch + auto=true so the 03:00 UTC daily gate still applies).
+  # Stack depth pass (passing branch + auto=true so the 03:00 UTC daily gate still applies). For a
+  # commit that passed before 03:00, rig-deep-retry.yml dispatches it once the first deep run after
+  # that fails or is cancelled (CAL-2790).
   # Legacy maintenance branches (such as 26.3) that still run Debug and Stack depth inline in
   # rig.yml continue triggering directly via workflow_run on rig.
   workflow_run:
     workflows: [rig]
     types: [completed]
     branches: ['26.*']
-  # Retry the daily release if no deep run triggered it or the first check was too early.
+  # For a day when no deep run on main ends after 03:00 UTC, or when the build failed.
   schedule:
     - cron: "17 3,9,15,21 * * *"
   workflow_dispatch:
@@ -51,7 +54,8 @@ on:
 
 permissions:
   contents: write
-  # To read rig's job logs, and delete the nightly's older object caches, which are artifacts.
+  # To read rig's job logs, delete the nightly's older object caches, which are artifacts, and
+  # start docker.yml.
   actions: write
 
 concurrency:
@@ -88,11 +92,24 @@ jobs:
           INPUT_BRANCH: ${{ inputs.branch }}
           WORKFLOW_RUN_ID: ${{ github.event.workflow_run.id }}
           WORKFLOW_RUN_BRANCH: ${{ github.event.workflow_run.head_branch }}
-          WORKFLOW_SHA: ${{ github.workflow_sha }}
           REF_NAME: ${{ github.ref_name }}
           INPUT_TAG: ${{ inputs.tag }}
         run: |
           set -euo pipefail
+          # GitHub refuses this workflow's token a release of a commit whose workflow files are on no
+          # branch. keep-workflow-files.yml keeps the files on a branch each time they change, and
+          # this keeps the commit's own while it's built. GitHub refuses that branch for the same
+          # reason, so it also shows whether the commit can have a release (CAL-2790).
+          keep_files() {
+            local said
+            if said=$(gh api -X POST "repos/$GITHUB_REPOSITORY/git/refs" -f "ref=refs/heads/workflow-files/$BRANCH/$1" -f "sha=$1" 2>&1); then return 0; fi
+            case "$said" in
+              *"Reference already exists"*) return 0 ;;
+              *"Resource not accessible by integration"*) return 1 ;;
+            esac
+            echo "::error::Could not make a branch at ${1:0:7}: $said"
+            exit 1
+          }
           skip() {
             if [ "$EVENT" = "schedule" ] && [ "${KIND:-}" = "nightly" ]; then
               if [ -z "${latest_published:-}" ] || [ "$(( $(date -u +%s) - $(date -u -d "$latest_published" +%s) ))" -gt 86400 ]; then
@@ -250,23 +267,17 @@ jobs:
             fi
             echo "$minecraft"
           }
-          # Compare the workflows that produced the required checks, not unrelated workflows.
-          # The packaging jobs themselves use the workflow revision that started this run.
-          gate_workflows() {
-            gh api "repos/$GITHUB_REPOSITORY/contents/.github/workflows?ref=$1" --jq '
-              map(select(.name == "rig.yml" or .name == "rig-deep.yml")) |
-              sort_by(.name) | map([.name, .sha]) | @json
-            '
-          }
-          workflow_ref="$BRANCH"
-          if [ "$KIND" = "nightly" ]; then workflow_ref="$WORKFLOW_SHA"; fi
-          release_workflows=$(gate_workflows "$workflow_ref")
+          # A commit counts if it passed what its branch asked for when it was tested. The branch's
+          # Rig workflows may have changed since: that says nothing about the commit, and asking for
+          # the same files left every commit from before a change without a nightly (CAL-2790).
           # Filter out failed and cancelled runs at the API, so bursts of merges cannot hide a green run.
           runs_json=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/workflows/rig.yml/runs?branch=$BRANCH&event=push&status=success&per_page=100" --jq '.workflow_runs[] | [.id, .head_sha, .created_at] | @tsv')
           run=""
           sha=""
           plan_job=""
           plan_log=""
+          # Most deep runs of main are put off (CAL-3080), so each is looked up once for all commits.
+          declare -A deep_unfit=()
           while IFS=$'\t' read -r cand_run cand_sha cand_created; do
             [ -n "$cand_run" ] || continue
             if [ "$KIND" = "nightly" ] && [ -n "$current" ]; then
@@ -348,6 +359,7 @@ jobs:
                 if ! [[ "$deep_run_id" =~ ^[0-9]+$ ]]; then
                   continue
                 fi
+                if [ -n "${deep_unfit[$deep_run_id]:-}" ]; then continue; fi
                 if ! deep_jobs_json=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$deep_run_id/jobs?per_page=100" 2>/dev/null); then
                   continue
                 fi
@@ -363,6 +375,7 @@ jobs:
                   else "0" end
                 ' <<< "$deep_jobs_json" 2>/dev/null) || continue
                 if [ "$deep_valid" != "1" ]; then
+                  deep_unfit[$deep_run_id]=1
                   continue
                 fi
                 deep_plan_job=$(jq -r '.jobs[] | select(.name == "Plan deep checks") | .id' <<< "$deep_jobs_json" 2>/dev/null | head -1) || continue
@@ -394,9 +407,16 @@ jobs:
                 continue
               fi
             fi
-            candidate_workflows=$(gate_workflows "$cand_sha")
-            if [ "$candidate_workflows" != "$release_workflows" ]; then
-              echo "::notice::${cand_sha:0:7} passed on different Rig workflows; checking the next candidate."
+            minecraft=$(minecraft_version "$cand_sha")
+            if [ "$recent_nightly" = "true" ]; then
+              previous_minecraft=$(minecraft_version "$current")
+              if [ "$minecraft" = "$previous_minecraft" ]; then
+                skip "A nightly ($latest_tag) for Minecraft $minecraft was already made at $latest_published, since 03:00 UTC."
+              fi
+              echo "::notice::Minecraft changed from $previous_minecraft to $minecraft; publishing another nightly."
+            fi
+            if ! keep_files "$cand_sha"; then
+              echo "::notice::${cand_sha:0:7} passed, but GitHub refuses a release of it, as no branch has its workflow files; checking the next candidate."
               continue
             fi
             run="$cand_run"
@@ -409,15 +429,7 @@ jobs:
             if [ "$recent_nightly" = "true" ]; then
               skip "A nightly ($latest_tag) was already made at $latest_published, since 03:00 UTC."
             fi
-            skip "No eligible commit on $BRANCH has passing full Rig and deep checks with matching Rig workflows."
-          fi
-          minecraft=$(minecraft_version "$sha")
-          if [ "$recent_nightly" = "true" ]; then
-            previous_minecraft=$(minecraft_version "$current")
-            if [ "$minecraft" = "$previous_minecraft" ]; then
-              skip "A nightly ($latest_tag) for Minecraft $minecraft was already made at $latest_published, since 03:00 UTC."
-            fi
-            echo "::notice::Minecraft changed from $previous_minecraft to $minecraft; publishing another nightly."
+            skip "No newer commit on $BRANCH that can have a release has passed its full Rig and deep checks."
           fi
           prev_sha=$(tag_sha "$prev_tag")
           prev_calx=""
@@ -1231,3 +1243,38 @@ jobs:
               gh api -X DELETE "repos/$GITHUB_REPOSITORY/git/refs/tags/nightly" > /dev/null 2>&1 || true
             fi
           fi
+      # The next release is of a newer commit, so the workflow files kept for older ones can go. This
+      # one's stay, as the commits after it have them until the next change.
+      - name: Delete the workflow files kept for older commits
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BRANCH: ${{ needs.pick.outputs.branch }}
+          SHA: ${{ needs.pick.outputs.sha }}
+        run: |
+          set -euo pipefail
+          kept=$(gh api --paginate "repos/$GITHUB_REPOSITORY/git/matching-refs/heads/workflow-files/$BRANCH/" --jq '.[] | [.ref, .object.sha] | @tsv')
+          while IFS=$'\t' read -r ref at; do
+            [ -n "$ref" ] && [ "$at" != "$SHA" ] || continue
+            if git -C calcite merge-base --is-ancestor "$at" "$SHA"; then
+              gh api -X DELETE "repos/$GITHUB_REPOSITORY/git/$ref"
+            fi
+          done <<< "$kept"
+      # docker.yml used to wait for this workflow's end (workflow_run). It got none after a run that
+      # rig-deep.yml started with its token, which most are, so no release after nightly-2026-12-17
+      # got an image. It's started here for every release, whoever started this run. The release is
+      # out by now and nothing waits for this job, so a failure turns the run red and changes nothing
+      # else. That's why it's the last step.
+      - name: Start the release's Docker image
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.pick.outputs.tag }}
+        run: |
+          set -euo pipefail
+          for wait in 0 15 60; do
+            sleep "$wait"
+            if gh api -X POST "repos/$GITHUB_REPOSITORY/actions/workflows/docker.yml/dispatches" \
+              -f ref="main" -f "inputs[tag]=$TAG"; then exit 0; fi
+          done
+          echo "::error::$TAG is out but has no Docker image, as docker.yml didn't start. Run it from main with this tag."
+          exit 1

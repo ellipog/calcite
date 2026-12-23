@@ -4,14 +4,19 @@
 /// `permissions` provider answers checks instead, granting, denying or leaving a node to its
 /// default. Each region caches answers until the next tick or a change to permissions.
 ///
+/// Once such a plugin is disabled for its faults, what it denied is unknown, so its going can't be
+/// taken for a grant: operators of level 4 keep what plugins let any player or operator have, and
+/// no one else has it, until another plugin claims the provider or the server restarts. With
+/// `plugin-permission-fallback` the defaults decide instead (CAL-2799).
+///
 /// `version` goes up whenever what a player may use could change, so the command tree each
 /// player was sent can be sent again (`plugin.commands`).
 module plugin.permissions
 
 import java.uuid.{Uuid}
 import plugin.abi_v1.{
-    PERMISSION_DEFAULT_EVERYONE, PERMISSION_DEFAULT_NOBODY, PERMISSION_DEFAULT_OP_LEVEL_4, STATUS_BAD_ARGUMENT,
-    STATUS_CONFLICT, STATUS_OK,
+    PERMISSION_DEFAULT_EVERYONE, PERMISSION_DEFAULT_NOBODY, PERMISSION_DEFAULT_NOT_OP, PERMISSION_DEFAULT_OP_LEVEL_4,
+    STATUS_BAD_ARGUMENT, STATUS_CONFLICT, STATUS_OK,
 }
 
 /// What a permission provider says about a node.
@@ -61,6 +66,12 @@ pub fn valid_node(node: String) -> bool {
     return true
 }
 
+// Whether a default gives a node to others than operators of level 4. `not_op` does, though its number
+// is above theirs.
+fn opens(granted_to: u32) -> bool {
+    return granted_to < PERMISSION_DEFAULT_OP_LEVEL_4 or granted_to == PERMISSION_DEFAULT_NOT_OP
+}
+
 /// Whether a player whose operator level is `op_level` (0 for none) has a node whose default is
 /// `granted_to`, a `PermissionDefault`.
 pub fn default_allows(granted_to: u32, op_level: i32) -> bool {
@@ -70,6 +81,9 @@ pub fn default_allows(granted_to: u32, op_level: i32) -> bool {
     if granted_to == PERMISSION_DEFAULT_NOBODY {
         return false
     }
+    if granted_to == PERMISSION_DEFAULT_NOT_OP {
+        return op_level <= 0
+    }
     return op_level >= i32.wrap(granted_to)
 }
 
@@ -78,6 +92,8 @@ pub struct Permissions {
     nodes: SortedMap<String, Node>
     namespaces: SortedMap<String, Node>
     changes: u64
+    // Whether the plugin that answered checks was disabled, and nothing answers in its place.
+    lost: bool = false
 }
 
 impl Permissions {
@@ -92,6 +108,24 @@ impl Permissions {
         return self.changes
     }
 
+    /// Whether the plugin that answered checks was disabled and only operators of level 4 have
+    /// what plugins register. It counts as a change.
+    pub fn lose_provider(mut self, lost: bool) {
+        self.lost = lost
+        self.changes += 1
+    }
+
+    /// Whether a player who isn't an operator of level 4 has some node by default.
+    pub fn any_open(self) -> bool {
+        for n in self.nodes.values() {
+            if opens(n.granted_to) { return true }
+        }
+        for n in self.namespaces.values() {
+            if opens(n.granted_to) { return true }
+        }
+        return false
+    }
+
     /// Notes that what players may use changed outside the nodes, such as an operator's level.
     pub fn changed(mut self) {
         self.changes += 1
@@ -101,7 +135,7 @@ impl Permissions {
     /// or a default `PermissionDefault` hasn't, or `conflict` for a node another plugin has.
     /// Registering a node again changes its default.
     pub fn register(mut self, plugin: String, node: String, granted_to: u32) -> i32 {
-        if not valid_node(node) or granted_to > PERMISSION_DEFAULT_NOBODY {
+        if not valid_node(node) or granted_to > PERMISSION_DEFAULT_NOT_OP {
             return STATUS_BAD_ARGUMENT
         }
         if let n = self.nodes.find(node) {
@@ -118,7 +152,7 @@ impl Permissions {
     }
 
     pub fn register_namespace(mut self, plugin: String, prefix: String, granted_to: u32) -> i32 {
-        if not valid_node(prefix) or prefix.len() > 126 or granted_to > PERMISSION_DEFAULT_NOBODY {
+        if not valid_node(prefix) or prefix.len() > 126 or granted_to > PERMISSION_DEFAULT_NOT_OP {
             return STATUS_BAD_ARGUMENT
         }
         if prefix != plugin and not prefix.starts_with("{plugin}.") {
@@ -154,22 +188,36 @@ impl Permissions {
         self.changes += 1
     }
 
-    /// Who has `node` by default, a `PermissionDefault`: the plugin's choice, or for a node no
-    /// plugin registered, operators of level 4 alone.
+    /// Who has `node` while no provider says, a `PermissionDefault`: the plugin's choice, or for a
+    /// node no plugin registered, operators of level 4 alone. They alone have what the plugin
+    /// opens to more once the provider is lost.
     pub fn default_of(self, node: String) -> u32 {
+        return self.default_or(node, PERMISSION_DEFAULT_OP_LEVEL_4)
+    }
+
+    /// The same, but `otherwise` for a node no plugin registered, as the one that asks chose. Once the
+    /// provider is lost, that's no more open than what plugins registered (CAL-2839).
+    pub fn default_or(self, node: String, otherwise: u32) -> u32 {
+        let given = self.registered_default(node) ?? otherwise
+        return if self.lost and opens(given) { PERMISSION_DEFAULT_OP_LEVEL_4 } else { given }
+    }
+
+    // Who has `node` by default as the plugin that registered it, or a prefix of it, chose, none
+    // where no plugin did.
+    fn registered_default(self, node: String) -> u32? {
         if let n = self.nodes.find(node) {
-            return n.granted_to
+            return some(n.granted_to)
         }
         if not self.namespaces.is_empty() and valid_node(node) {
             var end = node.len()
             while end > 0 {
                 end -= 1
                 if node.byte_at(end) == b'.' {
-                    if let n = self.namespaces.find(node[..end].copy()) { return n.granted_to }
+                    if let n = self.namespaces.find(node[..end].copy()) { return some(n.granted_to) }
                 }
             }
         }
-        return PERMISSION_DEFAULT_OP_LEVEL_4
+        return none
     }
 
     /// The nodes, each with its plugin and default, in node order.

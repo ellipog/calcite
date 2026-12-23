@@ -1,0 +1,239 @@
+/// Checks a plugin's changes to a mob that ticks with another region than the one its handler runs
+/// in (CAL-2627). A mob that crossed into the East player's region dies there while it still ticks
+/// with the West player's, and the plugin, which hears it, hurts, heals, moves, changes and removes
+/// the mobs of the East's region above it; one of the East's own dies under a mob that crossed; a
+/// mob is taken into the West player's region and healed there in one call; and one that dies of a
+/// change has the plugin change another. A change to a mob of another region was dropped, and so was
+/// the heal of the one taken west. Each split run gives the same with 1 and 4 workers, freezing all
+/// or skipping cut copies, as a single-owner run.
+module test.plugin_order_owners
+
+import plugin.loader.{Notice}
+import std.crypto.{RsaKey}
+import std.env.{variable}
+import std.fs.{copy_dir_all, write_text}
+import std.net.{Net}
+import std.path.{join}
+import std.pool.{set_workers, workers}
+import test.cal_1580.{before_delivery, tagged}
+import test.support.hostile.{Rig, Vanilla, WORLDS, answer, load_vanilla_data, new_server, stopped}
+import test.support.plugin_fixture.{fixture_dir, plugin_host, published, run_child}
+
+const ID: str = "orders"
+
+// Changes the mob above one that dies, by its tags.
+const ORDERS: str = ##"
+import calcite.{AbiError, BlockBox, Entity, Location, REGISTRY_DAMAGE_TYPE, REGISTRY_MOB_EFFECT, RegionCtx, Vec3}
+import calcite.attrs.{on, plugin}
+import calcite.kit.{Event, from_bytes, to_bytes}
+import std.nbt.{Tag}
+
+@plugin(id: "orders", name: "Orders", version: "1.0.0")
+pub struct Orders {
+    died: Died
+}
+
+@on("entity_death")
+pub fn died(ctx: RegionCtx, e: Event) ! AbiError {
+    let raw = e.get<u64>("entity") else return
+    let dead = try ctx.entity_snapshot(Entity { raw: raw })
+    let (x, z) = (i32.saturate(dead.x.floor()), i32.saturate(dead.z.floor()))
+    let (from, to) = if dead.y < -64.0 { (-61, -58) } else { (-56, -53) }
+    let world = try ctx.world_by_name("minecraft:overworld")
+    let speed = try ctx.id_resolve(REGISTRY_MOB_EFFECT, "minecraft:speed")
+    let generic = try ctx.id_resolve(REGISTRY_DAMAGE_TYPE, "minecraft:generic")
+    let box = BlockBox { min_x: x, min_y: from, min_z: z, max_x: x, max_y: to, max_z: z }
+    for s in try ctx.entities_in_box(world, box) {
+        let mob = Entity { raw: s.entity }
+        let nbt = (try from_bytes(try ctx.entity_nbt_read(mob))).to_snbt()
+        if nbt.contains("hurt_healed") {
+            try ctx.entity_damage(mob, 3.0f32, generic, none)
+            try ctx.entity_heal(mob, 1.0f32)
+        }
+        if nbt.contains("given") { try ctx.entity_add_effect(mob, speed, 200, 1, 6) }
+        if nbt.contains("cleared") { try ctx.entity_remove_effect(mob, speed) }
+        if nbt.contains("pushed") { try ctx.entity_set_velocity(mob, Vec3 { x: 0.5, y: 0.25, z: -0.5 }) }
+        if nbt.contains("merged") {
+            var patch = LinkedMap<String, Tag>()
+            patch.insert(String("Glowing"), Tag.Byte(1i8))
+            try ctx.entity_nbt_merge(mob, to_bytes(Tag.Compound(patch)))
+        }
+        if nbt.contains("removed") { try ctx.entity_remove(mob) }
+        if nbt.contains("moved") {
+            try ctx.entity_teleport(mob, Location { world: world.raw, x: s.x + 2.0, y: s.y, z: s.z, yaw: 0.0f32, pitch: 0.0f32 })
+        }
+        if nbt.contains("taken") {
+            try ctx.entity_teleport(mob, Location { world: world.raw, x: 7.5, y: s.y, z: s.z, yaw: 0.0f32, pitch: 0.0f32 })
+            try ctx.entity_heal(mob, 3.0f32)
+        }
+        if nbt.contains("killed") { try ctx.entity_damage(mob, 100.0f32, generic, none) }
+    }
+}
+"##
+
+// What each order comes to, as `ordered` says it.
+const DONE: [str; 13] = [
+    "hurt_healed: 8.0f",
+    "given: \"minecraft:speed\"",
+    "cleared: none",
+    "pushed: [0.5d, 0.25d, -0.5d]",
+    "merged: 1b",
+    "removed: none",
+    "moved: 2.5 along",
+    "taken: 7.0f",
+    "killed: none",
+    "visitor_hurt_healed: 8.0f",
+    "visitor_removed: none",
+    "taken to 7.5, own_taken to 7.5 with 7.0f",
+    "above the one killed: 8.0f",
+]
+
+fn check(good: bool, what: String) {
+    if not good {
+        panic(what)
+    }
+}
+
+// A server with the plugin in a folder of its own, as a library maps once a path, with the West
+// player at 0 and, where `split`, the East one at 1024.
+fn started(v: Vanilla, rsa: RsaKey, dir: String, name: String, split: bool) -> Rig {
+    let folder = join(dir.copy(), name.copy())
+    copy_dir_all(join(dir, "plugins"), join(folder.copy(), "plugins"))!
+    var host = plugin_host(folder, [ID])
+    host.bind_registries(v.registries)
+    let net = Net.new()!
+    var server = new_server(v, net, rsa, "{WORLDS}/order-owners-{name}")
+    server.install_plugins(host)
+    let port = server.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    for c in ["gamerule spawn_mobs false", "gamerule mob_drops false", "defaultgamemode creative"] {
+        rig.console(String(c))
+    }
+    let west = rig.join("West")
+    rig.console("tp West 0.5 -60 0.5")
+    rig.accept_pending(west)
+    if split {
+        rig.server.split_entities_for_test()
+        let east = rig.join("East")
+        rig.console("tp East 1024.5 -60 0.5")
+        rig.accept_pending(east)
+    }
+    rig.tick_n(3)
+    return rig
+}
+
+// What a `data get` answers, after its "data: ", or "none" where it found nothing.
+fn data(rig: mut Rig, tag: str, path: str) -> String {
+    let said = answer(mut rig, "data get entity @e[tag={tag},limit=1] {path}")
+    let at = said.find("data: ") else return String("none")
+    return said[at + 6..]
+}
+
+// How far east the mob tagged `tag` is.
+fn along(rig: mut Rig, tag: str) -> f64 {
+    let said = data(mut rig, tag, "Pos[0]")
+    return f64.parse(said.replace("d", "")) ?? panic("{tag} is at {said}")
+}
+
+// Each lane: its mob's tag, more of its NBT, what shows the change, and whether the mob, rather
+// than the one that dies under it, crossed.
+fn lanes() -> List<(str, str, str, bool)> {
+    return [
+        ("hurt_healed", "", "Health", false),
+        ("given", "", "active_effects[0].id", false),
+        ("cleared", "active_effects:[\{id:\"minecraft:speed\",duration:200\}],", "active_effects", false),
+        ("pushed", "", "Motion", false),
+        ("merged", "", "Glowing", false),
+        ("removed", "", "Health", false),
+        ("moved", "", "Pos", false),
+        ("taken", "Health:4f,", "Health", false),
+        ("killed", "", "Health", false),
+        ("visitor_hurt_healed", "", "Health", true),
+        ("visitor_removed", "", "Health", true),
+    ]
+}
+
+// One string per lane, then the mob taken west by one of its own region, and the one above the mob
+// that's killed.
+fn ordered(v: Vanilla, rsa: RsaKey, dir: String, threads: usize, split: bool, mode: str) -> List<String> {
+    set_workers(threads)
+    let run = "{threads} {mode} split={split}"
+    var rig = started(v, rsa, dir, "{threads}-{split}-{mode}", split)
+    rig.server.set_mob_skips(mode == "freeze_all", false, false)
+    // The lanes are where the East player is, at `b`, and what crosses starts where the West one is,
+    // at `s`. The mobs come before those that die under them, so they've ticked by then in a
+    // single-owner run.
+    let b = if split { 1024 } else { 16 }
+    let s = if split { 6 } else { 44 }
+    let still = "NoAI:1b,NoGravity:1b,PersistenceRequired:1b"
+    for (n, lane) in lanes().enumerate() {
+        let (tag, nbt, _, crosses) = lane
+        rig.console("summon pig {if crosses { s } else { b }}.5 -60 {i32.wrap(n) * 3 - 16}.5 \{{still},{nbt}Tags:[\"{tag}\"]\}")
+    }
+    rig.console("summon pig {b}.5 -60 20.5 \{{still},Health:4f,Tags:[\"own_taken\"]\}")
+    rig.console("summon pig {b}.5 -55 8.5 \{{still},Tags:[\"above_hurt_healed\"]\}")
+    for (n, lane) in lanes().enumerate() {
+        rig.console("summon pig {if lane.3 { b } else { s }}.5 -50 {i32.wrap(n) * 3 - 16}.5 \{{still},Health:1f,Tags:[\"dies\",\"under_{lane.0}\"]\}")
+    }
+    rig.console("summon pig {b}.5 -50 20.5 \{{still},Health:1f,Tags:[\"dies\",\"under_own_taken\"]\}")
+    rig.tick_n(3)
+    for (n, lane) in lanes().enumerate() {
+        if lane.3 { rig.console("tp @e[tag={lane.0}] {b}.5 -60 {i32.wrap(n) * 3 - 16}.5") }
+        rig.console("tp @e[tag=under_{lane.0}] {b}.5 -140 {i32.wrap(n) * 3 - 16}.5")
+        let apart = rig.server.entity_region(0, tagged(rig, lane.0).id) != rig.server.entity_region(0, tagged(rig, "under_{lane.0}").id)
+        check(apart == split, "{run}: the wrong owners for {lane.0}")
+    }
+    rig.console("tp @e[tag=under_own_taken] {b}.5 -140 20.5")
+    check(rig.server.entity_region(0, tagged(rig, "own_taken").id) == rig.server.entity_region(0, tagged(rig, "under_own_taken").id), "{run}: the wrong owners for own_taken")
+    before_delivery(mut rig)
+    rig.server.barrier()
+    var out = List<String>()
+    for (tag, _, path, _) in lanes() {
+        let shown = if path == "Pos" { "{along(mut rig, tag) - f64(b)} along" } else { data(mut rig, tag, path) }
+        out.push("{tag}: {shown}")
+    }
+    out.push("taken to {along(mut rig, "taken")}, own_taken to {along(mut rig, "own_taken")} with {data(mut rig, "own_taken", "Health")}")
+    out.push("above the one killed: {data(mut rig, "above_hurt_healed", "Health")}")
+    stopped(mut rig)
+    if let d = mut rig.server.driver.value {
+        for n in d.host.take_notices() {
+            if let Notice.Faulted(f) = n { panic("{run}: {f.handler} {f.kind.name()}: {f.message}") }
+        }
+        d.host.shutdown()
+    }
+    return out
+}
+
+fn suite(dir: String) {
+    let original = unsafe { workers() }
+    let v = load_vanilla_data()
+    let rsa = RsaKey.generate(1024)
+    let whole = ordered(v, rsa, dir.copy(), 1usize, false, "skip")
+    println(whole.join("\n"))
+    check(whole == DONE.to_list().map(|line| String(line)), String("a single owner's run didn't do what was asked"))
+    var wrong = String()
+    for threads in [1usize, 4usize] {
+        for mode in ["skip", "freeze_all"] {
+            let split = ordered(v, rsa, dir.copy(), threads, true, mode)
+            for i in 0..whole.len() {
+                if split[i] != whole[i] {
+                    wrong = "{wrong}\n{threads} {mode} split {split[i]} vs single owner {whole[i]}"
+                }
+            }
+        }
+    }
+    set_workers(original)
+    check(wrong.is_empty(), "split runs differ:{wrong}")
+}
+
+pub fn main() {
+    if let dir = variable("CALCITE_ORDER_DIR") {
+        suite(dir)
+        return
+    }
+    let dir = fixture_dir("CALCITE_ORDER_FIXTURES", ID, ORDERS, "\"events\", \"world_write\"")
+    write_text(join(dir.copy(), "plugins/capabilities.toml"), "[plugins.{ID}]\ngrant = [\"world_write\"]\n")!
+    if published(dir, "CALCITE_BUILD_ORDER_FIXTURES", ID) { return }
+    run_child("plugin_order_owners", "CALCITE_ORDER_DIR", dir)
+    println("ok")
+}

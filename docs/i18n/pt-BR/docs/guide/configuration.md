@@ -46,7 +46,7 @@ O que cada configuração faz:
 | `bug-report-link` | O link que o menu de pausa do jogo oferece para reportar um bug |
 | `region-file-compression`, `sync-chunk-writes` | Como os arquivos de região são escritos |
 | `entity-broadcast-range-percentage` | A que distância os jogadores veem entidades, como porcentagem do alcance de cada tipo |
-| `max-tick-time` | Se um tick atrasar esse tanto de milissegundos, o servidor para e escreve um crash report em `crash-reports/`. 60000 por padrão, `-1` desliga |
+| `max-tick-time` | Se um tick demorar esse tanto de milissegundos a mais, o servidor para e escreve um crash report em `crash-reports/`. Um servidor que só está atrasado continua rodando. 60000 por padrão, `-1` desliga |
 | `enable-rcon`, `rcon.port`, `rcon.password` | Console remoto. Desligado por padrão, e também enquanto a senha estiver vazia. Porta 25575 |
 | `enable-query`, `query.port` | Responde a consultas GameSpy 4, em UDP. Desligado por padrão. Porta 25565. `query-plugins` em `calcite.properties` define se ele lista os plugins |
 | `management-server-enabled`, `management-server-host`, `management-server-port`, `management-server-secret`, `management-server-allowed-origins`, `status-heartbeat-interval` | O servidor de gerenciamento: o endereço, `localhost` por padrão, a porta, em que 0 escolhe uma livre, as 40 letras e dígitos com que um cliente se autentica, criados quando o arquivo é escrito pela primeira vez, as origens web aceitas e os segundos entre os avisos de status que ele envia, 0 para nenhum. Desligado por padrão |
@@ -87,6 +87,10 @@ Os jogadores recebem as mesmas mensagens que o vanilla mostra: que estão banido
 
 O vanilla deixa um endereço tentar fazer login quantas vezes quiser. Em um servidor público, `login-throttle=4000` em `calcite.properties` recusa a tentativa de um endereço que tentou há menos de 4 segundos e pede ao jogador que espere um pouco.
 
+Um endereço também pode ter no máximo 32 conexões abertas cujos jogadores ainda não entraram, contando as consultas da lista de servidores. As que passarem disso são fechadas na hora, e o log registra isso no máximo uma vez por minuto para cada endereço. Um endereço IPv6 conta junto com o resto do seu /48. Jogadores que já entraram não contam, então qualquer número deles pode jogar de um mesmo endereço. `pending-connections-per-address` define o limite, e `0` o remove, como no vanilla.
+
+`127.0.0.1` e os endereços de redes privadas, incluindo os `100.64.0.0/10` do Tailscale, não têm limite, já que um proxy ou túnel seu pode dar um deles a todos os jogadores. Com `velocity-forwarding` ligado, nenhum endereço tem. Se um proxy ou túnel externo der a todos os jogadores um único endereço público, aumente o limite.
+
 ## Anti-xray {#anti-xray}
 
 Um cliente de x-ray desenha o mundo sem a pedra, então mostra cada minério e cada baú enterrado que o servidor envia. O anti-xray do Calcite para de enviar o que nenhum jogador consegue ver. Vem desligado e funciona em camadas, cada uma ligada em `calcite.properties`; as outras precisam de `hide-ores=true`.
@@ -121,6 +125,17 @@ Com `seed-protection=true` no `calcite.properties`, o Calcite posiciona os miné
 - `/seed` continua mostrando a semente aos operadores.
 - Custa alguns microssegundos por chunk, e só quando chunks são gerados.
 
+## Grandes explosões de TNT {#big-tnt-explosions}
+
+Quando milhares de TNTs explodem juntas, o vanilla calcula cada explosão no tick em que ela deve ocorrer, e o servidor fica parado até terminar. `tnt-max-tick-time=20` em `calcite.properties` mantém o servidor rodando: quando um tick já levou 20 milissegundos, a TNT que ainda não teve sua vez espera o próximo.
+
+- Toda a TNT acaba explodindo, e as explosões continuam empurrando a que espera. Demora mais até a última explodir, e os jogadores veem a TNT que espera parada no ar.
+- Cada TNT espera tantos ticks quanto as outras, e a TNT sempre tem pelo menos 5 milissegundos de cada tick.
+- O resto do tick vem depois da TNT, então os ticks duram mais do que a configuração diz. Por isso 20 serve para a maioria dos servidores, e não 50.
+- Enquanto toda a TNT couber no tempo que tem, tudo explode no mesmo tick que no vanilla. Se não couber, um canhão de TNT pode errar. Deixe a configuração desativada onde isso importar mais do que o lag.
+
+Vem desativada por padrão e não faz nada enquanto o servidor grava suas entradas.
+
 ## Idioma {#language}
 
 Os comandos próprios do Calcite, as mensagens no jogo (avisos de reinício e crash na hotbar, motivos de desconexão e upgrade, andamento da pré-geração) e o visual de console e logs próprios do Calcite estão disponíveis em inglês (`en`), chinês simplificado (`zh`), japonês (`ja`), espanhol (`es`), português do Brasil (`pt`), norueguês bokmål (`nb`) e sueco (`sv`).
@@ -149,18 +164,17 @@ O heartbeat roda numa thread em segundo plano com timeouts curtos, falha em sil�
 
 O Calcite separa atualizações dentro da mesma versão de upgrades para versões mais novas do Minecraft:
 
-- `update` baixa a build mais recente para a sua versão atual do Minecraft, verifica o SHA-256 diretamente em `https://github.com/ellipog/calcite/releases/download/<tag>/SHA256SUMS`, salva o binário atual e a biblioteca Wasmtime ao lado dele como `calcite.prev` e `libwasmtime.so.prev` (`wasmtime.dll.prev`, `libwasmtime.dylib.prev`), troca os dois pelos novos juntos e faz um reinício sem queda sem desconectar jogadores (no Linux e macOS; no Windows renomeia o `.exe` em execução e reinicia de forma limpa). Uma build sem biblioteca Wasmtime, como as da 26.3, deixa a biblioteca ao lado do servidor como está. Use `update check` para só consultar, `update <tag>` para uma build específica e `update rollback` para restaurar o binário e a biblioteca anteriores. Depois de uma atualização interrompida e desfeita, o binário e a biblioteca em execução já são os de antes dela, então `update rollback` avisa que não há atualização para reverter e os deixa como estão. Se a última mudança incluiu plugins, `update rollback` também devolve `plugins/` e `plugins-data/` no reinício, e se foi só de plugins, deixa o binário como está (veja [Plugins em upgrades e rollbacks](../hosting.md#plugins-across-upgrades-and-rollbacks)). `update --plugins` atualiza também os plugins instalados. Primeiro ele verifica o diretório de plugins que o `calcite.properties` escolhe (veja [O diretório de plugins](#the-plugin-directory)) e interrompe a atualização se essa verificação falhar.
+- `update` baixa a build mais recente para a sua versão atual do Minecraft, verifica o SHA-256 diretamente em `https://github.com/ellipog/calcite/releases/download/<tag>/SHA256SUMS`, salva o binário atual e a biblioteca Wasmtime ao lado dele como `calcite.prev` e `libwasmtime.so.prev` (no Windows `wasmtime.dll.prev` e `calcite.pdb.prev`, no macOS `libwasmtime.dylib.prev`), troca os dois pelos novos juntos e faz um reinício sem queda sem desconectar jogadores (no Linux e macOS; no Windows renomeia o `.exe` em execução e reinicia de forma limpa). Uma build sem biblioteca Wasmtime, como as da 26.3, deixa a biblioteca ao lado do servidor como está. Use `update check` para só consultar, `update <tag>` para uma build específica e `update rollback` para restaurar o binário e a biblioteca anteriores. Depois de uma atualização interrompida e desfeita, o binário e a biblioteca em execução já são os de antes dela, então `update rollback` avisa que não há atualização para reverter e os deixa como estão. Se a última mudança incluiu plugins, `update rollback` também devolve `plugins/` e `plugins-data/` no reinício, e se foi só de plugins, deixa o binário como está (veja [Plugins em upgrades e rollbacks](../hosting.md#plugins-across-upgrades-and-rollbacks)). `update --plugins` atualiza também os plugins instalados. Primeiro ele verifica o diretório de plugins que o `calcite.properties` escolhe (veja [O diretório de plugins](#the-plugin-directory)) e interrompe a atualização se essa verificação falhar.
 - `upgrade` (ou `upgrade <version>`) faz upgrade para uma versão mais nova do Minecraft (recusando downgrades). Antes de fazer backup ou baixar qualquer coisa, verifica cada plugin em `plugins/` contra o destino: a versão principal da API de plugins em `api_version`, um `mc_version` fixado e números de `protocol` fixados. Lista cada plugin que não é compatível e o motivo e, em uma linha separada, cada plugin que não dá para verificar porque a versão da API de plugins ou o protocolo do destino não é conhecido, e para. Releases de antes de o `releases.json` informar o protocolo não o têm, então, contra uma delas, um plugin que fixa `protocol` sempre para o upgrade. `upgrade <version> --force` continua mesmo assim; `--no-plugins` não pula a verificação. Se houver plugins que rodam em WASM, ele então baixa a release e verifica se cada um ainda compila com a biblioteca Wasmtime dela. Se algum não compilar, o upgrade para, e `--force` não pula isso. Depois, por padrão, faz backup da pasta do mundo em `backups/pre-upgrade-<from>-<timestamp>/` e, se houver plugins, de `plugins/` e `plugins-data/` em `backups/pre-upgrade-<from>-<timestamp>-plugins/` (`--no-backup` pula os dois), desconecta os jogadores com o aviso da nova versão e inicia o binário atualizado. Atualizações de plugins ainda não fazem parte de um upgrade. Use `upgrade check` para listar versões mais novas do Minecraft.
 
 Uma build Legacy x86-64-v2 (veja [Baixar uma build nightly](start.md#download-a-nightly)) só faz update e upgrade para builds Legacy. Quando a release que ela instalaria não tem arquivo Legacy, o `update` e o `upgrade` param com uma mensagem antes de fazer backup ou baixar qualquer coisa, e nunca instalam a build Standard x86-64-v3, que precisa de AVX2.
 
 A descoberta de releases lê `https://calcitemc.com/api/releases.json` para evitar limite de API do GitHub em IPs compartilhados de hospedagem, enquanto os arquivos e checksums são baixados diretamente do GitHub Releases.
 
-Três configurações do `calcite.properties` automatizam isso:
+Só `upgrade` passa para uma versão mais nova do Minecraft. `update` pode rodar sozinho, com duas configurações do `calcite.properties`:
 
 - `auto-update` é `check` por padrão, que avisa no console quando sai uma build mais nova. `apply` a instala, e `off` não faz nenhum dos dois. A verificação acontece 15 segundos depois do início e, a partir daí, a cada 6 horas. Onde a variável de ambiente `CI` ou `GITHUB_ACTIONS` está definida, fica desligado.
 - `auto-update-when` é `anytime` por padrão. Com `empty`, o `apply` espera até não haver ninguém online.
-- `auto-upgrade` ainda não faz nada. Use `upgrade` para passar para uma versão mais nova do Minecraft.
 
 Pelo RCON, `update` e `upgrade` exigem `restart-into-from-rcon=true`; `update check` e `upgrade check` não.
 
@@ -194,7 +208,7 @@ Um plugin forçado a WASM mantém suas capacidades: com `require-trusted-plugins
 - `usize` e `isize` têm 32 bits, não 64.
 - `plugin-heap-mb` limita a memória de cada uma das instâncias dele, e não o que uma única chamada ocupa, e essa memória dura entre chamadas e nunca diminui. As chamadas dele compartilham uma instância, e um plugin de terreno tem até 16 a mais para as etapas de geração do mundo.
 - Uma chamada que passa do orçamento de tempo é interrompida onde estiver, cerca de 1 ms depois (16 ms no Windows). Uma chamada nativa só é interrompida quando o combustível acaba, se foi compilada com ele, e uma que termina atrasada conta como falha.
-- Depois de um pânico, uma trap ou uma chamada interrompida por passar do orçamento, todas as chamadas seguintes falham até o plugin ser recarregado, embora as etapas de geração do mundo recebam uma instância nova. Num plugin nativo, a próxima chamada roda normalmente.
+- Depois de um pânico, uma trap ou uma chamada interrompida por passar do orçamento, a próxima chamada do plugin roda numa instância nova, então o que ele guardava na própria memória se perde. O que o servidor guarda para ele, como os dados e as tarefas, permanece. Um plugin que pede `hold_tick` não recebe uma instância nova: as próximas chamadas dele falham até ele ser recarregado ou desativado.
 
 Um replay roda os plugins de `plugins/` com o `calcite.properties` atual, seja qual for o que a gravação rodou. Fazer o replay de uma gravação com outro `wasm-plugins` só bate se os dois builds se comportarem igual.
 
@@ -202,7 +216,7 @@ O Wasmtime é uma biblioteca compartilhada, separada do manifesto do plugin. Ao 
 
 Os nomes das entradas do pacote não podem se repetir. O limite é de 512 MiB tanto em disco quanto após a descompactação, com no máximo 128 MiB por entrada e 1 MiB para `plugin.toml`. Um plugin nativo pode registrar até 128 linhas e 64 KiB por chamada, contando as quebras de linha dentro das mensagens.
 
-Eles são lidos em paralelo quando o servidor inicia e carregados na ordem que suas dependências exigem, e o console mostra quanto tempo cada um levou. Uma chamada de plugin que entra em pânico ou estoura `plugin-tick-budget-ms` é interrompida sem parar o servidor e deixa um relatório em `crash-reports/plugin-<time>-<id>.txt`. Depois de `plugin-fault-limit` falhas assim em `plugin-fault-window-seconds`, o plugin é desativado e os operadores são avisados no chat. Com `plugin-fault-limit=0` nenhum é desativado, e `fault-limit` em `plugins/capabilities.toml` define o limite de um único plugin ([Falhas](../plugins/capabilities-and-budgets.md#faults)).
+Eles são lidos em paralelo quando o servidor inicia e carregados na ordem que suas dependências exigem, e o console mostra quanto tempo cada um levou. Uma chamada de plugin que entra em pânico ou estoura `plugin-tick-budget-ms` é interrompida sem parar o servidor e deixa um relatório em `crash-reports/plugin-<time>-<id>.txt`. Depois de `plugin-fault-limit` falhas assim em `plugin-fault-window-seconds`, o plugin é desativado e os operadores são avisados no chat. Com `plugin-fault-limit=0` nenhum é desativado, e `fault-limit` em `plugins/capabilities.toml` define o limite de um único plugin ([Falhas](../plugins/capabilities-and-budgets.md#faults)). Se o plugin desativado é o que decide as permissões, só operadores de nível 4 têm as permissões dos plugins até o servidor reiniciar. Defina `plugin-permission-fallback=true` para seguir o padrão de cada permissão, o que pode dar aos jogadores algumas que lhes eram negadas.
 
 Os orçamentos contam o tempo de CPU que as chamadas de um plugin usam na thread delas, então o tempo que a máquina gasta com outras coisas, como quando está sobrecarregada ou usando swap, não conta contra o plugin. Passado o quádruplo de um orçamento em tempo real, e nunca menos de 50 ms, um plugin estoura o orçamento seja qual for o tempo de CPU, o que pega um que dorme ou espera um lock ou E/S. Uma chamada que o servidor interrompe para cumprir o prazo do próprio tick, antes de o orçamento do plugin acabar, tem os efeitos descartados, mas não conta como falha. `plugin-worldgen-budget-ms` (500 por padrão) é o orçamento de cada etapa de um chunk que um plugin gera.
 
@@ -230,24 +244,26 @@ As [câmeras e bordas](../plugins/virtual-objects.md#camera-and-border) são por
 
 ### Pacotes de recursos de plugins {#plugin-resource-packs}
 
-Os plugins podem dar pacotes de recursos aos jogadores de duas formas.
+Os plugins podem dar pacotes de recursos aos jogadores de duas formas. Os dois tipos são baixados pela própria porta do jogo, então não há nada para configurar.
 
-**Os pacotes que um plugin publica** com o servidor em execução são baixados pela própria porta do jogo, então não há nada para configurar. O Calcite guarda uma cópia de cada um em `cache/plugins/packs/` e a apaga quando o plugin retira o pacote ou para de rodar, por isso remover um plugin não deixa nenhuma para trás. Se você escreve plugins, veja [Pacotes de recursos](../plugins/resource-packs.md). Duas configurações em `calcite.properties` valem para esses pacotes:
+**O pacote feito das pastas `assets/` dos plugins** é oferecido a cada jogador que entra, separado do `resource-pack` do servidor. O jogador pode recusá-lo. O Calcite combina `assets/` dos pacotes ou das pastas de código-fonte dos plugins ativos. Se dois plugins fornecerem o mesmo caminho, prevalece o último a ser carregado e o Calcite registra o conflito. Um recarregamento de plugins substitui o pacote se o conteúdo mudar. O comando original `/reload` não o gera novamente. Para ficar sem esse pacote, use `plugin-resource-pack-assets` como `false`.
+
+**Os pacotes que um plugin publica** com o servidor em execução vão para os jogadores a quem o plugin dá o endereço. Se você escreve plugins, veja [Pacotes de recursos](../plugins/resource-packs.md).
+
+O Calcite guarda em `cache/plugins/packs/` uma cópia de cada pacote servido pela porta do jogo e a apaga quando o pacote é substituído ou retirado, o plugin para de rodar ou o servidor para, por isso remover um plugin não deixa nenhuma para trás. Estas configurações em `calcite.properties` são para esses pacotes:
 
 | Configuração | Padrão | O que define |
 | --- | --- | --- |
-| `plugin-resource-pack-url` | vazio | O começo do endereço de todos os pacotes publicados, para quando os jogadores não conseguem baixar do endereço que usam para entrar. A porta do jogo responde aos pedidos que começam com ela, e o endereço em `plugin-resource-pack-bind` também, se estiver configurado |
-| `plugin-resource-pack-downloads-per-address` | `16` | Quantos pacotes publicados um endereço IP pode baixar ao mesmo tempo pela porta do jogo. `0` significa sem limite |
+| `plugin-resource-pack-assets` | `true` | Se os jogadores recebem a oferta do pacote feito das pastas `assets/` dos plugins |
+| `plugin-resource-pack-url` | vazio | O começo do endereço de todos os pacotes, para quando os jogadores não conseguem baixar do endereço que usam para entrar. A porta do jogo responde aos pedidos que começam com ela, ou o endereço em `plugin-resource-pack-bind`, se estiver configurado |
+| `plugin-resource-pack-bind` | vazio | Um endereço e uma porta próprios para os pacotes, como `127.0.0.1:8660`, para um servidor web ou proxy reverso que encaminhe os pedidos para ele. Configure também `plugin-resource-pack-url` com o endereço que os jogadores alcançam. O proxy não pode alterar o caminho da URL |
+| `plugin-resource-pack-downloads-per-address` | `16` | Quantos pacotes um endereço IP pode baixar ao mesmo tempo pela porta do jogo. `0` significa sem limite |
 
-- **Velocity:** Os clientes se conectam ao proxy, que não consegue entregar pacotes, então os plugins não recebem endereço até você configurar `plugin-resource-pack-url`. Use um endereço que chegue diretamente a este servidor, como `http://203.0.113.5:25566/`, ou um servidor web que encaminhe os pedidos para ele.
-- **Túneis e outros proxies TCP:** Não é preciso configurar nada se eles repassam as conexões sem alterá-las. Se fizerem todos os jogadores parecerem vir de um mesmo endereço IP, aumente `plugin-resource-pack-downloads-per-address` ou use `0`.
+- **Velocity:** Os clientes se conectam ao proxy, que não consegue entregar pacotes. Até você configurar `plugin-resource-pack-url`, os jogadores não recebem a oferta do pacote feito das pastas `assets/`, e os plugins não recebem endereço para os deles. Use um endereço que chegue diretamente a este servidor, como `http://203.0.113.5:25566/`, ou um servidor web que encaminhe os pedidos para ele.
+- **Túneis e outros proxies TCP:** Não é preciso configurar nada se eles repassam as conexões sem alterá-las. Se fizerem todos os jogadores parecerem vir de um mesmo endereço IP, aumente `plugin-resource-pack-downloads-per-address` ou use `0`. Se só deixarem passar tráfego do Minecraft, os downloads falham e você precisa de `plugin-resource-pack-url`.
 - **Largura de banda:** Os downloads dividem a conexão do servidor com o jogo. Somados, recebem no máximo 80 MiB por segundo, e até 256 podem ocorrer ao mesmo tempo. É esse o limite que protege o servidor. O limite por endereço só impede que um cliente ocupe todas as vagas.
 - **Reinícios:** Com `crash-keep-players` ativado, um download continua durante um reinício sem queda. Sem ele, o download é cortado e o jogador precisa começar de novo.
 - **Acesso:** A porta do jogo envia os pacotes por HTTP sem criptografia, e quem tiver o endereço de um pacote pode baixá-lo.
-
-**Os pacotes feitos das pastas `assets/` dos plugins** precisam de um endereço de escuta próprio. Para servir os recursos dos plugins, configure `plugin-resource-pack-bind` (por exemplo, `127.0.0.1:8660`) e `plugin-resource-pack-url` (por exemplo, `https://packs.example.org/`) em `calcite.properties`. Ambos ficam vazios por padrão. O endereço de escuta é local ao servidor; a URL deve estar acessível aos jogadores. Se usar um proxy reverso, encaminhe o caminho da URL sem alterá-lo.
-
-O Calcite combina `assets/` dos pacotes ou das pastas de código-fonte dos plugins ativos. Se dois plugins fornecerem o mesmo caminho, prevalece o último a ser carregado e o Calcite registra o conflito. Os jogadores recebem o pacote gerado ao entrar, separadamente de `resource-pack`. Um recarregamento de plugins bem-sucedido substitui apenas o pacote gerado se o conteúdo mudar. Alterações em `data/` ainda exigem reinício para recarregar plugins; o comando original `/reload` não gera o pacote novamente.
 
 ### O diretório de plugins {#the-plugin-directory}
 

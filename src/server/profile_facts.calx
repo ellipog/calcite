@@ -1,0 +1,301 @@
+/// What a profile says the server ran with (CAL-2869): what it was built from, the processor, how
+/// many threads each pool has, and the settings, game rules and data packs that bear on how long a
+/// tick takes.
+///
+/// A profile is shared, so only what's named here goes in: a setting or a rule added later stays out
+/// until it's put on a list below. A fact's value is a flag, a number, or a word written in this
+/// module, never text somebody typed, so no path, address, port, name, message or secret can be one.
+/// A data pack that isn't Mojang's is counted, not named, as its name is a file's.
+///
+/// The report on a stuck server (`server.stuck`) has the build and the settings too, as it's posted
+/// in public like a profile (CAL-2903).
+module server.profile_facts
+
+import json.gson.{JsonWriter}
+import server.config.{CalciteConfig}
+import server.play.{PlaySettings}
+import server.properties.{ServerProperties}
+import server.threads.{Threads, readers_at_once, savers_at_once}
+import storage.level.{feature_names}
+import storage.region.{Compression}
+import world.anti_xray.{FAKE_ORES_FULL, FAKE_ORES_OFF, FAKE_ORES_VEINS}
+import world.game_rule_map.{GameRuleMap, rule_is_number}
+import world.modes.{Difficulty}
+
+/// The game rules a profile has: those that change how much a tick does.
+pub const PROFILED_RULES: [str; 26] = [
+    "random_tick_speed", "spawn_mobs", "spawn_monsters", "spawn_patrols", "spawn_phantoms",
+    "spawn_wandering_traders", "spawn_wardens", "spawner_blocks_work", "raids",
+    "max_entity_cramming", "mob_griefing", "mob_drops", "entity_drops", "block_drops",
+    "fire_spread_radius_around_player", "lava_source_conversion", "water_source_conversion",
+    "spread_vines", "tnt_explodes", "max_snow_accumulation_height", "advance_time",
+    "advance_weather", "command_blocks_work", "max_block_modifications", "max_command_forks",
+    "max_command_sequence_length",
+]
+
+/// A fact's value.
+pub enum FactValue {
+    Flag(bool)
+    Whole(i64)
+    Part(f64)
+    /// One of the words this module writes out, never text from a file.
+    Word(str)
+}
+
+/// A setting or a game rule, by the name its file or `/gamerule` has it by.
+pub struct Fact {
+    pub name: str
+    pub value: FactValue
+}
+
+impl Fact {
+    /// The value in words, for a crash report.
+    pub fn said(self) -> String {
+        return match self.value {
+            FactValue.Flag(on) => "{on}",
+            FactValue.Whole(n) => "{n}",
+            FactValue.Part(x) => "{hundredths(x)}",
+            FactValue.Word(text) => String(text),
+        }
+    }
+}
+
+fn hundredths(x: f64) -> f64 {
+    return (x * 100.0 + 0.5).floor() / 100.0
+}
+
+/// A pool of threads: how many it may run, in each dimension or in all.
+pub struct PoolSize {
+    pub id: str
+    pub threads: usize
+    pub per_dimension: bool = false
+}
+
+/// What the server was built from. Each is empty, or 0, where the build doesn't say.
+pub struct BuildFacts {
+    pub commit: String = String()
+    pub branch: String = String()
+    /// Whether tracked files had changes that weren't committed.
+    pub changed: bool = false
+    pub built_ms: i64 = 0
+    pub release: bool = false
+    pub calx_version: String = String()
+    pub calx_commit: String = String()
+}
+
+/// What the server ran with.
+pub struct RunFacts {
+    pub build: BuildFacts = BuildFacts()
+    /// The processor's name, empty where the system doesn't say.
+    pub cpu_model: String = String()
+    /// Whether something said it ran in a container.
+    pub container: bool = false
+    pub pools: List<PoolSize> = List<PoolSize>()
+    pub settings: List<Fact> = List<Fact>()
+    pub game_rules: List<Fact> = List<Fact>()
+    /// Mojang's data packs that are on, and how many others are.
+    pub packs: List<String> = List<String>()
+    pub other_packs: usize = 0
+}
+
+/// The settings a profile has that don't change while the server runs, from its two files. A word is
+/// the one in effect, whatever the file has.
+pub fn start_settings(p: ServerProperties, c: CalciteConfig) -> List<Fact> {
+    let compression = match Compression.from_name(p.region_file_compression) ?? Compression.Deflate {
+        Compression.Stored => "none",
+        Compression.Lz4 => "lz4",
+        _ => "deflate",
+    }
+    let xray = c.anti_xray_settings()
+    let decoys = if not xray.scatter { FAKE_ORES_OFF } else if xray.veins { FAKE_ORES_VEINS } else { FAKE_ORES_FULL }
+    return [
+        Fact { name: "online-mode", value: FactValue.Flag(p.online_mode) },
+        Fact { name: "network-compression-threshold", value: FactValue.Whole(i64(p.network_compression_threshold)) },
+        Fact { name: "rate-limit", value: FactValue.Whole(i64(p.rate_limit)) },
+        Fact { name: "sync-chunk-writes", value: FactValue.Flag(p.sync_chunk_writes) },
+        Fact { name: "region-file-compression", value: FactValue.Word(compression) },
+        Fact { name: "max-chained-neighbor-updates", value: FactValue.Whole(i64(p.max_chained_neighbor_updates)) },
+        Fact { name: "max-tick-time", value: FactValue.Whole(p.max_tick_time) },
+        Fact { name: "chunk-workers", value: FactValue.Whole(i64(c.chunk_workers)) },
+        Fact { name: "parallel-regions", value: FactValue.Flag(c.parallel_regions ?? false) },
+        Fact { name: "force-view-distance", value: FactValue.Whole(i64(c.force_view_distance)) },
+        Fact { name: "chunk-send-cap", value: FactValue.Whole(i64(c.chunk_send_cap)) },
+        Fact { name: "chunk-send-multiplier", value: FactValue.Part(f64(c.chunk_send_multiplier)) },
+        Fact { name: "chunk-send-boost", value: FactValue.Part(f64(c.chunk_send_boost)) },
+        Fact { name: "chunk-send-batches", value: FactValue.Whole(i64(c.chunk_send_batches)) },
+        Fact { name: "player-chunk-loads", value: FactValue.Whole(i64(c.player_chunk_loads)) },
+        Fact { name: "rescue-journal", value: FactValue.Flag(c.rescue_journal) },
+        Fact { name: "rescue-interval-ticks", value: FactValue.Whole(i64(c.rescue_interval_ticks)) },
+        Fact { name: "rescue-journal-max-mb", value: FactValue.Whole(i64(c.rescue_journal_max_mb)) },
+        Fact { name: "record-inputs", value: FactValue.Flag(c.record_inputs) },
+        Fact { name: "rig-gate", value: FactValue.Flag(c.rig_gate) },
+        Fact { name: "hide-ores", value: FactValue.Flag(c.anti_xray) },
+        Fact { name: "hide-ores-raycast", value: FactValue.Flag(c.anti_xray_line_of_sight) },
+        Fact { name: "hide-ores-decoys", value: FactValue.Word(decoys) },
+        Fact { name: "plugin-tick-budget-ms", value: FactValue.Whole(i64(c.plugin_tick_budget_ms)) },
+        Fact { name: "plugin-worldgen-budget-ms", value: FactValue.Whole(i64(c.plugin_worldgen_budget_ms)) },
+        Fact { name: "plugin-heap-mb", value: FactValue.Whole(i64(c.plugin_heap_mb)) },
+        Fact { name: "plugin-terrain-tickets", value: FactValue.Whole(i64(c.plugin_terrain_tickets)) },
+        Fact { name: "plugin-terrain-ready-ticks", value: FactValue.Whole(i64(c.plugin_terrain_ready_ticks)) },
+    ]
+}
+
+/// The settings a profile has that a command or the management server can change, as they are now.
+pub fn live_settings(s: PlaySettings, pause_when_empty: i32) -> List<Fact> {
+    let difficulty = match s.difficulty {
+        Difficulty.Peaceful => "peaceful",
+        Difficulty.Easy => "easy",
+        Difficulty.Normal => "normal",
+        Difficulty.Hard => "hard",
+    }
+    return [
+        Fact { name: "difficulty", value: FactValue.Word(difficulty) },
+        Fact { name: "entity-broadcast-range-percentage", value: FactValue.Whole(i64(s.entity_broadcast_range_percentage)) },
+        Fact { name: "pause-when-empty-seconds", value: FactValue.Whole(i64(pause_when_empty)) },
+    ]
+}
+
+/// Whether the setting `name` is on in `facts`.
+pub fn is_on(facts: List<Fact>, name: str) -> bool {
+    for f in facts {
+        if f.name == name {
+            return match f.value {
+                FactValue.Flag(on) => on,
+                _ => false,
+            }
+        }
+    }
+    return false
+}
+
+/// The game rules a profile has, as they are in `rules`.
+pub fn rule_facts(rules: GameRuleMap) -> List<Fact> {
+    var out = List<Fact>()
+    for name in PROFILED_RULES {
+        let value = rules.value_of(String(name)) else continue
+        let number = rule_is_number(String(name)) ?? false
+        out.push(Fact { name: name, value: if number { FactValue.Whole(i64(value)) } else { FactValue.Flag(value != 0) } })
+    }
+    return out
+}
+
+/// Mojang's packs among the IDs `enabled`, and how many others there are.
+pub fn pack_facts(enabled: List<String>) -> (List<String>, usize) {
+    var named = List<String>()
+    var others: usize = 0
+    for id in enabled {
+        if feature_names().contains(id) {
+            named.push(id.copy())
+        } else {
+            others += 1
+        }
+    }
+    return (named, others)
+}
+
+/// The most threads each pool of a server runs at once, whose budget is `t`: `packets` threads encode
+/// what's sent to players, `rays` look for hidden ores, and `writers` write players' files and the
+/// like. With `bulk`, a dimension is being pregenerated.
+pub fn pool_facts(t: Threads, bulk: bool, packets: usize, rays: usize, writers: usize) -> List<PoolSize> {
+    return [
+        PoolSize { id: "tick_work", threads: t.pool },
+        PoolSize { id: "generators", threads: t.generators, per_dimension: true },
+        PoolSize { id: "chunk_readers", threads: readers_at_once(t.io, bulk), per_dimension: true },
+        PoolSize { id: "chunk_savers", threads: savers_at_once(t.io, bulk, true), per_dimension: true },
+        PoolSize { id: "packets", threads: packets },
+        PoolSize { id: "rays", threads: rays },
+        PoolSize { id: "save_writers", threads: writers },
+    ]
+}
+
+/// Adds the facts' fields to the profile's `server` object, which is open.
+pub fn write_facts(w: mut JsonWriter, f: RunFacts) {
+    w.name(String("build"))
+    w.begin_object()
+    w.name(String("mode"))
+    w.string(String(if f.build.release { "release" } else { "debug" }))
+    w.name(String("commit"))
+    w.string(f.build.commit.copy())
+    w.name(String("branch"))
+    w.string(f.build.branch.copy())
+    w.name(String("changed"))
+    w.bool(f.build.changed)
+    w.name(String("built_at"))
+    w.i64(f.build.built_ms)
+    w.name(String("calx_version"))
+    w.string(f.build.calx_version.copy())
+    w.name(String("calx_commit"))
+    w.string(f.build.calx_commit.copy())
+    w.end_object()
+    if not f.cpu_model.is_empty() {
+        w.name(String("cpu_model"))
+        w.string(f.cpu_model.copy())
+    }
+    if f.container {
+        w.name(String("container"))
+        w.bool(true)
+    }
+    w.name(String("pools"))
+    w.begin_array()
+    for p in f.pools {
+        w.begin_object()
+        w.name(String("id"))
+        w.string(String(p.id))
+        w.name(String("threads"))
+        w.i64(i64.wrap(p.threads))
+        w.name(String("per_dimension"))
+        w.bool(p.per_dimension)
+        w.end_object()
+    }
+    w.end_array()
+    write_list(mut w, "settings", f.settings)
+    write_list(mut w, "game_rules", f.game_rules)
+    w.name(String("packs"))
+    w.begin_array()
+    for id in f.packs {
+        w.string(id.copy())
+    }
+    w.end_array()
+    w.name(String("other_packs"))
+    w.i64(i64.wrap(f.other_packs))
+}
+
+fn write_list(w: mut JsonWriter, key: str, facts: List<Fact>) {
+    w.name(String(key))
+    w.begin_object()
+    for f in facts {
+        w.name(String(f.name))
+        match f.value {
+            FactValue.Flag(on) => w.bool(on),
+            FactValue.Whole(n) => w.i64(n),
+            FactValue.Part(x) => w.f64(hundredths(x)),
+            FactValue.Word(text) => w.string(String(text)),
+        }
+    }
+    w.end_object()
+}
+
+/// The facts as lines of text, `name=value` as a settings file has them.
+pub fn fact_lines(facts: List<Fact>) -> List<String> {
+    var out = List<String>()
+    for f in facts { out.push("{f.name}={f.said()}") }
+    return out
+}
+
+/// What it was built from, the machine, the threads and the data packs, as lines of text.
+pub fn run_lines(f: RunFacts) -> List<String> {
+    var out = List<String>()
+    let changed = if f.build.changed { ", with changes that weren't committed" } else { "" }
+    if not f.build.commit.is_empty() { out.push("Built from: {f.build.commit} on {f.build.branch}{changed}") }
+    let kind = if f.build.release { "release" } else { "debug" }
+    out.push("Build: {kind}, Calx {f.build.calx_version} {f.build.calx_commit}")
+    if not f.cpu_model.is_empty() { out.push("Processor: {f.cpu_model}") }
+    if f.container { out.push(String("In a container")) }
+    var pools = List<String>()
+    for p in f.pools {
+        pools.push("{p.id} {p.threads}{if p.per_dimension { " in each dimension" } else { "" }}")
+    }
+    out.push("Threads: {pools.join(", ")}")
+    out.push("Data packs: {f.packs.join(", ")}, and {f.other_packs} that aren't Mojang's")
+    return out
+}

@@ -165,7 +165,8 @@ pub fn dig(ctx: RegionCtx, e: Event) ! AbiError {
     if pos[2] == -4 {
         // A late event, the dry run stopped at the tool's wear, of a block whose removal spilled
         // what it held or its cooking XP before the wear, as in vanilla (CAL-1685): it shows them
-        // with the block's own drop, but refuses a change to a kind of which some spawned.
+        // with the block's own drop, but refuses a change to a kind of which some spawned, as
+        // `event_flags` said it would.
         var ids = String()
         for drop in drops {
             let Tag.Compound(item) = drop else fail AbiError { code: -1 }
@@ -176,7 +177,7 @@ pub fn dig(ctx: RegionCtx, e: Event) ! AbiError {
             }
             ids.push_str(" {count} {id}")
         }
-        try ctx.log(LOG_LEVEL_INFO, "worn {xp}{ids}")
+        try ctx.log(LOG_LEVEL_INFO, "worn {xp}{ids} flags {try ctx.event_flags()}")
         let emptied = try tried(ctx, String("drops"), Tag.List([]))
         let zeroed = try tried(ctx, String("xp"), Tag.Int(0))
         try ctx.log(LOG_LEVEL_INFO, "edits{emptied}{zeroed}")
@@ -2646,8 +2647,8 @@ fn worn_spills(rig: mut Rig, listening: bool) -> String {
     let chest = #"minecraft:chest{Items:[{Slot:0b,id:"minecraft:apple",count:2},{Slot:1b,id:"minecraft:coal",count:3}]}"#
     let furnace = #"minecraft:furnace{RecipesUsed:{"minecraft:gold_ingot_from_smelting_raw_gold":3},Items:[{Slot:2b,id:"minecraft:gold_ingot",count:3}]}"#
     let cases: List<(str, List<String>)> = [
-        (chest, [String("ping"), String("worn 0 2 minecraft:apple 3 minecraft:coal 1 minecraft:chest"), String("edits denied ok"), String("denied"), String("false 3 0")]),
-        (furnace, [String("ping"), String("worn 3 3 minecraft:gold_ingot 1 minecraft:furnace"), String("edits denied denied"), String("denied"), String("false 2 3")]),
+        (chest, [String("ping"), String("worn 0 2 minecraft:apple 3 minecraft:coal 1 minecraft:chest flags 2"), String("edits denied ok"), String("denied"), String("false 3 0")]),
+        (furnace, [String("ping"), String("worn 3 3 minecraft:gold_ingot 1 minecraft:furnace flags 0"), String("edits denied denied"), String("denied"), String("false 2 3")]),
     ]
     var errors = List<String>()
     var result = String()
@@ -2937,6 +2938,20 @@ pub fn mined(ctx: RegionCtx, e: Event) ! AbiError {
         }
         return
     }
+    if pos[2] == 3 and pos[0] == -2 {
+        // Where the operator set 64 blocks: two in reach of (-2, -60, 3), one past it, one beside a
+        // chunk that isn't loaded, and one in that chunk.
+        for (tx, tz) in [(-61, 3), (-32, 3), (62, 4), (-64, 3), (-66, 3)] {
+            let target = BlockPos { x: tx, y: pos[1], z: tz }
+            var expected = 0u32
+            if let ok(state) = ctx.block_get(world, target) { expected = state }
+            match ctx.try_break_as_player(actor, world, target, expected, origin) {
+                ok(ticket) => try ctx.log(LOG_LEVEL_INFO, "root {pos[0]} {op} {ticket} {tick}"),
+                err(reason) => try ctx.log(LOG_LEVEL_INFO, "refused {tx} {reason.code}"),
+            }
+        }
+        return
+    }
     if pos[2] == 3 and pos[0] == 2 {
         // 3D all-axes diagonal boundary relative to (2, -60, 3):
         // (+12, +8, +6) has d^2 = 244 <= 256; (+12, +8, +7) has d^2 = 257 > 256.
@@ -3073,8 +3088,14 @@ pub fn outcome(ctx: GlobalCtx, e: Event) ! AbiError {
 }
 "#
 
-fn quarry_data() -> Vanilla {
+// Where the operator set a mining radius in `dir`, players load few enough chunks that it reaches
+// past them.
+fn quarry_data(dir: String) -> Vanilla {
     var v = load_vanilla_data()
+    if (read_text(join(dir, "plugins/capabilities.toml"))! ?? String()).contains("mining-origin-radius") {
+        v.world.settings.view_distance = 2
+        v.world.settings.simulation_distance = 2
+    }
     var all = v.advancements.value.all.copy()
     // A diamond pick's second use, reached by the child but not the first stone.
     let advance = parse(#"{criteria:{second:{trigger:"minecraft:item_durability_changed",conditions:{item:{items:"minecraft:diamond_pickaxe"},durability:1559}}},requirements:[["second"]]}"#)!
@@ -3784,28 +3805,110 @@ fn quarry_reach(rig: mut Rig) {
     quarry_pick(mut rig, "Steve", 3)
 }
 
-fn quarry_test(dir: String, extended: bool = false) {
+// The blocks `quarry_far`'s plugin asks for, as they were.
+fn quarry_far_set(rig: mut Rig) {
+    for pos in ["-32 -60 3", "62 -60 4"] {
+        rig.console("setblock {pos} minecraft:diamond_ore")
+    }
+    quarry_set(mut rig, -2, -61, z: 3)
+}
+
+// The 64 blocks an operator may set reach past the chunks players have loaded and past the region
+// the player is in. No block in or beside such a chunk can be mined, and trying to loads nothing.
+fn quarry_far(rig: mut Rig) {
+    let steve = steady_join(mut rig, "Steve")
+    let other = steady_join(mut rig, "Alex")
+    rig.console("gamerule spawn_mobs false")
+    rig.console("gamerule random_tick_speed 0")
+    rig.console("gamemode survival @a")
+    for (at, name) in [(steve, "Steve"), (other, "Alex")] {
+        rig.console("tp {name} 0.5 -60 0.5")
+        rig.accept_pending(at)
+    }
+    rig.console("attribute Steve minecraft:block_break_speed base set 1024")
+    rig.tick_n(20)
+    _ = notices(mut rig)
+
+    // Without telling the blocks beside it, one of which is in the chunk that isn't loaded.
+    rig.console("setblock -64 -60 3 minecraft:diamond_ore strict")
+    rig.tick_n(5)
+    let absent = answer(mut rig, "setblock -66 -60 3 minecraft:diamond_ore")
+    assert(absent.contains("not loaded"), "the chunk past the players' view is loaded: {absent}")
+    quarry_far_set(mut rig)
+    quarry_pass(mut rig, "if block -64 -60 3 minecraft:diamond_ore if block 62 -60 4 minecraft:diamond_ore")
+    dig(mut rig, steve, -2, START_DESTROY_BLOCK, 10, 3)
+    let roots = notices(mut rig)
+    assert(roots.len() == 5 and roots[4] == "refused -66 -9", "far requests: {roots}")
+    for i in 0usize..4 { assert(roots[i].starts_with("root -2 "), "far requests: {roots}") }
+    rig.tick()
+    let replies = notices(mut rig)
+    assert(replies.len() == 6, "far results: {replies}")
+    quarry_result([replies[0].copy(), replies[1].copy()], roots[0].copy(), "mined", -61)
+    quarry_result([replies[2].copy(), replies[3].copy()], roots[1].copy(), "mined", -32)
+    quarry_result([replies[4].copy()], roots[2].copy(), "out_of_reach", 62)
+    quarry_result([replies[5].copy()], roots[3].copy(), "unloaded", -64)
+    quarry_pass(mut rig, "if block -61 -60 3 minecraft:air if block -32 -60 3 minecraft:air if block 62 -60 4 minecraft:diamond_ore if block -64 -60 3 minecraft:diamond_ore")
+    quarry_pick(mut rig, "Steve", 3)
+    // A read of a chunk that isn't loaded asks for it, and the ask lands on a later tick.
+    for _ in 0..5 {
+        let still = answer(mut rig, "setblock -66 -60 3 minecraft:diamond_ore")
+        assert(still.contains("not loaded"), "a far break loaded the chunk past the players' view: {still}")
+        rig.tick()
+    }
+
+    // Alex leaves for a region of their own before the queued breaks run. Steve's region then ends
+    // at the block x = -32, so that one has a neighbour outside it, and the others are outside.
+    quarry_far_set(mut rig)
+    dig(mut rig, steve, -2, START_DESTROY_BLOCK, 11, 3)
+    let queued = notices(mut rig)
+    assert(queued.len() == 5 and queued[4] == "refused -66 -9", "requests in one region: {queued}")
+    rig.console("tp Alex 5000.5 -60 0.5")
+    rig.accept_pending(other)
+    rig.tick()
+    let split = notices(mut rig)
+    assert(split.len() == 4, "results in two regions: {split}")
+    for (i, x, reason) in [(0usize, -61, "wrong_region"), (1usize, -32, "wrong_region"), (2usize, 62, "wrong_region"), (3usize, -64, "unloaded")] {
+        quarry_result([split[i].copy()], queued[i].copy(), reason, x)
+    }
+
+    // Asked for once the regions are apart, a block outside Steve's is refused at once.
+    quarry_far_set(mut rig)
+    dig(mut rig, steve, -2, START_DESTROY_BLOCK, 12, 3)
+    let apart = notices(mut rig)
+    assert(apart.len() == 5 and apart[1].starts_with("root -2 "), "requests in two regions: {apart}")
+    for (i, x) in [(0usize, -61), (2usize, 62), (3usize, -64), (4usize, -66)] {
+        assert(apart[i] == "refused {x} -11", "requests in two regions: {apart}")
+    }
+    rig.tick()
+    quarry_result(notices(mut rig), apart[1].copy(), "wrong_region", -32)
+    quarry_pass(mut rig, "if block -61 -60 3 minecraft:diamond_ore if block -32 -60 3 minecraft:diamond_ore if block 62 -60 4 minecraft:diamond_ore if block -64 -60 3 minecraft:diamond_ore")
+    quarry_pick(mut rig, "Steve", 1)
+}
+
+fn quarry_test(dir: String, extended: bool = false, far: bool = false) {
     if extended {
+        let radius = if far { "mining-origin-radius = 64\n" } else { "" }
         write_text(join(dir.copy(), "plugins/quarry.toml"), "id = \"quarry\"\nversion = \"1.0.0\"\napi_version = \"1.6\"\ncapabilities = [\"events\", \"mine_as_player\", \"protect_mining\", \"mine_from_origin\", \"action_audit\"]\n")!
-        write_text(join(dir.copy(), "plugins/capabilities.toml"), "[plugins.quarry]\ngrant = [\"mine_as_player\", \"protect_mining\", \"mine_from_origin\", \"action_audit\"]\n")!
+        write_text(join(dir.copy(), "plugins/capabilities.toml"), "[plugins.quarry]\ngrant = [\"mine_as_player\", \"protect_mining\", \"mine_from_origin\", \"action_audit\"]\n{radius}")!
     } else {
         write_text(join(dir.copy(), "plugins/capabilities.toml"), "[plugins.quarry]\ngrant = [\"mine_as_player\", \"protect_mining\", \"action_audit\"]\n")!
     }
     let net = Net.new()!
-    var server = open_server_on(quarry_data(), Link.record(net), "{dir}/record", true)
+    var server = open_server_on(quarry_data(dir.copy()), Link.record(net), "{dir}/record", true)
     server.install_plugins(mining_host(dir, false))
     server.reseed_levels(0, 1685)
     let port = server.listen("127.0.0.1", 0)!
     var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
     let runtime = rig.server.driver.value!.host.plugins[0].runtime.copy()
-    if extended { quarry_reach(mut rig) } else { quarry_scene(mut rig) }
+    if far { quarry_far(mut rig) } else if extended { quarry_reach(mut rig) } else { quarry_scene(mut rig) }
     stopped(mut rig)
     _ = rig.server.take_logs()
     write("{dir}/quarry.log", rig.server.take_log())!
     for workers in [1usize, 4usize] {
         run_child_on("plugin_block_break", "CALCITE_QUARRY_REPLAY", dir.copy(), workers, true)
     }
-    if extended { println("{runtime} origin reach checked with 1 and 4 worker replay") }
+    if far { println("{runtime} origin reach of 64 blocks checked with 1 and 4 worker replay") }
+    else if extended { println("{runtime} origin reach checked with 1 and 4 worker replay") }
     else { println("{runtime} player mining checked with 1 and 4 worker replay") }
 }
 
@@ -3826,7 +3929,7 @@ fn quarry_fixtures() {
 }
 
 const AUDIT: str = #"
-import calcite.{AbiError, DATA_OWNER_GLOBAL, Entity, LIFETIME_SESSION, LOG_LEVEL_INFO, REGISTRY_ENTITY_TYPE, RegionCtx, STATUS_DENIED, STATUS_WRONG_PHASE}
+import calcite.{AbiError, DATA_OWNER_GLOBAL, EVENT_FLAG_CANCELLABLE, EVENT_FLAG_CANCELLED, Entity, LIFETIME_SESSION, LOG_LEVEL_INFO, REGISTRY_ENTITY_TYPE, RegionCtx, STATUS_DENIED, STATUS_WRONG_PHASE}
 import calcite.attrs.{Priority, on, plugin}
 import calcite.kit.{Event, from_bytes, to_bytes}
 import std.nbt.{Tag}
@@ -3850,6 +3953,7 @@ pub fn observe(ctx: RegionCtx, e: Event) ! AbiError {
     let expected = if pos[0] == 2 and pos[1] == -60 and pos[2] == 2 { 32 } else { 0 }
     assert(flags == expected)
     assert(not e.fields.contains("record") and not e.fields.contains("before_entity"))
+    assert((try ctx.event_flags()) == 0)
     try ctx.log(LOG_LEVEL_INFO, "public {op}")
 }
 
@@ -3861,6 +3965,7 @@ pub fn protect(ctx: RegionCtx, e: Event) ! AbiError {
     let who = e.player("player") else fail AbiError { code: -1 }
     let profile = try ctx.player_uuid(who)
     let uuid = Uuid.new(profile.most, profile.least)
+    assert((try ctx.event_flags()) == EVENT_FLAG_CANCELLABLE)
     assert(m["schema"] == Tag.Int(1) and op > 0 and not m.contains("sequence"))
     assert(m["origin"] == m["op"] and m["secondary"] == Tag.Byte(0))
     assert(m["actor"] == Tag.String("{uuid}") and (try ctx.player_name(who)) == "Steve")
@@ -3888,6 +3993,7 @@ pub fn protect(ctx: RegionCtx, e: Event) ! AbiError {
 @on("block_break_check", priority: Priority.Late)
 pub fn override_check(ctx: RegionCtx, _e: Event) ! AbiError {
     if not (try ctx.event_cancelled()) { return }
+    assert((try ctx.event_flags()) == EVENT_FLAG_CANCELLABLE | EVENT_FLAG_CANCELLED)
     let err(reason) = Event.cancel(ctx, false) else panic("cleared a protection veto")
     assert(reason.code == STATUS_DENIED and (try ctx.event_cancelled()))
     try ctx.log(LOG_LEVEL_INFO, "veto held")
@@ -3899,6 +4005,7 @@ pub fn committed(ctx: RegionCtx, e: Event) ! AbiError {
     let Tag.Long(op) = m["op"] else fail AbiError { code: -1 }
     let Tag.IntArray(pos) = m["pos"] else fail AbiError { code: -1 }
     let Tag.String(state) = m["before"] else fail AbiError { code: -1 }
+    assert((try ctx.event_flags()) == 0)
     if pos[2] < 0 {
         let Tag.String(after) = m["after"] else fail AbiError { code: -1 }
         let Tag.Long(seq) = m["sequence"] else fail AbiError { code: -1 }
@@ -3930,7 +4037,7 @@ pub fn committed(ctx: RegionCtx, e: Event) ! AbiError {
         ids.push(uuid.copy())
     }
     let err(reason) = Event.cancel(ctx, true) else panic("cancelled a receipt")
-    assert(reason.code == STATUS_WRONG_PHASE)
+    assert(reason.code == STATUS_DENIED and not (try ctx.event_cancelled()))
     let err(directory) = ctx.server_players() else panic("partial directory exposed")
     assert(directory.code == STATUS_WRONG_PHASE)
     try ctx.data_write(DATA_OWNER_GLOBAL, 0, LIFETIME_SESSION, "Change", to_bytes(e.fields["record"].copy()))
@@ -3960,6 +4067,8 @@ pub fn picked_up(ctx: RegionCtx, e: Event) ! AbiError {
     let Tag.String(uuid) = m["uuid"] else fail AbiError { code: -1 }
     let Tag.Long(seq) = m["sequence"] else fail AbiError { code: -1 }
     assert(m["name"] == Tag.String("Alex") and stack["id"] == Tag.String("minecraft:apple"))
+    let err(reason) = Event.cancel(ctx, true) else panic("cancelled a pickup that's done")
+    assert(reason.code == STATUS_DENIED and not (try ctx.event_cancelled()))
     let Tag.Compound(change) = try from_bytes(try ctx.data_read(DATA_OWNER_GLOBAL, 0, LIFETIME_SESSION, "Change")) else fail AbiError { code: -1 }
     let Tag.List(spills) = change["spills"] else fail AbiError { code: -1 }
     let Tag.Compound(source) = spills[0] else fail AbiError { code: -1 }
@@ -4604,7 +4713,7 @@ pub fn main() {
     }
     if let dir = variable("CALCITE_QUARRY_REPLAY") {
         set_workers(case_workers())
-        var server = open_server_on(quarry_data(), Link.replay(read("{dir}/quarry.log")!)!, "{dir}/replay", true, false)
+        var server = open_server_on(quarry_data(dir.copy()), Link.replay(read("{dir}/quarry.log")!)!, "{dir}/replay", true, false)
         server.install_plugins(mining_host(dir, true))
         server.reseed_levels(0, 1685)
         let report = server.replay_all()
@@ -4616,10 +4725,16 @@ pub fn main() {
         quarry_test(dir, true)
         return
     }
+    if let dir = variable("CALCITE_QUARRY_FAR") {
+        quarry_test(dir, true, true)
+        return
+    }
     if let dir = variable("CALCITE_QUARRY_DIR") {
-        let linked = temp_dir()!
-        copy_dir_all(join(dir.copy(), "plugins"), join(linked.copy(), "plugins"))!
-        run_child("plugin_block_break", "CALCITE_QUARRY_REACH", linked)
+        for reach in ["CALCITE_QUARRY_REACH", "CALCITE_QUARRY_FAR"] {
+            let linked = temp_dir()!
+            copy_dir_all(join(dir.copy(), "plugins"), join(linked.copy(), "plugins"))!
+            run_child("plugin_block_break", reach, linked)
+        }
         quarry_test(dir)
         return
     }

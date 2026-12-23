@@ -13,15 +13,23 @@
 /// the plugin that took most named on a spike; a session compares each plugin's table at its start
 /// and its end, so it adds nothing to a call. Plugin time is already inside the phases, so the tree
 /// and the vanilla dump leave it out.
+///
+/// Steps (CAL-2866): a session also times the parts of a tick no phase covers, `lap`, so `other` says
+/// what it was, and the longest parts of the phases, `part` and `part_in`. On Linux it reads what the
+/// kernel gave the tick thread and held back from the process, `server.cpu_probe`. None of it runs
+/// outside a session.
 module server.profiler
 
 import java.text.{format_fixed}
 import plugin.stats.{HandlerStat, PluginRow, handlers_since, slot_name}
+import server.cpu_probe.{CgroupStat, CpuLimit, STEAL_STEP_US, ThreadSched, allowed_processors, cpu_limit, probes, process_threads, stolen_us, thread_age, thread_sched}
+import server.pool_use.{POOL_COUNT, PoolUse, WAIT_COUNT, WaitTimes, has_queue, pool_id, wait_id, wait_rows}
+import server.profile_facts.{RunFacts, write_facts}
 import json.gson.{JsonWriter}
 import std.env.{arch, os}
 import std.http.{Header, Version, post}
 import std.json.{Json, parse as parse_json}
-import std.process.{cpu_time, memory, memory_limit, processors}
+import std.process.{cpu_time, machine_processors, memory, memory_limit, processors}
 import std.thread
 import std.thread.{Task}
 import std.time.{Instant}
@@ -113,6 +121,159 @@ const CHUNK_SUB_IDS: [str; 8] = [
     "eager_save",
 ]
 
+/// What the JSON has beyond version 1's first fields, each of which a reader may go without: 2 with
+/// the steps and the CPU readings (CAL-2866), 3 with what the server ran with (CAL-2869), and 4 with
+/// what the pools did and what the tick thread waited for (CAL-2870).
+const REVISION: i32 = 4
+
+/// The steps a session times (CAL-2866). First those of `other`, the parts of a tick no phase
+/// covers, in the order they come in it.
+pub const STEP_COUNT: usize = 52
+pub const STEP_LOOP_START: usize = 0
+pub const STEP_PLUGIN_TURNS: usize = 1
+pub const STEP_COMMAND_TREES: usize = 2
+pub const STEP_SERVICES: usize = 3
+pub const STEP_TICK_START: usize = 4
+pub const STEP_RESPAWN_WAIT: usize = 5
+pub const STEP_CLOCKS: usize = 6
+pub const STEP_LEVEL_SETUP: usize = 7
+pub const STEP_LEVEL_EVENTS: usize = 8
+pub const STEP_PREGEN: usize = 9
+pub const STEP_DEBUG_VIEWS: usize = 10
+pub const STEP_GEN_TIMES: usize = 11
+pub const STEP_STATUS: usize = 12
+pub const STEP_FISHING_HOOKS: usize = 13
+pub const STEP_GRANTS: usize = 14
+pub const STEP_AFTER_TICK: usize = 15
+pub const STEP_SWEEP: usize = 16
+pub const STEP_LOOP_END: usize = 17
+/// What the session's own readings take, as the tick opens.
+pub const STEP_PROFILER: usize = 18
+/// Then the phases' own.
+pub const STEP_SETTLE: usize = 19
+pub const STEP_ENTITIES_WAIT: usize = 20
+pub const STEP_TASKS_IN: usize = 21
+pub const STEP_READ_ARRIVED: usize = 22
+pub const STEP_RUN_SCHEDULED: usize = 23
+pub const STEP_FORWARD_TERRAIN: usize = 24
+pub const STEP_KILL_DEFERRED: usize = 25
+pub const STEP_PLUGIN_REQUESTS: usize = 26
+pub const STEP_LOCATES: usize = 27
+pub const STEP_AUTOSAVE: usize = 28
+pub const STEP_ALLOC_TRIM: usize = 29
+pub const STEP_JOURNAL: usize = 30
+pub const STEP_ENCODED: usize = 31
+pub const STEP_CONNECTIONS: usize = 32
+pub const STEP_BARRIER: usize = 33
+pub const STEP_PLUGIN_BARRIER: usize = 34
+pub const STEP_CONSOLE: usize = 35
+pub const STEP_PLAYER_LIST: usize = 36
+pub const STEP_LAY_OUT: usize = 37
+pub const STEP_SEND_CHUNKS: usize = 38
+pub const STEP_ENTITY_CHANGES: usize = 39
+pub const STEP_FLUSH: usize = 40
+pub const STEP_DRAGON: usize = 41
+pub const STEP_HEARING: usize = 42
+pub const STEP_ENTITY_START: usize = 43
+pub const STEP_ENTITY_LOOP: usize = 44
+pub const STEP_PLAYER_TICKS: usize = 45
+pub const STEP_ENTITY_END: usize = 46
+pub const STEP_LISTENERS: usize = 47
+pub const STEP_ENTITY_CHUNKS: usize = 48
+pub const STEP_RAIDS: usize = 49
+pub const STEP_BE_START: usize = 50
+pub const STEP_BE_END: usize = 51
+
+const STEP_IDS: [str; 52] = [
+    "loop_start",
+    "plugin_turns",
+    "command_trees",
+    "services",
+    "tick_start",
+    "respawn_wait",
+    "clocks",
+    "level_setup",
+    "level_events",
+    "pregen",
+    "debug_views",
+    "gen_times",
+    "status",
+    "fishing_hooks",
+    "grants",
+    "after_tick",
+    "sweep",
+    "loop_end",
+    "profiler",
+    "settle",
+    "entities_wait",
+    "tasks_in",
+    "read_arrived",
+    "run_scheduled",
+    "forward_terrain",
+    "kill_deferred",
+    "plugin_requests",
+    "locates",
+    "autosave",
+    "alloc_trim",
+    "journal",
+    "encoded",
+    "connections",
+    "barrier",
+    "plugin_barrier",
+    "console",
+    "player_list",
+    "lay_out",
+    "send_chunks",
+    "entity_changes",
+    "flush",
+    "dragon",
+    "hearing",
+    "entity_start",
+    "entity_loop",
+    "player_ticks",
+    "entity_end",
+    "listeners",
+    "entity_chunks",
+    "raids",
+    "block_entity_start",
+    "block_entity_end",
+]
+
+// How many of a spike's steps are kept with it, and the hundredths of the tick one must take.
+const SPIKE_STEPS: usize = 6
+const SPIKE_STEP_PERCENT: u64 = 2
+
+// The ticks between readings of what the machine's host has taken, `/proc/stat`, which takes longer
+// to read than the rest.
+const STOLEN_TICKS: i32 = 20
+
+// How often a session reads the threads' times, so that one that ends isn't missed: well within the
+// minute a level keeps a thread that has nothing to do.
+const THREADS_READ_NS: u64 = 10000000000
+
+pub fn step_id(i: usize) -> str {
+    return if i < STEP_COUNT { STEP_IDS[i] } else { "other" }
+}
+
+/// The phase step `i` is part of.
+pub fn step_phase(i: usize) -> usize {
+    return if i <= STEP_PROFILER {
+        PHASE_OTHER
+    } else if i <= STEP_READ_ARRIVED {
+        PHASE_BETWEEN
+    } else if i <= STEP_LOCATES {
+        PHASE_SCHEDULED
+    } else if i <= STEP_JOURNAL {
+        PHASE_PERSISTENCE
+    } else if i <= STEP_FLUSH {
+        PHASE_NETWORK
+    } else if i <= STEP_RAIDS {
+        PHASE_ENTITIES
+    } else {
+        PHASE_BLOCK_ENTITIES
+    }
+}
+
 pub fn phase_id(i: usize) -> str {
     return if i < PHASE_COUNT { PHASE_IDS[i] } else { "other" }
 }
@@ -145,8 +306,9 @@ pub const XRAY_FAKES: usize = 9
 pub const XRAY_TICK_PARTS: usize = 6
 /// A spike or a monitor line names anti-xray where it took at least this percent of the tick.
 pub const XRAY_NAMED_PERCENT: u64 = 10
-// The tick parts before it run inside `PHASE_NETWORK`, under which the tree puts them.
-const XRAY_NETWORK_PARTS: usize = 4
+// The tick parts before it run as chunks are sent, `STEP_SEND_CHUNKS`, under which the tree puts
+// them. `XRAY_KEEP`'s in whichever step takes the encoded packets back.
+const XRAY_SEND_PARTS: usize = 3
 // The ticks the ring keeps anti-xray's time of: 5 minutes, the longest `/mspt` shows. 4 numbers a
 // tick, 192 KB when full, and nothing while it's off.
 const XRAY_CAP: usize = 6000
@@ -568,6 +730,13 @@ pub struct SpikeEntry {
     pub xray_ns: u64 = 0
     pub xray_part: String = String()
     pub xray_part_ns: u64 = 0
+    /// The steps that took most of it, each `STEP_*` and its nanoseconds, longest first, and the CPU
+    /// readings: only in a session (CAL-2866).
+    pub steps: List<(usize, u64)> = List<(usize, u64)>()
+    pub cpu: TickCpu? = none
+    /// What the tick thread waited for in it, each `WAIT_*` and its nanoseconds, longest first: only in a
+    /// session (CAL-2870).
+    pub waits: List<(usize, u64)> = List<(usize, u64)>()
 }
 
 impl SpikeEntry {
@@ -575,6 +744,14 @@ impl SpikeEntry {
     pub fn names_xray(self) -> bool {
         return self.xray_ns > 0 and self.xray_ns * 100 >= self.total_ns * XRAY_NAMED_PERCENT
     }
+}
+
+/// One of the last ticks, as the always-on recorder has it (CAL-2930).
+pub struct RecentTick {
+    pub started_ns: u64
+    pub total_ns: u64
+    pub plugin_ns: u64
+    pub phases: List<u64>
 }
 
 /// One tick's full phase breakdown inside a profiling session.
@@ -586,6 +763,28 @@ pub struct TickSample {
     /// What plugins took of it, and anti-xray on the tick thread (D2490).
     pub plugin_ns: u64 = 0
     pub xray_ns: u64 = 0
+    /// The CPU readings, where the system has them (CAL-2866).
+    pub cpu: TickCpu? = none
+}
+
+/// What the kernel says of one tick, on Linux (CAL-2866): the tick thread's nanoseconds on a CPU and
+/// in line for one, which counts the time a CPU quota held it back, and the microseconds that quota
+/// held the process's threads back, added up over the processors. The rest of the tick the thread
+/// slept, on a lock, a worker or the disk, or the host of a virtual machine ran something else, at
+/// most `stolen_us` of it: read only for a spike that's mostly neither, `none` in others.
+pub struct TickCpu {
+    pub run_ns: u64 = 0
+    pub wait_ns: u64 = 0
+    pub throttled_us: u64 = 0
+    pub stolen_us: u64? = none
+}
+
+/// What took the time over some ticks (CAL-2929): the phase that took most, `PHASE_*`, its share of
+/// their work in percent, and the longest of them.
+pub struct SlowestPart {
+    pub phase: usize
+    pub percent: u64
+    pub worst_ns: u64
 }
 
 /// What plugins took over some ticks, all the work in them, and how many there were.
@@ -723,6 +922,8 @@ pub struct ServerSnapshot {
     pub plugin_pending: u64 = 0
     /// Anti-xray as the session ends (D2490).
     pub xray: XrayReport = XrayReport()
+    /// What the server ran with (CAL-2869).
+    pub run: RunFacts = RunFacts()
 }
 
 /// Options when starting a deep profiling session.
@@ -951,6 +1152,40 @@ impl TickRing {
         return totals
     }
 
+    fn recent_ticks(self, most: usize) -> List<RecentTick> {
+        var out = List<RecentTick>()
+        let len = self.at.len()
+        let kept = self.detail_phases.len()
+        for k in 0..kept.min(most) {
+            let i = ring_back_idx(len, HISTORY_CAP, self.next, k)
+            let d = ring_back_idx(kept, DETAIL_CAP, self.detail_next, k)
+            out.push(RecentTick { started_ns: self.at[i], total_ns: self.busy[i], plugin_ns: self.plugin[i], phases: self.detail_phases[d].copy() })
+        }
+        return out
+    }
+
+    // What took the time over the last `ticks` ticks (CAL-2929), or over the last `DETAIL_CAP` of them,
+    // as no more have their phases kept. None where they weren't all timed, as while the spawn's
+    // prepared.
+    fn slowest_part(self, ticks: usize) -> SlowestPart? {
+        let len = self.at.len()
+        if len < ticks.min(HISTORY_CAP) { return none }
+        let take = ticks.min(DETAIL_CAP)
+        let phases = self.recent_phase_totals(take)
+        var total: u64 = 0
+        var most: usize = 0
+        for p in 0..PHASE_COUNT {
+            total += phases[p]
+            if phases[p] > phases[most] { most = p }
+        }
+        if total == 0 { return none }
+        var worst: u64 = 0
+        for k in 0..take {
+            worst = worst.max(self.busy[ring_back_idx(len, HISTORY_CAP, self.next, k)])
+        }
+        return some(SlowestPart { phase: most, percent: (phases[most] * 100 + total / 2) / total, worst_ns: worst })
+    }
+
     fn recent_spikes(self) -> List<SpikeEntry> {
         let len = self.spikes.len()
         var out = List<SpikeEntry>()
@@ -986,15 +1221,60 @@ struct TickWork {
     // Anti-xray's time in each of its parts, `XRAY_*`, where it's on (D2490).
     xray: List<u64> = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
     xray_on: bool = false
+    // Whether a session is timing this tick's steps, `open_tick`, the loop's time the tick was opened
+    // for, and each one's time so far.
+    stepping: bool = false
+    opened_for: u64 = 0
+    steps: List<u64> = List<u64>()
+    dim_steps: List<List<u64>> = List<List<u64>>()
+    // Where the last step of `other` ended, and what the phases came to then; and where the last
+    // step inside a phase did.
+    lap_at: u64 = 0
+    lap_phases: u64 = 0
+    part_at: u64 = 0
+    // The CPU readings as the tick opened.
+    sched: ThreadSched? = none
+    cgroup: CgroupStat = CgroupStat()
+    // What the tick thread waited for, by `WAIT_*`, `pools_ticked`'s.
+    waited: List<WaitTimes> = List<WaitTimes>()
 }
 
 impl TickWork {
+    // Ready for a tick's steps, which start before `reset`.
+    fn clear_steps(mut self) {
+        if self.steps.is_empty() {
+            self.steps = zeros(STEP_COUNT)
+        }
+        self.started = false
+        for i in 0..STEP_COUNT {
+            self.steps[i] = 0
+        }
+        for d in 0..self.dim_steps.len() {
+            for i in 0..STEP_COUNT {
+                self.dim_steps[d][i] = 0
+            }
+        }
+    }
+
+    // What the phases have come to in the tick. Before `reset`, nothing: it clears what's there.
+    fn phases_so_far(self) -> u64 {
+        if not self.started {
+            return 0
+        }
+        var sum: u64 = 0
+        for i in 0..PHASE_OTHER {
+            sum += self.phases[i]
+        }
+        return sum
+    }
+
     fn reset(mut self, tick_num: i32, started_ns: u64, at_ms: i64) {
         self.started = true
         self.tick_num = tick_num
         self.started_ns = started_ns
         self.at_ms = at_ms
         self.flags = 0
+        self.lap_phases = 0
         for i in 0..PHASE_COUNT {
             self.phases[i] = 0
         }
@@ -1058,6 +1338,127 @@ struct ActiveSession {
     xray_part_ticks: List<u64> = List<u64>()
     xray_part_max: List<u64> = List<u64>()
     xray_at_start: XrayCounts = XrayCounts()
+    // Each step's time, its most in one tick and the ticks it took any in, and those of the levels'
+    // phases by level, which are in the first too (CAL-2866).
+    step_totals: List<u64> = List<u64>()
+    step_max: List<u64> = List<u64>()
+    step_ticks: List<u64> = List<u64>()
+    dim_steps: List<List<u64>> = List<List<u64>>()
+    dim_step_max: List<List<u64>> = List<List<u64>>()
+    dim_step_ticks: List<List<u64>> = List<List<u64>>()
+    // The CPU limit on the process as the session started, and what had been counted by then; and
+    // the ticks' readings added up.
+    limit: CpuLimit = CpuLimit()
+    cgroup_start: CgroupStat = CgroupStat()
+    process_start: u64 = 0
+    cpu_ticks: u64 = 0
+    tick_run_ns: u64 = 0
+    tick_wait_ns: u64 = 0
+    // What the machine's host had taken as the session started and as it was last read, and how many
+    // ticks the session has as it's read again.
+    stolen_start: u64? = none
+    stolen_last: u64? = none
+    stolen_due: i32 = 0
+    // What the pools did, and when their threads are read again; and what the tick thread waited for in
+    // its ticks and between them, and the longest in one, by `WAIT_*` (CAL-2870).
+    pools: PoolUse
+    pools_due: u64
+    waits: List<WaitTimes>
+    wait_max: List<u64>
+}
+
+// The tick's steps in `cur` added to session `s`, and its CPU readings, none where the system has
+// none (CAL-2866). The tick took `total_ns`, and is a spike where `slow`.
+fn add_steps(s: mut ActiveSession, cur: mut TickWork, total_ns: u64, slow: bool) -> TickCpu? {
+    for d in 0..cur.dim_steps.len() {
+        ensure_dim_slot(mut s.dim_steps, d, STEP_COUNT)
+        ensure_dim_slot(mut s.dim_step_max, d, STEP_COUNT)
+        ensure_dim_slot(mut s.dim_step_ticks, d, STEP_COUNT)
+        add_row(mut s.dim_steps[d], mut s.dim_step_max[d], mut s.dim_step_ticks[d], cur.dim_steps[d])
+        // A level's steps are the tick's too, as its phases are.
+        for i in 0..STEP_COUNT {
+            cur.steps[i] += cur.dim_steps[d][i]
+        }
+    }
+    add_row(mut s.step_totals, mut s.step_max, mut s.step_ticks, cur.steps)
+    let opened = cur.sched else return none
+    let sched = thread_sched() else return none
+    var cpu = TickCpu {
+        run_ns: sched.run_ns.saturating_sub(opened.run_ns),
+        wait_ns: sched.wait_ns.saturating_sub(opened.wait_ns),
+    }
+    if s.limit.quota_us > 0 {
+        cpu.throttled_us = s.limit.stat().since(cur.cgroup).throttled_us
+    }
+    if slow and total_ns.saturating_sub(cpu.run_ns + cpu.wait_ns) * 2 > total_ns {
+        let before = s.stolen_last
+        read_stolen(mut s)
+        cpu.stolen_us = stolen_since(before, s.stolen_last)
+    }
+    s.cpu_ticks += 1
+    s.tick_run_ns += cpu.run_ns
+    s.tick_wait_ns += cpu.wait_ns
+    return some(cpu)
+}
+
+// What the machine's host has taken is read, and again in `STOLEN_TICKS` ticks: the last reading
+// before a spike says how much of it the host can have taken at most.
+fn read_stolen(s: mut ActiveSession) {
+    s.stolen_last = stolen_us()
+    s.stolen_due = s.ticks_total + STOLEN_TICKS
+}
+
+/// The most a virtual machine's host can have taken between two readings of `stolen_us`, which count
+/// whole steps, or `none` without both. A machine it has never taken from is on its own.
+pub fn stolen_since(before: u64?, after: u64?) -> u64? {
+    let then = before else return none
+    let now = after else return none
+    return some(if now == 0 { 0 } else { now.saturating_sub(then) + STEAL_STEP_US })
+}
+
+fn add_row(totals: mut List<u64>, most: mut List<u64>, ticks: mut List<u64>, row: List<u64>) {
+    for i in 0..STEP_COUNT {
+        let v = row[i]
+        if v > 0 {
+            totals[i] += v
+            most[i] = most[i].max(v)
+            ticks[i] += 1
+        }
+    }
+}
+
+// The steps that took most of a tick of `total_ns`, longest first: at most `SPIKE_STEPS`, each of at
+// least `SPIKE_STEP_PERCENT` of it.
+fn longest_steps(steps: List<u64>, total_ns: u64) -> List<(usize, u64)> {
+    var out = List<(usize, u64)>()
+    for i in 0..steps.len() {
+        if steps[i] > 0 and steps[i] * 100 >= total_ns * SPIKE_STEP_PERCENT {
+            out.push((i, steps[i]))
+        }
+    }
+    out.sort_by(|a, b| b.1.cmp(a.1))
+    if out.len() > SPIKE_STEPS {
+        out.truncate(SPIKE_STEPS)
+    }
+    return out
+}
+
+// Adds what each pool's threads did since they were last read, at `now`, with how long each that has
+// started since has been there (CAL-2870).
+fn read_threads(s: mut ActiveSession, now: u64) {
+    var threads = process_threads()
+    for i in 0..threads.len() {
+        if not s.pools.knows(threads[i]) { threads[i].age_ns = thread_age(threads[i].id) }
+    }
+    s.pools.read(threads, now)
+}
+
+// What a tick waited for, longest first.
+fn longest_waits(waited: List<WaitTimes>) -> List<(usize, u64)> {
+    var out = List<(usize, u64)>()
+    for i in 0..waited.len() { if waited[i].ns > 0 { out.push((i, waited[i].ns)) } }
+    out.sort_by(|a, b| b.1.cmp(a.1))
+    return out
 }
 
 // Anti-xray's parts this tick, `parts`, and what it took of it on its thread, `top`, added to
@@ -1209,6 +1610,10 @@ impl Profiler {
         if self.origin == none {
             self.origin = some(unsafe { Instant.now() })
         }
+        let limit = cpu_limit()
+        let cgroup = limit.stat()
+        let stolen = stolen_us()
+        let now = self.clock_ns()
         self.session = some(ActiveSession {
             options: opts,
             started_ns: now_ns,
@@ -1218,7 +1623,21 @@ impl Profiler {
             phase_max: zeros(PHASE_COUNT),
             phase_ticks: zeros(PHASE_COUNT),
             hist: TickHistogram.new(),
+            step_totals: zeros(STEP_COUNT),
+            step_max: zeros(STEP_COUNT),
+            step_ticks: zeros(STEP_COUNT),
+            limit: limit,
+            cgroup_start: cgroup,
+            process_start: unsafe { cpu_time() },
+            stolen_start: stolen,
+            stolen_last: stolen,
+            stolen_due: STOLEN_TICKS,
+            pools: PoolUse.new(process_threads(), now),
+            pools_due: now + THREADS_READ_NS,
+            waits: wait_rows(),
+            wait_max: zeros(WAIT_COUNT),
         })
+        self.cur.stepping = false
         self.active = true
         return true
     }
@@ -1298,6 +1717,38 @@ impl Profiler {
         return some((rows, s.xray_ticks, s.xray_at_start))
     }
 
+    /// Adds what the tick thread waited for, by `WAIT_*`, in a tick or between two (CAL-2870).
+    pub fn add_waits(mut self, waited: List<WaitTimes>) {
+        if let s = mut self.session {
+            for i in 0..WAIT_COUNT {
+                s.waits[i].ns += waited[i].ns
+                s.waits[i].times += waited[i].times
+                s.wait_max[i] = s.wait_max[i].max(waited[i].ns)
+            }
+        }
+    }
+
+    /// As a tick ends, before `end_tick`: what the tick thread waited for in it, by `WAIT_*`, and then
+    /// how much each pool has, by `POOL_*`, and how many chunks are asked for (CAL-2870).
+    pub fn pools_ticked(mut self, waited: own List<WaitTimes>, queued: List<usize>, chunks: usize) {
+        self.add_waits(waited)
+        if not self.cur.started { return }
+        if let s = mut self.session { s.pools.queued(queued, chunks) }
+        self.cur.waited = waited
+    }
+
+    // Reads the threads again where it's time, once a tick's own time on a CPU has been taken (CAL-2870).
+    fn read_threads_due(mut self) {
+        if not self.active { return }
+        let now = self.clock_ns()
+        if let s = mut self.session {
+            if now >= s.pools_due {
+                read_threads(mut s, now)
+                s.pools_due = now + THREADS_READ_NS
+            }
+        }
+    }
+
     /// Cancels an active session without writing or uploading.
     pub fn cancel(mut self) -> bool {
         if not self.active {
@@ -1319,6 +1770,86 @@ impl Profiler {
         let s = self.session else return none
         let elapsed = if now_ns >= s.started_ns { now_ns - s.started_ns } else { 0 }
         return some((elapsed, s.options.limit_ns, s.ticks_total))
+    }
+
+    /// A tick is due at the loop's time `now`, and what the loop handles first counts as its time: a
+    /// session times its steps from here (CAL-2866). Opened again where no tick came of it.
+    pub fn open_tick(mut self, now: u64) {
+        if not self.active {
+            return
+        }
+        self.cur.clear_steps()
+        self.cur.stepping = true
+        self.cur.opened_for = now
+        self.cur.lap_at = self.clock_ns()
+        self.cur.lap_phases = 0
+        if let s = mut self.session {
+            if s.limit.quota_us > 0 {
+                self.cur.cgroup = s.limit.stat()
+            }
+            if s.ticks_total >= s.stolen_due {
+                read_stolen(mut s)
+            }
+        }
+        self.cur.sched = thread_sched()
+        self.lap(STEP_PROFILER)
+    }
+
+    /// The tick itself starts: what the loop handled since it opened the tick is a step, and a tick it
+    /// didn't open, as in a replay, opens here (CAL-2866).
+    pub fn start_tick(mut self, now: u64) {
+        if self.cur.stepping and self.cur.opened_for == now {
+            self.lap(STEP_LOOP_START)
+        } else {
+            self.open_tick(now)
+        }
+    }
+
+    /// Whether a session is timing the tick's steps.
+    pub fn times_steps(self) -> bool {
+        return self.cur.stepping
+    }
+
+    /// Ends step `step` of `other`: what's gone by since the last lap, but for what phases took of
+    /// it, so what `other` holds is all named where the laps are.
+    pub fn lap(mut self, step: usize) {
+        if not self.cur.stepping {
+            return
+        }
+        let now = self.clock_ns()
+        let phases = self.cur.phases_so_far()
+        let gone = now.saturating_sub(self.cur.lap_at)
+        self.cur.steps[step] += gone.saturating_sub(phases.saturating_sub(self.cur.lap_phases))
+        self.cur.lap_at = now
+        self.cur.lap_phases = phases
+    }
+
+    /// Starts timing a phase's steps, as it starts.
+    pub fn parts(mut self) {
+        if self.cur.stepping and self.cur.started {
+            self.cur.part_at = self.clock_ns()
+        }
+    }
+
+    /// Ends step `step` of the phase, which started where the one before ended, or at `parts`.
+    pub fn part(mut self, step: usize) {
+        if not self.cur.stepping or not self.cur.started {
+            return
+        }
+        let now = self.clock_ns()
+        self.cur.steps[step] += now.saturating_sub(self.cur.part_at)
+        self.cur.part_at = now
+    }
+
+    /// `part`, of a phase of level `dim_idx`'s.
+    pub fn part_in(mut self, dim_idx: usize, step: usize) {
+        if not self.cur.stepping or not self.cur.started {
+            return
+        }
+        ensure_dim_slot(mut self.cur.dim_steps, dim_idx, STEP_COUNT)
+        let now = self.clock_ns()
+        self.cur.dim_steps[dim_idx][step] += now.saturating_sub(self.cur.part_at)
+        self.cur.part_at = now
     }
 
     /// Marks the start of a tick's accounting.
@@ -1433,6 +1964,25 @@ impl Profiler {
         }
     }
 
+    /// Whether a tick is being timed. One that only prepares the spawn isn't.
+    pub fn timing(self) -> bool {
+        return self.cur.started
+    }
+
+    /// The last timed tick, which took `total_ns`, as a spike's kept, whether it counts as one or not
+    /// (CAL-2930). What `plugin_ns` and `top` are, `end_tick_with` says.
+    pub fn last_tick(self, total_ns: u64, plugin_ns: u64, top: PluginTop?) -> SpikeEntry {
+        let xray = if self.cur.xray_on { xray_top(self.cur.xray) } else { XrayTop() }
+        return with_xray(with_plugins(SpikeEntry {
+            tick: self.cur.tick_num,
+            at_ms: self.cur.at_ms,
+            total_ns: total_ns,
+            flags: self.cur.flags,
+            dominant: dominant_phase(self.cur.phases),
+            phases: self.cur.phases.copy(),
+        }, plugin_ns, top), xray)
+    }
+
     /// Commits the completed tick with total wall duration `total_ns`.
     /// Returns `some((SpikeEntry, skipped))` when `/profile monitor` should emit an alert line
     /// (rate-limited to at most once per second).
@@ -1499,7 +2049,8 @@ impl Profiler {
                     s.chunk_sub_totals[d][i] += self.cur.chunk_subs[d][i]
                 }
             }
-            let sample = TickSample { tick: self.cur.tick_num, total_ns: total_ns, flags: flags, phases: self.cur.phases.copy(), plugin_ns: plugin_ns, xray_ns: xray.ns }
+            let cpu = if self.cur.stepping { add_steps(mut s, mut self.cur, total_ns, is_spike) } else { none }
+            let sample = TickSample { tick: self.cur.tick_num, total_ns: total_ns, flags: flags, phases: self.cur.phases.copy(), plugin_ns: plugin_ns, xray_ns: xray.ns, cpu: cpu }
             if s.timeline.len() < MAX_TIMELINE {
                 s.timeline.push(sample)
             } else {
@@ -1516,11 +2067,17 @@ impl Profiler {
                         flags: flags,
                         dominant: dominant_phase(self.cur.phases),
                         phases: self.cur.phases.copy(),
+                        steps: if self.cur.stepping { longest_steps(self.cur.steps, total_ns) } else { List<(usize, u64)>() },
+                        cpu: cpu,
+                        waits: longest_waits(self.cur.waited),
                     }, plugin_ns, top.copy()), xray))
                 }
             }
         }
 
+        self.cur.stepping = false
+        self.cur.waited.clear()
+        self.read_threads_due()
         if let thresh = self.monitor_threshold_ns {
             if total_ns >= thresh and (flags & FLAG_PAUSED) == 0 {
                 let now_m = self.cur.started_ns
@@ -1562,6 +2119,21 @@ impl Profiler {
         return self.ring.recent_phase_totals(ticks)
     }
 
+    /// What took the time over the last `ticks` ticks, none where they weren't all timed (CAL-2929).
+    pub fn slowest_part(self, ticks: usize) -> SlowestPart? {
+        return self.ring.slowest_part(ticks)
+    }
+
+    /// The last `most` ticks, `DETAIL_CAP` at most, the newest first (CAL-2930).
+    pub fn recent_ticks(self, most: usize) -> List<RecentTick> {
+        return self.ring.recent_ticks(most)
+    }
+
+    /// How many of the last ticks were timed, `HISTORY_CAP` at most.
+    pub fn timed_ticks(self) -> usize {
+        return self.ring.at.len()
+    }
+
     /// Recent automatic lag spikes from the always-on flight recorder, newest first.
     pub fn spikes(self) -> List<SpikeEntry> {
         return self.ring.recent_spikes()
@@ -1579,6 +2151,7 @@ impl Profiler {
         // counted (CAL-1733).
         add_plugins(mut s, 0, snap.plugin_pending)
         self.active = false
+        read_threads(mut s, self.clock_ns())
         let cpu_pct = self.sample_cpu()
         let rss = unsafe { memory() }
         let mem_limit = unsafe { memory_limit() }
@@ -1860,24 +2433,6 @@ fn build_profile_tree(s: ActiveSession, dim_names: List<String>, ent_named: Map<
         accounted_root += tot
         var kids = List<TreeNode>()
         var sub_sum: u64 = 0
-        if p == PHASE_NETWORK and not s.xray_part_ns.is_empty() {
-            // Anti-xray's parts that run inside it (D2490).
-            var xkids = List<TreeNode>()
-            var xsum: u64 = 0
-            for i in 0usize..XRAY_NETWORK_PARTS {
-                let v = s.xray_part_ns[i]
-                if v > 0 {
-                    xsum += v
-                    xkids.push(TreeNode { name: String(xray_part_id(i)), total_ns: v, self_ns: v, calls: s.xray_part_ticks[i], max_ns: s.xray_part_max[i] })
-                }
-            }
-            if xsum > 0 {
-                let xtot = xsum.min(tot)
-                sub_sum += xtot
-                xkids.sort_by(|a, b| b.total_ns.cmp(a.total_ns))
-                kids.push(TreeNode { name: String("hide_ores"), total_ns: xtot, self_ns: 0, calls: s.xray_ticks, max_ns: 0, children: xkids })
-            }
-        }
         if p == PHASE_FUNCTIONS {
             var fns = List<(String, EntryStat)>()
             for (fid, st) in s.functions {
@@ -1889,6 +2444,10 @@ fn build_profile_tree(s: ActiveSession, dim_names: List<String>, ent_named: Map<
                 sub_sum += st.total_ns
                 kids.push(TreeNode { name: fid.copy(), total_ns: st.total_ns, self_ns: st.total_ns, calls: st.calls, max_ns: st.max_ns })
             }
+        }
+        sub_sum += push_steps(mut kids, s.step_totals, s.step_max, s.step_ticks, p, tot - sub_sum.min(tot))
+        if p == PHASE_NETWORK {
+            nest_xray(mut kids, s)
         }
         root_children.push(TreeNode {
             name: String(phase_id(p)),
@@ -1946,6 +2505,9 @@ fn build_profile_tree(s: ActiveSession, dim_names: List<String>, ent_named: Map<
                     pkids.push(TreeNode { name: String(chunk_sub_id(si)), total_ns: sv, self_ns: sv, calls: ticks_u, max_ns: 0 })
                 }
             }
+            if d < s.dim_steps.len() {
+                psub += push_steps(mut pkids, s.dim_steps[d], s.dim_step_max[d], s.dim_step_ticks[d], p, ptot - psub.min(ptot))
+            }
             let pmax = if d < s.dim_phase_max.len() { s.dim_phase_max[d][p] } else { 0 }
             dim_kids.push(TreeNode {
                 name: String(phase_id(p)),
@@ -1963,7 +2525,9 @@ fn build_profile_tree(s: ActiveSession, dim_names: List<String>, ent_named: Map<
     if s.phase_totals[PHASE_OTHER] > 0 {
         let oth = s.phase_totals[PHASE_OTHER]
         accounted_root += oth
-        root_children.push(TreeNode { name: String("other"), total_ns: oth, self_ns: oth, calls: s.phase_ticks[PHASE_OTHER].max(1), max_ns: s.phase_max[PHASE_OTHER] })
+        var okids = List<TreeNode>()
+        let named = push_steps(mut okids, s.step_totals, s.step_max, s.step_ticks, PHASE_OTHER, oth)
+        root_children.push(TreeNode { name: String("other"), total_ns: oth, self_ns: oth - named, calls: s.phase_ticks[PHASE_OTHER].max(1), max_ns: s.phase_max[PHASE_OTHER], children: okids })
     }
 
     root_children.sort_by(|a, b| b.total_ns.cmp(a.total_ns))
@@ -2179,6 +2743,169 @@ fn write_plugins(w: mut JsonWriter, plugins: List<PluginRow>, ticks: i32) {
     w.end_array()
 }
 
+// The steps of `phase` that took any time, as nodes of the tree, the longest first, and what they
+// came to, at most `room`, what the phase has left for them (CAL-2866). `entity_loop` holds the
+// entities timed by type beside it, so it's left to the phase's own time.
+fn push_steps(kids: mut List<TreeNode>, totals: List<u64>, most: List<u64>, ticks: List<u64>, phase: usize, room: u64) -> u64 {
+    var found = List<(usize, u64)>()
+    for i in 0..totals.len() {
+        if totals[i] > 0 and step_phase(i) == phase and i != STEP_ENTITY_LOOP {
+            found.push((i, totals[i]))
+        }
+    }
+    found.sort_by(|a, b| b.1.cmp(a.1))
+    var sum: u64 = 0
+    for (i, v) in found {
+        sum += v
+        kids.push(TreeNode { name: String(step_id(i)), total_ns: v, self_ns: v, calls: ticks[i], max_ns: most[i] })
+    }
+    return sum.min(room)
+}
+
+// Anti-xray's parts that run as chunks are sent, under that step's node in `kids`, the network
+// phase's (D2490).
+fn nest_xray(kids: mut List<TreeNode>, s: ActiveSession) {
+    if s.xray_part_ns.is_empty() {
+        return
+    }
+    var parts = List<TreeNode>()
+    var sum: u64 = 0
+    for i in 0usize..XRAY_SEND_PARTS {
+        let v = s.xray_part_ns[i]
+        if v > 0 {
+            sum += v
+            parts.push(TreeNode { name: String(xray_part_id(i)), total_ns: v, self_ns: v, calls: s.xray_part_ticks[i], max_ns: s.xray_part_max[i] })
+        }
+    }
+    if sum == 0 {
+        return
+    }
+    parts.sort_by(|a, b| b.total_ns.cmp(a.total_ns))
+    for i in 0..kids.len() {
+        if kids[i].name == step_id(STEP_SEND_CHUNKS) {
+            let took = sum.min(kids[i].total_ns)
+            kids[i].self_ns -= took
+            kids[i].children.push(TreeNode { name: String("hide_ores"), total_ns: took, self_ns: 0, calls: s.xray_ticks, max_ns: 0, children: parts.copy() })
+        }
+    }
+}
+
+// Each step that took any time, the levels' added up, with the phase it's part of (CAL-2866).
+fn write_steps(w: mut JsonWriter, s: ActiveSession) {
+    w.name(String("steps"))
+    w.begin_array()
+    for i in 0..s.step_totals.len() {
+        if s.step_totals[i] == 0 {
+            continue
+        }
+        w.begin_object()
+        jf_str(mut w, "id", String(step_id(i)))
+        jf_str(mut w, "phase", String(phase_id(step_phase(i))))
+        jf_u64(mut w, "total_ns", s.step_totals[i])
+        jf_u64(mut w, "max_ns", s.step_max[i])
+        jf_u64(mut w, "ticks", s.step_ticks[i])
+        w.end_object()
+    }
+    w.end_array()
+}
+
+// The CPU the process and its tick thread had, the CPU quota on it and how often it ran out, 0
+// where there's none, with the processors the throttled time is added up over, and what the machine's
+// host took, each left out where the system can't say (CAL-2866).
+fn write_cpu(w: mut JsonWriter, s: ActiveSession) {
+    if not probes() {
+        return
+    }
+    w.name(String("cpu"))
+    w.begin_object()
+    jf_u64(mut w, "process_ns", unsafe { cpu_time() }.saturating_sub(s.process_start))
+    if s.cpu_ticks > 0 {
+        jf_u64(mut w, "ticks", s.cpu_ticks)
+        jf_u64(mut w, "tick_run_ns", s.tick_run_ns)
+        jf_u64(mut w, "tick_wait_ns", s.tick_wait_ns)
+    }
+    if not s.limit.cgroup.is_empty() {
+        let throttled = s.limit.stat().since(s.cgroup_start)
+        jf_f64(mut w, "quota_cpus", s.limit.cores())
+        jf_u64(mut w, "quota_period_us", s.limit.period_us)
+        jf_u64(mut w, "periods", throttled.nr_periods)
+        jf_u64(mut w, "throttled_periods", throttled.nr_throttled)
+        jf_u64(mut w, "throttled_us", throttled.throttled_us)
+        jf_u64(mut w, "processors", s.limit.processors(allowed_processors(), u64(unsafe { machine_processors() })))
+    }
+    if let (before, after) = both(s.stolen_start, stolen_us()) {
+        jf_u64(mut w, "stolen_us", after.saturating_sub(before))
+    }
+    w.end_object()
+}
+
+// What each pool did, its threads' times left out where the system can't say, how many chunks were asked
+// for and not back, and what the tick thread waited for (CAL-2870).
+fn write_pools(w: mut JsonWriter, s: ActiveSession) {
+    w.name(String("pools"))
+    w.begin_array()
+    for i in 0..POOL_COUNT {
+        let t = s.pools.times[i]
+        let q = s.pools.queues[i]
+        if t.threads == 0 and q.most == 0 {
+            continue
+        }
+        w.begin_object()
+        jf_str(mut w, "id", String(pool_id(i)))
+        if t.threads > 0 {
+            jf_u64(mut w, "threads", u64(t.threads))
+            jf_u64(mut w, "run_ns", t.run_ns)
+            jf_u64(mut w, "wait_ns", t.wait_ns)
+            jf_u64(mut w, "idle_ns", t.idle_ns)
+        }
+        if has_queue(i) and q.ticks > 0 {
+            jf_f64(mut w, "queue_mean", q.mean())
+            jf_u64(mut w, "queue_max", q.most)
+        }
+        w.end_object()
+    }
+    w.end_array()
+    if s.pools.chunks.ticks > 0 {
+        w.name(String("chunks_away"))
+        w.begin_object()
+        jf_f64(mut w, "mean", s.pools.chunks.mean())
+        jf_u64(mut w, "max", s.pools.chunks.most)
+        w.end_object()
+    }
+    w.name(String("waits"))
+    w.begin_array()
+    for i in 0..WAIT_COUNT {
+        if s.waits[i].times == 0 {
+            continue
+        }
+        w.begin_object()
+        jf_str(mut w, "id", String(wait_id(i)))
+        jf_u64(mut w, "total_ns", s.waits[i].ns)
+        jf_u64(mut w, "max_ns", s.wait_max[i])
+        jf_u64(mut w, "times", s.waits[i].times)
+        w.end_object()
+    }
+    w.end_array()
+}
+
+fn both(a: u64?, b: u64?) -> (u64, u64)? {
+    let x = a else return none
+    let y = b else return none
+    return some((x, y))
+}
+
+fn write_tick_cpu(w: mut JsonWriter, cpu: TickCpu?) {
+    let c = cpu else return
+    jf_u64(mut w, "run_ns", c.run_ns)
+    jf_u64(mut w, "wait_ns", c.wait_ns)
+    if c.throttled_us > 0 {
+        jf_u64(mut w, "throttled_us", c.throttled_us)
+    }
+    if let stolen = c.stolen_us {
+        jf_u64(mut w, "stolen_us", stolen)
+    }
+}
+
 fn build_profile_json(
     s: ActiveSession,
     snap: ServerSnapshot,
@@ -2205,6 +2932,7 @@ fn build_profile_json(
     w.begin_object()
     jf_str(mut w, "format", String("calcite-profile"))
     jf_i32(mut w, "version", 1)
+    jf_i32(mut w, "revision", REVISION)
     jf_i64(mut w, "created_at", s.started_ms)
     jf_f64(mut w, "duration_ms", duration_ms)
     jf_i32(mut w, "tick_count", s.ticks_total)
@@ -2231,6 +2959,7 @@ fn build_profile_json(
     jf_u64(mut w, "rss_bytes", rss)
     jf_u64(mut w, "memory_limit_bytes", mem_limit)
     jf_u64(mut w, "uptime_ms", snap.uptime_ms)
+    write_facts(mut w, snap.run)
     w.end_object()
 
     w.name(String("summary"))
@@ -2271,6 +3000,10 @@ fn build_profile_json(
         w.end_object()
     }
     w.end_array()
+
+    write_steps(mut w, s)
+    write_cpu(mut w, s)
+    write_pools(mut w, s)
 
     w.name(String("tree"))
     write_tree_node(mut w, tree)
@@ -2349,6 +3082,7 @@ fn build_profile_json(
         if t.xray_ns > 0 {
             jf_u64(mut w, "xray_ns", t.xray_ns)
         }
+        write_tick_cpu(mut w, t.cpu)
         jf_i32(mut w, "flags", i32(t.flags))
         w.name(String("p"))
         w.begin_array()
@@ -2391,6 +3125,29 @@ fn build_profile_json(
             jf_u64(mut w, "xray_ns", sp.xray_ns)
             jf_str(mut w, "xray_part", sp.xray_part.copy())
             jf_u64(mut w, "xray_part_ns", sp.xray_part_ns)
+        }
+        write_tick_cpu(mut w, sp.cpu)
+        if not sp.steps.is_empty() {
+            w.name(String("steps"))
+            w.begin_array()
+            for (i, ns) in sp.steps {
+                w.begin_object()
+                jf_str(mut w, "id", String(step_id(i)))
+                jf_u64(mut w, "ns", ns)
+                w.end_object()
+            }
+            w.end_array()
+        }
+        if not sp.waits.is_empty() {
+            w.name(String("waits"))
+            w.begin_array()
+            for (i, ns) in sp.waits {
+                w.begin_object()
+                jf_str(mut w, "id", String(wait_id(i)))
+                jf_u64(mut w, "ns", ns)
+                w.end_object()
+            }
+            w.end_array()
         }
         w.name(String("p"))
         w.begin_array()

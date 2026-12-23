@@ -16,7 +16,7 @@ module plugin.directory_index
 
 import plugin.bundle.{Artifact, BUNDLE_MAX, open_upload}
 import plugin.directory_canonical.{canonical, parse_strict}
-import plugin.directory_members.{entry_head, entry_members}
+import plugin.directory_members.{entry_head, entry_members, unknown_capabilities}
 import plugin.directory_review.{Review, release_version, submission}
 import plugin.directory_sign.{Context, DocType, INDEX_LIFETIME_MAX, INDEX_RELEASES_MAX, INDEX_TEXT_MAX, KEYS_LIFETIME_MAX, KEYS_TEXT_MAX, KeySet, SignatureProblem, TrustedKey, check_signature, key_id_ok, lower_hex, signer}
 import plugin.directory_store.{ReleasePin}
@@ -123,6 +123,22 @@ pub struct Release {
     pub entry: Json
 }
 
+/// A published release whose signed entry has something this version of Calcite doesn't know, so a
+/// newer one is needed for it (D2603). It's named to the owner and never installed.
+pub struct NewerRelease {
+    pub order: i64
+    /// Its ID, release version and SHA-256, or empty where this version can't read them either.
+    pub id: String
+    pub version: String
+    pub sha256: String
+    /// The capabilities it asks for that this version doesn't have.
+    pub asks: List<String>
+    /// What this version can't use in its entry, in English.
+    pub why: String
+    /// The signed entry, of which only what's checked where it's used can be relied on.
+    pub entry: Json
+}
+
 /// A release the directory published, then withdrew.
 pub struct Withdrawn {
     pub order: i64
@@ -138,6 +154,8 @@ pub struct Index {
     pub issued: i64
     pub expires: i64
     listed_releases: List<Release>
+    /// The releases that need a newer version of Calcite, which aren't among the others.
+    pub newer: List<NewerRelease>
     pub withdrawn: List<Withdrawn>
     /// What to remember now. Save it for the directory, in one atomic write, before acting on
     /// the index.
@@ -224,6 +242,11 @@ impl Index {
         for r in self.listed_releases {
             if r.id == installed.id and r.version == installed.version and r.sha256 == installed.sha256 {
                 check.order = some(r.order)
+            }
+        }
+        for n in self.newer {
+            if n.id == installed.id and n.version == installed.version and n.sha256 == installed.sha256 {
+                check.order = some(n.order)
             }
         }
         for w in self.withdrawn {
@@ -344,18 +367,23 @@ fn checked_blob(release: own Release, bytes: own List<u8>) -> VerifiedBlob ! Str
 ///    drops it. A key is its public key, whatever its ID. The root sets the floor of a list that
 ///    drops a key above every index signed before it, so no older index a key still listed signed
 ///    is taken after the reset, and a dropped key is never listed again.
-/// 6. It lists at most `RELEASES_MAX` releases and as many withdrawals. Each release entry is a
-///    free, manually approved v1 entry a listed key, unexpired, signed as an `entry` for
-///    `directory`. Every ID, version, SHA-256 and size is one entry-v1 allows, and no order or
-///    SHA-256 appears twice among releases and withdrawals.
+/// 6. It lists at most `RELEASES_MAX` releases and as many withdrawals. A listed key, unexpired,
+///    signed each release entry as an `entry` for `directory`. No order, SHA-256, or ID and
+///    version appears twice among releases and withdrawals, and every withdrawal has each of them.
+///    Of an entry whose ID, version or SHA-256 can't be read, only the order is compared. None of
+///    the entries is one that's `pending` or was `rejected`.
 ///
-/// Of an entry this checks the signature, `schema_version`, `free`, `approval`, and each member
-/// an updater reads by entry-v1's rules for it: `name`, `api_version`, `targets`,
-/// `capabilities`, `compatibility` and `port`. Their text has no character `hidden` names, so it
-/// shows as it is in a terminal. The loader still reads each bundle's own plugin.toml for its
-/// capabilities, builds and versions. Members the index, a release, a withdrawal, an entry or the
-/// members checked here have beyond the ones read are passed over, so a later v1 can add optional
-/// ones (CAL-1927); keys.json still has only the members keys-v1 names.
+/// Then each entry is read by itself: `schema_version`, `free`, `approval`, and each member an
+/// updater reads by entry-v1's rules for it: `name`, `api_version`, `targets`, the capabilities,
+/// `compatibility` and `port`. Their text has no character `hidden` names, so it shows as it is in a
+/// terminal. The directory signed it, so where a rule doesn't hold, or it asks for a capability
+/// this version doesn't have, a newer version of Calcite is what it's for: that release is in
+/// `newer` and not among the others, and the rest of the index counts (D2603).
+///
+/// The loader still reads each bundle's own plugin.toml for its capabilities, builds and versions.
+/// Members the index, a release, a withdrawal, an entry or the members checked here have beyond the
+/// ones read are passed over, so a later v1 can add optional ones (CAL-1927); keys.json still has
+/// only the members keys-v1 names.
 ///
 /// Neither document may be good for longer than its cap: `KEYS_LIFETIME_MAX` from a key list's
 /// `issued` to its `expires`, `INDEX_LIFETIME_MAX` for an index (CAL-1835). The `Seen` given back
@@ -391,6 +419,7 @@ pub fn verify_text(directory: Directory, keys: String, index: String, now: i64, 
     // a higher version (CAL-1870).
     var releases_of = Set<String>()
     var releases: List<Release> = []
+    var newer: List<NewerRelease> = []
     let listed = i.get(String("releases")) else fail malformed("index.json has no releases")
     let Json.Array(items) = listed else fail malformed("index.json's releases aren't a list")
     if items.len() > RELEASES_MAX {
@@ -401,18 +430,27 @@ pub fn verify_text(directory: Directory, keys: String, index: String, now: i64, 
         let place = "release {order}"
         let entry = item.get(String("entry")) else fail malformed("{place} has no entry")
         try signed_by(entry, online, expect(directory.copy(), DocType.Entry), now, place.copy())
-        let (id, version, sha, size) = try approval(entry, place.copy())
-        match entry_members(entry, place.copy()) {
-            err(m) => fail malformed(m),
-            _ => {},
+        // One that waits for a review or was turned down is nothing new: it should never be here.
+        let decision = ((entry.get(String("approval")) ?? Json.Null).get(String("decision")) ?? Json.Null).as_str() ?? String()
+        if decision == "pending" or decision == "rejected" {
+            fail malformed("{place} isn't manually approved")
+        }
+        let (id, version, sha) = match identity(entry.get(String("approval")) ?? Json.Null, place.copy()) {
+            ok(who) => who,
+            err(_) => (String(), String(), String()),
         }
         if orders.contains(order) or digests.contains(sha.copy()) {
             fail malformed("{place} repeats an order or a SHA-256")
         }
         orders.insert(order)
-        digests.insert(sha.copy())
-        try once(mut releases_of, id.copy(), version.copy(), place.copy())
-        releases.push(Release { order: order, id: id, version: version, sha256: sha, size: size, entry: entry })
+        if not id.is_empty() {
+            digests.insert(sha.copy())
+            try once(mut releases_of, id.copy(), version.copy(), place.copy())
+        }
+        match release_of(order, entry, place) {
+            ok(r) => releases.push(r),
+            err(why) => newer.push(NewerRelease { order: order, id: id, version: version, sha256: sha, asks: unknown_capabilities(entry), why: why, entry: entry }),
+        }
     }
     var withdrawn: List<Withdrawn> = []
     let gone = i.get(String("withdrawn")) else fail malformed("index.json has no withdrawn list")
@@ -423,7 +461,10 @@ pub fn verify_text(directory: Directory, keys: String, index: String, now: i64, 
     for item in pulled {
         let order = positive(item, "order") else fail malformed("a withdrawn release has no order")
         let place = "withdrawn release {order}"
-        let (id, version, sha) = try identity(item, place.copy())
+        let (id, version, sha) = match identity(item, place.copy()) {
+            ok(who) => who,
+            err(m) => fail malformed(m),
+        }
         if orders.contains(order) or digests.contains(sha.copy()) {
             fail malformed("{place} repeats an order or a SHA-256")
         }
@@ -436,7 +477,7 @@ pub fn verify_text(directory: Directory, keys: String, index: String, now: i64, 
     // make every later document look expired.
     let floor = seen.issued.max(list.issued.min(now)).max(issued.min(now))
     let now_seen = Seen { keys: keys_sequence, keys_sha256: list.sha256.copy(), index: sequence, index_sha256: index_sha, index_key: index_key, issued: floor }
-    return Index { sequence: sequence, keys_sequence: keys_sequence, issued: issued, expires: expires, listed_releases: releases, withdrawn: withdrawn, seen: now_seen, verified_for: directory.id.copy() }
+    return Index { sequence: sequence, keys_sequence: keys_sequence, issued: issued, expires: expires, listed_releases: releases, newer: newer, withdrawn: withdrawn, seen: now_seen, verified_for: directory.id.copy() }
 }
 
 /// A key list as its root published it: what a key tool numbers and checks the next one from.
@@ -648,34 +689,33 @@ fn listed_keys(keys: Json, roots: List<TrustedKey>) -> List<TrustedKey> ! IndexP
     return out
 }
 
-// A release entry's approval, as (id, version, sha256, size), with the members around it
-// checked as the doc comment on `verify_text` says.
-fn approval(entry: Json, place: String) -> (String, String, String, i64) ! IndexProblem {
-    match entry_head(entry, place.copy()) {
-        err(m) => fail malformed(m),
-        _ => {},
-    }
-    let block = entry.get(String("approval")) else fail malformed("{place} has no approval")
+// The release `entry` is, published as `order`, or what in it this version of Calcite can't use, by
+// the rules in the doc comment on `verify_text`.
+fn release_of(order: i64, entry: Json, place: String) -> Release ! String {
+    try entry_head(entry, place.copy())
+    let block = entry.get(String("approval")) else fail "{place} has no approval"
     if (block.get(String("decision")) ?? Json.Null).as_str() != some(String("manually_approved")) {
-        fail malformed("{place} isn't manually approved")
+        fail "{place} isn't manually approved"
     }
     let (id, version, sha) = try identity(block, place.copy())
-    let size = positive(block, "size") else fail malformed("{place} has no size")
-    return (id, version, sha, size)
+    let size = positive(block, "size") else fail "{place} has no size"
+    try entry_members(entry, place)
+    return Release { order: order, id: id, version: version, sha256: sha, size: size, entry: entry.copy() }
 }
 
-fn identity(block: Json, place: String) -> (String, String, String) ! IndexProblem {
+// The ID, release version and SHA-256 in `block`, an entry's approval or a withdrawal.
+fn identity(block: Json, place: String) -> (String, String, String) ! String {
     let id = (block.get(String("id")) ?? Json.Null).as_str() ?? String()
     if id_problem(id.copy()) != none {
-        fail malformed("{place} has no plugin ID")
+        fail "{place} has no plugin ID"
     }
     let version = (block.get(String("version")) ?? Json.Null).as_str() ?? String()
     if not version_ok(version.copy()) {
-        fail malformed("{place} has no version entry-v1 allows")
+        fail "{place} has no version entry-v1 allows"
     }
     let sha = (block.get(String("sha256")) ?? Json.Null).as_str() ?? String()
     if lower_hex(sha.copy(), 32) == none {
-        fail malformed("{place} has no 64-digit lowercase hex SHA-256")
+        fail "{place} has no 64-digit lowercase hex SHA-256"
     }
     return (id, version, sha)
 }

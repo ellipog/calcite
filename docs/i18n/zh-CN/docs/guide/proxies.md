@@ -24,12 +24,14 @@ velocity-secret=the text of forwarding.secret
 
 然后像添加其他后端服一样将该服务端加入 Velocity 的 `[servers]`。请确保 Calcite 的端口仅对代理开放，拒绝外部直接访问：启用转发后，服务端只允许通过代理进入的连接。
 
+玩家无法通过代理下载插件的资源包。如果你的插件带有资源包，请将 `plugin-resource-pack-url` 设为玩家能够访问的地址。请参阅[插件资源包](configuration.md#plugin-resource-packs)。
+
 ## 工作方式 {#what-it-does}
 
 - 玩家发起登录握手后，Calcite 会通过 `velocity:player_info`（版本 4）向代理请求玩家信息，并使用共享密钥验证其签名。
 - 玩家将获得代理转发的地址、UUID、名称与皮肤，日志中记录的也是代理转发的真实地址。
 - 由于代理已完成账号验证，`online-mode` 会被忽略，且不会输出离线模式警告。
-- 由于所有连接均来自代理地址，`login-throttle` 也会被忽略。
+- 由于所有连接均来自代理地址，`login-throttle` 和 `pending-connections-per-address` 也会被忽略。
 
 绕过代理直连服务端的客户端会被拒绝，并收到 `This server only lets players in through its Velocity proxy`。签名不匹配或数据无法解析的连接同样会被拒绝，日志会写明具体原因。
 

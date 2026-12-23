@@ -128,6 +128,15 @@ Cuándo se ejecuta un manejador respecto a los demás para el mismo evento o paq
 | `late` | 2 | Después de `normal`. Puede cambiar y cancelar el resultado. |
 | `observe` | 3 | Se ejecuta al final y ve el resultado definitivo. No puede cambiarlo. |
 
+### CommandAnswer
+
+Lo que devuelve la llamada a un comando de un plugin cuando no falla.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `done` | 0 | Se ejecutó, como indica cualquier otro valor de cero o más. |
+| `unknown` | 1313820229 | Ese comando no existe para quien lo escribió, que recibe la respuesta del propio servidor a un comando desconocido. Es un número que nadie devuelve por accidente. |
+
 ### PermissionDefault
 
 Quién tiene un nodo de permiso si ningún proveedor de permisos indica lo contrario.
@@ -140,6 +149,7 @@ Quién tiene un nodo de permiso si ningún proveedor de permisos indica lo contr
 | `op_level_3` | 3 | Operadores de nivel 3 o superior. |
 | `op_level_4` | 4 | Operadores de nivel 4. |
 | `nobody` | 5 | Nadie hasta que se conceda el permiso. |
+| `not_op` | 6 | Todos los jugadores que no son operadores. |
 
 ### DataOwner
 
@@ -302,7 +312,7 @@ Por qué el host llama a `calcite_v1_on_call` de un plugin. Si hay entrada, se l
 | `reload` | 9 | El plugin se recargó en caliente tras ejecutarse correctamente `calcite_v1_on_load` y tomar el control la nueva versión. El objetivo es 0 y la entrada es la versión que se reemplazó, en UTF-8. |
 | `rpc` | 10 | Un cliente del servidor de administración llamó a un método registrado con `rpc_register`. El objetivo es el identificador del método y la entrada es el texto JSON de `params` de la solicitud, vacío si no hay parámetros. El resultado se fija con `invocation_output` como texto JSON. Si no se fija, se devuelve `null`. Un estado negativo devuelve el error -32603 con el texto de salida, de hasta 1 KiB, como `data`. Al igual que un fallo de servicio, no se considera un fallo del plugin. Un pánico o un agotamiento del presupuesto devuelve el mismo error sin `data`. |
 | `callback` | 11 | Una función de retorno de un bloque o tipo de entidad personalizados, según `callbacks`. Se invoca en el plugin que registró el tipo. El objetivo es el identificador de la entrada del registro del tipo. La entrada es el bit `BlockCallback` o `EntityCallback` en un u32 en orden de bytes de menor a mayor, seguido de la disposición que indique la función. Se ejecuta en el hilo del tick, en la región del bloque o la entidad y dentro del presupuesto del tick. `use`, `break` e `interact` se ejecutan al actuar el jugador, el `tick` de una entidad y después su `physics` al acabar su turno, su `hurt` después de la cadena de combate, y `neighbor`, `place`, `tick` y `random_tick` de un bloque al concluir el paso que los provocó, en el orden en que se produjeron. Puede leer y cambiar los bloques de su región. La respuesta puede estar vacía. Para `use` e `interact` puede devolver un byte: 1 indica que el plugin se ocupó de la acción y no se ejecuta el código de la plantilla. Para `hurt` puede devolver un byte: 1 acepta el golpe. Para `physics` puede devolver un `Vec3`. Para `neighbor`, `tick`, `random_tick` y `place` puede devolver un u32 en orden de bytes de menor a mayor con un retraso de 1 a 72000 ticks, para programar un tick en esa posición si el bloque sigue en el mismo estado. Cualquier otra respuesta se considera un fallo. Una llamada fallida no hace nada más. |
-| `dialog` | 12 | La primera respuesta válida del jugador a un diálogo virtual se envía solo al plugin propietario y se procesa con el presupuesto de cliente. El objetivo es el identificador del objeto virtual. La entrada es un compuesto NBT con `player` (un Long con el identificador del jugador), `button` (un Int, con índice desde cero) y `fields` (un compuesto de Strings no confiables). Devuelve un estado, no un paquete. |
+| `dialog` | 12 | La primera respuesta válida del jugador a un diálogo virtual se envía solo al plugin propietario y se procesa con el presupuesto de cliente. El objetivo es el identificador del objeto virtual. La entrada es un compuesto NBT con `player` (un Long con el identificador del jugador), `button` (un Int, con índice desde cero) y `fields` (un compuesto con los campos del diálogo por nombre: un String no confiable para un cuadro de texto, el ID elegido como String para una elección, 0 o 1 como Byte para una casilla y un Float para un control deslizante). Devuelve un estado, no un paquete. |
 | `service_undo` | 13 | Se deshizo una llamada a un servicio que solicitó el aviso. Se entrega al terminar la llamada exterior, en el ámbito de la llamada original, con su identificador de servicio y su entrada. |
 | `frame` | 14 | Una trama de protocolo en bruto en una conexión reclamada por este plugin con `connection_translate`, o su aviso de cierre o de inicio de sesión aceptado. `target` empaqueta el estado del protocolo (`target & 0xFF`), `FrameDirection` (`(target >> 8) & 0xFF`: 0 hacia el servidor, 1 hacia el cliente, 2 cerrada, 3 aceptada) y el ID de paquete en red (`target >> 16`, o 0 en `closed` y `accepted`). La entrada (`packet_read` o `invocation_input`) es el cuerpo del paquete sin longitud ni ID, vacío en `closed`, o el perfil NBT definitivo en `accepted`. Usa `packet_cancel` para descartar, `packet_replace` para mantener el mismo ID con otro cuerpo, `frame_replace` para cambiar ID y cuerpo, y `frame_emit` para emitir tramas extra en cualquier dirección (solo `clientbound` en `accepted`). En `closed`, la llamada es de solo lectura. Si una llamada `frame` falla, Calcite falla en modo cerrado y desconecta al cliente. |
 
@@ -316,6 +326,25 @@ Opciones pasadas a `connection_translate` al reclamar una conexión para traducc
 | `connection_heap` | 2 | Solo para el SDK nativo de Calx. `calcite.abi.connection_frame` conserva el estado en un montón privado por conexión (con un límite de 256 montones de conexión activos en el servidor), limitado por el presupuesto de memoria del plugin. Se libera al cerrar, fallar o descargar el plugin. Los demás entornos devuelven unsupported. |
 | `notify_accepted` | 4 | Requiere `own_login`. Solicita un aviso `accepted` tras todos los controles de acceso y la espera por otra conexión. No se envía si se deniega el acceso. |
 | `legacy_login` | 8 | Calcite autentica a los clientes traducidos de las versiones estables de 1.8 a 26.3 con el intercambio de claves de cada protocolo. Incompatible con `own_login`. |
+| `resume` | 16 | El plugin puede volver a hacerse cargo de la conexión en play tras un reinicio en caliente, así que el jugador sigue conectado. El proceso nuevo vuelve a mostrar a los plugins el handshake del cliente. El que la reclama con esta opción recibe tramas de `play` hacia el cliente que le quitan las barras de jefe y la lista de jugadores, y luego `start_configuration`, la configuración y `login` como con un jugador nuevo. `connection_state_read` le da lo último que guardó en el proceso antiguo el plugin con el mismo ID. Sin esta opción el jugador tiene que volver a entrar. |
+
+### EventFlag
+
+Lo que `event_flags` indica sobre el evento actual. Un conjunto de bits.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `cancellable` | 1 | El manejador puede cancelarlo. Sin este bit, `event_cancel` devuelve `denied`. Aun así, un veto de `player_break_check` o `block_break_check` no se puede retirar. |
+| `writable` | 2 | El manejador puede cambiar al menos uno de sus campos. `event_set_field` aún puede rechazar otro, como `drops` de `block_break` una vez aparecido algún objeto. |
+| `cancelled` | 4 | Está cancelado hasta el momento, como indica `event_cancelled`. |
+
+### ParticleFlag
+
+Cómo muestra `particle_show` una partícula. Un conjunto de bits.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `force` | 1 | Como `/particle` con `force`: hasta a 512 bloques, y también a los jugadores que han reducido las partículas. Sin este bit, un cliente no muestra las que están a más de 32 bloques. |
 
 ### BlockCallback
 
@@ -572,6 +601,33 @@ Cuánto muestra `hide-ores-raycast` a un jugador, para `player_set_visibility_pr
 | --- | --- | --- |
 | `ordinary` | 0 | Los ajustes del operador. |
 | `strict_rays` | 1 | Las líneas salen de donde están los ojos del jugador, no de donde estarán en breve. |
+
+### DataFolderKind
+
+Qué es una ruta de la carpeta de datos del plugin.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `file` | 0 | Un archivo. |
+| `folder` | 1 | Una carpeta. |
+
+### SoundCategory
+
+El control de volumen con el que el cliente reproduce un sonido.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `master` | 0 | Solo el volumen general. |
+| `music` | 1 | Música. |
+| `record` | 2 | Tocadiscos y bloques musicales. |
+| `weather` | 3 | Clima. |
+| `block` | 4 | Bloques. |
+| `hostile` | 5 | Criaturas hostiles. |
+| `neutral` | 6 | Criaturas amistosas. |
+| `player` | 7 | Jugadores. |
+| `ambient` | 8 | Ambiente y entorno. |
+| `voice` | 9 | Voz y diálogo. |
+| `ui` | 10 | La interfaz. |
 
 ## Disposiciones {#layouts}
 
@@ -1027,3 +1083,33 @@ La experiencia del jugador al inicio de la llamada. 12 bytes, con alineación de
 | `level` | `i32` | 0 | Nivel actual. |
 | `progress` | `f32` | 4 | Fracción de la barra completada hacia el siguiente nivel. |
 | `total` | `i32` | 8 | El contador `XpTotal` guardado, independiente del nivel y del progreso. |
+
+### WorldInfo
+
+Un mundo cargado y su altura de construcción. 16 bytes, con alineación de 8.
+
+| Campo | Tipo | Desplazamiento | Significado |
+| --- | --- | --- | --- |
+| `world` | `u64` | 0 | El identificador del mundo. |
+| `min_y` | `i32` | 8 | La Y más baja de un bloque. |
+| `height` | `i32` | 12 | Su altura en bloques: la Y más alta de un bloque es `min_y + height - 1`. |
+
+### PluginLimits
+
+Lo que el código de un plugin puede usar en este servidor. 16 bytes, con alineación de 8.
+
+| Campo | Tipo | Desplazamiento | Significado |
+| --- | --- | --- | --- |
+| `memory_bytes` | `u64` | 0 | La memoria máxima que puede tener, en bytes. Si necesita más, se detiene. |
+| `stack_bytes` | `u64` | 8 | Cuánta pila puede usar una llamada, en bytes; 0 para un plugin nativo, cuyas llamadas usan la del servidor. Una llamada que baje más se detiene. |
+
+### DataFolderStat
+
+Lo que encontró `data_folder_stat`. 24 bytes, con alineación de 8.
+
+| Campo | Tipo | Desplazamiento | Significado |
+| --- | --- | --- | --- |
+| `size` | `u64` | 0 | El tamaño del archivo en bytes, 0 si es una carpeta. |
+| `modified` | `i64` | 8 | Cuándo cambió por última vez, en milisegundos desde 1970. |
+| `kind` | `u32` | 16 | Un `DataFolderKind`. |
+| `reserved` | `u32` | 20 | Cero. |

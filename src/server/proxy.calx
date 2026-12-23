@@ -26,6 +26,9 @@
 ///   arrived. Clients send little, so that's cheap. The gate never decrypts what the server sends.
 /// - **When the server dies**, the gate drops what it has of a record that didn't come whole,
 ///   so the client's stream ends where a packet does, and goes on from there itself.
+/// - **A client a plugin translates for** speaks another version's packets, which the gate doesn't
+///   know, so it can't hold that client. `Translated` says which ones those are, and it closes them
+///   when the server dies (CAL-2754).
 module server.proxy
 
 import protocol.codec.{Decoder, Encoder}
@@ -41,8 +44,8 @@ import protocol.status.{ClientboundPongResponse, ClientboundStatusResponse, Serv
 import protocol.wire.{DecodeError, Packet, Reader, Wire, Writer, write_packet}
 import chat.component.{Component}
 import server.config.{CRASH_LOOP_MESSAGE, CRASH_MESSAGE_HELD, CRASH_MESSAGE_REJOIN}
-import server.pack_feed.{Allowance, Body, Fed, Feed, read_file_body}
-import server.i18n.{Locale, crash_held, crash_loop, crash_rejoin, log_proxy_holding, log_proxy_holding_one, log_proxy_resumed}
+import server.pack_feed.{Allowance, Body, Fed, Feed, read_file_body, read_part_body}
+import server.i18n.{Locale, crash_held, crash_loop, crash_rejoin, log_proxy_holding, log_proxy_holding_one, log_proxy_resumed, log_proxy_translated}
 import std.bytes.{find_byte, from_hex, hex, put_u32_be, set_u32_be, u32_be}
 import std.crypto.{random_bytes}
 import std.net.{Conn, Event, Net}
@@ -61,6 +64,8 @@ pub const INFO: u8 = 6
 pub const CLOSE: u8 = 7
 pub const HELLO: u8 = 8
 pub const FILE: u8 = 9
+pub const PART: u8 = 10
+pub const TRANSLATED: u8 = 11
 
 /// The most a record may hold: a `Data` record is split where a frame ends once it's past
 /// `DATA_SPLIT`, and a frame is at most 2 MiB, so this is room to spare.
@@ -604,6 +609,10 @@ pub struct Inbound {
     /// kept.
     pub legacy: bool = false
     pub broken: bool = false
+    /// Whether a plugin translates for the client, so what it sends is another version's packets, of
+    /// which nothing more is looked at or kept either. Nor is the status it's sent, which others would
+    /// be shown while no server's up.
+    pub translated: bool = false
     started: bool = false
     /// What came that the gate answers or watches for: status requests and pings, and keep-alive
     /// answers in configuration.
@@ -625,16 +634,22 @@ impl Inbound {
                 self.legacy = true
             }
         }
-        if self.legacy or self.broken {
+        if self.legacy or self.broken or self.translated {
             return
         }
         self.decoder.push(bytes)
         self.read()
     }
 
+    /// A plugin translates for the client, as the server says.
+    pub fn translate(mut self) {
+        self.translated = true
+        self.decoder = Decoder.new()
+    }
+
     /// The key and IV encryption starts with, which the server sends as it starts it.
     pub fn key(mut self, key: List<u8>, iv: List<u8>) {
-        if self.keyed or self.legacy or self.broken or key.len() != 16 or iv.len() != 16 {
+        if self.keyed or self.legacy or self.broken or self.translated or key.len() != 16 or iv.len() != 16 {
             return
         }
         self.keyed = true
@@ -654,7 +669,7 @@ impl Inbound {
 
     /// Whether the gate can say where the client's stream is: it read every packet so far.
     pub fn sound(self) -> bool {
-        return not self.legacy and not self.broken and (not self.key_sent or self.keyed)
+        return not self.legacy and not self.broken and not self.translated and (not self.key_sent or self.keyed)
     }
 
     // Reads the whole packets that came, up to the client's key while the gate hasn't its own.
@@ -974,6 +989,12 @@ const MOST_QUEUED: usize = 4 * (MAX_FRAME + 3)
 
 fn ms_since(t: Instant) -> u64 {
     return unsafe { Instant.now() }.nanos_since(t) / 1000000
+}
+
+// Whether the client came to play, by its handshake: a plugin that logs its clients in by itself can
+// leave out the packets that `Gated.phase` goes by.
+fn to_play(g: Gated) -> bool {
+    return g.inbound.state != State.Status
 }
 
 impl Proxy {
@@ -1334,7 +1355,7 @@ impl Proxy {
             if g.client != client {
                 return
             }
-            if g.inbound.state == State.Status {
+            if g.inbound.state == State.Status and not g.inbound.translated {
                 keep_status = true
             }
             g.out.wrote(self.data_buf.buf)
@@ -1367,7 +1388,7 @@ impl Proxy {
             return
         }
         if kind == DATA {
-            if g.inbound.state == State.Status {
+            if g.inbound.state == State.Status and not g.inbound.translated {
                 self.keep_status(body.copy())
             }
             g.out.wrote(body)
@@ -1398,9 +1419,15 @@ impl Proxy {
             g.profile = body
         } else if kind == INFO {
             g.information = body
-        } else if kind == FILE {
+        } else if kind == TRANSLATED {
+            g.inbound.translate()
+        } else if kind == FILE or kind == PART {
             g.since = unsafe { Instant.now() }
-            if let (path, size) = read_file_body(body) { g.feed = Feed.open(Body.File(path), size, self.elapsed()) }
+            if kind == FILE {
+                if let (path, size) = read_file_body(body) { g.feed = Feed.open(Body.File(path), size, self.elapsed()) }
+            } else if let (path, from, end) = read_part_body(body) {
+                g.feed = Feed.part(Body.File(path), from, end, self.elapsed())
+            }
             if g.feed != none {
                 g.stage = Stage.Sending
             } else {
@@ -1513,12 +1540,14 @@ impl Proxy {
     }
 
     /// The server's gone, crashed: each client in play is asked back to configuration and held;
-    /// one that never heard from it is kept for the next; the rest are told to join again.
+    /// one that never heard from it is kept for the next; one a plugin translates for is closed; the
+    /// rest are told to join again.
     pub fn server_died(mut self) {
         self.up = false
         self.crashed_at = some(unsafe { Instant.now() })
         var held: usize = 0
         var sent_away: usize = 0
+        var translated: usize = 0
         // Whatever's still to come from a server's connections is the dead server's.
         for slot in 0..self.locals.len() {
             if let (c, _, _) = self.locals[slot] {
@@ -1547,7 +1576,11 @@ impl Proxy {
                 Stage.Bound => {
                     if self.lost_server(mut g) {
                         held += 1
-                    } else if g.stage == Stage.Closing {
+                    } else if g.inbound.translated {
+                        if to_play(g) {
+                            translated += 1
+                        }
+                    } else if g.stage == Stage.Closing and to_play(g) {
                         sent_away += 1
                     }
                 },
@@ -1567,13 +1600,17 @@ impl Proxy {
         if held > 0 or sent_away > 0 {
             self.said.push(Said.Info(log_proxy_holding(self.locale, held, sent_away)))
         }
+        if translated > 0 {
+            self.said.push(Said.Info(log_proxy_translated(self.locale, translated)))
+        }
     }
 
     // A connection whose stream from the server ended without the server saying it closes it, as
     // its process went, or as a hot restart's new process that had it died: one in play, or in a
     // configuration nothing of which was sent, is held for a server to carry on, and true; one
     // that never heard from the server is kept for the next as a new connection; the rest are
-    // told to join again, or closed where the gate can't say where their stream is.
+    // told to join again, or closed where the gate can't say where their stream is or doesn't know
+    // their packets.
     fn lost_server(mut self, g: mut Gated) -> bool {
         g.server = none
         g.records.clear()
@@ -1770,6 +1807,8 @@ impl Proxy {
                     if g.server == none and self.up and ms_since(g.since) >= ORPHAN_MS {
                         if self.lost_server(mut g) {
                             self.said.push(Said.Info(log_proxy_holding_one(self.locale)))
+                        } else if g.inbound.translated and to_play(g) {
+                            self.said.push(Said.Info(log_proxy_translated(self.locale, 1)))
                         }
                     }
                 },
@@ -2012,6 +2051,14 @@ pub fn gate_hello(id: u32, token: List<u8>) -> List<u8> {
     put_u32_be(mut body, id)
     body.extend(token)
     return record(HELLO, body)
+}
+
+/// What a server says of the client `id`, with its token, that it turns away unread: the gate
+/// closes it at once.
+pub fn gate_turns_away(id: u32, token: List<u8>) -> List<u8> {
+    var out = gate_hello(id, token)
+    out.extend(record(CLOSE, [0u8]))
+    return out
 }
 
 /// The gate's offers among the whole lines at the start of `buf`, taken out of it; the other

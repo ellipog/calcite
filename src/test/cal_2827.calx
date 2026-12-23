@@ -1,0 +1,482 @@
+/// Checks a stop keeps the rescue journal where a chunk's save failed and no later one of it
+/// worked, though the stop's own flush works, as the journal has the only copy of that chunk, and
+/// that the next start puts it back (CAL-2827).
+///
+/// - `refused`: the Overworld's stores are a provider's that takes no save of the chunk at 0 0, then
+///   works again before the stop. `blocked`: the region files, with a folder where that chunk's
+///   region file goes till just before the stop. In both the stop writes everything else, a block
+///   placed just before it among it, keeps the journal and names the chunk store. The next start's
+///   recovery puts the chunk back and leaves the other block as it was. The server runs in a child
+///   process, as `cal_1882`'s does.
+/// - `again`: a save refused, then one of the same chunk that works: the stop removes the journal.
+/// - `flush_again`: a provider's flush that fails, then one that works, at the stop: the same, as
+///   the later flush covers what the first was for.
+/// - `chunk_close` and `entity_close`: what the chunk and entity threads say as they close, on the
+///   region files.
+module test.cal_2827
+
+import nbt.tag.{Tag}
+import protocol.ids.{DATA_VERSION}
+import server.chunk_jobs.{Ask, Done, IoState, open_io_state, step_io}
+import server.entity_io.{EntityDone, EntityJobs}
+import server.log.{Entry, Log}
+import std.c.{CLibrary}
+import std.env.{os, variable}
+import std.fs.{is_dir, is_file, make_dir_all, read, real_path, remove_dir, remove_dir_all, remove_file}
+import std.net.{Event, Net}
+import std.process.{Command, current_exe, exit}
+import storage.region.{Compression, External, Stored}
+import storage.regions.{RegionStorage, encode_tag, read_root, unpack_root}
+import storage.rescue.{Recovery, journal_files, recover, recover_through}
+import storage.store.{DimensionStores, RecordKind, RecordStore, StoreId, StoreOwners}
+import server.i18n.{Locale}
+import test.cal_1882.{Stores, chunk_key, file_in, journal_holds, journal_record, kept_line, origin, region_file, served, shown, tell}
+import test.disconnect_journal_save.{stop_server}
+import test.support.hostile.{Rig, Vanilla, WORLDS, load_vanilla_data}
+import world.pos.{ChunkPos}
+import worldgen.references.{chunk_key as key_of}
+
+// What the child process is told to serve, in its environment.
+const SERVE: str = "CAL_2827_SERVE"
+
+// How the child ends once its server has stopped.
+const STOPPED: u8 = 79
+
+fn check(holds: bool, what: String) {
+    if not holds {
+        panic("cal_2827: {what}")
+    }
+}
+
+fn folder_of(what: String) -> String {
+    return "{WORLDS}/cal_2827_{what}"
+}
+
+fn beside() -> ChunkPos {
+    return ChunkPos { x: 1, z: 0 }
+}
+
+// The chunk at `pos` in the Overworld's store in `case`, a provider's or the region files, as SNBT,
+// or nothing where it has none.
+fn saved(case: String, provider: bool, pos: ChunkPos) -> String {
+    if provider {
+        let file = file_in("{case}/store", RecordKind.Chunk, pos)
+        if not is_file(file.copy()) {
+            return String()
+        }
+        return read_root(read(file)!)!.to_snbt()
+    }
+    var ignored = List<Entry>()
+    var storage = RegionStorage.new("{case}/world/dimensions/minecraft/overworld/region", false)
+    let tag = storage.read(pos, mut ignored)! else return String()
+    storage.close()!
+    return tag.to_snbt()
+}
+
+// The journal's newest record of the chunk at 0 0, as SNBT.
+fn journaled(case: String) -> String {
+    let bytes = journal_record("{case}/rescue", chunk_key()) else return String()
+    var ignored = List<Entry>()
+    let len = i64.wrap(bytes.len())
+    let tag = unpack_root(origin(), Stored { sectors: bytes, length: len, external: External.None }, mut ignored)! else return String()
+    return tag.to_snbt()
+}
+
+// A server whose chunk at 0 0 has a diamond block no save of it took, though everything's been
+// flushed since: only the journal has it.
+fn failed_save(v: Vanilla, net: Net, owners: mut StoreOwners, case: String, provider: bool) -> Rig {
+    make_dir_all(String(WORLDS))!
+    if provider {
+        tell(case.copy(), "refuses")
+    }
+    var rig = served(v, net, mut owners, case.copy(), provider, not provider)
+    rig.console(String("setblock 1 -55 0 minecraft:diamond_block"))
+    rig.console(String("save-all flush"))
+    check(journaled(case.copy()).contains("diamond_block"), "{case}: the journal doesn't have the block")
+    if provider {
+        check(read_root(read("{case}/store/refused.nbt")!)!.to_snbt().contains("diamond_block"), "{case}: the provider wasn't handed the block")
+        tell(case, "works")
+    } else {
+        check(is_dir(region_file(case.copy())), "{case}: the region file isn't a folder")
+        remove_dir(region_file(case))!
+    }
+    return rig
+}
+
+// The server of `refused` or `blocked`, in the child, till it's stopped.
+fn serve(what: String) {
+    let v = load_vanilla_data()
+    let net = Net.new()!
+    var owners = StoreOwners.new()
+    var rig = failed_save(v, net, mut owners, folder_of(what.copy()), what == "refused")
+    // Another chunk's, just before the stop, which that saves.
+    rig.console(String("setblock 20 -55 0 minecraft:emerald_block"))
+    var out = Log.console()
+    rig.server.halt()
+    var waits = 0
+    while (rig.server.saves_away() > 0 or rig.server.closing() > 0) and waits < 2000 {
+        rig.wait_step()
+        _ = rig.server.log_to(mut out)
+        rig.server.settle_journal_to(mut out)
+        waits += 1
+    }
+    check(rig.server.saves_away() == 0, "{what}: the stop's saves didn't finish in time")
+    rig.server.stop_listening_on(rig.port)
+    out.close()
+    _ = owners
+    exit(STOPPED)
+}
+
+fn kept(what: String) {
+    let provider = what == "refused"
+    let case = folder_of(what.copy())
+    let rescue = "{case}/rescue"
+    let out = Command.new(current_exe()).arg("cal_2827").env(SERVE, what.copy()).output()!
+    let logged = "{out.text()}{out.error_text()}"
+    check(out.status.code == some(i32(STOPPED)), "{what}: the server's process didn't end after its stop: {out.status}: {logged}")
+    check(not saved(case.copy(), provider, origin()).contains("diamond_block"), "{what}: the stop saved the chunk again, so its journal isn't the only copy")
+    check(saved(case.copy(), provider, beside()).contains("emerald_block"), "{what}: the stop didn't save the block placed just before it")
+    check(journal_holds(rescue.copy(), chunk_key()), "{what}: the stop removed the journal, which had the only copy of the chunk: {logged}")
+    check(logged.split("\n").any(|line| line.contains("The rescue journal is kept") and line.contains("the region store of minecraft:overworld")), "{what}: the stop didn't say why it kept the journal: {logged}")
+    var lines = List<Entry>()
+    var stores = Stores { case: case.copy(), owners: StoreOwners.new(), opened: List<DimensionStores>() }
+    let r = if provider {
+        recover_through(rescue.copy(), "{case}/world", String("world"), String("world"), String("2026-12-22_18-00-00"), none, Locale.En, mut stores, mut lines)
+    } else {
+        recover(rescue.copy(), "{case}/world", String("world"), String("2026-12-22_18-00-00"), none, mut lines)
+    }
+    stores.opened = List<DimensionStores>()
+    match r {
+        Recovery.Done(_) => {},
+        _ => panic("cal_2827: {what}: the next start didn't recover the journal: {shown(lines)}"),
+    }
+    check(saved(case.copy(), provider, origin()).contains("diamond_block"), "{what}: the next start didn't put the chunk back")
+    check(saved(case.copy(), provider, beside()).contains("emerald_block"), "{what}: the next start put another chunk back to before the stop")
+    check(journal_files(rescue, String("journal")).is_empty(), "{what}: the next start left the journal")
+    clear(case, provider)
+    println("ok {what}")
+}
+
+// What a case wrote, removed.
+fn clear(case: String, provider: bool) {
+    if provider {
+        remove_file("{case}-mode")!
+    }
+    remove_dir_all(case)!
+}
+
+// Stops `rig`, whose store has everything by its stop, and checks that lets the journal go.
+fn let_go(rig: own Rig, case: String, want: str) {
+    var server = rig
+    stop_server(mut server)
+    let logs = server.server.take_logs()
+    server.server.stop_listening_on(server.port)
+    check(kept_line(logs.copy()) == none, "{case}: the stop kept the journal, though the store has it all: {shown(logs)}")
+    check(journal_files("{case}/rescue", String("journal")).is_empty(), "{case}: the stop left the journal")
+    check(saved(case.copy(), true, origin()).contains(want), "{case}: the store doesn't have the block")
+}
+
+fn again(v: Vanilla) {
+    let net = Net.new()!
+    var owners = StoreOwners.new()
+    let case = folder_of(String("again"))
+    var rig = failed_save(v, net, mut owners, case.copy(), true)
+    rig.console(String("setblock 2 -55 0 minecraft:lapis_block"))
+    let_go(rig, case.copy(), "lapis_block")
+    clear(case, true)
+    println("ok again")
+}
+
+fn flush_again(v: Vanilla) {
+    let net = Net.new()!
+    var owners = StoreOwners.new()
+    let case = folder_of(String("flush_again"))
+    var rig = served(v, net, mut owners, case.copy(), true)
+    tell(case.copy(), "fails")
+    rig.console(String("save-all flush"))
+    let logs = rig.server.take_logs()
+    check(logs.any(|e| e.message.contains("Failed to synchronize chunks")), "flush_again: no flush failed: {shown(logs)}")
+    tell(case.copy(), "works")
+    let_go(rig, case.copy(), "gold_block")
+    clear(case, true)
+    println("ok flush_again")
+}
+
+fn compound(entries: List<(str, Tag)>) -> Tag {
+    var m = JavaHashMap<String, Tag>()
+    for (k, v) in entries {
+        m.insert(String(k), v.copy())
+    }
+    return Tag.Compound(m)
+}
+
+// A record of the chunk at 0 0, its `DataVersion` this version's.
+fn record() -> Tag {
+    let at: List<i32> = [0, 0]
+    return compound([("DataVersion", Tag.Int(DATA_VERSION)), ("Position", Tag.IntArray(at)), ("Entities", Tag.List([compound([("CustomName", Tag.Str("a"))])]))])
+}
+
+// How the region file of the chunk at 0 0 goes, till `mended`: as it should, with a folder in its
+// place, so no write works, or as Linux's `/proc/self/comm`, which takes writes and can't be synced,
+// as a disk that fails a sync.
+enum Region {
+    Works
+    Blocked
+    Unsynced
+}
+
+// The folder `name` in this test's, with its region file at 0 0 as `region` says.
+fn region_folder(name: String, region: Region) -> String {
+    let dir = folder_of(name)
+    if is_dir(dir.copy()) {
+        remove_dir_all(dir.copy())!
+    }
+    make_dir_all(dir.copy())!
+    match region {
+        Region.Works => {},
+        Region.Blocked => make_dir_all("{dir}/r.0.0.mca")!,
+        Region.Unsynced => {
+            let link = Command.new("ln").arg("-s").arg("/proc/self/comm").arg("{dir}/r.0.0.mca").output()!
+            check(link.status.success(), "{name}: the link wasn't made: {link.error_text()}")
+        },
+    }
+    return dir
+}
+
+// The folder in the region file's place gone, where there's one.
+fn mended(dir: String) {
+    if is_dir("{dir}/r.0.0.mca") {
+        remove_dir("{dir}/r.0.0.mca")!
+    }
+}
+
+// Puts a plain file in place of the `/proc/self/comm` this process has open, so its syncs work from
+// now on, as a disk's may after one that failed.
+fn syncs_again(dir: String) {
+    var path = "{dir}/plain".to_bytes()
+    path.push(0)
+    var put = 0
+    unsafe {
+        let libc = CLibrary.open("libc.so.6")!
+        let creat = libc.symbol("creat").to_fn<extern "C" fn(*const u8, u32) -> i32>()
+        let dup2 = libc.symbol("dup2").to_fn<extern "C" fn(i32, i32) -> i32>()
+        let close = libc.symbol("close").to_fn<extern "C" fn(i32) -> i32>()
+        let plain = creat(path.as_ptr(), 0o644)
+        check(plain >= 0, "{dir}: the plain file wasn't made")
+        for fd in 3..1024 {
+            if let ok(target) = real_path("/proc/self/fd/{fd}") {
+                if target.ends_with("/comm") {
+                    check(dup2(plain, fd) == fd, "{dir}: the plain file didn't take the other's place")
+                    put += 1
+                }
+            }
+        }
+        check(close(plain) == 0, "{dir}: the plain file wasn't closed")
+        libc.close()
+    }
+    check(put == 1, "{dir}: {put} open files gave way to the plain one, not 1")
+}
+
+// The chunk thread on the region files in `dir`, run here a step at a time.
+struct Chunks {
+    dir: String
+    net: Net
+    state: IoState
+    asks: Receiver<Ask>
+    to: Sender<Ask>
+    done: Receiver<Done>
+}
+
+impl Chunks {
+    fn new(dir: String) -> Chunks {
+        let net = Net.new()!
+        let store = RecordStore.anvil(StoreId.of_folder(dir.copy()), RecordKind.Chunk, dir.copy(), false)
+        let (state, asks, to, _, _, done, _) = open_io_state(store, net.waker()!)
+        return Chunks { dir: dir.copy(), net: net, state: state, asks: asks, to: to, done: done }
+    }
+
+    fn step(mut self) {
+        while step_io(mut self.state, mut self.asks, false) {}
+    }
+
+    // The chunk at 0 0 written now: whether every save up to it worked, or a later one did.
+    fn write(mut self) -> bool {
+        self.to.send(Ask.Write(origin(), encode_tag(record(), Compression.Deflate)))
+        var reply = Receiver<bool>()
+        self.to.send(Ask.Flush(reply.sender()))
+        self.step()
+        return reply.next() ?? panic("cal_2827: {self.dir}: the chunk thread didn't write")
+    }
+
+    fn sync(mut self) -> bool {
+        var reply = Receiver<bool>()
+        self.to.send(Ask.Sync(reply.sender()))
+        self.step()
+        return reply.next() ?? panic("cal_2827: {self.dir}: the chunk thread didn't sync")
+    }
+
+    // The same for a hot restart's seal, which a region file lets go of however it goes.
+    fn seal(mut self) -> bool {
+        var reply = Receiver<bool>()
+        self.to.send(Ask.Seal(reply.sender()))
+        self.step()
+        return reply.next() ?? panic("cal_2827: {self.dir}: the chunk thread didn't seal")
+    }
+
+    // What it logged since this was last asked, before it closes.
+    fn told(mut self) -> String {
+        var all = List<Entry>()
+        while let d = self.done.next() {
+            if let Done.Wrote(lines) = d { all.extend(lines.copy()) }
+        }
+        return shown(all)
+    }
+
+    // What it says as it closes: whether its store has all it was handed.
+    fn close(mut self) -> bool {
+        return self.close_told().0
+    }
+
+    // The same, with what it logs.
+    fn close_told(mut self) -> (bool, String) {
+        self.to.send(Ask.Close)
+        self.step()
+        while let d = self.done.next() {
+            if let Done.Closed(lines, flushed) = d {
+                return (flushed, shown(lines))
+            }
+        }
+        panic("cal_2827: {self.dir}: the chunk thread didn't close")
+    }
+}
+
+fn chunk_close() {
+    var works = Chunks.new(region_folder(String("chunks_works"), Region.Works))
+    check(works.write(), String("chunks: a save failed"))
+    check(works.close(), String("chunks: a close with every save written kept the journal"))
+
+    var fails = Chunks.new(region_folder(String("chunks_fails"), Region.Blocked))
+    check(not fails.write(), String("chunks: a save with a folder in its file's place worked"))
+    mended(fails.dir.copy())
+    check(not fails.close(), String("chunks: a close after a save that failed let the journal go"))
+
+    var retried = Chunks.new(region_folder(String("chunks_again"), Region.Blocked))
+    check(not retried.write(), String("chunks: a save with a folder in its file's place worked"))
+    mended(retried.dir.copy())
+    check(retried.write(), String("chunks: the save made again failed"))
+    check(retried.close(), String("chunks: a close after a save that failed, then worked, kept the journal"))
+
+    // The journal failing holds back a write till the close, which makes it: the store has it.
+    var gated = Chunks.new(region_folder(String("chunks_gated"), Region.Works))
+    gated.to.send(Ask.Gate)
+    gated.step()
+    gated.state.writes.need_at_least(key_of(origin().x, origin().z), 5)
+    gated.to.send(Ask.Write(origin(), encode_tag(record(), Compression.Deflate)))
+    gated.to.send(Ask.Failed(5))
+    gated.step()
+    check(gated.state.writes.len() == 1, String("chunks: a write the journal holds back was made before the close"))
+    check(gated.close(), String("chunks: a close that wrote what a failed journal held back kept the journal"))
+    var ignored = List<Entry>()
+    var storage = RegionStorage.new(gated.dir.copy(), false)
+    check(storage.read(origin(), mut ignored)! != none, String("chunks: the close didn't write what a failed journal held back"))
+    storage.close()!
+
+    if os() == "linux" {
+        var unsynced = Chunks.new(region_folder(String("chunks_unsynced"), Region.Unsynced))
+        check(unsynced.write(), String("chunks: the save to be synced failed"))
+        check(not unsynced.sync(), String("chunks: the sync worked, so this shows nothing"))
+        let said = unsynced.told()
+        check(said.split("Failed to synchronize chunks").len() == 2, "chunks: a sync that failed isn't logged once, at once: {said}")
+        // The close's own sync works, and says nothing of what the one before it lost.
+        syncs_again(unsynced.dir.copy())
+        let (good, told) = unsynced.close_told()
+        check(not told.contains("Failed to close"), "chunks: the close failed, so this shows nothing: {told}")
+        check(not good, String("chunks: a close after a sync that failed let the journal go"))
+        remove_dir_all(unsynced.dir.copy())!
+
+        // A hot restart's own sync failing.
+        var sealed = Chunks.new(region_folder(String("chunks_sealed"), Region.Unsynced))
+        check(sealed.write(), String("chunks: the save the seal can't sync failed"))
+        check(sealed.seal(), String("chunks: a region file wasn't let go of"))
+        let sealing = sealed.told()
+        check(sealing.contains("Failed to close the region files"), "chunks: a seal that couldn't sync isn't logged: {sealing}")
+        remove_dir_all(sealed.dir.copy())!
+
+        // The close's own sync failing.
+        var last = Chunks.new(region_folder(String("chunks_last"), Region.Unsynced))
+        check(last.write(), String("chunks: the save the close can't sync failed"))
+        let (last_good, last_told) = last.close_told()
+        check(last_told.contains("Failed to close the region files"), "chunks: the close worked, so this shows nothing: {last_told}")
+        check(not last_good, String("chunks: a close that couldn't sync let the journal go"))
+        remove_dir_all(last.dir.copy())!
+    }
+    for c in [works.dir.copy(), fails.dir.copy(), retried.dir.copy(), gated.dir.copy()] {
+        remove_dir_all(c)!
+    }
+    println("ok chunk_close")
+}
+
+// What the entity thread of `jobs` says as it closes, with what it logs.
+fn entities_closed(net: Net, jobs: mut EntityJobs, what: str) -> (bool, String) {
+    jobs.close()
+    var events = List<Event>()
+    for _ in 0..500 {
+        for d in jobs.take_done() {
+            if let EntityDone.Closed(lines, flushed) = d {
+                return (flushed, shown(lines))
+            }
+        }
+        net.poll(20, mut events)
+    }
+    panic("cal_2827: {what}: the entity thread didn't close")
+}
+
+fn entity_close() {
+    var ways: List<(str, Region, bool, bool)> = [("entities_works", Region.Works, false, true), ("entities_fails", Region.Blocked, false, false), ("entities_again", Region.Blocked, true, true)]
+    if os() == "linux" {
+        ways.push(("entities_unsynced", Region.Unsynced, false, false))
+        ways.push(("entities_last", Region.Unsynced, false, false))
+    }
+    for (what, region, twice, want) in ways {
+        let dir = region_folder(String(what), region)
+        let net = Net.new()!
+        let store = RecordStore.anvil(StoreId.of_folder(dir.copy()), RecordKind.Entities, dir.copy(), false)
+        var jobs = EntityJobs.entities_with_store(store, Compression.Deflate, net.waker()!, false)
+        jobs.write_at(origin(), some(record()), 10)
+        var probe = jobs.flush_probe() ?? panic("cal_2827: {what}: the entity thread didn't start")
+        let written = probe.wait()
+        check(written == some(not is_dir("{dir}/r.0.0.mca")), "{what}: the first save didn't go as the case has it")
+        // `entities_last` has only the close's own sync fail.
+        if what != "entities_last" {
+            check(jobs.sync_checked() == (what == "entities_works"), "{what}: the first sync didn't go as the case has it")
+        }
+        mended(dir.copy())
+        // The close's own sync works, and says nothing of what the one before it lost.
+        if what == "entities_unsynced" {
+            syncs_again(dir.copy())
+        }
+        if twice {
+            jobs.write_at(origin(), some(record()), 11)
+        }
+        let (flushed, told) = entities_closed(net, mut jobs, what)
+        check(told.contains("Failed to close the entity region files") == (what == "entities_last"), "{what}: the close didn't go as the case has it: {told}")
+        check(flushed == want, "{what}: the entity thread closed saying {flushed}")
+        remove_dir_all(dir)!
+    }
+    println("ok entity_close")
+}
+
+pub fn main() {
+    if let what = variable(SERVE) {
+        serve(what)
+        return
+    }
+    chunk_close()
+    entity_close()
+    kept(String("refused"))
+    kept(String("blocked"))
+    let v = load_vanilla_data()
+    again(v)
+    flush_again(v)
+    println("ok")
+}

@@ -8,7 +8,8 @@ module test.plugin_directory_index
 import directory.key_lists.{DroppedKeys, Previous, SignedKeys, sign_keys}
 import plugin.bundle.{BUNDLE_MAX}
 import plugin.directory_canonical.{DEPTH_MAX, canonical, parse_strict}
-import plugin.directory_index.{Directory, INDEX_BYTES_MAX, Index, IndexProblem, KEYS_BYTES_MAX, KEYS_MAX, PublishedKeys, RELEASES_MAX, Release, Seen, Withdrawn, download_limit, index_document, key_list, official_directory, official_from_pins, published_keys, verify_text}
+import plugin.directory_index.{Directory, INDEX_BYTES_MAX, Index, IndexProblem, KEYS_BYTES_MAX, KEYS_MAX, NewerRelease, PublishedKeys, RELEASES_MAX, Release, Seen, Withdrawn, download_limit, index_document, key_list, official_directory, official_from_pins, published_keys, verify_text}
+import plugin.directory_members.{Creator}
 import plugin.directory_review.{Decision, ReleaseVersion, Review}
 import plugin.directory_sign.{Context, DocType, INDEX_LIFETIME_MAX, KEYS_LIFETIME_MAX, KeySet, TrustedKey, check_signature, sign, signed_bytes}
 import plugin.directory_store.{ReleasePin}
@@ -421,6 +422,22 @@ fn refuses_text(c: Chain, keys: String, idx: String, seen: Seen, want: String, w
 
 fn refuses(c: Chain, keys: Json, idx: Json, seen: Seen, want: String, what: String) {
     _ = refusal_text(c, "{keys}", "{idx}", seen, want, what)
+}
+
+// The release `idx` names as one that needs a newer version of Calcite (D2603): its first, for
+// `want`, while the other two count.
+fn left_out(c: Chain, keys: Json, idx: Json, want: String, what: String) -> NewerRelease {
+    let index = trusted_index(c, keys, idx, Seen {})
+    var orders: List<i64> = []
+    for r in index.releases() { orders.push(r.order) }
+    check(orders == [3i64, 4i64], "{what}: the index has releases {orders}")
+    check(index.newer.len() == 1 and index.newer[0].order == 1, "{what}: {index.newer.len()} left out")
+    says(index.newer[0].why.copy(), want, what)
+    return index.newer[0].copy()
+}
+
+fn leaves_out(c: Chain, keys: Json, idx: Json, want: String, what: String) {
+    _ = left_out(c, keys, idx, want, what)
 }
 
 fn digest_of(doc: Json) -> String {
@@ -885,6 +902,10 @@ fn entries(c: Chain, keys: Json) {
     for decision in ["pending", "rejected"] {
         refuses(c, keys.copy(), with_entry(c, restamped(c, set_in(first.entry, "approval", "decision", Json.Str(String(decision))))), Seen {}, "release 1 isn't manually approved", "a {decision} release")
     }
+    for decision in [Json.Str(String("approved_later")), Json.Str(String()), Json.Bool(true)] {
+        leaves_out(c, keys.copy(), with_entry(c, restamped(c, set_in(first.entry, "approval", "decision", decision.copy()))), "release 1 isn't manually approved", "a decision nobody knows: {decision}")
+    }
+    leaves_out(c, keys.copy(), with_entry(c, restamped(c, set_top(first.entry, "approval", Json.Null))), "release 1 isn't manually approved", "no approval")
     for (name, value, want) in [
         ("schema_version", Json.Int(2), "release 1 isn't schema version 1"),
         ("free", Json.Bool(false), "release 1 isn't free"),
@@ -892,25 +913,50 @@ fn entries(c: Chain, keys: Json) {
         ("name", Json.Str(String("n").repeat(257)), "release 1 has no name entry-v1 allows"),
         ("name", Json.Int(1), "release 1 has no name entry-v1 allows"),
     ] {
-        refuses(c, keys.copy(), with_entry(c, restamped(c, set_top(first.entry, name, value))), Seen {}, String(want), "entry {name}")
+        leaves_out(c, keys.copy(), with_entry(c, restamped(c, set_top(first.entry, name, value))), String(want), "entry {name}")
     }
     // A name shows as it is in a terminal: no control, invisible or direction-changing character.
     for (bytes, what) in [([0x1Bu8].to_list(), "ESC"), ([0xE2u8, 0x80u8, 0xAEu8].to_list(), "a direction change"), ([0xE2u8, 0x80u8, 0x8Bu8].to_list(), "a zero-width space"), ([0xF3u8, 0xA0u8, 0x81u8, 0x81u8].to_list(), "a tag character")] {
         let c_text = String.from_utf8(bytes.copy()) ?? panic("{what} isn't UTF-8")
         let hidden_name = with_entry(c, restamped(c, set_top(first.entry, "name", Json.Str("Sample{c_text}"))))
-        refuses(c, keys.copy(), hidden_name, Seen {}, String("release 1 has no name entry-v1 allows"), "a name with {what}")
+        leaves_out(c, keys.copy(), hidden_name, String("release 1 has no name entry-v1 allows"), "a name with {what}")
     }
     let blank_name = with_entry(c, restamped(c, set_top(first.entry, "name", Json.Str(String.from_utf8([0xE3u8, 0x80u8, 0x80u8].to_list()) ?? panic("U+3000")))))
     let colored_name = with_entry(c, restamped(c, set_top(first.entry, "name", Json.Str(String("§aSample")))))
-    refuses(c, keys.copy(), colored_name, Seen {}, String("release 1 has no name entry-v1 allows"), "a name with a legacy chat color code")
+    leaves_out(c, keys.copy(), colored_name, String("release 1 has no name entry-v1 allows"), "a name with a legacy chat color code")
     let ci_entry = set_top(first.entry, "submission", Json.Str(String("byo_ci")))
     let bad_badge = with_entry(c, restamped(c, set_top(ci_entry, "provenance_badge", Json.Str(String("§aVerified CI Build")))))
-    refuses(c, keys.copy(), bad_badge, Seen {}, String("release 1 has no provenance_badge entry-v1 allows"), "a badge with a legacy chat color code")
+    leaves_out(c, keys.copy(), bad_badge, String("release 1 has no provenance_badge entry-v1 allows"), "a badge with a legacy chat color code")
     let good_badge = with_entry(c, restamped(c, set_top(ci_entry, "provenance_badge", Json.Str(String("Verified CI Build")))))
     check(trusted_index(c, keys.copy(), good_badge, Seen {}).release_count() == 3, "the CI badge verifies for a CI submission")
-    refuses(c, keys.copy(), blank_name, Seen {}, String("release 1 has no name entry-v1 allows"), "a name of an ideographic space")
+    leaves_out(c, keys.copy(), blank_name, String("release 1 has no name entry-v1 allows"), "a name of an ideographic space")
     let long_name = with_entry(c, restamped(c, set_top(first.entry, "name", Json.Str(String("é").repeat(256)))))
     check(trusted_index(c, keys.copy(), long_name, Seen {}).release_count() == 3, "a name of 256 two-byte characters")
+    // The creator, which an entry may name (CAL-2694). `first` has none, and is taken above.
+    let who = #""provider":"github","account_id":"4242""#
+    for more in ["", #","login":"ada-l""#, #","login":"Ada1","name":"Ada (someone)""#, #","login":"ada-l","name":"Ada","site":"https://example.org""#] {
+        let text = "\{{who}{more}\}"
+        let named = with_entry(c, restamped(c, set_top(first.entry, "creator", parse(text.copy()))))
+        check(trusted_index(c, keys.copy(), named, Seen {}).release_count() == 3, "a creator: {text}")
+        check(Creator.of(set_top(first.entry, "creator", parse(text.copy()))) != none, "a creator read: {text}")
+    }
+    // One that can't be read, such as with a sign-in provider a later version has, is passed over.
+    var bad = [
+        String(#""ada-l""#), String("null"), String(#"{}"#), String(#"{"login":"ada-l"}"#), String(#"{"provider":"github"}"#), String(#"{"account_id":"4242"}"#),
+        String(#"{"provider":"gitlab","account_id":"4242"}"#), String(#"{"provider":"github","account_id":4242}"#),
+        String(#"{"provider":"github","account_id":"042"}"#), String(#"{"provider":"github","account_id":"ada-l"}"#),
+    ].to_list()
+    for more in [
+        #","name":"Ada""#, #","login":"ada--l""#, #","login":"-ada""#, #","login":"""#, #","login":"ada l""#, #","login":null"#,
+        #","login":"ada-l","name":" ""#, #","login":"ada-l","name":"§aAda""#, #","login":"ada-l","name":1"#,
+    ] {
+        bad.push("\{{who}{more}\}")
+    }
+    for text in bad {
+        let named = with_entry(c, restamped(c, set_top(first.entry, "creator", parse(text.copy()))))
+        check(trusted_index(c, keys.copy(), named, Seen {}).release_count() == 3, "an index with this creator: {text}")
+        check(Creator.of(set_top(first.entry, "creator", parse(text.copy()))) == none, "this creator isn't read: {text}")
+    }
     // Members a later v1 adds to an entry are passed over.
     let spare = with_entry(c, restamped(c, set_top(set_top(first.entry, "spare", Json.Null), "media", Json.Array(List<Json>()))))
     check(trusted_index(c, keys.copy(), spare, Seen {}).release_count() == 3, "unknown entry members")
@@ -924,13 +970,13 @@ fn entries(c: Chain, keys: Json) {
         ("size", Json.Int(0), "release 1 has no size"),
         ("size", Json.Str(String("1")), "release 1 has no size"),
     ] {
-        refuses(c, keys.copy(), with_entry(c, restamped(c, set_in(first.entry, "approval", name, value))), Seen {}, String(want), "approval {name}")
+        leaves_out(c, keys.copy(), with_entry(c, restamped(c, set_in(first.entry, "approval", name, value))), String(want), "approval {name}")
     }
     let spare_approval = with_entry(c, restamped(c, set_in(first.entry, "approval", "spare", Json.Null)))
     check(trusted_index(c, keys.copy(), spare_approval, Seen {}).release_count() == 3, "an unknown approval member")
-    refuses(c, keys.copy(), with_entry(c, restamped(c, drop_in(first.entry, "approval", "size"))), Seen {}, "release 1 has no size", "no size")
+    leaves_out(c, keys.copy(), with_entry(c, restamped(c, drop_in(first.entry, "approval", "size"))), "release 1 has no size", "no size")
     for version in bad_versions() {
-        refuses(c, keys.copy(), with_entry(c, restamped(c, set_in(first.entry, "approval", "version", Json.Str(version.copy())))), Seen {}, "release 1 has no version entry-v1 allows", "version `{version}`")
+        leaves_out(c, keys.copy(), with_entry(c, restamped(c, set_in(first.entry, "approval", "version", Json.Str(version.copy())))), "release 1 has no version entry-v1 allows", "version `{version}`")
         let odd = Withdrawn { order: 2, id: String("sample"), version: version.copy(), sha256: String("e").repeat(64) }
         refuses(c, keys.copy(), index_doc(c, 10, NOW + DAY, c.releases.copy(), [odd]), Seen {}, "withdrawn release 2 has no version entry-v1 allows", "withdrawn version `{version}`")
     }
@@ -1282,6 +1328,8 @@ fn entry_rules() {
         ("targets", #"{"plugin.wasm": "WASM Sandboxed", "linux-x64": "Safe Native Calx", "windows-arm64": "Trusted Native", "plan9-x64": "Anything"}"#, "native targets, and one entry-v1 doesn't name"),
         ("capabilities", #"["commands", "persistence"]"#, "capabilities"),
         ("owner_granted_capabilities", #"["session_op", "management_rpc"]"#, "owner-granted capabilities"),
+        ("owner_granted_capabilities", #"["moderation", "commands"]"#, "newer capabilities, and one of the first"),
+        ("capabilities", #"["commands", "moderation"]"#, "a newer capability where the first indexes had it"),
         ("port", PORT, "a port"),
     ] {
         check(trusted_index(c, keys.copy(), with_member(c, name, String(text)), Seen {}).release_count() == 3, what)
@@ -1298,15 +1346,20 @@ fn entry_rules() {
         ("targets", #"[]"#, "release 1 has no targets"),
         ("targets", #"{"plugin.wasm": "Trusted Native"}"#, bad_target),
         ("targets", #"{"linux-x64": "WASM Sandboxed"}"#, bad_target),
-        ("capabilities", #"["no_such_capability"]"#, bad_capability),
+        ("capabilities", #"["commands", "no_such_capability"]"#, "release 1 asks for capabilities this version of Calcite doesn't have: no_such_capability"),
+        ("owner_granted_capabilities", #"["moderation", "one_added_later", "another"]"#, "release 1 asks for capabilities this version of Calcite doesn't have: one_added_later, another"),
+        ("owner_granted_capabilities", #"["moderation", "moderation"]"#, bad_capability),
+        ("owner_granted_capabilities", #"[1]"#, bad_capability),
+        ("owner_granted_capabilities", #"{}"#, "release 1 has no capabilities list"),
+        ("capabilities", "null", "release 1 has no capabilities list"),
         ("capabilities", #"["session_op"]"#, bad_capability),
         ("capabilities", #"["management_rpc"]"#, bad_capability),
         ("capabilities", #"["commands", "commands"]"#, bad_capability),
         ("compatibility", #"[]"#, "release 1 has no compatibility row"),
     ] {
-        refuses(c, keys.copy(), with_member(c, name, String(text)), Seen {}, String(want), "{name} {text}")
+        leaves_out(c, keys.copy(), with_member(c, name, String(text)), String(want), "{name} {text}")
     }
-    refuses(c, keys.copy(), with_member(c, "compatibility", "[{ROW}, {ROW}]"), Seen {}, String("release 1 repeats a compatibility row"), "a repeated row")
+    leaves_out(c, keys.copy(), with_member(c, "compatibility", "[{ROW}, {ROW}]"), String("release 1 repeats a compatibility row"), "a repeated row")
     for (from, to, want) in [
         (#""mc_version": "26.4""#, #""mc_version": 26"#, "has no mc_version entry-v1 allows"),
         (#""protocol": 778"#, #""protocol": -1"#, "has a protocol outside 0 to 2147483647"),
@@ -1315,7 +1368,7 @@ fn entry_rules() {
         (#""players": "no_client_install""#, #""players": {"mod": "Lanterns", "mod_version": "1.0", "loader_version": "0.16", "dependencies": {}}"#, "has no players loader entry-v1 allows"),
     ] {
         let row = String(ROW).replace(from, to)
-        refuses(c, keys.copy(), with_member(c, "compatibility", "[{row}]"), Seen {}, "release 1's compatibility row {want}", "a row with {to}")
+        leaves_out(c, keys.copy(), with_member(c, "compatibility", "[{row}]"), "release 1's compatibility row {want}", "a row with {to}")
     }
     for (from, to, want) in [
         (#""https://example.invalid/lanterns""#, #""https://example.invalid/lanterns.jar""#, "has no project_page entry-v1 allows"),
@@ -1327,8 +1380,79 @@ fn entry_rules() {
         (#""license_or_permission": "MIT", "#, "", "has no license_or_permission entry-v1 allows"),
     ] {
         let port = String(PORT).replace(from, to)
-        refuses(c, keys.copy(), with_member(c, "port", port), Seen {}, "release 1's port {want}", "a port with {to}")
+        leaves_out(c, keys.copy(), with_member(c, "port", port), "release 1's port {want}", "a port with {to}")
     }
+}
+
+// An index with releases this version doesn't know all of (D2603): each is left out and named, and
+// everything else about the index holds as it does without them.
+fn newer_entries() {
+    let c = chain(DIR)
+    let keys = keys_doc(c, 3, NOW - DAY, NOW + DAY)
+    let gone = withdrawn_one()
+    let three = c.releases[1].copy()
+    // 1.2.0 asks for two capabilities nobody knows yet, one of them in both lists.
+    var releases = c.releases.copy()
+    let asks = set_top(three.entry, "capabilities", parse(#"["commands", "time_travel"]"#))
+    releases[1].entry = restamped(c, set_top(asks, "owner_granted_capabilities", parse(#"["moderation", "time_travel", "teleport_moon"]"#)))
+    let doc = index_doc(c, 10, NOW + DAY, releases.copy(), [gone.copy()])
+    let idx = trusted_index(c, keys.copy(), doc.copy(), Seen {})
+    check(idx.release_count() == 2 and idx.sequence == 10 and idx.seen.index == 10, "an index with a release nobody knows yet")
+    check(idx.newer.len() == 1, "{idx.newer.len()} left out")
+    let n = idx.newer[0].copy()
+    check(n.order == 3 and n.id == "sample" and n.version == "1.2.0" and n.sha256 == three.sha256, "what's left out: {n.order} {n.id} {n.version}")
+    check(n.asks == [String("time_travel"), String("teleport_moon")], "what it asks for: {n.asks}")
+
+    // It's never installed or offered, by any pin, and its bundle never checked.
+    let id = String("sample")
+    check(idx.install_candidate(id.copy(), ReleasePin.Latest)?.order == some(1), "the newest this version knows all of")
+    check(idx.install_candidate(id.copy(), ReleasePin.Version(rv("1.2.0"))) == none, "a left-out version installs")
+    check(idx.install_candidate(id.copy(), ReleasePin.Exact(rv("1.2.0"), three.sha256.copy())) == none, "a left-out exact pin installs")
+    check(idx.update_check(review(c.releases[0]), ReleasePin.Latest).next == none, "a left-out release is offered")
+    for r in [three.copy(), releases[1].copy()] {
+        match idx.verified_blob(r.copy(), c.bundles[1].copy()) {
+            ok(_) => panic("a left-out release's bundle"),
+            err(why) => says(why, String("isn't a release of the index"), String("a left-out release's bundle")),
+        }
+    }
+    // One that's installed is the store's all the same, and takes the next this version knows.
+    let mine = idx.update_check(review(three), ReleasePin.Latest)
+    check(mine.order == some(3) and mine.next == none and not mine.withdrawn, "an installed release that's left out")
+    let (next, _) = release(c, 5, "sample", "1.3.0", "five")
+    var more = releases.copy()
+    more.push(next)
+    let later = trusted_index(c, keys.copy(), index_doc(c, 11, NOW + DAY, more, [gone.copy()]), idx.seen.copy())
+    check(later.update_check(review(three), ReleasePin.Latest).next?.order == some(5), "the update of an installed release that's left out")
+
+    // Withdrawals count beside it, its own too, and with nothing else in the index.
+    let installed_gone = Review { id: gone.id.copy(), version: gone.version.copy(), sha256: gone.sha256.copy(), decision: Decision.ManuallyApproved }
+    check(idx.update_check(installed_gone.copy(), ReleasePin.Latest).withdrawn, "a withdrawal beside a release that's left out")
+    let alone = trusted_index(c, keys.copy(), index_doc(c, 10, NOW + DAY, [releases[1].copy()], [gone.copy()]), Seen {})
+    check(alone.release_count() == 0 and alone.newer.len() == 1 and alone.update_check(installed_gone, ReleasePin.Latest).withdrawn, "nothing but releases that are left out")
+    let pulled = Withdrawn { order: 3, id: id.copy(), version: String("1.2.0"), sha256: three.sha256.copy() }
+    let after = trusted_index(c, keys.copy(), index_doc(c, 11, NOW + DAY, [c.releases[0].copy()], [pulled.copy()]), idx.seen.copy())
+    check(after.update_check(review(three), ReleasePin.Latest).withdrawn and after.newer.is_empty(), "a left-out release that's withdrawn")
+
+    // What's signed, and what may be there twice, holds for it as for the others.
+    let forged = parse("{doc}".replace("teleport_moon", "teleport_mars"))
+    refuses(c, keys.copy(), online_signed(c, forged), Seen {}, "release 3: its signature by `online-1` doesn't match its contents", "a left-out release changed after signing")
+    refuses(c, keys.copy(), index_doc(c, 10, NOW + DAY, releases.copy(), [pulled]), Seen {}, "withdrawn release 3 repeats an order or a SHA-256", "a release both left out and withdrawn")
+    let (twin, _) = release(c, 9, "sample", "1.2.0", "again")
+    var doubled = releases.copy()
+    doubled.push(twin)
+    refuses(c, keys.copy(), index_doc(c, 10, NOW + DAY, doubled, List<Withdrawn>()), Seen {}, "release 9 repeats sample 1.2.0", "a version both left out and listed")
+    var same_order = releases.copy()
+    same_order[1].order = 4
+    refuses(c, keys.copy(), index_doc(c, 10, NOW + DAY, same_order, List<Withdrawn>()), Seen {}, "release 4 repeats an order or a SHA-256", "an order both left out and listed")
+
+    // Two whose ID can't be read either don't count as the same one, and are named by no ID.
+    var odd = c.releases.copy()
+    for i in 0usize..2 {
+        odd[i].entry = restamped(c, set_in(odd[i].entry, "approval", "id", Json.Str(String("New/Style"))))
+    }
+    let unnamed = trusted_index(c, keys, index_doc(c, 10, NOW + DAY, odd, List<Withdrawn>()), Seen {})
+    check(unnamed.release_count() == 1 and unnamed.newer.len() == 2, "two releases with an ID this version can't read")
+    for u in unnamed.newer { check(u.id.is_empty() and u.version.is_empty() and u.sha256.is_empty() and u.asks.is_empty(), "named: {u.id} {u.version}") }
 }
 
 pub fn main() {
@@ -1341,6 +1465,7 @@ pub fn main() {
     release_list_is_private()
     limits()
     entry_rules()
+    newer_entries()
     println("ok")
 }
 

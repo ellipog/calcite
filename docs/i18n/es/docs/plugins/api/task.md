@@ -15,7 +15,7 @@ Programa una tarea con un retraso, para una sola ejecución o para repetirla. Lo
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 90 | 1.0 | region, global | ninguna | `core` | independiente de la versión del protocolo |
+| 90 | 1.0 | region, global, server | ninguna | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_task_schedule(uint64_t ctx, uint32_t owner, uint64_t key, uint32_t delay, uint32_t period, uint32_t callback, const uint8_t* captures_ptr, size_t captures_len, uint64_t* out);
@@ -38,7 +38,7 @@ Cancela una tarea.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 91 | 1.0 | region, global | ninguna | `core` | independiente de la versión del protocolo |
+| 91 | 1.0 | region, global, server | ninguna | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_task_cancel(uint64_t ctx, uint64_t task);

@@ -428,6 +428,16 @@ impl Temptations {
     }
 }
 
+/// Which of the mobs near one its goals look for among its `kin` (CAL-2820): a baby's parent, a partner
+/// to breed with, a cat that lies or relaxes where a tame one would, a polar bear's cub, others to go on
+/// patrol with, and a foal's mother.
+pub const KIN_PARENT: u32 = 1
+pub const KIN_PARTNER: u32 = 2
+pub const KIN_CATS: u32 = 4
+pub const KIN_CUBS: u32 = 8
+pub const KIN_PATROL: u32 = 16
+pub const KIN_MOTHER: u32 = 32
+
 /// Another mob near one whose goals look among its kind, as they read it: its ID and kind, where
 /// its feet and eyes are and its box, its age, whether it's in love, and whether it's alive,
 /// `isAlive` (CAL-158).
@@ -475,6 +485,25 @@ pub struct Kin {
     pub equine: bool = false
     pub bred: bool = false
     pub visibility: f64 = 1.0
+}
+
+impl Kin {
+    /// Whether `getEntitiesOfClass` finds it in the box `b` grown by `across` and `up`: its own box meets
+    /// that one, and it's in a section the search goes through, up to 2 blocks beyond the box across and 4
+    /// below it, `EntitySectionStorage`. One so big that it reaches in from farther off isn't (CAL-2889).
+    pub fn found_in(self, b: Aabb, across: f64, up: f64) -> bool {
+        let (x0, y0, z0) = (b.min_x - across, b.min_y - up, b.min_z - across)
+        let (x1, y1, z1) = (b.max_x + across, b.max_y + up, b.max_z + across)
+        if not self.bounds.intersects(x0, y0, z0, x1, y1, z1) {
+            return false
+        }
+        let (sx, sy, sz) = (section_at(self.x), section_at(self.y), section_at(self.z))
+        return sx >= section_at(x0 - 2.0) and sx <= section_at(x1 + 2.0) and sz >= section_at(z0 - 2.0) and sz <= section_at(z1 + 2.0) and sy >= section_at(y0 - 4.0) and sy <= section_at(y1)
+    }
+}
+
+fn section_at(v: f64) -> i32 {
+    return i32.saturate(v.floor()) >> 4
 }
 
 /// What a farm animal's breeding asks of its level, `spawnChildFromBreeding` (CAL-158): its
@@ -1596,6 +1625,7 @@ fn goal_kind_bit(g: Goal) -> u32 {
         Goal.OwnerHurt(_) => KIND_PINNED_PREY,
         Goal.EnderLook(_) => KIND_PINNED_PREY,
         Goal.FollowMob(_) => KIND_PINNED_PREY,
+        Goal.Towards(_) => KIND_PINNED_PREY,
         _ => 0u32,
     }
 }
@@ -1610,6 +1640,7 @@ fn goal_pinned_ids(g: Goal) -> (i32, i32) {
         Goal.EnderLook(el) => (if el.target >= 0 { el.target } else { -1 }, el.targeting.target_mob ?? -1),
         Goal.Ranged(r) => (if r.target >= 0 { r.target } else { -1 }, -1),
         Goal.FollowMob(fm) => (fm.following ?? -1, -1),
+        Goal.Towards(t) => (t.target ?? -1, -1),
         _ => (-1, -1),
     }
 }
@@ -1624,6 +1655,7 @@ fn goal_has_pinned_prey(g: Goal) -> bool {
         Goal.EnderLook(el) => el.target >= 0 or el.targeting.target_mob != none,
         Goal.Ranged(r) => r.target >= 0,
         Goal.FollowMob(fm) => fm.following != none,
+        Goal.Towards(t) => t.target != none,
         _ => false,
     }
 }
@@ -1932,14 +1964,44 @@ impl GoalSelector {
         if self.maybe_kinds & KIND_BREED == 0 {
             return false
         }
-        for e in self.entries {
-            if e.running {
-                if let b = e.goal {
-                    if let Goal.Breed(_) = b.value {
-                        return true
-                    }
-                }
+        // Only those that run, by their bits, and any past them.
+        var left = self.running_mask
+        while left != 0u64 {
+            if self.breeds(usize.wrap(left.trailing_zeros())) {
+                return true
             }
+            left &= left - 1u64
+        }
+        for i in 64usize..self.entries.len() {
+            if self.entries[i].running and self.breeds(i) {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// The partner its `BreedGoal` has and the parent its `FollowParentGoal` follows, by ID: all those goals
+    /// read as they go on (CAL-2820).
+    pub fn kin_held(self) -> List<i32> {
+        var ids = List<i32>()
+        for i in 0usize..self.entries.len() {
+            let goal = self.entries[i].goal else continue
+            let held = match goal.value {
+                Goal.Breed(b) => b.partner,
+                Goal.FollowParent(p) => p.parent,
+                _ => none,
+            }
+            if let id = held {
+                ids.push(id)
+            }
+        }
+        return ids
+    }
+
+    fn breeds(self, i: usize) -> bool {
+        let b = self.entries[i].goal else return false
+        if let Goal.Breed(_) = b.value {
+            return true
         }
         return false
     }
@@ -2087,6 +2149,11 @@ impl GoalSelector {
                     },
                     Goal.FollowMob(fm) => {
                         if let id = fm.following {
+                            out.push(id)
+                        }
+                    },
+                    Goal.Towards(t) => {
+                        if let id = t.target {
                             out.push(id)
                         }
                     },
@@ -3207,13 +3274,13 @@ pub fn nearest_enemy_step<B: CollisionBlocks>(m: MovementStates, f: Facts, block
 
 /// `nearest_enemy` scanning `players` in place with predicate `keep` and optional ghast filter
 /// (`ghast_species >= 0`), avoiding intermediate `List<Follower>` filtering copies.
-pub fn nearest_enemy_filtered<B: CollisionBlocks, F: Fn(Follower) -> bool>(m: MovementStates, f: Facts, blocks: B, sensing: mut Sensing, who: Looker, players: List<Follower>, range: f64, ghast_species: i32, keep: F) -> i32? {
+pub fn nearest_enemy_filtered<B: CollisionBlocks, F: Fn(Follower) -> bool>(m: MovementStates, f: Facts, blocks: B, sensing: mut Sensing, who: Looker, players: List<Shared<Follower>>, range: f64, ghast_species: i32, keep: F) -> i32? {
     var best = -1.0
     var found: i32? = none
     let skip_ghasts = ghast_species >= 0
     for p in players {
-        if keep(p) {
-            nearest_enemy_step(m, f, blocks, mut sensing, who, p, range, skip_ghasts, ghast_species, mut best, mut found)
+        if keep(p.value) {
+            nearest_enemy_step(m, f, blocks, mut sensing, who, p.value, range, skip_ghasts, ghast_species, mut best, mut found)
         }
     }
     return found
@@ -3232,7 +3299,7 @@ pub fn nearest_enemy<B: CollisionBlocks>(m: MovementStates, f: Facts, blocks: B,
 /// boxes meet `near`, the mob's grown by its reach across and 3 up and down, with
 /// `TargetingConditions.forCombat().range(range)`: as `nearest_enemy` has them, but none where
 /// it's `peaceful`, `canAttack`, and the nearest from its feet.
-pub fn nearest_avoided<B: CollisionBlocks>(m: MovementStates, f: Facts, blocks: B, sensing: mut Sensing, who: Looker, players: List<Follower>, range: f64, near: Aabb, peaceful: bool) -> i32? {
+pub fn nearest_avoided<B: CollisionBlocks>(m: MovementStates, f: Facts, blocks: B, sensing: mut Sensing, who: Looker, players: List<Follower>, range: f64, near: Aabb, peaceful: bool, fox_trust: ((i64, i64)?, (i64, i64)?)? = none) -> i32? {
     if peaceful {
         return none
     }
@@ -3241,6 +3308,11 @@ pub fn nearest_avoided<B: CollisionBlocks>(m: MovementStates, f: Facts, blocks: 
     for p in players {
         if p.id == who.id or p.spectator or p.dead or not p.enemy or who.side.allied(p.side) {
             continue
+        }
+        if let (first, second) = fox_trust {
+            if p.discrete or (p.uuid != none and (p.uuid == first or p.uuid == second)) {
+                continue
+            }
         }
         let half = 0.3
         let b = p.bounds ?? Aabb { min_x: p.x - half, min_y: p.y, min_z: p.z - half, max_x: p.x + half, max_y: p.y + f64(p.height), max_z: p.z + half }

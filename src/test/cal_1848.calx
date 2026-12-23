@@ -8,8 +8,9 @@ import protocol.common.{ChatVisibility, ClientInformation, HumanoidArm, Particle
 import protocol.play.{ON_GROUND, ServerboundClientTickEnd, ServerboundMovePlayerPos}
 import protocol.state.{State}
 import server.chunks.{ChunkSender, Chunks, Next, Spiral}
+import server.network.{TICK_READS_WAIT_NANOS}
 import std.crypto.{RsaKey}
-import test.support.hostile.{Rig, Vanilla, chunks_received, load_vanilla_data, one_player, packet, stopped}
+import test.support.hostile.{Rig, Vanilla, answer, chunks_received, load_vanilla_data, one_player, packet, stopped}
 import world.pos.{ChunkPos}
 
 pub struct AlwaysSendChunks {
@@ -47,6 +48,8 @@ pub fn main() {
     test_b2_entity_round_trip_between_snapshots(v, rsa)
     test_b3_trusted_player_snap_view_change_same_drain(v, rsa)
     test_b4_watchlist_compaction_and_dirty_ring_overflow(v, rsa)
+    test_coming_into_view_of_a_group(v, rsa)
+    test_groups_coming_in(v, rsa)
     println("ok")
 }
 
@@ -765,6 +768,12 @@ fn run_b4_case(v: Vanilla, rsa: RsaKey, folder: String, enable_cache: bool) -> (
     }
     rig.console(String("kick Temp"))
     rig.tick()
+    // One who left stays in the lists till they're trimmed, at 32 entries, or made anew. More chunk
+    // changes than the level keeps have Alpha's next move look at everything and make them anew.
+    // Temp's leaving did that by itself while it noted chunks that were never ready (CAL-2881).
+    for i in 0..257 {
+        rig.server.bump_level_track_vis_for_test(0, ChunkPos { x: 500 + i, z: 500 })
+    }
     send_move(mut rig, alpha, 4.50, -60.0, 4.5)
     rig.tick()
     if enable_cache {
@@ -788,6 +797,129 @@ fn run_b4_case(v: Vanilla, rsa: RsaKey, folder: String, enable_cache: bool) -> (
     let hits_delta = rig.server.items_see_cache_hits - hits0
     stopped(mut rig)
     return (trace, max_watch_e, hits_delta)
+}
+
+// Alpha walks in each tick a minecart with a villager in it comes in: summoned, 70 blocks away, which is
+// further than a minecart is seen (64) and nearer than a villager is (80), and read with its chunk, far off.
+// What Alpha was sent, and how often a move looked at every entity: as they're summoned, and as they're read.
+fn run_groups_case(v: Vanilla, rsa: RsaKey, folder: String, enable_cache: bool) -> (ClientTrace, u64, u64) {
+    let v_wide = with_broadcast_view(v, 5, 50)
+    let (made, alpha) = one_player(v_wide, rsa, folder, String("Alpha"), true)
+    var rig = made
+    rig.server.see_cache_enabled = enable_cache
+    rig.send(alpha, packet(ServerboundClientInformation { information: client_info(5) }, State.Play))
+    rig.console(String("gamemode creative Alpha"))
+    rig.console(String("tp Alpha 4.5 -60 4.5 0 0"))
+    rig.accept_pending(alpha)
+    rig.console(String("forceload add 480 0"))
+    for _ in 0..12 {
+        rig.send(alpha, chunks_received())
+        rig.tick()
+    }
+    for i in 0..8 {
+        rig.console("summon minecart 488.5 -60 {i}.5 \{Tags:[\"far\"],Passengers:[\{id:\"villager\",NoAI:1b,PersistenceRequired:1b\}]\}")
+    }
+    rig.tick_n(3)
+    rig.console(String("forceload remove 480 0"))
+    rig.tick_n(40)
+    send_move(mut rig, alpha, 4.5, -60.0, 4.5)
+    rig.tick()
+    begin_capture(mut rig, [alpha])
+
+    let before = rig.server.items_see_full_scans
+    for i in 0..12 {
+        rig.console("summon minecart 74.5 -60 {i}.5 \{Tags:[\"near\"],Passengers:[\{id:\"villager\",NoAI:1b,PersistenceRequired:1b\}]\}")
+        send_move(mut rig, alpha, 4.5 + f64(i % 2) * 0.01, -60.0, 4.5)
+        rig.tick()
+    }
+    let summoned = rig.server.items_see_full_scans - before
+    rig.console(String("forceload add 480 0"))
+    for i in 0..30 {
+        send_move(mut rig, alpha, 4.5 + f64(i % 2) * 0.01, -60.0, 4.5)
+        rig.tick()
+    }
+    let read = rig.server.items_see_full_scans - before - summoned
+    let trace = finish_capture(mut rig, [alpha])[0].copy()
+    let back = answer(mut rig, String("execute if entity @e[type=minecart,tag=far]"))
+    assert(back.contains("Count: 8"), "the minecarts far off didn't come back: {back}")
+    stopped(mut rig)
+    return (trace, summoned, read)
+}
+
+// A group of riders that comes in is seen as far as its riders are, and no other move has to look at every
+// entity for it (CAL-2912).
+fn test_groups_coming_in(v: Vanilla, rsa: RsaKey) {
+    let (cached, summoned, read) = run_groups_case(v, rsa, String("cal1848-groups-cached"), true)
+    let (naive, _, _) = run_groups_case(v, rsa, String("cal1848-groups-naive"), false)
+    assert_trace_eq("groups", cached, naive)
+    assert(cached.seen.len() == 24, "Alpha should have seen 12 minecarts and 12 villagers, not {cached.seen.len()}")
+    assert(summoned == 0 and read == 0, "Alpha's moves looked at every entity {summoned} times as groups were summoned and {read} times as they were read")
+}
+
+// Alpha walks from 82 blocks away to 78, into view of four villagers, each in a minecart that alone isn't seen
+// from there. What Alpha was sent, with the walk `late` ticks after the tick their chunk's read comes in, the
+// same tick where it's 0, or before it. With `still`, Alpha stands still from there on.
+fn run_group_view_case(v: Vanilla, rsa: RsaKey, folder: String, enable_cache: bool, late: i32, still: bool) -> ClientTrace {
+    var v_wide = with_broadcast_view(v, 10, 50)
+    // As a server that isn't the rig's: each tick would wait 2 seconds for the read that's kept back.
+    v_wide.world.settings.entities_wait_ns = TICK_READS_WAIT_NANOS
+    let (made, alpha) = one_player(v_wide, rsa, folder, String("Alpha"), true)
+    var rig = made
+    rig.server.see_cache_enabled = enable_cache
+    rig.send(alpha, packet(ServerboundClientInformation { information: client_info(10) }, State.Play))
+    rig.console(String("gamemode creative Alpha"))
+    rig.console(String("forceload add 480 0"))
+    rig.tick_n(12)
+    for i in 0..4 {
+        rig.console("summon minecart 488.5 -60 {i * 2}.5 \{Passengers:[\{id:\"villager\",NoAI:1b,PersistenceRequired:1b\}]\}")
+    }
+    rig.tick_n(3)
+    rig.console(String("forceload remove 480 0"))
+    rig.tick_n(40)
+    rig.server.slow_entity_read_for_test(0, some(ChunkPos { x: 30, z: 0 }))
+    rig.console(String("tp Alpha 406.5 -60 4.5 0 0"))
+    rig.accept_pending(alpha)
+    for _ in 0..60 {
+        rig.send(alpha, chunks_received())
+        rig.tick()
+    }
+    assert(rig.server.entity_reads_away_for_test(0) == 1, "the group's chunk isn't being read")
+    begin_capture(mut rig, [alpha])
+    for t in -3..6 {
+        if t == 0 { rig.server.slow_entity_read_for_test(0, none) }
+        if t <= late or not still {
+            send_move(mut rig, alpha, (if t < late { 406.5 } else { 410.5 }) + f64((t + 3) % 2) * 0.01, -60.0, 4.5)
+        }
+        rig.tick()
+    }
+    assert(rig.server.entity_reads_away_for_test(0) == 0, "the group's chunk wasn't read")
+    let trace = finish_capture(mut rig, [alpha])[0].copy()
+    stopped(mut rig)
+    return trace
+}
+
+// A player who comes into view of a group near the tick it's read is sent each of it once, with who rides, as
+// `sendPairingData` has them (CAL-2912). One who's there by the tick it's read gets each vehicle and then its
+// rider, as they're added, and then who rides each vehicle again, from its first `sendChanges`. One who comes
+// later gets them as the move goes over the server's map of entities, `entityMap`. One who's there and stands
+// still gets the vehicles too, though they alone aren't seen from there.
+fn test_coming_into_view_of_a_group(v: Vanilla, rsa: RsaKey) {
+    let four = ["add_entity set_passengers add_entity set_passengers"; 4]
+    let want = four.join(" ")
+    let cases = [(-2, true), (-2, false), (-1, false), (0, false), (1, false), (2, false)]
+    for (late, still) in cases {
+        let cached = run_group_view_case(v, rsa, "cal1848-view-cached{late}{still}", true, late, still)
+        let naive = run_group_view_case(v, rsa, "cal1848-view-naive{late}{still}", false, late, still)
+        assert_trace_eq("view", cached, naive)
+        assert(cached.seen.len() == 8, "{late}, still {still}: Alpha should have seen 4 minecarts and 4 villagers once, not {cached.seen.len()}")
+        if late <= 0 {
+            for i in 0usize..4 {
+                assert(cached.seen[2 * i + 1] == cached.seen[2 * i] + 1, "{late}: a minecart and its villager came as {cached.seen[2 * i]} and {cached.seen[2 * i + 1]}")
+            }
+        }
+        let order = cached.heard.filter(|name| name == "add_entity" or name == "set_passengers" or name == "remove_entities").join(" ")
+        assert(order == if late <= 0 { "{want} set_passengers set_passengers set_passengers set_passengers" } else { want.copy() }, "{late}: the group came as {order}")
+    }
 }
 
 fn test_b4_watchlist_compaction_and_dirty_ring_overflow(v: Vanilla, rsa: RsaKey) {

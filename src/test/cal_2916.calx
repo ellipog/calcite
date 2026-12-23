@@ -1,0 +1,295 @@
+/// Checks a hot restart's saves write the block entities still waiting to be promoted in a chunk
+/// (CAL-2916). The world's chunk `(80, 0)` was saved with a chest of diamonds marked `keepPacked`,
+/// and is read again where it's full but neither ticks nor is sent, so the chest waits. A block
+/// set elsewhere in the chunk leaves it unsaved.
+///
+/// - `freeze`: the freeze saves it, and the new process, which reads the disk, must find the chest.
+/// - `prewarm`: the saves made while the new process prewarms write it, and once they're confirmed
+///   nothing saves it again unless it changes, so they must write the chest too. The server still
+///   has the chest after.
+///
+/// In both nothing waits in the chunk after its save: the rescue journal, which is all that hands a
+/// storage provider's chunks to it, leaves out a chunk where something does.
+///
+/// Then the same freeze in the generated world of `test.forced_generation`, two chunks from the one
+/// forced, so none of these ever ticked. A buried treasure's chest must be saved once, with its loot
+/// table, and be there in the server that reads the world next.
+///
+/// - `made`: the generator just made the chunk. The chest's block entity is real then, and doesn't
+///   wait, but a potent sulfur's in the chunk beside it does, and must be saved too.
+/// - `part-way`: the chunk was saved part-way, at the edge of what was made, and is read again to be
+///   made full. All it was saved with waits then, the chest too.
+module test.cal_2916
+
+import nbt.tag.{Tag}
+import server.link.{Link}
+import server.log.{Entry}
+import std.crypto.{RsaKey}
+import std.fs.{is_dir, remove_dir_all}
+import std.net.{Net}
+import std.time.{Instant}
+import storage.region.{Compression, RegionFile}
+import storage.regions.{encode_tag, read_root}
+import test.forced_generation.{normal_world}
+import test.support.hostile.{Rig, Vanilla, WORLDS, answer, load_vanilla_data, open_server, open_server_on, stopped}
+import world.pos.{ChunkPos}
+
+const CHEST: str = "1280 -60 6"
+
+// The buried treasure nearest the generated world's middle, and its chunk.
+const TREASURE: str = "793 62 153"
+const TREASURE_CHUNK: ChunkPos = ChunkPos { x: 49, z: 9 }
+
+// The chunk beside it, with a potent sulfur the generator placed and nothing has read.
+const SULFUR_CHUNK: ChunkPos = ChunkPos { x: 49, z: 8 }
+
+fn check(holds: bool, what: String) {
+    if not holds {
+        panic("cal_2916: {what}")
+    }
+}
+
+fn opened(v: Vanilla, rsa: RsaKey, folder: String, fresh: bool) -> Rig {
+    let net = Net.new()!
+    let server = open_server(v, net, rsa, folder, fresh)
+    return Rig { net: net, server: server, port: 0, clients: [], now: 0, loud: false }
+}
+
+fn at() -> ChunkPos {
+    return ChunkPos { x: 80, z: 0 }
+}
+
+// The root of the chunk at `pos` as its region file in `folder` has it.
+fn saved_chunk(folder: String, pos: ChunkPos) -> JavaHashMap<String, Tag> {
+    let regions = "{folder}/dim0/region"
+    var lines = List<Entry>()
+    var region = RegionFile.open("{regions}/r.{pos.x >> 5}.{pos.z >> 5}.mca", regions.copy(), mut lines)!
+    let read = region.read(pos, mut lines)!
+    region.close()!
+    let bytes = read ?? panic("cal_2916: the chunk at {pos.x} {pos.z} isn't on the disk")
+    let Tag.Compound(fields) = read_root(bytes)! else panic("cal_2916: the chunk isn't a compound")
+    return fields.copy()
+}
+
+// The block entities of type `kind` the chunk `root` was saved with.
+fn block_entities(root: JavaHashMap<String, Tag>, kind: str) -> List<Tag> {
+    var out = List<Tag>()
+    if not root.contains("block_entities") { return out }
+    let Tag.List(all) = root["block_entities"].copy() else return out
+    for t in all {
+        let Tag.Compound(m) = t else continue
+        if m.contains("id") and m["id"] == Tag.Str(String(kind)) {
+            out.push(t.copy())
+        }
+    }
+    return out
+}
+
+fn chests(root: JavaHashMap<String, Tag>) -> List<Tag> {
+    return block_entities(root, "minecraft:chest")
+}
+
+// The chunk on the disk has the chest, with what's in it.
+fn has_chest(folder: String) -> bool {
+    let found = chests(saved_chunk(folder, at()))
+    return found.len() == 1 and "{found[0]}".contains("minecraft:diamond")
+}
+
+// The chunk was saved since the block was set in it, and its chest with it.
+fn check_saved(folder: String, what: str) {
+    let root = saved_chunk(folder.copy(), at())
+    check("{Tag.Compound(root.copy())}".contains("minecraft:emerald_block"), "{what}: the chunk wasn't saved since its last change")
+    check(has_chest(folder), "{what}: the chunk was saved without the chest waiting in it: {chests(root)}")
+}
+
+// A world with the chest, saved, and its chunk written again with the chest marked `keepPacked`.
+fn write_world(v: Vanilla, rsa: RsaKey, folder: String) {
+    if is_dir(folder) {
+        remove_dir_all(folder)!
+    }
+    var rig = opened(v, rsa, folder.copy(), true)
+    rig.console(String("forceload add 1280 0"))
+    rig.tick_n(5)
+    rig.console("setblock {CHEST} chest\{Items:[\{Slot:0b,id:\"minecraft:diamond\",count:5\}]\}")
+    rig.tick_n(2)
+    rig.console(String("forceload remove 1280 0"))
+    rig.tick_n(1)
+    stopped(mut rig)
+    check(has_chest(folder.copy()), String("the world was saved without its chest"))
+    var root = saved_chunk(folder.copy(), at())
+    var packed = List<Tag>()
+    for t in chests(root) {
+        let Tag.Compound(m) = t else continue
+        var copy = m.copy()
+        copy.insert(String("keepPacked"), Tag.Byte(1))
+        packed.push(Tag.Compound(copy))
+    }
+    root.insert(String("block_entities"), Tag.List(packed))
+    let regions = "{folder}/dim0/region"
+    var lines = List<Entry>()
+    var region = RegionFile.open("{regions}/r.2.0.mca", regions.copy(), mut lines)!
+    region.write([(at(), encode_tag(Tag.Compound(root), Compression.Deflate))], 0, true, mut lines)!
+    region.close()!
+    check(lines.is_empty(), "writing the region file again said {lines.len()} lines")
+}
+
+// Ticks till `command` passes.
+fn until_passed(rig: mut Rig, command: String) {
+    for _ in 0..400 {
+        if answer(mut rig, command.copy()).contains("passed") {
+            return
+        }
+        rig.tick_step()
+    }
+    check(false, "`{command}` never passed")
+}
+
+// The world read again, its chunk full two chunks from the forced one, and a block set in it
+// away from the chest, which waits.
+fn changed(v: Vanilla, rsa: RsaKey, folder: String) -> Rig {
+    write_world(v, rsa, folder.copy())
+    var rig = opened(v, rsa, folder, false)
+    // A level has its block facts from its first tick with a chunk, and the block entities of a chunk
+    // read before that are loaded then.
+    rig.console(String("forceload add 0 0"))
+    until_passed(mut rig, String("execute if loaded 0 0 0"))
+    rig.tick_n(3)
+    rig.console(String("forceload add 1248 0"))
+    until_passed(mut rig, "execute if block {CHEST} chest")
+    rig.tick_n(3)
+    let set = answer(mut rig, String("setblock 1290 -50 6 emerald_block"))
+    check(set.contains("Changed the block"), "the block wasn't set: {set}")
+    check(rig.server.waiting_for_test(0, at()) == 1, String("the chest doesn't wait to be promoted before the save"))
+    return rig
+}
+
+// The server frozen for a hot restart and its world sealed, as the new process finds it.
+fn frozen(rig: mut Rig, what: str) {
+    rig.server.freeze_for_restart(rig.now)
+    let start = unsafe { Instant.now() }
+    while not rig.server.restart_settled() {
+        check(unsafe { Instant.now() }.secs_since(start) < 60.0, "{what}: the freeze's saves didn't settle")
+        rig.wait_step()
+    }
+    check(rig.server.seal_world().is_empty(), "{what}: the world's stores are held on")
+}
+
+fn freeze(v: Vanilla, rsa: RsaKey) {
+    let folder = "{WORLDS}/cal2916-freeze"
+    var rig = changed(v, rsa, folder.copy())
+    frozen(mut rig, "freeze")
+    check_saved(folder.copy(), "freeze")
+    check(rig.server.waiting_for_test(0, at()) == 0, String("freeze: the chest still waits"))
+    rig.server.unseal_world()
+    stopped(mut rig)
+    remove_dir_all(folder)!
+    println("ok freeze")
+}
+
+fn prewarm(v: Vanilla, rsa: RsaKey) {
+    let folder = "{WORLDS}/cal2916-prewarm"
+    var rig = changed(v, rsa, folder.copy())
+    var keys = rig.server.preflush_dirty_keys()
+    check(keys.any(|d| d.1.contains(at().pack())), String("prewarm: the chunk isn't unsaved"))
+    while not keys.is_empty() {
+        _ = rig.server.preflush_chunk_batch(mut keys, 64)
+    }
+    rig.server.preflush_finish_queuing()
+    let start = unsafe { Instant.now() }
+    while not rig.server.preflush_lighting_done() {
+        check(unsafe { Instant.now() }.secs_since(start) < 30.0, String("prewarm: the light didn't come"))
+        rig.wait_step()
+    }
+    var probes = rig.server.preflush_io_probes()
+    while let (_, p) = probes.pop() {
+        var probe = p
+        check(probe.wait() ?? false, String("prewarm: a save failed"))
+    }
+    check_saved(folder.copy(), "prewarm")
+    check(rig.server.waiting_for_test(0, at()) == 0, String("prewarm: the chest still waits"))
+    let read = answer(mut rig, "data get block {CHEST} Items")
+    check(read.contains("minecraft:diamond"), "prewarm: the server lost the chest: {read}")
+    stopped(mut rig)
+    check_saved(folder.copy(), "prewarm, after the stop")
+    remove_dir_all(folder)!
+    println("ok prewarm")
+}
+
+// Ticks till the generated world's chunk at `pos` is full, so its bedrock can be read, whether or
+// not it ticks.
+fn until_full(rig: mut Rig, pos: ChunkPos) {
+    let start = unsafe { Instant.now() }
+    while not answer(mut rig, "execute if block {pos.x * 16} -64 {pos.z * 16} bedrock").contains("passed") {
+        check(unsafe { Instant.now() }.secs_since(start) < 300.0, "the chunk at {pos.x} {pos.z} was never full")
+        rig.wait_step()
+        rig.tick_step()
+    }
+}
+
+// The generated world in `folder` with the chunk at `x` 9 forced, once `loaded` is full.
+fn generated(v: Vanilla, folder: String, fresh: bool, x: i32, loaded: ChunkPos) -> Rig {
+    let net = Net.new()!
+    let server = open_server_on(v, Link.live(net), folder, fresh)
+    var rig = Rig { net: net, server: server, port: 0, clients: [], now: 0, loud: false }
+    rig.console("forceload add {x * 16} 144")
+    until_full(mut rig, loaded)
+    return rig
+}
+
+// The treasure's chest is in the saved chunk once, with its loot table and none of its items.
+fn check_treasure(folder: String, what: str) {
+    let found = chests(saved_chunk(folder, TREASURE_CHUNK))
+    check(found.len() == 1, "{what}: the chunk was saved with {found.len()} chests, not one: {found}")
+    let chest = "{found[0]}"
+    check(chest.contains("minecraft:chests/buried_treasure") and not chest.contains("Items"), "{what}: the chest was saved as {chest}")
+}
+
+// The world `rig` froze, read by the server after it, has the chest's loot still to come.
+fn read_next(v: Vanilla, rig: mut Rig, folder: String, what: str) {
+    rig.server.unseal_world()
+    stopped(mut rig)
+    var next = generated(v, folder.copy(), false, TREASURE_CHUNK.x, TREASURE_CHUNK)
+    next.tick_n(3)
+    let read = answer(mut next, "data get block {TREASURE} LootTable")
+    check(read.contains("minecraft:chests/buried_treasure"), "{what}: the next server has the chest without its loot: {read}")
+    stopped(mut next)
+    remove_dir_all(folder)!
+    println("ok {what}")
+}
+
+fn made(v: Vanilla) {
+    let folder = "{WORLDS}/cal2916-made"
+    var rig = generated(v, folder.copy(), true, TREASURE_CHUNK.x + 2, TREASURE_CHUNK)
+    until_full(mut rig, SULFUR_CHUNK)
+    check(rig.server.waiting_for_test(0, SULFUR_CHUNK) == 1, String("made: the potent sulfur doesn't wait to be promoted"))
+    frozen(mut rig, "made")
+    check_treasure(folder.copy(), "made")
+    let sulfur = block_entities(saved_chunk(folder.copy(), SULFUR_CHUNK), "minecraft:potent_sulfur")
+    check(sulfur.len() == 1, "made: the chunk was saved with {sulfur.len()} potent sulfurs, not one")
+    read_next(v, mut rig, folder, "made")
+}
+
+fn part_way(v: Vanilla) {
+    let folder = "{WORLDS}/cal2916-part-way"
+    // Three chunks away it's made part-way, and saved so.
+    var first = generated(v, folder.copy(), true, TREASURE_CHUNK.x + 3, ChunkPos { x: TREASURE_CHUNK.x + 1, z: TREASURE_CHUNK.z })
+    stopped(mut first)
+    check_treasure(folder.copy(), "part-way, before it's full")
+    check(not "{chests(saved_chunk(folder.copy(), TREASURE_CHUNK))[0]}".contains("keepPacked"), String("part-way: the chunk was full already when it was saved"))
+    var rig = generated(v, folder.copy(), false, TREASURE_CHUNK.x + 2, TREASURE_CHUNK)
+    check(rig.server.waiting_for_test(0, TREASURE_CHUNK) == 1, String("part-way: the chest doesn't wait to be promoted"))
+    frozen(mut rig, "part-way")
+    check_treasure(folder.copy(), "part-way")
+    read_next(v, mut rig, folder, "part-way")
+}
+
+pub fn main() {
+    let v = load_vanilla_data()
+    let rsa = RsaKey.generate(1024)
+    freeze(v, rsa)
+    prewarm(v, rsa)
+    let normal = normal_world()
+    made(normal)
+    part_way(normal)
+    println("ok")
+}

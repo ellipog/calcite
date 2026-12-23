@@ -15,6 +15,7 @@ import {
 	emptyProfile,
 	profile as loadProfile,
 	projectsOf,
+	publisherName,
 	removeDraft as deleteDraft,
 	saveDraft as putDraft,
 	saveProfile as putProfile,
@@ -28,9 +29,12 @@ import { useStore } from '../context';
 import { Problems } from '../admin/shell';
 import { Gate, Workspace, WorkNav } from '../workspace';
 
+/** `line`, with why the service refused when it said. */
+export const because = (line: string, e: unknown) => (e instanceof ApiError && e.reason ? `${line}: ${e.reason}` : line);
+
 function errorLines(d: StoreDict, e: unknown): string[] {
 	if (e instanceof Problems) return e.lines;
-	if (e instanceof ApiError) return [e.message || d.admin.failed];
+	if (e instanceof ApiError) return [because(e.message || d.admin.failed, e)];
 	if (e instanceof TypeError) return [d.admin.offline];
 	return [d.admin.failed];
 }
@@ -38,6 +42,8 @@ function errorLines(d: StoreDict, e: unknown): string[] {
 interface StudioValue {
 	token: string;
 	account: Account;
+	/** What the store calls them: their profile's name, else their login, or empty with neither. */
+	publisher: string;
 	verified: boolean;
 	uploads: Upload[] | null;
 	projects: StudioProject[];
@@ -184,7 +190,7 @@ export function StudioShell({ children }: { children: ReactNode }) {
 			outcomeRef={statusRef}
 		>
 			<StudioContext.Provider
-				value={{ token, account: state.session.account, verified: state.session.verified === true, uploads: list, projects, drafts, saveDraft, removeDraft, profile, saveProfile, reload, version, run, fail, busy }}
+				value={{ token, account: state.session.account, publisher: publisherName(profile.name, state.session.login), verified: state.session.verified === true, uploads: list, projects, drafts, saveDraft, removeDraft, profile, saveProfile, reload, version, run, fail, busy }}
 			>
 				{children}
 			</StudioContext.Provider>

@@ -7,9 +7,13 @@
 /// has none; the level primes TNT drawing its turn, and on a short fuse, as an explosion primes
 /// it, a fuse under 30 next, and nothing where the game rule `tnt_explodes` is off; and an
 /// explosion reaching TNT leaves it air and primes it, owned by who's behind the explosion, on a
-/// short fuse.
+/// short fuse. Where TNT may only take so long of each tick, each has one turn a round, however many
+/// ticks it takes, goes just as it would with a turn each tick, is pushed while it waits, and is
+/// shown to its viewers floating where it is meanwhile; and the rescue journal keeps it as a save
+/// does.
 module test.tnt
 
+import nbt.snbt.{parse}
 import nbt.tag.{Tag}
 import random.legacy.{LegacyRandom}
 import random.taped.{TapedRandom}
@@ -17,15 +21,22 @@ import rig.registries.{load_vanilla}
 import server.chunk_jobs.{ChunkContext, Loaded}
 import server.level.{Dropped, Level, SPAWN_RADIUS}
 import server.log.{Entry}
-import registry.registries.{Registries}
+import registry.components.{ItemCodecs}
+import registry.registries.{Registries, builtin_registries}
 import std.java.math.{cos, sin}
+import std.time.{Instant}
 import storage.chunk.{ChunkFormat}
+import test.cal_1448.{NoWear}
 import world.body.{BodyFacts, EntitySound}
 import world.chunk.{BlockStates}
+import world.entities.{DeferredEntityItem, Entities, materialize_deferred_entity_tags}
 import world.entity_data.{TNT_FUSE}
+import world.experience_orb.{Follower}
 import world.explosion.{Calculator, Explosion, Interaction, blow_blocks, blown_places}
 import world.flat.{FlatBlocks, FlatChunk, FlatWorld}
+import world.item_tracker.{Sent, Tracker}
 import world.level_writer.{UPDATE_ALL}
+import world.living.{LivingFacts}
 import world.loot.{Loot}
 import world.movement.{MovementStates}
 import world.pos.{ChunkPos}
@@ -239,6 +250,189 @@ fn blown(f: Facts, r: Registries) {
     }
 }
 
+// Six TNT, each with its own turn and height, in one chunk that ticks, and two where nothing does.
+fn six(f: Facts) -> Entities {
+    var es = Entities.new()
+    for i in 0..6 {
+        var p = PrimedTnt.primed(10 + i, 100 + i64(i), 1.5 + f64(i) * 2.0, -58.0 + f64(i) * 1.7, 4.5, f64(i) * 0.15, none, tnt_state(f), tnt_tag())
+        p.set_fuse(60 + i)
+        es.add_tnt(p)
+    }
+    // Two far off, where nothing ticks, which never have a turn and hold up nobody else's.
+    for i in 16..18 {
+        es.add_tnt(PrimedTnt.primed(i, 90 + i64(i), 5000.5, -58.0, 4.5, 0.0, none, tnt_state(f), tnt_tag()))
+    }
+    return es
+}
+
+// A tick of what's in `es`, by the faster loop where `fast`: how many of `six` had their turn, by their fuses.
+fn tick_all(f: Facts, m: MovementStates, t: BodyFacts, lf: LivingFacts, codecs: ItemCodecs, fast: bool, es: mut Entities, level: mut Level) -> i32 {
+    var before = List<i32>()
+    for i in 0..6 {
+        before.push(if es.contains(10 + i) { fuse_of(es, 10 + i) } else { 0 })
+    }
+    var sounds = List<EntitySound>()
+    es.begin_tick()
+    loop {
+        // As `tick_items_fast` and as `tick_one` find who's next.
+        if fast {
+            if es.skip_and_peek_fast(u64.MAX, level, List<Follower>(), false, codecs) == none {
+                break
+            }
+        } else {
+            es.skip_idle(u64.MAX, level, List<Follower>())
+        }
+        if not es.tick_next_live(u64.MAX, f, m, t, lf, NoWear {}, mut level, -64, false, List<Follower>(), mut sounds, none) {
+            break
+        }
+    }
+    es.end_tick()
+    var turns = 0
+    for i in 0..6 {
+        let now = if es.contains(10 + i) { fuse_of(es, 10 + i) } else { 0 }
+        turns += before[usize.wrap(i)] - now
+    }
+    return turns
+}
+
+fn fuse_of(es: Entities, id: i32) -> i32 {
+    let Tag.Compound(m) = es.saved(id) else panic("not a compound")
+    let Tag.Short(fuse) = m["fuse"] else panic("no fuse")
+    return i32(fuse)
+}
+
+// Where TNT has no time but for one turn a tick, a round of six takes six ticks: each has one turn
+// in it, in their order, and after each round they're all just as after a tick with no limit,
+// pushed alike between, till they've all gone off.
+fn takes_turns(f: Facts, r: Registries, codecs: ItemCodecs, fast: bool) {
+    var level = flat_level(f, r)
+    let m = MovementStates.new(f)
+    let t = BodyFacts.new(f)
+    let lf = LivingFacts.new(f)
+    var free = six(f)
+    var held = six(f)
+    held.tnt_least = 0
+    held.tnt_limit = some((unsafe { Instant.now() }, 0u64))
+    var left = 6
+    var rounds = 0
+    while left > 0 {
+        rounds += 1
+        check(rounds <= 65, "{left} TNT left after round {rounds}")
+        check(tick_all(f, m, t, lf, codecs, fast, mut free, mut level) == left, "one missed its turn with no limit")
+        for step in 0..left {
+            check(tick_all(f, m, t, lf, codecs, fast, mut held, mut level) == 1, "round {rounds}: more or less than one had a turn in tick {step}")
+            // As an explosion does, while some of them wait.
+            if rounds == 20 and step == 2 {
+                for i in 0..6 {
+                    check(held.push_tnt_free(10 + i, 0.3, 0.4, -0.1), "waiting TNT wasn't pushed")
+                }
+            }
+        }
+        if rounds == 20 {
+            // Those that had their turn were pushed after it, and the rest before theirs.
+            free = held.copy()
+            free.tnt_limit = none
+        }
+        left = 0
+        for i in 0..6 {
+            check(free.contains(10 + i) == held.contains(10 + i), "round {rounds}: one's gone and not the other")
+            if free.contains(10 + i) {
+                left += 1
+                let (a, b) = (free.saved(10 + i).to_snbt(), held.saved(10 + i).to_snbt())
+                check(a == b, "round {rounds}: it's {b}, and with no limit {a}")
+            }
+        }
+    }
+    check(fuse_of(held, 16) == 80, "TNT in no chunk that ticks burned")
+    check(rounds == 65, "they had all gone off after {rounds} rounds")
+}
+
+// What a viewer is sent of TNT whose turns come ticks apart: in the first tick any waits, whether
+// it does or not, that it has no gravity, no motion and a long fuse, then only where it goes; and
+// once none has waited for a second, all of that as it is. The last of the six is in a chunk that no
+// longer ticks by then.
+fn shows_waiting(f: Facts, r: Registries, codecs: ItemCodecs, fast: bool, id: i32) {
+    var level = flat_level(f, r)
+    let m = MovementStates.new(f)
+    let t = BodyFacts.new(f)
+    let lf = LivingFacts.new(f)
+    var es = six(f)
+    es.tnt_least = 0
+    let i = id - 10
+    let p = PrimedTnt.primed(id, 100 + i64(i), 1.5 + f64(i) * 2.0, -58.0 + f64(i) * 1.7, 4.5, f64(i) * 0.15, none, tnt_state(f), tnt_tag())
+    var tr = Tracker.of_tnt(p.body, none)
+    tr.seen_by.push(1)
+    var told = List<String>()
+    var turns = 0
+    for tick in 0..60 {
+        if tick == 6 {
+            es.tnt_limit = some((unsafe { Instant.now() }, 0u64))
+        } else if tick == 30 {
+            es.tnt_limit = none
+        } else if tick == 49 and i == 0 {
+            // It lies still by now, so it's pushed as an explosion would, for a motion to show.
+            check(es.push_tnt_free(id, 0.3, 0.4, -0.1), "TNT wasn't pushed")
+        }
+        _ = tick_all(f, m, t, lf, codecs, fast, mut es, mut level)
+        // The six have their turns in their order, one a tick.
+        let waits = tick >= 6 and tick < 30 and tick % 6 != i
+        check(es.tnt_still(id) == waits, "tick {tick}: it has a turn, or waits, and isn't taken so")
+        check(es.tnt_quiet(id) == (waits and tick > 6), "tick {tick}: it's sent, or isn't, as it waits")
+        if es.tnt_quiet(id) {
+            continue
+        }
+        turns += 1
+        var out = List<Sent>()
+        let (handled, packed) = es.track_tnt_send(id, mut tr, i == 0 or tick < 40, true, mut out)
+        check(handled, String("TNT wasn't tracked"))
+        let sent = (packed ?? List<u8>()).len()
+        var what = String()
+        for s in out {
+            what = match s {
+                Sent.Motion(x, y, z) => "{what} motion {x == 0.0 and y == 0.0 and z == 0.0}",
+                Sent.Velocity(_, _, _) => "{what} velocity",
+                Sent.Dirty => "{what} data {sent}",
+                _ => "{what} place",
+            }
+        }
+        if not what.is_empty() and (told.is_empty() or told[told.len() - 1] != what) {
+            told.push(what)
+        }
+    }
+    check(turns == if i == 0 { 40 } else { 41 }, "it was sent {turns} times")
+    // As it's primed; as the first waits, where the last hasn't moved in that tick; as it waits; as
+    // its turns are every tick again; then the same as any, or nothing where it doesn't tick.
+    let first = if i == 0 { " place motion true data 9" } else { " motion true data 9" }
+    var want: List<str> = [" motion false place data 4", first, " place", " motion false place data 7"]
+    if i == 0 { want.push(" motion false place data 4") }
+    check(told.len() == want.len(), "its viewer is told {told}")
+    for k in 0..want.len() {
+        check(told[k] == want[k], "its viewer is told {told}")
+    }
+}
+
+// The rescue journal's copy of TNT is written as its save, whatever it holds; and what it can't
+// copy, a name or a rider with it, is left to be saved whole.
+fn journaled(f: Facts) {
+    var es = Entities.new()
+    let tags = ["\{\}", "\{fuse:12s,Motion:[0.1d,-0.3d,0.25d],Fire:30s,Air:120s,fall_distance:3.5d,OnGround:1b,Invulnerable:1b,PortalCooldown:7,NoGravity:1b,explosion_power:9.5f,owner:[I;1,2,3,4],Rotation:[30f,-12f],UUID:[I;5,6,7,8]\}", "\{fuse:3s,Glowing:1b,Silent:1b,Tags:[\"a\"],CustomName:\"b\"\}"]
+    var lines = List<Entry>()
+    var copied = 0
+    for i in 0..tags.len() {
+        let id = 20 + i32.wrap(i)
+        var tag = compound(parse(String(tags[i]))!)
+        tag.insert(String("Pos"), Tag.List([Tag.Double(1.25 + f64(i32.wrap(i))), Tag.Double(-57.5), Tag.Double(3.0)]))
+        es.add_tnt(PrimedTnt.loaded(id, 7, tag, tnt_state(f), tnt_tag(), mut lines) ?? panic("TNT {i} didn't load"))
+        let item = es.journal_deferred_item(id) ?? panic("TNT {i} isn't journaled")
+        if let DeferredEntityItem.Tnt(_) = item {
+            copied += 1
+        }
+        let kept = materialize_deferred_entity_tags([item])
+        check(kept.len() == 1 and kept[0].to_snbt() == es.saved(id).to_snbt(), "TNT {i} is journaled as {kept[0].to_snbt()} and saved as {es.saved(id).to_snbt()}")
+    }
+    check(copied == 2, "{copied} of the TNT were copied, not all but the one with a name")
+}
+
 pub fn main() {
     let loaded = load_vanilla()!
     let r = loaded.registries.copy()
@@ -253,5 +447,11 @@ pub fn main() {
     saves(f)
     priming(f, r)
     blown(f, r)
+    let codecs = ItemCodecs.new(Shared(Registries { synced: [], builtin: builtin_registries() }))
+    for fast in [true, false] {
+        takes_turns(f, r, codecs, fast)
+        for id in [10, 15] { shows_waiting(f, r, codecs, fast, id) }
+    }
+    journaled(f)
     println("ok")
 }

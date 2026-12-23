@@ -52,7 +52,7 @@ import nbt.tag.{Tag}
 import resources.identifier.{Identifier}
 import world.digging.{kept_id}
 import server.log.{Entry}
-import world.body.{Body, BodyFacts, EntitySound, PROJECTILE_PORTAL_DELAY, bool_or, int_or, short_or}
+import world.body.{Body, BodyFacts, EntitySound, PROJECTILE_PORTAL_DELAY, bool_or, byte_or, int_or, short_or}
 import world.uuids.{uuid_of, uuid_tag}
 import world.clip.{BlockHit, clip_including_border}
 import world.collision.{Aabb, CollisionBlocks}
@@ -63,6 +63,7 @@ import world.inside.{Acted, BlockEffect, Collector, EXTINGUISH, FIRE_IGNITE, FRE
 import world.pos.{BlockPos}
 import world.event_source.{EventSource}
 import world.loot.{LootEntity, nonliving_snapshot}
+import world.menu.{is_empty_stack}
 import world.movement.{Mover, MovementStates}
 import worldgen.facts.{Facts}
 
@@ -143,6 +144,9 @@ pub struct ArrowHit {
     pub z: f64
     pub player: bool
     pub redirect: bool = false
+    /// Whether plugins let it land already, so it isn't asked about again as it's delivered to
+    /// another owner (CAL-2763).
+    pub asked: bool = false
 }
 
 // Only earlier hits in this collision can change the queued attack. The live
@@ -278,6 +282,10 @@ pub struct Arrow {
     /// `KILLED_BY_ARROW` (CAL-164); both none till it pierces.
     pub pierced: List<i32>? = none
     pub pierced_killed: List<LootEntity>? = none
+    /// What plugins had it fly past, by ID, which it doesn't meet again, `projectile_hit`; and
+    /// whether they had it fly past all it met this step, so its steps go on (CAL-2763).
+    pub passed: List<i32>? = none
+    pub flies_on: bool = false
     /// Whether it's a thrown trident, `ThrownTrident` (CAL-200), and whether it's dealt its damage,
     /// `dealtDamage`, as a hit or 5 ticks in the ground makes it, after which it hits nothing.
     pub trident: bool = false
@@ -597,18 +605,23 @@ impl Arrow {
             self.last_state = state
             self.in_block = some(tag["inBlockState"].copy())
         }
-        self.shake = int_or(tag, "shake", 0) & 255
+        self.shake = i32(byte_or(tag, "shake", 0i8)) & 255
         self.set_in_ground(bool_or(tag, "inGround"))
         self.base_damage = 2.0
         if tag.contains("damage") {
             self.base_damage = tag["damage"].number_double() ?? 2.0
         }
         // `AbstractArrow.readAdditionalSaveData` reads `pickup` with `Pickup.LEGACY_CODEC`, a
-        // byte, so a wider number is cut to its low byte before `byOrdinal` drops what's past 2.
-        let pickup = i32(if tag.contains("pickup") { tag["pickup"].byte_value() ?? 0i8 } else { 0i8 })
+        // byte through `Number.byteValue`: truncate toward zero, then keep the low 8 bits before
+        // `byOrdinal` drops what's past 2.
+        let pickup = if tag.contains("pickup") {
+            if let n = tag["pickup"].number_int() { i32(i8.wrap(n)) } else { 0 }
+        } else {
+            0
+        }
         self.pickup = if pickup >= 0 and pickup <= 2 { pickup } else { DISALLOWED }
         self.set_flag(CRIT_FLAG, bool_or(tag, "crit"))
-        self.data.set(PIERCE_LEVEL, Value.Byte(i8.wrap(int_or(tag, "PierceLevel", 0))))
+        self.data.set(PIERCE_LEVEL, Value.Byte(byte_or(tag, "PierceLevel", 0i8)))
         self.sound = if self.trident { String(TRIDENT_HIT_GROUND) } else { hit_sound() }
         if tag.contains("SoundEvent") {
             if let Tag.Str(name) = tag["SoundEvent"] {
@@ -721,12 +734,14 @@ impl Arrow {
         self.update_color()
     }
 
-    /// What it's picked up as set, `setPickupItemStack` (CAL-498): `stack`, or its default for
-    /// nothing, `getDefaultPickupItem`; an arrow's colour with it, `Arrow.setPickupItemStack`.
+    /// What it's picked up as set, `setPickupItemStack` (CAL-498): `stack`, or its default where
+    /// that's nothing, an empty stack included, `getDefaultPickupItem`; an arrow's colour with it,
+    /// `Arrow.setPickupItemStack`.
     pub fn set_pickup_item(mut self, stack: Tag?) {
+        let default = if self.trident { trident_item() } else if self.spectral { spectral_item() } else { default_item() }
         self.item = match stack {
-            some(st) => st.copy(),
-            none => if self.trident { trident_item() } else if self.spectral { spectral_item() } else { default_item() },
+            some(st) => if is_empty_stack(st.copy()) { default } else { st.copy() },
+            none => default,
         }
         self.update_color()
     }
@@ -905,13 +920,14 @@ impl Arrow {
     /// it (CAL-167): its fire up to 20 ticks, and its freezing gone, `clearFreeze`.
     pub fn kindle(mut self) {
         self.body.ignite_for(20)
+        _ = self.body.set_frozen(0)
         self.data.set(TICKS_FROZEN, Value.Number(0))
     }
 
     /// Whether it may hit the entity `id`, a player or not, as `canHitEntity` asks past its being
     /// alive and pickable: not a player where its owner's a player who may not harm them, as
     /// `harms_players` says, `canHarmPlayer`; not its owner while it hasn't left them,
-    /// `isPassengerOfSameVehicle`; nor what it's pierced.
+    /// `isPassengerOfSameVehicle`; nor what it's pierced, or `passed`.
     pub fn may_hit(self, id: i32, player: bool, owner: OwnerView?, harms_players: bool) -> bool {
         if let o = owner {
             if player and o.player and not harms_players {
@@ -922,6 +938,11 @@ impl Arrow {
             }
         }
         if let ids = self.pierced {
+            if ids.contains(id) {
+                return false
+            }
+        }
+        if let ids = self.passed {
             if ids.contains(id) {
                 return false
             }
@@ -1342,7 +1363,7 @@ impl Arrow {
     fn should_fall<B: CollisionBlocks>(self, f: Facts, m: MovementStates, blocks: B) -> bool {
         let (x, y, z) = (self.body.x, self.body.y, self.body.z)
         let b = Aabb { min_x: x - 0.06, min_y: y - 0.06, min_z: z - 0.06, max_x: x + 0.06, max_y: y + 0.06, max_z: z + 0.06 }
-        return self.in_ground() and m.colliders(f, blocks, b, Mover.empty()).is_empty()
+        return self.in_ground() and not m.has_collider(f, blocks, b, Mover.empty())
     }
 
     // `startFalling`: out of the ground, its motion each way cut to up to a fifth, drawn in turn,
@@ -1458,22 +1479,28 @@ impl Arrow {
                 BlockEffect.Apply(kind) => {
                     if kind == FIRE_IGNITE {
                         if self.body.fire_ignite(false, 0) {
+                            _ = self.body.set_frozen(0)
                             self.data.set(TICKS_FROZEN, Value.Number(0))
                         }
                     } else if kind == LAVA_IGNITE {
                         self.body.ignite_for(300)
+                        _ = self.body.set_frozen(0)
                         self.data.set(TICKS_FROZEN, Value.Number(0))
                     } else if kind == EXTINGUISH {
                         self.body.put_out()
                     } else if kind == FREEZE {
                         // `InsideBlockEffectType.FREEZE` (D698): a tick more frozen, up to 140,
-                        // where its type isn't freeze immune, `canFreeze` (CAL-1354).
+                        // where its type isn't freeze immune and it isn't on fire, `canFreeze`
+                        // (CAL-1354). Below 0, as a save can have it, is counted up too, and not
+                        // saved.
                         self.body.in_powder_snow = true
-                        if t.can_freeze(self.type_name()) {
+                        if t.can_freeze(self.type_name()) and not self.body.burning(false) {
                             let frozen = (self.data.number(TICKS_FROZEN) + 1).min(140)
+                            _ = self.body.set_frozen(frozen)
                             self.data.set(TICKS_FROZEN, Value.Number(frozen))
                         }
                     } else {
+                        _ = self.body.set_frozen(0)
                         self.data.set(TICKS_FROZEN, Value.Number(0))
                     }
                 },

@@ -86,22 +86,22 @@ capabilities = ["files", "net_http"]
 
 Por padrão, um plugin recebe todas as capacidades que solicita, a menos que o operador as liste em `deny` em `plugins/capabilities.toml`.
 
-Com `require-trusted-plugins=true` em `calcite.properties`, só 9 das 28 capacidades são concedidas mediante solicitação, como `files`. As outras 19, como `providers`, `console` ou `net_http`, também precisam ser concedidas pelo operador em `plugins/capabilities.toml`:
+Com `require-trusted-plugins=true` em `calcite.properties`, só 9 das 31 capacidades são concedidas mediante solicitação, como `files`. As outras 22, como `providers`, `console` ou `net_http`, também precisam ser concedidas pelo operador em `plugins/capabilities.toml`:
 
 ```toml
 [plugins.notes]
 grant = ["net_http"]
 ```
 
-Nesse modo, um ID em `trusted-plugins` as recebe sem uma concessão, exceto as seis que sempre precisam de uma. A [referência](../../../../../docs/plugins/api/README.md#capabilities) indica quais são concedidas mediante solicitação, e [Capacidades e orçamentos](../../docs/plugins/capabilities-and-budgets.md) tem as regras. Sem o modo estrito, o servidor registra no log da inicialização quais das 17 um plugin recebeu sem uma concessão.
+Nesse modo, um ID em `trusted-plugins` as recebe sem uma concessão, exceto as que sempre precisam de uma. A [referência](../../../../../docs/plugins/api/README.md#capabilities) indica quais são concedidas mediante solicitação, e [Capacidades e orçamentos](../../docs/plugins/capabilities-and-budgets.md) tem as regras. Sem o modo estrito, o servidor registra no log da inicialização quais dessas capacidades um plugin recebeu sem uma concessão.
 
 ## Versões {#versions}
 
-A ABI está na versão 1.11. Um plugin compilado para `calcite_v1` carrega em qualquer Calcite com a versão maior 1 da ABI: o servidor verifica só a versão maior de `api_version`, então `"1.0"` serve para todo plugin. Versões menores apenas adicionam funções, eventos e provedores, e a referência dá a versão em que cada um entrou. Em um servidor mais antigo, uma função mais nova retorna `unsupported`, então um plugin verifica `has_feature` ou `abi_version` antes de depender de uma. Os IDs são resolvidos pelo nome no carregamento, nunca compilados no código, então os plugins continuam funcionando entre atualizações do Minecraft.
+A ABI está na versão 1.21. Um plugin compilado para `calcite_v1` carrega em qualquer Calcite com a versão maior 1 da ABI: o servidor verifica só a versão maior de `api_version`. A loja de plugins recusa um plugin WASM que chame uma função mais nova que o seu `api_version`, então informe a versão em que entrou a mais nova que você usa. Versões menores apenas adicionam funções, eventos e provedores, e a referência dá a versão em que cada um entrou. Em um servidor mais antigo, uma função mais nova retorna `unsupported`, então um plugin verifica `has_feature` ou `abi_version` antes de depender de uma. Os IDs são resolvidos pelo nome no carregamento, nunca compilados no código, então os plugins continuam funcionando entre atualizações do Minecraft.
 
 ## Status {#status}
 
-As páginas descrevem a ABI 1.11. O host ainda não implementa todas as funções nem dispara todos os eventos. Uma função que ele não implementa retorna `unsupported`, e cada página diz em uma linha quais de suas chamadas, eventos e provedores ainda não funcionam.
+As páginas descrevem a ABI 1.21. O host ainda não implementa todas as funções nem dispara todos os eventos. Uma função que ele não implementa retorna `unsupported`, e cada página diz em uma linha quais de suas chamadas, eventos e provedores ainda não funcionam.
 
 ## Páginas {#pages}
 

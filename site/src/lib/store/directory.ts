@@ -10,8 +10,7 @@ export type Target = (typeof TARGETS)[number];
 
 /** Each capability a plugin may ask for, and who gets it with require-trusted-plugins on: whoever
  *  asked, a trusted plugin, or only a plugin the server's owner grants it. tools/check_docs.calx
- *  holds this list, the texts in every language and entry-v1.schema.json to
- *  src/plugin/capabilities.calx. */
+ *  holds this list and the texts in every language to src/plugin/capabilities.calx. */
 export const CAPABILITIES = {
 	events: 'asked',
 	commands: 'asked',
@@ -41,6 +40,9 @@ export const CAPABILITIES = {
 	mine_from_origin: 'owner',
 	mining_observer: 'owner',
 	visibility_control: 'owner',
+	whole_world: 'trusted',
+	data_folder: 'trusted',
+	hold_tick: 'trusted',
 } as const;
 export type Capability = keyof typeof CAPABILITIES;
 
@@ -88,6 +90,8 @@ export interface Entry {
 	links?: { homepage?: string; source?: string; issues?: string };
 	/** The release's notes. */
 	notes?: string;
+	/** Who published it, as the directory knew them then. The pages show the publisher's name now instead. */
+	creator?: { provider: 'github'; account_id: string; login?: string; name?: string };
 	submission: 'manual' | 'byo_ci';
 	provenance_badge?: 'Verified CI Build';
 	api_version: string;

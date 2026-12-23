@@ -38,9 +38,6 @@
 /// each, as the rig's agent writes vanilla's with `trace`, to line their moves up (CAL-159);
 /// with `--entity-controls` too, each mob's line goes on with its move and look controls, as the
 /// agent's `controls` writes them (CAL-180).
-/// `--live-region-actors` enables read-only world actors and prints phase timings at exit.
-/// Gameplay still runs on the coordinator. Pass the flag again to exercise actors in replay
-/// (D21, D52).
 ///
 /// `--contain-test DIRECTIVES` panics inside the jobs whose panics are contained, as
 /// `server.contain` lists them, for the crash rig (CAL-1046).
@@ -76,42 +73,51 @@ import server.boot.{Boot, cache_key, cache_key_prefix, cache_path, cleanup_stale
 import server.lifecycle.{has_foreign_entries, world_lifecycle_with}
 import plugin.bundle.{may_have_plugins}
 import plugin.capabilities.{Budgets, parse_trusted}
-import plugin.clocks.{CPU_MARK}
+import plugin.clocks.{CPU_MARK, FRESH_MARK}
+import plugin.isolation.{hang_limit, hold_start_ns, hold_tick_ms, tick_wait_ns}
 import plugin.loader.{Notice, PluginHost, ReloadAsked, Settings, WarmPlugins}
 import plugin.storage_instance.{PinnedRecovery, StorageFactory}
 import plugin.wasm.{PinnedSidecar, WasmConfig}
 import plugin.wasm_sidecar.{beside_server}
-import plugin.escape.{escaped}
+import plugin.escape.{escaped_path}
 import plugin.notices.{entries, ops_chat}
 import plugin.pack.{describe, pack_plugin, warning}
 import server.config.{CalciteConfig, default_text}
 import server.heartbeat.{DEFAULT_URL as HEARTBEAT_URL, Heartbeat, ID_FILE as HEARTBEAT_ID_FILE, INITIAL_DELAY_MS as HEARTBEAT_INITIAL_DELAY_MS, INTERVAL_MS as HEARTBEAT_INTERVAL_MS, send_once as heartbeat_send_once, suppressed_by_env as heartbeat_suppressed_by_env}
-import server.i18n.{Locale, console_after_crash, console_bad_port, console_cant_listen, console_eula_hint, console_heartbeat, console_mgmt_cant_start, console_overload, console_services_env, console_stopping, log_launch_updated_failed, log_anti_xray_fake_ores_bad, log_launch_upgraded, log_restart_ip_change_failed, log_restart_ip_change_lost, log_restart_ip_changed, log_restart_ip_port_change_failed, log_restart_ip_port_changed, log_restart_ip_unknown, log_restart_mgmt_failed, log_restart_port_change_failed, log_restart_port_changed, updater_empty_restarting, updater_handoff_received, updater_restart_resuming, updater_start_rollback_failed, updater_start_rolled_back, updater_waiting_empty, updater_waiting_restart}
-import server.i18n.{log_local_identity_inactive, log_plugins_restore_aside, log_plugins_restore_aside_stuck, log_plugins_restore_kept, log_plugins_restore_not_done, log_plugins_restore_sessions_dropped, log_plugins_restore_stuck, log_plugins_restore_waiting, log_plugins_restore_waiting_held, log_plugins_restored, log_restart_plugin_state, log_threads, pack_done, pack_failed}
+import server.i18n.{Locale, console_after_crash, console_bad_port, console_cant_listen, console_eula_hint, console_heartbeat, console_mgmt_cant_start, console_services_env, console_stopping, log_launch_updated_failed, log_anti_xray_fake_ores_bad, log_launch_upgraded, log_restart_ip_change_failed, log_restart_ip_change_lost, log_restart_ip_changed, log_restart_ip_port_change_failed, log_restart_ip_port_changed, log_restart_ip_unknown, log_restart_mgmt_failed, log_restart_port_change_failed, log_restart_port_changed, updater_empty_restarting, updater_handoff_received, updater_restart_resuming, updater_start_rollback_failed, updater_start_rolled_back, updater_waiting_empty, updater_waiting_restart}
+import render.command.{read_job, run as run_render}
+import server.i18n.{log_local_identity_inactive, log_parallel_regions_option, log_plugins_restore_aside, log_plugins_restore_aside_stuck, log_plugins_restore_kept, log_plugins_restore_not_done, log_plugins_restore_sessions_dropped, log_plugins_restore_stuck, log_plugins_restore_waiting, log_plugins_restore_waiting_held, log_plugins_restored, log_restart_plugin_state, log_threads, pack_done, pack_failed}
+import server.profiler_ui.{overload_entries}
 import server.threads.{here as thread_plan}
+import server.build_info.{BUILD_COMMIT}
+import server.profile_facts.{BuildFacts, start_settings}
+import std.build_info.{build_info}
 import server.updater.{RestartWay, StagedUpdate, UpdateEvent, UpdateMsg, Updater, http_get_bytes as updater_http_get_bytes, is_hot, matches_running_build, restart_after_wait, restart_way, rollback_binary, run_wasm_upgrade_probe, settle_update}
 import server.i18n.{updater_restart_busy}
-import server.i18n.{log_anti_seed_cracker, log_seed_key_made, log_seed_key_no_random, log_seed_key_not_saved, log_seed_key_unreadable, log_seed_key_unusable}
+import server.i18n.{log_anti_seed_cracker, log_open_files_few, log_seed_key_made, log_seed_key_no_random, log_seed_key_not_saved, log_seed_key_unreadable, log_seed_key_unusable}
 import server.plugin_set.{BACKUPS, PluginPaths, RestoreProblem, restore_at_boot, restore_pending, rollback_point}
 import plugin.manifest.{id_problem}
 import server.plugin_store.{StoreLine, changed_since, installed_plugins, reload_lines, rollback_hint}
 import server.configuration.{CodeOfConduct, Configuration, ResourcePack, read_codes, resource_pack, server_links}
 import server.plugin_resource_pack.{settings as plugin_resource_pack_settings}
-import server.i18n.{log_boxes_unread, log_plugin_resource_pack}
+import server.i18n.{log_plugin_resource_pack}
+import server.saved_guards.{read_saved_guards}
 import server.console.{ConsoleInput, ConsoleReader, StopNote}
 import server.dashboard.{ToConsole, can_draw, place_of}
 import server.link.{FileRead, Link, run_http_helper as link_run_http_helper}
 import server.log.{Accounts, Card, Entry, Level, Log, Look, OverloadTracker, Style}
 import server.management.{Job, Management, ToManagement, load_tls_keystore, origins_of, tls_keystore_password, valid_secret}
 import server.rpc.{notification}
-import server.network.{LoginSettings, Network, ReadyFacts, StatusInfo, ready_facts}
+import server.network.{LoginSettings, Network, ReadyFacts, StatusInfo, TICK_READS_WAIT_NANOS, ready_facts}
 import server.functions.{FunctionFiles}
 import server.flat_settings.{FlatSettings}
 import server.play.{World, WorldState, level_random_seed, noise_settings_of, parse_seed, random_seed}
 import server.pregen.{Task as PregenTask, saved_id as pregen_id, saved_tasks}
+import server.profiler.{STEP_LOOP_END, STEP_SWEEP}
 import server.properties.{ServerProperties, load, new_secret, settled}
 import server.eula.{EULA_LINK, read_eula}
-import server.options.{HELP, Options, parse, split}
+import server.open_files.{FEW_FILES, raise_open_files}
+import server.options.{HELP, Options, parallel_regions, parse, split}
 import server.query.{Query, QueryInfo}
 import server.rcon.{Rcon}
 import server.restart.{Adoption, QueryPlace, RconPlace, Restarter, adopt_control, program_path, receive, receive_prewarmed}
@@ -138,6 +144,7 @@ import std.io.{flush as io_flush, write as io_write}
 import std.term.{cooked, raw}
 import std.process.{Command, exit, processors}
 import std.signal.{Signal, handle, take}
+import std.stacks.{thread_id}
 import std.thread.{Task, set_name as thread_name, sleep as thread_sleep}
 import server.crash_keeper.{start_keeper}
 import std.time.{Instant, Timestamp}
@@ -176,7 +183,7 @@ import world.recipes.{Recipes}
 import world.spawn.{DEFAULT_RESPAWN_RADIUS}
 import world.spawners.{SpawnRules, TraderData, trader_id}
 import world.stopwatches.{Stopwatches, stopwatches_id}
-import world.guards.{GuardSet, guards_id, load_guards}
+import world.guards.{GuardSet}
 import world.raids.{RaidSeeds, Raids, raids_id}
 import world.tickets.{TicketStorage, saved_id as tickets_id}
 import world.weather.{Weather, saved_id as weather_id}
@@ -710,6 +717,47 @@ fn flag(arguments: List<String>, name: String) -> String? {
         }
     }
     return none
+}
+
+// How many regions there were and how long the tick's parts took, for the benchmark and the lockstep
+// check, which ask for it with `CALCITE_REGION_REPORT`.
+fn region_report(network: Network) -> String? {
+    return if variable("CALCITE_REGION_REPORT") != none { network.live_actor_report() } else { none }
+}
+
+// The same report while the server runs, every `every` nanoseconds, with how long the ticks since
+// the last one took. A long run asks for it with more than 1 second in `CALCITE_REGION_REPORT`.
+struct RunningReport {
+    every: u64
+    next: u64
+    took: List<u64> = []
+}
+
+impl RunningReport {
+    fn asked(now: u64) -> RunningReport? {
+        let every = (u64.parse(variable("CALCITE_REGION_REPORT") ?? String()) ?? 0) * 1000000000
+        if every < 2000000000 {
+            return none
+        }
+        return some(RunningReport { every: every, next: now + every })
+    }
+
+    // Counts the tick that ended at `now` and took `took`, and gives the report if it's due.
+    fn tick(mut self, now: u64, took: u64, network: Network) -> String? {
+        self.took.push(took)
+        if now < self.next {
+            return none
+        }
+        self.next = now + self.every
+        self.took.sort()
+        let n = self.took.len()
+        let median = f64.nearest(self.took[n / 2]) / 1000000.0
+        let p99 = f64.nearest(self.took[n * 99 / 100]) / 1000000.0
+        let worst = f64.nearest(self.took[n - 1]) / 1000000.0
+        let times = "{n} ticks, median {median:.1} ms, p99 {p99:.1} ms, worst {worst:.1} ms"
+        self.took.clear()
+        return some("Region report: {times}, {network.live_actor_report() ?? "no live regions"}")
+    }
 }
 
 // A link replaying the input log at `path`, which fails if it can't be read or isn't one.
@@ -1736,10 +1784,10 @@ fn world_state_of(folder: WorldFolder?, world: World, rules: Rules, props: Serve
     // Then what plugins guard in each, before any of it ticks.
     var guards = List<List<(String, GuardSet)>>()
     for d in world.dims {
-        var unread = List<String>()
-        guards.push(if let root = saved_root(folder, some(d.id.copy()), guards_id(), mut link, mut out) { load_guards(root, mut unread) } else { [] })
-        let (at, loc) = (d.id.to_string(), out.locale())
-        for id in unread { out.write("ServerMain", Level.Error, log_boxes_unread(Locale.En, id, at), Look.Words(log_boxes_unread(loc, id, at))) }
+        var lines = List<Entry>()
+        let files = if let f = folder { some(SavedFiles.dimension(f, d.id.copy(), mut lines)) } else { none }
+        guards.push(read_saved_guards(files, d.id.to_string(), out.locale(), mut link, mut lines))
+        for e in lines { main_log(mut out, e) }
     }
     var scoreboard = Scoreboard.fresh()
     if let root = saved_root(folder, none, scoreboard_id(), mut link, mut out) {
@@ -1877,21 +1925,43 @@ pub fn serve_with_packet_encoders(packet_encoders: usize?) ! String {
         let loc = Locale.detect_system()
         match pack_plugin(folder.copy()) {
             ok((path, count, over)) => {
-                println(pack_done(loc, count, escaped(path)))
+                println(pack_done(loc, count, escaped_path(path)))
                 for limit in over {
                     eprintln(warning(loc, limit))
                 }
                 exit(0)
             },
             err(e) => {
-                eprintln(pack_failed(loc, escaped(folder), describe(loc, e)))
+                eprintln(pack_failed(loc, escaped_path(folder), describe(loc, e)))
                 exit(1)
             },
         }
     }
+    // A saved world drawn from above into a PNG, ending with status 1 if it can't be. It opens no
+    // log and starts no server (CAL-2496).
+    if arguments.contains("--render") {
+        let loc = Locale.detect_system()
+        let drawn = match read_job(loc, arguments, parts.vanilla) {
+            ok(job) => run_render(loc, job),
+            err(why) => {
+                eprintln(why)
+                exit(1)
+            },
+        }
+        for line in drawn.lines {
+            println(line)
+        }
+        if let why = drawn.failed {
+            eprintln(why)
+            exit(1)
+        }
+        exit(0)
+    }
     // With `crash-guard`, the process started supervises the server, which it starts as a
     // process of its own and starts again after a crash (CAL-1038).
     if supervises(arguments) {
+        // The supervisor has every player's connection too.
+        _ = raise_open_files()
         supervise(program_path(none), args())
     }
     let replaying = flag(arguments, "--replay")
@@ -1966,6 +2036,22 @@ fn absolute_path(path: String) -> String {
     return match absolute(path.copy()) {
         ok(p) => p,
         err(_) => path.copy(),
+    }
+}
+
+// What this program was built from. A release has its commit stamped in just before it's built, which
+// leaves the checkout changed though the code is the commit's.
+fn built_from() -> BuildFacts {
+    let b = build_info()
+    let stamped = BUILD_COMMIT.len() > 0
+    return BuildFacts {
+        commit: if stamped { String(BUILD_COMMIT) } else { b.commit.copy() },
+        branch: b.branch.copy(),
+        changed: b.changed and not stamped,
+        built_ms: b.built_ms,
+        release: b.release,
+        calx_version: b.calx_version.copy(),
+        calx_commit: b.calx_commit.copy(),
     }
 }
 
@@ -2116,6 +2202,12 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, packe
     }
     // Whether seed-protection is on (D2491).
     out.write("ServerMain", Level.Info, log_anti_seed_cracker(Locale.En, config.anti_seed_cracker), Look.Words(log_anti_seed_cracker(server_locale, config.anti_seed_cracker)))
+    // Java raises the limit on open files as it starts, so vanilla never has a low one (CAL-2887).
+    if let limit = raise_open_files() {
+        if limit < FEW_FILES and replaying == none {
+            out.write("ServerMain", Level.Warn, log_open_files_few(Locale.En, limit), Look.Words(log_open_files_few(server_locale, limit)))
+        }
+    }
     // A server its supervisor started again after a crash says so first (CAL-1038).
     if let report = flag(arguments, "--after-crash") {
         out.write("ServerMain", Level.Warn, "The server crashed, so it was started again. The crash report is at {report}", Look.Words(console_after_crash(server_locale, report.copy())))
@@ -2321,7 +2413,7 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, packe
     var warmed_plugins: WarmPlugins? = none
     if warming_plugins {
         let control = warm_control.take() else return
-        let settings = pinned_plugin_settings(config, arguments.contains("--dev"), held_plugins(flag(arguments, "--after-crash")), server_locale, some(wasmtime.copy()))
+        let settings = pinned_plugin_settings(config, arguments.contains("--dev"), held_plugins(flag(arguments, "--after-crash")), server_locale, some(wasmtime.copy()), props.max_tick_time)
         let (warm, packs) = PluginHost.prewarm(settings)
         warmed_plugins = some(warm)
         if let f = folder {
@@ -2619,7 +2711,7 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, packe
         }
         host
     } else {
-        var plugin_config = pinned_plugin_settings(config, arguments.contains("--dev"), held_plugins(flag(arguments, "--after-crash")), server_locale, some(wasmtime.copy()))
+        var plugin_config = pinned_plugin_settings(config, arguments.contains("--dev"), held_plugins(flag(arguments, "--after-crash")), server_locale, some(wasmtime.copy()), props.max_tick_time)
         // Plugins' data goes beside the world's folder, where the saver writes it (D36).
         plugin_config.universe = parent_dir(world_path.copy()) ?? String(".")
         plugin_config.replays = replaying != none
@@ -2629,7 +2721,8 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, packe
         }
         // A log made before plugins' calls were charged their thread's CPU time replays with each
         // charged its wall time, as then (CAL-1967).
-        plugin_config.wall_clock = replaying != none and not link.clocks_begin_with(CPU_MARK)
+        plugin_config.wall_clock = replaying != none and not link.clocks_begin_with([CPU_MARK])
+        plugin_config.stay_broken = replaying != none and not link.clocks_begin_with([CPU_MARK, FRESH_MARK])
         // A replay opens no world folder. Its providers register as the recording's did, though
         // it runs none, and a log recorded with none live replays with none (CAL-1696).
         plugin_config.live_terrain = if replaying != none { link.terrain_was_live() } else { folder != none }
@@ -2880,12 +2973,14 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, packe
     world.settings.chunk_send_boost = config.chunk_send_boost
     world.settings.chunk_send_batches = config.chunk_send_batches
     world.settings.player_chunk_loads = config.player_chunk_loads
+    world.settings.tnt_max_tick_time = config.tnt_max_tick_time
     world.settings.chunk_workers = config.chunk_workers
     // What the pools come to here, as a container's CPU limit leaves them (CAL-1746).
     let pools = thread_plan(config.chunk_workers)
     let codec = packet_encoders ?? pools.codec
     out.write("ServerMain", Level.Info, log_threads(Locale.En, pools.cpus, pools.generators, pools.readers(), codec, pools.pool), Look.Words(log_threads(server_locale, pools.cpus, pools.generators, pools.readers(), codec, pools.pool)))
     world.settings.rig_gate = config.rig_gate
+    if not config.rig_gate { world.settings.entities_wait_ns = TICK_READS_WAIT_NANOS }
     world.settings.rig_unpaced = config.rig_unpaced
     world.settings.anti_xray = config.anti_xray_settings()
     world.settings.stage_times = flag(arguments, "--stage-times")
@@ -3077,6 +3172,7 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, packe
         velocity_secret: if config.velocity_forwarding { some(config.velocity_secret.copy()) } else { none },
         rate_limit: props.rate_limit,
         login_throttle: config.login_throttle,
+        pending_per_address: config.pending_connections,
         plugin_auth_timeout_ticks: config.plugin_auth_timeout_ticks,
         local_identity_provider: local_identity.copy(),
         local_identity_chat_tag: config.local_identity_chat_tag,
@@ -3117,7 +3213,8 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, packe
                 }
                 let why = opened.open_provider(mut lines)
                 for e in lines { main_log(mut out, e) }
-                if let issue = why { fail issue.copy() }
+                // By this name, as its reads fail, what's the plugin's own words can be told (CAL-2931).
+                if let issue = why { fail "StorageProviderException: {issue}" }
                 stores.push(opened)
             } else {
                 stores.push(try store_owners.open_anvil(id, f.dimension(d.id), world.settings.sync_chunk_writes))
@@ -3135,9 +3232,8 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, packe
     if packet_dump != none {
         network.watch_lockstep_topology()
     }
-    if arguments.contains("--live-region-actors") {
-        network.enable_live_actors()
-    }
+    if arguments.contains("--live-region-actors") and replaying == none { info(mut out, log_parallel_regions_option(server_locale)) }
+    let by_region = network.use_parallel_regions(parallel_regions(config.parallel_regions, arguments))
     network.set_locale(server_locale, locale_auto)
     network.allow_registry_reload(config.reconfigure_plugin_registries())
     // Before the plugins, which are handed the item codecs as they're installed.
@@ -3221,6 +3317,9 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, packe
     network.set_idle_timeout(props.player_idle_timeout, kept_properties)
     network.set_text_filter(text_filter)
     network.configure_profiler(config.profile_upload, config.profile_url.copy(), config.profile_spike_ms)
+    var ran_with = config.copy()
+    ran_with.parallel_regions = some(by_region)
+    network.describe_to_profiles(built_from(), start_settings(props, ran_with))
     let entity_trace = flag(arguments, "--entity-trace")
     if entity_trace != none {
         network.trace_entities()
@@ -3309,7 +3408,7 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, packe
     network.set_pack_downloads(config.plugin_resource_pack_downloads)
     if let name = gate_socket {
         network.set_gate(name.copy())
-        network.set_gate_sends(restarter.gate_sends)
+        network.set_gate_sends(restarter.gate_sends, restarter.gate_parts)
         let gate_port = u16.parse(flag(arguments, "--gate-port") ?? String()) ?? port
         restarter.port = gate_port
         network.set_listen_port(gate_port)
@@ -3551,8 +3650,10 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, packe
     var query: Query? = none
     var rcon: Rcon? = none
     match plugin_resource_pack_settings(config.plugin_resource_pack_bind, config.plugin_resource_pack_url) {
-        ok(some(pack_settings)) => network.start_plugin_resource_pack(pack_settings),
-        ok(none) => {},
+        ok(listener) => {
+            if let pack_settings = listener { network.serve_packs_with(pack_settings) }
+            if config.plugin_resource_pack_assets { network.offer_plugin_assets() }
+        },
         err(e) => {
             let loc = out.locale()
             say(mut out, Level.Warn, log_plugin_resource_pack(loc, e), Look.Plain)
@@ -3614,9 +3715,7 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, packe
         if packet_dump != none {
             try network.finish_lockstep_dump()
         }
-        if let report = network.live_actor_report() {
-            println(report)
-        }
+        if let report = region_report(network) { println(report) }
         if let saved = network.finish_cli_profile() {
             info(mut out, "Wrote replay profile to {saved}")
         }
@@ -3637,7 +3736,7 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, packe
     if props.max_tick_time > 0 {
         let watch = Receiver<Watch>()
         watching = some(watch.sender())
-        _ = unsafe { Thread.spawn(Watchdog { max_ms: props.max_tick_time, start: start, watch: watch, out: out.share(), before_players: before_players, after_players: after_players, processors: processors() }) }
+        _ = unsafe { Thread.spawn(Watchdog { max_ms: props.max_tick_time, start: start, watch: watch, out: out.share(), before_players: before_players, after_players: after_players, processors: processors(), server: thread_id(), notes: network.crash_notes() }) }
     }
     // The supervisor's hang guard asks, on a channel of its own, what the chunk generators are
     // working on before it kills a hung server, and a thread off the server's answers (CAL-1958).
@@ -3652,7 +3751,7 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, packe
         var to = cmds.sender()
         to.send(HangDiagCmd.Probes(network.gen_diags()))
         hang_diag = some(to)
-        let r = HangResponder { channel: restarter.hang_diag, cmds: cmds, waker_out: some(wrx.sender()) }
+        let r = HangResponder { channel: restarter.hang_diag, cmds: cmds, waker_out: some(wrx.sender()), server: thread_id(), notes: network.crash_notes() }
         hang_diag_waker_rx = some(wrx)
         if handoff_flag == none {
             _ = unsafe { Thread.spawn(r) }
@@ -3679,19 +3778,17 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, packe
         heartbeat = some(Heartbeat.start_with_exe(update_exe.copy(), String(HEARTBEAT_URL), String(HEARTBEAT_ID_FILE), HEARTBEAT_INITIAL_DELAY_MS, HEARTBEAT_INTERVAL_MS))
     }
     let auto_update_mode = if config.rig_gate or not config.level_random_seed.is_empty() or heartbeat_suppressed_by_env() { String("off") } else { config.auto_update.copy() }
-    let upgrade_settings = plugin_settings(config, arguments.contains("--dev"), held_plugins(flag(arguments, "--after-crash")), server_locale)
+    let upgrade_settings = plugin_settings(config, arguments.contains("--dev"), held_plugins(flag(arguments, "--after-crash")), server_locale, props.max_tick_time)
     let updater_test_port = if flag(arguments, "--hot-test") != none {
         u16.parse(variable(String("CALCITE_UPDATER_TEST_PORT")) ?? String())
     } else { none }
-    var updater: Updater? = some(Updater.start_in(update_exe.copy(), world_path.copy(), auto_update_mode, config.auto_upgrade, server_locale, config.plugin_directory(), upgrade_settings, restarting: handoff_flag != none, test_port: updater_test_port))
+    var updater: Updater? = some(Updater.start_in(update_exe.copy(), world_path.copy(), auto_update_mode, server_locale, config.plugin_directory(), upgrade_settings, restarting: handoff_flag != none, test_port: updater_test_port))
     var cold_exec = false
     run(net!, mut network, start, typed, jobs, mut recorder, mut rcon, mut query, bar, flag(arguments, "--tick-times"), rng_tape, entity_trace, watching, hang_diag, hang_diag_waker_rx, responder, mut restarter, mut updater, update_exe.copy(), config.auto_update_when.copy(), mut cold_exec, mut out)
     if packet_dump != none {
         try network.finish_lockstep_dump()
     }
-    if let report = network.live_actor_report() {
-        println(report)
-    }
+    if let report = region_report(network) { println(report) }
     if let d = mut network.driver.value { d.host.shutdown() }
     network.clear_plugin_players()
     plugin_notices(mut network, mut out)
@@ -3988,13 +4085,14 @@ fn run(net: Net, network: mut Network, start: Instant, typed: own Receiver<Conso
     let start_now = unsafe { Instant.now() }.nanos_since(start)
     var next = start_now + network.tick_nanos()
     var overload = OverloadTracker.new(next)
+    var running_report = RunningReport.asked(start_now)
     var deadline: u64 = 0
     // The server thread's work since the last tick, and when the bar's next players and chunks
     // are due.
     var busy: u64 = 0
     var next_world: u64 = 0
-    // Where the watchdog's told the next tick's time, and when it's next told the server's
-    // details (CAL-507).
+    // Where the watchdog's told of each tick, and when it's next told the server's details
+    // (CAL-507).
     var watch = watchdog
     var last_watch_details = String()
     var hang_diag = hang_diag_in
@@ -4087,6 +4185,9 @@ fn run(net: Net, network: mut Network, start: Instant, typed: own Receiver<Conso
             }
         }
         let now = unsafe { Instant.now() }.nanos_since(start)
+        if now >= next or deep_idle {
+            network.open_tick(now)
+        }
         network.set_clock(unsafe { Timestamp.now() })
         var need_flush = false
         for e in events {
@@ -4459,16 +4560,17 @@ fn run(net: Net, network: mut Network, start: Instant, typed: own Receiver<Conso
                 } else {
                     step = network.tick_nanos()
                     if let warn = overload.check(now, mut next, step) {
-                        let loc = out.locale()
-                        out.entry("Server thread", Entry.warn("Can't keep up! Is the server overloaded? Running {warn.behind_ms}ms or {warn.skipped_ticks} ticks behind").calcite(Look.Words(console_overload(loc, warn.behind_ms, warn.skipped_ticks, warn.window_s, warn.avg_ms))).diagnostic())
+                        for e in overload_entries(warn, network.overload_cause(warn.ticks), out.locale()) {
+                            out.entry("Server thread", e.copy())
+                        }
                     }
                 }
                 next += step
-                // `Watch.Next` is sent every tick, and `Watch.Details` only when its details
+                // `Watch.tick` is sent every tick, and `Watch.Details` only when its details
                 // change (CAL-507).
                 if let w = watch.take() {
                     var s = w
-                    s.send(Watch.Next(next, f32.nearest(network.tick_nanos()) / 1000000.0f32))
+                    s.send(Watch.tick(now, next, network.tick_nanos()))
                     if now >= next_details {
                         let d = network.watchdog_details(true)
                         let packs = d.packs.copy() ?? String()
@@ -4511,15 +4613,23 @@ fn run(net: Net, network: mut Network, start: Instant, typed: own Receiver<Conso
                             }
                         }
                     }
+                    if watch != none or hang_diag != none {
+                        network.tell_load()
+                    }
                     next_details = now + 1000000000
                 }
                 network.tick(now, some((start, next)))
                 network.sweep(now)
+                network.lap(STEP_SWEEP)
                 plugin_notices(mut network, mut out)
                 // The crash keeper told how the server is, every 5 seconds (CAL-1044).
                 network.tell_keeper()
+                network.lap(STEP_LOOP_END)
                 let done = unsafe { Instant.now() }.nanos_since(start)
                 network.tick_took(done - now)
+                if let r = mut running_report {
+                    if let report = r.tick(done, done - now, network) { info(mut out, report) }
+                }
                 if step == 0 {
                     network.end_tick_work(done)
                 }
@@ -4538,7 +4648,7 @@ fn run(net: Net, network: mut Network, start: Instant, typed: own Receiver<Conso
                 // The supervisor's hang guard hears the server ticks (CAL-1038), and the crash
                 // rig's directives are read.
                 restarter.beat(net, network)
-                restarter.crash_test(mut out)
+                restarter.crash_test(mut network, mut out)
                 // A stop typed into the console stops the server in the tick that runs it (D432).
                 if network.stopping() {
                     deadline = now + DRAIN_NS
@@ -4760,16 +4870,22 @@ fn keep_old_wasmtime() -> PinnedSidecar {
 
 /// The plugin host's settings from calcite.properties (CAL-1563): `--dev` builds source plugins,
 /// `CALX` names the calx that builds them, and the plugins `/quarantine` holds don't load.
-pub fn plugin_settings(config: CalciteConfig, dev: bool, held: List<String>, locale: Locale) -> Settings {
-    return pinned_plugin_settings(config, dev, held, locale, none)
+/// `max_tick_ms` is `max-tick-time`, vanilla's own if nobody says.
+pub fn plugin_settings(config: CalciteConfig, dev: bool, held: List<String>, locale: Locale, max_tick_ms: i64 = 60000) -> Settings {
+    return pinned_plugin_settings(config, dev, held, locale, none, max_tick_ms)
 }
 
-fn pinned_plugin_settings(config: CalciteConfig, dev: bool, held: List<String>, locale: Locale, wasmtime: PinnedSidecar?) -> Settings {
+fn pinned_plugin_settings(config: CalciteConfig, dev: bool, held: List<String>, locale: Locale, wasmtime: PinnedSidecar?, max_tick_ms: i64) -> Settings {
     var s = Settings {}
     s.wasm = some(WasmConfig { pinned: wasmtime.copy() })
     s.locale = locale
     s.compile_source = config.compile_source_plugins or dev
-    s.resource_assets = not config.plugin_resource_pack_bind.is_empty() and not config.plugin_resource_pack_url.is_empty()
+    // An address or URL that's refused as the server starts leaves it without the pack.
+    let addressed = match plugin_resource_pack_settings(config.plugin_resource_pack_bind, config.plugin_resource_pack_url) {
+        ok(_) => true,
+        err(_) => false,
+    }
+    s.resource_assets = config.plugin_resource_pack_assets and addressed
     s.pack_url = config.plugin_resource_pack_url.copy()
     s.trusted_source = parse_trusted(config.trusted_source_plugins.copy())
     s.trusted = parse_trusted(config.trusted_plugins.copy())
@@ -4784,7 +4900,12 @@ fn pinned_plugin_settings(config: CalciteConfig, dev: bool, held: List<String>, 
     s.budgets = Budgets { tick_ms: config.plugin_tick_budget_ms, worldgen_ms: config.plugin_worldgen_budget_ms, heap_mb: config.plugin_heap_mb }
     s.terrain_ticket_limit = usize.wrap(config.plugin_terrain_tickets)
     s.terrain_ready_ticks = u64.wrap(config.plugin_terrain_ready_ticks)
+    let limit = hang_limit(config.crash_hang_seconds, max_tick_ms)
+    s.hold_ms = hold_tick_ms(limit)
+    s.hold_start_ns = hold_start_ns(limit)
+    s.tick_wait_ns = tick_wait_ns(limit)
     s.fault_limit = config.plugin_fault_limit
+    s.permission_fallback = config.plugin_permission_fallback
     s.fault_window_seconds = config.plugin_fault_window_seconds
     if let calx = variable("CALX") {
         if not calx.is_empty() {

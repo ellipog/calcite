@@ -44,6 +44,7 @@ import storage.symlinks.{AllowList}
 import test.play.{plugin_adoption, plugin_carry_new, plugin_carry_old, plugin_command_carry_new, plugin_command_carry_old, plugin_gate_help, plugin_held_cli, plugin_io_cli, plugin_io_lockstep, plugin_io_replay, plugin_save_replay, plugin_service_session, registered_commands, registered_resources, regional_command_io}
 import test.support.boot_settle.{check_boot_settle}
 import test.support.hostile.{Rig, answer, load_vanilla_data, open_server, packet, stopped, use_on}
+import test.support.plugin_compiler.{has_wasm_ld}
 import world.advancements.{Advancement, Advancements}
 import world.pos.{BlockPos}
 
@@ -671,7 +672,7 @@ fn called(token: u64, kind: u32, target: u64, step: mut i32) ! AbiError {
 "#
 
 const IO_LOCKSTEP: str = #"
-import calcite.{AsyncOp, CALL_KIND_ASYNC, CALL_KIND_EVENT, EVENT_PLAYER_JOIN, GlobalCtx, LOG_LEVEL_INFO, Player, RegionCtx}
+import calcite.{AsyncOp, CALL_KIND_ASYNC, CALL_KIND_EVENT, EVENT_PLAYER_JOIN, GlobalCtx, LOG_LEVEL_INFO, Player, RegionCtx, STATUS_BAD_HANDLE, STATUS_OK, STATUS_PENDING, STATUS_STALE_HANDLE}
 import calcite.kit
 import calcite.kit.{FileOp, IoResult, Request, SqlValue}
 import std.bytes
@@ -683,16 +684,47 @@ fn load(token: u64) -> i32 {
     return 0
 }
 
+// From one operation's handle to that of the next its region starts.
+const NEXT: u64 = 0x100000000
+
+fn asked(ctx: RegionCtx, op: AsyncOp) -> (i32, i32, i32) {
+    let sent = match ctx.async_send(op, [1]) {
+        ok => STATUS_OK,
+        err(e) => e.code,
+    }
+    let result = match ctx.async_result(op) {
+        ok(_) => STATUS_OK,
+        err(e) => e.code,
+    }
+    let cancelled = match ctx.async_cancel(op) {
+        ok => STATUS_OK,
+        err(e) => e.code,
+    }
+    return (sent, result, cancelled)
+}
+
 @export_c("calcite_v1_on_call")
 fn call(token: u64, kind: u32, target: u64, len: u32) -> i32 {
     _ = len
     let ctx = RegionCtx { token: token }
     if kind == CALL_KIND_EVENT {
         _ = kit.file(ctx, FileOp.Read, "endpoint", [], 1)!
+        // An operation this region started this tick, before the barrier (CAL-1783).
+        let op = kit.file(ctx, FileOp.Read, "endpoint", [], 9)!
+        assert(asked(ctx, op) == (STATUS_BAD_HANDLE, STATUS_PENDING, STATUS_OK))
+        assert(asked(ctx, op) == (STATUS_STALE_HANDLE, STATUS_STALE_HANDLE, STATUS_STALE_HANDLE))
+        // The first one's callback cancels the second, which `io-cancel-` has complete with it.
+        let first = kit.file(ctx, FileOp.Read, "endpoint", [], 8)!
+        let second = kit.file(ctx, FileOp.Read, "endpoint", [], 9)!
+        assert(second.raw == first.raw + NEXT)
         return 0
     }
     assert(kind == CALL_KIND_ASYNC)
     let data = ctx.invocation_input()!
+    if target == 8 {
+        ctx.async_cancel(AsyncOp { raw: bytes.u64_le(data, 0) + NEXT })!
+        return 0
+    }
     let raw = ctx.async_result(AsyncOp { raw: bytes.u64_le(data, 0) })!
     let result = IoResult.read(raw)!
     assert(result.ok, result.error)
@@ -701,9 +733,13 @@ fn call(token: u64, kind: u32, target: u64, len: u32) -> i32 {
         1 => _ = kit.http(ctx, Request.post(result.text()!, [0u8, 255]), 2)!,
         2 => {
             assert(result.status == 201 and result.data == [20u8, 0, 255])
-            _ = kit.sql(ctx, "CREATE TABLE writes (n INTEGER)", [], 3)!
+            _ = kit.sql(ctx, "PRAGMA journal_mode = WAL", [], 3)!
         },
-        3 => _ = kit.sql(ctx, "INSERT INTO writes VALUES (73)", [], 4)!,
+        3 => {
+            let SqlValue.Text(mode) = result.rows[0][0] else panic("expected the journal mode")
+            assert(mode == "wal")
+            _ = kit.sql(ctx, "CREATE TABLE writes AS SELECT 73 AS n", [], 4)!
+        },
         4 => _ = kit.sql(ctx, "SELECT n FROM writes", [], 5)!,
         5 => {
             assert(result.rows.len() == 1 and result.rows[0].len() == 1)
@@ -1674,6 +1710,30 @@ fn offline_records(settings: own Settings, dir: String, mode: String) {
     println("ok {mode}")
 }
 
+// A regional callback cancels an operation that completed in the same collection, whose callback then
+// never runs (CAL-1783).
+fn regional_cancel(settings: own Settings) {
+    let files = join(settings.dir.copy(), "io_lockstep/files")
+    make_dir_all(files.copy())!
+    write_text(join(files, "endpoint"), "http://127.0.0.1:1/effect")!
+    var host = PluginHost.start(settings, [])
+    assert(host.find("io_lockstep") != none, "{host.take_notices()}")
+    let resume = host.pause_io_worker_for_test()
+    _ = host.dispatch_event(EVENT_PLAYER_JOIN, SCOPE_REGION, join_input(AbiHandle.make(HANDLE_PLAYER, 1, 1).raw))
+    host.barrier_services(Snapshot {})
+    var signal = resume
+    signal.send(true)
+    assert(host.wait_io_worker_for_test(), "the reads didn't finish")
+    var tape = MemoryTape.recording()
+    let ready = host.cut_io(mut tape)
+    let called = ready.map(|c| c.callback)
+    assert(called == [1u32, 8, 9], "{called}")
+    for c in ready { host.complete_io(c) }
+    let seen = lines(mut host)
+    assert(seen.len() == 1 and seen[0].starts_with("io_lockstep: 1 "), "{seen}")
+    host.shutdown()
+}
+
 fn exercise(dir: String) {
     var settings = Settings { dir: join(dir.copy(), "plugins"), cache: join(dir.copy(), "cache"), reports: join(dir.copy(), "reports"), trusted: ["live"], universe: dir.copy() }
     settings.budgets.tick_ms = 500
@@ -1754,6 +1814,14 @@ fn exercise(dir: String) {
                     write(join(dest.copy(), name.copy()), read(join(fixture.copy(), name.copy()))!)!
                 }
                 if mode == "io-cli-held" { plugin_held_cli(root) } else { plugin_io_cli(root, wasm) }
+                return
+            }
+            if mode.starts_with("io-cancel-") {
+                let wasm = mode == "io-cancel-wasm"
+                settings.dir = join(settings.dir.copy(), if wasm { "io-lockstep-wasm" } else { "io-lockstep-native" })
+                settings.trusted = ["io_lockstep"]
+                if wasm { settings.wasm = some(WasmConfig { allow_download: true }) }
+                regional_cancel(settings)
                 return
             }
             if mode.starts_with("io-lockstep-") {
@@ -1951,7 +2019,7 @@ pub fn main() {
         build(dir, calx, "alpha", ALPHA, plans)
         build(dir, calx, "timers", TIMERS, join(plugins.copy(), "timers-only"))
         build(dir, calx, "carry", CARRY, join(plugins.copy(), "carry-only"))
-        if which("wasm-ld") != none {
+        if has_wasm_ld() {
             let offline = join(plugins.copy(), "offline-wasm")
             build(dir, calx, "offline_records", OFFLINE_RECORDS, offline.copy(), true)
             build(dir, calx, "offline_peer", OFFLINE_PEER, offline, true)
@@ -1979,6 +2047,7 @@ pub fn main() {
     let child = Command.new(current_exe()).arg("plugin_live_services").env("CALCITE_LIVE_SERVICES_DIR", dir.copy()).output()!
     assert(child.status.success(), "{child.text()}{child.error_text()}")
     var modes: List<str> = ["commands", "provider", "plans", "commands-io", "provider-io", "pending-resume", "pending-old", "pending-abort", "pending-new", "pending-replay", "stop", "stop-again", "hot", "hot-again", "flush", "record", "replay", "io-record", "io-replay", "io-unload"]
+    modes.push("io-cancel-native")
     modes.push("io-lockstep-native")
     modes.push("io-cli-native")
     modes.push("io-cli-held")
@@ -1987,6 +2056,7 @@ pub fn main() {
     modes.push("boot-settle-cli")
     if variable("CI") != none or variable("CALCITE_WASMTIME") != none {
         assert(is_file(join(plugins.copy(), "io-lockstep-wasm/io_lockstep.wasm")), "missing WASM async replay fixture")
+        modes.push("io-cancel-wasm")
         modes.push("io-lockstep-wasm")
         modes.push("io-cli-wasm")
         modes.push("offline-wasm-record")

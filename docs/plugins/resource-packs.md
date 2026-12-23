@@ -41,7 +41,7 @@ pub fn textures(ctx: RegionCtx, src: Source) -> Text ! Text {
 
 Put the pack in `plugins/lobby/files/textures/`, with `pack.mcmeta` directly in that folder. The example needs the `commands` and `events` capabilities. Publishing itself needs none.
 
-The [Pack links sample](../../plugins/samples/README.md#pack-links) publishes several packs and shows each as a link the player can click.
+The [Pack links sample](../../plugins/samples/packlink/packlink.calx) publishes several packs and shows each as a link the player can click.
 
 ## Publishing
 
@@ -77,8 +77,14 @@ If the server owner has set `plugin-resource-pack-url`, every address starts wit
 | `not_found` | The plugin has no pack by that name, or it isn't up yet |
 | `denied` | The address can't be known, because the server is behind Velocity forwarding or the client sent a host that isn't a plain name or IP address. The owner has to set `plugin-resource-pack-url` |
 
-The address holds the pack's SHA-1, so a changed pack gets a new address and a client never takes an old copy for the new one. An address isn't a secret. Anyone who has it can download the pack, so leave out what players mustn't see.
+The address holds the pack's SHA-1, so a changed pack gets a new address and a client never takes an old copy for the new one. A request with an HTTP `Range` gets that part of the pack. An address isn't a secret. Anyone who has it can download the pack, so leave out what players mustn't see.
 
-Calcite offers a published pack to nobody. The plugin decides who gets the address and how. The pack made from plugins' `assets/` folders is another thing: see [Plugin resource packs](../guide/configuration.md#plugin-resource-packs), which also has what a server owner can set.
+Calcite offers a published pack to nobody. The plugin decides who gets the address and how.
+
+## A pack for every player
+
+If all players should have the pack, the plugin needs no code for it. Put the files in the plugin's `assets/` folder, in a folder for their namespace as in any resource pack, such as `assets/lobby/textures/item/wand.png`. Leave out `pack.mcmeta`. Calcite merges the `assets/` of all plugins into one pack and offers it to each player who joins, who can decline it. Files right in `assets/`, and the ones `description_file` and `translations_file` name for the [directory](packaging.md), aren't part of it.
+
+A server owner can turn this pack off or serve packs from another address: see [Plugin resource packs](../guide/configuration.md#plugin-resource-packs).
 
 Reference: [resource packs](api/resource_pack.md).

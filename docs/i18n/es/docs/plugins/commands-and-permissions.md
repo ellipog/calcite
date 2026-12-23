@@ -89,14 +89,14 @@ Un tipo propio del plugin implementa `Argument`: `READS` (`"word"`, `"phrase"` o
 
 | Función auxiliar | Hace |
 | --- | --- |
-| `CommandInput.read(data)` | Lee la entrada de una llamada de comando: `command` (el nombre con el que se registró), `sender` (un `Source`), `args` por nombre, y `suggest`, el argumento y el texto parcial de una solicitud de completado. |
+| `CommandInput.read(data)` | Lee la entrada de una llamada de comando: `command` (el nombre con el que se registró), `path` (todas las palabras de su ruta), `sender` (un `Source`), `args` por nombre, y `suggest`, el argumento y el texto parcial de una solicitud de completado. |
 | `arg_text(cmd, name)` | Un argumento `String`, o el texto sin procesar de un argumento del plugin. |
 | `arg_value<T>(cmd, name)` | Un argumento leído como `T`, como `i32`, `BlockPos` o `Greedy`. |
 | `arg_player(cmd, name)` | Un argumento `Player`. |
 | `arg_parsed<T>(cmd, name)` | Un argumento del plugin, leído por `T.parse_arg`. |
 | `need(value, name)` | El valor, o el fallo "missing argument" para uno obligatorio que falta. |
 | `reply(ctx, text, failure)` | Envía `text` al remitente, en rojo cuando `failure` es true. |
-| `suggest(ctx, options)` | Responde a una solicitud de completado. Se envían las primeras 256 opciones. |
+| `suggest(ctx, options)` | Responde a una solicitud de completado. Se envían las primeras 256 opciones, que sustituyen todo el argumento. Para completar una palabra posterior de uno `greedy`, pon como salida un compuesto con `options` y `from`, las unidades UTF-16 anteriores a esa palabra. |
 | `command_spec(path, args, optional_from, permission, scope)` | Construye la especificación que recibe `command_register`. `arg_spec` construye cada argumento. |
 
 Las funciones `arg_` devuelven `none` para un argumento que no se dio, y fallan con un `Text` para uno que no se puede leer como el tipo.
@@ -107,11 +107,14 @@ Una especificación da a los comandos más de lo que permite `@command`, como un
 
 | Clave | Contiene |
 | --- | --- |
-| `path` | Una lista con las palabras literales del comando, de 1 a 8. |
+| `path` | Una lista con las palabras literales del comando, de 1 a 8. La primera puede empezar con una `/`, lo que da un comando como `//set`. |
 | `args` | Una lista con sus argumentos, hasta 16. |
 | `optional_from` | El índice del primer argumento que se puede omitir, o el número de argumentos si no hay ninguno. |
 | `permission` | El nodo que necesita, o una cadena vacía. |
 | `scope` | `"region"` solo para jugadores, en su región, o `"global"` para la instancia global, también desde la consola y RCON. |
+| `replace` | Un bool para un plugin con `whole_world`: toma `/<name>` aunque lo tenga vanilla, como hace el comando de un plugin de Bukkit. El de vanilla pasa a ser `/minecraft:<name>`, y las funciones lo conservan como estaba. Los nombres propios de Calcite no se pueden tomar. |
+
+Una llamada de comando que devuelve `COMMAND_ANSWER_UNKNOWN` indica que ese comando no existe para quien lo envió, que recibe la respuesta del propio servidor a un comando desconocido.
 
 Cada argumento tiene un `name`, un `parser`, `props` opcionales y, con `suggest: "ask_server"`, completados del plugin. Los parsers son los de vanilla: `angle`, `block_pos`, `block_state`, `bool`, `column_pos`, `component`, `dimension`, `double`, `entity`, `float`, `game_profile`, `gamemode`, `greedy_string`, `hex_color`, `integer`, `item_stack`, `long`, `message`, `nbt_compound_tag`, `nbt_tag`, `objective`, `quoted_string`, `resource`, `resource_location`, `rotation`, `swizzle`, `team`, `uuid`, `vec2`, `vec3` y `word`.
 
@@ -144,7 +147,9 @@ impl Part for KitCommand {
 }
 ```
 
-Después, su `part_call` procesa la llamada, como en el ejemplo Homes.
+Después, su `part_call` procesa la llamada, como en el ejemplo Homes. `CommandInput.read` da en `path` todas las palabras de la ruta, así que se pueden distinguir los comandos que comparten la primera. `command` es solo la primera palabra. Un servidor más antiguo no envía nada más, y entonces `path` tiene una sola palabra. En ese caso, compara el `target` de la llamada con el handle que devolvió `command_register`.
+
+Un comando registrado con la ruta `["/set"]`, o con `@command("/set")`, es `//set` en el chat y `/<plugin>:/set` con el ID del plugin. La consola y RCON quitan una `/` del principio de la línea, así que allí también es `//set`. Una línea de un archivo de función no puede empezar con `/`, así que ahí escribe `<plugin>:/set`. `command_run_console` usa su línea tal cual, así que en ella es `/set`. Un servidor más antiguo rechaza un nombre así con `bad_layout`.
 
 ## Nodos de permiso {#permission-nodes}
 
@@ -168,7 +173,7 @@ Las respuestas se guardan en caché en cada región durante el resto del tick, a
 
 | Llamada | Hace | Falla con |
 | --- | --- | --- |
-| `command_register(spec)` | Registra un comando a partir de una especificación NBT: su ruta literal, sus argumentos con sus parsers, el primer argumento opcional, su nodo de permiso y su ámbito. Devuelve el handle del comando. `@command` la llama. Instancia global, solo durante la carga. Requiere `commands`. | `bad_layout` para una especificación que no se puede leer, con el motivo en el log del servidor: una ruta de más de 8 palabras, una palabra que no tenga de 1 a 64 letras minúsculas, dígitos, `_`, `-` o `.`, más de 16 argumentos, dos argumentos con el mismo nombre, un argumento `message` cuyo nombre pasa de 16 caracteres, límites que no encajan con el parser, o un parser que el comando de un plugin no puede usar. `conflict` para una ruta que el plugin ya registró, o un literal y un argumento con el mismo nombre en el mismo lugar. `bad_argument` para un ID de plugin con un `.`, que no puede servir de prefijo de un comando. `wrong_phase` después de la carga. |
+| `command_register(spec)` | Registra un comando a partir de una especificación NBT: su ruta literal, sus argumentos con sus parsers, el primer argumento opcional, su nodo de permiso y su ámbito. Devuelve el handle del comando. `@command` la llama. Instancia global, solo durante la carga. Requiere `commands`. | `bad_layout` para una especificación que no se puede leer, con el motivo en el log del servidor: una ruta de más de 8 palabras, una palabra que no tenga de 1 a 64 letras minúsculas, dígitos, `_`, `-` o `.` (la primera puede llevar una `/` delante), más de 16 argumentos, dos argumentos con el mismo nombre, un argumento `message` cuyo nombre pasa de 16 caracteres, límites que no encajan con el parser, o un parser que el comando de un plugin no puede usar. `conflict` para una ruta que el plugin ya registró, o un literal y un argumento con el mismo nombre en el mismo lugar. `bad_argument` para un ID de plugin con un `.`, que no puede servir de prefijo de un comando. `wrong_phase` después de la carga. |
 | `command_reply(text, failure)` | Responde a quien ejecutó el comando actual, en rojo cuando `failure` es true. `text` es un componente de texto NBT. Las respuestas se envían en orden cuando la llamada termina, y se descartan si falla. En una región o en la instancia global. | `bad_argument` si `text` no es un componente de texto o pasa de 1 MiB. `budget_exceeded` cuando los cambios en cola de la llamada pasan de 8 MiB. |
 | `command_run_console(line)` | Encola un comando sin la `/` para ejecutarlo como la consola en la barrera. Se descartan los comandos de una llamada fallida. Instancia global. Requiere `console`, que ejecuta cualquier comando que exista, así que con `require-trusted-plugins=true` un operador tiene que [concederla](capabilities-and-budgets.md#capabilities) o confiar en el plugin. | `bad_argument` si la línea está vacía o contiene un salto de línea; `budget_exceeded` si la llamada agota su presupuesto de efectos. |
 | `permission_register(node, granted_to)` | Registra un nodo con su `PermissionDefault`. Registrarlo otra vez cambia su valor predeterminado. `@permission` la llama. Instancia global, solo durante la carga. | `bad_argument` para un nodo no válido o un valor predeterminado mayor que 5. `conflict` para un nodo que registró otro plugin. `wrong_phase` después de la carga. |

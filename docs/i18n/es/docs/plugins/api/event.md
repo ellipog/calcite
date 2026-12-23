@@ -34,7 +34,7 @@ Cancela el evento actual o revierte su cancelación. Sigue cancelado salvo que u
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 75 | 1.0 | region, global, net | ninguna | `core` | independiente de la versión del protocolo |
+| 75 | 1.0 | region, global, net, server | ninguna | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_event_cancel(uint64_t ctx, uint32_t cancelled);
@@ -52,7 +52,7 @@ Si el evento actual está cancelado hasta el momento.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 76 | 1.0 | region, global, net | ninguna | `core` | independiente de la versión del protocolo |
+| 76 | 1.0 | region, global, net, server | ninguna | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_event_cancelled(uint64_t ctx);
@@ -62,11 +62,11 @@ Devuelve 1 si se cumple la condición y 0 si no.
 
 ## event_set_field
 
-Cambia un campo mutable del evento actual. Los manejadores posteriores ven el cambio y, si es un evento de plugin, quien lo dispara también. Devuelve `denied` en un manejador `observe`, para un campo de solo lectura de un evento de plugin o para un campo que ya no se puede cambiar, como `drops` de `block_break` una vez aparecido algún objeto. Para un evento de plugin devuelve `not_found` si el esquema no contiene el campo y `bad_argument` si la etiqueta NBT no coincide con la del campo.
+Cambia un campo mutable del evento actual. Los manejadores posteriores ven el cambio y, si es un evento de plugin, quien lo dispara también. Devuelve `denied` en un manejador `observe`, para un campo de solo lectura de un evento de plugin o para un campo que ya no se puede cambiar, como `drops` de `block_break` una vez aparecido algún objeto. Para un evento integrado devuelve `bad_argument` si el valor es de otro tipo o está fuera del rango del campo, y también si un objeto, solo o en una lista, no es válido o no se puede guardar, como uno sin `id`, uno desconocido o uno con datos anidados a demasiada profundidad. Los `drops` de `block_break` tampoco pueden incluir una herramienta sin durabilidad restante. Para un evento de plugin devuelve `not_found` si el esquema no contiene el campo y `bad_argument` si la etiqueta NBT no coincide con la del campo.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 77 | 1.0 | region, global, net | ninguna | `core` | independiente de la versión del protocolo |
+| 77 | 1.0 | region, global, net, server | ninguna | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_event_set_field(uint64_t ctx, const uint8_t* field_ptr, size_t field_len, const uint8_t* value_ptr, size_t value_len);
@@ -104,7 +104,7 @@ Dispara un evento definido por el plugin. Antes de retornar ejecuta los suscript
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 79 | 1.0 | region, global | `messaging` | `plugin_events` | independiente de la versión del protocolo |
+| 79 | 1.0 | region, global, server | `messaging` | `plugin_events` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_event_fire(uint64_t ctx, uint32_t event, const uint8_t* payload_ptr, size_t payload_len, uint8_t* out_ptr, size_t out_cap);
@@ -135,3 +135,17 @@ int32_t calcite_v1_event_lookup(uint64_t ctx, const uint8_t* plugin_ptr, size_t 
 | `name` | `str` | El nombre del evento. |
 
 Resultado: `u32`. El ID del evento.
+
+## event_flags
+
+Lo que el manejador puede hacer con el evento actual: si puede cancelarlo o cambiar alguno de sus campos, y si está cancelado hasta el momento. Léelo antes de un efecto que requiera cancelar el evento, ya que algunos no siempre se pueden cancelar, como `block_break`. Un manejador `observe` no recibe ni `cancellable` ni `writable`. Devuelve `wrong_phase` fuera de un manejador de eventos.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 275 | 1.17 | region, global, net, server | ninguna | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_event_flags(uint64_t ctx, uint32_t* out);
+```
+
+Resultado: [`enum:EventFlag`](types.md#eventflag). Los bits de `EventFlag`.

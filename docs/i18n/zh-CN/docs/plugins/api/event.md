@@ -34,7 +34,7 @@ int32_t calcite_v1_event_subscribe(uint64_t ctx, uint32_t event, uint32_t priori
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 75 | 1.0 | region, global, net | 无 | `core` | 不绑定协议版本 |
+| 75 | 1.0 | region, global, net, server | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_event_cancel(uint64_t ctx, uint32_t cancelled);
@@ -52,7 +52,7 @@ int32_t calcite_v1_event_cancel(uint64_t ctx, uint32_t cancelled);
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 76 | 1.0 | region, global, net | 无 | `core` | 不绑定协议版本 |
+| 76 | 1.0 | region, global, net, server | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_event_cancelled(uint64_t ctx);
@@ -62,11 +62,11 @@ int32_t calcite_v1_event_cancelled(uint64_t ctx);
 
 ## event_set_field
 
-修改当前事件的一个可变字段。后续处理程序可以看到更改；若是插件事件，触发者也能看到。在 `observe` 处理程序中、对插件事件的只读字段，或对已不能修改的字段（例如已经生成了部分掉落物的 `block_break` 的 `drops`），返回 `denied`。对于插件事件，模式中不存在的字段返回 `not_found`，NBT 标签类型不符的值返回 `bad_argument`。
+修改当前事件的一个可变字段。后续处理程序可以看到更改；若是插件事件，触发者也能看到。在 `observe` 处理程序中、对插件事件的只读字段，或对已不能修改的字段（例如已经生成了部分掉落物的 `block_break` 的 `drops`），返回 `denied`。对于内置事件，值的类型错误或超出字段范围，或者物品（单独或在列表中）无效或无法保存（例如缺少 `id`、物品未知或数据嵌套过深）时，返回 `bad_argument`。`block_break` 的 `drops` 也不能包含耐久已耗尽的工具。对于插件事件，模式中不存在的字段返回 `not_found`，NBT 标签类型不符的值返回 `bad_argument`。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 77 | 1.0 | region, global, net | 无 | `core` | 不绑定协议版本 |
+| 77 | 1.0 | region, global, net, server | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_event_set_field(uint64_t ctx, const uint8_t* field_ptr, size_t field_len, const uint8_t* value_ptr, size_t value_len);
@@ -104,7 +104,7 @@ int32_t calcite_v1_event_define(uint64_t ctx, const uint8_t* name_ptr, size_t na
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 79 | 1.0 | region, global | `messaging` | `plugin_events` | 不绑定协议版本 |
+| 79 | 1.0 | region, global, server | `messaging` | `plugin_events` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_event_fire(uint64_t ctx, uint32_t event, const uint8_t* payload_ptr, size_t payload_len, uint8_t* out_ptr, size_t out_cap);
@@ -135,3 +135,17 @@ int32_t calcite_v1_event_lookup(uint64_t ctx, const uint8_t* plugin_ptr, size_t 
 | `name` | `str` | 事件名称。 |
 
 结果： `u32`. 事件 ID。
+
+## event_flags
+
+处理程序可以对当前事件做什么：能否取消它或修改它的某个字段，以及它目前是否已被取消。有些事件并非总能取消，例如 `block_break`，因此在执行以取消事件为前提的操作之前请先读取。`observe` 处理程序不会得到 `cancellable` 或 `writable`。在事件处理程序之外返回 `wrong_phase`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 275 | 1.17 | region, global, net, server | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_event_flags(uint64_t ctx, uint32_t* out);
+```
+
+结果： [`enum:EventFlag`](types.md#eventflag). `EventFlag` 位。

@@ -10,18 +10,20 @@ import plugin.wasm.{WasmConfig}
 import server.i18n.{Locale}
 import server.link.{Link}
 import server.log.{Entry}
+import server.network.{Network}
 import std.crypto.{RsaKey}
 import std.env.{variable}
-import std.fs.{copy_dir_all, current_dir, is_file, make_dir_all, metadata, remove_dir_all, temp_dir, write_text}
+import std.fs.{copy_dir_all, current_dir, is_file, make_dir_all, metadata, read, remove_dir_all, temp_dir, write_text}
 import std.net.{Net}
 import std.path.{join}
-import std.process.{Command, current_exe, which}
-import test.support.hostile.{Rig, Vanilla, load_vanilla_data, open_server, open_server_on}
+import std.process.{Command, current_exe}
+import test.support.hostile.{Rig, Vanilla, load_vanilla_data, load_vanilla_data_for, open_server, open_server_on}
+import test.support.plugin_compiler.{has_wasm_ld, test_calx}
 
 /// Builds the plugin `id` from `code` against the SDK into `dir`'s `plugins` folder, with
-/// `capabilities`. False where there's no `calx` to build it with, as on the release workers.
+/// `capabilities`. False where there's no `calx` to build it with, which in CI fails the test.
 pub fn build_plugin(dir: String, id: str, code: String, capabilities: str, wasm: bool = false, api: str = "1.0") -> bool {
-    let calx = variable("CALX") ?? which("calx") else return false
+    let calx = test_calx() else return false
     let src = join(dir.copy(), String(id))
     let plugins = join(dir.copy(), "plugins")
     make_dir_all(src.copy())!
@@ -67,9 +69,8 @@ pub fn fixture_runtimes(prebuilt: String?, publish: str, ids: List<str>) -> List
                 }
             }
         }
-    } else if which("wasm-ld") == none {
+    } else if not has_wasm_ld() {
         assert(variable(publish) == none, "{publish} requires wasm-ld to build both native and wasm fixtures")
-        println("no wasm-ld, skipped {ids[0]} on Wasmtime")
         return ["native"]
     }
     return runtimes
@@ -133,6 +134,31 @@ pub fn recorded_server(dir: String, trusted: own List<String>, v: Vanilla, world
     return Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
 }
 
+/// `recorded_server` on vanilla's data with the plugins' own entries, where they can name entries,
+/// and what they logged as they loaded.
+pub fn recorded_with_data(dir: String, trusted: own List<String>, world: String, wasm: bool = false) -> (Rig, List<String>) {
+    let net = Net.new()!
+    // What the plugins read of the disk as they load and run is in the recording too.
+    var link = Link.record(net)
+    let (started, told) = told_by(PluginHost.before_packs_with_inputs(settings_of(dir, trusted, 5, false, none, wasm), mut link))
+    let (vanilla, host) = load_vanilla_data_for(started)
+    var server = open_server_on(vanilla, link, world, true)
+    server.install_plugins(host)
+    let port = server.listen("127.0.0.1", 0)!
+    return (Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }, told)
+}
+
+/// The server that replays `inputs` in `dir`, recorded by one of `recorded_with_data`, its world in
+/// `world`.
+pub fn replayed_with_data(dir: String, trusted: own List<String>, world: String, wasm: bool = false) -> Network {
+    var link = Link.replay(read(join(dir.copy(), "inputs"))!)!
+    let (started, _) = told_by(PluginHost.before_packs_with_inputs(settings_of(dir, trusted, 5, true, none, wasm), mut link))
+    let (vanilla, host) = load_vanilla_data_for(started)
+    var server = open_server_on(vanilla, link, world, true, false)
+    server.install_plugins(host)
+    return server
+}
+
 /// The plugins built in `dir`, `trusted` among them, started, for a replay where it `replays`, and
 /// as wasm guests where `wasm`.
 pub fn plugin_host(dir: String, trusted: own List<String>, fault_limit: i32 = 5, replays: bool = false, wasm: bool = false) -> PluginHost {
@@ -140,14 +166,28 @@ pub fn plugin_host(dir: String, trusted: own List<String>, fault_limit: i32 = 5,
 }
 
 fn start_host(dir: String, trusted: own List<String>, fault_limit: i32, replays: bool, carried: own Carried?, wasm: bool = false) -> PluginHost {
+    let (host, _) = told_by(PluginHost.start(settings_of(dir, trusted, fault_limit, replays, carried, wasm), []))
+    return host
+}
+
+fn settings_of(dir: String, trusted: own List<String>, fault_limit: i32, replays: bool, carried: own Carried?, wasm: bool) -> Settings {
     var settings = Settings { dir: join(dir.copy(), "plugins"), cache: join(dir.copy(), "cache"), reports: join(dir.copy(), "reports"), universe: dir.copy(), trusted: trusted, fault_limit: fault_limit, replays: replays, carried: carried }
     settings.budgets.tick_ms = 5000
     if wasm { settings.wasm = some(WasmConfig { allow_download: true }) }
-    var host = PluginHost.start(settings, [])
+    return settings
+}
+
+// `host`, none of its plugins refused, and what they logged as they loaded.
+fn told_by(host: own PluginHost) -> (PluginHost, List<String>) {
+    var told = List<String>()
     for n in host.take_notices() {
-        if let Notice.Refused(id, problem) = n { panic("{id}: {why(problem, Locale.En)}") }
+        match n {
+            Notice.Refused(id, problem) => panic("{id}: {why(problem, Locale.En)}"),
+            Notice.Log(_, _, text) => told.push(text.copy()),
+            _ => {},
+        }
     }
-    return host
+    return (host, told)
 }
 
 /// The system chat messages the server sent everyone, as it logged them, oldest first.

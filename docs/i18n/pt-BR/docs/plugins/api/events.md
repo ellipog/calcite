@@ -182,7 +182,7 @@ Um comando está prestes a ser executado: o de um jogador em sua região, ou o d
 | Campo | Tipo | Mutável | Descrição |
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | não | O jogador que enviou o comando. É omitido quando vem do console. Opcional. |
-| `command` | `str` | sim | O comando, sem a `/`. |
+| `command` | `str` | sim | O comando, sem a `/` que um jogador digita. Um alterado para começar com `/` só roda se o comando de um plugin tiver esse nome, como `//set`. Se não tiver, é descartado. |
 
 ## player_interact_block
 
@@ -377,7 +377,7 @@ Uma entidade foi removida por morte, descarte ou desaparecimento. O servidor ain
 
 ## entity_damage
 
-Uma entidade está prestes a sofrer dano. O servidor ainda não dispara este evento.
+Um jogador ou uma criatura está prestes a sofrer dano. Se você cancelar, é como se o golpe nunca tivesse vindo.
 
 | ID | Desde | Escopos | Cancelável | Recurso |
 | --- | --- | --- | --- | --- |
@@ -388,8 +388,8 @@ Uma entidade está prestes a sofrer dano. O servidor ainda não dispara este eve
 | `entity` | [`handle:entity`](README.md#handles) | não | A entidade. |
 | `source` | [`handle:registry_entry`](README.md#handles) | não | O tipo de dano. |
 | `attacker` | [`handle:entity`](README.md#handles) | não | A entidade atacante, se houver. Opcional. |
-| `amount` | `f32` | sim | O dano antes da redução pela armadura. |
-| `knockback` | `f64` | sim | A intensidade da repulsão. |
+| `amount` | `f32` | sim | O dano antes do escudo e da armadura. Durante o cooldown de dano, é só o que passa do golpe anterior. Finito e no mínimo 0. |
+| `knockback` | `f64` | sim | A intensidade do empurrão que acompanha o dano. Finita e no mínimo 0. |
 
 ## entity_death
 
@@ -412,7 +412,7 @@ Uma criatura morreu.
 
 ## entity_heal
 
-Um jogador está prestes a recuperar vida. As outras entidades ainda não disparam o evento.
+Um jogador ou uma criatura está prestes a recuperar vida.
 
 | ID | Desde | Escopos | Cancelável | Recurso |
 | --- | --- | --- | --- | --- |
@@ -451,7 +451,7 @@ Antes de aplicar um efeito de poção ou consumível a um alvo. Cancelar ignora 
 
 ## projectile_hit
 
-Um projétil atingiu uma entidade ou um bloco. Cancelar deixa o projétil passar. O servidor ainda não dispara este evento.
+Um projétil vai atingir uma entidade ou um bloco. Cancelar o impacto em uma entidade deixa o projétil passar por ela e seguir voando. Cancelar o impacto em um bloco deixa o bloco como está e impede o que o projétil faria ali.
 
 | ID | Desde | Escopos | Cancelável | Recurso |
 | --- | --- | --- | --- | --- |
@@ -497,7 +497,7 @@ Uma criatura está escolhendo um novo alvo. O servidor ainda não dispara este e
 
 ## portal_use
 
-Um jogador vai atravessar um portal, antes de a saída ser construída. As outras entidades ainda não disparam o evento.
+Um jogador ou outra entidade vai atravessar um portal, antes de a saída ser construída.
 
 | ID | Desde | Escopos | Cancelável | Recurso |
 | --- | --- | --- | --- | --- |
@@ -599,11 +599,11 @@ O clima de um mundo está mudando.
 
 ## tick_start
 
-Um tick está começando. Um manipulador de região pode se inscrever, mas hoje o servidor só o dispara na fase global.
+Um tick está começando.
 
 | ID | Desde | Escopos | Cancelável | Recurso |
 | --- | --- | --- | --- | --- |
-| 39 | 1.0 | region, global | não | `core` |
+| 39 | 1.0 | global | não | `core` |
 
 | Campo | Tipo | Mutável | Descrição |
 | --- | --- | --- | --- |

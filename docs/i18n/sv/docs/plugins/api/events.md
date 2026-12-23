@@ -182,7 +182,7 @@ Ett kommando ska just köras, från en spelare i spelarens region eller från ko
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | nej | Spelaren som skickade det, utelämnad för konsolen. Valfritt. |
-| `command` | `str` | ja | Kommandot, utan `/`. |
+| `command` | `str` | ja | Kommandot, utan det `/` som en spelare skriver. Ett som ändrats till att börja med `/` körs bara om en plugins kommando har det namnet, till exempel `//set`. Annars kastas det. |
 
 ## player_interact_block
 
@@ -377,7 +377,7 @@ En entitet togs bort: dödad, kasserad eller despawnad. Servern utlöser inte de
 
 ## entity_damage
 
-En entitet ska just ta skada. Servern utlöser inte den här händelsen ännu.
+En spelare eller en mobb ska just skadas. Om du avbryter är det som om träffen aldrig kom.
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
@@ -388,8 +388,8 @@ En entitet ska just ta skada. Servern utlöser inte den här händelsen ännu.
 | `entity` | [`handle:entity`](README.md#handles) | nej | Entiteten. |
 | `source` | [`handle:registry_entry`](README.md#handles) | nej | Skadetypen. |
 | `attacker` | [`handle:entity`](README.md#handles) | nej | Den anfallande entiteten, om någon. Valfritt. |
-| `amount` | `f32` | ja | Skadan, före rustning. |
-| `knockback` | `f64` | ja | Knuffens styrka. |
+| `amount` | `f32` | ja | Skadan före sköld och rustning, och under skadenedkylningen bara det som går utöver den förra träffen. Ett ändligt tal, minst 0. |
+| `knockback` | `f64` | ja | Styrkan hos knuffen som följer med skadan. Ett ändligt tal, minst 0. |
 
 ## entity_death
 
@@ -412,7 +412,7 @@ En mobb dog.
 
 ## entity_heal
 
-En spelare ska just läka. Andra entiteter utlöser den inte ännu.
+En spelare eller en mobb ska just läka.
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
@@ -451,7 +451,7 @@ Innan en effekt från en brygd eller ett förbrukningsföremål når ett mål. A
 
 ## projectile_hit
 
-En projektil träffade en entitet eller ett block. Att avbryta låter den passera. Servern utlöser inte den här händelsen ännu.
+En projektil är på väg att träffa en entitet eller ett block. Om du avbryter en träff på en entitet flyger den vidare förbi den. Om du avbryter en träff på ett block lämnas blocket som det är, och projektilen gör inte det den annars skulle ha gjort där.
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
@@ -497,7 +497,7 @@ En mobb väljer ett nytt mål. Servern utlöser inte den här händelsen ännu.
 
 ## portal_use
 
-En spelare ska just gå genom en portal, innan utgången byggs. Andra entiteter utlöser den inte ännu.
+En spelare eller en annan entitet ska just gå genom en portal, innan utgången byggs.
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
@@ -507,7 +507,7 @@ En spelare ska just gå genom en portal, innan utgången byggs. Andra entiteter 
 | --- | --- | --- | --- |
 | `entity` | [`handle:entity`](README.md#handles) | nej | Entiteten. |
 | `from` | [`handle:world`](README.md#handles) | nej | Världen den lämnar. |
-| `to` | [`handle:world`](README.md#handles) | nej | Världen spelaren går till. |
+| `to` | [`handle:world`](README.md#handles) | nej | Världen den går till. |
 
 ## chunk_load
 
@@ -599,11 +599,11 @@ En världs väder ändras.
 
 ## tick_start
 
-En tick börjar. En regionhanterare kan prenumerera, men servern utlöser den bara i den globala fasen i dag.
+En tick börjar.
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
-| 39 | 1.0 | region, global | nej | `core` |
+| 39 | 1.0 | global | nej | `core` |
 
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |

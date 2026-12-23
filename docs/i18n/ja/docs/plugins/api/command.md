@@ -23,7 +23,7 @@ int32_t calcite_v1_command_register(uint64_t ctx, const uint8_t* spec_ptr, size_
 
 | 引数 | 型 | 説明 |
 | --- | --- | --- |
-| `spec` | `bytes` | NBT コンパウンド: リテラルの語 `path`、Brigadier パーサー付きの引数 `args`、最初の省略可能な引数のインデックス `optional_from`、ノード `permission`、そして `scope`（プレイヤー用なら `region`、コンソールでも使うなら `global`）。 |
+| `spec` | `bytes` | NBT コンパウンド: リテラルの語 `path`（最初の語は、それ自体を `/` で始められます）、Brigadier パーサー付きの引数 `args`、最初の省略可能な引数のインデックス `optional_from`、ノード `permission`、そして `scope`（プレイヤー用なら `region`、コンソールでも使うなら `global`）。ほかに `replace`（バニラが持つ名前を引き継ぐ bool。`whole_world` が必要）。 |
 
 結果: [`handle:command`](README.md#handles). コマンド。
 
@@ -33,7 +33,7 @@ int32_t calcite_v1_command_register(uint64_t ctx, const uint8_t* spec_ptr, size_
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 81 | 1.0 | region, global | なし | `core` | プロトコルバージョンに非依存 |
+| 81 | 1.0 | region, global, server | なし | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_command_reply(uint64_t ctx, const uint8_t* text_ptr, size_t text_len, uint32_t failure);
@@ -52,7 +52,7 @@ int32_t calcite_v1_command_reply(uint64_t ctx, const uint8_t* text_ptr, size_t t
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 82 | 1.0 | global | `console` | `core` | プロトコルバージョンに非依存 |
+| 82 | 1.0 | global, server | `console` | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_command_run_console(uint64_t ctx, const uint8_t* line_ptr, size_t line_len);

@@ -254,6 +254,24 @@ fn a_region_publishes_and_takes_back_at_the_barrier() {
     let got = next(mut io, mut tape)
     assert(got[0].op == op and the(io, "second").file_name == "Second.zip")
 
+    // One a region cancels before the cut never goes up, though it's made (CAL-1783).
+    let late = publish(mut io, "second", PACK_SOURCE_ZIP, a_zip([("pack.mcmeta", META), ("a", "late")]))
+    let marker = publish(mut io, "third", PACK_SOURCE_ZIP, zip)
+    var region: IoQueue? = some(IoQueue.new(3))
+    assert(io.cancel(mut region, String("demo"), late) == STATUS_OK)
+    if let q = mut region { io.expect(mut q) }
+    let after = next(mut io, mut tape)
+    assert(after.len() == 1 and after[0].op == marker and the(io, "second").file_name == "Second.zip", "the cancelled pack went up")
+    var queues = SortedMap<u32, IoQueue>()
+    io.barrier(mut queues)
+    withdraw(mut io, "third")
+    let run = path.join(place.cache(), io.packs.run.copy())
+    for _ in 0..1000 {
+        if list(run.copy())!.len() == 1 { break }
+        unsafe { sleep(5000000) }
+    }
+    assert(list(run)!.len() == 1, "the cancelled pack's copy is still there")
+
     // What waits for the barrier may hold only so much, and the rest fail without being kept.
     var full: IoQueue? = some(IoQueue.new(4))
     var big: List<u8> = [1]
@@ -395,6 +413,60 @@ fn a_hot_restart_takes_the_packs_over() {
     place.clean()
 }
 
+fn the_plugins_assets_have_a_copy_of_their_own() {
+    let place = Place.new()
+    var io = place.io()
+    assert(io.packs.is_empty())
+    io.packs.put_assets("aa", "one".to_bytes(), true)!
+    let first = io.packs.with_hash("aa")!
+    assert(not io.packs.is_empty() and first.size == 3 and read(first.file.copy())! == "one".to_bytes())
+    // No plugin's, so none is listed or limited by it, and a plugin that unloads takes nothing.
+    assert(io.packs.all().is_empty() and io.packs.changes == 0)
+    io.drop_plugin(String("demo"))
+    io.packs.put_assets("bb", "two".to_bytes(), true)!
+    assert(io.packs.with_hash("aa") == none and not exists(first.file.copy()))
+    let second = io.packs.with_hash("bb")!
+
+    // A hot restart hands over what plugins have published, and only that.
+    let zip = a_zip([("pack.mcmeta", META)])
+    _ = published(mut io, "main", PACK_SOURCE_ZIP, zip)
+    let (run, packs) = io.packs.carry()
+    assert(packs.len() == 1 and packs[0].1 == "main")
+    var after = place.io()
+    after.inherit(io.serial(), true)
+    after.packs.restore(run, packs)
+    after.packs.put_assets("bb", "two".to_bytes(), true)!
+    let copy = after.packs.with_hash("bb")!
+    assert(copy.file != second.file and exists(copy.file.copy()))
+    // One that gives up takes its own copy with it, and not the old process's.
+    after.stop()
+    assert(not exists(copy.file.copy()) and exists(second.file.copy()) and exists(the(io, "main").file.copy()))
+    let theirs = the(io, "main").file.copy()
+    io.packs.hand_over()
+    assert(not exists(second.file.copy()) and exists(theirs), "the old process left its copy, or took the plugin's")
+    io.stop()
+
+    // With nothing published there's no folder to hand over, and the old one goes.
+    var alone = place.io()
+    alone.packs.put_assets("cc", "three".to_bytes(), true)!
+    let last = alone.packs.with_hash("cc")!
+    let kept = last.file.copy()
+    assert(alone.packs.carry() == (String(), []))
+    alone.packs.hand_over()
+    assert(not exists(path.parent_dir(kept)!) and alone.packs.is_empty())
+    alone.stop()
+
+    // One that can't be written leaves the one before. A replay writes none.
+    var nowhere = AsyncIo.new(path.join(place.dir.copy(), "plugins"), true)
+    nowhere.packs.put_assets("dd", "four".to_bytes(), false)!
+    assert(nowhere.packs.with_hash("dd")!.file.is_empty())
+    assert(match nowhere.packs.put_assets("ee", "five".to_bytes(), true) { ok => false, err(_) => true })
+    assert(nowhere.packs.with_hash("dd") != none and nowhere.packs.with_hash("ee") == none)
+    nowhere.packs.drop_assets()
+    assert(nowhere.packs.is_empty())
+    place.clean()
+}
+
 fn a_start_clears_what_a_crash_left() {
     let place = Place.new()
     make_dir_all(path.join(place.cache(), "dead"))!
@@ -445,6 +517,7 @@ pub fn main() {
     a_plugin_over_its_limit_gets_a_failure()
     a_reload_keeps_packs_and_a_failed_one_undoes_its_own()
     a_hot_restart_takes_the_packs_over()
+    the_plugins_assets_have_a_copy_of_their_own()
     a_start_clears_what_a_crash_left()
     a_replay_has_the_same_packs_and_touches_no_disk()
     println("ok")

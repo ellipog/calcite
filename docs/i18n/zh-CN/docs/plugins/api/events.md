@@ -182,7 +182,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | 否 | 发出命令的玩家；由控制台发出时省略。 可选。 |
-| `command` | `str` | 是 | 命令，不含开头的 `/`。 |
+| `command` | `str` | 是 | 命令，不含玩家输入的开头 `/`。如果改成以 `/` 开头，只有某个插件的命令正好叫这个名称（例如 `//set`）时才会运行，否则会被丢弃。 |
 
 ## player_interact_block
 
@@ -377,7 +377,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 
 ## entity_damage
 
-实体即将受到伤害。服务器目前还不会触发此事件。
+玩家或生物即将受到伤害。取消后就像这次攻击从未发生。
 
 | ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
@@ -388,8 +388,8 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | `entity` | [`handle:entity`](README.md#handles) | 否 | 实体。 |
 | `source` | [`handle:registry_entry`](README.md#handles) | 否 | 伤害类型。 |
 | `attacker` | [`handle:entity`](README.md#handles) | 否 | 攻击实体（如有）。 可选。 |
-| `amount` | `f32` | 是 | 护甲减免前的伤害。 |
-| `knockback` | `f64` | 是 | 击退强度。 |
+| `amount` | `f32` | 是 | 盾牌和护甲减免前的伤害。在伤害冷却期间，只是超出上次攻击的部分。须为不小于 0 的有限值。 |
+| `knockback` | `f64` | 是 | 伤害自带的推开力度。须为不小于 0 的有限值。 |
 
 ## entity_death
 
@@ -412,7 +412,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 
 ## entity_heal
 
-玩家即将恢复生命值。其他实体目前还不会触发。
+玩家或生物即将恢复生命值。
 
 | ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
@@ -451,7 +451,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 
 ## projectile_hit
 
-弹射物击中了实体或方块。取消会让弹射物穿过目标。服务器目前还不会触发此事件。
+弹射物即将命中实体或方块。取消对实体的命中会让它越过该实体继续飞行。取消对方块的命中会让方块保持原样，弹射物也不会在那里产生效果。
 
 | ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
@@ -497,7 +497,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 
 ## portal_use
 
-玩家即将穿过传送门，此时出口尚未建造。其他实体目前还不会触发。
+玩家或其他实体即将穿过传送门，此时出口尚未建造。
 
 | ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
@@ -507,7 +507,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | --- | --- | --- | --- |
 | `entity` | [`handle:entity`](README.md#handles) | 否 | 实体。 |
 | `from` | [`handle:world`](README.md#handles) | 否 | 实体离开的世界。 |
-| `to` | [`handle:world`](README.md#handles) | 否 | 玩家前往的世界。 |
+| `to` | [`handle:world`](README.md#handles) | 否 | 实体前往的世界。 |
 
 ## chunk_load
 
@@ -599,11 +599,11 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 
 ## tick_start
 
-一个游戏刻即将开始。区域处理程序可以订阅，但服务器目前只在全局阶段触发此事件。
+一个游戏刻即将开始。
 
 | ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
-| 39 | 1.0 | region, global | 否 | `core` |
+| 39 | 1.0 | global | 否 | `core` |
 
 | 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |

@@ -1,0 +1,213 @@
+/// What a player's client has of the rock across a hot restart, with anti-xray (D2490) on before it,
+/// after it or both. The client keeps its chunks, while the new process hides ores by its own
+/// settings and with decoys of its own, whose key is another. So its chunks are sent once more
+/// where there are decoys or the settings changed, and else not one is.
+///
+/// The client's blocks are followed over the restart: they're what a chunk's packet of the new
+/// server holds, before anything is dug but a dark shaft beside an ore, opened to the sky right after
+/// the restart (CAL-3065), and as a tunnel is dug after it.
+///
+/// Windows can't hand a connection over. There the player joins the new server, the chunks that
+/// sends are thrown away for those the old one sent, and what a carried player's join does of
+/// anti-xray is asked of it.
+module test.anti_xray_restart
+
+import protocol.codec.{Codec}
+import protocol.state.{State}
+import resources.identifier.{Identifier}
+import server.handoff.{contract_changes}
+import std.crypto.{RsaKey}
+import std.env.{os}
+import std.fs.{make_dir_all}
+import std.net.{Net}
+import std.time.{Instant}
+import storage.level.{Spawn}
+import storage.players.{PlayerFiles}
+import test.anti_xray_dig.{View, count_named, dig, take_packets, ticks, walk}
+import test.support.hostile.{Client, Rig, Vanilla, WORLDS, answer, load_vanilla_data, open_server, stopped}
+import world.anti_xray.{Settings}
+import world.pos.{BlockPos}
+
+// The box of rock, with a cave at its west end the player stands in and digs from.
+const LOW: (i32, i32, i32) = (-12, -61, -8)
+const HIGH: (i32, i32, i32) = (48, -37, 12)
+const CAVE_X: i32 = -6
+const Y: i32 = -49
+const END_X: i32 = 26
+const SHAFT: (i32, i32, i32) = (40, -50, 6)
+
+fn settings(on: bool, decoys: str, ray: bool = false) -> Settings {
+    var s = Settings.parse_rays(on, String(""), ray)
+    assert(s.fake_ores(String(decoys)))
+    return s
+}
+
+fn served(v: mut Vanilla, s: Settings, folder: String, now: u64, wipe: bool) -> Rig {
+    v.world.settings.anti_xray = s.copy()
+    let net = Net.new()!
+    var server = open_server(v, net, RsaKey.generate(1024), "{WORLDS}/{folder}", wipe)
+    // The player comes back where they were.
+    let players = "{WORLDS}/{folder}/players/data"
+    make_dir_all(players)!
+    server.set_spawn(Spawn { dimension: Identifier { namespace: "minecraft", path: "overworld" }, pos: BlockPos { x: 0, y: -60, z: 0 }, yaw: 0.0f32, pitch: 0.0f32 }, 0, some(PlayerFiles { folder: players.copy() }))
+    server.open_saving(PlayerFiles { folder: players }, "{WORLDS}/{folder}")
+    let port = server.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: now, loud: false }
+    rig.console("gamerule spawn_mobs false")
+    return rig
+}
+
+// The blocks from `low` to `high` the client has otherwise than a chunk's packet would send them
+// now, and than they are where `real_too`: how many, and the first. Its view doesn't reach all of them.
+fn wrong(rig: Rig, view: View, low: (i32, i32, i32), high: (i32, i32, i32), real_too: bool) -> (i32, String) {
+    var n = 0
+    var there = 0
+    var first = String()
+    for y in low.1..high.1 + 1 {
+        for z in low.2..high.2 + 1 {
+            for x in low.0..high.0 + 1 {
+                let had = view.get(x, y, z) else continue
+                there += 1
+                let (real, sent) = rig.server.xray_cell_for_test(0, x, y, z)
+                if had == sent or (real_too and had == real) { continue }
+                if n == 0 { first = "{x}, {y}, {z} had as {had}, is {real}, a packet sends {sent}" }
+                n += 1
+            }
+        }
+    }
+    assert(there > 0, "the client has none of the rock")
+    return (n, first)
+}
+
+// The new server with the old one's player, and what changed in what clients are told.
+fn taken_over(v: mut Vanilla, old: own Rig, s: Settings, folder: String, before_line: bool) -> (Rig, List<String>) {
+    var from = old
+    var said = String.from_utf8(from.server.handoff_contract())!
+    // As a build from before anti-xray was in it says it.
+    if before_line {
+        said = said.lines().filter(|line| not line.starts_with("anti-xray=")).join("\n")
+    }
+    let carries = os() != "windows"
+    var handed = from.server.handed(from.net, -1, from.port, none, 0, from.now)
+    assert(handed.players.len() == if carries { 1 } else { 0 }, "{handed.players.len()} players handed over")
+    stopped(mut from)
+    var rig = served(mut v, s, folder, from.now, false)
+    let changes = contract_changes(said.to_bytes(), rig.server.handoff_contract())
+    if not carries {
+        let a = rig.join(String("Bot"))
+        ticks(mut rig, a, 40)
+        rig.clients[a].play_bytes = some([])
+        rig.server.resend_disguised_for_test(rig.clients[a].id, changes)
+        return (rig, changes)
+    }
+    rig.server.continue_counts(handed)
+    let (conn, socket) = rig.net.pair()!
+    handed.players[0].socket = socket
+    rig.clients.push(Client { conn: conn, codec: Codec.new(), closed: false, state: State.Play, name: String("Bot"), play_bytes: some([]) })
+    rig.server.stage_handed(handed.players, rig.now)
+    let start = unsafe { Instant.now() }
+    while not rig.server.staged_ready() {
+        assert(unsafe { Instant.now() }.secs_since(start) < 60.0, "the player wasn't staged")
+        rig.wait_step()
+    }
+    assert(rig.server.adopt_handed(rig.net, handed.players, changes, rig.now) == 1, "the player wasn't taken over")
+    rig.settle()
+    return (rig, changes)
+}
+
+// A restart from `was` to `now`: whether the chunks are sent again, `again`, and what the client
+// has is right.
+fn restarted(v: mut Vanilla, name: str, was: Settings, now: Settings, again: bool, before_line: bool = false) {
+    let folder = "anti-xray-restart"
+    var old = served(mut v, was, folder, 0, true)
+    let a = old.join(String("Bot"))
+    old.console("gamemode creative Bot")
+    old.console("tp Bot 16.5 -30 2.5")
+    old.accept_pending(a)
+    ticks(mut old, a, 20)
+    old.console("fill {LOW.0} {LOW.1} {LOW.2} {HIGH.0} {HIGH.1} {HIGH.2} minecraft:deepslate")
+    old.console("fill {LOW.0 + 1} {Y} 0 {CAVE_X} {Y + 2} 4 minecraft:air")
+    for x in 0..8 { old.console("setblock {x * 4} {Y + x % 3 - 1} {x % 2 * 6 - 1} minecraft:deepslate_diamond_ore") }
+    // Two the tunnel uncovers at its start, before the new server has sent a chunk for any other reason.
+    old.console("setblock {CAVE_X + 2} {Y} 4 minecraft:deepslate_diamond_ore")
+    old.console("setblock {CAVE_X + 3} {Y + 1} 0 minecraft:deepslate_diamond_ore")
+    // One at the foot of a dark shaft, far from the tunnel.
+    old.console("fill {SHAFT.0} {SHAFT.1} {SHAFT.2} {SHAFT.0} {HIGH.1 - 1} {SHAFT.2} minecraft:air")
+    old.console("setblock {SHAFT.0 - 1} {SHAFT.1} {SHAFT.2} minecraft:deepslate_diamond_ore")
+    ticks(mut old, a, 5)
+    // Away and back, so that the box comes in chunks as they hide it.
+    old.console("tp Bot 400.5 -30 400.5")
+    old.accept_pending(a)
+    ticks(mut old, a, 20)
+    old.clients[a].play_bytes = some([])
+    old.console("tp Bot {CAVE_X - 1}.5 {Y} 2.5 -90 0")
+    old.accept_pending(a)
+    ticks(mut old, a, 40)
+    var view = View { min_y: -64 }
+    _ = take_packets(old, a, 0, mut view)
+    let (early, why) = wrong(old, view, LOW, HIGH, false)
+    assert(early == 0, "{name}, before the restart: {early}: {why}")
+
+    let (taken, changes) = taken_over(mut v, old, now, folder, before_line)
+    var rig = taken
+    // At once, before the player's look at what's far away has made this process find what's hidden there.
+    var waited = 0
+    while not answer(mut rig, "setblock {SHAFT.0} {HIGH.1} {SHAFT.2} minecraft:air").contains("Changed the block") {
+        assert(waited < 100, "{name}: the shaft wasn't opened after the restart")
+        waited += 1
+        ticks(mut rig, 0, 1)
+    }
+    let same = was.summary() == now.summary() and not (before_line and now.on)
+    assert(changes.join(", ") == if same { "" } else { "anti-xray" }, "{name}: {changes} changed")
+    ticks(mut rig, 0, 60)
+    var read = take_packets(rig, 0, 0, mut view)
+    let chunks = count_named(rig, 0, "level_chunk_with_light")
+    let (kept, first) = wrong(rig, view, LOW, HIGH, false)
+    // Hidden before the restart, and nothing hides it in daylight.
+    let bright = (SHAFT.0 - 1, SHAFT.1, SHAFT.2)
+    let (real, sent) = rig.server.xray_cell_for_test(0, bright.0, bright.1, bright.2)
+    assert(sent == real, "{name}: a packet still hides the ore that daylight reaches after the restart")
+    let had = view.get(bright.0, bright.1, bright.2)
+    assert(had == some(real), "{name}: the ore that daylight reaches after the restart, {real}, is {had} for the player")
+    var sequence = 1
+    for x in CAVE_X + 1..END_X {
+        rig.send(0, walk(f64(x) - 0.5, f64(Y), 2.5))
+        for z in 1..4 {
+            for y in Y..Y + 2 {
+                rig.send(0, dig(x, y, z, sequence))
+                sequence += 1
+                view.set(x, y, z, 0u32)
+            }
+        }
+        ticks(mut rig, 0, 3)
+        if rig.clients[0].pending { rig.accept_pending(0) }
+    }
+    ticks(mut rig, 0, 5)
+    read = take_packets(rig, 0, read, mut view)
+    assert(rig.server.xray_cell_for_test(0, END_X - 1, Y, 2).0 == 0, "{name}: the tunnel wasn't dug")
+    let (left, _) = wrong(rig, view, LOW, HIGH, true)
+    // Those the player digs up to.
+    let (beside, one) = wrong(rig, view, (CAVE_X, Y - 1, 0), (END_X, Y + 2, 4), true)
+    assert(kept == 0 and left == 0, "{name}: {kept} blocks are wrong after the restart ({first}), {left} once the tunnel is dug, {beside} of them beside it ({one}); {chunks} chunks were sent again")
+    assert((chunks > 0) == again, "{name}: {chunks} chunks were sent again")
+    stopped(mut rig)
+    println("ok {name}: {chunks} chunks sent again")
+}
+
+pub fn main() {
+    var v = load_vanilla_data()
+    let (off, hide, veins, full) = (settings(false, "false"), settings(true, "false"), settings(true, "veins"), settings(true, "full"))
+    restarted(mut v, "off", off, off, false)
+    restarted(mut v, "hidden", hide, hide, false)
+    restarted(mut v, "hidden, with rays", settings(true, "false", true), settings(true, "false", true), false)
+    restarted(mut v, "decoys", veins, veins, true)
+    restarted(mut v, "decoys and rays", settings(true, "veins", true), settings(true, "veins", true), true)
+    restarted(mut v, "rays turned on", hide, settings(true, "false", true), true)
+    restarted(mut v, "decoys turned off", veins, hide, true)
+    restarted(mut v, "all turned off", full, off, true)
+    restarted(mut v, "turned on", off, hide, true)
+    // From a build that doesn't say it.
+    restarted(mut v, "decoys, an older build", veins, veins, true, true)
+    restarted(mut v, "off, an older build", off, off, false, true)
+    println("ok")
+}

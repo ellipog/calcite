@@ -49,7 +49,7 @@ Her skiller Calcite seg fra vanilla:
 - **`test`** kjører funksjonstester og blokkbaserte tester, de to typene vanilla har. En test av en annen type består ikke, og merkes som en test Calcite ikke kjører ennå.
 - **`version`** avslutter med en linje om Calcite: hvilken utgivelse det er eller at det er en utviklerversjon, commiten og plattformen.
 
-Calcites egne kommandoer kommer etter vanillas. `gmc` og de andre kortformene, `flyspeed`, `dimension`, `language`, `tps`, `mspt` og `health` krever tillatelsesnivå 2, `profile` nivå 3, og `pregen`, `restart`, `update`, `upgrade`, `quarantine` og `plugin` nivå 4:
+Calcites egne kommandoer kommer etter vanillas. `gmc` og de andre kortformene, `flyspeed`, `dimension`, `language`, `tps`, `mspt` og `health` krever tillatelsesnivå 2, `profile` nivå 3, og `diag`, `pregen`, `restart`, `update`, `upgrade`, `quarantine` og `plugin` nivå 4:
 
 | Kommando | Hva den gjør |
 | --- | --- |
@@ -58,6 +58,7 @@ Calcites egne kommandoer kommer etter vanillas. `gmc` og de andre kortformene, `
 | `mspt` | Persentiler for tick-tid (snitt, p50, p95, p99 og maks) over 10 s, 1 min og 5 min, pluss tick-fasene som tar mest tid |
 | `health` | Øyeblikksbilde av helsen til serveren: TPS, MSPT, CPU, RAM, antall per dimensjon, arbeidskøer og lag spikes |
 | `profile ...` | Innebygd profiler: `start`, `stop`, `status`, `cancel`, `spikes`, `entities`, `chunks`, `plugins`, `xray`, `monitor` ([Profilering](profiling.md)) |
+| `diag [full]` | Skriver én fil med det som trengs for å undersøke et problem: versjonen, maskinen, innstillingene, tickene, de siste krasjrapportene, slutten av loggen og en profilering ([En fil å gi videre](profiling.md#a-file-to-hand-over)) |
 | `pregen ...` | Genererer et område på forhånd ([Forhåndsgenerering av chunker](../pregen.md)) |
 | `restart`, `restart transfer`, `restart into <path>` | Starter serveren på nytt og holder spillerne tilkoblet der det går. `restart into` kan bare brukes fra konsollen, og fra RCON med `restart-into-from-rcon=true` ([Hot restart](../hosting.md#hot-restarts)) |
 | `update [check\|rollback\|<tag>] [--plugins] [--force]` | Installerer den nyeste versjonen for samme Minecraft-versjon, sier om det finnes en, eller går tilbake til den forrige versjonen ([Oppdateringer og oppgraderinger](configuration.md#updates-and-upgrades)) |

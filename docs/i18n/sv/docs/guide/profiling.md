@@ -31,12 +31,17 @@ Starta en inspelning i chatten eller konsolen:
 
 Medan den körs mäter Calcite varje tickfas per dimension (mellan tickar, schemalagda uppgifter, funktioner från datapaket, block- och vätsketick, delfaser av chunktick, blockhändelser, entiteter, blockentiteter, nätverk och sparande), varje entitetstyp som tickas, varje typ av tickande blockentitet, heta punkter per chunk, funktioner från datapaket, varje plugins tid per hanterare och anti-xrays tid per del.
 
+Calcite mäter också stegen som fyller resten av en tick, till exempel pluginernas tur och kontrollerna mot Mojangs tjänster, och de längsta stegen inne i faserna, till exempel sparande och sändning av chunkar. På Linux visar rapporten också hur länge ticktråden kördes och hur länge den väntade på en processor i varje tick, och hur ofta servern förbrukade sin CPU-kvot, om den har en. Om en långsam tick mest väntade hade maskinen för lite CPU, eller så hade servern förbrukat sin kvot. Om den varken kördes eller väntade var det en disk eller en annan tråd som höll upp den, eller värden för en virtuell server som tog tiden. Rapporten har det mesta som värden kan ha tagit av en sådan tick. Visaren säger vad det var för varje långsam tick där mätvärdena avgör det, och listar tickens längsta steg. Allt detta lägger till ungefär 0,01 ms per tick medan en profil körs, eller 0,03 ms med en CPU-kvot.
+
+Rapporten visar också vad serverns andra trådar gjorde. För varje grupp av trådar, till exempel de som genererar chunkar eller skriver regionfiler, visar den hur många trådar det var, och för vissa hur mycket arbete gruppen hade i slutet av varje tick. På Linux visar den också hur stor del av tiden de var upptagna och hur stor del de väntade på en processor. Den visar hur många chunkar servern hade begärt som inte var klara än. Den visar dessutom vad ticktråden själv väntade på, till exempel en chunk den behövde direkt eller filer som skrevs till disken, hur ofta och hur länge. Visaren tar med en sådan väntan på en långsam tick när den var minst en tiondel av ticken. På Linux läses trådarna av var 10:e sekund, och det tar ungefär 0,5 ms med 60 trådar. Ingen tick i rapporten blir längre av det.
+
 När den stoppas:
 
 - Hela rapporten sparas lokalt under `debug/profiling/calcite-<timestamp>.calcite-profile.json`.
 - Om inte `--local` anges eller `profile-upload=false` är satt i `calcite.properties` laddar Calcite upp en gzippad kopia i bakgrunden (som aldrig blockerar en tick) till `profile-url` (standard `https://calcitemc.com`) och skriver ut en klickbar länk.
 - Som standard är uppladdade profiler **tillfälliga**: vem som helst med den slumpmässiga URL:en kan läsa länken medan den är öppen (upp till 2 timmar), och den första webbläsarfliken som öppnar den äger sessionen och raderar den 15 sekunder efter att fliken stängts. En länk som ingen öppnar raderas efter 15 minuter. Klicka på **Dela i 24 timmar** i visaren (eller kör `/profile stop --share`) för att skapa en länk som alla kan läsa och som gäller i 24 timmar.
 - Profiler innehåller aldrig spelarnamn, UUID:n eller IP-adresser. De innehåller koordinater för upptagna chunkar, dimensions-id:n, id:n för funktioner från datapaket, antal för OS, CPU och RAM, och serverns commit.
+- De visar också vad servern kördes med: bygget, med commit, gren och om det hade lokala ändringar, processorns namn, om servern upptäckte att den kördes i en container, hur många trådar varje grupp har, och inställningarna och spelreglerna som påverkar hastigheten. Inställningar som innehåller fritext, en sökväg, en adress eller en port är aldrig med, och inte heller världens namn. Datapaketen från vanilla nämns vid namn, medan andra bara räknas.
 
 Andra underkommandon till `/profile`:
 
@@ -53,13 +58,32 @@ Andra underkommandon till `/profile`:
 
 Vanillas `/perf start|stop` använder samma profilerare, och skriver fullständiga hierarkiska uppdelningar till `server/profiling.txt` och `server/profile.json` i `debug/profiling/*.zip` (som kan släppas direkt på `calcitemc.com/profile`).
 
+## En fil att lämna över {#a-file-to-hand-over}
+
+När en server laggar, står stilla eller har kraschat skriver `/diag` en enda textfil till den som ska undersöka det. Kommandot kräver behörighetsnivå 4 och fungerar även från konsolen. Det profilerar servern i 10 sekunder, skriver `debug/diag/diag-<time>.txt` i serverns mapp och säger vilken del av tickarna som tog längst tid. Ingenting laddas upp.
+
+Filen innehåller:
+
+- versionen, maskinen, minnet, trådarna, och de inställningar och spelregler som en profil har
+- hur lång tid tickarna tog, de senaste laggtopparna, entiteterna och de mest belastade chunkarna med koordinater, och varje plugins tid
+- de tre senaste kraschrapporterna från de senaste 30 dagarna
+- de tre senaste ögonblicksbilderna av en lång tick från de senaste 30 dagarna
+- loggens senaste varningar och fel, högst 500 rader, och de från loggen innan om servern startade för mindre än en halvtimme sedan
+- profilen, som går att öppna i visaren om du sparar den delen som en egen fil
+
+Om en annan profilering redan pågår skrivs filen direkt, utan profil.
+
+Spelarnas namn, UUID:n och adresser är inte med, och inte heller chatt, kommandon, världens frö eller sökvägar utanför serverns mapp. Från loggen visas bara de rader som Calcite vet går bra att dela. Andra varningar, till exempel från en plugin, står där med klockslaget och `[left out]` i stället för texten, så att du hittar dem i serverns egen logg. Där en rad upprepar en inställning som inte delas, till exempel ett lösenord, står det `[setting]`. Läs filen innan du delar den.
+
+`/diag full` behåller alla rader i loggen, med namnen, adresserna, chatten, kommandona och sökvägarna i dem. Fröet och det som inställningarna innehåller är fortfarande inte med.
+
 ## Pluginer {#plugins}
 
 Varje anrop till en plugin tidtas, alltid, oavsett om en profil körs eller inte. En plugins tid är dess egen: när dess hanterare anropar en annan plugins tjänst hamnar tjänstens tid på leverantörens rad, inte anroparens. Det skiljer sig från `plugin-tick-budget-ms`, som debiterar anroparen för de tjänster den väntar på, eftersom anroparen valde att anropa dem. Arbetarsteg, som världsgenerering, körs utanför ticken och räknas separat.
 
 Varje plugin har en rad per hanterare (`on_load`, `command`, `task`, varje händelse och resten) med anrop, tid, längsta anrop, budgetöverskridanden och fel. Dess tid per tick är ett glidande medelvärde över ungefär den senaste minuten.
 
-En plugins heap, som `/health`, `/profile plugins`, en profils rapport och `calcite:plugins` visar, är det mesta minne den har hållit på en gång. En native plugins heap töms när varje anrop returnerar, så den är det mesta som ett enskilt anrop har hållit sedan pluginen lästes in, inklusive de tillfälliga heaparna för dess steg i världsgenereringen. En WASM-plugins minne växer bara, så dess storlek är samma mått. `/health` summerar pluginernas heapar, så dess summa kan vara mer än de någonsin höll samtidigt.
+En plugins heap, som `/health`, `/profile plugins`, en profils rapport och `calcite:plugins` visar, är det mesta minne den har hållit på en gång. En native plugins heap töms när varje anrop returnerar, så den är det mesta som ett enskilt anrop har hållit sedan pluginen lästes in, inklusive de tillfälliga heaparna för dess steg i världsgenereringen. En WASM-plugins heap är det mesta som dess minne har hållit sedan den lästes in, även om en krasch senare har gett den en ny instans. `/health` summerar pluginernas heapar, så dess summa kan vara mer än de någonsin höll samtidigt.
 
 - En lagspik eller en rad från `/profile monitor` nämner den plugin som tog mest av den ticken, och dess långsammaste hanterare, när pluginer tog något av den.
 - En profils rapport har en lista `plugins` med varje plugins rader för inspelningen, bland dem tid för dess arbetarsteg, budgetöverskridanden och fel, och varje ticks och topps plugintid. I sammanfattningen är `plugin_ns` plugintid inuti tickarna och `plugin_between_ns` tiden mellan dem, som händelser från spelarnas paket; de två blir tillsammans radernas tid.
@@ -81,7 +105,7 @@ När anti-xray är på mäts dess tid alltid, oavsett om en profil körs eller i
 - `/mspt` visar anti-xrays andel av ticktrådens arbete över 10 s, 1 min och 5 min, och dess tid per tick på stråltrådarna och chunkskrivarna.
 - `/health` visar dess lager, dess tid per tick under den senaste minuten på vart och ett, och minnet den håller nu, med en knapp för `/profile xray`.
 - En lagspik eller en rad från `/profile monitor` nämner anti-xray och dess långsammaste del när den tog en tiondel av den ticken eller mer.
-- En profils rapport har en sektion `hide_ores`: läge och lager, tid på ticktråden totalt, per tick, som andel av tickarnas arbete och i dess långsammaste tick, tid på stråltrådarna och chunkskrivarna, varje dels tid, tickar och längsta, vad den räknat under inspelningen, och dess minne nu och som mest sedan servern startade. Sammanfattningen har `xray_ns`, `xray_share` och `xray_off_tick_ns`, varje tick sin `xray_ns`, och varje topp sina `xray_ns`, `xray_part` och `xray_part_ns`. Trädet lägger de delar som körs i nätverksfasen under den, som `hide_ores`.
+- En profils rapport har en sektion `hide_ores`: läge och lager, tid på ticktråden totalt, per tick, som andel av tickarnas arbete och i dess långsammaste tick, tid på stråltrådarna och chunkskrivarna, varje dels tid, tickar och längsta, vad den räknat under inspelningen, och dess minne nu och som mest sedan servern startade. Sammanfattningen har `xray_ns`, `xray_share` och `xray_off_tick_ns`, varje tick sin `xray_ns`, och varje topp sina `xray_ns`, `xray_part` och `xray_part_ns`. Trädet lägger de delar som körs när chunkar skickas under det steget i nätverksfasen, `send_chunks`, som `hide_ores`.
 - Vad den räknar: chunkarna som skickats med dolda block, blocken de skickade som ett annat block, och de falska malmer de skickades med; siktlinjens steg, linjerna den provade, stegen som kortades av dess tidsbudget, och genomgångar av dess avlägsna sektioner; blocken den visade och dolde igen, sektionerna den visade på en gång, blockentiteterna den skickade och deras byte; ändringarna den visade en tick för sent; och hur ofta den svarade en klient som frågade efter ett block som var dolt för den, och hur ofta det begränsades.
 - Dess minne: siktlinjens bevakningar och avlägsna sektioner, terrängen som dess strålar läser, nivåernas cachar för avslöjanden och de chunkpaket de behåller, med det mesta var och en höll, och hur många block spelarna har visats som deras chunk dolde.
 - Med anti-xray av mäts eller visas inget av detta, och en profil har ingen sektion `hide_ores`.
@@ -102,6 +126,10 @@ Släpp `before.calcite-profile.json` på `calcitemc.com/profile` och klicka på 
 Som vanilla varnar Calcite när tickloopen hamnar mer än `1 s + 20 * step` efter (2 s vid 20 TPS) och minst `10 s + 100 * step` speltid (15 s, eller 300 tickar vid 20 TPS) har gått sedan föregående varning. `logs/latest.log` och `console-style=vanilla` behåller vanillas exakta rad `Can't keep up! Is the server overloaded? Running Xms or Y ticks behind`.
 
 På grund av det fönstret på 300 tickar rapporterar en jämn överbelastning den samlade eftersläpningen över hela fönstret snarare än ett enskilt stopp: med i snitt 85 ms per tick tar 300 tickar ungefär 25,5 s verklig tid medan speltiden går fram 15 s, vilket ger en varning på cirka 10 500 ms (cirka 210 tickar) ungefär var 25:e sekund. Med `console-style=calcite` visar varningen fönstrets längd och den genomsnittliga ticktiden direkt (till exempel `10500 ms behind over the last 25 s (avg 85 ms/tick), skipping 210 ticks`). Använd `/mspt` eller `/profile spikes` för att skilja jämn överbelastning från enstaka stopp.
+
+Varningen säger också vad som tog tiden: den del av ticken som tog mest medan servern hamnade efter och dess andel, den längsta ticken, hur många chunkar som är laddade och hur mycket minne servern använder. Delen och den längsta ticken gäller högst de senaste 600 tickarna. I `logs/latest.log` och med `console-style=vanilla` är det en egen rad direkt efter vanillas, till exempel `Slowest part: entities, 62%. Worst tick: 412 ms. Loaded chunks: 2304. Memory: 3.10 GB`. Med `console-style=calcite` står det i slutet av samma rad. `The delay came between two ticks` betyder att det mesta av fördröjningen kom medan ingen tick kördes, till exempel för att maskinen var pausad.
+
+När en tick tar 5 sekunder eller mer och servern tar sig igenom den skriver Calcite också `debug/snapshots/stall-<time>.txt` och säger till i loggen. Filen har tiden för varje del av den ticken och av de 100 tickarna före den, från inspelaren som alltid är på, så du behöver inte framkalla det igen med en profilering igång. Högst en skrivs i minuten, och de fem nyaste sparas. En tick som servern aldrig tar sig igenom står i stället i vakthundens kraschrapport.
 
 ## Native CPU-profilering med Linux `perf` {#native-cpu-profiling-with-linux-perf}
 

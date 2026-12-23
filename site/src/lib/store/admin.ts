@@ -13,6 +13,8 @@ export type Named = Account & { login?: string; verified?: boolean };
 
 export interface Session {
 	account: Account;
+	/** The GitHub login the account last signed in with, when the directory has one. */
+	login?: string | null;
 	form_token: string;
 	admin: boolean;
 	verified?: boolean;
@@ -109,12 +111,16 @@ export interface Webhooks {
 	events: DirectoryEvent[];
 }
 
-/** A refusal from the service, with its message in the reader's language when it gave one. */
+/** A refusal from the service, with its message in the reader's language when it gave one. A
+ *  refused draft or profile also gives the field at fault, by its name in the API, and why in
+ *  English. */
 export class ApiError extends Error {
 	constructor(
 		readonly status: number,
 		readonly code: string,
 		message: string,
+		readonly field = '',
+		readonly reason = '',
 	) {
 		super(message);
 	}
@@ -143,8 +149,9 @@ export async function api<T>(method: 'GET' | 'POST' | 'PUT' | 'DELETE', path: st
 	});
 	const value: unknown = await res.json().catch(() => null);
 	if (!res.ok) {
-		const e = (value ?? {}) as { error?: unknown; message?: unknown };
-		throw new ApiError(res.status, typeof e.error === 'string' ? e.error : '', typeof e.message === 'string' ? e.message : '');
+		const e = (value ?? {}) as Record<string, unknown>;
+		const text = (key: string) => (typeof e[key] === 'string' ? e[key] : '');
+		throw new ApiError(res.status, text('error'), text('message'), text('field'), text('reason'));
 	}
 	return value as T;
 }

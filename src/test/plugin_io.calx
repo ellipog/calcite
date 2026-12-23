@@ -10,7 +10,7 @@ module test.plugin_io
 
 import plugin.abi_v1.{
     CAPS_GRANTED, CAP_FILES, CAP_NET_HTTP, CAP_SOCKETS, CAP_SQLITE, CAP_UDP_LISTEN, FILE_OP_APPEND, FILE_OP_DELETE, FILE_OP_LIST, FILE_OP_READ, FILE_OP_WRITE,
-    FN_ASYNC_FILE, FN_ASYNC_HTTP, FN_ASYNC_SOCKET, FN_ASYNC_SQL, FN_ASYNC_UDP_LISTEN, SCOPE_GLOBAL, SCOPE_REGION, SOCKET_KIND_TCP, SOCKET_KIND_UDP, SOCKET_KIND_WEBSOCKET, STATUS_BAD_ARGUMENT,
+    FN_ASYNC_FILE, FN_ASYNC_HTTP, FN_ASYNC_SOCKET, FN_ASYNC_SQL, FN_ASYNC_UDP_LISTEN, HANDLE_ASYNC_OP, HANDLE_PLAYER, SCOPE_GLOBAL, SCOPE_REGION, SOCKET_KIND_TCP, SOCKET_KIND_UDP, SOCKET_KIND_WEBSOCKET, STATUS_BAD_ARGUMENT,
     STATUS_BAD_HANDLE, STATUS_DENIED, STATUS_MISSING_CAPABILITY, STATUS_NOT_FOUND, STATUS_OK, STATUS_PENDING, STATUS_STALE_HANDLE, TASK_OWNER_GLOBAL, AbiHandle,
     CtxToken, check_call,
 }
@@ -20,8 +20,8 @@ import plugin.services.{Finder, Place, Target}
 import java.uuid.{Uuid}
 import server.link.{Link}
 import std.crypto.{P256Key, X509Builder, X509Name}
-import std.env.{os}
-import std.fs.{Kind, exists, kind, make_dir_all, make_link, read, remove_dir_all, temp_dir, write, write_parts}
+import std.env.{os, variable}
+import std.fs.{Kind, exists, kind, list, make_dir_all, make_link, read, remove_dir_all, temp_dir, write, write_parts}
 import std.http.{Header}
 import std.http.server.{Response, Server, ServerEvent}
 import std.http.websocket.{Message as WsMessage}
@@ -29,7 +29,8 @@ import std.nbt.{Tag, decode_any, encode_any}
 import protocol.wire.{Reader, Writer}
 import std.net.{Address, Certificate, Conn, Event, Ip, Net, resolve}
 import std.path
-import std.process.{Command, which}
+import std.process.{Command, current_exe, which}
+import std.sqlite.{Database as Sqlite}
 import std.thread.{sleep}
 import std.time.{Instant, Timestamp}
 
@@ -187,7 +188,7 @@ fn checks(dir: String) {
         var sym_res = List<u8>()
         _ = io_sym.result(sym_done[0].plugin, sym_done[0].op, mut sym_res)
         check(snbt(sym_res).contains("ok:0b") and snbt(sym_res).contains("error:"), "sandbox failure reported: {snbt(sym_res)}")
-        check(not exists(path.join(dir.copy(), "escape.txt")) and not exists(String(".calcite-tmp")), String("nothing written outside sandbox or cwd"))
+        check(not exists(path.join(dir.copy(), "escape.txt")) and not list(String("."))!.any(|n| n.starts_with(".calcite-")), String("nothing written outside sandbox or cwd"))
     }
     io_sym.stop()
 
@@ -394,11 +395,12 @@ fn worker_failures(dir: String) {
     write("{dir}/blocked", [])!
     startup_failure("{dir}/blocked", Act.Sql(String("SELECT 1"), []))
     var r = Runner { io: AsyncIo.new(plugins.copy(), false), tape: MemoryTape.recording(), ops: [], script: [], seen: [] }
+    // The name writes went to first before.
     let temp = "{root}/note.calcite-tmp"
     write(temp, "mine".to_bytes())!
     r.live(Act.File(FILE_OP_WRITE, String("note"), "other".to_bytes()))
     r.until(1, "existing temp")
-    check(r.seen[0].contains("ok:0b") and read(temp)! == "mine".to_bytes() and not exists("{root}/note"), String("existing temp preserved"))
+    check(r.seen[0].contains("ok:1b") and read(temp)! == "mine".to_bytes() and read("{root}/note")! == "other".to_bytes(), String("existing temp preserved"))
     let outside = "{dir}/outside.txt"
     let link = "{root}/linked.calcite-tmp"
     write(outside, "outside".to_bytes())!
@@ -406,7 +408,7 @@ fn worker_failures(dir: String) {
         startup_failure(plugins, Act.File(FILE_OP_READ, String("linked.calcite-tmp"), []))
         r.live(Act.File(FILE_OP_WRITE, String("linked"), "other".to_bytes()))
         r.until(1, "linked temp")
-        check(r.seen[1].contains("ok:0b") and kind(link)! == some(Kind.Link) and read(outside)! == "outside".to_bytes() and not exists("{root}/linked"), String("link and target preserved"))
+        check(r.seen[1].contains("ok:1b") and kind(link)! == some(Kind.Link) and read(outside)! == "outside".to_bytes() and read("{root}/linked")! == "other".to_bytes(), String("link and target preserved"))
     }
     write_parts("{root}/large", [(u64(MAX_BYTES), [1u8])], false)!
     r.live(Act.File(FILE_OP_READ, String("large"), []))
@@ -446,6 +448,95 @@ fn worker_failures(dir: String) {
     r.until(1, "mixed row after failure")
     check(r.seen[r.seen.len() - 1].contains(#"rows:[[{int:7L},{text:"ok"},{},{blob:[B;1B]},{real:1.5"#), "mixed row: {r.seen}")
     r.io.stop()
+}
+
+// Writes the same large file over and over, until it's killed.
+fn write_on(plugins: own String) {
+    var r = Runner { io: AsyncIo.new(plugins, false), tape: MemoryTape.recording(), ops: [], script: [], seen: [] }
+    let large = "x".repeat(MAX_BYTES).to_bytes()
+    for _ in 0..2000 {
+        r.act(Act.File(FILE_OP_WRITE, String("logs/note"), large.copy()))
+        while r.seen.is_empty() {
+            r.act(Act.Cut)
+            unsafe { sleep(100000) }
+        }
+        r.seen.clear()
+    }
+}
+
+// What's in the folder `logs` but the file `note`.
+fn others_in(logs: String) -> List<String> {
+    var names = if let ok(found) = list(logs) { found.copy() } else { List<String>() }
+    names.retain(|n| n != "note")
+    names.sort()
+    return names
+}
+
+fn did(r: mut Runner, op: u32, name: String, data: str) -> String {
+    r.live(Act.File(op, "logs/{name}", data.to_bytes()))
+    r.until(1, "a file operation")
+    return r.seen[r.seen.len() - 1].copy()
+}
+
+// A server killed in the middle of a write leaves the file it was writing. A later write of the same
+// name is made all the same, no listing shows what was left, and the next write there removes it.
+fn cut_off(dir: String) {
+    let plugins = "{dir}/cut"
+    let logs = "{plugins}/homes/files/logs"
+    var left = List<String>()
+    for _ in 0..50 {
+        var child = Command.new(current_exe()).arg("plugin_io").env("CALCITE_IO_WRITER", plugins.copy()).spawn()!
+        let start = unsafe { Instant.now() }
+        while others_in(logs.copy()).is_empty() and child.try_wait() == none and unsafe { Instant.now() }.nanos_since(start) < 60000000000 { unsafe { sleep(50000) } }
+        child.kill()
+        _ = child.wait()
+        check(unsafe { Instant.now() }.nanos_since(start) < 60000000000, String("the writer began no file"))
+        left = others_in(logs.copy())
+        if not left.is_empty() { break }
+    }
+    check(left.len() == 1, "nothing was left of a write that was cut off: {left}")
+
+    var r = Runner { io: AsyncIo.new(plugins.copy(), false), tape: MemoryTape.recording(), ops: [], script: [], seen: [] }
+    r.live(Act.File(FILE_OP_LIST, String("logs"), []))
+    r.until(1, "a listing")
+    let wrote = did(mut r, FILE_OP_WRITE, "note", "new")
+    check(wrote.contains("ok:1b") and read("{logs}/note")! == "new".to_bytes(), "a write after one that was cut off, which left {left}: {wrote}")
+    check(r.seen[0].contains("data:[B;]") or r.seen[0].contains("data:[B;110B,111B,116B,101B]"), "{left} is in a listing: {r.seen[0]}")
+    check(others_in(logs.copy()).is_empty(), "still there: {others_in(logs.copy())}")
+    r.io.stop()
+
+    // Only a file with the whole of such a name is the server's own, and a plugin can't use one.
+    let start = ".calcite-write-"
+    let ours = "{start}{"0123456789abcdef".repeat(2)}"
+    let (upper, short, long, other) = ("{start}{"A".repeat(32)}", "{start}{"1".repeat(31)}", "{start}{"1".repeat(33)}", "{start}{"1".repeat(31)}g")
+    let (folder, link) = ("{start}{"b".repeat(32)}", "{start}{"c".repeat(32)}")
+    for name in [ours.copy(), upper.copy(), short.copy(), long.copy(), other.copy()] { write("{logs}/{name}", "left".to_bytes())! }
+    make_dir_all("{logs}/{folder}/inside")!
+    let outside = "{dir}/beyond.txt"
+    write(outside, "outside".to_bytes())!
+    let linked = if let ok = make_link(outside.copy(), "{logs}/{link}") { true } else { false }
+    var again = Runner { io: AsyncIo.new(plugins.copy(), false), tape: MemoryTape.recording(), ops: [], script: [], seen: [] }
+    for op in [FILE_OP_READ, FILE_OP_WRITE, FILE_OP_APPEND, FILE_OP_DELETE] {
+        let got = did(mut again, op, ours.copy(), "mine")
+        check(got.contains("ok:0b") and read("{logs}/{ours}")! == "left".to_bytes(), "operation {op} on the server's own file: {got}")
+    }
+    check(did(mut again, FILE_OP_WRITE, short.copy(), "mine").contains("ok:1b") and read("{logs}/{short}")! == "mine".to_bytes(), String("a name that's nearly one"))
+    check(not exists("{logs}/{ours}"), String("a run's first write in a folder leaves what's there"))
+    for name in [upper.copy(), long.copy(), other.copy()] { check(read("{logs}/{name}")! == "left".to_bytes(), "{name} was somebody's own") }
+    check(exists("{logs}/{folder}/inside") and (not linked or (kind("{logs}/{link}")! == some(Kind.Link) and read(outside)! == "outside".to_bytes())), String("a folder or a link was somebody's own"))
+
+    // A write that fails leaves nothing, the later of two of one name is the one that stays, and a
+    // name may be as long as the disk takes.
+    make_dir_all("{logs}/taken/inside")!
+    let before = others_in(logs.copy())
+    check(did(mut again, FILE_OP_WRITE, "taken", "mine").contains("ok:0b") and others_in(logs.copy()) == before, "a write over a folder: {others_in(logs.copy())}")
+    for data in ["one", "two"] { again.live(Act.File(FILE_OP_WRITE, String("logs/note"), data.to_bytes())) }
+    again.until(2, "two writes of one name")
+    check(read("{logs}/note")! == "two".to_bytes(), String("two writes of one name"))
+    let longest = "n".repeat(255)
+    let named = did(mut again, FILE_OP_WRITE, longest.copy(), "long")
+    check(named.contains("ok:1b") and read("{logs}/{longest}")! == "long".to_bytes(), "a name of 255 letters: {named}")
+    again.io.stop()
 }
 
 fn sql_result(host: mut ServiceHost, ctx: CtxToken, sql: String) -> String {
@@ -562,6 +653,101 @@ fn confined_sql(dir: String) {
         linked.until(1, "linked database")
         check(linked.seen[0].contains("ok:0b") and not exists(outside), String("linked database refused"))
         linked.io.stop()
+    }
+}
+
+// Whether a database's file says it has a write-ahead log, by the format version at byte 18.
+fn has_wal(file: String) -> bool {
+    return read(file.copy())![18] == 2
+}
+
+// `PRAGMA journal_mode = WAL` is the one pragma a plugin may run. The file keeps the mode, and nothing
+// else about the database's confinement changes.
+fn write_ahead(dir: String) {
+    let plugins = "{dir}/ahead"
+    var host = ServiceHost.new(dir.copy(), plugins.copy(), 1, false, OneWorld {})
+    _ = host.add_plugin(String("homes"), "{plugins}/homes", 1u64 << u64(CAP_SQLITE))
+    let ctx = host.begin(String("homes"), SCOPE_GLOBAL, none, false, [])
+    let file = "{plugins}/homes/plugin.sqlite"
+    let outside = "{dir}/ahead.sqlite"
+    for statement in ["CREATE TABLE t(x)", "INSERT INTO t VALUES (7)", "CREATE TEMP TABLE brief(x)"] {
+        check(sql_result(mut host, ctx, String(statement)).contains("ok:1b"), String(statement))
+    }
+    let near = [
+        "PRAGMA journal_mode", "PRAGMA journal_mode = DELETE", "PRAGMA journal_mode = OFF", "PRAGMA journal_mode = WAL2", "PRAGMA journal_mode = 'WAL'",
+        "PRAGMA journal_mode(WAL)", "PRAGMA main.journal_mode = WAL", "PRAGMA journal_mode = WAL = WAL", "PRAGMAjournal_mode = WAL",
+        "PRAGMA journal_mode = WAL; SELECT 1", "PRAGMA journal_mode = WAL; -- it", "PRAGMA journal_mode = WAL;;", "EXPLAIN PRAGMA journal_mode = WAL",
+        "PRAGMA synchronous = OFF", "PRAGMA wal_checkpoint", "PRAGMA auto_vacuum = FULL", "VACUUM", "journal_mode = WAL",
+    ]
+    for statement in near {
+        let got = sql_result(mut host, ctx, String(statement))
+        check(got.contains("ok:0b") and not has_wal(file), "`{statement}` before: {got}")
+    }
+    let wal = String("PRAGMA journal_mode = WAL")
+    let one = nbt(Tag.List([Tag.Compound(LinkedMap<String, Tag>())]))
+    check(bound_sql_result(mut host, ctx, wal, one).contains("ok:0b") and not has_wal(file), String("a parameter it has no place for"))
+    // In a transaction the plugin's connection stays as it is, with what the transaction did.
+    for statement in ["BEGIN", "INSERT INTO t VALUES (8)"] { check(sql_result(mut host, ctx, String(statement)).contains("ok:1b"), String(statement)) }
+    let within = sql_result(mut host, ctx, wal)
+    check(within.contains("ok:0b") and within.contains("transaction") and not has_wal(file), "in a transaction: {within}")
+    check(sql_result(mut host, ctx, String("SELECT count(*) FROM t")).contains("int:2L") and sql_result(mut host, ctx, String("ROLLBACK")).contains("ok:1b"), String("the transaction goes on"))
+    // Someone else reading the file keeps it from changing, and the database goes on without it.
+    let held = Sqlite.open(file.copy())!
+    held.begin()!
+    _ = held.query("SELECT * FROM t")!
+    let busy = sql_result(mut host, ctx, wal)
+    check(busy.contains("ok:0b") and not has_wal(file) and sql_result(mut host, ctx, String("SELECT x FROM t")).contains("int:7L"), "a file in use: {busy}")
+    held.rollback()!
+    held.close()!
+
+    for statement in [wal.copy(), String("\t pragma\n JOURNAL_mode=wal ; ")] {
+        let got = sql_result(mut host, ctx, statement)
+        check(got.contains("ok:1b") and got.contains(#"rows:[[{text:"wal"}]]"#) and has_wal(file), "`{statement}`: {got}")
+    }
+    check(sql_result(mut host, ctx, String("SELECT x FROM t")).contains(#"rows:[[{int:7L}]]"#), String("what was written before"))
+    check(sql_result(mut host, ctx, String("SELECT x FROM brief")).contains("ok:1b"), String("a temporary table stays"))
+    check(sql_result(mut host, ctx, String("INSERT INTO t VALUES (9)")).contains("ok:1b") and exists("{file}-wal"), String("a write goes to the log"))
+    let asked_again = sql_result(mut host, ctx, wal)
+    check(asked_again.contains("ok:1b") and asked_again.contains("last_insert_id:2L"), "asked again after an insert: {asked_again}")
+    for statement in [String("PRAGMA journal_mode = DELETE"), String("PRAGMA synchronous = OFF"), String("VACUUM"), "VACUUM INTO '{outside}'", "ATTACH DATABASE '{outside}' AS other"] {
+        let got = sql_result(mut host, ctx, statement.copy())
+        check(got.contains("ok:0b") and has_wal(file) and not exists(outside), "`{statement}` after: {got}")
+    }
+    // A database that isn't there yet, and one plugin's says nothing of another's.
+    _ = host.add_plugin(String("away"), "{plugins}/away", CAPS_GRANTED)
+    _ = host.add_plugin(String("plain"), "{plugins}/plain", CAPS_GRANTED)
+    let other = host.begin(String("away"), SCOPE_GLOBAL, none, false, [])
+    check(sql_result(mut host, other, wal).contains("ok:1b") and has_wal("{plugins}/away/plugin.sqlite"), String("a new database"))
+    let plain = host.begin(String("plain"), SCOPE_GLOBAL, none, false, [])
+    check(sql_result(mut host, plain, String("CREATE TABLE t(x)")).contains("ok:1b") and not has_wal("{plugins}/plain/plugin.sqlite"), String("one that didn't ask"))
+    // Unloaded with its last write in the log, and loaded again.
+    host.remove_plugin(String("homes"))
+    _ = host.add_plugin(String("homes"), "{plugins}/homes", CAPS_GRANTED)
+    let back = host.begin(String("homes"), SCOPE_GLOBAL, none, false, [])
+    let found = sql_result(mut host, back, String("SELECT x FROM t ORDER BY x"))
+    check(found.contains(#"rows:[[{int:7L}],[{int:9L}]]"#) and has_wal(file), "after a reload: {found}")
+    check(sql_result(mut host, back, String("UPDATE t SET x = 9 WHERE x = 9")).contains("ok:1b") and exists("{file}-wal"), String("a write after a reload"))
+    host.stop()
+
+    var again = ServiceHost.new(dir.copy(), plugins.copy(), 1, false, OneWorld {})
+    _ = again.add_plugin(String("homes"), "{plugins}/homes", CAPS_GRANTED)
+    let after = again.begin(String("homes"), SCOPE_GLOBAL, none, false, [])
+    check(sql_result(mut again, after, String("SELECT count(*) FROM t")).contains("int:2L") and has_wal(file), String("after a restart"))
+    check(sql_result(mut again, after, String("INSERT INTO t VALUES (10)")).contains("ok:1b") and exists("{file}-wal"), String("a write after a restart"))
+    again.stop()
+
+    let links = "{dir}/wal-links"
+    write(outside.copy(), [1u8, 2, 3])!
+    for name in ["plugin.sqlite", "plugin.sqlite-wal", "plugin.sqlite-shm"] {
+        make_dir_all("{links}/homes")!
+        if let ok = make_link(outside.copy(), "{links}/homes/{name}") {
+            var linked = Runner { io: AsyncIo.new(links.copy(), false), tape: MemoryTape.recording(), ops: [], script: [], seen: [] }
+            linked.live(Act.Sql(wal.copy(), []))
+            linked.until(1, "a linked file")
+            check(linked.seen[0].contains("link refused") and read(outside.copy())! == [1u8, 2, 3], "a linked {name}: {linked.seen}")
+            linked.io.stop()
+        }
+        remove_dir_all(links.copy())!
     }
 }
 
@@ -943,7 +1129,7 @@ fn regions_and_link(dir: String) {
     same(h.async_file(r2, FILE_OP_WRITE, String("r2.txt"), "two".to_bytes(), 6, mut b), STATUS_OK, "region 2 writes")
     check(a.raw != b.raw and h.io.in_flight() == 0, String("each region's handle its own, nothing started before the barrier"))
     var out = List<u8>()
-    same(h.async_result(r9, a, mut out), STATUS_STALE_HANDLE, "no result before the barrier")
+    same(h.async_result(r9, a, mut out), STATUS_PENDING, "pending before the barrier")
     _ = h.barrier(Nowhere {})
     check(h.io.in_flight() == 2, String("both started at the barrier"))
     same(h.async_result(r9, a, mut out), STATUS_PENDING, "pending until the cut")
@@ -998,6 +1184,240 @@ fn regions_and_link(dir: String) {
     check(hr.async_result(s9, a2, mut again) > 0 and again == out, String("and so are their results"))
     // A plugin without the capability is stopped by `check_call`, before the host is asked.
     check((CAPS_GRANTED >> u64(CAP_FILES)) & 1 == 1 and (CAPS_GRANTED >> u64(CAP_SQLITE)) & 1 == 1, String("files and SQLite are granted on request"))
+}
+
+// What the three calls on an operation give for `op`, a send first and a cancel last.
+fn three_calls(host: mut ServiceHost, ctx: CtxToken, op: AbiHandle) -> (i32, i32, i32) {
+    var out = List<u8>()
+    let sent = host.async_send(ctx, op, [7])
+    let result = host.async_result(ctx, op, mut out)
+    return (sent, result, host.async_cancel(ctx, op))
+}
+
+// A plugin's calls find what its earlier ones in a region started or cancelled this tick, before the
+// barrier tells the driver (CAL-1783).
+fn regional_operations(dir: String) {
+    let root = path.join(dir.copy(), "regional")
+    let net = Net.new()!
+    let udp = net.bind_udp("127.0.0.1", 0)!
+    let address = "127.0.0.1:{udp.port()}"
+    var host = ServiceHost.new(root.copy(), root.copy(), 1, false, OneWorld {})
+    let notes = String("notes")
+    let other = String("other")
+    _ = host.add_plugin(notes, path.join(root.copy(), notes.copy()), CAPS_GRANTED)
+    _ = host.add_plugin(other, path.join(root.copy(), other.copy()), CAPS_GRANTED)
+    var out = List<u8>()
+    var socket = AbiHandle { raw: 0 }
+    var file = AbiHandle { raw: 0 }
+    let stale = (STATUS_STALE_HANDLE, STATUS_STALE_HANDLE, STATUS_STALE_HANDLE)
+    let foreign = (STATUS_NOT_FOUND, STATUS_NOT_FOUND, STATUS_NOT_FOUND)
+
+    // In the call that starts them.
+    let first = host.begin(notes, SCOPE_REGION, some(1), false, [], some(0))
+    same(host.async_socket(first, SOCKET_KIND_UDP, address, 1, mut socket), STATUS_OK, "open a socket")
+    same(host.async_file(first, FILE_OP_WRITE, String("kept"), [1], 2, mut file), STATUS_OK, "start a write")
+    same(host.async_send(first, socket, [1]), STATUS_OK, "send on a socket not open yet")
+    same(host.async_send(first, file, [1]), STATUS_BAD_HANDLE, "send on a file")
+    same(host.async_result(first, socket, mut out), STATUS_PENDING, "a socket's result")
+    same(host.async_result(first, file, mut out), STATUS_PENDING, "a write's result")
+    check(three_calls(mut host, first, AbiHandle.make(HANDLE_ASYNC_OP, 1, 900)) == stale, String("an operation nobody started"))
+    let wrong = STATUS_BAD_HANDLE
+    check(three_calls(mut host, first, AbiHandle.make(HANDLE_PLAYER, 1, 1)) == (wrong, wrong, wrong), String("a player's handle"))
+    _ = host.end(first)
+
+    // In another plugin's call, a later one of its own, after its region got another number, and one
+    // in the global instance.
+    let failed = host.begin(notes, SCOPE_REGION, some(1), false, [], some(0))
+    same(host.async_cancel(failed, socket), STATUS_OK, "cancel in a call that fails")
+    host.abort(failed)
+    let theirs = host.begin(other, SCOPE_REGION, some(1), false, [], some(0))
+    check(three_calls(mut host, theirs, socket) == foreign and three_calls(mut host, theirs, file) == foreign, String("another plugin's operations"))
+    _ = host.end(theirs)
+    let second = host.begin(notes, SCOPE_REGION, some(2), false, [], some(0))
+    same(host.async_send(second, socket, [2]), STATUS_OK, "send in a later call")
+    same(host.async_result(second, socket, mut out), STATUS_PENDING, "the result in a later call")
+    check(three_calls(mut host, second, file) == (STATUS_BAD_HANDLE, STATUS_PENDING, STATUS_OK), String("cancel the write"))
+    check(three_calls(mut host, second, file) == stale, String("a write cancelled in this call"))
+    _ = host.end(second)
+    let third = host.begin(notes, SCOPE_GLOBAL, none, false, [], some(0))
+    check(three_calls(mut host, third, file) == stale, String("a write cancelled in an earlier call"))
+    _ = host.end(third)
+    var resume = host.io.pause_worker_for_test()
+    _ = host.barrier(Nowhere {})
+    resume.send(true)
+    check(host.io.in_flight() == 1 and host.logs.is_empty(), "the socket alone starts: {host.logs}")
+    var events = List<Event>()
+    var received = List<u8>()
+    for _ in 0..500 {
+        net.poll(1, mut events)
+        while let d = udp.receive_from() { received.extend(d.bytes) }
+        if received.len() >= 2 { break }
+    }
+    check(received == [1u8, 2], "both sends arrive: {received}")
+
+    // From a region with a lower number, the same one again and the global instance.
+    var high = AbiHandle { raw: 0 }
+    var shut = AbiHandle { raw: 0 }
+    let ninth = host.begin(notes, SCOPE_REGION, some(9), false, [], some(0))
+    same(host.async_socket(ninth, SOCKET_KIND_UDP, address, 4, mut high), STATUS_OK, "open a socket in region 9")
+    same(host.async_socket(ninth, SOCKET_KIND_UDP, address, 5, mut shut), STATUS_OK, "open another in region 9")
+    _ = host.end(ninth)
+    let fourth = host.begin(notes, SCOPE_REGION, some(4), false, [], some(0))
+    same(host.async_send(fourth, high, [4]), STATUS_OK, "send from region 4")
+    same(host.async_cancel(fourth, shut), STATUS_OK, "cancel from region 4")
+    _ = host.end(fourth)
+    let again = host.begin(notes, SCOPE_REGION, some(9), false, [], some(0))
+    same(host.async_send(again, high, [5]), STATUS_OK, "send from region 9")
+    _ = host.end(again)
+    let guards: List<(u64?, u8)> = [(none, 6), (some(0), 7)]
+    for (guard, byte) in guards {
+        let g = host.begin(notes, SCOPE_GLOBAL, none, false, [], guard)
+        same(host.async_send(g, high, [byte]), STATUS_OK, "send from the global instance")
+        same(host.async_result(g, high, mut out), STATUS_PENDING, "the result in the global instance")
+        check(three_calls(mut host, g, shut) == stale, String("cancelled in region 4"))
+        _ = host.end(g)
+    }
+    _ = host.barrier(Nowhere {})
+    check(host.io.in_flight() == 2 and host.logs.is_empty(), "one of region 9's sockets stays: {host.logs}")
+    received = []
+    for _ in 0..500 {
+        net.poll(1, mut events)
+        while let d = udp.receive_from() { received.extend(d.bytes) }
+        if received.len() >= 4 { break }
+    }
+    check(received == [4u8, 5, 6, 7], "each send arrives, in order: {received}")
+    // On an open socket too, the last before it's closed.
+    for (r, byte) in [(9u32, 8u8), (4, 9), (9, 10)] {
+        let more = host.begin(notes, SCOPE_REGION, some(r), false, [], some(0))
+        same(host.async_send(more, high, [byte]), STATUS_OK, "send on an open socket")
+        _ = host.end(more)
+    }
+    let done = host.begin(notes, SCOPE_REGION, some(4), false, [], some(0))
+    same(host.async_cancel(done, high), STATUS_OK, "close it")
+    _ = host.end(done)
+    _ = host.barrier(Nowhere {})
+    check(host.io.in_flight() == 1 and host.logs.is_empty(), "closed after what was sent: {host.logs}")
+    received = []
+    for _ in 0..500 {
+        net.poll(1, mut events)
+        while let d = udp.receive_from() { received.extend(d.bytes) }
+        if received.len() >= 3 { break }
+    }
+    check(received == [8u8, 9, 10], "what was sent before it closed: {received}")
+
+    // A live reload that's undone keeps what the old version's region started, and one that takes over
+    // drops it.
+    let old = host.begin(notes, SCOPE_REGION, some(9), false, [], some(0))
+    same(host.async_socket(old, SOCKET_KIND_UDP, address, 8, mut high), STATUS_OK, "open a socket")
+    _ = host.end(old)
+    let undone = host.set_aside(notes) else panic("no reload")
+    host.put_back(notes, undone)
+    let kept = host.begin(notes, SCOPE_REGION, some(9), false, [], some(0))
+    same(host.async_result(kept, high, mut out), STATUS_PENDING, "after a reload that's undone")
+    _ = host.end(kept)
+    _ = host.barrier(Nowhere {})
+    check(host.io.in_flight() == 2, String("it starts"))
+    let older = host.begin(notes, SCOPE_REGION, some(9), false, [], some(0))
+    same(host.async_cancel(older, high), STATUS_OK, "close it")
+    same(host.async_socket(older, SOCKET_KIND_UDP, address, 8, mut shut), STATUS_OK, "open another")
+    same(host.async_send(older, socket, [1]), STATUS_OK, "send on the first")
+    _ = host.end(older)
+    let taken = host.set_aside(notes) else panic("no reload")
+    host.let_go(notes, taken)
+    let newer = host.begin(notes, SCOPE_REGION, some(9), false, [], some(0))
+    check(three_calls(mut host, newer, shut) == stale, String("the old version's operation"))
+    same(host.async_socket(newer, SOCKET_KIND_UDP, address, 8, mut socket), STATUS_OK, "the new version's own")
+    _ = host.end(newer)
+    _ = host.barrier(Nowhere {})
+    check(host.io.in_flight() == 1 and host.logs.is_empty(), "the new version's alone: {host.logs}")
+
+    // What a region asked for goes with the plugin.
+    let doomed = host.begin(other, SCOPE_REGION, some(9), false, [], some(0))
+    same(host.async_socket(doomed, SOCKET_KIND_UDP, address, 6, mut high), STATUS_OK, "open a socket")
+    _ = host.end(doomed)
+    let last = host.begin(other, SCOPE_GLOBAL, none, false, [])
+    same(host.async_send(last, high, [6]), STATUS_OK, "send on it")
+    _ = host.end(last)
+    host.remove_plugin(other)
+    _ = host.add_plugin(other, path.join(root.copy(), other.copy()), CAPS_GRANTED)
+    let anew = host.begin(other, SCOPE_REGION, some(9), false, [], some(0))
+    check(three_calls(mut host, anew, high) == stale, String("the plugin's operation from before it unloaded"))
+    _ = host.end(anew)
+    _ = host.barrier(Nowhere {})
+    check(host.io.in_flight() == 1 and host.logs.is_empty(), "nothing is left of it: {host.logs}")
+
+    // Between calls to a service in one call: the service finds what its earlier ones started.
+    let caller = host.begin(other, SCOPE_REGION, some(1), false, [], some(0))
+    var lent = AbiHandle { raw: 0 }
+    let opening = host.begin_service(caller, notes, []) else panic("no service call")
+    same(host.async_socket(opening, SOCKET_KIND_UDP, address, 3, mut lent), STATUS_OK, "a service opens a socket")
+    host.end_service(opening, 0, true)
+    let sending = host.begin_service(caller, notes, []) else panic("no service call")
+    check(three_calls(mut host, sending, lent) == (STATUS_OK, STATUS_PENDING, STATUS_OK), String("a socket the service's earlier call opened"))
+    check(three_calls(mut host, sending, lent) == stale, String("and cancelled since"))
+    host.end_service(sending, 1, true)
+    let late = host.begin_service(caller, notes, []) else panic("no service call")
+    check(three_calls(mut host, late, lent) == stale, String("cancelled in the service's earlier call"))
+    same(host.async_socket(late, SOCKET_KIND_UDP, address, 7, mut lent), STATUS_OK, "open one in a call that fails")
+    host.end_service(late, 2, false)
+    let after = host.begin_service(caller, notes, []) else panic("no service call")
+    check(three_calls(mut host, after, lent) == stale, String("opened in a service's call that failed"))
+    host.end_service(after, 2, true)
+    _ = host.end(caller)
+    _ = host.barrier(Nowhere {})
+    check(host.io.in_flight() == 1 and host.logs.is_empty(), "the service's socket is gone: {host.logs}")
+
+    // The global instance closes a socket at once, before what a region sent on it.
+    let writing = host.begin(notes, SCOPE_REGION, some(2), false, [], some(0))
+    for _ in 0..2 { same(host.async_send(writing, socket, [3]), STATUS_OK, "send from region 2") }
+    _ = host.end(writing)
+    let closing = host.begin(notes, SCOPE_GLOBAL, none, false, [], some(0))
+    same(host.async_cancel(closing, socket), STATUS_OK, "close it in the global instance")
+    _ = host.end(closing)
+    _ = host.barrier(Nowhere {})
+    check(host.logs == [(notes, 3u32, "2 sends on async operation {socket.raw} dropped at the barrier: the socket had closed")], "the dropped sends: {host.logs}")
+    _ = host.barrier(Nowhere {})
+    check(host.logs.len() == 1 and host.io.in_flight() == 0, String("said once"))
+    check(host.io.wait_worker_for_test(), String("the worker's turn"))
+    host.stop()
+    check(not exists(path.join(root, "notes/files/kept")), String("the cancelled write"))
+    udp.close()
+}
+
+// What one region cancels makes room for what the others start at the same barrier.
+fn cancels_make_room(dir: String) {
+    var io = AsyncIo.new(path.join(dir.copy(), "room"), false)
+    var resume = io.pause_worker_for_test()
+    var direct: IoQueue? = none
+    var old = List<u64>()
+    for _ in 0..200 { old.push(io.file(mut direct, "notes", FILE_OP_READ, "a", [], 1).1) }
+    var first: IoQueue? = some(IoQueue.new(1))
+    for h in old[..100] { same(io.cancel(mut first, "notes", h), STATUS_OK, "cancel in region 1") }
+    var second: IoQueue? = some(IoQueue.new(2))
+    for _ in 0..50 { same(io.file(mut second, "notes", FILE_OP_READ, "a", [], 2).0, STATUS_OK, "start in region 2") }
+    var third: IoQueue? = some(IoQueue.new(3))
+    for _ in 0..50 { same(io.file(mut third, "notes", FILE_OP_READ, "a", [], 3).0, STATUS_OK, "start in region 3") }
+    var queues = SortedMap<u32, IoQueue>()
+    if let q = mut second { io.expect(mut q) }
+    if let q = mut third { io.expect(mut q) }
+    if let q = mut first { io.expect(mut q) }
+    queues.insert(1, first!)
+    queues.insert(2, second!)
+    queues.insert(3, third!)
+    io.barrier(mut queues)
+    resume.send(true)
+    var tape = MemoryTape.recording()
+    var seen = 0
+    for _ in 0..5000 {
+        for c in io.cut(mut tape) {
+            seen += 1
+            check(not snbt(c.result).contains("too many"), snbt(c.result))
+        }
+        if seen >= 200 { break }
+        unsafe { sleep(1000000) }
+    }
+    check(seen == 200, "{seen} of 200 completed")
+    io.stop()
 }
 
 // Two socket messages arriving before a single cut must both be observed in order via deliver.
@@ -1627,6 +2047,10 @@ fn task_clock(dir: String) {
 }
 
 pub fn main() {
+    if let plugins = variable("CALCITE_IO_WRITER") {
+        write_on(plugins)
+        return
+    }
     let dir = temp_dir()!
     udp_inbox_hardening()
     probation(dir)
@@ -1635,12 +2059,16 @@ pub fn main() {
     task_clock(dir)
     guarded_requests(dir)
     confined_sql(dir)
+    write_ahead(dir)
     sockets_gate(dir)
     canceled_results(dir)
+    cut_off(dir)
     worker_failures(dir)
     checks(dir.copy())
     recorded_and_replayed(dir.copy())
     regions_and_link(dir.copy())
+    regional_operations(dir)
+    cancels_make_room(dir)
     unload_before_barrier(dir.copy())
     batched_socket_messages(dir.copy())
     oversized_websockets(dir)

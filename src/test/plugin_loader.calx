@@ -15,7 +15,7 @@ import java.uuid.{Uuid as ProfileId}
 import nbt.snbt.{parse_compound}
 import nbt.tag.{Accounter, Tag, put_byte_array_entry, put_entry, read_unnamed}
 import plugin.abi_v1.{EntitySnapshot, ExperienceStatus, HANDLE_ENTITY, STATUS_BAD_LAYOUT, STATUS_OUT_OF_REGION}
-import plugin.abi_v1.{EVENT_BLOCK_BREAK, EVENT_EXPLOSION, EVENT_PLAYER_QUIT}
+import plugin.abi_v1.{EVENT_BLOCK_BREAK, EVENT_ENTITY_DEATH, EVENT_EXPLOSION, EVENT_PLAYER_DEATH, EVENT_PLAYER_QUIT}
 import plugin.abi_v1.{EVENT_PLAYER_INTERACT_ENTITY}
 import plugin.abi_v1.{BlockPos, FN_BREAK_BATCH_RESULT, FN_BREAK_BLOCKS_AS_PLAYER}
 import plugin.host.{EventCall, EventEntity, MineRequest, MineUpdate, mob_handle}
@@ -36,7 +36,7 @@ import plugin.bundle.{Artifact, ExtractError, Kind, ReadError, discover, extract
 import plugin.abi_v1.{CAP_ACTION_AUDIT, CAP_UDP_LISTEN, EVENT_BLOCK_BREAK_CHECK, EVENT_BLOCK_BREAK_COMMITTED, EVENT_ITEM_PICKUP_COMMITTED}
 import plugin.capabilities.{Budgets, CAPABILITY_NAMES, Policy, capability_bit, capability_names, parse_trusted}
 import plugin.abi_v1.{EVENT_PLAYER_BREAK_CHECK, EVENT_PLAYER_BREAK_RESULT, EVENT_PLAYER_MINED, FN_EVENT_SUBSCRIBE, FN_TRY_BREAK_AS_PLAYER, PRIORITY_NORMAL, PRIORITY_OBSERVE}
-import plugin.abi_v1.{CAP_MANAGEMENT_RPC, CAP_MINE_AS_PLAYER, CAP_MINE_FROM_ORIGIN, CAP_MINING_OBSERVER, CAP_VISIBILITY_CONTROL, CAP_MODERATION, CAP_PROTECT_MINING, CAP_SESSION_OP, FN_PLAYER_CLEAR_OP_LEVEL, FN_PLAYER_SET_OP_LEVEL, FN_PLAYER_SET_PREFIX, FN_TEAM_CREATE, HANDLE_PLAYER, PlayerInfo, STATUS_MISSING_CAPABILITY, STATUS_STALE_HANDLE}
+import plugin.abi_v1.{CAP_MANAGEMENT_RPC, CAP_MINE_AS_PLAYER, CAP_MINE_FROM_ORIGIN, CAP_MINING_OBSERVER, CAP_VISIBILITY_CONTROL, CAP_WHOLE_WORLD, CAP_MODERATION, CAP_PROTECT_MINING, CAP_SESSION_OP, FN_PLAYER_CLEAR_OP_LEVEL, FN_PLAYER_SET_OP_LEVEL, FN_PLAYER_SET_PREFIX, FN_TEAM_CREATE, HANDLE_PLAYER, PlayerInfo, STATUS_MISSING_CAPABILITY, STATUS_STALE_HANDLE}
 import registry.components.{ItemCodecs}
 import registry.registries.{Registries, builtin_registries}
 import std.bytes.{u64_le}
@@ -85,11 +85,12 @@ import std.memory.{Global}
 import std.panic.{Context, Panic, context, pop_context}
 import std.path.{join, parent_dir}
 import std.plugin.{Heap, Stop, memory}
-import std.process.{Command, Output, current_exe, output_all, which}
+import std.process.{Command, Output, current_exe, output_all}
 import std.registration
 import std.thread.{Task, sleep}
 import std.toml
 import std.zip.{Writer}
+import test.support.plugin_compiler.{has_wasm_ld, test_calx}
 import worldgen.generator.{TerrainHook}
 
 fn check(good: bool, what: String) {
@@ -204,7 +205,7 @@ fn capabilities() {
     check(capability_bit(String("events")) == some(CAP_EVENTS) and capability_bit(String("commands")) == some(CAP_COMMANDS), "the first capability bits")
     check(capability_bit(String("files")) == some(CAP_FILES) and capability_bit(String("registries")) == some(CAP_REGISTRIES), "the middle capability bits")
     check(capability_bit(String("console")) == some(CAP_CONSOLE) and capability_bit(String("net_http")) == some(CAP_NET_HTTP), "the operator's capability bits")
-    check(capability_bit(String("session_op")) == some(CAP_SESSION_OP) and capability_bit(String("management_rpc")) == some(CAP_MANAGEMENT_RPC) and CAPABILITY_NAMES.len() == 28, "the session and management RPC capability bits")
+    check(capability_bit(String("session_op")) == some(CAP_SESSION_OP) and capability_bit(String("management_rpc")) == some(CAP_MANAGEMENT_RPC) and CAPABILITY_NAMES.len() == 31, "the session and management RPC capability bits")
     check(capability_bit(String("moderation")) == some(CAP_MODERATION), "the moderation capability bit")
     let policy = Policy.parse("[plugins.staff]\ngrant = [\"session_op\", \"management_rpc\"]", ["trusted"], Budgets {}, true)!
     check(policy.decide("trusted", ["session_op"]).granted == 0, "even trusted plugins must opt in")
@@ -221,6 +222,21 @@ fn capabilities() {
     check(listen.decide("allow", ["udp_listen"]).granted == 1u64 << u64(CAP_UDP_LISTEN), "explicit listener grant")
     check(capability_bit(String("mine_from_origin")) == some(CAP_MINE_FROM_ORIGIN), "the origin reach capability bit")
     let reach = Policy.parse("[plugins.dig]\ngrant = [\"mine_as_player\"]\n[plugins.far]\ngrant = [\"mine_from_origin\"]\n[plugins.both]\ngrant = [\"mine_as_player\", \"mine_from_origin\"]\n[plugins.block]\ngrant = [\"mine_from_origin\"]\ndeny = [\"mine_from_origin\"]", ["trusted", "block"], Budgets {}, true)!
+    let radius = Policy.parse("[plugins.tree]\nmining-origin-radius = 32", [], Budgets {}, true)!
+    check(radius.mining_radius("tree") == 32 and radius.mining_radius("other") == 16, "origin radius is per plugin")
+    check(radius.decide("tree", ["mine_as_player", "mine_from_origin"]).granted == 0, "setting a distance grants no capability")
+    // One that's no use is told of and leaves the default. The plugin keeps what else the operator
+    // set, and other plugins aren't touched.
+    for value in ["0", "65", "-1", "99999999999", "true", "1.5", "\"32\"", "[32]"] {
+        let odd = Policy.parse("[plugins.tree]\ngrant = [\"mine_as_player\", \"mine_from_origin\"]\nmining-origin-radius = {value}\nheap-mb = 64\n[plugins.other]\nmining-origin-radius = 64", [], Budgets {}, true)!
+        check(odd.mining_radius("tree") == 16 and odd.bad_mining_radius("tree"), "a radius of {value} leaves the default")
+        check(odd.decide("tree", ["mine_as_player", "mine_from_origin"]).denied.is_empty() and odd.budgets("tree").heap_mb == 64, "a radius of {value} drops no other setting")
+        check(odd.mining_radius("other") == 64 and not odd.bad_mining_radius("other"), "a radius of {value} is one plugin's")
+    }
+    for value in [1, 64] {
+        let edge = Policy.parse("[plugins.tree]\nmining-origin-radius = {value}", [], Budgets {}, true)!
+        check(edge.mining_radius("tree") == value and not edge.bad_mining_radius("tree"), "a radius of {value} is allowed")
+    }
     let asked_reach: List<String> = [String("mine_as_player"), String("mine_from_origin")]
     let normal = 1u64 << u64(CAP_MINE_AS_PLAYER)
     let extended = 1u64 << u64(CAP_MINE_FROM_ORIGIN)
@@ -230,6 +246,15 @@ fn capabilities() {
     check(reach.decide("both", ["mine_as_player"]).granted == normal, "a plugin must request extended reach")
     check(reach.decide("both", asked_reach).granted == (normal | extended), "both operator grants enable origin reach")
     check(capability_bit(String("visibility_control")) == some(CAP_VISIBILITY_CONTROL), "the visibility control bit")
+    // `whole_world` reaches every player and block, so strict mode gives it only to a plugin the
+    // operator trusts or grants it (CAL-2839).
+    check(capability_bit(String("whole_world")) == some(CAP_WHOLE_WORLD) and CAPS_GRANTED & (1u64 << u64(CAP_WHOLE_WORLD)) == 0, "the whole world bit")
+    let whole = Policy.parse("[plugins.allow]\ngrant = [\"whole_world\"]\n[plugins.block]\ndeny = [\"whole_world\"]", ["trusted"], Budgets {}, true)!
+    check(whole.decide("other", ["whole_world"]).granted == 0 and whole.decide("block", ["whole_world"]).granted == 0, "strict mode gives nobody the whole world on request")
+    check(whole.decide("allow", ["whole_world"]).granted == 1u64 << u64(CAP_WHOLE_WORLD) and whole.decide("trusted", ["whole_world"]).granted == 1u64 << u64(CAP_WHOLE_WORLD), "a grant or trust does")
+    let lenient = Policy.parse("[plugins.block]\ndeny = [\"whole_world\"]", [], Budgets {})!
+    check(lenient.decide("other", ["whole_world"]).auto_elevated == ["whole_world"] and lenient.decide("other", ["world_write"]).granted & (1u64 << u64(CAP_WHOLE_WORLD)) == 0, "it's given on request by default, and never unasked")
+    check(lenient.decide("block", ["whole_world"]).granted == 0, "a deny takes it back")
     let controls = Policy.parse("[plugins.allow]\ngrant = [\"visibility_control\"]\n[plugins.block]\ngrant = [\"visibility_control\"]\ndeny = [\"visibility_control\"]", ["trusted", "block"], Budgets {}, true)!
     check(controls.decide("trusted", ["visibility_control"]).granted == 0, "trust does not grant visibility control")
     check(controls.decide("block", ["visibility_control"]).granted == 0, "a deny overrides the grant")
@@ -1398,13 +1423,29 @@ fn event_fields() {
     check(collect_effects(state, true).event_input == expected, "only the normalized component is staged")
     h.end()
 
-    for event in [EVENT_BLOCK_BREAK, EVENT_EXPLOSION] {
+    // Stack and components plus 508 nested compounds fit the event at depth 512, but not the
+    // saved item entity at depth 513.
+    let data = "{"\{a:".repeat(508)}0{"\}".repeat(508)}"
+    let deep = parse_compound(#"{id:"minecraft:stone",components:{"minecraft:custom_data":"#{data}"}}"#)!
+    let unspawnable = [parse_compound(#"{}"#)!, parse_compound(#"{id:"rig:missing"}"#)!, deep]
+    for event in [EVENT_BLOCK_BREAK, EVENT_EXPLOSION, EVENT_ENTITY_DEATH, EVENT_PLAYER_DEATH] {
         bindings.event = some(EventCall { event: event, mutable: true, writable: true, cancelled: false })
         _ = h.attach(bindings)
-        let token = h.begin(SCOPE_REGION, false, [10, 0])
         let blocks = event == EVENT_EXPLOSION
+        let given: List<u8> = if blocks { [10, 0] } else { message_nbt(#"{drops:[{id:"minecraft:dirt",count:2}],xp:3}"#) }
+        let token = h.begin(SCOPE_REGION, false, given)
         let field = if blocks { String("blocks") } else { String("drops") }
         let item = parse_compound(#"{id:"minecraft:stone"}"#)!
+        if not blocks {
+            for (n, invalid) in unspawnable.enumerate() {
+                var bytes = List<u8>()
+                Tag.List([item.copy(), invalid.copy()]).write_any(mut bytes)!
+                check(host.event_set_field(token, field, bytes) == STATUS_BAD_ARGUMENT, "event {event}: invalid stack {n}")
+                var kept = List<u8>()
+                _ = host.invocation_input(token, mut kept)
+                check(kept == given and collect_effects(state, true).touched.is_empty(), "event {event}: invalid stack {n} left the drops as they were")
+            }
+        }
         let valid = if blocks { Tag.IntArray([1, 2, 3]) } else { item.copy() }
         let wrong = if blocks { Tag.IntArray([1, 2]) } else { Tag.Str("stone") }
         var bad = List<u8>()
@@ -1416,11 +1457,7 @@ fn event_fields() {
         if not blocks {
             var before = List<u8>()
             _ = host.invocation_input(token, mut before)
-            // Stack and components plus 508 nested compounds fit the event
-            // at depth 512, but not the saved item entity at depth 513.
-            let data = "{"\{a:".repeat(508)}0{"\}".repeat(508)}"
-            let deep = parse_compound(#"{id:"minecraft:stone",components:{"minecraft:custom_data":"#{data}"}}"#)!
-            for invalid in [parse_compound(#"{}"#)!, parse_compound(#"{id:"rig:missing"}"#)!, deep] {
+            for invalid in unspawnable {
                 var bytes = List<u8>()
                 Tag.List([item.copy(), invalid.copy()]).write_any(mut bytes)!
                 check(host.event_set_field(token, field, bytes) == STATUS_BAD_ARGUMENT, "invalid entity drop")
@@ -1893,6 +1930,7 @@ fn notice_texts() {
         Notice.Compiled(String("demo"), true, 3),
         Notice.Compiled(String("demo"), false, 3000),
         Notice.Denied(String("demo"), [String("console")], [String("flying")]),
+        Notice.BadMiningRadius(String("demo")),
         Notice.Log(String("demo"), LOG_LEVEL_INFO, String("hello")),
         Notice.Faulted(f.copy()),
         Notice.MoreFaults(String("demo"), 1),
@@ -1904,6 +1942,7 @@ fn notice_texts() {
         Problem.LoadFailed(String("e")), Problem.OnLoad(-7), Problem.OnLoadFault(String("e")), Problem.Quarantined,
         Problem.Policy(String("e")), Problem.Protocol([1i64]), Problem.BundleChanged(String("a.calcite")),
         Problem.BundleTooLarge(String("a.calcite"), 536870912), Problem.DuplicateEntry(String("a.calcite"), String("plugin.toml")),
+        Problem.FolderTaken(String("Homes"), String("other")), Problem.FolderBuilt(String("Homes")),
     ]
     var counted = f.copy()
     counted.limit = 0
@@ -1919,6 +1958,11 @@ fn notice_texts() {
         }
         for p in problems {
             check(not why(p.copy(), loc).is_empty(), "{loc.code()}: why")
+        }
+        let radius = entries(Notice.BadMiningRadius(String("demo")), loc, 60)
+        check(radius.len() == 1 and radius[0].level == Level.Warn, "{loc.code()}: one warning for a bad mining radius")
+        for part in ["demo", "mining-origin-radius", "64", "16"] {
+            check(radius[0].message.contains(part), "{loc.code()}: a bad mining radius: {radius[0].message}")
         }
         let blocked = Notice.MiningBlocked(String("guard"))
         let warning = ops_chat(blocked.copy(), loc, 60)!
@@ -2496,15 +2540,6 @@ fn repo_root() -> String {
         }
         dir = up
     }
-}
-
-fn calx_path() -> String? {
-    if let given = variable("CALX") {
-        if not given.is_empty() {
-            return some(given)
-        }
-    }
-    return which("calx")
 }
 
 fn run(calx: String, args: List<String>, dir: String) -> Output {
@@ -3276,7 +3311,7 @@ fn sdk_terrain(host: mut PluginHost, states: BlockStates, info: StageInfo) {
 }
 
 fn wasm_terrain(calx: String, dir: String, scratch: String, states: BlockStates, info: StageInfo) {
-    if which("wasm-ld") == none { return }
+    if not has_wasm_ld() { return }
     let plugins = join(scratch.copy(), "wasm_terrain")
     make_dir_all(plugins.copy())!
     let source = join(dir.copy(), "terrain")
@@ -3759,7 +3794,7 @@ fn end_to_end(calx: String, root: String, scratch: String) -> String {
     copy_dir_all(join(root.copy(), "plugins/sdk"), join(plugins.copy(), "sdk"))!
     source_plugin(join(plugins.copy(), "demo"), "demo", "0.1.0", "", String(DEMO))
     source_plugin(join(plugins.copy(), "needs_demo"), "needs_demo", "1.0.0", "[dependencies]\ndemo = \"^0.1\"\n", String(NEEDS))
-    write_text(join(plugins.copy(), "capabilities.toml"), String("[plugins.demo]\ngrant = [\"console\"]\n"))!
+    write_text(join(plugins.copy(), "capabilities.toml"), String("[plugins.demo]\ngrant = [\"console\"]\nmining-origin-radius = 65\n\n[plugins.needs_demo]\nmining-origin-radius = 48\n"))!
 
     // The risky plugin, built with --allow-unsafe, which a host refuses until it's trusted.
     let risky_src = join(scratch.copy(), "risky")
@@ -3867,6 +3902,9 @@ fn end_to_end(calx: String, root: String, scratch: String) -> String {
     check(compiled == 2 and denied_console, "both source plugins were built, and only demo was granted console")
 
     let demo = host.find(String("demo"))!
+    check(ns.contains(Notice.BadMiningRadius(String("demo"))) and host.plugins[demo].mining_radius == 16, "a mining radius out of range is told of and leaves the default")
+    let dependent = host.find(String("needs_demo"))!
+    check(not ns.contains(Notice.BadMiningRadius(String("needs_demo"))) and host.plugins[dependent].mining_radius == 48, "the operator's mining radius")
     check(host.call(demo, String("kind1"), SCOPE_REGION, Budget.Tick, 1, 40, [1u8, 2]).status == some(42), "a call's arguments reach the plugin")
     check(host.call(demo, String("slots"), SCOPE_REGION, Budget.Tick, 8, 0, []).status == some(4), "native callbacks read the load value and cannot write")
     let echo: List<u8> = String("e").repeat(16384).to_bytes()
@@ -4102,13 +4140,13 @@ pub fn main() {
     // One terrain case alone, in a process of its own, as libraries stay mapped until exit.
     if variable("CALCITE_TERRAIN_CASE") != none and variable("CALCITE_TEST_NATIVE_DIR") == none {
         let scratch = temp_dir()!
-        worker_worldgen(calx_path()!, repo_root(), scratch.copy())
+        worker_worldgen(test_calx()!, repo_root(), scratch.copy())
         remove_dir_all(scratch)!
         println("ok")
         return
     }
     if let dir = variable("CALCITE_TEST_NATIVE_DIR") {
-        native_case(variable("CALCITE_TEST_NATIVE_CASE")!, calx_path()!, repo_root(), dir)
+        native_case(variable("CALCITE_TEST_NATIVE_CASE")!, test_calx()!, repo_root(), dir)
         return
     }
     manifests()
@@ -4139,11 +4177,9 @@ pub fn main() {
     summary_refusals(scratch.copy())
     foreign_runtime(scratch.copy())
     never_disabled(scratch.copy())
-    if calx_path() != none {
+    if test_calx() != none {
         // CLibrary keeps DLLs mapped until exit. Each case re-enters just this test, even in a suite batch.
         native_cases(scratch.copy())
-    } else {
-        println("no calx, so the end-to-end plugin checks are skipped")
     }
     remove_dir_all(scratch)!
     let (bytes, heaps) = memory()

@@ -1,0 +1,478 @@
+/// A mob's searches for a leap keep what they find for the next of them (CAL-2756), as a frog's do that
+/// looks for a place it can't walk to.
+///
+/// On random ground of blocks of every path type, a frog's, a goat's and a wider swimmer's searches find
+/// the same paths, node for node, as searches made apart, and leave every slot of the level's path types
+/// the same, where places share slots too. Where a slot gave a type its block no longer has, they say so,
+/// and undone leave the slots as they were. Whether a leap may land is read of the level, so what's read
+/// between searches asks the server's chunk cache for the same chunks in the same order.
+///
+/// Then frogs and goats leap about a level that makes each search again apart and stops the server where
+/// the two differ, and about two others, of which one makes every search apart: tick by tick every chunk
+/// has the same tickets, every mob does the same and the levels hold the same path types, with types out
+/// of date too. The last ones leap about two players far apart, whose level splits its tick, and do the
+/// same on one worker and on four.
+module test.cal_2756
+
+import random.legacy.{LegacyRandom}
+import registry.registries.{Registries}
+import std.crypto.{RsaKey}
+import std.pool.{set_workers, workers}
+import test.support.hostile.{Rig, Vanilla, answer_fast, load_vanilla_data, one_player, stopped}
+import world.chunk.{AIR_STATE, BlockStates}
+import world.chunk_reads.{ChunkReads, READ_FULL}
+import world.collision.{Aabb, CollisionBlocks}
+import world.entity_facts.{PATH_BLOCKED, PATH_ON_TOP_OF_POWDER_SNOW, PATH_OPEN, PATH_POWDER_SNOW, PATH_WALKABLE, PATH_WATER}
+import world.movement.{MovementStates}
+import world.path_finder.{Path, Seeker, default_maluses, find_path, same_found}
+import world.paths.{PathStates, PathTypeCache, state_at}
+import world.pos.{ChunkPos}
+import worldgen.facts.{Facts}
+
+fn check(good: bool, what: String) {
+    if not good {
+        panic("cal_2756: {what}")
+    }
+}
+
+fn facts_from_registries(registries: Registries) -> Facts {
+    let blocks = registries.find_builtin(String("block"))!
+    let fluids = registries.find_builtin(String("fluid"))!
+    return Facts.new(registries.builtin[blocks].copy(), registries.builtin[fluids].copy(), BlockStates.new([1], [1], 1))!
+}
+
+struct Ground {
+    set: Map<(i32, i32, i32), u32>
+    floor: u32
+    // The server's chunk cache, which its reads ask.
+    asked: ChunkReads
+}
+
+impl Ground {
+    // The same ground, read by others.
+    fn again(self) -> Ground {
+        return Ground { set: self.set.copy(), floor: self.floor, asked: ChunkReads.new() }
+    }
+
+    // The chunks last asked for and those a ticket waits for, in the order they were first asked for since
+    // this was last told.
+    fn told(self) -> String {
+        var out = "{self.asked.slots()}"
+        for i in 0..self.asked.pending() {
+            out.push_str(" {self.asked.pending_at(i)}")
+        }
+        self.asked.taken()
+        return out
+    }
+}
+
+impl CollisionBlocks for Ground {
+    fn open_region(self, x0: i32, z0: i32, x1: i32, z1: i32) {
+        for cx in x0 >> 4..(x1 >> 4) + 1 {
+            for cz in z0 >> 4..(z1 >> 4) + 1 {
+                self.asked.now(ChunkPos { x: cx, z: cz }.pack(), true)
+            }
+        }
+        self.asked.set_aside(true)
+    }
+
+    fn close_region(self) {
+        self.asked.set_aside(false)
+    }
+
+    fn asks_anew(self, x: i32, z: i32) -> bool {
+        return not self.asked.hit(ChunkPos { x: x >> 4, z: z >> 4 }.pack(), READ_FULL, true)
+    }
+
+    fn asks_aside(self, aside: bool) -> bool {
+        let was = self.asked.aside()
+        self.asked.set_aside(aside)
+        return was
+    }
+
+    fn collision_state(self, x: i32, y: i32, z: i32) -> u32? {
+        _ = self.asked.get(ChunkPos { x: x >> 4, z: z >> 4 }.pack(), READ_FULL, true, true)
+        if let s = self.set.get((x, y, z)) {
+            return some(s)
+        }
+        return some(if y < -3 { self.floor } else { AIR_STATE })
+    }
+}
+
+const COMMON: [str; 6] = ["stone", "grass_block", "water", "lily_pad", "oak_slab", "big_dripleaf"]
+const RARE: [str; 13] = ["oak_fence", "honey_block", "magma_block", "cactus", "oak_trapdoor", "fire", "powder_snow", "oak_door", "rail", "lava", "iron_door", "cobweb", "sweet_berry_bush"]
+
+// Random ground about 0, 0: columns of a few heights, some flooded, with a block of any kind on some.
+fn ground(f: Facts, random: mut LegacyRandom, rough: i32) -> Ground {
+    var g = Ground { set: Map<(i32, i32, i32), u32>(), floor: state(f, "stone"), asked: ChunkReads.new() }
+    for x in -14..15 {
+        for z in -14..15 {
+            let top = if random.next_int_below(100) < rough { random.next_int_below(5) - 3 } else { -1 }
+            for y in -3..=top {
+                g.set.insert((x, y, z), state(f, "stone"))
+            }
+            if random.next_int_below(100) < rough {
+                for y in top + 1..0 {
+                    g.set.insert((x, y, z), state(f, "water"))
+                }
+            }
+            if random.next_int_below(100) < rough / 2 {
+                let name = if random.next_int_below(3) > 0 { COMMON[usize.wrap(random.next_int_below(6))] } else { RARE[usize.wrap(random.next_int_below(13))] }
+                g.set.insert((x, top + 1 + random.next_int_below(2), z), state(f, name))
+            }
+        }
+    }
+    return g
+}
+
+fn state(f: Facts, name: str) -> u32 {
+    return f.default_state(f.named_block(String(name))!)
+}
+
+// A frog, a goat, or a swimmer wider than a block, with its middle at 0.5, 0.5.
+fn seeker(kind: i32, random: mut LegacyRandom) -> Seeker {
+    let (width, height) = if kind == 0 { (0.5f32, 0.5f32) } else if kind == 1 { (0.9f32, 1.3f32) } else { (1.4f32, 1.4f32) }
+    let y = f64(random.next_int_below(4) - 1)
+    let half = f64(width) / 2.0
+    var maluses = default_maluses()
+    if kind == 1 {
+        maluses[usize(PATH_POWDER_SNOW)] = -1.0f32
+        maluses[usize(PATH_ON_TOP_OF_POWDER_SNOW)] = -1.0f32
+    }
+    return Seeker {
+        x: 0.5, y: y, z: 0.5,
+        bounds: Aabb { min_x: 0.5 - half, min_y: y, min_z: 0.5 - half, max_x: 0.5 + half, max_y: y + f64(height), max_z: 0.5 + half },
+        width: width,
+        height: height,
+        on_ground: random.next_int_below(4) > 0,
+        floating: random.next_int_below(4) == 0,
+        step: if kind == 0 { 1.0f32 } else { 0.6f32 },
+        max_fall: 3 + random.next_int_below(12),
+        maluses: maluses,
+        can_float: true,
+        amphibious: kind != 1,
+        in_water: kind != 1 and random.next_int_below(4) == 0,
+        frog: kind == 0,
+        sea_level: if random.next_int_below(2) == 0 { 63 } else { -20 },
+    }
+}
+
+// Each node of a path and what the search left of it.
+fn told(p: Path?) -> String {
+    let q = p else return String("none")
+    var out = "{q.reached} {q.dist_to_target} {q.target}:"
+    for n in q.nodes {
+        out.push_str(" {n.x},{n.y},{n.z} {n.kind} {n.cost_malus} {n.closed} {n.walked} {n.cost()};")
+    }
+    return out
+}
+
+struct Tally {
+    reached: i32 = 0
+    not_reached: i32 = 0
+    settled: i32 = 0
+    wrong: i32 = 0
+    whole: i32 = 0
+    asks: i32 = 0
+    told: u64 = 0
+}
+
+// The search a mob makes for a leap, `PathNavigation.createPath`, which asks for the chunks about it and
+// then reads its own copies of them.
+fn search(f: Facts, p: PathStates, m: MovementStates, g: Ground, cache: mut PathTypeCache, draws: mut LegacyRandom, mob: Seeker, to: (i32, i32, i32)) -> Path? {
+    g.open_region(-16, -16, 16, 16)
+    let found = find_path(p, m, f, g, mut cache, mut draws, mob.copy(), -64, [to], 8.0f32, 0, 256, 1.0f32)
+    g.close_region()
+    return found
+}
+
+// Whether a leap may land at a place: its block and the one below, where `column`, then its path type and
+// that of the one below.
+fn landing(p: PathStates, g: Ground, cache: mut PathTypeCache, to: (i32, i32, i32), column: bool) -> String {
+    if column {
+        _ = state_at(g, to.0, to.1 - 1, to.2) + state_at(g, to.0, to.1, to.2)
+    }
+    let here = p.at(g, mut cache, -64, to.0, to.1, to.2)
+    return "{here} {p.at(g, mut cache, -64, to.0, to.1 - 1, to.2)}"
+}
+
+// One mob's searches on one ground, kept and made apart, from path types left by reads of the same
+// ground, or where `stale`, of another.
+fn one_ground(f: Facts, p: PathStates, m: MovementStates, seed: i64, stale: bool, tally: mut Tally) {
+    var random = LegacyRandom.new(seed)
+    let rough = 5 + random.next_int_below(60)
+    let g = ground(f, mut random, rough)
+    let kind = random.next_int_below(3)
+    let mob = seeker(kind, mut random)
+    var first = PathTypeCache.new()
+    let h = g.again()
+    let before = if stale { ground(f, mut random, rough) } else { g.again() }
+    for _ in 0..random.next_int_below(400) {
+        _ = p.at(before, mut first, -64, random.next_int_below(29) - 14, random.next_int_below(7) - 3, random.next_int_below(29) - 14)
+    }
+    var apart = first.copy()
+    var kept = first.copy()
+    kept.keep_searches()
+    var keeps = true
+    var asked = List<((i32, i32, i32), bool, bool)>()
+    var draws = LegacyRandom.new(0)
+    for k in 0..4 + random.next_int_below(24) {
+        let to = (random.next_int_below(9) - 4, random.next_int_below(5) - 2, random.next_int_below(9) - 4)
+        let walks = random.next_int_below(5) > 1
+        let column = random.next_int_below(3) > 0
+        asked.push((to, walks, column))
+        var alone = String("")
+        var with_all = String("")
+        var same = true
+        if walks {
+            let a = search(f, p, m, g, mut apart, mut draws, mob, to)
+            let b = search(f, p, m, h, mut kept, mut draws, mob, to)
+            alone = told(a)
+            with_all = told(b)
+            same = same_found(a, b)
+            if a!.reached {
+                tally.reached += 1
+            } else {
+                tally.not_reached += 1
+            }
+        } else {
+            alone = landing(p, g, mut apart, to, column)
+            with_all = landing(p, h, mut kept, to, column)
+        }
+        let (asks, asks_kept) = (g.told(), h.told())
+        check(asks == asks_kept, "seed {seed}, ask {k} to {to}: kept, it leaves the chunk cache with\n{asks_kept}\nand apart\n{asks}")
+        if asks.contains("(") {
+            tally.asks += 1
+        }
+        if keeps and kept.kept_wrong() {
+            check(stale, "seed {seed}: ask {k} doubts path types read of this ground")
+            kept.undo_kept()
+            check(kept == first, "seed {seed}: undone at ask {k}, the path types aren't as they were")
+            let aside = g.again()
+            for (place, w, c) in asked {
+                if w {
+                    _ = search(f, p, m, aside, mut kept, mut draws, mob, place)
+                } else {
+                    _ = landing(p, aside, mut kept, place, c)
+                }
+            }
+            keeps = false
+            tally.wrong += 1
+            check(kept == apart, "seed {seed}: made again apart from ask {k}, the searches leave other path types")
+            continue
+        }
+        check(alone == with_all and same, "seed {seed}, ask {k} to {to}: kept, it finds\n{with_all}\nand apart\n{alone}")
+    }
+    tally.told += kept.kept_told
+    if keeps {
+        let unsettled = kept.copy()
+        kept.let_go()
+        if unsettled != apart {
+            tally.settled += 1
+        }
+        check(kept == apart, "seed {seed}: the searches leave other path types than apart")
+        tally.whole += 1
+    }
+    let to = (3, 0, 3)
+    let a = told(find_path(p, m, f, g, mut apart, mut draws, mob.copy(), -64, [to], 16.0f32, 0, 256, 1.0f32))
+    let b = told(find_path(p, m, f, g, mut kept, mut draws, mob.copy(), -64, [to], 16.0f32, 0, 256, 1.0f32))
+    check(a == b, "seed {seed}: a search after those kept finds\n{b}\nand after those apart\n{a}")
+}
+
+// Frogs among lily pads, stones and water, and goats among steps, about to leap as soon as they may, `apart`
+// times as far from each other; where `split`, as many again about a second player, far enough away that
+// the level splits its tick between the two.
+fn leapers(v: Vanilla, rsa: RsaKey, folder: String, apart: i32, split: bool) -> Rig {
+    let (made, _) = one_player(v, rsa, folder, String("Alice"))
+    var rig = made
+    for rule in ["spawn_mobs false", "advance_time false", "advance_weather false", "mob_griefing false"] {
+        rig.console("gamerule {rule}")
+    }
+    rig.console(String("gamemode creative Alice"))
+    rig.console(String("tp Alice 0 -60 0"))
+    var places: List<i32> = [0]
+    if split {
+        rig.server.split_entities_for_test()
+        let joins = rig.game_time() + 100
+        let bob = rig.join("Bob", some(joins))
+        rig.console(String("gamemode creative Bob"))
+        rig.console(String("tp Bob 720 -60 0"))
+        rig.accept_pending(bob)
+        rig.tick_n(20)
+        places.push(720)
+    }
+    for by in places {
+        rig.console("fill {by - 24} -61 -24 {by + 24} -61 24 minecraft:grass_block")
+    }
+    var random = LegacyRandom.new(2756)
+    for _ in 0..60 * apart * apart {
+        let (x, z) = (random.next_int_below(44 * apart) - 22 * apart, random.next_int_below(44 * apart) - 22 * apart)
+        let block = ["stone", "water", "oak_slab", "cobblestone_wall", "oak_fence"][usize.wrap(random.next_int_below(5))]
+        for by in places {
+            rig.console_fast("setblock {by + x} {if block == "water" { -61 } else { -60 }} {z} minecraft:{block}")
+            if block == "water" {
+                rig.console_fast("setblock {by + x} -60 {z} minecraft:lily_pad")
+            }
+        }
+    }
+    let ready = "Brain:\{memories:\{\"minecraft:long_jump_cooling_down\":\{value:5\}\}\}"
+    for k in 0..24 {
+        for by in places {
+            rig.console_fast("summon minecraft:frog {by + (k % 6 * 6 - 15) * apart} -59 {(k / 6 * 9 - 13) * apart} \{{ready}\}")
+            if k < 8 {
+                rig.console_fast("summon minecraft:goat {by + (k * 5 - 17) * apart} -59 {18 * apart} \{{ready}\}")
+            }
+        }
+    }
+    return rig
+}
+
+// Leapers whose level makes each search again apart, and stops the server where the two differ.
+fn checked(v: Vanilla) {
+    var rig = leapers(v, RsaKey.generate(1024), String("cal2756"), 1, false)
+    rig.server.check_mob_terrain(true)
+    var leaps = 0
+    for _ in 0..500 {
+        rig.tick()
+        let said = answer_fast(mut rig, "execute if entity @e[type=minecraft:frog,nbt=\{OnGround:0b\}]")
+        if not said.contains("failed") {
+            leaps += 1
+        }
+    }
+    let (kept, undone, _) = rig.server.leap_searches_kept(0)
+    check(kept > 40, "only {kept} times did a mob's searches keep what they found")
+    check(undone == 0, "{undone} times they were made again apart, with no path type out of date")
+    check(leaps > 10, "frogs were in the air on only {leaps} ticks")
+    stopped(mut rig)
+    println("ok leapers: {kept} times a mob's searches for a leap were as made apart")
+}
+
+// Leapers on two servers, whose searches keep what they find on one and are made apart on the other, far
+// enough from each other that a chunk one alone asks for has its ticket from no other; where `stale`, both
+// levels hold path types out of date.
+fn two_servers(v: Vanilla, stale: bool) {
+    let rsa = RsaKey.generate(1024)
+    var rig = leapers(v, rsa, "cal2756-kept-{stale}", 3, false)
+    var other = leapers(v, rsa, "cal2756-apart-{stale}", 3, false)
+    other.server.make_leap_searches_apart_for_test(0)
+    rig.server.trace_entities()
+    other.server.trace_entities()
+    rig.server.trace_mob_controls()
+    other.server.trace_mob_controls()
+    var random = LegacyRandom.new(27560)
+    var read = 0usize
+    for k in 0..400 {
+        if stale {
+            for _ in 0..200 {
+                let (x, y, z) = (random.next_int_below(138) - 69, random.next_int_below(4) - 62, random.next_int_below(138) - 69)
+                let t = [PATH_BLOCKED, PATH_OPEN, PATH_WALKABLE, PATH_WATER][usize.wrap(random.next_int_below(4))]
+                rig.server.hold_path_type_for_test(0, x, y, z, t)
+                other.server.hold_path_type_for_test(0, x, y, z, t)
+            }
+        }
+        rig.tick()
+        other.tick()
+        let (trace, apart) = (rig.server.take_trace(), other.server.take_trace())
+        let (lines, lines_apart) = (trace.split("\n"), apart.split("\n"))
+        for i in 0..lines.len().min(lines_apart.len()) {
+            check(lines[i] == lines_apart[i], "tick {k}, stale {stale}: searches kept,\n{lines[i]}\nand apart\n{lines_apart[i]}")
+        }
+        check(lines.len() == lines_apart.len(), "tick {k}, stale {stale}: {lines.len()} lines with searches kept, {lines_apart.len()} apart")
+        // A chunk's tickets are told as they change, `unknown` one a block's read adds.
+        read += lines.count(|line| line.starts_with("K ") and line.contains("unknown 33"))
+        check(rig.server.path_cache_for_test(0) == other.server.path_cache_for_test(0), "tick {k}, stale {stale}: the level holds other path types than with searches made apart")
+    }
+    let (kept, undone, went_by) = rig.server.leap_searches_kept(0)
+    let (none_kept, _, _) = other.server.leap_searches_kept(0)
+    check(none_kept == 0, "searches made apart kept what they found {none_kept} times")
+    // With types out of date all over, hardly a mob's searches come to their end kept.
+    check(if stale { undone > 10 } else { kept > 20 and undone == 0 and went_by > 0 }, "stale {stale}: searches were kept {kept} times and made again apart {undone} times, and {went_by} reads told by what they'd leave")
+    check(read > 200, "stale {stale}: only {read} times a chunk got a ticket for a read")
+    stopped(mut rig)
+    stopped(mut other)
+    println("ok two servers, stale {stale}: {kept} times kept, {undone} times made again apart, {went_by} reads told by what they'd leave, {read} times a chunk got a ticket for a read")
+}
+
+// What the leapers of a split level do in 300 ticks on `threads` workers, each tick's trace, and what path
+// types the level holds then; how many times their searches kept what they found, and none where `keeps`
+// isn't. Where `live`, each region's turns are its own actor's, and its reads its own cache's (D2417).
+fn split_level(v: Vanilla, rsa: RsaKey, threads: usize, live: bool, keeps: bool) -> (List<String>, String, u64) {
+    set_workers(threads)
+    var rig = leapers(v, rsa, "cal2756-split-{threads}-{live}-{keeps}", 1, true)
+    if live {
+        rig.server.enable_live_actors()
+    }
+    if not keeps {
+        rig.server.make_leap_searches_apart_for_test(0)
+    }
+    rig.server.trace_entities()
+    rig.server.trace_mob_controls()
+    var traces = List<String>()
+    var width = 0usize
+    for _ in 0..300 {
+        rig.tick()
+        width = width.max(rig.server.mob_turn_width(0))
+        traces.push(rig.server.take_trace())
+    }
+    check(width == 2, "{threads} workers: {width} regions' mobs took their turns")
+    let (kept, undone, _) = rig.server.leap_searches_kept(0)
+    check(undone == 0, "{threads} workers: {undone} times searches were made again apart, with no path type out of date")
+    let types = rig.server.path_cache_for_test(0)
+    stopped(mut rig)
+    return (traces, types, kept)
+}
+
+fn same_split(a: (List<String>, String, u64), b: (List<String>, String, u64), what: String) {
+    for k in 0..a.0.len() {
+        let (x, y) = (a.0[k].split("\n"), b.0[k].split("\n"))
+        for i in 0..x.len().min(y.len()) {
+            check(x[i] == y[i], "{what} differ in tick {k}:\n{x[i]}\n{y[i]}")
+        }
+        check(x.len() == y.len(), "{what}: {x.len()} and {y.len()} lines in tick {k}")
+    }
+    check(a.1 == b.1, "{what}: the levels hold other path types")
+}
+
+fn split_levels(v: Vanilla) {
+    let rsa = RsaKey.generate(1024)
+    let original = unsafe { workers() }
+    let modes: List<bool> = [false, true]
+    for live in modes {
+        let one = split_level(v, rsa, 1, live, true)
+        let four = split_level(v, rsa, 4, live, true)
+        let apart = split_level(v, rsa, 4, live, false)
+        check(one.2 > 20 and four.2 == one.2, "live {live}: searches were kept {one.2} times on 1 worker and {four.2} on 4")
+        check(apart.2 == 0, "live {live}: searches made apart kept what they found {apart.2} times")
+        same_split(one, four, "live {live}: 1 worker and 4")
+        same_split(four, apart, "live {live}: searches kept and made apart, on 4 workers")
+        println("ok split, live {live}: {one.2} times kept on 1 worker and on 4, with the same traces as made apart")
+    }
+    set_workers(original)
+}
+
+pub fn main() {
+    let v = load_vanilla_data()
+    let f = facts_from_registries(v.registries.value)
+    let p = PathStates.new(f)
+    let m = MovementStates.new(f)
+    var same = Tally()
+    for seed in 0..400 {
+        one_ground(f, p, m, i64(seed), false, mut same)
+    }
+    check(same.wrong == 0 and same.whole == 400, "{same.wrong} grounds doubted")
+    check(same.reached > 400 and same.not_reached > 400, "{same.reached} searches reached their place and {same.not_reached} didn't")
+    check(same.settled > 100, "on only {same.settled} grounds did places share a slot that ends with another of them")
+    check(same.asks > 400 and same.told > 100, "only {same.asks} asks were for chunks, and {same.told} reads told by what they'd leave")
+    println("ok kept: {same.reached + same.not_reached} searches as made apart, {same.settled} grounds' slots settled, {same.asks} asks for chunks, {same.told} reads told by what they'd leave")
+    var old = Tally()
+    for seed in 1000..1200 {
+        one_ground(f, p, m, i64(seed), true, mut old)
+    }
+    check(old.wrong > 50, "only {old.wrong} grounds' path types out of date were found")
+    println("ok out of date: {old.wrong} grounds' searches made again apart, {old.whole} never met one")
+    checked(v)
+    two_servers(v, false)
+    two_servers(v, true)
+    split_levels(v)
+    println("ok")
+}

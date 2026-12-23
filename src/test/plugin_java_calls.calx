@@ -1,0 +1,413 @@
+/// What the host has for code written for a Java server (CAL-2839), from a plugin granted
+/// `whole_world`, natively and on Wasmtime: a chunk loaded while its call waits, what the server says
+/// of itself, operators by UUID, sounds by name and category, a permission's default given with the
+/// question, suggestions for one word of a line, and the time and reach that `server_started` and
+/// `on_reload` have.
+module test.plugin_java_calls
+
+import plugin.loader.{Notice, PluginHost, Settings}
+import plugin.notices.{why}
+import plugin.service_host.{ServerFacts}
+import plugin.wasm.{WasmConfig}
+import protocol.chat.{ServerboundChatCommand}
+import protocol.play.{ClientboundCommandSuggestions, ClientboundSystemChat, ServerboundCommandSuggestion}
+import protocol.state.{State}
+import protocol.wire.{Reader}
+import server.i18n.{Locale}
+import std.crypto.{RsaKey}
+import std.env.{variable}
+import std.fs.{copy_dir_all, is_file, make_dir_all, remove_dir_all, temp_dir}
+import std.net.{Net}
+import std.path.{join}
+import std.time.{Instant}
+import test.support.hostile.{Rig, load_vanilla_data, open_server, packet, stopped}
+import test.support.plugin_fixture.{build_plugin, fixture_runtimes, run_child}
+
+const ASKS: str = #"
+import calcite.{AbiError, BlockPos, GlobalCtx, Location, PERMISSION_DEFAULT_EVERYONE, PERMISSION_DEFAULT_NOBODY, PERMISSION_DEFAULT_NOT_OP, PERMISSION_DEFAULT_OP_LEVEL_1, Player, SOUND_CATEGORY_PLAYER, SOUND_CATEGORY_WEATHER, STATUS_BAD_ARGUMENT, STATUS_UNSUPPORTED, STATUS_WRONG_PHASE, ServerCtx, Vec3, World}
+import calcite.attrs.{command, on, on_reload, plugin, session}
+import calcite.attrs.{Owner}
+import calcite.kit.{CommandInput, Event, Part, Source, Text, arg_spec, command_spec, output, to_bytes}
+import std.nbt.{Tag}
+
+@plugin(id: "asks", api: "1.20")
+pub struct Asks {
+    begun: Begun
+    early: Early
+    facts: Facts
+    load_far: LoadFar
+    noise: Noise
+    most: Most
+    ring: Ring
+    meddle: Meddle
+    attempts_made: AttemptsMade
+    may: May
+    words: Words
+    start: Start
+    again: Again
+}
+
+@session(per: Owner.Global)
+pub struct Begun {
+    pub worlds: i32 = 0
+    pub spun: i64 = 0
+    pub reload: String = ""
+}
+
+/// What came of changing a command someone else gave.
+@session(per: Owner.Global)
+pub struct Attempts {
+    pub with: String = ""
+}
+
+// Hears the console's commands and players' alike in the server scope, and can change only players'.
+@on("command_preprocess")
+pub fn meddle(ctx: ServerCtx, e: Event) ! AbiError {
+    let Tag.String(given) = e.fields.find("command") else return
+    if not given.starts_with("say meddle") { return }
+    let flags = try ctx.event_flags()
+    let status = match ctx.event_set_field("command", to_bytes(Tag.String("say changed"))) {
+        ok => String("ok"),
+        err(x) => String(x.name()),
+    }
+    var m = try Attempts.of(ctx)
+    m.with = "{m.with}{if e.player("player") == none { "console" } else { "player" }} {flags} {status}; "
+    try m.put(ctx)
+}
+
+@command("meddled")
+pub fn attempts_made(ctx: ServerCtx) -> Text ! Text {
+    let m = try Attempts.of(ctx)
+    return Text.plain("meddled {m.with}.")
+}
+
+/// What can be asked while plugins load, before the server knows. It does as a plugin's reloaded.
+pub struct Early {}
+
+impl Part for Early {
+    fn part_load(ctx: GlobalCtx) ! AbiError {
+        match ctx.server_max_players() {
+            ok(n) => { if n != 37 { fail AbiError { code: STATUS_BAD_ARGUMENT } } },
+            err(e) => { if e.code != STATUS_WRONG_PHASE { fail e } },
+        }
+        try ctx.permission_register("asks.players", PERMISSION_DEFAULT_NOT_OP)
+    }
+}
+
+// Longer than a tick's budget, which a server that's starting gives it time for.
+@on("server_started")
+pub fn start(ctx: ServerCtx, _e: Event) ! AbiError {
+    var n: i64 = 1
+    for i in 0i64..12000000 { n = (n * 6364136223846793005 + i) ^ (n >> 7) }
+    let begun = Begun { worlds: i32.wrap((try ctx.server_worlds()).len()), spun: n | 1 }
+    try begun.put(ctx)
+}
+
+@on_reload
+pub fn again(ctx: ServerCtx, previous: String) ! AbiError {
+    let begun = Begun { worlds: i32.wrap((try ctx.server_worlds()).len()), spun: 1, reload: "{previous} with {(try ctx.server_players()).len()}" }
+    try begun.put(ctx)
+}
+
+@command("facts")
+pub fn facts(ctx: ServerCtx, src: Source) -> Text ! Text {
+    let me = src.player() else fail Text.plain("players only")
+    let begun = try Begun.of(ctx)
+    let w = try ctx.world_by_name("minecraft:overworld")
+    let nether = try ctx.world_by_name("minecraft:the_nether")
+    let one = try ctx.world_uuid(w)
+    let same = try ctx.world_uuid(w)
+    let other = try ctx.world_uuid(nether)
+    let level = try ctx.player_op_level(try ctx.player_uuid(me))
+    let away = try ctx.player_op_level(try ctx.player_uuid(try ctx.player_by_name("Bob")))
+    return Text.plain("facts {try ctx.server_online_mode()} {try ctx.server_max_players()} {try ctx.server_level_name()} {try ctx.server_game_version()} {try ctx.server_protocol()} op {level} {away} uuid {one == same} {one != other} began {begun.worlds} {begun.spun != 0} {begun.reload}.")
+}
+
+@command("far")
+pub fn load_far(ctx: ServerCtx, x: i32) -> Text ! Text {
+    let w = try ctx.world_by_name("minecraft:overworld")
+    let before = try ctx.chunk_loaded(w, x, x)
+    let there = match ctx.chunk_load(w, x, x) {
+        ok(b) => b,
+        err(e) => {
+            if e.code == STATUS_UNSUPPORTED { return Text.plain("far {before} can't wait.") }
+            fail Text.plain("the chunk: {e.name()}")
+        },
+    }
+    let state = try ctx.block_state_name(try ctx.block_get(w, BlockPos { x: x * 16 + 3, y: -61, z: x * 16 + 5 }))
+    let above = BlockPos { x: x * 16 + 3, y: -60, z: x * 16 + 5 }
+    let was = try ctx.block_state_name(try ctx.block_get(w, above))
+    try ctx.block_set(w, above, try ctx.block_state_resolve("minecraft:gold_block"), 3)
+    for (cx, cz) in [(1875000, 0), (0, -1875001), (100000000, 0)] {
+        let err(e) = ctx.chunk_load(w, cx, cz) else fail Text.plain("loaded a chunk past the world's edge")
+        if e.code != STATUS_BAD_ARGUMENT { fail Text.plain("past the edge: {e.name()}") }
+    }
+    return Text.plain("far {before} {there} {try ctx.chunk_loaded(w, x, x)} {state} under {was}, edge.")
+}
+
+@command("noise")
+pub fn noise(ctx: ServerCtx, target: Player) -> Text ! Text {
+    let at = try ctx.player_location(target)
+    let here = Vec3 { x: at.x, y: at.y, z: at.z }
+    try ctx.player_sound(target, "minecraft:entity.enderman.teleport", SOUND_CATEGORY_PLAYER, here, 1.0f32, 1.0f32)
+    try ctx.player_sound(target, "pack:horn", SOUND_CATEGORY_WEATHER, here, 0.5f32, 2.0f32)
+    try ctx.world_sound(World { raw: at.world }, "entity.cat.purr", 6, here, 1.0f32, 1.0f32)
+    var dust = LinkedMap<String, Tag>()
+    dust.insert("type", Tag.String("minecraft:dust"))
+    dust.insert("color", Tag.Int(0xFF0000))
+    dust.insert("scale", Tag.Float(1.0f32))
+    try ctx.particle_show(World { raw: at.world }, to_bytes(Tag.Compound(dust)), here, here, 0, 0.0f32, 0, some(target))
+    let err(e) = ctx.player_sound(target, "not a sound", 0, here, 1.0f32, 1.0f32) else fail Text.plain("played nonsense")
+    let err(f) = ctx.player_sound(target, "minecraft:entity.cat.purr", 11, here, 1.0f32, 1.0f32) else fail Text.plain("played under no slider")
+    // A client leaves on a name of over 32,767 characters, so it's never sent one.
+    let longest = "pack:{"a".repeat(32762)}"
+    try ctx.player_sound(target, longest, 0, here, 1.0f32, 1.0f32)
+    let err(g) = ctx.player_sound(target, "{longest}a", 0, here, 1.0f32, 1.0f32) else fail Text.plain("played a name too long for one player")
+    let err(h) = ctx.world_sound(World { raw: at.world }, "{longest}a", 0, here, 1.0f32, 1.0f32) else fail Text.plain("played a name too long for all")
+    return Text.plain("noise {e.code == STATUS_BAD_ARGUMENT} {f.code == STATUS_BAD_ARGUMENT} {g.code == STATUS_BAD_ARGUMENT} {h.code == STATUS_BAD_ARGUMENT}.")
+}
+
+@command("most")
+pub fn most(ctx: ServerCtx, src: Source) -> Text ! Text {
+    let me = src.player() else fail Text.plain("players only")
+    return Text.plain("most {try ctx.server_max_players()} op {try ctx.player_op_level(try ctx.player_uuid(me))}.")
+}
+
+/// Sends someone somewhere, and plays them a sound where they'll be.
+@command("ring")
+pub fn ring(ctx: ServerCtx, target: Player, world: String, y: i32) -> Text ! Text {
+    let there = try ctx.world_by_name("minecraft:{world}")
+    try ctx.player_teleport(target, Location { world: there.raw, x: 4.5, y: f64(y), z: 4.5, yaw: 0.0f32, pitch: 0.0f32 })
+    try ctx.player_sound(target, "minecraft:entity.enderman.teleport", SOUND_CATEGORY_PLAYER, Vec3 { x: 4.5, y: f64(y), z: 4.5 }, 1.0f32, 1.0f32)
+    try ctx.player_send(target, to_bytes(Tag.String("There you are.")), false)
+    return Text.plain("rang.")
+}
+
+@command("may")
+pub fn may(ctx: ServerCtx, target: Player) -> Text ! Text {
+    var said = List<String>()
+    for to in [PERMISSION_DEFAULT_EVERYONE, PERMISSION_DEFAULT_OP_LEVEL_1, PERMISSION_DEFAULT_NOT_OP, PERMISSION_DEFAULT_NOBODY] {
+        said.push("{try ctx.permission_check_default(target, "asks.made.later", to)}")
+    }
+    // One the plugin registered keeps the default it gave.
+    said.push("{try ctx.permission_check_default(target, "asks.players", PERMISSION_DEFAULT_NOBODY)}")
+    said.push("{try ctx.permission_check(target, "asks.players")}")
+    return Text.plain("may {said.join(" ")}.")
+}
+
+/// A command that takes the whole line, as a Bukkit one does, and completes its last word.
+pub struct Words {}
+
+impl Part for Words {
+    fn part_load(ctx: GlobalCtx) ! AbiError {
+        _ = try ctx.command_register(command_spec(["words"], [arg_spec("args", "greedy_string", LinkedMap<String, Tag>(), true)], 0, "", "global"))
+    }
+
+    fn part_call(token: u64, kind: u32, target: u64, data: List<u8>) -> i32? {
+        _ = target
+        if kind != 1 { return none }
+        let ok(cmd) = CommandInput.read(data) else return none
+        if cmd.command != "words" { return none }
+        let (_, partial) = cmd.suggest else return some(0)
+        var m = LinkedMap<String, Tag>()
+        let from = if let at = partial.find_last(" ") { partial[..at + 1].utf16_len() } else { 0 }
+        m.insert("from", Tag.Int(i32.wrap(from)))
+        m.insert("options", Tag.List([Tag.String("home"), Tag.String("harbor")]))
+        if let err(e) = output(ServerCtx { token: token }, to_bytes(Tag.Compound(m))) { return some(e.code) }
+        return some(0)
+    }
+}
+"#
+
+const CAPABILITIES: str = "\"commands\", \"events\", \"persistence\", \"world_write\", \"whole_world\""
+
+fn started(dir: String, runtime: String) -> Rig {
+    var vanilla = load_vanilla_data()
+    vanilla.world.settings.command_spam_threshold_seconds = 0
+    vanilla.world.settings.max_players = 37
+    var settings = Settings { dir: join(dir.copy(), "plugins"), cache: join(dir.copy(), "cache"), reports: join(dir.copy(), "reports"), universe: dir.copy(), trusted: [String("asks")] }
+    settings.wasm = if runtime == "wasm" { some(WasmConfig { allow_download: true }) } else { none }
+    var host = PluginHost.start(settings, [])
+    for n in host.take_notices() {
+        if let Notice.Refused(id, problem) = n { panic("{id}: {why(problem, Locale.En)}") }
+    }
+    assert(host.plugins.len() == 1 and host.plugins[0].runtime == runtime)
+    host.bind_registries(vanilla.registries.copy())
+    let net = Net.new()!
+    var srv = open_server(vanilla, net, RsaKey.generate(1024), join(dir, "world"), true)
+    srv.install_plugins(host)
+    srv.server_started()
+    let port = srv.listen("127.0.0.1", 0)!
+    return Rig { net: net, server: srv, port: port, clients: [], now: 0, loud: false }
+}
+
+fn faults(rig: mut Rig) -> List<String> {
+    var out = List<String>()
+    if let d = mut rig.server.driver.value {
+        for n in d.host.take_notices() {
+            if let Notice.Faulted(f) = n { out.push("{f.handler}: {f.message}") }
+        }
+    }
+    return out
+}
+
+fn kept_packets(rig: mut Rig, at: usize) -> List<(String, List<u8>)> {
+    return rig.clients[at].command_packets.take() ?? List<(String, List<u8>)>()
+}
+
+fn said(rig: mut Rig, at: usize, line: String, wanted: String) {
+    rig.clients[at].command_packets = some([])
+    rig.send(at, packet(ServerboundChatCommand { command: line.copy() }, State.Play))
+    rig.tick_n(2)
+    var got = List<String>()
+    for (name, body) in kept_packets(mut rig, at) {
+        if name != "system_chat" { continue }
+        var r = Reader.new(body.copy())
+        got.push(ClientboundSystemChat.read(mut r)!.content.to_json())
+    }
+    assert(got.any(|l| l.contains(wanted)), "{line}: expected {wanted}, got {got}, faults {faults(mut rig)}")
+}
+
+// What completes `typed`: where it starts, and the words.
+fn completed(rig: mut Rig, at: usize, typed: String) -> (i32, i32, List<String>) {
+    rig.clients[at].command_packets = some([])
+    rig.send(at, packet(ServerboundCommandSuggestion { request: 7, command: typed.copy() }, State.Play))
+    rig.tick_n(2)
+    for (name, body) in kept_packets(mut rig, at) {
+        if name != "command_suggestions" { continue }
+        var r = Reader.new(body.copy())
+        let answer = ClientboundCommandSuggestions.read(mut r)!
+        return (answer.start, answer.length, answer.suggestions.map(|s| s.text.copy()))
+    }
+    panic("no suggestions for {typed}")
+}
+
+fn exercise(dir: String, runtime: String) {
+    var rig = started(dir, runtime)
+    assert(faults(mut rig).is_empty(), "server_started runs on a load's time")
+    let ann = rig.join("Ann")
+    let bob = rig.join("Bob")
+    rig.console("op Bob")
+    rig.tick_n(2)
+
+    said(mut rig, ann, "asks:facts", "facts false 37 world 26.4.1 779 op 0 4 uuid true true began 3 true .")
+
+    // What the server says of itself is made again as it changes, and not for every tick and call.
+    if let d = mut rig.server.driver.value { d.host.know_facts(ServerFacts { max_players: 5 }) }
+    said(mut rig, ann, "asks:most", "most 5 op 0.")
+    for (line, wanted) in [("op Ann", "most 37 op 4."), ("deop Ann", "most 37 op 0.")] {
+        rig.console(String(line))
+        rig.tick_n(2)
+        said(mut rig, ann, "asks:most", String(wanted))
+    }
+
+    // A chunk far from everyone, read and changed by the call that loads it. It unloads again, and
+    // the block it set is there the next time. A native plugin can't wait for one, and is told so.
+    if runtime == "wasm" {
+        said(mut rig, ann, "asks:far 3000", "far false true true minecraft:grass_block[snowy=false] under minecraft:air, edge.")
+        rig.tick_n(20)
+        said(mut rig, ann, "asks:far 3000", "far false true true minecraft:grass_block[snowy=false] under minecraft:gold_block, edge.")
+        said(mut rig, ann, "asks:far -2000", "far false true true minecraft:grass_block[snowy=false] under minecraft:air, edge.")
+    } else {
+        said(mut rig, ann, "asks:far 3000", "far false can't wait.")
+        said(mut rig, ann, "asks:far 0", "far true true true minecraft:grass_block[snowy=false] under minecraft:air, edge.")
+        assert(faults(mut rig).is_empty(), "refusing isn't a fault")
+    }
+
+    rig.clients[bob].listening = true
+    said(mut rig, ann, "asks:noise Bob", "noise true true true true.")
+    let heard = rig.clients[bob].sounds.copy()
+    assert(rig.clients[bob].heard.contains("level_particles"), "particles for one player from another's region")
+    rig.clients[bob].listening = false
+    assert(heard.any(|s| s.sound.name.len() == 32767) and not heard.any(|s| s.sound.name.len() > 32767), "the longest name there is, and none longer")
+    assert(heard.any(|s| s.source == 7 and s.sound.id > 0 and s.volume == 1.0f32), "the enderman under players: {heard.len()}")
+    assert(heard.any(|s| s.source == 3 and s.sound.id == 0 and s.sound.name == "pack:horn" and s.pitch == 2.0f32), "a pack's sound under weather")
+    assert(heard.any(|s| s.source == 6 and s.sound.id > 0), "the cat under friendly creatures")
+
+    said(mut rig, bob, "asks:may Ann", "may true false true false true true.")
+    said(mut rig, bob, "asks:may Bob", "may true true false false false false.")
+
+    assert(completed(mut rig, ann, "/words h") == (7, 1, ["harbor", "home"]), "the first word")
+    assert(completed(mut rig, ann, "/words \u{1F600} set h") == (14, 1, ["harbor", "home"]), "a later word, past what counts as two")
+
+    // It hears what the console types as the server's, and can't change it without `console`.
+    rig.server.rcon("say meddle")
+    rig.send(bob, packet(ServerboundChatCommand { command: "say meddle" }, State.Play))
+    rig.tick_n(2)
+    said(mut rig, ann, "asks:meddled", "meddled console 1 missing_capability; player 3 ok; .")
+
+    // What someone who's been moved is played and told comes once they're there, whichever world it is.
+    rig.clients[bob].listening = true
+    for place in ["overworld -60", "the_nether 120"] {
+        rig.clients[bob].heard.clear()
+        said(mut rig, ann, "asks:ring Bob {place}", "rang.")
+        rig.accept_pending(bob)
+        rig.tick_n(2)
+        let order = rig.clients[bob].heard.filter(|n| n == "respawn" or n == "player_position" or n == "sound" or n == "system_chat")
+        // An advancement for the Nether is told between them.
+        assert(order.join(" ").replace("player_position system_chat sound", "player_position sound").ends_with("player_position sound system_chat"), "what comes after the move to {place}: {order}")
+    }
+
+    // Only the one whose rights changed is sent their commands again.
+    rig.clients[ann].listening = true
+    rig.clients[ann].heard.clear()
+    rig.clients[bob].heard.clear()
+    rig.console("deop Bob")
+    rig.tick_n(6)
+    assert(rig.clients[bob].heard.contains("commands") and not rig.clients[ann].heard.contains("commands"), "sent to Bob: {rig.clients[bob].heard.contains("commands")}, to Ann: {rig.clients[ann].heard.contains("commands")}")
+    rig.clients[ann].listening = false
+    rig.clients[bob].listening = false
+    rig.console("op Bob")
+    rig.tick_n(2)
+
+    // A new version in its place sees who's here as it starts.
+    rig.console("plugin reload asks")
+    let start = rig.server.driver.value!.host.plugins[0].reload_epoch
+    let began = unsafe { Instant.now() }
+    while rig.server.driver.value!.host.plugins[0].reload_epoch == start {
+        if let d = mut rig.server.driver.value {
+            for n in d.host.take_notices() {
+                if let Notice.NotReloaded(_, _, problem) = n { panic("not reloaded: {why(problem, Locale.En)}") }
+            }
+        }
+        // It's made ready off the tick.
+        assert(unsafe { Instant.now() }.secs_since(began) < 60.0, "the reload never finished")
+        rig.tick()
+        rig.wait_step()
+    }
+    said(mut rig, ann, "asks:facts", "began 3 true 1.0.0 with 2.")
+    let wrong = faults(mut rig)
+    assert(wrong.is_empty(), "faults: {wrong}")
+    stopped(mut rig)
+    if let d = mut rig.server.driver.value { d.host.shutdown() }
+    println("{runtime} asks a Java server's questions")
+}
+
+pub fn main() {
+    if let dir = variable("CALCITE_JAVA_CALLS_DIR") {
+        let wasm = is_file(join(dir.copy(), "plugins/asks.wasm"))
+        exercise(dir, if wasm { "wasm" } else { "native" })
+        return
+    }
+    let prebuilt = variable("CALCITE_JAVA_CALLS_FIXTURES")
+    let publish = "CALCITE_BUILD_JAVA_CALLS_FIXTURES"
+    for runtime in fixture_runtimes(prebuilt.copy(), publish, ["asks"]) {
+        let dir = temp_dir()!
+        let plugins = join(dir.copy(), "plugins")
+        if let root = prebuilt {
+            copy_dir_all(join(root, String(runtime)), plugins.copy())!
+        } else {
+            assert(build_plugin(dir.copy(), "asks", String(ASKS), CAPABILITIES, runtime == "wasm", "1.20"), "building asks needs calx")
+        }
+        if let root = variable(publish) {
+            make_dir_all(root.copy())!
+            copy_dir_all(plugins, join(root, String(runtime)))!
+            remove_dir_all(dir)!
+        } else {
+            // A native plugin's library stays with the process that loaded it, and so does the lock on
+            // a reload's copies of either kind. Windows removes no file that's open.
+            run_child("plugin_java_calls", "CALCITE_JAVA_CALLS_DIR", dir)
+        }
+    }
+    println("ok")
+}

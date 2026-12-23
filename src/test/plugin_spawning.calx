@@ -14,6 +14,7 @@ import std.pool.{set_workers, workers}
 import std.process.{Command, current_exe, which}
 import test.plugin_mob_ai.{build, mob_server}
 import test.support.hostile.{Rig, Vanilla, load_vanilla_data, stopped}
+import test.support.plugin_compiler.{has_wasm_ld}
 import test.support.plugin_spawning_fixture.{SPAWNING_FIXTURE}
 import world.mob.{PHANTOM}
 import world.raids.{PRE_RAID_TICKS, Raid}
@@ -151,6 +152,50 @@ fn scene(v: Vanilla, dir: String, mode: str, record: bool, unhoisted: bool, spli
     return (rows, log)
 }
 
+// A plugin's limit of three monsters a region holds in each of a level's two regions, its entities
+// ticking in one pass, whichever way `parallel-regions` is (D2480, CAL-2804).
+fn region_limits(v: Vanilla, dir: String, on: bool) {
+    let net = Net.new()!
+    let name = if on { "limits-on" } else { "limits-off" }
+    var server = mob_server(v, Link.live(net), join(dir.copy(), "world-{name}"))
+    _ = server.use_parallel_regions(on)
+    server.seed_entities(28040)
+    server.reseed_levels(0, 2804)
+    let port = server.listen("127.0.0.1", 0)!
+    server.install_plugins(host(v, dir, name, "native", false))
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    for c in ["gamerule spawn_mobs false", "difficulty hard", "gamerule advance_time false", "time set 18000", "gamerule random_tick_speed 0"] {
+        rig.console(String(c))
+    }
+    for (i, name_of) in ["West", "East"].enumerate() {
+        let c = rig.join(String(name_of), some(160 + 40 * i32.wrap(i)))
+        rig.console("gamemode creative {name_of}")
+        rig.console("tp {name_of} {i * 1024} -60 0")
+        rig.accept_pending(c)
+    }
+    rig.tick_n(3)
+    for c in ["gamerule spawn_mobs true", "gamerule spawn_monsters false", "gamerule spawn_monsters true"] { rig.console(String(c)) }
+    var most = [0, 0]
+    for _ in 0..100 {
+        rig.tick_step()
+        let (west, ids) = rig.server.work_owner_for_test(0, 0, 0)
+        let (east, _) = rig.server.work_owner_for_test(0, 64, 0)
+        assert(west != east and ids.contains(west) and ids.contains(east), "{name}: the players share a region")
+        var counts = [0, 0]
+        for (p, _, _, vehicle, _) in rig.server.entity_turns(0) {
+            // A phantom comes whatever the caps are, and so does a mob riding what spawned.
+            if p.kind == "minecraft:phantom" or vehicle != none { continue }
+            let (at, _) = rig.server.work_owner_for_test(0, i32.saturate(p.x.floor()) >> 4, i32.saturate(p.z.floor()) >> 4)
+            if at == west { counts[0] += 1 } else if at == east { counts[1] += 1 }
+        }
+        for i in 0usize..2 { most[i] = most[i].max(counts[i]) }
+    }
+    var rows = List<String>()
+    if let dr = mut rig.server.driver.value { rows = traces(dr.host.take_notices()) }
+    assert(rows.contains("spawning_test spawning op 0") and most == [3, 3], "{name}: the most monsters each region had are {most}")
+    stopped(mut rig)
+}
+
 fn wire() {
     assert(spawning_input(1, JavaHashMap<String, Tag>()) == [1u8, 0, 0, 0, 10, 0])
     let empty: List<u8> = [9, 0, 0, 0, 0, 0]
@@ -255,6 +300,8 @@ fn exercise(dir: String) {
     _ = scene(v, dir.copy(), "native", false, false, split: true)
     raid_scene(v, dir.copy(), "native")
     println("ok natural spawning providers with two live regions")
+    for on in [false, true] { region_limits(v, dir.copy(), on) }
+    println("ok a region's limit with the setting off and on")
     set_workers(1)
     if is_dir(join(dir.copy(), String("wasm"))) {
         raid_scene(v, dir.copy(), "wasm")
@@ -277,7 +324,7 @@ pub fn main() {
     make_dir_all(dir.copy())!
     copy_dir_all("plugins/sdk", join(dir.copy(), "sdk"))!
     fixtures(dir.copy(), calx.copy(), false)
-    if which("wasm-ld") != none { fixtures(dir.copy(), calx, true) }
+    if has_wasm_ld() { fixtures(dir.copy(), calx, true) }
     let child = Command.new(current_exe()).arg("plugin_spawning").env("CALCITE_SPAWNING_FIXTURES", dir.copy()).output()!
     assert(child.status.success(), "{child.text()}{child.error_text()}")
     print("{child.text()}")

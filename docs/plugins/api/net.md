@@ -82,7 +82,7 @@ Sends a packet the plugin built to a connection.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 126 | 1.0 | region, global, net | `raw_packets` | `raw_packets` | protocol-pinned |
+| 126 | 1.0 | region, global, net, server | `raw_packets` | `raw_packets` | protocol-pinned |
 
 ```c
 int32_t calcite_v1_packet_send(uint64_t ctx, uint64_t connection, uint32_t state, uint32_t packet, const uint8_t* data_ptr, size_t data_len);
@@ -154,7 +154,7 @@ Sends a custom payload on a registered channel. In region and global calls, succ
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 130 | 1.0 | region, global, net | `modded_clients` | `modded_clients` | version-resilient |
+| 130 | 1.0 | region, global, net, server | `modded_clients` | `modded_clients` | version-resilient |
 
 ```c
 int32_t calcite_v1_custom_payload_send(uint64_t ctx, uint64_t connection, const uint8_t* channel_ptr, size_t channel_len, const uint8_t* payload_ptr, size_t payload_len);
@@ -233,7 +233,7 @@ Decides a login handled by an auth provider. In the provider call, use the conne
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 134 | 1.0 | net, global | `auth` | `providers` | version-resilient |
+| 134 | 1.0 | net, global, server | `auth` | `providers` | version-resilient |
 
 ```c
 int32_t calcite_v1_auth_complete(uint64_t ctx, uint64_t connection, uint32_t accept, const uint8_t* profile_ptr, size_t profile_len);
@@ -253,7 +253,7 @@ Turns one of the plugin's clientbound interceptions on or off for one connection
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 160 | 1.0 | global, region, net | `raw_packets` | `raw_packets` | protocol-pinned |
+| 160 | 1.0 | global, region, net, server | `raw_packets` | `raw_packets` | protocol-pinned |
 
 ```c
 int32_t calcite_v1_packet_intercept_for(uint64_t ctx, uint64_t subscription, uint64_t connection, uint32_t on);
@@ -312,7 +312,7 @@ Emits a raw protocol frame on a connection this plugin claimed with `connection_
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 208 | 1.3 | net, global | `raw_packets` | `raw_packets` | protocol-pinned |
+| 208 | 1.3 | net, global, server | `raw_packets` | `raw_packets` | protocol-pinned |
 
 ```c
 int32_t calcite_v1_frame_emit(uint64_t ctx, uint64_t connection, uint32_t direction, uint32_t packet, const uint8_t* data_ptr, size_t data_len);
@@ -333,7 +333,7 @@ Reads this plugin's private per-connection byte buffer stored on `connection`, o
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 209 | 1.3 | net, region, global | none | `core` | version-resilient |
+| 209 | 1.3 | net, region, global, server | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_connection_state_read(uint64_t ctx, uint64_t connection, uint8_t* out_ptr, size_t out_cap);
@@ -351,7 +351,7 @@ Stores this plugin's private per-connection byte buffer on `connection` (up to 2
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 210 | 1.3 | net, region, global | none | `core` | version-resilient |
+| 210 | 1.3 | net, region, global, server | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_connection_state_write(uint64_t ctx, uint64_t connection, const uint8_t* data_ptr, size_t data_len);
@@ -385,11 +385,11 @@ Returns 0 on success.
 
 ## connection_info
 
-Returns metadata for `connection` as an unnamed binary NBT compound with `handle` (Long, the live connection handle), `protocol` (Int, client protocol), `server_protocol` (Int), `server_version` (String), `state` (Int, `ProtocolState`), `online_mode` (Byte), `velocity_forwarding` (Byte), `compression_threshold` (Int, server's configured threshold, -1 if disabled), `encrypted` (Byte), `compressed` (Byte), `translated` (Byte), `host` (String), `port` (Int), `peer_ip` (String) and `peer_port` (Int).
+Returns metadata for `connection` as an unnamed binary NBT compound with `handle` (Long, the live connection handle), `protocol` (Int, client protocol), `server_protocol` (Int), `server_version` (String), `state` (Int, `ProtocolState`), `online_mode` (Byte), `velocity_forwarding` (Byte), `compression_threshold` (Int, server's configured threshold, -1 if disabled), `encrypted` (Byte), `compressed` (Byte), `translated` (Byte), `host` (String, where the client connected), `typed_host` (String, what the player typed, which differs from `host` when an SRV record sent them on; only clients since 26.4 say so, and otherwise it's `host`), `port` (Int), `peer_ip` (String) and `peer_port` (Int).
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 212 | 1.3 | net, region, global | none | `core` | version-resilient |
+| 212 | 1.3 | net, region, global, server | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_connection_info(uint64_t ctx, uint64_t connection, uint8_t* out_ptr, size_t out_cap);
@@ -407,7 +407,7 @@ Cleanly disconnects `connection` with `reason`, sending the appropriate state di
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 213 | 1.3 | net, global | `raw_packets` | `core` | version-resilient |
+| 213 | 1.3 | net, global, server | `raw_packets` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_connection_disconnect(uint64_t ctx, uint64_t connection, const uint8_t* reason_ptr, size_t reason_len);
@@ -426,7 +426,7 @@ Activates AES-128-CFB8 transport encryption on a connection this plugin claimed 
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 214 | 1.3 | net, global | `raw_packets` | `raw_packets` | protocol-pinned |
+| 214 | 1.3 | net, global, server | `raw_packets` | `raw_packets` | protocol-pinned |
 
 ```c
 int32_t calcite_v1_connection_set_encryption(uint64_t ctx, uint64_t connection, const uint8_t* keys_ptr, size_t keys_len);
@@ -445,7 +445,7 @@ Sets zlib wire compression on a connection this plugin claimed with `connection_
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 215 | 1.3 | net, global | `raw_packets` | `raw_packets` | protocol-pinned |
+| 215 | 1.3 | net, global, server | `raw_packets` | `raw_packets` | protocol-pinned |
 
 ```c
 int32_t calcite_v1_connection_set_compression(uint64_t ctx, uint64_t connection, int32_t threshold);
@@ -464,7 +464,7 @@ Completes login for a connection this plugin claimed with `connection_translate`
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 216 | 1.3 | net, global | `raw_packets` | `raw_packets` | protocol-pinned |
+| 216 | 1.3 | net, global, server | `raw_packets` | `raw_packets` | protocol-pinned |
 
 ```c
 int32_t calcite_v1_connection_login_complete(uint64_t ctx, uint64_t connection, const uint8_t* profile_ptr, size_t profile_len);
@@ -551,7 +551,7 @@ Returns 0 on success.
 
 ## connection_use_once
 
-Sets whether one click of a translated client uses one thing. A click is up to four uses, in this order: the main hand on the block or entity, the main hand by itself, the other hand on it, the other hand by itself. A client of the server's version stops at the first that's taken, or that fails on a block. An older one that's shown another block or item in the place of one it doesn't know works that out wrongly and goes on. While on, the later uses of a click that's over do nothing: their sequence is acknowledged, and the inventory and the clicked blocks are sent again. Where a use passes, the next has its turn. They count as the same click in the same tick or the next, with nothing between but swings, answers to keep-alives and pings, chunk batch receipts and, before a `use_item`, one `move_player_pos_rot` to where the player is, with its `client_tick_end`. A use a plugin cancelled doesn't count as taken. Off until set, and kept until set again or the connection closes. Returns `denied` in `PRIORITY_OBSERVE` or if this plugin didn't claim the connection with `connection_translate`, `wrong_phase` outside play and on `closed`, `accepted` and auth-provider calls, and `stale_handle` for another connection.
+Sets whether one click of a translated client uses one thing. A click is up to four uses, in this order: the main hand on the block or entity, the main hand by itself, the other hand on it, the other hand by itself. A client of the server's version stops at the first that's taken, or that fails on a block. An older one that's shown another block or item in the place of one it doesn't know works that out wrongly and goes on. While on, the later uses of a click that's over do nothing: their sequence is acknowledged, and the inventory and the clicked blocks are sent again. Where a use passes, the next has its turn. They count as the same click in the same tick or the next, with nothing between but swings, answers to keep-alives and pings, chunk batch receipts and, before a `use_item`, one `move_player_pos_rot` to where the player is, or to anywhere while they ride something, with its `client_tick_end`. A use a plugin cancelled doesn't count as taken. Off until set, and kept until set again or the connection closes. Returns `denied` in `PRIORITY_OBSERVE` or if this plugin didn't claim the connection with `connection_translate`, `wrong_phase` outside play and on `closed`, `accepted` and auth-provider calls, and `stale_handle` for another connection.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -565,5 +565,23 @@ int32_t calcite_v1_connection_use_once(uint64_t ctx, uint64_t connection, uint32
 | --- | --- | --- |
 | `connection` | [`handle:connection`](README.md#handles) | The current connection, claimed by this plugin. |
 | `on` | `bool` | Whether the uses behind one that was taken are left out, till the click is over. |
+
+Returns 0 on success.
+
+## connection_resend
+
+Sends a translated client the chunks and items it has once more, for one that's shown them otherwise from now on, such as when it has taken a resource pack. After a successful call they go nearest first, at the pace the client takes chunks, in the room the chunks it's still to get leave. The items of its inventory, and of the menu it has open, go at once. Each chunk is a `level_chunk_with_light` with what the chunk holds when it's sent, and reaches the plugin as a frame like any other. The client keeps its chunks meanwhile, so what changes and moves in them is sent as before. Chunks more than 33 from the player on either axis aren't sent again. A call while some are still to go starts over. Returns `denied` in `PRIORITY_OBSERVE` or if this plugin didn't claim the connection with `connection_translate`, `wrong_phase` outside play and on `closed`, `accepted` and auth-provider calls, and `stale_handle` for another connection.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 274 | 1.16 | net | `raw_packets` | `raw_packets` | protocol-pinned |
+
+```c
+int32_t calcite_v1_connection_resend(uint64_t ctx, uint64_t connection);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | The current connection, claimed by this plugin. |
 
 Returns 0 on success.

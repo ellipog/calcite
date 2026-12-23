@@ -41,7 +41,7 @@ pub fn textures(ctx: RegionCtx, src: Source) -> Text ! Text {
 
 将资源包放在 `plugins/lobby/files/textures/` 中，`pack.mcmeta` 直接位于该目录下。此示例需要 `commands` 和 `events` 能力。发布本身不需要任何能力。
 
-[Pack links 示例](../../plugins/samples/README.md#pack-links)会发布多个资源包，并将每个显示为玩家可点击的链接。
+[Pack links 示例](../../../../../plugins/samples/packlink/packlink.calx)会发布多个资源包，并将每个显示为玩家可点击的链接。
 
 ## 发布 {#publishing}
 
@@ -77,8 +77,14 @@ Calcite 提供的是自己的副本，因此插件之后可以修改或删除自
 | `not_found` | 插件没有该名称的资源包，或尚未发布完成 |
 | `denied` | 无法得知地址，因为服务端位于 Velocity 转发之后，或客户端发送的主机既不是普通名称也不是 IP 地址。服主需要设置 `plugin-resource-pack-url` |
 
-地址包含资源包的 SHA-1，因此修改后的资源包会得到新地址，客户端绝不会把旧副本当作新的。地址并非秘密。任何拥有地址的人都能下载资源包，因此不要放入玩家不应看到的内容。
+地址包含资源包的 SHA-1，因此修改后的资源包会得到新地址，客户端绝不会把旧副本当作新的。带有 HTTP `Range` 标头的请求会得到资源包的相应部分。地址并非秘密。任何拥有地址的人都能下载资源包，因此不要放入玩家不应看到的内容。
 
-Calcite 不会主动向任何人提供已发布的资源包。由插件决定谁能得到地址以及以何种方式得到。由插件的 `assets/` 目录生成的资源包是另一回事：请参阅[插件资源包](../guide/configuration.md#plugin-resource-packs)，其中也说明了服主可以设置的内容。
+Calcite 不会主动向任何人提供已发布的资源包。由插件决定谁能得到地址以及以何种方式得到。
+
+## 面向所有玩家的资源包 {#a-pack-for-every-player}
+
+如果所有玩家都应得到该资源包，插件无需编写任何代码。把文件放进插件的 `assets/` 目录，并像普通资源包一样放在各自命名空间的文件夹中，例如 `assets/lobby/textures/item/wand.png`。不需要 `pack.mcmeta`。Calcite 会将所有插件的 `assets/` 合并为一个资源包，提供给每位加入的玩家，玩家可以拒绝。直接放在 `assets/` 下的文件，以及 `description_file` 和 `translations_file` 为[插件目录](packaging.md)指定的文件，不会包含在内。
+
+服主可以关闭这个资源包，或从其他地址提供资源包：请参阅[插件资源包](../guide/configuration.md#plugin-resource-packs)。
 
 参考文档：[资源包](api/resource_pack.md)。

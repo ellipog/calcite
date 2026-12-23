@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { LOCALES } from './i18n/config';
-import { docs, phases, samples } from './repo';
+import { decisionFile, decisionRows, decisions, docs, phases, samples } from './repo';
 
 const PLAN = `| Phase | Builds | Gate |
 | --- | --- | --- |
@@ -46,6 +46,19 @@ test('docs/PLAN.md has the ten phases', () => {
 	const { passed, phases: list } = phases();
 	assert.deepEqual(list.map((p) => p.n), [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]);
 	assert.ok(passed >= 6, 'phases 0 to 6 have passed their gates');
+});
+
+test('a decision is found as a row and as a file of its own', () => {
+	const row = (choice: string) => decisionRows(`| D7 | 2026-10-26 | Platforms | ${choice} | Phase 3 |\n`);
+	assert.deepEqual(row('Windows and Linux'), [['D7', { said: 'Platforms: Windows and Linux', path: 'docs/decisions.md' }]]);
+	assert.equal(row('Windows '.repeat(50))[0][1].said, 'Platforms');
+	const text = '# D7: Windows and Linux\n\n- **Date:** 2026-10-26\n';
+	assert.deepEqual(decisionFile(text, 'docs/decisions/D7.md'), [['D7', { said: 'Windows and Linux', path: 'docs/decisions/D7.md' }]]);
+	assert.deepEqual(decisionFile(`# Decisions\n\n${text}`, 'docs/decisions/D7.md'), [], 'only the first heading names it');
+	const all = decisions();
+	assert.ok(all.get('D16')?.said.startsWith('Plugin instances: '));
+	assert.equal(all.get('D2306')?.path, 'docs/decisions.md');
+	assert.deepEqual(all.get('D2560'), { said: 'A new decision is a file of its own', path: 'docs/decisions/D2560.md' });
 });
 
 test('plugin guide pages use the Plugins sidebar heading in every locale', () => {

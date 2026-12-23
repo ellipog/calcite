@@ -53,7 +53,7 @@ import world.loot.{Loot}
 import world.mob.{Occasion}
 import world.pos.{ChunkPos}
 import world.states.{StateCodec}
-import world.structure_mobs.{LiveMobs, Seeding, WorldgenMobs, with_structure_tags}
+import world.structure_mobs.{LiveMobs, SEEDED_UUID, Seeding, WorldgenMobs, with_structure_tags}
 import world.variants.{MobFacts}
 import worldgen.beardifier.{Beardifier, beard_kernel}
 import worldgen.biome_manager.{CachedChunkBiomes, ChunkBiomes, SourceBiomes, Zoom, share_chunks, upscale_single_chunk}
@@ -68,21 +68,21 @@ import plugin.abi_v1.{WORLDGEN_STAGE_FEATURES, WORLDGEN_STAGE_INITIAL_MOBS, WORL
 import worldgen.provider_starts.{decode_starts, encode_starts}
 import worldgen.features.{Catalog, Decoration, Gen, place_feature, place_placed}
 import worldgen.interval.{Thrown}
-import worldgen.jigsaw.{Alias, JigsawConfig, Pools, box_of, box_thrown, element_of_tag, jigsaw_from, read_saved_element}
+import worldgen.jigsaw.{Alias, JigsawConfig, Pools, jigsaw_from, read_saved_element, saved_jigsaw_box, saved_template_box}
 import worldgen.locate.{Nearest, Reach, SavedLook, Wanted, nearest_biome, nearest_map_structure, nearest_structure, wanted_structures}
 import worldgen.material.{CarvingData, Materials, Rules, build_surface_fused_program, collect_material_roots, materials, precompile_materials, precompile_rules, read_rules}
-import worldgen.pieces.{JigsawPiece, Piece, PieceData, PieceLoads, Start, TemplatePiece, make_box, random_horizontal, reloaded_start, start_of_tag, template_id}
+import worldgen.pieces.{JigsawPiece, Piece, PieceData, PieceLoads, Start, TemplatePiece, make_box, reloaded_structures, start_of_tag, template_id}
 import worldgen.providers.{Anchor, GenContext, HeightProvider}
 import worldgen.placing.{Placer, decorate_structured, place_in_area}
 import worldgen.pool_pieces.{ElementCache, jigsaw_chunks, place_jigsaw}
 import worldgen.predicates.{Readers}
 import worldgen.references.{Refs, StartMap, chunk_key, registry_order}
-import worldgen.region.{Placing, PoiChange, Region, RegionChunk, RegionScratch, packed_heights}
+import worldgen.region.{Placing, PoiChange, Region, RegionChunk, RegionScratch, SavedLight, packed_heights}
 import worldgen.sampler.{Context, CornerFaces, SharedCornerFaces, SharedQuart2D, sample}
 import worldgen.secret.{Keyed}
 import worldgen.structure_world.{DEBUG_GEN_DEPTH, DEBUG_GEN_MIN_Y, DEBUG_GEN_SEA_LEVEL, FLAT_GEN_DEPTH, FLAT_GEN_MIN_Y, FLAT_GEN_SEA_LEVEL, StructureWorld}
 import worldgen.debug_gen.{place_debug}
-import worldgen.structures.{BlockSpreadCache, Config as StructureConfig, RingSearch, Rings, StructureState, Structures, create_structures, create_structures_in_block, generate, prepare_block_spread, ring_search, start_tag_at}
+import worldgen.structures.{BlockSpreadCache, Config as StructureConfig, RingSearch, Rings, StructureState, Structures, create_structures, create_structures_in_block, generate, monument_again, prepare_block_spread, ring_search, start_tag_at}
 import worldgen.survive.{Env}
 import worldgen.template.{Bounds, Processor, Settings, Template, TemplateAsk, TemplateService, Templates, place_in_world}
 import worldgen.terrain.{Filled, Shape, SharedSurfaceLevels, SurfaceLevels, air_filled, clamped, fill_noise_with_program, padded, precompile_shape, read_shape, replacement_aquifer_program, reprime_wg_heightmaps}
@@ -2679,24 +2679,9 @@ impl Worker {
         }
     }
 
-    // `OceanMonumentStructure.regeneratePiecesAfterLoad` of a monument's start (CAL-1198): its
-    // pieces put back to one building, at its first piece's west and north, 39 up, 58 by 23 by
-    // 58, facing its first piece's way, or, where that's none, the way a random from the world's
-    // seed and the start's chunk draws, `setLargeFeatureSeed`, or with `seed-protection` the
-    // start's keyed seed (D2491); any pieces after the first gone.
-    // A start the generator made comes out the same, as `generatePieces` made it so.
+    // `monument_again` with this worker's structures and its world's seed.
     fn monument_again(self, start: mut Start) {
-        if start.pieces.is_empty() {
-            return
-        }
-        let st = self.placer.structures.value.structure_ids.get(start.id) else return
-        let StructureConfig.Monument { .. } = self.placer.structures.value.structures[st].config else return
-        let first = start.pieces[0].copy()
-        var random = WorldgenRandom.new(LegacyRandom.new(0))
-        self.w.seed_start(mut random, start.chunk_x, start.chunk_z, 0)
-        let drawn = random_horizontal(mut random)
-        let d = if first.orientation == -1 { drawn } else { first.orientation }
-        start.pieces = [Piece { kind: String("minecraft:omb"), bb: make_box(first.bb.min_x, 39, first.bb.min_z, d, 58, 23, 58), orientation: d, gen_depth: 0, data: PieceData.Plain }]
+        monument_again(self.placer.structures.value, self.w.seed, self.w.keyed, mut start)
     }
 
     /// The starts `lists` read from saves with their jigsaw and template pieces' boxes the ones
@@ -2728,28 +2713,13 @@ impl Worker {
         return out
     }
 
-    /// A chunk's `structures` with each start in it as vanilla's loaders read it and `createTag`
-    /// saves it in the chunk at `pos`, `reloaded_start` with this worker's pools and templates
-    /// (CAL-1213), each by the structure its key names (CAL-2584), as the server's chunk worker
-    /// read it with `ElementChecks` first, which left out and logged what's to be left out, so one
-    /// that doesn't load again is left out unlogged; what loading the templates logged in
-    /// `logged`.
+    /// A chunk's `structures` with each start in it as `reloaded_structures` reads it again with
+    /// this worker's templates (CAL-1213); what loading the templates logged in `logged`.
     pub fn reloaded_structures(mut self, structures: Tag, pos: ChunkPos, logged: mut List<Entry>) -> Tag {
-        let Tag.Compound(m) = structures else return structures.copy()
-        let starts_tag = m.find("starts") else return structures.copy()
-        let Tag.Compound(starts) = starts_tag else return structures.copy()
-        var rebuilt = JavaHashMap<String, Tag>()
-        for (key, start) in starts {
-            var quiet = List<Entry>()
-            if let again = reloaded_start(key.copy(), start.copy(), pos, mut self, mut quiet) {
-                rebuilt.insert(key.copy(), again)
-            }
-        }
-        var out = m.copy()
-        out.insert(String("starts"), Tag.Compound(rebuilt))
+        let out = reloaded_structures(structures, pos, mut self)
         logged.extend(self.w.logged.copy())
         self.w.logged.clear()
-        return Tag.Compound(out)
+        return out
     }
 
     // Points the starts' pieces at this worker's pools and templates, which a start made on
@@ -2881,30 +2851,15 @@ impl PieceLoads for Worker {
     }
 
     fn jigsaw_box(mut self, j: JigsawPiece) -> Bounds? ! String {
-        let e = try element_of_tag(j.element.copy())
-        if let t = box_thrown(e) {
-            fail t
-        }
-        return match box_of(mut self.w, self.zip.value, e, j.x, j.y, j.z, j.rotation) {
-            ok(b) => some(b),
-            err(_) => none,
-        }
+        let box = try saved_jigsaw_box(mut self.w.templates, self.w.facts, self.zip.value, j)
+        self.w.take_template_lines()
+        return box
     }
 
     fn template_box(mut self, t: TemplatePiece) -> Bounds? {
-        let index = match self.w.template(self.zip.value, template_id(t)) {
-            ok(i) => i,
-            err(_) => return none,
-        }
-        let shared = self.w.templates.list[index].copy()
-        var px = t.pivot_x
-        var pz = t.pivot_z
-        // A ruined portal turns about its template's middle, `makeSettings`.
-        if px < 0 {
-            px = shared.value.size_x / 2
-            pz = shared.value.size_z / 2
-        }
-        return some(shared.value.bounding_box(Settings { rotation: t.rotation, mirror: t.mirror, pivot_x: px, pivot_z: pz }, t.x, t.y, t.z))
+        let box = saved_template_box(mut self.w.templates, self.w.facts, self.zip.value, t)
+        self.w.take_template_lines()
+        return box
     }
 
     fn loaded(mut self, start: mut Start) {
@@ -3029,6 +2984,11 @@ pub struct Parked {
 /// `part_way_block_entities` gives them, its ticks, its blocks to update, its structures and its
 /// entities.
 pub fn parked_data(format: ChunkFormat, table: BlockStates, p: Parked) -> ChunkData {
+    return parked_with(format, table, p, p.made.saved_status, p.made.saved_light)
+}
+
+// `parked_data` of `p`, at `status` where that's past the one it's parked at, with `light`.
+fn parked_with(format: ChunkFormat, table: BlockStates, p: Parked, status: u32, given: Shared<SavedLight>?) -> ChunkData {
     let min_y = p.made.filled.min_y
     let height = p.made.filled.height
     let surface = packed_heights(p.made.filled.world_surface, min_y, height)
@@ -3036,14 +2996,41 @@ pub fn parked_data(format: ChunkFormat, table: BlockStates, p: Parked) -> ChunkD
     var rest = rest_with(p.made, p.made.part_way_block_entities(), p.structures.copy())
     rest.blending = p.blending.copy()
     var data = ChunkData.generated(format, ChunkPos { x: p.x, z: p.z }, to_chunk(table, p.made, p.biomes, false), rest)
-    data.status = format.part_way_status(p.decorated).max(p.made.saved_status)
-    if let light = p.made.saved_light {
+    data.status = format.part_way_status(p.decorated).max(status)
+    if let light = given {
         light.value.add_to(mut data)
     }
     data.preserve_biome_palette = true
     data.heightmaps[usize.wrap(WORLD_SURFACE_WG)] = some(surface)
     data.heightmaps[usize.wrap(OCEAN_FLOOR_WG)] = some(floor)
-    data.entities = with_own_uuids(data.entities, p.x, p.z)
+    data.entities = with_own_uuids(data.entities, p.made.saved_entities, p.x, p.z)
+    return data
+}
+
+/// The chunk `p` as the generator keeps it, decorated, over `saved`, what's saved of it since the
+/// server held it so and let it go (CAL-2884). What the decorations beside it put in it later is in
+/// `p` alone: its blocks, its block entities, its ticks, its heightmaps and its entities, which are
+/// `p`'s. The rest is the save's, as the generator doesn't have it: its status, the light of its
+/// lit neighbors, its times, the order of its references, and the UUIDs the server gave its
+/// entities.
+pub fn late_data(format: ChunkFormat, table: BlockStates, p: Parked, saved: own ChunkData) -> ChunkData {
+    var before = saved
+    let light = SavedLight.taken_from(mut before.sections, p.made.filled.min_y >> 4, usize.wrap(p.made.filled.height) / 16)
+    let kept: Shared<SavedLight>? = if let l = light { some(Shared(l)) } else { p.made.saved_light.copy() }
+    var data = parked_with(format, table, p, p.made.saved_status.max(before.status), kept)
+    data.last_update = before.last_update
+    data.inhabited_time = before.inhabited_time
+    for (i, named) in named_entities(before).enumerate() {
+        if i >= data.entities.len() { break }
+        if let entity = named {
+            if same_but_uuid(entity, data.entities[i]) { data.entities[i] = entity.copy() }
+        }
+    }
+    if let Tag.Compound(old) = before.structures {
+        if let refs = old.find("References") {
+            if let Tag.Compound(new) = mut data.structures { new.insert(String("References"), refs.copy()) }
+        }
+    }
     return data
 }
 
@@ -3063,7 +3050,7 @@ pub fn decorated_chunk_with_lut(table: BlockStates, p: own Parked, lut: mut List
     let of = made.filled.ocean_floor.copy()
     var rest = rest_with(made, made.part_way_block_entities(), structures)
     rest.blending = blending
-    rest.entities = with_own_uuids(rest.entities, x, z)
+    rest.entities = with_own_uuids(rest.entities, made.saved_entities, x, z)
     var chunk = to_chunk_with_lut(table, made, biomes, false, mut lut)
     chunk.hold_heights(WORLD_SURFACE_WG, ws)
     chunk.hold_heights(OCEAN_FLOOR_WG, of)
@@ -3187,26 +3174,75 @@ pub fn started_data(format: ChunkFormat, table: BlockStates, x: i32, z: i32, min
     return data
 }
 
-// The entities of the parked chunk at `x`, `z`, each with a UUID of its own, made as
-// `Mth.createInsecureUUID` makes one, from a random seeded by where the chunk is and the entity's
-// place in it. The mobs a structure made were made alike, so they'd have shared one, and vanilla
-// adds only the first of those that do; Calcite draws each its own as it takes in the chunk
-// once it's full (D588).
-fn with_own_uuids(entities: List<Tag>, x: i32, z: i32) -> List<Tag> {
+// The entities of the parked chunk at `x`, `z`, each with a UUID of its own. The first `saved` of
+// them keep the ones they were saved with, and a mob its decoration seeded by where it placed it
+// the one it drew, `SEEDED_UUID` (CAL-2837). The others are given `place_uuid`'s: the mobs a
+// structure made were made alike, so they'd have shared one, and vanilla adds only the first of
+// those that do; Calcite draws each its own as it takes in the chunk (D588).
+fn with_own_uuids(entities: List<Tag>, saved: usize, x: i32, z: i32) -> List<Tag> {
     var out = List<Tag>()
     for i in 0..entities.len() {
         let Tag.Compound(fields) = entities[i] else {
             out.push(entities[i].copy())
             continue
         }
+        if fields.contains("UUID") and (i < saved or fields.contains(SEEDED_UUID)) {
+            out.push(entities[i].copy())
+            continue
+        }
         var tag = fields.copy()
-        var random = AnyRandom.of(false, chunk_key(x, z) ^ (i64.wrap(i) * i64.wrap(0x9E3779B97F4A7C15u64)))
-        let most = (random.next_long() & ~0xF000i64) | 0x4000i64
-        let least = (random.next_long() & 0x3FFFFFFFFFFFFFFFi64) | i64.MIN
-        tag.insert("UUID", Tag.IntArray([i32.wrap(most >> 32), i32.wrap(most), i32.wrap(least >> 32), i32.wrap(least)]))
+        tag.insert("UUID", place_uuid(x, z, i))
         out.push(Tag.Compound(tag))
     }
     return out
+}
+
+/// The UUID the generator gives the entity at place `i` of the chunk at `x`, `z` as it parks the
+/// chunk, till the server draws it one: made as `Mth.createInsecureUUID` makes one, from a random
+/// seeded by the two places.
+pub fn place_uuid(x: i32, z: i32, i: usize) -> Tag {
+    var random = AnyRandom.of(false, chunk_key(x, z) ^ (i64.wrap(i) * i64.wrap(0x9E3779B97F4A7C15u64)))
+    let most = (random.next_long() & ~0xF000i64) | 0x4000i64
+    let least = (random.next_long() & 0x3FFFFFFFFFFFFFFFi64) | i64.MIN
+    return Tag.IntArray([i32.wrap(most >> 32), i32.wrap(most), i32.wrap(least >> 32), i32.wrap(least)])
+}
+
+/// The entities of `data`, a chunk's save, that were given their UUIDs, each at its place: by
+/// vanilla, or by Calcite's server as it took in the chunk. None at the place of one the server
+/// never took in, which has `place_uuid`'s, or is still marked as seeded, `SEEDED_UUID`; and an
+/// empty list where the server or vanilla gave none (CAL-2837).
+pub fn named_entities(data: ChunkData) -> List<Tag?> {
+    var out = List<Tag?>()
+    var any = false
+    for (i, tag) in data.entities.enumerate() {
+        var named = false
+        if let Tag.Compound(m) = tag {
+            if let uuid = m.find("UUID") {
+                named = not m.contains(SEEDED_UUID) and uuid != place_uuid(data.pos.x, data.pos.z, i)
+            }
+        }
+        any = any or named
+        out.push(if named { some(tag.copy()) } else { none })
+    }
+    return if any { out } else { List<Tag?>() }
+}
+
+/// Whether `held`, an entity of a chunk held or saved decorated, and `made`, one of the same chunk
+/// as the generator gives it again, have the same data, all but the UUID `held` was given and the
+/// mark of one `made` drew itself, `SEEDED_UUID` (CAL-2791).
+pub fn same_but_uuid(held: Tag, made: Tag) -> bool {
+    let Tag.Compound(a) = held else return false
+    let Tag.Compound(b) = made else return false
+    var same = 0usize
+    for (key, value) in a {
+        if key == "UUID" { continue }
+        let other = b.find(key) else return false
+        if not value.java_equals(other) { return false }
+        same += 1
+    }
+    let own_uuid = if b.contains("UUID") { 1usize } else { 0usize }
+    let mark = if b.contains(SEEDED_UUID) { 1usize } else { 0usize }
+    return b.len() == same + own_uuid + mark
 }
 
 // `BlendingData.SURFACE_BLOCKS`.

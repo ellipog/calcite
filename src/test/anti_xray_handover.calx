@@ -4,6 +4,11 @@
 ///
 /// - `shaft`: the player climbs the shaft a section up, the diamonds' section leaving their cube:
 ///   the reach, walked from there, still has it, and it's shown.
+/// - `slow_climb`: they climb it as on a ladder, their eyes over the section's edge before their
+///   feet: the reach walks from there while the diamonds' section is still in their cube, and once
+///   their feet cross and it leaves, it's shown by that walk (CAL-2808).
+/// - `slow_climb_cut`: the same, but the shaft is cut in the tick their feet cross, so that walk
+///   no longer holds: the diamonds' section is out of sight and isn't shown.
 /// - `uncover_far`: a block covering a diamond is taken away in the dark, far from the player and
 ///   out of their sight, as a plank that burns: the diamond isn't sent as it is.
 /// - `uncover_near`: one beside the player at the shaft's foot is taken away, as they'd break it:
@@ -25,17 +30,52 @@
 ///   diamonds out of their sight, goes on top, so it leaves the cube while the reach still has it,
 ///   and within its grace into the passage beside them, where a line reaches one: it's sent as it
 ///   is, not taken as shown already.
+/// - `dig_hidden_again`: the player sees a diamond from the passage, the far tier shows it from up
+///   the shaft, and it's hidden again once they're on top. Back in the shaft, a corner between them
+///   and it, a dig at it does nothing, as at any hidden block (CAL-2813).
+/// - `dig_seen_far`: the far tier shows the diamonds from up the shaft. Down the shaft, a corner
+///   between, the watch hides them, and a dig at one does nothing. Shown from up the shaft again,
+///   and the player then in the passage with one in sight, a dig breaks it (CAL-2813).
+/// - `dig_beside`: a diamond at the top of the diamonds' section, uncovered beside the player as the
+///   block over it, in the next section, is taken away. Once the far tier has shown the section and
+///   they're back, they still have the diamond, as the watch hides nothing this close to their eyes,
+///   and a dig breaks it. Where the far tier has hidden the section again first, the diamond's hidden
+///   as the others are, a block between them and it, and a dig at it does nothing. With that block
+///   gone too they have it, and a dig breaks it (CAL-2813, CAL-2830).
+/// - `covered_far`: with fake ores too, a block is dug among diamonds walled in on every side, in a
+///   section the far tier shows the player: the fakes they were sent as end, and they're sent as
+///   stone, none as it is (CAL-2831).
+/// - `uncover_next`: a block in the next section up is taken away over a diamond, far from the
+///   player. Once they're where they see it, it's sent as it is (CAL-2830).
+/// - `cover_next`: a diamond open to the next section up is covered from there. The far tier then
+///   shows its section, but not the diamond (CAL-2830).
+/// - `sealed_dark`: the player beside a diamond in daylight, which they have as it is, and the
+///   shaft that lights it is closed far above: a dig at the diamond still breaks it (CAL-2830).
+/// - `opened_light`: a diamond in a dark shaft, hidden from the player, and the shaft is opened to
+///   the sky far above: once they're where they see it, it's sent as it is (CAL-2830).
+/// - `side_lit`: a diamond on its chunk's side, with daylight beside it only in the next chunk: the
+///   player has it as it is, and a dig breaks it (CAL-2830).
+/// - `side_opened`: a diamond on its chunk's side at the foot of a dark shaft in the next chunk, and
+///   the shaft is opened to the sky: the diamond's sent as it is, as a packet would send it now
+///   (CAL-2830).
+/// - `far_emptied`: the diamonds in a section the far tier shows the player are taken away, and the
+///   section goes out of their sight, or with `near` into their cube. Another diamond uncovered
+///   there out of their sight isn't sent (CAL-2832).
+/// - `far_none`: the same section without a diamond a packet would hide, when the far tier first
+///   shows it. One uncovered there is sent as it is, or, where the section has gone out of their
+///   sight, not (CAL-3065).
 module test.anti_xray_handover
 
 import protocol.ids.{packet_names}
-import protocol.play.{ClientboundBlockUpdate, ClientboundSectionBlocksUpdate}
+import protocol.play.{ClientboundBlockUpdate, ClientboundSectionBlocksUpdate, ServerboundPlayerAction}
 import protocol.state.{Bound, State}
 import protocol.wire.{Reader}
 import registry.builtin.{builtin_entries}
 import std.crypto.{RsaKey}
-import test.support.hostile.{Rig, chunks_received, load_vanilla_data, one_player, stopped}
+import test.support.hostile.{Rig, chunks_received, load_vanilla_data, one_player, packet, stopped}
 import world.anti_xray.{Settings}
 import world.blocks.{default_offsets, first_states}
+import world.pos.{BlockPos}
 
 // The diamonds, round a corner off the shaft at y 24.
 const ORES: [(i32, i32, i32); 2] = [(11, 24, 12), (12, 24, 11)]
@@ -135,10 +175,22 @@ fn built(name: str) -> (Rig, usize, i32) {
     return built_with(name, true)
 }
 
-// As `built`, with ray tracing on where `ray`, else anti-xray as it is without it.
-fn built_with(name: str, ray: bool) -> (Rig, usize, i32) {
+// The player sent away, so the chunk's forgotten, and into the shaft, so it's sent again as a
+// packet hides it.
+fn sent_again(rig: mut Rig, at: usize) {
+    go(mut rig, at, 400.5, 80.0, 400.5)
+    ticks(mut rig, at, 10)
+    go(mut rig, at, 8.5, 72.0, 8.5)
+    ticks(mut rig, at, 60)
+}
+
+// As `built`, with ray tracing on where `ray`, else anti-xray as it is without it, and fake ores
+// where `fakes`, with stone 16 blocks out around the block too, so there's room for them in it.
+fn built_with(name: str, ray: bool, fakes: bool = false) -> (Rig, usize, i32) {
     var v = load_vanilla_data()
-    v.world.settings.anti_xray = Settings.parse_rays(true, String(""), ray)
+    var settings = Settings.parse_rays(true, String(""), ray)
+    _ = settings.fake_ores(String(if fakes { "full" } else { "false" }))
+    v.world.settings.anti_xray = settings
     let rsa = RsaKey.generate(1024)
     let (made, a) = one_player(v, rsa, String(name), String("Bot"), true)
     var rig = made
@@ -148,6 +200,9 @@ fn built_with(name: str, ray: bool) -> (Rig, usize, i32) {
     // The block: stone from y 10 to 100 over the chunk, a shaft up x 8, z 8 from y 20 to 92, a
     // passage off it at y 24 east then north round a corner to the diamonds, and a sealed pocket
     // at 3, 88, 3.
+    if fakes {
+        for y in 1..11 { rig.console("fill -16 {y * 10} -16 31 {y * 10 + 9} 31 minecraft:stone") }
+    }
     rig.console(String("fill 0 10 0 15 100 15 minecraft:stone"))
     rig.console(String("fill 8 20 8 8 92 8 minecraft:air"))
     rig.console(String("fill 9 24 8 11 24 8 minecraft:air"))
@@ -171,11 +226,7 @@ fn built_with(name: str, ray: bool) -> (Rig, usize, i32) {
     rig.console(String("setblock 12 50 4 minecraft:oak_planks"))
     rig.console(String("fill 12 51 4 12 100 4 minecraft:air"))
     ticks(mut rig, a, 5)
-    // Away, so the chunk's forgotten, and into the shaft, so it's sent again as a packet hides it.
-    go(mut rig, a, 400.5, 80.0, 400.5)
-    ticks(mut rig, a, 10)
-    go(mut rig, a, 8.5, 72.0, 8.5)
-    ticks(mut rig, a, 60)
+    sent_again(mut rig, a)
     return (rig, a, ore)
 }
 
@@ -189,6 +240,42 @@ fn shaft() {
     check(shown(rig, a, from, ore), String("the diamonds' section the reach has from up the shaft wasn't shown"))
     stopped(mut rig)
     println("ok shaft")
+}
+
+// The player in the shaft with their eyes over y 80, the next section's edge, and their feet under
+// it, so the reach has walked from there and the diamonds' section is still in their cube.
+fn eyes_over(name: str) -> (Rig, usize, i32) {
+    let (made, a, ore) = built(name)
+    var rig = made
+    let from = seen(rig, a)
+    go(mut rig, a, 8.5, 79.0, 8.5)
+    ticks(mut rig, a, 40)
+    check(not shown(rig, a, from, ore), String("the diamonds round the corner were shown while their section was in the player's cube"))
+    return (rig, a, ore)
+}
+
+fn slow_climb() {
+    let (made, a, ore) = eyes_over("anti_xray_handover_slow_climb")
+    var rig = made
+    let from = seen(rig, a)
+    go(mut rig, a, 8.5, 80.0, 8.5)
+    ticks(mut rig, a, 5)
+    check(shown(rig, a, from, ore), String("the diamonds' section wasn't shown once the player's feet followed their eyes up"))
+    stopped(mut rig)
+    println("ok slow_climb")
+}
+
+fn slow_climb_cut() {
+    let (made, a, ore) = eyes_over("anti_xray_handover_slow_climb_cut")
+    var rig = made
+    let from = seen(rig, a)
+    rig.console(String("setblock 8 40 8 minecraft:stone"))
+    go(mut rig, a, 8.5, 80.0, 8.5)
+    // Past the section's grace, till when the reach still has it.
+    ticks(mut rig, a, 80)
+    check(not shown(rig, a, from, ore), String("the diamonds' section was shown though the shaft to it was cut as the player's feet crossed"))
+    stopped(mut rig)
+    println("ok slow_climb_cut")
 }
 
 fn uncover_far() {
@@ -342,15 +429,308 @@ fn back_in_grace() {
     println("ok back_in_grace")
 }
 
+// The diamond at 11, 24, 12 dug at: whether it's gone.
+fn dug(rig: mut Rig, at: usize, ore: i32) -> bool {
+    return dug_at(mut rig, at, ore, 11, 24, 12)
+}
+
+// The diamond at x, y, z dug at, as a player in creative breaks a block at once: whether it's gone.
+fn dug_at(rig: mut Rig, at: usize, ore: i32, x: i32, y: i32, z: i32) -> bool {
+    check(i32.wrap(rig.server.block_state_for_test(0, x, y, z)) == ore, String("the diamond to dig at wasn't there"))
+    rig.send(at, packet(ServerboundPlayerAction { action: 0, pos: BlockPos { x: x, y: y, z: z }, direction: 2u8, sequence: 1 }, State.Play))
+    ticks(mut rig, at, 3)
+    return i32.wrap(rig.server.block_state_for_test(0, x, y, z)) != ore
+}
+
+// As `built`, with the sky shaft capped and the passage's north leg two high, as in
+// `back_in_grace`.
+fn built_passage(name: str) -> (Rig, usize, i32) {
+    let (made, a, ore) = built(name)
+    var rig = made
+    rig.console(String("fill 12 96 4 12 100 4 minecraft:stone"))
+    rig.console(String("fill 11 25 9 11 25 11 minecraft:air"))
+    ticks(mut rig, a, 40)
+    return (rig, a, ore)
+}
+
+fn dig_hidden_again() {
+    let (made, a, ore) = built_passage("anti_xray_handover_dig_hidden_again")
+    var rig = made
+    let from = seen(rig, a)
+    go(mut rig, a, 11.5, 24.0, 9.5)
+    ticks(mut rig, a, 40)
+    check(last_at(rig, a, from, 11, 24, 12) == ore, String("the diamond in sight from the passage wasn't shown"))
+    let up = seen(rig, a)
+    go(mut rig, a, 8.5, 88.0, 8.5)
+    ticks(mut rig, a, 40)
+    check(last_at(rig, a, up, 11, 24, 12) == ore, String("the far tier didn't show the diamond from up the shaft"))
+    // On top, past the grace, which a section up starts only 40 ticks after they cross into it.
+    go(mut rig, a, 8.5, 101.0, 8.5)
+    ticks(mut rig, a, 120)
+    go(mut rig, a, 8.5, 23.0, 8.5)
+    ticks(mut rig, a, 40)
+    check(last_at(rig, a, up, 11, 24, 12) != ore, String("the diamond out of sight wasn't hidden again"))
+    check(not dug(mut rig, a, ore), String("a dig broke a diamond that was hidden from the player again"))
+    stopped(mut rig)
+    println("ok dig_hidden_again")
+}
+
+fn dig_seen_far() {
+    let (made, a, ore) = built_passage("anti_xray_handover_dig_seen_far")
+    var rig = made
+    var from = seen(rig, a)
+    go(mut rig, a, 8.5, 88.0, 8.5)
+    ticks(mut rig, a, 40)
+    check(last_at(rig, a, from, 11, 24, 12) == ore, String("the far tier didn't show the diamond from up the shaft"))
+    // Hidden from further up, as the watch hides nothing this close to their eyes.
+    go(mut rig, a, 8.5, 40.0, 8.5)
+    ticks(mut rig, a, 40)
+    go(mut rig, a, 8.5, 23.0, 8.5)
+    ticks(mut rig, a, 40)
+    check(last_at(rig, a, from, 11, 24, 12) != ore, String("the watch didn't hide the diamond round the corner"))
+    check(not dug(mut rig, a, ore), String("a dig broke a diamond the watch had hidden"))
+    from = seen(rig, a)
+    go(mut rig, a, 8.5, 88.0, 8.5)
+    ticks(mut rig, a, 40)
+    go(mut rig, a, 11.5, 24.0, 9.5)
+    ticks(mut rig, a, 40)
+    check(last_at(rig, a, from, 11, 24, 12) == ore, String("the diamond seen from far and then near wasn't shown"))
+    check(dug(mut rig, a, ore), String("a dig at a diamond in sight, first seen from far, did nothing"))
+    stopped(mut rig)
+    println("ok dig_seen_far")
+}
+
+// With `hide`, the far tier hides the section again before the dig.
+fn dig_beside(hide: bool) {
+    let (made, a, ore) = built_passage(if hide { "anti_xray_handover_dig_beside_hidden" } else { "anti_xray_handover_dig_beside" })
+    var rig = made
+    go(mut rig, a, 8.5, 30.0, 8.5)
+    rig.console(String("setblock 6 31 8 minecraft:diamond_ore"))
+    ticks(mut rig, a, 40)
+    let from = seen(rig, a)
+    rig.console(String("setblock 6 32 8 minecraft:air"))
+    ticks(mut rig, a, 5)
+    check(last_at(rig, a, from, 6, 31, 8) == ore, String("the diamond uncovered beside the player wasn't shown"))
+    go(mut rig, a, 8.5, 88.0, 8.5)
+    ticks(mut rig, a, 40)
+    check(last_at(rig, a, from, 11, 24, 12) == ore, String("the far tier didn't show the diamonds' section from up the shaft"))
+    if hide {
+        go(mut rig, a, 8.5, 101.0, 8.5)
+        ticks(mut rig, a, 120)
+        check(last_at(rig, a, from, 11, 24, 12) != ore, String("the diamonds' section, out of sight, wasn't hidden again"))
+    }
+    go(mut rig, a, 8.5, 30.0, 8.5)
+    ticks(mut rig, a, 40)
+    if hide {
+        check(last_at(rig, a, from, 6, 31, 8) != ore, String("the uncovered diamond, out of sight, wasn't hidden again"))
+        check(not dug_at(mut rig, a, ore, 6, 31, 8), String("a dig broke the uncovered diamond, hidden from the player again"))
+        rig.console(String("setblock 7 31 8 minecraft:air"))
+        ticks(mut rig, a, 40)
+    }
+    check(last_at(rig, a, from, 6, 31, 8) == ore, String("the uncovered diamond, close or in sight, wasn't shown"))
+    check(dug_at(mut rig, a, ore, 6, 31, 8), String("a dig at the uncovered diamond the player has did nothing"))
+    stopped(mut rig)
+    println("ok dig_beside {hide}")
+}
+
+// Diamonds around 2, 24, 2, each with stone or another on every side, once that block is dug too.
+const WALLED: [(i32, i32, i32); 8] = [(2, 22, 2), (2, 26, 2), (4, 24, 2), (4, 24, 3), (2, 24, 4), (3, 24, 4), (3, 22, 2), (3, 26, 3)]
+
+fn covered_far() {
+    let (made, a, ore) = built_with("anti_xray_handover_covered_far", true, true)
+    var rig = made
+    for (x, y, z) in WALLED { rig.console("setblock {x} {y} {z} minecraft:diamond_ore") }
+    sent_again(mut rig, a)
+    let up = seen(rig, a)
+    go(mut rig, a, 8.5, 88.0, 8.5)
+    ticks(mut rig, a, 40)
+    check(shown(rig, a, up, ore), String("the far tier didn't show the diamonds' section from up the shaft"))
+    let from = seen(rig, a)
+    rig.console(String("setblock 2 24 2 minecraft:air"))
+    ticks(mut rig, a, 5)
+    var ended = 0
+    for (x, y, z) in WALLED {
+        check(not shown_at(rig, a, from, ore, x, y, z), "the diamond at {x}, {y}, {z}, walled in, was sent as it is to a player far away")
+        if last_at(rig, a, from, x, y, z) != -1 { ended += 1 }
+    }
+    println("covered_far: {ended} of {WALLED.len()} walled in diamonds were sent again")
+    check(ended > 0, String("the dig ended no fake a diamond was sent as"))
+    stopped(mut rig)
+    println("ok covered_far")
+}
+
+fn uncover_next() {
+    let (made, a, ore) = built("anti_xray_handover_uncover_next")
+    var rig = made
+    // At the top of the diamonds' section, under a place off the shaft with one block left in it.
+    rig.console(String("fill 6 33 8 7 33 8 minecraft:air"))
+    rig.console(String("setblock 7 32 8 minecraft:air"))
+    rig.console(String("setblock 6 31 8 minecraft:diamond_ore"))
+    sent_again(mut rig, a)
+    let from = seen(rig, a)
+    rig.console(String("setblock 6 32 8 minecraft:air"))
+    ticks(mut rig, a, 40)
+    check(not shown_at(rig, a, from, ore, 6, 31, 8), String("the diamond uncovered far below the player, out of sight, was sent as it is"))
+    go(mut rig, a, 8.5, 32.0, 8.5)
+    ticks(mut rig, a, 40)
+    check(shown_at(rig, a, from, ore, 6, 31, 8), String("a diamond uncovered from the next section wasn't sent as it is once in sight"))
+    check(dug_at(mut rig, a, ore, 6, 31, 8), String("a dig at a diamond in sight, uncovered from the next section, did nothing"))
+    stopped(mut rig)
+    println("ok uncover_next")
+}
+
+fn cover_next() {
+    let (made, a, ore) = built("anti_xray_handover_cover_next")
+    var rig = made
+    rig.console(String("fill 6 32 8 7 33 8 minecraft:air"))
+    rig.console(String("setblock 6 31 8 minecraft:diamond_ore"))
+    sent_again(mut rig, a)
+    let from = seen(rig, a)
+    rig.console(String("setblock 6 32 8 minecraft:stone"))
+    ticks(mut rig, a, 5)
+    go(mut rig, a, 8.5, 88.0, 8.5)
+    ticks(mut rig, a, 40)
+    check(shown(rig, a, from, ore), String("the far tier didn't show the diamonds' section from up the shaft"))
+    check(not shown_at(rig, a, from, ore, 6, 31, 8), String("a diamond covered from the next section was sent as it is to a player far away"))
+    stopped(mut rig)
+    println("ok cover_next")
+}
+
+fn sealed_dark() {
+    let (made, a, ore) = built("anti_xray_handover_sealed_dark")
+    var rig = made
+    rig.console(String("setblock 12 60 3 minecraft:diamond_ore"))
+    sent_again(mut rig, a)
+    go(mut rig, a, 12.5, 61.0, 4.5)
+    ticks(mut rig, a, 40)
+    let from = seen(rig, a)
+    rig.console(String("setblock 12 100 4 minecraft:stone"))
+    ticks(mut rig, a, 40)
+    let last = last_at(rig, a, from, 12, 60, 3)
+    check(last == -1 or last == ore, String("a diamond in sight was hidden as the daylight went"))
+    check(dug_at(mut rig, a, ore, 12, 60, 3), String("a dig at a diamond in sight did nothing once the daylight was gone"))
+    stopped(mut rig)
+    println("ok sealed_dark")
+}
+
+fn opened_light() {
+    let (made, a, ore) = built("anti_xray_handover_opened_light")
+    var rig = made
+    rig.console(String("setblock 12 100 4 minecraft:stone"))
+    rig.console(String("setblock 12 60 3 minecraft:diamond_ore"))
+    ticks(mut rig, a, 20)
+    sent_again(mut rig, a)
+    let from = seen(rig, a)
+    rig.console(String("setblock 12 100 4 minecraft:air"))
+    ticks(mut rig, a, 40)
+    go(mut rig, a, 12.5, 61.0, 4.5)
+    ticks(mut rig, a, 40)
+    check(shown_at(rig, a, from, ore, 12, 60, 3), String("a diamond the daylight now reaches wasn't sent as it is once in sight"))
+    stopped(mut rig)
+    println("ok opened_light")
+}
+
+fn side_lit() {
+    let (made, a, ore) = built("anti_xray_handover_side_lit")
+    var rig = made
+    rig.console(String("setblock 15 60 8 minecraft:diamond_ore"))
+    sent_again(mut rig, a)
+    go(mut rig, a, 17.5, 60.0, 8.5)
+    ticks(mut rig, a, 40)
+    check(dug_at(mut rig, a, ore, 15, 60, 8), String("a dig at a diamond in daylight on its chunk's side did nothing"))
+    stopped(mut rig)
+    println("ok side_lit")
+}
+
+fn side_opened() {
+    let (made, a, ore) = built("anti_xray_handover_side_opened")
+    var rig = made
+    rig.console(String("fill 16 50 7 17 100 9 minecraft:stone"))
+    rig.console(String("fill 16 60 8 16 99 8 minecraft:air"))
+    rig.console(String("setblock 15 60 8 minecraft:diamond_ore"))
+    ticks(mut rig, a, 20)
+    let packed = seen(rig, a)
+    sent_again(mut rig, a)
+    check(not shown_at(rig, a, packed, ore, 15, 60, 8), String("the diamond in the dark, out of sight, was sent as it is"))
+    let from = seen(rig, a)
+    rig.console(String("setblock 16 100 8 minecraft:air"))
+    ticks(mut rig, a, 40)
+    check(shown_at(rig, a, from, ore, 15, 60, 8), String("a diamond that daylight in the next chunk now reaches wasn't sent as it is"))
+    stopped(mut rig)
+    println("ok side_opened")
+}
+
+// With `near`, the emptied section comes into the player's cube; else it goes out of their sight.
+fn far_emptied(near: bool) {
+    let (made, a, ore) = built_passage(if near { "anti_xray_handover_far_emptied_near" } else { "anti_xray_handover_far_emptied" })
+    var rig = made
+    let up = seen(rig, a)
+    go(mut rig, a, 8.5, 88.0, 8.5)
+    ticks(mut rig, a, 40)
+    check(shown(rig, a, up, ore), String("the far tier didn't show the diamonds' section from up the shaft"))
+    for (x, y, z) in ORES { rig.console("setblock {x} {y} {z} minecraft:stone") }
+    ticks(mut rig, a, 5)
+    if near {
+        go(mut rig, a, 8.5, 72.0, 8.5)
+        ticks(mut rig, a, 40)
+    } else {
+        go(mut rig, a, 8.5, 101.0, 8.5)
+        ticks(mut rig, a, 120)
+    }
+    let from = seen(rig, a)
+    rig.console(String("setblock 3 30 13 minecraft:air"))
+    ticks(mut rig, a, 40)
+    check(not shown_at(rig, a, from, ore, 3, 30, 12), String("a diamond uncovered out of sight was sent as it is, in a section the far tier showed before"))
+    stopped(mut rig)
+    println("ok far_emptied {near}")
+}
+
+// With `gone`, the section goes out of the player's sight before the diamond's uncovered.
+fn far_none(gone: bool) {
+    let (made, a, ore) = built_passage(if gone { "anti_xray_handover_far_none_gone" } else { "anti_xray_handover_far_none" })
+    var rig = made
+    for (x, y, z) in ORES { rig.console("setblock {x} {y} {z} minecraft:stone") }
+    ticks(mut rig, a, 5)
+    go(mut rig, a, 8.5, 88.0, 8.5)
+    ticks(mut rig, a, 40)
+    if gone {
+        go(mut rig, a, 8.5, 101.0, 8.5)
+        ticks(mut rig, a, 120)
+    }
+    let from = seen(rig, a)
+    rig.console(String("setblock 3 30 13 minecraft:air"))
+    ticks(mut rig, a, 40)
+    check(shown_at(rig, a, from, ore, 3, 30, 12) != gone, if gone { String("a diamond uncovered out of sight was sent as it is, in a section the far tier showed with none in it") } else { String("a diamond uncovered in a section the far tier shows wasn't sent as it is, as the section had none before") })
+    stopped(mut rig)
+    println("ok far_none {gone}")
+}
+
 pub fn main() {
+    dig_seen_far()
+    dig_hidden_again()
+    dig_beside(false)
+    dig_beside(true)
     leave_unseen()
     back_in_grace()
     shaft()
+    slow_climb_cut()
+    slow_climb()
     uncover_far()
     uncover_near()
     uncover_normal()
     fire_normal()
     fire_ray()
     water_front()
+    covered_far()
+    uncover_next()
+    cover_next()
+    sealed_dark()
+    opened_light()
+    side_lit()
+    side_opened()
+    far_emptied(false)
+    far_emptied(true)
+    far_none(false)
+    far_none(true)
     println("ok")
 }

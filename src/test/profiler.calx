@@ -4,12 +4,18 @@ module test.profiler
 import chat.language.{Language}
 import java.text.{format_fixed}
 import plugin.stats.{HandlerStat, PluginRow, SLOT_COUNT, SLOT_TASK}
-import server.i18n.{Locale}
-import server.profiler.{CHUNK_SUB_RANDOM, CHUNK_SUB_SPAWNING, DimSnapshot, FLAG_AUTOSAVE, PHASE_BLOCK_ENTITIES, PHASE_CHUNKS, PHASE_ENTITIES, PHASE_FUNCTIONS, PHASE_NETWORK, PHASE_PERSISTENCE, PluginShare, PluginTop, ProfileOptions, Profiler, ServerSnapshot, XrayCounts, XrayMemory, XrayReport, XrayShare, compute_mspt_stats, parse_duration_ns, parse_upload_response, start_upload}
-import server.profiler_ui.{format_health_lines, format_health_plugins_in, format_health_xray_in, format_mspt_xray_in, format_profile_summary_in, format_xray_lines_in, format_monitor_line, format_mspt_lines, format_mspt_plugins_in, format_plugins_lines_in, format_profile_summary, format_spikes_lines, format_tps_lines, format_tps_plugins_in, format_upload_done, parse_start_options, parse_stop_options}
+import server.cpu_probe.{CgroupStat, ThreadSched, ThreadTimes, allowed_in, container_at, limit_in, model_in, sched_in, started_in, stolen_in, threads_in}
+import server.i18n.{Locale, cmd_profile_status_running}
+import server.pool_use.{POOL_COUNT, POOL_GENERATOR_LEAD, POOL_LIGHT, POOL_PACKETS, PoolUse, TickWaits, WAIT_CHUNK, WAIT_LIGHT, pool_id, pool_of, wait_rows}
+import server.profiler.{CHUNK_SUB_RANDOM, CHUNK_SUB_SPAWNING, DimSnapshot, FLAG_AUTOSAVE, MsptStats, PHASE_BETWEEN, PHASE_BLOCK_ENTITIES, PHASE_CHUNKS, PHASE_ENTITIES, PHASE_FUNCTIONS, PHASE_NETWORK, PHASE_PERSISTENCE, PluginShare, PluginTop, ProfileOptions, ProfileResult, Profiler, STEP_LEVEL_EVENTS, STEP_RAIDS, STEP_SEND_CHUNKS, STEP_SERVICES, STEP_SETTLE, ServerSnapshot, SpikeEntry, XrayCounts, XrayMemory, XrayReport, XrayShare, compute_mspt_stats, parse_duration_ns, parse_upload_response, start_upload, stolen_since}
+import server.profiler_ui.{fmt_duration_ms, format_health_lines, format_health_lines_in, format_health_plugins_in, format_health_xray_in, format_monitor_line, format_mspt_lines, format_mspt_lines_in, format_mspt_plugins_in, format_mspt_xray_in, format_plugins_lines_in, format_profile_summary, format_profile_summary_in, format_spikes_lines, format_spikes_lines_in, format_tps_lines, format_tps_lines_in, format_tps_plugins_in, format_upload_done, format_xray_lines_in, parse_start_options, parse_stop_options}
+import std.env.{os}
+import std.fs.{make_dir_all, remove_dir_all, temp_dir, write_text}
 import std.http.server.{Response, Server}
 import std.json.{Json, parse}
 import std.thread
+import std.thread.{Task}
+import std.time.{Timestamp}
 import std.zlib.{Format, decompress}
 import world.entity_classes.{entity_type_index}
 
@@ -19,8 +25,203 @@ fn check(got: String, want: String, label: String) {
     }
 }
 
-fn measurement(loc: Locale, value: str, norwegian: str) -> str {
-    return if loc == Locale.Nb or loc == Locale.Sv { norwegian } else { value }
+// Every node of the tree `node` and what's under it: its children and its own time come to no more
+// than it took, and it to no more than its parent.
+fn fits(node: Json) {
+    var sum = json_at(node, "/self_ns").as_u64()!
+    if let kids = node.get(String("children")) {
+        if let Json.Array(list) = kids {
+            for kid in list {
+                sum += json_at(kid, "/total_ns").as_u64()!
+                fits(kid)
+            }
+        }
+    }
+    check("{sum <= json_at(node, "/total_ns").as_u64()!}", "true", "what's in {json_str(node, "/name")} fits it: {node}")
+}
+
+fn child_of(node: Json, name: str) -> Json {
+    if let Json.Array(list) = json_at(node, "/children") {
+        for kid in list {
+            if json_str(kid, "/name") == name {
+                return kid.copy()
+            }
+        }
+    }
+    panic("no {name} in {node}")
+}
+
+fn node_names(node: Json) -> String {
+    var names = String()
+    if let Json.Array(list) = json_at(node, "/children") {
+        for kid in list {
+            names.push_str("{json_str(kid, "/name")} ")
+        }
+    }
+    return names
+}
+
+// `english`, a number with its unit, as `loc` writes it.
+fn measurement(loc: Locale, english: str) -> String {
+    return match loc {
+        Locale.En | Locale.Zh | Locale.Ja => String(english),
+        Locale.Pt => english.replace(".", ","),
+        Locale.Es | Locale.Nb | Locale.Sv => english.replace(".", ",").replace("%", " %"),
+    }
+}
+
+// The profiler's lines in `loc`, each on a line of its own.
+fn said_in(loc: Locale) -> String {
+    let st = MsptStats { count: 200, mean_ns: 4900000, min_ns: 1000000, p50_ns: 4500000, p95_ns: 12340000, p99_ns: 30000000, max_ns: 1234560000 }
+    let xray = XrayShare { tick_ns: 10000000, ray_ns: 5000000, writer_ns: 4000000, busy_ns: 75000000, ticks: 10 }
+    let share = PluginShare { plugin_ns: 98000000, busy_ns: 270000000, ticks: 20 }
+    let spike = SpikeEntry { tick: 77, at_ms: 1700000000000, total_ns: 1234560000, flags: 0, dominant: String("between"), phases: [3000000] }
+    let res = ProfileResult { json: String(), vanilla_dump: String(), duration_ms: 65432.1, tick_rate: 20.0, tick_count: 1300, kept_ticks: 1300, first_tick: 1, tps_avg: 19.87, mspt_mean: 4.9, mspt_p95: 12.34, mspt_p99: 30.0, mspt_max: 1234.56, spike_count: 1, top_phases: [], top_entities: [(String("minecraft:overworld|minecraft:cow"), 1300000000u64, 10u64)], top_be: [], top_chunks: [], share: false, local_only: true }
+    var lines = format_tps_lines_in(some(20.0), some(19.9), some(14.5), some(18.0), none, 20.0, false, false, st, 12.5, 512 * 1048576, 16384 * 1048576, loc)
+    lines.extend(format_mspt_lines_in(st, st, MsptStats(), [], 20.0, loc))
+    lines.extend(format_mspt_plugins_in(share, share, share, [(String("homes"), 2500000u64)], loc))
+    lines.push(format_mspt_xray_in(xray, xray, xray, loc))
+    lines.extend(format_health_lines_in(some(20.0), some(19.9), some(14.5), none, 20.0, st, 12.5, 8, 512 * 1048576, 0, 2, 20, 183600000, [DimSnapshot { id: String("minecraft:overworld"), loaded_chunks: 100, ticking_chunks: 49, entities: 20, block_entities: 10 }], 0, 0, false, loc))
+    lines.extend(format_spikes_lines_in([spike], 50000000, 1700000061000, loc))
+    lines.extend(format_profile_summary_in(res, none, false, false, String(), loc))
+    var out = String()
+    for l in lines { out.push_str("{l.get_string(Language.empty())}\n") }
+    out.push_str("{fmt_duration_ms(5000, loc)}, {fmt_duration_ms(11100000, loc)}\n")
+    out.push_str("{cmd_profile_status_running(loc, String("12.3"), some(String("30")), 246)}\n")
+    return out
+}
+
+// Each language writes the profiler's lines with its own words, units and decimal mark (CAL-2517).
+fn says_it_in_every_language() {
+    for loc in Locale.all() {
+        let want: List<str> = match loc {
+            Locale.En => [
+                "TPS (5s, 10s, 1m, 5m, 15m): 20.0, 19.9, 14.5, 18.0, --",
+                "MSPT (10s med/p95/max): 4.50 / 12.34 / 1234.56 ms  |  CPU 12.5%  |  RAM 512 MB / 16.00 GB",
+                "  10s avg 4.90  p50 4.50  p95 12.34  p99 30.00  max 1234.56 ms",
+                "   1m avg 4.90  p50 4.50  p95 12.34  p99 30.00  max 1234.56 ms",
+                "   5m no ticks yet",
+                "  Plugins: 10s 36.3%  1m 36.3%  5m 36.3%",
+                "tick thread 10s 13.3%  1m 13.3%  5m 13.3%  |",
+                "up 2d 3h  |",
+                "  TPS: 20.0 (5s), 19.9 (1m), 14.5 (5m), -- (15m)",
+                "  MSPT (1m): 4.90 avg  12.34 p95  30.00 p99  1234.56 max ms",
+                "  #77 1234.6 ms (1m 1s ago)  between 3.0ms",
+                "  65.43s (1300 ticks)  |  19.9 TPS  |  MSPT 4.90 avg / 12.34 p95 / 1234.56 max ms",
+                "cow 1.00ms/t",
+                "5s, 3h 5m",
+                "Profiler running: 12.3s / 30s, 246 ticks",
+            ],
+            Locale.Zh => [
+                "TPS（5 秒、10 秒、1 分钟、5 分钟、15 分钟）：20.0, 19.9, 14.5, 18.0, --",
+                "MSPT（10 秒，中位数/p95/最长）：4.50 / 12.34 / 1234.56 ms  |  CPU 12.5%  |  RAM 512 MB / 16.00 GB",
+                "   10 秒 平均 4.90  p50 4.50  p95 12.34  p99 30.00  最长 1234.56 ms",
+                "  1 分钟 平均 4.90  p50 4.50  p95 12.34  p99 30.00  最长 1234.56 ms",
+                "  5 分钟 暂无记录",
+                "  插件占比：10 秒 36.3%  1 分钟 36.3%  5 分钟 36.3%",
+                "主线程 10 秒 13.3%  1 分钟 13.3%  5 分钟 13.3%  |",
+                "运行 2 天 3 小时  |",
+                "  TPS: 20.0（5 秒），19.9（1 分钟），14.5（5 分钟），--（15 分钟）",
+                "  MSPT（1 分钟）：4.90 平均  12.34 p95  30.00 p99  1234.56 最长（ms）",
+                "  #77 1234.6 ms（1 分钟 1 秒前） between 3.0 ms",
+                "  65.43 秒（1300 刻）  |  19.9 TPS  |  MSPT 4.90 平均 / 12.34 p95 / 1234.56 最长（ms）",
+                "cow 1.00 ms/刻",
+                "5 秒, 3 小时 5 分钟",
+                "采样运行中：12.3 秒 / 30 秒，246 刻",
+            ],
+            Locale.Ja => [
+                "TPS（5秒、10秒、1分、5分、15分）：20.0, 19.9, 14.5, 18.0, --",
+                "MSPT（10秒、中央値/p95/最大）：4.50 / 12.34 / 1234.56 ms  |  CPU 12.5%  |  RAM 512 MB / 16.00 GB",
+                "  10秒 平均 4.90  p50 4.50  p95 12.34  p99 30.00  最大 1234.56 ms",
+                "   1分 平均 4.90  p50 4.50  p95 12.34  p99 30.00  最大 1234.56 ms",
+                "   5分 まだデータがありません",
+                "  プラグイン：10秒 36.3%  1分 36.3%  5分 36.3%",
+                "ティックスレッド 10秒 13.3%  1分 13.3%  5分 13.3%  |",
+                "稼働 2日3時間  |",
+                "  TPS: 20.0（5秒）、19.9（1分）、14.5（5分）、--（15分）",
+                "  MSPT（1分）：4.90 平均  12.34 p95  30.00 p99  1234.56 最大（ms）",
+                "  #77 1234.6 ms（1分1秒前） between 3.0 ms",
+                "  65.43秒（1300 ティック）  |  19.9 TPS  |  MSPT 4.90 平均 / 12.34 p95 / 1234.56 最大（ms）",
+                "cow 1.00 ms/ティック",
+                "5秒, 3時間5分",
+                "プロファイル実行中：12.3秒 / 30秒、246 ティック",
+            ],
+            Locale.Es => [
+                "TPS (5 s, 10 s, 1 min, 5 min, 15 min): 20,0, 19,9, 14,5, 18,0, --",
+                "MSPT (10 s mediana/p95/máx.): 4,50 / 12,34 / 1234,56 ms  |  CPU 12,5 %  |  RAM 512 MB / 16,00 GB",
+                "   10 s media 4,90  p50 4,50  p95 12,34  p99 30,00  máx. 1234,56 ms",
+                "  1 min media 4,90  p50 4,50  p95 12,34  p99 30,00  máx. 1234,56 ms",
+                "  5 min sin ticks aún",
+                "  Plugins: 10 s 36,3 %  1 min 36,3 %  5 min 36,3 %",
+                "hilo del tick 10 s 13,3 %  1 min 13,3 %  5 min 13,3 %  |",
+                "activo 2 d 3 h  |",
+                "  TPS: 20,0 (5 s), 19,9 (1 min), 14,5 (5 min), -- (15 min)",
+                "  MSPT (1 min): 4,90 media  12,34 p95  30,00 p99  1234,56 máx. ms",
+                "  #77 1234,6 ms (hace 1 min 1 s)  between 3,0 ms",
+                "  65,43 s (1300 ticks)  |  19,9 TPS  |  MSPT 4,90 media / 12,34 p95 / 1234,56 máx. ms",
+                "cow 1,00 ms/t",
+                "5 s, 3 h 5 min",
+                "Perfilador en marcha: 12,3 s / 30 s, 246 ticks",
+            ],
+            Locale.Pt => [
+                "TPS (5 s, 10 s, 1 min, 5 min, 15 min): 20,0, 19,9, 14,5, 18,0, --",
+                "MSPT (10 s mediana/p95/máx.): 4,50 / 12,34 / 1234,56 ms  |  CPU 12,5%  |  RAM 512 MB / 16,00 GB",
+                "   10 s média 4,90  p50 4,50  p95 12,34  p99 30,00  máx. 1234,56 ms",
+                "  1 min média 4,90  p50 4,50  p95 12,34  p99 30,00  máx. 1234,56 ms",
+                "  5 min sem ticks ainda",
+                "  Plugins: 10 s 36,3%  1 min 36,3%  5 min 36,3%",
+                "thread do tick 10 s 13,3%  1 min 13,3%  5 min 13,3%  |",
+                "no ar 2 d 3 h  |",
+                "  TPS: 20,0 (5 s), 19,9 (1 min), 14,5 (5 min), -- (15 min)",
+                "  MSPT (1 min): 4,90 média  12,34 p95  30,00 p99  1234,56 máx. ms",
+                "  #77 1234,6 ms (há 1 min 1 s)  between 3,0 ms",
+                "  65,43 s (1300 ticks)  |  19,9 TPS  |  MSPT 4,90 média / 12,34 p95 / 1234,56 máx. ms",
+                "cow 1,00 ms/t",
+                "5 s, 3 h 5 min",
+                "Profiler rodando: 12,3 s / 30 s, 246 ticks",
+            ],
+            Locale.Nb => [
+                "TPS (5 s, 10 s, 1 min, 5 min, 15 min): 20,0, 19,9, 14,5, 18,0, --",
+                "MSPT (10 s median/p95/maks): 4,50 / 12,34 / 1\u{a0}234,56 ms  |  CPU 12,5 %  |  RAM 512 MB / 16,00 GB",
+                "   10 s snitt 4,90  p50 4,50  p95 12,34  p99 30,00  maks 1\u{a0}234,56 ms",
+                "  1 min snitt 4,90  p50 4,50  p95 12,34  p99 30,00  maks 1\u{a0}234,56 ms",
+                "  5 min ingen tick ennå",
+                "  Plugins: 10 s 36,3 %  1 min 36,3 %  5 min 36,3 %",
+                "tick-tråd 10 s 13,3 %  1 min 13,3 %  5 min 13,3 %  |",
+                "oppe 2 d 3 t  |",
+                "  TPS: 20,0 (5 s), 19,9 (1 min), 14,5 (5 min), -- (15 min)",
+                "  MSPT (1 min): 4,90 snitt  12,34 p95  30,00 p99  1\u{a0}234,56 maks ms",
+                "  #77 1\u{a0}234,6 ms (for 1 min 1 s siden)  between 3,0 ms",
+                "  65,43 s (1300 tick)  |  19,9 TPS  |  MSPT 4,90 snitt / 12,34 p95 / 1\u{a0}234,56 maks ms",
+                "cow 1,00 ms/t",
+                "5 s, 3 t 5 min",
+                "Profileren kjører: 12,3 s / 30 s, 246 tick",
+            ],
+            Locale.Sv => [
+                "TPS (5 s, 10 s, 1 min, 5 min, 15 min): 20,0, 19,9, 14,5, 18,0, --",
+                "MSPT (10 s median/p95/max): 4,50 / 12,34 / 1\u{a0}234,56 ms  |  CPU 12,5 %  |  RAM 512 MB / 16,00 GB",
+                "   10 s snitt 4,90  p50 4,50  p95 12,34  p99 30,00  max 1\u{a0}234,56 ms",
+                "  1 min snitt 4,90  p50 4,50  p95 12,34  p99 30,00  max 1\u{a0}234,56 ms",
+                "  5 min inga tick ännu",
+                "  Pluginer: 10 s 36,3 %  1 min 36,3 %  5 min 36,3 %",
+                "tick-tråd 10 s 13,3 %  1 min 13,3 %  5 min 13,3 %  |",
+                "uppe 2 d 3 h  |",
+                "  TPS: 20,0 (5 s), 19,9 (1 min), 14,5 (5 min), -- (15 min)",
+                "  MSPT (1 min): 4,90 snitt  12,34 p95  30,00 p99  1\u{a0}234,56 max ms",
+                "  #77 1\u{a0}234,6 ms (för 1 min 1 s sedan)  between 3,0 ms",
+                "  65,43 s (1300 tick)  |  19,9 TPS  |  MSPT 4,90 snitt / 12,34 p95 / 1\u{a0}234,56 max ms",
+                "cow 1,00 ms/t",
+                "5 s, 3 h 5 min",
+                "Profileraren körs: 12,3 s / 30 s, 246 tick",
+            ],
+        }
+        let said = said_in(loc)
+        for w in want {
+            if not said.contains(w) {
+                panic("{loc.code()} doesn't say `{w}`:\n{said}")
+            }
+        }
+    }
 }
 
 // A plugin's row with `calls` calls of `ns` in all and `faults` faults, all in its task slot.
@@ -50,7 +251,91 @@ fn json_f64(j: Json, path: str) -> f64 {
     return json_at(j, path).as_f64() ?? panic("{path} isn't a number")
 }
 
+fn thread_times(id: u32, name: str, run_ns: u64, wait_ns: u64, age_ns: u64? = none) -> ThreadTimes {
+    return ThreadTimes { id: id, name: String(name), sched: ThreadSched { run_ns: run_ns, wait_ns: wait_ns }, age_ns: age_ns }
+}
+
+// A thread of the packets' pool that does next to nothing for a tenth of a second.
+struct Sleeper {}
+
+impl Task for Sleeper {
+    fn run(own self) {
+        thread.set_name("Codec")
+        unsafe { thread.sleep(100000000) }
+    }
+}
+
+// The pools' threads and queues, and the timers of what the tick thread waits for (CAL-2870).
+fn pools_and_waits() {
+    var pools = String()
+    for name in ["worker 3", "Worldgen", "Worldgen main", "Chunk worker", "Chunk saver", "Codec", "Anti-xray rays", "Saver", "Save writer", "Chunk IO", "Entity IO", "Light", "Light shard", "Server console", "Server thread"] {
+        pools.push_str("{if let i = pool_of(name) { pool_id(i) } else { "none" }} ")
+    }
+    check(pools, "tick_work generators generator_lead chunk_readers chunk_savers packets rays save_writers save_writers region_files region_files light light other none ", "the pools of the threads' names")
+
+    // Read 1000 ns apart: the first thread ran for 300 of them, waited 100 and slept the rest. The third
+    // has the number of one that ended, and has been there for 400, and nothing says how long the fourth,
+    // which is new, has. Then 500 ns later one is new that has been there for 90, and one that hadn't run
+    // before.
+    var u = PoolUse.new([thread_times(5, "Worldgen", 100, 10), thread_times(6, "Worldgen main", 50, 0), thread_times(7, "Server thread", 900, 0)], 1000)
+    let third = thread_times(6, "Chunk worker", 20, 5, some(400))
+    check("{u.knows(thread_times(5, "Worldgen", 400, 110))} {u.knows(third)} {u.knows(thread_times(8, "worker 3", 30, 0))}", "true false false", "the threads that were there")
+    u.read([thread_times(5, "Worldgen", 400, 110), thread_times(7, "Server thread", 1900, 0), third, thread_times(8, "worker 3", 30, 0)], 2000)
+    u.read([thread_times(5, "Worldgen", 400, 110), thread_times(9, "Worldgen", 70, 0, some(90)), thread_times(10, "Light", 100, 0, some(9000))], 2500)
+    var did = String()
+    for i in 0..POOL_COUNT {
+        let t = u.times[i]
+        if t.threads > 0 { did.push_str("{pool_id(i)} {t.threads}: {t.run_ns} {t.wait_ns} {t.idle_ns}, ") }
+    }
+    check(did, "tick_work 1: 0 0 0, generators 2: 370 100 1120, chunk_readers 1: 20 5 375, light 1: 100 0 400, ", "what the pools' threads did")
+    check("{u.times[POOL_GENERATOR_LEAD].threads} {u.queues[POOL_LIGHT].mean()}", "0 0.0", "a thread that ended, and a queue never looked at")
+
+    // Nothing's timed till a tick's end says a profile is being taken, and what a tick waited is
+    // given once.
+    var w = TickWaits()
+    let off = w.start()
+    w.end(WAIT_LIGHT, off)
+    var none_waited = wait_rows()
+    w.take_into(mut none_waited, true)
+    check("{off == none} {none_waited[WAIT_LIGHT].times}", "true 0", "no wait is timed without a profile")
+    for _ in 0..2 {
+        let began = w.start()
+        unsafe { thread.sleep(1000000) }
+        w.end(WAIT_LIGHT, began)
+    }
+    var waited = wait_rows()
+    w.take_into(mut waited, true)
+    check("{waited[WAIT_LIGHT].times} {waited[WAIT_LIGHT].ns >= 2000000} {waited[WAIT_CHUNK].times}", "2 true 0", "two waits for the light")
+    var after = wait_rows()
+    w.take_into(mut after, false)
+    check("{after[WAIT_LIGHT].times} {after[WAIT_LIGHT].ns} {w.start() == none}", "0 0 true", "a tick's waits are given once")
+
+    // When a thread started, whatever its name has in it.
+    let numbers = "S 1 2 3 0 -1 4194304 5 0 0 0 1 2 0 0 20 0 9 0 32800123 7 8"
+    check("{started_in("12 (Chunk worker) {numbers}") ?? 0} {started_in("12 (a) 1 (b) {numbers}") ?? 0} {started_in(String("12 (Codec) S 1 2")) == none} {started_in(String()) == none}", "328001230000000 328001230000000 true true", "when a thread started")
+
+    // One that starts while a profile's being taken had nothing to do for most of the time it was there,
+    // and what it had before then isn't counted.
+    if os() == "linux" {
+        var p = Profiler.new()
+        _ = p.start(0, 1700000000000, 1, ProfileOptions { local_only: true })
+        unsafe { thread.sleep(200000000) }
+        let sleeper = unsafe { Thread.spawn(Sleeper {}) }
+        unsafe { thread.sleep(50000000) }
+        let done = p.finish(300000000, ServerSnapshot { mc_version: String("26.4") }, none, none) else panic("expected a profile with a new thread")
+        sleeper.join()
+        let Json.Array(list) = json_at(parse(done.json.copy())!, "/pools") else panic("pools isn't a list")
+        var idle: u64 = 0
+        for row in list {
+            if json_str(row, "/id") == "packets" { idle = json_at(row, "/idle_ns").as_u64() ?? 0 }
+        }
+        check("{idle >= 20000000} {idle < 200000000}", "true true", "a new thread with nothing to do for {idle} ns")
+    }
+}
+
 pub fn main() {
+    pools_and_waits()
+    says_it_in_every_language()
     // Duration parsing
     check("{parse_duration_ns(String("30")) ?? 0}", "30000000000", "plain seconds")
     check("{parse_duration_ns(String("15s")) ?? 0}", "15000000000", "seconds suffix")
@@ -361,22 +646,30 @@ pub fn main() {
     for loc in Locale.all() {
         let lang = Language.empty()
         let tps_line = format_tps_plugins_in(wide, loc).get_string(lang)
-        check("{tps_line.contains(measurement(loc, "10s", "10 s"))}", "true", "tps plugin window {loc.code()}: {tps_line}")
-        let (time, percent) = if loc == Locale.Nb or loc == Locale.Sv { ("4,90 ms", "36,3 %") } else { ("4.90 ms", "36.3%") }
+        let (time, percent) = (measurement(loc, "4.90 ms"), measurement(loc, "36.3%"))
         check("{tps_line.contains(time)} {tps_line.contains(percent)}", "true true", "tps plugin line {loc.code()}: {tps_line}")
         let mspt_plugins = format_mspt_plugins_in(wide, wide, wide, [(String("beta"), 2500000u64), (String("alpha"), 100000u64)], loc)
         check("{mspt_plugins.len()}", "2", "mspt plugin lines {loc.code()}")
         let mspt_top = mspt_plugins[1].get_string(lang)
-        check("{mspt_top.contains(measurement(loc, "beta 2.50 ms", "beta 2,50 ms"))} {mspt_top.contains(measurement(loc, "alpha 0.10 ms", "alpha 0,10 ms"))}", "true true", "mspt top plugins {loc.code()}: {mspt_top}")
+        check("{mspt_top.contains(measurement(loc, "beta 2.50 ms"))} {mspt_top.contains(measurement(loc, "alpha 0.10 ms"))}", "true true", "mspt top plugins {loc.code()}: {mspt_top}")
         check("{format_mspt_plugins_in(wide, wide, wide, [], loc).len()}", "1", "mspt without a plugin that took time {loc.code()}")
         let health_line = format_health_plugins_in(2, 1, wide, 3, 4, 1048576, loc).get_string(lang)
         check("{health_line.contains(time)} {health_line.contains(percent)} {health_line.contains("1")}", "true true true", "health plugin line {loc.code()}: {health_line}")
         let listed = format_plugins_lines_in([idle.copy(), busy.copy()], false, loc)
         check("{listed.len()}", "5", "plugin list lines {loc.code()}")
         let first = listed[1].get_string(lang)
-        check("{first.contains("beta")} {first.contains(measurement(loc, "2.50 ms/t", "2,50 ms/t"))} {first.contains(measurement(loc, "1500.0 µs", "1\u{a0}500,0 µs"))} {first.contains(measurement(loc, "1.50 ms", "1,50 ms"))}", "true true true true", "busiest plugin first {loc.code()}: {first}")
+        let rate = match loc {
+            Locale.Zh => "2.50 ms/刻",
+            Locale.Ja => "2.50 ms/ティック",
+            Locale.En => "2.50 ms/t",
+            Locale.Es | Locale.Pt | Locale.Nb | Locale.Sv => "2,50 ms/t",
+        }
+        check("{listed[0].get_string(lang).contains(rate[5..])}", "true", "the header says what {rate[5..]} is {loc.code()}")
+        let grouped = loc == Locale.Nb or loc == Locale.Sv
+        let per_call = if grouped { String("1\u{a0}500,0 µs") } else { measurement(loc, "1500.0 µs") }
+        check("{first.contains("beta")} {first.contains(rate)} {first.contains(per_call)} {first.contains(measurement(loc, "1.50 ms"))}", "true true true true", "busiest plugin first {loc.code()}: {first}")
         let handlers = listed[2].get_string(lang)
-        check("{handlers.contains(measurement(loc, "task 9.00 ms (100%)", "task 9,00 ms (100 %)"))} {listed[3].get_string(lang).contains("alpha")}", "true true", "handlers under their plugin {loc.code()}: {handlers}")
+        check("{handlers.contains(measurement(loc, "task 9.00 ms (100%)"))} {listed[3].get_string(lang).contains("alpha")}", "true true", "handlers under their plugin {loc.code()}: {handlers}")
         // In a profile, a row is its own time in the recording and its peak since the start, in
         // the order given.
         var recorded = busy.copy()
@@ -385,7 +678,7 @@ pub fn main() {
         let in_profile = format_plugins_lines_in([recorded, idle.copy()], true, loc)
         check("{in_profile.len()}", "5", "plugin lines in a profile {loc.code()}")
         let top = in_profile[1].get_string(lang)
-        check("{top.contains("beta")} {top.contains(measurement(loc, "9.00 ms", "9,00 ms"))} {top.contains("ms/t")} {top.contains(measurement(loc, "4.00 ms", "4,00 ms"))} {top.contains("2 KB")}", "true true false true true", "plugin row in a profile {loc.code()}: {top}")
+        check("{top.contains("beta")} {top.contains(measurement(loc, "9.00 ms"))} {top.contains("ms/t")} {top.contains(measurement(loc, "4.00 ms"))} {top.contains("2 KB")}", "true true false true true", "plugin row in a profile {loc.code()}: {top}")
         check("{in_profile[0].get_string(lang).contains("2")}", "true", "plugin header in a profile {loc.code()}")
     }
     let en = Language.empty()
@@ -404,11 +697,17 @@ pub fn main() {
     _ = xp.start(xnow, 1700000000000, 1, ProfileOptions { local_only: true })
     xp.xray_at_start(XrayCounts { chunks: 10, cells: 1000, fakes: 100, steps: 50, restates: 2 })
     for i in 0..20 {
+        xp.open_tick(xnow)
         xp.begin_tick(i + 1, xnow, 1700000000000 + i64(i) * 50)
         let total: u64 = if i == 10 { 80000000 } else { 10000000 }
         let repair: u64 = if i == 10 { 30000000 } else { 200000 }
-        // The network phase it runs in, which the tree puts its tick parts under.
-        xp.add_phase(PHASE_NETWORK, 2000000)
+        // The network phase and the step of it that sends chunks, which the tree puts the parts
+        // that run there under.
+        let sending = xp.clock_ns()
+        xp.parts()
+        unsafe { thread.sleep(200000) }
+        xp.part(STEP_SEND_CHUNKS)
+        xp.add_phase_since(PHASE_NETWORK, sending)
         xp.xray_tick([100000u64, 0u64, 0u64, 0u64, 0u64, repair, 500000u64, 0u64, 300000u64, 100000u64])
         _ = xp.end_tick_with(total, 0, 0, none)
         xnow += 50000000
@@ -452,8 +751,13 @@ pub fn main() {
     check("{json_num(xjson, "/hide_ores/counts/chunks_hidden")} {json_num(xjson, "/hide_ores/counts/blocks_hidden")} {json_num(xjson, "/hide_ores/counts/decoys")} {json_num(xjson, "/hide_ores/counts/watch_steps")} {json_num(xjson, "/hide_ores/counts/restates")} {json_num(xjson, "/hide_ores/counts/restates_capped")}", "20 3000 300 30 3 1", "anti-xray counts since the profile started")
     check("{json_num(xjson, "/hide_ores/memory/bytes")} {json_num(xjson, "/hide_ores/memory/terrain_bytes_peak")}", "3000 5000", "anti-xray memory")
     check("{json_num(xjson, "/summary/xray_ns")} {json_num(xjson, "/summary/xray_off_tick_ns")}", "35800000 18000000", "summary anti-xray time")
-    if not xres.json.contains("\"xray_part\":\"repair\"") or not xres.json.contains("\"name\":\"hide_ores\"") {
-        panic("the profile's spike or tree doesn't name anti-xray")
+    let xtree = json_at(xjson, "/tree")
+    fits(xtree)
+    let xnetwork = child_of(xtree, "network")
+    check("{node_names(xnetwork)}", "send_chunks ", "the network phase's steps")
+    check("{node_names(child_of(child_of(xnetwork, "send_chunks"), "hide_ores"))}", "rays ", "anti-xray's parts as chunks are sent")
+    if not xres.json.contains("\"xray_part\":\"repair\"") {
+        panic("the profile's spike doesn't name anti-xray")
     }
     if pres.json.contains("hide_ores") {
         panic("a profile with anti-xray off has an hide_ores section")
@@ -462,23 +766,249 @@ pub fn main() {
     for loc in Locale.all() {
         let lang = Language.empty()
         let mline = format_mspt_xray_in(xshare, xshare, xshare, loc).get_string(lang)
-        check("{mline.contains(measurement(loc, "13.3%", "13,3 %"))} {mline.contains(measurement(loc, "0.50 ms", "0,50 ms"))} {mline.contains(measurement(loc, "0.40 ms", "0,40 ms"))}", "true true true", "mspt anti-xray line {loc.code()}: {mline}")
+        check("{mline.contains(measurement(loc, "13.3%"))} {mline.contains(measurement(loc, "0.50 ms"))} {mline.contains(measurement(loc, "0.40 ms"))}", "true true true", "mspt anti-xray line {loc.code()}: {mline}")
         let hline = format_health_xray_in(xreport.copy(), xshare, loc).get_string(lang)
-        check("{hline.contains("fake ores full")} {hline.contains(measurement(loc, "1.79 ms", "1,79 ms"))} {hline.contains(measurement(loc, "13.3%", "13,3 %"))} {hline.contains(measurement(loc, "0.50 ms", "0,50 ms"))} {hline.contains("3 KB")}", "true true true true true", "health anti-xray line {loc.code()}: {hline}")
+        check("{hline.contains("fake ores full")} {hline.contains(measurement(loc, "1.79 ms"))} {hline.contains(measurement(loc, "13.3%"))} {hline.contains(measurement(loc, "0.50 ms"))} {hline.contains("3 KB")}", "true true true true true", "health anti-xray line {loc.code()}: {hline}")
         let listed = format_xray_lines_in(xreport.copy(), xrows.copy(), xend.since(xstart), true, xticks, loc)
         check("{listed.len()}", "18", "profile xray lines {loc.code()}")
         let tick_head = listed[1].get_string(lang)
-        check("{tick_head.contains(measurement(loc, "35.80 ms", "35,80 ms"))} {tick_head.contains(measurement(loc, "1.79 ms", "1,79 ms"))}", "true true", "tick thread's parts {loc.code()}: {tick_head}")
+        check("{tick_head.contains(measurement(loc, "35.80 ms"))} {tick_head.contains(measurement(loc, "1.79 ms"))}", "true true", "tick thread's parts {loc.code()}: {tick_head}")
         let repair_row = listed[7].get_string(lang)
-        check("{repair_row.contains("(repair)")} {repair_row.contains(measurement(loc, "33.80 ms", "33,80 ms"))} {repair_row.contains(measurement(loc, "30.00 ms", "30,00 ms"))}", "true true true", "repair row {loc.code()}: {repair_row}")
-        check("{listed[14].get_string(lang).contains("20")} {listed[14].get_string(lang).contains(measurement(loc, "3000", "3\u{a0}000"))}", "true true", "counts {loc.code()}: {listed[14].get_string(lang)}")
+        check("{repair_row.contains("(repair)")} {repair_row.contains(measurement(loc, "33.80 ms"))} {repair_row.contains(measurement(loc, "30.00 ms"))}", "true true true", "repair row {loc.code()}: {repair_row}")
+        check("{listed[14].get_string(lang).contains("20")} {listed[14].get_string(lang).contains(if loc == Locale.Nb or loc == Locale.Sv { "3\u{a0}000" } else { "3000" })}", "true true", "counts {loc.code()}: {listed[14].get_string(lang)}")
         check("{format_xray_lines_in(XrayReport(), [], XrayCounts(), false, 0, loc).len()}", "1", "profile xray off {loc.code()}")
         var summary = String()
         for l in format_profile_summary_in(xres.copy(), none, false, false, String(""), loc) {
             summary.push_str(l.get_string(lang))
         }
-        check("{summary.contains(measurement(loc, "1.79 ms", "1,79 ms"))} {summary.contains(measurement(loc, "13.3%", "13,3 %"))} {summary.contains(measurement(loc, "0.90 ms", "0,90 ms"))}", "true true true", "summary anti-xray line {loc.code()}: {summary}")
+        check("{summary.contains(measurement(loc, "1.79 ms"))} {summary.contains(measurement(loc, "13.3%"))} {summary.contains(measurement(loc, "0.90 ms"))}", "true true true", "summary anti-xray line {loc.code()}: {summary}")
     }
+
+    // Steps (CAL-2866): a session times the parts of a tick no phase covers, less what phases took
+    // inside them, those before the tick's accounting starts too, and the parts of the phases. Outside
+    // a session it times nothing.
+    var stp = Profiler.new()
+    var snow: u64 = 1000000000
+    stp.open_tick(snow)
+    stp.start_tick(snow)
+    check("{stp.times_steps()}", "false", "no steps are timed without a session")
+    stp.begin_tick(1, snow, 1700000000000)
+    stp.lap(STEP_SERVICES)
+    stp.parts()
+    stp.part(STEP_SETTLE)
+    _ = stp.end_tick(1000000)
+    check("{stp.start(snow, 1700000000000, 2, ProfileOptions { local_only: true })}", "true", "a session of steps")
+    var walls = 0u64
+    for i in 0..3 {
+        // The server's loop opened a tick earlier that never came, and what it timed is gone. It
+        // opens this one, but not the last, and handles what came before the tick starts: some of
+        // that runs a phase's code, whose time is the loop's here.
+        stp.open_tick(snow - 1)
+        unsafe { thread.sleep(1000000) }
+        stp.lap(STEP_LEVEL_EVENTS)
+        let began = stp.clock_ns()
+        if i < 2 {
+            stp.open_tick(snow)
+            let handling = stp.clock_ns()
+            stp.parts()
+            unsafe { thread.sleep(2000000) }
+            stp.part(STEP_SETTLE)
+            stp.add_phase_since(PHASE_BETWEEN, handling)
+        }
+        stp.start_tick(snow)
+        check("{stp.times_steps()}", "true", "a session times its ticks' steps")
+        unsafe { thread.sleep(3000000) }
+        stp.lap(STEP_SERVICES)
+        stp.begin_tick(i + 2, snow, 1700000000050 + i64(i) * 50)
+        let between = stp.clock_ns()
+        stp.parts()
+        unsafe { thread.sleep(2000000) }
+        stp.part(STEP_SETTLE)
+        let settling = stp.clock_ns() - between
+        stp.add_phase(PHASE_BETWEEN, settling)
+        let entities = stp.clock_ns()
+        stp.parts()
+        unsafe { thread.sleep(1000000) }
+        stp.part_in(1, STEP_RAIDS)
+        let raiding = stp.clock_ns() - entities
+        stp.add_dim_phase(1, PHASE_ENTITIES, raiding)
+        let there = stp.clock_ns()
+        stp.parts()
+        unsafe { thread.sleep(1000000) }
+        stp.part_in(0, STEP_RAIDS)
+        stp.add_dim_phase_since(0, PHASE_ENTITIES, there)
+        unsafe { thread.sleep(1000000) }
+        stp.lap(STEP_LEVEL_EVENTS)
+        // The first tick is a spike by its time.
+        let wall = stp.clock_ns() - began + if i == 0 { 60000000 } else { 0 }
+        walls += wall
+        // What it waited for, and how much a pool had and how many chunks were asked for (CAL-2870).
+        var waited = wait_rows()
+        waited[WAIT_LIGHT].ns = 5000000 >> u64.wrap(i)
+        waited[WAIT_LIGHT].times = 1
+        if i == 0 {
+            waited[WAIT_CHUNK].ns = 40000000
+            waited[WAIT_CHUNK].times = 3
+        }
+        var held = List<usize>()
+        for _ in 0..POOL_COUNT { held.push(0) }
+        held[POOL_PACKETS] = 1
+        stp.pools_ticked(waited, held, [40usize, 5, 0][usize.wrap(i)])
+        _ = stp.end_tick(wall)
+        snow += 50000000
+    }
+    // What a command after the last tick waited for is in no tick.
+    var last_waits = wait_rows()
+    last_waits[WAIT_LIGHT].ns = 6000000
+    last_waits[WAIT_LIGHT].times = 2
+    stp.add_waits(last_waits)
+    let sres = stp.finish(snow, ServerSnapshot { mc_version: String("26.4") }, none, none) else panic("expected a profile with steps")
+    stp.open_tick(snow)
+    check("{stp.times_steps()}", "false", "no steps are timed after the session")
+    let sjson = match parse(sres.json.copy()) {
+        ok(j) => j,
+        err(e) => panic("steps profile JSON invalid: {e}"),
+    }
+    check("{json_num(sjson, "/version")} {json_num(sjson, "/revision")}", "1 4", "the format's version and revision")
+    var waits = String()
+    let Json.Array(wait_list) = json_at(sjson, "/waits") else panic("waits isn't a list")
+    for row in wait_list {
+        waits.push_str("{json_str(row, "/id")}:{json_num(row, "/total_ns")}:{json_num(row, "/max_ns")}:{json_num(row, "/times")} ")
+    }
+    check(waits, "chunk:40000000:40000000:3 light:14750000:6000000:5 ", "what the tick thread waited for")
+    check("{json_str(sjson, "/spikes/0/waits/0/id")}:{json_num(sjson, "/spikes/0/waits/0/ns")} {json_str(sjson, "/spikes/0/waits/1/id")}:{json_num(sjson, "/spikes/0/waits/1/ns")}", "chunk:40000000 light:5000000", "what the slow tick waited for, the longest first")
+    let Json.Array(pool_list) = json_at(sjson, "/pools") else panic("pools isn't a list")
+    var queues = String()
+    for row in pool_list {
+        let id = json_str(row, "/id")
+        if row.pointer("/queue_max") != none {
+            queues.push_str("{id}:{json_f64(row, "/queue_mean")}:{json_num(row, "/queue_max")} ")
+        }
+    }
+    check(queues, "packets:1.0:1 ", "how much the pools had")
+    check("{json_f64(sjson, "/chunks_away/mean")} {json_num(sjson, "/chunks_away/max")}", "15.0 40", "the chunks asked for")
+    // The profiler's own readings are a step too, where they take any time.
+    var listed = String()
+    var took = Map<String, u64>()
+    let Json.Array(step_rows) = json_at(sjson, "/steps") else panic("steps isn't a list")
+    for row in step_rows {
+        let id = json_str(row, "/id")
+        took.insert(id.copy(), json_at(row, "/total_ns").as_u64()!)
+        if id != "profiler" {
+            listed.push_str("{id}:{json_str(row, "/phase")}:{json_num(row, "/ticks")} ")
+        }
+    }
+    check(listed, "loop_start:other:2 services:other:3 level_events:other:3 settle:between:3 raids:entities:3 ", "the steps with their phases")
+    let handled = took[String("loop_start")]
+    let services = took[String("services")]
+    let events = took[String("level_events")]
+    let settled = took[String("settle")]
+    let raids = took[String("raids")]
+    let readings = took.get(String("profiler")) ?? 0
+    check("{handled >= 4000000} {services >= 9000000} {events >= 3000000} {settled >= 6000000} {raids >= 6000000}", "true true true true true", "each step's time: {handled} {services} {events} {settled} {raids}")
+    // No time is in two of them: with the spike's 60 ms, which nothing timed, they fit the ticks.
+    check("{handled + services + events + settled + raids + readings + 60000000 <= walls}", "true", "the steps come to no more than the ticks: {handled} {services} {events} {settled} {raids} of {walls}")
+    // A step two levels ran is the tick's, both levels' time together.
+    let Json.Array(all_steps) = json_at(sjson, "/steps") else panic("steps isn't a list")
+    for row in all_steps {
+        if json_str(row, "/id") == "raids" {
+            check("{json_at(row, "/max_ns").as_u64()! >= 2000000}", "true", "a step's most is a whole tick's: {row}")
+        }
+    }
+    fits(json_at(sjson, "/tree"))
+    let Json.Array(slowest) = json_at(sjson, "/spikes/0/steps") else panic("a spike's steps aren't a list")
+    var last = u64.MAX
+    var falls = true
+    for s in slowest {
+        let ns = json_at(s, "/ns").as_u64()!
+        falls = falls and ns <= last
+        last = ns
+    }
+    check("{falls} {slowest.len() >= 3 and slowest.len() <= 6}", "true true", "a spike's longest steps, the longest first: {json_at(sjson, "/spikes/0/steps")}")
+    if not sres.json.contains("\"name\":\"services\"") or not sres.json.contains("\"name\":\"settle\"") or not sres.json.contains("\"name\":\"raids\"") {
+        panic("the profile's tree doesn't have its steps")
+    }
+    if os() == "linux" {
+        check("{json_num(sjson, "/cpu/ticks")} {json_at(sjson, "/cpu/process_ns").as_u64()! > 0} {json_at(sjson, "/ticks/2/run_ns").as_u64()! > 0}", "3 true true", "the ticks' CPU readings")
+        check("{(sjson.pointer("/cpu/quota_cpus") != none) == (sjson.pointer("/cpu/processors") != none)}", "true", "a quota with the processors its time is added up over")
+        // The first tick slept and is a spike, so what the machine's host can have taken of it is read;
+        // the second is none, but on a machine that let it wait for longer.
+        let quick = json_at(sjson, "/ticks/1/ns").as_u64()! < 50000000
+        check("{sjson.pointer("/spikes/0/stolen_us") != none} {sjson.pointer("/ticks/0/stolen_us") != none} {not quick or sjson.pointer("/ticks/1/stolen_us") == none} {sjson.pointer("/cpu/stolen_us") != none}", "true true true true", "what the host took")
+    } else {
+        check("{sres.json.contains("\"cpu\":")} {sres.json.contains("\"run_ns\":")}", "false false", "no CPU readings where the system has none")
+    }
+
+    // A thread's times, none where the kernel doesn't count them, and the host's share of a virtual
+    // machine, counted in hundredths of a second: at most a step more than the difference, and nothing
+    // on a machine it has never taken from.
+    check("{sched_in(String("8354882 8137 60\n"))?.run_ns ?? 0} {sched_in(String("8354882 8137 60\n"))?.wait_ns ?? 0}", "8354882 8137", "a thread's times")
+    check("{sched_in(String("0 0 0\n")) == none} {sched_in(String()) == none} {sched_in(String("12")) == none}", "true true true", "a thread whose times aren't counted")
+    check("{stolen_in(String("cpu  17 6 35 54 3 45 29 81 6 0\ncpu0 1 1 1 1 1 1 1 1 1 1\n")) ?? 0}", "810000", "the time the host took")
+    check("{stolen_in(String("cpu  17 6 35 54\n")) == none} {stolen_in(String()) == none}", "true true", "a system that doesn't say what the host took")
+    check("{stolen_since(some(810000u64), some(870000u64)) ?? 1} {stolen_since(some(0u64), some(0u64)) ?? 1} {stolen_since(none, some(0u64)) == none} {stolen_since(some(0u64), none) == none}", "70000 0 true true", "the most the host can have taken")
+
+    // The CPU limit the process is under: the lowest quota from its cgroup up, in a tree made as
+    // cgroup v2 and v1 lay theirs out, and none where there's no quota or no cgroup.
+    let cgroups = "{temp_dir()!}/calcite-cpu-limit-{unsafe { Timestamp.now() }.unix_ms}"
+    make_dir_all("{cgroups}/v2/box/server")!
+    write_text("{cgroups}/v2/box/server/cpu.max", String("max 100000\n"))!
+    write_text("{cgroups}/v2/box/server/cpu.stat", String("usage_usec 5\nnr_periods 1\nnr_throttled 1\nthrottled_usec 1\n"))!
+    write_text("{cgroups}/v2/box/cpu.max", String("150000 100000\n"))!
+    write_text("{cgroups}/v2/box/cpu.stat", String("usage_usec 900\nuser_usec 800\nnr_periods 40\nnr_throttled 7\nthrottled_usec 1234\nnr_bursts 0\n"))!
+    let boxed = limit_in(String("0::/box/server\n"), "{cgroups}/v2")
+    let counts = boxed.stat()
+    check("{boxed.quota_us} {boxed.period_us} {boxed.cores()} {counts.nr_periods} {counts.nr_throttled} {counts.throttled_us}", "150000 100000 1.5 40 7 1234", "a cgroup v2 quota set above the process's own")
+    // The throttled time is added up over the processors: those the process may run on where the
+    // quota is its own cgroup's, and the machine's where it's one's above it.
+    let near = limit_in(String("0::/box\n"), "{cgroups}/v2")
+    check("{near.quota_us} {near.processors(some(2u64), 32)} {near.processors(none, 32)} {boxed.processors(some(2u64), 32)}", "150000 2 32 32", "the processors a quota's time is added up over")
+    check("{allowed_in(String("Name:\tx\nCpus_allowed:\t3000000\nCpus_allowed_list:\t0-3,8,24-25\nThreads:\t9\n")) ?? 0} {allowed_in(String("Name:\tx\n")) == none}", "7 true", "the processors a process may run on")
+    let later = CgroupStat { nr_periods: 50, nr_throttled: 9, throttled_us: 2000 }.since(counts)
+    check("{later.nr_periods} {later.nr_throttled} {later.throttled_us}", "10 2 766", "the throttling since")
+    write_text("{cgroups}/v2/cpu.stat", String("usage_usec 5\n"))!
+    let free = limit_in(String("0::/\n"), "{cgroups}/v2")
+    check("{free.cgroup} {free.cores()}", "v2 0.0", "no quota")
+    // In a container, v1's files are at the mount's own top, not at the path the host knows.
+    make_dir_all("{cgroups}/v1/cpu")!
+    write_text("{cgroups}/v1/cpu/cpu.cfs_quota_us", String("50000\n"))!
+    write_text("{cgroups}/v1/cpu/cpu.cfs_period_us", String("100000\n"))!
+    write_text("{cgroups}/v1/cpu/cpu.stat", String("nr_periods 9\nnr_throttled 3\nthrottled_time 4500000\n"))!
+    let old = limit_in(String("5:memory:/docker/abc\n4:cpu,cpuacct:/docker/abc\n0::/\n"), "{cgroups}/v1")
+    check("{old.quota_us} {old.cores()} {old.stat().nr_throttled} {old.stat().throttled_us}", "50000 0.5 3 4500", "a cgroup v1 quota, its time in microseconds")
+    for (groups, base) in [("", "none"), ("0::/box/server\n", "none")] {
+        let unknown = limit_in(String(groups), "{cgroups}/{base}")
+        check("{unknown.cgroup.is_empty()} {unknown.cores()} {unknown.stat().nr_periods}", "true 0.0 0", "a cgroup that can't be read")
+    }
+
+    // The processor's name, and what says a file system is a container's (CAL-2869).
+    check(model_in(String("processor\t: 0\nmodel\t\t: 97\nmodel name\t: AMD EPYC 7763: 64-Core \nprocessor\t: 1\nmodel name\t: Other\n")), "AMD EPYC 7763: 64-Core", "the processor's name")
+    check(model_in(String("processor\t: 0\nCPU part\t: 0xd0c\n")), "", "a processor that isn't named")
+    make_dir_all("{cgroups}/podman/run")!
+    write_text("{cgroups}/podman/run/.containerenv", String())!
+    write_text("{cgroups}/v1/.dockerenv", String())!
+    check("{container_at("{cgroups}/podman")} {container_at("{cgroups}/v1")} {container_at("{cgroups}/v2")}", "true true false", "a container")
+    var told = String()
+    for (n, kind) in [("lxc", "lxc\n"), ("wsl", "wsl\n"), ("none", "")] {
+        make_dir_all("{cgroups}/{n}/run/systemd")!
+        make_dir_all("{cgroups}/{n}env/proc/1")!
+        write_text("{cgroups}/{n}/run/systemd/container", String(kind))!
+        write_text("{cgroups}/{n}env/proc/1/environ", "PATH=/bin\0container={kind.trim()}\0TERM=linux\0")!
+        told.push_str("{n} {container_at("{cgroups}/{n}")} {container_at("{cgroups}/{n}env")}, ")
+    }
+    check(told, "lxc true true, wsl false false, none false false, ", "what the first process was told")
+    // The process's threads, less one that ended as they were read, and one that hasn't run (CAL-2870).
+    for (id, name, times) in [("12", "Chunk worker\n", "8354882 8137 60\n"), ("13", "Codec\n", "0 0 0\n"), ("odd", "Codec\n", "1 1 1\n")] {
+        make_dir_all("{cgroups}/task/{id}")!
+        write_text("{cgroups}/task/{id}/comm", String(name))!
+        write_text("{cgroups}/task/{id}/schedstat", String(times))!
+    }
+    make_dir_all("{cgroups}/task/14")!
+    write_text("{cgroups}/task/14/comm", String("Light\n"))!
+    var threads = String()
+    for t in threads_in("{cgroups}/task") { threads.push_str("{t.id} {t.name} {t.sched.run_ns} {t.sched.wait_ns}, ") }
+    check("{threads}{threads_in("{cgroups}/none").len()}", "12 Chunk worker 8354882 8137, 0", "the process's threads")
+    remove_dir_all(cgroups)!
 
     // Default-constructed Profiler ignores end_tick when begin_tick never ran
     var bare = Profiler {}

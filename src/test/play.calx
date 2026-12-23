@@ -2168,6 +2168,9 @@ pub fn permission_adoption(host: own PluginHost, warning: String) {
     var old = new_rig(ctx)
     let steve = old.join("Steve")
     let alex = old.join("Alex")
+    // A player who has joined, here or before a restart, no longer counts against
+    // `pending-connections-per-address` (D2546).
+    assert(old.server.unjoined_for_test() == 0, "a player who joined still counts")
     var handed = old.server.handed(old.net, -1, old.port, none, CLOCK_MS, old.now)
     var rig = new_rig(ctx)
     for p in mut handed.players { p.locale_override = "es" }
@@ -2179,6 +2182,7 @@ pub fn permission_adoption(host: own PluginHost, warning: String) {
     // The new process's clock is an hour past the old one's.
     rig.now = old.now + u64.wrap(HOUR_MS) * 1000000
     adopt_players(mut rig, handed)
+    assert(rig.server.unjoined_for_test() == 0, "a player a restart carried over counts again")
     let adopted = rig.now
     check(chat_sent(mut rig, steve), Component.literal(warning.copy()).colored("red").to_json())
     check(chat_sent(mut rig, alex), "")
@@ -2303,8 +2307,12 @@ pub fn permission_commands(host: own PluginHost, rank_file: String? = none) {
     access.op(GameProfile.offline("Steve").id, 4)
     rig.server.set_access(access.copy())
     rig.server.install_plugins(host)
+    // Changed to `//edit undo` before any tick has read which commands the plugins have.
+    rig.server.rcon("//edit set original")
     rig.server.command("policy:console")
     rig.tick(50)
+    let at_once = rig.server.rcon_reply()
+    assert(at_once.contains("/edit undo ran with rewritten"), "RCON's first command: {at_once}")
     let before_console = rig.logs()
     assert(not before_console.contains("plugin-console-first"), "plugin command ran recursively")
     rig.tick(50)
@@ -2362,6 +2370,7 @@ pub fn permission_commands(host: own PluginHost, rank_file: String? = none) {
     rig.send(steve, command("say hook-player-cancel"))
     let filtered_player = rig.logs()
     assert(filtered_player.contains("hook-player-rewritten") and not filtered_player.contains("hook-player-original") and not filtered_player.contains("hook-player-cancel"), "player preprocess: {filtered_player}")
+    slashed(mut rig, steve)
     rig.clients[alex].drain()
     rig.clients[steve].drain()
     rig.send(steve, command("help"))
@@ -2455,6 +2464,35 @@ pub fn permission_commands(host: own PluginHost, rank_file: String? = none) {
         assert((literal_child(restored, restored.root, "gmc") != none) == op, "vanilla gmc")
         assert(literal_child(restored, restored.root, "tell") != none, "missing vanilla tell")
     }
+}
+
+// `//edit set` and `//edit undo`, whose name has a slash of its own, from a player, the console and
+// RCON. A handler may change a command to one of them, but not to another written with a slash.
+fn slashed(rig: mut Rig, steve: usize) {
+    rig.clients[steve].drain()
+    for line in ["/edit set plain", "policy:/edit undo named", "/edit set original", "/edit set foreign", "/wand"] { rig.send(steve, command(String(line))) }
+    rig.tick(50)
+    rig.tick(50)
+    let told = chat_sent(mut rig, steve)
+    let want = ["/edit set ran with plain", "/edit undo ran with named", "/edit undo ran with rewritten", "the wand is yours"]
+    for line in want { assert(told.contains(line), "a player's `{line}`: {told}") }
+    assert(not told.contains("original") and not told.contains("foreign") and not told.contains("command.unknown"), "a player's rewritten commands: {told}")
+    rig.send(steve, play(ServerboundCommandSuggestion { request: 9, command: "//edit undo un" }))
+    let got = rig.next(steve)
+    check(got.name, "command_suggestions")
+    var reader = Reader.new(got.body)
+    let options = ClientboundCommandSuggestions.read(mut reader)!
+    assert(options.suggestions.len() == 1 and options.suggestions[0].text == "undo-more" and options.start == 12, "suggestions for `//edit undo un`")
+    _ = rig.logs()
+    for line in ["//edit set console", "//edit set original", "//edit set foreign", "/edit set bare"] { rig.server.command(String(line)) }
+    rig.tick(50)
+    rig.tick(50)
+    let logged = rig.logs()
+    assert(logged.contains("/edit set ran with console") and logged.contains("/edit undo ran with rewritten") and not logged.contains("foreign") and not logged.contains("ran with bare"), "the console's: {logged}")
+    rig.server.rcon("//edit undo remote")
+    rig.tick(50)
+    let remote = rig.server.rcon_reply()
+    assert("{remote}".contains("/edit undo ran with remote"), "RCON's: {remote}")
 }
 
 fn permission_packets(rig: mut Rig, steve: usize, alex: usize) {
@@ -2834,6 +2872,7 @@ pub fn plugin_io_lockstep(settings: own PluginSettings, replay: own Command?) {
     if let d = mut rig.server.driver.value { d.host.shutdown() }
     assert(read(file.copy())! == "{endpoint}!".to_bytes(), "recording did not append exactly once")
     let saved_db = read(database.copy())!
+    assert(saved_db[18] == 2, "the recorded database has no write-ahead log")
     write(file.copy(), "changed since recording".to_bytes())!
 
     let run = child.output()!
@@ -3017,6 +3056,7 @@ pub fn plugin_io_cli(dir: String, wasm: bool) {
     assert(read(file.copy())! == "{endpoint}!".to_bytes(), "recording did not append exactly once")
     let saved_db = read(database.copy())!
     assert(not saved_db.is_empty(), "recording produced no SQLite database")
+    assert(saved_db[18] == 2, "the recorded database has no write-ahead log")
     let changed = "{http.url()}changed"
     write_text(file.copy(), changed.copy())!
 

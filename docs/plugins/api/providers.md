@@ -80,7 +80,7 @@ Natural and special spawners: what spawns where and when.
 | `special` | 1 | Runs a special spawner. | The little-endian op ID, then one nameless binary NBT compound: `world` (long), `spawner` (namespaced string), and optional `origin` (XYZ double list). | Byte `0` for vanilla, or a nameless binary NBT list of up to 16 compounds with `type` (string), `pos` (XYZ double list), and `nbt` (compound). An empty list suppresses the attempt. |
 | `spawner_block` | 2 | Runs once per due cycle for a `minecraft:spawner` block, not a minecart. A replacement applies to this cycle only. The server retains delays, nearby limits and effects; a skip counts as failed tries. | The little-endian op ID, then one nameless binary NBT compound: `world` (long), `pos` (XYZ int array), and `spawn_data` (compound). | Byte `0` for vanilla, byte `1` to skip, or a nameless binary NBT SpawnData compound (at most 16384 bytes). |
 | `trial_spawner` | 3 | Runs once per due attempt for a `minecraft:trial_spawner` block. A replacement applies to this attempt only. The server retains effects, delays, and UUID tracking; a skip counts as a failed attempt. | The little-endian op ID, then one nameless binary NBT compound: `world` (long), `pos` (XYZ int array), `spawn_data` (compound), and `ominous` (byte). | Byte `0` for vanilla, byte `1` to skip, or a nameless binary NBT SpawnData compound (at most 16384 bytes). |
-| `caps` | 4 | Sets a claimed category's natural mob caps once per level tick before filtering chunks. Region limits apply only in a split level. Select this op explicitly with `provider_claim_ops`. | The little-endian op ID, then one nameless binary NBT compound: `world` (long), `category` (namespaced string), `count`, `global`, `region` and `local` (ints), and `regional` (byte). | Byte `0` for vanilla, or a nameless binary NBT compound of optional `global`, `region`, and `local` int limits in 0..1024. Omitted limits stay vanilla. |
+| `caps` | 4 | Sets a claimed category's natural mob caps once per level tick before filtering chunks. Region limits apply only while a level's players are far enough apart to be in several regions. Select this op explicitly with `provider_claim_ops`. | The little-endian op ID, then one nameless binary NBT compound: `world` (long), `category` (namespaced string), `count`, `global`, `region` and `local` (ints), and `regional` (byte). | Byte `0` for vanilla, or a nameless binary NBT compound of optional `global`, `region`, and `local` int limits in 0..1024. Omitted limits stay vanilla. |
 | `raid_wave` | 5 | Claim `minecraft:raid`. Called once after a wave picks its spawn block, before vanilla draws the composition. Delegation returns the vanilla marker; faults and invalid answers fall back to vanilla. A skip counts one wave and keeps the normal countdown. A replacement is validated in full against the wave's per-type limits, including the riders the server adds and mounts. The server keeps raid state, captains, and wave bookkeeping. | The little-endian op ID, then one nameless binary NBT compound: `world` (long), `raid`, `wave` (one-based), `difficulty` and `omen` (ints), `bonus` (byte), `pos` (XYZ int array), and `limits` (int array in vindicator, evoker, pillager, witch, ravager order, including riders). | Byte `0` for vanilla, byte `1` to skip, or byte `2` followed by one or more nine-byte records: one raider type index in limits order, then little-endian f32 X and Z offsets in [0, 1) relative to the spawn block. Y stays at the vanilla spawn height. |
 
 ## combat
@@ -128,7 +128,7 @@ Block behavior, for vanilla and custom blocks. A claim's target is one block's I
 
 ## loot
 
-Loot table rolls.
+Rolls of the loot table a claim names.
 
 | ID | Since | Scope | Feature | Exclusive |
 | --- | --- | --- | --- | --- |
@@ -136,7 +136,7 @@ Loot table rolls.
 
 | Op | ID | Does | Input | Output |
 | --- | --- | --- | --- | --- |
-| `roll` | 0 | Rolls a loot table. | The op ID, then an NBT compound: `table`, `seed` and the loot context. | An NBT list of item stacks. |
+| `roll` | 0 | Called after vanilla rolls the table. On failure the host uses vanilla's stacks. | The op ID, then a nameless binary NBT compound: `table` (string), `seed` and `world` (longs), `luck` (float) and, where the roll has them, `origin`, `tool`, `state`, `damage_type` and the entities of the loot context by their vanilla names. | A nameless binary NBT list of saved item stacks. An empty list drops nothing. |
 
 ## recipes
 
