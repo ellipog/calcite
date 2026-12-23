@@ -50,7 +50,7 @@ import std.pool.{workers}
 import std.time.{Instant}
 import world.uuids.{uuid_of}
 import world.event_source.{EventSource, Landing}
-import world.brain.{Behavior, Deed, GlobalPos, activity_name, ITEM, MEMORY_HUNTED_RECENTLY, MEMORY_HURT_BY, MEMORY_HURT_BY_ENTITY, MEMORY_INTERACTION_TARGET, MEMORY_LOOK_TARGET, MEMORY_NEAREST_LIVING_ENTITIES, MEMORY_NEAREST_VISIBLE_PLAYER, MEMORY_WALK_TARGET, SENSOR_FOOD_TEMPTATIONS, Told, Near, OTHER, PLAYER, Tracker}
+import world.brain.{Behavior, Deed, GlobalPos, activity_name, ITEM, MEMORY_HUNTED_RECENTLY, MEMORY_HURT_BY, MEMORY_HURT_BY_ENTITY, MEMORY_INTERACTION_TARGET, MEMORY_LOOK_TARGET, MEMORY_NEAREST_LIVING_ENTITIES, MEMORY_NEAREST_VISIBLE_PLAYER, MEMORY_WALK_TARGET, Told, Near, OTHER, PLAYER, Tracker}
 import world.clip.{BlockHit, border_collides, box_within_border, clip_collider, clip_including_border, widest_border}
 import world.collision.{Aabb, CollisionBlocks}
 import world.push_ups.{lift_by, shape_bounds}
@@ -495,6 +495,31 @@ pub struct RiderTaken {
     pub player: i32
     pub from: (f64, f64, f64, f32, f32)
     pub to: (f64, f64, f64, f32, f32)
+}
+
+/// Riders of one entity still to be given their share of its fall, the last first (CAL-3050): how far it fell, the
+/// modifier and whether it's a stalagmite's.
+pub struct FallShare {
+    pub riders: List<i32>
+    pub fell: f64
+    pub modifier: f32
+    pub stalagmite: bool
+}
+
+impl FallShare {
+    pub fn new(riders: own List<i32>, fell: f64, modifier: f32, stalagmite: bool) -> FallShare {
+        var last_first = riders
+        last_first.reverse()
+        return FallShare { riders: last_first, fell: fell, modifier: modifier, stalagmite: stalagmite }
+    }
+}
+
+// What's left of taking a group along, `command_moved`: what rides an entity, then the entity itself, to an X,
+// Y, Z, yaw and pitch, and a player among them.
+enum MoveLeft {
+    Riders(i32, (f64, f64, f64, f32, f32))
+    Itself(i32, (f64, f64, f64, f32, f32))
+    Player(RiderTaken)
 }
 
 /// What a command's teleport of an entity that isn't a player did (CAL-165): where it is, how it
@@ -5568,6 +5593,18 @@ impl Entities {
         }
     }
 
+    /// The UUID of the owner, if any, of the projectile `id`, here or just gone, as one that breaks
+    /// as it hits is by the time what it hit is dealt with.
+    pub fn shot_by(self, id: i32) -> (i64, i64)? {
+        if self.at.contains(id) { return self.projectile_owner(id).1 }
+        // One just gone is among the last of them.
+        for i in (0usize..self.gone_sources.len()).rev() {
+            let (source, _, _) = self.gone_sources[i]
+            if source.id == id { return source.owner }
+        }
+        return none
+    }
+
     // Whether this effect can have an owner, even if it has none yet.
     pub fn effect_owner(self, id: i32) -> (bool, (i64, i64)?) {
         let i = self.at.get(id) else return (false, none)
@@ -8630,6 +8667,8 @@ impl Entities {
     /// a baby's, its biome's own there, `getValue(schedule, position())` (CAL-780).
     pub fn add_mob_scheduled(mut self, m: own Mob, here: (i32, i32)?) {
         var mob = m
+        // The level's `mob_drops`, should it die before its first turn (CAL-2872).
+        mob.mob_drops = self.mob_drops
         // A villager's brain goes by its schedule from the game time it's made at,
         // `registerBrainGoals` (CAL-160), where it is (CAL-780).
         let (adult, baby) = here ?? (self.villager_activity, self.baby_activity)
@@ -10986,6 +11025,14 @@ impl Entities {
         if self.journaling { self.journal_arrived.insert(k) }
         // A level with no saved entities behind it, as some tests have, keeps no list of accessible chunks.
         if self.accessible == none or not self.chunk_accessible(k) { self.arrived_closed.push(k) }
+    }
+
+    // The entity `id` got on something or off it, so it's saved with another entity than before, or by
+    // itself, and that can be in another chunk: as if it had come into that one (CAL-2977).
+    fn note_rides(mut self, id: i32) {
+        let key = self.section_of.get(self.root_vehicle(id)) else return
+        if self.journaling { self.journal_moved.insert(section_chunk(key).pack()) }
+        self.note_arrived(id, key)
     }
 
     /// Passengers are saved with their root vehicle, which can be in another chunk.
@@ -13426,6 +13473,8 @@ impl Entities {
         if r.vehicle != none {
             self.stop_riding(rider)
         }
+        // Where it's been saved up to now.
+        self.journal_item_transfer(rider)
         if self.at.contains(rider) {
             let i = self.at[rider]
             if let held_bx = self.take_live_row(i) {
@@ -13462,6 +13511,7 @@ impl Entities {
         vb.passengers.push(rider)
         self.now_carries(vehicle)
         self.put_riding_body(vehicle, vb)
+        self.note_rides(rider)
         self.share_riders(vehicle)
         self.ghast_rides(vehicle, true, was_empty)
         self.horse_turns_rider(rider, vehicle)
@@ -13615,6 +13665,8 @@ impl Entities {
             let off = self.off_from(vehicle, rider, gone, present)
             self.refresh_player_rider(vehicle)
             self.players_off.push(off)
+            // With only the player on it, it was saved with them up to now (CAL-2977).
+            self.note_rides(vehicle)
             return
         }
         // An ender dragon's part too, which `ride` put on something, off it, but not put where it
@@ -13627,6 +13679,8 @@ impl Entities {
         rb.boarding_cooldown = 60
         let removed = rb.removed
         self.put_riding_body(rider, rb)
+        self.journal_item_transfer(vehicle)
+        self.note_rides(rider)
         if rider_carries {
             if not self.cart_ids.is_empty() {
                 self.place_dirty = true
@@ -16423,25 +16477,46 @@ impl Entities {
     // a projectile or primed TNT, of what has no update interval, a cloud, an end crystal or a
     // leash knot, and of an ender dragon dying. None where it isn't here or is gone.
     fn command_moved(mut self, id: i32, x: f64, y: f64, z: f64, relatives: i32, y_rot: f32, x_rot: f32) -> CommandTaken? {
-        let v = self.body_at(id) else return none
-        if v.removed {
-            return none
-        }
-        for p in v.passengers {
-            let r = self.body_at(p) else {
-                // A player riding it, whose body the network keeps, taken along by it (CAL-492).
-                if self.riding_player(p) != none {
-                    self.riders_taken.push(RiderTaken { player: p, from: (v.x, v.y, v.z, v.y_rot, v.x_rot), to: (x, y, z, y_rot, x_rot) })
-                }
-                continue
+        var taken: CommandTaken? = none
+        // What's left to do, the next one last: a call for each rider on top of the other would run out of
+        // stack in a tall stack (CAL-3050).
+        var left = List<MoveLeft>()
+        left.push(MoveLeft.Riders(id, (x, y, z, y_rot, x_rot)))
+        while let next = left.pop() {
+            match next {
+                MoveLeft.Riders(at, to) => {
+                    let v = self.body_at(at) else continue
+                    if v.removed { continue }
+                    left.push(MoveLeft.Itself(at, to))
+                    for k in 0..v.passengers.len() {
+                        let p = v.passengers[v.passengers.len() - 1 - k]
+                        let r = self.body_at(p) else {
+                            // A player riding it, whose body the network keeps, taken along by it (CAL-492).
+                            if self.riding_player(p) != none {
+                                left.push(MoveLeft.Player(RiderTaken { player: p, from: (v.x, v.y, v.z, v.y_rot, v.x_rot), to: to }))
+                            }
+                            continue
+                        }
+                        let (tx, ty, tz, t_y_rot, t_x_rot) = to
+                        let p_y_rot = t_y_rot + (if relatives & 8 != 0 { 0.0f32 } else { r.y_rot - v.y_rot })
+                        let p_x_rot = t_x_rot + (if relatives & 16 != 0 { 0.0f32 } else { r.x_rot - v.x_rot })
+                        let px = tx + (if relatives & 1 != 0 { 0.0 } else { r.x - v.x })
+                        let py = ty + (if relatives & 2 != 0 { 0.0 } else { r.y - v.y })
+                        let pz = tz + (if relatives & 4 != 0 { 0.0 } else { r.z - v.z })
+                        left.push(MoveLeft.Riders(p, (px, py, pz, p_y_rot, p_x_rot)))
+                    }
+                },
+                MoveLeft.Player(rider) => self.riders_taken.push(rider),
+                // The last one is `id` itself.
+                MoveLeft.Itself(at, to) => taken = self.moved_alone(at, to, relatives),
             }
-            let p_y_rot = y_rot + (if relatives & 8 != 0 { 0.0f32 } else { r.y_rot - v.y_rot })
-            let p_x_rot = x_rot + (if relatives & 16 != 0 { 0.0f32 } else { r.x_rot - v.x_rot })
-            let px = x + (if relatives & 1 != 0 { 0.0 } else { r.x - v.x })
-            let py = y + (if relatives & 2 != 0 { 0.0 } else { r.y - v.y })
-            let pz = z + (if relatives & 4 != 0 { 0.0 } else { r.z - v.z })
-            _ = self.command_moved(p, px, py, pz, relatives, p_y_rot, p_x_rot)
         }
+        return taken
+    }
+
+    // `command_moved` of the entity `id` alone, to `to`, its X, Y, Z, yaw and pitch.
+    fn moved_alone(mut self, id: i32, to: (f64, f64, f64, f32, f32), relatives: i32) -> CommandTaken? {
+        let (x, y, z, y_rot, x_rot) = to
         let i = self.at[id]
         let e_bx = self.take_live_row(i) else return none
         let e = unbox_entity(e_bx)
@@ -31021,14 +31096,24 @@ impl Entities {
         let id = a.living.body.id
         // Every player where any sensor that reads what's near is due; the mobs and stands its box
         // meets only where one reads the whole box, else those its memories hold (CAL-2665).
-        let scan_all = a.box_sensor_due() or a.reads_everyone() or self.everyone
-        // FollowTemptation needs the player on the tick the food sensor finds them.
-        let need_all_players = scan_all or a.living_sensor_due() or a.species == ALLAY or a.species == WARDEN or a.species == GOAT or nautilus_kind(a.species) or (not players.is_empty() and a.with_live_brain(|brain| brain.sensor_soon(SENSOR_FOOD_TEMPTATIONS)) == some(true))
+        let (box_due, living_due, tempting_due) = a.sensors_due()
+        let scan_all = box_due or a.reads_everyone() or self.everyone
+        let need_all_players = scan_all or living_due or a.species == ALLAY or a.species == WARDEN or a.species == GOAT or nautilus_kind(a.species)
+        // FollowTemptation needs the player on the tick the food sensor finds them, so where that's
+        // all that's due, only those who hold its food (CAL-2729).
+        var tempters = List<usize>()
+        if tempting_due and not need_all_players {
+            for pi in 0..players.len() {
+                if a.may_tempt(players[pi]) {
+                    tempters.push(pi)
+                }
+            }
+        }
         let shared_nl = a.nearest_living_shared()
         let scalars = a.watched_scalar()
         let wu = a.watched_uuids()
         let nl_len = if let nl = shared_nl { nl.value.len() } else { 0usize }
-        if not need_all_players and a.living.last_damage == none and a.living.hurt_by_mob == none {
+        if not need_all_players and tempters.is_empty() and a.living.last_damage == none and a.living.hurt_by_mob == none {
             if nl_len == 0usize and scalars.is_empty() and wu.is_empty() {
                 return List<Shared<Near>>()
             }
@@ -31150,6 +31235,12 @@ impl Entities {
         var placed = List<usize>()
         for wid in watched_player_ids {
             if let pi = self.player_index(wid, players) {
+                placed.push(pi)
+                out.push(self.player_near_of(pi, players, a.species, kind, tags))
+            }
+        }
+        for pi in tempters {
+            if not placed.contains(pi) {
                 placed.push(pi)
                 out.push(self.player_near_of(pi, players, a.species, kind, tags))
             }
@@ -32671,15 +32762,20 @@ impl Entities {
     /// tridents with `noPhysics`) in section order whose bounding box intersects `b`, as its
     /// `EventSource` for `GameEvent.BLOCK_ACTIVATE`.
     pub fn first_arrow_in(self, b: Aabb) -> EventSource? {
+        let found = self.arrows_in(b)
+        return if found.is_empty() { none } else { some(found[0]) }
+    }
+
+    /// Every arrow `first_arrow_in` would take, in the same order.
+    pub fn arrows_in(self, b: Aabb) -> List<EventSource> {
+        var out = List<EventSource>()
         for other in self.found(b, -1, 16) {
             let e = self.stores[self.source(self.at[other])].rows[self.offset[self.at[other]]] else continue
             if let Entity.Arrow(a) = e.value {
-                if not a.body.removed {
-                    return some(a.body.event_source(a.owner))
-                }
+                if not a.body.removed { out.push(a.body.event_source(a.owner)) }
             }
         }
-        return none
+        return out
     }
 
     /// Where the arrows are that aren't gone, which a wooden button's tick looks for in its shape
@@ -34327,7 +34423,7 @@ impl Entities {
                         kept.clear()
                         kept_after.clear()
                     }
-                    self.shove_pass_fall(lf, f, mut blocks, codecs, riders, pf, pm, ps, mut sounds, leave_bed)
+                    self.shove_pass_fall(lf, f, mut blocks, codecs, FallShare.new(riders.copy(), pf, pm, ps), mut sounds, leave_bed)
                     continue
                 }
             }
@@ -34354,9 +34450,16 @@ impl Entities {
 
     // Synchronous `propagateFallToPassengers` for non-player passengers during `Entities.shove`
     // (CAL-1464), so fall sounds play at the passenger's pre-shove position before subsequent
-    // pushed entities move in the same `piston_push`/`lid_push` loop.
-    fn shove_pass_fall<B: CollisionBlocks + Warding, S: Wearing>(mut self, lf: LivingFacts, f: Facts, blocks: mut B, codecs: S, riders: List<i32>, fell: f64, modifier: f32, stalagmite: bool, sounds: mut List<EntitySound>, leave_bed: WakeBedWriter<B, Entities>?) {
-        for rider in riders {
+    // pushed entities move in the same `piston_push`/`lid_push` loop. What's left is kept in a list, as a
+    // call for each on top of the other would run out of stack in a tall group (CAL-3050).
+    fn shove_pass_fall<B: CollisionBlocks + Warding, S: Wearing>(mut self, lf: LivingFacts, f: Facts, blocks: mut B, codecs: S, share: own FallShare, sounds: mut List<EntitySound>, leave_bed: WakeBedWriter<B, Entities>?) {
+        var left = List<FallShare>()
+        left.push(share)
+        while let next = left.pop() {
+            var rest = next
+            let rider = rest.riders.pop() else continue
+            let (fell, modifier, stalagmite) = (rest.fell, rest.modifier, rest.stalagmite)
+            left.push(rest)
             if not self.at.contains(rider) {
                 continue
             }
@@ -34399,9 +34502,7 @@ impl Entities {
                     if is_cat {
                         self.place_dirty = true
                     }
-                    for (pf, pm, ps) in sub_falls {
-                        self.shove_pass_fall(lf, f, mut blocks, codecs, sub_riders, pf, pm, ps, mut sounds, leave_bed)
-                    }
+                    while let (pf, pm, ps) = sub_falls.pop() { left.push(FallShare.new(sub_riders.copy(), pf, pm, ps)) }
                 },
                 Entity.Stand(__sb438) => {
                     let s_held = unbox_stand(__sb438)
@@ -34427,14 +34528,12 @@ impl Entities {
                     stand.living.shown = kept
                     stand.living.shown_after = kept_after
                     self.stores[self.home[ri]].rows[self.offset[ri]] = some(box_entity(Entity.Stand(box_stand(stand))))
-                    for (pf, pm, ps) in sub_falls {
-                        self.shove_pass_fall(lf, f, mut blocks, codecs, sub_riders, pf, pm, ps, mut sounds, leave_bed)
-                    }
+                    while let (pf, pm, ps) = sub_falls.pop() { left.push(FallShare.new(sub_riders.copy(), pf, pm, ps)) }
                 },
                 other => {
                     let sub_riders = body_of(other).passengers.copy()
                     self.stores[self.home[ri]].rows[self.offset[ri]] = some(box_entity(other))
-                    self.shove_pass_fall(lf, f, mut blocks, codecs, sub_riders, fell, modifier, stalagmite, mut sounds, leave_bed)
+                    left.push(FallShare.new(sub_riders, fell, modifier, stalagmite))
                 },
             }
         }
@@ -35169,7 +35268,7 @@ impl Entities {
             target.age = source.age
         }
         if self.noting and moving > 0 {
-            self.item_notes.push(ItemNote { what: CHANGE_ITEM_JOINED, at: (floor(target.body.x), floor(target.body.y), floor(target.body.z)), item: source.body.uuid, into: target.body.uuid, stack: counted(target.stack, moving) })
+            self.item_notes.push(ItemNote { what: CHANGE_ITEM_JOINED, at: (floor(target.body.x), floor(target.body.y), floor(target.body.z)), item: source.body.uuid, other: target.body.uuid, stack: counted(target.stack, moving) })
         }
         let empty = source.is_empty()
         if empty {

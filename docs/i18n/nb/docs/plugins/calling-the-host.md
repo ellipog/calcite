@@ -37,7 +37,7 @@ pub fn count(ctx: GlobalCtx) ! AbiError {
 }
 ```
 
-`random_u64` leser en strøm som hosten gir en deterministisk seed. Dermed velger `--replay` den samme spilleren. Bruk denne strømmen i stedet for systemets tilfeldige tall til alt som endrer spillet.
+`random_u64` leser en strøm som hosten gir et deterministisk seed. Dermed velger `--replay` den samme spilleren. Bruk denne strømmen i stedet for systemets tilfeldige tall til alt som endrer spillet.
 
 ## Kjerne {#core}
 

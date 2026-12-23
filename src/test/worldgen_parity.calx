@@ -1,0 +1,305 @@
+/// World generation parity fixes:
+/// 1. `RandomizedIntStateProvider.getState`: where the provider's whole `min_inclusive..max_inclusive`
+///    range has a value above the target `IntegerProperty`'s greatest or the one just below its least,
+///    return the source state unchanged without sampling `values` (vanilla checks the whole range and
+///    logs an error). A range with only values further below fails, as vanilla throws there.
+/// 2. `StatePropertiesPredicate.RangedMatcher` for `matching_fluids`: a map value for `"source"`
+///    (`{}`, `{"min":"true"}`, `{"max":"false"}`) must match by boolean range, not make the
+///    predicate fail to match every state. A bound that isn't a value of the property matches nothing,
+///    and one that isn't a string fails to read.
+/// 3. `FixedPlacement.CODEC`: `positions` wraps `BlockPos.CODEC.listOf()` in
+///    `ExtraCodecs.nonEmptyList`, so an empty list must fail to read.
+module test.worldgen_parity
+
+import json.tree.{Json, parse}
+import pack.data.{Data, Place}
+import pack.vanilla.{vanilla_jar, vanilla_only}
+import random.any.{AnyRandom}
+import random.taped.{TapedRandom}
+import registry.load.{load_registries}
+import registry.registries.{Registries}
+import registry.registry.{Registry}
+import resources.identifier.{Identifier}
+import rig.nbt.{load_language}
+import server.log.{Entry}
+import std.zip.{Zip}
+import world.chunk.{BlockStates}
+import worldgen.biome_manager.{Zoom}
+import worldgen.facts.{Facts}
+import worldgen.features.{Catalog}
+import worldgen.predicates.{Readers, read_pred, read_state, test_region}
+import worldgen.providers.{GenContext}
+import worldgen.region.{Region, RegionChunk}
+import worldgen.state_providers.{Providers, get_state}
+import worldgen.survive.{Env}
+import worldgen.terrain.{Filled}
+
+fn check(cond: bool, msg: String) {
+    if not cond {
+        panic(msg)
+    }
+}
+
+struct Loaded {
+    zip: Data
+    registries: Registries
+    facts: Facts
+}
+
+fn load_data() -> Loaded {
+    var logs = List<Entry>()
+    let jar = vanilla_jar(String("oracle/jars/server-26.4.1.jar"))!
+    let resources = vanilla_only(jar)
+    let lang = load_language()!
+    let registries: Registries = load_registries(resources, some(lang), mut logs) ?? panic("registries didn't load")
+    let bi = registries.find_builtin(String("block"))!
+    let fi = registries.find_builtin(String("fluid"))!
+    let facts = Facts.new(registries.builtin[bi].copy(), registries.builtin[fi].copy(), BlockStates.new([1], [1], 1))!
+    return Loaded { zip: Data.of_zip(vanilla_jar(String("oracle/jars/server-26.4.1.jar"))!), registries: registries, facts: facts }
+}
+
+fn plain_biome_registry() -> Registry {
+    var r = Registry.new(Identifier { namespace: "minecraft", path: "worldgen/biome" }, true)
+    r.add(Identifier { namespace: "minecraft", path: "plains" }, some(0))
+    return r
+}
+
+fn readers(d: Loaded) -> Readers {
+    let bi = d.registries.find_builtin(String("block"))!
+    let fi = d.registries.find_builtin(String("fluid"))!
+    return Readers {
+        blocks: d.registries.builtin[bi].copy(),
+        fluids: d.registries.builtin[fi].copy(),
+        biomes: plain_biome_registry(),
+    }
+}
+
+fn make_test_region(f: Facts) -> Region {
+    let sections = 4
+    let min_y = 0
+    let height = sections * 16
+    var chunks = List<RegionChunk>()
+    var biomes = List<Shared<List<i32>>>()
+    for _ in 0..9 {
+        var marked = List<List<u16>>()
+        for _ in 0..sections {
+            marked.push(List<u16>())
+        }
+        let filled = Filled {
+            min_y: min_y,
+            height: height,
+            states: [u16.wrap(f.ids.air_state); usize.wrap(sections * 4096)],
+            ocean_floor: [min_y; 256],
+            world_surface: [min_y; 256],
+            marked: marked,
+        }
+        chunks.push(RegionChunk.live(f, filled))
+        biomes.push(Shared([0; usize.wrap(sections * 64)]))
+    }
+    let zoom = Zoom { chunk_x: 0, chunk_z: 0, min_y: min_y, height: height, seed: 1, chunks: biomes }
+    return Region.around(0, 0, chunks, zoom, 1, 63, AnyRandom.of(true, 99999i64))
+}
+
+fn test_env(f: Facts) -> Env {
+    return Env { facts: f.copy(), ctx: GenContext { min_y: 0, depth: 64, sea: 63 }, sky_light: true, gen_depth: 64 }
+}
+
+fn provider_index(ps: mut Providers, d: Loaded, f: Facts, rd: Readers, json: str) -> usize {
+    let value = parse(String(json)) ?? panic("provider JSON did not parse")
+    return match ps.read(d.zip, f, rd, value) {
+        ok(i) => i,
+        err(e) => panic("provider failed to read: {e}"),
+    }
+}
+
+fn state_of(e: Env, ps: Providers, r: Region, rand: mut TapedRandom, p: usize) -> u32 {
+    return match get_state(e, ps, r, mut rand, p, 8, 10, 8) {
+        ok(s) => s,
+        err(_) => panic("state provider failed"),
+    }
+}
+
+fn fails_with(e: Env, ps: Providers, r: Region, p: usize) -> String {
+    var rand = TapedRandom.new(404i64)
+    return match get_state(e, ps, r, mut rand, p, 8, 10, 8) {
+        ok(s) => "state {s}",
+        err(thrown) => thrown.exception.copy(),
+    }
+}
+
+fn decoded_state(f: Facts, json: str) -> u32 {
+    let value = parse(String(json)) ?? panic("state JSON did not parse")
+    return match read_state(f, value) {
+        ok(s) => s,
+        err(e) => panic("state failed to decode: {e}"),
+    }
+}
+
+fn pred_matches(e: Env, r: Region, f: Facts, rd: Readers, json: str, x: i32, y: i32, z: i32) -> bool {
+    return text_matches(e, r, f, rd, String(json), x, y, z)
+}
+
+fn text_matches(e: Env, r: Region, f: Facts, rd: Readers, json: String, x: i32, y: i32, z: i32) -> bool {
+    let value = parse(json) ?? panic("predicate JSON did not parse")
+    let pred = match read_pred(f, rd, value) {
+        ok(p) => p,
+        err(problem) => panic("predicate failed to read: {problem}"),
+    }
+    return match test_region(e, r, pred, x, y, z) {
+        ok(v) => v,
+        err(_) => panic("predicate test failed"),
+    }
+}
+
+fn pack_data(files: List<(str, str)>) -> Data {
+    var out = List<(String, Place)>()
+    for (path, text) in files {
+        out.push((String(path), Place.Bytes(String(text).to_bytes())))
+    }
+    return Data.new(List<Zip>(), out)
+}
+
+fn test_randomized_int_validation(d: Loaded) {
+    let f = d.facts.copy()
+    let rd = readers(d)
+    let e = test_env(f)
+    let r = make_test_region(f)
+    var ps = Providers.new()
+    let base_json = #"{"id":"minecraft:oak_leaves","properties":{"distance":"3","persistent":"false","waterlogged":"false"}}"#
+    let base = decoded_state(f, base_json)
+
+    // Constant 8 is outside oak_leaves' distance range 1..7: vanilla returns the source state.
+    let bad_const = provider_index(mut ps, d, f, rd, #"{"type":"minecraft:randomized_int","source":{"id":"minecraft:oak_leaves","properties":{"distance":"3","persistent":"false","waterlogged":"false"}},"property":"distance","values":8}"#)
+    var rand_const = TapedRandom.new(101i64)
+    let got_const = state_of(e, ps, r, mut rand_const, bad_const)
+    check(got_const == base, "randomized_int constant outside property range must leave source state unchanged")
+
+    // A uniform range 1..8 includes unsupported distance 8: vanilla checks the whole range,
+    // returns the source state and does not draw from the random source.
+    let bad_range = provider_index(mut ps, d, f, rd, #"{"type":"minecraft:randomized_int","source":{"id":"minecraft:oak_leaves","properties":{"distance":"3","persistent":"false","waterlogged":"false"}},"property":"distance","values":{"type":"minecraft:uniform","min_inclusive":1,"max_inclusive":8}}"#)
+    var rand = TapedRandom.new(202i64)
+    var fresh = TapedRandom.new(202i64)
+    let got_range = state_of(e, ps, r, mut rand, bad_range)
+    check(got_range == base, "randomized_int partly unsupported range must leave source state unchanged")
+    check(rand.next_int_below(16) == fresh.next_int_below(16), "randomized_int unsupported range must not sample values")
+
+    // -5..0 has the value just below the least, so it's the source state too.
+    let to_zero = provider_index(mut ps, d, f, rd, #"{"type":"minecraft:randomized_int","source":{"id":"minecraft:oak_leaves","properties":{"distance":"3","persistent":"false","waterlogged":"false"}},"property":"distance","values":{"type":"minecraft:uniform","min_inclusive":-5,"max_inclusive":0}}"#)
+    var rand_zero = TapedRandom.new(202i64)
+    var fresh_zero = TapedRandom.new(202i64)
+    check(state_of(e, ps, r, mut rand_zero, to_zero) == base, "randomized_int range up to just below the least must leave source state unchanged")
+    check(rand_zero.next_int_below(16) == fresh_zero.next_int_below(16), "randomized_int range up to just below the least must not sample values")
+
+    // Only values further below: vanilla's check misses them, and setting the property throws.
+    let below = provider_index(mut ps, d, f, rd, #"{"type":"minecraft:randomized_int","source":{"id":"minecraft:oak_leaves","properties":{"distance":"3","persistent":"false","waterlogged":"false"}},"property":"distance","values":-1}"#)
+    check(fails_with(e, ps, r, below) == "IllegalArgumentException", "randomized_int constant -1 must fail")
+    let all_below = provider_index(mut ps, d, f, rd, #"{"type":"minecraft:randomized_int","source":{"id":"minecraft:oak_leaves","properties":{"distance":"3","persistent":"false","waterlogged":"false"}},"property":"distance","values":{"type":"minecraft:uniform","min_inclusive":-5,"max_inclusive":-1}}"#)
+    check(fails_with(e, ps, r, all_below) == "IllegalArgumentException", "randomized_int range far below the least must fail")
+
+    // A supported range still samples and sets the property.
+    let good = provider_index(mut ps, d, f, rd, #"{"type":"minecraft:randomized_int","source":{"id":"minecraft:oak_leaves","properties":{"distance":"3","persistent":"false","waterlogged":"false"}},"property":"distance","values":5}"#)
+    var rand_good = TapedRandom.new(303i64)
+    let got_good = state_of(e, ps, r, mut rand_good, good)
+    let want = decoded_state(f, #"{"id":"minecraft:oak_leaves","properties":{"distance":"5","persistent":"false","waterlogged":"false"}}"#)
+    check(got_good == want, "randomized_int supported value must set the property")
+}
+
+fn test_matching_fluids_source_range(d: Loaded) {
+    let f = d.facts.copy()
+    let rd = readers(d)
+    let e = test_env(f)
+    var r = make_test_region(f)
+    let water = f.default_state(f.named_block(String("water"))!)
+    let flowing = f.with_name(water, String("level"), String("1"))!
+    check(f.is_water(water) and f.is_source(water), "water default state must be a source")
+    check(f.is_water(flowing) and not f.is_source(flowing), "water level 1 must be flowing")
+    _ = r.set_block(f, 4, 10, 4, water, 2)
+    _ = r.set_block(f, 5, 10, 4, flowing, 2)
+
+    // Exact matchers still work.
+    check(pred_matches(e, r, f, rd, #"{"type":"minecraft:matching_fluids","fluids":"minecraft:water","state":{"source":"true"}}"#, 4, 10, 4), "source=true must match source water")
+    check(not pred_matches(e, r, f, rd, #"{"type":"minecraft:matching_fluids","fluids":"minecraft:water","state":{"source":"true"}}"#, 5, 10, 4), "source=true must not match flowing water")
+
+    // An empty range for source matches either value.
+    let any_src = #"{"type":"minecraft:matching_fluids","fluids":"minecraft:water","state":{"source":{}}}"#
+    check(pred_matches(e, r, f, rd, any_src, 4, 10, 4), "source with an empty range must match source water")
+    check(pred_matches(e, r, f, rd, any_src, 5, 10, 4), "source with an empty range must match flowing water")
+
+    // min=true allows only true; max=false allows only false.
+    let min_true = #"{"type":"minecraft:matching_fluids","fluids":"minecraft:water","state":{"source":{"min":"true"}}}"#
+    check(pred_matches(e, r, f, rd, min_true, 4, 10, 4), "source min=true must match source water")
+    check(not pred_matches(e, r, f, rd, min_true, 5, 10, 4), "source min=true must not match flowing water")
+    let max_false = #"{"type":"minecraft:matching_fluids","fluids":"minecraft:water","state":{"source":{"max":"false"}}}"#
+    check(not pred_matches(e, r, f, rd, max_false, 4, 10, 4), "source max=false must not match source water")
+    check(pred_matches(e, r, f, rd, max_false, 5, 10, 4), "source max=false must match flowing water")
+
+    // Contradictory range matches nothing.
+    let contradictory = #"{"type":"minecraft:matching_fluids","fluids":"minecraft:water","state":{"source":{"min":"true","max":"false"}}}"#
+    check(not pred_matches(e, r, f, rd, contradictory, 4, 10, 4), "contradictory source range must not match source")
+    check(not pred_matches(e, r, f, rd, contradictory, 5, 10, 4), "contradictory source range must not match flowing")
+
+    // The source has level 8 and the flowing water beside it 7. A bound that isn't a level matches
+    // neither, even where every level is on its right side. A JSON null is no bound.
+    for (state, still, moving) in [
+        (#"{"level":"8"}"#, true, false),
+        (#"{"level":{"max":"7"}}"#, false, true),
+        (#"{"level":{"min":"+1","max":"8"}}"#, true, true),
+        (#"{"level":{"max":"9"}}"#, false, false),
+        (#"{"level":{"min":"0"}}"#, false, false),
+        (#"{"level":{"min":null}}"#, true, true),
+        (#"{"source":{"min":null}}"#, true, true),
+        (#"{"source":{"min":"yes"}}"#, false, false),
+        (#"{"source":{"min":"false","max":"true"}}"#, true, true),
+        (#"{"falling":{}}"#, false, false),
+    ] {
+        let json = "\{\"type\":\"minecraft:matching_fluids\",\"fluids\":\"minecraft:water\",\"state\":{state}\}"
+        check(text_matches(e, r, f, rd, json, 4, 10, 4) == still, "{state} on source water")
+        check(text_matches(e, r, f, rd, json, 5, 10, 4) == moving, "{state} on flowing water")
+    }
+
+    // Values and bounds are strings.
+    for state in [
+        #"{"source":true}"#,
+        #"{"source":[]}"#,
+        #"{"source":null}"#,
+        #"{"source":{"min":true}}"#,
+        #"{"level":8}"#,
+        #"{"level":{"max":8}}"#,
+        #"{"falling":true}"#,
+    ] {
+        let json = "\{\"type\":\"minecraft:matching_fluids\",\"fluids\":\"minecraft:water\",\"state\":{state}\}"
+        let value = parse(json) ?? panic("predicate JSON did not parse")
+        match read_pred(f, rd, value) {
+            ok(_) => panic("{state} must fail to read"),
+            err(_) => {},
+        }
+    }
+}
+
+fn test_fixed_placement_non_empty(d: Loaded) {
+    let f = d.facts.copy()
+    let rd = readers(d)
+    let pf_data = pack_data([
+        ("data/test/worldgen/feature/noop.json", #"{"type":"minecraft:no_op","config":{}}"#),
+        ("data/test/worldgen/placed_feature/empty_fixed.json", #"{"feature":"test:noop","placement":[{"type":"minecraft:fixed_placement","positions":[]}]}"#),
+        ("data/test/worldgen/placed_feature/ok_fixed.json", #"{"feature":"test:noop","placement":[{"type":"minecraft:fixed_placement","positions":[[0,0,0]]}]}"#),
+    ])
+    var cat = Catalog.new()
+    let empty = match cat.read_placed(pf_data, f, rd, Json.Str(String("test:empty_fixed"))) {
+        ok(_) => String(),
+        err(problem) => problem.copy(),
+    }
+    check(empty.contains("List must have contents"), "fixed_placement with empty positions must fail with 'List must have contents', got: {empty}")
+    match cat.read_placed(pf_data, f, rd, Json.Str(String("test:ok_fixed"))) {
+        ok(_) => {},
+        err(e) => panic("fixed_placement with one position must load: {e}"),
+    }
+}
+
+pub fn main() {
+    let d = load_data()
+    test_matching_fluids_source_range(d)
+    test_fixed_placement_non_empty(d)
+    test_randomized_int_validation(d)
+    println("ok")
+}

@@ -133,7 +133,7 @@ export const SERVER_ZH: ServerDict = {
 				done: '全部 {total} 用时 {s} 秒',
 				again: '重新生成',
 				clock: '{s} 秒',
-				caption: '每个方格对应基准测试的 {total} 个俯视区块（每点一个区块），按各服务端在同一台机器（{cpu}、{passes} 轮中位数）上的实测速率实时填充：Calcite 与 Pumpkin 为 Minecraft 26.4.1，Java 服务端为 26.3。',
+				caption: '每个方格对应基准测试的 {total} 个俯视区块（每点一个区块），按各服务端在同一台机器（{cpu}、{passes} 轮中位数）上的实测速率实时填充：Calcite 为 Minecraft 26.4.1，Pumpkin 为 26.4，Java 服务端为 26.3。',
 				captionPacks: '每个方格对应启用 Terralith 与 Terratonic 时的 {total} 个俯视区块（每点一个区块），按各服务端在同一台机器（{cpu}、Minecraft 26.3、{passes} 轮中位数）上的实测速率实时填充。',
 				aria: '{name}：{threads} 下每秒 {v} 个区块',
 			},
@@ -207,7 +207,7 @@ export const SERVER_ZH: ServerDict = {
 			cols: ['线程数', 'Calcite', 'C2ME', 'Paper', '原版', 'Calcite CPU（秒）'],
 			memCol: 'Calcite 内存（MiB）',
 			pointsLeftVanilla: [
-				'不加载数据包的原版地形，使用 C2ME 的种子 {seed}（Linux 下严格单进程轮换 {passes} 轮取中位数）。Calcite 与 Pumpkin 运行于 Minecraft 26.4.1；Java 服务端基线为同机 26.3 数据。',
+				'不加载数据包的原版地形，使用 C2ME 的种子 {seed}（Linux 下严格单进程轮换 {passes} 轮取中位数）。Calcite 运行于 Minecraft 26.4.1，Pumpkin 运行于 26.4；Java 服务端基线为同机 26.3 数据。',
 				'每次启动均从新世界开始，先在原点预热 {warmup} 格半径，再测量坐标 (1,000,000, 1,000,000) 周围 {radius} 格半径共 {chunks} 个区块。',
 				'Java 服务端均在 JDK 25 上使用 C2ME 参数及预触碰的 16 GiB 堆运行，不纳入内存对比。Calcite 峰值 RSS 为 761 至 1,307 MiB，Pumpkin 为 668 至 1,079 MiB。',
 				'长时间运行中，原版配 Chunky 会填满堆内存，因此每 120 秒执行一次原版 save-all flush，约损失 8% 速度。C2ME 的基准使用了未公开的魔改 Chunky。',

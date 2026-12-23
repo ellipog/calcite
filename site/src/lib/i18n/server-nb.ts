@@ -133,7 +133,7 @@ export const SERVER_NB: ServerDict = {
 				done: 'alle {total} på {s} s',
 				again: 'Generer på nytt',
 				clock: '{s} s',
-				caption: 'Hver prikk er én av {total} chunker. Kartene spiller av målte hastigheter på en {cpu} (median av {passes} kjøringer): Calcite og Pumpkin med Minecraft 26.4.1, Java-serverne med 26.3.',
+				caption: 'Hver prikk er én av {total} chunker. Kartene spiller av målte hastigheter på en {cpu} (median av {passes} kjøringer): Calcite med Minecraft 26.4.1, Pumpkin med 26.4, Java-serverne med 26.3.',
 				captionPacks: 'Hver prikk er én av {total} chunker. Kartene spiller av målte hastigheter med Terralith og Terratonic på en {cpu} med Minecraft 26.3 (median av {passes} kjøringer).',
 				aria: '{name}: {v} chunker i sekundet med {threads}',
 			},
@@ -207,7 +207,7 @@ export const SERVER_NB: ServerDict = {
 			cols: ['tråder', 'Calcite', 'C2ME', 'Paper', 'vanilla', 'CPU for Calcite, s'],
 			memCol: 'Calcites minne, MiB',
 			pointsLeftVanilla: [
-				'Vanilla-terreng uten datapacks, på C2MEs seed, {seed} (Linux, median av {passes} roterende runder, én server om gangen). Calcite og Pumpkin kjørte på Minecraft 26.4.1, mens Java-tallene er fra 26.3 på samme maskin.',
+				'Vanilla-terreng uten datapacks, på C2MEs seed, {seed} (Linux, median av {passes} roterende runder, én server om gangen). Calcite kjørte på Minecraft 26.4.1 og Pumpkin på 26.4, mens Java-tallene er fra 26.3 på samme maskin.',
 				'Hver kjøring starter i en ny verden med en oppvarming på {warmup} blokker rundt origo, og måler så en radius på {radius} blokker rundt koordinatene 1 000 000, 1 000 000: {chunks} chunker.',
 				'Java-serverne kjører på JDK 25 med C2MEs flagg og en heap på 16 GiB som tas i bruk fra start, så toppminnet deres sammenlignes ikke. Calcite nådde 761 til 1 307 MiB RSS og Pumpkin 668 til 1 079 MiB.',
 				'På en lang kjøring fyller vanilla med Chunky opp heapen. Derfor får den vanillas egen save-all-flush hvert 120. sekund, noe som koster den rundt 8 %. C2MEs benchmark gir vanilla en patchet Chunky som ikke er publisert.',

@@ -46,7 +46,7 @@ What each setting does:
 | `bug-report-link` | The link the game's pause menu offers for reporting a bug |
 | `region-file-compression`, `sync-chunk-writes` | How region files are written |
 | `entity-broadcast-range-percentage` | How far away players see entities, as a percentage of each kind's range |
-| `max-tick-time` | A tick that runs this many milliseconds late stops the server and writes a crash report to `crash-reports/`. 60000 by default, `-1` turns it off |
+| `max-tick-time` | A tick that takes this many milliseconds too long stops the server and writes a crash report to `crash-reports/`. A server that's only behind goes on. 60000 by default, `-1` turns it off |
 | `enable-rcon`, `rcon.port`, `rcon.password` | Remote console. Off by default, and off while the password is empty. Port 25575 |
 | `enable-query`, `query.port` | Answers GameSpy 4 queries, on UDP. Off by default. Port 25565. `query-plugins` in `calcite.properties` says whether it lists plugins |
 | `management-server-enabled`, `management-server-host`, `management-server-port`, `management-server-secret`, `management-server-allowed-origins`, `status-heartbeat-interval` | The management server: its address, `localhost` by default, its port, where 0 picks a free one, the 40 letters and digits a client signs in with, made as the file's first written, the web origins let in, and the seconds between the status notices it sends, 0 for none. Off by default |

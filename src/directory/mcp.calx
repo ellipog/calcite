@@ -2,13 +2,26 @@ module directory.mcp
 
 import directory.routes.{answer, details_json}
 import plugin.directory_canonical.{parse_strict}
-import plugin.directory_mcp.{Result, Tool, field, tool, tools}
+import plugin.directory_mcp.{Result, Tool, field, take_member, tool, tools}
 import plugin.directory_store.{ReviewDetails}
+import std.bytes.{from_base64}
 import std.http.server.{Response}
 import std.json.{Json, parse}
 
-pub const BUNDLE_MAX: usize = 16777216
-pub const BODY_MAX: usize = 4 * ((52428800 + 2) / 3) + 16384
+/// The largest archive taken over MCP, in bytes, where the directory's own `upload_bytes` isn't
+/// lower. It's as much as a trailer may have. The service holds a request whole and reads it as
+/// JSON, so taking one in holds its base64 twice for a moment (D2643).
+pub const BUNDLE_MAX: usize = 52428800
+/// The most bytes a request may have beside the archive or media it carries. A draft's texts in
+/// all seven languages fit, with each character as an escape of six bytes.
+pub const REST_MAX: usize = 1048576
+/// The most lists, objects and commas a request may have, which bounds its values too. An edit of
+/// every field of a draft has about a hundred.
+pub const PARTS_MAX: usize = 1000
+/// The longest request: an archive or a trailer that large in base64, and the JSON around it. The
+/// proxy's limit in `deploy/store/store.calx` is the same.
+pub const BODY_MAX: usize = 4 * ((BUNDLE_MAX + 2) / 3) + 16384
+const TOO_LARGE: str = "Request too large"
 pub const PROJECTS: str = "calcite://studio/projects"
 pub const RELEASES: str = "calcite://studio/releases"
 
@@ -27,6 +40,26 @@ pub fn tool_error(id: Json, message: str) -> Response {
 
 pub fn tool_error_text(id: Json, message: String) -> Response {
     return success(id, parse(#"{"isError":true,"content":[{"type":"text","text":#{Json.Str(message.copy())}}]}"#)!)
+}
+
+/// The most bytes an archive may have over MCP in a directory that takes `upload_bytes`.
+pub fn bundle_max(upload_bytes: u64) -> usize {
+    return usize.wrap(upload_bytes.min(u64(BUNDLE_MAX)))
+}
+
+/// What a tool says of an archive over `max` bytes.
+pub fn too_large(max: usize) -> String {
+    return "bundle_too_large: at most {max} bytes"
+}
+
+/// The archive in `encoded`, at most `max` bytes, or what the tool says when it isn't taken. Text
+/// too long to hold that much is refused before it's decoded, and the text is freed after.
+pub fn bundle_of(encoded: own String, max: usize) -> List<u8> ! String {
+    if encoded.len() > 4 * ((max + 2) / 3) { fail too_large(max) }
+    let bytes = from_base64(encoded) else fail String("invalid_bundle_encoding")
+    if bytes.is_empty() { fail String("invalid_bundle_size") }
+    if bytes.len() > max { fail too_large(max) }
+    return bytes
 }
 
 pub fn success(id: Json, value: Json) -> Response {
@@ -49,21 +82,64 @@ pub fn result(id: Json, value: Result, uri: String? = none) -> Response {
     }
 }
 
-pub fn release_json(d: ReviewDetails, submission: Json?) -> Json {
+pub fn release_json(d: ReviewDetails) -> Json {
     let Json.Object(fields) = details_json(d) else return Json.Null
     var out = fields.copy()
     _ = out.remove(String("decided_by"))
-    if let source = submission {
+    if let source = d.submission {
         out.insert(String("submission"), source.copy())
     }
     return Json.Object(out)
 }
 
-pub fn read(bytes: own List<u8>) -> Request {
-    let text = String.from_utf8(bytes) else return Request.Reply(failure(Json.Null, -32700, "Parse error"))
-    let doc = match parse_strict(text) {
+// How long the longest archive or media in `text` is, with its quotes: a string that's the value
+// of a member named `bundle` or `base64`. Then how many lists, objects and commas there are
+// outside its strings. Text that isn't JSON gets both too, and is refused when it's parsed.
+fn carried(text: String) -> (usize, usize) {
+    var longest: usize = 0
+    var parts: usize = 0
+    // Whether the last string was one of those names, with only space and a colon since.
+    var named = false
+    var at: usize = 0
+    while at < text.len() {
+        let b = text.byte_at(at)
+        if b != b'"' {
+            if b == b',' or b == b'[' or b == b'{' { parts += 1 }
+            named = named and (b == b':' or b == b' ' or b == b'\t' or b == b'\n' or b == b'\r')
+            at += 1
+            continue
+        }
+        let start = at
+        at += 1
+        while at < text.len() and text.byte_at(at) != b'"' {
+            at += if text.byte_at(at) == b'\\' { 2 } else { 1 }
+        }
+        at = (at + 1).min(text.len())
+        if named { longest = longest.max(at - start) }
+        named = text[start..at] == "\"bundle\"" or text[start..at] == "\"base64\""
+    }
+    return (longest, parts)
+}
+
+// The JSON in a request, or the reply to one that has none, or that has over `REST_MAX` bytes
+// beside what it carries or over `PARTS_MAX` parts, which are looked at first.
+fn document(bytes: own List<u8>) -> Json ! Response {
+    let text = String.from_utf8(bytes) else fail failure(Json.Null, -32700, "Parse error")
+    let (longest, parts) = carried(text)
+    if text.len() - longest > REST_MAX or parts > PARTS_MAX { fail failure(Json.Null, -32600, TOO_LARGE) }
+    return match parse_strict(text) {
         ok(doc) => doc,
-        err(_) => return Request.Reply(failure(Json.Null, -32700, "Parse error")),
+        err(_) => fail failure(Json.Null, -32700, "Parse error"),
+    }
+}
+
+/// What the request in `bytes` asks for, or the reply to one that can't be asked. What it carries
+/// is moved from its JSON to the tool, never copied.
+pub fn read(bytes: own List<u8>) -> Request {
+    let long = bytes.len() > REST_MAX
+    let doc = match document(bytes) {
+        ok(d) => d,
+        err(reply) => return Request.Reply(reply),
     }
     let method = field(doc, "method")
     if field(doc, "jsonrpc") != "2.0" or method.is_empty() {
@@ -73,7 +149,7 @@ pub fn read(bytes: own List<u8>) -> Request {
     if id.as_i64() == none and id.as_str() == none {
         return Request.Reply(failure(Json.Null, -32600, "Invalid request ID"))
     }
-    let params = doc.get(String("params")) ?? Json.Null
+    let params = take_member(doc, "params") ?? Json.Null
     let value = match method {
         "initialize" => {
             let requested = field(params, "protocolVersion")
@@ -95,7 +171,9 @@ pub fn read(bytes: own List<u8>) -> Request {
         },
         "tools/call" => {
             let name = field(params, "name")
-            let args = params.get(String("arguments")) ?? parse(#"{}"#)!
+            // No other tool takes an archive or media, so none waits for its answer with one.
+            if long and name != "upload_release" and name != "upload_media" { return Request.Reply(failure(id, -32600, TOO_LARGE)) }
+            let args = take_member(params, "arguments") ?? parse(#"{}"#)!
             let call = tool(name, args) else return Request.Reply(tool_error(id, "invalid_tool_or_arguments"))
             return Request.Work(id, call, none)
         },

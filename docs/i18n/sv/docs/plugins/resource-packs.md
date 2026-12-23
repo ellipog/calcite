@@ -41,7 +41,7 @@ pub fn textures(ctx: RegionCtx, src: Source) -> Text ! Text {
 
 Lägg paketet i `plugins/lobby/files/textures/`, med `pack.mcmeta` direkt i den mappen. Exemplet behöver behörigheterna `commands` och `events`. Själva publiceringen behöver ingen.
 
-[Exemplet Pack links](../../plugins/samples/README.md#pack-links) publicerar flera paket och visar vart och ett som en länk spelaren kan klicka på.
+[Exemplet Pack links](../../../../../plugins/samples/packlink/packlink.calx) publicerar flera paket och visar vart och ett som en länk spelaren kan klicka på.
 
 ## Publicering {#publishing}
 

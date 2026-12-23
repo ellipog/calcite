@@ -41,7 +41,7 @@ pub fn textures(ctx: RegionCtx, src: Source) -> Text ! Text {
 
 パックは `plugins/lobby/files/textures/` に置き、`pack.mcmeta` をそのフォルダーの直下に入れます。この例には `commands` と `events` の権限が必要です。公開そのものに権限は要りません。
 
-[Pack links のサンプル](../../plugins/samples/README.md#pack-links)は複数のパックを公開し、それぞれをクリックできるリンクとして表示します。
+[Pack links のサンプル](../../../../../plugins/samples/packlink/packlink.calx)は複数のパックを公開し、それぞれをクリックできるリンクとして表示します。
 
 ## 公開 {#publishing}
 

@@ -216,6 +216,12 @@ Et items `base` er et annet vanilla-item enn luft. Alle klienter får en stabel 
 
 Serveren avviser et item uten `base` med mindre pluginen har rettigheten `modded_clients`, siden bare en klient med en mod som legger til itemet, kan vise det.
 
+Et item som er `enchantable` i `components`, tar de samme enchantments som basisitemet: i enchantingbordet og ambolten, med `/enchant` og fra loot. Med `base: "minecraft:mace"` og `enchantable: {value: 15}` tar det `minecraft:density`, men ikke `minecraft:sharpness`. Endrer en datapakke hva basisitemet tar, gjelder det for itemet også. Et item uten `enchantable`, for eksempel en menyknapp som ser ut som et sverd, tar ingenting på grunn av basisitemet. En enchantment som nevner itemet eller en tag det er i under `supported_items`, kan settes på det uansett basisitem. Bare `minecraft:mace` har stridsklubbens smash-angrep, så Density, som forsterker det, gjør ingenting på et item som bare ser ut som en. Sweeping Edge virker bare på et item i itemtaggen `minecraft:swords`, siden bare de gir sveipeangrep.
+
+Et item med `max_damage` og `max_stack` på 1 starter med `damage` på 0, som i vanilla, med mindre `components` angir noe annet. Da kan det slites og gå i stykker, to av det kan slås sammen i en ambolt, en slipestein eller et craftingrutenett, og Unbreaking og Mending virker på det. Hva som sliter det, står i itemets egne `components`, ikke i basisitemets. Med `weapon` slites det for hvert slag. Gi det `unbreakable: {}` hvis det aldri skal slites.
+
+En dispenser slipper et item fra en plugin, uansett hva den gjør med `base`, med mindre `components` angir `dispense_behavior`.
+
 Klienten kan skrive til `custom_data` i creative som i vanilla. Dermed kan en spiller i creative lage en stabel av et egendefinert item ved å merke en stabel av basisitemet. Serveren gjør den om til det egendefinerte itemet uten pluginens egne komponenter, som aldri sendes til klienten. Et item med `creative` satt til false (standard true) kan ikke lages slik. Serveren ignorerer forsøk på å fylle en plass med det i creative. En stabel som er eller inneholder et slikt item, kan heller ikke flyttes eller fjernes i creative. Klienten får tilsendt plassen på nytt.
 
 Serveren styrer `"calcite:item"` i `custom_data`. `registry_register` avviser en itemdefinisjon med komponenter som setter denne verdien, og `item_make` avviser komponenter som setter den.

@@ -46,7 +46,7 @@ Vad varje inställning gör:
 | `bug-report-link` | Länken som spelets pausmeny erbjuder för att rapportera en bugg |
 | `region-file-compression`, `sync-chunk-writes` | Hur regionfiler skrivs |
 | `entity-broadcast-range-percentage` | Hur långt bort spelare ser entiteter, i procent av varje sorts räckvidd |
-| `max-tick-time` | En tick som ligger så här många millisekunder efter stoppar servern och skriver en kraschrapport i `crash-reports/`. 60000 som standard, `-1` stänger av det |
+| `max-tick-time` | En tick som tar så här många millisekunder för lång tid stoppar servern och skriver en kraschrapport i `crash-reports/`. En server som bara ligger efter fortsätter. 60000 som standard, `-1` stänger av det |
 | `enable-rcon`, `rcon.port`, `rcon.password` | Fjärrkonsol. Av som standard, och av så länge lösenordet är tomt. Port 25575 |
 | `enable-query`, `query.port` | Svarar på GameSpy 4-förfrågningar, över UDP. Av som standard. Port 25565. `query-plugins` i `calcite.properties` anger om den listar pluginer |
 | `management-server-enabled`, `management-server-host`, `management-server-port`, `management-server-secret`, `management-server-allowed-origins`, `status-heartbeat-interval` | Hanteringsservern: dess adress, `localhost` som standard, dess port, där 0 väljer en ledig, de 40 bokstäver och siffror som en klient loggar in med, skapade när filen skrivs första gången, de webbursprung (origins) som släpps in, och sekunderna mellan de statusmeddelanden den skickar, 0 för inga. Av som standard |

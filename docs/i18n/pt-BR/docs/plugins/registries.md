@@ -216,6 +216,12 @@ A `base` de um item é um item do vanilla que não é ar, e todo cliente recebe 
 
 O servidor recusa um item sem `base`, a menos que o plugin tenha a capacidade `modded_clients`, já que só um cliente com um mod que adicione o item consegue mostrá-lo.
 
+Um item cujos `components` o tornam `enchantable` aceita os encantamentos que a `base` dele aceita: na mesa de encantamentos e na bigorna, com `/enchant` e em saques. Com `base: "minecraft:mace"` e `enchantable: {value: 15}` ele aceita `minecraft:density`, mas não `minecraft:sharpness`. Um pacote de dados que muda o que a base aceita muda isso também para o item. Um item sem `enchantable`, como o botão de um menu que parece uma espada, não aceita nada pela base. Um encantamento cujo `supported_items` cita um item, ou uma tag em que ele está, pode ser posto nele seja qual for a base. Só uma `minecraft:mace` faz o ataque esmagador da maça, então Densidade, que o reforça, não faz nada em um item que só tem a aparência de uma. Alcance (Sweeping Edge) só funciona em um item que está na tag de itens `minecraft:swords`, pois só esses fazem o ataque de varredura.
+
+Um item com `max_damage` e um `max_stack` de 1 começa com um `damage` de 0, como no vanilla, a menos que os `components` dele deem outro. Assim ele pode se desgastar e quebrar, dois dele se juntam em uma bigorna, um rebolo ou uma grade de criação, e Inquebrável e Remendo funcionam nele. O que o desgasta está nos próprios `components`, não nos da base: com `weapon`, cada golpe o desgasta. Dê a ele `unbreakable: {}` se nunca deve se desgastar.
+
+Um ejetor solta o item de um plugin, seja o que for que faça com a `base`, a menos que os `components` dele deem um `dispense_behavior`.
+
 No modo criativo quem escreve `custom_data` é o cliente, como no vanilla, então um jogador no criativo pode criar uma pilha de qualquer item personalizado dando a marca a uma pilha da base dele. O servidor a transforma no item personalizado, sem os componentes do próprio plugin, que nunca são enviados ao cliente. Um item com `creative` em false (padrão true) não pode ser criado assim. O servidor ignora um slot do criativo que ele preencheria, e no criativo uma pilha que é ou contém um desses itens não pode ser movida nem removida: o cliente recebe o slot de novo.
 
 `"calcite:item"` em `custom_data` é do servidor: `registry_register` recusa uma definição de item cujos componentes o definem, e `item_make` recusa componentes que o definem.

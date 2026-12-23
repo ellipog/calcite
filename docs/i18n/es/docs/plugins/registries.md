@@ -216,6 +216,12 @@ La `base` de un objeto es un objeto de vanilla que no es aire, y a cada cliente 
 
 El servidor rechaza un objeto sin `base` salvo que el plugin tenga la capacidad `modded_clients`, ya que solo un cliente con un mod que añada el objeto puede mostrarlo.
 
+Un objeto cuyos `components` lo hacen `enchantable` admite los encantamientos que admite su `base`: en la mesa de encantamientos y el yunque, con `/enchant` y en el botín. Con `base: "minecraft:mace"` y `enchantable: {value: 15}` admite `minecraft:density`, pero no `minecraft:sharpness`. Un paquete de datos que cambia lo que admite la base lo cambia también para el objeto. Un objeto sin `enchantable`, como el botón de un menú que parece una espada, no admite nada por su base. Un encantamiento cuyo `supported_items` nombra un objeto, o una etiqueta en la que está, se le puede poner sea cual sea su base. Solo una `minecraft:mace` hace el ataque demoledor de la maza, así que Densidad, que lo potencia, no hace nada en un objeto que solo se ve como una. Barrido solo funciona en un objeto que está en la etiqueta de objetos `minecraft:swords`, pues solo esos hacen el ataque de barrido.
+
+Un objeto con `max_damage` y un `max_stack` de 1 empieza con un `damage` de 0, como en vanilla, salvo que sus `components` den otro. Así puede desgastarse y romperse, dos de ellos se unen en un yunque, una afiladora o una cuadrícula de fabricación, y funcionan en él Irrompibilidad y Reparación. Lo que lo desgasta está en sus propios `components`, no en los de su base: con `weapon`, lo hace cada golpe. Dale `unbreakable: {}` si nunca debe desgastarse.
+
+Un dispensador suelta el objeto de un plugin, haga lo que haga con la `base`, salvo que sus `components` den un `dispense_behavior`.
+
 En el modo creativo `custom_data` lo escribe el cliente, como en vanilla, así que un jugador en creativo puede crear un stack de cualquier objeto personalizado dando la marca a un stack de su base. El servidor lo convierte en el objeto personalizado, sin los componentes propios del plugin, que nunca se envían al cliente. Un objeto con `creative` en false (por defecto true) no se puede crear así. El servidor ignora un slot de creativo que lo llenaría, y en creativo un stack que lo es o lo contiene no se puede mover ni quitar: al cliente se le vuelve a enviar el slot.
 
 `"calcite:item"` en `custom_data` es del servidor: `registry_register` rechaza una definición de objeto cuyos componentes lo ponen, y `item_make` rechaza componentes que lo ponen.

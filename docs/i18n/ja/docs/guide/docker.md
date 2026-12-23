@@ -28,10 +28,8 @@ docker stop -t 60 calcite
 | タグ | 内容 |
 | --- | --- |
 | `nightly` | `main` で公開された最新のナイトリーを指します |
-| `nightly-2026-12-13`、`nightly-2026-12-11.2` | 特定の Calcite リリース |
-| `sha-<commit>` | Calcite の特定コミットのビルド。コミットの先頭 7 桁の 16 進数で指定します（例: `sha-5bd20d2`） |
-| `26.3` | 古い Minecraft バージョン向けのメンテナンスブランチで公開された最新のビルドを指します |
-| `26.3-2026-12-13` | メンテナンスブランチの特定のリリース |
+| `nightly-2026-12-13`、`nightly-2026-12-17` | 特定の Calcite リリース |
+| `sha-<commit>` | Calcite の特定コミットのビルド。コミットの先頭 7 桁の 16 進数で指定します（例: `sha-fb7e603`） |
 
 x86-64-v3（AVX2 を含む）に対応していない x86-64 ホストでは、`ghcr.io/ellipog/calcite:nightly-legacy` または `nightly-2026-12-16-legacy` のような日付付きタグを使います。`-legacy` は AMD64 専用で、Legacy（`x86-64-v2`）アーカイブがあるリリースにだけ公開されます。
 

@@ -12,8 +12,9 @@
 module server.entity_io
 
 import nbt.tag.{Tag}
-import server.chunk_jobs.{io_thread}
+import server.chunk_jobs.{io_thread, pending_read}
 import server.log.{Entry}
+import server.unstored.{Unstored}
 import std.net.{Waker}
 import std.thread.{Task, set_name as thread_name}
 import std.time.{Instant, Timestamp}
@@ -56,6 +57,15 @@ pub enum Ask {
     WriteBatch(List<(ChunkPos, Tag?, u64)>)
     /// `WriteBatch`, with per-write atomic rescue-journal batch sequence gates (CAL-1761).
     WriteBatchGated(List<(ChunkPos, Tag?, u64, u64)>)
+    /// A chunk's NBT that the rescue journal takes to the store in its next batch, or none where it has no
+    /// entities, to read the chunk from till the store has it (CAL-3017).
+    Unstored(ChunkPos, Tag?)
+    /// Those handed over so far are in the journal's batch numbered so.
+    Batched(u64)
+    /// The store has those of the batches up to the one numbered so, but for those of the chunks given.
+    Stored(u64, List<ChunkPos>)
+    /// The journal has failed, so nothing takes them to the store any more.
+    StoreLost
     Close
     /// From now on, each batch written is first added to a rescue journal of its own, as `setup`
     /// says, its chunks' keys in the folder given (CAL-1040).
@@ -448,6 +458,9 @@ pub struct EntityIoState {
     done: Sender<EntityDone>
     waker: Waker
     pub writes: PendingEntityWrites = PendingEntityWrites {}
+    /// The saves the rescue journal takes to the store that it doesn't have yet, which reads are answered
+    /// with (CAL-3017).
+    pub unstored: Unstored<Tag?> = Unstored<Tag?> {}
     pending_regions: Deque<List<(ChunkPos, List<u8>?)>> = Deque<List<(ChunkPos, List<u8>?)>>()
     pending_encoded: Map<i64, List<u8>?> = Map<i64, List<u8>?>()
     closed: bool = false
@@ -1030,6 +1043,12 @@ impl EntityIoState {
             send_read_done(pos, List<Entry>(), mem, self.decode_entities, self.keep_raw, mut self.done)
             return
         }
+        if self.unstored.saves.contains(key) {
+            var mem = ChunkRead.Absent
+            if let t = self.unstored.saves[key].what { mem = ChunkRead.Stored(pending_read(encode_tag(t, Compression.Stored))) }
+            send_read_done(pos, List<Entry>(), mem, self.decode_entities, self.keep_raw, mut self.done)
+            return
+        }
         var logged = List<Entry>()
         let read = self.storage.read_chunk(pos, mut logged)
         var lines = List<Entry>()
@@ -1169,6 +1188,7 @@ fn any_blocked(positions: List<ChunkPos>, blocked: Set<i64>) -> bool {
 // the disk, which changes nothing a read gives, as that comes from what's held first (CAL-1902).
 fn reads_pass(ask: Ask) -> bool {
     return match ask {
+        Ask.Batched(_) | Ask.Stored(_, _) | Ask.StoreLost => true,
         Ask.Durable(_) | Ask.Failed(_) | Ask.Base(_) | Ask.Prune(_) => true,
         Ask.Flush(_) | Ask.FlushReady(_) | Ask.FlushAt(_, _, _) | Ask.Sync(_) => true,
         _ => false,
@@ -1212,6 +1232,10 @@ fn pop_ready_read_from(queue: mut Deque<Ask>, reads: mut usize, blocked: mut Set
                         blocked.insert(items[i].0.pack())
                     }
                     prefix.push(Ask.WriteBatchGated(items))
+                },
+                Ask.Unstored(pos, tag) => {
+                    blocked.insert(pos.pack())
+                    prefix.push(Ask.Unstored(pos, tag))
                 },
                 other => {
                     let passes = may_pass and reads_pass(other)
@@ -1280,6 +1304,10 @@ fn pop_ready_read_from(queue: mut Deque<Ask>, reads: mut usize, blocked: mut Set
                     blocked.insert(items[i].0.pack())
                 }
                 prefix.push(Ask.WriteBatchGated(items))
+            },
+            Ask.Unstored(pos, tag) => {
+                blocked.insert(pos.pack())
+                prefix.push(Ask.Unstored(pos, tag))
             },
             other => {
                 let passes = may_pass and reads_pass(other)
@@ -1682,6 +1710,12 @@ pub fn step_entity_io(s: mut EntityIoState, asks: mut Receiver<Ask>, wait_for_as
                 s.waker.wake()
             }
         },
+        Ask.Unstored(pos, tag) => {
+            if not s.closed { s.unstored.put(chunk_key(pos.x, pos.z), tag, true, true) }
+        },
+        Ask.Batched(batch) => s.unstored.batched(batch),
+        Ask.Stored(batch, refused) => s.unstored.stored(batch, refused.map(|pos| chunk_key(pos.x, pos.z))),
+        Ask.StoreLost => s.unstored.lose_all(),
         Ask.Gate => {
             s.gated = true
             s.durable = 0
@@ -1776,6 +1810,7 @@ pub fn step_entity_io(s: mut EntityIoState, asks: mut Receiver<Ask>, wait_for_as
             }
             var lines = List<Entry>()
             on_io(logged, mut lines)
+            s.unstored.clear()
             s.closed = true
             s.done.send(EntityDone.Closed(lines, flushed))
             s.waker.wake()
@@ -1962,6 +1997,17 @@ impl EntityGate {
         self.notice(seq, false)
     }
 
+    /// The store has the saves of the journal's batches up to `batch`, but for those of the chunks
+    /// `refused`, which it couldn't take (CAL-3017).
+    pub fn stored(mut self, batch: u64, refused: own List<ChunkPos>) {
+        self.to.send(Ask.Stored(batch, refused))
+    }
+
+    /// The journal has failed, so no batch takes anything to the store from here.
+    pub fn store_lost(mut self) {
+        self.to.send(Ask.StoreLost)
+    }
+
     /// The saver's atomic rescue-journal batch `seq` failed to write or sync; do not advance
     /// `durable` and fail any `FlushAt` probes waiting on `<= seq`.
     pub fn failed(mut self, seq: u64) {
@@ -2030,6 +2076,8 @@ pub struct EntityJobs {
     // The last full save `base` was told of before the thread started, which it's told first.
     base_before_start: u64 = 0
     gate_before_start: Receiver<EntityGateStart>? = none
+    // Whether the thread keeps the saves the rescue journal takes to the store, `keep_unstored`.
+    keeps_unstored: bool = false
     // What `take_lines` took that wasn't lines, which `take_done` gives first (CAL-1886).
     held_done: Deque<EntityDone>? = none
     // For a test: the chunks whose reads `take_done` keeps back, and those it did (CAL-1902).
@@ -2213,6 +2261,27 @@ impl EntityJobs {
     pub fn journal(mut self, setup: own JournalSetup, key: own String) {
         self.flush_write_group()
         self.to_asks.send(Ask.Journal(setup, key))
+    }
+
+    /// What the rescue journal's saver tells the thread with what came of the saves it takes to the store,
+    /// which are kept to read from here till the store has them (CAL-3017).
+    pub fn keep_unstored(mut self) -> EntityGate {
+        self.keeps_unstored = true
+        return EntityGate { to: self.to_asks.copy() }
+    }
+
+    /// The chunk at `pos` as the journal's next batch takes it to the store, none where it has no
+    /// entities: what a read of it finds till the store has it.
+    pub fn hold_unstored(mut self, pos: ChunkPos, tag: own Tag?) {
+        if not self.keeps_unstored { return }
+        self.start()
+        self.to_asks.send(Ask.Unstored(pos, tag))
+    }
+
+    /// The journal's batch numbered `batch` has each save handed over so far. Told before the saver has
+    /// the batch.
+    pub fn batched(mut self, batch: u64) {
+        if self.keeps_unstored and self.storage == none { self.to_asks.send(Ask.Batched(batch)) }
     }
 
     /// Holds entity writes until the saver reports the matching atomic journal batch durable,

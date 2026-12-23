@@ -3,7 +3,8 @@
 /// more than it, and, on Linux, the tick thread's time on a CPU is counted. The server is recorded as
 /// the profile runs, and the recording replays the same without a profile and with one, so nothing the
 /// timers read gets into the game or the recording. On a server nobody's on, the save as it pauses is
-/// counted as saving, `persistence`, not as `other` (CAL-2935).
+/// counted as saving, `persistence`, not as `other` (CAL-2935). A profile also says what the pools did
+/// and what the tick thread waited for, and nothing of either is timed without one (CAL-2870).
 module test.profile_steps
 
 import protocol.play.{ServerboundClientTickEnd}
@@ -21,18 +22,23 @@ import test.support.hostile.{Rig, Vanilla, WORLDS, chunks_received, load_vanilla
 import world.clocks.{Clocks}
 import world.weather.{Weather}
 
-// `n` ticks, each timed and given to the profiler as the server's loop does, `tick_took`.
+// A tick, timed and given to the profiler as the server's loop does, `tick_took`.
+fn tick(rig: mut Rig, a: usize) {
+    rig.send(a, chunks_received())
+    rig.send(a, packet(ServerboundClientTickEnd {}, State.Play))
+    rig.now += 50000000
+    let start = unsafe { Instant.now() }
+    rig.server.open_tick(rig.now)
+    // What the loop handles before the tick it opened.
+    unsafe { thread.sleep(100000) }
+    rig.server.tick(rig.now)
+    rig.server.tick_took(unsafe { Instant.now() }.nanos_since(start))
+}
+
+// `n` ticks, with the chunks asked for in each there before the next.
 fn ticks(rig: mut Rig, a: usize, n: i32) {
     for _ in 0..n {
-        rig.send(a, chunks_received())
-        rig.send(a, packet(ServerboundClientTickEnd {}, State.Play))
-        rig.now += 50000000
-        let start = unsafe { Instant.now() }
-        rig.server.open_tick(rig.now)
-        // What the loop handles before the tick it opened.
-        unsafe { thread.sleep(100000) }
-        rig.server.tick(rig.now)
-        rig.server.tick_took(unsafe { Instant.now() }.nanos_since(start))
+        tick(mut rig, a)
         rig.settle()
     }
 }
@@ -66,7 +72,7 @@ fn replays_the_same(v: Vanilla, log: List<u8>, profiled: bool) {
 }
 
 fn check_profile(profile: Json) {
-    assert(number(profile, "version") == 1 and number(profile, "revision") == 3, "profile_steps: version {number(profile, "version")}, revision {number(profile, "revision")}")
+    assert(number(profile, "version") == 1 and number(profile, "revision") == 4, "profile_steps: version {number(profile, "version")}, revision {number(profile, "revision")}")
     var phases = Map<String, u64>()
     for p in rows(profile, "phases") {
         phases.insert(word(p, "id"), number(p, "total_ns"))
@@ -109,6 +115,50 @@ fn check_profile(profile: Json) {
         println("cpu {cpu}")
     } else {
         assert(profile.get(String("cpu")) == none and ticked[0].get(String("run_ns")) == none, "profile_steps: CPU readings on a system that has none")
+    }
+}
+
+// What the pools did in the 60 ticks and what the tick thread waited for: a chunk far off, whether there's
+// a lodestone there, and a save (CAL-2870).
+fn check_pools(profile: Json) {
+    var waited = Set<String>()
+    for w in rows(profile, "waits") {
+        println("waited for {w}")
+        waited.insert(word(w, "id"))
+        assert(number(w, "times") > 0 and number(w, "max_ns") <= number(w, "total_ns"), "profile_steps: {w} doesn't add up")
+    }
+    for id in ["chunk", "region_read", "region_sync", "save_writers"] {
+        assert(waited.contains(String(id)), "profile_steps: no wait for {id} in {profile.get(String("waits")) ?? Json.Null}")
+    }
+    // The commands came between ticks, so no tick has their waits.
+    for s in rows(profile, "spikes") {
+        if s.get(String("waits")) == none { continue }
+        for w in rows(s, "waits") {
+            assert(number(w, "ns") <= number(s, "ns"), "profile_steps: a tick waited longer than it took: {s}")
+        }
+    }
+    // The forced chunks weren't there as the tick that asked for them ended.
+    let chunks = profile.get(String("chunks_away")) ?? panic("profile_steps: nothing says how many chunks were asked for")
+    println("chunks asked for {chunks}")
+    assert(number(chunks, "max") > 0, "profile_steps: no chunk was asked for: {chunks}")
+
+    var run: u64 = 0
+    var seen = Set<String>()
+    for p in rows(profile, "pools") {
+        println("pool {p}")
+        seen.insert(word(p, "id"))
+        if os() == "linux" and p.get(String("run_ns")) != none {
+            run += number(p, "run_ns")
+            assert(number(p, "threads") > 0, "profile_steps: a pool ran without threads: {p}")
+        }
+    }
+    if os() == "linux" {
+        for id in ["region_files", "chunk_readers", "light"] {
+            assert(seen.contains(String(id)), "profile_steps: the threads of {id} are missing")
+        }
+        let cpu = profile.get(String("cpu")) ?? panic("profile_steps: no cpu in the profile")
+        // The process's own count is read a little apart from the threads'.
+        assert(run <= number(cpu, "process_ns") + number(cpu, "process_ns") / 10, "profile_steps: the pools ran {run} ns, more than the process: {cpu}")
     }
 }
 
@@ -163,10 +213,25 @@ pub fn main() {
     let a = rig.join("Bot")
     ticks(mut rig, a, 20)
     rig.server.start_cli_profile("{WORLDS}/profile_steps/steps.json")
-    ticks(mut rig, a, 60)
+    ticks(mut rig, a, 30)
+    rig.server.command("spreadplayers 3000 3000 1 40 false Bot")
+    ticks(mut rig, a, 1)
+    // The tick thread waits for the one that reads chunks to look for the lodestone.
+    rig.server.command("give Bot compass[lodestone_tracker=\{target:\{pos:[I;90000,-60,90000],dimension:\"overworld\"\},tracked:true\}]")
+    ticks(mut rig, a, 8)
+    // The thread that reads chunks stands still for a tick that asks for some and doesn't wait for them.
+    rig.server.command("forceload add 6000 6000 6063 6063")
+    var held = rig.server.stall_chunk_io_for_test(0) else panic("profile_steps: no thread reads chunks")
+    tick(mut rig, a)
+    held.send(true)
+    rig.settle()
+    rig.server.command("save-all flush")
+    ticks(mut rig, a, 20)
     let saved = rig.server.finish_cli_profile() else panic("profile_steps: no profile was saved")
     ticks(mut rig, a, 20)
-    check_profile(parse(read_text(saved)!!)!)
+    let profile = parse(read_text(saved)!!)!
+    check_profile(profile)
+    check_pools(profile)
     _ = rig.server.take_logs()
     let log = rig.server.take_log()
     stopped(mut rig)

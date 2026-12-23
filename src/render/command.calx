@@ -1,0 +1,280 @@
+/// `calcite --render WORLD`, which draws a saved world from above into a PNG and ends (CAL-2496):
+///
+/// ```
+/// calcite --render WORLD [--view blocks|biomes|heights] [--area X1,Z1,X2,Z2]
+///         [--dimension ID] [--scale N] [--out FILE.png]
+/// ```
+///
+/// Without `--area` it's everything saved. It starts no server, opens no log and takes no lock.
+module render.command
+
+import plugin.escape.{escaped, escaped_path}
+import render.map.{Area, MOST_PIXELS, MOST_SCALE, View, draw}
+import render.world.{World}
+import resources.identifier.{Identifier}
+import server.i18n.{Locale, pack_not_a_folder, render_bad_area, render_bad_dimension, render_bad_out, render_bad_scale, render_bad_view, render_cant_read, render_cant_write, render_done, render_failed, render_journal, render_newer, render_no_value, render_none_drawn, render_none_saved, render_too_large, render_unknown_option, render_unreadable}
+import std.fs.{FsError, exists, is_dir, real_path, remove_file, rename, write}
+import std.path
+import storage.rescue.{journals_have_chunk, rescue_folder}
+import storage.world.{absolute, temp_path}
+
+/// How far from the middle of the world a map goes, in blocks: a little past where the world ends.
+const FARTHEST: i32 = 30000000
+
+/// The options it has, each with a word after it.
+const OPTIONS: [str; 6] = ["--render", "--view", "--area", "--dimension", "--scale", "--out"]
+
+/// What to draw, and where to.
+pub struct Job {
+    pub world: String
+    pub view: View
+    pub area: Area?
+    pub dimension: Identifier
+    pub scale: i32
+    /// The picture's file, or none for one named after what's in it, in the current folder.
+    pub out: String?
+}
+
+/// What a run printed: `lines` go to standard output, and `failed`, if it did, to standard error.
+pub struct Outcome {
+    pub lines: List<String> = List<String>()
+    pub failed: String? = none
+}
+
+/// The job `args` ask for, Calcite's own options as `server.options.split` gives them, with `rest`,
+/// what it left for the server's own, which there's no place for here. Fails with why it can't be.
+pub fn read_job(loc: Locale, args: List<String>, rest: List<String>) -> Job ! String {
+    if not rest.is_empty() {
+        fail render_unknown_option(loc, escaped(rest[0]))
+    }
+    var job = Job {
+        world: String(),
+        view: View.Blocks,
+        area: none,
+        dimension: Identifier { namespace: String("minecraft"), path: String("overworld") },
+        scale: 1,
+        out: none,
+    }
+    var i: usize = 0
+    while i < args.len() {
+        let name = args[i].copy()
+        i += 1
+        if name.starts_with("-D") {
+            // Java's, as `-Xmx` before it is: nothing here reads one.
+            continue
+        }
+        if not known(name) {
+            fail render_unknown_option(loc, escaped(name))
+        }
+        if i >= args.len() {
+            fail render_no_value(loc, name)
+        }
+        let value = args[i].copy()
+        i += 1
+        match name {
+            "--render" => job.world = value,
+            "--view" => {
+                let view = view_named(value) else fail render_bad_view(loc, escaped(value))
+                job.view = view
+            },
+            "--area" => {
+                let area = area_of(value) else fail render_bad_area(loc, escaped(value))
+                job.area = some(area)
+            },
+            "--dimension" => {
+                job.dimension = match Identifier.parse(value) {
+                    ok(id) => id,
+                    err(_) => fail render_bad_dimension(loc, escaped(value)),
+                }
+            },
+            "--scale" => {
+                let n = i32.parse(value) ?? 0
+                if n < 1 or n > MOST_SCALE {
+                    fail render_bad_scale(loc, MOST_SCALE, escaped(value))
+                }
+                job.scale = n
+            },
+            _ => {
+                if not value.ends_with(".png") {
+                    fail render_bad_out(loc, escaped_path(value))
+                }
+                job.out = some(value)
+            },
+        }
+    }
+    return job
+}
+
+fn known(name: String) -> bool {
+    for o in OPTIONS {
+        if name == o {
+            return true
+        }
+    }
+    return false
+}
+
+/// Draws `job`'s picture, and says what came of it.
+pub fn run(loc: Locale, job: Job) -> Outcome {
+    var out = Outcome {}
+    match drawn(loc, job, mut out.lines) {
+        ok => {},
+        err(why) => out.failed = some(render_failed(loc, escaped_path(job.world), why)),
+    }
+    return out
+}
+
+fn drawn(loc: Locale, job: Job, lines: mut List<String>) ! String {
+    if not is_dir(job.world) {
+        fail pack_not_a_folder(loc, escaped_path(job.world))
+    }
+    let dimension = job.dimension.to_string()
+    let inside = regions_in(job.world, job.dimension)
+    let folder = "{job.world}/{inside}"
+    var world = World.new(folder, dimension)
+    let regions = match world.regions() {
+        ok(r) => r,
+        err(FsError.NotFound) => fail render_none_saved(loc, dimension),
+        err(e) => fail render_cant_read(loc, escaped_path(folder), "{e}"),
+    }
+    let (first, last) = world.bounds(regions) else fail render_none_saved(loc, dimension)
+    let area = job.area ?? Area { x1: first.x * 16, z1: first.z * 16, x2: last.x * 16 + 15, z2: last.z * 16 + 15 }
+    if not area.fits(job.scale) {
+        let (w, h) = area.pixels(job.scale)
+        fail render_too_large(loc, w, h, MOST_PIXELS, area.least_scale())
+    }
+    let level = level_of(job.world)
+    if journal_pending(job.world, inside) {
+        lines.push(render_journal(loc))
+    }
+    let map = draw(mut world, regions, job.view, area, job.scale)
+    if map.unreadable > 0 {
+        lines.push(render_unreadable(loc, map.unreadable))
+    }
+    if map.newer > 0 {
+        lines.push(render_newer(loc, map.newer))
+    }
+    if map.chunks == 0 {
+        fail render_none_drawn(loc)
+    }
+    let file = job.out.copy() ?? free_name(".", level, job)
+    match put(file, map.image.encode_png()) {
+        ok => {},
+        err(e) => fail render_cant_write(loc, escaped_path(file), "{e}"),
+    }
+    lines.push(render_done(loc, map.chunks, dimension, (area.x1, area.z1), (area.x2, area.z2), escaped_path(file), map.image.width(), map.image.height()))
+}
+
+// Writes `bytes` beside `file` and moves them there, so that a run that's stopped leaves what was
+// there before.
+fn put(file: String, bytes: List<u8>) ! FsError {
+    let temp = temp_path("{file}-", ".tmp")
+    var failed: FsError? = none
+    match write(temp, bytes) {
+        ok => match rename(temp, file) {
+            ok => return,
+            err(e) => failed = some(e),
+        },
+        err(e) => failed = some(e),
+    }
+    match remove_file(temp) {
+        ok => {},
+        err(_) => {},
+    }
+    if let e = failed {
+        fail e
+    }
+}
+
+// The world's folder where it really is, whatever links and dots `world` goes through.
+fn real(world: String) -> String {
+    return match real_path(world) {
+        ok(p) => p,
+        err(_) => world.copy(),
+    }
+}
+
+// The world's name, its folder's.
+fn level_of(world: String) -> String {
+    return path.file_name(real(world)) ?? String("world")
+}
+
+// The folder in the world's that has the dimension's region files. The game's own three were
+// elsewhere before 26.3, and a world is moved when a server first opens it, not here.
+fn regions_in(world: String, dimension: Identifier) -> String {
+    let now = "dimensions/{dimension.namespace}/{dimension.path}/region"
+    let before = match dimension.to_string() {
+        "minecraft:overworld" => "region",
+        "minecraft:the_nether" => "DIM-1/region",
+        "minecraft:the_end" => "DIM1/region",
+        _ => return now,
+    }
+    return if is_dir("{world}/{before}") and not is_dir("{world}/{now}") { String(before) } else { now }
+}
+
+// Whether the rescue journal of the server the world is of holds a chunk of the region files in
+// `inside`. The server has it in its own folder, by the name it knows the world by, which is a path
+// where the world's in a folder of the server's. Either can be a link's.
+fn journal_pending(world: String, inside: String) -> bool {
+    for at in [absolute(world), real(world)] {
+        var below = at.copy()
+        var level = String()
+        while let universe = path.parent_dir(below) {
+            let name = path.file_name(below) else break
+            level = if level.is_empty() { name } else { "{name}/{level}" }
+            if journals_have_chunk(rescue_folder(universe, level), inside) {
+                return true
+            }
+            below = universe
+        }
+    }
+    return false
+}
+
+/// A name nothing in `folder` has: `world-blocks.png`, `world-the_nether-biomes.png`, and with `-2`
+/// and on where that's there.
+pub fn free_name(folder: String, level: String, job: Job) -> String {
+    let view = match job.view {
+        View.Blocks => "blocks",
+        View.Biomes => "biomes",
+        View.Heights => "heights",
+    }
+    var start = level.copy()
+    if job.dimension.to_string() != "minecraft:overworld" {
+        start.push_str("-{job.dimension.path.replace("/", "_")}")
+    }
+    start.push_str("-{view}")
+    var name = "{start}.png"
+    var n = 2
+    while exists("{folder}/{name}") {
+        name = "{start}-{n}.png"
+        n += 1
+    }
+    return name
+}
+
+fn view_named(name: String) -> View? {
+    return match name {
+        "blocks" => some(View.Blocks),
+        "biomes" => some(View.Biomes),
+        "heights" => some(View.Heights),
+        _ => none,
+    }
+}
+
+// `X1,Z1,X2,Z2`: two corners, whichever two, both in the area.
+fn area_of(text: String) -> Area? {
+    let parts = text.split(",")
+    if parts.len() != 4 {
+        return none
+    }
+    var at = List<i32>()
+    for p in parts {
+        let n = i32.parse(p.trim()) else return none
+        if n < -FARTHEST or n > FARTHEST {
+            return none
+        }
+        at.push(n)
+    }
+    return some(Area { x1: at[0].min(at[2]), z1: at[1].min(at[3]), x2: at[0].max(at[2]), z2: at[1].max(at[3]) })
+}

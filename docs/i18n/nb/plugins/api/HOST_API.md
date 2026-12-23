@@ -93,15 +93,15 @@ Med `require-trusted-plugins=true` i `calcite.properties` gis bare 9 av de 31 re
 grant = ["net_http"]
 ```
 
-Med denne innstillingen får en ID i `trusted-plugins` dem uten `grant`, bortsett fra de seks som alltid krever det. [API-referansen](../../docs/plugins/api/README.md#capabilities) viser hvilke rettigheter som gis på forespørsel, og reglene står i [Rettigheter og budsjetter](../../docs/plugins/capabilities-and-budgets.md). Uten innstillingen logger serveren ved oppstart hvilke av de 17 en plugin fikk uten `grant`.
+Med denne innstillingen får en ID i `trusted-plugins` dem uten `grant`, bortsett fra dem som alltid krever det. [API-referansen](../../docs/plugins/api/README.md#capabilities) viser hvilke rettigheter som gis på forespørsel, og reglene står i [Rettigheter og budsjetter](../../docs/plugins/capabilities-and-budgets.md). Uten innstillingen logger serveren ved oppstart hvilke av disse rettighetene en plugin fikk uten `grant`.
 
 ## Versjoner {#versions}
 
-ABI-et har versjon 1.11. En plugin bygd for `calcite_v1` kan lastes inn i alle Calcite-utgaver med hovedversjon 1 av ABI-et. Serveren sjekker bare hovedversjonen i `api_version`, så `"1.0"` er riktig for alle plugins. Nye underversjoner legger bare til funksjoner, hendelser og leverandører, og referansen viser hvilken versjon hver av dem kom i. På en eldre server returnerer en nyere funksjon `unsupported`. Sjekk derfor med `has_feature` eller `abi_version` før du baserer deg på en. ID-er slås opp etter navn ved innlasting og bygges aldri inn i programmet. Dermed fortsetter pluginene å virke når Minecraft oppdateres.
+ABI-et har versjon 1.21. En plugin bygd for `calcite_v1` kan lastes inn i alle Calcite-utgaver med hovedversjon 1 av ABI-et. Serveren sjekker bare hovedversjonen i `api_version`. Pluginbutikken avviser en WASM-plugin som kaller en funksjon som er nyere enn `api_version`, så oppgi versjonen den nyeste funksjonen du bruker, kom i. Nye underversjoner legger bare til funksjoner, hendelser og leverandører, og referansen viser hvilken versjon hver av dem kom i. På en eldre server returnerer en nyere funksjon `unsupported`. Sjekk derfor med `has_feature` eller `abi_version` før du baserer deg på en. ID-er slås opp etter navn ved innlasting og bygges aldri inn i programmet. Dermed fortsetter pluginene å virke når Minecraft oppdateres.
 
 ## Status {#status}
 
-Sidene beskriver ABI 1.11. Hosten har ennå ikke implementert alle funksjonene eller tatt i bruk alle hendelsene. En funksjon som mangler, returnerer `unsupported`. Hver side oppgir på én linje hvilke kall, hendelser og leverandører som ennå ikke virker.
+Sidene beskriver ABI 1.21. Hosten har ennå ikke implementert alle funksjonene eller tatt i bruk alle hendelsene. En funksjon som mangler, returnerer `unsupported`. Hver side oppgir på én linje hvilke kall, hendelser og leverandører som ennå ikke virker.
 
 ## Sider {#pages}
 

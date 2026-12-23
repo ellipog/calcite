@@ -1,0 +1,122 @@
+/// The saves of a level that its store doesn't have yet, in a world that a plugin made in a storage
+/// provider (CAL-3017). Only the rescue journal's batches take a save to such a store, so till then it
+/// has an older one of the chunk, or none. What's read of the chunk is answered with the save itself, as
+/// vanilla's `IOWorker` answers with its pending writes.
+///
+/// Each of the level's IO threads that reads what the journal saves has one of these. The server's thread
+/// tells it of each save and of each batch, in order, before the journal's saver has the batch, and the
+/// saver tells it what came of that. A save counts as stored once the provider took it, or once the
+/// store holds it as one the provider refused, as the store answers with it from then on (D2580).
+module server.unstored
+
+/// How many saves that nothing takes to the store any more are still read, the newest of them: those the
+/// store had no room for or couldn't take, and all of them once the journal has failed.
+pub const LOST_MOST: usize = 4096
+
+pub struct Unsaved<T> {
+    pub what: T
+    // Whether its chunk was unloaded as it was saved, so nothing else holds what it holds.
+    gone: bool
+    // Whether it's to be in the journal's next batch; and the number of the batch it's in, 0 before.
+    ready: bool
+    batch: u64 = 0
+    // Its place among all there were, and whether nothing takes it to the store any more.
+    at: u64
+    lost: bool = false
+}
+
+pub struct Unstored<T> {
+    /// How many that nothing takes to the store any more are kept.
+    pub most: usize = LOST_MOST
+    /// Each by its chunk's key.
+    pub saves: Map<i64, Unsaved<T>> = Map<i64, Unsaved<T>>()
+    /// How many of them wait for the store with their chunk unloaded.
+    pub waiting: usize = 0
+    // How many nothing takes there any more, and how many saves there were so far.
+    lost: usize = 0
+    puts: u64 = 0
+    // Whether the journal has failed, so no batch gets to the store any more.
+    failed: bool = false
+}
+
+impl<T> Unstored<T> {
+    /// Keeps `what`, the save of the chunk at `key`, in the place of an older one: its chunk unloaded with
+    /// it where `gone`, and to be in the journal's next batch where `ready`.
+    pub fn put(mut self, key: i64, what: own T, gone: bool, ready: bool) {
+        self.remove(key)
+        self.puts += 1
+        self.saves.insert(key, Unsaved { what: what, gone: gone, ready: ready, at: self.puts })
+        if gone { self.waiting += 1 }
+        if self.failed {
+            self.lose(key)
+            self.trim()
+        }
+    }
+
+    /// Those that were ready are in the journal's batch numbered `batch`.
+    pub fn batched(mut self, batch: u64) {
+        for s in mut self.saves.values() {
+            if s.ready and s.batch == 0 { s.batch = batch }
+        }
+    }
+
+    /// The store has those of the batches up to `batch`, except those of the chunks in `refused`, which
+    /// nothing takes there again. A save handed over since is in a later batch, and stays.
+    pub fn stored(mut self, batch: u64, refused: List<i64>) {
+        var done = List<i64>()
+        for (k, s) in self.saves {
+            if s.batch > 0 and s.batch <= batch and not s.lost { done.push(k) }
+        }
+        for k in refused {
+            if self.saves.contains(k) and self.saves[k].batch > 0 and self.saves[k].batch <= batch { self.lose(k) }
+        }
+        for k in done {
+            if not self.saves[k].lost { self.remove(k) }
+        }
+        self.trim()
+    }
+
+    /// The journal has failed, so no batch takes anything to the store from here.
+    pub fn lose_all(mut self) {
+        if self.failed { return }
+        self.failed = true
+        var all = List<i64>()
+        for (k, _) in self.saves { all.push(k) }
+        for k in all { self.lose(k) }
+        self.trim()
+    }
+
+    pub fn clear(mut self) {
+        self.saves = Map<i64, Unsaved<T>>()
+        self.waiting = 0
+        self.lost = 0
+    }
+
+    fn remove(mut self, key: i64) {
+        let s = self.saves.remove(key) else return
+        if s.lost {
+            self.lost -= 1
+        } else if s.gone {
+            self.waiting -= 1
+        }
+    }
+
+    fn lose(mut self, key: i64) {
+        if self.saves[key].lost { return }
+        self.saves[key].lost = true
+        self.lost += 1
+        if self.saves[key].gone { self.waiting -= 1 }
+    }
+
+    // Lets go of the oldest that nothing takes to the store any more, an eighth of them at a time, where
+    // there are more than are kept.
+    fn trim(mut self) {
+        if self.lost <= self.most { return }
+        var all = List<(u64, i64)>()
+        for (k, s) in self.saves {
+            if s.lost { all.push((s.at, k)) }
+        }
+        all.sort()
+        for i in 0..self.lost - self.most * 7 / 8 { self.remove(all[i].1) }
+    }
+}

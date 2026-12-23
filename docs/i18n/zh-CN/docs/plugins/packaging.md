@@ -122,7 +122,7 @@ Calcite 根据服务器的操作系统和 CPU 精确匹配路径。要在同一�
 
 登录目录账号后签发创作者密钥。HTTP 客户端向 `POST /mcp` 发送 Bearer 令牌。若使用 stdio，运行 `calx build src/directory/agent.calx -o build/directory-agent`。提供完整的 MCP URL、密钥文件的绝对路径和专用可信包目录的绝对路径。除本机环回外，请使用 HTTPS。
 
-用 `create_project` 创建私有草稿，编辑或上传前用 `get_project` 读取当前修订号。用 `upload_release` 发送 Base64 归档，或用 stdio 的 `upload_file` 指定 `.calcite` 文件名。草稿不会保留插件 ID，也不会更改签名后的目录条目。
+用 `create_project` 创建私有草稿，编辑或上传前用 `get_project` 读取当前修订号。用 `upload_release` 发送 Base64 归档，或用 stdio 的 `upload_file` 指定 `.calcite` 文件名。通过 MCP 发送的归档最大为 50 MiB（52428800 字节），更大的归档请在 Creator Studio 上传。草稿不会保留插件 ID，也不会更改签名后的目录条目。
 
 用 `update_project` 修改条目名称、摘要、Markdown 描述、分类、标签、链接和各语言译文（`en`、`zh`、`ja`、`es`、`pt`、`nb`、`sv`）。`delete_project` 只能删除私有草稿，不能删除已发布的版本。用 `list_releases`、`get_release` 和 `list_events` 查看审核状态与反馈。只有商店管理员可以批准或发布版本。
 

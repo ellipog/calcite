@@ -41,7 +41,7 @@ pub fn textures(ctx: RegionCtx, src: Source) -> Text ! Text {
 
 将资源包放在 `plugins/lobby/files/textures/` 中，`pack.mcmeta` 直接位于该目录下。此示例需要 `commands` 和 `events` 能力。发布本身不需要任何能力。
 
-[Pack links 示例](../../plugins/samples/README.md#pack-links)会发布多个资源包，并将每个显示为玩家可点击的链接。
+[Pack links 示例](../../../../../plugins/samples/packlink/packlink.calx)会发布多个资源包，并将每个显示为玩家可点击的链接。
 
 ## 发布 {#publishing}
 
