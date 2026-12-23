@@ -218,7 +218,7 @@ En feature-type fra pluginen. Målet for kravet er typens ID, for eksempel `crea
 
 | ID | Siden | Kontekst | Funksjon | Eksklusiv |
 | --- | --- | --- | --- | --- |
-| 15 | 1.21 | worldgen | `feature_types` | ja |
+| 15 | 1.22 | worldgen | `feature_types` | ja |
 
 | Operasjon | ID | Virkning | Inndata | Utdata |
 | --- | --- | --- | --- | --- |

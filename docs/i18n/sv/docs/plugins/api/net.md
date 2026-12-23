@@ -592,7 +592,7 @@ Skickar en klient i konfiguration ett datapaketsregister från dess modd, som kl
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 420 | 1.21 | net | `modded_clients` | `modded_clients` | versionstålig |
+| 420 | 1.22 | net | `modded_clients` | `modded_clients` | versionstålig |
 
 ```c
 int32_t calcite_v1_pack_registry_send(uint64_t ctx, uint64_t connection, const uint8_t* registry_ptr, size_t registry_len, const uint8_t* folder_ptr, size_t folder_len);

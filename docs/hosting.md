@@ -22,7 +22,7 @@ Ways to start one:
 
 SIGTERM, SIGINT and SIGHUP still stop the server.
 
-Hot restarts need Linux or macOS, and are tested on Linux. On Windows, and when the server records its inputs (`record-inputs`), `restart` restarts by transfer instead (below). A player connected through a plugin that translates their protocol version is told to join again, and everyone else stays connected.
+Hot restarts need Linux or macOS, and are tested on Linux. On Windows, and when the server records its inputs (`record-inputs`), `restart` restarts by transfer instead (below). A player connected through a plugin that translates their protocol version stays connected too if the plugin can take the connection up again. Otherwise they're told to join again.
 
 ### What happens
 
@@ -189,7 +189,8 @@ The control channel is a socket pair, not a file or a named socket, so no other 
 - Things vanilla doesn't save reset as they would on a stop and start: an item being used, such as a bow being drawn or food being eaten, `/tick freeze`. Clients are told the new process's tick rate and that it isn't frozen.
 - Entities other than the players get new IDs, since the world is loaded fresh, so clients are sent them again. They may jump back to their exact position.
 - Connections that are still logging in or configuring are told to join again.
-- So are players connected through a plugin that translates their protocol version, as what the plugin knows of their connection is in the old process. They leave as the server freezes, saved as on any disconnect, and if the restart then fails they still have to join again.
+- A player connected through a plugin that translates their protocol version sees the world load again for a moment. What the plugin knew of their connection is in the old process, so the new one sends their client through configuration and lets them in where they were.
+- That needs a plugin that can begin in the middle of a connection. With one that can't, they're told to join again. They leave as the server freezes, saved as on any disconnect, and if the restart then fails they still have to join again.
 
 ## Restarting by transfer
 
@@ -210,7 +211,8 @@ What it needs:
 Who gets the message instead of a transfer:
 
 - players still logging in, because the login protocol has no transfer packet;
-- players connected through a plugin that translates their protocol version, when a new process takes over, because that plugin stops as the server freezes, before any transfer is sent;
+- players on a version older than 1.20.5, connected through a plugin that translates it, because those versions have no transfer packet;
+- players connected through a plugin that translates their protocol version and can't take the connection up again, when a new process takes over, because they leave as the server freezes, before any transfer is sent;
 - everyone, when `accepts-transfers` is off;
 - everyone, behind a Velocity proxy (`velocity-forwarding=true`), because a transfer would take them around the proxy.
 

@@ -250,7 +250,7 @@ O que uma operação assíncrona de arquivo faz dentro da pasta do próprio plug
 | `append` | 2 | Acrescenta dados ao fim do arquivo. |
 | `delete` | 3 | Remove o arquivo. |
 | `list` | 4 | Lista os nomes em uma pasta, um por linha. |
-| `entries` | 5 | Lista por nome o que há em uma pasta, um item por linha: o tamanho em bytes, -1 para uma pasta, a última alteração em milissegundos desde 1970 e o nome, separados por um espaço. Links ficam de fora. Desde 1.21. |
+| `entries` | 5 | Lista por nome o que há em uma pasta, um item por linha: o tamanho em bytes, -1 para uma pasta, a última alteração em milissegundos desde 1970 e o nome, separados por um espaço. Links ficam de fora. Desde 1.22. |
 
 ### PackSource
 
@@ -422,6 +422,7 @@ Opções passadas para `connection_translate` ao reivindicar uma conexão para t
 | `connection_heap` | 2 | Apenas para o SDK nativo do Calx. `calcite.abi.connection_frame` mantém o estado em um heap privado por conexão (limitado a 256 heaps de conexão ativos no servidor) com o limite de heap do plugin. O heap é liberado ao fechar, em caso de falha ou ao descarregar o plugin. Outros ambientes retornam unsupported. |
 | `notify_accepted` | 4 | Requer `own_login`. Solicita um aviso `accepted` após todas as verificações de acesso e a espera pela conexão anterior. Nenhum aviso em caso de recusa. |
 | `legacy_login` | 8 | O Calcite autentica os clientes traduzidos das versões estáveis de 1.8 a 26.3 com a troca de chaves de cada protocolo. Incompatível com `own_login`. |
+| `resume` | 16 | O plugin consegue assumir a conexão de novo em play depois de uma reinicialização a quente, então o jogador continua conectado. O processo novo mostra outra vez aos plugins o handshake do cliente. Quem reivindica a conexão com esta opção recebe quadros de `play` para o cliente que tiram as barras de chefe e a lista de jogadores, e depois `start_configuration`, a configuração e o `login` como para um jogador novo. `connection_state_read` devolve o que o plugin com o mesmo ID salvou por último no processo antigo. Sem esta opção o jogador precisa entrar de novo. |
 
 ### EventFlag
 

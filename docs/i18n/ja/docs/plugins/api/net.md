@@ -592,7 +592,7 @@ int32_t calcite_v1_connection_resend(uint64_t ctx, uint64_t connection);
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 420 | 1.21 | net | `modded_clients` | `modded_clients` | プロトコルバージョンに非依存 |
+| 420 | 1.22 | net | `modded_clients` | `modded_clients` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_pack_registry_send(uint64_t ctx, uint64_t connection, const uint8_t* registry_ptr, size_t registry_len, const uint8_t* folder_ptr, size_t folder_len);

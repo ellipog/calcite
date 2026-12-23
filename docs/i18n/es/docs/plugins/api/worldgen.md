@@ -226,7 +226,7 @@ Los siguientes bits del azar con el que se coloca una característica, `BitRando
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 414 | 1.21 | worldgen | ninguna | `feature_types` | independiente de la versión del protocolo |
+| 414 | 1.22 | worldgen | ninguna | `feature_types` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_worldgen_random_next(uint64_t ctx, uint32_t bits, int32_t* out);
@@ -244,7 +244,7 @@ Resultado: `i32`. Los bits, como un número desde 0, o con 32 de ellos cualquier
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 415 | 1.21 | worldgen | ninguna | `feature_types` | independiente de la versión del protocolo |
+| 415 | 1.22 | worldgen | ninguna | `feature_types` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_worldgen_height(uint64_t ctx, uint32_t heightmap, int32_t x, int32_t z, int32_t* out);
@@ -264,7 +264,7 @@ Los estados de bloque de una caja donde se está colocando una característica, 
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 416 | 1.21 | worldgen | ninguna | `feature_types` | independiente de la versión del protocolo |
+| 416 | 1.22 | worldgen | ninguna | `feature_types` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_worldgen_blocks_read(uint64_t ctx, int32_t x0, int32_t y0, int32_t z0, int32_t x1, int32_t y1, int32_t z1, uint8_t* out_ptr, size_t out_cap);
@@ -287,7 +287,7 @@ Pone estados de bloque donde se está colocando una característica, en sus secc
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 417 | 1.21 | worldgen | ninguna | `feature_types` | independiente de la versión del protocolo |
+| 417 | 1.22 | worldgen | ninguna | `feature_types` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_worldgen_blocks_write(uint64_t ctx, const uint8_t* blocks_ptr, size_t blocks_len);

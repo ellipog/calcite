@@ -7,7 +7,7 @@ description: A ABI de plugins calcite_v1, gerada a partir de sua única definiç
 
 Gerado por tools/gen_plugin_abi.calx a partir de plugins/api/v1/calcite_v1.toml. Não edite manualmente.
 
-Versão 1.21, a partir de [`plugins/api/v1/calcite_v1.toml`](../../../../../../plugins/api/v1/calcite_v1.toml). O projeto está em [`docs/plugins/DESIGN.md`](../../../../../plugins/DESIGN.md) (D2274).
+Versão 1.22, a partir de [`plugins/api/v1/calcite_v1.toml`](../../../../../../plugins/api/v1/calcite_v1.toml). O projeto está em [`docs/plugins/DESIGN.md`](../../../../../plugins/DESIGN.md) (D2274).
 
 A ABI estável e plana entre o Calcite e seus plugins. Plugins nativos usam a tabela do host recebida em `calcite_v1_bind`; plugins WASM importam as mesmas funções do módulo `calcite_v1`. Os argumentos são valores simples de C e WASM: inteiros, valores de ponto flutuante, identificadores de 64 bits, um token de contexto e pares de ponteiro e comprimento na memória do próprio plugin.
 
@@ -146,8 +146,8 @@ Um identificador é um `u64`: o índice do slot nos bits 0 a 31, sua geração n
 | `plugin_events` | 10 | 1.0 | Eventos que um plugin define e dispara e que outros plugins assinam. Disponível para plugins nativos e WebAssembly, mas não para os de outros ambientes de execução. |
 | `management_rpc` | 11 | 1.0 | Métodos que um plugin adiciona à API JSON-RPC do servidor de gerenciamento. |
 | `resource_packs` | 12 | 1.8 | Pacotes de recursos que um plugin publica com o servidor em execução e que os jogadores baixam pela própria porta do servidor ou pelo endereço do operador. |
-| `live` | 14 | 1.21 | Uma instância live: memória que dura entre as chamadas do plugin, exceto as de geração do mundo e as de pacotes brutos, e funções que leem e alteram o mundo na hora. Só para plugins nativos. |
-| `feature_types` | 15 | 1.21 | Tipos de característica do plugin que os pacotes de dados podem usar na geração do mundo. Uma biblioteca nativa em `trusted-plugins` também a tem, embora não tenha `worldgen`. |
+| `live` | 14 | 1.22 | Uma instância live: memória que dura entre as chamadas do plugin, exceto as de geração do mundo e as de pacotes brutos, e funções que leem e alteram o mundo na hora. Só para plugins nativos. |
+| `feature_types` | 15 | 1.22 | Tipos de característica do plugin que os pacotes de dados podem usar na geração do mundo. Uma biblioteca nativa em `trusted-plugins` também a tem, embora não tenha `worldgen`. |
 | `data_folder` | 13 | 1.20 | Uma pasta em `plugins/` que um plugin lê e grava na hora, como a que ele tinha quando era um plugin Java. |
 
 ## Capacidades {#capabilities}
@@ -185,7 +185,7 @@ O plugin solicita capacidades em `plugin.toml`. Por padrão, recebe todas elas, 
 | `mining_observer` | 26 | não | Leia um histórico limitado de mineração e dos blocos exibidos nas proximidades. No modo estrito, até plugins confiáveis precisam de autorização explícita. |
 | `visibility_control` | 27 | não | Controla temporariamente uma visibilidade mais restrita para um jogador da região. No modo estrito, até plugins confiáveis precisam de autorização explícita. |
 | `whole_world` | 28 | não | Alcança todos os jogadores, blocos e entidades do servidor a partir de qualquer chamada. Os eventos, comandos, tarefas, mensagens e resultados assíncronos do plugin rodam no escopo `server`, em uma única thread enquanto nenhuma região é processada. |
-| `live` | 31 | não | Mantém memória entre chamadas e altera qualquer mundo, entidade e jogador na hora, na thread do servidor, sem orçamento de tick. Um plugin que a recebe e não é nativo, ou que foi compilado com um SDK anterior ao 1.21, não é carregado. |
+| `live` | 31 | não | Mantém memória entre chamadas e altera qualquer mundo, entidade e jogador na hora, na thread do servidor, sem orçamento de tick. Um plugin que a recebe e não é nativo, ou que foi compilado com um SDK anterior ao 1.22, não é carregado. |
 | `hold_tick` | 30 | não | Levar até 5 segundos em um tick, como código escrito para o Paper pode, onde outro plugin seria interrompido no orçamento de tick. O servidor espera por ele, e o log diz quando isso aconteceu. Com `require-trusted-plugins=true`, precisa da concessão do operador ou de um plugin confiável. |
 | `data_folder` | 29 | não | Lê e grava a pasta que `data_folder` indica em `plugin.toml`, `plugins/<data_folder>/`, com chamadas que respondem na hora. Com `require-trusted-plugins=true`, precisa da autorização do operador ou de um plugin confiável. |
 

@@ -7,7 +7,7 @@ description: Slik beholder en native plugin minnet fra start til den lastes ut, 
 
 En plugin med rettigheten `live` har én live-instans: en verdi som pluginen selv eier, og som blir i minnet mellom kall. Serveren kaller den på servertråden, og det den endrer med `live_*`-funksjonene, endres med en gang, så neste linje leser den nye blokken, entiteten eller stabelen. Den er laget for mods med egne maskiner, nettverk eller kjøretøy, der én endring fører til en annen i samme tick.
 
-Bare native plugins bygget med SDK 1.21 eller nyere kan ha en: `abi.live_call` trenger den native delen av SDK-en. Serveren laster ikke andre plugins som har fått `live`.
+Bare native plugins bygget med SDK 1.22 eller nyere kan ha en: `abi.live_call` trenger den native delen av SDK-en. Serveren laster ikke andre plugins som har fått `live`.
 
 ## Når du bør bruke en {#when-to-use-one}
 
@@ -39,7 +39,7 @@ import calcite.attrs.{plugin}
 import calcite.kit.{Part, to_bytes}
 import std.nbt.{parse_snbt}
 
-@plugin(id: "crystals", name: "Crystals", version: "0.1.0", api: "1.21")
+@plugin(id: "crystals", name: "Crystals", version: "0.1.0", api: "1.22")
 pub struct Crystals {
     crystal: Crystal
 }
@@ -120,13 +120,13 @@ fn nbt(snbt: str) -> List<u8> ! AbiError {
 ```toml
 id = "crystals"
 version = "0.1.0"
-api_version = "1.21"
+api_version = "1.22"
 capabilities = ["live", "registries"]
 ```
 
 `live` dekker alle `live_*`-funksjonene. De andre funksjonene trenger sine egne rettigheter som ellers: `registries` for å registrere blokker og items, `modded_clients` for blokker og menyer som bare en klient med moden din kjenner, og for payloads til den, og `files` for `async_file`.
 
-Med `require-trusted-plugins=true` må serverens operatør føre opp pluginen i `trusted-plugins` eller gi den `live` ([rettigheter](capabilities-and-budgets.md#capabilities)). Uten rettigheten lastes pluginen likevel, men serveren kaller aldri en live-instans. For å si fra til operatøren kan du sjekke `has_capability(CAP_LIVE)` i `part_load`. `has_feature(FEATURE_LIVE)` sier om serveren har live-instanser i det hele tatt. De kom med ABI 1.21.
+Med `require-trusted-plugins=true` må serverens operatør føre opp pluginen i `trusted-plugins` eller gi den `live` ([rettigheter](capabilities-and-budgets.md#capabilities)). Uten rettigheten lastes pluginen likevel, men serveren kaller aldri en live-instans. For å si fra til operatøren kan du sjekke `has_capability(CAP_LIVE)` i `part_load`. `has_feature(FEATURE_LIVE)` sier om serveren har live-instanser i det hele tatt. De kom med ABI 1.22.
 
 `calx.toml` lar pakken bruke modulen `calcite.abi`, som har `LiveInstance` og `live_call`:
 

@@ -7,7 +7,7 @@ description: 让原生插件的内存从启动保留到卸载，在服务器线�
 
 拥有 `live` 能力的插件有一个 live 实例：插件自己的一个值，在各次调用之间一直留在内存中。服务器在服务器线程上调用它，它用 `live_*` 函数更改的内容立即生效，因此下一行代码读到的就是新的方块、实体或物品堆。它适合拥有自己的机器、网络或载具的模组，在这类模组中，一处更改会在同一刻内引出另一处更改。
 
-只有用 1.21 或更高版本 SDK 构建的原生插件才能拥有它：`abi.live_call` 需要 SDK 的原生部分。其他插件如果被授予 `live`，服务器不会加载它们。
+只有用 1.22 或更高版本 SDK 构建的原生插件才能拥有它：`abi.live_call` 需要 SDK 的原生部分。其他插件如果被授予 `live`，服务器不会加载它们。
 
 ## 何时使用 {#when-to-use-one}
 
@@ -39,7 +39,7 @@ import calcite.attrs.{plugin}
 import calcite.kit.{Part, to_bytes}
 import std.nbt.{parse_snbt}
 
-@plugin(id: "crystals", name: "Crystals", version: "0.1.0", api: "1.21")
+@plugin(id: "crystals", name: "Crystals", version: "0.1.0", api: "1.22")
 pub struct Crystals {
     crystal: Crystal
 }
@@ -120,13 +120,13 @@ fn nbt(snbt: str) -> List<u8> ! AbiError {
 ```toml
 id = "crystals"
 version = "0.1.0"
-api_version = "1.21"
+api_version = "1.22"
 capabilities = ["live", "registries"]
 ```
 
 `live` 涵盖所有 `live_*` 函数。其他函数照常需要各自的能力：注册方块和物品需要 `registries`；只有装了你的模组的客户端才认识的方块和菜单，以及发给它的负载，需要 `modded_clients`；`async_file` 需要 `files`。
 
-设置了 `require-trusted-plugins=true` 时，管理员必须把插件列入 `trusted-plugins` 或授予 `live`（见[能力](capabilities-and-budgets.md#capabilities)）。没有该能力时插件仍会加载，但服务器永远不会调用 live 实例。要告知管理员，请在 `part_load` 中查询 `has_capability(CAP_LIVE)`。`has_feature(FEATURE_LIVE)` 说明服务器是否支持 live 实例，这是随 ABI 1.21 加入的。
+设置了 `require-trusted-plugins=true` 时，管理员必须把插件列入 `trusted-plugins` 或授予 `live`（见[能力](capabilities-and-budgets.md#capabilities)）。没有该能力时插件仍会加载，但服务器永远不会调用 live 实例。要告知管理员，请在 `part_load` 中查询 `has_capability(CAP_LIVE)`。`has_feature(FEATURE_LIVE)` 说明服务器是否支持 live 实例，这是随 ABI 1.22 加入的。
 
 `calx.toml` 允许该包使用 `calcite.abi` 模块，其中有 `LiveInstance` 和 `live_call`：
 

@@ -3,7 +3,8 @@
 /// and compressed, both ways, with what arrived and wasn't read; the chat chain, window and
 /// signature cache, and the chunks a client has, through and back; the contract's parts that
 /// differ; a player's item cooldowns, the block they're breaking and their address, through and back,
-/// and blobs of the formats before read without the latter (CAL-1056); and the signals a holder
+/// and blobs of the formats before read without the latter (CAL-1056); what the handshake said of a
+/// player whose connection a plugin translates, through and back; and the signals a holder
 /// passes on.
 module test.handoff
 
@@ -13,12 +14,13 @@ import plugin.net_hooks.{HandshakeInfo}
 import protocol.chat.{ChatSession, MessageSignature}
 import protocol.codec.{Decoder, Encoder}
 import protocol.common.{ChatVisibility, ClientInformation, HumanoidArm, ParticleStatus}
-import protocol.handshake.{ClientIntent}
+import protocol.handshake.{ClientIntent, ClientIntention}
 import nbt.tag.{Tag}
 import resources.identifier.{Identifier}
 import server.chat.{Chain, LastSeenValidator, SignatureCache}
 import server.chunks.{ChunkSender, Chunks, Next, Spiral}
-import server.handoff.{FORMAT, HandedHooks, HandedIntercept, HandedPlayer, OLDEST_FORMAT, HandedServer, Received, Tier, change_tier, contract_changes, contract_detail, contract_differs, exit_line, from_blob, holder_signals, needs_configuring, signal_line}
+import server.handoff.{FORMAT, HandedClaim, HandedHooks, HandedIntercept, HandedPlayer, OLDEST_FORMAT, HandedServer, Received, Tier, change_tier, contract_changes, contract_detail, contract_differs, exit_line, from_blob, holder_signals, needs_configuring, signal_line}
+import server.link.{AdoptionStep, Input, Link}
 import server.restart.{Restarter, holds_all, snapshot_files, unchanged}
 import server.saving.{Save, Saving}
 import std.bytes.{hex}
@@ -74,7 +76,7 @@ fn hooks_text(h: HandedHooks) -> String {
     return "{h.channels} {h.remaps} {h.states} {h.intercepts.map(|i| "{i.plugin} {i.state} {i.packet} {i.nth} {i.on}")} [{shake}] {h.protocol} {h.server_steers} {h.clicks_by_item} {h.use_once} {h.resend}"
 }
 
-// Format 12 carries what plugins know of a player's connection (CAL-2676), and is written only where
+// Format 13 carries what plugins know of a player's connection (CAL-2676), and is written only where
 // one knows something: a handshake, which every client sent, isn't that.
 fn plugins_connections() {
     let shake = HandshakeInfo { protocol: 778, host: "a.example", typed_host: "b.example", port: 25565, intention: ClientIntent.Transfer, markers: ["mod"], replaced: true }
@@ -89,22 +91,64 @@ fn plugins_connections() {
     var s = HandedServer { protocol: 778, contract: "protocol=ab\n".to_bytes(), frozen_ms: 1700000000000, entity_ids: 345, joins: 6, accepts: 9, listener: 5, port: 25565, players: [plain.copy()], used_nonces: [], locale: String("pt"), plugins: [1, 2, 3, 250] }
     check("{s.to_blob()[1 + 15 + 3]}", "8", "a handoff with nothing plugins know of a connection")
     s.players = [plain, known.copy()]
-    let twelve = s.to_blob()
-    check("{FORMAT} {twelve[1 + 15 + 3]}", "12 12", "a handoff with what they know")
-    match from_blob(twelve.copy()) {
+    let thirteen = s.to_blob()
+    check("{FORMAT} {thirteen[1 + 15 + 3]}", "13 13", "a handoff with what they know")
+    match from_blob(thirteen.copy()) {
         Received.Handed(back) => {
             check(hooks_text(back.players[1].hooks), hooks_text(known.hooks), "what plugins know of a connection")
             check("{back.players[0].hooks.is_plain()} {back.players[1].load_timer} {back.players[1].locale_override} {back.plugins} {back.locale}", "true 23 ja [1, 2, 3, 250] pt", "what's beside it")
         },
-        Received.Refused(r) => panic("format 12 refused: {r.reason}"),
+        Received.Refused(r) => panic("format 13 refused: {r.reason}"),
     }
-    // Its bytes read as the format before end elsewhere.
-    var older = twelve.copy()
-    older[1 + 15 + 3] = 11
-    match from_blob(older) {
-        Received.Refused(r) => check("{r.sockets}", "[11, 12]", "format 12's bytes as format 11"),
-        Received.Handed(_) => panic("format 12's bytes were taken as format 11"),
+    // Its bytes read as the formats before end elsewhere.
+    for before in [11u8, 12] {
+        var older = thirteen.copy()
+        older[1 + 15 + 3] = before
+        match from_blob(older) {
+            Received.Refused(r) => check("{r.sockets}", "[11, 12]", "format 13's bytes as an older format"),
+            Received.Handed(_) => panic("format 13's bytes were taken as format {before}"),
+        }
     }
+    // Beside a player whose client is translated, one who is both, and one whose login check was
+    // waived: each has their own through the blob, and through the record a child makes.
+    let claim = HandedClaim { handshake: ClientIntention { protocol_version: 763, host_name: "play.example.org", port: 25570, intention: ClientIntent.Login }, plugin: "refract", state: [2, 251, 0] }
+    var only = player(13, 3)
+    only.claim = some(claim.copy())
+    var both = player(14, 4)
+    both.claim = some(claim.copy())
+    both.hooks = known.hooks.copy()
+    let hooks = known.hooks.copy()
+    var waived = player(15, 5)
+    waived.waived = 4
+    let all: List<HandedPlayer> = [player(11, 1), known, only, both, waived]
+    let want = ["false true false 0 23", "false false true 0 23", "true true false 0 23", "true false true 0 23", "false true false 4 23"]
+    s.players = all.copy()
+    check("{s.to_blob()[1 + 15 + 3]}", "13", "a handoff with all of these")
+    match from_blob(s.to_blob()) {
+        Received.Handed(back) => check(owned(back.players, claim, hooks), "{want}", "each player's own"),
+        Received.Refused(r) => panic("format 13 refused: {r.reason}"),
+    }
+    let net = Net.new()!
+    var log = Link.record(net)
+    log.adoption(AdoptionStep.Stage(1000, all.copy()))
+    var replay = Link.replay(log.take_log())!
+    match replay.next_input()! {
+        Input.Adoption(AdoptionStep.Stage(_, players)) => check(owned(players, claim, hooks), "{want}", "each player's own in the record"),
+        _ => panic("the record holds something else"),
+    }
+    // Written in the oldest format that holds all of it.
+    let formats: List<(List<usize>, i32)> = [([0], 8), ([0, 4], 11), ([2, 4], 12), ([1], 13), ([3], 13)]
+    for (which, format) in formats {
+        s.players = which.map(|i| all[i].copy())
+        check("{s.to_blob()[1 + 15 + 3]}", "{format}", "the format")
+    }
+}
+
+// Of each of `players`: whether it has `claim`, knows nothing of plugins, or has all of `hooks`.
+fn owned(players: List<HandedPlayer>, claim: HandedClaim, hooks: HandedHooks) -> String {
+    let know = hooks_text(hooks)
+    let told = players.map(|p| "{p.claim == some(claim.copy())} {p.hooks.is_plain()} {hooks_text(p.hooks) == know} {p.waived} {p.load_timer}")
+    return "{told}"
 }
 
 fn blob() {
@@ -208,6 +252,34 @@ fn blob() {
     match from_blob(cut) {
         Received.Refused(r) => check("{r.reason.starts_with("the handoff doesn't read")} {r.sockets}", "true [11, 12]", "a cut handoff"),
         Received.Handed(_) => panic("a cut handoff was taken"),
+    }
+}
+
+// A player whose connection a plugin translates has what it's claimed with again in the blob, and so
+// in the record a child makes of taking them over; one beside them has none.
+fn claims() {
+    let said = ClientIntention { protocol_version: 763, host_name: "play.example.org", port: 25570, intention: ClientIntent.Transfer }
+    var older = player(12, 2)
+    let claim = HandedClaim { handshake: said, plugin: "refract", state: [2, 251, 0] }
+    older.claim = some(claim.copy())
+    let s = HandedServer { protocol: 778, contract: "protocol=ab\n".to_bytes(), frozen_ms: 1700000000000, entity_ids: 345, joins: 6, accepts: 9, listener: 5, port: 25565, players: [player(11, 1), older], used_nonces: [] }
+    let twelve = s.to_blob()
+    check("{twelve[1 + 15 + 3]}", "12", "a handoff with a translated player")
+    match from_blob(twelve.copy()) {
+        Received.Handed(back) => {
+            check("{back.players[0].claim == none} {back.players[1].claim == some(claim.copy())}", "true true", "the claims")
+            check("{back.players[1].waived} {back.players[1].locale_override}", "0 ja", "the rest of the translated player")
+            check(hex(back.to_blob()), hex(twelve), "written again")
+        },
+        Received.Refused(r) => panic("format 12 refused: {r.reason}"),
+    }
+    let net = Net.new()!
+    var log = Link.record(net)
+    log.adoption(AdoptionStep.Stage(1000, s.players.copy()))
+    var replay = Link.replay(log.take_log())!
+    match replay.next_input()! {
+        Input.Adoption(AdoptionStep.Stage(_, players)) => check("{players[0].claim == none} {players[1].claim == some(claim)}", "true true", "the claims in the record"),
+        _ => panic("the record holds something else"),
     }
 }
 
@@ -507,6 +579,7 @@ fn saving_hold_barrier() {
 pub fn main() {
     blob()
     plugins_connections()
+    claims()
     streams()
     chat()
     chunks()

@@ -226,7 +226,7 @@ int32_t calcite_v1_worldgen_raw_seed(uint64_t ctx, int64_t* out);
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 414 | 1.21 | worldgen | なし | `feature_types` | プロトコルバージョンに非依存 |
+| 414 | 1.22 | worldgen | なし | `feature_types` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_worldgen_random_next(uint64_t ctx, uint32_t bits, int32_t* out);
@@ -244,7 +244,7 @@ int32_t calcite_v1_worldgen_random_next(uint64_t ctx, uint32_t bits, int32_t* ou
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 415 | 1.21 | worldgen | なし | `feature_types` | プロトコルバージョンに非依存 |
+| 415 | 1.22 | worldgen | なし | `feature_types` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_worldgen_height(uint64_t ctx, uint32_t heightmap, int32_t x, int32_t z, int32_t* out);
@@ -264,7 +264,7 @@ int32_t calcite_v1_worldgen_height(uint64_t ctx, uint32_t heightmap, int32_t x, 
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 416 | 1.21 | worldgen | なし | `feature_types` | プロトコルバージョンに非依存 |
+| 416 | 1.22 | worldgen | なし | `feature_types` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_worldgen_blocks_read(uint64_t ctx, int32_t x0, int32_t y0, int32_t z0, int32_t x1, int32_t y1, int32_t z1, uint8_t* out_ptr, size_t out_cap);
@@ -287,7 +287,7 @@ int32_t calcite_v1_worldgen_blocks_read(uint64_t ctx, int32_t x0, int32_t y0, in
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 417 | 1.21 | worldgen | なし | `feature_types` | プロトコルバージョンに非依存 |
+| 417 | 1.22 | worldgen | なし | `feature_types` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_worldgen_blocks_write(uint64_t ctx, const uint8_t* blocks_ptr, size_t blocks_len);

@@ -250,7 +250,7 @@ Vad en asynkron filåtgärd gör, i pluginens egen mapp.
 | `append` | 2 | Lägger till i slutet av filen. |
 | `delete` | 3 | Tar bort filen. |
 | `list` | 4 | Listar en mapps namn, ett per rad. |
-| `entries` | 5 | Listar det som finns i en mapp efter namn, ett per rad: storleken i byte, -1 för en mapp, när det senast ändrades i millisekunder sedan 1970, och namnet, med ett mellanslag mellan dem. Länkar utelämnas. Sedan 1.21. |
+| `entries` | 5 | Listar det som finns i en mapp efter namn, ett per rad: storleken i byte, -1 för en mapp, när det senast ändrades i millisekunder sedan 1970, och namnet, med ett mellanslag mellan dem. Länkar utelämnas. Sedan 1.22. |
 
 ### PackSource
 
@@ -422,6 +422,7 @@ Flaggor som skickas till `connection_translate` vid anspråk på en anslutning f
 | `connection_heap` | 2 | Bara för native Calx SDK. Kör ramanrop i en privat heap per anslutning som det gjorts anspråk på, med en gräns på 256 aktiva anslutningsheapar över hela servern. Använd `calcite.abi.connection_frame` för beständigt tillstånd. Pluginens heapgräns gäller för varje anslutning. Stängning, fel eller urladdning frigör den. Andra körmiljöer returnerar `unsupported`. |
 | `notify_accepted` | 4 | Kräver `own_login`. Begär en `accepted`-ram efter alla åtkomstkontroller och eventuell väntan på dubbel inloggning. Inget besked vid nekande. |
 | `legacy_login` | 8 | Låt Calcite autentisera översatta utgåvor från 1.8 till och med 26.3 med deras protokolls nyckelutbyte. Kan inte kombineras med `own_login`. |
+| `resume` | 16 | Pluginen kan ta över anslutningen igen i play efter en varm omstart, så att spelaren förblir ansluten. Den nya processen visar klientens handskakning för pluginerna på nytt. Den som gör anspråk på anslutningen med den här flaggan får ramar till klienten i `play` som tar bort bossmätarna och spelarlistan, och sedan `start_configuration`, konfiguration och `login` som för en ny spelare. `connection_state_read` ger den det som pluginen med samma ID senast sparade i den gamla processen. Utan flaggan måste spelaren ansluta igen. |
 
 ### EventFlag
 

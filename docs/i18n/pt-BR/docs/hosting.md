@@ -22,7 +22,7 @@ Formas de iniciar um:
 
 SIGTERM, SIGINT e SIGHUP continuam parando o servidor.
 
-Reinícios sem queda precisam de Linux ou macOS e são testados no Linux. No Windows e quando o servidor está gravando as entradas (`record-inputs`), o `restart` faz o reinício por transferência (veja abaixo). Quem está conectado por um plugin que traduz a versão de protocolo é avisado para entrar de novo, e os outros jogadores continuam conectados.
+Reinícios sem queda precisam de Linux ou macOS e são testados no Linux. No Windows e quando o servidor está gravando as entradas (`record-inputs`), o `restart` faz o reinício por transferência (veja abaixo). Quem está conectado por um plugin que traduz a versão de protocolo também continua conectado se o plugin conseguir assumir a conexão de novo. Se não, é avisado para entrar de novo.
 
 ### O que acontece {#what-happens}
 
@@ -189,7 +189,8 @@ O canal de controle é um par de sockets, não um arquivo nem um socket nomeado,
 - O que o vanilla não salva é resetado como seria ao parar e iniciar o servidor: um item em uso, como um arco sendo puxado ou comida sendo comida, e o `/tick freeze`. Os clientes recebem a taxa de ticks do novo processo e a informação de que ele não está congelado.
 - As entidades que não são jogadores recebem IDs novos, já que o mundo é carregado do zero, então são enviadas de novo aos clientes. Elas podem dar um pulo de volta para a posição exata.
 - As conexões que ainda estão fazendo login ou sendo configuradas são avisadas para entrar de novo.
-- Os jogadores conectados por um plugin que traduz a versão de protocolo deles também são, porque o que o plugin sabe da conexão está no processo antigo. Eles saem quando o servidor congela, salvos como em qualquer desconexão, e se o reinício falhar depois disso, ainda precisam entrar de novo.
+- Quem está conectado por um plugin que traduz a versão de protocolo vê o mundo carregar de novo por um instante. O que o plugin sabia da conexão está no processo antigo, então o novo passa o cliente outra vez pela configuração e coloca o jogador onde estava.
+- Isso exige um plugin que consiga começar no meio de uma conexão. Com um que não consegue, os jogadores são avisados para entrar de novo. Eles saem quando o servidor congela, salvos como em qualquer desconexão, e se o reinício falhar depois disso, ainda precisam entrar de novo.
 
 ## Reiniciando por transferência {#restarting-by-transfer}
 
@@ -210,7 +211,8 @@ O que isso exige:
 Quem recebe a mensagem em vez de uma transferência:
 
 - jogadores que ainda estão fazendo login, porque o protocolo de login não tem pacote de transferência;
-- jogadores conectados por um plugin que traduz a versão de protocolo deles, quando um novo processo assume, porque esse plugin para quando o servidor congela, antes de qualquer transferência ser enviada;
+- jogadores com uma versão anterior à 1.20.5, conectados por um plugin que a traduz, porque essas versões não têm pacote de transferência;
+- jogadores conectados por um plugin que traduz a versão de protocolo deles e não consegue assumir a conexão de novo, quando um novo processo assume, porque eles saem quando o servidor congela, antes de qualquer transferência ser enviada;
 - todos, quando `accepts-transfers` está desligado;
 - todos, atrás de um proxy Velocity (`velocity-forwarding=true`), porque uma transferência os levaria por fora do proxy.
 

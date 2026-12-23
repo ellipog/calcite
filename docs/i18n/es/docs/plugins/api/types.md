@@ -250,7 +250,7 @@ Lo que hace una operación asíncrona de archivo dentro de la carpeta del plugin
 | `append` | 2 | Añade datos al final del archivo. |
 | `delete` | 3 | Elimina el archivo. |
 | `list` | 4 | Enumera los nombres de una carpeta, uno por línea. |
-| `entries` | 5 | Enumera lo que hay en una carpeta por nombre, uno por línea: su tamaño en bytes, -1 si es una carpeta, cuándo cambió por última vez en milisegundos desde 1970 y su nombre, separados por un espacio. Los enlaces se omiten. Desde 1.21. |
+| `entries` | 5 | Enumera lo que hay en una carpeta por nombre, uno por línea: su tamaño en bytes, -1 si es una carpeta, cuándo cambió por última vez en milisegundos desde 1970 y su nombre, separados por un espacio. Los enlaces se omiten. Desde 1.22. |
 
 ### PackSource
 
@@ -422,6 +422,7 @@ Opciones pasadas a `connection_translate` al reclamar una conexión para traducc
 | `connection_heap` | 2 | Solo para el SDK nativo de Calx. `calcite.abi.connection_frame` conserva el estado en un montón privado por conexión (con un límite de 256 montones de conexión activos en el servidor), limitado por el presupuesto de memoria del plugin. Se libera al cerrar, fallar o descargar el plugin. Los demás entornos devuelven unsupported. |
 | `notify_accepted` | 4 | Requiere `own_login`. Solicita un aviso `accepted` tras todos los controles de acceso y la espera por otra conexión. No se envía si se deniega el acceso. |
 | `legacy_login` | 8 | Calcite autentica a los clientes traducidos de las versiones estables de 1.8 a 26.3 con el intercambio de claves de cada protocolo. Incompatible con `own_login`. |
+| `resume` | 16 | El plugin puede volver a hacerse cargo de la conexión en play tras un reinicio en caliente, así que el jugador sigue conectado. El proceso nuevo vuelve a mostrar a los plugins el handshake del cliente. El que la reclama con esta opción recibe tramas de `play` hacia el cliente que le quitan las barras de jefe y la lista de jugadores, y luego `start_configuration`, la configuración y `login` como con un jugador nuevo. `connection_state_read` le da lo último que guardó en el proceso antiguo el plugin con el mismo ID. Sin esta opción el jugador tiene que volver a entrar. |
 
 ### EventFlag
 

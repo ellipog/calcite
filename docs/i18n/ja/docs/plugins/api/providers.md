@@ -218,7 +218,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 
 | ID | 導入バージョン | スコープ | 機能 | 排他 |
 | --- | --- | --- | --- | --- |
-| 15 | 1.21 | worldgen | `feature_types` | はい |
+| 15 | 1.22 | worldgen | `feature_types` | はい |
 
 | 操作 | ID | 内容 | 入力 | 出力 |
 | --- | --- | --- | --- | --- |

@@ -226,7 +226,7 @@ De neste bitene av tilfeldighetene en feature plasseres med, `BitRandomSource.ne
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 414 | 1.21 | worldgen | ingen | `feature_types` | versjonsuavhengig |
+| 414 | 1.22 | worldgen | ingen | `feature_types` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_worldgen_random_next(uint64_t ctx, uint32_t bits, int32_t* out);
@@ -244,7 +244,7 @@ Resultat: `i32`. Bitene, som et tall fra 0, eller en hvilken som helst `i32` med
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 415 | 1.21 | worldgen | ingen | `feature_types` | versjonsuavhengig |
+| 415 | 1.22 | worldgen | ingen | `feature_types` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_worldgen_height(uint64_t ctx, uint32_t heightmap, int32_t x, int32_t z, int32_t* out);
@@ -264,7 +264,7 @@ Blokktilstandene i en boks der en feature plasseres, også det featuren har skre
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 416 | 1.21 | worldgen | ingen | `feature_types` | versjonsuavhengig |
+| 416 | 1.22 | worldgen | ingen | `feature_types` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_worldgen_blocks_read(uint64_t ctx, int32_t x0, int32_t y0, int32_t z0, int32_t x1, int32_t y1, int32_t z1, uint8_t* out_ptr, size_t out_cap);
@@ -287,7 +287,7 @@ Legger ned blokktilstander der en feature plasseres, rett i seksjonene slik malm
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 417 | 1.21 | worldgen | ingen | `feature_types` | versjonsuavhengig |
+| 417 | 1.22 | worldgen | ingen | `feature_types` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_worldgen_blocks_write(uint64_t ctx, const uint8_t* blocks_ptr, size_t blocks_len);

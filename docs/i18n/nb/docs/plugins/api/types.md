@@ -250,7 +250,7 @@ Hva en asynkron filoperasjon gjør i pluginens egen mappe.
 | `append` | 2 | Legger til innhold på slutten av filen. |
 | `delete` | 3 | Fjerner filen. |
 | `list` | 4 | Lister navnene i en mappe, ett per linje. |
-| `entries` | 5 | Lister det som er i en mappe etter navn, ett per linje: størrelsen i byte, -1 for en mappe, når det sist ble endret i millisekunder siden 1970, og navnet, med mellomrom mellom. Lenker utelates. Siden 1.21. |
+| `entries` | 5 | Lister det som er i en mappe etter navn, ett per linje: størrelsen i byte, -1 for en mappe, når det sist ble endret i millisekunder siden 1970, og navnet, med mellomrom mellom. Lenker utelates. Siden 1.22. |
 
 ### PackSource
 
@@ -422,6 +422,7 @@ Valg som sendes til `connection_translate` når en plugin tar over en tilkobling
 | `connection_heap` | 2 | Bare for det native Calx-SDK-et. `calcite.abi.connection_frame` lagrer tilstand i en egen heap per tilkobling (begrenset til 256 aktive tilkoblingsheaper på hele serveren) med samme grense som pluginens heap. Den frigjøres ved lukking, feil eller avlasting. Andre kjøremiljøer returnerer unsupported. |
 | `notify_accepted` | 4 | Krever `own_login`. Be om én `accepted`-melding etter alle adgangskontroller, også venting på en tidligere tilkobling. Ingen melding ved avslag. |
 | `legacy_login` | 8 | La Calcite autentisere oversatte klienter fra utgitte versjoner fra 1.8 til og med 26.3 med klientens egen nøkkelutveksling. Kan ikke kombineres med `own_login`. |
+| `resume` | 16 | Pluginen kan ta over tilkoblingen igjen i play etter en varm omstart, så spilleren fortsatt er tilkoblet. Den nye prosessen viser pluginene klientens håndtrykk på nytt. Den som gjør krav på tilkoblingen med dette valget, får rammer til klienten i `play` som fjerner bosslinjene og spillerlisten, og deretter `start_configuration`, konfigurasjon og `login` som for en ny spiller. `connection_state_read` gir den det pluginen med samme ID sist lagret i den gamle prosessen. Uten dette valget må spilleren koble til på nytt. |
 
 ### EventFlag
 
