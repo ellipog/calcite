@@ -4,7 +4,7 @@ module rig.lockstep
 // one to the same packets and lines.
 //
 //     calx rig/lockstep.calx [--bots 4] [--seconds 20] [--workers 8] [--sessions 2]
-//                            [--world DIR] [--server EXE] [--swarm EXE]
+//                            [--world DIR] [--server EXE] [--swarm EXE] [--one-pass]
 //                            [--terrain | --mob-ai | --hooks | --virtual | --combat | --block-rules | --redstone-power | --physics | --pathfinding | --fluid-rules | --spawning | --raids | --trades | --regroup]
 //
 // The server is Calcite's release build, recording its inputs, in a new world of a fixed seed in
@@ -14,7 +14,12 @@ module rig.lockstep
 // its own thread, and checks each packet sent and line logged against the recording. Any
 // difference fails, with where it first was. Each session after the first carries on in the
 // world the one before left, the bots seeing 2 chunks further and starting from where they were,
-// so the chunks it parked part-way are made full (D683), and is replayed in turn (CAL-114).
+// so the chunks it parked part-way are made full (D683), and is replayed in turn (CAL-114). The
+// second also sends a bot 1,024 blocks away, so mobs spawn, plants grow and rain falls in two
+// regions on threads of their own (CAL-2804).
+//
+// `parallel-regions` is on in the recording, whatever machine this is, and a replay goes by its
+// recording. --one-pass records with it off.
 //
 // --world starts from a copy of a saved world instead of a new one. A replay's generator makes
 // again the chunks Calcite saved part-way just as it carried on from them, so only a world
@@ -59,8 +64,8 @@ module rig.lockstep
 // block under it, live. As with --mob-ai, the layers' lines are only read from the recording; none
 // may be disabled, and each has to have logged that it was called.
 //
-// --regroup runs one session on a flat world with `parallel-regions` on, recorded on `--pool` workers
-// and replayed on one and on `--pool`, comparing raw packets (CAL-1585). The bots stand in three
+// --regroup runs one session on a flat world, recorded on `--pool` workers and replayed on one and on
+// `--pool`, comparing raw packets (CAL-1585). The bots stand in three
 // groups 1,024 blocks apart, each beside an observer clock driving a piston, a lamp and a dispenser of
 // arrows, and beside mobs that hunt each other. Every second and a half the console sends two of the
 // groups to within 160 blocks of the next one, or back, so three regions join and part again, each
@@ -1203,7 +1208,7 @@ fn record(server: String, swarm: String, world: String, args: Args, view: i64, p
     if args.raw {
         srv_cmd = with_packet_dump(srv_cmd, "recorded.packets", if args.physics or args.trades or args.pathfinding { 1 } else { args.pool })
     }
-    if args.regroup {
+    if args.regroup or args.split {
         srv_cmd = srv_cmd.env(String("CALCITE_REGION_REPORT"), String("1"))
     }
     if ci_role {
@@ -1639,8 +1644,8 @@ struct Args {
     pool: i64 = 4
     /// Teleport a bot away from spawn to exercise a split logical layout.
     split: bool = false
-    /// Record with `parallel-regions` on, which the replays take from the recording.
-    actors: bool = false
+    /// Record with `parallel-regions` off, which the replays take from the recording.
+    one_pass: bool = false
     /// How many sessions are recorded and replayed, each carrying on in the world the last left.
     sessions: i64 = 2
     /// A server already built, instead of building one.
@@ -1893,7 +1898,7 @@ pub fn main() {
         regroup.seconds = args.seconds.max(REGROUP_SECONDS)
         regroup.raw = true
         regroup.split = true
-        regroup.actors = true
+        regroup.one_pass = false
         fresh(world.copy(), regroup)
         check(server, swarm, world, regroup, 1, args.workers, 5, ci_role, none)
         println("same: regions joining and parting while busy, recorded on {args.pool} workers and replayed on one and {args.pool}")
@@ -1940,7 +1945,9 @@ fn call(ctx: u64, kind: u32, claim: u64, len: u32) -> i32 {
     }
     fresh(world.copy(), args)
     for session in 1..args.sessions + 1 {
-        check(server.copy(), swarm.copy(), world.copy(), args, session, args.workers, VIEW + 2 * (session - 1), ci_role, none)
+        var how = args.copy()
+        if session == 2 and args.bots >= 2 { how.split = true }
+        check(server.copy(), swarm.copy(), world.copy(), how, session, args.workers, VIEW + 2 * (session - 1), ci_role, none)
     }
     println("same: one thread and many gave the same packets and lines")
 }
@@ -1980,7 +1987,7 @@ fn check(server: String, swarm: String, world: String, args: Args, session: i64,
     }
     // A port of its own each session, which its replay listens on too (CAL-1235).
     let port = free_port()
-    settings(world.copy(), workers, view, port, loaded, args.trades or args.raids or args.pathfinding or args.combat or args.spawning or args.regroup, args.actors)
+    settings(world.copy(), workers, view, port, loaded, args.trades or args.raids or args.pathfinding or args.combat or args.spawning or args.regroup, not args.one_pass)
     var began = unsafe { Instant.now() }
     let mob_layers = if args.mob_ai { layers.copy() } else { [] }
     let (log, bots, server_lines) = record(server.copy(), swarm, world.copy(), args, view, port, ci_role, calx.copy(), mob_layers.copy())
@@ -2061,6 +2068,7 @@ fn check(server: String, swarm: String, world: String, args: Args, session: i64,
         }
     }
     if args.regroup { check_regrouped(server_lines) }
+    if args.split and not args.regroup and not args.one_pass { check_apart(server_lines) }
     if args.spawning {
         for line in server_lines {
             if line.contains("PLUGIN DISABLED: spawning_") { die("lockstep: {line}") }
@@ -2197,14 +2205,14 @@ fn check(server: String, swarm: String, world: String, args: Args, session: i64,
         println("  {recorded_logs.len()} mob AI plugin lines matched")
     }
     if args.raw {
-        check_topology(server_lines, if args.physics or args.trades or args.pathfinding { 1 } else { args.pool }, args.split, args.actors)
-        check_topology(tail, 1, args.split, args.actors)
+        check_topology(server_lines, if args.physics or args.trades or args.pathfinding { 1 } else { args.pool }, args.split, not args.one_pass)
+        check_topology(tail, 1, args.split, not args.one_pass)
         let many_pool = if args.spawning { 4i64 } else { args.pool }
         let (matched, many, _, _) = replay(server, world.copy(), log.copy(), ci_role, calx, "replayed-many.packets", many_pool)
         if not matched {
             die("lockstep: replay at pool={many_pool} diverged:\n{many.join("\n")}")
         }
-        check_topology(many, many_pool, args.split, args.actors)
+        check_topology(many, many_pool, args.split, not args.one_pass)
         compare_packets(world.copy(), "replayed-one.packets")
         compare_packets(world.copy(), "replayed-many.packets")
     }
@@ -2241,6 +2249,19 @@ fn check_regrouped(lines: List<String>) {
             let peak = i64.parse(found.get(1)!)!
             let created = i64.parse(found.get(2)!)!
             if peak < 3 or created < peak + 2 * REGROUP_TIMES { die("lockstep: the regions didn't join and part {REGROUP_TIMES} times: {line}") }
+            return
+        }
+    }
+    die("lockstep: the server gave no count of its regions:\n{last(lines, 40)}")
+}
+
+/// Fails unless a session that sent a bot away had two regions at once.
+fn check_apart(lines: List<String>) {
+    var pattern = Regex.new(#"^live regions: ticks=\d+, peak-actors=(\d+), "#)!
+    for line in lines {
+        if let found = pattern.captures(line) {
+            println(line)
+            if i64.parse(found.get(1)!)! < 2 { die("lockstep: the bot sent away had no region of its own: {line}") }
             return
         }
     }
