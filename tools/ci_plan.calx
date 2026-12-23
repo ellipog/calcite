@@ -4280,9 +4280,22 @@ fn main_rig_coalesces_pushes_and_folds_ordinary_prs() {
     assert(rig.contains(#"MAIN_PUSH: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}"#), "no-op shortcut applies only to main pushes")
     assert(rig.contains(#"if [ "$MAIN_PUSH" = "true" ] && grep -qx 'run_ci=false' "$plan"; then"#), "missing or failed plans must not skip release builds")
     assert(rig.contains("&& needs.plan.outputs.main_push_skip == 'true'"), "a no-op main push must still report a Rig gate result")
-    assert(rig.contains("&& 'Rig gate (ignored label)' || 'Rig gate'"), "ignored-label runs must never emit a skipped Rig gate check")
+    assert(rig.contains("&& 'Rig gate (ignored event)' || 'Rig gate'"), "ignored events must never emit a skipped Rig gate check, which would count as passed")
     assert(rig.contains("needs: [pr-build, pr-unit, pr-tests, pr-checks, plan, ") and rig.contains("prune-caches:"), "Rig gate waits for every pull request job, and cache pruning runs in a dedicated job")
     assert(rig.contains("plugin-fixtures-v2-") and not rig.contains("calcite/src/plugin/**"), "plugin fixtures cache must not hash unrelated server host files")
+}
+
+@test
+fn drafts_leave_out_server_and_deep_checks() {
+    let rig = read_text(under(String(".github/workflows/rig.yml")))! ?? String()
+    let deep = read_text(under(String(".github/workflows/rig-deep.yml")))! ?? String()
+    assert(rig.contains("types: [opened, synchronize, reopened, labeled, ready_for_review]"), "marking a pull request ready runs what its draft left out (CAL-3042)")
+    assert(deep.contains("types: [opened, synchronize, reopened, ready_for_review]"), "marking a pull request ready runs the deep checks its draft left out (CAL-3042)")
+    assert(rig.contains("if: needs.pr-build.outputs.server_shards != '[]' && !github.event.pull_request.draft"), "a draft leaves out the server tests")
+    assert(rig.contains("if: needs.pr-build.outputs.run_checks == 'true' && !github.event.pull_request.draft"), "a draft leaves out the server checks")
+    assert(deep.contains("(github.event_name != 'workflow_run' && !github.event.pull_request.draft) ||"), "a draft leaves out the deep checks")
+    // The gate goes by the plan alone, so a job a draft left out fails it like any other that didn't run.
+    assert(rig.contains(#"if [ "$SERVER_SHARDS" = "[]" ]; then want="skipped"; fi"#) and rig.contains(#"if [ "$RUN_CHECKS" = "false" ]; then want="skipped"; fi"#), "Rig gate must fail on a draft whose planned server tests or checks were left out")
 }
 
 @test
@@ -5812,10 +5825,10 @@ fn rig_step_script(name: str) -> String {
 
 /// Whether Rig gate passes a pull request whose jobs ended as `results` (build, unit, tests,
 /// checks), planned `shards` and `checks`, and got the plans `plans` in the first two.
-fn gate_passes(script: String, results: (str, str, str, str), shards: str, checks: str, plans: (str, str)) -> bool {
+fn gate_passes(script: String, results: (str, str, str, str), shards: str, checks: str, plans: (str, str), draft: bool = false) -> bool {
     let (build, unit, tests, server_checks) = results
     let (build_plan, unit_plan) = plans
-    let out = Command.new("bash").args(["-c", script.copy()]).env("BUILD_RESULT", build).env("UNIT_RESULT", unit).env("TESTS_RESULT", tests).env("CHECKS_RESULT", server_checks).env("SERVER_SHARDS", shards).env("RUN_CHECKS", checks).env("BUILD_PLAN", build_plan).env("UNIT_PLAN", unit_plan).output()!
+    let out = Command.new("bash").args(["-c", script.copy()]).env("BUILD_RESULT", build).env("UNIT_RESULT", unit).env("TESTS_RESULT", tests).env("CHECKS_RESULT", server_checks).env("SERVER_SHARDS", shards).env("RUN_CHECKS", checks).env("BUILD_PLAN", build_plan).env("UNIT_PLAN", unit_plan).env("DRAFT", bstr(draft)).output()!
     return out.status.success()
 }
 
@@ -5840,7 +5853,12 @@ fn rig_gate_passes_only_when_each_planned_pr_job_did() {
     }
     assert(not gate_passes(script.copy(), ("success", "success", "skipped", "skipped"), "", "", same), "a plan without its outputs")
     assert(not gate_passes(script.copy(), ("success", "success", "success", "success"), two, "true", ("a1", "b2")), "two different plans")
-    assert(not gate_passes(script, ("success", "success", "success", "success"), two, "true", ("", "")), "no plans")
+    assert(not gate_passes(script.copy(), ("success", "success", "success", "success"), two, "true", ("", "")), "no plans")
+    // A draft leaves out the server jobs, which only passes where the plan has none.
+    assert(not gate_passes(script.copy(), ("success", "success", "skipped", "skipped"), two, "true", same, draft: true), "a draft with server tests and checks planned")
+    assert(not gate_passes(script.copy(), ("success", "success", "skipped", "skipped"), two, "false", same, draft: true), "a draft with server tests planned")
+    assert(not gate_passes(script.copy(), ("success", "success", "skipped", "skipped"), "[]", "true", same, draft: true), "a draft with server checks planned")
+    assert(gate_passes(script, ("success", "success", "skipped", "skipped"), "[]", "false", same, draft: true), "a draft with nothing for the server jobs to run")
 }
 
 /// Whether Rig gate passes a labelled pull request or a push whose builds passed and whose jobs in

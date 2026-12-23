@@ -1379,7 +1379,7 @@ calx test oracle/datagen/tests/test_convert.calx
 calx test oracle/datagen/tests/test_calx_tables.calx
 ```
 
-CI ([`.github/workflows/rig.yml`](../.github/workflows/rig.yml)) runs what [`tools/ci_plan.calx`](../tools/ci_plan.calx) picks for the files a change touches, and reports as `Rig gate`. A pull request runs on Linux only, unless it has the `windows-ci` label, which adds Windows, or `full-ci`, which runs everything on both. Pushes to `main` run on both. The jobs run:
+CI ([`.github/workflows/rig.yml`](../.github/workflows/rig.yml)) runs what [`tools/ci_plan.calx`](../tools/ci_plan.calx) picks for the files a change touches, and reports as `Rig gate`. A pull request runs on Linux only, unless it has the `windows-ci` label, which adds Windows, or `full-ci`, which runs everything on both. A draft without either label leaves out the server tests and checks, and `Rig gate` fails if the plan had any, until the pull request is marked ready and they run. Pushes to `main` run on both. The jobs run:
 
 - Calcite's tests (`calx src/test/run.calx`), the tests inside source files and the docs' examples;
 - the rig's own tests, above, the data converter's and the CI planner's, with `tools/run_rig_tests.calx`;
