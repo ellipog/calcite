@@ -448,7 +448,7 @@ import world.pos.{BlockPos, ChunkPos}
 import world.change_log.{CHANGE_ENTITY_PUT, CHANGE_ITEM_MADE, CHANGE_ITEM_TAKEN, ChangeCause, ItemNote}
 import world.edits.{COPY_BIOMES, COPY_ENTITIES, Copying, EDIT_ANY, EDIT_DONE, EDIT_RUNNING, EDIT_STOPPED, EditJob, EditRow, MAX_EDIT_RATE, ROW_ADD, ROW_BIOME, ROW_REMOVE, row_at}
 import world.guards.{Guards, guards_id, load_guards}
-import world.world_causes.{ACT_ARRIVE, ACT_BREAK, ACT_BUILD, ACT_HEAL, ACT_HUNGER, ACT_HURT_ANIMAL, ACT_DROP, ACT_ENTER, ACT_FALL_HURT, ACT_HURT_MONSTER, ACT_LEAVE, ACT_MOB_HURT, ACT_MOB_SPAWN, ACT_MONSTER_SPAWN, ACT_OPEN, ACT_PICK_UP, ACT_PLACED_HURT, ACT_PLAYER_HURT, ACT_PVP, ACT_STEP, ACT_TRAMPLE, ACT_WARP, ACT_USE, ACT_USE_ENTITY, CAUSE_COMMAND, CAUSE_CREEPER, CAUSE_EXPLOSION, CAUSE_FALLING, CAUSE_FIREBALL, CAUSE_GROWTH, CAUSE_HOPPER, CAUSE_LIGHTNING, CAUSE_MOB, CAUSE_OTHER, CAUSE_PLAYER, CAUSE_PLUGIN, CAUSE_REDSTONE, CAUSE_TNT, CAUSE_WITHER}
+import world.world_causes.{ACT_ARRIVE, ACT_BREAK, ACT_BUILD, ACT_HEAL, ACT_HUNGER, ACT_HURT_ANIMAL, ACT_DROP, ACT_ENTER, ACT_FALL_HURT, ACT_HURT_MONSTER, ACT_LEAVE, ACT_MOB_HURT, ACT_MOB_SPAWN, ACT_MONSTER_SPAWN, ACT_OPEN, ACT_PICK_UP, ACT_PLACED_HURT, ACT_PLAYER_HURT, ACT_PVP, ACT_STEP, ACT_TRAMPLE, ACT_WARP, ACT_USE, ACT_USE_ENTITY, CAUSE_COMMAND, CAUSE_CREEPER, CAUSE_EXPLOSION, CAUSE_FALLING, CAUSE_FIREBALL, CAUSE_GROWTH, CAUSE_HOPPER, CAUSE_LIGHTNING, CAUSE_MOB, CAUSE_PLAYER, CAUSE_PLUGIN, CAUSE_PORTAL, CAUSE_REDSTONE, CAUSE_TNT, CAUSE_WITHER}
 import plugin.abi_v1.{EVENT_EXPLOSION}
 import world.ticks.{ScheduledTick}
 import world.entity_facts.{CREATURE, MONSTER, PEACEFUL, SUMMON, living_types, types as type_facts}
@@ -11139,7 +11139,7 @@ pub struct Network {
     // to be full, which vanilla's are as the chunk's promoted, `postLoadProtoChunk`, before it can
     // be ready to send; so they pair with whoever's view has it as it isn't sent yet (D589).
     coming_full: (usize, i64)? = none
-    // Whether what comes into a level now was in it already, saved with its chunk.
+    // Whether what comes into a level now is no news to its log, `add_read`'s `loaded`.
     arriving: bool = false
     // The level whose players what a chunk's generation made doesn't pair with as it's added, to
     // pair in its sections' order after, `pair_added` (CAL-1392).
@@ -42242,15 +42242,19 @@ impl Network {
             EntityAction.Teleport(to) => {
                 let dest = self.plugin_world_slot(to.world) else return
                 let was = self.levels[dest].begin_cause(ChangeCause { kind: CAUSE_PLUGIN, plugin: order.plugin.copy() })
-                let kept = self.levels[dest].change_guarded(mth_floor(to.x), mth_floor(to.y), mth_floor(to.z))
+                if not self.levels[dest].change_guarded(mth_floor(to.x), mth_floor(to.y), mth_floor(to.z)) {
+                    let here = self.levels[d].begin_cause(ChangeCause { kind: CAUSE_PLUGIN, plugin: order.plugin.copy() })
+                    if let err(_) = self.entity_teleport(d, id, dest, to.x, to.y, to.z, 0, to.yaw, to.pitch, none, false, 0) {}
+                    self.levels[d].end_cause(here)
+                }
                 self.levels[dest].end_cause(was)
-                if kept { return }
-                if let err(_) = self.entity_teleport(d, id, dest, to.x, to.y, to.z, 0, to.yaw, to.pitch, none, false, 0) {}
             },
             EntityAction.Remove => {
+                let was = self.levels[d].begin_cause(ChangeCause { kind: CAUSE_PLUGIN, plugin: order.plugin.copy() })
                 let held = self.take_entities(d)
                 let all = self.gone_now(held, d, id)
                 self.put_entities(d, all)
+                self.levels[d].end_cause(was)
                 self.show_outside_tick(d)
             },
             EntityAction.Modify(MobOrder.Velocity(x, y, z)) => {
@@ -44887,7 +44891,7 @@ impl Network {
             self.logs.push(Entry.warn(String("Couldn't reattach entity to player")))
             return
         }
-        self.add_group(d, group, false)
+        self.add_group(d, group, false, loaded: true)
         if con.prepare.rerouted { return }
         let attach = uuid_of(root, "Attach")
         let es = self.take_entities(d)
@@ -85797,11 +85801,11 @@ impl Network {
     }
 
     // Adds what was read together, `all`, to the level `d`, each seen as far as what rides it is before that's
-    // in too (CAL-742); those kept as they were read only with `kept`.
-    fn add_group(mut self, d: usize, all: List<ReadEntity>, kept: bool) {
+    // in too (CAL-742); those kept as they were read only with `kept`. `loaded` as `add_read` has it.
+    fn add_group(mut self, d: usize, all: List<ReadEntity>, kept: bool, loaded: bool = false) {
         self.note_group(all)
         for one in all {
-            if kept or read_id(one) != none { self.add_read(d, one) }
+            if kept or read_id(one) != none { self.add_read(d, one, loaded: loaded) }
         }
         self.groups_in(d)
     }
@@ -91160,8 +91164,9 @@ impl Network {
 
     // `addEntity` of what the level `d` read, `got`: an item last in the tick list and paired
     // with the players that see it, and the rest kept to save again, with a place in their
-    // sections (CAL-148, drawn out of `take_in_entities`, D588).
-    fn add_read(mut self, d: usize, got: ReadEntity) {
+    // sections (CAL-148, drawn out of `take_in_entities`, D588). `loaded` where it was saved or
+    // generated with its chunk, or saved with a player, so the world log has nothing new to tell.
+    fn add_read(mut self, d: usize, got: ReadEntity, loaded: bool = false) {
         if let ReadEntity.Kept(tag) = got {
             let counted = self.kept_type(tag)
             var now = self.take_entities(d)
@@ -91176,7 +91181,7 @@ impl Network {
             self.put_entities(d, now)
             return
         }
-        self.arriving = true
+        self.arriving = loaded
         match got {
             ReadEntity.Item(e) => self.add_item(d, e.copy(), none),
             ReadEntity.Orb(o) => self.add_orb(d, o.copy(), none),
@@ -91488,7 +91493,7 @@ impl Network {
                 uuids.push(u)
             }
             let all = self.entities_with_riders(d, data, mut lines)
-            self.add_group(d, all, true)
+            self.add_group(d, all, true, loaded: true)
         }
         if not uuids.is_empty() {
             var es = self.take_entities(d)
@@ -91516,7 +91521,7 @@ impl Network {
         for tag in tags {
             let Tag.Compound(m) = tag else continue
             let all = self.entities_with_riders(d, m.copy(), mut lines)
-            self.add_group(d, all, true)
+            self.add_group(d, all, true, loaded: true)
         }
         for e in lines {
             self.logs.push(e.copy())
@@ -92530,7 +92535,7 @@ impl Network {
         var came = List<i64>()
         for chunk in inbox {
             let k = chunk.pos.pack()
-            self.add_group(d, chunk.entities, true)
+            self.add_group(d, chunk.entities, true, loaded: true)
             var after = self.take_entities_keep_compact(d)
             after.loads.insert(k, true)
             if after.journal_unloaded.remove(k) != none {
@@ -92882,21 +92887,18 @@ impl Network {
         self.put_entities(d, es)
     }
 
-    // Records the item `e` as it's put in the level `d`, laid to what the level is doing or, where
-    // that's nothing, to whoever threw it.
+    // Records the item `e` as it's put in the level `d`, laid to what the level is doing, and who
+    // threw it.
     fn note_item_made(mut self, d: usize, e: ItemEntity) {
-        var cause = self.levels[d].changes.cause.copy()
-        if cause.kind == CAUSE_OTHER and cause.actor == none and e.thrower != none {
-            cause = ChangeCause { kind: CAUSE_PLAYER, actor: e.thrower, by: String("minecraft:player") }
-        }
-        self.levels[d].note_items([ItemNote { what: CHANGE_ITEM_MADE, at: (mth_floor(e.body.x), mth_floor(e.body.y), mth_floor(e.body.z)), item: e.body.uuid, stack: e.stack.copy(), cause: cause }])
+        let cause = self.levels[d].changes.cause.copy()
+        self.levels[d].note_items([ItemNote { what: CHANGE_ITEM_MADE, at: (mth_floor(e.body.x), mth_floor(e.body.y), mth_floor(e.body.z)), item: e.body.uuid, other: e.thrower ?? (0i64, 0i64), stack: e.stack.copy(), cause: cause }])
     }
 
     fn register_item(mut self, es: mut LevelEntities, d: usize, e: own ItemEntity, except: i32?) {
         if self.levels[d].changes.items {
             // After what became of others before it.
             self.levels[d].note_items(es.list.take_item_notes())
-            self.note_item_made(d, e)
+            if not self.arriving { self.note_item_made(d, e) }
         }
         self.entries += 1
         var item = e
@@ -102076,6 +102078,8 @@ impl Network {
         // the end's way into the End, which is its own, `X_ROT` alone.
         let crossing = Crossing { to: exit.to, x: exit.x, y: exit.y, z: exit.z, y_rot: exit.y_rot, x_rot: exit.x_rot, relatives: if exit.absolute { 16 | 32 | 64 | 128 | 256 } else { 8 | 16 | 32 | 64 | 128 | 256 }, found: exit.found, portal: true, end: t.end }
         self.riders_off(d, id, way.riders.copy(), (way.x, way.y, way.z))
+        // What comes out there is laid to the portal, as what's gone from here is.
+        let was = self.levels[exit.to].begin_cause(ChangeCause { kind: CAUSE_PORTAL })
         let taken = self.riders_cross(d, way.riders.copy(), crossing, (way.x, way.y, way.z, way.y_rot, way.x_rot))
         var saved = JavaHashMap<String, Tag>()
         if let Tag.Compound(m) = way.saved {
@@ -102088,11 +102092,13 @@ impl Network {
         }
         let to = exit.to
         let made = remade else {
+            self.levels[to].end_cause(was)
             self.levels[d].unimplemented(String("An entity a nether portal took that can't be read again where it leads"))
             return
         }
         let made_id = read_id(made) ?? -1
         let (arrived, pearl_at) = self.entity_arrive(d, made, exit, way, true)
+        self.levels[to].end_cause(was)
         if not arrived {
             return
         }

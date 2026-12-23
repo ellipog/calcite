@@ -18,7 +18,7 @@ import std.env.{variable}
 import std.fs.{copy_dir_all, make_dir_all, read, remove_dir_all, temp_dir, write, write_text}
 import std.net.{Net}
 import std.path.{join}
-import test.support.hostile.{Rig, answer, chunks_received, load_vanilla_data_for, named, open_server_on, packet, stopped, use_item}
+import test.support.hostile.{Rig, answer, chunks_received, click_slot, load_vanilla_data_for, named, open_server_on, packet, stopped, use_item}
 import test.support.plugin_fixture.{build_plugin, case_workers, fixture_runtimes, published, run_child, run_child_on}
 import std.pool.{set_workers}
 import server.log.{Entry}
@@ -30,7 +30,7 @@ import server.play.{WorldState}
 import world.clocks.{Clocks}
 import world.weather.{Weather}
 import world.guards.{GuardSet, guards_id, load_guards}
-import world.digging.{DROP_ALL_ITEMS, RELEASE_USE_ITEM, START_DESTROY_BLOCK}
+import world.digging.{DROP_ALL_ITEMS, DROP_ITEM, RELEASE_USE_ITEM, START_DESTROY_BLOCK}
 import world.pos.{BlockPos}
 
 const ID: str = "wards"
@@ -88,7 +88,7 @@ pub fn reclaimed(ctx: GlobalCtx, e: Event) ! AbiError {
     _ = e
 }
 
-// Takes what's about `x` to the other side (0), or throws it up and hurts it (1).
+// Takes what's about `x` to the other side (0) or to the End (2), or throws it up and hurts it (1).
 fn tossed(ctx: RegionCtx, how: i32, x: i32) -> String ! AbiError {
     let world = try ctx.world_by_name(String("minecraft:overworld"))
     let generic = try ctx.id_resolve(calcite.REGISTRY_DAMAGE_TYPE, String("minecraft:generic"))
@@ -97,6 +97,8 @@ fn tossed(ctx: RegionCtx, how: i32, x: i32) -> String ! AbiError {
         let it = calcite.Entity { raw: e.entity }
         if how == 0 {
             try ctx.entity_teleport(it, Location { world: world.raw, x: f64(-x) + 0.5, y: e.y, z: e.z })
+        } else if how == 2 {
+            try ctx.entity_teleport(it, Location { world: (try ctx.world_by_name(String("minecraft:the_end"))).raw, x: 40.5, y: 100.0, z: 8.5 })
         } else {
             try ctx.entity_set_velocity(it, Vec3 { x: 0.0, y: 0.4, z: 0.4 })
             try ctx.entity_damage(it, 3.0f32, generic, none)
@@ -201,7 +203,7 @@ import calcite.{AbiError, BlockPos, GlobalCtx, LOG_LEVEL_INFO, Location, REGISTR
 import calcite.attrs.{Owner, command, on, plugin, session}
 import calcite.kit.{Event, Source, Text, from_bytes, to_bytes}
 import calcite.world_tools.{
-    ACT_ARRIVE, ACT_HEAL, ACT_HUNGER, ACT_BREAK, ACT_BUILD, ACT_DROP, ACT_ENTER, ACT_FALL_HURT, ACT_LEAVE, ACT_MOB_HURT, ACT_MOB_SPAWN, ACT_MONSTER_SPAWN, ACT_PICK_UP, ACT_PLACED_HURT, ACT_PLAYER_HURT, ACT_PVP, ACT_WARP, BoxesChanged, CAUSE_DECAY, CAUSE_FLUID_FORM, CAUSE_PISTON, CAUSE_SPREAD, CHANGE_ENTITY_GONE, CHANGE_ITEM_JOINED, CHANGE_SLOT, EDIT_DONE, Edit, Guard, ItemIds, all_commanded, all_explosions, all_fire, all_fluids, copy_area,
+    ACT_ARRIVE, ACT_HEAL, ACT_HUNGER, ACT_BREAK, ACT_BUILD, ACT_DROP, ACT_ENTER, ACT_FALL_HURT, ACT_LEAVE, ACT_MOB_HURT, ACT_MOB_SPAWN, ACT_MONSTER_SPAWN, ACT_PICK_UP, ACT_PLACED_HURT, ACT_PLAYER_HURT, ACT_PVP, ACT_WARP, BoxesChanged, CAUSE_DECAY, CAUSE_FLUID_FORM, CAUSE_PISTON, CAUSE_SPREAD, CHANGE_ENTITY_GONE, CHANGE_ITEM_JOINED, CHANGE_ITEM_MADE, CHANGE_SLOT, EDIT_DONE, Edit, Guard, ItemIds, all_commanded, all_explosions, all_fire, all_fluids, copy_area,
     end_edit, mask_of, paste, queue_rows, read_changes, read_edit, set_guards, unwatch_changes, watch_changes, world_like,
 }
 import std.nbt.{Tag}
@@ -210,6 +212,7 @@ import std.nbt.{Tag}
 pub struct Wards {
     watching: Watching
     changes: Changes
+    beyond: Beyond
     warding: Warding
     paint: Paint
     progress: Progress
@@ -292,8 +295,14 @@ fn overworld(ctx: RegionCtx) -> World ! AbiError {
     return try ctx.world_by_name(String("minecraft:overworld"))
 }
 
+fn the_end(ctx: RegionCtx) -> World ! AbiError {
+    return try ctx.world_by_name(String("minecraft:the_end"))
+}
+
+// Turns 4 and 5 are the End's, on and off.
 fn watch(ctx: RegionCtx, turn: i32) -> String ! AbiError {
-    if turn != 0 { try watch_changes(ctx, try overworld(ctx), items: turn == 2, entities: turn == 3) } else { try unwatch_changes(ctx, try overworld(ctx)) }
+    let world = if turn > 3 { try the_end(ctx) } else { try overworld(ctx) }
+    if turn == 0 or turn == 5 { try unwatch_changes(ctx, world) } else { try watch_changes(ctx, world, items: turn == 2 or turn == 4, entities: turn > 2) }
     return "watching {turn}"
 }
 
@@ -308,9 +317,14 @@ fn worn(data: List<u8>) -> bool {
     return slots.contains(String("head"))
 }
 
+// A UUID as `/data get` shows one.
+fn ints(id: Uuid) -> String {
+    return "{i32.wrap(id.most >> 32)}, {i32.wrap(id.most)}, {i32.wrap(id.least >> 32)}, {i32.wrap(id.least)}"
+}
+
 // The changes from `from` on at height `y`, one line for each: place, cause, and what of it.
-fn listed(ctx: RegionCtx, from: i32, y: i32) -> String ! AbiError {
-    let page = try read_changes(ctx, try overworld(ctx), i64(from))
+fn listed(ctx: RegionCtx, end: bool, from: i32, y: i32) -> String ! AbiError {
+    let page = try read_changes(ctx, if end { try the_end(ctx) } else { try overworld(ctx) }, i64(from))
     var lines = List<String>()
     for r in page.changes {
         if r.pos.y != y { continue }
@@ -324,13 +338,22 @@ fn listed(ctx: RegionCtx, from: i32, y: i32) -> String ! AbiError {
         if not made.entity.is_empty() { line = "{line} {made.entity}" }
         if not made.plugin.is_empty() { line = "{line} by {made.plugin}" }
         if r.kind == CHANGE_ENTITY_GONE and worn(r.after) { line = "{line} worn" }
+        if r.kind == CHANGE_ITEM_MADE {
+            if let ids = ItemIds.of(r) {
+                if let who = ids.thrower { line = "{line} thrown {ints(who)}" }
+            }
+        }
         lines.push(line)
     }
     return "next {page.next} missed {page.missed} waiting {page.waiting} [{lines.join("; ")}]"
 }
 
 @command("changes")
-pub fn changes(ctx: RegionCtx, from: i32, y: i32) -> Text { return Text.plain(match listed(ctx, from, y) { ok(s) => s, err(e) => "failed {e.code}" }) }
+pub fn changes(ctx: RegionCtx, from: i32, y: i32) -> Text { return Text.plain(match listed(ctx, false, from, y) { ok(s) => s, err(e) => "failed {e.code}" }) }
+
+// `changes` in the End.
+@command("beyond")
+pub fn beyond(ctx: RegionCtx, from: i32, y: i32) -> Text { return Text.plain(match listed(ctx, true, from, y) { ok(s) => s, err(e) => "failed {e.code}" }) }
 
 fn ward(ctx: RegionCtx, turn: i32) -> String ! AbiError {
     var boxes = List<Guard>()
@@ -1964,7 +1987,7 @@ fn item_scenes(rig: mut Rig, steve: usize) {
     rig.send(steve, packet(ServerboundAttack { entity_id: cow }, State.Play))
     rig.tick_n(3)
     let beef = asked(mut rig, "changes {kill} -60")
-    assert(beef.contains("2,4 k3 c1 actor minecraft:player"), "the cow: {beef}")
+    assert(beef.contains("2,4 k3 c1 actor minecraft:player") and not beef.contains("thrown"), "the cow: {beef}")
     // So is what a player drops as another kills them.
     rig.console("gamemode survival Alex")
     rig.console("item replace entity Alex weapon.mainhand with emerald 2")
@@ -1978,7 +2001,7 @@ fn item_scenes(rig: mut Rig, steve: usize) {
     rig.tick_n(3)
     rig.console("attribute Steve attack_damage base reset")
     let emeralds = "{asked(mut rig, "changes {killed} -60")} {asked(mut rig, "changes {killed} -59")}"
-    assert(emeralds.contains(" k3 c1 actor minecraft:player"), "what Alex dropped: {emeralds}")
+    assert(emeralds.contains(" k3 c1 actor minecraft:player") and not emeralds.contains("thrown"), "what Alex dropped: {emeralds}")
     rig.send(1, packet(ServerboundClientCommand { action: PERFORM_RESPAWN }, State.Play))
     rig.tick_n(5)
     rig.accept_pending(1)
@@ -1986,6 +2009,247 @@ fn item_scenes(rig: mut Rig, steve: usize) {
     rig.tick_n(2)
     rig.console("gamemode creative Alex")
     rig.console("difficulty peaceful")
+    rig.console("kill @e[type=!player]")
+    _ = expect(mut rig, String("watching 1"), String("watching 1"))
+}
+
+// The changes from `from` on where what falls and what's thrown comes in.
+fn dropped(rig: mut Rig, from: i32) -> String {
+    return "{asked(mut rig, "changes {from} -60")} {asked(mut rig, "changes {from} -59")}"
+}
+
+fn act(rig: mut Rig, who: usize, action: i32, at: (i32, i32, i32)) {
+    rig.send(who, packet(ServerboundPlayerAction { action: action, pos: BlockPos { x: at.0, y: at.1, z: at.2 }, direction: 1u8, sequence: 9 }, State.Play))
+    rig.tick_n(3)
+}
+
+// Of all a player or a mob makes drop, only what they threw names a thrower, and names them.
+fn throw_scenes(rig: mut Rig, steve: usize) {
+    _ = expect(mut rig, String("watching 2"), String("watching 2"))
+    rig.console("kill @e[type=!player]")
+    rig.console("fill -3 -61 0 20 -56 20 air")
+    rig.console("fill -3 -61 0 20 -61 20 stone")
+    rig.console("gamemode survival Steve")
+    rig.console("tp Steve 2.5 -60 2.5 0 0")
+    rig.console("tp Alex 12.5 -60 2.5 0 0")
+    rig.accept_pending(steve)
+    rig.accept_pending(1)
+    rig.tick_n(3)
+    var ids = List<String>()
+    for name in ["Steve", "Alex"] {
+        let told = answer(mut rig, "data get entity {name} UUID")
+        let (_, rest) = told.split_once("[I; ") else panic("the UUID of {name}: {told}")
+        let (four, _) = rest.split_once("]") else panic("the UUID of {name}: {told}")
+        ids.push(four)
+    }
+    let by_steve = "c1 actor minecraft:player thrown {ids[0]}"
+
+    // One and all of what they hold, from a slot of a menu, held outside it, and out of a bundle.
+    let start = log_end(mut rig)
+    rig.console("item replace entity Steve weapon.mainhand with emerald 5")
+    rig.console("item replace entity Alex weapon.mainhand with emerald 2")
+    rig.tick()
+    act(mut rig, steve, DROP_ITEM, (0, 0, 0))
+    act(mut rig, 1, DROP_ALL_ITEMS, (0, 0, 0))
+    rig.send(steve, click_slot(0, 0, 36i16, 0i8, 4))
+    rig.tick()
+    rig.send(steve, click_slot(0, 0, 36i16, 0i8, 0))
+    rig.send(steve, click_slot(0, 0, -999i16, 0i8, 0))
+    rig.tick_n(3)
+    let thrown = dropped(mut rig, start)
+    assert(thrown.split("2,2 k3 {by_steve}").len() == 4, "Steve's throws: {thrown}")
+    assert(thrown.contains("12,2 k3 c1 actor minecraft:player thrown {ids[1]}"), "Alex's throw: {thrown}")
+    let bundle = log_end(mut rig)
+    rig.console(#"item replace entity Steve weapon.mainhand with bundle[bundle_contents=[{id:"minecraft:stone",count:2}]]"#)
+    rig.tick()
+    rig.send(steve, use_item(10, 0.0f32, 0.0f32))
+    rig.tick_n(5)
+    act(mut rig, steve, RELEASE_USE_ITEM, (0, 0, 0))
+    let emptied = dropped(mut rig, bundle)
+    assert(emptied.contains("2,2 k3 {by_steve}"), "the bundle: {emptied}")
+    rig.console("item replace entity Steve weapon.mainhand with air")
+
+    // What a block and a chest drop as they break is the player's doing, but not thrown.
+    rig.console("setblock 2 -60 4 torch")
+    rig.console("setblock 4 -60 4 chest\{Items:[\{Slot:0b,id:\"minecraft:diamond\",count:1\}]\}")
+    rig.tick()
+    let broken = log_end(mut rig)
+    act(mut rig, steve, START_DESTROY_BLOCK, (2, -60, 4))
+    rig.console("gamemode creative Steve")
+    act(mut rig, steve, START_DESTROY_BLOCK, (4, -60, 4))
+    let fell = dropped(mut rig, broken)
+    for at in ["2,4", "4,4"] { assert(fell.contains("{at} k3 c1 actor minecraft:player"), "nothing at {at}: {fell}") }
+    assert(not fell.contains("thrown"), "blocks threw: {fell}")
+    // Out of a creative inventory, one stone.
+    let created = log_end(mut rig)
+    var slot = Writer.new()
+    slot.i16(-1i16)
+    slot.raw([1u8, 1u8, 0u8, 0u8])
+    rig.send(steve, named(String("set_creative_mode_slot"), slot))
+    rig.tick_n(3)
+    let made = dropped(mut rig, created)
+    assert(made.contains("2,2 k3 {by_steve}"), "the creative drop: {made}")
+
+    // A piglin throws what it barters, and an allay what it carries as an empty hand takes the rest.
+    rig.console("kill @e[type=!player]")
+    rig.console("clear Steve")
+    let mobs = log_end(mut rig)
+    rig.clients[steve].seen.clear()
+    rig.console("summon allay 2.5 -60 4.5 \{NoAI:1b,UUID:[I;5,6,7,8],equipment:\{mainhand:\{id:\"minecraft:emerald\",count:1\}\},Inventory:[\{id:\"minecraft:diamond\",count:3\}]\}")
+    rig.console("summon piglin 8.5 -60 12.5 \{IsImmuneToZombification:1b,UUID:[I;1,2,3,4],equipment:\{offhand:\{id:\"minecraft:gold_ingot\",count:1\}\}\}")
+    rig.tick_n(5)
+    let allay = rig.clients[steve].seen[0]
+    rig.send(steve, packet(ServerboundInteract { entity_id: allay, hand: 0, rest: [0u8, 0u8] }, State.Play))
+    rig.tick_n(3)
+    let tossed = dropped(mut rig, mobs)
+    assert(tossed.contains("k3 c20 actor minecraft:piglin thrown 1, 2, 3, 4"), "the piglin: {tossed}")
+    assert(tossed.contains("2,4 k3 c1 actor minecraft:player thrown 5, 6, 7, 8"), "the allay: {tossed}")
+    rig.console("kill @e[type=!player]")
+
+    // Through a portal it keeps its thrower, and it's the portal that brought it and its rider.
+    _ = expect(mut rig, String("watching 4"), String("watching 4"))
+    let gate = log_end(mut rig)
+    rig.console("setblock 14 -60 12 end_portal")
+    rig.console("summon item 14.5 -59.5 12.5 \{Thrower:[I;1,2,3,4],Item:\{id:\"minecraft:dirt\",count:1\},Passengers:[\{id:\"minecraft:item\",Item:\{id:\"minecraft:clay\",count:1\}\}]\}")
+    rig.tick_n(5)
+    let left = dropped(mut rig, gate)
+    assert(left.contains("14,12 k3 c3 thrown 1, 2, 3, 4") and left.contains("14,12 k6 c29"), "into the portal: {left}")
+    // A boat after it, which would push it aside.
+    rig.console("summon oak_boat 14.5 -59.5 12.5")
+    rig.tick_n(5)
+    var came = String()
+    for y in 49..52 { came = "{came} {asked(mut rig, "beyond 0 {y}")}" }
+    assert(came.contains("100,0 k3 c29 thrown 1, 2, 3, 4") and came.split(" k3 c29").len() == 3 and came.contains("100,0 k7 c29"), "out of the portal: {came}")
+    rig.console("setblock 14 -60 12 air")
+    _ = expect(mut rig, String("watching 5"), String("watching 5"))
+
+    // One that loads with its chunk isn't dropped again, and one summoned on a mob is dropped.
+    rig.console("forceload add 400 400")
+    rig.tick_n(40)
+    let far = log_end(mut rig)
+    rig.console("summon pig 400.5 -60 400.5 \{NoAI:1b,Tags:[far],Passengers:[\{id:\"minecraft:item\",Tags:[far],Thrower:[I;1,2,3,4],Item:\{id:\"minecraft:dirt\",count:1\}\}]\}")
+    rig.tick_n(3)
+    let summoned = dropped(mut rig, far)
+    assert(summoned.contains("400,400 k3 c3 thrown 1, 2, 3, 4"), "on the pig: {summoned}")
+    let away = log_end(mut rig)
+    rig.console("forceload remove 400 400")
+    for turn in [false, true] {
+        var there = not turn
+        for _ in 0..600 {
+            rig.tick()
+            rig.wait_step()
+            there = try_test(mut rig, String("execute if entity @e[type=item,tag=far]"))
+            if there == turn { break }
+        }
+        assert(there == turn, "the chunk's {if turn { "still away" } else { "still there" }}")
+        if not turn { rig.console("forceload add 400 400") }
+    }
+    let back = dropped(mut rig, away)
+    assert(not back.contains("400,400"), "the chunk came back: {back}")
+    rig.console("kill @e[tag=far]")
+    rig.console("forceload remove 400 400")
+    rig.console("gamemode creative Steve")
+    rig.console("kill @e[type=!player]")
+    _ = expect(mut rig, String("watching 1"), String("watching 1"))
+}
+
+// What was in the world before, with its chunk's generation or with a player, isn't told of as it
+// comes in, and what's summoned under a rider is.
+fn known_scenes(rig: mut Rig) {
+    // The End's spikes are made with their crystals.
+    _ = expect(mut rig, String("watching 4"), String("watching 4"))
+    rig.console("execute in minecraft:the_end run forceload add 42 0")
+    let crystal = "@e[type=end_crystal,x=42,y=0,z=0,dy=255,limit=1]"
+    for _ in 0..600 {
+        rig.tick()
+        rig.wait_step()
+        if try_test(mut rig, "execute in minecraft:the_end if entity {crystal}") { break }
+    }
+    let at = answer(mut rig, "execute in minecraft:the_end run data get entity {crystal} Pos[1]")
+    let spike = asked(mut rig, "beyond 0 {number_in(at, "data: ")}")
+    assert(not spike.contains("42,0 k7"), "the spike's crystal: {spike}")
+    rig.console("execute in minecraft:the_end run forceload remove all")
+    _ = expect(mut rig, String("watching 5"), String("watching 5"))
+
+    _ = expect(mut rig, String("watching 3"), String("watching 3"))
+    let boats = log_end(mut rig)
+    rig.console("summon oak_boat 8.5 -60 8.5 \{Passengers:[\{id:\"minecraft:pig\",NoAI:1b\}]\}")
+    rig.tick_n(3)
+    let boat = asked(mut rig, "changes {boats} -60")
+    assert(boat.contains("8,8 k7 c3"), "the boat with a pig in it: {boat}")
+    rig.console("kill @e[type=!player]")
+
+    // What Zoe rides leaves with her and comes back, with the item on it.
+    _ = expect(mut rig, String("watching 2"), String("watching 2"))
+    let zoe = rig.join(String("Zoe"))
+    rig.console("tp Zoe 12.5 -60 2.5")
+    rig.accept_pending(zoe)
+    rig.console("summon pig 12.5 -60 4.5 \{NoAI:1b,Tags:[hers],Passengers:[\{id:\"minecraft:item\",PickupDelay:32767s,Tags:[hers],Thrower:[I;1,2,3,4],Item:\{id:\"minecraft:dirt\",count:1\}\}]\}")
+    rig.console("ride Zoe mount @e[type=pig,tag=hers,limit=1]")
+    rig.tick_n(3)
+    let ridden = log_end(mut rig)
+    rig.net.close(rig.clients[zoe].conn)
+    rig.clients[zoe].closed = true
+    rig.settle()
+    rig.tick_n(3)
+    while rig.server.saves_away() > 0 or rig.server.closing() > 0 { rig.wait_step() }
+    assert(not try_test(mut rig, String("execute if entity @e[tag=hers]")), "the pig stayed")
+    let back = rig.join(String("Zoe"))
+    rig.tick_n(3)
+    assert(try_test(mut rig, String("execute if entity @e[type=item,tag=hers]")), "the item didn't come back")
+    let with_her = dropped(mut rig, ridden)
+    assert(not with_her.contains("12,4 k"), "the item on the pig: {with_her}")
+    rig.net.close(rig.clients[back].conn)
+    rig.clients[back].closed = true
+    rig.settle()
+    rig.console("kill @e[type=!player]")
+    _ = expect(mut rig, String("watching 1"), String("watching 1"))
+}
+
+// What a command or a plugin takes to another world is laid to it on both sides, and what a plugin
+// takes away is laid to the plugin.
+fn sent_scenes(rig: mut Rig, steve: usize) {
+    rig.console("execute in minecraft:the_end run forceload add 40 8")
+    rig.console("tp Steve 4.5 -60 105.5")
+    rig.accept_pending(steve)
+    for _ in 0..600 {
+        rig.tick()
+        rig.wait_step()
+        if try_test(mut rig, String("execute in minecraft:the_end if loaded 40 100 8")) and try_test(mut rig, String("execute if loaded 4 -60 126")) { break }
+    }
+    let item = "\{PickupDelay:32767s,Tags:[sent],Thrower:[I;1,2,3,4],Item:\{id:\"minecraft:dirt\",count:1\}\}"
+    for (summoned, turn, gone, made) in [("item 4.5 -60 126.5 {item}", 2, "k6", "k3"), ("oak_boat 4.5 -60 126.5 \{Tags:[sent]\}", 3, "k8", "k7")] {
+        for (way, cause) in [("console", "c3"), ("painter", "c2 by painter")] {
+            _ = expect(mut rig, "watching {turn}", "watching {turn}")
+            _ = expect(mut rig, String("watching 4"), String("watching 4"))
+            rig.console("summon {summoned}")
+            rig.tick_n(2)
+            let here = log_end(mut rig)
+            let there = number_in(asked(mut rig, String("beyond 0 1000")), "next ")
+            if way == "painter" {
+                _ = expect(mut rig, String("toss 2 4"), String("tossed 1"))
+            } else {
+                rig.console("execute in minecraft:the_end run tp @e[tag=sent,limit=1] 40.5 100 8.5")
+            }
+            rig.tick_n(2)
+            let left = asked(mut rig, "changes {here} -60")
+            assert(left.contains("4,126 {gone} {cause}"), "{gone} by {way}: {left}")
+            let came = asked(mut rig, "beyond {there} 100")
+            assert(came.contains("40,8 {made} {cause}") and (made == "k7" or came.contains("thrown 1, 2, 3, 4")), "{made} by {way}: {came}")
+            rig.console("kill @e[tag=sent]")
+        }
+    }
+    _ = expect(mut rig, String("watching 5"), String("watching 5"))
+    rig.console("execute in minecraft:the_end run forceload remove all")
+
+    _ = expect(mut rig, String("watching 3"), String("watching 3"))
+    rig.console("summon armor_stand 4.5 -60 86.5")
+    rig.tick_n(2)
+    let stood = log_end(mut rig)
+    _ = expect(mut rig, String("poke 4"), String("poked 1"))
+    rig.tick_n(2)
+    let taken = asked(mut rig, "changes {stood} -60")
+    assert(taken.contains("4,86 k8 c2 by painter"), "the stand a plugin took: {taken}")
     rig.console("kill @e[type=!player]")
     _ = expect(mut rig, String("watching 1"), String("watching 1"))
 }
@@ -2516,6 +2780,7 @@ fn run(dir: String) {
     claim_scenes(mut rig, steve)
     reach_scenes(mut rig, steve)
     item_scenes(mut rig, steve)
+    throw_scenes(mut rig, steve)
     edge_scenes(mut rig, steve)
     // From here who leaves is saved, and worlds can be made.
     make_dir_all(join(dir.copy(), "players"))!
@@ -2528,6 +2793,8 @@ fn run(dir: String) {
     command_scenes(mut rig, steve)
     moved_scenes(mut rig, steve)
     placed_scenes(mut rig, steve)
+    known_scenes(mut rig)
+    sent_scenes(mut rig, steve)
     copy_scenes(mut rig, steve)
     hung_scenes(mut rig, steve)
     regrow_scenes(mut rig)
