@@ -12,7 +12,7 @@ import plugin.escape.{escaped}
 import render.map.{Area, MOST_PIXELS, MOST_SCALE, View, draw}
 import render.world.{World}
 import resources.identifier.{Identifier}
-import server.i18n.{Locale, pack_not_a_folder, render_bad_area, render_bad_dimension, render_bad_out, render_bad_scale, render_bad_view, render_cant_write, render_done, render_failed, render_journal, render_newer, render_none_drawn, render_none_saved, render_too_large, render_unknown_option, render_unreadable}
+import server.i18n.{Locale, pack_not_a_folder, render_bad_area, render_bad_dimension, render_bad_out, render_bad_scale, render_bad_view, render_cant_read, render_cant_write, render_done, render_failed, render_journal, render_newer, render_no_value, render_none_drawn, render_none_saved, render_too_large, render_unknown_option, render_unreadable}
 import std.fs.{FsError, exists, is_dir, real_path, remove_file, rename, write}
 import std.path
 import storage.rescue.{journals_have_chunk, rescue_folder}
@@ -20,6 +20,9 @@ import storage.world.{absolute, temp_path}
 
 /// How far from the middle of the world a map goes, in blocks: a little past where the world ends.
 const FARTHEST: i32 = 30000000
+
+/// The options it has, each with a word after it.
+const OPTIONS: [str; 6] = ["--render", "--view", "--area", "--dimension", "--scale", "--out"]
 
 /// What to draw, and where to.
 pub struct Job {
@@ -60,8 +63,13 @@ pub fn read_job(loc: Locale, args: List<String>, rest: List<String>) -> Job ! St
             // Java's, as `-Xmx` before it is: nothing here reads one.
             continue
         }
-        // Each option here has a word after it, which `split` made sure of.
-        let value = if i < args.len() { args[i].copy() } else { String() }
+        if not known(name) {
+            fail render_unknown_option(loc, escaped(name))
+        }
+        if i >= args.len() {
+            fail render_no_value(loc, name)
+        }
+        let value = args[i].copy()
         i += 1
         match name {
             "--render" => job.world = value,
@@ -86,16 +94,24 @@ pub fn read_job(loc: Locale, args: List<String>, rest: List<String>) -> Job ! St
                 }
                 job.scale = n
             },
-            "--out" => {
+            _ => {
                 if not value.ends_with(".png") {
                     fail render_bad_out(loc, escaped(value))
                 }
                 job.out = some(value)
             },
-            _ => fail render_unknown_option(loc, escaped(name)),
         }
     }
     return job
+}
+
+fn known(name: String) -> bool {
+    for o in OPTIONS {
+        if name == o {
+            return true
+        }
+    }
+    return false
 }
 
 /// Draws `job`'s picture, and says what came of it.
@@ -113,9 +129,15 @@ fn drawn(loc: Locale, job: Job, lines: mut List<String>) ! String {
         fail pack_not_a_folder(loc, escaped(job.world))
     }
     let dimension = job.dimension.to_string()
-    let inside = "dimensions/{job.dimension.namespace}/{job.dimension.path}/region"
-    var world = World.new("{job.world}/{inside}", dimension)
-    let (first, last) = world.bounds() else fail render_none_saved(loc, dimension)
+    let inside = regions_in(job.world, job.dimension)
+    let folder = "{job.world}/{inside}"
+    var world = World.new(folder, dimension)
+    let regions = match world.regions() {
+        ok(r) => r,
+        err(FsError.NotFound) => fail render_none_saved(loc, dimension),
+        err(e) => fail render_cant_read(loc, escaped(folder), "{e}"),
+    }
+    let (first, last) = world.bounds(regions) else fail render_none_saved(loc, dimension)
     let area = job.area ?? Area { x1: first.x * 16, z1: first.z * 16, x2: last.x * 16 + 15, z2: last.z * 16 + 15 }
     if not area.fits(job.scale) {
         let (w, h) = area.pixels(job.scale)
@@ -125,7 +147,6 @@ fn drawn(loc: Locale, job: Job, lines: mut List<String>) ! String {
     if journal_pending(job.world, inside) {
         lines.push(render_journal(loc))
     }
-    let regions = world.regions()
     let map = draw(mut world, regions, job.view, area, job.scale)
     if map.unreadable > 0 {
         lines.push(render_unreadable(loc, map.unreadable))
@@ -178,14 +199,33 @@ fn level_of(world: String) -> String {
     return path.file_name(real(world)) ?? String("world")
 }
 
+// The folder in the world's that has the dimension's region files. The game's own three were
+// elsewhere before 26.3, and a world is moved when a server first opens it, not here.
+fn regions_in(world: String, dimension: Identifier) -> String {
+    let now = "dimensions/{dimension.namespace}/{dimension.path}/region"
+    let before = match dimension.to_string() {
+        "minecraft:overworld" => "region",
+        "minecraft:the_nether" => "DIM-1/region",
+        "minecraft:the_end" => "DIM1/region",
+        _ => return now,
+    }
+    return if is_dir("{world}/{before}") and not is_dir("{world}/{now}") { String(before) } else { now }
+}
+
 // Whether the rescue journal of the server the world is of holds a chunk of the region files in
-// `inside`. The journal is beside the world's folder, or beside the link the server knows it by.
+// `inside`. The server has it in its own folder, by the name it knows the world by, which is a path
+// where the world's in a folder of the server's. Either can be a link's.
 fn journal_pending(world: String, inside: String) -> bool {
     for at in [absolute(world), real(world)] {
-        let universe = path.parent_dir(at.copy()) else continue
-        let level = path.file_name(at.copy()) else continue
-        if journals_have_chunk(rescue_folder(universe, level), inside) {
-            return true
+        var below = at.copy()
+        var level = String()
+        while let universe = path.parent_dir(below) {
+            let name = path.file_name(below) else break
+            level = if level.is_empty() { name } else { "{name}/{level}" }
+            if journals_have_chunk(rescue_folder(universe, level), inside) {
+                return true
+            }
+            below = universe
         }
     }
     return false

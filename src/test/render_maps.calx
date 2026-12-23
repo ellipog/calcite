@@ -9,16 +9,16 @@ import render.cells.{Cells, Found, Grid, Ground, Kind, Layer, Look, clear}
 import render.colors.{BIOMES, BLOCKS, height, named, sloped, sunk}
 import render.command.{Job, Outcome, free_name, read_job, run}
 import render.map.{Area, View, draw}
-import render.world.{World}
+import render.world.{Palette, World, chunk_cells}
 import server.i18n.{Locale}
 import server.log.{Entry}
 import server.options.{split}
-import std.fs.{Kind as FileKind, exists, list, make_dir_all, read, remove_dir_all, remove_file, temp_dir, walk, write}
+import std.fs.{Kind as FileKind, exists, list, make_dir_all, read, remove_dir_all, remove_file, rename, set_mode, temp_dir, walk, write}
 import std.image.{Image}
 import std.palette.{BitStorage}
 import storage.region.{Compression}
 import storage.regions.{RegionStorage, encode_tag}
-import storage.rescue.{KIND_FILE, MAGIC, Record, frame, spatial_key}
+import storage.rescue.{KIND_FILE, MAGIC, Record, frame, rescue_folder, spatial_key}
 import world.block_facts.{state_map_colors}
 import world.pos.{ChunkPos}
 
@@ -155,6 +155,11 @@ fn pixel(image: Image, x: usize, z: usize) -> u32? {
     return some((u32(c.r) << 16) | (u32(c.g) << 8) | u32(c.b))
 }
 
+// How light a color is, its three parts together.
+fn light(color: u32) -> u32 {
+    return (color >> 16) + (color >> 8 & 255) + (color & 255)
+}
+
 fn colors() {
     var seen = Set<u32>()
     for (name, color) in BIOMES {
@@ -176,6 +181,9 @@ fn colors() {
     same(sloped(grass, 0), grass, "flat land")
     same(sloped(grass, 3), sloped(grass, 90), "a cliff is as light as 3 blocks up")
     same(sunk(BLOCKS[12], 30), sunk(BLOCKS[12], 400), "the deep is as dark as 30 blocks")
+    check(light(sloped(grass, 1)) > light(grass) and light(sloped(grass, 3)) > light(sloped(grass, 1)), "land is lighter the more it goes up")
+    check(light(sloped(grass, -1)) < light(grass) and light(sloped(grass, -3)) < light(sloped(grass, -1)), "and darker the more it goes down")
+    check(light(sunk(BLOCKS[12], 5)) < light(sunk(BLOCKS[12], 1)) and light(sunk(BLOCKS[12], 30)) < light(sunk(BLOCKS[12], 5)), "water is darker the deeper it is")
     println("ok colors")
 }
 
@@ -209,6 +217,237 @@ fn surfaces() {
     check(looking_down([clear(), roof, stone, stone]) == some((14, 0)), "a roof with nothing open under it")
     check(looking_down([stone, roof, clear(), stone]) == some((15, 0)), "bedrock under something else isn't a roof")
     println("ok surfaces")
+}
+
+// A chunk whose sections, of stone and then of dirt, say they're at `first` and `second`.
+fn far_apart(palette: Palette, first: own Tag, second: own Tag) -> Cells {
+    let pos = ChunkPos { x: 0, z: 0 }
+    var sections = List<Tag>()
+    for (y, name) in [(first, "stone"), (second, "dirt")] {
+        let Tag.Compound(fields) = section(0, all(name), all("plains")) else panic("a section is a compound")
+        var one = fields
+        one.insert("Y", y.copy())
+        sections.push(Tag.Compound(one))
+    }
+    return match chunk_cells(pos, chunk(pos, sections), "minecraft:overworld", palette) {
+        Found.Chunk(cells) => cells,
+        _ => panic("the chunk isn't drawn"),
+    }
+}
+
+// Sections with a height no world has, which a damaged chunk can have, are where the server puts
+// them, by the height's low byte. They once took all the memory there was.
+fn damaged_heights() {
+    let palette = Palette.new()
+    let cases: List<(Tag, Tag, i32, usize, i32)> = [
+        (Tag.Int(-2000000000), Tag.Int(2000000000), 0, 1, 15),
+        (Tag.Int(i32.MIN), Tag.Int(i32.MAX), -1, 2, 15),
+        (Tag.Long(i64.MAX), Tag.Long(i64.MIN), -1, 2, 15),
+        (Tag.Double(1.0e300), Tag.Double(-1.0e300), -128, 256, 2047),
+        (Tag.Byte(-128), Tag.Byte(127), -128, 256, 2047),
+        (Tag.Str("4"), Tag.Byte(1), 0, 2, 31),
+    ]
+    for (first, second, bottom, layers, top) in cases {
+        let cells = far_apart(palette, first.copy(), second.copy())
+        let what = "{first.to_snbt()} and {second.to_snbt()}"
+        check(cells.bottom == bottom and cells.layers.len() == layers, "{what}: {cells.layers.len()} layers from {cells.bottom}")
+        check(cells.min_y() == bottom * 16 and cells.max_y() == top, "{what}: from {cells.min_y()} to {cells.max_y()}")
+        let seen = cells.surface(3, 5) else panic("{what}: there's nothing there")
+        check(seen.y == top and cells.biome(3, seen.y, 5) == some(0x90B65A), "{what}: the top is at {seen.y}")
+    }
+    println("ok damaged heights")
+}
+
+// Bytes, by `y`, then `z`, then `x`, two to a byte where they're `halves`.
+fn byte_array<F: Fn(i32, i32, i32) -> i32>(halves: bool, which: F) -> Tag {
+    var out: List<i8> = [0; if halves { 2048 } else { 4096 }]
+    for i in 0..4096 {
+        let v = which(i & 15, i >> 8, i >> 4 & 15)
+        if halves {
+            out[usize.wrap(i / 2)] |= i8.wrap(v << ((i & 1) * 4))
+        } else {
+            out[usize.wrap(i)] = i8.wrap(v)
+        }
+    }
+    return Tag.ByteArray(out)
+}
+
+// A chunk as 1.12 saved one, with one section, of the block IDs and their data `id` and `data` give.
+fn numbered<F: Fn(i32, i32, i32) -> i32, G: Fn(i32, i32, i32) -> i32>(pos: ChunkPos, id: F, data: G) -> JavaHashMap<String, Tag> {
+    var part = JavaHashMap<String, Tag>()
+    part.insert("Y", Tag.Byte(4))
+    part.insert("Blocks", byte_array(false, id))
+    part.insert("Data", byte_array(true, data))
+    // The desert's in the south-east.
+    var biomes: List<i8> = [1; 256]
+    for i in 0usize..256 {
+        if i % 16 >= 8 and i / 16 >= 4 {
+            biomes[i] = 2
+        }
+    }
+    var level = JavaHashMap<String, Tag>()
+    level.insert("xPos", Tag.Int(pos.x))
+    level.insert("zPos", Tag.Int(pos.z))
+    level.insert("TerrainPopulated", Tag.Byte(1))
+    level.insert("LightPopulated", Tag.Byte(1))
+    level.insert("Biomes", Tag.ByteArray(biomes))
+    level.insert("Sections", Tag.List([Tag.Compound(part)]))
+    level.insert("TileEntities", Tag.List([furnace(pos)]))
+    var out = JavaHashMap<String, Tag>()
+    out.insert("DataVersion", Tag.Int(1343))
+    out.insert("Level", Tag.Compound(level))
+    return out
+}
+
+// The slope of `older` by the numbers blocks had: dirt under the plant that's short grass now.
+fn numbered_slope(pos: ChunkPos) -> JavaHashMap<String, Tag> {
+    return numbered(pos, |x, y, z| if y < slope(x, z) { 3 } else if y == slope(x, z) { 31 } else { 0 }, |x, y, z| if y == slope(x, z) { 1 } else { 0 })
+}
+
+// A furnace that says it has cooked by more recipes than there are, which an upgrade goes through.
+fn furnace(pos: ChunkPos) -> Tag {
+    var out = JavaHashMap<String, Tag>()
+    out.insert("id", Tag.Str("minecraft:furnace"))
+    out.insert("x", Tag.Int(pos.x * 16))
+    out.insert("y", Tag.Int(64))
+    out.insert("z", Tag.Int(pos.z * 16))
+    out.insert("RecipesUsedSize", Tag.Int(i32.MAX))
+    return Tag.Compound(out)
+}
+
+// A chunk as 1.17 saved one, with one section of `longs` longs of blocks, or with `sections` of them.
+fn packed(pos: ChunkPos, longs: usize, sections: i32) -> JavaHashMap<String, Tag> {
+    var all_of_them = List<Tag>()
+    for y in 0..sections {
+        var part = JavaHashMap<String, Tag>()
+        part.insert("Y", Tag.Byte(i8.wrap(y)))
+        part.insert("Palette", Tag.List([older_block("stone"), older_block("dirt")]))
+        part.insert("BlockStates", Tag.LongArray([0; longs]))
+        all_of_them.push(Tag.Compound(part))
+    }
+    var level = JavaHashMap<String, Tag>()
+    level.insert("xPos", Tag.Int(pos.x))
+    level.insert("zPos", Tag.Int(pos.z))
+    level.insert("Status", Tag.Str("full"))
+    level.insert("Biomes", Tag.IntArray([1; 1024]))
+    level.insert("Sections", Tag.List(all_of_them))
+    level.insert("TileEntities", Tag.List([furnace(pos)]))
+    var out = JavaHashMap<String, Tag>()
+    out.insert("DataVersion", Tag.Int(2230))
+    out.insert("Level", Tag.Compound(level))
+    return out
+}
+
+// The chunk without the field `name` of its `Level`, or with it as `value`.
+fn with(given: own JavaHashMap<String, Tag>, name: str, value: Tag?) -> JavaHashMap<String, Tag> {
+    var out = given
+    let Tag.Compound(l) = out.remove("Level") ?? Tag.End else panic("the chunk has a Level")
+    var level = l
+    _ = level.remove(name)
+    if let v = value {
+        level.insert(String(name), v.copy())
+    }
+    out.insert("Level", Tag.Compound(level))
+    return out
+}
+
+// The `view` of all there is in `old_world`'s world, whose damaged chunks are counted.
+fn old_view(world: String, view: str, out: String) -> Image {
+    let o = ran(["--render", world.copy(), "--view", String(view), "--out", out.copy()])
+    check(o.failed == none and o.lines.len() == 2 and o.lines[0] == "Chunks left out because they can't be read: 2", "{o.lines} {o.failed}")
+    check(o.lines[1].starts_with("Drew 6 chunks of minecraft:overworld, from 0, 0 to 143, 15, into"), o.lines[1].copy())
+    return Image.decode(read(out)!)!
+}
+
+// A world as versions before 26.3 kept one, with chunks as versions before 1.13 and 1.18 did, and
+// what's damaged in them kept from taking the program's memory or time.
+fn old_world(dir: String) {
+    let world = "{dir}/old"
+    var chunks = List<JavaHashMap<String, Tag>>()
+    let at = |x: i32| ChunkPos { x: x, z: 0 }
+    chunks.push(numbered_slope(at(0)))
+    // Its light not worked out, and then only its terrain made, which isn't a finished chunk.
+    chunks.push(with(numbered_slope(at(1)), "LightPopulated", some(Tag.Byte(0))))
+    chunks.push(with(numbered_slope(at(2)), "TerrainPopulated", none))
+    // From before chunks said what version they're of.
+    var first = numbered_slope(at(3))
+    _ = first.remove("DataVersion")
+    chunks.push(first)
+    // Being made anew below zero, as 1.18 made one from before it.
+    var below = older(at(4))
+    var retrogen = JavaHashMap<String, Tag>()
+    retrogen.insert("target_status", Tag.Str("minecraft:heightmaps"))
+    below.insert("Status", Tag.Str("minecraft:empty"))
+    below.insert("below_zero_retrogen", Tag.Compound(retrogen))
+    chunks.push(below)
+    // A floor of beds, one of them blue.
+    var bed = JavaHashMap<String, Tag>()
+    bed.insert("id", Tag.Str("minecraft:bed"))
+    bed.insert("x", Tag.Int(5 * 16 + 6))
+    bed.insert("y", Tag.Int(64))
+    bed.insert("z", Tag.Int(9))
+    bed.insert("color", Tag.Int(11))
+    chunks.push(with(numbered(at(5), |_x, y, _z| if y == 0 { 26 } else { 0 }, |_x, _y, _z| 0), "TileEntities", some(Tag.List([Tag.Compound(bed)]))))
+    // Sections larger than any there are, and more of them than there's room for.
+    chunks.push(packed(at(6), 256, 1))
+    chunks.push(packed(at(7), 1920, 1))
+    chunks.push(packed(at(8), 256, 257))
+    var stored = List<(ChunkPos, List<u8>?)>()
+    for (i, c) in chunks.enumerate() {
+        stored.push((at(i32.wrap(i)), some(encode_tag(Tag.Compound(c.copy()), Compression.Deflate))))
+    }
+    var store = RegionStorage.new("{world}/region", false)
+    var lines = List<Entry>()
+    store.write(stored, 0, mut lines)!
+    store.close()!
+    // Names that aren't a region's file.
+    make_dir_all("{world}/region/r.1.0.mca")!
+    write("{world}/region/r.00.0.mca", List<u8>())!
+
+    let out = "{dir}/old.png"
+    let blocks = old_view(world, "blocks", out)
+    let biomes = old_view(world, "biomes", out)
+    let heights = old_view(world, "heights", out)
+    for z in 0usize..16 {
+        for x in 0usize..16 {
+            let y = slope(i32.wrap(x), i32.wrap(z))
+            let rise = if z == 0 { 0 } else { y - slope(i32.wrap(x), i32.wrap(z) - 1) }
+            for left in [0usize, 16, 48, 64] {
+                let what = "the chunk at {left}, at {x}, {z}"
+                same(pixel(blocks, left + x, z) ?? 0, sloped(BLOCKS[7], rise), "{what}: its block")
+                same(pixel(heights, left + x, z) ?? 0, height(64 + y), "{what}: its height")
+                let desert = x >= 8 and z >= 4 and (left != 64 or y >= 8)
+                same(pixel(biomes, left + x, z) ?? 0, if desert { 0xF0C850 } else { 0x90B65A }, "{what}: its biome")
+            }
+            same(pixel(blocks, 80 + x, z) ?? 0, BLOCKS[if x == 6 and z == 9 { 25 } else { 28 }], "the bed at {x}, {z}")
+            same(pixel(blocks, 96 + x, z) ?? 0, BLOCKS[11], "the stone at {x}, {z}")
+            for left in [32usize, 112, 128] {
+                check(pixel(blocks, left + x, z) == none, "the chunk at {left} is left clear")
+            }
+        }
+    }
+
+    // The Nether's folder and the End's were elsewhere too, and a server moves them all at once.
+    failed(ran(["--render", world.copy(), "--dimension", "the_nether", "--out", out.copy()]), "no saved chunks of minecraft:the_nether")
+    for (before, dimension) in [("DIM-1", "the_nether"), ("DIM1", "the_end")] {
+        make_dir_all("{world}/{before}")!
+        rename("{world}/region", "{world}/{before}/region")!
+        let o = ran(["--render", world.copy(), "--dimension", String(dimension), "--area", "0,0,15,15", "--out", out.copy()])
+        check(o.failed == none and o.lines == ["Drew 1 chunk of minecraft:{dimension}, from 0, 0 to 15, 15, into {out} (16 × 16 pixels)"], "{o.lines} {o.failed}")
+        rename("{world}/{before}/region", "{world}/region")!
+    }
+    // Once there's a folder of the new kind, the old one's no longer the world's.
+    make_dir_all("{world}/{INSIDE}")!
+    failed(ran(["--render", world.copy(), "--out", out.copy()]), "no saved chunks of minecraft:overworld")
+    // One that can't be read isn't one with nothing in it. An administrator can read any.
+    set_mode("{world}/{INSIDE}", 0)!
+    if let err(_) = list("{world}/{INSIDE}") {
+        failed(ran(["--render", world.copy(), "--out", out.copy()]), "region can't be read (")
+    }
+    set_mode("{world}/{INSIDE}", 0o755)!
+    remove_file(out)!
+    remove_dir_all(world)!
+    println("ok old world")
 }
 
 // Writes the test's world in `world`: 4 regions of hills, 1 chunk each way from where they meet, and
@@ -273,9 +512,9 @@ fn whole() -> Area {
 
 fn pixels(world: String) {
     var ground = World.new("{world}/{INSIDE}", "minecraft:overworld")
-    check(ground.bounds() == some((ChunkPos { x: -2, z: -2 }, ChunkPos { x: 11, z: 1 })), "every chunk's within the bounds")
-    let regions = ground.regions()
+    let regions = ground.regions()!
     check(regions.len() == 4, "4 regions")
+    check(ground.bounds(regions) == some((ChunkPos { x: -2, z: -2 }, ChunkPos { x: 11, z: 1 })), "every chunk's within the bounds")
     let area = whole()
     let blocks = draw(mut ground, regions, View.Blocks, area, 1)
     check(blocks.chunks == 21 and blocks.unreadable == 3 and blocks.newer == 1, "{blocks.chunks} drawn, {blocks.unreadable} unreadable, {blocks.newer} of a newer version")
@@ -411,6 +650,14 @@ fn command(dir: String, world: String) {
     refused("--dimension", "The Nether", "not The Nether")
     refused("--out", "world/level.dat", "ends in .png, not world/level.dat")
     refused("--sacle", "4", "no option --sacle")
+    let cut_short: List<List<String>> = [["--render"], ["--render", "world", "--view"]]
+    for args in cut_short {
+        let why = match job(args.copy()) {
+            ok(_) => String("nothing"),
+            err(e) => e,
+        }
+        check(why == "{args[args.len() - 1]} needs a value after it", why.copy())
+    }
     // Without `--render`, its options are the server's to refuse.
     check(split(["--scale", "4"])!.vanilla == ["--scale", "4"], "--scale is --render's alone")
 
@@ -473,6 +720,18 @@ fn journal(dir: String, world: String) {
     // Cut off in its last batch's first record, as one that's being written is.
     write("{rescue}/journal-1.bin", bytes[..kept + 40])!
     check(ran(args).lines.len() == 1, "a batch that's cut off is where it ends")
+
+    // A server whose world is in a folder of its own folder, by a path, has its journals elsewhere.
+    let deep = "{dir}/deep"
+    make_dir_all("{deep}/worlds")!
+    rename(world, "{deep}/worlds/main")!
+    let inner: List<String> = ["--render", "{deep}/worlds/main", "--area", "0,0,15,15", "--out", out.copy()]
+    check(ran(inner).lines.len() == 1, "it has no journal yet")
+    let kept_in = rescue_folder(deep, "worlds/main")
+    make_dir_all(kept_in)!
+    write("{kept_in}/journal-1.bin", bytes)!
+    check(ran(inner).lines.len() == 2, "the journal of a world the server knows by a path")
+    rename("{deep}/worlds/main", world)!
     println("ok journal")
 }
 
@@ -495,12 +754,14 @@ fn main() {
     colors()
     surfaces()
     gaps()
+    damaged_heights()
     let dir = temp_dir()!
     let world = "{dir}/world"
     made(world)
     let before = files(world)
     check(before.len() == 5, "4 region files and the large chunk's: {before.len()}")
     pixels(world)
+    old_world(dir)
     command(dir, world)
     journal(dir, world)
     // Its older chunks were upgraded for the pictures alone.
