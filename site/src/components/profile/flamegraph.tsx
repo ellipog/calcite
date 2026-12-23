@@ -7,6 +7,7 @@
 
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useLocale } from '@/components/locale-provider';
+import { t as tpl } from '@/lib/i18n/client-en';
 import { profileCharts } from '@/lib/i18n/profile-charts';
 import { stepLabel } from '@/lib/i18n/profile-steps';
 import { type Locale } from '@/lib/i18n/config';
@@ -219,7 +220,7 @@ export function FlamegraphView({ tree, ticks }: { tree: ProfileTreeNode; ticks: 
 						label.noMatch
 					) : (
 						<>
-							<b className="bg-ink px-1 font-normal text-paper">{number(matched.n)}</b> {matched.n === 1 ? label.frame : label.frames} · {number(matched.msTick, 2)} {label.msTick} · {percent(matched.pct)} {label.ofTick}
+							<b className="bg-ink px-1 font-normal text-paper">{number(matched.n)}</b> {matched.n === 1 ? label.frame : label.frames} · {number(matched.msTick, 2)} {label.msTick} · {tpl(label.ofTick, { pct: percent(matched.pct) })}
 						</>
 					)}
 				</p>
@@ -288,7 +289,7 @@ export function FlamegraphView({ tree, ticks }: { tree: ProfileTreeNode; ticks: 
 					<div className="mb-2 flex items-baseline gap-2 rule-b pb-2 whitespace-nowrap">
 						<b className="font-display text-[22px] leading-none font-extrabold tracking-[-0.03em] tabular-nums">{number(hover.rect.node.total_ns / 1e6 / tickDiv, 2)}</b>
 						<span>{label.msTick}</span>
-						<span className="ml-auto tabular-nums">{percent((hover.rect.node.total_ns / tickTotal) * 100)} {label.ofTick}</span>
+						<span className="ml-auto tabular-nums">{tpl(label.ofTick, { pct: percent((hover.rect.node.total_ns / tickTotal) * 100) })}</span>
 					</div>
 					<div className="grid gap-1">
 						<TipRow k={label.ownTime} v={`${number(hover.rect.node.self_ns / 1e6 / tickDiv, 2)} ms`} />
@@ -301,7 +302,7 @@ export function FlamegraphView({ tree, ticks }: { tree: ProfileTreeNode; ticks: 
 
 			{mode !== 'flame' && (
 				<DataTable
-					cols={[{ label: label.scope }, { label: label.share, num: true }, { label: label.ofParent, num: true }, { label: 'ms / tick', num: true }, { label: label.ownMs, num: true }, { label: label.slowest, num: true }, { label: label.calls, num: true }]}
+					cols={[{ label: label.scope }, { label: label.share, num: true }, { label: label.ofParent, num: true }, { label: label.msColumn, num: true }, { label: label.ownMs, num: true }, { label: label.slowest, num: true }, { label: label.calls, num: true }]}
 					rows={treeRows}
 				/>
 			)}

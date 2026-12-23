@@ -11,7 +11,7 @@ import std.palette.{PalettedContainer}
 import world.biome_palette.{BiomeContainer}
 import world.block_flags.{AIR, BLOCK_ENTITY, CAN_OCCLUDE, COLLISION_TOP_FULL, FLUID, FLUID_RANDOMLY_TICKING, LIGHT_DAMPENING_SHIFT, LIGHT_EMISSION_SHIFT, PROPAGATES_SKYLIGHT_DOWN, RANDOMLY_TICKING, SOLID_RENDER}
 import world.blocks.{STATE_COUNT, default_offsets, first_states}
-import world.chunk.{AIR_STATE, BlockStates, Chunk, MOTION_BLOCKING, MOTION_BLOCKING_NO_LEAVES, OCEAN_FLOOR, OCEAN_FLOOR_WG, Section, WORLD_SURFACE, WORLD_SURFACE_WG}
+import world.chunk.{AIR_STATE, BlockStates, Chunk, HEIGHTMAP_KINDS, MOTION_BLOCKING, MOTION_BLOCKING_NO_LEAVES, OCEAN_FLOOR, OCEAN_FLOOR_WG, Section, WORLD_SURFACE, WORLD_SURFACE_WG}
 import world.state_shapes.{StateRow}
 
 fn block_id(name: str) -> usize {
@@ -270,6 +270,141 @@ fn appended_block_in_loaded_section() {
     assert(chunk.section_blocks(1).pack() == untouched)
 }
 
+// A number below `n` from the generator at `seed`.
+fn drawn(seed: mut u64, n: usize) -> i32 {
+    seed ^= seed << 13
+    seed ^= seed >> 7
+    seed ^= seed << 17
+    return i32.wrap(seed % u64(n))
+}
+
+fn same_heights(a: Chunk, b: Chunk) {
+    for kind in 0..HEIGHTMAP_KINDS {
+        for col in 0..256 {
+            assert(a.height(kind, col & 15, col >> 4) == b.height(kind, col & 15, col >> 4), "heightmap {kind} at {col & 15}, {col >> 4}")
+        }
+    }
+}
+
+// What a chunk of 6 sections from -32 up knows of each group's redstone, by a block of each.
+fn known(chunk: Chunk) -> List<bool?> {
+    var out = List<bool?>()
+    for y in 0..24 {
+        for z in 0..4 {
+            out.push(chunk.known_conductor(0, y * 4 - 32, z * 4))
+        }
+    }
+    return out
+}
+
+// A chunk that knows its `CellGroups` and one of the same blocks that doesn't: their random ticks
+// come to the same blocks with the generator left the same, and a block one knows to conduct
+// redstone does, as blocks are set one after another, custom ones too.
+fn groups_agree() {
+    let vanilla = BlockStates.new([1, 2], [1, 2], 1)
+    let stone = default_state("stone")
+    let grass_block = default_state("grass_block")
+    let added = vanilla.len()
+    // One that conducts and one that ticks, as far as their templates go.
+    let table = vanilla.with_states([added, added + 1], [vanilla.flags(stone), vanilla.flags(grass_block)], [true, true], [StateRow { template: stone, collision: none, outline: none }, StateRow { template: grass_block, collision: none, outline: none }])
+    for unknown in [added, added + 1, default_state("shulker_box")] {
+        assert(table.always_conducts(unknown) == none)
+    }
+    for solid in [stone, grass_block] {
+        assert(table.always_conducts(solid) == some(true))
+    }
+    for open in [AIR_STATE, default_state("glass"), default_state("water")] {
+        assert(table.always_conducts(open) == some(false))
+    }
+    let common: List<u32> = [AIR_STATE, stone, stone, stone, default_state("deepslate"), default_state("cave_air"), default_state("water"), default_state("lava"), grass_block, default_state("oak_leaves"), default_state("shulker_box"), default_state("furnace"), added, added + 1]
+    var seed = 0x9E3779B97F4A7C15u64
+    var hits = 0
+    var solid = 0
+    var clear = 0
+    var unknown = 0
+    for _ in 0..12 {
+        var with = List<Section?>()
+        var plain = List<Section>()
+        var empty = List<u32>()
+        for i in 0..6 {
+            empty.push(0)
+            let filler = common[usize.wrap(drawn(mut seed, common.len()))]
+            var states = List<u32>()
+            for cell in 0..4096 {
+                // Uniform, in layers, a few others among one, or anything at all.
+                let state = if i == 0 or i == 5 { filler } else if i == 1 { common[usize.wrap(cell >> 8) % common.len()] } else if i == 2 { if drawn(mut seed, 40) == 0 { common[usize.wrap(drawn(mut seed, common.len()))] } else { filler } } else if i == 3 { u32.wrap(drawn(mut seed, usize(table.len()))) } else { common[usize.wrap(drawn(mut seed, common.len()))] }
+                states.push(state)
+            }
+            let s = Section.from(table, PalettedContainer.from_values(states[0], table.block_strategy(), states), BiomeContainer.new(0, 1))
+            plain.push(s.copy())
+            with.push(if s.only_uniform_air() { none } else { some(s) })
+        }
+        var a = Chunk.of_with_empty(-32, with, empty, table)
+        var b = Chunk.of(-32, plain)
+        for turn in 0..160 {
+            if turn % 40 == 39 {
+                a.share_own()
+            } else if turn % 10 == 5 {
+                // Its heightmaps too.
+                a.share()
+                same_heights(a, b)
+                // A copy knows what's set in it from then on, and the chunk still what it knew.
+                let knew = known(a)
+                var copied = a.copy()
+                for _ in 0..12 {
+                    let (x, y, z) = (drawn(mut seed, 16), drawn(mut seed, 96) - 32, drawn(mut seed, 16))
+                    _ = copied.set_block(table, x, y, z, common[usize.wrap(drawn(mut seed, common.len()))])
+                    if let conducts = copied.known_conductor(x, y, z) {
+                        assert(table.always_conducts(copied.block(x, y, z)) == some(conducts), "a copy doesn't know the block set in it at {x}, {y}, {z}")
+                    }
+                }
+                assert(known(a) == knew, "a block set in a copy changed what the chunk knows")
+            }
+            for _ in 0..12 {
+                let (x, y, z) = (drawn(mut seed, 16), drawn(mut seed, 96) - 32, drawn(mut seed, 16))
+                let state = common[usize.wrap(drawn(mut seed, common.len()))]
+                assert(a.set_block(table, x, y, z, state) == b.set_block(table, x, y, z, state))
+            }
+            same_heights(a, b)
+            var rolls = drawn(mut seed, 1usize << 32)
+            var sec = 0usize
+            var roll = 0
+            loop {
+                let found = a.scan_random_ticks(table, sec, roll, 3, rolls)
+                assert(found == b.scan_random_ticks(table, sec, roll, 3, rolls))
+                rolls = found.0
+                if found.2 < 0 {
+                    break
+                }
+                hits += 1
+                sec = found.1
+                roll = found.2 + 1
+                // What ticked sets another block of its section before the next roll, as grass
+                // spreading does, which may be the first there that ticks.
+                let (x, y, z) = (drawn(mut seed, 16), i32.wrap(sec) * 16 - 32 + drawn(mut seed, 16), drawn(mut seed, 16))
+                let state = common[usize.wrap(drawn(mut seed, common.len()))]
+                assert(a.set_block(table, x, y, z, state) == b.set_block(table, x, y, z, state))
+            }
+            for _ in 0..64 {
+                let (x, y, z) = (drawn(mut seed, 16), drawn(mut seed, 128) - 48, drawn(mut seed, 16))
+                assert(b.known_conductor(x, y, z) == none)
+                if let conducts = a.known_conductor(x, y, z) {
+                    if conducts {
+                        solid += 1
+                    } else {
+                        clear += 1
+                    }
+                    assert(table.always_conducts(b.block(x, y, z)) == some(conducts))
+                } else {
+                    unknown += 1
+                }
+            }
+        }
+    }
+    // Each way was taken.
+    assert(hits > 1000 and solid > 1000 and clear > 1000 and unknown > 1000)
+}
+
 pub fn main() {
     flags()
     flat()
@@ -279,5 +414,6 @@ pub fn main() {
     held()
     biomes_per_block()
     appended_block_in_loaded_section()
+    groups_agree()
     println("ok")
 }

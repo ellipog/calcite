@@ -41,6 +41,7 @@ Only a rollback restarts the server by itself. For the others, use `/restart` wh
 
 - **Other plugins it needs** are installed with it, in versions that work together, and named first. If there are no versions that fit your server and each other, nothing is installed.
 - **What it asks for** is named before the file is put in. An update names only what the version you have didn't ask for.
+- **A version that needs a newer Calcite** isn't installed. The server says so, and takes the newest version yours can use if there is one. Use `/update` to get a newer Calcite.
 - **With `require-trusted-plugins=true`**, the server says if the plugin won't load until you add it to `trusted-plugins`, or which capabilities you have to grant it. See [Plugins](configuration.md#plugins).
 
 Everything comes from the official store. The server checks the store's signature and the file's SHA-256 before it puts a plugin in, and there's no way to skip that. If you've set a [plugin directory](configuration.md#the-plugin-directory) of your own, `/plugin` doesn't install from it. Use `/update --plugins` instead.
