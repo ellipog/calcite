@@ -1995,3 +1995,18 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `before` | `item` | いいえ | 今の本。 |
 | `after` | `item` | はい | 保存後の本。 |
 | `signing` | `bool` | いいえ | 署名したかどうか。署名すると記入済みの本になります。 |
+
+## player_game_mode
+
+プレイヤーのゲームモードが変わろうとしています。キャンセルすると今のゲームモードのままになります。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 182 | 1.21 | region | はい | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | いいえ | プレイヤー。 |
+| `from` | [`enum:GameMode`](types.md#gamemode) | いいえ | 今のゲームモード。 |
+| `to` | [`enum:GameMode`](types.md#gamemode) | いいえ | 次のゲームモード。 |
+| `cause` | `str` | いいえ | 理由。`command`、クライアント自身のメニューによる `switcher`、サーバーが全員に適用するゲームモードの `default`、ハードコアでの死亡による `hardcore`、または `plugin` です。 |

@@ -1995,3 +1995,18 @@ En spelare har skrivit i en bok eller signerat den, och servern är på väg att
 | `before` | `item` | nej | Boken som den är. |
 | `after` | `item` | ja | Boken som den blir. |
 | `signing` | `bool` | nej | Om spelaren signerade den, vilket gör den till en skriven bok. |
+
+## player_game_mode
+
+En spelares spelläge är på väg att ändras. Avbryts händelsen stannar spelaren i det nuvarande.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 182 | 1.21 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
+| `from` | [`enum:GameMode`](types.md#gamemode) | nej | Spelläget spelaren är i. |
+| `to` | [`enum:GameMode`](types.md#gamemode) | nej | Spelläget spelaren är på väg att få. |
+| `cause` | `str` | nej | Varför: `command`, `switcher` för klientens egen meny, `default` för ett spelläge som servern sätter alla i, `hardcore` för en död i hardcore, eller `plugin`. |

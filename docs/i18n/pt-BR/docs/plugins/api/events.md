@@ -1995,3 +1995,18 @@ Um jogador escreveu em um livro ou o assinou, e o servidor está prestes a guard
 | `before` | `item` | não | O livro como está. |
 | `after` | `item` | sim | O livro como ficará. |
 | `signing` | `bool` | não | Se o assinou, o que o torna um livro escrito. |
+
+## player_game_mode
+
+O modo de jogo de um jogador está prestes a mudar. Cancelar o deixa no modo em que está.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 182 | 1.21 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador. |
+| `from` | [`enum:GameMode`](types.md#gamemode) | não | O modo de jogo em que está. |
+| `to` | [`enum:GameMode`](types.md#gamemode) | não | O modo de jogo em que vai ficar. |
+| `cause` | `str` | não | O motivo: `command`, `switcher` para o menu do próprio cliente, `default` para um modo de jogo em que o servidor coloca todos, `hardcore` para uma morte no modo hardcore, ou `plugin`. |

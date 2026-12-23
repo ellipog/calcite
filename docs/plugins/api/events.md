@@ -1995,3 +1995,18 @@ A player has written in a book or signed it, and the server is about to keep tha
 | `before` | `item` | no | The book as it is. |
 | `after` | `item` | yes | The book as it will be. |
 | `signing` | `bool` | no | Whether they signed it, which makes it a written book. |
+
+## player_game_mode
+
+A player's game mode is about to change. Cancelling leaves them in the one they're in.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 182 | 1.21 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player. |
+| `from` | [`enum:GameMode`](types.md#gamemode) | no | The game mode they're in. |
+| `to` | [`enum:GameMode`](types.md#gamemode) | no | The one they're about to be in. |
+| `cause` | `str` | no | Why: `command`, `switcher` for the client's own menu for it, `default` for a game mode the server puts everyone in, `hardcore` for a death in hardcore, or `plugin`. |

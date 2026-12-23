@@ -1995,3 +1995,18 @@ En spiller har skrevet i en bok eller signert den, og serveren er i ferd med å 
 | `before` | `item` | nei | Boken slik den er. |
 | `after` | `item` | ja | Boken slik den blir. |
 | `signing` | `bool` | nei | Om spilleren signerte den, som gjør den til en skrevet bok. |
+
+## player_game_mode
+
+Spillmodusen til en spiller er i ferd med å endre seg. Avbrytes hendelsen, blir spilleren i den nåværende.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 182 | 1.21 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
+| `from` | [`enum:GameMode`](types.md#gamemode) | nei | Spillmodusen spilleren er i. |
+| `to` | [`enum:GameMode`](types.md#gamemode) | nei | Spillmodusen spilleren er i ferd med å få. |
+| `cause` | `str` | nei | Hvorfor: `command`, `switcher` for klientens egen meny, `default` for en spillmodus serveren setter alle i, `hardcore` for en død i hardcore, eller `plugin`. |

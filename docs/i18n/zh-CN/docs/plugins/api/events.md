@@ -1995,3 +1995,18 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | `before` | `item` | 否 | 书现在的样子。 |
 | `after` | `item` | 是 | 书将变成的样子。 |
 | `signing` | `bool` | 否 | 是否署名。署名后会变成成书。 |
+
+## player_game_mode
+
+玩家的游戏模式即将改变。取消后玩家会保持当前模式。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 182 | 1.21 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
+| `from` | [`enum:GameMode`](types.md#gamemode) | 否 | 玩家当前的游戏模式。 |
+| `to` | [`enum:GameMode`](types.md#gamemode) | 否 | 玩家即将进入的游戏模式。 |
+| `cause` | `str` | 否 | 原因：`command`、客户端自带菜单为 `switcher`、服务器为所有人设置的模式为 `default`、极限模式中死亡为 `hardcore`，或 `plugin`。 |
