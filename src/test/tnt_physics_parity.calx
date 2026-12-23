@@ -76,6 +76,7 @@ struct TestWorld {
     has_mov: bool = false
     moving_pieces: Map<i64, List<(u32, f64, f64, f64)>> = Map<i64, List<(u32, f64, f64, f64)>>()
     shulkers: Map<i64, f32> = Map<i64, f32>()
+    flat: bool = false
 }
 
 impl TestWorld {
@@ -136,6 +137,14 @@ impl CollisionBlocks for TestWorld {
     fn shulker_progress(self, x: i32, y: i32, z: i32) -> f32 {
         let k = key(x, y, z)
         return if self.shulkers.contains(k) { self.shulkers[k] } else { 0.0f32 }
+    }
+
+    fn swept_flat_box(self, x0: i32, z0: i32, x1: i32, z1: i32) -> bool {
+        return self.flat and x0 >> 4 >= self.min_cx and x1 >> 4 <= self.max_cx and z0 >> 4 >= self.min_cz and z1 >> 4 <= self.max_cz
+    }
+
+    fn flat_layer_state(self, y: i32) -> u32 {
+        return if y <= self.floor_y { self.floor_state } else { 0u32 }
     }
 }
 
@@ -1208,6 +1217,58 @@ fn check_item_scenario(label: str, f: Facts, m: MovementStates, t: BodyFacts, ty
     check(rng_opt == rng_ref, "{label}: RNG state diverged ({rng_opt} vs {rng_ref})")
 }
 
+// A move over flat ground goes as far as `Shapes.collide` takes it (CAL-3027): where it meets the
+// ground at all, less than 1.0E-7 along any axis is nothing, and where it doesn't it's whole. What
+// it stands on is what it is where the blocks are read one at a time. The doubles beside 1.0E-7 are
+// on either side of it.
+fn check_flat_moves(f: Facts, m: MovementStates) {
+    let stone = state_of(f, "minecraft:stone")
+    let under = f64.from_bits(1.0e-7.to_bits() - 1)
+    let over = f64.from_bits(1.0e-7.to_bits() + 1)
+    let small: List<f64> = [0.0, -0.0, 5.6e-9, -5.6e-9, under, -under, 1.0e-7, -1.0e-7, over, -over, 0.13, -0.13]
+    let falls: List<f64> = [-0.0784, -0.8, -5.0e-8, -under, -1.0e-7, -over, 0.0, 5.0e-8, under, 1.0e-7, over, 0.42]
+    let above: List<f64> = [0.0, 5.0e-8, 1.0e-7, 2.0e-7, 0.05, 0.3, 4.0]
+    var tested = 0
+    // Moves with less than 1.0E-7 along x, y and z, that met the ground and that didn't.
+    var cut = [0, 0, 0]
+    var kept = [0, 0, 0]
+    for floor_y in [0, -61] {
+        let flat = TestWorld { floor_y: floor_y, floor_state: stone, flat: true }
+        let read = TestWorld { floor_y: floor_y, floor_state: stone }
+        for up in above {
+            let y = f64(floor_y + 1) + up
+            let b = Aabb.of(4.35, y, -7.65, 5.25, y + 0.9, -6.75)
+            for dx in small {
+                for dz in small {
+                    for dy in falls {
+                        let area = swept(b, dx, dy, dz)
+                        let c = m.colliders(f, read, area, Mover.empty())
+                        let (rx, ry, rz) = if c.is_empty() { (dx, dy, dz) } else { collide_with(c, b, dx, dy, dz) }
+                        for support in [false, true] {
+                            let a = m.collide_move_direct_support(f, flat, b, area, dx, dy, dz, Mover.empty(), 4.8, y, -7.2, 0.45, true, support)
+                            let o = m.collide_move_direct_support(f, read, b, area, dx, dy, dz, Mover.empty(), 4.8, y, -7.2, 0.45, true, support)
+                            let what = "{up} above {floor_y + 1}, moving {dx}, {dy}, {dz}"
+                            check(a.mx == rx and a.my == ry and a.mz == rz, "a flat move went {a.mx}, {a.my}, {a.mz} for {rx}, {ry}, {rz}: {what}")
+                            check(o.mx == rx and o.my == ry and o.mz == rz, "a read move went {o.mx}, {o.my}, {o.mz} for {rx}, {ry}, {rz}: {what}")
+                            check(not a.support_known or not o.support_known or a.support == o.support, "a flat move stands on {a.support} for {o.support}: {what}")
+                        }
+                        for (axis, moved, gone) in [(0usize, dx, rx), (1usize, dy, ry), (2usize, dz, rz)] {
+                            if moved == 0.0 or moved.abs() >= 1.0e-7 { continue }
+                            check(gone == (if c.is_empty() { moved } else { 0.0 }), "{moved} along axis {axis} goes {gone}")
+                            if c.is_empty() { kept[axis] += 1 } else { cut[axis] += 1 }
+                        }
+                        tested += 1
+                    }
+                }
+            }
+        }
+    }
+    check(tested == 24192, "{tested} flat moves")
+    for axis in 0usize..3 {
+        check(cut[axis] > 500 and kept[axis] > 500, "along axis {axis} {cut[axis]} small moves are cut and {kept[axis]} kept")
+    }
+}
+
 fn check_direct_primitives(f: Facts, m: MovementStates, t: BodyFacts) {
     let stone = state_of(f, "minecraft:stone")
     let slab_bot = with_name(f, state_of(f, "minecraft:oak_slab"), "type", "bottom")
@@ -1415,6 +1476,7 @@ pub fn main() {
     let t = BodyFacts.new(f)
     let types = DamageTypes.vanilla()
 
+    check_flat_moves(f, m)
     check_direct_primitives(f, m, t)
 
     let stone = state_of(f, "minecraft:stone")
