@@ -99,7 +99,8 @@ import plugin.manifest.{id_problem}
 import server.plugin_store.{StoreLine, changed_since, installed_plugins, reload_lines, rollback_hint}
 import server.configuration.{CodeOfConduct, Configuration, ResourcePack, read_codes, resource_pack, server_links}
 import server.plugin_resource_pack.{settings as plugin_resource_pack_settings}
-import server.i18n.{log_boxes_unread, log_plugin_resource_pack}
+import server.i18n.{log_plugin_resource_pack}
+import server.saved_guards.{read_saved_guards}
 import server.console.{ConsoleInput, ConsoleReader, StopNote}
 import server.dashboard.{ToConsole, can_draw, place_of}
 import server.link.{FileRead, Link, run_http_helper as link_run_http_helper}
@@ -141,6 +142,7 @@ import std.io.{flush as io_flush, write as io_write}
 import std.term.{cooked, raw}
 import std.process.{Command, exit, processors}
 import std.signal.{Signal, handle, take}
+import std.stacks.{thread_id}
 import std.thread.{Task, set_name as thread_name, sleep as thread_sleep}
 import server.crash_keeper.{start_keeper}
 import std.time.{Instant, Timestamp}
@@ -179,7 +181,7 @@ import world.recipes.{Recipes}
 import world.spawn.{DEFAULT_RESPAWN_RADIUS}
 import world.spawners.{SpawnRules, TraderData, trader_id}
 import world.stopwatches.{Stopwatches, stopwatches_id}
-import world.guards.{GuardSet, guards_id, load_guards}
+import world.guards.{GuardSet}
 import world.raids.{RaidSeeds, Raids, raids_id}
 import world.tickets.{TicketStorage, saved_id as tickets_id}
 import world.weather.{Weather, saved_id as weather_id}
@@ -1745,10 +1747,10 @@ fn world_state_of(folder: WorldFolder?, world: World, rules: Rules, props: Serve
     // Then what plugins guard in each, before any of it ticks.
     var guards = List<List<(String, GuardSet)>>()
     for d in world.dims {
-        var unread = List<String>()
-        guards.push(if let root = saved_root(folder, some(d.id.copy()), guards_id(), mut link, mut out) { load_guards(root, mut unread) } else { [] })
-        let (at, loc) = (d.id.to_string(), out.locale())
-        for id in unread { out.write("ServerMain", Level.Error, log_boxes_unread(Locale.En, id, at), Look.Words(log_boxes_unread(loc, id, at))) }
+        var lines = List<Entry>()
+        let files = if let f = folder { some(SavedFiles.dimension(f, d.id.copy(), mut lines)) } else { none }
+        guards.push(read_saved_guards(files, d.id.to_string(), out.locale(), mut link, mut lines))
+        for e in lines { main_log(mut out, e) }
     }
     var scoreboard = Scoreboard.fresh()
     if let root = saved_root(folder, none, scoreboard_id(), mut link, mut out) {
@@ -3668,7 +3670,7 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, packe
     if props.max_tick_time > 0 {
         let watch = Receiver<Watch>()
         watching = some(watch.sender())
-        _ = unsafe { Thread.spawn(Watchdog { max_ms: props.max_tick_time, start: start, watch: watch, out: out.share(), before_players: before_players, after_players: after_players, processors: processors() }) }
+        _ = unsafe { Thread.spawn(Watchdog { max_ms: props.max_tick_time, start: start, watch: watch, out: out.share(), before_players: before_players, after_players: after_players, processors: processors(), server: thread_id(), notes: network.crash_notes() }) }
     }
     // The supervisor's hang guard asks, on a channel of its own, what the chunk generators are
     // working on before it kills a hung server, and a thread off the server's answers (CAL-1958).
@@ -3683,7 +3685,7 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, packe
         var to = cmds.sender()
         to.send(HangDiagCmd.Probes(network.gen_diags()))
         hang_diag = some(to)
-        let r = HangResponder { channel: restarter.hang_diag, cmds: cmds, waker_out: some(wrx.sender()) }
+        let r = HangResponder { channel: restarter.hang_diag, cmds: cmds, waker_out: some(wrx.sender()), server: thread_id(), notes: network.crash_notes() }
         hang_diag_waker_rx = some(wrx)
         if handoff_flag == none {
             _ = unsafe { Thread.spawn(r) }
@@ -4543,6 +4545,9 @@ fn run(net: Net, network: mut Network, start: Instant, typed: own Receiver<Conso
                                 }
                             }
                         }
+                    }
+                    if watch != none or hang_diag != none {
+                        network.tell_load()
                     }
                     next_details = now + 1000000000
                 }
