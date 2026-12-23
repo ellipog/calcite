@@ -826,6 +826,8 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | `hand` | [`enum:Hand`](types.md#hand) | 否 | 主手。 |
 | `item` | `item` | 否 | 主手中的物品堆，空手时省略。 可选。 |
 | `sneaking` | `bool` | 否 | 服务器是否认为玩家正在潜行。 |
+| `block` | `block_pos` | 否 | 玩家看着的方块（如果在触及范围内）。 可选。 |
+| `face` | [`enum:Face`](types.md#face) | 否 | 玩家看着的那个方块的面。 可选。 |
 
 ## player_slot_change
 
@@ -1326,6 +1328,22 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | `fills` | `bool` | 否 | 是装满而不是倒空。 |
 | `item` | `item` | 否 | 桶。 |
 | `result` | `item` | 是 | 玩家由此得到的物品。创造模式的玩家会保留倒空的桶。 |
+
+## player_hit_block
+
+玩家点击方块准备挖掘。每次点击触发一次，在方块得知之前，也在 `player_break_check` 之前。取消后方块保留。玩家不能挖掘的方块（例如出生点保护范围内的）不会通知。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 106 | 1.21 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
+| `pos` | `block_pos` | 否 | 方块。 |
+| `face` | [`enum:Face`](types.md#face) | 否 | 点击的面。 |
+| `item` | `item` | 否 | 主手中的物品；空手时省略。 可选。 |
+| `instant` | `bool` | 是 | 方块是否立即破坏，例如草，以及创造模式下的所有方块。设为 true 可立即破坏原本不会立即破坏的方块。设为 false 无效。 |
 
 ## menu_drag
 

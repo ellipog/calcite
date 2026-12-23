@@ -702,7 +702,7 @@ int32_t calcite_v1_world_look(uint64_t ctx, uint64_t world, const uint8_t* part_
 
 Resultado: `bytes`. A parte, como um compound NBT.
 
-## world_act
+## world_change
 
 Muda algo em um mundo carregado na barreira do tick, depois de uma chamada bem-sucedida. `world_look` mostra na hora. Retorna `not_found` para uma regra de jogo que não existe, `unsupported` para um relógio ou clima que o mundo não tem, e `bad_argument` para qualquer outra coisa impossível.
 
@@ -711,7 +711,7 @@ Muda algo em um mundo carregado na barreira do tick, depois de uma chamada bem-s
 | 386 | 1.21 | server | `world_write` | `core` | independente da versão do protocolo |
 
 ```c
-int32_t calcite_v1_world_act(uint64_t ctx, uint64_t world, const uint8_t* act_ptr, size_t act_len);
+int32_t calcite_v1_world_change(uint64_t ctx, uint64_t world, const uint8_t* act_ptr, size_t act_len);
 ```
 
 | Parâmetro | Tipo | Descrição |

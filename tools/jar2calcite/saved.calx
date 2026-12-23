@@ -1,0 +1,166 @@
+module tools.jar2calcite.saved
+
+import tools.jar2calcite.classfile.{ACC_ABSTRACT, ACC_INTERFACE, ACC_PRIVATE, ACC_PUBLIC, ACC_STATIC}
+import tools.jar2calcite.loaders.{shown_class}
+import tools.jar2calcite.program.{Program, SavedClass, SavedWay}
+
+// The plugin's own classes that a configuration keeps objects of: what each is called there, and what
+// makes an object again of what was kept. Bukkit looks all of that up by reflection as the plugin loads
+// the class, and none of it depends on what the plugin does, so it's found here and the plugin tells
+// `jrt.serialization` as it starts. That way it needs nothing else that reflection does.
+
+const SERIALIZABLE: str = "org/bukkit/configuration/serialization/ConfigurationSerializable"
+const NAMED: str = "Lorg/bukkit/configuration/serialization/SerializableAs;"
+const HANDED_ON: str = "Lorg/bukkit/configuration/serialization/DelegateDeserialization;"
+const TAKES_A_MAP: str = "(Ljava/util/Map;)"
+/// The library's functions that ask for them.
+const ASKED_BY: [str; 3] = ["config.deserialize_object", "bukkit_saved.written_as", "serialization.make_again"]
+
+/// `ACC_PROTECTED`, and the other words Java writes before a method, in its order.
+const ACC_PROTECTED: u16 = 4
+const WORDS: [(u16, str); 9] = [(ACC_PUBLIC, "public"), (ACC_PROTECTED, "protected"), (ACC_PRIVATE, "private"), (ACC_ABSTRACT, "abstract"), (ACC_STATIC, "static"), (0x10, "final"), (0x20, "synchronized"), (0x100, "native"), (0x800, "strictfp")]
+
+/// Keeps what makes objects of these classes again, of those the plugin loads. It does nothing for a
+/// plugin that has none, or no configuration.
+pub fn keep_saved(p: mut Program) {
+    let top = p.class_ids.get(SERIALIZABLE) else return
+    var all: List<i32> = []
+    for c in 0..i32.wrap(p.classes.len()) {
+        if file_of(p, c) != none and p.is_a(c, top) {
+            all.push(c)
+        }
+    }
+    if all.is_empty() or not ASKED_BY.any(|name| p.uses(name)) {
+        return
+    }
+    // A class that's loaded has those above it loaded.
+    var loaded = Set<i32>()
+    for c in 0..i32.wrap(p.classes.len()) {
+        if p.loads(c) {
+            for up in p.classes[usize.wrap(c)].above {
+                loaded.insert(up)
+            }
+        }
+    }
+    var queue = all.filter(|c| loaded.contains(c))
+    while let class = queue.pop() {
+        let k = file_of(p, class) else continue
+        if p.reflected.in_configs.contains(class) or not p.is_a(class, top) {
+            continue
+        }
+        let found = saved_class(mut p, class, k, top)
+        // Reading what a class is handed on to loads that one too.
+        if found.delegate >= 0 {
+            queue.push(found.delegate)
+        }
+        p.reflected.in_configs.insert(class, found)
+        p.use_by_name("serialization.knows")
+        p.use_by_name("serialization.makes")
+    }
+}
+
+fn file_of(p: Program, class: i32) -> usize? {
+    if let Plugin(k) = p.classes[usize.wrap(class)].origin {
+        return some(k)
+    }
+    return none
+}
+
+fn saved_class(p: mut Program, class: i32, k: usize, top: i32) -> SavedClass {
+    var out = SavedClass {}
+    for a in p.files[k].annotations.copy() {
+        for (name, value) in a.values {
+            if name != "value" {
+                continue
+            }
+            match value {
+                Text(said) if a.desc == NAMED => out.name = said.copy(),
+                ClassOf(desc) if a.desc == HANDED_ON => out.delegate = p.class_id(desc.trim_prefix("L").trim_suffix(";").copy()),
+                _ => {},
+            }
+        }
+    }
+    for name in ["deserialize", "valueOf"] {
+        if let m = maker(mut p, k, name, top) {
+            out.ways.push(way(mut p, class, k, m))
+        }
+    }
+    if let m = p.files[k].find_method("<init>", "{TAKES_A_MAP}V") {
+        // Bukkit only sees a public one.
+        if p.files[k].methods[m].flags & ACC_PUBLIC != 0 {
+            out.ways.push(way(mut p, class, k, m))
+        }
+    }
+    return out
+}
+
+// The class's own static method that takes a `Map` and gives something a configuration can have. One
+// that gives anything else is passed over. Of several Java has the one that gives the narrowest type.
+fn maker(p: mut Program, k: usize, name: str, top: i32) -> usize? {
+    var best: usize? = none
+    var narrowest = top
+    for m in 0..p.files[k].methods.len() {
+        if p.files[k].methods[m].name != name or p.files[k].methods[m].flags & ACC_STATIC == 0 {
+            continue
+        }
+        let desc = p.files[k].methods[m].desc.copy()
+        if not desc.starts_with("{TAKES_A_MAP}L") {
+            continue
+        }
+        let gives = p.class_id(desc[TAKES_A_MAP.len() + 1..desc.len() - 1].copy())
+        if p.is_a(gives, narrowest) {
+            best = some(m)
+            narrowest = gives
+        }
+    }
+    return best
+}
+
+fn way(p: mut Program, class: i32, k: usize, m: usize) -> SavedWay {
+    let name = p.files[k].methods[m].name.copy()
+    let desc = p.files[k].methods[m].desc.copy()
+    let flags = p.files[k].methods[m].flags
+    let is_constructor = name == "<init>"
+    var out = SavedWay { is_constructor: is_constructor, shown: shown_method(p, k, m) }
+    if flags & ACC_PUBLIC == 0 or p.files[k].flags & ACC_PUBLIC == 0 {
+        out.trouble = if flags & (ACC_PUBLIC | ACC_PROTECTED | ACC_PRIVATE) == 0 { String("package access") } else { "modifiers \"{words_of(flags).join(" ")}\"" }
+        return out
+    }
+    if is_constructor and p.files[k].flags & (ACC_ABSTRACT | ACC_INTERFACE) != 0 {
+        out.trouble = "abstract"
+        return out
+    }
+    out.code = i32.wrap(p.need_callable(class, name, desc, not is_constructor))
+    p.need_setup(class)
+    p.reflected.set_up.insert(class, true)
+    if is_constructor {
+        p.make(class)
+    }
+    return out
+}
+
+fn words_of(flags: u16) -> List<str> {
+    return WORDS[..].filter(|w| flags & w.0 != 0).map(|w| w.1)
+}
+
+// A method or a constructor as Java's `toString` has it.
+fn shown_method(p: Program, k: usize, m: usize) -> String {
+    let method = p.files[k].methods[m].copy()
+    let owner = dotted(p.files[k].name)
+    var parts = words_of(method.flags).map(|w| String(w))
+    if method.name == "<init>" {
+        parts.push("{owner}(java.util.Map)")
+    } else {
+        let gives = method.desc[TAKES_A_MAP.len() + 1..method.desc.len() - 1].copy()
+        parts.push(dotted(gives))
+        parts.push("{owner}.{method.name}(java.util.Map)")
+    }
+    if not method.throws.is_empty() {
+        parts.push("throws {method.throws.map(|t| dotted(t)).join(",")}")
+    }
+    return parts.join(" ")
+}
+
+fn dotted(name: String) -> String {
+    return shown_class(name).replace("/", ".")
+}

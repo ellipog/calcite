@@ -702,7 +702,7 @@ int32_t calcite_v1_world_look(uint64_t ctx, uint64_t world, const uint8_t* part_
 
 Result: `bytes`. The part, as an NBT compound.
 
-## world_act
+## world_change
 
 Changes something about a loaded world at the tick barrier after a successful call. `world_look` has it at once. Returns `not_found` for a game rule there isn't, `unsupported` for a clock or weather the world hasn't, and `bad_argument` for anything else that can't be.
 
@@ -711,7 +711,7 @@ Changes something about a loaded world at the tick barrier after a successful ca
 | 386 | 1.21 | server | `world_write` | `core` | version-resilient |
 
 ```c
-int32_t calcite_v1_world_act(uint64_t ctx, uint64_t world, const uint8_t* act_ptr, size_t act_len);
+int32_t calcite_v1_world_change(uint64_t ctx, uint64_t world, const uint8_t* act_ptr, size_t act_len);
 ```
 
 | Parameter | Type | Description |

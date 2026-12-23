@@ -1,0 +1,143 @@
+module jrt.format_dates
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.classes.{CALENDAR, DATE, ILLEGAL_FORMAT_CONVERSION_EXCEPTION, LONG, NO_SUCH_METHOD_ERROR, TEMPORAL_ACCESSOR, UNSUPPORTED_TEMPORAL_TYPE_EXCEPTION, ZONE_OFFSET}
+import jrt.locales.{language_of}
+import jrt.moments.{AMPM_OF_DAY, CLOCK_HOUR_OF_AMPM, DAY_OF_MONTH, DAY_OF_WEEK_FIELD, DAY_OF_YEAR, HOUR_OF_DAY, INSTANT_SECONDS, MILLI_OF_SECOND, MINUTE_OF_HOUR, MONTH_OF_YEAR, NANO_OF_SECOND, OFFSET_SECONDS, Parts, SECOND_OF_MINUTE, YEAR_OF_ERA, missing_name, parts_of, value_in, zone_id}
+import jrt.old_dates.{Shown, calendar_millis, calendar_zone, default_zone, shown_at, time_zone_of, zone_shown}
+import jrt.vm.{Vm}
+import jrt.words.{Width, is_known, words_in}
+
+// What `%t` and a letter write in `String.format`. It takes time zones and the names of months, so a plugin only has
+// this if one of its texts asks for a date: the converter sets `Vm.write_date` then.
+
+/// The letters there are.
+pub const LETTERS: str = "HIklMSLNpzZsQBbhAaCYyjmdeRTrDFc"
+
+/// Milliseconds since 1970, a `Date` or a `Calendar`, by the clock of its time zone, or one of `java.time`'s.
+enum When {
+    Old(Shown, i64, Ref)
+    New(Parts)
+}
+
+/// The text for one letter. `locale` can be null, for one with nothing of its own.
+pub fn written(vm: mut Vm, letter: u8, arg: Ref, locale: Ref) -> String ! Thrown {
+    let class = try vm.class_of(arg)
+    var when = When.New(Parts { class: -1, seconds: 0, nano: 0, offset: 0, zone: NULL })
+    if class == LONG or vm.is_a(arg, DATE) or vm.is_a(arg, CALENDAR) {
+        let millis = if vm.is_a(arg, CALENDAR) { try calendar_millis(mut vm, arg) } else { vm.peek_l(arg, 0) }
+        let zone = if vm.is_a(arg, CALENDAR) { try calendar_zone(vm, arg) } else { default_zone(mut vm) }
+        when = When.Old(try shown_at(vm, zone, millis), millis, zone)
+    } else if vm.is_a(arg, TEMPORAL_ACCESSOR) {
+        when = When.New(try parts_of(mut vm, arg))
+    } else {
+        fail wrong_type(mut vm, letter, class)
+    }
+    let language = if locale == NULL { String("en") } else { try language_of(vm, locale) }
+    if not is_known(language) and "pBbhAarc".contains("{rune(letter)}") {
+        fail vm.raise(NO_SUCH_METHOD_ERROR, "the words of dates in the language `{language}`")
+    }
+    return try one(mut vm, letter, when, class, language)
+}
+
+fn wrong_type(vm: mut Vm, letter: u8, class: i32) -> Thrown {
+    let name = vm.class_name(class)
+    return vm.raise(ILLEGAL_FORMAT_CONVERSION_EXCEPTION, "{rune(letter)} != {name}")
+}
+
+fn value(vm: mut Vm, when: When, field: i32) -> i64 ! Thrown {
+    match when {
+        Old(s, millis, _) => return match field {
+            HOUR_OF_DAY => i64(s.hour),
+            CLOCK_HOUR_OF_AMPM => i64(if s.hour % 12 == 0 { 12 } else { s.hour % 12 }),
+            AMPM_OF_DAY => i64(s.hour / 12),
+            MINUTE_OF_HOUR => i64(s.minute),
+            SECOND_OF_MINUTE => i64(s.second),
+            MILLI_OF_SECOND => i64(s.milli),
+            NANO_OF_SECOND => i64(s.milli) * 1000000,
+            OFFSET_SECONDS => i64(s.offset / 1000),
+            INSTANT_SECONDS => millis / 1000,
+            MONTH_OF_YEAR => i64(s.month),
+            DAY_OF_MONTH => i64(s.day),
+            DAY_OF_YEAR => i64(s.day_of_year),
+            DAY_OF_WEEK_FIELD => i64(s.weekday) + 1,
+            _ => if s.year > 0 { s.year } else { 1 - s.year },
+        },
+        New(p) => {
+            let v = value_in(p, field) else fail vm.raise(UNSUPPORTED_TEMPORAL_TYPE_EXCEPTION, "Unsupported field: {missing_name(field)}")
+            return v
+        },
+    }
+}
+
+fn padded(vm: mut Vm, when: When, field: i32, digits: usize) -> String ! Thrown {
+    return "{try value(mut vm, when, field)}".pad_start(digits, '0')
+}
+
+// Several letters with what's between them, as in `H:M`.
+fn several(vm: mut Vm, letters: str, when: When, class: i32, language: String) -> String ! Thrown {
+    var out = String()
+    for b in letters.to_bytes() {
+        let is_letter = (b | 0x20) >= b'a' and (b | 0x20) <= b'z'
+        out.push_str(if is_letter { try one(mut vm, b, when, class, language) } else { "{rune(b)}" })
+    }
+    return out
+}
+
+fn one(vm: mut Vm, letter: u8, when: When, class: i32, language: String) -> String ! Thrown {
+    let words = words_in(language)
+    return match letter {
+        b'H' => try padded(mut vm, when, HOUR_OF_DAY, 2),
+        b'k' => try padded(mut vm, when, HOUR_OF_DAY, 1),
+        b'I' => try padded(mut vm, when, CLOCK_HOUR_OF_AMPM, 2),
+        b'l' => try padded(mut vm, when, CLOCK_HOUR_OF_AMPM, 1),
+        b'M' => try padded(mut vm, when, MINUTE_OF_HOUR, 2),
+        b'S' => try padded(mut vm, when, SECOND_OF_MINUTE, 2),
+        b'L' => try padded(mut vm, when, MILLI_OF_SECOND, 3),
+        b'N' => try padded(mut vm, when, NANO_OF_SECOND, 9),
+        b'p' => (if (try value(mut vm, when, AMPM_OF_DAY)) == 0 { words.am } else { words.pm }).to_lower_root(),
+        b'z' => {
+            let ahead = try value(mut vm, when, OFFSET_SECONDS)
+            let minutes = ahead.abs() / 60
+            "{if ahead < 0 { "-" } else { "+" }}{minutes / 60 * 100 + minutes % 60:04}"
+        },
+        b'Z' => try zone_text(mut vm, when, class),
+        b's' => try padded(mut vm, when, INSTANT_SECONDS, 1),
+        b'Q' => match when {
+            Old(_, millis, _) => "{millis}",
+            New(_) => "{(try value(mut vm, when, INSTANT_SECONDS)) * 1000 + try value(mut vm, when, MILLI_OF_SECOND)}",
+        },
+        b'B' | b'b' | b'h' => words.month(i32.wrap(try value(mut vm, when, MONTH_OF_YEAR)) - 1, if letter == b'B' { Width.Whole } else { Width.Short }, false),
+        b'A' | b'a' => words.day(i32.wrap(try value(mut vm, when, DAY_OF_WEEK_FIELD)) - 1, if letter == b'A' { Width.Whole } else { Width.Short }),
+        b'C' => "{(try value(mut vm, when, YEAR_OF_ERA)) / 100:02}",
+        b'y' => "{(try value(mut vm, when, YEAR_OF_ERA)) % 100:02}",
+        b'Y' => try padded(mut vm, when, YEAR_OF_ERA, 4),
+        b'j' => try padded(mut vm, when, DAY_OF_YEAR, 3),
+        b'm' => try padded(mut vm, when, MONTH_OF_YEAR, 2),
+        b'd' => try padded(mut vm, when, DAY_OF_MONTH, 2),
+        b'e' => try padded(mut vm, when, DAY_OF_MONTH, 1),
+        b'R' => try several(mut vm, "H:M", when, class, language),
+        b'T' => try several(mut vm, "H:M:S", when, class, language),
+        b'r' => "{try several(mut vm, "I:M:S ", when, class, language)}{(try one(mut vm, b'p', when, class, language)).to_upper_root()}",
+        b'D' => try several(mut vm, "m/d/y", when, class, language),
+        b'F' => try several(mut vm, "Y-m-d", when, class, language),
+        _ => try several(mut vm, "a b d T Z Y", when, class, language),
+    }
+}
+
+fn zone_text(vm: mut Vm, when: When, class: i32) -> String ! Thrown {
+    match when {
+        Old(_, millis, zone) => return try zone_shown(vm, zone, millis, false),
+        New(p) => {
+            if p.zone == NULL {
+                fail wrong_type(mut vm, b'Z', class)
+            }
+            if vm.is_a(p.zone, ZONE_OFFSET) or not p.has_moment() {
+                return try zone_id(vm, p.zone)
+            }
+            let millis = p.moment() * 1000
+            let zone = try time_zone_of(mut vm, p.zone)
+            return try zone_shown(vm, zone, millis, false)
+        },
+    }
+}

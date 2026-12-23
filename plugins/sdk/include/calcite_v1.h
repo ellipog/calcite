@@ -539,6 +539,7 @@ extern "C" {
 #define CALCITE_V1_EVENT_COMMANDS_SENT 103u
 #define CALCITE_V1_EVENT_CLIENT_OPTIONS 104u
 #define CALCITE_V1_EVENT_BUCKET_USE 105u
+#define CALCITE_V1_EVENT_PLAYER_HIT_BLOCK 106u
 #define CALCITE_V1_EVENT_MENU_DRAG 120u
 #define CALCITE_V1_EVENT_CREATIVE_SLOT 121u
 #define CALCITE_V1_EVENT_INVENTORY_CLOSE 122u
@@ -1635,14 +1636,20 @@ typedef struct CalciteHostV1 {
     int32_t (*recipe_book_read)(void* host, uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
     int32_t (*recipe_book_change)(void* host, uint64_t ctx, uint64_t player, const uint8_t* recipes_ptr, size_t recipes_len, uint32_t learn, int32_t* out);
     int32_t (*menu_set_offers)(void* host, uint64_t ctx, uint64_t player, const uint8_t* offers_ptr, size_t offers_len, uint32_t show);
-    void* reserved_349[31];
+    void* reserved_349[1];
+    int32_t (*entity_body)(void* host, uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*entity_attribute)(void* host, uint64_t ctx, uint64_t entity, const uint8_t* attribute_ptr, size_t attribute_len, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*world_entities)(void* host, uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*entity_act)(void* host, uint64_t ctx, uint64_t entity, const uint8_t* act_ptr, size_t act_len, const uint8_t* with_ptr, size_t with_len, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*world_act)(void* host, uint64_t ctx, uint64_t world, const uint8_t* act_ptr, size_t act_len, const uint8_t* with_ptr, size_t with_len, uint8_t* out_ptr, size_t out_cap);
+    void* reserved_355[25];
     int32_t (*block_table)(void* host, uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
     int32_t (*block_facts)(void* host, uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
     int32_t (*block_look)(void* host, uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t state, uint8_t* out_ptr, size_t out_cap);
     int32_t (*block_act)(void* host, uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, const uint8_t* act_ptr, size_t act_len);
     int32_t (*block_drops)(void* host, uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t state, const uint8_t* how_ptr, size_t how_len, uint8_t* out_ptr, size_t out_cap);
     int32_t (*world_look)(void* host, uint64_t ctx, uint64_t world, const uint8_t* part_ptr, size_t part_len, uint8_t* out_ptr, size_t out_cap);
-    int32_t (*world_act)(void* host, uint64_t ctx, uint64_t world, const uint8_t* act_ptr, size_t act_len);
+    int32_t (*world_change)(void* host, uint64_t ctx, uint64_t world, const uint8_t* act_ptr, size_t act_len);
     int32_t (*feature_look)(void* host, uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, const uint8_t* feature_ptr, size_t feature_len, uint8_t* out_ptr, size_t out_cap);
     int32_t (*chunk_look)(void* host, uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z, uint8_t* out_ptr, size_t out_cap);
 } CalciteHostV1;
@@ -3226,6 +3233,36 @@ CALCITE_V1_IMPORT("recipe_book_change") int32_t calcite_v1_recipe_book_change(ui
  * for any other. (ID 348)
  */
 CALCITE_V1_IMPORT("menu_set_offers") int32_t calcite_v1_menu_set_offers(uint64_t ctx, uint64_t player, const uint8_t* offers_ptr, size_t offers_len, uint32_t show);
+/* What an entity is right now that its saved data doesn't say, a player too, as an NBT compound:
+ * `number`, the ID its packets have; `box`, its bounding box as six doubles; `eyes`, how high its
+ * eyes are; `pose`; `vehicle` and `passengers`, by UUID; `flags`, a list of what's so of `water`,
+ * `lava`, `rain`, `snow`, `bubbles`, `gliding`, `swimming`, `sneaking`, `sprinting`, `glowing`,
+ * `invisible`, `climbing` and `blocking`; `ticks`, how long it has lived; and, where it has them,
+ * `target`, `killer`, `hand` and `using` for the item it's using, `ready`, how far its next hit is
+ * loaded, and `last_damage`. (ID 350)
+ */
+CALCITE_V1_IMPORT("entity_body") int32_t calcite_v1_entity_body(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+/* One of an entity's attributes, a player's too, as an NBT compound: `base`, `value`, with every
+ * modifier, and `modifiers`, each with its `id`, `amount` and `operation`. Returns `not_found` for
+ * one the entity doesn't have. (ID 351)
+ */
+CALCITE_V1_IMPORT("entity_attribute") int32_t calcite_v1_entity_attribute(uint64_t ctx, uint64_t entity, const uint8_t* attribute_ptr, size_t attribute_len, uint8_t* out_ptr, size_t out_cap);
+/* Snapshots of every entity loaded in a world: players in join order, then the others in entity ID
+ * order. (ID 352)
+ */
+CALCITE_V1_IMPORT("world_entities") int32_t calcite_v1_world_entities(uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
+/* Does something to an entity, a player too, at once, so the next call reads what came of it. What
+ * the call staged for entities before it is done first. It stays done if the call then fails, and
+ * sets off no plugin's events: the caller knows what it did. In an event's handler the server is
+ * in the middle of a step, so there it's done as the step ends, and the answer is `{later: 1b}`.
+ * An act whose name starts with `get_` only looks, so it answers there too. The acts are listed in
+ * the entities guide. (ID 353)
+ */
+CALCITE_V1_IMPORT("entity_act") int32_t calcite_v1_entity_act(uint64_t ctx, uint64_t entity, const uint8_t* act_ptr, size_t act_len, const uint8_t* with_ptr, size_t with_len, uint8_t* out_ptr, size_t out_cap);
+/* Does something in a world at once, as `entity_act` does to an entity: `explode`, and `get_ray`,
+ * which only looks. The entities guide lists what each needs. (ID 354)
+ */
+CALCITE_V1_IMPORT("world_act") int32_t calcite_v1_world_act(uint64_t ctx, uint64_t world, const uint8_t* act_ptr, size_t act_len, const uint8_t* with_ptr, size_t with_len, uint8_t* out_ptr, size_t out_cap);
 /* Every block with its states and their properties, to read once: with it a plugin can work with
  * state numbers itself. A state's number is its block's first one plus, for each property, its
  * value's place times the number of states the properties after it make. (ID 380)
@@ -3267,7 +3304,7 @@ CALCITE_V1_IMPORT("world_look") int32_t calcite_v1_world_look(uint64_t ctx, uint
  * has it at once. Returns `not_found` for a game rule there isn't, `unsupported` for a clock or
  * weather the world hasn't, and `bad_argument` for anything else that can't be. (ID 386)
  */
-CALCITE_V1_IMPORT("world_act") int32_t calcite_v1_world_act(uint64_t ctx, uint64_t world, const uint8_t* act_ptr, size_t act_len);
+CALCITE_V1_IMPORT("world_change") int32_t calcite_v1_world_change(uint64_t ctx, uint64_t world, const uint8_t* act_ptr, size_t act_len);
 /* What a feature, as a tree, would set at a place, without setting it. It comes out another way
  * each time. Chunks around it that aren't loaded count as air. Returns what `block_get` does where
  * it can't read the block, `not_found` for a feature there isn't, and `budget_exceeded` for one

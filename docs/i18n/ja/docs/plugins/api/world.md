@@ -702,7 +702,7 @@ int32_t calcite_v1_world_look(uint64_t ctx, uint64_t world, const uint8_t* part_
 
 結果: `bytes`. その部分の NBT compound。
 
-## world_act
+## world_change
 
 呼び出しが成功したあと、ティックバリアでロード済みワールドの何かを変更します。`world_look` にはすぐに反映されます。存在しないゲームルールには `not_found`、ワールドにない時計や天候には `unsupported`、そのほかできないことには `bad_argument` を返します。
 
@@ -711,7 +711,7 @@ int32_t calcite_v1_world_look(uint64_t ctx, uint64_t world, const uint8_t* part_
 | 386 | 1.21 | server | `world_write` | `core` | プロトコルバージョンに非依存 |
 
 ```c
-int32_t calcite_v1_world_act(uint64_t ctx, uint64_t world, const uint8_t* act_ptr, size_t act_len);
+int32_t calcite_v1_world_change(uint64_t ctx, uint64_t world, const uint8_t* act_ptr, size_t act_len);
 ```
 
 | 引数 | 型 | 説明 |

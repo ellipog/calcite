@@ -1,12 +1,13 @@
 module jrt.host
 
-import calcite.{AbiError, AsyncOp, BlockPos, CAP_DATA_FOLDER, Connection, Entity, EntitySnapshot, ExperienceStatus, LOG_LEVEL_ERROR, LOG_LEVEL_INFO, LOG_LEVEL_WARN, Location, PERMISSION_DEFAULT_EVERYONE, PERMISSION_DEFAULT_NOBODY, PERMISSION_DEFAULT_NOT_OP, PERMISSION_DEFAULT_OP_LEVEL_1, Player, REGISTRY_BIOME, RegistryEntry, STATUS_NOT_FOUND, STATUS_DENIED, STATUS_STALE_HANDLE, STATUS_UNSUPPORTED, STATUS_WRONG_SCOPE, ServerCtx, VIRTUAL_KIND_BOSS_BAR, VIRTUAL_KIND_SCOREBOARD, VIRTUAL_KIND_TAB_LIST, Vec3, World, Abilities as ServerAbilities, Uuid as ServerUuid}
+import calcite.{AbiError, AsyncOp, BlockPos, CAP_DATA_FOLDER, Connection, Entity, EntitySnapshot, ExperienceStatus, LOG_LEVEL_ERROR, LOG_LEVEL_INFO, LOG_LEVEL_WARN, Location, PERMISSION_DEFAULT_EVERYONE, PERMISSION_DEFAULT_NOBODY, PERMISSION_DEFAULT_NOT_OP, PERMISSION_DEFAULT_OP_LEVEL_1, Player, REGISTRY_BIOME, RegistryEntry, SOCKET_KIND_TCP, STATUS_NOT_FOUND, STATUS_DENIED, STATUS_STALE_HANDLE, STATUS_UNSUPPORTED, STATUS_WRONG_SCOPE, ServerCtx, VIRTUAL_KIND_BOSS_BAR, VIRTUAL_KIND_SCOREBOARD, VIRTUAL_KIND_TAB_LIST, Vec3, World, Abilities as ServerAbilities, Uuid as ServerUuid}
 import calcite.abi
 import calcite.kit.{IoResult, Request, arg_spec, command_spec, from_bytes, to_bytes}
 import jrt.access_lists.{OPERATORS, changed, whose}
 import jrt.bag_host.{BagHost}
 import jrt.block_host.{BlockHost}
-import jrt.outside.{Abilities, Border, CommandSpec, EntityInfo, Experience, FileError, FileInfo, Granted, Look, Place, TitleTimes, Uuid, WorldInfo}
+import jrt.outside.{Abilities, Border, CommandSpec, EntityInfo, Experience, FileError, FileInfo, Granted, Look, Place, SocketNews, TitleTimes, Uuid, WorldInfo}
+import jrt.bodies.{Waiting}
 import jrt.waits.{HttpAnswer, HttpAsk, HttpFailure, HttpHeader, HttpResult}
 import jrt.wire.{component_bytes}
 import std.nbt.{Tag}
@@ -20,6 +21,8 @@ import std.nbt.{Tag}
 
 /// What the answer to a request comes back to.
 pub const HTTP_CALLBACK: u32 = 1
+/// What comes of a TCP connection.
+pub const SOCKET_CALLBACK: u32 = 2
 
 /// The file bStats reads its settings from, in a folder every plugin with bStats shares. The plugin
 /// can't reach that folder, and this answers in its place: bStats is off. Its report describes the
@@ -61,7 +64,7 @@ pub struct Host {
     root: String = "/server"
     /// The server's time zone, by its name in the tz database. The plugin interface has no call for it yet.
     zone: String = "UTC"
-    token: u64 = 0
+    pub token: u64 = 0
     /// Whether the plugin is loading, when the server takes commands and permissions but has no
     /// worlds or players to ask about.
     loading: bool = false
@@ -96,10 +99,14 @@ pub struct Host {
     /// What came of each request, by its number. One that never started has a number below zero.
     answers: Map<i64, HttpResult> = Map()
     never_started: i64 = 0
+    /// What has come of each connection since the plugin last asked.
+    sockets: Map<i64, List<SocketNews>> = Map()
     /// How long each player's titles last, once the plugin has said.
     titles: Map<(i64, i64), TitleTimes> = Map()
     /// What the server has refused, so it's only said once.
     refused: Set<String> = Set()
+    /// What the plugin has changed of entities in the event that's going on (CAL-2835).
+    pub waiting: Waiting = Waiting()
 }
 
 impl Host {
@@ -119,6 +126,7 @@ impl Host {
         self.answers_console = false
         self.leaving = none
         self.placing = none
+        self.waiting = Waiting()
         if let ok(now) = self.ctx().server_now_millis() {
             self.clock = now
         }
@@ -180,6 +188,24 @@ impl Host {
             err(e) => HttpResult.Failed(HttpFailure.Failed(String(e.name()))),
         }
         self.answers.insert(i64.wrap(op), result)
+    }
+
+    /// Takes what came of a connection.
+    pub fn take_news(mut self, op: u64) {
+        let number = i64.wrap(op)
+        if not self.sockets.contains(number) {
+            return
+        }
+        let news = match self.ctx().async_result(AsyncOp { raw: op }) {
+            ok(bytes) => match IoResult.read(bytes) {
+                ok(r) => if not r.ok { SocketNews.Ended(r.error) } else if r.data.is_empty() { SocketNews.Opened } else { SocketNews.Came(r.data) },
+                err(why) => SocketNews.Ended(why),
+            },
+            err(e) => SocketNews.Ended(String(e.name())),
+        }
+        if let all = mut self.sockets.find(number) {
+            all.push(news)
+        }
     }
 
     pub fn world_of(self, raw: u64) -> String? {
@@ -371,14 +397,26 @@ impl Host {
         return some(Uuid { most: i64.wrap(s.uuid_most), least: i64.wrap(s.uuid_least) })
     }
 
-    // The token's calls, whichever scope it has: the server checks that itself.
-    fn ctx(self) -> ServerCtx {
+    /// The token's calls, whichever scope it has: the server checks that itself.
+    pub fn ctx(self) -> ServerCtx {
         return ServerCtx { token: self.token }
     }
 
-    // Notes that something outside changed, and says so once if the server refused it. What's about
-    // a player or an entity that's gone does nothing on Paper either, without a word.
-    fn did(mut self, what: String, status: i32) -> bool {
+    /// Has the server do what this call asked of entities so far, so what's read next has it. In an
+    /// event's handler it can't yet.
+    pub fn settle(mut self) {
+        if self.worlds.is_empty() {
+            return
+        }
+        self.waiting.is_later = match self.ctx().world_act(World { raw: self.worlds[0].0 }, "settle", to_bytes(Tag.Compound(LinkedMap()))) {
+            ok(said) => not said.is_empty(),
+            err(_) => true,
+        }
+    }
+
+    /// Notes that something outside changed, and says so once if the server refused it. What's about
+    /// a player or an entity that's gone does nothing on Paper either, without a word.
+    pub fn did(mut self, what: String, status: i32) -> bool {
         if status >= 0 {
             self.made += 1
             return true
@@ -396,13 +434,13 @@ impl Host {
         return if let ok(p) = self.ctx().player_by_uuid(theirs(who)) { some(p) } else { none }
     }
 
-    // A player who's online now, or is just leaving.
-    fn here(self, who: Uuid) -> Player? {
+    /// A player who's online now, or is just leaving.
+    pub fn here(self, who: Uuid) -> Player? {
         let p = self.player(who) else return none
         return if self.leaving == some(who) or abi.player_online(self.token, p.raw) == 1 { some(p) } else { none }
     }
 
-    fn world(self, id: String) -> World? {
+    pub fn world(self, id: String) -> World? {
         let at = self.worlds.position(|w| w.1.id == id) else return none
         return some(World { raw: self.worlds[at].0 })
     }
@@ -590,6 +628,42 @@ impl Host {
         return self.answers.remove(id) ?? HttpResult.Waiting
     }
 
+    pub fn socket_open(mut self, address: String) -> i64 {
+        match self.ctx().async_socket(SOCKET_KIND_TCP, address, SOCKET_CALLBACK) {
+            ok(op) => {
+                self.sockets.insert(i64.wrap(op.raw), [])
+                return i64.wrap(op.raw)
+            },
+            err(e) => {
+                self.never_started -= 1
+                self.sockets.insert(self.never_started, [SocketNews.Ended("the server refused the connection: {e.name()}")])
+                return self.never_started
+            },
+        }
+    }
+
+    pub fn socket_news(mut self, number: i64) -> List<SocketNews> {
+        let news = mut self.sockets.find(number) else return []
+        let all = news.copy()
+        news.clear()
+        return all
+    }
+
+    pub fn socket_send(self, number: i64, bytes: List<u8>) -> bool {
+        if number < 0 {
+            return false
+        }
+        return if let ok = self.ctx().async_send(AsyncOp { raw: u64.wrap(number) }, bytes) { true } else { false }
+    }
+
+    pub fn socket_close(mut self, number: i64) {
+        _ = self.sockets.remove(number)
+        if number > 0 {
+            // The server has closed one that's over already.
+            if let err(_) = self.ctx().async_cancel(AsyncOp { raw: u64.wrap(number) }) {}
+        }
+    }
+
     // The server.
 
     pub fn game_version(self) -> String {
@@ -671,7 +745,9 @@ impl Host {
         }
         let ok(e) = self.ctx().entity_by_uuid(theirs(who)) else return false
         let code = abi.entity_teleport(self.token, e.raw, at.encode())
-        return self.did("a teleport", code)
+        let is_done = self.did("a teleport", code)
+        self.settle()
+        return is_done
     }
 
     pub fn game_mode(self, who: Uuid) -> i32 {
@@ -875,17 +951,31 @@ impl Host {
         return self.described(e, s, none)
     }
 
+    // The health an entity will have once the call's over, if the plugin changed it.
+    fn health_of(self, s: EntitySnapshot) -> f32 {
+        let who = Uuid { most: i64.wrap(s.uuid_most), least: i64.wrap(s.uuid_least) }
+        let waits = self.waiting.saved.find(who.text()) else return s.health
+        return if let h = (waits.get("Health") ?? Tag.End).as_float() { f32.nearest(h) } else { s.health }
+    }
+
+    /// What a snapshot says of an entity of the type `kind` in `world`.
+    pub fn info_of(self, s: EntitySnapshot, kind: String, world: String) -> EntityInfo {
+        let place = Place { world: world.copy(), x: s.x, y: s.y, z: s.z, yaw: s.yaw, pitch: s.pitch }
+        // A player's own number isn't in their handle.
+        let number = if kind == "minecraft:player" { 0 } else { i32.wrap(i64.wrap(s.entity & 0xFFFFFFFF)) }
+        return EntityInfo { kind: kind.copy(), number: number, place: place, velocity: (s.vx, s.vy, s.vz), living: s.flags & 64 != 0, health: self.health_of(s), on_ground: s.flags & 1 != 0, sneaking: s.flags & 2 != 0, sprinting: s.flags & 4 != 0 }
+    }
+
     fn described(self, e: Entity, s: EntitySnapshot, seen: Place?) -> EntityInfo? {
         let ok(kind) = self.ctx().id_name(RegistryEntry { raw: s.kind }) else return none
-        var place = Place { world: "", x: s.x, y: s.y, z: s.z, yaw: s.yaw, pitch: s.pitch }
         if let p = seen {
-            place = p.copy()
-        } else {
-            let ok(w) = self.ctx().entity_world(e) else return none
-            let world = self.world_of(w.raw) else return none
-            place.world = world
+            var info = self.info_of(s, kind, p.world)
+            info.place = p.copy()
+            return some(info)
         }
-        return some(EntityInfo { kind: kind, place: place, velocity: (s.vx, s.vy, s.vz), living: s.flags & 64 != 0, health: s.health, on_ground: s.flags & 1 != 0, sneaking: s.flags & 2 != 0, sprinting: s.flags & 4 != 0 })
+        let ok(w) = self.ctx().entity_world(e) else return none
+        let world = self.world_of(w.raw) else return none
+        return some(self.info_of(s, kind, world))
     }
 
     // Worlds.
@@ -1050,11 +1140,11 @@ impl Host {
         return self.blocks.part_says(w, part, field)
     }
 
-    /// Changes something about a world, as `world_act` takes it. False where the world can't have it.
+    /// Changes something about a world, as `world_change` takes it. False where the world can't have it.
     pub fn change_world(mut self, id: String, act: Tag) -> bool {
         let w = self.world(id) else return false
         self.blocks.forget_parts()
-        let code = abi.world_act(self.token, w.raw, to_bytes(act))
+        let code = abi.world_change(self.token, w.raw, to_bytes(act))
         return if code == STATUS_NOT_FOUND or code == STATUS_UNSUPPORTED { false } else { self.did("a change to a world", code) }
     }
 
@@ -1213,7 +1303,7 @@ impl Host {
     }
 }
 
-fn ours(id: ServerUuid) -> Uuid {
+pub fn ours(id: ServerUuid) -> Uuid {
     return Uuid { most: i64.wrap(id.most), least: i64.wrap(id.least) }
 }
 
@@ -1228,7 +1318,7 @@ fn uuid_in(text: String) -> Uuid? {
     return some(Uuid { most: i64.wrap(most), least: i64.wrap(least) })
 }
 
-fn theirs(id: Uuid) -> ServerUuid {
+pub fn theirs(id: Uuid) -> ServerUuid {
     return ServerUuid { most: u64.wrap(id.most), least: u64.wrap(id.least) }
 }
 

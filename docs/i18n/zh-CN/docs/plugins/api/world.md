@@ -702,7 +702,7 @@ int32_t calcite_v1_world_look(uint64_t ctx, uint64_t world, const uint8_t* part_
 
 结果： `bytes`. 该部分，为一个 NBT compound。
 
-## world_act
+## world_change
 
 在调用成功后的刻屏障更改已加载世界的某个方面。`world_look` 会立即反映。对不存在的游戏规则返回 `not_found`，对该世界没有的时钟或天气返回 `unsupported`，对其他无法做到的内容返回 `bad_argument`。
 
@@ -711,7 +711,7 @@ int32_t calcite_v1_world_look(uint64_t ctx, uint64_t world, const uint8_t* part_
 | 386 | 1.21 | server | `world_write` | `core` | 不绑定协议版本 |
 
 ```c
-int32_t calcite_v1_world_act(uint64_t ctx, uint64_t world, const uint8_t* act_ptr, size_t act_len);
+int32_t calcite_v1_world_change(uint64_t ctx, uint64_t world, const uint8_t* act_ptr, size_t act_len);
 ```
 
 | 参数 | 类型 | 说明 |

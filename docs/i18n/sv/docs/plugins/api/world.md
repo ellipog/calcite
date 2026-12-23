@@ -702,7 +702,7 @@ int32_t calcite_v1_world_look(uint64_t ctx, uint64_t world, const uint8_t* part_
 
 Resultat: `bytes`. Delen som en NBT-compound.
 
-## world_act
+## world_change
 
 Ändrar något hos en inläst värld vid tickbarriären efter ett lyckat anrop. `world_look` visar det direkt. Returnerar `not_found` för en spelregel som inte finns, `unsupported` för en klocka eller ett väder som världen inte har, och `bad_argument` för allt annat som inte går.
 
@@ -711,7 +711,7 @@ Resultat: `bytes`. Delen som en NBT-compound.
 | 386 | 1.21 | server | `world_write` | `core` | versionstålig |
 
 ```c
-int32_t calcite_v1_world_act(uint64_t ctx, uint64_t world, const uint8_t* act_ptr, size_t act_len);
+int32_t calcite_v1_world_change(uint64_t ctx, uint64_t world, const uint8_t* act_ptr, size_t act_len);
 ```
 
 | Parameter | Typ | Beskrivning |
