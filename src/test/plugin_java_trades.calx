@@ -5,7 +5,8 @@ module test.plugin_java_trades
 
 import protocol.play.{ServerboundRenameItem, ServerboundSelectTrade}
 import protocol.state.{State}
-import std.fs.{make_dir_all, remove_dir_all, temp_dir, write}
+import std.env.{variable}
+import std.fs.{make_dir_all, temp_dir, write}
 import std.path.{join}
 import std.time.{Instant}
 import test.support.hostile.{answer_fast, packet}
@@ -13,6 +14,7 @@ import test.support.java_class.{jar_of}
 import test.support.java_menus.{Hands, PICKUP, heard}
 import test.support.java_server.{Server, convert}
 import test.support.plugin_compiler.{has_wasm_ld, test_calx}
+import test.support.plugin_fixture.{run_child}
 
 const PLUGIN: str = #"
 file plugin.yml
@@ -190,7 +192,17 @@ end
 endclass
 "#
 
+// Where the child that runs the server finds what was converted.
+const DIR: str = "CALCITE_JAVA_TRADES_DIR"
+
+// How many ticks a busy machine takes to make a plugin's new version ready.
+const SLOW: i32 = 8000
+
 pub fn main() {
+    if let dir = variable(DIR) {
+        trades(dir)
+        return
+    }
     let calx = test_calx() ?? String()
     if calx.is_empty() or not has_wasm_ld() {
         println("ok")
@@ -203,8 +215,14 @@ pub fn main() {
     write(jar, jar_of(PLUGIN))!
     let said = convert(calx, [jar], join(plugins, "trades.calcite"))
     assert(not said.contains("aren't there") and not said.contains("never tells it"), said)
+    // The lock on a reload's copies stays with the process that took it, and Windows removes no file
+    // that's open.
+    run_child("plugin_java_trades", DIR, dir)
+    println("ok")
+}
 
-    var s = Server.start(dir.copy())
+fn trades(dir: String) {
+    var s = Server.start(dir)
     let ann = s.join("Ann")
     var a = Hands { at: ann }
     _ = answer_fast(mut s.rig, "give Ann emerald 6")
@@ -247,9 +265,18 @@ pub fn main() {
     let rock = answer_fast(mut s.rig, "clear Ann stone[custom_name=Rock] 0")
     assert(rock.contains("Found 1 matching"), "the named stone: {rock}")
 
-    // The shop closes as the plugin is reloaded, and opens again from the new one.
+    // The shop is still open once a busy machine would have the plugin's new version ready, and
+    // nothing came that could kill her: the menu of a player who dies closes and their client isn't
+    // told, as in vanilla.
     a.run(mut s, "shop")
     assert(a.window != 0, "the shop is open")
+    for _ in 0..SLOW { s.rig.tick_step() }
+    let others = answer_fast(mut s.rig, "execute if entity @e[type=!player]")
+    assert(others.contains("Test failed"), "who came as she waited: {others}, and the server has {s.rig.server.menu_for_test("Ann")}")
+    a.run(mut s, "sold")
+    heard(mut s, "trades", ["= sold 1 0 trading true cursor AIR"], "still at the shop")
+
+    // It closes as the plugin is reloaded, and opens again from the new one.
     let reply = answer_fast(mut s.rig, "plugin reload trades")
     assert(reply.contains("ready to reload"), "reloading: {reply}")
     let start = unsafe { Instant.now() }
@@ -261,13 +288,11 @@ pub fn main() {
     var ticks = 0
     while a.window != 0 {
         s.listen()
-        assert(unsafe { Instant.now() }.secs_since(start) < 60.0, "it's still open {ticks} ticks after the reload: {s.log}, {s.faults}")
+        assert(ticks < 20, "it's still open {ticks} ticks after the reload, and the server has {s.rig.server.menu_for_test("Ann")}: {s.log}, {s.faults}")
         s.rig.tick()
-        s.rig.wait_step()
         a.look(mut s)
         ticks += 1
     }
-    assert(ticks <= 20, "it closed {ticks} ticks after the reload")
     s.listen()
     s.log.clear()
     a.run(mut s, "sold")
@@ -277,6 +302,4 @@ pub fn main() {
 
     s.stop()
     assert(s.faults.is_empty(), "faults: {s.faults}")
-    remove_dir_all(dir)!
-    println("ok")
 }
