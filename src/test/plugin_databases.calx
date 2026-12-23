@@ -17,7 +17,7 @@ import plugin.wasm_sidecar.{locate, pin_for, this_target}
 import server.link.{PlayerFileTape}
 import std.bytes.{i32_le, put_u32_le, u32_le}
 import std.env.{os, variable}
-import std.fs.{copy_dir_all, exists, make_dir_all, make_link, read, read_text, remove_dir_all, temp_dir, write, write_text}
+import std.fs.{copy_dir_all, exists, list, make_dir_all, make_link, read, read_text, remove_dir_all, temp_dir, write, write_text}
 import std.path.{join}
 import std.process.{Command, current_exe, which}
 import std.thread.{sleep}
@@ -210,6 +210,35 @@ fn versions(dir: String) {
     let old = opened(mut f, "homes.db")
     runs(mut f, old, "create table t (v); insert into t values (1)")
 
+    // Windows moves, replaces and removes no file that's open. A version that needs that of a database
+    // the running one has open hears why, before anything's changed.
+    f.locks_open = true
+    let before = names_in(home)
+    for ask in [Ask.Rename("homes.db", "homes.db.bak"), Ask.Remove("homes.db"), Ask.Write("homes.db", "not one".to_bytes()), Ask.Rename("data.db", "homes.db")] {
+        f.hold()
+        f.replace_databases("homes")
+        check(f.run("homes", Ask.Write("data.db", "x".to_bytes())).status == STATUS_OK, "a file of its own")
+        let got = f.run("homes", ask)
+        check(got.status >= 0, "{ask}: {got.why}")
+        refused(mut f, SqlAsk.Open("homes.db", 0), STATUS_IO_ERROR, "homes.db: the version that's running has it open")
+        check(names_in(home) == before, "something was changed after {ask}")
+        f.forget()
+        f.end_replacing("homes", false)
+        check(number(mut f, old, "select v from t") == 1, "the version that's running, after {ask}")
+    }
+    // It can still open the file as it is, and what it moves once it has taken over is free by then.
+    f.hold()
+    f.replace_databases("homes")
+    check(number_in(mut f, "homes.db", "select v from t") == 1, "the database the running version has open")
+    f.forget()
+    f.end_replacing("homes", false)
+    f.locks_open = false
+    if os() == "windows" {
+        moved_later(mut f, home)
+        println("ok versions")
+        return
+    }
+
     // What a driver does to a file before it opens it, and what a plugin does to an old one, are on
     // the disk by the time SQLite looks, though nothing else is.
     f.hold()
@@ -245,10 +274,32 @@ fn versions(dir: String) {
     let mine = opened(mut f, "homes.db")
     runs(mut f, mine, "insert into t values (4)")
     _ = f.run("homes", Ask.Write("notes", "y".to_bytes()))
-    check(f.release().is_empty(), "what was held")
     f.end_replacing("homes", true)
+    check(f.release().is_empty(), "what was held")
     check(number(mut f, mine, "select sum(v) from t") == 7 and read_text(join(home, "notes"))! == some(String("y")), "the version that took over")
+    _ = asks(mut f, SqlAsk.Close(mine))
+    moved_later(mut f, home)
     println("ok versions")
+}
+
+// A version that moves the old one's database and opens none there: it's done once it has taken over,
+// when the old one's is closed.
+fn moved_later(f: mut DataFolders, home: String) {
+    let old = opened(mut f, "homes.db")
+    let sum = number(mut f, old, "select sum(v) from t")
+    f.hold()
+    f.replace_databases("homes")
+    check(f.run("homes", Ask.Rename("homes.db", "homes.db.old")).status == STATUS_OK, "a move")
+    f.end_replacing("homes", true)
+    let problems = f.release()
+    check(problems.is_empty(), "the move once it took over: {problems.map(|p| p.1.copy()).join("; ")}")
+    check(not exists(join(home, "homes.db")) and number_in(mut f, "homes.db.old", "select sum(v) from t") == sum, "the database where it was moved to")
+}
+
+fn names_in(folder: String) -> List<String> {
+    var out = list(folder)!
+    out.sort()
+    return out
 }
 
 // --- recording --------------------------------------------------------------------------------------

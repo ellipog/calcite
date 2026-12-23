@@ -680,12 +680,34 @@ impl View {
         for end in BESIDE {
             if let Look.Folder(_) = try self.on_disk("{path}{end}") { fail broken("{path}{end}", String("is a directory")) }
         }
-        // SQLite refuses a link anywhere on the way, and the way to `plugins/` may well have one.
+        return try self.for_sqlite(path)
+    }
+
+    // The path SQLite gets for `path`: it refuses a link anywhere on the way, and the way to `plugins/`
+    // may well have one.
+    fn for_sqlite(self, path: String) -> String ! Failure {
         let parent = parent_of(path)
         return match real_path(self.at(parent)) {
             ok(real) => join(real, if parent.is_empty() { path.copy() } else { path[parent.len() + 1..].copy() }),
             err(e) => fail failed(parent, e),
         }
+    }
+
+    // The files `database` changes on the disk before SQLite opens the one at `path`: those held of it,
+    // and where what was there has been moved to.
+    fn put_first(self, path: String) -> List<String> {
+        var out = List<String>()
+        let held = self.held else return out
+        var next = [path.copy()].to_list()
+        for end in BESIDE { next.push("{path}{end}") }
+        while let at = next.pop() {
+            if out.contains(at) or not held.changes.contains(at) { continue }
+            for (to, from) in held.moved {
+                if from == at { next.push(to.copy()) }
+            }
+            out.push(at)
+        }
+        return out
     }
 
     // Does to the disk what's held for `path` and for the folders it's in, which stays done if the
@@ -985,6 +1007,8 @@ pub struct DataFolders {
     // The databases each plugin has open, and those of versions that are being replaced.
     databases: Map<String, Engine> = Map<String, Engine>()
     replaced: Map<String, Engine> = Map<String, Engine>()
+    /// Whether the system moves, replaces and removes no file that SQLite has open, as Windows doesn't.
+    pub locks_open: bool = false
     /// What the calls came to: kept in a recording, and taken from in a replay.
     pub tape: PlayerFileTape = PlayerFileTape {}
     /// Tests only: how long the disk takes over each call, in nanoseconds.
@@ -995,7 +1019,7 @@ pub struct DataFolders {
 
 impl DataFolders {
     pub fn new(plugins: String, replays: bool) -> DataFolders {
-        return DataFolders { plugins: plugins.copy(), replays: replays }
+        return DataFolders { plugins: plugins.copy(), replays: replays, locks_open: os() == "windows" }
     }
 
     /// Gives plugin `id` the folders `names`, which `manifest.data_folder_problem` found nothing
@@ -1144,7 +1168,11 @@ impl DataFolders {
     }
 
     fn sql(mut self, plugin: String, view: mut View, ask: SqlAsk, deadline: u64, holds_ns: u64?) -> Answer ! Failure {
-        let file = if let path = ask.path() { some(try view.database(path)) } else { none }
+        var file: String? = none
+        if let path = ask.path() {
+            if let used = self.kept_open(plugin, view, path) { fail broken(used, String("the version that's running has it open")) }
+            file = some(try view.database(path))
+        }
         if not self.databases.contains(plugin) { self.databases.insert(plugin.copy(), Engine {}) }
         let engine = mut self.databases.find(plugin) else return Answer { status: STATUS_BAD_HANDLE }
         return match engine.answer(ask, file, os() != "windows", deadline, holds_ns) {
@@ -1155,6 +1183,26 @@ impl DataFolders {
             err(Trouble.TooMany(why)) => fail Failure { status: STATUS_BUDGET_EXCEEDED, path: String(), why: why.copy() },
             err(Trouble.Malformed) => fail Failure { status: STATUS_BAD_ARGUMENT, path: String(), why: String("the values of a statement don't read") },
         }
+    }
+
+    // The file that has to change before SQLite opens the one at `path`, and can't as the version that's
+    // being replaced has it open. Nothing's changed yet, so that version goes on as it was if this one's
+    // given up.
+    fn kept_open(self, plugin: String, view: View, path: String) -> String? {
+        if not self.locks_open { return none }
+        let old = self.replaced.find(plugin) else return none
+        for at in view.put_first(path) {
+            var of = at.copy()
+            for end in BESIDE {
+                if at.ends_with(end) { of = at[..at.len() - end.len()].copy() }
+            }
+            for name in [at.copy(), of] {
+                if let ok(file) = view.for_sqlite(name) {
+                    if old.has_open(file) { return some(at.copy()) }
+                }
+            }
+        }
+        return none
     }
 
     // The next call of the recording, which is to be this one.
