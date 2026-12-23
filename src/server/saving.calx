@@ -207,6 +207,7 @@ struct Saver {
     readers: Map<String, StoreReaders> = Map<String, StoreReaders>()
     provider_failure: List<Entry> = []
     provider_staged: Map<String, Staged> = Map<String, Staged>()
+    provider_direct: Map<String, Staged> = Map<String, Staged>()
     // The dimensions with records in the batch, and those of the records that no store has.
     batch_of: Set<String> = Set<String>()
     refused: List<(String, RecordKind, ChunkPos)> = []
@@ -753,6 +754,7 @@ impl Saver {
     // and every writer thread has joined, the levels' chunk IO threads are told how far the
     // journal is on disk, so chunk syncs never race with writer threads or outrun a failed save.
     fn flush(mut self, tick: u64, first_tick: u64, entity_seq: u64, first_entity_seq: u64, entries: own List<(String, u64, List<u8>)>, held: own Deque<(Ask, bool, usize?)>, force: bool = false) -> bool {
+        self.flush_direct_providers()
         var journal_lines = self.provider_failure.copy()
         self.provider_failure = []
         let entry_count = entries.len()
@@ -944,15 +946,60 @@ impl Saver {
             self.provider_staged.insert(key, Staged { dimension: dimension.copy(), kind: kind, pos: pos, contents: contents, tick: tick })
             return true
         }
-        var saved = Checkpointed.Saved
-        if let provider = mut self.providers.find(dimension) { saved = provider.write(kind, pos, contents, mut self.notes) }
-        match saved {
-            Checkpointed.Saved => _ = self.unsaved.remove(key),
-            Checkpointed.Dropped => self.lost(key, String(NO_ROOM)),
-            Checkpointed.Failed(why) => self.not_saved(key, why),
-            Checkpointed.Ended(why) => self.provider_failure.push(Entry.error("Failed to sync a provider checkpoint for {key}: {why}")),
-        }
+        self.provider_direct.insert(key, Staged { dimension: dimension.copy(), kind: kind, pos: pos, contents: contents, tick: tick })
         return true
+    }
+
+    // Saves non-shared provider snapshots staged during the current batch, grouped by dimension
+    // and kind so each group syncs the provider journal once instead of once per record.
+    fn flush_direct_providers(mut self) {
+        if self.provider_direct.is_empty() { return }
+        var keys = List<String>()
+        for (key, _) in self.provider_direct { keys.push(key.copy()) }
+        keys.sort()
+        var groups = Map<String, (String, RecordKind, List<String>, List<(ChunkPos, Contents)>)>()
+        var group_order = List<String>()
+        for key in keys {
+            let staged = self.provider_direct.remove(key) else continue
+            let gkey = "{staged.dimension}\n{staged.kind.folder()}"
+            if let existing = groups.remove(gkey) {
+                let (dim, kind, gkeys_in, items_in) = existing
+                var gkeys = gkeys_in
+                var items = items_in
+                gkeys.push(key.copy())
+                items.push((staged.pos, staged.contents))
+                groups.insert(gkey, (dim, kind, gkeys, items))
+            } else {
+                group_order.push(gkey.copy())
+                groups.insert(gkey, (staged.dimension, staged.kind, [key.copy()], [(staged.pos, staged.contents)]))
+            }
+        }
+        for gkey in group_order {
+            let (dimension, kind, gkeys, items) = groups.remove(gkey) else continue
+            if self.failed or not self.provider_failure.is_empty() { continue }
+            var positions = List<ChunkPos>()
+            for (pos, _) in items { positions.push(pos) }
+            var results = List<Checkpointed>()
+            if let provider = mut self.providers.find(dimension) {
+                results = provider.write_batch(kind, items, mut self.notes)
+            }
+            for i in 0..gkeys.len() {
+                let key = gkeys[i].copy()
+                let saved = if i < results.len() { results[i].copy() } else { Checkpointed.Saved }
+                match saved {
+                    Checkpointed.Saved => _ = self.unsaved.remove(key),
+                    Checkpointed.Dropped => {
+                        self.lost(key, String(NO_ROOM))
+                        self.refused.push((dimension.copy(), kind, positions[i]))
+                    },
+                    Checkpointed.Failed(why) => {
+                        self.not_saved(key, why)
+                        self.refused.push((dimension.copy(), kind, positions[i]))
+                    },
+                    Checkpointed.Ended(why) => self.provider_failure.push(Entry.error("Failed to sync a provider checkpoint for {key}: {why}")),
+                }
+            }
+        }
     }
 
     // What a provider is to have of `save`, a chunk's sections with `sections`: none for a chunk

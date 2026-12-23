@@ -561,6 +561,45 @@ impl PendingWrites {
         return (go, gens)
     }
 
+    /// Takes ready writes across regions up to `max_count` and `max_bytes`, preserving oldest-first
+    /// order. Used for external storage providers whose dimension rescue journal is shared across
+    /// regions so small border regions coalesce into one journal sync.
+    pub fn take_ready_batch_with_gens(mut self, max_count: usize, max_bytes: usize) -> (List<(ChunkPos, List<u8>?)>, List<u64>) {
+        if self.ready.is_empty() {
+            return (List<(ChunkPos, List<u8>?)>(), List<u64>())
+        }
+        var go = List<(ChunkPos, List<u8>?)>()
+        var gens = List<u64>()
+        var wait = List<(ChunkPos, List<u8>?)>()
+        var taken_bytes: usize = 0
+        self.list.reverse()
+        while let w = self.list.pop() {
+            let key = chunk_key(w.0.x, w.0.z)
+            let sz = byte_count(w.1)
+            let fits = go.is_empty() or (go.len() < max_count and taken_bytes + sz <= max_bytes)
+            if fits and self.ready.contains(key) {
+                _ = self.need.remove(key)
+                _ = self.ready.remove(key)
+                self.ready_byte_count -= sz
+                self.dec_region_ready(key)
+                gens.push(self.gens.remove(key) ?? 0)
+                go.push(w)
+                taken_bytes += sz
+            } else {
+                wait.push(w)
+            }
+        }
+        self.list = wait
+        self.at.clear()
+        self.total_bytes = 0
+        for i in 0..self.list.len() {
+            self.at.insert(chunk_key(self.list[i].0.x, self.list[i].0.z), i)
+            self.total_bytes += byte_count(self.list[i].1)
+        }
+        self.refresh_since()
+        return (go, gens)
+    }
+
     /// Takes every held write whose gate requirement is at most `limit` along with its save
     /// generation, without advancing `self.durable` (CAL-1761).
     pub fn take_up_to_with_gens(mut self, limit: u64) -> (List<(ChunkPos, List<u8>?)>, List<u64>) {
@@ -2764,8 +2803,10 @@ pub fn step_io(s: mut IoState, asks: mut Receiver<Ask>, wait_for_ask: bool) -> b
     if got == none {
         if not s.sealed and not s.close_asked and s.writes.ready_len() > 0 {
             if not s.deterministic_saves {
-                if s.bulk and not s.read_waiting() and s.flushes.is_empty() and not s.writes_first() {
-                    let left = WRITE_BULK_WAIT_NS.saturating_sub(s.writes.waited(s.now_ns()) ?? 0)
+                let provider_coalesce = wait_for_ask and not s.storage.is_anvil() and not s.encoding.is_empty()
+                if (s.bulk or provider_coalesce) and s.flushes.is_empty() and not s.writes_first() {
+                    let window: u64 = if s.bulk { WRITE_BULK_WAIT_NS } else { 50000000 }
+                    let left = window.saturating_sub(s.writes.waited(s.now_ns()) ?? 0)
                     if left > 0 {
                         if not wait_for_ask { return false }
                         got = unsafe { asks.wait_for(left) }
@@ -4036,6 +4077,13 @@ impl IoState {
     fn write_ready(mut self) {
         if self.deterministic_saves {
             self.write_save_point()
+            return
+        }
+        if not self.storage.is_anvil() {
+            let (taken, gens) = self.writes.take_ready_batch_with_gens(512, 32 * 1024 * 1024)
+            if not taken.is_empty() {
+                self.flush_batch(taken, gens)
+            }
             return
         }
         if self.close_asked {
