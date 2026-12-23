@@ -11,7 +11,7 @@ Se [Drift av butikken](../../../store-operations.md) for informasjon om pluginka
 
 ## Hot restart {#hot-restarts}
 
-Ved en hot restart tar en ny prosess over for serveren som kjører – med en ny versjon eller den samme – og spillerne blir værende pålogget. De ser ingen lasteskjerm og får ikke tilsendt chunkene sine på nytt. Verdenen står stille et øyeblikk, omtrent like lenge som en lag spike, og så fortsetter spillet.
+Ved en hot restart tar en ny prosess over for serveren som kjører – med en ny versjon eller den samme – og spillerne blir værende pålogget. De ser ingen lasteskjerm og får ikke tilsendt chunkene sine på nytt, med mindre falsk malm (`hide-ores-decoys`) er slått på. Verdenen står stille et øyeblikk, omtrent like lenge som en lag spike, og så fortsetter spillet.
 
 Slik starter du en:
 
@@ -119,6 +119,7 @@ En innstilling som er endret før omstarten, eller en ny versjon, kan bety at de
 | `bug-report-link` | Serverlenkene |
 | `resource-pack`, `resource-pack-sha1`, `resource-pack-id`, `resource-pack-prompt`, `require-resource-pack` | Den gamle resource packen fjernes, og den nye tilbys. Avslår spilleren en påkrevd pakke, blir spilleren koblet fra, slik som ved innlogging |
 | `max-world-size`, world borderen | World borderen |
+| `hide-ores`, `hide-ores-decoys`, `hide-ores-raycast`, `hide-ores-extra-blocks` | Chunkene sine på nytt, de nærmeste først, like mye data som når de kommer inn. Med `hide-ores-decoys` på skjer dette ved hver hot restart, fordi hver prosess legger ut sin egen falske malm |
 | Tagger, oppskrifter og advancements, fra datapacks eller en ny versjon | Taggene, oppskriftene, oppskriftsboken og advancementene |
 | Alt annet i spillet | Tab-listen, tiden, været, spawnpunktet, tick-raten, helsen, erfaringen, effektene, attributtene, boss bars, kommandoene og inventaret sendes på nytt |
 
