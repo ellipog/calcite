@@ -45,7 +45,7 @@ import storage.region.{Compression}
 import storage.regions.{encode_tag}
 import storage.rescue.{Journal, JournalSetup, LiveJournal, ProviderMutation, Record, SAVER, dimension_of as storage_dimension, remove_journals, shared_provider_record, shared_section_record, spatial_key}
 import storage.saved.{SavedFiles}
-import storage.store.{Checkpointed, Given, JournalRevision, JournalWrite, NO_ROOM, Prepared, ProviderCheckpoint, RecordKind, checkpoint_contents}
+import storage.store.{Checkpointed, Given, JournalRevision, JournalWrite, MUTATE_BATCH_BYTES, MUTATE_BATCH_MAX, NO_ROOM, Prepared, ProviderCheckpoint, RecordKind, checkpoint_contents}
 import storage.world.{gzipped, join, replace_file, save_level_bytes_checked, save_level_in_checked}
 import world.advancements.{Advancements, PlayerAdvancements, TimeOffsets}
 import world.entities.{DeferredEntityItem, materialize_deferred_entity_tags}
@@ -179,6 +179,8 @@ struct Staged {
     pos: ChunkPos
     contents: Contents
     tick: u64?
+    // A newer save of the record couldn't be made, so the record isn't saved once this one is.
+    outdated: bool = false
 }
 
 // A save of a provider's record in the journal's batch, with a chunk's sections in it.
@@ -207,7 +209,9 @@ struct Saver {
     readers: Map<String, StoreReaders> = Map<String, StoreReaders>()
     provider_failure: List<Entry> = []
     provider_staged: Map<String, Staged> = Map<String, Staged>()
+    // Those of providers whose stores have journals of their own, till `flush_direct_providers`.
     provider_direct: Map<String, Staged> = Map<String, Staged>()
+    provider_direct_bytes: u64 = 0
     // The dimensions with records in the batch, and those of the records that no store has.
     batch_of: Set<String> = Set<String>()
     refused: List<(String, RecordKind, ChunkPos)> = []
@@ -937,6 +941,8 @@ impl Saver {
             ok(some(given)) => given,
             ok(none) => return true,
             err(why) => {
+                if let older = mut self.provider_staged.find(key) { older.outdated = true }
+                if let older = mut self.provider_direct.find(key) { older.outdated = true }
                 self.not_saved(key, why)
                 self.refused.push((dimension.copy(), kind, pos))
                 return true
@@ -946,14 +952,18 @@ impl Saver {
             self.provider_staged.insert(key, Staged { dimension: dimension.copy(), kind: kind, pos: pos, contents: contents, tick: tick })
             return true
         }
+        self.provider_direct_bytes += contents.size()
         self.provider_direct.insert(key, Staged { dimension: dimension.copy(), kind: kind, pos: pos, contents: contents, tick: tick })
+        if self.provider_direct.len() >= MUTATE_BATCH_MAX or self.provider_direct_bytes >= u64(MUTATE_BATCH_BYTES) { self.flush_direct_providers() }
         return true
     }
 
-    // Saves non-shared provider snapshots staged during the current batch, grouped by dimension
-    // and kind so each group syncs the provider journal once instead of once per record.
+    // Saves what's in `provider_direct`, each dimension's records of a kind together, as each call
+    // to a store syncs its journal once.
     fn flush_direct_providers(mut self) {
         if self.provider_direct.is_empty() { return }
+        self.provider_direct_bytes = 0
+        var outdated = Set<String>()
         var keys = List<String>()
         for (key, _) in self.provider_direct { keys.push(key.copy()) }
         keys.sort()
@@ -961,6 +971,7 @@ impl Saver {
         var group_order = List<String>()
         for key in keys {
             let staged = self.provider_direct.remove(key) else continue
+            if staged.outdated { outdated.insert(key.copy()) }
             let gkey = "{staged.dimension}\n{staged.kind.folder()}"
             if let existing = groups.remove(gkey) {
                 let (dim, kind, gkeys_in, items_in) = existing
@@ -977,24 +988,22 @@ impl Saver {
         for gkey in group_order {
             let (dimension, kind, gkeys, items) = groups.remove(gkey) else continue
             if self.failed or not self.provider_failure.is_empty() { continue }
-            var positions = List<ChunkPos>()
-            for (pos, _) in items { positions.push(pos) }
             var results = List<Checkpointed>()
             if let provider = mut self.providers.find(dimension) {
                 results = provider.write_batch(kind, items, mut self.notes)
             }
             for i in 0..gkeys.len() {
                 let key = gkeys[i].copy()
-                let saved = if i < results.len() { results[i].copy() } else { Checkpointed.Saved }
+                let saved = if i < results.len() { results[i].copy() } else { Checkpointed.Failed(String("no answer")) }
                 match saved {
-                    Checkpointed.Saved => _ = self.unsaved.remove(key),
+                    Checkpointed.Saved => if not outdated.contains(key) { _ = self.unsaved.remove(key) },
                     Checkpointed.Dropped => {
                         self.lost(key, String(NO_ROOM))
-                        self.refused.push((dimension.copy(), kind, positions[i]))
+                        self.refused.push((dimension.copy(), kind, items[i].0))
                     },
                     Checkpointed.Failed(why) => {
                         self.not_saved(key, why)
-                        self.refused.push((dimension.copy(), kind, positions[i]))
+                        self.refused.push((dimension.copy(), kind, items[i].0))
                     },
                     Checkpointed.Ended(why) => self.provider_failure.push(Entry.error("Failed to sync a provider checkpoint for {key}: {why}")),
                 }
@@ -1120,7 +1129,7 @@ impl Saver {
             if let why = problem {
                 problems.push((key.copy(), why.copy()))
                 refused.push((staged.dimension.copy(), staged.kind, staged.pos))
-            } else {
+            } else if not staged.outdated {
                 _ = self.unsaved.remove(key)
             }
         }

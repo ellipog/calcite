@@ -400,18 +400,17 @@ pub interface InstanceFactory {
 
 // The most records a recoverable instance's thread is asked to save in one call, which syncs its
 // journal once. `next_batch` keeps it lower for a slow instance.
-const MUTATE_BATCH_MAX: usize = 512
+pub const MUTATE_BATCH_MAX: usize = 512
 
 // The most bytes of payload in one such call, unless its first record alone is larger.
-const MUTATE_BATCH_BYTES: usize = 32 * 1024 * 1024
+pub const MUTATE_BATCH_BYTES: usize = 32 * 1024 * 1024
 
-// How many records the next such call holds, after one of `sent` was answered in `ns`: as many as
-// would be answered within a hundredth of `bound`, the time a call may take, at the same pace. So
-// a slow instance gets one record at a time, as few enough calls fit in the bound, and other
-// kinds' reads don't wait long behind a batch.
-fn next_batch(sent: usize, ns: u64, bound: u64) -> usize {
-    let each = ns / u64(sent) + 1
-    let fits = bound / 100 / each
+// How many records the next such call holds, where one takes the instance `each` nanoseconds: as
+// many as fit in a hundredth of `bound`, the time a call may take. So a slow instance gets one
+// record at a time, as few enough calls fit in the bound, and other kinds' reads don't wait long
+// behind a batch.
+fn next_batch(each: u64, bound: u64) -> usize {
+    let fits = bound / 100 / (each + 1)
     if fits <= 1 { return 1 }
     return if fits >= u64(MUTATE_BATCH_MAX) { MUTATE_BATCH_MAX } else { usize.wrap(fits) }
 }
@@ -419,14 +418,13 @@ fn next_batch(sent: usize, ns: u64, bound: u64) -> usize {
 @test
 fn a_batch_grows_only_as_the_instance_answers_in_time() {
     let bound = CALL_BOUND_NS
-    assert(next_batch(1, 0, bound) == MUTATE_BATCH_MAX)
-    assert(next_batch(1, 500000, bound) == MUTATE_BATCH_MAX)
-    assert(next_batch(1, 4000000, bound) == 74)
-    assert(next_batch(64, 640000000, bound) == 29)
-    assert(next_batch(16, 1600000000, bound) == 2)
-    assert(next_batch(1, 500000000, bound) == 1)
-    assert(next_batch(64, bound, bound) == 1)
-    assert(next_batch(MUTATE_BATCH_MAX, bound, bound) == 5)
+    assert(next_batch(0, bound) == MUTATE_BATCH_MAX)
+    assert(next_batch(500000, bound) == MUTATE_BATCH_MAX)
+    assert(next_batch(4000000, bound) == 74)
+    assert(next_batch(10000000, bound) == 29)
+    assert(next_batch(100000000, bound) == 2)
+    assert(next_batch(500000000, bound) == 1)
+    assert(next_batch(bound, bound) == 1)
 }
 
 pub interface JournalReplay {
@@ -1316,24 +1314,23 @@ impl Repair {
     }
 
     // Saves each of `items`, no key twice, through the store's own journal, synced once for them
-    // all: why each failed, in their order, and the nanoseconds spent on per-record work
-    // (excluding channel queue wait and the single batch journal sync).
-    fn save(mut self, id: StoreId, kind: RecordKind, items: List<(ChunkPos, SaveItem)>, instance: mut InstanceBox, epoch: u64) -> (List<String?>, u64) {
+    // all: why each failed, in their order, and how many nanoseconds a record takes, without the
+    // sync, which is one however many there are. None for that where the instance was given none.
+    fn save(mut self, id: StoreId, kind: RecordKind, items: List<(ChunkPos, SaveItem)>, instance: mut InstanceBox, epoch: u64) -> (List<String?>, u64?) {
         var results = List<String?>()
         results.reserve(items.len())
         for _ in items { results.push(none) }
         var at = List<usize>()
         var prepared = List<JournalWrite>()
-        let began_prepare = unsafe { Instant.now() }
+        let began = unsafe { Instant.now() }
         for i in 0..items.len() {
             let (pos, item) = items[i]
             let one = self.prepare_item(id, kind, pos, item, mut instance)
             // Before what it came to: a faulted instance is asked nothing more.
             if let why = self.stopped(instance, epoch) {
-                let work_ns = unsafe { Instant.now() }.nanos_since(began_prepare)
                 for done in at { results[done] = some(why.copy()) }
                 for j in i..items.len() { results[j] = some(why.copy()) }
-                return (results, work_ns)
+                return (results, none)
             }
             match one {
                 Prepared.Write(write) => {
@@ -1345,20 +1342,20 @@ impl Repair {
                 Prepared.Failed(why) => results[i] = some(why),
             }
         }
-        var work_ns = unsafe { Instant.now() }.nanos_since(began_prepare)
-        if prepared.is_empty() { return (results, work_ns) }
+        if prepared.is_empty() { return (results, none) }
+        let each_prepared = unsafe { Instant.now() }.nanos_since(began) / u64(items.len())
         let writes = match self.journal_all(id, kind, prepared) {
             ok(given) => given,
             err(why) => {
                 for done in at { results[done] = some(why.copy()) }
-                return (results, work_ns)
+                return (results, none)
             },
         }
-        let began_give = unsafe { Instant.now() }
+        let began_giving = unsafe { Instant.now() }
         for k in 0..at.len() {
             if let why = self.stopped(instance, epoch) {
                 for rest in k..at.len() { results[at[rest]] = some(why.copy()) }
-                break
+                return (results, none)
             }
             let first = self.give_core(id, kind, writes[k], none, items, some(at[k]), mut instance)
             let given = if let Given.Whole(whole) = first {
@@ -1371,8 +1368,7 @@ impl Repair {
             }
             if let Given.Failed(why) = given { results[at[k]] = some(why.copy()) }
         }
-        work_ns += unsafe { Instant.now() }.nanos_since(began_give)
-        return (results, work_ns)
+        return (results, some(each_prepared + unsafe { Instant.now() }.nanos_since(began_giving) / u64(at.len())))
     }
 
     // Why the instance is asked nothing more for a call of `epoch`, if it isn't.
@@ -1855,7 +1851,8 @@ enum Answer {
     Read(InstanceRead)
     Revision(RevisionRead)
     RevisionWritten(RevisionWrite)
-    Saved(List<String?>, u64)
+    // Why each failed, and how long one takes where that's known, as `Repair.save` gives them.
+    Saved(List<String?>, u64?)
     Prepared(Prepared)
     Given(Given)
     Aside(List<(RecordKind, ChunkPos, Contents)>)
@@ -2032,7 +2029,7 @@ impl Task for StoreService {
                     if let live = mut repair { for (pos, _) in records { live.unknown(key_of(kind, pos)) } }
                     // Asked whether it batches, a call too, before it's handed them.
                     if (instance.inner.batches() or records.len() <= 1) and not heard(mut faults, mut faulted) {
-                        Answer.Saved(instance.inner.save(kind, records), 0)
+                        Answer.Saved(instance.inner.save(kind, records), none)
                     } else {
                         var each = List<String?>()
                         for r in records {
@@ -2044,7 +2041,7 @@ impl Task for StoreService {
                             let one = instance.inner.save(kind, [r.copy()])
                             each.push(if one.is_empty() { some(String("no answer")) } else { one[0].copy() })
                         }
-                        Answer.Saved(each, 0)
+                        Answer.Saved(each, none)
                     }
                 },
                 Call.Delete(pos) => {
@@ -2075,13 +2072,13 @@ impl Task for StoreService {
                 Call.SaveAll(items) => {
                     let refused: String? = if (held & kind.bit()) == 0 { some(String("the store is closed")) } else if repair == none { some(String("the store requires a recoverable worker")) } else { none }
                     if let why = refused {
-                        Answer.Saved(items.map(|_| some(why.copy())), 0)
+                        Answer.Saved(items.map(|_| some(why.copy())), none)
                     } else if let live = mut repair {
-                        let (each, work_ns) = live.save(self.id, kind, items, mut instance, req.epoch)
+                        let (each, took) = live.save(self.id, kind, items, mut instance, req.epoch)
                         // Another kind may have given up on the instance meanwhile, failing the rest.
-                        if let why = live.ready(req.epoch) { Answer.Faulted(why) } else { Answer.Saved(each, work_ns) }
+                        if let why = live.ready(req.epoch) { Answer.Faulted(why) } else { Answer.Saved(each, took) }
                     } else {
-                        Answer.Saved([], 0)
+                        Answer.Saved([], none)
                     }
                 },
                 Call.Prepare(pos, contents, force) => {
@@ -2175,9 +2172,9 @@ fn unopened(call: Call, why: own String) -> Answer {
             for _ in records {
                 each.push(some(why.copy()))
             }
-            Answer.Saved(each, 0)
+            Answer.Saved(each, none)
         },
-        Call.SaveAll(records) => Answer.Saved(records.map(|_| some(why.copy())), 0),
+        Call.SaveAll(records) => Answer.Saved(records.map(|_| some(why.copy())), none),
         Call.Retry(_) => Answer.Retrying(false),
         Call.Presence(_) => Answer.Bits([0xFFFFFFFFFFFFFFFFu64; 16]),
         Call.Regions => Answer.Regions(List<ChunkPos>()),
@@ -3050,8 +3047,8 @@ fn send_batch(link: mut InstanceLink, kind: RecordKind, sections: bool, records:
     if batch.at.is_empty() { return }
     let at = batch.at
     match link.ask(kind, Call.SaveAll(batch.items)) {
-        some(Answer.Saved(each, work_ns)) => {
-            link.batch = next_batch(at.len(), work_ns, link.bound_ns)
+        some(Answer.Saved(each, took)) => {
+            if let ns = took { link.batch = next_batch(ns, link.bound_ns) }
             for i in 0..at.len() {
                 let why: String? = if i < each.len() { each[i].copy() } else { some(String("no answer")) }
                 if let w = why {
@@ -3202,6 +3199,9 @@ pub struct ProviderCheckpoint {
     bound: u64
     pub sections: bool
     pub shared_journal: bool = false
+    // How many records of each kind `write_batch` saves in its next call, as `next_batch` says: one
+    // till a call of the kind says how long a record takes.
+    batches: Map<u8, usize> = Map<u8, usize>()
 }
 
 /// A record's contents from the bytes a region file would have of it, none where it's deleted.
@@ -3312,71 +3312,60 @@ impl ProviderCheckpoint {
 
     /// Saves the record through the store's own journal.
     pub fn write(mut self, kind: RecordKind, pos: ChunkPos, contents: own Contents, lines: mut List<Entry>) -> Checkpointed {
-        let why = saved_of(self.ask_again(kind, Call.SaveAll([(pos, SaveItem.Contents(contents))]), mut lines)) else return Checkpointed.Saved
+        let problem = saved_of(self.ask_again(kind, Call.SaveAll([(pos, SaveItem.Contents(contents))]), mut lines))
+        return self.came_to(problem)
+    }
+
+    // What a save came to that failed with `problem`, or didn't.
+    fn came_to(mut self, problem: own String?) -> Checkpointed {
+        let why = problem else return Checkpointed.Saved
         if why == NO_ROOM { return Checkpointed.Dropped }
         return if self.ended() or self.waiting().unjournaled { Checkpointed.Ended(why) } else { Checkpointed.Failed(why) }
     }
 
-    /// Saves `items` (distinct positions of one kind) through the store's own journal in batches so
-    /// each batch syncs the journal once instead of once per record.
-    pub fn write_batch(mut self, kind: RecordKind, items: own List<(ChunkPos, Contents)>, lines: mut List<Entry>) -> List<Checkpointed> {
+    /// Saves `items`, no position twice, through the store's own journal, which is synced once for
+    /// each call: what each came to, in their order. A call holds as many as `next_batch` lets it.
+    pub fn write_batch(mut self, kind: RecordKind, items: List<(ChunkPos, Contents)>, lines: mut List<Entry>) -> List<Checkpointed> {
         var out = List<Checkpointed>()
-        if items.is_empty() { return out }
         out.reserve(items.len())
-        var pending = items
-        pending.reverse()
-        while not pending.is_empty() {
-            var chunk = List<(ChunkPos, SaveItem)>()
-            var copies = List<(ChunkPos, Contents)>()
-            var bytes: usize = 0
-            while let (pos, contents) = pending.pop() {
-                let sz = usize.wrap(contents.size())
-                if not chunk.is_empty() and (chunk.len() >= MUTATE_BATCH_MAX or bytes + sz > MUTATE_BATCH_BYTES) {
-                    pending.push((pos, contents))
-                    break
-                }
-                copies.push((pos, contents.copy()))
-                chunk.push((pos, SaveItem.Contents(contents)))
-                bytes += sz
+        var batch = SaveBatch {}
+        for i in 0..items.len() {
+            let (pos, contents) = items[i]
+            let size = usize.wrap(contents.size())
+            if not batch.takes(pos, size, self.batches.get(kind.bit()) ?? 1) {
+                self.save_batch(kind, items, batch, mut lines, mut out)
+                batch = SaveBatch {}
             }
-            match self.ask_again(kind, Call.SaveAll(chunk), mut lines) {
-                some(Answer.Saved(each, _)) => {
-                    for i in 0..copies.len() {
-                        let why: String? = if i < each.len() { each[i].copy() } else { some(String("no answer")) }
-                        if let w = why {
-                            if w == NO_ROOM {
-                                out.push(Checkpointed.Dropped)
-                            } else if self.ended() or self.waiting().unjournaled {
-                                out.push(Checkpointed.Ended(w))
-                            } else {
-                                out.push(Checkpointed.Failed(w))
-                            }
-                        } else {
-                            out.push(Checkpointed.Saved)
-                        }
-                    }
-                },
-                some(Answer.Faulted(_)) if copies.len() > 1 => {
-                    copies.reverse()
-                    while let (pos, contents) = copies.pop() {
-                        out.push(self.write(kind, pos, contents, mut lines))
-                    }
-                },
-                other => {
-                    let why = done_of(other) ?? String(GONE)
-                    for _ in copies {
-                        if why == NO_ROOM {
-                            out.push(Checkpointed.Dropped)
-                        } else if self.ended() or self.waiting().unjournaled {
-                            out.push(Checkpointed.Ended(why.copy()))
-                        } else {
-                            out.push(Checkpointed.Failed(why.copy()))
-                        }
-                    }
-                },
-            }
+            batch.add(i, pos, SaveItem.Contents(contents.copy()), size)
         }
+        self.save_batch(kind, items, batch, mut lines, mut out)
         return out
+    }
+
+    // Sends `batch`, taken from `items`. Where the instance faults meanwhile, its records are sent
+    // again one at a time, to the one that replaced it, so only those that fault that too fail.
+    fn save_batch(mut self, kind: RecordKind, items: List<(ChunkPos, Contents)>, batch: own SaveBatch, lines: mut List<Entry>, out: mut List<Checkpointed>) {
+        if batch.at.is_empty() { return }
+        let at = batch.at
+        match self.ask(kind, Call.SaveAll(batch.items), mut lines) {
+            some(Answer.Saved(each, took)) => {
+                if let ns = took { self.batches.insert(kind.bit(), next_batch(ns, self.bound)) }
+                for i in 0..at.len() {
+                    out.push(self.came_to(if i < each.len() { each[i].copy() } else { some(String("no answer")) }))
+                }
+            },
+            some(Answer.Faulted(_)) => {
+                self.batches.insert(kind.bit(), 1)
+                for i in at {
+                    let (pos, contents) = items[i]
+                    let problem = saved_of(self.ask(kind, Call.SaveAll([(pos, SaveItem.Contents(contents.copy()))]), mut lines))
+                    out.push(self.came_to(problem))
+                }
+            },
+            _ => {
+                for _ in at { out.push(self.came_to(some(String(GONE)))) }
+            },
+        }
     }
 }
 

@@ -43,6 +43,7 @@ import std.net.{Net}
 import std.path
 import std.fs.{FsError, append_text, is_dir, is_file, list, make_dir_all, read, read_text, remove_dir_all, remove_file, rename, rename_synced, temp_dir, walk, write}
 import std.process.{Command, current_exe, exit}
+import std.thread.{sleep}
 import storage.chunk.{ChunkFormat, ChunkRest, PackedRest}
 import storage.pin.{pin_first}
 import storage.players.{PlayerFiles}
@@ -129,8 +130,9 @@ fn pos_at(x: i32) -> ChunkPos {
 // the process before it's done, as a crash there would, the `fail_at`th save or delete fails,
 // and the `flush_fail_at`th flush. With `refuses`, it can't open; with `drops`, it says it's
 // saved what it's handed and keeps none of it. The first load of the entity chunk at `x` =
-// `corrupt_x` says it doesn't read. A provider's save fails at the `refuse_at`th, and the instance
-// faults at the `fault_at`th or as the record at `x` = `fault_x` is loaded.
+// `corrupt_x` says it doesn't read. A provider's save takes `slow_ns` nanoseconds, and fails at the
+// `refuse_at`th, and the instance faults at the `fault_at`th or as the record at `x` = `fault_x` is
+// loaded.
 struct FileInstance {
     dir: String
     log: String
@@ -143,6 +145,7 @@ struct FileInstance {
     die_at: u32 = 0
     fail_at: u32 = 0
     flush_fail_at: u32 = 0
+    slow_ns: u64 = 0
     refuse_at: u32 = 0
     fault_at: u32 = 0
     fault_x: i32 = -1
@@ -227,6 +230,7 @@ impl StorageInstance for FileInstance {
             ok(true) => {},
         }
         self.call("revision {mutation.pos.x}")
+        if self.slow_ns > 0 { unsafe { sleep(self.slow_ns) } }
         self.revisions += 1
         if self.revisions == self.refuse_at { return some(String("no room left")) }
         if self.revisions == self.fault_at {
@@ -2377,6 +2381,7 @@ struct LiveMutationFactory {
     conflict_delta: bool = true
     empty_presence: bool = false
     log_reads: bool = false
+    slow_ns: u64 = 0
     hold_first: Shared<Receiver<bool>>? = none
     // The first instance's only.
     die_at: u32 = 0
@@ -2393,7 +2398,7 @@ impl InstanceFactory for LiveMutationFactory {
         let conflict = not self.made and self.sections and self.conflict_delta
         let first = not self.made
         self.made = true
-        return FileInstance { dir: "{self.case}/store/0", log: "{self.case}/live-calls", batch: false, sections: self.sections, conflict_delta: conflict, empty_presence: self.empty_presence, log_reads: self.log_reads, hold_read: hold, die_at: if first { self.die_at } else { 0u32 }, refuse_at: if first { self.refuse_at } else { 0u32 }, fault_at: if first { self.fault_at } else { 0u32 }, fault_x: self.fault_x }
+        return FileInstance { dir: "{self.case}/store/0", log: "{self.case}/live-calls", batch: false, sections: self.sections, conflict_delta: conflict, empty_presence: self.empty_presence, log_reads: self.log_reads, slow_ns: self.slow_ns, hold_read: hold, die_at: if first { self.die_at } else { 0u32 }, refuse_at: if first { self.refuse_at } else { 0u32 }, fault_at: if first { self.fault_at } else { 0u32 }, fault_x: self.fault_x }
     }
 }
 
@@ -2693,19 +2698,16 @@ fn live_provider_batched_mutations(dir: String) {
     check(store.write(many, 3, mut lines).all_written(), "520 provider saves failed: {lines}")
     check(journal.syncs() == syncs_before + 5, "expected 2 syncs for 520 saves, got {journal.syncs() - syncs_before - 3}")
 
-    // 4. ProviderCheckpoint.write_batch syncs multiple records of one kind in a single journal sync.
+    // 4. The saver's saves are batched too: the first alone, to see how long one takes, then the rest
+    // of them, and those of the next batch, in a call each.
     var checkpoint = stores.checkpoint()!
     let cp_syncs = journal.syncs()
-    var cp_items = List<(ChunkPos, Contents)>()
-    for i in 800..810i32 {
-        cp_items.push((pos_at(i), Contents.Nbt(some(entities_nbt(pos_at(i), "cp-batch")))))
+    for (first, syncs) in [(800i32, 2u64), (820i32, 1u64)] {
+        let before = journal.syncs()
+        check(all_saved(checkpoint.write_batch(RecordKind.Poi, checkpoint_items(first, 10), mut lines), 10), "a batch of the saver's failed: {lines}")
+        check(journal.syncs() == before + syncs, "expected {syncs} syncs for 10 saves of the saver's, got {journal.syncs() - before}")
     }
-    let cp_results = checkpoint.write_batch(RecordKind.Poi, cp_items, mut lines)
-    check(cp_results.len() == 10, "expected 10 checkpoint batch results, got {cp_results.len()}")
-    for r in cp_results {
-        check(r == Checkpointed.Saved, "checkpoint batch item failed: {r}")
-    }
-    check(journal.syncs() == cp_syncs + 1, "expected 1 sync for 10 checkpoint saves, got {journal.syncs() - cp_syncs}")
+    check(journal.syncs() == cp_syncs + 3, String("the saver's batches synced more than they should"))
 
     // 5. A failed batch sync fails every record in the batch without mutating the provider.
     journal.fail_next_sync()
@@ -2718,6 +2720,107 @@ fn live_provider_batched_mutations(dir: String) {
     check(store.read_revision(pos_at(30), mut lines) == RevisionRead.Absent, "failed batch mutated first record")
     check(store.read_revision(pos_at(31), mut lines) == RevisionRead.Absent, "failed batch mutated second record")
     check(store.close() == none and stores.drain_rest().is_empty(), "batched provider didn't close")
+}
+
+fn all_saved(came: List<Checkpointed>, count: usize) -> bool {
+    for c in came { if c != Checkpointed.Saved { return false } }
+    return came.len() == count
+}
+
+// Entity chunks from `first`, `count` of them, as the saver has them for a provider.
+fn checkpoint_items(first: i32, count: i32) -> List<(ChunkPos, Contents)> {
+    var items = List<(ChunkPos, Contents)>()
+    for i in first..first + count { items.push((pos_at(i), Contents.Nbt(some(entities_nbt(pos_at(i), "saver"))))) }
+    return items
+}
+
+// What `count` entity chunks saved at once by the saver come to with the provider `factory` makes,
+// after one by itself, where a call to it may take `bound` nanoseconds, and what was logged.
+fn checkpoint_batch(case: String, factory: LiveMutationFactory, count: i32, bound: u64) -> (List<Checkpointed>, List<Entry>) {
+    var wal = new_world(case.copy())
+    wal.close()
+    let folder = "{case}/world"
+    let pin = pin_first(folder.copy(), String("test-store"), 1)!
+    let id = StoreId { world: pin.world.to_string(), dimension: String("minecraft:overworld") }
+    write("{case}/world-id", id.world.to_bytes())!
+    var setup = entity_log(case.copy())
+    setup.prefix = String("entities-provider-minecraft_overworld")
+    setup.provider_records = true
+    var lines = List<Entry>()
+    let journal = LiveProviderJournal.open(setup, folder.copy(), id.dimension.copy(), LiveJournal.new("world", id.world.copy()), mut lines)!
+    var owners = StoreOwners.new()
+    owners.set_call_bound_for_test(bound)
+    var stores = owners.open_pinned(folder, pin.world.copy(), id.dimension.copy(), factory.copy(), journal)!
+    var checkpoint = stores.checkpoint()!
+    check(all_saved(checkpoint.write_batch(RecordKind.Entities, checkpoint_items(50, 1), mut lines), 1), "{case}: the first save failed: {lines}")
+    let came = checkpoint.write_batch(RecordKind.Entities, checkpoint_items(100, count), mut lines)
+    check(came.len() == usize.wrap(count), "{case}: {came.len()} results for {count} saves")
+    var store = stores.take(RecordKind.Entities)!
+    for i in 0..count {
+        if came[usize.wrap(i)] != Checkpointed.Saved { continue }
+        match store.read_revision(pos_at(100 + i), mut lines) {
+            RevisionRead.Found(_, some(nbt)) => check(nbt == entities_nbt(pos_at(100 + i), "saver"), "{case}: record {i} isn't what was saved"),
+            got => panic("{case}: record {i} wasn't saved: {got}, {lines}"),
+        }
+    }
+    check(store.close() == none and stores.drain_rest().is_empty(), "{case}: the provider didn't close")
+    return (came, lines)
+}
+
+// A provider so slow that all its saves in one call would take longer than a call may is never held
+// to be stuck. One that faults in the middle of a batch loses nothing, and a record that faults
+// every instance is the only one that isn't saved.
+fn saver_batches(dir: String) {
+    let slow = "{dir}/saver-batch-slow"
+    let (kept, said) = checkpoint_batch(slow.copy(), LiveMutationFactory { case: slow, slow_ns: 20000000 }, 100, 1000000000)
+    check(all_saved(kept, 100) and said.is_empty(), "a slow provider's saves: {kept}, {said}")
+    let faulted = "{dir}/saver-batch-faulted"
+    let (again, _) = checkpoint_batch(faulted.copy(), LiveMutationFactory { case: faulted, fault_at: 5 }, 6, PATIENT_NS)
+    check(all_saved(again, 6), "a fault in a batch of the saver's lost records: {again}")
+    let unread = "{dir}/saver-batch-unread"
+    let (rest, _) = checkpoint_batch(unread.copy(), LiveMutationFactory { case: unread, fault_x: 103 }, 6, PATIENT_NS)
+    for i in 0..rest.len() {
+        let as_it_should = if i == 3 { if let Checkpointed.Failed(_) = rest[i] { true } else { false } } else { rest[i] == Checkpointed.Saved }
+        check(as_it_should, "a record that faults the instance, with others: {rest}")
+    }
+}
+
+// Two saves of one record in a batch, of which the newer can't be made, as its folder has no chunk
+// context: the older is saved, but the record isn't, so a barrier says so. The older is one of
+// points of interest, which needs no context.
+fn outdated_checkpoint(dir: String) {
+    let case = "{dir}/checkpoint-outdated"
+    begun_world(case)
+    let folder = "{case}/world"
+    let pin = pin_first(folder.copy(), "test-store", 1)!
+    let dimension = String("minecraft:overworld")
+    let id = StoreId { world: pin.world.to_string(), dimension: dimension.copy() }
+    var setup = entity_log(case)
+    setup.prefix = String("entities-provider-minecraft_overworld")
+    setup.provider_records = true
+    var lines = List<Entry>()
+    let journal = LiveProviderJournal.open(setup, folder, dimension, LiveJournal.new("world", id.world), mut lines)!
+    var owners = StoreOwners.new()
+    var stores = owners.open_pinned(folder, pin.world, dimension, LiveMutationFactory { case: case.copy() }, journal)!
+    let net = Net.new()!
+    var saving = Saving.start(PlayerFiles { folder: "{folder}/players/data" }, folder.copy(), net.waker()!)
+    saving.open_journal(saver(case))
+    saving.provider(dimension.copy(), stores.checkpoint()!)
+    let region = String("dimensions/minecraft/overworld/region")
+    let context = section_checkpoint_context()
+    let whole = Whole { chunk: Shared(Chunk.new(context.table, -64, 24, context.format.plains)), rest: PackedRest.of(ChunkRest.empty(24)), light_on: false }
+    let older = compound([("DataVersion", Tag.Int(DATA_VERSION)), ("Sections", compound([]))])
+    var flusher = saving.flusher()
+    for (tick, newer_fails) in [(1u64, true), (2u64, false)] {
+        var saves = [Save.Poi(region.copy(), pos_at(9), older.copy())].to_list()
+        if newer_fails { saves.push(Save.Chunk(region.copy(), pos_at(9), some(whole.copy()))) }
+        saving.snapshot(tick, saves, batch_seq: tick)
+        saving.wait()
+        var barrier = flusher.ask()
+        check(barrier.wait() == some(not newer_fails), "a barrier after a save whose newer one fails: {newer_fails}")
+    }
+    check(is_file("{case}/store/0/poi/9.0.nbt"), "the older save isn't in the store")
+    check(stores.drain_rest().is_empty(), "the outdated checkpoint's stores did not close")
 }
 
 // Writes the entity chunk at 50 by itself, then those from 0 to `count` in one batch, to the
@@ -2968,6 +3071,8 @@ pub fn main() {
     live_section_batched_mutations(dir.copy())
     live_provider_caches_presence_and_revisions(dir.copy())
     provider_batch_failures(dir.copy())
+    saver_batches(dir.copy())
+    outdated_checkpoint(dir.copy())
     provider_batch_cut_off(dir.copy())
     section_provider_recovery(dir.copy())
     section_save_gate(dir.copy())

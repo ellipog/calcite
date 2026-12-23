@@ -63,7 +63,7 @@ import storage.chunk.{Blending, ChunkData, ChunkError, ChunkFormat, ChunkRest, L
 import storage.region.{Compression, External, ReadError, Stored, encode, encode_cached_level, unpack_cut_into}
 import storage.regions.{ChunkRead, StartsScan, encode_tag, read_root_cut, unpack_root}
 import storage.section_delta.{SectionState, read_section_state}
-import storage.store.{RecordKind, RecordStore, StoreId, take_late}
+import storage.store.{MUTATE_BATCH_BYTES, MUTATE_BATCH_MAX, RecordKind, RecordStore, StoreId, take_late}
 import world.biome_palette.{BiomeContainer}
 import world.block_entity_updates.{pos_from_tag, saved_block_entities, saved_block_entities_in}
 import world.vibrations.{Carried as VibCarried}
@@ -126,6 +126,8 @@ pub const WRITE_HELD_BYTES: usize = 64 * 1024 * 1024
 pub const WRITE_HELD_BYTES_BULK: usize = 16 * 1024 * 1024
 pub const WRITE_BULK_WAIT_NS: u64 = 250000000
 pub const WRITE_BULK_REGION_MIN: usize = 256
+/// How long a storage provider's writes wait for the saves still being encoded, to go with them.
+const WRITE_PROVIDER_WAIT_NS: u64 = 50000000
 /// During a clean stop (`close_asked`), the IO thread overlaps writing full regions with saver
 /// encoding once this many ready writes or bytes accumulate (CAL-1791).
 pub const CLOSE_WRITE_BATCH: usize = WRITE_BATCH * 2
@@ -561,9 +563,8 @@ impl PendingWrites {
         return (go, gens)
     }
 
-    /// Takes ready writes across regions up to `max_count` and `max_bytes`, preserving oldest-first
-    /// order. Used for external storage providers whose dimension rescue journal is shared across
-    /// regions so small border regions coalesce into one journal sync.
+    /// Takes the oldest ready writes of any region, up to `max_count` of them and `max_bytes`, but
+    /// at least one: for a storage provider, whose journal is one for all of a dimension's regions.
     pub fn take_ready_batch_with_gens(mut self, max_count: usize, max_bytes: usize) -> (List<(ChunkPos, List<u8>?)>, List<u64>) {
         if self.ready.is_empty() {
             return (List<(ChunkPos, List<u8>?)>(), List<u64>())
@@ -2803,9 +2804,12 @@ pub fn step_io(s: mut IoState, asks: mut Receiver<Ask>, wait_for_ask: bool) -> b
     if got == none {
         if not s.sealed and not s.close_asked and s.writes.ready_len() > 0 {
             if not s.deterministic_saves {
-                let provider_coalesce = wait_for_ask and not s.storage.is_anvil() and not s.encoding.is_empty()
-                if (s.bulk or provider_coalesce) and s.flushes.is_empty() and not s.writes_first() {
-                    let window: u64 = if s.bulk { WRITE_BULK_WAIT_NS } else { 50000000 }
+                // A provider's go together, as each call to it syncs its journal once, so they wait for
+                // the saves still being encoded. A read that waits for one of those isn't held up: the
+                // encoded save ends the wait.
+                let more_come = if s.storage.is_anvil() { s.bulk and not s.read_waiting() } else { s.bulk or (wait_for_ask and not s.encoding.is_empty()) }
+                if more_come and s.flushes.is_empty() and not s.writes_first() {
+                    let window = if s.bulk { WRITE_BULK_WAIT_NS } else { WRITE_PROVIDER_WAIT_NS }
                     let left = window.saturating_sub(s.writes.waited(s.now_ns()) ?? 0)
                     if left > 0 {
                         if not wait_for_ask { return false }
@@ -4080,7 +4084,7 @@ impl IoState {
             return
         }
         if not self.storage.is_anvil() {
-            let (taken, gens) = self.writes.take_ready_batch_with_gens(512, 32 * 1024 * 1024)
+            let (taken, gens) = self.writes.take_ready_batch_with_gens(MUTATE_BATCH_MAX, MUTATE_BATCH_BYTES)
             if not taken.is_empty() {
                 self.flush_batch(taken, gens)
             }
