@@ -104,6 +104,15 @@ impl SaverFlush {
         self.to.send(Ask.Barrier(reply.sender()))
         return reply
     }
+
+    /// Has the journal let go of what it holds in the folder of the closed world `world`,
+    /// `Journal.forget_world`, and waits for it: why not, where some may be left.
+    pub fn forget_world(mut self, world: own String) ! String {
+        var reply = Receiver<String?>()
+        self.to.send(Ask.Forget(world, reply.sender()))
+        let why = reply.wait() else fail "the saver has stopped"
+        if let text = why { fail text }
+    }
 }
 
 // What the saver's handed: a save, with the tick it was handed on; the journal to open; a
@@ -143,6 +152,9 @@ enum Ask {
     Provider(String, ProviderCheckpoint)
     RetireProvider(String)
     Prune(u64, Sender<bool>)
+    // The folder of a closed world whose records the journal's to let go of, and why it couldn't.
+    // It isn't counted among the saves handed over.
+    Forget(String, Sender<String?>)
     // A level's chunk IO thread, told after each batch how far the journal is on the disk.
     Gate(ChunkGate, String?)
     // A level's entity IO thread, told after each atomic batch how far the journal is on the disk.
@@ -607,6 +619,27 @@ impl Saver {
                     var reply = to
                     reply.send(only_its_own)
                     self.reply(lines)
+                },
+                Ask.Forget(world, to) => {
+                    // What waits may have records of the world, and of others, so it's written first.
+                    _ = self.flush(tick, first_tick, entity_seq, first_entity_seq, entries, held)
+                    entries = []
+                    held = Deque<(Ask, bool, usize?)>()
+                    tick = 0
+                    first_tick = 0
+                    entity_seq = 0
+                    first_entity_seq = 0
+                    // After a failed save the journal's kept as it is, for the next start.
+                    var why: String? = some(String("an earlier save failed"))
+                    if not self.failed {
+                        if let j = self.journal.take() {
+                            var journal = j
+                            why = match journal.forget_world(world) { ok => none, err(e) => some(e) }
+                            self.journal = some(journal)
+                        }
+                    }
+                    var reply = to
+                    reply.send(why)
                 },
                 Ask.Hold | Ask.Release => {},
                 Ask.FailNextJournalSync => {
@@ -1237,6 +1270,11 @@ fn grouped(group: mut Deque<Ask>, ask: own Ask, held: mut bool) -> bool {
         },
         Ask.SettleProviders => {
             group.push_last(Ask.SettleProviders)
+            held = false
+            return true
+        },
+        Ask.Forget(world, to) => {
+            group.push_last(Ask.Forget(world, to))
             held = false
             return true
         },

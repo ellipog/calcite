@@ -41,6 +41,13 @@
 /// tick, and neither journal leaves a record out as the same as one taken before its last base, so
 /// what stands for a chunk is never a record a prune lets go of first (CAL-1976, D2373).
 ///
+/// **Letting go of a world** (D2594): before a plugin's world is deleted or rolled back, the saver
+/// writes its journal anew without the records in the world's folder, every other as it was, and
+/// removes the files before it. Then the world's entity logs are removed, last, as their records are
+/// newer than the saver's. Only then is the folder changed, so a crash before leaves the world as it
+/// was when it closed, and one after finds nothing of it to put back. What's removed is first
+/// moved, with a sync, to a name no recovery reads, so a power cut can't bring it back.
+///
 /// **Recovery**, `recover`, on every start before the world's read: each journal read to its last
 /// whole batch, then refused whole, and moved aside to `refused-<time>/`, unless every batch
 /// before reads back cleanly: its checksum, its header (the level, the data version), each record's
@@ -120,7 +127,7 @@ import server.i18n.{rescue_why_corrupt_revision}
 import std.bytes.{from_hex, hex, put_u32_le, u16_le, u32_le, u64_le}
 import std.crypto.{random_bytes}
 import std.env.{os}
-import std.fs.{File, FsError, Kind, exists, is_dir, is_file, kind as file_kind, list, make_dir, make_dir_all, metadata, open, read, read_part, remove_dir, remove_dir_all, remove_file, rename, rename_synced, walk, write_parts}
+import std.fs.{File, FsError, Kind, create, exists, is_dir, is_file, kind as file_kind, list, make_dir, make_dir_all, metadata, open, read, read_part, remove_dir, remove_dir_all, remove_file, rename, rename_synced, walk, write_parts}
 import std.hash.{sha256}
 import std.path
 import std.thread.{sleep}
@@ -2362,7 +2369,11 @@ fn recover_with<S: RecoveryStores>(rescue: String, world: String, level: String,
             err(e) => return cant_read(rescue, e, loc, mut lines),
         }
     }
-    if preview == none { clear_cut_attempts(rescue.copy(), names) }
+    if preview == none {
+        clear_cut_attempts(rescue.copy(), names)
+        // What a journal's start or removal cut short left.
+        for name in names { if name.ends_with(".bin.tmp") or name.ends_with(".bin.gone") { forget(join(rescue.copy(), name.copy())) } }
+    }
     var begun: Attempt? = none
     match find_attempt_in(rescue.copy(), level.copy(), names) {
         ok(some(a)) => {
@@ -4324,6 +4335,16 @@ impl LiveJournal {
         to.send(set)
     }
 
+    /// Whether the saver's journal is the only one of its kind in the folder `rescue`. One from
+    /// before it that couldn't be removed is there until a full save removes it, and may hold
+    /// records this one doesn't know of.
+    pub fn alone(self, rescue: String) -> bool {
+        let ok(all) = listed_journals(rescue) else return false
+        let set = self.published()
+        let now = if let file = set.files.find(String(SAVER)) { file.path.copy() } else { String() }
+        return not all.any(|j| j.0 == SAVER and j.2 != now)
+    }
+
     fn published(self) -> SyncedFiles {
         var from = self.files.value.share()
         var to = from.sender()
@@ -4629,12 +4650,27 @@ impl JournalReplay for LiveProviderJournal {
 
 // What a new journal file keeps of the one before: nothing; every chunk's records; those taken
 // after the base of the full save numbered as given (CAL-1976), and those of the keys given,
-// whenever they were; or every key's last record.
+// whenever they were; every key's last record; or every key's but those in the folder of the world
+// given, `in_world`.
 enum Keep {
     Nothing
     Spatial
     Since(u64, Set<String>)
     All
+    Without(String)
+}
+
+// Whether `key` names a chunk or saved data of the world whose folder is `world`, such as
+// `dimensions/ridge/arena`. One of a world in a folder inside that isn't its own.
+fn in_world(key: String, world: String) -> bool {
+    if not key.starts_with("{world}/") { return false }
+    return match target_of(key) {
+        some(Target.Chunk(folder, _)) => folder == "{world}/region",
+        some(Target.Entities(folder, _)) => folder == "{world}/entities",
+        some(Target.Poi(folder, _)) => folder == "{world}/poi",
+        some(Target.Saved) => key.starts_with("{world}/data/"),
+        _ => false,
+    }
 }
 
 // Metadata kept in memory per journal key instead of duplicating full compressed payloads in RAM:
@@ -4756,6 +4792,7 @@ impl Journal {
                 Keep.Spatial => spatial(key),
                 Keep.Since(from, keys) => spatial(key) and (m.gen >= from or keys.contains(key)),
                 Keep.All => true,
+                Keep.Without(world) => not in_world(key, world),
             }
             if kept {
                 if m.tick > most {
@@ -4874,7 +4911,8 @@ impl Journal {
         }
         let name = join(self.setup.folder.copy(), "{self.setup.prefix}-{n}.bin")
         let temp = "{name}.tmp"
-        let made = match write_parts(temp.copy(), [(0u64, bytes.copy())], true) {
+        let size = u64(bytes.len())
+        let made = match write_anew(temp.copy(), bytes) {
             ok => match rename_synced(temp.copy(), name.copy()) {
                 ok => true,
                 err(_) => false,
@@ -4905,9 +4943,9 @@ impl Journal {
         self.oldest = oldest
         self.seq = new_seq
         self.batches += new_seq
-        self.bytes += u64(bytes.len())
+        self.bytes += size
         self.syncs += 2
-        self.size = u64(bytes.len())
+        self.size = size
         self.publish()
         self.compact_at = if self.size >= self.setup.max_bytes { self.size + self.setup.max_bytes } else { self.setup.max_bytes }
         for (k, file) in old {
@@ -5135,6 +5173,37 @@ impl Journal {
         }
     }
 
+    /// Lets go of every record in the folder of the world `world`, which is about to be deleted or
+    /// put back to a snapshot: a recovery would write them into it again. The rest is kept, in a
+    /// new journal, and each file before it is gone from the disk. Why not, where one may be left.
+    pub fn forget_world(mut self, world: String) ! String {
+        if not self.active() or self.order.any(|key| in_world(key, world)) {
+            let was = self.active()
+            var lines = List<Entry>()
+            self.last_ok = self.start_file(Keep.Without(world.copy()), false, mut lines)
+            if not self.last_ok {
+                // The file before is whole, so with no room for another the next batch still goes on in it.
+                if was { self.resume() }
+                fail lines[0].message.copy()
+            }
+        }
+        for file in try self.left_behind() {
+            if let why = remove_synced(file) { fail why }
+        }
+    }
+
+    // Opens again the file it wrote before one that couldn't be started, where it's still the newest.
+    fn resume(mut self) {
+        let before = self.current_path.copy() else return
+        let files = journal_files(self.setup.folder.copy(), self.setup.prefix.copy())
+        if files.is_empty() or files[files.len() - 1].1 != before { return }
+        if self.file == none {
+            let ok(f) = open(before) else return
+            self.file = some(f)
+        }
+        self.last_ok = true
+    }
+
     /// Whether the journal currently has an open, synced file holding its recorded metadata and
     /// its most recent open/add/base/prune operation succeeded.
     pub fn active(self) -> bool {
@@ -5192,6 +5261,36 @@ impl Journal {
         self.seq = 0
         release_thread_mem()
     }
+}
+
+// `bytes` as all of the file `name`, synced: what a removal cut short left there may be longer, and
+// its last batches would be read after these.
+fn write_anew(name: String, bytes: own List<u8>) ! FsError {
+    let file = try create(name)
+    if let err(e) = file.write_parts([(0u64, bytes)], true) {
+        close_quietly(file)
+        fail e
+    }
+    try file.close()
+}
+
+/// Every journal of the prefix `prefix` in `folder` removed, as an entity thread's logs once it has
+/// closed, and gone from the disk: why not, where one's still there.
+pub fn remove_logs(folder: String, prefix: String) ! String {
+    for (found, _, file) in try listed_journals(folder) {
+        if found != prefix { continue }
+        if let why = remove_synced(file) { fail why }
+    }
+}
+
+// The journal `file` removed, and gone even if the power's cut right after: moved first to a name
+// no recovery reads and no journal's started under, which syncs the folder. Why not, where it's
+// still there.
+fn remove_synced(file: String) -> String? {
+    let aside = "{file}.gone"
+    if let err(e) = rename_synced(file.copy(), aside.copy()) { return some("{file}: {e}") }
+    forget(aside)
+    return none
 }
 
 /// Every journal in `folder` removed, the entity threads' logs too: a clean stop's, once they've

@@ -323,7 +323,7 @@ Returns 0 on success.
 
 ## world_snapshot
 
-Unloads an empty dynamic Anvil world with a durable save and replaces its single snapshot off-tick. Poll the same call after `pending`. Reopen the world by name after completion. Returns `unsupported` while `rescue-journal` is on, which is the default.
+Unloads an empty dynamic Anvil world with a durable save and replaces its single snapshot off-tick. Poll the same call after `pending`. Reopen the world by name after completion.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -341,7 +341,7 @@ Returns 0 on success.
 
 ## world_rollback
 
-Unloads an empty dynamic Anvil world and restores its snapshot off-tick. Poll the same call after `pending`. Reopen the world by name after completion. Returns `unsupported` while `rescue-journal` is on, which is the default.
+Unloads an empty dynamic Anvil world and restores its snapshot off-tick. Poll the same call after `pending`. Reopen the world by name after completion. After `io_error` its files are as they were.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -359,7 +359,7 @@ Returns 0 on success.
 
 ## world_delete
 
-Unloads and deletes an empty dynamic Anvil world and its snapshot off-tick. Poll the same call after `pending`. The template is unchanged. Returns `unsupported` while `rescue-journal` is on, which is the default.
+Unloads and deletes an empty dynamic Anvil world and its snapshot off-tick. Poll the same call after `pending`. The template is unchanged. After `io_error` its files are as they were.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |

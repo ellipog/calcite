@@ -130,9 +130,17 @@ Hvis du vil klone en mal, setter du `world-templates` i `calcite.properties` til
 
 ### Øyeblikksbilder, rollback og sletting {#snapshots-rollback-and-deletion}
 
-`world_snapshot`, `world_rollback` og `world_delete` virker bare med `rescue-journal=false` i `calcite.properties`. Standardverdien er `true`, og da gir de `unsupported`. Det samme gjelder for en verden i lagringen til en plugin. Serveren må ha laget verdenen selv, fra bunnen av eller fra en mal. En mappe som fantes fra før, gir `conflict`. Det gjør også en verden som er opptatt eller har spillere i seg, og en verden der en annen av disse operasjonene eller en utlasting venter.
+`world_snapshot`, `world_rollback` og `world_delete` gir `unsupported` for en verden i lagringen til en plugin. Serveren må ha laget verdenen selv, fra bunnen av eller fra en mal. En mappe som fantes fra før, gir `conflict`. Det gjør også en verden som er opptatt eller har spillere i seg, og en verden der en annen av disse operasjonene eller en utlasting venter.
 
 Hvert kall gir `pending` til det er ferdig, så gjenta det samme kallet i senere tick. Etterpå er handlet ugyldig. Åpne verdenen igjen etter navn med `world_create` for å få et nytt.
+
+Ved `io_error` går ingenting tapt. En verden som ikke kunne lagres, er fortsatt åpen. En verden der filene ikke kunne endres, er som før, men lukket, så åpne den etter navn for å bruke den videre. Årsaken står i serverloggen. Når en lagring har mislyktes, beholder serveren rescue-journalen til neste oppstart, og fram til da gir disse kallene `io_error`. Det gjør de også så lenge en [lagringsplugin](../../../../../docs/plugins/STORAGE.md) avviser en lagring, til den godtar den.
+
+Kallene er trygge med `rescue-journal=true`, som er standard. Før en verden slettes eller rulles tilbake, fjernes alt journalen har om den. Dermed kan ikke et senere krasj hente verdenen tilbake eller legge nyere chunker inn i den. Hvis serveren krasjer før filene til verdenen er endret, er verdenen slik den var da den ble lukket. Hvis serveren ikke har klart å fjerne en eldre journalfil, gir `world_delete` og `world_rollback` `conflict`, og verdenen forblir åpen. Ved neste fullstendige lagring prøver serveren å fjerne filen igjen.
+
+For å få til dette skriver serveren journalen på nytt uten verdenen, utenfor ticken. På maskinen det ble målt på, tok det omtrent 0,1 sekund for en journal på 32 MiB og opptil ett sekund for 256 MiB, som er størrelsen den pakkes sammen ved som standard. Når CPU-en og disken var opptatt, tok det flere ganger så lang tid. Til det er ferdig, må ticken vente hvis en annen verden lastes ut eller et av disse kallene gjøres for den. Skal du rydde flere verdener, bør du vente til én er ferdig før du begynner på den neste.
+
+Pluginens egne [varige poster](data-and-config.md) blir verken slettet eller rullet tilbake sammen med verdenen. Postene for verdenen og chunkene i den beholdes under navnet på verdenen, så en ny verden med samme navn får dem. Fjern dem du ikke vil ha, før du sletter verdenen eller når den nye er åpen.
 
 ### Lagring {#storage}
 

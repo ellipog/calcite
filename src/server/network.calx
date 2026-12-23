@@ -241,7 +241,7 @@ import server.entity_regions.{EntityRegions, RegionTally}
 import server.crash.{LevelPlace, ServerNow, culprit_of, frames_in}
 import server.i18n.{RescuePruneWait, StoreEvent, journal_kept_unflushed, log_replay_plugin, log_rescue_prune_resumed, log_rescue_prune_waiting, plugin_pack_source, replay_plugin_trust, restart_stores}
 import server.i18n.{anti_xray_layers, log_queue_too_deep, log_sets_too_deep, mspt_anti_xray}
-import server.i18n.{log_boxes_unread, log_plugin_asset_conflict, log_plugin_assets_behind_velocity, log_plugin_resource_pack, plugin_invalid_provider_starts}
+import server.i18n.{log_boxes_unread, log_plugin_asset_conflict, log_plugin_assets_behind_velocity, log_plugin_resource_pack, log_world_delete_failed, log_world_rollback_failed, log_world_snapshot_failed, plugin_invalid_provider_starts}
 import plugin.abi_v1.{BlockBreakCall, BlockNeighborCall, BlockPlaceCall, BlockTickCall, BlockUseCall, BLOCK_CALLBACK_TICK, CALL_KIND_CALLBACK, EntityCollideCall, EntityHurtCall, EntityInteractCall, EntityPhysicsCall, EntityTickCall, REGISTRY_BLOCK, REGISTRY_BLOCK_ENTITY_TYPE}
 import plugin.callbacks.{delay_of, handled as answered_handled}
 import plugin.stats.{SLOT_CALLBACK, SLOT_OTHER}
@@ -251,10 +251,10 @@ import server.suppressed.{Suppressed}
 import server.crash_keeper.{Flush, Keep}
 import server.quarantine.{Held as QuarantineHeld, QUARANTINE_FILE, Quarantine, describe as describe_held, describe_in as describe_held_in, entity_file}
 import server.player_save.{PlayerSaveSnap}
-import server.saving.{Save, Saving, WRITERS as SAVE_WRITERS}
+import server.saving.{Save, SaverFlush, Saving, WRITERS as SAVE_WRITERS}
 import storage.pin.{pin_read}
-import storage.world_templates.{is_managed as managed_anvil, lifecycle as world_folder_lifecycle, mark_managed, publish as publish_template, recover_world, stage_template}
-import storage.rescue.{JournalSetup, LiveJournal, remove_journals}
+import storage.world_templates.{ROLLBACK as WORLD_ROLLBACK, SNAPSHOT as WORLD_SNAPSHOT, is_managed as managed_anvil, lifecycle as world_folder_lifecycle, mark_managed, publish as publish_template, ready as world_folder_ready, recover_world, stage_template}
+import storage.rescue.{JournalSetup, LiveJournal, remove_journals, remove_logs}
 import server.wave_audit.{RegionAudit, WORK_AFTER, WORK_ALONE, WORK_MOBS, WORK_RANDOM, WORK_SCHEDULED, WORK_SPAWNING, WORK_TICK_THREAD, WaveAudit, WaveTiming}
 import server.waypoints.{Beacon, DimBounds, PeerLookup, PeerView, Told, ToldBatch, Waypoints, receives, transmits}
 import std.c.{CLibrary}
@@ -10241,11 +10241,12 @@ pub struct Network {
     anvil_opens: List<OpenRequest> = []
     anvil_worker: AnvilOpens? = none
     anvil_lifecycle: Deque<(u64, u8)> = Deque<(u64, u8)>()
-    anvil_lifecycle_ready: Deque<(u64, u8, String?)> = Deque<(u64, u8, String?)>()
+    anvil_lifecycle_ready: Deque<(u64, u8, (String, String)?)> = Deque<(u64, u8, (String, String)?)>()
     anvil_ready: Deque<(u64, u64, PreparedAnvil)> = Deque<(u64, u64, PreparedAnvil)>()
     anvil_registry: u64 = 0
     anvil_gate_for_test: Receiver<bool>? = none
     anvil_copy_gate_for_test: Receiver<bool>? = none
+    lifecycle_steps_for_test: LifecycleSteps? = none
     unloading_world: usize? = none
     dynamic_handles: Map<usize, u64> = Map<usize, u64>()
     // The trace `debug function` writes as the queue runs, `ExecutionContext.tracer` (CAL-363).
@@ -11132,21 +11133,60 @@ enum PreparedAnvil {
 
 enum AnvilJob {
     Prepare(AnvilOpen)
-    Lifecycle(u64, u8, String, Identifier, Receiver<bool>?)
+    Lifecycle(u64, u8, String, Identifier, Receiver<bool>?, WorldJournal?)
     Stop
+}
+
+// What the rescue journal holds of a closed world that's to be deleted or rolled back: the saver,
+// whose journal has records in the world's folder `world`, and the folder and prefix of its entity
+// thread's own logs.
+struct WorldJournal {
+    saver: SaverFlush
+    world: String
+    rescue: String
+    logs: String
+    // For a test, where it stops after each step till it's told to go on.
+    steps: LifecycleSteps? = none
+}
+
+struct LifecycleSteps {
+    reached: Sender<u8>
+    go: Receiver<bool>
+}
+
+impl WorldJournal {
+    // Lets go of it all before the folder changes, as after a crash it would be written into the
+    // folder again: a deleted world would be back, and a rolled back one have newer chunks. A crash
+    // on the way leaves the world whole, as it was saved before it closed. The logs go after the
+    // saver's records, never before, as a recovery reading those without them puts entities back
+    // (CAL-1945).
+    fn forget(mut self) ! String {
+        self.step(1)
+        if let err(why) = self.saver.forget_world(self.world.copy()) { fail "the rescue journal still holds it: {why}" }
+        self.step(2)
+        if let err(why) = remove_logs(self.rescue.copy(), self.logs.copy()) { fail "the rescue journal still holds its entities: {why}" }
+        self.step(3)
+    }
+
+    fn step(mut self, n: u8) {
+        if let steps = mut self.steps {
+            steps.reached.send(n)
+            _ = steps.go.wait()
+        }
+    }
 }
 
 struct AnvilOpens {
     requests: Sender<AnvilJob>
     replies: Receiver<(u64, u64, PreparedAnvil)>
-    lifecycle: Receiver<(u64, u8, String?)>
+    lifecycle: Receiver<(u64, u8, (String, String)?)>
     thread: Thread
 }
 
 struct AnvilOpenWorker {
     requests: Receiver<AnvilJob>
     replies: Sender<(u64, u64, PreparedAnvil)>
-    lifecycle: Sender<(u64, u8, String?)>
+    lifecycle: Sender<(u64, u8, (String, String)?)>
 }
 
 impl ThreadTask for AnvilOpenWorker {
@@ -11155,12 +11195,12 @@ impl ThreadTask for AnvilOpenWorker {
         var worker = self
         while let next_job = worker.requests.wait() {
             let AnvilJob.Prepare(given) = next_job else {
-                if let AnvilJob.Lifecycle(raw, op, root, name, gate) = next_job {
-                    let why: String? = match world_folder_lifecycle(root, name.namespace, name.path, op, gate) {
+                if let AnvilJob.Lifecycle(raw, op, root, name, gate, journal) = next_job {
+                    let failed: (String, String)? = match AnvilOpenWorker.change_world(root, name, op, gate, journal) {
                         ok => none,
-                        err(problem) => some(problem),
+                        err(why) => some((name.to_string(), why)),
                     }
-                    worker.lifecycle.send((raw, op, why))
+                    worker.lifecycle.send((raw, op, failed))
                     continue
                 }
                 return
@@ -11182,6 +11222,19 @@ impl ThreadTask for AnvilOpenWorker {
         }
     }
 }
+
+impl AnvilOpenWorker {
+    fn change_world(root: String, name: Identifier, op: u8, gate: own Receiver<bool>?, journal: own WorldJournal?) ! String {
+        if let held = journal {
+            var records = held
+            // Nothing's let go of for an operation that can't be done.
+            _ = try world_folder_ready(root.copy(), name.namespace.copy(), name.path.copy(), op)
+            try records.forget()
+        }
+        try world_folder_lifecycle(root, name.namespace, name.path, op, gate)
+    }
+}
+
 /// A hot restart in the server (CAL-909): the restart asked for, and, in the new process, the
 /// connections it's readying to adopt, with no sockets yet.
 struct HotRestart {
@@ -16484,8 +16537,8 @@ impl Network {
                 continue
             }
             let id = self.world.dims[d].id.copy()
-            let slug = if self.journaled_dynamic_anvil.contains(d) { "dynamic-{hashed(id.to_string().to_bytes())}" } else { "{id.namespace}_{id.path}".replace("/", "_").replace("-", "_") }
-            out.push((d, JournalSetup { folder: setup.folder.copy(), level: setup.level.copy(), max_bytes: setup.max_bytes, id: setup.id.copy(), started_ms: setup.started_ms, prefix: "entities-{slug}", locale: setup.locale }))
+            let prefix = if self.journaled_dynamic_anvil.contains(d) { self.dynamic_log(d) } else { "entities-{"{id.namespace}_{id.path}".replace("/", "_").replace("-", "_")}" }
+            out.push((d, JournalSetup { folder: setup.folder.copy(), level: setup.level.copy(), max_bytes: setup.max_bytes, id: setup.id.copy(), started_ms: setup.started_ms, prefix: prefix, locale: setup.locale }))
         }
         return out
     }
@@ -17139,6 +17192,8 @@ impl Network {
             out.push(Save.Data(stopwatches_id(), self.world.stopwatches.pack(self.stopwatch_now())))
         }
         for d in 0..self.world.dims.len() {
+            // A closed world may be deleted, or open again as another level.
+            if self.world.dims[d].inactive { continue }
             let dim = self.world.dims[d].id.copy()
             if let packed = self.guards_to_save(d) { out.push(Save.DimensionData(dim.copy(), guards_id(), packed)) }
             if self.world.dims[d].raids.dirty {
@@ -20458,6 +20513,7 @@ impl WholeTick for Network {
         if self.tick_rate.runs {
             self.world.clocks.tick(self.world.advance_time)
             for d in 0..self.world.dims.len() {
+                if self.world.dims[d].inactive { continue }
                 if let clocks = mut self.world.dims[d].clocks_override {
                     clocks.tick(self.world.advance_time)
                 }
@@ -39809,7 +39865,7 @@ impl Network {
         if self.anvil_worker == none {
             let inbox = Receiver<AnvilJob>()
             let replies = Receiver<(u64, u64, PreparedAnvil)>()
-            let lifecycle = Receiver<(u64, u8, String?)>()
+            let lifecycle = Receiver<(u64, u8, (String, String)?)>()
             let requests_out = inbox.sender()
             let handle = unsafe { Thread.spawn(AnvilOpenWorker { requests: inbox, replies: replies.sender(), lifecycle: lifecycle.sender() }) }
             self.anvil_worker = some(AnvilOpens { requests: requests_out, replies: replies, lifecycle: lifecycle, thread: handle })
@@ -39836,6 +39892,17 @@ impl Network {
         let release = gate.sender()
         self.anvil_copy_gate_for_test = some(gate)
         return release
+    }
+
+    /// Has the next deletion or rollback stop before the rescue journal lets go of the world, 1,
+    /// once the saver's journal has, 2, and once its entity logs are gone, 3: each sent as it's
+    /// reached, till it's told to go on.
+    pub fn step_world_lifecycle_for_test(mut self) -> (Receiver<u8>, Sender<bool>) {
+        let reached = Receiver<u8>()
+        let go = Receiver<bool>()
+        let release = go.sender()
+        self.lifecycle_steps_for_test = some(LifecycleSteps { reached: reached.sender(), go: go })
+        return (reached, release)
     }
 
     pub fn await_world_lifecycle_for_test(mut self) {
@@ -40035,8 +40102,7 @@ impl Network {
         var es = self.take_entities(d)
         es.list.journaling = true
         if let jobs = mut es.jobs {
-            let id = self.world.dims[d].id.to_string()
-            let log = JournalSetup { folder: setup.folder.copy(), level: setup.level.copy(), max_bytes: setup.max_bytes, id: setup.id.copy(), started_ms: setup.started_ms, prefix: "entities-dynamic-{hashed(id.to_bytes())}", locale: setup.locale }
+            let log = JournalSetup { folder: setup.folder.copy(), level: setup.level.copy(), max_bytes: setup.max_bytes, id: setup.id.copy(), started_ms: setup.started_ms, prefix: self.dynamic_log(d), locale: setup.locale }
             jobs.journal(log, "{folder}/entities")
             jobs.base(saving.bases())
             saving.entity_gate(jobs.gate(), some(folder.copy()))
@@ -41157,9 +41223,11 @@ impl Network {
             return
         }
         let live = if self.link.replaying() { STATUS_OK }
-        else if self.dynamic_journal != none or self.shared_provider_dimensions.contains(d) { STATUS_UNSUPPORTED }
+        else if self.shared_provider_dimensions.contains(d) { STATUS_UNSUPPORTED }
         else if self.dynamic_root == none { STATUS_IO_ERROR }
-        else if not managed_anvil(join_path(self.dynamic_root.copy()!, "dimensions/{self.world.dims[d].id.namespace}/{self.world.dims[d].id.path}")) { STATUS_CONFLICT }
+        else if not managed_anvil(join_path(self.dynamic_root.copy()!, self.dim_folder(d))) { STATUS_CONFLICT }
+        // Before the flush, whose work on the world a replay doesn't do where it stays open.
+        else if op != WORLD_SNAPSHOT and not self.journal_alone() { STATUS_CONFLICT }
         else { self.flush_dynamic_world(d) }
         let outcome = if live == STATUS_OK { 0u8 }
         else if live == STATUS_CONFLICT { 1u8 }
@@ -41177,10 +41245,37 @@ impl Network {
         self.anvil_lifecycle.push_last((raw, op))
         if not self.link.replaying() {
             self.start_anvil_worker()
+            let journal: WorldJournal? = if op == WORLD_SNAPSHOT { none } else { self.world_journal(d) }
             if let worker = mut self.anvil_worker {
-                worker.requests.send(AnvilJob.Lifecycle(raw, op, self.dynamic_root.copy()!, self.world.dims[d].id.copy(), self.anvil_copy_gate_for_test.take()))
+                worker.requests.send(AnvilJob.Lifecycle(raw, op, self.dynamic_root.copy()!, self.world.dims[d].id.copy(), self.anvil_copy_gate_for_test.take(), journal))
             }
         }
+    }
+
+    // Whether the rescue folder holds no saver's journal but this server's, where there's one.
+    fn journal_alone(self) -> bool {
+        let setup = self.journal_setup else return true
+        let live = self.dynamic_journal else return true
+        if live.alone(setup.folder.copy()) { return true }
+        // The saver may have been going over to a new file, which it no longer is once it's idle.
+        _ = self.saver_durable()
+        return live.alone(setup.folder.copy())
+    }
+
+    // What the rescue journal holds of the closed world of the level `d`, none without a journal.
+    // It's in the saver's journal and the entity thread's logs alone: the batch `flush_dynamic_world`
+    // had written took every chunk staged for the journal, nothing's staged between that and the
+    // close, and the snapshots kept of unloaded chunks went with the level.
+    fn world_journal(mut self, d: usize) -> WorldJournal? {
+        let steps = self.lifecycle_steps_for_test.take()
+        let setup = self.journal_setup else return none
+        let saving = self.saving else return none
+        return some(WorldJournal { saver: saving.flusher(), world: self.dim_folder(d), rescue: setup.folder.copy(), logs: self.dynamic_log(d), steps: steps })
+    }
+
+    // The prefix of the journals the entity thread of the dynamic world `d` keeps.
+    fn dynamic_log(self, d: usize) -> String {
+        return "entities-dynamic-{hashed(self.world.dims[d].id.to_string().to_bytes())}"
     }
 
     fn settle_world_lifecycle(mut self) {
@@ -41193,9 +41288,14 @@ impl Network {
             if self.link.replaying() {
                 if not self.link.next_world_lifecycle() { return }
             } else {
-                let (done, kind, why) = self.anvil_lifecycle_ready.pop_first() else return
+                let (done, kind, failed) = self.anvil_lifecycle_ready.pop_first() else return
                 assert(done == raw and kind == op)
-                if why != none { outcome = 2 }
+                if let (name, why) = failed {
+                    outcome = 2
+                    // The plugin only gets a status. A replay changes no files, so it can't say this.
+                    let line = if op == WORLD_SNAPSHOT { log_world_snapshot_failed(self.locale, name, why) } else if op == WORLD_ROLLBACK { log_world_rollback_failed(self.locale, name, why) } else { log_world_delete_failed(self.locale, name, why) }
+                    self.logs.push(Entry.error(line).diagnostic())
+                }
             }
             let handle = AbiHandle { raw: raw }
             let recorded = self.link.world_lifecycle(u64(handle.index()), op, outcome, done: true) else return

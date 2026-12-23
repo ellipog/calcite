@@ -2359,18 +2359,18 @@ CALCITE_V1_IMPORT("world_set_weather") int32_t calcite_v1_world_set_weather(uint
  */
 CALCITE_V1_IMPORT("player_selected_slot") int32_t calcite_v1_player_selected_slot(uint64_t ctx, uint64_t player, uint32_t* out);
 /* Unloads an empty dynamic Anvil world with a durable save and replaces its single snapshot
- * off-tick. Poll the same call after `pending`. Reopen the world by name after completion. Returns
- * `unsupported` while `rescue-journal` is on, which is the default. (ID 199)
+ * off-tick. Poll the same call after `pending`. Reopen the world by name after completion. (ID
+ * 199)
  */
 CALCITE_V1_IMPORT("world_snapshot") int32_t calcite_v1_world_snapshot(uint64_t ctx, uint64_t world);
 /* Unloads an empty dynamic Anvil world and restores its snapshot off-tick. Poll the same call
- * after `pending`. Reopen the world by name after completion. Returns `unsupported` while
- * `rescue-journal` is on, which is the default. (ID 200)
+ * after `pending`. Reopen the world by name after completion. After `io_error` its files are as
+ * they were. (ID 200)
  */
 CALCITE_V1_IMPORT("world_rollback") int32_t calcite_v1_world_rollback(uint64_t ctx, uint64_t world);
 /* Unloads and deletes an empty dynamic Anvil world and its snapshot off-tick. Poll the same call
- * after `pending`. The template is unchanged. Returns `unsupported` while `rescue-journal` is on,
- * which is the default. (ID 201)
+ * after `pending`. The template is unchanged. After `io_error` its files are as they were. (ID
+ * 201)
  */
 CALCITE_V1_IMPORT("world_delete") int32_t calcite_v1_world_delete(uint64_t ctx, uint64_t world);
 /* Creates a player ban after a successful global command or scheduled callback, and disconnects

@@ -130,9 +130,17 @@ Para clonar una plantilla, configura `world-templates` en `calcite.properties` c
 
 ### Instantáneas, restauración y eliminación {#snapshots-rollback-and-deletion}
 
-`world_snapshot`, `world_rollback` y `world_delete` solo funcionan con `rescue-journal=false` en `calcite.properties`. Por defecto es `true`, y entonces fallan con `unsupported`, igual que para un mundo en el almacenamiento de un plugin. El mundo tiene que ser uno que haya creado el servidor, desde cero o a partir de una plantilla: una carpeta que ya estaba ahí falla con `conflict`. También falla así un mundo con jugadores o con trabajo en curso, o uno que tiene en espera otra de estas operaciones o una descarga.
+`world_snapshot`, `world_rollback` y `world_delete` fallan con `unsupported` para un mundo en el almacenamiento de un plugin. El mundo tiene que ser uno que haya creado el servidor, desde cero o a partir de una plantilla: una carpeta que ya estaba ahí falla con `conflict`. También falla así un mundo con jugadores o con trabajo en curso, o uno que tiene en espera otra de estas operaciones o una descarga.
 
 Cada una falla con `pending` hasta que termina, así que vuelve a llamar a la misma en ticks posteriores. Después, el handle ya no sirve. Abre otra vez el mundo por nombre con `world_create` para obtener uno nuevo.
+
+Con `io_error` no se pierde nada. Un mundo que no se pudo guardar sigue abierto. Uno cuyos archivos no se pudieron cambiar está como estaba, pero cerrado, así que ábrelo por nombre para seguir usándolo. El motivo está en el registro del servidor. Cuando un guardado ha fallado, el servidor conserva el diario de rescate para el próximo arranque, y hasta entonces estas llamadas dan `io_error`. También lo dan mientras un [plugin de almacenamiento](../../../../../docs/plugins/STORAGE.md) rechace un guardado, hasta que lo acepte.
+
+Son seguras con `rescue-journal=true`, el valor por defecto. Antes de eliminar o restaurar un mundo, el diario descarta lo que guarda de él, así que un cierre inesperado posterior no puede traerlo de vuelta ni escribir en él chunks más recientes. Si el cierre inesperado ocurre antes de que cambien los archivos del mundo, este queda como estaba al cerrarse. Si el servidor no pudo eliminar un archivo más antiguo del diario, `world_delete` y `world_rollback` fallan con `conflict` y dejan el mundo abierto. El siguiente guardado completo vuelve a intentar eliminar ese archivo.
+
+Para ello, el servidor vuelve a escribir el diario sin ese mundo, fuera del tick. En la máquina donde se midió, tardó alrededor de una décima de segundo con un diario de 32 MiB y hasta un segundo con uno de 256 MiB, el tamaño a partir del cual se compacta por defecto. Con la CPU y el disco ocupados tardó varias veces más. Hasta que termina, descargar otro mundo o hacer una de estas llamadas para él hace esperar al tick. Si vas a eliminar o restaurar varios mundos, espera a que termine uno antes de empezar con el siguiente.
+
+Los [registros guardados](data-and-config.md) del propio plugin no se eliminan ni se restauran con el mundo. Los del mundo y sus chunks se conservan bajo el nombre del mundo, así que un mundo nuevo con el mismo nombre los tiene. Elimina los que no quieras antes de eliminar el mundo, o cuando el nuevo ya esté abierto.
 
 ### Almacenamiento {#storage}
 
