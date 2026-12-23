@@ -46,7 +46,7 @@ Calcite サーバーのフォルダ構成はバニラサーバーと同じであ
 | `bug-report-link` | ゲームのポーズ画面に表示されるバグ報告用リンク |
 | `region-file-compression`, `sync-chunk-writes` | リージョンファイルの書き込み方法 |
 | `entity-broadcast-range-percentage` | プレイヤーにエンティティが表示される距離（種別ごとの既定範囲に対する割合） |
-| `max-tick-time` | 1 ティックの遅延がこのミリ秒数を超えるとサーバーを停止し、`crash-reports/` にクラッシュレポートを書き出します。デフォルトは 60000、`-1` で無効 |
+| `max-tick-time` | 1 つのティックがこのミリ秒数を超えて長引くとサーバーを停止し、`crash-reports/` にクラッシュレポートを書き出します。遅れているだけのサーバーは止まりません。デフォルトは 60000、`-1` で無効 |
 | `enable-rcon`, `rcon.port`, `rcon.password` | リモートコンソール。デフォルトは無効で、パスワードが空の間も無効です。ポートは 25575 |
 | `enable-query`, `query.port` | UDP で GameSpy 4 のクエリに応答します。デフォルトは無効。ポートは 25565。プラグインを一覧に載せるかどうかは `calcite.properties` の `query-plugins` で決まります |
 | `management-server-enabled`, `management-server-host`, `management-server-port`, `management-server-secret`, `management-server-allowed-origins`, `status-heartbeat-interval` | 管理サーバー。アドレス（デフォルトは `localhost`）、ポート（0 で空いているポートを選択）、クライアントがサインインに使う 40 文字の英数字（ファイルを最初に書き込むときに生成）、許可する Web オリジン、ステータス通知を送る間隔の秒数（0 で送信しない）を設定します。デフォルトは無効 |

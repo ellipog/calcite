@@ -46,7 +46,7 @@ Qué hace cada ajuste:
 | `bug-report-link` | El enlace que ofrece el menú de pausa del juego para reportar un error |
 | `region-file-compression`, `sync-chunk-writes` | Cómo se escriben los archivos de región |
 | `entity-broadcast-range-percentage` | A qué distancia ven los jugadores las entidades, como porcentaje del alcance de cada tipo |
-| `max-tick-time` | Un tick que se retrasa tantos milisegundos detiene el servidor y guarda un informe de fallo en `crash-reports/`. 60000 por defecto, `-1` lo desactiva |
+| `max-tick-time` | Un tick que tarda tantos milisegundos de más detiene el servidor y guarda un informe de fallo en `crash-reports/`. Un servidor que solo va con retraso sigue en marcha. 60000 por defecto, `-1` lo desactiva |
 | `enable-rcon`, `rcon.port`, `rcon.password` | Consola remota. Desactivada por defecto, y también mientras la contraseña esté vacía. Puerto 25575 |
 | `enable-query`, `query.port` | Responde a consultas GameSpy 4, por UDP. Desactivado por defecto. Puerto 25565. `query-plugins` en `calcite.properties` decide si incluye los plugins |
 | `management-server-enabled`, `management-server-host`, `management-server-port`, `management-server-secret`, `management-server-allowed-origins`, `status-heartbeat-interval` | El servidor de gestión: su dirección, `localhost` por defecto; su puerto, donde 0 elige uno libre; las 40 letras y dígitos con que se identifica un cliente, que se crean al escribir el archivo por primera vez; los orígenes web que se admiten; y los segundos entre los avisos de estado que envía, 0 para no enviar ninguno. Desactivado por defecto |
