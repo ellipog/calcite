@@ -6,8 +6,10 @@ import jrt.classes.{BOOLEAN_ARRAY, BOOLEAN_ARRAYS, SQLEXCEPTION}
 import jrt.data.{Data}
 import jrt.databases.{Database, Next, Origin, Reply, SQLITE_ERROR, SQLITE_OK, Value, new_statement, read_origins, read_reply}
 import jrt.files.{host_path}
+import jrt.jobs.{pause, until}
 import jrt.outside.{SqlAsk}
-import jrt.vm.{Vm}
+import jrt.vm.{Vm, Want}
+import jrt.waits.{SQL_FRAME, WAIT_FRAME}
 import std.text.utf8.{decode_lossy}
 import std.url.{decode}
 
@@ -50,10 +52,14 @@ pub fn is_loaded() -> bool {
     return true
 }
 
-//@ org/sqlite/SQLiteJDBCLoader.getVersion()Ljava/lang/String; = 3.49.1.0
-//@ org/sqlite/core/NativeDB.libversion()Ljava/lang/String; = 3.49.1
-pub fn version(vm: mut Vm, word: str) -> Ref {
-    return vm.new_text(String(word))
+//@ org/sqlite/SQLiteJDBCLoader.getVersion()Ljava/lang/String;
+pub fn version(vm: mut Vm) -> Ref {
+    return vm.new_text("3.49.1.0")
+}
+
+//@ org/sqlite/core/NativeDB.libversion()Ljava/lang/String;
+pub fn libversion(vm: mut Vm, _this: Ref) -> Ref {
+    return vm.new_text("3.49.1")
 }
 
 // Exceptions.
@@ -93,8 +99,19 @@ fn id_of(vm: mut Vm, this: Ref) -> u32 ! Thrown {
 }
 
 fn asked(vm: mut Vm, what: SqlAsk) -> Reply ! Thrown {
+    let is_setting = match what {
+        Set(_, _, _) => true,
+        _ => false,
+    }
     match vm.host.sql(what) {
-        ok(bytes) => return read_reply(bytes),
+        ok(bytes) => {
+            let reply = read_reply(bytes)
+            // One that only met a lock gave none back, so threads that wait for one don't wake each other.
+            if not is_setting and not reply.meets_lock {
+                vm.sql_calls += 1
+            }
+            return reply
+        },
         err(Failed(why)) => fail failed(mut vm, SQLITE_ERROR, why),
         err(Denied(why)) => fail failed(mut vm, SQLITE_ERROR, why),
         err(Missing) => fail failed(mut vm, MISUSE, MISUSE_WORDS),
@@ -184,15 +201,61 @@ pub fn close(vm: mut Vm, this: Ref) ! Thrown {
 
 // The connection.
 
+/// A statement of several that waits for a lock has those before it behind it, and its frame says how
+/// many bytes those are.
 //@ org/sqlite/core/NativeDB._exec_utf8([B)I
+//~ pausable
 pub fn exec(vm: mut Vm, this: Ref, sql: Ref) -> i32 ! Thrown {
+    var done: usize = 0
+    var ends = NOT_WAITING
+    if let f = vm.back_to(SQL_FRAME) {
+        done = usize.wrap(f.prims[0])
+        ends = until(mut vm, 0)
+    }
     let id = try id_of(mut vm, this)
     let text = try byte_array(vm, sql)
-    let reply = try told(mut vm, this, SqlAsk.Run(id, text))
-    if reply.code != SQLITE_OK {
+    loop {
+        let reply = try told(mut vm, this, SqlAsk.Run(id, text[done.min(text.len())..].copy()))
+        if reply.code == SQLITE_OK {
+            return SQLITE_OK
+        }
+        if reply.meets_lock {
+            done += usize(reply.number(0))
+            if ends == NOT_WAITING {
+                ends = try lock_ends(mut vm, id)
+            }
+            match lock_given_back(mut vm, ends) {
+                ok(true) => continue,
+                ok(false) => {},
+                err(e) => fail vm.leave(e, SQL_FRAME, [], [i64.wrap(done)]),
+            }
+        }
         fail last_failed(mut vm, this, reply.code)
     }
-    return SQLITE_OK
+}
+
+// A lock that a connection of another of the plugin's threads has. SQLite waits for one as long as the
+// connection's busy timeout says, asking for it again and again. Here the thread waits, so the other one
+// gets to where it gives the lock back, and asks again once a call to a database has done something.
+
+const NOT_WAITING: i64 = i64.MIN
+
+// When the wait that begins now ends.
+fn lock_ends(vm: mut Vm, id: u32) -> i64 ! Thrown {
+    let reply = try asked(mut vm, SqlAsk.Set(id, BUSY_TIMEOUT, -1))
+    return vm.now_nanos().saturating_add(reply.large(0).saturating_mul(1000000))
+}
+
+fn something_ran(vm: mut Vm, _on: Ref, n: i64) -> bool {
+    vm.touch()
+    return vm.sql_calls != n
+}
+
+// Waits for that, and says whether it was before the time was up.
+//~ pausable
+fn lock_given_back(vm: mut Vm, ends: i64) -> bool ! Thrown {
+    let calls = vm.sql_calls
+    return try pause(mut vm, Want { what: "a statement on a database that another thread has locked", check: something_ran, n: calls, until: ends, breaks: false })
 }
 
 //@ org/sqlite/core/NativeDB.errmsg()Ljava/lang/String;
@@ -220,7 +283,7 @@ pub fn total_changes(vm: Vm, this: Ref) -> i64 {
 //@ org/sqlite/core/NativeDB.busy_timeout(I)V
 pub fn busy_timeout(vm: mut Vm, this: Ref, ms: i32) ! Thrown {
     let id = try id_of(mut vm, this)
-    _ = try told(mut vm, this, SqlAsk.Set(id, BUSY_TIMEOUT, i64(ms)))
+    _ = try told(mut vm, this, SqlAsk.Set(id, BUSY_TIMEOUT, i64(ms.max(0))))
 }
 
 /// Stops the statements that are under way: their next step fails.
@@ -247,14 +310,14 @@ pub fn limit(vm: mut Vm, this: Ref, which: i32, value: i32) -> i32 ! Thrown {
 
 /// Whether connections to one file have one cache, which changes nothing but how much memory they take.
 //@ org/sqlite/core/NativeDB.shared_cache(Z)I
-pub fn shared_cache(on: bool) -> i32 {
+pub fn shared_cache(_this: Ref, on: bool) -> i32 {
     _ = on
     return SQLITE_OK
 }
 
 /// Extensions are native libraries, so SQL can't load one, and only that can be asked for.
 //@ org/sqlite/core/NativeDB.enable_load_extension(Z)I
-pub fn enable_load_extension(on: bool) -> i32 {
+pub fn enable_load_extension(_this: Ref, on: bool) -> i32 {
     return if on { SQLITE_ERROR } else { SQLITE_OK }
 }
 
@@ -290,10 +353,21 @@ pub fn restore(vm: mut Vm, this: Ref, name: Ref, file: Ref, listener: Ref, wait:
 // Statements. A statement's number is the server's, which Java takes for its address.
 
 //@ org/sqlite/core/NativeDB.prepare_utf8([B)J
+//~ pausable
 pub fn prepare(vm: mut Vm, this: Ref, sql: Ref) -> i64 ! Thrown {
+    var ends = if let f = vm.back_to(WAIT_FRAME) { f.prims[0] } else { NOT_WAITING }
     let id = try id_of(mut vm, this)
     let text = try byte_array(vm, sql)
-    let reply = try told(mut vm, this, SqlAsk.Prepare(id, text))
+    var reply = try told(mut vm, this, SqlAsk.Prepare(id, text.copy()))
+    while reply.meets_lock {
+        if ends == NOT_WAITING {
+            ends = try lock_ends(mut vm, id)
+        }
+        if not (try lock_given_back(mut vm, ends)) {
+            break
+        }
+        reply = try told(mut vm, this, SqlAsk.Prepare(id, text.copy()))
+    }
     if reply.code != SQLITE_OK {
         fail last_failed(mut vm, this, reply.code)
     }
@@ -307,21 +381,35 @@ pub fn prepare(vm: mut Vm, this: Ref, sql: Ref) -> i64 ! Thrown {
 }
 
 //@ org/sqlite/core/NativeDB.step(J)I
+//~ pausable
 pub fn step(vm: mut Vm, this: Ref, at: i64) -> i32 ! Thrown {
-    var next = Next.Gone
-    if let Sql(d) = mut vm.objects[this.page()].value[this.slot()].data {
-        next = d.value.step(at)
-    }
-    match next {
-        Gone => fail finalized(mut vm),
-        Is(code) => return code,
-        Ask(values) => {
-            let reply = try asked(mut vm, SqlAsk.Step(u32.wrap(at), values.copy(), ROWS_AT_ONCE))
-            if let Sql(d) = mut vm.objects[this.page()].value[this.slot()].data {
-                return d.value.stepped(at, reply)
-            }
-            return MISUSE
-        },
+    var ends = if let f = vm.back_to(WAIT_FRAME) { f.prims[0] } else { NOT_WAITING }
+    loop {
+        var next = Next.Gone
+        var id: u32 = 0
+        if let Sql(d) = mut vm.objects[this.page()].value[this.slot()].data {
+            next = d.value.step(at)
+            id = d.value.id
+        }
+        match next {
+            Gone => fail finalized(mut vm),
+            Is(code) => return code,
+            Ask(values) => {
+                let reply = try asked(mut vm, SqlAsk.Step(u32.wrap(at), values.copy(), ROWS_AT_ONCE))
+                if reply.meets_lock {
+                    if ends == NOT_WAITING {
+                        ends = try lock_ends(mut vm, id)
+                    }
+                    if try lock_given_back(mut vm, ends) {
+                        continue
+                    }
+                }
+                if let Sql(d) = mut vm.objects[this.page()].value[this.slot()].data {
+                    return d.value.stepped(at, reply)
+                }
+                return MISUSE
+            },
+        }
     }
 }
 

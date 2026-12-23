@@ -4,10 +4,12 @@
 import code.{start}
 import jrt.base.{NULL, Ref, Thrown}
 import jrt.charsets.{byte_array, new_byte_array}
-import jrt.classes.{BOOLEAN_ARRAYS, OBJECT, SQLEXCEPTION}
+import jrt.classes.{BOOLEAN_ARRAYS, OBJECT, PACKAGE, SQLEXCEPTION, THREAD}
+import jrt.jobs.{run_due}
 import jrt.outside.{FileError, SqlAsk}
 import jrt.sql.{get_code, init_code}
 import jrt.sqlite
+import jrt.threads.{thread_init_both, thread_run, thread_sleep, thread_start}
 import jrt.vm.{MESSAGE, Vm}
 import plugin.sql_engine.{Engine, SqlAsk as ServerAsk}
 import std.fs.{exists, remove_dir_all, temp_dir}
@@ -62,11 +64,95 @@ fn main() {
     columns(mut vm)
     copies(mut vm)
     addresses(mut vm)
+    locks(mut vm)
     assert(exists(join(folder, "homes.db")))
     let server = unsafe { Global<Server>.take() }
     assert(server != none)
     remove_dir_all(folder)!
     println("sqlite: all passed")
+}
+
+// A thread of the plugin's, by its name: `holds` has the database for 100 ms, and `asks` runs into that.
+fn job(vm: mut Vm, o: Ref) ! Thrown {
+    if vm.is_a(o, THREAD) {
+        try thread_run(mut vm, o)
+        return
+    }
+    let db = vm.peek_r(o, 1)
+    if vm.text(vm.peek_r(o, 0))! == "asks" {
+        let text = sql(mut vm, "select v from l; insert into l values ('asked')")
+        _ = try sqlite.exec(mut vm, db, text)
+        vm.host.done.push("asked")
+        return
+    }
+    if vm.back_to(1) == none {
+        exec(mut vm, db, "begin immediate; insert into l values ('held')")
+        vm.host.done.push("held")
+    }
+    if let err(e) = thread_sleep(mut vm, 100) {
+        fail vm.leave(e, 1, [], [])
+    }
+    exec(mut vm, db, "commit")
+    vm.host.done.push("given back")
+}
+
+fn begin(vm: mut Vm, what: str, db: Ref) {
+    let o = vm.new_object(PACKAGE)
+    let name = t(mut vm, what)
+    vm.put_r(o, 0, name)
+    vm.put_r(o, 1, db)
+    let thread = vm.new_object(THREAD)
+    thread_init_both(mut vm, thread, o, name)!
+    thread_start(mut vm, thread)!
+}
+
+// Two connections to one file: SQLite waits for a lock as long as the busy timeout says, and the thread
+// that has it goes on meanwhile.
+fn locks(vm: mut Vm) {
+    vm.classes[usize.wrap(PACKAGE)].refs = 2
+    vm.hooks.run = job
+    vm.pausable = vm.hooks
+    let a = open(mut vm, "locks.db")!
+    let b = open(mut vm, "locks.db")!
+    exec(mut vm, a, "create table l (v text)")
+    sqlite.busy_timeout(mut vm, b, 3000)!
+    begin(mut vm, "holds", a)
+    begin(mut vm, "asks", b)
+    for _ in 0..5 {
+        vm.host.clock += 50
+        let now = vm.host.now_millis()
+        run_due(mut vm, now)
+        vm.host.done.push("-")
+    }
+    is(vm.host.done.join(" "), "held - given back asked - - - -", "one waits for the other")
+    vm.host.done.clear()
+
+    // The server's own thread waits too, with the others getting on, and the tick isn't held up.
+    let write = prepare(mut vm, b, "insert into l values ('stepped')")
+    begin(mut vm, "holds", a)
+    vm.host.clock += 50
+    let now = vm.host.now_millis()
+    run_due(mut vm, now)
+    assert(sqlite.step(mut vm, b, write)! == 101)
+    is(vm.host.done.join(" "), "held given back", "and here it's stepped")
+    vm.host.done.clear()
+
+    // Not for longer than its timeout, and not at all without one.
+    for (timeout, waits) in [(60, 60i64), (0, 0)] {
+        exec(mut vm, a, "begin immediate")
+        sqlite.busy_timeout(mut vm, b, timeout)!
+        _ = sqlite.reset(mut vm, b, write)!
+        let from = vm.now_millis()
+        assert(sqlite.step(mut vm, b, write)! == 5 and vm.now_millis() - from == waits, "it waited {vm.now_millis() - from} ms")
+        let said = sqlite.errmsg(mut vm, b)
+        is(vm.text(said)!, "database is locked", "what it says")
+        exec(mut vm, a, "commit")
+    }
+    let all = prepare(mut vm, a, "select group_concat(v) from l")
+    assert(sqlite.step(mut vm, a, all)! == 100)
+    is(words(mut vm, a, all, 0), "held,asked,held,stepped", "all the rows")
+    sqlite.close(mut vm, a)!
+    sqlite.close(mut vm, b)!
 }
 
 fn told(vm: mut Vm, e: Thrown) -> String {
