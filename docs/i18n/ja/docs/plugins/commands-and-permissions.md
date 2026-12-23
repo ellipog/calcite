@@ -96,7 +96,7 @@ pub fn ping(ctx: GlobalCtx, src: Source, target: Player?) -> Text ! Text {
 | `arg_parsed<T>(cmd, name)` | `T.parse_arg` で読み取ったプラグイン独自の引数。 |
 | `need(value, name)` | 値。必須の引数がない場合は「missing argument」という失敗。 |
 | `reply(ctx, text, failure)` | 送信者に `text` を送ります。`failure` が true の場合は赤字です。 |
-| `suggest(ctx, options)` | 補完要求に応答します。先頭の 256 個の候補が送られます。 |
+| `suggest(ctx, options)` | 補完要求に応答します。先頭の 256 個の候補が送られ、引数全体を置き換えます。`greedy` の引数の後ろの単語を補完するには、`options` と、その単語より前の UTF-16 単位の数 `from` を持つコンパウンドを出力に設定します。 |
 | `command_spec(path, args, optional_from, permission, scope)` | `command_register` が受け取る仕様を組み立てます。各引数は `arg_spec` で組み立てます。 |
 
 `arg_` で始まるヘルパーは、指定されなかった引数には `none` を返し、その型として読み取れない引数には `Text` で失敗します。
@@ -112,6 +112,9 @@ pub fn ping(ctx: GlobalCtx, src: Source, target: Player?) -> Text ! Text {
 | `optional_from` | 省略できる最初の引数のインデックス。省略できる引数がなければ引数の数。 |
 | `permission` | 必要なノード、または空の文字列。 |
 | `scope` | プレイヤーだけがそのリージョンで実行するなら `"region"`、グローバルインスタンスで実行し、コンソールと RCON も実行できるようにするなら `"global"`。 |
+| `replace` | `whole_world` を持つプラグイン用の bool。Bukkit プラグインのコマンドと同じく、バニラにその名前があっても `/<name>` を使います。そのときバニラのコマンドは `/minecraft:<name>` になり、関数からは以前のまま使えます。Calcite 自身の名前は使えません。 |
+
+コマンドの呼び出しが `COMMAND_ANSWER_UNKNOWN` を返すと、送信者にはそのコマンドがないことになり、未知のコマンドに対するサーバー自身の返答が届きます。
 
 各引数には `name` と `parser`、省略可能な `props` があり、`suggest: "ask_server"` を付けるとプラグインが補完候補を提示します。パーサーはバニラのものです：`angle`、`block_pos`、`block_state`、`bool`、`column_pos`、`component`、`dimension`、`double`、`entity`、`float`、`game_profile`、`gamemode`、`greedy_string`、`hex_color`、`integer`、`item_stack`、`long`、`message`、`nbt_compound_tag`、`nbt_tag`、`objective`、`quoted_string`、`resource`、`resource_location`、`rotation`、`swizzle`、`team`、`uuid`、`vec2`、`vec3`、`word`。
 

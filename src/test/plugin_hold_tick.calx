@@ -1,0 +1,332 @@
+/// A plugin granted `hold_tick` (CAL-2839), natively and on Wasmtime: a call many times slower than
+/// the tick budget finishes and does what it asked, and the log says how long the server waited; one
+/// that never ends is still stopped, in time for the hang restart; what it holds up between two ticks
+/// counts in the next; and a plugin beside it keeps the budget it had. In strict mode it takes a grant
+/// or trust, and the operator is told what it means to leave it out. It may have 512 MiB of memory where
+/// another has 256, and each is told what it has.
+module test.plugin_hold_tick
+
+import plugin.abi_v1.{CAP_HOLD_TICK}
+import plugin.capabilities.{Budgets, DEFAULT_HEAP_MB, HOLD_HEAP_MB, Policy, WASM_STACK, capability_bit}
+import plugin.data_folder.{TICK_WAIT_NS}
+import plugin.isolation.{Budget, FRAME_BACKSTOP_NS, Guard, HOLD_START_NS, HOLD_TICK_MS, backstop_ns, hang_limit, hold_start_ns, hold_tick_ms, tick_wait_ns}
+import plugin.loader.{Notice, PluginHost, Settings}
+import plugin.notices.{entries, why}
+import plugin.wasm.{WasmConfig}
+import protocol.chat.{ServerboundChatCommand}
+import protocol.play.{ClientboundSystemChat}
+import protocol.state.{State}
+import protocol.wire.{Reader}
+import server.i18n.{Locale}
+import std.crypto.{RsaKey}
+import std.env.{variable}
+import std.fs.{copy_dir_all, make_dir_all, remove_dir_all, temp_dir}
+import std.net.{Net}
+import std.path.{join}
+import std.time.{Instant}
+import test.support.hostile.{Rig, load_vanilla_data, open_server, packet, stopped}
+import test.support.plugin_fixture.{build_plugin, fixture_runtimes, run_child}
+
+// Both plugins' code but for the name.
+const SPINS: str = #"
+import calcite.{GlobalCtx}
+import calcite.attrs.{command, plugin}
+import calcite.kit.{Text}
+
+@plugin(id: "NAME", api: "1.20")
+pub struct Spins {
+    spin: Spin
+    forever: Forever
+    quick: Quick
+    fill: Fill
+    limits: Limits
+}
+
+fn turn(times: i64) -> i64 {
+    var n: i64 = 1
+    for i in 0i64..times { n = (n * 6364136223846793005 + i) ^ (n >> 7) }
+    return n | 1
+}
+
+@command("spin")
+pub fn spin(ctx: GlobalCtx, millions: i64) -> Text ! Text {
+    let n = turn(millions * 1000000)
+    return Text.plain("spun {n != 0} at {try ctx.server_tick() > 0}")
+}
+
+@command("forever")
+pub fn forever(ctx: GlobalCtx) -> Text ! Text {
+    var n: i64 = 1
+    while n != 0 { n = turn(1000) }
+    return Text.plain("never {try ctx.server_tick()}")
+}
+
+@command("quick")
+pub fn quick(ctx: GlobalCtx) -> Text ! Text {
+    return Text.plain("quick at {try ctx.server_tick() > 0}")
+}
+
+@command("limits")
+pub fn limits(ctx: GlobalCtx) -> Text ! Text {
+    let has = try ctx.plugin_limits()
+    return Text.plain("limits {has.memory_bytes >> 20} {has.stack_bytes}")
+}
+
+/// Takes `mib` MiB of memory.
+@command("fill")
+pub fn fill(ctx: GlobalCtx, mib: i32) -> Text ! Text {
+    var all = List<List<u64>>()
+    for i in 0..mib {
+        var one: List<u64> = [u64.wrap(i)]
+        one.reserve(131072)
+        all.push(one)
+    }
+    var sum: u64 = 0
+    for one in all { sum += one[0] }
+    return Text.plain("filled {all.len()} {sum > 0} {try ctx.server_tick() > 0}")
+}
+"#
+
+// How long the slow plugin may take in this test, so its endless call ends soon.
+const HOLD_MS: i32 = 1500
+// How long it may have held the tick up and still start another call: under what a line in the log takes.
+const HOLD_START: u64 = 40000000
+
+fn started(dir: String, runtime: String) -> Rig {
+    var vanilla = load_vanilla_data()
+    vanilla.world.settings.command_spam_threshold_seconds = 0
+    var settings = Settings { dir: join(dir.copy(), "plugins"), cache: join(dir.copy(), "cache"), reports: join(dir.copy(), "reports"), universe: dir.copy(), trusted: [String("slow"), String("plain")], hold_ms: HOLD_MS, hold_start_ns: HOLD_START }
+    settings.wasm = if runtime == "wasm" { some(WasmConfig { allow_download: true }) } else { none }
+    var host = PluginHost.start(settings, [])
+    for n in host.take_notices() {
+        if let Notice.Refused(id, problem) = n { panic("{id}: {why(problem, Locale.En)}") }
+    }
+    assert(host.plugins.len() == 2 and host.plugins[0].runtime == runtime)
+    host.bind_registries(vanilla.registries.copy())
+    let net = Net.new()!
+    var srv = open_server(vanilla, net, RsaKey.generate(1024), join(dir, "world"), true)
+    srv.install_plugins(host)
+    let port = srv.listen("127.0.0.1", 0)!
+    return Rig { net: net, server: srv, port: port, clients: [], now: 0, loud: false }
+}
+
+struct Heard {
+    faults: List<String> = []
+    held: List<(String, u64, u64, String, u64)> = []
+}
+
+fn heard(rig: mut Rig) -> Heard {
+    var out = Heard {}
+    if let d = mut rig.server.driver.value {
+        for n in d.host.take_notices() {
+            match n {
+                Notice.Faulted(f) => out.faults.push("{f.plugin} {f.message}"),
+                Notice.HeldTick(id, ticks, all, handler, longest) => out.held.push((id.copy(), ticks, all, handler.copy(), longest)),
+                _ => {},
+            }
+        }
+    }
+    return out
+}
+
+fn run(rig: mut Rig, at: usize, line: String) -> List<String> {
+    rig.clients[at].command_packets = some([])
+    rig.send(at, packet(ServerboundChatCommand { command: line.copy() }, State.Play))
+    rig.tick_n(2)
+    var got = List<String>()
+    for (name, body) in rig.clients[at].command_packets.take() ?? List<(String, List<u8>)>() {
+        if name != "system_chat" { continue }
+        var r = Reader.new(body.copy())
+        got.push(ClientboundSystemChat.read(mut r)!.content.to_json())
+    }
+    return got
+}
+
+// Where the operator says nothing, the slow plugin may take 512 MiB of memory, and no more. The other
+// has 256.
+fn memory(dir: String) {
+    var rig = started(dir, "wasm")
+    rig.tick_n(2)
+    _ = heard(mut rig)
+    let fits = typed(mut rig, "slow:fill 400")
+    assert(fits.contains("filled 400 true true"), "400 MiB: {fits}, {heard(mut rig).faults}")
+    let much = typed(mut rig, "slow:fill 550")
+    let full = heard(mut rig)
+    assert(not much.contains("filled") and full.faults.len() == 1 and full.faults[0].contains("512 MiB"), "550 MiB: {much}, {full.faults}")
+    let more = typed(mut rig, "plain:fill 300")
+    let other = heard(mut rig)
+    assert(not more.contains("filled") and other.faults.len() == 1 and other.faults[0].contains("256 MiB"), "300 MiB: {more}, {other.faults}")
+    stopped(mut rig)
+    if let d = mut rig.server.driver.value { d.host.shutdown() }
+    println("a wasm plugin has 256 MiB, and one that may be slow 512")
+}
+
+// What the server answers `line` from RCON, which it runs at once.
+fn typed(rig: mut Rig, line: String) -> String {
+    rig.server.rcon(line)
+    return rig.server.rcon_reply()
+}
+
+fn exercise(dir: String, runtime: String) {
+    var rig = started(dir, runtime)
+    let ann = rig.join("Ann")
+    _ = heard(mut rig)
+    // Each is told what it has. A native one runs on the server's own stack.
+    let stack = if runtime == "wasm" { WASM_STACK } else { 0 }
+    for (line, wanted) in [("slow:limits", "limits 512 {stack}"), ("plain:limits", "limits 256 {stack}")] {
+        let said = typed(mut rig, String(line))
+        assert(said.contains(wanted), "{line}: {said}, not {wanted}")
+    }
+
+    // Enough turns to hold the server for over a tick on this machine, whatever its speed, and far
+    // past the budget and the fuel another plugin has.
+    var millions: i64 = 60
+    var said = List<String>()
+    var told = Heard {}
+    var took: u64 = 0
+    while told.held.is_empty() {
+        assert(millions < 4000, "nothing held the server up: {said}, {took} ns")
+        let start = unsafe { Instant.now() }
+        said = run(mut rig, ann, "slow:spin {millions}")
+        took = unsafe { Instant.now() }.nanos_since(start)
+        told = heard(mut rig)
+        assert(told.faults.is_empty() and said.any(|l| l.contains("spun true at true")), "a slow call finishes: {told.faults}, {said}")
+        millions *= 2
+    }
+    let (id, ticks, all, handler, longest) = told.held[0]
+    assert(id == "slow" and ticks == 1 and all >= 50 and handler == "command" and longest <= all and all * 1000000 <= took, "what the log says: {id} {ticks} {all} {handler} {longest}, {took} ns")
+    let shown = entries(Notice.HeldTick(id.copy(), ticks, all, handler.copy(), longest), Locale.En, 60)
+    assert(shown[0].message == "Plugin slow held the server up for {all} ms in one tick. Its longest call was command, {longest} ms.", shown[0].message)
+    // Ten seconds go by before the next line, which counts what it held up meanwhile.
+    _ = run(mut rig, ann, "slow:spin {millions / 2}")
+    _ = run(mut rig, ann, "slow:spin {millions / 2}")
+    assert(heard(mut rig).held.is_empty(), "no second line at once")
+    rig.tick_n(200)
+    let later = heard(mut rig)
+    assert(later.held.len() == 1 and later.held[0].1 == 2, "one line for both later: {later.held.len()}")
+
+    // The plugin beside it is stopped where it always was.
+    let refused = run(mut rig, ann, "plain:spin {millions / 2}")
+    let stopped_one = heard(mut rig)
+    assert(not refused.any(|l| l.contains("spun")) and stopped_one.faults.len() == 1 and stopped_one.faults[0].contains("ran past its 10 ms budget") and stopped_one.held.is_empty(), "the other plugin's budget is as it was: {refused}, {stopped_one.faults}")
+    assert(run(mut rig, ann, "slow:quick").any(|l| l.contains("quick at true")), "the slow one goes on")
+
+    // What it holds up between two ticks, for a command from RCON, counts in the next one, as the hang
+    // guard hears from the server only once that's over.
+    rig.server.sweep(rig.now)
+    let between = typed(mut rig, "slow:spin {millions / 2}")
+    assert(between.contains("spun true at true"), between)
+    rig.tick()
+    let early = typed(mut rig, "slow:quick")
+    assert(not early.contains("quick at"), "a second call before the hang guard heard: {early}")
+    rig.server.sweep(rig.now)
+    rig.tick()
+    let next = typed(mut rig, "slow:quick")
+    assert(next.contains("quick at true"), "the next tick has its own time: {next}")
+    let waited = heard(mut rig)
+    assert(waited.faults.is_empty(), "waiting for a turn is no fault: {waited.faults}")
+
+    // One that never ends is stopped, and the server goes on.
+    let start = unsafe { Instant.now() }
+    _ = run(mut rig, ann, "slow:forever")
+    let ended = unsafe { Instant.now() }.secs_since(start)
+    let endless = heard(mut rig)
+    assert(endless.faults.len() == 1 and endless.faults[0].starts_with("slow ran past its {HOLD_MS} ms budget"), "an endless call is a fault: {endless.faults}")
+    // On a busy machine that takes longer than its limit, but the hang restart comes after 25 seconds.
+    assert(ended < 20.0, "it was stopped after {ended} s")
+    let before = rig.game_time()
+    rig.tick_n(5)
+    assert(rig.game_time() > before, "the server goes on")
+    stopped(mut rig)
+    if let d = mut rig.server.driver.value { d.host.shutdown() }
+    println("{runtime} waits for a slow plugin, and stops an endless one")
+}
+
+// What the operator's settings and strict mode make of it.
+fn policy() {
+    assert(capability_bit("hold_tick") == some(CAP_HOLD_TICK))
+    let bit = 1u64 << u64(CAP_HOLD_TICK)
+    let usual = Policy.parse("[plugins.named]\ntick-budget-ms = 40\n[plugins.no]\ndeny = [\"hold_tick\"]", [], Budgets {})!
+    let given = usual.decide("homes", ["hold_tick"])
+    assert(given.granted == bit and given.auto_elevated == ["hold_tick"], "granted on request, and said so")
+    let b = usual.budgets_with("homes", given.granted, 5000)
+    assert(b.holds and b.tick_ms == 5000 and b.frame_limit_ms() == 20 and b.worldgen_ms == 500, "five seconds of a tick and nothing else")
+    let named = usual.budgets_with("named", bit, 5000)
+    assert(named.holds and named.tick_ms == 40, "the operator's own limit counts")
+    // Twice the memory too, unless the operator said how much, for it or for every plugin.
+    assert(b.heap_mb == HOLD_HEAP_MB and usual.budgets_with("homes", 0, 5000).heap_mb == DEFAULT_HEAP_MB, "512 MiB in place of 256")
+    let sized = Policy.parse("[plugins.homes]\nheap-mb = 256", [], Budgets {})!
+    assert(sized.budgets_with("homes", bit, 5000).heap_mb == 256 and sized.budgets_with("other", bit, 5000).heap_mb == HOLD_HEAP_MB, "its own heap-mb counts")
+    for mb in [64, 1024] {
+        assert(Policy.parse("", [], Budgets { heap_mb: mb })!.budgets_with("homes", bit, 5000).heap_mb == mb, "plugin-heap-mb = {mb} counts")
+    }
+    assert(usual.decide("no", ["hold_tick"]).granted == 0 and not usual.budgets_with("no", 0, 5000).holds and usual.budgets_with("no", 0, 5000).tick_ms == 10, "a deny leaves the usual budget")
+    let strict = Policy.parse("[plugins.homes]\ngrant = [\"hold_tick\"]", ["known"], Budgets {}, true)!
+    assert(strict.decide("homes", ["hold_tick"]).granted == bit and strict.decide("known", ["hold_tick"]).granted == bit, "a grant or trust in strict mode")
+    assert(strict.decide("other", ["hold_tick"]).denied == ["hold_tick"], "and nobody else")
+    let told = entries(Notice.MayStop("other", 10), Locale.En, 60)
+    assert(told[0].message.contains("other may stop working") and told[0].message.contains("over 10 ms") and told[0].message.contains("grant hold_tick"), told[0].message)
+
+    // Below the hang restart, whatever it's set to: the time, half as long again on a busy machine,
+    // and what the files of the data folder may take.
+    assert(hold_tick_ms(25) == HOLD_TICK_MS and hold_tick_ms(0) == HOLD_TICK_MS and hold_tick_ms(600) == HOLD_TICK_MS and hold_tick_ms(3) == 600)
+    assert(hold_start_ns(25) == HOLD_START_NS and hold_start_ns(0) == HOLD_START_NS and tick_wait_ns(25) == TICK_WAIT_NS and tick_wait_ns(0) == TICK_WAIT_NS)
+    for seconds in 1..=120 {
+        let longest = u64.wrap(hold_tick_ms(seconds)) * 1500000 + hold_start_ns(seconds) + tick_wait_ns(seconds)
+        assert(longest * 100 <= u64.wrap(seconds) * 1000000000 * 95, "crash-hang-seconds = {seconds}: plugins may hold the server up for {longest} ns")
+    }
+    // `max-tick-time` ends the server as well, where that's less, and is in milliseconds.
+    assert(hang_limit(30, 60000) == 30 and hang_limit(30, 5000) == 5 and hang_limit(30, 0) == 30 and hang_limit(30, -1) == 30)
+    assert(hang_limit(0, 5000) == 5 and hang_limit(0, 0) == 0 and hang_limit(30, 200) == 1 and hold_tick_ms(hang_limit(30, 5000)) == 1000)
+    var g = Guard.new("held", Budgets { tick_ms: 5000, frame_ms: some(20), holds: true }, 5, 60, native: false)!
+    assert(g.backstop_left_ns(Budget.Tick) == 7500000000 and g.backstop_left_ns(Budget.Client) == 7500000000)
+    var other = Guard.new("other", Budgets {}, 5, 60, native: false)!
+    assert(other.backstop_left_ns(Budget.Tick) == backstop_ns(10000000))
+    // A translator's frames have the second any plugin's have, and not half as long again as 20 ms.
+    assert(g.backstop_left_ns(Budget.Frame) == FRAME_BACKSTOP_NS and g.backstop_left_ns(Budget.InboundFrame) == FRAME_BACKSTOP_NS)
+    // A call for what a client sent keeps the longer clock too, once it's begun (CAL-2135).
+    assert(g.call_limits(Budget.Client, 5000) == (5000000000, 7500000000) and other.call_limits(Budget.Client, 10) == (10000000, backstop_ns(10000000)))
+    // The tick's deadline stops the others' calls, never its.
+    g.new_tick(1)
+    other.new_tick(1)
+    assert(g.call_cutoff_ns(Budget.Tick) == 0 and g.call_ms(Budget.Tick) == 5000 and other.call_ms(Budget.Tick) == 0)
+    // Once such plugins have held the tick for long enough, its next call waits for the next one.
+    g.waits = true
+    assert(g.call_ms(Budget.Tick) == 0 and g.call_ms(Budget.Client) == 0 and g.call_ms(Budget.Load) == i64(HOLD_TICK_MS))
+    g.new_tick(0)
+    assert(g.call_ms(Budget.Tick) == 5000)
+}
+
+pub fn main() {
+    if let dir = variable("CALCITE_HOLD_TICK_DIR") {
+        exercise(dir, "native")
+        return
+    }
+    policy()
+    let prebuilt = variable("CALCITE_HOLD_TICK_FIXTURES")
+    let publish = "CALCITE_BUILD_HOLD_TICK_FIXTURES"
+    for runtime in fixture_runtimes(prebuilt.copy(), publish, ["slow", "plain"]) {
+        let dir = temp_dir()!
+        let plugins = join(dir.copy(), "plugins")
+        if let root = prebuilt {
+            copy_dir_all(join(root, String(runtime)), plugins.copy())!
+        } else {
+            let wasm = runtime == "wasm"
+            assert(build_plugin(dir.copy(), "slow", SPINS.replace("NAME", "slow"), "\"commands\", \"hold_tick\"", wasm, "1.20"), "building slow needs calx")
+            assert(build_plugin(dir.copy(), "plain", SPINS.replace("NAME", "plain"), "\"commands\"", wasm, "1.20"), "building plain needs calx")
+        }
+        if let root = variable(publish) {
+            make_dir_all(root.copy())!
+            copy_dir_all(plugins, join(root, String(runtime)))!
+            remove_dir_all(dir)!
+        } else if runtime == "native" {
+            // A native plugin's library stays with the process that loaded it.
+            run_child("plugin_hold_tick", "CALCITE_HOLD_TICK_DIR", dir)
+        } else {
+            exercise(dir.copy(), String(runtime))
+            memory(dir.copy())
+            remove_dir_all(dir)!
+        }
+    }
+    println("ok")
+}

@@ -34,7 +34,7 @@ Finner en annen plugins tjeneste ut fra et versjonskrav.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 95 | 1.0 | region, global, net | `messaging` | `services` | versjonsuavhengig |
+| 95 | 1.0 | region, global, net, server | `messaging` | `services` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_service_lookup(uint64_t ctx, const uint8_t* plugin_ptr, size_t plugin_len, const uint8_t* name_ptr, size_t name_len, const uint8_t* version_ptr, size_t version_len, uint64_t* out);
@@ -54,7 +54,7 @@ Kaller en funksjon i en annen plugins tjeneste i konteksten til den som kaller. 
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 96 | 1.0 | region, global, net | `messaging` | `services` | versjonsuavhengig |
+| 96 | 1.0 | region, global, net, server | `messaging` | `services` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_service_call(uint64_t ctx, uint64_t service, uint32_t function, const uint8_t* input_ptr, size_t input_len, uint8_t* out_ptr, size_t out_cap);

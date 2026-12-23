@@ -1,0 +1,143 @@
+module test.cal_2966
+
+// CAL-2966: a chunk's save that fails is in the log at once, as vanilla's `IOWorker` logs it itself,
+// though nobody asks for another chunk: in the End, which has a generator, and in the flat Overworld,
+// which has none. Both lines come once, with a stop after, and a replay logs them too.
+
+import server.link.{Link}
+import std.c.{CLibrary}
+import std.env.{os}
+import std.fs.{make_dir_all, real_path}
+import std.net.{Net}
+import std.time.{Instant}
+import test.support.hostile.{Rig, Vanilla, WORLDS, answer, load_vanilla_data, open_server_on, stopped}
+
+const STORE: str = "Failed to store chunk [128, 128]: "
+const SAVE: str = "Failed to save chunk 128,128"
+
+fn told(rig: mut Rig, command: String, want: str) {
+    let said = answer(mut rig, command.copy())
+    assert(said.contains(want), "{command}: {said}")
+}
+
+// The messages logged since this was last asked.
+fn logged(rig: mut Rig) -> List<String> {
+    return rig.server.take_logs().map(|e| e.message.copy())
+}
+
+fn count(lines: List<String>, start: str) -> usize {
+    return lines.count(|l| l.starts_with(start))
+}
+
+// A player joined, and the chunk (128, 128) loaded far from them.
+fn loaded(rig: mut Rig, dimension: usize, name: str) {
+    _ = rig.join("Alice")
+    told(mut rig, "execute in minecraft:{name} run forceload add 2048 2048", "force loaded")
+    for _ in 0..400 {
+        if rig.server.chunk_full_for_test(dimension, 128, 128) { return }
+        rig.tick()
+    }
+    panic("{name}: the chunk isn't loaded")
+}
+
+// A block set in the chunk, which is then saved, and what's logged till both lines have come.
+fn failed(rig: mut Rig, way: String, name: str, block: str) -> List<String> {
+    told(mut rig, "execute in minecraft:{name} run setblock 2050 100 2050 minecraft:{block}", "Changed the block")
+    told(mut rig, String("save-all"), "Saved the game")
+    let start = unsafe { Instant.now() }
+    var lines = logged(mut rig)
+    while count(lines, STORE) == 0 or count(lines, SAVE) == 0 {
+        assert(unsafe { Instant.now() }.secs_since(start) < 10.0, "{way}: the save that failed isn't logged: {lines}")
+        rig.tick()
+        lines.extend(logged(mut rig))
+    }
+    return lines
+}
+
+fn ran(v: Vanilla, dimension: usize, name: str, records: bool) -> List<u8> {
+    let way = "{name}, {if records { "recorded" } else { "live" }}"
+    let folder = "{WORLDS}/cal2966"
+    let net = Net.new()!
+    let server = open_server_on(v, if records { Link.record(net) } else { Link.live(net) }, folder, true)
+    // A folder where the region file of the chunk (128, 128) goes, so nothing in it can be saved.
+    make_dir_all("{folder}/dim{dimension}/region/r.4.4.mca")!
+    let port = server.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    loaded(mut rig, dimension, name)
+    // The first is with what it was made with, and the chunks around it. Not a flush, whose answer a
+    // replay doesn't have (CAL-3007). Glass changes no light, so the second is one save.
+    _ = failed(mut rig, way, name, "white_stained_glass")
+    for _ in 0..20 { rig.tick() }
+    _ = logged(mut rig)
+    var lines = failed(mut rig, way, name, "glass")
+    for _ in 0..20 { rig.tick() }
+    let log = if records { rig.server.take_log() } else { List<u8>() }
+    stopped(mut rig)
+    lines.extend(logged(mut rig))
+    assert(count(lines, STORE) == 1 and count(lines, SAVE) == 1, "{way}: not logged once each: {lines}")
+    return log
+}
+
+// Puts Linux's `/proc/self/comm`, which can't be synced, in place of the region file `name` this process
+// has open, as on a disk that fails from now on.
+fn disk_fails(name: str) {
+    let path = "/proc/self/comm\0".to_bytes()
+    var put = 0
+    unsafe {
+        let libc = CLibrary.open("libc.so.6")!
+        let open = libc.symbol("open").to_fn<extern "C" fn(*const u8, i32) -> i32>()
+        let dup2 = libc.symbol("dup2").to_fn<extern "C" fn(i32, i32) -> i32>()
+        let close = libc.symbol("close").to_fn<extern "C" fn(i32) -> i32>()
+        let comm = open(path.as_ptr(), 2)
+        assert(comm >= 0, "/proc/self/comm wasn't opened")
+        for fd in 3..1024 {
+            if let ok(target) = real_path("/proc/self/fd/{fd}") {
+                if target.ends_with(name) {
+                    assert(dup2(comm, fd) == fd, "{name} didn't give way")
+                    put += 1
+                }
+            }
+        }
+        assert(close(comm) == 0, "/proc/self/comm wasn't closed")
+        libc.close()
+    }
+    assert(put == 1, "{put} open files named {name}, not 1")
+}
+
+// A hot restart's old server logs a region file that can't be synced as it lets go of it, before the
+// new one has the world.
+fn sealed(v: Vanilla) {
+    let folder = "{WORLDS}/cal2966"
+    let net = Net.new()!
+    let server = open_server_on(v, Link.live(net), folder, true)
+    let port = server.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    loaded(mut rig, 0, "overworld")
+    told(mut rig, String("setblock 2050 100 2050 minecraft:glass"), "Changed the block")
+    told(mut rig, String("save-all flush"), "Saved the game")
+    disk_fails("/r.4.4.mca")
+    _ = logged(mut rig)
+    assert(rig.server.seal_world().is_empty(), "the world wasn't sealed")
+    let lines = logged(mut rig)
+    assert(count(lines, "Failed to close the region files: ") == 1, "the seal that failed isn't logged once: {lines}")
+    rig.server.unseal_world()
+    stopped(mut rig)
+    println("ok sealed")
+}
+
+pub fn main() {
+    let v = load_vanilla_data()
+    if os() == "linux" { sealed(v) }
+    for (dimension, name) in [(0usize, "overworld"), (2usize, "the_end")] {
+        _ = ran(v, dimension, name, false)
+        let log = ran(v, dimension, name, true)
+        var server = open_server_on(v, Link.replay(log)!, "{WORLDS}/cal2966-replay", true, false)
+        var again = List<String>()
+        while server.replay_step() { again.extend(server.take_logs().map(|e| e.message.copy())) }
+        let report = server.report()
+        assert(report.same() and report.compared > 0, "{name}: {report.to_string()}")
+        assert(count(again, STORE) > 0 and count(again, SAVE) > 0, "{name}: the replay didn't log the save that failed: {again}")
+        println("ok {name}")
+    }
+    println("ok")
+}

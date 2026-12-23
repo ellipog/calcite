@@ -15,7 +15,7 @@ A versão da ABI do host. Um plugin compilado para uma versão secundária mais 
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 0 | 1.0 | region, global, worldgen, net, storage | nenhuma | `core` | independente da versão do protocolo |
+| 0 | 1.0 | region, global, worldgen, net, storage, server | nenhuma | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_abi_version(uint64_t ctx, uint32_t* out);
@@ -29,7 +29,7 @@ Se o host oferece um recurso (`host.has(feature)`).
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 1 | 1.0 | region, global, worldgen, net, storage | nenhuma | `core` | independente da versão do protocolo |
+| 1 | 1.0 | region, global, worldgen, net, storage, server | nenhuma | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_has_feature(uint64_t ctx, uint32_t feature);
@@ -47,7 +47,7 @@ Se uma capacidade foi concedida a este plugin.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 2 | 1.0 | region, global, worldgen, net, storage | nenhuma | `core` | independente da versão do protocolo |
+| 2 | 1.0 | region, global, worldgen, net, storage, server | nenhuma | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_has_capability(uint64_t ctx, uint32_t capability);
@@ -65,7 +65,7 @@ O motivo da falha da última chamada nesta invocação, em texto para logs e men
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 3 | 1.0 | region, global, worldgen, net, storage | nenhuma | `core` | independente da versão do protocolo |
+| 3 | 1.0 | region, global, worldgen, net, storage, server | nenhuma | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_last_error(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
@@ -79,7 +79,7 @@ Escreve uma linha no log do servidor com o nome do plugin.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 4 | 1.0 | region, global, worldgen, net, storage | nenhuma | `core` | independente da versão do protocolo |
+| 4 | 1.0 | region, global, worldgen, net, storage, server | nenhuma | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_log(uint64_t ctx, uint32_t level, const uint8_t* message_ptr, size_t message_len);
@@ -98,7 +98,7 @@ O ID do plugin, de seu `plugin.toml`.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 5 | 1.0 | region, global, worldgen, net, storage | nenhuma | `core` | independente da versão do protocolo |
+| 5 | 1.0 | region, global, worldgen, net, storage, server | nenhuma | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_plugin_id(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
@@ -112,7 +112,7 @@ A entrada da chamada atual do host, conforme seu `CallKind`. O plugin busca a en
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 6 | 1.0 | region, global, worldgen, net, storage | nenhuma | `core` | independente da versão do protocolo |
+| 6 | 1.0 | region, global, worldgen, net, storage, server | nenhuma | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_invocation_input(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
@@ -126,7 +126,7 @@ Define a saída da chamada atual do host: o resultado de uma operação de prove
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 7 | 1.0 | region, global, worldgen, net, storage | nenhuma | `core` | independente da versão do protocolo |
+| 7 | 1.0 | region, global, worldgen, net, storage, server | nenhuma | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_invocation_output(uint64_t ctx, const uint8_t* data_ptr, size_t data_len);
@@ -144,7 +144,7 @@ Lê até `len` bytes de um buffer temporário a partir de `offset`, para recuper
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 8 | 1.0 | region, global, worldgen, net, storage | nenhuma | `core` | independente da versão do protocolo |
+| 8 | 1.0 | region, global, worldgen, net, storage, server | nenhuma | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_scratch_read(uint64_t ctx, uint64_t buffer, uint64_t offset, uint32_t len, uint8_t* out_ptr, size_t out_cap);
@@ -164,7 +164,7 @@ Libera um buffer temporário antes do fim da invocação, que o liberaria de qua
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 9 | 1.0 | region, global, worldgen, net, storage | nenhuma | `core` | independente da versão do protocolo |
+| 9 | 1.0 | region, global, worldgen, net, storage, server | nenhuma | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_scratch_free(uint64_t ctx, uint64_t buffer);
@@ -182,10 +182,24 @@ Retorna o resultado completo da última chamada desta invocação cujo retorno `
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 135 | 1.0 | region, global, worldgen, net, storage | nenhuma | `core` | independente da versão do protocolo |
+| 135 | 1.0 | region, global, worldgen, net, storage, server | nenhuma | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_take_result(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
 ```
 
 Resultado: `bytes`. Os bytes do resultado guardado.
+
+## plugin_limits
+
+Quanta memória e pilha este plugin pode usar aqui, o que o operador pode mudar com `heap-mb`. Um plugin com o próprio gerenciador de memória, como um convertido de Java, pergunta ao carregar e avisa do seu jeito que elas acabaram, antes que o servidor o interrompa.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 300 | 1.20 | region, global, worldgen, net, storage, server | nenhuma | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_plugin_limits(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+Resultado: [`layout:PluginLimits`](types.md#pluginlimits). Os limites.
