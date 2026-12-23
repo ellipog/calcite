@@ -8,9 +8,10 @@ import jrt.classes.{BYTE_ARRAY, BYTE_ARRAY_INPUT_STREAM, CHARSET_DECODER, CHAR_A
 import jrt.data.{Data}
 import jrt.object.{text_of}
 import jrt.security.{cipher_all, cipher_update_part, digest_update_part}
-import jrt.streams_io.{drain, drain_chars, held_units, next_line, put_bytes, put_units, ready_chars, take_units}
+import jrt.streams_io.{comes_in_parts, drain, drain_chars_slowly, fill_up_to, held_units, next_line, put_bytes, put_units, read_one_char, ready_chars, ready_line, skip, take_units}
 import jrt.throwable.{init_cause}
 import jrt.vm.{MESSAGE, Vm}
+import jrt.waits.{PART_FRAME}
 import std.text.mutf8.{decode as decode_mutf8}
 
 // The streams, readers and writers that few plugins use, and the ones that go through a digest or a cipher.
@@ -99,31 +100,19 @@ pub fn null_input(vm: mut Vm) -> Ref {
 }
 
 //@ java/io/InputStream.skipNBytes(J)V
+//~ pausable
 pub fn skip_exactly(vm: mut Vm, this: Ref, n: i64) ! Thrown {
-    var left = n
-    let part = try vm.new_bytes(BYTE_ARRAY, 2048)
-    while left > 0 {
-        let got = try (vm.hooks.read_bytes)(mut vm, this, part, 0, if left < 2048 { i32.wrap(left) } else { 2048 })
-        if got < 0 {
-            fail Thrown.Ex(vm.new_object(EOFEXCEPTION))
-        }
-        left -= i64(got)
+    if (try skip(mut vm, this, n)) < n {
+        fail Thrown.Ex(vm.new_object(EOFEXCEPTION))
     }
 }
 
 //@ java/io/InputStream.readNBytes([BII)I
+//~ pausable
 pub fn read_up_to(vm: mut Vm, this: Ref, to: Ref, off: i32, len: i32) -> i32 ! Thrown {
     let size = try vm.array_length(to)
     try check_range(mut vm, off, len, size)
-    var got = 0
-    while got < len {
-        let more = try (vm.hooks.read_bytes)(mut vm, this, to, off + got, len - got)
-        if more < 0 {
-            break
-        }
-        got += more
-    }
-    return got
+    return try fill_up_to(mut vm, this, to, off, len)
 }
 
 //@ java/io/OutputStream.nullOutputStream()Ljava/io/OutputStream;
@@ -192,18 +181,20 @@ pub fn pushback_init(vm: mut Vm, this: Ref, inner: Ref) ! Thrown {
 }
 
 //@ java/io/PushbackInputStream.read()I
+//~ pausable
 pub fn pushback_read(vm: mut Vm, this: Ref) -> i32 ! Thrown {
     try still_open(mut vm, this)
     let held = pushed_bytes(vm, this)
     if held.is_empty() {
         let inner = vm.peek_r(this, INNER)
-        return try (vm.hooks.read_byte)(mut vm, inner)
+        return try (vm.pausable.read_byte)(mut vm, inner)
     }
     vm.set_data(this, Data.Bytes(held[1..].copy()))
     return i32(u8.wrap(held[0]))
 }
 
 //@ java/io/PushbackInputStream.read([BII)I
+//~ pausable
 pub fn pushback_read_part(vm: mut Vm, this: Ref, to: Ref, off: i32, len: i32) -> i32 ! Thrown {
     try still_open(mut vm, this)
     let size = try vm.array_length(to)
@@ -219,10 +210,14 @@ pub fn pushback_read_part(vm: mut Vm, this: Ref, to: Ref, off: i32, len: i32) ->
         }
         vm.set_data(this, Data.Bytes(held[usize.wrap(n)..].copy()))
     }
-    if n == len {
+    let inner = vm.peek_r(this, INNER)
+    // With something to give already, it doesn't wait for more.
+    if n == len or (n > 0 and comes_in_parts(vm, inner) and (try (vm.hooks.available)(mut vm, inner)) <= 0) {
         return n
     }
-    let inner = vm.peek_r(this, INNER)
+    if n == 0 {
+        return try (vm.pausable.read_bytes)(mut vm, inner, to, off, len)
+    }
     let more = try (vm.hooks.read_bytes)(mut vm, inner, to, off + n, len - n)
     return if more >= 0 { n + more } else if n == 0 { -1 } else { n }
 }
@@ -293,13 +288,13 @@ pub fn pushback_mark_chars(vm: mut Vm, _this: Ref, _limit: i32) ! Thrown {
 }
 
 //@ java/io/PushbackReader.read()I
+//~ pausable
 pub fn pushback_read_char(vm: mut Vm, this: Ref) -> i32 ! Thrown {
-    let one = try vm.new_chars(CHAR_ARRAY, 1)
-    let n = try pushback_read_chars(mut vm, this, one, 0, 1)
-    return if n < 0 { -1 } else { try vm.load_c(one, 0) }
+    return try read_one_char(mut vm, this)
 }
 
 //@ java/io/PushbackReader.read([CII)I
+//~ pausable
 pub fn pushback_read_chars(vm: mut Vm, this: Ref, to: Ref, off: i32, len: i32) -> i32 ! Thrown {
     try still_open(mut vm, this)
     let size = try vm.array_length(to)
@@ -313,10 +308,13 @@ pub fn pushback_read_chars(vm: mut Vm, this: Ref, to: Ref, off: i32, len: i32) -
         put_in(mut vm, to, off, held[..usize.wrap(n)])
         vm.set_data(this, Data.Chars(held[usize.wrap(n)..].copy()))
     }
-    if n == len {
+    let inner = vm.peek_r(this, INNER)
+    if n == len or (n > 0 and comes_in_parts(vm, inner) and (try (vm.hooks.is_ready)(mut vm, inner)) == 0) {
         return n
     }
-    let inner = vm.peek_r(this, INNER)
+    if n == 0 {
+        return try (vm.pausable.read_chars)(mut vm, inner, to, off, len)
+    }
     let more = try (vm.hooks.read_chars)(mut vm, inner, to, off + n, len - n)
     return if more >= 0 { n + more } else if n == 0 { -1 } else { n }
 }
@@ -404,13 +402,14 @@ fn next_stream(vm: mut Vm, this: Ref) ! Thrown {
 }
 
 //@ java/io/SequenceInputStream.read()I
+//~ pausable
 pub fn sequence_read(vm: mut Vm, this: Ref) -> i32 ! Thrown {
     loop {
         let inner = try vm.get_r(this, INNER)
         if inner == NULL {
             return -1
         }
-        let b = try (vm.hooks.read_byte)(mut vm, inner)
+        let b = try (vm.pausable.read_byte)(mut vm, inner)
         if b >= 0 {
             return b
         }
@@ -419,13 +418,14 @@ pub fn sequence_read(vm: mut Vm, this: Ref) -> i32 ! Thrown {
 }
 
 //@ java/io/SequenceInputStream.read([BII)I
+//~ pausable
 pub fn sequence_read_part(vm: mut Vm, this: Ref, to: Ref, off: i32, len: i32) -> i32 ! Thrown {
     loop {
         let inner = try vm.get_r(this, INNER)
         if inner == NULL {
             return -1
         }
-        let n = try (vm.hooks.read_bytes)(mut vm, inner, to, off, len)
+        let n = try (vm.pausable.read_bytes)(mut vm, inner, to, off, len)
         if n > 0 or len == 0 {
             return n
         }
@@ -472,8 +472,9 @@ pub fn set_line_number(vm: mut Vm, this: Ref, to: i32) ! Thrown {
 }
 
 //@ java/io/LineNumberReader.readLine()Ljava/lang/String;
+//~ pausable
 pub fn numbered_line(vm: mut Vm, this: Ref) -> Ref ! Thrown {
-    try ready_chars(mut vm, this)
+    try ready_line(mut vm, this)
     let line = next_line(mut vm, this) else return NULL
     let n = vm.peek_i(this, LINE)
     vm.put_i(this, LINE, n + 1)
@@ -481,6 +482,7 @@ pub fn numbered_line(vm: mut Vm, this: Ref) -> Ref ! Thrown {
 }
 
 //@ java/io/LineNumberReader.read()I
+//~ pausable
 pub fn numbered_char(vm: mut Vm, this: Ref) -> i32 ! Thrown {
     try ready_chars(mut vm, this)
     let got = take_units(mut vm, this, 1)
@@ -512,16 +514,16 @@ pub fn filter_text_init(vm: mut Vm, this: Ref, inner: Ref) ! Thrown {
 }
 
 //@ java/io/FilterReader.read()I
+//~ pausable
 pub fn filter_read_char(vm: mut Vm, this: Ref) -> i32 ! Thrown {
-    let one = try vm.new_chars(CHAR_ARRAY, 1)
-    let n = try filter_read_chars(mut vm, this, one, 0, 1)
-    return if n < 0 { -1 } else { try vm.load_c(one, 0) }
+    return try read_one_char(mut vm, this)
 }
 
 //@ java/io/FilterReader.read([CII)I
+//~ pausable
 pub fn filter_read_chars(vm: mut Vm, this: Ref, to: Ref, off: i32, len: i32) -> i32 ! Thrown {
     let inner = try vm.get_r(this, INNER)
-    return try (vm.hooks.read_chars)(mut vm, inner, to, off, len)
+    return try (vm.pausable.read_chars)(mut vm, inner, to, off, len)
 }
 
 //@ java/io/FilterReader.ready()Z
@@ -631,13 +633,23 @@ pub fn writer_buffer(vm: mut Vm, this: Ref) -> Ref ! Thrown {
 }
 
 //@ java/io/Reader.read(Ljava/nio/CharBuffer;)I
+//~ pausable
 pub fn read_buffer(vm: mut Vm, this: Ref, to: Ref) -> i32 ! Thrown {
     let room = try remaining(vm, to)
     if room == 0 {
         return 0
     }
-    let part = try vm.new_chars(CHAR_ARRAY, room.min(8192))
-    let n = try (vm.hooks.read_chars)(mut vm, this, part, 0, room.min(8192))
+    var part = NULL
+    if let f = vm.back_to(PART_FRAME) {
+        part = f.refs[0]
+    } else {
+        part = try vm.new_chars(CHAR_ARRAY, room.min(8192))
+    }
+    var n = 0
+    match (vm.pausable.read_chars)(mut vm, this, part, 0, room.min(8192)) {
+        ok(got) => n = got,
+        err(e) => fail vm.leave(e, PART_FRAME, [part], []),
+    }
     if n > 0 {
         let units = try units_in(mut vm, part, 0, n)
         try give_units(mut vm, to, units)
@@ -646,8 +658,9 @@ pub fn read_buffer(vm: mut Vm, this: Ref, to: Ref) -> i32 ! Thrown {
 }
 
 //@ java/io/Reader.readAllAsString()Ljava/lang/String;
+//~ pausable
 pub fn read_as_text(vm: mut Vm, this: Ref) -> Ref ! Thrown {
-    let units = try drain_chars(mut vm, this)
+    let units = try drain_chars_slowly(mut vm, this)
     return give_text(mut vm, from_units(units))
 }
 
@@ -777,9 +790,10 @@ pub fn digest_output_on(vm: mut Vm, this: Ref, is_on: bool) ! Thrown {
 }
 
 //@ java/security/DigestInputStream.read([BII)I
+//~ pausable
 pub fn digest_read(vm: mut Vm, this: Ref, to: Ref, off: i32, len: i32) -> i32 ! Thrown {
     let inner = try vm.get_r(this, INNER)
-    let n = try (vm.hooks.read_bytes)(mut vm, inner, to, off, len)
+    let n = try (vm.pausable.read_bytes)(mut vm, inner, to, off, len)
     if n > 0 and vm.peek_i(this, 4) == 0 {
         let digest = vm.peek_r(this, DIGEST)
         try digest_update_part(mut vm, digest, to, off, n)
@@ -788,10 +802,16 @@ pub fn digest_read(vm: mut Vm, this: Ref, to: Ref, off: i32, len: i32) -> i32 ! 
 }
 
 //@ java/security/DigestInputStream.read()I
+//~ pausable
 pub fn digest_read_byte(vm: mut Vm, this: Ref) -> i32 ! Thrown {
-    let one = try vm.new_bytes(BYTE_ARRAY, 1)
-    let n = try digest_read(mut vm, this, one, 0, 1)
-    return if n <= 0 { -1 } else { (try vm.load_b(one, 0)) & 0xFF }
+    let inner = try vm.get_r(this, INNER)
+    let b = try (vm.pausable.read_byte)(mut vm, inner)
+    if b >= 0 and vm.peek_i(this, 4) == 0 {
+        let digest = vm.peek_r(this, DIGEST)
+        let one = vm.new_with(BYTE_ARRAY, Data.Bytes([i8.wrap(b)]))
+        try digest_update_part(mut vm, digest, one, 0, 1)
+    }
+    return b
 }
 
 //@ java/security/DigestOutputStream.write([BII)V

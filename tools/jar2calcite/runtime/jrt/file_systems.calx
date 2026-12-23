@@ -7,10 +7,12 @@ import jrt.buffers.{one_of}
 import jrt.classes.{CLOSED_WATCH_SERVICE_EXCEPTION, FILE_ARRAY, FILE_MATCHER, FILE_SYSTEM_NOT_FOUND_EXCEPTION, HASH_SET, ILLEGAL_ARGUMENT_EXCEPTION, LINUX_FILE_SYSTEM, LINUX_FILE_SYSTEM_PROVIDER, LINUX_WATCH_KEY, LINUX_WATCH_SERVICE, LONG_ARRAY, NOT_DIRECTORY_EXCEPTION, NO_SUCH_FILE_EXCEPTION, OBJECT, PATH, STD_WATCH_EVENT, STD_WATCH_EVENT_KIND, STRING_ARRAY, UNSUPPORTED_OPERATION_EXCEPTION, URL}
 import jrt.data.{Data, Str}
 import jrt.files.{absolute, at_path, disk_delete_file, disk_list_folder, failure, file_path, host_path, info, new_file, new_path, path_of, path_text, resolved, tidy}
+import jrt.jobs.{NEVER, pause, until}
 import jrt.net.{get_path as uri_path, new_uri, open_url}
 import jrt.object.{new_table}
 import jrt.regex.{compile_text, matcher_for, matches, wrong_syntax}
-import jrt.vm.{Vm}
+import jrt.times.{unit_nanos}
+import jrt.vm.{Vm, Want}
 
 // `FileSystem`, the patterns and the watch services it gives, and what `File` and `Path` have beyond the files
 // themselves: their addresses, and what a file may do.
@@ -301,7 +303,9 @@ pub fn matcher_matches(vm: mut Vm, this: Ref, path: Ref) -> bool ! Thrown {
 // `WatchService`. The host doesn't say when a file changes, so a service looks at its folders when it's asked,
 // and compares them with how they were.
 
-// A service's refs: the list of its keys. prims: whether it's closed.
+// A service's refs: the list of its keys, and the one a thread that waits has found, or null. prims: whether it's closed, and when one that waits looks again.
+const NEXT_LOOK: usize = 1
+const FOUND: usize = 1
 // A key's refs: its folder as it was given, its service, the list of the kinds it's for, the list of events
 // that wait, and the names in the folder with their sizes and times. prims: whether it's cancelled, and
 // whether it has been given and not been reset.
@@ -525,6 +529,66 @@ pub fn service_poll(vm: mut Vm, this: Ref) -> Ref ! Thrown {
         }
     }
     return NULL
+}
+
+// Looking at a folder is work, so a service that waits does it twice a second.
+const LOOK_EVERY: i64 = 500000000
+
+fn has_key(vm: mut Vm, service: Ref, _n: i64) -> bool {
+    // The queue asks more than once before the thread goes on, and has to get the same answer.
+    if vm.peek_i(service, 0) != 0 or vm.peek_r(service, FOUND) != NULL {
+        return true
+    }
+    let now = vm.now_nanos()
+    if now < vm.peek_l(service, NEXT_LOOK) {
+        return false
+    }
+    vm.put_l(service, NEXT_LOOK, now + LOOK_EVERY)
+    for k in keys_of(vm, service) {
+        if vm.peek_i(k, K_CANCELLED) == 0 and vm.peek_i(k, K_GIVEN) == 0 {
+            // What can't be looked at now has nothing to tell yet.
+            if let ok(true) = has_changed(mut vm, k) {
+                vm.put_r(service, FOUND, k)
+                return true
+            }
+        }
+    }
+    return false
+}
+
+// The next key with something to tell, or null once `nanos` are over.
+//~ pausable
+fn next_key(vm: mut Vm, this: Ref, nanos: i64) -> Ref ! Thrown {
+    if not vm.goes_on() {
+        let had = try service_poll(mut vm, this)
+        if had != NULL or nanos <= 0 {
+            return had
+        }
+    }
+    let ends = until(mut vm, nanos)
+    if not try pause(mut vm, Want { what: "WatchService.take", check: has_key, on: this, until: ends, outside: true }) {
+        return NULL
+    }
+    let found = vm.peek_r(this, FOUND)
+    if found != NULL {
+        vm.put_r(this, FOUND, NULL)
+        vm.put_i(found, K_GIVEN, 1)
+        return found
+    }
+    return try service_poll(mut vm, this)
+}
+
+//@ java/nio/file/WatchService.take()Ljava/nio/file/WatchKey;
+//~ pausable
+pub fn service_take(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    return try next_key(mut vm, this, NEVER)
+}
+
+//@ java/nio/file/WatchService.poll(JLjava/util/concurrent/TimeUnit;)Ljava/nio/file/WatchKey;
+//~ pausable
+pub fn service_poll_for(vm: mut Vm, this: Ref, n: i64, unit: Ref) -> Ref ! Thrown {
+    let nanos = try unit_nanos(vm, unit, n)
+    return try next_key(mut vm, this, nanos)
 }
 
 //@ java/nio/file/WatchService.close()V

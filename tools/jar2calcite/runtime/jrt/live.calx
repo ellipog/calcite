@@ -1,0 +1,364 @@
+module jrt.live
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.classes.{CHAR_ARRAY, ILLEGAL_ARGUMENT_EXCEPTION, INDEX_OUT_OF_BOUNDS_EXCEPTION, IOEXCEPTION, PIPED_READER, PIPED_WRITER}
+import jrt.data.{Data}
+import jrt.jobs.{IS_DONE, NEVER, current, has_work, pause, until}
+import jrt.vm.{Vm, Want}
+
+// Streams that another thread fills: `PipedInputStream` and `PipedReader`, with what writes into them. What's
+// written stays in the reading end's payload until it's read. A read waits until something is there, and then takes
+// what there is. `jrt.sockets` does the same with what the server gets.
+//
+// Java's pipe has room for 1,024, and a writer waits once it's full. Here there's room for all of it, so only a
+// reader ever waits.
+
+// The reading end. A PipedReader has these after a Reader's own.
+const WRITER: usize = 0
+const BY: usize = 1
+const AT: usize = 0
+const ENDED: usize = 1
+const IS_SHUT: usize = 2
+const READER_REFS: usize = 2
+const READER_PRIMS: usize = 4
+// The writing end. A PipedWriter has these after a Writer's own.
+const SINK: usize = 0
+const W_SHUT: usize = 0
+const WRITER_REFS: usize = 2
+const WRITER_PRIMS: usize = 4
+
+fn io(vm: mut Vm, why: str) -> Thrown {
+    return vm.raise(IOEXCEPTION, why)
+}
+
+fn refs_from(vm: Vm, end: Ref) -> usize {
+    return if vm.is_a(end, PIPED_READER) { READER_REFS } else if vm.is_a(end, PIPED_WRITER) { WRITER_REFS } else { 0 }
+}
+
+fn prims_from(vm: Vm, end: Ref) -> usize {
+    return if vm.is_a(end, PIPED_READER) { READER_PRIMS } else if vm.is_a(end, PIPED_WRITER) { WRITER_PRIMS } else { 0 }
+}
+
+/// How many bytes or chars are there to read.
+pub fn count(vm: Vm, end: Ref) -> i64 {
+    let at = vm.peek_l(end, prims_from(vm, end) + AT)
+    return match vm.objects[end.page()].value[end.slot()].data {
+        Bytes(xs) => i64.wrap(xs.len()) - at,
+        Chars(xs) => i64.wrap(xs.len()) - at,
+        _ => 0,
+    }
+}
+
+/// Adds bytes to the ones that are there, and lets go of what's been read. `at` is which number says how far that is.
+pub fn feed(vm: mut Vm, end: Ref, at: usize, bytes: List<i8>) {
+    let from = usize.wrap(vm.peek_l(end, at))
+    var all: List<i8> = []
+    if let Bytes(xs) = vm.objects[end.page()].value[end.slot()].data {
+        all = xs[from..].copy()
+    }
+    all.extend(bytes)
+    vm.set_data(end, Data.Bytes(all))
+    vm.put_l(end, at, 0)
+}
+
+/// Up to `most` of the bytes that are there.
+pub fn take(vm: mut Vm, end: Ref, at: usize, most: i32) -> List<i8> {
+    let from = usize.wrap(vm.peek_l(end, at))
+    var out: List<i8> = []
+    if let Bytes(xs) = vm.objects[end.page()].value[end.slot()].data {
+        out = xs[from..from + (xs.len() - from).min(usize.wrap(most))].copy()
+    }
+    vm.put_l(end, at, i64.wrap(from + out.len()))
+    return out
+}
+
+/// Puts bytes into an array that has room for them.
+pub fn store(vm: mut Vm, to: Ref, off: i32, bytes: List<i8>) {
+    let from = usize.wrap(off)
+    if let Bytes(xs) = mut vm.objects[to.page()].value[to.slot()].data {
+        for (i, b) in bytes.enumerate() {
+            xs[from + i] = b
+        }
+    }
+}
+
+pub fn check_range(vm: mut Vm, off: i32, len: i32, size: i32) ! Thrown {
+    if off < 0 or len < 0 or off > size - len {
+        fail vm.raise(INDEX_OUT_OF_BOUNDS_EXCEPTION, "Range [{off}, {off} + {len}) out of bounds for length {size}")
+    }
+}
+
+// Whether the thread that wrote last has ended without closing its end.
+fn is_left(vm: mut Vm, end: Ref) -> bool {
+    let by = vm.peek_r(end, refs_from(vm, end) + BY)
+    if by == NULL or by == current(mut vm) {
+        return false
+    }
+    // The server's own thread never ends.
+    return vm.peek_i(by, IS_DONE) != 0 and not has_work(mut vm, by)
+}
+
+fn has_news(vm: mut Vm, end: Ref, _n: i64) -> bool {
+    let p = prims_from(vm, end)
+    return count(vm, end) > 0 or vm.peek_l(end, p + ENDED) != 0 or vm.peek_l(end, p + IS_SHUT) != 0 or is_left(mut vm, end)
+}
+
+// Waits until there's something to read. False at the end.
+//~ pausable
+fn wait_for(vm: mut Vm, end: Ref) -> bool ! Thrown {
+    let (r, p) = (refs_from(vm, end), prims_from(vm, end))
+    let is_new = not vm.goes_on()
+    if is_new {
+        if (try vm.get_r(end, r + WRITER)) == NULL {
+            fail io(mut vm, "Pipe not connected")
+        }
+        if vm.peek_l(end, p + IS_SHUT) != 0 {
+            fail io(mut vm, "Pipe closed")
+        }
+        if count(vm, end) == 0 and vm.peek_l(end, p + ENDED) == 0 and is_left(mut vm, end) {
+            fail io(mut vm, "Write end dead")
+        }
+    }
+    let ends = until(mut vm, NEVER)
+    _ = try pause(mut vm, Want { what: "reading from a pipe", check: has_news, on: end, until: ends })
+    if count(vm, end) > 0 {
+        return true
+    }
+    if vm.peek_l(end, p + ENDED) != 0 {
+        return false
+    }
+    let is_shut = vm.peek_l(end, p + IS_SHUT) != 0
+    fail io(mut vm, if is_shut { "Pipe closed" } else { "Pipe broken" })
+}
+
+// The reading end.
+
+//@ java/io/PipedInputStream.<init>()V
+//@ java/io/PipedReader.<init>()V
+pub fn new_end(vm: mut Vm, this: Ref) {
+    let has_chars = vm.is_a(this, PIPED_READER)
+    vm.set_data(this, if has_chars { Data.Chars([]) } else { Data.Bytes([]) })
+}
+
+//@ java/io/PipedInputStream.<init>(I)V
+//@ java/io/PipedReader.<init>(I)V
+pub fn new_end_sized(vm: mut Vm, this: Ref, size: i32) ! Thrown {
+    if size <= 0 {
+        let has_chars = vm.is_a(this, PIPED_READER)
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, if has_chars { "Pipe size <= 0" } else { "Pipe Size <= 0" })
+    }
+    new_end(mut vm, this)
+}
+
+//@ java/io/PipedInputStream.<init>(Ljava/io/PipedOutputStream;)V
+//@ java/io/PipedReader.<init>(Ljava/io/PipedWriter;)V
+pub fn new_end_on(vm: mut Vm, this: Ref, writer: Ref) ! Thrown {
+    new_end(mut vm, this)
+    try connect_to(mut vm, this, writer)
+}
+
+//@ java/io/PipedInputStream.<init>(Ljava/io/PipedOutputStream;I)V
+//@ java/io/PipedReader.<init>(Ljava/io/PipedWriter;I)V
+pub fn new_end_on_sized(vm: mut Vm, this: Ref, writer: Ref, size: i32) ! Thrown {
+    try new_end_sized(mut vm, this, size)
+    try connect_to(mut vm, this, writer)
+}
+
+//@ java/io/PipedInputStream.connect(Ljava/io/PipedOutputStream;)V
+//@ java/io/PipedReader.connect(Ljava/io/PipedWriter;)V
+pub fn connect_to(vm: mut Vm, this: Ref, writer: Ref) ! Thrown {
+    try vm.not_null(writer)
+    let (r, w) = (refs_from(vm, this), refs_from(vm, writer))
+    if (try vm.get_r(this, r + WRITER)) != NULL or vm.peek_r(writer, w + SINK) != NULL {
+        fail io(mut vm, "Already connected")
+    }
+    vm.put_r(this, r + WRITER, writer)
+    vm.put_r(writer, w + SINK, this)
+}
+
+//@ java/io/PipedInputStream.read()I
+//~ pausable
+pub fn pipe_read(vm: mut Vm, this: Ref) -> i32 ! Thrown {
+    if not try wait_for(mut vm, this) {
+        return -1
+    }
+    return i32(u8.wrap(take(mut vm, this, AT, 1)[0]))
+}
+
+//@ java/io/PipedInputStream.read([BII)I
+//~ pausable
+pub fn pipe_read_part(vm: mut Vm, this: Ref, to: Ref, off: i32, len: i32) -> i32 ! Thrown {
+    let size = try vm.array_length(to)
+    try check_range(mut vm, off, len, size)
+    if len == 0 {
+        return 0
+    }
+    if not try wait_for(mut vm, this) {
+        return -1
+    }
+    let got = take(mut vm, this, AT, len)
+    store(mut vm, to, off, got)
+    return i32.wrap(got.len())
+}
+
+//@ java/io/PipedInputStream.available()I
+pub fn pipe_available(vm: Vm, this: Ref) -> i32 ! Thrown {
+    try vm.not_null(this)
+    return i32.try_from(count(vm, this)) ?? i32.MAX
+}
+
+//@ java/io/PipedInputStream.close()V
+//@ java/io/PipedReader.close()V
+pub fn close_end(vm: mut Vm, this: Ref) ! Thrown {
+    try vm.not_null(this)
+    let p = prims_from(vm, this)
+    vm.put_l(this, p + IS_SHUT, 1)
+    vm.put_l(this, p + AT, 0)
+    new_end(mut vm, this)
+}
+
+fn take_chars(vm: mut Vm, end: Ref, most: i32) -> List<u16> {
+    let from = usize.wrap(vm.peek_l(end, READER_PRIMS + AT))
+    var out: List<u16> = []
+    if let Chars(xs) = vm.objects[end.page()].value[end.slot()].data {
+        out = xs[from..from + (xs.len() - from).min(usize.wrap(most))].copy()
+    }
+    vm.put_l(end, READER_PRIMS + AT, i64.wrap(from + out.len()))
+    return out
+}
+
+//@ java/io/PipedReader.read()I
+//~ pausable
+pub fn pipe_read_char(vm: mut Vm, this: Ref) -> i32 ! Thrown {
+    if not try wait_for(mut vm, this) {
+        return -1
+    }
+    return i32(take_chars(mut vm, this, 1)[0])
+}
+
+//@ java/io/PipedReader.read([CII)I
+//~ pausable
+pub fn pipe_read_chars(vm: mut Vm, this: Ref, to: Ref, off: i32, len: i32) -> i32 ! Thrown {
+    let size = try vm.array_length(to)
+    try check_range(mut vm, off, len, size)
+    if len == 0 {
+        return 0
+    }
+    if not try wait_for(mut vm, this) {
+        return -1
+    }
+    let got = take_chars(mut vm, this, len)
+    if let Chars(xs) = mut vm.objects[to.page()].value[to.slot()].data {
+        for (i, u) in got.enumerate() {
+            xs[usize.wrap(off) + i] = u
+        }
+    }
+    return i32.wrap(got.len())
+}
+
+//@ java/io/PipedReader.ready()Z
+pub fn pipe_ready(vm: mut Vm, this: Ref) -> bool ! Thrown {
+    if (try vm.get_r(this, READER_REFS + WRITER)) == NULL {
+        fail io(mut vm, "Pipe not connected")
+    }
+    if vm.peek_l(this, READER_PRIMS + IS_SHUT) != 0 {
+        fail io(mut vm, "Pipe closed")
+    }
+    return count(vm, this) > 0
+}
+
+// The writing end.
+
+//@ java/io/PipedOutputStream.<init>()V
+//@ java/io/PipedWriter.<init>()V
+pub fn new_source(_this: Ref) {
+}
+
+//@ java/io/PipedOutputStream.<init>(Ljava/io/PipedInputStream;)V
+//@ java/io/PipedOutputStream.connect(Ljava/io/PipedInputStream;)V
+//@ java/io/PipedWriter.<init>(Ljava/io/PipedReader;)V
+//@ java/io/PipedWriter.connect(Ljava/io/PipedReader;)V
+pub fn connect_from(vm: mut Vm, this: Ref, sink: Ref) ! Thrown {
+    try vm.not_null(sink)
+    try connect_to(mut vm, sink, this)
+}
+
+// The reading end, which takes note of who writes.
+fn open_sink(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let sink = try vm.get_r(this, refs_from(vm, this) + SINK)
+    if sink == NULL {
+        fail io(mut vm, "Pipe not connected")
+    }
+    if vm.peek_l(this, prims_from(vm, this) + W_SHUT) != 0 or vm.peek_l(sink, prims_from(vm, sink) + IS_SHUT) != 0 {
+        fail io(mut vm, "Pipe closed")
+    }
+    let by = current(mut vm)
+    let r = refs_from(vm, sink)
+    vm.put_r(sink, r + BY, by)
+    return sink
+}
+
+//@ java/io/PipedOutputStream.write(I)V
+pub fn pipe_write(vm: mut Vm, this: Ref, b: i32) ! Thrown {
+    let sink = try open_sink(mut vm, this)
+    try vm.need(1, 1)
+    feed(mut vm, sink, AT, [i8.wrap(b)])
+}
+
+//@ java/io/PipedOutputStream.write([BII)V
+pub fn pipe_write_part(vm: mut Vm, this: Ref, from: Ref, off: i32, len: i32) ! Thrown {
+    let sink = try open_sink(mut vm, this)
+    let size = try vm.array_length(from)
+    try check_range(mut vm, off, len, size)
+    try vm.need(1, usize.wrap(len))
+    var part: List<i8> = []
+    if let Bytes(xs) = vm.objects[from.page()].value[from.slot()].data {
+        part = xs[usize.wrap(off)..usize.wrap(off + len)].copy()
+    }
+    feed(mut vm, sink, AT, part)
+}
+
+//@ java/io/PipedWriter.write([CII)V
+pub fn pipe_write_chars(vm: mut Vm, this: Ref, from: Ref, off: i32, len: i32) ! Thrown {
+    let sink = try open_sink(mut vm, this)
+    let size = try vm.array_length(from)
+    try check_range(mut vm, off, len, size)
+    try vm.need(1, usize.wrap(len) * 2)
+    var part: List<u16> = []
+    if let Chars(xs) = vm.objects[from.page()].value[from.slot()].data {
+        part = xs[usize.wrap(off)..usize.wrap(off + len)].copy()
+    }
+    let at = usize.wrap(vm.peek_l(sink, READER_PRIMS + AT))
+    var all: List<u16> = []
+    if let Chars(xs) = vm.objects[sink.page()].value[sink.slot()].data {
+        all = xs[at..].copy()
+    }
+    all.extend(part)
+    vm.set_data(sink, Data.Chars(all))
+    vm.put_l(sink, READER_PRIMS + AT, 0)
+}
+
+//@ java/io/PipedWriter.write(I)V
+pub fn pipe_write_char(vm: mut Vm, this: Ref, c: i32) ! Thrown {
+    let one = vm.new_with(CHAR_ARRAY, Data.Chars([u16.wrap(c)]))
+    try pipe_write_chars(mut vm, this, one, 0, 1)
+}
+
+//@ java/io/PipedOutputStream.flush()V
+//@ java/io/PipedWriter.flush()V
+pub fn pipe_flush(vm: Vm, this: Ref) ! Thrown {
+    try vm.not_null(this)
+}
+
+//@ java/io/PipedOutputStream.close()V
+//@ java/io/PipedWriter.close()V
+pub fn close_source(vm: mut Vm, this: Ref) ! Thrown {
+    try vm.not_null(this)
+    let w = prims_from(vm, this)
+    vm.put_l(this, w + W_SHUT, 1)
+    let sink = vm.peek_r(this, refs_from(vm, this) + SINK)
+    if sink != NULL {
+        let p = prims_from(vm, sink)
+        vm.put_l(sink, p + ENDED, 1)
+    }
+}

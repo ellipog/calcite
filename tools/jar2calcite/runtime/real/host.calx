@@ -1,11 +1,11 @@
 module jrt.host
 
-import calcite.{AbiError, AsyncOp, BlockPos, CAP_DATA_FOLDER, Connection, Entity, EntitySnapshot, ExperienceStatus, HEIGHTMAP_MOTION_BLOCKING, LOG_LEVEL_ERROR, LOG_LEVEL_INFO, LOG_LEVEL_WARN, Location, PERMISSION_DEFAULT_EVERYONE, PERMISSION_DEFAULT_NOBODY, PERMISSION_DEFAULT_NOT_OP, PERMISSION_DEFAULT_OP_LEVEL_1, Player, RegistryEntry, STATUS_NOT_FOUND, STATUS_DENIED, STATUS_STALE_HANDLE, STATUS_WRONG_SCOPE, ServerCtx, VIRTUAL_KIND_BOSS_BAR, VIRTUAL_KIND_SCOREBOARD, VIRTUAL_KIND_TAB_LIST, Vec3, World, Abilities as ServerAbilities, Uuid as ServerUuid}
+import calcite.{AbiError, AsyncOp, BlockPos, CAP_DATA_FOLDER, Connection, Entity, EntitySnapshot, ExperienceStatus, HEIGHTMAP_MOTION_BLOCKING, LOG_LEVEL_ERROR, LOG_LEVEL_INFO, LOG_LEVEL_WARN, Location, PERMISSION_DEFAULT_EVERYONE, PERMISSION_DEFAULT_NOBODY, PERMISSION_DEFAULT_NOT_OP, PERMISSION_DEFAULT_OP_LEVEL_1, Player, RegistryEntry, SOCKET_KIND_TCP, STATUS_NOT_FOUND, STATUS_DENIED, STATUS_STALE_HANDLE, STATUS_WRONG_SCOPE, ServerCtx, VIRTUAL_KIND_BOSS_BAR, VIRTUAL_KIND_SCOREBOARD, VIRTUAL_KIND_TAB_LIST, Vec3, World, Abilities as ServerAbilities, Uuid as ServerUuid}
 import calcite.abi
 import calcite.kit.{IoResult, Request, arg_spec, command_spec, from_bytes, to_bytes}
 import jrt.access_lists.{OPERATORS, changed, whose}
 import jrt.bag_host.{BagHost}
-import jrt.outside.{Abilities, Border, CommandSpec, EntityInfo, Experience, FileError, FileInfo, Granted, Place, TitleTimes, Uuid, WorldInfo}
+import jrt.outside.{Abilities, Border, CommandSpec, EntityInfo, Experience, FileError, FileInfo, Granted, Place, SocketNews, TitleTimes, Uuid, WorldInfo}
 import jrt.waits.{HttpAnswer, HttpAsk, HttpFailure, HttpHeader, HttpResult}
 import jrt.wire.{component_bytes}
 import std.nbt.{Tag}
@@ -19,6 +19,8 @@ import std.nbt.{Tag}
 
 /// What the answer to a request comes back to.
 pub const HTTP_CALLBACK: u32 = 1
+/// What comes of a TCP connection.
+pub const SOCKET_CALLBACK: u32 = 2
 
 /// The file bStats reads its settings from, in a folder every plugin with bStats shares. The plugin
 /// can't reach that folder, and this answers in its place: bStats is off. Its report describes the
@@ -93,6 +95,8 @@ pub struct Host {
     /// What came of each request, by its number. One that never started has a number below zero.
     answers: Map<i64, HttpResult> = Map()
     never_started: i64 = 0
+    /// What has come of each connection since the plugin last asked.
+    sockets: Map<i64, List<SocketNews>> = Map()
     /// How long each player's titles last, once the plugin has said.
     titles: Map<(i64, i64), TitleTimes> = Map()
     /// What the server has refused, so it's only said once.
@@ -176,6 +180,24 @@ impl Host {
             err(e) => HttpResult.Failed(HttpFailure.Failed(String(e.name()))),
         }
         self.answers.insert(i64.wrap(op), result)
+    }
+
+    /// Takes what came of a connection.
+    pub fn take_news(mut self, op: u64) {
+        let number = i64.wrap(op)
+        if not self.sockets.contains(number) {
+            return
+        }
+        let news = match self.ctx().async_result(AsyncOp { raw: op }) {
+            ok(bytes) => match IoResult.read(bytes) {
+                ok(r) => if not r.ok { SocketNews.Ended(r.error) } else if r.data.is_empty() { SocketNews.Opened } else { SocketNews.Came(r.data) },
+                err(why) => SocketNews.Ended(why),
+            },
+            err(e) => SocketNews.Ended(String(e.name())),
+        }
+        if let all = mut self.sockets.find(number) {
+            all.push(news)
+        }
     }
 
     pub fn world_of(self, raw: u64) -> String? {
@@ -584,6 +606,42 @@ impl Host {
 
     pub fn http_result(mut self, id: i64) -> HttpResult {
         return self.answers.remove(id) ?? HttpResult.Waiting
+    }
+
+    pub fn socket_open(mut self, address: String) -> i64 {
+        match self.ctx().async_socket(SOCKET_KIND_TCP, address, SOCKET_CALLBACK) {
+            ok(op) => {
+                self.sockets.insert(i64.wrap(op.raw), [])
+                return i64.wrap(op.raw)
+            },
+            err(e) => {
+                self.never_started -= 1
+                self.sockets.insert(self.never_started, [SocketNews.Ended("the server refused the connection: {e.name()}")])
+                return self.never_started
+            },
+        }
+    }
+
+    pub fn socket_news(mut self, number: i64) -> List<SocketNews> {
+        let news = mut self.sockets.find(number) else return []
+        let all = news.copy()
+        news.clear()
+        return all
+    }
+
+    pub fn socket_send(self, number: i64, bytes: List<u8>) -> bool {
+        if number < 0 {
+            return false
+        }
+        return if let ok = self.ctx().async_send(AsyncOp { raw: u64.wrap(number) }, bytes) { true } else { false }
+    }
+
+    pub fn socket_close(mut self, number: i64) {
+        _ = self.sockets.remove(number)
+        if number > 0 {
+            // The server has closed one that's over already.
+            if let err(_) = self.ctx().async_cancel(AsyncOp { raw: u64.wrap(number) }) {}
+        }
     }
 
     // The server.
