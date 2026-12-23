@@ -11,7 +11,7 @@ Para o diretório de plugins e o site de publicação, consulte o [guia de opera
 
 ## Reinícios sem queda {#hot-restarts}
 
-Um reinício sem queda troca o servidor em execução por um novo processo, com uma build nova ou a mesma, e os jogadores continuam conectados. Eles não veem tela de carregamento e não recebem os chunks de novo. O mundo para por um instante, mais ou menos o tempo de um pico de lag, e depois o jogo continua.
+Um reinício sem queda troca o servidor em execução por um novo processo, com uma build nova ou a mesma, e os jogadores continuam conectados. Eles não veem tela de carregamento e não recebem os chunks de novo, a não ser que os minérios falsos (`hide-ores-decoys`) estejam ativados. O mundo para por um instante, mais ou menos o tempo de um pico de lag, e depois o jogo continua.
 
 Formas de iniciar um:
 
@@ -22,7 +22,7 @@ Formas de iniciar um:
 
 SIGTERM, SIGINT e SIGHUP continuam parando o servidor.
 
-Reinícios sem queda precisam de Linux ou macOS e são testados no Linux. No Windows e quando o servidor está gravando as entradas (`record-inputs`), o `restart` faz o reinício por transferência (veja abaixo). Quem está conectado por um plugin que traduz a versão de protocolo é avisado para entrar de novo, e os outros jogadores continuam conectados.
+Reinícios sem queda precisam de Linux ou macOS e são testados no Linux. No Windows e quando o servidor está gravando as entradas (`record-inputs`), o `restart` faz o reinício por transferência (veja abaixo). Quem está conectado por um plugin que traduz a versão de protocolo também continua conectado se o plugin conseguir assumir a conexão de novo. Se não, é avisado para entrar de novo.
 
 ### O que acontece {#what-happens}
 
@@ -119,6 +119,7 @@ Uma configuração alterada antes do reinício, ou uma build nova, pode fazer o 
 | `bug-report-link` | Os links do servidor |
 | `resource-pack`, `resource-pack-sha1`, `resource-pack-id`, `resource-pack-prompt`, `require-resource-pack` | O resource pack antigo é retirado e o novo é oferecido. Recusar um resource pack obrigatório desconecta o jogador, como no login |
 | `max-world-size`, a borda do mundo | A borda do mundo |
+| `hide-ores`, `hide-ores-decoys`, `hide-ores-raycast`, `hide-ores-extra-blocks` | Os chunks deles de novo, os mais próximos primeiro, tantos dados quanto ao entrar. Com `hide-ores-decoys` ativado, isso acontece em todo reinício sem queda, porque cada processo coloca os próprios minérios falsos |
 | Tags, receitas e conquistas, de datapacks ou de uma build nova | As tags, as receitas, o livro de receitas e as conquistas |
 | Qualquer outra coisa no jogo | A lista de jogadores, o horário, o clima, o spawn, a taxa de ticks, a vida, a experiência, os efeitos, os atributos, as boss bars, os comandos e o inventário são enviados de novo |
 
@@ -186,7 +187,8 @@ O canal de controle é um par de sockets, não um arquivo nem um socket nomeado,
 - O que o vanilla não salva é resetado como seria ao parar e iniciar o servidor: um item em uso, como um arco sendo puxado ou comida sendo comida, e o `/tick freeze`. Os clientes recebem a taxa de ticks do novo processo e a informação de que ele não está congelado.
 - As entidades que não são jogadores recebem IDs novos, já que o mundo é carregado do zero, então são enviadas de novo aos clientes. Elas podem dar um pulo de volta para a posição exata.
 - As conexões que ainda estão fazendo login ou sendo configuradas são avisadas para entrar de novo.
-- Os jogadores conectados por um plugin que traduz a versão de protocolo deles também são, porque o que o plugin sabe da conexão está no processo antigo. Eles saem quando o servidor congela, salvos como em qualquer desconexão, e se o reinício falhar depois disso, ainda precisam entrar de novo.
+- Quem está conectado por um plugin que traduz a versão de protocolo vê o mundo carregar de novo por um instante. O que o plugin sabia da conexão está no processo antigo, então o novo passa o cliente outra vez pela configuração e coloca o jogador onde estava.
+- Isso exige um plugin que consiga começar no meio de uma conexão. Com um que não consegue, os jogadores são avisados para entrar de novo. Eles saem quando o servidor congela, salvos como em qualquer desconexão, e se o reinício falhar depois disso, ainda precisam entrar de novo.
 
 ## Reiniciando por transferência {#restarting-by-transfer}
 
@@ -207,7 +209,8 @@ O que isso exige:
 Quem recebe a mensagem em vez de uma transferência:
 
 - jogadores que ainda estão fazendo login, porque o protocolo de login não tem pacote de transferência;
-- jogadores conectados por um plugin que traduz a versão de protocolo deles, quando um novo processo assume, porque esse plugin para quando o servidor congela, antes de qualquer transferência ser enviada;
+- jogadores com uma versão anterior à 1.20.5, conectados por um plugin que a traduz, porque essas versões não têm pacote de transferência;
+- jogadores conectados por um plugin que traduz a versão de protocolo deles e não consegue assumir a conexão de novo, quando um novo processo assume, porque eles saem quando o servidor congela, antes de qualquer transferência ser enviada;
 - todos, quando `accepts-transfers` está desligado;
 - todos, atrás de um proxy Velocity (`velocity-forwarding=true`), porque uma transferência os levaria por fora do proxy.
 
@@ -348,7 +351,7 @@ Se o armazenamento original foi perdido de vez, restaure um backup correspondent
 | `rescue-interval-ticks` | 5 | Ticks entre as escritas do diário, de 1 a 1200. 5 é um quarto de segundo |
 | `rescue-journal-max-mb` | 256 | Tamanho em MiB acima do qual o diário é compactado para a última cópia de cada arquivo e chunk, de 16 a 65536 |
 
-O que isso custa, medido com 20 bots andando e alguns chunks mudando a cada segundo: no quarto de segundo padrão, cerca de 110 KiB/s escritos e 3.5 sincronizações por segundo; a cada segundo (`rescue-interval-ticks=20`), cerca de 45 KiB/s e 1 sincronização. Cada escrita consome cerca de um milissegundo do tick do servidor no padrão com 20 jogadores, e cerca de 5 a cada segundo, em que ela guarda mais. Com 100 jogadores em 8 lugares, são cerca de 2.8 MiB/s e 4 sincronizações por segundo no padrão, e cada escrita consome cerca de 4.5 milissegundos de um tick. Os chunks são salvos no mundo quando o vanilla os salva, e cada um é escrito no disco quando a próxima escrita do diário é, quase sempre em menos de um quarto de segundo, então o mundo nunca está à frente do diário.
+O que isso custa, medido com 20 bots andando e alguns chunks mudando a cada segundo: no quarto de segundo padrão, cerca de 110 KiB/s escritos e 3.5 sincronizações por segundo; a cada segundo (`rescue-interval-ticks=20`), cerca de 45 KiB/s e 1 sincronização. Cada escrita consome cerca de um milissegundo do tick do servidor no padrão com 20 jogadores, e cerca de 5 a cada segundo, em que ela guarda mais. Com 100 jogadores em 8 lugares, são cerca de 2.8 MiB/s e 4 sincronizações por segundo no padrão, e cada escrita consome cerca de 3 milissegundos de um tick. Os chunks são salvos no mundo quando o vanilla os salva, e cada um é escrito no disco quando a próxima escrita do diário é, quase sempre em menos de um quarto de segundo, então o mundo nunca está à frente do diário.
 
 ### O que um crash perde {#what-a-crash-loses}
 
