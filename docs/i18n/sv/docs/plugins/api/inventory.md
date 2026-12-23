@@ -404,13 +404,13 @@ int32_t calcite_v1_menu_property(uint64_t ctx, uint64_t player, int32_t property
 | Parameter | Typ | Beskrivning |
 | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | Spelaren. |
-| `property` | `i32` | Platsen, som i protokollet. |
+| `property` | `i32` | Platsen, som i protokollet. Ett städ har tre till: 1 är hur många föremål reparationen tar, 2 den lägsta kostnaden som är för hög, och 3 om förtrollningar får gå över sin högsta nivå. |
 
 Resultat: `i32`. Talet, 0 om menyn inte har något där.
 
 ## menu_set_property
 
-Ändrar ett av de talen. I en meny som behåller det, som kostnaden i ett städ, gäller det. I andra ser bara spelaren det, tills servern nästa gång skickar sitt eget.
+Ändrar ett av de talen. I en meny som behåller det, som kostnaden i ett städ, sidan på en läspulpet eller platserna i en tillverkare, gäller det. I andra ser bara spelaren det, tills servern nästa gång skickar sitt eget.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -423,7 +423,7 @@ int32_t calcite_v1_menu_set_property(uint64_t ctx, uint64_t player, int32_t prop
 | Parameter | Typ | Beskrivning |
 | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | Spelaren. |
-| `property` | `i32` | Platsen, som i protokollet. |
+| `property` | `i32` | Platsen, som `menu_property` har den. |
 | `value` | `i32` | Talet. |
 
 Returnerar 0 vid framgång.

@@ -8,7 +8,7 @@ import jrt.data.{Data, Items}
 import jrt.enums_bukkit.{constant_name, find_constant, known}
 import jrt.events.{SUBJECT, new_event}
 import jrt.game.{component, json_of, listed, need, set_listed}
-import jrt.inventories.{block_inventory, default_title, ender_inventory, entity_inventory, menu_for, menu_inventory, player_inventory, stack_or_none, viewers_of}
+import jrt.inventories.{block_inventory, ender_inventory, entity_inventory, menu_for, menu_inventory, plain_title, player_inventory, stack_or_none, viewers_of}
 import jrt.legacy.{text_json}
 import jrt.materials.{material_name}
 import jrt.outside.{Uuid}
@@ -35,11 +35,19 @@ const NAME: usize = 3
 const FIRST_NAME: usize = 4
 /// The ID of its menu type, a `String`, or null for a player's own.
 pub const MENU_TYPE: usize = 5
+/// The numbers a plugin gave it before it was open, a `String` of `place=number` words, or null.
+pub const WAITING: usize = 6
+/// The block a menu of the server's own is at, or null for none.
+pub const PLACE: usize = 7
 
 /// The number of the menu: 0 for the player's own, and `NOT_OPEN` for one that isn't open yet.
 pub const VIEW_NUMBER: usize = 0
 /// Whether it works by itself, as a real workbench does.
 const WORKS: usize = 1
+/// Whether that block has to be there, and near.
+pub const STRICT: usize = 2
+/// Whether a plugin gave it its title, and not what it's of.
+const TITLED: usize = 3
 const NOT_OPEN: i64 = -1
 
 /// What a click outside the window has for its slot.
@@ -109,7 +117,7 @@ fn view_class(type_name: String) -> i32 {
 
 /// The inventory's type of a menu, by its own and by what it's the menu of: chests, barrels and ender
 /// chests have the same one.
-fn type_for(menu: String, of: String) -> str {
+pub fn type_for(menu: String, of: String) -> str {
     return match menu.trim_prefix("minecraft:") {
         "inventory" => "CRAFTING",
         "generic_3x3" => if of.contains("dropper") { "DROPPER" } else { "DISPENSER" },
@@ -176,7 +184,8 @@ pub fn new_view(vm: mut Vm, top: Ref, player: Ref, title: Ref, menu: String, wor
     let below = player_inventory(mut vm, player)
     vm.put_r(o, BOTTOM, below)
     vm.put_r(o, VIEWER, player)
-    let shown = if title == NULL { titled(mut vm, type_name) } else { title }
+    let shown = if title == NULL { titled(mut vm, top, type_name) } else { title }
+    vm.put_i(o, TITLED, int(title != NULL))
     vm.put_r(o, NAME, shown)
     vm.put_r(o, FIRST_NAME, shown)
     if menu != "inventory" and menu != "mount" {
@@ -186,9 +195,31 @@ pub fn new_view(vm: mut Vm, top: Ref, player: Ref, title: Ref, menu: String, wor
     return o
 }
 
-fn titled(vm: mut Vm, type_name: String) -> Ref {
-    let name = default_title(type_name)
-    return component(mut vm, some("\{\"text\":\"{name}\"\}"))
+// The title what a menu's of has by itself: a block's name, if it was given one, or what the player's
+// language calls its kind.
+fn titled(vm: mut Vm, top: Ref, type_name: String) -> Ref {
+    if vm.peek_i(top, KIND) == BLOCK {
+        if let (world, x, y, z) = block_place(vm, vm.peek_r(top, OWNER)) {
+            if let named = vm.host.bags.block_name(world, x, y, z) {
+                return component(mut vm, some(named))
+            }
+        }
+    }
+    let key = match type_name {
+        "CHEST" => if vm.peek_i(top, SIZE) == 54 and vm.peek_i(top, KIND) == BLOCK { "container.chestDouble" } else { "container.chest" },
+        "ENDER_CHEST" => "container.enderchest",
+        "WORKBENCH" | "CRAFTING" | "CREATIVE" => "container.crafting",
+        "ENCHANTING" => "container.enchant",
+        "ANVIL" => "container.repair",
+        "SMITHING" | "SMITHING_NEW" => "container.upgrade",
+        "SHULKER_BOX" => "container.shulkerBox",
+        "CARTOGRAPHY" => "container.cartography_table",
+        "GRINDSTONE" => "container.grindstone_title",
+        "MERCHANT" => "merchant.trades",
+        _ => "container",
+    }
+    let whole = if key == "container" { "container.{type_name.to_lower_root()}" } else { String(key) }
+    return component(mut vm, some("\{\"translate\":\"{whole}\"\}"))
 }
 
 /// Whether what a menu is of keeps its items when nobody looks, as a chest does and an anvil doesn't.
@@ -242,14 +273,28 @@ fn view_of(vm: mut Vm, player: Ref) -> Ref ! Thrown {
 // Opening.
 
 /// The block a view or a call is about, for the server.
-fn block_place(vm: Vm, block: Ref) -> (String, i32, i32, i32)? {
+pub fn block_place(vm: Vm, block: Ref) -> (String, i32, i32, i32)? {
     let id = if let ok(t) = id_of(vm, vm.peek_r(block, 0)) { t } else { return none }
     return some((id, vm.peek_i(block, 0), vm.peek_i(block, 1), vm.peek_i(block, 2)))
 }
 
+// What the server opens for a view: what it's of, or where it is.
+fn station_of(vm: Vm, view: Ref) -> Station ! Thrown {
+    let top = vm.peek_r(view, TOP)
+    var station = Station { strict: vm.peek_i(view, STRICT) != 0 }
+    let place = if vm.peek_i(top, KIND) == BLOCK { vm.peek_r(top, OWNER) } else { vm.peek_r(view, PLACE) }
+    if place != NULL {
+        station.block = block_place(vm, place)
+    }
+    if vm.peek_i(top, KIND) == ENTITY {
+        station.entity = some(try uuid_of(vm, vm.peek_r(top, OWNER)))
+    }
+    return station
+}
+
 /// Shows a player a view that isn't open yet. Whatever they had open closes first. Whether it's open
 /// now: a listener can say no, and a player who's gone sees nothing.
-pub fn show(vm: mut Vm, view: Ref, station: Station) -> bool ! Thrown {
+pub fn show(vm: mut Vm, view: Ref) -> bool ! Thrown {
     let player = vm.peek_r(view, VIEWER)
     let who = try uuid_of(vm, player)
     if not vm.host.is_online(who) {
@@ -262,13 +307,68 @@ pub fn show(vm: mut Vm, view: Ref, station: Station) -> bool ! Thrown {
     }
     let instead = vm.peek_r(event, 2)
     let title = (try json_of(vm, if instead != NULL { instead } else { vm.peek_r(view, NAME) })) ?? "\"\""
+    var station = try station_of(vm, view)
+    if instead != NULL or vm.peek_i(view, TITLED) != 0 {
+        station.title = some(title.copy())
+    }
     let number = try open_outside(mut vm, view, who, station, title)
     if number == 0 {
         return false
     }
     vm.put_l(view, VIEW_NUMBER, number)
     remember(mut vm, view)
+    let waiting = vm.peek_r(view, WAITING)
+    if waiting != NULL {
+        let words = try vm.text(waiting)
+        for word in words.split_whitespace() {
+            let (which, value) = word.split_once("=") else continue
+            vm.host.bags.set_property(who, i32.parse(which) ?? 0, i32.parse(value) ?? 0)
+        }
+        vm.put_r(view, WAITING, NULL)
+    }
     return true
+}
+
+/// Whether it's the menu its player has open now.
+pub fn is_open(vm: mut Vm, view: Ref) -> bool {
+    let number = vm.peek_l(view, VIEW_NUMBER)
+    let player = vm.peek_r(view, VIEWER)
+    return number > 0 and known_view(mut vm, player, number) == view
+}
+
+/// One of the numbers the menu shows besides its items, by its place in it.
+pub fn number_in(vm: mut Vm, view: Ref, which: i32) -> i32 ! Thrown {
+    try vm.not_null(view)
+    if is_open(mut vm, view) {
+        let who = try uuid_of(vm, vm.peek_r(view, VIEWER))
+        return vm.host.bags.property(who, which)
+    }
+    let waiting = vm.peek_r(view, WAITING)
+    if waiting == NULL {
+        return 0
+    }
+    var held = 0
+    for word in (try vm.text(waiting)).split_whitespace() {
+        let (place, value) = word.split_once("=") else continue
+        if place == "{which}" {
+            held = i32.parse(value) ?? 0
+        }
+    }
+    return held
+}
+
+/// One that isn't open yet keeps it until it is.
+pub fn set_number_in(vm: mut Vm, view: Ref, which: i32, value: i32) ! Thrown {
+    try vm.not_null(view)
+    if is_open(mut vm, view) {
+        let who = try uuid_of(vm, vm.peek_r(view, VIEWER))
+        vm.host.bags.set_property(who, which, value)
+        return
+    }
+    let waiting = vm.peek_r(view, WAITING)
+    let before = if waiting == NULL { String() } else { try vm.text(waiting) }
+    let after = vm.new_text("{before} {which}={value}")
+    vm.put_r(view, WAITING, after)
 }
 
 // Has the server open it, and gives the menu's number, or 0.
@@ -279,7 +379,6 @@ fn open_outside(vm: mut Vm, view: Ref, who: Uuid, station: Station, title: Strin
     if vm.peek_i(view, WORKS) != 0 {
         var s = station.copy()
         s.menu = menu
-        s.title = some(title.copy())
         if kind == CUSTOM {
             s.slots = stacks_in(mut vm, top)
         }
@@ -332,16 +431,12 @@ pub fn open_inventory(vm: mut Vm, this: Ref, inventory: Ref) -> Ref ! Thrown {
     if kind == MENU or menu == "" {
         return NULL
     }
-    var station = Station()
-    if kind == BLOCK {
-        station.block = block_place(vm, vm.peek_r(inventory, OWNER))
+    var title = vm.peek_r(inventory, TITLE)
+    if title == NULL and kind == CUSTOM {
+        title = plain_title(mut vm, type_name)
     }
-    if kind == ENTITY {
-        station.entity = some(try uuid_of(vm, vm.peek_r(inventory, OWNER)))
-    }
-    let title = vm.peek_r(inventory, TITLE)
     let view = new_view(mut vm, inventory, this, title, String(menu), kind == BLOCK or kind == ENTITY)
-    return if try show(mut vm, view, station) { view } else { NULL }
+    return if try show(mut vm, view) { view } else { NULL }
 }
 
 //@ org/bukkit/entity/HumanEntity.openInventory(Lorg/bukkit/inventory/InventoryView;)V
@@ -352,14 +447,14 @@ pub fn open_view(vm: mut Vm, this: Ref, view: Ref) ! Thrown {
         fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Player must be the same")
     }
     if vm.peek_l(view, VIEW_NUMBER) == NOT_OPEN {
-        _ = try show(mut vm, view, Station())
+        _ = try show(mut vm, view)
         return
     }
     // One that was open before opens again over the same inventory.
     let top = vm.peek_r(view, TOP)
     let number = vm.peek_l(view, VIEW_NUMBER)
     if known_view(mut vm, this, number) != view and vm.peek_i(top, KIND) != MENU {
-        _ = try show(mut vm, view, Station())
+        _ = try show(mut vm, view)
     }
 }
 
@@ -390,8 +485,9 @@ fn open_station(vm: mut Vm, player: Ref, at: Ref, force: bool, type_name: str, b
     }
     let top = menu_inventory(mut vm, player, NOT_OPEN, type_name, size, NULL)
     let view = new_view(mut vm, top, player, NULL, String(menu), true)
-    let station = Station { block: block_place(vm, block), strict: not force }
-    if not try show(mut vm, view, station) {
+    vm.put_r(view, PLACE, block)
+    vm.put_i(view, STRICT, int(not force))
+    if not try show(mut vm, view) {
         return NULL
     }
     let number = vm.peek_l(view, VIEW_NUMBER)

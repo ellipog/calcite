@@ -404,13 +404,13 @@ int32_t calcite_v1_menu_property(uint64_t ctx, uint64_t player, int32_t property
 | Parámetro | Tipo | Descripción |
 | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | El jugador. |
-| `property` | `i32` | Su lugar, como en el protocolo. |
+| `property` | `i32` | Su lugar, como en el protocolo. Un yunque tiene tres más: 1 es cuántos objetos gasta la reparación, 2 el menor coste que ya es demasiado y 3 si los encantamientos pueden superar su nivel máximo. |
 
 Resultado: `i32`. El número, 0 si el menú no tiene ninguno ahí.
 
 ## menu_set_property
 
-Cambia uno de esos números. En un menú que lo conserva, como el coste de un yunque, cuenta. En otro solo lo ve el jugador, hasta que el servidor envíe el suyo.
+Cambia uno de esos números. En un menú que lo conserva, como el coste de un yunque, la página de un atril o las ranuras de un fabricador, cuenta. En otro solo lo ve el jugador, hasta que el servidor envíe el suyo.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
@@ -423,7 +423,7 @@ int32_t calcite_v1_menu_set_property(uint64_t ctx, uint64_t player, int32_t prop
 | Parámetro | Tipo | Descripción |
 | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | El jugador. |
-| `property` | `i32` | Su lugar, como en el protocolo. |
+| `property` | `i32` | Su lugar, como en `menu_property`. |
 | `value` | `i32` | El número. |
 
 Devuelve 0 si la operación se completa correctamente.

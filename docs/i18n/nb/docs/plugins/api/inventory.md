@@ -404,13 +404,13 @@ int32_t calcite_v1_menu_property(uint64_t ctx, uint64_t player, int32_t property
 | Parameter | Type | Beskrivelse |
 | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | Spilleren. |
-| `property` | `i32` | Plassen, som i protokollen. |
+| `property` | `i32` | Plassen, som i protokollen. En ambolt har tre til: 1 er hvor mange gjenstander reparasjonen tar, 2 den laveste kostnaden som er for høy, og 3 om fortryllelser kan gå over sitt høyeste nivå. |
 
 Resultat: `i32`. Tallet, 0 hvis menyen ikke har noe der.
 
 ## menu_set_property
 
-Endrer et av disse tallene. I en meny som holder på det, slik som kostnaden på en ambolt, gjelder det. I andre er det bare spilleren som ser det, til serveren neste gang sender sitt eget.
+Endrer et av disse tallene. I en meny som holder på det, slik som kostnaden på en ambolt, siden i en lesepult eller plassene i en fabrikator, gjelder det. I andre er det bare spilleren som ser det, til serveren neste gang sender sitt eget.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
@@ -423,7 +423,7 @@ int32_t calcite_v1_menu_set_property(uint64_t ctx, uint64_t player, int32_t prop
 | Parameter | Type | Beskrivelse |
 | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | Spilleren. |
-| `property` | `i32` | Plassen, som i protokollen. |
+| `property` | `i32` | Plassen, slik `menu_property` har den. |
 | `value` | `i32` | Tallet. |
 
 Returnerer 0 når kallet lykkes.

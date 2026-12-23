@@ -404,13 +404,13 @@ int32_t calcite_v1_menu_property(uint64_t ctx, uint64_t player, int32_t property
 | Parameter | Type | Description |
 | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | The player. |
-| `property` | `i32` | Its place, as in the protocol. |
+| `property` | `i32` | Its place, as in the protocol. An anvil has three more: 1 is how many items the repair takes, 2 the least cost that's too much, and 3 whether enchantments may go past their highest level. |
 
 Result: `i32`. The number, 0 if the menu has none there.
 
 ## menu_set_property
 
-Changes one of those numbers. In a menu that keeps it, such as an anvil's cost, it counts. In another only the player sees it, until the server next sends its own.
+Changes one of those numbers. In a menu that keeps it, such as an anvil's cost, a lectern's page or a crafter's slots, it counts. In another only the player sees it, until the server next sends its own.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -423,7 +423,7 @@ int32_t calcite_v1_menu_set_property(uint64_t ctx, uint64_t player, int32_t prop
 | Parameter | Type | Description |
 | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | The player. |
-| `property` | `i32` | Its place, as in the protocol. |
+| `property` | `i32` | Its place, as `menu_property` has it. |
 | `value` | `i32` | The number. |
 
 Returns 0 on success.

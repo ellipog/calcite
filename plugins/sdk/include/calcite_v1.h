@@ -3029,8 +3029,9 @@ CALCITE_V1_IMPORT("menu_refresh") int32_t calcite_v1_menu_refresh(uint64_t ctx, 
  * 332)
  */
 CALCITE_V1_IMPORT("menu_property") int32_t calcite_v1_menu_property(uint64_t ctx, uint64_t player, int32_t property, int32_t* out);
-/* Changes one of those numbers. In a menu that keeps it, such as an anvil's cost, it counts. In
- * another only the player sees it, until the server next sends its own. (ID 333)
+/* Changes one of those numbers. In a menu that keeps it, such as an anvil's cost, a lectern's page
+ * or a crafter's slots, it counts. In another only the player sees it, until the server next sends
+ * its own. (ID 333)
  */
 CALCITE_V1_IMPORT("menu_set_property") int32_t calcite_v1_menu_set_property(uint64_t ctx, uint64_t player, int32_t property, int32_t value);
 /* Has a player hold another slot of their hotbar. (ID 334) */

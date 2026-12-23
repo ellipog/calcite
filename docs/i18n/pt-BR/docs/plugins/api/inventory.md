@@ -404,13 +404,13 @@ int32_t calcite_v1_menu_property(uint64_t ctx, uint64_t player, int32_t property
 | Parâmetro | Tipo | Descrição |
 | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | O jogador. |
-| `property` | `i32` | O lugar dele, como no protocolo. |
+| `property` | `i32` | O lugar dele, como no protocolo. Uma bigorna tem mais três: 1 é quantos itens o reparo gasta, 2 o menor custo que já é demais e 3 se os encantamentos podem passar do nível máximo. |
 
 Resultado: `i32`. O número, 0 se o menu não tiver nenhum ali.
 
 ## menu_set_property
 
-Muda um desses números. Em um menu que o guarda, como o custo de uma bigorna, ele vale. Em outro só o jogador o vê, até o servidor enviar o seu.
+Muda um desses números. Em um menu que o guarda, como o custo de uma bigorna, a página de um atril ou os espaços de um fabricador, ele vale. Em outro só o jogador o vê, até o servidor enviar o seu.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
@@ -423,7 +423,7 @@ int32_t calcite_v1_menu_set_property(uint64_t ctx, uint64_t player, int32_t prop
 | Parâmetro | Tipo | Descrição |
 | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | O jogador. |
-| `property` | `i32` | O lugar dele, como no protocolo. |
+| `property` | `i32` | O lugar dele, como em `menu_property`. |
 | `value` | `i32` | O número. |
 
 Retorna 0 se a operação for bem-sucedida.

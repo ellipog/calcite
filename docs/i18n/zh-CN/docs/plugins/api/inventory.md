@@ -404,13 +404,13 @@ int32_t calcite_v1_menu_property(uint64_t ctx, uint64_t player, int32_t property
 | 参数 | 类型 | 说明 |
 | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | 玩家。 |
-| `property` | `i32` | 它的位置，与协议中相同。 |
+| `property` | `i32` | 它的位置，与协议中相同。铁砧另有三个：1 是修复消耗的物品数量，2 是被视为过于昂贵的最低花费，3 是附魔能否超过其最高等级。 |
 
 结果： `i32`. 数值，如果菜单在那里没有则为 0。
 
 ## menu_set_property
 
-更改其中一个数值。在会保存它的菜单中，例如铁砧的花费，它会真正生效。在其他菜单中只有玩家能看到，直到服务器下次发送自己的数值。
+更改其中一个数值。在会保存它的菜单中，例如铁砧的花费、讲台的页码或合成器的栏位，它会真正生效。在其他菜单中只有玩家能看到，直到服务器下次发送自己的数值。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -423,7 +423,7 @@ int32_t calcite_v1_menu_set_property(uint64_t ctx, uint64_t player, int32_t prop
 | 参数 | 类型 | 说明 |
 | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | 玩家。 |
-| `property` | `i32` | 它的位置，与协议中相同。 |
+| `property` | `i32` | 它的位置，与 `menu_property` 中相同。 |
 | `value` | `i32` | 数值。 |
 
 成功时返回 0。
