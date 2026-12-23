@@ -1,0 +1,86 @@
+/// `max-tick-time` on a server that's behind but still ticks (CAL-2875), in a process of its own that
+/// ticks as the server's loop does, with 2.5 ms a tick and ticks that take 15:
+/// - Twice `max-tick-time` behind, it goes on, where vanilla's watchdog would have stopped it.
+/// - The tick after that never ends. It's stopped once that tick has taken `max-tick-time`, and the
+///   log has that tick's time, not how far behind the server was.
+module test.watchdog_behind
+
+import server.log.{Log, OverloadTracker}
+import server.watchdog.{Watch, Watchdog}
+import std.env.{variable}
+import std.process.{Command, current_exe}
+import std.thread.{sleep}
+import std.time.{Instant}
+import test.support.crash_child.{crash_output, with_crash_dir}
+
+const STEP_NS: u64 = 2500000
+const TICK_NS: u64 = 15000000
+const MAX_MS: i64 = 2000
+const MAX_NS: u64 = 2000000000
+
+const TOOK: str = "A single server tick took "
+
+fn check(good: bool, what: String) {
+    assert(good, "watchdog_behind: {what}")
+}
+
+fn behind_then_stuck() {
+    let start = unsafe { Instant.now() }
+    let watch = Receiver<Watch>()
+    var tell = watch.sender()
+    _ = unsafe { Thread.spawn(Watchdog { max_ms: MAX_MS, start: start, watch: watch, out: Log.console(), before_players: [], after_players: [], processors: 1 }) }
+    var next = unsafe { Instant.now() }.nanos_since(start) + STEP_NS
+    var overload = OverloadTracker.new(next)
+    var ticks = 0
+    var slowest: u64 = 0
+    loop {
+        let now = unsafe { Instant.now() }.nanos_since(start)
+        _ = overload.check(now, mut next, STEP_NS)
+        next += STEP_NS
+        tell.send(Watch.tick(now, next, STEP_NS))
+        if now > next + 2 * MAX_NS {
+            break
+        }
+        unsafe { sleep(TICK_NS) }
+        let done = unsafe { Instant.now() }.nanos_since(start)
+        overload.tick_done(done, next)
+        ticks += 1
+        slowest = if done - now > slowest { done - now } else { slowest }
+    }
+    println("went on for {ticks} ticks, the slowest {slowest / 1000000} ms")
+    // The last tick told never ends.
+    loop {
+        unsafe { sleep(1000000000) }
+    }
+}
+
+// What `Watch.tick` counts from.
+fn from(watch: Watch) -> u64 {
+    return match watch {
+        Watch.Next(at, _) => at,
+        _ => panic("watchdog_behind: a tick told as something else"),
+    }
+}
+
+pub fn main() {
+    if variable("CALCITE_WATCHDOG_CASE") != none {
+        behind_then_stuck()
+        return
+    }
+    // On time, in a sprint, whose next tick is due at once, and behind.
+    check(from(Watch.tick(1000, 1000 + STEP_NS, STEP_NS)) == 1000 + STEP_NS, String("a tick on time counts from when the next is due"))
+    check(from(Watch.tick(1000, 1000, STEP_NS)) == 1000, String("a sprint's tick counts from its start"))
+    check(from(Watch.tick(90000000000, 1000, STEP_NS)) == 90000000000, String("a late tick counts from its start"))
+
+    with_crash_dir(|dir| {
+        let ended = crash_output(Command.new(current_exe()).arg("watchdog_behind").env("CALCITE_WATCHDOG_CASE", "behind").dir(dir), String("behind"))
+        let said = "{ended.text()}{ended.error_text()}"
+        check(said.contains("went on for "), "a server that was only behind was stopped: {ended.status}\n{said}")
+        check(ended.status.code == some(1), "the stuck server ended with {ended.status}:\n{said}")
+        let at = said.find(TOOK) ?? panic("watchdog_behind: nothing says how long the tick took:\n{said}")
+        let rest = said[at + TOOK.len()..]
+        let took = f64.parse(rest[..rest.find(" ")!]) ?? panic("watchdog_behind: no time in {rest}")
+        check(took >= 2.0 and took < 5.5, "the tick took {took} seconds, where it's stopped after 2, or after 6 if the 4 the server was behind counted")
+    })
+    println("ok")
+}
