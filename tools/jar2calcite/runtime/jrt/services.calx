@@ -1,0 +1,231 @@
+module jrt.services
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.classes.{LINKED_HASH_SET, REGISTERED_SERVICE_PROVIDER, SERVICE_PRIORITY, SERVICE_REGISTER_EVENT, SERVICE_UNREGISTER_EVENT, SIMPLE_SERVICES_MANAGER}
+import jrt.enums_bukkit.{all_of, constant, known, value_of}
+import jrt.game.{SERVICES, list_in, listed, set_listed}
+import jrt.lists.{unmodifiable_list}
+import jrt.object.{new_table, same, table_put}
+import jrt.plugin_events.{tell}
+import jrt.vm.{Vm}
+
+// Services: a plugin registers an object for a class both it and others know, such as Vault's
+// `Economy`, and the others ask for whoever provides that class. It's how plugins use each other
+// without naming each other, and it takes one machine with both in it.
+//
+// All there are are in one list, each service's together and those with the highest priority first.
+
+const SERVICE: usize = 0
+const OWNER: usize = 1
+const PROVIDER: usize = 2
+const PRIORITY: usize = 0
+
+//@ org/bukkit/Bukkit.getServicesManager()Lorg/bukkit/plugin/ServicesManager;
+pub fn get_manager(vm: mut Vm) -> Ref {
+    return vm.single(SIMPLE_SERVICES_MANAGER)
+}
+
+//@ org/bukkit/Server.getServicesManager()Lorg/bukkit/plugin/ServicesManager;
+pub fn server_manager(vm: mut Vm, _this: Ref) -> Ref {
+    return get_manager(mut vm)
+}
+
+fn all_of_them(vm: mut Vm) -> List<Ref> {
+    let all = list_in(mut vm, SERVICES)
+    return listed(vm, all)
+}
+
+fn keep_only(vm: mut Vm, kept: own List<Ref>) {
+    let all = list_in(mut vm, SERVICES)
+    set_listed(mut vm, all, kept)
+}
+
+// Those for one service. A class has one `Class`, so they're compared as they are.
+fn for_service(vm: mut Vm, service: Ref) -> List<Ref> {
+    let all = all_of_them(mut vm)
+    return all.filter(|r| vm.peek_r(r, SERVICE) == service)
+}
+
+//@ org/bukkit/plugin/ServicesManager.register(Ljava/lang/Class;Ljava/lang/Object;Lorg/bukkit/plugin/Plugin;Lorg/bukkit/plugin/ServicePriority;)V
+pub fn register(vm: mut Vm, _this: Ref, service: Ref, provider: Ref, plugin: Ref, priority: Ref) ! Thrown {
+    try vm.not_null(service)
+    let made = vm.new_object(REGISTERED_SERVICE_PROVIDER)
+    try init_provider(mut vm, made, service, provider, priority, plugin)
+    let mine = vm.peek_i(made, PRIORITY)
+    var there = for_service(mut vm, service)
+    // Bukkit looks for the place as Java's `binarySearch` does, so one goes before another of the same
+    // priority if that's where the search ends.
+    var low = 0
+    var high = i32.wrap(there.len()) - 1
+    while low <= high {
+        let middle = (low + high) / 2
+        let other = vm.peek_i(there[usize.wrap(middle)], PRIORITY)
+        if other > mine {
+            low = middle + 1
+        } else if other < mine {
+            high = middle - 1
+        } else {
+            low = middle
+            break
+        }
+    }
+    there.insert(usize.wrap(low), made)
+    var all = all_of_them(mut vm).filter(|r| vm.peek_r(r, SERVICE) != service)
+    all.extend(there)
+    keep_only(mut vm, all)
+    tell(mut vm, SERVICE_REGISTER_EVENT, made)
+}
+
+// Takes those out, and then says so of each.
+fn take_out(vm: mut Vm, gone: List<Ref>) {
+    if gone.is_empty() {
+        return
+    }
+    let kept = all_of_them(mut vm).filter(|r| not gone.contains(r))
+    keep_only(mut vm, kept)
+    for r in gone {
+        tell(mut vm, SERVICE_UNREGISTER_EVENT, r)
+    }
+}
+
+/// Takes out all a plugin provides, as it's disabled.
+pub fn unregister_all(vm: mut Vm, plugin: Ref) ! Thrown {
+    var gone: List<Ref> = []
+    for r in all_of_them(mut vm) {
+        let owner = vm.peek_r(r, OWNER)
+        if try same(mut vm, owner, plugin) {
+            gone.push(r)
+        }
+    }
+    take_out(mut vm, gone)
+}
+
+//@ org/bukkit/plugin/ServicesManager.unregisterAll(Lorg/bukkit/plugin/Plugin;)V
+pub fn unregister_all_of(vm: mut Vm, _this: Ref, plugin: Ref) ! Thrown {
+    try unregister_all(mut vm, plugin)
+}
+
+//@ org/bukkit/plugin/ServicesManager.unregister(Ljava/lang/Class;Ljava/lang/Object;)V
+pub fn unregister_one(vm: mut Vm, _this: Ref, service: Ref, provider: Ref) {
+    let gone = for_service(mut vm, service).filter(|r| vm.peek_r(r, PROVIDER) == provider)
+    take_out(mut vm, gone)
+}
+
+//@ org/bukkit/plugin/ServicesManager.unregister(Ljava/lang/Object;)V
+pub fn unregister_provider(vm: mut Vm, _this: Ref, provider: Ref) {
+    let gone = all_of_them(mut vm).filter(|r| vm.peek_r(r, PROVIDER) == provider)
+    take_out(mut vm, gone)
+}
+
+//@ org/bukkit/plugin/ServicesManager.load(Ljava/lang/Class;)Ljava/lang/Object;
+pub fn load(vm: mut Vm, _this: Ref, service: Ref) -> Ref {
+    let there = for_service(mut vm, service)
+    return if there.is_empty() { NULL } else { vm.peek_r(there[0], PROVIDER) }
+}
+
+//@ org/bukkit/plugin/ServicesManager.getRegistration(Ljava/lang/Class;)Lorg/bukkit/plugin/RegisteredServiceProvider;
+pub fn get_registration(vm: mut Vm, _this: Ref, service: Ref) -> Ref {
+    let there = for_service(mut vm, service)
+    return if there.is_empty() { NULL } else { there[0] }
+}
+
+//@ org/bukkit/plugin/ServicesManager.getRegistrations(Lorg/bukkit/plugin/Plugin;)Ljava/util/List;
+pub fn registrations_of(vm: mut Vm, _this: Ref, plugin: Ref) -> Ref ! Thrown {
+    var out: List<Ref> = []
+    for r in all_of_them(mut vm) {
+        let owner = vm.peek_r(r, OWNER)
+        if try same(mut vm, owner, plugin) {
+            out.push(r)
+        }
+    }
+    let list = vm.new_list(out)
+    return try unmodifiable_list(mut vm, list)
+}
+
+//@ org/bukkit/plugin/ServicesManager.getRegistrations(Ljava/lang/Class;)Ljava/util/Collection;
+pub fn registrations_for(vm: mut Vm, _this: Ref, service: Ref) -> Ref ! Thrown {
+    let there = for_service(mut vm, service)
+    let list = vm.new_list(there)
+    return try unmodifiable_list(mut vm, list)
+}
+
+//@ org/bukkit/plugin/ServicesManager.getKnownServices()Ljava/util/Collection;
+pub fn known_services(vm: mut Vm, _this: Ref) -> Ref ! Thrown {
+    let out = new_table(mut vm, LINKED_HASH_SET, true)
+    for r in all_of_them(mut vm) {
+        let service = vm.peek_r(r, SERVICE)
+        _ = try table_put(mut vm, out, service, NULL)
+    }
+    return out
+}
+
+//@ org/bukkit/plugin/ServicesManager.isProvidedFor(Ljava/lang/Class;)Z
+pub fn is_provided(vm: mut Vm, _this: Ref, service: Ref) -> bool {
+    return not for_service(mut vm, service).is_empty()
+}
+
+// `RegisteredServiceProvider`.
+
+//@ org/bukkit/plugin/RegisteredServiceProvider.<init>(Ljava/lang/Class;Ljava/lang/Object;Lorg/bukkit/plugin/ServicePriority;Lorg/bukkit/plugin/Plugin;)V
+pub fn init_provider(vm: mut Vm, this: Ref, service: Ref, provider: Ref, priority: Ref, plugin: Ref) ! Thrown {
+    try vm.set_r(this, SERVICE, service)
+    vm.put_r(this, PROVIDER, provider)
+    vm.put_r(this, OWNER, plugin)
+    let rank = try vm.get_i(priority, 0)
+    vm.put_i(this, PRIORITY, rank)
+}
+
+//@ org/bukkit/plugin/RegisteredServiceProvider.getService()Ljava/lang/Class;
+pub fn get_service(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, SERVICE)
+}
+
+//@ org/bukkit/plugin/RegisteredServiceProvider.getPlugin()Lorg/bukkit/plugin/Plugin;
+pub fn get_plugin(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, OWNER)
+}
+
+//@ org/bukkit/plugin/RegisteredServiceProvider.getProvider()Ljava/lang/Object;
+pub fn get_provider(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, PROVIDER)
+}
+
+//@ org/bukkit/plugin/RegisteredServiceProvider.getPriority()Lorg/bukkit/plugin/ServicePriority;
+pub fn get_priority(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let name = match try vm.get_i(this, PRIORITY) {
+        0 => "Lowest",
+        1 => "Low",
+        2 => "Normal",
+        3 => "High",
+        _ => "Highest",
+    }
+    return known(mut vm, SERVICE_PRIORITY, name)
+}
+
+/// The one with the higher priority comes first.
+//@ org/bukkit/plugin/RegisteredServiceProvider.compareTo(Lorg/bukkit/plugin/RegisteredServiceProvider;)I
+pub fn compare(vm: Vm, this: Ref, other: Ref) -> i32 ! Thrown {
+    let a = try vm.get_i(this, PRIORITY)
+    let b = try vm.get_i(other, PRIORITY)
+    return if a == b { 0 } else if a < b { 1 } else { -1 }
+}
+
+//@ org/bukkit/plugin/RegisteredServiceProvider.compareTo(Ljava/lang/Object;)I
+pub fn compare_any(vm: Vm, this: Ref, other: Ref) -> i32 ! Thrown {
+    return try compare(vm, this, try vm.cast(other, REGISTERED_SERVICE_PROVIDER))
+}
+
+//@ org/bukkit/plugin/ServicePriority.*:Lorg/bukkit/plugin/ServicePriority;
+pub fn priority_constant(vm: mut Vm, name: String) -> Ref ! Thrown {
+    return try constant(mut vm, SERVICE_PRIORITY, name)
+}
+
+//@ org/bukkit/plugin/ServicePriority.values()[Lorg/bukkit/plugin/ServicePriority;
+pub fn priorities(vm: mut Vm) -> Ref {
+    return all_of(mut vm, SERVICE_PRIORITY, "org/bukkit/plugin/ServicePriority")
+}
+
+//@ org/bukkit/plugin/ServicePriority.valueOf(Ljava/lang/String;)Lorg/bukkit/plugin/ServicePriority;
+pub fn priority_named(vm: mut Vm, name: Ref) -> Ref ! Thrown {
+    return try value_of(mut vm, SERVICE_PRIORITY, name)
+}

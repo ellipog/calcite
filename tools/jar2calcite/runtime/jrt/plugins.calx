@@ -1,17 +1,19 @@
 module jrt.plugins
 
 import jrt.base.{NULL, Ref, Thrown}
-import jrt.classes.{ACTION, ASYNC_PLAYER_CHAT_EVENT, BLOCK_BREAK_EVENT, BLOCK_FACE, BLOCK_PLACE_EVENT, CRAFT_SERVER, DAMAGE_CAUSE, ENTITY_DAMAGE_BY_ENTITY_EVENT, ENTITY_DAMAGE_EVENT, EQUIPMENT_SLOT, EVENT_RESULT, FILE, HASH_SET, ILLEGAL_ARGUMENT_EXCEPTION, ILLEGAL_STATE_EXCEPTION, JAVA_PLUGIN, PERMISSION_DEFAULT, PLAYER_COMMAND_PREPROCESS_EVENT, PLAYER_DEATH_EVENT, PLAYER_INTERACT_EVENT, PLAYER_JOIN_EVENT, PLAYER_MOVE_EVENT, PLAYER_QUIT_EVENT, PLAYER_RESPAWN_EVENT, PLAYER_TELEPORT_EVENT, PLUGIN_DESCRIPTION_FILE, QUIT_REASON, SIMPLE_PLUGIN_MANAGER, TELEPORT_CAUSE}
-import jrt.commands.{CommandPlan, add_command, complete_line, find_command, run_line}
+import jrt.classes.{ACTION, ASYNC_PLAYER_CHAT_EVENT, BLOCK_BREAK_EVENT, BLOCK_FACE, BLOCK_PLACE_EVENT, CRAFT_SERVER, DAMAGE_CAUSE, ENTITY_DAMAGE_BY_ENTITY_EVENT, ENTITY_DAMAGE_EVENT, EQUIPMENT_SLOT, EVENT_RESULT, FILE, HASH_SET, ILLEGAL_ARGUMENT_EXCEPTION, ILLEGAL_STATE_EXCEPTION, JAVA_PLUGIN, PERMISSION_DEFAULT, PLAYER_COMMAND_PREPROCESS_EVENT, PLAYER_DEATH_EVENT, PLAYER_INTERACT_EVENT, PLAYER_JOIN_EVENT, PLAYER_MOVE_EVENT, PLAYER_QUIT_EVENT, PLAYER_RESPAWN_EVENT, PLAYER_TELEPORT_EVENT, PLUGIN_DESCRIPTION_FILE, PLUGIN_DISABLE_EVENT, PLUGIN_ENABLE_EVENT, QUIT_REASON, SIMPLE_PLUGIN_MANAGER, TELEPORT_CAUSE}
+import jrt.commands.{CommandPlan, add_command, complete_line, find_command, owner_of as command_owner, run_line}
 import jrt.enums_bukkit.{default_named, find_constant, known}
 import jrt.events.{CAUSE, FROM, MESSAGE, TO, fire, full_name, is_cancelled, is_click_cancelled, new_event, unregister_all_of}
-import jrt.game.{PERMISSIONS, PLUGIN, array_of, component, json_of, keep_in, list_in, listed, log_thrown, plugin_of, text_list}
+import jrt.game.{PERMISSIONS, PLUGINS, add_to, all_plugins, array_of, component, jar_of, json_of, list_in, listed, log_thrown, plugin_of, plugin_with, set_listed, text_list}
 import jrt.outside.{CommandSpec, Place, Uuid}
 import jrt.lang
 import jrt.logging.{logger_name as name_of_logger, new_logger}
 import jrt.object.{new_table, same, table_put, text_of}
+import jrt.plugin_events.{tell, tell_started}
 import jrt.players.{Who, add_permission, entity_ref, everyone, find_permission, forget, new_permission, player_ref, sender}
 import jrt.scheduler.{cancel_all}
+import jrt.services
 import jrt.threads.{run_due}
 import jrt.vm.{PLUGIN_DESCRIPTION, PLUGIN_FOLDER, PLUGIN_LOGGER, PLUGIN_NAME, Vm, int}
 import jrt.worlds.{location_at, new_block, place_at, world_ref}
@@ -38,20 +40,25 @@ const SOFT_DEPENDS: usize = 9
 const LOADS_BEFORE: usize = 10
 const CONTRIBUTORS: usize = 11
 const MADE_PERMISSIONS: usize = 12
+const PROVIDES: usize = 13
 
 // plugin.yml.
 
 /// Paper's own description file, which it takes over `plugin.yml` where a jar has both.
 const PAPER_FILE: str = "paper-plugin.yml"
 
-fn plugin_yml(vm: mut Vm) -> Yaml ! Thrown {
-    let file = if vm.resources.contains(PAPER_FILE) { PAPER_FILE } else { "plugin.yml" }
-    if not vm.resources.contains(file) {
-        fail vm.raise(ILLEGAL_STATE_EXCEPTION, "Jar does not contain plugin.yml")
+// The description in the jar a plugin is from, and whether it's Paper's.
+fn plugin_yml(vm: mut Vm, plugin: Ref) -> (Yaml, bool) ! Thrown {
+    let jar = jar_of(vm, plugin)
+    var file = PAPER_FILE
+    var bytes = vm.file_in(jar, file)
+    if bytes == none {
+        file = "plugin.yml"
+        bytes = vm.file_in(jar, file)
     }
-    let text = String.from_utf8(vm.resources[file].copy()) ?? ""
-    match parse(text) {
-        ok(y) => return y,
+    let found = bytes else fail vm.raise(ILLEGAL_STATE_EXCEPTION, "Jar does not contain plugin.yml")
+    match parse(String.from_utf8(found.copy()) ?? "") {
+        ok(y) => return (y, file == PAPER_FILE),
         err(e) => fail vm.raise(ILLEGAL_STATE_EXCEPTION, "Invalid {file}: {e}"),
     }
 }
@@ -106,7 +113,7 @@ fn new_description(vm: mut Vm, y: Yaml) -> Ref ! Thrown {
     authors.extend(texts_at(y, "authors"))
     let who = text_list(mut vm, authors)
     vm.put_r(o, AUTHORS, who)
-    for (at, key) in [(DEPENDS, "depend"), (SOFT_DEPENDS, "softdepend"), (LOADS_BEFORE, "loadbefore"), (CONTRIBUTORS, "contributors")] {
+    for (at, key) in [(DEPENDS, "depend"), (SOFT_DEPENDS, "softdepend"), (LOADS_BEFORE, "loadbefore"), (CONTRIBUTORS, "contributors"), (PROVIDES, "provides")] {
         let held = text_list(mut vm, texts_at(y, key))
         vm.put_r(o, at, held)
     }
@@ -175,7 +182,7 @@ fn command_plans(vm: mut Vm, y: Yaml) -> List<CommandPlan> {
 pub fn init(vm: mut Vm, this: Ref) ! Thrown {
     try vm.not_null(this)
     // Paper's class loader fills these in from here too, so a plugin's own constructor can use them.
-    let y = try plugin_yml(mut vm)
+    let (y, _) = try plugin_yml(mut vm, this)
     let about = try new_description(mut vm, y)
     let name = vm.peek_r(about, NAME)
     vm.put_r(this, PLUGIN_NAME, name)
@@ -189,7 +196,8 @@ pub fn init(vm: mut Vm, this: Ref) ! Thrown {
     let logger_name = if prefix == NULL { called } else { try vm.text(prefix) }
     let logger = new_logger(mut vm, logger_name)
     vm.put_r(this, PLUGIN_LOGGER, logger)
-    keep_in(mut vm, PLUGIN, this)
+    let all = list_in(mut vm, PLUGINS)
+    add_to(mut vm, all, this)
 }
 
 //@ org/bukkit/plugin/Plugin.getName()Ljava/lang/String;
@@ -223,7 +231,14 @@ pub fn is_enabled(vm: Vm, this: Ref) -> bool ! Thrown {
 pub fn get_command(vm: mut Vm, this: Ref, name: Ref) -> Ref ! Thrown {
     try vm.not_null(this)
     let wanted = try vm.text(name)
-    return try find_command(mut vm, wanted)
+    let found = try find_command(mut vm, wanted)
+    if found == NULL or command_owner(vm, found) == this {
+        return found
+    }
+    // Another plugin has it by that name, and this one's is only there with its own before it.
+    let own_name = try vm.text(vm.peek_r(this, PLUGIN_NAME))
+    let own_one = try find_command(mut vm, "{own_name.to_lower_root()}:{wanted}")
+    return if own_one != NULL and command_owner(vm, own_one) == this { own_one } else { NULL }
 }
 
 //@ org/bukkit/plugin/java/JavaPlugin.onLoad()V
@@ -245,18 +260,26 @@ pub fn on_tab_complete(_this: Ref, _who: Ref, _command: Ref, _label: Ref, _args:
 //@ org/bukkit/plugin/java/JavaPlugin.getPlugin(Ljava/lang/Class;)Lorg/bukkit/plugin/java/JavaPlugin;
 pub fn plugin_of_class(vm: mut Vm, class: Ref) -> Ref ! Thrown {
     let wanted = try vm.get_i(class, 0)
-    let plugin = plugin_of(mut vm)
-    if plugin == NULL or not vm.is_a(plugin, wanted) or wanted == JAVA_PLUGIN {
-        let name = vm.class_name(wanted)
-        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "class {name} is not provided by class org.bukkit.plugin.java.PluginClassLoader")
+    let plugin = plugin_with(mut vm, wanted)
+    if plugin == NULL or not vm.is_a(plugin, wanted) {
+        fail not_provided(mut vm, wanted)
     }
     return plugin
 }
 
+fn not_provided(vm: mut Vm, class: i32) -> Thrown {
+    let name = vm.class_name(class)
+    return vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "class {name} is not provided by class org.bukkit.plugin.java.PluginClassLoader")
+}
+
 //@ org/bukkit/plugin/java/JavaPlugin.getProvidingPlugin(Ljava/lang/Class;)Lorg/bukkit/plugin/java/JavaPlugin;
 pub fn providing_plugin(vm: mut Vm, class: Ref) -> Ref ! Thrown {
-    try vm.not_null(class)
-    return plugin_of(mut vm)
+    let wanted = try vm.get_i(class, 0)
+    let plugin = plugin_with(mut vm, wanted)
+    if plugin == NULL {
+        fail not_provided(mut vm, wanted)
+    }
+    return plugin
 }
 
 //@ org/bukkit/plugin/java/JavaPlugin.equals(Ljava/lang/Object;)Z
@@ -358,6 +381,12 @@ pub fn meta_loads_before(vm: Vm, this: Ref) -> Ref ! Thrown {
     return try vm.get_r(this, LOADS_BEFORE)
 }
 
+//@ org/bukkit/plugin/PluginDescriptionFile.getProvides()Ljava/util/List;
+//@ io/papermc/paper/plugin/configuration/PluginMeta.getProvidedPlugins()Ljava/util/List;
+pub fn meta_provides(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, PROVIDES)
+}
+
 //@ org/bukkit/plugin/PluginDescriptionFile.getPermissions()Ljava/util/List;
 //@ io/papermc/paper/plugin/configuration/PluginMeta.getPermissions()Ljava/util/List;
 pub fn meta_permissions(vm: Vm, this: Ref) -> Ref ! Thrown {
@@ -410,7 +439,9 @@ pub fn println_text(vm: mut Vm, this: Ref, o: Ref) ! Thrown {
     vm.host.log("WARN", "Nag author(s): '{authors}' of '{full}' about their usage of System.out/err.print. Please use your plugin's logger instead (JavaPlugin#getLogger).")
 }
 
-// `PluginManager`. This is the only plugin there is: another one is on the other side of a wall.
+// `PluginManager`. The plugins there are are those converted together: another one is on the other side
+// of a wall.
+
 /// The one plugin manager.
 pub fn manager(vm: mut Vm) -> Ref {
     return vm.single(SIMPLE_PLUGIN_MANAGER)
@@ -418,19 +449,32 @@ pub fn manager(vm: mut Vm) -> Ref {
 
 //@ org/bukkit/plugin/PluginManager.getPlugin(Ljava/lang/String;)Lorg/bukkit/plugin/Plugin;
 pub fn plugin_named(vm: mut Vm, _this: Ref, name: Ref) -> Ref ! Thrown {
-    let plugin = plugin_of(mut vm)
-    if name == NULL or plugin == NULL {
+    if name == NULL {
         return NULL
     }
     let wanted = (try vm.text(name)).replace(" ", "_").to_lower_root()
-    let had = (try vm.text(vm.peek_r(plugin, PLUGIN_NAME))).to_lower_root()
-    return if wanted == had { plugin } else { NULL }
+    let all = all_plugins(mut vm)
+    for p in all {
+        if (try vm.text(vm.peek_r(p, PLUGIN_NAME))).to_lower_root() == wanted {
+            return p
+        }
+    }
+    // One that says it stands in for the plugin of that name.
+    for p in all {
+        let others = listed(vm, vm.peek_r(vm.peek_r(p, PLUGIN_DESCRIPTION), PROVIDES))
+        for o in others {
+            if (try vm.text(o)).replace(" ", "_").to_lower_root() == wanted {
+                return p
+            }
+        }
+    }
+    return NULL
 }
 
 //@ org/bukkit/plugin/PluginManager.getPlugins()[Lorg/bukkit/plugin/Plugin;
 pub fn get_plugins(vm: mut Vm, _this: Ref) -> Ref {
-    let plugin = plugin_of(mut vm)
-    return array_of(mut vm, "org/bukkit/plugin/Plugin", if plugin == NULL { [] } else { [plugin] })
+    let all = all_plugins(mut vm)
+    return array_of(mut vm, "org/bukkit/plugin/Plugin", all)
 }
 
 //@ org/bukkit/plugin/PluginManager.isPluginEnabled(Ljava/lang/String;)Z
@@ -442,6 +486,17 @@ pub fn is_named_enabled(vm: mut Vm, this: Ref, name: Ref) -> bool ! Thrown {
 //@ org/bukkit/plugin/PluginManager.isPluginEnabled(Lorg/bukkit/plugin/Plugin;)Z
 pub fn is_plugin_enabled(vm: Vm, _this: Ref, plugin: Ref) -> bool {
     return plugin != NULL and vm.peek_i(plugin, ENABLED) != 0
+}
+
+//@ org/bukkit/plugin/PluginManager.enablePlugin(Lorg/bukkit/plugin/Plugin;)V
+pub fn enable_plugin(vm: mut Vm, _this: Ref, plugin: Ref) ! Thrown {
+    try vm.not_null(plugin)
+    _ = enable(mut vm, plugin)
+}
+
+//@ org/bukkit/plugin/PluginManager.disablePlugins()V
+pub fn disable_plugins(vm: mut Vm, _this: Ref) {
+    disable_all(mut vm)
 }
 
 //@ org/bukkit/plugin/PluginManager.disablePlugin(Lorg/bukkit/plugin/Plugin;)V
@@ -488,11 +543,78 @@ fn names(vm: Vm, plugin: Ref) -> (String, String) {
     return (shown_name, own_name)
 }
 
+/// Makes each plugin with its one of `makers`, in the order they load. `folders` has the folders they
+/// have in `plugins/`, to name one by. One whose constructor throws isn't there, and the others are, as
+/// on Paper. Says how many are.
+pub fn make_all(vm: mut Vm, makers: List<fn(mut Vm) -> Ref ! Thrown>, folders: List<str>) -> usize {
+    let all = list_in(mut vm, PLUGINS)
+    for (i, make) in makers.enumerate() {
+        let had = listed(vm, all)
+        if let err(e) = make(mut vm) {
+            set_listed(mut vm, all, had)
+            log_thrown(mut vm, "ERROR", "Could not load the plugin {folders[i]}: its main class can't be made", e)
+        }
+    }
+    return listed(vm, all).len()
+}
+
+/// Runs each plugin's `onLoad`, and once all have had theirs, registers their permissions and commands.
+pub fn load_all(vm: mut Vm) {
+    for p in all_plugins(mut vm) {
+        run_on_load(mut vm, p)
+    }
+    for p in in_turn(mut vm) {
+        take_in(mut vm, p)
+    }
+}
+
+// The plugins in the order Paper enables them: those that say `load: STARTUP` and then the rest, each in
+// the order they load.
+fn in_turn(vm: mut Vm) -> List<Ref> {
+    var early: List<Ref> = []
+    var late: List<Ref> = []
+    for p in all_plugins(mut vm) {
+        var is_early = false
+        if let ok(found) = plugin_yml(mut vm, p) {
+            is_early = (text_at(found.0, "load") ?? "").to_upper_root() == "STARTUP"
+        }
+        if is_early {
+            early.push(p)
+        } else {
+            late.push(p)
+        }
+    }
+    early.extend(late)
+    return early
+}
+
+/// Enables every plugin that isn't, as the server starts, and then says it has.
+pub fn enable_all(vm: mut Vm) {
+    for p in in_turn(mut vm) {
+        _ = enable(mut vm, p)
+    }
+    tell_started(mut vm)
+}
+
+/// Disables every plugin, the last one to load first.
+pub fn disable_all(vm: mut Vm) {
+    var all = all_plugins(mut vm)
+    all.reverse()
+    for p in all {
+        disable(mut vm, p)
+    }
+}
+
 /// Runs the plugin's `onLoad`, once its constructor is done, and then registers its permissions and
 /// commands. An `onLoad` that throws is logged, and the plugin is still enabled after. Paper
 /// registers them just before `onEnable`, but Calcite takes them only while a plugin loads. The
 /// plugin can't tell: neither is there yet in `onLoad`.
 pub fn load(vm: mut Vm, plugin: Ref) {
+    run_on_load(mut vm, plugin)
+    take_in(mut vm, plugin)
+}
+
+fn run_on_load(vm: mut Vm, plugin: Ref) {
     let name = full_name(vm, plugin)
     say(mut vm, plugin, "Loading server plugin {name}")
     if let err(e) = (vm.hooks.on_load)(mut vm, plugin) {
@@ -500,6 +622,10 @@ pub fn load(vm: mut Vm, plugin: Ref) {
         let (logger, file) = names(vm, plugin)
         log_thrown(mut vm, "ERROR", "[{logger}] Error initializing plugin '{file}.calcite' in folder 'plugins' (Is it up to date?)", e)
     }
+}
+
+fn take_in(vm: mut Vm, plugin: Ref) {
+    let name = full_name(vm, plugin)
     if let err(e) = register(mut vm, plugin) {
         log_thrown(mut vm, "ERROR", "Error occurred while registering the commands of {name}", e)
     }
@@ -517,6 +643,8 @@ pub fn enable(vm: mut Vm, plugin: Ref) -> bool {
     if let err(e) = (vm.hooks.on_enable)(mut vm, plugin) {
         log_thrown(mut vm, "ERROR", "Error occurred while enabling {name} (Is it up to date?)", e)
         disable(mut vm, plugin)
+    } else {
+        tell(mut vm, PLUGIN_ENABLE_EVENT, plugin)
     }
     return vm.peek_i(plugin, ENABLED) != 0
 }
@@ -529,13 +657,14 @@ fn register(vm: mut Vm, plugin: Ref) ! Thrown {
             try add_permission(mut vm, p)
         }
     }
+    let (y, is_papers) = try plugin_yml(mut vm, plugin)
     // Paper takes no commands from its own file.
-    if vm.resources.contains(PAPER_FILE) {
+    if is_papers {
         return
     }
-    let y = try plugin_yml(mut vm)
+    let owner = if all_plugins(mut vm).len() > 1 { (try vm.text(vm.peek_r(plugin, PLUGIN_NAME))).to_lower_root() } else { String() }
     for plan in command_plans(mut vm, y) {
-        vm.host.add_command(CommandSpec { name: plan.name.to_lower_root(), aliases: plan.aliases.map(|a| a.to_lower_root()), description: plan.about.copy(), permission: plan.permission.copy() ?? "" })
+        vm.host.add_command(CommandSpec { name: plan.name.to_lower_root(), aliases: plan.aliases.map(|a| a.to_lower_root()), description: plan.about.copy(), permission: plan.permission.copy() ?? "", plugin: owner.copy() })
         add_command(mut vm, plugin, plan)
     }
 }
@@ -547,12 +676,16 @@ pub fn disable(vm: mut Vm, plugin: Ref) {
     }
     let name = full_name(vm, plugin)
     say(mut vm, plugin, "Disabling {name}")
+    tell(mut vm, PLUGIN_DISABLE_EVENT, plugin)
     vm.put_i(plugin, ENABLED, 0)
     if let err(e) = (vm.hooks.on_disable)(mut vm, plugin) {
         log_thrown(mut vm, "ERROR", "Error occurred while disabling {name}", e)
     }
     if let err(e) = cancel_all(mut vm, plugin) {
         log_thrown(mut vm, "ERROR", "Error occurred while cancelling tasks for {name}", e)
+    }
+    if let err(e) = services.unregister_all(mut vm, plugin) {
+        log_thrown(mut vm, "ERROR", "Error occurred while unregistering services for {name} (Is it up to date?)", e)
     }
     if let err(e) = unregister_all_of(mut vm, plugin) {
         log_thrown(mut vm, "ERROR", "Error occurred while unregistering events for {name}", e)

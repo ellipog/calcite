@@ -1,8 +1,9 @@
 module tools.jar2calcite.reflect
 
-import tools.jar2calcite.classfile.{ACC_ABSTRACT, ACC_ENUM, ACC_INTERFACE, ACC_PUBLIC, ACC_STATIC, ClassFile, signature}
-import tools.jar2calcite.flow.{Flow, Names, Site, Value, follow, has_variable, is_token, names_in}
+import tools.jar2calcite.classfile.{ACC_ABSTRACT, ACC_ENUM, ACC_INTERFACE, ACC_PUBLIC, ACC_STATIC, Annotation, Element, names_in, signature}
+import tools.jar2calcite.flow.{Flow, GSON, Names, Site, Value, follow, has_variable, is_token}
 import tools.jar2calcite.library.{Lib}
+import tools.jar2calcite.loaders.{World, shown_class, shown_text}
 import tools.jar2calcite.program.{Program, Reflected, begin}
 
 // What a plugin reaches by name as it runs, and so has to be kept: `Class.forName`, the fields a
@@ -54,26 +55,65 @@ const MAKES: [str; 4] = ["Constructor.newInstance", "Class.newInstance", "Method
 /// The calls that ask for what `jrt.meta` has on a class's own line.
 const ASKS_OF_CLASS: [str; 31] = ["Class.getModifiers", "Class.getInterfaces", "Class.getGenericInterfaces", "Class.getGenericSuperclass", "Class.getAnnotatedSuperclass", "Class.getAnnotatedInterfaces", "Class.getEnclosingClass", "Class.getEnclosingMethod", "Class.getDeclaringClass", "Class.getDeclaredClasses", "Class.getClasses", "Class.getNestHost", "Class.isAnonymousClass", "Class.isMemberClass", "Class.isLocalClass", "Class.isAnnotation", "Class.isSynthetic", "Class.getTypeParameters", "Class.getCanonicalName", "Class.getAnnotation", "Class.getAnnotations", "Class.getDeclaredAnnotation", "Class.getDeclaredAnnotations", "Class.getAnnotationsByType", "Class.getDeclaredAnnotationsByType", "Class.isAnnotationPresent", "Class.toGenericString", "Class.getRecordComponents", "AnnotatedElement.getAnnotation", "AnnotatedElement.isAnnotationPresent", "AnnotatedElement.getAnnotations"]
 
-/// The program that starts at `main_class`, with everything it can reach. `services` is what the
-/// files in the jar's `META-INF/services` say: a service, and the classes that provide it.
-pub fn build(lib: own Lib, files: own List<ClassFile>, main_class: String, services: List<(String, List<String>)>, server: Names) -> Program ! String {
-    var p = try begin(lib, files, main_class)
-    if main_class.is_empty() {
+/// The program that starts at `mains`, the main class of each plugin in `world` by the names it has for
+/// them, with everything it can reach.
+pub fn build(lib: own Lib, world: own World, mains: List<String>, server: Names) -> Program ! String {
+    // A library that's in Calx in part: its own jar may do better. What reflection reaches takes most of
+    // the time and is found by the same rules in both, so the two are compared before that.
+    var p = try begin(lib.copy(), world.copy(), mains)
+    if mains.is_empty() {
         return p
     }
+    let short = p.world.whole_ones(p.lacks())
+    var jars: List<String> = []
+    if not short.is_empty() {
+        let other = try begin(lib.copy(), world.with_jars(short), mains)
+        if other.lacks().len() < p.lacks().len() {
+            p = other
+            jars = short.copy()
+        }
+    }
+    let whole = try with_reflection(p, server)
+    // Only a call that something reaches by its name can be short of another one.
+    var missing: List<String> = []
+    for (what, _) in whole.missing {
+        missing.push(what.copy())
+    }
+    let more = whole.world.whole_ones(missing).filter(|n| not short.contains(n))
+    if not more.is_empty() {
+        jars.extend(more)
+        let other = try with_reflection(try begin(lib, world.with_jars(jars), mains), server)
+        if other.missing.len() < whole.missing.len() {
+            return other
+        }
+    }
+    return whole
+}
+
+// Finds what the program reaches by name, and what that leads to, until there's no more.
+fn with_reflection(start: own Program, server: Names) -> Program ! String {
+    var p = start
+    var names = server.copy()
     let library = library_members(p.lib)
     for round in 0..MOST_ROUNDS {
         let before = size_of(p.reflected, p)
         p.reflected.notes.clear()
-        let f = follow(mut p, server)
-        var k = Keeper { flow: f, library: library.copy(), services: services.copy() }
+        var f = follow(mut p, names)
+        var is_open = false
+        for (name, _) in f.undecided {
+            is_open = is_open or name.starts_with("net/minecraft/")
+        }
+        if is_open and names.look_in_vanilla() {
+            f = follow(mut p, names)
+        }
+        var k = Keeper { flow: f, library: library.copy() }
         k.decide(mut p)
         try p.follow_all()
         if size_of(p.reflected, p) == before {
             break
         }
         if round + 1 == MOST_ROUNDS {
-            p.reflected.notes.insert("what it reflects on leads to more each time it's looked at, so some of it may be left out", true)
+            p.reflected.notes.insert("what it reflects on leads to more each time it's looked at, so some of it may be left out", false)
         }
     }
     p.finish()
@@ -112,6 +152,8 @@ struct Who {
     /// The types whose objects it can be, of the library's.
     kin: List<i32> = []
     is_many: bool = false
+    /// How many classes of the libraries it came with, or of Paper's, were left out of `plugins`.
+    left: usize = 0
 }
 
 /// The names at a place.
@@ -132,7 +174,6 @@ struct Bound {
 struct Keeper {
     flow: Flow
     library: Map<String, List<(String, String)>>
-    services: List<(String, List<String>)>
     can_run: bool = false
     can_make: bool = false
     /// `kin_of`'s answers, by its class.
@@ -156,20 +197,48 @@ fn name_of(p: Program, class: i32) -> String {
     return p.classes[usize.wrap(class)].name.copy()
 }
 
+// A class or a method as Java writes its name.
 fn dotted(name: String) -> String {
-    return name.replace("/", ".")
+    return shown_text(name).replace("/", ".")
 }
 
 fn above(p: Program, class: i32) -> List<i32> {
     return p.classes[usize.wrap(class)].above.copy()
 }
 
+// Has members of a class written down, with the classes their types name.
 fn keep_bits(p: mut Program, class: i32, bits: i32) {
-    p.reflected.kept.insert(class, (p.reflected.kept.get(class) ?? 0) | bits)
+    let had = p.reflected.kept.get(class) ?? 0
+    p.reflected.kept.insert(class, had | bits)
+    let fresh = bits & ~had
+    let k = plugin_file(p, class) else return
+    if fresh == 0 {
+        return
+    }
+    var types: List<String> = []
+    if fresh & FIELDS != 0 {
+        for x in p.files[k].fields {
+            types.push(x.desc.copy())
+            types.push(x.signature.copy())
+        }
+    }
+    for m in p.files[k].methods {
+        if fresh & (if m.name == "<init>" { CONSTRUCTORS } else { METHODS }) != 0 {
+            types.push(m.desc.copy())
+            types.push(m.signature.copy())
+        }
+    }
+    for t in types {
+        for name in names_in(t) {
+            _ = p.class_id(name)
+        }
+    }
 }
 
+// Says something to the server's owner, once for the plugins' own code and once for the libraries'.
 fn note(p: mut Program, text: String) {
-    p.reflected.notes.insert(text.copy(), true)
+    let had = p.reflected.notes.get(text) ?? true
+    p.reflected.notes.insert(text.copy(), had and p.reflected.in_library)
 }
 
 impl Keeper {
@@ -185,15 +254,19 @@ impl Keeper {
         self.can_run = RUNS.any(|n| self.calls(n))
         self.can_make = MAKES.any(|n| self.calls(n))
         note_wants(mut p, self.flow.calls)
-        for (where_at, _) in self.flow.by_unknown_name {
+        for (where_at, in_library) in self.flow.by_unknown_name {
+            p.reflected.in_library = in_library
             note(mut p, "{dotted(where_at)} looks for a class by a name it works out as it runs, so it only finds the ones whose names are somewhere in the code")
         }
-        for (name, where_at) in self.flow.undecided {
+        for (name, (where_at, in_library)) in self.flow.undecided {
+            p.reflected.in_library = in_library
             note(mut p, "{dotted(where_at)} looks for {dotted(name)}, and the converter doesn't know whether Paper has it, so it isn't found")
         }
         for s in self.flow.sites.copy() {
+            p.reflected.in_library = p.is_librarys(s.file)
             self.keep(mut p, s)
         }
+        p.reflected.in_library = false
         var names: List<String> = []
         for (name, _) in self.not_bound {
             names.push(dotted(name))
@@ -262,6 +335,14 @@ impl Keeper {
             }
         }
         out.is_many = out.plugins.len() > MANY
+        if out.is_many {
+            // Of a library's classes it's those that are named or have annotations, as any of them could
+            // get there. The others would bring the whole library along.
+            let all = out.plugins.len()
+            out.plugins = out.plugins.filter(|c| is_meant(p, c))
+            out.left = all - out.plugins.len()
+            out.is_many = out.plugins.len() > MANY
+        }
         return out
     }
 
@@ -300,7 +381,15 @@ impl Keeper {
     }
 
     fn keep(mut self, p: mut Program, s: Site) {
-        let who = self.who(p, s.class)
+        var who = self.who(p, s.class)
+        // The jar's own Gson goes over what it's given as the Calx one does, which `keep_bound` has.
+        if is_gsons(p, s.file) {
+            who.plugins = who.plugins.filter(|c| is_gsons(p, plugin_file(p, c) ?? 0))
+            who.left = 0
+        }
+        if who.left > 0 {
+            note(mut p, "{dotted(s.where_at)} can be given any class there is. Of the libraries' it only sees those that are named somewhere or have annotations, without {who.left} others")
+        }
         match s.asks {
             Fields => self.keep_fields(mut p, who, none, s.where_at),
             Field => {
@@ -428,12 +517,19 @@ impl Keeper {
             return
         }
         p.reflected.heads.insert(class, true)
+        let by_jar = p.world.is_from_whole_jar(GSON)
         if p.is_a(class, p.class_ids.get("java/lang/Enum") ?? -1) {
             need_enum(mut p, class)
-            if p.files[k].fields.any(|x| x.annotations.any(|a| a.desc.starts_with(GSON_NOTES))) {
+            // The jar's Gson finds the constants by the fields they're in.
+            if by_jar {
+                self.keep_own_fields(mut p, class, none)
+            } else if p.files[k].fields.any(|x| x.annotations.any(|a| a.desc.starts_with(GSON_NOTES))) {
                 keep_bits(mut p, class, FIELDS)
             }
             return
+        }
+        if by_jar and p.files[k].components != none {
+            self.keep_components(mut p, Who { plugins: [class] })
         }
         // One of the plugin's own lists or maps is gone over as any other.
         if ["java/util/Collection", "java/util/Map"].any(|n| p.is_a(class, p.class_ids.get(n) ?? -1)) {
@@ -555,6 +651,7 @@ impl Keeper {
             if x.flags & ACC_STATIC != 0 {
                 set_up(mut p, class)
             }
+            // Every class they name is in the program by now, by `keep_bits`.
             for name in names_in(x.desc) {
                 if let id = p.class_ids.get(name) {
                     need_enum(mut p, id)
@@ -579,7 +676,7 @@ impl Keeper {
                         continue
                     }
                     let id = p.class_ids.get(owner) else continue
-                    if not who.others.any(|c| p.is_a(c, id)) {
+                    if plugin_file(p, id) != none or not who.others.any(|c| p.is_a(c, id)) {
                         continue
                     }
                     is_there = true
@@ -627,7 +724,8 @@ impl Keeper {
             return
         }
         for name in missing {
-            p.miss("{owners.join(" or ")}.{name}, a {what} it looks for by name", where_at)
+            let in_library = p.reflected.in_library
+            p.miss_by_name("{owners.join(" or ")}.{name}, a {what} it looks for by name", where_at, in_library)
         }
     }
 
@@ -666,8 +764,8 @@ impl Keeper {
     fn keep_properties(self, p: mut Program, who: Who, where_at: String) {
         var left: usize = 0
         for c in who.plugins {
-            let is_meant = not who.is_many or p.named.contains(c)
-            if not is_meant {
+            let is_likely = not who.is_many or p.named.contains(c)
+            if not is_likely {
                 left += 1
             }
             for up in above(p, c) {
@@ -676,7 +774,7 @@ impl Keeper {
                 for m in 0..p.files[k].methods.len() {
                     let method = p.files[k].methods[m].copy()
                     let is_own = method.flags & ACC_PUBLIC != 0 and method.flags & (ACC_STATIC | ACC_SYNTHETIC) == 0
-                    if self.can_run and is_own and is_accessor(method.name, method.desc) and (is_meant or is_marked(p, k, m)) {
+                    if self.can_run and is_own and is_accessor(method.name, method.desc) and (is_likely or is_marked(p, k, m)) {
                         _ = p.need_callable(up, method.name, method.desc, false)
                     }
                 }
@@ -699,7 +797,7 @@ impl Keeper {
             let all = self.library.find(name) else continue
             for (owner, desc) in all.copy() {
                 let id = p.class_ids.get(owner) else continue
-                if not desc.starts_with("(") or id == 0 or not who.plugins.any(|c| p.is_a(c, id)) or not takes_one_of(desc, counts) {
+                if not desc.starts_with("(") or plugin_file(p, id) != none or not who.plugins.any(|c| p.is_a(c, id)) or not takes_one_of(desc, counts) {
                     continue
                 }
                 keep_bits(mut p, id, METHODS)
@@ -734,7 +832,7 @@ impl Keeper {
         let all = self.library.find("<init>") else return
         for (owner, desc) in all.copy() {
             let id = p.class_ids.get(owner) else continue
-            if who.others.contains(id) and who.kin.is_empty() and takes_one_of(desc, counts) {
+            if who.others.contains(id) and plugin_file(p, id) == none and who.kin.is_empty() and takes_one_of(desc, counts) {
                 keep_bits(mut p, id, CONSTRUCTORS)
                 _ = p.need_callable(id, "<init>", desc, false)
             }
@@ -800,20 +898,48 @@ impl Keeper {
         }
     }
 
+    // What `META-INF/services` says of a service, in the jar of each plugin and each library there is.
+    // Whether its loader really finds one shows as it runs.
     fn keep_providers(mut self, p: mut Program, who: Who) {
         self.can_make = true
-        for (service, providers) in self.services.copy() {
-            let id = p.class_ids.get(service) else continue
-            if not (who.plugins.contains(id) or who.others.contains(id)) {
-                continue
-            }
-            for name in providers {
-                if let c = p.class_ids.get(name.replace(".", "/")) {
-                    self.keep_own_constructors(mut p, c, some([0]), true)
+        var all = who.plugins.copy()
+        all.extend(who.others)
+        for service in all {
+            let name = shown_class(name_of(p, service))
+            for (loader, library, provider) in p.world.providers(name) {
+                let c = p.class_for(loader, provider.replace(".", "/")) else continue
+                // One that's for another plugin's class of that name.
+                if not p.is_a(c, service) {
+                    continue
                 }
+                if library >= 0 {
+                    p.world.libraries[usize.wrap(library)].gives_services = true
+                }
+                self.keep_own_constructors(mut p, c, some([0]), true)
             }
         }
     }
+}
+
+// Whether a class can be meant where any can get: a plugin's own, or one of a library's that the code
+// names as a class or that has something annotated for whoever goes over it.
+fn is_meant(p: Program, class: i32) -> bool {
+    let k = plugin_file(p, class) else return true
+    return not p.is_librarys(k) or p.named.contains(class) or has_marks(p, k)
+}
+
+fn has_marks(p: Program, file: usize) -> bool {
+    for m in 0..p.files[file].methods.len() {
+        if is_marked(p, file, m) {
+            return true
+        }
+    }
+    return false
+}
+
+// Whether a class file is of Paper's Gson, which the program has from its jar then.
+fn is_gsons(p: Program, file: usize) -> bool {
+    return p.loader_of(file) < 0 and p.files[file].name.starts_with("com/google/gson/")
 }
 
 // What of a class file the plugin can ask for.
@@ -891,7 +1017,8 @@ fn keep_constants(p: mut Program, who: Who, name: str, where_at: String) {
             keep_bits(mut p, c, METHODS)
             _ = p.need_callable(c, String(name), desc, true)
         } else if all.len() <= 3 {
-            p.miss("{owner}.{name}{desc}, by the enum's class", where_at)
+            let in_library = p.reflected.in_library
+            p.miss_by_name("{owner}.{name}{desc}, by the enum's class", where_at, in_library)
         }
     }
     if all.len() > 3 {
@@ -953,6 +1080,7 @@ fn note_walk(p: mut Program, classes: List<i32>, what: str, where_at: String) {
 // An annotation is an object made for its interface, and its methods can give enums.
 fn keep_annotations(p: mut Program) {
     let annotation = p.class_ids.get("java/lang/annotation/Annotation") ?? -1
+    know_annotations(mut p)
     for c in 0..p.classes.len() {
         let class = i32.wrap(c)
         let k = plugin_file(p, class) else {
@@ -984,6 +1112,72 @@ fn keep_annotations(p: mut Program) {
                 }
             }
         }
+    }
+}
+
+// Has the program know the types of the annotations that can be asked for, where any of them can, and
+// the classes that those it writes down give.
+fn know_annotations(p: mut Program) {
+    var files: List<usize> = []
+    for (c, _) in p.reflected.kept {
+        if let k = plugin_file(p, c) {
+            files.push(k)
+        }
+    }
+    for (c, _) in p.reflected.heads {
+        if let k = plugin_file(p, c) {
+            files.push(k)
+        }
+    }
+    var all: List<Annotation> = []
+    for k in files {
+        all.extend(p.files[k].annotations)
+        for x in p.files[k].fields {
+            all.extend(x.annotations)
+        }
+        for m in p.files[k].methods {
+            all.extend(m.annotations)
+            for one in m.param_annotations {
+                all.extend(one)
+            }
+        }
+    }
+    for a in all {
+        let name = a.desc.trim_prefix("L").trim_suffix(";").copy()
+        if p.reflected.wants_all_annotations {
+            _ = p.found_class(name)
+        }
+        if p.class_ids.contains(name) {
+            for (_, v) in a.values {
+                know_element(mut p, v)
+            }
+        }
+    }
+}
+
+fn know_element(p: mut Program, v: Element) {
+    match v {
+        ClassOf(desc) => {
+            for name in names_in(desc) {
+                _ = p.class_id(name)
+            }
+        },
+        EnumOf(desc, _) => {
+            for name in names_in(desc) {
+                _ = p.class_id(name)
+            }
+        },
+        Nested(a) => {
+            for (_, inner) in a.values {
+                know_element(mut p, inner)
+            }
+        },
+        Many(all) => {
+            for x in all {
+                know_element(mut p, x)
+            }
+        },
+        _ => {},
     }
 }
 

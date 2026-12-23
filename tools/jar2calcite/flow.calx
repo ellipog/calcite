@@ -1,7 +1,10 @@
 module tools.jar2calcite.flow
 
-import tools.jar2calcite.classfile.{ACC_ENUM, Annotation, Element, Member, signature}
+import std.fs.{read}
+import std.zip.{Zip}
+import tools.jar2calcite.classfile.{ACC_ENUM, Annotation, Element, Member, names_in, signature}
 import tools.jar2calcite.ir.{CallKind, Kind, Op, Stmt, Val, kind_of, val_kind}
+import tools.jar2calcite.loaders.{shown_class}
 import tools.jar2calcite.program.{Program}
 
 // Which classes and texts get to where the plugin reflects. A plugin asks for a class or a method by
@@ -69,7 +72,7 @@ pub enum Asks {
 }
 
 /// The calls of `Gson` and what goes with it.
-const GSON: str = "com/google/gson/Gson"
+pub const GSON: str = "com/google/gson/Gson"
 const TOKEN: str = "com/google/gson/reflect/TypeToken"
 /// Guava has one of its own, which works the same.
 const GUAVA_TOKEN: str = "com/google/common/reflect/TypeToken"
@@ -85,8 +88,17 @@ pub struct Site {
     pub class: usize
     pub name: usize?
     pub takes: usize?
-    /// The method it's in.
+    /// The method it's in, and that one's class file.
     pub where_at: String
+    pub file: usize
+}
+
+/// Where a class is looked for by its name.
+struct Asker {
+    where_at: String
+    file: usize
+    /// Whether it's only looked for where the code's own class finds it, and not by a loader it's given.
+    by_itself: bool
 }
 
 enum Piece {
@@ -200,13 +212,16 @@ pub struct Flow {
     /// The names of `java.lang.reflect`'s and the like's methods that are called.
     pub calls: Set<String> = Set()
     /// The method that looks for a class by the name at a node.
-    asked_at: Map<usize, String> = Map()
-    /// The plugin's classes whose names are texts in the code, once something looks for one by a name
-    /// that isn't known.
-    named: List<i32>? = none
-    /// Where that is, and the names that can't be told to be there or not.
+    asked_at: Map<usize, Asker> = Map()
+    /// The class file whose code is being read.
+    file: usize = 0
+    /// The classes whose names are texts in the code, once something looks for one by a name that isn't
+    /// known, by the loader that looks.
+    named: Map<i32, List<i32>> = Map()
+    /// Where that is, and whether that's in a library. Then the names that can't be told to be there or
+    /// not, with where they're looked for.
     pub by_unknown_name: SortedMap<String, bool> = SortedMap()
-    pub undecided: SortedMap<String, String> = SortedMap()
+    pub undecided: SortedMap<String, (String, bool)> = SortedMap()
 }
 
 /// The classes the server has, for names that aren't in the jar or the library.
@@ -216,6 +231,10 @@ pub struct Names {
     not_there: List<String> = []
     /// Those that are known not to be there, of the ones where that has to be said.
     gone: Set<String> = Set()
+    /// Where the vanilla server's jar is, if `oracle/fetch.calx` put it on this machine, and whether the
+    /// names of all of Minecraft's classes are here from it.
+    pub vanilla: String = ""
+    has_all: bool = false
 }
 
 /// Reads `paper.txt`.
@@ -244,6 +263,30 @@ pub fn read_names(text: String) -> Names {
 }
 
 impl Names {
+    /// Adds the names of all of Minecraft's classes from the vanilla server's jar, once something looks
+    /// for one that the list doesn't settle. Says whether that's new: nothing is without the jar, whose
+    /// names are never kept (D30).
+    pub fn look_in_vanilla(mut self) -> bool {
+        if self.has_all or self.vanilla.is_empty() {
+            return false
+        }
+        let file = self.vanilla.copy()
+        self.vanilla = ""
+        let ok(bytes) = read(file) else return false
+        let ok(bundle) = Zip.open(bytes) else return false
+        // The server is a jar in the one that's downloaded.
+        let at = bundle.entries().position(|e| e.name.starts_with("META-INF/versions/") and e.name.ends_with(".jar")) else return false
+        let ok(inner) = bundle.read(at) else return false
+        let ok(jar) = Zip.open(inner) else return false
+        for e in jar.entries() {
+            if e.name.starts_with("net/minecraft/") and e.name.ends_with(".class") {
+                self.names.insert(e.name.trim_suffix(".class").copy())
+            }
+        }
+        self.has_all = true
+        return true
+    }
+
     /// Whether Paper has the class, by its name in bytecode.
     pub fn has(self, name: String) -> bool {
         return self.names.contains(name) or (self.under.any(|u| name.starts_with(u)) and not self.not_there.any(|n| name.starts_with(n)))
@@ -289,33 +332,6 @@ fn types_in(text: String) -> List<String> {
         at = (at + 1).min(text.len())
         out.push(text[from..at].copy())
         from = at
-    }
-    return out
-}
-
-/// The classes a type or a signature names, by their names in bytecode.
-pub fn names_in(desc: String) -> List<String> {
-    var out: List<String> = []
-    var from: usize = 0
-    // 0 outside of a name, 1 in a class's, and 2 in a type variable's.
-    var inside = 0
-    for i in 0..desc.len() {
-        let c = desc.byte_at(i)
-        if inside == 1 {
-            if c == b';' or c == b'<' {
-                out.push(desc[from..i].copy())
-                inside = 0
-            }
-        } else if inside == 2 {
-            if c == b';' {
-                inside = 0
-            }
-        } else if c == b'L' {
-            from = i + 1
-            inside = 1
-        } else if c == b'T' {
-            inside = 2
-        }
     }
     return out
 }
@@ -589,9 +605,13 @@ impl Flow {
         for (c, bits) in p.reflected.kept {
             self.add(owners, Value.Class(c))
             let Plugin(k) = p.classes[usize.wrap(c)].origin else continue
+            // What a library's own members name leads to all of the library, so it isn't followed.
+            let is_followed = not p.is_librarys(k)
             if bits & 1 != 0 {
                 for x in p.files[k].fields {
-                    self.add_types(p, if x.signature.is_empty() { x.desc.copy() } else { x.signature.copy() })
+                    if is_followed {
+                        self.add_types(p, if x.signature.is_empty() { x.desc.copy() } else { x.signature.copy() })
+                    }
                     self.add_noted(p, x.annotations)
                     // What it holds can be read and set.
                     if holds(x.desc) != Holds.Nothing {
@@ -603,7 +623,9 @@ impl Flow {
             }
             if bits & 6 != 0 {
                 for m in p.files[k].methods {
-                    self.add_types(p, if m.signature.is_empty() { m.desc.copy() } else { m.signature.copy() })
+                    if is_followed {
+                        self.add_types(p, if m.signature.is_empty() { m.desc.copy() } else { m.signature.copy() })
+                    }
                     self.add_noted(p, m.annotations)
                     for one in m.param_annotations {
                         self.add_noted(p, one)
@@ -809,6 +831,7 @@ impl Flow {
         }
         let file = p.functions[i].class
         let method = p.functions[i].method
+        self.file = file
         let where_at = "{p.files[file].name}.{p.files[file].methods[method].name}"
         let gives = result_of(p.files[file].methods[method].desc)
         for (b, block) in p.functions[i].body.blocks.enumerate() {
@@ -1122,6 +1145,10 @@ impl Flow {
     // Gson, which goes over the fields of the classes it's given and of what's in them. What isn't
     // known here is left to `read_known`.
     fn read_gson(mut self, p: Program, i: usize, m: Member, args: List<Val>, given: List<usize?>, to: usize, where_at: String) -> bool {
+        // The jar's own Gson calls itself, and what it's given by others is what counts.
+        if p.files[self.file].name.starts_with("com/google/gson/") {
+            return false
+        }
         if p.class_ids.contains(m.owner) and is_token(p, p.class_ids[m.owner]) {
             match m.name {
                 "getType" | "getRawType" => {
@@ -1424,7 +1451,11 @@ impl Flow {
                 9 => CallKind.Interface,
                 _ => CallKind.Virtual,
             }
-            let where_at = p.classes[usize.wrap(p.lambdas[k].maker)].name.copy()
+            let maker = usize.wrap(p.lambdas[k].maker)
+            let where_at = p.classes[maker].name.copy()
+            if let Plugin(file) = p.classes[maker].origin {
+                self.file = file
+            }
             let to = self.node()
             let held = self.held
             self.edge_for(to, library, Lets.NoTexts)
@@ -1449,6 +1480,7 @@ impl Flow {
     // What's known of the library's own methods: those that reflect, and those that only pass a class
     // or a text on.
     fn read_known(mut self, p: Program, m: Member, given: List<usize?>, to: usize, where_at: String) -> bool {
+        let in_gson = p.files[self.file].name.starts_with("com/google/gson/")
         let nothing: usize? = none
         let first = if given.is_empty() { nothing } else { given[0] }
         let second = if given.len() > 1 { given[1] } else { nothing }
@@ -1458,7 +1490,7 @@ impl Flow {
             self.calls.insert("{m.owner[(m.owner.find_last("/") ?? 0) + 1..]}.{m.name}")
         }
         if (m.name == "loadClass" or m.name == "findClass") and m.desc.starts_with("(Ljava/lang/String;") and m.desc.ends_with(")Ljava/lang/Class;") and not p.is_plugin(m.owner) {
-            self.asks_name(second, to, where_at)
+            self.asks_name(second, to, where_at, false)
             return true
         }
         if reflects and (m.name == "getDeclaringClass" or m.name == "getDeclaringRecord" or m.name == "getGenericDeclaration") {
@@ -1495,7 +1527,7 @@ impl Flow {
             },
             "java/lang/invoke/MethodHandles$Lookup" => {
                 if m.name == "findClass" {
-                    self.asks_name(second, to, where_at)
+                    self.asks_name(second, to, where_at, false)
                     return true
                 }
                 if m.name == "findConstructor" {
@@ -1513,7 +1545,9 @@ impl Flow {
             },
             "com/google/gson/Gson" | "com/google/gson/JsonSerializationContext" => {
                 // Those `read_gson` hasn't seen: a method that's passed on as a lambda.
-                if m.name == "fromJson" and not m.desc.contains("L{TOKEN};") {
+                if in_gson {
+                    return false
+                } else if m.name == "fromJson" and not m.desc.contains("L{TOKEN};") {
                     self.site(Asks.Reads, third, none, none, where_at)
                 } else if m.name.starts_with("toJson") or m.name == "serialize" {
                     let made = self.node()
@@ -1521,7 +1555,11 @@ impl Flow {
                     self.site(Asks.Writes, some(made), none, none, where_at)
                 }
             },
-            "com/google/gson/JsonDeserializationContext" => self.site(Asks.Reads, third, none, none, where_at),
+            "com/google/gson/JsonDeserializationContext" => {
+                if not in_gson {
+                    self.site(Asks.Reads, third, none, none, where_at)
+                }
+            },
             "java/lang/Enum" => {
                 if m.name == "valueOf" and given.len() == 2 {
                     self.site(Asks.Constant, first, none, none, where_at)
@@ -1580,22 +1618,22 @@ impl Flow {
 
     fn site(mut self, asks: Asks, class: usize?, name: usize?, takes: usize?, where_at: String) {
         if let at = class {
-            self.sites.push(Site { asks: asks, class: at, name: name, takes: takes, where_at: where_at.copy() })
+            self.sites.push(Site { asks: asks, class: at, name: name, takes: takes, where_at: where_at.copy(), file: self.file })
         }
     }
 
-    fn asks_name(mut self, from: usize?, to: usize, where_at: String) {
+    fn asks_name(mut self, from: usize?, to: usize, where_at: String, by_itself: bool) {
         let at = from else return
         // The step has no place for where it is, so a node between has it.
         let made = self.node()
         self.edge(at, made)
-        self.asked_at.insert(made, where_at.copy())
+        self.asked_at.insert(made, Asker { where_at: where_at.copy(), file: self.file, by_itself: by_itself })
         self.step(Does.ToClass, [made], to)
     }
 
     fn read_class_call(mut self, m: Member, first: usize?, second: usize?, third: usize?, to: usize, where_at: String) -> bool {
         match m.name {
-            "forName" => self.asks_name(first, to, where_at),
+            "forName" => self.asks_name(first, to, where_at, m.desc.starts_with("(Ljava/lang/String;)")),
             "getDeclaredFields" | "getFields" => self.site(Asks.Fields, first, none, none, where_at),
             "getDeclaredField" | "getField" => self.site(Asks.Field, first, second, none, where_at),
             "getDeclaredMethods" | "getMethods" | "getEnclosingMethod" => self.site(Asks.Methods, first, none, none, where_at),
@@ -1924,13 +1962,13 @@ impl Flow {
     fn take_class(mut self, p: Program, does: Does, c: i32, to: usize) {
         let class = usize.wrap(c)
         match does {
-            ToName => self.add(to, Value.Text(p.classes[class].name.replace("/", "."))),
+            ToName => self.add(to, Value.Text(shown_class(p.classes[class].name).replace("/", "."))),
             ToPackage => {
                 let name = p.classes[class].name.copy()
                 self.add(to, Value.Text(name[..name.find_last("/") ?? 0].replace("/", ".")))
             },
             ToSimple => {
-                let name = p.classes[class].name.copy()
+                let name = shown_class(p.classes[class].name)
                 self.add(to, Value.Text(name[name.find_last("/").map(|at| at + 1) ?? 0..].copy()))
             },
             Parent => {
@@ -2105,88 +2143,98 @@ impl Flow {
 
     // The class a name finds.
     fn find_class(mut self, p: mut Program, server: Names, v: Value, from: usize, to: usize) {
-        let where_at = self.asked_at[from].copy()
+        let asker = self.asked_at[from].copy()
+        let loader = p.loader_of(asker.file)
+        let in_library = p.is_librarys(asker.file)
         match v {
             Text(text) => {
                 if text.contains("/") {
                     return
                 }
                 let name = text.replace(".", "/")
-                if let id = p.class_ids.get(name) {
+                let found = p.class_for(loader, name)
+                if let id = found {
                     if let Unknown = p.classes[usize.wrap(id)].origin {
                         if not server.has(name) {
-                            self.cannot_tell(name, server, where_at)
+                            self.cannot_tell(name, server, asker, in_library)
                             return
                         }
                         p.reflected.elsewhere.insert(id, true)
                     }
-                    self.found(mut p, id, to)
+                    self.found(mut p, id, to, asker)
                 } else if server.has(name) {
                     let id = p.class_id(name)
                     p.reflected.elsewhere.insert(id, true)
                     self.add(to, Value.Class(id))
                 } else {
-                    self.cannot_tell(name, server, where_at)
+                    self.cannot_tell(name, server, asker, in_library)
                 }
             },
             Between(start, end) => {
                 let a = start.replace(".", "/")
                 let b = end.replace(".", "/")
-                self.by_unknown_name.insert(where_at, true)
-                var all: List<i32> = []
-                if a.len() > 3 or b.len() > 3 {
-                    for (i, c) in p.classes.enumerate() {
-                        if let Plugin(_) = c.origin {
-                            if c.name.len() > a.len() + b.len() and c.name.starts_with(a) and c.name.ends_with(b) {
-                                all.push(i32.wrap(i))
-                            }
-                        }
-                    }
+                self.by_unknown_name.insert(asker.where_at.copy(), in_library)
+                if a.len() <= 3 and b.len() <= 3 {
+                    return
                 }
+                let all = p.world.names_like(a, b, MOST_BETWEEN + 1)
                 if all.len() <= MOST_BETWEEN {
-                    for id in all {
-                        self.found(mut p, id, to)
+                    for name in all {
+                        if let id = p.class_for(loader, name) {
+                            self.found(mut p, id, to, asker)
+                        }
                     }
                 }
             },
             AnyText => {
-                self.by_unknown_name.insert(where_at, true)
-                for id in self.classes_in_texts(p) {
-                    self.found(mut p, id, to)
+                self.by_unknown_name.insert(asker.where_at.copy(), in_library)
+                for id in self.classes_in_texts(mut p, loader) {
+                    self.found(mut p, id, to, asker)
                 }
             },
             _ => {},
         }
     }
 
-    // A name that isn't known can be any text in the code that's one of the plugin's classes.
-    fn classes_in_texts(mut self, p: Program) -> List<i32> {
-        if let had = self.named {
+    // A name that isn't known can be any text in the code that's a class of the plugins' or of the
+    // libraries they came with.
+    fn classes_in_texts(mut self, p: mut Program, loader: i32) -> List<i32> {
+        if let had = self.named.find(loader) {
             return had.copy()
         }
-        var out: List<i32> = []
+        var names: List<String> = []
         for text in self.texts {
-            if text.contains("/") or not text.contains(".") {
-                continue
+            if text.contains(".") and not text.contains("/") {
+                let name = text.replace(".", "/")
+                if p.world.is_somebodys(name) {
+                    names.push(name)
+                }
             }
-            let id = p.class_ids.get(text.replace(".", "/")) else continue
-            if let Plugin(_) = p.classes[usize.wrap(id)].origin {
+        }
+        names.sort()
+        var out: List<i32> = []
+        for name in names {
+            if let id = p.class_for(loader, name) {
                 out.push(id)
             }
         }
-        out.sort()
-        self.named = some(out.copy())
+        self.named.insert(loader, out.copy())
         return out
     }
 
     // The list only has Minecraft's own classes that plugins are known to look for.
-    fn cannot_tell(mut self, name: String, server: Names, where_at: String) {
-        if (name.starts_with("net/minecraft/") or name.starts_with("org/bukkit/craftbukkit/")) and not server.gone.contains(name) and not name.contains("//") and not name.ends_with("/") {
-            self.undecided.insert(name.copy(), where_at.copy())
+    fn cannot_tell(mut self, name: String, server: Names, asker: Asker, in_library: bool) {
+        let is_open = (name.starts_with("net/minecraft/") and not server.has_all) or name.starts_with("org/bukkit/craftbukkit/")
+        if is_open and not server.gone.contains(name) and not name.contains("//") and not name.ends_with("/") {
+            self.undecided.insert(name.copy(), (asker.where_at.copy(), in_library))
         }
     }
 
-    fn found(mut self, p: mut Program, id: i32, to: usize) {
+    fn found(mut self, p: mut Program, id: i32, to: usize, asker: Asker) {
+        // The code of a library of Paper's doesn't find a plugin's class by itself.
+        if asker.by_itself and not p.finds(p.loader_of(asker.file), id) {
+            return
+        }
         self.add(to, Value.Class(id))
         if let Plugin(k) = p.classes[usize.wrap(id)].origin {
             // Finding it sets it up.

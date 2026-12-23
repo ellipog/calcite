@@ -1,7 +1,7 @@
 module jrt.vm
 
 import jrt.base.{NULL, Ref, Thrown, taken}
-import jrt.classes.{ARITHMETIC_EXCEPTION, ARRAY_INDEX_OUT_OF_BOUNDS_EXCEPTION, ARRAY_LIST, CLASS, CLASS_CAST_EXCEPTION, CLONEABLE, CRAFT_SOUND, ENTITY_TYPE, ERROR, EXCEPTION_IN_INITIALIZER_ERROR, ILLEGAL_STATE_EXCEPTION, MATERIAL, NEGATIVE_ARRAY_SIZE_EXCEPTION, NO_CLASS_DEF_FOUND_ERROR, NO_SUCH_METHOD_ERROR, NULL_POINTER_EXCEPTION, OBJECT, OUT_OF_MEMORY_ERROR, SERIALIZABLE, STACK_OVERFLOW_ERROR, STRING}
+import jrt.classes.{ARITHMETIC_EXCEPTION, ARRAY_INDEX_OUT_OF_BOUNDS_EXCEPTION, ARRAY_LIST, CLASS, CLASS_CAST_EXCEPTION, CLONEABLE, CRAFT_SOUND, ENTITY_TYPE, ERROR, EXCEPTION_IN_INITIALIZER_ERROR, FIRST_PLUGIN_CLASS, ILLEGAL_STATE_EXCEPTION, MATERIAL, NEGATIVE_ARRAY_SIZE_EXCEPTION, NO_CLASS_DEF_FOUND_ERROR, NO_SUCH_METHOD_ERROR, NULL_POINTER_EXCEPTION, OBJECT, OUT_OF_MEMORY_ERROR, SERIALIZABLE, STACK_OVERFLOW_ERROR, STRING}
 import jrt.data.{Data, Items, Str}
 import jrt.host.{Host}
 import jrt.meta.{Meta}
@@ -275,6 +275,8 @@ pub struct Hooks {
     pub reload_config: fn(mut Vm, Ref) ! Thrown
     //@ org/bukkit/configuration/serialization/ConfigurationSerializable.serialize()Ljava/util/Map;
     pub serialize: fn(mut Vm, Ref) -> Ref ! Thrown
+    //@ org/apache/logging/log4j/core/Filter.filter(Lorg/apache/logging/log4j/core/LogEvent;)Lorg/apache/logging/log4j/core/Filter$Result;
+    pub filter_log: fn(mut Vm, Ref, Ref) -> Ref ! Thrown
     //@ org/bukkit/World.getName()Ljava/lang/String;
     pub world_name: fn(mut Vm, Ref) -> Ref ! Thrown
     //@ org/bukkit/Server.getWorld(Ljava/lang/String;)Lorg/bukkit/World;
@@ -391,8 +393,6 @@ pub struct Vm {
     /// gives in a box.
     pub meta: Meta = Meta()
     pub call_member: fn(mut Vm, i32, Ref, List<Ref>, List<i64>) -> Ref ! Thrown
-    /// The class whose code called the library, where Java asks who that is.
-    pub caller: i32 = 0
     /// The classes' numbers, by their names in bytecode, once something has looked one up.
     class_ids: Map<String, i32> = Map()
     pub handlers: List<Handler> = []
@@ -400,6 +400,17 @@ pub struct Vm {
     pub waits: Waits = Waits()
     /// Whether the plugin uses the network at all, so its tasks may have to wait for it.
     pub uses_network: bool = true
+    /// Whose jar each class is from, where there's more than one plugin or a library: from which class
+    /// number on it's which jar. `source_of` reads it.
+    pub owners: List<(i32, i32)> = []
+    /// The libraries, whose numbers come after the plugins': each one's name, and the plugin that has it,
+    /// or -1 for one of Paper's.
+    pub libraries: List<(str, i32)> = []
+    /// For each plugin, those whose classes it finds, in order. `jrt.sources` reads both.
+    pub sees: List<List<i32>> = []
+    /// The class whose code called the library, or -1, for what Java looks at the caller for:
+    /// `Class.forName`, who may use a private member, a logger's name, and Paper's lines for `System.out`.
+    pub caller: i32 = -1
 }
 
 /// How far a class is with setting up its static fields. One that's being set up is `Used` already,
@@ -991,7 +1002,33 @@ impl Vm {
     }
 
     pub fn class_name(self, class: i32) -> String {
-        return self.classes[usize.wrap(class)].name.replace("/", ".")
+        return java_name(self.classes[usize.wrap(class)].name).replace("/", ".")
+    }
+
+    /// The jar `class` is from: the number of its plugin, or a library's after those, or -1 for Java's
+    /// own classes and the server's.
+    pub fn source_of(self, class: i32) -> i32 {
+        if self.owners.is_empty() {
+            return if class < FIRST_PLUGIN_CLASS { -1 } else { 0 }
+        }
+        var low: usize = 0
+        var high = self.owners.len()
+        while high - low > 1 {
+            let middle = (low + high) / 2
+            if self.owners[middle].0 <= class {
+                low = middle
+            } else {
+                high = middle
+            }
+        }
+        return self.owners[low].1
+    }
+
+    /// The file called `name` in the jar numbered `source`.
+    pub fn file_in(self, source: i32, name: String) -> List<u8>? {
+        let key = if source <= 0 { name.copy() } else { "\u{1}{source}/{name}" }
+        let found = self.resources.find(key) else return none
+        return some(found.copy())
     }
 
     /// Whether every `class` is an `above`.
@@ -1916,6 +1953,17 @@ fn less(a: usize, b: usize) -> usize {
 
 fn has_bit(bits: List<u64>, at: usize) -> bool {
     return bits[at >> 6] >> u32.wrap(at & 63) & 1 == 1
+}
+
+/// A class's name without what sets it apart here. Where two plugins each have an `a/B` of their own,
+/// the second is `a/B.2`, and Java knows both as `a.B`.
+pub fn java_name(name: String) -> String {
+    let dot = name.find_last(".") else return name.copy()
+    let rest = name[dot + 1..].trim_suffix(";").copy()
+    if i32.parse(rest) == none {
+        return name.copy()
+    }
+    return "{name[..dot]}{name[dot + 1 + rest.len()..]}"
 }
 
 // `Vm.set_up` until the generated code has one.

@@ -4,7 +4,9 @@
 /// plugin it can convert, 1 for one it can't and 2 for a command that's wrong.
 module test.plugin_java_description
 
-import std.fs.{remove_dir_all, temp_dir, write}
+import std.bytes.{hex}
+import std.fs.{make_dir_all, remove_dir_all, temp_dir, write, write_text}
+import std.hash.{sha1}
 import std.path.{join}
 import std.process.{Command, output_all}
 import test.support.java_class.{jar_of}
@@ -21,6 +23,20 @@ struct Case {
     code: i32
     says: List<String>
     never: List<String>
+}
+
+// Puts a library in the folder that stands in for Maven Central.
+fn library(dir: String, name: String, licence: String, more: String = "") {
+    let parts = name.split(":")
+    let at = join(dir.copy(), "repository/{parts[0].replace(".", "/")}/{parts[1]}/{parts[2]}")
+    make_dir_all(at)!
+    let pom = "<project><groupId>{parts[0]}</groupId><artifactId>{parts[1]}</artifactId><version>{parts[2]}</version><licenses><license><name>{licence}</name></license></licenses>{more}</project>"
+    let jar = jar_of("class {parts[1]}/Tool\nendclass\n")
+    for (end, bytes) in [("pom", pom.to_bytes()), ("jar", jar)] {
+        let file = join(at.copy(), "{parts[1]}-{parts[2]}.{end}")
+        write(file, bytes)!
+        write_text("{file}.sha1", hex(sha1(bytes)))!
+    }
 }
 
 struct Cases {
@@ -48,45 +64,53 @@ fn commands(t: mut Cases) {
     t.command("no arguments", [], 2, ["name the plugin's jar", "--help"])
     t.command("help", ["--help"], 0, ["--inspect PLUGIN.jar", "It ends with 0"])
     t.command("an option it hasn't got", ["--convert", "a.jar"], 2, ["there's no option --convert"])
-    t.command("inspecting nothing", ["--inspect"], 2, ["--inspect takes one jar"])
-    t.command("two jars", ["a.jar", "b.jar", "c.jar"], 2, ["one jar at a time"])
+    t.command("inspecting nothing", ["--inspect"], 2, ["--inspect takes a jar, or several"])
+    t.command("several jars and no name", ["a.jar", "b.jar", "c.jar"], 2, ["say what the bundle with all of them is called"])
+    t.command("a bundle of nothing", ["b.calcite"], 2, ["name the plugin's jar before b.calcite"])
     t.command("a bundle with another name", ["a.jar", "b.zip"], 2, ["ends in .calcite, and b.zip doesn't"])
     t.command("a jar that isn't there", ["not-there.jar"], 1, ["there's no file not-there.jar"])
-    t.command("a folder", ["src"], 1, ["src is a folder"])
+    t.command("a folder without jars", ["src"], 1, ["src is a folder with no .jar in it"])
     t.command("a file that's no jar", ["tools/jar2calcite.calx"], 1, ["isn't a jar, or isn't all there", "Download it again"])
 }
 
 fn keys(t: mut Cases) {
     let all_well: List<str> = ["everything it calls is there"]
     t.jar("a plain plugin", "plugin.yml", NAMED, 0, all_well, never: ["`", "doesn't"])
-    t.jar("depend and softdepend", "plugin.yml", "{NAMED}\ndepend: [Vault]\nsoftdepend: [LuckPerms, WorldGuard]", 0, ["needs Vault, as Calcite plugins", "can use LuckPerms, WorldGuard"])
-    t.jar("loadbefore", "plugin.yml", "{NAMED}\nloadbefore: [Essentials, Vault]", 0, ["Paper starts it before Essentials and Vault (`loadbefore`)", "has to depend on it"])
+    t.jar("depend and softdepend", "plugin.yml", "{NAMED}\ndepend: [Vault]\nsoftdepend: [LuckPerms, WorldGuard]", 0, ["Sample needs Vault, and Paper doesn't load a plugin without what it depends on", "give Vault.jar too", "can use LuckPerms, WorldGuard, if they're converted with it into one bundle"])
+    t.jar("one softdepend", "plugin.yml", "{NAMED}\nsoftdepend: [LuckPerms]", 0, ["can use LuckPerms, if that's converted with it"])
+    t.jar("loadbefore", "plugin.yml", "{NAMED}\nloadbefore: [Essentials, Vault]", 0, ["Paper starts it before Essentials and Vault (`loadbefore`)", "So does Calcite where they're converted with it into one bundle"])
     t.jar("load: STARTUP", "plugin.yml", "{NAMED}\nload: STARTUP", 0, ["(`load: STARTUP`)", "a world is made without what it would change"])
     t.jar("load: POSTWORLD", "plugin.yml", "{NAMED}\nload: postworld", 0, all_well, never: ["`load"])
     t.jar("another load", "plugin.yml", "{NAMED}\nload: LATER", 1, ["says `load: LATER`, and Paper only takes STARTUP and POSTWORLD"])
     t.jar("provides", "plugin.yml", "{NAMED}\nprovides: [WorldEdit]", 0, ["also goes by WorldEdit (`provides`)"])
-    t.jar("libraries", "plugin.yml", "{NAMED}\nlibraries: ['com.zaxxer:HikariCP:5.0.1', 'org.a:b:1', 'org.c:d:2']", 0, ["Paper downloads com.zaxxer:HikariCP:5.0.1, org.a:b:1 and org.c:d:2 for it (`libraries`)", "listed as missing"])
-    t.jar("paper-skip-libraries", "plugin.yml", "{NAMED}\nlibraries: ['com.zaxxer:HikariCP:5.0.1']\npaper-skip-libraries: true", 0, all_well, never: ["Hikari"])
+    t.jar("libraries", "plugin.yml", "{NAMED}\nlibraries: ['org.free:tool:1', 'org.gone:tool:1', 'org.gnu:tool:2', 'org.twice:tool:3', 'tool']", 0, ["org.gone:tool:1 isn't on Maven Central", "it uses org.gnu:tool:2, which has GNU General Public License v3", "listed as missing", "`tool` isn't a library"], never: ["org.free", "org.twice"])
+    t.jar("a library that needs one that's gone", "plugin.yml", "{NAMED}\nlibraries: ['org.needs:tool:1']", 0, ["org.gone:tool:7 isn't on Maven Central"], never: ["org.needs:tool:1 isn't"])
+    t.jar("a library whose checksum is wrong", "plugin.yml", "{NAMED}\nlibraries: ['org.bad:tool:1']", 1, ["org.bad:tool:1", "isn't what", "says it is by its checksum"])
+    t.jar("paper-skip-libraries", "plugin.yml", "{NAMED}\nlibraries: ['org.gone:tool:1']\npaper-skip-libraries: true", 0, all_well, never: ["org.gone"])
     t.jar("folia-supported", "plugin.yml", "{NAMED}\nfolia-supported: true", 0, ["for Bukkit and Folia", "written for regions"])
     t.jar("no api-version", "plugin.yml", "name: Sample\nversion: 1.0\nmain: a.Main", 0, ["for Minecraft before 1.13", "(`api-version`)"])
     t.jar("no version", "plugin.yml", "name: Sample\nmain: a.Main", 1, ["plugin.yml has no `version`"])
-    t.jar("a loader in plugin.yml", "plugin.yml", "{NAMED}\npaper-plugin-loader: a.Helper", 0, ["its loader a.Helper doesn't run"], classes: "{PLUGIN}{HELPER.replace("NAME", "classloader")}")
+    t.jar("a loader in plugin.yml", "plugin.yml", "{NAMED}\npaper-plugin-loader: a.Helper", 0, ["its loader a.Helper doesn't run", "can't be told from its code"], classes: "{PLUGIN}{HELPER.replace("NAME", "classloader")}")
+    let asks = "new org/eclipse/aether/artifact/DefaultArtifact\ndup\nldc text \"org.gnu:tool:2\ninvokespecial org/eclipse/aether/artifact/DefaultArtifact.<init> (Ljava/lang/String;)V\npop\n"
+    let builds = "new org/eclipse/aether/artifact/DefaultArtifact\ndup\naload_0\ninvokevirtual java/lang/Object.toString ()Ljava/lang/String;\ninvokespecial org/eclipse/aether/artifact/DefaultArtifact.<init> (Ljava/lang/String;)V\npop\n"
+    t.jar("a loader with a library", "plugin.yml", "{NAMED}\npaper-plugin-loader: a.Helper", 0, ["it uses org.gnu:tool:2, which has GNU"], classes: "{PLUGIN}{HELPER.replace("NAME", "classloader").replace("invokestatic java/lang/System.gc ()V\n", asks)}", never: ["its loader"])
+    t.jar("a loader with a library it puts together", "plugin.yml", "{NAMED}\npaper-plugin-loader: a.Helper", 0, ["it uses org.gnu:tool:2", "1 of the libraries it fetches as Paper starts can't be told from its code"], classes: "{PLUGIN}{HELPER.replace("NAME", "classloader").replace("invokestatic java/lang/System.gc ()V\n", "{asks}{builds}")}")
     t.jar("a loader that isn't there", "plugin.yml", "{NAMED}\npaper-plugin-loader: a.Nobody", 1, ["names the loader a.Nobody, which isn't in the jar"])
 }
 
 fn papers_keys(t: mut Cases) {
     let both = "dependencies:\n  bootstrap:\n    Early:\n      load: BEFORE\n      join-classpath: false\n    Both:\n      required: false\n  server:\n    Both: \{\}\n    Vault:\n      load: BEFORE\n      required: true\n      join-classpath: true\n    Maybe:\n      load: BEFORE\n      required: false\n    Later:\n      load: AFTER\n      required: false\n    LaterButNeeded:\n      load: AFTER"
-    t.jar("Paper's dependencies", "paper-plugin.yml", "{NAMED}\n{both}", 0, ["for Paper", "needs Early, Both, Vault, LaterButNeeded, as Calcite plugins", "can use Maybe, as Calcite plugins", "Paper starts it before Later and LaterButNeeded (`load: AFTER`)"])
+    t.jar("Paper's dependencies", "paper-plugin.yml", "{NAMED}\n{both}", 0, ["for Paper", "Sample needs Early, Both, Vault and LaterButNeeded", "can use Maybe, if that's", "Paper starts it before Later and LaterButNeeded (`load: AFTER`)"])
     // How the first version of the file had them, which Paper still reads.
-    t.jar("Paper's first dependencies", "paper-plugin.yml", "{NAMED}\ndependencies:\n  - name: Vault\n    bootstrap: false\n  - name: LuckPerms\n    required: false\nload-after:\n  - name: LuckPerms\nload-before:\n  - name: Later", 0, ["needs Vault, as Calcite plugins", "can use LuckPerms, as Calcite plugins", "Paper starts it before Later (`load: AFTER`)"])
+    t.jar("Paper's first dependencies", "paper-plugin.yml", "{NAMED}\ndependencies:\n  - name: Vault\n    bootstrap: false\n  - name: LuckPerms\n    required: false\nload-after:\n  - name: LuckPerms\nload-before:\n  - name: Later", 0, ["Sample needs Vault", "can use LuckPerms, if that's", "Paper starts it before Later (`load: AFTER`)"])
     t.jar("a loader", "paper-plugin.yml", "{NAMED}\nloader: a.Helper", 0, ["its loader a.Helper doesn't run", "listed as missing"], classes: "{PLUGIN}{HELPER.replace("NAME", "classloader")}")
     t.jar("a loader that does nothing", "paper-plugin.yml", "{NAMED}\nloader: a.Helper", 0, ["everything it calls is there"], classes: "{PLUGIN}{HELPER.replace("NAME", "classloader").replace("invokestatic java/lang/System.gc ()V\n", "")}", never: ["doesn't run"])
     t.jar("a bootstrapper", "paper-plugin.yml", "{NAMED}\nbootstrapper: a.Helper", 0, ["its bootstrapper a.Helper doesn't run", "such as commands"], classes: "{PLUGIN}{HELPER.replace("NAME", "bootstrap")}")
     t.jar("a bootstrapper that does nothing", "paper-plugin.yml", "{NAMED}\nbootstrapper: a.Helper", 0, ["everything it calls is there"], classes: "{PLUGIN}{HELPER.replace("NAME", "bootstrap").replace("invokestatic java/lang/System.gc ()V\n", "")}", never: ["doesn't run"])
-    t.jar("a bootstrapper that makes the plugin", "paper-plugin.yml", "{NAMED}\nbootstrapper: a.Helper", 1, ["it can't be converted: its bootstrapper a.Helper makes the plugin itself"], classes: "{PLUGIN}{HELPER.replace("NAME", "createPlugin")}")
+    t.jar("a bootstrapper that makes the plugin", "paper-plugin.yml", "{NAMED}\nbootstrapper: a.Helper", 1, ["can't be converted: its bootstrapper a.Helper makes the plugin itself"], classes: "{PLUGIN}{HELPER.replace("NAME", "createPlugin")}")
     t.jar("a bootstrapper that isn't there", "paper-plugin.yml", "{NAMED}\nbootstrapper: a.Nobody", 1, ["names the bootstrapper a.Nobody, which isn't in the jar"])
     t.jar("commands in Paper's file", "paper-plugin.yml", "{NAMED}\ncommands:\n  home: \{\}", 0, ["with 0 commands", "Paper takes no `commands` from paper-plugin.yml"])
-    t.jar("Bukkit's keys in Paper's file", "paper-plugin.yml", "{NAMED}\ndepend: [Vault]\nlibraries: ['a:b:1']", 0, ["Paper reads `depend`, `libraries` from plugin.yml only"], never: ["needs Vault"])
+    t.jar("Bukkit's keys in Paper's file", "paper-plugin.yml", "{NAMED}\ndepend: [Vault]\nlibraries: ['a:b:1']", 0, ["Paper reads `depend`, `libraries` from plugin.yml only"], never: ["needs Vault", "a:b"])
     t.jar("both files", "paper-plugin.yml", "{NAMED}\nendfile\nfile plugin.yml\nname: Other\nversion: 9\nmain: a.Nobody\ncommands:\n  home: \{\}", 0, ["Sample 1.0", "with 0 commands"], never: ["Other"])
 }
 
@@ -107,6 +131,12 @@ pub fn main() {
         return
     }
     let dir = temp_dir()!
+    library(dir, "org.free:tool:1", "The Apache License, Version 2.0")
+    library(dir, "org.gnu:tool:2", "GNU General Public License v3")
+    library(dir, "org.twice:tool:3", "GPL</name></license><license><name>MIT")
+    library(dir, "org.needs:tool:1", "MIT", more: "<dependencies><dependency><groupId>org.gone</groupId><artifactId>tool</artifactId><version>7</version></dependency></dependencies>")
+    library(dir, "org.bad:tool:1", "MIT")
+    write_text(join(dir.copy(), "repository/org/bad/tool/1/tool-1.jar.sha1"), "0123")!
     let converter = build_converter(calx, dir)
     var t = Cases { dir: dir.copy() }
     commands(mut t)
@@ -114,7 +144,7 @@ pub fn main() {
     papers_keys(mut t)
     main_classes(mut t)
     var wrong: List<String> = []
-    for (i, out) in output_all(t.all.map(|c| Command.new(converter.copy()).args(c.args)), 4)!.enumerate() {
+    for (i, out) in output_all(t.all.map(|c| Command.new(converter.copy()).args(c.args).env("JAR2CALCITE_CACHE", join(dir.copy(), "cache")).env("JAR2CALCITE_REPOSITORY", join(dir.copy(), "repository"))), 4)!.enumerate() {
         let c = t.all[i].copy()
         let said = "{out.text()}{out.error_text()}"
         if out.status.code != some(c.code) {

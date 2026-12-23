@@ -1,0 +1,180 @@
+module jrt.sources
+
+import jrt.base.{NULL, Ref}
+import jrt.vm.{Vm}
+
+// Which jar's code sees which classes and files, as Java's class loaders decide it. Paper has one for
+// the server with its libraries, and two for each plugin: one for its own jar, and one for the
+// libraries it had Paper download. Each has a number here: -1, and 2N and 2N + 1 for the plugin N.
+//
+// A plugin's code finds a class in the server's first, then in its own jar, in its libraries, in the
+// plugins it depends on, and in all the others. A library's finds the server's and what's in the same
+// plugin's libraries. Two plugins can each have an `a/B`: the machine calls the second `a/B.2`.
+//
+// `Vm.owners`, `Vm.libraries` and `Vm.sees` are from the converter, and are empty for one plugin
+// without libraries, which sees everything there is.
+
+/// The server's loader, which has Paper's libraries too.
+pub const SERVERS: i32 = -1
+
+fn plugin_count(vm: Vm) -> i32 {
+    return i32.wrap(vm.sees.len()).max(1)
+}
+
+/// The number of the loader a class is from.
+pub fn loader_number(vm: Vm, class: i32) -> i32 {
+    // One made as the plugin runs has the loader of an interface it's made for.
+    if vm.classes[usize.wrap(class)].is_dynamic {
+        for i in 0..i32.wrap(vm.classes.len()) {
+            if i != class and not vm.classes[usize.wrap(i)].is_dynamic and vm.extends(class, i) and loader_number(vm, i) != SERVERS {
+                return loader_number(vm, i)
+            }
+        }
+        return SERVERS
+    }
+    let source = vm.source_of(class)
+    let count = plugin_count(vm)
+    if source < count {
+        return if source < 0 { SERVERS } else { source * 2 }
+    }
+    let (_, plugin) = vm.libraries[usize.wrap(source - count)]
+    return if plugin < 0 { SERVERS } else { plugin * 2 + 1 }
+}
+
+/// The loader of the class whose code called the library.
+pub fn callers(vm: Vm) -> i32 {
+    return if vm.caller < 0 { 0 } else { loader_number(vm, vm.caller) }
+}
+
+// The loaders a plugin's or a library's looks in after the server's, in order.
+fn order_of(vm: Vm, loader: i32) -> List<i32> {
+    if loader < 0 {
+        return []
+    }
+    if loader % 2 == 1 {
+        return [loader]
+    }
+    let own_one = loader / 2
+    let all = if usize.wrap(own_one) < vm.sees.len() { vm.sees[usize.wrap(own_one)].copy() } else { [own_one].to_list() }
+    var out: List<i32> = []
+    for p in all {
+        out.push(p * 2)
+        if p == own_one {
+            out.push(p * 2 + 1)
+        }
+    }
+    return out
+}
+
+/// Whether a loader finds a class that's from `other`.
+pub fn sees_loader(vm: Vm, loader: i32, other: i32) -> bool {
+    return other == SERVERS or other == loader or order_of(vm, loader).contains(other)
+}
+
+/// The class a loader finds by `name`, as bytecode has it, or none.
+pub fn class_seen(vm: mut Vm, loader: i32, name: String) -> i32? {
+    var all: List<(i32, i32)> = []
+    if let first = vm.find_class(name) {
+        if vm.classes[usize.wrap(first)].is_known {
+            all.push((loader_number(vm, first), first))
+        }
+    }
+    for k in 2..=plugin_count(vm) * 2 {
+        if let other = vm.find_class("{name}.{k}") {
+            all.push((loader_number(vm, other), other))
+        }
+    }
+    var order = [SERVERS].to_list()
+    order.extend(order_of(vm, loader))
+    for from in order {
+        if let had = all.find(|c| c.0 == from) {
+            return some(had.1)
+        }
+    }
+    return none
+}
+
+/// The jars whose files a loader finds, by their numbers, in the order it looks. A plugin's own come
+/// first, unlike its classes, and it only finds the server's through the loader of its libraries.
+pub fn jars_seen(vm: Vm, loader: i32) -> List<i32> {
+    var papers: List<i32> = []
+    var its_own: List<i32> = []
+    for (i, l) in vm.libraries.enumerate() {
+        let source = plugin_count(vm) + i32.wrap(i)
+        if l.1 < 0 {
+            papers.push(source)
+        } else if loader >= 0 and l.1 == loader / 2 {
+            its_own.push(source)
+        }
+    }
+    if loader < 0 {
+        return papers
+    }
+    var out: List<i32> = []
+    if loader % 2 == 0 {
+        out.push(loader / 2)
+        if its_own.is_empty() {
+            return out
+        }
+    }
+    out.extend(papers)
+    out.extend(its_own)
+    return out
+}
+
+/// Where the file of the jar numbered `source` is, from the server's folder: `plugins/Name.jar`.
+pub fn jar_path(vm: Vm, source: i32) -> String {
+    let count = plugin_count(vm)
+    if source >= count {
+        return "libraries/{vm.libraries[usize.wrap(source - count)].0}.jar"
+    }
+    return "plugins/{plugin_name(vm, source)}.jar"
+}
+
+// The server knows a plugin's jar only by the plugin's name, which its description starts a line with.
+fn plugin_name(vm: Vm, source: i32) -> String {
+    for file in ["paper-plugin.yml", "plugin.yml"] {
+        let bytes = vm.file_in(source, file) else continue
+        for line in (String.from_utf8(bytes) ?? String()).lines() {
+            if line.starts_with("name:") {
+                return line[5..].trim().trim_prefix("'").trim_suffix("'").trim_prefix("\"").trim_suffix("\"").copy()
+            }
+        }
+    }
+    return "plugin"
+}
+
+/// The jar and the file in it that an address such as `jar:file:/server/plugins/Name.jar!/config.yml`
+/// is for, or none if it's no jar of the ones that are here.
+pub fn file_at(vm: Vm, address: String) -> (i32, String)? {
+    let at = address.find("!/") else return none
+    let start = "jar:file:{vm.host.server_folder().trim_suffix("/")}/"
+    if at < start.len() or not address.starts_with(start) {
+        return none
+    }
+    let jar = address[start.len()..at].copy()
+    for source in 0..plugin_count(vm) + i32.wrap(vm.libraries.len()) {
+        if jar_path(vm, source) == jar {
+            return some((source, address[at + 2..].copy()))
+        }
+    }
+    return none
+}
+
+/// The place of a `ClassLoader`'s number, plus one, among its numbers, or 0 for one a plugin made.
+pub const NUMBER: usize = 0
+/// The place of the loader above it among its references.
+pub const PARENT: usize = 0
+
+/// The number of the loader that a `ClassLoader` finds classes as. One that a plugin made has none of
+/// its own, so it finds what the ones above it do. The server's for null, which is the one its thread has.
+pub fn number_of_loader(vm: Vm, loader: Ref) -> i32 {
+    var at = loader
+    while at != NULL {
+        if vm.peek_i(at, NUMBER) > 0 {
+            return vm.peek_i(at, NUMBER) - 1
+        }
+        at = vm.peek_r(at, PARENT)
+    }
+    return SERVERS
+}

@@ -1,0 +1,581 @@
+module tools.jar2calcite.loaders
+
+import std.env.{variable}
+import std.fs.{read_text}
+import std.path
+import std.zip.{Zip}
+import tools.jar2calcite.classfile.{ClassFile, read_class}
+import tools.jar2calcite.jar.{service_in}
+import tools.jar2calcite.licences.{notices}
+import tools.jar2calcite.maven.{Artifact, CENTRAL, Store, artifact}
+import tools.repo.{root}
+
+// Java's class loaders: which class a name is, which depends on whose code says it. Paper has one
+// loader for the server, with the libraries on its classpath, and two for each plugin, for its own jar
+// and for the libraries it asks Paper for. A plugin's name for a class is looked up in the server's,
+// then its own jar, its libraries, the plugins it depends on, and all the others.
+//
+// So two plugins can each have an `a/B` of their own, and those are different classes, even where one
+// was packed into both. The converter works with names, so each class has one that's its own: the
+// second `a/B` is `a/B.2`. No class in a class file has a `.` in its name, so nothing else is called
+// that, and `shown_class` gives the name Java has for it.
+//
+// A library's jar is opened when a class in it is first named, and a class of it read when it's needed.
+// fastutil has 13,000.
+
+const LIST: str = "tools/jar2calcite/libraries.txt"
+const SERVICES: str = "META-INF/services/"
+/// The most a file that says who provides a service may have, and how many of them a library may.
+const MOST_SERVICE: usize = 1048576
+const MOST_SERVICES: usize = 1000
+// Any plugin can name any library somebody put on Maven Central, so a library's jar is no more to be
+// trusted than a plugin's, and has limits too. The most in Paper's is 13,000 files, fastutil's.
+const MOST_FILES: usize = 100000
+/// What one class unpacks to, which is `classfile.calx`'s limit, and all the other files together, which
+/// a converted plugin holds in its memory.
+const MOST_CLASS: usize = 16777216
+const MOST_KEPT: usize = 67108864
+
+/// A library Paper has, from `libraries.txt`.
+struct Listed {
+    artifact: Artifact
+    host: String
+    licence: String
+    sum: String
+    packages: List<String>
+    /// Whether its classes in Calx and the ones in its jar don't mix, and whether this program has the
+    /// jar's.
+    whole: bool = false
+    from_jar: bool = false
+}
+
+/// A library that's open: its classes, by their names.
+pub struct LibraryJar {
+    pub name: String
+    pub licence: String
+    pub about: String
+    /// Where its source is, if its licence says to tell.
+    pub source: String
+    archive: Zip
+    places: Map<String, usize>
+    /// What its `META-INF/services` says: each service, and the classes that provide it.
+    services: List<(String, List<String>)> = []
+    /// Whether the program has a class of it, whether one of those asks for the files in its jar, and
+    /// whether something looks for a service that it provides.
+    pub is_used: bool = false
+    pub reads_files: bool = false
+    pub gives_services: bool = false
+}
+
+/// The library `a` in a jar's bytes.
+pub fn open_library(a: Artifact, bytes: own List<u8>, licence: String, about: String, source: String) -> LibraryJar ! String {
+    let z = match Zip.open(bytes) {
+        ok(z) => z,
+        err(e) => fail "{a.shown()}: its jar isn't whole: {e}",
+    }
+    if z.len() > MOST_FILES {
+        fail "{a.shown()}: its jar has {z.len()} files, and the most is {MOST_FILES}"
+    }
+    var places = Map<String, usize>()
+    var services: List<(String, List<String>)> = []
+    for (i, e) in z.entries().enumerate() {
+        if e.name.starts_with(SERVICES) and not e.is_dir() and e.size <= MOST_SERVICE and services.len() < MOST_SERVICES {
+            if let ok(said) = z.read(i) {
+                services.push(service_in(e.name, said))
+            }
+        }
+        // Nothing unpacks to more than its size in this list, so one that's too large is never read.
+        if e.name.ends_with(".class") and e.size <= MOST_CLASS and not e.name.starts_with("META-INF/") and not e.name.ends_with("-info.class") {
+            places.insert(e.name.trim_suffix(".class").copy(), i)
+        }
+    }
+    return LibraryJar { name: a.jar_name().trim_suffix(".jar").copy(), licence: licence.copy(), about: about.copy(), source: source.copy(), archive: z, places: places, services: services }
+}
+
+impl LibraryJar {
+    fn read(self, class: String) -> ClassFile? ! String {
+        let at = self.places.get(class) else return none
+        let bytes = match self.archive.read(at) {
+            ok(b) => b,
+            err(e) => fail "{class} in {self.name}: {e}",
+        }
+        match read_class(bytes) {
+            ok(c) => return some(c),
+            err(e) => fail "{class} in {self.name}: {e}",
+        }
+    }
+
+    /// The files in its jar that a program needs: all but its classes if its own code can ask for them,
+    /// or only those that say what it provides.
+    pub fn files(self) -> List<(String, List<u8>)> ! String {
+        var out: List<(String, List<u8>)> = []
+        var whole: usize = 0
+        for (i, e) in self.archive.entries().enumerate() {
+            let is_service = e.name.starts_with(SERVICES)
+            if e.is_dir() or e.name.ends_with(".class") or (e.name.starts_with("META-INF/") and not is_service) or not (is_service or self.reads_files) {
+                continue
+            }
+            whole += e.size
+            if whole > MOST_KEPT {
+                fail "the files {self.name} reads as it runs come to over {MOST_KEPT / 1048576} MiB, which is the most a converted plugin has room for"
+            }
+            if let ok(bytes) = self.archive.read(i) {
+                out.push((e.name.copy(), bytes))
+            }
+        }
+        return out
+    }
+
+    pub fn notices(self) -> List<(String, String)> ! Error {
+        return try notices(self.name, self.licence, self.about, self.source, self.archive)
+    }
+}
+
+/// What a plugin's code can name.
+pub struct Loader {
+    /// The plugin's number, or -1 for one with a plugin's libraries.
+    plugin: i32
+    classes: List<ClassFile> = []
+    /// Its libraries, by their places in `World.libraries`.
+    libraries: List<usize> = []
+    /// The loaders it looks in after the server's, in order, itself among them.
+    sees: List<usize> = []
+    /// What the plugin's own `META-INF/services` says.
+    services: List<(String, List<String>)> = []
+}
+
+/// Where a class came from.
+pub struct Source {
+    /// The loader, or -1 for the server's.
+    pub loader: i32
+    /// The library, or -1 for a plugin's own class.
+    pub library: i32
+}
+
+pub struct Found {
+    pub class: ClassFile
+    pub from: Source
+}
+
+/// One plugin, for `World.new`.
+pub struct Member {
+    pub classes: List<ClassFile>
+    pub libraries: List<LibraryJar>
+    pub services: List<(String, List<String>)>
+    /// The plugins it finds classes in, by their numbers, in order.
+    pub sees: List<usize>
+}
+
+pub struct World {
+    store: Store
+    listed: List<Listed> = []
+    /// Packages that are Paper's and can't be in a plugin, and why.
+    without: List<(String, String)> = []
+    pub libraries: List<LibraryJar> = []
+    /// The listed libraries that are open.
+    open: Map<usize, usize> = Map()
+    loaders: List<Loader> = []
+    /// The loaders that have each class, and its place in a plugin's own.
+    homes: Map<String, List<usize>> = Map()
+    own_places: Map<String, usize> = Map()
+    /// The names more than one loader has.
+    pub shared: Set<String> = Set()
+    /// The classes `runtime/` has in Calx, which come before anybody's.
+    pub in_calx: Set<String> = Set()
+    /// What a program was short of and why: the reasons in `without` it came upon, and the libraries
+    /// marked `whole` it would have had to mix.
+    pub refused: SortedMap<String, bool> = SortedMap()
+    pub short_of: SortedMap<String, bool> = SortedMap()
+    /// The library classes that couldn't be read, and why.
+    pub notes: List<String> = []
+}
+
+fn host_of(name: String) -> String {
+    return match name {
+        "mojang" => "https://libraries.minecraft.net",
+        "paper" => "https://repo.papermc.io/repository/maven-public",
+        _ => String(CENTRAL),
+    }
+}
+
+/// A world with Paper's libraries and nobody in it. A test can give another list of them.
+pub fn new_world(store: own Store) -> World ! Error {
+    var w = World { store: store }
+    let file = variable("JAR2CALCITE_LIBRARIES") ?? path.join(root(), LIST)
+    let text = (try read_text(file).context("reading {file}")) else fail "{file} isn't UTF-8"
+    for (i, line) in text.lines().enumerate() {
+        let words = line.split_whitespace()
+        if words.is_empty() or words[0].starts_with("#") {
+            continue
+        }
+        match words[0] {
+            "library" => {
+                if words.len() < 6 {
+                    fail "{LIST}:{i + 1}: expected `library NAME HOST LICENCE SHA-256 PACKAGES...`"
+                }
+                w.listed.push(Listed { artifact: try artifact(words[1]), host: host_of(words[2]), licence: words[3].copy(), sum: words[4].copy(), packages: words[5..] })
+            },
+            "whole" => {
+                let at = w.listed.position(|l| "{l.artifact.group}:{l.artifact.name}" == words[1]) else fail "{LIST}:{i + 1}: there's no {words[1]} above"
+                w.listed[at].whole = true
+            },
+            "without" => {
+                if words.len() < 3 {
+                    fail "{LIST}:{i + 1}: expected `without PACKAGE WHY`"
+                }
+                w.without.push((words[1].copy(), words[2..].join(" ")))
+            },
+            _ => fail "{LIST}:{i + 1}: unknown word `{words[0]}`",
+        }
+    }
+    return w
+}
+
+/// The name Java has for the class called `name` here.
+pub fn shown_class(name: String) -> String {
+    let dot = name.find_last(".") else return name.copy()
+    if i32.parse(name[dot + 1..]) == none or name[dot..].contains("/") {
+        return name.copy()
+    }
+    return name[..dot].copy()
+}
+
+impl World {
+    /// Puts the plugins in, in the order of their numbers.
+    pub fn add_plugins(mut self, all: own List<Member>) {
+        // Plugin N's own loader is 2N, and the one with its libraries is after it.
+        for (n, m) in all.enumerate() {
+            var libraries: List<usize> = []
+            for l in m.libraries {
+                libraries.push(self.libraries.len())
+                self.libraries.push(l.copy())
+            }
+            var sees: List<usize> = []
+            for p in m.sees {
+                sees.push(p * 2)
+                if p == n {
+                    sees.push(p * 2 + 1)
+                }
+            }
+            self.loaders.push(Loader { plugin: i32.wrap(n), classes: m.classes.copy(), sees: sees, services: m.services.copy() })
+            self.loaders.push(Loader { plugin: -1, libraries: libraries, sees: [n * 2 + 1] })
+        }
+        for l in 0..self.loaders.len() {
+            for k in 0..self.loaders[l].classes.len() {
+                let name = self.loaders[l].classes[k].name.copy()
+                self.own_places.insert("{l} {name}", k)
+                self.add_home(name, l)
+            }
+            for b in self.loaders[l].libraries.copy() {
+                var names: List<String> = []
+                for (name, _) in self.libraries[b].places {
+                    names.push(name.copy())
+                }
+                for name in names {
+                    self.add_home(name, l)
+                }
+            }
+        }
+    }
+
+    fn add_home(mut self, name: String, loader: usize) {
+        if self.homes.contains(name) {
+            if not self.homes[name].contains(loader) {
+                self.homes[name].push(loader)
+                self.shared.insert(name.copy())
+            }
+            return
+        }
+        self.homes.insert(name.copy(), [loader])
+    }
+
+    /// Whether Paper may have a class called `name` itself, by its package.
+    pub fn may_be_papers(self, name: String) -> bool {
+        return self.listed.any(|l| l.packages.any(|p| name.starts_with(p)))
+    }
+
+    // The library of Paper's that has `name`, opened if it has to be. The one with the longest package
+    // first, since some are in another's.
+    fn papers(mut self, name: String) -> usize? ! Error {
+        var all: List<(usize, usize)> = []
+        for (i, l) in self.listed.enumerate() {
+            var longest: usize = 0
+            for p in l.packages {
+                if name.starts_with(p) and p.len() > longest {
+                    longest = p.len()
+                }
+            }
+            if longest > 0 {
+                all.push((longest, i))
+            }
+        }
+        all.sort_by(|a, b| b.0.cmp(a.0))
+        for (_, i) in all {
+            if self.listed[i].whole and not self.listed[i].from_jar {
+                self.short_of.insert(self.listed[i].artifact.name.copy(), true)
+                continue
+            }
+            let at = try self.opened(i)
+            if self.libraries[at].places.contains(name) {
+                return some(at)
+            }
+        }
+        return none
+    }
+
+    fn opened(mut self, i: usize) -> usize ! Error {
+        if let at = self.open.get(i) {
+            return at
+        }
+        let l = self.listed[i].copy()
+        let bytes = try self.store.jar(l.artifact, l.host, l.sum).context("Paper has {l.artifact.name}, and the plugin uses it")
+        let at = self.libraries.len()
+        self.libraries.push(try open_library(l.artifact, bytes, l.licence, "", ""))
+        self.open.insert(i, at)
+        return at
+    }
+
+    /// The name here for what code in `loader` finds by the name `name` as it runs, or by a loader it
+    /// has from somebody else, or none if nobody has such a class. The machine knows who really does.
+    pub fn seen(mut self, loader: i32, name: String) -> String? ! Error {
+        if (try self.papers(name)) != none {
+            return some(name.copy())
+        }
+        if not self.homes.contains(name) {
+            return none
+        }
+        return some(try self.called(loader, name))
+    }
+
+    /// Whether a plugin or one of its own libraries has a class called `name`.
+    pub fn is_somebodys(self, name: String) -> bool {
+        return self.homes.contains(name)
+    }
+
+    /// Each library, in the order of their numbers, with the plugin that has it, or -1 for Paper's.
+    pub fn jars(self) -> List<(String, i32)> {
+        var out = self.libraries.map(|l| (l.name.copy(), -1))
+        for (n, l) in self.loaders.enumerate() {
+            for b in l.libraries {
+                out[b].1 = i32.wrap(n / 2)
+            }
+        }
+        return out
+    }
+
+    /// Whether code from the loader `loader` finds a class that's from the loader `from`.
+    pub fn sees(self, loader: i32, from: i32) -> bool {
+        return from < 0 or from == loader or (loader >= 0 and self.loaders[usize.wrap(loader)].sees.contains(usize.wrap(from)))
+    }
+
+    /// The names of plugins' and their libraries' classes that start and end like this, as Java has them,
+    /// up to `most`.
+    pub fn names_like(self, start: String, end: String, most: usize) -> List<String> {
+        var out: List<String> = []
+        for (name, _) in self.homes {
+            if out.len() < most and name.len() > start.len() + end.len() and name.starts_with(start) and name.ends_with(end) {
+                out.push(name.copy())
+            }
+        }
+        out.sort()
+        return out
+    }
+
+    /// The plugins whose classes the plugin `n` finds, in order.
+    pub fn seen_by(self, n: usize) -> List<usize> {
+        return self.loaders[n * 2].sees.filter(|l| l % 2 == 0).map(|l| l / 2)
+    }
+
+    /// The classes that provide `service`, by the jars there are, each with the loader that finds it, and
+    /// the number of the library that says so or -1. Of Paper's libraries it's those something names.
+    pub fn providers(self, service: String) -> List<(i32, i32, String)> {
+        var out: List<(i32, i32, String)> = []
+        for (n, l) in self.loaders.enumerate() {
+            for (name, all) in l.services {
+                if name == service {
+                    out.extend(all.map(|p| (i32.wrap(n), -1, p.copy())))
+                }
+            }
+        }
+        for (i, plugin) in self.jars().map(|j| j.1).enumerate() {
+            for (name, all) in self.libraries[i].services {
+                if name == service {
+                    out.extend(all.map(|p| (if plugin < 0 { -1 } else { plugin * 2 + 1 }, i32.wrap(i), p.copy())))
+                }
+            }
+        }
+        return out
+    }
+
+    /// The name here for what code in `loader` calls `name`.
+    pub fn called(mut self, loader: i32, name: String) -> String ! Error {
+        if loader < 0 or not self.shared.contains(name) or self.in_calx.contains(name) or (try self.papers(name)) != none {
+            return name.copy()
+        }
+        for l in self.loaders[usize.wrap(loader)].sees {
+            if let k = self.homes[name].position(|h| h == l) {
+                return if k == 0 { name.copy() } else { "{name}.{k + 1}" }
+            }
+        }
+        return name.copy()
+    }
+
+    /// `class`, from `loader`, with each class it names called what it's called here.
+    fn named(mut self, class: own ClassFile, loader: i32) -> ClassFile ! Error {
+        if self.shared.is_empty() or loader < 0 {
+            return class
+        }
+        var to = Map<String, String>()
+        for name in class.classes_named() {
+            if self.shared.contains(name) and not to.contains(name) {
+                let new_name = try self.called(loader, name)
+                if new_name != name {
+                    to.insert(name.copy(), new_name)
+                }
+            }
+        }
+        return if to.is_empty() { class } else { class.renamed(to) }
+    }
+
+    /// Every plugin's own classes but the ones Paper may have too, which `find` gives if somebody names
+    /// them.
+    pub fn plugins_classes(mut self) -> List<Found> ! Error {
+        var out: List<Found> = []
+        for l in 0..self.loaders.len() {
+            for k in 0..self.loaders[l].classes.len() {
+                if self.may_be_papers(self.loaders[l].classes[k].name) {
+                    continue
+                }
+                let class = self.loaders[l].classes[k].copy()
+                out.push(Found { class: try self.named(class, i32.wrap(l)), from: Source { loader: i32.wrap(l), library: -1 } })
+            }
+        }
+        return out
+    }
+
+    /// The class called `name` here, or `none` if nobody has it.
+    pub fn find(mut self, name: String) -> Found? ! Error {
+        if let at = try self.papers(name) {
+            let class = self.read(at, name) else return none
+            return some(Found { class: class, from: Source { loader: -1, library: i32.wrap(at) } })
+        }
+        var plain = shown_class(name)
+        var k: usize = 0
+        if plain.len() < name.len() and self.homes.contains(plain) {
+            k = (usize.parse(name[plain.len() + 1..]) ?? 1) - 1
+        } else {
+            plain = name.copy()
+        }
+        if not self.homes.contains(plain) or k >= self.homes[plain].len() {
+            if let why = self.without.find(|w| name.starts_with(w.0)) {
+                self.refused.insert(why.1.copy(), true)
+            }
+            return none
+        }
+        let l = self.homes[plain][k]
+        let from = i32.wrap(l)
+        if let at = self.own_places.get("{l} {plain}") {
+            let class = self.loaders[l].classes[at].copy()
+            return some(Found { class: try self.named(class, from), from: Source { loader: from, library: -1 } })
+        }
+        for b in self.loaders[l].libraries.copy() {
+            if self.libraries[b].places.contains(plain) {
+                let class = self.read(b, plain) else return none
+                return some(Found { class: try self.named(class, from), from: Source { loader: from, library: i32.wrap(b) } })
+            }
+        }
+        return none
+    }
+
+    // A class of the library `at`. One that's broken isn't there, as Java can't load it either.
+    fn read(mut self, at: usize, name: String) -> ClassFile? {
+        match self.libraries[at].read(name) {
+            ok(some(class)) => {
+                if class.name != name {
+                    return none
+                }
+                self.libraries[at].is_used = true
+                return some(class)
+            },
+            ok(none) => return none,
+            err(why) => {
+                if not self.notes.contains(why) {
+                    self.notes.push(why)
+                }
+                return none
+            },
+        }
+    }
+
+    pub fn plugin_count(self) -> usize {
+        return self.loaders.len() / 2
+    }
+
+    /// The name here for the main class of the plugin numbered `plugin`.
+    pub fn main_name(self, plugin: usize, name: String) -> String {
+        if let all = self.homes.find(name) {
+            if let k = all.position(|l| l == plugin * 2) {
+                if k > 0 {
+                    return "{name}.{k + 1}"
+                }
+            }
+        }
+        return name.copy()
+    }
+
+    /// The number of the plugin whose own class it is, or -1.
+    pub fn plugin_of(self, s: Source) -> i32 {
+        return if s.loader < 0 or s.library >= 0 { -1 } else { self.loaders[usize.wrap(s.loader)].plugin }
+    }
+
+    /// Whether the class `name` is one a program with this world has from the jar of a library that's
+    /// marked `whole`, so it can't have the Calx one.
+    pub fn is_from_whole_jar(self, name: String) -> bool {
+        return self.listed.any(|l| l.from_jar and l.packages.any(|p| name.starts_with(p)))
+    }
+
+    /// The libraries marked `whole` that a program was short of: ones it asked for a class of that isn't
+    /// there in Calx, or a method, by what's `missing`.
+    pub fn whole_ones(self, missing: List<String>) -> List<String> {
+        return self.listed.filter(|l| l.whole and not l.from_jar and (self.short_of.contains(l.artifact.name) or missing.any(|m| l.packages.any(|p| m.starts_with(p))))).map(|l| l.artifact.name.copy())
+    }
+
+    /// The same world, with the libraries called `names` from their jars.
+    pub fn with_jars(self, names: List<String>) -> World {
+        var w = self.copy()
+        for i in 0..w.listed.len() {
+            if names.contains(w.listed[i].artifact.name) {
+                w.listed[i].from_jar = true
+            }
+        }
+        for i in 0..w.libraries.len() {
+            w.libraries[i].is_used = false
+            w.libraries[i].reads_files = false
+            w.libraries[i].gives_services = false
+        }
+        w.in_calx = Set<String>()
+        w.refused = SortedMap<String, bool>()
+        w.short_of = SortedMap<String, bool>()
+        return w
+    }
+}
+
+/// `text`, a method or a field as the converter names it, with the names Java has for its classes.
+pub fn shown_text(text: String) -> String {
+    var out = String()
+    var at: usize = 0
+    while let dot = text[at..].find(".") {
+        var end = at + dot + 1
+        while end < text.len() and text.byte_at(end) >= b'0' and text.byte_at(end) <= b'9' {
+            end += 1
+        }
+        out.push_str(text[at..at + dot])
+        let is_number = end > at + dot + 1 and (end == text.len() or text.byte_at(end) == b'.' or text.byte_at(end) == b';')
+        if not is_number {
+            out.push_str(text[at + dot..end])
+        }
+        at = end
+    }
+    out.push_str(text[at..])
+    return out
+}
