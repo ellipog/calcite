@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { readdirSync, readFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
 import { join } from 'node:path';
 import { afterEach, test } from 'node:test';
 import { createElement } from 'react';
@@ -535,10 +536,16 @@ test('a license is an SPDX expression, as the bundle check takes one', () => {
 });
 
 test("a port's form starts with the publisher as its maintainer", () => {
+	// Next's server testing helpers install a require hook. Depending on test order,
+	// useRouter can read the shared context or the Pages runtime's copy.
+	const pages: typeof import('next/dist/shared/lib/app-router-context.shared-runtime') = createRequire(import.meta.url)(
+		'next/dist/server/route-modules/pages/vendored/contexts/app-router-context',
+	);
 	const router = { back() {}, forward() {}, refresh() {}, push() {}, replace() {}, prefetch() {} };
 	const render = (initial: Draft, publisher: string) => {
 		const form = createElement(StudioContext.Provider, { value: { ...STUDIO, publisher } }, createElement(DraftForm, { initial, fixedId: true }));
-		return renderToStaticMarkup(createElement(AppRouterContext.Provider, { value: router as never }, form));
+		const value = { value: router as never };
+		return renderToStaticMarkup(createElement(AppRouterContext.Provider, value, createElement(pages.AppRouterContext.Provider, value, form)));
 	};
 	const shown = (html: string) => /<input name="maintainers"[^>]* value="([^"]*)"/.exec(html)?.[1];
 	// kept before drafts named their maintainers

@@ -123,7 +123,7 @@ export const STORE_NB: StoreDict = {
 		protect_mining: 'Kan hindre spillere i å mine blokker',
 		action_audit: 'Leser hvem som endrer blokker og items, med innholdet i beholdere og inventar, og kan hindre spillere i å mine',
 		udp_listen: 'Tar imot UDP-meldinger på en nettverksport og svarer på dem',
-		mine_from_origin: 'Fortsetter å mine for en spiller som har gått videre, opptil 16 blokker fra den første',
+		mine_from_origin: 'Fortsetter å mine for en spiller som har gått videre, opptil 16 blokker fra den første om du ikke setter en annen avstand',
 		mining_observer: 'Leser hva spillere miner, og hva anti-xray viser dem i nærheten',
 		visibility_control: 'Gjør anti-xray strengere for en spiller en stund',
 		whole_world: 'Når alle spillere, blokker og entiteter fra alle kall',

@@ -128,7 +128,7 @@ export const STORE_PT: StoreDict = {
 		protect_mining: 'Pode impedir que os jogadores minerem blocos',
 		action_audit: 'Lê quem altera blocos e itens, com o conteúdo de contêineres e inventários, e pode impedir que os jogadores minerem',
 		udp_listen: 'Recebe mensagens UDP em uma porta de rede e responde a elas',
-		mine_from_origin: 'Continua minerando em nome de um jogador que se afastou, a até 16 blocos do primeiro',
+		mine_from_origin: 'Continua minerando em nome de um jogador que se afastou, a até 16 blocos do primeiro, se você não definir outra distância',
 		mining_observer: 'Lê o que os jogadores mineram e o que o anti-xray mostra a eles por perto',
 		visibility_control: 'Deixa o anti-xray mais rígido para um jogador por um tempo',
 		whole_world: 'Alcança todos os jogadores, blocos e entidades a partir de qualquer chamada',

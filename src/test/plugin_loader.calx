@@ -222,6 +222,21 @@ fn capabilities() {
     check(listen.decide("allow", ["udp_listen"]).granted == 1u64 << u64(CAP_UDP_LISTEN), "explicit listener grant")
     check(capability_bit(String("mine_from_origin")) == some(CAP_MINE_FROM_ORIGIN), "the origin reach capability bit")
     let reach = Policy.parse("[plugins.dig]\ngrant = [\"mine_as_player\"]\n[plugins.far]\ngrant = [\"mine_from_origin\"]\n[plugins.both]\ngrant = [\"mine_as_player\", \"mine_from_origin\"]\n[plugins.block]\ngrant = [\"mine_from_origin\"]\ndeny = [\"mine_from_origin\"]", ["trusted", "block"], Budgets {}, true)!
+    let radius = Policy.parse("[plugins.tree]\nmining-origin-radius = 32", [], Budgets {}, true)!
+    check(radius.mining_radius("tree") == 32 and radius.mining_radius("other") == 16, "origin radius is per plugin")
+    check(radius.decide("tree", ["mine_as_player", "mine_from_origin"]).granted == 0, "setting a distance grants no capability")
+    // One that's no use is told of and leaves the default. The plugin keeps what else the operator
+    // set, and other plugins aren't touched.
+    for value in ["0", "65", "-1", "99999999999", "true", "1.5", "\"32\"", "[32]"] {
+        let odd = Policy.parse("[plugins.tree]\ngrant = [\"mine_as_player\", \"mine_from_origin\"]\nmining-origin-radius = {value}\nheap-mb = 64\n[plugins.other]\nmining-origin-radius = 64", [], Budgets {}, true)!
+        check(odd.mining_radius("tree") == 16 and odd.bad_mining_radius("tree"), "a radius of {value} leaves the default")
+        check(odd.decide("tree", ["mine_as_player", "mine_from_origin"]).denied.is_empty() and odd.budgets("tree").heap_mb == 64, "a radius of {value} drops no other setting")
+        check(odd.mining_radius("other") == 64 and not odd.bad_mining_radius("other"), "a radius of {value} is one plugin's")
+    }
+    for value in [1, 64] {
+        let edge = Policy.parse("[plugins.tree]\nmining-origin-radius = {value}", [], Budgets {}, true)!
+        check(edge.mining_radius("tree") == value and not edge.bad_mining_radius("tree"), "a radius of {value} is allowed")
+    }
     let asked_reach: List<String> = [String("mine_as_player"), String("mine_from_origin")]
     let normal = 1u64 << u64(CAP_MINE_AS_PLAYER)
     let extended = 1u64 << u64(CAP_MINE_FROM_ORIGIN)
@@ -1915,6 +1930,7 @@ fn notice_texts() {
         Notice.Compiled(String("demo"), true, 3),
         Notice.Compiled(String("demo"), false, 3000),
         Notice.Denied(String("demo"), [String("console")], [String("flying")]),
+        Notice.BadMiningRadius(String("demo")),
         Notice.Log(String("demo"), LOG_LEVEL_INFO, String("hello")),
         Notice.Faulted(f.copy()),
         Notice.MoreFaults(String("demo"), 1),
@@ -1942,6 +1958,11 @@ fn notice_texts() {
         }
         for p in problems {
             check(not why(p.copy(), loc).is_empty(), "{loc.code()}: why")
+        }
+        let radius = entries(Notice.BadMiningRadius(String("demo")), loc, 60)
+        check(radius.len() == 1 and radius[0].level == Level.Warn, "{loc.code()}: one warning for a bad mining radius")
+        for part in ["demo", "mining-origin-radius", "64", "16"] {
+            check(radius[0].message.contains(part), "{loc.code()}: a bad mining radius: {radius[0].message}")
         }
         let blocked = Notice.MiningBlocked(String("guard"))
         let warning = ops_chat(blocked.copy(), loc, 60)!
@@ -3773,7 +3794,7 @@ fn end_to_end(calx: String, root: String, scratch: String) -> String {
     copy_dir_all(join(root.copy(), "plugins/sdk"), join(plugins.copy(), "sdk"))!
     source_plugin(join(plugins.copy(), "demo"), "demo", "0.1.0", "", String(DEMO))
     source_plugin(join(plugins.copy(), "needs_demo"), "needs_demo", "1.0.0", "[dependencies]\ndemo = \"^0.1\"\n", String(NEEDS))
-    write_text(join(plugins.copy(), "capabilities.toml"), String("[plugins.demo]\ngrant = [\"console\"]\n"))!
+    write_text(join(plugins.copy(), "capabilities.toml"), String("[plugins.demo]\ngrant = [\"console\"]\nmining-origin-radius = 65\n\n[plugins.needs_demo]\nmining-origin-radius = 48\n"))!
 
     // The risky plugin, built with --allow-unsafe, which a host refuses until it's trusted.
     let risky_src = join(scratch.copy(), "risky")
@@ -3881,6 +3902,9 @@ fn end_to_end(calx: String, root: String, scratch: String) -> String {
     check(compiled == 2 and denied_console, "both source plugins were built, and only demo was granted console")
 
     let demo = host.find(String("demo"))!
+    check(ns.contains(Notice.BadMiningRadius(String("demo"))) and host.plugins[demo].mining_radius == 16, "a mining radius out of range is told of and leaves the default")
+    let dependent = host.find(String("needs_demo"))!
+    check(not ns.contains(Notice.BadMiningRadius(String("needs_demo"))) and host.plugins[dependent].mining_radius == 48, "the operator's mining radius")
     check(host.call(demo, String("kind1"), SCOPE_REGION, Budget.Tick, 1, 40, [1u8, 2]).status == some(42), "a call's arguments reach the plugin")
     check(host.call(demo, String("slots"), SCOPE_REGION, Budget.Tick, 8, 0, []).status == some(4), "native callbacks read the load value and cannot write")
     let echo: List<u8> = String("e").repeat(16384).to_bytes()

@@ -417,6 +417,10 @@ struct Columns {
 
 const TERRAIN_BUCKETS: usize = 256
 
+// How many chunks may have changed since the terrain natural spawning keeps was made before a tick
+// that spawns nothing brings it up to date (CAL-2804).
+const SPAWN_TERRAIN_STALE: usize = 512
+
 // The nanoseconds since `at` when `on`, moving `at` to now (CAL-2533).
 fn spawn_lap(on: bool, at: mut Instant) -> u64 {
     if not on { return 0 }
@@ -3297,6 +3301,8 @@ pub struct Level {
     ahead_pass: u64 = 0
     shapes_revision: u64 = 0
     pub terrain_builds: usize = 0
+    // How many of those were made from every chunk, not from the last with what changed since, ever.
+    pub terrain_whole_builds: usize = 0
     /// Whether each mob wave's columns are checked against the level's as each wave reads them,
     /// made or kept, panicking where they differ; initialized from `CALCITE_CHECK_TERRAIN`.
     pub check_terrain: bool = false
@@ -5672,6 +5678,7 @@ impl Level {
             }
         }
         self.terrain_builds += 1
+        self.terrain_whole_builds += 1
         let made = self.build_mob_terrain()
         if self.check_terrain {
             self.check_mob_terrain(made.value, "made")
@@ -5696,8 +5703,9 @@ impl Level {
 
     /// Lets go of the mob waves' shared chunks and block entities if none were made since this
     /// was last asked, as the waves have stopped, the players come together (CAL-1748).
+    /// The shares of the terrain natural spawning keeps stay with it (CAL-2804).
     pub fn let_go_of_idle_terrain(mut self) {
-        if self.terrain_builds == 0 {
+        if self.terrain_builds == 0 and self.spawn_terrain == none {
             if not self.columns.shared_live.is_empty() or not self.columns.shared_rests.is_empty() or not self.columns.shared_block_entities.is_empty() {
                 self.columns.shared_live.clear()
                 self.columns.shared_rests.clear()
@@ -31349,6 +31357,22 @@ fn spawn_terrain_reuse_matches_fresh_worker_reads() {
     assert(level.terrain_builds == before + 1)
 }
 
+@test
+fn resting_spawn_terrain_is_made_again_once_many_chunks_changed() {
+    var level = Level.new(0, 0)
+    level.opened = true
+    level.set_bounds(0, 16, 0)
+    assert(not level.rest_spawn_terrain() and not level.holds_worker_terrain(), "there was no terrain to keep")
+    _ = level.spawn_terrain_snapshot()
+    for i in 0..SPAWN_TERRAIN_STALE { level.mark_terrain_level(ChunkPos { x: i32.wrap(i), z: 0 }.pack()) }
+    assert(not level.rest_spawn_terrain() and level.columns.terrain_level.len() == SPAWN_TERRAIN_STALE, "it was made again too soon")
+    level.mark_terrain_level(ChunkPos { x: -1, z: 0 }.pack())
+    assert(level.rest_spawn_terrain() and level.columns.terrain_level.is_empty(), "it wasn't made again")
+    assert(level.terrain_whole_builds == 1 and level.holds_worker_terrain(), "it was made whole again")
+    level.mark_terrain_all()
+    assert(level.rest_spawn_terrain() and not level.holds_worker_terrain(), "it kept terrain that's all out of date")
+}
+
 impl Level {
     pub fn spawn_terrain_snapshot(mut self) -> Shared<MobTerrain> {
         let previous = self.spawn_terrain.take()
@@ -31372,7 +31396,35 @@ impl Level {
         }
     }
 
+    /// Keeps the terrain natural spawning's workers read through a tick they spawn nothing in, so
+    /// that when they next do, only the chunks changed since are made again. It's brought up to date
+    /// once `SPAWN_TERRAIN_STALE` have, so it holds few chunks as they were (CAL-2804). Gives whether
+    /// the terrain it had is no longer the one kept.
+    pub fn rest_spawn_terrain(mut self) -> bool {
+        if self.spawn_terrain == none { return false }
+        if self.columns.terrain_dirty_all {
+            self.release_spawn_terrain()
+            return true
+        }
+        if self.columns.terrain_dirty.len() + self.columns.terrain_level.len() <= SPAWN_TERRAIN_STALE { return false }
+        _ = self.spawn_terrain_snapshot()
+        return true
+    }
+
+    /// Whether this holds terrain made for workers, a level's kept for natural spawning's or the one
+    /// a worker's view reads.
+    pub fn holds_worker_terrain(self) -> bool {
+        return self.spawn_terrain != none or self.terrain != none
+    }
+
+    /// What natural spawning's workers read of the level beside its terrain.
     pub fn snapshot_spawn_inputs(mut self, chunks: List<ChunkPos>, mobs: Mobs) -> Shared<SpawnInputs> {
+        return self.snapshot_spawn_inputs_by(chunks, mobs, none)
+    }
+
+    /// The same, `by` being whose chunks are whose and which dimension this is, or as chunk reads
+    /// have it where that's none.
+    pub fn snapshot_spawn_inputs_by(mut self, chunks: List<ChunkPos>, mobs: Mobs, by: own (Shared<Owners>, usize)?) -> Shared<SpawnInputs> {
         let laps = self.spawn_audit_laps
         var mark = unsafe { Instant.now() }
         var order = OpenHashMap<i64, usize>()
@@ -31468,8 +31520,13 @@ impl Level {
             t
         }
         self.spawn_audit_ns[4] += spawn_lap(laps, mut mark)
-        let reads = self.region_reads else panic("missing region read owners")
-        return Shared(SpawnInputs { nearby: nearby, inhabited_grid: inh_grid, inhabited_far: inh_far, order: order, ticking: ticking, index: index, known: known_out, held: held_out, owners: reads.owners.copy(), dim: reads.dim })
+        let (owners, dim) = if let given = by {
+            given
+        } else {
+            let reads = self.region_reads else panic("missing region read owners")
+            (reads.owners.copy(), reads.dim)
+        }
+        return Shared(SpawnInputs { nearby: nearby, inhabited_grid: inh_grid, inhabited_far: inh_far, order: order, ticking: ticking, index: index, known: known_out, held: held_out, owners: owners, dim: dim })
     }
 
     // The index's facts for natural spawning, read from the entries that changed since it was
