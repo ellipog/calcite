@@ -22,7 +22,7 @@ Formas de iniciar uno:
 
 SIGTERM, SIGINT y SIGHUP siguen deteniendo el servidor.
 
-Los reinicios en caliente requieren Linux o macOS, y están probados en Linux. En Windows y cuando el servidor graba sus entradas (`record-inputs`), `restart` reinicia por transferencia en su lugar (ver abajo). Los jugadores conectados a través de un plugin que traduce su versión del protocolo también siguen conectados si el plugin puede volver a hacerse cargo de la conexión. Si no, se les pide volver a entrar.
+Los reinicios en caliente requieren Linux o macOS, y están probados en Linux. En Windows y cuando el servidor graba sus entradas (`record-inputs`), `restart` detiene el servidor y luego lo vuelve a iniciar ([Reinicios que detienen antes el servidor](#restarts-that-stop-first)). Los jugadores conectados a través de un plugin que traduce su versión del protocolo también siguen conectados si el plugin puede volver a hacerse cargo de la conexión. Si no, se les pide volver a entrar.
 
 ### Qué ocurre {#what-happens}
 
@@ -156,6 +156,21 @@ Estos ajustes no notifican nada a los clientes y se aplican desde el arranque de
 
 Los jugadores solo son desconectados cuando el proceso nuevo no puede continuar sus conexiones en absoluto: los clientes hablan un protocolo que no soporta (una versión nueva del juego), no puede leer el formato del traspaso, se pidió `restart transfer`, un mundo guardado por un plugin de almacenamiento todavía tiene una recuperación pendiente, el servidor corre en Windows o está grabando sus entradas (`record-inputs`). La consola indica cuál es el motivo en las líneas del reinicio, y los jugadores se reenvían por transferencia o se les pide reconectar si `accepts-transfers` está desactivado (ver abajo). Una compilación más antigua a menudo no puede leer lo que le traspasa una más nueva, así que volver a una con un reinicio suele desconectar a los jugadores.
 
+### Reinicios que detienen antes el servidor {#restarts-that-stop-first}
+
+A veces ningún proceso nuevo puede relevar a un servidor que sigue en marcha. Entonces `restart` detiene el servidor como lo hace `stop` y lo vuelve a iniciar cuando ha soltado su mundo. Una actualización hace lo mismo. Ocurre así:
+
+- en Windows;
+- mientras el servidor graba sus entradas (`record-inputs`);
+- cuando un plugin de almacenamiento guarda el mundo del propio servidor;
+- mientras sigue pendiente la recuperación de un mundo creado por un plugin.
+
+A los jugadores se los devuelve por transferencia o se les pide volver a entrar, como en [Reiniciar por transferencia](#restarting-by-transfer).
+
+El proceso que inicias permanece hasta que se detiene el último servidor, así que un contenedor, un servicio, un panel de hosting o una terminal nunca lo ve terminar ni inicia un segundo servidor. Si mientras tanto se pide que el servidor se detenga, con `stop`, Ctrl+C o una señal, se queda detenido. En Linux y macOS es el supervisor quien vuelve a iniciar el servidor, y con `crash-guard=false` el programa nuevo ocupa el lugar del anterior con el mismo ID de proceso.
+
+En Windows, el proceso que inicias ejecuta el servidor en otro `calcite.exe` y lo espera, así que el Administrador de tareas muestra dos. El primero usa unos 5 MB, deja la consola al servidor y termina con el código de salida del servidor, y `--pidFile` recibe su ID de proceso. Si finalizas cualquiera de los dos en el Administrador de tareas, el servidor termina sin guardar. Con `crash-guard=false` hay un solo proceso. Entonces `restart` detiene el servidor sin volver a iniciarlo, y una actualización inicia el nuevo servidor como un proceso aparte.
+
 ### El retenedor {#the-holder}
 
 Con `crash-guard` activado, que es el valor predeterminado en Linux y macOS, el supervisor (consulta [Arrancar de nuevo tras un fallo](#starting-again-after-a-crash)) hace de retenedor desde el inicio: reenvía las señales, recolecta procesos hijo y termina junto con el último servidor, así que nada de lo que sigue hace falta.
@@ -205,7 +220,7 @@ Qué ocurre:
 Qué necesita:
 
 - `accepts-transfers=true` en server.properties. Si está desactivado, el servidor rechazaría a los jugadores que vuelven por transferencia, así que en su lugar se les pide reconectar con el texto de `restart-rejoin-message`.
-- Algo debe estar ya aceptando conexiones en esa dirección cuando sale la transferencia. Un cliente vanilla se conecta una sola vez, de inmediato, y muestra "No se pudo conectar al servidor" si nada responde. El proceso nuevo de un reinicio en caliente ya tiene el socket de escucha en ese momento. Un reinicio sin proceso nuevo, como uno en el que no se pudo iniciar el nuevo proceso, solo transfiere jugadores cuando `restart-transfer-address` apunta a un servidor que responde. De lo contrario detiene el servidor con el mensaje anterior, y lo que ejecuta Calcite lo vuelve a arrancar: `restart: unless-stopped` en Docker o una unidad de systemd con `Restart=always`.
+- Algo debe estar ya aceptando conexiones en esa dirección cuando sale la transferencia. Un cliente vanilla se conecta una sola vez, de inmediato, y muestra "No se pudo conectar al servidor" si nada responde. El proceso nuevo de un reinicio en caliente ya tiene el socket de escucha en ese momento. Un reinicio que [detiene antes el servidor](#restarts-that-stop-first) solo transfiere jugadores cuando `restart-transfer-address` apunta a un servidor que responde. De lo contrario reciben el mensaje anterior.
 
 Quién recibe el mensaje en lugar de una transferencia:
 
@@ -217,7 +232,7 @@ Quién recibe el mensaje en lugar de una transferencia:
 
 ### restart-transfer-address {#restart-transfer-address}
 
-`restart-transfer-address` en calcite.properties indica adónde enviar a los jugadores en lugar de la dirección a la que se conectaron, en formato `host` o `host:port`. El puerto por defecto es 25565, y una dirección IPv6 va entre corchetes: `[2001:db8::1]:25565`. Defínelo cuando el servidor reaparezca en otro lugar, o cuando la dirección que escriben los jugadores no sirva para devolverlos allí. Antes de transferir a nadie, un reinicio sin proceso nuevo deja de escuchar y comprueba que la dirección acepta conexiones, para que una dirección que apunte al mismo servidor falle la comprobación en lugar de responder por un servidor que se está deteniendo.
+`restart-transfer-address` en calcite.properties indica adónde enviar a los jugadores en lugar de la dirección a la que se conectaron, en formato `host` o `host:port`. El puerto por defecto es 25565, y una dirección IPv6 va entre corchetes: `[2001:db8::1]:25565`. Defínelo cuando los jugadores deban ir a otro servidor mientras este se reinicia, como un lobby, o cuando la dirección que escriben los jugadores no sirva para devolverlos allí. Antes de transferir a nadie, un reinicio que [detiene antes el servidor](#restarts-that-stop-first) deja de escuchar y comprueba que la dirección acepta conexiones, para que una dirección que apunte al mismo servidor falle la comprobación en lugar de responder por un servidor que se está deteniendo. El servidor vuelve a iniciarse aquí, se haya enviado o no a los jugadores a esa dirección. Para trasladar un servidor de forma definitiva, usa `stop`.
 
 El servidor en esa dirección necesita el mismo `calcite-restart.secret` para dejar entrar a los jugadores en silencio. Sin él entran como cualquier jugador normal. Mantén los relojes de ambas máquinas con pocos segundos de diferencia.
 
@@ -418,6 +433,8 @@ No modifica nada ni bloquea el mundo. Ejecútalo con el servidor detenido: un ar
 
 Vanilla termina cuando falla, y lo que lo inició tiene que arrancarlo otra vez. Calcite se arranca solo de nuevo. Con `crash-guard=true`, el valor predeterminado en Linux y macOS, el proceso que inicias es un supervisor: ejecuta el servidor en un proceso aparte y lo vuelve a arrancar tras un fallo. Conserva su ID de proceso todo el tiempo, así que PID 1 en un contenedor, un servicio de systemd o una terminal siguen esperando por él, y actúa como [retenedor](#the-holder) en los reinicios en caliente.
 
+En Windows no hay supervisor. Un fallo termina el proceso que iniciaste, y lo que lo inició tiene que arrancarlo otra vez. Allí `crash-guard=true` solo hace que el servidor vuelva a iniciarse [después de un reinicio](#restarts-that-stop-first).
+
 - **Las señales** pasan por él: SIGTERM, SIGINT y SIGHUP detienen el servidor, SIGUSR2 lo reinicia, y el supervisor termina con el código de salida con el que se detuvo el servidor.
 - **La consola** sigue siendo la del servidor. El supervisor reenvía la salida de error estándar del servidor a la suya y conserva los últimos 256 KB.
 - **`--pidFile`** recibe el ID de proceso del supervisor, ya que es el que permanece.
@@ -517,7 +534,7 @@ En calcite.properties, leídos cuando arranca el servidor y de nuevo antes de ca
 
 | Ajuste | Valor predeterminado | Qué hace |
 | --- | --- | --- |
-| `crash-guard` | `true` | `false` ejecuta el servidor en el proceso que inicias, como vanilla, sin reinicio tras fallos. Solo se lee al iniciar el proceso |
+| `crash-guard` | `true` | `false` ejecuta el servidor en el proceso que inicias, como vanilla, sin reinicio tras fallos. En Windows, `restart` detiene entonces el servidor sin volver a iniciarlo. Solo se lee al iniciar el proceso |
 | `crash-loop-limit` | 3 | Cuántos fallos dentro de `crash-loop-minutes` detienen el reinicio automático, de 1 a 100 |
 | `crash-loop-minutes` | 10 | Minutos sobre los que se cuentan esos fallos, de 1 a 1440 |
 | `crash-hang-seconds` | 25 | Tiempo que puede pasar sin un tick mientras hay jugadores en partida antes de matarlo y volver a iniciarlo, de 3 a 600. 0 lo desactiva |

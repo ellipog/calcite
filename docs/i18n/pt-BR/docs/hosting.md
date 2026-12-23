@@ -22,7 +22,7 @@ Formas de iniciar um:
 
 SIGTERM, SIGINT e SIGHUP continuam parando o servidor.
 
-Reinícios sem queda precisam de Linux ou macOS e são testados no Linux. No Windows e quando o servidor está gravando as entradas (`record-inputs`), o `restart` faz o reinício por transferência (veja abaixo). Quem está conectado por um plugin que traduz a versão de protocolo também continua conectado se o plugin conseguir assumir a conexão de novo. Se não, é avisado para entrar de novo.
+Reinícios sem queda precisam de Linux ou macOS e são testados no Linux. No Windows e quando o servidor está gravando as entradas (`record-inputs`), o `restart` para o servidor e depois o inicia de novo ([Reinícios que param o servidor antes](#restarts-that-stop-first)). Quem está conectado por um plugin que traduz a versão de protocolo também continua conectado se o plugin conseguir assumir a conexão de novo. Se não, é avisado para entrar de novo.
 
 ### O que acontece {#what-happens}
 
@@ -156,6 +156,21 @@ Estas não avisam nada aos clientes e valem a partir do início do novo processo
 
 Os jogadores só são mandados embora quando o novo processo não consegue manter as conexões deles de jeito nenhum: os clientes usam um protocolo que ele não entende (uma versão nova do jogo), ele não consegue ler o formato da entrega, isso foi pedido com `restart transfer`, um mundo guardado por um plugin de armazenamento ainda tem uma recuperação pendente, o servidor roda no Windows ou está gravando as entradas (`record-inputs`). O console diz qual é o caso nas linhas do reinício, e os jogadores são enviados de volta por transferência, ou avisados para entrar de novo onde `accepts-transfers` está desligado (veja abaixo). Uma build mais antiga muitas vezes não consegue ler o que uma mais nova entrega, então reiniciar de volta para uma delas geralmente manda os jogadores embora.
 
+### Reinícios que param o servidor antes {#restarts-that-stop-first}
+
+Às vezes nenhum processo novo consegue assumir o lugar de um servidor que ainda está rodando. Nesse caso, o `restart` para o servidor como o `stop` faz e o inicia de novo depois que ele soltou o mundo. Uma atualização faz o mesmo. É assim:
+
+- no Windows;
+- enquanto o servidor grava as entradas (`record-inputs`);
+- quando um plugin de armazenamento guarda o mundo do próprio servidor;
+- enquanto a recuperação de um mundo criado por um plugin ainda está pendente.
+
+Os jogadores são mandados de volta por transferência ou avisados para entrar de novo, como em [Reiniciando por transferência](#restarting-by-transfer).
+
+O processo que você inicia fica até o último servidor parar, então um contêiner, um serviço, um painel de hospedagem ou um terminal nunca o vê terminar nem inicia um segundo servidor. Se nesse meio-tempo alguém mandar o servidor parar, com `stop`, Ctrl+C ou um sinal, ele fica parado. No Linux e no macOS é o supervisor que inicia o servidor de novo, e com `crash-guard=false` o programa novo toma o lugar do antigo com o mesmo ID de processo.
+
+No Windows, o processo que você inicia roda o servidor em outro `calcite.exe` e espera por ele, então o Gerenciador de Tarefas mostra dois. O primeiro usa cerca de 5 MB, deixa o console para o servidor e termina com o status do servidor, e o `--pidFile` recebe o ID de processo dele. Se você encerrar qualquer um dos dois no Gerenciador de Tarefas, o servidor termina sem salvar. Com `crash-guard=false` há um só processo. Aí o `restart` para o servidor sem iniciá-lo de novo, e uma atualização inicia o novo servidor como um processo separado.
+
 ### O retentor {#the-holder}
 
 Com `crash-guard` ligado, que é o padrão no Linux e no macOS, o supervisor (veja [Iniciando de novo depois de um crash](#starting-again-after-a-crash)) é o retentor desde o começo: ele repassa os sinais, recolhe processos encerrados e termina com o último servidor, então nada do que vem a seguir é necessário.
@@ -205,7 +220,7 @@ O que acontece:
 O que isso exige:
 
 - `accepts-transfers=true` no server.properties. Com ele desligado, o servidor recusaria os jogadores que voltam por transferência, então cada jogador é avisado para entrar de novo, com o texto de `restart-rejoin-message`.
-- Algo já precisa estar aceitando conexões nesse endereço quando a transferência sai. Um cliente vanilla se conecta uma vez, na hora, e mostra "Failed to connect to the server" se nada responder. O novo processo de um reinício sem queda já segura o socket de escuta nesse momento. Um reinício sem novo processo, como um em que o novo processo não pôde ser iniciado, só transfere jogadores quando `restart-transfer-address` aponta para um servidor que responde. Caso contrário, ele para o servidor com a mensagem acima, e quem executa o Calcite o inicia de novo: o `restart: unless-stopped` do Docker, ou uma unidade do systemd com `Restart=always`.
+- Algo já precisa estar aceitando conexões nesse endereço quando a transferência sai. Um cliente vanilla se conecta uma vez, na hora, e mostra "Failed to connect to the server" se nada responder. O novo processo de um reinício sem queda já segura o socket de escuta nesse momento. Um reinício que [para o servidor antes](#restarts-that-stop-first) só transfere jogadores quando `restart-transfer-address` aponta para um servidor que responde. Caso contrário, eles recebem a mensagem acima.
 
 Quem recebe a mensagem em vez de uma transferência:
 
@@ -217,7 +232,7 @@ Quem recebe a mensagem em vez de uma transferência:
 
 ### restart-transfer-address {#restart-transfer-address}
 
-`restart-transfer-address` no calcite.properties é para onde os jogadores são enviados em vez do endereço a que se conectaram, como `host` ou `host:port`. A porta padrão é 25565, e um endereço IPv6 vai entre colchetes: `[2001:db8::1]:25565`. Defina-o quando o servidor voltar em outro lugar, ou quando o endereço que os jogadores digitam não for um para o qual o servidor consiga mandá-los de volta. Antes de enviar alguém para lá, um reinício sem novo processo para de escutar e depois verifica se o endereço aceita uma conexão, então um endereço que aponta de volta para este servidor falha na verificação em vez de responder por um servidor que está parando.
+`restart-transfer-address` no calcite.properties é para onde os jogadores são enviados em vez do endereço a que se conectaram, como `host` ou `host:port`. A porta padrão é 25565, e um endereço IPv6 vai entre colchetes: `[2001:db8::1]:25565`. Defina-o quando os jogadores devem ir para outro servidor enquanto este reinicia, como um lobby, ou quando o endereço que os jogadores digitam não for um para o qual o servidor consiga mandá-los de volta. Antes de enviar alguém para lá, um reinício que [para o servidor antes](#restarts-that-stop-first) para de escutar e depois verifica se o endereço aceita uma conexão, então um endereço que aponta de volta para este servidor falha na verificação em vez de responder por um servidor que está parando. O servidor inicia de novo aqui, tenham os jogadores ido para lá ou não. Para mudar um servidor de lugar de vez, use `stop`.
 
 O servidor nesse endereço precisa do mesmo `calcite-restart.secret` para deixar os jogadores entrarem em silêncio. Sem ele, eles entram como qualquer pessoa. Mantenha os relógios das duas máquinas a poucos segundos um do outro.
 
@@ -418,6 +433,8 @@ Ele não altera nada e não bloqueia o mundo. Execute-o com o servidor parado: u
 
 O vanilla termina quando dá crash, e o que o iniciou precisa iniciá-lo de novo. O Calcite reinicia sozinho. Com `crash-guard=true`, o padrão no Linux e no macOS, o processo que você inicia é um supervisor: ele roda o servidor como um processo separado e o inicia de novo depois de um crash. Ele mantém o ID de processo o tempo todo, então o PID 1 em um contêiner, um serviço do systemd ou um terminal continua esperando por ele, e ele é o [retentor](#the-holder) dos reinícios sem queda.
 
+No Windows não há supervisor. Um crash termina o processo que você iniciou, e o que o iniciou precisa iniciá-lo de novo. Lá, `crash-guard=true` só faz o servidor iniciar de novo [depois de um reinício](#restarts-that-stop-first).
+
 - **Os sinais** passam por ele: SIGTERM, SIGINT e SIGHUP param o servidor, SIGUSR2 o reinicia, e o supervisor termina com o status com que o servidor parou.
 - **O console** é o do servidor, como antes. O supervisor repassa a saída de erro padrão do servidor para a sua própria e guarda os últimos 256 KB dela.
 - **`--pidFile`** recebe o ID de processo do supervisor, já que é ele que permanece.
@@ -517,7 +534,7 @@ No calcite.properties, lidas quando o servidor inicia e de novo antes de cada in
 
 | Configuração | Padrão | O que faz |
 | --- | --- | --- |
-| `crash-guard` | `true` | `false` executa o servidor no processo que você inicia, como o vanilla, sem reinício depois de um crash. Lido só quando o processo inicia |
+| `crash-guard` | `true` | `false` executa o servidor no processo que você inicia, como o vanilla, sem reinício depois de um crash. No Windows, o `restart` então para o servidor sem iniciá-lo de novo. Lido só quando o processo inicia |
 | `crash-loop-limit` | 3 | Quantos crashes dentro de `crash-loop-minutes` fazem o servidor deixar de ser iniciado de novo, de 1 a 100 |
 | `crash-loop-minutes` | 10 | Os minutos em que esses crashes são contados, de 1 a 1440 |
 | `crash-hang-seconds` | 25 | Quanto tempo o servidor pode ficar sem um tick enquanto há jogadores em jogo antes de ser morto e iniciado de novo, de 3 a 600. 0 desliga |

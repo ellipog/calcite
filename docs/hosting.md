@@ -22,7 +22,7 @@ Ways to start one:
 
 SIGTERM, SIGINT and SIGHUP still stop the server.
 
-Hot restarts need Linux or macOS, and are tested on Linux. On Windows, and when the server records its inputs (`record-inputs`), `restart` restarts by transfer instead (below). A player connected through a plugin that translates their protocol version stays connected too if the plugin can take the connection up again. Otherwise they're told to join again.
+Hot restarts need Linux or macOS, and are tested on Linux. On Windows, and when the server records its inputs (`record-inputs`), `restart` stops the server and then starts it again ([Restarts that stop first](#restarts-that-stop-first)). A player connected through a plugin that translates their protocol version stays connected too if the plugin can take the connection up again. Otherwise they're told to join again.
 
 ### What happens
 
@@ -156,6 +156,21 @@ These tell clients nothing and apply from the new process's start: `allow-flight
 
 Players are sent away only when the new process can't carry their connections at all: the clients speak a protocol it doesn't (a new game version), it can't read the handoff's format, `restart transfer` asked for it, a world kept by a storage plugin still has a recovery waiting, the server runs on Windows, or it records its inputs (`record-inputs`). The console says which on the restart's lines, and the players are sent back by transfer, or told to join again where `accepts-transfers` is off (below). An older build often can't read what a newer one hands over, so a restart back into one usually sends the players away.
 
+### Restarts that stop first
+
+Sometimes no new process can take over from a server that still runs. `restart` then stops the server as `stop` does, and starts it again once it has let go of its world. An update does the same. This applies:
+
+- on Windows;
+- while the server records its inputs (`record-inputs`);
+- when a storage plugin keeps the server's own world;
+- while the recovery of a world that a plugin made still waits.
+
+Players are sent back by transfer or told to join again, as in [Restarting by transfer](#restarting-by-transfer).
+
+The process you start stays until the last server has stopped, so a container, a service, a hosting panel or a terminal sees no end and starts no second server. If the server is asked to stop meanwhile, by `stop`, Ctrl+C or a signal, it stays stopped. On Linux and macOS the supervisor starts the server again, and with `crash-guard=false` the new program takes the old one's place under the same process ID.
+
+On Windows, the process you start runs the server as a second `calcite.exe` and waits for it, so Task Manager shows two. The first one uses about 5 MB, leaves the console to the server and ends with the server's status, and `--pidFile` gets its process ID. Ending either of them in Task Manager ends the server without saving. With `crash-guard=false` there's only one process. `restart` then stops the server without starting it again, and an update starts the new server as a process of its own.
+
 ### The holder
 
 With `crash-guard` on, which is the default on Linux and macOS, the supervisor (see [Starting again after a crash](#starting-again-after-a-crash)) is the holder from the start: it passes the signals on, reaps, and ends with the last server, so none of what follows is needed.
@@ -205,7 +220,7 @@ What happens:
 What it needs:
 
 - `accepts-transfers=true` in server.properties. With it off, the server would refuse players who come back by transfer, so each player is told to join again instead, with `restart-rejoin-message`'s text.
-- Something must already be accepting connections at that address when the transfer goes out. A vanilla client connects once, straight away, and shows "Failed to connect to the server" if nothing answers. A hot restart's new process already holds the listening socket by then. A restart with no new process, such as one where the new process couldn't be started, only transfers players when `restart-transfer-address` names a server that answers. Otherwise it stops the server with the message above, and whatever runs Calcite starts it again: Docker's `restart: unless-stopped`, or a systemd unit with `Restart=always`.
+- Something must already be accepting connections at that address when the transfer goes out. A vanilla client connects once, straight away, and shows "Failed to connect to the server" if nothing answers. A hot restart's new process already holds the listening socket by then. A restart that [stops the server first](#restarts-that-stop-first) only transfers players when `restart-transfer-address` names a server that answers. Otherwise they get the message above.
 
 Who gets the message instead of a transfer:
 
@@ -217,7 +232,7 @@ Who gets the message instead of a transfer:
 
 ### restart-transfer-address
 
-`restart-transfer-address` in calcite.properties is where players are sent instead of the address they connected to, as `host` or `host:port`. The port defaults to 25565, and an IPv6 address goes in brackets: `[2001:db8::1]:25565`. Set it when the server comes back somewhere else, or when the address players type isn't one the server can send them back to. Before sending anyone there, a restart with no new process stops listening and then checks that the address accepts a connection, so an address that points back at this server fails the check instead of answering for a server that's stopping.
+`restart-transfer-address` in calcite.properties is where players are sent instead of the address they connected to, as `host` or `host:port`. The port defaults to 25565, and an IPv6 address goes in brackets: `[2001:db8::1]:25565`. Set it when players should go to another server while this one restarts, such as a lobby, or when the address players type isn't one the server can send them back to. Before sending anyone there, a restart that [stops the server first](#restarts-that-stop-first) stops listening and then checks that the address accepts a connection, so an address that points back at this server fails the check instead of answering for a server that's stopping. The server starts again here whether or not the players went there. To move a server for good, use `stop`.
 
 The server at that address needs the same `calcite-restart.secret` to let players in quietly. Without it they join as anyone does. Keep the two machines' clocks within a few seconds of each other.
 
@@ -418,6 +433,8 @@ It changes nothing and doesn't lock the world. Run it with the server stopped: a
 
 Vanilla ends when it crashes, and whatever started it has to start it again. Calcite starts itself again. With `crash-guard=true`, the default on Linux and macOS, the process you start is a supervisor: it runs the server as a process of its own and starts it again after a crash. It keeps its process ID the whole time, so PID 1 in a container, a systemd service or a terminal goes on waiting on it, and it is the [holder](#the-holder) for hot restarts.
 
+On Windows there's no supervisor. A crash ends the process you started, and whatever started it has to start it again. `crash-guard=true` only has the server start again [after a restart](#restarts-that-stop-first) there.
+
 - **Signals** go through it: SIGTERM, SIGINT and SIGHUP stop the server, SIGUSR2 restarts it, and the supervisor ends with the status the server stopped with.
 - **The console** is the server's, as before. The supervisor writes the server's standard error on to its own, and keeps the last 256 KB of it.
 - **`--pidFile`** gets the supervisor's process ID, since that's the one that stays.
@@ -517,7 +534,7 @@ In calcite.properties, read when the server starts and again before each start a
 
 | Setting | Default | What it does |
 | --- | --- | --- |
-| `crash-guard` | `true` | `false` runs the server in the process you start, as vanilla does, with no restart after a crash. Read only when the process starts |
+| `crash-guard` | `true` | `false` runs the server in the process you start, as vanilla does, with no restart after a crash. On Windows, `restart` then stops the server without starting it again. Read only when the process starts |
 | `crash-loop-limit` | 3 | How many crashes within `crash-loop-minutes` stop the server being started again, from 1 to 100 |
 | `crash-loop-minutes` | 10 | The minutes those crashes are counted over, from 1 to 1440 |
 | `crash-hang-seconds` | 25 | How long the server may go without a tick while players play before it's killed and started again, from 3 to 600. 0 is off |
