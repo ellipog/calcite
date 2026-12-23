@@ -346,7 +346,7 @@ Om den ursprungliga lagringen är borta för gott, återställ en matchande säk
 | `rescue-interval-ticks` | 5 | Tickar mellan journalens skrivningar, från 1 till 1200. 5 är en kvarts sekund |
 | `rescue-journal-max-mb` | 256 | Storlek i MiB som gör att journalen komprimeras till varje fils och chunks senaste kopia, från 16 till 65536 |
 
-Vad det kostar, mätt med 20 bottar som går och några chunkar som ändras varje sekund: med standardvärdet en kvarts sekund ungefär 110 KiB/s skrivet och 3,5 synkningar per sekund; med en sekund (`rescue-interval-ticks=20`) ungefär 45 KiB/s och 1 synkning. Varje skrivning tar ungefär en millisekund av serverns tick med standardvärdet och 20 spelare, och ungefär 5 med en sekund, där den håller mer. Chunkar sparas till världen när vanilla sparar dem, och var och en skrivs till disken när journalens nästa skrivning gör det, högst en kvarts sekund senare, så världen ligger aldrig före journalen.
+Vad det kostar, mätt med 20 bottar som går och några chunkar som ändras varje sekund: med standardvärdet en kvarts sekund ungefär 110 KiB/s skrivet och 3,5 synkningar per sekund; med en sekund (`rescue-interval-ticks=20`) ungefär 45 KiB/s och 1 synkning. Varje skrivning tar ungefär en millisekund av serverns tick med standardvärdet och 20 spelare, och ungefär 5 med en sekund, där den håller mer. Med 100 spelare på 8 platser blir det ungefär 2,8 MiB/s och 4 synkningar per sekund med standardvärdet, och varje skrivning tar ungefär 4,5 millisekunder av en tick. Chunkar sparas till världen när vanilla sparar dem, och var och en skrivs till disken när journalens nästa skrivning gör det, oftast inom en kvarts sekund, så världen ligger aldrig före journalen.
 
 ### Vad en krasch förlorar {#what-a-crash-loses}
 
@@ -358,6 +358,8 @@ Vad det kostar, mätt med 20 bottar som går och några chunkar som ändras varj
 | Block och blockentiteter som ändrats under spelet, bland dem kistors innehåll | ungefär en kvarts sekund |
 | Entiteter nära en spelare, eller som flyttat mellan chunkar: husdjur, släppta föremål, föremålsramar, gruvvagnar | ungefär en kvarts sekund |
 | Andra entiteters plats och tillstånd, som en mobb som vandrar inom sin chunk | 10 sekunder |
+
+En skrivning kommer senare när fler chunkar har ändrats än en tick hinner kopiera, eller när de två förra inte är på disken än. Med 100 spelare kom 99 av 100 skrivningar inom 6 tick (0,3 sekunder) efter den förra, och inom 8 (0,4 sekunder) medan alla höll på att ansluta. Det längsta mellanrummet var 40 tick (2 sekunder), medan världen sparades automatiskt, vilket journalen väntar på. Med en tredjedel av tiden till att kopiera, som på en långsammare dator, kom 99 av 100 inom 7 tick, och inom 10 medan alla anslöt, och det längsta mellanrummet var 17.
 
 Med `rescue-journal=false` förlorar en krasch det som vanillas gör: block ungefär 10 sekunder, allt annat tiden sedan det senaste automatiska sparandet (upp till 5 minuter), och föremål som flyttats till en kista under de senaste minuterna kommer tillbaka på båda ställena. De uppmätta siffrorna, med och utan den, finns i [Vad en krasch kostar en spelare](#what-a-crash-costs-a-player).
 

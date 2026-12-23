@@ -346,7 +346,7 @@ Hvis det opprinnelige lageret er tapt, gjenoppretter du en tilhørende sikkerhet
 | `rescue-interval-ticks` | 5 | Antall tick mellom hver gang journalen skriver, fra 1 til 1 200. 5 er et kvart sekund |
 | `rescue-journal-max-mb` | 256 | Hvor stor journalen kan bli i MiB før den pakkes sammen til siste kopi av hver fil og chunk, fra 16 til 65 536 |
 
-Hva det koster, målt med 20 boter som går rundt og noen chunker som endres hvert sekund: Med standardverdien på et kvart sekund skrives omtrent 110 KiB/s, med 3,5 synkroniseringer i sekundet. Med ett sekund (`rescue-interval-ticks=20`) blir det omtrent 45 KiB/s og 1 synkronisering. Hver skriving tar omtrent ett millisekund av serverens tick med standardverdien og 20 spillere, og omtrent 5 med ett sekund, siden den da har mer å skrive. Chunker lagres i verdenen når vanilla lagrer dem, og hver av dem skrives til disken først når journalens neste skriving er det, høyst et kvart sekund senere, så verdenen er aldri foran journalen.
+Hva det koster, målt med 20 boter som går rundt og noen chunker som endres hvert sekund: Med standardverdien på et kvart sekund skrives omtrent 110 KiB/s, med 3,5 synkroniseringer i sekundet. Med ett sekund (`rescue-interval-ticks=20`) blir det omtrent 45 KiB/s og 1 synkronisering. Hver skriving tar omtrent ett millisekund av serverens tick med standardverdien og 20 spillere, og omtrent 5 med ett sekund, siden den da har mer å skrive. Med 100 spillere på 8 steder blir det omtrent 2,8 MiB/s og 4 synkroniseringer i sekundet med standardverdien, og hver skriving tar omtrent 4,5 millisekunder av en tick. Chunker lagres i verdenen når vanilla lagrer dem, og hver av dem skrives til disken først når journalens neste skriving er det, som oftest innen et kvart sekund, så verdenen er aldri foran journalen.
 
 ### Hva som går tapt i et krasj {#what-a-crash-loses}
 
@@ -358,6 +358,8 @@ Hva det koster, målt med 20 boter som går rundt og noen chunker som endres hve
 | Blokker og blokkentiteter som er endret under spillingen, også innholdet i kister | omtrent et kvart sekund |
 | Entiteter nær en spiller, eller som har flyttet mellom chunker: kjæledyr, kastede items, item frames, gruvevogner | omtrent et kvart sekund |
 | Posisjon og tilstand for andre entiteter, for eksempel en mob som vandrer rundt inni chunken sin | 10 sekunder |
+
+En skriving kommer senere når flere chunker er endret enn en tick rekker å kopiere, eller når de to forrige ikke er på disken ennå. Med 100 spillere kom 99 av 100 skrivinger innen 6 tick (0,3 sekunder) etter den forrige, og innen 8 (0,4 sekunder) mens alle holdt på å logge inn. Det lengste mellomrommet var 40 tick (2 sekunder), under en autolagring, som journalen venter på. Med en tredel av tiden til å kopiere, som på en tregere maskin, kom 99 av 100 innen 7 tick, og innen 10 under innloggingen, og det lengste mellomrommet var 17.
 
 Med `rescue-journal=false` mister et krasj like mye som i vanilla: omtrent 10 sekunder med blokker, og alt annet siden siste autolagring (opptil 5 minutter). Items som er flyttet inn i en kiste de siste minuttene, kommer tilbake begge steder. De målte tallene, med og uten journalen, står i [Hva et krasj koster en spiller](#what-a-crash-costs-a-player).
 
