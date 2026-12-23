@@ -1,0 +1,298 @@
+module jrt.bootstrap
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.classes.{BOOTSTRAPS, BOOT_CONTEXT, ILLEGAL_STATE_EXCEPTION, LIFECYCLE_MANAGER, NO_SUCH_FIELD_ERROR, NO_SUCH_METHOD_ERROR, UNHEARD_EVENTS, UNHEARD_EVENT_TYPE, WRAPPING_COMPONENT_LOGGER}
+import jrt.events.{full_name}
+import jrt.files.{new_file, to_path}
+import jrt.game.{add_to, listed, log_thrown}
+import jrt.logging.{new_logger}
+import jrt.loggers.{of_plugin}
+import jrt.members.{left_out}
+import jrt.plugins.{MAIN, description_in, log_name}
+import jrt.sources.{jar_path}
+import jrt.vm.{PLUGIN_DESCRIPTION, PLUGIN_FOLDER, PLUGIN_LOGGER, PLUGIN_NAME, Vm}
+
+// Paper's bootstrappers: a class that `paper-plugin.yml` names, which is run before the server is there and
+// before any plugin is made, and can make the plugin itself. The generated code has a function for each that runs
+// `bootstrap`, in `Vm.boots`, and one that has it make the plugin. Only a plugin with one has any of this in it.
+//
+// What a bootstrapper is given stands in for its plugin until there is one, so the first places in it are a
+// plugin's own.
+
+const BOOTSTRAPPER: usize = 5
+
+/// Whether `bootstrap` failed, so its plugin isn't made.
+const FAILED: usize = 1
+
+/// What plugin `number`'s bootstrapper is given.
+pub fn begin(vm: mut Vm, number: i32) -> Ref ! Thrown {
+    let holder = vm.single(BOOTSTRAPS)
+    if vm.peek_r(holder, 0) == NULL {
+        let made = vm.new_list([])
+        vm.put_r(holder, 0, made)
+    }
+    let all = vm.peek_r(holder, 0)
+    let o = vm.new_object(BOOT_CONTEXT)
+    add_to(mut vm, all, o)
+    vm.put_i(o, 0, 1)
+    vm.put_i(o, 2, number)
+    let about = try description_in(mut vm, number)
+    vm.put_r(o, PLUGIN_DESCRIPTION, about)
+    let name = vm.peek_r(about, 0)
+    vm.put_r(o, PLUGIN_NAME, name)
+    let called = try vm.text(name)
+    let folder = new_file(mut vm, "plugins/{called}")
+    vm.put_r(o, PLUGIN_FOLDER, folder)
+    let shown = try log_name(vm, about)
+    let logger = new_logger(mut vm, shown)
+    vm.put_r(o, PLUGIN_LOGGER, logger)
+    return o
+}
+
+/// Keeps the bootstrapper itself, which makes the plugin later.
+pub fn keep(vm: mut Vm, context: Ref, it: Ref) {
+    vm.put_r(context, BOOTSTRAPPER, it)
+}
+
+/// Takes what plugin `number`'s bootstrapper threw.
+pub fn failed(vm: mut Vm, number: i32, e: Thrown) {
+    let thrown = vm.caught(e)
+    let context = context_of(mut vm, number)
+    if context == NULL {
+        log_thrown(mut vm, "ERROR", "Failed to run a bootstrapper", Thrown.Ex(thrown))
+        return
+    }
+    let name = full_name(vm, context)
+    // On Paper it has what it calls there, and goes on.
+    if vm.is_a(thrown, NO_SUCH_METHOD_ERROR) or vm.is_a(thrown, NO_SUCH_FIELD_ERROR) {
+        log_thrown(mut vm, "ERROR", "The bootstrapper of {name} needs something that isn't there on Calcite. The plugin starts without what it would have done from there on", Thrown.Ex(thrown))
+        return
+    }
+    vm.put_i(context, FAILED, 1)
+    log_thrown(mut vm, "ERROR", "Failed to run bootstrapper for {name}. This plugin will not be loaded.", Thrown.Ex(thrown))
+}
+
+/// The context plugin `number`'s bootstrapper had, or null if it failed.
+pub fn context_of(vm: mut Vm, number: i32) -> Ref {
+    let holder = vm.single(BOOTSTRAPS)
+    let all = vm.peek_r(holder, 0)
+    if all == NULL {
+        return NULL
+    }
+    for o in listed(vm, all) {
+        if vm.peek_i(o, 2) == number and vm.peek_i(o, FAILED) == 0 {
+            return o
+        }
+    }
+    return NULL
+}
+
+/// The bootstrapper that was given `context`.
+pub fn bootstrapper(vm: Vm, context: Ref) -> Ref {
+    return vm.peek_r(context, BOOTSTRAPPER)
+}
+
+/// The default one makes the main class, as Paper does where there's no bootstrapper.
+//@ io/papermc/paper/plugin/bootstrap/PluginBootstrap.createPlugin(Lio/papermc/paper/plugin/bootstrap/PluginProviderContext;)Lorg/bukkit/plugin/java/JavaPlugin;
+pub fn create_main(vm: mut Vm, _this: Ref, context: Ref) -> Ref ! Thrown {
+    let number = try vm.get_i(context, 2)
+    let make = vm.make_main else return try left_out<Ref>(mut vm, "the plugin's main class")
+    return try make(mut vm, number)
+}
+
+/// The same for a main class that has no constructor that takes nothing.
+pub fn no_constructor(vm: mut Vm, number: i32) -> Ref ! Thrown {
+    let about = try description_in(mut vm, number)
+    let name = try vm.text(vm.peek_r(about, MAIN))
+    fail vm.raise(ILLEGAL_STATE_EXCEPTION, "No public constructor for class '{name}'")
+}
+
+//@ io/papermc/paper/plugin/bootstrap/PluginProviderContext.getConfiguration()Lio/papermc/paper/plugin/configuration/PluginMeta;
+pub fn configuration(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, PLUGIN_DESCRIPTION)
+}
+
+//@ io/papermc/paper/plugin/bootstrap/PluginProviderContext.getDataDirectory()Ljava/nio/file/Path;
+pub fn data_directory(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let folder = try vm.get_r(this, PLUGIN_FOLDER)
+    return try to_path(mut vm, folder)
+}
+
+//@ io/papermc/paper/plugin/bootstrap/PluginProviderContext.getLogger()Lnet/kyori/adventure/text/logger/slf4j/ComponentLogger;
+pub fn logger_of(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    return try of_plugin(mut vm, this, WRAPPING_COMPONENT_LOGGER)
+}
+
+//@ io/papermc/paper/plugin/bootstrap/PluginProviderContext.getPluginSource()Ljava/nio/file/Path;
+pub fn plugin_source(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let number = try vm.get_i(this, 2)
+    let path = jar_path(vm, number)
+    let file = new_file(mut vm, path)
+    return try to_path(mut vm, file)
+}
+
+//@ io/papermc/paper/plugin/bootstrap/BootstrapContext.getLifecycleManager()Lio/papermc/paper/plugin/lifecycle/event/LifecycleEventManager;
+pub fn manager_of(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    let o = vm.new_object(LIFECYCLE_MANAGER)
+    vm.put_r(o, 0, this)
+    return o
+}
+
+// The events that come while Paper reads its registries and data packs. Calcite's are read before a plugin is there,
+// so nobody is told of these: whoever wants to hear of one gets a line in the log, and the converter says so too.
+
+fn events_of(vm: mut Vm, name: str) -> Ref {
+    let o = vm.new_object(UNHEARD_EVENTS)
+    let text = vm.new_text(String(name))
+    vm.put_r(o, 0, text)
+    return o
+}
+
+fn unheard(vm: mut Vm, this: Ref, which: str) -> Ref ! Thrown {
+    let of = try vm.text(try vm.get_r(this, 0))
+    let o = vm.new_object(UNHEARD_EVENT_TYPE)
+    let text = vm.new_text("{of}{which}")
+    vm.put_r(o, 0, text)
+    return o
+}
+
+//@ io/papermc/paper/plugin/lifecycle/event/types/LifecycleEvents.DATAPACK_DISCOVERY:Lio/papermc/paper/plugin/lifecycle/event/types/LifecycleEventType$Prioritizable;
+pub fn datapack_type(vm: mut Vm) -> Ref {
+    let o = vm.new_object(UNHEARD_EVENT_TYPE)
+    let text = vm.new_text("datapack_discovery")
+    vm.put_r(o, 0, text)
+    return o
+}
+
+//@ io/papermc/paper/plugin/lifecycle/event/types/LifecycleEvents.TAGS:Lio/papermc/paper/plugin/lifecycle/event/types/TagEventTypeProvider;
+pub fn tag_events(vm: mut Vm) -> Ref {
+    return events_of(mut vm, "tags")
+}
+
+//@ io/papermc/paper/plugin/lifecycle/event/types/TagEventTypeProvider.preFlatten(Lio/papermc/paper/registry/RegistryKey;)Lio/papermc/paper/plugin/lifecycle/event/types/LifecycleEventType$Prioritizable;
+pub fn pre_flatten(vm: mut Vm, this: Ref, key: Ref) -> Ref ! Thrown {
+    try vm.not_null(key)
+    return try unheard(mut vm, this, "/pre-flatten")
+}
+
+//@ io/papermc/paper/plugin/lifecycle/event/types/TagEventTypeProvider.postFlatten(Lio/papermc/paper/registry/RegistryKey;)Lio/papermc/paper/plugin/lifecycle/event/types/LifecycleEventType$Prioritizable;
+pub fn post_flatten(vm: mut Vm, this: Ref, key: Ref) -> Ref ! Thrown {
+    try vm.not_null(key)
+    return try unheard(mut vm, this, "/post-flatten")
+}
+
+//@ io/papermc/paper/registry/event/RegistryEventProvider.compose()Lio/papermc/paper/plugin/lifecycle/event/types/LifecycleEventType$Prioritizable;
+pub fn compose(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    return try unheard(mut vm, this, "/compose")
+}
+
+//@ io/papermc/paper/registry/event/RegistryEventProvider.entryAdd()Lio/papermc/paper/registry/event/type/RegistryEntryAddEventType;
+pub fn entry_add(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    return try unheard(mut vm, this, "/entry-add")
+}
+
+//@ io/papermc/paper/registry/event/RegistryEvents.GAME_EVENT:Lio/papermc/paper/registry/event/RegistryEventProvider;
+pub fn game_event_events(vm: mut Vm) -> Ref {
+    return events_of(mut vm, "game_event")
+}
+
+//@ io/papermc/paper/registry/event/RegistryEvents.TRIM_MATERIAL:Lio/papermc/paper/registry/event/RegistryEventProvider;
+pub fn trim_material_events(vm: mut Vm) -> Ref {
+    return events_of(mut vm, "trim_material")
+}
+
+//@ io/papermc/paper/registry/event/RegistryEvents.TRIM_PATTERN:Lio/papermc/paper/registry/event/RegistryEventProvider;
+pub fn trim_pattern_events(vm: mut Vm) -> Ref {
+    return events_of(mut vm, "trim_pattern")
+}
+
+//@ io/papermc/paper/registry/event/RegistryEvents.DAMAGE_TYPE:Lio/papermc/paper/registry/event/RegistryEventProvider;
+pub fn damage_type_events(vm: mut Vm) -> Ref {
+    return events_of(mut vm, "damage_type")
+}
+
+//@ io/papermc/paper/registry/event/RegistryEvents.WOLF_VARIANT:Lio/papermc/paper/registry/event/RegistryEventProvider;
+pub fn wolf_variant_events(vm: mut Vm) -> Ref {
+    return events_of(mut vm, "wolf_variant")
+}
+
+//@ io/papermc/paper/registry/event/RegistryEvents.ENCHANTMENT:Lio/papermc/paper/registry/event/RegistryEventProvider;
+pub fn enchantment_events(vm: mut Vm) -> Ref {
+    return events_of(mut vm, "enchantment")
+}
+
+//@ io/papermc/paper/registry/event/RegistryEvents.JUKEBOX_SONG:Lio/papermc/paper/registry/event/RegistryEventProvider;
+pub fn jukebox_song_events(vm: mut Vm) -> Ref {
+    return events_of(mut vm, "jukebox_song")
+}
+
+//@ io/papermc/paper/registry/event/RegistryEvents.BANNER_PATTERN:Lio/papermc/paper/registry/event/RegistryEventProvider;
+pub fn banner_pattern_events(vm: mut Vm) -> Ref {
+    return events_of(mut vm, "banner_pattern")
+}
+
+//@ io/papermc/paper/registry/event/RegistryEvents.DECORATED_POT_PATTERN:Lio/papermc/paper/registry/event/RegistryEventProvider;
+pub fn decorated_pot_pattern_events(vm: mut Vm) -> Ref {
+    return events_of(mut vm, "decorated_pot_pattern")
+}
+
+//@ io/papermc/paper/registry/event/RegistryEvents.PAINTING_VARIANT:Lio/papermc/paper/registry/event/RegistryEventProvider;
+pub fn painting_variant_events(vm: mut Vm) -> Ref {
+    return events_of(mut vm, "painting_variant")
+}
+
+//@ io/papermc/paper/registry/event/RegistryEvents.INSTRUMENT:Lio/papermc/paper/registry/event/RegistryEventProvider;
+pub fn instrument_events(vm: mut Vm) -> Ref {
+    return events_of(mut vm, "instrument")
+}
+
+//@ io/papermc/paper/registry/event/RegistryEvents.CAT_VARIANT:Lio/papermc/paper/registry/event/RegistryEventProvider;
+pub fn cat_variant_events(vm: mut Vm) -> Ref {
+    return events_of(mut vm, "cat_variant")
+}
+
+//@ io/papermc/paper/registry/event/RegistryEvents.FROG_VARIANT:Lio/papermc/paper/registry/event/RegistryEventProvider;
+pub fn frog_variant_events(vm: mut Vm) -> Ref {
+    return events_of(mut vm, "frog_variant")
+}
+
+//@ io/papermc/paper/registry/event/RegistryEvents.CHICKEN_VARIANT:Lio/papermc/paper/registry/event/RegistryEventProvider;
+pub fn chicken_variant_events(vm: mut Vm) -> Ref {
+    return events_of(mut vm, "chicken_variant")
+}
+
+//@ io/papermc/paper/registry/event/RegistryEvents.COW_VARIANT:Lio/papermc/paper/registry/event/RegistryEventProvider;
+pub fn cow_variant_events(vm: mut Vm) -> Ref {
+    return events_of(mut vm, "cow_variant")
+}
+
+//@ io/papermc/paper/registry/event/RegistryEvents.PIG_VARIANT:Lio/papermc/paper/registry/event/RegistryEventProvider;
+pub fn pig_variant_events(vm: mut Vm) -> Ref {
+    return events_of(mut vm, "pig_variant")
+}
+
+//@ io/papermc/paper/registry/event/RegistryEvents.ZOMBIE_NAUTILUS_VARIANT:Lio/papermc/paper/registry/event/RegistryEventProvider;
+pub fn zombie_nautilus_variant_events(vm: mut Vm) -> Ref {
+    return events_of(mut vm, "zombie_nautilus_variant")
+}
+
+//@ io/papermc/paper/registry/event/RegistryEvents.SULFUR_CUBE_ARCHETYPE:Lio/papermc/paper/registry/event/RegistryEventProvider;
+pub fn sulfur_cube_archetype_events(vm: mut Vm) -> Ref {
+    return events_of(mut vm, "sulfur_cube_archetype")
+}
+
+//@ io/papermc/paper/registry/event/RegistryEvents.DIALOG:Lio/papermc/paper/registry/event/RegistryEventProvider;
+pub fn dialog_events(vm: mut Vm) -> Ref {
+    return events_of(mut vm, "dialog")
+}
+
+//@ io/papermc/paper/registry/event/RegistryEvents.WORLD_CLOCK:Lio/papermc/paper/registry/event/RegistryEventProvider;
+pub fn world_clock_events(vm: mut Vm) -> Ref {
+    return events_of(mut vm, "world_clock")
+}
+
+//@ io/papermc/paper/registry/event/RegistryEvents.TIMELINE:Lio/papermc/paper/registry/event/RegistryEventProvider;
+pub fn timeline_events(vm: mut Vm) -> Ref {
+    return events_of(mut vm, "timeline")
+}
