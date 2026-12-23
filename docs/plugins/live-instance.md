@@ -511,7 +511,7 @@ impl Notes {
 
 | Limit | |
 | --- | --- |
-| Time | 60 seconds for each call, apart from the plugin's tick budget. That only stops a call that hangs. A tick has 50 ms for everything, so aim for a few. This goes for all calls that have the instance's memory, events and tasks too. `hold_tick` changes nothing about it, and live calls don't count against plugins that have it. |
+| Time | 60 seconds for each call, apart from the plugin's tick budget. That only stops a call that hangs. A tick has 50 ms for everything, so aim for a few. This goes for all calls that have the instance's memory, events and tasks too, but not for its services and its handlers of other plugins' events, which have the [tick budget](capabilities-and-budgets.md#budgets) for each call. `hold_tick` changes nothing about it, and live calls don't count against plugins that have it. |
 | Memory | `plugin-heap-mb`, 256 MiB by default, or the plugin's own `heap-mb` in `plugins/capabilities.toml`, up to 1024. It holds everything the instance keeps, for as long as it runs. |
 | Log | 128 lines or 64 KiB in one call. |
 | `live_blocks_read` | 4,096 blocks. |

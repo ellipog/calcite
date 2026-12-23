@@ -41,9 +41,9 @@ En plugin lastes inn selv om den ikke får alle rettighetene den ber om. Konsoll
 | Kall utløst av noe en klient har sendt, som en håndterer for `"player_move"`, eller når en administrasjonsklient kaller en [RPC-metode](services.md#management-rpc-methods) i en plugin | Hvert kall får et tick-budsjett. I tillegg må kallene fra hver klient holde seg innenfor sin andel av ett ekstra tick-budsjett (se [store mengder kall](events.md#floods)). |
 | Et trinn i verdensgenereringen | Hvert trinn for hver chunk får budsjettet for verdensgenerering, normalt 500 ms. |
 | En nettverkskrok for en råpakke serveren sender | Pluginens kall for utgående pakker i samme tick deler et eget tick-budsjett uavhengig av andre kall (se [råpakker](raw-packets.md#budget)). |
-| En annen plugin kaller en av [tjenestene](services.md#time) | Hvert kall får et eget tick-budsjett uavhengig av pluginens egne kall i ticken, men høyst tiden som gjenstår for den som kaller, minus 1 ms. |
+| En annen plugin kaller en av [tjenestene](services.md#time), eller pluginen håndterer en [hendelse fra en annen plugin](events.md#a-plugins-own-events) | Hvert kall får et eget tick-budsjett uavhengig av pluginens egne kall i ticken, men høyst tiden som gjenstår for den som kaller, minus 1 ms. |
 | Et `"mob_ai"`-[lag](providers.md#wraps) som får et kall videresendt fra forrige lag | Det som er igjen av pluginens tick-budsjett som for andre kall i ticken, men høyst tiden som gjenstår for den som kaller, minus 1 ms. Tiden belastes ikke den som kaller. |
-| Alle kall til en plugin med en [live-instans](live-instance.md#limits), unntatt verdensgenerering, rå pakkerammer, `on_load` og `on_unload` | 60 s for hvert kall, utenom tick-budsjettet |
+| Alle kall til en plugin med en [live-instans](live-instance.md#limits), unntatt kallene i de to radene over, verdensgenerering, rå pakkerammer, `on_load` og `on_unload` | 60 s for hvert kall, utenom tick-budsjettet |
 | `on_load`, `on_unload`, `on_reload` og håndtererne for `"server_started"` og `"server_stopping"` | 5 s |
 
 Når en plugin har brukt opp tick-budsjettet, hoppes resten av kallene i samme tick over uten at det teller som en feil. Meldinger og oppgaver som bare kjører én gang, går ikke tapt. De [venter til neste tick](tasks-and-messages.md#messages).
@@ -75,7 +75,7 @@ Budsjettet teller CPU-tiden plugintråden bruker på kallet, inkludert funksjone
 
 ### Slik stoppes et kall {#how-a-call-is-stopped}
 
-- **Native.** Kode bygd med `--plugin` teller ned en kvote ved hvert hopp tilbake i en løkke og hver gang en funksjon starter. Kvoten er 1 000 000 per millisekund i budsjettet. Når kvoten er brukt opp, stopper kallet med en gang. Bruker det for lang tid uten å tømme kvoten, for eksempel hos hosten eller i dvale, får det kjøre ferdig og gir feil når det returnerer.
+- **Native.** Kode bygd med `--plugin` teller ned en kvote ved hvert hopp tilbake i en løkke og hver gang en funksjon starter. Kvoten er 1 000 000 per millisekund i budsjettet. Når kvoten er brukt opp, stopper kallet med en gang. Bruker det for lang tid uten å tømme kvoten, for eksempel hos hosten eller i dvale, stopper det ved neste host-funksjon det kaller, eller kjører ferdig hvis det ikke kaller noen. Begge deler regnes som feil.
 - **WebAssembly.** Kvoten teller instruksjoner, 2 000 000 per millisekund i budsjettet. Dermed stopper en løkke som løper løpsk, ved samme instruksjon på alle maskiner. Motoren sjekker også tiden hvert millisekund og stopper kallet omtrent 1 ms etter at hele budsjettet eller grensen for faktisk tid er overskredet (16 ms på Windows). Bruker kallet mer enn det som var igjen i ticken, gir det feil når det returnerer.
 
 ## Minne {#memory}

@@ -41,9 +41,9 @@ Un plugin que pide una capacidad que no se le concede se carga igualmente. La co
 | Una llamada por lo que envió un cliente, como un manejador de `"player_move"`, o la llamada de un cliente de gestión a un [método RPC](services.md#management-rpc-methods) de un plugin | El presupuesto de tick para cada llamada, con las llamadas de cada cliente limitadas a una parte de otro presupuesto de tick ([avalanchas](events.md#floods)) |
 | Una etapa de generación del mundo | El presupuesto de generación del mundo, 500 ms por defecto, para cada etapa de un chunk |
 | La llamada de un hook de red en bruto por un paquete que envía el servidor | El presupuesto de tick, compartido por las llamadas del plugin por paquetes que envía el servidor en el tick, aparte de sus demás llamadas ([paquetes sin procesar](raw-packets.md#budget)) |
-| La llamada de otro plugin a uno de sus [servicios](services.md#time) | El presupuesto de tick para cada llamada, aparte de sus propias llamadas en el tick, y nunca más de lo que le queda a quien llama menos 1 ms |
+| La llamada de otro plugin a uno de sus [servicios](services.md#time), o su manejador de un [evento de otro plugin](events.md#a-plugins-own-events) | El presupuesto de tick para cada llamada, aparte de sus propias llamadas en el tick, y nunca más de lo que le queda a quien llama menos 1 ms |
 | Una [capa](providers.md#wraps) de `"mob_ai"` a la que la capa anterior le pasa una llamada | Lo que le queda al presupuesto de tick del plugin, como en sus otras llamadas del tick, y nunca más de lo que le queda a quien llama menos 1 ms. Su tiempo no se cobra a quien llama. |
-| Cada llamada de un plugin con una [instancia live](live-instance.md#limits), salvo las de generación de mundos, las tramas de paquetes sin procesar, `on_load` y `on_unload` | 60 s para cada llamada, aparte del presupuesto de tick |
+| Cada llamada de un plugin con una [instancia live](live-instance.md#limits), salvo las de las dos filas anteriores, las de generación de mundos, las tramas de paquetes sin procesar, `on_load` y `on_unload` | 60 s para cada llamada, aparte del presupuesto de tick |
 | `on_load`, `on_unload`, `on_reload` y los manejadores de `"server_started"` y `"server_stopping"` | 5 s |
 
 Cuando las llamadas de un plugin en un tick han gastado su presupuesto de tick, sus llamadas siguientes en ese tick se omiten, sin fallo. Los mensajes y las tareas que se ejecutan una vez no se pierden: [esperan al tick siguiente](tasks-and-messages.md#messages).
@@ -75,7 +75,7 @@ Un presupuesto cuenta el tiempo de CPU que el hilo del plugin dedica a la llamad
 
 ### Cómo se detiene una llamada {#how-a-call-is-stopped}
 
-- **Nativo.** El código compilado con `--plugin` cuenta combustible en los saltos hacia atrás de los bucles y en la entrada de cada función, 1.000.000 por cada milisegundo de presupuesto, y una llamada que se queda sin él se detiene donde está. Una llamada que supera su presupuesto sin quedarse sin combustible, como una que pasa su tiempo en el host o durmiendo, se ejecuta hasta el final y falla al volver.
+- **Nativo.** El código compilado con `--plugin` cuenta combustible en los saltos hacia atrás de los bucles y en la entrada de cada función, 1.000.000 por cada milisegundo de presupuesto, y una llamada que se queda sin él se detiene donde está. Una llamada que supera su presupuesto sin quedarse sin combustible, como una que pasa su tiempo en el host o durmiendo, se detiene en la siguiente función del host a la que llama, o se ejecuta hasta el final si no llama a ninguna, y en ambos casos cuenta como fallo.
 - **WebAssembly.** El combustible cuenta instrucciones, 2.000.000 por cada milisegundo de presupuesto, así que un bucle sin fin se detiene en la misma instrucción en cualquier máquina. El motor también comprueba el tiempo cada milisegundo y detiene una llamada aproximadamente 1 ms después de que supere todo su presupuesto o su límite en tiempo real (16 ms en Windows). Una llamada que termina por encima de lo que le quedaba a su tick falla al volver.
 
 ## Memoria {#memory}

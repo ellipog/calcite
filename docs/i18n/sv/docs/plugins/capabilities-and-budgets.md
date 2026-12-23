@@ -41,9 +41,9 @@ En plugin som ber om en behörighet den inte får laddas ändå. Konsolen namnge
 | Ett anrop för något som en klient skickade, som en `"player_move"`-hanterare, eller en hanteringsklients anrop av en plugins [RPC-metod](services.md#management-rpc-methods) | Tickbudgeten för varje anrop, där varje klients anrop hålls till en andel av ytterligare en tickbudget ([flöden](events.md#floods)) |
 | Ett steg i världsgenereringen | Världsgenereringsbudgeten, 500 ms som standard, för varje chunksteg |
 | En rå nätverkskroks anrop för ett paket som servern skickar | Tickbudgeten, delad av pluginens anrop för paket som servern skickar i ticken, skild från dess andra anrop ([råa paket](raw-packets.md#budget)) |
-| En annan plugins anrop av en av dess [tjänster](services.md#time) | Tickbudgeten för varje anrop, skild från dess egna anrop i ticken, och inte mer än vad dess anropare har kvar minus 1 ms |
+| En annan plugins anrop av en av dess [tjänster](services.md#time), eller dess hanterare av en [annan plugins händelse](events.md#a-plugins-own-events) | Tickbudgeten för varje anrop, skild från dess egna anrop i ticken, och inte mer än vad dess anropare har kvar minus 1 ms |
 | Ett `"mob_ai"`-[lager](providers.md#wraps) som lagret före det skickar ett anrop vidare till | Det som återstår av pluginens tickbudget, som för dess andra anrop i ticken, och inte mer än vad dess anropare har kvar minus 1 ms. Dess tid debiteras inte anroparen. |
-| Varje anrop av en plugin med en [liveinstans](live-instance.md#limits), utom för världsgenerering, råa paketramar, `on_load` och `on_unload` | 60 s för varje anrop, vid sidan av tickbudgeten |
+| Varje anrop av en plugin med en [liveinstans](live-instance.md#limits), utom för anropen i de två raderna ovan, världsgenerering, råa paketramar, `on_load` och `on_unload` | 60 s för varje anrop, vid sidan av tickbudgeten |
 | `on_load`, `on_unload`, `on_reload` och hanterarna för `"server_started"` och `"server_stopping"` | 5 s |
 
 När en plugins anrop i en tick har förbrukat dess tickbudget hoppas dess senare anrop i den ticken över, utan krasch. Meddelanden och uppgifter som körs en gång går inte förlorade: de [väntar till nästa tick](tasks-and-messages.md#messages).
@@ -75,7 +75,7 @@ En budget räknar processortiden som pluginens tråd lägger på anropet, värdf
 
 ### Hur ett anrop stoppas {#how-a-call-is-stopped}
 
-- **Native.** Kod som byggts med `--plugin` räknar bränsle vid loopars bakåthopp och funktioners ingångar, 1 000 000 för varje millisekund budget, och ett anrop som får slut stoppas där det är. Ett anrop som överskrider sin budget utan att få slut, som ett som lägger sin tid i värden eller sover, körs till sitt slut och kraschar när det returnerar.
+- **Native.** Kod som byggts med `--plugin` räknar bränsle vid loopars bakåthopp och funktioners ingångar, 1 000 000 för varje millisekund budget, och ett anrop som får slut stoppas där det är. Ett anrop som överskrider sin budget utan att få slut, som ett som lägger sin tid i värden eller sover, stoppas vid nästa värdfunktion det anropar, eller körs till sitt slut om det inte anropar någon, och räknas som ett fel i båda fallen.
 - **WebAssembly.** Bränslet räknar instruktioner, 2 000 000 för varje millisekund budget, så en skenande loop stoppas vid samma instruktion på varje maskin. Motorn kontrollerar också tiden varje millisekund och stoppar ett anrop ungefär 1 ms efter att det passerat hela sin budget eller sin gräns i verklig tid (16 ms på Windows). Ett anrop som slutar över det som dess tick hade kvar kraschar när det returnerar.
 
 ## Minne {#memory}

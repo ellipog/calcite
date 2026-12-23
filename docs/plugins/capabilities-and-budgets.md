@@ -41,9 +41,9 @@ A plugin that asks for a capability it isn't granted still loads. The console na
 | A call for what a client sent, such as a `"player_move"` handler, or a management client's call of a plugin's [RPC method](services.md#management-rpc-methods) | The tick budget for each call, with each client's calls held to a share of one more tick budget ([floods](events.md#floods)) |
 | A world generation stage | The worldgen budget, 500 ms by default, for each chunk stage |
 | A raw network hook's call for a packet the server sends | The tick budget, shared by the plugin's calls for packets the server sends in the tick, apart from its other calls ([raw packets](raw-packets.md#budget)) |
-| Another plugin's call of one of its [services](services.md#time) | The tick budget for each call, apart from its own calls in the tick, and no more than its caller has left less 1 ms |
+| Another plugin's call of one of its [services](services.md#time), or its handler of [another plugin's event](events.md#a-plugins-own-events) | The tick budget for each call, apart from its own calls in the tick, and no more than its caller has left less 1 ms |
 | A `"mob_ai"` [layer](providers.md#wraps) that the layer before it hands a call on to | What the plugin's tick budget has left, as for its other calls in the tick, and no more than its caller has left less 1 ms. Its time isn't charged to its caller. |
-| Every call of a plugin with a [live instance](live-instance.md#limits), but for worldgen, raw packet frames, `on_load` and `on_unload` | 60 s for each call, apart from the tick budget |
+| Every call of a plugin with a [live instance](live-instance.md#limits), but for the calls in the two rows above, worldgen, raw packet frames, `on_load` and `on_unload` | 60 s for each call, apart from the tick budget |
 | `on_load`, `on_unload`, `on_reload`, and the `"server_started"` and `"server_stopping"` handlers | 5 s |
 
 Once a plugin's calls in a tick have spent its tick budget, its later calls in that tick are skipped, with no fault. Messages and tasks that run once aren't lost: they [wait for the next tick](tasks-and-messages.md#messages).
@@ -75,7 +75,7 @@ A budget counts the CPU time the plugin's thread spends on the call, the host fu
 
 ### How a call is stopped
 
-- **Native.** Code built with `--plugin` counts fuel at loop back-edges and function entries, 1,000,000 for each millisecond of budget, and a call that runs out stops where it is. A call that runs past its budget without running out, such as one that spends its time in the host or sleeping, runs to its end and faults as it returns.
+- **Native.** Code built with `--plugin` counts fuel at loop back-edges and function entries, 1,000,000 for each millisecond of budget, and a call that runs out stops where it is. A call that runs past its budget without running out, such as one that spends its time in the host or sleeping, stops at the next host function it calls, or runs to its end if it calls none, and is a fault either way.
 - **WebAssembly.** Fuel counts instructions, 2,000,000 for each millisecond of budget, so a runaway loop stops at the same instruction on every machine. The engine also checks the time each millisecond and stops a call about 1 ms after it passes its whole budget or its real-time limit (16 ms on Windows). A call that ends over what its tick had left faults as it returns.
 
 ## Memory

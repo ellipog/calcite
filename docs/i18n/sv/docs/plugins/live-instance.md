@@ -511,7 +511,7 @@ impl Notes {
 
 | Gräns | |
 | --- | --- |
-| Tid | 60 sekunder för varje anrop, skilt från pluginens tickbudget. Det stoppar bara ett anrop som hänger sig. En tick har 50 ms för allt, så sikta på några få. Det gäller alla anrop som har instansens minne, även händelser och uppgifter. `hold_tick` ändrar inget av det, och liveanrop räknas inte in för plugins som har det. |
+| Tid | 60 sekunder för varje anrop, skilt från pluginens tickbudget. Det stoppar bara ett anrop som hänger sig. En tick har 50 ms för allt, så sikta på några få. Det gäller alla anrop som har instansens minne, även händelser och uppgifter, men inte dess tjänster och dess hanterare av andra pluginers händelser, som har [tickbudgeten](capabilities-and-budgets.md#budgets) för varje anrop. `hold_tick` ändrar inget av det, och liveanrop räknas inte in för plugins som har det. |
 | Minne | `plugin-heap-mb`, 256 MiB som standard, eller pluginens egen `heap-mb` i `plugins/capabilities.toml`, upp till 1024. Det rymmer allt som instansen håller, så länge den kör. |
 | Logg | 128 rader eller 64 KiB i ett anrop. |
 | `live_blocks_read` | 4 096 block. |
