@@ -1,0 +1,367 @@
+module jrt.bukkit_saved
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.attributes.{modifier_ref, operation_word}
+import jrt.block_vectors.{new_block_vector}
+import jrt.bodies.{Modifier}
+import jrt.bounds.{resize}
+import jrt.boxes.{double_value, parse_double}
+import jrt.classes.{ARRAY_INDEX_OUT_OF_BOUNDS_EXCEPTION, BANNER_PATTERN, BOUNDING_BOX, DOUBLE, DYE_COLOR, EQUIPMENT_SLOT, HASH_MAP, ILLEGAL_ARGUMENT_EXCEPTION, LINKED_HASH_MAP, NULL_POINTER_EXCEPTION, NUMBER, POTION_EFFECT, STRING}
+import jrt.colors.{color_deserialize, firework_deserialize, lacks, put_named}
+import jrt.entries.{entry_key}
+import jrt.enums_bukkit.{constant_name, key_from_text, value_of, whole_key}
+import jrt.equipment.{slot_group_ref, slot_name}
+import jrt.game.{log_thrown, need}
+import jrt.ids.{uuid_from_text, uuid_text}
+import jrt.item_data.{deserialize, deserialize_meta, deserialize_profile, fields_of}
+import jrt.locations.{X, YAW, get_world, new_location, new_vector}
+import jrt.object.{box_double, box_float, new_table, text_of}
+import jrt.players.{offline_ref, uuid_of}
+import jrt.potions.{init_map}
+import jrt.registries.{pattern_by_name}
+import jrt.saved_components.{deserialize_component}
+import jrt.spawn_rules.{deserialize_rule}
+import jrt.vm.{Vm}
+import jrt.worlds.{id_of, world_named, world_ref}
+
+// Bukkit's own objects in a configuration: what each is called after its `==`, and what's made of one
+// that's read. One that can't be made is logged as Bukkit does, and is null.
+
+/// The lines Bukkit logs of these begin with this.
+pub const LOGGER: str = "[org.bukkit.configuration.serialization.ConfigurationSerialization]"
+
+/// What each is written as, its class on Paper, and what the static `deserialize` it's made by is
+/// declared to give, where that isn't the class. It's `new` for one made by a constructor.
+const KINDS: [(str, str, str); 21] = [
+    ("org.bukkit.inventory.ItemStack", "org.bukkit.inventory.ItemStack", ""),
+    ("org.bukkit.Location", "org.bukkit.Location", ""),
+    ("Vector", "org.bukkit.util.Vector", ""),
+    ("BlockVector", "org.bukkit.util.BlockVector", ""),
+    ("BoundingBox", "org.bukkit.util.BoundingBox", ""),
+    ("ItemMeta", "org.bukkit.craftbukkit.inventory.SerializableMeta", "org.bukkit.inventory.meta.ItemMeta"),
+    ("Color", "org.bukkit.Color", ""),
+    ("PotionEffect", "org.bukkit.potion.PotionEffect", "new"),
+    ("Firework", "org.bukkit.FireworkEffect", "org.bukkit.configuration.serialization.ConfigurationSerializable"),
+    ("Pattern", "org.bukkit.block.banner.Pattern", "new"),
+    ("Player", "org.bukkit.craftbukkit.CraftOfflinePlayer", "org.bukkit.OfflinePlayer"),
+    ("PlayerProfile", "com.destroystokyo.paper.profile.CraftPlayerProfile", ""),
+    ("org.bukkit.attribute.AttributeModifier", "org.bukkit.attribute.AttributeModifier", ""),
+    ("SpawnRule", "org.bukkit.block.spawner.SpawnRule", ""),
+    ("Food", "org.bukkit.craftbukkit.inventory.components.CraftFoodComponent", "new"),
+    ("Tool", "org.bukkit.craftbukkit.inventory.components.CraftToolComponent", "new"),
+    ("ToolRule", "org.bukkit.craftbukkit.inventory.components.CraftToolComponent$CraftToolRule", "new"),
+    ("CustomModelData", "org.bukkit.craftbukkit.inventory.components.CraftCustomModelDataComponent", "new"),
+    ("Equippable", "org.bukkit.craftbukkit.inventory.components.CraftEquippableComponent", "new"),
+    ("JukeboxPlayable", "org.bukkit.craftbukkit.inventory.components.CraftJukeboxComponent", "new"),
+    ("UseCooldown", "org.bukkit.craftbukkit.inventory.components.CraftUseCooldownComponent", "new"),
+]
+
+/// What one of these classes is written as, or `none` for another. A class above or below one of them
+/// is another: only the class itself says.
+fn name_of_class(vm: Vm, class: i32) -> str? {
+    let name = vm.class_name(class)
+    // One class makes every kind of `ItemMeta`, and another anyone who has played, here now or not.
+    if name.starts_with("org.bukkit.craftbukkit.inventory.CraftMeta") {
+        return some("ItemMeta")
+    }
+    if name == "org.bukkit.craftbukkit.entity.CraftPlayer" {
+        return some("Player")
+    }
+    if name == "org.bukkit.craftbukkit.inventory.CraftItemStack" {
+        return some("org.bukkit.inventory.ItemStack")
+    }
+    return if let (written, _, _) = KINDS[..].find(|k| k.1 == name) { some(written) } else { none }
+}
+
+fn kind_named(name: String) -> (str, str, str)? {
+    return KINDS[..].find(|k| k.0 == name or k.1 == name)
+}
+
+/// The class Bukkit makes an object of that's written as `name`, or `none`.
+pub fn class_of_name(vm: mut Vm, name: String) -> i32? {
+    let (_, class, _) = kind_named(name) else return none
+    return vm.find_class(class.replace(".", "/"))
+}
+
+/// What an object of a class is written as after its `==`.
+pub fn written_as(vm: Vm, class: i32) -> String {
+    var at = class
+    // One class can hand its objects on to another, and that one to a third.
+    for _ in 0..vm.saved.len() + 1 {
+        let s = vm.saved.find(|s| s.class == at) else break
+        if s.delegate < 0 or s.delegate == at {
+            return if s.name == "" { vm.class_name(at) } else { String(s.name) }
+        }
+        at = s.delegate
+    }
+    return if let known = name_of_class(vm, at) { String(known) } else { vm.class_name(at) }
+}
+
+/// What's made of a map of one of these, by what's after its `==`. That's null for one that can't be
+/// made, and `none` for a name that isn't Bukkit's.
+pub fn made_from(vm: mut Vm, name: String, map: Ref) -> Ref? ! Thrown {
+    let (_, class, gives) = kind_named(name) else return none
+    match make(mut vm, class, map) {
+        ok(o) => return some(o),
+        err(Waiting) => fail Thrown.Waiting,
+        err(e) => {
+            let how = if gives == "new" {
+                "constructor 'public {class}(java.util.Map)'"
+            } else if gives == "" {
+                "method 'public static {class} {class}.deserialize(java.util.Map)'"
+            } else {
+                let throws = if name == "ItemMeta" { " throws java.lang.Throwable" } else { "" }
+                "method 'public static {gives} {class}.deserialize(java.util.Map){throws}'"
+            }
+            log_thrown(mut vm, "ERROR", "{LOGGER} Could not call {how} of class {class} for deserialization", e)
+            return some(NULL)
+        },
+    }
+}
+
+fn make(vm: mut Vm, class: str, map: Ref) -> Ref ! Thrown {
+    return match class {
+        "org.bukkit.inventory.ItemStack" => try deserialize(mut vm, map),
+        "org.bukkit.Location" => try deserialize_location(mut vm, map),
+        "org.bukkit.util.Vector" => try deserialize_vector(mut vm, map),
+        "org.bukkit.util.BlockVector" => try deserialize_block_vector(mut vm, map),
+        "org.bukkit.craftbukkit.inventory.SerializableMeta" => try deserialize_meta(mut vm, map),
+        "org.bukkit.Color" => try color_deserialize(mut vm, map),
+        "org.bukkit.potion.PotionEffect" => {
+            let o = vm.new_object(POTION_EFFECT)
+            try init_map(mut vm, o, map)
+            o
+        },
+        "org.bukkit.FireworkEffect" => try firework_deserialize(mut vm, map),
+        "org.bukkit.block.banner.Pattern" => {
+            let o = vm.new_object(BANNER_PATTERN)
+            try init_pattern(mut vm, o, map)
+            o
+        },
+        "org.bukkit.craftbukkit.CraftOfflinePlayer" => try deserialize_player(mut vm, map),
+        "com.destroystokyo.paper.profile.CraftPlayerProfile" => try deserialize_profile(mut vm, map),
+        "org.bukkit.block.spawner.SpawnRule" => try deserialize_rule(mut vm, map),
+        "org.bukkit.util.BoundingBox" => try deserialize_box(mut vm, map),
+        "org.bukkit.attribute.AttributeModifier" => try deserialize_modifier(mut vm, map),
+        _ => try deserialize_component(mut vm, class, map),
+    }
+}
+
+// Places.
+
+// X, Y and Z of a vector. Bukkit takes only a `Double`, which a whole number in a file isn't.
+fn three(vm: mut Vm, map: Ref) -> (f64, f64, f64) ! Thrown {
+    let fields = try fields_of(mut vm, map)
+    var at = [0.0; 3]
+    for (i, name) in ["x", "y", "z"].enumerate() {
+        let held = fields.get(name) else continue
+        let n = try vm.cast(held, DOUBLE)
+        if n == NULL {
+            fail vm.raise(NULL_POINTER_EXCEPTION, "Cannot invoke \"java.lang.Double.doubleValue()\" because the return value of \"java.util.Map.get(Object)\" is null")
+        }
+        at[i] = vm.peek_d(n, 0)
+    }
+    return (at[0], at[1], at[2])
+}
+
+//@ org/bukkit/util/Vector.deserialize(Ljava/util/Map;)Lorg/bukkit/util/Vector;
+pub fn deserialize_vector(vm: mut Vm, map: Ref) -> Ref ! Thrown {
+    let at = try three(mut vm, map)
+    return new_vector(mut vm, at)
+}
+
+//@ org/bukkit/util/BlockVector.deserialize(Ljava/util/Map;)Lorg/bukkit/util/BlockVector;
+pub fn deserialize_block_vector(vm: mut Vm, map: Ref) -> Ref ! Thrown {
+    let at = try three(mut vm, map)
+    return try new_block_vector(mut vm, at)
+}
+
+//@ org/bukkit/util/Vector.serialize()Ljava/util/Map;
+pub fn serialize_vector(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    let map = new_table(mut vm, LINKED_HASH_MAP, true)
+    for (i, name) in ["x", "y", "z"].enumerate() {
+        let n = vm.peek_d(this, X + i)
+        let v = box_double(mut vm, n)
+        try put_named(mut vm, map, name, v)
+    }
+    return map
+}
+
+// Text and numbers alike as a number, and anything else as 0.
+fn loose_number(vm: mut Vm, o: Ref) -> f64 ! Thrown {
+    if o == NULL {
+        return 0.0
+    }
+    if vm.is_a(o, NUMBER) {
+        return try double_value(vm, o)
+    }
+    let shown = try text_of(mut vm, o)
+    let text = vm.new_text(shown)
+    return if let ok(n) = parse_double(mut vm, text) { n } else { 0.0 }
+}
+
+// The world a map of a place names: by its key, or in a file from an older version by its name.
+fn world_in(vm: mut Vm, fields: LinkedMap<String, Ref>) -> Ref ! Thrown {
+    if let held = fields.get("world_key") {
+        let key = try vm.cast(held, STRING)
+        try need(mut vm, key, "Input string must not be null")
+        let text = try vm.text(key)
+        let id = if text.contains(":") { text } else { "minecraft:{text}" }
+        if vm.host.loaded_worlds().any(|w| w.id == id) {
+            return world_ref(mut vm, id)
+        }
+    } else {
+        let held = fields.get("world") else return NULL
+        let name = try vm.cast(held, STRING)
+        try need(mut vm, name, "name cannot be null")
+        let text = try vm.text(name)
+        let world = world_named(mut vm, text)
+        if world != NULL {
+            return world
+        }
+    }
+    fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "unknown world")
+}
+
+//@ org/bukkit/Location.deserialize(Ljava/util/Map;)Lorg/bukkit/Location;
+pub fn deserialize_location(vm: mut Vm, map: Ref) -> Ref ! Thrown {
+    let fields = try fields_of(mut vm, map)
+    let world = try world_in(mut vm, fields)
+    var numbers = [0.0; 5]
+    for (i, name) in ["x", "y", "z", "yaw", "pitch"].enumerate() {
+        numbers[i] = try loose_number(mut vm, fields.get(name) ?? NULL)
+    }
+    return new_location(mut vm, world, (numbers[0], numbers[1], numbers[2]), f32.nearest(numbers[3]), f32.nearest(numbers[4]))
+}
+
+//@ org/bukkit/Location.serialize()Ljava/util/Map;
+pub fn serialize_location(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    // A `HashMap`, whose order is the one files have: world_key, x, y, z, pitch, yaw.
+    let map = new_table(mut vm, HASH_MAP, false)
+    let world = try get_world(mut vm, this)
+    if world != NULL {
+        let id = try id_of(vm, world)
+        let key = vm.new_text(id)
+        try put_named(mut vm, map, "world_key", key)
+    }
+    for (i, key) in ["x", "y", "z"].enumerate() {
+        let v = vm.peek_d(this, X + i)
+        let o = box_double(mut vm, v)
+        try put_named(mut vm, map, key, o)
+    }
+    for (i, key) in ["yaw", "pitch"].enumerate() {
+        let v = vm.peek_f(this, YAW + i)
+        let o = box_float(mut vm, v)
+        try put_named(mut vm, map, key, o)
+    }
+    return map
+}
+
+//@ org/bukkit/util/BoundingBox.deserialize(Ljava/util/Map;)Lorg/bukkit/util/BoundingBox;
+pub fn deserialize_box(vm: mut Vm, map: Ref) -> Ref ! Thrown {
+    let fields = try fields_of(mut vm, map)
+    var at = [0.0; 6]
+    for (i, name) in ["minX", "minY", "minZ", "maxX", "maxY", "maxZ"].enumerate() {
+        let n = try vm.cast(fields.get(name) ?? NULL, NUMBER)
+        if n != NULL {
+            at[i] = try double_value(vm, n)
+        }
+    }
+    let o = vm.new_object(BOUNDING_BOX)
+    return try resize(mut vm, o, at[0], at[1], at[2], at[3], at[4], at[5])
+}
+
+// Attributes' modifiers.
+
+//@ org/bukkit/attribute/AttributeModifier.deserialize(Ljava/util/Map;)Lorg/bukkit/attribute/AttributeModifier;
+pub fn deserialize_modifier(vm: mut Vm, map: Ref) -> Ref ! Thrown {
+    let fields = try fields_of(mut vm, map)
+    // Before a modifier had a key it had a UUID, whose text is its key now.
+    let given = fields.get("key") ?? fields.get("uuid") ?? NULL
+    var key = NULL
+    if given != NULL {
+        let shown = try text_of(mut vm, given)
+        let text = vm.new_text(shown)
+        key = try key_from_text(mut vm, text)
+    }
+    let amount = try loose_number(mut vm, fields.get("amount") ?? NULL)
+    let place = i32.saturate(try loose_number(mut vm, fields.get("operation") ?? NULL))
+    if place < 0 or place > 2 {
+        fail vm.raise(ARRAY_INDEX_OUT_OF_BOUNDS_EXCEPTION, "Index {place} out of bounds for length 3")
+    }
+    var slots = String("any")
+    if let held = fields.get("slot") {
+        let shown = try text_of(mut vm, held)
+        slots = shown.to_lower_root()
+        if slot_group_ref(mut vm, slots) == NULL {
+            let text = vm.new_text(shown.to_upper_root())
+            let slot = try value_of(mut vm, EQUIPMENT_SLOT, text)
+            slots = try slot_name(vm, slot)
+        }
+    }
+    try need(mut vm, key, "Key cannot be null")
+    let id = try whole_key(vm, key)
+    return modifier_ref(mut vm, Modifier { id: id, amount: amount, operation: operation_word(place), slot: slots })
+}
+
+// Players, who are only their UUID.
+
+//@ org/bukkit/OfflinePlayer.serialize()Ljava/util/Map;
+pub fn serialize_player(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let who = try uuid_of(vm, this)
+    let map = new_table(mut vm, LINKED_HASH_MAP, true)
+    let id = vm.new_text(uuid_text(who.most, who.least))
+    try put_named(mut vm, map, "UUID", id)
+    return map
+}
+
+fn deserialize_player(vm: mut Vm, map: Ref) -> Ref ! Thrown {
+    let fields = try fields_of(mut vm, map)
+    let text = try vm.cast(fields.get("UUID") ?? NULL, STRING)
+    if text == NULL {
+        fail vm.raise(NULL_POINTER_EXCEPTION, "Cannot invoke \"String.length()\" because \"name\" is null")
+    }
+    let id = try uuid_from_text(mut vm, text)
+    let who = try uuid_of(vm, id)
+    return offline_ref(mut vm, who)
+}
+
+// A banner's patterns.
+
+//@ org/bukkit/block/banner/Pattern.<init>(Ljava/util/Map;)V
+pub fn init_pattern(vm: mut Vm, this: Ref, map: Ref) ! Thrown {
+    let fields = try fields_of(mut vm, map)
+    var texts: List<Ref> = []
+    for name in ["color", "pattern"] {
+        let held = fields.get(name) ?? NULL
+        if not vm.is_a(held, STRING) {
+            fail try lacks(mut vm, map, name)
+        }
+        texts.push(held)
+        // Bukkit has made something of the colour before it looks for the pattern.
+        if name == "color" {
+            let color = try value_of(mut vm, DYE_COLOR, held)
+            vm.put_r(this, 0, color)
+        }
+    }
+    let name = try vm.text(texts[1])
+    let kind = pattern_by_name(mut vm, name)
+    if kind == NULL {
+        fail vm.raise(NULL_POINTER_EXCEPTION, "Pattern type for key {name} cannot be null")
+    }
+    vm.put_r(this, 1, kind)
+}
+
+//@ org/bukkit/block/banner/Pattern.serialize()Ljava/util/Map;
+pub fn serialize_pattern(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let color = try constant_name(vm, try vm.get_r(this, 0))
+    let kind = try entry_key(vm, vm.peek_r(this, 1))
+    let map = new_table(mut vm, LINKED_HASH_MAP, true)
+    for (name, value) in [("color", color), ("pattern", kind)] {
+        let text = vm.new_text(value.copy())
+        try put_named(mut vm, map, name, text)
+    }
+    return map
+}

@@ -5,6 +5,7 @@ import tools.jar2calcite.flow.{Flow, GSON, Names, Site, Value, follow, has_varia
 import tools.jar2calcite.library.{Lib}
 import tools.jar2calcite.loaders.{World, shown_class, shown_text}
 import tools.jar2calcite.program.{Program, Reflected, begin}
+import tools.jar2calcite.saved.{keep_saved}
 
 // What a plugin reaches by name as it runs, and so has to be kept: `Class.forName`, the fields a
 // config is read into, the methods a command framework finds by their annotations, the constructors a
@@ -46,6 +47,8 @@ pub const SAVES: [(str, str); 4] = [("writeObject", "(Ljava/io/ObjectOutputStrea
 
 /// How many classes can get to a place before it counts as a library's that looks at anything.
 const MANY: usize = 40
+/// How many of the library's get their methods looked through for a name that's only known in part.
+const FEW: usize = 12
 /// How many names are said to be missing at one place.
 const MOST_MISSING: usize = 24
 /// How many times it looks again, as what's kept leads to more.
@@ -135,7 +138,7 @@ fn size_of(r: Reflected, p: Program) -> List<usize> {
     for (_, b) in r.kept {
         bits += usize.wrap(b)
     }
-    return [p.functions.len(), p.enums.len(), p.classes.filter(|c| c.made).len(), bits, r.heads.len(), r.saved.len(), r.callables.len(), r.proxied.len(), r.set_up.len(), r.elsewhere.len()]
+    return [p.functions.len(), p.enums.len(), p.classes.filter(|c| c.made).len(), bits, r.heads.len(), r.saved.len(), r.callables.len(), r.proxied.len(), r.set_up.len(), r.elsewhere.len(), r.in_configs.len()]
 }
 
 /// The library's methods and static fields by their name, each with its class and its type.
@@ -274,9 +277,7 @@ impl Keeper {
 
     fn decide(mut self, p: mut Program) {
         keep_tokens(mut p)
-        if p.calls.contains("registerClass") {
-            keep_saved(mut p)
-        }
+        keep_saved(mut p)
         if p.asks_rest {
             keep_the_rest(mut p)
         }
@@ -436,7 +437,7 @@ impl Keeper {
     }
 
     fn fits(self, name: String, wanted: Called) -> bool {
-        return wanted.known.contains(name) or wanted.ends.any(|e| name.len() >= e.0.len() + e.1.len() and name.starts_with(e.0) and name.ends_with(e.1)) or (wanted.is_any and self.flow.texts.contains(name))
+        return wanted.known.contains(name) or wanted.ends.any(|e| has_ends(name, e.0, e.1)) or (wanted.is_any and self.flow.texts.contains(name))
     }
 
     // How many parameters the member can have, or none if that isn't known.
@@ -870,7 +871,20 @@ impl Keeper {
         var missing: List<String> = []
         var left: usize = 0
         var constants: List<String> = []
-        for name in wanted.names {
+        // Then those that fit a name of which only a part is known, such as `parse` and a type. On many classes
+        // that would be a large part of the library.
+        var names = wanted.names.copy()
+        var fitting: List<String> = []
+        if who.others.len() <= FEW and who.kin.is_empty() {
+            for (name, _) in self.library {
+                if not wanted.known.contains(name) and wanted.ends.any(|e| e.0.len() + e.1.len() > 2 and has_ends(name, e.0, e.1)) {
+                    fitting.push(name.copy())
+                }
+            }
+        }
+        fitting.sort()
+        names.extend(fitting)
+        for (n, name) in names.enumerate() {
             var is_there = false
             if let all = self.library.find(name) {
                 for (owner, desc) in all.copy() {
@@ -892,6 +906,9 @@ impl Keeper {
                         _ = p.need_callable(id, name, desc, is_static)
                     }
                 }
+            }
+            if n >= wanted.names.len() {
+                continue
             }
             if kind == ":" and not is_there and who.kin.is_empty() and who.others.len() <= 3 {
                 is_there = keep_constant(mut p, who.others, name)
@@ -1153,34 +1170,6 @@ fn is_gsons(p: Program, file: usize) -> bool {
     return p.loader_of(file) < 0 and p.files[file].name.starts_with("com/google/gson/")
 }
 
-// What makes an object of a class again from what a configuration kept of it, which Bukkit looks for in
-// any class that's registered for that: `jrt.serialization`.
-fn keep_saved(p: mut Program) {
-    let top = p.class_ids.get("org/bukkit/configuration/serialization/ConfigurationSerializable") else return
-    for c in 0..p.classes.len() {
-        let class = i32.wrap(c)
-        let k = plugin_file(p, class) else continue
-        if not p.is_a(class, top) {
-            continue
-        }
-        keep_bits(mut p, class, METHODS | CONSTRUCTORS)
-        for m in 0..p.files[k].methods.len() {
-            let method = head_of(p, k, m)
-            if not method.desc.starts_with("(Ljava/util/Map;)") {
-                continue
-            }
-            if method.name == "<init>" and can_be_made(p, class) {
-                _ = p.need_callable(class, "<init>", method.desc, false)
-                set_up(mut p, class)
-                p.make(class)
-            } else if (method.name == "deserialize" or method.name == "valueOf") and method.flags & ACC_STATIC != 0 {
-                _ = p.need_callable(class, method.name, method.desc, true)
-                set_up(mut p, class)
-            }
-        }
-    }
-}
-
 // What of a class file the plugin can ask for.
 fn note_wants(p: mut Program, calls: Set<String>) {
     for c in calls {
@@ -1201,6 +1190,10 @@ fn note_wants(p: mut Program, calls: Set<String>) {
 }
 
 // Whether an object of one of the library's classes holds others, or can be any object.
+fn has_ends(name: String, first: String, last: String) -> bool {
+    return name.len() >= first.len() + last.len() and name.starts_with(first) and name.ends_with(last)
+}
+
 fn holds_others(p: Program, class: i32) -> bool {
     return class == p.object_class() or ["java/lang/Iterable", "java/util/Map", "java/util/Map$Entry"].any(|n| p.is_a(class, p.class_ids.get(n) ?? -1))
 }

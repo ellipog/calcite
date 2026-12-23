@@ -2,8 +2,8 @@ module jrt.format
 
 import java.categories.{combining_class}
 import jrt.base.{NULL, Ref, Thrown}
-import jrt.chars.{append_to, from_units, give, part, plain, points_of, push, sequence, shown, units_of, units_of_point}
-import jrt.classes.{BOOLEAN, BYTE, CHARACTER, DOUBLE, DUPLICATE_FORMAT_FLAGS_EXCEPTION, FLOAT, FORMATTER_CLOSED_EXCEPTION, FORMAT_FLAGS_CONVERSION_MISMATCH_EXCEPTION, ILLEGAL_FORMAT_ARGUMENT_INDEX_EXCEPTION, ILLEGAL_FORMAT_CODE_POINT_EXCEPTION, ILLEGAL_FORMAT_CONVERSION_EXCEPTION, ILLEGAL_FORMAT_FLAGS_EXCEPTION, ILLEGAL_FORMAT_PRECISION_EXCEPTION, ILLEGAL_FORMAT_WIDTH_EXCEPTION, INTEGER, LONG, MISSING_FORMAT_ARGUMENT_EXCEPTION, MISSING_FORMAT_WIDTH_EXCEPTION, NO_SUCH_METHOD_ERROR, SHORT, STRING_BUFFER, STRING_BUILDER, UNKNOWN_FORMAT_CONVERSION_EXCEPTION}
+import jrt.chars.{from_units, give, part, plain, points_of, push, sequence, shown, units_of, units_of_point}
+import jrt.classes.{BOOLEAN, BYTE, CHARACTER, DOUBLE, DUPLICATE_FORMAT_FLAGS_EXCEPTION, FLOAT, FORMATTABLE, FORMATTER, FORMAT_FLAGS_CONVERSION_MISMATCH_EXCEPTION, ILLEGAL_FORMAT_ARGUMENT_INDEX_EXCEPTION, ILLEGAL_FORMAT_CODE_POINT_EXCEPTION, ILLEGAL_FORMAT_CONVERSION_EXCEPTION, ILLEGAL_FORMAT_FLAGS_EXCEPTION, ILLEGAL_FORMAT_PRECISION_EXCEPTION, ILLEGAL_FORMAT_WIDTH_EXCEPTION, INTEGER, LONG, MISSING_FORMAT_ARGUMENT_EXCEPTION, MISSING_FORMAT_WIDTH_EXCEPTION, NO_SUCH_METHOD_ERROR, SHORT, STRING_BUILDER, UNKNOWN_FORMAT_CONVERSION_EXCEPTION}
 import jrt.data.{Data, Str}
 import jrt.locales.{default_locale, place_of}
 import jrt.object.{hash_of, text_of}
@@ -140,6 +140,9 @@ const PARENTHESES: i32 = 64
 const PREVIOUS: i32 = 128
 const FLAGS: str = "-#+ 0,(<"
 
+/// What can come after `%t`, as `jrt.format_dates` writes it.
+const DATE_LETTERS: str = "HIklMSLNpzZsQBbhAaCYyjmdeRTrDFc"
+
 struct Spec {
     /// The argument's number, or 0 for the next one.
     index: i32
@@ -149,6 +152,8 @@ struct Spec {
     /// In lower case.
     conversion: u8
     upper: bool
+    /// For `%t`, the letter after it.
+    date: u8 = 0
 }
 
 enum Piece {
@@ -165,6 +170,11 @@ impl Spec {
         return rune(if self.upper { self.conversion - 32 } else { self.conversion })
     }
 
+    // The one Java's messages call the conversion.
+    fn named(self) -> rune {
+        return rune(if self.date != 0 { self.date } else { self.conversion })
+    }
+
     // As Java writes a specifier in its messages, its flags in Java's order.
     fn text(self) -> String {
         var out = "%{flags_text(self.flags)}"
@@ -178,6 +188,9 @@ impl Spec {
             out.push_str(".{self.precision}")
         }
         out.push(self.letter())
+        if self.date != 0 {
+            out.push(rune(self.date))
+        }
         return out
     }
 }
@@ -271,11 +284,21 @@ fn read(vm: mut Vm, text: String) -> List<Piece> ! Thrown {
             fail unknown(mut vm, text, at)
         }
         let c = text.byte_at(at)
-        if (c == b't' or c == b'T') and at + 1 < text.len() {
-            fail vm.raise(NO_SUCH_METHOD_ERROR, "java.util.Formatter's %{text_byte(text, at)}{text_byte(text, at + 1)}")
-        }
         s.upper = c >= b'A' and c <= b'Z'
         s.conversion = if s.upper { c + 32 } else { c }
+        if s.conversion == b't' and at + 1 < text.len() {
+            at += 1
+            s.date = text.byte_at(at)
+            if s.date >= 0x80 or not DATE_LETTERS.contains(text_byte_lower(s.date)) {
+                fail vm.raise(UNKNOWN_FORMAT_CONVERSION_EXCEPTION, "Conversion = 't{first_rune(text[at..])}'")
+            }
+            at += 1
+            try no_precision(mut vm, s)
+            try refuse(mut vm, s, [ALTERNATE, PLUS, SPACE, ZERO, GROUP, PARENTHESES])
+            try need_width(mut vm, s, LEFT)
+            pieces.push(Piece.Item(s))
+            continue
+        }
         let known = if s.upper { "bhscxega" } else { "bhscdoxefga%n" }
         if c >= 0x80 or not known.contains(text_byte_lower(s.conversion)) {
             fail unknown(mut vm, text, at)
@@ -285,6 +308,13 @@ fn read(vm: mut Vm, text: String) -> List<Piece> ! Thrown {
         pieces.push(Piece.Item(s))
     }
     return pieces
+}
+
+fn first_rune(text: String) -> String {
+    for r in text.runes() {
+        return "{r}"
+    }
+    return String()
 }
 
 fn text_byte(text: String, at: usize) -> String {
@@ -361,7 +391,7 @@ fn no_precision(vm: mut Vm, s: Spec) ! Thrown {
 fn refuse(vm: mut Vm, s: Spec, flags: List<i32>) ! Thrown {
     for f in flags {
         if s.has(f) {
-            fail vm.raise(FORMAT_FLAGS_CONVERSION_MISMATCH_EXCEPTION, "Conversion = {rune(s.conversion)}, Flags = {flags_text(f)}")
+            fail vm.raise(FORMAT_FLAGS_CONVERSION_MISMATCH_EXCEPTION, "Conversion = {s.named()}, Flags = {flags_text(f)}")
         }
     }
 }
@@ -372,12 +402,20 @@ struct Style {
     language: String
     point: str
     group: str
+    locale: Ref
 }
 
 /// `String.format(locale, pattern, args)`. A null `locale` is one with nothing of its own, and null
 /// `args` make every argument null.
 pub fn format_text(vm: mut Vm, locale: Ref, pattern: Str, args: Ref) -> Str ! Thrown {
-    var style = Style { language: "", point: ".", group: "," }
+    var out = Str.new("")
+    try format_into(mut vm, locale, pattern, args, mut out)
+    return out
+}
+
+/// The same added to `out`, which has what comes before a mistake too.
+pub fn format_into(vm: mut Vm, locale: Ref, pattern: Str, args: Ref, out: mut Str) ! Thrown {
+    var style = Style { language: "", point: ".", group: ",", locale }
     if locale != NULL {
         let (language, country) = try place_of(vm, locale)
         style.language = language
@@ -386,7 +424,6 @@ pub fn format_text(vm: mut Vm, locale: Ref, pattern: Str, args: Ref) -> Str ! Th
         style.group = group
     }
     let count = if args == NULL { -1 } else { try vm.array_length(args) }
-    var out = Str.new("")
     // The last argument used, and the last that one without a number took.
     var last = -1
     var ordinary = -1
@@ -416,7 +453,6 @@ pub fn format_text(vm: mut Vm, locale: Ref, pattern: Str, args: Ref) -> Str ! Th
             },
         }
     }
-    return out
 }
 
 // With spaces up to the width.
@@ -449,8 +485,15 @@ fn written(vm: mut Vm, s: Spec, arg: Ref, style: Style) -> Str ! Thrown {
     let class = try vm.class_of(arg)
     return match s.conversion {
         b's' => {
+            if vm.is_a(arg, FORMATTABLE) {
+                return try its_own(mut vm, s, arg, style)
+            }
             try refuse(mut vm, s, [ALTERNATE])
             word(try shown(mut vm, arg), s, style)
+        },
+        b't' => {
+            let write = vm.write_date else fail vm.raise(NO_SUCH_METHOD_ERROR, "java.util.Formatter's {s.text()}, which none of the plugin's own texts has")
+            word(Str.new(try write(mut vm, s.date, arg, style.locale)), s, style)
         },
         b'b' => word(plain(if class != BOOLEAN or vm.peek_i(arg, 0) != 0 { "true" } else { "false" }), s, style),
         b'h' => {
@@ -475,6 +518,17 @@ fn written(vm: mut Vm, s: Spec, arg: Ref, style: Style) -> Str ! Thrown {
         b'd' | b'o' | b'x' => try integer(mut vm, s, arg, class, style),
         _ => try float(mut vm, s, arg, class, style),
     }
+}
+
+// What a `Formattable` writes to a `Formatter` it's given, with the flags as `FormattableFlags` has them.
+fn its_own(vm: mut Vm, s: Spec, arg: Ref, style: Style) -> Str ! Thrown {
+    let to = vm.new_with(STRING_BUILDER, Data.Text(Str.new("")))
+    let f = vm.new_object(FORMATTER)
+    vm.put_r(f, TARGET, to)
+    vm.put_r(f, FORMATTER_LOCALE, style.locale)
+    let flags = (if s.has(LEFT) { 1 } else { 0 }) | (if s.upper { 2 } else { 0 }) | (if s.has(ALTERNATE) { 4 } else { 0 })
+    try (vm.hooks.format_to)(mut vm, arg, f, flags, s.width, s.precision)
+    return try shown(mut vm, to)
 }
 
 fn wrong_type(vm: mut Vm, s: Spec, class: i32) -> Thrown {
@@ -711,10 +765,7 @@ fn float(vm: mut Vm, s: Spec, arg: Ref, class: i32, style: Style) -> Str ! Throw
         return signed(magnitude, "", negative, s, false)
     }
     if s.conversion == b'a' {
-        if s.precision >= 0 {
-            fail vm.raise(NO_SUCH_METHOD_ERROR, "java.util.Formatter's %a with a precision")
-        }
-        return signed(hex_digits(value), "0x", negative, s, true)
+        return signed(if s.precision < 0 { hex_digits(value) } else { hex_rounded(value, s.precision.max(1)) }, "0x", negative, s, true)
     }
     let d = digits_in(magnitude)
     var precision = if s.precision < 0 { 6 } else { s.precision }
@@ -763,6 +814,42 @@ fn hex_digits(v: f64) -> String {
     return "{whole}.{fraction[..end]}p{shown_power}"
 }
 
+// The same with `places` digits after the point, rounded to even.
+fn hex_rounded(v: f64, places: i32) -> String {
+    let bits = v.abs().to_bits()
+    if places >= 13 or bits == 0 {
+        let (mantissa, power) = hex_digits(v).split_once("p") ?? (String("0.0"), String("0"))
+        return "{mantissa.pad_end(usize.wrap(places) + 2, '0')}p{power}"
+    }
+    var power = i32.wrap(bits >> 52) - 1023
+    var whole = bits & 0xFFFFFFFFFFFFF
+    if power == -1023 {
+        // One too small to begin with a 1 is moved up until it does.
+        power = -1022
+        while whole >> 52 == 0 {
+            whole <<= 1
+            power -= 1
+        }
+    } else {
+        whole |= 1u64 << 52
+    }
+    let dropped = u32.wrap(13 - places) * 4
+    let half = 1u64 << (dropped - 1)
+    let rest = whole & ((1u64 << dropped) - 1)
+    whole >>= dropped
+    if rest > half or (rest == half and whole & 1 == 1) {
+        whole += 1
+    }
+    // Rounding up can carry into the digit before the point, which is a 2 then.
+    let kept = u32.wrap(places) * 4
+    if whole >> kept == 2 {
+        whole >>= 1
+        power += 1
+    }
+    let fraction = "{whole & ((1u64 << kept) - 1):x}"
+    return "{whole >> kept}.{fraction.pad_start(usize.wrap(places), '0')}p{power}"
+}
+
 //@ java/lang/String.format(Ljava/lang/String;[Ljava/lang/Object;)Ljava/lang/String;
 pub fn string_format(vm: mut Vm, pattern: Ref, args: Ref) -> Ref ! Thrown {
     let locale = try default_locale(mut vm)
@@ -781,86 +868,6 @@ pub fn formatted(vm: mut Vm, this: Ref, args: Ref) -> Ref ! Thrown {
     return try string_format(mut vm, this, args)
 }
 
-// `java.util.Formatter` itself, writing to a builder.
-
-const TARGET: usize = 0
-const FORMATTER_LOCALE: usize = 1
-
-//@ java/util/Formatter.<init>()V
-pub fn formatter_init(vm: mut Vm, this: Ref) ! Thrown {
-    try formatter_init_to(mut vm, this, NULL)
-}
-
-//@ java/util/Formatter.<init>(Ljava/util/Locale;)V
-pub fn formatter_init_in(vm: mut Vm, this: Ref, locale: Ref) ! Thrown {
-    try formatter_init_to_in(mut vm, this, NULL, locale)
-}
-
-//@ java/util/Formatter.<init>(Ljava/lang/Appendable;)V
-pub fn formatter_init_to(vm: mut Vm, this: Ref, target: Ref) ! Thrown {
-    let locale = try default_locale(mut vm)
-    try formatter_init_to_in(mut vm, this, target, locale)
-}
-
-//@ java/util/Formatter.<init>(Ljava/lang/Appendable;Ljava/util/Locale;)V
-pub fn formatter_init_to_in(vm: mut Vm, this: Ref, target: Ref, locale: Ref) ! Thrown {
-    var to = target
-    if to == NULL {
-        to = vm.new_with(STRING_BUILDER, Data.Text(Str.new("")))
-    } else if not vm.is_a(to, STRING_BUILDER) and not vm.is_a(to, STRING_BUFFER) {
-        let name = vm.class_name(try vm.class_of(to))
-        fail vm.raise(NO_SUCH_METHOD_ERROR, "a java.util.Formatter that writes to a {name}")
-    }
-    vm.put_r(this, TARGET, to)
-    vm.put_r(this, FORMATTER_LOCALE, locale)
-}
-
-fn open_target(vm: mut Vm, this: Ref) -> Ref ! Thrown {
-    if (try vm.get_i(this, 0)) != 0 {
-        fail Thrown.Ex(vm.new_object(FORMATTER_CLOSED_EXCEPTION))
-    }
-    return vm.peek_r(this, TARGET)
-}
-
-//@ java/util/Formatter.format(Ljava/lang/String;[Ljava/lang/Object;)Ljava/util/Formatter;
-pub fn formatter_format(vm: mut Vm, this: Ref, pattern: Ref, args: Ref) -> Ref ! Thrown {
-    let locale = try vm.get_r(this, FORMATTER_LOCALE)
-    return try formatter_format_in(mut vm, this, locale, pattern, args)
-}
-
-//@ java/util/Formatter.format(Ljava/util/Locale;Ljava/lang/String;[Ljava/lang/Object;)Ljava/util/Formatter;
-pub fn formatter_format_in(vm: mut Vm, this: Ref, locale: Ref, pattern: Ref, args: Ref) -> Ref ! Thrown {
-    let to = try open_target(mut vm, this)
-    let p = try sequence(mut vm, pattern)
-    let out = try format_text(mut vm, locale, p, args)
-    try append_to(mut vm, to, out)
-    return this
-}
-
-//@ java/util/Formatter.toString()Ljava/lang/String;
-pub fn formatter_to_string(vm: mut Vm, this: Ref) -> Ref ! Thrown {
-    let to = try open_target(mut vm, this)
-    let s = try shown(mut vm, to)
-    return give(mut vm, s)
-}
-
-//@ java/util/Formatter.out()Ljava/lang/Appendable;
-pub fn formatter_out(vm: mut Vm, this: Ref) -> Ref ! Thrown {
-    return try open_target(mut vm, this)
-}
-
-//@ java/util/Formatter.locale()Ljava/util/Locale;
-pub fn formatter_locale(vm: mut Vm, this: Ref) -> Ref ! Thrown {
-    _ = try open_target(mut vm, this)
-    return vm.peek_r(this, FORMATTER_LOCALE)
-}
-
-//@ java/util/Formatter.flush()V
-pub fn formatter_flush(vm: mut Vm, this: Ref) ! Thrown {
-    _ = try open_target(mut vm, this)
-}
-
-//@ java/util/Formatter.close()V
-pub fn formatter_close(vm: mut Vm, this: Ref) ! Thrown {
-    try vm.set_i(this, 0, 1)
-}
+/// Where a `java.util.Formatter` keeps what it writes to, and its locale. `jrt.formatters` has the rest of it.
+pub const TARGET: usize = 0
+pub const FORMATTER_LOCALE: usize = 1

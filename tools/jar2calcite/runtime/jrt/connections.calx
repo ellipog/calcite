@@ -1,0 +1,319 @@
+module jrt.connections
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.calendar.{civil, days_to, two}
+import jrt.classes.{CONNECTION_DEFAULTS, HASH_MAP, ILLEGAL_STATE_EXCEPTION, JAR_FILE, URL}
+import jrt.data.{Data}
+import jrt.jars.{jar_manifest as manifest_of, main_attributes}
+import jrt.maps.{unmodifiable_map}
+import jrt.net.{CONNECTED, C_URL, FOLLOWS_NONE, SENT, TEXT, USE_CACHES, field, got_header, open_url, pairs, set_request_property}
+import jrt.sources.{file_at, jar_path}
+import jrt.table.{Table}
+import jrt.vm.{Vm}
+import jrt.zips.{zip_entry, zip_init_text}
+
+// What's less often used of `URLConnection` and the two that extend it. `jrt.net` has the rest.
+
+const IF_MODIFIED: usize = 8
+const ALLOWS_ASKING: usize = 9
+/// Places in `CONNECTION_DEFAULTS`: what every new connection begins with. `FOLLOWS_NONE` is in `jrt.net`.
+const CACHES_NOTHING: usize = 0
+const ASKS_FIRST: usize = 2
+
+//@ java/net/URLConnection.getUseCaches()Z
+pub fn get_use_caches(vm: Vm, this: Ref) -> bool ! Thrown {
+    return (try vm.get_i(this, USE_CACHES)) != 0
+}
+
+//@ java/net/URLConnection.setDefaultUseCaches(Z)V
+pub fn set_default_use_caches(vm: mut Vm, this: Ref, v: bool) ! Thrown {
+    try vm.not_null(this)
+    let defaults = vm.single(CONNECTION_DEFAULTS)
+    vm.put_i(defaults, CACHES_NOTHING, if v { 0 } else { 1 })
+}
+
+//@ java/net/URLConnection.getDefaultUseCaches()Z
+pub fn get_default_use_caches(vm: mut Vm, this: Ref) -> bool ! Thrown {
+    try vm.not_null(this)
+    return vm.peek_i(vm.single(CONNECTION_DEFAULTS), CACHES_NOTHING) == 0
+}
+
+// For one scheme. Nothing is kept from one request to the next here, so all it changes is what's asked back.
+//@ java/net/URLConnection.setDefaultUseCaches(Ljava/lang/String;Z)V
+pub fn set_scheme_use_caches(vm: mut Vm, scheme: Ref, v: bool) ! Thrown {
+    let name = (try vm.text(scheme)).to_lower_root()
+    let defaults = vm.single(CONNECTION_DEFAULTS)
+    let had = vm.peek_r(defaults, 0)
+    let list = if had == NULL { String() } else { try vm.text(had) }
+    var all = list.split(" ").filter(|s| not s.is_empty() and s != name)
+    if not v {
+        all.push(name)
+    }
+    let text = vm.new_text(all.join(" "))
+    vm.put_r(defaults, 0, text)
+}
+
+//@ java/net/URLConnection.getDefaultUseCaches(Ljava/lang/String;)Z
+pub fn get_scheme_use_caches(vm: mut Vm, scheme: Ref) -> bool ! Thrown {
+    let name = (try vm.text(scheme)).to_lower_root()
+    let defaults = vm.single(CONNECTION_DEFAULTS)
+    let had = vm.peek_r(defaults, 0)
+    if had != NULL and (try vm.text(had)).split(" ").contains(name) {
+        return false
+    }
+    return vm.peek_i(defaults, CACHES_NOTHING) == 0
+}
+
+fn not_connected(vm: mut Vm, this: Ref) ! Thrown {
+    if (try vm.get_i(this, CONNECTED)) != 0 {
+        fail vm.raise(ILLEGAL_STATE_EXCEPTION, "Already connected")
+    }
+}
+
+//@ java/net/URLConnection.setAllowUserInteraction(Z)V
+pub fn set_allow_asking(vm: mut Vm, this: Ref, v: bool) ! Thrown {
+    try not_connected(mut vm, this)
+    vm.put_i(this, ALLOWS_ASKING, if v { 1 } else { 0 })
+}
+
+//@ java/net/URLConnection.getAllowUserInteraction()Z
+pub fn get_allow_asking(vm: Vm, this: Ref) -> bool ! Thrown {
+    return (try vm.get_i(this, ALLOWS_ASKING)) != 0
+}
+
+//@ java/net/URLConnection.setDefaultAllowUserInteraction(Z)V
+pub fn set_default_allow_asking(vm: mut Vm, v: bool) {
+    let defaults = vm.single(CONNECTION_DEFAULTS)
+    vm.put_i(defaults, ASKS_FIRST, if v { 1 } else { 0 })
+}
+
+//@ java/net/URLConnection.getDefaultAllowUserInteraction()Z
+pub fn get_default_allow_asking(vm: mut Vm) -> bool {
+    return vm.peek_i(vm.single(CONNECTION_DEFAULTS), ASKS_FIRST) != 0
+}
+
+// Dates in headers, such as `Tue, 05 Mar 2024 15:04:09 GMT`.
+
+const DAYS: [str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
+const MONTHS: [str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+
+pub fn header_date(millis: i64) -> String {
+    let c = civil(millis.floor_div(1000), 0)
+    return "{DAYS[usize.wrap(c.weekday)]}, {two(c.day)} {MONTHS[usize.wrap(c.month - 1)]} {c.year:04} {two(c.hour)}:{two(c.minute)}:{two(c.second)} GMT"
+}
+
+/// The three ways a date is written on the web, all in GMT, as milliseconds since 1970.
+pub fn read_header_date(text: String) -> i64? {
+    let words = text.replace(",", " ").replace("-", " ").split(" ").filter(|w| not w.is_empty())
+    if words.len() < 5 {
+        return none
+    }
+    // `Tue Mar  5 15:04:09 2024` has the month before the day, and the year last.
+    let is_old = MONTHS.any(|m| words[1] == m)
+    let (day_at, month_at, year_at, time_at): (usize, usize, usize, usize) = if is_old { (2, 1, 4, 3) } else { (1, 2, 3, 4) }
+    let day = i32.parse(words[day_at]) else return none
+    let month = MONTHS.position(|m| words[month_at] == m) else return none
+    var year = i64.parse(words[year_at]) else return none
+    if words[year_at].len() == 2 {
+        year += if year < 70 { 2000 } else { 1900 }
+    }
+    let clock = words[time_at].split(":")
+    if clock.len() != 3 or day < 1 or day > 31 {
+        return none
+    }
+    var seconds: i64 = 0
+    for part in clock {
+        let n = i64.parse(part) else return none
+        seconds = seconds * 60 + n
+    }
+    return some((days_to(year, i32.wrap(month) + 1, day) * 86400 + seconds) * 1000)
+}
+
+//@ java/net/URLConnection.setIfModifiedSince(J)V
+pub fn set_if_modified(vm: mut Vm, this: Ref, millis: i64) ! Thrown {
+    try not_connected(mut vm, this)
+    vm.put_l(this, IF_MODIFIED, millis)
+    if millis != 0 {
+        let name = vm.new_text("If-Modified-Since")
+        let date = vm.new_text(header_date(millis))
+        try set_request_property(mut vm, this, name, date)
+    }
+}
+
+//@ java/net/URLConnection.getIfModifiedSince()J
+pub fn get_if_modified(vm: Vm, this: Ref) -> i64 ! Thrown {
+    return try vm.get_l(this, IF_MODIFIED)
+}
+
+//@ java/net/URLConnection.getHeaderFieldInt(Ljava/lang/String;I)I
+//~ pausable
+pub fn header_int(vm: mut Vm, this: Ref, name: Ref, otherwise: i32) -> i32 ! Thrown {
+    let wanted = try vm.text(name)
+    let value = (try got_header(mut vm, this, wanted)) else return otherwise
+    return i32.parse(value) ?? otherwise
+}
+
+//@ java/net/URLConnection.getHeaderFieldLong(Ljava/lang/String;J)J
+//~ pausable
+pub fn header_long(vm: mut Vm, this: Ref, name: Ref, otherwise: i64) -> i64 ! Thrown {
+    let wanted = try vm.text(name)
+    let value = (try got_header(mut vm, this, wanted)) else return otherwise
+    return i64.parse(value) ?? otherwise
+}
+
+//~ pausable
+fn date_in(vm: mut Vm, this: Ref, name: String, otherwise: i64) -> i64 ! Thrown {
+    let value = (try got_header(mut vm, this, name)) else return otherwise
+    return read_header_date(value) ?? otherwise
+}
+
+//@ java/net/URLConnection.getHeaderFieldDate(Ljava/lang/String;J)J
+//~ pausable
+pub fn header_field_date(vm: mut Vm, this: Ref, name: Ref, otherwise: i64) -> i64 ! Thrown {
+    let wanted = try vm.text(name)
+    return try date_in(mut vm, this, wanted, otherwise)
+}
+
+//@ java/net/URLConnection.getDate()J
+//~ pausable
+pub fn get_date(vm: mut Vm, this: Ref) -> i64 ! Thrown {
+    return try date_in(mut vm, this, "Date", 0)
+}
+
+//@ java/net/URLConnection.getExpiration()J
+//~ pausable
+pub fn get_expiration(vm: mut Vm, this: Ref) -> i64 ! Thrown {
+    return try date_in(mut vm, this, "Expires", 0)
+}
+
+//@ java/net/URLConnection.getLastModified()J
+//~ pausable
+pub fn get_last_modified(vm: mut Vm, this: Ref) -> i64 ! Thrown {
+    return try date_in(mut vm, this, "Last-Modified", 0)
+}
+
+//@ java/net/URLConnection.getRequestProperties()Ljava/util/Map;
+pub fn get_request_properties(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try not_connected(mut vm, this)
+    let all = try pairs(vm, vm.peek_r(this, SENT))
+    var table = Table.new(false, -1)
+    var names: List<String> = []
+    for h in all {
+        if names.contains(h.name) {
+            continue
+        }
+        names.push(h.name.copy())
+        var values: List<Ref> = []
+        for other in all {
+            if other.name == h.name {
+                values.push(vm.new_text(other.value.copy()))
+            }
+        }
+        let list = vm.new_list(values)
+        let key = vm.new_text(h.name.copy())
+        _ = table.insert(h.name.java_hash(), key, list, false)
+    }
+    let map = vm.new_with(HASH_MAP, Data.Table(table))
+    return try unmodifiable_map(mut vm, map)
+}
+
+// Java's documentation says that these two do nothing since 1.3, and that the second gives null.
+//@ java/net/URLConnection.setDefaultRequestProperty(Ljava/lang/String;Ljava/lang/String;)V
+pub fn set_default_request_property(_name: Ref, _value: Ref) {
+}
+
+//@ java/net/URLConnection.getDefaultRequestProperty(Ljava/lang/String;)Ljava/lang/String;
+pub fn get_default_request_property(_name: Ref) -> Ref {
+    return NULL
+}
+
+const TYPES: str = "html text/html|htm text/html|txt text/plain|text text/plain|java text/plain|c text/plain|css text/css|csv text/csv|md text/markdown|markdown text/markdown|js text/javascript|json application/json|xml application/xml|pdf application/pdf|zip application/zip|jar application/java-archive|gz application/gzip|tar application/x-tar|png image/png|gif image/gif|jpg image/jpeg|jpeg image/jpeg|jpe image/jpeg|bmp image/bmp|svg image/svg+xml|webp image/webp|tif image/tiff|tiff image/tiff|wav audio/x-wav|au audio/basic|snd audio/basic|mp4 video/mp4|mpeg video/mpeg|mpg video/mpeg|mov video/quicktime|avi application/x-troff-msvideo"
+
+//@ java/net/URLConnection.guessContentTypeFromName(Ljava/lang/String;)Ljava/lang/String;
+pub fn type_from_name(vm: mut Vm, name: Ref) -> Ref ! Thrown {
+    let whole = try vm.text(name)
+    let text = whole[..whole.find("#") ?? whole.len()].copy()
+    let dot = text.find_last(".") else return NULL
+    let ending = text[dot + 1..].to_lower_root()
+    for entry in TYPES.split("|") {
+        if entry.starts_with("{ending} ") {
+            return vm.new_text(entry[ending.len() + 1..].copy())
+        }
+    }
+    return NULL
+}
+
+// `HttpURLConnection`.
+
+//@ java/net/HttpURLConnection.setFollowRedirects(Z)V
+pub fn set_follow_redirects(vm: mut Vm, v: bool) {
+    let defaults = vm.single(CONNECTION_DEFAULTS)
+    vm.put_i(defaults, FOLLOWS_NONE, if v { 0 } else { 1 })
+}
+
+//@ java/net/HttpURLConnection.getFollowRedirects()Z
+pub fn get_follow_redirects(vm: mut Vm) -> bool {
+    return vm.peek_i(vm.single(CONNECTION_DEFAULTS), FOLLOWS_NONE) == 0
+}
+
+//@ java/net/HttpURLConnection.usingProxy()Z
+pub fn using_proxy(vm: Vm, this: Ref) -> bool ! Thrown {
+    try vm.not_null(this)
+    return false
+}
+
+// `JarURLConnection`, for a file in one of the jars that are here.
+
+fn place(vm: mut Vm, this: Ref) -> (i32, String) ! Thrown {
+    let text = (try field(vm, try vm.get_r(this, C_URL), TEXT)) ?? ""
+    let found = file_at(vm, text) else fail vm.raise(ILLEGAL_STATE_EXCEPTION, "no jar for {text}")
+    return found
+}
+
+//@ java/net/JarURLConnection.getJarFile()Ljava/util/jar/JarFile;
+pub fn jar_file(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let (source, _) = try place(mut vm, this)
+    let jar = vm.new_object(JAR_FILE)
+    let where_at = jar_path(vm, source)
+    let path = vm.new_text(where_at)
+    try zip_init_text(mut vm, jar, path)
+    return jar
+}
+
+//@ java/net/JarURLConnection.getEntryName()Ljava/lang/String;
+pub fn jar_entry_name(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let (_, name) = try place(mut vm, this)
+    return if name.is_empty() { NULL } else { vm.new_text(name) }
+}
+
+//@ java/net/JarURLConnection.getJarFileURL()Ljava/net/URL;
+pub fn jar_file_url(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let (source, _) = try place(mut vm, this)
+    let url = vm.new_object(URL)
+    let folder = vm.host.server_folder().trim_suffix("/").copy()
+    let path = jar_path(vm, source)
+    try open_url(mut vm, url, "file:{folder}/{path}")
+    return url
+}
+
+//@ java/net/JarURLConnection.getJarEntry()Ljava/util/jar/JarEntry;
+pub fn jar_entry(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let name = try jar_entry_name(mut vm, this)
+    if name == NULL {
+        return NULL
+    }
+    let jar = try jar_file(mut vm, this)
+    return try zip_entry(mut vm, jar, name)
+}
+
+//@ java/net/JarURLConnection.getManifest()Ljava/util/jar/Manifest;
+pub fn jar_manifest(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let jar = try jar_file(mut vm, this)
+    return try manifest_of(mut vm, jar)
+}
+
+//@ java/net/JarURLConnection.getMainAttributes()Ljava/util/jar/Attributes;
+pub fn jar_main_attributes(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let manifest = try jar_manifest(mut vm, this)
+    return if manifest == NULL { NULL } else { try main_attributes(vm, manifest) }
+}
