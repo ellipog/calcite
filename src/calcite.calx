@@ -721,6 +721,41 @@ fn region_report(network: Network) -> String? {
     return if variable("CALCITE_REGION_REPORT") != none { network.live_actor_report() } else { none }
 }
 
+// The same report while the server runs, every `every` nanoseconds, with how long the ticks since
+// the last one took. A long run asks for it with more than 1 second in `CALCITE_REGION_REPORT`.
+struct RunningReport {
+    every: u64
+    next: u64
+    took: List<u64> = []
+}
+
+impl RunningReport {
+    fn asked(now: u64) -> RunningReport? {
+        let every = (u64.parse(variable("CALCITE_REGION_REPORT") ?? String()) ?? 0) * 1000000000
+        if every < 2000000000 {
+            return none
+        }
+        return some(RunningReport { every: every, next: now + every })
+    }
+
+    // Counts the tick that ended at `now` and took `took`, and gives the report if it's due.
+    fn tick(mut self, now: u64, took: u64, network: Network) -> String? {
+        self.took.push(took)
+        if now < self.next {
+            return none
+        }
+        self.next = now + self.every
+        self.took.sort()
+        let n = self.took.len()
+        let median = f64.nearest(self.took[n / 2]) / 1000000.0
+        let p99 = f64.nearest(self.took[n * 99 / 100]) / 1000000.0
+        let worst = f64.nearest(self.took[n - 1]) / 1000000.0
+        let times = "{n} ticks, median {median:.1} ms, p99 {p99:.1} ms, worst {worst:.1} ms"
+        self.took.clear()
+        return some("Region report: {times}, {network.live_actor_report() ?? "no live regions"}")
+    }
+}
+
 // A link replaying the input log at `path`, which fails if it can't be read or isn't one.
 fn replay_link(path: String) -> Link ! String {
     let bytes = match read(path) {
@@ -4018,6 +4053,7 @@ fn run(net: Net, network: mut Network, start: Instant, typed: own Receiver<Conso
     let start_now = unsafe { Instant.now() }.nanos_since(start)
     var next = start_now + network.tick_nanos()
     var overload = OverloadTracker.new(next)
+    var running_report = RunningReport.asked(start_now)
     var deadline: u64 = 0
     // The server thread's work since the last tick, and when the bar's next players and chunks
     // are due.
@@ -4556,6 +4592,9 @@ fn run(net: Net, network: mut Network, start: Instant, typed: own Receiver<Conso
                 network.lap(STEP_LOOP_END)
                 let done = unsafe { Instant.now() }.nanos_since(start)
                 network.tick_took(done - now)
+                if let r = mut running_report {
+                    if let report = r.tick(done, done - now, network) { info(mut out, report) }
+                }
                 if step == 0 {
                     network.end_tick_work(done)
                 }
@@ -4574,7 +4613,7 @@ fn run(net: Net, network: mut Network, start: Instant, typed: own Receiver<Conso
                 // The supervisor's hang guard hears the server ticks (CAL-1038), and the crash
                 // rig's directives are read.
                 restarter.beat(net, network)
-                restarter.crash_test(mut out)
+                restarter.crash_test(mut network, mut out)
                 // A stop typed into the console stops the server in the tick that runs it (D432).
                 if network.stopping() {
                     deadline = now + DRAIN_NS
