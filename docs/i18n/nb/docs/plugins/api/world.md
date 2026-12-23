@@ -456,7 +456,7 @@ Returnerer 0 når kallet lykkes.
 
 ## world_changes_read
 
-Leser en side av de lagrede endringene i en overvåket verden, eldste først, uten å bruke dem opp for andre plugins. Å be om endringer fra et nummer sier at denne pluginen er ferdig med dem før det; serveren glemmer dem når alle plugins som overvåker verdenen, er ferdige. Den lagrer høyst 262 144 endringer eller 32 MiB data og kaster de eldste utover det, som siden teller som tapt. Returnerer `not_found` for en verden pluginen ikke overvåker ennå, og `wrong_phase` i et kall som ikke kan lese verdenen.
+Leser en side av de lagrede endringene i en overvåket verden, eldste først, uten å bruke dem opp for andre plugins. Å be om endringer fra et nummer sier at denne pluginen er ferdig med dem før det; serveren glemmer dem når alle plugins som overvåker verdenen, er ferdige. Den lagrer høyst 262 144 endringer eller 32 MiB data og kaster de eldste utover det, som siden teller som tapt. En ny logg begynner når serveren starter, når verdenen lastes inn igjen, og når en plugin begynner å overvåke en verden ingen overvåket. Et nummer fra en tidligere logg gir en side fra den eldste endringen som er lagret, og 9 223 372 036 854 775 807 tapte, for ingen talte det som endret seg imellom. Returnerer `not_found` for en verden pluginen ikke overvåker ennå, og `wrong_phase` i et kall som ikke kan lese verdenen.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
@@ -469,7 +469,7 @@ int32_t calcite_v1_world_changes_read(uint64_t ctx, uint64_t world, int64_t from
 | Parameter | Type | Beskrivelse |
 | --- | --- | --- |
 | `world` | [`handle:world`](README.md#handles) | Verdenen. |
-| `from` | `i64` | Nummeret på den første endringen som skal leses, fra forrige side, eller 0 for den eldste. |
+| `from` | `i64` | Nummeret på den første endringen som skal leses, fra forrige side, eller 0 for den eldste, uten noe tapt. |
 | `most` | `i32` | Høyst så mange endringer, fra 1 til 16 384. En side er høyst 1 MiB, eller én større endring alene. |
 
 Resultat: `bytes`. Little-endian: `i64`-nummeret å lese videre fra, `i64`-nummeret til den første endringen her, antall tapte (`i64`), antall som venter (`i64`), og `i32`-antallene endringer og årsaker. Hver endring er 56 byte: spilltid `i64`, x, y, z `i32`, gammel og ny blokktilstand `u32`, plass `i32` eller -1, slag `i32` (0 en blokk, 1 blokkentitetsdata, 2 en plass, 3 en gjenstand som havner i verdenen, 4 tatt av en spiller, mob eller trakt, 5 slått sammen med en annen, 6 tapt, 7 en ramme, et maleri, et rustningsstativ, en båt, en gruvevogn eller en End-krystall satt opp, 8 en som er borte), indeksen `i32` til årsaken, lengdene `i32` på dataene før og etter, og 8 nullbyte. Hver årsak er årsaken `i32`, flagg `i32` (1 har en aktør, 2 har et sted), aktørens UUID som to `i64`, x, y, z `i32` den kom fra, og så entitetstypen og plugin-ID-en, hver med lengde `i32` og UTF-8. Deretter følger dataene før og etter for hver endring, i rekkefølge, som NBT. For en gjenstand er dataene før i stedet dens UUID og UUID-en til den den ble slått sammen med, eller nuller, hver som to `i64`, og dataene etter er stabelen. Årsakene er de i `world_guards_set`, samt 0 noe annet, 1 en spiller, 2 en plugin, 3 en kommando, med spilleren som kjørte den som aktør, 19 en trakt, 28 redstone, 29 en portal og 30 en gjenstand som lå for lenge. Type 7 og 8 gir entitetens UUID slik som en gjenstands, og enhetens data som etter.
