@@ -11,7 +11,7 @@ För pluginkatalogen och publiceringswebbplatsen, se [Drift av butiken](../../..
 
 ## Hot restart {#hot-restarts}
 
-En hot restart ersätter den körande servern med en ny process, ett nytt bygge eller samma, och spelarna förblir anslutna. De ser ingen laddningsskärm och får inte sina chunkar skickade igen. Världen stannar ett ögonblick, ungefär lika länge som en lagspik, och sedan fortsätter spelet.
+En hot restart ersätter den körande servern med en ny process, ett nytt bygge eller samma, och spelarna förblir anslutna. De ser ingen laddningsskärm och får inte sina chunkar skickade igen, om inte falska malmer (`hide-ores-decoys`) är på. Världen stannar ett ögonblick, ungefär lika länge som en lagspik, och sedan fortsätter spelet.
 
 Sätt att starta en:
 
@@ -119,6 +119,7 @@ En inställning som ändrats före omstarten, eller ett nytt bygge, kan betyda a
 | `bug-report-link` | Serverns länkar |
 | `resource-pack`, `resource-pack-sha1`, `resource-pack-id`, `resource-pack-prompt`, `require-resource-pack` | Det gamla paketet tas bort och det nya erbjuds. Att tacka nej till ett obligatoriskt paket kopplar bort spelaren, som vid inloggning |
 | `max-world-size`, världsgränsen | Världsgränsen |
+| `hide-ores`, `hide-ores-decoys`, `hide-ores-raycast`, `hide-ores-extra-blocks` | Sina chunkar igen, de närmaste först, lika mycket data som när de ansluter. Med `hide-ores-decoys` på händer det vid varje hot restart, eftersom varje process lägger ut sina egna falska malmer |
 | Taggar, recept och framsteg, från datapaket eller ett nytt bygge | Taggarna, recepten, receptboken och framstegen |
 | Allt annat i spelet | Spelarlistan, tid, väder, spawnpunkt, tickhastighet, hälsa, erfarenhet, effekter, attribut, boss bars, kommandon och inventarium skickas igen |
 
@@ -492,7 +493,17 @@ Om servern kraschar `crash-loop-limit` gånger inom `crash-loop-minutes`, 3 på 
 
 ### Häng {#hangs}
 
-En server som inte har tickat på `crash-hang-seconds`, 25 som standard, medan spelare är i spelet, dödas: först SIGQUIT, så att systemet kan behålla en kärndump, och sedan SIGKILL 2 sekunder senare, eller upp till en minut senare medan systemet skriver dumpen. Dess rapport är ”Watching Server”, som vakthundens, och den startas igen som vid varje krasch. En sekund före SIGQUIT frågar supervisorn servern vad varje dimensions chunkgenerator arbetar med och vad dimensionens läsningar och sparanden av chunkar väntar på, och rapporten listar svaren under ”Chunk generator”. Om SIGQUIT redan är aktuell när supervisorn börjar bevaka, som när `stop` skrivs till en server som hänger sig utan spelare i spelet, frågar den då, och SIGQUIT väntar upp till en sekund på svaret. Klienter ger upp en server efter 30 sekunders tystnad. En hot restart berättar för supervisorn att den kan ta upp till 150 sekunder, så att ett långsamt sparande inte tas för ett häng. Utan spelare i spelet, eller med `crash-hang-seconds=0`, lämnas häng till `max-tick-time`, som i vanilla. Efter att `stop` eller `/stop` skrivits i konsolen avslutar ett häng i stället supervisorn, även utan spelare i spelet: se [När servern kraschar](#when-the-server-crashes).
+En server som inte har tickat på `crash-hang-seconds`, 25 som standard, medan spelare är i spelet, dödas: först SIGQUIT, så att systemet kan behålla en kärndump, och sedan SIGKILL 2 sekunder senare, eller upp till en minut senare medan systemet skriver dumpen. Dess rapport är ”Watching Server”, som vakthundens, och den startas igen som vid varje krasch. En sekund före SIGQUIT frågar supervisorn servern vad den håller på med, och svaret kommer med i rapporten. Om SIGQUIT redan är aktuell när supervisorn börjar bevaka, som när `stop` skrivs till en server som hänger sig utan spelare i spelet, frågar den då, och SIGQUIT väntar upp till en sekund på svaret. Klienter ger upp en server efter 30 sekunders tystnad. En hot restart berättar för supervisorn att den kan ta upp till 150 sekunder, så att ett långsamt sparande inte tas för ett häng. Utan spelare i spelet, eller med `crash-hang-seconds=0`, lämnas häng till `max-tick-time`, som i vanilla. Efter att `stop` eller `/stop` skrivits i konsolen avslutar ett häng i stället supervisorn, även utan spelare i spelet: se [När servern kraschar](#when-the-server-crashes).
+
+Rapporten säger var servern fastnade, och det gör även den som `max-tick-time` skriver:
+
+- Efter felet kommer anropen som serverns tråd var i, det innersta först, vart och ett med fil och rad. Anrop i en plugin är också med.
+- ”Server thread” säger vad den arbetade med, till exempel en entitet, ett kommando eller en plugin, och hur mycket processortid den använde medan den undersöktes. Nästan ingen alls betyder att den väntade.
+- ”Chunk generator” och ”Light and entities” säger vad varje dimensions trådar hade kvar att göra och vad dess läsningar och sparanden av chunkar väntade på.
+- ”Calcite” har version och bygge, minne, trådar, inställningarna som påverkar hastigheten, avstånd, ändrade chunkar, vilka som spelade var, och plugins.
+- ”Thread Dump” har alla trådars anrop.
+
+Du kan lägga ut rapporten offentligt. Calcite skriver inga spelares adresser i den, inga sökvägar utanför serverns mapp och bara namnet på kommandon som någon skrivit. Däremot har den spelarnas namn och var de var, världens seed, som rapporterna i vanilla har, och i den från supervisorn de sista raderna som servern eller en plugin skrev till standard error. Om anropens namn inte hinner komma inom den sekunden står det i stället var i Calcites filer anropen i serverns tråd finns, tillsammans med bygg-ID:t som behövs för att slå upp dem.
 
 ### Inställningar för krascher {#crash-settings}
 

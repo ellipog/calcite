@@ -11,7 +11,7 @@ Para o diretório de plugins e o site de publicação, consulte o [guia de opera
 
 ## Reinícios sem queda {#hot-restarts}
 
-Um reinício sem queda troca o servidor em execução por um novo processo, com uma build nova ou a mesma, e os jogadores continuam conectados. Eles não veem tela de carregamento e não recebem os chunks de novo. O mundo para por um instante, mais ou menos o tempo de um pico de lag, e depois o jogo continua.
+Um reinício sem queda troca o servidor em execução por um novo processo, com uma build nova ou a mesma, e os jogadores continuam conectados. Eles não veem tela de carregamento e não recebem os chunks de novo, a não ser que os minérios falsos (`hide-ores-decoys`) estejam ativados. O mundo para por um instante, mais ou menos o tempo de um pico de lag, e depois o jogo continua.
 
 Formas de iniciar um:
 
@@ -119,6 +119,7 @@ Uma configuração alterada antes do reinício, ou uma build nova, pode fazer o 
 | `bug-report-link` | Os links do servidor |
 | `resource-pack`, `resource-pack-sha1`, `resource-pack-id`, `resource-pack-prompt`, `require-resource-pack` | O resource pack antigo é retirado e o novo é oferecido. Recusar um resource pack obrigatório desconecta o jogador, como no login |
 | `max-world-size`, a borda do mundo | A borda do mundo |
+| `hide-ores`, `hide-ores-decoys`, `hide-ores-raycast`, `hide-ores-extra-blocks` | Os chunks deles de novo, os mais próximos primeiro, tantos dados quanto ao entrar. Com `hide-ores-decoys` ativado, isso acontece em todo reinício sem queda, porque cada processo coloca os próprios minérios falsos |
 | Tags, receitas e conquistas, de datapacks ou de uma build nova | As tags, as receitas, o livro de receitas e as conquistas |
 | Qualquer outra coisa no jogo | A lista de jogadores, o horário, o clima, o spawn, a taxa de ticks, a vida, a experiência, os efeitos, os atributos, as boss bars, os comandos e o inventário são enviados de novo |
 
@@ -492,7 +493,17 @@ Se o servidor der crash `crash-loop-limit` vezes dentro de `crash-loop-minutes`,
 
 ### Travamentos {#hangs}
 
-Um servidor que não rodou ticks por `crash-hang-seconds`, 25 por padrão, enquanto há jogadores em jogo, é morto: primeiro com SIGQUIT, para que o sistema possa guardar um core dump, depois SIGKILL, 2 segundos mais tarde, ou até um minuto mais tarde enquanto o sistema escreve o dump. O crash report dele é "Watching Server", como o do watchdog, e ele é iniciado de novo como qualquer crash. Um segundo antes do SIGQUIT, o supervisor pergunta ao servidor no que o gerador de chunks de cada dimensão está trabalhando e o que as leituras e os salvamentos de chunks dela estão esperando, e o crash report lista as respostas em "Chunk generator". Se o SIGQUIT já estiver na hora quando o supervisor começa a vigiar, como quando `stop` é digitado para um servidor travado sem jogadores em jogo, ele pergunta nesse momento, e o SIGQUIT espera a resposta por até um segundo. Os clientes desistem de um servidor depois de 30 segundos de silêncio. Um reinício sem queda avisa ao supervisor que pode levar até 150 segundos, para que um salvamento lento não seja confundido com um travamento. Sem jogadores em jogo, ou com `crash-hang-seconds=0`, os travamentos ficam a cargo de `max-tick-time`, como no vanilla. Depois de `stop` ou `/stop` ser digitado no console, um travamento encerra o supervisor em vez disso, também sem jogadores em jogo: veja [Quando o servidor dá crash](#when-the-server-crashes).
+Um servidor que não rodou ticks por `crash-hang-seconds`, 25 por padrão, enquanto há jogadores em jogo, é morto: primeiro com SIGQUIT, para que o sistema possa guardar um core dump, depois SIGKILL, 2 segundos mais tarde, ou até um minuto mais tarde enquanto o sistema escreve o dump. O crash report dele é "Watching Server", como o do watchdog, e ele é iniciado de novo como qualquer crash. Um segundo antes do SIGQUIT, o supervisor pergunta ao servidor o que ele está fazendo, para o crash report. Se o SIGQUIT já estiver na hora quando o supervisor começa a vigiar, como quando `stop` é digitado para um servidor travado sem jogadores em jogo, ele pergunta nesse momento, e o SIGQUIT espera a resposta por até um segundo. Os clientes desistem de um servidor depois de 30 segundos de silêncio. Um reinício sem queda avisa ao supervisor que pode levar até 150 segundos, para que um salvamento lento não seja confundido com um travamento. Sem jogadores em jogo, ou com `crash-hang-seconds=0`, os travamentos ficam a cargo de `max-tick-time`, como no vanilla. Depois de `stop` ou `/stop` ser digitado no console, um travamento encerra o supervisor em vez disso, também sem jogadores em jogo: veja [Quando o servidor dá crash](#when-the-server-crashes).
+
+O crash report diz onde o servidor travou, assim como o que o `max-tick-time` escreve:
+
+- Depois da exceção vêm as chamadas em que a thread do servidor estava, a mais interna primeiro, cada uma com seu arquivo e linha. As de um plugin também aparecem.
+- "Server thread" diz no que ela estava trabalhando, como uma entidade, um comando ou um plugin, e quanto tempo de processador usou enquanto era observada. Quase nada quer dizer que ela estava esperando.
+- "Chunk generator" e "Light and entities" dizem o que faltava para as threads de cada dimensão fazerem e o que as leituras e os salvamentos de chunks dela estavam esperando.
+- "Calcite" traz a versão e a build, a memória, as threads, as configurações que afetam a velocidade, as distâncias, os chunks alterados, quem estava jogando e onde, e os plugins.
+- "Thread Dump" traz as chamadas de todas as threads.
+
+Você pode publicar o crash report. O Calcite não coloca nele o endereço de nenhum jogador nem caminhos fora da pasta do servidor, e de um comando que alguém digitou só coloca o nome. Ele tem os nomes dos jogadores e onde estavam, a seed do mundo, como os do vanilla, e no do supervisor as últimas linhas que o servidor ou um plugin escreveu na saída de erro padrão. Se os nomes das chamadas não chegarem dentro desse segundo, o crash report traz no lugar deles as posições das chamadas da thread do servidor nos arquivos do Calcite, com o ID da build necessário para consultá-las.
 
 ### Configurações para crashes {#crash-settings}
 
