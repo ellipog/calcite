@@ -355,6 +355,24 @@ fn list(ctx: RegionCtx) ! AbiError {
 
 As chamadas de dados de entidades de bloco e chunks exigem uma chamada comum de região e um chunk completo nela. As escritas são aplicadas após uma chamada bem-sucedida; as leituras veem os dados confirmados. O identificador retornado por `chunk_at` pode ser guardado entre chamadas. O de um evento de chunk só é válido durante o callback. Cada leitura verifica se o chunk continua totalmente carregado na região de quem fez a chamada. Leia o NBT do Anvil sem compressão com `scratch_read` e libere com `scratch_free`.
 
+## Mais sobre blocos, chunks e mundos {#more-about-blocks-chunks-and-worlds}
+
+Desde a API 1.21. A referência de cada chamada diz o que ela recebe, o que devolve e com que falha.
+
+| Chamada | Faz |
+| --- | --- |
+| [`block_table()`](api/id.md#block_table) | Todos os blocos com seus estados e as propriedades deles, para ler uma vez: com eles um plugin pode trabalhar sozinho com números de estado. |
+| [`block_facts()`](api/id.md#block_facts) | Como é cada estado de bloco, onde quer que esteja, para ler uma vez. |
+| [`block_look(world, pos, state)`](api/block.md#block_look) | O bioma, a luz, os sinais de redstone e o clima de um bloco, e se um estado poderia ficar ali. |
+| [`block_outline(state, x, z)`](api/block.md#block_outline) | O contorno de um estado de bloco, como o vê um jogador que olha para ele. |
+| [`block_drops(world, pos, state, how)`](api/block.md#block_drops) | O que um bloco soltaria se fosse quebrado, sem quebrá-lo. |
+| [`block_act(world, pos, act)`](api/block.md#block_act) | Faz algo com um bloco como o jogo faz, quando termina o passo que fez a chamada, em ordem com os blocos que a chamada coloca. |
+| [`feature_look(world, pos, feature)`](api/world.md#feature_look) | O que uma feature, como uma árvore, colocaria em um lugar, sem colocar. |
+| [`chunk_look(world, chunk_x, chunk_z, part)`](api/world.md#chunk_look) | Lê uma parte de como um chunk está agora, sem carregá-lo. |
+| [`chunk_layer(world, chunk_x, chunk_z, layer)`](api/world.md#chunk_layer) | Os blocos, os biomas ou a luz de um chunk carregado inteiro em uma só chamada. |
+| [`world_look(world, part)`](api/world.md#world_look) | Lê uma parte de um mundo carregado, contando o que esta chamada e as anteriores fizeram com ele. |
+| [`world_change(world, act)`](api/world.md#world_change) | Muda algo em um mundo carregado na barreira do tick, depois de uma chamada bem-sucedida. |
+
 ## Espelhar e girar uma seleção {#mirror-and-rotate-a-selection}
 
 `blocks_transform(box, states, mirror, rotation)` recebe os bytes que `blocks_read` deu para uma caixa, os espelha e depois os gira, e devolve bytes para `blocks_write`. Escadas, portas e similares giram junto com a caixa, como nas estruturas do vanilla. A chamada não muda nenhum bloco. As entidades de bloco e as entidades não estão nos bytes, então um baú sai vazio.
