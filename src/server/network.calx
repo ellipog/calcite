@@ -9988,6 +9988,9 @@ struct SimpleTriggerPlan {
     always: List<(usize, Listener)> = List<(usize, Listener)>()
     by_biome: Map<i32, List<(usize, Listener)>> = Map<i32, List<(usize, Listener)>>()
     complex_biomes: List<(usize, Listener, Shared<CachedCondition>)> = List<(usize, Listener, Shared<CachedCondition>)>()
+    // Those that read their chunk at once wherever the player is, in order, each with whether it's
+    // for its structures and not its biome (CAL-3051).
+    reads: List<(Listener, bool)> = List<(Listener, bool)>()
     by_dim_general: Map<String, List<(usize, Listener, Shared<CachedCondition>)>> = Map<String, List<(usize, Listener, Shared<CachedCondition>)>>()
     any_dim_general: List<(usize, Listener, Shared<CachedCondition>)> = List<(usize, Listener, Shared<CachedCondition>)>()
 }
@@ -33588,6 +33591,18 @@ impl Network {
         return some((cache.value.watch_entities.len(), cache.value.watch_players.len(), cache.value.watch_viewers.len()))
     }
 
+    /// For tests: what level `d`'s chunk cache holds, `Level.read_slots`, and the levels of
+    /// `UNKNOWN`'s tickets at the chunk `pos`.
+    pub fn chunk_reads_for_test(self, d: usize, pos: ChunkPos) -> (List<i64>, List<i32>) {
+        var levels = List<i32>()
+        for t in self.levels[d].dm.tickets.tickets_at(pos.pack()) {
+            if t.kind == TicketType.Unknown {
+                levels.push(t.level)
+            }
+        }
+        return (self.levels[d].read_slots(), levels)
+    }
+
     pub fn level_track_vis_gen_for_test(self, d: usize) -> u64 {
         return self.levels[d].track_vis_gen
     }
@@ -47330,11 +47345,15 @@ impl Network {
                             plan.by_biome.insert(want, List<(usize, Listener)>())
                         }
                         plan.by_biome[want].push((idx, key.copy()))
+                        plan.reads.push((key.copy(), false))
                     } else {
                         plan.complex_biomes.push((idx, key.copy(), entry.copy()))
                     }
                 },
-                PlayerCondition.General(_, _, want_dim, _, _) => {
+                PlayerCondition.General(_, _, want_dim, want_biome, needs_struct) => {
+                    if needs_struct and want_dim == none and want_biome == none {
+                        plan.reads.push((key.copy(), true))
+                    }
                     if let wd = want_dim {
                         if not plan.by_dim_general.contains(wd) {
                             plan.by_dim_general.insert(wd.copy(), List<(usize, Listener, Shared<CachedCondition>)>())
@@ -47374,6 +47393,10 @@ impl Network {
         matched_ord: mut List<(usize, Listener)>,
     ) {
         for (ord, key, entry) in list {
+            // The player no longer listens for one that's done, so it reads nothing (CAL-3051).
+            if has_muted and listens_no_more(con.player.advancements, key) {
+                continue
+            }
             if let PlayerCondition.General(reqs, condition, _, want_biome, needs_struct) = entry.value.player {
                 if let wb = want_biome {
                     if not biome_checked {
@@ -47390,15 +47413,9 @@ impl Network {
                 if needs_struct {
                     if not struct_checked {
                         struct_checked = true
-                        cur_no_structs = self.levels[d].has_no_any_structure_refs(bx, bz)
+                        cur_no_structs = self.levels[d].refers_to_no_structure(bx, by, bz)
                     }
                     if cur_no_structs {
-                        continue
-                    }
-                }
-                if has_muted {
-                    let mst = con.player.advancements.muted_at_state(key.at)
-                    if mst == 2u8 or (mst == 1u8 and con.player.advancements.is_muted(key)) {
                         continue
                     }
                 }
@@ -47494,7 +47511,23 @@ impl Network {
                     matched_ord.push((ord, key.copy()))
                 }
             }
-            if not plan.value.by_biome.is_empty() {
+            // The first of each that the player still listens for reads the chunk, so which comes
+            // first settles the order the server's thread remembers the two reads in (CAL-3051).
+            var asks_biome = false
+            for (key, structures) in plan.value.reads {
+                if has_muted and listens_no_more(con.player.advancements, key) {
+                    continue
+                }
+                if not structures {
+                    asks_biome = true
+                    break
+                }
+                if not struct_checked {
+                    struct_checked = true
+                    cur_no_structs = self.levels[d].refers_to_no_structure(bx, by, bz)
+                }
+            }
+            if asks_biome {
                 biome_checked = true
                 cur_loaded = self.levels[d].is_loaded(bx, by, bz)
                 if cur_loaded {
@@ -47640,7 +47673,7 @@ impl Network {
                 if needs_struct {
                     if not struct_checked {
                         struct_checked = true
-                        cur_no_structs = self.levels[d].has_no_any_structure_refs(bx, bz)
+                        cur_no_structs = self.levels[d].refers_to_no_structure(bx, by, bz)
                     }
                     if cur_no_structs {
                         continue
@@ -167168,6 +167201,15 @@ fn biome_location(condition: Tag, reqs: CondReqs) -> Tag? {
     return some(location.copy())
 }
 
+// Whether a player who starts with every criterion no longer listens for `key`, as it's done.
+fn listens_no_more(a: PlayerAdvancements, key: Listener) -> bool {
+    let state = a.muted_at_state(key.at)
+    return state == 2u8 or (state == 1u8 and a.is_muted(key))
+}
+
+// The dimension and the biome a condition asks the player to be in, and whether a structure is all
+// it asks for besides: then it can't hold where the player's chunk refers to none, and reads no
+// more than that to know. One that asks for anything else is worked out in full (CAL-3051).
 fn fast_location_filter(condition: Tag) -> (String?, String?, bool) {
     var want_dim: String? = none
     var want_biome: String? = none
@@ -167201,8 +167243,14 @@ fn fast_location_filter(condition: Tag) -> (String?, String?, bool) {
                     }
                 }
             }
-            if loc.contains("structures") {
-                needs_struct = true
+            if loc.contains("structures") and items.len() == 1 and p.len() == 1 {
+                var others = loc.len() - 1
+                for (key, _) in loc {
+                    if key == "dimension" or (key == "biomes" and want_biome != none) {
+                        others -= 1
+                    }
+                }
+                needs_struct = others == 0
             }
         }
     }
