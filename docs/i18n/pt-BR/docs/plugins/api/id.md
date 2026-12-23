@@ -119,3 +119,31 @@ int32_t calcite_v1_tag_entries(uint64_t ctx, uint32_t registry, const uint8_t* t
 | `tag` | `str` | A tag, como `minecraft:logs`, sem o `#`. |
 
 Resultado: `bytes`. Uma lista NBT com o ID de cada uma, na ordem da tag.
+
+## block_table
+
+Todos os blocos com seus estados e as propriedades deles, para ler uma vez: com eles um plugin pode trabalhar sozinho com números de estado. O número de um estado é o primeiro do bloco mais, para cada propriedade, a posição do valor vezes quantos estados as propriedades depois dela dão.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 380 | 1.21 | region, global, worldgen, net, storage, server | nenhuma | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_block_table(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+Resultado: `bytes`. Um composto NBT. Por bloco, na ordem dos IDs: `blocks` tem os nomes, as listas de inteiros `first` e `default` o primeiro estado e o padrão, `class` a posição em `classes` da classe Java que o vanilla tem para eles, e `starts`, que tem um a mais, onde as propriedades deles começam na lista de inteiros `of`. Ela tem posições em `properties`, uma lista de compostos com `name` e `values`. `states` é quantos estados existem.
+
+## block_facts
+
+Como é cada estado de bloco, onde quer que esteja, para ler uma vez.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 381 | 1.21 | region, global, worldgen, net, storage, server | nenhuma | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_block_facts(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+Resultado: `bytes`. Um composto NBT. Por estado: as listas de bytes `light`, `map_color` e `sound`, uma posição em `sounds`, a lista de inteiros `shape`, uma posição em `shapes`, e a lista de inteiros `flags`. Por bloco: `hardness`, `resistance`, `push_reaction` (0 normal, 1 é destruído, 2 bloqueia, 3 é ignorado, 4 só pode ser empurrado) e `item`. Uma forma é uma lista com o canto mais baixo e o mais alto de cada caixa, seis números por caixa. As marcas são 1 sólido, 2 substituível, 4 nada com que colidir, 8 um cubo inteiro com que colidir, 16 líquido, 32 a lava põe fogo nele, 64 conduz redstone, 128 atualizações aleatórias, 256 pode esconder as faces ao lado, 512 tem um fluido, 1024 tem uma entidade de bloco, 2048 não solta nada sem a ferramenta certa, 4096 diz ele mesmo se sufoca, e 8192 que sufoca. A partir do bit 14, seis bits cada: as faces, baixo, cima, norte, sul, oeste e leste, que seguram algo inteiro, algo no meio e algo rígido.

@@ -2752,4 +2752,20 @@ int32_t calcite_v1_menu_set_offers(uint64_t ctx, uint64_t player, const uint8_t*
     return t->menu_set_offers(t->host, ctx, player, offers_ptr, offers_len, show);
 }
 
+int32_t calcite_v1_block_table(uint64_t ctx, uint8_t* out_ptr, size_t out_cap) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 380u || (size_t)t->struct_size < offsetof(CalciteHostV1, block_table) + sizeof(t->block_table) || t->block_table == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->block_table(t->host, ctx, out_ptr, out_cap);
+}
+
+int32_t calcite_v1_block_facts(uint64_t ctx, uint8_t* out_ptr, size_t out_cap) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 381u || (size_t)t->struct_size < offsetof(CalciteHostV1, block_facts) + sizeof(t->block_facts) || t->block_facts == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->block_facts(t->host, ctx, out_ptr, out_cap);
+}
+
 #endif

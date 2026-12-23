@@ -4,10 +4,12 @@
 /// text that doesn't read; custom blocks' states while loading, before and after they're numbered,
 /// and once loading is over, with the shared codec and without it; property names and values a
 /// command reads unquoted, so each state's name reads back; then a plugin calling both at
-/// load, natively and on Wasmtime.
+/// load, natively and on Wasmtime; and `block_table` and `block_facts` (CAL-2839), from which a
+/// plugin names every state itself.
 module test.plugin_block_states
 
 import nbt.snbt.{parse}
+import nbt.tag.{Accounter, Tag, read_any}
 import plugin.abi_v1.{AbiHandle, CAP_REGISTRIES, CtxToken, FEATURES_ALL, HostV1, REGISTRY_BLOCK, SCOPE_REGION, STATUS_BAD_ARGUMENT, STATUS_CONFLICT, STATUS_NOT_FOUND, STATUS_OK, STATUS_WRONG_PHASE}
 import plugin.host.{Bindings, HostBox, collect_effects}
 import plugin.loader.{Notice}
@@ -300,6 +302,131 @@ fn empty_path(regs: Shared<Registries>) {
     }
 }
 
+// What `block_table` and `block_facts` answer through `host`, read.
+fn tables(host: mut dyn HostV1, ctx: CtxToken) -> (LinkedMap<String, Tag>, LinkedMap<String, Tag>) {
+    var out: List<LinkedMap<String, Tag>> = []
+    for which_one in 0..2 {
+        var bytes = List<u8>()
+        let status = if which_one == 0 { host.block_table(ctx, mut bytes) } else { host.block_facts(ctx, mut bytes) }
+        assert(status == STATUS_OK, "table {which_one}: {status}")
+        var at: usize = 0
+        var accounter = Accounter.unlimited()
+        let Tag.Compound(fields) = read_any(bytes, mut at, mut accounter)! else panic("table {which_one} is no compound")
+        var all: LinkedMap<String, Tag> = LinkedMap()
+        for (k, v) in fields { all.insert(k.copy(), v.copy()) }
+        out.push(all)
+    }
+    return (out[0].copy(), out[1].copy())
+}
+
+fn ints(of: LinkedMap<String, Tag>, field: str) -> List<i32> {
+    let Tag.IntArray(all) = of[String(field)] else panic("{field} is no int array")
+    return all.copy()
+}
+
+fn listed(of: LinkedMap<String, Tag>, field: str) -> List<Tag> {
+    let Tag.List(all) = of[String(field)] else panic("{field} is no list")
+    return all.copy()
+}
+
+// Every state named from the table alone, as `command_text` names it: a plugin that read it once
+// needs nothing more to work with states. And what a few states are like.
+fn whole_tables(regs: Shared<Registries>, states: StateCodec) {
+    var h = HostBox.new(String("demo"), 0, FEATURES_ALL)
+    var bindings = Bindings.empty(some(regs.copy()))
+    bindings.prepare_states()
+    _ = h.attach(bindings)
+    let ctx = h.begin(SCOPE_REGION, false, [])
+    var host = h.wasm_host()
+    let (blocks, facts) = tables(mut host, ctx)
+    h.end()
+    let names = listed(blocks, "blocks")
+    let first = ints(blocks, "first")
+    let default = ints(blocks, "default")
+    let starts = ints(blocks, "starts")
+    let of = ints(blocks, "of")
+    let properties = listed(blocks, "properties")
+    assert(blocks[String("states")] == Tag.Int(i32.wrap(STATE_COUNT)), "how many states there are")
+    var state = 0u32
+    for b in 0..names.len() {
+        let Tag.Str(block) = names[b] else panic("block {b} has no name")
+        assert(first[b] == i32.wrap(state), "{block} starts at {first[b]}, not {state}")
+        assert(u32.wrap(default[b]) == states.default_state(u32.wrap(b)), "{block}'s default is {default[b]}")
+        var all: List<(String, List<Tag>)> = []
+        var count = 1u32
+        for i in usize.wrap(starts[b])..usize.wrap(starts[b + 1]) {
+            let Tag.Compound(p) = properties[usize.wrap(of[i])] else panic("{block}'s property {i} is no compound")
+            let Tag.Str(called) = p[String("name")] else panic("{block}'s property {i} has no name")
+            let Tag.List(values) = p[String("values")] else panic("{block}'s property {called} has no values")
+            count *= u32.wrap(values.len())
+            all.push((called.copy(), values.copy()))
+        }
+        for at in 0..count {
+            var words: List<String> = []
+            var after = count
+            for (called, values) in all {
+                after /= u32.wrap(values.len())
+                let Tag.Str(v) = values[usize(at / after) % values.len()] else panic("{block}'s {called} has a value that isn't text")
+                words.push("{called}={v}")
+            }
+            let text = if words.is_empty() { block.copy() } else { "{block}[{words.join(",")}]" }
+            assert(text == states.command_text(state), "state {state}: {text}, not {states.command_text(state)}")
+            state += 1
+        }
+    }
+    assert(state == STATE_COUNT, "{state} states in the table")
+
+    let flags = ints(facts, "flags")
+    let Tag.ByteArray(light) = facts[String("light")] else panic("light is no byte array")
+    assert(flags.len() == usize(STATE_COUNT) and light.len() == flags.len() and ints(facts, "shape").len() == flags.len(), "each state has its facts")
+    let shapes = listed(facts, "shapes")
+    // The flags without the faces', the light, the hardness and how many boxes to collide with.
+    let want: [(str, i32, i8, f32, usize); 7] = [
+        ("minecraft:stone", 1 + 8 + 64 + 256 + 2048, 0, 1.5, 1),
+        ("minecraft:air", 2 + 4, 0, 0.0, 0),
+        ("minecraft:water", 2 + 4 + 16 + 512, 0, 100.0, 0),
+        ("minecraft:torch", 4, 14, 0.0, 0),
+        ("minecraft:chest", 1 + 32 + 256 + 1024, 0, 2.5, 1),
+        ("minecraft:oak_stairs", 1 + 32 + 256, 0, 2.0, 2),
+        ("minecraft:grass_block", 1 + 8 + 64 + 128 + 256, 0, 0.6, 1),
+    ]
+    for (block, bits, shine, hard, boxes) in want {
+        let b = states.blocks.parse(String(block))!
+        let s = usize(states.default_state(b))
+        assert(flags[s] & 0xFFF == bits, "{block}'s flags are {flags[s] & 0xFFF}, not {bits}")
+        assert(light[s] == shine, "{block}'s light is {light[s]}")
+        assert(listed(facts, "hardness")[usize(b)] == Tag.Float(hard), "{block}'s hardness")
+        let Tag.List(shape) = shapes[usize.wrap(ints(facts, "shape")[s])] else panic("{block}'s shape is no list")
+        assert(shape.len() == boxes * 6, "{block}'s shape has {shape.len()} numbers")
+    }
+    let stone = usize(states.default_state(states.blocks.parse(String("minecraft:stone"))!))
+    assert((flags[stone] >> 14) & 0x3FFFF == 0x3FFFF, "stone holds things up on every side")
+}
+
+// A custom block in both tables after vanilla's: its own blast resistance, and the rest from its
+// template.
+fn custom_tables(regs: Shared<Registries>) {
+    var h = HostBox.new(String("demo"), 1u64 << u64(CAP_REGISTRIES), FEATURES_ALL)
+    let state = h.attach(Bindings.empty(some(regs.copy())))
+    let ctx = h.begin_load()
+    var host = h.wasm_host()
+    var lamp = AbiHandle { raw: 0 }
+    let made = host.registry_register(ctx, REGISTRY_BLOCK, String("lamp"), def("\{template:\"minecraft:glass\",resistance:42.0f,properties:\{lit:[\"false\",\"true\"]\}\}"), mut lamp)
+    assert(made == STATUS_OK, "registering the lamp: {made}")
+    let (blocks, facts) = tables(mut host, ctx)
+    let names = listed(blocks, "blocks")
+    assert(names[names.len() - 1] == Tag.Str("demo:lamp"), "the lamp is the last block")
+    assert(blocks[String("states")] == Tag.Int(i32.wrap(STATE_COUNT + 2)), "two states more")
+    let flags = ints(facts, "flags")
+    assert(flags.len() == usize(STATE_COUNT) + 2, "{flags.len()} states have facts")
+    let resist = listed(facts, "resistance")
+    assert(resist[resist.len() - 1] == Tag.Float(42.0), "the lamp's blast resistance")
+    assert(listed(facts, "hardness")[resist.len() - 1] == Tag.Float(0.3), "the lamp is as hard as glass")
+    assert(flags[flags.len() - 1] & 256 == 0 and flags[flags.len() - 1] & 8 != 0, "the lamp is like glass")
+    _ = collect_effects(state, false)
+    h.end()
+}
+
 // What the states plugin logs loading, as `plugin_state_fixtures.STATES` says.
 fn expected_lines() -> List<String> {
     let bad = STATUS_BAD_ARGUMENT
@@ -365,9 +492,11 @@ fn exercise(root: String) {
     let states = codec_of(regs.copy())
     serialize_moved(states.copy())
     vanilla_states(regs.copy(), states.copy())
-    custom_states(regs.copy(), states)
+    custom_states(regs.copy(), states.copy())
     property_words(regs.copy())
-    empty_path(regs)
+    empty_path(regs.copy())
+    whole_tables(regs.copy(), states)
+    custom_tables(regs)
     let dir = join(root.copy(), "run")
     make_dir_all(dir.copy())!
     plugin_runs(dir, join(root, "plugins"))

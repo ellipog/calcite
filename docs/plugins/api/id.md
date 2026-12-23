@@ -119,3 +119,31 @@ int32_t calcite_v1_tag_entries(uint64_t ctx, uint32_t registry, const uint8_t* t
 | `tag` | `str` | The tag, such as `minecraft:logs`, without the `#`. |
 
 Result: `bytes`. An NBT list with the ID of each, in the tag's order.
+
+## block_table
+
+Every block with its states and their properties, to read once: with it a plugin can work with state numbers itself. A state's number is its block's first one plus, for each property, its value's place times the number of states the properties after it make.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 380 | 1.21 | region, global, worldgen, net, storage, server | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_block_table(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+Result: `bytes`. An NBT compound. By block, in ID order: `blocks` has their names, the int arrays `first` and `default` their first and default states, `class` the place in `classes` of vanilla's Java class for them, and `starts`, which has one more, where their properties start in the int array `of`. That has places in `properties`, a list of compounds with `name` and `values`. `states` is how many states there are.
+
+## block_facts
+
+What every block state is like, wherever it is, to read once.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 381 | 1.21 | region, global, worldgen, net, storage, server | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_block_facts(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+Result: `bytes`. An NBT compound. By state: the byte arrays `light`, `map_color` and `sound`, a place in `sounds`, the int array `shape`, a place in `shapes`, and the int array `flags`. By block: `hardness`, `resistance`, `push_reaction` (0 normal, 1 destroy, 2 block, 3 ignore, 4 push only) and `item`. A shape is a list of boxes' lowest and highest corners, six numbers each. The flags are 1 solid, 2 replaceable, 4 nothing to collide with, 8 a full cube to collide with, 16 liquid, 32 lava sets it on fire, 64 conducts redstone, 128 random ticks, 256 can hide faces next to it, 512 has a fluid, 1024 has a block entity, 2048 drops nothing without the right tool, 4096 says itself whether it suffocates, and 8192 that it does. From bit 14, six bits each: the faces, down, up, north, south, west and east, that hold up something whole, something in their middle, and something rigid.

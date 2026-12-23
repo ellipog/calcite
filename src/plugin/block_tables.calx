@@ -1,0 +1,210 @@
+/// Every block there is, as a plugin reads them in one go (CAL-2839): `block_table`, their states and
+/// properties, and `block_facts`, what each state is like. With those a plugin works with states by
+/// their numbers and asks the server nothing more about one, however many it goes through.
+module plugin.block_tables
+
+import nbt.tag.{Tag}
+import registry.builtin.{builtin_entries, builtin_names}
+import world.block_facts.{COLLISION_EMPTY, COLLISION_FULL_BLOCK, IGNITED_BY_LAVA, LIQUID, REDSTONE_CONDUCTOR, REPLACEABLE, SOLID, STURDY_FULL_SHIFT, block_classes, break_sound_names, class_names, destroy_speeds, explosion_resistances, fall_sound_names, hit_sound_names, items_of_blocks, needs_tool_blocks, own_suffocation, place_sound_names, place_sound_pitches, place_sound_volumes, push_reactions, state_facts, state_map_colors, state_place_sounds, step_sound_names}
+import world.block_flags.{BLOCK_ENTITY, CAN_OCCLUDE, FLUID, LIGHT_EMISSION_SHIFT, RANDOMLY_TICKING, state_flags}
+import world.collision_shapes.{BOX_FLOOR, BOX_UNIT}
+import world.movement_shapes.{shape_boxes, shape_starts, state_shapes}
+import world.states.{StateCodec}
+
+/// What a custom block's state is like where it isn't like its template's.
+pub struct OwnFacts {
+    pub template: u32
+    pub light: i32? = none
+    pub hardness: f32? = none
+    pub resistance: f32? = none
+}
+
+const FACT_REPLACEABLE: u32 = 2
+const FACT_NO_COLLISION: u32 = 4
+const FACT_FULL_COLLISION: u32 = 8
+const FACT_LIQUID: u32 = 16
+const FACT_LAVA_IGNITES: u32 = 32
+const FACT_CONDUCTOR: u32 = 64
+const FACT_RANDOM_TICKS: u32 = 128
+const FACT_OCCLUDES: u32 = 256
+const FACT_FLUID: u32 = 512
+const FACT_BLOCK_ENTITY: u32 = 1024
+const FACT_NEEDS_TOOL: u32 = 2048
+const FACT_OWN_SUFFOCATION: u32 = 4096
+const FACT_SUFFOCATES: u32 = 8192
+const FACT_STURDY_SHIFT: u32 = 14
+
+/// `block_table`'s answer: the blocks of `codec`.
+pub fn block_table(codec: StateCodec) -> Tag {
+    var names: List<String> = []
+    for b in 0..codec.blocks.len() { names.push(codec.blocks.name(b)) }
+    let classes = class_names()
+    let kinds = block_classes()
+    // A custom block runs `Block`'s own code.
+    let plain = classes.position(|c| c == "Block") ?? 0
+    var first: List<i32> = []
+    var default: List<i32> = []
+    var starts: List<i32> = []
+    var of: List<i32> = []
+    var class: List<i32> = []
+    var known: Map<u32, i32> = Map()
+    var properties: List<Tag> = []
+    for b in 0..names.len() {
+        let block = u32.wrap(b)
+        first.push(i32.wrap(codec.first_state(block)))
+        default.push(i32.wrap(codec.default_state(block)))
+        class.push(i32.wrap(if b < kinds.len() { usize(kinds[b]) } else { plain }))
+        starts.push(i32.wrap(of.len()))
+        for p in codec.props(block) {
+            if let had = known.get(p.id) {
+                of.push(had)
+                continue
+            }
+            var values: List<Tag> = []
+            for v in 0..p.count { values.push(Tag.Str(codec.value_name(p, v))) }
+            let at = i32.wrap(properties.len())
+            known.insert(p.id, at)
+            of.push(at)
+            properties.push(compound([("name", Tag.Str(codec.prop_name(p))), ("values", Tag.List(values))]))
+        }
+    }
+    starts.push(i32.wrap(of.len()))
+    return compound([
+        ("blocks", Tag.List(names.map(|n| Tag.Str(n.copy())))),
+        ("first", Tag.IntArray(first)),
+        ("default", Tag.IntArray(default)),
+        ("states", Tag.Int(i32.wrap(codec.total()))),
+        ("properties", Tag.List(properties)),
+        ("starts", Tag.IntArray(starts)),
+        ("of", Tag.IntArray(of)),
+        ("classes", Tag.List(classes.map(|c| Tag.Str(c.copy())))),
+        ("class", Tag.IntArray(class)),
+    ])
+}
+
+/// `block_facts`' answer. `extra` has the custom states after vanilla's, in order.
+pub fn state_table(codec: StateCodec, extra: List<OwnFacts>) -> Tag {
+    let facts = state_facts()
+    let flags = state_flags()
+    let colors = state_map_colors()
+    let sounds = state_place_sounds()
+    let shapes = state_shapes()
+    var mine: Map<u32, u32> = Map()
+    let pairs = own_suffocation()
+    for i in 0..pairs.len() / 2 { mine.insert(pairs[i * 2], pairs[i * 2 + 1]) }
+    let vanilla = facts.len()
+    let total = vanilla + extra.len()
+    var bits: List<i32> = []
+    var light: List<i8> = []
+    var color: List<i8> = []
+    var sound: List<i8> = []
+    var shape: List<i32> = []
+    bits.reserve(total)
+    light.reserve(total)
+    color.reserve(total)
+    sound.reserve(total)
+    shape.reserve(total)
+    for i in 0..total {
+        let from = if i < vanilla { i } else { usize(extra[i - vanilla].template) }
+        let f = facts[from]
+        let g = flags[from]
+        var b = f & SOLID
+        if f & REPLACEABLE != 0 { b |= FACT_REPLACEABLE }
+        if f & COLLISION_EMPTY != 0 { b |= FACT_NO_COLLISION }
+        if f & COLLISION_FULL_BLOCK != 0 { b |= FACT_FULL_COLLISION }
+        if f & LIQUID != 0 { b |= FACT_LIQUID }
+        if f & IGNITED_BY_LAVA != 0 { b |= FACT_LAVA_IGNITES }
+        if f & REDSTONE_CONDUCTOR != 0 { b |= FACT_CONDUCTOR }
+        if g & RANDOMLY_TICKING != 0 { b |= FACT_RANDOM_TICKS }
+        if g & CAN_OCCLUDE != 0 { b |= FACT_OCCLUDES }
+        if g & FLUID != 0 { b |= FACT_FLUID }
+        if g & BLOCK_ENTITY != 0 { b |= FACT_BLOCK_ENTITY }
+        if let says = mine.get(u32.wrap(from)) { b |= FACT_OWN_SUFFOCATION | (if says != 0 { FACT_SUFFOCATES } else { 0u32 }) }
+        // The three kinds of sturdy faces follow each other there too.
+        b |= ((f >> STURDY_FULL_SHIFT) & 0x3FFFF) << FACT_STURDY_SHIFT
+        bits.push(i32.wrap(b))
+        var emits = i32.wrap((g >> LIGHT_EMISSION_SHIFT) & 15)
+        if i >= vanilla { emits = extra[i - vanilla].light ?? emits }
+        light.push(i8.wrap(emits))
+        color.push(i8.wrap(colors[from]))
+        sound.push(i8.wrap(sounds[from]))
+        shape.push(i32(shapes[from]))
+    }
+    let speeds = destroy_speeds()
+    let resists = explosion_resistances()
+    let pushed = push_reactions()
+    let made = items_of_blocks()
+    let items = builtin_entries(builtin_names().position(|n| n == "item") ?? 0)
+    var hardness: List<Tag> = []
+    var resistance: List<Tag> = []
+    var push: List<i8> = []
+    var item: List<Tag> = []
+    let blocks = usize(codec.blocks.len())
+    for b in 0..blocks {
+        // A custom block's facts are its first state's.
+        let state = usize(codec.first_state(u32.wrap(b)))
+        let from = if b < speeds.len() { b } else { usize(codec.block_of(extra[state - vanilla].template)) }
+        var hard = speeds[from]
+        var resist = resists[from]
+        if state >= vanilla {
+            hard = extra[state - vanilla].hardness ?? hard
+            resist = extra[state - vanilla].resistance ?? resist
+        }
+        hardness.push(Tag.Float(hard))
+        resistance.push(Tag.Float(resist))
+        push.push(i8.wrap(pushed[from]))
+        item.push(Tag.Str(if b < made.len() { "minecraft:{items[usize(made[b])]}" } else { "minecraft:air" }))
+    }
+    for b in needs_tool_blocks() {
+        let first = usize(codec.first_state(b))
+        for i in first..first + usize(codec.state_count(b)) { bits[i] = i32.wrap(u32.wrap(bits[i]) | FACT_NEEDS_TOOL) }
+    }
+    var boxes: List<Tag> = []
+    let starts = shape_starts()
+    let numbers = shape_boxes()
+    for s in 0..starts.len() - 1 {
+        var one: List<Tag> = []
+        for i in usize(starts[s]) * 6..usize(starts[s + 1]) * 6 {
+            one.push(Tag.Double(f64(i32(numbers[i]) + BOX_FLOOR) / f64(BOX_UNIT)))
+        }
+        boxes.push(Tag.List(one))
+    }
+    let place = place_sound_names()
+    let break_names = break_sound_names()
+    let step = step_sound_names()
+    let hit = hit_sound_names()
+    let fall = fall_sound_names()
+    let volume = place_sound_volumes()
+    let pitch = place_sound_pitches()
+    var sets: List<Tag> = []
+    for s in 0..place.len() {
+        sets.push(compound([
+            ("volume", Tag.Float(volume[s])),
+            ("pitch", Tag.Float(pitch[s])),
+            ("break", Tag.Str(String(break_names[s]))),
+            ("step", Tag.Str(String(step[s]))),
+            ("place", Tag.Str(String(place[s]))),
+            ("hit", Tag.Str(String(hit[s]))),
+            ("fall", Tag.Str(String(fall[s]))),
+        ]))
+    }
+    return compound([
+        ("flags", Tag.IntArray(bits)),
+        ("light", Tag.ByteArray(light)),
+        ("map_color", Tag.ByteArray(color)),
+        ("sound", Tag.ByteArray(sound)),
+        ("sounds", Tag.List(sets)),
+        ("shape", Tag.IntArray(shape)),
+        ("shapes", Tag.List(boxes)),
+        ("hardness", Tag.List(hardness)),
+        ("resistance", Tag.List(resistance)),
+        ("push_reaction", Tag.ByteArray(push)),
+        ("item", Tag.List(item)),
+    ])
+}
+
+fn compound(fields: List<(str, Tag)>) -> Tag {
+    var out = JavaHashMap<String, Tag>()
+    for (name, value) in fields { out.insert(String(name), value.copy()) }
+    return Tag.Compound(out)
+}
