@@ -8,6 +8,7 @@ import protocol.common.{ChatVisibility, ClientInformation, HumanoidArm, Particle
 import protocol.play.{ON_GROUND, ServerboundClientTickEnd, ServerboundMovePlayerPos}
 import protocol.state.{State}
 import server.chunks.{ChunkSender, Chunks, Next, Spiral}
+import server.network.{TICK_READS_WAIT_NANOS}
 import std.crypto.{RsaKey}
 import test.support.hostile.{Rig, Vanilla, answer, chunks_received, load_vanilla_data, one_player, packet, stopped}
 import world.pos.{ChunkPos}
@@ -857,9 +858,11 @@ fn test_groups_coming_in(v: Vanilla, rsa: RsaKey) {
 
 // Alpha walks from 82 blocks away to 78, into view of four villagers, each in a minecart that alone isn't seen
 // from there. What Alpha was sent, with the walk `late` ticks after the tick their chunk's read comes in, the
-// same tick where it's 0, or before it.
-fn run_group_view_case(v: Vanilla, rsa: RsaKey, folder: String, enable_cache: bool, late: i32) -> ClientTrace {
-    let v_wide = with_broadcast_view(v, 10, 50)
+// same tick where it's 0, or before it. With `still`, Alpha stands still from there on.
+fn run_group_view_case(v: Vanilla, rsa: RsaKey, folder: String, enable_cache: bool, late: i32, still: bool) -> ClientTrace {
+    var v_wide = with_broadcast_view(v, 10, 50)
+    // As a server that isn't the rig's: each tick would wait 2 seconds for the read that's kept back.
+    v_wide.world.settings.entities_wait_ns = TICK_READS_WAIT_NANOS
     let (made, alpha) = one_player(v_wide, rsa, folder, String("Alpha"), true)
     var rig = made
     rig.server.see_cache_enabled = enable_cache
@@ -884,7 +887,9 @@ fn run_group_view_case(v: Vanilla, rsa: RsaKey, folder: String, enable_cache: bo
     begin_capture(mut rig, [alpha])
     for t in -3..6 {
         if t == 0 { rig.server.slow_entity_read_for_test(0, none) }
-        send_move(mut rig, alpha, (if t < late { 406.5 } else { 410.5 }) + f64((t + 3) % 2) * 0.01, -60.0, 4.5)
+        if t <= late or not still {
+            send_move(mut rig, alpha, (if t < late { 406.5 } else { 410.5 }) + f64((t + 3) % 2) * 0.01, -60.0, 4.5)
+        }
         rig.tick()
     }
     assert(rig.server.entity_reads_away_for_test(0) == 0, "the group's chunk wasn't read")
@@ -896,15 +901,17 @@ fn run_group_view_case(v: Vanilla, rsa: RsaKey, folder: String, enable_cache: bo
 // A player who comes into view of a group near the tick it's read is sent each of it once, with who rides, as
 // `sendPairingData` has them (CAL-2912). One who's there by the tick it's read gets each vehicle and then its
 // rider, as they're added, and then who rides each vehicle again, from its first `sendChanges`. One who comes
-// later gets them as the move goes over the server's map of entities, `entityMap`.
+// later gets them as the move goes over the server's map of entities, `entityMap`. One who's there and stands
+// still gets the vehicles too, though they alone aren't seen from there.
 fn test_coming_into_view_of_a_group(v: Vanilla, rsa: RsaKey) {
     let four = ["add_entity set_passengers add_entity set_passengers"; 4]
     let want = four.join(" ")
-    for late in -2..3 {
-        let cached = run_group_view_case(v, rsa, "cal1848-view-cached{late}", true, late)
-        let naive = run_group_view_case(v, rsa, "cal1848-view-naive{late}", false, late)
+    let cases = [(-2, true), (-2, false), (-1, false), (0, false), (1, false), (2, false)]
+    for (late, still) in cases {
+        let cached = run_group_view_case(v, rsa, "cal1848-view-cached{late}{still}", true, late, still)
+        let naive = run_group_view_case(v, rsa, "cal1848-view-naive{late}{still}", false, late, still)
         assert_trace_eq("view", cached, naive)
-        assert(cached.seen.len() == 8, "{late}: Alpha should have seen 4 minecarts and 4 villagers once, not {cached.seen.len()}")
+        assert(cached.seen.len() == 8, "{late}, still {still}: Alpha should have seen 4 minecarts and 4 villagers once, not {cached.seen.len()}")
         if late <= 0 {
             for i in 0usize..4 {
                 assert(cached.seen[2 * i + 1] == cached.seen[2 * i] + 1, "{late}: a minecart and its villager came as {cached.seen[2 * i]} and {cached.seen[2 * i + 1]}")
