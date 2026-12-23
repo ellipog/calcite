@@ -908,7 +908,7 @@ Retorna 0 se a operação for bem-sucedida.
 
 ## live_entity_hurt
 
-Fere uma entidade, como faz `hurtServer`.
+Fere uma entidade, como faz `hurtServer`. Os handlers de `entity_damage` de outros plugins podem alterá-lo ou cancelá-lo, quando as proteções deles não o recusam antes. Uma entidade de um tipo de um plugin recebe em vez disso o callback `hurt` dela.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
@@ -1504,7 +1504,7 @@ Retorna a quantidade. Os ticks.
 
 ## live_act
 
-Faz o que um jogador faria com uma pilha na mão, sem um jogador: usa-a, quebra um bloco ou golpeia uma entidade com ela. Os outros plugins não são consultados, não gera estatísticas nem progressos, o que mata não dá experiência, e não atrapalha um bloco que coloca. Um uso que leva tempo, como comer ou puxar um arco, só começa: responde 1 e a pilha como estava. O que um bloco quebrado ou uma criatura morta solta fica no mundo; `living_drops` vem depois da chamada.
+Faz o que um jogador faria com uma pilha na mão, sem um jogador: usa-a, quebra um bloco ou golpeia uma entidade com ela. Dos outros plugins, só os handlers de `entity_damage` e `entity_heal` são consultados, e o que as proteções deles negam a plugins fica como está: nesse caso responde 0 e a pilha como estava. Não gera estatísticas nem progressos, o que mata não dá experiência, e não atrapalha um bloco que coloca. Um uso que leva tempo, como comer ou puxar um arco, só começa: responde 1 e a pilha como estava. O que um bloco quebrado ou uma criatura morta solta fica no mundo; `living_drops` vem depois da chamada.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |

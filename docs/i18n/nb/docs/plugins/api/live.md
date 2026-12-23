@@ -908,7 +908,7 @@ Returnerer 0 når kallet lykkes.
 
 ## live_entity_hurt
 
-Skader en entitet, slik `hurtServer` gjør.
+Skader en entitet, slik `hurtServer` gjør. `entity_damage`-håndtererne til andre plugins kan endre eller avbryte det, når vernene deres ikke avviser det først. En entitet av en plugins type får `hurt`-callbacken sin i stedet.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
@@ -1504,7 +1504,7 @@ Returnerer antallet. Antall tick.
 
 ## live_act
 
-Gjør det en spiller ville gjort med en stabel i hånden, uten en spiller: bruker den, eller ødelegger en blokk eller slår en entitet med den. Andre plugins spørres ikke, ingen statistikk eller advancement kommer av det, det som drepes, gir ingen erfaring, og det står ikke i veien for en blokk det plasserer. Bruk som tar tid, som å spise eller spenne en bue, begynner bare: svaret er 1 og stabelen slik den var. Det en ødelagt blokk eller en drept mob dropper, ligger i verdenen, og `living_drops` kommer etter kallet.
+Gjør det en spiller ville gjort med en stabel i hånden, uten en spiller: bruker den, eller ødelegger en blokk eller slår en entitet med den. Av håndtererne til andre plugins spørres bare de for `entity_damage` og `entity_heal`, og det vernene deres holder plugins unna, blir som det er: da er svaret 0 og stabelen slik den var. Ingen statistikk eller advancement kommer av det, det som drepes, gir ingen erfaring, og det står ikke i veien for en blokk det plasserer. Bruk som tar tid, som å spise eller spenne en bue, begynner bare: svaret er 1 og stabelen slik den var. Det en ødelagt blokk eller en drept mob dropper, ligger i verdenen, og `living_drops` kommer etter kallet.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |

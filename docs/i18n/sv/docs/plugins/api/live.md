@@ -908,7 +908,7 @@ Returnerar 0 vid framgång.
 
 ## live_entity_hurt
 
-Skadar en entitet, som `hurtServer` gör.
+Skadar en entitet, som `hurtServer` gör. Andra pluginers hanterare av `entity_damage` kan ändra eller avbryta det, när deras skydd inte redan har vägrat det. En entitet av en plugins typ får sin `hurt`-callback i stället.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -1504,7 +1504,7 @@ Returnerar antalet. Tickarna.
 
 ## live_act
 
-Gör det som en spelare skulle göra med en stack i handen, utan en spelare: använder den, eller bryter ett block eller slår en entitet med den. Andra pluginer tillfrågas inte, ingen statistik och inga framsteg kommer av det, det som dödas ger ingen erfarenhet, och den står inte i vägen för ett block som den placerar. En användning som tar tid, som att äta eller spänna en båge, bara börjar: svaret är 1 och stacken som den var. Det som ett brutet block eller en dödad mobb släpper ligger i världen, och `living_drops` kommer efter anropet.
+Gör det som en spelare skulle göra med en stack i handen, utan en spelare: använder den, eller bryter ett block eller slår en entitet med den. Av andra pluginers hanterare tillfrågas bara de för `entity_damage` och `entity_heal`, och det som deras skydd håller pluginer borta från blir som det är: svaret är då 0 och stacken som den var. Ingen statistik och inga framsteg kommer av det, det som dödas ger ingen erfarenhet, och den står inte i vägen för ett block som den placerar. En användning som tar tid, som att äta eller spänna en båge, bara börjar: svaret är 1 och stacken som den var. Det som ett brutet block eller en dödad mobb släpper ligger i världen, och `living_drops` kommer efter anropet.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |

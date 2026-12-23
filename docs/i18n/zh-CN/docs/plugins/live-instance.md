@@ -362,7 +362,7 @@ fn add_cart(c: LiveCtx, kind: RegistryEntry, world: World, x: f64, y: f64, z: f6
 | `live_may_build`、`live_may_build_as`、`live_may_use` | 出生点保护、世界边界和其他插件的防护是否允许该玩家（或不在线的某人）更改方块，以及其游戏模式是否允许。 |
 | `live_guarded` | 其他插件的防护是否允许插件自己更改某位置的内容。 |
 
-玩家有两个句柄：自己的句柄，供 `live_player` 使用；以及其实体的句柄 `LivePlayer.entity`，供实体函数使用。插件要替玩家更改方块，而原版此前没有检查过时，请先调用 `live_may_build` 和 `live_may_use`。服务器不会为 `live_block_set` 检查这两者。不过，其他插件用 `world_guards_set` 对插件设防的内容会保持不变：在那里更改方块、实体或容器会返回 `conflict`，`live_block_set` 和 `live_block_break` 则返回 false。插件自己在那里的实体和方块实体仍可更改，但不能新增。
+玩家有两个句柄：自己的句柄，供 `live_player` 使用；以及其实体的句柄 `LivePlayer.entity`，供实体函数使用。插件要替玩家更改方块，而原版此前没有检查过时，请先调用 `live_may_build` 和 `live_may_use`。服务器不会为 `live_block_set` 检查这两者。不过，其他插件用 `world_guards_set` 对插件设防的内容会保持不变：在那里更改方块、实体或容器会返回 `conflict`，`live_block_set` 和 `live_block_break` 则返回 false，`live_act` 则什么也不做。插件自己在那里的实体和方块实体仍可更改，但不能新增。
 
 移动东西的插件在一次调用中取走，在另一次调用中给出，而被拒绝的可能只有前一次：位于受保护区域边缘的机器会把那里的箱子连同其中的全部物品复制一份，或每个 tick 都复制一次掉落在那里的物品。因此，在取走或给出任何东西之前，请先用 `live_guarded` 询问每个位置，并把受保护的内容当作不存在。插件无法更改任何内容的位置返回 2，只有其他位置受保护时返回 1，世界中没有任何内容受保护时返回 0，此时询问一次就够了。
 
