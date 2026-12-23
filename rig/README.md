@@ -1382,7 +1382,7 @@ calx test oracle/datagen/tests/test_calx_tables.calx
 CI ([`.github/workflows/rig.yml`](../.github/workflows/rig.yml)) runs what [`tools/ci_plan.calx`](../tools/ci_plan.calx) picks for the files a change touches, and reports as `Rig gate`. A pull request runs on Linux only, unless it has the `windows-ci` label, which adds Windows, or `full-ci`, which runs everything on both. Pushes to `main` run on both. The jobs run:
 
 - Calcite's tests (`calx src/test/run.calx`), the tests inside source files and the docs' examples;
-- the rig's own tests, above, and the data converter's, with `tools/run_rig_tests.calx`;
+- the rig's own tests, above, the data converter's and the CI planner's, with `tools/run_rig_tests.calx`;
 - the packets the tests send, read with vanilla's own codecs;
 - the score against the committed hashes, `calx rig/runner/rig.calx score --strict` (`P1.9`), with the pinned server jar, which the `registries` probe reads;
 - the lockstep check, `calx rig/lockstep.calx`, plain and with `--terrain` and `--portal-riders`, and on `main` with `--regroup` too, on Linux;
