@@ -758,6 +758,9 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
 | `how` | [`enum:Adoption`](types.md#adoption) | 否 | 交接方式。 |
+| `connection` | [`handle:connection`](README.md#handles) | 否 | 连接。 |
+| `address` | `str` | 否 | 客户端地址；使用代理时为转发的地址。 |
+| `transferred` | `bool` | 否 | 连接是否来自服务器转移。 |
 
 ## player_move
 
@@ -1552,6 +1555,14 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
 | `pos` | `block_pos` | 否 | 方块。 |
+
+## restart_handoff
+
+热重启即将保存世界，并把玩家交给新进程。最后一个插件的处理函数结束后才会调用 `on_unload`。处理函数所做的更改会被保存并带到新进程。处理函数从最后加载的插件开始依次运行。如果重启失败，本进程会继续运行，获准使用 `whole_world` 的插件会以自己的版本收到 `on_reload`。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 112 | 1.21 | global | 否 | `core` |
 
 ## menu_drag
 

@@ -758,6 +758,9 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | いいえ | プレイヤー。 |
 | `how` | [`enum:Adoption`](types.md#adoption) | いいえ | 引き継がれた方法。 |
+| `connection` | [`handle:connection`](README.md#handles) | いいえ | 接続。 |
+| `address` | `str` | いいえ | クライアントのアドレス。プロキシ経由では転送されたアドレス。 |
+| `transferred` | `bool` | いいえ | 転送による接続かどうか。 |
 
 ## player_move
 
@@ -1552,6 +1555,14 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | いいえ | プレイヤー。 |
 | `pos` | `block_pos` | いいえ | ブロック。 |
+
+## restart_handoff
+
+ホットリスタートがワールドを保存し、プレイヤーを新しいプロセスへ引き渡すところです。`on_unload` は、最後のプラグインのハンドラーが終わったあとに呼ばれます。ハンドラーが変更した内容は保存され、引き継がれます。ハンドラーは最後に読み込まれたプラグインから順に実行されます。再起動に失敗するとこのプロセスが続行し、`whole_world` を許可されたプラグインは自分のバージョンで `on_reload` を受け取ります。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 112 | 1.21 | global | いいえ | `core` |
 
 ## menu_drag
 

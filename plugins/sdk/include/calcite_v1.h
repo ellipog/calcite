@@ -560,6 +560,7 @@ extern "C" {
 #define CALCITE_V1_EVENT_PLAYER_DIG_ABORT 107u
 #define CALCITE_V1_EVENT_PLAYER_RELEASE_ITEM 108u
 #define CALCITE_V1_EVENT_PLAYER_STEP 109u
+#define CALCITE_V1_EVENT_RESTART_HANDOFF 112u
 #define CALCITE_V1_EVENT_MENU_DRAG 120u
 #define CALCITE_V1_EVENT_CREATIVE_SLOT 121u
 #define CALCITE_V1_EVENT_INVENTORY_CLOSE 122u
@@ -3323,8 +3324,8 @@ CALCITE_V1_IMPORT("world_entities") int32_t calcite_v1_world_entities(uint64_t c
  * the call staged for entities before it is done first. It stays done if the call then fails, and
  * sets off no plugin's events: the caller knows what it did. In an event's handler the server is
  * in the middle of a step, so there it's done as the step ends, and the answer is `{later: 1b}`.
- * An act whose name starts with `get_` only looks, so it answers there too. The acts are listed in
- * the entities guide. (ID 353)
+ * What a native plugin asks for always waits like that. An act whose name starts with `get_` only
+ * looks, so it answers there too. The acts are listed in the entities guide. (ID 353)
  */
 CALCITE_V1_IMPORT("entity_act") int32_t calcite_v1_entity_act(uint64_t ctx, uint64_t entity, const uint8_t* act_ptr, size_t act_len, const uint8_t* with_ptr, size_t with_len, uint8_t* out_ptr, size_t out_cap);
 /* Does something in a world at once, as `entity_act` does to an entity: `explode`, and `get_ray`,

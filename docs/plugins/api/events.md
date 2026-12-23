@@ -758,6 +758,9 @@ A hot restart carried a player over into this process. It comes in place of `pla
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | no | The player. |
 | `how` | [`enum:Adoption`](types.md#adoption) | no | How they came over. |
+| `connection` | [`handle:connection`](README.md#handles) | no | Their connection. |
+| `address` | `str` | no | The client's address, or the forwarded one behind a proxy. |
+| `transferred` | `bool` | no | Whether it came by a transfer. |
 
 ## player_move
 
@@ -1552,6 +1555,14 @@ A player's step is about to press a pressure plate down, to trample farmland or 
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | no | The player. |
 | `pos` | `block_pos` | no | The block. |
+
+## restart_handoff
+
+A hot restart is about to save the world and hand its players to the new process. `on_unload` comes after the last plugin's handler. What a handler changes is saved and carried over. Handlers run from the last plugin loaded to the first. If the restart fails, this process goes on, and a plugin granted `whole_world` gets `on_reload` with its own version.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 112 | 1.21 | global | no | `core` |
 
 ## menu_drag
 

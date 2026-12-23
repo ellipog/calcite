@@ -758,6 +758,9 @@ Un reinicio en caliente traspasó un jugador a este proceso. Este evento sustitu
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | no | El jugador. |
 | `how` | [`enum:Adoption`](types.md#adoption) | no | Cómo se realizó el traspaso. |
+| `connection` | [`handle:connection`](README.md#handles) | no | La conexión. |
+| `address` | `str` | no | La dirección del cliente, o la que reenvió el proxy. |
+| `transferred` | `bool` | no | Si la conexión se inició por una transferencia. |
 
 ## player_move
 
@@ -1552,6 +1555,14 @@ El paso de un jugador está a punto de hundir una placa de presión, pisotear ti
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | no | El jugador. |
 | `pos` | `block_pos` | no | El bloque. |
+
+## restart_handoff
+
+Un reinicio en caliente está a punto de guardar el mundo y entregar sus jugadores al proceso nuevo. `on_unload` llega después del manejador del último plugin. Lo que cambia un manejador se guarda y pasa al proceso nuevo. Los manejadores se ejecutan desde el último plugin cargado hasta el primero. Si el reinicio falla, este proceso continúa y un plugin que tiene `whole_world` recibe `on_reload` con su propia versión.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 112 | 1.21 | global | no | `core` |
 
 ## menu_drag
 
