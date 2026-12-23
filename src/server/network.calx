@@ -119,7 +119,7 @@ import server.fake_entities.{FakeEntities, ShownEntity}
 import server.type_displays.{Anchor as DisplayAnchor, AnchorKey as DisplayKey, Models as DisplayModels, TypeDisplays}
 import std.nbt.{Tag as PluginTag, encode_any as encode_plugin_tag}
 import world.entities.{CompactFalling, Enchanted, same_places, IsoMobLane, MobClaims, MobSight, run_iso_mob_lane, sight_of, Entity, DeferredEntityItem, FALLING}
-import plugin.abi_v1.{EVENT_CREATIVE_SLOT, EVENT_INVENTORY_CLOSE, EVENT_MENU_DRAG}
+import plugin.abi_v1.{EVENT_CREATIVE_SLOT, EVENT_INVENTORY_CLOSE, EVENT_ITEM_BREAK, EVENT_ITEM_DAMAGE, EVENT_ITEM_MEND, EVENT_MENU_DRAG, EVENT_SWAP_HANDS}
 import plugin.abi_v1.{EVENT_ITEM_PICKUP, EVENT_BLOCK_BREAK_CHECK, EVENT_BLOCK_BREAK_COMMITTED, EVENT_ITEM_PICKUP_COMMITTED}
 import plugin.abi_v1.{Abilities as PluginAbilities, ExperienceStatus as PluginExperienceStatus, FoodStatus as PluginFoodStatus, Merchant as PluginMerchant}
 import plugin.abi_v1.{ADOPTION_KEPT, ADOPTION_RECONFIGURED, ADOPTION_TRANSFERRED, CAPS_GRANTED, EVENT_HOT_RESTART_ADOPT, EVENT_PLAYER_JOIN, EVENT_TICK_END, EVENT_TICK_START, FEATURES_ALL, HANDLE_PLAYER, HANDLE_WORLD, Location as PluginLocation, PlayerInfo as DirectoryInfo, SCOPE_GLOBAL, SCOPE_REGION, STATUS_BAD_LAYOUT, Uuid as PluginUuid}
@@ -862,6 +862,23 @@ struct LootRoll {
     sequences: Sequences?
 }
 
+// What plugins have a player eat or drink (CAL-2835): the item, whether it's another than the one they
+// hold, and what's in their hand after it where one said.
+struct Eaten {
+    item: Tag
+    other: bool = false
+    leaves: bool = false
+    left: Tag? = none
+}
+
+// The item entity a player's drop is to be, made before plugins were asked about it (CAL-2835), by
+// the stack that's dropped, and whether it comes into the world.
+struct ReadyDrop {
+    stack: Tag
+    item: ItemEntity
+    spawns: bool
+}
+
 struct Wear {
     slot: usize
     stack: Tag
@@ -912,6 +929,7 @@ struct Connection {
     menu_number: i64 = 0
     menu_asked: i64 = 0
     close_reason: str = ""
+    ready_drops: List<ReadyDrop> = []
     mining_origin: MiningOrigin? = none
     mining_views: Box<MiningViews>? = none
     visibility: VisibilityLease = VisibilityLease()
@@ -3138,7 +3156,6 @@ impl LentChunks for ChunkLoads {
 struct MenuReads {
     at: u64
 }
-
 
 impl LentMenus for MenuReads {
     fn menu(self, player: u64) -> MenuView? {
@@ -53020,6 +53037,7 @@ impl Network {
                 if let s = stack {
                     // This packet creates a stack. A refusal must not credit one to a slot.
                     if self.drops_asked(con) {
+                        con.ready_drops.clear()
                         let offered = self.offered_drop(mut con, s, 0) else return true
                         self.drop_item(mut con, offered, true, false)
                     } else {
@@ -88134,6 +88152,34 @@ impl Network {
         return items.fits_in_save(stack, ENTITY_ITEM_DEPTH + passenger_depth)
     }
 
+    // `createItemStackToDrop(stack, false, thrown)` for the player `con`, out of the connections: the
+    // item entity, with its ID and its draws taken.
+    fn next_drop(mut self, con: mut Connection, stack: Tag, thrown: bool) -> ItemEntity? {
+        var thrower: (i64, i64)? = none
+        if let p = con.profile {
+            thrower = some((p.id.most, p.id.least))
+        }
+        var random = con.player.random.take() ?? LegacyRandom.new(self.entity_seed(con.player.entity_id))
+        let made = self.made_drop(con.player, mut random, thrower, stack, thrown)
+        con.player.random = some(random)
+        return made
+    }
+
+    // The item entity `e` with what plugins gave it, `given`, but for its stack, which the event has
+    // apart, and for which entity it is and where (CAL-2835).
+    fn shape_drop(mut self, e: mut ItemEntity, given: Tag) {
+        let Tag.Compound(wanted) = given else return
+        let Tag.Compound(saved) = e.saved() else return
+        var tag = saved
+        for (key, value) in wanted {
+            if key != "Item" and key != "UUID" and key != "id" and key != "Pos" { tag.insert(key.copy(), value.copy()) }
+        }
+        var lines = List<Entry>()
+        var shaped = e.copy()
+        if shaped.load_onto(tag, some(e.stack.copy()), mut lines) { e = shaped }
+        self.logs.extend(lines)
+    }
+
     // `createItemStackToDrop(stack, false, thrown)` for the player `con`, out of the connections,
     // then `addFreshEntity`: the item as it's made, `DROP_ANY`; for them alone to pick up at once,
     // `DROP_THEIRS`; or a fake one, `DROP_FAKE`, which no one can pick up and goes after a tick,
@@ -88165,11 +88211,20 @@ impl Network {
         if let p = con.profile {
             thrower = some((p.id.most, p.id.least))
         }
-        var random = con.player.random.take() ?? LegacyRandom.new(self.entity_seed(con.player.entity_id))
         let item = stack_item(some(stack.copy()))
         let count = count_of(stack.copy())
-        let made = self.made_drop(con.player, mut random, thrower, stack, thrown)
-        con.player.random = some(random)
+        var spawns = true
+        var made: ItemEntity? = none
+        if thrown and not con.ready_drops.is_empty() {
+            if let at = con.ready_drops.position(|r| r.stack.java_equals(marked)) {
+                let ready = con.ready_drops.remove(at)
+                spawns = ready.spawns
+                var told = ready.item
+                told.stack = stack.copy()
+                made = some(told)
+            }
+        }
+        if made == none { made = self.next_drop(mut con, stack, thrown) }
         let dropped = made else return
         var e = dropped
         if pick >= 0 {
@@ -88190,8 +88245,9 @@ impl Network {
             con.player.spin_drop_due = false
             con.player.spin_drop = some(id)
         }
-        // A dry run leaves it out, as no selector it runs may find what isn't a player (CAL-1685).
-        if self.dry == none {
+        // A dry run leaves it out, as no selector it runs may find what isn't a player (CAL-1685). So
+        // does a plugin that took it away.
+        if self.dry == none and spawns {
             self.add_item(d, e, some(con.player.entity_id))
             // The pairing with `con`, who's out of the connections, unless they're dead and out of
             // their level (D427).
@@ -98808,7 +98864,7 @@ impl Network {
         self.put_entities(d, es)
         // `ServerPlayer.take`: their menu's changes sent at once, `broadcastChanges` (D417).
         self.broadcast_menu(mut con)
-        let left = self.repair_with_xp(mut con, value)
+        let left = self.repair_with_xp(mut con, value, id)
         if left > 0 {
             self.gain_experience(mut con, left, "orb")
         }
@@ -98839,7 +98895,7 @@ impl Network {
     // that mends it with its slot, the player's random's pick, `getRandomItemWith`, mended by
     // as much as `amount` gives it, `modifyDurabilityToRepairFromXp`, as far as it's damaged, and
     // what's left of `amount` mending the next; what's left after, none once one's mended.
-    fn repair_with_xp(mut self, con: mut Connection, amount: i32) -> i32 {
+    fn repair_with_xp(mut self, con: mut Connection, amount: i32, orb: i32) -> i32 {
         if not self.items_ready() {
             return amount
         }
@@ -98888,8 +98944,29 @@ impl Network {
             some(t) => t.number_int() ?? 0,
             none => 0,
         }
-        let repair = if to_repair < damage { to_repair } else { damage }
-        let mended = with_damage(stack, damage - repair, items)
+        var repair = if to_repair < damage { to_repair } else { damage }
+        var lent = items
+        if repair > 0 and self.dry == none and self.plugins_listen(EVENT_ITEM_MEND) {
+            // How much of it plugins leave (CAL-2835).
+            self.items = some(lent)
+            let mended_slot = if at == 0 { usize.wrap(36 + con.player.selected) } else if at == 1 { 45usize } else { 10usize - at }
+            var fields = JavaHashMap<String, Tag>()
+            fields.insert(String("item"), bundle_unmarked(stack).0)
+            fields.insert(String("slot"), Tag.Int(plugin_slot_of(mended_slot)))
+            if orb >= 0 { fields.insert(String("orb"), Tag.Long(i64.wrap(mob_handle(orb)))) }
+            fields.insert(String("points"), Tag.Int(amount))
+            fields.insert(String("amount"), Tag.Int(repair))
+            let outcome = self.client_player_event(mut con, EVENT_ITEM_MEND, fields)
+            let back = self.items.take() else return amount
+            lent = back
+            if outcome.cancelled or not same_stack(live_stack(con, mended_slot), some(stack.copy())) {
+                self.items = some(lent)
+                return amount
+            }
+            if outcome.changed("amount") { repair = ((outcome.field("amount") ?? Tag.End).number_int() ?? 0).max(0).min(damage) }
+        }
+        let codecs = lent
+        let mended = with_damage(stack, damage - repair, codecs)
         let after_mended = if repair > 0 and at <= 5 and self.dry == none and self.plugins_listen(EVENT_PLAYER_ITEM_WEAR) { some(mended.copy()) } else { none }
         if at == 0 {
             // Mending changes the watched stack in place. Preserve its original
@@ -98909,7 +98986,7 @@ impl Network {
         } else {
             set_worn(mut con, at, mended)
         }
-        self.items = some(items)
+        self.items = some(codecs)
         if let repaired = after_mended {
             let menu_slot = if at == 0 { usize.wrap(36 + con.player.selected) } else if at == 1 { 45usize } else { 10usize - at }
             let after_damage = damage - repair
@@ -98921,7 +98998,7 @@ impl Network {
             }
             let remaining = amount - repair.wrapping_mul(amount) / to_repair
             if remaining > 0 {
-                return self.repair_with_xp(mut con, remaining)
+                return self.repair_with_xp(mut con, remaining, orb)
             }
         }
         return 0
@@ -109564,9 +109641,30 @@ impl Network {
     // they hold to what was in it, each as `setItemSlot` sets it, which tells them as an
     // `onEquipItem` (D376). The client's sent both slots as the menu's changes next go.
     fn swap_hands(mut self, con: mut Connection) {
+        let slot = usize.wrap(36 + con.player.selected)
+        if self.plugins_listen(EVENT_SWAP_HANDS) {
+            // What each hand is about to have, which a plugin can change (CAL-2835).
+            let main = con.player.inventory.menu_slot(slot)
+            let off = con.player.inventory.menu_slot(45)
+            var fields = JavaHashMap<String, Tag>()
+            if let s = off { fields.insert(String("main"), bundle_unmarked(s).0) }
+            if let s = main { fields.insert(String("off"), bundle_unmarked(s).0) }
+            let outcome = self.client_player_event(mut con, EVENT_SWAP_HANDS, fields)
+            if outcome.cancelled or con.closing or con.gone or not player_alive(con) or usize.wrap(36 + con.player.selected) != slot { return }
+            if not same_stack(con.player.inventory.menu_slot(slot), main) or not same_stack(con.player.inventory.menu_slot(45), off) { return }
+            if outcome.changed("main") or outcome.changed("off") {
+                hand_moving(mut con)
+                let now_off = if outcome.changed("off") { outcome.field("off") } else { main.copy() }
+                let now_main = if outcome.changed("main") { outcome.field("main") } else { off.copy() }
+                con.player.inventory.set_menu_slot(45, now_off.copy())
+                self.equip_sound(mut con, String("offhand"), off, now_off)
+                con.player.inventory.set_menu_slot(slot, now_main.copy())
+                self.equip_sound(mut con, String("mainhand"), main, now_main)
+                return
+            }
+        }
         // The stack held moves to the off hand whole (CAL-1308).
         hand_moving(mut con)
-        let slot = usize.wrap(36 + con.player.selected)
         let main = con.player.inventory.menu_slot(slot)
         let off = con.player.inventory.menu_slot(45)
         // A bundle's selected item goes with its stack (CAL-748).
@@ -109602,16 +109700,30 @@ impl Network {
         let menu = menu_identity(con)
         var fields = JavaHashMap<String, Tag>()
         fields.insert(String("item"), item.copy())
+        // The entity is made first, as Paper makes it, so its handlers know which it'll be (CAL-2835).
+        // The drop then takes this one, with the draws it would have made itself.
+        var ready = self.next_drop(mut con, item, true)
+        if let e = ready {
+            fields.insert(String("uuid"), Tag.Str(Uuid.new(e.body.uuid.0, e.body.uuid.1).to_string()))
+            fields.insert(String("nbt"), without_stack(e.saved()))
+            fields.insert(String("spawns"), Tag.Byte(1))
+        }
         let outcome = self.client_player_event(mut con, EVENT_ITEM_DROP, fields, drop_slots)
+        if outcome.changed("nbt") {
+            if let e = mut ready { self.shape_drop(mut e, outcome.field("nbt") ?? Tag.End) }
+        }
+        let spawns = (outcome.field("spawns") ?? Tag.Byte(1)) != Tag.Byte(0)
         if outcome.cancelled or con.gone or con.closing or not in_world(con) or not player_alive(con) or con.player.dim != d or con.player.teleport_id != teleport or con.player.mode != mode or con.player.selected != selected { return none }
         if menu_identity(con) != menu or (drop_slots != 0 and hand != con.player.inventory.hand_epoch) { return none }
         if outcome.changed("item") {
             let edited = outcome.field("item") else return none
             if not edited.java_equals(item) {
                 if is_empty_stack(edited) or not self.can_drop(edited) { return none }
+                if let e = ready { con.ready_drops.push(ReadyDrop { stack: edited.copy(), item: e, spawns: spawns }) }
                 return some(edited)
             }
         }
+        if let e = ready { con.ready_drops.push(ReadyDrop { stack: marked.copy(), item: e, spawns: spawns }) }
         return some(marked.copy())
     }
 
@@ -109619,6 +109731,7 @@ impl Network {
     // throw in order. A refusal discards the whole staged click, including its
     // crafting costs. Never overwrite an inventory edited by a handler.
     fn allow_menu_throws(mut self, con: mut Connection, fx: mut List<Effect>) -> bool {
+        con.ready_drops.clear()
         for i in 0..fx.len() {
             let stack = match fx[i] {
                 Effect.Thrown(item) => item.copy(),
@@ -109705,6 +109818,7 @@ impl Network {
             let marked = if pick >= 0 and all_gone { bundle_marked(stack, pick) } else { stack }
             if self.drops_asked(con) {
                 let source = 1u64 << u64.wrap(con.player.selected)
+                con.ready_drops.clear()
                 offered = self.offered_drop(mut con, marked, source)
                 if offered == none or not same_stack(con.player.inventory.menu_slot(slot), some(held.copy())) or con.player.inventory.bundle_pick(slot) != pick {
                     self.correct_drop(mut con)
@@ -110070,7 +110184,7 @@ impl Network {
         let values = self.levels[d].take_mining_xp(attempt.op, amount)
         if values.is_empty() { return false }
         for value in values {
-            let left = self.repair_with_xp(mut con, value)
+            let left = self.repair_with_xp(mut con, value, -1)
             if left > 0 { self.gain_experience(mut con, left, "mining") }
         }
         self.broadcast_menu(mut con)
@@ -112592,7 +112706,10 @@ impl Network {
     }
 
     fn mine_block(mut self, con: mut Connection, f: Facts, state: u32) {
-        let mining = self.mining(con, f, state)
+        var mining = self.mining(con, f, state)
+        if let wear = mining.wear.take() {
+            mining.wear = self.wear_allowed(mut con, wear, 1, true)
+        }
         if let wear = mining.wear {
             self.durability_changed(mut con, wear.stack, wear.left, wear.delta)
         }
@@ -112720,9 +112837,30 @@ impl Network {
     // `wear_at`, or where it `breaks` not, `hurtWithoutBreaking`'s wear, its damage at most one
     // under its most.
     fn wear_slot(mut self, con: mut Connection, slot: usize, worn: usize, amount: i32, breaks: bool) {
-        let wear = self.roll_wear(con, slot, amount, breaks) else return
+        let rolled = self.roll_wear(con, slot, amount, breaks) else return
+        let wear = self.wear_allowed(mut con, rolled, amount, breaks) else return
         self.durability_changed(mut con, wear.stack, wear.left, wear.delta)
         self.apply_wear(mut con, wear, worn, true)
+    }
+
+    // The wear plugins leave of `wear`, of `asked` before its enchantments (CAL-2835): none where one
+    // stops it, or where the stack isn't the one there any more.
+    fn wear_allowed(mut self, con: mut Connection, wear: own Wear, asked: i32, breaks: bool) -> Wear? {
+        if self.dry != none or wear.delta >= 0 or not self.plugins_listen(EVENT_ITEM_DAMAGE) { return some(wear) }
+        var fields = JavaHashMap<String, Tag>()
+        fields.insert(String("item"), bundle_unmarked(wear.stack).0)
+        fields.insert(String("slot"), Tag.Int(plugin_slot_of(wear.slot)))
+        fields.insert(String("amount"), Tag.Int(-wear.delta))
+        fields.insert(String("asked"), Tag.Int(asked))
+        let outcome = self.client_player_event(mut con, EVENT_ITEM_DAMAGE, fields)
+        if outcome.cancelled or not same_stack(live_stack(con, wear.slot), some(wear.stack.copy())) { return none }
+        if not outcome.changed("amount") { return some(wear) }
+        let amount = (outcome.field("amount") ?? Tag.End).number_int() ?? 0
+        if amount == 0 { return none }
+        let now = wear.damage + wear.delta
+        let most = wear.left + wear.damage
+        let damage = if breaks { now.saturating_add(amount) } else { now.saturating_add(amount).min(most - 1) }
+        return some(Wear { slot: wear.slot, stack: wear.stack, damage: damage, left: most.saturating_sub(damage), delta: now - damage })
     }
 
     fn roll_wear(mut self, con: Connection, slot: usize, amount: i32, breaks: bool) -> Wear? {
@@ -112753,6 +112891,13 @@ impl Network {
 
     fn apply_wear(mut self, con: mut Connection, wear: Wear, worn: usize, notify: bool) {
         let Wear { slot: slot, stack: stack, damage: damage, .. } = wear
+        if wear.left <= 0 and self.dry == none and self.plugins_listen(EVENT_ITEM_BREAK) {
+            var fields = JavaHashMap<String, Tag>()
+            fields.insert(String("item"), bundle_unmarked(stack).0)
+            fields.insert(String("slot"), Tag.Int(plugin_slot_of(slot)))
+            _ = self.client_player_event(mut con, EVENT_ITEM_BREAK, fields)
+            if not same_stack(live_stack(con, slot), some(stack.copy())) { return }
+        }
         let items = self.items.take() else return
         let damaged = with_damage(stack, damage, items)
         let track = self.dry == none and self.plugins_listen(EVENT_PLAYER_ITEM_WEAR)
@@ -150118,12 +150263,12 @@ impl Network {
             return true
         }
         if self.living_facts == none { return false }
-        if not self.allow_item_consumed(mut con, hand, held) {
+        let eaten = self.allow_item_consumed(mut con, hand, held) else {
             self.send_inventory(mut con)
             return false
         }
         let lf = self.living_facts.take() else return false
-        let left = self.consume_held(mut con, lf, held, c, after)
+        let left = self.eat_as_said(mut con, lf, eaten, c, after)
         self.living_facts = some(lf)
         set_held(mut con, hand, left)
         self.send_inventory(mut con)
@@ -150704,6 +150849,7 @@ impl Network {
         var offered: Tag? = none
         if not unmade[at] and self.drops_asked(con) {
             let source = if hand == 0 { u64.wrap(con.player.selected) } else { 40u64 }
+            con.ready_drops.clear()
             offered = self.offered_drop(mut con, whole_stack(items[at].copy()), 1u64 << source)
             if offered == none or not using_item(con) or used_hand(con) != hand or not same_stack(held_in(con, hand), some(held.copy())) or con.player.inventory.bundle_pick(slot) != pick {
                 self.correct_drop(mut con)
@@ -157351,10 +157497,15 @@ impl Network {
         } else {
             none
         }
-        if consumable != none and self.living_facts != none and not self.allow_item_consumed(mut con, hand, used) {
-            self.stop_using(mut con)
-            self.send_inventory(mut con)
-            return
+        var eaten = Eaten { item: used.copy() }
+        if consumable != none and self.living_facts != none {
+            if let said = self.allow_item_consumed(mut con, hand, used) {
+                eaten = said
+            } else {
+                self.stop_using(mut con)
+                self.send_inventory(mut con)
+                return
+            }
         }
         let me = con.player.entity_id
         self.send(mut con, ClientboundEntityEvent { entity_id: me, event: 9i8 }, State.Play)
@@ -157380,7 +157531,7 @@ impl Network {
             return
         }
         let last_use = not con.player.abilities.instabuild and count_of(used.copy()) <= 1
-        let left = self.consume_held(mut con, lf, used, c, true)
+        let left = self.eat_as_said(mut con, lf, eaten, c, true)
         self.living_facts = some(lf)
         set_held(mut con, hand, left)
         if last_use {
@@ -157390,16 +157541,46 @@ impl Network {
         self.flush_effect_writes_with(mut con)
     }
 
-    fn allow_item_consumed(mut self, con: mut Connection, hand: i32, stack: Tag) -> bool {
-        if not self.plugins_listen(EVENT_ITEM_CONSUMED) { return true }
+    // What the player eats or drinks of `stack`, as plugins leave it, none where one stops it.
+    fn allow_item_consumed(mut self, con: mut Connection, hand: i32, stack: Tag) -> Eaten? {
+        var eaten = Eaten { item: stack.copy() }
+        if not self.plugins_listen(EVENT_ITEM_CONSUMED) { return some(eaten) }
         let lent = self.lend_player(con)
-        if not lent { return true }
+        if not lent { return some(eaten) }
         var fields = JavaHashMap<String, Tag>()
         fields.insert(String("player"), Tag.Long(i64.wrap(plugin_player(con))))
         fields.insert(String("item"), stack.copy())
+        fields.insert(String("hand"), Tag.Int(hand))
         let outcome = self.slot_event(con.conn.slot(), EVENT_ITEM_CONSUMED, fields, true)
         self.take_lent(mut con, lent)
-        return not outcome.cancelled and same_stack(held_in(con, hand), some(stack.copy()))
+        if outcome.cancelled or not same_stack(held_in(con, hand), some(stack.copy())) { return none }
+        if outcome.changed("item") {
+            if let other = outcome.field("item") {
+                eaten.other = not other.java_equals(stack)
+                eaten.item = other
+            }
+        }
+        if outcome.changed("replacement") {
+            if let given = outcome.field("replacement") {
+                eaten.leaves = true
+                eaten.left = if is_empty_stack(given) { none } else { some(given) }
+            }
+        }
+        return some(eaten)
+    }
+
+    // `consume_held` of what plugins had them eat, and what's in their hand after it. Another item has
+    // its own effects, or none if it can't be eaten.
+    fn eat_as_said(mut self, con: mut Connection, lf: LivingFacts, eaten: Eaten, c: Consumable, after: bool) -> Tag? {
+        var left: Tag? = none
+        if eaten.other {
+            let tag = self.stack_component(eaten.item.copy(), String("minecraft:consumable"))
+            let its = if let t = tag { read_consumable(t) } else { none }
+            left = if let mine = its { self.consume_held(mut con, lf, eaten.item, mine, after) } else { some(eaten.item.copy()) }
+        } else {
+            left = self.consume_held(mut con, lf, eaten.item, c, after)
+        }
+        return if eaten.leaves { eaten.left.copy() } else { left }
     }
 
     // `Consumable.emitParticlesAndSounds` of what the player uses up, `c`, with `count` particles
@@ -167651,6 +167832,23 @@ fn taken_recipe(fx: List<Effect>) -> (usize, String)? {
         if let Effect.Crafted(used, _) = fx[i] { return some((i, used.id.copy())) }
     }
     return none
+}
+
+// The slot of a player's inventory, as plugins number it, that a menu's slot of it is, or -1 for the
+// cursor (CAL-2835).
+fn plugin_slot_of(n: usize) -> i32 {
+    if n >= 36 and n <= 44 { return i32.wrap(n) - 36 }
+    if n >= 9 and n < 36 { return i32.wrap(n) }
+    if n >= 5 and n <= 8 { return 44 - i32.wrap(n) }
+    return if n == 45 { 40 } else { -1 }
+}
+
+// What an item entity saves but for its stack.
+fn without_stack(saved: Tag) -> Tag {
+    let Tag.Compound(m) = saved else return saved.copy()
+    var rest = m.copy()
+    _ = rest.remove("Item")
+    return Tag.Compound(rest)
 }
 
 // The number plugins know the menu a player has open by, 0 for their own (CAL-2835).

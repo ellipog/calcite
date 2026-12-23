@@ -259,6 +259,9 @@ En spiller er i ferd med å kaste et item. Avbryter du, blir det der det var. I 
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
 | `item` | `item` | ja | Stabelen som ble kastet. |
+| `uuid` | `str` | nei | UUID-en gjenstandsenheten kommer til å ha. Den er ikke i verdenen ennå. Valgfritt. |
+| `nbt` | `nbt` | ja | Det den enheten kommer til å lagre, slik `entity_nbt_read` ville gitt det, men uten stabelen. Endringer flettes inn i den når den kommer til verden. `id`, `UUID` og `Pos` kan ikke endres. Valgfritt. |
+| `spawns` | `bool` | ja | Sett til usann for å la stabelen forsvinne: den går ut av inventaret, og ingenting kommer til verden. Avbryting går foran. Valgfritt. |
 
 ## item_pickup
 
@@ -285,7 +288,9 @@ En spiller har spist eller drukket ferdig. Avbryter du, beholder spilleren iteme
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
-| `item` | `item` | nei | Stabelen. |
+| `item` | `item` | ja | Stabelen. En annen spises i stedet, og det som er igjen av den, havner i hånden. |
+| `hand` | [`enum:Hand`](types.md#hand) | nei | Hånden den er i. Valgfritt. |
+| `replacement` | `item` | ja | Det som er i den hånden etterpå, hvis det skal være noe annet enn vanlig. Valgfritt. |
 
 ## inventory_click
 
@@ -1269,3 +1274,64 @@ En spiller lukket sitt eget inventar, før det som ligger i håndverksrutenettet
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
+
+## swap_hands
+
+En spiller bytter det de holder, med det i den andre hånden.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 123 | 1.21 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
+| `main` | `item` | ja | Det som kommer i hovedhånden, utelatt for ingenting. Valgfritt. |
+| `off` | `item` | ja | Det som kommer i den andre hånden, utelatt for ingenting. Valgfritt. |
+
+## item_damage
+
+En gjenstand en spiller bruker eller har på seg, er i ferd med å slites.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 124 | 1.21 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
+| `item` | `item` | nei | Stabelen, før det. |
+| `slot` | `i32` | nei | Plassen i inventaret til spilleren, eller -1 for pekeren. |
+| `amount` | `i32` | ja | Hvor mye holdbarhet den mister. |
+| `asked` | `i32` | nei | Hvor mye den ville mistet uten fortryllelsene sine. |
+
+## item_break
+
+En gjenstand en spiller bruker eller har på seg, er utslitt og i ferd med å gå i stykker.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 125 | 1.21 | region | nei | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
+| `item` | `item` | nei | Stabelen. |
+| `slot` | `i32` | nei | Plassen i inventaret til spilleren, eller -1 for pekeren. |
+
+## item_mend
+
+Erfaring er i ferd med å reparere en gjenstand en spiller holder eller har på seg. Avbryting lar gjenstanden være, og spilleren får all erfaringen.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 126 | 1.21 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
+| `item` | `item` | nei | Stabelen, før det. |
+| `slot` | `i32` | nei | Plassen i inventaret til spilleren. |
+| `orb` | [`handle:entity`](README.md#handles) | nei | Erfaringskulen, utelatt for erfaring fra utvinning. Valgfritt. |
+| `points` | `i32` | nei | Erfaringen det er. |
+| `amount` | `i32` | ja | Hvor mye holdbarhet den får tilbake. |

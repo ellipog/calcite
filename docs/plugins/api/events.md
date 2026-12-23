@@ -259,6 +259,9 @@ A player is dropping an item. Cancelling keeps it where it was. A creative playe
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | no | The player. |
 | `item` | `item` | yes | The stack dropped. |
+| `uuid` | `str` | no | The UUID the item entity will have. It isn't in the world yet. Optional. |
+| `nbt` | `nbt` | yes | What that entity will save, as `entity_nbt_read` would give it but for the stack. Changes are merged into it as it spawns. Its `id`, `UUID` and `Pos` can't be changed. Optional. |
+| `spawns` | `bool` | yes | Set false to make the stack vanish: it leaves the inventory and nothing spawns. Cancelling goes before it. Optional. |
 
 ## item_pickup
 
@@ -285,7 +288,9 @@ A player finished eating or drinking an item. Cancelling keeps the item and give
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | no | The player. |
-| `item` | `item` | no | The stack. |
+| `item` | `item` | yes | The stack. Another one is eaten in its place, and what's left of that one is in their hand. |
+| `hand` | [`enum:Hand`](types.md#hand) | no | The hand it's in. Optional. |
+| `replacement` | `item` | yes | What's in that hand afterwards, if it's to be something else than usual. Optional. |
 
 ## inventory_click
 
@@ -1269,3 +1274,64 @@ A player closed their own inventory, before what's in its crafting grid goes bac
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | no | The player. |
+
+## swap_hands
+
+A player is swapping what they hold with their off hand.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 123 | 1.21 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player. |
+| `main` | `item` | yes | What will be in the main hand, left out for nothing. Optional. |
+| `off` | `item` | yes | What will be in the off hand, left out for nothing. Optional. |
+
+## item_damage
+
+An item a player uses or wears is about to lose durability.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 124 | 1.21 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player. |
+| `item` | `item` | no | The stack, before it. |
+| `slot` | `i32` | no | Its slot in the player's inventory, or -1 for the cursor. |
+| `amount` | `i32` | yes | How much it will lose. |
+| `asked` | `i32` | no | How much it would lose without its enchantments. |
+
+## item_break
+
+An item a player uses or wears is worn out and about to break.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 125 | 1.21 | region | no | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player. |
+| `item` | `item` | no | The stack. |
+| `slot` | `i32` | no | Its slot in the player's inventory, or -1 for the cursor. |
+
+## item_mend
+
+Experience is about to mend an item a player holds or wears. Cancelling leaves the item, and they get all the experience.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 126 | 1.21 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player. |
+| `item` | `item` | no | The stack, before it. |
+| `slot` | `i32` | no | Its slot in the player's inventory. |
+| `orb` | [`handle:entity`](README.md#handles) | no | The experience orb, left out for experience from mining. Optional. |
+| `points` | `i32` | no | The experience there is. |
+| `amount` | `i32` | yes | How much durability it gets back. |

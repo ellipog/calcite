@@ -259,6 +259,9 @@ Un jugador está soltando un objeto. Cancelar lo deja donde estaba. Cuando un ju
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | no | El jugador. |
 | `item` | `item` | sí | La pila que se soltó. |
+| `uuid` | `str` | no | El UUID que tendrá la entidad del objeto. Aún no está en el mundo. Opcional. |
+| `nbt` | `nbt` | sí | Lo que guardará esa entidad, como lo daría `entity_nbt_read` pero sin la pila. Los cambios se combinan con ella al aparecer. Su `id`, `UUID` y `Pos` no se pueden cambiar. Opcional. |
+| `spawns` | `bool` | sí | Ponlo a falso para que la pila desaparezca: sale del inventario y no aparece nada. Cancelar tiene prioridad. Opcional. |
 
 ## item_pickup
 
@@ -285,7 +288,9 @@ Un jugador terminó de comer o beber un objeto. Cancelar conserva el objeto y no
 | Campo | Tipo | Mutable | Descripción |
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | no | El jugador. |
-| `item` | `item` | no | La pila de objetos. |
+| `item` | `item` | sí | La pila. Si se pone otra, se consume esa en su lugar y lo que quede de ella pasa a la mano. |
+| `hand` | [`enum:Hand`](types.md#hand) | no | La mano en la que está. Opcional. |
+| `replacement` | `item` | sí | Lo que habrá después en esa mano, si ha de ser algo distinto de lo habitual. Opcional. |
 
 ## inventory_click
 
@@ -1269,3 +1274,64 @@ Un jugador cerró su propio inventario, antes de que vuelva lo que hay en su cua
 | Campo | Tipo | Mutable | Descripción |
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | no | El jugador. |
+
+## swap_hands
+
+Un jugador intercambia lo que sostiene con lo de su otra mano.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 123 | 1.21 | region | sí | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | El jugador. |
+| `main` | `item` | sí | Lo que quedará en la mano principal; se omite si no hay nada. Opcional. |
+| `off` | `item` | sí | Lo que quedará en la otra mano; se omite si no hay nada. Opcional. |
+
+## item_damage
+
+Un objeto que un jugador usa o lleva puesto está a punto de perder durabilidad.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 124 | 1.21 | region | sí | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | El jugador. |
+| `item` | `item` | no | La pila, antes de ello. |
+| `slot` | `i32` | no | Su ranura en el inventario del jugador, o -1 para el cursor. |
+| `amount` | `i32` | sí | Cuánta perderá. |
+| `asked` | `i32` | no | Cuánta perdería sin sus encantamientos. |
+
+## item_break
+
+Un objeto que un jugador usa o lleva puesto está gastado y a punto de romperse.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 125 | 1.21 | region | no | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | El jugador. |
+| `item` | `item` | no | La pila. |
+| `slot` | `i32` | no | Su ranura en el inventario del jugador, o -1 para el cursor. |
+
+## item_mend
+
+La experiencia está a punto de reparar un objeto que un jugador sostiene o lleva puesto. Cancelar deja el objeto como está y el jugador recibe toda la experiencia.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 126 | 1.21 | region | sí | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | El jugador. |
+| `item` | `item` | no | La pila, antes de ello. |
+| `slot` | `i32` | no | Su ranura en el inventario del jugador. |
+| `orb` | [`handle:entity`](README.md#handles) | no | El orbe de experiencia; se omite para la experiencia de minar. Opcional. |
+| `points` | `i32` | no | La experiencia que hay. |
+| `amount` | `i32` | sí | Cuánta durabilidad recupera. |

@@ -259,6 +259,9 @@ En spelare håller på att släppa ett föremål. Att avbryta behåller det där
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
 | `item` | `item` | ja | Stacken som släpptes. |
+| `uuid` | `str` | nej | UUID:t som föremålsentiteten kommer att ha. Den är inte i världen än. Valfritt. |
+| `nbt` | `nbt` | ja | Det som entiteten kommer att spara, så som `entity_nbt_read` skulle ge det, men utan stapeln. Ändringar vävs in i den när den kommer till världen. `id`, `UUID` och `Pos` kan inte ändras. Valfritt. |
+| `spawns` | `bool` | ja | Sätt till falskt för att låta stapeln försvinna: den lämnar inventariet, och ingenting kommer till världen. Avbrytande går före. Valfritt. |
 
 ## item_pickup
 
@@ -285,7 +288,9 @@ En spelare har ätit eller druckit upp ett föremål. Att avbryta behåller för
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
-| `item` | `item` | nej | Stacken. |
+| `item` | `item` | ja | Stapeln. En annan äts i dess ställe, och det som är kvar av den hamnar i handen. |
+| `hand` | [`enum:Hand`](types.md#hand) | nej | Handen den är i. Valfritt. |
+| `replacement` | `item` | ja | Det som är i den handen efteråt, om det ska vara något annat än vanligt. Valfritt. |
 
 ## inventory_click
 
@@ -1269,3 +1274,64 @@ En spelare stängde sitt eget inventarie, innan det som ligger i tillverkningsru
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
+
+## swap_hands
+
+En spelare byter det de håller med det i andra handen.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 123 | 1.21 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
+| `main` | `item` | ja | Det som hamnar i huvudhanden, utelämnat för ingenting. Valfritt. |
+| `off` | `item` | ja | Det som hamnar i andra handen, utelämnat för ingenting. Valfritt. |
+
+## item_damage
+
+Ett föremål som en spelare använder eller bär är på väg att slitas.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 124 | 1.21 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
+| `item` | `item` | nej | Stapeln, innan det. |
+| `slot` | `i32` | nej | Platsen i spelarens inventarie, eller -1 för muspekaren. |
+| `amount` | `i32` | ja | Hur mycket hållbarhet det förlorar. |
+| `asked` | `i32` | nej | Hur mycket det skulle förlora utan sina förtrollningar. |
+
+## item_break
+
+Ett föremål som en spelare använder eller bär är utslitet och på väg att gå sönder.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 125 | 1.21 | region | nej | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
+| `item` | `item` | nej | Stapeln. |
+| `slot` | `i32` | nej | Platsen i spelarens inventarie, eller -1 för muspekaren. |
+
+## item_mend
+
+Erfarenhet är på väg att laga ett föremål som en spelare håller eller bär. Avbrytande låter föremålet vara, och spelaren får all erfarenhet.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 126 | 1.21 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
+| `item` | `item` | nej | Stapeln, innan det. |
+| `slot` | `i32` | nej | Platsen i spelarens inventarie. |
+| `orb` | [`handle:entity`](README.md#handles) | nej | Erfarenhetskulan, utelämnad för erfarenhet från brytning. Valfritt. |
+| `points` | `i32` | nej | Erfarenheten som finns. |
+| `amount` | `i32` | ja | Hur mycket hållbarhet det får tillbaka. |

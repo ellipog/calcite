@@ -259,6 +259,9 @@ Um jogador está largando um item. Cancelar mantém o item onde estava. O que um
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | não | O jogador. |
 | `item` | `item` | sim | A pilha de itens largada. |
+| `uuid` | `str` | não | O UUID que a entidade do item terá. Ela ainda não está no mundo. Opcional. |
+| `nbt` | `nbt` | sim | O que essa entidade salvará, como `entity_nbt_read` daria, mas sem a pilha. As mudanças são mescladas nela quando ela surge. O `id`, o `UUID` e o `Pos` não podem ser mudados. Opcional. |
+| `spawns` | `bool` | sim | Defina como falso para a pilha sumir: ela sai do inventário e nada surge. Cancelar vem antes disso. Opcional. |
 
 ## item_pickup
 
@@ -285,7 +288,9 @@ Um jogador terminou de comer ou beber um item. Cancelar mantém o item e não ap
 | Campo | Tipo | Mutável | Descrição |
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | não | O jogador. |
-| `item` | `item` | não | A pilha de itens. |
+| `item` | `item` | sim | A pilha. Se for outra, ela é consumida no lugar, e o que sobrar dela fica na mão. |
+| `hand` | [`enum:Hand`](types.md#hand) | não | A mão em que está. Opcional. |
+| `replacement` | `item` | sim | O que fica nessa mão depois, se for para ser algo diferente do normal. Opcional. |
 
 ## inventory_click
 
@@ -1269,3 +1274,64 @@ Um jogador fechou o próprio inventário, antes de voltar o que está na grade d
 | Campo | Tipo | Mutável | Descrição |
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | não | O jogador. |
+
+## swap_hands
+
+Um jogador está trocando o que segura com o da outra mão.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 123 | 1.21 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador. |
+| `main` | `item` | sim | O que ficará na mão principal, omitido para nada. Opcional. |
+| `off` | `item` | sim | O que ficará na outra mão, omitido para nada. Opcional. |
+
+## item_damage
+
+Um item que um jogador usa ou veste está prestes a perder durabilidade.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 124 | 1.21 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador. |
+| `item` | `item` | não | A pilha, antes disso. |
+| `slot` | `i32` | não | O espaço dela no inventário do jogador, ou -1 para o cursor. |
+| `amount` | `i32` | sim | Quanto ele perderá. |
+| `asked` | `i32` | não | Quanto perderia sem os encantamentos. |
+
+## item_break
+
+Um item que um jogador usa ou veste está gasto e prestes a quebrar.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 125 | 1.21 | region | não | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador. |
+| `item` | `item` | não | A pilha. |
+| `slot` | `i32` | não | O espaço dela no inventário do jogador, ou -1 para o cursor. |
+
+## item_mend
+
+A experiência está prestes a reparar um item que um jogador segura ou veste. Cancelar deixa o item como está, e o jogador recebe toda a experiência.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 126 | 1.21 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador. |
+| `item` | `item` | não | A pilha, antes disso. |
+| `slot` | `i32` | não | O espaço dela no inventário do jogador. |
+| `orb` | [`handle:entity`](README.md#handles) | não | O orbe de experiência, omitido para experiência de mineração. Opcional. |
+| `points` | `i32` | não | A experiência que há. |
+| `amount` | `i32` | sim | Quanta durabilidade ele recupera. |

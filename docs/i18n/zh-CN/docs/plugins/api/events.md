@@ -259,6 +259,9 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
 | `item` | `item` | 是 | 丢出的物品堆叠。 |
+| `uuid` | `str` | 否 | 物品实体将拥有的 UUID。它尚未进入世界。 可选。 |
+| `nbt` | `nbt` | 是 | 该实体将保存的内容，与 `entity_nbt_read` 给出的相同，但不含物品堆。更改会在它生成时合并进去。`id`、`UUID` 和 `Pos` 不能更改。 可选。 |
+| `spawns` | `bool` | 是 | 设为 false 可让物品堆消失：它离开物品栏，且不会生成任何东西。取消优先于它。 可选。 |
 
 ## item_pickup
 
@@ -285,7 +288,9 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
-| `item` | `item` | 否 | 物品堆叠。 |
+| `item` | `item` | 是 | 物品堆。换成另一个则改为吃掉那个，剩下的部分留在手中。 |
+| `hand` | [`enum:Hand`](types.md#hand) | 否 | 拿着它的手。 可选。 |
+| `replacement` | `item` | 是 | 之后留在那只手中的物品，用于与平常不同的情况。 可选。 |
 
 ## inventory_click
 
@@ -1269,3 +1274,64 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
+
+## swap_hands
+
+玩家正在交换手持物品与副手物品。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 123 | 1.21 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
+| `main` | `item` | 是 | 将在主手的物品，没有则省略。 可选。 |
+| `off` | `item` | 是 | 将在副手的物品，没有则省略。 可选。 |
+
+## item_damage
+
+玩家使用或穿戴的物品即将损失耐久。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 124 | 1.21 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
+| `item` | `item` | 否 | 损失之前的物品堆。 |
+| `slot` | `i32` | 否 | 它在玩家物品栏中的栏位，光标为 -1。 |
+| `amount` | `i32` | 是 | 将损失多少。 |
+| `asked` | `i32` | 否 | 没有魔咒时会损失多少。 |
+
+## item_break
+
+玩家使用或穿戴的物品已耗尽，即将损坏。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 125 | 1.21 | region | 否 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
+| `item` | `item` | 否 | 物品堆。 |
+| `slot` | `i32` | 否 | 它在玩家物品栏中的栏位，光标为 -1。 |
+
+## item_mend
+
+经验即将修补玩家手持或穿戴的物品。取消则物品保持不变，玩家获得全部经验。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 126 | 1.21 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
+| `item` | `item` | 否 | 修补之前的物品堆。 |
+| `slot` | `i32` | 否 | 它在玩家物品栏中的栏位。 |
+| `orb` | [`handle:entity`](README.md#handles) | 否 | 经验球，挖掘所得的经验则省略。 可选。 |
+| `points` | `i32` | 否 | 现有的经验。 |
+| `amount` | `i32` | 是 | 恢复多少耐久。 |
