@@ -86,6 +86,8 @@ pub struct RegionStorage {
     sync_observer: Sender<i64>? = none
     // By region, packed as `ChunkPos.pack` packs one, the one used last first.
     kept: LinkedMap<i64, Kept>
+    // The regions whose file a failed write let go of, `gave_up`.
+    unsynced: Set<i64> = Set<i64>()
     // Single shared staging buffer loaned to each region file during a write batch so open
     // regions do not retain up to KEPT * 2 MiB of idle buffers.
     staging: List<u8>? = none
@@ -187,8 +189,8 @@ impl RegionStorage {
     /// clear it, as `write` writes them one after another, with `now` their time, in seconds
     /// since 1970. A region's file is made if it isn't there, even to clear a chunk, as
     /// vanilla's is. Each region's chunks are written together, between its clears, as
-    /// `RegionFile.write` takes them (D166). A chunk whose write fails still reads as it was saved
-    /// before, whatever's written to its region after, as vanilla's does (CAL-2963).
+    /// `RegionFile.write` takes them (D166). A chunk whose bytes can't be written still reads as it
+    /// was saved before, whatever's written to its region after, as vanilla's does (CAL-2963).
     pub fn write(mut self, chunks: List<(ChunkPos, List<u8>?)>, now: i32, lines: mut List<Entry>) ! FsError {
         var regions = LinkedMap<i64, List<usize>>()
         for i in 0..chunks.len() {
@@ -208,9 +210,7 @@ impl RegionStorage {
                 err(e) => failed = some(e),
             }
             if let e = failed {
-                // Its header in memory has the chunks where they weren't written, and the next write
-                // would put that on the disk. The file's opened again instead, with its own.
-                file.let_go()
+                self.gave_up(key, file)
                 fail e
             }
             self.kept.insert_first(key, Kept.Open(file))
@@ -249,7 +249,7 @@ impl RegionStorage {
             }
             self.staging = file.take_staging()
             if let e = failed {
-                file.let_go()
+                self.gave_up(key, file)
                 fail e
             }
             self.kept.insert_first(key, Kept.Open(file))
@@ -344,6 +344,16 @@ impl RegionStorage {
         return self.kept.len()
     }
 
+    // Lets go of the region's file after a write that failed. Its header in memory has the chunks where
+    // they weren't written, and the next write would put that on the disk, so it's opened again instead,
+    // with the disk's. What was written to it before may not be synced yet, so it counts as written then,
+    // and is synced as it's closed (CAL-2963).
+    fn gave_up(mut self, key: i64, file: own RegionFile) {
+        var gone = file
+        gone.let_go()
+        self.unsynced.insert(key)
+    }
+
     // The region file `pos` is in, as `getRegionFile` finds it, taken out to be used and put back
     // first after: the one kept, or none if the region is kept as missing and `create` is false,
     // or else the file, opened, or made if `create`, or none if it isn't there. A region found
@@ -373,7 +383,7 @@ impl RegionStorage {
             try make_dir_all(self.folder)
             self.dir_ready = true
         }
-        let file = match RegionFile.open(path, self.folder, mut lines) {
+        var file = match RegionFile.open(path, self.folder, mut lines) {
             ok(f) => f,
             err(FsError.NotFound) => {
                 self.dir_ready = false
@@ -382,6 +392,10 @@ impl RegionStorage {
                 try RegionFile.open(path, self.folder, mut lines)
             },
             err(e) => fail e,
+        }
+        if self.unsynced.contains(key) {
+            self.unsynced.remove(key)
+            file.count_written()
         }
         self.kept.insert_first(key, Kept.Open(file))
         try self.make_room()
