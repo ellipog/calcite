@@ -17,9 +17,10 @@ footprints (its players' simulation squares and its ticket anchors' squares)
 reach two or more cells of a fixed grid of 16 by 16 chunks is cut along that grid
 for the random-tick and precipitation wave: each cell's chunks run on their own
 worker, as a separate owner's would (see
-[split-random-ticks.md](split-random-ticks.md)). A region with a dimension to
-itself is never cut, so a server whose players are together ticks as it does with
-the setting off. Everything else is as it is for a region that isn't cut: natural
+[split-random-ticks.md](split-random-ticks.md)). No region is cut in a dimension
+without players in two or more of its regions
+([D2616](../../docs/decisions/D2616.md)), so a server whose players are together
+ticks as it does with the setting off. Everything else is as it is for a region that isn't cut: natural
 spawning runs by region, and entities and scheduled ticks run for the whole
 dimension in one pass. Cells abut, so a
 border chunk's grass, mycelium and dirt writes into a neighbouring cell go to
