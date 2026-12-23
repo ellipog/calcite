@@ -208,6 +208,8 @@ Calcite dimensionerar sina trådpooler efter de processorer den får använda: v
 Threads for 4 processors: per dimension 3 world generators and up to 3 chunk readers and 3 savers; up to 3 packet encoders; 4 for parallel work
 ```
 
+Under en CPU-gräns väntar arbetarna för generering när containern är nära gränsen, så att tickarna inte försenas medan spelarna når ny mark. Ny mark kommer då lite långsammare. Utan gräns väntar de aldrig. Till skillnad från trådpoolerna följer detta en gräns som du ändrar medan servern kör.
+
 `chunk-workers` anger fortfarande arbetarna för generering, och chunkläsarna och de som sparar följer den upp till 10. Äldre byggen dimensionerade sina pooler efter värdens processorer och loggar inte den raden. På dem, sätt `chunk-workers` till en mindre än CPU-gränsen: `CALCITE_PROPERTY_CHUNK_WORKERS=3` för 4 CPU:er, eller `chunk-workers=3` i `calcite.properties` i en panel.
 
 ### Din egen avbildning {#your-own-image}

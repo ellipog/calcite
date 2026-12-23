@@ -208,6 +208,8 @@ Calcite tilpasser antall tråder til prosessorene serveren har tilgang til. Det 
 Tråder for 4 prosessorer: Hver dimensjon har 3 tråder for verdensgenerering, opptil 3 for lesing og 3 for lagring av chunker. I tillegg kommer opptil 3 tråder for pakkekoding og 4 for parallelt arbeid
 ```
 
+Med en CPU-grense venter trådene til verdensgenerering når containeren er nær grensen, så tickene ikke blir forsinket mens spillerne når nytt terreng. Nytt terreng kommer da litt saktere. Uten en grense venter de aldri. I motsetning til antall tråder følger dette en grense du endrer mens serveren kjører.
+
 `chunk-workers` bestemmer fortsatt antall tråder for verdensgenerering. Antall tråder for lesing og lagring av chunker følger samme verdi opp til 10. Eldre utgaver tok utgangspunkt i alle prosessorene på verten og skriver ikke denne logglinjen. Sett da `chunk-workers` til én mindre enn CPU-grensen. For fire prosessorer bruker du `CALCITE_PROPERTY_CHUNK_WORKERS=3` eller, i et panel, `chunk-workers=3` i `calcite.properties`.
 
 ### Ditt eget image {#your-own-image}

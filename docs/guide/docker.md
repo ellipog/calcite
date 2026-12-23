@@ -208,6 +208,8 @@ Calcite sizes its thread pools from the processors it may use: the host's, or fe
 Threads for 4 processors: per dimension 3 world generators and up to 3 chunk readers and 3 savers; up to 3 packet encoders; 4 for parallel work
 ```
 
+Under a CPU limit, the generation workers wait while the container is close to that limit, so ticks aren't held up as players reach new land. New land then comes a little slower. Without a limit they never wait. Unlike the pools, this follows a limit you change while the server runs.
+
 `chunk-workers` still sets the generation workers, and the chunk readers and savers follow it up to 10. Older builds sized their pools from the host's processors and don't log that line. On those, set `chunk-workers` to one fewer than the CPU limit: `CALCITE_PROPERTY_CHUNK_WORKERS=3` for 4 CPUs, or `chunk-workers=3` in `calcite.properties` on a panel.
 
 ### Your own image

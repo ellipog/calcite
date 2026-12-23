@@ -208,6 +208,8 @@ O Calcite dimensiona seus pools de threads pelos processadores que pode usar: os
 Threads para 4 processadores: por dimensão, 3 de geração de mundo e até 3 de leitura e 3 de salvamento de chunks; até 3 de codificação de pacotes; 4 para trabalho em paralelo
 ```
 
+Sob um limite de CPU, os workers de geração esperam quando o contêiner está perto desse limite, para que os ticks não atrasem enquanto os jogadores chegam a terreno novo. O terreno novo então chega um pouco mais devagar. Sem limite, eles nunca esperam. Ao contrário dos pools, isso acompanha um limite que você mude com o servidor em execução.
+
 `chunk-workers` continua definindo os workers de geração, e as threads de leitura e salvamento o seguem até 10. Builds anteriores dimensionavam seus pools pelos processadores do host e não registram essa linha. Nelas, defina `chunk-workers` como um a menos que o limite de CPU: `CALCITE_PROPERTY_CHUNK_WORKERS=3` para 4 CPUs, ou `chunk-workers=3` no `calcite.properties` num painel.
 
 ### Sua própria imagem {#your-own-image}
