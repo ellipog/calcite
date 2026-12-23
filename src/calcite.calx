@@ -93,7 +93,7 @@ import server.build_info.{BUILD_COMMIT}
 import server.profile_facts.{BuildFacts, start_settings}
 import std.build_info.{build_info}
 import server.updater.{RestartWay, StagedUpdate, UpdateEvent, UpdateMsg, Updater, http_get_bytes as updater_http_get_bytes, is_hot, matches_running_build, restart_after_wait, restart_way, rollback_binary, run_wasm_upgrade_probe, settle_update}
-import server.i18n.{updater_restart_busy}
+import server.i18n.{log_restart_start_failed, log_restart_starts_again, updater_restart_busy}
 import server.i18n.{log_anti_seed_cracker, log_open_files_few, log_seed_key_made, log_seed_key_no_random, log_seed_key_not_saved, log_seed_key_unreadable, log_seed_key_unusable}
 import server.plugin_set.{BACKUPS, PluginPaths, RestoreProblem, restore_at_boot, restore_pending, rollback_point}
 import plugin.manifest.{id_problem}
@@ -1317,7 +1317,7 @@ fn world_gen_of(folder: WorldFolder?, older: own JavaHashMap<String, Tag>?, regi
                     var failed: String? = none
                     var decoded = s
                     for (name, settings) in decoded.flat_settings() {
-                        let flat_read = FlatSettings.read_in(settings.to_json(), registries)
+                        let flat_read = FlatSettings.read_saved(settings, registries)
                         if flat_read.unknown_biome and flat_read.settings != none {
                             out.entry("Worker-Main-1", Entry.error(String("Unknown biome, defaulting to plains")))
                         }
@@ -3835,16 +3835,22 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, packe
         t.join()
     }
     network.stop_plugin_resource_pack()
-    let supervised_upgrade = cold_exec and restarter.ask_supervised_cold_upgrade(net!, update_exe.copy())
-    if not supervised_upgrade {
+    // The program that an update put in place, or that a restart starts once this one has stopped.
+    let again = restarter.take_start_again()
+    let next = again.copy() ?? if cold_exec { some(update_exe.copy()) } else { none }
+    let supervised = if let program = next { restarter.ask_supervised_cold_upgrade(net!, program.copy()) } else { false }
+    if not supervised {
         restarter.say_exit(net!, 0)
     }
-    if cold_exec and not supervised_upgrade {
+    if let program = next {
         let loc = out.locale()
-        say(mut out, Level.Info, log_launch_upgraded(loc, update_exe.copy()), Look.Plain)
-        match Command.new(update_exe).args(restarter.clean_args()).spawn() {
-            ok(_) => {},
-            err(e) => say(mut out, Level.Error, log_launch_updated_failed(loc, "{e}"), Look.Plain),
+        if again != none { say(mut out, Level.Info, log_restart_starts_again(loc, program.copy()), Look.Plain) }
+        if not supervised {
+            if again == none { say(mut out, Level.Info, log_launch_upgraded(loc, program.copy()), Look.Plain) }
+            match Command.new(program).args(restarter.clean_args()).spawn() {
+                ok(_) => {},
+                err(e) => say(mut out, Level.Error, if again != none { log_restart_start_failed(loc, "{e}") } else { log_launch_updated_failed(loc, "{e}") }, Look.Plain),
+            }
         }
     }
 }
@@ -4337,10 +4343,11 @@ fn run(net: Net, network: mut Network, start: Instant, typed: own Receiver<Conso
                             // A plugin rollback restarts cold: an old process taking the server
                             // back would run on with the folders the rollback swapped (CAL-1732).
                             let plugin_restore = restore_pending(String(BACKUPS))
-                            match restart_way(windows, auto and auto_update_when == "empty", network.players_online() > 0, network.restart_in_progress() or not restarter.can_restart(), plugin_restore) {
+                            let provider_world = network.stops_to_restart()
+                            match restart_way(windows, auto and auto_update_when == "empty", network.players_online() > 0, network.restart_in_progress() or not restarter.can_restart(), plugin_restore, provider_world) {
                                 RestartWay.WaitEmpty => {
                                     waiting_empty_update = some(StagedUpdate { tag: tag.copy(), commit: commit.copy(), wait_empty: true })
-                                    answer(mut out, mut network, by, Level.Info, updater_waiting_empty(loc, tag.copy(), is_hot(restart_after_wait(windows, plugin_restore))))
+                                    answer(mut out, mut network, by, Level.Info, updater_waiting_empty(loc, tag.copy(), is_hot(restart_after_wait(windows, plugin_restore, provider_world))))
                                 },
                                 RestartWay.WaitRestart => {
                                     waiting_empty_update = none
@@ -4384,7 +4391,7 @@ fn run(net: Net, network: mut Network, start: Instant, typed: own Receiver<Conso
             if waiting_empty_update != none and not network.stopping() and network.players_online() == 0 and (os() == "windows" or (not network.restart_in_progress() and restarter.can_restart())) {
                 if let pending = waiting_empty_update.take() {
                     let loc = out.locale()
-                    if is_hot(restart_after_wait(os() == "windows", pending.cold or restore_pending(String(BACKUPS)))) {
+                    if is_hot(restart_after_wait(os() == "windows", pending.cold or restore_pending(String(BACKUPS)), network.stops_to_restart())) {
                         say(mut out, Level.Info, updater_empty_restarting(loc, pending.tag.copy(), true), Look.Plain)
                         update_restart_pending = true
                         network.ask_restart(RestartAsk.Here)
@@ -4400,7 +4407,7 @@ fn run(net: Net, network: mut Network, start: Instant, typed: own Receiver<Conso
                     let loc = out.locale()
                     let by = waiting_restart_asker
                     waiting_restart_asker = 0
-                    if is_hot(restart_after_wait(os() == "windows", pending.cold or restore_pending(String(BACKUPS)))) {
+                    if is_hot(restart_after_wait(os() == "windows", pending.cold or restore_pending(String(BACKUPS)), network.stops_to_restart())) {
                         answer(mut out, mut network, by, Level.Info, updater_restart_resuming(loc, pending.tag.copy()))
                         update_restart_pending = true
                         network.ask_restart(RestartAsk.Here, by)
