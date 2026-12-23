@@ -243,7 +243,7 @@ Tras 5 fallos en 60 segundos, el plugin queda [desactivado](capabilities-and-bud
 
 ## Lo que desencadena un cambio {#what-a-change-sets-off}
 
-El servidor pone en cola los callbacks de los bloques del plugin y los llama en orden al terminar el paso que los provocó: un paquete de un jugador, un comando, un tick programado. No se puede hacer una llamada live dentro de otra, así que también espera lo que desencadenan los cambios del propio plugin. Hay dos formas de recibirlo:
+El servidor pone en cola los callbacks de los bloques del plugin y los llama en orden al terminar el paso que los provocó: un paquete de un jugador, un comando, un tick programado. En una función, cada comando es un paso. No se puede hacer una llamada live dentro de otra, así que también espera lo que desencadenan los cambios del propio plugin. Hay dos formas de recibirlo:
 
 - Tomarlo con `live_event` durante la llamada, justo después del cambio. Da el primero que espera: 8 bytes de destino, luego la entrada tal como la tendría el callback, y nada cuando no queda ninguno. Los mundos llegan en su orden, y dentro de uno, lo más antiguo primero. Con 0 como destino es alguien que se bajó de una de las entidades del plugin, `LIVE_CALL_ENTITY_DISMOUNT`, seguido de su entrada.
 - Dejarlo. Lo que no se tomó llega como llamadas propias cuando termina la llamada. Un `fall_on` por una caída que hace daño siempre llega así, porque el servidor espera su respuesta.

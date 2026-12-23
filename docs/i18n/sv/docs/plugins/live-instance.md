@@ -243,7 +243,7 @@ Efter 5 krascher på 60 sekunder [stängs](capabilities-and-budgets.md#faults) p
 
 ## Vad en ändring sätter igång {#what-a-change-sets-off}
 
-Servern ställer återanropen för pluginens block i kö och anropar dem i ordning när steget som orsakade dem slutar: en spelares paket, ett kommando, en schemalagd tick. Ett liveanrop kan inte göras inuti ett annat, så det som pluginens egna ändringar sätter igång väntar också. Det finns två sätt att få det:
+Servern ställer återanropen för pluginens block i kö och anropar dem i ordning när steget som orsakade dem slutar: en spelares paket, ett kommando, en schemalagd tick. I en funktion är varje kommando ett steg. Ett liveanrop kan inte göras inuti ett annat, så det som pluginens egna ändringar sätter igång väntar också. Det finns två sätt att få det:
 
 - Ta det med `live_event` under anropet, direkt efter ändringen. Den ger det första som väntar: 8 byte mål, sedan indata som återanropet skulle ha den, och ingenting när inget är kvar. Världarna kommer i sin ordning, och inom en kommer det äldsta först. Med 0 som mål är det en ryttare som lämnade en av pluginens entiteter, `LIVE_CALL_ENTITY_DISMOUNT`, sedan dess indata.
 - Lämna det. Det som inte togs kommer som egna anrop när anropet är slut. En `fall_on` för ett fall som skadar kommer alltid så, eftersom servern väntar på svaret.

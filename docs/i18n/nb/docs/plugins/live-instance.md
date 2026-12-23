@@ -243,7 +243,7 @@ Etter 5 feil på 60 sekunder [deaktiveres](capabilities-and-budgets.md#faults) p
 
 ## Det en endring setter i gang {#what-a-change-sets-off}
 
-Serveren setter callbackene til pluginens blokker i kø og kaller dem i rekkefølge når trinnet som utløste dem, avsluttes: en pakke fra en spiller, en kommando, en planlagt tick. Et live-kall kan ikke gjøres inne i et annet, så det pluginens egne endringer setter i gang, venter også. Det er to måter å få det på:
+Serveren setter callbackene til pluginens blokker i kø og kaller dem i rekkefølge når trinnet som utløste dem, avsluttes: en pakke fra en spiller, en kommando, en planlagt tick. I en funksjon er hver kommando et trinn. Et live-kall kan ikke gjøres inne i et annet, så det pluginens egne endringer setter i gang, venter også. Det er to måter å få det på:
 
 - Ta det med `live_event` under kallet, rett etter endringen. Den gir det første som venter: 8 byte med målet, så inndataene slik callbacken ville fått dem, og ingenting når det ikke er flere igjen. Verdenene kommer i sin rekkefølge, og innenfor en verden kommer det eldste først. Med 0 som mål er det en rytter som forlot en av pluginens entiteter, `LIVE_CALL_ENTITY_DISMOUNT`, fulgt av inndataene.
 - La det være. Det som ikke ble tatt, kommer som egne kall når kallet er ferdig. En `fall_on` for et fall som skader, kommer alltid slik, siden serveren venter på svaret.

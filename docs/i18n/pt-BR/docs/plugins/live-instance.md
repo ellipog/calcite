@@ -243,7 +243,7 @@ Depois de 5 falhas em 60 segundos o plugin é [desativado](capabilities-and-budg
 
 ## O que uma mudança desencadeia {#what-a-change-sets-off}
 
-O servidor põe os callbacks dos blocos do plugin na fila e os chama em ordem quando termina o passo que os causou: um pacote de um jogador, um comando, um tick agendado. Uma chamada live não pode ser feita dentro de outra, então o que as mudanças do próprio plugin desencadeiam também espera. Há duas formas de receber isso:
+O servidor põe os callbacks dos blocos do plugin na fila e os chama em ordem quando termina o passo que os causou: um pacote de um jogador, um comando, um tick agendado. Em uma função, cada comando é um passo. Uma chamada live não pode ser feita dentro de outra, então o que as mudanças do próprio plugin desencadeiam também espera. Há duas formas de receber isso:
 
 - Pegar com `live_event` durante a chamada, logo depois da mudança. Ele dá o primeiro que espera: 8 bytes de alvo, depois a entrada como o callback a teria, e nada quando não resta nenhum. Os mundos vêm na ordem deles, e dentro de um, o mais antigo primeiro. Com 0 como alvo, é alguém que desmontou de uma das entidades do plugin, `LIVE_CALL_ENTITY_DISMOUNT`, seguido da entrada dele.
 - Deixar. O que não foi pego vem como chamadas próprias quando a chamada termina. Um `fall_on` de uma queda que machuca sempre vem assim, porque o servidor espera a resposta dele.
