@@ -5393,13 +5393,57 @@ fn deferred_classes_text(tally: List<DeferredClass>) -> String {
     return text
 }
 
-// The crash rig's panic in a region's turn (CAL-2988): the last region's, while the others are held,
-// so that another thread takes it and they're part-way as it panics.
-fn crash_in_turn(last: bool) {
-    if last {
-        panic("the check's panic in a region's turn")
+// How the crash rig has a region's turn panic (CAL-2988). Once a turn of a parallel loop panics, the
+// turns before it are run to their end and those after it are given up. So either the first turn
+// panics, once another has done its work, which it holds on to while the crash is dealt with, or the
+// last one does, on another thread, while the others still have their work to do. The panic's text
+// says how many others there were, which is none where the turns ran one after another.
+struct TurnCrash {
+    // Whose turn panics, by its slot or owner, and whether it's the first.
+    at: usize
+    first: bool
+    // The address of the loop's count of the others.
+    others: usize
+}
+
+impl TurnCrash {
+    fn count(self) -> u32 {
+        return unsafe { self.others.to_ptr<u32>().atomic_load_acquire() }
     }
-    unsafe { thread.sleep(50000000) }
+
+    // As a turn begins, before its work.
+    fn begin(self, turn: usize, idle: bool) {
+        if turn == self.at {
+            var waited = 0
+            while waited < 5000 and self.count() == 0 {
+                unsafe { thread.sleep(1000000) }
+                waited += 1
+            }
+            panic("the check's panic in a region's turn, {self.count()} {if self.first { "holding their work" } else { "still at work" }}")
+        }
+        if not self.first and not idle {
+            _ = unsafe { self.others.to_ptr<u32>().atomic_fetch_add_acq_rel(1) }
+            unsafe { thread.sleep(50000000) }
+        }
+    }
+
+    // As its work is done, a minute before it's over.
+    fn end(self, idle: bool) {
+        if not self.first or idle { return }
+        _ = unsafe { self.others.to_ptr<u32>().atomic_fetch_add_acq_rel(1) }
+        unsafe { thread.sleep(60000000000) }
+    }
+}
+
+// The crash in one of `turns`, each its slot or owner and whether it has no work: the first or the
+// last of those with some, if two have.
+fn turn_crash(first: bool, turns: List<(usize, bool)>) -> TurnCrash? {
+    var busy = List<usize>()
+    for (turn, idle) in turns {
+        if not idle { busy.push(turn) }
+    }
+    if busy.len() < 2 { return none }
+    return some(TurnCrash { at: if first { busy[0] } else { busy[busy.len() - 1] }, first: first, others: unsafe { Box(0u32).into_ptr().addr() } })
 }
 
 struct WeatherTurn {
@@ -10295,7 +10339,7 @@ pub struct Network {
     // What crashed the server before, kept from running (CAL-1045); the crash keeper's queue, and
     // when it's next told how things are (CAL-1044); with `--crash-test entity=NAME`, the custom
     // name of an entity that panics in its tick; and the regions' work the crash rig has asked to
-    // panic, `WORK_SPAWNING` or `WORK_RANDOM` (CAL-2988).
+    // panic, `WORK_SPAWNING` or `WORK_RANDOM`, and whether in its first turn or its last (CAL-2988).
     quarantine: Quarantine = Quarantine()
     keeper: Sender<Keep>? = none
     next_keep: i64 = 0
@@ -10304,7 +10348,7 @@ pub struct Network {
     keeper_functions_sent: usize = 0
     keeper_flushers_sent: Set<String> = Set<String>()
     crash_test_entity: String? = none
-    crash_test_work: usize? = none
+    crash_test_work: (usize, bool)? = none
     // The supervisor's channel, where one started the server, told the server's stopping as a
     // stop begins, before its saves, which its hang guard would otherwise take for a hang
     // (CAL-1756).
@@ -15845,10 +15889,10 @@ impl Network {
         self.crash_test_entity = some(name)
     }
 
-    /// The next time regions do `work` at once, `WORK_SPAWNING` or `WORK_RANDOM`, the last one's turn
-    /// panics while the others are part-way, for the crash rig (CAL-2988).
-    pub fn set_crash_test_work(mut self, work: usize) {
-        self.crash_test_work = some(work)
+    /// The next time regions do `work` at once, `WORK_SPAWNING` or `WORK_RANDOM`, the first one's turn
+    /// panics, or the last one's, for the crash rig (CAL-2988).
+    pub fn set_crash_test_work(mut self, work: usize, first: bool) {
+        self.crash_test_work = some((work, first))
     }
 
     /// Reads the quarantine list, `calcite-quarantine.json` (CAL-1045), and, after a crash whose
@@ -29780,9 +29824,21 @@ impl Network {
                 submitted += ready.len()
                 self.spawn_phases.publish += lap(ph, mut mark)
                 let dispatched = if audit_wave { some(unsafe { Instant.now() }) } else { none }
-                let crash = if self.crash_test_work == some(WORK_SPAWNING) and ready.len() > 1 { some(ready[ready.len() - 1].slot) } else { none }
+                if let (work, first) = self.crash_test_work {
+                    var slots = List<(usize, bool)>()
+                    if work == WORK_SPAWNING {
+                        for turn in ready { slots.push((turn.slot, turn.chunks.is_empty())) }
+                    }
+                    if let crash = turn_crash(first, slots) {
+                        parallel for turn in mut ready {
+                            let idle = turn.chunks.is_empty()
+                            crash.begin(turn.slot, idle)
+                            turn.run(natural, place, false)
+                            crash.end(idle)
+                        }
+                    }
+                }
                 parallel for turn in mut ready {
-                    if let at = crash { crash_in_turn(turn.slot == at) }
                     let start = if audit_wave { some(unsafe { Instant.now() }) } else { none }
                     let cpu = if audit_wave { some(unsafe { ThreadClock.now() }) } else { none }
                     turn.run(natural, place, audit_wave)
@@ -30497,19 +30553,21 @@ impl Network {
         plan.incremental_dirty = none
         let audit_dispatch = unsafe { Instant.now() }
         let audit = self.weather_loan_audit
-        var crash: u32? = none
-        if self.crash_test_work == some(WORK_RANDOM) {
-            var busy = 0
-            for turn in plan.turns {
-                if not turn.chunks.is_empty() {
-                    busy += 1
-                    crash = some(turn.owner)
+        if let (work, first) = self.crash_test_work {
+            var given = List<(usize, bool)>()
+            if work == WORK_RANDOM {
+                for turn in plan.turns { given.push((usize(turn.owner), turn.chunks.is_empty())) }
+            }
+            if let crash = turn_crash(first, given) {
+                parallel for turn in mut plan.turns {
+                    let idle = turn.chunks.is_empty()
+                    crash.begin(usize(turn.owner), idle)
+                    turn.run(seed, speed, precipitation, ticks, env, climate)
+                    crash.end(idle)
                 }
             }
-            if busy < 2 { crash = none }
         }
         parallel for turn in mut plan.turns {
-            if let at = crash { crash_in_turn(turn.owner == at) }
             if audit {
                 let from = unsafe { Instant.now() }
                 let cpu = unsafe { ThreadClock.now() }
