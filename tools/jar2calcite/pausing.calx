@@ -38,6 +38,8 @@ struct Finder {
     can: List<bool>
     /// What each thing waits for once it's told: those that have been, to go on from.
     queue: List<i32> = []
+    /// The methods that pin all they call, so no wait gets past them.
+    bounds: Set<i32> = Set()
     lambdas_at: i32
     virtuals_at: i32
     members_at: i32
@@ -51,13 +53,20 @@ impl Finder {
     fn mark(mut self, thing: i32) {
         if not self.can[usize.wrap(thing)] {
             self.can[usize.wrap(thing)] = true
-            self.queue.push(thing)
+            if not self.bounds.contains(thing) {
+                self.queue.push(thing)
+            }
         }
+    }
+
+    // Whether a wait in it reaches whoever calls it.
+    fn lets_out(self, thing: i32) -> bool {
+        return self.can[usize.wrap(thing)] and not self.bounds.contains(thing)
     }
 
     fn calls(mut self, caller: i32, thing: i32) {
         self.callers[usize.wrap(thing)].push(caller)
-        if self.can[usize.wrap(thing)] {
+        if self.lets_out(thing) {
             self.mark(caller)
         }
     }
@@ -133,11 +142,11 @@ impl Finder {
     }
 }
 
-fn new_finder(p: Program, any_hook: bool) -> Finder {
+fn new_finder(p: Program, bounds: Set<i32>, any_hook: bool) -> Finder {
     let functions = p.functions.len()
     let lambdas = p.lambdas.len()
     let virtuals = p.virtuals.len()
-    var f = Finder { callers: [], can: [], lambdas_at: i32.wrap(functions), virtuals_at: i32.wrap(functions + lambdas), members_at: i32.wrap(functions + lambdas + virtuals), any_hook: any_hook }
+    var f = Finder { callers: [], can: [], bounds: bounds.copy(), lambdas_at: i32.wrap(functions), virtuals_at: i32.wrap(functions + lambdas), members_at: i32.wrap(functions + lambdas + virtuals), any_hook: any_hook }
     for _ in 0..functions + lambdas + virtuals + 1 {
         f.callers.push([])
         f.can.push(false)
@@ -152,17 +161,53 @@ pub fn find_pausable(p: mut Program) {
     let functions = p.functions.len()
     let lambdas = p.lambdas.len()
     p.find_choices()
-    var f = new_finder(p, false)
+    // What sets a class up can't stop halfway, as other threads would find it half ready.
+    var bounds = Set<i32>()
+    for i in 0..functions {
+        if p.files[p.functions[i].class].methods[p.functions[i].method].name == "<clinit>" {
+            bounds.insert(i32.wrap(i))
+        }
+    }
+    var f = new_finder(p, bounds, false)
     f.settle()
+    let had = bounds.len()
+    for i in 0..functions {
+        if f.lets_out(i32.wrap(i)) and has_too_many(p, f, i) {
+            bounds.insert(i32.wrap(i))
+        }
+    }
+    if bounds.len() > had {
+        f = new_finder(p, bounds, false)
+        f.settle()
+    }
     find_monitors(mut p, mut f)
     for i in 0..functions {
-        p.functions[i].waits = f.can[i]
+        p.functions[i].waits = f.lets_out(i32.wrap(i))
+        p.functions[i].is_pinned = f.can[i] and not p.functions[i].waits
     }
     for k in 0..lambdas {
         p.lambdas[k].waits = f.can[functions + k]
     }
     p.virtual_waits = f.can[functions + lambdas..usize.wrap(f.members_at)]
     p.members_wait = f.can[usize.wrap(f.members_at)]
+}
+
+/// How many calls that can wait a method may have and still be able to stop at each. Each begins a block of
+/// its own then, which clang takes ever longer over, and only code that makes a large table has so many.
+const MOST_WAITS: usize = 1000
+
+fn has_too_many(p: Program, f: Finder, i: usize) -> bool {
+    var count: usize = 0
+    for b in p.functions[i].body.blocks {
+        for s in b.stmts {
+            if let Call(how, m, _) = s.op {
+                if waits_now(p, f, how, m) {
+                    count += 1
+                }
+            }
+        }
+    }
+    return count > MOST_WAITS
 }
 
 // Every call there is, from a method, a lambda or whatever a virtual call ends up at.
@@ -279,7 +324,7 @@ pub fn find_followed(p: mut Program) {
     if asking.is_empty() {
         return
     }
-    var f = new_finder(p, true)
+    var f = new_finder(p, Set(), true)
     for i in asking {
         f.mark(i)
     }
@@ -511,7 +556,7 @@ fn waits_now(p: Program, f: Finder, how: CallKind, m: Member) -> bool {
         return f.can[usize.wrap(f.virtuals_at) + v]
     }
     match p.exact_target(m.owner, m.name, m.desc) {
-        Function(i) => return f.can[i],
+        Function(i) => return f.lets_out(i32.wrap(i)),
         Lambda(k) => return f.can[usize.wrap(f.lambdas_at) + k],
         Library(g) => return name_waits_now(p, f, "{g.module_name}.{g.name}"),
         Nothing => return false,

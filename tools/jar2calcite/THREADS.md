@@ -107,6 +107,7 @@ A converted plugin has no Java stack to look at. If it asks for one (`Thread.get
 What these call is pinned, so a wait in it lets the other threads run on top (3 above) and never lasts into a later tick:
 
 - A static initialiser, also where `Class.forName`, reflection or a service sets a class up in the middle of a job.
+- A method with more than 1,000 calls that can wait. Each of them starts a block of its own, so a method like that can't be cut into parts, and clang spends minutes on one of tens of thousands of lines. `pausing.calx` has the limit.
 - `hashCode`, `equals`, `toString`, comparators, `Collector`s, `replaceAll` and `removeIf`, called by the library.
 - A plugin's own stream, reader or class loader, called by the library.
 - Event handlers, commands, `onLoad`, `onEnable` and `onDisable`, which the server needs an answer from right away.
