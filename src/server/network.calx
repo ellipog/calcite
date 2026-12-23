@@ -39,7 +39,7 @@ import protocol.chat.{ChatSession, ChatTypeBound, ClientboundDisguisedChat, Clie
 import protocol.codec.{Decoder, Encoder, frame_packet_for, preframe_body, preframe_compressed, preframe_plain, preframe_plain_into}
 import protocol.compression.{DeflatedTail, compress_spliced, deflate_tail}
 import protocol.frame.{MAX_FRAME}
-import protocol.common.{ChatVisibility, ClientInformation, ClientboundClearDialog, ClientboundCustomPayload, ServerboundCustomPayload, ClientboundDisconnect, ClientboundShowDialog, ClientboundStoreCookie, ClientboundTransfer, DialogHolder, HumanoidArm, ClientboundKeepAlive, ClientboundPostEffects, ClientboundResourcePackPop, ClientboundResourcePackPush, ResourcePackAction, ServerboundKeepAlive}
+import protocol.common.{ChatVisibility, ClientInformation, ClientboundClearDialog, ClientboundCustomPayload, ServerboundCustomPayload, ClientboundDisconnect, ClientboundShowDialog, ClientboundStoreCookie, ClientboundTransfer, DialogHolder, HumanoidArm, ClientboundKeepAlive, ClientboundPostEffects, ClientboundResourcePackPop, ClientboundResourcePackPush, ResourcePackAction, ServerboundKeepAlive, ServerboundResourcePack}
 import protocol.configuration.{ClientboundCodeOfConduct, ClientboundFinishConfiguration, ConfigurationIn}
 import protocol.handshake.{ClientIntent, ClientIntention, ConnectionDetails, HandshakeIn}
 import protocol.ids.{DATA_PACK_MAJOR, DATA_PACK_MINOR, DATA_VERSION, PROTOCOL_VERSION, game_version, packet_names}
@@ -11721,6 +11721,28 @@ struct Carried {
     // the one offered here, `settle_kept_pack` (CAL-3091).
     pack: HandedPack? = none
     pack_unsettled: bool = false
+    // Whether it was the server before that told it to get that one, which it may have had no time to.
+    pack_kept: bool = false
+}
+
+// Takes what `con`'s client says of the pack `pack`, where that's the one made of the plugins' assets it
+// was told to get. True where it's to be told once more: the server before told it to and it failed, as the
+// restart cuts a download off, or moves the pack to another address (CAL-3091).
+fn plugin_pack_answered(con: mut Connection, pack: Uuid, action: ResourcePackAction) -> bool {
+    let had = con.carried.pack.copy() else return false
+    if had.id != pack or not action.is_terminal() or action == ResourcePackAction.Declined { return false }
+    let loaded = action == ResourcePackAction.SuccessfullyLoaded
+    // Without it, a hot restart offers it again.
+    con.carried.pack = if loaded { some(HandedPack { id: had.id, hash: had.hash.copy(), loaded: true }) } else { none }
+    return con.carried.pack_kept and not loaded and not had.loaded
+}
+
+// What a client that's on its way to configuration says of a pack, before it says it's there: it says so
+// once, so it isn't dropped with what else it sent from the world it leaves.
+fn leaving_pack_answered(con: mut Connection, r: mut Reader) {
+    if r.peek_varint() != some(ServerboundResourcePack.id(State.Play)) { return }
+    let ok(_) = r.varint() else return
+    if let ok(said) = ServerboundResourcePack.read(mut r) { _ = plugin_pack_answered(mut con, said.pack, said.action) }
 }
 
 // Like 26.3, make one server key off the network thread and use Link for replay.
@@ -14152,6 +14174,8 @@ impl Network {
     // then this one offered, as configuration offers it, required or not.
     fn repack(mut self, con: mut Connection) {
         self.send(mut con, ClientboundResourcePackPop { pack: none }, State.Play)
+        // The one made of the plugins' assets went with it, so it's offered again (CAL-3091).
+        con.carried.pack = none
         var push: ClientboundResourcePackPush? = none
         if let pack = self.configuration.pack {
             push = some(ClientboundResourcePackPush { pack: pack.id, url: pack.url.copy(), hash: pack.hash.copy(), required: pack.required, prompt: pack.prompt.copy() })
@@ -34564,18 +34588,22 @@ impl Network {
                         con.keep_alive_pending = false
                         con.tasks = [Task.SynchronizeRegistries, Task.ResumePlay]
                         self.next_task(mut con)
+                    } else {
+                        leaving_pack_answered(mut con, mut r)
                     }
                     return true
                 }
                 // A connection a hot restart asked back to configuration takes only its client's
                 // word that it's gone, then configures as a login does; what came before is from
-                // a world it's left, and dropped (CAL-909).
+                // a world it's left, and dropped (CAL-909), but for what it says of its packs.
                 if con.carried.reconfiguring {
                     con.received += 1
                     if r.peek_varint() == some(ServerboundConfigurationAcknowledged.id(State.Play)) {
                         con.carried.reconfiguring = false
                         con.phase = Phase.Configuration
                         self.configure(mut con, now)
+                    } else {
+                        leaving_pack_answered(mut con, mut r)
                     }
                     return true
                 }
@@ -36459,7 +36487,12 @@ impl Network {
                 return true
             },
             ConfigurationIn.ResourcePack(r) => {
+                // The pack made of the plugins' assets, which it was told to get before it came back here,
+                // is never required, nor what this waits for.
+                let plugins = if let pack = con.carried.pack { pack.id == r.pack } else { false }
+                _ = plugin_pack_answered(mut con, r.pack, r.action)
                 self.resource_pack_status(mut con, r.pack, r.action, PROTOCOL_STATE_CONFIGURATION)
+                if plugins { return true }
                 var required = false
                 if let pack = self.configuration.pack {
                     required = pack.required
@@ -36757,7 +36790,9 @@ impl Network {
         let same = if let pack = self.plugin_asset_pack { pack.hash == had.hash } else { false }
         if not same {
             self.update_plugin_resource_pack(mut con, none)
-        } else if not self.display_models.is_empty() {
+        } else {
+            con.carried.pack_kept = true
+            if self.display_models.is_empty() { return }
             con.type_displays.offer = some(had.id)
             if had.loaded { self.load_type_displays(mut con) }
         }
@@ -36780,6 +36815,7 @@ impl Network {
         let id = self.plugin_asset_offer ?? plugin_pack_id()
         if not self.display_models.is_empty() { con.type_displays.offer = some(id) }
         con.carried.pack = some(HandedPack { id: id, hash: pack.hash.copy(), loaded: false })
+        con.carried.pack_kept = false
         let push = ClientboundResourcePackPush { pack: id, url: url, hash: pack.hash.copy(), required: false, prompt: none }
         self.send(mut con, push, State.Play)
     }
@@ -39812,19 +39848,7 @@ impl Network {
         return outcome
     }
 
-    // What `con`'s client says of a pack, which plugins hear, and which counts for the one made of their
-    // assets.
     fn resource_pack_status(mut self, con: mut Connection, pack: Uuid, action: ResourcePackAction, state: u32) {
-        var failed = false
-        if let had = mut con.carried.pack {
-            if had.id == pack and action == ResourcePackAction.SuccessfullyLoaded {
-                had.loaded = true
-            } else if had.id == pack {
-                failed = action.is_terminal() and action != ResourcePackAction.Declined
-            }
-        }
-        // It hasn't got it, so a hot restart offers it again.
-        if failed { con.carried.pack = none }
         if not self.plugins_listen(EVENT_RESOURCE_PACK_STATUS) { return }
         let value = match action {
             ResourcePackAction.SuccessfullyLoaded => RESOURCE_PACK_ACTION_SUCCESSFULLY_LOADED,
@@ -41490,6 +41514,9 @@ impl Network {
         self.send(mut con, login, State.Play)
         if let update = con.pending_plugin_pack.take() {
             self.update_plugin_resource_pack(mut con, update.previous)
+        } else if let pack = con.carried.pack.copy() {
+            // It may have loaded as they configured.
+            if pack.loaded and con.type_displays.offer == some(pack.id) { self.load_type_displays(mut con) }
         }
         self.close_menu(mut con)
         let attributes = con.player.attributes.syncable()
@@ -114584,7 +114611,12 @@ impl Network {
             // `handleResourcePackResponse` in play (CAL-505): a pack declined where the server
             // requires it ends the connection, as in configuration.
             PlayIn.ResourcePack(r) => {
+                let again = plugin_pack_answered(mut con, r.pack, r.action)
                 self.resource_pack_status(mut con, r.pack, r.action, PROTOCOL_STATE_PLAY)
+                if again {
+                    self.push_plugin_resource_pack(mut con)
+                    return true
+                }
                 if con.type_displays.offer == some(r.pack) {
                     if r.action == ResourcePackAction.SuccessfullyLoaded {
                         self.load_type_displays(mut con)

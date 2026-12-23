@@ -2,7 +2,9 @@
 /// server before. The new server sends them its own only where that's another, takes the one they have
 /// away where it has none, and shows blocks and entities with a model of their own to those whose game
 /// had loaded it, with nothing of the old server's left behind. So it is for those it has configure
-/// again, who are told only as they join. A replay of what such a server recorded does the same.
+/// again, who are told only as they join. What a game says of the pack counts whenever it says it, and one
+/// the restart kept from getting it is told once more. A replay of what such a server recorded does the
+/// same.
 module test.cal_3091
 
 import java.uuid.{Uuid}
@@ -15,6 +17,7 @@ import protocol.play.{ClientboundAddEntity, ClientboundLogin, ClientboundRemoveE
 import protocol.state.{State}
 import protocol.wire.{Reader}
 import resources.identifier.{Identifier}
+import server.configuration.{ResourcePack}
 import server.handoff.{HandedServer, Received, from_blob}
 import server.link.{Link}
 import server.plugin_resource_pack.{settings as pack_settings}
@@ -56,9 +59,15 @@ impl Part for Content {
     fn part_load(ctx: GlobalCtx) ! AbiError {
         _ = try ctx.registry_register(REGISTRY_BLOCK, "lamp", nbt("\{template: 'minecraft:stone', display: 'lamps:lamp'\}"))
         _ = try ctx.registry_register(REGISTRY_ENTITY_TYPE, "zone", nbt("\{template: 'minecraft:interaction', display: 'lamps:lamp', width: 0f, height: 0f\}"))
+        // more
     }
 }
 "#
+
+// Registered as well after a reload that has everyone configure again.
+const MORE: str = #"_ = try ctx.registry_register(REGISTRY_BLOCK, "lantern", nbt("\{template: 'minecraft:stone'\}"))"#
+
+const SERVERS_OWN: str = "https://example.com/pack.zip"
 
 /// What a player's game has, by what it's been sent: the packs it holds and the displays it shows, and the
 /// packs it was told to get since that was last asked.
@@ -66,19 +75,20 @@ struct Game {
     packs: List<(Uuid, String)> = []
     displays: List<i32> = []
     told: usize = 0
+    last: Uuid? = none
 }
 
 struct Play {
     boot: VanillaBoot
     dir: String
     runtime: String
+    built: String
     rig: Rig
     games: List<Game>
 }
 
-// The plugin with the model `model` in its assets, or without any.
-fn bundled(dir: String, runtime: String, model: str?) {
-    let built = join(dir.copy(), "plugins")
+// The plugin in `built` with the model `model` in its assets, or without any.
+fn bundled(dir: String, built: String, runtime: String, model: str?) {
     let ext = if runtime == "wasm" { "wasm" } else { native_ext() }
     var zip = ZipWriter.new()
     zip.add("plugin.toml", read(join(built.copy(), "lamps.toml"))!)
@@ -105,9 +115,11 @@ fn loaded(boot: VanillaBoot, dir: String, runtime: String, replays: bool) -> (Pl
 }
 
 // A server on the world in `dir`, made anew where `wipe`, that saves its players, and `records` what it's
-// handed.
-fn served(boot: VanillaBoot, dir: String, runtime: String, now: u64, wipe: bool, records: bool) -> Rig {
-    let (host, vanilla) = loaded(boot, dir.copy(), runtime, false)
+// handed. Where `requires`, it has a pack of its own that players must have.
+fn served(boot: VanillaBoot, dir: String, runtime: String, now: u64, wipe: bool, records: bool, requires: bool = false) -> Rig {
+    let (host, plain) = loaded(boot, dir.copy(), runtime, false)
+    var vanilla = plain
+    if requires { vanilla.configuration.pack = some(ResourcePack { id: Uuid.new(1, 2), url: SERVERS_OWN, hash: "", required: true, prompt: none }) }
     let net = Net.new()!
     let world = join(dir.copy(), "world")
     var server = open_server_on(vanilla, if records { Link.record(net) } else { Link.live(net) }, world.copy(), wipe)
@@ -166,9 +178,11 @@ impl Play {
                 var r = Reader.new(body.copy())
                 if id == ClientboundResourcePackPush.id(State.Play) {
                     let p = ClientboundResourcePackPush.read(mut r)!
+                    if p.url == SERVERS_OWN { continue }
                     self.games[at].told += 1
                     self.games[at].packs = self.games[at].packs.filter(|k| k.0 != p.pack)
                     self.games[at].packs.push((p.pack, p.hash.copy()))
+                    self.games[at].last = some(p.pack)
                 } else if id == ClientboundResourcePackPop.id(State.Play) {
                     let gone = ClientboundResourcePackPop.read(mut r)!.pack
                     self.games[at].packs = self.games[at].packs.filter(|k| gone != none and gone != some(k.0))
@@ -188,10 +202,11 @@ impl Play {
     }
 
     // Checks the packs each game was told to get since this was last asked, those it holds, and the
-    // displays it shows: Steve's, Alex's and Wes's.
+    // displays it shows: Steve's, Alex's, Wes's and Pat's.
     fn shows(mut self, what: str, want: str) {
         self.rig.tick_n(5)
         self.watch()
+        for c in self.rig.clients { assert(not c.closed, "{self.runtime}, {what}: {c.name} was cut off") }
         var out = List<String>()
         for g in mut self.games {
             out.push("{g.told} {g.packs.len()} {g.displays.len()}")
@@ -201,18 +216,29 @@ impl Play {
         assert(got == want, "{self.runtime}, {what}: {got}, not {want}")
     }
 
-    // Has the client at `at` say `said` of the one pack its game holds.
-    fn says(mut self, at: usize, said: ResourcePackAction) {
+    // Has the client at `at` say `said` of the pack it was last told to get.
+    fn says(mut self, at: usize, said: ResourcePackAction, state: State = State.Play) {
         self.watch()
-        assert(self.games[at].packs.len() == 1, "{self.rig.clients[at].name} holds {self.games[at].packs.len()} packs")
-        let (id, _) = self.games[at].packs[0].copy()
-        self.rig.send(at, packet(ServerboundResourcePack { pack: id, action: said }, State.Play))
+        let id = self.games[at].last ?? panic("{self.rig.clients[at].name} was never told to get a pack")
+        // The game lets go of one it couldn't get, or wasn't let.
+        if said.is_terminal() and said != ResourcePackAction.SuccessfullyLoaded { self.games[at].packs = self.games[at].packs.filter(|k| k.0 != id) }
+        self.rig.send(at, packet(ServerboundResourcePack { pack: id, action: said }, state))
         self.rig.tick_n(3)
+        let problems = self.rig.server.take_logs().filter(|e| e.message.contains("Failed to handle packet"))
+        if not problems.is_empty() { panic("{self.rig.clients[at].name}'s answer: {problems[0].message}") }
+    }
+
+    // Has the client at `at`, which was asked to, configure again, and say `said` of its pack meanwhile.
+    fn configures(mut self, at: usize, said: ResourcePackAction? = none) {
+        self.rig.begin_reconfigure(at)
+        if let action = said { self.says(at, action, State.Configuration) }
+        self.rig.until_finished(at)
+        self.rig.finish_join(at)
     }
 
     // The plugin's assets changed to the model `model` as the server runs.
     fn reloaded(mut self, model: str) {
-        bundled(self.dir.copy(), self.runtime.copy(), some(model))
+        bundled(self.dir.copy(), self.built.copy(), self.runtime.copy(), some(model))
         if let d = mut self.rig.server.driver.value {
             let ReloadAsked.Readying(_) = d.host.ask_reload(some(["lamps"]), false) else panic("the reload isn't getting ready")
         }
@@ -234,6 +260,7 @@ impl Play {
     // Replays what the server recorded since it started: everyone is sent the same.
     fn replayed(mut self) {
         self.rig.settle()
+        _ = self.rig.server.take_logs()
         let tape = self.rig.server.take_log()
         let (host, vanilla) = loaded(self.boot, self.dir.copy(), self.runtime.copy(), true)
         var again = open_server_on(vanilla, Link.replay(tape)!, join(self.dir.copy(), "replay"), true, false)
@@ -247,14 +274,15 @@ impl Play {
     }
 
     // A hot restart into a server that offers the pack as `offered` does, and `records` what it's handed.
-    // Where `configured`, something the clients are told only as they configure changed.
-    fn restarted(mut self, elsewhere: bool = false, configured: bool = false, records: bool = false) {
+    // `changes` is what else changed, which with the registries the clients are told only as they configure.
+    // Where `requires`, the server has a pack of its own, and where `without`, it offers the plugins' to nobody.
+    fn restarted(mut self, elsewhere: bool = false, changes: List<String> = [], records: bool = false, requires: bool = false, without: bool = false) {
         self.watch()
         let blob = handed_over(mut self.rig).to_blob()
         let Received.Handed(parsed) = from_blob(blob) else panic("the handoff doesn't read")
         var handed = parsed
         ended(mut self.rig)
-        var rig = served(self.boot, self.dir.copy(), self.runtime.copy(), self.rig.now, false, records)
+        var rig = served(self.boot, self.dir.copy(), self.runtime.copy(), self.rig.now, false, records, requires)
         rig.server.continue_counts(handed)
         for p in mut handed.players {
             let (conn, socket) = rig.net.pair()!
@@ -267,85 +295,118 @@ impl Play {
             assert(unsafe { Instant.now() }.secs_since(start) < 60.0, "the players weren't staged")
             rig.wait_step()
         }
-        let changes: List<String> = if configured { ["registries"] } else { [] }
         assert(rig.server.adopt_handed(rig.net, handed.players, changes, rig.now) == handed.players.len(), "the players weren't taken over")
         rig.server.settle_carried_plugins()
-        offered(mut rig, elsewhere)
+        if without { rig.server.offer_no_plugin_assets() } else { offered(mut rig, elsewhere) }
         rig.settle()
         self.rig = rig
-        if configured {
-            for at in 0..self.games.len() { self.rig.reconfigure(at) }
-        }
-        self.rig.tick_n(5)
-        for c in self.rig.clients { assert(not c.closed, "{c.name} was cut off") }
     }
 }
 
 fn kept(boot: VanillaBoot, runtime: String) {
     let dir = temp_dir()!
-    assert(build_plugin(dir.copy(), "lamps", String(LAMPS), "\"registries\"", runtime == "wasm", "1.10"), "building the plugin needs calx")
-    bundled(dir.copy(), runtime.copy(), some("stone"))
+    let wasm = runtime == "wasm"
+    let more = join(dir.copy(), "more")
+    assert(build_plugin(dir.copy(), "lamps", String(LAMPS), "\"registries\"", wasm, "1.10"), "building the plugin needs calx")
+    assert(build_plugin(more.copy(), "lamps", LAMPS.replace("// more", MORE), "\"registries\"", wasm, "1.10"), "building the plugin needs calx")
+    let built = join(dir.copy(), "plugins")
+    bundled(dir.copy(), built.copy(), runtime.copy(), some("stone"))
     var first = served(boot, dir.copy(), runtime.copy(), 0, true, false)
     offered(mut first, false)
-    var play = Play { boot: boot.copy(), dir: dir.copy(), runtime: runtime.copy(), rig: first, games: [] }
-    for name in ["Steve", "Alex", "Wes"] {
+    var play = Play { boot: boot.copy(), dir: dir.copy(), runtime: runtime.copy(), built: built, rig: first, games: [] }
+    for name in ["Steve", "Alex", "Wes", "Pat"] {
         let at = play.rig.configure(name)
         play.rig.clients[at].play_bytes = some([])
         play.rig.finish_join(at)
         play.games.push(Game {})
     }
+    let (steve, alex, wes, pat) = (0usize, 1usize, 2usize, 3usize)
+    let (got, getting, unwanted, failed) = (ResourcePackAction.SuccessfullyLoaded, ResourcePackAction.Accepted, ResourcePackAction.Declined, ResourcePackAction.FailedDownload)
     _ = answer(mut play.rig, "setblock 1 -59 1 lamps:lamp")
     let made = answer(mut play.rig, "summon lamps:zone 2.0 -60 2.0")
     assert(made.starts_with("Summoned"), made)
-    play.shows("as they join", "1 1 0, 1 1 0, 1 1 0")
+    play.shows("as they join", "1 1 0, 1 1 0, 1 1 0, 1 1 0")
 
     // Changed as the server runs, so the pack has an ID a new server wouldn't give it. Steve's game loads
-    // it, Alex's is at it and Wes doesn't want it.
+    // it, Alex's and Pat's are at it and Wes doesn't want it.
     play.reloaded("dirt")
-    play.shows("after a reload", "1 1 0, 1 1 0, 1 1 0")
-    play.says(0, ResourcePackAction.SuccessfullyLoaded)
-    play.says(1, ResourcePackAction.Accepted)
-    play.says(2, ResourcePackAction.Declined)
-    play.shows("once Steve's game loaded it", "0 1 2, 0 1 0, 0 1 0")
+    play.shows("after a reload", "1 1 0, 1 1 0, 1 1 0, 1 1 0")
+    play.says(steve, got)
+    play.says(alex, getting)
+    play.says(wes, unwanted)
+    play.says(pat, getting)
+    play.shows("once Steve's game loaded it", "0 1 2, 0 1 0, 0 0 0, 0 1 0")
 
-    // The same pack at another address.
+    // The same pack at another address. Pat's game can't get it from the one it was told, so it's told the
+    // new one, once.
     play.restarted(elsewhere: true)
-    play.shows("after a restart with the same pack", "0 1 2, 0 1 0, 0 1 0")
-    play.says(1, ResourcePackAction.SuccessfullyLoaded)
-    play.shows("once Alex's game loaded it", "0 1 2, 0 1 2, 0 1 0")
+    play.shows("after a restart with the same pack", "0 1 2, 0 1 0, 0 0 0, 0 1 0")
+    play.says(alex, got)
+    play.says(pat, failed)
+    play.shows("once Alex's game loaded it and Pat's failed to", "0 1 2, 0 1 2, 0 0 0, 1 1 0")
+    play.says(pat, failed)
     _ = answer(mut play.rig, "setblock 3 -59 1 lamps:lamp")
-    play.shows("with one more lamp", "0 1 3, 0 1 3, 0 1 0")
+    play.shows("with one more lamp, and Pat's failed again", "0 1 3, 0 1 3, 0 0 0, 0 0 0")
 
     // Changed as this one runs: what they have goes, by the ID they have it by.
     play.reloaded("gravel")
-    play.shows("after a reload on the new server", "1 1 0, 1 1 0, 1 1 0")
-    play.says(0, ResourcePackAction.SuccessfullyLoaded)
-    play.shows("once Steve's game loaded that one", "0 1 3, 0 1 0, 0 1 0")
+    play.shows("after a reload on the new server", "1 1 0, 1 1 0, 1 1 0, 1 1 0")
+
+    // The same pack, and a block more, which everyone configures again for. Steve's game says it loaded
+    // before it knows of that, and Alex's as it configures.
+    play.built = join(more, "plugins")
+    play.rig.server.allow_registry_reload(true)
+    play.reloaded("gravel")
+    play.says(steve, got)
+    play.configures(steve)
+    play.configures(alex, some(got))
+    play.configures(wes)
+    play.configures(pat)
+    play.shows("after a reload with another block", "0 1 3, 0 1 3, 0 1 0, 0 1 0")
 
     // Changed over the restart.
-    bundled(dir.copy(), play.runtime.copy(), some("sand"))
+    bundled(dir.copy(), play.built.copy(), play.runtime.copy(), some("sand"))
     play.restarted(records: true)
-    play.shows("after a restart with another pack", "1 1 0, 1 1 0, 1 1 0")
-    play.says(0, ResourcePackAction.SuccessfullyLoaded)
-    play.says(2, ResourcePackAction.FailedDownload)
+    play.shows("after a restart with another pack", "1 1 0, 1 1 0, 1 1 0, 1 1 0")
+    play.says(steve, got)
+    play.says(wes, unwanted)
+    play.shows("once Steve's game loaded that one", "0 1 3, 0 1 0, 0 0 0, 0 1 0")
     play.replayed()
 
-    // The same one, and each configures again. Wes's game hasn't got it, so it's told to get it again.
-    play.restarted(configured: true, records: true)
-    play.shows("after they configured again", "0 1 3, 0 1 0, 1 1 0")
-    play.says(1, ResourcePackAction.SuccessfullyLoaded)
-    play.shows("once Alex's game loaded it after that", "0 1 3, 0 1 3, 0 1 0")
+    // The same one, and each configures again. Pat's game says it failed before it knows of that, so it's
+    // told once more as it joins, and Alex's says it loaded as it configures.
+    play.restarted(changes: ["registries"], records: true)
+    play.says(pat, failed)
+    play.configures(steve)
+    play.configures(alex, some(got))
+    play.configures(wes)
+    play.configures(pat)
+    play.shows("after they configured again", "0 1 3, 0 1 3, 0 0 0, 1 1 0")
     play.replayed()
 
-    // Gone over the restart, and there again after the next.
-    bundled(dir.copy(), play.runtime.copy(), none)
-    play.restarted(elsewhere: true)
-    play.shows("after a restart without a pack", "0 0 0, 0 0 0, 0 0 0")
-    bundled(dir.copy(), play.runtime.copy(), some("sand"))
+    // Gone over the restart, into a server that requires a pack of its own: what Pat's game says of the one
+    // it had isn't about that.
+    bundled(dir.copy(), play.built.copy(), play.runtime.copy(), none)
+    play.restarted(elsewhere: true, requires: true)
+    play.says(pat, unwanted)
+    play.shows("after a restart without a pack", "0 0 0, 0 0 0, 0 0 0, 0 0 0")
+
+    // There again after the next.
+    bundled(dir.copy(), play.built.copy(), play.runtime.copy(), some("sand"))
     play.restarted()
-    play.shows("after a restart with a pack again", "1 1 0, 1 1 0, 1 1 0")
-    play.says(0, ResourcePackAction.SuccessfullyLoaded)
-    play.shows("once Steve's game loaded it again", "0 1 3, 0 1 0, 0 1 0")
+    play.shows("after a restart with a pack again", "1 1 0, 1 1 0, 1 1 0, 1 1 0")
+    play.says(steve, got)
+    play.shows("once Steve's game loaded it again", "0 1 3, 0 1 0, 0 1 0, 0 1 0")
+
+    // The server's own pack changed, for which every pack a game has goes.
+    play.restarted(changes: ["resource pack"], requires: true)
+    play.shows("after a restart with another pack of the server's own", "1 1 0, 1 1 0, 1 1 0, 1 1 0")
+    play.says(steve, got)
+    play.shows("once Steve's game loaded it after that", "0 1 3, 0 1 0, 0 1 0, 0 1 0")
+
+    // Nobody is offered it any more.
+    play.restarted(without: true)
+    play.shows("after a restart with the pack off", "0 0 0, 0 0 0, 0 0 0, 0 0 0")
 
     ended(mut play.rig)
     remove_dir_all(dir)!
