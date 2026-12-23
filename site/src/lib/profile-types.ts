@@ -189,11 +189,11 @@ export interface ProfilePoolUse {
 	queue_max?: number;
 }
 
-/** Something the tick thread waited for. */
+/** Something the tick thread waited for, in the ticks and between them. */
 export interface ProfileWait {
 	id: string;
 	total_ns: number;
-	/** The most in one tick. */
+	/** The most in one tick, or between two. */
 	max_ns: number;
 	times: number;
 }
@@ -357,6 +357,8 @@ export interface CalciteProfile {
 	cpu?: ProfileCpu;
 	/** From revision 4 on. */
 	pools?: ProfilePoolUse[];
+	/** The chunks asked for and not ready at the end of a tick, in all dimensions. */
+	chunks_away?: { mean: number; max: number };
 	waits?: ProfileWait[];
 	tree: ProfileTreeNode;
 	entities: ProfileEntityRow[];
@@ -666,6 +668,7 @@ export function validateProfile(raw: unknown): CalciteProfile | null {
 		...(Array.isArray(raw.pools) && {
 			pools: raw.pools.slice(0, 32).filter(isObj).map((p) => ({ id: str(p.id, 'other', 48), ...optionalNumbers(p, ['threads', 'run_ns', 'wait_ns', 'idle_ns', 'queue_mean', 'queue_max']) })),
 		}),
+		...(isObj(raw.chunks_away) && { chunks_away: { mean: Math.max(0, num(raw.chunks_away.mean)), max: Math.max(0, num(raw.chunks_away.max)) } }),
 		...(Array.isArray(raw.waits) && {
 			waits: raw.waits.slice(0, 32).filter(isObj).map((w) => ({ id: str(w.id, 'other', 48), total_ns: Math.max(0, num(w.total_ns)), max_ns: Math.max(0, num(w.max_ns)), times: Math.max(0, Math.floor(num(w.times))) })),
 		}),

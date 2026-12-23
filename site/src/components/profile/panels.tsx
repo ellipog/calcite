@@ -862,6 +862,7 @@ export function SystemPanel({ profile }: { profile: CalciteProfile }) {
 		{ title: run.settings, name: run.setting, facts: Object.entries(sv.settings ?? {}) },
 		{ title: run.rules, name: run.rule, facts: Object.entries(sv.game_rules ?? {}) },
 	].filter((l) => l.facts.length > 0);
+	if (profile.chunks_away) env.push([run.chunksAway, `${fixed(profile.chunks_away.mean, 1)} / ${fixed(profile.chunks_away.max)}`]);
 	// A pool's threads as the server is set up, and what they did.
 	const uses = profile.pools ?? [], waits = profile.waits ?? [];
 	const timed = uses.some((u) => u.run_ns !== undefined), queued = uses.some((u) => u.queue_mean !== undefined);

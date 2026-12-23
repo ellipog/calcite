@@ -22,18 +22,23 @@ import test.support.hostile.{Rig, Vanilla, WORLDS, chunks_received, load_vanilla
 import world.clocks.{Clocks}
 import world.weather.{Weather}
 
-// `n` ticks, each timed and given to the profiler as the server's loop does, `tick_took`.
+// A tick, timed and given to the profiler as the server's loop does, `tick_took`.
+fn tick(rig: mut Rig, a: usize) {
+    rig.send(a, chunks_received())
+    rig.send(a, packet(ServerboundClientTickEnd {}, State.Play))
+    rig.now += 50000000
+    let start = unsafe { Instant.now() }
+    rig.server.open_tick(rig.now)
+    // What the loop handles before the tick it opened.
+    unsafe { thread.sleep(100000) }
+    rig.server.tick(rig.now)
+    rig.server.tick_took(unsafe { Instant.now() }.nanos_since(start))
+}
+
+// `n` ticks, with the chunks asked for in each there before the next.
 fn ticks(rig: mut Rig, a: usize, n: i32) {
     for _ in 0..n {
-        rig.send(a, chunks_received())
-        rig.send(a, packet(ServerboundClientTickEnd {}, State.Play))
-        rig.now += 50000000
-        let start = unsafe { Instant.now() }
-        rig.server.open_tick(rig.now)
-        // What the loop handles before the tick it opened.
-        unsafe { thread.sleep(100000) }
-        rig.server.tick(rig.now)
-        rig.server.tick_took(unsafe { Instant.now() }.nanos_since(start))
+        tick(mut rig, a)
         rig.settle()
     }
 }
@@ -113,22 +118,29 @@ fn check_profile(profile: Json) {
     }
 }
 
-// What the pools did in the 60 ticks and what the ticks waited for, a chunk far off and a save (CAL-2870).
+// What the pools did in the 60 ticks and what the tick thread waited for: a chunk far off, whether there's
+// a lodestone there, and a save (CAL-2870).
 fn check_pools(profile: Json) {
-    var ticks_ns: u64 = 0
-    for t in rows(profile, "ticks") { ticks_ns += number(t, "ns") }
     var waited = Set<String>()
-    var total: u64 = 0
     for w in rows(profile, "waits") {
         println("waited for {w}")
         waited.insert(word(w, "id"))
-        total += number(w, "total_ns")
         assert(number(w, "times") > 0 and number(w, "max_ns") <= number(w, "total_ns"), "profile_steps: {w} doesn't add up")
     }
-    for id in ["chunk", "region_sync", "save_writers"] {
+    for id in ["chunk", "region_read", "region_sync", "save_writers"] {
         assert(waited.contains(String(id)), "profile_steps: no wait for {id} in {profile.get(String("waits")) ?? Json.Null}")
     }
-    assert(total <= ticks_ns, "profile_steps: the ticks waited {total} ns of {ticks_ns}")
+    // The commands came between ticks, so no tick has their waits.
+    for s in rows(profile, "spikes") {
+        if s.get(String("waits")) == none { continue }
+        for w in rows(s, "waits") {
+            assert(number(w, "ns") <= number(s, "ns"), "profile_steps: a tick waited longer than it took: {s}")
+        }
+    }
+    // The chunks around the player weren't there as the tick after it was sent far off ended.
+    let chunks = profile.get(String("chunks_away")) ?? panic("profile_steps: nothing says how many chunks were asked for")
+    println("chunks asked for {chunks}")
+    assert(number(chunks, "max") > 0, "profile_steps: no chunk was asked for: {chunks}")
 
     var run: u64 = 0
     var seen = Set<String>()
@@ -203,7 +215,13 @@ pub fn main() {
     rig.server.start_cli_profile("{WORLDS}/profile_steps/steps.json")
     ticks(mut rig, a, 30)
     rig.server.command("spreadplayers 3000 3000 1 40 false Bot")
-    ticks(mut rig, a, 10)
+    // The thread that reads chunks stands still for a tick.
+    var held = rig.server.stall_chunk_io_for_test(0) else panic("profile_steps: no thread reads chunks")
+    tick(mut rig, a)
+    held.send(true)
+    // The tick thread waits for that thread to look for the lodestone.
+    rig.server.command("give Bot compass[lodestone_tracker=\{target:\{pos:[I;90000,-60,90000],dimension:\"overworld\"\},tracked:true\}]")
+    ticks(mut rig, a, 9)
     rig.server.command("save-all flush")
     ticks(mut rig, a, 20)
     let saved = rig.server.finish_cli_profile() else panic("profile_steps: no profile was saved")

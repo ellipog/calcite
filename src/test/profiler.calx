@@ -4,9 +4,9 @@ module test.profiler
 import chat.language.{Language}
 import java.text.{format_fixed}
 import plugin.stats.{HandlerStat, PluginRow, SLOT_COUNT, SLOT_TASK}
-import server.cpu_probe.{CgroupStat, ThreadSched, ThreadTimes, allowed_in, container_at, limit_in, model_in, sched_in, stolen_in, threads_in}
+import server.cpu_probe.{CgroupStat, ThreadSched, ThreadTimes, allowed_in, container_at, limit_in, model_in, sched_in, started_in, stolen_in, threads_in}
 import server.i18n.{Locale, cmd_profile_status_running}
-import server.pool_use.{POOL_COUNT, POOL_GENERATORS, POOL_GENERATOR_LEAD, POOL_LIGHT, POOL_PACKETS, PoolUse, TickWaits, WAIT_CHUNK, WAIT_LIGHT, pool_id, pool_of, wait_rows}
+import server.pool_use.{POOL_COUNT, POOL_GENERATOR_LEAD, POOL_LIGHT, POOL_PACKETS, PoolUse, TickWaits, WAIT_CHUNK, WAIT_LIGHT, pool_id, pool_of, wait_rows}
 import server.profiler.{CHUNK_SUB_RANDOM, CHUNK_SUB_SPAWNING, DimSnapshot, FLAG_AUTOSAVE, MsptStats, PHASE_BETWEEN, PHASE_BLOCK_ENTITIES, PHASE_CHUNKS, PHASE_ENTITIES, PHASE_FUNCTIONS, PHASE_NETWORK, PHASE_PERSISTENCE, PluginShare, PluginTop, ProfileOptions, ProfileResult, Profiler, STEP_LEVEL_EVENTS, STEP_RAIDS, STEP_SEND_CHUNKS, STEP_SERVICES, STEP_SETTLE, ServerSnapshot, SpikeEntry, XrayCounts, XrayMemory, XrayReport, XrayShare, compute_mspt_stats, parse_duration_ns, parse_upload_response, start_upload, stolen_since}
 import server.profiler_ui.{fmt_duration_ms, format_health_lines, format_health_lines_in, format_health_plugins_in, format_health_xray_in, format_monitor_line, format_mspt_lines, format_mspt_lines_in, format_mspt_plugins_in, format_mspt_xray_in, format_plugins_lines_in, format_profile_summary, format_profile_summary_in, format_spikes_lines, format_spikes_lines_in, format_tps_lines, format_tps_lines_in, format_tps_plugins_in, format_upload_done, format_xray_lines_in, parse_start_options, parse_stop_options}
 import std.env.{os}
@@ -14,6 +14,7 @@ import std.fs.{make_dir_all, remove_dir_all, temp_dir, write_text}
 import std.http.server.{Response, Server}
 import std.json.{Json, parse}
 import std.thread
+import std.thread.{Task}
 import std.time.{Timestamp}
 import std.zlib.{Format, decompress}
 import world.entity_classes.{entity_type_index}
@@ -250,8 +251,18 @@ fn json_f64(j: Json, path: str) -> f64 {
     return json_at(j, path).as_f64() ?? panic("{path} isn't a number")
 }
 
-fn thread_times(id: u32, name: str, run_ns: u64, wait_ns: u64) -> ThreadTimes {
-    return ThreadTimes { id: id, name: String(name), sched: ThreadSched { run_ns: run_ns, wait_ns: wait_ns } }
+fn thread_times(id: u32, name: str, run_ns: u64, wait_ns: u64, age_ns: u64? = none) -> ThreadTimes {
+    return ThreadTimes { id: id, name: String(name), sched: ThreadSched { run_ns: run_ns, wait_ns: wait_ns }, age_ns: age_ns }
+}
+
+// A thread of the packets' pool that does next to nothing for a tenth of a second.
+struct Sleeper {}
+
+impl Task for Sleeper {
+    fn run(own self) {
+        thread.set_name("Codec")
+        unsafe { thread.sleep(100000000) }
+    }
 }
 
 // The pools' threads and queues, and the timers of what the tick thread waits for (CAL-2870).
@@ -262,17 +273,21 @@ fn pools_and_waits() {
     }
     check(pools, "tick_work generators generator_lead chunk_readers chunk_savers packets rays save_writers save_writers region_files region_files light light other none ", "the pools of the threads' names")
 
-    // Read twice, 1000 ns apart: the first thread ran for 300 of them, waited 100 and slept the rest.
-    // The third has the number of one that ended, and the fourth is new, so when they started isn't known.
+    // Read 1000 ns apart: the first thread ran for 300 of them, waited 100 and slept the rest. The third
+    // has the number of one that ended, and has been there for 400, and nothing says how long the fourth,
+    // which is new, has. Then 500 ns later one is new that has been there for 90, and one that hadn't run
+    // before.
     var u = PoolUse.new([thread_times(5, "Worldgen", 100, 10), thread_times(6, "Worldgen main", 50, 0), thread_times(7, "Server thread", 900, 0)], 1000)
-    u.read([thread_times(5, "Worldgen", 400, 110), thread_times(7, "Server thread", 1900, 0), thread_times(6, "Chunk worker", 20, 5), thread_times(8, "worker 3", 30, 0)], 2000)
-    u.read([thread_times(5, "Worldgen", 400, 110), thread_times(9, "Worldgen", 70, 0)], 2500)
+    let third = thread_times(6, "Chunk worker", 20, 5, some(400))
+    check("{u.knows(thread_times(5, "Worldgen", 400, 110))} {u.knows(third)} {u.knows(thread_times(8, "worker 3", 30, 0))}", "true false false", "the threads that were there")
+    u.read([thread_times(5, "Worldgen", 400, 110), thread_times(7, "Server thread", 1900, 0), third, thread_times(8, "worker 3", 30, 0)], 2000)
+    u.read([thread_times(5, "Worldgen", 400, 110), thread_times(9, "Worldgen", 70, 0, some(90)), thread_times(10, "Light", 100, 0, some(9000))], 2500)
     var did = String()
     for i in 0..POOL_COUNT {
         let t = u.times[i]
         if t.threads > 0 { did.push_str("{pool_id(i)} {t.threads}: {t.run_ns} {t.wait_ns} {t.idle_ns}, ") }
     }
-    check(did, "tick_work 1: 30 0 0, generators 2: 370 100 1100, chunk_readers 1: 20 5 0, ", "what the pools' threads did")
+    check(did, "tick_work 1: 0 0 0, generators 2: 370 100 1120, chunk_readers 1: 20 5 375, light 1: 100 0 400, ", "what the pools' threads did")
     check("{u.times[POOL_GENERATOR_LEAD].threads} {u.queues[POOL_LIGHT].mean()}", "0 0.0", "a thread that ended, and a queue never looked at")
 
     // Nothing's timed till a tick's end says a profile is being taken, and what a tick waited is
@@ -294,6 +309,28 @@ fn pools_and_waits() {
     var after = wait_rows()
     w.take_into(mut after, false)
     check("{after[WAIT_LIGHT].times} {after[WAIT_LIGHT].ns} {w.start() == none}", "0 0 true", "a tick's waits are given once")
+
+    // When a thread started, whatever its name has in it.
+    let numbers = "S 1 2 3 0 -1 4194304 5 0 0 0 1 2 0 0 20 0 9 0 32800123 7 8"
+    check("{started_in("12 (Chunk worker) {numbers}") ?? 0} {started_in("12 (a) 1 (b) {numbers}") ?? 0} {started_in(String("12 (Codec) S 1 2")) == none} {started_in(String()) == none}", "328001230000000 328001230000000 true true", "when a thread started")
+
+    // One that starts while a profile's being taken had nothing to do for most of the time it was there,
+    // and what it had before then isn't counted.
+    if os() == "linux" {
+        var p = Profiler.new()
+        _ = p.start(0, 1700000000000, 1, ProfileOptions { local_only: true })
+        unsafe { thread.sleep(200000000) }
+        let sleeper = unsafe { Thread.spawn(Sleeper {}) }
+        unsafe { thread.sleep(50000000) }
+        let done = p.finish(300000000, ServerSnapshot { mc_version: String("26.4") }, none, none) else panic("expected a profile with a new thread")
+        sleeper.join()
+        let Json.Array(list) = json_at(parse(done.json.copy())!, "/pools") else panic("pools isn't a list")
+        var idle: u64 = 0
+        for row in list {
+            if json_str(row, "/id") == "packets" { idle = json_at(row, "/idle_ns").as_u64() ?? 0 }
+        }
+        check("{idle >= 20000000} {idle < 200000000}", "true true", "a new thread with nothing to do for {idle} ns")
+    }
 }
 
 pub fn main() {
@@ -805,7 +842,7 @@ pub fn main() {
         // The first tick is a spike by its time.
         let wall = stp.clock_ns() - began + if i == 0 { 60000000 } else { 0 }
         walls += wall
-        // What it waited for, and how much two pools had (CAL-2870).
+        // What it waited for, and how much a pool had and how many chunks were asked for (CAL-2870).
         var waited = wait_rows()
         waited[WAIT_LIGHT].ns = 5000000 >> u64.wrap(i)
         waited[WAIT_LIGHT].times = 1
@@ -815,12 +852,16 @@ pub fn main() {
         }
         var held = List<usize>()
         for _ in 0..POOL_COUNT { held.push(0) }
-        held[POOL_GENERATORS] = [40usize, 5, 0][usize.wrap(i)]
         held[POOL_PACKETS] = 1
-        stp.pools_ticked(waited, held)
+        stp.pools_ticked(waited, held, [40usize, 5, 0][usize.wrap(i)])
         _ = stp.end_tick(wall)
         snow += 50000000
     }
+    // What a command after the last tick waited for is in no tick.
+    var last_waits = wait_rows()
+    last_waits[WAIT_LIGHT].ns = 6000000
+    last_waits[WAIT_LIGHT].times = 2
+    stp.add_waits(last_waits)
     let sres = stp.finish(snow, ServerSnapshot { mc_version: String("26.4") }, none, none) else panic("expected a profile with steps")
     stp.open_tick(snow)
     check("{stp.times_steps()}", "false", "no steps are timed after the session")
@@ -834,7 +875,7 @@ pub fn main() {
     for row in wait_list {
         waits.push_str("{json_str(row, "/id")}:{json_num(row, "/total_ns")}:{json_num(row, "/max_ns")}:{json_num(row, "/times")} ")
     }
-    check(waits, "chunk:40000000:40000000:3 light:8750000:5000000:3 ", "what the ticks waited for")
+    check(waits, "chunk:40000000:40000000:3 light:14750000:6000000:5 ", "what the tick thread waited for")
     check("{json_str(sjson, "/spikes/0/waits/0/id")}:{json_num(sjson, "/spikes/0/waits/0/ns")} {json_str(sjson, "/spikes/0/waits/1/id")}:{json_num(sjson, "/spikes/0/waits/1/ns")}", "chunk:40000000 light:5000000", "what the slow tick waited for, the longest first")
     let Json.Array(pool_list) = json_at(sjson, "/pools") else panic("pools isn't a list")
     var queues = String()
@@ -844,7 +885,8 @@ pub fn main() {
             queues.push_str("{id}:{json_f64(row, "/queue_mean")}:{json_num(row, "/queue_max")} ")
         }
     }
-    check(queues, "generators:15.0:40 packets:1.0:1 ", "how much the pools had")
+    check(queues, "packets:1.0:1 ", "how much the pools had")
+    check("{json_f64(sjson, "/chunks_away/mean")} {json_num(sjson, "/chunks_away/max")}", "15.0 40", "the chunks asked for")
     // The profiler's own readings are a step too, where they take any time.
     var listed = String()
     var took = Map<String, u64>()

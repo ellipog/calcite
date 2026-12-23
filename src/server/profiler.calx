@@ -22,7 +22,7 @@ module server.profiler
 
 import java.text.{format_fixed}
 import plugin.stats.{HandlerStat, PluginRow, handlers_since, slot_name}
-import server.cpu_probe.{CgroupStat, CpuLimit, STEAL_STEP_US, ThreadSched, allowed_processors, cpu_limit, probes, process_threads, stolen_us, thread_sched}
+import server.cpu_probe.{CgroupStat, CpuLimit, STEAL_STEP_US, ThreadSched, allowed_processors, cpu_limit, probes, process_threads, stolen_us, thread_age, thread_sched}
 import server.pool_use.{POOL_COUNT, PoolUse, WAIT_COUNT, WaitTimes, has_queue, pool_id, wait_id, wait_rows}
 import server.profile_facts.{RunFacts, write_facts}
 import json.gson.{JsonWriter}
@@ -1360,7 +1360,7 @@ struct ActiveSession {
     stolen_last: u64? = none
     stolen_due: i32 = 0
     // What the pools did, and when their threads are read again; and what the tick thread waited for in
-    // its ticks, and the longest in one, by `WAIT_*` (CAL-2870).
+    // its ticks and between them, and the longest in one, by `WAIT_*` (CAL-2870).
     pools: PoolUse
     pools_due: u64
     waits: List<WaitTimes>
@@ -1441,6 +1441,16 @@ fn longest_steps(steps: List<u64>, total_ns: u64) -> List<(usize, u64)> {
         out.truncate(SPIKE_STEPS)
     }
     return out
+}
+
+// Adds what each pool's threads did since they were last read, at `now`, with how long each that has
+// started since has been there (CAL-2870).
+fn read_threads(s: mut ActiveSession, now: u64) {
+    var threads = process_threads()
+    for i in 0..threads.len() {
+        if not s.pools.knows(threads[i]) { threads[i].age_ns = thread_age(threads[i].id) }
+    }
+    s.pools.read(threads, now)
 }
 
 // What a tick waited for, longest first.
@@ -1707,24 +1717,36 @@ impl Profiler {
         return some((rows, s.xray_ticks, s.xray_at_start))
     }
 
-    /// As a tick ends, before `end_tick`: what the tick thread waited for in it, by `WAIT_*`, and how
-    /// much each pool has then, by `POOL_*` (CAL-2870).
-    pub fn pools_ticked(mut self, waited: own List<WaitTimes>, queued: List<usize>) {
-        if not self.cur.started { return }
-        let now = self.clock_ns()
+    /// Adds what the tick thread waited for, by `WAIT_*`, in a tick or between two (CAL-2870).
+    pub fn add_waits(mut self, waited: List<WaitTimes>) {
         if let s = mut self.session {
             for i in 0..WAIT_COUNT {
                 s.waits[i].ns += waited[i].ns
                 s.waits[i].times += waited[i].times
                 s.wait_max[i] = s.wait_max[i].max(waited[i].ns)
             }
-            s.pools.queued(queued)
+        }
+    }
+
+    /// As a tick ends, before `end_tick`: what the tick thread waited for in it, by `WAIT_*`, and then
+    /// how much each pool has, by `POOL_*`, and how many chunks are asked for (CAL-2870).
+    pub fn pools_ticked(mut self, waited: own List<WaitTimes>, queued: List<usize>, chunks: usize) {
+        self.add_waits(waited)
+        if not self.cur.started { return }
+        if let s = mut self.session { s.pools.queued(queued, chunks) }
+        self.cur.waited = waited
+    }
+
+    // Reads the threads again where it's time, once a tick's own time on a CPU has been taken (CAL-2870).
+    fn read_threads_due(mut self) {
+        if not self.active { return }
+        let now = self.clock_ns()
+        if let s = mut self.session {
             if now >= s.pools_due {
-                s.pools.read(process_threads(), now)
+                read_threads(mut s, now)
                 s.pools_due = now + THREADS_READ_NS
             }
         }
-        self.cur.waited = waited
     }
 
     /// Cancels an active session without writing or uploading.
@@ -2055,6 +2077,7 @@ impl Profiler {
 
         self.cur.stepping = false
         self.cur.waited.clear()
+        self.read_threads_due()
         if let thresh = self.monitor_threshold_ns {
             if total_ns >= thresh and (flags & FLAG_PAUSED) == 0 {
                 let now_m = self.cur.started_ns
@@ -2128,7 +2151,7 @@ impl Profiler {
         // counted (CAL-1733).
         add_plugins(mut s, 0, snap.plugin_pending)
         self.active = false
-        s.pools.read(process_threads(), self.clock_ns())
+        read_threads(mut s, self.clock_ns())
         let cpu_pct = self.sample_cpu()
         let rss = unsafe { memory() }
         let mem_limit = unsafe { memory_limit() }
@@ -2816,8 +2839,8 @@ fn write_cpu(w: mut JsonWriter, s: ActiveSession) {
     w.end_object()
 }
 
-// What each pool did, its threads' times left out where the system can't say, and what the tick thread
-// waited for (CAL-2870).
+// What each pool did, its threads' times left out where the system can't say, how many chunks were asked
+// for and not back, and what the tick thread waited for (CAL-2870).
 fn write_pools(w: mut JsonWriter, s: ActiveSession) {
     w.name(String("pools"))
     w.begin_array()
@@ -2842,6 +2865,13 @@ fn write_pools(w: mut JsonWriter, s: ActiveSession) {
         w.end_object()
     }
     w.end_array()
+    if s.pools.chunks.ticks > 0 {
+        w.name(String("chunks_away"))
+        w.begin_object()
+        jf_f64(mut w, "mean", s.pools.chunks.mean())
+        jf_u64(mut w, "max", s.pools.chunks.most)
+        w.end_object()
+    }
     w.name(String("waits"))
     w.begin_array()
     for i in 0..WAIT_COUNT {

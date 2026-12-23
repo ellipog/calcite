@@ -1,6 +1,6 @@
 /// What a profile says of the server's threads (CAL-2870): how long each pool's threads ran, stood in
-/// line for a CPU and had nothing to do, how much work the tick thread had out with each pool, and how
-/// long the tick thread itself waited, and for what.
+/// line for a CPU and had nothing to do, how much work the tick thread had out with some of them, how
+/// many chunks it had asked for, and how long it waited itself, and for what.
 ///
 /// The threads' times are the system's own, which it counts for every thread anyway, so the pools' threads
 /// do nothing more while a profile is taken. The rest is the tick thread's, and only while one is. None of
@@ -49,9 +49,11 @@ pub const WAIT_COUNT: usize = 6
 
 const WAIT_IDS: [str; 6] = ["chunk", "light", "generator", "region_read", "region_sync", "save_writers"]
 
-/// Whether the tick thread knows how much work the pool `i` has.
+/// Whether the tick thread knows how much work the pool `i` has. It doesn't of those that make, read and
+/// save chunks: it asks for a chunk, and the thread that reads the region files hands it to one of them,
+/// or to none (CAL-2870).
 pub fn has_queue(i: usize) -> bool {
-    return i == POOL_LIGHT or (i >= POOL_GENERATORS and i <= POOL_SAVE_WRITERS)
+    return i == POOL_LIGHT or (i >= POOL_PACKETS and i <= POOL_SAVE_WRITERS)
 }
 
 /// The name a profile has the pool `i` by.
@@ -94,8 +96,8 @@ pub struct PoolTimes {
     pub idle_ns: u64 = 0
 }
 
-/// How much work a pool was given and hadn't handed back, as the tick thread knew it at the end of each
-/// tick: the ticks looked at, the sum over them, and the most.
+/// How much was asked for and hadn't come back, as the tick thread knew it at the end of each tick: the
+/// ticks looked at, the sum over them, and the most.
 pub struct QueueLength {
     pub ticks: u64 = 0
     pub sum: u64 = 0
@@ -120,6 +122,8 @@ pub struct PoolUse {
     /// By pool.
     pub times: List<PoolTimes> = List<PoolTimes>()
     pub queues: List<QueueLength> = List<QueueLength>()
+    /// The chunks asked for, to be read or made.
+    pub chunks: QueueLength = QueueLength()
     // The threads as they were last read, and when, in nanoseconds of the profiler's clock.
     last: Map<u32, ThreadSched> = Map<u32, ThreadSched>()
     last_ns: u64 = 0
@@ -137,10 +141,17 @@ impl PoolUse {
         return u
     }
 
-    /// Adds what the threads did since they were last read. One that has started since had no time before
-    /// it, and when it started isn't known, so only its time on a CPU or in line counts. What one that has
-    /// ended since did is missed, so the threads are read more often than a pool lets one go for having
-    /// nothing to do. Only a full save's `Save writer` threads end as soon as they're done.
+    /// Whether `t` was there as the threads were last read. The system uses a thread's number again once
+    /// it has ended, for one that has run less.
+    pub fn knows(self, t: ThreadTimes) -> bool {
+        let then = self.last.find(t.id) else return false
+        return then.run_ns <= t.sched.run_ns and then.wait_ns <= t.sched.wait_ns
+    }
+
+    /// Adds what the threads did since they were last read, and of one that has started since, what it did
+    /// in the time it has been there, or nothing where that isn't known. What one that has ended since did
+    /// is missed, so the threads are read more often than a pool lets one go for having nothing to do. Only
+    /// a full save's `Save writer` threads end as soon as they're done.
     pub fn read(mut self, threads: List<ThreadTimes>, now: u64) {
         let gone = now.saturating_sub(self.last_ns)
         var seen = Map<u32, ThreadSched>()
@@ -151,28 +162,29 @@ impl PoolUse {
             let pool = pool_of(t.name) else continue
             counts[pool] += 1
             var before = ThreadSched()
-            var known = false
-            // A number is used again once its thread has ended, by one that has run less.
-            if let then = self.last.find(t.id) {
-                if then.run_ns <= t.sched.run_ns and then.wait_ns <= t.sched.wait_ns {
-                    before = then
-                    known = true
-                }
+            var there = gone
+            if self.knows(t) {
+                if let then = self.last.find(t.id) { before = then }
+            } else {
+                let age = t.age_ns else continue
+                there = gone.min(age)
             }
             let run = t.sched.run_ns - before.run_ns
             let wait = t.sched.wait_ns - before.wait_ns
             self.times[pool].run_ns += run
             self.times[pool].wait_ns += wait
-            if known { self.times[pool].idle_ns += gone.saturating_sub(run + wait) }
+            self.times[pool].idle_ns += there.saturating_sub(run + wait)
         }
         for i in 0..POOL_COUNT { self.times[i].threads = self.times[i].threads.max(counts[i]) }
         self.last = seen
         self.last_ns = now
     }
 
-    /// Adds a tick's end, with how much each pool had then, `lengths`.
-    pub fn queued(mut self, lengths: List<usize>) {
+    /// Adds a tick's end, with how much each pool had then, `lengths`, and how many chunks were asked for
+    /// and not back, `chunks`.
+    pub fn queued(mut self, lengths: List<usize>, chunks: usize) {
         for i in 0..POOL_COUNT { self.queues[i].add(u64(lengths[i])) }
+        self.chunks.add(u64(chunks))
     }
 }
 
@@ -211,8 +223,7 @@ impl TickWaits {
         self.waited[what].times += 1
     }
 
-    /// As a tick ends: adds what was waited here to `to`, by `WAIT_*`, and starts from nothing, timing
-    /// where `on`.
+    /// Adds what was waited here to `to`, by `WAIT_*`, and starts from nothing, timing where `on`.
     pub fn take_into(mut self, to: mut List<WaitTimes>, on: bool) {
         for i in 0..self.waited.len() {
             to[i].ns += self.waited[i].ns
