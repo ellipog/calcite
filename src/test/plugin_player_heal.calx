@@ -1,11 +1,14 @@
 /// `entity_heal` as players heal (D514, D519, D527): the amount and the reason offered for each
 /// way the game heals them, each decision taken once, the rest of a cancelled drink or meal still
 /// spent, writes made while a cloud ticks kept till it's done, and a plugin's own healing not
-/// offered. On native and wasm guests, replayed on 1 and 4 workers.
+/// offered. What a handler takes from an inventory during such an event is gone before the player
+/// can drop it, and doesn't undo what they pick up. On native and wasm guests, replayed on 1 and 4
+/// workers.
 module test.plugin_player_heal
 
 import plugin.loader.{Notice}
 import protocol.chat.{ServerboundChatCommand}
+import protocol.play.{ServerboundAttack, ServerboundPlayerAction, ServerboundSetCarriedItem}
 import protocol.state.{State}
 import server.link.{Link}
 import std.env.{variable}
@@ -14,17 +17,20 @@ import std.path.{join}
 import std.pool.{set_workers}
 import test.support.hostile.{Rig, answer, load_vanilla_data, open_server_on, packet, stopped, use_item}
 import test.support.plugin_fixture.{build_plugin, case_workers, fixture_runtimes, plugin_host, published, recorded_server, run_child, run_child_on}
+import world.digging.{DROP_ALL_ITEMS}
+import world.pos.{BlockPos}
 
 const NURSE: str = #"
 import calcite.{AbiError, Entity, LOG_LEVEL_INFO, Player, RegionCtx, STATUS_BAD_ARGUMENT, STATUS_DENIED}
 import calcite.attrs.{Priority, command, on, plugin}
-import calcite.kit.{Event, Source, Text, to_bytes}
+import calcite.kit.{Event, Source, Text, from_bytes, to_bytes}
 import std.nbt.{Tag}
 
 @plugin(id: "nurse", api: "1.10")
 pub struct Nurse {
     decide: Decide
     observe: Observe
+    wound: Wound
     mend: Mend
 }
 
@@ -73,6 +79,25 @@ pub fn observe(ctx: RegionCtx, e: Event) ! AbiError {
     let Tag.String(reason) = e.fields["reason"] else fail AbiError { code: -1 }
     let amount = e.get<f32>("amount") else fail AbiError { code: -1 }
     try ctx.log(LOG_LEVEL_INFO, "{name} {reason} {health} {amount} {try ctx.event_cancelled()}")
+}
+
+// Whoever hits or is hurt loses one arrow of those in their sixth slot, and no hit is hard.
+@on("entity_damage")
+pub fn wound(ctx: RegionCtx, e: Event) ! AbiError {
+    for info in try ctx.server_players() {
+        let player = Player { raw: info.player }
+        let ok(body) = ctx.player_entity(player) else continue
+        if e.get<u64>("attacker") != some(body.raw) and e.get<u64>("entity") != some(body.raw) { continue }
+        let bag = try ctx.player_inventory(player)
+        let held = try ctx.inventory_get(bag, 5u32)
+        if held.is_empty() { continue }
+        let Tag.Compound(stack) = try from_bytes(held) else fail AbiError { code: -1 }
+        let Tag.Int(had) = stack["count"] else fail AbiError { code: -1 }
+        var left = stack.copy()
+        left.insert("count", Tag.Int(had - 1))
+        try ctx.inventory_set(bag, 5u32, to_bytes(Tag.Compound(left)))
+        try ctx.event_set_field("amount", to_bytes(Tag.Float(0.5f32)))
+    }
 }
 
 @command("mend")
@@ -134,6 +159,8 @@ fn scene(rig: mut Rig) -> List<String> {
     rig.console("difficulty normal")
     let steve = rig.join("Steve")
     let alex = rig.join("Alex")
+    rig.tick()
+    let alex_id = rig.clients[alex].id
     for (at, x) in [(steve, 0), (alex, 8)] {
         let name = rig.clients[at].name.copy()
         rig.console("gamemode survival {name}")
@@ -209,6 +236,36 @@ fn scene(rig: mut Rig) -> List<String> {
     rig.tick_n(2)
     expect(mut rig, mut trace, "")
     health(mut rig, "Steve", "17.0")
+
+    // Steve hits Alex and throws the arrows on the ground in the same tick: the one the hit cost is
+    // gone from what's thrown, and none are back in the slot.
+    rig.console("tp Alex 1.5 -60 0")
+    rig.accept_pending(alex)
+    rig.console("item replace entity Steve hotbar.5 with minecraft:arrow 10")
+    rig.tick()
+    rig.send(steve, packet(ServerboundAttack { entity_id: alex_id }, State.Play))
+    rig.send(steve, packet(ServerboundSetCarriedItem { slot: 5i16 }, State.Play))
+    rig.send(steve, packet(ServerboundPlayerAction { action: DROP_ALL_ITEMS, pos: BlockPos { x: 0, y: 0, z: 0 }, direction: 0u8, sequence: 0 }, State.Play))
+    rig.tick()
+    let kept = answer(mut rig, "clear Steve minecraft:arrow 0")
+    let thrown = answer(mut rig, #"execute if entity @e[type=item,nbt={Item:{id:"minecraft:arrow",count:9}}]"#)
+    assert(not kept.contains("Found") and thrown.contains("passed"), "a hit that costs one of 10 arrows, then a drop: {kept}, {thrown}")
+    rig.console("kill @e[type=item]")
+
+    rig.console("tp Alex 8 -60 0")
+    rig.accept_pending(alex)
+    rig.tick()
+    // An arrow falls on Alex as five others on the ground can be picked up, at each tick around the
+    // hit: one is gone and the five are there.
+    for delay in 1..9 {
+        rig.console("item replace entity Alex hotbar.5 with minecraft:arrow 10")
+        rig.console("execute at Alex run summon minecraft:arrow ~ ~2.6 ~ \{Motion:[0.0,-0.4,0.0]\}")
+        rig.console("execute at Alex run summon minecraft:item ~ ~ ~ \{PickupDelay:{delay},Item:\{id:\"minecraft:arrow\",count:5\}\}")
+        rig.tick_n(25)
+        let left = answer(mut rig, "clear Alex minecraft:arrow 0")
+        assert(left.contains(" 14 "), "hurt with 10 arrows, 5 more picked up after {delay} ticks: {left}")
+    }
+    expect(mut rig, mut trace, "")
     return trace
 }
 
