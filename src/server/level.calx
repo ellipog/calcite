@@ -125,7 +125,8 @@ import world.flat.{FlatChunk, FlatWorld}
 import world.flowing.{FLUID_VANILLA, FluidRules, VanillaFluidRules, tick_fluid_with}
 import world.brewing.{BrewDecision, BrewOffer, BrewingState, brewing_tick, loaded_ingredient, offer_brew}
 import world.furnace.{campfire_tick, furnace_tick}
-import world.plugin_asks.{ItemMove, MoveSaid, WorkAsk, WorkSaid, ask_bit}
+import world.block_asks.{asks_of}
+import world.plugin_asks.{BLOCK_ASKS, ItemMove, MoveSaid, WorkAsk, WorkSaid, ask_bit, who_tag}
 import world.hopper.{Hoppers, cart_pulls, container_size, container_slot, crafter_puts, distribute_to_container, hopper_inside, hopper_tick_eject, hopper_tick_suck, output_of, replace_container_slot, set_container_slot}
 import world.infested.{Infested}
 import world.inside.{GatewayExit, Gateways, Rain}
@@ -258,6 +259,9 @@ const PROTO_LEVEL: i32 = 44
 // The most block or fluid ticks a level runs in a tick, as `ServerLevel.tick` has its
 // `LevelTicks` run.
 const MOST_TICKS: usize = 65536
+/// How long a chunk a plugin asked for without waiting may take, and how long it stays once it is there.
+const PLUGIN_LOAD_TICKS: i32 = 6000
+const PLUGIN_SEEN_TICKS: i32 = 20
 // The most chunks changed in play saved in a tick, `CHUNK_SAVED_EAGERLY_PER_TICK`, and how long
 // after one's saved it may be again, in milliseconds, `EAGER_CHUNK_SAVE_COOLDOWN_IN_MILLIS`
 // (CAL-145).
@@ -623,6 +627,17 @@ impl TerrainColumns {
             return chunk_display_blocks(c.value, pos, states)
         }
         return []
+    }
+
+    fn block_layer(self, pos: ChunkPos, over: List<(i32, i32, i32, u32)>) -> List<u8>? {
+        let ct = self.chunk(pos.pack()) else return none
+        if let c = ct.value.live {
+            return some(chunk_block_layer(c.value, over))
+        }
+        if let SlotView.Saved(c) = ct.value.slot {
+            return some(chunk_block_layer(c.value, over))
+        }
+        return none
     }
 
     fn chunk(self, k: i64) -> Shared<ChunkTerrain>? {
@@ -4179,6 +4194,10 @@ pub struct Level {
     /// `StructureCheck.incrementReference` (CAL-449), and those a chunk let go of this run had
     /// saved with a reference, as `StructureCheck` keeps what it read of them (CAL-451).
     claimed: List<(i32, i32, String)> = List<(i32, i32, String)>()
+    /// The chunks plugins keep loaded, with the plugins' IDs, and those loaded for one that didn't
+    /// wait, with the ticks they still stay (CAL-2839).
+    pub plugin_tickets: Map<i64, List<String>> = Map<i64, List<String>>()
+    pub plugin_loads: Map<i64, i32> = Map<i64, i32>()
     pending_claims: List<(i32, i32, String)> = List<(i32, i32, String)>()
     pending_structure_reads: List<ChunkPos> = List<ChunkPos>()
     map_savepoints: List<(usize, usize, MapLoan?)> = List<(usize, usize, MapLoan?)>()
@@ -4538,6 +4557,10 @@ pub struct Level {
     pub item_pickups: bool = false
     /// What else they're asked of blocks at work, `ask_bit`'s.
     pub work_asks: u32 = 0
+    // Whether plugins had their say of what's written now, or are having it, and the place they let
+    // change before it's written.
+    had_say: bool = false
+    let_by: i64? = none
     power_claimed: bool = false
     /// What calls the claimed ops, which the network sets on a live level with claims while a
     /// phase of the tick runs; none otherwise, and always on a worker's or a dry run's view of it
@@ -6598,7 +6621,52 @@ impl Level {
     /// Puts `guards` in place of the level's own, none for none.
     pub fn set_guards(mut self, guards: own Shared<Guards>?) {
         self.guards = guards
-        self.causing = self.changes.on or self.guards != none
+        self.follow_causes()
+    }
+
+    /// What plugins are asked of blocks at work from now on, `ask_bit`'s.
+    pub fn set_work_asks(mut self, works: u32) {
+        self.work_asks = works
+        self.follow_causes()
+    }
+
+    fn follow_causes(mut self) {
+        self.causing = self.changes.on or self.guards != none or (self.work_asks & BLOCK_ASKS) != 0u32
+    }
+
+    // What plugins leave of the block at `x`, `y`, `z` becoming `state` by what the level is doing
+    // now, `none` where it isn't to.
+    fn asked_write(mut self, x: i32, y: i32, z: i32, state: u32) -> u32? {
+        let by = self.let_by.take()
+        if self.rule_calls == none or by == some(BlockPos { x: x, y: y, z: z }.pack()) { return some(state) }
+        let shared = self.shared_env() else return some(state)
+        let old = self.state_here(x, y, z) else return some(state)
+        let (first, second) = asks_of(shared.value.facts, self.changes.cause, x, y, z, old, state)
+        let once = if let what = first { self.ask_change(what, x, y, z, old, state) } else { some(state) }
+        let what = second else return once
+        let now = once else return none
+        return self.ask_change(what, x, y, z, old, now)
+    }
+
+    // What plugins leave of `what` having `new` in the place of `old`. What they change meanwhile
+    // is theirs, and asked of nobody.
+    fn ask_change(mut self, what: WorkAsk, x: i32, y: i32, z: i32, old: u32, new: u32) -> u32? {
+        if not self.asks_work(what) { return some(new) }
+        var fields = JavaHashMap<String, Tag>()
+        let cause = self.changes.cause.copy()
+        fields.insert(String("cause"), Tag.Int(cause.kind))
+        fields.insert(String("source"), Tag.Str(cause.by.copy()))
+        fields.insert(String("was"), Tag.Int(i32.wrap(old)))
+        if what != WorkAsk.BlockBurn and what != WorkAsk.FluidFlow { fields.insert(String("state"), Tag.Int(i32.wrap(new))) }
+        if let (fx, fy, fz) = cause.from { fields.insert(String("from"), Tag.IntArray([fx, fy, fz])) }
+        if let who = cause.actor { fields.insert(String("actor"), who_tag(who)) }
+        self.had_say = true
+        let said = self.ask_work(what, x, y, z, fields)
+        self.had_say = false
+        if said.cancelled { return none }
+        let now = said.int("state", i32.wrap(new))
+        let shared = self.shared_env() else return some(new)
+        return some(if now >= 0 and u32.wrap(now) < shared.value.facts.codec.total() { u32.wrap(now) } else { new })
     }
 
     /// Starts or stops keeping what changes, numbered from `from` where it starts.
@@ -6610,7 +6678,7 @@ impl Level {
         self.changes.items = on and items
         self.changes.placed = on and placed
         self.changes.data = on and data
-        self.causing = self.changes.on or self.guards != none
+        self.follow_causes()
     }
 
     /// Lays what follows to `cause`. Gives back the one before, for `end_cause`; none where nobody
@@ -16578,6 +16646,14 @@ impl Level {
         return o.id
     }
 
+    /// What the block there does that isn't in its data, as `BlockLook.working` has it (CAL-2839).
+    pub fn working_at(self, x: i32, y: i32, z: i32) -> u32 {
+        let k = BlockPos { x: x, y: y, z: z }.pack()
+        if let o = self.container_openers.get(k) { return u32.wrap(o.count.max(0).min(0xFFFF)) | (if o.held { 0x10000 } else { 0 }) }
+        if let c = self.conduits.get(k) { return if c.active { 1 } else { 0 } }
+        return 0
+    }
+
     /// Whether the level has drops waiting to be spawned (CAL-1421).
     pub fn has_drops(self) -> bool {
         return not self.dropped.is_empty()
@@ -20521,6 +20597,12 @@ impl Level {
         return self.dm.in_entity_ticking_range(pos.pack())
     }
 
+    /// How much of the chunk at `pos` ticks: 0 nothing, 1 its blocks, 2 its entities too.
+    pub fn ticks_of(self, pos: ChunkPos) -> i8 {
+        if not self.full(pos) { return 0 }
+        return if self.entity_ticking(pos) { 2 } else if self.dm.in_block_ticking_range(pos.pack()) { 1 } else { 0 }
+    }
+
     /// The world's part of a tick, as `ServerChunkCache.tick` runs it: the tickets run down, the
     /// distance manager settles, and the holders that dropped unload, with their chunks and their
     /// light, which light's next step takes away.
@@ -21342,6 +21424,15 @@ impl Level {
             }
         }
         return some(ClientboundBlockEntityData { pos: pos, kind: id, tag: Tag.Compound(update) })
+    }
+
+    /// What a player is sent of a block entity of the type `kind` at `pos` that saves `saved`, as a
+    /// plugin shows them one that needn't be there (CAL-2839); none of a type that sends none.
+    pub fn shown_tile(mut self, kind: String, pos: BlockPos, saved: JavaHashMap<String, Tag>) -> ClientboundBlockEntityData? {
+        if not sends_update_packet(kind.copy()) { return none }
+        if self.block_entity_ids.is_empty() { self.block_entity_ids = block_entity_ids() }
+        let id = self.block_entity_ids.get(kind) else return none
+        return some(ClientboundBlockEntityData { pos: pos, kind: id, tag: Tag.Compound(update_tag(kind, saved, false, self.shared_items)) })
     }
 
     /// `ClientboundBlockEntityData.create(blockEntity, BlockEntity::saveCustomOnly)` of the block
@@ -24602,7 +24693,9 @@ impl Level {
                 }
             }
         }
-        let random = self.lend_random()
+        // A copy: a plugin's call can end in the middle of the placing, and the level keeps its own.
+        if self.random_slot.is_empty() { panic("the level's random is lent out already") }
+        let random = self.random_slot[0].copy()
         let job_songs = if copies { self.songs.copy() } else { Songs() }
         var job = PlaceJob { what: what, x: x, y: y, z: z, cx: cx, cz: cz, reach: reach, chunks: chunks, biomes: biomes, random: random.copy(), live: live, shulker_lids: shulker_lids, open_counts: open_counts, songs: job_songs, moving_pistons: moving_pistons, tnt_explodes: self.tnt_explodes }
         var back = self.run_place_job(job.copy(), mut lines)
@@ -24670,6 +24763,9 @@ impl Level {
         for p in got.problems {
             lines.push(Entry.warn(p.copy()))
         }
+        // A tree or the like isn't asked of a block at a time.
+        let told = self.had_say
+        self.had_say = true
         var si: usize = 0
         while si < got.done.len() {
             match got.done[si] {
@@ -24812,6 +24908,7 @@ impl Level {
             }
             si += 1
         }
+        self.had_say = told
         return some(got)
     }
 
@@ -24831,12 +24928,10 @@ impl Level {
                 back = some(g.place(job))
                 self.placer = some(g)
             }
-        } else if let held = self.jobs.take() {
-            var jobs = held
+        } else if self.jobs != none {
             let began = self.tick_waits.start()
-            back = jobs.place(job)
+            if let jobs = mut self.jobs { back = jobs.place(job) }
             self.tick_waits.end(WAIT_GENERATOR, began)
-            self.jobs = some(jobs)
         } else {
             self.make_generator(mut lines)
             if let held = self.generator.take() {
@@ -28336,6 +28431,85 @@ impl Level {
             return if gs < self.grid_inhabited.len() { self.grid_inhabited[gs] } else { 0 }
         }
         return self.inhabited.get(k) ?? 0
+    }
+
+    /// Keeps the chunk at `pos` loaded and ticking for the plugin `id`, or no longer (CAL-2839). It has
+    /// one ticket, however many plugins want it.
+    pub fn hold_for_plugin(mut self, pos: ChunkPos, id: String, on: bool) {
+        let k = pos.pack()
+        let had = if let all = self.plugin_tickets.find(k) { all.copy() } else { List<String>() }
+        if had.contains(id) == on { return }
+        var owners = List<String>()
+        for o in had { if o != id { owners.push(o.copy()) } }
+        if on { owners.push(id.copy()) }
+        if owners.is_empty() {
+            _ = self.plugin_tickets.remove(k)
+            _ = self.dm.remove_ticket(k, Ticket.with_radius(TicketType.Plugin, 2))
+            return
+        }
+        self.plugin_tickets.insert(k, owners)
+        if had.is_empty() { _ = self.dm.add_ticket(k, Ticket.with_radius(TicketType.Plugin, 2)) }
+    }
+
+    /// Loads the chunk at `pos` in the ticks to come, for a plugin that doesn't wait for it (CAL-2839).
+    pub fn load_for_plugin(mut self, pos: ChunkPos) {
+        let k = pos.pack()
+        if not self.plugin_loads.contains(k) { _ = self.dm.add_ticket(k, Ticket.with_radius(TicketType.Plugin, 0)) }
+        self.plugin_loads.insert(k, PLUGIN_LOAD_TICKS)
+    }
+
+    /// A tick has passed for the chunks plugins hold: those loaded for one that didn't wait go once
+    /// they've been there a while, and so do the tickets of plugins that aren't `running` (CAL-2839).
+    pub fn settle_plugin_chunks(mut self, running: Set<String>) {
+        if self.plugin_loads.is_empty() and self.plugin_tickets.is_empty() { return }
+        var loads = List<i64>()
+        for (k, _) in self.plugin_loads { loads.push(k) }
+        for k in loads {
+            let left = self.plugin_loads[k] - 1
+            // One that's there stays only as long as a plugin takes to see that it is.
+            let now = if self.full(unpacked(k)) { left.min(PLUGIN_SEEN_TICKS) } else { left }
+            if now > 0 {
+                self.plugin_loads[k] = now
+            } else {
+                _ = self.plugin_loads.remove(k)
+                _ = self.dm.remove_ticket(k, Ticket.with_radius(TicketType.Plugin, 0))
+            }
+        }
+        var gone = List<(i64, String)>()
+        for (k, owners) in self.plugin_tickets {
+            for id in owners { if not running.contains(id) { gone.push((k, id.copy())) } }
+        }
+        for (k, id) in gone { self.hold_for_plugin(unpacked(k), id, false) }
+    }
+
+    /// Whether the chunk at `pos`, which isn't loaded, is saved and finished (CAL-2839).
+    pub fn saved_full(mut self, pos: ChunkPos) -> bool {
+        let jobs = mut self.jobs else return false
+        return jobs.saved_full(pos)
+    }
+
+    /// Sets how long players have been near the loaded chunk at `pos`, for a plugin (CAL-2839).
+    pub fn set_inhabited(mut self, pos: ChunkPos, ticks: i64) {
+        if not self.full(pos) { return }
+        self.inhabited_set_k(pos.pack(), ticks)
+        self.touched(pos.pack())
+    }
+
+    /// The structures that reach into the loaded chunk at `pos`: each one's ID, the chunk it starts
+    /// in and what's saved of it there. One whose start isn't loaded isn't told of (CAL-2839).
+    pub fn structures_reaching(self, pos: ChunkPos) -> List<(String, ChunkPos, Tag)> {
+        var out = List<(String, ChunkPos, Tag)>()
+        let Tag.Compound(m) = self.columns.rests.structures(pos.pack()) ?? Tag.End else return out
+        let Tag.Compound(references) = m.find("References") else return out
+        for (id, from) in references {
+            let Tag.LongArray(starts) = from else continue
+            for k in starts {
+                for (name, start) in self.starts_in(k) {
+                    if name == id { out.push((id.copy(), unpacked(k), start.copy())) }
+                }
+            }
+        }
+        return out
     }
 
     fn inhabited_set_k(mut self, k: i64, v: i64) {
@@ -37275,6 +37449,14 @@ impl BlockLevel for Level {
         return calls.ask_work(here, what, BlockPos { x: x, y: y, z: z }, fields)
     }
 
+    fn let_change(mut self, what: WorkAsk, x: i32, y: i32, z: i32, state: u32) -> bool {
+        if self.had_say or not self.asks_work(what) { return true }
+        let old = self.state_here(x, y, z) else return true
+        if self.ask_change(what, x, y, z, old, state) == none { return false }
+        self.let_by = some(BlockPos { x: x, y: y, z: z }.pack())
+        return true
+    }
+
     fn item_moving(mut self, move: ItemMove) -> MoveSaid {
         let calls = self.rule_calls else return MoveSaid.Go
         let here = unsafe { u64(addr_of(self).addr()) }
@@ -38274,6 +38456,14 @@ impl Level {
         }
         if not in_valid_across(x, z) or (self.causing and self.write_refused(x, y, z)) {
             return false
+        }
+        if (self.work_asks & BLOCK_ASKS) != 0u32 and not self.had_say {
+            let now = self.asked_write(x, y, z, state) else return false
+            // What follows from it, as its neighbours change, isn't asked of again.
+            self.had_say = true
+            let done = self.set_block_limited_with_notice(x, y, z, now, flags, limit, notify)
+            self.had_say = false
+            return done
         }
         let pos = ChunkPos { x: x >> 4, z: z >> 4 }
         let k = pos.pack()
@@ -39860,6 +40050,18 @@ impl Level {
         return self.columns.display_blocks(pos, states)
     }
 
+    /// A full chunk's blocks with those of `over` in their place, a section after the other from the
+    /// lowest: 1 and the state all of it is in, or 0 and all 4096, each a little-endian `u32`.
+    pub fn block_layer(self, pos: ChunkPos, over: List<(i32, i32, i32, u32)>) -> List<u8>? {
+        if not self.full(pos) {
+            return none
+        }
+        if let t = self.terrain {
+            return t.value.columns.block_layer(pos, over)
+        }
+        return self.columns.block_layer(pos, over)
+    }
+
     // The block at x, y, z as the chunk at `k` it's in holds it, whatever the chunk's level, as
     // a `LevelChunk`'s own `getBlockState` reads its sections, which a chunk keeps once it's let
     // down from full (CAL-987); none where the chunk's blocks aren't here.
@@ -40178,6 +40380,19 @@ impl Columns {
         return []
     }
 
+    fn block_layer(self, pos: ChunkPos, over: List<(i32, i32, i32, u32)>) -> List<u8>? {
+        let k = pos.pack()
+        if let idx = self.live_idx.get(k) {
+            return some(chunk_block_layer(self.live_chunks[idx], over))
+        }
+        if let slot = self.slots.find(k) {
+            if let Body.Saved(s) = slot {
+                return some(chunk_block_layer(s.chunk.value, over))
+            }
+        }
+        return none
+    }
+
     fn sweep_row(self, k: i64, x0: i32, x1: i32, y: i32, z: i32, states: mut [u32; 16]) -> bool {
         if self.rtick_kind != RTICK_NONE and self.rtick_key == k {
             for x in x0..=x1 {
@@ -40260,6 +40475,35 @@ fn sweep_blocks(chunk: Chunk, x0: i32, x1: i32, y: i32, z: i32, states: mut [u32
         return
     }
     chunk.section_row(usize.wrap(sec), x0, x1, y & 15, z, mut states)
+}
+
+fn chunk_block_layer(chunk: Chunk, over: List<(i32, i32, i32, u32)>) -> List<u8> {
+    var out = List<u8>()
+    var wire = List<u8>()
+    var values = List<u32>()
+    for sec in 0..chunk.section_count() {
+        values.clear()
+        let uniform = chunk.unpack_section(sec, mut wire, mut values)
+        let base_y = chunk.min_y() + i32.wrap(sec) * 16
+        var laid = false
+        for (x, y, z, state) in over {
+            if y < base_y or y >= base_y + 16 { continue }
+            if uniform >= 0 and not laid {
+                values.clear()
+                for _ in 0..4096 { values.push(u32.wrap(uniform)) }
+            }
+            laid = true
+            values[usize.wrap(((y - base_y) * 16 + (z & 15)) * 16 + (x & 15))] = state
+        }
+        if uniform >= 0 and not laid {
+            out.push(1)
+            put_u32_le(mut out, u32.wrap(uniform))
+            continue
+        }
+        out.push(0)
+        for state in values { put_u32_le(mut out, state) }
+    }
+    return out
 }
 
 fn chunk_display_blocks(chunk: Chunk, pos: ChunkPos, states: Map<u32, String>) -> List<(i32, i32, i32, u32)> {

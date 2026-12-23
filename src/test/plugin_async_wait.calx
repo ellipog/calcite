@@ -1,0 +1,235 @@
+/// `async_wait` (CAL-2839), with which a plugin that may hold a tick up waits for what it asked outside, as Paper's
+/// main thread does. It gives a plugin its own answers one at a time and leaves another's to the cut, takes no longer
+/// than it was asked to or than a tick has for it, has a minute before the first tick, and says when nothing can
+/// come. A replay gives the same answers in the same places, asks nobody and waits for nothing.
+module test.plugin_async_wait
+
+import plugin.abi_v1.{
+    ASYNC_WAIT_END_LIMIT, ASYNC_WAIT_END_NOTHING, ASYNC_WAIT_END_RESULT, ASYNC_WAIT_END_TIME_UP, AbiHandle, AsyncWait, CAPS_GRANTED, CAP_HOLD_TICK, CtxToken,
+    FN_ASYNC_WAIT, Invocation, SCOPE_GLOBAL, SCOPE_REGION, SOCKET_KIND_TCP, STATUS_MISSING_CAPABILITY, STATUS_OK, STATUS_STALE_HANDLE, STATUS_WRONG_SCOPE,
+    check_call,
+}
+import plugin.async_io.{MemoryTape}
+import plugin.data_folder.{START_WAIT_NS, TICK_WAIT_NS}
+import plugin.service_host.{ServiceHost, World}
+import java.uuid.{Uuid}
+import server.link.{PlayerFileInput, PlayerFileTape}
+import std.fs.{remove_dir_all, temp_dir}
+import std.nbt.{Tag, decode_any, encode_any}
+import std.path.{join}
+import std.time.{Instant}
+import test.support.slow_peers.{Running, start}
+
+const MS: u64 = 1000000
+
+struct Nobody {}
+
+impl World for Nobody {
+    fn player_uuid(self, handle: u64) -> Uuid? { return none }
+    fn op_level(self, handle: u64) -> i32 { return 0 }
+    fn entity_uuid(self, handle: u64) -> Uuid? { return none }
+    fn chunk_at(self, handle: u64) -> (String, i32, i32)? { return none }
+    fn world_name(self, handle: u64) -> String? { return none }
+}
+
+fn request(url: String) -> List<u8> {
+    var m = LinkedMap<String, Tag>()
+    m.insert("method", Tag.String("GET"))
+    m.insert("url", Tag.String(url.copy()))
+    var out = List<u8>()
+    encode_any(Tag.Compound(m), mut out)
+    return out
+}
+
+// An answer's body, a message, `connected`, or why there's none.
+fn told(bytes: List<u8>) -> String {
+    var at: usize = 0
+    let Tag.Compound(m) = decode_any(bytes, mut at)! else panic("not a result")
+    for name in ["body", "data"] {
+        if let Tag.ByteArray(b) = m.find(name) { return String.from_utf8(b.map(|x| u8.wrap(x)))!.trim().copy() }
+    }
+    if let Tag.String(why) = m.find("error") { return why.copy() }
+    return "connected"
+}
+
+/// What the plugins do, the same live and in the replay: each step's words are compared.
+struct Play {
+    host: ServiceHost
+    url: String
+    port: u16
+    steps: List<String> = []
+    // What each wait really took, in milliseconds.
+    took: List<u64> = []
+}
+
+impl Play {
+    // As the loader begins one: what it asks for is started once it has returned, unless it waits.
+    fn call(mut self, id: str) -> CtxToken { return self.host.begin(String(id), SCOPE_GLOBAL, none, false, [], some(0)) }
+
+    fn ask(mut self, ctx: CtxToken, after: i32) -> u64 {
+        var op = AbiHandle { raw: 0 }
+        assert(self.host.async_http(ctx, request("{self.url}{after}"), 7, mut op) == STATUS_OK)
+        return op.raw
+    }
+
+    // Waits, and notes how it ended and what came.
+    fn wait(mut self, ctx: CtxToken, ms: u32) -> AsyncWait {
+        var got = AsyncWait {}
+        let began = unsafe { Instant.now() }
+        assert(self.host.async_wait(ctx, ms, mut got) == STATUS_OK)
+        self.took.push(unsafe { Instant.now() }.nanos_since(began) / MS)
+        var words = "{got.end} {got.waited_ms}"
+        if got.end == ASYNC_WAIT_END_RESULT {
+            var out = List<u8>()
+            assert(self.host.async_result(ctx, AbiHandle { raw: got.op }, mut out) > 0, "what came can be read at once")
+            words.push_str(" {told(out)}")
+        }
+        self.steps.push(words)
+        return got
+    }
+
+    fn last(self) -> String {
+        let words = self.steps[self.steps.len() - 1].copy()
+        let (end, rest) = words.split_once(" ")!
+        let (_, what) = rest.split_once(" ") ?? (rest.copy(), String())
+        return "{end} {what}"
+    }
+
+    fn cut(mut self, tape: mut MemoryTape) {
+        let came = self.host.cut(mut tape)
+        self.steps.push("cut {came.map(|c| "{c.plugin}: {told(c.result)}").join(", ")}")
+    }
+
+    fn all(mut self, tape: mut MemoryTape) {
+        // Before the first tick: it asks two things and gets them as they come, not as it asked.
+        let a = self.call("homes")
+        let slow = self.ask(a, 1200)
+        let quick = self.ask(a, 30)
+        let b = self.call("shops")
+        _ = self.ask(b, 10)
+        _ = self.wait(b, 0)
+        assert(self.wait(a, 5000).op == quick and self.last() == "0 30", self.last())
+        assert(self.wait(a, 5000).op == slow and self.last() == "0 1200", self.last())
+        var out = List<u8>()
+        assert(self.host.async_result(a, AbiHandle { raw: quick }, mut out) == STATUS_STALE_HANDLE, "the one before is gone")
+        assert(self.wait(a, 5000).end == ASYNC_WAIT_END_NOTHING, "nothing else is under way")
+        _ = self.ask(a, 100000)
+        let short = self.wait(a, 20)
+        assert(short.end == ASYNC_WAIT_END_TIME_UP and short.waited_ms >= 20, "no longer than it was asked to")
+        self.cut(mut tape)
+        assert(self.steps[self.steps.len() - 1] == "cut shops: 10", "the other plugin's stays for the cut: {self.steps}")
+
+        // A connection's messages one at a time, then its end. Two that came close together are one.
+        var op = AbiHandle { raw: 0 }
+        assert(self.host.async_socket(b, SOCKET_KIND_TCP, "127.0.0.1:{self.port}", 8, mut op) == STATUS_OK)
+        var came = List<String>()
+        while came.is_empty() or came[came.len() - 1] != "3 " {
+            _ = self.wait(b, 5000)
+            came.push(self.last())
+        }
+        assert(came.map(|c| c.trim_prefix("0 ").copy()).join(" ").replace("\n", " ") == "connected one two closed 3 ", "{came}")
+
+        // In a tick it has as long as `hold_tick` lets it, whatever it asks for, and again in the next. One that
+        // may not hold a tick up has nothing.
+        self.host.may_hold("homes", 80)
+        for tick in 1i64..3 {
+            self.host.start_tick(tick, tick, 0)
+            let long = self.wait(a, 5000)
+            assert(long.end == ASYNC_WAIT_END_LIMIT and long.waited_ms >= 80, "{long}")
+            let more = self.wait(a, 5000)
+            assert(more.end == ASYNC_WAIT_END_LIMIT and more.waited_ms < 80, "{more}")
+        }
+        _ = self.ask(b, 100000)
+        assert(self.wait(b, 5000).end == ASYNC_WAIT_END_LIMIT, "not without the capability")
+        // What a call asked for before it waited goes on where the call fails, and what it asked for since doesn't.
+        self.host.may_hold("shops", 5000)
+        let kept = self.call("shops")
+        let early = self.ask(kept, 500)
+        assert(self.wait(kept, 0).end == ASYNC_WAIT_END_TIME_UP, "it isn't there yet")
+        let late = self.ask(kept, 10)
+        self.host.abort(kept)
+        let after = self.call("shops")
+        assert(self.wait(after, 5000).op == early and self.last() == "0 500", self.last())
+        assert(self.host.async_result(after, AbiHandle { raw: late }, mut out) == STATUS_STALE_HANDLE, "never started")
+        self.cut(mut tape)
+    }
+}
+
+fn play(dir: String, url: String, port: u16, replays: bool) -> Play {
+    var host = ServiceHost.new(join(dir.copy(), "world"), join(dir.copy(), "plugins"), 1, replays, Nobody {})
+    for id in ["homes", "shops"] { _ = host.add_plugin(String(id), join(dir.copy(), "plugins/{id}"), CAPS_GRANTED) }
+    return Play { host: host, url: url.copy(), port: port }
+}
+
+fn recorded_and_replayed(dir: String, peers: own Running) {
+    let (url, port) = (peers.url.copy(), peers.port)
+    var live = play(dir, url, port, false)
+    live.host.folders.tape = PlayerFileTape { recording: true }
+    var tape = MemoryTape.recording()
+    live.all(mut tape)
+    let kept: List<PlayerFileInput> = live.host.folders.tape.kept.copy()
+    // The host would wait for the answers that never come as it stops.
+    peers.end()
+    live.host.stop()
+    assert(live.took[1] + live.took[2] >= 900, "it really waited: {live.took}")
+
+    // Nobody listens where the replay would ask.
+    var again = play(dir, url, port, true)
+    again.host.folders.tape = PlayerFileTape { replay: some(kept.copy()) }
+    var replayed = MemoryTape.replaying(tape.kept.copy())
+    again.all(mut replayed)
+    assert(again.steps == live.steps, "{again.steps}, not {live.steps}")
+    assert(again.host.folders.problem() == none and again.took.sum() < 900, "a replay waits for nothing: {again.took}")
+    again.host.stop()
+
+    // One that doesn't wait where the recording did, or waits for something else, is told of.
+    var other = play(dir, url, port, true)
+    other.host.folders.tape = PlayerFileTape { replay: some(kept) }
+    let ctx = other.call("shops")
+    var got = AsyncWait {}
+    assert(other.host.async_wait(ctx, 5000, mut got) < 0 and other.host.folders.problem() != none, "another call is a difference")
+    other.host.stop()
+}
+
+// The limits of all plugins together and of a start, on a clock that's only counted.
+fn limits(dir: String) {
+    var host = ServiceHost.new(join(dir.copy(), "world"), join(dir.copy(), "plugins"), 1, false, Nobody {})
+    assert(host.folders.outside_left_ns("homes", 0) == START_WAIT_NS, "a minute before the first tick")
+    host.folders.waited_outside("homes", 59000 * MS)
+    assert(host.folders.outside_left_ns("homes", 0) == 1000 * MS and host.folders.outside_left_ns("shops", 0) == START_WAIT_NS, "each its own")
+    assert(host.folders.wait_left_ns() == TICK_WAIT_NS, "which no tick pays for")
+    host.start_tick(1, 1, 0)
+    for id in ["a", "b", "c"] {
+        assert(host.folders.outside_left_ns(String(id), 5000 * MS) == 5000 * MS)
+        host.folders.waited_outside(String(id), 5000 * MS)
+    }
+    assert(host.folders.outside_left_ns("d", 5000 * MS) == 0, "15 seconds for all plugins together")
+    host.start_tick(2, 2, 0)
+    assert(host.folders.outside_left_ns("d", 5000 * MS) == 5000 * MS)
+
+    // While a new version or process hasn't taken over, what it asks is held, and nothing can come.
+    host.io.inherit(1, true)
+    let ctx = host.begin("homes", SCOPE_GLOBAL, none, false, [])
+    var op = AbiHandle { raw: 0 }
+    assert(host.async_http(ctx, request("http://127.0.0.1:1/"), 7, mut op) == STATUS_OK)
+    var got = AsyncWait {}
+    assert(host.async_wait(ctx, 5000, mut got) == STATUS_OK and got.end == ASYNC_WAIT_END_LIMIT and got.waited_ms == 0)
+    host.stop()
+
+    // It takes the capability, and isn't there for a region's calls.
+    let hold = 1u64 << u64(CAP_HOLD_TICK)
+    let global = CtxToken.make(SCOPE_GLOBAL, false, 1, 1)
+    let region = CtxToken.make(SCOPE_REGION, false, 1, 1)
+    assert(check_call(FN_ASYNC_WAIT, global, Invocation { token: global, granted: hold, features: u64.MAX }) == STATUS_OK)
+    assert(check_call(FN_ASYNC_WAIT, global, Invocation { token: global, granted: CAPS_GRANTED & ~hold, features: u64.MAX }) == STATUS_MISSING_CAPABILITY)
+    assert(check_call(FN_ASYNC_WAIT, region, Invocation { token: region, granted: hold, features: u64.MAX }) == STATUS_WRONG_SCOPE)
+}
+
+pub fn main() {
+    let dir = temp_dir()!
+    limits(dir)
+    let peers = start()
+    recorded_and_replayed(dir, peers)
+    remove_dir_all(dir)!
+    println("ok")
+}

@@ -7,7 +7,7 @@ description: calcite_v1 数据库组中的函数。
 
 由 tools/gen_plugin_abi.calx 根据 plugins/api/v1/calcite_v1.toml 生成。请勿手动编辑。
 
-插件数据文件夹中的 SQLite 数据库，与 SQLite 自身的接口一样，每次调用完成一个操作。它供自带数据库驱动的代码使用，例如从 Java 转换来的插件。`async_sql` 更简单，也不会拖慢 tick。SQL 无法访问该文件夹之外的文件：单独传给 `database_run` 的 `ATTACH` 接受文件夹内的路径，其他 `ATTACH` 与 `VACUUM INTO` 一样，只接受内存中的数据库。每次调用都返回一个回复，开头是 33 个小端字节：SQLite 的结果代码（`i32`）、标志（`u8`：1 表示有未结束的事务，2 表示调用失败是因为 SQLite 本应等待一个锁，该锁可能由插件的另一个连接持有）、`changes()`、`total_changes()` 和最后插入行的 ID（各为 `i64`），以及 SQLite 错误说明的长度（`u32`），说明位于回复末尾。SQLite 的错误也以这种回复返回。调用失败时，数据库或语句不存在返回 `bad_handle`；路径在文件夹之外返回 `denied`；超出数据文件夹的上限返回 `budget_exceeded`。这些调用花费的时间不计入插件的预算。
+插件数据文件夹中的 SQLite 数据库，与 SQLite 自身的接口一样，每次调用完成一个操作。它供自带数据库驱动的代码使用，例如从 Java 转换来的插件。`async_sql` 更简单，也不会拖慢 tick。SQL 无法访问该文件夹之外的文件：单独传给 `database_run` 的 `ATTACH` 接受文件夹内的路径，其他 `ATTACH` 与 `VACUUM INTO` 一样，只接受内存中的数据库。每次调用都返回一个回复，开头是 33 个小端字节：SQLite 的结果代码（`i32`）、标志（`u8`：1 表示有未结束的事务，2 表示调用失败是因为 SQLite 本应等待一个锁，该锁可能由插件的另一个连接持有，4 表示调用在 tick 之外继续）、`changes()`、`total_changes()` 和最后插入行的 ID（各为 `i64`），以及 SQLite 错误说明的长度（`u32`），说明位于回复末尾。SQLite 的错误也以这种回复返回。调用失败时，数据库或语句不存在返回 `bad_handle`；路径在文件夹之外返回 `denied`；超出数据文件夹的上限返回 `budget_exceeded`。这些调用花费的时间不计入插件的预算。
 
 ## database_open
 
@@ -55,13 +55,14 @@ int32_t calcite_v1_database_close(uint64_t ctx, uint32_t database, uint8_t* out_
 | 402 | 1.21 | region, global, net, server | `data_folder` | `data_folder` | 不绑定协议版本 |
 
 ```c
-int32_t calcite_v1_database_run(uint64_t ctx, uint32_t database, const uint8_t* sql_ptr, size_t sql_len, uint8_t* out_ptr, size_t out_cap);
+int32_t calcite_v1_database_run(uint64_t ctx, uint32_t database, const uint8_t* sql_ptr, size_t sql_len, uint32_t later, uint8_t* out_ptr, size_t out_cap);
 ```
 
 | 参数 | 类型 | 说明 |
 | --- | --- | --- |
 | `database` | `u32` | 数据库。 |
 | `sql` | `bytes` | UTF-8 编码的语句。 |
+| `later` | `bool` | 耗时较长时（例如等待磁盘的提交）是否可以在 tick 之外继续。这时回复带有标志 4 和供 `database_result` 使用的编号（`u32`），对该数据库的其他调用会等它完成。 |
 
 结果： `bytes`. 包含文本中已处理字节数（`u32`）的回复；如果有语句失败，则到该语句之前为止。
 
@@ -93,7 +94,7 @@ int32_t calcite_v1_database_prepare(uint64_t ctx, uint32_t database, const uint8
 | 404 | 1.21 | region, global, net, server | `data_folder` | `data_folder` | 不绑定协议版本 |
 
 ```c
-int32_t calcite_v1_database_step(uint64_t ctx, uint32_t statement, uint32_t start, const uint8_t* values_ptr, size_t values_len, uint32_t most, uint8_t* out_ptr, size_t out_cap);
+int32_t calcite_v1_database_step(uint64_t ctx, uint32_t statement, uint32_t start, const uint8_t* values_ptr, size_t values_len, uint32_t most, uint32_t later, uint8_t* out_ptr, size_t out_cap);
 ```
 
 | 参数 | 类型 | 说明 |
@@ -102,6 +103,7 @@ int32_t calcite_v1_database_step(uint64_t ctx, uint32_t statement, uint32_t star
 | `start` | `bool` | 是否使用 `values` 中的值重新开始。否则从停下的地方继续。 |
 | `values` | `bytes` | 每个参数一个值：先用一个字节说明类型，然后是值。0 是 null，1 是整数（`i64`），2 是小数（`f64`），3 是文本，4 是 blob，后两者先写长度（`u32`）。 |
 | `most` | `u32` | 行的总字节数超过此值后，在该行之后停下，因此 0 表示一行。 |
+| `later` | `bool` | 耗时较长时（例如等待磁盘的提交）是否可以在 tick 之外继续。这时回复带有标志 4 和供 `database_result` 使用的编号（`u32`），对该数据库的其他调用会等它完成。 |
 
 结果： `bytes`. 回复，包含行的列数和行数（各为 `u32`），然后是每行的值，格式与 `values` 相同。小数后面是 SQLite 对它的文本表示，前面有其长度（`u32`）。
 
@@ -182,3 +184,22 @@ int32_t calcite_v1_database_copy(uint64_t ctx, uint32_t database, const uint8_t*
 | `restore` | `bool` | 是否从文件复制到数据库。 |
 
 结果： `bytes`. 包含已复制页数（`u32`）的回复。
+
+## database_result
+
+返回在 tick 之外继续的调用的回复，仅一次。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 409 | 1.21 | region, global, net, server | `data_folder` | `data_folder` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_database_result(uint64_t ctx, uint32_t call, uint32_t wait, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `call` | `u32` | 调用的编号。 |
+| `wait` | `bool` | 是否等它完成，这会拖慢 tick。 |
+
+结果： `bytes`. 调用的回复；仍在进行时，再次返回带标志 4 的回复。

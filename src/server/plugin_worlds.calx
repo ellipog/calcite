@@ -1,7 +1,9 @@
 /// What plugins read of a world besides its blocks (CAL-2839): the parts `world_look` gives, and what
-/// `chunk_look` says of a chunk.
+/// `chunk_look` and `chunk_layer` say of a chunk.
 module server.plugin_worlds
 
+import plugin.abi_v1.{CHUNK_LAYER_BIOMES, CHUNK_LAYER_BLOCKS, CHUNK_LAYER_SKY_LIGHT}
+import std.bytes.{put_u32_le}
 import nbt.tag.{Tag}
 import server.level.{Level}
 import server.play.{Dimension, World}
@@ -105,15 +107,86 @@ pub fn spawn_of(dim: Dimension, respawn: Spawn) -> Spawn? {
     return dim.spawn_override.copy()
 }
 
-/// The chunk at `pos` as it stands, with where its block entities are.
-pub fn chunk_part(level: Level, pos: ChunkPos) -> JavaHashMap<String, Tag> {
+/// The part `part` of the chunk at `pos` as it stands, but for who sees it and whether it was
+/// generated, which the network tells. `none` for a part there isn't.
+pub fn chunk_part(level: Level, pos: ChunkPos, part: String) -> JavaHashMap<String, Tag>? {
     let k = pos.pack()
     var out = JavaHashMap<String, Tag>()
-    put(mut out, "loaded", flag(level.full(pos)))
-    put(mut out, "forced", flag(level.is_forced(k)))
-    put(mut out, "inhabited", Tag.Long(level.inhabited_at(pos.x, pos.z) ?? 0))
-    var places = List<i32>()
-    for at in level.block_entity_places(k) { places.extend([at.x, at.y, at.z]) }
-    put(mut out, "block_entities", Tag.IntArray(places))
-    return out
+    match part {
+        "state" => {
+            put(mut out, "loaded", flag(level.full(pos)))
+            put(mut out, "forced", flag(level.is_forced(k)))
+            put(mut out, "inhabited", Tag.Long(level.inhabited_at(pos.x, pos.z) ?? 0))
+            put(mut out, "ticking", Tag.Byte(level.ticks_of(pos)))
+            var owners = List<Tag>()
+            if let held = level.plugin_tickets.find(k) {
+                for id in held { owners.push(Tag.Str(id.copy())) }
+            }
+            put(mut out, "tickets", Tag.List(owners))
+        },
+        "contents" => {
+            var places = List<i32>()
+            for at in level.block_entity_places(k) { places.extend([at.x, at.y, at.z]) }
+            put(mut out, "block_entities", Tag.IntArray(places))
+        },
+        "structures" => {
+            var all = List<Tag>()
+            for (id, start, saved) in level.structures_reaching(pos) {
+                let Tag.Compound(fields) = saved else continue
+                var boxes = List<i32>()
+                if let Tag.List(pieces) = fields.find("Children") {
+                    for piece in pieces {
+                        let Tag.Compound(of) = piece else continue
+                        if let Tag.IntArray(box) = of.find("BB") { if box.len() == 6 { boxes.extend(box) } }
+                    }
+                }
+                var one = JavaHashMap<String, Tag>()
+                put(mut one, "id", Tag.Str(id.copy()))
+                put(mut one, "x", Tag.Int(start.x))
+                put(mut one, "z", Tag.Int(start.z))
+                put(mut one, "pieces", Tag.IntArray(boxes))
+                all.push(Tag.Compound(one))
+            }
+            put(mut out, "structures", Tag.List(all))
+        },
+        _ => return none,
+    }
+    return some(out)
+}
+
+/// A loaded chunk's blocks, biomes or light, a section after the other from the lowest: a byte that
+/// says whether one value for all of it follows or one for each block, and those. Blocks of `over`
+/// come first, which a plugin has set and the world hasn't yet.
+pub fn chunk_layer(level: Level, pos: ChunkPos, layer: u32, over: List<(i32, i32, i32, u32)>) -> List<u8>? {
+    if not level.full(pos) { return none }
+    if layer == CHUNK_LAYER_BLOCKS { return level.block_layer(pos, over) }
+    let (low, high) = level.build_height()
+    let (x0, z0) = (pos.x * 16, pos.z * 16)
+    var out = List<u8>()
+    var y = low
+    while y < high {
+        var values = List<i32>()
+        values.reserve(4096)
+        var alike = true
+        for dy in 0..16 {
+            for dz in 0..16 {
+                for dx in 0..16 {
+                    let v = if layer == CHUNK_LAYER_BIOMES {
+                        level.biome_at(x0 + dx, y + dy, z0 + dz).max(0)
+                    } else {
+                        level.light_at(layer == CHUNK_LAYER_SKY_LIGHT, x0 + dx, y + dy, z0 + dz)
+                    }
+                    if not values.is_empty() and v != values[0] { alike = false }
+                    values.push(v)
+                }
+            }
+        }
+        out.push(if alike { 1 } else { 0 })
+        let count: usize = if alike { 1 } else { 4096 }
+        for i in 0usize..count {
+            if layer == CHUNK_LAYER_BIOMES { put_u32_le(mut out, u32.wrap(values[i])) } else { out.push(u8.wrap(values[i])) }
+        }
+        y += 16
+    }
+    return some(out)
 }

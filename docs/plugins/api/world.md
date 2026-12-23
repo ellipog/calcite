@@ -717,13 +717,13 @@ int32_t calcite_v1_world_change(uint64_t ctx, uint64_t world, const uint8_t* act
 | Parameter | Type | Description |
 | --- | --- | --- |
 | `world` | [`handle:world`](README.md#handles) | The loaded world. |
-| `act` | `bytes` | An NBT compound whose `act` says what. `rule` sets the server's game rule `rule` to `value`, 1 or 0 for a flag. `time` sets the world's clock to `time` ticks. `weather` sets `raining`, `thundering` and how many ticks the `clear` weather, the `rain` and the `thunder` still last. `spawn` sets where it's spawned at, `pos`, `yaw` and `pitch`, which players only spawn at in the overworld. `border` sets `damage`, `buffer`, `warning_distance` and `warning_time`. `force` keeps the chunk `x`, `z` loaded if `forced` is 1, and lets it go if it's 0. What's left out of `weather` and `border` stays as it is. |
+| `act` | `bytes` | An NBT compound whose `act` says what. `rule` sets the server's game rule `rule` to `value`, 1 or 0 for a flag. `time` sets the world's clock to `time` ticks. `weather` sets `raining`, `thundering` and how many ticks the `clear` weather, the `rain` and the `thunder` still last. `spawn` sets where it's spawned at, `pos`, `yaw` and `pitch`, which players only spawn at in the overworld. `border` sets `damage`, `buffer`, `warning_distance` and `warning_time`. `force` keeps the chunk `x`, `z` loaded if `forced` is 1, and lets it go if it's 0. `ticket` does so for the plugin, with `held`, until it's let go or the plugin stops. `load` loads the chunk `x`, `z` in later ticks and lets it go soon after: `chunk_loaded` says when it's there. `inhabited` sets how many `ticks` players have been near it. `resend` sends it to the players who have it once more. `save` saves the worlds. What's left out of `weather` and `border` stays as it is. |
 
 Returns 0 on success.
 
 ## feature_look
 
-What a feature, as a tree, would set at a place, without setting it. It comes out another way each time. Chunks around it that aren't loaded count as air. Returns what `block_get` does where it can't read the block, `not_found` for a feature there isn't, and `budget_exceeded` for one with more blocks than fit.
+What a feature, as a tree, would set at a place, without setting it. It comes out another way each time. Chunks around it that aren't loaded count as air. Returns what `block_get` does where it can't read the block, `not_found` for a feature there isn't, and `budget_exceeded` for one with more blocks than fit. Only WebAssembly plugins can ask: a native plugin gets `unsupported`.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -743,14 +743,14 @@ Result: `bytes`. An NBT compound: `placed`, 1 if it would be placed there, and `
 
 ## chunk_look
 
-What a chunk is like as it stands, without loading it.
+Reads one part of what a chunk is like as it stands, without loading it. `state` has `loaded`, `generated`, `forced`, `inhabited`, the ticks players have been near it, `ticking`, how much of it ticks: 0 nothing, 1 its blocks, 2 its entities too, and `tickets`, the IDs of the plugins that keep it loaded. `contents` has `block_entities`, X, Y and Z of each block entity in turn. `viewers` has `players`, the handles of the players whose clients have it. `structures` has `structures`, a list of the structures that reach into it, each with its `id`, the chunk `x`, `z` it starts in, and `pieces`, the lowest and highest corner of each piece, six numbers each. Returns `bad_argument` for another part. A native plugin gets `unsupported` for the `state` of a chunk that isn't loaded.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
 | 388 | 1.21 | server | none | `core` | version-resilient |
 
 ```c
-int32_t calcite_v1_chunk_look(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z, uint8_t* out_ptr, size_t out_cap);
+int32_t calcite_v1_chunk_look(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z, const uint8_t* part_ptr, size_t part_len, uint8_t* out_ptr, size_t out_cap);
 ```
 
 | Parameter | Type | Description |
@@ -758,5 +758,27 @@ int32_t calcite_v1_chunk_look(uint64_t ctx, uint64_t world, int32_t chunk_x, int
 | `world` | [`handle:world`](README.md#handles) | The world. |
 | `chunk_x` | `i32` | The chunk's X. |
 | `chunk_z` | `i32` | The chunk's Z. |
+| `part` | `str` | Which part. |
 
-Result: `bytes`. An NBT compound: `loaded`, `forced`, `inhabited`, the ticks players have been near it, and `block_entities`, X, Y and Z of each block entity in turn.
+Result: `bytes`. The part, as an NBT compound.
+
+## chunk_layer
+
+The blocks, the biomes or the light of a whole loaded chunk in one call. Returns `not_found` where the chunk isn't loaded.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 389 | 1.21 | server | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_chunk_layer(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z, uint32_t layer, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | The world. |
+| `chunk_x` | `i32` | The chunk's X. |
+| `chunk_z` | `i32` | The chunk's Z. |
+| `layer` | [`enum:ChunkLayer`](types.md#chunklayer) | Which of them. |
+
+Result: `bytes`. The chunk's sections from the lowest. Each starts with a byte: 1 where one value for the whole section follows, 0 where one for each block does, at index `(y * 16 + z) * 16 + x`. A block is a little-endian `u32`, its state, a biome one too, its registry number, and a light level a byte.

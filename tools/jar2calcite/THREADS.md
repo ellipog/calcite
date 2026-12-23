@@ -35,6 +35,8 @@ The library says which of its functions can wait, and the converter checks it:
 
 `tools/jar2calcite/waiting.calx` finds all this from the library's text, and `pausing.calx` works out which of the plugin's methods it reaches.
 
+A stream on a socket or a pipe waits in its `read`. What reads through others, such as a `BufferedReader`, asks the one inside for a part at a time. It keeps what it got in itself, or in a frame, and only gives it once it has what it needs.
+
 A callback through `vm.hooks` can't stop, since the library function above it couldn't go on. Such a callback is *pinned*, and so is everything the server calls directly. This is safe by default: a new library function works, and only waits less well until somebody makes it pausable.
 
 ### Reflection
@@ -47,7 +49,7 @@ A method handle can be made of others, such as one with a filter on its result. 
 
 A library's bytecode is translated as a plugin's is, so its threads and locks stop and go on in the same way. All plugins in a bundle share one queue. `Vm.caller`, the class whose code called the library, is each job's own: the queue puts it aside with a job that stops, and gives it back to the one below.
 
-A plugin that's disabled loses its scheduler's tasks, and nothing else ends: its threads, pools and timers go on, as on Paper. The threads given to `Runtime.addShutdownHook` run once every plugin is disabled, as the server stops or puts them away.
+A plugin that's disabled loses its scheduler's tasks, and nothing else ends: its threads, pools and timers go on, as on Paper. As the server stops, a task that has begun has five seconds more of the plugin's clock, and each thread does what it can without a long wait. The threads given to `Runtime.addShutdownHook` run once every plugin is disabled, as the server stops or puts them away.
 
 ## What a wait does
 
@@ -56,13 +58,13 @@ In this order:
 1. What it waits for is there: it goes on.
 2. The job may stop: it does, and others run. The queue looks at what a stopped job waits for, without running any of its code.
 3. It's pinned or the server's: other jobs run now, on top of it, until it's there.
-4. None can run and only time is missing, such as a sleep: the plugin's clock moves on to then. The server isn't held up. To the plugin the time has passed, and what other threads had due in it has run.
-5. It needs an answer from outside, which comes in a later tick: a task of the server's own stops as other jobs do, and the plugin's other tasks on that thread wait behind it. Something pinned with a time limit runs into the limit.
+4. None can run, and it or another thread waits for an answer from outside, of the web or on a socket: the whole server is held up until something comes, as on Paper (`async_wait`, D2910). Once it has stood still for as long as it may, a task of the server's own stops as other jobs do and goes on in a later tick. Something pinned with a time limit runs into the limit, and without one it's an exception that says so.
+5. None can run and only time is missing, such as a sleep: the plugin's clock moves on to then. The server isn't held up. To the plugin the time has passed, and what other threads had due in it has run.
 6. Nothing can ever end it: `IllegalStateException`, which says so.
 
 ### The server's own thread
 
-On Paper a wait there holds up the tick, for everybody. If only the server's thread could end it, such as `callSyncMethod(...).get()` on that thread, Paper hangs until its watchdog kills it. Here the tick is never held up: 3 and 4 give the same results in the same order without the lag, 5 lets a task finish in a later tick, and what would hang Paper is an exception with a message.
+On Paper a wait there holds up the tick, for everybody. Here only one for something outside does, since nothing else takes real time: 3 and 5 give the same results in the same order without the lag. If only the server's thread could end it, such as `callSyncMethod(...).get()` on that thread, Paper hangs until its watchdog kills it. That's an exception with a message here.
 
 Two differences remain. The plugin's clock can be ahead of the real one for as long as it slept on the server's thread. And events and commands still reach a plugin whose task has stopped, since the server needs their answers now.
 
@@ -109,7 +111,7 @@ What these call is pinned, so a wait in it lets the other threads run on top (3 
 - A static initialiser, also where `Class.forName`, reflection or a service sets a class up in the middle of a job.
 - A method with more than 1,000 calls that can wait. Each of them starts a block of its own, so a method like that can't be cut into parts, and clang spends minutes on one of tens of thousands of lines. `pausing.calx` has the limit.
 - `hashCode`, `equals`, `toString`, comparators, `Collector`s, `replaceAll` and `removeIf`, called by the library.
-- A plugin's own stream, reader or class loader, called by the library.
+- A plugin's own class loader, called by the library, and its own stream or reader where something reads it whole, such as `Scanner`, Gson or a configuration.
 - Event handlers, commands, `onLoad`, `onEnable` and `onDisable`, which the server needs an answer from right away.
 
-A blocking HTTP call in one of them is an `IOException` that says to use a scheduled task or a thread, as the server has no call that waits for an answer.
+One that waits for the web or a socket holds the server up, and gets an `IOException` that says to use a scheduled task or a thread once that has taken too long.

@@ -44,6 +44,9 @@ const HAS_NEWS: usize = 8
 /// What the server takes of a write at once.
 const MOST: usize = 1048576
 
+/// What a thread waits for that can't ask yet.
+const BUSY: str = "a database's connection that another thread uses"
+
 const LINK_FAILED: str = "08S01"
 const NOT_MADE: str = "08001"
 const NOT_OPEN: str = "08003"
@@ -309,7 +312,7 @@ fn answer(vm: mut Vm, c: Ref, what: Question) ! Thrown {
             try is_open(mut vm, c)
         }
         let ends = until(mut vm, NEVER)
-        match pause(mut vm, Want { what: "a database's connection that another thread uses", check: is_idle, on: c, until: ends, breaks: false }) {
+        match pause(mut vm, Want { what: BUSY, check: is_idle, on: c, until: ends, breaks: false }) {
             ok(_) => try is_open(mut vm, c),
             err(e) => fail vm.leave(e, TALK_FRAME, [], [0]),
         }
@@ -339,7 +342,8 @@ fn is_idle(vm: mut Vm, c: Ref, _n: i64) -> bool {
     return true
 }
 
-// Takes over what the host has for it, and says whether there's something new since the last look.
+// Takes over what the host has for it, and says whether there's something new since the last look. One
+// that another thread has cut off has nothing more to come.
 fn has_news(vm: mut Vm, c: Ref, _n: i64) -> bool {
     for news in vm.host.socket_news(vm.peek_l(c, SOCKET)) {
         vm.put_i(c, HAS_NEWS, 1)
@@ -500,9 +504,11 @@ fn refused(vm: mut Vm, f: Failure) -> Thrown {
 
 // The connection.
 
+/// Fails for a connection that's closed. A thread that goes on after a wait hears that from where it
+/// waited, which has to end first.
 pub fn is_open(vm: mut Vm, c: Ref) ! Thrown {
     try vm.not_null(c)
-    if vm.peek_i(c, IS_CLOSED) != 0 {
+    if vm.peek_i(c, IS_CLOSED) != 0 and not vm.goes_on() {
         fail sql_error(mut vm, SQLNON_TRANSIENT_CONNECTION_EXCEPTION, "No operations allowed after connection closed.", NOT_OPEN)
     }
 }
@@ -653,14 +659,35 @@ pub fn rollback(vm: mut Vm, this: Ref) ! Thrown {
     _ = try ask(mut vm, this, "ROLLBACK")
 }
 
-//@ com/mysql/cj/jdbc/ConnectionImpl.abort(Ljava/util/concurrent/Executor;)V
-pub fn abort(vm: mut Vm, this: Ref, _executor: Ref) ! Thrown {
-    try close(mut vm, this)
-}
-
+/// Waits for what another thread asks on it. Where nothing would end that, it closes at once.
 //@ com/mysql/cj/jdbc/ConnectionImpl.close()V
+//~ pausable
 pub fn close(vm: mut Vm, this: Ref) ! Thrown {
     try vm.not_null(this)
+    if not vm.goes_into(WAIT_FRAME) and vm.peek_i(this, IS_CLOSED) != 0 {
+        return
+    }
+    let ends = until(mut vm, NEVER)
+    if let err(e) = pause(mut vm, Want { what: BUSY, check: is_idle, on: this, until: ends, breaks: false }) {
+        _ = try vm.landed(e)
+    }
+    hang_up(mut vm, this)
+}
+
+/// Closes it whoever uses it, and a thread that waits for an answer hears so.
+//@ com/mysql/cj/jdbc/ConnectionImpl.abort(Ljava/util/concurrent/Executor;)V
+pub fn abort(vm: mut Vm, this: Ref, _executor: Ref) ! Thrown {
+    try vm.not_null(this)
+    if vm.peek_i(this, IS_CLOSED) != 0 {
+        return
+    }
+    let words = vm.new_text("Socket closed")
+    vm.put_r(this, WHY, words)
+    vm.put_i(this, HAS_NEWS, 1)
+    hang_up(mut vm, this)
+}
+
+fn hang_up(vm: mut Vm, this: Ref) {
     if vm.peek_i(this, IS_CLOSED) != 0 {
         return
     }
@@ -685,7 +712,7 @@ pub fn is_closed(vm: Vm, this: Ref) -> bool ! Thrown {
 //~ pausable
 pub fn is_valid(vm: mut Vm, this: Ref, seconds: i32) -> bool ! Thrown {
     try vm.not_null(this)
-    if vm.peek_i(this, IS_CLOSED) != 0 {
+    if not vm.goes_on() and vm.peek_i(this, IS_CLOSED) != 0 {
         return false
     }
     let limit = vm.peek_l(this, LIMIT)

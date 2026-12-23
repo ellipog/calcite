@@ -549,6 +549,8 @@ En chunk ble lastet inn i regionen.
 | `world` | [`handle:world`](README.md#handles) | nei | Verdenen. |
 | `chunk` | [`handle:chunk`](README.md#handles) | nei | Chunken. |
 | `generated` | `bool` | nei | Om chunken nettopp ble generert. |
+| `x` | `i32` | nei | X-en dens, i chunker. Sendes av verter fra 1.21. Valgfritt. |
+| `z` | `i32` | nei | Z-en dens, i chunker. Sendes av verter fra 1.21. Valgfritt. |
 
 ## chunk_unload
 
@@ -562,6 +564,8 @@ En chunk skal lastes ut.
 | --- | --- | --- | --- |
 | `world` | [`handle:world`](README.md#handles) | nei | Verdenen. |
 | `chunk` | [`handle:chunk`](README.md#handles) | nei | Chunken. |
+| `x` | `i32` | nei | X-en dens, i chunker. Sendes av verter fra 1.21. Valgfritt. |
+| `z` | `i32` | nei | Z-en dens, i chunker. Sendes av verter fra 1.21. Valgfritt. |
 
 ## block_physics
 
@@ -623,6 +627,9 @@ Været i en verden endres.
 | `world` | [`handle:world`](README.md#handles) | nei | Verdenen. |
 | `raining` | `bool` | ja | Om det regner. |
 | `thundering` | `bool` | ja | Om det tordner. |
+| `was_raining` | `bool` | nei | Om det regnet før. Sendes av verter fra 1.21. Valgfritt. |
+| `was_thundering` | `bool` | nei | Om det tordnet før. Sendes av verter fra 1.21. Valgfritt. |
+| `cause` | `i32` | nei | Hva som endrer det: 0 for været selv, 1 for en natt noen sov gjennom, 2 for en plugin og 3 for en kommando. Sendes av verter fra 1.21. Valgfritt. |
 
 ## tick_start
 
@@ -1384,6 +1391,20 @@ En spiller skal til å legge seg i en seng, eller går ut av en. Avbryter du det
 | `what` | `str` | nei | `enter` eller `leave`. |
 | `result` | `str` | nei | Om de får sove: `ok`, `not_possible_now`, `not_safe`, `too_far_away` eller `obstructed`. Bare `ok` spør: de andre er allerede avvist. |
 
+## player_hide
+
+En plugin skjulte en spiller eller entitet for en spiller, eller viser den for dem igjen. Fortelles på slutten av samme tick. Så lenge en plugin lytter til dette, vises en spiller som blir med, ikke for noen, og ingen for dem, før pluginene har hørt `player_join`. En som skjules der, har derfor aldri vært synlig.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 89 | 1.21 | region | nei | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren den skjules for. |
+| `uuid` | `str` | nei | UUID-en til den eller det som skjules, med små bokstaver og bindestreker. |
+| `hidden` | `bool` | nei | Om de ikke lenger kan se den. |
+
 ## client_payload
 
 En klient i spill sendte en egen datapakke på en kanal plugins har åpnet med `channel_open`. Alle plugins hører det, uansett hvem som åpnet kanalen.
@@ -1813,6 +1834,137 @@ En spiller velger et tilbud i menyen til en handelsmann, som flytter betalingen 
 | `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
 | `info` | `nbt` | nei | Det `menu_info` sier om menyen. |
 | `index` | `i32` | nei | Plassen til tilbudet, fra 0. Det kan være et som ikke finnes. |
+
+## block_ignite
+
+Ild er i ferd med å tennes der det ikke var noen. Det en plugin eller en kommando setter der, utløser den ikke.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 150 | 1.21 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | nei | Verdenen. |
+| `pos` | `block_pos` | nei | Blokken som endres. |
+| `state` | `u32` | ja | ID-en til blokktilstanden den får, under kjøring. |
+| `was` | `u32` | nei | ID-en til blokktilstanden den har nå, under kjøring. |
+| `cause` | `i32` | nei | Hva som gjør det, med årsaksnumrene til `world_guards_set`. |
+| `source` | `str` | nei | Typen til entiteten som står bak, for eksempel `minecraft:player`, eller tom uten noen. |
+| `actor` | `nbt` | nei | Den som står bak, som et compound med `uuid` i fire heltall. Valgfritt. |
+| `from` | `block_pos` | nei | Blokken det kommer fra, hvis det er noen. Valgfritt. |
+
+## block_burn
+
+Ild er i ferd med å brenne opp en blokk.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 151 | 1.21 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | nei | Verdenen. |
+| `pos` | `block_pos` | nei | Blokken som endres. |
+| `was` | `u32` | nei | ID-en til blokktilstanden den har nå, under kjøring. |
+| `cause` | `i32` | nei | Hva som gjør det, med årsaksnumrene til `world_guards_set`. |
+| `source` | `str` | nei | Typen til entiteten som står bak, for eksempel `minecraft:player`, eller tom uten noen. |
+| `actor` | `nbt` | nei | Den som står bak, som et compound med `uuid` i fire heltall. Valgfritt. |
+| `from` | `block_pos` | nei | Blokken det kommer fra, hvis det er noen. Valgfritt. |
+
+## block_spread
+
+En blokk er i ferd med å spre seg til et annet sted, slik ild, gress og sopp gjør.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 152 | 1.21 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | nei | Verdenen. |
+| `pos` | `block_pos` | nei | Blokken som endres. |
+| `state` | `u32` | ja | ID-en til blokktilstanden den får, under kjøring. |
+| `was` | `u32` | nei | ID-en til blokktilstanden den har nå, under kjøring. |
+| `cause` | `i32` | nei | Hva som gjør det, med årsaksnumrene til `world_guards_set`. |
+| `source` | `str` | nei | Typen til entiteten som står bak, for eksempel `minecraft:player`, eller tom uten noen. |
+| `actor` | `nbt` | nei | Den som står bak, som et compound med `uuid` i fire heltall. Valgfritt. |
+| `from` | `block_pos` | nei | Blokken det kommer fra, hvis det er noen. Valgfritt. |
+
+## block_form
+
+En blokk er i ferd med å dannes: snø og is i kulden, stein der lava og vann møtes, betong, eldre kobber, og det en snøgolem eller frostvandrer etterlater.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 153 | 1.21 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | nei | Verdenen. |
+| `pos` | `block_pos` | nei | Blokken som endres. |
+| `state` | `u32` | ja | ID-en til blokktilstanden den får, under kjøring. |
+| `was` | `u32` | nei | ID-en til blokktilstanden den har nå, under kjøring. |
+| `cause` | `i32` | nei | Hva som gjør det, med årsaksnumrene til `world_guards_set`. |
+| `source` | `str` | nei | Typen til entiteten som står bak, for eksempel `minecraft:player`, eller tom uten noen. |
+| `actor` | `nbt` | nei | Den som står bak, som et compound med `uuid` i fire heltall. Valgfritt. |
+| `from` | `block_pos` | nei | Blokken det kommer fra, hvis det er noen. Valgfritt. |
+
+## block_fade
+
+En blokk er i ferd med å smelte, dø, tørke ut eller slukne: is og snø, gress, koraller, åkerjord, løv og ild.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 154 | 1.21 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | nei | Verdenen. |
+| `pos` | `block_pos` | nei | Blokken som endres. |
+| `state` | `u32` | ja | ID-en til blokktilstanden den får, under kjøring. |
+| `was` | `u32` | nei | ID-en til blokktilstanden den har nå, under kjøring. |
+| `cause` | `i32` | nei | Hva som gjør det, med årsaksnumrene til `world_guards_set`. |
+| `source` | `str` | nei | Typen til entiteten som står bak, for eksempel `minecraft:player`, eller tom uten noen. |
+| `actor` | `nbt` | nei | Den som står bak, som et compound med `uuid` i fire heltall. Valgfritt. |
+| `from` | `block_pos` | nei | Blokken det kommer fra, hvis det er noen. Valgfritt. |
+
+## block_grow
+
+En plante er i ferd med å vokse et trinn eller en blokk. Trær og annet som vokser mange blokker på én gang, utløser den ikke.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 155 | 1.21 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | nei | Verdenen. |
+| `pos` | `block_pos` | nei | Blokken som endres. |
+| `state` | `u32` | ja | ID-en til blokktilstanden den får, under kjøring. |
+| `was` | `u32` | nei | ID-en til blokktilstanden den har nå, under kjøring. |
+| `cause` | `i32` | nei | Hva som gjør det, med årsaksnumrene til `world_guards_set`. |
+| `source` | `str` | nei | Typen til entiteten som står bak, for eksempel `minecraft:player`, eller tom uten noen. |
+| `actor` | `nbt` | nei | Den som står bak, som et compound med `uuid` i fire heltall. Valgfritt. |
+| `from` | `block_pos` | nei | Blokken det kommer fra, hvis det er noen. Valgfritt. |
+
+## fluid_flow
+
+Vann eller lava er i ferd med å flyte fra én blokk til den neste.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 156 | 1.21 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | nei | Verdenen. |
+| `pos` | `block_pos` | nei | Blokken som endres. |
+| `was` | `u32` | nei | ID-en til blokktilstanden den har nå, under kjøring. |
+| `cause` | `i32` | nei | Hva som gjør det, med årsaksnumrene til `world_guards_set`. |
+| `source` | `str` | nei | Typen til entiteten som står bak, for eksempel `minecraft:player`, eller tom uten noen. |
+| `actor` | `nbt` | nei | Den som står bak, som et compound med `uuid` i fire heltall. Valgfritt. |
+| `from` | `block_pos` | nei | Blokken det kommer fra, hvis det er noen. Valgfritt. |
 
 ## lectern_take
 

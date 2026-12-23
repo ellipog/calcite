@@ -549,6 +549,8 @@ Se cargó un chunk en la región.
 | `world` | [`handle:world`](README.md#handles) | no | El mundo. |
 | `chunk` | [`handle:chunk`](README.md#handles) | no | El chunk. |
 | `generated` | `bool` | no | Si acaba de generarse. |
+| `x` | `i32` | no | Su X, en chunks. Lo envían los servidores desde la 1.21. Opcional. |
+| `z` | `i32` | no | Su Z, en chunks. Lo envían los servidores desde la 1.21. Opcional. |
 
 ## chunk_unload
 
@@ -562,6 +564,8 @@ Un chunk está a punto de descargarse.
 | --- | --- | --- | --- |
 | `world` | [`handle:world`](README.md#handles) | no | El mundo. |
 | `chunk` | [`handle:chunk`](README.md#handles) | no | El chunk. |
+| `x` | `i32` | no | Su X, en chunks. Lo envían los servidores desde la 1.21. Opcional. |
+| `z` | `i32` | no | Su Z, en chunks. Lo envían los servidores desde la 1.21. Opcional. |
 
 ## block_physics
 
@@ -623,6 +627,9 @@ Está cambiando el clima de un mundo.
 | `world` | [`handle:world`](README.md#handles) | no | El mundo. |
 | `raining` | `bool` | sí | Si llueve. |
 | `thundering` | `bool` | sí | Si hay truenos. |
+| `was_raining` | `bool` | no | Si llovía antes. Lo envían los servidores desde la 1.21. Opcional. |
+| `was_thundering` | `bool` | no | Si había truenos antes. Lo envían los servidores desde la 1.21. Opcional. |
+| `cause` | `i32` | no | Qué lo cambia: 0 el propio tiempo, 1 una noche pasada durmiendo, 2 un plugin y 3 un comando. Lo envían los servidores desde la 1.21. Opcional. |
 
 ## tick_start
 
@@ -1384,6 +1391,20 @@ Un jugador está a punto de acostarse en una cama o se levanta de una. Cancelar 
 | `what` | `str` | no | `enter` o `leave`. |
 | `result` | `str` | no | Si dormiría: `ok`, `not_possible_now`, `not_safe`, `too_far_away` u `obstructed`. Solo `ok` pregunta: los demás ya se han rechazado. |
 
+## player_hide
+
+Un plugin ocultó un jugador o una entidad a un jugador, o se lo vuelve a mostrar. Se avisa al final de ese tick. Mientras un plugin escuche esto, quien se une no se muestra a nadie, ni nadie a esa persona, hasta que los plugins hayan recibido `player_join`, así que quien se oculta ahí nunca llegó a verse.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 89 | 1.21 | region | no | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | El jugador al que se le oculta. |
+| `uuid` | `str` | no | El UUID de quien o lo que se oculta, en minúsculas y con guiones. |
+| `hidden` | `bool` | no | Si ya no puede verlo. |
+
 ## client_payload
 
 Un cliente en juego envió datos personalizados por un canal que los plugins abrieron con `channel_open`. Lo oyen todos los plugins, sin importar quién lo abrió.
@@ -1813,6 +1834,137 @@ Un jugador está eligiendo una oferta en el menú de un comerciante, lo que muev
 | `player` | [`handle:player`](README.md#handles) | no | El jugador. |
 | `info` | `nbt` | no | Lo que `menu_info` dice del menú. |
 | `index` | `i32` | no | El lugar de la oferta, desde 0. Puede ser una que no existe. |
+
+## block_ignite
+
+El fuego está a punto de encenderse donde no lo había. Lo que ponen un plugin o un comando no lo dispara.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 150 | 1.21 | region | sí | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | no | El mundo. |
+| `pos` | `block_pos` | no | El bloque que cambia. |
+| `state` | `u32` | sí | El ID de estado de bloque en ejecución que pasa a tener. |
+| `was` | `u32` | no | El ID de estado de bloque en ejecución que tiene ahora. |
+| `cause` | `i32` | no | Qué lo hace, con los números de causa de `world_guards_set`. |
+| `source` | `str` | no | El tipo de la entidad que lo causa, como `minecraft:player`, o vacío si no la hay. |
+| `actor` | `nbt` | no | Quien lo causa, como compuesto con el `uuid` en cuatro enteros. Opcional. |
+| `from` | `block_pos` | no | El bloque del que viene, si lo hay. Opcional. |
+
+## block_burn
+
+El fuego está a punto de consumir un bloque.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 151 | 1.21 | region | sí | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | no | El mundo. |
+| `pos` | `block_pos` | no | El bloque que cambia. |
+| `was` | `u32` | no | El ID de estado de bloque en ejecución que tiene ahora. |
+| `cause` | `i32` | no | Qué lo hace, con los números de causa de `world_guards_set`. |
+| `source` | `str` | no | El tipo de la entidad que lo causa, como `minecraft:player`, o vacío si no la hay. |
+| `actor` | `nbt` | no | Quien lo causa, como compuesto con el `uuid` en cuatro enteros. Opcional. |
+| `from` | `block_pos` | no | El bloque del que viene, si lo hay. Opcional. |
+
+## block_spread
+
+Un bloque está a punto de extenderse a otro lugar, como hacen el fuego, la hierba y las setas.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 152 | 1.21 | region | sí | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | no | El mundo. |
+| `pos` | `block_pos` | no | El bloque que cambia. |
+| `state` | `u32` | sí | El ID de estado de bloque en ejecución que pasa a tener. |
+| `was` | `u32` | no | El ID de estado de bloque en ejecución que tiene ahora. |
+| `cause` | `i32` | no | Qué lo hace, con los números de causa de `world_guards_set`. |
+| `source` | `str` | no | El tipo de la entidad que lo causa, como `minecraft:player`, o vacío si no la hay. |
+| `actor` | `nbt` | no | Quien lo causa, como compuesto con el `uuid` en cuatro enteros. Opcional. |
+| `from` | `block_pos` | no | El bloque del que viene, si lo hay. Opcional. |
+
+## block_form
+
+Un bloque está a punto de formarse: nieve y hielo con el frío, piedra donde se juntan lava y agua, hormigón, cobre más viejo, y lo que dejan un gólem de nieve o el paso helado.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 153 | 1.21 | region | sí | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | no | El mundo. |
+| `pos` | `block_pos` | no | El bloque que cambia. |
+| `state` | `u32` | sí | El ID de estado de bloque en ejecución que pasa a tener. |
+| `was` | `u32` | no | El ID de estado de bloque en ejecución que tiene ahora. |
+| `cause` | `i32` | no | Qué lo hace, con los números de causa de `world_guards_set`. |
+| `source` | `str` | no | El tipo de la entidad que lo causa, como `minecraft:player`, o vacío si no la hay. |
+| `actor` | `nbt` | no | Quien lo causa, como compuesto con el `uuid` en cuatro enteros. Opcional. |
+| `from` | `block_pos` | no | El bloque del que viene, si lo hay. Opcional. |
+
+## block_fade
+
+Un bloque está a punto de derretirse, morir, secarse o apagarse: hielo y nieve, hierba, coral, tierra de cultivo, hojas y fuego.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 154 | 1.21 | region | sí | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | no | El mundo. |
+| `pos` | `block_pos` | no | El bloque que cambia. |
+| `state` | `u32` | sí | El ID de estado de bloque en ejecución que pasa a tener. |
+| `was` | `u32` | no | El ID de estado de bloque en ejecución que tiene ahora. |
+| `cause` | `i32` | no | Qué lo hace, con los números de causa de `world_guards_set`. |
+| `source` | `str` | no | El tipo de la entidad que lo causa, como `minecraft:player`, o vacío si no la hay. |
+| `actor` | `nbt` | no | Quien lo causa, como compuesto con el `uuid` en cuatro enteros. Opcional. |
+| `from` | `block_pos` | no | El bloque del que viene, si lo hay. Opcional. |
+
+## block_grow
+
+Una planta está a punto de crecer una etapa o un bloque. Los árboles y lo demás que crece en muchos bloques a la vez no lo disparan.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 155 | 1.21 | region | sí | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | no | El mundo. |
+| `pos` | `block_pos` | no | El bloque que cambia. |
+| `state` | `u32` | sí | El ID de estado de bloque en ejecución que pasa a tener. |
+| `was` | `u32` | no | El ID de estado de bloque en ejecución que tiene ahora. |
+| `cause` | `i32` | no | Qué lo hace, con los números de causa de `world_guards_set`. |
+| `source` | `str` | no | El tipo de la entidad que lo causa, como `minecraft:player`, o vacío si no la hay. |
+| `actor` | `nbt` | no | Quien lo causa, como compuesto con el `uuid` en cuatro enteros. Opcional. |
+| `from` | `block_pos` | no | El bloque del que viene, si lo hay. Opcional. |
+
+## fluid_flow
+
+El agua o la lava está a punto de fluir de un bloque al siguiente.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 156 | 1.21 | region | sí | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | no | El mundo. |
+| `pos` | `block_pos` | no | El bloque que cambia. |
+| `was` | `u32` | no | El ID de estado de bloque en ejecución que tiene ahora. |
+| `cause` | `i32` | no | Qué lo hace, con los números de causa de `world_guards_set`. |
+| `source` | `str` | no | El tipo de la entidad que lo causa, como `minecraft:player`, o vacío si no la hay. |
+| `actor` | `nbt` | no | Quien lo causa, como compuesto con el `uuid` en cuatro enteros. Opcional. |
+| `from` | `block_pos` | no | El bloque del que viene, si lo hay. Opcional. |
 
 ## lectern_take
 

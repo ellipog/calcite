@@ -79,6 +79,17 @@ Los tipos de mapas de altura del juego original.
 | `motion_blocking` | 4 | El bloque más alto que impide el movimiento o contiene un fluido. |
 | `motion_blocking_no_leaves` | 5 | Como `motion_blocking`, sin contar las hojas. |
 
+### ChunkLayer
+
+Lo que `chunk_layer` lee de un chunk.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `biomes` | 0 | Sus biomas. |
+| `sky_light` | 1 | Su luz del cielo. |
+| `block_light` | 2 | Su luz de los bloques. |
+| `blocks` | 3 | Sus bloques. |
+
 ### BlockMirror
 
 La dirección en la que se refleja una selección de bloques antes de girarla.
@@ -640,6 +651,17 @@ El control de volumen con el que el cliente reproduce un sonido.
 | `voice` | 9 | Voz y diálogo. |
 | `ui` | 10 | La interfaz. |
 
+### AsyncWaitEnd
+
+Qué puso fin a un `async_wait`.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `result` | 0 | Una de las operaciones del plugin tiene un resultado, o un socket un mensaje. |
+| `time_up` | 1 | No llegó nada en el tiempo pedido. |
+| `limit` | 2 | No llegó nada en el tiempo que el servidor tiene para ello. |
+| `nothing` | 3 | El plugin no tiene ninguna operación en curso, así que no puede llegar nada. |
+
 ## Disposiciones {#layouts}
 
 Las disposiciones son registros fijos little-endian, iguales en C, Calx y WASM. Los desplazamientos y tamaños se expresan en bytes.
@@ -766,7 +788,7 @@ Cómo es un bloque donde está, aparte de su estado. 48 bytes, con alineación d
 | `temperature` | `f32` | 32 | La temperatura que hace ahí, que baja con la altura. |
 | `downfall` | `f32` | 36 | Lo húmedo que es el bioma. |
 | `stands` | `u32` | 40 | 1 si el estado por el que se pregunta puede quedarse ahí; si no, 0. |
-| `reserved` | `u32` | 44 | Cero. |
+| `working` | `u32` | 44 | Para un contenedor con tapa, cuántos jugadores lo tienen abierto, y 65536 más mientras un plugin lo mantiene abierto. Para un canalizador, 1 mientras está activo. 0 para cualquier otro bloque. |
 
 ### StageInfo
 
@@ -1142,3 +1164,13 @@ Lo que encontró `data_folder_stat`. 24 bytes, con alineación de 8.
 | `modified` | `i64` | 8 | Cuándo cambió por última vez, en milisegundos desde 1970. |
 | `kind` | `u32` | 16 | Un `DataFolderKind`. |
 | `reserved` | `u32` | 20 | Cero. |
+
+### AsyncWait
+
+En qué acabó `async_wait`. 16 bytes, con alineación de 8.
+
+| Campo | Tipo | Desplazamiento | Significado |
+| --- | --- | --- | --- |
+| `op` | `u64` | 0 | La operación, para `async_result`, o 0 si no llegó nada. |
+| `waited_ms` | `u32` | 8 | Cuánto tiempo se detuvo el servidor, en milisegundos, tal como consta en el registro de entradas. `server_now_millis` sigue siendo el que era. |
+| `end` | `u32` | 12 | Un `AsyncWaitEnd`. |
