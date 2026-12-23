@@ -1,0 +1,199 @@
+module test.cal_1781
+
+// CAL-1781: what a batch of the rescue journal saves of the mobs is put together on the saver's
+// thread, not in the tick, whatever kind they are. It's still each mob as that tick left it,
+// whatever becomes of the mob before the thread gets to it.
+
+import server.log.{Entry}
+import nbt.snbt.{parse}
+import nbt.tag.{Tag}
+import registry.registries.{Registries, builtin_registries}
+import test.support.fluids.{with_fluid_tags}
+import world.chunk.{BlockStates}
+import world.effects.{ActiveEffect}
+import world.entities.{DeferredEntityItem, Entities, materialize_deferred_entity_tags}
+import world.living.{LivingFacts}
+import world.mob.{Mob, species_named}
+import world.raids.{RaidView}
+import world.variants.{MobFacts}
+import worldgen.facts.{Facts}
+
+// What every kind is loaded with, besides its type and its place.
+const SAVED: str = #"
+{Motion: [0.1d, 0.2d, -0.1d], Rotation: [30.0f, 10.0f], Health: 3.0f, HurtTime: 4s, Air: 120s,
+Fire: 40s, fall_distance: 2.5d, PortalCooldown: 7, TicksFrozen: 12, invulnerable_time: 5,
+CustomName: "Nora", CustomNameVisible: 1b, Tags: ["kept"], data: {n: 1}, AbsorptionAmount: 2.0f,
+active_effects: [{id: "minecraft:speed", amplifier: 1b, duration: 200}],
+attributes: [{id: "minecraft:max_health", base: 18.0d, modifiers: [{id: "calcite:more", amount: 2.0d, operation: "add_value"}]}],
+equipment: {head: {id: "minecraft:iron_helmet", count: 1, components: {"minecraft:damage": 3}}, mainhand: {id: "minecraft:stick", count: 2}},
+drop_chances: {head: 0.5f}, DeathLootTable: "minecraft:entities/bat", DeathLootTableSeed: 9L,
+leash: {UUID: [I; 1, 2, 3, 4]}, home_pos: [I; 5, 64, 5], home_radius: 6, LeftHanded: 1b,
+CanPickUpLoot: 1b, PersistenceRequired: 1b, last_hurt_by_mob: [I; 5, 6, 7, 8],
+ticks_since_last_hurt_by_mob: 11, last_hurt_by_player: [I; 9, 10, 11, 12],
+last_hurt_by_player_memory_time: 13, Age: 40, ForcedAge: 2, InLove: 14, anger_end_time: 900L,
+angry_at: [I; 13, 14, 15, 16], patrol_target: [I; 1, 64, 1], Wave: 2, RaidId: 1,
+Brain: {memories: {"minecraft:home": {value: {dimension: "minecraft:overworld", pos: [I; 1, 64, 1]}}, "minecraft:dig_cooldown": {value: {}, ttl: 300L}}},
+VillagerData: {type: "minecraft:plains", profession: "minecraft:farmer", level: 2},
+Offers: {Recipes: [{buy: {id: "minecraft:emerald", count: 10}, sell: {id: "minecraft:bread", count: 1}, maxUses: 16, uses: 0, priceMultiplier: 0.05f}]},
+Gossips: [{Type: "trading", Target: [I; 1, 2, 3, 4], Value: 20}], Inventory: [{id: "minecraft:bread", count: 3}],
+Tame: 1b, Owner: [I; 1, 2, 3, 4], ChestedHorse: 1b, Items: [{Slot: 0b, id: "minecraft:apple", count: 2}]}
+"#
+
+// What two of them were saved as before any but nine kinds were put together on the saver's thread: their
+// keys in order, which `to_snbt` sorts, and all of it.
+const BEFORE: [(str, str, str); 2] = [
+    ("minecraft:zombie", "Brain,data,IsBaby,Invulnerable,FallFlying,last_hurt_by_mob,home_radius,FreezingTime,PortalCooldown,AbsorptionAmount,InWaterTime,TicksFrozen,active_effects,DeathTime,ticks_since_last_hurt_by_mob,PersistenceRequired,id,UUID,Tags,last_hurt_by_player_memory_time,Motion,Health,last_hurt_by_player,equipment,LeftHanded,fall_distance,Air,OnGround,Rotation,current_impulse_context_reset_grace_time,invulnerable_time,drop_chances,CustomName,Pos,CanBreakDoors,Fire,FrostbiteConversionTime,CanPickUpLoot,attributes,DeathLootTable,DeathLootTableSeed,HurtTime,leash,home_pos,CustomNameVisible,DrownedConversionTime", #"{AbsorptionAmount:2.0f,Air:120s,Brain:{memories:{}},CanBreakDoors:0b,CanPickUpLoot:1b,CustomName:"Nora",CustomNameVisible:1b,DeathLootTable:"minecraft:entities/bat",DeathLootTableSeed:9L,DeathTime:0s,DrownedConversionTime:-1,FallFlying:0b,Fire:40s,FreezingTime:-1,FrostbiteConversionTime:-1,Health:3.0f,HurtTime:4s,InWaterTime:-1,Invulnerable:0b,IsBaby:0b,LeftHanded:1b,Motion:[0.1d,0.2d,-0.1d],OnGround:0b,PersistenceRequired:1b,PortalCooldown:7,Pos:[0.5d,64.0d,0.5d],Rotation:[30.0f,10.0f],Tags:["kept"],TicksFrozen:12,UUID:[I;-1728760439,-1333835204,-1667792179,1019072637],active_effects:[{amplifier:1b,duration:200,id:"minecraft:speed",show_icon:1b}],attributes:[{base:18.0d,id:"minecraft:max_health",modifiers:[{amount:2.0d,id:"calcite:more",operation:"add_value"}]},{base:0.23000000417232513d,id:"minecraft:movement_speed"}],current_impulse_context_reset_grace_time:0,data:{n:1},drop_chances:{head:0.5f},equipment:{head:{components:{"minecraft:damage":3},count:1,id:"minecraft:iron_helmet"},mainhand:{count:2,id:"minecraft:stick"}},fall_distance:2.5d,home_pos:[I;5,64,5],home_radius:6,id:"minecraft:zombie",invulnerable_time:5,last_hurt_by_mob:[I;5,6,7,8],last_hurt_by_player:[I;9,10,11,12],last_hurt_by_player_memory_time:13,leash:{UUID:[I;1,2,3,4]},ticks_since_last_hurt_by_mob:11}"#),
+    ("minecraft:villager", "AgeLocked,Brain,data,FoodLevel,Invulnerable,last_hurt_by_mob,Gossips,AbsorptionAmount,TicksFrozen,LastRestock,Xp,PersistenceRequired,id,UUID,Tags,last_hurt_by_player,equipment,fall_distance,Air,Offers,CustomName,Pos,CanPickUpLoot,VillagerData,HurtTime,Inventory,CustomNameVisible,FallFlying,ForcedAge,home_radius,PortalCooldown,active_effects,DeathTime,ticks_since_last_hurt_by_mob,LastGossipDecay,Age,last_hurt_by_player_memory_time,Motion,Health,LeftHanded,OnGround,Rotation,current_impulse_context_reset_grace_time,invulnerable_time,RestocksToday,drop_chances,Fire,attributes,DeathLootTable,DeathLootTableSeed,VillagerDataFinalized,leash,home_pos", #"{AbsorptionAmount:2.0f,Age:40,AgeLocked:0b,Air:120s,Brain:{memories:{"minecraft:home":{value:{dimension:"minecraft:overworld",pos:[I;1,64,1]}}}},CanPickUpLoot:1b,CustomName:"Nora",CustomNameVisible:1b,DeathLootTable:"minecraft:entities/bat",DeathLootTableSeed:9L,DeathTime:0s,FallFlying:0b,Fire:40s,FoodLevel:0b,ForcedAge:2,Gossips:[{Target:[I;1,2,3,4],Type:"trading",Value:20}],Health:3.0f,HurtTime:4s,Inventory:[{count:3,id:"minecraft:bread"}],Invulnerable:0b,LastGossipDecay:0L,LastRestock:0L,LeftHanded:1b,Motion:[0.1d,0.2d,-0.1d],Offers:{Recipes:[{buy:{count:10,id:"minecraft:emerald"},maxUses:16,priceMultiplier:0.05f,sell:{count:1,id:"minecraft:bread"},uses:0}]},OnGround:0b,PersistenceRequired:1b,PortalCooldown:7,Pos:[0.5d,64.0d,0.5d],RestocksToday:0,Rotation:[30.0f,10.0f],Tags:["kept"],TicksFrozen:12,UUID:[I;-1728760439,-1333835204,-1667792179,1019072637],VillagerData:{level:2,profession:"minecraft:farmer",type:"minecraft:plains"},VillagerDataFinalized:1b,Xp:0,active_effects:[{amplifier:1b,duration:200,id:"minecraft:speed",show_icon:1b}],attributes:[{base:18.0d,id:"minecraft:max_health",modifiers:[{amount:2.0d,id:"calcite:more",operation:"add_value"}]}],current_impulse_context_reset_grace_time:0,data:{n:1},drop_chances:{head:0.5f},equipment:{head:{components:{"minecraft:damage":3},count:1,id:"minecraft:iron_helmet"},mainhand:{count:2,id:"minecraft:stick"}},fall_distance:2.5d,home_pos:[I;5,64,5],home_radius:6,id:"minecraft:villager",invulnerable_time:5,last_hurt_by_mob:[I;5,6,7,8],last_hurt_by_player:[I;9,10,11,12],last_hurt_by_player_memory_time:13,leash:{UUID:[I;1,2,3,4]},ticks_since_last_hurt_by_mob:11}"#),
+]
+
+struct Setup {
+    living: LivingFacts
+    mobs: MobFacts
+    // Each mob's type, with its ID in the registry.
+    kinds: List<(String, u32)>
+}
+
+fn setup() -> Setup {
+    let r = Registries { synced: [], builtin: builtin_registries() }
+    let blocks = r.builtin[r.find_builtin(String("block"))!].copy()
+    let fluids = with_fluid_tags(r.builtin[r.find_builtin(String("fluid"))!].copy())
+    let f = Facts.new(blocks, fluids, BlockStates.new([1], [1], 1))!
+    let types = r.builtin[r.find_builtin(String("entity_type"))!].entries.copy()
+    var kinds = List<(String, u32)>()
+    for (i, entry) in types.enumerate() {
+        let name = entry.to_string()
+        if species_named(name.copy()) != none { kinds.push((name, u32.wrap(i))) }
+    }
+    return Setup { living: LivingFacts.new(f), mobs: MobFacts.vanilla(1, [], []), kinds: kinds }
+}
+
+fn a_mob(s: Setup, name: String, kind: u32, id: i32) -> Mob {
+    let Tag.Compound(kept) = parse(String(SAVED.trim()))! else panic("not a compound")
+    var tag = kept.copy()
+    tag.insert(String("id"), Tag.Str(name.copy()))
+    tag.insert(String("Pos"), Tag.List([Tag.Double(0.5), Tag.Double(64.0), Tag.Double(0.5)]))
+    var lines = List<Entry>()
+    let m = Mob.loaded(s.living, s.mobs, kind, id, 1781 + i64(id), tag, mut lines) else panic("{name} didn't load: {lines}")
+    return m
+}
+
+fn bytes(t: Tag) -> List<u8> {
+    var out = List<u8>()
+    t.write_unnamed(mut out)
+    return out
+}
+
+fn in_the_tick(item: DeferredEntityItem) -> bool {
+    return match item {
+        DeferredEntityItem.Ready(_) => true,
+        _ => false,
+    }
+}
+
+// The entity `id` for a batch, which has to have it.
+fn for_a_batch(list: mut Entities, id: i32) -> DeferredEntityItem {
+    return list.journal_deferred_item(id) ?? panic("the batch doesn't have {id}")
+}
+
+// Every kind of mob, one after another: what a batch took of it is what it was saved as then, though
+// everything about it changes before that's put together.
+fn every_kind(s: Setup) {
+    assert(s.kinds.len() > 80, "only {s.kinds.len()} kinds of mob")
+    for (name, kind) in s.kinds {
+        var list = Entities.new()
+        list.add_mob(a_mob(s, name.copy(), kind, 1))
+        let then = bytes(list.saved(1))
+        let taken = for_a_batch(mut list, 1)
+        assert(not in_the_tick(taken), "{name} is written in the tick")
+        var m = list.lend_mob(1)!
+        m.living.body.x += 3.0
+        m.living.body.fire = 0
+        m.living.body.extras.insert(String("CustomName"), Tag.Str(String("Ada")))
+        m.living.set_health(s.living, 1.0f32)
+        m.living.set_air(20)
+        m.living.effects = [ActiveEffect.new(1, 30, 0)]
+        m.living.attributes.set_base(0, 0.25)
+        m.living.equipment[0] = some(Tag.Compound(JavaHashMap<String, Tag>()))
+        m.living.hurt_by_mob = none
+        m.kept.clear()
+        m.age = -5
+        m.persistence_required = false
+        list.give_back_mob(m)
+        assert(bytes(list.saved(1)) != then, "{name} didn't change")
+        let tags = materialize_deferred_entity_tags([taken])
+        assert(tags.len() == 1 and bytes(tags[0]) == then, "{name} was saved as {tags[0].to_snbt()}")
+        let now = materialize_deferred_entity_tags([for_a_batch(mut list, 1)])
+        assert(bytes(now[0]) == bytes(list.saved(1)), "{name} is saved as {now[0].to_snbt()} after it changed")
+    }
+    println("ok every_kind")
+}
+
+fn kind_of(s: Setup, name: str) -> u32 {
+    for (n, kind) in s.kinds {
+        if n == name { return kind }
+    }
+    panic("no {name}")
+}
+
+fn as_before(s: Setup) {
+    for (name, keys, text) in BEFORE {
+        var list = Entities.new()
+        list.add_mob(a_mob(s, String(name), kind_of(s, name), 1))
+        let batch = materialize_deferred_entity_tags([for_a_batch(mut list, 1)])
+        for saved in [list.saved(1), batch[0].copy()] {
+            let Tag.Compound(kept) = saved else panic("{name} isn't a compound")
+            var order = List<String>()
+            for (key, _) in kept { order.push(key.copy()) }
+            assert(order.join(",") == keys, "{name} is saved in the order {order.join(",")}")
+            assert(saved.to_snbt() == text, "{name} is saved as {saved.to_snbt()}")
+        }
+    }
+    println("ok as_before")
+}
+
+// A mob that rides is saved in what carries it, which is written in the tick, and both by themselves
+// once it's off.
+fn who_rides(s: Setup) {
+    var list = Entities.new()
+    list.add_mob(a_mob(s, String("minecraft:spider"), kind_of(s, "minecraft:spider"), 1))
+    list.add_mob(a_mob(s, String("minecraft:skeleton"), kind_of(s, "minecraft:skeleton"), 2))
+    assert(list.start_riding(2, 1, true), "the skeleton boards the spider")
+    assert(list.journal_deferred_item(2) == none, "the rider is saved twice")
+    let both = for_a_batch(mut list, 1)
+    assert(in_the_tick(both), "the riders are read off the tick")
+    let tags = materialize_deferred_entity_tags([both])
+    assert(tags[0].to_snbt().contains("Passengers"), "the spider is saved without its rider")
+    list.stop_riding(2)
+    for id in [1, 2] {
+        let one = for_a_batch(mut list, id)
+        assert(not in_the_tick(one), "{id} is written in the tick")
+        assert(bytes(materialize_deferred_entity_tags([one])[0]) == bytes(list.saved(id)), "{id} is saved otherwise")
+    }
+    println("ok who_rides")
+}
+
+// A raider's raid is saved with it only while its level has that raid.
+fn whose_raid(s: Setup) {
+    var list = Entities.new()
+    list.add_mob(a_mob(s, String("minecraft:pillager"), kind_of(s, "minecraft:pillager"), 1))
+    var m = list.lend_mob(1)!
+    m.raid = some(1)
+    list.give_back_mob(m)
+    for (there, raids) in [(false, List<RaidView>()), (true, [RaidView { id: 1, active: true, over: false, loss: false, center: (0, 64, 0), groups_spawned: 1 }])] {
+        list.raids = raids.copy()
+        let one = for_a_batch(mut list, 1)
+        let text = materialize_deferred_entity_tags([one])[0].to_snbt()
+        assert(text.contains("RaidId") == there, "with its raid there {there}, the pillager is saved as {text}")
+        assert(list.saved(1).to_snbt() == text, "the pillager is saved otherwise")
+    }
+    println("ok whose_raid")
+}
+
+pub fn main() {
+    let s = setup()
+    every_kind(s)
+    as_before(s)
+    who_rides(s)
+    whose_raid(s)
+    println("ok")
+}
