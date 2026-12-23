@@ -1,0 +1,676 @@
+module jrt.meta_fields
+
+import jrt.bodies.{Modifier}
+import jrt.component_json.{shown_component}
+import jrt.deflate.{gzip}
+import jrt.items.{has_flag, items_part, kind_of, levels_in, lore_lines, sub_part}
+import jrt.nbt_order.{in_order, value_in_order}
+import jrt.potions.{tag_effect}
+import jrt.stack.{Effect, Stack, compound, int_in, is_set, listed_tags, text_in, whole}
+import std.bytes.{base64}
+import std.nbt.{Tag, encode_named}
+
+// What an item's meta says, by the names Bukkit has for it and in Bukkit's order. A configuration, the
+// map `serialize` gives and the text of a meta all have the same, each in a form of its own, so here it's
+// plain data. What Bukkit has no name for is packed whole: `internal` is what the item's kind knows of,
+// `unhandled` the rest.
+
+/// One thing a meta says.
+pub enum Kept {
+    Text(String)
+    Number(i32)
+    Yes(bool)
+    Texts(List<String>)
+    /// Texts by names.
+    Pairs(List<(String, String)>)
+    /// Enchantments with their levels.
+    Levels(List<(String, i32)>)
+    /// Attributes with their modifiers.
+    Changes(List<(String, List<Modifier>)>)
+    /// A component that has a class of its own, by its name on the server.
+    Part(str, Tag)
+    Item(Stack)
+    Items(List<Stack>)
+    Effects(List<Effect>)
+    Rgb(i32)
+    /// A firework's explosion, and several.
+    Burst(Tag)
+    Bursts(List<Tag>)
+    /// A banner's patterns.
+    Layers(List<Tag>)
+    Profile(Tag)
+}
+
+/// What a `meta-type` calls each kind of meta, with the components it has names for.
+pub const KINDS: [(str, str, str); 27] = [
+    ("", "UNSPECIFIC", ""),
+    ("skull", "SKULL", "profile note_block_sound"),
+    ("written_book", "BOOK_SIGNED", "written_book_content"),
+    ("writable_book", "BOOK", "writable_book_content"),
+    ("colorable_armor", "COLORABLE_ARMOR", "trim dyed_color"),
+    ("armor", "ARMOR", "trim"),
+    ("leather", "LEATHER_ARMOR", "dyed_color"),
+    ("potion", "POTION", "potion_contents"),
+    ("firework", "FIREWORK", "fireworks"),
+    ("firework_star", "FIREWORK_EFFECT", "firework_explosion"),
+    ("enchanted_book", "ENCHANTED", "stored_enchantments"),
+    ("banner", "BANNER", "banner_patterns"),
+    ("shield", "SHIELD", "base_color banner_patterns"),
+    ("knowledge_book", "KNOWLEDGE_BOOK", "recipes"),
+    ("tropical_fish", "TROPICAL_FISH_BUCKET", "tropical_fish/pattern tropical_fish/base_color tropical_fish/pattern_color bucket_entity_data entity_data"),
+    ("axolotl", "AXOLOTL_BUCKET", "axolotl/variant bucket_entity_data entity_data"),
+    ("crossbow", "CROSSBOW", "charged_projectiles"),
+    ("stew", "SUSPICIOUS_STEW", "suspicious_stew_effects"),
+    ("compass", "COMPASS", "lodestone_tracker"),
+    ("instrument", "MUSIC_INSTRUMENT", "instrument"),
+    ("ominous_bottle", "OMINOUS_BOTTLE", "ominous_bottle_amplifier"),
+    ("map", "MAP", "map_id map_post_processing"),
+    ("bundle", "BUNDLE", "bundle_contents"),
+    ("spawn_egg", "SPAWN_EGG", "entity_data"),
+    ("armor_stand", "ARMOR_STAND", "entity_data"),
+    ("entity_tag", "ENTITY_TAG", "entity_data"),
+    ("block_state", "TILE_ENTITY", "block_entity_data"),
+]
+
+/// The components every meta has a name for.
+const COMMON: str = "custom_name item_name lore custom_model_data enchantable block_state enchantments attribute_modifiers repair_cost tooltip_display tooltip_style item_model unbreakable enchantment_glint_override glider damage_resistant max_stack_size rarity use_remainder use_cooldown food tool equippable jukebox_playable damage max_damage custom_data"
+
+const FLAGS: [str; 9] = ["HIDE_ENCHANTS", "HIDE_ATTRIBUTES", "HIDE_UNBREAKABLE", "HIDE_DESTROYS", "HIDE_PLACED_ON", "HIDE_ADDITIONAL_TOOLTIP", "HIDE_DYE", "HIDE_ARMOR_TRIM", "HIDE_STORED_ENCHANTS"]
+
+/// What plugins keep on an item is in its custom data under this.
+pub const PLUGIN_VALUES: str = "PublicBukkitValues"
+
+/// What a `meta-type` calls a kind.
+pub fn type_of(kind: str) -> str {
+    let (_, name, _) = KINDS[..].find(|k| k.0 == kind) else return "UNSPECIFIC"
+    return name
+}
+
+/// The kind a `meta-type` names, or `none`.
+pub fn kind_named(name: String) -> str? {
+    let (kind, _, _) = KINDS[..].find(|k| k.1 == name) else return none
+    return some(kind)
+}
+
+fn own_parts(kind: str) -> str {
+    let (_, _, parts) = KINDS[..].find(|k| k.0 == kind) else return ""
+    return parts
+}
+
+/// The components a block with a state keeps for itself when it's placed. A jukebox, say, has none.
+fn taken_by(id: String) -> List<str> {
+    let name = id.trim_prefix("minecraft:").copy()
+    if name == "ender_chest" {
+        return []
+    }
+    if name.ends_with("shulker_box") or name.ends_with("chest") or "barrel dispenser dropper hopper crafter".split(" ").contains(name) {
+        return ["container", "lock", "container_loot"]
+    }
+    if name.ends_with("furnace") or name == "smoker" or name == "brewing_stand" {
+        return ["container", "lock"]
+    }
+    if name.ends_with("campfire") or name.ends_with("_shelf") or name == "chiseled_bookshelf" {
+        return ["container"]
+    }
+    if name.ends_with("_sign") {
+        return ["sign_text_front", "sign_text_back", "waxed"]
+    }
+    return match name {
+        "decorated_pot" => ["pot_decorations", "container"],
+        "beacon" => ["lock"],
+        "beehive" | "bee_nest" => ["bees"],
+        _ => [],
+    }
+}
+
+/// NBT in a text, as Paper packs it.
+pub fn packed_text(m: LinkedMap<String, Tag>) -> String {
+    var out: List<u8> = []
+    encode_named("", Tag.Compound(in_order(m)), mut out)
+    return base64(gzip(out))
+}
+
+/// A text as Bukkit has it for a page or a title, which Minecraft can have a filtered one beside.
+pub fn unfiltered(t: Tag) -> Tag {
+    let Compound(m) = t else return t.copy()
+    return m.find("raw")?.copy() ?? t.copy()
+}
+
+fn plain(t: Tag) -> String {
+    return t.as_str() ?? ""
+}
+
+/// The names in a component that's one or a list of them.
+fn names_in(t: Tag?) -> List<String> {
+    if let String(one) = t.copy() ?? Tag.End {
+        return [whole(one)]
+    }
+    return listed_tags(t.copy()).map(|one| whole(plain(one)))
+}
+
+/// Java's `HashMap` goes through its keys by their hashes. Up to twelve are in sixteen places.
+fn hashed(m: LinkedMap<String, Tag>) -> List<(String, String)> {
+    var out: List<(String, String)> = []
+    for place in 0..16 {
+        for (key, value) in m {
+            let h = key.java_hash()
+            if (h ^ (h >>> 16)) & 15 == place {
+                out.push((key.copy(), plain(value)))
+            }
+        }
+    }
+    return out
+}
+
+fn levels(s: Stack, part: str) -> List<(String, i32)> {
+    var out: List<(String, i32)> = []
+    for (key, value) in levels_in(s, part) {
+        out.push((whole(key), i32.wrap(value.as_int() ?? 0)))
+    }
+    out.sort_by(|a, b| a.0.cmp(b.0))
+    return out
+}
+
+/// The attributes an item's component changes and how, in its order.
+pub fn modifiers_in(t: Tag?) -> List<(String, Modifier)> {
+    return listed_tags(t.copy()).map(|one| {
+        let m = compound(some(one.copy()))
+        let amount = m.find("amount")?.as_float() ?? 0.0
+        let its = Modifier { id: whole(text_in(m, "id") ?? ""), amount: amount, operation: text_in(m, "operation") ?? "add_value", slot: text_in(m, "slot") ?? "any" }
+        (whole(text_in(m, "type") ?? ""), its)
+    })
+}
+
+pub fn modifiers_tag(all: List<(String, Modifier)>) -> Tag {
+    return Tag.List(all.map(|pair| {
+        let (of, its) = pair
+        var m: LinkedMap<String, Tag> = LinkedMap()
+        m.insert("type", Tag.String(of.copy()))
+        m.insert("id", Tag.String(its.id.copy()))
+        m.insert("amount", Tag.Double(its.amount))
+        m.insert("operation", Tag.String(its.operation.copy()))
+        if its.slot != "any" {
+            m.insert("slot", Tag.String(its.slot.copy()))
+        }
+        Tag.Compound(m)
+    }))
+}
+
+fn changes(t: Tag) -> List<(String, List<Modifier>)> {
+    var out: List<(String, List<Modifier>)> = []
+    for (of, its) in modifiers_in(some(t.copy())) {
+        if let at = out.position(|had| had.0 == of) {
+            out[at].1.push(its.copy())
+        } else {
+            out.push((of.copy(), [its.copy()]))
+        }
+    }
+    return out
+}
+
+/// What a meta has of an item that has a component whose fields can be left out. A meta by itself says
+/// only those it was given.
+pub fn as_meta(given: Stack, kind: str) -> Stack {
+    var s = given.copy()
+    let (part, unsaid) = match kind {
+        "firework" => ("fireworks", [("explosions", Tag.List([])), ("flight_duration", Tag.Byte(0))]),
+        "written_book" => ("written_book_content", [("pages", Tag.List([])), ("author", Tag.String(""))]),
+        _ => return s,
+    }
+    if let Compound(m) = s.part(part) ?? Tag.End {
+        var all = m
+        for (name, value) in unsaid {
+            if not all.contains(name) {
+                all.insert(String(name), value.copy())
+            }
+        }
+        s.put(part, Tag.Compound(all))
+    }
+    return s
+}
+
+/// Whether an item with the ID `id` takes a meta of a kind.
+pub fn suits(kind: str, id: String) -> bool {
+    let now = kind_of(id)
+    return kind == "" or kind == now or (kind == "leather" and now == "colorable_armor")
+}
+
+/// An item as one with the ID `id`, without what only its kind has and that one's doesn't.
+pub fn retyped(given: Stack, id: String) -> Stack {
+    var s = Stack { id: id.copy(), count: given.count, parts: given.parts.copy() }
+    let was = kind_of(given.id)
+    let now = kind_of(id)
+    let kept = own_parts(now).split(" ")
+    for name in own_parts(was).split(" ") {
+        if not kept.contains(name) {
+            _ = s.parts.remove("minecraft:{name}")
+        }
+    }
+    if was == "writable_book" and now == "written_book" {
+        s.put("written_book_content", signed(LinkedMap()))
+    }
+    return s
+}
+
+// A meta of a kind on an item with the ID `id`, which has nothing of what only the meta's kind has. A trim
+// goes from one armour to another, but the colour of a horse's doesn't go to a helmet.
+fn moved(given: Stack, kind: str, id: String) -> Stack {
+    var s = Stack { id: id.copy(), count: given.count, parts: given.parts.copy() }
+    let now = kind_of(id)
+    if kind != now {
+        let keeps_trim = (kind == "armor" and now == "colorable_armor") or (kind == "colorable_armor" and now == "armor")
+        for name in own_parts(kind).split(" ") {
+            if name != "trim" or not keeps_trim {
+                _ = s.parts.remove("minecraft:{name}")
+            }
+        }
+    }
+    return s
+}
+
+// What's in a written book, with the title and the author it can't be without.
+fn signed(given: own LinkedMap<String, Tag>) -> Tag {
+    var m = given
+    if not m.contains("title") {
+        var none_at_all: LinkedMap<String, Tag> = LinkedMap()
+        none_at_all.insert("raw", Tag.String(""))
+        m.insert("title", Tag.Compound(none_at_all))
+    }
+    if not m.contains("author") {
+        m.insert("author", Tag.String(""))
+    }
+    if listed_tags(m.find("pages")?.copy()).is_empty() {
+        _ = m.remove("pages")
+    }
+    return Tag.Compound(m)
+}
+
+/// What an item with the ID `id` has of a meta of a kind, with what Minecraft wants of each component.
+pub fn as_item(meta: Stack, kind: str, id: String) -> Stack {
+    var s = moved(meta, kind, id)
+    let now = kind_of(id)
+    // What's in one block isn't for another.
+    if kind == "block_state" and meta.id != id {
+        _ = s.parts.remove("minecraft:block_entity_data")
+        for name in taken_by(meta.id) {
+            _ = s.parts.remove("minecraft:{name}")
+        }
+    }
+    // An item has what it's given, though a configuration says it has none as well.
+    for (name, _) in meta.parts {
+        _ = s.parts.remove("!{name}")
+    }
+    if s.part("attribute_modifiers") == some(Tag.List([])) {
+        s.reset("attribute_modifiers")
+    }
+    if let Compound(given) = s.part("fireworks") ?? Tag.End {
+        let explosions = listed_tags(given.find("explosions")?.copy())
+        let power = i8.wrap(given.find("flight_duration")?.as_int() ?? 1)
+        if explosions.is_empty() and power == 1 and now == "firework" {
+            s.reset("fireworks")
+        } else {
+            var m: LinkedMap<String, Tag> = LinkedMap()
+            if not explosions.is_empty() {
+                m.insert("explosions", Tag.List(explosions))
+            }
+            if power != 0 {
+                m.insert("flight_duration", Tag.Byte(power))
+            }
+            s.put("fireworks", Tag.Compound(m))
+        }
+    }
+    if let Compound(given) = s.part("written_book_content") ?? Tag.End {
+        s.put("written_book_content", signed(given))
+    }
+    return s
+}
+
+/// Everything a meta of a kind says, with its `meta-type` first.
+pub fn kept_in(s: Stack, kind: str) -> List<(str, Kept)> {
+    var out: List<(str, Kept)> = [("meta-type", Kept.Text(String(type_of(kind))))]
+    for (key, part) in [("display-name", "custom_name"), ("item-name", "item_name")] {
+        if let t = s.part(part) {
+            out.push((key, Kept.Text(shown_component(t))))
+        }
+    }
+    if let lines = lore_lines(s) {
+        out.push(("lore", Kept.Texts(lines.map(|line| shown_component(line)))))
+    }
+    if let t = s.part("custom_model_data") {
+        out.push(("custom-model-data", Kept.Part("custom_model_data", t)))
+    }
+    if let t = sub_part(s, "enchantable", "value") {
+        out.push(("enchantable", Kept.Number(i32.wrap(t.as_int() ?? 1))))
+    }
+    if let t = s.part("block_state") {
+        out.push(("BlockStateTag", Kept.Pairs(hashed(compound(some(t))))))
+    }
+    let enchants = levels(s, "enchantments")
+    if not enchants.is_empty() {
+        out.push(("enchants", Kept.Levels(enchants)))
+    }
+    if let t = s.part("attribute_modifiers") {
+        out.push(("attribute-modifiers", Kept.Changes(changes(t))))
+    }
+    if let n = s.int_part("repair_cost") {
+        if n > 0 {
+            out.push(("repair-cost", Kept.Number(n)))
+        }
+    }
+    let flags = FLAGS[..].filter(|name| has_flag(s, name)).map(|name| String(name))
+    if not flags.is_empty() {
+        out.push(("ItemFlags", Kept.Texts(flags)))
+    }
+    for (key, part) in [("tool-tip-style", "tooltip_style"), ("item-model", "item_model")] {
+        if let id = s.text_part(part) {
+            out.push((key, Kept.Text(whole(id))))
+        }
+    }
+    if s.has("unbreakable") {
+        out.push(("Unbreakable", Kept.Yes(true)))
+    }
+    if let n = s.int_part("enchantment_glint_override") {
+        out.push(("enchantment-glint-override", Kept.Yes(n != 0)))
+    }
+    if s.has("glider") {
+        out.push(("glider", Kept.Yes(true)))
+    }
+    if let t = sub_part(s, "damage_resistant", "types") {
+        let id = plain(t)
+        out.push(("damage-resistant", if id.starts_with("#") { Kept.Text("#{whole(id[1..].copy())}") } else { Kept.Texts(names_in(some(t))) }))
+    }
+    if let n = s.int_part("max_stack_size") {
+        out.push(("max-stack-size", Kept.Number(n)))
+    }
+    if let name = s.text_part("rarity") {
+        out.push(("rarity", Kept.Text(name.to_upper_root())))
+    }
+    if let t = s.part("use_remainder") {
+        out.push(("use-remainder", Kept.Item(Stack.from_nbt(t))))
+    }
+    for (key, part) in [("use-cooldown", "use_cooldown"), ("food", "food"), ("tool", "tool"), ("equippable", "equippable"), ("jukebox-playable", "jukebox_playable")] {
+        if let t = s.part(part) {
+            out.push((key, Kept.Part(part, t)))
+        }
+    }
+    for (key, part) in [("Damage", "damage"), ("max-damage", "max_damage")] {
+        if let n = s.int_part(part) {
+            out.push((key, Kept.Number(n)))
+        }
+    }
+    let internal = internal_of(s, kind)
+    if not internal.is_empty() {
+        out.push(("internal", Kept.Text(packed_text(internal))))
+    }
+    let (rest, removed) = nameless(s, kind)
+    if not rest.is_empty() {
+        out.push(("unhandled", Kept.Text(packed_text(rest))))
+    }
+    if not removed.is_empty() {
+        out.push(("removed", Kept.Texts(removed)))
+    }
+    var custom = compound(s.part("custom_data"))
+    if let Compound(values) = custom.find(PLUGIN_VALUES)?.copy() ?? Tag.End {
+        if not values.is_empty() {
+            _ = custom.remove(PLUGIN_VALUES)
+            out.push((PLUGIN_VALUES, Kept.Text(Tag.Compound(values).to_pretty_snbt())))
+        }
+    }
+    if not custom.is_empty() {
+        out.push(("custom", Kept.Text(packed_text(compound(some(value_in_order(Tag.Compound(custom))))))))
+    }
+    out.extend(own_of(s, kind))
+    return out
+}
+
+// The components a kind has in its `internal`, and what each is called there.
+fn packed_names(kind: str) -> List<(str, str)> {
+    return match kind {
+        "spawn_egg" => [("entity_data", "entity-tag")],
+        "entity_tag" => [("entity_data", "EntityTag")],
+        "tropical_fish" | "axolotl" => [("entity_data", "entity-tag"), ("bucket_entity_data", "bucket-entity-tag")],
+        "block_state" => [("block_entity_data", "block-entity-tag")],
+        _ => [],
+    }
+}
+
+/// Whether the block `id` keeps what's in its slots when it's an item.
+pub fn keeps_items(id: String) -> bool {
+    return taken_by(id).contains("container")
+}
+
+/// The components that an `internal` of a kind says. From before items had components, a head's is of
+/// nobody, whoever it was of.
+pub fn unnamed(m: LinkedMap<String, Tag>, kind: str) -> LinkedMap<String, Tag> {
+    var out: LinkedMap<String, Tag> = LinkedMap()
+    for (part, name) in packed_names(kind) {
+        if let t = m.find(name) {
+            out.insert("minecraft:{part}", t.copy())
+        }
+    }
+    if kind == "block_state" {
+        for (id, value) in compound(m.find("block-entity-components")?.copy()) {
+            out.insert(whole(id), value.copy())
+        }
+    }
+    if kind == "skull" {
+        if let Compound(_) = m.find("SkullOwner")?.copy() ?? Tag.End {
+            out.insert("minecraft:profile", Tag.Compound(LinkedMap()))
+        }
+    }
+    return out
+}
+
+// What only the item's kind knows of, by the names Paper has for it.
+fn internal_of(s: Stack, kind: str) -> LinkedMap<String, Tag> {
+    var out: LinkedMap<String, Tag> = LinkedMap()
+    for (part, name) in packed_names(kind) {
+        if let t = s.part(part) {
+            out.insert(String(name), value_in_order(t))
+        }
+    }
+    if kind == "block_state" {
+        var held: LinkedMap<String, Tag> = LinkedMap()
+        for part in taken_by(s.id) {
+            let t = s.part(part) else continue
+            // None at all is what the block has anyway.
+            if t != Tag.List([]) {
+                held.insert("minecraft:{part}", value_in_order(t))
+            }
+        }
+        if not held.is_empty() {
+            out.insert("block-entity-components", Tag.Compound(in_order(held)))
+        }
+    }
+    return out
+}
+
+// The components Bukkit has no name for, and which the item has none of.
+fn nameless(s: Stack, kind: str) -> (LinkedMap<String, Tag>, List<String>) {
+    var rest: LinkedMap<String, Tag> = LinkedMap()
+    var removed: List<String> = []
+    let common = COMMON.split(" ")
+    let its = own_parts(kind).split(" ")
+    let taken = if kind == "block_state" { taken_by(s.id) } else { [] }
+    for (id, value) in s.parts {
+        if id.starts_with("!") {
+            removed.push(id.trim_prefix("!").copy())
+            continue
+        }
+        let name = id.trim_prefix("minecraft:").copy()
+        if not common.contains(name) and not its.contains(name) and not taken.any(|part| part == name) {
+            rest.insert(id.copy(), value_in_order(value))
+        }
+    }
+    return (rest, removed)
+}
+
+// What only a meta of its kind says.
+fn own_of(s: Stack, kind: str) -> List<(str, Kept)> {
+    var out: List<(str, Kept)> = []
+    match kind {
+        "block_state" => out.push(("blockMaterial", Kept.Text(s.id.trim_prefix("minecraft:").to_upper_root()))),
+        "skull" => {
+            if let t = s.part("profile") {
+                out.push(("skull-owner", Kept.Profile(t)))
+            }
+            if let id = s.text_part("note_block_sound") {
+                out.push(("note_block_sound", Kept.Text(whole(id))))
+            }
+        },
+        "potion" => {
+            var m = compound(s.part("potion_contents"))
+            if let id = s.text_part("potion_contents") {
+                m.insert("potion", Tag.String(id))
+            }
+            if let id = text_in(m, "potion") {
+                out.push(("potion-type", Kept.Text(whole(id))))
+            }
+            if let t = m.find("custom_color") {
+                out.push(("custom-color", Kept.Rgb(i32.wrap(t.as_int() ?? 0))))
+            }
+            if let name = text_in(m, "custom_name") {
+                out.push(("custom-name", Kept.Text(name)))
+            }
+            let effects = listed_tags(m.find("custom_effects")?.copy()).map(|t| tag_effect(t))
+            if not effects.is_empty() {
+                out.push(("custom-effects", Kept.Effects(effects)))
+            }
+        },
+        "written_book" => {
+            let m = compound(s.part("written_book_content"))
+            for key in ["title", "author"] {
+                if let t = m.find(key) {
+                    out.push((key, Kept.Text(plain(unfiltered(t)))))
+                }
+            }
+            if let t = m.find("pages") {
+                out.push(("pages", Kept.Texts(listed_tags(some(t.copy())).map(|page| shown_component(unfiltered(page))))))
+            }
+            if is_set(m, "resolved", false) {
+                out.push(("resolved", Kept.Yes(true)))
+            }
+            if let n = m.find("generation")?.as_int() {
+                out.push(("generation", Kept.Number(i32.wrap(n))))
+            }
+        },
+        "writable_book" => {
+            let pages = listed_tags(sub_part(s, "writable_book_content", "pages")).map(|page| plain(unfiltered(page)))
+            if not pages.is_empty() {
+                out.push(("pages", Kept.Texts(pages)))
+            }
+        },
+        "colorable_armor" | "armor" | "leather" => {
+            let trim = compound(s.part("trim"))
+            if kind != "leather" and not trim.is_empty() {
+                out.push(("trim", Kept.Pairs(hashed(trim).map(|pair| (pair.0.copy(), whole(pair.1))))))
+            }
+            if let n = s.int_part("dyed_color") {
+                if kind != "armor" {
+                    out.push(("color", Kept.Rgb(n)))
+                }
+            }
+        },
+        "firework" => {
+            let m = compound(s.part("fireworks"))
+            if let t = m.find("explosions") {
+                out.push(("firework-effects", Kept.Bursts(listed_tags(some(t.copy())))))
+            }
+            // An item has it in a byte. A meta by itself says what it was given.
+            if let t = m.find("flight_duration") {
+                let n = i32.wrap(t.as_int() ?? 0)
+                out.push(("power", Kept.Number(if let Byte(_) = t { n & 0xFF } else { n })))
+            }
+        },
+        "firework_star" => if let t = s.part("firework_explosion") {
+            out.push(("firework-effect", Kept.Burst(t)))
+        },
+        "enchanted_book" => {
+            let stored = levels(s, "stored_enchantments")
+            if not stored.is_empty() {
+                out.push(("stored-enchants", Kept.Levels(stored)))
+            }
+        },
+        "banner" | "shield" => {
+            if let name = s.text_part("base_color") {
+                if kind == "shield" {
+                    out.push(("base-color", Kept.Text(name.to_upper_root())))
+                }
+            }
+            let layers = listed_tags(s.part("banner_patterns"))
+            if not layers.is_empty() {
+                out.push(("patterns", Kept.Layers(layers)))
+            }
+        },
+        "knowledge_book" => {
+            let recipes = names_in(s.part("recipes"))
+            if not recipes.is_empty() {
+                out.push(("Recipes", Kept.Texts(recipes)))
+            }
+        },
+        "tropical_fish" | "axolotl" => {
+            for (key, part) in [("fish-pattern", "tropical_fish/pattern"), ("fish-base-color", "tropical_fish/base_color"), ("fish-pattern-color", "tropical_fish/pattern_color"), ("axolotl-variant", "axolotl/variant")] {
+                if let name = s.text_part(part) {
+                    if (part == "axolotl/variant") == (kind == "axolotl") {
+                        out.push((key, Kept.Text(name.to_upper_root())))
+                    }
+                }
+            }
+        },
+        "crossbow" | "bundle" => {
+            let (key, part) = if kind == "bundle" { ("items", "bundle_contents") } else { ("charged-projectiles", "charged_projectiles") }
+            let all = items_part(s, part)
+            if not all.is_empty() {
+                out.push((key, Kept.Items(all)))
+            }
+        },
+        "stew" => {
+            let effects = listed_tags(s.part("suspicious_stew_effects")).map(|t| {
+                let m = compound(some(t.copy()))
+                Effect { key: whole(text_in(m, "id") ?? "speed"), duration: int_in(m, "duration", 160), ambient: true }
+            })
+            if not effects.is_empty() {
+                out.push(("effects", Kept.Effects(effects)))
+            }
+        },
+        "compass" => if let t = s.part("lodestone_tracker") {
+            let m = compound(some(t))
+            if let Compound(target) = m.find("target")?.copy() ?? Tag.End {
+                out.push(("LodestonePosWorld", Kept.Text(whole(text_in(target, "dimension") ?? "overworld"))))
+                let at = numbers(target.find("pos")?.copy() ?? Tag.End)
+                for (i, key) in ["LodestonePosX", "LodestonePosY", "LodestonePosZ"].enumerate() {
+                    out.push((key, Kept.Number(if i < at.len() { at[i] } else { 0 })))
+                }
+            }
+            out.push(("LodestoneTracked", Kept.Yes(is_set(m, "tracked", true))))
+        },
+        "instrument" => if let id = s.text_part("instrument") {
+            out.push(("instrument", Kept.Text(whole(id))))
+        },
+        "ominous_bottle" => if let n = s.int_part("ominous_bottle_amplifier") {
+            out.push(("ominous-bottle-amplifier", Kept.Number(n)))
+        },
+        "map" => {
+            if let n = s.int_part("map_id") {
+                out.push(("map-id", Kept.Number(n)))
+            }
+            if let n = s.int_part("map_post_processing") {
+                if n == 1 or n == -1 {
+                    out.push(("scaling", Kept.Yes(n == 1)))
+                }
+            }
+        },
+        "armor_stand" => if let t = s.part("entity_data") {
+            out.push(("entity-tag", Kept.Text(packed_text(compound(some(value_in_order(t)))))))
+        },
+        _ => {},
+    }
+    return out
+}
+
+fn numbers(t: Tag) -> List<i32> {
+    return match t {
+        IntArray(all) => all.copy(),
+        _ => listed_tags(some(t.copy())).map(|n| i32.wrap(n.as_int() ?? 0)),
+    }
+}

@@ -2,28 +2,26 @@ module jrt.item_data
 
 import jrt.base.{NULL, Ref, Thrown}
 import jrt.boxes.{int_value}
-import jrt.classes.{BANNER_PATTERN, COLOR, BYTE_ARRAY, FIREWORK_EFFECT, ILLEGAL_ARGUMENT_EXCEPTION, ILLEGAL_STATE_EXCEPTION, ITEM_META, ITEM_STACK, LINKED_HASH_MAP, LIST, MAP, MATERIAL, NUMBER, PLAYER_PROFILE, POTION_EFFECT, STRING}
-import jrt.colors.{firework_tag, lacks, put_named, rgb_of, typed_in}
+import jrt.classes.{BYTE_ARRAY, EOFEXCEPTION, ILLEGAL_ARGUMENT_EXCEPTION, ILLEGAL_STATE_EXCEPTION, IOEXCEPTION, ITEM_META, LINKED_HASH_MAP, LIST, MAP, MATERIAL, NUMBER, STRING, ZIP_EXCEPTION}
+import jrt.component_forms.{in_form}
+import jrt.component_read.{whole_component}
+import jrt.colors.{lacks, put_named, typed_in}
 import jrt.data.{Data}
-import jrt.enchants.{enchantment_id}
+import jrt.deflate.{gzip}
 import jrt.enums_bukkit.{find_constant}
 import jrt.game.{elements, need, set_listed}
 import jrt.ids.{uuid_from_text}
-import jrt.items.{item_array, map_pairs, put_flag, put_hides_tooltip, put_levels, stack_nbt}
-import jrt.legacy.{text_json}
-import jrt.item_meta.{meta_ref}
-import jrt.metas.{pattern_tag}
+import jrt.items.{item_array, map_pairs}
+import jrt.item_meta.{fitted, kind_of_meta}
+import jrt.meta_fields.{suits}
 import jrt.nbt_order.{in_order, value_in_order}
 import jrt.object.{box_int, new_table, table_put, text_of}
-import jrt.potions.{effect_of, effect_tag}
-import jrt.profiles.{new_profile, new_property, profile_tag}
+import jrt.profiles.{new_profile, new_property}
 import jrt.slots.{new_item, new_server_item, stack_of}
 import jrt.stack.{Stack, compound, whole}
-import jrt.text_tags.{json_tag, settled}
 import jrt.vm.{Vm}
-import std.bytes.{from_base64}
 import std.nbt.{Tag, decode_named, encode_named, parse_snbt}
-import std.zlib.{Format, compress, decompress}
+import std.zlib.{Format, decompress}
 
 // Items as data: what `serialize` gives a config and `deserialize` takes from one, and the bytes of
 // `serializeAsBytes`. Each says the version of Minecraft it's from, so one from an older server is
@@ -67,7 +65,23 @@ pub fn packed(s: Stack) -> List<u8> {
     }
     var out: List<u8> = []
     encode_named("", Tag.Compound(in_order(root)), mut out)
-    return compress(out, Format.Gzip, 6)
+    return gzip(out)
+}
+
+/// What's in bytes that Paper packed a compound in.
+pub fn unpacked_nbt(vm: mut Vm, array: Ref) -> LinkedMap<String, Tag> ! Thrown {
+    let given = try bytes_in(vm, array)
+    if given.is_empty() {
+        fail Thrown.Ex(vm.new_object(EOFEXCEPTION))
+    }
+    let ok(plain) = decompress(given, Format.Gzip, MOST_BYTES) else {
+        fail vm.raise(ZIP_EXCEPTION, "Not in GZIP format")
+    }
+    var at: usize = 0
+    let ok((_, Compound(read))) = decode_named(plain, mut at) else {
+        fail vm.raise(IOEXCEPTION, "Root tag must be a named compound tag")
+    }
+    return read
 }
 
 /// The item in such bytes, brought up to this version, or why it can't be read.
@@ -214,8 +228,8 @@ pub fn serialize(vm: mut Vm, this: Ref) -> Ref ! Thrown {
     try put_int_in(mut vm, map, "DataVersion", DATA_VERSION)
     try put_text(mut vm, map, "id", if s.is_empty() { "minecraft:air" } else { s.id.copy() })
     try put_int_in(mut vm, map, "count", s.count)
-    let parts = compound(tag_at(compound(s.to_nbt()), "components"))
-    if not parts.is_empty() {
+    if not s.parts.is_empty() {
+        let parts = compound(tag_at(compound(s.to_nbt()), "components"))
         let held = new_table(mut vm, LINKED_HASH_MAP, true)
         for (name, value) in in_order(parts) {
             let key = vm.new_text(name.copy())
@@ -253,10 +267,6 @@ fn text_at(vm: mut Vm, fields: LinkedMap<String, Ref>, name: str) -> String? ! T
     return if o == NULL { none } else { some(try text_of(mut vm, o)) }
 }
 
-fn yes_in(vm: mut Vm, fields: LinkedMap<String, Ref>, name: str) -> bool ! Thrown {
-    return (try text_at(mut vm, fields, name)) == some("true")
-}
-
 //@ org/bukkit/inventory/ItemStack.deserialize(Ljava/util/Map;)Lorg/bukkit/inventory/ItemStack;
 pub fn deserialize(vm: mut Vm, map: Ref) -> Ref ! Thrown {
     let fields = try fields_of(mut vm, map)
@@ -283,7 +293,8 @@ pub fn deserialize(vm: mut Vm, map: Ref) -> Ref ! Thrown {
         if not is_item(mut vm, s.id) {
             fail vm.raise(ILLEGAL_STATE_EXCEPTION, "Unknown registry key in ResourceKey[minecraft:root / minecraft:item]: {s.id}")
         }
-        return new_server_item(mut vm, s)
+        let its = in_form(mut vm, s, some(whole_component))
+        return new_server_item(mut vm, its)
     }
     let s = try from_old(mut vm, fields)
     return new_server_item(mut vm, s)
@@ -308,336 +319,24 @@ fn from_old(vm: mut Vm, fields: LinkedMap<String, Ref>) -> Stack ! Thrown {
     if kind == "" or (s.is_air() and kind != "AIR") or not is_item(mut vm, s.id) {
         fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Material cannot be null")
     }
+    // A map that nothing made a meta of isn't one, and one of another kind of item isn't this one's.
     let meta = fields.get("meta") ?? NULL
-    if meta == NULL {
-        return s
-    }
     if vm.is_a(meta, ITEM_META) {
-        s.parts = (try stack_of(vm, meta)).parts
-        return s
-    }
-    if vm.is_a(meta, MAP) {
-        let given = try fields_of(mut vm, meta)
-        try read_meta(mut vm, mut s, given)
+        let its = try stack_of(vm, meta)
+        let its_kind = try kind_of_meta(vm, meta)
+        if suits(its_kind, s.id) {
+            s.parts = fitted(mut vm, its, its_kind, s.id).parts
+        }
     }
     return s
 }
 
-// `ItemMeta`, by the names Bukkit has for what's in one.
-
-/// A component from a config: JSON, or text with `§` codes.
-fn shown_tag(vm: mut Vm, text: String) -> Tag ! Thrown {
-    let start = text.trim()
-    if start.starts_with("\{") or start.starts_with("[") or start.starts_with("\"") {
-        return settled(json_tag(text))
-    }
-    let json = try text_json(mut vm, text)
-    return settled(json_tag(json))
-}
+// The smaller things that go with items.
 
 fn list_at(vm: mut Vm, fields: LinkedMap<String, Ref>, name: str) -> List<Ref> ! Thrown {
     let o = fields.get(name) else return []
     return if o == NULL { [] } else { try elements(mut vm, o) }
 }
-
-fn levels_at(vm: mut Vm, fields: LinkedMap<String, Ref>, name: str) -> LinkedMap<String, Tag> ! Thrown {
-    var out: LinkedMap<String, Tag> = LinkedMap()
-    let o = fields.get(name) else return out
-    if vm.is_a(o, MAP) {
-        for (key, value) in try map_pairs(mut vm, o) {
-            let given = try text_of(mut vm, key)
-            out.insert(enchantment_id(given), Tag.Int(try int_value(vm, value)))
-        }
-    }
-    return out
-}
-
-fn read_meta(vm: mut Vm, s: mut Stack, fields: LinkedMap<String, Ref>) ! Thrown {
-    if let name = try text_at(mut vm, fields, "display-name") {
-        s.put("custom_name", try shown_tag(mut vm, name))
-    }
-    if let name = try text_at(mut vm, fields, "item-name") {
-        s.put("item_name", try shown_tag(mut vm, name))
-    }
-    if fields.contains("lore") {
-        var lines: List<Tag> = []
-        for line in try list_at(mut vm, fields, "lore") {
-            let text = try text_of(mut vm, line)
-            lines.push(try shown_tag(mut vm, text))
-        }
-        s.put("lore", Tag.List(lines))
-    }
-    if fields.contains("custom-model-data") {
-        let n = try whole_in(vm, fields, "custom-model-data", 0)
-        var m: LinkedMap<String, Tag> = LinkedMap()
-        m.insert("floats", Tag.List([Tag.Float(f32.nearest(n))]))
-        s.put("custom_model_data", Tag.Compound(m))
-    }
-    if fields.contains("enchants") {
-        let levels = try levels_at(mut vm, fields, "enchants")
-        put_levels(mut s, "enchantments", levels)
-    }
-    if fields.contains("stored-enchants") {
-        let levels = try levels_at(mut vm, fields, "stored-enchants")
-        put_levels(mut s, "stored_enchantments", levels)
-    }
-    for flag in try list_at(mut vm, fields, "ItemFlags") {
-        let name = try text_of(mut vm, flag)
-        put_flag(mut s, name, true)
-    }
-    if try yes_in(mut vm, fields, "Unbreakable") {
-        s.put("unbreakable", Tag.Compound(LinkedMap()))
-    }
-    for (key, part) in [("Damage", "damage"), ("repair-cost", "repair_cost"), ("max-damage", "max_damage"), ("max-stack-size", "max_stack_size"), ("map-id", "map_id")] {
-        if fields.contains(key) {
-            s.put(part, Tag.Int(try whole_in(vm, fields, key, 0)))
-        }
-    }
-    if try yes_in(mut vm, fields, "hide-tool-tip") {
-        put_hides_tooltip(mut s, true)
-    }
-    if let rarity = try text_at(mut vm, fields, "rarity") {
-        s.put("rarity", Tag.String(rarity.to_lower_root()))
-    }
-    if fields.contains("enchantment-glint-override") {
-        let glint = try yes_in(mut vm, fields, "enchantment-glint-override")
-        s.put("enchantment_glint_override", Tag.Byte(if glint { 1 } else { 0 }))
-    }
-    if let values = fields.get("PublicBukkitValues") {
-        let kept = try plugin_values(mut vm, values)
-        var custom = compound(s.part("custom_data"))
-        custom.insert("PublicBukkitValues", kept)
-        s.put("custom_data", Tag.Compound(custom))
-    }
-    if let internal = try text_at(mut vm, fields, "internal") {
-        read_internal(vm, mut s, internal)
-    }
-    try read_kinds(mut vm, mut s, fields)
-}
-
-// What plugins keep on it. Newer files have it as SNBT, and older ones each value on its own.
-fn plugin_values(vm: mut Vm, values: Ref) -> Tag ! Thrown {
-    if not vm.is_a(values, MAP) {
-        let text = try text_of(mut vm, values)
-        if let ok(tag) = parse_snbt(text) {
-            return tag
-        }
-        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Can't read PublicBukkitValues: {text}")
-    }
-    var out: LinkedMap<String, Tag> = LinkedMap()
-    for (key, value) in try map_pairs(mut vm, values) {
-        let name = try text_of(mut vm, key)
-        out.insert(name, try plugin_value(mut vm, value))
-    }
-    return Tag.Compound(out)
-}
-
-fn plugin_value(vm: mut Vm, value: Ref) -> Tag ! Thrown {
-    if vm.is_a(value, MAP) {
-        return try plugin_values(mut vm, value)
-    }
-    if vm.is_a(value, NUMBER) {
-        return Tag.Int(try int_value(vm, value))
-    }
-    if not vm.is_a(value, STRING) {
-        var all: List<Tag> = []
-        for one in try elements(mut vm, value) {
-            all.push(try plugin_value(mut vm, one))
-        }
-        return Tag.List(all)
-    }
-    let text = try vm.text(value)
-    // A number says its type after it, as in SNBT, and an array of numbers is in brackets.
-    let is_number = text.len() > 1 and text.to_bytes()[..text.len() - 1].copy().all(|b| (b >= b'0' and b <= b'9') or b == b'-' or b == b'.' or b == b'E')
-    if is_number or (text.starts_with("[") and text.contains(";")) {
-        if let ok(tag) = parse_snbt(text) {
-            return tag
-        }
-    }
-    return Tag.String(text)
-}
-
-// NBT Bukkit had no name for, from before items had components: a head's skin is what it's of.
-fn read_internal(vm: Vm, s: mut Stack, text: String) {
-    let bytes = from_base64(text) else return
-    let ok(plain) = decompress(bytes, Format.Gzip, MOST_BYTES) else return
-    var at: usize = 0
-    let ok((_, tag)) = decode_named(plain, mut at) else return
-    var old: LinkedMap<String, Tag> = LinkedMap()
-    old.insert("id", Tag.String(s.id.copy()))
-    old.insert("Count", Tag.Byte(1))
-    old.insert("tag", tag)
-    // The last version before components.
-    let now = vm.host.bags.upgrade(Tag.Compound(old), 3700) else return
-    for (name, value) in Stack.from_nbt(now).parts {
-        if not s.parts.contains(name) {
-            s.parts.insert(name.copy(), value.copy())
-        }
-    }
-}
-
-// What only some items have.
-fn read_kinds(vm: mut Vm, s: mut Stack, fields: LinkedMap<String, Ref>) ! Thrown {
-    if let owner = fields.get("skull-owner") {
-        if vm.is_a(owner, PLAYER_PROFILE) {
-            s.put("profile", try profile_tag(vm, owner))
-        } else if vm.is_a(owner, MAP) {
-            let profile = try deserialize_profile(mut vm, owner)
-            s.put("profile", try profile_tag(vm, profile))
-        } else if owner != NULL {
-            s.put("profile", Tag.String(try text_of(mut vm, owner)))
-        }
-    }
-    if let color = fields.get("color") {
-        if vm.is_a(color, COLOR) {
-            s.put("dyed_color", Tag.Int(try rgb_of(vm, color)))
-        }
-    }
-    try read_book(mut vm, mut s, fields)
-    var potion = compound(s.part("potion_contents"))
-    if let kind = try text_at(mut vm, fields, "potion-type") {
-        if not kind.is_empty() {
-            potion.insert("potion", Tag.String(whole(kind.to_lower_root())))
-        }
-    }
-    if let color = fields.get("custom-color") {
-        if vm.is_a(color, COLOR) {
-            potion.insert("custom_color", Tag.Int(try rgb_of(vm, color)))
-        }
-    }
-    let effects = try list_at(mut vm, fields, "custom-effects")
-    if not effects.is_empty() {
-        var all: List<Tag> = []
-        for e in effects {
-            all.push(effect_tag(try effect_of(vm, try vm.cast(e, POTION_EFFECT))))
-        }
-        potion.insert("custom_effects", Tag.List(all))
-    }
-    if not potion.is_empty() {
-        s.put("potion_contents", Tag.Compound(potion))
-    }
-    var rocket = compound(s.part("fireworks"))
-    if fields.contains("power") {
-        rocket.insert("flight_duration", Tag.Byte(i8.wrap(try whole_in(vm, fields, "power", 1))))
-    }
-    let bursts = try list_at(mut vm, fields, "firework-effects")
-    if not bursts.is_empty() {
-        var all: List<Tag> = []
-        for e in bursts {
-            let burst = try vm.cast(e, FIREWORK_EFFECT)
-            all.push(try firework_tag(mut vm, burst))
-        }
-        rocket.insert("explosions", Tag.List(all))
-    }
-    if not rocket.is_empty() {
-        s.put("fireworks", Tag.Compound(rocket))
-    }
-    if let given = fields.get("firework-effect") {
-        let burst = try vm.cast(given, FIREWORK_EFFECT)
-        s.put("firework_explosion", try firework_tag(mut vm, burst))
-    }
-    let held = try list_at(mut vm, fields, "charged-projectiles")
-    if not held.is_empty() {
-        var all: List<Tag> = []
-        for item in held {
-            if let tag = try stack_nbt(vm, try vm.cast(item, ITEM_STACK)) {
-                all.push(tag)
-            }
-        }
-        s.put("charged_projectiles", Tag.List(all))
-    }
-    let layers = try list_at(mut vm, fields, "patterns")
-    if not layers.is_empty() {
-        var all: List<Tag> = []
-        for layer in layers {
-            all.push(try pattern_tag(vm, try vm.cast(layer, BANNER_PATTERN)))
-        }
-        s.put("banner_patterns", Tag.List(all))
-    }
-    if let trim = fields.get("trim") {
-        if vm.is_a(trim, MAP) {
-            let given = try fields_of(mut vm, trim)
-            var m: LinkedMap<String, Tag> = LinkedMap()
-            for name in ["material", "pattern"] {
-                m.insert(String(name), Tag.String((try text_at(mut vm, given, name)) ?? ""))
-            }
-            s.put("trim", Tag.Compound(m))
-        }
-    }
-}
-
-fn read_book(vm: mut Vm, s: mut Stack, fields: LinkedMap<String, Ref>) ! Thrown {
-    let is_written = s.id == "minecraft:written_book"
-    if not is_written and s.id != "minecraft:writable_book" {
-        return
-    }
-    let part = if is_written { "written_book_content" } else { "writable_book_content" }
-    var m = compound(s.part(part))
-    if is_written {
-        m.insert("title", Tag.String((try text_at(mut vm, fields, "title")) ?? ""))
-        m.insert("author", Tag.String((try text_at(mut vm, fields, "author")) ?? ""))
-        if fields.contains("generation") {
-            m.insert("generation", Tag.Int(try whole_in(vm, fields, "generation", 0)))
-        }
-    }
-    var pages: List<Tag> = []
-    for page in try list_at(mut vm, fields, "pages") {
-        let text = try text_of(mut vm, page)
-        pages.push(if is_written { try shown_tag(mut vm, text) } else { Tag.String(text) })
-    }
-    if not pages.is_empty() {
-        m.insert("pages", Tag.List(pages))
-    }
-    s.put(part, Tag.Compound(m))
-}
-
-/// An `ItemMeta` saved on its own. Its `meta-type` says of which kind of item.
-pub fn deserialize_meta(vm: mut Vm, map: Ref) -> Ref ! Thrown {
-    let fields = try fields_of(mut vm, map)
-    let kind = try text_at(mut vm, fields, "meta-type") else {
-        fail try lacks(mut vm, map, "meta-type")
-    }
-    let id = item_with_meta(kind) else {
-        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "{kind} is not a valid meta-type")
-    }
-    var s = Stack.new(id, 1)
-    try read_meta(mut vm, mut s, fields)
-    return meta_ref(mut vm, s)
-}
-
-// An item that has the kind of meta a `meta-type` names.
-fn item_with_meta(kind: String) -> str? {
-    return some(match kind {
-        "UNSPECIFIC" => "minecraft:stone",
-        "SKULL" => "minecraft:player_head",
-        "TILE_ENTITY" => "minecraft:chest",
-        "LEATHER_ARMOR" | "COLORABLE_ARMOR" => "minecraft:leather_chestplate",
-        "ARMOR" => "minecraft:diamond_chestplate",
-        "MAP" => "minecraft:filled_map",
-        "POTION" => "minecraft:potion",
-        "FIREWORK" => "minecraft:firework_rocket",
-        "CHARGE" | "FIREWORK_EFFECT" => "minecraft:firework_star",
-        "ENCHANTED" => "minecraft:enchanted_book",
-        "BOOK_SIGNED" => "minecraft:written_book",
-        "BOOK" => "minecraft:writable_book",
-        "BANNER" => "minecraft:white_banner",
-        "SPAWN_EGG" => "minecraft:pig_spawn_egg",
-        "CROSSBOW" => "minecraft:crossbow",
-        "KNOWLEDGE_BOOK" => "minecraft:knowledge_book",
-        "SUSPICIOUS_STEW" => "minecraft:suspicious_stew",
-        "TROPICAL_FISH_BUCKET" => "minecraft:tropical_fish_bucket",
-        "AXOLOTL_BUCKET" => "minecraft:axolotl_bucket",
-        "COMPASS" => "minecraft:compass",
-        "BUNDLE" => "minecraft:bundle",
-        "MUSIC_INSTRUMENT" => "minecraft:goat_horn",
-        "SHIELD" => "minecraft:shield",
-        "ARMOR_STAND" => "minecraft:armor_stand",
-        "OMINOUS_BOTTLE" => "minecraft:ominous_bottle",
-        _ => return none,
-    })
-}
-
-// The smaller things that go with items.
 
 fn tag_at(m: LinkedMap<String, Tag>, name: str) -> Tag? {
     return if let t = m.find(name) { some(t.copy()) } else { none }
