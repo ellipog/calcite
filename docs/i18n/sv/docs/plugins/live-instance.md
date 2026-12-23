@@ -366,6 +366,8 @@ En spelare har två handtag: sitt eget, som `live_player` tar, och det för sin 
 
 En plugin som flyttar något tar det i ett anrop och ger det i ett annat, och det kan vara att bara det första nekas: En maskin vid kanten av ett skyddat område skulle kopiera en kista där med allt som den innehåller, eller ett föremål som ligger där, varje tick. Fråga därför `live_guarded` om varje position innan något tas eller ges, och behandla det som är skyddat som om det inte fanns där. Den ger 2 där pluginen inte får ändra något, 1 där bara andra positioner är skyddade, och 0 när inget i världen är det, och då räcker det att fråga en gång.
 
+Av andra pluginers händelser utlöses bara `"entity_damage"` och `"entity_heal"` under ett liveanrop, och deras hanterare kan ändra eller avbryta det som anropet gör med en spelare eller en mobb. Om de avbryter en träff ger `live_entity_hurt` false, och det blir ingen knuff, ingen `entity_hit` och inga drops. Skydden kommer först: En träff som de nekar frågas ingen om. Pluginens egna hanterare för de två händelserna körs inte under dess egna liveanrop. En entitet av en plugins typ utlöser dem aldrig, utan får sitt återanrop `hurt` som alltid. Det som hanterarna ändrar gäller efter liveanropet, utom det som de ger spelaren som träffas. De kan inte ladda chunkar då, och deras tid räknas som liveanropets.
+
 Klickanropen kommer innan servern har gjort något med klicket. Svaret 1 betyder att det är klart: inget block används, inget föremål placeras, och ingen annan plugins liveinstans tillfrågas. Svara det bara för klick som är dina.
 
 ## Behållare och stackar {#containers-and-stacks}

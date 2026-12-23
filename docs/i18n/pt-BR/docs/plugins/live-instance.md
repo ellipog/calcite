@@ -366,6 +366,8 @@ Um jogador tem dois handles: o próprio, que `live_player` recebe, e o da entida
 
 Um plugin que move algo tira em uma chamada e entrega em outra, e pode ser que só a primeira seja recusada: uma máquina na beira de um lugar protegido copiaria um baú dali com tudo o que contém, ou a cada tick um item que está ali no chão. Por isso, pergunte a `live_guarded` por cada posição antes de tirar ou entregar algo, e trate o que está protegido como se não estivesse ali. Ela dá 2 onde o plugin não pode mudar nada, 1 onde só outras posições estão protegidas, e 0 onde nada no mundo está, e então basta uma pergunta.
 
+Dos eventos de outros plugins, só `"entity_damage"` e `"entity_heal"` são disparados durante uma chamada live, e os manipuladores deles podem alterar ou cancelar o que ela faz com um jogador ou uma criatura. Se cancelam um golpe, `live_entity_hurt` dá false, e não há empurrão, nem `entity_hit`, nem drops. As proteções vêm primeiro: um golpe que elas recusam não é perguntado a ninguém. Os manipuladores do próprio plugin para esses dois eventos não rodam durante as chamadas live dele. Uma entidade do tipo de um plugin nunca os dispara, e recebe o callback `hurt` como sempre. O que os manipuladores alteram vale depois da chamada live, exceto o que eles dão ao jogador atingido. Nesse momento eles não podem carregar chunks, e o tempo deles conta como o da chamada live.
+
 As chamadas de clique vêm antes de o servidor ter feito qualquer coisa com o clique. Responder 1 significa que está feito: nenhum bloco é usado, nenhum item é colocado, e a instância live de nenhum outro plugin é consultada. Responda isso só para cliques que são seus.
 
 ## Contêineres e pilhas {#containers-and-stacks}

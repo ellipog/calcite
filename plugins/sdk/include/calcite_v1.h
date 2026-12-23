@@ -3804,7 +3804,10 @@ CALCITE_V1_IMPORT("live_entity_keep") int32_t calcite_v1_live_entity_keep(uint64
 CALCITE_V1_IMPORT("live_entity_client") int32_t calcite_v1_live_entity_client(uint64_t ctx, uint64_t entity, const uint8_t* channel_ptr, size_t channel_len, const uint8_t* payload_ptr, size_t payload_len);
 /* Sets a synced data slot of an entity of the plugin's type. (ID 343) */
 CALCITE_V1_IMPORT("live_entity_slot") int32_t calcite_v1_live_entity_slot(uint64_t ctx, uint64_t entity, uint32_t slot, const uint8_t* value_ptr, size_t value_len);
-/* Hurts an entity, as `hurtServer` does. (ID 344) */
+/* Hurts an entity, as `hurtServer` does. Other plugins' `entity_damage` handlers can change or
+ * cancel it, where what they guard doesn't refuse it already. An entity of a plugin's type gets
+ * its `hurt` callback instead. (ID 344)
+ */
 CALCITE_V1_IMPORT("live_entity_hurt") int32_t calcite_v1_live_entity_hurt(uint64_t ctx, uint64_t entity, const uint8_t* damage_ptr, size_t damage_len, float amount, uint64_t source, uint64_t direct);
 /* Has an entity ride another, as `startRiding` does. False where it didn't, as where another
  * plugin guards either of them. One can get off even there. (ID 345)
@@ -3880,11 +3883,11 @@ CALCITE_V1_IMPORT("live_item") int32_t calcite_v1_live_item(uint64_t ctx, uint32
 /* How long an item burns as a furnace's fuel, 0 where it doesn't. (ID 373) */
 CALCITE_V1_IMPORT("live_burn_time") int32_t calcite_v1_live_burn_time(uint64_t ctx, const uint8_t* stack_ptr, size_t stack_len);
 /* Does what a player would do with a stack in hand, without a player: it uses it, or breaks a
- * block or hits an entity with it. Other plugins aren't asked, no statistic or advancement comes
- * of it, what it kills gives no experience, and it doesn't stand in the way of a block it places.
- * A use that takes time, as eating or drawing a bow does, only starts: it answers 1 and the stack
- * as it was. What a block broken or a mob killed drops lies in the world; `living_drops` comes
- * after the call. (ID 374)
+ * block or hits an entity with it. Of other plugins' handlers, only those of `entity_damage` and
+ * `entity_heal` are asked, no statistic or advancement comes of it, what it kills gives no
+ * experience, and it doesn't stand in the way of a block it places. A use that takes time, as
+ * eating or drawing a bow does, only starts: it answers 1 and the stack as it was. What a block
+ * broken or a mob killed drops lies in the world; `living_drops` comes after the call. (ID 374)
  */
 CALCITE_V1_IMPORT("live_act") int32_t calcite_v1_live_act(uint64_t ctx, uint64_t world, const uint8_t* act_ptr, size_t act_len, const uint8_t* stack_ptr, size_t stack_len, uint8_t* out_ptr, size_t out_cap);
 /* A stack as the game's packets write it, `ItemStack.OPTIONAL_STREAM_CODEC`, for a payload that

@@ -908,7 +908,7 @@ Returns 0 on success.
 
 ## live_entity_hurt
 
-Hurts an entity, as `hurtServer` does.
+Hurts an entity, as `hurtServer` does. Other plugins' `entity_damage` handlers can change or cancel it, where what they guard doesn't refuse it already. An entity of a plugin's type gets its `hurt` callback instead.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -1504,7 +1504,7 @@ Returns the count. The ticks.
 
 ## live_act
 
-Does what a player would do with a stack in hand, without a player: it uses it, or breaks a block or hits an entity with it. Other plugins aren't asked, no statistic or advancement comes of it, what it kills gives no experience, and it doesn't stand in the way of a block it places. A use that takes time, as eating or drawing a bow does, only starts: it answers 1 and the stack as it was. What a block broken or a mob killed drops lies in the world; `living_drops` comes after the call.
+Does what a player would do with a stack in hand, without a player: it uses it, or breaks a block or hits an entity with it. Of other plugins' handlers, only those of `entity_damage` and `entity_heal` are asked, no statistic or advancement comes of it, what it kills gives no experience, and it doesn't stand in the way of a block it places. A use that takes time, as eating or drawing a bow does, only starts: it answers 1 and the stack as it was. What a block broken or a mob killed drops lies in the world; `living_drops` comes after the call.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |

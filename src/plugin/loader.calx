@@ -71,7 +71,7 @@ import plugin.cache.{cache_directory, remove_cache_tree}
 import plugin.capabilities.{Budgets, CAPABILITIES_FILE, Policy, WASM_STACK, capability_names}
 import plugin.abi_v1.{Location, Uuid as PluginUuid}
 import plugin.host.{Bindings, EventCall, EventEntity, GOAL_EDIT_MOVE, GOAL_EDIT_REMOVE, GoalEditReg, HostBox, INVENTORY_SERIAL_MASK, InventoryChange, LOG_BYTES, LOG_LINES, LogLine, NetCall, PlayerChange, PlayerItems, collect_effects, frame_event, log_lines, ordered_players}
-import plugin.host.{BanChange, DEFAULT_TERRAIN_TICKETS, LentRegionEntities, LentWorlds, MineRequest, MineUpdate, WorldChange}
+import plugin.host.{BanChange, CallAside, DEFAULT_TERRAIN_TICKETS, LentRegionEntities, LentWorlds, MineRequest, MineUpdate, WorldChange}
 import plugin.restore.{RestoreRequest}
 import plugin.host.{Fare, MAX_CALL_EDITS}
 import world.edits.{EditJob, JOB_BYTES}
@@ -2220,11 +2220,13 @@ struct ServiceFrame {
     tape: u64 = 0
     // The plugins subscribed to each plugin event, by load-order slot (CAL-2085).
     subs: Shared<Map<u32, List<(usize, u32)>>>
+    // The plugin whose live call this invocation is made in the middle of (CAL-2676).
+    within: usize? = none
 }
 
 impl ServiceFrame {
     fn available(self, slot: usize) -> bool {
-        if slot >= self.plugins.count { return false }
+        if slot >= self.plugins.count or self.within == some(slot) { return false }
         for i in 0..=usize(self.depth) {
             if self.active[i] == slot { return false }
         }
@@ -4069,6 +4071,14 @@ pub struct PluginHost {
     nest: Box<[u64; 1]>? = none
     // Whether a plugin's call is under way, which `call` made.
     calling: bool = false
+    // The plugin whose live instance's call is under way, and this host's address as it was made,
+    // which the calls `step_out` lets run in the middle of it go through (CAL-2676).
+    living: usize? = none
+    living_at: u64 = 0
+    // Whether that call was lent `bindings` themselves, as `invoke_live` lends them.
+    living_lent: bool = false
+    // While they do: what's that call's alone, the client it's charged to and the fuel it had left.
+    aside: List<(CallAside, u64, i64)> = []
     // The service clock `Bindings.folder_clock` points at, laid out as `invoke_routed` has its own.
     folder_clock: Box<[u64; 5]>? = none
     // The clock calls are timed on, which each guard has a copy of, a set clock's time and thread
@@ -6138,8 +6148,10 @@ impl PluginHost {
         let holds = self.plugins[i].guard.budgets.holds and budget != Budget.Load and budget != Budget.Worldgen and budget != Budget.Live
         let since = if holds { some(self.held_stamp()) } else { none }
         self.calling = true
+        if scope == SCOPE_LIVE { self.living = some(i) }
         var out = self.invoke_call(i, handler, if slot == SLOT_BY_KIND { slot_of(kind, subject) } else { slot }, scope, budget, kind, subject, input)
         self.calling = false
+        if scope == SCOPE_LIVE { self.living = none }
         self.bindings.terrain_requests_open = false
         self.bindings.terrain_held = none
         self.bindings.menu_owner = none
@@ -6377,9 +6389,63 @@ impl PluginHost {
     // Whether plugin `i`'s calls run: it's enabled, and so is the account of its terrain pool
     // where it has one.
     fn calls_run(self, i: usize) -> bool {
-        if not self.plugins[i].enabled { return false }
+        if not self.plugins[i].enabled or self.within() == some(i) { return false }
         if let pool = self.plugins[i].pool { return not pool.account.disabled() }
         return true
+    }
+
+    // The plugin whose live call `step_out` stepped out of, which no call reaches meanwhile: its
+    // instance is in the middle of that one (CAL-2676).
+    fn within(self) -> usize? {
+        return if self.aside.is_empty() { none } else { self.living }
+    }
+
+    /// Whether, in the middle of a live instance's call, an enabled plugin other than the one it's of
+    /// subscribes to the built-in event `event` (CAL-2676).
+    pub fn heard_outside(self, event: u32) -> bool {
+        let i = self.living else return false
+        if not self.hooks.has(event) { return false }
+        for (plugin, _) in self.events[usize(event)] {
+            if plugin != i and self.plugins[plugin].enabled { return true }
+        }
+        return false
+    }
+
+    /// Steps out of the live instance's call under way, so other plugins' handlers can be called as if
+    /// it weren't, all but its own plugin's, till `step_back`; false where there's none to step out of
+    /// (CAL-2676).
+    pub fn step_out(mut self) -> bool {
+        if not self.calling or not self.aside.is_empty() { return false }
+        let i = self.living else return false
+        self.swap_living(i)
+        self.aside.push((self.bindings.put_aside(), self.client, unsafe { cx_fuel_left() }))
+        self.client = 0
+        self.calling = false
+        return true
+    }
+
+    /// Whether `step_out` stepped out of a call that's yet to go on.
+    pub fn stepped_out(self) -> bool {
+        return not self.aside.is_empty()
+    }
+
+    /// Goes on with the call `step_out` stepped out of, which had none of the time of those made since
+    /// taken off its fuel.
+    pub fn step_back(mut self) {
+        let (held, client, fuel) = self.aside.pop() else return
+        self.calling = true
+        self.client = client
+        self.bindings.take_back(held)
+        let i = self.living ?? panic("no live call to go on with")
+        self.swap_living(i)
+        if fuel >= 0 { unsafe { cx_fuel_set(fuel) } }
+    }
+
+    // Takes the bindings back from the live call of plugin `i` where it was lent them, or gives them
+    // to it again.
+    fn swap_living(mut self, i: usize) {
+        if not self.living_lent { return }
+        if let Backend.Native(lib) = mut self.plugins[i].backend { lib.swap_lent(mut self.bindings) }
     }
 
     pub fn can_charge_travel(self, owner: usize, epoch: u64) -> bool {
@@ -6646,10 +6712,15 @@ impl PluginHost {
         // A management RPC method's negative status is its error answer, as a service's failure
         // is, not a fault, so clients sending bad requests can't get its plugin disabled (CAL-2090).
         let faults = kind != CALL_KIND_RPC
+        // The server calls the host again in the middle of a live call, `step_out`, so where the host
+        // is has to be known outside this function (CAL-2676).
+        if scope == SCOPE_LIVE { self.living_at = unsafe { u64(addr_of(mut self).addr()) } }
         let winner = self.bindings.permissions
         // Like on_unload, a notification during shutdown cannot borrow a
-        // service or permission provider that may already have shut down.
-        var voting = not self.bindings.unrouted and winner != none and winner != some(u32.wrap(i)) and self.services != none
+        // service or permission provider that may already have shut down. Nor can a call made in the
+        // middle of a provider's own live call borrow it (CAL-2676).
+        let busy = if let w = self.within() { winner == some(u32.wrap(w)) } else { false }
+        var voting = not self.bindings.unrouted and winner != none and winner != some(u32.wrap(i)) and not busy and self.services != none
         if voting {
             if let Backend.Foreign(_, _) = self.plugins[usize(winner!)].backend { voting = false }
         }
@@ -6658,7 +6729,12 @@ impl PluginHost {
         }
         if not voting {
             if scope == SCOPE_LIVE and not self.bindings.lent and self.plugins[i].keeps_live(scope, kind) {
-                if let Backend.Native(_) = self.plugins[i].backend { return invoke_live(mut self.plugins[i], mut self.bindings, handler, slot, budget, kind, subject, input, faults) }
+                if let Backend.Native(_) = self.plugins[i].backend {
+                    self.living_lent = true
+                    let out = invoke_live(mut self.plugins[i], mut self.bindings, handler, slot, budget, kind, subject, input, faults)
+                    self.living_lent = false
+                    return out
+                }
             }
             return invoke(mut self.plugins[i], mut self.runtimes, self.bindings, handler, slot, Entry.Call, scope, false, budget, kind, subject, input, faults)
         }
@@ -7953,7 +8029,7 @@ impl PluginHost {
         let left = self.plugins[i].guard.left_ns(budget)
         var active = [0usize; 1 + usize(MAX_SERVICE_DEPTH)]
         active[0] = i
-        var frame = ServiceFrame { plugins: plugins, active: active, bindings_at: unsafe { u64(addr_of(mut self.bindings).addr()) }, service_clock: self.bindings.service_clock, call_clock: self.call_clock, began: self.call_clock.stamp(), deadline_ns: left, room_ns: self.plugins[i].guard.backstop_left_ns(budget), tape: self.routes_at, subs: self.plugin_subs.copy() }
+        var frame = ServiceFrame { plugins: plugins, active: active, bindings_at: unsafe { u64(addr_of(mut self.bindings).addr()) }, service_clock: self.bindings.service_clock, call_clock: self.call_clock, began: self.call_clock.stamp(), deadline_ns: left, room_ns: self.plugins[i].guard.backstop_left_ns(budget), tape: self.routes_at, subs: self.plugin_subs.copy(), within: self.within() }
         let lent_at = unsafe { u64(addr_of(mut frame).addr()) }
         frame.stack_at = lent_at
         var provider: Box<ProviderFrame>? = none

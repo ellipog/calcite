@@ -2403,6 +2403,9 @@ struct GoalTurn {
     draws: EntityDraws? = none
     waiting: (usize, usize, usize) = (0, 0, 0)
     asked: bool = false
+    /// Whether it's a turn in the middle of a live instance's call, which it steps out of for as long
+    /// as other plugins are asked (CAL-2676).
+    live: bool = false
 }
 
 struct PhysicsCaller {
@@ -3706,10 +3709,20 @@ fn hurt_left(outcome: EventOutcome, amount: f32, push: f64) -> (f32, f64)? {
 // `TurnPlayers`, as they do the blocks and the level's other entities, `TurnEntities`, with `by`, what
 // caused a hit. What they ask for waits in the plugin host till the turn ends, `end_goal_turn`.
 fn turn_event(turn: mut GoalTurn, frame: CombatFrame, d: usize, here: u64, mob: u64, victim: Victim, event: u32, fields: own JavaHashMap<String, Tag>, by: u64 = 0) -> EventOutcome? {
-    if turn.driver.host.bindings.service_ctx != 0 { return none }
     let world = frame.worlds.value[d].0
     if world == 0 { return none }
     let ok(input) = frame_event(fields) else return none
+    if turn.live {
+        if not turn.driver.host.heard_outside(event) or not turn.driver.host.step_out() { return none }
+    }
+    let outcome = turn_asked(mut turn, frame, d, here, mob, victim, event, input, by)
+    if turn.live { turn.driver.host.step_back() }
+    return outcome
+}
+
+fn turn_asked(turn: mut GoalTurn, frame: CombatFrame, d: usize, here: u64, mob: u64, victim: Victim, event: u32, input: List<u8>, by: u64) -> EventOutcome? {
+    if turn.driver.host.bindings.service_ctx != 0 { return none }
+    let world = frame.worlds.value[d].0
     let (cx, cz) = (mth_floor(victim.x) >> 4, mth_floor(victim.z) >> 4)
     let owners = lent_chunks(frame.owners.copy(), d, [(cx, cz)])
     var owned = false
@@ -37631,21 +37644,27 @@ impl Network {
                 with_goals = true
             }
         }
+        // In the middle of a live instance's call, only to ask other plugins about hurts and heals: no
+        // goals, and no claims (CAL-2676).
+        let live = self.driver.value == none and self.live_heard()
+        if live { with_goals = false }
         var combat: CombatFrame? = none
         var with_combat = false
         if not self.combat_frames.is_empty() {
             if let frame = self.combat_frames.find(d) {
                 if frame.host == self.plugin_hosts {
                     var lent = frame.copy()
+                    if live { lent.chains = Shared(CombatChains()) }
                     lent.moved = self.combat_moved.copy()
                     combat = some(lent)
                     with_combat = true
                 }
             }
         }
-        let kinds = if physics { self.physics_types.copy() } else { none }
-        if not with_goals and not with_combat and kinds == none and paths == none { return false }
-        let driver = self.driver.value.take() else return false
+        let kinds = if physics and not live { self.physics_types.copy() } else { none }
+        if not with_goals and not with_combat and kinds == none and (paths == none or live) { return false }
+        let from = if live { self.driver_away.value.take() } else { self.driver.value.take() }
+        let driver = from else return false
         let forced = if with_goals { self.link.mob_ai_clocks() } else { none }
         self.combat_clock()
         let hears = with_combat and self.levels[d].hears_of(HEARS_DAMAGE | HEARS_HEAL)
@@ -37660,6 +37679,10 @@ impl Network {
         if let active = kinds {
             let world = self.plugin_world_handle(d)
             self.levels[d].plugin_physics = some(PhysicsCaller { at: at, d: d, seed: seed, time: time, world: world, owners: Shared(self.regions.entity_owners.copy()), kinds: active })
+        }
+        if live {
+            self.goal_turn[0].live = true
+            return true
         }
         if let subjects = paths {
             if let active = self.pathfinding_types.copy() {
@@ -37691,7 +37714,16 @@ impl Network {
         self.levels[turn.d].plugin_paths = none
         if turn.frame != none { self.link.keep_mob_ai_clocks(turn.clocks) }
         self.combat_calls = turn.calls
-        let (asked, draws, waiting) = (turn.asked, turn.draws, turn.waiting)
+        let (asked, draws, waiting, live) = (turn.asked, turn.draws, turn.waiting, turn.live)
+        if live {
+            self.driver_away.value = some(turn.driver)
+            if asked {
+                self.swap_driver()
+                self.take_asked(turn.d, draws, waiting)
+                self.swap_driver()
+            }
+            return
+        }
         self.driver.value = some(turn.driver)
         if asked { self.take_asked(turn.d, draws, waiting) }
         // And through the box again, before any level call runs (CAL-2203).
@@ -38149,7 +38181,6 @@ impl Network {
         return stacks
     }
 
-
     // What plugins changed of players as they heard of a hit or a heal in the turn that just ended in
     // the level `d` (CAL-2822), then the custom entities' `tick` callbacks it asked for, in order, each
     // as generation 0, then what the turn and they queued (CAL-2160, D2371).
@@ -38486,6 +38517,28 @@ impl Network {
             away.write(held)
         }
         self.driver_place.value = unsafe { u64(addr_of(mut self.driver.value).addr()) }
+    }
+
+    // Whether plugins other than the one whose live call runs are asked about hurts or heals now.
+    fn live_heard(self) -> bool {
+        let d = self.driver_away.value else return false
+        return d.host.heard_outside(EVENT_ENTITY_DAMAGE) or d.host.heard_outside(EVENT_ENTITY_HEAL)
+    }
+
+    // Steps out of the live call under way, where one is, so the plugins but its own can be asked
+    // about something as if it weren't, till `step_back` (CAL-2676).
+    fn step_out(mut self) -> bool {
+        if self.driver.value != none { return false }
+        let out = if let d = mut self.driver_away.value { d.host.step_out() } else { false }
+        if out { self.swap_driver() }
+        return out
+    }
+
+    // Goes on with the live call `step_out` stepped out of, where it did, `out`.
+    fn step_back(mut self, out: bool) {
+        if not out { return }
+        if let d = mut self.driver.value { d.host.step_back() }
+        self.swap_driver()
     }
 
     // Gives each level with claims a caller of its `block_rules` calls through the driver where it
@@ -39504,8 +39557,12 @@ impl Network {
     fn plugins_listen(self, event: u32) -> bool {
         // The host is in the middle of a call (CAL-2839).
         if self.loading_for_plugin or not self.hooks.has(event) { return false }
-        let d = self.driver.value else return false
-        return d.host.listens(event)
+        if let d = self.driver.value { return d.host.listens(event) }
+        // Hurts and heals are asked about in the middle of a live call too, all plugins but its own
+        // (CAL-2676).
+        if event != EVENT_ENTITY_DAMAGE and event != EVENT_ENTITY_HEAL { return false }
+        let d = self.driver_away.value else return false
+        return d.host.heard_outside(event)
     }
 
     fn chunk_event_frame(mut self, dim: usize) -> ChunkEventFrame {
@@ -39727,7 +39784,7 @@ impl Network {
         let draws: EntityDraws? = if defers_writes(event) and event != EVENT_ENTITY_DAMAGE and self.ticking_entities { none } else { some(self.lend_draws()) }
         // No chunk can load in the middle of an entity's tick, or while what hit the player is out of its
         // level's list.
-        let busy = event == EVENT_ENTITY_DAMAGE and (self.ticking_entities or striker != none)
+        let busy = (event == EVENT_ENTITY_DAMAGE and (self.ticking_entities or striker != none)) or self.driver_out()
         var drawn: EntityDraws? = none
         self.bind_player_inventories(directory.value)
         var outcome = missed_player_event(event)
@@ -40316,9 +40373,16 @@ impl Network {
         return outcome
     }
 
+    // Whether the driver is here in the middle of a live call it was stepped out of, `step_out`.
+    fn driver_out(self) -> bool {
+        return if let d = self.driver.value { d.host.stepped_out() } else { false }
+    }
+
     fn has_effect_writes(self) -> bool {
+        // In the middle of a live call they wait till it's over.
+        let d = self.driver.value else return false
         if not self.deferred_effect_writes.players.is_empty() or not self.deferred_effect_writes.menus.is_empty() { return true }
-        return if let d = self.driver.value { not d.host.kept_inventory.is_empty() or not d.host.dosed_inventory.is_empty() or not d.host.inventory_changes.is_empty() } else { false }
+        return not d.host.kept_inventory.is_empty() or not d.host.dosed_inventory.is_empty() or not d.host.inventory_changes.is_empty()
     }
 
     fn flush_effect_writes(mut self) {
@@ -40363,7 +40427,7 @@ impl Network {
     // goes on to wear, use up or drop what's in it (CAL-2822): given after, they'd undo that.
     fn give_kept_stacks(mut self, con: mut Connection) {
         let raw = plugin_player(con)
-        let given = if let d = mut self.driver.value { d.host.take_kept_inventory(raw) } else { return }
+        let given = if let d = mut self.driver.value { d.host.take_kept_inventory(raw) } else if let away = mut self.driver_away.value { away.host.take_kept_inventory(raw) } else { return }
         if given.is_empty() or con.player.removed { return }
         var mask = 0u64
         for change in given {
@@ -76806,7 +76870,9 @@ impl Network {
         if amount > 0.0f32 and self.dry == none and self.plugins_listen(EVENT_ENTITY_HEAL) and player_alive(con) and con.player.entity_data.float(HEALTH) < max_health {
             let entity = player_handle(mut con.player, mut self.plugin_entities)
             if self.lend_player(con) {
+                let out = self.step_out()
                 let outcome = self.slot_event(con.conn.slot(), EVENT_ENTITY_HEAL, heal_fields(entity, amount, reason))
+                self.step_back(out)
                 self.take_lent(mut con, true)
                 let left = heal_left(outcome, amount) else return
                 gained = left
@@ -76834,7 +76900,9 @@ impl Network {
             if let snapshot = target {
                 self.put_entities(d, all)
                 let queued = self.levels[d].queue.len()
+                let out = self.step_out()
                 let outcome = self.entity_region_event(d, EVENT_ENTITY_HEAL, heal_fields(snapshot.entity, amount, reason), snapshot)
+                self.step_back(out)
                 self.after_hit(d, queued)
                 all = self.take_entities(d)
                 let left = heal_left(outcome, amount) else return all
@@ -151591,7 +151659,9 @@ impl Network {
         fields.insert(String("amount"), Tag.Float(amount))
         fields.insert(String("knockback"), Tag.Double(push))
         let queued = self.levels[con.player.dim].queue.len()
+        let out = self.step_out()
         let outcome = self.slot_event(con.conn.slot(), EVENT_ENTITY_DAMAGE, fields, striker: striker)
+        self.step_back(out)
         self.take_lent(mut con, true)
         // Behind what plugins asked for of the projectile's hit it's part of, where that waits.
         self.after_hit(con.player.dim, queued)
@@ -178420,6 +178490,10 @@ impl Network {
     fn live_call(mut self, plugin: u32, kind: u32, target: u64, input: List<u8>) -> List<u8>? {
         // The host is in the middle of a call that waits for a chunk, whose bindings these would be.
         if self.driver.value == none or self.loading_for_plugin { return none }
+        // It can move or change any player in the middle of one's packet, so nothing kept of where they
+        // are holds within it, nor after it what it kept itself.
+        self.clear_waypoint_defaults()
+        self.clear_player_sync()
         self.live_late_chunks()
         let frame = self.callback_frame()
         let entities = self.lend_region_entities(frame.worlds.copy(), frame.owners.copy())
@@ -178449,6 +178523,8 @@ impl Network {
             ended
         } else { panic("a live call without its driver") }
         self.swap_driver()
+        self.clear_waypoint_defaults()
+        self.clear_player_sync()
         for i in 0..self.levels.len() { self.levels[i].in_call = false }
         self.live_acting = false
         self.live_stack_only = false
