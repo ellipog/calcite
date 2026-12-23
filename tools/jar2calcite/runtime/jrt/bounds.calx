@@ -1,0 +1,722 @@
+module jrt.bounds
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.boxes.{double_value}
+import jrt.classes.{BLOCK_FACE, BOUNDING_BOX, CRAFT_VOXEL_SHAPE, ILLEGAL_ARGUMENT_EXCEPTION, LINKED_HASH_MAP, NUMBER, RAY_TRACE_RESULT}
+import jrt.config.{pairs_of, put_named, shown}
+import jrt.enums_bukkit.{face_steps, known}
+import jrt.game.{need}
+import jrt.iterators.{elements}
+import jrt.locations.{double_hash, new_vector, spot, world_of}
+import jrt.object.{box_double, hash_of, new_table, same, text_of}
+import jrt.vm.{Vm}
+
+// `BoundingBox`, `VoxelShape` and `RayTraceResult`.
+
+/// The lowest corner and the highest, x, y and z of each.
+pub struct Bounds {
+    pub min: (f64, f64, f64)
+    pub max: (f64, f64, f64)
+}
+
+/// A box between any two corners.
+pub fn between(a: (f64, f64, f64), b: (f64, f64, f64)) -> Bounds {
+    return Bounds { min: (a.0.min(b.0), a.1.min(b.1), a.2.min(b.2)), max: (a.0.max(b.0), a.1.max(b.1), a.2.max(b.2)) }
+}
+
+impl Bounds {
+    fn center(self) -> (f64, f64, f64) {
+        return (self.min.0 + (self.max.0 - self.min.0) * 0.5, self.min.1 + (self.max.1 - self.min.1) * 0.5, self.min.2 + (self.max.2 - self.min.2) * 0.5)
+    }
+
+    /// Whether they have more than a face in common.
+    pub fn overlaps(self, o: Bounds) -> bool {
+        return self.min.0 < o.max.0 and self.max.0 > o.min.0 and self.min.1 < o.max.1 and self.max.1 > o.min.1 and self.min.2 < o.max.2 and self.max.2 > o.min.2
+    }
+
+    fn has(self, at: (f64, f64, f64)) -> bool {
+        return at.0 >= self.min.0 and at.0 < self.max.0 and at.1 >= self.min.1 and at.1 < self.max.1 and at.2 >= self.min.2 and at.2 < self.max.2
+    }
+
+    fn has_all(self, o: Bounds) -> bool {
+        return self.min.0 <= o.min.0 and self.max.0 >= o.max.0 and self.min.1 <= o.min.1 and self.max.1 >= o.max.1 and self.min.2 <= o.min.2 and self.max.2 >= o.max.2
+    }
+
+    pub fn moved(self, by: (f64, f64, f64)) -> Bounds {
+        return Bounds { min: plus(self.min, by), max: plus(self.max, by) }
+    }
+
+    fn union(self, o: Bounds) -> Bounds {
+        return Bounds { min: between(self.min, o.min).min, max: between(self.max, o.max).max }
+    }
+}
+
+fn plus(a: (f64, f64, f64), b: (f64, f64, f64)) -> (f64, f64, f64) {
+    return (a.0 + b.0, a.1 + b.1, a.2 + b.2)
+}
+
+fn scaled(a: (f64, f64, f64), by: f64) -> (f64, f64, f64) {
+    return (a.0 * by, a.1 * by, a.2 * by)
+}
+
+/// A new box.
+pub fn new_box(vm: mut Vm, b: Bounds) -> Ref {
+    let o = vm.new_object(BOUNDING_BOX)
+    put(mut vm, o, b)
+    return o
+}
+
+fn put(vm: mut Vm, o: Ref, b: Bounds) {
+    for (i, v) in [b.min.0, b.min.1, b.min.2, b.max.0, b.max.1, b.max.2].enumerate() {
+        vm.put_d(o, i, v)
+    }
+}
+
+/// What a box is, which mustn't be null.
+pub fn bounds(vm: Vm, o: Ref) -> Bounds ! Thrown {
+    try vm.not_null(o)
+    return Bounds { min: (vm.peek_d(o, 0), vm.peek_d(o, 1), vm.peek_d(o, 2)), max: (vm.peek_d(o, 3), vm.peek_d(o, 4), vm.peek_d(o, 5)) }
+}
+
+fn check(vm: mut Vm, v: f64, name: str) ! Thrown {
+    if not v.is_finite() {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "{name} not finite")
+    }
+}
+
+//@ org/bukkit/util/BoundingBox.<init>()V
+pub fn init(vm: mut Vm, this: Ref) {
+    put(mut vm, this, Bounds { min: (0.0, 0.0, 0.0), max: (0.0, 0.0, 0.0) })
+}
+
+//@ org/bukkit/util/BoundingBox.<init>(DDDDDD)V
+pub fn init_corners(vm: mut Vm, this: Ref, x1: f64, y1: f64, z1: f64, x2: f64, y2: f64, z2: f64) ! Thrown {
+    _ = try resize(mut vm, this, x1, y1, z1, x2, y2, z2)
+}
+
+//@ org/bukkit/util/BoundingBox.resize(DDDDDD)Lorg/bukkit/util/BoundingBox;
+pub fn resize(vm: mut Vm, this: Ref, x1: f64, y1: f64, z1: f64, x2: f64, y2: f64, z2: f64) -> Ref ! Thrown {
+    try vm.not_null(this)
+    try check(mut vm, x1, "x1")
+    try check(mut vm, y1, "y1")
+    try check(mut vm, z1, "z1")
+    try check(mut vm, x2, "x2")
+    try check(mut vm, y2, "y2")
+    try check(mut vm, z2, "z2")
+    put(mut vm, this, between((x1, y1, z1), (x2, y2, z2)))
+    return this
+}
+
+// A new box between two corners the way the constructor makes one, with what it says of numbers that aren't.
+fn made(vm: mut Vm, a: (f64, f64, f64), b: (f64, f64, f64)) -> Ref ! Thrown {
+    let o = vm.new_object(BOUNDING_BOX)
+    return try resize(mut vm, o, a.0, a.1, a.2, b.0, b.1, b.2)
+}
+
+//@ org/bukkit/util/BoundingBox.of(Lorg/bukkit/util/Vector;Lorg/bukkit/util/Vector;)Lorg/bukkit/util/BoundingBox;
+pub fn of_vectors(vm: mut Vm, a: Ref, b: Ref) -> Ref ! Thrown {
+    try need(mut vm, a, "Corner1 is null!")
+    try need(mut vm, b, "Corner2 is null!")
+    let from = try spot(vm, a)
+    let to = try spot(vm, b)
+    return try made(mut vm, from, to)
+}
+
+//@ org/bukkit/util/BoundingBox.of(Lorg/bukkit/Location;Lorg/bukkit/Location;)Lorg/bukkit/util/BoundingBox;
+pub fn of_locations(vm: mut Vm, a: Ref, b: Ref) -> Ref ! Thrown {
+    try need(mut vm, a, "Corner1 is null!")
+    try need(mut vm, b, "Corner2 is null!")
+    let one = try world_of(mut vm, a)
+    let other = try world_of(mut vm, b)
+    if not (try same(mut vm, one, other)) {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Locations from different worlds!")
+    }
+    let from = try spot(vm, a)
+    let to = try spot(vm, b)
+    return try made(mut vm, from, to)
+}
+
+// The box a block fills.
+fn block_box(vm: Vm, block: Ref) -> Bounds ! Thrown {
+    let at = (f64(try vm.get_i(block, 0)), f64(vm.peek_i(block, 1)), f64(vm.peek_i(block, 2)))
+    return Bounds { min: at, max: plus(at, (1.0, 1.0, 1.0)) }
+}
+
+//@ org/bukkit/util/BoundingBox.of(Lorg/bukkit/block/Block;Lorg/bukkit/block/Block;)Lorg/bukkit/util/BoundingBox;
+pub fn of_blocks(vm: mut Vm, a: Ref, b: Ref) -> Ref ! Thrown {
+    try need(mut vm, a, "Corner1 is null!")
+    try need(mut vm, b, "Corner2 is null!")
+    let one = vm.peek_r(a, 0)
+    let other = vm.peek_r(b, 0)
+    if not (try same(mut vm, one, other)) {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Blocks from different worlds!")
+    }
+    let whole = (try block_box(vm, a)).union(try block_box(vm, b))
+    return new_box(mut vm, whole)
+}
+
+//@ org/bukkit/util/BoundingBox.of(Lorg/bukkit/block/Block;)Lorg/bukkit/util/BoundingBox;
+pub fn of_block(vm: mut Vm, block: Ref) -> Ref ! Thrown {
+    try need(mut vm, block, "Block is null!")
+    let b = try block_box(vm, block)
+    return new_box(mut vm, b)
+}
+
+//@ org/bukkit/util/BoundingBox.of(Lorg/bukkit/util/Vector;DDD)Lorg/bukkit/util/BoundingBox;
+//@ org/bukkit/util/BoundingBox.of(Lorg/bukkit/Location;DDD)Lorg/bukkit/util/BoundingBox;
+pub fn around(vm: mut Vm, center: Ref, x: f64, y: f64, z: f64) -> Ref ! Thrown {
+    try need(mut vm, center, "Center is null!")
+    let at = try spot(vm, center)
+    return try made(mut vm, plus(at, (0.0 - x, 0.0 - y, 0.0 - z)), plus(at, (x, y, z)))
+}
+
+//@ org/bukkit/util/BoundingBox.getMinX()D
+pub fn min_x(vm: Vm, this: Ref) -> f64 ! Thrown {
+    return (try bounds(vm, this)).min.0
+}
+
+//@ org/bukkit/util/BoundingBox.getMinY()D
+pub fn min_y(vm: Vm, this: Ref) -> f64 ! Thrown {
+    return (try bounds(vm, this)).min.1
+}
+
+//@ org/bukkit/util/BoundingBox.getMinZ()D
+pub fn min_z(vm: Vm, this: Ref) -> f64 ! Thrown {
+    return (try bounds(vm, this)).min.2
+}
+
+//@ org/bukkit/util/BoundingBox.getMaxX()D
+pub fn max_x(vm: Vm, this: Ref) -> f64 ! Thrown {
+    return (try bounds(vm, this)).max.0
+}
+
+//@ org/bukkit/util/BoundingBox.getMaxY()D
+pub fn max_y(vm: Vm, this: Ref) -> f64 ! Thrown {
+    return (try bounds(vm, this)).max.1
+}
+
+//@ org/bukkit/util/BoundingBox.getMaxZ()D
+pub fn max_z(vm: Vm, this: Ref) -> f64 ! Thrown {
+    return (try bounds(vm, this)).max.2
+}
+
+//@ org/bukkit/util/BoundingBox.getMin()Lorg/bukkit/util/Vector;
+pub fn get_min(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let b = try bounds(vm, this)
+    return new_vector(mut vm, b.min)
+}
+
+//@ org/bukkit/util/BoundingBox.getMax()Lorg/bukkit/util/Vector;
+pub fn get_max(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let b = try bounds(vm, this)
+    return new_vector(mut vm, b.max)
+}
+
+//@ org/bukkit/util/BoundingBox.getCenter()Lorg/bukkit/util/Vector;
+pub fn get_center(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let b = try bounds(vm, this)
+    return new_vector(mut vm, b.center())
+}
+
+//@ org/bukkit/util/BoundingBox.getCenterX()D
+pub fn center_x(vm: Vm, this: Ref) -> f64 ! Thrown {
+    return (try bounds(vm, this)).center().0
+}
+
+//@ org/bukkit/util/BoundingBox.getCenterY()D
+pub fn center_y(vm: Vm, this: Ref) -> f64 ! Thrown {
+    return (try bounds(vm, this)).center().1
+}
+
+//@ org/bukkit/util/BoundingBox.getCenterZ()D
+pub fn center_z(vm: Vm, this: Ref) -> f64 ! Thrown {
+    return (try bounds(vm, this)).center().2
+}
+
+//@ org/bukkit/util/BoundingBox.getWidthX()D
+pub fn width_x(vm: Vm, this: Ref) -> f64 ! Thrown {
+    let b = try bounds(vm, this)
+    return b.max.0 - b.min.0
+}
+
+//@ org/bukkit/util/BoundingBox.getHeight()D
+pub fn height(vm: Vm, this: Ref) -> f64 ! Thrown {
+    let b = try bounds(vm, this)
+    return b.max.1 - b.min.1
+}
+
+//@ org/bukkit/util/BoundingBox.getWidthZ()D
+pub fn width_z(vm: Vm, this: Ref) -> f64 ! Thrown {
+    let b = try bounds(vm, this)
+    return b.max.2 - b.min.2
+}
+
+//@ org/bukkit/util/BoundingBox.getVolume()D
+pub fn volume(vm: Vm, this: Ref) -> f64 ! Thrown {
+    return (try height(vm, this)) * (try width_x(vm, this)) * (try width_z(vm, this))
+}
+
+//@ org/bukkit/util/BoundingBox.copy(Lorg/bukkit/util/BoundingBox;)Lorg/bukkit/util/BoundingBox;
+pub fn copy(vm: mut Vm, this: Ref, other: Ref) -> Ref ! Thrown {
+    try need(mut vm, other, "Other bounding box is null!")
+    let b = try bounds(vm, other)
+    put(mut vm, this, b)
+    return this
+}
+
+// One axis with its lower end moved down and its upper end up. Ends that would pass each other meet, at the
+// middle or where the one that moved less is.
+fn grown(low: f64, high: f64, down: f64, up: f64) -> (f64, f64) {
+    let from = low - down
+    let to = high + up
+    if from <= to {
+        return (from, to)
+    }
+    let middle = low + (high - low) * 0.5
+    return if to >= middle { (to, to) } else if from <= middle { (from, from) } else { (middle, middle) }
+}
+
+//@ org/bukkit/util/BoundingBox.expand(DDDDDD)Lorg/bukkit/util/BoundingBox;
+pub fn expand_sides(vm: mut Vm, this: Ref, west: f64, down: f64, north: f64, east: f64, up: f64, south: f64) -> Ref ! Thrown {
+    let b = try bounds(vm, this)
+    if [west, down, north, east, up, south].all(|v| v == 0.0) {
+        return this
+    }
+    let x = grown(b.min.0, b.max.0, west, east)
+    let y = grown(b.min.1, b.max.1, down, up)
+    let z = grown(b.min.2, b.max.2, north, south)
+    return try resize(mut vm, this, x.0, y.0, z.0, x.1, y.1, z.1)
+}
+
+//@ org/bukkit/util/BoundingBox.expand(DDD)Lorg/bukkit/util/BoundingBox;
+pub fn expand_each(vm: mut Vm, this: Ref, x: f64, y: f64, z: f64) -> Ref ! Thrown {
+    return try expand_sides(mut vm, this, x, y, z, x, y, z)
+}
+
+//@ org/bukkit/util/BoundingBox.expand(Lorg/bukkit/util/Vector;)Lorg/bukkit/util/BoundingBox;
+pub fn expand_vector(vm: mut Vm, this: Ref, by: Ref) -> Ref ! Thrown {
+    try need(mut vm, by, "Expansion is null!")
+    let (x, y, z) = try spot(vm, by)
+    return try expand_each(mut vm, this, x, y, z)
+}
+
+//@ org/bukkit/util/BoundingBox.expand(D)Lorg/bukkit/util/BoundingBox;
+pub fn expand_all(vm: mut Vm, this: Ref, by: f64) -> Ref ! Thrown {
+    return try expand_each(mut vm, this, by, by, by)
+}
+
+//@ org/bukkit/util/BoundingBox.expand(DDDD)Lorg/bukkit/util/BoundingBox;
+pub fn expand_toward(vm: mut Vm, this: Ref, x: f64, y: f64, z: f64, by: f64) -> Ref ! Thrown {
+    let low = [x, y, z].map(|v| if v < 0.0 { 0.0 - v * by } else { 0.0 })
+    let high = [x, y, z].map(|v| if v > 0.0 { v * by } else { 0.0 })
+    return try expand_sides(mut vm, this, low[0], low[1], low[2], high[0], high[1], high[2])
+}
+
+//@ org/bukkit/util/BoundingBox.expand(Lorg/bukkit/util/Vector;D)Lorg/bukkit/util/BoundingBox;
+pub fn expand_direction(vm: mut Vm, this: Ref, direction: Ref, by: f64) -> Ref ! Thrown {
+    try need(mut vm, direction, "Direction is null!")
+    let (x, y, z) = try spot(vm, direction)
+    return try expand_toward(mut vm, this, x, y, z, by)
+}
+
+//@ org/bukkit/util/BoundingBox.expand(Lorg/bukkit/block/BlockFace;D)Lorg/bukkit/util/BoundingBox;
+pub fn expand_face(vm: mut Vm, this: Ref, face: Ref, by: f64) -> Ref ! Thrown {
+    try need(mut vm, face, "Block face is null!")
+    let (x, y, z) = try face_steps(vm, face)
+    if (x, y, z) == (0, 0, 0) {
+        return this
+    }
+    // A face that isn't along an axis has a direction of the length one.
+    let long = f64(x * x + y * y + z * z).sqrt()
+    return try expand_toward(mut vm, this, f64(x) / long, f64(y) / long, f64(z) / long, by)
+}
+
+//@ org/bukkit/util/BoundingBox.expandDirectional(DDD)Lorg/bukkit/util/BoundingBox;
+pub fn expand_directional(vm: mut Vm, this: Ref, x: f64, y: f64, z: f64) -> Ref ! Thrown {
+    return try expand_toward(mut vm, this, x, y, z, 1.0)
+}
+
+//@ org/bukkit/util/BoundingBox.expandDirectional(Lorg/bukkit/util/Vector;)Lorg/bukkit/util/BoundingBox;
+pub fn expand_directional_vector(vm: mut Vm, this: Ref, direction: Ref) -> Ref ! Thrown {
+    try need(mut vm, direction, "Expansion is null!")
+    return try expand_direction(mut vm, this, direction, 1.0)
+}
+
+fn widened(vm: mut Vm, this: Ref, o: Bounds) -> Ref ! Thrown {
+    let b = (try bounds(vm, this)).union(o)
+    return try resize(mut vm, this, b.min.0, b.min.1, b.min.2, b.max.0, b.max.1, b.max.2)
+}
+
+//@ org/bukkit/util/BoundingBox.union(DDD)Lorg/bukkit/util/BoundingBox;
+pub fn union_place(vm: mut Vm, this: Ref, x: f64, y: f64, z: f64) -> Ref ! Thrown {
+    let b = (try bounds(vm, this)).union(Bounds { min: (x, y, z), max: (x, y, z) })
+    return try resize(mut vm, this, b.min.0, b.min.1, b.min.2, b.max.0, b.max.1, b.max.2)
+}
+
+//@ org/bukkit/util/BoundingBox.union(Lorg/bukkit/util/Vector;)Lorg/bukkit/util/BoundingBox;
+//@ org/bukkit/util/BoundingBox.union(Lorg/bukkit/Location;)Lorg/bukkit/util/BoundingBox;
+pub fn union_with(vm: mut Vm, this: Ref, place: Ref) -> Ref ! Thrown {
+    try need(mut vm, place, "Position is null!")
+    let (x, y, z) = try spot(vm, place)
+    return try union_place(mut vm, this, x, y, z)
+}
+
+//@ org/bukkit/util/BoundingBox.union(Lorg/bukkit/util/BoundingBox;)Lorg/bukkit/util/BoundingBox;
+pub fn union_box(vm: mut Vm, this: Ref, other: Ref) -> Ref ! Thrown {
+    try need(mut vm, other, "Other bounding box is null!")
+    let o = try bounds(vm, other)
+    return try widened(mut vm, this, o)
+}
+
+//@ org/bukkit/util/BoundingBox.intersection(Lorg/bukkit/util/BoundingBox;)Lorg/bukkit/util/BoundingBox;
+pub fn intersection(vm: mut Vm, this: Ref, other: Ref) -> Ref ! Thrown {
+    try need(mut vm, other, "Other bounding box is null!")
+    let b = try bounds(vm, this)
+    let o = try bounds(vm, other)
+    if not b.overlaps(o) {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "The bounding boxes do not overlap!")
+    }
+    put(mut vm, this, Bounds { min: between(b.min, o.min).max, max: between(b.max, o.max).min })
+    return this
+}
+
+//@ org/bukkit/util/BoundingBox.shift(DDD)Lorg/bukkit/util/BoundingBox;
+pub fn shift(vm: mut Vm, this: Ref, x: f64, y: f64, z: f64) -> Ref ! Thrown {
+    let b = (try bounds(vm, this)).moved((x, y, z))
+    return try resize(mut vm, this, b.min.0, b.min.1, b.min.2, b.max.0, b.max.1, b.max.2)
+}
+
+//@ org/bukkit/util/BoundingBox.shift(Lorg/bukkit/util/Vector;)Lorg/bukkit/util/BoundingBox;
+//@ org/bukkit/util/BoundingBox.shift(Lorg/bukkit/Location;)Lorg/bukkit/util/BoundingBox;
+pub fn shift_by(vm: mut Vm, this: Ref, by: Ref) -> Ref ! Thrown {
+    try need(mut vm, by, "Shift is null!")
+    let (x, y, z) = try spot(vm, by)
+    return try shift(mut vm, this, x, y, z)
+}
+
+//@ org/bukkit/util/BoundingBox.overlaps(Lorg/bukkit/util/BoundingBox;)Z
+pub fn overlaps(vm: mut Vm, this: Ref, other: Ref) -> bool ! Thrown {
+    try need(mut vm, other, "Other bounding box is null!")
+    return (try bounds(vm, this)).overlaps(try bounds(vm, other))
+}
+
+//@ org/bukkit/util/BoundingBox.overlaps(Lorg/bukkit/util/Vector;Lorg/bukkit/util/Vector;)Z
+pub fn overlaps_corners(vm: mut Vm, this: Ref, a: Ref, b: Ref) -> bool ! Thrown {
+    try need(mut vm, a, "Min is null!")
+    try need(mut vm, b, "Max is null!")
+    return (try bounds(vm, this)).overlaps(between(try spot(vm, a), try spot(vm, b)))
+}
+
+//@ org/bukkit/util/BoundingBox.contains(DDD)Z
+pub fn contains(vm: Vm, this: Ref, x: f64, y: f64, z: f64) -> bool ! Thrown {
+    return (try bounds(vm, this)).has((x, y, z))
+}
+
+//@ org/bukkit/util/BoundingBox.contains(Lorg/bukkit/util/Vector;)Z
+pub fn contains_vector(vm: mut Vm, this: Ref, at: Ref) -> bool ! Thrown {
+    try need(mut vm, at, "Position is null!")
+    return (try bounds(vm, this)).has(try spot(vm, at))
+}
+
+//@ org/bukkit/util/BoundingBox.contains(Lorg/bukkit/util/BoundingBox;)Z
+pub fn contains_box(vm: mut Vm, this: Ref, other: Ref) -> bool ! Thrown {
+    try need(mut vm, other, "Other bounding box is null!")
+    return (try bounds(vm, this)).has_all(try bounds(vm, other))
+}
+
+//@ org/bukkit/util/BoundingBox.contains(Lorg/bukkit/util/Vector;Lorg/bukkit/util/Vector;)Z
+pub fn contains_corners(vm: mut Vm, this: Ref, a: Ref, b: Ref) -> bool ! Thrown {
+    try need(mut vm, a, "Min is null!")
+    try need(mut vm, b, "Max is null!")
+    return (try bounds(vm, this)).has_all(between(try spot(vm, a), try spot(vm, b)))
+}
+
+/// Where a ray that starts outside or inside a box meets it: how far, and which side by its axis, 0 to 2,
+/// and whether that's the lower one.
+pub fn meets(b: Bounds, from: (f64, f64, f64), toward: (f64, f64, f64), most: f64) -> (f64, usize, bool)? {
+    let low = [b.min.0, b.min.1, b.min.2]
+    let high = [b.max.0, b.max.1, b.max.2]
+    let start = [from.0, from.1, from.2]
+    let way = [toward.0, toward.1, toward.2]
+    var near = -f64.INFINITY
+    var far = f64.INFINITY
+    var in_by = (0usize, true)
+    var out_by = (0usize, true)
+    for i in 0usize..3 {
+        // A ray along a side has infinities here, which compare as they should.
+        let over = 1.0 / way[i]
+        let (enter, leave, is_low) = if over >= 0.0 { ((low[i] - start[i]) * over, (high[i] - start[i]) * over, true) } else { ((high[i] - start[i]) * over, (low[i] - start[i]) * over, false) }
+        if near > leave or far < enter {
+            return none
+        }
+        if enter > near {
+            near = enter
+            in_by = (i, is_low)
+        }
+        if leave < far {
+            far = leave
+            out_by = (i, not is_low)
+        }
+    }
+    if far < 0.0 or near > most {
+        return none
+    }
+    if near < 0.0 {
+        return if far > most { none } else { some((far, out_by.0, out_by.1)) }
+    }
+    return some((near, in_by.0, in_by.1))
+}
+
+//@ org/bukkit/util/BoundingBox.rayTrace(Lorg/bukkit/util/Vector;Lorg/bukkit/util/Vector;D)Lorg/bukkit/util/RayTraceResult;
+pub fn ray_trace(vm: mut Vm, this: Ref, from: Ref, toward: Ref, most: f64) -> Ref ! Thrown {
+    let b = try bounds(vm, this)
+    try need(mut vm, from, "Start is null!")
+    let start = try spot(vm, from)
+    try check(mut vm, start.0, "x")
+    try check(mut vm, start.1, "y")
+    try check(mut vm, start.2, "z")
+    try need(mut vm, toward, "Direction is null!")
+    let way = try spot(vm, toward)
+    try check(mut vm, way.0, "x")
+    try check(mut vm, way.1, "y")
+    try check(mut vm, way.2, "z")
+    let long = (way.0 * way.0 + way.1 * way.1 + way.2 * way.2).sqrt()
+    if long == 0.0 {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Direction's magnitude is 0!")
+    }
+    if most < 0.0 {
+        return NULL
+    }
+    let unit = scaled(way, 1.0 / long)
+    let (far, axis, is_low) = meets(b, start, unit, most) else return NULL
+    let hit = new_vector(mut vm, plus(start, scaled(unit, far)))
+    let face = known(mut vm, BLOCK_FACE, face_name(axis, is_low))
+    return new_hit(mut vm, hit, NULL, face, NULL)
+}
+
+/// The name of the face on one side of an axis.
+pub fn face_name(axis: usize, is_low: bool) -> str {
+    return match (axis, is_low) {
+        (0, true) => "WEST",
+        (0, false) => "EAST",
+        (1, true) => "DOWN",
+        (1, false) => "UP",
+        (_, true) => "NORTH",
+        _ => "SOUTH",
+    }
+}
+
+//@ org/bukkit/util/BoundingBox.hashCode()I
+pub fn hash(vm: Vm, this: Ref) -> i32 ! Thrown {
+    let b = try bounds(vm, this)
+    var h = 1
+    for v in [b.max.0, b.max.1, b.max.2, b.min.0, b.min.1, b.min.2] {
+        h = h.wrapping_mul(31).wrapping_add(double_hash(v))
+    }
+    return h
+}
+
+//@ org/bukkit/util/BoundingBox.equals(Ljava/lang/Object;)Z
+pub fn equals(vm: Vm, this: Ref, other: Ref) -> bool ! Thrown {
+    if not vm.is_a(other, BOUNDING_BOX) {
+        return false
+    }
+    let a = try bounds(vm, this)
+    let b = try bounds(vm, other)
+    return a.min == b.min and a.max == b.max
+}
+
+//@ org/bukkit/util/BoundingBox.toString()Ljava/lang/String;
+pub fn to_string(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let b = try bounds(vm, this)
+    return vm.new_text("BoundingBox [minX={b.min.0}, minY={b.min.1}, minZ={b.min.2}, maxX={b.max.0}, maxY={b.max.1}, maxZ={b.max.2}]")
+}
+
+//@ org/bukkit/util/BoundingBox.clone()Lorg/bukkit/util/BoundingBox;
+//@ org/bukkit/util/BoundingBox.clone()Ljava/lang/Object;
+pub fn clone(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let b = try bounds(vm, this)
+    return new_box(mut vm, b)
+}
+
+const FIELDS: [str; 6] = ["minX", "minY", "minZ", "maxX", "maxY", "maxZ"]
+
+//@ org/bukkit/util/BoundingBox.serialize()Ljava/util/Map;
+pub fn serialize(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    let map = new_table(mut vm, LINKED_HASH_MAP, true)
+    for (i, name) in FIELDS.enumerate() {
+        let n = vm.peek_d(this, i)
+        let v = box_double(mut vm, n)
+        put_named(mut vm, map, name, v)
+    }
+    return map
+}
+
+//@ org/bukkit/util/BoundingBox.deserialize(Ljava/util/Map;)Lorg/bukkit/util/BoundingBox;
+pub fn deserialize(vm: mut Vm, map: Ref) -> Ref ! Thrown {
+    try vm.not_null(map)
+    var at = [0.0; 6]
+    for (k, v) in try pairs_of(mut vm, map) {
+        let key = try shown(mut vm, k)
+        for (i, name) in FIELDS.enumerate() {
+            if key == name {
+                at[i] = try double_value(vm, try vm.cast(v, NUMBER))
+            }
+        }
+    }
+    return try made(mut vm, (at[0], at[1], at[2]), (at[3], at[4], at[5]))
+}
+
+// Shapes: some boxes.
+
+/// A shape of boxes, six numbers each.
+pub fn new_shape(vm: mut Vm, boxes: List<f64>) -> Ref {
+    var out: List<Ref> = []
+    var i: usize = 0
+    while i + 6 <= boxes.len() {
+        let o = new_box(mut vm, Bounds { min: (boxes[i], boxes[i + 1], boxes[i + 2]), max: (boxes[i + 3], boxes[i + 4], boxes[i + 5]) })
+        out.push(o)
+        i += 6
+    }
+    let list = vm.new_list(out)
+    let o = vm.new_object(CRAFT_VOXEL_SHAPE)
+    vm.put_r(o, 0, list)
+    return o
+}
+
+//@ org/bukkit/util/VoxelShape.getBoundingBoxes()Ljava/util/Collection;
+pub fn get_boxes(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let all = try vm.get_r(this, 0)
+    var out: List<Ref> = []
+    for b in try elements(mut vm, all) {
+        let o = try clone(mut vm, b)
+        out.push(o)
+    }
+    return vm.new_list(out)
+}
+
+//@ org/bukkit/util/VoxelShape.overlaps(Lorg/bukkit/util/BoundingBox;)Z
+pub fn shape_overlaps(vm: mut Vm, this: Ref, other: Ref) -> bool ! Thrown {
+    try need(mut vm, other, "Other cannot be null")
+    let o = try bounds(vm, other)
+    let all = try vm.get_r(this, 0)
+    for b in try elements(mut vm, all) {
+        if (try bounds(vm, b)).overlaps(o) {
+            return true
+        }
+    }
+    return false
+}
+
+// What a ray hits. refs: where, the block, the face and the entity.
+
+/// A new one.
+pub fn new_hit(vm: mut Vm, at: Ref, block: Ref, face: Ref, entity: Ref) -> Ref {
+    let o = vm.new_object(RAY_TRACE_RESULT)
+    set_hit(mut vm, o, at, block, face, entity)
+    return o
+}
+
+fn set_hit(vm: mut Vm, o: Ref, at: Ref, block: Ref, face: Ref, entity: Ref) {
+    vm.put_r(o, 0, at)
+    vm.put_r(o, 1, block)
+    vm.put_r(o, 2, face)
+    vm.put_r(o, 3, entity)
+}
+
+// The place as the object keeps it, a vector of its own.
+fn kept(vm: mut Vm, at: Ref) -> Ref ! Thrown {
+    try need(mut vm, at, "Hit position is null!")
+    let place = try spot(vm, at)
+    return new_vector(mut vm, place)
+}
+
+//@ org/bukkit/util/RayTraceResult.<init>(Lorg/bukkit/util/Vector;)V
+pub fn init_hit(vm: mut Vm, this: Ref, at: Ref) ! Thrown {
+    let place = try kept(mut vm, at)
+    set_hit(mut vm, this, place, NULL, NULL, NULL)
+}
+
+//@ org/bukkit/util/RayTraceResult.<init>(Lorg/bukkit/util/Vector;Lorg/bukkit/block/BlockFace;)V
+pub fn init_hit_face(vm: mut Vm, this: Ref, at: Ref, face: Ref) ! Thrown {
+    let place = try kept(mut vm, at)
+    set_hit(mut vm, this, place, NULL, face, NULL)
+}
+
+//@ org/bukkit/util/RayTraceResult.<init>(Lorg/bukkit/util/Vector;Lorg/bukkit/block/Block;Lorg/bukkit/block/BlockFace;)V
+pub fn init_hit_block(vm: mut Vm, this: Ref, at: Ref, block: Ref, face: Ref) ! Thrown {
+    let place = try kept(mut vm, at)
+    set_hit(mut vm, this, place, block, face, NULL)
+}
+
+//@ org/bukkit/util/RayTraceResult.<init>(Lorg/bukkit/util/Vector;Lorg/bukkit/entity/Entity;)V
+pub fn init_hit_entity(vm: mut Vm, this: Ref, at: Ref, entity: Ref) ! Thrown {
+    let place = try kept(mut vm, at)
+    set_hit(mut vm, this, place, NULL, NULL, entity)
+}
+
+//@ org/bukkit/util/RayTraceResult.<init>(Lorg/bukkit/util/Vector;Lorg/bukkit/entity/Entity;Lorg/bukkit/block/BlockFace;)V
+pub fn init_hit_entity_face(vm: mut Vm, this: Ref, at: Ref, entity: Ref, face: Ref) ! Thrown {
+    let place = try kept(mut vm, at)
+    set_hit(mut vm, this, place, NULL, face, entity)
+}
+
+//@ org/bukkit/util/RayTraceResult.getHitPosition()Lorg/bukkit/util/Vector;
+pub fn hit_position(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let at = try spot(vm, try vm.get_r(this, 0))
+    return new_vector(mut vm, at)
+}
+
+//@ org/bukkit/util/RayTraceResult.getHitBlock()Lorg/bukkit/block/Block;
+pub fn hit_block(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, 1)
+}
+
+//@ org/bukkit/util/RayTraceResult.getHitBlockFace()Lorg/bukkit/block/BlockFace;
+pub fn hit_face(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, 2)
+}
+
+//@ org/bukkit/util/RayTraceResult.getHitEntity()Lorg/bukkit/entity/Entity;
+pub fn hit_entity(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, 3)
+}
+
+//@ org/bukkit/util/RayTraceResult.hashCode()I
+pub fn hit_hash(vm: mut Vm, this: Ref) -> i32 ! Thrown {
+    try vm.not_null(this)
+    var h = 1
+    for i in 0usize..4 {
+        let part = vm.peek_r(this, i)
+        let one = if part == NULL { 0 } else { try hash_of(mut vm, part) }
+        h = h.wrapping_mul(31).wrapping_add(one)
+    }
+    return h
+}
+
+//@ org/bukkit/util/RayTraceResult.equals(Ljava/lang/Object;)Z
+pub fn hit_equals(vm: mut Vm, this: Ref, other: Ref) -> bool ! Thrown {
+    if not vm.is_a(other, RAY_TRACE_RESULT) {
+        return false
+    }
+    for i in 0usize..4 {
+        let a = try vm.get_r(this, i)
+        let b = vm.peek_r(other, i)
+        if not (try same(mut vm, a, b)) {
+            return false
+        }
+    }
+    return true
+}
+
+//@ org/bukkit/util/RayTraceResult.toString()Ljava/lang/String;
+pub fn hit_text(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    var parts: List<String> = []
+    for i in 0usize..4 {
+        let part = vm.peek_r(this, i)
+        parts.push(try text_of(mut vm, part))
+    }
+    return vm.new_text("RayTraceResult [hitPosition={parts[0]}, hitBlock={parts[1]}, hitBlockFace={parts[2]}, hitEntity={parts[3]}]")
+}
