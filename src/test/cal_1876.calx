@@ -129,6 +129,8 @@ struct FileInstance {
     batch: bool
     sections: bool = false
     conflict_delta: bool = false
+    empty_presence: bool = false
+    log_reads: bool = false
     hold_read: Shared<Receiver<bool>>? = none
     die_at: u32 = 0
     fail_at: u32 = 0
@@ -167,14 +169,7 @@ impl FileInstance {
         self.writes += 1
         return self.writes == self.fail_at
     }
-}
-
-impl StorageInstance for FileInstance {
-    fn takes_sections(self) -> bool { return self.sections }
-
-    fn instance_fault(self) -> String? { return self.fault.copy() }
-
-    fn load_revision(mut self, kind: RecordKind, pos: ChunkPos) -> RevisionRead {
+    fn read_file_revision(mut self, kind: RecordKind, pos: ChunkPos) -> RevisionRead {
         check(self.fault == none, "a faulted instance was asked for {pos.x}")
         if pos.x == self.fault_x {
             self.fault = some("trapped at {pos.x}")
@@ -198,6 +193,19 @@ impl StorageInstance for FileInstance {
         for i in 0..revision.len() { revision[i] = bytes[i] }
         return RevisionRead.Found(revision, if bytes.len() == 16 { none } else { some(bytes[16..].copy()) })
     }
+}
+
+impl StorageInstance for FileInstance {
+    fn takes_sections(self) -> bool { return self.sections }
+
+    fn instance_fault(self) -> String? { return self.fault.copy() }
+
+    fn load_revision(mut self, kind: RecordKind, pos: ChunkPos) -> RevisionRead {
+        if self.log_reads {
+            self.call("load_revision {kind.folder()} {pos.x},{pos.z}")
+        }
+        return self.read_file_revision(kind, pos)
+    }
 
     fn write_revision(mut self, mutation: JournalWrite) -> String? {
         if mutation.sections != none { return self.write_revision_checked(mutation).problem() }
@@ -205,7 +213,7 @@ impl StorageInstance for FileInstance {
             if let nbt = mutation.nbt { return self.save(mutation.kind, [(mutation.pos, nbt.copy())])[0].copy() }
             return self.delete(mutation.kind, mutation.pos)
         }
-        match revision_step(self.load_revision(mutation.kind, mutation.pos), mutation) {
+        match revision_step(self.read_file_revision(mutation.kind, mutation.pos), mutation) {
             ok(false) => return none,
             err(e) => return some(e),
             ok(true) => {},
@@ -227,7 +235,7 @@ impl StorageInstance for FileInstance {
 
     fn write_revision_checked(mut self, mutation: JournalWrite) -> RevisionWrite {
         let entry = mutation.sections else return RevisionWrite.Failed(String("expected sections"))
-        let current = self.load_revision(mutation.kind, mutation.pos)
+        let current = self.read_file_revision(mutation.kind, mutation.pos)
         var state = match current {
             RevisionRead.Absent => SectionState(),
             RevisionRead.Sections(_, held) => held.copy(),
@@ -310,6 +318,10 @@ impl StorageInstance for FileInstance {
 
     // Not asked here: every chunk may be there, as a store that can't say answers.
     fn presence(mut self, kind: RecordKind, region: ChunkPos) -> List<u64> {
+        if self.empty_presence {
+            self.call("presence {kind.folder()} {region.x},{region.z}")
+            return [0u64; 16]
+        }
         return [0xFFFFFFFFFFFFFFFFu64; 16]
     }
 
@@ -2347,6 +2359,8 @@ struct LiveMutationFactory {
     case: String
     sections: bool = false
     conflict_delta: bool = true
+    empty_presence: bool = false
+    log_reads: bool = false
     hold_first: Shared<Receiver<bool>>? = none
     // The first instance's only.
     die_at: u32 = 0
@@ -2363,7 +2377,7 @@ impl InstanceFactory for LiveMutationFactory {
         let conflict = not self.made and self.sections and self.conflict_delta
         let first = not self.made
         self.made = true
-        return FileInstance { dir: "{self.case}/store/0", log: "{self.case}/live-calls", batch: false, sections: self.sections, conflict_delta: conflict, hold_read: hold, die_at: if first { self.die_at } else { 0u32 }, refuse_at: if first { self.refuse_at } else { 0u32 }, fault_at: if first { self.fault_at } else { 0u32 }, fault_x: self.fault_x }
+        return FileInstance { dir: "{self.case}/store/0", log: "{self.case}/live-calls", batch: false, sections: self.sections, conflict_delta: conflict, empty_presence: self.empty_presence, log_reads: self.log_reads, hold_read: hold, die_at: if first { self.die_at } else { 0u32 }, refuse_at: if first { self.refuse_at } else { 0u32 }, fault_at: if first { self.fault_at } else { 0u32 }, fault_x: self.fault_x }
     }
 }
 
@@ -2826,6 +2840,91 @@ fn live_section_batched_mutations(dir: String) {
     check(chunk_store.close() == none and stores.drain_rest().is_empty(), "batched section provider didn't close")
 }
 
+fn count_call(calls: List<String>, needle: String) -> usize {
+    var n = 0usize
+    for c in calls {
+        if c == needle { n += 1 }
+    }
+    return n
+}
+
+fn live_provider_caches_presence_and_revisions(dir: String) {
+    let case = "{dir}/live-provider-cache"
+    begun_world(case)
+    let folder = "{case}/world"
+    let pin = pin_first(folder.copy(), "test-store", 1)!
+    let dimension = String("minecraft:overworld")
+    let id = StoreId { world: pin.world.to_string(), dimension: dimension.copy() }
+    let source = LiveJournal.new("world", id.world.copy())
+    var setup = entity_log(case)
+    setup.prefix = String("entities-provider-minecraft_overworld")
+    setup.provider_records = true
+    var lines = List<Entry>()
+    let journal = LiveProviderJournal.open(setup, folder, dimension.copy(), source.copy(), mut lines)!
+    var owners = StoreOwners.new()
+    owners.set_call_bound_for_test(PATIENT_NS)
+    let factory = LiveMutationFactory {
+        case: case.copy(),
+        sections: true,
+        conflict_delta: false,
+        empty_presence: true,
+        log_reads: true,
+    }
+    var stores = owners.open_pinned(folder, pin.world, dimension.copy(), factory, journal)!
+    check(stores.open_provider(mut lines) == none, "cached provider open")
+    var chunk_store = stores.take(RecordKind.Chunk)!
+    var entity_store = stores.take(RecordKind.Entities)!
+    var poi_store = stores.take(RecordKind.Poi)!
+
+    // 1. Presence on an empty region caches absent bits so fresh section writes skip load_revision.
+    let bits = chunk_store.presence(ChunkPos { x: 0, z: 0 }, mut lines)
+    check(bits.len() == 16 and bits[0] == 0u64, "expected empty region presence bitmap")
+    var writes = List<(ChunkPos, List<u8>?)>()
+    for i in 0..8i32 {
+        var state = SectionState()
+        state.sections.insert(0, [u8.wrap(i + 1); 64])
+        writes.push((pos_at(i), some(state.encode_snapshot()!)))
+    }
+    check(chunk_store.write_owned(writes, 1, mut lines).all_written(), "cached fresh section saves failed: {lines}")
+    let calls1 = calls_in("{case}/live-calls")
+    check(count_call(calls1, String("presence region 0,0")) == 1, "expected 1 presence call: {calls1}")
+    for i in 0..8i32 {
+        check(count_call(calls1, "load_revision region {i},0") == 0, "fresh section save {i} redundantly called load_revision: {calls1}")
+    }
+
+    // 2. After an Entities write, subsequent updates and deletes reuse the cached revision.
+    let epos = pos_at(10)
+    check(entity_store.write([(epos, some(entities(epos, "v1")))], 2, mut lines).all_written(), "first entity save failed: {lines}")
+    let calls2 = calls_in("{case}/live-calls")
+    let after_first = count_call(calls2, String("load_revision entities 10,0"))
+    check(after_first == 1, "expected 1 initial load_revision for entities 10,0, got {after_first}: {calls2}")
+    check(entity_store.write([(epos, some(entities(epos, "v2")))], 3, mut lines).all_written(), "second entity save failed: {lines}")
+    check(entity_store.write([(epos, none)], 4, mut lines).all_written(), "entity delete failed: {lines}")
+    let calls3 = calls_in("{case}/live-calls")
+    check(count_call(calls3, String("load_revision entities 10,0")) == after_first, "cached entity update/delete redundantly called load_revision: {calls3}")
+    match entity_store.read_revision(epos, mut lines) {
+        RevisionRead.Found(_, none) => {},
+        got => panic("expected entity tombstone after cached delete, got {got}"),
+    }
+
+    // 3. An absent POI load caches absence so the subsequent first POI write skips load_revision.
+    let ppos = pos_at(5)
+    check(poi_store.read_revision(ppos, mut lines) == RevisionRead.Absent, "expected absent POI")
+    let calls4 = calls_in("{case}/live-calls")
+    let poi_reads_before = count_call(calls4, String("load_revision poi 5,0"))
+    check(poi_reads_before == 1, "expected 1 explicit POI read_revision, got {poi_reads_before}")
+    let poi_tag = compound([("DataVersion", Tag.Int(DATA_VERSION)), ("Sections", compound([]))])
+    let poi_bytes = encode_tag(poi_tag, Compression.Deflate)
+    check(poi_store.write([(ppos, some(poi_bytes))], 5, mut lines).all_written(), "first POI save failed: {lines}")
+    let calls5 = calls_in("{case}/live-calls")
+    check(count_call(calls5, String("load_revision poi 5,0")) == poi_reads_before, "first POI save after absent load redundantly called load_revision: {calls5}")
+
+    check(chunk_store.close() == none, "chunk store close failed")
+    check(entity_store.close() == none, "entity store close failed")
+    check(poi_store.close() == none, "poi store close failed")
+    check(stores.drain_rest().is_empty(), "leftover stores after close")
+}
+
 pub fn main() {
     if let mode = variable("CAL_1876_CHILD") {
         child(mode)
@@ -2839,6 +2938,7 @@ pub fn main() {
     live_provider_mutations(dir.copy(), true)
     live_provider_batched_mutations(dir.copy())
     live_section_batched_mutations(dir.copy())
+    live_provider_caches_presence_and_revisions(dir.copy())
     provider_batch_failures(dir.copy())
     provider_batch_cut_off(dir.copy())
     section_provider_recovery(dir.copy())
