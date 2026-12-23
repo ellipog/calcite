@@ -235,7 +235,7 @@ calx rig/runner/sessions.calx --compare-only --show 0
 
 `--config-file FILE` names the configurations in a file, one a line, and `--jobs N` runs N at once. `--server-bin` and `--bot-bin` use a Calcite and a bot already built. `--per-config-dir DIR` writes each configuration's output to a file of its own there as it finishes, and `--done-file FILE` adds a line to FILE for each (CAL-1429).
 
-`--setting NAME=VALUE`, given once for each, puts that line at the end of Calcite's `calcite.properties`, so any session can run with a setting that's off by default, such as `--setting parallel-regions=true` (CAL-2988). Vanilla's side is the same with it as without, so its cached recordings still count.
+`--setting NAME=VALUE`, given once for each, puts that line at the end of Calcite's `calcite.properties`, so any session can run with a setting other than its default, such as `--setting parallel-regions=false` (CAL-2988). Vanilla's side is the same with it as without, so its cached recordings still count.
 
 #### What both servers are given
 
