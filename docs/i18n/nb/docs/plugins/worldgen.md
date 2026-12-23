@@ -50,7 +50,7 @@ Foreløpig kan du bare erstatte operasjonene for spawnposisjon og strukturoppsla
 
 For `structure_starts` returnerer en erstatning en NBT-liste med strukturstarter i lagringsformat via `invocation_output`. Er én start ugyldig, avvises hele resultatet med en advarsel. Vanilla brukes bare på uttrykkelig forespørsel. Avspilling bruker resultatet fra opptaket uten å kalle leverandøren. Når verdenen lastes inn igjen, leses startene uendret.
 
-Flere arbeidstråder kjører kall samtidig, så leverandøren må ikke beholde tilstand mellom kall. Alt en chunk trenger, kommer fra trinnet, seeden og chunkens egne seksjoner. Mislykkede kall og kjørefeil teller mot pluginens feilgrense. Slås pluginen av, genereres senere chunker av neste registrerte leverandør eller vanilla.
+Flere arbeidstråder kjører kall samtidig, så leverandøren må ikke beholde tilstand mellom kall. Alt en chunk trenger, kommer fra trinnet, seedet og chunkens egne seksjoner. Mislykkede kall og kjørefeil teller mot pluginens feilgrense. Slås pluginen av, genereres senere chunker av neste registrerte leverandør eller vanilla.
 
 ## Arbeiderbuffer {#worker-cache}
 
@@ -95,7 +95,7 @@ Bare `WorldgenCtx` har disse kallene. Kaller du dem via ABI-et fra et annet virk
 | Kall | Resultat | Regler og feil |
 | --- | --- | --- |
 | `worldgen_stage()` | En `StageInfo` med handlet til verdenen, dimensjonstypen, `chunk_x`, `chunk_z`, verdensverdiene `min_y` og `height` samt `stage`. | |
-| `worldgen_seed()` | En `u64`-seed basert på verdensseeden, pluginens ID, chunken og trinnet. Den er lik hver gang chunken genereres. | |
+| `worldgen_seed()` | Et `u64`-seed basert på verdensseedet, pluginens ID, chunken og trinnet. Det er likt hver gang chunken genereres. | |
 | `worldgen_raw_seed()` | Det opprinnelige verdensseedet (`i64`). Vanilla-dimensjoner deler det. Dynamiske verdener bruker seedet som ble gitt til `world_create`. | |
 | `worldgen_section_read(section_y)` | En `ChunkSection` med 4 096 blokktilstands-ID-er på indeks `(y * 16 + z) * 16 + x`, 64 biom-ID-er og antall blokker som ikke er luft. `section_y` er seksjonsindeksen, altså blokkens Y-koordinat delt på 16. | `bad_argument` for en seksjon utenfor verdenen. |
 | `worldgen_section_write(section_y, section)` | Ingenting. Hosten teller `non_air` på nytt. | `bad_argument` for en seksjon utenfor verdenen eller en ukjent tilstands- eller biom-ID. `bad_layout` hvis `states` eller `biomes` har feil lengde eller `reserved` ikke er 0. |

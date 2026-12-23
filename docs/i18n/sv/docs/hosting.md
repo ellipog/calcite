@@ -352,7 +352,7 @@ Om den ursprungliga lagringen är borta för gott, återställ en matchande säk
 | --- | --- | --- |
 | `rescue-journal` | `true` | `false` stänger av journalen, och en krasch förlorar det som vanillas gör |
 | `rescue-interval-ticks` | 5 | Tickar mellan journalens skrivningar, från 1 till 1200. 5 är en kvarts sekund |
-| `rescue-journal-max-mb` | 256 | Storlek i MiB som gör att journalen komprimeras till varje fils och chunks senaste kopia, från 16 till 65536 |
+| `rescue-journal-max-mb` | 256 | Storlek i MiB som gör att journalen komprimeras till varje fils och chunks senaste kopia, från 16 till 65536. Tills det är klart kan den ta ungefär dubbelt så mycket plats på disken, och mer om det misslyckas |
 
 Vad det kostar, mätt med 20 bottar som går och några chunkar som ändras varje sekund: med standardvärdet en kvarts sekund ungefär 110 KiB/s skrivet och 3,5 synkningar per sekund; med en sekund (`rescue-interval-ticks=20`) ungefär 45 KiB/s och 1 synkning. Varje skrivning tar ungefär en millisekund av serverns tick med standardvärdet och 20 spelare, och ungefär 5 med en sekund, där den håller mer. Med 100 spelare på 8 platser blir det ungefär 2,8 MiB/s och 4 synkningar per sekund med standardvärdet, och varje skrivning tar ungefär 3 millisekunder av en tick. Chunkar sparas till världen när vanilla sparar dem, och var och en skrivs till disken när journalens nästa skrivning gör det, oftast inom en kvarts sekund, så världen ligger aldrig före journalen.
 

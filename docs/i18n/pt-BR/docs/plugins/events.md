@@ -514,7 +514,7 @@ Execute `/reload` depois de editar o arquivo. Se a recarga for bem-sucedida, um 
 
 `"redstone_change"` usa o orçamento do tick na região do pó de redstone, antes que qualquer um dos dois avaliadores aplique uma mudança de potência. As alterações em `new_power` são limitadas ao intervalo de 0 a 15 e afetam o pó que recebe o sinal. Outros componentes de redstone não disparam esse evento.
 
-Um plugin com `whole_world` pode ler o NBT dos jogadores nos dois. Se uma criatura ou outra entidade provocar um deles, por exemplo ao pisar em uma placa de pressão, esse NBT não inclui o que um jogador monta nem as pérolas de ender dele.
+Um plugin com `whole_world` alcança nos dois os blocos e entidades de todos os mundos, e o NBT e os inventários dos jogadores. Quando uma entidade provoca um deles de outra forma que não com uma placa de pressão ou um fio de armadilha, como uma flecha em um botão de madeira ou uma ovelha que come grama, pode ser que os jogadores sejam as únicas entidades que ele pode ler. Nesse caso `entities_in_box` devolve `wrong_phase` e a leitura pelo identificador, `stale_handle`, e o NBT dos jogadores não inclui o que eles montam nem as pérolas de ender deles.
 
 `"weather_change"` roda na instância global com o orçamento de tick do servidor antes de a chuva ou o trovão mudar pelo ciclo do clima, por um comando, pelas configurações de mundo de um plugin ou pelo sono. Cancelar mantém os indicadores anteriores; o ciclo natural ainda avança seus temporizadores e consome os mesmos valores aleatórios. `raining` e `thundering` podem ser editados. Mudanças só nos temporizadores não disparam o evento.
 

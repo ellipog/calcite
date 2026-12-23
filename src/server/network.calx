@@ -99,7 +99,7 @@ import plugin.abi_v1.{WorldBorderState}
 import plugin.host.{Fare, PacketFx}
 import plugin.abi_v1.{Vec3 as AbiVec3}
 import plugin.host.{InventoryChange, InventoryGrant, MAX_TRANSFER_HOST, PLAYER_SLOTS, PlayerItems, VirtualInventoryOpen, VirtualMenu, VirtualMenuOp, player_slot_id}
-import plugin.host.{BlockWrite, EntityAction, EntityDraws, EntityNbtRead, EntityOrder, LentChunks, LentPlayers, LentRegionEntities, LentWorlds, MOB_HANDLE_GENERATION, MobBlocks, MobCall, MobLayer, MobView, SpawnOrder, TerrainRequest, TerrainTicket, mob_handle}
+import plugin.host.{BlockWrite, EntityAction, EntityDraws, EntityNbtRead, EntityOrder, LentChunks, LentPlayers, LentRegionEntities, LentWorlds, MOB_HANDLE_GENERATION, MobBlocks, MobCall, MobLayer, MobView, SpawnOrder, TerrainRequest, TerrainTicket, WholeReads, mob_handle}
 import plugin.abi_v1.{BlockBox, BlockPos as PluginBlockPos, ChunkSection, BLOCK_UPDATE_CLIENTS}
 import plugin.worldgen_selection.{WORLDGEN_LOCATE, WORLDGEN_SPAWN}
 import plugin.abi_v1.{CALL_KIND_PROVIDER, HANDLE_PROVIDER, PROVIDER_AUTH_OP_LOGIN, PROVIDER_MOB_AI_OP_ACT, PROVIDER_MOB_AI_OP_GOAL, PROVIDER_MOB_AI_OP_SENSE}
@@ -276,7 +276,7 @@ import server.crash_keeper.{Flush, Keep, ServerLoad}
 import server.light_service.{LightProbe}
 import server.quarantine.{Held as QuarantineHeld, QUARANTINE_FILE, Quarantine, describe as describe_held, describe_in as describe_held_in, entity_file}
 import server.player_save.{PlayerSaveSnap}
-import server.saving.{SETTLE_NANOS, Save, Saving, WRITERS as SAVE_WRITERS}
+import server.saving.{SETTLE_NANOS, Save, Saving, StoreReaders, WRITERS as SAVE_WRITERS}
 import storage.pin.{pin_read}
 import storage.world_templates.{is_managed as managed_anvil, lifecycle as world_folder_lifecycle, mark_managed, publish as publish_template, recover_world, stage_template}
 import storage.rescue.{JournalSetup, LiveJournal, remove_journals}
@@ -2946,11 +2946,6 @@ impl LentWorlds for LentLevels {
 // The most bytes a page of a world's changes or an edit's undo takes.
 const PLUGIN_PAGE: usize = 1048576
 
-unsafe fn entities_slot_at(base: u64, dim: usize) -> Box<Box<LevelEntities?>?> {
-    let cell: [u64; 1] = [base]
-    return unsafe { cell.as_ptr().cast<*(Box<LevelEntities?>?)>().read().add(dim).to_box() }
-}
-
 fn resolve_entity_kind(name: String, builtin: i32?, custom_entities: Shared<PluginRegistries>?) -> u32? {
     if let k = builtin { return some(u32.wrap(k)) }
     let types = custom_entities else return none
@@ -3073,9 +3068,11 @@ fn in_entity_box(box: BlockBox, x: f64, y: f64, z: f64) -> bool {
     return bx >= box.min_x and bx <= box.max_x and by >= box.min_y and by <= box.max_y and bz >= box.min_z and bz <= box.max_z
 }
 
+/// The entities of the worlds as a plugin's call reads them, of the network at `network`: a level's own
+/// are found as the call asks, as they're with the level while it writes blocks (CAL-3041).
 struct LentEntities {
-    entities_at: u64
-    entities_count: usize
+    network: u64
+    count: usize
     worlds: Shared<List<(u64, String)>>
     owners: Shared<Owners>? = none
     items: Shared<ItemCodecs>? = none
@@ -3086,49 +3083,38 @@ struct LentEntities {
 }
 
 impl LentEntities {
-    fn of(entities: List<Box<LevelEntities?>?>, worlds: Shared<List<(u64, String)>>, owners: Shared<Owners>?, items: Shared<ItemCodecs>?, custom_entities: Shared<PluginRegistries>?, world_filter: u64 = 0) -> LentEntities {
-        return LentEntities {
-            entities_at: unsafe { u64(entities.as_ptr().addr()) },
-            entities_count: entities.len(),
-            worlds: worlds.copy(),
-            owners: owners.copy(),
-            items: items.copy(),
-            custom_entities: custom_entities.copy(),
-            world_filter: world_filter,
-        }
+    // Where the entities of world `dim` are now, for `level_entities_at`; 0 where they aren't at hand.
+    fn place(self, dim: usize) -> u64 {
+        let network = unsafe { network_at(self.network) }
+        let at = network.value.entities_from(dim)
+        unsafe { _ = network.into_ptr() }
+        return at
     }
 
     fn entity_in_dim(self, dim: usize, world: u64, id: i32) -> EventEntity? {
-        if dim >= self.entities_count { return none }
-        let slot = unsafe { entities_slot_at(self.entities_at, dim) }
-        var found: EventEntity? = none
-        if let bx = slot.value {
-            if let es = bx.value {
-                found = event_entity_of(es, dim, world, id, self.owners, self.items, self.custom_entities)
-            }
-        }
-        unsafe { _ = slot.into_ptr() }
+        let at = self.place(dim)
+        if at == 0 { return none }
+        let es = unsafe { level_entities_at(at) }
+        let found = event_entity_of(es.value, dim, world, id, self.owners, self.items, self.custom_entities)
+        unsafe { _ = es.into_ptr() }
         return found
     }
 
     fn nbt_in_dim(self, dim: usize, id: i32) -> EntityNbtRead {
-        if dim >= self.entities_count { return EntityNbtRead.Missing }
-        var slot = unsafe { entities_slot_at(self.entities_at, dim) }
+        let at = self.place(dim)
+        if at == 0 { return EntityNbtRead.Missing }
+        var es = unsafe { level_entities_at(at) }
         var found = EntityNbtRead.Missing
-        if let bx = mut slot.value {
-            if let live = mut bx.value {
-                if let (_, name, _, _, _) = live.list.interaction_entity(id) {
-                    let builtin = if let codecs = self.items { codecs.value.builtin_id("entity_type", name.copy()) } else { none }
-                    if resolve_entity_kind(name, builtin, self.custom_entities.copy()) != none {
-                        found = match live.list.saved_without_id(id) {
-                            some(tag) => EntityNbtRead.Value(tag),
-                            none => EntityNbtRead.Empty,
-                        }
-                    }
+        if let (_, name, _, _, _) = es.value.list.interaction_entity(id) {
+            let builtin = if let codecs = self.items { codecs.value.builtin_id("entity_type", name.copy()) } else { none }
+            if resolve_entity_kind(name, builtin, self.custom_entities.copy()) != none {
+                found = match es.value.list.saved_without_id(id) {
+                    some(tag) => EntityNbtRead.Value(tag),
+                    none => EntityNbtRead.Empty,
                 }
             }
         }
-        unsafe { _ = slot.into_ptr() }
+        unsafe { _ = es.into_ptr() }
         return found
     }
 }
@@ -3142,18 +3128,16 @@ impl LentRegionEntities for LentEntities {
         if not handle.is(HANDLE_ENTITY) or handle.generation() != MOB_HANDLE_GENERATION { return none }
         let id = i32.wrap(handle.index())
         var found: Uuid? = none
-        for dim in 0..self.entities_count.min(self.worlds.value.len()) {
+        for dim in 0..self.count {
             if self.worlds.value[dim].0 == 0 or found != none { continue }
-            let slot = unsafe { entities_slot_at(self.entities_at, dim) }
-            if let bx = slot.value {
-                if let es = bx.value {
-                    let whole = if let (dragon, _) = es.list.part_of(id) { dragon } else { id }
-                    if let u = es.list.uuid_of(whole) {
-                        if es.list.id_with_uuid(u) == some(whole) { found = some(Uuid.new(u.0, u.1)) }
-                    }
-                }
+            let at = self.place(dim)
+            if at == 0 { continue }
+            let es = unsafe { level_entities_at(at) }
+            let whole = if let (dragon, _) = es.value.list.part_of(id) { dragon } else { id }
+            if let u = es.value.list.uuid_of(whole) {
+                if es.value.list.id_with_uuid(u) == some(whole) { found = some(Uuid.new(u.0, u.1)) }
             }
-            unsafe { _ = slot.into_ptr() }
+            unsafe { _ = es.into_ptr() }
         }
         return found
     }
@@ -3163,17 +3147,15 @@ impl LentRegionEntities for LentEntities {
             if u64.wrap(id.most) == s.snapshot.uuid_most and u64.wrap(id.least) == s.snapshot.uuid_least { return some((d, mth_floor(s.snapshot.x) >> 4, mth_floor(s.snapshot.z) >> 4)) }
         }
         var found: (usize, i32, i32)? = none
-        for dim in 0..self.entities_count.min(self.worlds.value.len()) {
+        for dim in 0..self.count {
             if self.worlds.value[dim].0 == 0 or found != none { continue }
-            let slot = unsafe { entities_slot_at(self.entities_at, dim) }
-            if let bx = slot.value {
-                if let es = bx.value {
-                    if let entity = es.list.id_with_uuid((id.most, id.least)) {
-                        if let (x, z) = es.list.entity_chunk(entity) { found = some((dim, x, z)) }
-                    }
-                }
+            let at = self.place(dim)
+            if at == 0 { continue }
+            let es = unsafe { level_entities_at(at) }
+            if let entity = es.value.list.id_with_uuid((id.most, id.least)) {
+                if let (x, z) = es.value.list.entity_chunk(entity) { found = some((dim, x, z)) }
             }
-            unsafe { _ = slot.into_ptr() }
+            unsafe { _ = es.into_ptr() }
         }
         return found
     }
@@ -3185,7 +3167,7 @@ impl LentRegionEntities for LentEntities {
         let handle = AbiHandle { raw: raw }
         if not handle.is(HANDLE_ENTITY) or handle.generation() != MOB_HANDLE_GENERATION { return none }
         let id = i32.wrap(handle.index())
-        let limit = self.entities_count.min(self.worlds.value.len())
+        let limit = self.count
         if region_world != 0 and (self.world_filter == 0 or self.world_filter == region_world) {
             for dim in 0..limit {
                 if self.worlds.value[dim].0 == region_world {
@@ -3210,7 +3192,7 @@ impl LentRegionEntities for LentEntities {
         let handle = AbiHandle { raw: raw }
         if not handle.is(HANDLE_ENTITY) or handle.generation() != MOB_HANDLE_GENERATION { return EntityNbtRead.Missing }
         let id = i32.wrap(handle.index())
-        let limit = self.entities_count.min(self.worlds.value.len())
+        let limit = self.count
         if region_world != 0 and (self.world_filter == 0 or self.world_filter == region_world) {
             for dim in 0..limit {
                 if self.worlds.value[dim].0 == region_world {
@@ -3244,7 +3226,7 @@ impl LentRegionEntities for LentEntities {
         }
         let handle = AbiHandle { raw: raw }
         if not handle.is(HANDLE_ENTITY) or handle.generation() != MOB_HANDLE_GENERATION { return none }
-        for dim in 0..self.entities_count.min(self.worlds.value.len()) {
+        for dim in 0..self.count {
             let w = self.worlds.value[dim].0
             if w == 0 { continue }
             if let ev = self.entity_in_dim(dim, w, i32.wrap(handle.index())) { return some(ev) }
@@ -3258,7 +3240,7 @@ impl LentRegionEntities for LentEntities {
         }
         let handle = AbiHandle { raw: raw }
         if not handle.is(HANDLE_ENTITY) or handle.generation() != MOB_HANDLE_GENERATION { return EntityNbtRead.Missing }
-        for dim in 0..self.entities_count.min(self.worlds.value.len()) {
+        for dim in 0..self.count {
             if self.worlds.value[dim].0 == 0 { continue }
             let res = self.nbt_in_dim(dim, i32.wrap(handle.index()))
             match res {
@@ -3274,27 +3256,25 @@ impl LentRegionEntities for LentEntities {
             if u64.wrap(id.most) == s.snapshot.uuid_most and u64.wrap(id.least) == s.snapshot.uuid_least { return some(s.snapshot.entity) }
         }
         var found: u64? = none
-        for dim in 0..self.entities_count.min(self.worlds.value.len()) {
+        for dim in 0..self.count {
             if self.worlds.value[dim].0 == 0 or found != none { continue }
-            let slot = unsafe { entities_slot_at(self.entities_at, dim) }
-            if let bx = slot.value {
-                if let es = bx.value {
-                    if let entity = es.list.id_with_uuid((id.most, id.least)) { found = some(mob_handle(entity)) }
-                }
-            }
-            unsafe { _ = slot.into_ptr() }
+            let at = self.place(dim)
+            if at == 0 { continue }
+            let es = unsafe { level_entities_at(at) }
+            if let entity = es.value.list.id_with_uuid((id.most, id.least)) { found = some(mob_handle(entity)) }
+            unsafe { _ = es.into_ptr() }
         }
         return found
     }
 
     fn in_world_box(self, dim: usize, box: BlockBox, out: mut List<EntitySnapshot>) {
-        if dim >= self.entities_count or dim >= self.worlds.value.len() or self.worlds.value[dim].0 == 0 { return }
+        if dim >= self.count or self.worlds.value[dim].0 == 0 { return }
         self.push_in_box(dim, box, none, mut out)
     }
 
     fn in_box(self, dim: usize, region: u32, region_world: u64, box: BlockBox, out: mut List<EntitySnapshot>) {
         if self.world_filter != 0 and self.world_filter != region_world { return }
-        if dim >= self.entities_count or dim >= self.worlds.value.len() { return }
+        if dim >= self.count { return }
         let world = self.worlds.value[dim].0
         if world == 0 or world != region_world { return }
         self.push_in_box(dim, box, some(region), mut out)
@@ -3307,13 +3287,11 @@ impl LentEntities {
         if let (s, d, _) = self.striker {
             if d == dim and (region == none or some(s.region) == region) and in_entity_box(box, s.snapshot.x, s.snapshot.y, s.snapshot.z) { out.push(s.snapshot) }
         }
-        let slot = unsafe { entities_slot_at(self.entities_at, dim) }
-        if let bx = slot.value {
-            if let es = bx.value {
-                event_entities_in(es, dim, region, self.worlds.value[dim].0, box, self.owners, self.items, self.custom_entities, mut out)
-            }
-        }
-        unsafe { _ = slot.into_ptr() }
+        let at = self.place(dim)
+        if at == 0 { return }
+        let es = unsafe { level_entities_at(at) }
+        event_entities_in(es.value, dim, region, self.worlds.value[dim].0, box, self.owners, self.items, self.custom_entities, mut out)
+        unsafe { _ = es.into_ptr() }
     }
 }
 
@@ -3567,6 +3545,7 @@ fn take_players(host: mut PluginHost) {
 // Takes back what a call in the middle of a turn or a step was lent, but the players, which the step
 // may have lent for its own calls too, `take_players`.
 fn unbind_mob_ai(host: mut PluginHost) {
+    host.bindings.whole_reads = none
     host.bindings.blocks = none
     host.bindings.levels = none
     host.bindings.in_level = false
@@ -3802,7 +3781,8 @@ fn turn_asked(turn: mut GoalTurn, frame: CombatFrame, d: usize, here: u64, mob: 
         let network = unsafe { network_at(turn.network) }
         levels = LentLevels.of(network.value.levels)
         levels.active = some((d, here))
-        rest = some(LentEntities.of(network.value.entities, frame.worlds, owners, frame.codecs, frame.custom_entities))
+        let count = network.value.entities.len().min(frame.worlds.value.len())
+        rest = some(LentEntities { network: turn.network, count: count, worlds: frame.worlds.copy(), owners: owners.copy(), items: frame.codecs.copy(), custom_entities: frame.custom_entities.copy() })
         unsafe { _ = network.into_ptr() }
     }
     let entities = TurnEntities { rest: rest, at: turn.entities, by: by, mob: mob, d: d, subject: subject, owners: owners.copy(), items: frame.codecs.copy(), custom_entities: frame.custom_entities.copy() }
@@ -3984,10 +3964,12 @@ impl RuleCaller {
         return levels
     }
 
-    // The players whose NBT an event's handlers in the server scope may read. None here may read an
-    // inventory, so what's been put in those doesn't matter (CAL-2911).
-    fn players(self) -> PlayersNow {
-        return PlayersNow { network: self.network, put: List<InventoryChange>(), alone: self.turn }
+    // The players as an event's handlers in the server scope read them, with what `host` has waiting for
+    // their inventories (CAL-2911).
+    fn players(self, host: PluginHost) -> PlayersNow {
+        var put = host.inventory_changes.copy()
+        put.extend(host.kept_inventory.copy())
+        return PlayersNow { network: self.network, put: put, alone: self.turn }
     }
 }
 
@@ -4042,6 +4024,22 @@ impl BlockRuleCalls for RuleCaller {
     }
 }
 
+// Lends the calls in the server scope, where a plugin has them, what a region's call can't read in the
+// events of the blocks' rules (CAL-3040): the other worlds, the entities of every world and the
+// players' inventories. No entity can be read where the level's own are out of reach, as an answer
+// without them would be wrong.
+fn lend_whole_reads(dr: mut Driver, c: RuleCaller, here: u64) {
+    if not dr.host.whole_world() { return }
+    if dr.host.bindings.players == none { dr.host.bindings.players = some(c.players(dr.host)) }
+    let network = unsafe { network_at(c.network) }
+    let count = network.value.entities.len().min(c.frame.worlds.value.len())
+    let custom = network.value.world.custom_entities.copy()
+    let away = network.value.entities_from(c.d) == 0
+    unsafe { _ = network.into_ptr() }
+    let entities = LentEntities { network: c.network, count: count, worlds: c.frame.worlds.copy(), owners: c.frame.owners.copy(), items: dr.host.bindings.items.copy(), custom_entities: custom }
+    dr.host.bindings.whole_reads = some(WholeReads { levels: c.terrain_levels(here), entities: if away { none } else { some(entities) }, inventories: Shared(List<PlayerItems>()) })
+}
+
 fn dispatch_block_physics(dr: mut Driver, c: RuleCaller, here: u64, pos: BlockPos, state: u32, origin: BlockPos) -> bool {
     if dr.host.bindings.service_ctx != 0 { return false }
     let world = c.frame.worlds.value[c.d].0
@@ -4064,7 +4062,7 @@ fn dispatch_block_physics(dr: mut Driver, c: RuleCaller, here: u64, pos: BlockPo
     dr.host.bindings.profiles = some(c.frame.profiles.copy())
     // A piston's step has lent its own calls the players already, and calls it again after this.
     let lent = dr.host.bindings.players != none
-    if not lent { dr.host.bindings.players = some(c.players()) }
+    lend_whole_reads(mut dr, c, here)
     let client = dr.host.client
     dr.host.client = 0
     let outcome = dr.host.dispatch_fields(EVENT_BLOCK_PHYSICS, SCOPE_REGION, input)
@@ -4096,7 +4094,7 @@ fn dispatch_redstone_change(dr: mut Driver, c: RuleCaller, here: u64, pos: Block
     dr.host.bindings.profiles = some(c.frame.profiles.copy())
     // A piston's step has lent its own calls the players already, and calls it again after this.
     let lent = dr.host.bindings.players != none
-    if not lent { dr.host.bindings.players = some(c.players()) }
+    lend_whole_reads(mut dr, c, here)
     let client = dr.host.client
     dr.host.client = 0
     let outcome = dr.host.dispatch_fields(EVENT_REDSTONE_CHANGE, SCOPE_REGION, input)
@@ -17194,7 +17192,8 @@ impl Network {
     }
 
     // Where the entities of the level `d` are, for `level_entities_at`: in `entities`, or with the
-    // level while it writes blocks, `NavigationNotice`; 0 where they're out (CAL-2911).
+    // level while it writes blocks, `NavigationNotice`, or where it says they're out to,
+    // `Level.entities_out`; 0 where they're out of reach (CAL-2911).
     fn entities_from(self, d: usize) -> u64 {
         if d >= self.entities.len() { return 0 }
         if let held = self.entities[d] {
@@ -17202,7 +17201,7 @@ impl Network {
             return entities_address(es)
         }
         if let (at, _) = self.levels[d].navigation_notice { return notice_entities(at) }
-        return 0
+        return self.levels[d].entities_out
     }
 
     fn player_save_snap(self, con: Connection, id: Uuid) -> PlayerSaveSnap {
@@ -17616,6 +17615,7 @@ impl Network {
         }
         // Counted only where there is one, as entity chunks saved later wait for the batch after it.
         if saves.is_empty() { return }
+        self.levels[d].batched(batch_seq)
         self.journal_batches = batch_seq
         if not self.hand_batch(saves, [], batch_seq) { return }
         if let s = mut self.saving { s.settle_providers(0) }
@@ -17916,6 +17916,7 @@ impl Network {
             for (pos, tag) in pois {
                 saves.push(Save.Poi("{folder}/poi", pos, tag.copy()))
             }
+            self.levels[d].batched(batch_seq)
         }
         if drain_all and self.journal_in == 0 {
             self.journal_in = self.journal_every
@@ -18187,6 +18188,7 @@ impl Network {
                     es.journal_unloaded.insert(k, (pos, tag, keep_seq))
                 }
             }
+            if let jobs = mut es.jobs { jobs.batched(batch_seq) }
             cap_journal_unloaded(mut es.journal_unloaded, JOURNAL_UNLOADED_MAX)
         }
         self.put_entities_box_inner(d, es_bx, false)
@@ -19155,6 +19157,7 @@ impl Network {
         let registries = self.world.registries.copy() else return
         var items = ItemCodecs.new(registries)
         items.set_language(self.lang.copy())
+        self.share_item_defaults(mut items)
         self.levels[d].shared_items = some(Shared(items))
     }
 
@@ -37509,7 +37512,8 @@ impl Network {
         self.bind_plugin_items()
         let items = if let d = self.driver.value { d.host.bindings.items.copy() } else { none }
         if self.whole_world() { self.bind_world_state() }
-        return LentEntities.of(self.entities, worlds, owners, items, self.world.custom_entities.copy(), world)
+        let count = self.entities.len().min(worlds.value.len())
+        return LentEntities { network: unsafe { u64(addr_of(mut self).addr()) }, count: count, worlds: worlds.copy(), owners: owners.copy(), items: items, custom_entities: self.world.custom_entities.copy(), world_filter: world }
     }
 
     // Whether the player `con` has been here since the server started, whose data may not have been
@@ -41710,7 +41714,9 @@ impl Network {
             level.world_seed = world_seed
             level.features = if self.level_data != none { self.world_features() } else { VANILLA_FEATURES }
             level.experimental_redstone = level.features & REDSTONE_EXPERIMENTS != 0
-            level.shared_items = some(Shared(ItemCodecs.new(self.world.registries.copy()!)))
+            var items = ItemCodecs.new(self.world.registries.copy()!)
+            self.share_item_defaults(mut items)
+            level.shared_items = some(Shared(items))
         }
         level.set_bounds(dim.min_y, dim.height, biome_seed)
         level.set_flat_light(dim.ground.light())
@@ -41830,9 +41836,17 @@ impl Network {
         var entities = self.take_entities(d)
         entities.list.journaling = true
         entities.shared_checkpoint = true
+        // What the batches take to the provider is read from the saves themselves till its store has
+        // them, as what the store has then is older (CAL-3017).
+        var readers = StoreReaders {}
+        if self.saving != none {
+            readers.chunks = self.levels[d].keep_unstored()
+            if let jobs = mut entities.jobs { readers.entities = some(jobs.keep_unstored()) }
+        }
         self.put_entities(d, entities)
         if let saving = mut self.saving {
             saving.provider(key.copy(), provider)
+            saving.read_by(key.copy(), readers)
             if let c = context {
                 let folder = "dimensions/{key.replace(":", "/")}/region"
                 saving.context(folder, c.copy())
@@ -41846,6 +41860,11 @@ impl Network {
         let key = self.world.dims[d].id.to_string()
         let context = self.world.dims[d].context.copy()
         self.share_provider(d, key, context, provider)
+    }
+
+    /// For a test: the rescue journal's next batch can't be written, so the journal fails (CAL-3017).
+    pub fn fail_journal_for_test(mut self) {
+        if let saving = mut self.saving { saving.fail_next_journal_sync() }
     }
 
     fn open_dynamic_anvil_journal(mut self, d: usize) {
@@ -54607,6 +54626,17 @@ impl Network {
         self.items = some(items)
     }
 
+    // Gives `items`, codecs of the world's registries, the default components the server's own have
+    // read, so what reads stacks with them doesn't read those from their JSON each time (CAL-2683).
+    // Where a reload changed the registries, the server's own must have been made anew before.
+    fn share_item_defaults(mut self, items: mut ItemCodecs) {
+        if self.items_ready() {
+            if let bound = self.items {
+                items.share_defaults(bound)
+            }
+        }
+    }
+
     // Whether players' items can be read and sent: the item codecs and their streams, made the
     // first time they're asked for, from the world's registries, which a test's world hasn't.
     fn items_ready(mut self) -> bool {
@@ -62612,7 +62642,9 @@ impl Network {
         self.refresh_entity_place_from(d, mut out.list)
         self.send_level_events(d)
         let lent_maps = self.maps_acquire(d)
+        self.levels[d].entities_out = entities_address(out)
         self.levels[d].press_plate(x, y, z, (all + players, living + players), by)
+        self.levels[d].entities_out = 0
         self.maps_release(d, lent_maps)
         for (cart, slots) in self.levels[d].take_carts_unpacked() {
             out.list.cart_unpacked(cart, slots)
@@ -62635,7 +62667,9 @@ impl Network {
         self.refresh_entity_place_from(d, mut out.list)
         self.send_level_events(d)
         let lent_maps = self.maps_acquire(d)
+        self.levels[d].entities_out = entities_address(out)
         self.levels[d].trip(x, y, z)
+        self.levels[d].entities_out = 0
         self.maps_release(d, lent_maps)
         for (cart, slots) in self.levels[d].take_carts_unpacked() {
             out.list.cart_unpacked(cart, slots)
@@ -94216,7 +94250,11 @@ impl Network {
             if not fresh {
                 if (unloading or (shared and not es.empty.contains(k))) and self.journal_every > 0 {
                     es.journal_unloaded.insert(k, (pos, none, 0u64))
-                    if not shared { cap_journal_unloaded(mut es.journal_unloaded, JOURNAL_UNLOADED_MAX) }
+                    if not shared {
+                        cap_journal_unloaded(mut es.journal_unloaded, JOURNAL_UNLOADED_MAX)
+                    } else if let jobs = mut es.jobs {
+                        jobs.hold_unstored(pos, none)
+                    }
                 }
                 if not es.empty.contains(k) {
                     es.empty.insert(k)
@@ -94239,16 +94277,21 @@ impl Network {
         let alone = counted == 0 and es.empty.contains(k) and not es.journal_unloaded.contains(k) and not es.journal_reloaded.contains(k)
         es.empty.remove(k)
         let encoded = write_entities(pos, some(tags))
-        if (shared or (unloading and not alone)) and self.journal_every > 0 {
-            es.journal_unloaded.insert(k, (pos, encoded.copy(), 0u64))
-            if not shared { cap_journal_unloaded(mut es.journal_unloaded, JOURNAL_UNLOADED_MAX) }
-        }
-        if not shared {
-            if let held = es.jobs.take() {
-                var jobs = held
-                jobs.write_gated(pos, encoded, entity_tick, if alone { 0u64 } else { need_seq })
-                es.jobs = some(jobs)
+        if shared {
+            if self.journal_every > 0 {
+                es.journal_unloaded.insert(k, (pos, encoded.copy(), 0u64))
+                if let jobs = mut es.jobs { jobs.hold_unstored(pos, encoded) }
             }
+            return (some(ids), none)
+        }
+        if unloading and not alone and self.journal_every > 0 {
+            es.journal_unloaded.insert(k, (pos, encoded.copy(), 0u64))
+            cap_journal_unloaded(mut es.journal_unloaded, JOURNAL_UNLOADED_MAX)
+        }
+        if let held = es.jobs.take() {
+            var jobs = held
+            jobs.write_gated(pos, encoded, entity_tick, if alone { 0u64 } else { need_seq })
+            es.jobs = some(jobs)
         }
         return (some(ids), none)
     }
@@ -127064,10 +127107,11 @@ impl Network {
             var t = if let merged = self.plugin_commands { merged.tree.copy() } else { full_tree_for(self.world_features()) }
             t.resources = self.resource_names()
             // Codecs of its own, for `item_stack` arguments to read with as the tree's shared.
-            if let r = self.world.registries {
+            if let r = self.world.registries.copy() {
                 if let merged = self.plugin_commands { merged.bind_resources(r.value, mut t) }
                 var items = ItemCodecs.new(r.copy())
                 items.set_language(self.lang.copy())
+                self.share_item_defaults(mut items)
                 t.items = some(Shared(items))
                 var loot = LootCodecs.new(r.copy())
                 loot.set_language(self.lang.copy())
@@ -127817,7 +127861,6 @@ impl Network {
         // What's made from the registries is made again from these: the commands, the item
         // codecs and the loot, which the levels share.
         self.commands = none
-        self.lend_items_anew()
         self.mob_kinds.clear()
         self.envs_lent.clear()
         self.cached_watery = none
@@ -127827,6 +127870,8 @@ impl Network {
             let items = codecs_of(registries.copy(), self.lang)
             self.install_item_codecs(items)
         }
+        // After those, whose default components they take (CAL-2683).
+        self.lend_items_anew()
         self.ready_loot = none
         self.refresh_station_loot()
         // The block and fluid tags bound again for natural spawning, random ticks, precipitation
@@ -176057,6 +176102,45 @@ fn plugin_inventory_reload() {
     server.reload_packs(source, repository, ["vanilla"])
     assert(server.items!.stack(repair, false) != none, "reloaded item tag")
     assert(server.driver.value!.host.bindings.items!.value.stack(repair, false) == server.items!.stack(repair, false), "plugins use the reloaded item tags")
+}
+
+// What a level reads its chunks' items with after a reload has the default components of the new
+// tags, not those the server read before it (CAL-2683). A chestplate's own don't read without the tag
+// of what repairs it, so it has no durability then. Reloads add the tag and take it away again.
+@test
+fn level_item_defaults_reload() {
+    let net = Net.new()!
+    let (network, _) = ticking_server(net)
+    var server = network
+    server.world.registries = some(Shared(Registries { synced: [], builtin: builtin_registries() }))
+    server.levels[0].shared_items = none
+    server.lend_items(0)
+    let plate = String("minecraft:iron_chestplate")
+    let durability = String("minecraft:max_damage")
+    assert(server.levels[0].shared_items!.value.own_defaults_for_test() > 1000, "the level's codecs were lent no default components")
+    assert(server.levels[0].shared_items!.value.default_component(plate.copy(), durability.copy()) == none, "a chestplate without its tag has a durability")
+    for tagged in [true, false] {
+        var pack = ZipWriter.new()
+        let tag = if tagged { "repairs_iron_armor" } else { "repairs_nothing" }
+        pack.add("data/minecraft/tags/item/{tag}.json", #"{"values":["minecraft:iron_ingot"]}"#.to_bytes())
+        let setup = PackSetup {
+            datapacks: "build/no-default-packs", make: false, safe: false, init: true, features: VANILLA_FEATURES,
+            config: DataPacks { enabled: ["vanilla"], disabled: [] },
+        }
+        var logs = List<Entry>()
+        var allow = AllowList.nothing()
+        let repository = discover(Zip.open(pack.finish())!, setup, mut allow, mut logs)
+        let source = server.rcon_source()
+        server.reload_packs(source, repository, ["vanilla"])
+        // As the server's own are made from the new registries.
+        let fresh = codecs_of(server.world.registries.copy()!, server.lang)
+        let lent = server.levels[0].shared_items.copy() ?? panic("the level has no item codecs after the reload")
+        assert(lent.value.own_defaults_for_test() > 1000, "the reload lent the level no default components")
+        assert((fresh.default_component(plate.copy(), durability.copy()) != none) == tagged, "tag {tagged}: a chestplate's durability doesn't go with its tag")
+        for name in ["minecraft:repairable", "minecraft:max_damage", "minecraft:lore"] {
+            assert(lent.value.default_component(plate.copy(), String(name)) == fresh.default_component(plate.copy(), String(name)), "tag {tagged}: the level tells a chestplate's {name} as before the reload")
+        }
+    }
 }
 
 @test

@@ -50,6 +50,7 @@ import server.crash.{Category, ContainedReport, ContainedTarget, CrashReport, Re
 import server.i18n.{Locale, ParkEvent, ParkFailure, ParkLine}
 import server.log.{Entry, Look}
 import server.threads.{here, readers_at_once, savers_at_once}
+import server.unstored.{Unstored}
 import std.c.{CLibrary}
 import std.env.{os}
 import std.net.{Waker}
@@ -136,6 +137,11 @@ pub const CLOSE_WRITE_BYTES: usize = 8 * 1024 * 1024
 /// throughput or bulk pregen (CAL-1791).
 pub const SAVE_BACKLOG_HIGH: usize = 384
 pub const SAVE_BACKLOG_LOW: usize = 192
+
+/// How many chunks may be unloaded and wait for a store that only the rescue journal's batches save to,
+/// before worldgen pauses the same way, and how few let it go on (CAL-3017).
+pub const UNSTORED_HIGH: usize = 4096
+pub const UNSTORED_LOW: usize = 2048
 
 /// Whether the IO thread writes what may go before its next ask, at the top of its loop, with
 /// `ready` writes that may go, `ready_bytes` bytes, the first of those waiting `waited`
@@ -934,6 +940,31 @@ pub struct Whole {
     pub be_vib_patches: List<VibrationPatch> = List<VibrationPatch>()
     pub be_hopper_cd: List<(BlockPos, i32)> = List<(BlockPos, i32)>()
     pub be_order: List<BlockPos>? = none
+}
+
+/// A chunk's save, and how its level's chunks are saved.
+pub struct HeldSave {
+    pub whole: Whole
+    pub context: Shared<ChunkContext>
+}
+
+impl HeldSave {
+    // Whether the chunk is held decorated and no further.
+    fn half_made(self) -> bool { return self.whole.part_way != none or self.whole.init_only }
+
+    // What a store gives of the chunk at `pos` once it has this save, by section or not, or none where
+    // it can't be encoded, so no store gets it. Not packed, as it's read right away.
+    fn as_stored(self, pos: ChunkPos, sections: bool, cache: mut SaveCache) -> Stored? {
+        let w = self.whole.copy()
+        let context = self.context.copy()
+        let data = saved_data(context.value, pos, w.chunk.value, w.unpacked_rest(), none, false, w.last_update, w.inhabited, w.spawn_due, w.part_way.copy(), w.init_only)
+        if sections {
+            let ok(state) = data.write_sections_cached(context.value.format, mut cache) else return none
+            return some(pending_read(encode(join_chunk_sections(state), Compression.Stored)))
+        }
+        let bytes = encoded_as(context.value, data, mut cache, Compression.Stored, 0) else return none
+        return some(pending_read(bytes))
+    }
 }
 
 fn apply_whole_be_patches(pos: BlockPos, raw: Tag, vib_map: OpenHashMap<BlockPos, VibrationPatch>, cd_map: OpenHashMap<BlockPos, i32>) -> Tag? {
@@ -2094,6 +2125,16 @@ pub enum Ask {
     // part-way, and the game time they're of, plus one, which their write waits for the rescue
     // journal to have, as a save's does (CAL-2554).
     PatchStarts(ChunkPos, Shared<List<StartPatch>>, u64)
+    /// A save that the rescue journal takes to the store, to read the chunk from till the store has it;
+    /// whether the chunk is unloaded, and whether the save is to be in the journal's next batch
+    /// (CAL-3017).
+    Unstored(ChunkPos, HeldSave, bool, bool)
+    /// Those that were ready are in the journal's batch numbered so.
+    Batched(u64)
+    /// The store has those of the batches up to the one numbered so, but for those of the chunks given.
+    Stored(u64, List<ChunkPos>)
+    /// The journal has failed, so nothing takes them to the store any more.
+    StoreLost
     // A save encoded, with the place it was asked in among saves, its save generation, and its
     // bytes (none if encoding failed).
     Saved(ChunkPos, u64, u64, List<u8>?)
@@ -2525,6 +2566,10 @@ pub struct IoState {
     // What's held to write, so a read of one of them reads the bytes held and a read of another
     // doesn't wait for them (D258), with the rescue journal's gate (CAL-1040, CAL-1750).
     pub writes: PendingWrites = PendingWrites {}
+    /// The saves the rescue journal takes to the store that it doesn't have yet, which reads are answered
+    /// with (CAL-3017). None is older than what's held to write of its chunk.
+    pub unstored: Unstored<HeldSave> = Unstored<HeldSave> {}
+    unstored_cache: SaveCache? = none
     // The chunks being encoded to save, with how many saves of each are, and the reads that wait
     // for them, in the order they were asked.
     encoding: Map<i64, u32> = Map<i64, u32>()
@@ -2632,6 +2677,7 @@ fn mutating_ask_key(ask: Ask) -> i64? {
         Ask.ParkBiomes(pos, _, _, _) => some(chunk_key(pos.x, pos.z)),
         Ask.ParkLate(pos, _, _) => some(chunk_key(pos.x, pos.z)),
         Ask.Hold(pos) => some(chunk_key(pos.x, pos.z)),
+        Ask.Unstored(pos, _, _, _) => some(chunk_key(pos.x, pos.z)),
         _ => none,
     }
 }
@@ -2818,6 +2864,16 @@ pub fn step_io(s: mut IoState, asks: mut Receiver<Ask>, wait_for_ask: bool) -> b
                 s.gen.send(GenIn.Superseded(key, pgen, false))
             }
         },
+        Ask.Unstored(pos, save, gone, ready) => s.keep_unstored(pos, save, gone, ready),
+        Ask.Batched(batch) => s.unstored.batched(batch),
+        Ask.Stored(batch, refused) => {
+            s.unstored.stored(batch, refused.map(|pos| chunk_key(pos.x, pos.z)))
+            s.update_save_pressure()
+        },
+        Ask.StoreLost => {
+            s.unstored.lose_all()
+            s.update_save_pressure()
+        },
         Ask.Bulk(active) => {
             s.bulk = active
             if not active {
@@ -2995,7 +3051,10 @@ pub fn step_io(s: mut IoState, asks: mut Receiver<Ask>, wait_for_ask: bool) -> b
         },
         Ask.PatchStarts(pos, pieces, need) => {
             let key = chunk_key(pos.x, pos.z)
-            if not s.closed and not s.kept.contains(key) {
+            if s.newest_unstored(key) {
+                let was = s.unstored.saves[key].what.whole.rest.copy()
+                s.unstored.saves[key].what.whole.rest = with_late_rest(was, pieces.value)
+            } else if not s.closed and not s.kept.contains(key) {
                 if s.encoding.contains(key) {
                     if let (waiting, was) = s.late_waiting.remove(key) {
                         var more = waiting
@@ -3046,7 +3105,7 @@ pub fn step_io(s: mut IoState, asks: mut Receiver<Ask>, wait_for_ask: bool) -> b
                             _ = s.latest_park.remove(key)
                         }
                     }
-                    s.gen.send(GenIn.Superseded(key, gen, not s.writes.has(key)))
+                    s.gen.send(GenIn.Superseded(key, gen, not s.writes.has(key) and not s.unstored.saves.contains(key)))
                 }
             } else if n > hi {
                 if gen == 0 {
@@ -3068,7 +3127,7 @@ pub fn step_io(s: mut IoState, asks: mut Receiver<Ask>, wait_for_ask: bool) -> b
                         _ = s.latest_park.remove(key)
                     }
                 }
-                s.gen.send(GenIn.Superseded(key, gen, not s.writes.has(key)))
+                s.gen.send(GenIn.Superseded(key, gen, not s.writes.has(key) and not s.unstored.saves.contains(key)))
             }
             let left = (s.encoding.get(key) ?? 1) - 1
             if left == 0 {
@@ -3714,20 +3773,64 @@ impl IoState {
     // Signals save-queue pressure transitions to worldgen and `ChunkJobs` (CAL-1791).
     fn update_save_pressure(mut self) {
         let n = self.encoding.len()
+        let waiting = self.unstored.waiting
         self.maybe_send_depth()
-        if not self.save_pressured and n >= SAVE_BACKLOG_HIGH {
+        if not self.save_pressured and (n >= SAVE_BACKLOG_HIGH or waiting >= UNSTORED_HIGH) {
             self.save_pressured = true
             self.gen.send(GenIn.SavePressure(true))
             self.done.send(Done.SavePressure(true))
-        } else if self.save_pressured and n <= SAVE_BACKLOG_LOW {
+        } else if self.save_pressured and n <= SAVE_BACKLOG_LOW and waiting <= UNSTORED_LOW {
             self.save_pressured = false
             self.gen.send(GenIn.SavePressure(false))
             self.done.send(Done.SavePressure(false))
         }
     }
 
-    fn pending_stored(self, pos: ChunkPos) -> ChunkRead? {
-        let place = self.writes.place(chunk_key(pos.x, pos.z)) else return none
+    // Keeps `save` of the chunk at `pos` to read it from till the store has it, in the place of what's held
+    // to write of it or being encoded, which is older.
+    fn keep_unstored(mut self, pos: ChunkPos, save: own HeldSave, gone: bool, ready: bool) {
+        if self.closed { return }
+        let key = chunk_key(pos.x, pos.z)
+        self.drop_late(key)
+        _ = self.recent.remove(key)
+        _ = self.recent_proto.remove(key)
+        self.recent_full_keys.remove(key)
+        self.parking.remove(key)
+        if self.encoding.contains(key) {
+            self.asked_saves += 1
+            self.written.insert(key, self.asked_saves)
+            self.written_gen.insert(key, 0)
+        }
+        if self.writes.has(key) {
+            self.writes.remove(key, self.now_ns())
+            _ = self.write_gens.remove(key)
+        }
+        if let (_, gen) = self.latest_park.remove(key) { self.gen.send(GenIn.Superseded(key, gen, false)) }
+        self.unstored.put(key, save, gone, ready)
+        self.update_save_pressure()
+    }
+
+    // Whether the newest save of the chunk at `key` is one its store doesn't have yet.
+    fn newest_unstored(self, key: i64) -> bool {
+        return self.unstored.saves.contains(key) and not self.writes.has(key) and not self.parking.contains(key)
+    }
+
+    // What `unstored` has of the chunk at `pos`, as its store will give it.
+    fn unstored_read(mut self, pos: ChunkPos) -> Stored? {
+        let key = chunk_key(pos.x, pos.z)
+        if not self.unstored.saves.contains(key) { return none }
+        var cache = self.unstored_cache.take() ?? SaveCache.new()
+        let stored = self.unstored.saves[key].what.as_stored(pos, self.storage.takes_sections(), mut cache)
+        self.unstored_cache = some(cache)
+        return stored
+    }
+
+    // The newest save of the chunk at `pos` that isn't in its store yet, if there's one.
+    fn pending_stored(mut self, pos: ChunkPos) -> ChunkRead? {
+        let place = self.writes.place(chunk_key(pos.x, pos.z)) else {
+            let stored = self.unstored_read(pos) else return none
+            return some(ChunkRead.Stored(stored))
+        }
         return match self.writes.list[place].1 {
             some(bytes) if self.storage.takes_sections() => {
                 match read_section_state(bytes.copy()) {
@@ -3741,6 +3844,14 @@ impl IoState {
     }
 
     fn overlay_presence(self, region: ChunkPos, presence: mut List<u64>) {
+        for (key, _) in self.unstored.saves {
+            let cx = i32.wrap(key)
+            let cz = i32.wrap(key >> 32)
+            if (cx >> 5) == region.x and (cz >> 5) == region.z {
+                let idx = (cx & 31) + ((cz & 31) << 5)
+                presence[usize.wrap(idx >> 6)] |= 1u64 << u64.wrap(idx & 63)
+            }
+        }
         if not self.writes.is_empty() {
             for (pos, bytes) in self.writes.list {
                 if (pos.x >> 5) == region.x and (pos.z >> 5) == region.z {
@@ -4171,6 +4282,16 @@ impl IoState {
     // it logs isn't logged, as the read the chunk's asked for logs it.
     fn peek(mut self, pos: ChunkPos) {
         let key = chunk_key(pos.x, pos.z)
+        if self.newest_unstored(key) {
+            if not self.unstored.saves[key].what.half_made() {
+                self.gen.send(GenIn.Peeked(pos.x, pos.z, Saved.Full, none, none, none, none, 0))
+                return
+            }
+            if let stored = self.unstored_read(pos) {
+                self.send_reader(Work.Peek(pos, stored, 0))
+                return
+            }
+        }
         if self.recent.contains(key) or self.recent_proto.contains(key) or (self.bulk and self.cache_recent and not self.parking.contains(key) and self.recent_full_keys.contains(key)) {
             self.gen.send(GenIn.Peeked(pos.x, pos.z, Saved.Full, none, none, none, none, 0))
             return
@@ -4582,6 +4703,7 @@ impl IoState {
         var lines = List<Entry>()
         on(logged, io_thread(), mut lines)
         self.latest_park.clear()
+        self.unstored.clear()
         self.closed = true
         self.close_asked = false
         self.done.send(Done.Closed(lines, flushed))
@@ -5862,12 +5984,16 @@ fn encode_save(context: ChunkContext, data: own ChunkData, cache: mut SaveCache,
 }
 
 fn encoded_cached(context: ChunkContext, data: own ChunkData, cache: mut SaveCache, deflate_level: u32? = none) -> List<u8>? {
-    assert(not context.forbid_whole_nbt_save, "whole-chunk NBT save encoding is forbidden")
     let level = if context.deflate_level == 6u32 { deflate_level ?? 6u32 } else { context.deflate_level }
+    return encoded_as(context, data, mut cache, context.compression, level)
+}
+
+fn encoded_as(context: ChunkContext, data: own ChunkData, cache: mut SaveCache, compression: Compression, level: u32) -> List<u8>? {
+    assert(not context.forbid_whole_nbt_save, "whole-chunk NBT save encoding is forbidden")
     var payload = cache.take_payload()
     var scratch = cache.take_encoded()
     let out = match data.write_bytes_cached(context.format, mut payload, mut cache) {
-        ok => some(encode_cached_level(payload, context.compression, level, mut scratch)),
+        ok => some(encode_cached_level(payload, compression, level, mut scratch)),
         err(_) => none,
     }
     cache.put_payload(payload)
@@ -10479,6 +10605,17 @@ impl ChunkGate {
         self.to.send(Ask.Failed(tick))
     }
 
+    /// The store has the saves of the journal's batches up to `batch`, but for those of the chunks
+    /// `refused`, which it couldn't take (CAL-3017).
+    pub fn stored(mut self, batch: u64, refused: own List<ChunkPos>) {
+        self.to.send(Ask.Stored(batch, refused))
+    }
+
+    /// The journal has failed, so no batch takes anything to the store from here.
+    pub fn store_lost(mut self) {
+        self.to.send(Ask.StoreLost)
+    }
+
     /// The clean stop's final snapshot batch (players, dimensions, and `level.dat`) at `tick` is
     /// durably synced to the rescue journal and disk without write failures (CAL-1791).
     pub fn stop_durable(mut self, tick: u64) {
@@ -10654,6 +10791,8 @@ pub struct ChunkJobs {
     // Whether the generator hands back each chunk's first look, for the input log (CAL-114).
     record_looks: bool = false
     late_left: bool = false
+    // Whether the IO thread keeps the saves the rescue journal takes to the store, `keep_unstored`.
+    keeps_unstored: bool = false
     // How many chunks are asked for and not back, how many regions, and whether the spawn is.
     chunks_away: usize
     regions_away: usize
@@ -11307,6 +11446,28 @@ impl ChunkJobs {
             }
         }
         self.to_asks.send(Ask.Save(pos, whole, light))
+    }
+
+    /// What the rescue journal's saver tells the IO thread with what came of the saves it takes to the
+    /// store, which are kept to read from here till the store has them (CAL-3017).
+    pub fn keep_unstored(mut self) -> ChunkGate {
+        self.keeps_unstored = true
+        return ChunkGate { to: self.to_asks.copy() }
+    }
+
+    /// The chunk at `pos` as the journal takes it to the store, `gone` where it's unloaded and `ready`
+    /// where it's to be in the next batch: what a read of it finds till the store has it.
+    pub fn hold_unstored(mut self, pos: ChunkPos, whole: own Whole, gone: bool, ready: bool) {
+        if not self.keeps_unstored { return }
+        self.start()
+        let context = self.context_shared()
+        self.to_asks.send(Ask.Unstored(pos, HeldSave { whole: whole, context: context }, gone, ready))
+    }
+
+    /// The journal's batch numbered `batch` has each save handed over as ready so far. Told before the
+    /// saver has the batch.
+    pub fn batched(mut self, batch: u64) {
+        if self.keeps_unstored and self.storage == none { self.to_asks.send(Ask.Batched(batch)) }
     }
 
     /// Has the IO thread put `pieces`, the pieces decorations changed of the starts of the chunk at

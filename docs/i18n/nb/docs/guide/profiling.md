@@ -73,9 +73,9 @@ Filen inneholder:
 
 Kjører det allerede en annen profilering, blir filen skrevet med en gang, uten profilering.
 
-Navnene, UUID-ene og adressene til spillerne er ikke med, og heller ikke chat, kommandoer, seeden til verdenen eller stier utenfor serverens mappe. Fra loggen vises bare de linjene Calcite vet at det går fint å dele. Andre advarsler, for eksempel fra en plugin, står der med klokkeslettet og `[left out]` i stedet for teksten, så du finner dem igjen i serverens egen logg. Der en linje gjentar en innstilling som ikke deles, for eksempel et passord, står det `[setting]`. Les filen før du deler den.
+Navnene, UUID-ene og adressene til spillerne er ikke med, og heller ikke chat, kommandoer, seedet til verdenen eller stier utenfor serverens mappe. Fra loggen vises bare de linjene Calcite vet at det går fint å dele. Andre advarsler, for eksempel fra en plugin, står der med klokkeslettet og `[left out]` i stedet for teksten, så du finner dem igjen i serverens egen logg. Der en linje gjentar en innstilling som ikke deles, for eksempel et passord, står det `[setting]`. Les filen før du deler den.
 
-`/diag full` beholder alle linjene i loggen, med navnene, adressene, chatten, kommandoene og stiene i dem. Seeden og det innstillingene inneholder, er fortsatt ikke med.
+`/diag full` beholder alle linjene i loggen, med navnene, adressene, chatten, kommandoene og stiene i dem. Seedet og det innstillingene inneholder, er fortsatt ikke med.
 
 ## Plugins {#plugins}
 
