@@ -131,6 +131,4 @@ Ett anrop ser sina egna ändringar direkt: spelare och entiteter där det flytta
 | `permission_check_default` | `permission_check`, med anroparens standard för en nod som inget plugin har registrerat. Finns även i region- och global-omfånget. | `stale_handle` |
 | `server_online_mode`, `server_max_players`, `server_level_name` | `online-mode`, `max-players` och `level-name`. Finns även i region- och global-omfånget. | `wrong_phase` under laddningen. |
 
-Saknas ännu i värden: `id_in_tag`. Den returnerar `unsupported`.
-
 Signaturer, omfång och layouter finns i referensen: [Kärna](api/core.md), [Server, tid och slump](api/server.md), [Id:n med namnrymd](api/id.md) och [Text](api/text.md).
