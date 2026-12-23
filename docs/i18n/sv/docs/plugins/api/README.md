@@ -7,7 +7,7 @@ description: Plugin-ABI:t calcite_v1, genererat från sin enda definition, plugi
 
 Genererad av tools/gen_plugin_abi.calx från plugins/api/v1/calcite_v1.toml. Redigera inte.
 
-Version 1.21, från [`plugins/api/v1/calcite_v1.toml`](../../../../../../plugins/api/v1/calcite_v1.toml). Designen finns i [`docs/plugins/DESIGN.md`](../../../../../plugins/DESIGN.md) (D2274).
+Version 1.22, från [`plugins/api/v1/calcite_v1.toml`](../../../../../../plugins/api/v1/calcite_v1.toml). Designen finns i [`docs/plugins/DESIGN.md`](../../../../../plugins/DESIGN.md) (D2274).
 
 Det stabila, platta ABI:t mellan Calcite och dess pluginer. Native pluginer når det genom värdtabellen som lämnas till `calcite_v1_bind`; WASM-pluginer importerar samma funktioner från modulen `calcite_v1`. Argument är bara vanliga C- och WASM-värden: heltal, flyttal, 64-bitarshandtag, en kontexttoken och par av pekare och längd in i pluginens eget minne.
 
@@ -146,7 +146,7 @@ Ett handtag är en `u64`: platsens index i bit 0 till 31, platsens generation i 
 | `management_rpc` | 11 | 1.0 | Metoder som en plugin lägger till i hanteringsserverns JSON-RPC-API. |
 | `resource_packs` | 12 | 1.8 | Resurspaket som en plugin publicerar medan servern kör, och som spelarna hämtar från serverns egen port eller från adressen som operatören har angett. |
 | `data_folder` | 13 | 1.20 | En mapp i `plugins/` som en plugin läser och skriver direkt, till exempel den den hade som Java-plugin. |
-| `web` | 14 | 1.21 | Webbsidor på serverns egen port, eller på en port som operatören anger, som ett program på den här maskinen svarar på. En server med `plugin-web=false` har den inte. |
+| `web` | 14 | 1.22 | Webbsidor på serverns egen port, eller på en port som operatören anger, som ett program på den här maskinen svarar på. En server med `plugin-web=false` har den inte. |
 
 ## Behörigheter {#capabilities}
 

@@ -15,7 +15,7 @@ A partir de ahora, las solicitudes web bajo `path` van al programa que está en 
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 301 | 1.21 | global, server | `web` | `web` | independiente de la versión del protocolo |
+| 301 | 1.22 | global, server | `web` | `web` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_web_route(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, const uint8_t* address_ptr, size_t address_len);
@@ -34,7 +34,7 @@ La dirección en la que el navegador de un jugador encuentra una de las páginas
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 302 | 1.21 | region, global, net, server | `web` | `web` | independiente de la versión del protocolo |
+| 302 | 1.22 | region, global, net, server | `web` | `web` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_web_url(uint64_t ctx, uint64_t connection, const uint8_t* path_ptr, size_t path_len, uint8_t* out_ptr, size_t out_cap);

@@ -15,7 +15,7 @@ Från och med nu går webbförfrågningar under `path` till programmet på `addr
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 301 | 1.21 | global, server | `web` | `web` | versionstålig |
+| 301 | 1.22 | global, server | `web` | `web` | versionstålig |
 
 ```c
 int32_t calcite_v1_web_route(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, const uint8_t* address_ptr, size_t address_len);
@@ -34,7 +34,7 @@ Adressen där en spelares webbläsare hittar en av den här pluginens sidor. Den
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 302 | 1.21 | region, global, net, server | `web` | `web` | versionstålig |
+| 302 | 1.22 | region, global, net, server | `web` | `web` | versionstålig |
 
 ```c
 int32_t calcite_v1_web_url(uint64_t ctx, uint64_t connection, const uint8_t* path_ptr, size_t path_len, uint8_t* out_ptr, size_t out_cap);
