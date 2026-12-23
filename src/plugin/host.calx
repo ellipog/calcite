@@ -83,7 +83,9 @@ import plugin.worldgen.{Generation, SectionEdits}
 import plugin.restore.{RestoreRequest, creates_items, read_plan}
 import world.edits.{Copying, EditJob, JOB_BYTES, MAX_COPY, MAX_EDIT_RATE, count_rows}
 import world.change_log.{MISSED_UNKNOWN}
+import world.game_rule_map.{rule_is_number, rule_range}
 import world.guards.{GuardSet, MAX_MESSAGE, read_guards}
+import world.pos.{pack_chunk}
 import world.chunk.{Chunk}
 import plugin.worldgen_selection.{Claim, StageClaim, WORLDGEN_CHUNK_STAGES, WORLDGEN_INIT, WORLDGEN_SHUTDOWN, WORLDGEN_STAGE_OPS, WORLDGEN_TARGETS, valid_target}
 import registry.components.{CONTAINER_STACK_DEPTH, ENTITY_ITEM_DEPTH, ItemCodecs}
@@ -698,7 +700,22 @@ pub enum BlockDeed {
     Event(i32, i32, Tag?)
     /// Gives the 4 by 4 by 4 blocks it's one of this biome.
     Biome(u32)
+    /// An explosion.
+    Blast(PluginBlast)
 }
+
+/// An explosion a plugin makes (CAL-2839): from where, how strong, whether it sets fires and breaks
+/// blocks, and the handle of who makes it, or 0.
+pub struct PluginBlast {
+    pub at: Vec3
+    pub power: f32
+    pub fire: bool
+    pub breaks: bool
+    pub by: u64
+}
+
+/// The most power an explosion of a plugin's has. The rays of a stronger one take minutes.
+pub const MAX_BLAST: f32 = 128.0f32
 
 /// What the calls so far do to blocks that the server hasn't done yet, for the reads of a call in the
 /// server scope (CAL-2839): each block's state, and what's done to the data of one that has any.
@@ -884,6 +901,19 @@ pub interface LentChunks {
     /// where the tick has waited all it may. A chunk that's made can have entities, which take IDs and
     /// seeds of the ones the call was lent, `draws`: it goes on with those given back.
     fn load(self, dim: usize, cx: i32, cz: i32, draws: mut EntityDraws?) -> bool
+    /// The part `part` of world `dim`, as `world_look` has it. `none` for a part there isn't.
+    fn world_part(self, dim: usize, part: String) -> JavaHashMap<String, Tag>? {
+        return none
+    }
+    /// What `chunk_look` says of a chunk.
+    fn chunk_part(self, dim: usize, cx: i32, cz: i32) -> JavaHashMap<String, Tag>? {
+        return none
+    }
+    /// Whether a feature would be placed at `pos`, and the blocks it would set. `none` for a feature
+    /// there isn't.
+    fn feature(self, dim: usize, pos: BlockPos, feature: String) -> (bool, List<(BlockPos, u32)>)? {
+        return none
+    }
 }
 
 pub enum EntityNbtRead {
@@ -1572,11 +1602,91 @@ pub enum WorldChange {
     Pvp(bool)
     Spawning(bool)
     Difficulty(i32)
-    Time(i32)
+    Time(i64)
     Weather(i32, i32)
+    /// The weather by its parts, each only where it's told (CAL-2839).
+    Sky(Sky)
+    /// A game rule of the server, true as 1 and false as 0.
+    Rule(String, i32)
+    Spawn((i32, i32, i32), f32, f32)
+    /// What the border does to those outside and warns of: the damage for each block past the buffer,
+    /// the buffer, and how far off and how many ticks ahead it warns.
+    Edge(f64?, f64?, i32?, i32?)
+    /// Keeps a chunk loaded, or no longer.
+    Force(i32, i32, bool)
+}
+
+/// What a plugin sets of a world's weather (CAL-2839).
+pub struct Sky {
+    pub raining: bool? = none
+    pub thundering: bool? = none
+    /// How many ticks the clear weather, the rain and the thunder still last.
+    pub clear: i32? = none
+    pub rain: i32? = none
+    pub thunder: i32? = none
+}
+
+fn put_flag(fields: mut JavaHashMap<String, Tag>, name: str, on: bool?) {
+    if let now = on { fields.insert(String(name), Tag.Byte(if now { 1 } else { 0 })) }
+}
+
+fn put_number(fields: mut JavaHashMap<String, Tag>, name: str, number: i32?) {
+    if let now = number { fields.insert(String(name), Tag.Int(now)) }
 }
 
 impl WorldChange {
+    // What the part `part` of a world says once this is done to it (CAL-2839).
+    fn tell(self, part: String, fields: mut JavaHashMap<String, Tag>) {
+        match self {
+            WorldChange.Pvp(on) => if part == "settings" { put_flag(mut fields, "pvp", some(on)) },
+            WorldChange.Spawning(on) => if part == "settings" { put_flag(mut fields, "spawning", some(on)) },
+            WorldChange.Difficulty(id) => if part == "settings" { put_number(mut fields, "difficulty", some(id)) },
+            WorldChange.Time(ticks) => if part == "time" { fields.insert(String("time"), Tag.Long(ticks)) },
+            WorldChange.Weather(kind, ticks) => if part == "weather" {
+                put_flag(mut fields, "raining", some(kind != 0))
+                put_flag(mut fields, "thundering", some(kind == 2))
+                put_number(mut fields, "clear", some(if kind == 0 { ticks } else { 0 }))
+                put_number(mut fields, "rain", some(if kind != 0 { ticks } else { 0 }))
+                put_number(mut fields, "thunder", some(if kind != 0 { ticks } else { 0 }))
+            },
+            WorldChange.Sky(sky) => if part == "weather" {
+                put_flag(mut fields, "raining", sky.raining)
+                put_flag(mut fields, "thundering", sky.thundering)
+                put_number(mut fields, "clear", sky.clear)
+                put_number(mut fields, "rain", sky.rain)
+                put_number(mut fields, "thunder", sky.thunder)
+            },
+            WorldChange.Rule(name, value) => if part == "rules" {
+                let number = rule_is_number(name.copy()) ?? true
+                fields.insert(name.copy(), if number { Tag.Int(value) } else { Tag.Byte(if value != 0 { 1 } else { 0 }) })
+            },
+            WorldChange.Spawn(at, yaw, pitch) => if part == "spawn" {
+                fields.insert(String("pos"), Tag.IntArray([at.0, at.1, at.2]))
+                fields.insert(String("yaw"), Tag.Float(yaw))
+                fields.insert(String("pitch"), Tag.Float(pitch))
+            },
+            WorldChange.Edge(damage, buffer, distance, time) => if part == "border" {
+                if let now = damage { fields.insert(String("damage"), Tag.Double(now)) }
+                if let now = buffer { fields.insert(String("buffer"), Tag.Double(now)) }
+                put_number(mut fields, "warning_distance", distance)
+                put_number(mut fields, "warning_time", time)
+            },
+            WorldChange.Force(x, z, on) => if part == "chunks" {
+                let k = pack_chunk(x, z)
+                var now = List<i64>()
+                if let Tag.LongArray(had) = fields.find("forced") { now = had.filter(|other| other != k) }
+                if on { now.push(k) }
+                fields.insert(String("forced"), Tag.LongArray(now))
+            },
+            _ => {},
+        }
+    }
+
+    // Whether it's done to all of the worlds.
+    fn is_everywhere(self) -> bool {
+        return if let WorldChange.Rule(_, _) = self { true } else { false }
+    }
+
     fn project(self, border: mut WorldBorderState) {
         match self {
             WorldChange.Size(diameter, ticks) => {
@@ -2174,6 +2284,8 @@ pub struct Bindings {
     /// made yet, which its reads see too.
     pub placed: Shared<Placed>? = none
     pub ordered: Shared<List<EntityOrder>>? = none
+    /// And what those calls did to the worlds.
+    pub world_changes: Shared<List<(u64, WorldChange)>>? = none
     /// What loads a chunk for such a call while the server waits.
     pub chunks: dyn LentChunks? = none
     /// The menus players have open and what's in them, for such a call (CAL-2835), and what the calls
@@ -3407,13 +3519,58 @@ impl CoreHost {
         return border
     }
 
-    fn keep_world_change(self, world: AbiHandle, change: WorldChange) -> i32 {
+    // The part `part` of a world, with what this call and those before it did to it since the server
+    // last took that in (CAL-2839).
+    fn world_view(self, world: AbiHandle, part: String) -> JavaHashMap<String, Tag> ! i32 {
+        _ = try self.border_view(world, false)
+        let (lent, dim) = try self.lent_world(world)
+        let found = lent.world_part(dim, part) else fail STATUS_BAD_ARGUMENT
+        var fields = found
+        var s = unsafe { state_at(self.state) }
+        if let before = s.value.bindings!.world_changes {
+            for (raw, change) in before.value {
+                if raw == world.raw or change.is_everywhere() { change.tell(part, mut fields) }
+            }
+        }
+        if s.value.effects != 0 {
+            let e = s.value.changes()
+            for (raw, change) in e.value.world_changes {
+                if raw == world.raw or change.is_everywhere() { change.tell(part, mut fields) }
+            }
+            unsafe { _ = e.into_ptr() }
+        }
+        unsafe { _ = s.into_ptr() }
+        return fields
+    }
+
+    // What a call in the server scope reads of the worlds themselves, and which of them `world` is.
+    fn lent_world(self, world: AbiHandle) -> (dyn LentChunks, usize) ! i32 {
+        let s = unsafe { state_at(self.state) }
+        var status = STATUS_WRONG_PHASE
+        var found: (dyn LentChunks, usize)? = none
+        if let b = s.value.bindings {
+            if b.whole and not b.serving and b.subject == none and b.mob == none {
+                if let lent = b.chunks {
+                    if let worlds = b.worlds {
+                        status = if world.is(HANDLE_WORLD) { STATUS_STALE_HANDLE } else { STATUS_BAD_HANDLE }
+                        if let dim = world_slot(worlds.value, world) { found = some((lent.copy(), dim)) }
+                    }
+                }
+            }
+        }
+        unsafe { _ = s.into_ptr() }
+        let view = found else fail status
+        return view
+    }
+
+    fn keep_world_change(self, world: AbiHandle, change: own WorldChange) -> i32 {
         if let err(status) = self.border_view(world, true) { return status }
         var s = unsafe { state_at(self.state) }
         let supported = if let b = s.value.bindings {
             match change {
                 WorldChange.Time(_) => if let clocks = b.world_clocks { clocks.value.get(world.raw) ?? false } else { false },
                 WorldChange.Weather(_, _) => if let weather = b.world_weather { weather.value.get(world.raw) ?? false } else { false },
+                WorldChange.Sky(_) => if let weather = b.world_weather { weather.value.get(world.raw) ?? false } else { false },
                 _ => true,
             }
         } else { false }
@@ -5171,6 +5328,94 @@ fn write_status(b: Bindings, world: AbiHandle, box: BlockBox, states: List<u32>,
         return STATUS_OK
     }
     return STATUS_UNSUPPORTED
+}
+
+fn written_nbt(fields: own JavaHashMap<String, Tag>, out: mut List<u8>) -> i32 {
+    out.clear()
+    if let err(_) = Tag.Compound(fields).write_any(mut out) { return STATUS_INTERNAL }
+    return if out.len() > MAX_PAYLOAD { STATUS_BUDGET_EXCEEDED } else { STATUS_OK }
+}
+
+fn told_flag(fields: JavaHashMap<String, Tag>, key: str) -> bool? {
+    return if let n = fields.find(key) { some((n.number_long() ?? 0) != 0) } else { none }
+}
+
+fn told_number(fields: JavaHashMap<String, Tag>, key: str) -> i32? {
+    return if let n = fields.find(key) { some(i32.wrap(n.number_long() ?? 0)) } else { none }
+}
+
+// The double `key` has, at least 0.
+fn told_amount(fields: JavaHashMap<String, Tag>, key: str) -> f64? ! i32 {
+    let n = fields.find(key) else return none
+    let amount = n.number_double() ?? 0.0
+    if not amount.is_finite() or amount < 0.0 { fail STATUS_BAD_ARGUMENT }
+    return some(amount)
+}
+
+fn told_float(fields: JavaHashMap<String, Tag>, key: str) -> f32 {
+    let v = if let n = fields.find(key) { n.number_float() ?? 0.0f32 } else { 0.0f32 }
+    return if v.is_finite() { v } else { 0.0f32 }
+}
+
+// What `world_act` does (CAL-2839).
+fn world_change_in(given: JavaHashMap<String, Tag>) -> WorldChange ! i32 {
+    let Tag.Str(what) = given.find("act") else fail STATUS_BAD_ARGUMENT
+    match what {
+        "rule" => {
+            let Tag.Str(name) = given.find("rule") else fail STATUS_BAD_ARGUMENT
+            let number = rule_is_number(name) else fail STATUS_NOT_FOUND
+            let value = told_number(given, "value") else fail STATUS_BAD_ARGUMENT
+            if not number { return WorldChange.Rule(name.copy(), if value != 0 { 1 } else { 0 }) }
+            if let (low, high) = rule_range(name) {
+                if value < low or value > high { fail STATUS_BAD_ARGUMENT }
+            }
+            return WorldChange.Rule(name.copy(), value)
+        },
+        "time" => {
+            let time = given.find("time") else fail STATUS_BAD_ARGUMENT
+            let ticks = time.number_long() ?? -1
+            if ticks < 0 { fail STATUS_BAD_ARGUMENT }
+            return WorldChange.Time(ticks)
+        },
+        "weather" => {
+            let sky = Sky { raining: told_flag(given, "raining"), thundering: told_flag(given, "thundering"), clear: told_number(given, "clear"), rain: told_number(given, "rain"), thunder: told_number(given, "thunder") }
+            for ticks in [sky.clear, sky.rain, sky.thunder] { if (ticks ?? 0) < 0 { fail STATUS_BAD_ARGUMENT } }
+            return WorldChange.Sky(sky)
+        },
+        "spawn" => {
+            let Tag.IntArray(at) = given.find("pos") else fail STATUS_BAD_ARGUMENT
+            if at.len() != 3 { fail STATUS_BAD_ARGUMENT }
+            return WorldChange.Spawn((at[0], at[1], at[2]), told_float(given, "yaw"), told_float(given, "pitch"))
+        },
+        "border" => {
+            let distance = told_number(given, "warning_distance")
+            let time = told_number(given, "warning_time")
+            if (distance ?? 0) < 0 or (time ?? 0) < 0 { fail STATUS_BAD_ARGUMENT }
+            return WorldChange.Edge(try told_amount(given, "damage"), try told_amount(given, "buffer"), distance, time)
+        },
+        "force" => {
+            let x = told_number(given, "x") else fail STATUS_BAD_ARGUMENT
+            let z = told_number(given, "z") else fail STATUS_BAD_ARGUMENT
+            if x < -1875000 or z < -1875000 or x >= 1875000 or z >= 1875000 { fail STATUS_BAD_ARGUMENT }
+            return WorldChange.Force(x, z, told_flag(given, "forced") ?? true)
+        },
+        _ => fail STATUS_BAD_ARGUMENT,
+    }
+}
+
+// The explosion a `block_act` makes at the block at `pos`, or at `at`. `none` for one that can't be.
+fn blast_in(given: JavaHashMap<String, Tag>, pos: BlockPos) -> PluginBlast? {
+    var at = Vec3 { x: f64(pos.x) + 0.5, y: f64(pos.y) + 0.5, z: f64(pos.z) + 0.5 }
+    if let Tag.List(three) = given.find("at") {
+        if three.len() != 3 { return none }
+        at = Vec3 { x: three[0].number_double() ?? 0.0, y: three[1].number_double() ?? 0.0, z: three[2].number_double() ?? 0.0 }
+        if not in_world(at) or i32.saturate(at.x.floor()) != pos.x or i32.saturate(at.y.floor()) != pos.y or i32.saturate(at.z.floor()) != pos.z { return none }
+    }
+    let power = if let n = given.find("power") { n.number_float() ?? 0.0f32 } else { 0.0f32 }
+    if not power.is_finite() or power < 0.0f32 or power > MAX_BLAST { return none }
+    var by = 0u64
+    if let Tag.Long(raw) = given.find("entity") { by = u64.wrap(raw) }
+    return some(PluginBlast { at: at, power: power, fire: number_in(given, "fire") != 0, breaks: number_in(given, "breaks") != 0, by: by })
 }
 
 // The number `key` has in a call's NBT, 0 where it has none.
@@ -7827,6 +8072,7 @@ impl HostV1 for CoreHost {
                 "tick" => deed = some(BlockDeed.Tick),
                 "random_tick" => deed = some(BlockDeed.RandomTick),
                 "fluid_tick" => deed = some(BlockDeed.FluidTick),
+                "explode" => if let blast = blast_in(given, pos) { deed = some(BlockDeed.Blast(blast)) },
                 "event" => {
                     var record: Tag? = none
                     if let item = given.find("record") { record = some(item.copy()) }
@@ -8326,7 +8572,58 @@ impl HostV1 for CoreHost {
 
     fn world_set_time(mut self, ctx: CtxToken, world: AbiHandle, ticks: i32) -> i32 {
         if ticks < 0 { return STATUS_BAD_ARGUMENT }
-        return self.keep_world_change(world, WorldChange.Time(ticks))
+        return self.keep_world_change(world, WorldChange.Time(i64(ticks)))
+    }
+
+    fn world_look(mut self, ctx: CtxToken, world: AbiHandle, part: String, out: mut List<u8>) -> i32 {
+        let fields = match self.world_view(world, part) {
+            ok(found) => found,
+            err(status) => return status,
+        }
+        return written_nbt(fields, mut out)
+    }
+
+    fn world_act(mut self, ctx: CtxToken, world: AbiHandle, act: List<u8>) -> i32 {
+        if act.len() > MAX_PAYLOAD { return STATUS_BUDGET_EXCEEDED }
+        let given = match generation_nbt(act) {
+            ok(fields) => fields,
+            err(status) => return status,
+        }
+        let change = match world_change_in(given) {
+            ok(made) => made,
+            err(status) => return status,
+        }
+        return self.keep_world_change(world, change)
+    }
+
+    fn feature_look(mut self, ctx: CtxToken, world: AbiHandle, pos: BlockPos, feature: String, out: mut List<u8>) -> i32 {
+        let s = unsafe { state_at(self.state) }
+        let b = s.value.bindings.copy()
+        unsafe { _ = s.into_ptr() }
+        let bound = b else return STATUS_UNSUPPORTED
+        let status = write_status(bound, world, one_block(pos), [], writing: false)
+        if status != STATUS_OK { return status }
+        let (lent, dim) = match self.lent_world(world) {
+            ok(found) => found,
+            err(why) => return why,
+        }
+        let ok(id) = Identifier.parse(feature) else return STATUS_BAD_ARGUMENT
+        let (placed, sets) = lent.feature(dim, pos, id.to_string()) else return STATUS_NOT_FOUND
+        var blocks = List<i32>()
+        for (at, state) in sets { blocks.extend([at.x, at.y, at.z, i32.wrap(state)]) }
+        var fields = JavaHashMap<String, Tag>()
+        put_flag(mut fields, "placed", some(placed))
+        fields.insert(String("blocks"), Tag.IntArray(blocks))
+        return written_nbt(fields, mut out)
+    }
+
+    fn chunk_look(mut self, ctx: CtxToken, world: AbiHandle, chunk_x: i32, chunk_z: i32, out: mut List<u8>) -> i32 {
+        let (lent, dim) = match self.lent_world(world) {
+            ok(found) => found,
+            err(why) => return why,
+        }
+        let fields = lent.chunk_part(dim, chunk_x, chunk_z) else return STATUS_NOT_FOUND
+        return written_nbt(fields, mut out)
     }
 
     fn world_set_weather(mut self, ctx: CtxToken, world: AbiHandle, weather: i32, ticks: i32) -> i32 {

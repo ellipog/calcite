@@ -752,22 +752,21 @@ En hel chunkseksjon på 16 × 16 × 16 med kjøretids-ID-er for blokktilstander 
 
 ### BlockLook
 
-Hvordan en blokk er der den står, utenom tilstanden. 56 byte, justert til 8 byte.
+Hvordan en blokk er der den står, utenom tilstanden. 48 byte, justert til 8 byte.
 
 | Felt | Type | Forskyvning | Betydning |
 | --- | --- | --- | --- |
-| `biome` | `u64` | 0 | Biomet verdenen har for de 4 ganger 4 ganger 4 blokkene den er en av, en registeroppføring. |
-| `computed_biome` | `u64` | 8 | Biomet spillet går etter der. Nær kanten av et biom er det for noen blokker det på den andre siden, så kantene ikke blir rette. |
-| `light` | `i32` | 16 | Det sterkeste av lyset fra himmelen og fra blokker, 0 til 15, om natten som om dagen. |
-| `sky_light` | `i32` | 20 | Lyset fra himmelen. |
-| `block_light` | `i32` | 24 | Lyset fra blokker. |
-| `power` | `u32` | 28 | Redstone-signalet blokken gir mot hver side, fire bit hver: ned, opp, nord, sør, vest og øst. |
-| `around` | `u32` | 32 | Signalet blokken ved hver side gir mot denne, på samme måte. |
-| `direct_power` | `i32` | 36 | Det sterkeste signalet blokkene rundt gir den direkte. |
-| `temperature` | `f32` | 40 | Hvor varmt det er der. Det blir kaldere med høyden. |
-| `downfall` | `f32` | 44 | Hvor vått biomet er. |
-| `stands` | `u32` | 48 | 1 hvis tilstanden det ble spurt om kan stå der, ellers 0. |
-| `reserved` | `u32` | 52 | Null. |
+| `biome` | `u64` | 0 | Biomet dens, en registeroppføring. |
+| `light` | `i32` | 8 | Det sterkeste av lyset fra himmelen og fra blokker, 0 til 15, om natten som om dagen. |
+| `sky_light` | `i32` | 12 | Lyset fra himmelen. |
+| `block_light` | `i32` | 16 | Lyset fra blokker. |
+| `power` | `u32` | 20 | Redstone-signalet blokken gir mot hver side, fire bit hver: ned, opp, nord, sør, vest og øst. |
+| `around` | `u32` | 24 | Signalet blokken ved hver side gir mot denne, på samme måte. |
+| `direct_power` | `i32` | 28 | Det sterkeste signalet blokkene rundt gir den direkte. |
+| `temperature` | `f32` | 32 | Hvor varmt det er der. Det blir kaldere med høyden. |
+| `downfall` | `f32` | 36 | Hvor vått biomet er. |
+| `stands` | `u32` | 40 | 1 hvis tilstanden det ble spurt om kan stå der, ellers 0. |
+| `reserved` | `u32` | 44 | Null. |
 
 ### StageInfo
 

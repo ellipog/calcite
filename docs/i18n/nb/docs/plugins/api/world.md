@@ -682,3 +682,81 @@ int32_t calcite_v1_world_sound(uint64_t ctx, uint64_t world, const uint8_t* soun
 | `pitch` | `f32` | Tonehøyde, 1 for normal. |
 
 Returnerer 0 når kallet lykkes.
+
+## world_look
+
+Leser én del av en innlastet verden, der det dette kallet og kallene før det har gjort med den er regnet med. `time` har `time`, tikkene på klokken dens, eller 0 uten klokke, `game_time`, `fixed` der dagen står stille, og `bright` der himmelen er så lys at ingen kan sove. `weather` har `raining`, `thundering` og hvor mange tikk klarværet, `clear`, regnet, `rain`, og tordenen, `thunder`, varer til. `rules` har serverens spillregler, der av/på-regler er en byte. `settings` har `seed`, `difficulty`, `hardcore`, `pvp`, `spawning`, `sea_level`, `logical_height`, `scale`, `ambient_light`, `sky_light`, `ceiling`, `flat` og `weather`, som er 1 der det kan regne. `border` har `damage` for hver blokk forbi `buffer`, `warning_distance` og `warning_time` i tikk. `spawn` har `pos`, `yaw` og `pitch`, eller bare `height`, Y-en generatoren ville hatt den på, der verdenen ikke har fått noen. `chunks` har chunkene som er lastet inn, `loaded`, og de som holdes innlastet, `forced`, pakket som `x & 0xFFFFFFFF | z << 32`. Gir `bad_argument` for andre deler.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 385 | 1.21 | server | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_world_look(uint64_t ctx, uint64_t world, const uint8_t* part_ptr, size_t part_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Den innlastede verdenen. |
+| `part` | `str` | Hvilken del. |
+
+Resultat: `bytes`. Delen som et NBT-compound.
+
+## world_act
+
+Endrer noe ved en innlastet verden ved tick-barrieren etter et vellykket kall. `world_look` viser det med en gang. Gir `not_found` for en spillregel som ikke finnes, `unsupported` for en klokke eller et vær verdenen ikke har, og `bad_argument` for alt annet som ikke går.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 386 | 1.21 | server | `world_write` | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_world_act(uint64_t ctx, uint64_t world, const uint8_t* act_ptr, size_t act_len);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Den innlastede verdenen. |
+| `act` | `bytes` | Et NBT-compound der `act` sier hva. `rule` setter serverens spillregel `rule` til `value`, 1 eller 0 for av/på. `time` stiller klokken i verdenen til `time` tikk. `weather` setter `raining`, `thundering` og hvor mange tikk klarværet, `clear`, regnet, `rain`, og tordenen, `thunder`, varer til. `spawn` setter startstedet: `pos`, `yaw` og `pitch`. Spillere starter bare der i oververdenen. `border` setter `damage`, `buffer`, `warning_distance` og `warning_time`. `force` holder chunken `x`, `z` innlastet hvis `forced` er 1, og slipper den hvis det er 0. Det som utelates i `weather` og `border`, blir som det er. |
+
+Returnerer 0 når kallet lykkes.
+
+## feature_look
+
+Hva en feature, som et tre, ville satt på et sted, uten å sette det. Det blir forskjellig hver gang. Chunker rundt som ikke er lastet inn, regnes som luft. Gir det samme som `block_get` der blokken ikke kan leses, `not_found` for en feature som ikke finnes, og `budget_exceeded` for en med flere blokker enn det er plass til.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 387 | 1.21 | server | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_feature_look(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, const uint8_t* feature_ptr, size_t feature_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Verdenen. |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | Posisjonen. |
+| `feature` | `str` | ID-en til featuren. |
+
+Resultat: `bytes`. Et NBT-compound: `placed`, 1 hvis den ville blitt plassert der, og `blocks`, X, Y, Z og tilstanden til hver blokk etter tur.
+
+## chunk_look
+
+Hvordan en chunk er akkurat nå, uten å laste den inn.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 388 | 1.21 | server | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_chunk_look(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Verdenen. |
+| `chunk_x` | `i32` | X for chunken. |
+| `chunk_z` | `i32` | Z for chunken. |
+
+Resultat: `bytes`. Et NBT-compound: `loaded`, `forced`, `inhabited`, tikkene spillere har vært i nærheten, og `block_entities`, X, Y og Z for hver blokkentitet etter tur.

@@ -682,3 +682,81 @@ int32_t calcite_v1_world_sound(uint64_t ctx, uint64_t world, const uint8_t* soun
 | `pitch` | `f32` | 音の高さ。通常は 1。 |
 
 成功時は 0 を返します。
+
+## world_look
+
+ロード済みワールドの一部分を読み取ります。この呼び出しとそれ以前の呼び出しがしたことも含みます。`time` には、時計のティック数 `time`（時計がなければ 0）、`game_time`、昼夜が動かない場合の `fixed`、空が明るくて眠れない場合の `bright` があります。`weather` には `raining`、`thundering` と、晴れ `clear`、雨 `rain`、雷 `thunder` が続く残りのティック数があります。`rules` にはサーバーのゲームルールがあり、オンとオフのものは byte です。`settings` には `seed`、`difficulty`、`hardcore`、`pvp`、`spawning`、`sea_level`、`logical_height`、`scale`、`ambient_light`、`sky_light`、`ceiling`、`flat` と、雨が降りうる場合に 1 になる `weather` があります。`border` には `buffer` を超えた 1 ブロックごとの `damage`、`warning_distance`、ティック単位の `warning_time` があります。`spawn` には `pos`、`yaw`、`pitch` があり、ワールドに設定されていなければ、生成器が置く Y である `height` だけがあります。`chunks` にはロード済みのチャンク `loaded` と、ロードしたままにするチャンク `forced` が `x & 0xFFFFFFFF | z << 32` の形で入ります。ほかの部分には `bad_argument` を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 385 | 1.21 | server | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_world_look(uint64_t ctx, uint64_t world, const uint8_t* part_ptr, size_t part_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | ロード済みワールド。 |
+| `part` | `str` | どの部分か。 |
+
+結果: `bytes`. その部分の NBT compound。
+
+## world_act
+
+呼び出しが成功したあと、ティックバリアでロード済みワールドの何かを変更します。`world_look` にはすぐに反映されます。存在しないゲームルールには `not_found`、ワールドにない時計や天候には `unsupported`、そのほかできないことには `bad_argument` を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 386 | 1.21 | server | `world_write` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_world_act(uint64_t ctx, uint64_t world, const uint8_t* act_ptr, size_t act_len);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | ロード済みワールド。 |
+| `act` | `bytes` | `act` で内容を示す NBT compound。`rule` はサーバーのゲームルール `rule` を `value` にします。オンとオフのものは 1 か 0 です。`time` はワールドの時計を `time` ティックにします。`weather` は `raining`、`thundering` と、晴れ `clear`、雨 `rain`、雷 `thunder` が続くティック数を設定します。`spawn` はスポーン地点を `pos`、`yaw`、`pitch` で設定します。プレイヤーがそこにスポーンするのはオーバーワールドだけです。`border` は `damage`、`buffer`、`warning_distance`、`warning_time` を設定します。`force` は `forced` が 1 ならチャンク `x`、`z` をロードしたままにし、0 なら解放します。`weather` と `border` で省略したものはそのままです。 |
+
+成功時は 0 を返します。
+
+## feature_look
+
+木などの feature がある場所に置くはずのブロックを、置かずに調べます。結果は毎回変わります。周りのロードされていないチャンクは空気とみなします。ブロックを読み取れない場合は `block_get` と同じ値を、存在しない feature には `not_found` を、ブロックが多すぎて収まらないものには `budget_exceeded` を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 387 | 1.21 | server | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_feature_look(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, const uint8_t* feature_ptr, size_t feature_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | ワールド。 |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | 位置。 |
+| `feature` | `str` | feature の ID。 |
+
+結果: `bytes`. NBT compound。そこに置かれるなら 1 の `placed` と、各ブロックの X、Y、Z、状態を順に並べた `blocks`。
+
+## chunk_look
+
+チャンクの今の様子を、ロードせずに調べます。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 388 | 1.21 | server | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_chunk_look(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | ワールド。 |
+| `chunk_x` | `i32` | チャンクの X。 |
+| `chunk_z` | `i32` | チャンクの Z。 |
+
+結果: `bytes`. NBT compound。`loaded`、`forced`、プレイヤーが近くにいたティック数 `inhabited`、各ブロックエンティティの X、Y、Z を順に並べた `block_entities`。

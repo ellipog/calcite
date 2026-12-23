@@ -390,7 +390,7 @@ int32_t calcite_v1_block_act(uint64_t ctx, uint64_t world, const uint8_t* pos_pt
 | --- | --- | --- |
 | `world` | [`handle:world`](README.md#handles) | ワールド。 |
 | `pos` | [`layout:BlockPos`](types.md#blockpos) | このリージョン内の位置。 |
-| `act` | `bytes` | `act` で内容を示す NBT compound。`break` はアイテム `tool`（省略可）でブロックを壊し、含んでいた液体を残します。`drop` が 1 ならその道具でのドロップ、`effect` が 1 ならパーティクルと音、`experience` が 1 なら経験値が出ます。`meal` は面 `face` に骨粉を使います。0 は下、1 は上、2 は北、3 は南、4 は西、5 は東です。`tick`、`random_tick`、`fluid_tick` はティックを行います。`data` はブロックエンティティのデータをすべて `data` に置き換えます。`event` はその場所でレベルイベント `event` を `data`、または音楽ディスク `record` の曲とともに表示します。`biome` はそのブロックを含む 4×4×4 ブロックを、レジストリのエントリが `biome` のバイオームにします。 |
+| `act` | `bytes` | `act` で内容を示す NBT compound。`break` はアイテム `tool`（省略可）でブロックを壊し、含んでいた液体を残します。`drop` が 1 ならその道具でのドロップ、`effect` が 1 ならパーティクルと音、`experience` が 1 なら経験値が出ます。`meal` は面 `face` に骨粉を使います。0 は下、1 は上、2 は北、3 は南、4 は西、5 は東です。`tick`、`random_tick`、`fluid_tick` はティックを行います。`data` はブロックエンティティのデータをすべて `data` に置き換えます。`event` はその場所でレベルイベント `event` を `data`、または音楽ディスク `record` の曲とともに表示します。`explode` は強さ `power`（最大 128）の爆発を、ブロック内の 3 つの小数のリスト `at`、またはブロックの中央で起こします。`fire` が 1 なら火をつけ、`breaks` が 1 ならブロックを壊し、ハンドルが `entity` のエンティティによるもの、または誰のものでもない爆発になります。`biome` はそのブロックを、レジストリのエントリが `biome` のバイオームにします。 |
 
 成功時は 0 を返します。
 

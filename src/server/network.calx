@@ -104,7 +104,7 @@ import world.smithing.{smithing_find}
 import plugin.menus.{BagKey, LentMenus, MenuOp, MenuOpening, MenuSource, MenuView, sized, view_tag}
 import plugin.abi_v1.{Vec3 as AbiVec3}
 import plugin.host.{InventoryChange, InventoryGrant, MAX_TRANSFER_HOST, PLAYER_SLOTS, PlayerItems, VirtualInventoryOpen, VirtualMenu, VirtualMenuOp, player_slot_id}
-import plugin.host.{BlockDeed, BlockWrite, EntityAction, EntityDraws, EntityNbtRead, EntityOrder, LentChunks, LentPlayers, LentRegionEntities, LentWorlds, MOB_HANDLE_GENERATION, MobBlocks, MobCall, MobLayer, MobView, SpawnOrder, TerrainRequest, TerrainTicket, WholeReads, mob_handle}
+import plugin.host.{BlockDeed, BlockWrite, EntityAction, EntityDraws, EntityNbtRead, EntityOrder, LentChunks, LentPlayers, LentRegionEntities, LentWorlds, MOB_HANDLE_GENERATION, MobBlocks, MobCall, MobLayer, MobView, PluginBlast, SpawnOrder, TerrainRequest, TerrainTicket, WholeReads, mob_handle}
 import plugin.abi_v1.{BlockBox, BlockLook, BlockPos as PluginBlockPos, ChunkSection, BLOCK_UPDATE_CLIENTS}
 import plugin.worldgen_selection.{WORLDGEN_LOCATE, WORLDGEN_SPAWN}
 import plugin.abi_v1.{CALL_KIND_PROVIDER, HANDLE_PROVIDER, PROVIDER_AUTH_OP_LOGIN, PROVIDER_MOB_AI_OP_ACT, PROVIDER_MOB_AI_OP_GOAL, PROVIDER_MOB_AI_OP_SENSE}
@@ -214,6 +214,7 @@ import server.lent.{Common, Sequences}
 import server.level.{ChunkPacket, DeferredWeatherHit, Dropped, EMPTY_TICKS, EdgeStats, ExpPending, FillRow, FullChange, Heard, Level, LevelEvent, LevelRegistryFence, LightChanges, LevelParticles, MinedSearch, MobTerrain, PORTAL_RADIUS, Push, SPAWN_RADIUS, SectionChanges, Shot, TickStop, VERSION_SHIFT, Vehicle, WeatherReadiness, collect_ticket_anchors, promotion_order, region_about, section_key}
 import server.link.{AUTH_PROVIDER_DISABLED, AdoptionStep, FileRead, InPass, Input, Link, LocateAnswer, LocateRequest, ReplayPlugin, Report, StreamOutcome, WorldOpen, WorldOpenOutcome, pack_publication}
 import server.plugin_blocks.{block_items, block_look, break_naturally, tick_fluid_there, tick_there, use_bone_meal}
+import server.plugin_worlds.{chunk_part, world_part}
 import server.play.{Dimension, DynamicDimensions, MobTypeSettings}
 import server.world_opens.{OpenRequest, OpenedWorld, PinnedOpens, WorldOpens}
 import server.functions.{Function, FunctionFiles, Unmade, exception_message, instantiate, needs_stamp, read_function, stamped}
@@ -341,7 +342,7 @@ import world.arrow.{ALLOWED, Arrow, ArrowAttack, ArrowHit, BlockStruck, CREATIVE
 import math.joml.{Quatf, Vec3f}
 import world.cloud.{Dose, EffectCloud}
 import world.crystal.{EndCrystal}
-import world.explosion.{Blown, Calculator, Cause, Explosion, Rays, blow_block_state, damage_amount, damages, direction as blast_way, knockback_multiplier, knockback_power, reach_part, none_blown, pop_blown, seen_percent, set_fires, trace_rays}
+import world.explosion.{Blown, Calculator, Cause, Explosion, Interaction as BlastEffect, Rays, blow_block_state, damage_amount, damages, direction as blast_way, knockback_multiplier, knockback_power, reach_part, none_blown, pop_blown, seen_percent, set_fires, trace_rays}
 import world.eye_of_ender.{EyeOfEnder}
 import world.fireball.{BREEZE_WIND_CHARGE, DRAGON_FIREBALL, Fireball, FIREBALL_SPLASH, FireballHit, Homing, LARGE_FIREBALL, SHULKER_BULLET, SMALL_FIREBALL, WIND_CHARGE, WITHER_SKULL, fireball_class, wind_kind}
 import world.thrown.{Doser, PearlHit, RocketBurst, Splash, Stuck, ThrownItem, ice_ball_damage, ice_ball_item, rocket_item, shoot_body, shoot_body_from, snowball_item}
@@ -3556,6 +3557,32 @@ impl LentChunks for ChunkLoads {
         let there = network.value.plugin_chunk_load(dim, ChunkPos { x: cx, z: cz }, mut draws)
         unsafe { _ = network.into_ptr() }
         return there
+    }
+
+    fn world_part(self, dim: usize, part: String) -> JavaHashMap<String, Tag>? {
+        let cell: [u64; 1] = [self.at]
+        let network = unsafe { cell.as_ptr().cast<*Network>().read().to_box() }
+        let found = if dim < network.value.levels.len() {
+            world_part(network.value.world, network.value.respawn, dim, network.value.levels[dim], part)
+        } else { none }
+        unsafe { _ = network.into_ptr() }
+        return found
+    }
+
+    fn chunk_part(self, dim: usize, cx: i32, cz: i32) -> JavaHashMap<String, Tag>? {
+        let cell: [u64; 1] = [self.at]
+        let network = unsafe { cell.as_ptr().cast<*Network>().read().to_box() }
+        let found = if dim < network.value.levels.len() { some(chunk_part(network.value.levels[dim], ChunkPos { x: cx, z: cz })) } else { none }
+        unsafe { _ = network.into_ptr() }
+        return found
+    }
+
+    fn feature(self, dim: usize, pos: PluginBlockPos, feature: String) -> (bool, List<(PluginBlockPos, u32)>)? {
+        let cell: [u64; 1] = [self.at]
+        var network = unsafe { cell.as_ptr().cast<*Network>().read().to_box() }
+        let found = network.value.plugin_feature(dim, pos, feature)
+        unsafe { _ = network.into_ptr() }
+        return found
     }
 }
 
@@ -37744,6 +37771,17 @@ impl Network {
         return there
     }
 
+    // What a feature would set at `pos` of world `dim`, for a plugin's call to set it itself
+    // (CAL-2839).
+    fn plugin_feature(mut self, dim: usize, pos: PluginBlockPos, feature: String) -> (bool, List<(PluginBlockPos, u32)>)? {
+        if dim >= self.levels.len() { return none }
+        self.give_env(dim)
+        let (placed, sets) = self.levels[dim].feature_tried(feature.copy(), pos.x, pos.y, pos.z) else return none
+        var out = List<(PluginBlockPos, u32)>()
+        for (at, state) in sets { out.push((PluginBlockPos { x: at.x, y: at.y, z: at.z }, state)) }
+        return some((placed, out))
+    }
+
     // Tells plugins of the chunks that came to be full while one's call waited for a chunk, those
     // still here (CAL-2839).
     fn tell_late_loads(mut self) {
@@ -43504,7 +43542,47 @@ impl Network {
                         self.world.dims[d].weather_override = some(accepted)
                     }
                 },
+                WorldChange.Sky(sky) => {
+                    let old = self.world.dims[d].weather_override ?? self.world.weather
+                    var weather = old
+                    weather.set_parameters(sky.clear ?? old.clear_weather_time, sky.rain ?? old.rain_time, sky.raining ?? old.raining, sky.thundering ?? old.thundering)
+                    weather.thunder_time = sky.thunder ?? old.thunder_time
+                    if let accepted = self.choose_weather(d, old, weather) {
+                        self.world.dims[d].weather_override = some(accepted)
+                    }
+                },
+                WorldChange.Rule(name, value) => {
+                    if self.world.game_rules.value_of(name.copy()) == some(value) { continue }
+                    self.world.game_rules.set(name.copy(), value)
+                    self.rule_changed(name.copy(), value)
+                },
+                WorldChange.Spawn(at, yaw, pitch) => {
+                    let spawn = Spawn { dimension: self.world.dims[d].id.copy(), pos: BlockPos { x: at.0, y: at.1, z: at.2 }, yaw: wrap_degrees(yaw), pitch: clamp_f32(pitch, -90.0, 90.0) }
+                    if self.dim_is(d, "overworld") or self.respawn.dimension == spawn.dimension { self.change_spawn(spawn) } else { self.world.dims[d].spawn_override = some(spawn) }
+                },
+                WorldChange.Edge(damage, buffer, distance, time) => self.set_border_edge(d, damage, buffer, distance, time),
+                WorldChange.Force(x, z, on) => {
+                    if self.levels[d].set_forced(ChunkPos { x: x, z: z }, on) {
+                        self.level_lines()
+                        self.levels[d].dispatch()
+                    }
+                },
             }
+        }
+    }
+
+    // The border's edge as a plugin sets it, each part where it's told, as `worldborder damage` and
+    // `worldborder warning` do (CAL-2839).
+    fn set_border_edge(mut self, d: usize, damage: f64?, buffer: f64?, distance: i32?, time: i32?) {
+        if let amount = damage { self.world.dims[d].border.damage_per_block = amount }
+        if let far = buffer { self.world.dims[d].border.safe_zone = far }
+        if let far = distance {
+            self.world.dims[d].border.warning_blocks = far
+            self.broadcast_in(d, encode_play(ClientboundSetBorderWarningDistance { warning_blocks: far }))
+        }
+        if let ticks = time {
+            self.world.dims[d].border.warning_time = ticks
+            self.broadcast_in(d, encode_play(ClientboundSetBorderWarningDelay { warning_delay: ticks }))
         }
     }
 
@@ -43528,11 +43606,11 @@ impl Network {
         return self.world.dims[d].clocks_override.copy() ?? self.world.clocks.copy()
     }
 
-    fn set_plugin_world_time(mut self, d: usize, ticks: i32) {
+    fn set_plugin_world_time(mut self, d: usize, ticks: i64) {
         let clock = self.world.dims[d].default_clock else return
         var clocks = self.clocks_in(d)
         let i = clocks.index_of(clock) else return
-        clocks.clocks[i].total_ticks = i64(ticks)
+        clocks.clocks[i].total_ticks = ticks
         clocks.clocks[i].partial_tick = 0.0f32
         clocks.dirty = true
         let update = clocks.update_at(i, self.world.advance_time)
@@ -44376,6 +44454,11 @@ impl Network {
         self.levels[d].recipes = self.world.recipes.copy()
         let outer = self.levels[d].queue.generation
         self.levels[d].queue.generation = generation + 1
+        if let BlockDeed.Blast(blast) = s.deed {
+            self.plugin_blast(d, blast)
+            self.levels[d].queue.generation = outer
+            return
+        }
         self.refresh_entity_place(d)
         let lent_maps = self.maps_acquire(d)
         let previous = self.sequences_at
@@ -44397,6 +44480,45 @@ impl Network {
         self.heard_now(d)
     }
 
+    // An explosion a plugin made (CAL-2839), as a mob's where a living entity made it and with
+    // nothing it breaks decaying where nobody did.
+    fn plugin_blast(mut self, d: usize, blast: PluginBlast) {
+        let types = match self.living_facts {
+            some(lf) => lf.damage.copy(),
+            none => return,
+        }
+        let (x, y, z) = (blast.at.x, blast.at.y, blast.at.z)
+        var source = Damage { kind: types.id("explosion"), at: some((x, y, z)) }
+        var e = Explosion { x: x, y: y, z: z, radius: blast.power, fire: blast.fire, interaction: BlastEffect.Keep, calculator: Calculator.Plain, mob_griefing: self.world.mob_griefing }
+        if blast.breaks { e.interaction = BlastEffect.Destroy }
+        if let (by, id, uuid) = self.blast_maker(blast.by) {
+            if by == d {
+                source = Damage { kind: types.id("player_explosion"), cause: id, direct: id, at: some((x, y, z)), living_cause: true, mob: some(uuid) }
+                e.source = some(id)
+                e.indirect = some(uuid)
+                if blast.breaks { e.interaction = self.world.explosions.interaction(Cause.Mob, self.world.mob_griefing) }
+            }
+        }
+        self.explode(d, e, source, plain_look(), false)
+    }
+
+    // The level, the network ID and the UUID of the entity whose handle is `raw`, a player's among
+    // them.
+    fn blast_maker(self, raw: u64) -> (usize, i32, (i64, i64))? {
+        if raw == 0 { return none }
+        if let slot = self.plugin_slot(raw) {
+            let held = self.connections[slot] else return none
+            let c = held.value else return none
+            let who = c.profile else return none
+            return some((c.player.dim, c.player.entity_id, (who.id.most, who.id.least)))
+        }
+        let (d, id) = self.plugin_entity_at(raw) else return none
+        let there = self.entities[d] else return none
+        let es = there.value else return none
+        let uuid = es.list.uuid_of(id) else return none
+        return some((d, id, uuid))
+    }
+
     // What a plugin's call did to the block at x, y, z of the level `d` besides setting it, with what
     // `plugin_set` lends the level for it (CAL-2839).
     fn plugin_deed(mut self, d: usize, x: i32, y: i32, z: i32, deed: BlockDeed) {
@@ -44406,6 +44528,8 @@ impl Network {
                 break_naturally(mut self.levels[d], x, y, z, tool, drop, effect, experience)
                 self.levels[d].forget_replaced_hopper(x, y, z)
             },
+            // `plugin_set` has done that one.
+            BlockDeed.Blast(_) => {},
             BlockDeed.Meal(face) => use_bone_meal(mut self.levels[d], x, y, z, face),
             BlockDeed.Tick => tick_there(mut self.levels[d], x, y, z),
             BlockDeed.FluidTick => tick_fluid_there(mut self.levels[d], x, y, z),
@@ -139788,23 +139912,26 @@ impl Network {
             yaw = turn_yaw
         }
         let spawn = Spawn { dimension: self.world.dims[source.dim].id.copy(), pos: pos, yaw: wrap_degrees(yaw), pitch: clamp_f32(pitch, -90.0, 90.0) }
-        let old = self.respawn.copy()
-        let unchanged = old.dimension == spawn.dimension and old.pos == spawn.pos and old.yaw == spawn.yaw and old.pitch == spawn.pitch
-        if not unchanged {
-            self.respawn = spawn.copy()
-            if let kept = self.level_data.take() {
-                var data = kept
-                data.spawn = spawn.copy()
-                self.level_data = some(data)
-            }
-            self.broadcast(encode_play(ClientboundSetDefaultSpawnPosition { pos: GlobalPos { dimension: spawn.dimension.copy(), pos: spawn.pos }, yaw: spawn.yaw, pitch: spawn.pitch }))
-            // `setRespawnData` works out the spawn players respawn by again, after it's sent the
-            // one it was given (CAL-705).
-            self.update_effective_respawn()
-        }
+        self.change_spawn(spawn)
         let args: List<Argument> = [Argument.Number(Tag.Int(pos.x)), Argument.Number(Tag.Int(pos.y)), Argument.Number(Tag.Int(pos.z)), Argument.Number(Tag.Float(spawn.yaw)), Argument.Number(Tag.Float(spawn.pitch)), Argument.Text(Component.literal(spawn.dimension.to_string()))]
         self.success(source, Component.translatable_args(String("commands.setworldspawn.success"), args), true)
         return 1
+    }
+
+    // The world's spawn made `spawn`, `setRespawnData`, unless it's that already.
+    fn change_spawn(mut self, spawn: Spawn) {
+        let old = self.respawn.copy()
+        if old.dimension == spawn.dimension and old.pos == spawn.pos and old.yaw == spawn.yaw and old.pitch == spawn.pitch { return }
+        self.respawn = spawn.copy()
+        if let kept = self.level_data.take() {
+            var data = kept
+            data.spawn = spawn.copy()
+            self.level_data = some(data)
+        }
+        self.broadcast(encode_play(ClientboundSetDefaultSpawnPosition { pos: GlobalPos { dimension: spawn.dimension.copy(), pos: spawn.pos }, yaw: spawn.yaw, pitch: spawn.pitch }))
+        // `setRespawnData` works out the spawn players respawn by again, after it's sent the
+        // one it was given (CAL-705).
+        self.update_effective_respawn()
     }
 
     // `setidletimeout` as `SetPlayerIdleTimeoutCommand` runs it (CAL-356): the timeout set, and

@@ -2792,4 +2792,36 @@ int32_t calcite_v1_block_drops(uint64_t ctx, uint64_t world, const uint8_t* pos_
     return t->block_drops(t->host, ctx, world, pos_ptr, pos_len, state, how_ptr, how_len, out_ptr, out_cap);
 }
 
+int32_t calcite_v1_world_look(uint64_t ctx, uint64_t world, const uint8_t* part_ptr, size_t part_len, uint8_t* out_ptr, size_t out_cap) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 385u || (size_t)t->struct_size < offsetof(CalciteHostV1, world_look) + sizeof(t->world_look) || t->world_look == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->world_look(t->host, ctx, world, part_ptr, part_len, out_ptr, out_cap);
+}
+
+int32_t calcite_v1_world_act(uint64_t ctx, uint64_t world, const uint8_t* act_ptr, size_t act_len) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 386u || (size_t)t->struct_size < offsetof(CalciteHostV1, world_act) + sizeof(t->world_act) || t->world_act == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->world_act(t->host, ctx, world, act_ptr, act_len);
+}
+
+int32_t calcite_v1_feature_look(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, const uint8_t* feature_ptr, size_t feature_len, uint8_t* out_ptr, size_t out_cap) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 387u || (size_t)t->struct_size < offsetof(CalciteHostV1, feature_look) + sizeof(t->feature_look) || t->feature_look == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->feature_look(t->host, ctx, world, pos_ptr, pos_len, feature_ptr, feature_len, out_ptr, out_cap);
+}
+
+int32_t calcite_v1_chunk_look(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z, uint8_t* out_ptr, size_t out_cap) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 388u || (size_t)t->struct_size < offsetof(CalciteHostV1, chunk_look) + sizeof(t->chunk_look) || t->chunk_look == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->chunk_look(t->host, ctx, world, chunk_x, chunk_z, out_ptr, out_cap);
+}
+
 #endif

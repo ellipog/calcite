@@ -752,22 +752,21 @@ A 16x16x16 chunk section in bulk: runtime block-state IDs and biome indexes, as 
 
 ### BlockLook
 
-What a block is like where it is, besides its state. 56 bytes, aligned to 8.
+What a block is like where it is, besides its state. 48 bytes, aligned to 8.
 
 | Field | Type | Offset | Means |
 | --- | --- | --- | --- |
-| `biome` | `u64` | 0 | The biome the world has for the 4 by 4 by 4 blocks it's one of, a registry entry. |
-| `computed_biome` | `u64` | 8 | The biome the game goes by there. Near the edge of a biome it's the one across the edge for some blocks, so that edges aren't straight. |
-| `light` | `i32` | 16 | The brighter of its light from the sky and from blocks, 0 to 15, by night as by day. |
-| `sky_light` | `i32` | 20 | Its light from the sky. |
-| `block_light` | `i32` | 24 | Its light from blocks. |
-| `power` | `u32` | 28 | The redstone signal the block has toward each side, four bits each: down, up, north, south, west and east. |
-| `around` | `u32` | 32 | The signal the block next to each side has toward this one, in the same way. |
-| `direct_power` | `i32` | 36 | The strongest signal the blocks around power it with directly. |
-| `temperature` | `f32` | 40 | How warm it is there, which falls with height. |
-| `downfall` | `f32` | 44 | How wet the biome is. |
-| `stands` | `u32` | 48 | 1 if the state asked about can stay there, or else 0. |
-| `reserved` | `u32` | 52 | Zero. |
+| `biome` | `u64` | 0 | Its biome, a registry entry. |
+| `light` | `i32` | 8 | The brighter of its light from the sky and from blocks, 0 to 15, by night as by day. |
+| `sky_light` | `i32` | 12 | Its light from the sky. |
+| `block_light` | `i32` | 16 | Its light from blocks. |
+| `power` | `u32` | 20 | The redstone signal the block has toward each side, four bits each: down, up, north, south, west and east. |
+| `around` | `u32` | 24 | The signal the block next to each side has toward this one, in the same way. |
+| `direct_power` | `i32` | 28 | The strongest signal the blocks around power it with directly. |
+| `temperature` | `f32` | 32 | How warm it is there, which falls with height. |
+| `downfall` | `f32` | 36 | How wet the biome is. |
+| `stands` | `u32` | 40 | 1 if the state asked about can stay there, or else 0. |
+| `reserved` | `u32` | 44 | Zero. |
 
 ### StageInfo
 
