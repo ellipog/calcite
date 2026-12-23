@@ -3527,6 +3527,15 @@ fn dispatch_redstone_change(dr: mut Driver, c: RuleCaller, here: u64, pos: Block
     return power.max(0).min(15)
 }
 
+// The regions of plugins' callbacks since a barrier: as the first of them had them, and as the last
+// did, with the players and tickets those were worked out from (CAL-2907).
+struct CallbackLayouts {
+    first: Shared<Layout>
+    last: Shared<Layout>
+    placed: List<Placed>
+    tickets: List<TicketAnchor>
+}
+
 struct ChunkEventFrame {
     at: u64
     dim: usize
@@ -10080,6 +10089,8 @@ pub struct Network {
     journal_server_tick: u64 = 0
     read_owners_revision: u64? = none
     tick_owners_revision: (u64, usize)? = none
+    // The regions of plugins' callbacks since the last barrier, `callback_layout` (CAL-2907).
+    callback_layouts: CallbackLayouts? = none
     rig_trace: List<String>? = none
     journal_opened_tick: u64 = 0
     journal_progress_slot: u64 = 0
@@ -32270,17 +32281,53 @@ impl Network {
             }
             if let cx_cb_23548 = self.connections[i] {
                 let c = cx_cb_23548.value else panic("empty conn")
-                let sim = if c.player.dim < self.levels.len() {
-                    self.levels[c.player.dim].dm.simulation_distance()
-                } else {
-                    self.world.settings.simulation_distance
-                }
-                // A barrier handoff can precede the client's next tracking-center update.
-                let chunk = ChunkPos.containing(c.player.x, c.player.z)
-                placed.push(Placed { player: c.player.entity_id, dim: c.player.dim, x: chunk.x, z: chunk.z, simulation: sim.max(0), slot: i })
+                placed.push(self.placed(c, i))
             }
         }
         return placed
+    }
+
+    fn placed(self, c: Connection, slot: usize) -> Placed {
+        let sim = if c.player.dim < self.levels.len() {
+            self.levels[c.player.dim].dm.simulation_distance()
+        } else {
+            self.world.settings.simulation_distance
+        }
+        // A barrier handoff can precede the client's next tracking-center update.
+        let chunk = ChunkPos.containing(c.player.x, c.player.z)
+        return Placed { player: c.player.entity_id, dim: c.player.dim, x: chunk.x, z: chunk.z, simulation: sim.max(0), slot: slot }
+    }
+
+    // The regions the callbacks of players' events and records run in, of the players where they are
+    // by now. What a callback saves waits under its region's number until the barrier, so the next
+    // one there has to run under that number too (CAL-2907). The first callback after a barrier has
+    // them numbered from 1, and those regions keep their numbers until the next, whoever else moves,
+    // comes or goes. The barrier's own layout isn't used, as its numbers grow for as long as the
+    // server runs, and plugins' permissions and async I/O are kept by number.
+    fn callback_layout(mut self, placed: List<Placed>) -> Shared<Layout> {
+        let tickets = collect_ticket_anchors(self.levels)
+        var layout = Layout.new()
+        if let kept = self.callback_layouts {
+            if kept.placed == placed and kept.tickets == tickets { return kept.last.copy() }
+            layout = kept.first.value.copy()
+        }
+        _ = layout.update_with_tickets(placed, tickets)
+        let made = Shared(layout)
+        let first = if let kept = self.callback_layouts { kept.first.copy() } else { made.copy() }
+        self.callback_layouts = some(CallbackLayouts { first: first, last: made.copy(), placed: placed.copy(), tickets: tickets })
+        return made
+    }
+
+    // The region the callbacks of the player of `con` run in, who may be out of their slot.
+    fn callback_region(mut self, con: Connection) -> u32 {
+        var placed = self.placed_players()
+        let slot = con.conn.slot()
+        if in_world(con) and (slot >= self.connections.len() or self.connections[slot] == none) {
+            placed.insert(placed.position(|p| p.slot > slot) ?? placed.len(), self.placed(con, slot))
+        }
+        let layout = self.callback_layout(placed)
+        let i = layout.value.region_of(con.player.entity_id) else return GLOBAL
+        return layout.value.regions[i].id
     }
 
     // Works out the regions from where each player in the world is and their simulation footprint,
@@ -35702,11 +35749,10 @@ impl Network {
         var snapshot: Shared<Owners>? = none
         if regional or not joined.is_empty() {
             let placed = self.placed_players(leaving)
-            var layout = Layout.new()
-            _ = layout.update_with_tickets(placed, collect_ticket_anchors(self.levels))
+            let layout = self.callback_layout(placed)
             // Use actor membership, not a nearest-chunk fallback for a moving player.
             var owners = Map<usize, u32>()
-            for r in layout.regions {
+            for r in layout.value.regions {
                 for slot in r.slots { owners.insert(slot, r.id) }
             }
             // Only region callbacks can read entities. Skip snapshots on net and global ticks.
@@ -35750,7 +35796,7 @@ impl Network {
                 online[i].merchant = self.plugin_merchant(online_slots[i])
                 online[i].nbt = some(Shared(self.player_data_tag(online_slots[i])))
             }
-            snapshot = some(Shared(Owners.of_layout(layout, placed)))
+            snapshot = some(Shared(Owners.of_layout(layout.value, placed)))
         }
         return (Shared(online), snapshot)
     }
@@ -38441,8 +38487,9 @@ impl Network {
         return self.last_break_op
     }
 
-    // Only the actor's name and UUID are queryable. No other players,
-    // inventories, entity lists or world data have to be collected.
+    // Only the actor's name and UUID are queryable. No inventories, entity
+    // lists or world data have to be collected, and of other players only
+    // where they are, for the region it runs in.
     fn audit_record(mut self, con: Connection, d: usize, event: u32, operation: i64, record: own JavaHashMap<String, Tag>) -> EventOutcome {
         if operation <= 0 { return EventOutcome { cancelled: true, check_failed: true } }
         let check = event == EVENT_BLOCK_BREAK_CHECK
@@ -38468,16 +38515,7 @@ impl Network {
         fields.insert(String("player"), Tag.Long(i64.wrap(info.player)))
         fields.insert(String("record"), Tag.Compound(body))
         let ok(input) = frame_event(fields) else return EventOutcome { cancelled: true, check_failed: true }
-        // The region the last barrier put the player in, where the level has several. Its entities'
-        // turns can't say, as they split by region only under live actors.
-        var region = GLOBAL
-        if self.regions.entity_owners.has_multiple_regions_in(d) {
-            if let i = self.regions.layout.region_of(con.player.entity_id) {
-                if self.regions.layout.regions[i].dim == d {
-                    region = self.regions.layout.regions[i].id
-                }
-            }
-        }
+        let region = self.callback_region(con)
         let dr = mut self.driver.value else return EventOutcome { cancelled: true, check_failed: true }
         let online = dr.host.bindings.online.take()
         let prior = (dr.host.client, dr.host.bindings.region_player, dr.host.bindings.region_world, dr.host.bindings.region)
@@ -40144,6 +40182,10 @@ impl Network {
             self.refresh_equipment_effects()
         }
         self.apply_plugin_world_changes()
+        // What callbacks saved is applied below, so nothing waits under a region's number any more,
+        // and the frame that has the old numbers goes too.
+        self.callback_layouts = none
+        self.tick_callbacks = none
         if not self.has_plugin_services() {
             let kept = self.plugins_keep_owners()
             self.tell_departures(kept)
@@ -110167,13 +110209,12 @@ impl Network {
 
     // The player's current actor membership, not a region number from an earlier
     // layout. The target may have moved to a different actor since the request.
-    fn same_mining_region(self, slot: usize, d: usize, x: i32, z: i32) -> bool {
+    fn same_mining_region(mut self, slot: usize, d: usize, x: i32, z: i32) -> bool {
         let placed = self.placed_players()
-        var layout = Layout.new()
-        _ = layout.update_with_tickets(placed, collect_ticket_anchors(self.levels))
-        for r in layout.regions {
+        let layout = self.callback_layout(placed)
+        for r in layout.value.regions {
             if r.slots.contains(slot) {
-                return r.id != 0 and Owners.of_layout(layout, placed).of(d, x >> 4, z >> 4) == r.id
+                return r.id != 0 and Owners.of_layout(layout.value, placed).of(d, x >> 4, z >> 4) == r.id
             }
         }
         return false
@@ -172432,6 +172473,53 @@ fn plugin_teleport_barrier_ownership() {
     assert(online.value[0].region != online.value[1].region)
     assert(owners!.value.of(0, 100, -100) == online.value[0].region)
     assert(owners!.value.of(0, 0, 0) == online.value[1].region)
+}
+
+// Each player's callbacks run in one region, those with a directory of who's online and those
+// without, also after a move the barrier hasn't seen yet and with the player out of their slot. And
+// a region keeps its number until a barrier, whoever else joins and parts (CAL-2907).
+@test
+fn plugin_callback_regions() {
+    let net = Net.new()!
+    let (network, slot) = ticking_server(net)
+    var server = network
+    var slots: List<usize> = [slot]
+    for id in [3, 4] {
+        let (other, at) = ticking_server(net)
+        var second = other
+        var con = second.take_conn(at)!
+        con.player.entity_id = id
+        while server.connections.len() <= at { server.connections.push(none) }
+        server.put_conn(at, con)
+        slots.push(at)
+    }
+    for (k, name) in ["Traveler", "Steve", "Alex"].enumerate() {
+        var c = server.take_conn(slots[k])!
+        c.profile = some(GameProfile.offline(String(name)))
+        if k == 2 { c.player.x = 3208.0 }
+        server.put_conn(slots[k], c)
+    }
+    // Steve with the traveler, alone, with Alex and with the traveler again, and once more after a
+    // barrier, where the numbers start from 1 again.
+    for (x, barrier, want) in [(8.0, false, [1u32, 1, 2]), (1608.0, false, [1, 3, 2]), (3208.0, false, [1, 2, 2]), (8.0, false, [1, 1, 2]), (1608.0, true, [1, 2, 3]), (8.0, false, [1, 1, 3])] {
+        var moved = server.take_conn(slots[1])!
+        moved.player.x = x
+        server.put_conn(slots[1], moved)
+        if barrier { server.plugin_barrier() }
+        var joined = List<usize>()
+        let (online, _) = server.player_directory(slots, false, mut joined, true)
+        var numbers = List<u32>()
+        for (k, at) in slots.enumerate() {
+            let out = server.take_conn(at)!
+            let who = out.copy()
+            let away = server.callback_region(who)
+            server.put_conn(at, out)
+            let there = server.callback_region(who)
+            assert(away == online.value[k].region and there == away, "at {x}: {away} and {there}, not {online.value[k].region}")
+            numbers.push(there)
+        }
+        assert(numbers == want.to_list(), "at {x}: {numbers}, not {want}")
+    }
 }
 
 @test
