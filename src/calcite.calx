@@ -51,7 +51,6 @@ import java.date.{to_string, zone_name}
 import java.number.{parse_long}
 import java.properties.{Properties}
 import java.text.{split_trimmed}
-import json.strict.{parse_strict}
 import json.tree.{Json, get}
 import worldgen.density.{data_json}
 import nbt.tag.{Accounter, Tag}
@@ -69,7 +68,7 @@ import registry.streams.{Streams}
 import resources.identifier.{Identifier}
 import server.access.{Access, Converted, Named, OfflineLookup, convert_old_users, old_lists_removed}
 import server.users.{UserCache}
-import server.boot.{Boot, cache_key, cache_key_prefix, cache_path, cleanup_stale_boot_parts, load_boot, peek_boot_key, publish_boot_for, vanilla_cache_key}
+import server.boot.{Boot, baked_stems, cache_key, cache_key_prefix, cache_path, cleanup_stale_boot_parts, load_boot, peek_boot_key, publish_boot_for, vanilla_cache_key, world_data as generation_data}
 import server.lifecycle.{has_foreign_entries, world_lifecycle_with}
 import plugin.bundle.{may_have_plugins}
 import plugin.capabilities.{Budgets, parse_trusted}
@@ -85,7 +84,8 @@ import plugin.pack.{describe, pack_plugin, warning}
 import server.config.{CalciteConfig, default_text}
 import server.heartbeat.{DEFAULT_URL as HEARTBEAT_URL, Heartbeat, ID_FILE as HEARTBEAT_ID_FILE, INITIAL_DELAY_MS as HEARTBEAT_INITIAL_DELAY_MS, INTERVAL_MS as HEARTBEAT_INTERVAL_MS, send_once as heartbeat_send_once, suppressed_by_env as heartbeat_suppressed_by_env}
 import server.i18n.{Locale, console_after_crash, console_bad_port, console_cant_listen, console_eula_hint, console_heartbeat, console_mgmt_cant_start, console_services_env, console_stopping, log_launch_updated_failed, log_anti_xray_fake_ores_bad, log_launch_upgraded, log_restart_ip_change_failed, log_restart_ip_change_lost, log_restart_ip_changed, log_restart_ip_port_change_failed, log_restart_ip_port_changed, log_restart_ip_unknown, log_restart_mgmt_failed, log_restart_port_change_failed, log_restart_port_changed, updater_empty_restarting, updater_handoff_received, updater_restart_resuming, updater_start_rollback_failed, updater_start_rolled_back, updater_waiting_empty, updater_waiting_restart}
-import render.command.{read_job, run as run_render}
+import render.command.{Outcome, read_job, run as run_render}
+import render.generate.{read_check, read_drawing, run_check, run_drawing}
 import server.i18n.{log_local_identity_inactive, log_parallel_regions_option, log_plugins_restore_aside, log_plugins_restore_aside_stuck, log_plugins_restore_kept, log_plugins_restore_not_done, log_plugins_restore_sessions_dropped, log_plugins_restore_stuck, log_plugins_restore_waiting, log_plugins_restore_waiting_held, log_plugins_restored, log_restart_plugin_state, log_threads, pack_done, pack_failed}
 import server.profiler_ui.{overload_entries}
 import server.threads.{here as thread_plan}
@@ -117,7 +117,7 @@ import server.profiler.{STEP_LOOP_END, STEP_SWEEP}
 import server.properties.{ServerProperties, load, new_secret, settled}
 import server.eula.{EULA_LINK, read_eula}
 import server.open_files.{FEW_FILES, raise_open_files}
-import server.options.{HELP, Options, parallel_regions, parse, split}
+import server.options.{HELP, Options, command_of, parallel_regions, parse, split}
 import server.query.{Query, QueryInfo}
 import server.rcon.{Rcon}
 import server.restart.{Adoption, QueryPlace, RconPlace, Restarter, adopt_control, program_path, receive, receive_prewarmed}
@@ -1022,47 +1022,10 @@ fn world_data_of(setup: Setup, boot: Boot, loaded: own LoadedPacks, allow: mut A
         },
     }
     var resources = opened
-    // With the worldgen tags, which features and `locate` read, else a world with a pack of its
-    // own generates flat (CAL-447); and the block transformers, which an item's
-    // `block_transformer` names, a pack's among them, read as one's first used (CAL-1178).
-    let dirs: List<(String, String)> = [(String("worldgen"), String(".json")), (String("tags/worldgen"), String(".json")), (String("structure"), String(".nbt")), (String("dimension"), String(".json")), (String("block_transformer"), String(".json"))]
     let functions = FunctionFiles.read(resources, mut logs)
-    let data = Shared(resources.data(dirs))
+    let data = Shared(generation_data(resources))
     resources.drop_preloaded()
     return (some(data), functions, some(shown))
-}
-
-// The world's dimensions as it runs with them, `WorldDimensions.bake`: each of `stems`, the world's
-// settings', unless its packs have one of the same ID in `dimension/`, which stands in for it, as
-// a world's packs' do every time it starts, without changing what's saved (CAL-92). A pack's that
-// isn't JSON is left out here: the registries' loading would have stopped the server for it.
-fn baked_stems(stems: JavaHashMap<String, Tag>, data: Shared<Data>?) -> JavaHashMap<String, Tag> {
-    var out = stems.copy()
-    let d = data else return out
-    for i in 0..d.value.len() {
-        let path = d.value.name(i)
-        // `data/<namespace>/dimension/<path>.json`
-        if not path.starts_with("data/") or not path.ends_with(".json") {
-            continue
-        }
-        let rest = path[5..]
-        let slash = rest.find("/") else continue
-        let namespace = rest[..slash]
-        let inside = rest[slash + 1..]
-        if not inside.starts_with("dimension/") {
-            continue
-        }
-        let id = "{namespace}:{inside[10..inside.len() - 5]}"
-        let bytes = match d.value.read(i) {
-            ok(b) => b,
-            err(_) => continue,
-        }
-        match parse_strict(bytes) {
-            ok(json) => out.insert(id, Tag.from_json(json)),
-            err(_) => {},
-        }
-    }
-    return out
 }
 
 // What configuration sends every player, from what the data packs made, the server's language,
@@ -1937,21 +1900,22 @@ pub fn serve_with_packet_encoders(packet_encoders: usize?) ! String {
             },
         }
     }
-    // A saved world drawn from above into a PNG, ending with status 1 if it can't be. It opens no
-    // log and starts no server (CAL-2496).
-    if arguments.contains("--render") {
+    // A saved world drawn from above into a PNG (CAL-2496), and a generator drawn or checked
+    // (CAL-2493), ending with status 1 if it can't be, or if the check finds something. It opens no
+    // log and starts no server.
+    if let command = command_of(arguments) {
         let loc = Locale.detect_system()
-        let drawn = match read_job(loc, arguments, parts.vanilla) {
-            ok(job) => run_render(loc, job),
+        let done = match command_outcome(loc, command, arguments, parts.vanilla) {
+            ok(o) => o,
             err(why) => {
                 eprintln(why)
                 exit(1)
             },
         }
-        for line in drawn.lines {
+        for line in done.lines {
             println(line)
         }
-        if let why = drawn.failed {
+        if let why = done.failed {
             eprintln(why)
             exit(1)
         }
@@ -1978,6 +1942,20 @@ pub fn serve_with_packet_encoders(packet_encoders: usize?) ! String {
     if let e = failed {
         fail e
     }
+}
+
+// Runs `command`, one of those that start no server: `--render`, `--render-generator` or
+// `--check-generator`, with the options `given`. Fails with why those can't be. A plugin is built from
+// its source where it has to be, as with `--dev`.
+fn command_outcome(loc: Locale, command: String, given: List<String>, rest: List<String>) -> Outcome ! String {
+    if command == "--render" {
+        return run_render(loc, try read_job(loc, given, rest))
+    }
+    let settings = plugin_settings(CalciteConfig.defaults(), true, [], loc)
+    if command == "--check-generator" {
+        return run_check(loc, try read_check(loc, given, rest), settings, none)
+    }
+    return run_drawing(loc, try read_drawing(loc, given, rest), settings, none)
 }
 
 // The process's own ID, as Java's `ProcessHandle.current().pid()` gives it, from the system's C
