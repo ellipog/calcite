@@ -75,7 +75,7 @@ It may not hold files, sockets, processes or threads of its own, since the host 
 **Order and revisions.**
 
 - Calls for one key complete in the order the host issued them. Calls for different keys may run in parallel.
-- A read sees the host's own earlier writes to that key, durable or not.
+- A read sees the host's own earlier writes to that key, durable or not. The host answers it from memory while the write is on its way to the provider (D2622).
 - Each save names its base (the revision it replaces, or absence for a first write) and new revision. The provider checks the base and applies the save atomically. Redelivery of an already stored revision has no further effect.
 - The host takes the base from what the open instance last gave it or accepted, and loads the record first only where it doesn't know it, or for a section save of a chunk that has a record. A chunk that `presence` left out has no base till it's saved, so `presence` must list every chunk with a record. So a save, not a load before it, is what finds that something else changed a record since (D2606).
 - A failed save or an edit made while a save is in flight leaves the record dirty. Only acceptance of its newest revision clears it, or the journal having it where the provider refused it (Refused saves below). The host ignores stale acknowledgements.

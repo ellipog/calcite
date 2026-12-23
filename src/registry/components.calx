@@ -13,7 +13,7 @@ import nbt.snbt.{units_of}
 import nbt.tag.{Accounter, FLIGHT, MAX_DEPTH, Tag, calcite_mark, copied_map, flight_duration, read_any}
 import protocol.wire.{DecodeError, Reader}
 import registry.builtin.{builtin_entries, builtin_names}
-import registry.codec.{Codec, Codecs, Dispatched, Field, FloatRange, HolderCodec, HolderKind, IntRange, Kinds, Many, MapOf, Need, Read, Refs, Then, same}
+import registry.codec.{Codec, Codecs, Dispatched, Field, FloatRange, HolderCodec, HolderKind, IntRange, Kinds, Many, MapOf, Need, OwnDefaults, Read, Refs, Then, same}
 import registry.codecs.{bool_codec, by_name, def, dispense_behavior_list, f32_codec, f64_codec, field, fixed_floats, i32_codec, i64_codec, id, inline, int_interval, int_tag, item_stack_template, non_negative_int, not_air, opt, particle, positive_float, positive_int, profile, read_compound_tag, registry_codec, req, rgb_int, sound, string, string_within, style_record, text, text_raw, uuid, vec3i}
 import registry.item_views.{has_views, make_view, view_of}
 import registry.predicates.{block, holder_set, item, predicate_types, snbt_compound}
@@ -414,49 +414,53 @@ impl ItemCodecs {
 
     /// Every item's default components read now, as `read_item_defaults` reads them, so a
     /// component a stack's patch doesn't set is looked up in them, not read from the defaults' JSON
-    /// again each time it's asked for, as a mob's tick asks for its held items' (CAL-570). Left as
-    /// it was where they don't read.
+    /// again each time it's asked for, as a mob's tick asks for its held items' (CAL-570). The ones
+    /// every item shares are kept once, and past them only what each item's own patch says (#32,
+    /// CAL-2683).
     pub fn bind_defaults(mut self) {
-        var defaults = read_item_defaults_best_effort(self.codecs, self.registries.value)
-        if let ext = self.registries.value.item_extensions {
-            for (name, value) in ext.value.defaults {
-                defaults.insert(name.copy(), value.copy())
+        self.codecs.shared_defaults = some(Shared(read_shared_defaults(self.codecs, self.registries.value)))
+        self.codecs.own_defaults = Shared(read_own_defaults(self.codecs, self.registries.value))
+    }
+
+    /// For tests: how many items' own default components `bind_defaults` has read.
+    pub fn own_defaults_for_test(self) -> usize {
+        var read = 0usize
+        for (_, one) in self.codecs.own_defaults.value {
+            if one.reads {
+                read += 1
             }
         }
-        self.codecs.item_defaults = Shared(defaults)
-        // And the components every item shares, with what each item's own patch names, so a
-        // default the patch leaves as it's shared, as every item's `enchantments` is, is found
-        // without reading the item's defaults' JSON again each time a tick asks for it (#32).
-        self.codecs.shared_defaults = some(Shared(read_shared_defaults(self.codecs, self.registries.value)))
-        self.codecs.patch_keys = Shared(read_patch_keys(self.registries.value))
+        return read
     }
 
-    /// Whether `bind_defaults` read the item `item_id`'s own default components, by its whole ID,
-    /// so a tick may ask for them.
-    pub fn defaults_kept(self, item_id: String) -> bool {
-        return self.codecs.item_defaults.value.contains(item_id)
+    /// Takes the default components `from` has read, whose registries must be the same ones.
+    pub fn share_defaults(mut self, from: ItemCodecs) {
+        self.codecs.shared_defaults = from.codecs.shared_defaults.copy()
+        self.codecs.own_defaults = from.codecs.own_defaults.copy()
     }
 
-    // The default component `name` of the item `item_id`, both whole IDs, where `bind_defaults`
-    // has read the shared ones and what each item's patch names, and the item's patch neither
-    // names it nor takes it away: the shared one, or none where none is shared, as
-    // `defaults_at` would read it from the item's defaults' JSON, which leaves it as it's shared
-    // (#32). Whether that could be said, with it; not for `item_model` and `item_name`, which
-    // each item's defaults set by its name, nor for an item that isn't known.
-    fn shared_default(self, item_id: String, name: String) -> (bool, Tag?) {
-        if name == "minecraft:item_model" or name == "minecraft:item_name" {
-            return (false, none)
-        }
+    // The default component `name` of the item `item_id`, both whole IDs, from what `bind_defaults`
+    // read, and whether it could be said: not before it has, nor for an item that isn't known.
+    fn bound_default(self, item_id: String, name: String) -> (bool, Tag?) {
         let read = self.codecs.shared_defaults else return (false, none)
         let Tag.Compound(shared) = read.value else return (false, none)
-        let keys = self.codecs.patch_keys.value.find(item_id) else return (false, none)
-        for k in keys {
+        let mine = self.codecs.own_defaults.value.find(item_id) else return (false, none)
+        for (k, v) in mine.patch.value {
             if k == name {
-                return (false, none)
+                return (mine.reads, v.copy())
             }
         }
-        if shared.contains(name.copy()) {
-            return (true, some(shared[name].copy()))
+        if not mine.reads and (name == "minecraft:item_model" or name == "minecraft:item_name") {
+            return (false, none)
+        }
+        if name == "minecraft:item_model" {
+            return (true, some(Tag.Str(item_id.copy())))
+        }
+        if name == "minecraft:item_name" {
+            return (true, some(default_name(item_id, mine.block_named)))
+        }
+        if let v = shared.find(name) {
+            return (true, some(v.copy()))
         }
         return (true, none)
     }
@@ -1411,8 +1415,8 @@ impl ItemCodecs {
         }
         let read = self.codecs.shared_defaults else return false
         let Tag.Compound(shared) = read.value else return false
-        let keys = self.codecs.patch_keys.value.find(name) else return false
-        for k in keys {
+        let mine = self.codecs.own_defaults.value.find(name) else return false
+        for (k, _) in mine.patch.value {
             if k == "minecraft:enchantments" {
                 return false
             }
@@ -1499,9 +1503,9 @@ impl ItemCodecs {
                 _ => none,
             }
         }
-        let (known, shared) = self.shared_default(item_id, name)
+        let (known, bound) = self.bound_default(item_id, name)
         if known {
-            return shared
+            return bound
         }
         if not item_may_have_default(self.registries.value, item_id.copy(), name.copy()) {
             return none
@@ -1549,9 +1553,9 @@ impl ItemCodecs {
             let one = d.find(name) else return none
             return some(one.copy())
         }
-        let (known, shared) = self.shared_default(given, name)
+        let (known, bound) = self.bound_default(given, name)
         if known {
-            return shared
+            return bound
         }
         if not item_may_have_default(self.registries.value, given.copy(), name.copy()) {
             return none
@@ -1904,6 +1908,9 @@ pub fn defaults_of(c: Codecs, item_id: String, r: Registries) -> JavaHashMap<Str
     if not c.defaults_bound {
         return none
     }
+    if let all = bound_defaults_of(c, item_id) {
+        return some(all)
+    }
     let at = c.find(String("component map")) else return none
     let b = r.find_builtin(String("item")) else return none
     let name = match Identifier.parse(item_id) {
@@ -1924,6 +1931,44 @@ pub fn defaults_of(c: Codecs, item_id: String, r: Registries) -> JavaHashMap<Str
         ok(Tag.Compound(m)) => some(m),
         _ => none,
     }
+}
+
+// The default components of the item `item_id` put together from what `bind_defaults` read, in the
+// order `defaults_at` would have them, or none where it hasn't or the item isn't known.
+fn bound_defaults_of(c: Codecs, item_id: String) -> JavaHashMap<String, Tag>? {
+    let read = c.shared_defaults else return none
+    let Tag.Compound(shared) = read.value else return none
+    let mine = c.own_defaults.value.find(item_id) else return none
+    if not mine.reads {
+        return none
+    }
+    let patch = mine.patch.copy()
+    var out = JavaHashMap<String, Tag>()
+    for (k, v) in shared {
+        if not patch.value.any(|p| p.0 == k) {
+            out.insert(k.copy(), v.copy())
+        }
+    }
+    if not patch.value.any(|p| p.0 == "minecraft:item_model") {
+        out.insert(String("minecraft:item_model"), Tag.Str(item_id.copy()))
+    }
+    if not patch.value.any(|p| p.0 == "minecraft:item_name") {
+        out.insert(String("minecraft:item_name"), default_name(item_id, mine.block_named))
+    }
+    for (k, value) in patch.value {
+        if let v = value {
+            out.insert(k.copy(), v.copy())
+        }
+    }
+    return some(out)
+}
+
+// The `item_name` the item `item_id` has by default, as its codec writes it.
+fn default_name(item_id: String, block_named: bool) -> Tag {
+    let path = item_id.trim_prefix("minecraft:")
+    var name = JavaHashMap<String, Tag>()
+    name.insert(String("translate"), Tag.Str(if block_named { "block.minecraft.{path}" } else { "item.minecraft.{path}" }))
+    return Tag.Compound(name)
 }
 
 // The default components of the item `name`, whose patch of the shared ones `shared` is
@@ -2010,23 +2055,65 @@ fn read_shared_defaults(c: Codecs, r: Registries) -> Tag {
     return got.value.take() ?? Tag.End
 }
 
-// The components each item's own patch of the shared ones names, by the item's ID, with any
-// leading `!` stripped (#32). An item whose patch doesn't read as a JSON object isn't there.
-fn read_patch_keys(r: Registries) -> Map<String, List<String>> {
-    var out = Map<String, List<String>>()
+// What each item's own patch of the shared default components says, by the item's ID, its values read
+// with the component map as `defaults_at` reads them, each patch once (#32, CAL-2683).
+fn read_own_defaults(c: Codecs, r: Registries) -> Map<String, OwnDefaults> {
+    var out = Map<String, OwnDefaults>()
+    let at = c.find(String("component map")) else return out
     let b = r.find_builtin(String("item")) else return out
-    let names = r.builtin[b].entries.copy()
     let patches = item_patches()
-    for i in 0..names.len().min(patches.len()) {
-        let Json.Object(members) = parse(String(patches[i])) ?? Json.Null else continue
-        var keys = List<String>()
-        for m in members {
-            let key = if m.key.starts_with("!") { m.key[1..].copy() } else { m.key.copy() }
-            keys.push(key)
+    let blocks = block_named_items()
+    var next_block: usize = 0
+    var seen = Map<String, (Shared<List<(String, Tag?)>>, bool)?>()
+    for i in 0..r.builtin[b].entries.len().min(patches.len()) {
+        let block_named = next_block < blocks.len() and usize(blocks[next_block]) == i
+        if block_named {
+            next_block += 1
         }
-        out.insert(names[i].to_string(), keys)
+        let raw = String(patches[i])
+        if not seen.contains(raw) {
+            let read: (Shared<List<(String, Tag?)>>, bool)? = if let (one, reads) = read_own_patch(c, at, r, raw) { some((Shared(one), reads)) } else { none }
+            seen.insert(raw.copy(), read)
+        }
+        if let (patch, reads) = seen[raw] {
+            out.insert(r.builtin[b].entries[i].to_string(), OwnDefaults { block_named: block_named, patch: patch.copy(), reads: reads })
+        }
     }
     return out
+}
+
+// The patch `raw` of the shared default components, each component it names with its value, none for
+// one it takes away, and whether it reads: where it doesn't, as where it names a tag that isn't there,
+// only the names. None where it's no JSON object.
+fn read_own_patch(c: Codecs, at: usize, r: Registries, raw: String) -> (List<(String, Tag?)>, bool)? {
+    let Json.Object(members) = parse(raw.copy()) ?? Json.Null else return none
+    var given = List<Member>()
+    for m in members {
+        if not m.key.starts_with("!") {
+            given.push(Member { key: m.key.copy(), value: m.value.copy() })
+        }
+    }
+    let input = if c.nbt { Tag.from_json(Json.Object(given)).to_typed_json() } else { Json.Object(given) }
+    var refs = Refs.new()
+    var got = c.read(at, input, r, mut refs)
+    let reads = got.error == none
+    let values = match got.value.take() {
+        some(Tag.Compound(one)) => one,
+        _ => JavaHashMap<String, Tag>(),
+    }
+    var out = List<(String, Tag?)>()
+    for m in members {
+        if m.key.starts_with("!") {
+            out.push((m.key[1..].copy(), none))
+            continue
+        }
+        let value: Tag? = if let v = values.find(m.key) { some(v.copy()) } else { none }
+        if reads and value == none {
+            return none
+        }
+        out.push((m.key.copy(), if reads { value } else { none }))
+    }
+    return some((out, reads))
 }
 
 fn patch_max_stack(patch: str) -> i32? {
@@ -2111,39 +2198,6 @@ fn item_may_have_default(r: Registries, item_id: String, name: String) -> bool {
         return false
     }
     return String(patches[usize.wrap(i)]).contains(quoted)
-}
-
-// Pre-caches only the small set of hot default-component items, mob heads with
-// `minecraft:mob_visibility` and spears with `minecraft:kinetic_weapon`, which a monster holding
-// one asks for each tick, `Mob.read_held` (CAL-2665), instead of parsing all 1,400+ item patches;
-// all other items use `item_may_have_default` fast negative filtering + `defaults_of`.
-fn read_item_defaults_best_effort(c: Codecs, r: Registries) -> Map<String, Tag> {
-    var out = Map<String, Tag>()
-    let at = c.find(String("component map")) else return out
-    let b = r.find_builtin(String("item")) else return out
-    let names = r.builtin[b].entries.copy()
-    let patches = item_patches()
-    let count = names.len().min(patches.len())
-    let shared = match parse(String(shared_components())) {
-        some(Json.Object(m)) => m,
-        _ => return out,
-    }
-    let blocks = block_named_items()
-    var next_block: usize = 0
-    for i in 0..count {
-        var block_named = false
-        if next_block < blocks.len() and usize(blocks[next_block]) == i {
-            block_named = true
-            next_block += 1
-        }
-        let p = String(patches[i])
-        if p.contains("mob_visibility") or p.contains("kinetic_weapon") {
-            if let ok(defaults) = defaults_at(c, at, r, names[i].copy(), patches[i], shared, block_named) {
-                out.insert(names[i].to_string(), defaults)
-            }
-        }
-    }
-    return out
 }
 
 // `PatchKey.CODEC`: a type's ID, with `!` before it for one taken away, which must be a type that's
