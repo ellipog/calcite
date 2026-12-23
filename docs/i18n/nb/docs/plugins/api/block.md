@@ -390,7 +390,7 @@ int32_t calcite_v1_block_act(uint64_t ctx, uint64_t world, const uint8_t* pos_pt
 | --- | --- | --- |
 | `world` | [`handle:world`](README.md#handles) | Verdenen. |
 | `pos` | [`layout:BlockPos`](types.md#blockpos) | Posisjonen i denne regionen. |
-| `act` | `bytes` | Et NBT-compound der `act` sier hva. `break` knuser blokken med gjenstanden `tool`, som kan utelates, og lar væsken den holdt bli igjen: med det den slipper for verktøyet hvis `drop` er 1, partiklene og lyden hvis `effect` er det, og erfaringen hvis `experience` er det. `meal` bruker beinmel på siden `face`: 0 ned, 1 opp, 2 nord, 3 sør, 4 vest, 5 øst. `tick`, `random_tick` og `fluid_tick` ticker den. `data` gir blokkentiteten alle dataene i `data` i stedet for dem den har. `event` viser nivåhendelsen `event` der, med `data` til den, eller med sangen på platen `record`. `biome` gir den biomet med registeroppføringen `biome`. |
+| `act` | `bytes` | Et NBT-compound der `act` sier hva. `break` knuser blokken med gjenstanden `tool`, som kan utelates, og lar væsken den holdt bli igjen: med det den slipper for verktøyet hvis `drop` er 1, partiklene og lyden hvis `effect` er det, og erfaringen hvis `experience` er det. `meal` bruker beinmel på siden `face`: 0 ned, 1 opp, 2 nord, 3 sør, 4 vest, 5 øst. `tick`, `random_tick` og `fluid_tick` ticker den. `data` gir blokkentiteten alle dataene i `data` i stedet for dem den har. `event` viser nivåhendelsen `event` der, med `data` til den, eller med sangen på platen `record`. `biome` gir den biomet med registeroppføringen `biome`. `lid` holder lokket på en kiste, en tønne eller en shulkerboks åpent hvis `open` er 1, som om én spiller til hadde den åpen, og slipper det hvis det er 0. |
 
 Returnerer 0 når kallet lykkes.
 
@@ -414,3 +414,23 @@ int32_t calcite_v1_block_drops(uint64_t ctx, uint64_t world, const uint8_t* pos_
 | `how` | `bytes` | Et NBT-compound: `tool`, gjenstanden den knuses med, `entity`, håndtaket til den som knuser den, og `data`, dataene til blokkentiteten. Alle kan utelates, og da er dataene de som er der, hvis blokken er det. |
 
 Resultat: `bytes`. Et NBT-compound der `items` er gjenstandene.
+
+## block_outline
+
+Omrisset av en blokktilstand, slik en spiller som ser på den, ser det. `block_facts` har det man kan støte mot.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 390 | 1.21 | server | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_block_outline(uint64_t ctx, uint32_t state, int32_t x, int32_t z, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `state` | `u32` | Tilstanden. |
+| `x` | `i32` | X for blokken, som flytter noen planter. |
+| `z` | `i32` | Z for blokken. |
+
+Resultat: `bytes`. Det laveste og det høyeste hjørnet av hver av boksene i blokken, seks little-endian `f64` hver.

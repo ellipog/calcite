@@ -4,7 +4,7 @@ import jrt.base.{NULL, Ref, Thrown}
 import jrt.classes.{ILLEGAL_MONITOR_STATE_EXCEPTION, ILLEGAL_STATE_EXCEPTION, INTERRUPTED_EXCEPTION, IOEXCEPTION, JOB, JOBS, THREAD}
 import jrt.data.{Data, Items}
 import jrt.throwable.{log_lines, stack_text}
-import jrt.vm.{Stopped, Vm, Want}
+import jrt.vm.{Began, Stopped, Vm, Want}
 import jrt.waits.{EXCHANGE_FRAME, Frame, HttpAsk, HttpResult, Run, WAIT_FRAME}
 
 // A plugin's Java threads, on the one it has. `tools/jar2calcite/THREADS.md` says why it's like this.
@@ -526,6 +526,40 @@ fn run_other(vm: mut Vm) -> bool {
     return best != NULL
 }
 
+// As `run_other`. Where nothing else can run it sees the first wait for something that goes on off the
+// tick through, as no later tick brings that here.
+fn run_another(vm: mut Vm, since: Began) -> bool {
+    var has_run = run_other(mut vm)
+    if not has_run {
+        vm.waits.hurries = true
+        has_run = run_other(mut vm)
+        vm.waits.hurries = false
+    }
+    if has_run and vm.is_full() {
+        vm.clean(since, [])
+    }
+    return has_run
+}
+
+/// Lets the threads go on as the server stops, for `nanos` of the plugin's clock at most. They do all they
+/// can without a wait, and a wait is only seen through while `is_awaited` says there's something to wait for.
+pub fn see_out(vm: mut Vm, nanos: i64, is_awaited: fn(mut Vm) -> bool) {
+    let ends = vm.now_nanos().saturating_add(nanos)
+    let since = vm.began()
+    let hidden = vm.pin()
+    for _ in 0..MOST_RUNS {
+        if run_another(mut vm, since) {
+            continue
+        }
+        let next = next_time(mut vm)
+        if next > ends or not is_awaited(mut vm) {
+            break
+        }
+        vm.waits.ahead = next
+    }
+    vm.unpin(hidden)
+}
+
 // The next time that something another thread does falls due.
 fn next_time(vm: mut Vm) -> i64 {
     let waits = is_server_thread(mut vm)
@@ -557,6 +591,16 @@ pub fn until(vm: mut Vm, nanos: i64) -> i64 {
     return if nanos == NEVER { NEVER } else { vm.now_nanos().saturating_add(nanos.max(0)) }
 }
 
+fn hurry(vm: mut Vm) -> bool {
+    for i in 0..vm.hurries.len() {
+        let work = vm.hurries[i]
+        if work(mut vm) {
+            return true
+        }
+    }
+    return false
+}
+
 /// Waits. True once what it waits for is there, and false once its time is up.
 //~ pausable
 pub fn pause(vm: mut Vm, want: Want) -> bool ! Thrown {
@@ -582,10 +626,10 @@ pub fn pause(vm: mut Vm, want: Want) -> bool ! Thrown {
             fail Thrown.Waiting
         }
         // It can't stop, so the others get their turn while it stands here.
-        if run_other(mut vm) {
-            if vm.is_full() {
-                vm.clean(since, [])
-            }
+        if run_another(mut vm, since) {
+            continue
+        }
+        if not want.rests and hurry(mut vm) {
             continue
         }
         let next = next_time(mut vm).min(want.until)

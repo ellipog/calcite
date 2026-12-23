@@ -717,7 +717,7 @@ int32_t calcite_v1_world_change(uint64_t ctx, uint64_t world, const uint8_t* act
 | Parameter | Typ | Beskrivning |
 | --- | --- | --- |
 | `world` | [`handle:world`](README.md#handles) | Den inlästa världen. |
-| `act` | `bytes` | En NBT-compound vars `act` säger vad. `rule` sätter serverns spelregel `rule` till `value`, 1 eller 0 för av/på. `time` ställer världens klocka på `time` tick. `weather` sätter `raining`, `thundering` och hur många tick det klara vädret, `clear`, regnet, `rain`, och åskan, `thunder`, varar till. `spawn` sätter startplatsen: `pos`, `yaw` och `pitch`. Spelare startar bara där i övervärlden. `border` sätter `damage`, `buffer`, `warning_distance` och `warning_time`. `force` håller chunken `x`, `z` inläst om `forced` är 1, och släpper den om det är 0. Det som utelämnas i `weather` och `border` förblir som det är. |
+| `act` | `bytes` | En NBT-compound vars `act` säger vad. `rule` sätter serverns spelregel `rule` till `value`, 1 eller 0 för av/på. `time` ställer världens klocka på `time` tick. `weather` sätter `raining`, `thundering` och hur många tick det klara vädret, `clear`, regnet, `rain`, och åskan, `thunder`, varar till. `spawn` sätter startplatsen: `pos`, `yaw` och `pitch`. Spelare startar bara där i övervärlden. `border` sätter `damage`, `buffer`, `warning_distance` och `warning_time`. `force` håller chunken `x`, `z` inläst om `forced` är 1, och släpper den om det är 0. `ticket` gör det för pluginet, med `held`, tills den släpps eller pluginet stannar. `load` läser in chunken `x`, `z` under senare tick och släpper den strax efter: `chunk_loaded` säger när den är där. `inhabited` sätter hur många tick, `ticks`, spelare har varit i närheten av den. `resend` skickar den en gång till till spelarna som har den. `save` sparar världarna. Det som utelämnas i `weather` och `border` förblir som det är. |
 
 Returnerar 0 vid framgång.
 
@@ -743,14 +743,14 @@ Resultat: `bytes`. En NBT-compound: `placed`, 1 om den skulle placeras där, och
 
 ## chunk_look
 
-Hur en chunk är just nu, utan att läsa in den.
+Läser en del av hur en chunk är just nu, utan att läsa in den. `state` har `loaded`, `generated`, `forced`, `inhabited`, de tick spelare har varit i närheten, `ticking`, hur mycket av den som tickar: 0 inget, 1 blocken, 2 även entiteterna, och `tickets`, ID:n för de plugin som håller den inläst. `contents` har `block_entities`, X, Y och Z för varje blockentitet i tur och ordning. `viewers` har `players`, handtagen för de spelare vars klienter har den. `structures` har `structures`, en lista över strukturerna som når in i den, var och en med sitt `id`, chunken `x`, `z` den börjar i, och `pieces`, det lägsta och det högsta hörnet av varje del, sex tal vardera. Returnerar `bad_argument` för en annan del.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
 | 388 | 1.21 | server | ingen | `core` | versionstålig |
 
 ```c
-int32_t calcite_v1_chunk_look(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z, uint8_t* out_ptr, size_t out_cap);
+int32_t calcite_v1_chunk_look(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z, const uint8_t* part_ptr, size_t part_len, uint8_t* out_ptr, size_t out_cap);
 ```
 
 | Parameter | Typ | Beskrivning |
@@ -758,5 +758,27 @@ int32_t calcite_v1_chunk_look(uint64_t ctx, uint64_t world, int32_t chunk_x, int
 | `world` | [`handle:world`](README.md#handles) | Världen. |
 | `chunk_x` | `i32` | Chunkens X. |
 | `chunk_z` | `i32` | Chunkens Z. |
+| `part` | `str` | Vilken del. |
 
-Resultat: `bytes`. En NBT-compound: `loaded`, `forced`, `inhabited`, de tick spelare varit i närheten, och `block_entities`, X, Y och Z för varje blockentitet i tur och ordning.
+Resultat: `bytes`. Delen, som en NBT-compound.
+
+## chunk_layer
+
+Blocken, biomen eller ljuset i en hel inläst chunk i ett anrop. Returnerar `not_found` där chunken inte är inläst.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 389 | 1.21 | server | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_chunk_layer(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z, uint32_t layer, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Världen. |
+| `chunk_x` | `i32` | Chunkens X. |
+| `chunk_z` | `i32` | Chunkens Z. |
+| `layer` | [`enum:ChunkLayer`](types.md#chunklayer) | Vilket av dem. |
+
+Resultat: `bytes`. Chunkens sektioner från den lägsta. Varje börjar med en byte: 1 där ett värde för hela sektionen följer, 0 där det finns ett för varje block, på index `(y * 16 + z) * 16 + x`. Ett block är en little-endian `u32`, dess tillstånd, ett biom också, dess nummer i registret, och en ljusnivå en byte.

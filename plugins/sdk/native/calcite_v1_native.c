@@ -2872,12 +2872,28 @@ int32_t calcite_v1_feature_look(uint64_t ctx, uint64_t world, const uint8_t* pos
     return t->feature_look(t->host, ctx, world, pos_ptr, pos_len, feature_ptr, feature_len, out_ptr, out_cap);
 }
 
-int32_t calcite_v1_chunk_look(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z, uint8_t* out_ptr, size_t out_cap) {
+int32_t calcite_v1_chunk_look(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z, const uint8_t* part_ptr, size_t part_len, uint8_t* out_ptr, size_t out_cap) {
     const CalciteHostV1* t = calcite_v1_table;
     if (t == NULL || t->fn_count <= 388u || (size_t)t->struct_size < offsetof(CalciteHostV1, chunk_look) + sizeof(t->chunk_look) || t->chunk_look == NULL) {
         return CALCITE_V1_STATUS_UNSUPPORTED;
     }
-    return t->chunk_look(t->host, ctx, world, chunk_x, chunk_z, out_ptr, out_cap);
+    return t->chunk_look(t->host, ctx, world, chunk_x, chunk_z, part_ptr, part_len, out_ptr, out_cap);
+}
+
+int32_t calcite_v1_chunk_layer(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z, uint32_t layer, uint8_t* out_ptr, size_t out_cap) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 389u || (size_t)t->struct_size < offsetof(CalciteHostV1, chunk_layer) + sizeof(t->chunk_layer) || t->chunk_layer == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->chunk_layer(t->host, ctx, world, chunk_x, chunk_z, layer, out_ptr, out_cap);
+}
+
+int32_t calcite_v1_block_outline(uint64_t ctx, uint32_t state, int32_t x, int32_t z, uint8_t* out_ptr, size_t out_cap) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 390u || (size_t)t->struct_size < offsetof(CalciteHostV1, block_outline) + sizeof(t->block_outline) || t->block_outline == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->block_outline(t->host, ctx, state, x, z, out_ptr, out_cap);
 }
 
 int32_t calcite_v1_database_open(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, uint32_t flags, uint8_t* out_ptr, size_t out_cap) {
@@ -2896,12 +2912,12 @@ int32_t calcite_v1_database_close(uint64_t ctx, uint32_t database, uint8_t* out_
     return t->database_close(t->host, ctx, database, out_ptr, out_cap);
 }
 
-int32_t calcite_v1_database_run(uint64_t ctx, uint32_t database, const uint8_t* sql_ptr, size_t sql_len, uint8_t* out_ptr, size_t out_cap) {
+int32_t calcite_v1_database_run(uint64_t ctx, uint32_t database, const uint8_t* sql_ptr, size_t sql_len, uint32_t later, uint8_t* out_ptr, size_t out_cap) {
     const CalciteHostV1* t = calcite_v1_table;
     if (t == NULL || t->fn_count <= 402u || (size_t)t->struct_size < offsetof(CalciteHostV1, database_run) + sizeof(t->database_run) || t->database_run == NULL) {
         return CALCITE_V1_STATUS_UNSUPPORTED;
     }
-    return t->database_run(t->host, ctx, database, sql_ptr, sql_len, out_ptr, out_cap);
+    return t->database_run(t->host, ctx, database, sql_ptr, sql_len, later, out_ptr, out_cap);
 }
 
 int32_t calcite_v1_database_prepare(uint64_t ctx, uint32_t database, const uint8_t* sql_ptr, size_t sql_len, uint8_t* out_ptr, size_t out_cap) {
@@ -2912,12 +2928,12 @@ int32_t calcite_v1_database_prepare(uint64_t ctx, uint32_t database, const uint8
     return t->database_prepare(t->host, ctx, database, sql_ptr, sql_len, out_ptr, out_cap);
 }
 
-int32_t calcite_v1_database_step(uint64_t ctx, uint32_t statement, uint32_t start, const uint8_t* values_ptr, size_t values_len, uint32_t most, uint8_t* out_ptr, size_t out_cap) {
+int32_t calcite_v1_database_step(uint64_t ctx, uint32_t statement, uint32_t start, const uint8_t* values_ptr, size_t values_len, uint32_t most, uint32_t later, uint8_t* out_ptr, size_t out_cap) {
     const CalciteHostV1* t = calcite_v1_table;
     if (t == NULL || t->fn_count <= 404u || (size_t)t->struct_size < offsetof(CalciteHostV1, database_step) + sizeof(t->database_step) || t->database_step == NULL) {
         return CALCITE_V1_STATUS_UNSUPPORTED;
     }
-    return t->database_step(t->host, ctx, statement, start, values_ptr, values_len, most, out_ptr, out_cap);
+    return t->database_step(t->host, ctx, statement, start, values_ptr, values_len, most, later, out_ptr, out_cap);
 }
 
 int32_t calcite_v1_database_reset(uint64_t ctx, uint32_t statement, uint32_t drop, uint8_t* out_ptr, size_t out_cap) {
@@ -2950,6 +2966,14 @@ int32_t calcite_v1_database_copy(uint64_t ctx, uint32_t database, const uint8_t*
         return CALCITE_V1_STATUS_UNSUPPORTED;
     }
     return t->database_copy(t->host, ctx, database, name_ptr, name_len, path_ptr, path_len, restore, out_ptr, out_cap);
+}
+
+int32_t calcite_v1_database_result(uint64_t ctx, uint32_t call, uint32_t wait, uint8_t* out_ptr, size_t out_cap) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 409u || (size_t)t->struct_size < offsetof(CalciteHostV1, database_result) + sizeof(t->database_result) || t->database_result == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->database_result(t->host, ctx, call, wait, out_ptr, out_cap);
 }
 
 #endif

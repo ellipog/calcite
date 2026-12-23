@@ -7,7 +7,7 @@ description: Funções de calcite_v1 do grupo de bancos de dados.
 
 Gerado por tools/gen_plugin_abi.calx a partir de plugins/api/v1/calcite_v1.toml. Não edite manualmente.
 
-Bancos de dados SQLite na pasta de dados do plugin, usados uma chamada por vez, como a própria interface do SQLite. Servem para código que traz seu próprio driver de banco de dados, como um plugin convertido de Java. `async_sql` é mais simples e não segura o tick. O SQL não alcança nenhum arquivo fora da pasta: um `ATTACH` que `database_run` recebe sozinho aceita um caminho nela, e qualquer outro, assim como `VACUUM INTO`, só um banco na memória. Cada chamada retorna uma resposta que começa com 33 bytes em little-endian: o código de resultado do SQLite (`i32`), indicadores (`u8`: 1 para uma transação aberta, 2 quando a chamada falhou porque o SQLite teria esperado por uma trava, que outra conexão do plugin pode ter), `changes()`, `total_changes()` e o ID da última linha inserida (`i64` cada), e o tamanho do que o SQLite diz de um erro (`u32`), que fica no fim da resposta. Um erro do SQLite também é uma resposta assim. Uma chamada que falha retorna `bad_handle` para um banco ou uma instrução que não existe, `denied` para um caminho fora da pasta, e `budget_exceeded` acima dos limites da pasta de dados. O tempo gasto nessas chamadas não conta para os orçamentos do plugin.
+Bancos de dados SQLite na pasta de dados do plugin, usados uma chamada por vez, como a própria interface do SQLite. Servem para código que traz seu próprio driver de banco de dados, como um plugin convertido de Java. `async_sql` é mais simples e não segura o tick. O SQL não alcança nenhum arquivo fora da pasta: um `ATTACH` que `database_run` recebe sozinho aceita um caminho nela, e qualquer outro, assim como `VACUUM INTO`, só um banco na memória. Cada chamada retorna uma resposta que começa com 33 bytes em little-endian: o código de resultado do SQLite (`i32`), indicadores (`u8`: 1 para uma transação aberta, 2 quando a chamada falhou porque o SQLite teria esperado por uma trava, que outra conexão do plugin pode ter, 4 para uma chamada que continua fora do tick), `changes()`, `total_changes()` e o ID da última linha inserida (`i64` cada), e o tamanho do que o SQLite diz de um erro (`u32`), que fica no fim da resposta. Um erro do SQLite também é uma resposta assim. Uma chamada que falha retorna `bad_handle` para um banco ou uma instrução que não existe, `denied` para um caminho fora da pasta, e `budget_exceeded` acima dos limites da pasta de dados. O tempo gasto nessas chamadas não conta para os orçamentos do plugin.
 
 ## database_open
 
@@ -55,13 +55,14 @@ Executa todas as instruções de um texto, sem dar as linhas delas.
 | 402 | 1.21 | region, global, net, server | `data_folder` | `data_folder` | independente da versão do protocolo |
 
 ```c
-int32_t calcite_v1_database_run(uint64_t ctx, uint32_t database, const uint8_t* sql_ptr, size_t sql_len, uint8_t* out_ptr, size_t out_cap);
+int32_t calcite_v1_database_run(uint64_t ctx, uint32_t database, const uint8_t* sql_ptr, size_t sql_len, uint32_t later, uint8_t* out_ptr, size_t out_cap);
 ```
 
 | Parâmetro | Tipo | Descrição |
 | --- | --- | --- |
 | `database` | `u32` | O banco de dados. |
 | `sql` | `bytes` | As instruções, em UTF-8. |
+| `later` | `bool` | Se pode continuar fora do tick quando demora, como um commit que espera pelo disco. A resposta então tem o indicador 4 e um número (`u32`) para `database_result`, e as outras chamadas ao banco esperam por ela. |
 
 Resultado: `bytes`. Uma resposta com quantos bytes do texto estão prontos (`u32`), até a instrução que falhou, se alguma falhou.
 
@@ -93,7 +94,7 @@ Executa uma instrução até ela terminar ou ter dado linhas suficientes. O cód
 | 404 | 1.21 | region, global, net, server | `data_folder` | `data_folder` | independente da versão do protocolo |
 
 ```c
-int32_t calcite_v1_database_step(uint64_t ctx, uint32_t statement, uint32_t start, const uint8_t* values_ptr, size_t values_len, uint32_t most, uint8_t* out_ptr, size_t out_cap);
+int32_t calcite_v1_database_step(uint64_t ctx, uint32_t statement, uint32_t start, const uint8_t* values_ptr, size_t values_len, uint32_t most, uint32_t later, uint8_t* out_ptr, size_t out_cap);
 ```
 
 | Parâmetro | Tipo | Descrição |
@@ -102,6 +103,7 @@ int32_t calcite_v1_database_step(uint64_t ctx, uint32_t statement, uint32_t star
 | `start` | `bool` | Se ela começa de novo, com os valores de `values`. Senão, continua de onde parou. |
 | `values` | `bytes` | Um valor para cada parâmetro: um byte que diz o que é e depois o valor. 0 é null, 1 um inteiro (`i64`), 2 um número com decimais (`f64`), e 3 um texto e 4 um blob, cada um com o tamanho (`u32`) antes. |
 | `most` | `u32` | Ela para depois da linha que faz passar desta quantidade de bytes, então 0 é uma linha. |
+| `later` | `bool` | Se pode continuar fora do tick quando demora, como um commit que espera pelo disco. A resposta então tem o indicador 4 e um número (`u32`) para `database_result`, e as outras chamadas ao banco esperam por ela. |
 
 Resultado: `bytes`. Uma resposta com quantas colunas as linhas têm e quantas linhas há (`u32` cada), depois os valores de cada linha, como em `values`. Um número com decimais tem depois dele o texto que o SQLite lhe dá, com o tamanho (`u32`) antes.
 
@@ -182,3 +184,22 @@ int32_t calcite_v1_database_copy(uint64_t ctx, uint32_t database, const uint8_t*
 | `restore` | `bool` | Se vai do arquivo para o banco. |
 
 Resultado: `bytes`. Uma resposta com quantas páginas foram copiadas (`u32`).
+
+## database_result
+
+Retorna a resposta de uma chamada que continuou fora do tick, uma única vez.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 409 | 1.21 | region, global, net, server | `data_folder` | `data_folder` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_database_result(uint64_t ctx, uint32_t call, uint32_t wait, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `call` | `u32` | O número da chamada. |
+| `wait` | `bool` | Se é para esperar por ela, o que segura o tick. |
+
+Resultado: `bytes`. A resposta da chamada ou, enquanto está em andamento, outra com o indicador 4.

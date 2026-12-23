@@ -1,0 +1,427 @@
+// What a player's own client is told and where a player comes back, sleeps and is counted, against the
+// stand-in host.
+import code.{start}
+import jrt.addresses
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.charsets.{new_byte_array}
+import jrt.classes.{DATE, ENTITY_TYPE, GAME_MODE, HASH_SET, ILLEGAL_ARGUMENT_EXCEPTION, ILLEGAL_STATE_EXCEPTION, MATERIAL, STATISTIC, UNSUPPORTED_OPERATION_EXCEPTION}
+import jrt.entity_host.{change_saved, put_entity}
+import jrt.enums_bukkit.{constant_name, known, new_key}
+import jrt.experience
+import jrt.locations.{new_location, spot}
+import jrt.object.{text_of}
+import jrt.outside.{Place, Uuid}
+import jrt.player_bans
+import jrt.player_client
+import jrt.player_state
+import jrt.players
+import jrt.potions.{effect_ref}
+import jrt.respawns
+import jrt.sets
+import jrt.shown
+import jrt.spigot.{player_spigot}
+import jrt.stack.{Effect}
+import jrt.statistics
+import jrt.times.{millis_of}
+import jrt.vm.{MESSAGE, Vm}
+import jrt.worlds.{world_ref}
+import std.nbt.{Tag, parse_snbt}
+
+fn main() {
+    the_list()
+    their_client()
+    chatting()
+    points()
+    smaller_things()
+    coming_back()
+    asleep()
+    not_here()
+    counted()
+    banned()
+    println("client: all passed")
+}
+
+fn server() -> Vm {
+    var vm = start()
+    vm.host.add_world("minecraft:overworld", -64, 384)
+    vm.host.add_world("minecraft:the_nether", 0, 256)
+    _ = vm.host.add_player("Ann", 1.5, 64.0, -2.5)
+    _ = vm.host.add_player("Bob", 3.5, 64.0, -2.5)
+    return vm
+}
+
+fn done(vm: mut Vm) -> List<String> {
+    let all = vm.host.done.copy()
+    vm.host.done.clear()
+    return all
+}
+
+fn throws(vm: mut Vm, e: Thrown, class: i32, message: str) {
+    let o = vm.caught(e)
+    let held = vm.peek_r(o, MESSAGE)
+    let text = if held == NULL { String("null") } else { text_of(mut vm, held)! }
+    assert(vm.is_a(o, class) and text == message, "{vm.class_name(vm.class_at(o))}: {text}")
+}
+
+fn shown_text(vm: mut Vm, o: Ref) -> String {
+    return if o == NULL { "null" } else { text_of(mut vm, o)! }
+}
+
+fn place(vm: Vm, o: Ref) -> String {
+    if o == NULL {
+        return "null"
+    }
+    let (x, y, z) = spot(vm, o)!
+    return "{x} {y} {z}"
+}
+
+fn the_list() {
+    var vm = server()
+    let ann = players.exactly_named(mut vm, "Ann")
+    let bob = players.exactly_named(mut vm, "Bob")
+    let plain = player_client.list_name_text(mut vm, ann)!
+    assert(shown_text(mut vm, plain) == "Ann", "their own name")
+    let colored = vm.new_text("§cAnn")
+    player_client.set_list_name_text(mut vm, ann, colored)!
+    let now = player_client.list_name_text(mut vm, ann)!
+    assert(shown_text(mut vm, now) == "§cAnn", shown_text(mut vm, now))
+    let given = player_client.list_name(mut vm, ann)!
+    player_client.set_list_name(mut vm, bob, given)!
+    let same = player_client.list_name_text(mut vm, bob)!
+    assert(shown_text(mut vm, same) == "§cAnn", "a component's")
+    player_client.set_list_name_text(mut vm, ann, NULL)!
+    let back = player_client.list_name_text(mut vm, ann)!
+    assert(shown_text(mut vm, back) == "Ann", "their own again")
+    let told = done(mut vm)
+    assert(told.len() == 3 and told[0].starts_with("tab_name Ann name=") and told[2] == "tab_name Ann", "{told}")
+
+    player_client.set_list_order(mut vm, ann, 7)!
+    assert(player_client.list_order(vm, ann)! == 7 and player_client.list_order(vm, bob)! == 0, "their order")
+    if let err(e) = player_client.set_list_order(mut vm, ann, -1) {
+        throws(mut vm, e, ILLEGAL_ARGUMENT_EXCEPTION, "order cannot be negative")
+    } else {
+        panic("an order below 0")
+    }
+
+    assert(player_client.is_listed(vm, ann, bob)!, "listed to begin with")
+    assert(not player_client.list_player(mut vm, ann, bob)!, "already listed")
+    assert(player_client.unlist_player(mut vm, ann, bob)!, "taken off")
+    assert(not player_client.unlist_player(mut vm, ann, bob)!, "already off")
+    assert(not player_client.is_listed(vm, ann, bob)! and player_client.is_listed(vm, bob, ann)!, "only for one")
+    assert(player_client.list_player(mut vm, ann, bob)! and player_client.is_listed(vm, ann, bob)!, "listed again")
+}
+
+fn their_client() {
+    var vm = server()
+    let ann = players.exactly_named(mut vm, "Ann")
+    // Hearts.
+    assert(player_client.health_scale(vm, ann)! == 20.0 and not player_client.is_health_scaled(vm, ann)!, "not scaled")
+    player_client.set_health_scale(mut vm, ann, 40.0)!
+    assert(player_client.health_scale(vm, ann)! == 40.0 and player_client.is_health_scaled(vm, ann)!, "scaled")
+    player_client.set_health_scaled(mut vm, ann, false)!
+    assert(player_client.health_scale(vm, ann)! == 40.0 and not player_client.is_health_scaled(vm, ann)!, "off, and the scale's kept")
+    for wrong in [0.0, -1.0, f64.NAN, f64.INFINITY] {
+        assert((match player_client.set_health_scale(mut vm, ann, wrong) { ok => false, err(_) => true }), "no scale of {wrong}")
+    }
+    shown.send_real_health(mut vm, ann)!
+    assert(done(mut vm) == ["health_scale Ann scale=40.0f on=1b", "health_scale Ann on=0b", "show_health Ann"], "what the server's told")
+
+    // The compass.
+    let first = player_client.compass_target(mut vm, ann)!
+    assert(place(vm, first) == "8.0 64.0 8.0", "the world's spawn")
+    let nether = world_ref(mut vm, "minecraft:the_nether")
+    let there = new_location(mut vm, nether, (-3.5, 70.9, 12.2), 90.0, 0.0)
+    player_client.set_compass_target(mut vm, ann, there)!
+    let now = player_client.compass_target(mut vm, ann)!
+    assert(place(vm, now) == "-4.0 70.0 12.0" and vm.peek_r(now, 0) == nether, "its block")
+    if let err(e) = player_client.set_compass_target(mut vm, ann, NULL) {
+        throws(mut vm, e, ILLEGAL_ARGUMENT_EXCEPTION, "Location cannot be null")
+    } else {
+        panic("a compass to nowhere")
+    }
+    _ = done(mut vm)
+
+    // Where they are.
+    let at = player_client.address(mut vm, ann)!
+    let text = addresses.socket_text(mut vm, at)!
+    assert(shown_text(mut vm, text) == "/192.0.2.7:50000", shown_text(mut vm, text))
+    let theirs = player_spigot(mut vm, ann)!
+    let raw = player_client.raw_address(mut vm, theirs)!
+    assert(addresses.get_port(vm, raw)! == 50000, "the connection's own")
+    assert(player_client.haproxy_address(vm, ann)! == NULL and player_client.brand(mut vm, ann)! == NULL and player_client.previous_mode(mut vm, ann)! == NULL, "what isn't known")
+    let who = players.uuid_of(vm, ann)!
+    vm.host.bodies.clients.insert(who.text(), parse_snbt("\{brand:\"vanilla\",previous_mode:\"creative\",idle_ms:61500L,input:49\}")!)
+    let brand = player_client.brand(mut vm, ann)!
+    let mode = player_client.previous_mode(mut vm, ann)!
+    assert(shown_text(mut vm, brand) == "vanilla" and mode == known(mut vm, GAME_MODE, "CREATIVE"), "what is")
+    let idle = player_client.idle_for(mut vm, ann)!
+    assert(millis_of(mut vm, idle)! == 61500, "a minute and a half second")
+    player_client.reset_idle(mut vm, ann)!
+    let none_now = player_client.idle_for(mut vm, ann)!
+    assert(millis_of(mut vm, none_now)! == 0, "active again")
+    let keys = player_client.current_input(mut vm, ann)!
+    var pressed: List<bool> = []
+    for n in ["0", "1", "2", "3", "4", "5", "6"] {
+        pressed.push(player_client.is_pressed(vm, n, keys)!)
+    }
+    assert(pressed == [true, false, false, false, true, true, false], "forward, jump and sneak")
+
+    // A cookie.
+    let key = new_key(mut vm, "a", "b")
+    let little = new_byte_array(mut vm, [1u8, 200])
+    let large = new_byte_array(mut vm, "x".repeat(5121).to_bytes())
+    player_client.store_cookie(mut vm, ann, key, little)!
+    assert((match player_client.store_cookie(mut vm, ann, key, large) { ok => false, err(_) => true }), "too large a cookie")
+    let host = vm.new_text("example.org")
+    player_client.transfer(mut vm, ann, host, 25566)!
+    assert(done(mut vm) == ["active Ann", "store_cookie Ann key=\"a:b\" value=[B;1b,-56b]", "transfer Ann host=\"example.org\" port=25566"], "cookies and transfers")
+
+    // Their own screen.
+    let pig = put_entity(mut vm.host, "minecraft:pig", Place { world: "minecraft:overworld", x: 0.0, y: 64.0, z: 0.0 }, parse_snbt("\{\}")!)
+    let seen = players.entity_ref(mut vm, pig)
+    let speed = effect_ref(mut vm, Effect { key: "minecraft:speed", duration: 200, amplifier: 1, ambient: false, particles: true, icon: true })
+    player_client.show_effect(mut vm, ann, seen, speed)!
+    player_client.show_op_level(mut vm, ann, 4)!
+    assert((match player_client.show_op_level(mut vm, ann, 5) { ok => false, err(_) => true }), "no such level")
+    player_client.show_guardian(mut vm, ann)!
+    player_client.show_guardian_quietly(mut vm, ann, true)!
+    player_client.show_demo(mut vm, ann)!
+    let named = vm.host.named(pig)
+    assert(done(mut vm) == ["show_effect Ann id=\"minecraft:speed\" amplifier=1 duration=200 flags=6 entity=\"{named}\"", "show_event Ann event=28", "game_event Ann event=10 param=1.0f", "game_event Ann event=10 param=0.0f", "game_event Ann event=5 param=0.0f"], "their own screen")
+
+    // Whom they look through.
+    if let err(e) = player_client.set_spectator_target(mut vm, ann, seen) {
+        throws(mut vm, e, ILLEGAL_STATE_EXCEPTION, "Player must be in spectator mode")
+    } else {
+        panic("a player who isn't a spectator")
+    }
+    let spectator = known(mut vm, GAME_MODE, "SPECTATOR")
+    players.set_game_mode(mut vm, ann, spectator)!
+    assert(player_client.spectator_target(mut vm, ann)! == NULL, "their own eyes")
+    player_client.set_spectator_target(mut vm, ann, seen)!
+    assert(player_client.spectator_target(mut vm, ann)! == seen, "the pig's")
+    player_client.set_spectator_target(mut vm, ann, NULL)!
+    assert(player_client.spectator_target(mut vm, ann)! == NULL, "their own again")
+}
+
+fn chatting() {
+    var vm = server()
+    let ann = players.exactly_named(mut vm, "Ann")
+    let hello = vm.new_text("hello")
+    player_client.chat(mut vm, ann, hello)!
+    let line = vm.new_text("/say hi")
+    player_client.chat(mut vm, ann, line)!
+    let told = done(mut vm)
+    assert(told.len() == 2 and told[0] == "say Ann text=\"hello\"" and told[1].contains("say hi") and not told[1].contains("text="), "{told}")
+    if let err(e) = player_client.chat(mut vm, ann, NULL) {
+        throws(mut vm, e, ILLEGAL_ARGUMENT_EXCEPTION, "msg cannot be null")
+    } else {
+        panic("nothing said")
+    }
+    let words = vm.new_object(HASH_SET)
+    sets.init(mut vm, words)
+    let word = vm.new_text("sword")
+    _ = sets.add(mut vm, words, word)!
+    player_client.completions(mut vm, "2", ann, words)!
+    player_client.update_commands(mut vm, ann)!
+    player_client.save_data(mut vm, ann)!
+    assert(done(mut vm) == ["completions Ann action=2 words=[\"sword\"]", "commands Ann", "save Ann"], "completions and commands")
+}
+
+fn points() {
+    var vm = server()
+    let ann = players.exactly_named(mut vm, "Ann")
+    for (level, needs) in [(0, 7), (15, 37), (16, 42), (30, 112), (31, 121)] {
+        players.set_level(mut vm, ann, level)!
+        assert(experience.to_next(vm, ann)! == needs, "from level {level}")
+    }
+    for (all, level, to_go) in [(0, 0, 0), (6, 0, 6), (7, 1, 0), (315, 15, 0), (352, 16, 0), (353, 16, 1), (1395, 30, 0), (1507, 31, 0), (1628, 32, 0), (1700, 32, 72)] {
+        experience.set_from_points(mut vm, ann, all)!
+        assert(players.get_level(vm, ann)! == level, "{all} points make level {level}, not {players.get_level(vm, ann)!}")
+        let part = players.get_exp(vm, ann)! * f32.nearest(experience.to_next(vm, ann)!)
+        assert(i32.saturate((part + 0.5).floor()) == to_go, "{all} points: {part}")
+        assert(experience.in_all(vm, ann)! == all, "{all} points and back: {experience.in_all(vm, ann)!}")
+    }
+    assert((match experience.set_from_points(mut vm, ann, -1) { ok => false, err(_) => true }), "fewer than none")
+    experience.set_from_points(mut vm, ann, i32.MAX)!
+    assert(players.get_level(vm, ann)! == 21863, "the highest level: {players.get_level(vm, ann)!}")
+    _ = done(mut vm)
+    experience.set_from_points(mut vm, ann, 0)!
+    experience.show_level(mut vm, ann, 0.5, 3)!
+    assert((match experience.show(mut vm, ann, 1.5) { ok => false, err(_) => true }) and (match experience.show_level(mut vm, ann, 0.5, -1) { ok => false, err(_) => true }), "wrong bars")
+    experience.give_and_mend(mut vm, ann, 7, true)!
+    assert(players.get_level(vm, ann)! == 1, "nothing to mend")
+    let told = done(mut vm)
+    assert(told.contains("show_experience Ann progress=0.5f level=3") and told.contains("mend Ann amount=7"), "{told}")
+}
+
+fn smaller_things() {
+    var vm = server()
+    let ann = players.exactly_named(mut vm, "Ann")
+    player_state.set_exhaustion(mut vm, ann, 1.25)!
+    player_state.set_enchantment_seed(mut vm, ann, -5)!
+    player_state.set_seen_win(mut vm, ann, true)!
+    player_state.set_death_score(mut vm, ann, 9)!
+    assert(player_state.exhaustion(mut vm, ann)! == 1.25 and player_state.enchantment_seed(mut vm, ann)! == -5 and player_state.has_seen_win(mut vm, ann)! and player_state.death_score(mut vm, ann)! == 9, "what they save")
+
+    let pig = put_entity(mut vm.host, "minecraft:pig", Place { world: "minecraft:overworld", x: 0.0, y: 64.0, z: 0.0 }, parse_snbt("\{\}")!)
+    let hit = players.entity_ref(mut vm, pig)
+    for o in [ann, hit] {
+        assert(player_state.arrows(mut vm, o)! == 0 and player_state.stingers(mut vm, o)! == 0, "nothing sticks in them")
+        player_state.set_arrows(mut vm, o, 3)!
+        player_state.set_stingers(mut vm, o, 2)!
+        assert(player_state.arrows(mut vm, o)! == 3 and player_state.stingers(mut vm, o)! == 2, "three arrows and two stingers")
+        assert((match player_state.set_arrows(mut vm, o, -1) { ok => false, err(_) => true }), "fewer than none")
+    }
+
+    assert(player_state.attack_period(mut vm, ann)! == 5.0, "a fist's five ticks")
+    vm.host.bodies.players[players.uuid_of(vm, ann)!.text()].body.attack_ticks = 2
+    assert(player_state.attack_ready(mut vm, ann)! == 0.5 and player_state.attack_ready_in(mut vm, ann, 0.0)! == 0.4 and player_state.attack_ready_in(mut vm, ann, 9.0)! == 1.0, "half loaded")
+    player_state.reset_attack(mut vm, ann)!
+    assert(player_state.attack_ready(mut vm, ann)! == 0.1, "just hit")
+
+    player_state.warn_more(mut vm, ann)!
+    assert(player_state.warden(mut vm, "level", ann)! == 1 and player_state.warden(mut vm, "cooldown", ann)! == 200 and player_state.warden(mut vm, "since", ann)! == 0, "one warning")
+    player_state.warn_more(mut vm, ann)!
+    assert(player_state.warden(mut vm, "level", ann)! == 1, "too soon for another")
+    player_state.set_warden(mut vm, "cooldown", ann, 0)!
+    player_state.set_warden(mut vm, "level", ann, 9)!
+    assert(player_state.warden(mut vm, "level", ann)! == 4 and player_state.warden(mut vm, "cooldown", ann)! == 0, "four at most")
+}
+
+fn coming_back() {
+    var vm = server()
+    let ann = players.exactly_named(mut vm, "Ann")
+    assert(respawns.respawn_location(mut vm, ann)! == NULL and respawns.set_location(mut vm, ann)! == NULL, "none is set")
+    let world = world_ref(mut vm, "minecraft:overworld")
+    let home = new_location(mut vm, world, (10.7, 65.0, -3.2), 90.0, 10.0)
+    respawns.put_respawn(mut vm, ann, home)!
+    let at = respawns.respawn_location(mut vm, ann)!
+    assert(place(vm, at) == "10.5 65.1 -3.5", place(vm, at))
+    let block = respawns.set_location(mut vm, ann)!
+    assert(place(vm, block) == "10.0 65.0 -4.0", place(vm, block))
+    let unchecked = respawns.respawn_location_as(mut vm, ann, false)!
+    assert(place(vm, unchecked) == "10.0 65.0 -4.0", "the block as it's set")
+    respawns.put_respawn_forced(mut vm, ann, home, true)!
+    respawns.put_respawn(mut vm, ann, NULL)!
+    assert(respawns.respawn_location(mut vm, ann)! == NULL, "taken away")
+    let told = done(mut vm)
+    assert(told.len() == 3 and told[0].contains("pos:[I;10,65,-4]") and told[0].contains("forced:0b") and told[1].contains("forced:1b"), "{told}")
+
+    assert(respawns.last_death(mut vm, ann)! == NULL, "never died")
+    respawns.set_last_death(mut vm, ann, home)!
+    let died = respawns.last_death(mut vm, ann)!
+    assert(place(vm, died) == "10.0 65.0 -4.0" and vm.peek_r(died, 0) == world, "where they died")
+    respawns.set_last_death(mut vm, ann, NULL)!
+    assert(respawns.last_death(mut vm, ann)! == NULL, "forgotten")
+    _ = done(mut vm)
+    let theirs = player_spigot(mut vm, ann)!
+    respawns.respawn(mut vm, theirs)!
+    assert(done(mut vm) == ["respawn Ann"], "back to life")
+}
+
+fn asleep() {
+    var vm = server()
+    let ann = players.exactly_named(mut vm, "Ann")
+    if let err(e) = respawns.bed_location(mut vm, ann) {
+        throws(mut vm, e, ILLEGAL_STATE_EXCEPTION, "Not sleeping")
+    } else {
+        panic("a bed for one who's up")
+    }
+    assert((match respawns.wake_up(mut vm, ann, true) { ok => false, err(_) => true }) and not respawns.sleeps_deeply(mut vm, ann)!, "awake")
+    let who = players.uuid_of(vm, ann)!
+    _ = change_saved(mut vm.host, who, parse_snbt("\{sleeping_pos:[I;4,64,9],SleepTimer:100s\}")!)
+    let bed = respawns.bed_location(mut vm, ann)!
+    assert(place(vm, bed) == "4.0 64.0 9.0" and respawns.sleep_ticks(mut vm, ann)! == 100 and respawns.sleeps_deeply(mut vm, ann)!, "asleep")
+    respawns.wake_up(mut vm, ann, true)!
+    let set = respawns.set_location(mut vm, ann)!
+    assert(place(vm, set) == "4.0 64.0 9.0", "their bed's where they come back")
+    _ = done(mut vm)
+    let world = world_ref(mut vm, "minecraft:overworld")
+    let nether = world_ref(mut vm, "minecraft:the_nether")
+    let here = new_location(mut vm, world, (4.5, 64.0, 9.5), 0.0, 0.0)
+    let there = new_location(mut vm, nether, (4.5, 64.0, 9.5), 0.0, 0.0)
+    assert(not respawns.sleep(mut vm, ann, here, true)!, "the stand-in has no beds")
+    if let err(e) = respawns.sleep(mut vm, ann, there, true) {
+        throws(mut vm, e, ILLEGAL_ARGUMENT_EXCEPTION, "Cannot sleep across worlds")
+    } else {
+        panic("asleep in another world")
+    }
+    respawns.set_sleep_ignored(mut vm, ann, true)!
+    assert(respawns.is_sleep_ignored(vm, ann)!, "the night passes without them")
+    assert(done(mut vm) == ["sleep Ann pos=[I;4,64,9] forced=1b", "sleep_ignored Ann on=1b"], "what the server's told")
+}
+
+// A player who isn't on the server is what they saved.
+fn not_here() {
+    var vm = server()
+    let who = Uuid { most: 0x1234, least: i64.MIN | 5 }
+    let gone = players.offline_ref(mut vm, who)
+    assert(respawns.whereabouts(mut vm, gone)! == NULL and respawns.respawn_location(mut vm, gone)! == NULL and respawns.last_death(mut vm, gone)! == NULL, "never here")
+    vm.host.bodies.answers.insert("{who.text()} saved", parse_snbt("\{Dimension:\"minecraft:the_nether\",Pos:[1.5d,70.0d,-2.25d],Rotation:[90.0f,5.0f],respawn:\{dimension:\"minecraft:overworld\",pos:[I;7,65,7],yaw:0.0f,pitch:0.0f\},LastDeathLocation:\{dimension:\"minecraft:overworld\",pos:[I;1,2,3]\}\}")!)
+    let at = respawns.whereabouts(mut vm, gone)!
+    let nether = world_ref(mut vm, "minecraft:the_nether")
+    assert(place(vm, at) == "1.5 70.0 -2.25" and vm.peek_r(at, 0) == nether, "where they left")
+    let home = respawns.respawn_location(mut vm, gone)!
+    let died = respawns.last_death(mut vm, gone)!
+    assert(place(vm, home) == "7.5 65.1 7.5" and place(vm, died) == "1.0 2.0 3.0", "their bed and where they died")
+}
+
+fn count_of(vm: mut Vm, takes: str, who: Ref, statistic: Ref, of: Ref) -> i32 ! Thrown {
+    return if takes == "nothing" { try statistics.get_plain(mut vm, who, statistic) } else { try statistics.get_of(mut vm, takes, who, statistic, of) }
+}
+
+fn counted() {
+    var vm = server()
+    let ann = players.exactly_named(mut vm, "Ann")
+    let who = players.uuid_of(vm, ann)!
+    let deaths = known(mut vm, STATISTIC, "DEATHS")
+    let mined = known(mut vm, STATISTIC, "MINE_BLOCK")
+    let killed = known(mut vm, STATISTIC, "KILL_ENTITY")
+    let stone = known(mut vm, MATERIAL, "STONE")
+    let pig = known(mut vm, ENTITY_TYPE, "PIG")
+    assert(statistics.get_plain(mut vm, ann, deaths)! == 0, "none yet")
+    vm.host.bodies.answers.insert("{who.text()} get_stat", parse_snbt("\{count:4\}")!)
+    assert(statistics.get_plain(mut vm, ann, deaths)! == 4 and statistics.get_of(mut vm, "material", ann, mined, stone)! == 4, "four")
+    statistics.set_plain(mut vm, ann, deaths, 6)!
+    statistics.step_of(mut vm, "material more", ann, mined, stone)!
+    statistics.step_of_by(mut vm, "entity less", ann, killed, pig, 3)!
+    assert(done(mut vm) == ["stat Ann kind=\"minecraft:custom\" value=\"minecraft:deaths\" count=6", "stat Ann kind=\"minecraft:mined\" value=\"minecraft:stone\" count=5", "stat Ann kind=\"minecraft:killed\" value=\"minecraft:pig\" count=1"], "what the server's told")
+    for (takes, statistic, of) in [("nothing", mined, NULL), ("material", deaths, stone), ("entity", mined, pig), ("nothing", NULL, NULL)] {
+        if let ok(_) = count_of(mut vm, takes, ann, statistic, of) {
+            panic("a statistic that isn't about that")
+        }
+    }
+    assert((match statistics.set_plain(mut vm, ann, deaths, -1) { ok => false, err(_) => true }) and (match statistics.step_plain_by(mut vm, "more", ann, deaths, 0) { ok => false, err(_) => true }), "wrong counts")
+    let time = known(mut vm, STATISTIC, "PLAY_ONE_MINUTE")
+    statistics.set_plain(mut vm, ann, time, 1)!
+    assert(done(mut vm) == ["stat Ann kind=\"minecraft:custom\" value=\"minecraft:play_time\" count=1"], "Bukkit's older name")
+    assert(statistics.is_part(vm, mined)! and not statistics.is_part(vm, deaths)!, "what they're about")
+    let kind = statistics.get_type(mut vm, killed)!
+    assert(constant_name(vm, kind)! == "ENTITY", "an entity's")
+
+    let other = Uuid { most: 0x1234, least: i64.MIN | 5 }
+    let gone = players.offline_ref(mut vm, other)
+    vm.host.bodies.answers.insert("{other.text()} saved minecraft:custom minecraft:deaths", Tag.Int(12))
+    assert(statistics.get_plain(mut vm, gone, deaths)! == 12, "as they left")
+    if let err(e) = statistics.set_plain(mut vm, gone, deaths, 1) {
+        throws(mut vm, e, UNSUPPORTED_OPERATION_EXCEPTION, "Calcite can't change a statistic of a player who isn't on the server")
+    } else {
+        panic("a statistic of one who's gone")
+    }
+}
+
+fn banned() {
+    var vm = server()
+    let ann = players.exactly_named(mut vm, "Ann")
+    let reason = vm.new_text("spam")
+    let until = vm.new_object(DATE)
+    vm.put_l(until, 0, 5000)
+    let entry = player_bans.ban_address(mut vm, ann, reason, until, NULL, false)!
+    assert(entry != NULL, "their address is on the list")
+    let told = done(mut vm)
+    assert(told.len() == 1 and told[0].contains("192.0.2.7") and told[0].contains("5000L"), "{told}")
+    _ = player_bans.ban_both(mut vm, ann, reason)!
+    let both = done(mut vm)
+    assert(both.any(|l| l.contains("192.0.2.7")) and both.any(|l| l.contains("Ann")) and both.any(|l| l.contains("kick")), "{both}")
+}
