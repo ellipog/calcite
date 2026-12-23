@@ -211,7 +211,7 @@ Desfazer uma chamada alcança o que ela pediu ao host, não o plugin do serviço
 
 Liste os nomes exportados em `service_undo = ["bank"]` no `plugin.toml` para receber `CALL_KIND_SERVICE_UNDO` uma vez por chamada desfeita. Ao terminar a chamada mais externa, o host envia a notificação no mesmo escopo com o handle e a entrada originais. A notificação não pode chamar outros serviços.
 
-Um serviço que falha ou tem uma falha grave desfaz o próprio trabalho e o que ele chamou, e quem o chamou recebe o status e continua. Uma falha grave conta para o serviço que a teve, nunca para quem o chamou, e falhas suficientes desativam o plugin do serviço como desativariam qualquer plugin. Um serviço WebAssembly que gera um trap continua quebrado: cada chamada seguinte a ele recebe `service_failed` e conta mais uma falha grave, até que falhas suficientes desativem o plugin dele e as chamadas recebam `stale_handle`.
+Um serviço que falha ou tem uma falha grave desfaz o próprio trabalho e o que ele chamou, e quem o chamou recebe o status e continua. Uma falha grave conta para o serviço que a teve, nunca para quem o chamou, e falhas suficientes desativam o plugin do serviço como desativariam qualquer plugin. Um serviço WebAssembly que gera um trap recebe uma [instância nova](capabilities-and-budgets.md#faults) para a próxima chamada, a menos que o plugin dele peça `hold_tick`. Depois que o plugin dele é desativado, as chamadas recebem `stale_handle`.
 
 Uma mudança que um serviço faz em um jogador, como um prefixo, é do plugin do serviço, não de quem o chamou: esse plugin pode desfazê-la, e ela some quando esse plugin é desativado.
 

@@ -18,7 +18,8 @@
 ///   memory is capped (64 MiB by default), and the plugin's granted capabilities are checked again
 ///   here before `dispatch`, whatever the host's invocation says. A trap, a panic, running out of
 ///   fuel or time, or a panic in the host's own code ends the call with a `PluginFault`, leaves the
-///   tick untouched, and poisons the instance; pools replace poisoned instances.
+///   tick untouched, and poisons the instance; pools replace poisoned instances, and the loader
+///   the global one (`renew`).
 /// - Hot reload compiles the new module before touching the old one, hands the old global
 ///   instance's state to the new one through `invocation_output` and `invocation_input`, and keeps
 ///   the old plugin if the new one doesn't load.
@@ -128,6 +129,8 @@ pub struct WasmLimits {
     pub replay_import: i64 = -1
     pub replay_cutoff: bool = false
     pub trace_timing: bool = false
+    /// Whether the plugin gets a new global instance after a fault that broke its own.
+    pub renews: bool = true
 }
 
 impl WasmLimits {
@@ -1077,6 +1080,8 @@ pub struct WasmPlugin {
     /// The `calcite_v1` imports it has that this host doesn't know, linked to stubs.
     pub stubbed: List<String>
     global: WasmInstance?
+    // The most the memory of a global instance before it held, for `memory_peak`.
+    past_memory: u64 = 0
     pools: List<List<WasmInstance?>>
 }
 
@@ -1405,6 +1410,12 @@ impl WasmPlugin {
         }
     }
 
+    /// The most bytes the linear memory of a global instance of its has held: an instance's only
+    /// grows, and a new one's starts small again.
+    pub fn memory_peak(self) -> u64 {
+        return self.memory_bytes().max(self.past_memory)
+    }
+
     /// The fuel the global instance's last call burned.
     pub fn global_fuel(self) -> u64 {
         return match self.global {
@@ -1432,14 +1443,28 @@ impl WasmPlugin {
     }
 
     /// Replaces the global instance with a fresh one, dropping its state, as after a fault or
-    /// before a rollback.
+    /// before a rollback. The new one takes over the old one's registration heap, so it needs no
+    /// free slot.
     pub fn reset_global(mut self) {
-        // Release the old scratch heap first. Rollback may need its slot.
+        let heap = if let g = self.global { g.registration_heap() } else { none }
+        // The plugin's random numbers go on too, except in the replay of a log from when each new
+        // instance's began again.
+        let random = if self.limits.renews { if let g = self.global { some(g.random()) } else { none } } else { none }
+        self.past_memory = self.memory_peak()
         self.global = none
-        self.global = match self.new_instance() {
-            ok(i) => some(i),
+        self.global = match WasmInstance.build(self.source(), heap) {
+            ok(made) => made,
             err(_) => none,
         }
+        if let g = self.global {
+            if let r = random { g.set_random(r) }
+        }
+    }
+
+    /// Replaces the global instance if a fault broke it, for its next call. What the plugin
+    /// registered stays, as the host keeps it, and `on_load` doesn't run again.
+    pub fn renew(mut self) {
+        if self.limits.renews and not self.healthy() { self.reset_global() }
     }
 
     /// The CPU floor of its next call outside a host's, and its global instance's, none without
@@ -1664,6 +1689,19 @@ impl WasmInstance {
         let heap = state.value.registrations.heap.copy()
         self.put_state(state)
         return heap
+    }
+
+    fn random(self) -> u64 {
+        let state = self.take_state()
+        let rng = state.value.rng
+        self.put_state(state)
+        return rng
+    }
+
+    fn set_random(self, rng: u64) {
+        var state = self.take_state()
+        state.value.rng = rng
+        self.put_state(state)
     }
 
     fn put_state(self, state: own Box<StoreState>) {
