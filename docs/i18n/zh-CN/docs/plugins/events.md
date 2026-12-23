@@ -220,7 +220,7 @@ pub fn faster(ctx: GlobalCtx, e: Event) ! AbiError {
 | `"player_respawn"` | 否 | `player`、`world`*、`at`* |
 | `"player_death"` | 否 | `player`、`pos`、`drops`*、`xp`*、`source`?、`attacker`?、`direct`?、`killer`?、`weapon`? |
 | `"player_chat"` | 是 | `player`、`message`、`filter_mask`*?、`excluded_recipients`*? |
-| `"command_preprocess"` | 是 | `player`?、`command`* |
+| `"command_preprocess"` | 是 | `player`?、`command`*、`rcon`? |
 | `"player_interact_block"` | 是 | `player`、`pos`、`face`、`hand`、`item`? |
 | `"player_interact_entity"` | 是 | `player`、`entity`、`hand` |
 | `"player_attack_entity"` | 是 | `player`、`entity` |
@@ -274,20 +274,31 @@ pub fn faster(ctx: GlobalCtx, e: Event) ! AbiError {
 | `"block_break"` | 是 | `player`、`pos`、`state`、`drops`*、`xp`*、`input_flags`? |
 | `"player_mined"` | 否 | `player`、`world`、`pos`、`state`、`op`、`origin`、`secondary`、`xp`、`instant_xp`*、`input_flags`? |
 | `"block_place"` | 是 | `player`、`pos`、`state`*、`against` |
-| `"item_drop"` | 是 | `player`、`item`* |
+| `"item_drop"` | 是 | `player`、`item`*、`uuid`?、`nbt`*?、`spawns`*? |
 | `"item_pickup"` | 是 | `player`、`entity`、`item` |
 | `"block_break_check"` | 是 | `player`、`record` |
 | `"block_break_committed"` | 否 | `player`、`record` |
 | `"item_pickup_committed"` | 否 | `player`、`record` |
 | `"world_restore_result"` | 否 | `request`、`world`、`record` |
-| `"item_consumed"` | 是 | `player`、`item` |
-| `"inventory_click"` | 是 | `player`、`inventory`、`slot`、`button`、`action`、`carried`? |
+| `"item_consumed"` | 是 | `player`、`item`*、`hand`?、`replacement`*? |
+| `"inventory_click"` | 是 | `player`、`inventory`、`slot`、`button`、`action`、`carried`?、`menu`?、`accepts`?、`gives`?、`most`? |
 | `"virtual_menu"` | 否 | `uuid`、`view`、`key`、`phase`、`size`、`player`?、`slot`?、`button`?、`action`?、`carried`?、`inventory`? |
-| `"container_open"` | 是 | `player`、`pos`?、`inventory` |
-| `"container_close"` | 否 | `player`、`inventory` |
+| `"container_open"` | 是 | `player`、`pos`?、`inventory`、`info`?、`title`*? |
+| `"container_close"` | 否 | `player`、`inventory`、`info`?、`reason`? |
 | `"craft_item"` | 是 | `player`、`recipe`、`result`*、`grid`、`width`、`batch`、`action`、`button` |
 | `"player_crafted"` | 否 | `player`、`recipe`、`result`、`grid`、`width`、`batch`、`batches`、`action`、`button` |
 | `"player_item_wear"` | 否 | `player`、`changes` |
+| `"menu_drag"` | 是 | `player`、`menu`、`kind`、`slots`、`carried`?、`left`*? |
+| `"creative_slot"` | 是 | `player`、`slot`、`item`*? |
+| `"inventory_close"` | 否 | `player` |
+| `"swap_hands"` | 是 | `player`、`main`*?、`off`*? |
+| `"item_damage"` | 是 | `player`、`item`、`slot`、`amount`*、`asked` |
+| `"item_break"` | 否 | `player`、`item`、`slot` |
+| `"item_mend"` | 是 | `player`、`item`、`slot`、`orb`?、`points`、`amount`* |
+| `"menu_result"` | 否 | `player`、`info`、`slot`、`result`*?、`recipe`? |
+| `"enchant_offers"` | 是 | `player`、`info`、`item`、`offers`*、`shelves` |
+| `"enchant_item"` | 是 | `player`、`info`、`item`、`cost`*、`button`、`enchantments`*、`hint`?、`hint_level`? |
+| `"trade_select"` | 是 | `player`、`info`、`index` |
 
 客户端报告过移动输入时，`"player_break_check"`、`"block_break"` 和 `"player_mined"` 会带有 `input_flags`。它是客户端最后一次报告的输入，在方块破坏的那一刻读取（包括次级破坏）：前进 1，后退 2，左移 4，右移 8，跳跃 16，潜行 32，疾跑 64。未定义的高位会清零。
 
@@ -480,7 +491,14 @@ API 1.5 新增 `"world_restore_result"`，即 `world_restore` 调用的结果。
 | `"chunk_load"` | 否 | `world`、`chunk`、`generated` |
 | `"chunk_unload"` | 否 | `world`、`chunk` |
 | `"brew_start"` | 否 | `world`、`pos`、`ingredient`、`bottles`、`recipes`、`ticks`* |
-| `"brew"` | 是 | `world`、`pos`、`ingredient`、`bottles`、`recipes`、`results`*、`ticks` |
+| `"brew"` | 是 | `world`、`pos`、`ingredient`、`bottles`、`recipes`、`results`*、`ticks`、`fuel` |
+| `"item_move"` | 是 | `world`、`from`、`to`、`item`*、`pushes` |
+| `"hopper_pickup"` | 是 | `world`、`pos`、`entity`、`item` |
+| `"furnace_burn"` | 是 | `world`、`pos`、`item`、`burn_time`*、`consume`* |
+| `"furnace_start"` | 否 | `world`、`pos`、`item`、`recipe`、`ticks`* |
+| `"furnace_smelt"` | 是 | `world`、`pos`、`item`、`result`*、`recipe` |
+| `"furnace_extract"` | 否 | `player`、`world`、`pos`、`recipe`、`item`、`amount`、`xp`* |
+| `"brew_fuel"` | 是 | `world`、`pos`、`item`、`power`*、`consume`* |
 | `"block_physics"` | 是 | `world`、`pos`、`state`、`source` |
 | `"redstone_change"` | 否 | `world`、`pos`、`old_power`、`new_power`* |
 | `"piston_move"` | 是 | `world`、`pos`、`extending`、`blocks`、`destroyed`、`affected` |

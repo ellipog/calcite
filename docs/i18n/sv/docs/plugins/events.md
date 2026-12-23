@@ -220,7 +220,7 @@ En tick utlöser högst 16 `"status_ping"`- och 16 `"pre_auth"`-händelser, så 
 | `"player_respawn"` | nej | `player`, `world`*, `at`* |
 | `"player_death"` | nej | `player`, `pos`, `drops`*, `xp`*, `source`?, `attacker`?, `direct`?, `killer`?, `weapon`? |
 | `"player_chat"` | ja | `player`, `message`, `filter_mask`*?, `excluded_recipients`*? |
-| `"command_preprocess"` | ja | `player`?, `command`* |
+| `"command_preprocess"` | ja | `player`?, `command`*, `rcon`? |
 | `"player_interact_block"` | ja | `player`, `pos`, `face`, `hand`, `item`? |
 | `"player_interact_entity"` | ja | `player`, `entity`, `hand` |
 | `"player_attack_entity"` | ja | `player`, `entity` |
@@ -274,20 +274,31 @@ Den utlöses efter att föremål med Curse of Vanishing är borta och innan någ
 | `"block_break"` | ja | `player`, `pos`, `state`, `drops`*, `xp`*, `input_flags`? |
 | `"player_mined"` | nej | `player`, `world`, `pos`, `state`, `op`, `origin`, `secondary`, `xp`, `instant_xp`*, `input_flags`? |
 | `"block_place"` | ja | `player`, `pos`, `state`*, `against` |
-| `"item_drop"` | ja | `player`, `item`* |
+| `"item_drop"` | ja | `player`, `item`*, `uuid`?, `nbt`*?, `spawns`*? |
 | `"item_pickup"` | ja | `player`, `entity`, `item` |
 | `"block_break_check"` | ja | `player`, `record` |
 | `"block_break_committed"` | nej | `player`, `record` |
 | `"item_pickup_committed"` | nej | `player`, `record` |
 | `"world_restore_result"` | nej | `request`, `world`, `record` |
-| `"item_consumed"` | ja | `player`, `item` |
-| `"inventory_click"` | ja | `player`, `inventory`, `slot`, `button`, `action`, `carried`? |
+| `"item_consumed"` | ja | `player`, `item`*, `hand`?, `replacement`*? |
+| `"inventory_click"` | ja | `player`, `inventory`, `slot`, `button`, `action`, `carried`?, `menu`?, `accepts`?, `gives`?, `most`? |
 | `"virtual_menu"` | nej | `uuid`, `view`, `key`, `phase`, `size`, `player`?, `slot`?, `button`?, `action`?, `carried`?, `inventory`? |
-| `"container_open"` | ja | `player`, `pos`?, `inventory` |
-| `"container_close"` | nej | `player`, `inventory` |
+| `"container_open"` | ja | `player`, `pos`?, `inventory`, `info`?, `title`*? |
+| `"container_close"` | nej | `player`, `inventory`, `info`?, `reason`? |
 | `"craft_item"` | ja | `player`, `recipe`, `result`*, `grid`, `width`, `batch`, `action`, `button` |
 | `"player_crafted"` | nej | `player`, `recipe`, `result`, `grid`, `width`, `batch`, `batches`, `action`, `button` |
 | `"player_item_wear"` | nej | `player`, `changes` |
+| `"menu_drag"` | ja | `player`, `menu`, `kind`, `slots`, `carried`?, `left`*? |
+| `"creative_slot"` | ja | `player`, `slot`, `item`*? |
+| `"inventory_close"` | nej | `player` |
+| `"swap_hands"` | ja | `player`, `main`*?, `off`*? |
+| `"item_damage"` | ja | `player`, `item`, `slot`, `amount`*, `asked` |
+| `"item_break"` | nej | `player`, `item`, `slot` |
+| `"item_mend"` | ja | `player`, `item`, `slot`, `orb`?, `points`, `amount`* |
+| `"menu_result"` | nej | `player`, `info`, `slot`, `result`*?, `recipe`? |
+| `"enchant_offers"` | ja | `player`, `info`, `item`, `offers`*, `shelves` |
+| `"enchant_item"` | ja | `player`, `info`, `item`, `cost`*, `button`, `enchantments`*, `hint`?, `hint_level`? |
+| `"trade_select"` | ja | `player`, `info`, `index` |
 
 `"player_break_check"`, `"block_break"` och `"player_mined"` innehåller `input_flags` när klienten har rapporterat sin rörelsestyrning. Värdet är det senaste som den rapporterade, läst i den tick då blocket går sönder (inklusive sekundära brytningar): framåt 1, bakåt 2, vänster 4, höger 8, hoppa 16, smyga 32, springa 64. Odefinierade högre bitar nollställs.
 
@@ -480,7 +491,14 @@ Sätt `duration` efter vanillas skalning, i positiva tickar eller `-1` för oän
 | `"chunk_load"` | nej | `world`, `chunk`, `generated` |
 | `"chunk_unload"` | nej | `world`, `chunk` |
 | `"brew_start"` | nej | `world`, `pos`, `ingredient`, `bottles`, `recipes`, `ticks`* |
-| `"brew"` | ja | `world`, `pos`, `ingredient`, `bottles`, `recipes`, `results`*, `ticks` |
+| `"brew"` | ja | `world`, `pos`, `ingredient`, `bottles`, `recipes`, `results`*, `ticks`, `fuel` |
+| `"item_move"` | ja | `world`, `from`, `to`, `item`*, `pushes` |
+| `"hopper_pickup"` | ja | `world`, `pos`, `entity`, `item` |
+| `"furnace_burn"` | ja | `world`, `pos`, `item`, `burn_time`*, `consume`* |
+| `"furnace_start"` | nej | `world`, `pos`, `item`, `recipe`, `ticks`* |
+| `"furnace_smelt"` | ja | `world`, `pos`, `item`, `result`*, `recipe` |
+| `"furnace_extract"` | nej | `player`, `world`, `pos`, `recipe`, `item`, `amount`, `xp`* |
+| `"brew_fuel"` | ja | `world`, `pos`, `item`, `power`*, `consume`* |
 | `"block_physics"` | ja | `world`, `pos`, `state`, `source` |
 | `"redstone_change"` | nej | `world`, `pos`, `old_power`, `new_power`* |
 | `"piston_move"` | ja | `world`, `pos`, `extending`, `blocks`, `destroyed`, `affected` |

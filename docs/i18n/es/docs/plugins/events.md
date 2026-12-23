@@ -220,7 +220,7 @@ Un tick dispara como mucho 16 eventos `"status_ping"` y 16 `"pre_auth"`, así qu
 | `"player_respawn"` | no | `player`, `world`*, `at`* |
 | `"player_death"` | no | `player`, `pos`, `drops`*, `xp`*, `source`?, `attacker`?, `direct`?, `killer`?, `weapon`? |
 | `"player_chat"` | sí | `player`, `message`, `filter_mask`*?, `excluded_recipients`*? |
-| `"command_preprocess"` | sí | `player`?, `command`* |
+| `"command_preprocess"` | sí | `player`?, `command`*, `rcon`? |
 | `"player_interact_block"` | sí | `player`, `pos`, `face`, `hand`, `item`? |
 | `"player_interact_entity"` | sí | `player`, `entity`, `hand` |
 | `"player_attack_entity"` | sí | `player`, `entity` |
@@ -274,20 +274,31 @@ Se dispara después de que desaparezcan los objetos con maldición de desaparici
 | `"block_break"` | sí | `player`, `pos`, `state`, `drops`*, `xp`*, `input_flags`? |
 | `"player_mined"` | no | `player`, `world`, `pos`, `state`, `op`, `origin`, `secondary`, `xp`, `instant_xp`*, `input_flags`? |
 | `"block_place"` | sí | `player`, `pos`, `state`*, `against` |
-| `"item_drop"` | sí | `player`, `item`* |
+| `"item_drop"` | sí | `player`, `item`*, `uuid`?, `nbt`*?, `spawns`*? |
 | `"item_pickup"` | sí | `player`, `entity`, `item` |
 | `"block_break_check"` | sí | `player`, `record` |
 | `"block_break_committed"` | no | `player`, `record` |
 | `"item_pickup_committed"` | no | `player`, `record` |
 | `"world_restore_result"` | no | `request`, `world`, `record` |
-| `"item_consumed"` | sí | `player`, `item` |
-| `"inventory_click"` | sí | `player`, `inventory`, `slot`, `button`, `action`, `carried`? |
+| `"item_consumed"` | sí | `player`, `item`*, `hand`?, `replacement`*? |
+| `"inventory_click"` | sí | `player`, `inventory`, `slot`, `button`, `action`, `carried`?, `menu`?, `accepts`?, `gives`?, `most`? |
 | `"virtual_menu"` | no | `uuid`, `view`, `key`, `phase`, `size`, `player`?, `slot`?, `button`?, `action`?, `carried`?, `inventory`? |
-| `"container_open"` | sí | `player`, `pos`?, `inventory` |
-| `"container_close"` | no | `player`, `inventory` |
+| `"container_open"` | sí | `player`, `pos`?, `inventory`, `info`?, `title`*? |
+| `"container_close"` | no | `player`, `inventory`, `info`?, `reason`? |
 | `"craft_item"` | sí | `player`, `recipe`, `result`*, `grid`, `width`, `batch`, `action`, `button` |
 | `"player_crafted"` | no | `player`, `recipe`, `result`, `grid`, `width`, `batch`, `batches`, `action`, `button` |
 | `"player_item_wear"` | no | `player`, `changes` |
+| `"menu_drag"` | sí | `player`, `menu`, `kind`, `slots`, `carried`?, `left`*? |
+| `"creative_slot"` | sí | `player`, `slot`, `item`*? |
+| `"inventory_close"` | no | `player` |
+| `"swap_hands"` | sí | `player`, `main`*?, `off`*? |
+| `"item_damage"` | sí | `player`, `item`, `slot`, `amount`*, `asked` |
+| `"item_break"` | no | `player`, `item`, `slot` |
+| `"item_mend"` | sí | `player`, `item`, `slot`, `orb`?, `points`, `amount`* |
+| `"menu_result"` | no | `player`, `info`, `slot`, `result`*?, `recipe`? |
+| `"enchant_offers"` | sí | `player`, `info`, `item`, `offers`*, `shelves` |
+| `"enchant_item"` | sí | `player`, `info`, `item`, `cost`*, `button`, `enchantments`*, `hint`?, `hint_level`? |
+| `"trade_select"` | sí | `player`, `info`, `index` |
 
 `"player_break_check"`, `"block_break"` y `"player_mined"` incluyen `input_flags` cuando el cliente ha comunicado sus controles de movimiento. Son los últimos que comunicó, leídos en el tick en que se rompe el bloque (incluidas las roturas secundarias): adelante 1, atrás 2, izquierda 4, derecha 8, saltar 16, agacharse 32, esprintar 64. Los bits superiores no definidos se ponen a cero.
 
@@ -480,7 +491,14 @@ Establece `duration` tras el ajuste del juego en ticks positivos o `-1` para que
 | `"chunk_load"` | no | `world`, `chunk`, `generated` |
 | `"chunk_unload"` | no | `world`, `chunk` |
 | `"brew_start"` | no | `world`, `pos`, `ingredient`, `bottles`, `recipes`, `ticks`* |
-| `"brew"` | sí | `world`, `pos`, `ingredient`, `bottles`, `recipes`, `results`*, `ticks` |
+| `"brew"` | sí | `world`, `pos`, `ingredient`, `bottles`, `recipes`, `results`*, `ticks`, `fuel` |
+| `"item_move"` | sí | `world`, `from`, `to`, `item`*, `pushes` |
+| `"hopper_pickup"` | sí | `world`, `pos`, `entity`, `item` |
+| `"furnace_burn"` | sí | `world`, `pos`, `item`, `burn_time`*, `consume`* |
+| `"furnace_start"` | no | `world`, `pos`, `item`, `recipe`, `ticks`* |
+| `"furnace_smelt"` | sí | `world`, `pos`, `item`, `result`*, `recipe` |
+| `"furnace_extract"` | no | `player`, `world`, `pos`, `recipe`, `item`, `amount`, `xp`* |
+| `"brew_fuel"` | sí | `world`, `pos`, `item`, `power`*, `consume`* |
 | `"block_physics"` | sí | `world`, `pos`, `state`, `source` |
 | `"redstone_change"` | no | `world`, `pos`, `old_power`, `new_power`* |
 | `"piston_move"` | sí | `world`, `pos`, `extending`, `blocks`, `destroyed`, `affected` |

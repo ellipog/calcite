@@ -264,6 +264,78 @@ pub fn clicked(ctx: RegionCtx, e: Event) ! AbiError {
 
 它申请 `commands`、`events`、`persistence`、`virtual` 和 `world_write`。[事件](events.md#blocks-items-and-inventories)进一步说明了各个阶段，以及 `"inventory_click"` 如何先一步阻止点击。如果客户端在看到第一次点击的结果之前又发送了第二次点击，第二次点击不会传给插件：服务器会改为重新发送界面。
 
+## 在任何容器上打开菜单 {#menus-over-anything}
+
+[服务器作用域](calling-the-host.md)中的调用可以在任何有槽位的对象上打开菜单：玩家的物品栏或末影箱、世界中的箱子，或插件自己创建的槽位。它是普通菜单，点击会移动物品，打开同一个菜单的玩家共享其内容，`"container_open"` 处理函数可以阻止它。`/bin` 打开一个所有人都能放东西的箱子：
+
+```calx
+import calcite.{ServerCtx}
+import calcite.attrs.{command, permission, plugin}
+import calcite.kit.{Source, Text, to_bytes}
+import std.nbt.{Tag}
+
+@plugin(id: "bin", name: "Bin", version: "0.1.0")
+pub struct Bin {
+    use_bin: UseBin
+    bin: OpenBin
+}
+
+@permission("bin.use")
+pub struct UseBin {}
+
+// A number of the plugin's own choice. Whoever opens the same one sees the same items.
+const SHARED: i64 = 1
+
+@command("bin", requires: "bin.use")
+pub fn open_bin(ctx: ServerCtx, src: Source) ! Text {
+    let player = src.player() else fail Text.plain("Only players can use this.")
+    var over: LinkedMap<String, Tag> = LinkedMap()
+    over.insert("container", Tag.Long(SHARED))
+    _ = try ctx.menu_open(player, "minecraft:generic_9x3", try Text.plain("Bin").component(ctx), to_bytes(Tag.Compound(over)), [])
+}
+```
+
+它请求 `commands`、`world_write` 和 `whole_world`。 最后一名玩家关闭后，里面的物品就会消失。`"container_close"` 带有这些槽位，供需要保存它们的插件使用。
+
+| 调用 | 作用 |
+| --- | --- |
+| `menu_open`、`menu_close` | 在调用返回时打开菜单，以及关闭玩家打开着的菜单。铁砧、工作台等自行工作的菜单不需要对应任何对象，商人的菜单则使用 `offers`。 |
+| `menu_info` | 玩家打开着的菜单。 |
+| `menu_set_title`、`menu_refresh` | 更改标题，以及将菜单内容重新发送给玩家。 |
+| `menu_property`、`menu_set_property` | 菜单显示的数值，例如铁砧的花费。 |
+| `menu_set_offers` | 插件打开的商人菜单所出售的内容。 |
+| `inventory_find`、`inventory_read` | 任何拥有物品栏的对象的物品栏，以及一次读取其全部槽位。 |
+| `container_revision` | 插件的容器自上次查看后是否有变化。 |
+| `player_select_slot` | 让玩家手持快捷栏的另一个槽位。 |
+| `player_cooldown`、`player_set_cooldown` | 玩家还要多久才能再次使用某物品。 |
+| `item_upgrade` | 将旧版本游戏保存的物品转换为当前版本的格式。 |
+| `tag_entries` | 标签中的内容，例如所有原木。 |
+
+以下事件在菜单或物品发生变化之前触发，处理函数可以阻止或更改它：
+
+| 事件 | 时机 |
+| --- | --- |
+| `"menu_drag"`、`"creative_slot"`、`"trade_select"` | 玩家拖过多个槽位、在创造模式下将物品放入槽位，或选择商人的交易。 |
+| `"menu_result"` | 合成格、铁砧、砂轮或锻造台做出了物品。 |
+| `"inventory_close"`、`"swap_hands"` | 玩家关闭自己的物品栏，或交换双手的物品。 |
+| `"item_damage"`、`"item_break"`、`"item_mend"` | 物品磨损、损坏，或被经验修复。 |
+| `"item_move"`、`"hopper_pickup"` | 漏斗、投掷器或合成器移动物品，或漏斗从地上拾取物品。 |
+| `"furnace_burn"`、`"furnace_start"`、`"furnace_smelt"`、`"furnace_extract"` | 熔炉点燃燃料、开始烧制物品、烧制完成，或玩家取出成品。 |
+| `"brew_fuel"` | 酿造台消耗烈焰粉。 |
+| `"enchant_offers"`、`"enchant_item"` | 附魔台显示选项，或玩家选择其中一项。 |
+
+## 服务器运行时的配方 {#recipes-while-the-server-runs}
+
+[注册表](registries.md)在插件加载时添加配方。服务器作用域中的调用之后也可以更改配方，每名玩家的配方书会随之更新。更改会持续到服务器停止或数据包重新加载。
+
+| 调用 | 作用 |
+| --- | --- |
+| `recipe_add`、`recipe_remove` | 添加一个以数据包格式编写的配方，或移除任意配方。 |
+| `recipe_reset` | 恢复为数据包自带的配方。 |
+| `recipe_names`、`recipe_read` | 所有配方的 ID，以及其中一个配方。 |
+| `recipe_match` | 一组物品能合成什么。 |
+| `recipe_book_read`、`recipe_book_change` | 玩家已知的配方。 |
+
 ## 发放完整礼包 {#giving-a-whole-kit}
 
 `player_grant_items(player, sequence, items)` 给予玩家多个堆叠，如果无法全部放下，则一个也不给。它只能在玩家于自己所在区域运行的命令中使用（在其他地方返回 `denied`），并需要 `world_write`。
