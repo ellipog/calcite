@@ -11,7 +11,7 @@ För pluginkatalogen och publiceringswebbplatsen, se [Drift av butiken](../../..
 
 ## Hot restart {#hot-restarts}
 
-En hot restart ersätter den körande servern med en ny process, ett nytt bygge eller samma, och spelarna förblir anslutna. De ser ingen laddningsskärm och får inte sina chunkar skickade igen. Världen stannar ett ögonblick, ungefär lika länge som en lagspik, och sedan fortsätter spelet.
+En hot restart ersätter den körande servern med en ny process, ett nytt bygge eller samma, och spelarna förblir anslutna. De ser ingen laddningsskärm och får inte sina chunkar skickade igen, om inte falska malmer (`hide-ores-decoys`) är på. Världen stannar ett ögonblick, ungefär lika länge som en lagspik, och sedan fortsätter spelet.
 
 Sätt att starta en:
 
@@ -22,7 +22,7 @@ Sätt att starta en:
 
 SIGTERM, SIGINT och SIGHUP stoppar fortfarande servern.
 
-Hot restart kräver Linux eller macOS och testas på Linux. På Windows, och när servern spelar in sina indata (`record-inputs`), startar `restart` om genom överföring i stället (nedan). Spelare som är anslutna genom en plugin som översätter deras protokollversion ombeds ansluta igen, och alla andra förblir anslutna.
+Hot restart kräver Linux eller macOS och testas på Linux. På Windows, och när servern spelar in sina indata (`record-inputs`), startar `restart` om genom överföring i stället (nedan). Spelare som är anslutna genom en plugin som översätter deras protokollversion förblir också anslutna om pluginen kan ta över anslutningen igen. Annars ombeds de ansluta igen.
 
 ### Vad som händer {#what-happens}
 
@@ -119,6 +119,7 @@ En inställning som ändrats före omstarten, eller ett nytt bygge, kan betyda a
 | `bug-report-link` | Serverns länkar |
 | `resource-pack`, `resource-pack-sha1`, `resource-pack-id`, `resource-pack-prompt`, `require-resource-pack` | Det gamla paketet tas bort och det nya erbjuds. Att tacka nej till ett obligatoriskt paket kopplar bort spelaren, som vid inloggning |
 | `max-world-size`, världsgränsen | Världsgränsen |
+| `hide-ores`, `hide-ores-decoys`, `hide-ores-raycast`, `hide-ores-extra-blocks` | Sina chunkar igen, de närmaste först, lika mycket data som när de ansluter. Med `hide-ores-decoys` på händer det vid varje hot restart, eftersom varje process lägger ut sina egna falska malmer |
 | Taggar, recept och framsteg, från datapaket eller ett nytt bygge | Taggarna, recepten, receptboken och framstegen |
 | Allt annat i spelet | Spelarlistan, tid, väder, spawnpunkt, tickhastighet, hälsa, erfarenhet, effekter, attribut, boss bars, kommandon och inventarium skickas igen |
 
@@ -186,7 +187,8 @@ Kontrollkanalen är ett socketpar, inte en fil eller en namngiven socket, så in
 - Saker som vanilla inte sparar nollställs som vid ett stopp och en start: ett föremål som används, som en båge som spänns eller mat som äts, `/tick freeze`. Klienterna får veta den nya processens tickhastighet och att den inte är fryst.
 - Andra entiteter än spelarna får nya id:n, eftersom världen läses in på nytt, så klienterna får dem skickade igen. De kan hoppa tillbaka till sin exakta position.
 - Anslutningar som fortfarande loggar in eller konfigureras ombeds ansluta igen.
-- Det gör också spelare som är anslutna genom en plugin som översätter deras protokollversion, eftersom det pluginen vet om anslutningen finns i den gamla processen. De lämnar när servern fryser, sparade som vid varje frånkoppling, och om omstarten sedan misslyckas måste de ändå ansluta igen.
+- En spelare som är ansluten genom en plugin som översätter protokollversionen ser världen laddas igen ett ögonblick. Det pluginen visste om anslutningen finns i den gamla processen, så den nya skickar klienten genom konfigurationen igen och släpper in spelaren där hen var.
+- Det kräver en plugin som kan börja mitt i en anslutning. Med en som inte kan det ombeds spelarna ansluta igen. De lämnar när servern fryser, sparade som vid varje frånkoppling, och om omstarten sedan misslyckas måste de ändå ansluta igen.
 
 ## Omstart genom överföring {#restarting-by-transfer}
 
@@ -207,7 +209,8 @@ Vad det kräver:
 Vem som får meddelandet i stället för en överföring:
 
 - spelare som fortfarande loggar in, eftersom inloggningsprotokollet inte har något överföringspaket
-- spelare som är anslutna genom en plugin som översätter deras protokollversion, när en ny process tar över, eftersom den pluginen stannar när servern fryser, innan någon överföring skickas
+- spelare med en äldre version än 1.20.5, anslutna genom en plugin som översätter den, eftersom de versionerna inte har något överföringspaket
+- spelare som är anslutna genom en plugin som översätter deras protokollversion och inte kan ta över anslutningen igen, när en ny process tar över, eftersom de lämnar när servern fryser, innan någon överföring skickas
 - alla, när `accepts-transfers` är av
 - alla, bakom en Velocity-proxy (`velocity-forwarding=true`), eftersom en överföring skulle ta dem förbi proxyn.
 

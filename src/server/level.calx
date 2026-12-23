@@ -103,7 +103,7 @@ import world.block_entity_updates.{custom_update_tag}
 import world.level_queue.{LevelQueue, QueueEntry}
 import server.rays.{Reach as RayReach, Terrain as RayTerrain, TerrainView as RayTerrainView}
 import server.ray_work.{ColumnNow, ColumnWords}
-import world.anti_xray.{AntiXray, Band as XrayBand, COVERS, Config as XrayConfig, FAKEABLE, FAKE_REACH, FIELD_TRACED, GROUND, HIDES, IN_FIELD, NEAR as XRAY_NEAR, Scratch as XrayScratch, Setup as XraySetup, SkyLight, TRACED, TRACED_TAGS, UNCOVER_REACH, VEIN_SIDES, dark_kept as xray_dark_kept, kind_of as xray_kind, scatter_table}
+import world.anti_xray.{AIRY, AntiXray, Band as XrayBand, COVERS, Config as XrayConfig, DISGUISE, FAKEABLE, FAKE_REACH, FIELD_TRACED, GROUND, HIDES, IN_FIELD, NEAR as XRAY_NEAR, Scratch as XrayScratch, Setup as XraySetup, SkyLight, TRACED, TRACED_TAGS, UNCOVER_REACH, VEIN_SIDES, dark_kept as xray_dark_kept, kind_of as xray_kind, scatter_table}
 import world.change_log.{CHANGE_BLOCK, CHANGE_ENTITY_PUT, CHANGE_ITEM_GONE, Change, ChangeCause, ChangeLog, ItemNote, data_changes}
 import world.edits.{Edits}
 import world.guards.{Doer, GuardBox, GuardSet, Guards}
@@ -824,6 +824,24 @@ impl TerrainColumns {
                 }
             },
             SlotView.Loading => {},
+        }
+        return none
+    }
+
+    // As `Columns.cached_conductor`, where the chunk is full, as a spawn reads no other's blocks.
+    fn known_conductor(self, k: i64, x: i32, y: i32, z: i32) -> bool? {
+        if self.buckets.is_empty() {
+            return none
+        }
+        let ct = self.buckets[terrain_bucket_of(k)].value.chunks.find(k) else return none
+        if not ct.value.full {
+            return none
+        }
+        if let c = ct.value.live {
+            return c.value.known_conductor(x, y, z)
+        }
+        if let SlotView.Saved(c) = ct.value.slot {
+            return c.value.known_conductor(x, y, z)
         }
         return none
     }
@@ -3371,6 +3389,9 @@ pub struct Level {
     // their holders came to be full, each to take the place of what's held as it comes.
     init_asked: OpenHashSet<i64> = OpenHashSet<i64>()
     init_bodies: OpenHashSet<i64> = OpenHashSet<i64>()
+    // Those held as `close_decorated` handed them to be saved, each with its last hand-over, which
+    // `drained` tells the generator.
+    held_decorated: Map<i64, u64> = Map<i64, u64>()
     finish_asked: OpenHashSet<i64> = OpenHashSet<i64>()
     // In a replay, the chunks whose next read the recording's generator handed back decorated and
     // no further (CAL-901).
@@ -3782,6 +3803,8 @@ pub struct Level {
     // nothing (D2490).
     xray_config: XrayConfig? = none
     xray: Shared<AntiXray>? = none
+    // Whether the flat world's chunk has anything it hides, once it's been looked for.
+    flat_hides: bool? = none
     // With the anti-xray's `ray`, which blocks stop sight, by column, for the players' watches,
     // and the blocks that changed since the network last took them, each with whether a line or
     // a candidate may have changed with it, `sight_block` (D2490).
@@ -5815,6 +5838,16 @@ impl Level {
         return (was_stale, was_kept, in_kept.value.has_catalyst_near(x, y, z), in_fresh.value.has_catalyst_near(x, y, z))
     }
 
+    /// The chunks held whole and unsaved that the journal's next batch doesn't have, as no one
+    /// changed them since they were made, for tests (CAL-2917).
+    pub fn unqueued_for_test(self) -> List<ChunkPos> {
+        var out = List<ChunkPos>()
+        for k in self.unsaved {
+            if self.saves_whole(k) and not self.journal_dirty.contains(k) { out.push(unpacked(k)) }
+        }
+        return out
+    }
+
     /// How many block entities wait to be promoted in the chunk at `pos`, for tests (CAL-2916).
     pub fn waiting_for_test(self, pos: ChunkPos) -> usize {
         return self.waiting_places(pos.pack()).len()
@@ -6841,6 +6874,7 @@ impl Level {
     pub fn set_anti_xray(mut self, config: own XrayConfig?) {
         self.xray_config = config
         self.xray = none
+        self.flat_hides = none
         self.ray_terrain = none
         self.ray_changes.clear()
         self.ray_chunks.clear()
@@ -6925,6 +6959,9 @@ impl Level {
         if config.scatter {
             let picks = scatter_table(self.key.copy())
             ground = named_states(codec, picks.ground)
+            // And what the hidden blocks here are sent as, which a flat world's layers or a pack
+            // may choose, or the real ores would be the only ones in it (D2609).
+            ground.extend(named_states(codec, [config.low.copy(), config.high.copy()]))
             for b in picks.bands {
                 var band = XrayBand { from: b.from, high: [], low: [] }
                 for name in b.high {
@@ -7008,6 +7045,29 @@ impl Level {
         }
         let stamp = if near { self.reveal_ask(pos.pack()) } else { 0u64 }
         return some(Hiding { xray: xray, around: around, edges: edges, stamp: stamp })
+    }
+
+    // The flat world's chunk with what the packet of the one at `pos` hides, or none where its
+    // layers have nothing to hide, as the ordinary flat world's, and it's sent as it is (D2609).
+    fn flat_hidden(mut self, pos: ChunkPos) -> (Shared<Chunk>, Hiding)? {
+        if self.flat_hides == some(false) { return none }
+        let xray = self.anti_xray() else return none
+        let chunk = self.columns.shared_flat.copy() else return none
+        if self.flat_hides == none {
+            // Its columns are all alike. Ground is only sent as an ore well under the top.
+            var found = false
+            var top = i32.MIN
+            let bottom = chunk.value.min_y()
+            for y in (bottom..bottom + i32.wrap(chunk.value.section_count()) * 16).rev() {
+                let class = xray.value.class(chunk.value.block(0, y, 0))
+                if top == i32.MIN and class & AIRY == 0 { top = y }
+                if class & (HIDES | DISGUISE) != 0 or (class & GROUND != 0 and y <= top - FAKE_REACH) { found = true }
+            }
+            self.flat_hides = some(found)
+            if not found { return none }
+        }
+        let hiding = self.hiding_for(pos) else return none
+        return some((chunk, hiding))
     }
 
     /// The sides of chunks sent while the chunk beside wasn't held to read, `edges_owed`, looked
@@ -8525,6 +8585,7 @@ impl Level {
         }
         self.columns.flat_uniform_heights = heights
         self.columns.shared_flat = some(Shared(flat.chunk.copy()))
+        self.flat_hides = none
         self.columns.shared_gen_flat = none
         self.columns.shared_gen_flat_unpacked = none
         self.columns.flat = some(flat)
@@ -8548,6 +8609,7 @@ impl Level {
         self.has_sky = context.sky_light
         // Its anti-xray is made again for its sky (`anti_xray`).
         self.xray = none
+        self.flat_hides = none
         self.ray_terrain = none
         self.ray_changes.clear()
         self.ray_chunks.clear()
@@ -10131,6 +10193,12 @@ impl Level {
     /// Whether the chunk at `pos` is full, as a chunk's future for `FULL` is done.
     pub fn full(self, pos: ChunkPos) -> bool {
         return self.full_k(pos.pack())
+    }
+
+    /// Whether `getBlockState` at x, y, z on the server's thread would wait for its chunk: in the
+    /// world's bounds, `isInValidBounds`, in a chunk that isn't full (CAL-2962).
+    pub fn waits_for_read(self, x: i32, y: i32, z: i32) -> bool {
+        return self.in_height(y) and in_valid_across(x, z) and not self.full_k(pack_chunk(x >> 4, z >> 4))
     }
 
     fn full_k(self, k: i64) -> bool {
@@ -13384,6 +13452,9 @@ impl Level {
         self.columns.occludes_masks.clear()
         self.void_air_state = env.facts.ids.void_air_state
         self.env = some(Shared(env))
+        // Made here and not with the first chunk's packet: a player a hot restart carried may be sent
+        // none before they dig a hidden block free (D2624).
+        _ = self.anti_xray()
         // The points of interest of the chunks that came before, in the order they came.
         let came = self.poi_waiting.copy()
         self.poi_waiting.clear()
@@ -20783,7 +20854,8 @@ impl Level {
 
     /// The chunk at `pos` as it's sent, `ClientboundLevelChunkWithLightPacket`'s ID and fields:
     /// as it was saved, or flat, with the light light gave for it. A flat chunk whose neighbours
-    /// are flat is the flat world's body. A far read in a flat world uses its saved light.
+    /// are flat is the flat world's body, unless its layers have something anti-xray hides.
+    /// A far read in a flat world uses its saved light.
     /// Each block entity in it is sent with its update tag,
     /// `BlockEntityInfo.create`.
     ///
@@ -20860,7 +20932,8 @@ impl Level {
                     }
                 } else {
                     let hiding = if let Body.Saved(_) = self.columns.slots[k] { self.hiding_for(pos) } else { none }
-                    self.packet_hidden(hiding != none)
+                    let flat_hidden = if let Body.Flat = self.columns.slots[k] { self.flat_hidden(pos) } else { none }
+                    self.packet_hidden(hiding != none or flat_hidden != none)
                     match self.columns.slots[k] {
                         Body.Saved(s) => {
                             if defer_encode {
@@ -20870,7 +20943,14 @@ impl Level {
                             }
                         },
                         Body.Flat => {
-                            if not self.flat_around(pos) {
+                            if let (chunk, hides) = flat_hidden {
+                                let lit = if self.flat_around(pos) { flat.light() } else { light }
+                                if defer_encode {
+                                    pending_made = some(PendingChunk { pos: pos, chunk: chunk, light: lit, block_entities: [], hiding: some(hides) })
+                                } else {
+                                    made = some(chunk_packet(pos, chunk.value, lit, [], some(hides)))
+                                }
+                            } else if not self.flat_around(pos) {
                                 if let f = self.columns.flat {
                                     if defer_encode {
                                         pending_made = some(PendingChunk { pos: pos, chunk: Shared(f.chunk.copy()), light: light, block_entities: [] })
@@ -20929,6 +21009,16 @@ impl Level {
             if let p = packet {
                 return ChunkPacket.Plain(p)
             }
+        }
+        if let (chunk, hides) = self.flat_hidden(pos) {
+            self.packet_hidden(true)
+            // The level doesn't hold it, so nothing's kept of it to look at again.
+            _ = self.edges_owed.remove(k)
+            _ = self.reveals.remove(k)
+            if defer_encode {
+                return ChunkPacket.Pending(PendingChunk { pos: pos, chunk: chunk, light: flat.light(), block_entities: [], hiding: some(hides) })
+            }
+            return ChunkPacket.Plain(chunk_packet(pos, chunk.value, flat.light(), [], some(hides)))
         }
         return ChunkPacket.Plain(flat.chunk_packet(pos.x, pos.z))
     }
@@ -23023,12 +23113,8 @@ impl Level {
         self.touched_tick = -1
     }
 
-    /// The generator, told the server's stopping, has no chunk out any more, and has handed over
-    /// every decoration that changed what's held decorated and no further, `Done.Drained`
-    /// (CAL-1066): each such chunk unsaved, as it was or as a decoration since changed it, is
-    /// handed to be saved, as `close_chunks` hands the rest, once light's given it its light, and
-    /// then the IO thread writes what it's been handed and closes the region files.
-    pub fn drained(mut self) {
+    /// Each unsaved chunk held decorated and no further handed to be saved, `drained`'s first step.
+    pub fn close_decorated(mut self) {
         var keys = List<i64>()
         for k in self.unsaved {
             if self.init_bodies.contains(k) {
@@ -23042,13 +23128,26 @@ impl Level {
                 if s.init_only { held.push((k, s.handed)) }
             }
         }
-        held.sort()
+        for (k, handed) in held { self.held_decorated.insert(k, handed) }
         for k in keys {
             self.close_chunk(k)
         }
+    }
+
+    /// The generator, told the server's stopping, has no chunk out any more, and has handed over
+    /// every decoration that changed what's held decorated and no further, `Done.Drained`
+    /// (CAL-1066): each such chunk unsaved, as it was or as a decoration since changed it, is
+    /// handed to be saved, as `close_chunks` hands the rest, once light's given it its light, and
+    /// then the IO thread writes what it's been handed and closes the region files.
+    pub fn drained(mut self) {
+        self.close_decorated()
         self.columns.invalidate_rtick()
         self.post_lit.clear()
         self.finish_light()
+        var held = List<(i64, u64)>()
+        for (k, handed) in self.held_decorated { held.push((k, handed)) }
+        held.sort()
+        self.held_decorated.clear()
         var jobs = self.jobs.take() else return
         // The generator writes what it kept of any other it handed over, which never came to be
         // held (CAL-2884).
@@ -25605,10 +25704,14 @@ impl Level {
                 with_late_loaded(mut h.loaded, pieces.value)
             }
         }
+        // The last of them, queued for a storage provider before these pieces came (CAL-2917).
+        let queued = self.chunks_checkpointed
+        var again: Whole? = none
         for item in mut self.saving {
             if item.0 == k {
                 let r = with_late_rest(item.1.rest, pieces.value)
                 item.1.rest = r
+                if queued { again = some(item.1.copy()) }
             }
         }
         for shard in mut self.saving_per_shard {
@@ -25616,9 +25719,11 @@ impl Level {
                 if item.0 == k {
                     let r = with_late_rest(item.1.rest, pieces.value)
                     item.1.rest = r
+                    if queued { again = some(item.1.copy()) }
                 }
             }
         }
+        if let whole = again { self.queue_checkpoint(k, whole) }
         if self.preflush_unloaded.contains(k) {
             let r = with_late_rest(self.preflush_unloaded[k].rest, pieces.value)
             self.preflush_unloaded[k].rest = r
@@ -26652,6 +26757,7 @@ impl Level {
     // Saves the chunk at `k` with the light light has for it, if it's lit, once light gives it,
     // as it `went` or as the server stops. A read of it waits for the save.
     fn save_lit(mut self, k: i64, whole: own Whole, went: bool) {
+        if self.chunks_checkpointed { self.queue_checkpoint(k, whole) }
         if not self.lighting {
             self.save_now(k, whole, none, false)
             return
@@ -26667,18 +26773,23 @@ impl Level {
         self.saves_waiting.insert(k, (self.saves_waiting.get(k) ?? 0) + 1)
     }
 
+    // The chunk at `k`, saved as `whole`, in the rescue journal's next batch, the only way to the
+    // storage provider that keeps the level. As it's handed over, not once light has given it its
+    // light, which a provider isn't given: the last batch may be taken before that, and a save that
+    // waited longer would go over a newer one (CAL-2917).
+    fn queue_checkpoint(mut self, k: i64, whole: Whole) {
+        if not self.journal_dirty.contains(k) {
+            self.journal_dirty.insert(k)
+            self.journal_order.push_last(k)
+        }
+        if not self.saves_whole(k) {
+            self.journal_unloaded.insert(k, whole.copy())
+        }
+    }
+
     // Hands the chunk at `k` to the savers with `light`, its light on where `on`, and the reads of
     // it that waited for its saves to the IO thread once it has none left waiting.
     fn save_now(mut self, k: i64, whole: own Whole, light: own LightData?, on: bool) {
-        if self.chunks_checkpointed {
-            if not self.journal_dirty.contains(k) {
-                self.journal_dirty.insert(k)
-                self.journal_order.push_last(k)
-            }
-            if not self.saves_whole(k) {
-                self.journal_unloaded.insert(k, whole.copy())
-            }
-        }
         let left = self.saves_waiting.get(k) ?? 0
         if let held = self.jobs.take() {
             var jobs = held
@@ -30986,6 +31097,30 @@ fn led_data(first: str, second: str, w: f32) -> Tag {
     return Tag.Compound(m)
 }
 
+// CAL-2917: a storage provider's chunk that waits for its light is in the journal's next batch again
+// once a piece of its structure comes late, though the last batch had it; an ordinary one isn't.
+@test
+fn a_late_piece_is_journaled_again() {
+    let pos = ChunkPos { x: 3, z: 5 }
+    let k = pos.pack()
+    let table = BlockStates.new([1], [1], 1)
+    for provider in [false, true] {
+        var level = Level.new(0, 0)
+        if provider { level.checkpoint_chunks() }
+        var piece = JavaHashMap<String, Tag>()
+        piece.insert("id", Tag.Str(String("minecraft:msroom")))
+        var start = JavaHashMap<String, Tag>()
+        start.insert("Children", Tag.List([Tag.Compound(piece.copy())]))
+        var starts = JavaHashMap<String, Tag>()
+        starts.insert("minecraft:mineshaft", Tag.Compound(start))
+        level.saving.push_last((k, Whole { chunk: Chunk.new(table, 0, 1, 0).into_shared(), rest: PackedRest.of(override_test_rest(JavaHashMap<String, Tag>(), starts)) }))
+        piece.insert("hps", Tag.Byte(1))
+        level.late_starts(pos, Shared([StartPatch { id: String("minecraft:mineshaft"), piece: 0, tag: Tag.Compound(piece) }]))
+        assert(level.journal_dirty.contains(k) == provider and level.journal_unloaded.contains(k) == provider)
+        if provider { assert(level.journal_unloaded[k].rest.unpack().structures.java_equals(level.saving[0].1.rest.unpack().structures) and "{level.journal_unloaded[k].rest.unpack().structures}".contains("hps")) }
+    }
+}
+
 // CAL-2560: a block entity led with values it already holds, to the bit and in its order, keeps
 // the mob waves' terrain; one whose value, a float's bits or its keys' order moves marks its
 // chunk. Each terrain is checked against the level, its tags to the bit, as it's made.
@@ -31732,9 +31867,14 @@ impl SpawnLevel for Level {
         return self.state_here(x, y, z) ?? AIR_STATE
     }
 
-    // Of the chunk being spawned in, the one `chunk_state` reads first.
+    // From the level's terrain where it has some, else from the chunk cached for reads, which
+    // `chunk_state` reads first.
     fn known_conductor(self, x: i32, y: i32, z: i32) -> bool? {
-        if self.terrain != none or self.columns.rtick_key != pack_chunk(x >> 4, z >> 4) {
+        let k = pack_chunk(x >> 4, z >> 4)
+        if let t = self.terrain {
+            return t.value.columns.known_conductor(k, x, y, z)
+        }
+        if self.columns.rtick_key != k {
             return none
         }
         return self.columns.cached_conductor(x, y, z)

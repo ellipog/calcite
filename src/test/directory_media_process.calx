@@ -3,8 +3,9 @@ module test.directory_media_process
 // Taking an uploaded image in in a process of its own (CAL-2995): it comes to what `take_image`
 // comes to in this one, for images taken and refused. A process that ends without an answer, gives
 // one that isn't the image it says, writes without end, runs out of time or can't be started is
-// told from an image that's refused. The service goes on after each, and answers the upload. The
-// process gets no environment, and on Linux leaves no core dump.
+// told from an image that's refused. The service goes on after each, and answers the upload, and
+// after JPEGs whose Huffman tables are wrong. The process gets no environment, and on Linux leaves
+// no core dump.
 
 import directory.media.{MediaKind, MediaLimits, take_image}
 import directory.media_process.{TAKE_ARG, TakeProblem, take_if_asked, take_upload, taken_by}
@@ -17,6 +18,7 @@ import std.hash.{sha256}
 import std.http
 import std.http.{Header}
 import std.image.{Color, Image, Kind}
+import std.image.jpeg.{Sampling}
 import std.io
 import std.process.{Command, Stdio, current_exe, exit}
 import std.thread.{sleep}
@@ -47,6 +49,36 @@ fn png(width: usize, height: usize) -> List<u8> {
 
 fn jpeg(width: usize, height: usize) -> List<u8> {
     return Image.decode(png(width, height))!.encode_jpeg(80)
+}
+
+fn marker(bytes: List<u8>, m: u8, from: usize) -> usize {
+    var at = from
+    while bytes[at] != 0xFF or bytes[at + 1] != m {
+        at += 1
+    }
+    return at
+}
+
+// A progressive JPEG whose first scan that refines AC coefficients uses a table the file never
+// defines, and a JPEG with a Huffman table that has more codes than fit: three of one bit, taken
+// from its longest. They're the two of Calx's `tests/std/image_jpeg_corrupt.calx`.
+fn wrong_tables() -> (List<u8>, List<u8>) {
+    let image = Image.decode(png(370, 230))!
+    var undefined = image.encode_jpeg(75, Sampling.S420, false, true)
+    var scan = marker(undefined, 0xDA, 0)
+    while undefined[scan + 4] != 1 or undefined[scan + 7] == 0 or undefined[scan + 9] < 16 {
+        scan = marker(undefined, 0xDA, scan + 2)
+    }
+    undefined[scan + 6] = 3
+    var crowded = image.encode_jpeg(75, Sampling.S420, false, false)
+    let table = marker(crowded, 0xC4, 0) + 5
+    var longest = table + 15
+    while crowded[longest] < 3 {
+        longest -= 1
+    }
+    crowded[longest] -= 3
+    crowded[table] += 3
+    return (undefined, crowded)
 }
 
 // Pixel art 40 by 40, of two colors.
@@ -227,21 +259,27 @@ fn be(child: String) {
     exit(0)
 }
 
-fn image_sent(port: u16, mine: List<Header>) -> http.Response {
-    return send("POST", port, String("/api/v1/ids/sample/media?kind=gallery&alt=A%20view"), mine, png(640, 360))
+fn image_sent(port: u16, mine: List<Header>, file: List<u8>) -> http.Response {
+    return send("POST", port, String("/api/v1/ids/sample/media?kind=gallery&alt=A%20view"), mine, file)
 }
 
 // The service whose images' processes each do what `child` names, or can't be started: no system
 // takes an argument that long. Its answer comes, and it takes the next upload of the same account,
-// so the place the first one had is free again.
+// so the place the first one had is free again. Then the service as it runs, sent JPEGs whose
+// tables are wrong.
 fn served() {
-    for child in ["fail", "quiet", "endless", "unstarted", "answer"] {
+    let (undefined, crowded) = wrong_tables()
+    for child in ["fail", "quiet", "endless", "unstarted", "answer", "itself"] {
         let dir = temp_dir()!
         let gh = FakeGitHub.start("kid-1")
         var settings = service_settings(dir.copy(), gh, false, String(DISK_BLOBS))
         settings.media = some(MediaSettings { listen_host: String("127.0.0.1"), listen_port: 0, public_url: String("https://media.example.net/") })
         let does = if child == "unstarted" { "a".repeat(200000) } else { String(child) }
-        let svc = Service.start(settings, image_start: [String(TEST), does])!
+        var start: List<String> = [String(TEST), does]
+        if child == "itself" {
+            start.clear()
+        }
+        let svc = Service.start(settings, image_start: start)!
         let (session, form) = signed_in(svc.port, "8999999999990001")
         let mine = write_headers(session, form)
         let release = upload("sample", "1.0.0", "media")
@@ -249,8 +287,9 @@ fn served() {
         let (admin_session, admin_form) = signed_in(svc.port, ADMIN)
         let approved = send("POST", svc.port, "/api/v1/admin/reviews/{hex(sha256(release))}", write_headers(admin_session, admin_form), String(#"{"decision":"approve"}"#).to_bytes())
         check(approved.status == 200, "and approved, so its ID is taken: HTTP {approved.status}")
-        for _ in 0..2 {
-            let resp = image_sent(svc.port, mine.copy())
+        let good = png(640, 360)
+        for file in if child == "itself" { [undefined.copy(), crowded.copy()] } else { [good.copy(), good.copy()] } {
+            let resp = image_sent(svc.port, mine.copy(), file)
             if child == "answer" {
                 check(resp.status == 202, "one that's right: HTTP {resp.status}")
             } else if child == "unstarted" {
@@ -258,6 +297,9 @@ fn served() {
             } else {
                 refused(resp, 400, "bad_image", child)
             }
+        }
+        if child == "itself" {
+            check(image_sent(svc.port, mine.copy(), good).status == 202, "an image that's right after them")
         }
         check(send("GET", svc.port, String("/index.json"), [], []).status == 200, "{child}: it still serves the index")
         svc.stop()

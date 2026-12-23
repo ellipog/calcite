@@ -11,7 +11,7 @@ For the plugin directory and publishing site, see [Store operations](store-opera
 
 ## Hot restarts
 
-A hot restart replaces the running server with a new process, a new build or the same one, and the players stay connected. They don't see a loading screen and aren't sent their chunks again. The world stops for a moment, about as long as a lag spike, and then play goes on.
+A hot restart replaces the running server with a new process, a new build or the same one, and the players stay connected. They don't see a loading screen, and they aren't sent their chunks again unless ore decoys (`hide-ores-decoys`) are on. The world stops for a moment, about as long as a lag spike, and then play goes on.
 
 Ways to start one:
 
@@ -22,7 +22,7 @@ Ways to start one:
 
 SIGTERM, SIGINT and SIGHUP still stop the server.
 
-Hot restarts need Linux or macOS, and are tested on Linux. On Windows, and when the server records its inputs (`record-inputs`), `restart` restarts by transfer instead (below). A player connected through a plugin that translates their protocol version is told to join again, and everyone else stays connected.
+Hot restarts need Linux or macOS, and are tested on Linux. On Windows, and when the server records its inputs (`record-inputs`), `restart` restarts by transfer instead (below). A player connected through a plugin that translates their protocol version stays connected too if the plugin can take the connection up again. Otherwise they're told to join again.
 
 ### What happens
 
@@ -119,6 +119,7 @@ A setting changed before the restart, or a new build, can mean the new process w
 | `bug-report-link` | The server's links |
 | `resource-pack`, `resource-pack-sha1`, `resource-pack-id`, `resource-pack-prompt`, `require-resource-pack` | The old pack taken away and the new one offered. Declining a required pack disconnects, as it does at login |
 | `max-world-size`, the world border | The world border |
+| `hide-ores`, `hide-ores-decoys`, `hide-ores-raycast`, `hide-ores-extra-blocks` | Their chunks again, nearest first, as much data as when they join. With `hide-ores-decoys` on every hot restart does this, as each process places its own decoys |
 | Tags, recipes and advancements, from data packs or a new build | The tags, the recipes, the recipe book and the advancements |
 | Anything else in game | The tab list, time, weather, spawn point, tick rate, health, experience, effects, attributes, boss bars, commands and inventory are sent again |
 
@@ -186,7 +187,8 @@ The control channel is a socket pair, not a file or a named socket, so no other 
 - Things vanilla doesn't save reset as they would on a stop and start: an item being used, such as a bow being drawn or food being eaten, `/tick freeze`. Clients are told the new process's tick rate and that it isn't frozen.
 - Entities other than the players get new IDs, since the world is loaded fresh, so clients are sent them again. They may jump back to their exact position.
 - Connections that are still logging in or configuring are told to join again.
-- So are players connected through a plugin that translates their protocol version, as what the plugin knows of their connection is in the old process. They leave as the server freezes, saved as on any disconnect, and if the restart then fails they still have to join again.
+- A player connected through a plugin that translates their protocol version sees the world load again for a moment. What the plugin knew of their connection is in the old process, so the new one sends their client through configuration and lets them in where they were.
+- That needs a plugin that can begin in the middle of a connection. With one that can't, they're told to join again. They leave as the server freezes, saved as on any disconnect, and if the restart then fails they still have to join again.
 
 ## Restarting by transfer
 
@@ -207,7 +209,8 @@ What it needs:
 Who gets the message instead of a transfer:
 
 - players still logging in, because the login protocol has no transfer packet;
-- players connected through a plugin that translates their protocol version, when a new process takes over, because that plugin stops as the server freezes, before any transfer is sent;
+- players on a version older than 1.20.5, connected through a plugin that translates it, because those versions have no transfer packet;
+- players connected through a plugin that translates their protocol version and can't take the connection up again, when a new process takes over, because they leave as the server freezes, before any transfer is sent;
 - everyone, when `accepts-transfers` is off;
 - everyone, behind a Velocity proxy (`velocity-forwarding=true`), because a transfer would take them around the proxy.
 
