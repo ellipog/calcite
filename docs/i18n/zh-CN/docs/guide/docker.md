@@ -28,10 +28,8 @@ docker stop -t 60 calcite
 | 标签 | 含义 |
 | --- | --- |
 | `nightly` | 跟随 `main` 上最新发布的每夜构建 |
-| `nightly-2026-12-13`、`nightly-2026-12-11.2` | 某个特定的 Calcite 版本 |
-| `sha-<commit>` | 某个 Calcite 提交的构建，取提交的前 7 位十六进制，如 `sha-5bd20d2` |
-| `26.3` | 跟随维护分支最新发布的构建，对应较旧的 Minecraft 版本 |
-| `26.3-2026-12-13` | 维护分支的某一个版本 |
+| `nightly-2026-12-13`、`nightly-2026-12-17` | 某个特定的 Calcite 版本 |
+| `sha-<commit>` | 某个 Calcite 提交的构建，取提交的前 7 位十六进制，如 `sha-fb7e603` |
 
 在不支持 x86-64-v3（包括 AVX2）的 x86-64 主机上，请使用 `ghcr.io/ellipog/calcite:nightly-legacy` 或带日期的标签，如 `nightly-2026-12-16-legacy`。`-legacy` 变体仅支持 AMD64，并且只为提供 Legacy（`x86-64-v2`）归档的版本发布。
 

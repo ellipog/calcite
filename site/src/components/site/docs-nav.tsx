@@ -9,6 +9,7 @@ import { useState } from 'react';
 import { useLocale } from '@/components/locale-provider';
 import { cn } from '@/lib/cn';
 import { searchScore, searchText } from '@/lib/compatibility-search';
+import { stripLocale } from '@/lib/i18n/config';
 
 export interface NavGroup {
 	name: string;
@@ -67,8 +68,9 @@ function List({ groups, path, docsRoot, overview }: { groups: NavGroup[]; path: 
 }
 
 export function DocsNav({ groups }: { groups: NavGroup[] }) {
-	const path = usePathname();
 	const { dict, href } = useLocale();
+	// English pages are built under /en, which the links leave out
+	const path = href(stripLocale(usePathname()).path);
 	const docsRoot = href('/docs');
 	const here = groups.flatMap((g) => g.pages).find((p) => p.href === path)?.title ?? dict.docsNav.overview;
 	return (
