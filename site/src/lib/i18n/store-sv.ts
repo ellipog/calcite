@@ -396,6 +396,7 @@ export const STORE_SV: StoreDict = {
 			commands: 'Kommandon',
 			trailer: 'Video',
 			authors: 'Ursprungliga utvecklare',
+			maintainers: 'Underhållare av den porterade versionen',
 			description: 'Beskrivning',
 		},
 		problems: {
@@ -406,6 +407,7 @@ export const STORE_SV: StoreDict = {
 			tags: 'Högst {n} taggar',
 			commands: 'Högst {n} kommandon',
 			link: '{field} måste vara en https://-länk till en sida, utan ? eller #',
+			license: '{field} måste vara ett SPDX-uttryck, till exempel MIT eller Apache-2.0 OR MIT',
 			hidden: '{field} har ett dolt tecken, som det i vissa emojier',
 		},
 		chooseCategory: 'Välj kategori',

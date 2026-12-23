@@ -15,6 +15,7 @@ import {
 	emptyProfile,
 	profile as loadProfile,
 	projectsOf,
+	publisherName,
 	removeDraft as deleteDraft,
 	saveDraft as putDraft,
 	saveProfile as putProfile,
@@ -41,6 +42,8 @@ function errorLines(d: StoreDict, e: unknown): string[] {
 interface StudioValue {
 	token: string;
 	account: Account;
+	/** What the store calls them: their profile's name, else their login, or empty with neither. */
+	publisher: string;
 	verified: boolean;
 	uploads: Upload[] | null;
 	projects: StudioProject[];
@@ -187,7 +190,7 @@ export function StudioShell({ children }: { children: ReactNode }) {
 			outcomeRef={statusRef}
 		>
 			<StudioContext.Provider
-				value={{ token, account: state.session.account, verified: state.session.verified === true, uploads: list, projects, drafts, saveDraft, removeDraft, profile, saveProfile, reload, version, run, fail, busy }}
+				value={{ token, account: state.session.account, publisher: publisherName(profile.name, state.session.login), verified: state.session.verified === true, uploads: list, projects, drafts, saveDraft, removeDraft, profile, saveProfile, reload, version, run, fail, busy }}
 			>
 				{children}
 			</StudioContext.Provider>
