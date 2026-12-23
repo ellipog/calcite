@@ -5,6 +5,7 @@ import std.zip.{Zip}
 import tools.jar2calcite.classfile.{ACC_ENUM, Annotation, Element, Member, names_in, signature}
 import tools.jar2calcite.ir.{CallKind, Kind, Op, Stmt, Val, kind_of, val_kind}
 import tools.jar2calcite.loaders.{shown_class}
+import tools.jar2calcite.made_names.{made_names}
 import tools.jar2calcite.program.{Program}
 
 // Which classes and texts get to where the plugin reflects. A plugin asks for a class or a method by
@@ -81,6 +82,8 @@ pub enum Asks {
     Beans
     /// Gson makes an object of the class from a text, or writes one.
     Reads, Writes
+    /// Jackson does either.
+    Mapped
     /// An object stream writes an object of the class.
     Saves
     /// All of an enum's constants, and one by its name.
@@ -92,6 +95,10 @@ pub const GSON: str = "com/google/gson/Gson"
 const TOKEN: str = "com/google/gson/reflect/TypeToken"
 /// Guava has one of its own, which works the same.
 const GUAVA_TOKEN: str = "com/google/common/reflect/TypeToken"
+
+/// Jackson's classes that are given what's read or written. Plugins bring it along and give it a name of their own, so
+/// it's known by how that ends.
+const MAPPERS: [str; 4] = ["/databind/ObjectMapper", "/databind/ObjectReader", "/databind/ObjectWriter", "/databind/type/TypeFactory"]
 
 /// Whether a class is a `TypeToken` or extends one.
 pub fn is_token(p: Program, class: i32) -> bool {
@@ -282,6 +289,8 @@ pub struct Flow {
     /// plugin's own classes of them.
     held: usize = 0
     tokens: usize = 0
+    /// The classes that are one of `MAPPERS`.
+    mappers: List<i32> = []
     pub sites: List<Site> = []
     /// Every text in the code.
     pub texts: Set<String> = Set()
@@ -458,6 +467,11 @@ pub fn follow(p: mut Program, server: Names) -> Flow {
     f.noted = f.node()
     f.held = f.node()
     f.tokens = f.node()
+    for (name, id) in p.class_ids {
+        if name.contains("/databind/") and MAPPERS.any(|m| name.ends_with(m)) {
+            f.mappers.push(id)
+        }
+    }
     f.read_kept(p)
     f.read_tokens(p)
     for i in 0..p.functions.len() {
@@ -1217,6 +1231,7 @@ impl Flow {
             }
             given.push(at)
         }
+        self.read_mapped(p, i, m, args, given, where_at)
         if self.read_saved(p, i, m, args, given, where_at) or self.read_gson(p, i, m, args, given, to, where_at) or self.read_known(p, m, given, to, where_at) or not self.link_call(p, how, m, given, to) {
             return
         }
@@ -1317,6 +1332,37 @@ impl Flow {
             self.step_from(Does.ObjectClass, at, made)
         }
         return made
+    }
+
+    // Jackson, which goes over the properties of the classes it's given and of what's in them.
+    fn read_mapped(mut self, p: Program, i: usize, m: Member, args: List<Val>, given: List<usize?>, where_at: String) {
+        if self.mappers.is_empty() or p.files[self.file].name.contains("/databind/") {
+            return
+        }
+        let owner = p.class_ids.get(m.owner) else return
+        let ok(sig) = signature(m.desc) else return
+        if not self.mappers.any(|c| p.is_a(owner, c)) {
+            return
+        }
+        let extra = args.len() - sig.params.len()
+        for (n, t) in sig.params.enumerate() {
+            let v = args[n + extra]
+            var at = given[n + extra]
+            if t == "Ljava/lang/Object;" {
+                at = some(self.written_there(p, i, v, given[n + extra]))
+            } else if t.ends_with("/type/TypeReference;") {
+                let made = self.node()
+                for one in self.object_values(p, i, v) {
+                    if let Exact(c) = one {
+                        self.add(made, Value.Class(c))
+                    }
+                }
+                at = some(made)
+            } else if holds(t) != Holds.Classes {
+                continue
+            }
+            self.site(Asks.Mapped, at, none, none, where_at)
+        }
     }
 
     // Gson, which goes over the fields of the classes it's given and of what's in them. What isn't
@@ -2532,6 +2578,14 @@ impl Flow {
                 let all = if says_much { p.names_like(a, b, MOST_BETWEEN + 1) } else { [] }
                 if says_much and all.len() <= MOST_BETWEEN {
                     for name in all {
+                        if let id = p.class_for(loader, name) {
+                            self.found(mut p, id, to, asker)
+                        }
+                    }
+                    return
+                }
+                if let made = made_names(p, asker.file) {
+                    for name in made {
                         if let id = p.class_for(loader, name) {
                             self.found(mut p, id, to, asker)
                         }
