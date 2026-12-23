@@ -99790,7 +99790,7 @@ impl Network {
         for i in inside {
             if i.block {
                 c.advance(i.step)
-                if i.center_inside and forgets_fall(walking, f, i.state, true, body.value.body.portal) {
+                if forgets_fall(walking, f, i.state, i.center_inside, true, body.value.body.portal) {
                     body.value.body.reset_fall()
                 }
                 let entered = i.state
@@ -145488,13 +145488,20 @@ impl Network {
     // resets a fall on their way, `forgets_on_way`, forgets it before the way down is added to it;
     // and water they went through, `collidedWithFluid`, takes the fall away though they weren't in it
     // as their fluids were last looked at, as where moves that came together took them to its bottom.
-    fn fall_on_way(mut self, con: mut Connection, f: Facts, t: BodyFacts, b: Aabb, from: (f64, f64, f64)) {
+    // Each block's chunk is loaded there and then where it isn't full, as `getBlockState` reads it on
+    // the server's thread, for a spectator too. Whether any was.
+    fn fall_on_way(mut self, con: mut Connection, f: Facts, t: BodyFacts, b: Aabb, from: (f64, f64, f64)) -> bool {
+        var waited = false
         let d = con.player.dim
         let (fx, fy, fz) = from
         let to = (con.player.x, con.player.y, con.player.z)
         let (dx, dy, dz) = (to.0 - fx, to.1 - fy, to.2 - fz)
         let start = scaled_pose_box(con.player.entity_data.number(POSE_ID), con.player.scale, fx, fy, fz)
         for i in intersected(from, to, b).met {
+            if self.levels[d].waits_for_read(i.x, i.y, i.z) {
+                _ = self.read_now(d, ChunkPos { x: i.x >> 4, z: i.z >> 4 })
+                waited = true
+            }
             let state = self.levels[d].collision_state(i.x, i.y, i.z) ?? 0
             if state == 0 {
                 continue
@@ -145506,14 +145513,24 @@ impl Network {
                 con.player.touched_water = true
             }
         }
+        return waited
+    }
+
+    // The block the player stands on in their box `b`, `checkSupportingBlock`, after a move by `dx`
+    // and `dz` across, the player on the ground after it or not, `ground`.
+    fn find_support(self, con: mut Connection, f: Facts, m: MovementStates, b: Aabb, dx: f64, dz: f64, ground: bool) {
+        let mover = Mover { y: con.player.y, fall: con.player.fall, descending: con.player.shift, walks_on_snow: self.player_walks_on_snow(con) }
+        let found = support_of(f, m, self.levels[con.player.dim], b, con.player.x, con.player.y, con.player.z, mover, ground, dx, dz, con.player.no_blocks)
+        con.player.support = found
+        con.player.no_blocks = ground and found == none
     }
 
     // What a move from `fx`, `fy`, `fz`, the player on the ground after it or not, `ground`,
     // does to their fall (D418), `taken` or sent back (D420): the block they stand on,
     // `checkSupportingBlock`, found as `setOnGroundWithMovement` finds it where the move was
-    // taken, then, what they went through on the way down looked at, `fall_on_way`, as
-    // `doCheckFallDamage` does; then, unless their box a block larger meets a
-    // chunk not loaded, `touchingUnloadedChunk`, their fall checked, `check_fall`; gone where
+    // taken; then what they went through on the way down looked at, `fall_on_way`, which loads the
+    // chunks it reads; then, unless their box a block larger meets a chunk not loaded,
+    // `touchingUnloadedChunk`, that block found again and their fall checked, `check_fall`; gone where
     // they went up; and, where it was taken, the move's statistics and exhaustion,
     // `movement_statistics`. Their jump, and the slowing of the block they're on that
     // `Entity.move` ends with, come with the server's own move of them, `client_move` (D419).
@@ -145531,28 +145548,19 @@ impl Network {
         let (x, y, z) = (con.player.x, con.player.y, con.player.z)
         let (dx, dy, dz) = (x - fx, y - fy, z - fz)
         let b = scaled_pose_box(con.player.entity_data.number(POSE_ID), con.player.scale, x, y, z)
-        let loaded = self.chunks_around(d, b.inflate(1.0, 1.0, 1.0))
-        var finds = if loaded { 1 } else { 0 }
+        // Whether the block they stand on is found again the same, as nothing it goes by changed.
+        var same = false
         if taken {
-            finds += 1
-        }
-        var prev_no_blocks = con.player.no_blocks
-        let fell = con.player.fall
-        for find in 0..finds {
-            if find > 0 and con.player.no_blocks == prev_no_blocks and con.player.fall == fell {
-                break
-            }
-            prev_no_blocks = con.player.no_blocks
-            let mover = Mover { y: y, fall: con.player.fall, descending: con.player.shift, walks_on_snow: self.player_walks_on_snow(con) }
-            let found = support_of(f, m, self.levels[d], b, x, y, z, mover, ground, dx, dz, con.player.no_blocks)
-            con.player.support = found
-            con.player.no_blocks = ground and found == none
+            let (had, fell) = (con.player.no_blocks, con.player.fall)
+            self.find_support(mut con, f, m, b, dx, dz, ground)
             // A move sent back leaves them where they were, so it never goes down.
-            if find == 0 and dy < 0.0 {
-                self.fall_on_way(mut con, f, t, b, (fx, fy, fz))
-            }
+            let waited = dy < 0.0 and self.fall_on_way(mut con, f, t, b, (x - dx, y - dy, z - dz))
+            same = not waited and con.player.no_blocks == had and con.player.fall == fell
         }
-        if loaded {
+        if self.chunks_about_loaded(con) {
+            if not same {
+                self.find_support(mut con, f, m, b, dx, dz, ground)
+            }
             self.check_fall(mut con, f, m, t, lf, dy, ground)
         }
         if moved_upwards {
@@ -146457,10 +146465,9 @@ impl Network {
 
     // Whether the chunks the box `b` of the level `d` meets are all loaded, `hasChunksAt` (D418).
     fn chunks_around(self, d: usize, b: Aabb) -> bool {
-        let y = i32.saturate(b.min_y.floor())
         for cz in i32.saturate(b.min_z.floor()) >> 4..=i32.saturate(b.max_z.floor()) >> 4 {
             for cx in i32.saturate(b.min_x.floor()) >> 4..=i32.saturate(b.max_x.floor()) >> 4 {
-                if self.levels[d].state_here(cx * 16, y, cz * 16) == none {
+                if not self.levels[d].full(ChunkPos { x: cx, z: cz }) {
                     return false
                 }
             }

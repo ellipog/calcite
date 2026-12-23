@@ -1055,7 +1055,7 @@ The `shelf-hollow` configuration is `end`'s world, a north-facing chiseled books
 
 The `damage-unliving` configuration is `end`'s world, the bot running `damage` on what isn't living: an item, twice, the second time destroying it; an experience orb; a boat, twice, the second time breaking it; a minecart, in creative mode; an item frame holding an apple, which drops it and then breaks; a fixed frame, which only `out_of_world` breaks; a leash knot; an arrow, a falling block and a marker, which take nothing; a shulker bullet, which is destroyed; and, with `mob_griefing` off, an item a husk hurts; and a TNT minecart dealt it by a burning arrow, which blows up (CAL-611).
 
-The `spectator-chunks` configuration is `end`'s world, the bot in spectator mode with `spectators_generate_chunks` off teleporting 300 and then 340 blocks east, where nothing loads, then turning creative, where it does, and spectator again (CAL-614).
+The `spectator-chunks` configuration is `end`'s world, the bot in spectator mode with `spectators_generate_chunks` off teleporting 300 and then 340 blocks east, where nothing loads, then turning creative, where it does, and spectator again (CAL-614). Then, 600 blocks east, it goes a block across, which loads nothing, and down, which loads the chunks it goes down in, so it ticks there and its speed effect runs (CAL-2962).
 
 The `forgive-death` configuration is `end`'s world, a wolf and a zombified piglin without AI angry at the bot, which a lit creeper then kills in survival mode, so both forget it as it dies in the creeper's tick (CAL-614).
 
