@@ -1,0 +1,262 @@
+/// The process that has the graphics card. The server starts it as `--internal-gpu` and talks to
+/// it over its standard input and output, so whatever a driver does, crashing included, happens
+/// here and the server carries on with the processor (D2610).
+module gpu.helper
+
+import gpu.opencl.{Card, Device, open_driver}
+import gpu.plan.{Plan, Reader, put_count, put_text, put_u32, u32_of}
+import std.c.{CLibrary}
+import std.env.{os}
+import std.io.{flush, read_exact, write}
+import std.thread.{sleep}
+
+/// Starts each message either way.
+pub const MARK: u32 = 0x47435543
+pub const SAY_READY: u32 = 1
+pub const SAY_FAILED: u32 = 2
+pub const SAY_DONE: u32 = 3
+/// It's running and reads what it's sent.
+pub const SAY_HERE: u32 = 4
+/// The most bytes a plan may be: a guard against a length read wrong.
+const MOST_PLAN: usize = 268435456
+
+struct Built {
+    card: Card
+    plan: Plan
+    buffers: List<usize>
+    kernels: List<usize>
+}
+
+/// Runs until its input ends. `want` picks the card by part of its name, or the best where empty.
+pub fn run_helper(want: String) {
+    fine_timer()
+    say(SAY_HERE, "")
+    var head = List<u8>()
+    if not read_exact(mut head, 8) or u32_of(head, 0) != MARK or usize(u32_of(head, 4)) > MOST_PLAN {
+        say_failed("the plan didn't arrive")
+        return
+    }
+    var body = List<u8>()
+    if not read_exact(mut body, usize(u32_of(head, 4))) {
+        return
+    }
+    var reader = Reader.new(body)
+    let plan = Plan.read(mut reader) else {
+        say_failed("the plan can't be read")
+        return
+    }
+    let (built, about) = match start(plan, want) {
+        ok(b) => b,
+        err(e) => {
+            say_failed(e)
+            return
+        },
+    }
+    // The driver has threads of its own the card's as idle without, but what it compiles can wait.
+    prompt(true)
+    say(SAY_READY, about)
+    serve(built)
+}
+
+fn say_failed(why: String) {
+    say(SAY_FAILED, why)
+}
+
+fn say(what: u32, words: String) {
+    var out = List<u8>()
+    put_u32(mut out, MARK)
+    put_u32(mut out, what)
+    var text = List<u8>()
+    put_text(mut text, words)
+    put_count(mut out, text.len())
+    out.extend(text)
+    write(out)
+    flush()
+}
+
+// The card's named by the server's owner, or it's the first there is that can do the plan.
+fn start(plan: own Plan, want: String) -> (Built, String) ! String {
+    let driver = try open_driver()
+    let devices = driver.devices()
+    if devices.is_empty() {
+        fail "OpenCL finds no graphics card"
+    }
+    var chosen: Device? = none
+    var why = String()
+    for d in devices {
+        if not want.is_empty() and not d.name.to_lower_root().contains(want.to_lower_root()) and not d.vendor.to_lower_root().contains(want.to_lower_root()) {
+            why = "no graphics card is called {want}; there's {names(devices)}"
+            continue
+        }
+        if not d.exact {
+            why = "{d.name} doesn't round as a processor does"
+            continue
+        }
+        if plan.doubles and not d.doubles {
+            why = "{d.name} has no double precision"
+            continue
+        }
+        chosen = some(d.copy())
+        break
+    }
+    let device = chosen else fail why
+    let card = try driver.start(device)
+    let program = try card.build(plan.source, plan.options)
+    var buffers = List<usize>()
+    buffers.push(try card.buffer(plan.most * 8, []))
+    for c in plan.constants {
+        buffers.push(try card.buffer(0, c))
+    }
+    for n in plan.once {
+        buffers.push(try card.buffer(n, []))
+    }
+    for n in plan.each {
+        buffers.push(try card.buffer(n * plan.most, []))
+    }
+    var kernels = List<usize>()
+    for p in plan.passes {
+        let k = try card.kernel(program, p.kernel)
+        for i in 0..p.args.len() {
+            try card.set_arg(k, i, buffers[p.args[i]])
+        }
+        kernels.push(k)
+        if p.once != 0 {
+            let e = try card.run(k, p.items, 0, p.once)
+            try card.flush()
+            try finish(card, e)
+            card.release(e)
+        }
+    }
+    return (Built { card: card, plan: plan, buffers: buffers, kernels: kernels }, "{device.name} (driver {device.driver})")
+}
+
+fn names(devices: List<Device>) -> String {
+    var out = List<String>()
+    for d in devices {
+        out.push(d.name.copy())
+    }
+    return out.join(", ")
+}
+
+// Waits for `event` by looking now and then: the drivers' own waits keep a processor busy.
+fn finish(card: Card, event: usize) ! String {
+    while not try card.done(event) {
+        unsafe { sleep(1000000) }
+    }
+}
+
+// Each request is the mark, its number, how many chunks, how many of them the card's given at a
+// time, and their positions. Each answer is the mark, `SAY_DONE`, how long its bytes are, the
+// number, how long the card took in microseconds, and the results, one output after another.
+fn serve(b: Built) {
+    let per = b.plan.result_bytes()
+    let first = 1 + b.plan.constants.len() + b.plan.once.len()
+    var head = List<u8>()
+    var spots = List<u8>()
+    var out = List<u8>()
+    loop {
+        head.clear()
+        if not read_exact(mut head, 16) or u32_of(head, 0) != MARK {
+            return
+        }
+        let n = usize(u32_of(head, 8))
+        if n == 0 or n > b.plan.most {
+            return
+        }
+        spots.clear()
+        if not read_exact(mut spots, n * 8) {
+            return
+        }
+        out.clear()
+        put_u32(mut out, MARK)
+        put_u32(mut out, SAY_DONE)
+        put_count(mut out, 8 + per * n)
+        put_u32(mut out, u32_of(head, 4))
+        put_u32(mut out, 0u32)
+        out.reserve(per * n)
+        let took = match answer(b, first, spots, n, usize(u32_of(head, 12)).max(1), mut out) {
+            ok(t) => t,
+            err(e) => {
+                say_failed(e)
+                return
+            },
+        }
+        for i in 0..4u32 {
+            out[16 + usize(i)] = u8.wrap(took >> (i * 8))
+        }
+        write(out)
+        flush()
+    }
+}
+
+fn answer(b: Built, first: usize, spots: List<u8>, n: usize, slice: usize, out: mut List<u8>) -> u32 ! String {
+    try b.card.write(b.buffers[0], spots, n * 8)
+    var took = 0u64
+    var from: usize = 0
+    while from < n {
+        let some_of = slice.min(n - from)
+        var events = List<usize>()
+        for i in 0..b.kernels.len() {
+            if b.plan.passes[i].once == 0 {
+                events.push(try b.card.run(b.kernels[i], b.plan.passes[i].items, from, some_of))
+            }
+        }
+        try b.card.flush()
+        try finish(b.card, events[events.len() - 1])
+        took += b.card.took(events[0], events[events.len() - 1])
+        for e in events {
+            b.card.release(e)
+        }
+        from += some_of
+    }
+    for o in b.plan.outputs {
+        let len = b.plan.each[o - first] * n
+        let at = out.len()
+        unsafe {
+            let e = try b.card.read(b.buffers[o], out.as_mut_ptr().add(at), len)
+            try b.card.flush()
+            try finish(b.card, e)
+            b.card.release(e)
+            out.set_len(at + len)
+        }
+    }
+    return u32.wrap((took / 1000).min(0xFFFFFFFFu64))
+}
+
+/// Has the calling thread, or its whole process, go ahead of the workers on Windows when it's
+/// woken: it does next to nothing each time, but the card stands idle till it has, and with a
+/// worker for every processor it would wait its turn. Elsewhere one that mostly sleeps goes first
+/// as it is.
+pub fn prompt(process: bool) {
+    if os() != "windows" {
+        return
+    }
+    let current = if process { "GetCurrentProcess" } else { "GetCurrentThread" }
+    let set = if process { "SetPriorityClass" } else { "SetThreadPriority" }
+    // ABOVE_NORMAL_PRIORITY_CLASS and THREAD_PRIORITY_ABOVE_NORMAL.
+    let above = if process { 0x8000 } else { 1 }
+    if let ok(lib) = unsafe { CLibrary.open("kernel32.dll") } {
+        if lib.has(current) and lib.has(set) {
+            unsafe {
+                let this = lib.symbol(current).to_fn<extern "C" fn() -> usize>()
+                let to = lib.symbol(set).to_fn<extern "C" fn(usize, i32) -> i32>()
+                _ = to(this(), above)
+            }
+        }
+    }
+}
+
+// Windows rounds a wait up to its timer's tick, 15.6 ms unless a process asks for finer.
+fn fine_timer() {
+    if os() != "windows" {
+        return
+    }
+    if let ok(lib) = unsafe { CLibrary.open("winmm.dll") } {
+        if lib.has("timeBeginPeriod") {
+            unsafe {
+                let f = lib.symbol("timeBeginPeriod").to_fn<extern "C" fn(u32) -> u32>()
+                _ = f(1u32)
+            }
+        }
+    }
+}

@@ -58,3 +58,25 @@ Players come first. While a player's chunks are loading in the dimension, as the
 A pregenerated chunk is the same chunk a player walking there would have generated.
 
 On our test machine, with 32 threads, a new world's Overworld pregenerates at about 2,000 chunks a second: a 2000-block radius, 62,500 chunks, takes 31 seconds, with the server using at most 764 MB. It runs as fast as Calcite generates chunks, so it's faster on more cores. `chunk-workers` in calcite.properties sets how many threads generate chunks.
+
+## With a graphics card
+
+A graphics card can work out the bulk of each new chunk's terrain: the stone, the caves, and the water and lava in them. The processor still does the biomes, the surface, ores, structures, plants and light. On our test machine, an RTX 5070 took about a fifth of the processor's work off it, and the same pregeneration was done in about a fifth less time. The small graphics built into a processor did too few chunks to matter.
+
+It's off until `gpu-worldgen` in calcite.properties says otherwise:
+
+| `gpu-worldgen` | When the card is used |
+| --- | --- |
+| `off` | Never. The default. |
+| `pregen` | While `/pregen` runs. It's let go of a minute after, and chunks are generated on the processor again. |
+| `always` | For every new chunk, in play too. |
+
+To generate a world before you open the server, set `gpu-worldgen=pregen`, start the server, and run `pregen start` from the console before anyone joins. There's nothing to change back after: once the task is done, the server doesn't use the card.
+
+The chunks are the same with a card as without. Calcite checks this as it goes: it works out the first 16 chunks, and one in 64 after, on the processor as well. If one isn't the same, it keeps the processor's, turns the card off and says in the log how many made since the last check may be wrong. It can only find a card that goes wrong now and then in the chunks it checks, so don't use a card that's unstable or overclocked too far.
+
+A card needs a driver with OpenCL, which comes with the usual graphics driver on Windows and may be a package of its own on Linux, and double precision, which Apple's don't have. We've tried it on an NVIDIA and an AMD card. `gpu-worldgen-device` picks one by part of its name, such as `nvidia`, where there are several. The first time, the driver takes a few seconds to compile what it runs, and the processor generates the chunks till then.
+
+Nothing waits for the card. A chunk it hasn't finished in time is generated on the processor. If there's no card or driver, the server says why and generates everything on the processor. The driver runs in a process of its own, so if it crashes or hangs, the server carries on: it tries the card again after a few seconds, and leaves it alone after three failures in a row.
+
+Some chunks are always generated on the processor: those beside chunks from an older version, which are blended into them, and those of a dimension whose data pack uses something the card can't do exactly. The log says when a whole dimension is left out, and why.

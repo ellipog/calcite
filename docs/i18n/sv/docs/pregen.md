@@ -58,3 +58,25 @@ Spelarna går först. Medan en spelares chunkar läses in i dimensionen, när sp
 En förgenererad chunk är samma chunk som en spelare som gick dit skulle ha genererat.
 
 På vår testdator, med 32 trådar, förgenereras Övervärlden i en ny värld med ungefär 2 000 chunkar per sekund: en radie på 2 000 block, 62 500 chunkar, tar 31 sekunder, och servern använder högst 764 MB. Det går lika snabbt som Calcite genererar chunkar, så det går snabbare med fler kärnor. `chunk-workers` i calcite.properties anger hur många trådar som genererar chunkar.
+
+## Med ett grafikkort {#with-a-graphics-card}
+
+Ett grafikkort kan räkna ut det mesta av terrängen i varje ny chunk: stenen, grottorna och vattnet och lavan i dem. Processorn sköter fortfarande biomer, markytan, malm, strukturer, växter och ljus. På vår testdator tog ett RTX 5070 över ungefär en femtedel av processorns arbete, och samma förgenerering tog ungefär en femtedel kortare tid. Den lilla grafikdelen som är inbyggd i en processor hann med för få chunkar för att det skulle märkas.
+
+Det är avstängt tills `gpu-worldgen` i calcite.properties säger något annat:
+
+| `gpu-worldgen` | När grafikkortet används |
+| --- | --- |
+| `off` | Aldrig. Det är standard. |
+| `pregen` | Medan `/pregen` körs. Kortet släpps en minut efteråt, och chunkarna genereras på processorn igen. |
+| `always` | Till alla nya chunkar, även medan någon spelar. |
+
+Om du vill generera en värld innan du öppnar servern sätter du `gpu-worldgen=pregen`, startar servern och kör `pregen start` från konsolen innan någon ansluter. Du behöver inte ändra tillbaka något efteråt: när uppgiften är klar använder servern inte längre grafikkortet.
+
+Chunkarna är desamma med och utan grafikkort. Calcite kontrollerar det under tiden: de första 16 chunkarna, och därefter en av 64, räknas också ut på processorn. Om någon inte är likadan används processorns, grafikkortet stängs av och loggen säger hur många som gjorts sedan förra kontrollen och kan vara fel. Ett kort som bara gör fel ibland upptäcks bara i de chunkar som kontrolleras, så använd inte ett kort som är instabilt eller för hårt överklockat.
+
+Kortet behöver en drivrutin med OpenCL, som följer med den vanliga grafikdrivrutinen på Windows och kan vara ett eget paket på Linux, och dubbel precision, som Apples inte har. Vi har provat det med ett NVIDIA-kort och ett AMD-kort. Har datorn flera väljer `gpu-worldgen-device` ett av dem efter en del av namnet, till exempel `nvidia`. Första gången tar det några sekunder för drivrutinen att kompilera det den ska köra, och under tiden genererar processorn chunkarna.
+
+Ingenting väntar på grafikkortet. En chunk som det inte hinner med genereras på processorn. Finns det inget grafikkort eller ingen drivrutin säger servern varför och genererar allt på processorn. Drivrutinen körs i en egen process, så servern fortsätter även om den kraschar eller hänger sig: den provar kortet igen efter några sekunder och låter det vara efter tre fel i rad.
+
+Vissa chunkar genereras alltid på processorn: de som ligger intill chunkar från en äldre version och blandas med dem, och de i en dimension vars datapaket använder något som grafikkortet inte kan räkna ut exakt. När en hel dimension lämnas utanför står det i loggen, tillsammans med orsaken.

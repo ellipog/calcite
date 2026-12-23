@@ -1,0 +1,115 @@
+/// Checks `worldgen.gpu_program` without a graphics card: which densities it writes a program for,
+/// what it says of those it won't, where it leaves the blocks to the processor, and that functions
+/// read twice at every step down don't take twice as long to write each time. And that no chunk
+/// blended with old ones, saved part-way or made again below zero is one the card's asked for
+/// (D2610).
+module test.gpu_program
+
+import json.tree.{parse}
+import pack.data.{Data}
+import nbt.tag.{Tag}
+import std.time.{Instant}
+import storage.chunk.{ChunkData}
+import world.pos.{ChunkPos}
+import worldgen.blending.{Blender}
+import worldgen.density.{CompiledSampler, Functions}
+import worldgen.generator.{Job, TerrainJob}
+import worldgen.gpu_program.{FillFacts, GridProgram, translate}
+
+const LOW: i32 = -64
+const HEIGHT: i32 = 384
+
+// `input` between corners `xz` and `y` blocks apart.
+fn cells(input: String, xz: i32, y: i32) -> String {
+    let across = "\{\"cell_size\":{xz},\"mode\":\"interpolate_linear\"\}"
+    return "\{\"type\":\"upscale\",\"input\":{input},\"x\":{across},\"y\":\{\"cell_size\":{y},\"mode\":\"interpolate_linear\"\},\"z\":{across}\}"
+}
+
+const SLOPE: str = #"{"type":"add","left":{"type":"distance_to_point","point":[3,64,9],"metric":"euclidean"},"right":-60.0}"#
+
+fn slope() -> String {
+    return String(SLOPE)
+}
+
+fn program(json: String) -> GridProgram ! String {
+    var functions = Functions.new(false, 0)
+    let f = try functions.read(Data.new([], []), parse(json.copy()) ?? panic("not JSON: {json}"))
+    let root = match functions.compile_sampler(f) {
+        CompiledSampler.Ready(i) => i,
+        CompiledSampler.Failed(e) => panic("{json}: {e.message}"),
+    }
+    let facts = FillFacts { sea_level: 63, fluid: 2, lava: 3, fluid_lava: false, fluid_water: true, fluid_air: false, fluid_flows: true, lava_flows: true, aquifer: none }
+    return try translate(functions.program, root, LOW, HEIGHT, some(facts))
+}
+
+fn refused(json: String, why: str) {
+    match program(json.copy()) {
+        ok(_) => panic("{json} isn't refused"),
+        err(e) => assert(e == why, "{json}: {e}, not {why}"),
+    }
+}
+
+fn binary(op: str, left: String, right: String) -> String {
+    return "\{\"type\":\"{op}\",\"left\":{left},\"right\":{right}\}"
+}
+
+fn unary(op: str, input: String) -> String {
+    return "\{\"type\":\"{op}\",\"input\":{input}\}"
+}
+
+fn job() -> TerrainJob {
+    return TerrainJob { x: 5, z: -9, beard: none, biomes: [] }
+}
+
+fn on_disk() -> ChunkData {
+    return ChunkData { pos: ChunkPos { x: 5, z: -9 }, min_section: -4, last_update: 0, inhabited_time: 0, status: 0, blending: none, retrogen: none, upgrade: none, heightmaps: [], block_ticks: [], fluid_ticks: [], post_processing: [], light_correct: false, sections: [], entities: [], block_entities: [], structures: Tag.Int(0) }
+}
+
+pub fn main() {
+    for (xz, y) in [(2, 8), (4, 8), (8, 4), (16, 16), (4, 2)] {
+        let made = program(cells(slope(), xz, y))!
+        assert(made.xz == xz and made.ys == y and made.fill != none, "cells of {xz} by {y}: {made.no_fill}")
+    }
+    // The processor keeps 16 corners across for these, one a block, where this has one more.
+    refused(cells(slope(), 1, 8), "its cells are 1 by 8 blocks")
+    refused(cells(slope(), 32, 8), "its cells are 32 by 8 blocks")
+    refused(slope(), "it interpolates nothing")
+    refused(binary("min", cells(slope(), 4, 8), cells(slope(), 8, 8)), "it interpolates over cells of more than one size")
+    refused(cells(unary("log", slope()), 4, 8), "it takes a logarithm")
+    refused(cells(unary("floor", slope()), 4, 8), "it rounds")
+    // A block's density that may be NaN is the processor's: what it proves by bounds isn't what
+    // the card finds there. Between corners it's no matter, as those are looked at.
+    let inside = program(cells(unary("sqrt", slope()), 4, 8))!
+    assert(inside.fill != none, "a root under the corners: {inside.no_fill}")
+    for op in ["sqrt", "reciprocal"] {
+        let made = program(binary("add", cells(slope(), 4, 8), unary(op, slope())))!
+        assert(made.fill == none and made.no_fill == "a block's density may not come to a number", "{op} of a block: {made.no_fill}")
+    }
+    let divided = program(binary("div", cells(slope(), 4, 8), slope()))!
+    assert(divided.fill == none, "a quotient a block fills on the card")
+
+    // Each step reads the one before twice, so what's written for all of them has to be kept.
+    var deep = slope()
+    for _ in 0..12 {
+        deep = binary("mul", deep.copy(), binary("add", deep.copy(), String("1.0")))
+    }
+    let from = unsafe { Instant.now() }
+    let made = program(cells(deep, 4, 8))!
+    let took = unsafe { Instant.now() }.nanos_since(from) / 1000000
+    assert(made.plan.source.len() < 100000 and took < 20000, "{made.plan.source.len()} bytes in {took} ms for 12 steps")
+
+    // A world as tall as they come has fewer chunks at a time.
+    assert(made.plan.most * made.plan.result_bytes() <= 67108864, "{made.plan.most} chunks of {made.plan.result_bytes()} bytes")
+
+    assert(Job.Terrain(job()).corners_at() == some((5, -9)), "a new chunk isn't asked for")
+    var blended = job()
+    blended.blend = some(Blender { near: [], dense: [], at: Map<i64, usize>(), carving: [], filters: false })
+    assert(Job.Terrain(blended).corners_at() == none, "a chunk blended with old ones is asked for")
+    var saved = job()
+    saved.saved = some(on_disk())
+    assert(Job.Terrain(saved).corners_at() == none, "a chunk that's saved is asked for")
+    var retro = job()
+    retro.retro = some(on_disk())
+    assert(Job.Terrain(retro).corners_at() == none, "a chunk made again below zero is asked for")
+    println("ok")
+}

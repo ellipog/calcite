@@ -1,0 +1,181 @@
+/// Checks `gpu.service` with a stand-in for the graphics card's process, which needs no card: this
+/// test's own program, started as the helper is. One that never reads what it's sent doesn't hold
+/// the service up, one that refuses turns the card off with its reason, and one that's started
+/// again after it ended has its first chunks checked anew, however many the one before had right
+/// (D2610).
+module test.gpu_service
+
+import gpu.helper.{MARK, SAY_DONE, SAY_FAILED, SAY_HERE, SAY_READY}
+import gpu.plan.{Pass, Plan, put_count, put_text, put_u32, u32_of}
+import gpu.service.{CHECKED_FIRST, Card, Standing, Ticket, start_card}
+import std.env.{args}
+import std.io.{flush, read_exact, write}
+import std.process.{current_exe}
+import std.thread.{sleep}
+import std.time.{Instant}
+
+// How many chunks the stand-in works out before it ends.
+const LIFE: usize = 24
+
+fn say(kind: u32, body: List<u8>) {
+    var out = List<u8>()
+    put_u32(mut out, MARK)
+    put_u32(mut out, kind)
+    put_count(mut out, body.len())
+    out.extend(body)
+    write(out)
+    flush()
+}
+
+fn text(s: str) -> List<u8> {
+    var out = List<u8>()
+    put_text(mut out, String(s))
+    return out
+}
+
+// The next `n` bytes sent, or none once there's nothing more.
+fn next(n: usize) -> List<u8>? {
+    var out = List<u8>()
+    if not read_exact(mut out, n) {
+        return none
+    }
+    return some(out)
+}
+
+/// The stand-in: `how` is the card asked for.
+pub fn stand_in(how: String) {
+    if how == "deaf" {
+        loop { unsafe { sleep(100000000) } }
+    }
+    say(SAY_HERE, text(""))
+    let head = next(8) ?? { return }
+    _ = next(usize(u32_of(head, 4))) ?? { return }
+    if how == "refuses" {
+        say(SAY_FAILED, text("it's only a stand-in"))
+        return
+    }
+    say(SAY_READY, text("a stand-in"))
+    var done: usize = 0
+    while done < LIFE {
+        let asked = next(16) ?? { return }
+        let n = usize(u32_of(asked, 8))
+        let spots = next(n * 8) ?? { return }
+        var body = List<u8>()
+        put_u32(mut body, u32_of(asked, 4))
+        put_u32(mut body, 100u32)
+        for i in 0..n {
+            put_u32(mut body, f32.nearest(i32.wrap(u32_of(spots, i * 8))).to_bits())
+            put_u32(mut body, f32.nearest(i32.wrap(u32_of(spots, i * 8 + 4))).to_bits())
+        }
+        say(SAY_DONE, body)
+        done += n
+    }
+}
+
+fn plan() -> Plan {
+    // More than a pipe holds, so one that doesn't read it leaves whoever writes it waiting.
+    return Plan { source: String("// nothing\n").repeat(400000), each: [8], passes: [Pass { kernel: String("none"), items: 1, args: [1] }], outputs: [1] }
+}
+
+fn until<F: Fn() -> bool>(what: str, ready: F) {
+    let from = unsafe { Instant.now() }
+    while not ready() {
+        assert(unsafe { Instant.now() }.nanos_since(from) < 30000000000, "it took too long: {what}")
+        unsafe { sleep(2000000) }
+    }
+}
+
+fn start(how: str) -> Card {
+    return start_card(plan(), current_exe(), String(how), Shared(Standing.new()))
+}
+
+fn ask(card: mut Card, from: i32, n: i32) -> List<Shared<Ticket>> {
+    var out = List<Shared<Ticket>>()
+    for i in 0..n {
+        let t = Shared(Ticket.new(from + i, -7, 2))
+        card.ask(t.copy())
+        out.push(t)
+    }
+    return out
+}
+
+fn deaf() {
+    var card = start("deaf")
+    let standing = card.standing.copy()
+    _ = ask(mut card, 0, 3)
+    unsafe { sleep(300000000) }
+    assert(standing.value.held() == 3, "{standing.value.held()} held by a helper that isn't up")
+    // The service has to notice this at once, which it can't while it waits to be read.
+    standing.value.turn_off()
+    until("a deaf helper given up", || standing.value.held() == 0)
+}
+
+fn refuses() {
+    var card = start("refuses")
+    let standing = card.standing.copy()
+    let asked = ask(mut card, 0, 1)
+    until("a refusal", || standing.value.off())
+    until("its line", || standing.value.held() == 0)
+    let line = card.says() ?? panic("nothing said of a refusal")
+    assert(line.contains("it's only a stand-in"), line)
+    assert(not asked[0].value.take(), "a value from a card that refused")
+}
+
+fn started_again() {
+    var card = start("works")
+    let standing = card.standing.copy()
+    let first = ask(mut card, 100, i32.wrap(LIFE))
+    until("the first chunks", || first.all(|t| t.value.ready()))
+    var late: Shared<Ticket>? = none
+    var early: usize = 0
+    for t in first {
+        assert(t.value.take(), "a ready chunk isn't there")
+        assert(t.value.values[0] == f32.nearest(t.value.x) and t.value.values[1] == -7.0, "another chunk's values")
+        let (helper, before) = t.value.given_by()
+        assert(helper == 1, "helper {helper}")
+        if u64(before) >= CHECKED_FIRST { late = some(t.copy()) } else { early += 1 }
+        assert(standing.value.unproven(t.value), "a chunk goes unchecked before any was right")
+    }
+    assert(u64(early) == CHECKED_FIRST, "{early} of the first chunks are checked")
+    let after = late ?? panic("no chunk after the first ones")
+    for i in 0..usize.wrap(CHECKED_FIRST) {
+        assert(standing.value.unproven(after.value), "enough after {i}")
+        standing.value.count_checked(first[i].value, true)
+    }
+    assert(not standing.value.unproven(after.value), "every chunk's checked for good")
+    // It's ended by now. The next that's asked for once it's been left alone a while starts another.
+    var again = List<Shared<Ticket>>()
+    let from = unsafe { Instant.now() }
+    loop {
+        again = ask(mut card, 500, 1)
+        unsafe { sleep(250000000) }
+        if again[0].value.ready() { break }
+        assert(unsafe { Instant.now() }.nanos_since(from) < 60000000000, "it never started again")
+    }
+    let (helper, before) = again[0].value.given_by()
+    assert(helper == 2, "helper {helper} after the first ended")
+    assert(u64(before) < CHECKED_FIRST and standing.value.unproven(again[0].value), "the second helper's first chunks go unchecked")
+    assert(standing.value.unproven(after.value), "what a helper that ended gave is trusted")
+    // One that's right makes those before it sure, and one that's wrong turns the card off for good.
+    standing.value.count_unchecked()
+    standing.value.count_checked(again[0].value, true)
+    assert(standing.value.unsure() == 0, "{standing.value.unsure()} chunks are unsure after one that's right")
+    standing.value.count_unchecked()
+    standing.value.count_checked(again[0].value, false)
+    assert(standing.value.off() and standing.value.wrong() == 1, "a wrong chunk is let by")
+    assert(standing.value.unsure() == 1, "{standing.value.unsure()} chunks are unsure after one that's wrong")
+    card.close()
+    until("the end", || standing.value.held() == 0)
+}
+
+pub fn main() {
+    let a = args()
+    if a.len() > 1 and a[0] == "--internal-gpu" {
+        stand_in(a[1].copy())
+        return
+    }
+    deaf()
+    refuses()
+    started_again()
+    println("ok")
+}

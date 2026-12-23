@@ -25,6 +25,7 @@
 module worldgen.generator
 
 import chat.language.{Language}
+import gpu.service.{CardSetup, Standing, Ticket}
 import json.tree.{Json, Member, get}
 import nbt.tag.{Tag}
 import pack.data.{Data}
@@ -78,14 +79,16 @@ import worldgen.pool_pieces.{ElementCache, jigsaw_chunks, place_jigsaw}
 import worldgen.predicates.{Readers}
 import worldgen.references.{Refs, StartMap, chunk_key, registry_order}
 import worldgen.region.{Placing, PoiChange, Region, RegionChunk, RegionScratch, SavedLight, packed_heights}
-import worldgen.sampler.{Context, CornerFaces, SharedCornerFaces, SharedQuart2D, sample}
+import worldgen.gpu_program.{FillLayout, GridLayout, GridProgram, translate}
+import worldgen.sampler.{Context, CornerFaces, SharedCornerFaces, SharedQuart2D, corner_values, give_corners, sample, volume}
 import worldgen.secret.{Keyed}
 import worldgen.structure_world.{DEBUG_GEN_DEPTH, DEBUG_GEN_MIN_Y, DEBUG_GEN_SEA_LEVEL, FLAT_GEN_DEPTH, FLAT_GEN_MIN_Y, FLAT_GEN_SEA_LEVEL, StructureWorld}
 import worldgen.debug_gen.{place_debug}
 import worldgen.structures.{BlockSpreadCache, Config as StructureConfig, RingSearch, Rings, StructureState, Structures, create_structures, create_structures_in_block, generate, prepare_block_spread, ring_search, start_tag_at}
 import worldgen.survive.{Env}
 import worldgen.template.{Bounds, Processor, Settings, Template, TemplateAsk, TemplateService, Templates, place_in_world}
-import worldgen.terrain.{Filled, Shape, SharedSurfaceLevels, SurfaceLevels, air_filled, clamped, fill_noise_with_program, padded, precompile_shape, read_shape, replacement_aquifer_program, reprime_wg_heightmaps}
+import worldgen.noise.{Volume}
+import worldgen.terrain.{Filled, Shape, SharedSurfaceLevels, SurfaceLevels, air_filled, clamped, could_be_given, fill_given, fill_noise_with_program, padded, precompile_shape, read_shape, replacement_aquifer_program, reprime_wg_heightmaps, same_fill}
 
 unsafe fn pack_section_4bit_u16(
     sp: *const u16, lut: *u8,
@@ -255,6 +258,9 @@ pub struct GenSetup {
     /// features, structure placements and starts are seeded from in place of the seed; none where
     /// it's off, and they're vanilla's (D2491).
     pub keyed: Keyed? = none
+    /// The graphics card's part in making its chunks, or none where they're the processor's
+    /// alone (D2610).
+    pub card: CardSetup? = none
 }
 
 pub struct RegistryGenTables {
@@ -623,6 +629,8 @@ pub struct TerrainJob {
     /// the lower corner, `x` fastest, none where none is, for the biomes its surface may meet
     /// (CAL-1185).
     pub imposters: List<bool> = List<bool>()
+    /// What the graphics card was asked ahead to work out of it, which may have come (D2610).
+    pub corners: Shared<Ticket>? = none
 }
 
 /// A chunk to decorate: the nine around it with their terrain, from the lower corner, `x`
@@ -848,6 +856,48 @@ impl Job {
         }
     }
 
+    /// The chunks a biomes job makes ready for terrain without a blender, which the graphics card
+    /// can be asked for (D2610).
+    pub fn biomes_of(self) -> List<(i32, i32)> {
+        var out = List<(i32, i32)>()
+        if let Job.Biomes(bx, bz, blenders) = self {
+            let side = 1 << BLOCK_SHIFT
+            var i: usize = 0
+            for z in 0..side {
+                for x in 0..side {
+                    if i >= blenders.len() or blenders[i] == none {
+                        out.push(((bx << BLOCK_SHIFT) + x, (bz << BLOCK_SHIFT) + z))
+                    }
+                    i += 1
+                }
+            }
+        }
+        return out
+    }
+
+    /// The chunk a terrain job makes from the noise alone, which the graphics card's values do
+    /// for: not one blended with old chunks, or read or made again from what was saved (D2610).
+    pub fn corners_at(self) -> (i32, i32)? {
+        if let Job.Terrain(t) = self {
+            if t.blend == none and t.saved == none and t.retro == none {
+                return some((t.x, t.z))
+            }
+        }
+        return none
+    }
+
+    /// The job, a terrain job with what the graphics card was asked for it.
+    pub fn with_corners(own self, corners: own Shared<Ticket>) -> Job {
+        return match self {
+            Job.Terrain(t) => {
+                var given = t
+                given.corners = some(corners)
+                Job.Terrain(given)
+            },
+            other => other,
+        }
+    }
+
     /// The scheduler queue index (`0=Finish, 1=Decorate, 2=Terrain, 3=Biomes, 4=Starts`), or -1 for Ring.
     pub fn stage_queue(self) -> i32 {
         return match self {
@@ -1045,6 +1095,40 @@ pub struct Terrain {
     // Reusable scratch buffers for `CachedChunkBiomes.upscale_chunk_scratch`.
     upscale_nb: List<i32> = List<i32>()
     upscale_vals: List<u32> = List<u32>()
+    // What the graphics card works out of the density, or why it can't; none where it isn't used.
+    card: Shared<CardTerrain>? = none
+    // What a chunk's checked with, so the check leaves nothing in `ctx`.
+    check_ctx: Context? = none
+}
+
+/// What the graphics card works out of a dimension's density (D2610).
+pub struct CardTerrain {
+    pub program: GridProgram?
+    /// Why there's none.
+    pub refused: String = String()
+    standing: Shared<Standing>
+    check_every: u64
+}
+
+// The graphics card's part in the terrain of `shape`, if it has one: a flat level's and the debug
+// world's aren't made of a density.
+fn card_terrain(setup: GenSetup, functions: Functions, shape: Shape, states: BlockStates) -> Shared<CardTerrain>? {
+    if setup.flat != none or setup.debug {
+        return none
+    }
+    if let c = setup.card {
+        let (low, height) = clamped(shape, setup.min_y, setup.height)
+        var program: GridProgram? = none
+        var refused = String("its density can't be compiled")
+        if let root = shape.density_root() {
+            match translate(functions.program, root, low, height, shape.fill_facts(states)) {
+                ok(g) => program = some(g),
+                err(e) => refused = e,
+            }
+        }
+        return some(Shared(CardTerrain { program: program, refused: refused, standing: c.standing.copy(), check_every: c.check_every.max(1) }))
+    }
+    return none
 }
 
 impl Terrain {
@@ -1083,7 +1167,8 @@ impl Terrain {
         let shared_faces = Shared(SharedCornerFaces.new_for_roots(functions.program, setup.min_y, setup.height, face_roots))
         var t_ctx = Context.new(true)
         t_ctx.set_q2d(shared_q2d.copy())
-        return Terrain { functions: Shared(functions), shape: shape, biomes: SourceBiomes.new_shared(source, climate, setup.seed, shared_q2d), mat: Shared(mat), rules: Shared(rules), carvers: Shared(carvers), table: facts.table.copy(), registries: setup.terrain_registries.copy(), seed: setup.seed, min_y: setup.min_y, height: setup.height, corners: Corners.new(), levels: some(SurfaceLevels.kept_shared(Shared(SharedSurfaceLevels.new()))), faces: some(CornerFaces.from_shared(shared_faces)), plains: setup.biomes.id_named(String("minecraft:plains")) ?? -1, ctx: t_ctx }
+        let card = card_terrain(setup, functions, shape, facts.table)
+        return Terrain { card: card, functions: Shared(functions), shape: shape, biomes: SourceBiomes.new_shared(source, climate, setup.seed, shared_q2d), mat: Shared(mat), rules: Shared(rules), carvers: Shared(carvers), table: facts.table.copy(), registries: setup.terrain_registries.copy(), seed: setup.seed, min_y: setup.min_y, height: setup.height, corners: Corners.new(), levels: some(SurfaceLevels.kept_shared(Shared(SharedSurfaceLevels.new()))), faces: some(CornerFaces.from_shared(shared_faces)), plains: setup.biomes.id_named(String("minecraft:plains")) ?? -1, ctx: t_ctx }
     }
 
     /// The chunk's terrain: upscaled per-block 16 × 16 × 16 biomes, filled with its beardifier,
@@ -1132,7 +1217,20 @@ impl Terrain {
             (filled, try replacement_aquifer_program(self.functions.value.program, self.shape, mut self.ctx, x, z, self.min_y, self.height, levels))
         } else {
             let reused_states = self.free_states.pop()
-            try fill_noise_with_program(self.functions.value.program, self.shape, self.table, mut self.ctx, x, z, self.min_y, self.height, levels, reused_states)
+            // A chunk blended with old ones has the blending inside what the corners are of.
+            var given: (Shared<Ticket>, FillLayout)? = none
+            if not blended {
+                if let ticket = job.corners {
+                    if let fill = try self.take_card(ticket.value) {
+                        given = some((ticket.copy(), fill))
+                    }
+                }
+            }
+            if let (ticket, fill) = given {
+                try fill_given(self.functions.value.program, self.shape, self.table, mut self.ctx, x, z, self.min_y, self.height, levels, reused_states, ticket.value.values, fill)
+            } else {
+                try fill_noise_with_program(self.functions.value.program, self.shape, self.table, mut self.ctx, x, z, self.min_y, self.height, levels, reused_states)
+            }
         }
         if not blended {
             self.faces = self.ctx.faces.take()
@@ -1205,6 +1303,79 @@ impl Terrain {
         return some((f, upscaled, custom_biomes))
     }
 
+    // Takes what the graphics card worked out of a chunk, where it's come: where its filled blocks
+    // are, or none where the fill is to go on from its corners alone, as structures shape the
+    // ground after them. The first chunks each helper process gives, and one in `check_every`
+    // after, are worked out here too: if anything isn't the same, nothing of the card's is used
+    // again.
+    fn take_card(mut self, ticket: Ticket) -> FillLayout? ! Thrown {
+        let held = self.card.copy() else return none
+        let standing = held.value.standing.copy()
+        let grids = if let g = held.value.program { g.copy_layout() } else { return none }
+        let (low, height) = clamped(self.shape, self.min_y, self.height)
+        if standing.value.off() or low != grids.low or height != grids.height {
+            return none
+        }
+        if not ticket.take() {
+            standing.value.count_missed()
+            return none
+        }
+        if let fill = grids.fill {
+            if not could_be_given(ticket.values, fill, height) {
+                standing.value.count_checked(ticket, false)
+                return none
+            }
+        }
+        let whole = try volume(16, height, 16, ticket.x << 4, low, ticket.z << 4, 1, 1, 1)
+        let n = standing.value.count_used()
+        if standing.value.unproven(ticket) or n % held.value.check_every == 0 {
+            var ctx = self.check_ctx.take() ?? Context.new(true)
+            let same = try self.card_agrees(mut ctx, ticket, grids, whole)
+            self.check_ctx = some(ctx)
+            standing.value.count_checked(ticket, same)
+            if standing.value.off() {
+                return none
+            }
+        } else {
+            standing.value.count_unchecked()
+        }
+        if self.ctx.beard == none {
+            if let fill = grids.fill {
+                if all_finite(ticket.values[..fill.states]) {
+                    return some(fill)
+                }
+            }
+        }
+        try give_corners(self.functions.value.program, mut self.ctx, whole, grids.ids, grids.xz, grids.ys, ticket.values)
+        return none
+    }
+
+    // Whether all the graphics card gave for a chunk is what's worked out here.
+    fn card_agrees(self, ctx: mut Context, ticket: Ticket, grids: GridLayout, whole: Volume) -> bool ! Thrown {
+        ctx.reset()
+        var at: usize = 0
+        for id in grids.ids {
+            for v in try corner_values(self.functions.value.program, mut ctx, id, whole) {
+                let c = ticket.values[at]
+                // Whether a zero is below or above it isn't anything a block's from.
+                if c != v and not (c.is_nan() and v.is_nan()) {
+                    return false
+                }
+                at += 1
+            }
+        }
+        let fill = grids.fill else return true
+        if not all_finite(ticket.values[..fill.states]) {
+            // Its blocks aren't taken.
+            return true
+        }
+        ctx.reset()
+        let (a, given) = try fill_given(self.functions.value.program, self.shape, self.table, mut ctx, ticket.x, ticket.z, self.min_y, self.height, SurfaceLevels.new(), none, ticket.values, fill)
+        ctx.reset()
+        let (b, learnt) = try fill_noise_with_program(self.functions.value.program, self.shape, self.table, mut ctx, ticket.x, ticket.z, self.min_y, self.height, SurfaceLevels.new(), none)
+        return same_fill(a, given, b, learnt)
+    }
+
     /// The terrain of a chunk saved before the world grew down, `old` holding what was saved of
     /// it: made again from -64 to -1 over what's there, by `retrogen_terrain` (CAL-74). Its
     /// samplers keep nothing for the chunks beside it, nor take what they kept, as the noise is
@@ -1229,6 +1400,17 @@ impl Terrain {
         try retrogen_terrain_program(mut f, self.functions.value.program, self.shape, self.mat.value, self.rules.value, self.table, mut ctx, mut chunk_biomes, mut self.biomes, mut self.corners, self.carvers.value, true, self.seed, x, z)
         return (f, upscaled)
     }
+}
+
+// Whether every value is a number. A block between corners that aren't may be filled otherwise
+// on the graphics card than by the processor, which goes by bounds.
+fn all_finite(values: List<f32>) -> bool {
+    for v in values {
+        if not v.is_finite() {
+            return false
+        }
+    }
+    return true
 }
 
 fn stage_chunk(table: BlockStates, f: Filled, upscaled: List<BiomeContainer>, quarts: List<i32>) -> Chunk {
@@ -1322,6 +1504,11 @@ pub struct Worker {
 }
 
 impl Worker {
+    /// What the graphics card works out of this dimension's terrain, where it's used (D2610).
+    pub fn card_terrain(self) -> Shared<CardTerrain>? {
+        return self.terrain.card.copy()
+    }
+
     /// The worker `setup` says, from vanilla's data in `zip`.
     pub fn new(zip: own Data, setup: GenSetup) -> Worker ! String {
         return try Worker.new_shared(Shared(zip), setup)
@@ -1392,7 +1579,7 @@ impl Worker {
         let shared_levels = Shared(SharedSurfaceLevels.new())
         var t_ctx = Context.new(true)
         t_ctx.set_q2d(shared_q2d.copy())
-        let terrain = Terrain { functions: shared_functions.copy(), shape: shape.copy(), biomes: SourceBiomes.new_shared(source.copy(), climate, setup.seed, shared_q2d.copy()), mat: Shared(mat), rules: Shared(rules), carvers: Shared(carvers), table: facts.table.copy(), registries: setup.terrain_registries.copy(), seed: setup.seed, min_y: setup.min_y, height: setup.height, corners: Corners.new(), levels: some(SurfaceLevels.kept_shared(shared_levels.copy())), faces: some(CornerFaces.from_shared(shared_faces)), plains: setup.biomes.id_named(String("minecraft:plains")) ?? -1, ctx: t_ctx }
+        let terrain = Terrain { card: card_terrain(setup, shared_functions.value, shape, facts.table), functions: shared_functions.copy(), shape: shape.copy(), biomes: SourceBiomes.new_shared(source.copy(), climate, setup.seed, shared_q2d.copy()), mat: Shared(mat), rules: Shared(rules), carvers: Shared(carvers), table: facts.table.copy(), registries: setup.terrain_registries.copy(), seed: setup.seed, min_y: setup.min_y, height: setup.height, corners: Corners.new(), levels: some(SurfaceLevels.kept_shared(shared_levels.copy())), faces: some(CornerFaces.from_shared(shared_faces)), plains: setup.biomes.id_named(String("minecraft:plains")) ?? -1, ctx: t_ctx }
         let rd = Readers { blocks: setup.blocks.copy(), fluids: setup.fluids.copy(), biomes: setup.biomes.copy() }
         var catalog = Catalog.new()
         // Templates from the world's `generated` folder first (CAL-706).

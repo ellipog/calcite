@@ -58,3 +58,25 @@ Os jogadores têm prioridade. Enquanto os chunks de um jogador estão carregando
 Um chunk pré-gerado é o mesmo chunk que um jogador andando até lá teria gerado.
 
 Na nossa máquina de testes, com 32 threads, o Overworld de um mundo novo é pré-gerado a cerca de 2,000 chunks por segundo: um raio de 2000 blocos, 62,500 chunks, leva 31 segundos, com o servidor usando no máximo 764 MB. A pré-geração vai tão rápido quanto o Calcite gera chunks, então com mais núcleos fica mais rápida. `chunk-workers` em calcite.properties define quantas threads geram chunks.
+
+## Com uma placa de vídeo {#with-a-graphics-card}
+
+Uma placa de vídeo pode calcular a maior parte do terreno de cada chunk novo: a pedra, as cavernas e a água e a lava dentro delas. O processador continua cuidando dos biomas, da superfície, dos minérios, das estruturas, das plantas e da luz. Na nossa máquina de testes, uma RTX 5070 tirou do processador cerca de um quinto do trabalho, e a mesma pré-geração terminou em cerca de 20% menos tempo. O vídeo integrado simples de um processador fez chunks de menos para fazer diferença.
+
+O recurso fica desligado até que `gpu-worldgen`, em calcite.properties, diga o contrário:
+
+| `gpu-worldgen` | Quando a placa é usada |
+| --- | --- |
+| `off` | Nunca. É o padrão. |
+| `pregen` | Enquanto o `/pregen` está em execução. Ela é liberada um minuto depois, e os chunks voltam a ser gerados no processador. |
+| `always` | Em todos os chunks novos, inclusive durante o jogo. |
+
+Para gerar um mundo antes de abrir o servidor, defina `gpu-worldgen=pregen`, inicie o servidor e execute `pregen start` no console antes que alguém entre. Depois não é preciso mudar nada: quando a tarefa termina, o servidor deixa de usar a placa.
+
+Os chunks são os mesmos com ou sem a placa. O Calcite confere isso durante a execução: calcula também no processador os primeiros 16 chunks e, depois, um a cada 64. Se algum não for igual, ele fica com o do processador, desativa a placa e informa no log quantos dos gerados desde a última conferência podem estar errados. Se uma placa erra só de vez em quando, isso só é percebido nos chunks conferidos, então não use uma placa instável ou com overclock exagerado.
+
+A placa precisa de um driver com OpenCL, que no Windows vem com o driver de vídeo comum e no Linux pode ser um pacote separado, e de precisão dupla, que as da Apple não têm. Testamos com uma placa NVIDIA e uma AMD. Quando há mais de uma, `gpu-worldgen-device` escolhe a placa por parte do nome, como `nvidia`. Na primeira vez, o driver leva alguns segundos para compilar o que executa, e até lá os chunks são gerados pelo processador.
+
+Nada espera pela placa. Um chunk que ela não termina a tempo é gerado no processador. Se não houver placa ou driver, o servidor diz por quê e gera tudo no processador. O driver roda em um processo próprio, então, se ele travar ou falhar, o servidor continua funcionando: tenta usar a placa de novo após alguns segundos e desiste dela depois de três falhas seguidas.
+
+Alguns chunks são sempre gerados no processador: os que ficam ao lado de chunks de uma versão mais antiga, que são mesclados com eles, e os de uma dimensão cujo pacote de dados usa algo que a placa não consegue calcular com exatidão. Quando uma dimensão inteira fica de fora, o log informa isso e o motivo.
