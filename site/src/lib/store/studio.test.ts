@@ -6,9 +6,10 @@ import { afterEach, test } from 'node:test';
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { AppRouterContext } from 'next/dist/shared/lib/app-router-context.shared-runtime';
+import { SearchParamsContext } from 'next/dist/shared/lib/hooks-client-context.shared-runtime';
 import { DraftForm, problemLine } from '@/components/store/studio/draft';
 import { KeyRow, Publishing } from '@/components/store/studio/publishing';
-import { ReleaseRow } from '@/components/store/studio/project';
+import { ProjectStudio, ReleaseRow } from '@/components/store/studio/project';
 import { TrailerButton } from '@/components/store/player';
 import { StudioContext } from '@/components/store/studio/shell';
 import { STORE_EN, type StoreDict } from '@/lib/i18n/store-en';
@@ -24,6 +25,7 @@ import { ApiError } from './admin';
 import { creatorKeys, issueCreatorKey, MCP_TOOLS, mcpUrl, revokeCreatorKey } from './publishing';
 import {
 	directoryToml,
+	draft as loadDraft,
 	draftOf,
 	drafts,
 	draftProblems,
@@ -36,6 +38,7 @@ import {
 	isDirty,
 	revertEdits,
 	undoEdit,
+	wholeOf,
 	withEdit,
 	isPageLink,
 	linesOf,
@@ -45,6 +48,7 @@ import {
 	galleryOf,
 	iconOf,
 	labelOf,
+	listedDraftOf,
 	listOf,
 	maintained,
 	mediaSrc,
@@ -129,6 +133,8 @@ const STUDIO = {
 	uploads: [],
 	projects: [],
 	drafts: [],
+	opened: new Map<string, Draft>(),
+	openDraft: async () => {},
 	saveDraft: async (x: Draft) => x,
 	removeDraft: async () => {},
 	profile: emptyProfile(),
@@ -535,6 +541,30 @@ test('a license is an SPDX expression, as the bundle check takes one', () => {
 	for (const license of ['', '  ', ' MIT ', 'MIT AND (ISC OR (Zlib AND 0BSD+)) OR CC0-1.0']) assert.deepEqual(draftProblems(draft({ license }), ['utility']), [], license);
 });
 
+test('the form of a draft waits until the draft is whole, so saving clears none of it', () => {
+	const pages: typeof import('next/dist/shared/lib/hooks-client-context.shared-runtime') = createRequire(import.meta.url)(
+		'next/dist/server/route-modules/pages/vendored/contexts/hooks-client-context',
+	);
+	const pagesRouter: typeof import('next/dist/shared/lib/app-router-context.shared-runtime') = createRequire(import.meta.url)(
+		'next/dist/server/route-modules/pages/vendored/contexts/app-router-context',
+	);
+	const router = { value: { back() {}, forward() {}, refresh() {}, push() {}, replace() {}, prefetch() {} } as never };
+	const query = { value: new URLSearchParams({ id: 'teacup', tab: 'listing' }) as never };
+	const whole = draft({ revision: 2, description: '# Long tea' });
+	const listed = listedDraftOf({ ...fieldsOf(whole), kind: 'plugin', id: whole.id })!;
+	const render = (opened: Map<string, Draft>) => {
+		const page = createElement(StudioContext.Provider, { value: { ...STUDIO, projects: projectsOf([], [listed]), drafts: [listed], opened } }, createElement(ProjectStudio));
+		const asked = createElement(SearchParamsContext.Provider, query, createElement(pages.SearchParamsContext.Provider, query, page));
+		return renderToStaticMarkup(createElement(AppRouterContext.Provider, router, createElement(pagesRouter.AppRouterContext.Provider, router, asked)));
+	};
+	const waiting = render(new Map());
+	assert.ok(waiting.includes('Teacup') && !waiting.includes('<form'), waiting);
+	const ready = render(new Map([[whole.id, whole]]));
+	assert.ok(ready.includes('<form') && ready.includes('# Long tea'), ready);
+	const old = render(new Map([[whole.id, { ...whole, revision: 1 }]]));
+	assert.ok(!old.includes('<form'), 'nor does it open on an older revision');
+});
+
 test("a port's form starts with the publisher as its maintainer", () => {
 	// Next's server testing helpers install a require hook. Depending on test order,
 	// useRouter can read the shared context or the Pages runtime's copy.
@@ -674,9 +704,10 @@ test('directory categories match the server list', () => {
 
 test('drafts come from the directory, and anything that is not one is left out', async () => {
 	const stored = { id: 'teacup', revision: 3, updated: NOW, kind: 'port', name: 'Teacup', summary: 'Tea.', category: 'utility', tags: ['tea'], repository: 'https://example.invalid/src', original: 'Old Teacup', upstream: 'https://example.invalid/mod', authors: 'Ann, Bo', permission: 'Asked' };
-	const sent = fake([{ projects: [stored, { id: 'Bad ID', revision: 1 }, { id: 'norev' }, 'text', null] }]);
+	const sent = fake([{ drafts: [stored, { id: 'Bad ID', revision: 1 }, { id: 'norev' }, 'text', null] }]);
 	const list = await drafts();
 	assert.equal(sent[0].url, '/api/v1/projects');
+	assert.equal('description' in list[0] || 'translations' in list[0], false, 'a listed draft says nothing about the texts it leaves out');
 	assert.deepEqual(
 		list.map((d) => d.id),
 		['teacup'],
@@ -693,6 +724,28 @@ test('drafts come from the directory, and anything that is not one is left out',
 	assert.equal(draftOf({ ...stored, name: 7, tags: ['ok', 3] })?.name, '');
 	assert.deepEqual(draftOf({ ...stored, tags: ['ok', 3] })?.tags, ['ok']);
 	assert.equal(draftOf([]), null);
+});
+
+test('a draft on its own has its long texts', async () => {
+	const sent = fake([{ project: { id: 'teacup', revision: 3, updated: NOW, kind: 'plugin', name: 'Teacup', summary: 'Tea.', description: '# Tea', translations: { ja: { name: 'お茶' } } } }]);
+	const d = await loadDraft('teacup');
+	assert.equal(sent[0].url, '/api/v1/projects/teacup');
+	assert.equal(sent[0].init.method, 'GET');
+	assert.deepEqual([d.revision, d.description, d.translations], [3, '# Tea', { ja: { name: 'お茶' } }]);
+	fake([{ project: null }]);
+	await assert.rejects(loadDraft('teacup'), TypeError);
+});
+
+test('an opened draft is read again once the list has another', () => {
+	const whole = draft({ revision: 1, updated: NOW * 1000, description: '# Tea' });
+	const opened = new Map([[whole.id, whole]]);
+	const listed = (over: Record<string, unknown> = {}) => listedDraftOf({ ...fieldsOf(whole), kind: 'plugin', id: whole.id, revision: 1, updated: NOW, ...over });
+	assert.equal(wholeOf(listed(), opened), whole);
+	assert.equal(wholeOf(listed(), new Map()), null, 'not opened yet');
+	assert.equal(wholeOf(listed({ id: 'mug' }), opened), null, 'another draft');
+	assert.equal(wholeOf(listed({ revision: 2 }), opened), null, 'saved elsewhere');
+	assert.equal(wholeOf(listed({ updated: NOW + 60 }), opened), null, 'deleted and made again, at revision 1 too');
+	assert.equal(wholeOf(null, opened), null, 'deleted');
 });
 
 test('a new draft goes up with its kind, an edit with its revision, and empty fields clear', async () => {
