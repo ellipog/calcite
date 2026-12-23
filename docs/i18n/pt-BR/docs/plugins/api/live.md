@@ -461,7 +461,7 @@ Retorna 0 se a operação for bem-sucedida.
 
 ## live_explode
 
-Provoca uma explosão, como `Level.explode`.
+Provoca uma explosão, como `Level.explode`. Chunks que não estão carregados contam como ar.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
@@ -1504,7 +1504,7 @@ Retorna a quantidade. Os ticks.
 
 ## live_act
 
-Faz o que um jogador faria com uma pilha na mão, sem um jogador: usa-a, quebra um bloco ou golpeia uma entidade com ela. Dos outros plugins, só os handlers de `entity_damage` e `entity_heal` são consultados, e o que as proteções deles negam a plugins fica como está: nesse caso responde 0 e a pilha como estava. Não gera estatísticas nem progressos, o que mata não dá experiência, e não atrapalha um bloco que coloca. Um uso que leva tempo, como comer ou puxar um arco, só começa: responde 1 e a pilha como estava. O que um bloco quebrado ou uma criatura morta solta fica no mundo; `living_drops` vem depois da chamada.
+Faz o que um jogador faria com uma pilha na mão, sem um jogador: usa-a, quebra um bloco ou golpeia uma entidade com ela. Dos outros plugins, só os handlers de `entity_damage` e `entity_heal` são consultados, e o que as proteções deles negam a plugins fica como está: nesse caso responde 0 e a pilha como estava. Não gera estatísticas nem progressos, o que mata não dá experiência, e não atrapalha um bloco que coloca. O bloco de um plugin que ela usa ou quebra não recebe `use`, `before_break` nem `break`. Um uso que leva tempo, como comer ou puxar um arco, só começa: responde 1 e a pilha como estava. O que um bloco quebrado ou uma criatura morta solta fica no mundo; `living_drops` vem depois da chamada.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |

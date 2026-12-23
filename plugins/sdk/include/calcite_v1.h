@@ -3746,7 +3746,9 @@ CALCITE_V1_IMPORT("live_sound") int32_t calcite_v1_live_sound(uint64_t ctx, uint
 CALCITE_V1_IMPORT("live_particles") int32_t calcite_v1_live_particles(uint64_t ctx, uint64_t world, const uint8_t* particle_ptr, size_t particle_len, const uint8_t* at_ptr, size_t at_len, const uint8_t* spread_ptr, size_t spread_len, float speed, int32_t count, uint32_t far, uint64_t only);
 /* Tells sculk sensors and other listeners of a game event. (ID 321) */
 CALCITE_V1_IMPORT("live_game_event") int32_t calcite_v1_live_game_event(uint64_t ctx, uint64_t world, const uint8_t* event_ptr, size_t event_len, const uint8_t* at_ptr, size_t at_len, uint64_t entity);
-/* Sets off an explosion, as `Level.explode` does. (ID 322) */
+/* Sets off an explosion, as `Level.explode` does. Chunks that aren't loaded are air to it. (ID
+ * 322)
+ */
 CALCITE_V1_IMPORT("live_explode") int32_t calcite_v1_live_explode(uint64_t ctx, uint64_t world, const uint8_t* at_ptr, size_t at_len, float power, uint32_t fire, uint32_t blocks, uint64_t source, const uint8_t* damage_ptr, size_t damage_len);
 /* What a block drops, `Block.getDrops`, without breaking it. (ID 323) */
 CALCITE_V1_IMPORT("live_drops") int32_t calcite_v1_live_drops(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t state, const uint8_t* tool_ptr, size_t tool_len, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
@@ -3892,9 +3894,10 @@ CALCITE_V1_IMPORT("live_burn_time") int32_t calcite_v1_live_burn_time(uint64_t c
  * block or hits an entity with it. Of other plugins' handlers, only those of `entity_damage` and
  * `entity_heal` are asked, and what their guards keep from plugins stays as it is: it answers 0
  * then, and the stack as it was. No statistic or advancement comes of it, what it kills gives no
- * experience, and it doesn't stand in the way of a block it places. A use that takes time, as
- * eating or drawing a bow does, only starts: it answers 1 and the stack as it was. What a block
- * broken or a mob killed drops lies in the world; `living_drops` comes after the call. (ID 374)
+ * experience, and it doesn't stand in the way of a block it places. A plugin's block that it uses
+ * or breaks gets no `use`, `before_break` or `break`. A use that takes time, as eating or drawing
+ * a bow does, only starts: it answers 1 and the stack as it was. What a block broken or a mob
+ * killed drops lies in the world; `living_drops` comes after the call. (ID 374)
  */
 CALCITE_V1_IMPORT("live_act") int32_t calcite_v1_live_act(uint64_t ctx, uint64_t world, const uint8_t* act_ptr, size_t act_len, const uint8_t* stack_ptr, size_t stack_len, uint8_t* out_ptr, size_t out_cap);
 /* A stack as the game's packets write it, `ItemStack.OPTIONAL_STREAM_CODEC`, for a payload that
