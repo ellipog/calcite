@@ -2136,7 +2136,10 @@ CALCITE_V1_IMPORT("packet_replace") int32_t calcite_v1_packet_replace(uint64_t c
  * sends whose content Calcite keeps for the connection or waits on the client to answer. (ID 125)
  */
 CALCITE_V1_IMPORT("packet_cancel") int32_t calcite_v1_packet_cancel(uint64_t ctx);
-/* Sends a packet the plugin built to a connection. (ID 126) */
+/* Sends a packet the plugin built to a connection. In the server scope it goes out in order with
+ * the messages, titles and menus of the same call, and from a region or the global instance as the
+ * next tick starts. (ID 126)
+ */
 CALCITE_V1_IMPORT("packet_send") int32_t calcite_v1_packet_send(uint64_t ctx, uint64_t connection, uint32_t state, uint32_t packet, const uint8_t* data_ptr, size_t data_len);
 /* The current connection's handshake, as the client sent it. (ID 127) */
 CALCITE_V1_IMPORT("handshake_read") int32_t calcite_v1_handshake_read(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
@@ -2341,9 +2344,10 @@ CALCITE_V1_IMPORT("path_block_type_set") int32_t calcite_v1_path_block_type_set(
  * connection, those that connect later too, which also clears what was set for single connections.
  * A clientbound interception starts on for every connection. Called while loading, only for every
  * connection, it sets how the interception starts. In a net call it applies to the packets sent
- * after the call returns, and elsewhere from the start of the next tick. Returns `bad_handle` for
- * a subscription that isn't one of the plugin's clientbound interceptions or a key that isn't a
- * connection handle, and `stale_handle` for a connection that has gone. (ID 160)
+ * after the call returns, in the server scope to what's sent after it in the call's order, and
+ * elsewhere from the start of the next tick. Returns `bad_handle` for a subscription that isn't
+ * one of the plugin's clientbound interceptions or a key that isn't a connection handle, and
+ * `stale_handle` for a connection that has gone. (ID 160)
  */
 CALCITE_V1_IMPORT("packet_intercept_for") int32_t calcite_v1_packet_intercept_for(uint64_t ctx, uint64_t subscription, uint64_t connection, uint32_t on);
 /* Limits a supported claim to the named ops. Unclaimed ops run the rest of the chain. A worldgen
