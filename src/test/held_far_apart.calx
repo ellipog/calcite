@@ -1,0 +1,77 @@
+/// Chunks go on being made where many held ones are far from each other: the generator doesn't
+/// start its scheduler again and again for terrain it would only make again (CAL-2692).
+module test.held_far_apart
+
+import pack.data.{Data}
+import pack.vanilla.{vanilla_jar}
+import server.link.{Link}
+import server.play.{World}
+import server.properties.{ServerProperties}
+import std.fs.{remove_dir_all, temp_dir}
+import std.net.{Net}
+import std.time.{Instant}
+import storage.world_gen.{WorldGenSettings}
+import test.support.hostile.{Rig, load_vanilla_data, open_server_on, stopped}
+
+const SEED: i64 = 114862964781274189
+// Together these keep the terrain of about 1200 chunks however often it's made again, more than
+// the 1024 the scheduler starts again for.
+const SIDE: i32 = 7
+const APART: i32 = 40
+const MOST_SECONDS: f64 = 300.0
+
+fn made(rig: Rig, x: i32, z: i32) -> bool {
+    return rig.server.block_state_for_test(0, x * 16, -64, z * 16) != 0
+}
+
+fn wait_for(rig: mut Rig, spots: List<(i32, i32)>, what: str) {
+    let began = unsafe { Instant.now() }
+    loop {
+        rig.tick(some((began, MOST_SECONDS)))
+        let left = spots.count(|s| not made(rig, s.0, s.1))
+        if left == 0 { return }
+        assert(unsafe { Instant.now() }.secs_since(began) < MOST_SECONDS, "{left} of {what} not made")
+    }
+}
+
+pub fn main() {
+    var v = load_vanilla_data()
+    var props = ServerProperties.defaults()
+    props.view_distance = 2
+    props.simulation_distance = 2
+    let settings = WorldGenSettings.new_world(SEED, false, String("minecraft:normal"))
+    let packs = Shared(Data.of_zip(vanilla_jar(String("oracle/jars/server-26.4.1.jar"))!))
+    var world = World.load(props, SEED, v.registries.copy(), v.chat_types.copy(), settings.dimensions, some(packs.copy()), v.lang.copy())!
+    world.set_data(packs)
+    world.settings.chunk_workers = 3
+    world.advancements = some(v.advancements.copy())
+    world.recipes = some(v.recipes.copy())
+    v.world = world
+    let folder = temp_dir()!
+    let net = Net.new()!
+    let server = open_server_on(v, Link.live(net), folder.copy(), true)
+    var rig = Rig { net: net, server: server, port: 0, clients: [], now: 0, loud: false }
+    let began = unsafe { Instant.now() }
+    while not rig.server.ready() {
+        assert(unsafe { Instant.now() }.secs_since(began) < MOST_SECONDS, "level not ready")
+        rig.tick(some((began, MOST_SECONDS)))
+    }
+    rig.console(String("tick freeze"))
+    var spots = List<(i32, i32)>()
+    for z in 0..SIDE {
+        for x in 0..SIDE {
+            spots.push((x * APART, z * APART))
+            rig.console_fast("forceload add {x * APART * 16} {z * APART * 16}")
+        }
+    }
+    wait_for(mut rig, spots, "the forced chunks")
+    // Till none of them counts as wanted lately, 3 seconds.
+    let made_at = unsafe { Instant.now() }
+    while unsafe { Instant.now() }.secs_since(made_at) < 3.5 { rig.tick_step() }
+    let far = -APART * 4
+    rig.console_fast("forceload add {far * 16} {far * 16}")
+    wait_for(mut rig, [(far, far)], "the chunk asked for after them")
+    stopped(mut rig)
+    remove_dir_all(folder)!
+    println("ok")
+}
