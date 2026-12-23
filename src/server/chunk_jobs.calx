@@ -86,6 +86,7 @@ import worldgen.terrain_tape.{PendingTerrain, RecordedStarts, biome_snapshot, en
 import worldgen.locate.{LevelStarts, Nearest, Reach, SavedLook, SavedSource, Wanted, reads_after}
 import worldgen.references.{chunk_key}
 import worldgen.region.{Placing, PoiChange, RegionChunk}
+import worldgen.saved_starts.{SavedStarts}
 import worldgen.scheduler.{Carried, Evicted, Retro, Saved, Scheduler, WholeChunk}
 import worldgen.structures.{Rings, Structures}
 import worldgen.template.{Template, TemplateAsk}
@@ -1722,9 +1723,9 @@ fn prepare_stored_cached(pos: ChunkPos, stored: Stored, context: ChunkContext, l
     // chunk saved lit before it was full may still have, spawns none of its mobs,
     // `generateSpawn`'s `isUpgrading`, and goes once it's full, as a `LevelChunk` has none.
     // The starts read where there are no templates, `ElementChecks`, which leaves out and logs
-    // what vanilla's loaders leave out; a worker of the generator gives them their boxes after,
-    // `reloaded` (CAL-1164, CAL-1213). Two starts of one structure throw out of vanilla's `read`,
-    // so the chunk fails to load, as any other load that throws does (CAL-2595).
+    // what vanilla's loaders leave out; the generator's thread or a worker of it gives them their
+    // boxes after, `reloaded` (CAL-1164, CAL-1213). Two starts of one structure throw out of
+    // vanilla's `read`, so the chunk fails to load, as any other load that throws does (CAL-2595).
     if starts_fail(context, data.structures, pos, mut lines) {
         return Loaded.Generate
     }
@@ -5054,8 +5055,8 @@ impl Task for ChunkWorker {
                             }
                         }
                     }
-                    // Its starts given their boxes by a worker of the generator, which has the
-                    // templates (CAL-1213).
+                    // Its starts given their boxes by the generator's thread or a worker of it, which
+                    // have the templates (CAL-1213).
                     var back = match loaded {
                         Loaded.Saved(s) => Loaded.Saved(reloaded_saved(mut generate, pos, s, mut lines)),
                         Loaded.Lit(s) => Loaded.Lit(reloaded_saved(mut generate, pos, s, mut lines)),
@@ -5162,9 +5163,9 @@ fn peeked(context: ChunkContext, pos: ChunkPos, stored: Stored) -> (Saved, Tag?,
     return saved_of(context, pos, stored)
 }
 
-// The chunk `s` read at `pos` with the starts its rest holds given their boxes by a worker of the
-// generator, as vanilla's loaders give them with the templates, `reloaded` (CAL-1213), what loading
-// the templates logged in `lines`; as it is where it holds no start with pieces.
+// The chunk `s` read at `pos` with the starts its rest holds given their boxes, as vanilla's loaders
+// give them with the templates, `reloaded` (CAL-1213), what loading the templates logged in `lines`;
+// as it is where it holds no start with pieces.
 fn reloaded_saved(generate: mut Sender<GenIn>?, pos: ChunkPos, s: own SavedChunk, lines: mut List<Entry>) -> SavedChunk {
     let structures = held_structures(s) else return s
     return with_structures(s, reloaded(mut generate, pos, structures, mut lines))
@@ -5232,8 +5233,8 @@ pub fn starts_of(structures: Tag) -> Tag? {
 }
 
 // `structures`, a chunk's at `pos`, with their starts given their boxes by a worker of the
-// generator, `Worker.reloaded_structures`, waited for, what loading the templates logged in
-// `lines` (CAL-1213); as they are where nothing generates.
+// generator, `Worker.reloaded_structures`, or its thread, `SavedStarts` (CAL-1778), waited for, what
+// loading the templates logged in `lines` (CAL-1213); as they are where nothing generates.
 fn reloaded(generate: mut Sender<GenIn>?, pos: ChunkPos, structures: own Tag, lines: mut List<Entry>) -> Tag {
     let held = generate.take() else return structures
     var g = held
@@ -6121,9 +6122,9 @@ struct PlaceAsk {
     reply: Sender<PlaceBack>
 }
 
-// A chunk's `structures` whose starts a worker of the generator gives their boxes, as vanilla's
-// loaders give them with the templates, and the chunk they're in; and where they go back, with
-// what loading the templates logged (CAL-1213).
+// A chunk's `structures` whose starts the generator's thread or a worker of it gives their boxes,
+// as vanilla's loaders give them with the templates, and the chunk they're in; and where they go
+// back, with what loading the templates logged (CAL-1213).
 struct StartsAsk {
     pos: ChunkPos
     structures: Tag
@@ -6777,7 +6778,9 @@ struct GenState {
     init_pending: bool = true
     init_tx: Sender<bool>? = none
     pending_time: GenTime? = none
-    pending_refs_saved: List<ChunkPos> = List<ChunkPos>()
+    // The chunks saved with their references while the generator isn't made, by `chunk_key`, with
+    // how many times.
+    pending_refs_saved: Map<i64, i32> = Map<i64, i32>()
     // The chunks wanted lately, oldest first, each with when, in nanoseconds from when the
     // thread began; the cells about them each marks, by `chunk_key` of the cell, with how many
     // of them mark it; and how many have been wanted since the far terrain was last counted.
@@ -6798,6 +6801,10 @@ struct GenState {
     made: Shared<Worker>? = none
     saved_setup: Shared<GenSetup>? = none
     saved_templates: Sender<TemplateAsk>? = none
+    // What saved chunks' structures are loaded with while the generator isn't made (CAL-1778):
+    // made for the first, and let go of once the thread has had no work for a while or the
+    // generator's made.
+    saved_starts: SavedStarts? = none
     collisions: CollisionStates? = none
     // The chunks asked for and not handed back, by `chunk_key`, and each finished, as it was
     // handed back, until it's written, to hand back again if it's asked for again. Those
@@ -6991,6 +6998,29 @@ impl GenState {
         return none
     }
 
+    // Whether `m` has the generator made first, where it isn't. A saved chunk's structures don't,
+    // where they can be loaded without it (CAL-1778); where they can't, making it logs why.
+    fn makes_generator(mut self, m: GenIn) -> bool {
+        if not self.init_pending or not gen_in_needs_init(m) {
+            return false
+        }
+        let GenIn.LoadStarts(_) = m else return true
+        if self.saved_starts == none {
+            if let setup = self.saved_setup.copy() {
+                let link = if let to = self.saved_templates { some(to.share()) } else { none }
+                var said = List<Entry>()
+                match SavedStarts.new(setup.value, link, mut said) {
+                    ok(made) => {
+                        self.saved_starts = some(made)
+                        self.lines.extend(said)
+                    },
+                    err(_) => {},
+                }
+            }
+        }
+        return self.saved_starts == none
+    }
+
     fn block_table(self) -> BlockStates? {
         let context = self.context else return none
         return some(context.value.table.copy())
@@ -7069,7 +7099,7 @@ impl Task for GenThread {
                     GenIn.Close => true,
                     _ => false,
                 }
-                if gen_in_needs_init(m) and s.init_pending {
+                if s.makes_generator(m) {
                     s.init_pending = false
                     let tmpl = if let st = saved_templates { some(st.share()) } else { none }
                     init_gen_state(mut s, saved_setup.copy(), tmpl, to_inbox.share())
@@ -7104,6 +7134,7 @@ impl Task for GenThread {
                     if let (refreshed, installed) = fence.worker.fenced() {
                         if let prepared = next_setup {
                             s.saved_setup = some(prepared.copy())
+                            release_saved_starts(mut s)
                             saved_setup = prepared
                         }
                         if let prepared = next_worker {
@@ -7195,6 +7226,17 @@ impl Task for GenThread {
                         release_thread_mem()
                     }
                 }
+                if next == none and s.saved_starts != none {
+                    let quiet = unsafe { Instant.now() }.nanos_since(s.began) - s.busy_at
+                    if quiet < SETTLE_NANOS {
+                        next = unsafe { inbox.wait_for(SETTLE_NANOS - quiet) }
+                    }
+                    if next == none {
+                        release_saved_starts(mut s)
+                        s.to_io.send(Ask.Trim)
+                        release_thread_mem()
+                    }
+                }
                 if next == none {
                     out.flush_wake(mut s)
                     if let tx = mut dispatch_out {
@@ -7207,7 +7249,7 @@ impl Task for GenThread {
                     GenIn.Close => true,
                     _ => false,
                 }
-                if gen_in_needs_init(m) and s.init_pending {
+                if s.makes_generator(m) {
                     s.init_pending = false
                     let tmpl = if let st = saved_templates { some(st.share()) } else { none }
                     init_gen_state(mut s, saved_setup.copy(), tmpl, to_inbox.share())
@@ -7512,9 +7554,20 @@ impl GenOut {
                     reply.send(PlaceBack { placed: false, done: List<Placing>(), random: job.random })
                 }
             },
-            // A worker gives them their boxes as soon as one's free; where nothing generates,
-            // they're as they were read (CAL-1213).
+            // A worker gives them their boxes as soon as one's free, or this thread while the
+            // generator isn't made (CAL-1778); where nothing generates, they're as they were read
+            // (CAL-1213).
             GenIn.LoadStarts(ask) => {
+                if let held = s.saved_starts.take() {
+                    var starts = held
+                    let StartsAsk { pos: pos, structures: structures, reply: back } = ask
+                    var reply = back
+                    var logged = List<Entry>()
+                    let loaded = starts.reloaded_structures(structures, pos, mut logged)
+                    s.saved_starts = some(starts)
+                    reply.send(StartsBack { structures: loaded, logged: logged })
+                    return
+                }
                 ensure_gen_workers(mut s, 1usize)
                 if let t = s.to_tasks.take() {
                     var tasks = t
@@ -8955,7 +9008,8 @@ impl GenOut {
             self.done.send(Done.RefsSaved(pos, stage))
             self.waker.wake()
         } else if s.init_pending {
-            s.pending_refs_saved.push(pos)
+            let key = chunk_key(pos.x, pos.z)
+            s.pending_refs_saved.insert(key, (s.pending_refs_saved.get(key) ?? 0) + 1)
             self.done.send(Done.RefsSaved(pos, 0u8))
             self.waker.wake()
         }
@@ -9511,6 +9565,9 @@ fn init_gen_state(s: mut GenState, setup: own Shared<GenSetup>, shared_templates
     if let tx = mut s.init_tx {
         tx.send(true)
     }
+    // The generator keeps the templates loaded so far; they're let go of where it can't be made.
+    let held_templates = s.saved_starts != none
+    s.saved_starts = none
     s.record_terrain = s.record_looks and setup.value.terrain_hook != none
     let center_trace = setup.value.center_trace.copy()
     match setup_shared_data(setup.value, mut s.lines) {
@@ -9552,8 +9609,10 @@ fn init_gen_state(s: mut GenState, setup: own Shared<GenSetup>, shared_templates
                     if let t = s.pending_time {
                         sched.set_time(t.copy())
                     }
-                    for pos in s.pending_refs_saved {
-                        sched.refs_saved(pos.x, pos.z)
+                    for (k, times) in s.pending_refs_saved {
+                        for _ in 0..times {
+                            sched.refs_saved(i32.wrap(k), i32.wrap(k >> 32))
+                        }
                     }
                     s.pending_refs_saved.clear()
                     if not s.saved_carried.is_empty() {
@@ -9578,6 +9637,9 @@ fn init_gen_state(s: mut GenState, setup: own Shared<GenSetup>, shared_templates
                 err(e) => {
                     _ = s.pending_time.take()
                     s.pending_refs_saved.clear()
+                    if held_templates {
+                        forget_templates(s)
+                    }
                     s.lines.push(Entry.error("Can't generate the world, so its chunks are flat: {e}").on(gen_thread()))
                 },
             }
@@ -9585,6 +9647,9 @@ fn init_gen_state(s: mut GenState, setup: own Shared<GenSetup>, shared_templates
         err(e) => {
             _ = s.pending_time.take()
             s.pending_refs_saved.clear()
+            if held_templates {
+                forget_templates(s)
+            }
             s.lines.push(Entry.error("Can't generate the world, so its chunks are flat: {e}").on(gen_thread()))
         },
     }
@@ -9720,6 +9785,23 @@ fn release_made(s: mut GenState) {
     s.made = none
     stop_gen_workers(mut s)
     s.light_states = none
+}
+
+// Lets go of what saved chunks' structures were loaded with, and of the templates loaded for them.
+fn release_saved_starts(s: mut GenState) {
+    if s.saved_starts == none {
+        return
+    }
+    s.saved_starts = none
+    forget_templates(s)
+}
+
+// Has the templates' service let go of the templates it loaded.
+fn forget_templates(s: GenState) {
+    if let link = s.saved_templates {
+        var to = link.share()
+        to.send(TemplateAsk.Forget)
+    }
 }
 
 fn release_gen_state(s: mut GenState) {
