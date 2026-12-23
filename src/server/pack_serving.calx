@@ -19,9 +19,8 @@ module server.pack_serving
 
 import plugin.packs.{Pack}
 import server.byte_range.{ByteRange, byte_range}
-import server.pack_feed.{Allowance, Body, Fed, Feed, PIECE, file_body}
-import server.proxy.{CLOSE, DATA, FILE, record}
-import std.fs.{read_part}
+import server.pack_feed.{Allowance, Body, Fed, Feed, file_body, part_body}
+import server.proxy.{CLOSE, DATA, FILE, PART, record}
 import std.net.{Conn, Net}
 
 /// The most bytes a request's head may be: browsers send a few KiB of cookies and hints.
@@ -186,8 +185,9 @@ pub struct Downloads {
     count: usize = 0
     /// The most downloads one address may have at once, 0 for no limit.
     pub per_address: usize = 16
-    /// Whether the gate knows `FILE`.
+    /// Whether the gate knows `FILE`, and `PART`.
     pub gate_sends: bool = false
+    pub gate_parts: bool = false
     allowance: Allowance = Allowance {}
 }
 
@@ -316,25 +316,21 @@ impl Downloads {
         return all >= MAX_SENDING or (self.per_address > 0 and from_it >= self.per_address)
     }
 
-    // Has the gate send `p`, and close the connection after it. It only knows whole files, so a part goes through it
-    // as the server's own bytes. One longer than a piece would fill the server's memory, and then it's all of the file.
+    // Has the gate send `p`, or the part of it in `range`, and close the connection after it. A gate of an older
+    // build that knows only whole files sends all of it.
     fn hand(self, net: Net?, d: mut Download, p: Found, range: ByteRange) {
-        if let ByteRange.Part(first, last) = range {
-            if last - first < usize.wrap(PIECE) {
-                if let bytes = bytes_of(p.body, first, last - first + 1) {
-                    say(net, d, answer(p, range))
-                    say(net, d, bytes)
-                    finish(net, mut d)
-                } else {
-                    refuse(net, mut d, 404)
-                }
-                return
-            }
-        }
         if let Body.File(path) = p.body {
             if self.gate_sends {
-                say(net, d, answer(p, ByteRange.All))
-                if let n = net { n.write(d.conn, record(FILE, file_body(path, p.size))) }
+                var sent = ByteRange.All
+                var asks = record(FILE, file_body(path, p.size))
+                if let ByteRange.Part(first, last) = range {
+                    if self.gate_parts {
+                        sent = range
+                        asks = record(PART, part_body(path, u64(first), u64(last) + 1))
+                    }
+                }
+                say(net, d, answer(p, sent))
+                if let n = net { n.write(d.conn, asks) }
                 d.stage = Stage.Handed
                 return
             }
@@ -411,17 +407,6 @@ fn say(net: Net?, d: Download, bytes: List<u8>) {
     if let n = net { n.write(d.conn, if d.gated { record(DATA, bytes) } else { bytes.copy() }) }
 }
 
-// `n` bytes of `body` from byte `from` on, or none if they can't be read.
-fn bytes_of(body: Body, from: usize, n: usize) -> List<u8>? {
-    match body {
-        Body.File(path) => {
-            let ok(bytes) = read_part(path.copy(), u64(from), n) else return none
-            return if bytes.len() == n { some(bytes) } else { none }
-        },
-        Body.Bytes(b) => return some(b.value[from..from + n].copy()),
-    }
-}
-
 fn refuse(net: Net?, d: mut Download, status: i32, size: u64 = 0) {
     say(net, d, refusal(status, size))
     d.stage = Stage.Closing
@@ -492,6 +477,36 @@ fn a_request_says_how_much_it_wants() {
             Asked.Pack(_, _, range) => assert(range == want, "{method} {headers}: {range}"),
             _ => panic(headers),
         }
+    }
+}
+
+// What a pack's downloads come to, one after another from one address that may have `per_address`, each asking
+// for `range` through a gate.
+fn through_a_gate(per_address: usize, parts: bool, range: str) -> List<Stage> {
+    let pack = Found { file_name: "main.zip", size: 1000, body: Body.File("main.zip") }
+    let sha = "0123456789abcdef0123456789abcdef01234567"
+    var all = Downloads { per_address: per_address, gate_sends: true, gate_parts: parts }
+    var out = List<Stage>()
+    for i in 0..3u32 {
+        let c = Conn.from_id(i)
+        assert(all.take(none, c, 7, true, 0))
+        let (hash, whole) = all.received(none, c, "GET /{sha}.zip HTTP/1.1\r\nRange: {range}\r\n\r\n".to_bytes(), "/") else panic(range)
+        assert(hash == sha and whole)
+        all.serve(none, c, some(Found { file_name: pack.file_name.copy(), size: pack.size, body: pack.body.copy() }), whole, 0)
+    }
+    for i in 0..3usize {
+        if let d = all.slots[i] { out.push(d.stage) }
+    }
+    return out
+}
+
+@test
+fn a_part_through_the_gate_counts_as_a_download() {
+    for parts in [true, false] {
+        for range in ["bytes=-22", "bytes=0-", "bytes=0-1,5-6"] {
+            assert(through_a_gate(2, parts, range) == [Stage.Handed, Stage.Handed, Stage.Closing], "{range}, {parts}")
+        }
+        assert(through_a_gate(2, parts, "bytes=1000-") == [Stage.Closing, Stage.Closing, Stage.Closing], "past the end")
     }
 }
 
