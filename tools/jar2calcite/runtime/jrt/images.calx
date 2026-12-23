@@ -7,7 +7,7 @@ import jrt.files.{file_path, read_path}
 import jrt.net.{open_stream}
 import jrt.streams_io.{drain}
 import jrt.vm.{Vm}
-import std.image.{Image, Kind}
+import std.image.png
 import std.math.{pow}
 
 // `BufferedImage`, what `ImageIO` reads into one, and drawing one image onto another. A plugin has them for
@@ -243,63 +243,60 @@ pub fn draw_scaled(vm: mut Vm, this: Ref, from: Ref, x: i32, y: i32, w: i32, h: 
 //@ javax/imageio/ImageIO.getReaderFileSuffixes()[Ljava/lang/String;
 //@ javax/imageio/ImageIO.getReaderFormatNames()[Ljava/lang/String;
 pub fn suffixes(vm: mut Vm) -> Ref {
-    var out: List<Ref> = []
-    for s in ["jpg", "png", "jpeg"] {
-        out.push(vm.new_text(String(s)))
-    }
-    return vm.new_array_of(STRING_ARRAY, out)
+    let png_only = vm.new_text("png")
+    return vm.new_array_of(STRING_ARRAY, [png_only])
 }
 
-// The type Java gives an image, which for a PNG goes by how its file has the pixels.
-fn type_in(bytes: List<u8>, kind: Kind) -> i32 {
-    if bytes[0] == 137 and bytes.len() > 25 {
-        let depth = bytes[24]
-        match bytes[25] {
-            0 => return if depth == 16 { WIDE_GRAY } else if depth == 8 { GRAY } else { FEW_COLORS },
-            3 => return if depth == 8 { INDEXED } else { FEW_COLORS },
-            _ => {},
-        }
-        if depth == 16 { return CUSTOM }
-    }
-    return match kind {
-        Gray => GRAY,
-        GrayAlpha => CUSTOM,
-        Rgb => BYTES_BGR,
-        Rgba => BYTES_ABGR,
+// The type Java gives a PNG, by how its file has the pixels.
+fn type_in(bytes: List<u8>) -> i32 {
+    let depth = bytes[24]
+    return match bytes[25] {
+        0 => if depth == 16 { WIDE_GRAY } else if depth == 8 { GRAY } else { FEW_COLORS },
+        3 => if depth == 8 { INDEXED } else { FEW_COLORS },
+        2 => if depth == 16 { CUSTOM } else { BYTES_BGR },
+        6 => if depth == 16 { CUSTOM } else { BYTES_ABGR },
+        _ => CUSTOM,
     }
 }
 
-// The image in a file's bytes, or null if they're of another kind than `read` can.
+// What Java reads and this can't: there's no reader for them that runs in WebAssembly.
+fn other_kind(bytes: List<u8>) -> str? {
+    if bytes.len() < 4 { return none }
+    return if bytes[..3] == [0xff, 0xd8, 0xff] { some("JPEG") } else if bytes[..4] == [71, 73, 70, 56] { some("GIF") } else if bytes[..2] == [66, 77] { some("BMP") } else { none }
+}
+
+// The image in a file's bytes, or null if they aren't of any kind there's a reader for.
 fn read_bytes(vm: mut Vm, bytes: List<u8>) -> Ref ! Thrown {
-    let is_known = bytes.len() >= 8 and (bytes[..4] == [137, 80, 78, 71] or bytes[..3] == [0xff, 0xd8, 0xff])
-    if not is_known {
+    if let kind = other_kind(bytes) {
+        fail vm.raise(IIOEXCEPTION, "Calcite can't read a {kind}, only a PNG")
+    }
+    if bytes.len() < 26 or bytes[..8] != [137, 80, 78, 71, 13, 10, 26, 10] {
         return NULL
     }
-    let image = match Image.decode(bytes, MOST_PIXELS) {
+    let image = match png.decode(bytes, MOST_PIXELS) {
         ok(i) => i,
-        err(why) => fail vm.raise(IIOEXCEPTION, "Error reading the image: {why}"),
+        err(why) => fail vm.raise(IIOEXCEPTION, "Error reading PNG image data: {why}"),
     }
-    let kind = type_in(bytes, image.kind())
-    let channels = image.channels()
-    let count = image.width() * image.height()
+    let kind = type_in(bytes)
+    let n = image.channels
     var pixels = List<i32>()
-    pixels.reserve(count)
-    for i in 0..count {
-        let p = image.pixels[i * channels..(i + 1) * channels]
-        pixels.push(match image.kind() {
-            Gray => if is_gray(kind) { i32(p[0]) } else { gray(i32(p[0])) },
-            GrayAlpha => (gray(i32(p[0])) & 0xffffff) | (i32(p[1]) << 24),
-            Rgb => i32.wrap(0xff000000u32) | (i32(p[0]) << 16) | (i32(p[1]) << 8) | i32(p[2]),
-            Rgba => (i32(p[3]) << 24) | (i32(p[0]) << 16) | (i32(p[1]) << 8) | i32(p[2]),
+    pixels.reserve(image.width * image.height)
+    for i in 0..image.width * image.height {
+        let p = image.pixels[i * n..(i + 1) * n]
+        pixels.push(match n {
+            1 => if is_gray(kind) { i32(p[0]) } else { gray(i32(p[0])) },
+            2 => (gray(i32(p[0])) & 0xffffff) | (i32(p[1]) << 24),
+            3 => i32.wrap(0xff000000u32) | (i32(p[0]) << 16) | (i32(p[1]) << 8) | i32(p[2]),
+            _ => (i32(p[3]) << 24) | (i32(p[0]) << 16) | (i32(p[1]) << 8) | i32(p[2]),
         })
     }
     let made = vm.new_object(BUFFERED_IMAGE)
-    new_image(mut vm, made, i32.wrap(image.width()), i32.wrap(image.height()), kind, pixels)
+    new_image(mut vm, made, i32.wrap(image.width), i32.wrap(image.height), kind, pixels)
     return made
 }
 
-/// 64 MiB of pixels, a quarter of what a plugin can have.
-const MOST_PIXELS: u64 = 16777216
+/// 32 MiB of pixels. Reading one takes about three times that, of the 256 MiB a plugin can have.
+const MOST_PIXELS: u64 = 8388608
 
 fn check_input(vm: mut Vm, input: Ref) ! Thrown {
     if input == NULL {
