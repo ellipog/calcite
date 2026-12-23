@@ -52,7 +52,7 @@ import directory.limits.{Inspections, Over}
 import directory.logins.{Logins}
 import directory.media.{Intake, MediaKind, MediaLimits, MediaRefusal, alt_text}
 import directory.media_host.{ImageRequest, ImageRoute, WAITING_MAX, busy as image_busy, image_bytes, image_headers, image_route, not_found as image_not_found, preview_headers, wrong_method as image_wrong_method}
-import directory.media_process.{TakeProblem, take_if_asked, take_upload}
+import directory.media_process.{Jail, TakeProblem, take_if_asked, take_upload}
 import directory.online_key.{OnlineKey}
 import directory.public_blobs.{PublicBlobs}
 import directory.admin_mcp
@@ -1193,6 +1193,7 @@ struct MediaTask {
     what: MediaKind
     bytes: List<u8>
     limits: MediaLimits
+    jail: Jail
     // What a test starts this program with to take an image in (`take_upload`).
     start: List<String>
     out: Sender<Taken>
@@ -1203,7 +1204,7 @@ impl Task for MediaTask {
     fn run(own self) {
         thread_name("Dir media in")
         var out = self.out
-        let result = match take_upload(self.what, self.bytes, self.limits, self.start) {
+        let result = match take_upload(self.what, self.bytes, self.limits, self.jail, self.start) {
             ok(intake) => Taken.Good(self.ticket, intake),
             err(why) => Taken.Bad(self.ticket, why),
         }
@@ -1523,6 +1524,7 @@ struct Loop {
     media_limits: MediaLimits
     // What a test starts this program with to take an image in (`take_upload`).
     image_start: List<String> = []
+    image_jail: Jail
     taken: Receiver<Taken>
     taken_to: Sender<Taken>
     media_uploads: List<MediaUpload> = List<MediaUpload>()
@@ -1629,8 +1631,10 @@ impl Loop {
         let inspected_to = inspected.sender()
         let taken = Receiver<Taken>()
         let taken_to = taken.sender()
+        let jail = if let _ = settings.media { Jail.find() } else { Jail {} }
         var l = Loop {
             media_limits: media_limits,
+            image_jail: jail,
             taken: taken,
             taken_to: taken_to,
             image_host: image_host,
@@ -1658,6 +1662,9 @@ impl Loop {
             hooks: hooks,
         }
         l.signed(first, unix_now())
+        if not l.image_jail.trouble.is_empty() {
+            l.note(l.image_jail.trouble)
+        }
         return l
     }
 
@@ -1722,6 +1729,7 @@ impl Loop {
             u.thread.join()
             l.unavailable(u.at)
         }
+        l.image_jail.close()
         while not l.calls.is_empty() {
             let c = l.calls.remove(0)
             l.unavailable(c.at)
@@ -3124,7 +3132,7 @@ impl Loop {
         parked.req.body = List<u8>()
         let ticket = self.ticket()
         let thread = if url.is_empty() {
-            unsafe { Thread.spawn(MediaTask { ticket: ticket, what: what, bytes: bytes, limits: self.media_limits, start: self.image_start.copy(), out: self.taken_to.copy(), waker: self.waker }) }
+            unsafe { Thread.spawn(MediaTask { ticket: ticket, what: what, bytes: bytes, limits: self.media_limits, jail: self.image_jail.copy(), start: self.image_start.copy(), out: self.taken_to.copy(), waker: self.waker }) }
         } else {
             unsafe { Thread.spawn(MediaFetch { ticket: ticket, url: url, limit: usize.wrap(self.media_limits.bytes_for(what)), out: self.taken_to.copy(), waker: self.waker }) }
         }
@@ -3156,7 +3164,7 @@ impl Loop {
                             self.send(u.at, over_limit(over, loc))
                         } else {
                             let next = self.ticket()
-                            let thread = unsafe { Thread.spawn(MediaTask { ticket: next, what: u.what, bytes: data, limits: self.media_limits, start: self.image_start.copy(), out: self.taken_to.copy(), waker: self.waker }) }
+                            let thread = unsafe { Thread.spawn(MediaTask { ticket: next, what: u.what, bytes: data, limits: self.media_limits, jail: self.image_jail.copy(), start: self.image_start.copy(), out: self.taken_to.copy(), waker: self.waker }) }
                             self.media_uploads.push(MediaUpload { ticket: next, at: u.at, account: u.account, id: u.id, what: u.what, alt: u.alt, thread: thread })
                         }
                     } else {

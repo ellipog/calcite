@@ -241,7 +241,8 @@ import server.entity_regions.{EntityRegions, RegionTally}
 import server.crash.{LevelPlace, ServerNow, culprit_of, frames_in}
 import server.i18n.{RescuePruneWait, StoreEvent, journal_kept_unflushed, log_replay_plugin, log_rescue_prune_resumed, log_rescue_prune_waiting, plugin_pack_source, replay_plugin_trust, restart_stores}
 import server.i18n.{anti_xray_layers, log_entities_unread, log_queue_too_deep, log_sets_too_deep, mspt_anti_xray}
-import server.i18n.{log_boxes_unread, log_plugin_asset_conflict, log_plugin_assets_behind_velocity, log_plugin_resource_pack, log_restart_unclaimed, plugin_invalid_provider_starts}
+import server.saved_guards.{read_saved_guards}
+import server.i18n.{log_plugin_asset_conflict, log_plugin_assets_behind_velocity, log_plugin_resource_pack, log_restart_unclaimed, plugin_invalid_provider_starts}
 import plugin.abi_v1.{BlockBreakCall, BlockNeighborCall, BlockPlaceCall, BlockTickCall, BlockUseCall, BLOCK_CALLBACK_TICK, CALL_KIND_CALLBACK, EntityCollideCall, EntityHurtCall, EntityInteractCall, EntityPhysicsCall, EntityTickCall, REGISTRY_BLOCK, REGISTRY_BLOCK_ENTITY_TYPE}
 import plugin.callbacks.{delay_of, handled as answered_handled}
 import plugin.stats.{SLOT_CALLBACK, SLOT_OTHER}
@@ -447,7 +448,7 @@ import world.path_finder.{Node as PathNode}
 import world.pos.{BlockPos, ChunkPos}
 import world.change_log.{CHANGE_ENTITY_PUT, CHANGE_ITEM_MADE, CHANGE_ITEM_TAKEN, ChangeCause, ItemNote}
 import world.edits.{COPY_BIOMES, COPY_ENTITIES, Copying, EDIT_ANY, EDIT_DONE, EDIT_RUNNING, EDIT_STOPPED, EditJob, EditRow, MAX_EDIT_RATE, ROW_ADD, ROW_BIOME, ROW_REMOVE, row_at}
-import world.guards.{Guards, guards_id, load_guards}
+import world.guards.{Guards, guards_id}
 import world.world_causes.{ACT_ARRIVE, ACT_BREAK, ACT_BUILD, ACT_HEAL, ACT_HUNGER, ACT_HURT_ANIMAL, ACT_DROP, ACT_ENTER, ACT_FALL_HURT, ACT_HURT_MONSTER, ACT_LEAVE, ACT_MOB_HURT, ACT_MOB_SPAWN, ACT_MONSTER_SPAWN, ACT_OPEN, ACT_PICK_UP, ACT_PLACED_HURT, ACT_PLAYER_HURT, ACT_PVP, ACT_STEP, ACT_TRAMPLE, ACT_WARP, ACT_USE, ACT_USE_ENTITY, CAUSE_COMMAND, CAUSE_CREEPER, CAUSE_EXPLOSION, CAUSE_FALLING, CAUSE_FIREBALL, CAUSE_GROWTH, CAUSE_HOPPER, CAUSE_LIGHTNING, CAUSE_MOB, CAUSE_OTHER, CAUSE_PLAYER, CAUSE_PLUGIN, CAUSE_REDSTONE, CAUSE_TNT, CAUSE_WITHER}
 import plugin.abi_v1.{EVENT_EXPLOSION}
 import world.ticks.{ScheduledTick}
@@ -37789,11 +37790,14 @@ impl Network {
     }
 
     // `drain_between` after a packet `con` sent, with them lent back among the others so the
-    // calls find them (CAL-2160).
+    // calls find them (CAL-2160). What handlers wrote in the middle of it lands here, as their next
+    // packet may drop or move what's in those slots.
     fn packet_callbacks(mut self, con: mut Connection) {
+        self.flush_effect_writes_with(mut con)
         if not self.any_queued() { return }
         let lent = self.lend_player(con)
         self.drain_between()
+        self.flush_effect_writes()
         self.take_lent(mut con, lent)
     }
 
@@ -40000,6 +40004,9 @@ impl Network {
 
     fn flush_effect_writes(mut self) {
         if not self.has_effect_writes() { return }
+        // They may move or change anyone, whom a packet between two others only looks up once.
+        self.clear_waypoint_defaults()
+        self.clear_player_sync()
         let deferred_players = self.deferred_effect_writes.players.copy()
         let deferred_menus = self.deferred_effect_writes.menus.copy()
         self.deferred_effect_writes = DeferredEffectWrites()
@@ -41851,12 +41858,9 @@ impl Network {
         }
         self.logs.extend(lines)
         lines = []
-        if let data = self.dynamic_saved(files, guards_id(), mut lines) {
-            var unread = List<String>()
-            dim.guards = load_guards(data, mut unread)
-            let world = dim.id.to_string()
-            for id in unread { lines.push(Entry.error(log_boxes_unread(Locale.En, id, world)).calcite(Look.Words(log_boxes_unread(self.locale, id, world)))) }
-        }
+        dim.guards = read_saved_guards(files, dim.id.to_string(), self.locale, mut self.link, mut lines)
+        self.logs.extend(lines)
+        lines = []
         if let data = self.dynamic_saved(files, raids_id(), mut lines) { dim.raids = Raids.load(data, mut lines, mut self.world.raid_seeds) }
         self.logs.extend(lines)
         return wanted
@@ -99802,6 +99806,8 @@ impl Network {
     // looked at again, `recheckStatus`; and out of their level `aiStep` is passed over, as
     // `LivingEntity.tick` passes it over for an entity that's removed (D427).
     fn player_own_tick(mut self, con: mut Connection) {
+        // What handlers wrote as the world ticked lands before their own tick uses up an item.
+        self.flush_effect_writes_with(mut con)
         let av = con.player.attributes.version()
         if con.player.cached_sprinting_ver != av {
             con.player.cached_sprinting = con.player.attributes.has_modifier(26u32, Identifier { namespace: "minecraft", path: "sprinting" })
@@ -100011,6 +100017,8 @@ impl Network {
             }
             // `Player.aiStep`'s head: their yaw (CAL-174).
             con.player.y_head_rot = con.player.y_rot
+            // What handlers wrote in the tick so far lands before they pick anything up into it.
+            self.flush_effect_writes_with(mut con)
             // `aiStep`'s last: the items they touch, alive and not a spectator (CAL-148).
             if con.player.entity_data.float(HEALTH) > 0.0f32 and con.player.mode != GameType.Spectator {
                 self.pick_up_items(mut con)
@@ -110504,8 +110512,7 @@ impl Network {
             }
             let there = self.block_at(d, f, x, y, z) ?? f.ids.air_state
             if self.half_barred(mut con, ACT_BREAK, f, there, x, y, z, false) {
-                self.send_block(mut con, f, x, y, z)
-                self.send_kept_entity(mut con, f, x, y, z)
+                self.dig_over(mut con, f, x, y, z)
                 return
             }
             if con.player.abilities.instabuild {
@@ -110546,7 +110553,14 @@ impl Network {
         } else if action == CHANGE_DESTROY_DIRECTION {
             con.player.digging.direction = direction
         } else if action == STOP_DESTROY_BLOCK {
-            if con.player.digging.stop_cancelled or x != con.player.digging.x or y != con.player.digging.y or z != con.player.digging.z {
+            if x != con.player.digging.x or y != con.player.digging.y or z != con.player.digging.z {
+                return
+            }
+            // Their client dug on where a guard or a plugin stopped it, and has the block back with the
+            // ack, but not what a sign there says.
+            if con.player.digging.stop_cancelled {
+                let kept = (d, BlockPos { x: x, y: y, z: z })
+                if not con.player.kept_entities.contains(kept) { con.player.kept_entities.push(kept) }
                 return
             }
             let spent = con.player.digging.ticks - con.player.digging.start
@@ -120576,6 +120590,21 @@ impl Network {
         return self.barred(mut con, act, hx, hy, hz)
     }
 
+    // Ends the player's dig of the block at `x`, `y`, `z`, which a guard keeps: its cracks are taken off,
+    // their client is sent the block it may have broken already, its block entity after the ack, and a
+    // STOP that still comes breaks nothing.
+    fn dig_over(mut self, con: mut Connection, f: Facts, x: i32, y: i32, z: i32) {
+        let dig = con.player.digging
+        if dig.destroying { self.destruction(con.player.dim, con.player.entity_id, dig.x, dig.y, dig.z, -1) }
+        if dig.delayed and dig.delayed_x == x and dig.delayed_y == y and dig.delayed_z == z { self.destruction(con.player.dim, con.player.entity_id, x, y, z, -1) }
+        con.player.digging.x = x
+        con.player.digging.y = y
+        con.player.digging.z = z
+        self.reject_break(mut con, f, x, y, z, delayed: false)
+        self.send_block(mut con, f, x, y, z)
+        con.player.kept_entities.push((con.player.dim, BlockPos { x: x, y: y, z: z }))
+    }
+
     // `barred`, with nothing shown them, for what they do without meaning to or many times over.
     fn kept_from(self, con: Connection, act: i32, x: i32, y: i32, z: i32) -> bool {
         return self.refusal_for(con, act, x, y, z) != none
@@ -122956,6 +122985,9 @@ impl Network {
                     _ => {},
                 }
             }
+            // What handlers wrote since the last one, as a command hurt somebody, lands before this one
+            // drops or moves what's in those slots.
+            self.flush_effect_writes()
             var con_box = self.connections[slot].take() else continue
             var skip_packet = false
             var is_play = false
