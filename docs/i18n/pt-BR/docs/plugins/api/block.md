@@ -233,7 +233,7 @@ Retorna 0 se a operação for bem-sucedida.
 
 ## try_break_as_player
 
-Coloca um bloco na fila para um tick posterior. Primeiro, inscreva-se em `player_mined` e `player_break_result`. A última quebra direta bem-sucedida no modo sobrevivência autoriza solicitações por até 200 ticks. Antes de minerar, o servidor verifica novamente o jogador conectado, o mundo, a região, o alcance, o bloco e a ferramenta. Uma solicitação rejeitada nunca minera o bloco. Com `mine_from_origin`, alvos fora do alcance normal também são aceitos a até 16 blocos da extração original em três dimensões. As quebras seguintes não alteram o centro nem renovam o prazo.
+Coloca um bloco na fila para um tick posterior. Primeiro, inscreva-se em `player_mined` e `player_break_result`. A última quebra direta bem-sucedida no modo sobrevivência autoriza solicitações por até 200 ticks. Antes de minerar, o servidor verifica novamente o jogador conectado, o mundo, a região, o alcance, o bloco e a ferramenta. Uma solicitação rejeitada nunca minera o bloco. Com `mine_from_origin`, alvos fora do alcance normal também são aceitos a até 16 blocos da extração original em três dimensões, ou até a distância que o operador definir para o plugin. As quebras seguintes não alteram o centro nem renovam o prazo.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |

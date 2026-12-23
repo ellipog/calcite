@@ -10,8 +10,7 @@ export type Target = (typeof TARGETS)[number];
 
 /** Each capability a plugin may ask for, and who gets it with require-trusted-plugins on: whoever
  *  asked, a trusted plugin, or only a plugin the server's owner grants it. tools/check_docs.calx
- *  holds this list, the texts in every language and entry-v1.schema.json to
- *  src/plugin/capabilities.calx. */
+ *  holds this list and the texts in every language to src/plugin/capabilities.calx. */
 export const CAPABILITIES = {
 	events: 'asked',
 	commands: 'asked',

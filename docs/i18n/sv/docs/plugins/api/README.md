@@ -174,7 +174,7 @@ En plugin begär behörigheter i `plugin.toml`. Som standard får den alla, utom
 | `protect_mining` | 22 | nej | Lägga in veto mot en spelares brytning innan ett block tas bort. Med `require-trusted-plugins=true` krävs en uttrycklig tilldelning, även för betrodda pluginer. |
 | `action_audit` | 23 | nej | Granska data om blockentiteter och inventarier i åtgärdsposter och lägga in veto mot brytning före simuleringen. Med `require-trusted-plugins=true` krävs en uttrycklig tilldelning, även för betrodda pluginer. |
 | `udp_listen` | 24 | nej | Lyssna efter UDP-datagram i realtid och svara senaste motparter. Med `require-trusted-plugins=true` krävs en uttrycklig tilldelning, även för betrodda pluginer. |
-| `mine_from_origin` | 25 | nej | Tillåter `try_break_as_player` utanför vanlig räckvidd inom 16 block från den ursprungliga brytningen. Kräver också `mine_as_player`. Med `require-trusted-plugins=true` krävs uttryckliga tilldelningar för båda, även för betrodda pluginer. |
+| `mine_from_origin` | 25 | nej | Tillåter `try_break_as_player` utanför vanlig räckvidd inom 16 block från den ursprungliga brytningen, eller så långt serverägaren har angett för pluginen. Kräver också `mine_as_player`. Med `require-trusted-plugins=true` krävs uttryckliga tilldelningar för båda, även för betrodda pluginer. |
 | `mining_observer` | 26 | nej | Läs begränsade observationer av brytning och av vilka block som visats i närheten. I strikt läge behöver även betrodda pluginer ett uttryckligt medgivande. |
 | `visibility_control` | 27 | nej | Styr tillfälligt striktare synlighet för en spelare. I strikt läge behöver även betrodda pluginer ett uttryckligt medgivande. |
 

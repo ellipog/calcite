@@ -495,7 +495,7 @@ export const STORE_EN: StoreDict = {
 		protect_mining: 'Can stop players from mining blocks',
 		action_audit: 'Reads who changes blocks and items, with the contents of containers and inventories, and can stop players from mining',
 		udp_listen: 'Receives UDP messages on a network port and answers them',
-		mine_from_origin: 'Keeps mining for a player who has moved away, up to 16 blocks from the first block',
+		mine_from_origin: 'Keeps mining for a player who has moved away, up to 16 blocks from the first block unless you set another distance',
 		mining_observer: 'Reads what players mine and what anti-xray shows them nearby',
 		visibility_control: 'Makes anti-xray stricter for a player for a while',
 	},
