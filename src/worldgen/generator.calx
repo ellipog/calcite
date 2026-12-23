@@ -69,10 +69,10 @@ import worldgen.provider_starts.{decode_starts, encode_starts}
 import worldgen.custom_features.{FeatureHook}
 import worldgen.features.{Catalog, Decoration, Gen, place_feature, place_placed}
 import worldgen.interval.{Thrown}
-import worldgen.jigsaw.{Alias, JigsawConfig, Pools, box_of, box_thrown, element_of_tag, jigsaw_from, read_saved_element}
+import worldgen.jigsaw.{Alias, JigsawConfig, Pools, jigsaw_from, read_saved_element, saved_jigsaw_box, saved_template_box}
 import worldgen.locate.{Nearest, Reach, SavedLook, Wanted, nearest_biome, nearest_map_structure, nearest_structure, wanted_structures}
 import worldgen.material.{CarvingData, Materials, Rules, build_surface_fused_program, collect_material_roots, materials, precompile_materials, precompile_rules, read_rules}
-import worldgen.pieces.{JigsawPiece, Piece, PieceData, PieceLoads, Start, TemplatePiece, make_box, random_horizontal, reloaded_start, start_of_tag, template_id}
+import worldgen.pieces.{JigsawPiece, Piece, PieceData, PieceLoads, Start, TemplatePiece, make_box, reloaded_structures, start_of_tag, template_id}
 import worldgen.providers.{Anchor, GenContext, HeightProvider}
 import worldgen.placing.{Placer, decorate_structured, place_in_area}
 import worldgen.pool_pieces.{ElementCache, jigsaw_chunks, place_jigsaw}
@@ -83,7 +83,7 @@ import worldgen.sampler.{Context, CornerFaces, SharedCornerFaces, SharedQuart2D,
 import worldgen.secret.{Keyed}
 import worldgen.structure_world.{DEBUG_GEN_DEPTH, DEBUG_GEN_MIN_Y, DEBUG_GEN_SEA_LEVEL, FLAT_GEN_DEPTH, FLAT_GEN_MIN_Y, FLAT_GEN_SEA_LEVEL, StructureWorld}
 import worldgen.debug_gen.{place_debug}
-import worldgen.structures.{BlockSpreadCache, Config as StructureConfig, RingSearch, Rings, StructureState, Structures, create_structures, create_structures_in_block, generate, prepare_block_spread, ring_search, start_tag_at}
+import worldgen.structures.{BlockSpreadCache, Config as StructureConfig, RingSearch, Rings, StructureState, Structures, create_structures, create_structures_in_block, generate, monument_again, prepare_block_spread, ring_search, start_tag_at}
 import worldgen.survive.{Env}
 import worldgen.template.{Bounds, Processor, Settings, Template, TemplateAsk, TemplateService, Templates, place_in_world}
 import worldgen.terrain.{Filled, Shape, SharedSurfaceLevels, SurfaceLevels, air_filled, clamped, fill_noise_with_program, padded, precompile_shape, read_shape, replacement_aquifer_program, reprime_wg_heightmaps}
@@ -2683,24 +2683,9 @@ impl Worker {
         }
     }
 
-    // `OceanMonumentStructure.regeneratePiecesAfterLoad` of a monument's start (CAL-1198): its
-    // pieces put back to one building, at its first piece's west and north, 39 up, 58 by 23 by
-    // 58, facing its first piece's way, or, where that's none, the way a random from the world's
-    // seed and the start's chunk draws, `setLargeFeatureSeed`, or with `seed-protection` the
-    // start's keyed seed (D2491); any pieces after the first gone.
-    // A start the generator made comes out the same, as `generatePieces` made it so.
+    // `monument_again` with this worker's structures and its world's seed.
     fn monument_again(self, start: mut Start) {
-        if start.pieces.is_empty() {
-            return
-        }
-        let st = self.placer.structures.value.structure_ids.get(start.id) else return
-        let StructureConfig.Monument { .. } = self.placer.structures.value.structures[st].config else return
-        let first = start.pieces[0].copy()
-        var random = WorldgenRandom.new(LegacyRandom.new(0))
-        self.w.seed_start(mut random, start.chunk_x, start.chunk_z, 0)
-        let drawn = random_horizontal(mut random)
-        let d = if first.orientation == -1 { drawn } else { first.orientation }
-        start.pieces = [Piece { kind: String("minecraft:omb"), bb: make_box(first.bb.min_x, 39, first.bb.min_z, d, 58, 23, 58), orientation: d, gen_depth: 0, data: PieceData.Plain }]
+        monument_again(self.placer.structures.value, self.w.seed, self.w.keyed, mut start)
     }
 
     /// The starts `lists` read from saves with their jigsaw and template pieces' boxes the ones
@@ -2732,28 +2717,13 @@ impl Worker {
         return out
     }
 
-    /// A chunk's `structures` with each start in it as vanilla's loaders read it and `createTag`
-    /// saves it in the chunk at `pos`, `reloaded_start` with this worker's pools and templates
-    /// (CAL-1213), each by the structure its key names (CAL-2584), as the server's chunk worker
-    /// read it with `ElementChecks` first, which left out and logged what's to be left out, so one
-    /// that doesn't load again is left out unlogged; what loading the templates logged in
-    /// `logged`.
+    /// A chunk's `structures` with each start in it as `reloaded_structures` reads it again with
+    /// this worker's templates (CAL-1213); what loading the templates logged in `logged`.
     pub fn reloaded_structures(mut self, structures: Tag, pos: ChunkPos, logged: mut List<Entry>) -> Tag {
-        let Tag.Compound(m) = structures else return structures.copy()
-        let starts_tag = m.find("starts") else return structures.copy()
-        let Tag.Compound(starts) = starts_tag else return structures.copy()
-        var rebuilt = JavaHashMap<String, Tag>()
-        for (key, start) in starts {
-            var quiet = List<Entry>()
-            if let again = reloaded_start(key.copy(), start.copy(), pos, mut self, mut quiet) {
-                rebuilt.insert(key.copy(), again)
-            }
-        }
-        var out = m.copy()
-        out.insert(String("starts"), Tag.Compound(rebuilt))
+        let out = reloaded_structures(structures, pos, mut self)
         logged.extend(self.w.logged.copy())
         self.w.logged.clear()
-        return Tag.Compound(out)
+        return out
     }
 
     // Points the starts' pieces at this worker's pools and templates, which a start made on
@@ -2885,30 +2855,15 @@ impl PieceLoads for Worker {
     }
 
     fn jigsaw_box(mut self, j: JigsawPiece) -> Bounds? ! String {
-        let e = try element_of_tag(j.element.copy())
-        if let t = box_thrown(e) {
-            fail t
-        }
-        return match box_of(mut self.w, self.zip.value, e, j.x, j.y, j.z, j.rotation) {
-            ok(b) => some(b),
-            err(_) => none,
-        }
+        let box = try saved_jigsaw_box(mut self.w.templates, self.w.facts, self.zip.value, j)
+        self.w.take_template_lines()
+        return box
     }
 
     fn template_box(mut self, t: TemplatePiece) -> Bounds? {
-        let index = match self.w.template(self.zip.value, template_id(t)) {
-            ok(i) => i,
-            err(_) => return none,
-        }
-        let shared = self.w.templates.list[index].copy()
-        var px = t.pivot_x
-        var pz = t.pivot_z
-        // A ruined portal turns about its template's middle, `makeSettings`.
-        if px < 0 {
-            px = shared.value.size_x / 2
-            pz = shared.value.size_z / 2
-        }
-        return some(shared.value.bounding_box(Settings { rotation: t.rotation, mirror: t.mirror, pivot_x: px, pivot_z: pz }, t.x, t.y, t.z))
+        let box = saved_template_box(mut self.w.templates, self.w.facts, self.zip.value, t)
+        self.w.take_template_lines()
+        return box
     }
 
     fn loaded(mut self, start: mut Start) {

@@ -53,7 +53,7 @@ Um programa enviado sem permissão de execução a recebe de volta antes que o r
 | `EPERM` | Uma política de segurança como SELinux, AppArmor ou o perfil seccomp de um contêiner, ou os atributos do arquivo, impedem executá-lo |
 | `ETXTBSY` | O arquivo ainda está aberto para escrita, como durante um envio |
 
-Se o filho terminar, ou não avisar que está rodando em até 60 segundos depois de receber a ordem de assumir, o servidor antigo retoma o servidor: mata o filho, retoma o bloqueio do mundo, volta a escutar e inicia o RCON e o listener de query de novo. O servidor de gerenciamento fica desligado até o próximo reinício. As conexões dos jogadores já tinham passado para o filho, e o servidor antigo não consegue continuar a partir daí, então elas são fechadas e os jogadores podem entrar de novo na hora. Com o supervisor segurando as conexões ([Jogadores durante um crash](#players-through-a-crash)), elas não são fechadas: ele segura os jogadores como num crash, e o servidor antigo os configura de novo e faz o login deles. O console diz o motivo em uma linha que começa com `**** RESTART FAILED after the new process took over`.
+Se o filho terminar, ou não avisar que está rodando em até 60 segundos depois de receber a ordem de assumir, o servidor antigo retoma o servidor: mata o filho, retoma o bloqueio do mundo, volta a escutar e inicia o RCON e o listener de query de novo. O servidor de gerenciamento fica desligado até o próximo reinício. As conexões dos jogadores já tinham passado para o filho, e o servidor antigo não consegue continuar a partir daí, então elas são fechadas e os jogadores podem entrar de novo na hora. Com o supervisor segurando as conexões ([Jogadores durante um crash](#players-through-a-crash)), elas não são fechadas: ele segura os jogadores como num crash, e o servidor antigo os configura de novo e faz o login deles. Só são fechadas as dos jogadores cuja versão de protocolo um plugin traduz. O console diz o motivo em uma linha que começa com `**** RESTART FAILED after the new process took over`.
 
 Depois que o servidor antigo solta o controle, ele sai ou, se for o processo pelo qual o que iniciou o Calcite está esperando, vira um retentor (veja abaixo). O novo processo continua escrevendo no mesmo `logs/latest.log`. Uma build nova que dá crash depois de avisar que está rodando é um crash como qualquer outro: veja [Jogadores durante um crash](#players-through-a-crash).
 
@@ -477,6 +477,7 @@ Algumas conexões não podem ser seguradas, porque o cliente está no meio de al
 | Em jogo | Segurada, depois com login feito de novo |
 | Fazendo login ou configurando, o servidor ainda não respondeu | Entregue ao novo servidor como uma nova conexão |
 | Fazendo login ou configurando, o servidor já respondeu | Recebe `crash-message-rejoin` e é fechada. O jogador pode entrar de novo na hora |
+| Por um plugin que traduz a versão de protocolo do cliente, o servidor já respondeu | Fechada sem mensagem, porque o supervisor não conhece os pacotes dessa versão. O jogador pode entrar de novo na hora |
 | Ping da lista de servidores | Respondido com o último status que o servidor enviou enquanto não há servidor no ar |
 | Conectando enquanto não há servidor no ar | Espera, na tela de login do cliente, até o servidor estar no ar |
 
@@ -484,7 +485,7 @@ Se o servidor der crash `crash-loop-limit` vezes e ficar parado, todos os segura
 
 Um travamento também conta como crash. A proteção contra travamento mata um servidor travado depois de `crash-hang-seconds`, 25 por padrão. Os clientes ficam todo esse tempo sem ouvir nada do servidor e desistem depois de 30 segundos, então mantenha esse valor abaixo de 28.
 
-Se o novo processo de um reinício sem queda morrer depois de assumir os jogadores, o supervisor os segura do mesmo jeito, e o servidor antigo, que retoma o servidor, os configura de novo e faz o login deles.
+Se o novo processo de um reinício sem queda morrer depois de assumir os jogadores, o supervisor os segura do mesmo jeito, e o servidor antigo, que retoma o servidor, os configura de novo e faz o login deles. Os jogadores cuja versão de protocolo um plugin traduz são desconectados também nesse caso.
 
 ### Loops de crashes {#crash-loops}
 
@@ -529,3 +530,5 @@ No calcite.properties, lidas quando o servidor inicia e de novo antes de cada in
 ### Docker e systemd {#docker-and-systemd}
 
 Mantenha `restart: unless-stopped` ou `Restart=on-failure`. O supervisor trata os crashes sozinho. Ele só termina quando o servidor para, com o status do servidor, ou com status 1 quando recebe a ordem de parar depois de ter deixado o servidor parado. Dê tempo ao `docker stop` para salvar, como antes: `--stop-timeout 60`.
+
+Assim como o Java, o Calcite aumenta seu limite de arquivos abertos até onde o sistema permite. Se ainda ficar abaixo de 4096, o log avisa quando o servidor inicia. Aumente-o com `LimitNOFILE=` na unit do systemd ou com `docker run --ulimit nofile=`.

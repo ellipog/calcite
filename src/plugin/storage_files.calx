@@ -4,21 +4,43 @@ import plugin.abi_v1.{STATUS_BAD_ARGUMENT, STATUS_BUDGET_EXCEEDED, STATUS_IO_ERR
 import plugin.async_io.{MAX_BYTES, sandboxed}
 import std.bytes.{hex}
 import std.crypto.{random_bytes}
-import std.fs.{File, FsError, Kind, create_new, kind, make_dir_all, metadata, open, read_part, remove_file, rename_synced}
+import std.fs.{File, FsError, Kind, create_new, exists, is_dir, kind, list, make_dir_all, metadata, open, read as read_file, read_part, remove_file, rename_synced, write as write_file}
 import std.path.{join, parent_dir}
+import storage.unsynced.{Unsynced, may_be_listed_as, may_be_one}
 
-/// The most files a store keeps open. Past it, the one used longest ago is closed.
+/// The most files a store keeps open. Past it, the one used longest ago is closed, of those all of
+/// which is on the disk where there are any.
 const MAX_OPEN_FILES: usize = 32
 
+// Why a file that something's kept of can't be opened: somebody removed it, or nobody can say, as with a
+// drive that's away for a moment.
+enum Unopened {
+    Gone
+    Away(String)
+}
+
 /// A store's files. The ones it keeps open are closed as it's dropped, with its session.
+///
+/// What's written to a file is kept till a sync of it works, and written again where a sync or a close
+/// fails, as the disk may never get it otherwise (CAL-2951).
 @handle
 pub struct StorageFiles {
     pub handle: u64
     pub root: String
     pub failure: String? = none
+    /// What was written and may not be on the disk, that of the session before this one too.
+    pub kept: Unsynced = Unsynced()
+    /// Whether the server recovers from a crash. The disk may then not have what the system reads from
+    /// its memory, so what's read is written again, and `finish` syncs it.
+    pub recovering: bool = false
+    /// For tests, a folder that has the disk fail: a file `sync-NAME` or `close-NAME` in it fails the
+    /// next sync or close of the file NAME, which is left with that file's bytes alone. `quiet-NAME` does
+    /// the same to a close that says nothing of it. With a file `stays` in it, it fails each one.
+    pub faults: String? = none
     open_files: LinkedMap<String, File> = LinkedMap<String, File>()
-    // Why a file couldn't be closed, for the next sync to report.
-    unsaved: String? = none
+    // The files being put on the disk together. There may be more than stay open, so one of them that's
+    // closed to make room for another is synced first, and needn't be written again.
+    busy: Set<String> = Set<String>()
 }
 
 fn valid_range(offset: u64, len: usize) -> bool {
@@ -47,16 +69,6 @@ fn discard(path: String) {
     if let err(_) = remove_file(path) {}
 }
 
-// Whether nothing but the case of its letters can differ in another name of the file `name`: an
-// accented letter can be spelled in two ways, and Windows gives a long name a short one, such as
-// `LONGNA~1`.
-fn plain(name: String) -> bool {
-    for b in name.to_bytes() {
-        if b >= 128 or b == 126 { return false }
-    }
-    return true
-}
-
 impl StorageFiles {
     fn drop(mut self) {
         loop {
@@ -73,32 +85,162 @@ impl StorageFiles {
         return names
     }
 
-    // Closes `file`. On a network drive, a full disk may only show as a file is closed.
-    fn let_go(mut self, name: String, file: own File) {
-        if let err(e) = file.close() { self.unsaved = some("closing {name}: {e}") }
+    /// Closes every file, and gives what may not be on the disk, for the session after this one.
+    pub fn end(mut self) -> Unsynced {
+        loop {
+            let entry = self.open_files.pop_first() else break
+            let (name, file) = entry
+            self.let_go(name, file)
+        }
+        return self.kept.take()
     }
 
-    // Closes the file `name` before it's replaced, moved or removed, whatever name it was opened
-    // by, as later writes to it would be lost.
-    fn evict(mut self, name: String) {
-        let lower = name.to_lower_root()
+    // What a test has the disk keep of the file `name` as a `sync` or a `close` of it fails, or a close
+    // that's `quiet` about it; none where it works. Windows lets no one write it before it's closed.
+    fn fault(self, name: String, what: str) -> List<u8>? {
+        let folder = self.faults else return none
+        let path = join(folder, "{what}-{name}")
+        let ok(left) = read_file(path) else return none
+        if not exists(join(folder, "stays")) { remove_file(path)! }
+        return some(left)
+    }
+
+    // Leaves the file `name` with `left` alone, as a test has the disk fail. Windows cuts no file short
+    // that's still open by another name of it, so there the rest of it is zeros.
+    fn leave(self, name: String, left: List<u8>) {
+        let path = join(self.root, name)
+        if let ok = write_file(path, left) { return }
+        let file = open(path)!
+        var bytes = left.copy()
+        while u64(bytes.len()) < file.size()! { bytes.push(0) }
+        file.write_parts([(0u64, bytes)], false)!
+        file.close()!
+    }
+
+    // Closes `file`. On a network drive, a full disk may only show as a file is closed.
+    fn close(mut self, name: String, file: own File) {
+        if let err(e) = file.close() { self.kept.lose(name, "closing {name}: {e}") }
+        // What a sync that worked had can't be lost any more.
+        if not self.kept.has(name) { return }
+        if let left = self.fault(name, "quiet") { self.leave(name, left) }
+        if let left = self.fault(name, "close") {
+            self.leave(name, left)
+            self.kept.lose(name, "closing {name}: the disk failed")
+        }
+    }
+
+    // Closes `file`, open as `name`, before what's kept of it is on the disk, or with nothing kept. Once
+    // it's closed a system may never say that the disk failed.
+    fn let_go(mut self, name: String, file: own File) {
+        if self.busy.contains(name) and self.kept.has(name) and self.kept.why_lost(name) == none {
+            if let ok(done) = self.synced(name, file) { self.close(name, done) }
+            return
+        }
+        self.close(name, file)
+        self.kept.close(name)
+    }
+
+    // `file`, open as `name`, once a sync of it worked. Where it didn't, the file is closed, what's kept of
+    // it is lost, and this fails with why.
+    fn synced(mut self, name: String, file: own File) -> File ! String {
+        var why: String? = none
+        if let err(e) = file.sync() { why = some("syncing file: {e}") }
+        let left = self.fault(name, "sync")
+        if left != none { why = some(String("syncing file: the disk failed")) }
+        let reason = why else return file
+        self.close(name, file)
+        if let bytes = left { self.leave(name, bytes) }
+        self.kept.lose(name, reason)
+        fail reason
+    }
+
+    // Whether the file `name` isn't there any more. A drive that's away for a moment looks the same as a
+    // file that was removed, so only a folder that can be listed says so.
+    fn removed(self, name: String) -> bool {
+        var at = self.root.copy()
+        for part in name.split("/") {
+            let ok(there) = list(at) else return false
+            if not there.any(|entry| may_be_listed_as(part, entry)) { return true }
+            at = join(at, part)
+        }
+        return false
+    }
+
+    // The file `name`, which something's kept of, opened to write that again or to sync it.
+    fn opened(mut self, name: String) -> File ! Unopened {
+        if let file = self.open_files.remove(name.copy()) { return file }
+        self.failure = none
+        if let path = sandboxed(self.root, name) {
+            if self.regular(path, true) == STATUS_OK {
+                match open(path) {
+                    ok(file) => return file,
+                    err(e) => fail Unopened.Away("opening file: {e}"),
+                }
+            }
+        }
+        if self.removed(name) { fail Unopened.Gone }
+        fail Unopened.Away(self.failure.take() ?? String("the file can't be reached"))
+    }
+
+    // What an operation that needs the file `name` gives where looking for it gave `status`. Something
+    // kept of it is let go only where it's sure that it was removed.
+    fn not_there(mut self, name: String, status: i32) -> i32 {
+        if not self.kept.has(name) { return status }
+        if self.removed(name) {
+            self.kept.gone(name)
+            return STATUS_NOT_FOUND
+        }
+        self.kept.owe(name)
+        self.failure = some("the file {name} can't be reached")
+        return STATUS_IO_ERROR
+    }
+
+    // Makes the folder of the file `path`. The store's own isn't made anew while something's kept: where
+    // its drive is away, an empty one in its place would say that every file was removed.
+    fn make_parent(mut self, path: String) -> i32 {
+        if not self.kept.is_empty() and not is_dir(self.root) {
+            self.failure = some(String("the store's folder can't be reached"))
+            return STATUS_IO_ERROR
+        }
+        if let err(e) = make_dir_all(parent_dir(path) ?? self.root.copy()) { return self.file_status("creating parent directory", e) }
+        return STATUS_OK
+    }
+
+    // Has the file `name` as nothing but its name says it is before it's replaced, moved or removed,
+    // whatever name it was opened or written by: closed, as later writes to it would be lost, and with
+    // nothing kept of it, which could be written over what takes its place.
+    fn clear_way(mut self, name: String) -> i32 {
+        let status = self.sync_group(name)
+        if status != STATUS_OK { return status }
         var same = List<String>()
         for (held, _) in self.open_files {
-            if not plain(name) or not plain(held) or held.to_lower_root() == lower { same.push(held.copy()) }
+            if may_be_one(held, name) { same.push(held.copy()) }
         }
         for held in same {
             if let file = self.open_files.remove(held.copy()) { self.let_go(held, file) }
         }
+        return STATUS_OK
     }
 
     // Keeps `file` open as the one used last. No other is open by its name.
     fn keep(mut self, name: String, file: own File) {
         while self.open_files.len() >= MAX_OPEN_FILES {
-            let oldest = self.open_files.pop_first() else break
-            let (old_name, old_file) = oldest
-            self.let_go(old_name, old_file)
+            let old = self.next_to_close() else break
+            let old_file = self.open_files.remove(old.copy()) else break
+            self.let_go(old, old_file)
         }
         self.open_files.insert(name.copy(), file)
+    }
+
+    // The open file used longest ago of those nothing is kept of, else of all, as what's kept of one has to
+    // be written again once it's closed.
+    fn next_to_close(self) -> String? {
+        var oldest: String? = none
+        for (name, _) in self.open_files {
+            if not self.kept.has(name) { return some(name.copy()) }
+            if oldest == none { oldest = some(name.copy()) }
+        }
+        return oldest
     }
 
     fn file_status(mut self, operation: String, error: FsError) -> i32 {
@@ -142,37 +284,266 @@ impl StorageFiles {
         return status
     }
 
-    // The `len` bytes of the file `name` from `offset`, fewer where it ends first.
-    fn part(mut self, name: String, offset: u64, len: usize, doing: String) -> List<u8> ! i32 {
-        if let file = self.open_files.remove(name.copy()) {
-            match file.read_part(offset, len) {
-                ok(bytes) => {
-                    self.keep(name, file)
-                    return bytes
-                },
-                err(e) => {
-                    self.let_go(name, file)
-                    fail self.file_status(doing, e)
-                },
+    // Syncs the file `name` alone, `STATUS_NOT_FOUND` where it was removed.
+    fn sync_file(mut self, name: String) -> i32 {
+        let file = match self.opened(name) {
+            ok(held) => held,
+            err(Unopened.Gone) => return STATUS_NOT_FOUND,
+            err(Unopened.Away(why)) => {
+                self.failure = some("syncing {name}: {why}")
+                return STATUS_IO_ERROR
+            },
+        }
+        match self.synced(name, file) {
+            ok(done) => {
+                self.keep(name, done)
+                return STATUS_OK
+            },
+            err(why) => {
+                self.failure = some(why)
+                return STATUS_IO_ERROR
+            },
+        }
+    }
+
+    // Syncs the files `names`, which may all be one: nothing's kept of them once it worked for each.
+    // Where a sync failed, all that's kept of them is to be written again, as nothing says what of it the
+    // disk has. One that isn't there any more has nothing to sync.
+    fn sync_files(mut self, names: List<String>) -> i32 {
+        for name in names {
+            if let why = self.kept.why_lost(name) {
+                self.failure = some(why)
+                return STATUS_IO_ERROR
             }
         }
+        for name in names { self.busy.insert(name.copy()) }
+        let status = self.sync_busy(names)
+        self.busy.clear()
+        return status
+    }
+
+    fn sync_busy(mut self, names: List<String>) -> i32 {
+        var status = STATUS_OK
+        for name in names {
+            if self.kept.was_closed(name) {
+                status = self.rewrite(names)
+                break
+            }
+        }
+        for name in names {
+            if status != STATUS_OK { break }
+            let said = self.sync_file(name)
+            if said == STATUS_NOT_FOUND {
+                self.kept.gone(name)
+            } else if said != STATUS_OK {
+                self.kept.owe(name)
+                status = said
+            }
+        }
+        // One of them may have been closed to make room for another, and have failed then.
+        var lost: String? = none
+        for name in names {
+            if lost == none { lost = self.kept.why_lost(name) }
+        }
+        if let why = lost {
+            for name in names { self.kept.lose(name, why) }
+            if status == STATUS_OK {
+                self.failure = some(why)
+                status = STATUS_IO_ERROR
+            }
+        }
+        if status == STATUS_OK {
+            for name in names { self.kept.forget(name) }
+        }
+        return status
+    }
+
+    // Syncs the files something's kept of that the name `name` may lead to.
+    fn sync_group(mut self, name: String) -> i32 {
+        let names = self.kept.group(name)
+        return self.sync_files(names)
+    }
+
+    // Syncs every file something's kept of.
+    fn sync_kept(mut self) -> i32 {
+        while let name = self.kept.first() {
+            let status = self.sync_group(name)
+            if status != STATUS_OK { return status }
+        }
+        return STATUS_OK
+    }
+
+    // Room to keep `more` bytes: syncs the files first written to till there is. One that can't be opened
+    // for now leaves it to the others.
+    fn make_room(mut self, more: usize) -> i32 {
+        if self.kept.has_room(more) { return STATUS_OK }
+        var why: String? = none
+        for name in self.kept.names() {
+            // It may have gone with one before it.
+            if not self.kept.has(name) { continue }
+            if self.sync_group(name) != STATUS_OK {
+                why = self.failure.take()
+                if self.kept.why_lost(name) != none { break }
+            } else if self.kept.has_room(more) {
+                return STATUS_OK
+            }
+        }
+        self.failure = why
+        return STATUS_IO_ERROR
+    }
+
+    /// Writes again what a failed sync or close may have lost, so it reads as it was written and the
+    /// next sync has it to put on the disk: none, or why it couldn't. Each file is written once, even
+    /// where the disk fails again meanwhile.
+    pub fn mend(mut self) -> String? {
+        var done = Set<String>()
+        for name in self.kept.lost_names() {
+            if done.contains(name) { continue }
+            let names = self.kept.group(name)
+            for n in names {
+                done.insert(n.copy())
+                self.busy.insert(n.copy())
+            }
+            let status = self.rewrite(names)
+            self.busy.clear()
+            if status != STATUS_OK { return some(self.failure.take() ?? "writing {name} again: status {status}") }
+        }
+        return self.kept.why_any_lost()
+    }
+
+    // Writes again what's kept of the files `names`, which may all be one, in the order it was written.
+    fn rewrite(mut self, names: List<String>) -> i32 {
+        // Whether one of them may read as it was before, now or as this stops halfway.
+        var stale = false
+        for name in names {
+            if self.kept.why_lost(name) != none { stale = true }
+            // Before they're written: one may be closed to make room for another, and fail then.
+            self.kept.mending(name)
+        }
+        let writes = self.kept.take_writes(names)
+        var gone = List<String>()
+        var failed: String? = none
+        for w in writes {
+            if gone.contains(w.name) { continue }
+            match self.opened(w.name) {
+                ok(file) => {
+                    stale = true
+                    if let err(e) = file.write_parts([(w.offset, w.bytes.copy())], false) {
+                        self.close(w.name, file)
+                        failed = some("writing {w.name} again at offset {w.offset}: {e}")
+                    } else {
+                        self.keep(w.name, file)
+                    }
+                },
+                err(Unopened.Gone) => gone.push(w.name.copy()),
+                err(Unopened.Away(why)) => failed = some("writing {w.name} again: {why}"),
+            }
+            if failed != none { break }
+        }
+        self.kept.put_back(writes)
+        for name in gone { self.kept.gone(name) }
+        let why = failed else return STATUS_OK
+        for name in names {
+            if stale { self.kept.lose(name, why) }
+            self.kept.close(name)
+            self.kept.owe(name)
+        }
+        self.failure = some(why)
+        return STATUS_IO_ERROR
+    }
+
+    /// The store's plugin says all it has is on the disk. Syncs the files that a sync or a close of
+    /// failed since one worked, and those of the session before this one, whatever the plugin made of it,
+    /// and in a recovery every file read or written: none, or why nobody can say it's all there.
+    pub fn finish(mut self) -> String? {
+        if let why = self.kept.in_doubt() { return some(why) }
+        var status = STATUS_OK
+        if self.recovering {
+            status = self.sync_kept()
+        } else {
+            while let name = self.kept.first_owed() {
+                status = self.sync_group(name)
+                if status != STATUS_OK { break }
+            }
+        }
+        if status != STATUS_OK { return some(self.failure.take() ?? "syncing the store's files: status {status}") }
+        return self.kept.in_doubt()
+    }
+
+    // `file`, open as `name`, kept open, and its `bytes` from `offset`, which are written `again` in a
+    // recovery.
+    fn read_from(mut self, name: String, file: own File, offset: u64, len: usize, again: bool, doing: String) -> List<u8> ! i32 {
+        let bytes = match file.read_part(offset, len) {
+            ok(read) => read,
+            err(e) => {
+                self.let_go(name, file)
+                fail self.file_status(doing, e)
+            },
+        }
+        if not again or bytes.is_empty() {
+            self.keep(name, file)
+            return bytes
+        }
+        let status = self.put(name, file, offset, bytes, "writing again what was read at offset {offset}")
+        if status != STATUS_OK { fail status }
+        return bytes
+    }
+
+    // Writes `bytes` to `file`, open as `name`, at `offset`, and keeps both.
+    fn put(mut self, name: String, file: own File, offset: u64, bytes: List<u8>, doing: String) -> i32 {
+        var parts: List<(u64, List<u8>)> = [(offset, bytes.copy())]
+        if let err(e) = file.write_parts(parts, false) {
+            self.let_go(name, file)
+            return self.file_status(doing, e)
+        }
+        self.keep(name, file)
+        let (_, written) = parts.pop()!
+        if not written.is_empty() { self.kept.put(name, offset, written) }
+        return STATUS_OK
+    }
+
+    // Whether the file `name` lost something in this call: till it's written again, before the next one,
+    // it may read as it was before.
+    fn stale(mut self, name: String) -> bool {
+        if self.kept.is_empty() { return false }
+        for held in self.kept.group(name) {
+            if let why = self.kept.why_lost(held) {
+                self.failure = some(why)
+                return true
+            }
+        }
+        return false
+    }
+
+    // The `len` bytes of the file `name` from `offset`, fewer where it ends first.
+    fn part(mut self, name: String, offset: u64, len: usize, doing: String) -> List<u8> ! i32 {
+        if self.stale(name) { fail STATUS_IO_ERROR }
+        // Once nobody can say what the disk has, writing it again changes nothing.
+        var again = self.recovering and self.kept.in_doubt() == none
+        if again and self.make_room(len) != STATUS_OK {
+            if self.kept.why_any_lost() != none { fail STATUS_IO_ERROR }
+            // Files that can't be opened to write take the room. The store can still be read.
+            let why = self.failure.take() ?? String("no room")
+            self.kept.doubt("the disk may not have what was read of {name}, and nothing counts as recovered until the server restarts: {why}")
+            again = false
+        }
+        if let file = self.open_files.remove(name.copy()) { return try self.read_from(name, file, offset, len, again, doing) }
         let path = sandboxed(self.root, name) else fail STATUS_BAD_ARGUMENT
         let status = self.regular(path, true)
         if status != STATUS_OK { fail status }
         match open(path.copy()) {
-            ok(file) => match file.read_part(offset, len) {
+            ok(file) => return try self.read_from(name, file, offset, len, again, doing),
+            // One that can't be written to, or that another program keeps from it, may still be read.
+            // `finish` tries to write it again.
+            err(_) => match read_part(path, offset, len) {
                 ok(bytes) => {
-                    self.keep(name, file)
+                    if again and not bytes.is_empty() {
+                        self.kept.put(name, offset, bytes.copy())
+                        self.kept.close(name)
+                        self.kept.owe(name)
+                    }
                     return bytes
                 },
-                err(e) => {
-                    self.let_go(name, file)
-                    fail self.file_status(doing, e)
-                },
-            },
-            // One that can't be written to, or that another program keeps from it, may still be read.
-            err(_) => match read_part(path, offset, len) {
-                ok(bytes) => return bytes,
                 err(e) => fail self.file_status(doing, e),
             },
         }
@@ -191,13 +562,14 @@ impl StorageFiles {
 
     pub fn replace(mut self, name: String, bytes: List<u8>) -> i32 {
         if bytes.len() > MAX_BYTES { return STATUS_BUDGET_EXCEEDED }
-        self.evict(name)
+        let cleared = self.clear_way(name)
+        if cleared != STATUS_OK { return cleared }
         let path = sandboxed(self.root, name) else return STATUS_BAD_ARGUMENT
         let status = self.regular(path, false)
         if status != STATUS_OK { return status }
-        let parent = parent_dir(path) ?? self.root.copy()
-        if let err(e) = make_dir_all(parent) { return self.file_status("creating parent directory", e) }
-        let temporary = temp_name(parent)
+        let made = self.make_parent(path)
+        if made != STATUS_OK { return made }
+        let temporary = temp_name(parent_dir(path) ?? self.root.copy())
         if let err(e) = write_temp(temporary, bytes) { return self.file_status("writing replacement file", e) }
         if let err(e) = rename_synced(temporary, path) {
             discard(temporary)
@@ -221,16 +593,11 @@ impl StorageFiles {
     pub fn write_at(mut self, name: String, offset: u64, bytes: List<u8>) -> i32 {
         if bytes.len() > MAX_BYTES { return STATUS_BUDGET_EXCEEDED }
         if not valid_range(offset, bytes.len()) { return STATUS_BAD_ARGUMENT }
-        if let file = self.open_files.remove(name.copy()) {
-            if let err(e) = file.write_parts([(offset, bytes.copy())], false) {
-                if let err(_) = file.close() {}
-                return self.file_status("writing existing file at offset {offset}", e)
-            }
-            self.keep(name, file)
-            return STATUS_OK
-        }
+        let room = self.make_room(bytes.len())
+        if room != STATUS_OK { return room }
+        if let file = self.open_files.remove(name.copy()) { return self.put(name, file, offset, bytes, "writing existing file at offset {offset}") }
         let path = sandboxed(self.root, name) else return STATUS_BAD_ARGUMENT
-        let missing = match kind(path) {
+        let absent = match kind(path) {
             ok(none) => true,
             ok(some(Kind.File)) => false,
             ok(_) => return STATUS_BAD_ARGUMENT,
@@ -239,18 +606,12 @@ impl StorageFiles {
                 return STATUS_IO_ERROR
             },
         }
-        let parent = parent_dir(path) ?? self.root.copy()
-        if let err(e) = make_dir_all(parent) { return self.file_status("creating parent directory", e) }
-        if missing {
+        let made = self.make_parent(path)
+        if made != STATUS_OK { return made }
+        if absent {
+            if self.not_there(name, STATUS_NOT_FOUND) == STATUS_IO_ERROR { return STATUS_IO_ERROR }
             match create_new(path.copy(), 0o600) {
-                ok(file) => {
-                    if let err(e) = file.write_parts([(offset, bytes.copy())], false) {
-                        if let err(_) = file.close() {}
-                        return self.file_status("writing new file at offset {offset}", e)
-                    }
-                    self.keep(name, file)
-                    return STATUS_OK
-                },
+                ok(file) => return self.put(name, file, offset, bytes, "writing new file at offset {offset}"),
                 err(FsError.Exists) => {
                     let status = self.regular(path, true)
                     if status != STATUS_OK { return status }
@@ -258,19 +619,14 @@ impl StorageFiles {
                 err(e) => return self.file_status("creating new file", e),
             }
         }
-        let file = match open(path.copy()) {
-            ok(f) => f,
+        match open(path.copy()) {
+            ok(file) => return self.put(name, file, offset, bytes, "writing existing file at offset {offset}"),
             err(e) => return self.file_status("writing existing file at offset {offset}", e),
         }
-        if let err(e) = file.write_parts([(offset, bytes.copy())], false) {
-            if let err(_) = file.close() {}
-            return self.file_status("writing existing file at offset {offset}", e)
-        }
-        self.keep(name, file)
-        return STATUS_OK
     }
 
     pub fn size(mut self, name: String, out: mut u64) -> i32 {
+        if self.stale(name) { return STATUS_IO_ERROR }
         if let file = self.open_files.remove(name.copy()) {
             match file.metadata() {
                 ok(info) => {
@@ -279,7 +635,7 @@ impl StorageFiles {
                     return STATUS_OK
                 },
                 err(e) => {
-                    if let err(_) = file.close() {}
+                    self.let_go(name, file)
                     return self.file_status("reading file size", e)
                 },
             }
@@ -297,8 +653,10 @@ impl StorageFiles {
     }
 
     pub fn rename(mut self, from: String, to: String) -> i32 {
-        self.evict(from)
-        self.evict(to)
+        for name in [from.copy(), to.copy()] {
+            let cleared = self.clear_way(name)
+            if cleared != STATUS_OK { return cleared }
+        }
         let source = sandboxed(self.root, from) else return STATUS_BAD_ARGUMENT
         let destination = sandboxed(self.root, to) else return STATUS_BAD_ARGUMENT
         let status = self.regular(source, true)
@@ -312,7 +670,8 @@ impl StorageFiles {
     }
 
     pub fn remove(mut self, name: String) -> i32 {
-        self.evict(name)
+        let cleared = self.clear_way(name)
+        if cleared != STATUS_OK { return cleared }
         let path = sandboxed(self.root, name) else return STATUS_BAD_ARGUMENT
         let status = self.regular(path, true)
         if status != STATUS_OK { return status }
@@ -322,34 +681,19 @@ impl StorageFiles {
     }
 
     pub fn sync(mut self, name: String) -> i32 {
-        if let why = self.unsaved.take() {
-            self.failure = some(why)
-            return STATUS_IO_ERROR
-        }
         if name.is_empty() {
             let folder = self.root.copy()
             return self.sync_folder(folder)
         }
-        let path = sandboxed(self.root, name) else return STATUS_BAD_ARGUMENT
-        if let file = self.open_files.remove(name.copy()) {
-            if let err(e) = file.sync() {
-                if let err(_) = file.close() {}
-                return self.file_status("syncing file", e)
-            }
-            self.keep(name, file)
-        } else {
-            let status = self.regular(path, true)
-            if status != STATUS_OK { return status }
-            let file = match open(path.copy()) {
-                ok(f) => f,
-                err(e) => return self.file_status("opening file to sync", e),
-            }
-            if let err(e) = file.sync() {
-                if let err(_) = file.close() {}
-                return self.file_status("syncing file", e)
-            }
-            self.keep(name, file)
+        let path = sandboxed(self.root, name) else return self.not_there(name, STATUS_BAD_ARGUMENT)
+        if not self.open_files.contains(name) {
+            let there = self.regular(path, true)
+            if there != STATUS_OK { return self.not_there(name, there) }
         }
+        var same = self.kept.group(name)
+        if not same.contains(name) { same.push(name.copy()) }
+        let status = self.sync_files(same)
+        if status != STATUS_OK { return status }
         if name.contains("/") {
             var at = path.copy()
             for _ in name.split("/") {

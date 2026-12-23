@@ -53,7 +53,7 @@ Hvis du har lastet opp en programfil uten kjørerettighet, får den rettigheten 
 | `EPERM` | En sikkerhetsregel i for eksempel SELinux, AppArmor eller seccomp-profilen til en container, eller attributtene på filen, hindrer kjøring. |
 | `ETXTBSY` | Filen er fortsatt åpen for skriving, for eksempel under opplasting. |
 
-Hvis barneprosessen avslutter, eller ikke melder at den kjører innen 60 sekunder, etter at den har fått klarsignal, tar den gamle serveren over igjen: den dreper barneprosessen, tar tilbake verdenslåsen, lytter igjen og starter RCON og query-lytteren på nytt. Administrasjonsserveren forblir av til neste omstart. Spillernes tilkoblinger var allerede gått videre i barneprosessen, og den gamle serveren kan ikke fortsette derfra, så de lukkes, og spillerne kan koble til igjen med en gang. Når supervisoren holder tilkoblingene ([Spillere gjennom et krasj](#players-through-a-crash)), lukkes de ikke: den holder spillerne som ved et krasj, og den gamle serveren konfigurerer dem på nytt og logger dem inn. Konsollen sier hvorfor på en linje som begynner med `**** RESTART FAILED after the new process took over`.
+Hvis barneprosessen avslutter, eller ikke melder at den kjører innen 60 sekunder, etter at den har fått klarsignal, tar den gamle serveren over igjen: den dreper barneprosessen, tar tilbake verdenslåsen, lytter igjen og starter RCON og query-lytteren på nytt. Administrasjonsserveren forblir av til neste omstart. Spillernes tilkoblinger var allerede gått videre i barneprosessen, og den gamle serveren kan ikke fortsette derfra, så de lukkes, og spillerne kan koble til igjen med en gang. Når supervisoren holder tilkoblingene ([Spillere gjennom et krasj](#players-through-a-crash)), lukkes de ikke: den holder spillerne som ved et krasj, og den gamle serveren konfigurerer dem på nytt og logger dem inn. Bare tilkoblingene til spillere som får protokollversjonen oversatt av en plugin, lukkes. Konsollen sier hvorfor på en linje som begynner med `**** RESTART FAILED after the new process took over`.
 
 Når den gamle serveren har sluppet taket, avslutter den enten, eller blir en holder (se under) hvis det som startet Calcite, venter på akkurat denne prosessen. Den nye prosessen fortsetter å skrive til den samme `logs/latest.log`. En ny versjon som krasjer etter at den har meldt at den kjører, er et krasj som alle andre: se [Spillere gjennom et krasj](#players-through-a-crash).
 
@@ -477,6 +477,7 @@ Noen tilkoblinger kan ikke holdes, fordi klienten er midt i noe som ikke kan sta
 | I spillet | Holdt på vent, deretter logget inn igjen |
 | Logger inn eller konfigurerer, serveren har ikke svart ennå | Gis til den nye serveren som en ny tilkobling |
 | Logger inn eller konfigurerer, serveren har svart | Får `crash-message-rejoin` og lukkes. Spilleren kan koble til igjen med en gang |
+| Gjennom en plugin som oversetter protokollversjonen til klienten, serveren har svart | Lukkes uten melding, fordi supervisoren ikke kjenner pakkene i den versjonen. Spilleren kan koble til igjen med en gang |
 | Ping fra serverlisten | Besvares med den siste statusen serveren sendte, så lenge ingen server er oppe |
 | Kobler til mens ingen server er oppe | Venter på innloggingsskjermen i klienten til serveren er oppe |
 
@@ -484,7 +485,7 @@ Hvis serveren krasjer `crash-loop-limit` ganger og blir stående stoppet, får a
 
 Et heng teller også som et krasj. Hengvakten dreper en server som henger, etter `crash-hang-seconds`, 25 som standard. Klientene har ikke hørt noe fra serveren på så lang tid, og de gir opp etter 30 sekunder, så hold verdien under 28.
 
-Hvis den nye prosessen i en hot restart dør etter at den har tatt over spillerne, holder supervisoren dem på samme måte, og den gamle serveren, som tar over igjen, konfigurerer dem på nytt og logger dem inn.
+Hvis den nye prosessen i en hot restart dør etter at den har tatt over spillerne, holder supervisoren dem på samme måte, og den gamle serveren, som tar over igjen, konfigurerer dem på nytt og logger dem inn. Spillere som får protokollversjonen oversatt av en plugin, kobles fra her også.
 
 ### Krasjløkker {#crash-loops}
 
@@ -529,3 +530,5 @@ Disse står i calcite.properties og leses når serveren starter, og på nytt fø
 ### Docker og systemd {#docker-and-systemd}
 
 Behold `restart: unless-stopped` eller `Restart=on-failure`. Supervisoren håndterer krasj selv. Den avslutter bare når serveren stopper, med serverens status, eller med status 1 når den blir bedt om å stoppe mens den lar serveren stå stoppet. Gi `docker stop` tid til å lagre, som før: `--stop-timeout 60`.
+
+Som Java hever Calcite grensen for åpne filer så langt systemet tillater. Er den fortsatt under 4096, står det en advarsel i loggen når serveren starter. Øk den med `LimitNOFILE=` i systemd-enheten eller med `docker run --ulimit nofile=`.

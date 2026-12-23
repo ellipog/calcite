@@ -53,7 +53,7 @@ A program uploaded without its execute bit gets it back before the restart start
 | `EPERM` | A security policy such as SELinux, AppArmor or a container's seccomp profile, or the file's attributes, forbid running it |
 | `ETXTBSY` | The file is still open for writing, as during an upload |
 
-If the child ends, or doesn't say it's running within 60 seconds, after it was told to go, the old server takes the server back: it kills the child, takes the world lock back, listens again and starts RCON and the query listener again. The management server stays off until the next restart. The players' connections had already gone on in the child, and the old server can't carry on from there, so they're closed and the players can join again at once. With the supervisor holding the connections ([Players through a crash](#players-through-a-crash)), they aren't closed: it holds the players as through a crash, and the old server configures them again and logs them in. The console says why on a line starting `**** RESTART FAILED after the new process took over`.
+If the child ends, or doesn't say it's running within 60 seconds, after it was told to go, the old server takes the server back: it kills the child, takes the world lock back, listens again and starts RCON and the query listener again. The management server stays off until the next restart. The players' connections had already gone on in the child, and the old server can't carry on from there, so they're closed and the players can join again at once. With the supervisor holding the connections ([Players through a crash](#players-through-a-crash)), they aren't closed: it holds the players as through a crash, and the old server configures them again and logs them in. Only those of players whose protocol version a plugin translates are closed. The console says why on a line starting `**** RESTART FAILED after the new process took over`.
 
 After the old server lets go, it either exits or, if it is the process that whatever started Calcite is waiting on, becomes a holder (below). The new process goes on writing the same `logs/latest.log`. A new build that crashes after it has said it's running is a crash like any other: see [Players through a crash](#players-through-a-crash).
 
@@ -477,6 +477,7 @@ Some connections can't be held, because the client is partway into something tha
 | In play | Held, then logged in again |
 | Logging in or configuring, the server hasn't answered yet | Handed to the new server as a new connection |
 | Logging in or configuring, the server has answered | Told `crash-message-rejoin` and closed. The player can join again at once |
+| Through a plugin that translates the client's protocol version, the server has answered | Closed without a message, as the supervisor doesn't know that version's packets. The player can join again at once |
 | Server list ping | Answered from the last status the server sent while no server is up |
 | Connecting while no server is up | Waits, on the client's login screen, until the server is up |
 
@@ -484,7 +485,7 @@ If the server crashes `crash-loop-limit` times and is left stopped, everyone hel
 
 A hang also counts as a crash. The hang guard kills a hung server after `crash-hang-seconds`, 25 by default. Clients have heard nothing from the server for that long, and give up after 30 seconds, so keep it below 28.
 
-If a hot restart's new process dies after it took the players over, the supervisor holds them the same way, and the old server, which takes the server back, configures them again and logs them in.
+If a hot restart's new process dies after it took the players over, the supervisor holds them the same way, and the old server, which takes the server back, configures them again and logs them in. Players whose protocol version a plugin translates are disconnected here too.
 
 ### Crash loops
 
@@ -529,3 +530,5 @@ In calcite.properties, read when the server starts and again before each start a
 ### Docker and systemd
 
 Keep `restart: unless-stopped` or `Restart=on-failure`. The supervisor handles crashes itself. It ends only when the server stops, with the server's status, or with status 1 when it's told to stop while it's left the server stopped. Give `docker stop` time to save, as before: `--stop-timeout 60`.
+
+As Java does, Calcite raises its limit on open files as far as the system lets it. If that's still under 4096, the log warns of it as the server starts. Raise it with `LimitNOFILE=` in the systemd unit, or with `docker run --ulimit nofile=`.

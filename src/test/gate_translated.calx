@@ -1,0 +1,194 @@
+/// Checks what a server behind the gate tells it of a client a plugin translates for, and what
+/// becomes of that client when the server crashes (CAL-2754): it's closed without a byte in a
+/// format it can't read, while one of this version is told to join again, or held.
+module test.gate_translated
+
+import auth.services.{Services}
+import chat.component.{Component}
+import chat.language.{Language}
+import java.uuid.{Uuid}
+import plugin.abi_v1.{AbiHandle, CALL_KIND_FRAME, CALL_KIND_PACKET, DIRECTION_CLIENTBOUND, HANDLE_SUBSCRIPTION, PRIORITY_NORMAL, PROTOCOL_STATE_LOGIN, STATUS_OK}
+import plugin.net_hooks.{FrameOp, NetActions, NetHooks, NetPlugins, body as handshake_body}
+import protocol.codec.{Codec}
+import protocol.configuration.{ClientboundSelectKnownPacks}
+import protocol.handshake.{ClientIntent, ClientIntention}
+import protocol.ids.{PROTOCOL_VERSION}
+import protocol.login.{ClientboundLoginFinished, ServerboundHello, ServerboundLoginAcknowledged}
+import protocol.state.{State}
+import protocol.wire.{Reader}
+import registry.registries.{Registries}
+import server.configuration.{Configuration}
+import server.i18n.{Locale, log_proxy_holding, log_proxy_translated}
+import server.link.{Link}
+import server.network.{LoginSettings, Network, StatusInfo}
+import server.play.{World}
+import server.proxy.{Proxy, Said, offer_of, packet_bytes}
+import server.status.{ServerStatus}
+import std.net.{Conn, Event, Net}
+import std.time.{Instant}
+
+fn check(got: String, want: String, what: String) {
+    if got != want {
+        panic("gate_translated: {what}: got {got}, want {want}")
+    }
+}
+
+// Claims the connections of clients that say they connected to `older`, and answers the end of the
+// login for them, as their version has no answer to it.
+struct Claims {}
+
+impl NetPlugins for Claims {
+    fn call(mut self, plugin: u32, kind: u32, target: u64, connection: u64, input: List<u8>) -> NetActions {
+        _ = plugin
+        _ = connection
+        var out = NetActions()
+        if kind == CALL_KIND_PACKET {
+            var r = Reader.new(input.copy())
+            var p = ClientIntention.read(mut r)!
+            if p.host_name == "older" {
+                out.translate_claim = some((p.protocol_version, 0u32))
+                p.protocol_version = PROTOCOL_VERSION
+                _ = out.replace(handshake_body(p))
+            }
+        } else if kind == CALL_KIND_FRAME and u32.wrap(target & 255) == PROTOCOL_STATE_LOGIN and u32.wrap((target >> 8) & 255) == DIRECTION_CLIENTBOUND {
+            if i32.wrap(target >> 16) == ClientboundLoginFinished.id(State.Login) {
+                out.frame_ops.push(FrameOp.EmitIn(packet_bytes(ServerboundLoginAcknowledged {}, State.Login)))
+            }
+        }
+        return out
+    }
+}
+
+struct Client {
+    conn: Conn
+    codec: Codec
+    // The IDs of the packets it was sent.
+    got: List<i32> = List<i32>()
+    closed: bool = false
+}
+
+struct Both {
+    // The server's and the clients', the gate having its own as it's in another process.
+    net: Net
+    gate: Proxy
+    server: Network
+    clients: List<Client> = List<Client>()
+    up: bool = true
+    steps: usize = 0
+}
+
+impl Both {
+    fn step(mut self) {
+        var events = List<Event>()
+        self.gate.net.poll(1, mut events)
+        for e in events { _ = self.gate.handle(e) }
+        self.gate.tick()
+        for line in self.gate.lines {
+            if self.up {
+                if let offer = offer_of(line) { self.server.gate_offer(offer, 0) }
+            }
+        }
+        self.gate.lines.clear()
+        self.steps += 1
+        if self.up and self.steps % 20 == 0 { self.server.tick(0) }
+        self.net.poll(1, mut events)
+        for e in events {
+            var its = false
+            for i in 0..self.clients.len() {
+                let conn = self.clients[i].conn
+                match e {
+                    Event.Received(c) if c == conn => {
+                        its = true
+                        _ = self.clients[i].codec.read_from(self.net, c)
+                    },
+                    Event.Closed(c) if c == conn => {
+                        its = true
+                        self.clients[i].closed = true
+                    },
+                    _ => {},
+                }
+            }
+            if not its and self.up { _ = self.server.handle(e, 0) }
+        }
+        for i in 0..self.clients.len() {
+            while let body = self.clients[i].codec.next()! {
+                var r = Reader.new(body)
+                self.clients[i].got.push(r.varint()!)
+            }
+        }
+    }
+
+    // Steps till the client at `at` was sent `n` packets.
+    fn wait_got(mut self, at: usize, n: usize, what: String) {
+        let began = unsafe { Instant.now() }
+        while self.clients[at].got.len() < n {
+            assert(unsafe { Instant.now() }.secs_since(began) < 30.0 and not self.clients[at].closed, "gate_translated: {what} never came: {self.clients[at].got}, closed {self.clients[at].closed}")
+            self.step()
+        }
+    }
+
+    // A client of `protocol` that says it connected to `host`, up to the login's end.
+    fn login(mut self, protocol: i32, host: str, name: str) -> usize {
+        let at = self.clients.len()
+        self.clients.push(Client { conn: self.net.connect("127.0.0.1", self.gate.port)!, codec: Codec.new() })
+        self.send(at, packet_bytes(ClientIntention { protocol_version: protocol, host_name: String(host), port: 25565, intention: ClientIntent.Login }, State.Handshake))
+        self.send(at, packet_bytes(ServerboundHello { name: String(name), profile_id: Uuid.new(0, 0) }, State.Login))
+        self.wait_got(at, 1, String("the login's end"))
+        check("{self.clients[at].got[0]}", "{ClientboundLoginFinished.id(State.Login)}", "the first packet {name} was sent")
+        return at
+    }
+
+    fn send(mut self, at: usize, p: own List<u8>) {
+        let wire = self.clients[at].codec.encode(p)!
+        self.net.write(self.clients[at].conn, wire)
+    }
+}
+
+pub fn main() {
+    let net = Net.new()!
+    let status = StatusInfo { enabled: true, status: ServerStatus.starting(Component.literal("A Minecraft Server"), 20, none), motd: "A Minecraft Server" }
+    let settings = LoginSettings { online_mode: false, accepts_transfers: false, compression_threshold: -1, log_ips: true, prevent_proxy_connections: false, velocity_secret: none }
+    let configuration = Configuration.new("calcite", [], [], Registries { synced: [], builtin: [] }, [])
+    var server = Network.new(Link.live(net), status, settings, Language.empty(), Services.offline(), configuration, World.defaults())
+    var hooks = NetHooks()
+    check("{hooks.intercept_handshake(1, AbiHandle.make(HANDLE_SUBSCRIPTION, 0, 1), PRIORITY_NORMAL)}", "{STATUS_OK}", String("the handshake's interception"))
+    hooks.plugins = Claims {}
+    server.set_net_hooks(hooks)
+    var gate = Proxy.open(Net.new()!, String("127.0.0.1"), 0)!
+    server.set_gate(gate.local.copy())
+    gate.server_up()
+    var both = Both { net: net, gate: gate, server: server }
+
+    let native = both.login(PROTOCOL_VERSION, "localhost", "Native")
+    both.send(native, packet_bytes(ServerboundLoginAcknowledged {}, State.Login))
+    let older = both.login(47, "older", "Older")
+    // The server has both in configuration, the older one as its plugin answered for it.
+    for (at, name) in [(native, "Native"), (older, "Older")] {
+        while not both.clients[at].got.contains(ClientboundSelectKnownPacks.id(State.Configuration)) {
+            let have = both.clients[at].got.len()
+            both.wait_got(at, have + 1, "{name}'s configuration")
+        }
+    }
+    for _ in 0..20 { both.step() }
+    both.gate.said.clear()
+    for at in [native, older] { both.clients[at].got.clear() }
+
+    both.up = false
+    both.gate.server_died()
+    let began = unsafe { Instant.now() }
+    while not both.clients[native].closed or not both.clients[older].closed {
+        assert(unsafe { Instant.now() }.secs_since(began) < 30.0, "gate_translated: still open after the crash: Native {not both.clients[native].closed}, Older {not both.clients[older].closed}")
+        both.step()
+    }
+    check("{both.clients[native].got.len()}", "1", String("how many packets Native was sent at the crash, that say why"))
+    check("{both.clients[older].got}", "[]", String("what Older was sent at the crash"))
+    var said = List<String>()
+    for s in both.gate.said {
+        match s {
+            Said.Info(text) => said.push(text.copy()),
+            Said.Warn(text) => said.push(text.copy()),
+        }
+    }
+    check(said.join("|"), "{log_proxy_holding(Locale.En, 0, 1)}|{log_proxy_translated(Locale.En, 1)}", String("what the gate says"))
+    println("ok")
+}
