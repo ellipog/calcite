@@ -360,6 +360,9 @@ const CHUNK_EPOCH: u8 = 76
 // What a plugin's data folder call came to, kept as `PLUGIN_PLAYER_FILE` is, apart from what comes
 // in order (CAL-2839).
 const PLUGIN_DATA_FOLDER: u8 = 78
+// That a flush the server waited for, `save-all flush`, couldn't save everything, as on a full disk.
+// None is kept of one that could, so a log without any replays as one where each did (CAL-3007).
+const FLUSH_FAILED: u8 = 79
 
 // The most characters what a data folder call asks may be: a plugin's ID and two paths.
 const MAX_FOLDER_CALL: i32 = 2048
@@ -371,6 +374,7 @@ const ADOPTION_STAGE_PLAYERS: u8 = 1
 const ADOPTION_STAGE_CANCELLED_BREAK: u8 = 6
 const ADOPTION_STAGE_KEPT_ENTITIES: u8 = 7
 const ADOPTION_STAGE_LOGIN_WAIVER: u8 = 8
+const ADOPTION_STAGE_HANDSHAKE: u8 = 9
 
 // Staging and joining ask for files and can be separated by ordinary
 // worker inputs. Keep the calls in the stream, not in a startup snapshot.
@@ -393,8 +397,8 @@ fn read_adoption(r: mut Reader) -> AdoptionStep ! DecodeError {
     let tag = try r.u8()
     let step = match tag {
         0 => AdoptionStep.Counts(try r.i32(), u64.wrap(try r.i64()), u64.wrap(try r.i64())),
-        ADOPTION_STAGE_PLAYERS | ADOPTION_STAGE_CANCELLED_BREAK | ADOPTION_STAGE_KEPT_ENTITIES | ADOPTION_STAGE_LOGIN_WAIVER => {
-            let format = if tag == ADOPTION_STAGE_LOGIN_WAIVER { 11 } else if tag == ADOPTION_STAGE_KEPT_ENTITIES { 10 } else if tag == ADOPTION_STAGE_CANCELLED_BREAK { 9 } else { 8 }
+        ADOPTION_STAGE_PLAYERS | ADOPTION_STAGE_CANCELLED_BREAK | ADOPTION_STAGE_KEPT_ENTITIES | ADOPTION_STAGE_LOGIN_WAIVER | ADOPTION_STAGE_HANDSHAKE => {
+            let format = if tag == ADOPTION_STAGE_HANDSHAKE { 12 } else if tag == ADOPTION_STAGE_LOGIN_WAIVER { 11 } else if tag == ADOPTION_STAGE_KEPT_ENTITIES { 10 } else if tag == ADOPTION_STAGE_CANCELLED_BREAK { 9 } else { 8 }
             let now = u64.wrap(try r.i64())
             var players = List<HandedPlayer>()
             let n = try r.count(100000)
@@ -407,6 +411,9 @@ fn read_adoption(r: mut Reader) -> AdoptionStep ! DecodeError {
             }
             if tag == ADOPTION_STAGE_LOGIN_WAIVER and not players.any(|p| p.waived != 0) {
                 fail DecodeError { message: "missing login waiver" }
+            }
+            if tag == ADOPTION_STAGE_HANDSHAKE and not players.any(|p| p.claim != none) {
+                fail DecodeError { message: "missing handshake" }
             }
             AdoptionStep.Stage(now, players)
         },
@@ -520,6 +527,7 @@ pub fn kind_name(tag: u8) -> String {
         WORLD_UNLOAD => String("settled a dynamic world unload"),
         WORLD_LIFECYCLE => String("started a dynamic world lifecycle request"),
         WORLD_LIFECYCLE_DONE => String("settled a dynamic world lifecycle request"),
+        FLUSH_FAILED => String("waited for a save that failed"),
         _ => "did something this build doesn't know ({tag})",
     }
 }
@@ -961,12 +969,13 @@ impl Link {
             AdoptionStep.Stage(now, players) => {
                 // Each Stage tag names a player format, so an older replay refuses state it can't restore.
                 let queued = players.any(|p| not p.kept_entities.is_empty())
+                let translated = players.any(|p| p.claim != none)
                 let waived = players.any(|p| p.waived != 0)
                 let guarded = players.any(|p| p.digging.stop_cancelled)
-                w.u8(if waived { ADOPTION_STAGE_LOGIN_WAIVER } else if queued { ADOPTION_STAGE_KEPT_ENTITIES } else if guarded { ADOPTION_STAGE_CANCELLED_BREAK } else { ADOPTION_STAGE_PLAYERS })
+                w.u8(if translated { ADOPTION_STAGE_HANDSHAKE } else if waived { ADOPTION_STAGE_LOGIN_WAIVER } else if queued { ADOPTION_STAGE_KEPT_ENTITIES } else if guarded { ADOPTION_STAGE_CANCELLED_BREAK } else { ADOPTION_STAGE_PLAYERS })
                 w.i64(i64.wrap(now))
                 w.count(players.len())
-                for p in players { p.write_stage(mut w, if waived { 11 } else if queued { 10 } else if guarded { 9 } else { 8 }) }
+                for p in players { p.write_stage(mut w, if translated { 12 } else if waived { 11 } else if queued { 10 } else if guarded { 9 } else { 8 }) }
             },
             AdoptionStep.Check => w.u8(2),
             AdoptionStep.Go(now, changes, behind, locale, auto) => {
@@ -1520,6 +1529,16 @@ impl Link {
         write_entries(mut w, lines)
         write_entries(mut w, made)
         self.put(WITHDRAWN, w)
+    }
+
+    /// Whether a flush the server waited for saved everything, as `worked` says: recorded where it
+    /// didn't, and a replay, which writes nothing, gives what the recording's came to (CAL-3007).
+    pub fn flushed(mut self, worked: bool) -> bool {
+        if self.recording() and not worked { self.put(FLUSH_FAILED, Writer.new()) }
+        if not self.replaying() { return worked }
+        if self.stopped != none or self.inputs.is_empty() or self.inputs[0].tag != FLUSH_FAILED { return true }
+        _ = self.inputs.pop_first()
+        return false
     }
 
     /// Records what one of the saver's saves logged, as the server is handed it, if it logged
@@ -3187,7 +3206,7 @@ fn read_fetched_starts(r: mut Reader) -> (usize, ChunkPos, Tag?) ! DecodeError {
 // Whether a record of the kind `tag` is something the server asked for as it handled what it
 // was handed, rather than what its loop hands it.
 fn asked(tag: u8) -> bool {
-    return tag == READ or tag == PEER or tag == RANDOM or tag == KEY or tag == DONE or tag == RESPONSE or tag == WORLD or tag == FILE or tag == ENTITY_FOLDERS or tag == JSON_FILE or tag == STARTS or tag == SAVED_POIS or tag == LIGHT_WAITED or tag == ANSWERS or tag == FETCHED_STARTS or tag == ADOPTED or tag == PLUGIN_IO or tag == CHUNK_EPOCH or tag == TERRAIN_SETTLED or tag == MOB_AI_SETTLED or tag == WORLDGEN_LOCATE or tag == WORLD_OPEN or tag == WORLD_UNLOAD or tag == WORLD_LIFECYCLE or tag == WORLD_LIFECYCLE_DONE or tag == AUTH_COMPLETION or tag == AUTH_LOGIN
+    return tag == READ or tag == PEER or tag == RANDOM or tag == KEY or tag == DONE or tag == RESPONSE or tag == WORLD or tag == FILE or tag == ENTITY_FOLDERS or tag == JSON_FILE or tag == STARTS or tag == SAVED_POIS or tag == LIGHT_WAITED or tag == ANSWERS or tag == FETCHED_STARTS or tag == ADOPTED or tag == PLUGIN_IO or tag == CHUNK_EPOCH or tag == TERRAIN_SETTLED or tag == MOB_AI_SETTLED or tag == WORLDGEN_LOCATE or tag == WORLD_OPEN or tag == WORLD_UNLOAD or tag == WORLD_LIFECYCLE or tag == WORLD_LIFECYCLE_DONE or tag == AUTH_COMPLETION or tag == AUTH_LOGIN or tag == FLUSH_FAILED
 }
 
 fn read_locate_answer(r: mut Reader) -> LocateAnswer ! DecodeError {
