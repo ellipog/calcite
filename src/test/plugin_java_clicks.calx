@@ -6,7 +6,7 @@ module test.plugin_java_clicks
 
 import world.digging.{ABORT_DESTROY_BLOCK, RELEASE_USE_ITEM, START_DESTROY_BLOCK}
 import world.pos.{BlockPos}
-import protocol.play.{ON_GROUND, ServerboundClientTickEnd, ServerboundInteract, ServerboundMovePlayerPos, ServerboundMovePlayerRot, ServerboundPlayerAction, ServerboundPunch, ServerboundUseItemOn}
+import protocol.play.{ON_GROUND, ServerboundClientTickEnd, ServerboundContainerClose, ServerboundInteract, ServerboundMovePlayerPos, ServerboundMovePlayerRot, ServerboundPlayerAction, ServerboundPlayerInput, ServerboundPunch, ServerboundUseItemOn}
 import protocol.state.{State}
 import std.fs.{make_dir_all, remove_dir_all, temp_dir, write}
 import std.path.{join}
@@ -16,7 +16,7 @@ import test.support.java_events.{heard_events, listener}
 import test.support.java_server.{Server, convert}
 import test.support.plugin_compiler.{has_wasm_ld, test_calx}
 
-const HEARD: [(str, str); 8] = [
+const HEARD: [(str, str); 10] = [
     ("org/bukkit/event/player/PlayerInteractEvent", "getAction:Lorg/bukkit/event/block/Action; getHand:Lorg/bukkit/inventory/EquipmentSlot; hasBlock:Z getBlockFace:Lorg/bukkit/block/BlockFace; useInteractedBlock:Lorg/bukkit/event/Event$Result; useItemInHand:Lorg/bukkit/event/Event$Result; isCancelled:Z getInteractionPoint:Lorg/bukkit/Location;"),
     ("org/bukkit/event/block/BlockDamageEvent", "getBlockFace:Lorg/bukkit/block/BlockFace; getInstaBreak:Z isCancelled:Z"),
     ("org/bukkit/event/block/BlockBreakEvent", "isDropItems:Z"),
@@ -25,6 +25,8 @@ const HEARD: [(str, str); 8] = [
     ("org/bukkit/event/player/PlayerInteractEntityEvent", "getHand:Lorg/bukkit/inventory/EquipmentSlot;"),
     ("org/bukkit/event/player/PlayerInteractAtEntityEvent", "getHand:Lorg/bukkit/inventory/EquipmentSlot; getClickedPosition:Lorg/bukkit/util/Vector;"),
     ("io/papermc/paper/event/player/PlayerStopUsingItemEvent", "getItem:Lorg/bukkit/inventory/ItemStack; getTicksHeldFor:I"),
+    ("org/bukkit/event/block/BlockPlaceEvent", "getHand:Lorg/bukkit/inventory/EquipmentSlot;"),
+    ("org/bukkit/event/inventory/InventoryOpenEvent", "isCancelled:Z"),
 ]
 
 const MAIN: str = #"
@@ -110,6 +112,7 @@ const AIR: str = "PlayerInteractEvent LEFT_CLICK_AIR HAND false SOUTH DENY DEFAU
 const USES: str = "PlayerInteractEvent RIGHT_CLICK_BLOCK HAND true WEST ALLOW DEFAULT false Location\{world=CraftWorld\{key=minecraft:overworld\},x=2.0,y=101.5,z=0.5,pitch=0.0,yaw=0.0\}"
 const USES_OTHER: str = "PlayerInteractEvent RIGHT_CLICK_BLOCK OFF_HAND true WEST ALLOW DEFAULT false Location\{world=CraftWorld\{key=minecraft:overworld\},x=2.0,y=101.5,z=0.5,pitch=0.0,yaw=0.0\}"
 const BREAK: str = "BlockBreakEvent true"
+const OPENS: str = "InventoryOpenEvent false"
 const LETS_GO: str = "BlockDamageAbortEvent ItemStack\{AIR x 0\}"
 
 // The block at eye height in front of Ann, clicked as a client does it: it starts to dig and swings,
@@ -274,11 +277,53 @@ pub fn main() {
     s.rig.send(ann, use_item(14, -90.0, 0.0))
     heard_events(mut s, "clicks", ["PlayerInteractEvent RIGHT_CLICK_AIR HAND false SOUTH DENY DEFAULT true null"], "the air with a stick")
 
+    // A chest opens for a click with one hand, also with a stick, and for one who sneaks with empty hands. With a
+    // stick it stays shut for them, and the client tries the other hand.
+    s.rig.console("setblock 2 101 0 chest[facing=west]")
+    var sequence = 20
+    for (item, sneaks, wanted, what) in [("air", false, [USES, OPENS], "a chest"), ("stick", false, [USES, OPENS], "a chest with a stick"), ("air", true, [USES, OPENS], "a chest, sneaking"), ("stick", true, [USES, USES_OTHER], "a chest with a stick, sneaking")] {
+        s.rig.console("item replace entity Ann weapon.mainhand with {item}")
+        s.rig.send(ann, packet(ServerboundPlayerInput { flags: if sneaks { 32u8 } else { 0u8 } }, State.Play))
+        s.rig.tick_n(2)
+        s.listen()
+        s.log.clear()
+        s.rig.send(ann, on_block(0, sequence))
+        if sneaks and item == "stick" {
+            s.rig.send(ann, use_item(sequence + 1, -90.0, 0.0))
+            s.rig.send(ann, on_block(1, sequence + 2))
+        }
+        sequence += 3
+        heard_events(mut s, "clicks", wanted.to_list(), what)
+        let window = s.rig.clients[ann].container
+        s.rig.send(ann, packet(ServerboundContainerClose { container_id: window }, State.Play))
+        s.rig.send(ann, packet(ServerboundPlayerInput { flags: 0u8 }, State.Play))
+        s.rig.tick_n(2)
+    }
+    // The hand that places a block is the only one that clicks.
+    s.rig.console("setblock 2 101 0 stone")
+    s.rig.console("item replace entity Ann weapon.offhand with dirt 5")
+    for (item, wanted, what) in [("dirt 5", [USES, "BlockPlaceEvent HAND"].to_list(), "dirt in both hands"), ("stick", [USES, USES_OTHER, "BlockPlaceEvent OFF_HAND"].to_list(), "dirt in the other hand")] {
+        s.rig.console("setblock 1 101 0 air")
+        s.rig.console("item replace entity Ann weapon.mainhand with {item}")
+        s.rig.tick_n(2)
+        s.listen()
+        s.log.clear()
+        s.rig.send(ann, on_block(0, sequence))
+        if item == "stick" {
+            s.rig.send(ann, use_item(sequence + 1, -90.0, 0.0))
+            s.rig.send(ann, on_block(1, sequence + 2))
+        }
+        sequence += 3
+        heard_events(mut s, "clicks", wanted, what)
+    }
+    for at in ["1 101 0", "2 101 0"] { s.rig.console("setblock {at} air") }
+    s.rig.console("item replace entity Ann weapon.offhand with air")
+
     // A shield is let go of, and says for how long it was held.
     s.rig.console("item replace entity Ann weapon.mainhand with shield")
     s.rig.tick_n(2)
     s.log.clear()
-    s.rig.send(ann, use_item(15, -90.0, 0.0))
+    s.rig.send(ann, use_item(sequence, -90.0, 0.0))
     s.rig.tick_n(10)
     s.rig.send(ann, packet(ServerboundPlayerAction { action: RELEASE_USE_ITEM, pos: BlockPos { x: 0, y: 0, z: 0 }, direction: 0u8, sequence: 0 }, State.Play))
     s.rig.tick_n(3)
