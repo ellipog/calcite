@@ -445,3 +445,22 @@ int32_t calcite_v1_container_revision(uint64_t ctx, int64_t container, int64_t* 
 | `container` | `i64` | Tallet til beholderen. |
 
 Resultat: `i64`. Et tall som vokser for hver endring.
+
+## item_upgrade
+
+En gjenstandsstabel som en eldre versjon av Minecraft lagret, slik denne lagrer den. `bad_argument` for en som ikke kan leses.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 338 | 1.21 | region, global, worldgen, net, storage, server | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_item_upgrade(uint64_t ctx, const uint8_t* item_ptr, size_t item_len, int32_t version, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `item` | `bytes` | Gjenstandsstabelen som NBT, i den formen den versjonen hadde. |
+| `version` | `i32` | Dataversjonen til den versjonen, for eksempel 3700 for 1.20.4. |
+
+Resultat: `bytes`. Gjenstandsstabelen som NBT.

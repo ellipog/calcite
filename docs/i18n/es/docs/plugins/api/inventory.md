@@ -445,3 +445,22 @@ int32_t calcite_v1_container_revision(uint64_t ctx, int64_t container, int64_t* 
 | `container` | `i64` | Su número. |
 
 Resultado: `i64`. Un número que crece con cada cambio.
+
+## item_upgrade
+
+Una pila de objetos que guardó una versión anterior de Minecraft, tal como la guarda esta. `bad_argument` para una que no se puede leer.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 338 | 1.21 | region, global, worldgen, net, storage, server | ninguna | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_item_upgrade(uint64_t ctx, const uint8_t* item_ptr, size_t item_len, int32_t version, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `item` | `bytes` | La pila de objetos como NBT, con la forma que tenía en esa versión. |
+| `version` | `i32` | La versión de datos de esa versión, como 3700 para 1.20.4. |
+
+Resultado: `bytes`. La pila de objetos como NBT.

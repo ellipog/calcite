@@ -445,3 +445,22 @@ int32_t calcite_v1_container_revision(uint64_t ctx, int64_t container, int64_t* 
 | `container` | `i64` | 它的编号。 |
 
 结果： `i64`. 每次变化都会增大的数字。
+
+## item_upgrade
+
+把旧版 Minecraft 保存的物品堆转换为当前版本保存的形式。无法读取时返回 `bad_argument`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 338 | 1.21 | region, global, worldgen, net, storage, server | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_item_upgrade(uint64_t ctx, const uint8_t* item_ptr, size_t item_len, int32_t version, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `item` | `bytes` | NBT 形式的物品堆，采用该版本的结构。 |
+| `version` | `i32` | 该版本的数据版本，例如 1.20.4 为 3700。 |
+
+结果： `bytes`. NBT 形式的物品堆。

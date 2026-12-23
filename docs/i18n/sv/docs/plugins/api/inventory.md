@@ -445,3 +445,22 @@ int32_t calcite_v1_container_revision(uint64_t ctx, int64_t container, int64_t* 
 | `container` | `i64` | Behållarens tal. |
 
 Resultat: `i64`. Ett tal som växer med varje ändring.
+
+## item_upgrade
+
+En föremålsstapel som en äldre version av Minecraft sparade, så som den här sparar den. `bad_argument` för en som inte kan läsas.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 338 | 1.21 | region, global, worldgen, net, storage, server | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_item_upgrade(uint64_t ctx, const uint8_t* item_ptr, size_t item_len, int32_t version, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `item` | `bytes` | Föremålsstapeln som NBT, i den form den versionen hade. |
+| `version` | `i32` | Den versionens dataversion, till exempel 3700 för 1.20.4. |
+
+Resultat: `bytes`. Föremålsstapeln som NBT.

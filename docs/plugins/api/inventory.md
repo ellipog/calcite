@@ -445,3 +445,22 @@ int32_t calcite_v1_container_revision(uint64_t ctx, int64_t container, int64_t* 
 | `container` | `i64` | Its number. |
 
 Result: `i64`. A number that grows with each change.
+
+## item_upgrade
+
+An item stack an older version of Minecraft saved, as this one saves it. `bad_argument` for one that can't be read.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 338 | 1.21 | region, global, worldgen, net, storage, server | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_item_upgrade(uint64_t ctx, const uint8_t* item_ptr, size_t item_len, int32_t version, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `item` | `bytes` | The item stack as NBT, in the shape that version had. |
+| `version` | `i32` | That version's data version, such as 3700 for 1.20.4. |
+
+Result: `bytes`. The item stack as NBT.
