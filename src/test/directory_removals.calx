@@ -6,11 +6,11 @@ module test.directory_removals
 // has removed anything, after the store opens again, and in a catalog from before the notes. An
 // image another listing still shows, or one approved again since, keeps its file. One taken down while
 // it's on its way from the WebDAV store isn't served or cached (CAL-2114). The bytes of a
-// release taken down go the same way (CAL-2758). The service's own part, trying at start, is in
-// directory_media_e2e.
+// release taken down go the same way (CAL-2758), and so does the part an upload that failed left
+// behind (CAL-2770). The service's own part, trying at start, is in directory_media_e2e.
 
 import directory.blob_cache.{CachedBlobs, MediaFetcher}
-import directory.blobs.{MediaCopy, MediaPlace}
+import directory.blobs.{BlobError, MediaCopy, MediaPlace}
 import directory.media.{Intake, MediaKind, MediaLimits, take_image}
 import directory.public_blobs.{PublicBlobs}
 import directory.remote_blobs.{Credentials, RemoteBlobs}
@@ -234,7 +234,11 @@ fn still_shown() {
     write(away.copy(), [1u8].to_list())!
     check(removed(store, "other", shared) and owed(dir.copy()) == "{shared.sha256} 0 0", "owed once no listing shows it")
     approved(store, "sample", MediaKind.Gallery, shared)
-    check(owed(dir.copy()) == "", "approved again, it's owed no more: {owed(dir.copy())}")
+    // The file was still there, so what's left is the part it was sent again in.
+    check(owed(dir.copy()) == "{shared.sha256}.{shared.ty.ext()} 0 0", "approved again, it's owed no more: {owed(dir.copy())}")
+    remove_file(away.copy())!
+    check(tried(store, NOW) == "" and owed(dir.copy()) == "" and exists(shared_file.copy()), "the part goes, and the image stays: {owed(dir.copy())}")
+    write(away.copy(), [1u8].to_list())!
 
     // An icon another took the place of, and then back.
     let first = image(MediaKind.Icon, 61)
@@ -244,7 +248,9 @@ fn still_shown() {
     check(owed(dir.copy()) == "{first.sha256} 0 0", "the replaced icon's file is owed: {owed(dir.copy())}")
     check(tried(store, NOW) == AWAY and exists(media_file(fake.root.copy(), first)), "and still there")
     approved(store, "sample", MediaKind.Icon, first)
-    check(owed(dir.copy()) == "{second.sha256} 0 0", "now the other one's: {owed(dir.copy())}")
+    let part = "{first.sha256}.{first.ty.ext()}"
+    let now = if part < second.sha256 { "{part} 0 0, {second.sha256} 0 0" } else { "{second.sha256} 0 0, {part} 0 0" }
+    check(owed(dir.copy()) == now, "now the other one's, and the part this one was sent in: {owed(dir.copy())}")
 
     remove_file(away)!
     // A store from before the notes doesn't take one away when it approves an image again.
@@ -253,10 +259,11 @@ fn still_shown() {
     check(tried(store, NOW) == "" and owed(dir.copy()) == "", "nothing's left to do: {owed(dir.copy())}")
     var removals: List<String> = []
     for line in requests(mut fake) {
-        if line.starts_with("DELETE ") {
+        if line.starts_with("DELETE /dav/media/") {
             removals.push(line.copy())
         }
     }
+    check(not exists("{fake.root}/incoming/{part}.part"), "the part is gone")
     check(removals == ["DELETE /dav/media/{second.sha256}.{second.ty.ext()} anonymous"], "only the icon no listing shows is removed: {removals}")
     check(read(shared_file.copy())! == shared.bytes and read(media_file(fake.root.copy(), first))! == first.bytes, "the shown images are still there")
 
@@ -424,6 +431,94 @@ fn release() {
     println("ok release")
 }
 
+// The part a file is sent to the remote store in, when the upload fails and so does the removal
+// of its part. It's owed a removal of its own, so it goes also when the file is never sent again.
+fn parts() {
+    let dir = temp_dir()!
+    let cut = start("cut", String())
+    let before = open_on(dir.copy(), cut.base.copy())
+    owned(before, "sample")
+    let photo = image(MediaKind.Gallery, 100)
+    let ext = photo.ty.ext()
+    pending(before, "sample", MediaKind.Gallery, photo)
+    before.close()!
+    let nowhere = open_on(dir.copy(), String(NOWHERE))
+    check(not sent(nowhere, "sample", photo) and state(nowhere, "sample", photo) == "pending", "an approval while the remote store can't be reached")
+    check(owed(dir.copy()) == "{photo.sha256} 0 0, {photo.sha256}.{ext} 0 0", "its part was noted before it was sent: {owed(dir.copy())}")
+    nowhere.close()!
+
+    let store = open_on(dir.copy(), cut.base.copy())
+    check(tried(store, NOW) == "" and owed(dir.copy()) == "", "nothing of it is there: {owed(dir.copy())}")
+    let away = "{cut.root}/fail-delete"
+    write(away.copy(), [1u8].to_list())!
+    let left = "{cut.root}/incoming/{photo.sha256}.{ext}.part"
+    check(not sent(store, "sample", photo) and exists(left.copy()), "an upload cut off leaves its part")
+    let row = "{photo.sha256}.{ext}"
+    check(owed(dir.copy()) == "{photo.sha256} 0 0, {row} 0 0", "its removal is owed: {owed(dir.copy())}")
+    check(tried(store, NOW) == AWAY and exists(left.copy()), "and fails while the remote store is away")
+    remove_file(away.copy())!
+    let accepting = "{cut.root}/late-delete"
+    write(accepting.copy(), [1u8].to_list())!
+    check(tried(store, NOW + 7200) == "the file is still there after its removal" and exists(left.copy()), "a DELETE accepted and not done isn't taken for done")
+    check(owed(dir.copy()).starts_with("{row} "), "only the part is still owed: {owed(dir.copy())}")
+    remove_file(accepting)!
+    check(tried(store, NOW + 86400) == "" and not exists(left) and owed(dir.copy()) == "", "the part goes, and the image wasn't sent again: {owed(dir.copy())}")
+
+    // A release's, after a restart.
+    make_dir_all("{dir}/keys")!
+    let signer = loaded("{dir}/keys", 7, "online-1", key_list(1, 1, NOW - 100, 90, [online(7, "online-1", NOW + 2592000)]), NOW)
+    let r = staged(store, upload("sample", "1.1.0", "cut off"), account(ALICE))
+    check(store.decide(r.copy(), Decision.ManuallyApproved, false, admin(), NOW)!, "approved")
+    write(away.copy(), [1u8].to_list())!
+    check(match store.publish(r.sha256, signer, NOW) { err(StoreError.Blobs(BlobError.Status(500))) => true, _ => false }, "its upload is cut off")
+    let bundle = "{cut.root}/incoming/{r.sha256}.calcite.part"
+    check(exists(bundle.copy()) and owed(dir.copy()) == "{r.sha256}.calcite 0 0", "its part is owed: {owed(dir.copy())}")
+    store.close()!
+    remove_file(away)!
+    let again = open_on(dir.copy(), cut.base.copy())
+    check(tried(again, NOW) == "" and not exists(bundle) and owed(dir.copy()) == "", "and goes after a restart: {owed(dir.copy())}")
+    check(exists("{dir}/store/staging/{r.sha256}.calcite"), "the staged release stays")
+    again.close()!
+    _ = finish(cut)
+
+    // An image that's public already is sent again for another listing. Its part goes, not its file.
+    let fake = start("fail-delete", String())
+    let shared = open_on(dir.copy(), fake.base.copy())
+    owned(shared, "other")
+    check(sent(shared, "sample", photo) and owed(dir.copy()) == "", "stored, with nothing owed: {owed(dir.copy())}")
+    write("{fake.root}/fail-delete", [1u8].to_list())!
+    approved(shared, "other", MediaKind.Gallery, photo)
+    let second = "{fake.root}/incoming/{photo.sha256}.{ext}.part"
+    check(exists(second.copy()) and owed(dir.copy()) == "{row} 0 0", "the second one's part is owed: {owed(dir.copy())}")
+    remove_file("{fake.root}/fail-delete")!
+    check(tried(shared, NOW) == "" and not exists(second.copy()) and owed(dir.copy()) == "", "and goes: {owed(dir.copy())}")
+    check(read(media_file(fake.root.copy(), photo))! == photo.bytes, "the image stays")
+
+    // One sent again while its part's removal is still owed takes the part with it.
+    write("{fake.root}/fail-delete", [1u8].to_list())!
+    owned(shared, "third")
+    approved(shared, "third", MediaKind.Gallery, photo)
+    check(exists(second.copy()) and owed(dir.copy()) == "{row} 0 0", "the third one's part is owed: {owed(dir.copy())}")
+    remove_file("{fake.root}/fail-delete")!
+    owned(shared, "fourth")
+    approved(shared, "fourth", MediaKind.Gallery, photo)
+    check(not exists(second) and owed(dir.copy()) == "", "and gone once it's sent again: {owed(dir.copy())}")
+    check(read(media_file(fake.root.copy(), photo))! == photo.bytes, "with the image still there")
+    shared.close()!
+    _ = finish(fake)
+    remove_dir_all(dir)!
+    println("ok parts")
+}
+
+// Whether approving the pending image `of` could store its file.
+fn sent(store: DirectoryStore, id: str, of: Intake) -> bool {
+    return match store.decide_media(String(id), of.sha256.copy(), true, none, admin(), NOW) {
+        ok(done) => done,
+        err(StoreError.Blobs(_)) => false,
+        err(_) => panic("another error"),
+    }
+}
+
 fn taken_off(store: DirectoryStore, r: Review) -> bool {
     return store.take_down(r.sha256, admin(), String("Malware"), NOW)!
 }
@@ -496,6 +591,7 @@ pub fn main() {
     older_catalog()
     one_outage()
     release()
+    parts()
     many()
     on_its_way()
     println("ok")
