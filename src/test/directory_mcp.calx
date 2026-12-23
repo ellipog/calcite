@@ -1,18 +1,21 @@
 module test.directory_mcp
 
 import directory.agent.{run as run_agent}
+import directory.mcp.{BODY_MAX, BUNDLE_MAX, bundle_max, bundle_of}
+import directory.media.{MediaLimits}
 import directory.media_process.{take_if_asked}
 import directory.routes.{SESSION_COOKIE}
 import directory.settings.{MediaSettings}
 import plugin.directory_mcp.{valid_said, valid_tag}
 import std.bytes.{base64}
 import std.env.{os, variable}
-import std.fs.{make_dir_all, make_link, remove_dir_all, temp_dir, write, write_text}
+import std.fs.{make_dir_all, make_link, read_text, remove_dir_all, temp_dir, write, write_parts, write_text}
 import std.http.{Header, Response}
 import std.image.{Color, Image, Kind}
 import std.json.{Json, parse}
+import std.net.{Event, Net}
 import std.process.{Command, current_exe}
-import test.support.directory_uploads.{translated_upload, upload}
+import test.support.directory_uploads.{large_upload, translated_upload, upload}
 import test.support.directory_web.{ADMIN, DISK_BLOBS, h, header, json_of, send, service_settings, signed_in, started, write_headers}
 import test.support.fake_github.{FakeGitHub}
 
@@ -48,6 +51,55 @@ fn rejected(doc: Json) -> bool {
     return doc.pointer("/result/isError") == some(Json.Bool(true))
 }
 
+fn text_of(doc: Json) -> String {
+    return doc.pointer("/result/content/0/text")?.as_str() ?? String()
+}
+
+// The one place that says how large an archive may be over MCP, and who else has to agree: a
+// trailer is as large, and the proxy's limit is worked out by the program that writes its settings.
+fn limits() {
+    assert(BUNDLE_MAX == 52428800 and bundle_max(134217728) == BUNDLE_MAX and bundle_max(4096) == 4096, "50 MiB, or the directory's own limit")
+    assert(MediaLimits {}.trailer_bytes <= u64(BUNDLE_MAX), "a trailer fits a request")
+    assert(BODY_MAX - base64("0".repeat(1024).to_bytes()).len() * (BUNDLE_MAX / 1024) >= 16000, "the largest archive fits a request, with room for its notes")
+    let deployed = read_text("deploy/store/store.calx")! ?? panic("no deploy/store/store.calx")
+    assert(deployed.contains("let mcp = 4 * (({BUNDLE_MAX} + 2) / 3) + 16384\n"), "the proxy's limit is the service's")
+    // Base64 has 3 bytes in 4 characters, so each remainder is a case of its own.
+    for max in [1023usize, 1024, 1025] {
+        for size in [max - 1, max] {
+            let held = bundle_of(base64("a".repeat(size).to_bytes()), max)!
+            assert(held.len() == size, "{size} of {max} bytes: {held.len()}")
+        }
+        for size in [max + 1, max + 2, max + 3, max * 2] {
+            assert(refusal_of(base64("a".repeat(size).to_bytes()), max) == "bundle_too_large: at most {max} bytes", "{size} of {max} bytes")
+        }
+    }
+    assert(refusal_of(String("?"), 1024) == "invalid_bundle_encoding")
+}
+
+fn refusal_of(encoded: String, max: usize) -> String {
+    return match bundle_of(encoded, max) { ok(_) => String(), err(why) => why }
+}
+
+// The first line the service answers a request with that says it has a body of `length` bytes and
+// sends none of it.
+fn first_line(port: u16, length: usize) -> String {
+    let net = Net.new()!
+    let c = net.connect("127.0.0.1", port)!
+    net.write(c, "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nExpect: 100-continue\r\nContent-Length: {length}\r\n\r\n".to_bytes())
+    var got: List<u8> = []
+    var events = List<Event>()
+    for _ in 0..120 {
+        net.poll(250, mut events)
+        _ = net.read(c, mut got)
+        let text = String.from_utf8(got.copy()) ?? String()
+        if let end = text.find("\r\n") {
+            net.close(c, 0)
+            return text[0..end].copy()
+        }
+    }
+    panic("no answer to a body of {length} bytes")
+}
+
 fn stdio(dir: String, port: u16, token: String, fixture: List<u8>) {
     let key_file = "{dir}/agent.key"
     let bundles = "{dir}/bundles"
@@ -62,19 +114,41 @@ fn stdio(dir: String, port: u16, token: String, fixture: List<u8>) {
     let good = line("upload_file", #"{"project":"sample","revision":2,"file":"sample.calcite","tag":"v1.0.0"}"#, 2)
     let traversal = line("upload_file", #"{"project":"sample","revision":2,"file":"../sample.calcite"}"#, 3)
     let link = line("upload_file", #"{"project":"sample","revision":2,"file":"link.calcite"}"#, 4)
+    // One byte too large, and zeros up to that byte.
+    write_parts("{bundles}/large.calcite", [(u64(BUNDLE_MAX), [0u8].to_list())], false)!
+    let over = line("upload_file", #"{"project":"sample","revision":2,"file":"large.calcite"}"#, 5)
     let cmd = if let binary = variable("CALCITE_DIRECTORY_AGENT") {
         Command.new(binary).args(["http://127.0.0.1:{port}/mcp", key_file, bundles])
     } else {
         Command.new(current_exe()).arg("directory_mcp").env("CALCITE_DIRECTORY_AGENT_CHILD", dir).env("CALCITE_DIRECTORY_AGENT_URL", "http://127.0.0.1:{port}/mcp")
     }
-    let out = cmd.input_text("{listing}\n{notification}\n{good}\n{traversal}\n{link}\n").timeout(30000).output()!
+    let out = cmd.input_text("{listing}\n{notification}\n{good}\n{traversal}\n{link}\n{over}\n").timeout(30000).output()!
     assert(out.status.success(), "stdio agent exit: {out.status}")
     let lines = String.from_utf8(out.stdout)!.trim().split("\n")
-    assert(lines.len() == 4)
+    assert(lines.len() == 5)
     assert(lines[0].find("upload_file") != none)
     assert(data(parse(lines[1].copy())!).pointer("/state")!.as_str()! == "pending")
     assert(rejected(parse(lines[2].copy())!) and rejected(parse(lines[3].copy())!))
+    assert(text_of(parse(lines[4].copy())!) == "bundle_too_large: at most {BUNDLE_MAX} bytes", "a file over the limit: {lines[4]}")
     println("ok stdio agent subprocess")
+}
+
+// An archive larger than the 16 MiB MCP once took, in a directory with the limits it has unless
+// its settings lower them, and a request too long for one, refused before its body is sent.
+fn large() {
+    let dir = temp_dir()!
+    let gh = FakeGitHub.start("large-key")
+    let server = started(service_settings(dir.copy(), gh, false, String(DISK_BLOBS)))
+    let port = server.port
+    let (alice, alice_form) = signed_in(port, "100")
+    let (_, token) = key(port, write_headers(alice, alice_form))
+    _ = data(call(port, token.copy(), "create_project", String(CREATE)))
+    let encoded = base64(large_upload("sample", "1.0.0", 16777216))
+    let sent = data(call(port, token, "upload_release", #"{"project":"sample","revision":1,"bundle":"#{encoded}"}"#))
+    assert(sent.pointer("/state") == some(Json.Str(String("pending"))), "an archive over 16 MiB: {sent}")
+    server.stop()
+    gh.stop()
+    remove_dir_all(dir)!
 }
 
 // An upload over the hourly quota is refused as an MCP tool error, not a plain HTTP 429.
@@ -227,6 +301,7 @@ pub fn main() {
         run_agent([variable("CALCITE_DIRECTORY_AGENT_URL")!, "{dir}/agent.key", "{dir}/bundles"])
         return
     }
+    limits()
     let dir = temp_dir()!
     let gh = FakeGitHub.start("test-key")
     var settings = service_settings(dir.copy(), gh, false, "{DISK_BLOBS}\n[limits]\nupload_bytes = 1024\n")
@@ -319,8 +394,10 @@ pub fn main() {
     assert(rejected(call(port, token, "upload_release", #"{"project":"sample","revision":1,"bundle":"#{bundle}"}"#)))
     assert(rejected(call(port, token, "upload_release", #"{"project":"sample","revision":2,"bundle":"?"}"#)))
     assert(rejected(call(port, token, "upload_release", #"{"project":"sample","revision":2,"bundle":"bm90IGEgemlw"}"#)))
-    let oversized = base64("a".repeat(1025).to_bytes())
-    assert(rejected(call(port, token, "upload_release", #"{"project":"sample","revision":2,"bundle":"#{oversized}"}"#)))
+    let oversized = call(port, token, "upload_release", #"{"project":"sample","revision":2,"bundle":"#{base64("a".repeat(1025).to_bytes())}"}"#)
+    assert(rejected(oversized) and text_of(oversized) == "bundle_too_large: at most 1024 bytes", "the refusal names the directory's own limit: {oversized}")
+    assert(first_line(port, BODY_MAX) == "HTTP/1.1 100 Continue", "the longest request is asked for")
+    assert(first_line(port, BODY_MAX + 1) == "HTTP/1.1 413 Content Too Large", "and one byte more is refused before it's sent")
     let mismatch = base64(upload("other", "1.0.0", "first"))
     assert(rejected(call(port, token, "upload_release", #"{"project":"sample","revision":2,"bundle":"#{mismatch}"}"#)))
     assert(rejected(call(port, token, "upload_release", #"{"project":"sample","revision":2,"bundle":"#{bundle}","tag":"-v1"}"#)))
@@ -403,5 +480,6 @@ pub fn main() {
     gh.stop()
     remove_dir_all(dir)!
     quota()
+    large()
     println("ok")
 }
