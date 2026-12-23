@@ -1,25 +1,32 @@
-/// Clicks with the left button, brought to a converted plugin on a live server in the order recorded
-/// on Paper 26.4.1 (CAL-2835): a hit on a block in each game mode, one in the air, and what comes of
-/// it where the plugin cancels a click, takes the item out of it, keeps the block or breaks it at once.
+/// Clicks and steps, brought to a converted plugin on a live server in the order recorded on Paper 26.4.1
+/// (CAL-2835): a hit on a block in each game mode, one in the air and at a mob, and what comes of it where
+/// the plugin cancels a click, takes the item out of it, keeps the block or breaks it at once; blocks, items
+/// and mobs clicked with the right button; and plates, farmland and turtle eggs stepped on.
 module test.plugin_java_clicks
 
-import world.digging.{ABORT_DESTROY_BLOCK, START_DESTROY_BLOCK}
+import world.digging.{ABORT_DESTROY_BLOCK, RELEASE_USE_ITEM, START_DESTROY_BLOCK}
 import world.pos.{BlockPos}
-import protocol.play.{ON_GROUND, ServerboundMovePlayerRot, ServerboundPlayerAction, ServerboundPunch}
+import protocol.play.{ON_GROUND, ServerboundClientTickEnd, ServerboundContainerClose, ServerboundInteract, ServerboundMovePlayerPos, ServerboundMovePlayerRot, ServerboundPlayerAction, ServerboundPlayerInput, ServerboundPunch, ServerboundUseItemOn}
 import protocol.state.{State}
 import std.fs.{make_dir_all, remove_dir_all, temp_dir, write}
 import std.path.{join}
-import test.support.hostile.{answer_fast, packet}
+import test.support.hostile.{answer_fast, packet, use_item}
 import test.support.java_class.{jar_of}
 import test.support.java_events.{heard_events, listener}
 import test.support.java_server.{Server, convert}
 import test.support.plugin_compiler.{has_wasm_ld, test_calx}
 
-const HEARD: [(str, str); 4] = [
-    ("org/bukkit/event/player/PlayerInteractEvent", "getAction:Lorg/bukkit/event/block/Action; getHand:Lorg/bukkit/inventory/EquipmentSlot; hasBlock:Z getBlockFace:Lorg/bukkit/block/BlockFace; useInteractedBlock:Lorg/bukkit/event/Event$Result; useItemInHand:Lorg/bukkit/event/Event$Result; isCancelled:Z"),
+const HEARD: [(str, str); 10] = [
+    ("org/bukkit/event/player/PlayerInteractEvent", "getAction:Lorg/bukkit/event/block/Action; getHand:Lorg/bukkit/inventory/EquipmentSlot; hasBlock:Z getBlockFace:Lorg/bukkit/block/BlockFace; useInteractedBlock:Lorg/bukkit/event/Event$Result; useItemInHand:Lorg/bukkit/event/Event$Result; isCancelled:Z getInteractionPoint:Lorg/bukkit/Location;"),
     ("org/bukkit/event/block/BlockDamageEvent", "getBlockFace:Lorg/bukkit/block/BlockFace; getInstaBreak:Z isCancelled:Z"),
     ("org/bukkit/event/block/BlockBreakEvent", "isDropItems:Z"),
     ("io/papermc/paper/event/player/PlayerArmSwingEvent", "getHand:Lorg/bukkit/inventory/EquipmentSlot; getAnimationType:Lorg/bukkit/event/player/PlayerAnimationType;"),
+    ("org/bukkit/event/block/BlockDamageAbortEvent", "getItemInHand:Lorg/bukkit/inventory/ItemStack;"),
+    ("org/bukkit/event/player/PlayerInteractEntityEvent", "getHand:Lorg/bukkit/inventory/EquipmentSlot;"),
+    ("org/bukkit/event/player/PlayerInteractAtEntityEvent", "getHand:Lorg/bukkit/inventory/EquipmentSlot; getClickedPosition:Lorg/bukkit/util/Vector;"),
+    ("io/papermc/paper/event/player/PlayerStopUsingItemEvent", "getItem:Lorg/bukkit/inventory/ItemStack; getTicksHeldFor:I"),
+    ("org/bukkit/event/block/BlockPlaceEvent", "getHand:Lorg/bukkit/inventory/EquipmentSlot;"),
+    ("org/bukkit/event/inventory/InventoryOpenEvent", "isCancelled:Z"),
 ]
 
 const MAIN: str = #"
@@ -44,7 +51,7 @@ aload_0
 invokeinterface org/bukkit/plugin/PluginManager.registerEvents (Lorg/bukkit/event/Listener;Lorg/bukkit/plugin/Plugin;)V
 return
 end
-# Gold: event.setCancelled(true). Iron: event.setUseItemInHand(DENY).
+# Gold and an oak plate: event.setCancelled(true). Iron: event.setUseItemInHand(DENY).
 method clicks (Lorg/bukkit/event/player/PlayerInteractEvent;)V public
 annotation Lorg/bukkit/event/EventHandler; priority=e:Lorg/bukkit/event/EventPriority;:HIGH
 aload_1
@@ -56,7 +63,11 @@ invokeinterface org/bukkit/block/Block.getType ()Lorg/bukkit/Material;
 astore_2
 aload_2
 getstatic org/bukkit/Material.GOLD_BLOCK Lorg/bukkit/Material;
+if_acmpeq cancels
+aload_2
+getstatic org/bukkit/Material.OAK_PRESSURE_PLATE Lorg/bukkit/Material;
 if_acmpne other
+label cancels
 aload_1
 iconst_1
 invokevirtual org/bukkit/event/player/PlayerInteractEvent.setCancelled (Z)V
@@ -95,9 +106,14 @@ return
 end
 "#
 
-const CLICK: str = "PlayerInteractEvent LEFT_CLICK_BLOCK HAND true WEST ALLOW DEFAULT false"
+const CLICK: str = "PlayerInteractEvent LEFT_CLICK_BLOCK HAND true WEST ALLOW DEFAULT false null"
 const SWING: str = "PlayerArmSwingEvent HAND ARM_SWING"
+const AIR: str = "PlayerInteractEvent LEFT_CLICK_AIR HAND false SOUTH DENY DEFAULT true null"
+const USES: str = "PlayerInteractEvent RIGHT_CLICK_BLOCK HAND true WEST ALLOW DEFAULT false Location\{world=CraftWorld\{key=minecraft:overworld\},x=2.0,y=101.5,z=0.5,pitch=0.0,yaw=0.0\}"
+const USES_OTHER: str = "PlayerInteractEvent RIGHT_CLICK_BLOCK OFF_HAND true WEST ALLOW DEFAULT false Location\{world=CraftWorld\{key=minecraft:overworld\},x=2.0,y=101.5,z=0.5,pitch=0.0,yaw=0.0\}"
 const BREAK: str = "BlockBreakEvent true"
+const OPENS: str = "InventoryOpenEvent false"
+const LETS_GO: str = "BlockDamageAbortEvent ItemStack\{AIR x 0\}"
 
 // The block at eye height in front of Ann, clicked as a client does it: it starts to dig and swings,
 // and lets go a tick later.
@@ -111,9 +127,32 @@ fn click(s: mut Server, at: usize, block: str, want: List<str>, stays: bool, wha
     s.rig.send(at, packet(ServerboundPunch {}, State.Play))
     s.rig.tick_n(1)
     s.rig.send(at, packet(ServerboundPlayerAction { action: ABORT_DESTROY_BLOCK, pos: pos, direction: 4u8, sequence: 2 }, State.Play))
-    heard_events(mut s, "clicks", want, what)
+    var all = want.copy()
+    all.push(LETS_GO)
+    heard_events(mut s, "clicks", all, what)
     let there = answer_fast(mut s.rig, "execute if block 2 101 0 {block}")
     assert(there.contains("passed") == stays, "{what}: the block {if stays { "is gone" } else { "is still there" }}: {there}")
+}
+
+// The block at eye height in front of Ann, clicked with the right button.
+fn on_block(hand: i32, sequence: i32) -> List<u8> {
+    return packet(ServerboundUseItemOn { hand: hand, pos: BlockPos { x: 2, y: 101, z: 0 }, direction: 4, cursor_x: 0.0f32, cursor_y: 0.5f32, cursor_z: 0.5f32, inside: false, border: false, sequence: sequence }, State.Play)
+}
+
+// One step. A client says where it is once in each of its ticks.
+fn walk(s: mut Server, at: usize, to: (f64, f64, f64), on_ground: bool) {
+    let (x, y, z) = to
+    s.rig.send(at, packet(ServerboundMovePlayerPos { x: x, y: y, z: z, flags: if on_ground { 1u8 } else { 0u8 } }, State.Play))
+    s.rig.send(at, packet(ServerboundClientTickEnd {}, State.Play))
+    s.rig.tick_n(1)
+}
+
+// Ann falls three blocks onto what has its top at `floor`.
+fn fall(s: mut Server, at: usize, floor: f64) {
+    s.rig.console("tp Ann 0.5 {floor + 3.0} -1.5 -90 0")
+    s.rig.accept_pending(at)
+    for n in 1..6 { walk(mut s, at, (0.5, floor + 3.0 - f64(n) * 0.5, -1.5), false) }
+    walk(mut s, at, (0.5, floor, -1.5), true)
 }
 
 pub fn main() {
@@ -144,9 +183,15 @@ pub fn main() {
     s.rig.send(ann, packet(ServerboundMovePlayerRot { y_rot: -90.0f32, x_rot: 0.0f32, flags: ON_GROUND }, State.Play))
     s.rig.tick_n(2)
 
+    // What's behind the block is in reach too: a swing after it broke isn't at the air. With nothing there it is.
+    s.rig.console("setblock 4 101 0 stone")
+
     // One that takes time, and one that breaks at once.
     click(mut s, ann, "stone", [CLICK, "BlockDamageEvent WEST false false", SWING], true, "stone")
     click(mut s, ann, "short_grass", [CLICK, "BlockDamageEvent WEST true false", BREAK, SWING], false, "grass")
+    s.rig.console("setblock 4 101 0 air")
+    click(mut s, ann, "short_grass", [CLICK, "BlockDamageEvent WEST true false", BREAK, AIR, SWING], false, "grass with nothing behind it")
+    s.rig.console("setblock 4 101 0 stone")
     // What the plugin does to a click, and to the digging.
     click(mut s, ann, "gold_block", [CLICK, SWING], true, "a click it cancels")
     click(mut s, ann, "iron_block", [CLICK, SWING], true, "a click without the item")
@@ -157,6 +202,10 @@ pub fn main() {
     click(mut s, ann, "stone", [CLICK, BREAK, SWING], false, "stone in creative mode")
     click(mut s, ann, "gold_block", [CLICK, SWING], true, "a cancelled click in creative mode")
     click(mut s, ann, "iron_block", [CLICK, BREAK, SWING], false, "one without the item in creative mode")
+
+    s.rig.console("setblock 4 101 0 air")
+    click(mut s, ann, "stone", [CLICK, BREAK, AIR, SWING], false, "stone with nothing behind it in creative mode")
+    s.rig.console("setblock 4 101 0 stone")
 
     // In adventure mode a client only swings at what it may not break.
     s.rig.console("gamemode adventure Ann")
@@ -172,9 +221,163 @@ pub fn main() {
     s.rig.send(ann, packet(ServerboundPunch {}, State.Play))
     heard_events(mut s, "clicks", [SWING], "a swing at a block that isn't dug")
     s.rig.console("setblock 2 101 0 air")
+    s.rig.console("setblock 4 101 0 air")
     s.rig.tick_n(2)
     s.rig.send(ann, packet(ServerboundPunch {}, State.Play))
-    heard_events(mut s, "clicks", ["PlayerInteractEvent LEFT_CLICK_AIR HAND false SOUTH DENY DEFAULT true", SWING], "the air")
+    heard_events(mut s, "clicks", [AIR, SWING], "the air")
+
+    // A mob in reach takes the swing, and one farther off doesn't.
+    s.rig.console("summon pig 2.5 101.2 0.5 \{NoAI:1b,NoGravity:1b,Tags:[near]\}")
+    s.rig.tick_n(2)
+    let pig = s.rig.clients[ann].seen[s.rig.clients[ann].seen.len() - 1]
+    s.log.clear()
+    s.rig.send(ann, packet(ServerboundPunch {}, State.Play))
+    heard_events(mut s, "clicks", [SWING], "a swing at a mob")
+
+    // The right button. On a mob with a stick: the mob hears of each hand, and the item does of the air.
+    let at_pig = "PlayerInteractAtEntityEvent HAND 0.0,0.0,0.0"
+    let other_hand = "PlayerInteractAtEntityEvent OFF_HAND 0.0,0.0,0.0"
+    s.rig.console("item replace entity Ann weapon.mainhand with stick")
+    s.rig.tick_n(2)
+    for behind in ["air", "stone"] {
+        s.rig.console("setblock 4 101 0 {behind}")
+        s.rig.tick_n(2)
+        s.listen()
+        s.log.clear()
+        s.rig.send(ann, packet(ServerboundInteract { entity_id: pig, hand: 0, rest: [0u8, 0u8] }, State.Play))
+        s.rig.send(ann, use_item(10, -90.0, 0.0))
+        s.rig.send(ann, packet(ServerboundInteract { entity_id: pig, hand: 1, rest: [0u8, 0u8] }, State.Play))
+        s.rig.tick_n(3)
+        s.listen()
+        let got = s.log.filter(|l| l.contains("Event ")).map(|l| l.trim_prefix("[clicks] ").copy())
+        let want = if behind == "air" { "PlayerInteractEvent RIGHT_CLICK_AIR HAND false SOUTH DENY DEFAULT true null" } else { "PlayerInteractEvent RIGHT_CLICK_BLOCK HAND true WEST DENY DEFAULT true Location\{world=CraftWorld\{key=minecraft:overworld\},x=4.0,y=101.6" }
+        assert(got.len() == 5 and got[0] == "PlayerInteractEntityEvent HAND" and got[1] == at_pig and got[2].starts_with(want) and got[3] == "PlayerInteractEntityEvent OFF_HAND" and got[4] == other_hand, "a mob with {behind} behind it: {got}")
+        s.log.clear()
+    }
+    s.rig.console("kill @e[type=pig]")
+    s.rig.console("setblock 4 101 0 air")
+    s.rig.console("summon pig 4.9 101.2 0.5 \{NoAI:1b,NoGravity:1b\}")
+    s.rig.tick_n(30)
+    s.log.clear()
+    s.rig.send(ann, packet(ServerboundPunch {}, State.Play))
+    heard_events(mut s, "clicks", [AIR, SWING], "a mob out of reach")
+    s.rig.console("kill @e[type=pig]")
+
+    // A block: one for each hand, and none for the item the client asks to use in between.
+    s.rig.console("setblock 2 101 0 stone")
+    s.rig.tick_n(2)
+    s.log.clear()
+    s.rig.send(ann, on_block(0, 11))
+    s.rig.send(ann, use_item(12, -90.0, 0.0))
+    s.rig.send(ann, on_block(1, 13))
+    heard_events(mut s, "clicks", [USES, USES_OTHER], "stone with a stick")
+    s.rig.console("setblock 2 101 0 air")
+    s.rig.tick_n(2)
+    s.log.clear()
+    s.rig.send(ann, use_item(14, -90.0, 0.0))
+    heard_events(mut s, "clicks", ["PlayerInteractEvent RIGHT_CLICK_AIR HAND false SOUTH DENY DEFAULT true null"], "the air with a stick")
+
+    // A chest opens for a click with one hand, also with a stick, and for one who sneaks with empty hands. With a
+    // stick it stays shut for them, and the client tries the other hand.
+    s.rig.console("setblock 2 101 0 chest[facing=west]")
+    var sequence = 20
+    for (item, sneaks, wanted, what) in [("air", false, [USES, OPENS], "a chest"), ("stick", false, [USES, OPENS], "a chest with a stick"), ("air", true, [USES, OPENS], "a chest, sneaking"), ("stick", true, [USES, USES_OTHER], "a chest with a stick, sneaking")] {
+        s.rig.console("item replace entity Ann weapon.mainhand with {item}")
+        s.rig.send(ann, packet(ServerboundPlayerInput { flags: if sneaks { 32u8 } else { 0u8 } }, State.Play))
+        s.rig.tick_n(2)
+        s.listen()
+        s.log.clear()
+        s.rig.send(ann, on_block(0, sequence))
+        if sneaks and item == "stick" {
+            s.rig.send(ann, use_item(sequence + 1, -90.0, 0.0))
+            s.rig.send(ann, on_block(1, sequence + 2))
+        }
+        sequence += 3
+        heard_events(mut s, "clicks", wanted.to_list(), what)
+        let window = s.rig.clients[ann].container
+        s.rig.send(ann, packet(ServerboundContainerClose { container_id: window }, State.Play))
+        s.rig.send(ann, packet(ServerboundPlayerInput { flags: 0u8 }, State.Play))
+        s.rig.tick_n(2)
+    }
+    // The hand that places a block is the only one that clicks.
+    s.rig.console("setblock 2 101 0 stone")
+    s.rig.console("item replace entity Ann weapon.offhand with dirt 5")
+    for (item, wanted, what) in [("dirt 5", [USES, "BlockPlaceEvent HAND"].to_list(), "dirt in both hands"), ("stick", [USES, USES_OTHER, "BlockPlaceEvent OFF_HAND"].to_list(), "dirt in the other hand")] {
+        s.rig.console("setblock 1 101 0 air")
+        s.rig.console("item replace entity Ann weapon.mainhand with {item}")
+        s.rig.tick_n(2)
+        s.listen()
+        s.log.clear()
+        s.rig.send(ann, on_block(0, sequence))
+        if item == "stick" {
+            s.rig.send(ann, use_item(sequence + 1, -90.0, 0.0))
+            s.rig.send(ann, on_block(1, sequence + 2))
+        }
+        sequence += 3
+        heard_events(mut s, "clicks", wanted, what)
+    }
+    for at in ["1 101 0", "2 101 0"] { s.rig.console("setblock {at} air") }
+    s.rig.console("item replace entity Ann weapon.offhand with air")
+
+    // A shield is let go of, and says for how long it was held.
+    s.rig.console("item replace entity Ann weapon.mainhand with shield")
+    s.rig.tick_n(2)
+    s.log.clear()
+    s.rig.send(ann, use_item(sequence, -90.0, 0.0))
+    s.rig.tick_n(10)
+    s.rig.send(ann, packet(ServerboundPlayerAction { action: RELEASE_USE_ITEM, pos: BlockPos { x: 0, y: 0, z: 0 }, direction: 0u8, sequence: 0 }, State.Play))
+    s.rig.tick_n(3)
+    s.listen()
+    let held = s.log.filter(|l| l.contains("PlayerStopUsingItemEvent ItemStack\{SHIELD x 1\} "))
+    assert(held.len() == 1, "a shield: {s.log}")
+    let ticks = i32.parse(held[0][held[0].find_last(" ")! + 1..]) ?? 0
+    assert(ticks >= 9 and ticks <= 11, "for 10 ticks: {ticks}")
+    s.rig.console("item replace entity Ann weapon.mainhand with air")
+
+    // Steps. A plate says so as it goes down, and one that's cancelled again each tick.
+    let step = "PlayerInteractEvent PHYSICAL null true SELF ALLOW DEFAULT false null"
+    for (plate, goes_down) in [("stone_pressure_plate", true), ("oak_pressure_plate", false)] {
+        s.rig.console("setblock 0 100 2 {plate}")
+        s.rig.console("tp Ann 0.5 100 0.5 -90 0")
+        s.rig.tick_n(2)
+        s.rig.accept_pending(ann)
+        s.rig.tick_n(2)
+        s.listen()
+        s.log.clear()
+        for z in [1.0, 1.5, 2.0, 2.5] { walk(mut s, ann, (0.5, 100.0, z), true) }
+        s.rig.tick_n(5)
+        s.listen()
+        assert(s.faults.is_empty(), "{plate}: faults: {s.faults}")
+        let steps = s.log.filter(|l| l.contains("Event ")).map(|l| l.trim_prefix("[clicks] ").copy())
+        assert(steps.all(|l| l == step) and (if goes_down { steps.len() == 1 } else { steps.len() >= 5 }), "{plate}: {steps} of {s.log}")
+        let down = answer_fast(mut s.rig, "execute if block 0 100 2 {plate}[powered=true]")
+        assert(down.contains("passed") == goes_down, "{plate}: {down}")
+        s.rig.console("setblock 0 100 2 air")
+    }
+    // Farmland as it's trampled.
+    s.rig.console("setblock 0 99 -2 farmland[moisture=7]")
+    s.log.clear()
+    fall(mut s, ann, 99.9375)
+    heard_events(mut s, "clicks", [step], "farmland")
+    let field = answer_fast(mut s.rig, "execute if block 0 99 -2 farmland")
+    assert(not field.contains("passed"), "it's trampled: {field}")
+    // Turtle eggs only when one breaks.
+    s.rig.console("setblock 0 99 -2 stone")
+    s.rig.console("setblock 0 100 -2 turtle_egg[eggs=4]")
+    s.log.clear()
+    var falls = 0
+    var broke = false
+    while not broke and falls < 40 {
+        falls += 1
+        fall(mut s, ann, 100.4375)
+        s.rig.tick_n(1)
+        s.listen()
+        let heard = s.log.filter(|l| l.contains(step)).len()
+        let whole = answer_fast(mut s.rig, "execute if block 0 100 -2 turtle_egg[eggs=4]")
+        broke = not whole.contains("passed")
+        assert((heard == 1) == broke, "fall {falls}: {heard} steps, and an egg {if broke { "broke" } else { "didn't break" }}")
+    }
+    assert(broke, "no egg broke in {falls} falls")
 
     s.stop()
     assert(s.faults.is_empty(), "faults: {s.faults}")

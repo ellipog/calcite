@@ -3,17 +3,34 @@ module jrt.host
 import jrt.access_lists.{OPERATORS, changed, whose}
 import jrt.fake_entities.{Entities, info_of}
 import jrt.bag_host.{BagHost}
-import jrt.outside.{Abilities, Border, CommandSpec, EntityInfo, Experience, FileError, FileInfo, Granted, Place, TitleTimes, Uuid, WorldInfo}
+import jrt.bags.{Bag}
+import jrt.block_host.{BlockHost}
+import jrt.block_table.{FULL_COLLISION}
+import jrt.tile_items.{items_of, with_items}
+import jrt.outside.{Abilities, Border, CommandSpec, EntityInfo, Experience, FileError, FileInfo, Granted, Look, Place, SocketNews, SqlAsk, TitleTimes, Uuid, WorldInfo}
 import jrt.waits.{HttpAsk, HttpResult}
-import std.nbt.{Tag}
+import std.nbt.{Tag, parse_snbt}
 
 // Everything outside the machine, with plain Calx types. This one is a stand-in for tests: it keeps
 // files in memory and notes what the plugin did. `tools/jar2calcite/runtime/real/host.calx` has the
 // same functions on Calcite's plugin SDK, and `jrt.outside` the types both use.
 
+/// A connection the plugin made: to whom, what's still to come of it, what the plugin sent, and when it last did.
+pub struct FakeSocket {
+    pub address: String
+    pub news: List<SocketNews> = []
+    pub sent: List<u8> = []
+    pub closed: bool = false
+    at: i64
+}
+
 pub struct Host {
     /// What the plugin did, a line each, for tests to compare.
     pub done: List<String> = []
+    /// What every block drops.
+    pub falls: List<Tag> = []
+    /// The state of what's replaced where a player places a block.
+    pub replaced: i32 = 0
     /// Paths from the server's folder, such as `plugins/SetHome/homes.yml`.
     pub files: SortedMap<String, List<u8>> = SortedMap()
     pub folders: SortedMap<String, bool> = SortedMap()
@@ -27,6 +44,15 @@ pub struct Host {
     /// Every request the plugin has made, and when.
     pub asked: List<HttpAsk> = []
     asked_at: List<i64> = []
+    /// Who can be connected to, by name or address and port, and what each says to what: first what the plugin sends
+    /// in one write, or nothing as it connects, and then what comes back. With a `\u{4}` at the end of that, the
+    /// connection is over. Nobody else is there.
+    pub peers: Map<String, List<(String, String)>> = Map()
+    /// Or what's at the other end of every connection, for a test that plays a server with more to say. It's called
+    /// as one opens and after each write, and takes what it has read out of `sent`.
+    pub other_end: (fn(mut FakeSocket))? = none
+    /// Every connection the plugin has made. A test can add to its news.
+    pub sockets: List<FakeSocket> = []
     pub players: List<FakePlayer> = []
     pub worlds: List<FakeWorld> = []
     /// Entities that aren't players, by their UUID as text.
@@ -37,6 +63,9 @@ pub struct Host {
     pub entries: List<String> = []
     pub checks_accounts: bool = true
     pub version: String = "26.4.1"
+    /// The numbers of the game's data format and its network protocol.
+    pub data: i32 = 5141
+    pub net: i32 = 779
     pub most_players: i32 = 20
     pub level: String = "world"
     pub permissions: Map<String, Granted> = Map()
@@ -61,6 +90,10 @@ pub struct Host {
     pub channels: Map<(i64, i64), List<String>> = Map()
     /// Inventories, menus and items.
     pub bags: BagHost = BagHost()
+    /// What blocks there are.
+    pub blocks: BlockHost = BlockHost()
+    /// What answers SQL, in a test that has SQLite: a WebAssembly program can't.
+    pub answer_sql: (fn(SqlAsk) -> List<u8> ! FileError)? = none
 }
 
 impl Host {
@@ -200,11 +233,79 @@ impl Host {
         return true
     }
 
+    /// Asks the server's SQLite. `src/plugin/sql_engine.calx` says how the answer is laid out.
+    pub fn sql(self, ask: SqlAsk) -> List<u8> ! FileError {
+        let answer = self.answer_sql else fail FileError.Failed("this test has no SQLite")
+        return try answer(ask)
+    }
+
     /// Starts a request and gives its number. The answer comes in a later tick.
     pub fn http_start(mut self, ask: HttpAsk) -> i64 {
         self.asked.push(ask.copy())
         self.asked_at.push(self.clock)
         return i64.wrap(self.asked.len()) - 1
+    }
+
+    /// Connects to a `host:port`, off the tick, and gives the connection's number, which isn't 0.
+    pub fn socket_open(mut self, address: String) -> i64 {
+        var s = FakeSocket { address: address.copy(), at: self.clock }
+        if let speak = self.other_end {
+            speak(mut s)
+        } else if self.peers.contains(address) {
+            s.news.push(SocketNews.Opened)
+            s.news.extend(self.said_to(address, String()))
+        } else {
+            s.news.push(SocketNews.Ended("closed"))
+        }
+        self.sockets.push(s)
+        return i64.wrap(self.sockets.len())
+    }
+
+    /// What has come of a connection since this was last asked, in order.
+    pub fn socket_news(mut self, number: i64) -> List<SocketNews> {
+        let i = usize.wrap(number - 1)
+        if self.sockets[i].at >= self.clock {
+            return []
+        }
+        let news = self.sockets[i].news.copy()
+        self.sockets[i].news.clear()
+        return news
+    }
+
+    /// Sends bytes. False if the connection is over.
+    pub fn socket_send(mut self, number: i64, bytes: List<u8>) -> bool {
+        let i = usize.wrap(number - 1)
+        if self.sockets[i].closed {
+            return false
+        }
+        self.sockets[i].sent.extend(bytes)
+        if let speak = self.other_end {
+            speak(mut self.sockets[i])
+        }
+        let more = self.said_to(self.sockets[i].address, String.from_utf8(bytes.copy()) ?? String())
+        self.sockets[i].news.extend(more)
+        self.sockets[i].at = self.clock
+        return true
+    }
+
+    fn said_to(self, address: String, text: String) -> List<SocketNews> {
+        var out: List<SocketNews> = []
+        let all = self.peers.find(address) else return out
+        for (sent, back) in all {
+            if sent == text {
+                if not back.trim_suffix("\u{4}").is_empty() {
+                    out.push(SocketNews.Came(back.trim_suffix("\u{4}").to_bytes()))
+                }
+                if back.ends_with("\u{4}") {
+                    out.push(SocketNews.Ended("closed"))
+                }
+            }
+        }
+        return out
+    }
+
+    pub fn socket_close(mut self, number: i64) {
+        self.sockets[usize.wrap(number - 1)].closed = true
     }
 
     /// What came of a request. Once it isn't `Waiting`, nothing asks for it again.
@@ -238,6 +339,30 @@ fn tag_text(t: Tag) -> String {
     }
 }
 
+// A block's ID without its properties.
+fn block_name(state: String) -> String {
+    return state[..state.find("[") ?? state.len()]
+}
+
+// How many slots a block of this kind has.
+fn slots_in(kind: String) -> i32 {
+    if kind.ends_with("shulker_box") {
+        return 27
+    }
+    if kind.ends_with("_shelf") {
+        return 3
+    }
+    return match kind[..] {
+        "minecraft:chest" | "minecraft:trapped_chest" | "minecraft:barrel" => 27,
+        "minecraft:dispenser" | "minecraft:dropper" | "minecraft:crafter" => 9,
+        "minecraft:chiseled_bookshelf" => 6,
+        "minecraft:hopper" | "minecraft:brewing_stand" => 5,
+        "minecraft:furnace" | "minecraft:smoker" | "minecraft:blast_furnace" => 3,
+        "minecraft:jukebox" | "minecraft:lectern" | "minecraft:decorated_pot" => 1,
+        _ => 0,
+    }
+}
+
 fn shown_name(spec: CommandSpec) -> String {
     return if spec.plugin.is_empty() { spec.name.copy() } else { "{spec.plugin}:{spec.name}" }
 }
@@ -265,14 +390,33 @@ pub struct FakePlayer {
     pub given: Map<String, bool> = Map()
 }
 
+// What the parts of a new world have here, those a test asks about.
+const PARTS: [str; 24] = [
+    "time time=1000L", "time game_time=1000L", "time fixed=0b", "time bright=1b",
+    "weather raining=0b", "weather thundering=0b", "weather clear=0", "weather rain=0", "weather thunder=0",
+    "settings seed=5L", "settings difficulty=1", "settings hardcore=0b", "settings pvp=1b", "settings spawning=1b", "settings sea_level=63",
+    "settings logical_height=384", "settings scale=1.0d", "settings sky_light=1b", "settings ceiling=0b", "settings flat=0b",
+    "border damage=0.2d", "border buffer=5.0d", "border warning_distance=5", "border warning_time=300",
+]
+
 pub struct FakeWorld {
     pub info: WorldInfo
     pub border: Border
     /// Every block that isn't air, by its position.
     pub blocks: Map<(i32, i32, i32), String> = Map()
+    /// What the block entities have, and what a test says of a place.
+    pub tiles: Map<(i32, i32, i32), Tag> = Map()
+    pub looks: Map<(i32, i32, i32), Look> = Map()
     /// The chunks that aren't loaded. `can_load` says whether asking for one works.
     pub unloaded: Set<(i32, i32)> = Set()
     pub can_load: bool = true
+    /// The chunks the world lists as loaded, and what its parts have, by the part's name and the field's.
+    pub loaded: List<(i32, i32)> = [(0, 0)]
+    pub parts: Map<String, Tag> = Map()
+    /// How often a part of it was asked about.
+    pub asked: i32 = 0
+    /// Whether it has no clock of its own, as the Nether.
+    pub timeless: bool = false
 }
 
 impl Host {
@@ -287,7 +431,12 @@ impl Host {
 
     pub fn add_world(mut self, id: String, min_y: i32, height: i32) {
         let border = Border { x: 0.0, z: 0.0, size: 59999968.0, target: 59999968.0, remaining_ticks: 0 }
-        self.worlds.push(FakeWorld { info: WorldInfo { id: id.copy(), min_y: min_y, height: height }, border: border })
+        var parts: Map<String, Tag> = Map()
+        for word in PARTS {
+            let (name, value) = word.split_once("=") else continue
+            parts.insert(name.copy(), parse_snbt(value)!)
+        }
+        self.worlds.push(FakeWorld { info: WorldInfo { id: id.copy(), min_y: min_y, height: height }, border: border, parts: parts })
     }
 
     pub fn player_at(self, who: Uuid) -> usize? {
@@ -422,6 +571,44 @@ impl Host {
     }
 
     // The server.
+
+    /// The number of the game's data format, and of its network protocol.
+    pub fn data_version(self) -> i32 {
+        return self.data
+    }
+
+    pub fn protocol(self) -> i32 {
+        return self.net
+    }
+
+    /// An item written as in a command, as the server gives one, and how much of the text it is. The stand-in
+    /// knows of whole numbers and texts in the brackets.
+    pub fn parse_item(self, text: String) -> (Tag, usize)? {
+        if self.stopping {
+            return none
+        }
+        let end = text.to_bytes().position(|b| not ((b >= b'a' and b <= b'z') or b == b'_' or b == b':')) ?? text.len()
+        let id = text[..end].copy()
+        let name = id.trim_prefix("minecraft:")
+        if name.is_empty() or name.contains(":") {
+            return none
+        }
+        var m = LinkedMap<String, Tag>()
+        m.insert("id", Tag.String("minecraft:{name}"))
+        m.insert("count", Tag.Int(1))
+        if end == text.len() or text.byte_at(end) != b'[' {
+            return some((Tag.Compound(m), end))
+        }
+        let close = text.find("]") else return none
+        var parts = LinkedMap<String, Tag>()
+        for one in text[end + 1..close].split(",") {
+            let (key, value) = one.split_once("=") else return none
+            let whole = if key.contains(":") { key.copy() } else { "minecraft:{key}" }
+            parts.insert(whole, if let n = i32.parse(value) { Tag.Int(n) } else { Tag.String(value.copy()) })
+        }
+        m.insert("components", Tag.Compound(parts))
+        return some((Tag.Compound(m), close + 1))
+    }
 
     /// Minecraft's version, such as `26.4.1`.
     pub fn game_version(self) -> String {
@@ -733,14 +920,133 @@ impl Host {
         if (self.block(id, x, y, z) ?? "minecraft:void_air") == "minecraft:void_air" {
             return false
         }
+        // Another block starts with its own slots, and with nothing of what the last one had.
+        let kind = block_name(state)
+        if kind != block_name(self.block(id, x, y, z) ?? "") {
+            _ = self.worlds[at].tiles.remove((x, y, z))
+            let bag = Bag.Block(id.copy(), x, y, z)
+            self.bags.lose(bag)
+            let slots = slots_in(kind)
+            if slots > 0 {
+                self.bags.make(bag, slots)
+            }
+        }
         self.worlds[at].blocks.insert((x, y, z), state.copy())
+        self.join_chest(id, x, y, z, state)
         self.done.push("block {id} {x} {y} {z} {state} {physics}")
         return true
     }
 
-    /// The Y above the highest block of a column that stops movement or holds a fluid, or `none` where
-    /// the chunk isn't loaded.
-    pub fn top_y(self, id: String, x: i32, z: i32) -> i32? {
+    // Makes one of a chest and its other half, if that's there.
+    fn join_chest(mut self, id: String, x: i32, y: i32, z: i32, state: String) {
+        let bag = Bag.Block(id.copy(), x, y, z)
+        self.bags.part(bag)
+        let is_left = state.contains("type=left")
+        if not state.contains("chest[") or not (is_left or state.contains("type=right")) {
+            return
+        }
+        let ways = [("north", 0, -1), ("east", 1, 0), ("south", 0, 1), ("west", -1, 0)]
+        let n = ways.position(|w| state.contains("facing={w.0}")) else return
+        let (_, dx, dz) = ways[(n + (if is_left { 1usize } else { 3usize })) % 4]
+        let mate = self.block(id, x + dx, y, z + dz) ?? ""
+        let has_mate = block_name(mate) == block_name(state) and mate.contains("facing={ways[n].0}") and mate.contains(if is_left { "type=right" } else { "type=left" })
+        if has_mate {
+            let other = Bag.Block(id.copy(), x + dx, y, z + dz)
+            // The right one, as it looks, has the first slots.
+            if is_left {
+                self.bags.pair(other, bag)
+            } else {
+                self.bags.pair(bag, other)
+            }
+        }
+    }
+
+    /// The number of a block's state, as `blocks` counts them, or `none` where `block` has none.
+    pub fn state_at(mut self, id: String, x: i32, y: i32, z: i32) -> i32? {
+        let state = self.block(id, x, y, z) else return none
+        return self.blocks.table().value.parse(state)
+    }
+
+    /// The state of what a block being placed takes the place of.
+    pub fn state_replaced(self, _id: String, _x: i32, _y: i32, _z: i32) -> i32 {
+        return self.replaced
+    }
+
+    /// Sets a block to a state by its number, as `set_block` does.
+    pub fn put_state(mut self, id: String, x: i32, y: i32, z: i32, state: i32, physics: bool) -> bool {
+        let text = self.blocks.table().value.text(state)
+        return self.set_block(id, x, y, z, text, physics)
+    }
+
+    /// Whether a state could stay at a place. Here that's a whole block, or anything with a block under it.
+    pub fn can_stand(mut self, id: String, x: i32, y: i32, z: i32, state: i32) -> bool {
+        if self.blocks.facts().value.is(state, FULL_COLLISION) {
+            return true
+        }
+        let below = self.state_at(id, x, y - 1, z) else return false
+        return self.blocks.facts().value.is(below, FULL_COLLISION)
+    }
+
+    /// What a block is like where it is, and whether `state` could stay there. `none` where the chunk
+    /// isn't loaded, and above and below the world.
+    pub fn look(mut self, id: String, x: i32, y: i32, z: i32, state: i32) -> Look? {
+        let at = self.world_at(id) else return none
+        if (self.block(id, x, y, z) ?? "minecraft:void_air") == "minecraft:void_air" {
+            return none
+        }
+        var it = if let said = self.worlds[at].looks.find((x, y, z)) { said.copy() } else { Look { sky_light: 15 } }
+        it.stands = self.can_stand(id, x, y, z, state)
+        return some(it)
+    }
+
+    /// Does something to a block as the game does it: what `act` says, as `block_act` of the plugin
+    /// interface takes it. False where that can't be.
+    pub fn act(mut self, id: String, x: i32, y: i32, z: i32, act: Tag) -> bool {
+        let at = self.world_at(id) else return false
+        self.done.push("act {id} {x} {y} {z} {act.to_snbt()}")
+        let Compound(given) = act else return false
+        if let String(what) = given.find("act") {
+            if what == "break" {
+                _ = self.worlds[at].blocks.remove((x, y, z))
+                _ = self.worlds[at].tiles.remove((x, y, z))
+            }
+        }
+        if let data = given.find("data") {
+            self.worlds[at].tiles.insert((x, y, z), data.copy())
+            let kind = block_name(self.block(id, x, y, z) ?? "")
+            let bag = Bag.Block(id.copy(), x, y, z)
+            if let had = self.bags.own_slots(bag) {
+                if let Compound(all) = data {
+                    self.bags.fill(bag, items_of(all, kind, i32.wrap(had.len())))
+                }
+            }
+        }
+        return true
+    }
+
+    /// The items a block in `state` would drop. `how` has the `tool`, the `entity` that breaks it and
+    /// the block entity's `data`, each only where it's told.
+    pub fn drops(self, _id: String, _x: i32, _y: i32, _z: i32, _state: i32, _how: Tag) -> List<Tag> {
+        return self.falls.copy()
+    }
+
+    /// What the block entity at a place has, or `none` without one.
+    pub fn tile(self, id: String, x: i32, y: i32, z: i32) -> Tag? {
+        let at = self.world_at(id) else return none
+        let kept = if let data = self.worlds[at].tiles.find((x, y, z)) { some(data.copy()) } else { none }
+        let bag = Bag.Block(id.copy(), x, y, z)
+        let slots = self.bags.own_slots(bag) else return kept
+        var all: LinkedMap<String, Tag> = LinkedMap()
+        if let Compound(had) = kept ?? Tag.End {
+            all = had.copy()
+        }
+        return some(Tag.Compound(with_items(all, block_name(self.block(id, x, y, z) ?? ""), slots)))
+    }
+
+    /// The Y above the highest block of a column that counts for the height map `of`, whose number is the
+    /// server's: 4 for what stops movement or holds a fluid. `none` where the chunk isn't loaded. Here
+    /// everything but air counts for all of them.
+    pub fn top_y(self, id: String, x: i32, z: i32, _of: i32) -> i32? {
         let at = self.world_at(id) else return none
         if not self.chunk_loaded(id, x >> 4, z >> 4) {
             return none
@@ -754,9 +1060,86 @@ impl Host {
         return some(top)
     }
 
+    /// What a world's part `part` has under `field`, as `world_look` of the plugin interface has them.
+    pub fn world_says(mut self, id: String, part: str, field: String) -> Tag {
+        let at = self.world_at(id) else return Tag.End
+        self.worlds[at].asked += 1
+        if part == "chunks" and field == "loaded" {
+            return Tag.LongArray(self.worlds[at].loaded.map(|c| (i64(c.0) & 0xFFFFFFFF) | (i64(c.1) << 32)))
+        }
+        return if let v = self.worlds[at].parts.find("{part} {field}") { v.copy() } else { Tag.End }
+    }
+
+    /// Changes something about a world, as `world_change` takes it. False where the world can't have it.
+    pub fn change_world(mut self, id: String, act: Tag) -> bool {
+        let at = self.world_at(id) else return false
+        self.done.push("change {id} {act.to_snbt()}")
+        let Compound(given) = act else return false
+        let String(what) = given.find("act") else return false
+        if what == "time" and self.worlds[at].timeless {
+            return false
+        }
+        if what == "rule" {
+            let String(rule) = given.find("rule") else return false
+            if let v = given.find("value") {
+                self.worlds[at].parts.insert("rules {rule}", v.copy())
+            }
+            return true
+        }
+        for (name, v) in given {
+            if name != "act" {
+                self.worlds[at].parts.insert("{what} {name}", v.copy())
+            }
+        }
+        return true
+    }
+
+    /// Gives a world a difficulty of its own, or says whether players can fight or mobs spawn there.
+    pub fn set_world(mut self, id: String, what: str, to: i32) {
+        let at = self.world_at(id) else return
+        self.done.push("world {id} {what} {to}")
+        self.worlds[at].parts.insert("settings {what}", if what == "difficulty" { Tag.Int(to) } else { Tag.Byte(i8.wrap(to)) })
+    }
+
+    /// The blocks a feature, as a tree, would set at a place: X, Y, Z and the state of each in turn, or
+    /// `none` where it wouldn't grow. Here it's a trunk of two on dirt or grass.
+    pub fn feature(mut self, id: String, x: i32, y: i32, z: i32, name: String) -> List<i32>? {
+        self.done.push("feature {id} {x} {y} {z} {name}")
+        let under = self.block(id, x, y - 1, z) ?? ""
+        if not under.contains("dirt") and not under.contains("grass_block") {
+            return none
+        }
+        let log = self.blocks.table().value.parse("minecraft:oak_log") ?? 0
+        return some([x, y, z, log, x, y + 1, z, log])
+    }
+
+    /// What a chunk is like as it stands, as `chunk_look` has it.
+    pub fn chunk_says(self, id: String, x: i32, z: i32) -> Tag {
+        let at = self.world_at(id) else return Tag.End
+        var places: List<i32> = []
+        for (k, _) in self.worlds[at].tiles {
+            if k.0 >> 4 == x and k.2 >> 4 == z {
+                places.extend([k.0, k.1, k.2])
+            }
+        }
+        var out: LinkedMap<String, Tag> = LinkedMap()
+        out.insert("loaded", Tag.Byte(if self.chunk_loaded(id, x, z) { 1 } else { 0 }))
+        out.insert("forced", Tag.Byte(0))
+        out.insert("inhabited", Tag.Long(0))
+        out.insert("block_entities", Tag.IntArray(places))
+        return Tag.Compound(out)
+    }
+
     /// Plays a sound to everyone near a place.
     pub fn world_sound(mut self, id: String, sound: String, category: String, at: (f64, f64, f64), volume: f32, pitch: f32) {
         self.done.push("world sound {id} {sound} {category} {at.0} {at.1} {at.2} {volume} {pitch}")
+    }
+
+    /// Shows particles in a world to everyone near them, or only to `who`. `particle` is as `/particle` has
+    /// it. `force` shows them further away, and to those who have particles turned down.
+    pub fn show_particle(mut self, id: String, particle: Tag, at: (f64, f64, f64), spread: (f64, f64, f64), count: i32, speed: f32, force: bool, who: Uuid?) {
+        let to = if let one = who { self.player_name(one) ?? "?" } else { "all" }
+        self.done.push("particle {id} {particle.to_snbt()} at {at.0} {at.1} {at.2} spread {spread.0} {spread.1} {spread.2} {count} {speed} {force} {to}")
     }
 
     // Commands.

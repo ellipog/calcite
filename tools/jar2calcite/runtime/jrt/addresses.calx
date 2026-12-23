@@ -1,7 +1,7 @@
 module jrt.addresses
 
 import jrt.base.{NULL, Ref, Thrown}
-import jrt.classes.{BYTE_ARRAY, ILLEGAL_ARGUMENT_EXCEPTION, INET4_ADDRESS, INET6_ADDRESS, INET_ADDRESS, INET_SOCKET_ADDRESS, UNKNOWN_HOST_EXCEPTION}
+import jrt.classes.{BYTE_ARRAY, ILLEGAL_ARGUMENT_EXCEPTION, ILLEGAL_STATE_EXCEPTION, INET4_ADDRESS, INET6_ADDRESS, INET_ADDRESS, INET_ADDRESS_ARRAY, INET_SOCKET_ADDRESS, UNKNOWN_HOST_EXCEPTION}
 import jrt.data.{Data}
 import jrt.vm.{Vm}
 
@@ -95,18 +95,53 @@ fn new_address(vm: mut Vm, name: Ref, bytes: List<u8>) -> Ref {
     return o
 }
 
+/// `0.0.0.0`, which is any of the machine's own.
+pub fn any_address(vm: mut Vm) -> Ref {
+    return new_address(mut vm, NULL, [0, 0, 0, 0])
+}
+
 /// The address `text` is, or null if it isn't one.
 pub fn address_of(vm: mut Vm, text: String) -> Ref {
     let bytes = bytes_of(text) else return NULL
     return new_address(mut vm, NULL, bytes)
 }
 
-fn raw(vm: Vm, this: Ref) -> List<u8> ! Thrown {
+// An address `getAllByName` gave for a name has no bytes. The server looks names up only as it connects, so
+// it's good for connecting to and for nothing else.
+fn bytes_in(vm: Vm, this: Ref) -> List<u8> ! Thrown {
     let held = try vm.get_r(this, BYTES)
     if let Bytes(b) = vm.objects[held.page()].value[held.slot()].data {
         return b.map(|x| u8.wrap(x))
     }
     return []
+}
+
+fn raw(vm: mut Vm, this: Ref) -> List<u8> ! Thrown {
+    let bytes = try bytes_in(vm, this)
+    if bytes.is_empty() {
+        let name = try vm.text(vm.peek_r(this, NAME))
+        fail vm.raise(ILLEGAL_STATE_EXCEPTION, "Calcite can connect to {name}, but can't say which address it has")
+    }
+    return bytes
+}
+
+/// The address as text, or none for a name that isn't looked up.
+pub fn ip_text(vm: Vm, address: Ref) -> String? ! Thrown {
+    let bytes = try bytes_in(vm, address)
+    return if bytes.is_empty() { none } else { some(shown(bytes)) }
+}
+
+fn shown_at(vm: Vm, address: Ref) -> String ! Thrown {
+    return (try ip_text(vm, address)) ?? "<unresolved>"
+}
+
+/// The name a socket's address has.
+pub fn name_of(vm: mut Vm, address: Ref) -> String ! Thrown {
+    return try vm.text(try socket_host(mut vm, address))
+}
+
+fn name_at(vm: Vm, this: Ref) -> String ! Thrown {
+    return (try vm.text(vm.peek_r(this, NAME))).to_lower_root()
 }
 
 fn shown(bytes: List<u8>) -> String {
@@ -136,6 +171,27 @@ pub fn by_name(vm: mut Vm, host: Ref) -> Ref ! Thrown {
     return found
 }
 
+//@ java/net/InetAddress.getAllByName(Ljava/lang/String;)[Ljava/net/InetAddress;
+pub fn all_by_name(vm: mut Vm, host: Ref) -> Ref ! Thrown {
+    let text = if host == NULL { String() } else { try vm.text(host) }
+    var one = NULL
+    if text.is_empty() or text == "localhost" or bytes_of(text) != none {
+        one = try by_name(mut vm, host)
+    } else {
+        one = vm.new_object(INET4_ADDRESS)
+        vm.put_r(one, NAME, host)
+        let held = vm.new_with(BYTE_ARRAY, Data.Bytes([]))
+        vm.put_r(one, BYTES, held)
+    }
+    return vm.new_with(INET_ADDRESS_ARRAY, Data.Refs([one]))
+}
+
+/// The server doesn't say what its machine is called, so this is what one says that only knows itself.
+//@ java/net/InetAddress.getLocalHost()Ljava/net/InetAddress;
+pub fn local_host(vm: mut Vm) -> Ref {
+    return loopback(mut vm)
+}
+
 //@ java/net/InetAddress.getByAddress([B)Ljava/net/InetAddress;
 pub fn by_address(vm: mut Vm, bytes: Ref) -> Ref ! Thrown {
     try vm.not_null(bytes)
@@ -149,6 +205,19 @@ pub fn by_address(vm: mut Vm, bytes: Ref) -> Ref ! Thrown {
     return new_address(mut vm, NULL, all)
 }
 
+//@ java/net/InetAddress.getByAddress(Ljava/lang/String;[B)Ljava/net/InetAddress;
+pub fn by_address_named(vm: mut Vm, name: Ref, bytes: Ref) -> Ref ! Thrown {
+    let made = try by_address(mut vm, bytes)
+    vm.put_r(made, NAME, name)
+    return made
+}
+
+//@ java/net/InetAddress.isMulticastAddress()Z
+pub fn is_multicast(vm: mut Vm, this: Ref) -> bool ! Thrown {
+    let b = try raw(mut vm, this)
+    return if b.len() == 4 { b[0] & 0xF0 == 0xE0 } else { b[0] == 0xFF }
+}
+
 //@ java/net/InetAddress.getLoopbackAddress()Ljava/net/InetAddress;
 pub fn loopback(vm: mut Vm) -> Ref {
     let name = vm.new_text("localhost")
@@ -157,7 +226,7 @@ pub fn loopback(vm: mut Vm) -> Ref {
 
 //@ java/net/InetAddress.getHostAddress()Ljava/lang/String;
 pub fn host_address(vm: mut Vm, this: Ref) -> Ref ! Thrown {
-    let text = shown(try raw(vm, this))
+    let text = shown(try raw(mut vm, this))
     return vm.new_text(text)
 }
 
@@ -170,24 +239,24 @@ pub fn host_name(vm: mut Vm, this: Ref) -> Ref ! Thrown {
 
 //@ java/net/InetAddress.getAddress()[B
 pub fn address_bytes(vm: mut Vm, this: Ref) -> Ref ! Thrown {
-    let bytes = try raw(vm, this)
+    let bytes = try raw(mut vm, this)
     return vm.new_with(BYTE_ARRAY, Data.Bytes(bytes.map(|b| i8.wrap(b))))
 }
 
 //@ java/net/InetAddress.isLoopbackAddress()Z
-pub fn is_loopback(vm: Vm, this: Ref) -> bool ! Thrown {
-    let b = try raw(vm, this)
+pub fn is_loopback(vm: mut Vm, this: Ref) -> bool ! Thrown {
+    let b = try raw(mut vm, this)
     return if b.len() == 4 { b[0] == 127 } else { b[..15].all(|x| x == 0) and b[15] == 1 }
 }
 
 //@ java/net/InetAddress.isAnyLocalAddress()Z
-pub fn is_any(vm: Vm, this: Ref) -> bool ! Thrown {
-    return (try raw(vm, this)).all(|x| x == 0)
+pub fn is_any(vm: mut Vm, this: Ref) -> bool ! Thrown {
+    return (try raw(mut vm, this)).all(|x| x == 0)
 }
 
 //@ java/net/InetAddress.isSiteLocalAddress()Z
-pub fn is_site_local(vm: Vm, this: Ref) -> bool ! Thrown {
-    let b = try raw(vm, this)
+pub fn is_site_local(vm: mut Vm, this: Ref) -> bool ! Thrown {
+    let b = try raw(mut vm, this)
     if b.len() == 16 {
         return b[0] == 0xFE and b[1] & 0xC0 == 0xC0
     }
@@ -195,19 +264,26 @@ pub fn is_site_local(vm: Vm, this: Ref) -> bool ! Thrown {
 }
 
 //@ java/net/InetAddress.isLinkLocalAddress()Z
-pub fn is_link_local(vm: Vm, this: Ref) -> bool ! Thrown {
-    let b = try raw(vm, this)
+pub fn is_link_local(vm: mut Vm, this: Ref) -> bool ! Thrown {
+    let b = try raw(mut vm, this)
     return if b.len() == 4 { b[0] == 169 and b[1] == 254 } else { b[0] == 0xFE and b[1] & 0xC0 == 0x80 }
 }
 
 //@ java/net/InetAddress.equals(Ljava/lang/Object;)Z
 pub fn equals(vm: Vm, this: Ref, other: Ref) -> bool ! Thrown {
-    return vm.is_a(other, INET_ADDRESS) and (try raw(vm, this)) == (try raw(vm, other))
+    if not vm.is_a(other, INET_ADDRESS) {
+        return false
+    }
+    let a = try bytes_in(vm, this)
+    return a == (try bytes_in(vm, other)) and (not a.is_empty() or (try name_at(vm, this)) == (try name_at(vm, other)))
 }
 
 //@ java/net/InetAddress.hashCode()I
 pub fn hash_code(vm: Vm, this: Ref) -> i32 ! Thrown {
-    let bytes = try raw(vm, this)
+    let bytes = try bytes_in(vm, this)
+    if bytes.is_empty() {
+        return (try name_at(vm, this)).java_hash()
+    }
     var h: i32 = 0
     for i in 0..bytes.len() / 4 {
         for k in 0usize..4 {
@@ -220,7 +296,7 @@ pub fn hash_code(vm: Vm, this: Ref) -> i32 ! Thrown {
 fn full(vm: Vm, this: Ref) -> String ! Thrown {
     let name = try vm.get_r(this, NAME)
     let first = if name == NULL { String() } else { try vm.text(name) }
-    return "{first}/{shown(try raw(vm, this))}"
+    return "{first}/{try shown_at(vm, this)}"
 }
 
 //@ java/net/InetAddress.toString()Ljava/lang/String;
@@ -235,6 +311,20 @@ fn check_port(vm: mut Vm, port: i32) ! Thrown {
     if port < 0 or port > 65535 {
         fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "port out of range:{port}")
     }
+}
+
+/// An address with a port: of a name, which may be null for this machine, or of an InetAddress.
+pub fn socket_to(vm: mut Vm, to: Ref, port: i32) -> Ref ! Thrown {
+    let o = vm.new_object(INET_SOCKET_ADDRESS)
+    if vm.is_a(to, INET_ADDRESS) {
+        try init_with(mut vm, o, to, port)
+    } else if to == NULL {
+        let here = loopback(mut vm)
+        try init_with(mut vm, o, here, port)
+    } else {
+        try init_named(mut vm, o, to, port)
+    }
+    return o
 }
 
 /// An address with a port, for a player's connection.
@@ -321,7 +411,7 @@ pub fn socket_text(vm: mut Vm, this: Ref) -> Ref ! Thrown {
     if address == NULL {
         first = "{try vm.text(host)}/<unresolved>"
     } else if host != NULL {
-        first = "{try vm.text(host)}/{shown(try raw(vm, address))}"
+        first = "{try vm.text(host)}/{try shown_at(vm, address)}"
     } else {
         first = try full(vm, address)
     }

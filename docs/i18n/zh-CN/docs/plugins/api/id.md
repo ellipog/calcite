@@ -119,3 +119,31 @@ int32_t calcite_v1_tag_entries(uint64_t ctx, uint32_t registry, const uint8_t* t
 | `tag` | `str` | 标签，例如 `minecraft:logs`，不带 `#`。 |
 
 结果： `bytes`. 一个 NBT 列表，按标签的顺序列出每个条目的 ID。
+
+## block_table
+
+所有方块及其状态和属性，只需读取一次：有了它，插件就能自己处理状态编号。状态的编号等于方块的第一个编号，加上每个属性的取值位置乘以其后各属性所产生的状态数。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 380 | 1.21 | region, global, worldgen, net, storage, server | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_block_table(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+结果： `bytes`. 一个 NBT 复合标签。按 ID 顺序，每个方块：`blocks` 是名称，整数数组 `first` 和 `default` 是第一个状态和默认状态，`class` 是原版中对应 Java 类在 `classes` 里的位置，多一项的 `starts` 是其属性在整数数组 `of` 中的起始位置。`of` 里是 `properties` 中的位置，`properties` 是带有 `name` 和 `values` 的复合标签列表。`states` 是状态总数。
+
+## block_facts
+
+每个方块状态的特性，与所在位置无关，只需读取一次。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 381 | 1.21 | region, global, worldgen, net, storage, server | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_block_facts(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+结果： `bytes`. 一个 NBT 复合标签。每个状态：字节数组 `light`、`map_color` 和 `sound`（在 `sounds` 中的位置），整数数组 `shape`（在 `shapes` 中的位置），以及整数数组 `flags`。每个方块：`hardness`、`resistance`、`push_reaction`（0 正常，1 被破坏，2 阻挡，3 忽略，4 只能推）和 `item`。形状是一个列表，列出每个箱子的最低角和最高角，每个箱子六个数。标志依次为：1 固体，2 可替换，4 没有碰撞，8 碰撞为完整方块，16 液体，32 会被熔岩点燃，64 传导红石，128 随机刻，256 能遮住相邻的面，512 含有流体，1024 有方块实体，2048 没有正确的工具就不掉落，4096 自行决定是否造成窒息，8192 会造成窒息。从第 14 位起每组六位：下、上、北、南、西、东各面，分别表示能支撑完整的东西、中央的东西和刚性的东西。

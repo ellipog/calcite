@@ -4,8 +4,9 @@ import calcite.{CALL_KIND_ASYNC, CALL_KIND_COMMAND, CALL_KIND_RELOAD, CALL_KIND_
 import calcite.abi
 import calcite.kit.{CommandInput, Event, input_of, to_bytes, u64_le}
 import jrt.base.{Ref, Thrown}
+import jrt.completions.{for_client, last_word}
 import jrt.happenings.{Happening, Reply}
-import jrt.host.{HTTP_CALLBACK}
+import jrt.host.{HTTP_CALLBACK, SOCKET_CALLBACK}
 import jrt.outside.{Place, Uuid}
 import jrt.players.{Who}
 import jrt.plugins.{Moved, Spot, enable_all, shut_down}
@@ -35,8 +36,6 @@ struct Machine {
     stopping: bool = false
     /// How many ticks it has had.
     ticks: i64 = 0
-    /// A player's last click on a block and when, as the client clicks the air right after.
-    clicked: (Uuid, i64, i32)? = none
 }
 
 /// Loads the plugins that `makers` make, whose folders in `plugins/` are `folders`, in the same order,
@@ -140,7 +139,7 @@ pub fn call(token: u64, kind: u32, target: u64, input_len: u32) -> i32 {
     return match kind {
         CALL_KIND_COMMAND => command(token),
         CALL_KIND_TASK => if target == u64(TICK_CALLBACK) { tick(token) } else { STATUS_OK },
-        CALL_KIND_ASYNC => if target == u64(HTTP_CALLBACK) and input_len >= 8 { answered(token) } else { STATUS_OK },
+        CALL_KIND_ASYNC => if (target == u64(HTTP_CALLBACK) or target == u64(SOCKET_CALLBACK)) and input_len >= 8 { answered(token, target) } else { STATUS_OK },
         CALL_KIND_RELOAD => reloaded(token),
         _ => STATUS_OK,
     }
@@ -174,10 +173,14 @@ fn tick(token: u64) -> i32 {
     return STATUS_OK
 }
 
-fn answered(token: u64) -> i32 {
+fn answered(token: u64, target: u64) -> i32 {
     let ok(op) = input_of(token) else return STATUS_BAD_LAYOUT
     var m = take(token) else return STATUS_OK
-    m.vm.host.take_answer(u64_le(op))
+    if target == u64(HTTP_CALLBACK) {
+        m.vm.host.take_answer(u64_le(op))
+    } else {
+        m.vm.host.take_news(u64_le(op))
+    }
     put(m)
     return STATUS_OK
 }
@@ -201,7 +204,7 @@ fn command(token: u64) -> i32 {
     }
     let label = m.vm.host.label(cmd.label)
     if let (_, partial) = cmd.suggest {
-        let options = plugins.complete_command(mut m.vm, who, "{label} {partial}")
+        let options = for_client(plugins.complete_command(mut m.vm, who, "{label} {partial}"), last_word(partial))
         put(m)
         // Bukkit completes the last word, and leaves the ones before it.
         let from = if let at = partial.find_last(" ") { partial[..at + 1].utf16_len() } else { 0 }
@@ -245,14 +248,17 @@ fn heard(token: u64, id: u32) -> (Machine, Event)? {
 }
 
 /// Something the library brings the plugin with functions that have a `//@on` line: `ask` those that
-/// say something back, and `tell` those that don't.
+/// say something back, and `tell` those that don't, who see what the others made of it.
 pub fn happened(token: u64, id: u32, ask: List<fn(mut Vm, Happening, mut Reply)>, tell: List<fn(mut Vm, Happening)>) -> i32 {
     let (kept, e) = heard(token, id) else return STATUS_OK
     var m = kept
-    let what = Happening { fields: e.fields.copy(), is_cancelled: abi.event_cancelled(token) == 1 }
+    var what = Happening { fields: e.fields.copy(), is_cancelled: abi.event_cancelled(token) == 1 }
     var reply = Reply()
     for f in ask {
         f(mut m.vm, what, mut reply)
+    }
+    if let to = reply.cancelled {
+        what.is_cancelled = to
     }
     for f in tell {
         f(mut m.vm, what)
@@ -433,59 +439,6 @@ pub fn player_respawn(token: u64, id: u32) -> i32 {
     return status
 }
 
-/// A player used an item on a block, or clicked it with an empty hand. The left button is `jrt.hits`, and
-/// Calcite tells of no step on a pressure plate.
-pub fn player_interact_block(token: u64, id: u32) -> i32 {
-    let (kept, e) = heard(token, id) else return STATUS_OK
-    var m = kept
-    var status = STATUS_OK
-    if let who = player_in(m, e, "player") {
-        if let (x, y, z) = spot_in(e, "pos") {
-            if let here = m.vm.host.place_of(who) {
-                let face = match e.get<i32>("face") ?? 1 {
-                    0 => "DOWN",
-                    1 => "UP",
-                    2 => "NORTH",
-                    3 => "SOUTH",
-                    4 => "WEST",
-                    _ => "EAST",
-                }
-                let hand = e.get<i32>("hand") ?? 0
-                m.clicked = some((who, m.ticks, hand))
-                let now = plugins.player_interact(mut m.vm, who, "RIGHT_CLICK_BLOCK", some(Spot { world: here.world, x: x, y: y, z: z }), face, hand_name(hand))
-                if now.block_denied {
-                    status = cancel(token)
-                }
-            }
-        }
-    }
-    put(m)
-    return status
-}
-
-fn hand_name(hand: i32) -> str {
-    return if hand == 1 { "OFF_HAND" } else { "HAND" }
-}
-
-/// A player used the item they hold. The client asks for this too after a click on a block that did
-/// nothing, which Bukkit has told of already.
-pub fn player_use_item(token: u64, id: u32) -> i32 {
-    let (kept, e) = heard(token, id) else return STATUS_OK
-    var m = kept
-    var status = STATUS_OK
-    if let who = player_in(m, e, "player") {
-        let hand = e.get<i32>("hand") ?? 0
-        if m.clicked != some((who, m.ticks, hand)) {
-            let now = plugins.player_interact(mut m.vm, who, "RIGHT_CLICK_AIR", none, "", hand_name(hand))
-            if now.item_denied {
-                status = cancel(token)
-            }
-        }
-    }
-    put(m)
-    return status
-}
-
 pub fn block_break(token: u64, id: u32) -> i32 {
     let (kept, e) = heard(token, id) else return STATUS_OK
     var m = kept
@@ -523,7 +476,8 @@ pub fn block_place(token: u64, id: u32) -> i32 {
                 let (ax, ay, az) = spot_in(e, "against") ?? (x, y, z)
                 let state = m.vm.host.state_name(e.get<u32>("state") ?? 0)
                 m.vm.host.show_block(here.world, (x, y, z), state)
-                let stays = plugins.block_place(mut m.vm, who, Spot { world: here.world.copy(), x: x, y: y, z: z }, Spot { world: here.world, x: ax, y: ay, z: az }, "HAND")
+                let hand = if (e.get<i32>("hand") ?? 0) == 1 { "OFF_HAND" } else { "HAND" }
+                let stays = plugins.block_place(mut m.vm, who, Spot { world: here.world.copy(), x: x, y: y, z: z }, Spot { world: here.world, x: ax, y: ay, z: az }, hand)
                 if not stays {
                     status = cancel(token)
                 }

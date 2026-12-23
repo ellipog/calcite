@@ -1,0 +1,428 @@
+/// A converted plugin's database on a live server (CAL-2839). The driver is one with native methods, as
+/// SQLite's for Java is, and small enough to be written here. `DriverManager` finds Paper's by the
+/// address alone. One plugin has a copy of the driver under a package of its own, whose native methods
+/// Java wouldn't find. Each keeps its rows in a file of its own data folder over a restart.
+///
+/// A third plugin has its rows on another machine, which this plays: a MySQL server that knows one query.
+/// The driver for that is one in Calx, which only a plugin that names MySQL gets.
+module test.plugin_java_databases
+
+import std.fs.{is_file, make_dir_all, remove_dir_all, temp_dir, write_text}
+import std.net.{Event, Net}
+import std.path.{join}
+import std.thread.{Task, sleep}
+import test.support.java_class.{jar_of}
+import test.support.java_libraries.{World, library, said}
+import test.support.java_probes.{build_converter}
+import test.support.java_server.{Server}
+import test.support.plugin_compiler.{has_wasm_ld, test_calx}
+
+const DRIVER: str = #"
+class org/sqlite/SQLiteException extends java/sql/SQLException
+method <init> (Ljava/lang/String;I)V public
+aload_0
+aload_1
+aconst_null
+iload_2
+invokespecial java/sql/SQLException.<init> (Ljava/lang/String;Ljava/lang/String;I)V
+return
+end
+endclass
+class org/sqlite/core/DB
+method <init> ()V public
+aload_0
+invokespecial java/lang/Object.<init> ()V
+return
+end
+method newSQLException (ILjava/lang/String;)Lorg/sqlite/SQLiteException; static public
+new org/sqlite/SQLiteException
+dup
+aload_1
+iload_0
+invokespecial org/sqlite/SQLiteException.<init> (Ljava/lang/String;I)V
+areturn
+end
+endclass
+class org/sqlite/core/NativeDB extends org/sqlite/core/DB
+method <init> ()V public
+aload_0
+invokespecial org/sqlite/core/DB.<init> ()V
+return
+end
+method _open (Ljava/lang/String;I)V public native
+end
+method _close ()V public native
+end
+method prepare_utf8 ([B)J public native
+end
+method step (J)I public native
+end
+method finalize (J)I public native
+end
+method column_text (JI)Ljava/lang/String; public native
+end
+endclass
+class org/sqlite/Conn implements java/sql/Connection
+field db Lorg/sqlite/core/NativeDB;
+method <init> (Ljava/lang/String;)V public
+aload_0
+invokespecial java/lang/Object.<init> ()V
+aload_0
+new org/sqlite/core/NativeDB
+dup
+invokespecial org/sqlite/core/NativeDB.<init> ()V
+putfield org/sqlite/Conn.db Lorg/sqlite/core/NativeDB;
+aload_0
+getfield org/sqlite/Conn.db Lorg/sqlite/core/NativeDB;
+aload_1
+bipush 6
+invokevirtual org/sqlite/core/NativeDB._open (Ljava/lang/String;I)V
+return
+end
+method nativeSQL (Ljava/lang/String;)Ljava/lang/String; public
+aload_0
+getfield org/sqlite/Conn.db Lorg/sqlite/core/NativeDB;
+aload_1
+invokevirtual java/lang/String.getBytes ()[B
+invokevirtual org/sqlite/core/NativeDB.prepare_utf8 ([B)J
+lstore_2
+aload_0
+getfield org/sqlite/Conn.db Lorg/sqlite/core/NativeDB;
+lload_2
+invokevirtual org/sqlite/core/NativeDB.step (J)I
+bipush 100
+if_icmpeq row
+aconst_null
+goto over
+label row
+aload_0
+getfield org/sqlite/Conn.db Lorg/sqlite/core/NativeDB;
+lload_2
+iconst_0
+invokevirtual org/sqlite/core/NativeDB.column_text (JI)Ljava/lang/String;
+label over
+astore 4
+aload_0
+getfield org/sqlite/Conn.db Lorg/sqlite/core/NativeDB;
+lload_2
+invokevirtual org/sqlite/core/NativeDB.finalize (J)I
+pop
+aload 4
+areturn
+end
+method close ()V public
+aload_0
+getfield org/sqlite/Conn.db Lorg/sqlite/core/NativeDB;
+invokevirtual org/sqlite/core/NativeDB._close ()V
+return
+end
+endclass
+class org/sqlite/JDBC implements java/sql/Driver
+method <clinit> ()V static
+new org/sqlite/JDBC
+dup
+invokespecial org/sqlite/JDBC.<init> ()V
+invokestatic java/sql/DriverManager.registerDriver (Ljava/sql/Driver;)V
+return
+end
+method <init> ()V public
+aload_0
+invokespecial java/lang/Object.<init> ()V
+return
+end
+method connect (Ljava/lang/String;Ljava/util/Properties;)Ljava/sql/Connection; public
+aload_1
+ldc text "jdbc:sqlite:
+invokevirtual java/lang/String.startsWith (Ljava/lang/String;)Z
+ifne mine
+aconst_null
+areturn
+label mine
+new org/sqlite/Conn
+dup
+aload_1
+bipush 12
+invokevirtual java/lang/String.substring (I)Ljava/lang/String;
+invokespecial org/sqlite/Conn.<init> (Ljava/lang/String;)V
+areturn
+end
+endclass
+"#
+
+/// Opens `homes.db` in its folder, adds a row, says which there are, and what a wrong query fails with.
+const PLUGIN: str = #"
+class own/Main extends org/bukkit/plugin/java/JavaPlugin
+method <init> ()V public
+aload_0
+invokespecial org/bukkit/plugin/java/JavaPlugin.<init> ()V
+return
+end
+method say (Ljava/lang/String;)V
+aload_0
+invokevirtual own/Main.getLogger ()Ljava/util/logging/Logger;
+aload_1
+invokevirtual java/util/logging/Logger.info (Ljava/lang/String;)V
+return
+end
+method onEnable ()V public
+aload_0
+invokevirtual own/Main.getDataFolder ()Ljava/io/File;
+invokevirtual java/io/File.mkdirs ()Z
+pop
+LOOKUP
+ldc text "jdbc:sqlite:
+aload_0
+invokevirtual own/Main.getDataFolder ()Ljava/io/File;
+invokevirtual java/io/File.getPath ()Ljava/lang/String;
+ldc text "/homes.db
+concat (Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String; "@@@
+invokestatic java/sql/DriverManager.getConnection (Ljava/lang/String;)Ljava/sql/Connection;
+astore_1
+aload_0
+aload_1
+invokevirtual java/lang/Object.getClass ()Ljava/lang/Class;
+invokevirtual java/lang/Class.getName ()Ljava/lang/String;
+invokevirtual own/Main.say (Ljava/lang/String;)V
+aload_1
+ldc text "create table if not exists homes (name text primary key)
+invokeinterface java/sql/Connection.nativeSQL (Ljava/lang/String;)Ljava/lang/String;
+pop
+aload_1
+ldc text "insert into homes select 'home ' || count(*) from homes
+invokeinterface java/sql/Connection.nativeSQL (Ljava/lang/String;)Ljava/lang/String;
+pop
+aload_0
+aload_1
+ldc text "select 'rows: ' || group_concat(name, ', ') from homes
+invokeinterface java/sql/Connection.nativeSQL (Ljava/lang/String;)Ljava/lang/String;
+invokevirtual own/Main.say (Ljava/lang/String;)V
+label try
+aload_1
+ldc text "select * from nowhere
+invokeinterface java/sql/Connection.nativeSQL (Ljava/lang/String;)Ljava/lang/String;
+pop
+label tried
+goto over
+label caught
+astore_2
+aload_0
+aload_2
+invokevirtual java/sql/SQLException.getMessage ()Ljava/lang/String;
+aload_2
+invokevirtual java/sql/SQLException.getErrorCode ()I
+concat (Ljava/lang/String;I)Ljava/lang/String; "@ @
+invokevirtual own/Main.say (Ljava/lang/String;)V
+catch try tried caught java/sql/SQLException
+label over
+aload_1
+invokeinterface java/sql/Connection.close ()V
+return
+end
+endclass
+"#
+
+/// A plugin that keeps its rows. One with `moved` has the driver in its jar under that package, and names
+/// it to `Class.forName`, as plugins do.
+fn plugin(name: str, moved: str = "") -> List<u8> {
+    var text = "file plugin.yml\nname: {name}\nversion: 1\nmain: own.Main\napi-version: '1.21'\nendfile\n{PLUGIN}"
+    if moved.is_empty() {
+        text = text.replace("LOOKUP\n", "")
+    } else {
+        text = text.replace("LOOKUP\n", "ldc text \"org.sqlite.JDBC\ninvokestatic java/lang/Class.forName (Ljava/lang/String;)Ljava/lang/Class;\npop\n")
+        text = "{text}\n{DRIVER}\nfile META-INF/services/java.sql.Driver\norg.sqlite.JDBC\nendfile\n".replace("org/sqlite/", "{moved}/").replace("org.sqlite.", "{moved.replace("/", ".")}.")
+    }
+    return jar_of(text.replace("own/Main", "{name.to_lower_root()}/Main").replace("own.Main", "{name.to_lower_root()}.Main"))
+}
+
+/// Asks a server for the names in `homes` from a thread of its own, and another that isn't there.
+const REMOTE: str = #"
+file plugin.yml
+name: Remote
+version: 1
+main: remote.Main
+api-version: '1.21'
+endfile
+class remote/Main extends org/bukkit/plugin/java/JavaPlugin implements java/lang/Runnable
+method <init> ()V public
+aload_0
+invokespecial org/bukkit/plugin/java/JavaPlugin.<init> ()V
+return
+end
+method onEnable ()V public
+new java/lang/Thread
+dup
+aload_0
+invokespecial java/lang/Thread.<init> (Ljava/lang/Runnable;)V
+invokevirtual java/lang/Thread.start ()V
+return
+end
+method run ()V public
+aload_0
+ldc text "jdbc:mysql://127.0.0.1:PORT/homes
+invokevirtual remote/Main.ask (Ljava/lang/String;)V
+aload_0
+ldc text "jdbc:mysql://127.0.0.1:1/homes
+invokevirtual remote/Main.ask (Ljava/lang/String;)V
+return
+end
+method ask (Ljava/lang/String;)V
+label try
+aload_1
+ldc text "me
+ldc text "secret
+invokestatic java/sql/DriverManager.getConnection (Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)Ljava/sql/Connection;
+astore_2
+aload_2
+invokeinterface java/sql/Connection.createStatement ()Ljava/sql/Statement;
+ldc text "select name from homes
+invokeinterface java/sql/Statement.executeQuery (Ljava/lang/String;)Ljava/sql/ResultSet;
+astore_3
+aload_3
+invokeinterface java/sql/ResultSet.next ()Z
+pop
+aload_0
+aload_3
+iconst_1
+invokeinterface java/sql/ResultSet.getString (I)Ljava/lang/String;
+invokevirtual remote/Main.say (Ljava/lang/String;)V
+aload_2
+invokeinterface java/sql/Connection.close ()V
+label tried
+return
+label caught
+astore_2
+aload_0
+aload_2
+invokevirtual java/sql/SQLException.getSQLState ()Ljava/lang/String;
+aload_2
+invokevirtual java/sql/SQLException.getMessage ()Ljava/lang/String;
+concat (Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String; "@ @
+invokevirtual remote/Main.say (Ljava/lang/String;)V
+return
+catch try tried caught java/sql/SQLException
+end
+method say (Ljava/lang/String;)V
+aload_0
+invokevirtual remote/Main.getLogger ()Ljava/util/logging/Logger;
+aload_1
+invokevirtual java/util/logging/Logger.info (Ljava/lang/String;)V
+return
+end
+endclass
+"#
+
+/// The MySQL server, until `visits` connections have come and gone.
+struct Far {
+    net: Net
+    visits: i32
+}
+
+impl Task for Far {
+    fn run(own self) {
+        var left = self.visits
+        var events = List<Event>()
+        // What came on each connection that nobody has read yet.
+        var unread = Map<u32, List<u8>>()
+        while left > 0 {
+            self.net.poll(1000, mut events)
+            for e in events.copy() {
+                match e {
+                    Event.Accepted(c) => {
+                        // The protocol's version, the server's name, a number, half of a challenge, what
+                        // it can (all but TLS), a character set, its state, and the rest of the challenge.
+                        var hello: List<u8> = [10]
+                        hello.extend("8.0.36\0one\0abcdefgh\0".to_bytes())
+                        hello.extend([0xFF, 0xF7, 45, 2, 0, 0xFF, 0x81, 21, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+                        hello.extend("ijklmnopqrst\0mysql_native_password\0".to_bytes())
+                        self.net.write(c, far_packet(0, hello))
+                    },
+                    Event.Received(c) => {
+                        var got = unread.remove(c.id()) ?? List<u8>()
+                        _ = self.net.read(c, mut got)
+                        while got.len() > 4 and got.len() >= 4 + usize(got[0]) {
+                            let end = 4 + usize(got[0])
+                            let body = got[4..end].copy()
+                            let is_query = got[3] == 0 and body[0] == 3
+                            let text = String.from_utf8(body[1..].copy()) ?? String()
+                            if is_query and text == "select name from homes" {
+                                // One column of text, and one row of it.
+                                var column = List<u8>()
+                                for word in ["def", "homes", "homes", "homes", "name", "name"] { column.extend(far_text(word)) }
+                                column.extend([12, 45, 0, 64, 0, 0, 0, 253, 0, 0, 0, 0, 0])
+                                let all: List<List<u8>> = [[1], column, [0xFE, 0, 0, 2, 0], far_text("far away"), [0xFE, 0, 0, 2, 0]]
+                                for (i, part) in all.enumerate() { self.net.write(c, far_packet(u8.wrap(i + 1), part)) }
+                            } else if got[3] != 0 or body[0] != 1 {
+                                self.net.write(c, far_packet(got[3] + 1, [0, 0, 0, 2, 0, 0, 0]))
+                            }
+                            got = got[end..].copy()
+                        }
+                        unread.insert(c.id(), got)
+                    },
+                    Event.Closed(_) => left -= 1,
+                    _ => {},
+                }
+            }
+        }
+    }
+}
+
+fn far_text(text: str) -> List<u8> {
+    var out: List<u8> = [u8.wrap(text.len())]
+    out.extend(text.to_bytes())
+    return out
+}
+
+fn far_packet(count: u8, body: List<u8>) -> List<u8> {
+    var out: List<u8> = [u8.wrap(body.len()), 0, 0, count]
+    out.extend(body)
+    return out
+}
+
+pub fn main() {
+    let calx = test_calx() ?? String()
+    if calx.is_empty() or not has_wasm_ld() {
+        println("ok")
+        return
+    }
+    let dir = temp_dir()!
+    let w = World { dir: dir.copy(), converter: build_converter(calx, dir) }
+    let driver = library(dir, "org.paper:sqlite:1", String(DRIVER), licence: "Apache-2.0", files: "file META-INF/services/java.sql.Driver\norg.sqlite.JDBC\nendfile\n")
+    write_text(w.at("libraries.txt"), "library org.paper:sqlite:1 central Apache-2.0 {driver} org/sqlite/\noffers java.sql.Driver com/mysql/cj/jdbc/Driver mysql\noffers java.sql.Driver org/sqlite/JDBC\n")!
+
+    let plugins = w.at("plugins")
+    make_dir_all(plugins)!
+    for (name, moved) in [("Homes", ""), ("Warps", "warps/libs/sqlite")] {
+        let jar = w.jar(name, plugin(name, moved))
+        let out = w.run([jar, join(plugins.copy(), "{name.to_lower_root()}.calcite")]).output()!
+        assert(out.status.success() and not said(out).contains("aren't there"), said(out))
+        assert(not said(out).contains("sockets"), "a plugin that doesn't name MySQL opens no sockets: {said(out)}")
+    }
+    let net = Net.new()!
+    let port = net.listen("127.0.0.1", 0)!
+    let far = unsafe { Thread.spawn(Far { net: net, visits: 2 }) }
+    let remote = w.jar("Remote", jar_of(REMOTE.replace("PORT", "{port}")))
+    let made = w.run([remote, join(plugins.copy(), "remote.calcite")]).output()!
+    assert(made.status.success() and said(made).contains("sockets"), said(made))
+    for turn in 0..2 {
+        var s = Server.start(dir.copy(), plugins: 3)
+        for id in ["homes", "warps"] {
+            s.logged("[{id}] org.sqlite.Conn")
+            s.logged("[{id}] rows: home 0{if turn == 0 { "" } else { ", home 1" }}")
+            s.logged("[{id}] no such table: nowhere 1")
+        }
+        // Another machine answers in its own time, and each answer comes with a tick.
+        for _ in 0..1500 {
+            s.listen()
+            if s.log.any(|l| l.contains("Communications link failure")) { break }
+            s.rig.tick_n(1)
+            unsafe { sleep(20000000) }
+        }
+        s.logged("[remote] far away")
+        s.logged("[remote] 08S01 Communications link failure")
+        s.stop()
+    }
+    far.join()
+    assert(is_file(join(plugins.copy(), "homes/homes.db")) and is_file(join(plugins, "warps/homes.db")), "each has a file of its own")
+    remove_dir_all(dir)!
+    println("ok")
+}

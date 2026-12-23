@@ -1,0 +1,118 @@
+/// What plugins ask about a block where it is, and what they do to one besides setting it (CAL-2839):
+/// `block_look`, `block_drops` and `block_act`, by vanilla's own rules.
+module server.plugin_blocks
+
+import nbt.tag.{Tag}
+import plugin.abi_v1.{BlockLook, REGISTRY_BIOME}
+import plugin.registries.{entry_handle}
+import server.level.{Level}
+import world.block_level.{BLOCK_BROKEN, remove_block}
+import world.block_updates.{tick_block}
+import world.drops.{get_drops, pop_resource, spawn_after_break}
+import world.flowing.{tick_fluid}
+import worldgen.facts.{FULL, Facts, step_x, step_y, step_z}
+import worldgen.signals.{signal, strongly_powered}
+import worldgen.survive.{Env, can_survive, sturdy_there}
+
+/// `BoneMealItem`'s level event for what it grew.
+const GROWN: i32 = 1505
+
+/// What the block at `x`, `y`, `z` is like, in a chunk that's full, and whether `state` could stay
+/// there. The light is as vanilla's `getRawBrightness` with nothing taken off for the night.
+pub fn block_look(level: Level, x: i32, y: i32, z: i32, state: u32) -> BlockLook? {
+    let shared = level.shared_env() else return none
+    let Env { facts: f, ctx, .. } = shared.value
+    var look = BlockLook()
+    let biome = level.biome_at(x, y, z)
+    if biome >= 0 {
+        look.biome = entry_handle(REGISTRY_BIOME, u32.wrap(biome)).raw
+        if let climate = level.shared_climate() {
+            look.temperature = climate.value.at(biome, x, y, z, ctx.sea)
+            look.downfall = climate.value.downfall_of(biome)
+        }
+    }
+    look.sky_light = level.light_at(true, x, y, z)
+    look.block_light = level.light_at(false, x, y, z)
+    look.light = look.sky_light.max(look.block_light)
+    for d in 0..6 {
+        look.power |= side_signal(f, level, x, y, z, d) << u32.wrap(d * 4)
+        look.around |= side_signal(f, level, x + step_x(d), y + step_y(d), z + step_z(d), d) << u32.wrap(d * 4)
+    }
+    if let ok(strong) = strongly_powered(f, level, x, y, z, true) { look.direct_power = strong }
+    if let ok(true) = can_survive(shared.value, level, state, x, y, z) { look.stands = 1 }
+    return some(look)
+}
+
+// The signal the block there gives toward `d`, 0 to 15.
+fn side_signal(f: Facts, level: Level, x: i32, y: i32, z: i32, d: i32) -> u32 {
+    return if let ok(given) = signal(f, level, x, y, z, d, true) { u32.wrap(given.max(0).min(15)) } else { 0 }
+}
+
+/// What `state` at `x`, `y`, `z` drops broken with `tool` by the entity `by`, as `Block.getDrops`
+/// gives it, the empty stacks left out.
+pub fn block_items(level: mut Level, x: i32, y: i32, z: i32, state: u32, data: Tag?, tool: Tag?, by: i32?) -> List<Tag>? {
+    let shared = level.shared_env() else return none
+    let f = shared.value.facts.copy()
+    var out = List<Tag>()
+    for stack in get_drops(f, mut level, state, x, y, z, data, by, tool) {
+        if let item = stack { out.push(item.copy()) }
+    }
+    return some(out)
+}
+
+/// The block there broken as Bukkit's `breakNaturally` breaks it: with what it drops for `tool` where
+/// `drop`, seen and heard where `effect`, with its experience where `experience`, and left as the
+/// fluid it held.
+pub fn break_naturally(level: mut Level, x: i32, y: i32, z: i32, tool: Tag?, drop: bool, effect: bool, experience: bool) {
+    let shared = level.shared_env() else return
+    let f = shared.value.facts.copy()
+    let state = level.read_block(x, y, z) else return
+    if f.is_air(state) or level.change_refused(x, y, z) { return }
+    if effect { level.level_event(BLOCK_BROKEN, x, y, z, i32.wrap(state)) }
+    if drop {
+        let data = if f.has_block_entity(state) { level.block_entity_tag(x, y, z) } else { none }
+        for stack in get_drops(f, mut level, state, x, y, z, data, none, tool) { pop_resource(mut level, x, y, z, stack.copy()) }
+        spawn_after_break(f, mut level, state, x, y, z, tool, experience)
+    }
+    if let err(thrown) = remove_block(f, mut level, x, y, z) { level.unimplemented(thrown.message) }
+}
+
+/// Bone meal used on the block there, or on the water at its side `face`, `BoneMealItem.useOn`.
+pub fn use_bone_meal(level: mut Level, x: i32, y: i32, z: i32, face: i32) {
+    let shared = level.shared_env() else return
+    match level.bone_meal(shared.value, x, y, z) {
+        ok(true) => {
+            level.level_event(GROWN, x, y, z, 15)
+            return
+        },
+        ok(false) => {},
+        err(thrown) => {
+            level.unimplemented(thrown.message)
+            return
+        },
+    }
+    if face < 0 or face > 5 { return }
+    let ok(true) = sturdy_there(shared.value.facts, level, x, y, z, face, FULL) else return
+    let (nx, ny, nz) = (x + step_x(face), y + step_y(face), z + step_z(face))
+    match level.bone_meal(shared.value, nx, ny, nz) {
+        ok(true) => level.level_event(GROWN, nx, ny, nz, 15),
+        ok(false) => {},
+        err(thrown) => level.unimplemented(thrown.message),
+    }
+}
+
+/// A tick the block asked for, now.
+pub fn tick_there(level: mut Level, x: i32, y: i32, z: i32) {
+    let shared = level.shared_env() else return
+    let state = level.read_block(x, y, z) else return
+    if let err(thrown) = tick_block(shared.value, mut level, shared.value.facts.block(state), x, y, z) { level.unimplemented(thrown.message) }
+}
+
+/// A tick of the fluid there, now.
+pub fn tick_fluid_there(level: mut Level, x: i32, y: i32, z: i32) {
+    let shared = level.shared_env() else return
+    let state = level.read_block(x, y, z) else return
+    let fluid = shared.value.facts.fluid(state)
+    if fluid == 0 { return }
+    if let err(thrown) = tick_fluid(shared.value, mut level, fluid, x, y, z) { level.unimplemented(thrown.message) }
+}

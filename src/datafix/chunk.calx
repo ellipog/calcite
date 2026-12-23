@@ -8,7 +8,7 @@ module datafix.chunk
 
 import datafix.blocks.{fix_block_state_between, rename_block_between}
 import datafix.chunk_flattening.{fix_starts, leaf_distances, palette_chunk, protochunk, rename_heightmaps}
-import datafix.early.{inject_beds}
+import datafix.early.{beds_in, inject_beds}
 import datafix.names.{name_read_items}
 import datafix.fixes.{Run, UNREAD, Upgrade, be_id, be_states, block_entity, entity_list, entity_states, fix_keys, forget_marks, last_key, reversed, schema_version, strip_marks, strip_unread}
 import datafix.util.{bool_or, int_or, namespaced, rename, string_at, take_compound, take_list}
@@ -57,25 +57,29 @@ fn merged(a: List<i32>, b: List<i32>) -> List<i32> {
 /// `__context`, and 26.4's `DataVersion` after. `none` where vanilla's fixer throws, which the
 /// server reports as a crash, and as it was given, with 26.4's `DataVersion`, where a fix's
 /// result is an error. What vanilla logs at WARN as it reads the chunk is added to `warned`
-/// (CAL-737).
+/// (CAL-737). `none` too where the chunk is `oversized`.
 pub fn fix_chunk(given: own JavaHashMap<String, Tag>, from: i32, context: ChunkContext, warned: mut List<String>) -> JavaHashMap<String, Tag>? {
-    return upgrade_chunk_to(given, from, context, DATA_VERSION, mut warned).compound()
+    return fix_chunk_to(given, from, context, DATA_VERSION, mut warned)
 }
 
 /// `fix_chunk`, as what vanilla's fixer makes of it: where it throws, what it logged at ERROR
-/// first, if anything, with what it throws (CAL-778).
-pub fn upgrade_chunk(given: own JavaHashMap<String, Tag>, from: i32, context: ChunkContext, warned: mut List<String>) -> Upgrade {
-    return upgrade_chunk_to(given, from, context, DATA_VERSION, mut warned)
+/// first, if anything, with what it throws (CAL-778). Fails, saying why, where the chunk is
+/// `oversized` ([D2646](../../docs/decisions/D2646.md)).
+pub fn upgrade_chunk(given: own JavaHashMap<String, Tag>, from: i32, context: ChunkContext, warned: mut List<String>) -> Upgrade ! String {
+    return try upgrade_chunk_to(given, from, context, DATA_VERSION, mut warned)
 }
 
 /// `fix_chunk`, upgrading to data version `to` instead of 26.4's, as `upgradeChunkTag` does with
 /// a target, which 1493's file fix of legacy structures gives.
 pub fn fix_chunk_to(given: own JavaHashMap<String, Tag>, version: i32, context: ChunkContext, to: i32, warned: mut List<String>) -> JavaHashMap<String, Tag>? {
-    return upgrade_chunk_to(given, version, context, to, mut warned).compound()
+    return match upgrade_chunk_to(given, version, context, to, mut warned) {
+        ok(u) => u.compound(),
+        err(_) => none,
+    }
 }
 
 /// `fix_chunk_to`, as what vanilla's fixer makes of it, `upgrade_chunk` (CAL-778).
-pub fn upgrade_chunk_to(given: own JavaHashMap<String, Tag>, version: i32, context: ChunkContext, to: i32, warned: mut List<String>) -> Upgrade {
+pub fn upgrade_chunk_to(given: own JavaHashMap<String, Tag>, version: i32, context: ChunkContext, to: i32, warned: mut List<String>) -> Upgrade ! String {
     if version >= to {
         return Upgrade.Fixed(given)
     }
@@ -98,11 +102,21 @@ pub fn upgrade_chunk_to(given: own JavaHashMap<String, Tag>, version: i32, conte
         kept.insert(String("DataVersion"), Tag.Int(to))
         return Upgrade.Logged(said, Tag.Compound(kept))
     }
+    if from < 2832 {
+        if let why = overfull(root, from) {
+            fail why
+        }
+    }
     var first = true
     var marked = false
     for key in merged(fix_keys(), chunk_keys()) {
         if key <= from * 10 or key > to * 10 {
             continue
+        }
+        if key == 28320 {
+            if let why = oversized(root) {
+                fail why
+            }
         }
         var r = Run { key: key, from: from, first: first }
         first = false
@@ -1007,6 +1021,82 @@ fn delete_light(root: mut JavaHashMap<String, Tag>) {
 
 // --- `ChunkHeightAndBiomeFix` (2832) ---------------------------------------------------------
 
+// The most sections a chunk has, as a section's height is a byte.
+const MOST_SECTIONS: usize = 256
+// The most beds a chunk from before 1.13 has: every block of its 16 sections of 4,096.
+const MOST_BEDS: usize = 65536
+// The most longs a section's blocks take. A palette names each of its 4,096 blocks and air at most,
+// which is 13 bits for a block, 4 of them to a long.
+const MOST_LONGS: usize = 1024
+// The most entries the fix adds to the palettes of a chunk, all of its sections together. It's what
+// 16 sections can come to, all there were in a world's height before 1.17. The game's own palettes
+// have at most 1,024 added to each, or none, but for one of more than 4,096 blocks.
+const MOST_ADDED: usize = 524288
+// The most kinds of carving mask. The game has two, for air and for liquid.
+const MOST_MASKS: usize = 16
+
+// What a chunk saved at `from`, before 2832, has more of than any the game has saved, or none, as
+// it's given. Each of its sections costs the fixes the same however little is in it, and 1125's
+// makes a block entity of each bed.
+fn overfull(root: JavaHashMap<String, Tag>, from: i32) -> String? {
+    let found = root.find("Level") else return none
+    let Tag.Compound(level) = found else return none
+    let list = level.find("Sections") else return none
+    let Tag.List(sections) = list else return none
+    if sections.len() > MOST_SECTIONS {
+        return some("The chunk has {sections.len()} sections, more than the {MOST_SECTIONS} there can be")
+    }
+    if from < 1125 {
+        var beds: usize = 0
+        for s in sections {
+            let Tag.Compound(m) = s else continue
+            if let blocks = m.find("Blocks") {
+                beds += beds_in(blocks).len()
+            }
+        }
+        if beds > MOST_BEDS {
+            return some("The chunk has {beds} beds, more than the {MOST_BEDS} there can be")
+        }
+    }
+    return none
+}
+
+// What a chunk has more of than any the game has saved as the fix of 2832 comes to it, or none.
+// The fix takes the size of what it makes from the chunk, so a damaged one could have it take all
+// the memory there is ([D2646](../../docs/decisions/D2646.md)).
+fn oversized(root: JavaHashMap<String, Tag>) -> String? {
+    let found = root.find("Level") else return none
+    let Tag.Compound(level) = found else return none
+    if let masks = level.find("CarvingMasks") {
+        if let Tag.Compound(m) = masks {
+            if m.len() > MOST_MASKS {
+                return some("The chunk has {m.len()} carving masks, more than the {MOST_MASKS} there can be")
+            }
+        }
+    }
+    let list = level.find("Sections") else return none
+    let Tag.List(sections) = list else return none
+    var added: usize = 0
+    for s in sections {
+        let Tag.Compound(m) = s else continue
+        let palette = m.find("Palette") else continue
+        let packed = m.find("BlockStates") else continue
+        let entries = if let Tag.List(p) = palette { p.len() } else { 0 }
+        if entries == 1 {
+            continue
+        }
+        let longs = longs_of(packed).len()
+        if longs > MOST_LONGS {
+            return some("The chunk's section at height {int_or(m, "Y", 0)} has {longs} longs of blocks, more than the {MOST_LONGS} there can be")
+        }
+        added += (filled_to(entries, longs) ?? 0).saturating_sub(entries)
+    }
+    if added > MOST_ADDED {
+        return some("The chunk's sections have room for {added} more blocks than they name, more than the {MOST_ADDED} there can be")
+    }
+    return none
+}
+
 // `getBiomeContainers`' biomes by their old numeric IDs.
 fn biome_by_id(id: i32) -> String {
     let named: List<(i32, str)> = [
@@ -1231,18 +1321,22 @@ fn optimized_container(palette: Tag, data: Tag) -> Tag {
     if entries.len() == 1 {
         return container(palette.copy(), none)
     }
-    let bits_of_data = i64.wrap(longs_of(data).len()) * 64
-    let estimated = bits_of_data / 4096
-    let expected = i64(ceil_log2(i32.wrap(entries.len())))
-    if estimated <= expected {
-        return container(palette.copy(), some(data.copy()))
-    }
-    let minimum = (1 << i32.wrap(estimated - 1)) + 1
-    let extra = minimum - i32.wrap(entries.len())
-    for _ in 0..extra {
+    let minimum = filled_to(entries.len(), longs_of(data).len()) else return container(palette.copy(), some(data.copy()))
+    while entries.len() < minimum {
         entries.push(air_state())
     }
     return container(Tag.List(entries), some(data.copy()))
+}
+
+// How many entries a palette of `entries`, not 1, is padded to where its data is `longs` longs, as
+// one with as many bits for a block as those hold has more than half of what they can number: none
+// where that's no more bits than it needs. No more longs than `MOST_LONGS`.
+fn filled_to(entries: usize, longs: usize) -> usize? {
+    let estimated = i32.wrap(longs * 64 / 4096)
+    if estimated <= ceil_log2(i32.wrap(entries)) {
+        return none
+    }
+    return some((1usize << (estimated - 1)) + 1)
 }
 
 // `PoorMansPalettedContainer.get`: the palette's entry at a section's `(x, y, z)`, or none.
@@ -1312,11 +1406,11 @@ fn height_and_biome(r: mut Run, level: mut JavaHashMap<String, Tag>, dimension: 
     let min_section = if overworld { -4 } else { 0 }
     let biomes = biome_containers(level, overworld, min_section, mut increased)
     let air = container(Tag.List([air_state()]), none)
-    var blocks_in_chunk = List<String>()
+    var blocks_in_chunk = Set<String>()
     var bedrock: (List<Tag>, List<i64>)? = none
     match level.remove("Sections") {
         some(Tag.List(sections)) => {
-            var done = List<i32>()
+            var done = Set<i32>()
             var out = List<Tag>()
             for s in sections {
                 let m = match s {
@@ -1333,10 +1427,7 @@ fn height_and_biome(r: mut Run, level: mut JavaHashMap<String, Tag>, dimension: 
                     match m["Palette"] {
                         Tag.List(entries) => {
                             for e in entries {
-                                let name = name_or(some(e.copy()), "minecraft:air")
-                                if not blocks_in_chunk.contains(name) {
-                                    blocks_in_chunk.push(name)
-                                }
+                                blocks_in_chunk.insert(name_or(some(e.copy()), "minecraft:air"))
                             }
                         },
                         _ => {},
@@ -1350,9 +1441,7 @@ fn height_and_biome(r: mut Run, level: mut JavaHashMap<String, Tag>, dimension: 
                 if index >= 0 and usize.wrap(index) < biomes.len() {
                     result.insert(String("biomes"), biomes[usize.wrap(index)].copy())
                 }
-                if not done.contains(y) {
-                    done.push(y)
-                }
+                done.insert(y)
                 if int_or(m, "Y", i32.MAX) == 0 {
                     match held {
                         Tag.Compound(sc) => {
@@ -1377,7 +1466,7 @@ fn height_and_biome(r: mut Run, level: mut JavaHashMap<String, Tag>, dimension: 
             for (i, b) in biomes.enumerate() {
                 let y = i32.wrap(i) + min_section
                 if not done.contains(y) {
-                    done.push(y)
+                    done.insert(y)
                     var made = JavaHashMap<String, Tag>()
                     made.insert(String("Y"), Tag.Int(y))
                     made.insert(String("block_states"), air.copy())
@@ -1479,7 +1568,7 @@ fn height_and_biome(r: mut Run, level: mut JavaHashMap<String, Tag>, dimension: 
 
 // `predictChunkStatusBeforeSurface`: a status before `surface` guessed again from the blocks in
 // the chunk.
-fn predict_status(level: mut JavaHashMap<String, Tag>, blocks: List<String>) {
+fn predict_status(level: mut JavaHashMap<String, Tag>, blocks: Set<String>) {
     if not level.contains("Status") {
         return
     }
@@ -1625,7 +1714,8 @@ fn shift_upgrade_data(upgrade: mut JavaHashMap<String, Tag>) {
 fn proto_tick_list(level: mut JavaHashMap<String, Tag>) {
     rename(mut level, "LiquidTicks", "fluid_ticks")
     var lowest = 0
-    var containers = List<(i32, List<Tag>, List<i64>)>()
+    // Each height's palette and data, the last section's where two are at one.
+    var containers = Map<i32, (List<Tag>, List<i64>)>()
     if level.contains("Sections") {
         match level["Sections"] {
             Tag.List(sections) => {
@@ -1648,7 +1738,7 @@ fn proto_tick_list(level: mut JavaHashMap<String, Tag>) {
                                                 }
                                             }
                                             let data = if b.contains("data") { longs_of(b["data"]) } else { List<i64>() }
-                                            containers.push((y, palette, data))
+                                            containers.insert(y, (palette, data))
                                         },
                                         _ => {},
                                     }
@@ -1688,7 +1778,7 @@ fn is_compound(t: Tag) -> bool {
 
 // `makeTickList`: the ticks of a proto chunk's lists by section, each position but 0 a tick of
 // what's there, at time 0 and priority 0.
-fn tick_list(level: JavaHashMap<String, Tag>, containers: List<(i32, List<Tag>, List<i64>)>, min_y: i32, cx: i32, cz: i32, key: str, liquid: bool) -> List<Tag> {
+fn tick_list(level: JavaHashMap<String, Tag>, containers: Map<i32, (List<Tag>, List<i64>)>, min_y: i32, cx: i32, cz: i32, key: str, liquid: bool) -> List<Tag> {
     var out = List<Tag>()
     if not level.contains(key) {
         return out
@@ -1701,11 +1791,9 @@ fn tick_list(level: JavaHashMap<String, Tag>, containers: List<(i32, List<Tag>, 
         let sy = i32.wrap(index) + min_y
         var palette: List<Tag>? = none
         var data = List<i64>()
-        for (y, p, d) in containers {
-            if y == sy {
-                palette = some(p.copy())
-                data = d.copy()
-            }
+        if let (p, d) = containers.find(sy) {
+            palette = some(p.copy())
+            data = d.copy()
         }
         let positions = match ticks {
             Tag.List(l) => l.copy(),
@@ -2057,7 +2145,10 @@ fn structures_become_configured(root: mut JavaHashMap<String, Tag>) {
                 let to = configured(key.copy(), root) else continue
                 match out.remove(to) {
                     some(before) => {
-                        var all = longs_of(before)
+                        var all = match before {
+                            Tag.LongArray(v) => v,
+                            other => longs_of(other),
+                        }
                         for v in refs {
                             all.push(v)
                         }

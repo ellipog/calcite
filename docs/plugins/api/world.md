@@ -682,3 +682,81 @@ int32_t calcite_v1_world_sound(uint64_t ctx, uint64_t world, const uint8_t* soun
 | `pitch` | `f32` | Pitch, 1 for normal. |
 
 Returns 0 on success.
+
+## world_look
+
+Reads one part of a loaded world, with what this call and those before it did to it counted in. `time` has `time`, its clock's ticks, or 0 without one, `game_time`, `fixed` where the day stands still, and `bright` where the sky is light enough that nobody can sleep. `weather` has `raining`, `thundering` and how many ticks the `clear` weather, the `rain` and the `thunder` still last. `rules` has the server's game rules, a flag as a byte. `settings` has `seed`, `difficulty`, `hardcore`, `pvp`, `spawning`, `sea_level`, `logical_height`, `scale`, `ambient_light`, `sky_light`, `ceiling`, `flat` and `weather`, which is 1 where it can rain. `border` has `damage` for each block past `buffer`, `warning_distance` and `warning_time` in ticks. `spawn` has `pos`, `yaw` and `pitch`, or only `height`, the Y its generator would have it at, where the world was given none. `chunks` has the chunks that are `loaded` and those that are `forced`, packed as `x & 0xFFFFFFFF | z << 32`. Returns `bad_argument` for another part.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 385 | 1.21 | server | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_world_look(uint64_t ctx, uint64_t world, const uint8_t* part_ptr, size_t part_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | The loaded world. |
+| `part` | `str` | Which part. |
+
+Result: `bytes`. The part, as an NBT compound.
+
+## world_change
+
+Changes something about a loaded world at the tick barrier after a successful call. `world_look` has it at once. Returns `not_found` for a game rule there isn't, `unsupported` for a clock or weather the world hasn't, and `bad_argument` for anything else that can't be.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 386 | 1.21 | server | `world_write` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_world_change(uint64_t ctx, uint64_t world, const uint8_t* act_ptr, size_t act_len);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | The loaded world. |
+| `act` | `bytes` | An NBT compound whose `act` says what. `rule` sets the server's game rule `rule` to `value`, 1 or 0 for a flag. `time` sets the world's clock to `time` ticks. `weather` sets `raining`, `thundering` and how many ticks the `clear` weather, the `rain` and the `thunder` still last. `spawn` sets where it's spawned at, `pos`, `yaw` and `pitch`, which players only spawn at in the overworld. `border` sets `damage`, `buffer`, `warning_distance` and `warning_time`. `force` keeps the chunk `x`, `z` loaded if `forced` is 1, and lets it go if it's 0. What's left out of `weather` and `border` stays as it is. |
+
+Returns 0 on success.
+
+## feature_look
+
+What a feature, as a tree, would set at a place, without setting it. It comes out another way each time. Chunks around it that aren't loaded count as air. Returns what `block_get` does where it can't read the block, `not_found` for a feature there isn't, and `budget_exceeded` for one with more blocks than fit.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 387 | 1.21 | server | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_feature_look(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, const uint8_t* feature_ptr, size_t feature_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | The world. |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | The position. |
+| `feature` | `str` | The feature's ID. |
+
+Result: `bytes`. An NBT compound: `placed`, 1 if it would be placed there, and `blocks`, X, Y, Z and the state of each block in turn.
+
+## chunk_look
+
+What a chunk is like as it stands, without loading it.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 388 | 1.21 | server | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_chunk_look(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | The world. |
+| `chunk_x` | `i32` | The chunk's X. |
+| `chunk_z` | `i32` | The chunk's Z. |
+
+Result: `bytes`. An NBT compound: `loaded`, `forced`, `inhabited`, the ticks players have been near it, and `block_entities`, X, Y and Z of each block entity in turn.
