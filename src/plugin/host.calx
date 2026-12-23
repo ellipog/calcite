@@ -1116,6 +1116,12 @@ pub enum PlayerChange {
     Fx(u64?, u64, Vec3, PacketFx)
     // New offers for the villager whose trading menu the player has open.
     MerchantReset(u64)
+    // The place among these of a packet or a payload a call in the server scope sent, an interception or
+    // a channel it switched, or what it did to a menu, which is one of `Effects.menus`: how many of
+    // those come up to it and with it (D2930).
+    Sent(u64)
+    // Such a packet or payload for a player on their way to another world.
+    Late(u64, MenuOp)
 }
 
 /// What a paid teleport takes: whole levels, whatever they're worth, or points.
@@ -2537,7 +2543,11 @@ impl Bindings {
             return changes.actions.send_on(self.hooks.value, self.net.state, channel, payload)
         }
         if connection.generation() == 0 { return STATUS_STALE_HANDLE }
-        changes.posts.push(Post.Payload(connection.raw, c.name.copy(), payload.copy()))
+        if sends_in_order(self) {
+            queue_sent(mut changes, MenuOp.Payload(connection.raw, c.name.copy(), Shared(payload.copy())))
+        } else {
+            changes.posts.push(Post.Payload(connection.raw, c.name.copy(), payload.copy()))
+        }
         return STATUS_OK
     }
 
@@ -3137,6 +3147,19 @@ fn leave_registration(s: own Box<CoreState>, e: own Box<Effects>, status: i32) -
     var changes = e
     if status != STATUS_OK and s.value.bindings!.check_reload { changes.value.reload_registration_rejected = true }
     return leave(s, changes, status)
+}
+
+// Whether what a call sends goes in order with what else it does, and not as the next tick starts:
+// one in the server scope that isn't another plugin's service or a check (D2930).
+fn sends_in_order(b: Bindings) -> bool {
+    return b.whole and not b.serving and b.subject == none and b.mob == none
+}
+
+// Queues a packet, an interception's switch or a menu's change in its place among the call's changes to
+// players.
+fn queue_sent(e: mut Effects, op: own MenuOp) {
+    e.menus.push(op)
+    e.players.push(PlayerChange.Sent(u64(e.menus.len())))
 }
 
 // What a service's effects cost the call that takes them on, in effect bytes: what the service
@@ -3784,7 +3807,8 @@ impl CoreHost {
         var s = unsafe { state_at(self.state) }
         if not s.value.reserve(name.len()) { return exhausted(s) }
         var e = s.value.changes()
-        e.value.posts.push(Post.Channel(plugin, name, on))
+        let in_order = if let b = s.value.bindings { sends_in_order(b) } else { false }
+        if in_order { queue_sent(mut e.value, MenuOp.Channel(plugin, name, on)) } else { e.value.posts.push(Post.Channel(plugin, name, on)) }
         return leave(s, e, STATUS_OK)
     }
 
@@ -3955,7 +3979,10 @@ impl CoreHost {
         var s = unsafe { state_at(self.state) }
         if not s.value.reserve(bytes) { return exhausted(s) }
         var e = s.value.changes()
-        e.value.menus.push(op)
+        // What's in a slot is only sent later, or with the menu, so it needs no place.
+        let shows = if let MenuOp.Put(_, _, _) = op { false } else { true }
+        let in_order = if let b = s.value.bindings { sends_in_order(b) } else { false }
+        if shows and in_order { queue_sent(mut e.value, op) } else { e.value.menus.push(op) }
         return leave(s, e, STATUS_OK)
     }
 
@@ -9505,8 +9532,10 @@ impl HostV1 for CoreHost {
         var e = s.value.changes()
         var status = STATUS_WRONG_PHASE
         var plugin = 0u32
+        var in_order = false
         if let b = s.value.bindings {
             plugin = b.plugin
+            in_order = sends_in_order(b)
             status = if b.hooks.value.out_hook(b.plugin, subscription) == none or (connection != 0 and target.kind() != HANDLE_CONNECTION) {
                 STATUS_BAD_HANDLE
             } else if net and connection != 0 {
@@ -9520,6 +9549,8 @@ impl HostV1 for CoreHost {
                 status = STATUS_BUDGET_EXCEEDED
             } else if net {
                 e.value.actions.settings.push(OutSetting { subscription: subscription.raw, all: connection == 0, on: on })
+            } else if in_order {
+                queue_sent(mut e.value, MenuOp.Catch(plugin, subscription.raw, connection, on))
             } else {
                 e.value.posts.push(Post.Intercept(plugin, subscription.raw, connection, on))
             }
@@ -9641,7 +9672,12 @@ impl HostV1 for CoreHost {
         var s = unsafe { state_at(self.state) }
         if not s.value.reserve(name.len() + payload.len()) { return exhausted(s) }
         var e = s.value.changes()
-        e.value.posts.push(Post.Message(plugin, player.raw, name, payload.copy()))
+        let in_order = if let b = s.value.bindings { sends_in_order(b) } else { false }
+        if in_order {
+            queue_sent(mut e.value, MenuOp.Message(plugin, player.raw, name, Shared(payload.copy())))
+        } else {
+            e.value.posts.push(Post.Message(plugin, player.raw, name, payload.copy()))
+        }
         return leave(s, e, STATUS_OK)
     }
 
@@ -9678,7 +9714,8 @@ impl HostV1 for CoreHost {
     // From a net call, to its own connection in its state, sent once the call returns with its
     // custom payloads. From a region or the global instance, to an online player's connection in
     // play, which the network sends as the next tick starts, or drops if the connection has gone
-    // or left play by then, as it does a queued custom payload (CAL-2069).
+    // or left play by then, as it does a queued custom payload (CAL-2069). From a call in the server
+    // scope, in order with what else it does to players and menus (D2930).
     fn packet_send(mut self, ctx: CtxToken, connection: AbiHandle, state: u32, packet: u32, data: List<u8>) -> i32 {
         let allowed = sendable(state, packet, data.len())
         if allowed != STATUS_OK { return allowed }
@@ -9701,8 +9738,14 @@ impl HostV1 for CoreHost {
         }
         if status == STATUS_OK and not s.value.reserve(data.len()) { status = STATUS_BUDGET_EXCEEDED }
         if status == STATUS_OK {
+            var by: u32? = none
+            if let b = s.value.bindings {
+                if sends_in_order(b) { by = some(b.plugin) }
+            }
             if net {
                 status = e.value.actions.send_packet(state, packet, data)
+            } else if let plugin = by {
+                queue_sent(mut e.value, MenuOp.Packet(plugin, connection.raw, Shared(packet_bytes(packet, data))))
             } else {
                 e.value.posts.push(Post.Packet(connection.raw, packet_bytes(packet, data)))
             }
