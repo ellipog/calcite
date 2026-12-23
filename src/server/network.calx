@@ -184,7 +184,7 @@ import server.users.{Profiles, UserCache}
 import server.build_info.{BUILD_COMMIT, BUILD_TAG, current_target, short_commit}
 import server.console.{is_stop}
 import server.chat.{Chain, ChatMessage, LastSeenValidator, MOST_PENDING, MessageBody, SignatureCache, Throttler, is_illegal, signed_by_services}
-import server.chunk_jobs.{ChunkContext, ChunkJobs, Done, GenDiag, Loaded, Proto, SavedChunk, Whole as ChunkWhole}
+import server.chunk_jobs.{ChunkContext, ChunkJobs, Done, GenDiag, IoDiag, Loaded, Proto, SavedChunk, Whole as ChunkWhole}
 import server.contain.{Budget, CODEC_MARKER, PACKET_MARKER, PARSE_MARKER, Site, contained_report}
 import server.chunks.{ChunkSender, Spiral, VANILLA_VIEW, chunks_held, column, in_view}
 import server.commands.{RestartAsk, UpdateAsk, UpgradeAsk, ProfileAction, ComputeFrom, TestAction, TestNear, TestPick, DebugAction, ProfileAsk, TickAction, WhitelistAction, SOUND_SOURCES, PostEffectAction, CLONE_MOVE, CLONE_NORMAL, CloneFilter, ADVANCEMENT_EVERYTHING, ADVANCEMENT_FROM, ADVANCEMENT_THROUGH, ADVANCEMENT_UNTIL, BossBarAction, Condition, DamageFrom, DataAction, ForceLoadAction, DataPackAction, PackPlace, ItemAction, ItemFrom, ItemTarget, SlotsGiven, DataHow, DataSource, DataTarget, Destination, ExecuteEnd, ExecuteStep, Facing, Failure, FunctionArgs, ScheduleAction, TimeAction, GAMEMASTERS, NumberFormatGiven, OWNERS, Parsed, PregenCommand, ScoreboardAction, StoreTarget, TeamAction, TeamChange, TitleAction, WaypointAction, BorderAction, LootSource, LootTarget, LootTool, DialogAction, ParticleGiven, StopwatchAction, SAVE_ALL, SAVE_FLUSH, SAVE_OFF, TriggerChange, WeatherKind, failure_context, full_tree_for, registry_resource_names, help_node, parse_in, signable_in, tree, usage}
@@ -254,7 +254,7 @@ import server.crash_keeper.{Flush, Keep, ServerLoad}
 import server.light_service.{LightProbe}
 import server.quarantine.{Held as QuarantineHeld, QUARANTINE_FILE, Quarantine, describe as describe_held, describe_in as describe_held_in, entity_file}
 import server.player_save.{PlayerSaveSnap}
-import server.saving.{SETTLE_NANOS, Save, Saving, StoreReaders, WRITERS as SAVE_WRITERS}
+import server.saving.{Kept, SETTLE_NANOS, Save, Saving, StoreReaders, WRITERS as SAVE_WRITERS}
 import storage.pin.{pin_read}
 import storage.world_templates.{is_managed as managed_anvil, lifecycle as world_folder_lifecycle, mark_managed, publish as publish_template, recover_world, stage_template}
 import storage.rescue.{JournalSetup, LiveJournal, remove_journals}
@@ -13230,7 +13230,8 @@ impl Network {
     /// what they were asked since `seal_world` first, each file's header read again as the new
     /// process may have written it (CAL-1054). Its rescue journal starts again, as the server
     /// started it, what the new process journaled removed first: it ran on from the freeze, which
-    /// this one's world goes on from instead.
+    /// this one's world goes on from instead. It has an ID of its own, as the world may be marked as
+    /// written past the one before (CAL-2891).
     pub fn unseal_world(mut self) {
         if let d = mut self.driver.value { d.host.resume_services() }
         for d in self.all_levels() {
@@ -13250,7 +13251,9 @@ impl Network {
             self.journal_sealed = 0
             if let setup = self.journal_setup.copy() {
                 remove_journals(setup.folder.copy(), setup.locale, mut self.logs)
-                self.open_journal(setup, every)
+                var again = setup
+                again.id = hashed(again.id.to_bytes())
+                self.open_journal(again, every)
             }
         }
     }
@@ -13607,10 +13610,9 @@ impl Network {
         var lines = List<Entry>()
         var path = String()
         var file_json: Json? = none
-        if let files = self.progress_files {
-            path = files.file(id.to_string())
-            file_json = files.load(path, mut lines)
-        }
+        if let files = self.progress_files { path = files.file(id.to_string()) }
+        let waiting = if let saving = mut self.saving { saving.waiting_progress(path) } else { List<u8>() }
+        if let files = self.progress_files { file_json = files.load(path, mut lines, waiting) }
         let (read_path, json) = self.link.json_file(path, file_json, mut lines)
         return (read_path, json, lines)
     }
@@ -16681,13 +16683,21 @@ impl Network {
             self.journal_now()
         }
         self.journal_base(complete)
-        let synced = flush and self.saved_synced()
-        let saved = not flush or self.link.flushed(synced)
+        // A replay, which writes nothing, gives the answer the recording had (CAL-3007).
+        let worked = if flush { self.saved_synced() } else { self.journal_takes(force) }
+        let saved = self.link.flushed(worked)
         if saved {
             self.rpc_notify("server/saved", none)
         }
         self.warn_low_disk()
         return saved
+    }
+
+    // Whether the chunks a save hands over can go to the world: they're held back while the rescue
+    // journal can't be written, which a save someone `asked` for has tried once more first (CAL-2891).
+    fn journal_takes(mut self, asked: bool) -> bool {
+        let saving = mut self.saving else return true
+        return not saving.behind() or (asked and saving.catch_up())
     }
 
     // What a flush saved on the disk before it's done (CAL-1130), as `saveAllChunks(true)` ends
@@ -17361,11 +17371,19 @@ impl Network {
     }
 
     // A stopping server's last journal batch, before its stores are closed, with the saves a store
-    // kept in memory alone while its provider refused them (CAL-2828).
+    // kept in memory alone while its provider refused them (CAL-2828). Where the journal can't be
+    // written, the world is saved without it from here on (CAL-2891).
     fn journal_last(mut self) {
-        if self.journal_every <= 0 { return }
+        if self.journal_every <= 0 {
+            // With no journal to keep a file that couldn't be written, it's tried once more.
+            if let s = mut self.saving { _ = s.catch_up() }
+            return
+        }
         self.journal_now()
-        if let s = mut self.saving { s.settle_providers(SETTLE_NANOS) }
+        if let s = mut self.saving {
+            s.settle_providers(SETTLE_NANOS)
+            s.pass_journal()
+        }
         self.wait_saves()
         self.prune_journal_unloaded()
     }
@@ -17373,7 +17391,9 @@ impl Network {
     // What the level `d` hands over to be saved as it closes, and every entity chunk, in a batch of
     // its own, while its store is still open. Only in a world that a plugin made in a storage
     // provider, where nothing else takes it there: `journal_last` was before it (CAL-2917). What
-    // the provider refuses stays in the journal, and its store asks again till it has closed.
+    // the provider refuses stays in the journal, and its store asks again till it has closed. The
+    // levels after it are saved without the journal where this batch is the first that isn't written
+    // (CAL-2891).
     fn journal_closing(mut self, d: usize) {
         if self.journal_every <= 0 or not self.shared_provider_dimensions.contains(d) { return }
         let batch_seq = self.journal_batches + 1
@@ -17391,7 +17411,10 @@ impl Network {
         self.levels[d].batched(batch_seq)
         self.journal_batches = batch_seq
         if not self.hand_batch(saves, [], batch_seq) { return }
-        if let s = mut self.saving { s.settle_providers(0) }
+        if let s = mut self.saving {
+            s.settle_providers(0)
+            s.pass_journal()
+        }
         self.wait_saves()
         self.prune_journal_unloaded()
     }
@@ -18255,15 +18278,12 @@ impl Network {
     // a warning naming it, for the next start to recover (CAL-1882).
     fn journal_clean(mut self) -> Entry? {
         self.journal_prune_logs = none
-        if not self.journal_unflushed.is_empty() {
-            let en = restart_stores(Locale.En, self.journal_unflushed.copy())
-            let words = journal_kept_unflushed(self.locale, restart_stores(self.locale, self.journal_unflushed.copy()))
-            return some(Entry.warn("The rescue journal is kept, as these stores couldn't make the world's last saves durable; the next start recovers them from it: {en}").calcite(Look.Words(words)))
-        }
-        var saving = self.saving.take() else return none
-        saving.clean()
-        self.saving = some(saving)
-        return none
+        let keep = not self.journal_unflushed.is_empty()
+        if let saving = mut self.saving { saving.clean(keep) }
+        if not keep { return none }
+        let en = restart_stores(Locale.En, self.journal_unflushed.copy())
+        let words = journal_kept_unflushed(self.locale, restart_stores(self.locale, self.journal_unflushed.copy()))
+        return some(Entry.warn("The rescue journal is kept, as these stores couldn't make the world's last saves durable; the next start recovers them from it: {en}").calcite(Look.Words(words)))
     }
 
     // That the store of `kind`, `region`, `poi` or `entities`, in dimension `d` failed its last
@@ -18528,6 +18548,21 @@ impl Network {
         var saving = self.saving.take() else return
         saving.save(save)
         self.saving = some(saving)
+    }
+
+    /// For a test: what the chunk IO thread of the level `d` holds, if it's started (CAL-2891).
+    pub fn chunk_io_for_test(mut self, d: usize) -> IoDiag? {
+        return self.levels[d].chunk_io_for_test()
+    }
+
+    /// For a test: the rescue journal's next `count` batches can't be synced (CAL-2891).
+    pub fn fail_journal_syncs_for_test(mut self, count: u32, most: u64? = none) {
+        if let saving = mut self.saving { saving.fail_journal_syncs(count, most: most) }
+    }
+
+    /// For a test: what the saver keeps of what the disk refused (CAL-2891).
+    pub fn saver_kept_for_test(mut self) -> Kept? {
+        return if let saving = mut self.saving { some(saving.kept_for_test()) } else { none }
     }
 
     pub fn hold_saves(mut self) {
@@ -36349,9 +36384,10 @@ impl Network {
             let legacy = self.legacy_stats_path(profile.name)
             self.wait_player_saves(profile.id, legacy)
         }
+        let waiting = if let saving = mut self.saving { saving.waiting_player(profile.id) } else { List<u8>() }
         if let files = self.players {
             let now = self.clock.date_time(unsafe { self.clock.local_offset() })
-            found = match files.load(profile.id, profile.name, now, mut lines) {
+            found = match files.load(profile.id, profile.name, now, mut lines, waiting) {
                 ok(some(data)) => FileRead.Read(data),
                 ok(none) => FileRead.Absent,
                 err(e) => FileRead.Threw(e),
@@ -41219,11 +41255,6 @@ impl Network {
         self.share_provider(d, key, context, provider)
     }
 
-    /// For a test: the rescue journal's next batch can't be written, so the journal fails (CAL-3017).
-    pub fn fail_journal_for_test(mut self) {
-        if let saving = mut self.saving { saving.fail_next_journal_sync() }
-    }
-
     /// For a test: a restart hands this server's own stores over in place though they're an
     /// instance's, as it does those of a world that a plugin made (D2645).
     pub fn restarts_in_place_for_test(mut self) {
@@ -44603,10 +44634,9 @@ impl Network {
         var stats_json: Json? = none
         let legacy_stats = self.legacy_stats_path(profile.name)
         self.wait_player_saves(profile.id, legacy_stats)
-        if let files = self.stats_files {
-            stats_path = files.locate(profile.id.to_string(), profile.name.copy(), mut stats_lines)
-            stats_json = files.load(stats_path, mut stats_lines)
-        }
+        if let files = self.stats_files { stats_path = files.locate(profile.id.to_string(), profile.name.copy(), mut stats_lines) }
+        let waiting = if let saving = mut self.saving { saving.waiting_progress(stats_path) } else { List<u8>() }
+        if let files = self.stats_files { stats_json = files.load(stats_path, mut stats_lines, waiting) }
         let (stats_read, stats_found) = self.link.json_file(stats_path, stats_json, mut stats_lines)
         if let codecs = self.items {
             con.player.stats = PlayerStats.loaded(codecs, stats_found, stats_read, mut stats_lines)
