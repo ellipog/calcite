@@ -1,7 +1,7 @@
 module tools.jar2calcite.downloads
 
 import std.bytes.{base64, hex}
-import std.fs.{is_dir, is_file, list, metadata, read}
+import std.fs.{is_dir, is_file, list, metadata, read, read_text}
 import std.hash.{md5, sha1, sha256}
 import std.path
 import std.zip.{Zip}
@@ -13,6 +13,7 @@ import tools.jar2calcite.maven.{Artifact, MOST_JAR, Resolved, Store, about_by_ow
 import tools.jar2calcite.mined.{Wanted, mine}
 import tools.jar2calcite.renames.{Rule}
 import tools.jar2calcite.repacked.{licensed_by_parts}
+import tools.repo.{root}
 
 // The libraries a plugin downloads itself as it runs, with a loader of its own or somebody else's such as libby.
 // It still does all that on Calcite: it downloads the jar, checks it, and opens it. But no code can be made from it
@@ -20,6 +21,11 @@ import tools.jar2calcite.repacked.{licensed_by_parts}
 // them: from the folder given with `--libraries`, or from where the plugin itself would, with its checksums. What
 // it can't get is said, and the plugin finds none of its classes.
 
+/// What's left out and why, from the repository's root.
+const LIST: str = "tools/jar2calcite/downloads.txt"
+/// How much code a plugin's downloads can come to with every library that's only for a service: 12 MiB of classes.
+/// LuckPerms' come to 30, and to 17 without those.
+const MANY: u64 = 12582912
 /// The most of a file that could be a list of libraries, and of a POM in a jar.
 const MOST_LIST: usize = 1048576
 /// How many jars are looked at in the folder that's given, and how far down.
@@ -49,6 +55,14 @@ struct Here {
     bytes: List<u8>
     from: String
     host: String
+    is_given: bool
+}
+
+// Libraries that are left out, by `GROUP:NAME`, each with a part of its packages' names and why it can't work, or
+// what service it's for.
+struct LeftOut {
+    never: Map<String, (String, String)> = Map()
+    clients: Map<String, String> = Map()
 }
 
 /// The jars the plugin downloads, as it has them once it has renamed what it renames. `nested` are the ones in its
@@ -63,7 +77,20 @@ pub fn jars_downloaded(store: mut Store, jar: Jar, nested: List<LibraryJar>, inf
         classes.extend(l.classes())
     }
     let mined = mine(classes, lists_in(jar))
-    var wanted = mined.libraries.filter(|w| not info.libraries.any(|l| is_of(l, w.artifact)))
+    let left_out = try read_left_out()
+    var wanted: List<Wanted> = []
+    for w in mined.libraries {
+        if info.libraries.any(|l| is_of(l, w.artifact)) {
+            continue
+        }
+        if let known = left_out.never.find(place_of(w.artifact)) {
+            if is_named(classes, known.0) {
+                said.push("it downloads {w.artifact.shown()} as it runs, and that isn't in the plugin: {known.1}. What the plugin does with it doesn't work")
+            }
+            continue
+        }
+        wanted.push(w.copy())
+    }
     var local: List<Local> = if wishes.folder.is_empty() { [] } else { try jars_in(wishes.folder) }
     if wanted.is_empty() and local.is_empty() {
         return out
@@ -79,10 +106,15 @@ pub fn jars_downloaded(store: mut Store, jar: Jar, nested: List<LibraryJar>, inf
             local[k].is_used = true
             let bytes = try read(local[k].file)
             let sum = hex(sha256(bytes))
-            here.push(Here { wanted: w.copy(), bytes: bytes, from: "from the folder given with --libraries, SHA-256 {sum}", host: "" })
+            here.push(Here { wanted: w.copy(), bytes: bytes, from: "from the folder given with --libraries, SHA-256 {sum}", host: "", is_given: true })
         } else {
             left.push(w.copy())
         }
+    }
+    if not here.is_empty() and not left.is_empty() {
+        // The plugin ran where the folder is from, so what isn't in there is for something that server doesn't use.
+        said.push("{wishes.folder} has {here.len()} of the libraries it downloads as it runs, so these are the ones it uses with its settings there. The others aren't in the plugin: {left.map(|w| w.artifact.shown()).join(", ")}")
+        left = []
     }
     let to_get = left.filter(|w| not shop.has_jar(w.artifact, w.sums))
     if not to_get.is_empty() and not wishes.is_offline and not shop.places().is_empty() {
@@ -92,7 +124,7 @@ pub fn jars_downloaded(store: mut Store, jar: Jar, nested: List<LibraryJar>, inf
     var nowhere: List<String> = []
     for w in left {
         match shop.own_jar(w.artifact, w.sums) {
-            ok(got) => here.push(Here { wanted: w.copy(), bytes: got.bytes, from: "from {w.artifact.address(got.host)}, SHA-256 {got.sum}", host: got.host }),
+            ok(got) => here.push(Here { wanted: w.copy(), bytes: got.bytes, from: "from {w.artifact.address(got.host)}, SHA-256 {got.sum}", host: got.host, is_given: false }),
             err(e) => {
                 if is_not_there("{e}") {
                     nowhere.push(w.artifact.shown())
@@ -104,6 +136,10 @@ pub fn jars_downloaded(store: mut Store, jar: Jar, nested: List<LibraryJar>, inf
     }
     if not nowhere.is_empty() {
         said.push("it downloads {nowhere.join(", ")} as it runs, and that isn't in a repository it names. {how_else(info)}")
+    }
+    if here.map(|h| code_in(h.bytes)).sum() > MANY {
+        here = without_older(here, mut said)
+        here = without_clients(here, left_out, info, mut said)
     }
     // The names are only known once all of them are here.
     var opened: List<LibraryJar> = []
@@ -156,6 +192,114 @@ pub fn jars_downloaded(store: mut Store, jar: Jar, nested: List<LibraryJar>, inf
     }
     store.count(shop)
     return out
+}
+
+fn read_left_out() -> LeftOut ! Error {
+    var out = LeftOut()
+    let file = path.join(root(), LIST)
+    let text = (try read_text(file).context("reading {file}")) else fail "{file} isn't UTF-8"
+    for (i, line) in text.lines().enumerate() {
+        let words = line.split_whitespace()
+        if words.is_empty() or words[0].starts_with("#") {
+            continue
+        }
+        if words[0] == "never" and words.len() > 3 {
+            out.never.insert(words[1].copy(), (words[2].copy(), words[3..].join(" ")))
+        } else if words[0] == "client" and words.len() > 2 {
+            out.clients.insert(words[1].copy(), words[2..].join(" "))
+        } else {
+            fail "{LIST}:{i + 1}: expected `never GROUP:NAME PART WHY` or `client GROUP:NAME SERVICE`"
+        }
+    }
+    return out
+}
+
+// Whether one of the classes names one in a package with `part` in its name.
+fn is_named(classes: List<ClassFile>, part: String) -> bool {
+    let within = "/{part}/"
+    for c in classes {
+        for x in c.consts.value {
+            let Class(at) = x else continue
+            let Utf8(name) = c.consts.value[at] else continue
+            if name.contains(within) or name.starts_with(within[1..]) {
+                return true
+            }
+        }
+    }
+    return false
+}
+
+fn place_of(a: Artifact) -> String {
+    return "{a.group}:{a.name}"
+}
+
+// The libraries without the older one where a plugin has two versions of the same. It has the older for what it wrote
+// with that before, such as a database's file.
+fn without_older(here: List<Here>, said: mut List<String>) -> List<Here> {
+    var kept: List<Here> = []
+    for h in here {
+        let a = h.wanted.artifact.copy()
+        let newer = here.position(|o| place_of(o.wanted.artifact) == place_of(a) and o.wanted.artifact.classifier == a.classifier and is_older(a.version, o.wanted.artifact.version))
+        if let k = newer {
+            if not h.is_given {
+                said.push("it downloads {a.shown()} as it runs and {here[k].wanted.artifact.version} of the same. The older isn't in the plugin, so it can't read what it wrote with that version")
+                continue
+            }
+        }
+        kept.push(h.copy())
+    }
+    return kept
+}
+
+// Whether a version comes before another, by its numbers.
+fn is_older(a: String, b: String) -> bool {
+    let first = numbers(a)
+    let second = numbers(b)
+    for i in 0..first.len().max(second.len()) {
+        let x = if i < first.len() { first[i] } else { 0i64 }
+        let y = if i < second.len() { second[i] } else { 0i64 }
+        if x != y {
+            return x < y
+        }
+    }
+    return false
+}
+
+fn numbers(version: String) -> List<i64> {
+    return version.replace("-", ".").split(".").map(|p| i64.parse(p) ?? 0)
+}
+
+// The libraries without those that are only for a service, for a plugin with many. Nobody said that the server has
+// one, and all of them together are more than anybody uses.
+fn without_clients(here: own List<Here>, left_out: LeftOut, info: PluginInfo, said: mut List<String>) -> List<Here> {
+    var kept: List<Here> = []
+    var services: List<String> = []
+    for h in here {
+        if not h.is_given {
+            if let service = left_out.clients.find(place_of(h.wanted.artifact)) {
+                if not services.contains(service) {
+                    services.push(service.copy())
+                }
+                continue
+            }
+        }
+        kept.push(h.copy())
+    }
+    if not services.is_empty() {
+        services.sort()
+        said.push("it can use {services.join(", ")}, each with libraries it downloads as it runs. They'd make it very large, so they aren't in it. If your server uses one, {lower_first(how_else(info))}")
+    }
+    return kept
+}
+
+fn lower_first(text: String) -> String {
+    return "{text[..1].to_lower_root()}{text[1..]}"
+}
+
+// How many bytes of classes are in a jar.
+fn code_in(bytes: List<u8>) -> u64 {
+    let ok(z) = Zip.open(bytes.copy()) else return 0
+    return z.entries().filter(|e| e.name.ends_with(".class")).map(|e| u64(e.size)).sum()
 }
 
 fn how_else(info: PluginInfo) -> String {
