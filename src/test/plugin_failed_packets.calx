@@ -3,9 +3,10 @@
 /// stopped as it spends the tick's budget and, on Wasmtime, one that crashes are faults of the
 /// plugin's: the click, the use of a block and the use of an item they were called for do what
 /// they do without the plugin, and the player stays. A click a handler cancels leaves the slots as
-/// they were. An answer for a resource pack that comes in configuration with no task waiting for
-/// one, as it does where a plugin sent the pack, is logged and the player joins. A click that fails
-/// in vanilla disconnects the player though the plugin listens for it.
+/// they were, also after one that was stopped or crashed. An answer for a
+/// resource pack that comes in configuration with no task waiting for one, as it does where a plugin
+/// sent the pack, is logged and the player joins. A click that fails in vanilla disconnects the
+/// player though the plugin listens for it.
 module test.plugin_failed_packets
 
 import java.uuid.{Uuid}
@@ -14,7 +15,7 @@ import plugin.loader.{Notice, PluginHost, Settings}
 import plugin.wasm.{WasmConfig}
 import protocol.common.{ClientInformation, ResourcePackAction, ServerboundClientInformation, ServerboundResourcePack}
 import protocol.configuration.{ServerboundSelectKnownPacks}
-import protocol.play.{ServerboundUseItem}
+import protocol.play.{ServerboundContainerClose, ServerboundUseItem}
 import protocol.state.{State}
 import pack.resources.{KnownPack}
 import std.crypto.{RsaKey}
@@ -29,11 +30,11 @@ import world.pos.{BlockPos}
 
 const ID: str = "faulty"
 
-// What's asked of the handlers: to fail, to spin past the tick's budget, to cancel, or to crash.
+// What's asked of the handlers: to fail, to spin past the tick's budget, to crash, or to cancel.
 const FAILS: i32 = 0
 const SPINS: i32 = 1
-const CANCELS: i32 = 2
-const CRASHES: i32 = 3
+const CRASHES: i32 = 2
+const CANCELS: i32 = 3
 
 const CODE: str = #"
 import calcite.{AbiError, LOG_LEVEL_INFO, RegionCtx}
@@ -60,8 +61,8 @@ fn go_wrong(ctx: RegionCtx, what: str, how: i32) ! AbiError {
         }
         try ctx.log(LOG_LEVEL_INFO, "spun {h}")
     }
-    if how == 2 { try Event.cancel(ctx, true) }
-    if how == 3 { panic("the handler crashed") }
+    if how == 2 { panic("the handler crashed") }
+    if how == 3 { try Event.cancel(ctx, true) }
 }
 
 // By the hotbar slot that's clicked.
@@ -132,12 +133,14 @@ fn goes_on(rig: mut Rig, client: usize, what: str, how: i32, bytes: own List<u8>
     rig.tick()
     if how == SPINS { call_time(mut rig, 0) }
     rig.tick()
+    // What a client's calls ran past their quarter of the budget is owed from the next ticks' quarters.
+    if how == SPINS { rig.tick_n(5) }
     check(not rig.clients[client].closed, "{label} disconnects the player")
     check(failed_packets(mut rig) == 0, "{label} is logged as a failed packet")
     let (lines, faults) = said(mut rig)
     check(lines == [label.copy()], "{label} logs {lines}")
     if how == CANCELS {
-        check(faults.is_empty(), "{label} is a fault: {faults[0].message}")
+        for f in faults { panic("{label} is a fault: {f.message}") }
         return
     }
     check(faults.len() == 1 and not faults[0].disabled, "{label} makes {faults.len()} faults")
@@ -198,8 +201,9 @@ fn live(dir: String, wasm: bool) {
     rig.tick()
     joins_after_a_pack(mut rig)
 
-    // On Wasmtime a crash leaves the plugin's instance unusable, so it's last.
-    let ways = [FAILS, SPINS, CANCELS]
+    // A native plugin that crashes takes the server with it. After each that goes wrong the next still
+    // runs, on Wasmtime in a new instance.
+    let ways: List<i32> = if wasm { [FAILS, SPINS, CRASHES, CANCELS] } else { [FAILS, SPINS, CANCELS] }
     for how in ways {
         rig.console("item replace entity Steve hotbar.{how} with minecraft:diamond 7")
         rig.console(String("item replace entity Steve player.cursor with minecraft:air"))
@@ -219,7 +223,10 @@ fn live(dir: String, wasm: bool) {
         rig.clients[steve].container = 0
         goes_on(mut rig, steve, "block", how, use_on(BlockPos { x: how, y: -60, z: 2 }, sequence))
         sequence += 1
-        check((rig.clients[steve].container > 0) == (how != CANCELS), "the chest's menu after use {how}")
+        let menu = rig.clients[steve].container
+        check((menu > 0) == (how != CANCELS), "the chest's menu after use {how}")
+        // Closed again, as a click in the inventory isn't one of an open menu's.
+        if menu > 0 { rig.send(steve, packet(ServerboundContainerClose { container_id: menu }, State.Play)) }
         rig.console(String("tp Steve 0.5 -60 0.5 0 0"))
         rig.accept_pending(steve)
     }
@@ -232,20 +239,14 @@ fn live(dir: String, wasm: bool) {
         let held = answer(mut rig, String("execute if items entity Steve weapon.mainhand minecraft:snowball"))
         check(held.contains("Count: {left}"), "after use {how}: {held}")
     }
-    if wasm {
-        rig.console("item replace entity Steve hotbar.{CRASHES} with minecraft:diamond 7")
-        rig.tick()
-        let state = rig.clients[steve].state_id
-        goes_on(mut rig, steve, "click", CRASHES, click_slot(0, state, i16.wrap(36 + CRASHES), 0i8, PICKUP))
-        check(tested(mut rig, String("if items entity Steve player.cursor minecraft:diamond")), String("the cursor after the crash"))
-    }
-
-    // One vanilla fails, which the plugin's told of first.
+    // One vanilla fails.
     let state = rig.clients[steve].state_id
     _ = failed_packets(mut rig)
     rig.send(steve, click_slot(0, state, -1i16, 0i8, SWAP))
     rig.tick_n(2)
-    check(rig.clients[steve].closed and failed_packets(mut rig) == 1, String("a click vanilla fails leaves the player on the server"))
+    check(rig.closes(steve), String("a click vanilla fails leaves the player on the server"))
+    let failed = failed_packets(mut rig)
+    check(failed == 1, "a click vanilla fails is logged {failed} times")
     check(rig.server.players_online() == 1, "{rig.server.players_online()} players are online, not 1")
     stopped(mut rig)
 }
