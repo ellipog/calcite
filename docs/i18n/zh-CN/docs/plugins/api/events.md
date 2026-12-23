@@ -1377,6 +1377,20 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | `what` | `str` | 否 | `enter` 或 `leave`。 |
 | `result` | `str` | 否 | 是否能入睡：`ok`、`not_possible_now`、`not_safe`、`too_far_away` 或 `obstructed`。只有 `ok` 会询问，其他的已经被拒绝。 |
 
+## player_hide
+
+插件对某位玩家隐藏了一位玩家或一个实体，或重新将其显示。会在该刻结束时通知。只要有插件监听此事件，新加入的玩家就不会显示给任何人，任何人也不会显示给他们，直到插件收到 `player_join` 为止，因此在那里被隐藏的玩家从未被看到过。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 89 | 1.21 | region | 否 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 否 | 看不到它的玩家。 |
+| `uuid` | `str` | 否 | 被隐藏者的 UUID，小写并带连字符。 |
+| `hidden` | `bool` | 否 | 该玩家是否不再能看到它。 |
+
 ## client_payload
 
 处于游戏阶段的客户端在插件用 `channel_open` 打开的通道上发送了自定义数据。无论由谁打开，所有插件都会收到。

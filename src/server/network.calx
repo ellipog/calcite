@@ -122,6 +122,7 @@ import plugin.virtual_hud.{HudView}
 import protocol.play.{ClientboundCommands, ClientboundTabList, NodeKind}
 import protocol.play.{ADD_PLAYER, UPDATE_LISTED, UPDATE_LIST_ORDER}
 import server.fake_entities.{FakeEntities, ShownEntity}
+import server.hiding.{Everyone, Hiding, Sifted, names_someone}
 import server.type_displays.{Anchor as DisplayAnchor, AnchorKey as DisplayKey, Models as DisplayModels, TypeDisplays}
 import std.nbt.{Tag as PluginTag, encode_any as encode_plugin_tag}
 import world.entities.{CompactFalling, Enchanted, same_places, IsoMobLane, MobClaims, MobSight, run_iso_mob_lane, sight_of, Entity, DeferredEntityItem, FALLING}
@@ -464,7 +465,7 @@ import world.edits.{COPY_BIOMES, COPY_ENTITIES, Copying, EDIT_ANY, EDIT_DONE, ED
 import world.guards.{Guards, guards_id}
 import world.world_causes.{ACT_ARRIVE, ACT_BREAK, ACT_BUILD, ACT_DROP, ACT_ENTER, ACT_FALL_HURT, ACT_HEAL, ACT_HUNGER, ACT_HURT_ANIMAL, ACT_HURT_MONSTER, ACT_LEAVE, ACT_MOB_HURT, ACT_MOB_SPAWN, ACT_MONSTER_SPAWN, ACT_OPEN, ACT_PICK_UP, ACT_PLACED_HURT, ACT_PLAYER_HURT, ACT_PVP, ACT_STEP, ACT_TRAMPLE, ACT_USE, ACT_USE_ENTITY, ACT_WARP, CAUSE_COMMAND, CAUSE_CREEPER, CAUSE_EXPLOSION, CAUSE_FALLING, CAUSE_FIREBALL, CAUSE_GROWTH, CAUSE_HOPPER, CAUSE_LIGHTNING, CAUSE_MOB, CAUSE_OTHER, CAUSE_PLAYER, CAUSE_PLUGIN, CAUSE_PORTAL, CAUSE_REDSTONE, CAUSE_TNT, CAUSE_WITHER}
 import plugin.abi_v1.{EVENT_ENTITY_CHANGE_BLOCK, EVENT_ENTITY_SHEAR, EVENT_ENTITY_SHOOT, EVENT_ENTITY_SPAWN, EVENT_EXPLOSION, EVENT_EXPLOSION_BLOCKS}
-import plugin.abi_v1.{EVENT_PLAYER_BED, EVENT_PLAYER_FISH, EVENT_PLAYER_FOOD, EVENT_PLAYER_TOGGLE}
+import plugin.abi_v1.{EVENT_PLAYER_BED, EVENT_PLAYER_FISH, EVENT_PLAYER_FOOD, EVENT_PLAYER_HIDE, EVENT_PLAYER_TOGGLE}
 import plugin.abi_v1.{SPAWN_REASON_BREEDING, SPAWN_REASON_COMMAND, SPAWN_REASON_CONVERSION, SPAWN_REASON_NATURAL, SPAWN_REASON_OTHER, SPAWN_REASON_PLUGIN, SPAWN_REASON_SPAWNER, SPAWN_REASON_SPAWN_EGG}
 import world.entities.{entity_mob, entity_spot, entity_stand, mob_entity, stand_entity}
 import world.ticks.{ScheduledTick}
@@ -1147,6 +1148,8 @@ struct Connection {
     virtual_dialog: Box<(u64, u64, Dialog)>? = none
     virtual_borders: SortedMap<u64, ClientboundInitializeBorder> = SortedMap<u64, ClientboundInitializeBorder>()
     virtual_hud: SortedMap<u64, HudView> = SortedMap<u64, HudView>()
+    // What plugins hide from the player, none while they hide nothing from anyone (CAL-2835).
+    hiding: Box<Hiding>? = none
 }
 
 // Whether `c` counts against `pending-connections-per-address`: its player hasn't joined, and its
@@ -10704,6 +10707,8 @@ pub struct FastSend {
     fast_play: bool = false
     fast_only: bool = false
     no_fakes: bool = false
+    // `no_fakes`, and nothing is hidden from them either (CAL-2835).
+    plain: bool = false
     gated: bool = false
     listed: bool = false
     threshold: i32 = -1
@@ -10848,6 +10853,13 @@ pub struct Network {
     permission_cursor: usize = 0
     permission_restore: usize = 0
     permission_cleanup_pending: bool = false
+    // The plugins that hide something, each with its epoch at the end of the last tick, whether
+    // what they hide changed since, and what everyone's kept from (D2585).
+    hiders: List<(String, u64?)> = []
+    hiding_due: bool = false
+    // What plugins are told of it at the end of the tick: whose client, what of, and whether it's hidden.
+    hidings_told: List<(u64, (i64, i64), bool)> = []
+    kept_away: Everyone = Everyone()
     // The panics contained as packets were read, and commands parsed, in the last minute (CAL-1046).
     packet_panics: Budget = Budget { site: Site.PacketDecode }
     parse_panics: Budget = Budget { site: Site.CommandParse }
@@ -15448,6 +15460,11 @@ impl Network {
             }
         }
         return false
+    }
+
+    /// The next entity's ID is the one after `last`, for a test that looks for one in packets.
+    pub fn continue_ids_for_test(mut self, last: i32) {
+        self.regions.continue_ids(last)
     }
 
     pub fn loopback_work_for_test(self) -> List<String> {
@@ -20627,6 +20644,7 @@ impl Network {
         let p_flush_0 = self.profiler.clock_ns()
         self.profiler.parts()
         self.sync_ranks()
+        self.sync_hiding()
         self.dispatch_all()
         self.flush_by_joining()
         self.profiler.part(STEP_FLUSH)
@@ -33150,6 +33168,7 @@ impl Network {
             self.fast_send[slot].fast_play = false
             self.fast_send[slot].fast_only = false
             self.fast_send[slot].no_fakes = false
+            self.fast_send[slot].plain = false
             self.fast_send[slot].gated = false
             self.fast_send[slot].listed = false
             self.fast_send[slot].raw_buf.clear()
@@ -33168,6 +33187,7 @@ impl Network {
         self.fast_send[slot].fast_play = can_fast
         self.fast_send[slot].fast_only = can_fast and idle_raw and not con.listed
         self.fast_send[slot].no_fakes = no_fakes
+        self.fast_send[slot].plain = no_fakes and con.hiding == none
         self.fast_send[slot].gated = is_gated
         self.fast_send[slot].listed = con.listed or (not self.fast_send[slot].raw_buf.is_empty() and self.fast_send[slot].listed)
         self.fast_send[slot].threshold = thr
@@ -33211,6 +33231,7 @@ impl Network {
         var can_fast = false
         var idle_raw = false
         var no_fakes = false
+        var hides_none = false
         var is_gated = false
         var listed = false
         var thr: i32 = -1
@@ -33222,6 +33243,7 @@ impl Network {
                 let (can_raw, ir, t, g) = con.out.is_fast_plain()
                 can_fast = can_raw and self.world.scoreboard.objectives.is_empty() and in_world(con) and not con.gone and not con.closing and not con.carried.adopting and not con.player.stats.has_scored() and con.outbound == State.Play and not mapped(con.hooks, self.net_hooks) and con.hooks.translator == none and not con.registry_configuring and not con.registry_join_waiting
                 no_fakes = con.fakes.is_empty() and con.virtual_borders.is_empty() and con.virtual_camera == none and con.virtual_hud.is_empty() and con.type_displays.entities.is_empty() and con.type_displays.blocks.is_empty() and not con.type_displays.loaded and con.fake_entities.is_empty() and not con.fake_entities.any_taken()
+                hides_none = con.hiding == none
                 idle_raw = ir
                 thr = t
                 is_gated = g
@@ -33271,6 +33293,7 @@ impl Network {
         self.fast_send[slot].fast_play = can_fast
         self.fast_send[slot].fast_only = can_fast and idle_raw and not listed
         self.fast_send[slot].no_fakes = no_fakes
+        self.fast_send[slot].plain = no_fakes and hides_none
         self.fast_send[slot].gated = is_gated
         self.fast_send[slot].listed = listed or (not self.fast_send[slot].raw_buf.is_empty() and self.fast_send[slot].listed)
         self.fast_send[slot].threshold = thr
@@ -43561,6 +43584,8 @@ impl Network {
             if let bx = mut self.entities[d] {
                 if let es = mut bx.value {
                     if es.list.removed.is_empty() { continue }
+                    // One that's gone for good is hidden from nobody any more (CAL-2835).
+                    if not self.kept_away.unseen.is_empty() { for (u, destroyed) in es.list.removed { if destroyed { self.kept_away.unseen.remove(u) } } }
                     if kept {
                         for (u, destroyed) in es.list.removed {
                             if destroyed { gone.destroyed.push(Uuid.new(u.0, u.1)) } else { gone.entities.push(Uuid.new(u.0, u.1)) }
@@ -44372,7 +44397,7 @@ impl Network {
                     }
                 },
                 EntityAction.Modify(op) => self.plugin_player_entity_order(slot, op),
-                EntityAction.Act(act, with) => _ = self.plugin_act(some(Picked.Player(slot)), d, act, with),
+                EntityAction.Act(act, with) => _ = self.plugin_act(some(Picked.Player(slot)), d, act, with, order.plugin),
                 _ => {},
             }
             return
@@ -44380,7 +44405,7 @@ impl Network {
         if order.target == 0 {
             if let EntityAction.Act(act, with) = order.action {
                 let was = self.levels[d].begin_cause(ChangeCause { kind: CAUSE_PLUGIN, plugin: order.plugin.copy() })
-                _ = self.plugin_act(none, d, act, with)
+                _ = self.plugin_act(none, d, act, with, order.plugin)
                 self.levels[d].end_cause(was)
             }
             return
@@ -44465,7 +44490,7 @@ impl Network {
                     if let ok = self.entity_data_set(d, id, after) { self.show_outside_tick(d) }
                 }
             },
-            EntityAction.Act(act, with) => _ = self.plugin_act(some(Picked.Entity(d, id)), d, act, with),
+            EntityAction.Act(act, with) => _ = self.plugin_act(some(Picked.Entity(d, id)), d, act, with, order.plugin),
             _ => {},
         }
     }
@@ -44668,7 +44693,7 @@ impl Network {
             }
             let was = self.levels[d].begin_cause(ChangeCause { kind: CAUSE_PLUGIN, plugin: act.plugin.copy() })
             let is_kept = match who { some(Picked.Entity(_, id)) => self.entity_guarded(d, id), _ => false }
-            answer = if is_kept { LiveAnswer.Refused(STATUS_DENIED, "a guard keeps it as it is") } else { self.plugin_act(who, d, act.what, act.with) }
+            answer = if is_kept { LiveAnswer.Refused(STATUS_DENIED, "a guard keeps it as it is") } else { self.plugin_act(who, d, act.what, act.with, act.plugin) }
             self.levels[d].end_cause(was)
         }
         self.loading_for_plugin = false
@@ -44682,7 +44707,7 @@ impl Network {
 
     // One act on `who`, or on the level `d` itself where that's none, at once or as an order at the
     // end of a step.
-    fn plugin_act(mut self, who: Picked?, d: usize, what: String, with: Tag) -> LiveAnswer {
+    fn plugin_act(mut self, who: Picked?, d: usize, what: String, with: Tag, plugin: String) -> LiveAnswer {
         let Tag.Compound(m) = with else return LiveAnswer.Refused(STATUS_BAD_ARGUMENT, "not a compound")
         let done = LiveAnswer.Done(Tag.End)
         let refused = LiveAnswer.Refused(STATUS_BAD_ARGUMENT, "no act {what} for it")
@@ -44750,6 +44775,10 @@ impl Network {
                 self.plugin_state(picked, d, m)
                 return done
             },
+            "by_default" => {
+                self.plugin_seen_by_default(picked, d, plugin, int_or(m, "on", 1) != 0)
+                return done
+            },
             "event" => {
                 let event = i8.wrap(int_or(m, "event", 0))
                 let id = self.picked_id(picked)
@@ -44792,7 +44821,7 @@ impl Network {
             _ => {},
         }
         let Picked.Player(slot) = picked else return refused
-        return self.plugin_player_act(slot, what, m)
+        return self.plugin_player_act(slot, what, m, plugin)
     }
 
     fn picked_id(self, who: Picked) -> i32 {
@@ -45103,7 +45132,7 @@ impl Network {
     }
 
     // What only a player has done to them.
-    fn plugin_player_act(mut self, slot: usize, what: String, m: JavaHashMap<String, Tag>) -> LiveAnswer {
+    fn plugin_player_act(mut self, slot: usize, what: String, m: JavaHashMap<String, Tag>, plugin: String) -> LiveAnswer {
         var con = self.take_conn(slot) else return LiveAnswer.Refused(STATUS_STALE_HANDLE, "gone")
         var answer = LiveAnswer.Done(Tag.End)
         match what {
@@ -45197,6 +45226,9 @@ impl Network {
                 self.send(mut con, ClientboundStopSound { stopped: StoppedSounds { source: int_or(m, "category", -1), sound: text_field(m, "sound") } }, State.Play)
             },
             "game_event" => self.send(mut con, ClientboundGameEvent { event: u8.wrap(int_or(m, "event", 0)), param: float_field(m, "param", 0.0f32) }, State.Play),
+            "hide" => {
+                if let id = uuid_field(m, "uuid") { self.plugin_hide(mut con, (id.most, id.least), plugin, int_or(m, "on", 1) != 0) }
+            },
             "add_pack" => {
                 if let id = uuid_field(m, "id") {
                     let prompt = if m.contains("prompt") { some(component_field(m, "prompt")) } else { none }
@@ -45208,6 +45240,297 @@ impl Network {
         }
         self.put_conn(slot, con)
         return answer
+    }
+
+    // The plugins' `hide` of the player or entity of the UUID `who` from the player `con`, or their
+    // showing it again where that isn't `hide` (CAL-2835, D2585). It stays hidden while any plugin
+    // hides it, and nobody's hidden from themselves.
+    fn plugin_hide(mut self, con: mut Connection, who: (i64, i64), plugin: String, hide: bool) {
+        let me = player_id(con)
+        if who == (me.most, me.least) { return }
+        self.hides_from_now(plugin)
+        var h = con.hiding.take() ?? Box(Hiding.new((me.most, me.least)))
+        let was = h.value.keeps(who, self.kept_away)
+        h.value.turn(who, plugin, hide, self.kept_away)
+        let now = h.value.keeps(who, self.kept_away)
+        con.hiding = some(h)
+        if was != now { self.sight_told(mut con, who, now) }
+    }
+
+    // `plugin` hides something from now on.
+    fn hides_from_now(mut self, plugin: String) {
+        self.hiding_due = true
+        for (name, _) in self.hiders { if name == plugin { return } }
+        // Falling blocks sent as one packet for many are shown to everyone near, so there are none
+        // while something may be hidden.
+        if self.hiders.is_empty() { for d in 0..self.entities.len() { self.ensure_falling_materialized(d, true) } }
+        self.hiders.push((plugin.copy(), none))
+    }
+
+    // Whether everyone sees what was picked who isn't kept from it, `on`, or nobody who isn't shown
+    // it. What plugins turned of it before for one player or another no longer counts.
+    fn plugin_seen_by_default(mut self, picked: Picked, d: usize, plugin: String, on: bool) {
+        let found = match picked {
+            Picked.Player(slot) => some(player_id(self.connections[slot]!.value!)),
+            Picked.Entity(_, id) => self.uuid_with(d, id),
+        }
+        let id = found else return
+        let who = (id.most, id.least)
+        if on != self.kept_away.unseen.contains(who) { return }
+        self.hides_from_now(plugin)
+        let slots = self.by_joining()
+        var saw = List<bool>()
+        for slot in slots {
+            saw.push(not self.kept_at(slot, who))
+            if let bx = mut self.connections[slot] {
+                if let con = mut bx.value {
+                    let me = player_id(con)
+                    var h = con.hiding.take() ?? Box(Hiding.new((me.most, me.least)))
+                    h.value.reset(who)
+                    con.hiding = some(h)
+                }
+            }
+        }
+        if on { self.kept_away.unseen.remove(who) } else { self.kept_away.unseen.insert(who) }
+        for n in 0..slots.len() {
+            let hidden = self.kept_at(slots[n], who)
+            if saw[n] != hidden { continue }
+            var con = self.take_conn(slots[n]) else continue
+            self.sight_told(mut con, who, hidden)
+            self.put_conn(slots[n], con)
+        }
+    }
+
+    // Whether what has the UUID `who` is hidden from the player at `slot`.
+    fn kept_at(self, slot: usize, who: (i64, i64)) -> bool {
+        let bx = self.connections[slot] else return false
+        let c = bx.value else return false
+        return if let h = c.hiding { h.value.keeps(who, self.kept_away) } else { false }
+    }
+
+    // `sight_turned`, as a plugin's doing, which others hear of as the tick ends.
+    fn sight_told(mut self, con: mut Connection, who: (i64, i64), hidden: bool) {
+        self.sight_turned(mut con, who, hidden)
+        if self.plugins_listen(EVENT_PLAYER_HIDE) { self.hidings_told.push((plugin_player(con), who, hidden)) }
+    }
+
+    // Has the client of the player `con` lose all it has of `who`, who's `hidden` from them from now
+    // on, or get it as one who just came into sight, with a player's entry in the tab list where
+    // it's `listed`. What's in another level comes and goes with that, but for such an entry.
+    fn sight_turned(mut self, con: mut Connection, who: (i64, i64), hidden: bool, listed: bool = true) {
+        let d = con.player.dim
+        var target: usize? = none
+        for slot in self.by_joining() {
+            let bx = self.connections[slot] else continue
+            let c = bx.value else continue
+            let id = player_id(c)
+            if (id.most, id.least) == who { target = some(slot) }
+        }
+        var found: i32? = none
+        if let slot = target {
+            found = some(self.connections[slot]!.value!.player.entity_id)
+        } else if d < self.entities.len() {
+            if let bx = self.entities[d] { if let es = bx.value { found = es.list.id_with_uuid(who) } }
+        }
+        let id = found else return
+        if let h = mut con.hiding { if hidden { h.value.note(id) } else { h.value.forget(id) } }
+        if con.phase != Phase.Play or con.outbound != State.Play or con.closing or con.gone { return }
+        let entry = if let slot = target { if listed { self.tab_entry(self.connections[slot]!.value!) } else { none } } else { none }
+        if not hidden { if let e = entry { self.send(mut con, ClientboundPlayerInfoUpdate { info: PlayerInfo.initializing([e.copy()]) }, State.Play) } }
+        if in_world(con) and con.player.camera_id == id {
+            let me = con.player.entity_id
+            self.set_camera(mut con, none, me, true)
+        }
+        if in_world(con) { self.look_again(mut con, id, target) }
+        if hidden { if let e = entry { self.send(mut con, ClientboundPlayerInfoRemove { profile_ids: [e.id] }, State.Play, hud: true) } }
+        // The locator bar's link goes on as it is, and only its client is told.
+        var link: Told? = none
+        var leads = List<i32>()
+        if let bx = self.entities[con.player.dim] {
+            if let es = bx.value {
+                link = es.waypoints.value.link_told(id, con.player.entity_id, not hidden)
+                if not hidden { if let slot = target {
+                    if let (bounds, _, _) = self.player_box(slot) { leads = es.list.leashed_to(id, true, self.connections[slot]!.value!.player.joined, leash_area(bounds)) }
+                } }
+            }
+        }
+        if let l = link { self.send(mut con, ClientboundWaypoint { operation: l.operation, body: l.body.copy() }, State.Play, hud: true) }
+        for led in leads { self.send(mut con, ClientboundSetEntityLink { source: led, dest: id }, State.Play) }
+    }
+
+    // `updatePlayer` of the tracker of the entity `id` for the player `con`, where it's in their
+    // level, however it was the last time: of the player at `target`, where it's one.
+    fn look_again(mut self, con: mut Connection, id: i32, target: usize?) {
+        let d = con.player.dim
+        var other: Connection? = none
+        if let slot = target {
+            if self.connections[slot]!.value!.player.dim != d { return }
+            other = self.take_conn(slot)
+        }
+        var es = self.take_entities(d)
+        if let kept = es.trackers.remove(id) {
+            var tr = kept
+            if let c = other {
+                self.player_seen_riding(mut tr, c, mut con, rides_in(es.list, c))
+            } else {
+                self.update_tracked_entity(d, mut es, id, mut tr, mut con)
+            }
+            es.trackers.insert(id, tr)
+        }
+        self.put_entities(d, es)
+        if let c = other { self.put_conn(target!, c) }
+    }
+
+    // Whether the entity of `b` is hidden from the player `con`, whose packets that name it are gone
+    // through from now on.
+    fn is_hidden_from(self, con: mut Connection, b: Body) -> bool {
+        let h = mut con.hiding else return false
+        if not h.value.keeps(b.uuid, self.kept_away) { return false }
+        h.value.note(b.id)
+        return true
+    }
+
+    // The epoch of the plugin of the ID `name`, where it's loaded and enabled.
+    fn named_epoch(self, name: String) -> u64? {
+        let d = self.driver.value else return none
+        for p in d.host.plugins { if p.manifest.id == name { return if p.enabled { some(p.reload_epoch) } else { none } } }
+        return none
+    }
+
+    // At the end of a tick, plugins hear what was hidden in it, what plugins that went or were loaded
+    // again had hidden is shown, and those who joined come into sight once plugins heard of it.
+    // Nothing where no plugin hides anything.
+    fn sync_hiding(mut self) {
+        if (self.hiders.is_empty() and self.kept_away.joining.is_empty() and not self.hiding_due) or self.driver.value == none { return }
+        let told = self.hidings_told.copy()
+        self.hidings_told.clear()
+        for (raw, who, hidden) in told {
+            let slot = self.plugin_slot(raw) else continue
+            var con = self.take_conn(slot) else continue
+            var fields = JavaHashMap<String, Tag>()
+            fields.insert(String("uuid"), Tag.Str(Uuid.new(who.0, who.1).to_string()))
+            fields.insert(String("hidden"), Tag.Byte(if hidden { 1 } else { 0 }))
+            _ = self.client_player_event(mut con, EVENT_PLAYER_HIDE, fields)
+            self.put_conn(slot, con)
+        }
+        var left = List<(String, u64?)>()
+        for (name, epoch) in self.hiders {
+            let now = self.named_epoch(name)
+            if now != epoch { self.hiding_due = true }
+            if now != none { left.push((name.copy(), now)) }
+        }
+        self.hiders = left
+        if not self.kept_away.joining.is_empty() { self.meet_joined() }
+        if self.hiding_due { self.expire_hiding() }
+    }
+
+    fn expire_hiding(mut self) {
+        self.hiding_due = false
+        for slot in self.by_joining() {
+            let hides = if let bx = self.connections[slot] { if let c = bx.value { c.hiding != none } else { false } } else { false }
+            if not hides { continue }
+            var con = self.take_conn(slot) else continue
+            if let had = con.hiding.take() {
+                var h = had
+                let changed = h.value.expire(|name| self.named_epoch(name))
+                if h.value.is_full() { h.value.prune(|id| self.is_somewhere(id)) }
+                con.hiding = some(h)
+                for who in changed {
+                    let hidden = self.kept_away.unseen.contains(who)
+                    self.sight_turned(mut con, who, hidden)
+                }
+                let is_idle = if let now = con.hiding { now.value.is_idle() } else { true }
+                if is_idle and self.kept_away.is_empty() { con.hiding = none }
+            }
+            self.put_conn(slot, con)
+        }
+    }
+
+    // Whether a player or an entity of any level has the entity ID `id`.
+    fn is_somewhere(self, id: i32) -> bool {
+        if self.slot_of_entity(id) != none { return true }
+        for bx in self.entities { if let level = bx { if let es = level.value { if es.list.picking(id) != none { return true } } } }
+        return false
+    }
+
+    // What's hidden from the joining player `con`, and they from others, noted by their entity IDs,
+    // which are new. While a plugin that hides players has yet to hear of the join, they're kept from
+    // everyone, and everyone from them.
+    fn join_hiding(mut self, con: mut Connection) {
+        let id = player_id(con)
+        let me = (id.most, id.least)
+        let waits = con.player.adoption == none and self.plugins_listen(EVENT_PLAYER_JOIN) and (not self.hiders.is_empty() or self.plugins_listen(EVENT_PLAYER_HIDE))
+        if waits { self.kept_away.joining.insert(me) }
+        if self.hiders.is_empty() and self.kept_away.is_empty() { return }
+        var h = con.hiding.take() ?? Box(Hiding.new(me))
+        for slot in self.by_joining() {
+            if let bx = mut self.connections[slot] {
+                if let other = mut bx.value {
+                    let theirs = player_id(other)
+                    let them = (theirs.most, theirs.least)
+                    if waits { h.value.unmet.insert(them) }
+                    if h.value.keeps(them, self.kept_away) { h.value.note(other.player.entity_id) }
+                    var o = other.hiding.take() ?? Box(Hiding.new(them))
+                    if o.value.keeps(me, self.kept_away) { o.value.note(con.player.entity_id) }
+                    other.hiding = some(o)
+                }
+            }
+        }
+        con.hiding = some(h)
+        self.hiding_due = true
+    }
+
+    // Those who joined, once plugins heard of it, in everyone's tab list and sight, and everyone in
+    // theirs, but for those a plugin hides.
+    fn meet_joined(mut self) {
+        let is_heard = not self.plugins_listen(EVENT_PLAYER_JOIN)
+        // One who left before plugins heard of them isn't among them any more.
+        var waiting = Set<(i64, i64)>()
+        var met = List<(usize, (i64, i64))>()
+        let slots = self.by_joining()
+        for slot in slots {
+            let bx = self.connections[slot] else continue
+            let c = bx.value else continue
+            let id = player_id(c)
+            let me = (id.most, id.least)
+            if not self.kept_away.joining.contains(me) { continue }
+            if is_heard or c.player.join_sent { met.push((slot, me)) } else { waiting.insert(me) }
+        }
+        // Each meets those who're met already, so the last of them meets all.
+        for (slot, me) in met {
+            self.kept_away.joining.remove(me)
+            self.meet(slot, me, slots)
+        }
+        self.kept_away.joining = waiting
+        self.hiding_due = true
+    }
+
+    // The player `me` at `slot` comes into the sight of those at `slots`, and they into theirs.
+    fn meet(mut self, slot: usize, me: (i64, i64), slots: List<usize>) {
+        var con = self.take_conn(slot) else return
+        if let h = mut con.hiding { h.value.unmet.clear() }
+        var others = List<PlayerEntry>()
+        var there = List<(i64, i64)>()
+        for at in slots {
+            let bx = self.connections[at] else continue
+            let c = bx.value else continue
+            let id = player_id(c)
+            there.push((id.most, id.least))
+            if let e = self.tab_entry(c) { others.push(e) }
+        }
+        // As a join sends them, in one packet; those who're hidden are taken out of it.
+        if not others.is_empty() { self.send(mut con, ClientboundPlayerInfoUpdate { info: PlayerInfo.initializing(others) }, State.Play) }
+        for them in there {
+            let hidden = if let h = con.hiding { h.value.keeps(them, self.kept_away) } else { false }
+            if not hidden { self.sight_turned(mut con, them, false, false) }
+        }
+        self.put_conn(slot, con)
+        for at in slots {
+            if at == slot or self.kept_at(at, me) { continue }
+            var other = self.take_conn(at) else continue
+            self.sight_turned(mut other, me, false)
+            self.put_conn(at, other)
+        }
     }
 
     // The entity ID under `entity` in `m`, for the player out of their `slot` as `con`: their own
@@ -45306,6 +45629,27 @@ impl Network {
                 for key in keys {
                     if let Tag.Str(name) = key { if all.contains(name) { out.insert(name.copy(), all[name].copy()) } }
                 }
+                return LiveAnswer.Done(Tag.Compound(out))
+            },
+            // Whether what has the UUID isn't hidden from the player by a plugin.
+            "get_sees" => {
+                let Tag.Compound(m) = with else return LiveAnswer.Refused(STATUS_BAD_ARGUMENT, "not a compound")
+                let Picked.Player(slot) = who else return LiveAnswer.Refused(STATUS_BAD_ARGUMENT, "not a player")
+                let id = uuid_field(m, "uuid") else return LiveAnswer.Refused(STATUS_BAD_ARGUMENT, "no uuid")
+                return LiveAnswer.Done(Tag.Byte(if self.kept_at(slot, (id.most, id.least)) { 0 } else { 1 }))
+            },
+            // Those whose clients have it, and whether everyone may see it who isn't kept from it.
+            "get_viewers" => {
+                let d = match who { Picked.Entity(at, _) => at, Picked.Player(slot) => self.connections[slot]!.value!.player.dim }
+                var all = List<Tag>()
+                if let bx = self.entities[d] { if let es = bx.value { if let tr = es.trackers.find(self.picked_id(who)) {
+                    for v in tr.seen_by { if let slot = self.slot_of_entity(v) { all.push(Tag.IntArray(player_id(self.connections[slot]!.value!).ints())) } }
+                } } }
+                var out = JavaHashMap<String, Tag>()
+                out.insert(String("viewers"), Tag.List(all))
+                let id = self.uuid_with(d, self.picked_id(who))
+                let is_unseen = if let u = id { self.kept_away.unseen.contains((u.most, u.least)) } else { false }
+                out.insert(String("by_default"), Tag.Byte(if is_unseen { 0 } else { 1 }))
                 return LiveAnswer.Done(Tag.Compound(out))
             },
             "get_guards" => {
@@ -46347,6 +46691,7 @@ impl Network {
             self.expire_player_change(mut c)
             self.put_conn(slot, c)
         }
+        if not self.hiders.is_empty() { self.expire_hiding() }
         self.driver.value = driver
     }
 
@@ -47726,6 +48071,7 @@ impl Network {
                 }
             }
         }
+        self.join_hiding(mut con)
         self.send(mut con, ClientboundPlayerInfoUpdate { info: PlayerInfo.initializing(others) }, State.Play)
         if let e = base_tab_entry(con, con.player.mode, self.clock.unix_ms) {
             let packet = encode_play(ClientboundPlayerInfoUpdate { info: PlayerInfo.initializing([e]) })
@@ -89684,7 +90030,7 @@ impl Network {
             return false
         }
         let pid = con.player.entity_id
-        let visible = shown and self.in_sight(tr, b.x, b.z, con)
+        let visible = shown and not (con.hiding != none and self.is_hidden_from(mut con, b)) and self.in_sight(tr, b.x, b.z, con)
         let has = tr.seen_set.contains(pid)
         if visible {
             if not has {
@@ -89922,7 +90268,7 @@ impl Network {
     // were last sent where any aren't their defaults, `trackedDataValues`.
     fn pair_arrow(mut self, con: mut Connection, tr: Tracker, a: Arrow, owner: i32) {
         let arrow_type = self.entity_type(a.type_name())
-        let body = tr.add_entity_with(a.body, arrow_type, owner)
+        let body = tr.add_entity_with(a.body, arrow_type, shown_owner(con, owner))
         self.send(mut con, ClientboundBundleDelimiter {}, State.Play)
         self.send(mut con, ClientboundAddEntity { entity_id: a.body.id, body: body }, State.Play)
         if let values = tr.values {
@@ -89946,7 +90292,8 @@ impl Network {
     // `FishingHook.getAddEntityPacket` (CAL-676).
     fn pair_thrown(mut self, con: mut Connection, tr: Tracker, p: ThrownItem, owner: i32) {
         let kind = self.entity_type(p.type_name())
-        let data = if p.bobber and owner == 0 { p.body.id } else { owner }
+        let by = shown_owner(con, owner)
+        let data = if p.bobber and by == 0 { p.body.id } else { by }
         let body = tr.add_entity_with(p.body, kind, data)
         self.send(mut con, ClientboundBundleDelimiter {}, State.Play)
         self.send(mut con, ClientboundAddEntity { entity_id: p.body.id, body: body }, State.Play)
@@ -90107,7 +90454,7 @@ impl Network {
     // then its values as they were last sent where any aren't their defaults, `trackedDataValues`.
     fn pair_fireball(mut self, con: mut Connection, tr: Tracker, b: Fireball, owner: i32) {
         let kind = self.entity_type(b.type_name())
-        let body = tr.add_entity_with(b.body, kind, owner)
+        let body = tr.add_entity_with(b.body, kind, shown_owner(con, owner))
         self.send(mut con, ClientboundBundleDelimiter {}, State.Play)
         self.send(mut con, ClientboundAddEntity { entity_id: b.body.id, body: body }, State.Play)
         if let values = tr.values {
@@ -90412,7 +90759,7 @@ impl Network {
 
     fn send_fanout_slot(mut self, slot: usize, fan: mut Fanout, packet: List<u8>) {
         if not fan.global_slow and self.dry == none and not fan.hooks_active and not fan.is_boss and not fan.is_gate_transition and fan.link_live and self.world.scoreboard.objectives.is_empty() and slot < self.fast_send.len() {
-            if self.fast_send[slot].fast_play and self.fast_send[slot].threshold == fan.threshold and (not packet_can_fake(fan.pid, fan.fake_add) or (not fan.fake_add and self.fast_send[slot].no_fakes)) {
+            if self.fast_send[slot].fast_play and self.fast_send[slot].threshold == fan.threshold and (not packet_can_fake(fan.pid, fan.fake_add) or (not fan.fake_add and self.fast_send[slot].plain)) {
                 if fan.framed == none and fan.compressed == none and not self.sending.contain_test and fan.threshold >= 0 and packet.len() >= usize.wrap(fan.threshold) {
                     if let (wire, body) = preframe_compressed(packet, fan.threshold) {
                         fan.framed = some(wire)
@@ -90760,7 +91107,7 @@ impl Network {
                 for i in 0..n {
                     let id = tr.seen_by[i]
                     let cached = tr.seen_slots[i]
-                    if cached < fast_len and self.fast_send[cached].entity_id == id and self.fast_send[cached].fast_play and self.fast_send[cached].threshold == threshold and (not any_can_fake or self.fast_send[cached].no_fakes) {
+                    if cached < fast_len and self.fast_send[cached].entity_id == id and self.fast_send[cached].fast_play and self.fast_send[cached].threshold == threshold and (not any_can_fake or self.fast_send[cached].plain) {
                         self.fast_send[cached].last_pid = last_pid
                         append_fast_raw(mut self.fast_send[cached].raw_buf, self.fast_send[cached].gated, f)
                         if not self.fast_send[cached].listed {
@@ -90818,7 +91165,7 @@ impl Network {
                         let id = tr.seen_by[i]
                         let cached = tr.seen_slots[i]
                         if no_sb and cached < fast_len {
-                            if self.fast_send[cached].entity_id == id and self.fast_send[cached].fast_play and self.fast_send[cached].threshold == threshold and (not can_fake or (not fake_add and self.fast_send[cached].no_fakes)) {
+                            if self.fast_send[cached].entity_id == id and self.fast_send[cached].fast_play and self.fast_send[cached].threshold == threshold and (not can_fake or (not fake_add and self.fast_send[cached].plain)) {
                                 self.fast_send[cached].last_pid = pid
                                 append_fast_raw(mut self.fast_send[cached].raw_buf, self.fast_send[cached].gated, f)
                                 if not self.fast_send[cached].listed {
@@ -90915,7 +91262,7 @@ impl Network {
                                 if s1 > 0usize {
                                     let slot = s1 - 1usize
                                     if no_sb and slot < fs_len {
-                                        if self.fast_send[slot].entity_id == p and self.fast_send[slot].fast_play and self.fast_send[slot].threshold == threshold and (not can_fake or (not fake_add and self.fast_send[slot].no_fakes)) {
+                                        if self.fast_send[slot].entity_id == p and self.fast_send[slot].fast_play and self.fast_send[slot].threshold == threshold and (not can_fake or (not fake_add and self.fast_send[slot].plain)) {
                                             self.fast_send[slot].last_pid = pid
                                             append_fast_raw(mut self.fast_send[slot].raw_buf, self.fast_send[slot].gated, f)
                                             if not self.fast_send[slot].listed {
@@ -91377,7 +91724,7 @@ impl Network {
     }
 
     fn can_compact_falling_online(self, d: usize) -> bool {
-        if not self.compact_falling_online_enabled or self.dry != none or self.link.recording() or self.link.replaying() or self.world.settings.rig_gate or self.net_hooks.active() or not self.given_seeds.is_empty() or not self.group_ranges.is_empty() or self.pairs_held == some(d) or self.connections.len() > 64usize or self.levels[d].has_xray() or self.levels[d].debug_views.awake {
+        if not self.compact_falling_online_enabled or not self.hiders.is_empty() or self.dry != none or self.link.recording() or self.link.replaying() or self.world.settings.rig_gate or self.net_hooks.active() or not self.given_seeds.is_empty() or not self.group_ranges.is_empty() or self.pairs_held == some(d) or self.connections.len() > 64usize or self.levels[d].has_xray() or self.levels[d].debug_views.awake {
             return false
         }
         for slot in 0..self.connections.len() {
@@ -150067,6 +150414,9 @@ impl Network {
         // (CAL-506).
         let filtering = force_mask or con.information.text_filtering_enabled
         let skip_sender = not excluded.is_empty() and excluded.contains(plugin_player(con))
+        // Those a plugin hides the sender from, who get the words with their name and nothing else
+        // of them (CAL-2835, D2585).
+        let kept = self.kept_from_sender(message.sender)
         var fully = false
         if message.signature == none and message.body.last_seen.is_empty() {
             let pid = ClientboundPlayerChat.id(State.Play)
@@ -150101,7 +150451,7 @@ impl Network {
                     if let other = mut cx_cb_120157.value {
                         let filtered = filtering or other.information.text_filtering_enabled
                         fully = fully or (filtered and message.filter_mask == FilterMask.FullyFiltered)
-                        if other.information.chat_visibility == ChatVisibility.Full and (excluded.is_empty() or not excluded.contains(plugin_player(other))) {
+                        if other.information.chat_visibility == ChatVisibility.Full and (excluded.is_empty() or not excluded.contains(plugin_player(other))) and not kept.contains(i) {
                             if not (filtered and message.filter_mask == FilterMask.FullyFiltered) {
                                 chat_index = other.player.next_chat_index
                                 other.player.next_chat_index += 1
@@ -150226,7 +150576,7 @@ impl Network {
                 }
                 var other = self.take_conn(i) else continue
                 let filtered = filtering or other.information.text_filtering_enabled
-                if excluded.is_empty() or not excluded.contains(plugin_player(other)) {
+                if (excluded.is_empty() or not excluded.contains(plugin_player(other))) and not kept.contains(i) {
                     self.player_chat_filtered(mut other, message, none, chat, filtered)
                 }
                 self.put_conn(i, other)
@@ -150234,9 +150584,27 @@ impl Network {
             }
             if not skip_sender { self.player_chat(mut con, message, chat) }
         }
+        for slot in kept {
+            var other = self.take_conn(slot) else continue
+            if other.information.chat_visibility == ChatVisibility.Full and not excluded.contains(plugin_player(other)) {
+                let mask = if filtering or other.information.text_filtering_enabled { message.filter_mask.copy() } else { FilterMask.PassThrough }
+                if let text = apply_mask(mask, message.body.content) {
+                    self.send(mut other, ClientboundDisguisedChat { message: Component.literal(text), chat_type: chat.copy() }, State.Play)
+                }
+            }
+            self.put_conn(slot, other)
+        }
         if fully {
             self.system_message(mut con, Component.translatable("chat.filtered_full", []))
         }
+    }
+
+    // The slots of the players a plugin hides the player of the UUID `sender` from.
+    fn kept_from_sender(self, sender: Uuid) -> List<usize> {
+        var out = List<usize>()
+        if self.hiders.is_empty() and self.kept_away.is_empty() { return out }
+        for i in 0..self.connections.len() { if self.playing(i) and self.kept_at(i, (sender.most, sender.least)) { out.push(i) } }
+        return out
     }
 
     // A player's message to the player in `con`, if they show all chat, as
@@ -167363,6 +167731,31 @@ impl Network {
                 if not con.virtual_borders.is_empty() and border_update(pid) { return }
                 if con.virtual_camera != none and pid == ClientboundSetCamera.id(State.Play) { return }
             }
+            // What names someone a plugin hides from the player (CAL-2835, D2585), but for a
+            // packet a plugin built itself.
+            if not hud and not plugins_own and con.hiding != none and names_someone(pid) {
+                let sifted = if let h = con.hiding { h.value.sift(pid, packet, self.kept_away) } else { Sifted.Same }
+                match sifted {
+                    Sifted.Same => {},
+                    Sifted.Nothing => return,
+                    Sifted.Info(p) => {
+                        self.send(mut con, p, State.Play, virtual_view: virtual_view, replay_check: replay_check)
+                        return
+                    },
+                    Sifted.Gone(p) => {
+                        self.send(mut con, p, State.Play, virtual_view: virtual_view, replay_check: replay_check)
+                        return
+                    },
+                    Sifted.Riders(p) => {
+                        self.send(mut con, p, State.Play, virtual_view: virtual_view, replay_check: replay_check)
+                        return
+                    },
+                    Sifted.Damage(p) => {
+                        self.send(mut con, p, State.Play, virtual_view: virtual_view, replay_check: replay_check)
+                        return
+                    },
+                }
+            }
             if not hud and not con.virtual_hud.is_empty() {
                 if pid == ClientboundSetDisplayObjective.id(State.Play) {
                     let slot = second_varint(packet)
@@ -177091,6 +177484,12 @@ fn try_preframe_sent_list(id: i32, out: List<Sent>, threshold: i32, pkt_buf: own
     return (last_pid, w.into_bytes())
 }
 
+// The owner's ID as the player `con` is told it, 0 for one who's hidden from them (CAL-2835).
+fn shown_owner(con: Connection, owner: i32) -> i32 {
+    if let h = con.hiding { if h.value.hides_id(owner) { return 0 } }
+    return owner
+}
+
 // Whether `con` is shown fake blocks that a play packet of ID `pid` may need laid over, in
 // `send_bytes` (CAL-2074), or the packet's one `send_bytes` checks against the fake entities:
 // `fake_add` where it spawns an entity with one of their IDs, noted on every connection
@@ -177098,7 +177497,7 @@ fn try_preframe_sent_list(id: i32, out: List<Sent>, threshold: i32, pkt_buf: own
 fn packet_can_fake(pid: i32, fake_add: bool) -> bool {
     if fake_add { return true }
     let play = State.Play
-    return overlaid(pid) or border_update(pid) or type_block_packet(pid) or pid == ClientboundSetCamera.id(play) or pid == ClientboundSetDisplayObjective.id(play) or pid == ClientboundSetPlayerTeam.id(play) or pid == ClientboundTabList.id(play) or pid == ClientboundResetScore.id(play) or pid == ClientboundPlayerInfoUpdate.id(play) or pid == ClientboundRemoveEntities.id(play) or pid == ClientboundRespawn.id(play) or pid == ClientboundStartConfiguration.id(play) or pid == ClientboundAddEntity.id(play)
+    return overlaid(pid) or border_update(pid) or names_someone(pid) or type_block_packet(pid) or pid == ClientboundSetCamera.id(play) or pid == ClientboundSetDisplayObjective.id(play) or pid == ClientboundSetPlayerTeam.id(play) or pid == ClientboundTabList.id(play) or pid == ClientboundResetScore.id(play) or pid == ClientboundPlayerInfoUpdate.id(play) or pid == ClientboundRemoveEntities.id(play) or pid == ClientboundRespawn.id(play) or pid == ClientboundStartConfiguration.id(play) or pid == ClientboundAddEntity.id(play)
 }
 
 fn faked_packet(con: Connection, pid: i32, fake_add: bool) -> bool {
@@ -177106,6 +177505,8 @@ fn faked_packet(con: Connection, pid: i32, fake_add: bool) -> bool {
     if fake_add { return true }
     if not con.fakes.is_empty() and overlaid(pid) { return true }
     if not con.virtual_borders.is_empty() and border_update(pid) { return true }
+    // What `send_bytes` goes through for those hidden from the player (CAL-2835).
+    if con.hiding != none and names_someone(pid) { return true }
     if con.virtual_camera != none and pid == ClientboundSetCamera.id(State.Play) { return true }
     if not con.virtual_hud.is_empty() and (pid == ClientboundSetDisplayObjective.id(State.Play) or pid == ClientboundSetPlayerTeam.id(State.Play) or pid == ClientboundTabList.id(State.Play) or pid == ClientboundResetScore.id(State.Play)) { return true }
     if pid == ClientboundPlayerInfoUpdate.id(State.Play) and hud_hides_players(con.virtual_hud) { return true }
