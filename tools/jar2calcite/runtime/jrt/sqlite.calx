@@ -6,10 +6,10 @@ import jrt.classes.{BOOLEAN_ARRAY, BOOLEAN_ARRAYS, SQLEXCEPTION}
 import jrt.data.{Data}
 import jrt.databases.{Database, Given, Next, Origin, Reply, SQLITE_DONE, SQLITE_ERROR, SQLITE_OK, Value, attach_in, new_statement, read_origins, read_reply}
 import jrt.files.{host_path}
-import jrt.jobs.{pause, until}
+import jrt.jobs.{is_server_thread, pause, until}
 import jrt.outside.{SqlAsk}
 import jrt.vm.{Vm, Want}
-import jrt.waits.{SQL_FRAME, WAIT_FRAME}
+import jrt.waits.{CALL_FRAME, SQL_FRAME, WAIT_FRAME}
 import std.text.utf8.{decode_lossy}
 import std.url.{decode}
 
@@ -228,17 +228,9 @@ fn attach(vm: mut Vm, this: Ref, file: String, name: String) -> i32 ! Thrown {
 
 // The connection.
 
-/// A statement of several that waits for a lock has those before it behind it, and its frame says how
-/// many bytes those are.
 //@ org/sqlite/core/NativeDB._exec_utf8([B)I
 //~ pausable
 pub fn exec(vm: mut Vm, this: Ref, sql: Ref) -> i32 ! Thrown {
-    var done: usize = 0
-    var ends = NOT_WAITING
-    if let f = vm.back_to(SQL_FRAME) {
-        done = usize.wrap(f.prims[0])
-        ends = until(mut vm, 0)
-    }
     let id = try id_of(mut vm, this)
     let text = try byte_array(vm, sql)
     if let a = attach_in(text) {
@@ -250,24 +242,124 @@ pub fn exec(vm: mut Vm, this: Ref, sql: Ref) -> i32 ! Thrown {
             return SQLITE_OK
         }
     }
-    loop {
-        let reply = try told(mut vm, this, SqlAsk.Run(id, text[done.min(text.len())..].copy()))
-        if reply.code == SQLITE_OK {
-            return SQLITE_OK
-        }
-        if reply.meets_lock {
-            done += usize(reply.number(0))
-            if ends == NOT_WAITING {
-                ends = try lock_ends(mut vm, id)
-            }
-            match lock_given_back(mut vm, ends) {
-                ok(true) => continue,
-                ok(false) => {},
-                err(e) => fail vm.leave(e, SQL_FRAME, [], [i64.wrap(done)]),
-            }
-        }
-        fail last_failed(mut vm, this, reply.code)
+    let reply = try run_on(mut vm, this, id, Long.Run(text.copy()))
+    if let Sql(d) = mut vm.objects[this.page()].value[this.slot()].data {
+        _ = d.value.heard(reply)
     }
+    if reply.code == SQLITE_OK {
+        return SQLITE_OK
+    }
+    fail last_failed(mut vm, this, reply.code)
+}
+
+// What can take long: SQL of one or more statements, or a statement's next rows, by its number and with
+// the values it starts again with.
+enum Long {
+    Run(List<u8>)
+    Step(u32, List<u8>?)
+}
+
+impl Long {
+    // What to ask for once so many bytes of the SQL are done.
+    fn ask(self, id: u32, done: usize, later: bool) -> SqlAsk {
+        return match self {
+            Run(text) => SqlAsk.Run(id, text[done.min(text.len())..].copy(), later),
+            Step(at, values) => SqlAsk.Step(at, values.copy(), ROWS_AT_ONCE, later),
+        }
+    }
+}
+
+// Does that on a connection, waiting for a lock as long as its busy timeout says. A thread that isn't the
+// server's holds no tick up with it: what takes longer goes on off the tick. The frame says how many bytes
+// are done, when the wait for a lock ends, and whether it's that which it waits for.
+//~ pausable
+fn run_on(vm: mut Vm, this: Ref, id: u32, what: Long) -> Reply ! Thrown {
+    var done: usize = 0
+    var ends = NOT_WAITING
+    if let f = vm.back_to(SQL_FRAME) {
+        done = usize.wrap(f.prims[0])
+        ends = f.prims[1]
+        if f.prims[2] != 0 {
+            _ = until(mut vm, 0)
+        }
+    }
+    loop {
+        let later = vm.waits.pins == 0 and not is_server_thread(mut vm)
+        let reply = match answer_of(mut vm, this, what.ask(id, done, later)) {
+            ok(r) => r,
+            err(e) => fail vm.leave(e, SQL_FRAME, [], [i64.wrap(done), ends, 0]),
+        }
+        if not reply.meets_lock {
+            return reply
+        }
+        if let Run(_) = what {
+            done += usize(reply.number(0))
+        }
+        if ends == NOT_WAITING {
+            ends = try lock_ends(mut vm, id)
+        }
+        match lock_given_back(mut vm, ends) {
+            ok(true) => {},
+            ok(false) => return reply,
+            err(e) => fail vm.leave(e, SQL_FRAME, [], [i64.wrap(done), ends, 1]),
+        }
+    }
+}
+
+// Asks for something, and has the thread wait for what comes of it where that goes on off the tick.
+//~ pausable
+fn answer_of(vm: mut Vm, this: Ref, what: SqlAsk) -> Reply ! Thrown {
+    var call: i64 = 0
+    var is_new = false
+    if let f = vm.back_to(CALL_FRAME) {
+        call = f.prims[0]
+        _ = until(mut vm, 0)
+    } else {
+        let reply = try asked(mut vm, what)
+        if not reply.is_under_way {
+            return reply
+        }
+        call = i64(reply.number(0))
+        is_new = true
+    }
+    if let err(e) = pause(mut vm, Want { what: "a call to a database", check: has_come, on: this, n: call, breaks: false, rests: is_new }) {
+        fail vm.leave(e, CALL_FRAME, [], [call])
+    }
+    if let Sql(d) = mut vm.objects[this.page()].value[this.slot()].data {
+        for i in 0..d.value.came.len() {
+            if d.value.came[i].0 == call {
+                let (_, reply) = d.value.came.remove(i)
+                return reply
+            }
+        }
+    }
+    // Its connection was closed, or it can't be had, and this says why.
+    return try asked(mut vm, SqlAsk.Result(u32.wrap(call), true))
+}
+
+// Whether a call that went on off the tick is done, or is once it's been waited for.
+fn has_come(vm: mut Vm, this: Ref, call: i64) -> bool {
+    if let Sql(d) = vm.objects[this.page()].value[this.slot()].data {
+        if d.value.came.any(|c| c.0 == call) {
+            return true
+        }
+    }
+    let wait = vm.waits.hurries
+    vm.waits.hurries = false
+    let reply = match vm.host.sql(SqlAsk.Result(u32.wrap(call), wait)) {
+        ok(bytes) => read_reply(bytes),
+        err(_) => return true,
+    }
+    if reply.is_under_way {
+        return false
+    }
+    if not reply.meets_lock {
+        vm.sql_calls += 1
+    }
+    if let Sql(d) = mut vm.objects[this.page()].value[this.slot()].data {
+        d.value.came.push((call, reply))
+    }
+    return true
 }
 
 // A lock that a connection of another of the plugin's threads has. SQLite waits for one as long as the
@@ -424,41 +516,31 @@ pub fn prepare(vm: mut Vm, this: Ref, sql: Ref) -> i64 ! Thrown {
 //@ org/sqlite/core/NativeDB.step(J)I
 //~ pausable
 pub fn step(vm: mut Vm, this: Ref, at: i64) -> i32 ! Thrown {
-    var ends = if let f = vm.back_to(WAIT_FRAME) { f.prims[0] } else { NOT_WAITING }
-    loop {
-        var next = Next.Gone
-        var id: u32 = 0
-        var attaches: (String, String)? = none
-        if let Sql(d) = vm.objects[this.page()].value[this.slot()].data {
-            attaches = d.value.attached(at)
-        }
-        if let (file, name) = attaches {
-            let code = try attach(mut vm, this, file, name)
-            return if code == SQLITE_OK { SQLITE_DONE } else { code }
-        }
-        if let Sql(d) = mut vm.objects[this.page()].value[this.slot()].data {
-            next = d.value.step(at)
-            id = d.value.id
-        }
-        match next {
-            Gone => fail finalized(mut vm),
-            Is(code) => return code,
-            Ask(values) => {
-                let reply = try asked(mut vm, SqlAsk.Step(u32.wrap(at), values.copy(), ROWS_AT_ONCE))
-                if reply.meets_lock {
-                    if ends == NOT_WAITING {
-                        ends = try lock_ends(mut vm, id)
-                    }
-                    if try lock_given_back(mut vm, ends) {
-                        continue
-                    }
-                }
-                if let Sql(d) = mut vm.objects[this.page()].value[this.slot()].data {
-                    return d.value.stepped(at, reply)
-                }
-                return MISUSE
-            },
-        }
+    var next = Next.Gone
+    var id: u32 = 0
+    var attaches: (String, String)? = none
+    if let Sql(d) = vm.objects[this.page()].value[this.slot()].data {
+        attaches = d.value.attached(at)
+    }
+    if let (file, name) = attaches {
+        let code = try attach(mut vm, this, file, name)
+        return if code == SQLITE_OK { SQLITE_DONE } else { code }
+    }
+    // Where it goes on after a wait, this is what it was before it.
+    if let Sql(d) = mut vm.objects[this.page()].value[this.slot()].data {
+        next = d.value.step(at)
+        id = d.value.id
+    }
+    match next {
+        Gone => fail finalized(mut vm),
+        Is(code) => return code,
+        Ask(values) => {
+            let reply = try run_on(mut vm, this, id, Long.Step(u32.wrap(at), values.copy()))
+            if let Sql(d) = mut vm.objects[this.page()].value[this.slot()].data {
+                return d.value.stepped(at, reply)
+            }
+            return MISUSE
+        },
     }
 }
 

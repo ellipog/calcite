@@ -47,7 +47,7 @@ A method handle can be made of others, such as one with a filter on its result. 
 
 A library's bytecode is translated as a plugin's is, so its threads and locks stop and go on in the same way. All plugins in a bundle share one queue. `Vm.caller`, the class whose code called the library, is each job's own: the queue puts it aside with a job that stops, and gives it back to the one below.
 
-A plugin that's disabled loses its scheduler's tasks, and nothing else ends: its threads, pools and timers go on, as on Paper. The threads given to `Runtime.addShutdownHook` run once every plugin is disabled, as the server stops or puts them away.
+A plugin that's disabled loses its scheduler's tasks, and nothing else ends: its threads, pools and timers go on, as on Paper. As the server stops, a task that has begun has five seconds more of the plugin's clock, and each thread does what it can without a long wait. The threads given to `Runtime.addShutdownHook` run once every plugin is disabled, as the server stops or puts them away.
 
 ## What a wait does
 

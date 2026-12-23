@@ -164,7 +164,20 @@ What a call writes stays, even if the call then fails. While a [reload](reloadin
 
 If the folder's name is the plugin's own ID, whatever the case, no data pack is read from `plugins/<id>/data/`.
 
-Since 1.21, the same capability gives a plugin SQLite databases in its data folder, such as the `homes.db` it had on Paper, by the [database calls](api/database.md). They're for code that brings a database driver: a plugin written for Calcite does better with [`async_sql`](async-io.md). They follow the folder's rules for paths and its limits in bytes and time, but aren't counted among its calls. A statement still running when the tick's time is up ends with SQLite's `interrupted`, and one in `on_load` or `on_unload` as the server starts or stops has 10 minutes. SQLite writes the file itself, so what a new version changes while it loads or is on trial isn't kept in memory: it's in the file at once, also if that version doesn't take over. The old version's databases close when the new one does.
+Since 1.21, the same capability gives a plugin SQLite databases in its data folder, such as the `homes.db` it had on Paper, by the [database calls](api/database.md). They're for code that brings a database driver: a plugin written for Calcite does better with [`async_sql`](async-io.md). They follow the folder's rules for paths and its limits in bytes and time, but aren't counted among its calls. A statement still running when the tick's time is up ends with SQLite's `interrupted`, and one in `on_load` or `on_unload` as the server starts or stops has 10 minutes. A call with `later` holds the tick up for 5 ms at most, which all plugins share, and then goes on off it. SQLite writes the file itself, so what a new version changes while it loads or is on trial isn't kept in memory: it's in the file at once, also if that version doesn't take over. The old version's databases close when the new one does.
+
+| Call | Does |
+| --- | --- |
+| `database_open(path, flags)` | Opens a file, or a database in memory where the path is empty. |
+| `database_run(database, sql, later)` | Runs every statement in the text, without giving their rows. |
+| `database_prepare(database, sql)` | Compiles a statement, and says which parameters and columns it has. |
+| `database_step(statement, start, values, most, later)` | Runs a statement on and gives its next rows. |
+| `database_result(call, wait)` | Gives the reply of a call that went on off the tick. |
+| `database_columns(statement)` | Says which table and type each column has. |
+| `database_reset(statement, drop)` | Has a statement start again, or drops it. |
+| `database_set(database, setting, value)` | Sets how long it waits for a lock, or one of SQLite's limits, or stops what's under way. |
+| `database_copy(database, name, path, restore)` | Copies a database to a file, or a file over it. |
+| `database_close(database)` | Closes a database. |
 
 Plugin data is separate from where the world's chunks are kept. A plugin can also store the chunks of worlds made with `world_create`: see [creating worlds](worlds-and-blocks.md#storage) and the [world storage provider contract](STORAGE.md).
 
