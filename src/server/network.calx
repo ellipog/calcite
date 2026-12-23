@@ -931,6 +931,9 @@ struct Connection {
     // them out before it disconnects them: they're out of the world, and wait only to be told
     // they're gone (CAL-509).
     listed_out: bool = false
+    // Whether it's logged and the others are told that its player left already, as `stop` does while
+    // the others are still connected (CAL-3107).
+    left_said: bool = false
     phase: Phase
     // Whether the client closed it, which the tick's connections find, as vanilla's
     // `ServerConnectionListener.tick` finds a connection that isn't connected and hands it to its
@@ -16438,7 +16441,10 @@ impl Network {
         // Tell every playing client the server closed and close their connections first (while
         // translator plugins are still enabled so farewell disconnects translate to the client's
         // protocol and `close` delivers `FRAME_DIRECTION_CLOSED`), then shut down plugins before
-        // `PlayerList.removeAll()`'s disconnect/removal cleanup and world save (CAL-1416).
+        // `PlayerList.removeAll()`'s disconnect/removal cleanup and world save (CAL-1416). Each is
+        // said to have left before the next is told, as `removeAllForShutdown` has
+        // `disconnectForShutdown` do all of it for one player at a time, so those who joined after
+        // them hear it (CAL-3107).
         for i in self.by_joining() {
             if not self.playing(i) {
                 continue
@@ -16448,6 +16454,12 @@ impl Network {
                 let farewell = self.farewell_for(con)
                 self.tell(mut con, farewell)
                 self.close(mut con)
+            }
+            if let p = con.profile.copy() {
+                self.lost_said(con)
+                let message = self.left_message(p)
+                self.broadcast_system(message, Look.Quiet)
+                con.left_said = true
             }
             self.put_conn(i, con)
         }
@@ -162823,6 +162835,19 @@ impl Network {
             return journal_fresh
         }
         self.drop_deferred_auth(mut con)
+        if not con.left_said {
+            self.lost_said(con)
+        }
+        // One a hot restart asked back to configuration never joined this process: their data
+        // stays as the old server saved it (CAL-909).
+        if con.registry_configuring or (con.phase == Phase.Play and not con.carried.reconfiguring) {
+            return self.leave_with(mut con, journal_fresh)
+        }
+        return journal_fresh
+    }
+
+    // What `onDisconnect` logs first of a connection that's gone: whose it was and why.
+    fn lost_said(mut self, con: Connection) {
         let reason = match con.reason {
             some(r) => r.value.get_string(self.lang),
             none => Component.translatable("multiplayer.disconnect.generic", []).get_string(self.lang),
@@ -162853,12 +162878,11 @@ impl Network {
                 self.logs.push(Entry.info("{who_closed(con)} closed the connection after the server sent it {last_packet(last_out, Bound.Clientbound)} and it sent {last_packet(con.last_received, Bound.Serverbound)}"))
             }
         }
-        // One a hot restart asked back to configuration never joined this process: their data
-        // stays as the old server saved it (CAL-909).
-        if con.registry_configuring or (con.phase == Phase.Play and not con.carried.reconfiguring) {
-            return self.leave_with(mut con, journal_fresh)
-        }
-        return journal_fresh
+    }
+
+    // What everyone's told as the player `p` leaves, `removePlayerFromWorld`.
+    fn left_message(self, p: GameProfile) -> Component {
+        return Component.translatable("multiplayer.player.left", [self.player_name(p)]).colored("yellow")
     }
 
     // Takes a player who left out of the world, as `removePlayerFromWorld` and `PlayerList.remove`
@@ -162925,8 +162949,10 @@ impl Network {
         // Everyone told they left, then a sleeper woken, `ServerPlayer.disconnect`, before
         // `PlayerList.remove` (CAL-1354).
         if goodbye {
-            let message = Component.translatable("multiplayer.player.left", [self.player_name(p)]).colored("yellow")
-            if let said = self.quit_message(mut con, message, mut fresh) { self.broadcast_system(said, Look.Quiet) }
+            if not con.left_said {
+                let message = self.left_message(p)
+                if let said = self.quit_message(mut con, message, mut fresh) { self.broadcast_system(said, Look.Quiet) }
+            }
         } else if let contents = self.closing_slots(con) {
             // A management kick removes the menu here. The later quit has no screen left.
             _ = self.closing_message(mut con, EVENT_CONTAINER_CLOSE, none, some(contents))
@@ -163124,7 +163150,7 @@ impl Network {
         var fresh = journal_fresh
         let p = con.profile.copy() else return fresh
         let board_before = self.world.scoreboard.stamp()
-        let message = Component.translatable("multiplayer.player.left", [self.player_name(p)]).colored("yellow")
+        let message = self.left_message(p)
         if let said = self.quit_message(mut con, message, mut fresh) { self.broadcast_system(said, Look.Quiet) }
         con.player.stats.award_custom("leave_game", 1)
         let scored = con.player.stats.take_scored()
