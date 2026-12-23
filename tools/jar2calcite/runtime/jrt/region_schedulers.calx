@@ -1,7 +1,7 @@
 module jrt.region_schedulers
 
 import jrt.base.{NULL, Ref, Thrown}
-import jrt.classes.{BODY_SCHEDULER, CANCELLED_STATE, CRAFT_PLAYER, EXECUTION_STATE, GLOBAL_SCHEDULER, ILLEGAL_ARGUMENT_EXCEPTION, ILLEGAL_PLUGIN_ACCESS_EXCEPTION, PLACE_SCHEDULER, REGION_TASK, REGION_TASKS, TIME_SCHEDULER}
+import jrt.classes.{BODY_SCHEDULER, CANCELLED_STATE, CRAFT_PLAYER, EXECUTION_STATE, GLOBAL_SCHEDULER, ILLEGAL_ARGUMENT_EXCEPTION, ILLEGAL_PLUGIN_ACCESS_EXCEPTION, PLACE_SCHEDULER, REGION_TASK, REGION_TASKS, REGION_TURN, TIME_SCHEDULER}
 import jrt.enums_bukkit.{constant_at}
 import jrt.events.{full_name}
 import jrt.game.{add_to, listed, log_thrown, need, set_listed}
@@ -81,13 +81,25 @@ fn tasks(vm: mut Vm) -> Ref {
     return vm.peek_r(kept, 0)
 }
 
-fn thread(vm: mut Vm) -> Ref {
+// A thread for an asynchronous task: one with nothing to do, or a new one. Paper gives any of its free
+// ones, so which it is means nothing.
+fn free_thread(vm: mut Vm) -> Ref {
     let kept = vm.single(REGION_TASKS)
     if vm.peek_r(kept, 1) == NULL {
-        let made = jobs.new_thread(mut vm, "Folia Async Scheduler Thread #0")
+        let made = vm.new_list([])
         vm.put_r(kept, 1, made)
     }
-    return vm.peek_r(kept, 1)
+    let all = vm.peek_r(kept, 1)
+    let had = listed(vm, all)
+    for t in had {
+        if not jobs.has_work(mut vm, t) {
+            return t
+        }
+    }
+    let made = jobs.new_thread(mut vm, "Folia Async Scheduler Thread #{had.len()}")
+    vm.put_i(made, jobs.PRIORITY, 4)
+    add_to(mut vm, all, made)
+    return made
 }
 
 fn schedule(vm: mut Vm, plugin: Ref, work: Ref, plan: Plan) -> Ref ! Thrown {
@@ -107,8 +119,7 @@ fn schedule(vm: mut Vm, plugin: Ref, work: Ref, plan: Plan) -> Ref ! Thrown {
     let all = tasks(mut vm)
     add_to(mut vm, all, task)
     let job = if plan.is_async {
-        let on = thread(mut vm)
-        jobs.after_nanos(mut vm, task, on, plan.delay, plan.period, false)
+        jobs.after_nanos(mut vm, task, NULL, plan.delay, plan.period, false)
     } else {
         jobs.after_ticks(mut vm, task, NULL, plan.delay, plan.period)
     }
@@ -137,10 +148,34 @@ fn is_there(vm: Vm, entity: Ref) -> bool {
     return vm.host.entity(who) != none
 }
 
-/// A task's turn.
+/// A task's turn. An asynchronous one has a thread to itself for it, so one that waits holds up no other.
 //@ calcite/RegionTask.run()V
 //~ pausable
 pub fn take_turn(vm: mut Vm, task: Ref) ! Thrown {
+    if vm.peek_i(task, KIND) != ASYNC {
+        try do_task(mut vm, task)
+        return
+    }
+    // A repeated one that's still at it is left to finish.
+    if vm.peek_i(task, STATE) == IDLE {
+        let turn = vm.new_object(REGION_TURN)
+        vm.put_r(turn, 0, task)
+        let on = free_thread(mut vm)
+        _ = jobs.after_ticks(mut vm, turn, on, 0, 0)
+    }
+}
+
+//@ calcite/RegionTurn.run()V
+//~ pausable
+pub fn take_async_turn(vm: mut Vm, turn: Ref) ! Thrown {
+    let task = vm.peek_r(turn, 0)
+    if vm.goes_on() or vm.peek_i(task, STATE) == IDLE {
+        try do_task(mut vm, task)
+    }
+}
+
+//~ pausable
+fn do_task(vm: mut Vm, task: Ref) ! Thrown {
     let entity = vm.peek_r(task, ENTITY)
     if not vm.goes_on() {
         vm.put_i(task, STATE, RUNNING)
