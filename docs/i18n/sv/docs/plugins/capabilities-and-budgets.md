@@ -71,7 +71,7 @@ Med `require-trusted-plugins=true` krävs att du beviljar `hold_tick`, eller att
 
 ### Vad en budget mäter {#what-a-budget-measures}
 
-En budget räknar processortiden som pluginens tråd lägger på anropet, värdfunktionerna den anropar inräknade. Tid som tråden väntar på att få köra, som när maskinen är överbelastad eller swappar, räknas inte. Ett anrop som tar mer än fyra gånger sin budget i verklig tid, och minst 50 ms, är över budget oavsett processortid, så ett anrop som sover eller väntar på ett lås eller I/O kan ändå inte hålla upp ticken. En översättarram har minst 1 sekund i verklig tid, eftersom varje ram över budget kopplar från en spelare. Tid i [datamappens](data-and-config.md#the-data-folder) anrop räknas inte mot någon av gränserna.
+En budget räknar processortiden som pluginens tråd lägger på anropet, värdfunktionerna den anropar inräknade. Tid som tråden väntar på att få köra, som när maskinen är överbelastad eller swappar, räknas inte. Ett anrop som tar mer än fyra gånger sin budget i verklig tid, och minst 50 ms, är över budget oavsett processortid, så ett anrop som sover eller väntar på ett lås eller I/O kan ändå inte hålla upp ticken. På Linux räknas inte den tid som maskinen höll tillbaka tråden in i den verkliga tiden, som när alla processorer är upptagna eller en containers CPU-gräns är förbrukad. Windows och macOS säger inte hur länge det var, så där räknas den in. En översättarram har minst 1 sekund i verklig tid, eftersom varje ram över budget kopplar från en spelare. Tid i [datamappens](data-and-config.md#the-data-folder) anrop räknas inte mot någon av gränserna.
 
 ### Hur ett anrop stoppas {#how-a-call-is-stopped}
 

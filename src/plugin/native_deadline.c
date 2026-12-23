@@ -11,7 +11,9 @@
 #include <pthread.h>
 #else
 #include <pthread.h>
+#include <sys/syscall.h>
 #include <time.h>
+#include <unistd.h>
 #endif
 
 extern uint64_t cx_clock_ns(void);
@@ -22,16 +24,28 @@ typedef struct Watch Watch;
 enum TraceEvent { HIGH_RES_WAIT = 1, FALLBACK_WAIT, WAKE, POLL_LOCK, POLL_ACQUIRED };
 enum { TRACE_EVENTS = 256, TRACE_HEADER = 6 };
 
+// How long the machine has held one thread back while it could run, in nanoseconds: `held`, what's
+// been taken off the clock its plugin calls are timed on, and `wait`, all of it when that was last
+// read, just after the real clock said `wall` and the thread's CPU time was `cpu`. `looked` is when it
+// last looked whether to read it. Only the thread writes them.
+typedef struct Waits {
+    uint64_t held, wait, wall, cpu, looked;
+} Waits;
+
 typedef struct Deadline {
     struct Deadline *next;
     struct Deadline *outer;
     Watch *watch;
     uint32_t interrupted;
     uint64_t began_wall, began_cpu, limit, cpu_limit, backstop, hard_limit, tick_cutoff, nested, nested_faulted;
+    // On the real clock, when the call is over whatever held it up, 0 for never.
+    uint64_t real_end;
     const uint64_t *clock;
     const uint64_t *service_clock;
     uint64_t *timing, last_poll;
     uint64_t *trace, trace_start;
+    const Waits *waits;
+    int tid;
 #if defined(_WIN32)
     HANDLE thread;
     double ns_per_cycle;
@@ -51,6 +65,10 @@ struct Watch {
 #else
     pthread_mutex_t lock;
 #endif
+    // What a thread of this process has waited for a processor so far, by its ID, and whether it could
+    // run now, on a processor or in line for one.
+    uint64_t (*waited)(int);
+    int (*can_run)(int);
     Deadline *head;
     uint32_t traced;
     uint32_t trace_active, wait_path;
@@ -58,6 +76,7 @@ struct Watch {
     uint64_t trace_events[TRACE_EVENTS];
 };
 
+static _Thread_local Waits waits;
 static _Thread_local Deadline *active;
 static _Thread_local unsigned char storage_thread;
 static _Thread_local uint64_t terrain_cache;
@@ -231,6 +250,43 @@ static void unlock(Watch *w) {
 #endif
 }
 
+// The clock plugin calls are timed on, on the calling thread: it stands still while the machine holds
+// the thread back, once that's been read (CAL-3082).
+uint64_t calcite_call_clock_ns(void) {
+    return cx_clock_ns() - waits.held;
+}
+
+// Whether the calling thread looked within the last `least` whether to read its waits, which leaves
+// less than that to find.
+int calcite_waits_looked(uint64_t least) {
+    return waits.looked && cx_clock_ns() - waits.looked < least;
+}
+
+// Whether the calling thread, whose CPU time is `cpu`, has been off its processor for `least` or more
+// since its waits were last read, or they never were.
+int calcite_waits_due(uint64_t cpu, uint64_t least) {
+    waits.looked = cx_clock_ns();
+    return !waits.wall || (int64_t)(waits.looked - waits.wall - (cpu - waits.cpu)) >= (int64_t)least;
+}
+
+// Takes what the calling thread, whose CPU time is `cpu`, has waited for a processor since that was
+// last read off its clock, where it's `wait` so far: whether that moved the clock.
+int calcite_waits_read(uint64_t cpu, uint64_t wait) {
+    uint64_t wall = cx_clock_ns();
+    int64_t off = (int64_t)(wall - waits.wall - (cpu - waits.cpu));
+    // A reading that failed is 0.
+    if (wait < waits.wait) wait = waits.wait;
+    uint64_t more = waits.wall && off > 0 ? wait - waits.wait : 0;
+    if (more > (uint64_t)off) more = (uint64_t)off;
+    // From before `wait` was read, so `calcite_waits_due` finds a wait that came with the reading.
+    waits.wall = waits.looked;
+    waits.cpu = cpu;
+    // In this order, so the ticker counts a wait twice for a moment rather than not at all.
+    __atomic_store_n(&waits.held, waits.held + more, __ATOMIC_RELAXED);
+    __atomic_store_n(&waits.wait, wait, __ATOMIC_RELEASE);
+    return more != 0;
+}
+
 static uint64_t cpu_ns(const Deadline *d) {
     if (!d->cpu_clock) return 0;
 #if defined(_WIN32)
@@ -288,6 +344,27 @@ static void begin_cpu(Deadline *d, uint64_t reading, uint64_t limit) {
     d->cpu_limit = RUNTIME_READINGS ? limit : d->limit;
 }
 
+// The calling thread's ID on Linux, asked for once a thread, and 0 elsewhere, where nothing says what
+// a thread waited.
+static int thread_id(void) {
+#ifdef __linux__
+    static _Thread_local int tid;
+    if (!tid) tid = (int)syscall(SYS_gettid);
+    return tid;
+#else
+    return 0;
+#endif
+}
+
+// Whether the machine is holding the call's thread, another one, back right now: it could run, and its
+// CPU time stands still. `waited` has a wait only once it's over, so till then nobody can say how much
+// of the time was the call's.
+static int held_back(const Deadline *d) {
+    if (!d->tid || d->tid == thread_id() || d->cpu_clock <= 0) return 0;
+    uint64_t cpu = cpu_ns(d);
+    return cpu && d->watch->can_run(d->tid) && cpu_ns(d) == cpu;
+}
+
 uint64_t calcite_deadline_clock_load(uint64_t at) {
     return __atomic_load_n((const uint64_t *)(uintptr_t)at, __ATOMIC_RELAXED);
 }
@@ -313,15 +390,13 @@ static enum Expiry wall_expiry(const Deadline *d, uint64_t wall) {
     return NOT_EXPIRED;
 }
 
-static enum Expiry budget_expiry(const Deadline *d, uint64_t wall) {
-    enum Expiry why = wall_expiry(d, wall);
-    if (why) return why;
-    uint64_t elapsed = wall - d->began_wall;
-    if (elapsed < d->limit || d->cpu_clock < 0) return NOT_EXPIRED;
+// The time of its own service calls that the call isn't charged.
+static uint64_t credit_ns(const Deadline *d) {
     uint64_t clock = d->clock ? __atomic_load_n(d->clock, __ATOMIC_RELAXED) : 0;
-    uint64_t credit = clock >= d->nested ? clock - d->nested : 0;
-    if (elapsed - d->limit < credit) return NOT_EXPIRED;
-    if (!d->cpu_clock) return WALL_LIMIT;
+    return clock >= d->nested ? clock - d->nested : 0;
+}
+
+static enum Expiry cpu_expiry(const Deadline *d, uint64_t credit) {
     uint64_t cpu = cpu_ns(d);
     // A runtime's reading past the thread's own time is another thread's, which leaves the call its
     // wall time.
@@ -329,10 +404,52 @@ static enum Expiry budget_expiry(const Deadline *d, uint64_t wall) {
     return cpu - d->began_cpu >= d->cpu_limit + credit ? CPU_LIMIT : NOT_EXPIRED;
 }
 
-static enum Expiry expired(const Deadline *d, uint64_t wall) {
-    enum Expiry budget = budget_expiry(d, wall);
+static enum Expiry budget_expiry(const Deadline *d, uint64_t wall) {
+    enum Expiry why = wall_expiry(d, wall);
+    if (why) return why;
+    uint64_t elapsed = wall - d->began_wall;
+    if (elapsed < d->limit || d->cpu_clock < 0) return NOT_EXPIRED;
+    uint64_t credit = credit_ns(d);
+    if (elapsed - d->limit < credit) return NOT_EXPIRED;
+    return d->cpu_clock ? cpu_expiry(d, credit) : WALL_LIMIT;
+}
+
+// `now` on the clock the call is timed on. With `fresh`, what its thread waited for a processor since
+// it last read that is off it too, which reads a file, so only a call that's over asks for it.
+static uint64_t call_time(const Deadline *d, uint64_t now, int fresh) {
+    uint64_t seen = __atomic_load_n(&d->waits->wait, __ATOMIC_ACQUIRE);
+    uint64_t wall = now - __atomic_load_n(&d->waits->held, __ATOMIC_RELAXED);
+    if (wall < d->began_wall) wall = d->began_wall;
+    if (!fresh) return wall;
+    uint64_t waited = d->watch->waited(d->tid);
+    uint64_t more = waited > seen ? waited - seen : 0;
+    uint64_t took = wall - d->began_wall;
+    return wall - (more < took ? more : took);
+}
+
+static int over_on_the_wall(enum Expiry why) {
+    return why == HARD_LIMIT || why == WALL_BACKSTOP || why == WALL_LIMIT;
+}
+
+static enum Expiry expired(const Deadline *d, uint64_t now) {
+    if (d->real_end && now >= d->real_end) return WALL_BACKSTOP;
+    enum Expiry budget = budget_expiry(d, call_time(d, now, 0));
+    if (over_on_the_wall(budget)) {
+        // A wait that neither of these sees began after `now`, so it isn't in the time they judge.
+        if (!held_back(d)) {
+            budget = budget_expiry(d, call_time(d, now, 1));
+        } else if (cpu_expiry(d, credit_ns(d)) == CPU_LIMIT) {
+            // On one processor each look finds the thread held back, by the watchdog itself. The CPU
+            // time a call took is its own whatever it waited.
+            budget = CPU_LIMIT;
+        } else {
+            // A stop from a look that could tell stands till the thread, once it runs, sees it.
+            budget = __atomic_load_n(&d->interrupted, __ATOMIC_RELAXED);
+        }
+    }
     if (budget) return budget;
-    return d->tick_cutoff && wall >= d->tick_cutoff ? TICK_CUTOFF : NOT_EXPIRED;
+    // The tick is late whoever held it up.
+    return d->tick_cutoff && now >= d->tick_cutoff ? TICK_CUTOFF : NOT_EXPIRED;
 }
 
 static void set_expiry(Deadline *d, enum Expiry why) {
@@ -350,10 +467,10 @@ void calcite_deadline_clock_store(uint64_t at, uint64_t ns) {
                 d->service_clock + 1 != clock && d->service_clock + 3 != clock)))
             continue;
         lock(d->watch);
-        uint64_t wall = cx_clock_ns();
-        if (hard_expired(d, wall) || (d->tick_cutoff && wall >= d->tick_cutoff) ||
+        uint64_t now = cx_clock_ns();
+        if (hard_expired(d, call_time(d, now, 0)) || (d->tick_cutoff && now >= d->tick_cutoff) ||
             __atomic_load_n(&d->interrupted, __ATOMIC_RELAXED))
-            set_expiry(d, expired(d, wall));
+            set_expiry(d, expired(d, now));
         unlock(d->watch);
     }
 }
@@ -365,28 +482,32 @@ void calcite_deadline_hold(uint64_t ns) {
         lock(d->watch);
         if (d->hard_limit) d->hard_limit += ns;
         if (d->tick_cutoff) d->tick_cutoff += ns;
+        if (d->real_end) d->real_end += ns;
         __atomic_store_n(&d->interrupted, expired(d, cx_clock_ns()), __ATOMIC_RELAXED);
         unlock(d->watch);
     }
 }
 
 int calcite_deadline_routes_expired(void) {
-    uint64_t wall = 0;
+    uint64_t now = 0;
     for (Deadline *d = active; d; d = d->outer) {
         if (!d->hard_limit && !d->tick_cutoff) continue;
-        if (!wall) wall = cx_clock_ns();
-        if (!hard_expired(d, wall) && !(d->tick_cutoff && wall >= d->tick_cutoff)) continue;
+        if (!now) now = cx_clock_ns();
+        int hard = hard_expired(d, call_time(d, now, 0)) && hard_expired(d, call_time(d, now, 1));
+        if (!hard && !(d->tick_cutoff && now >= d->tick_cutoff)) continue;
         lock(d->watch);
-        set_expiry(d, expired(d, wall));
+        set_expiry(d, expired(d, now));
         unlock(d->watch);
         return 1;
     }
     return 0;
 }
 
-uint64_t calcite_deadline_watch_new(void) {
+uint64_t calcite_deadline_watch_new(uint64_t (*waited)(int), int (*can_run)(int)) {
     Watch *w = calloc(1, sizeof(*w));
     if (!w) abort();
+    w->waited = waited;
+    w->can_run = can_run;
 #ifdef _WIN32
     InitializeSRWLock(&w->lock);
     w->timer = CreateWaitableTimerExW(NULL, NULL, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
@@ -471,7 +592,7 @@ void calcite_deadline_watch_poll(uint64_t watch, uint64_t due) {
 #endif
                         d->timing[6] = why;
                         d->timing[7] = wake_late;
-                        d->timing[2] = cx_clock_ns() - d->began_wall;
+                        d->timing[2] = call_time(d, cx_clock_ns(), 0) - d->began_wall;
                     }
                 }
             }
@@ -493,7 +614,8 @@ void calcite_deadline_watch_free(uint64_t watch) {
 }
 
 uint64_t calcite_deadline_arm(uint64_t watch, uint64_t began, uint64_t began_cpu, uint64_t limit,
-                              uint64_t cpu_limit, uint64_t backstop, uint64_t hard_limit, uint64_t tick_cutoff, uint64_t clock, uint64_t nested,
+                              uint64_t cpu_limit, uint64_t backstop, uint64_t hard_limit, uint64_t tick_cutoff,
+                              uint64_t real_end, uint64_t clock, uint64_t nested,
                               uint64_t service_clock, int wall, uint64_t timing_addr, uint64_t trace_addr) {
     Watch *w = (Watch *)(uintptr_t)watch;
     uint64_t *timing = (uint64_t *)(uintptr_t)timing_addr;
@@ -507,10 +629,13 @@ uint64_t calcite_deadline_arm(uint64_t watch, uint64_t began, uint64_t began_cpu
     d->backstop = backstop;
     d->hard_limit = hard_limit;
     d->tick_cutoff = tick_cutoff;
+    d->real_end = real_end;
     d->clock = (const uint64_t *)(uintptr_t)clock;
     d->nested = nested;
     d->service_clock = (const uint64_t *)(uintptr_t)service_clock;
     d->nested_faulted = faulted_ns(d->service_clock);
+    d->waits = &waits;
+    d->tid = thread_id();
     if (!wall) {
         begin_cpu(d, began_cpu, cpu_limit);
         if (!d->cpu_clock) d->cpu_clock = -1;
@@ -541,8 +666,9 @@ int calcite_deadline_interrupted(uint64_t deadline) {
     return __atomic_load_n(&d->interrupted, __ATOMIC_RELAXED);
 }
 
-int calcite_deadline_wall_expired(uint64_t deadline, uint64_t wall) {
-    return wall_expiry((Deadline *)(uintptr_t)deadline, wall) != NOT_EXPIRED;
+int calcite_deadline_wall_expired(uint64_t deadline, uint64_t now) {
+    const Deadline *d = (Deadline *)(uintptr_t)deadline;
+    return wall_expiry(d, call_time(d, now, 0)) && wall_expiry(d, call_time(d, now, 1));
 }
 
 int calcite_deadline_tick_cutoff(uint64_t deadline) {
