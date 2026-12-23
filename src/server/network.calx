@@ -254,7 +254,7 @@ import server.crash_keeper.{Flush, Keep, ServerLoad}
 import server.light_service.{LightProbe}
 import server.quarantine.{Held as QuarantineHeld, QUARANTINE_FILE, Quarantine, describe as describe_held, describe_in as describe_held_in, entity_file}
 import server.player_save.{PlayerSaveSnap}
-import server.saving.{SETTLE_NANOS, Save, Saving, WRITERS as SAVE_WRITERS}
+import server.saving.{SETTLE_NANOS, Save, Saving, StoreReaders, WRITERS as SAVE_WRITERS}
 import storage.pin.{pin_read}
 import storage.world_templates.{is_managed as managed_anvil, lifecycle as world_folder_lifecycle, mark_managed, publish as publish_template, recover_world, stage_template}
 import storage.rescue.{JournalSetup, LiveJournal, remove_journals}
@@ -17359,6 +17359,7 @@ impl Network {
         }
         // Counted only where there is one, as entity chunks saved later wait for the batch after it.
         if saves.is_empty() { return }
+        self.levels[d].batched(batch_seq)
         self.journal_batches = batch_seq
         if not self.hand_batch(saves, [], batch_seq) { return }
         if let s = mut self.saving { s.settle_providers(0) }
@@ -17659,6 +17660,7 @@ impl Network {
             for (pos, tag) in pois {
                 saves.push(Save.Poi("{folder}/poi", pos, tag.copy()))
             }
+            self.levels[d].batched(batch_seq)
         }
         if drain_all and self.journal_in == 0 {
             self.journal_in = self.journal_every
@@ -17930,6 +17932,7 @@ impl Network {
                     es.journal_unloaded.insert(k, (pos, tag, keep_seq))
                 }
             }
+            if let jobs = mut es.jobs { jobs.batched(batch_seq) }
             cap_journal_unloaded(mut es.journal_unloaded, JOURNAL_UNLOADED_MAX)
         }
         self.put_entities_box_inner(d, es_bx, false)
@@ -41141,9 +41144,17 @@ impl Network {
         var entities = self.take_entities(d)
         entities.list.journaling = true
         entities.shared_checkpoint = true
+        // What the batches take to the provider is read from the saves themselves till its store has
+        // them, as what the store has then is older (CAL-3017).
+        var readers = StoreReaders {}
+        if self.saving != none {
+            readers.chunks = self.levels[d].keep_unstored()
+            if let jobs = mut entities.jobs { readers.entities = some(jobs.keep_unstored()) }
+        }
         self.put_entities(d, entities)
         if let saving = mut self.saving {
             saving.provider(key.copy(), provider)
+            saving.read_by(key.copy(), readers)
             if let c = context {
                 let folder = "dimensions/{key.replace(":", "/")}/region"
                 saving.context(folder, c.copy())
@@ -41157,6 +41168,11 @@ impl Network {
         let key = self.world.dims[d].id.to_string()
         let context = self.world.dims[d].context.copy()
         self.share_provider(d, key, context, provider)
+    }
+
+    /// For a test: the rescue journal's next batch can't be written, so the journal fails (CAL-3017).
+    pub fn fail_journal_for_test(mut self) {
+        if let saving = mut self.saving { saving.fail_next_journal_sync() }
     }
 
     fn open_dynamic_anvil_journal(mut self, d: usize) {
@@ -93120,7 +93136,11 @@ impl Network {
             if not fresh {
                 if (unloading or (shared and not es.empty.contains(k))) and self.journal_every > 0 {
                     es.journal_unloaded.insert(k, (pos, none, 0u64))
-                    if not shared { cap_journal_unloaded(mut es.journal_unloaded, JOURNAL_UNLOADED_MAX) }
+                    if not shared {
+                        cap_journal_unloaded(mut es.journal_unloaded, JOURNAL_UNLOADED_MAX)
+                    } else if let jobs = mut es.jobs {
+                        jobs.hold_unstored(pos, none)
+                    }
                 }
                 if not es.empty.contains(k) {
                     es.empty.insert(k)
@@ -93145,7 +93165,11 @@ impl Network {
         let encoded = write_entities(pos, some(tags))
         if (shared or (unloading and not alone)) and self.journal_every > 0 {
             es.journal_unloaded.insert(k, (pos, encoded.copy(), 0u64))
-            if not shared { cap_journal_unloaded(mut es.journal_unloaded, JOURNAL_UNLOADED_MAX) }
+            if not shared {
+                cap_journal_unloaded(mut es.journal_unloaded, JOURNAL_UNLOADED_MAX)
+            } else if let jobs = mut es.jobs {
+                jobs.hold_unstored(pos, encoded.copy())
+            }
         }
         if not shared {
             if let held = es.jobs.take() {

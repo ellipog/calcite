@@ -26832,7 +26832,7 @@ impl Level {
                     if keep_for_journal or keep_for_preflush {
                         if let w = self.body_to_whole(k, gone, ticks) {
                             if keep_for_journal {
-                                self.journal_unloaded.insert(k, w.copy())
+                                self.journal_gone(k, w)
                             }
                             if keep_for_preflush {
                                 self.preflush_unloaded.insert(k, w)
@@ -26844,7 +26844,7 @@ impl Level {
                 if keep_for_journal or keep_for_preflush {
                     if let w = save {
                         if keep_for_journal {
-                            self.journal_unloaded.insert(k, w.copy())
+                            self.journal_gone(k, w)
                         }
                         if keep_for_preflush {
                             self.preflush_unloaded.insert(k, w.copy())
@@ -26855,7 +26855,7 @@ impl Level {
             } else if keep_for_journal or keep_for_preflush {
                 if let w = self.body_to_whole(k, gone, ticks) {
                     if keep_for_journal {
-                        self.journal_unloaded.insert(k, w.copy())
+                        self.journal_gone(k, w)
                     }
                     if keep_for_preflush {
                         self.preflush_unloaded.insert(k, w)
@@ -27008,9 +27008,32 @@ impl Level {
             self.journal_dirty.insert(k)
             self.journal_order.push_last(k)
         }
-        if not self.saves_whole(k) {
-            self.journal_unloaded.insert(k, whole.copy())
-        }
+        if not self.saves_whole(k) { self.journal_gone(k, whole) }
+    }
+
+    // Keeps `whole`, the unloaded chunk at `k`, for the rescue journal's next batch. Where only the
+    // journal's batches take it to its store, what reads the chunk before then has it too (CAL-3017).
+    fn journal_gone(mut self, k: i64, whole: Whole) {
+        self.journal_unloaded.insert(k, whole.copy())
+        self.hold_unstored(k, whole, true, false)
+    }
+
+    fn hold_unstored(mut self, k: i64, whole: Whole, gone: bool, ready: bool) {
+        if not self.chunks_checkpointed { return }
+        if let jobs = mut self.jobs { jobs.hold_unstored(unpacked(k), whole.copy(), gone, ready) }
+    }
+
+    /// What the rescue journal's saver tells the chunk IO thread with what came of the chunks it takes to
+    /// the storage provider that keeps the level (CAL-3017).
+    pub fn keep_unstored(mut self) -> ChunkGate? {
+        let jobs = mut self.jobs else return none
+        return some(jobs.keep_unstored())
+    }
+
+    /// The rescue journal's batch numbered `batch` has each chunk `journal_snapshots` gave so far. Told
+    /// before the saver has the batch.
+    pub fn batched(mut self, batch: u64) {
+        if let jobs = mut self.jobs { jobs.batched(batch) }
     }
 
     // Hands the chunk at `k` to the savers with `light`, its light on where `on`, and the reads of
@@ -27948,6 +27971,7 @@ impl Level {
                 // atomic even if the region write is still waiting on light or the journal gate.
                 self.journal_dirty.remove(k)
                 if let unloaded = self.journal_unloaded.remove(k) {
+                    self.hold_unstored(k, unloaded, true, true)
                     out.push((unpacked(k), some(unloaded)))
                 }
             } else if not self.waiting_places(k).is_empty() {
@@ -27955,16 +27979,15 @@ impl Level {
                 // left to its saves, as without the journal, and the journal told so, so an older record
                 // of it isn't put back: keeping it would hold its eager save too.
                 self.journal_dirty.remove(k)
-                _ = self.journal_unloaded.remove(k)
-                out.push((unpacked(k), none))
+                out.push((unpacked(k), self.read_back(k)))
             } else if let whole = self.snapshot(k) {
                 self.journal_dirty.remove(k)
                 _ = self.journal_unloaded.remove(k)
+                self.hold_unstored(k, whole, false, true)
                 out.push((unpacked(k), some(whole)))
             } else {
                 self.journal_dirty.remove(k)
-                _ = self.journal_unloaded.remove(k)
-                out.push((unpacked(k), none))
+                out.push((unpacked(k), self.read_back(k)))
             }
             if let s = started {
                 if processed >= 1 and unsafe { Instant.now() }.nanos_since(s) >= max_ns {
@@ -27973,6 +27996,17 @@ impl Level {
             }
         }
         return out
+    }
+
+    // What the journal's batch has of the loaded chunk at `k`, which can't be held as it is now. None, as
+    // its saves have it, but in a storage provider's world, whose saves are the batches: there, if the
+    // chunk was loaded again before a batch had its last save and hasn't changed since, that save is what
+    // it was read from, and nothing else has it (CAL-3017).
+    fn read_back(mut self, k: i64) -> Whole? {
+        let was = self.journal_unloaded.remove(k) else return none
+        if not self.chunks_checkpointed { return none }
+        self.hold_unstored(k, was, true, true)
+        return some(was)
     }
 
     /// Clears chunks from the rescue journal's dirty queue that were pre-flushed to disk and not

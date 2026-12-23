@@ -142,6 +142,8 @@ enum Ask {
     // (CAL-1945).
     Context(String, ChunkContext)
     Provider(String, ProviderCheckpoint)
+    // What of a dimension that a provider keeps reads the saves its store doesn't have yet.
+    Readers(String, StoreReaders)
     RetireProvider(String)
     Prune(u64, Sender<bool>)
     // A level's chunk IO thread, told after each batch how far the journal is on the disk.
@@ -161,6 +163,13 @@ enum Ask {
 // waits for the saver does.
 pub const SETTLE_NANOS: u64 = 5000000000
 const BARRIER_SETTLE_NANOS: u64 = 1000000000
+
+/// The IO threads of a level that only the journal's batches save to its storage provider. Each answers
+/// reads with the saves till the store has them, so it's told what came of each batch (CAL-3017).
+pub struct StoreReaders {
+    pub chunks: ChunkGate? = none
+    pub entities: EntityGate? = none
+}
 
 // A record of a provider's, staged for the journal's next batch, with the tick it's of where that
 // isn't the batch's.
@@ -195,8 +204,14 @@ struct Saver {
     rescue: String = String()
     contexts: Map<String, ChunkContext> = Map<String, ChunkContext>()
     providers: Map<String, ProviderCheckpoint> = Map<String, ProviderCheckpoint>()
+    readers: Map<String, StoreReaders> = Map<String, StoreReaders>()
     provider_failure: List<Entry> = []
     provider_staged: Map<String, Staged> = Map<String, Staged>()
+    // The dimensions with records in the batch, and those of the records that no store has.
+    batch_of: Set<String> = Set<String>()
+    refused: List<(String, RecordKind, ChunkPos)> = []
+    // Whether `readers` were told that the journal has failed.
+    told_lost: bool = false
     // Lines that say nothing of the journal, for the next reply to log.
     notes: List<Entry> = List<Entry>()
     // Why each record that could not be saved to its provider last could not be, as the log said it.
@@ -542,6 +557,15 @@ impl Saver {
                         held.push_last((Ask.Hold, false, none))
                     }
                 },
+                Ask.Readers(key, readers) => {
+                    self.readers.insert(key, readers)
+                    if self.told_lost { self.tell_lost() }
+                    if held.is_empty() {
+                        self.reply([])
+                    } else {
+                        held.push_last((Ask.Hold, false, none))
+                    }
+                },
                 Ask.Provider(key, provider) => {
                     self.providers.insert(key, provider)
                     if held.is_empty() {
@@ -560,6 +584,7 @@ impl Saver {
                     entity_seq = 0
                     first_entity_seq = 0
                     _ = self.providers.remove(key)
+                    _ = self.readers.remove(key)
                     _ = self.contexts.remove("dimensions/{key.replace(":", "/")}/region")
                     // A record's kind comes after its dimension, whose name may start another's.
                     let its = [RecordKind.Chunk, RecordKind.Entities, RecordKind.Poi].map(|kind| "{key}/{kind.folder()}")
@@ -829,6 +854,7 @@ impl Saver {
             self.fail_gates(fail_tick)
             self.fail_entity_gates(fail_seq)
         }
+        self.tell_readers(batch_ok, entity_seq)
         for i in 0..journaled.len() {
             var lines = List<Entry>()
             if let written = logged[i].take() {
@@ -846,6 +872,33 @@ impl Saver {
             self.trim_idle()
         }
         return journal_ok and live_ok
+    }
+
+    // Tells what reads the saves the stores don't have yet that they have those of the batches up to
+    // `batch`, but for the records in `refused`; or, not `good`, that they get no more.
+    fn tell_readers(mut self, good: bool, batch: u64) {
+        let dimensions = self.batch_of.copy()
+        let refused = self.refused.copy()
+        self.batch_of.clear()
+        self.refused.clear()
+        if not good {
+            if not self.told_lost { self.tell_lost() }
+            return
+        }
+        if batch == 0 { return }
+        for dimension in dimensions {
+            let readers = mut self.readers.find(dimension) else continue
+            if let gate = mut readers.chunks { gate.stored(batch, refused_of(refused, dimension, RecordKind.Chunk)) }
+            if let gate = mut readers.entities { gate.stored(batch, refused_of(refused, dimension, RecordKind.Entities)) }
+        }
+    }
+
+    fn tell_lost(mut self) {
+        self.told_lost = true
+        for readers in mut self.readers.values() {
+            if let gate = mut readers.chunks { gate.store_lost() }
+            if let gate = mut readers.entities { gate.store_lost() }
+        }
     }
 
     // What was logged since the last reply goes before `lines`.
@@ -870,6 +923,7 @@ impl Saver {
         }
         let dimension = storage_dimension(folder)
         if not self.providers.contains(dimension) { return false }
+        self.batch_of.insert(dimension.copy())
         if self.failed or not self.provider_failure.is_empty() { return true }
         let key = spatial_key(folder, pos)
         let sections = self.providers[dimension].sections
@@ -878,6 +932,7 @@ impl Saver {
             ok(none) => return true,
             err(why) => {
                 self.not_saved(key, why)
+                self.refused.push((dimension.copy(), kind, pos))
                 return true
             },
         }
@@ -978,6 +1033,7 @@ impl Saver {
         var out = List<Checkpoint>()
         var problems = List<(String, String)>()
         var dropped = List<String>()
+        var refused = List<(String, RecordKind, ChunkPos)>()
         var keys = List<String>()
         for (key, _) in self.provider_staged { keys.push(key.copy()) }
         keys.sort()
@@ -998,7 +1054,10 @@ impl Saver {
                     }
                 },
                 Prepared.Same | Prepared.Aside => {},
-                Prepared.Dropped => dropped.push(key.copy()),
+                Prepared.Dropped => {
+                    dropped.push(key.copy())
+                    refused.push((staged.dimension.copy(), staged.kind, staged.pos))
+                },
                 Prepared.Failed(why) => {
                     if provider.ended() {
                         lines.push(Entry.error("Failed to prepare a provider checkpoint for {key}: {why}"))
@@ -1007,8 +1066,14 @@ impl Saver {
                     problem = some(why)
                 },
             }
-            if let why = problem { problems.push((key.copy(), why.copy())) } else { _ = self.unsaved.remove(key) }
+            if let why = problem {
+                problems.push((key.copy(), why.copy()))
+                refused.push((staged.dimension.copy(), staged.kind, staged.pos))
+            } else {
+                _ = self.unsaved.remove(key)
+            }
         }
+        self.refused.extend(refused)
         for (key, why) in problems { self.not_saved(key, why) }
         for key in dropped { self.lost(key, String(NO_ROOM)) }
         return some(out)
@@ -1176,6 +1241,15 @@ impl Saver {
             Save.Poi(folder, pos, tag) => return some((spatial_key(folder, pos), tick, encode_tag(tag, Compression.Deflate))),
         }
     }
+}
+
+// The chunks of those `refused` that are of `dimension` and `kind`.
+fn refused_of(refused: List<(String, RecordKind, ChunkPos)>, dimension: String, kind: RecordKind) -> List<ChunkPos> {
+    var out = List<ChunkPos>()
+    for (d, k, pos) in refused {
+        if k == kind and d == dimension { out.push(pos) }
+    }
+    return out
 }
 
 // The journal's key of a provider's record.
@@ -1726,6 +1800,14 @@ impl Saving {
 
     pub fn provider(mut self, dimension: own String, checkpoint: own ProviderCheckpoint) {
         self.to.send(Ask.Provider(dimension, checkpoint))
+        self.issued += 1
+        self.pending += 1
+    }
+
+    /// Has `readers` told what comes of each batch that has something of `dimension`, one that a provider
+    /// keeps.
+    pub fn read_by(mut self, dimension: own String, readers: own StoreReaders) {
+        self.to.send(Ask.Readers(dimension, readers))
         self.issued += 1
         self.pending += 1
     }

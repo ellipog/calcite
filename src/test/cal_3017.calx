@@ -1,0 +1,408 @@
+/// Checks that a chunk that's loaded again has all its last changes in a plugin's world whose storage
+/// provider doesn't have them yet (CAL-3017). Only the rescue journal's batches save such a world, so
+/// for a second or more after a chunk was unloaded, the provider has an older one.
+///
+/// - `held`: which saves are kept to read from, by themselves: one handed over while an older one is
+///   on its way, one the store couldn't take, all once the journal has failed, and how many at most.
+/// - `chunk_thread`: a chunk thread answers with them, and has worldgen wait while too many of them do.
+/// - `rounds`: a chunk is changed, unloaded and loaded again, over and over: a block, an armor stand's
+///   name, and the name of a chest in a chunk that's loaded but doesn't tick. Each time it must be
+///   back with its last change. With a provider that's quick, slow, takes chunks by section, refuses
+///   saves, or has more refused than the server keeps; with the regions' threads; and once the
+///   journal has failed. Then a freeze for a hot restart that's given up, and a stop, each just after
+///   an unload.
+/// - `border`: a chunk that's loaded again before a batch had its save, and not touched since, still
+///   gets to the provider.
+/// - `many`: 576 chunks unloaded at once and loaded again, with a slow provider.
+module test.cal_3017
+
+import server.chunk_jobs.{Ask, HeldSave, IoGenReader, IoState, UNSTORED_HIGH, UNSTORED_LOW, Whole, Work, open_io_state, step_io}
+import server.unstored.{Unstored}
+import std.fs.{is_dir, make_dir_all, remove_dir_all}
+import std.net.{Net}
+import std.time.{Instant}
+import storage.rescue.{LiveJournal}
+import storage.store.{RecordKind, StoreOwners, WorldId}
+import test.cal_1791.{empty_rest, sample_chunk, test_context}
+import test.cal_2917.{SIDE, force, frozen, has, holds, lacking, rename_all, served, step, told_of, until}
+import test.disconnect_journal_save.{stop_server}
+import test.storage_refused.{MemoryFactory, Provider}
+import test.support.hostile.{Rig, Vanilla, WORLDS, answer_fast, load_vanilla_data}
+import world.pos.{ChunkPos}
+
+// The chunk that ticks, and the one that's loaded with it but doesn't.
+const TICKS: ChunkPos = ChunkPos { x: 10, z: 0 }
+const BORDER: ChunkPos = ChunkPos { x: 12, z: 0 }
+
+const STANDS: str = "execute if entity @e[type=armor_stand]"
+
+fn check(good: bool, what: String) {
+    if not good { panic("cal_3017: {what}") }
+}
+
+fn key(x: i32) -> i64 { return ChunkPos { x: x, z: 0 }.pack() }
+
+// The saves held, by their chunks' keys.
+fn kept(all: Unstored<i32>) -> List<(i64, i32)> {
+    var out = List<(i64, i32)>()
+    for (k, s) in all.saves { out.push((k, s.what)) }
+    out.sort()
+    return out
+}
+
+fn held() {
+    var all = Unstored<i32> { most: 8 }
+    // The chunk is unloaded, and saved again, changed, while the first save's batch is on its way.
+    all.put(key(1), 10, true, true)
+    all.batched(1)
+    all.put(key(1), 11, true, true)
+    all.put(key(2), 20, true, false)
+    check(all.waiting == 2, "{all.waiting} chunks wait, not 2")
+    all.stored(1, [])
+    check(kept(all) == [(key(1), 11), (key(2), 20)], "after the first batch: {kept(all)}")
+    all.batched(2)
+    all.stored(2, [])
+    check(kept(all) == [(key(2), 20)], "after the second batch: {kept(all)}")
+    // Only now it's in a batch. The store has it, but not another, which stays till there's a newer one.
+    all.put(key(2), 20, true, true)
+    all.put(key(3), 30, false, true)
+    all.batched(3)
+    all.stored(3, [key(3), key(9)])
+    check(kept(all) == [(key(3), 30)] and all.waiting == 0, "with one refused: {kept(all)}, {all.waiting} wait")
+    all.batched(4)
+    all.stored(4, [])
+    check(kept(all) == [(key(3), 30)], "a batch later: {kept(all)}")
+    all.put(key(3), 31, true, true)
+    all.batched(5)
+    all.stored(5, [])
+    check(kept(all).is_empty() and all.waiting == 0, "saved again: {kept(all)}, {all.waiting} wait")
+    // The journal fails, with some on their way. The newest are kept.
+    for i in 0..8 { all.put(key(i), i, true, true) }
+    all.batched(6)
+    all.lose_all()
+    all.stored(6, [])
+    check(kept(all).len() == 8 and all.waiting == 0, "the journal failed: {kept(all)}, {all.waiting} wait")
+    all.put(key(0), 100, true, true)
+    all.put(key(8), 8, true, true)
+    check(kept(all) == [(key(0), 100), (key(3), 3), (key(4), 4), (key(5), 5), (key(6), 6), (key(7), 7), (key(8), 8)], "past the most: {kept(all)}")
+    all.clear()
+    check(kept(all).is_empty(), String("cleared"))
+    println("ok held")
+}
+
+// A chunk thread, whose steps the test takes.
+struct ChunkThread {
+    io: IoState
+    inbox: Receiver<Ask>
+    to: Sender<Ask>
+    gen: IoGenReader
+}
+
+impl ChunkThread {
+    fn tell(mut self, ask: own Ask) {
+        self.to.send(ask)
+        _ = step_io(mut self.io, mut self.inbox, false)
+    }
+
+    // What it told worldgen since this was last asked.
+    fn events(mut self) -> List<String> {
+        var out = List<String>()
+        while let event = self.gen.next_event() { out.push(event) }
+        return out
+    }
+}
+
+fn chunk_thread() {
+    let folder = "{WORLDS}/cal3017-thread"
+    if is_dir(folder) { remove_dir_all(folder)! }
+    make_dir_all(folder.copy())!
+    let net = Net.new()!
+    var owners = StoreOwners.new()
+    let id = WorldId.mint()
+    var stores = owners.open_pinned("{folder}/world", id, "minecraft:overworld", MemoryFactory { provider: Provider.new(), by_section: false }, LiveJournal.new("world", id.to_string()))!
+    let store = stores.take(RecordKind.Chunk) else panic("cal_3017: no chunk store")
+    _ = stores.drain_rest()
+    let (state, asks, to_asks, work, saves, done, reader) = open_io_state(store, net.waker()!)
+    var thread = ChunkThread { io: state, inbox: asks, to: to_asks, gen: reader }
+    var to_read = work
+    let context = Shared(test_context())
+    let full = Whole { chunk: Shared(sample_chunk(context.value.table, 1)), rest: empty_rest(), last_update: 100, inhabited: 1 }
+    var half = full.copy()
+    half.init_only = true
+
+    // Worldgen is told what a chunk is by its save here, though the store has nothing.
+    thread.tell(Ask.Peek(TICKS))
+    check(thread.events() == [String("peek_nothing:10,0")], String("a chunk nothing saved"))
+    thread.tell(Ask.Unstored(TICKS, HeldSave { whole: full.copy(), context: context.copy() }, true, true))
+    thread.tell(Ask.Peek(TICKS))
+    check(thread.events() == [String("peek_full:10,0")], String("a full chunk's save"))
+    thread.tell(Ask.Unstored(TICKS, HeldSave { whole: half.copy(), context: context.copy() }, true, true))
+    thread.tell(Ask.Peek(TICKS))
+    check(thread.events().is_empty(), String("a half-made chunk's save was called full"))
+    let Work.Peek(pos, _, _) = to_read.next() else panic("cal_3017: a half-made chunk's save isn't read")
+    check(pos == TICKS, String("another chunk's save is read"))
+    thread.tell(Ask.Batched(1))
+    thread.tell(Ask.Stored(1, []))
+    thread.tell(Ask.Peek(TICKS))
+    check(thread.events() == [String("peek_nothing:10,0")], String("it's read from the store once the store has it"))
+
+    let high = i32.wrap(UNSTORED_HIGH)
+    let low = i32.wrap(UNSTORED_LOW)
+    for i in 0..high - 1 { thread.tell(Ask.Unstored(ChunkPos { x: i, z: 1 }, HeldSave { whole: full.copy(), context: context.copy() }, true, true)) }
+    thread.tell(Ask.Unstored(TICKS, HeldSave { whole: full.copy(), context: context.copy() }, false, true))
+    check(thread.events().is_empty(), "worldgen waits with {high - 1} chunks unloaded")
+    thread.tell(Ask.Batched(2))
+    for i in 0..low { thread.tell(Ask.Unstored(ChunkPos { x: i, z: 2 }, HeldSave { whole: full.copy(), context: context.copy() }, true, true)) }
+    check(thread.events() == [String("save_pressure:true")], "worldgen doesn't wait with {high} chunks unloaded")
+    thread.tell(Ask.Stored(2, []))
+    check(thread.events() == [String("save_pressure:false")], "worldgen waits with {low} chunks unloaded")
+    thread.tell(Ask.Close)
+    check(thread.io.unstored.saves.is_empty(), String("a closed thread holds saves"))
+    _ = (saves, done)
+    remove_dir_all(folder)!
+    println("ok chunk_thread")
+}
+
+// What a round has its armor stand and its chest named.
+fn name_of(round: i32) -> String { return "round{round}." }
+
+fn block_of(round: i32) -> str { return if round % 2 == 0 { "gold_block" } else { "iron_block" } }
+
+fn chunk_name(rig: mut Rig, pos: ChunkPos) -> String { return answer_fast(mut rig, "data get block {pos.x * 16 + 8} 100 8 CustomName") }
+
+// Whether the provider has the chunk at `pos` with `word` in it, by section or not.
+fn chunk_has(provider: Provider, pos: ChunkPos, word: String) -> bool {
+    if has(provider, RecordKind.Chunk, pos, word) { return true }
+    let state = provider.sections_of(pos.x) else return false
+    for data in state.metadata.values() {
+        if holds(data, word) { return true }
+    }
+    for data in state.sections.values() {
+        if holds(data, word) { return true }
+    }
+    return false
+}
+
+fn loaded(rig: mut Rig, on: bool, what: str) {
+    _ = answer_fast(mut rig, "forceload {if on { "add" } else { "remove" }} {TICKS.x * 16} 0")
+    let start = unsafe { Instant.now() }
+    while rig.server.chunk_full_for_test(0, TICKS.x, 0) != on or rig.server.chunk_full_for_test(0, BORDER.x, 0) != on {
+        check(unsafe { Instant.now() }.secs_since(start) < 300.0, "{what}: the chunks never {if on { "loaded" } else { "unloaded" }}")
+        step(mut rig)
+    }
+    if on { until(mut rig, "execute if loaded {TICKS.x * 16} 0 0", String("passed")) } else { until(mut rig, String(STANDS), String("failed")) }
+}
+
+// The chunks as `round` left them, just loaded again.
+fn check_read(rig: mut Rig, round: i32, what: str) {
+    let at = "{what}, round {round}"
+    let block = answer_fast(mut rig, "execute if block {TICKS.x * 16 + 8} 100 8 {block_of(round)}")
+    check(block.contains("passed"), "{at}: the block is an older one")
+    let chest = chunk_name(mut rig, BORDER)
+    check(chest.contains(name_of(round)), "{at}: the chest in the chunk that doesn't tick: {chest}")
+    let start = unsafe { Instant.now() }
+    while answer_fast(mut rig, String(STANDS)).contains("failed") {
+        check(unsafe { Instant.now() }.secs_since(start) < 300.0, "{at}: the armor stand is gone")
+        step(mut rig)
+    }
+    let count = answer_fast(mut rig, String(STANDS))
+    check(count.contains("Count: 1") or count == "Test passed", "{at}: not one armor stand: {count}")
+    let stand = answer_fast(mut rig, String("data get entity @e[type=armor_stand,limit=1] CustomName"))
+    check(stand.contains(name_of(round)), "{at}: the armor stand is an older one: {stand}")
+}
+
+fn change(rig: mut Rig, round: i32) {
+    let name = name_of(round)
+    let block = answer_fast(mut rig, "setblock {TICKS.x * 16 + 8} 100 8 {block_of(round)}")
+    let chest = answer_fast(mut rig, "data merge block {BORDER.x * 16 + 8} 100 8 \{CustomName:\"{name}\"\}")
+    let stand = answer_fast(mut rig, "data merge entity @e[type=armor_stand,limit=1] \{CustomName:\"{name}\"\}")
+    check(block.contains("Changed") and chest.contains("Modified") and stand.contains("Modified"), "round {round} changed nothing: {block}, {chest}, {stand}")
+}
+
+// The world as round 0 leaves it, loaded.
+fn begin(rig: mut Rig) {
+    loaded(mut rig, true, "the start")
+    _ = answer_fast(mut rig, "setblock {BORDER.x * 16 + 8} 100 8 chest")
+    _ = answer_fast(mut rig, "summon armor_stand {TICKS.x * 16 + 8} -60 8 \{NoGravity:1b\}")
+    change(mut rig, 0)
+}
+
+// Whether the provider has what `round` left.
+fn has_round(provider: Provider, round: i32) -> bool {
+    return has(provider, RecordKind.Entities, TICKS, name_of(round)) and chunk_has(provider, BORDER, name_of(round))
+}
+
+// `count` rounds after round `first`, which the world is loaded with: gives the last, and how many were
+// read while the provider had an older one.
+fn rounds(rig: mut Rig, provider: Provider, first: i32, count: i32, what: str) -> (i32, i32) {
+    var behind = 0
+    for round in first..first + count {
+        loaded(mut rig, false, what)
+        // The provider has it by then in some rounds, and not in others.
+        for _ in 0..round % 4 { step(mut rig) }
+        if not has_round(provider, round) { behind += 1 }
+        loaded(mut rig, true, what)
+        check_read(mut rig, round, what)
+        change(mut rig, round + 1)
+    }
+    return (first + count, behind)
+}
+
+// The world changed and unloaded, and the server stopped at once.
+fn stop_after(rig: mut Rig, provider: Provider, last: i32, what: str) {
+    loaded(mut rig, false, what)
+    stop_server(mut rig)
+    check(has_round(provider, last), "{what}: the provider doesn't have the last round after a stop")
+}
+
+fn world(name: str) -> String { return "{WORLDS}/cal3017-{name}" }
+
+// The log has no save that failed.
+fn no_failures(rig: mut Rig, what: str) {
+    for e in rig.server.take_logs() { check(not e.message.contains("Failed"), "{what}: the log says: {e.message}") }
+}
+
+fn quick(v: Vanilla, name: str, by_section: bool, regions: bool, slow_ns: u64, count: i32) {
+    let folder = world(name)
+    let provider = Provider.new()
+    var rig = served(v, folder.copy(), provider, WorldId.mint(), true, by_section: by_section)
+    if regions { rig.server.enable_live_actors() }
+    provider.slow(slow_ns)
+    begin(mut rig)
+    let (last, behind) = rounds(mut rig, provider, 0, count, name)
+    check(behind > 0, "{name}: the provider had each round already, so nothing was checked")
+
+    // A freeze just after an unload; the restart is given up, and the server runs on.
+    loaded(mut rig, false, name)
+    frozen(mut rig, name)
+    check(has_round(provider, last), "{name}: the provider doesn't have the last round after a freeze")
+    loaded(mut rig, true, name)
+    check_read(mut rig, last, name)
+    change(mut rig, last + 1)
+    let (end, _) = rounds(mut rig, provider, last + 1, 4, name)
+    stop_after(mut rig, provider, end, name)
+    no_failures(mut rig, name)
+    remove_dir_all(folder)!
+    println("ok rounds, {name}: {behind} of {count} read before the provider had them")
+}
+
+// The provider refuses each save. With `room`, the server keeps them all and has it asked again; with
+// none, it has no room for them, and only what's read shows what they were.
+fn refusing(v: Vanilla, name: str, room: bool) {
+    let folder = world(name)
+    let provider = Provider.new()
+    let limit: u64? = if room { none } else { some(1u64) }
+    var rig = served(v, folder.copy(), provider, WorldId.mint(), true, held_limit: limit)
+    begin(mut rig)
+    provider.refuse(["save"])
+    let (last, behind) = rounds(mut rig, provider, 0, 8, name)
+    check(behind == 8, "{name}: the provider had {8 - behind} rounds it refused")
+    // Long after its batch was refused.
+    loaded(mut rig, false, name)
+    for _ in 0..60 { step(mut rig) }
+    rig.settle()
+    check(not has_round(provider, last), "{name}: the provider has what it refused")
+    loaded(mut rig, true, name)
+    check_read(mut rig, last, name)
+    change(mut rig, last + 1)
+    provider.refuse([])
+    let (end, _) = rounds(mut rig, provider, last + 1, 4, name)
+    stop_after(mut rig, provider, end, name)
+    remove_dir_all(folder)!
+    println("ok rounds, {name}")
+}
+
+// The journal can't write a batch, so nothing's saved any more. What was is still read.
+fn failed(v: Vanilla) {
+    let folder = world("failed")
+    let provider = Provider.new()
+    var rig = served(v, folder.copy(), provider, WorldId.mint(), true)
+    begin(mut rig)
+    let (last, _) = rounds(mut rig, provider, 0, 2, "before it failed")
+    rig.server.fail_journal_for_test()
+    let (end, behind) = rounds(mut rig, provider, last, 8, "the journal failed")
+    check(behind >= 7, "the journal failed: the provider had {8 - behind} rounds all the same")
+    loaded(mut rig, false, "the journal failed")
+    for _ in 0..60 { step(mut rig) }
+    loaded(mut rig, true, "the journal failed")
+    check_read(mut rig, end, "the journal failed")
+    stop_server(mut rig)
+    remove_dir_all(folder)!
+    println("ok rounds, the journal failed")
+}
+
+// Nothing changes the chest's chunk once it's loaded again, or reads the chest. Its save may be in no
+// batch yet, so it has to go in the next one.
+fn border(v: Vanilla) {
+    let folder = world("border")
+    let provider = Provider.new()
+    var rig = served(v, folder.copy(), provider, WorldId.mint(), true)
+    begin(mut rig)
+    for round in 1..12 {
+        change(mut rig, round)
+        loaded(mut rig, false, "border")
+        loaded(mut rig, true, "border")
+        for _ in 0..60 { step(mut rig) }
+        rig.settle()
+        check(chunk_has(provider, BORDER, name_of(round)), "border, round {round}: the provider never got the chest's name")
+        check_read(mut rig, round, "border")
+    }
+    stop_server(mut rig)
+    no_failures(mut rig, "border")
+    remove_dir_all(folder)!
+    println("ok border")
+}
+
+fn many(v: Vanilla) {
+    let folder = world("many")
+    let provider = Provider.new()
+    var rig = served(v, folder.copy(), provider, WorldId.mint(), true)
+    force(mut rig, "add")
+    let far = (100 + SIDE - 1) * 16
+    until(mut rig, "execute if loaded {far} 0 {SIDE * 16 - 16}", String("passed"))
+    for x in 100..100 + SIDE {
+        for z in 0..SIDE { rig.console_fast("summon armor_stand {x * 16 + 8} -60 {z * 16 + 8} \{NoGravity:1b,CustomName:\"first\"\}") }
+    }
+    for _ in 0..60 { step(mut rig) }
+    rig.settle(some((unsafe { Instant.now() }, 600.0)))
+    provider.slow(4000000)
+    rename_all(mut rig, "second")
+    for z in 0..SIDE { _ = answer_fast(mut rig, "fill 1600 100 {z * 16 + 8} {1600 + SIDE * 16 - 1} 100 {z * 16 + 8} gold_block") }
+    force(mut rig, "remove")
+    until(mut rig, String(STANDS), String("failed"))
+    let late = lacking(provider, "second").len()
+    check(late > 0, String("many: the provider had them all already, so nothing was checked"))
+    force(mut rig, "add")
+    until(mut rig, String(STANDS), "Count: {SIDE * SIDE}")
+    let named = answer_fast(mut rig, String("execute if entity @e[type=armor_stand,name=second]"))
+    check(named.contains("Count: {SIDE * SIDE}"), "many: armor stands with their last names: {named}")
+    for x in 100..100 + SIDE {
+        for z in 0..SIDE {
+            let block = answer_fast(mut rig, "execute if block {x * 16 + 8} 100 {z * 16 + 8} gold_block")
+            check(block.contains("passed"), "many: chunk {x} {z} is without its block: {block}")
+        }
+    }
+    provider.slow(0)
+    stop_server(mut rig)
+    no_failures(mut rig, "many")
+    let lacks = lacking(provider, "second")
+    check(lacks.is_empty(), "many: the provider lacks the change in {told_of(lacks)}")
+    remove_dir_all(folder)!
+    println("ok many: {late} of {SIDE * SIDE} unloaded before the provider had them")
+}
+
+pub fn main() {
+    held()
+    chunk_thread()
+    let v = load_vanilla_data()
+    quick(v, "quick", false, false, 0, 19)
+    quick(v, "slow", false, false, 30000000, 8)
+    quick(v, "sections", true, false, 0, 8)
+    quick(v, "regions", false, true, 0, 8)
+    refusing(v, "refusing", true)
+    refusing(v, "no room", false)
+    failed(v)
+    border(v)
+    many(v)
+    println("ok")
+}
