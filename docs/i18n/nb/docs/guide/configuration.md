@@ -125,6 +125,17 @@ Med `seed-protection=true` i `calcite.properties` bruker Calcite en hemmelig nø
 - Operatører kan fortsatt se seedet med `/seed`.
 - Funksjonen bruker noen få mikrosekunder per chunk, og bare når den genereres.
 
+## Store TNT-eksplosjoner {#big-tnt-explosions}
+
+Når tusenvis av TNT går av samtidig, regner vanilla ut hver eksplosjon i den ticken den skal skje i, og serveren står stille til alt er ferdig. `tnt-max-tick-time=20` i `calcite.properties` holder den i gang: når en tick har tatt 20 millisekunder, venter TNT som ikke har hatt sin tur, til neste tick.
+
+- All TNT går av til slutt, og eksplosjoner dytter fortsatt TNT som venter. Det tar lengre tid før den siste går av, og spillerne ser TNT som venter, henge i lufta.
+- Hver TNT venter like mange tick som de andre, og TNT får alltid minst 5 millisekunder av en tick.
+- Resten av ticken kommer etter TNT-en, så tickene tar lengre tid enn innstillingen sier. Derfor passer 20 for de fleste servere, ikke 50.
+- Så lenge all TNT får plass i tiden den har, går alt av i samme tick som i vanilla. Når den ikke gjør det, kan en TNT-kanon bomme. La innstillingen være av der det betyr mer enn lagg.
+
+Den er av som standard, og gjør ingenting mens serveren tar opp det den mottar.
+
 ## Språk {#language}
 
 Calcites egne kommandoer, varsler i spillet (meldinger om omstart og krasj over hotbaren, beskjeden spillere får når de må koble til på nytt eller ved en oppgradering, fremdrift for forhåndsgenerering) og Calcites egen konsollvisning og serverlogger finnes på engelsk (`en`), forenklet kinesisk (`zh`), japansk (`ja`), spansk (`es`), brasiliansk portugisisk (`pt`), norsk bokmål (`nb`) og svensk (`sv`).

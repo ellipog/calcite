@@ -299,7 +299,7 @@ import world.chunk.{BlockStates, Chunk, MOTION_BLOCKING, MOTION_BLOCKING_NO_LEAV
 import world.brain.{BrainTable, MEMORY_ATTACK_TARGET, MEMORY_BREEZE_JUMP_TARGET, Near, PLAYER, Told as MobTold}
 import world.collision.{Aabb, CollisionBlocks, CollisionStates, EntityCollision, eyes_at, scaled_eye_height, scaled_pose_box, scaled_pose_size}
 import world.push_ups.{lift_by, shape_bounds}
-import world.entities.{AreaEffect, AreaPlayer, AreaTargets, Blasted, Blow, BOATS, worn_masks, GhastSync, body_looted, snapshot_looted, stand_asked, CARTS, HANGING, Hit, Impact, Redirect, Related, Entities, EntityMail, ShooterEffect, RideEvent, forced_turn, FreeChicken, Picking, NO_CONTROLS, PearlOwner, PortalDue, Reached, RiderTaken, MobAttack, Stabber, Steered, ThrownPicked, Unseat, mob_asked, tag_change}
+import world.entities.{AreaEffect, AreaPlayer, AreaTargets, NearTnt, Blasted, Blow, BOATS, worn_masks, GhastSync, body_looted, snapshot_looted, stand_asked, CARTS, HANGING, Hit, Impact, Redirect, Related, Entities, EntityMail, ShooterEffect, RideEvent, forced_turn, FreeChicken, Picking, NO_CONTROLS, PearlOwner, PortalDue, Reached, RiderTaken, MobAttack, Stabber, Steered, ThrownPicked, Unseat, mob_asked, tag_change}
 import world.body.{BLOCKS_SOURCE, Body, BodyFacts, EntitySound, HORSE_TYPES, HOSTILE_SOURCE, NEUTRAL_SOURCE, PLAYERS_SOURCE, TAMABLE_TYPES, among, across_enough, angles_set, bool_or, death_loot_table_problem, entity_base_problems, FieldErrors, insecure_uuid, int_or, living_base_problems, load_problems, loaded_angles, loaded_motion, player_problems, uuid_problem, on_pos_of, push_between, rotated_delta, short_or, splash_draws, stood_on_at, support_of}
 import world.uuids.{uuid_of, uuid_tag}
 import world.conduit.{conduit_ambient}
@@ -24470,7 +24470,7 @@ impl Network {
                 }
                 order.reserve(es.tracked.len())
                 for (id, player) in es.tracked {
-                    if not player and es.list.non_player_hidden(id) {
+                    if not player and (es.list.tnt_still(id) or es.list.non_player_hidden(id)) {
                         continue
                     }
                     order.push((id, player))
@@ -55850,6 +55850,7 @@ impl Network {
                 self.observe_shooters(d, mut es)
             }
             es.list.begin_tick()
+            es.list.tnt_limit = if self.world.settings.tnt_max_tick_time <= 0 or split { none } else if let (began, _) = self.unload_budget { some((began, self.now + u64.wrap(self.world.settings.tnt_max_tick_time) * 1000000)) } else { none }
             // The owners whose mobs keep no cut copy this tick, found before anything writes a
             // row (CAL-2305).
             if split {
@@ -76333,7 +76334,11 @@ impl Network {
         }
         var all = self.take_entities(d)
         var remote = Map<i32, ((i64, i64), Reached)>()
-        let cands = all.list.blast_candidates(area, e.source ?? -1, e.x, e.y, e.z, reach, e.affects_blocklike(), e.source_wet, resistance, mut remote)
+        // What's put up or left in a guarded place is kept from the blast as its blocks are.
+        let guarding = if let c = laid { not self.levels[d].guards_idle(c.kind) } else { false }
+        var near = List<NearTnt>()
+        var places = List<u32>()
+        let cands = all.list.blast_near(not guarding, mut near, mut places, area, e.source ?? -1, e.x, e.y, e.z, reach, e.affects_blocklike(), e.source_wet, resistance, mut remote)
         let parts = all.list.parts_reached(area, e.source ?? -1)
         if not remote.is_empty() or parts.any(|r| r.remote_dragon != none) {
             self.observe_mob_gear(d, d, all.list, source.cause)
@@ -76344,9 +76349,13 @@ impl Network {
         }
         let kb_mult = knockback_multiplier(e, false)
         var taken: LevelEntities? = some(all)
-        // What's put up or left in a guarded place is kept from the blast as its blocks are.
-        let guarding = if let c = laid { not self.levels[d].guards_idle(c.kind) } else { false }
+        var next_near = 0usize
+        var nth = 0usize
         for r in cands {
+            if next_near < near.len() {
+                next_near = self.blast_tnt(d, f, e, source, kb_mult, near, next_near, places[nth], mut taken)
+            }
+            nth += 1
             if guarding and not r.is_player {
                 let spared = if let es = taken { self.blast_spares(es, d, r.id, laid) } else if let held = self.entities[d] {
                     if let es = held.value { self.blast_spares(es, d, r.id, laid) } else { false }
@@ -76405,6 +76414,9 @@ impl Network {
                 }
             }
         }
+        if next_near < near.len() {
+            _ = self.blast_tnt(d, f, e, source, kb_mult, near, next_near, u32.MAX, mut taken)
+        }
         for r in parts {
             let b = self.blast_exposure(d, f, e, r, area, resistance, mut taken) else continue
             var es = taken.take() ?? self.take_entities(d)
@@ -76418,6 +76430,54 @@ impl Network {
         if let es = taken.take() {
             self.put_entities(d, es)
         }
+    }
+
+    // Pushes the primed TNT of `near` from the `from`th on that comes before the `upto`th of the
+    // rest, `blast_exposure` and `blast_entity` of each: gives the first it didn't come to.
+    fn blast_tnt(mut self, d: usize, f: Facts, e: Explosion, source: Damage, kb_mult: f32, near: List<NearTnt>, from: usize, upto: u32, taken: mut LevelEntities?) -> usize {
+        var i = from
+        while i < near.len() and near[i].after <= upto {
+            var es = taken.take() ?? self.take_entities(d)
+            let before = self.levels[d].reads_waiting()
+            let m = self.movement.take() ?? panic("the movement states are taken already")
+            var unread: (usize, ChunkPos)? = none
+            var other: Blasted? = none
+            while i < near.len() and near[i].after <= upto {
+                if let r = es.list.near_tnt(near[i]) {
+                    let got = blasted_at_level(f, m, mut self.levels[d], e, r, false)
+                    unread = self.levels[d].first_unloaded_read(before)
+                    if unread != none {
+                        other = got
+                        break
+                    }
+                    if let b = got {
+                        let power = knockback_power(b.dist, b.exposure, kb_mult, b.resistance)
+                        let (wx, wy, wz) = b.way
+                        if not es.list.push_tnt_free_at(b.idx, b.id, wx * power, wy * power, wz * power) {
+                            other = got
+                            i += 1
+                            break
+                        }
+                    }
+                }
+                i += 1
+            }
+            self.movement = some(m)
+            if let (at, waiting) = unread {
+                // As `blast_exposure` waits for the chunk, and then sees this one again.
+                self.put_entities(d, es)
+                if self.seen_read_now(d, at, waiting) {
+                    continue
+                }
+                i += 1
+                es = self.take_entities(d)
+            }
+            if let b = other {
+                es = self.blast_entity(es, d, e, source, b)
+            }
+            taken = some(es)
+        }
+        return i
     }
 
     // `getSeenPercent` finishes before hurting this victim. If its clips ask for a chunk that
