@@ -11,11 +11,12 @@
 /// - **Rows.** A step gives as many rows as fit in the size asked for, so a query of many rows isn't
 ///   a call for each. The statement stays where it stopped, with its locks, until it's stepped on,
 ///   reset or finished.
-/// - **What SQL may do.** All of it but reach other files: `ATTACH` and `VACUUM INTO` take only a
-///   database in memory, extensions aren't built in, and settings that hold for the whole server's
-///   SQLite are refused. The database's own schema is taken to be from anyone (`trusted_schema` off,
-///   defensive mode on). Text in double quotes is text where it's no column's name, as in the
-///   driver's own build.
+/// - **What SQL may do.** All of it but reach other files: `ATTACH` takes another database in the data
+///   folder, by its path there, where `run` gets it alone and written out (`attached` finds the path),
+///   and else only one in memory, as `VACUUM INTO` does. Extensions aren't built in, and settings that
+///   hold for the whole server's SQLite are refused. The database's own schema is taken to be from
+///   anyone (`trusted_schema` off, defensive mode on). Text in double quotes is text where it's no
+///   column's name, as in the driver's own build.
 /// - **Time.** A statement past the deadline it's given stops with `SQLITE_INTERRUPT`. One that waits
 ///   for a lock waits as long as its connection's busy timeout says, but not at all for a lock of the
 ///   plugin's own, which can't be given back while it waits. The reply says so (`OWN_LOCK`), and the
@@ -24,6 +25,7 @@
 module plugin.sql_engine
 
 import std.bytes.{f64_le, find, find_byte, i64_le, put_f64_le, put_i64_le, put_u32_le, set_i32_le, set_i64_le, set_u32_le, u32_le}
+
 import std.sqlite.{version}
 
 pub const SQLITE_OK: i32 = 0
@@ -111,6 +113,7 @@ extern "C" {
     fn sqlite3_set_authorizer(db: u64, ask: extern "C" fn(*u64, i32, *const u8, *const u8, *const u8, *const u8) -> i32, with: *u64) -> i32
     fn sqlite3_progress_handler(db: u64, every: i32, ask: extern "C" fn(*const u64) -> i32, with: *const u64)
     fn sqlite3_get_autocommit(db: u64) -> i32
+    fn sqlite3_db_name(db: u64, i: i32) -> *const u8
     fn sqlite3_changes64(db: u64) -> i64
     fn sqlite3_total_changes64(db: u64) -> i64
     fn sqlite3_last_insert_rowid(db: u64) -> i64
@@ -151,12 +154,14 @@ extern "C" fn cx_clock_ns() -> u64
 // --- what SQLite asks back --------------------------------------------------------------------------
 
 // What a connection's callbacks read and note, in a list of their own that stays where it is while
-// the connection is moved about: when what's running is to stop, or 0, the busy timeout, and whether
-// the database is in memory, whose size `max_page_count` keeps down.
+// the connection is moved about: when what's running is to stop, or 0, the busy timeout, whether the
+// database is in memory, whose size `max_page_count` keeps down, whether it asked to wait for a lock, and
+// whether what it compiles is an `ATTACH` of the server's own making.
 const CELL_DEADLINE: usize = 0
 const CELL_BUSY: usize = 1
 const CELL_MEMORY: usize = 2
 const CELL_ASKED: usize = 3
+const CELL_ATTACHES: usize = 4
 
 /// Whether what's running is past its deadline: SQLite asks every so many steps.
 @export_c("calcite_sql_progress")
@@ -184,6 +189,7 @@ fn sql_authorize(cells: *u64, what: i32, a: *const u8, b: *const u8, c: *const u
         if what == ASK_ATTACH {
             // `VACUUM` attaches an empty name. A name that's worked out as it runs isn't said here.
             if a.is_null() { return DENY }
+            if cells.read_at(CELL_ATTACHES) != 0 { return SQLITE_OK }
             let file = text_at(a)
             return if file.is_empty() or file == ":memory:".to_bytes() { SQLITE_OK } else { DENY }
         }
@@ -240,6 +246,8 @@ struct Base {
     raw: u64
     // The file, or nothing for one in memory.
     file: String
+    // Those that `ATTACH` added, by the names it gave them. One may have been let go of since.
+    more: List<(String, String)> = []
     cells: List<u64>
     // Whether another connection of the plugin's own may have a lock on the file.
     mine: bool = false
@@ -256,6 +264,27 @@ impl Base {
                 _ = sqlite3_busy_timeout(self.raw, i32.wrap(self.cells[CELL_BUSY]))
             }
         }
+    }
+
+    // Every file it has open.
+    fn files(self) -> List<String> {
+        var out = List<String>()
+        if not self.file.is_empty() { out.push(self.file.copy()) }
+        if self.more.is_empty() { return out }
+        var names = List<String>()
+        unsafe {
+            var i = 0
+            loop {
+                let name = sqlite3_db_name(self.raw, i)
+                if name.is_null() { break }
+                names.push((String.from_utf8(text_at(name)) ?? "").to_lower_root())
+                i += 1
+            }
+        }
+        for (name, file) in self.more {
+            if names.contains(name.to_lower_root()) { out.push(file.copy()) }
+        }
+        return out
     }
 }
 
@@ -329,9 +358,64 @@ impl SqlAsk {
         return match self {
             SqlAsk.Open(path, _) => if path.is_empty() { none } else { some(path.copy()) },
             SqlAsk.Copy(_, _, path, _) => some(path.copy()),
+            SqlAsk.Run(_, sql) => if let (path, _) = attached(sql) { some(path) } else { none },
             _ => none,
         }
     }
+}
+
+/// The path and the name in an `ATTACH` that has both written out, as texts or as names, and nothing
+/// else beside it. None for one in memory, which needs no path.
+pub fn attached(sql: List<u8>) -> (String, String)? {
+    var parts = List<(String, bool)>()
+    var at: usize = 0
+    while at < sql.len() {
+        let b = sql[at]
+        if b == b' ' or (b >= 9 and b <= 13) {
+            at += 1
+        } else if b == b';' {
+            if not sql[at + 1..].all(|c| c == b' ' or c == b';' or (c >= 9 and c <= 13)) { return none }
+            break
+        } else if b == b'\'' or b == b'"' or b == b'`' or b == b'[' {
+            let close = if b == b'[' { b']' } else { b }
+            var word = List<u8>()
+            at += 1
+            loop {
+                if at >= sql.len() { return none }
+                if sql[at] == close {
+                    at += 1
+                    if b == b'[' or at >= sql.len() or sql[at] != close { break }
+                }
+                word.push(sql[at])
+                at += 1
+            }
+            let text = String.from_utf8(word) else return none
+            parts.push((text, true))
+        } else if is_word(b) {
+            let from = at
+            while at < sql.len() and is_word(sql[at]) { at += 1 }
+            let text = String.from_utf8(sql[from..at].copy()) else return none
+            parts.push((text, false))
+        } else {
+            return none
+        }
+        // It's `ATTACH DATABASE path AS name`, where the second may be left out.
+        if parts.len() == 1 and (parts[0].1 or parts[0].0.to_lower_root() != "attach") { return none }
+        if parts.len() > 5 { return none }
+    }
+    if parts.len() == 5 {
+        let (word, is_quoted) = parts.remove(1)
+        if is_quoted or word.to_lower_root() != "database" { return none }
+    }
+    if parts.len() != 4 or parts[2].1 or parts[2].0.to_lower_root() != "as" { return none }
+    let (path, _) = parts[1].copy()
+    let (name, _) = parts[3].copy()
+    return if path.is_empty() or path == ":memory:" or path.contains("\0") or name.contains("\0") { none } else { some((path, name)) }
+}
+
+fn is_word(b: u8) -> bool {
+    let c = b | 0x20
+    return b == b'_' or b == b'$' or b >= 0x80 or (b >= b'0' and b <= b'9') or (c >= b'a' and c <= b'z')
 }
 
 /// SQLite's own version, such as `3.54.1`.
@@ -351,7 +435,7 @@ impl Engine {
     /// Whether any of its databases is this file.
     pub fn has_open(self, file: String) -> bool {
         for (_, b) in self.bases {
-            if b.file == file { return true }
+            if b.files().contains(file) { return true }
         }
         return false
     }
@@ -361,7 +445,12 @@ impl Engine {
         return match ask {
             SqlAsk.Open(_, flags) => try self.open(file, flags, no_follow),
             SqlAsk.Close(id) => try self.close(id),
-            SqlAsk.Run(id, sql) => try self.run(id, sql, deadline),
+            SqlAsk.Run(id, sql) => {
+                if let f = file {
+                    if let (path, name) = attached(sql) { return try self.attach(id, sql.len(), path, name, f, deadline) }
+                }
+                try self.run(id, sql, deadline)
+            },
             SqlAsk.Prepare(id, sql) => try self.prepare(id, sql, deadline),
             SqlAsk.Step(id, values, most) => try self.step(id, values, usize(most), deadline),
             SqlAsk.Reset(id, finish) => try self.reset(id, finish),
@@ -393,7 +482,7 @@ impl Engine {
             }
             return out
         }
-        var base = Base { raw: raw, file: name, cells: [0, 0, if file == none { 1 } else { 0 }, 0] }
+        var base = Base { raw: raw, file: name, cells: [0, 0, if file == none { 1 } else { 0 }, 0, 0] }
         unsafe {
             _ = sqlite3_extended_result_codes(raw, 1)
             _ = sqlite3_limit(raw, LIMIT_LENGTH, MOST_LENGTH)
@@ -475,6 +564,32 @@ impl Engine {
         }
         put_u32_le(mut out, u32.wrap(at.min(sql.len())))
         finished(mut out, db, code, self.own_lock(id))
+        return out
+    }
+
+    // Has a connection open the database at `file` too, by the name `name`. The plugin asked for it as
+    // `path` in `size` bytes of SQL, and gets the answer to that.
+    fn attach(mut self, id: u32, size: usize, path: String, name: String, file: String, deadline: u64) -> List<u8> ! Trouble {
+        self.ready(id, deadline)
+        let db = try self.at(id)
+        let text = "ATTACH DATABASE '{file.replace("'", "''")}' AS '{name.replace("'", "''")}'\0"
+        var out = started()
+        if let b = mut self.bases.find(id) { b.cells[CELL_ATTACHES] = 1 }
+        let code = unsafe { sqlite3_exec(db, text.as_ptr(), 0, 0, 0) }
+        if let b = mut self.bases.find(id) {
+            b.cells[CELL_ATTACHES] = 0
+            if code == SQLITE_OK { b.more.push((name.copy(), file.copy())) }
+        }
+        put_u32_le(mut out, if code == SQLITE_OK { u32.wrap(size) } else { 0 })
+        finished(mut out, db, code, self.own_lock(id))
+        if code != SQLITE_OK {
+            // SQLite says which file, and the plugin doesn't know it by that path.
+            let why = unsafe { String.from_utf8(text_at(sqlite3_errmsg(db))) ?? "" }
+            if why.contains(file) {
+                out.truncate(HEAD + 4)
+                words(mut out, why.replace(file, path).to_bytes())
+            }
+        }
         return out
     }
 
@@ -668,11 +783,11 @@ impl Engine {
     // wait for a lock.
     fn ready(mut self, id: u32, deadline: u64) {
         var mine = false
-        var file = String()
-        if let b = self.bases.find(id) { file = b.file.copy() }
-        if not file.is_empty() {
+        var files = List<String>()
+        if let b = self.bases.find(id) { files = b.files() }
+        if not files.is_empty() {
             for (other, b) in self.bases {
-                if other != id and b.file == file and holds_lock(b.raw) { mine = true }
+                if other != id and b.files().any(|f| files.contains(f)) and holds_lock(b.raw) { mine = true }
             }
         }
         if let b = mut self.bases.find(id) {

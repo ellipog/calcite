@@ -3,8 +3,8 @@
 module test.plugin_sql_engine
 
 import plugin.sql_engine.{
-    Engine, IN_TRANSACTION, OWN_LOCK, SET_BUSY_TIMEOUT, SET_INTERRUPT, SET_LIMIT, SQLITE_BUSY, SQLITE_DONE, SQLITE_ERROR, SQLITE_OK, SQLITE_ROW,
-    Trouble, VALUE_BLOB, VALUE_INTEGER, VALUE_NULL, VALUE_REAL, VALUE_TEXT, sqlite_version,
+    Engine, IN_TRANSACTION, OWN_LOCK, SET_BUSY_TIMEOUT, SET_INTERRUPT, SET_LIMIT, SQLITE_BUSY, SQLITE_DONE, SQLITE_ERROR, SQLITE_OK, SQLITE_ROW, SqlAsk,
+    Trouble, VALUE_BLOB, VALUE_INTEGER, VALUE_NULL, VALUE_REAL, VALUE_TEXT, attached, sqlite_version,
 }
 import std.bytes.{f64_le, i32_le, i64_le, put_f64_le, put_i64_le, put_u32_le, u32_le}
 import std.fs.{exists, remove_dir_all, temp_dir, write_text}
@@ -279,6 +279,41 @@ fn test_transactions(folder: String) {
     println("transactions: ok")
 }
 
+// A second file beside a connection's own, by the path that whoever asks has checked.
+fn test_attach(folder: String) {
+    assert(attached("select 1".to_bytes()) == none and attached("attach ':memory:' as m".to_bytes()) == none and attached("attach '' as m".to_bytes()) == none)
+    assert(attached("attach 'a' || 'b' as m".to_bytes()) == none and attached("attach 'a.db' as m; select 1".to_bytes()) == none and attached("attach ? as m".to_bytes()) == none)
+    assert(attached("attach 'a.db' as".to_bytes()) == none and attached("attach 'a.db".to_bytes()) == none and attached("'attach' 'a.db' as m".to_bytes()) == none)
+    assert(attached(" ATTACH\nDATABASE 'it''s.db' As \"m\" ; ".to_bytes()) == some(("it's.db", "m")))
+    assert(attached("attach [a b.db] as `m`".to_bytes()) == some(("a b.db", "m")) and attached("attach database as m".to_bytes()) == some(("database", "m")))
+    var e = Engine {}
+    let db = open(mut e, some(join(folder, "main.db")))
+    let place = join(folder, "it's more.db")
+    let ask = SqlAsk.Run(db, "attach 'it''s more.db' as more".to_bytes())
+    assert(ask.path() == some("it's more.db"))
+    var r = read(e.answer(ask, some(place.copy()), true, 0)!)
+    assert(r.code == SQLITE_OK and u32_le(r.body, 0) == 31, "{r.code} {r.words}")
+    assert(e.has_open(place) and e.has_open(join(folder, "main.db")))
+    assert(run(mut e, db, "create table more.t (v); insert into more.t values (3)").code == SQLITE_OK)
+    // Another connection to that file is one more of the plugin's own.
+    let other = open(mut e, some(place.copy()))
+    assert(run(mut e, other, "pragma busy_timeout = 60000; begin; insert into t values (4)").code == SQLITE_OK)
+    assert(run(mut e, db, "pragma busy_timeout = 60000").code == SQLITE_OK)
+    let from = unsafe { Instant.now() }
+    r = run(mut e, db, "insert into more.t values (5)")
+    assert(r.code == SQLITE_BUSY and r.flags & OWN_LOCK != 0 and since(from) < 5000, "{r.code} {r.words}")
+    assert(run(mut e, other, "commit").code == SQLITE_OK and read(e.close(other)!).code == SQLITE_OK)
+    assert(all(mut e, db, "select v from more.t") == [["i 3"], ["i 4"]])
+    assert(run(mut e, db, "detach more").code == SQLITE_OK and not e.has_open(place))
+    // What the server knows a file by isn't said.
+    r = read(e.answer(SqlAsk.Run(db, "attach 'none/x.db' as x".to_bytes()), some(join(folder, "none/x.db")), true, 0)!)
+    assert(r.code == 14 and r.words == "unable to open database: none/x.db", "{r.code} {r.words}")
+    // The leave to do it was for that once.
+    assert(read(e.run(db, "attach '{place}' as x".to_bytes(), 0)!).code == 23)
+    e.close_all()
+    println("attach: ok")
+}
+
 fn test_limits(folder: String) {
     var e = Engine {}
     let db = open(mut e, some(join(folder, "e.db")))
@@ -399,6 +434,7 @@ pub fn main() {
     test_rows(folder)
     test_errors(folder)
     test_transactions(folder)
+    test_attach(folder)
     test_limits(folder)
     test_columns(folder)
     test_copies(folder)
