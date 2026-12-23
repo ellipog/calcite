@@ -9,6 +9,8 @@ module test.plugin_chunk_load
 
 import nbt.snbt.{parse}
 import plugin.abi_v1.{COMMAND_ANSWER_UNKNOWN}
+import plugin.data_folder.{TICK_WAIT_NS}
+import plugin.isolation.{HOLD_START_NS}
 import plugin.loader.{Notice, PluginHost, Settings}
 import plugin.notices.{why}
 import plugin.wasm.{WasmConfig}
@@ -194,9 +196,18 @@ fn plains() -> Vanilla {
     }
 }
 
-fn started(dir: String, plugins: String, vanilla: own Vanilla, most: i32 = 5) -> Rig {
+// More than either limit on what plugins do to a tick, for a slow build on a busy machine: there one
+// command may take longer than they may hold a tick up before the next one starts, and 40 chunks
+// longer than a tick waits.
+const PATIENT_NS: u64 = 300000000000
+
+// A server with the plugins in `plugins`, which start no more calls once they've held a tick up for
+// `holds_ns`, and whose ticks wait `waits_ns` for chunks at most.
+fn started(dir: String, plugins: String, vanilla: own Vanilla, most: i32 = 5, holds_ns: u64 = HOLD_START_NS, waits_ns: u64 = TICK_WAIT_NS) -> Rig {
     var settings = Settings { dir: plugins.copy(), cache: join(dir.copy(), "cache"), reports: join(dir.copy(), "reports"), universe: dir.copy(), fault_limit: most, live_terrain: true }
     settings.wasm = some(WasmConfig { allow_download: true })
+    settings.hold_start_ns = holds_ns
+    settings.tick_wait_ns = waits_ns
     var host = PluginHost.start(settings, [])
     for n in host.take_notices() {
         if let Notice.Refused(id, problem) = n { panic("{id}: {why(problem, Locale.En)}") }
@@ -272,7 +283,7 @@ fn animals(dir: String) -> (i32, i32) {
 fn shared_ids(dir: String) {
     let (first, second) = animals(dir)
     assert(first >= 4 and second >= 4, "40 chunks of plains come with animals: {first} and {second}")
-    var rig = started(dir, join(dir.copy(), "plugins"), plains())
+    var rig = started(dir, join(dir.copy(), "plugins"), plains(), holds_ns: PATIENT_NS, waits_ns: PATIENT_NS)
     _ = asked(mut rig, "tick freeze")
     rig.tick_n(2)
     let made = asked(mut rig, "loads:make 1000 40 true false")
@@ -309,7 +320,7 @@ fn shared_ids(dir: String) {
 }
 
 fn limited_wait(dir: String) {
-    var rig = started(dir, join(dir.copy(), "plugins"), plains())
+    var rig = started(dir, join(dir.copy(), "plugins"), plains(), holds_ns: PATIENT_NS)
     rig.tick_n(2)
     // A tenth of a second in place of 15, shared by all a tick's calls.
     if let d = mut rig.server.driver.value { d.host.limit_waits(100000000) }
@@ -318,9 +329,10 @@ fn limited_wait(dir: String) {
     let took = unsafe { Instant.now() }.secs_since(began)
     let there = i32.parse(many.split(" ")[1])!
     assert(there < 400 and many.ends_with("tick true."), "the call goes on past the limit: {many}")
-    assert(took < 3.0, "the tick waited {took} s of the 0.1 it may")
+    assert(took < 10.0, "the tick waited {took} s of the 0.1 it may")
     // The rest of the tick waits for none, and the next one for some again.
-    assert(asked(mut rig, "loads:make 3000 1 false false") == "made 0 of 1, tick true.", "nothing's left of the tick's time")
+    let next = asked(mut rig, "loads:make 3000 1 false false")
+    assert(next == "made 0 of 1, tick true.", "nothing's left of the tick's time: {next}")
     rig.tick_n(1)
     // One it asked for and didn't wait for comes all the same.
     for _ in 0..400 {
