@@ -71,6 +71,7 @@ import server.light_service.{LIGHT_ASKS, LightAsk, LightBlock, LightBody, LightD
 import server.debug_views.{DebugSent, DebugViews, POI_SYNC, VILLAGE_SYNC, game_event_id, poi_value}
 import server.lent.{Sequences}
 import server.log.{Entry}
+import server.pool_use.{TickWaits, WAIT_GENERATOR, WAIT_LIGHT, WAIT_READ, WAIT_REGION_SYNC, WaitTimes}
 import server.pregen.{Holds}
 import server.sending.{ChunkReveal, Compressed, Hiding, PendingChunk, SectionReveal, compact_sky, encode_chunk_packet, section_reveal, side_sky}
 import server.entity_io.{EntityDone, EntityFlush, EntityGate, EntityJobs}
@@ -3437,6 +3438,8 @@ pub struct Level {
     // chunks are made with.
     opened: bool = false
     jobs: ChunkJobs? = none
+    // How long the tick thread waited in it this tick, for a profile (CAL-2870).
+    tick_waits: TickWaits = TickWaits()
     // The collision shapes a drip passes or not, read once one asks (CAL-380).
     drips: DripShapes? = none
     // What a stem's random tick reads as bone meal grows it to its last, made once it's asked
@@ -8890,7 +8893,7 @@ impl Level {
     pub fn loopback_work_for_test(self) -> String {
         let (chunks, regions, spawn) = if let j = self.jobs { j.away_by_kind_for_test() } else { (0usize, 0usize, 0usize) }
         let pois = if let j = self.poi_jobs { j.reads_away() } else { 0usize }
-        let light_asks = if let pool = self.light_pool { pool.in_flight_count() } else if self.light_to != none and self.light_handed > self.light_covered { self.light_handed - self.light_covered } else { 0u64 }
+        let light_asks = self.light_not_taken()
         let light_more = if let pool = self.light_pool { pool.any_more() } else { self.light_to != none and self.light_more }
         return "chunk_requests={chunks}, region_reads={regions}, spawn={spawn}, poi_reads={pois}, terrain_batches={self.terrain_batches.len()}, terrain_backlog={self.terrain_backlog != none}, light_asks={light_asks}, light_more={light_more}"
     }
@@ -10210,10 +10213,12 @@ impl Level {
             }
         } else if let held = self.poi_jobs.take() {
             var jobs = held
+            let began = self.tick_waits.start()
             got = match only {
                 some(chunks) => jobs.read_now(chunks),
                 none => jobs.recorded(),
             }
+            self.tick_waits.end(WAIT_READ, began)
             self.poi_jobs = some(jobs)
         }
         self.saved_pois_read.push(got.copy())
@@ -23718,12 +23723,12 @@ impl Level {
         return 0
     }
 
-    /// Toggles bulk idle pregeneration mode on the chunk generator and light service (CAL-1512).
     /// Whether its chunks are being pregenerated in bulk now.
     pub fn in_gen_bulk(self) -> bool {
         return self.gen_bulk
     }
 
+    /// Toggles bulk idle pregeneration mode on the chunk generator and light service (CAL-1512).
     pub fn set_gen_bulk(mut self, on: bool) {
         let changed = self.gen_bulk != on
         self.gen_bulk = on
@@ -23789,7 +23794,9 @@ impl Level {
             if let held = self.light_back.take() {
                 var back = held
                 while self.light_covered < self.light_sent or not self.light_held.is_empty() or self.light_more or not self.saving.is_empty() {
+                    let began = if self.light_held.is_empty() { self.tick_waits.start() } else { none }
                     let got = if self.light_held.is_empty() { back.wait() } else { self.light_held.pop_first() }
+                    self.tick_waits.end(WAIT_LIGHT, began)
                     let d = got else break
                     self.take_in(d)
                     self.wake_light()
@@ -23821,7 +23828,9 @@ impl Level {
                 if let held = self.light_back.take() {
                     var back = held
                     while self.light_covered < self.light_sent or not self.light_held.is_empty() or self.light_more {
+                        let began = if self.light_held.is_empty() { self.tick_waits.start() } else { none }
                         let got = if self.light_held.is_empty() { back.wait() } else { self.light_held.pop_first() }
+                        self.tick_waits.end(WAIT_LIGHT, began)
                         var d = got else break
                         while let (ek, sl) = d.exported.pop() {
                             exported.insert(ek, sl)
@@ -23907,7 +23916,9 @@ impl Level {
                 }
                 return
             }
+            let began = self.tick_waits.start()
             let got = pool.wait()
+            self.tick_waits.end(WAIT_LIGHT, began)
             self.light_pool = some(pool)
             let sd = got else return
             self.apply_light_done(sd.shard, true, sd.done)
@@ -23952,7 +23963,9 @@ impl Level {
                     }
                     break
                 }
+                let began = self.tick_waits.start()
                 let got = pool.wait()
+                self.tick_waits.end(WAIT_LIGHT, began)
                 self.light_pool = some(pool)
                 var sd = got else break
                 while let (ek, sl) = sd.done.exported.pop() {
@@ -24127,6 +24140,7 @@ impl Level {
 
     pub fn sync_saves_checked(mut self) -> bool {
         var durable = true
+        let began = self.tick_waits.start()
         if let held = self.jobs.take() {
             var jobs = held
             if let r = jobs.sync_probe() {
@@ -24140,7 +24154,27 @@ impl Level {
             durable = jobs.sync_checked() and durable
             self.poi_jobs = some(jobs)
         }
+        self.tick_waits.end(WAIT_REGION_SYNC, began)
         return durable
+    }
+
+    /// Adds how long the tick thread waited in the level since this was last asked to `waited`, by
+    /// `WAIT_*`, for a profile, and times the waits from here on where `on` (CAL-2870).
+    pub fn take_waits(mut self, waited: mut List<WaitTimes>, on: bool) {
+        self.tick_waits.take_into(mut waited, on)
+        if let pois = mut self.pois { pois.waits.take_into(mut waited, on) }
+    }
+
+    /// How many chunks the level has asked for that aren't back, and how many asks its light has yet to
+    /// take, for a profile (CAL-2870).
+    pub fn work_asked(self) -> (usize, usize) {
+        return (if let j = self.jobs { j.chunks_asked() } else { 0 }, usize.wrap(self.light_not_taken()))
+    }
+
+    // How many asks its light has been handed and hasn't taken.
+    fn light_not_taken(self) -> u64 {
+        if let pool = self.light_pool { return pool.in_flight_count() }
+        return if self.light_to != none { self.light_handed.saturating_sub(self.light_covered) } else { 0 }
     }
 
     /// For a test: the chunk IO thread, if it's started, takes nothing more till a message comes
@@ -24344,7 +24378,9 @@ impl Level {
         let known = self.starts_for_search()
         if let held = self.jobs.take() {
             var jobs = held
+            let began = self.tick_waits.start()
             let found = jobs.locate(wanted, x, y, z, reach, known)
+            self.tick_waits.end(WAIT_GENERATOR, began)
             self.jobs = some(jobs)
             self.took_scans(found.scans)
             return found
@@ -24394,7 +24430,9 @@ impl Level {
         var got = List<i32>()
         if let held = self.jobs.take() {
             var jobs = held
+            let began = self.tick_waits.start()
             got = jobs.noise_biomes(asked)
+            self.tick_waits.end(WAIT_GENERATOR, began)
             self.jobs = some(jobs)
         } else {
             self.make_generator(mut lines)
@@ -24902,7 +24940,9 @@ impl Level {
             }
         } else if let held = self.jobs.take() {
             var jobs = held
+            let began = self.tick_waits.start()
             back = jobs.place(job)
+            self.tick_waits.end(WAIT_GENERATOR, began)
             self.jobs = some(jobs)
         } else {
             self.make_generator(mut lines)
@@ -30294,7 +30334,9 @@ impl Level {
                     self.light_pool = some(pool)
                     break
                 }
+                let began = self.tick_waits.start()
                 let got = pool.wait()
+                self.tick_waits.end(WAIT_LIGHT, began)
                 self.light_pool = some(pool)
                 let sd = got else break
                 self.apply_light_done(sd.shard, true, sd.done)
@@ -30310,7 +30352,9 @@ impl Level {
             var steps = List<u64>()
             var lost = List<List<Entry>>()
             while self.waiting_on_light_saves(all) and (self.light_covered < self.light_sent or not self.light_held.is_empty() or (all and self.light_more)) {
+                let began = if self.light_held.is_empty() { self.tick_waits.start() } else { none }
                 let got = if self.light_held.is_empty() { back.wait() } else { self.light_held.pop_first() }
+                self.tick_waits.end(WAIT_LIGHT, began)
                 let d = got else break
                 if d.reset {
                     steps.push(d.covered | RESET_STEP)
@@ -30383,7 +30427,9 @@ impl Level {
             var lost = List<List<Entry>>()
             while self.light_covered < self.light_sent or not self.light_held.is_empty() {
                 // Those waiting for the chunk work to settle first, as they came (CAL-1346).
+                let began = if self.light_held.is_empty() { self.tick_waits.start() } else { none }
                 let got = if self.light_held.is_empty() { back.wait() } else { self.light_held.pop_first() }
+                self.tick_waits.end(WAIT_LIGHT, began)
                 let d = got else break
                 if d.reset {
                     steps.push(d.covered | RESET_STEP)
@@ -33298,7 +33344,9 @@ impl Level {
         let pos = unpacked(key)
         if let held = self.jobs.take() {
             var jobs = held
+            let began = self.tick_waits.start()
             let proto = jobs.read_starts_now(pos)
+            self.tick_waits.end(WAIT_READ, began)
             self.jobs = some(jobs)
             if proto.unavailable {
                 let failure = Tag.Str(String("StorageProviderException"))
