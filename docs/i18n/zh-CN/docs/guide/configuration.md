@@ -46,7 +46,7 @@ Calcite 服务端目录结构与原版服务端一致，且按原版方式解析
 | `bug-report-link` | 游戏暂停菜单中“报告漏洞”按钮指向的链接 |
 | `region-file-compression`, `sync-chunk-writes` | 区域文件的压缩与写入同步方式 |
 | `entity-broadcast-range-percentage` | 玩家可见实体的距离百分比（相对于各类实体的默认广播距离） |
-| `max-tick-time` | 单个游戏刻延迟达到该毫秒数时停止服务端并向 `crash-reports/` 写入崩溃报告。默认 60000，设为 `-1` 可关闭 |
+| `max-tick-time` | 单个游戏刻超时达到该毫秒数时停止服务端并向 `crash-reports/` 写入崩溃报告。只是落后的服务端会继续运行。默认 60000，设为 `-1` 可关闭 |
 | `enable-rcon`, `rcon.port`, `rcon.password` | 远程控制台。默认关闭，密码为空时也保持关闭。端口为 25575 |
 | `enable-query`, `query.port` | 通过 UDP 响应 GameSpy 4 查询。默认关闭。端口为 25565。是否列出插件由 `calcite.properties` 中的 `query-plugins` 决定 |
 | `management-server-enabled`, `management-server-host`, `management-server-port`, `management-server-secret`, `management-server-allowed-origins`, `status-heartbeat-interval` | 管理服务器：监听地址（默认 `localhost`）、端口（0 表示自动选择空闲端口）、客户端登录用的 40 位字母和数字（首次写入该文件时生成）、允许的 Web 来源，以及发送状态通知的间隔秒数（0 表示不发送）。默认关闭 |
