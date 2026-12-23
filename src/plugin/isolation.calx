@@ -40,6 +40,7 @@ import server.contain.{panic_exception}
 import server.crash.{CrashReport, ReportKind, file_time, push_plugin_context}
 import std.bytes.{hex}
 import std.crypto.{random_bytes}
+import std.env.{os}
 import std.fs.{File, FsError, absolute, create_new, make_dir_all}
 import std.panic.{Panic, isolate, pop_context}
 import std.plugin.{Heap, Instance, Slots, Stop, set_interrupt, set_interrupt_position, set_interrupt_timing}
@@ -2042,7 +2043,7 @@ impl Guard {
                 }
             }
             let detail = if watch_events.is_empty() { 0u64 } else { unsafe { u64(watch_events.as_mut_ptr().addr()) } }
-            interrupt = unsafe { calcite_deadline_arm(watch, start.wall, limit, backstop, hard_limit, cutoff, clock, nested, service_clock, wall, timing, detail) }
+            interrupt = unsafe { calcite_deadline_arm(watch, start.wall, start.cpu, limit, backstop, hard_limit, cutoff, clock, nested, service_clock, wall, timing, detail) }
             arm_native_deadline(state, NativeDeadline { interrupt: interrupt })
         } else if state != 0 {
             var entry = self.native_entry_stop_for_test
@@ -2985,6 +2986,33 @@ fn shared_client_pool_rotates_after_contention() {
     assert(g.client_turn == some(3u64), "a third contender never got its turn")
 }
 
+// Whether the watchdog, at its next turn, stops a call on a limit of a millisecond that began 2 ms
+// ago from `cpu`, a reading of the thread CPU clock.
+fn watchdog_stops(cpu: u64) -> bool {
+    return unsafe {
+        let now = cx_clock_ns()
+        let watch = calcite_deadline_watch_new()
+        let call = calcite_deadline_arm(watch, now - 2000000, cpu, 1000000, now + 60000000000, 0, 0, 0, 0, 0, 0, 0, 0)
+        calcite_deadline_watch_poll(watch, 0)
+        let stopped = calcite_deadline_flag(call).read() != 0
+        calcite_deadline_disarm(watch, call)
+        calcite_deadline_watch_free(watch)
+        stopped
+    }
+}
+
+@test
+fn the_watchdog_counts_cpu_time_from_the_reading_a_call_begins_with() {
+    while unsafe { cx_clock_thread_cpu_ns() } < 1000000 {}
+    // The watchdog reads another clock than the runtime on the other systems, and takes its own.
+    let shared = os() == "linux"
+    let now = unsafe { cx_clock_thread_cpu_ns() }
+    assert(not watchdog_stops(now), "a call whose thread waited all but its first microseconds was stopped")
+    assert(watchdog_stops(now - 1000000) == shared, "a call past its limit of CPU time")
+    // Another thread's reading leaves the call its wall time, never more than it had.
+    assert(watchdog_stops(now + 60000000000) == shared, "a call that began from another thread's reading")
+}
+
 @test
 fn reserved_client_keeps_its_share_after_first_calls_exhaust_the_pool() {
     var g = Guard.new(String("rotation"), Budgets { tick_ms: 40 }, 5, 60, native: false)!
@@ -3045,7 +3073,7 @@ extern "C" fn calcite_deadline_watch_wait(watch: u64) -> i32
 extern "C" fn calcite_deadline_watch_due(watch: u64, interval: u64) -> u64
 extern "C" fn calcite_deadline_watch_poll(watch: u64, due: u64)
 extern "C" fn calcite_deadline_watch_free(watch: u64)
-extern "C" fn calcite_deadline_arm(watch: u64, began: u64, limit: u64, backstop: u64, hard_limit: u64, tick_cutoff: u64, clock: u64, nested: u64, service_clock: u64, wall: i32, timing: u64, trace: u64) -> u64
+extern "C" fn calcite_deadline_arm(watch: u64, began: u64, began_cpu: u64, limit: u64, backstop: u64, hard_limit: u64, tick_cutoff: u64, clock: u64, nested: u64, service_clock: u64, wall: i32, timing: u64, trace: u64) -> u64
 extern "C" fn calcite_deadline_disarm(watch: u64, deadline: u64)
 extern "C" fn calcite_deadline_wall_expired(deadline: u64, wall: u64) -> i32
 extern "C" fn calcite_deadline_tick_cutoff(deadline: u64) -> i32

@@ -256,7 +256,9 @@ static uint64_t cpu_ns(const Deadline *d) {
 #endif
 }
 
-static void begin_cpu(Deadline *d) {
+// Counts the calling thread's CPU time from `reading`, one of its CPU clock no later than now. Only
+// where the runtime's readings come from the clock the ticker reads: on the others from one of its own.
+static void begin_cpu(Deadline *d, uint64_t reading) {
 #if defined(_WIN32)
     HANDLE self = GetCurrentThread();
     d->cpu_clock = DuplicateHandle(GetCurrentProcess(), self, GetCurrentProcess(),
@@ -273,7 +275,10 @@ static void begin_cpu(Deadline *d) {
     d->cpu_clock = d->thread != MACH_PORT_NULL;
 #else
     d->cpu_clock = pthread_getcpuclockid(pthread_self(), &d->thread) == 0;
+    d->began_cpu = reading;
+    return;
 #endif
+    (void)reading;
     d->began_cpu = cpu_ns(d);
 }
 
@@ -312,7 +317,10 @@ static enum Expiry budget_expiry(const Deadline *d, uint64_t wall) {
     if (elapsed - d->limit < credit) return NOT_EXPIRED;
     if (!d->cpu_clock) return WALL_LIMIT;
     uint64_t cpu = cpu_ns(d);
-    return cpu >= d->began_cpu && cpu - d->began_cpu >= d->limit + credit ? CPU_LIMIT : NOT_EXPIRED;
+    if (!cpu) return NOT_EXPIRED;
+    // One past the thread's own time is another thread's, which leaves the call its wall time.
+    if (cpu < d->began_cpu) return WALL_LIMIT;
+    return cpu - d->began_cpu >= d->limit + credit ? CPU_LIMIT : NOT_EXPIRED;
 }
 
 static enum Expiry expired(const Deadline *d, uint64_t wall) {
@@ -478,7 +486,7 @@ void calcite_deadline_watch_free(uint64_t watch) {
     free(w);
 }
 
-uint64_t calcite_deadline_arm(uint64_t watch, uint64_t began, uint64_t limit,
+uint64_t calcite_deadline_arm(uint64_t watch, uint64_t began, uint64_t began_cpu, uint64_t limit,
                               uint64_t backstop, uint64_t hard_limit, uint64_t tick_cutoff, uint64_t clock, uint64_t nested,
                               uint64_t service_clock, int wall, uint64_t timing_addr, uint64_t trace_addr) {
     Watch *w = (Watch *)(uintptr_t)watch;
@@ -498,7 +506,7 @@ uint64_t calcite_deadline_arm(uint64_t watch, uint64_t began, uint64_t limit,
     d->service_clock = (const uint64_t *)(uintptr_t)service_clock;
     d->nested_faulted = faulted_ns(d->service_clock);
     if (!wall) {
-        begin_cpu(d);
+        begin_cpu(d, began_cpu);
         if (!d->cpu_clock) d->cpu_clock = -1;
     }
     lock(w);
