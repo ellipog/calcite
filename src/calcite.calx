@@ -122,7 +122,6 @@ import server.query.{Query, QueryInfo}
 import server.rcon.{Rcon}
 import server.restart.{Adoption, QueryPlace, RconPlace, Restarter, adopt_control, program_path, receive, receive_prewarmed}
 import server.start_pulse.{StartPulse}
-import server.start_writes.{SettingsWrite, write_properties}
 import server.handoff.{Control, SwitchResult, hold, listen_label}
 import server.commands.{RestartAsk, UpdateAsk, UpgradeAsk}
 import server.status.{ServerStatus, check_icon, icon_file}
@@ -660,13 +659,19 @@ fn calcite_config(out: mut Log) -> CalciteConfig? {
     return some(config)
 }
 
-// server.properties as vanilla's `Settings.store` writes it back as it starts, with the date in
-// Java's words.
-fn stored_properties(p: Properties) -> List<u8> {
+// Writes server.properties back as vanilla's `Settings.store` does as it starts, with the date
+// in Java's words, or logs vanilla's error. Whether it was written.
+fn store_properties(out: mut Log, p: Properties) -> bool {
     let now = unsafe { Timestamp.now() }
     let offset = unsafe { now.local_offset() }
     let date = to_string(now, offset, zone_name(unsafe { now.zone_abbreviation() }, offset))
-    return p.store(some(String("Minecraft server properties")), date).to_bytes()
+    match write("server.properties", p.store(some(String("Minecraft server properties")), date).to_bytes()) {
+        ok => return true,
+        err(_) => {
+            out.log("ServerMain", Level.Error, "Failed to store properties to file: server.properties")
+            return false
+        },
+    }
 }
 
 // The file the command line names after `name`, as with `--replay FILE`.
@@ -2042,13 +2047,10 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, packe
     // the old server may write it meanwhile (CAL-909).
     let warm_early = not arguments.is_empty() and flag(arguments, "--handoff") != none and arguments.contains("--prewarm")
     var props_later: Properties? = none
-    var props_write = SettingsWrite.idle()
     if replaying == none {
         if warm_early {
             props_later = some(written.copy())
-        } else if not first_start and not options.has("initSettings") {
-            props_write = SettingsWrite.start(stored_properties(written), out.share())
-        } else if write_properties(stored_properties(written), mut out) and first_start {
+        } else if store_properties(mut out, written) and first_start {
             first_files.push(String("server.properties"))
         }
     }
@@ -2147,7 +2149,6 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, packe
     // this above `restore_at_boot`.
     if replaying == none {
         if not settle_update(restarter.target_program(config.restart_binary.copy()), handoff_flag != none, server_locale, mut out) {
-            props_write.wait()
             out.flush()
             exit(1)
         }
@@ -2210,7 +2211,7 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, packe
                 }
                 adoption = some(handed)
                 if let p = props_later.take() {
-                    _ = write_properties(stored_properties(p), mut out)
+                    _ = store_properties(mut out, p)
                 }
             } else {
                 adoption = receive(i64.parse(fd) ?? -1, holder_fd)
@@ -2365,7 +2366,7 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, packe
         }
         adoption = some(handed)
         if let p = props_later.take() {
-            _ = write_properties(stored_properties(p), mut out)
+            _ = store_properties(mut out, p)
         }
     }
     // A world whose records a storage provider keeps, as its pin record says, needs the rescue
@@ -2960,7 +2961,7 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, packe
         adoption = some(handed)
         out.release()
         if let p = props_later.take() {
-            _ = write_properties(stored_properties(p), mut out)
+            _ = store_properties(mut out, p)
         }
         var warm_problem: String? = none
         if may_have_plugins(plugins.settings.dir) {
@@ -3042,22 +3043,14 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, packe
     // Then `level.dat` is written with what was loaded, as `Main`'s `access.saveDataTag(data)`
     // writes it before `MinecraftServer.spin`, so a new world has one even if its start goes no
     // further, and `level.dat_old` is the copy before it (CAL-1211). A hot restart's program
-    // leaves it, as the old server, which just saved it, may yet run on. A world that has one gets
-    // it from the saver, as its first save, so that the start doesn't wait for the disk (D2660).
-    // Where a storage provider keeps the world, its journals are opened first, and hold its hash.
-    var level_later: Tag? = none
+    // leaves it, as the old server, which just saved it, may yet run on.
     if adoption == none {
         if let f = folder {
             if let d = loaded_data {
-                let data = d.write(unsafe { Timestamp.now() }.unix_ms)
-                if f.has_level() and pinned == none {
-                    level_later = some(data)
-                } else {
-                    var save_lines = List<Entry>()
-                    f.save_level(data, mut save_lines)
-                    for e in save_lines {
-                        main_log(mut out, e)
-                    }
+                var save_lines = List<Entry>()
+                f.save_level(d.write(unsafe { Timestamp.now() }.unix_ms), mut save_lines)
+                for e in save_lines {
+                    main_log(mut out, e)
                 }
             }
         }
@@ -3294,9 +3287,6 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, packe
     // nothing.
     if let f = folder {
         network.open_saving(PlayerFiles.open(f), f.path.copy())
-        if let data = level_later.take() {
-            network.save_loaded_level(data)
-        }
         if not config.world_templates.is_empty() {
             let path = config.world_templates.copy()
             network.set_world_templates(if is_absolute(path.copy()) { path.copy() } else { join(universe.copy(), path.copy()) })
@@ -3317,7 +3307,6 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, packe
     // they load, as `prepareLevels` waits (D319).
     network.prepare_levels()
     pulse.beat()
-    props_write.wait()
     let op_level = i32.parse(written.get(String("op-permission-level")) ?? String("4")) ?? 4
     network.set_function_level(i32.parse(written.get(String("function-permission-level")) ?? String("2")) ?? 2)
     let host = if props.server_ip.is_empty() { String("*") } else { props.server_ip.copy() }
