@@ -85,5 +85,6 @@ The body says what vanilla does, what Calcite does, and why the difference is wo
 | [`split-random-ticks.md`](split-random-ticks.md) | feature | With `parallel-regions` and players in two or more regions, random ticks and precipitation run on each region's worker, on streams of each chunk's own |
 | [`text-filter-pending-cap.md`](text-filter-pending-cap.md) | exploit | Per-player pending text-filter requests are capped at 256 and overflow messages are marked fully filtered |
 | [`text-filtering-player-safety.md`](text-filtering-player-safety.md) | platform | Microsoft Player Safety text filter (`text-filtering-version=1`) is not ported, and HTTPS handshake shares the connect timeout |
+| [`tnt-max-tick-time.md`](tnt-max-tick-time.md) | feature | With `tnt-max-tick-time`, TNT waits for the next tick once a tick has taken that long. Off by default |
 | [`usercache-renamed-expiry.md`](usercache-renamed-expiry.md) | bug | Expiring a renamed player's old `usercache.json` entry keeps the same UUID's newer profile |
 | [`waiting-connection-unread-limit.md`](waiting-connection-unread-limit.md) | exploit | A client that sends more than 2 MiB while the server has its connection wait, or 8 MiB in play, is disconnected |
