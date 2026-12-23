@@ -197,7 +197,7 @@ En plugin som tvinges til å bruke WASM, beholder rettighetene sine. Med `requir
 - `usize` og `isize` er 32 bit i stedet for 64.
 - `plugin-heap-mb` begrenser minnet til hver instans i stedet for minnet til ett kall. Minnet beholdes mellom kall og krymper aldri. Alle kall deler én instans. En terrengplugin har i tillegg opptil 16 instanser for trinnene i verdensgenereringen.
 - Et kall som går over tidsbudsjettet, avbrytes der det er, omtrent 1 ms etter grensen (16 ms på Windows). Et native-kall avbrytes bare hvis det går tomt for drivstoff og er bygd med drivstoffmåling. Returnerer det for sent, regnes det som en feil.
-- Etter en panic, en felle eller et kall som stoppes fordi det overskrider budsjettet, feiler alle nye kall fram til pluginen lastes inn på nytt. Trinnene i verdensgenereringen får likevel en ny instans. Neste kall til en native-plugin kjører som vanlig.
+- Etter en panic, en felle eller et kall som stoppes fordi det overskrider budsjettet, kjører neste kall til pluginen i en ny instans. Da er alt pluginen hadde i sitt eget minne, borte. Det serveren tar vare på for den, for eksempel data og oppgaver, beholdes. En plugin som ber om `hold_tick`, får ingen ny instans: De neste kallene feiler til den lastes inn på nytt eller slås av.
 
 Ved avspilling brukes pluginene i `plugins/` og dagens `calcite.properties`, uansett hva som ble brukt under opptaket. Med en annen verdi for `wasm-plugins` får du bare samme resultat hvis begge utgavene oppfører seg likt.
 
