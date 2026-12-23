@@ -238,6 +238,10 @@ pub fn faster(ctx: GlobalCtx, e: Event) ! AbiError {
 | `"player_step"` | はい | `player`, `pos` |
 | `"lectern_take"` | はい | `player`, `pos`, `item` |
 | `"book_edit"` | はい | `player`, `slot`, `before`, `after`*, `signing` |
+| `"player_bed"` | はい | `player`, `world`, `pos`, `what`, `result` |
+| `"player_fish"` | はい | `player`, `hook`, `state`, `caught`?, `xp`*, `hand` |
+| `"player_food"` | はい | `player`, `food`*, `item`?, `why` |
+| `"player_toggle"` | はい | `player`, `what`, `on` |
 | `"client_payload"` | いいえ | `player`, `channel`, `payload` |
 | `"client_channels"` | いいえ | `player`, `channels`, `added` |
 | `"client_options"` | いいえ | `player`, `options`, `before` |
@@ -430,7 +434,10 @@ API 1.4 では画面を開き直さずにボタンを更新できます。`event
 
 | イベント | キャンセル可能 | フィールド |
 | --- | --- | --- |
-| `"entity_spawn"` | はい | `entity`, `reason` |
+| `"entity_spawn"` | はい | `entity`, `reason`, `why`?, `kind`?, `world`?, `at`? |
+| `"entity_shear"` | はい | `player`, `entity`, `item`, `hand` |
+| `"entity_shoot"` | はい | `entity`, `projectile`, `world`, `weapon`, `ammo`, `hand`, `force` |
+| `"entity_change_block"` | はい | `entity`, `world`, `pos`, `from`, `state` |
 | `"entity_remove"` | いいえ | `entity`, `reason` |
 | `"entity_damage"` | はい | `entity`, `source`, `attacker`?, `amount`*, `knockback`* |
 | `"entity_death"` | いいえ | `entity`, `killer`?, `weapon`?, `drops`*, `xp`*, `source`?, `attacker`?, `direct`? |
@@ -443,7 +450,8 @@ API 1.4 では画面を開き直さずにボタンを更新できます。`event
 | `"player_equipment_changed"` | いいえ | `player`, `revision`, `initial`, `before`, `after`, `unavailable`? |
 | `"falling_block_land"` | いいえ | `entity`, `world`, `pos`, `state`, `dropped` |
 | `"projectile_hit"` | はい | `projectile`, `entity`?, `pos`? |
-| `"explosion"` | はい | `world`, `center`, `power`*, `blocks`*, `entities`, `cause`?, `source`?, `actor`? |
+| `"explosion"` | はい | `world`, `center`, `power`*, `blocks`*, `entities`, `cause`?, `source`?, `actor`?, `entity`?, `uuid`? |
+| `"explosion_blocks"` | はい | `world`, `center`, `power`, `blocks`*, `effect`, `yield`*, `source`, `entity`?, `uuid`?, `actor`? |
 | `"entity_target"` | はい | `entity`, `target`*? |
 | `"portal_use"` | はい | `entity`, `from`, `to` |
 

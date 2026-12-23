@@ -238,6 +238,10 @@ pub fn faster(ctx: GlobalCtx, e: Event) ! AbiError {
 | `"player_step"` | 是 | `player`, `pos` |
 | `"lectern_take"` | 是 | `player`、`pos`、`item` |
 | `"book_edit"` | 是 | `player`、`slot`、`before`、`after`*、`signing` |
+| `"player_bed"` | 是 | `player`, `world`, `pos`, `what`, `result` |
+| `"player_fish"` | 是 | `player`, `hook`, `state`, `caught`?, `xp`*, `hand` |
+| `"player_food"` | 是 | `player`, `food`*, `item`?, `why` |
+| `"player_toggle"` | 是 | `player`, `what`, `on` |
 | `"client_payload"` | 否 | `player`、`channel`、`payload` |
 | `"client_channels"` | 否 | `player`、`channels`、`added` |
 | `"client_options"` | 否 | `player`, `options`, `before` |
@@ -430,7 +434,10 @@ API 1.5 新增 `"world_restore_result"`，即 `world_restore` 调用的结果。
 
 | 事件 | 可取消 | 字段 |
 | --- | --- | --- |
-| `"entity_spawn"` | 是 | `entity`、`reason` |
+| `"entity_spawn"` | 是 | `entity`, `reason`, `why`?, `kind`?, `world`?, `at`? |
+| `"entity_shear"` | 是 | `player`, `entity`, `item`, `hand` |
+| `"entity_shoot"` | 是 | `entity`, `projectile`, `world`, `weapon`, `ammo`, `hand`, `force` |
+| `"entity_change_block"` | 是 | `entity`, `world`, `pos`, `from`, `state` |
 | `"entity_remove"` | 否 | `entity`、`reason` |
 | `"entity_damage"` | 是 | `entity`、`source`、`attacker`?、`amount`*、`knockback`* |
 | `"entity_death"` | 否 | `entity`、`killer`?、`weapon`?、`drops`*、`xp`*、`source`?、`attacker`?、`direct`? |
@@ -443,7 +450,8 @@ API 1.5 新增 `"world_restore_result"`，即 `world_restore` 调用的结果。
 | `"player_equipment_changed"` | 否 | `player`, `revision`, `initial`, `before`, `after`, `unavailable`? |
 | `"falling_block_land"` | 否 | `entity`、`world`、`pos`、`state`、`dropped` |
 | `"projectile_hit"` | 是 | `projectile`、`entity`?、`pos`? |
-| `"explosion"` | 是 | `world`、`center`、`power`*、`blocks`*、`entities`、`cause`?、`source`?、`actor`? |
+| `"explosion"` | 是 | `world`, `center`, `power`*, `blocks`*, `entities`, `cause`?, `source`?, `actor`?, `entity`?, `uuid`? |
+| `"explosion_blocks"` | 是 | `world`, `center`, `power`, `blocks`*, `effect`, `yield`*, `source`, `entity`?, `uuid`?, `actor`? |
 | `"entity_target"` | 是 | `entity`、`target`*? |
 | `"portal_use"` | 是 | `entity`、`from`、`to` |
 

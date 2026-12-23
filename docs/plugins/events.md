@@ -238,6 +238,10 @@ A tick fires at most 16 `"status_ping"` and 16 `"pre_auth"` events, so a peer th
 | `"player_step"` | yes | `player`, `pos` |
 | `"lectern_take"` | yes | `player`, `pos`, `item` |
 | `"book_edit"` | yes | `player`, `slot`, `before`, `after`*, `signing` |
+| `"player_bed"` | yes | `player`, `world`, `pos`, `what`, `result` |
+| `"player_fish"` | yes | `player`, `hook`, `state`, `caught`?, `xp`*, `hand` |
+| `"player_food"` | yes | `player`, `food`*, `item`?, `why` |
+| `"player_toggle"` | yes | `player`, `what`, `on` |
 | `"client_payload"` | no | `player`, `channel`, `payload` |
 | `"client_channels"` | no | `player`, `channels`, `added` |
 | `"client_options"` | no | `player`, `options`, `before` |
@@ -430,7 +434,10 @@ A `"block_break"` can't be cancelled once the advancement rewards it sets off ru
 
 | Event | Cancellable | Fields |
 | --- | --- | --- |
-| `"entity_spawn"` | yes | `entity`, `reason` |
+| `"entity_spawn"` | yes | `entity`, `reason`, `why`?, `kind`?, `world`?, `at`? |
+| `"entity_shear"` | yes | `player`, `entity`, `item`, `hand` |
+| `"entity_shoot"` | yes | `entity`, `projectile`, `world`, `weapon`, `ammo`, `hand`, `force` |
+| `"entity_change_block"` | yes | `entity`, `world`, `pos`, `from`, `state` |
 | `"entity_remove"` | no | `entity`, `reason` |
 | `"entity_damage"` | yes | `entity`, `source`, `attacker`?, `amount`*, `knockback`* |
 | `"entity_death"` | no | `entity`, `killer`?, `weapon`?, `drops`*, `xp`*, `source`?, `attacker`?, `direct`? |
@@ -443,7 +450,8 @@ A `"block_break"` can't be cancelled once the advancement rewards it sets off ru
 | `"player_equipment_changed"` | no | `player`, `revision`, `initial`, `before`, `after`, `unavailable`? |
 | `"falling_block_land"` | no | `entity`, `world`, `pos`, `state`, `dropped` |
 | `"projectile_hit"` | yes | `projectile`, `entity`?, `pos`? |
-| `"explosion"` | yes | `world`, `center`, `power`*, `blocks`*, `entities`, `cause`?, `source`?, `actor`? |
+| `"explosion"` | yes | `world`, `center`, `power`*, `blocks`*, `entities`, `cause`?, `source`?, `actor`?, `entity`?, `uuid`? |
+| `"explosion_blocks"` | yes | `world`, `center`, `power`, `blocks`*, `effect`, `yield`*, `source`, `entity`?, `uuid`?, `actor`? |
 | `"entity_target"` | yes | `entity`, `target`*? |
 | `"portal_use"` | yes | `entity`, `from`, `to` |
 
