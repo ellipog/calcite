@@ -947,7 +947,7 @@ fn credit_init(init_clock: u64, wall: u64, cpu: u64, fuel: i64) {
     if fuel >= 0 { unsafe { cx_fuel_set(fuel) } }
     let cpu_clock = fault_cpu_clock(init_clock)
     set_clock(cpu_clock, clock_ns(cpu_clock) + timer.cpu_now().saturating_sub(cpu))
-    set_clock(init_clock, clock_ns(init_clock) + timer.now().saturating_sub(wall))
+    set_clock(init_clock, clock_ns(init_clock) + timer.took(wall))
 }
 
 struct TerrainChain {
@@ -1064,7 +1064,7 @@ impl StageChain {
         var init: (Outcome, List<LogLine>, FaultReport?)? = none
         if let init_id = init_serial {
             let timer = CallClock {}
-            let wall = timer.now()
+            let wall = timer.begins_ns()
             let cpu = timer.cpu_now()
             let fuel = unsafe { cx_fuel_left() }
             if fuel >= 0 { unsafe { cx_fuel_set(-1) } }
@@ -2152,8 +2152,8 @@ impl ServiceFrame {
 // The charged time of the call `frame` lends for, now: see `ServiceFrame.deadline_ns`.
 fn charged_ns(frame: ServiceFrame) -> u64 {
     let clock = frame.call_clock
-    let now = clock.now()
-    let wall = if now < frame.began.wall { 0u64 } else { now - frame.began.wall }
+    let wall = clock.took(frame.began.wall)
+    let now = frame.began.wall + wall
     let reports = clock_ns(frame.service_clock)
     let mine = if reports >= wall { 0u64 } else { wall - reports }
     // Under `CPU_READ_NS`, the wall time is near enough. Past it, the CPU clock is read only where
@@ -2165,7 +2165,7 @@ fn charged_ns(frame: ServiceFrame) -> u64 {
 // The wall time the call `frame` lends for has taken, less what the calls routed in it that
 // faulted took: what its backstop holds (CAL-1967).
 fn walled_ns(frame: ServiceFrame) -> u64 {
-    let wall = frame.call_clock.since(frame.began.wall)
+    let wall = frame.call_clock.took(frame.began.wall)
     let faulted = faulted_ns(frame.service_clock)
     return if faulted >= wall { 0 } else { wall - faulted }
 }
@@ -2794,7 +2794,7 @@ impl Router {
                 Outcome { status: none, fault: none, micros: 0 }
             }
             if caller_fuel >= 0 { unsafe { cx_fuel_set(caller_fuel) } }
-            let ran_ns = timer.since(called.wall)
+            let ran_ns = timer.took(called.wall)
             let nested_ns = clock_ns(b.nest)
             var clocked = lent.value.guard.take_clock()
             // One stopped at its cap kept no clock. The milliseconds it ran on go on the tape, as a
@@ -2834,7 +2834,7 @@ impl Router {
                 if let Backend.Wasm(w, _) = mut lent.value.backend { w.reset_global() }
             }
             // The fault report and the fresh instance are the call's time too.
-            let took = timer.since(called.wall)
+            let took = timer.took(called.wall)
             let charged = if inside >= took { 0u64 } else { took - inside }
             // A call that faulted, its capture and report included, is the service's time, not its
             // callers': with what its own services added, the clock gains all of it. Any other
@@ -7165,7 +7165,7 @@ impl PluginHost {
     // their files, and chunks being read or made.
     fn held_stamp(self) -> (u64, u64, u64) {
         let waits = self.bindings.folder_clock
-        return (self.call_clock.now(), self.call_clock.cpu_now(), clock_ns(waits).saturating_sub(clock_ns(fault_cpu_clock(waits))))
+        return (self.call_clock.begins_ns(), self.call_clock.cpu_now(), clock_ns(waits).saturating_sub(clock_ns(fault_cpu_clock(waits))))
     }
 
     // How long a call that began at `start` took, and how much of that it held the server's thread
@@ -7173,8 +7173,8 @@ impl PluginHost {
     // isn't the plugin's doing (CAL-1967). On a set clock both are the call's own time, `ns`.
     fn held_since(self, start: (u64, u64, u64), ns: u64) -> (u64, u64) {
         if self.bindings.folder_clock == 0 { return (ns, ns) }
-        let (now, cpu, waited) = self.held_stamp()
-        let wall = now.saturating_sub(start.0)
+        let wall = self.call_clock.took(start.0)
+        let (_, cpu, waited) = self.held_stamp()
         return (wall, (cpu.saturating_sub(start.1) + waited.saturating_sub(start.2)).min(wall))
     }
 
@@ -8380,7 +8380,7 @@ impl PluginHost {
 
     /// Times every call from now on on a set clock, which moves only as `set_call_time` says, so
     /// a test's answer at a budget's edge doesn't depend on the machine. A terrain worker's calls
-    /// stay on the monotonic clock.
+    /// stay on their thread's own.
     pub fn use_set_clock(mut self) {
         if self.call_clock.is_set() { return }
         unsafe {
@@ -9181,6 +9181,7 @@ fn invoke_backend(p: mut Plugin, runtimes: mut List<dyn Runtime>, bindings: Bind
             // On the wall, the epoch charges it its wall time: no CPU reading is past `u64.MAX`.
             wasm.limits.cpu_floor = if p.guard.call_on_wall() { u64.MAX } else { start.cpu }
             wasm.limits.backstop_ns = if serving { bindings.service_backstop_ns } else if p.guard.budgets.holds and budget != Budget.Load { p.guard.call_limits(budget, ms).1 } else if budget == Budget.Frame or budget == Budget.InboundFrame { p.guard.backstop_left_ns(budget) } else { 0u64 }
+            wasm.limits.real_end_ns = p.guard.real_end_ns(budget)
             wasm.limits.tick_ms = u32.wrap(ms)
             wasm.limits.clock = clock
             wasm.limits.fault_cpu_clock = cpu_clock
@@ -9219,6 +9220,7 @@ fn invoke_backend(p: mut Plugin, runtimes: mut List<dyn Runtime>, bindings: Bind
             // These limits are this call's only, not a new instance's or reload's after it.
             wasm.limits.cpu_floor = wall_floor(p.guard.call_on_wall())
             wasm.limits.backstop_ns = 0
+            wasm.limits.real_end_ns = 0
             wasm.limits.tick_cutoff_ns = 0
             wasm.limits.folder_clock = 0
             wasm.limits.replay_import = -1

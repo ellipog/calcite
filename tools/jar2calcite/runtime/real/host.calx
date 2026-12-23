@@ -1,11 +1,12 @@
 module jrt.host
 
-import calcite.{AbiError, AsyncOp, BlockPos, CAP_DATA_FOLDER, Connection, Entity, EntitySnapshot, ExperienceStatus, HEIGHTMAP_MOTION_BLOCKING, LOG_LEVEL_ERROR, LOG_LEVEL_INFO, LOG_LEVEL_WARN, Location, PERMISSION_DEFAULT_EVERYONE, PERMISSION_DEFAULT_NOBODY, PERMISSION_DEFAULT_NOT_OP, PERMISSION_DEFAULT_OP_LEVEL_1, Player, RegistryEntry, SOCKET_KIND_TCP, STATUS_NOT_FOUND, STATUS_DENIED, STATUS_STALE_HANDLE, STATUS_WRONG_SCOPE, ServerCtx, VIRTUAL_KIND_BOSS_BAR, VIRTUAL_KIND_SCOREBOARD, VIRTUAL_KIND_TAB_LIST, Vec3, World, Abilities as ServerAbilities, Uuid as ServerUuid}
+import calcite.{AbiError, AsyncOp, BlockPos, CAP_DATA_FOLDER, Connection, Entity, EntitySnapshot, ExperienceStatus, HEIGHTMAP_MOTION_BLOCKING, LOG_LEVEL_ERROR, LOG_LEVEL_INFO, LOG_LEVEL_WARN, Location, PERMISSION_DEFAULT_EVERYONE, PERMISSION_DEFAULT_NOBODY, PERMISSION_DEFAULT_NOT_OP, PERMISSION_DEFAULT_OP_LEVEL_1, Player, RegistryEntry, SOCKET_KIND_TCP, STATUS_BAD_HANDLE, STATUS_NOT_FOUND, STATUS_DENIED, STATUS_STALE_HANDLE, STATUS_WRONG_SCOPE, ServerCtx, VIRTUAL_KIND_BOSS_BAR, VIRTUAL_KIND_SCOREBOARD, VIRTUAL_KIND_TAB_LIST, Vec3, World, Abilities as ServerAbilities, Uuid as ServerUuid}
 import calcite.abi
 import calcite.kit.{IoResult, Request, arg_spec, command_spec, from_bytes, to_bytes}
 import jrt.access_lists.{OPERATORS, changed, whose}
 import jrt.bag_host.{BagHost}
-import jrt.outside.{Abilities, Border, CommandSpec, EntityInfo, Experience, FileError, FileInfo, Granted, Place, SocketNews, TitleTimes, Uuid, WorldInfo}
+import jrt.bodies.{Waiting}
+import jrt.outside.{Abilities, Border, CommandSpec, EntityInfo, Experience, FileError, FileInfo, Granted, Place, SocketNews, SqlAsk, TitleTimes, Uuid, WorldInfo}
 import jrt.waits.{HttpAnswer, HttpAsk, HttpFailure, HttpHeader, HttpResult}
 import jrt.wire.{component_bytes}
 import std.nbt.{Tag}
@@ -21,6 +22,9 @@ import std.nbt.{Tag}
 pub const HTTP_CALLBACK: u32 = 1
 /// What comes of a TCP connection.
 pub const SOCKET_CALLBACK: u32 = 2
+
+/// Every server has this one. A plugin that makes sure of it gets on, and one that writes there is refused.
+const LOGS_FOLDER: str = "logs"
 
 /// The file bStats reads its settings from, in a folder every plugin with bStats shares. The plugin
 /// can't reach that folder, and this answers in its place: bStats is off. Its report describes the
@@ -60,7 +64,7 @@ pub struct Host {
     root: String = "/server"
     /// The server's time zone, by its name in the tz database. The plugin interface has no call for it yet.
     zone: String = "UTC"
-    token: u64 = 0
+    pub token: u64 = 0
     /// Whether the plugin is loading, when the server takes commands and permissions but has no
     /// worlds or players to ask about.
     loading: bool = false
@@ -94,6 +98,7 @@ pub struct Host {
     own_lines: List<String> = []
     /// What came of each request, by its number. One that never started has a number below zero.
     answers: Map<i64, HttpResult> = Map()
+
     never_started: i64 = 0
     /// What has come of each connection since the plugin last asked.
     sockets: Map<i64, List<SocketNews>> = Map()
@@ -101,6 +106,8 @@ pub struct Host {
     titles: Map<(i64, i64), TitleTimes> = Map()
     /// What the server has refused, so it's only said once.
     refused: Set<String> = Set()
+    /// What the plugin has changed of entities in the event that's going on (CAL-2835).
+    pub waiting: Waiting = Waiting()
 }
 
 impl Host {
@@ -120,6 +127,7 @@ impl Host {
         self.answers_console = false
         self.leaving = none
         self.placing = none
+        self.waiting = Waiting()
         if let ok(now) = self.ctx().server_now_millis() {
             self.clock = now
         }
@@ -389,14 +397,26 @@ impl Host {
         return some(Uuid { most: i64.wrap(s.uuid_most), least: i64.wrap(s.uuid_least) })
     }
 
-    // The token's calls, whichever scope it has: the server checks that itself.
-    fn ctx(self) -> ServerCtx {
+    /// The token's calls, whichever scope it has: the server checks that itself.
+    pub fn ctx(self) -> ServerCtx {
         return ServerCtx { token: self.token }
     }
 
-    // Notes that something outside changed, and says so once if the server refused it. What's about
-    // a player or an entity that's gone does nothing on Paper either, without a word.
-    fn did(mut self, what: String, status: i32) -> bool {
+    /// Has the server do what this call asked of entities so far, so what's read next has it. In an
+    /// event's handler it can't yet.
+    pub fn settle(mut self) {
+        if self.worlds.is_empty() {
+            return
+        }
+        self.waiting.is_later = match self.ctx().world_act(World { raw: self.worlds[0].0 }, "settle", to_bytes(Tag.Compound(LinkedMap()))) {
+            ok(said) => not said.is_empty(),
+            err(_) => true,
+        }
+    }
+
+    /// Notes that something outside changed, and says so once if the server refused it. What's about
+    /// a player or an entity that's gone does nothing on Paper either, without a word.
+    pub fn did(mut self, what: String, status: i32) -> bool {
         if status >= 0 {
             self.made += 1
             return true
@@ -414,13 +434,13 @@ impl Host {
         return if let ok(p) = self.ctx().player_by_uuid(theirs(who)) { some(p) } else { none }
     }
 
-    // A player who's online now, or is just leaving.
-    fn here(self, who: Uuid) -> Player? {
+    /// A player who's online now, or is just leaving.
+    pub fn here(self, who: Uuid) -> Player? {
         let p = self.player(who) else return none
         return if self.leaving == some(who) or abi.player_online(self.token, p.raw) == 1 { some(p) } else { none }
     }
 
-    fn world(self, id: String) -> World? {
+    pub fn world(self, id: String) -> World? {
         let at = self.worlds.position(|w| w.1.id == id) else return none
         return some(World { raw: self.worlds[at].0 })
     }
@@ -517,7 +537,7 @@ impl Host {
     }
 
     pub fn file_info(self, path: String) -> FileInfo? {
-        if path.is_empty() or path == "plugins" or path == BSTATS_FOLDER or path == FASTSTATS_FOLDER {
+        if path.is_empty() or path == "plugins" or path == LOGS_FOLDER or path == BSTATS_FOLDER or path == FASTSTATS_FOLDER {
             return some(FileInfo { is_folder: true, size: 0, modified: self.clock })
         }
         if let text = settings_off(path) {
@@ -571,6 +591,26 @@ impl Host {
         }
         self.made += 1
         return true
+    }
+
+    /// Asks the server's SQLite. `src/plugin/sql_engine.calx` says how the answer is laid out.
+    pub fn sql(mut self, ask: SqlAsk) -> List<u8> ! FileError {
+        var place: String? = some("")
+        match ask {
+            Open(path, _) => if let p = path { place = self.inside(p) },
+            Copy(_, _, path, _) => place = self.inside(path),
+            Attach(_, path, _) => if let p = path { place = self.inside(p) },
+            _ => {},
+        }
+        let at = place else fail self.outside()
+        match asked(self.ctx(), ask, at) {
+            ok(bytes) => {
+                self.made += 1
+                return bytes
+            },
+            // It isn't open any more.
+            err(e) => fail if e.code == STATUS_BAD_HANDLE { FileError.Missing } else { self.file_error(e) },
+        }
     }
 
     // The web.
@@ -725,7 +765,9 @@ impl Host {
         }
         let ok(e) = self.ctx().entity_by_uuid(theirs(who)) else return false
         let code = abi.entity_teleport(self.token, e.raw, at.encode())
-        return self.did("a teleport", code)
+        let is_done = self.did("a teleport", code)
+        self.settle()
+        return is_done
     }
 
     pub fn game_mode(self, who: Uuid) -> i32 {
@@ -929,17 +971,31 @@ impl Host {
         return self.described(e, s, none)
     }
 
+    // The health an entity will have once the call's over, if the plugin changed it.
+    fn health_of(self, s: EntitySnapshot) -> f32 {
+        let who = Uuid { most: i64.wrap(s.uuid_most), least: i64.wrap(s.uuid_least) }
+        let waits = self.waiting.saved.find(who.text()) else return s.health
+        return if let h = (waits.get("Health") ?? Tag.End).as_float() { f32.nearest(h) } else { s.health }
+    }
+
+    /// What a snapshot says of an entity of the type `kind` in `world`.
+    pub fn info_of(self, s: EntitySnapshot, kind: String, world: String) -> EntityInfo {
+        let place = Place { world: world.copy(), x: s.x, y: s.y, z: s.z, yaw: s.yaw, pitch: s.pitch }
+        // A player's own number isn't in their handle.
+        let number = if kind == "minecraft:player" { 0 } else { i32.wrap(i64.wrap(s.entity & 0xFFFFFFFF)) }
+        return EntityInfo { kind: kind.copy(), number: number, place: place, velocity: (s.vx, s.vy, s.vz), living: s.flags & 64 != 0, health: self.health_of(s), on_ground: s.flags & 1 != 0, sneaking: s.flags & 2 != 0, sprinting: s.flags & 4 != 0 }
+    }
+
     fn described(self, e: Entity, s: EntitySnapshot, seen: Place?) -> EntityInfo? {
         let ok(kind) = self.ctx().id_name(RegistryEntry { raw: s.kind }) else return none
-        var place = Place { world: "", x: s.x, y: s.y, z: s.z, yaw: s.yaw, pitch: s.pitch }
         if let p = seen {
-            place = p.copy()
-        } else {
-            let ok(w) = self.ctx().entity_world(e) else return none
-            let world = self.world_of(w.raw) else return none
-            place.world = world
+            var info = self.info_of(s, kind, p.world)
+            info.place = p.copy()
+            return some(info)
         }
-        return some(EntityInfo { kind: kind, place: place, velocity: (s.vx, s.vy, s.vz), living: s.flags & 64 != 0, health: s.health, on_ground: s.flags & 1 != 0, sneaking: s.flags & 2 != 0, sprinting: s.flags & 4 != 0 })
+        let ok(w) = self.ctx().entity_world(e) else return none
+        let world = self.world_of(w.raw) else return none
+        return some(self.info_of(s, kind, world))
     }
 
     // Worlds.
@@ -1135,7 +1191,7 @@ impl Host {
     }
 }
 
-fn ours(id: ServerUuid) -> Uuid {
+pub fn ours(id: ServerUuid) -> Uuid {
     return Uuid { most: i64.wrap(id.most), least: i64.wrap(id.least) }
 }
 
@@ -1150,7 +1206,7 @@ fn uuid_in(text: String) -> Uuid? {
     return some(Uuid { most: i64.wrap(most), least: i64.wrap(least) })
 }
 
-fn theirs(id: Uuid) -> ServerUuid {
+pub fn theirs(id: Uuid) -> ServerUuid {
     return ServerUuid { most: u64.wrap(id.most), least: u64.wrap(id.least) }
 }
 
@@ -1188,4 +1244,21 @@ fn member(tag: Tag, name: str) -> Tag {
         }
     }
     return Tag.End
+}
+
+// `at` is the ask's file, by its place in the data folder.
+fn asked(ctx: ServerCtx, ask: SqlAsk, at: String) -> List<u8> ! AbiError {
+    match ask {
+        Open(_, flags) => return try ctx.database_open(at, u32.wrap(flags)),
+        Close(id) => return try ctx.database_close(id),
+        Run(id, text) => return try ctx.database_run(id, text),
+        Prepare(id, text) => return try ctx.database_prepare(id, text),
+        Step(id, values, most) => return try ctx.database_step(id, values != none, values.copy() ?? [], most),
+        Reset(id, finish) => return try ctx.database_reset(id, finish),
+        Set(id, what, value) => return try ctx.database_set(id, what, value),
+        Columns(id) => return try ctx.database_columns(id),
+        Copy(id, name, _, restore) => return try ctx.database_copy(id, name, at, restore),
+        // The server takes the path of an `ATTACH` for one in the data folder.
+        Attach(id, _, name) => return try ctx.database_run(id, "ATTACH DATABASE '{if at.is_empty() { String(":memory:") } else { at.replace("'", "''") }}' AS '{name.replace("'", "''")}'".to_bytes()),
+    }
 }

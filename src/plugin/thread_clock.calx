@@ -1,0 +1,82 @@
+/// The clock plugin calls are timed on (CAL-3082, D2644): the monotonic clock, which stands still while
+/// the machine holds the calling thread back, in line for a processor or by the CPU quota of the
+/// container it's in. Every limit on a call's time goes by it, so none counts that against a plugin.
+/// A thread that sleeps, or waits on a lock or a file, isn't held back, and its clock goes on.
+///
+/// Linux says how long a thread has waited, in its `schedstat`. Reading that takes microseconds, so
+/// it's read only once a thread has been off its processor for `HELD_BACK_NS` since the last time:
+/// as a call that long ends or is about to be stopped, and as one begins, so a later reading has
+/// nothing from before it. Whether it has been comes from its CPU time, which is asked for once in
+/// that time at most, so up to twice as much can be missed. The clock steps back as it's read, so its
+/// times mean something only next to one another, on one thread. Elsewhere nothing's read, and it's the
+/// monotonic clock.
+module plugin.thread_clock
+
+import server.cpu_probe.{probes, sched_of, thread_ready, thread_sched}
+
+/// How long a thread is off its processor before its waits are read again. A call shorter than that
+/// can't have been held back for longer.
+pub const HELD_BACK_NS: u64 = 1000000
+
+extern "C" fn cx_clock_thread_cpu_ns() -> u64
+extern "C" fn calcite_call_clock_ns() -> u64
+extern "C" fn calcite_waits_looked(least: u64) -> i32
+extern "C" fn calcite_waits_due(cpu: u64, least: u64) -> i32
+extern "C" fn calcite_waits_read(cpu: u64, wait: u64) -> i32
+
+/// The time now, in nanoseconds.
+pub fn call_clock_ns() -> u64 {
+    return unsafe { calcite_call_clock_ns() }
+}
+
+/// Takes what the machine has held the calling thread back off its clock, where the thread has been
+/// off its processor for `HELD_BACK_NS` since that was last done: whether the clock stepped back.
+pub fn leave_out_waits() -> bool {
+    if not probes() or unsafe { calcite_waits_looked(HELD_BACK_NS) } != 0 { return false }
+    return leave_out_waits_at(unsafe { cx_clock_thread_cpu_ns() })
+}
+
+/// `leave_out_waits` where `cpu` is the thread's CPU time, just read.
+pub fn leave_out_waits_at(cpu: u64) -> bool {
+    if not probes() { return false }
+    var at = cpu
+    var moved = false
+    // The kernel often gives the processor to another thread as a call into it ends, this reading's
+    // too. A wait from there isn't in what was read, so that's read again.
+    while unsafe { calcite_waits_due(at, HELD_BACK_NS) } != 0 {
+        let wait = if let s = thread_sched() { s.wait_ns } else { 0u64 }
+        if unsafe { calcite_waits_read(at, wait) } != 0 { moved = true }
+        at = unsafe { cx_clock_thread_cpu_ns() }
+    }
+    return moved
+}
+
+/// The time now, for something that begins on this thread: what the machine held it back for till now
+/// is off the clock first, so `call_time_since` doesn't take it off what comes after.
+pub fn call_begins_ns() -> u64 {
+    _ = leave_out_waits()
+    return call_clock_ns()
+}
+
+/// How long a call that began at `began` on this thread has taken, what the machine held it back for
+/// left out.
+pub fn call_time_since(began: u64) -> u64 {
+    let ns = call_clock_ns().saturating_sub(began)
+    if ns < HELD_BACK_NS or not leave_out_waits() { return ns }
+    return call_clock_ns().saturating_sub(began)
+}
+
+/// What the thread `tid` of this process has waited for a processor so far, 0 where the system can't
+/// say. The watchdog asks it for a call that's over on its thread's clock.
+@export_c("calcite_thread_waited_ns")
+pub fn thread_waited_ns(tid: i32) -> u64 {
+    if tid <= 0 { return 0 }
+    return if let s = sched_of(tid) { s.wait_ns } else { 0u64 }
+}
+
+/// 1 where the thread `tid` of this process could run now, on a processor or in line for one, and 0
+/// where it sleeps or waits on something, or the system can't say.
+@export_c("calcite_thread_can_run")
+pub fn thread_can_run(tid: i32) -> i32 {
+    return if tid > 0 and thread_ready(tid) { 1 } else { 0 }
+}

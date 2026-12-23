@@ -884,29 +884,35 @@ impl Flow {
         }
         self.goes(p, i, v, to)
         if kind == Holds.Any {
-            if let one = self.object_value(p, i, v) {
-                self.add(to, one)
+            for one in self.object_values(p, i, v) {
+                self.add(to, one.copy())
             }
         }
     }
 
-    // What an object is as a value, or none for one whose place has values itself.
-    fn object_value(self, p: Program, i: usize, v: Val) -> Value? {
+    // What an object is as a value, and none for one whose place has values itself. There can be several:
+    // a method's variables share their places where they aren't needed at the same time, so one place can
+    // have the server and then what was thrown.
+    fn object_values(self, p: Program, i: usize, v: Val) -> List<Value> {
         if val_kind(v) != Kind.R or v == Val.Null {
-            return none
+            return []
         }
         if let Temp(t, _) = v {
             if let New(name) = self.defs[usize.wrap(t)] {
-                let made = p.class_ids.get(name) else return none
-                return some(Value.Exact(made))
+                let made = p.class_ids.get(name) else return []
+                return [Value.Exact(made)]
             }
         }
-        let name = self.type_of(p, i, v, 0)
-        if name.starts_with("[") or holds_class(name) != Holds.Nothing {
-            return none
+        var out: List<Value> = []
+        for name in self.types_of(p, i, v, 0) {
+            if name.starts_with("[") or holds_class(name) != Holds.Nothing {
+                continue
+            }
+            if let id = p.class_ids.get(name) {
+                out.push(Value.Kin(id))
+            }
         }
-        let id = p.class_ids.get(name) else return none
-        return some(Value.Kin(id))
+        return out
     }
 
     // The place of what a function takes as its `n`th.
@@ -1200,9 +1206,12 @@ impl Flow {
             let there = self.place(p, i, v)
             var at = there
             if n >= extra and holds(sig.params[n - extra]) == Holds.Any {
-                if let one = self.object_value(p, i, v) {
+                let all = self.object_values(p, i, v)
+                if not all.is_empty() {
                     let made = self.node()
-                    self.add(made, one)
+                    for one in all {
+                        self.add(made, one.copy())
+                    }
                     at = some(made)
                 }
             }
@@ -1229,7 +1238,7 @@ impl Flow {
                     }
                 },
                 Nothing => {
-                    if let one = self.object_value(p, i, v) {
+                    for one in self.object_values(p, i, v) {
                         self.give_library(p, one)
                     }
                 },
@@ -1408,7 +1417,7 @@ impl Flow {
 
     // The class of a `TypeToken`, whose signature has what it stands for, or any of them.
     fn token_at(mut self, p: Program, i: usize, v: Val, to: usize) {
-        if let one = self.object_value(p, i, v) {
+        for one in self.object_values(p, i, v) {
             if let Exact(c) = one {
                 self.add(to, Value.Class(c))
                 return
@@ -1731,6 +1740,16 @@ impl Flow {
                 if m.name.starts_with("load") {
                     self.site(Asks.Service, first, none, none, where_at)
                     return true
+                }
+            },
+            "java/sql/DriverManager" => {
+                // It looks for drivers as a service the first time somebody asks for one.
+                if m.name.starts_with("getConnection") or m.name.starts_with("getDriver") or m.name == "drivers" {
+                    if let driver = p.class_ids.get("java/sql/Driver") {
+                        let made = self.node()
+                        self.add(made, Value.Class(driver))
+                        self.site(Asks.Service, some(made), none, none, where_at)
+                    }
                 }
             },
             _ => {},
@@ -2612,6 +2631,37 @@ impl Flow {
             Local(n, _) => return self.type_of_local(p, i, n, depth),
             _ => return object,
         }
+    }
+
+    // Every type a value can be of, where it's a variable's place that several share.
+    fn types_of(self, p: Program, i: usize, v: Val, depth: i32) -> List<String> {
+        if let Temp(t, _) = v {
+            if let Copy(x) = self.defs[usize.wrap(t)] {
+                if depth <= 8 {
+                    return self.types_of(p, i, x, depth + 1)
+                }
+            }
+        }
+        let Local(n, _) = v else return [self.type_of(p, i, v, depth)]
+        let one = self.type_of_local(p, i, n, depth)
+        if one != "java/lang/Object" or depth > 8 {
+            return [one]
+        }
+        var out: List<String> = []
+        for b in p.functions[i].body.blocks {
+            for s in b.stmts {
+                let SetLocal(to, x) = s.op else continue
+                if to != n or x == Val.Null or val_kind(x) != Kind.R {
+                    continue
+                }
+                for name in self.types_of(p, i, x, depth + 1) {
+                    if not out.contains(name) {
+                        out.push(name.copy())
+                    }
+                }
+            }
+        }
+        return out
     }
 
     fn type_of_local(self, p: Program, i: usize, n: i32, depth: i32) -> String {

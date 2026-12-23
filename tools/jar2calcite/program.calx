@@ -1,6 +1,6 @@
 module tools.jar2calcite.program
 
-import tools.jar2calcite.classfile.{ACC_ABSTRACT, ACC_PRIVATE, ACC_PUBLIC, ACC_STATIC, ClassFile, Member, signature}
+import tools.jar2calcite.classfile.{ACC_ABSTRACT, ACC_NATIVE, ACC_PRIVATE, ACC_PUBLIC, ACC_STATIC, ClassFile, Member, signature}
 import tools.jar2calcite.ir.{Body, CallKind, Kind, Lambda, kind_of, translate, unsupported}
 import tools.jar2calcite.library.{Bringer, Lib, LibFn, word_parts}
 import tools.jar2calcite.loaders.{Found, Source, World, shown_text}
@@ -133,6 +133,8 @@ pub struct Reflected {
     pub set_up: SortedMap<i32, bool> = SortedMap()
     /// Classes that aren't here and that Paper has, so looking for one finds it.
     pub elsewhere: SortedMap<i32, bool> = SortedMap()
+    /// The plugin's classes that a configuration keeps objects of: see `saved.calx`.
+    pub in_configs: SortedMap<i32, SavedClass> = SortedMap()
     /// What of a class file the plugin can ask for.
     pub wants_signatures: bool = false
     pub wants_annotations: bool = false
@@ -147,6 +149,25 @@ pub struct Reflected {
     pub missed: SortedMap<String, (String, bool)> = SortedMap()
     /// Whether what's being decided now is for a library's code.
     pub in_library: bool = false
+}
+
+/// What `jrt.serialization` is told of a class that a configuration keeps objects of.
+pub struct SavedClass {
+    /// What `@SerializableAs` says, if anything.
+    pub name: String = ""
+    /// The class that makes them, as `@DelegateDeserialization` says, or -1.
+    pub delegate: i32 = -1
+    pub ways: List<SavedWay> = []
+}
+
+/// What makes an object again from what was kept of it.
+pub struct SavedWay {
+    /// Its number for reflection, or -1 where Bukkit finds it and can't call it, and why it can't.
+    pub code: i32 = -1
+    pub trouble: String = ""
+    pub is_constructor: bool
+    /// As Java's `toString` has it, for the log.
+    pub shown: String
 }
 
 /// A method or constructor reflection can call, or a static field of the library's it can read.
@@ -237,6 +258,8 @@ pub struct Program {
     lambda_queue: List<usize> = []
     /// Whether every class it starts with is linked, so a new one can be too.
     is_linked: bool = false
+    /// The classes in jars that the library has methods of: see `found_in`.
+    helped: Set<String> = Set()
     /// Why a class's library couldn't be got, which stops it all.
     trouble: String = ""
 }
@@ -259,6 +282,12 @@ pub fn begin(lib: own Lib, world: own World, mains: List<String>) -> Program ! S
         virtual_ids: Map(),
         lambda_ids: Map(),
         queue: [],
+    }
+    for (key, _) in p.lib.functions {
+        let owner = key[..key.find(".") ?? 0].copy()
+        if not p.lib.by_name.contains(owner) {
+            p.helped.insert(owner)
+        }
     }
     try p.add_classes()
     for c in p.lib.classes {
@@ -503,6 +532,15 @@ impl Program {
                 }
                 return none
             },
+        }
+    }
+
+    /// Opens the libraries of Paper's that provide `service`.
+    pub fn open_offers(mut self, service: String) {
+        if let err(e) = self.world.open_offers(service) {
+            if self.trouble.is_empty() {
+                self.trouble = "{e}"
+            }
         }
     }
 
@@ -865,13 +903,19 @@ impl Program {
         self.use_by_name("{f.module_name}.{f.name}")
     }
 
-    // The same for one by `module.function`, as what the generated code calls itself.
-    fn use_by_name(mut self, name: String) {
+    /// The same for one by `module.function`, as what the generated code calls itself.
+    pub fn use_by_name(mut self, name: String) {
         if let node = self.lib.reach.place(name) {
             if node >= self.used.len() or not self.used[node] {
                 self.follow_library([node])
             }
         }
+    }
+
+    /// Whether the plugin gets to the library's `module.function`.
+    pub fn uses(self, name: String) -> bool {
+        let node = self.lib.reach.place(name) else return false
+        return node < self.used.len() and self.used[node]
     }
 
     fn follow_library(mut self, nodes: List<usize>) {
@@ -1092,6 +1136,13 @@ impl Program {
         let c = usize.wrap(class)
         match self.classes[c].origin {
             Plugin(k) => {
+                // The library can have a method of a class that's in a jar: a native one, which has no code
+                // there, or one that only gets the native library ready.
+                if self.helped.contains(self.files[k].name) {
+                    if let f = self.lib.functions.find("{self.files[k].name}.{name}{desc}") {
+                        return Target.Library(f.copy())
+                    }
+                }
                 if let m = self.files[k].find_method(name, desc) {
                     if self.files[k].methods[m].code != none {
                         return Target.Function(method_key(k, m))
@@ -1259,6 +1310,11 @@ impl Program {
     // A class's static fields are set up when it's first used: when one is made, or a static method
     // or field of its own is reached. What it extends is set up before it, and so are its interfaces
     // that have a default method.
+
+    /// Whether the plugin can get Java to load `class` itself.
+    pub fn loads(self, class: i32) -> bool {
+        return self.classes[usize.wrap(class)].made or self.needs_setup.contains(class) or self.named.contains(class)
+    }
 
     // The class's own method for that, by `method_key`.
     fn own_setup(self, class: i32) -> usize? {
@@ -1683,10 +1739,15 @@ impl Program {
         }
     }
 
-    // Whether `class` or anything above it has the method, even one that's abstract there.
+    // Whether `class` or anything above it has the method, even one that's abstract there. A native one
+    // has no code in a jar, so it's only there if the library has it.
     fn is_declared(self, class: i32, name: String, desc: String) -> bool {
         return self.classes[usize.wrap(class)].above.any(|up| match self.classes[usize.wrap(up)].origin {
-            Plugin(k) => self.files[k].find_method(name, desc) != none,
+            Plugin(k) => if let m = self.files[k].find_method(name, desc) {
+                self.files[k].methods[m].flags & ACC_NATIVE == 0 or not is_nothing(self.found_in(up, name, desc))
+            } else {
+                false
+            },
             _ => not is_nothing(self.found_in(up, name, desc)),
         })
     }

@@ -1,0 +1,1084 @@
+module jrt.mysql
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.classes.{MYSQL_BLOB, CJ_COMMUNICATIONS_EXCEPTION, MYSQL_COMMUNICATIONS_EXCEPTION, CONNECT_EXCEPTION, MYSQL_CONNECTION, MYSQL_FACTS, MYSQL_SAVEPOINT, MYSQL_STATEMENT, MYSQL_TRUNCATION, MYSQL_PREPARED, PROPERTIES, MYSQL_INTERRUPTED, MYSQL_ROLLED_BACK, SQLEXCEPTION, SQLFEATURE_NOT_SUPPORTED_EXCEPTION, SQLINTEGRITY_CONSTRAINT_VIOLATION_EXCEPTION, SQLNON_TRANSIENT_CONNECTION_EXCEPTION, SQLSYNTAX_ERROR_EXCEPTION}
+import jrt.charsets.{new_byte_array}
+import jrt.data.{Data}
+import jrt.jobs.{NEVER, pause, until}
+import jrt.mysql_parts.{Asks, Part, split}
+import jrt.mysql_talk.{Answer, Failure, Login, Move, PLAIN_BACKSLASHES, Talk}
+import jrt.properties
+import jrt.sql.{init_code_cause, sql_error}
+import jrt.throwable.{init_both}
+import jrt.vm.{Vm, Want}
+import jrt.waits.{TALK_FRAME}
+import std.url.{decode}
+
+// MySQL's driver, by the names of the one Paper has. That one is under the GPL, so it can't be translated
+// into a plugin, and this isn't made from it: it's written from MySQL's documentation of the protocol and
+// of the driver's settings, and from what Paper says when a plugin connects. `jrt.mysql_talk` has the
+// protocol, and `jrt.mysql_results` what a query gives.
+//
+// Statements go to the server as text, with their parameters written into them, as they do with the
+// driver's own settings. It has no TLS, no streaming and no stored procedures' results by name.
+
+// A connection's references: the address it was given, its properties, its database's name, and why it's
+// over, once it is.
+const ADDRESS: usize = 0
+const INFO: usize = 1
+const CATALOG: usize = 2
+const WHY: usize = 3
+// Its numbers: the socket's at the host, whether it's closed, whether each statement is a transaction of its
+// own, whether it only reads, how long it waits for an answer, how many savepoints it has made, when
+// something last went out and came in, and whether something came that nobody has looked at yet.
+const SOCKET: usize = 0
+const IS_CLOSED: usize = 1
+const COMMITS: usize = 2
+const ONLY_READS: usize = 3
+const LIMIT: usize = 4
+const SAVES: usize = 5
+const SENT: usize = 6
+const HEARD: usize = 7
+const HAS_NEWS: usize = 8
+
+/// What the server takes of a write at once.
+const MOST: usize = 1048576
+
+const LINK_FAILED: str = "08S01"
+const NOT_MADE: str = "08001"
+const NOT_OPEN: str = "08003"
+const WRONG_USE: str = "S1009"
+
+const START: str = "jdbc:mysql:"
+
+// Addresses.
+
+/// What an address says: where the server is, the database, and the settings, which come before those in
+/// the `Properties`.
+struct Address {
+    host: String
+    port: i32
+    database: String
+    settings: List<(String, String)>
+}
+
+// `jdbc:mysql://host:port/database?key=value&key=value`, or none for an address that isn't MySQL's. Of
+// several servers it's the first.
+fn address_of(url: String) -> Address? {
+    if not url.starts_with(START) {
+        return none
+    }
+    var rest = url[START.len()..].copy()
+    for kind in ["loadbalance:", "replication:", "failover:"] {
+        rest = rest.trim_prefix(kind).copy()
+    }
+    if not rest.starts_with("//") {
+        return none
+    }
+    rest = rest[2..].copy()
+    var settings: List<(String, String)> = []
+    if let (before, query) = rest.split_once("?") {
+        for part in query.split("&") {
+            let (key, value) = part.split_once("=") ?? (part.copy(), String())
+            if not key.is_empty() {
+                settings.push((decode(key), decode(value)))
+            }
+        }
+        rest = before.copy()
+    }
+    let (servers, database) = rest.split_once("/") ?? (rest.copy(), String())
+    var place = servers[..servers.find(",") ?? servers.len()].copy()
+    if let at = place.find_last("@") {
+        let (user, password) = place[..at].split_once(":") ?? (place[..at].copy(), String())
+        settings.push(("user", decode(user)))
+        settings.push(("password", decode(password)))
+        place = place[at + 1..].copy()
+    }
+    var host = place.copy()
+    var port = 3306
+    if place.starts_with("[") {
+        let end = place.find("]") else { return none }
+        host = place[1..end].copy()
+        place = place[end + 1..].copy()
+    }
+    if let (name, number) = place.split_once(":") {
+        let digits: String = if number.is_empty() { "3306" } else { number.copy() }
+        let given = i32.parse(digits) else return none
+        port = given
+        host = if name.is_empty() { host } else { name.copy() }
+    }
+    return some(Address { host: if host.is_empty() { "localhost" } else { host }, port: port, database: decode(database), settings: settings })
+}
+
+/// The address with its settings in a `Properties` that's the connection's own.
+fn settings_of(vm: mut Vm, address: Address, info: Ref) -> Ref ! Thrown {
+    let all = vm.new_object(PROPERTIES)
+    try properties.init(mut vm, all)
+    for (key, value) in address.settings {
+        let name = vm.new_text(key.copy())
+        let text = vm.new_text(value.copy())
+        _ = try properties.set_property(mut vm, all, name, text)
+    }
+    if info != NULL {
+        for (name, text) in try properties.texts_in(mut vm, info) {
+            _ = try properties.set_property(mut vm, all, name, text)
+        }
+    }
+    return all
+}
+
+pub fn setting(vm: mut Vm, info: Ref, key: str) -> String ! Thrown {
+    let name = vm.new_text(String(key))
+    let value = try properties.get_property(mut vm, info, name)
+    return if value == NULL { String() } else { try vm.text(value) }
+}
+
+fn is_on(text: String, other: bool) -> bool {
+    return match text.to_lower_root() {
+        "" => other,
+        "true" | "yes" => true,
+        _ => false,
+    }
+}
+
+/// Whether the settings take only an encrypted connection. With others it's encrypted if the server can,
+/// and goes on in the clear if not.
+fn has_to_encrypt(vm: mut Vm, info: Ref) -> bool ! Thrown {
+    let mode = (try setting(mut vm, info, "sslMode")).to_upper_root()
+    if not mode.is_empty() {
+        return mode != "PREFERRED" and mode != "DISABLED"
+    }
+    if not is_on(try setting(mut vm, info, "useSSL"), true) {
+        return false
+    }
+    return is_on(try setting(mut vm, info, "requireSSL"), false) or is_on(try setting(mut vm, info, "verifyServerCertificate"), false)
+}
+
+// The driver.
+
+//@ com/mysql/cj/jdbc/NonRegisteringDriver.<init>()V
+//@ com/mysql/cj/jdbc/Driver.<init>()V
+pub fn driver_init(vm: Vm, this: Ref) ! Thrown {
+    try vm.not_null(this)
+}
+
+//@ com/mysql/cj/jdbc/NonRegisteringDriver.acceptsURL(Ljava/lang/String;)Z
+pub fn accepts(vm: mut Vm, _this: Ref, url: Ref) -> bool ! Thrown {
+    if url == NULL {
+        fail sql_error(mut vm, SQLEXCEPTION, "Parameter \"url\" can not be null", "08001")
+    }
+    return address_of(try vm.text(url)) != none
+}
+
+//@ com/mysql/cj/jdbc/NonRegisteringDriver.getMajorVersion()I
+//@ com/mysql/cj/jdbc/DatabaseMetaData.getDriverMajorVersion()I
+pub fn major(_this: Ref) -> i32 {
+    return 9
+}
+
+//@ com/mysql/cj/jdbc/NonRegisteringDriver.getMinorVersion()I
+//@ com/mysql/cj/jdbc/DatabaseMetaData.getDriverMinorVersion()I
+pub fn minor(_this: Ref) -> i32 {
+    return 0
+}
+
+//@ com/mysql/cj/jdbc/NonRegisteringDriver.jdbcCompliant()Z
+pub fn is_compliant(_this: Ref) -> bool {
+    return false
+}
+
+//@ com/mysql/cj/jdbc/NonRegisteringDriver.connect(Ljava/lang/String;Ljava/util/Properties;)Ljava/sql/Connection;
+//~ pausable
+pub fn connect(vm: mut Vm, _this: Ref, url: Ref, info: Ref) -> Ref ! Thrown {
+    if let f = vm.back_to(TALK_FRAME) {
+        let c = f.refs[0]
+        if let err(e) = log_in(mut vm, c) {
+            fail vm.leave(e, TALK_FRAME, [c], [])
+        }
+        return c
+    }
+    if url == NULL {
+        fail sql_error(mut vm, SQLEXCEPTION, "Parameter \"url\" can not be null", "08001")
+    }
+    let address = address_of(try vm.text(url)) else return NULL
+    let settings = try settings_of(mut vm, address, info)
+    if try has_to_encrypt(mut vm, settings) {
+        fail sql_error(mut vm, SQLNON_TRANSIENT_CONNECTION_EXCEPTION, "Calcite can't encrypt a connection to a database yet, and the settings ask for it with sslMode or requireSSL", LINK_FAILED)
+    }
+    let has_no_tls = (try setting(mut vm, settings, "sslMode")).to_upper_root() == "DISABLED" or not is_on(try setting(mut vm, settings, "useSSL"), true)
+    let c = vm.new_object(MYSQL_CONNECTION)
+    let name = vm.new_text(address.database.copy())
+    vm.put_r(c, ADDRESS, url)
+    vm.put_r(c, INFO, settings)
+    vm.put_r(c, CATALOG, name)
+    vm.put_i(c, COMMITS, 1)
+    let limit = i64.parse(try setting(mut vm, settings, "socketTimeout")) ?? 0
+    vm.put_l(c, LIMIT, limit)
+    var seed: List<u8> = []
+    while seed.len() < 20 {
+        seed.push(u8.wrap(vm.host.random_bits() >> 24))
+    }
+    let login = Login {
+        user: try setting(mut vm, settings, "user"),
+        password: try setting(mut vm, settings, "password"),
+        database: address.database.copy(),
+        counts_changed: is_on(try setting(mut vm, settings, "useAffectedRows"), false),
+        many_statements: is_on(try setting(mut vm, settings, "allowMultiQueries"), false),
+        // Without TLS switched off, the driver on Paper would send the password through that, to a server
+        // whose certificate it doesn't check either.
+        takes_key: is_on(try setting(mut vm, settings, "allowPublicKeyRetrieval"), false) or not has_no_tls,
+        seed: seed,
+    }
+    vm.set_data(c, Data.MySql(Box(Part.Line(Talk.new(login)))))
+    let socket = vm.host.socket_open(if address.host.contains(":") { "[{address.host}]:{address.port}" } else { "{address.host}:{address.port}" })
+    vm.put_l(c, SOCKET, socket)
+    if let err(e) = log_in(mut vm, c) {
+        fail vm.leave(e, TALK_FRAME, [c], [])
+    }
+    return c
+}
+
+// Waits until the server has said yes, and sets the connection up.
+//~ pausable
+fn log_in(vm: mut Vm, c: Ref) ! Thrown {
+    try converse(mut vm, c)
+    for a in taken(mut vm, c) {
+        if let Failed(f) = a {
+            vm.host.socket_close(vm.peek_l(c, SOCKET))
+            vm.put_i(c, IS_CLOSED, 1)
+            fail refused(mut vm, f)
+        }
+    }
+}
+
+// Talking.
+
+/// Asks the server `sql`, and gives its answers. The first that failed is thrown as an exception.
+//~ pausable
+pub fn ask(vm: mut Vm, c: Ref, sql: String) -> List<Answer> ! Thrown {
+    try answer(mut vm, c, Question.Statement(sql.copy()))
+    let all = taken(mut vm, c)
+    for a in all {
+        if let Failed(f) = a {
+            fail refused(mut vm, f)
+        }
+    }
+    return all
+}
+
+/// Asks several statements at once, and gives how many rows each changed, or none where it failed, and
+/// the exception for the first that did.
+//~ pausable
+pub fn ask_all(vm: mut Vm, c: Ref, all: List<String>) -> (List<i64?>, List<Answer>, Ref) ! Thrown {
+    try answer(mut vm, c, Question.Several(all.copy()))
+    var why = NULL
+    let (counts, failure) = counted(vm, c)
+    if let f = failure {
+        let thrown = refused(mut vm, f)
+        why = vm.caught(thrown)
+    }
+    return (counts, taken(mut vm, c), why)
+}
+
+fn counted(vm: Vm, c: Ref) -> (List<i64?>, Failure?) {
+    if let MySql(b) = vm.objects[c.page()].value[c.slot()].data {
+        if let Line(t) = b.value {
+            return t.counts()
+        }
+    }
+    return ([], none)
+}
+
+enum Question {
+    Statement(String)
+    Several(List<String>)
+    Ping
+    Database(String)
+}
+
+// Asks, once whoever else asks has their answer: a connection has one thing under way at a time.
+//~ pausable
+fn answer(vm: mut Vm, c: Ref, what: Question) ! Thrown {
+    var has_asked = false
+    if let f = vm.back_to(TALK_FRAME) {
+        has_asked = f.prims[0] != 0
+    }
+    if not has_asked {
+        try is_open(mut vm, c)
+        let ends = until(mut vm, NEVER)
+        match pause(mut vm, Want { what: "a database's connection that another thread uses", check: is_idle, on: c, until: ends, breaks: false }) {
+            ok(_) => try is_open(mut vm, c),
+            err(e) => fail vm.leave(e, TALK_FRAME, [], [0]),
+        }
+        if let MySql(b) = mut vm.objects[c.page()].value[c.slot()].data {
+            if let Line(t) = mut b.value {
+                match what {
+                    Statement(sql) => t.ask(sql.to_bytes()),
+                    Several(all) => t.ask_all(all),
+                    Ping => t.ping(),
+                    Database(name) => t.use_database(name),
+                }
+            }
+        }
+    }
+    if let err(e) = converse(mut vm, c) {
+        fail vm.leave(e, TALK_FRAME, [], [1])
+    }
+}
+
+fn is_idle(vm: mut Vm, c: Ref, _n: i64) -> bool {
+    vm.touch()
+    if let MySql(b) = vm.objects[c.page()].value[c.slot()].data {
+        if let Line(t) = b.value {
+            return not t.is_busy()
+        }
+    }
+    return true
+}
+
+// Takes over what the host has for it, and says whether there's something new since the last look.
+fn has_news(vm: mut Vm, c: Ref, _n: i64) -> bool {
+    for news in vm.host.socket_news(vm.peek_l(c, SOCKET)) {
+        vm.put_i(c, HAS_NEWS, 1)
+        match news {
+            Opened => {},
+            Came(bytes) => {
+                let now = vm.now_millis()
+                vm.put_l(c, HEARD, now)
+                if let MySql(b) = mut vm.objects[c.page()].value[c.slot()].data {
+                    if let Line(t) = mut b.value {
+                        t.take(bytes)
+                    }
+                }
+            },
+            Ended(why) => {
+                // Of one that never opened, that's all the server says.
+                let words: String = if why == "closed" and vm.peek_l(c, HEARD) == 0 { "Connection refused" } else { why.copy() }
+                let text = vm.new_text(words)
+                vm.put_r(c, WHY, text)
+            },
+        }
+    }
+    return vm.peek_i(c, HAS_NEWS) != 0
+}
+
+fn send(vm: mut Vm, c: Ref, bytes: List<u8>) ! Thrown {
+    let socket = vm.peek_l(c, SOCKET)
+    var from: usize = 0
+    while from < bytes.len() {
+        let end = bytes.len().min(from + MOST)
+        if not vm.host.socket_send(socket, bytes[from..end].copy()) {
+            fail lost(mut vm, c, "the server refused to send")
+        }
+        from = end
+    }
+    let now = vm.now_millis()
+    vm.put_l(c, SENT, now)
+}
+
+fn next_move(vm: mut Vm, c: Ref) -> Move {
+    if let MySql(b) = mut vm.objects[c.page()].value[c.slot()].data {
+        if let Line(t) = mut b.value {
+            return t.go_on()
+        }
+    }
+    return Move.Done
+}
+
+// What the last question came to.
+fn taken(vm: mut Vm, c: Ref) -> List<Answer> {
+    if let MySql(b) = mut vm.objects[c.page()].value[c.slot()].data {
+        if let Line(t) = mut b.value {
+            let all = t.answers.copy()
+            t.answers.clear()
+            return all
+        }
+    }
+    return []
+}
+
+/// Goes on until everything that was asked is answered. All it needs to go on after a wait is in the
+/// connection's `Talk`.
+//~ pausable
+fn converse(vm: mut Vm, c: Ref) ! Thrown {
+    let limit = vm.peek_l(c, LIMIT)
+    loop {
+        match next_move(mut vm, c) {
+            Done => break,
+            Send(bytes) => try send(mut vm, c, bytes),
+            More => {
+                let over = vm.peek_r(c, WHY)
+                if over != NULL {
+                    let text = try vm.text(over)
+                    fail lost(mut vm, c, text)
+                }
+                if not has_news(mut vm, c, 0) and vm.waits.pins > 0 {
+                    fail lost(mut vm, c, "Calcite can't wait for the database here, since the whole server would stop. A scheduled task or another thread can")
+                }
+                let ends = until(mut vm, if limit > 0 { limit * 1000000 } else { NEVER })
+                if not try pause(mut vm, Want { what: "a database's answer", check: has_news, on: c, until: ends, outside: true, breaks: false }) {
+                    fail lost(mut vm, c, "Read timed out")
+                }
+                vm.put_i(c, HAS_NEWS, 0)
+            },
+        }
+    }
+    let why = trouble(vm, c)
+    if not why.is_empty() {
+        vm.host.socket_close(vm.peek_l(c, SOCKET))
+        vm.put_i(c, IS_CLOSED, 1)
+        fail sql_error(mut vm, SQLNON_TRANSIENT_CONNECTION_EXCEPTION, why, NOT_MADE)
+    }
+}
+
+fn trouble(vm: Vm, c: Ref) -> String {
+    if let MySql(b) = vm.objects[c.page()].value[c.slot()].data {
+        if let Line(t) = b.value {
+            return t.broken.copy()
+        }
+    }
+    return String()
+}
+
+// The connection is gone, with what it says of when it last did anything.
+fn lost(vm: mut Vm, c: Ref, why: String) -> Thrown {
+    vm.host.socket_close(vm.peek_l(c, SOCKET))
+    vm.put_i(c, IS_CLOSED, 1)
+    let heard = vm.peek_l(c, HEARD)
+    let since = vm.now_millis() - vm.peek_l(c, SENT)
+    let words: String = if heard == 0 {
+        "The last packet sent successfully to the server was 0 milliseconds ago. The driver has not received any packets from the server."
+    } else {
+        "The last packet successfully received from the server was {vm.now_millis() - heard} milliseconds ago. The last packet sent successfully to the server was {since} milliseconds ago."
+    }
+    let message = vm.new_text("Communications link failure\n\n{words}")
+    let raised = vm.raise(CONNECT_EXCEPTION, why)
+    let socket_error = vm.caught(raised)
+    let inner = vm.new_object(CJ_COMMUNICATIONS_EXCEPTION)
+    init_both(mut vm, inner, message, socket_error)
+    let outer = vm.new_object(MYSQL_COMMUNICATIONS_EXCEPTION)
+    let state = vm.new_text(LINK_FAILED)
+    init_code_cause(mut vm, outer, message, state, 0, inner)
+    return Thrown.Ex(outer)
+}
+
+// The exception for what the server refused, of the class its SQL state says.
+fn refused(vm: mut Vm, f: Failure) -> Thrown {
+    var words = f.words.copy()
+    var class = SQLEXCEPTION
+    if f.code == 1205 or f.state.starts_with("40") {
+        class = MYSQL_ROLLED_BACK
+    } else if f.state.starts_with("08") {
+        class = SQLNON_TRANSIENT_CONNECTION_EXCEPTION
+    } else if f.state.starts_with("22") {
+        class = MYSQL_TRUNCATION
+        words = "Data truncation: {words}"
+    } else if f.state.starts_with("23") {
+        class = SQLINTEGRITY_CONSTRAINT_VIOLATION_EXCEPTION
+    } else if f.state.starts_with("42") {
+        class = SQLSYNTAX_ERROR_EXCEPTION
+    } else if f.state == "70100" {
+        class = MYSQL_INTERRUPTED
+    }
+    let e = vm.new_object(class)
+    let message = vm.new_text(words)
+    let state = vm.new_text(f.state.copy())
+    init_code_cause(mut vm, e, message, state, f.code, NULL)
+    return Thrown.Ex(e)
+}
+
+// The connection.
+
+pub fn is_open(vm: mut Vm, c: Ref) ! Thrown {
+    try vm.not_null(c)
+    if vm.peek_i(c, IS_CLOSED) != 0 {
+        fail sql_error(mut vm, SQLNON_TRANSIENT_CONNECTION_EXCEPTION, "No operations allowed after connection closed.", NOT_OPEN)
+    }
+}
+
+pub fn info_of(vm: Vm, c: Ref) -> Ref {
+    return vm.peek_r(c, INFO)
+}
+
+pub fn catalog_of(vm: Vm, c: Ref) -> Ref {
+    return vm.peek_r(c, CATALOG)
+}
+
+/// Whether a backslash in a text means only itself on this server.
+pub fn has_plain_backslashes(vm: Vm, c: Ref) -> bool {
+    if let MySql(b) = vm.objects[c.page()].value[c.slot()].data {
+        if let Line(t) = b.value {
+            return t.status & PLAIN_BACKSLASHES != 0
+        }
+    }
+    return false
+}
+
+fn version_of(vm: Vm, c: Ref) -> String {
+    if let MySql(b) = vm.objects[c.page()].value[c.slot()].data {
+        if let Line(t) = b.value {
+            return t.version.copy()
+        }
+    }
+    return String()
+}
+
+//@ com/mysql/cj/jdbc/ConnectionImpl.createStatement()Ljava/sql/Statement;
+pub fn statement(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try is_open(mut vm, this)
+    let s = vm.new_object(MYSQL_STATEMENT)
+    vm.put_r(s, 0, this)
+    vm.set_data(s, Data.MySql(Box(Part.Asks(Asks()))))
+    return s
+}
+
+/// How far a result can be gone back in is the same for every kind: all its rows are here.
+//@ com/mysql/cj/jdbc/ConnectionImpl.createStatement(II)Ljava/sql/Statement;
+pub fn statement_of(vm: mut Vm, this: Ref, kind: i32, _changes: i32) -> Ref ! Thrown {
+    let s = try statement(mut vm, this)
+    set_kind(mut vm, s, kind)
+    return s
+}
+
+//@ com/mysql/cj/jdbc/ConnectionImpl.createStatement(III)Ljava/sql/Statement;
+pub fn statement_held(vm: mut Vm, this: Ref, kind: i32, changes: i32, _holds: i32) -> Ref ! Thrown {
+    return try statement_of(mut vm, this, kind, changes)
+}
+
+/// `Statement`'s number for whether its results go back too, which `jrt.mysql_results` reads.
+pub const KIND: usize = 5
+const FORWARD_ONLY: i32 = 1003
+/// Whether it's for generated keys.
+pub const WANTS_KEYS: usize = 6
+
+fn set_kind(vm: mut Vm, s: Ref, kind: i32) {
+    vm.put_i(s, KIND, kind - FORWARD_ONLY)
+}
+
+//@ com/mysql/cj/jdbc/ConnectionImpl.prepareStatement(Ljava/lang/String;)Ljava/sql/PreparedStatement;
+pub fn prepare(vm: mut Vm, this: Ref, sql: Ref) -> Ref ! Thrown {
+    try is_open(mut vm, this)
+    if sql == NULL {
+        fail sql_error(mut vm, SQLEXCEPTION, "SQL String cannot be NULL", WRONG_USE)
+    }
+    let text = try vm.text(sql)
+    if text.is_empty() {
+        fail sql_error(mut vm, SQLEXCEPTION, "SQL String cannot be empty", WRONG_USE)
+    }
+    let s = vm.new_object(MYSQL_PREPARED)
+    vm.put_r(s, 0, this)
+    let pieces = split(text, has_plain_backslashes(vm, this))
+    var values: List<String?> = []
+    for _ in 1..pieces.len() {
+        values.push(none)
+    }
+    vm.set_data(s, Data.MySql(Box(Part.Asks(Asks { pieces: pieces, values: values }))))
+    return s
+}
+
+//@ com/mysql/cj/jdbc/ConnectionImpl.prepareStatement(Ljava/lang/String;I)Ljava/sql/PreparedStatement;
+pub fn prepare_for_keys(vm: mut Vm, this: Ref, sql: Ref, keys: i32) -> Ref ! Thrown {
+    let s = try prepare(mut vm, this, sql)
+    vm.put_i(s, WANTS_KEYS, if keys == 1 { 1 } else { 0 })
+    return s
+}
+
+//@ com/mysql/cj/jdbc/ConnectionImpl.prepareStatement(Ljava/lang/String;[I)Ljava/sql/PreparedStatement;
+//@ com/mysql/cj/jdbc/ConnectionImpl.prepareStatement(Ljava/lang/String;[Ljava/lang/String;)Ljava/sql/PreparedStatement;
+pub fn prepare_for_columns(vm: mut Vm, this: Ref, sql: Ref, columns: Ref) -> Ref ! Thrown {
+    return try prepare_for_keys(mut vm, this, sql, if columns == NULL { 2 } else { 1 })
+}
+
+//@ com/mysql/cj/jdbc/ConnectionImpl.prepareStatement(Ljava/lang/String;II)Ljava/sql/PreparedStatement;
+pub fn prepare_of(vm: mut Vm, this: Ref, sql: Ref, kind: i32, _changes: i32) -> Ref ! Thrown {
+    let s = try prepare(mut vm, this, sql)
+    set_kind(mut vm, s, kind)
+    return s
+}
+
+//@ com/mysql/cj/jdbc/ConnectionImpl.prepareStatement(Ljava/lang/String;III)Ljava/sql/PreparedStatement;
+pub fn prepare_held(vm: mut Vm, this: Ref, sql: Ref, kind: i32, changes: i32, _holds: i32) -> Ref ! Thrown {
+    return try prepare_of(mut vm, this, sql, kind, changes)
+}
+
+//@ com/mysql/cj/jdbc/ConnectionImpl.nativeSQL(Ljava/lang/String;)Ljava/lang/String;
+pub fn native(_this: Ref, sql: Ref) -> Ref {
+    return sql
+}
+
+//@ com/mysql/cj/jdbc/ConnectionImpl.getAutoCommit()Z
+pub fn commits_itself(vm: mut Vm, this: Ref) -> bool ! Thrown {
+    try is_open(mut vm, this)
+    return vm.peek_i(this, COMMITS) != 0
+}
+
+//@ com/mysql/cj/jdbc/ConnectionImpl.setAutoCommit(Z)V
+//~ pausable
+pub fn set_commits_itself(vm: mut Vm, this: Ref, v: bool) ! Thrown {
+    try is_open(mut vm, this)
+    if v != (vm.peek_i(this, COMMITS) != 0) {
+        _ = try ask(mut vm, this, "SET autocommit={if v { 1 } else { 0 }}")
+        vm.put_i(this, COMMITS, if v { 1 } else { 0 })
+    }
+}
+
+//@ com/mysql/cj/jdbc/ConnectionImpl.commit()V
+//~ pausable
+pub fn commit(vm: mut Vm, this: Ref) ! Thrown {
+    try is_open(mut vm, this)
+    if vm.peek_i(this, COMMITS) != 0 {
+        fail sql_error(mut vm, SQLEXCEPTION, "Can't call commit when autocommit=true", NOT_OPEN)
+    }
+    _ = try ask(mut vm, this, "COMMIT")
+}
+
+//@ com/mysql/cj/jdbc/ConnectionImpl.rollback()V
+//~ pausable
+pub fn rollback(vm: mut Vm, this: Ref) ! Thrown {
+    try is_open(mut vm, this)
+    if vm.peek_i(this, COMMITS) != 0 {
+        fail sql_error(mut vm, SQLEXCEPTION, "Can't call rollback when autocommit=true", NOT_OPEN)
+    }
+    _ = try ask(mut vm, this, "ROLLBACK")
+}
+
+//@ com/mysql/cj/jdbc/ConnectionImpl.close()V
+//@ com/mysql/cj/jdbc/ConnectionImpl.abort(Ljava/util/concurrent/Executor;)V
+pub fn close(vm: mut Vm, this: Ref) ! Thrown {
+    try vm.not_null(this)
+    if vm.peek_i(this, IS_CLOSED) != 0 {
+        return
+    }
+    let socket = vm.peek_l(this, SOCKET)
+    vm.put_i(this, IS_CLOSED, 1)
+    if let MySql(b) = mut vm.objects[this.page()].value[this.slot()].data {
+        if let Line(t) = mut b.value {
+            // One that the server doesn't take is over already.
+            _ = vm.host.socket_send(socket, t.quit())
+        }
+    }
+    vm.host.socket_close(socket)
+}
+
+//@ com/mysql/cj/jdbc/ConnectionImpl.isClosed()Z
+pub fn is_closed(vm: Vm, this: Ref) -> bool ! Thrown {
+    return try vm.get_i(this, IS_CLOSED) != 0
+}
+
+/// Asks the server whether it's there, for so many seconds.
+//@ com/mysql/cj/jdbc/ConnectionImpl.isValid(I)Z
+//~ pausable
+pub fn is_valid(vm: mut Vm, this: Ref, seconds: i32) -> bool ! Thrown {
+    try vm.not_null(this)
+    if vm.peek_i(this, IS_CLOSED) != 0 {
+        return false
+    }
+    let limit = vm.peek_l(this, LIMIT)
+    if seconds > 0 {
+        vm.put_l(this, LIMIT, i64(seconds) * 1000)
+    }
+    var why: Thrown? = none
+    if let err(e) = answer(mut vm, this, Question.Ping) {
+        why = some(e)
+    }
+    vm.put_l(this, LIMIT, limit)
+    let e = why else {
+        _ = taken(mut vm, this)
+        return true
+    }
+    _ = try vm.landed(e)
+    return false
+}
+
+//@ com/mysql/cj/jdbc/ConnectionImpl.isReadOnly()Z
+pub fn only_reads(vm: Vm, this: Ref) -> bool ! Thrown {
+    return try vm.get_i(this, ONLY_READS) != 0
+}
+
+//@ com/mysql/cj/jdbc/ConnectionImpl.setReadOnly(Z)V
+//~ pausable
+pub fn set_only_reads(vm: mut Vm, this: Ref, v: bool) ! Thrown {
+    try is_open(mut vm, this)
+    if v != (vm.peek_i(this, ONLY_READS) != 0) {
+        _ = try ask(mut vm, this, "SET SESSION TRANSACTION READ {if v { "ONLY" } else { "WRITE" }}")
+        vm.put_i(this, ONLY_READS, if v { 1 } else { 0 })
+    }
+}
+
+//@ com/mysql/cj/jdbc/ConnectionImpl.getCatalog()Ljava/lang/String;
+pub fn get_catalog(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, CATALOG)
+}
+
+//@ com/mysql/cj/jdbc/ConnectionImpl.setCatalog(Ljava/lang/String;)V
+//~ pausable
+pub fn set_catalog(vm: mut Vm, this: Ref, name: Ref) ! Thrown {
+    try is_open(mut vm, this)
+    if name == NULL {
+        fail sql_error(mut vm, SQLEXCEPTION, "Catalog can not be null", WRONG_USE)
+    }
+    let text = try vm.text(name)
+    try answer(mut vm, this, Question.Database(text))
+    for a in taken(mut vm, this) {
+        if let Failed(f) = a {
+            fail refused(mut vm, f)
+        }
+    }
+    vm.put_r(this, CATALOG, name)
+}
+
+/// MySQL calls a schema a catalog.
+//@ com/mysql/cj/jdbc/ConnectionImpl.getSchema()Ljava/lang/String;
+pub fn get_schema(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try is_open(mut vm, this)
+    return NULL
+}
+
+//@ com/mysql/cj/jdbc/ConnectionImpl.setSchema(Ljava/lang/String;)V
+pub fn set_schema(vm: mut Vm, this: Ref, _name: Ref) ! Thrown {
+    try is_open(mut vm, this)
+}
+
+// The setting's name changed in MySQL 5.7.20 and MariaDB 11.1.
+fn isolation_setting(version: String) -> str {
+    let is_maria = version.contains("MariaDB")
+    let number = version.trim_prefix("5.5.5-")
+    let first = i32.parse(number[..number.find(".") ?? number.len()]) ?? 0
+    return if first >= (if is_maria { 11 } else { 8 }) { "transaction_isolation" } else { "tx_isolation" }
+}
+
+const LEVELS: [(i32, str); 4] = [(1, "READ UNCOMMITTED"), (2, "READ COMMITTED"), (4, "REPEATABLE READ"), (8, "SERIALIZABLE")]
+
+//@ com/mysql/cj/jdbc/ConnectionImpl.getTransactionIsolation()I
+//~ pausable
+pub fn get_isolation(vm: mut Vm, this: Ref) -> i32 ! Thrown {
+    try is_open(mut vm, this)
+    let name = isolation_setting(version_of(vm, this))
+    for a in try ask(mut vm, this, "SELECT @@session.{name}") {
+        if let Rows(r) = a {
+            if not r.rows.is_empty() {
+                // The row is one text, with its length before it.
+                let word = String.from_utf8(r.rows[0][1..].copy()) ?? String()
+                for (level, words) in LEVELS {
+                    if word == words.replace(" ", "-") {
+                        return level
+                    }
+                }
+            }
+        }
+    }
+    fail sql_error(mut vm, SQLEXCEPTION, "Could not retrieve transaction isolation level from server", "S1000")
+}
+
+//@ com/mysql/cj/jdbc/ConnectionImpl.setTransactionIsolation(I)V
+//~ pausable
+pub fn set_isolation(vm: mut Vm, this: Ref, level: i32) ! Thrown {
+    try is_open(mut vm, this)
+    for (number, words) in LEVELS {
+        if number == level {
+            _ = try ask(mut vm, this, "SET SESSION TRANSACTION ISOLATION LEVEL {words}")
+            return
+        }
+    }
+    fail sql_error(mut vm, SQLEXCEPTION, "Unsupported transaction isolation level '{level}'", "S1C00")
+}
+
+/// Results stay open past a commit.
+//@ com/mysql/cj/jdbc/ConnectionImpl.getHoldability()I
+pub fn get_holds(_this: Ref) -> i32 {
+    return 2
+}
+
+//@ com/mysql/cj/jdbc/ConnectionImpl.setHoldability(I)V
+pub fn set_holds(vm: Vm, this: Ref, _holds: i32) ! Thrown {
+    try vm.not_null(this)
+}
+
+//@ com/mysql/cj/jdbc/ConnectionImpl.getNetworkTimeout()I
+pub fn get_limit(vm: mut Vm, this: Ref) -> i32 ! Thrown {
+    try is_open(mut vm, this)
+    return i32.wrap(vm.peek_l(this, LIMIT))
+}
+
+//@ com/mysql/cj/jdbc/ConnectionImpl.setNetworkTimeout(Ljava/util/concurrent/Executor;I)V
+pub fn set_limit(vm: mut Vm, this: Ref, _executor: Ref, millis: i32) ! Thrown {
+    try is_open(mut vm, this)
+    vm.put_l(this, LIMIT, i64(millis.max(0)))
+}
+
+/// A statement's own warnings are the statement's.
+//@ com/mysql/cj/jdbc/ConnectionImpl.getWarnings()Ljava/sql/SQLWarning;
+pub fn get_warnings(vm: Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    return NULL
+}
+
+//@ com/mysql/cj/jdbc/ConnectionImpl.clearWarnings()V
+pub fn clear_warnings(vm: Vm, this: Ref) ! Thrown {
+    try vm.not_null(this)
+}
+
+//@ com/mysql/cj/jdbc/ConnectionImpl.getMetaData()Ljava/sql/DatabaseMetaData;
+pub fn facts(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try is_open(mut vm, this)
+    let m = vm.new_object(MYSQL_FACTS)
+    vm.put_r(m, 0, this)
+    return m
+}
+
+//@ com/mysql/cj/jdbc/ConnectionImpl.createBlob()Ljava/sql/Blob;
+pub fn new_blob(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try is_open(mut vm, this)
+    let b = vm.new_object(MYSQL_BLOB)
+    let bytes = new_byte_array(mut vm, [])
+    vm.put_r(b, 0, bytes)
+    return b
+}
+
+// Savepoints: their references are the name, or null for one that only has a number.
+
+//@ com/mysql/cj/jdbc/ConnectionImpl.setSavepoint()Ljava/sql/Savepoint;
+//~ pausable
+pub fn save(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    return try save_as(mut vm, this, NULL)
+}
+
+//@ com/mysql/cj/jdbc/ConnectionImpl.setSavepoint(Ljava/lang/String;)Ljava/sql/Savepoint;
+//~ pausable
+pub fn save_as(vm: mut Vm, this: Ref, name: Ref) -> Ref ! Thrown {
+    try is_open(mut vm, this)
+    let number = vm.peek_i(this, SAVES) + 1
+    let text = if name == NULL { "SP_{number}" } else { try vm.text(name) }
+    _ = try ask(mut vm, this, "SAVEPOINT `{text.replace("`", "``")}`")
+    vm.put_i(this, SAVES, number)
+    let s = vm.new_object(MYSQL_SAVEPOINT)
+    vm.put_r(s, 0, name)
+    vm.put_i(s, 0, number)
+    return s
+}
+
+fn save_name(vm: Vm, s: Ref) -> String ! Thrown {
+    let name = try vm.get_r(s, 0)
+    let text = if name == NULL { "SP_{vm.peek_i(s, 0)}" } else { try vm.text(name) }
+    return "`{text.replace("`", "``")}`"
+}
+
+//@ com/mysql/cj/jdbc/ConnectionImpl.rollback(Ljava/sql/Savepoint;)V
+//~ pausable
+pub fn rollback_to(vm: mut Vm, this: Ref, to: Ref) ! Thrown {
+    try is_open(mut vm, this)
+    let name = try save_name(vm, to)
+    _ = try ask(mut vm, this, "ROLLBACK TO SAVEPOINT {name}")
+}
+
+//@ com/mysql/cj/jdbc/ConnectionImpl.releaseSavepoint(Ljava/sql/Savepoint;)V
+//~ pausable
+pub fn release(vm: mut Vm, this: Ref, point: Ref) ! Thrown {
+    try is_open(mut vm, this)
+    let name = try save_name(vm, point)
+    _ = try ask(mut vm, this, "RELEASE SAVEPOINT {name}")
+}
+
+//@ com/mysql/cj/jdbc/MysqlSavepoint.getSavepointName()Ljava/lang/String;
+pub fn get_save_name(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let name = try vm.get_r(this, 0)
+    if name == NULL {
+        fail sql_error(mut vm, SQLEXCEPTION, "getSavepointName() returns the name of a named savepoint", WRONG_USE)
+    }
+    return name
+}
+
+//@ com/mysql/cj/jdbc/MysqlSavepoint.getSavepointId()I
+pub fn get_save_number(vm: mut Vm, this: Ref) -> i32 ! Thrown {
+    if (try vm.get_r(this, 0)) != NULL {
+        fail sql_error(mut vm, SQLFEATURE_NOT_SUPPORTED_EXCEPTION, "Only valid for unnamed savepoints.", "0A000")
+    }
+    return vm.peek_i(this, 0)
+}
+
+// What's said of the server.
+
+//@ com/mysql/cj/jdbc/DatabaseMetaData.getConnection()Ljava/sql/Connection;
+pub fn facts_connection(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, 0)
+}
+
+//@ com/mysql/cj/jdbc/DatabaseMetaData.getURL()Ljava/lang/String;
+pub fn facts_address(vm: Vm, this: Ref) -> Ref ! Thrown {
+    let c = try vm.get_r(this, 0)
+    return vm.peek_r(c, ADDRESS)
+}
+
+//@ com/mysql/cj/jdbc/DatabaseMetaData.getDatabaseProductName()Ljava/lang/String;
+pub fn product(vm: mut Vm, _this: Ref) -> Ref {
+    return vm.new_text("MySQL")
+}
+
+//@ com/mysql/cj/jdbc/DatabaseMetaData.getDatabaseProductVersion()Ljava/lang/String;
+pub fn product_version(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let c = try vm.get_r(this, 0)
+    let version = version_of(vm, c)
+    return vm.new_text(version)
+}
+
+fn version_part(vm: Vm, this: Ref, at: usize) -> i32 ! Thrown {
+    let c = try vm.get_r(this, 0)
+    let version = version_of(vm, c)
+    let parts = version.split(".")
+    return if at < parts.len() { i32.parse(parts[at]) ?? 0 } else { 0 }
+}
+
+//@ com/mysql/cj/jdbc/DatabaseMetaData.getDatabaseMajorVersion()I
+pub fn product_major(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return try version_part(vm, this, 0)
+}
+
+//@ com/mysql/cj/jdbc/DatabaseMetaData.getDatabaseMinorVersion()I
+pub fn product_minor(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return try version_part(vm, this, 1)
+}
+
+//@ com/mysql/cj/jdbc/DatabaseMetaData.getDriverName()Ljava/lang/String;
+pub fn driver_name(vm: mut Vm, _this: Ref) -> Ref {
+    return vm.new_text("MySQL Connector/J")
+}
+
+//@ com/mysql/cj/jdbc/DatabaseMetaData.getIdentifierQuoteString()Ljava/lang/String;
+pub fn name_quote(vm: mut Vm, _this: Ref) -> Ref {
+    return vm.new_text("`")
+}
+
+//@ com/mysql/cj/jdbc/DatabaseMetaData.supportsBatchUpdates()Z
+//@ com/mysql/cj/jdbc/DatabaseMetaData.supportsGetGeneratedKeys()Z
+//@ com/mysql/cj/jdbc/DatabaseMetaData.supportsTransactions()Z
+//@ com/mysql/cj/jdbc/DatabaseMetaData.supportsSavepoints()Z
+//@ com/mysql/cj/jdbc/DatabaseMetaData.supportsGroupBy()Z
+//@ com/mysql/cj/jdbc/DatabaseMetaData.supportsUnion()Z
+//@ com/mysql/cj/jdbc/DatabaseMetaData.supportsUnionAll()Z
+//@ com/mysql/cj/jdbc/DatabaseMetaData.supportsColumnAliasing()Z
+//@ com/mysql/cj/jdbc/DatabaseMetaData.supportsOuterJoins()Z
+pub fn can(_this: Ref) -> bool {
+    return true
+}
+
+//@ com/mysql/cj/jdbc/DatabaseMetaData.isReadOnly()Z
+//@ com/mysql/cj/jdbc/DatabaseMetaData.usesLocalFiles()Z
+//@ com/mysql/cj/jdbc/DatabaseMetaData.supportsNamedParameters()Z
+pub fn cannot(_this: Ref) -> bool {
+    return false
+}
+
+// `MysqlDataSource`'s references: its address, or its server, its database, its user and its password.
+const SOURCE_ADDRESS: usize = 0
+const SOURCE_SERVER: usize = 1
+const SOURCE_DATABASE: usize = 2
+const SOURCE_USER: usize = 3
+const SOURCE_PASSWORD: usize = 4
+
+//@ com/mysql/cj/jdbc/MysqlDataSource.<init>()V
+pub fn source_init(vm: mut Vm, this: Ref) ! Thrown {
+    try vm.not_null(this)
+    vm.put_i(this, 0, 3306)
+}
+
+//@ com/mysql/cj/jdbc/MysqlDataSource.setURL(Ljava/lang/String;)V
+//@ com/mysql/cj/jdbc/MysqlDataSource.setUrl(Ljava/lang/String;)V
+pub fn set_source_address(vm: mut Vm, this: Ref, v: Ref) ! Thrown {
+    try vm.not_null(this)
+    vm.put_r(this, SOURCE_ADDRESS, v)
+}
+
+//@ com/mysql/cj/jdbc/MysqlDataSource.setServerName(Ljava/lang/String;)V
+pub fn set_source_server(vm: mut Vm, this: Ref, v: Ref) ! Thrown {
+    try vm.not_null(this)
+    vm.put_r(this, SOURCE_SERVER, v)
+}
+
+//@ com/mysql/cj/jdbc/MysqlDataSource.setDatabaseName(Ljava/lang/String;)V
+pub fn set_source_database(vm: mut Vm, this: Ref, v: Ref) ! Thrown {
+    try vm.not_null(this)
+    vm.put_r(this, SOURCE_DATABASE, v)
+}
+
+//@ com/mysql/cj/jdbc/MysqlDataSource.setUser(Ljava/lang/String;)V
+pub fn set_source_user(vm: mut Vm, this: Ref, v: Ref) ! Thrown {
+    try vm.not_null(this)
+    vm.put_r(this, SOURCE_USER, v)
+}
+
+//@ com/mysql/cj/jdbc/MysqlDataSource.setPassword(Ljava/lang/String;)V
+pub fn set_source_password(vm: mut Vm, this: Ref, v: Ref) ! Thrown {
+    try vm.not_null(this)
+    vm.put_r(this, SOURCE_PASSWORD, v)
+}
+
+//@ com/mysql/cj/jdbc/MysqlDataSource.setPort(I)V
+//@ com/mysql/cj/jdbc/MysqlDataSource.setPortNumber(I)V
+pub fn set_source_port(vm: mut Vm, this: Ref, v: i32) ! Thrown {
+    try vm.not_null(this)
+    vm.put_i(this, 0, v)
+}
+
+//@ com/mysql/cj/jdbc/MysqlDataSource.getUser()Ljava/lang/String;
+pub fn get_source_user(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, SOURCE_USER)
+}
+
+fn source_address(vm: mut Vm, s: Ref) -> Ref ! Thrown {
+    let given = try vm.get_r(s, SOURCE_ADDRESS)
+    if given != NULL {
+        return given
+    }
+    let server = vm.peek_r(s, SOURCE_SERVER)
+    let database = vm.peek_r(s, SOURCE_DATABASE)
+    let its_server: String = if server == NULL { "localhost" } else { try vm.text(server) }
+    let its_database: String = if database == NULL { "" } else { try vm.text(database) }
+    let port = vm.peek_i(s, 0)
+    return vm.new_text("jdbc:mysql://{its_server}:{port}/{its_database}")
+}
+
+//@ com/mysql/cj/jdbc/MysqlDataSource.getURL()Ljava/lang/String;
+//@ com/mysql/cj/jdbc/MysqlDataSource.getUrl()Ljava/lang/String;
+pub fn get_source_address(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    return try source_address(mut vm, this)
+}
+
+//@ com/mysql/cj/jdbc/MysqlDataSource.getConnection()Ljava/sql/Connection;
+//~ pausable
+pub fn source_connect(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let user = try vm.get_r(this, SOURCE_USER)
+    let password = vm.peek_r(this, SOURCE_PASSWORD)
+    return try source_connect_as(mut vm, this, user, password)
+}
+
+//@ com/mysql/cj/jdbc/MysqlDataSource.getConnection(Ljava/lang/String;Ljava/lang/String;)Ljava/sql/Connection;
+//~ pausable
+pub fn source_connect_as(vm: mut Vm, this: Ref, user: Ref, password: Ref) -> Ref ! Thrown {
+    // `connect` keeps the connection it began with once it has to wait.
+    let info = vm.new_object(PROPERTIES)
+    try properties.init(mut vm, info)
+    for (key, value) in [("user", user), ("password", password)] {
+        if value != NULL {
+            let name = vm.new_text(String(key))
+            _ = try properties.set_property(mut vm, info, name, value)
+        }
+    }
+    let address = try source_address(mut vm, this)
+    let c = try connect(mut vm, this, address, info)
+    if c == NULL {
+        fail sql_error(mut vm, SQLEXCEPTION, "Cannot create connection to an address that isn't MySQL's", "08001")
+    }
+    return c
+}
+
+/// How long it may take to connect is the server's to say.
+//@ com/mysql/cj/jdbc/MysqlDataSource.setLoginTimeout(I)V
+pub fn set_source_limit(vm: Vm, this: Ref, _seconds: i32) ! Thrown {
+    try vm.not_null(this)
+}
+
+//@ com/mysql/cj/jdbc/MysqlDataSource.getLoginTimeout()I
+pub fn get_source_limit(vm: Vm, this: Ref) -> i32 ! Thrown {
+    try vm.not_null(this)
+    return 0
+}

@@ -1,0 +1,844 @@
+/// A little Java for tests of `tools/jar2calcite.calx` (CAL-2835). It turns lines that look like Java
+/// into the text `test.support.java_class` makes a jar of, so a test that calls many methods of
+/// Bukkit's can be read. It finds each method by its name and arguments in the converter's own library,
+/// so a test stops where the library lacks one.
+///
+///     field Zombie pet
+///     enable
+///       log getName()
+///     command hurt
+///       Player p = sender as Player
+///       p.damage(4.0)
+///       log p.getHealth(), p.isDead()
+///     on EntityDeathEvent
+///       log "died", e.getEntity().getType()
+///
+/// - A block starts with `enable`, `disable`, `command NAME` or `on EVENT [PRIORITY]`, and its lines are
+///   indented. A command has `sender` and `args`, a listener has `e`, and all of them `this`.
+/// - A line is `log A, B`, `Type name = X`, `name = X` or an expression. `if X`, `else` and `end`, and
+///   `for Type name : X` and `end`, are lines of their own. What a line throws is logged as
+///   `threw THROWABLE`, and the next goes on.
+/// - An expression is a number (`1`, `1.5`, `2.0f`, `5L`), `"text"`, `true`, `null`, `Class.CONSTANT`,
+///   `Class.class`, `new Class(...)`, a call, a name, `X as Type`, `(Type name) -> X` or `() -> X`,
+///   whose own names are its argument, the fields and `this`. A nested class goes by its last name.
+module test.support.java_lines
+
+import std.fs.{list, read_text}
+import std.path.{join}
+import test.support.java_class.{jar_of}
+
+const LIBRARY: str = "tools/jar2calcite/runtime"
+const MAIN: str = "probe/Main"
+const PLUGIN: str = "org/bukkit/plugin/java/JavaPlugin"
+
+/// Where a simple name is looked for first.
+const FIRST: [str; 6] = ["org/bukkit/", "java/lang/", "java/util/", "org/bukkit/craftbukkit/", "io/papermc/", "net/kyori/"]
+
+/// The functions a `->` can be, each with the one method it has.
+const FUNCTIONS: [(str, str, str); 6] = [
+    ("java/util/function/Consumer", "accept", "(Ljava/lang/Object;)V"),
+    ("java/util/function/Predicate", "test", "(Ljava/lang/Object;)Z"),
+    ("java/util/function/Function", "apply", "(Ljava/lang/Object;)Ljava/lang/Object;"),
+    ("java/util/function/Supplier", "get", "()Ljava/lang/Object;"),
+    ("java/lang/Runnable", "run", "()V"),
+    ("org/bukkit/util/Consumer", "accept", "(Ljava/lang/Object;)V"),
+]
+
+struct Known {
+    name: String
+    above: List<String>
+    is_interface: bool
+}
+
+/// The classes and methods of the converter's library, from the files that describe them.
+struct Lib {
+    classes: List<Known> = []
+    by_name: Map<String, usize> = Map()
+    /// Each method as `java/lang/String.length()I`, and each static field as `OWNER.NAME:TYPE`.
+    functions: Set<String> = Set()
+}
+
+fn read_library() -> Lib {
+    var lib = Lib()
+    for file in list(join(LIBRARY, "classes"))! {
+        for line in (read_text(join(join(LIBRARY, "classes"), file))!)!.lines() {
+            let words = line.split_whitespace()
+            if words.is_empty() or words[0].starts_with("#") {
+                continue
+            }
+            if line.starts_with("  ") {
+                lib.functions.insert("{lib.classes[lib.classes.len() - 1].name}.{words[0]}")
+                continue
+            }
+            var above: List<String> = []
+            var is_after = false
+            var is_enum = false
+            for w in words[2..] {
+                if w == ":" or w == "<" {
+                    is_after = true
+                } else if w == "words" {
+                    is_enum = true
+                    break
+                } else if is_after and w.contains("/") {
+                    above.push(w.copy())
+                }
+            }
+            let name = words[1].copy()
+            if name != "java/lang/Object" and (above.is_empty() or (words.contains("<") and not words.contains(":"))) {
+                above.push("java/lang/Object")
+            }
+            if is_enum {
+                lib.functions.insert("{name}.*:L{name};")
+                lib.functions.insert("{name}.values()[L{name};")
+                lib.functions.insert("{name}.valueOf(Ljava/lang/String;)L{name};")
+            }
+            lib.by_name.insert(name.copy(), lib.classes.len())
+            lib.classes.push(Known { name: name, above: above, is_interface: words[0] == "interface" })
+        }
+    }
+    for file in list(join(LIBRARY, "jrt"))! {
+        for line in (read_text(join(join(LIBRARY, "jrt"), file))!)!.lines() {
+            if line.trim().starts_with("//@ ") {
+                lib.functions.insert(line.trim()[4..].split(" = ")[0].trim().copy())
+            }
+        }
+    }
+    return lib
+}
+
+struct Local {
+    name: String
+    kind: String
+    at: usize
+}
+
+struct Block {
+    head: String
+    lines: List<String> = []
+}
+
+struct Maker {
+    lib: Lib
+    fields: List<(String, String)> = []
+    locals: List<Local> = []
+    /// The next free slot.
+    next: usize = 1
+    out: String = ""
+    labels: usize = 0
+    /// Methods made for `->`, after the one being written.
+    later: String = ""
+    lambdas: usize = 0
+    line: String = ""
+}
+
+/// What an expression compiles to, and its type's descriptor, `V` for nothing. `null`'s is empty.
+struct Made {
+    code: String
+    kind: String
+}
+
+/// What a line's text is read from.
+struct Reading {
+    text: String
+    at: usize = 0
+}
+
+/// The jar of a plugin called `name` whose `code` is in lines as above. `extra` is more of its
+/// `plugin.yml`.
+pub fn plugin_jar(name: String, code: String, extra: String = "") -> List<u8> {
+    return jar_of(class_text(name, code, extra))
+}
+
+/// The text of that jar, for `jar_of`, or for somebody to make the same plugin for Paper.
+pub fn class_text(name: String, code: String, extra: String = "") -> String {
+    var m = Maker { lib: read_library() }
+    var blocks: List<Block> = []
+    for raw in code.lines() {
+        let line = raw.trim()
+        if line.is_empty() or line.starts_with("#") {
+            continue
+        }
+        if raw.starts_with(" ") {
+            assert(not blocks.is_empty(), "a line before any block: {line}")
+            blocks[blocks.len() - 1].lines.push(line.copy())
+        } else if line.starts_with("field ") {
+            let words = line.split_whitespace()
+            m.fields.push((words[2].copy(), m.descriptor(words[1])))
+        } else {
+            blocks.push(Block { head: line.copy() })
+        }
+    }
+    let commands = blocks.filter(|b| b.head.starts_with("command ")).map(|b| b.head[8..].trim().copy())
+    var text = "file plugin.yml\nname: {name}\nversion: 1\nmain: probe.Main\napi-version: '1.21'\n"
+    if not commands.is_empty() {
+        text.push_str("commands:\n")
+        for c in commands {
+            text.push_str("  {c}: \{\}\n")
+        }
+    }
+    text.push_str(extra)
+    text.push_str("endfile\nclass {MAIN} extends {PLUGIN} implements org/bukkit/event/Listener\n")
+    for (field, kind) in m.fields {
+        text.push_str("field {field} {kind}\n")
+    }
+    text.push_str("method <init> ()V public\naload_0\ninvokespecial {PLUGIN}.<init> ()V\nreturn\nend\n")
+    var is_enabled = false
+    for b in blocks {
+        let words = b.head.split_whitespace()
+        m.locals = []
+        m.next = 1
+        m.out = ""
+        match words[0] {
+            "enable" => {
+                is_enabled = true
+                text.push_str("method onEnable ()V public\n")
+                m.register()
+            },
+            "disable" => text.push_str("method onDisable ()V public\n"),
+            "command" => {
+                text.push_str("method run_{words[1]} (Lorg/bukkit/command/CommandSender;[Ljava/lang/String;)V public\n")
+                _ = m.local("sender", "Lorg/bukkit/command/CommandSender;")
+                _ = m.local("args", "[Ljava/lang/String;")
+            },
+            "on" => {
+                let event = m.class_of(words[1])
+                text.push_str("method on_{words[1]}_{m.labels} (L{event};)V public\nannotation Lorg/bukkit/event/EventHandler;{if words.len() > 2 { " priority=e:Lorg/bukkit/event/EventPriority;:{words[2]}" } else { String() }}\n")
+                _ = m.local("e", "L{event};")
+                m.labels += 1
+            },
+            _ => panic("a block of an unknown kind: {b.head}"),
+        }
+        m.lines(b.lines)
+        text.push_str("stack 60 60\n{m.out}return\nend\n")
+    }
+    if not is_enabled {
+        m.out = ""
+        m.register()
+        text.push_str("method onEnable ()V public\n{m.out}return\nend\n")
+    }
+    if not commands.is_empty() {
+        text.push_str("method onCommand (Lorg/bukkit/command/CommandSender;Lorg/bukkit/command/Command;Ljava/lang/String;[Ljava/lang/String;)Z public\n")
+        for (i, c) in commands.enumerate() {
+            text.push_str("aload_2\ninvokevirtual org/bukkit/command/Command.getName ()Ljava/lang/String;\nldc_w text \"{c}\ninvokevirtual java/lang/String.equals (Ljava/lang/Object;)Z\nifeq not{i}\naload_0\naload_1\naload 4\ninvokevirtual {MAIN}.run_{c} (Lorg/bukkit/command/CommandSender;[Ljava/lang/String;)V\niconst_1\nireturn\nlabel not{i}\n")
+        }
+        text.push_str("iconst_0\nireturn\nend\n")
+    }
+    text.push_str(m.later)
+    text.push_str("endclass\n")
+    return text
+}
+
+// `Lorg/bukkit/World;` as `org/bukkit/World`.
+fn name_of(kind: String) -> String {
+    return if kind.starts_with("L") { kind[1..kind.len() - 1].copy() } else { kind.copy() }
+}
+
+fn is_reference(kind: String) -> bool {
+    return kind.is_empty() or kind.starts_with("L") or kind.starts_with("[")
+}
+
+// The word in the names of instructions for a type.
+fn letter(kind: String) -> str {
+    return match kind {
+        "I" | "Z" | "B" | "S" | "C" => "i",
+        "J" => "l",
+        "F" => "f",
+        "D" => "d",
+        _ => "a",
+    }
+}
+
+/// The types in a descriptor's brackets, and what it gives.
+fn types_in(desc: String) -> (List<String>, String) {
+    var out: List<String> = []
+    var at: usize = 1
+    while desc.byte_at(at) != b')' {
+        let from = at
+        while desc.byte_at(at) == b'[' {
+            at += 1
+        }
+        if desc.byte_at(at) == b'L' {
+            while desc.byte_at(at) != b';' {
+                at += 1
+            }
+        }
+        at += 1
+        out.push(desc[from..at].copy())
+    }
+    return (out, desc[at + 1..].copy())
+}
+
+impl Maker {
+    fn stop(self, why: String) -> never {
+        panic("{why}, in `{self.line}`")
+    }
+
+    // The class a simple name is.
+    fn class_of(self, simple: String) -> String {
+        if simple == "Main" {
+            return MAIN
+        }
+        var found: List<String> = []
+        for c in self.lib.classes {
+            let cut = c.name.find_last("$") ?? c.name.find_last("/") ?? 0
+            if c.name == simple or c.name[cut + 1..] == simple {
+                found.push(c.name.copy())
+            }
+        }
+        if found.is_empty() {
+            self.stop("the library has no {simple}")
+        }
+        for start in FIRST {
+            if let name = found.find(|f| f.starts_with(start)) {
+                return name.copy()
+            }
+        }
+        return found[0].copy()
+    }
+
+    fn descriptor(self, word: String) -> String {
+        if word.ends_with("[]") {
+            return "[{self.descriptor(word[..word.len() - 2].copy())}"
+        }
+        return match word {
+            "int" => "I",
+            "long" => "J",
+            "double" => "D",
+            "float" => "F",
+            "boolean" => "Z",
+            _ => "L{self.class_of(word)};",
+        }
+    }
+
+    fn local(mut self, name: String, kind: String) -> usize {
+        let at = self.next
+        self.locals.push(Local { name: name.copy(), kind: kind.copy(), at: at })
+        self.next += if kind == "J" or kind == "D" { 2 } else { 1 }
+        return at
+    }
+
+    fn put(mut self, text: String) {
+        self.out.push_str(text)
+        self.out.push_str("\n")
+    }
+
+    fn label(mut self) -> String {
+        self.labels += 1
+        return "l{self.labels}"
+    }
+
+    fn register(mut self) {
+        self.put("aload_0\ninvokevirtual {MAIN}.getServer ()Lorg/bukkit/Server;\ninvokeinterface org/bukkit/Server.getPluginManager ()Lorg/bukkit/plugin/PluginManager;\naload_0\naload_0\ninvokeinterface org/bukkit/plugin/PluginManager.registerEvents (Lorg/bukkit/event/Listener;Lorg/bukkit/plugin/Plugin;)V")
+    }
+
+    // Whether what's `from` can go where `to` is wanted, and how far it is from being the same.
+    fn fits(self, from: String, to: String) -> i32? {
+        if from == to {
+            return some(0)
+        }
+        if from == "I" {
+            return match to {
+                "J" => some(1),
+                "F" => some(2),
+                "D" => some(3),
+                "S" | "B" | "C" => some(4),
+                _ => none,
+            }
+        }
+        if from == "F" and to == "D" {
+            return some(1)
+        }
+        if not is_reference(from) or not is_reference(to) {
+            return none
+        }
+        if from.is_empty() {
+            return some(1)
+        }
+        if to == "Ljava/lang/Object;" {
+            return some(50)
+        }
+        if from.starts_with("[") or to.starts_with("[") {
+            return none
+        }
+        return if let far = self.above(name_of(from), name_of(to), 1) { some(far) } else { none }
+    }
+
+    // How many steps `class` is below `up`.
+    fn above(self, class: String, up: String, far: i32) -> i32? {
+        if class == up {
+            return some(far)
+        }
+        if class == MAIN {
+            return if up == "org/bukkit/event/Listener" { some(far) } else { self.above(PLUGIN, up, far + 1) }
+        }
+        let at = self.lib.by_name.get(class) else return none
+        var best: i32? = none
+        for next in self.lib.classes[at].above {
+            if let n = self.above(next, up, far + 1) {
+                if best == none or n < best! {
+                    best = some(n)
+                }
+            }
+        }
+        return best
+    }
+
+    // Every method called `name` of a class and what's above it.
+    fn methods(self, class: String, name: String) -> List<String> {
+        var queue: List<String> = [if class == MAIN { String(PLUGIN) } else { class.copy() }]
+        var out: List<String> = []
+        var at: usize = 0
+        while at < queue.len() {
+            let owner = queue[at].copy()
+            at += 1
+            let start = "{owner}.{name}("
+            for key in self.lib.functions {
+                if key.starts_with(start) {
+                    let desc = key[start.len() - 1..].copy()
+                    if not out.contains(desc) {
+                        out.push(desc)
+                    }
+                }
+            }
+            if name == "<init>" {
+                break
+            }
+            if let i = self.lib.by_name.get(owner) {
+                for up in self.lib.classes[i].above {
+                    if not queue.contains(up) {
+                        queue.push(up.copy())
+                    }
+                }
+            }
+        }
+        if name != "<init>" and not queue.contains("java/lang/Object") {
+            out.extend(self.methods("java/lang/Object", name))
+        }
+        out.sort()
+        return out
+    }
+
+    // Lines, until the end.
+
+    fn lines(mut self, all: List<String>) {
+        var open: List<(String, String, String)> = []
+        for line in all {
+            self.line = line.copy()
+            if line.starts_with("if ") {
+                let other = self.label()
+                let is_not = line[3..].trim().starts_with("!")
+                let x = self.whole(line[3..].trim().trim_prefix("!").copy())
+                self.put("{x.code}{if is_not { "ifne" } else { "ifeq" }} {other}")
+                open.push(("if", other, String()))
+            } else if line == "else" {
+                let (_, other, _) = open.pop()!
+                let after = self.label()
+                self.put("goto {after}\nlabel {other}")
+                open.push(("if", after, String()))
+            } else if line.starts_with("for ") {
+                let (left, right) = line[4..].split_once(" : ")!
+                let words = left.split_whitespace()
+                let kind = self.descriptor(words[0])
+                let x = self.whole(right.copy())
+                let steps = self.next
+                self.next += 1
+                let at = self.local(words[1], kind)
+                let top = self.label()
+                let after = self.label()
+                self.put("{x.code}invokeinterface java/lang/Iterable.iterator ()Ljava/util/Iterator;\nastore {steps}\nlabel {top}\naload {steps}\ninvokeinterface java/util/Iterator.hasNext ()Z\nifeq {after}\naload {steps}\ninvokeinterface java/util/Iterator.next ()Ljava/lang/Object;\ncheckcast {name_of(kind)}\nastore {at}")
+                open.push(("for", after, top))
+            } else if line == "end" {
+                let (kind, after, top) = open.pop()!
+                if kind == "for" {
+                    self.put("goto {top}")
+                }
+                self.put("label {after}")
+            } else if line == "return" {
+                self.put("return")
+            } else {
+                self.guarded(line)
+            }
+        }
+        assert(open.is_empty(), "a block without its `end`: {all}")
+    }
+
+    // One line, which logs what it throws.
+    fn guarded(mut self, line: String) {
+        let (from, to, handler, after) = (self.label(), self.label(), self.label(), self.label())
+        let code = self.statement(line)
+        let held = self.next
+        self.next += 1
+        self.put("label {from}\n{code}label {to}\ngoto {after}\nlabel {handler}\nastore {held}\naload_0\ninvokevirtual {MAIN}.getLogger ()Ljava/util/logging/Logger;\naload {held}\nconcat (Ljava/lang/Throwable;)Ljava/lang/String; \"threw @\ninvokevirtual java/util/logging/Logger.info (Ljava/lang/String;)V\nlabel {after}\ncatch {from} {to} {handler} java/lang/Throwable")
+    }
+
+    fn statement(mut self, line: String) -> String {
+        if line.starts_with("log ") {
+            var r = Reading { text: line[4..].copy() }
+            var kinds = String()
+            var code = "aload_0\ninvokevirtual {MAIN}.getLogger ()Ljava/util/logging/Logger;\n"
+            var recipe = String()
+            loop {
+                let x = self.expression(mut r)
+                if x.kind == "V" {
+                    self.stop("nothing to log")
+                }
+                code.push_str(x.code)
+                kinds.push_str(if x.kind.is_empty() { String("Ljava/lang/Object;") } else { x.kind })
+                let space = if recipe.is_empty() { "" } else { " " }
+                recipe.push_str("{space}@")
+                if not r.take(",") {
+                    break
+                }
+            }
+            self.ended(mut r)
+            return "{code}concat ({kinds})Ljava/lang/String; \"{recipe}\ninvokevirtual java/util/logging/Logger.info (Ljava/lang/String;)V\n"
+        }
+        // `Type name = X` and `name = X`.
+        if let (left, right) = line.split_once(" = ") {
+            let words = left.split_whitespace()
+            if words.len() <= 2 and not left.contains("(") and not left.contains("\"") {
+                let x = self.whole(right.copy())
+                let name = words[words.len() - 1].copy()
+                if words.len() == 1 {
+                    if let (_, kind) = self.fields.copy().find(|f| f.0 == name) {
+                        return "aload_0\n{self.turned(x, kind)}putfield {MAIN}.{name} {kind}\n"
+                    }
+                    let held = self.locals.copy().find(|l| l.name == name) else self.stop("no {name}")
+                    return "{self.turned(x, held.kind)}{letter(held.kind)}store {held.at}\n"
+                }
+                let kind = self.descriptor(words[0])
+                let code = self.turned(x, kind)
+                let at = self.local(name, kind)
+                // It's something even if the line throws.
+                let zero = match letter(kind) {
+                    "i" => "iconst_0",
+                    "l" => "lconst_0",
+                    "f" => "fconst_0",
+                    "d" => "dconst_0",
+                    _ => "aconst_null",
+                }
+                self.put("{zero}\n{letter(kind)}store {at}")
+                return "{code}{letter(kind)}store {at}\n"
+            }
+        }
+        let x = self.whole(line)
+        return match x.kind {
+            "V" => x.code,
+            "J" | "D" => "{x.code}pop2\n",
+            _ => "{x.code}pop\n",
+        }
+    }
+
+    // What `x` is as a `kind`. One that's of a class above it is cast, as javac does for a `<T> T`.
+    fn turned(self, x: Made, kind: String) -> String {
+        if self.fits(x.kind, kind) == none {
+            if is_reference(kind) and is_reference(x.kind) and self.fits(kind, x.kind) != none {
+                return "{x.code}checkcast {name_of(kind)}\n"
+            }
+            self.stop("{x.kind} isn't {kind}")
+        }
+        if is_reference(kind) or x.kind == kind {
+            return x.code.copy()
+        }
+        return match (letter(x.kind), kind.copy()) {
+            ("i", "J") => "{x.code}i2l\n",
+            ("i", "F") => "{x.code}i2f\n",
+            ("i", "D") => "{x.code}i2d\n",
+            ("f", "D") => "{x.code}f2d\n",
+            _ => x.code.copy(),
+        }
+    }
+
+    // Expressions.
+
+    fn whole(mut self, text: String) -> Made {
+        var r = Reading { text: text.copy() }
+        let x = self.expression(mut r)
+        self.ended(mut r)
+        return x
+    }
+
+    fn ended(self, r: mut Reading) {
+        r.skip()
+        if r.at != r.text.len() {
+            self.stop("what's `{r.text[r.at..]}`")
+        }
+    }
+
+    fn expression(mut self, r: mut Reading) -> Made {
+        var x = self.first(mut r)
+        loop {
+            if r.take(".") {
+                let name = r.word()
+                x = self.call(mut r, x, name)
+            } else if r.take_word("as") {
+                let kind = self.descriptor(r.word())
+                x = Made { code: "{x.code}checkcast {name_of(kind)}\n", kind: kind }
+            } else {
+                return x
+            }
+        }
+    }
+
+    fn first(mut self, r: mut Reading) -> Made {
+        r.skip()
+        let b = r.peek()
+        if b == b'"' {
+            let end = r.text[r.at + 1..].find("\"") else self.stop("no end of the text")
+            let text = r.text[r.at + 1..r.at + 1 + end].copy()
+            r.at += end + 2
+            return Made { code: "ldc_w text \"{text}\n", kind: "Ljava/lang/String;" }
+        }
+        if (b >= b'0' and b <= b'9') or b == b'-' {
+            return Maker.number(mut r)
+        }
+        if b == b'(' {
+            r.at += 1
+            r.skip()
+            // `(Type name) -> X`, `() -> X`, or brackets.
+            let close = r.text[r.at..].find(")") else self.stop("no `)`")
+            if r.text[r.at + close + 1..].trim().starts_with("->") {
+                let words = r.text[r.at..r.at + close].split_whitespace()
+                r.at += close + 1
+                _ = r.take("->")
+                return Made { code: "", kind: "?" }.with(self.arrow(mut r, words))
+            }
+            let x = self.expression(mut r)
+            if not r.take(")") {
+                self.stop("no `)`")
+            }
+            return x
+        }
+        let word = r.word()
+        match word {
+            "true" => return Made { code: "iconst_1\n", kind: "Z" },
+            "false" => return Made { code: "iconst_0\n", kind: "Z" },
+            "null" => return Made { code: "aconst_null\n", kind: "" },
+            "this" => return Made { code: "aload_0\n", kind: "L{MAIN};" },
+            "new" => {
+                let class = self.class_of(r.word())
+                if not r.take("(") {
+                    self.stop("no `(`")
+                }
+                let args = self.arguments(mut r)
+                let desc = self.choose(class, "<init>", args)
+                return Made { code: "new {class}\ndup\n{self.given(args, desc)}invokespecial {class}.<init> {desc}\n", kind: "L{class};" }
+            },
+            _ => {},
+        }
+        if let l = self.locals.copy().find(|l| l.name == word) {
+            return Made { code: "{letter(l.kind)}load {l.at}\n", kind: l.kind.copy() }
+        }
+        if let (_, kind) = self.fields.copy().find(|f| f.0 == word) {
+            return Made { code: "aload_0\ngetfield {MAIN}.{word} {kind}\n", kind: kind.copy() }
+        }
+        r.skip()
+        if r.peek() == b'(' {
+            return self.call(mut r, Made { code: "aload_0\n", kind: "L{MAIN};" }, word)
+        }
+        // A class.
+        let class = self.class_of(word)
+        if not r.take(".") {
+            self.stop("nothing called {word}")
+        }
+        let name = r.word()
+        if name == "class" {
+            return Made { code: "ldc_w class {class}\n", kind: "Ljava/lang/Class;" }
+        }
+        r.skip()
+        if r.peek() == b'(' {
+            r.at += 1
+            let args = self.arguments(mut r)
+            let desc = self.choose(class, name, args)
+            let at = self.lib.by_name.get(class)!
+            return Made { code: "{self.given(args, desc)}invokestatic {class}.{name} {desc}{if self.lib.classes[at].is_interface { " interface" } else { "" }}\n", kind: types_in(desc).1 }
+        }
+        for key in self.lib.functions {
+            if key.starts_with("{class}.{name}:") {
+                let kind = key[class.len() + name.len() + 2..].copy()
+                return Made { code: "getstatic {class}.{name} {kind}\n", kind: kind }
+            }
+        }
+        if not self.lib.functions.contains("{class}.*:L{class};") {
+            self.stop("the library has no {class}.{name}")
+        }
+        return Made { code: "getstatic {class}.{name} L{class};\n", kind: "L{class};" }
+    }
+
+    fn number(r: mut Reading) -> Made {
+        let from = r.at
+        r.at += 1
+        while r.at < r.text.len() {
+            let b = r.text.byte_at(r.at)
+            if not ((b >= b'0' and b <= b'9') or b == b'.') {
+                break
+            }
+            r.at += 1
+        }
+        let text = r.text[from..r.at].copy()
+        if r.take("f") {
+            return Made { code: "ldc_w float {text}\n", kind: "F" }
+        }
+        if r.take("L") {
+            return Made { code: "ldc2_w long {text}\n", kind: "J" }
+        }
+        if text.contains(".") {
+            return Made { code: "ldc2_w double {text}\n", kind: "D" }
+        }
+        return Made { code: "ldc_w int {text}\n", kind: "I" }
+    }
+
+    // The arguments after a `(`, and the `)`.
+    fn arguments(mut self, r: mut Reading) -> List<Made> {
+        var out: List<Made> = []
+        if r.take(")") {
+            return out
+        }
+        loop {
+            out.push(self.expression(mut r))
+            if r.take(")") {
+                return out
+            }
+            if not r.take(",") {
+                self.stop("expected `,` or `)`")
+            }
+        }
+    }
+
+    // The descriptor of the method these arguments are for.
+    fn choose(self, class: String, name: String, args: List<Made>) -> String {
+        var best: (i32, String)? = none
+        let all = self.methods(class, name)
+        for desc in all {
+            let (wanted, _) = types_in(desc)
+            if wanted.len() != args.len() {
+                continue
+            }
+            var far = 0
+            var fine = true
+            for i in 0..args.len() {
+                if args[i].kind.starts_with("?") {
+                    if not FUNCTIONS.any(|f| "L{f.0};" == wanted[i]) {
+                        fine = false
+                    }
+                } else if let n = self.fits(args[i].kind, wanted[i]) {
+                    far += n
+                } else {
+                    fine = false
+                }
+            }
+            if fine and (best == none or far < best!.0) {
+                best = some((far, desc.copy()))
+            }
+        }
+        let (_, desc) = best else self.stop("the library has no {class}.{name} for {args.map(|a| a.kind.copy())}, only {all}")
+        return desc
+    }
+
+    // The arguments as `desc` wants them.
+    fn given(mut self, args: List<Made>, desc: String) -> String {
+        let (wanted, _) = types_in(desc)
+        var out = String()
+        for i in 0..args.len() {
+            if args[i].kind.starts_with("?") {
+                let name = name_of(wanted[i])
+                let (_, method, erased) = FUNCTIONS.find(|f| f.0 == name)!
+                let (made, kind) = args[i].kind[1..].split_once("|")!
+                let (given_types, _) = types_in(kind)
+                let gives = types_in(erased).1
+                // The method it calls was written to give what its line gives.
+                let exact = "({given_types.join("")}){if gives == "V" { String("V") } else if gives == "Z" { String("Z") } else { String("Ljava/lang/Object;") }}"
+                self.later = self.later.replace("method {made} {kind}", "method {made} ({given_types.join("")}){gives}")
+                self.later = self.later.replace("GIVES_{made}\n", if gives == "V" { "DROP_{made}return\n" } else if gives == "Z" { "ireturn\n" } else { "areturn\n" })
+                let is_dropped = kind.ends_with(")V")
+                self.later = self.later.replace("DROP_{made}", if gives == "V" and not is_dropped { if kind.ends_with(")J") or kind.ends_with(")D") { "pop2\n" } else { "pop\n" } } else { "" })
+                out.push_str("aload_0\nlambda {name}.{method} (L{MAIN};)L{name}; {erased} special {MAIN}.{made} {exact} {exact}\n")
+            } else {
+                out.push_str(self.turned(args[i], wanted[i]))
+            }
+        }
+        return out
+    }
+
+    // `(Type name) -> X`, as a method of its own. Its name and what it takes and gives are in the kind.
+    fn arrow(mut self, r: mut Reading, words: List<String>) -> String {
+        let (locals, next) = (self.locals.copy(), self.next)
+        self.locals = []
+        self.next = 1
+        var takes = String()
+        if words.len() == 2 {
+            takes = self.descriptor(words[0])
+            _ = self.local(words[1], takes)
+        }
+        let x = self.expression(mut r)
+        self.lambdas += 1
+        let name = "arrow{self.lambdas}"
+        self.later.push_str("method {name} ({takes}){x.kind} private\nstack 60 60\n{x.code}GIVES_{name}\nend\n")
+        self.locals = locals
+        self.next = next
+        return "?{name}|({takes}){x.kind}"
+    }
+
+    fn call(mut self, r: mut Reading, on: Made, name: String) -> Made {
+        if not r.take("(") {
+            self.stop("{name} isn't a call")
+        }
+        let args = self.arguments(mut r)
+        let class = if on.kind.starts_with("[") { String("java/lang/Object") } else { name_of(on.kind) }
+        let desc = self.choose(class, name, args)
+        let is_interface = if let at = self.lib.by_name.get(class) { self.lib.classes[at].is_interface } else { false }
+        return Made { code: "{on.code}{self.given(args, desc)}{if is_interface { "invokeinterface" } else { "invokevirtual" }} {class}.{name} {desc}\n", kind: types_in(desc).1 }
+    }
+}
+
+impl Made {
+    fn with(self, kind: String) -> Made {
+        return Made { code: self.code.copy(), kind: kind.copy() }
+    }
+}
+
+impl Reading {
+    fn skip(mut self) {
+        while self.at < self.text.len() and self.text.byte_at(self.at) == b' ' {
+            self.at += 1
+        }
+    }
+
+    fn peek(self) -> u8 {
+        return if self.at < self.text.len() { self.text.byte_at(self.at) } else { 0 }
+    }
+
+    fn take(mut self, what: str) -> bool {
+        self.skip()
+        if self.text[self.at..].starts_with(what) {
+            self.at += what.len()
+            return true
+        }
+        return false
+    }
+
+    fn take_word(mut self, what: str) -> bool {
+        self.skip()
+        if self.text[self.at..].starts_with("{what} ") {
+            self.at += what.len() + 1
+            return true
+        }
+        return false
+    }
+
+    fn word(mut self) -> String {
+        self.skip()
+        let from = self.at
+        while self.at < self.text.len() {
+            let b = self.text.byte_at(self.at)
+            if not ((b >= b'a' and b <= b'z') or (b >= b'A' and b <= b'Z') or (b >= b'0' and b <= b'9') or b == b'_' or b == b'$') {
+                break
+            }
+            self.at += 1
+        }
+        if self.at == from {
+            panic("expected a name at `{self.text[from..]}`")
+        }
+        return self.text[from..self.at].copy()
+    }
+}

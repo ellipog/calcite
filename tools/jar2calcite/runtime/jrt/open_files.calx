@@ -690,10 +690,29 @@ pub fn channel_read_at(vm: mut Vm, this: Ref, to: Ref, at: i64) -> i32 ! Thrown 
     return try read_into(mut vm, f, at, to)
 }
 
+/// Whether it's a plugin's own kind of channel, as H2 has over a file that's encrypted or in parts. Java's
+/// own code on top of one calls what that overrides.
+fn is_own(vm: Vm, channel: Ref) -> bool ! Thrown {
+    try vm.not_null(channel)
+    return vm.class_at(channel) != FILE_CHANNEL_IMPL
+}
+
+// One of a plugin's own has an open file too, with nothing in it, for whether it's closed.
+//@ java/nio/channels/FileChannel.<init>()V
+pub fn channel_init(vm: mut Vm, this: Ref) ! Thrown {
+    try vm.not_null(this)
+    let f = vm.new_object(OPEN_FILE)
+    vm.put_r(this, FILE, f)
+}
+
 //@ java/nio/channels/FileChannel.read([Ljava/nio/ByteBuffer;)J
 pub fn channel_read_all(vm: mut Vm, this: Ref, all: Ref) -> i64 ! Thrown {
+    let count = try vm.array_length(all)
+    if try is_own(vm, this) {
+        return try (vm.hooks.read_buffers)(mut vm, this, all, 0, count)
+    }
     var total = 0i64
-    for i in 0..try vm.array_length(all) {
+    for i in 0..count {
         let to = try vm.load_r(all, i)
         let n = try channel_read(mut vm, this, to)
         if n < 0 {
@@ -734,8 +753,12 @@ pub fn channel_write_at(vm: mut Vm, this: Ref, from: Ref, at: i64) -> i32 ! Thro
 
 //@ java/nio/channels/FileChannel.write([Ljava/nio/ByteBuffer;)J
 pub fn channel_write_all(vm: mut Vm, this: Ref, all: Ref) -> i64 ! Thrown {
+    let count = try vm.array_length(all)
+    if try is_own(vm, this) {
+        return try (vm.hooks.write_buffers)(mut vm, this, all, 0, count)
+    }
     var total = 0i64
-    for i in 0..try vm.array_length(all) {
+    for i in 0..count {
         let from = try vm.load_r(all, i)
         total += i64(try channel_write(mut vm, this, from))
     }
@@ -796,6 +819,13 @@ pub fn channel_is_open(vm: Vm, this: Ref) -> bool ! Thrown {
 //@ java/nio/channels/FileChannel.close()V
 pub fn channel_close(vm: mut Vm, this: Ref) ! Thrown {
     let f = try vm.get_r(this, FILE)
+    if try is_own(vm, this) {
+        if vm.peek_i(f, CLOSED) == 0 {
+            vm.put_i(f, CLOSED, 1)
+            try (vm.hooks.close_channel)(mut vm, this)
+        }
+        return
+    }
     try close_file(mut vm, f)
     vm.put_r(this, LOCK, NULL)
 }
@@ -915,18 +945,41 @@ fn lock(vm: mut Vm, this: Ref, from: i64, size: i64, shared: bool) -> Ref ! Thro
         fail bare(mut vm, OVERLAPPING_FILE_LOCK_EXCEPTION)
     }
     let o = vm.new_object(FILE_LOCK_IMPL)
-    vm.put_r(o, 0, this)
-    vm.put_l(o, 0, from)
-    vm.put_l(o, 1, size)
-    vm.put_i(o, 2, if shared { 1 } else { 0 })
+    fill_lock(mut vm, o, this, from, size, shared)
     vm.put_r(this, LOCK, o)
     return o
 }
 
 //@ java/nio/channels/FileChannel.lock()Ljava/nio/channels/FileLock;
-//@ java/nio/channels/FileChannel.tryLock()Ljava/nio/channels/FileLock;
 pub fn channel_lock(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    if try is_own(vm, this) {
+        return try (vm.hooks.lock_channel)(mut vm, this, 0, i64.MAX, 0)
+    }
     return try lock(mut vm, this, 0, i64.MAX, false)
+}
+
+//@ java/nio/channels/FileChannel.tryLock()Ljava/nio/channels/FileLock;
+pub fn channel_try_lock(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    if try is_own(vm, this) {
+        return try (vm.hooks.try_lock_channel)(mut vm, this, 0, i64.MAX, 0)
+    }
+    return try lock(mut vm, this, 0, i64.MAX, false)
+}
+
+//@ java/nio/channels/FileLock.<init>(Ljava/nio/channels/FileChannel;JJZ)V
+pub fn lock_init(vm: mut Vm, this: Ref, channel: Ref, from: i64, size: i64, shared: bool) ! Thrown {
+    try vm.not_null(channel)
+    if from < 0 or size < 0 or size > i64.MAX - from {
+        fail illegal(mut vm, if from < 0 { "Negative position" } else if size < 0 { "Negative size" } else { "Negative position + size" })
+    }
+    fill_lock(mut vm, this, channel, from, size, shared)
+}
+
+fn fill_lock(vm: mut Vm, o: Ref, channel: Ref, from: i64, size: i64, shared: bool) {
+    vm.put_r(o, 0, channel)
+    vm.put_l(o, 0, from)
+    vm.put_l(o, 1, size)
+    vm.put_i(o, 2, if shared { 1 } else { 0 })
 }
 
 //@ java/nio/channels/FileChannel.lock(JJZ)Ljava/nio/channels/FileLock;
@@ -940,8 +993,17 @@ pub fn lock_valid(vm: Vm, this: Ref) -> bool ! Thrown {
     return vm.peek_r(try vm.get_r(this, 0), LOCK) == this
 }
 
-//@ java/nio/channels/FileLock.release()V
 //@ java/nio/channels/FileLock.close()V
+pub fn lock_close(vm: mut Vm, this: Ref) ! Thrown {
+    try vm.not_null(this)
+    if vm.class_at(this) == FILE_LOCK_IMPL {
+        try lock_release(mut vm, this)
+    } else {
+        try (vm.hooks.release_lock)(mut vm, this)
+    }
+}
+
+//@ java/nio/channels/FileLock.release()V
 pub fn lock_release(vm: mut Vm, this: Ref) ! Thrown {
     let channel = try vm.get_r(this, 0)
     if vm.peek_i(vm.peek_r(channel, FILE), CLOSED) != 0 {
@@ -965,6 +1027,12 @@ pub fn lock_position(vm: Vm, this: Ref) -> i64 ! Thrown {
 //@ java/nio/channels/FileLock.size()J
 pub fn lock_size(vm: Vm, this: Ref) -> i64 ! Thrown {
     return try vm.get_l(this, 1)
+}
+
+//@ java/nio/channels/FileLock.overlaps(JJ)Z
+pub fn lock_overlaps(vm: Vm, this: Ref, from: i64, size: i64) -> bool ! Thrown {
+    let start = try vm.get_l(this, 0)
+    return from < start.saturating_add(vm.peek_l(this, 1)) and start < from.saturating_add(size)
 }
 
 //@ java/nio/channels/FileLock.channel()Ljava/nio/channels/FileChannel;
