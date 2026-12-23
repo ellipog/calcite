@@ -133,7 +133,7 @@ export const SERVER_JA: ServerDict = {
 				done: '全 {total} を {s} 秒で完了',
 				again: 'もう一度生成',
 				clock: '{s} 秒',
-				caption: '各正方形はベンチマーク対象の {total} チャンク（1 ドット＝1 チャンク）で、同一マシン（{cpu}、{passes} 回の中央値）の実測速度で埋まります。Calcite と Pumpkin は Minecraft 26.4.1、Java サーバーは 26.3 です。',
+				caption: '各正方形はベンチマーク対象の {total} チャンク（1 ドット＝1 チャンク）で、同一マシン（{cpu}、{passes} 回の中央値）の実測速度で埋まります。Minecraft のバージョンは Calcite が 26.4.1、Pumpkin が 26.4、Java サーバーが 26.3 です。',
 				captionPacks: '各正方形は Terralith・Terratonic 導入時の {total} チャンク（1 ドット＝1 チャンク）で、同一マシン（{cpu}、Minecraft 26.3、{passes} 回の中央値）の実測速度で埋まります。',
 				aria: '{name}: {threads} で毎秒 {v} チャンク',
 			},
@@ -207,7 +207,7 @@ export const SERVER_JA: ServerDict = {
 			cols: ['スレッド', 'Calcite', 'C2ME', 'Paper', 'バニラ', 'Calcite CPU (秒)'],
 			memCol: 'Calcite メモリ (MiB)',
 			pointsLeftVanilla: [
-				'データパックなしのバニラ地形、シードは C2ME と同じ {seed}（Linux、1 サーバーずつ実行した {passes} 周回ローテーションの中央値）。Calcite と Pumpkin は Minecraft 26.4.1、Java サーバー基準値は同一マシン上の 26.3 です。',
+				'データパックなしのバニラ地形、シードは C2ME と同じ {seed}（Linux、1 サーバーずつ実行した {passes} 周回ローテーションの中央値）。Minecraft のバージョンは Calcite が 26.4.1、Pumpkin が 26.4、Java サーバー基準値は同一マシン上の 26.3 です。',
 				'各起動とも新規ワールドで原点周囲 {warmup} ブロックをウォームアップした後、(1,000,000, 1,000,000) 周囲の半径 {radius} ブロック（{chunks} チャンク）を計測。',
 				'Java サーバーは JDK 25 で C2ME のフラグと事前確保した 16 GiB ヒープを使用しているためメモリ比較から除外しています。ピーク RSS は Calcite が 761〜1,307 MiB、Pumpkin が 668〜1,079 MiB でした。',
 				'長時間実行するとバニラ＋Chunky はヒープを使い切るため、120 秒ごとにバニラの save-all flush を入れており、約 8% のコストがかかります。C2ME のベンチマークでは非公開の改変 Chunky が使われています。',
