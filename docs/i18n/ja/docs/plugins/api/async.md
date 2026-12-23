@@ -162,3 +162,21 @@ int32_t calcite_v1_async_udp_listen(uint64_t ctx, const uint8_t* address_ptr, si
 | `callback` | `u32` | コールバック番号。 |
 
 結果: [`handle:async_op`](README.md#handles). 待ち受け用ソケット。返信には kit.udp_reply、終了には async_cancel を使います。
+
+## async_wait
+
+プラグインの操作の結果かソケットのメッセージが届くまで、または `timeout_ms` が過ぎるまで、サーバーを止めて待ちます。Paper 用に書かれたコードは、メインスレッドでウェブやデータベースに問い合わせるときにこうします。その後 `async_result` で結果を得られ、その結果についてコールバックは呼ばれません。次の呼び出しは次の結果を返します。この時間はプラグインの予算に数えません。1 ティックの間にプラグインが待てるのは、`hold_tick` で 1 ティックにかけられる時間と同じ 5 秒までです。すべてのプラグインを合わせると、ファイルとチャンクを含めて 15 秒までで、`crash-hang-seconds` か `max-tick-time` が 25 秒に満たなければこれより短くなります。サーバーの起動中、最初のティックの前は、プラグインごとに 1 分まで待てます。ネイティブプラグインは `unsupported` を受け取ります。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 410 | 1.21 | global, server | `hold_tick` | `async_io` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_async_wait(uint64_t ctx, uint32_t timeout_ms, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `timeout_ms` | `u32` | 待つ時間の上限 (ミリ秒)。 |
+
+結果: [`layout:AsyncWait`](types.md#asyncwait). 何が届いたかと、かかった時間。
