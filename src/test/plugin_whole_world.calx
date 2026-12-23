@@ -1,11 +1,12 @@
 /// A plugin granted `whole_world` (CAL-2839), whose calls run in the server scope: from a command,
 /// a timer, a task or an event of a player in one region it reaches the players, blocks and
 /// entities of every other region and world, and its later reads in the same call see what it
-/// changed. The regions tick in parallel all the while, and the run comes out the same on one
-/// worker and on four, natively and on Wasmtime. A plugin beside it that didn't ask for the
-/// capability is still held to its region.
+/// changed. The run comes out the same on one worker and on four, natively and on Wasmtime. A
+/// plugin beside it that didn't ask for the capability is still held to its region. The regions tick
+/// in parallel all the while, unless a plugin hears hits or heals.
 module test.plugin_whole_world
 
+import plugin.bundle.{native_ext}
 import plugin.loader.{Notice, PluginHost, Settings}
 import plugin.notices.{why}
 import plugin.wasm.{WasmConfig}
@@ -16,7 +17,7 @@ import protocol.wire.{Reader}
 import server.i18n.{Locale}
 import std.crypto.{RsaKey}
 import std.env.{variable}
-import std.fs.{copy_dir_all, make_dir_all, remove_dir_all, temp_dir}
+import std.fs.{copy, copy_dir_all, exists, make_dir_all, remove_dir_all, temp_dir}
 import std.net.{Net}
 import std.path.{join}
 import std.pool.{set_workers}
@@ -324,6 +325,43 @@ pub fn on_damage(ctx: ServerCtx, e: Event) ! AbiError {
 }
 "#
 
+// It reaches everyone as `reach` does, but hears no hits or heals, so the regions' mobs still
+// take their turns on workers.
+const WIDE: str = #"
+import calcite.{AbiError, Player, ServerCtx, World}
+import calcite.attrs.{command, every, plugin}
+import calcite.kit.{Text}
+
+@plugin(id: "wide", api: "1.20")
+pub struct Wide {
+    locate: Locate
+    pulse: Pulse
+}
+
+fn place(ctx: ServerCtx, p: Player) -> String ! AbiError {
+    let at = try ctx.player_location(p)
+    return "{try ctx.player_name(p)} at {try ctx.world_name(World { raw: at.world })} {at.x} {at.y} {at.z}"
+}
+
+@command("locate")
+pub fn locate(ctx: ServerCtx, name: String) -> Text ! Text {
+    return Text.plain("{try place(ctx, try ctx.player_by_name(name))}.")
+}
+
+// Everyone is told each tick where the others are, so its calls and the regions' turns interleave.
+@every(1)
+pub fn pulse(ctx: ServerCtx) ! AbiError {
+    let online = try ctx.server_players()
+    for info in online {
+        for other in online {
+            if other.player == info.player { continue }
+            let line = try Text.plain("pulse {try place(ctx, Player { raw: other.player })}").component(ctx)
+            try ctx.player_send(Player { raw: info.player }, line, true)
+        }
+    }
+}
+"#
+
 const PLAIN: str = #"
 import calcite.{AbiError, Player, RegionCtx, STATUS_OUT_OF_REGION, World}
 import calcite.attrs.{command, plugin}
@@ -344,17 +382,29 @@ pub fn peek(ctx: RegionCtx, src: Source, target: Player) -> Text ! Text {
 }
 "#
 
-fn started(dir: String, runtime: String) -> Rig {
+// Puts the plugins `ids` of the folder `from` in the `plugins` folder of the server folder `home`.
+fn copy_plugins(from: String, home: String, ids: List<str>) {
+    let to = join(home.copy(), "plugins")
+    make_dir_all(to.copy())!
+    for id in ids {
+        for file in ["{id}.toml", "{id}.wasm", "{id}.{native_ext()}"] {
+            let one = join(from.copy(), file.copy())
+            if exists(one.copy()) { copy(one, join(to.copy(), file))! }
+        }
+    }
+}
+
+fn started(dir: String, runtime: String, ids: List<str>) -> Rig {
     var vanilla = load_vanilla_data()
     vanilla.world.settings.command_spam_threshold_seconds = 0
-    var settings = Settings { dir: join(dir.copy(), "plugins"), cache: join(dir.copy(), "cache"), reports: join(dir.copy(), "reports"), universe: dir.copy(), trusted: [String("reach"), String("plain")] }
+    var settings = Settings { dir: join(dir.copy(), "plugins"), cache: join(dir.copy(), "cache"), reports: join(dir.copy(), "reports"), universe: dir.copy(), trusted: ids.map(|id| String(id)) }
     settings.budgets.tick_ms = 5000
     if runtime == "wasm" { settings.wasm = some(WasmConfig { allow_download: true }) }
     var host = PluginHost.start(settings, [])
     for n in host.take_notices() {
         if let Notice.Refused(id, problem) = n { panic("{id}: {why(problem, Locale.En)}") }
     }
-    assert(host.plugins.len() == 2 and host.plugins[0].runtime == runtime and host.plugins[1].runtime == runtime)
+    assert(host.plugins.len() == ids.len() and host.plugins.all(|p| p.runtime == runtime))
     assert(host.whole_world(), "no plugin was granted whole_world")
     host.bind_registries(vanilla.registries.copy())
     let net = Net.new()!
@@ -396,7 +446,7 @@ fn said(rig: mut Rig, at: usize, line: String, log: mut List<String>) -> List<St
 }
 
 fn exercise(dir: String, runtime: String, log: mut List<String>) {
-    var rig = started(dir, runtime)
+    var rig = started(dir, runtime, ["reach", "plain"])
     rig.console("gamerule spawn_mobs false")
     rig.console("gamerule natural_health_regeneration false")
     let ann = rig.join("Ann")
@@ -506,19 +556,11 @@ fn exercise(dir: String, runtime: String, log: mut List<String>) {
     rig.accept_pending(ann)
     rig.tick_n(20)
 
-    // Two regions of one world with mobs in both: their turns run in the workers' waves with the
-    // plugin loaded, its timer calling in between.
-    let (a, regions) = rig.server.work_owner_for_test(0, 0, 0)
-    let (b, _) = rig.server.work_owner_for_test(0, 2004 >> 4, 0)
-    assert(regions.len() == 2 and a != b and a != 0 and b != 0, "one region: {regions}, {a}, {b}")
-    for x in [0, 2000] {
-        for n in 0..6 { rig.console("summon minecraft:cow {x + n} -60 {n + 8}") }
-    }
-    let turns = rig.server.live_actor_turns()
-    rig.tick_n(40)
-    let ran = rig.server.live_actor_turns() - turns
+    // Two regions of one world with mobs in both. `reach` hears hits, and is asked about one in the
+    // middle of a mob's turn, so none of them run on workers (D2564). In `waves` they do.
+    let ran = herds(mut rig)
     log.push("parallel turns {ran}")
-    assert(ran > 100, "only {ran} mob turns ran in the regions' waves")
+    assert(ran == 0, "{ran} mob turns ran on workers, though a plugin hears hits")
     must(said(mut rig, ann, "reach:locate Bob", mut log), "Bob at minecraft:overworld 2004.5 -60.0 4.5")
     must(said(mut rig, ann, "plain:peek Bob", mut log), "peek refused true from minecraft:overworld.")
 
@@ -546,13 +588,57 @@ fn exercise(dir: String, runtime: String, log: mut List<String>) {
     must(hello, "over ")
     must(said(mut rig, again, "reach:locate Bob", mut log), "Bob at minecraft:overworld 0.5 -60.0 0.5")
 
+    unfaulted(mut rig)
+    stopped(mut rig)
+    if let d = mut rig.server.driver.value { d.host.shutdown() }
+}
+
+// How many of the mobs' turns run on workers in 40 ticks, with cows in two regions of the
+// overworld, about x 0 and x 2000.
+fn herds(rig: mut Rig) -> u64 {
+    let (a, regions) = rig.server.work_owner_for_test(0, 0, 0)
+    let (b, _) = rig.server.work_owner_for_test(0, 2004 >> 4, 0)
+    assert(regions.len() == 2 and a != b and a != 0 and b != 0, "one region: {regions}, {a}, {b}")
+    for x in [0, 2000] {
+        for n in 0..6 { rig.console("summon minecraft:cow {x + n} -60 {n + 8}") }
+    }
+    let turns = rig.server.live_actor_turns()
+    rig.tick_n(40)
+    return rig.server.live_actor_turns() - turns
+}
+
+// With `wide` alone, the mobs of two regions take their turns on workers, its timer calling between
+// them, and its command reads the player in the other region right after.
+fn waves(dir: String, runtime: String, log: mut List<String>) {
+    var rig = started(dir, runtime, ["wide"])
+    rig.console("gamerule spawn_mobs false")
+    let ann = rig.join("Ann")
+    let bob = rig.join("Bob")
+    rig.console("tp Ann 4.5 -60 4.5")
+    rig.console("tp Bob 2004.5 -60 4.5")
+    rig.tick_n(3)
+    for c in [ann, bob] { rig.accept_pending(c) }
+    rig.tick_n(20)
+    _ = told(mut rig, ann)
+    let ran = herds(mut rig)
+    let heard = told(mut rig, ann)
+    log.push("parallel turns beside wide {ran}, {heard}")
+    assert(ran > 100, "only {ran} mob turns ran in the regions' waves")
+    let pulses = heard.filter(|l| l.contains("pulse Bob at minecraft:overworld 2004.5 -60.0 4.5")).len()
+    assert(pulses >= 39, "{pulses} calls of the timer: {heard}")
+    must(said(mut rig, ann, "wide:locate Bob", mut log), "Bob at minecraft:overworld 2004.5 -60.0 4.5.")
+    must(said(mut rig, bob, "wide:locate Ann", mut log), "Ann at minecraft:overworld 4.5 -60.0 4.5.")
+    unfaulted(mut rig)
+    stopped(mut rig)
+    if let d = mut rig.server.driver.value { d.host.shutdown() }
+}
+
+fn unfaulted(rig: mut Rig) {
     if let d = mut rig.server.driver.value {
         for n in d.host.take_notices() {
             if let Notice.Faulted(f) = n { panic("a plugin fault in {f.handler}: {f.message}") }
         }
     }
-    stopped(mut rig)
-    if let d = mut rig.server.driver.value { d.host.shutdown() }
 }
 
 pub fn main() {
@@ -561,13 +647,14 @@ pub fn main() {
         set_workers(case_workers())
         var log = List<String>()
         exercise(dir, runtime, mut log)
+        waves(join(dir.copy(), "waves"), runtime, mut log)
         for line in log { println(line) }
         return
     }
     let prebuilt = variable("CALCITE_WHOLE_WORLD_FIXTURES")
     let publish = "CALCITE_BUILD_WHOLE_WORLD_FIXTURES"
     var first: String? = none
-    for runtime in fixture_runtimes(prebuilt.copy(), publish, ["reach", "plain"]) {
+    for runtime in fixture_runtimes(prebuilt.copy(), publish, ["reach", "plain", "wide"]) {
         let dir = temp_dir()!
         let plugins = join(dir.copy(), "plugins")
         if let root = prebuilt {
@@ -576,6 +663,7 @@ pub fn main() {
             let wasm = runtime == "wasm"
             assert(build_plugin(dir.copy(), "reach", String(REACH), "\"commands\", \"events\", \"world_write\", \"whole_world\"", wasm, "1.20"), "building reach needs calx")
             assert(build_plugin(dir.copy(), "plain", String(PLAIN), "\"commands\"", wasm), "building plain needs calx")
+            assert(build_plugin(dir.copy(), "wide", String(WIDE), "\"commands\", \"whole_world\"", wasm, "1.20"), "building wide needs calx")
         }
         if let root = variable(publish) {
             make_dir_all(root.copy())!
@@ -585,7 +673,8 @@ pub fn main() {
             var running = List<(i32, String, Child)>()
             for workers in [1, 4] {
                 let home = temp_dir()!
-                copy_dir_all(plugins.copy(), join(home.copy(), "plugins"))!
+                copy_plugins(plugins, home, ["reach", "plain"])
+                copy_plugins(plugins, join(home.copy(), "waves"), ["wide"])
                 let child = Command.new(current_exe()).arg("plugin_whole_world").env("CALCITE_WHOLE_WORLD_DIR", home.copy()).env("CALCITE_WHOLE_WORLD_RUNTIME", String(runtime)).env("CALCITE_CASE_WORKERS", "{workers}").stdout(Stdio.Pipe).stderr(Stdio.Pipe).spawn()!
                 running.push((workers, home, child))
             }
