@@ -241,7 +241,7 @@ import server.entity_regions.{EntityRegions, RegionTally}
 import server.crash.{LevelPlace, ServerNow, culprit_of, frames_in}
 import server.i18n.{RescuePruneWait, StoreEvent, journal_kept_unflushed, log_replay_plugin, log_rescue_prune_resumed, log_rescue_prune_waiting, plugin_pack_source, replay_plugin_trust, restart_stores}
 import server.i18n.{anti_xray_layers, log_queue_too_deep, log_sets_too_deep, mspt_anti_xray}
-import server.i18n.{log_boxes_unread, log_plugin_asset_conflict, log_plugin_assets_behind_velocity, log_plugin_resource_pack, plugin_invalid_provider_starts}
+import server.i18n.{log_boxes_unread, log_entities_unread, log_plugin_asset_conflict, log_plugin_assets_behind_velocity, log_plugin_resource_pack, plugin_invalid_provider_starts}
 import plugin.abi_v1.{BlockBreakCall, BlockNeighborCall, BlockPlaceCall, BlockTickCall, BlockUseCall, BLOCK_CALLBACK_TICK, CALL_KIND_CALLBACK, EntityCollideCall, EntityHurtCall, EntityInteractCall, EntityPhysicsCall, EntityTickCall, REGISTRY_BLOCK, REGISTRY_BLOCK_ENTITY_TYPE}
 import plugin.callbacks.{delay_of, handled as answered_handled}
 import plugin.stats.{SLOT_CALLBACK, SLOT_OTHER}
@@ -7844,6 +7844,19 @@ fn stood(e: own ReadEntity) -> ReadEntity {
         },
         other => other,
     }
+}
+
+// Which of `entities` were kept as they were, as `3 minecraft:tnt, 1 minecraft:cow`; empty for none.
+fn kinds_kept(entities: List<ReadEntity>) -> String {
+    var counts = LinkedMap<String, i32>()
+    for e in entities {
+        let ReadEntity.Kept(Tag.Compound(tag)) = e else continue
+        let Tag.Str(id) = tag.find("id") else continue
+        counts[id.copy()] = (counts.get(id) ?? 0) + 1
+    }
+    var out = List<String>()
+    for (id, n) in counts { out.push("{n} {id}") }
+    return out.join(", ")
 }
 
 // The ID of what was read, none for what's kept as it was (D708).
@@ -52884,20 +52897,12 @@ impl Network {
         return some(id)
     }
 
-    // What's known of the blocks in the level `d`, or the world's own facts while it has none: the
-    // entities of the chunks kept loaded are read before its first tick, which gives it them, and
-    // one whose block isn't known would be skipped, and gone with the next save (CAL-3044).
-    fn facts_to_read(mut self, d: usize) -> Facts? {
-        if let shared = self.levels[d].shared_env() { return some(shared.value.facts.copy()) }
-        if not self.world.natural_ready() { return none }
-        return if let n = self.world.natural { some(n.facts.copy()) } else { none }
-    }
-
     // TNT's default state in the level `d`, as primed TNT shows it, `DEFAULT_BLOCK_STATE`, and
     // the tag `BlockState.CODEC` writes of it, which primed TNT saves (CAL-182); none without the
-    // level's blocks.
+    // level's blocks, which `block_facts` has before its first tick too, as what the chunks kept
+    // loaded hold is read in then (CAL-3044).
     fn tnt_block(mut self, d: usize) -> (u32, Tag)? {
-        let f = self.facts_to_read(d) else return none
+        let f = self.block_facts(d) else return none
         let block = f.block_named(String("minecraft:tnt")) else return none
         let state = f.default_state(block)
         var tag: Tag? = none
@@ -89001,6 +89006,11 @@ impl Network {
                 if let line = problems.close(entity_logger()) {
                     lines.push(line)
                 }
+                let what = kinds_kept(entities)
+                if not what.is_empty() {
+                    let world = self.world.dims[d].id.to_string()
+                    lines.push(Entry.error(log_entities_unread(Locale.En, pos.x, pos.z, world, what)).calcite(Look.Words(log_entities_unread(self.locale, pos.x, pos.z, world, what))))
+                }
             },
         }
         for e in lines {
@@ -89515,7 +89525,7 @@ impl Network {
         if type_id == "minecraft:falling_block" and codecs_ready {
             // A falling block (CAL-243), its block read with `BlockState.CODEC`, sand where it
             // doesn't read.
-            let (state, block, anvil) = self.falling_block_of(d, tag) else return none
+            let (state, block, anvil) = self.falling_block_of(d, tag) else return some(self.read_kept(tag))
             let id = self.take_entity_id()
             let seed = self.entity_seed(id)
             if let p = FallingBlock.loaded(id, seed, tag, state, block, anvil, mut lines) {
@@ -89526,7 +89536,7 @@ impl Network {
         if type_id == "minecraft:tnt" and codecs_ready {
             // Primed TNT (CAL-182), its block read with `BlockState.CODEC`, TNT's default where
             // it doesn't read.
-            let (default_state, default_block) = self.tnt_block(d) else return none
+            let (default_state, default_block) = self.tnt_block(d) else return some(self.read_kept(tag))
             var state = default_state
             var block = default_block
             if tag.contains("block_state") {
@@ -89688,13 +89698,17 @@ impl Network {
             // first variant, and read as `Entity.load` reads it in: a frame's item with
             // `ItemStack.CODEC`, a painting's variant by its name.
             if not codecs_ready {
-                return none
+                return some(self.read_kept(tag))
+            }
+            var first: (i32, String, i32, i32)? = none
+            if type_id == "minecraft:painting" {
+                first = self.painting_variant(0)
+                if first == none { return some(self.read_kept(tag)) }
             }
             let id = self.take_entity_id()
             let seed = self.entity_seed(id)
-            if type_id == "minecraft:painting" {
-                let first = self.painting_variant(0) else return none
-                var painting = Hanging.painting(id, seed, (0, 0, 0), SOUTH, first)
+            if let any_one = first {
+                var painting = Hanging.painting(id, seed, (0, 0, 0), SOUTH, any_one)
                 var variant: (i32, String, i32, i32)? = none
                 if tag.contains("variant") {
                     if let Tag.Str(name) = tag["variant"] {
@@ -89774,13 +89788,7 @@ impl Network {
             }
             return none
         }
-        if type_id != "minecraft:item" or not codecs_ready {
-            // Kept as it was, with the IDs it and its passengers take all the same, as vanilla
-            // makes each whose type it knows, `loadEntityRecursive` (D588).
-            let kept = self.kept_ids(tag)
-            self.skip_entity_ids(kept)
-            return some(ReadEntity.Kept(Tag.Compound(tag.copy())))
-        }
+        if type_id != "minecraft:item" or not codecs_ready { return some(self.read_kept(tag)) }
         var stack: Tag? = none
         if tag.contains("Item") {
             if let codecs = self.items {
@@ -89800,6 +89808,15 @@ impl Network {
             return none
         }
         return some(ReadEntity.Item(e))
+    }
+
+    // The entity `tag` saves kept as it was, to be saved again so, where Calcite hasn't what reading
+    // it takes, with the IDs it and its passengers take all the same, as vanilla makes each whose type
+    // it knows, `loadEntityRecursive` (D588). `entity_chunk_apply` tells of it.
+    fn read_kept(mut self, tag: JavaHashMap<String, Tag>) -> ReadEntity {
+        let kept = self.kept_ids(tag)
+        self.skip_entity_ids(kept)
+        return ReadEntity.Kept(Tag.Compound(tag.copy()))
     }
 
     // A mob of the kind `species` loaded from `tag`, with the next ID and a seed from it, as
@@ -92795,9 +92812,11 @@ impl Network {
     // drawing from the trident's own random; `intValue`, none below 0, held to 0 to 127.
     fn trident_loyalty(mut self, d: usize, stack: Tag, a: mut Arrow) {
         a.set_loyalty(0)
-        let shared = self.levels[d].world_loot() else return
-        let env = self.levels[d].shared_env() else return
-        let Env { facts: f, .. } = env.value
+        // The world's own of what the level's first tick gives it, as a trident in a chunk kept loaded
+        // is read before that (CAL-3044).
+        let lent = self.levels[d].world_loot()
+        let shared = (if lent != none { lent } else { self.loot_of() }) else return
+        let f = self.block_facts(d) else return
         let this = if self.enchant_asks_in(d) != none { snapshot_looted(String("minecraft:trident"), a.body, a.saved(), some(a.item.copy())) } else { body_looted(String("minecraft:trident"), a.body) }
         let params = LootParams { origin: some((a.body.x, a.body.y, a.body.z)), this_entity: true, this: some(this) }
         var missing = List<String>()
@@ -93796,7 +93815,7 @@ impl Network {
     // it doesn't read, as the codecs write it back, and whether it's an anvil, `BlockTags.ANVIL`,
     // which hurts what it lands on by default (CAL-243).
     fn falling_block_of(mut self, d: usize, tag: JavaHashMap<String, Tag>) -> (u32, Tag, bool)? {
-        let f = self.facts_to_read(d) else return none
+        let f = self.block_facts(d) else return none
         let sand = f.block_named(String("minecraft:sand")) else return none
         var state = f.default_state(sand)
         if tag.contains("BlockState") {
