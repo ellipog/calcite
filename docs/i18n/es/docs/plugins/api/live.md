@@ -2179,7 +2179,7 @@ Devuelve 1 si se cumple la condición y 0 si no.
 
 ## live_block_boxes
 
-Da a un bloque del plugin cajas propias donde está, en lugar de `collision` y `outline` de su estado: lo que se mueve se detiene en ellas, los proyectiles las golpean y las líneas que siguen contornos, también las de `live_clip`, se encuentran con ellas. Si el estado tiene un `collision` vacío, son solo su `outline` y no detienen nada que se mueva, tampoco los proyectiles. Para un bloque cuya definición tiene `own_shape`; si no, `unsupported`. Desaparecen con su entidad de bloque y su chunk, y no se guardan ni se envían a los clientes: ponlas cuando se cargue la entidad de bloque y cuando cambie lo que las decide. Lo que se apoya en el bloque o cuelga de él sigue dependiendo de su `support`. `not_found` si el chunk no está cargado.
+Da a un bloque del plugin cajas propias donde está, en lugar de `collision` y `outline` de su estado: lo que se mueve se detiene en ellas, los proyectiles las golpean y las líneas que siguen contornos, también las de `live_clip`, se encuentran con ellas. Si el estado tiene un `collision` vacío, son solo su `outline` y no detienen nada que se mueva, tampoco los proyectiles. Para un bloque cuya definición tiene `own_shape`; si no, `unsupported`. Desaparecen con el bloque, su entidad de bloque o su chunk, y no se guardan ni se envían a los clientes: ponlas cuando se cargue la entidad de bloque y cuando cambie lo que las decide. Lo que se apoya en el bloque o cuelga de él sigue dependiendo de su `support`. `not_found` si el chunk no está cargado.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |

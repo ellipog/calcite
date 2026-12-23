@@ -2179,7 +2179,7 @@ Returnerar 1 för ja och 0 för nej.
 
 ## live_block_boxes
 
-Ger ett av pluginens block egna lådor där det står, i stället för tillståndets `collision` och `outline`: det som rör sig stoppas av dem, projektiler träffar dem, och linjer som följer konturer, även från `live_clip`, möter dem. När tillståndet har en tom `collision` är de bara dess `outline`, och ingenting som rör sig stoppas av dem, inte heller projektiler. För ett block vars definition har `own_shape`, annars `unsupported`. De försvinner med blockentiteten och chunken, och sparas inte och skickas inte till klienter. Sätt dem när blockentiteten laddas och när det som avgör dem ändras. Det som står på eller hänger från blocket går fortfarande efter dess `support`. `not_found` när chunken inte är laddad.
+Ger ett av pluginens block egna lådor där det står, i stället för tillståndets `collision` och `outline`: det som rör sig stoppas av dem, projektiler träffar dem, och linjer som följer konturer, även från `live_clip`, möter dem. När tillståndet har en tom `collision` är de bara dess `outline`, och ingenting som rör sig stoppas av dem, inte heller projektiler. För ett block vars definition har `own_shape`, annars `unsupported`. De försvinner med blocket, blockentiteten eller chunken, och sparas inte och skickas inte till klienter. Sätt dem när blockentiteten laddas och när det som avgör dem ändras. Det som står på eller hänger från blocket går fortfarande efter dess `support`. `not_found` när chunken inte är laddad.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |

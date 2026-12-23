@@ -4054,9 +4054,9 @@ CALCITE_V1_IMPORT("live_may_build_as") int32_t calcite_v1_live_may_build_as(uint
  * and `outline`: what moves is stopped by them, projectiles hit them, and lines that go by
  * outlines, `live_clip`'s too, meet them. Where the state has an empty `collision` they're only
  * its `outline`, and nothing that moves is stopped by them, projectiles included. For a block
- * whose definition has `own_shape`, else `unsupported`. They go with its block entity and its
- * chunk, and aren't saved or sent to clients: set them as the block entity loads and as what
- * decides them changes. What stands on or hangs from the block still goes by its `support`.
+ * whose definition has `own_shape`, else `unsupported`. They go with the block, its block entity
+ * or its chunk, and aren't saved or sent to clients: set them as the block entity loads and as
+ * what decides them changes. What stands on or hangs from the block still goes by its `support`.
  * `not_found` where the chunk isn't loaded. (ID 407)
  */
 CALCITE_V1_IMPORT("live_block_boxes") int32_t calcite_v1_live_block_boxes(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, const uint8_t* boxes_ptr, size_t boxes_len, uint32_t set);

@@ -2179,7 +2179,7 @@ Returnerer 1 for ja og 0 for nei.
 
 ## live_block_boxes
 
-Gir en av pluginens blokker egne bokser der den står, i stedet for `collision` og `outline` i tilstanden: det som beveger seg, stoppes av dem, prosjektiler treffer dem, og linjer som følger omriss, også fra `live_clip`, treffer dem. Har tilstanden en tom `collision`, er de bare `outline`, og ingenting som beveger seg, stoppes av dem, heller ikke prosjektiler. For en blokk som har `own_shape` i definisjonen, ellers `unsupported`. De forsvinner med blokkentiteten og chunken, og lagres ikke og sendes ikke til klienter. Sett dem når blokkentiteten lastes, og når det som bestemmer dem, endres. Det som står på eller henger fra blokken, følger fortsatt `support`. `not_found` når chunken ikke er lastet.
+Gir en av pluginens blokker egne bokser der den står, i stedet for `collision` og `outline` i tilstanden: det som beveger seg, stoppes av dem, prosjektiler treffer dem, og linjer som følger omriss, også fra `live_clip`, treffer dem. Har tilstanden en tom `collision`, er de bare `outline`, og ingenting som beveger seg, stoppes av dem, heller ikke prosjektiler. For en blokk som har `own_shape` i definisjonen, ellers `unsupported`. De forsvinner med blokken, blokkentiteten eller chunken, og lagres ikke og sendes ikke til klienter. Sett dem når blokkentiteten lastes, og når det som bestemmer dem, endres. Det som står på eller henger fra blokken, følger fortsatt `support`. `not_found` når chunken ikke er lastet.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
