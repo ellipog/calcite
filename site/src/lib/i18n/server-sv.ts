@@ -133,7 +133,7 @@ export const SERVER_SV: ServerDict = {
 				done: 'alla {total} på {s} s',
 				again: 'Generera igen',
 				clock: '{s} s',
-				caption: 'Varje punkt är en av {total} chunkar. Kartorna spelar upp uppmätta hastigheter på en {cpu} (median av {passes} körningar): Calcite och Pumpkin med Minecraft 26.4.1, Java-servrarna med 26.3.',
+				caption: 'Varje punkt är en av {total} chunkar. Kartorna spelar upp uppmätta hastigheter på en {cpu} (median av {passes} körningar): Calcite med Minecraft 26.4.1, Pumpkin med 26.4, Java-servrarna med 26.3.',
 				captionPacks: 'Varje punkt är en av {total} chunkar. Kartorna spelar upp uppmätta hastigheter med Terralith och Terratonic på en {cpu} med Minecraft 26.3 (median av {passes} körningar).',
 				aria: '{name}: {v} chunkar per sekund med {threads}',
 			},
@@ -207,7 +207,7 @@ export const SERVER_SV: ServerDict = {
 			cols: ['trådar', 'Calcite', 'C2ME', 'Paper', 'vanilla', 'CPU för Calcite, s'],
 			memCol: 'Calcites minne, MiB',
 			pointsLeftVanilla: [
-				'Vanilla-terräng utan datapaket, på C2MEs seed, {seed} (Linux, median av {passes} roterande omgångar, en server åt gången). Calcite och Pumpkin körde på Minecraft 26.4.1, medan Java-siffrorna kommer från 26.3 på samma dator.',
+				'Vanilla-terräng utan datapaket, på C2MEs seed, {seed} (Linux, median av {passes} roterande omgångar, en server åt gången). Calcite körde på Minecraft 26.4.1 och Pumpkin på 26.4, medan Java-siffrorna kommer från 26.3 på samma dator.',
 				'Varje körning startar i en ny värld med en uppvärmning på {warmup} block runt origo och mäter sedan en radie på {radius} block runt koordinaterna 1 000 000, 1 000 000: {chunks} chunkar.',
 				'Java-servrarna körs på JDK 25 med C2MEs flaggor och en heap på 16 GiB som tas i bruk från start, så deras toppminne jämförs inte. Calcite nådde 761 till 1 307 MiB RSS och Pumpkin 668 till 1 079 MiB.',
 				'Under en lång körning fyller vanilla med Chunky upp sin heap. Därför får den vanillas egen save-all-flush var 120:e sekund, vilket kostar den runt 8 %. C2MEs benchmark ger vanilla en patchad Chunky som inte är publicerad.',
