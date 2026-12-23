@@ -772,14 +772,6 @@ fn store_taken(d: usize, kind: RecordKind) -> String {
     return "{d} {kind.folder()}"
 }
 
-// How a jigsaw block's Generate ends, `generate_jigsaw`: done, or with the exception vanilla throws
-// where its pool isn't one, or with what a piece threw, which vanilla's never do.
-enum JigsawDone {
-    Placed
-    NoPool(String)
-    PieceThrew(String)
-}
-
 // The task as vanilla's `ConfigurationTask.Type` writes it, or `null` for none.
 fn task_name(t: Task?) -> String {
     let task = t else return String("null")
@@ -109758,12 +109750,16 @@ impl Network {
     }
 
     // `JigsawBlockEntity.generate` (CAL-501), the jigsaw block's Generate button: from the block in
-    // front of it, by its `orientation`, `JigsawPlacement.generateJigsaw` of its pool, which must
-    // be one, `getOrThrow`, from its target, to the depth asked, the pieces' jigsaws kept if asked:
-    // the pieces made as `place jigsaw` makes them, then placed in the level as it places them,
-    // `place_jigsaw_pieces`, each's chunks read full before it. A pool that isn't throws, so the
-    // packet fails, `packet_failed`. The player who pressed it is back among the connections
-    // meanwhile, so the mobs the pieces add are tracked by them as by everyone.
+    // front of it, by its `orientation`, `JigsawPlacement.generateJigsaw` of its pool, from its
+    // target, to the depth asked, the pieces' jigsaws kept if asked: the pieces made as `place
+    // jigsaw` makes them, then placed in the level as it places them, `place_jigsaw_pieces`, each's
+    // chunks read full before it. A pool that isn't one is logged and places nothing, since 26.4
+    // (CAL-3028). The player who pressed it is back among the connections meanwhile, so the mobs
+    // the pieces add are tracked by them as by everyone.
+    //
+    // What a piece throws stops the pieces and the packet's handling, which vanilla's never does, so
+    // it's what Calcite doesn't run: it's logged as what a handler throws is, as `place jigsaw`
+    // fails with it (CAL-1332), and the player goes on.
     fn jigsaw_generate(mut self, con: mut Connection, j: ServerboundJigsawGenerate) {
         let slot = con.conn.slot()
         var lent = false
@@ -109771,26 +109767,23 @@ impl Network {
             self.put_conn(slot, con.copy())
             lent = true
         }
-        let done = self.generate_jigsaw(con.player.dim, j)
+        let threw = self.generate_jigsaw(con.player.dim, j)
         if lent {
             if let back = self.take_conn(slot) {
                 con = back
             }
         }
-        let packet = String("net.minecraft.network.protocol.game.ServerboundJigsawGeneratePacket")
-        match done {
-            JigsawDone.Placed => {},
-            JigsawDone.NoPool(problem) => self.packet_failed(mut con, "jigsaw_generate", packet, problem),
-            JigsawDone.PieceThrew(problem) => self.packet_error("jigsaw_generate", packet, problem),
+        if let problem = threw {
+            self.packet_error("jigsaw_generate", String("net.minecraft.network.protocol.game.ServerboundJigsawGeneratePacket"), problem)
         }
     }
 
-    // `jigsaw_generate` in the level `d`, and how it ends.
-    fn generate_jigsaw(mut self, d: usize, j: ServerboundJigsawGenerate) -> JigsawDone {
-        let Tag.Compound(m) = self.levels[d].block_entity_tag(j.pos.x, j.pos.y, j.pos.z) ?? Tag.End else return JigsawDone.Placed
+    // `jigsaw_generate` in the level `d`, and what a piece threw.
+    fn generate_jigsaw(mut self, d: usize, j: ServerboundJigsawGenerate) -> String? {
+        let Tag.Compound(m) = self.levels[d].block_entity_tag(j.pos.x, j.pos.y, j.pos.z) ?? Tag.End else return none
         let pool = jigsaw_identifier(m, "pool")
         let target = jigsaw_identifier(m, "target")
-        let shared = self.levels[d].shared_env() else return JigsawDone.Placed
+        let shared = self.levels[d].shared_env() else return none
         let Env { facts: f, .. } = shared.value
         let state = self.block_at(d, f, j.pos.x, j.pos.y, j.pos.z) ?? f.ids.air_state
         let orientation = f.get_name(state, String("orientation")) ?? String("north_up")
@@ -109807,27 +109800,26 @@ impl Network {
             self.logs.push(e.copy())
         }
         lines.clear()
-        let back = made else return JigsawDone.Placed
+        let back = made else return none
         if back.unread != none {
-            return JigsawDone.NoPool("java.lang.IllegalStateException: Missing element ResourceKey[minecraft:worldgen/template_pool / {pool}]")
+            self.logs.push(Entry.error("Unable to generate jigsaw with missing target pool {pool}"))
+            return none
         }
-        let start = back.start else return JigsawDone.Placed
+        let start = back.start else return none
         if back.bounds == none {
-            return JigsawDone.Placed
+            return none
         }
         jp.start = some(start.copy())
-        // What a piece throws stops the pieces and the packet's handling, which vanilla's never
-        // does, so it's what Calcite doesn't run: it's logged as what a handler throws is, as
-        // `place jigsaw` fails with it (CAL-1332), and the player goes on (CAL-3028).
-        let done = match self.place_jigsaw_pieces(d, jp, back.piece_chunks, start, x, y, z) {
-            ok(_) => JigsawDone.Placed,
+        var threw: String? = none
+        match self.place_jigsaw_pieces(d, jp, back.piece_chunks, start, x, y, z) {
+            ok(_) => {},
             err(t) => {
                 let class = java_class_name(t.exception)
-                JigsawDone.PieceThrew(if t.message.is_empty() { class } else { "{class}: {t.message}" })
+                threw = some(if t.message.is_empty() { class } else { "{class}: {t.message}" })
             },
         }
         self.heard_now(d)
-        return done
+        return threw
     }
 
     // `handleTeleportToEntityPacket` (CAL-446): for a spectator, the first level, in the server's
