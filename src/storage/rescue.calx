@@ -3125,14 +3125,16 @@ struct PlannedFile {
 }
 
 // A record a restartable recovery puts in place, in the folder `at` of its stores: the journal's
-// bytes as a region file stores them and their NBT, none for an entity chunk cleared; the bytes
-// to keep from the old record; and whether the store needs a write.
+// bytes as a region file stores them, none for an entity chunk cleared; whether there's an old record to
+// keep, and its bytes, but where they're in a region file, which is read again as they're replaced, as all
+// of them at once would take several times the memory the journal does (CAL-2980); and whether the store
+// needs a write.
 struct PlannedRecord {
     at: usize
     key: String
     pos: ChunkPos
     bytes: List<u8>?
-    nbt: List<u8>?
+    keeps: bool
     old: List<u8>?
     differs: bool
     chain: List<JournalWrite> = []
@@ -3288,7 +3290,16 @@ fn recover_restartable<S: RecoveryStores>(rescue: String, world: String, stamp: 
             if not p.differs {
                 continue
             }
-            if let o = p.old {
+            if p.keeps {
+                var old = p.old.copy()
+                if old == none {
+                    var ignored = List<Entry>()
+                    if let ChunkRead.Stored(s) = folders[p.at].store.read_chunk(p.pos, mut ignored) { old = some(stored_bytes(p.pos, s).0) }
+                }
+                let o = old else {
+                    failed = some("{p.key} can't be read again from its store")
+                    break
+                }
                 stores.before_change()
                 if let e = keep_once(replaced, "{p.key[..p.key.len() - 6]}.nbt", o, mut stores) {
                     failed = some(e)
@@ -3547,7 +3558,7 @@ fn plan_records(latest: Map<String, Latest>, order: List<String>, folders: mut L
                 }),
             }
             let original: List<u8>? = if let RevisionRead.Found(_, old_nbt) = current { old_nbt.copy() } else { none }
-            out.push(PlannedRecord { at: at, key: key.copy(), pos: pos, bytes: none, nbt: none, old: original, differs: start < chain.len(), chain: chain, start: start, corrupt: corrupt })
+            out.push(PlannedRecord { at: at, key: key.copy(), pos: pos, bytes: none, keeps: original != none, old: original, differs: start < chain.len(), chain: chain, start: start, corrupt: corrupt })
             continue
         }
         var bytes: List<u8>? = none
@@ -3574,15 +3585,12 @@ fn plan_records(latest: Map<String, Latest>, order: List<String>, folders: mut L
         match held {
             ChunkRead.Absent => {},
             ChunkRead.Stored(s) => {
-                match unpack(pos, s.copy(), mut ignored) {
-                    ok(some(n)) => old = some(n),
-                    _ => {
-                        unreadable = some(String("what it holds doesn't unpack"))
-                        raw = some(match s.external {
-                            External.Bytes(b) => b.copy(),
-                            _ => s.sectors.copy(),
-                        })
-                    },
+                let (there, unpacks) = stored_bytes(pos, s)
+                if unpacks {
+                    old = some(there)
+                } else {
+                    unreadable = some(String("what it holds doesn't unpack"))
+                    raw = some(there)
                 }
                 if chunk {
                     let journaled = match chunk_root(pos, payload) {
@@ -3620,10 +3628,21 @@ fn plan_records(latest: Map<String, Latest>, order: List<String>, folders: mut L
         } else {
             done.entities += 1
         }
-        let backup = if old != none { old } else { raw }
-        out.push(PlannedRecord { at: at, key: key.copy(), pos: pos, bytes: bytes, nbt: nbt, old: backup, differs: differs })
+        let keeps = old != none or raw != none
+        let backup: List<u8>? = if folders[at].store.is_anvil() { none } else if old != none { old } else { raw }
+        out.push(PlannedRecord { at: at, key: key.copy(), pos: pos, bytes: bytes, keeps: keeps, old: backup, differs: differs })
     }
     return none
+}
+
+// What a store holds at `pos`, `s`: its NBT, and true, or where that doesn't unpack the bytes as they are.
+fn stored_bytes(pos: ChunkPos, s: Stored) -> (List<u8>, bool) {
+    var ignored = List<Entry>()
+    if let ok(some(nbt)) = unpack(pos, s.copy(), mut ignored) { return (nbt, true) }
+    return (match s.external {
+        External.Bytes(b) => b.copy(),
+        _ => s.sectors.copy(),
+    }, false)
 }
 
 // Each file in `planned` read back, as `calcite --check-world` reads it, and as the journal's
@@ -3676,12 +3695,11 @@ fn read_back_records(folders: mut List<FolderStore>, planned: List<PlannedRecord
         let read_back = folders[p.at].store.read_chunk(p.pos, mut ignored)
         keep_late(ignored, mut lines)
         let holds = match read_back {
-            ChunkRead.Absent => p.nbt == none,
-            ChunkRead.Stored(s) => {
-                match unpack(p.pos, s, mut ignored) {
-                    ok(some(n)) => p.nbt == some(n),
-                    _ => false,
-                }
+            ChunkRead.Absent => p.bytes == none,
+            ChunkRead.Stored(s) => if let journaled = p.bytes {
+                stored_bytes(p.pos, s) == stored_bytes(p.pos, Stored { sectors: journaled.copy(), length: i64.wrap(journaled.len()), external: External.None })
+            } else {
+                false
             },
             ChunkRead.Failed(_) => false,
         }
