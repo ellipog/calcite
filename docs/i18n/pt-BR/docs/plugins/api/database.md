@@ -7,7 +7,7 @@ description: Funções de calcite_v1 do grupo de bancos de dados.
 
 Gerado por tools/gen_plugin_abi.calx a partir de plugins/api/v1/calcite_v1.toml. Não edite manualmente.
 
-Bancos de dados SQLite na pasta de dados do plugin, usados uma chamada por vez, como a própria interface do SQLite. Servem para código que traz seu próprio driver de banco de dados, como um plugin convertido de Java. `async_sql` é mais simples e não segura o tick. O SQL não alcança nenhum outro arquivo: `ATTACH` e `VACUUM INTO` só aceitam um banco na memória. Cada chamada retorna uma resposta que começa com 33 bytes em little-endian: o código de resultado do SQLite (`i32`), indicadores (`u8`: 1 para uma transação aberta, 2 quando outra conexão do plugin tem uma trava), `changes()`, `total_changes()` e o ID da última linha inserida (`i64` cada), e o tamanho do que o SQLite diz de um erro (`u32`), que fica no fim da resposta. Um erro do SQLite também é uma resposta assim. Uma chamada que falha retorna `bad_handle` para um banco ou uma instrução que não existe, `denied` para um caminho fora da pasta, e `budget_exceeded` acima dos limites da pasta de dados. O tempo gasto nessas chamadas não conta para os orçamentos do plugin.
+Bancos de dados SQLite na pasta de dados do plugin, usados uma chamada por vez, como a própria interface do SQLite. Servem para código que traz seu próprio driver de banco de dados, como um plugin convertido de Java. `async_sql` é mais simples e não segura o tick. O SQL não alcança nenhum outro arquivo: `ATTACH` e `VACUUM INTO` só aceitam um banco na memória. Cada chamada retorna uma resposta que começa com 33 bytes em little-endian: o código de resultado do SQLite (`i32`), indicadores (`u8`: 1 para uma transação aberta, 2 quando a chamada falhou porque o SQLite teria esperado por uma trava, que outra conexão do plugin pode ter), `changes()`, `total_changes()` e o ID da última linha inserida (`i64` cada), e o tamanho do que o SQLite diz de um erro (`u32`), que fica no fim da resposta. Um erro do SQLite também é uma resposta assim. Uma chamada que falha retorna `bad_handle` para um banco ou uma instrução que não existe, `denied` para um caminho fora da pasta, e `budget_exceeded` acima dos limites da pasta de dados. O tempo gasto nessas chamadas não conta para os orçamentos do plugin.
 
 ## database_open
 
@@ -63,7 +63,7 @@ int32_t calcite_v1_database_run(uint64_t ctx, uint32_t database, const uint8_t* 
 | `database` | `u32` | O banco de dados. |
 | `sql` | `bytes` | As instruções, em UTF-8. |
 
-Resultado: `bytes`. Uma resposta.
+Resultado: `bytes`. Uma resposta com quantos bytes do texto estão prontos (`u32`), até a instrução que falhou, se alguma falhou.
 
 ## database_prepare
 
@@ -140,7 +140,7 @@ int32_t calcite_v1_database_set(uint64_t ctx, uint32_t database, uint32_t settin
 | --- | --- | --- |
 | `database` | `u32` | O banco de dados. |
 | `setting` | `u32` | 0 para quantos milissegundos ela espera pela trava de outro programa, 1 para parar as instruções em andamento, e a partir de 16 para os limites do SQLite, pelo número deles no SQLite mais 16. |
-| `value` | `i64` | O novo valor. Um negativo deixa um limite como está. |
+| `value` | `i64` | O novo valor. Um negativo não muda nada. |
 
 Resultado: `bytes`. Uma resposta com o que era antes (`i64`).
 

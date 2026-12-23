@@ -7,7 +7,7 @@ description: Funciones de calcite_v1 del grupo de bases de datos.
 
 Generado por tools/gen_plugin_abi.calx a partir de plugins/api/v1/calcite_v1.toml. No editar a mano.
 
-Bases de datos SQLite en la carpeta de datos del plugin, manejadas llamada a llamada como la propia interfaz de SQLite. Sirven para código que trae su propio controlador de base de datos, como un plugin convertido de Java. `async_sql` es más sencilla y no retrasa el tick. SQL no llega a ningún otro archivo: `ATTACH` y `VACUUM INTO` solo aceptan una base de datos en memoria. Cada llamada devuelve una respuesta que empieza con 33 bytes en little-endian: el código de resultado de SQLite (`i32`), indicadores (`u8`: 1 si hay una transacción abierta, 2 si otra conexión del plugin tiene un bloqueo), `changes()`, `total_changes()` y el ID de la última fila insertada (`i64` cada uno), y la longitud de lo que dice SQLite de un error (`u32`), que va al final de la respuesta. Un error de SQLite también es una respuesta así. Una llamada fallida devuelve `bad_handle` si la base de datos o la sentencia no existe, `denied` si la ruta sale de la carpeta y `budget_exceeded` al superar los límites de la carpeta de datos. El tiempo de estas llamadas no cuenta para los presupuestos del plugin.
+Bases de datos SQLite en la carpeta de datos del plugin, manejadas llamada a llamada como la propia interfaz de SQLite. Sirven para código que trae su propio controlador de base de datos, como un plugin convertido de Java. `async_sql` es más sencilla y no retrasa el tick. SQL no llega a ningún otro archivo: `ATTACH` y `VACUUM INTO` solo aceptan una base de datos en memoria. Cada llamada devuelve una respuesta que empieza con 33 bytes en little-endian: el código de resultado de SQLite (`i32`), indicadores (`u8`: 1 si hay una transacción abierta, 2 si la llamada falló porque SQLite habría esperado un bloqueo, que puede tener otra conexión del plugin), `changes()`, `total_changes()` y el ID de la última fila insertada (`i64` cada uno), y la longitud de lo que dice SQLite de un error (`u32`), que va al final de la respuesta. Un error de SQLite también es una respuesta así. Una llamada fallida devuelve `bad_handle` si la base de datos o la sentencia no existe, `denied` si la ruta sale de la carpeta y `budget_exceeded` al superar los límites de la carpeta de datos. El tiempo de estas llamadas no cuenta para los presupuestos del plugin.
 
 ## database_open
 
@@ -63,7 +63,7 @@ int32_t calcite_v1_database_run(uint64_t ctx, uint32_t database, const uint8_t* 
 | `database` | `u32` | La base de datos. |
 | `sql` | `bytes` | Las sentencias, en UTF-8. |
 
-Resultado: `bytes`. Una respuesta.
+Resultado: `bytes`. Una respuesta con cuántos bytes del texto están hechos (`u32`), hasta la sentencia que falló si falló alguna.
 
 ## database_prepare
 
@@ -140,7 +140,7 @@ int32_t calcite_v1_database_set(uint64_t ctx, uint32_t database, uint32_t settin
 | --- | --- | --- |
 | `database` | `u32` | La base de datos. |
 | `setting` | `u32` | 0 para cuántos milisegundos espera el bloqueo de otro programa, 1 para detener las sentencias en curso, y desde 16 para los límites de SQLite, por su número en SQLite más 16. |
-| `value` | `i64` | Su valor nuevo. Uno negativo deja un límite como está. |
+| `value` | `i64` | Su valor nuevo. Uno negativo no cambia nada. |
 
 Resultado: `bytes`. Una respuesta con lo que era antes (`i64`).
 

@@ -18,7 +18,8 @@
 ///   driver's own build.
 /// - **Time.** A statement past the deadline it's given stops with `SQLITE_INTERRUPT`. One that waits
 ///   for a lock waits as long as its connection's busy timeout says, but not at all for a lock of the
-///   plugin's own, which can't be given back while it waits.
+///   plugin's own, which can't be given back while it waits. The reply says so (`OWN_LOCK`), and the
+///   plugin asks again once something of its own has run.
 /// - It depends on nothing but `std`, so the converter's tests run it too.
 module plugin.sql_engine
 
@@ -34,8 +35,8 @@ pub const SQLITE_MISUSE: i32 = 21
 pub const SQLITE_ROW: i32 = 100
 pub const SQLITE_DONE: i32 = 101
 
-/// A reply's flags: a transaction is open, and another connection of the plugin's own has a lock that
-/// may be in the way.
+/// A reply's flags: a transaction is open, and the call failed where SQLite would have waited for a lock,
+/// which another connection of the plugin's own may have.
 pub const IN_TRANSACTION: u8 = 1
 pub const OWN_LOCK: u8 = 2
 
@@ -113,8 +114,9 @@ extern "C" {
     fn sqlite3_changes64(db: u64) -> i64
     fn sqlite3_total_changes64(db: u64) -> i64
     fn sqlite3_last_insert_rowid(db: u64) -> i64
+    fn sqlite3_busy_handler(db: u64, ask: extern "C" fn(*u64, i32) -> i32, with: *u64) -> i32
     fn sqlite3_exec(db: u64, sql: *const u8, each: u64, with: u64, message: u64) -> i32
-    fn sqlite3_prepare_v2(db: u64, sql: *const u8, size: i32, stmt: *u64, tail: u64) -> i32
+    fn sqlite3_prepare_v2(db: u64, sql: *const u8, size: i32, stmt: *u64, tail: *u64) -> i32
     fn sqlite3_step(stmt: u64) -> i32
     fn sqlite3_reset(stmt: u64) -> i32
     fn sqlite3_clear_bindings(stmt: u64) -> i32
@@ -154,6 +156,7 @@ extern "C" fn cx_clock_ns() -> u64
 const CELL_DEADLINE: usize = 0
 const CELL_BUSY: usize = 1
 const CELL_MEMORY: usize = 2
+const CELL_ASKED: usize = 3
 
 /// Whether what's running is past its deadline: SQLite asks every so many steps.
 @export_c("calcite_sql_progress")
@@ -162,6 +165,14 @@ fn sql_progress(cells: *const u64) -> i32 {
         let deadline = cells.read_at(CELL_DEADLINE)
         return if deadline != 0 and cx_clock_ns() > deadline { 1 } else { 0 }
     }
+}
+
+/// Whether to try for a lock again, which SQLite asks where it isn't said how long to wait. It notes that.
+@export_c("calcite_sql_busy")
+fn sql_busy(cells: *u64, turn: i32) -> i32 {
+    _ = turn
+    unsafe { cells.write_at(CELL_ASKED, 1) }
+    return 0
 }
 
 /// Whether SQL may do what it's about to. SQLite asks as it compiles.
@@ -230,8 +241,22 @@ struct Base {
     // The file, or nothing for one in memory.
     file: String
     cells: List<u64>
-    // How long SQLite was last told to wait for a lock.
-    waits: u64 = 0
+    // Whether another connection of the plugin's own may have a lock on the file.
+    mine: bool = false
+}
+
+impl Base {
+    // Tells SQLite how long to wait for a lock: not at all for one of the plugin's own, since nothing of
+    // the plugin's runs meanwhile that could give it back. SQL can change this too.
+    fn arm(mut self) {
+        unsafe {
+            if self.mine and self.cells[CELL_BUSY] > 0 {
+                _ = sqlite3_busy_handler(self.raw, sql_busy, self.cells.as_mut_ptr())
+            } else {
+                _ = sqlite3_busy_timeout(self.raw, i32.wrap(self.cells[CELL_BUSY]))
+            }
+        }
+    }
 }
 
 struct Prepared {
@@ -365,7 +390,7 @@ impl Engine {
             }
             return out
         }
-        var base = Base { raw: raw, file: name, cells: [0, 0, if file == none { 1 } else { 0 }] }
+        var base = Base { raw: raw, file: name, cells: [0, 0, if file == none { 1 } else { 0 }, 0] }
         unsafe {
             _ = sqlite3_extended_result_codes(raw, 1)
             _ = sqlite3_limit(raw, LIMIT_LENGTH, MOST_LENGTH)
@@ -412,10 +437,11 @@ impl Engine {
         return out
     }
 
-    /// Runs every statement in `sql` to its end, without its rows, as `sqlite3_exec` does. It stops at
+    /// Runs every statement in `sql` to its end, without its rows, as `sqlite3_exec` does. Gives how many
+    /// bytes of it are done with (`u32`), which is up to the statement that failed. It stops at
     /// `deadline`, by the clock `cx_clock_ns` reads, unless that's 0.
     pub fn run(mut self, id: u32, sql: List<u8>, deadline: u64) -> List<u8> ! Trouble {
-        let mine = self.ready(id, deadline)
+        self.ready(id, deadline)
         let db = try self.at(id)
         var out = started()
         if too_deep(sql) {
@@ -424,8 +450,28 @@ impl Engine {
         }
         var text = sql.copy()
         text.push(0)
-        let code = unsafe { sqlite3_exec(db, text.as_ptr(), 0, 0, 0) }
-        finished(mut out, db, code, if mine { OWN_LOCK } else { 0 })
+        var at: usize = 0
+        var code = SQLITE_OK
+        while at < sql.len() {
+            var raw: u64 = 0
+            var rest: u64 = 0
+            unsafe {
+                let from = text.as_ptr().add(at)
+                code = sqlite3_prepare_v2(db, from, i32.wrap(text.len() - at), addr_of(mut raw), addr_of(mut rest))
+                if code != SQLITE_OK { break }
+                if let b = mut self.bases.find(id) { b.arm() }
+                if raw != 0 {
+                    while sqlite3_step(raw) == SQLITE_ROW {}
+                    code = sqlite3_finalize(raw)
+                    if code != SQLITE_OK { break }
+                }
+                let ran = usize.wrap(rest - u64(from.addr()))
+                if ran == 0 { break }
+                at += ran
+            }
+        }
+        put_u32_le(mut out, u32.wrap(at.min(sql.len())))
+        finished(mut out, db, code, self.own_lock(id))
         return out
     }
 
@@ -434,7 +480,7 @@ impl Engine {
     /// and each one's name.
     pub fn prepare(mut self, id: u32, sql: List<u8>, deadline: u64) -> List<u8> ! Trouble {
         if self.statements.len() >= MOST_STATEMENTS { fail Trouble.TooMany("a plugin can have {MOST_STATEMENTS} statements") }
-        let mine = self.ready(id, deadline)
+        self.ready(id, deadline)
         let db = try self.at(id)
         var out = started()
         if too_deep(sql) {
@@ -444,7 +490,8 @@ impl Engine {
         var text = sql.copy()
         text.push(0)
         var raw: u64 = 0
-        let code = unsafe { sqlite3_prepare_v2(db, text.as_ptr(), i32.wrap(text.len()), addr_of(mut raw), 0) }
+        var rest: u64 = 0
+        let code = unsafe { sqlite3_prepare_v2(db, text.as_ptr(), i32.wrap(text.len()), addr_of(mut raw), addr_of(mut rest)) }
         if code == SQLITE_OK {
             if raw == 0 {
                 put_u32_le(mut out, 0)
@@ -461,7 +508,7 @@ impl Engine {
                 }
             }
         }
-        finished(mut out, db, code, if mine { OWN_LOCK } else { 0 })
+        finished(mut out, db, code, self.own_lock(id))
         return out
     }
 
@@ -471,7 +518,7 @@ impl Engine {
     /// `SQLITE_ROW`: there may be more. `SQLITE_DONE` is its end.
     pub fn step(mut self, id: u32, params: List<u8>?, most: usize, deadline: u64) -> List<u8> ! Trouble {
         let s = self.statements.get(id) else fail Trouble.NoStatement
-        let mine = self.ready(s.base, deadline)
+        self.ready(s.base, deadline)
         let db = try self.at(s.base)
         var out = started()
         if let values = params {
@@ -505,7 +552,7 @@ impl Engine {
         }
         set_u32_le(mut out, HEAD, u32.wrap(columns))
         set_u32_le(mut out, HEAD + 4, rows)
-        finished(mut out, db, code, if mine { OWN_LOCK } else { 0 })
+        finished(mut out, db, code, self.own_lock(s.base))
         return out
     }
 
@@ -522,13 +569,13 @@ impl Engine {
     }
 
     /// Changes a setting of a connection and gives what it was, an `i64`. A limit can't be put over the
-    /// server's own, and a negative one only asks.
+    /// server's own, and a negative value only asks.
     pub fn set(mut self, id: u32, what: u32, value: i64) -> List<u8> ! Trouble {
         let base = mut self.bases.find(id) else fail Trouble.NoDatabase
         var was: i64 = 0
         if what == SET_BUSY_TIMEOUT {
             was = i64.wrap(base.cells[CELL_BUSY])
-            base.cells[CELL_BUSY] = u64.wrap(value.max(0).min(i64(i32.MAX)))
+            if value >= 0 { base.cells[CELL_BUSY] = u64.wrap(value.min(i64(i32.MAX))) }
         } else if what == SET_INTERRUPT {
             unsafe { sqlite3_interrupt(base.raw) }
         } else if what >= SET_LIMIT and what <= SET_LIMIT + LIMITS {
@@ -571,7 +618,7 @@ impl Engine {
     /// Copies the connection's database `name` into the file at `file`, or with `restore` the file into
     /// the database, page by page, as `sqlite3_backup_step` does. Gives how many pages it has (`u32`).
     pub fn copy_file(mut self, id: u32, name: String, file: String, restore: bool, no_follow: bool, deadline: u64) -> List<u8> ! Trouble {
-        _ = self.ready(id, deadline)
+        self.ready(id, deadline)
         let db = try self.at(id)
         var path = file.copy()
         path.push_str("\0")
@@ -615,9 +662,8 @@ impl Engine {
     }
 
     // Gets a connection ready for a call that may take time: when it's to stop, and how long it may
-    // wait for a lock. Gives whether another connection of the plugin's own may have it, and then it
-    // doesn't wait, since nothing of the plugin's runs meanwhile that could give it back.
-    fn ready(mut self, id: u32, deadline: u64) -> bool {
+    // wait for a lock.
+    fn ready(mut self, id: u32, deadline: u64) {
         var mine = false
         var file = String()
         if let b = self.bases.find(id) { file = b.file.copy() }
@@ -628,13 +674,16 @@ impl Engine {
         }
         if let b = mut self.bases.find(id) {
             b.cells[CELL_DEADLINE] = deadline
-            let waits: u64 = if mine { 0 } else { b.cells[CELL_BUSY] }
-            if waits != b.waits {
-                b.waits = waits
-                unsafe { _ = sqlite3_busy_timeout(b.raw, i32.wrap(waits)) }
-            }
+            b.cells[CELL_ASKED] = 0
+            b.mine = mine
+            b.arm()
         }
-        return mine
+    }
+
+    // Whether the call that `ready` was for met a lock of the plugin's own that SQLite would have waited for.
+    fn own_lock(self, id: u32) -> u8 {
+        let b = self.bases.find(id) else return 0
+        return if b.mine and b.cells[CELL_ASKED] != 0 { OWN_LOCK } else { 0 }
     }
 }
 
@@ -774,7 +823,8 @@ fn answers(db: u64, sql: String) -> List<List<String>>? {
     var out = List<List<String>>()
     var raw: u64 = 0
     unsafe {
-        if sqlite3_prepare_v2(db, sql.as_ptr(), i32.wrap(sql.len()), addr_of(mut raw), 0) != SQLITE_OK { return none }
+        var rest: u64 = 0
+        if sqlite3_prepare_v2(db, sql.as_ptr(), i32.wrap(sql.len()), addr_of(mut raw), addr_of(mut rest)) != SQLITE_OK { return none }
         loop {
             let code = sqlite3_step(raw)
             if code != SQLITE_ROW {

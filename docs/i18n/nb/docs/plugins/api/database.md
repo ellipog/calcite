@@ -7,7 +7,7 @@ description: Funksjonene i gruppen database i calcite_v1.
 
 Generert av tools/gen_plugin_abi.calx fra plugins/api/v1/calcite_v1.toml. Ikke rediger filen for hånd.
 
-SQLite-databaser i pluginens datamappe, styrt ett kall om gangen slik SQLites eget grensesnitt er. Det er for kode som har med sin egen databasedriver, som en plugin konvertert fra Java. `async_sql` er enklere, og holder ikke ticken igjen. SQL når ingen andre filer: `ATTACH` og `VACUUM INTO` tar bare en database i minnet. Hvert kall gir et svar som begynner med 33 byte, little-endian: resultatkoden fra SQLite (`i32`), flagg (`u8`: 1 for en åpen transaksjon, 2 der en annen av pluginens tilkoblinger har en lås), `changes()`, `total_changes()` og ID-en til raden som sist ble satt inn (`i64` hver), og lengden på det SQLite sier om en feil (`u32`), som står på slutten av svaret. En feil i SQLite er også et slikt svar. Et kall som mislykkes, gir `bad_handle` for en database eller en setning som ikke finnes, `denied` for en sti utenfor mappen, og `budget_exceeded` over datamappens grenser. Tiden disse kallene bruker, teller ikke mot pluginens budsjetter.
+SQLite-databaser i pluginens datamappe, styrt ett kall om gangen slik SQLites eget grensesnitt er. Det er for kode som har med sin egen databasedriver, som en plugin konvertert fra Java. `async_sql` er enklere, og holder ikke ticken igjen. SQL når ingen andre filer: `ATTACH` og `VACUUM INTO` tar bare en database i minnet. Hvert kall gir et svar som begynner med 33 byte, little-endian: resultatkoden fra SQLite (`i32`), flagg (`u8`: 1 for en åpen transaksjon, 2 der kallet mislyktes fordi SQLite ville ha ventet på en lås, som en annen av pluginens tilkoblinger kan ha), `changes()`, `total_changes()` og ID-en til raden som sist ble satt inn (`i64` hver), og lengden på det SQLite sier om en feil (`u32`), som står på slutten av svaret. En feil i SQLite er også et slikt svar. Et kall som mislykkes, gir `bad_handle` for en database eller en setning som ikke finnes, `denied` for en sti utenfor mappen, og `budget_exceeded` over datamappens grenser. Tiden disse kallene bruker, teller ikke mot pluginens budsjetter.
 
 ## database_open
 
@@ -63,7 +63,7 @@ int32_t calcite_v1_database_run(uint64_t ctx, uint32_t database, const uint8_t* 
 | `database` | `u32` | Databasen. |
 | `sql` | `bytes` | Setningene, i UTF-8. |
 
-Resultat: `bytes`. Et svar.
+Resultat: `bytes`. Et svar med hvor mange byte av teksten som er ferdige (`u32`), fram til setningen som mislyktes, hvis en gjorde det.
 
 ## database_prepare
 
@@ -140,7 +140,7 @@ int32_t calcite_v1_database_set(uint64_t ctx, uint32_t database, uint32_t settin
 | --- | --- | --- |
 | `database` | `u32` | Databasen. |
 | `setting` | `u32` | 0 for hvor mange millisekunder den venter på låsen til et annet program, 1 for å stoppe setningene som er i gang, og fra 16 for grensene i SQLite, etter numrene deres i SQLite pluss 16. |
-| `value` | `i64` | Den nye verdien. En negativ lar en grense være som den er. |
+| `value` | `i64` | Den nye verdien. En negativ endrer ingenting. |
 
 Resultat: `bytes`. Et svar med det den var før (`i64`).
 
