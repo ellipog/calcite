@@ -290,7 +290,7 @@ int32_t calcite_v1_inventory_find(uint64_t ctx, const uint8_t* holder_ptr, size_
 
 | Parameter | Type | Beskrivelse |
 | --- | --- | --- |
-| `holder` | `bytes` | En NBT-samling med én av disse, en referanse: `player`, `ender_chest` for en spiller, `menu` for en spiller, som har alle plassene i det spilleren har åpent og pekeren sist, `entity`, eller `equipment` for en enhet, 8 plasser fra hovedhånden til salen. Eller `container`, tallet til en av pluginens egne som noen har åpen, eller `block`, posisjonen, med `world`. |
+| `holder` | `bytes` | En NBT-samling med én av disse, en referanse: `player`, `ender_chest` for en spiller, `menu` for en spiller, som har alle plassene i det spilleren har åpent og pekeren sist, `entity`, `equipment` for en enhet, 8 plasser fra hovedhånden til salen, eller `quiet_equipment`, de samme plassene, der ingen hører det som tas på. Eller `container`, tallet til en av pluginens egne som noen har åpen, eller `block`, posisjonen, med `world`. |
 
 Resultat: [`handle:inventory`](README.md#handles). Inventaret, for dette kallet.
 

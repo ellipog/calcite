@@ -290,7 +290,7 @@ int32_t calcite_v1_inventory_find(uint64_t ctx, const uint8_t* holder_ptr, size_
 
 | 引数 | 型 | 説明 |
 | --- | --- | --- |
-| `holder` | `bytes` | 次のどれか1つのハンドルを持つNBTコンパウンド: `player`、プレイヤーの`ender_chest`、プレイヤーの`menu`（開いているものの全スロットと最後にカーソル）、`entity`、エンティティの`equipment`（利き手から鞍までの8スロット）。または、だれかが開いているこのプラグイン自身のものの番号の`container`、または位置の`block`とその`world`。 |
+| `holder` | `bytes` | 次のどれか1つのハンドルを持つNBTコンパウンド: `player`、プレイヤーの`ender_chest`、プレイヤーの`menu`（開いているものの全スロットと最後にカーソル）、`entity`、エンティティの`equipment`（利き手から鞍までの8スロット）、同じスロットで装備しても音が鳴らない`quiet_equipment`。または、だれかが開いているこのプラグイン自身のものの番号の`container`、または位置の`block`とその`world`。 |
 
 結果: [`handle:inventory`](README.md#handles). この呼び出しの間使えるインベントリ。
 

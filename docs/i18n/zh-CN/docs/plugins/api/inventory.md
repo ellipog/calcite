@@ -290,7 +290,7 @@ int32_t calcite_v1_inventory_find(uint64_t ctx, const uint8_t* holder_ptr, size_
 
 | 参数 | 类型 | 说明 |
 | --- | --- | --- |
-| `holder` | `bytes` | 一个 NBT 复合标签，包含以下之一的句柄：`player`；玩家的 `ender_chest`；玩家的 `menu`，包含其打开的菜单的所有栏位，光标在最后；`entity`；或实体的 `equipment`，从主手到鞍共 8 个栏位。或者 `container`，本插件自己的、有人打开着的容器的编号；或者 `block`，它的位置，并附上它的 `world`。 |
+| `holder` | `bytes` | 一个 NBT 复合标签，包含以下之一的句柄：`player`；玩家的 `ender_chest`；玩家的 `menu`，包含其打开的菜单的所有栏位，光标在最后；`entity`；实体的 `equipment`，从主手到鞍共 8 个栏位；或 `quiet_equipment`，栏位相同，但装备时没有声音。或者 `container`，本插件自己的、有人打开着的容器的编号；或者 `block`，它的位置，并附上它的 `world`。 |
 
 结果： [`handle:inventory`](README.md#handles). 物品栏，仅限本次调用。
 

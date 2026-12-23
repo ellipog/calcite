@@ -290,7 +290,7 @@ int32_t calcite_v1_inventory_find(uint64_t ctx, const uint8_t* holder_ptr, size_
 
 | Parámetro | Tipo | Descripción |
 | --- | --- | --- |
-| `holder` | `bytes` | Un compuesto NBT con uno de estos, un identificador: `player`, `ender_chest` de un jugador, `menu` de un jugador, que tiene todas las ranuras de lo que tiene abierto y su cursor al final, `entity`, o `equipment` de una entidad, 8 ranuras desde la mano principal hasta la silla. O bien `container`, el número de uno de este plugin que alguien tenga abierto, o `block`, su posición, con su `world`. |
+| `holder` | `bytes` | Un compuesto NBT con uno de estos, un identificador: `player`, `ender_chest` de un jugador, `menu` de un jugador, que tiene todas las ranuras de lo que tiene abierto y su cursor al final, `entity`, `equipment` de una entidad, 8 ranuras desde la mano principal hasta la silla, o `quiet_equipment`, las mismas ranuras, donde nadie oye lo que se pone. O bien `container`, el número de uno de este plugin que alguien tenga abierto, o `block`, su posición, con su `world`. |
 
 Resultado: [`handle:inventory`](README.md#handles). El inventario, para esta llamada.
 

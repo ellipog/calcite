@@ -290,7 +290,7 @@ int32_t calcite_v1_inventory_find(uint64_t ctx, const uint8_t* holder_ptr, size_
 
 | Parameter | Type | Description |
 | --- | --- | --- |
-| `holder` | `bytes` | An NBT compound with one of these, a handle: `player`, `ender_chest` of a player, `menu` of a player, which has every slot of what they have open and their cursor last, `entity`, or `equipment` of an entity, 8 slots from the main hand to the saddle. Or `container`, the number of this plugin's own that somebody has open, or `block`, its position, with its `world`. |
+| `holder` | `bytes` | An NBT compound with one of these, a handle: `player`, `ender_chest` of a player, `menu` of a player, which has every slot of what they have open and their cursor last, `entity`, or `equipment` of an entity, 8 slots from the main hand to the saddle, or `quiet_equipment`, the same slots, where nobody hears what's put on. Or `container`, the number of this plugin's own that somebody has open, or `block`, its position, with its `world`. |
 
 Result: [`handle:inventory`](README.md#handles). The inventory, for this call.
 
