@@ -66,6 +66,8 @@ On Paper a wait there holds up the tick, for everybody. If only the server's thr
 
 Two differences remain. The plugin's clock can be ahead of the real one for as long as it slept on the server's thread. And events and commands still reach a plugin whose task has stopped, since the server needs their answers now.
 
+The server reads its clock once a tick, so without more a loop that asks for the time until it changes would never end. H2 has one where it makes its random numbers. After 20,000 looks at the same time the plugin's clock goes on by a millisecond. It goes by the count alone, so a replay sees the same times.
+
 ### Sleeping for less than a tick
 
 Jobs go on once a tick. A loop that sleeps for 10 ms would do five times less than on Paper, so a sleep counts from when the thread should have woken, and not from the tick that woke it. It then does five turns in a tick.
