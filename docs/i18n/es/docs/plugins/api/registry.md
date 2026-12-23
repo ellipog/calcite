@@ -66,3 +66,110 @@ int32_t calcite_v1_recipe_register(uint64_t ctx, const uint8_t* name_ptr, size_t
 | `definition` | `str` | JSON de paquete de datos de hasta 8192 bytes. Los resultados y los ingredientes de la cuadrícula admiten objetos del juego u objetos basados en ellos que este plugin ya haya registrado. En la cuadrícula, `{item, components}` exige que cada componente indicado coincida por completo, incluidos los valores predeterminados del objeto. Estas recetas no aparecen en el libro. Los resultados y las comprobaciones de la cuadrícula admiten nombres, descripción, modelo de objeto, datos de modelo personalizados, `minecraft:potion_contents` y `minecraft:potion_duration_scale` (coma flotante de 0 a 64). Una poción puede combinar una base del juego y hasta 32 efectos personalizados (1–1000000 ticks, amplificador 0–255). Las estaciones usan como entradas ID del juego o listas no vacías de ID. La cocción y el cortapiedras usan un solo `ingredient`. La cocción requiere `cookingtime` (1–32767 ticks). El campo opcional `experience` admite de 0 a 32767 y debe valer 0 para las hogueras. En alquimia, `input` y `reagent` son objetos con `item` y el filtro opcional `potion_contents.potions` para pociones base. `output` produce un objeto por cada frasco que coincida. La herrería requiere `base`, admite `template` y `addition` opcionales y produce un solo objeto en `result`. La transmutación toma ID de Minecraft o listas sin coincidencias para `input` y `material`. Copia los cambios de componentes del objeto de entrada a un único `result` de Minecraft distinto, sin sobrescribir componentes. `material_count` fija de 1 a 8 casillas, 1 por defecto. En alquimia se puede filtrar `potion_contents.effects` con `contains`, `count` y `size`. Cada prueba asocia ID de efectos con intervalos opcionales de `duration` y `amplifier` y valores booleanos `ambient` y `visible`. Cada lista y prueba admite de 1 a 32 entradas. Si se especifican `potions` y `effects`, deben cumplirse ambos filtros. |
 
 Devuelve 0 si la operación se completa correctamente.
+
+## recipe_add
+
+Añade una receta mientras el servidor está en marcha. Sigue ahí hasta `/reload`, un reinicio o `recipe_remove`. `conflict` si ya hay una con ese ID y `bad_argument` si no es una receta.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 340 | 1.21 | server | `world_write` | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_recipe_add(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* recipe_ptr, size_t recipe_len);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `name` | `str` | El ID de la receta, en cualquier espacio de nombres. |
+| `recipe` | `bytes` | Un compuesto NBT con los campos que tiene una receta de un paquete de datos. El resultado es una pila de objetos completa con cualquier componente. Un ingrediente puede ser un compuesto con `calcite:exact`, una lista de pilas de objetos, para aceptar solo esas. |
+
+Devuelve 0 si la operación se completa correctamente.
+
+## recipe_remove
+
+Quita una receta hasta `/reload` o un reinicio, también una de un paquete de datos. `not_found` si no existe esa receta.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 341 | 1.21 | server | `world_write` | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_recipe_remove(uint64_t ctx, const uint8_t* name_ptr, size_t name_len);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `name` | `str` | El ID de la receta. |
+
+Devuelve 0 si la operación se completa correctamente.
+
+## recipe_reset
+
+Devuelve las recetas a como las tienen los paquetes de datos, o las quita todas.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 342 | 1.21 | server | `world_write` | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_recipe_reset(uint64_t ctx, uint32_t empty);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `empty` | `bool` | Si se quitan todas las recetas. |
+
+Devuelve 0 si la operación se completa correctamente.
+
+## recipe_names
+
+El ID de cada receta, en el orden en que el servidor las prueba.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 343 | 1.21 | server | ninguna | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_recipe_names(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+Resultado: `bytes`. Una lista NBT de cadenas.
+
+## recipe_read
+
+Una receta, tal como la acepta `recipe_add`. `not_found` si no existe esa receta.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 344 | 1.21 | server | ninguna | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_recipe_read(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `name` | `str` | El ID de la receta. |
+
+Resultado: `bytes`. Un compuesto NBT con los campos de la receta.
+
+## recipe_match
+
+Lo que haría una cuadrícula de fabricación, sin fabricarlo. Usa las recetas tal como estaban al empezar la llamada. `not_found` si no hace nada.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 345 | 1.21 | server | ninguna | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_recipe_match(uint64_t ctx, int32_t width, int32_t height, const uint8_t* items_ptr, size_t items_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `width` | `i32` | El ancho de la cuadrícula, de 1 a 3. |
+| `height` | `i32` | El alto de la cuadrícula, de 1 a 3. |
+| `items` | `bytes` | Un compuesto NBT con las pilas de objetos por casilla, contadas desde 0 fila por fila. Omite las casillas vacías. |
+
+Resultado: `bytes`. Un compuesto NBT con `recipe`, su ID, `result`, la pila que hace, y `remaining`, las pilas que quedan en la cuadrícula por casilla, como los cubos vacíos.

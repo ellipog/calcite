@@ -1273,3 +1273,41 @@ int32_t calcite_v1_player_set_cooldown(uint64_t ctx, uint64_t player, const uint
 | `ticks` | `i32` | ティック数。0なら待ち時間を終わらせます。 |
 
 成功時は 0 を返します。
+
+## recipe_book_read
+
+プレイヤーのレシピブックにあるレシピ。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 346 | 1.21 | server | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_recipe_book_read(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | プレイヤー。 |
+
+結果: `bytes`. 追加された順に並んだ、それぞれのIDのNBTリスト。
+
+## recipe_book_change
+
+プレイヤーのレシピブックにレシピを加えるか、そこから取り除きます。どのレシピのものでもないIDは飛ばされます。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 347 | 1.21 | server | `world_write` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_recipe_book_change(uint64_t ctx, uint64_t player, const uint8_t* recipes_ptr, size_t recipes_len, uint32_t learn, int32_t* out);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | プレイヤー。 |
+| `recipes` | `bytes` | レシピのIDのNBTリスト。 |
+| `learn` | `bool` | 加えるかどうか。 |
+
+結果: `i32`. 変わったレシピの数。

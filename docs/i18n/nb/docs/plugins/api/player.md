@@ -1273,3 +1273,41 @@ int32_t calcite_v1_player_set_cooldown(uint64_t ctx, uint64_t player, const uint
 | `ticks` | `i32` | Tick, eller 0 for å avslutte ventetiden. |
 
 Returnerer 0 når kallet lykkes.
+
+## recipe_book_read
+
+Oppskriftene i oppskriftsboka til en spiller.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 346 | 1.21 | server | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_recipe_book_read(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spilleren. |
+
+Resultat: `bytes`. En NBT-liste med ID-en til hver, i rekkefølgen de kom.
+
+## recipe_book_change
+
+Legger oppskrifter i oppskriftsboka til en spiller, eller tar dem ut av den. ID-er som ikke hører til noen oppskrift, hoppes over.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 347 | 1.21 | server | `world_write` | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_recipe_book_change(uint64_t ctx, uint64_t player, const uint8_t* recipes_ptr, size_t recipes_len, uint32_t learn, int32_t* out);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spilleren. |
+| `recipes` | `bytes` | En NBT-liste med ID-ene til oppskriftene. |
+| `learn` | `bool` | Om de skal legges i boka. |
+
+Resultat: `i32`. Hvor mange oppskrifter det endret.

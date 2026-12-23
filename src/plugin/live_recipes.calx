@@ -1,0 +1,223 @@
+/// The recipes plugins add and take away while the server runs (CAL-2835), on top of the data
+/// packs' and of those plugins declared as they loaded. A `/reload` gives the packs' back and
+/// forgets the rest, as Paper's documentation of `ServerResourcesReloadedEvent` says of it.
+module plugin.live_recipes
+
+import json.tree.{Json, Member}
+import nbt.tag.{Tag}
+import plugin.crafting.{RecipeReader}
+import registry.components.{ItemCodecs}
+import registry.codecs.{field}
+import resources.identifier.{Identifier}
+import world.recipes.{EXACT, Recipes}
+import world.strict_stack.{strict_error}
+
+/// What a call did to the recipes, for the server to do after it.
+pub enum RecipeOp {
+    Add(Identifier, List<u8>)
+    /// The one of this whole ID taken away.
+    Remove(String)
+    Clear
+    /// As the packs have them again.
+    Reset
+}
+
+/// What plugins changed of the recipes since the packs were last read.
+pub struct LiveRecipes {
+    /// Theirs, in the order they came.
+    pub added: List<(Identifier, List<u8>)> = []
+    /// The packs' and declared ones they took away, by their whole IDs.
+    pub gone: Set<String> = Set<String>()
+}
+
+impl LiveRecipes {
+    pub fn is_empty(self) -> bool {
+        return self.added.is_empty() and self.gone.is_empty()
+    }
+
+    fn place(self, name: String) -> usize? {
+        return self.added.position(|a| a.0.to_string() == name)
+    }
+
+    /// Whether there's a recipe `name`, where the server's table is `now`.
+    pub fn has(self, now: Recipes, name: String) -> bool {
+        return self.place(name) != none or (now.find(name) != none and not self.gone.contains(name))
+    }
+
+    /// Does `op` over the server's table `now`. False where nothing changes: a recipe added that's
+    /// there already, or one taken away that isn't.
+    pub fn apply(mut self, op: RecipeOp, now: Recipes) -> bool {
+        match op {
+            RecipeOp.Add(id, data) => {
+                if self.has(now, id.to_string()) { return false }
+                self.added.push((id.copy(), data.copy()))
+            },
+            RecipeOp.Remove(name) => {
+                if not self.has(now, name) { return false }
+                if let at = self.place(name) { _ = self.added.remove(at) }
+                self.gone.insert(name.copy())
+            },
+            RecipeOp.Clear => {
+                if self.added.is_empty() and self.gone.len() == now.all.len() { return false }
+                self.added.clear()
+                for recipe in now.all { self.gone.insert(recipe.id.to_string()) }
+            },
+            RecipeOp.Reset => {
+                if self.is_empty() { return false }
+                self.added.clear()
+                self.gone.clear()
+            },
+        }
+        return true
+    }
+}
+
+/// The recipes' whole IDs in the order the server matches them, as the calls `ops` left the table
+/// `now`. Those a `Reset` in `ops` gives back come once the call is over.
+pub fn names_after(now: Recipes, ops: List<RecipeOp>) -> List<String> {
+    let changed = changed_by(now, ops)
+    var out = List<String>()
+    for recipe in now.all {
+        let name = recipe.id.to_string()
+        if not changed.gone.contains(name) { out.push(name) }
+    }
+    for (id, _) in changed.added { out.push(id.to_string()) }
+    return out
+}
+
+/// What `ops` changed of the table `now`.
+pub fn changed_by(now: Recipes, ops: List<RecipeOp>) -> LiveRecipes {
+    var changed = LiveRecipes()
+    for op in ops { _ = changed.apply(op, now) }
+    return changed
+}
+
+/// A recipe as a plugin gives it while the server runs: what a data pack's reads as in NBT, but its
+/// result is a whole stack, any component in it, and an ingredient can be a compound with whole
+/// stacks in `calcite:exact`. As the server keeps it, or none where it's no recipe.
+pub fn read_live(reader: RecipeReader, recipe: Tag, items: ItemCodecs) -> List<u8>? {
+    let Tag.Compound(given) = recipe else return none
+    let Tag.Str(kind) = field(recipe, "type") else return none
+    let ok(named) = Identifier.parse(kind) else return none
+    let whole = named.to_string()
+    let makes = whole != "minecraft:smithing_trim"
+    let made_in = if whole == "minecraft:brewing" { "output" } else { "result" }
+    // The codec reads the rest, with a plain result and plain items in the whole stacks' places.
+    var exact = List<(String, String, Tag)>()
+    var members = List<Member>()
+    for (name, value) in given {
+        if name == made_in and makes {
+            members.push(Member { key: name.copy(), value: Json.Str(String("minecraft:stone")) })
+            continue
+        }
+        if name == "key" {
+            let Tag.Compound(symbols) = value else return none
+            var shown = List<Member>()
+            for (symbol, ingredient) in symbols {
+                let plain = plain_ingredient(ingredient, items, "key", symbol, mut exact) else return none
+                shown.push(Member { key: symbol.copy(), value: plain })
+            }
+            members.push(Member { key: name.copy(), value: Json.Object(shown) })
+            continue
+        }
+        if name == "ingredients" {
+            let Tag.List(list) = value else return none
+            var shown = List<Json>()
+            for i in 0..list.len() {
+                let plain = plain_ingredient(list[i], items, "ingredients", "{i}", mut exact) else return none
+                shown.push(plain)
+            }
+            members.push(Member { key: name.copy(), value: Json.Array(shown) })
+            continue
+        }
+        let plain = plain_ingredient(value, items, "", name, mut exact) else return none
+        members.push(Member { key: name.copy(), value: plain })
+    }
+    let read = reader.canonical(Json.Object(members)) else return none
+    let Tag.Compound(fields) = read else return none
+    var out = fields.copy()
+    if makes {
+        let stack = whole_stack(field(recipe, made_in), items) else return none
+        out.insert(String(made_in), stack)
+    }
+    for (within, name, stacks) in exact {
+        if within.is_empty() {
+            out.insert(name.copy(), stacks.copy())
+        } else if within == "key" {
+            var symbols = JavaHashMap<String, Tag>()
+            if let Tag.Compound(read_key) = out.find("key") { symbols = read_key.copy() }
+            symbols.insert(name.copy(), stacks.copy())
+            out.insert(String("key"), Tag.Compound(symbols))
+        } else {
+            let at = usize.parse(name) else return none
+            var put = List<Tag>()
+            if let Tag.List(list) = out.find("ingredients") { put = list.copy() }
+            if at >= put.len() { return none }
+            put[at] = stacks.copy()
+            out.insert(String("ingredients"), Tag.List(put))
+        }
+    }
+    var bytes = List<u8>()
+    if let err(_) = Tag.Compound(out).write_any(mut bytes) { return none }
+    return some(bytes)
+}
+
+// What stands for `value` in the JSON the codec reads. Whole stacks are kept in `exact`, by what
+// they're in and their name there, with their items in their place.
+fn plain_ingredient(value: Tag, items: ItemCodecs, within: str, name: String, exact: mut List<(String, String, Tag)>) -> Json? {
+    if let Tag.Compound(m) = value {
+        if let Tag.List(stacks) = m.find(EXACT) {
+            if stacks.is_empty() { return none }
+            var kept = List<Tag>()
+            var ids = List<Json>()
+            for given in stacks {
+                let stack = whole_stack(given, items) else return none
+                let Tag.Str(id) = field(stack, "id") else return none
+                if not ids.contains(Json.Str(id.copy())) { ids.push(Json.Str(id)) }
+                kept.push(stack)
+            }
+            var one = JavaHashMap<String, Tag>()
+            one.insert(String(EXACT), Tag.List(kept))
+            exact.push((String(within), name.copy(), Tag.Compound(one)))
+            return some(Json.Array(ids))
+        }
+    }
+    return as_json(value, name)
+}
+
+// A stack with everything in it, as the server saves one, or none for one it wouldn't have.
+fn whole_stack(given: Tag, items: ItemCodecs) -> Tag? {
+    let stack = items.stack(given, false) else return none
+    if strict_error(items, stack) != none { return none }
+    return some(stack)
+}
+
+// The few kinds of value a recipe has besides its stacks, as JSON.
+fn as_json(value: Tag, name: String) -> Json? {
+    return match value {
+        Tag.Str(s) => some(Json.Str(s.copy())),
+        Tag.Byte(n) => some(if name == "show_notification" { Json.Bool(n != 0i8) } else { Json.Number("{n}") }),
+        Tag.Short(n) => some(Json.Number("{n}")),
+        Tag.Int(n) => some(Json.Number("{n}")),
+        Tag.Long(n) => some(Json.Number("{n}")),
+        Tag.Float(x) => some(Json.Number("{x}")),
+        Tag.Double(x) => some(Json.Number("{x}")),
+        Tag.List(list) => {
+            var out = List<Json>()
+            for one in list {
+                let plain = as_json(one, name) else return none
+                out.push(plain)
+            }
+            some(Json.Array(out))
+        },
+        Tag.Compound(m) => {
+            var out = List<Member>()
+            for (key, one) in m {
+                let plain = as_json(one, key) else return none
+                out.push(Member { key: key.copy(), value: plain })
+            }
+            some(Json.Object(out))
+        },
+        _ => none,
+    }
+}

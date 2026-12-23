@@ -66,3 +66,110 @@ int32_t calcite_v1_recipe_register(uint64_t ctx, const uint8_t* name_ptr, size_t
 | `definition` | `str` | JSON de pacote de dados com até 8192 bytes. Resultados e ingredientes da grade aceitam itens do jogo ou itens baseados neles que o plugin já registrou. Na grade, `{item, components}` exige correspondência exata de cada componente indicado, incluindo os valores padrão do item. Essas receitas ficam fora do livro de receitas. Resultados e verificações na grade aceitam nomes, descrição, modelo de item, dados de modelo personalizados, `minecraft:potion_contents` e `minecraft:potion_duration_scale` (ponto flutuante de 0 a 64). Uma poção pode combinar uma base do jogo com até 32 efeitos personalizados (1–1000000 ticks, amplificador de 0 a 255). As estações aceitam como entrada IDs do jogo ou listas não vazias de IDs. O cozimento e o cortador de pedras usam um único `ingredient`. O cozimento exige `cookingtime` (1–32767 ticks). O campo opcional `experience` aceita de 0 a 32767 e deve ser 0 em fogueiras. Na fabricação de poções, `input` e `reagent` são objetos com `item` e o filtro opcional `potion_contents.potions` para poções base. `output` gera um item por frasco compatível. A ferraria exige `base`, aceita `template` e `addition` opcionais e gera um único item em `result`. A transmutação recebe IDs do jogo ou listas sem sobreposição para `input` e `material`. Copia as alterações de componentes da entrada para um único `result` distinto do jogo, sem sobrescrever componentes. `material_count` fixa de 1 a 8 espaços, com padrão 1. Na fermentação, filtre `potion_contents.effects` com `contains`, `count` e `size`. Cada teste associa IDs de efeitos a intervalos opcionais de `duration` e `amplifier` e aos booleanos `ambient` e `visible`. Cada lista e teste aceita de 1 a 32 entradas. Se indicar `potions` e `effects`, ambos devem corresponder. |
 
 Retorna 0 se a operação for bem-sucedida.
+
+## recipe_add
+
+Adiciona uma receita com o servidor em execução. Ela fica até `/reload`, uma reinicialização ou `recipe_remove`. `conflict` se já houver uma com esse ID e `bad_argument` se não for uma receita.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 340 | 1.21 | server | `world_write` | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_recipe_add(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* recipe_ptr, size_t recipe_len);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `name` | `str` | O ID da receita, em qualquer namespace. |
+| `recipe` | `bytes` | Um composto NBT com os campos que uma receita de pacote de dados tem. O resultado é uma pilha de itens completa com quaisquer componentes. Um ingrediente pode ser um composto com `calcite:exact`, uma lista de pilhas de itens, para aceitar só essas. |
+
+Retorna 0 se a operação for bem-sucedida.
+
+## recipe_remove
+
+Remove uma receita até `/reload` ou uma reinicialização, inclusive de um pacote de dados. `not_found` se essa receita não existir.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 341 | 1.21 | server | `world_write` | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_recipe_remove(uint64_t ctx, const uint8_t* name_ptr, size_t name_len);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `name` | `str` | O ID da receita. |
+
+Retorna 0 se a operação for bem-sucedida.
+
+## recipe_reset
+
+Volta as receitas ao que os pacotes de dados definem, ou remove todas.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 342 | 1.21 | server | `world_write` | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_recipe_reset(uint64_t ctx, uint32_t empty);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `empty` | `bool` | Se todas as receitas devem ser removidas. |
+
+Retorna 0 se a operação for bem-sucedida.
+
+## recipe_names
+
+O ID de cada receita, na ordem em que o servidor as testa.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 343 | 1.21 | server | nenhuma | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_recipe_names(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+Resultado: `bytes`. Uma lista NBT de strings.
+
+## recipe_read
+
+Uma receita, como `recipe_add` a recebe. `not_found` se essa receita não existir.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 344 | 1.21 | server | nenhuma | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_recipe_read(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `name` | `str` | O ID da receita. |
+
+Resultado: `bytes`. Um composto NBT com os campos da receita.
+
+## recipe_match
+
+O que uma grade de fabricação faria, sem fabricar. Usa as receitas como estavam quando a chamada começou. `not_found` se não fizer nada.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 345 | 1.21 | server | nenhuma | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_recipe_match(uint64_t ctx, int32_t width, int32_t height, const uint8_t* items_ptr, size_t items_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `width` | `i32` | A largura da grade, de 1 a 3. |
+| `height` | `i32` | A altura da grade, de 1 a 3. |
+| `items` | `bytes` | Um composto NBT com as pilhas de itens por espaço, contadas a partir de 0, linha por linha. Omita os espaços vazios. |
+
+Resultado: `bytes`. Um composto NBT com `recipe`, o ID dela, `result`, a pilha que ela faz, e `remaining`, as pilhas que ficam na grade por espaço, como baldes vazios.

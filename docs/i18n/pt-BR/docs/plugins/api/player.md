@@ -1273,3 +1273,41 @@ int32_t calcite_v1_player_set_cooldown(uint64_t ctx, uint64_t player, const uint
 | `ticks` | `i32` | Ticks, ou 0 para encerrar a espera. |
 
 Retorna 0 se a operação for bem-sucedida.
+
+## recipe_book_read
+
+As receitas no livro de receitas de um jogador.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 346 | 1.21 | server | nenhuma | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_recipe_book_read(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | O jogador. |
+
+Resultado: `bytes`. Uma lista NBT com o ID de cada uma, na ordem em que chegaram.
+
+## recipe_book_change
+
+Coloca receitas no livro de receitas de um jogador, ou as tira dele. IDs que não são de nenhuma receita são ignorados.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 347 | 1.21 | server | `world_write` | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_recipe_book_change(uint64_t ctx, uint64_t player, const uint8_t* recipes_ptr, size_t recipes_len, uint32_t learn, int32_t* out);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | O jogador. |
+| `recipes` | `bytes` | Uma lista NBT com os IDs das receitas. |
+| `learn` | `bool` | Se elas devem ser colocadas. |
+
+Resultado: `i32`. Quantas receitas isso mudou.

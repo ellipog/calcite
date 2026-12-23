@@ -97,6 +97,7 @@ import plugin.host.{ConnSnapshot, NetCall, NetSubject, Post, parse_login_profile
 import plugin.host.{BanAction, BanFrame, WorldChange}
 import plugin.abi_v1.{WorldBorderState}
 import plugin.host.{Fare, PacketFx}
+import plugin.live_recipes.{LiveRecipes, RecipeOp}
 import plugin.menus.{BagKey, LentMenus, MenuOp, MenuOpening, MenuSource, MenuView, sized, view_tag}
 import plugin.abi_v1.{Vec3 as AbiVec3}
 import plugin.host.{InventoryChange, InventoryGrant, MAX_TRANSFER_HOST, PLAYER_SLOTS, PlayerItems, VirtualInventoryOpen, VirtualMenu, VirtualMenuOp, player_slot_id}
@@ -3194,6 +3195,24 @@ impl LentMenus for MenuReads {
         let cell: [u64; 1] = [self.at]
         let network = unsafe { cell.as_ptr().cast<*Network>().read().to_box() }
         let seen = network.value.plugin_cooldown(player, group)
+        unsafe { _ = network.into_ptr() }
+        return seen
+    }
+
+    fn recipes(self) -> Shared<Recipes>? {
+        let cell: [u64; 1] = [self.at]
+        var network = unsafe { cell.as_ptr().cast<*Network>().read().to_box() }
+        network.value.ensure_recipes()
+        let seen = network.value.world.recipes.copy()
+        unsafe { _ = network.into_ptr() }
+        return seen
+    }
+
+    fn book(self, player: u64) -> List<String>? {
+        let cell: [u64; 1] = [self.at]
+        var network = unsafe { cell.as_ptr().cast<*Network>().read().to_box() }
+        network.value.ensure_recipes()
+        let seen = network.value.plugin_recipe_book(player)
         unsafe { _ = network.into_ptr() }
         return seen
     }
@@ -10441,6 +10460,8 @@ pub struct Network {
     // `CrafterBlock.RECIPE_CACHE`, the crafters' recipes by grid, which their menus look in and
     // the levels are lent while their block ticks run (CAL-1201).
     registered_recipes: Shared<List<(Identifier, List<u8>)>>? = none
+    // What plugins changed of them since, till the next `/reload` (CAL-2835).
+    live_recipes: LiveRecipes = LiveRecipes()
     crafter_recipes: RecipeCache = RecipeCache {}
     // The world's loot, made the first time a level's given its block facts, once the world has
     // its registries, and which level has the random sequences, lent to it as it runs, or none
@@ -12715,10 +12736,23 @@ impl Network {
     }
 
     fn build_recipes(self, r: Registries, logs: mut List<Entry>) -> Shared<Recipes> {
-        if let registered = self.registered_recipes {
-            return Shared(Recipes.with_registered(r, Streams.new(), mut logs, registered.value))
+        if self.registered_recipes != none or not self.live_recipes.is_empty() {
+            return Shared(Recipes.with_registered(r, Streams.new(), mut logs, self.plugin_recipes(), self.live_recipes.gone))
         }
         return Shared(Recipes.of(r, Streams.new(), mut logs))
+    }
+
+    // The recipes of plugins that are there now: those they declared as they loaded, but for those
+    // taken away, then those they added since.
+    fn plugin_recipes(self) -> List<(Identifier, List<u8>)> {
+        var out = List<(Identifier, List<u8>)>()
+        if let registered = self.registered_recipes {
+            for (id, data) in registered.value {
+                if not self.live_recipes.gone.contains(id.to_string()) { out.push((id.copy(), data.copy())) }
+            }
+        }
+        out.extend(self.live_recipes.added)
+        return out
     }
 
     // The result belongs to the grid's menu. Keep its inputs, cursor and
@@ -12777,8 +12811,35 @@ impl Network {
     }
 
     fn install_recipes(mut self, registered: List<(Identifier, List<u8>)>) {
-        if registered.is_empty() and self.registered_recipes == none { return }
+        // The plugins' own changes went with the plugins that made them.
+        if registered.is_empty() and self.registered_recipes == none and self.live_recipes.is_empty() { return }
+        self.live_recipes = LiveRecipes()
         self.registered_recipes = if registered.is_empty() { none } else { some(Shared(registered.copy())) }
+        self.renew_recipes()
+    }
+
+    // Does what plugins' calls did to the recipes, all of it at once, as the whole table is made
+    // again for it (CAL-2835).
+    fn apply_recipe_ops(mut self) {
+        var ops = List<RecipeOp>()
+        if let d = mut self.driver.value {
+            if d.host.recipe_ops.is_empty() { return }
+            ops = d.host.recipe_ops.copy()
+            d.host.recipe_ops.clear()
+        }
+        if ops.is_empty() { return }
+        self.ensure_recipes()
+        let now = self.world.recipes.copy() else return
+        var changed = false
+        for op in ops {
+            if self.live_recipes.apply(op, now.value) { changed = true }
+        }
+        if changed { self.renew_recipes() }
+    }
+
+    // The recipes made again as the packs and plugins have them now, everyone told, and what a grid
+    // or a station makes looked up again.
+    fn renew_recipes(mut self) {
         self.crafter_recipes.clear()
         self.refresh_station_loot()
         let was = self.world.recipes.copy() else return
@@ -35969,7 +36030,7 @@ impl Network {
         if not self.whole_world() { return }
         var pending = List<(usize, PlayerChange)>()
         if let d = mut self.driver.value {
-            if d.host.player_changes.is_empty() and d.host.inventory_changes.is_empty() and d.host.virtual_inventory_opens.is_empty() and d.host.menu_ops.is_empty() { return }
+            if d.host.player_changes.is_empty() and d.host.inventory_changes.is_empty() and d.host.virtual_inventory_opens.is_empty() and d.host.menu_ops.is_empty() and d.host.recipe_ops.is_empty() { return }
             pending = d.host.player_changes.copy()
             d.host.player_changes.clear()
         }
@@ -38029,6 +38090,7 @@ impl Network {
         }
         self.apply_inventory_list(inventory, leaving)
         self.apply_virtual_inventory_opens(menus)
+        self.apply_recipe_ops()
         self.apply_menu_ops()
         for (owner, change) in sends {
             if self.plugin_enabled(owner) { self.player_change(owner, change, leaving) }
@@ -39199,6 +39261,15 @@ impl Network {
         }
     }
 
+    // The recipes in the book of the player `raw` (CAL-2835), none for one who isn't here.
+    fn plugin_recipe_book(self, raw: u64) -> List<String>? {
+        let slot = self.plugin_slot(raw) else return none
+        let recipes = self.world.recipes.copy() else return none
+        let held = self.connections[slot] else return none
+        let con = held.value else return none
+        return some(con.player.recipe_book.ids(recipes.value))
+    }
+
     // The menu the player `raw` has open, as plugins see it (CAL-2835), none for one who isn't here.
     fn plugin_menu(mut self, raw: u64) -> MenuView? {
         let slot = self.plugin_slot(raw) else return none
@@ -39413,6 +39484,7 @@ impl Network {
             MenuOp.Property(who, _, _) => who,
             MenuOp.Hold(who, _) => who,
             MenuOp.Cooldown(who, _, _) => who,
+            MenuOp.Book(who, _, _) => who,
             MenuOp.Put(bag, at, stack) => {
                 self.put_in_bag(bag, usize.wrap(at), stack)
                 return
@@ -39440,6 +39512,15 @@ impl Network {
             } else {
                 con.player.cooldowns.remove(group)
                 self.cooldown_told(mut con, group, 0)
+            },
+            MenuOp.Book(_, names, learn) => {
+                var which = List<usize>()
+                if let shared = self.world.recipes.copy() {
+                    for name in names {
+                        if let i = shared.value.find(name) { which.push(i) }
+                    }
+                }
+                _ = if learn { self.add_recipes(mut con, which) } else { self.remove_recipes(mut con, which) }
             },
             MenuOp.Put(_, _, _) => {},
         }
@@ -51703,8 +51784,14 @@ impl Network {
             some(made) => made,
             none => Loot.new(shared.copy()),
         }
-        if let registered = self.registered_recipes {
-            let (cooking, brewing) = registered_stations(shared.value, registered.value)
+        if not self.live_recipes.gone.is_empty() {
+            let gone = self.live_recipes.gone.copy()
+            fresh_loot.cooking.retain(|c| not gone.contains(c.id))
+            fresh_loot.brewing.retain(|b| not gone.contains(b.id))
+        }
+        let theirs = self.plugin_recipes()
+        if not theirs.is_empty() {
+            let (cooking, brewing) = registered_stations(shared.value, theirs, self.live_recipes.gone)
             fresh_loot.cooking.extend(cooking)
             fresh_loot.brewing.extend(brewing)
         }
@@ -125311,6 +125398,8 @@ impl Network {
         // `finalizeRecipeLoading` gives them once the reload is done.
         let advancements = Shared(Advancements.of(registries.value, mut lines))
         let functions = FunctionFiles.read(resources, mut lines)
+        // The packs' are read again, so what plugins changed since the last time is forgotten.
+        self.live_recipes = LiveRecipes()
         let recipes = self.build_recipes(registries.value, mut lines)
         for e in lines {
             self.logs.push(e.copy())

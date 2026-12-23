@@ -66,3 +66,110 @@ int32_t calcite_v1_recipe_register(uint64_t ctx, const uint8_t* name_ptr, size_t
 | `definition` | `str` | 使用数据包格式的 JSON，最多 8192 字节。产物和合成栏原料可以使用原版物品，也可以使用本插件已注册的、以原版物品为基础的物品。合成栏中的 `{item, components}` 要求所列各组件的值完全匹配，匹配时会考虑物品的默认值。这类配方不会显示在配方书中。产物和合成栏条件支持名称、物品描述、物品模型、自定义模型数据、`minecraft:potion_contents` 和 `minecraft:potion_duration_scale`（0 至 64 的浮点数）。药水可以同时指定原版基础药水和最多 32 个自定义效果（持续 1 至 1000000 游戏刻，增幅值为 0 至 255）。加工设备的原料使用原版 ID 或非空 ID 列表。加热和切石都使用一个 `ingredient`。加热必须指定 `cookingtime`（1 至 32767 游戏刻）。可选的 `experience` 取值为 0 至 32767，营火配方只能用 0。酿造的 `input` 和 `reagent` 均为含 `item` 的对象，可用 `potion_contents.potions` 筛选基础药水。每瓶符合条件的药水产出一个 `output` 物品。锻造必须指定 `base`，`template` 和 `addition` 可省略，`result` 只产出一个物品。转化配方的 `input` 和 `material` 使用互不重叠的原版物品 ID 或列表。将输入物品的组件更改原样复制到一个不同的原版 `result`，不允许覆盖组件。`material_count` 为 1 至 8 的固定槽位数，默认为 1。酿造还可用 `contains`、`count` 和 `size` 筛选 `potion_contents.effects`。每个测试按效果 ID 指定可选的 `duration` 和 `amplifier` 范围及 `ambient` 和 `visible` 布尔值。每个列表和测试可含 1 至 32 项。同时指定 `potions` 和 `effects` 时须满足两者。 |
 
 成功时返回 0。
+
+## recipe_add
+
+在服务器运行时添加一个配方。它会一直保留，直到 `/reload`、重启或 `recipe_remove`。已有相同 ID 的配方时返回 `conflict`，不是配方时返回 `bad_argument`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 340 | 1.21 | server | `world_write` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_recipe_add(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* recipe_ptr, size_t recipe_len);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `name` | `str` | 配方的 ID，可以在任意命名空间中。 |
+| `recipe` | `bytes` | 一个 NBT 复合标签，字段与数据包中的配方相同。结果是一个完整的物品堆，可以带任意组件。原料可以是带有 `calcite:exact`（物品堆列表）的复合标签，表示只接受这些物品堆。 |
+
+成功时返回 0。
+
+## recipe_remove
+
+移除一个配方，直到 `/reload` 或重启，数据包中的配方也可以移除。没有该配方时返回 `not_found`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 341 | 1.21 | server | `world_write` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_recipe_remove(uint64_t ctx, const uint8_t* name_ptr, size_t name_len);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `name` | `str` | 配方的 ID。 |
+
+成功时返回 0。
+
+## recipe_reset
+
+将配方恢复为数据包中的样子，或移除所有配方。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 342 | 1.21 | server | `world_write` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_recipe_reset(uint64_t ctx, uint32_t empty);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `empty` | `bool` | 是否移除所有配方。 |
+
+成功时返回 0。
+
+## recipe_names
+
+每个配方的 ID，按服务器匹配的顺序排列。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 343 | 1.21 | server | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_recipe_names(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+结果： `bytes`. 一个 NBT 字符串列表。
+
+## recipe_read
+
+一个配方，格式与 `recipe_add` 接受的相同。没有该配方时返回 `not_found`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 344 | 1.21 | server | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_recipe_read(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `name` | `str` | 配方的 ID。 |
+
+结果： `bytes`. 一个 NBT 复合标签，包含配方的字段。
+
+## recipe_match
+
+合成网格会做出什么，但不实际合成。使用调用开始时的配方。做不出任何东西时返回 `not_found`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 345 | 1.21 | server | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_recipe_match(uint64_t ctx, int32_t width, int32_t height, const uint8_t* items_ptr, size_t items_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `width` | `i32` | 网格的宽度，1 到 3。 |
+| `height` | `i32` | 网格的高度，1 到 3。 |
+| `items` | `bytes` | 一个 NBT 复合标签，按槽位列出物品堆，从 0 开始逐行计数。空槽位省略。 |
+
+结果： `bytes`. 一个 NBT 复合标签：`recipe` 是配方的 ID，`result` 是做出的物品堆，`remaining` 按槽位列出留在网格中的物品堆，例如空桶。

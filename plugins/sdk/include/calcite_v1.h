@@ -34,7 +34,7 @@ extern "C" {
 #define CALCITE_V1_ABI_MAJOR 1u
 #define CALCITE_V1_ABI_MINOR 21u
 #define CALCITE_V1_ABI_VERSION 0x10015u
-#define CALCITE_V1_FN_COUNT 340u
+#define CALCITE_V1_FN_COUNT 348u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -1563,6 +1563,14 @@ typedef struct CalciteHostV1 {
     int32_t (*container_revision)(void* host, uint64_t ctx, int64_t container, int64_t* out);
     int32_t (*item_upgrade)(void* host, uint64_t ctx, const uint8_t* item_ptr, size_t item_len, int32_t version, uint8_t* out_ptr, size_t out_cap);
     int32_t (*tag_entries)(void* host, uint64_t ctx, uint32_t registry, const uint8_t* tag_ptr, size_t tag_len, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*recipe_add)(void* host, uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* recipe_ptr, size_t recipe_len);
+    int32_t (*recipe_remove)(void* host, uint64_t ctx, const uint8_t* name_ptr, size_t name_len);
+    int32_t (*recipe_reset)(void* host, uint64_t ctx, uint32_t empty);
+    int32_t (*recipe_names)(void* host, uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*recipe_read)(void* host, uint64_t ctx, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*recipe_match)(void* host, uint64_t ctx, int32_t width, int32_t height, const uint8_t* items_ptr, size_t items_len, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*recipe_book_read)(void* host, uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*recipe_book_change)(void* host, uint64_t ctx, uint64_t player, const uint8_t* recipes_ptr, size_t recipes_len, uint32_t learn, int32_t* out);
 } CalciteHostV1;
 
 /* The host's ABI version. A plugin built against a later minor version checks features before
@@ -3029,6 +3037,30 @@ CALCITE_V1_IMPORT("container_revision") int32_t calcite_v1_container_revision(ui
 CALCITE_V1_IMPORT("item_upgrade") int32_t calcite_v1_item_upgrade(uint64_t ctx, const uint8_t* item_ptr, size_t item_len, int32_t version, uint8_t* out_ptr, size_t out_cap);
 /* The entries of a tag, as data packs define it now. `not_found` if there's no such tag. (ID 339) */
 CALCITE_V1_IMPORT("tag_entries") int32_t calcite_v1_tag_entries(uint64_t ctx, uint32_t registry, const uint8_t* tag_ptr, size_t tag_len, uint8_t* out_ptr, size_t out_cap);
+/* Adds a recipe while the server runs. It's there until `/reload`, a restart or `recipe_remove`.
+ * `conflict` if there's one with its ID, and `bad_argument` if it isn't a recipe. (ID 340)
+ */
+CALCITE_V1_IMPORT("recipe_add") int32_t calcite_v1_recipe_add(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* recipe_ptr, size_t recipe_len);
+/* Takes a recipe away until `/reload` or a restart, a data pack's too. `not_found` if there's no
+ * such recipe. (ID 341)
+ */
+CALCITE_V1_IMPORT("recipe_remove") int32_t calcite_v1_recipe_remove(uint64_t ctx, const uint8_t* name_ptr, size_t name_len);
+/* Puts the recipes back as the data packs have them, or takes every recipe away. (ID 342) */
+CALCITE_V1_IMPORT("recipe_reset") int32_t calcite_v1_recipe_reset(uint64_t ctx, uint32_t empty);
+/* The ID of every recipe, in the order the server matches them. (ID 343) */
+CALCITE_V1_IMPORT("recipe_names") int32_t calcite_v1_recipe_names(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+/* A recipe, as `recipe_add` takes one. `not_found` if there's no such recipe. (ID 344) */
+CALCITE_V1_IMPORT("recipe_read") int32_t calcite_v1_recipe_read(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap);
+/* What a crafting grid would make, without crafting it. It uses the recipes as they were when the
+ * call began. `not_found` if it makes nothing. (ID 345)
+ */
+CALCITE_V1_IMPORT("recipe_match") int32_t calcite_v1_recipe_match(uint64_t ctx, int32_t width, int32_t height, const uint8_t* items_ptr, size_t items_len, uint8_t* out_ptr, size_t out_cap);
+/* The recipes in a player's recipe book. (ID 346) */
+CALCITE_V1_IMPORT("recipe_book_read") int32_t calcite_v1_recipe_book_read(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+/* Puts recipes in a player's recipe book, or takes them out of it. IDs of no recipe are skipped.
+ * (ID 347)
+ */
+CALCITE_V1_IMPORT("recipe_book_change") int32_t calcite_v1_recipe_book_change(uint64_t ctx, uint64_t player, const uint8_t* recipes_ptr, size_t recipes_len, uint32_t learn, int32_t* out);
 
 /* Read before anything else. A plugin whose major version differs from the host's is refused with
  * a clear message (D35). Returns The ABI version the plugin was built against, as `major << 16 |
