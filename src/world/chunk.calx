@@ -14,6 +14,7 @@ import world.block_flags.{AIR, BLOCK_ENTITY, FLUID, FLUID_RANDOMLY_TICKING, LIGH
 import world.block_palette.{BlockContainer}
 import world.blocks.{first_states}
 import world.state_shapes.{ShapeTable, StateRow}
+import world.swept.{Swept}
 
 /// The heightmaps, by vanilla's IDs for `Heightmap.Types`. Each column's height is one above the
 /// highest block the heightmap counts there, or the bottom of the world with none. The two
@@ -481,6 +482,18 @@ impl Section {
         return Section { block_container: bc, block_registry_size: strategy.registry_size(), biome_container: biomes, non_empty_count: non_empty, ticking_count: ticking, fluid_count: fluid, ticking_fluid_count: ticking_fluid, light_count: light, poi_count: poi, comparator_count: comparators, y_mask: if non_empty == 0 { 0u16 } else { 0xFFFFu16 } }
     }
 
+    // `BlockContainer.sweep` of its blocks, as the section at `x`, `y`, `z`, where it has a row in
+    // `box` that isn't air (CAL-2849).
+    fn sweep(self, x: i32, y: i32, z: i32, table: List<u8>, box: mut Swept) {
+        let low = y << 4
+        let (from, to) = (low.max(box.y0) - low, (low + 15).min(box.y1) - low)
+        let rows = ((2u32 << u32.wrap(to)) - 1u32) & ~((1u32 << u32.wrap(from)) - 1u32)
+        let solid = self.non_empty_y_mask()
+        if u32(solid) & rows != 0u32 {
+            self.block_container.sweep(x << 4, low, z << 4, solid, table, mut box)
+        }
+    }
+
     /// The state at `x`, `y`, `z`, each from 0 to 15.
     pub fn block(self, x: i32, y: i32, z: i32) -> u32 {
         if ((x | y | z) & ~15) != 0 {
@@ -835,6 +848,11 @@ impl Section {
     /// `BlockContainer.palette_has` of its blocks.
     pub fn palette_has(self, table: List<u8>, mask: u8) -> bool? {
         return self.block_container.palette_has(table, mask)
+    }
+
+    /// `BlockContainer.rows_lack` of its blocks.
+    pub fn rows_lack(self, y0: i32, y1: i32, wanted: Fn(u32) -> bool) -> bool {
+        return self.block_container.rows_lack(y0, y1, wanted)
     }
 
     /// `BlockContainer.has_any_flag` of its blocks, including `Full` containers.
@@ -3515,6 +3533,53 @@ impl Chunk {
             some(s) => s.value.palette_has(table, mask),
             none => panic("section {index} is neither a chunk's own nor shared"),
         }
+    }
+
+    /// Puts in `box` its blocks a move through it may meet, `BlockContainer.sweep`, as the chunk at `cx`,
+    /// `cz`; none are where it has no section (CAL-2849).
+    pub fn sweep(self, cx: i32, cz: i32, table: List<u8>, box: mut Swept) {
+        let low = self.bottom >> 4
+        for sy in (box.y0 >> 4)..=(box.y1 >> 4) {
+            let i = sy - low
+            if i < 0 or usize.wrap(i) >= self.place.len() or self.section_only_air(usize.wrap(i)) {
+                continue
+            }
+            let p = self.place[usize.wrap(i)]
+            if p != SHARED {
+                self.mine[usize(p)].sweep(cx, sy, cz, table, mut box)
+            } else if let s = self.kept[usize.wrap(i)] {
+                s.value.sweep(cx, sy, cz, table, mut box)
+            } else {
+                panic("section {i} is neither a chunk's own nor shared")
+            }
+        }
+    }
+
+    /// Whether its rows from `y0` to `y1`, heights in the world, have no block of a state
+    /// `wanted`, as their sections' palettes tell: false where one names such a state, though no
+    /// block may be of it any more, or it may be in another row (CAL-2846).
+    pub fn rows_lack(self, y0: i32, y1: i32, wanted: Fn(u32) -> bool) -> bool {
+        let low = self.bottom >> 4
+        for sy in (y0 >> 4)..=(y1 >> 4) {
+            let i = sy - low
+            if i < 0 or usize.wrap(i) >= self.place.len() {
+                continue
+            }
+            let (from, to) = ((y0 - sy * 16).max(0), (y1 - sy * 16).min(15))
+            let p = self.place[usize.wrap(i)]
+            let lacks = if p != SHARED {
+                self.mine[usize(p)].rows_lack(from, to, wanted)
+            } else {
+                match self.kept[usize.wrap(i)] {
+                    some(s) => s.value.rows_lack(from, to, wanted),
+                    none => panic("section {i} is neither a chunk's own nor shared"),
+                }
+            }
+            if not lacks {
+                return false
+            }
+        }
+        return true
     }
 
     /// `Section.has_any_flag` of the section at `index`, from the bottom.
