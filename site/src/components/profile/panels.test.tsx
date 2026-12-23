@@ -3,12 +3,17 @@ import { test } from 'node:test';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { LocaleProvider } from '@/components/locale-provider';
 import { getClientDict } from '@/lib/i18n/client';
-import { profilePhases } from '@/lib/i18n/profile-charts';
+import type { Locale } from '@/lib/i18n/config';
+import { profileText } from '@/lib/i18n/profile';
+import { profileCharts, profilePhases } from '@/lib/i18n/profile-charts';
 import { poolLabel, runText } from '@/lib/i18n/profile-run';
 import { stepLabel, stepText } from '@/lib/i18n/profile-steps';
 import { analyzeProfile, diffProfiles, makeSampleProfile, parseUploadedFile, tickCause, type CalciteProfile } from '@/lib/profile-types';
-import { Compare, EntitiesPanel, Findings, Overview, SpikesPanel, StepsPanel, SystemPanel } from './panels';
+import { ChunkHeatmap } from './chunk-heatmap';
+import { FlamegraphView } from './flamegraph';
+import { Compare, EntitiesPanel, Findings, Overview, ProfileHeader, SpikesPanel, StepsPanel, SystemPanel } from './panels';
 import { phaseFills } from './parts';
+import { TickTimeline } from './tick-timeline';
 
 test('a Bokmål sample profile shows localized measurements, findings and controls', () => {
 	const p = makeSampleProfile();
@@ -28,13 +33,54 @@ test('a Bokmål sample profile shows localized measurements, findings and contro
 	assert.doesNotMatch(html, /Slowest tick|tick work|tick budget|Block entities|Worldgen workers|\{\w+\}/);
 });
 
+const LOCALES = ['en', 'zh', 'ja', 'es', 'pt', 'nb', 'sv'] as const;
+
 test('invalid profile files return a localized error', async () => {
 	const file = new File(['{'], 'invalid.json');
-	await assert.rejects(parseUploadedFile(file, 'nb'), /Filen inneholder ikke gyldig JSON/);
-	await assert.rejects(parseUploadedFile(file), /File is not valid JSON/);
+	for (const locale of LOCALES) await assert.rejects(parseUploadedFile(file, locale), { message: profileText(locale).jsonError });
 });
 
-const LOCALES = ['en', 'zh', 'ja', 'es', 'pt', 'nb', 'sv'] as const;
+test('a profile is shown in every language, with no English left in the others', () => {
+	const phrases = (locale: Locale) => [
+		...Object.entries(profileText(locale)).map(([key, v]) => [`viewer ${key}`, v]),
+		...Object.entries(profileCharts(locale).label).map(([key, v]) => [`charts ${key}`, v]),
+		...Object.entries(profilePhases(locale)).map(([key, v]) => [`phase ${key}`, v.label]),
+	];
+	const p = makeSampleProfile();
+	// A second profile with quicker ticks on average and a slower worst one, so the comparison has both to say.
+	const head = makeSampleProfile();
+	head.summary = { ...head.summary, mspt_mean: head.summary.mspt_mean / 2, mspt_max: head.summary.mspt_max * 2 };
+	head.phases = head.phases.map((ph, i) => ({ ...ph, total_ns: ph.total_ns * (i % 2 ? 2 : 0.5) }));
+	for (const locale of LOCALES) {
+		const ui = profileText(locale);
+		const html = renderToStaticMarkup(
+			<LocaleProvider locale={locale} dict={getClientDict(locale)}>
+				<Overview profile={p} />
+				<Findings findings={analyzeProfile(p, locale, profilePhases(locale))} />
+				<ProfileHeader profile={p} actions={null} />
+				<Compare base={p} head={head} diff={diffProfiles(p, head)} onClose={() => {}} />
+				<EntitiesPanel profile={p} ticks={p.tick_count} />
+				<SpikesPanel profile={p} fills={phaseFills(p)} onShow={() => {}} />
+				<SystemPanel profile={p} />
+				<TickTimeline ticks={p.ticks} tickRate={20} fills={phaseFills(p)} focusTick={null} />
+				<FlamegraphView tree={p.tree} ticks={p.tick_count} />
+				<ChunkHeatmap chunks={p.chunks} ticks={p.tick_count} />
+			</LocaleProvider>,
+		);
+		for (const text of [ui.budget, ui.server, ui.slowTick, ui.shareTick, ui.type, ui.environment, profilePhases(locale).entities.label, profileCharts(locale).label.ownTime]) assert.ok(html.includes(text), `${locale} ${text}`);
+		assert.doesNotMatch(html, /\{\w+\}/);
+		// What is read on the page and what a screen reader says, each piece on its own.
+		const said = new Set([...html.matchAll(/>([^<>]+)<|(?:aria-label|title|placeholder)="([^"]+)"/g)].map((m) => (m[1] ?? m[2]).trim()));
+		assert.ok(said.has(ui.better) && said.has(ui.worse), `${locale} compares`);
+		assert.ok([...said].some((v) => v.startsWith(`${profileCharts(locale).label.chunk} `)), `${locale} names a chunk`);
+		if (locale === 'en') continue;
+		// Words that are the same in both, such as "Plugins" in Spanish, and the server's own scope names, such as "chunks".
+		const same = new Set([...phrases(locale).map(([, v]) => v), ...[...JSON.stringify(p.tree).matchAll(/"name":"([^"]+)"/g)].map((m) => m[1])]);
+		for (const [key, text] of phrases('en')) {
+			if (!same.has(text)) assert.ok(!said.has(text), `${locale} still says ${text} (${key})`);
+		}
+	}
+});
 
 function withReadings(ticks: { run_ns?: number; wait_ns?: number; throttled_us?: number }): CalciteProfile {
 	const p = makeSampleProfile();
