@@ -64,6 +64,7 @@ import storage.store.{Checkpointed, DimensionStores, InstanceFactory, InstanceRe
 import storage.store.{JournalRevision, JournalWrite, ProviderRevision, RevisionRead}
 import storage.world_gen.{WorldGenSettings}
 import test.play.{plugin_ability_fault, plugin_game_mode, plugin_inventory, plugin_teleports, session_revocation}
+import test.support.kept_world.{RELAY, build_keeper, kept_world_restarts, relay}
 import test.support.plugin_compiler.{has_wasm_ld}
 import test.support.rescue_handles.{check_rescue_handles_closed}
 import test.login.{auth_provider, bridge_services}
@@ -1584,12 +1585,13 @@ fn pinned_crash_parity(dir: String, parity: String, factory: StorageFactory, reg
             var failed = false
             for batch in saver.take_done() {
                 for line in batch {
-                    check(line.message.contains("Failed to save player data for CrashProbe"), "unexpected crash fixture save failure: {line}")
+                    check(line.message.contains("Failed to save player data for CrashProbe") or line.message.contains("Couldn't write to the world folder"), "unexpected crash fixture save failure: {line}")
                     failed = true
                 }
             }
             check(failed == (fail_player and tick == 2), "crash fixture did not reach its intended player-write outcome (fault enabled: {fail_player}, tick: {tick}, failed: {failed})")
-            check(saver.take_journal_durable() == (if failed { 0 } else { tick }), "crash fixture reported the wrong saver fence")
+            // The journal has the player's file, which is written later (CAL-2891).
+            check(saver.take_journal_durable() == tick, "crash fixture reported the wrong saver fence")
             if tick == 1 {
                 for file in provider_files { old.push(read("{root}/{file}")!) }
                 old_player = read("{players}/{player_file}")!
@@ -1672,7 +1674,7 @@ fn shared_provider_gate(dir: String, host: mut PluginHost, fail_sync: bool) {
     let setup = JournalSetup { folder: rescue.copy(), level: String("world"), max_bytes: 1048576, id: String("0112"), started_ms: 1, prefix: String("journal") }
     saving.open_journal_with(setup, some(source))
     saving.provider(dimension.copy(), stores.shared_checkpoint()!)
-    if fail_sync { saving.fail_next_journal_sync() }
+    if fail_sync { saving.fail_journal_syncs(1000000) }
     let pos = ChunkPos { x: 9, z: 0 }
     let entity_folder = String("dimensions/testmod/world/entities")
     let player = Uuid.parse("e39e5865-8988-44cc-a9d5-9c3fbc8f802a")!
@@ -1685,12 +1687,17 @@ fn shared_provider_gate(dir: String, host: mut PluginHost, fail_sync: bool) {
     ], batch_seq: 1, entity_tick: some(2))
     saving.wait()
     let durable = saving.take_journal_durable()
-    let synced = playback.snapshot(id)!
+    let synced = playback.snapshot(id.copy())!
     var lines = List<Entry>()
     var entities = stores.take(RecordKind.Entities)!
     let got = entities.read_revision(pos, mut lines)
     if fail_sync {
         check(durable == 0 and synced.is_empty() and got == RevisionRead.Absent, "provider mutation escaped a failed shared batch: {got}")
+        saving.fail_journal_syncs(0)
+        saving.begin_flush()
+        check(saving.flush_status() == (true, true) and saving.take_journal_durable() == 1, "the shared batch isn't saved once the journal can be written")
+        let later = playback.snapshot(id)!
+        check(later.len() == 1 and entities.read_revision(pos, mut lines) == RevisionRead.Found(later[0].provider!.next, none), "the shared batch's provider record was never dispatched")
     } else {
         check(durable == 1 and synced.len() == 1 and got == RevisionRead.Found(synced[0].provider!.next, none), "the synced shared provider record was not dispatched")
         let files = journal_files(rescue.copy(), "journal")
@@ -2587,6 +2594,10 @@ pub fn main() {
         }
         return
     }
+    if let server = variable(RELAY) {
+        relay(server)
+        return
+    }
     if let dir = variable("CALCITE_BOOT_PAYLOAD_DIR") {
         let backend = variable("CALCITE_BOOT_BACKEND")!
         check(backend == "native" or backend == "wasm", "unknown payload backend")
@@ -2624,6 +2635,7 @@ pub fn main() {
             let other = join(root, "{kind}-format-mismatch")
             check(is_dir(other.copy()), "the prebuilt plugins have no {other}")
             copy_dir_all(other, join(dir.copy(), "format-mismatch/plugins"))!
+            if not wasm { copy_dir_all(join(root.copy(), "keeper"), join(dir.copy(), "keeper/plugins"))! }
         } else {
             let calx = variable("CALX") ?? which("calx") else panic("the boot fixtures need calx")
             make_dir_all(plugins.copy())!
@@ -2635,11 +2647,13 @@ pub fn main() {
             make_dir_all(join(other, "plugins"))!
             copy_dir_all(join(dir, "sdk"), join(other, "sdk"))!
             build(other, calx, "testmod", wasm, 11)
+            if not wasm { build_keeper(join(dir.copy(), "keeper")) }
         }
         if let root = publish {
             // Beside the plugins folder, as a server would load it from there. Not hidden, as an
             // uploaded artifact leaves hidden files out.
             copy_dir_all(join(dir.copy(), "format-mismatch/plugins"), join(root.copy(), "{kind}-format-mismatch"))!
+            if not wasm { copy_dir_all(join(dir.copy(), "keeper/plugins"), join(root.copy(), "keeper"))! }
             copy_dir_all(plugins, join(root.copy(), kind))!
             remove_dir_all(dir)!
             continue
@@ -2660,6 +2674,12 @@ pub fn main() {
             // Windows holds the DLLs open until the process that mapped them exits.
             let child = Command.new(current_exe()).arg("plugin_boot").env("CALCITE_BOOT_NATIVE_DIR", dir.copy()).env("CALCITE_BOOT_PARITY", parity.copy()).output()!
             check(child.status.success(), "native boot:\n{child.text()}{child.error_text()}")
+        }
+        for guarded in [true, false] {
+            if wasm { break }
+            let startup = join(dir.copy(), "kept-{guarded}")
+            give_vanilla(startup)
+            kept_world_restarts(startup, join(dir.copy(), "keeper/plugins"), guarded, variable("CALCITE_TEST_SERVER") ?? current_exe(), "plugin_boot")
         }
         remove_dir_all(dir)!
     }

@@ -514,7 +514,7 @@ Run `/reload` after editing the file. On a successful reload, a brew in progress
 
 `"redstone_change"` runs on the tick budget in the dust's region, before either wire evaluator writes a power change. Edits to `new_power` are clamped to 0 to 15 and affect downstream dust. Other redstone components do not fire this event.
 
-A plugin granted `whole_world` can read players' NBT in both. If a mob or another entity sets one off, such as by stepping on a pressure plate, that NBT leaves out what a player rides and their ender pearls.
+A plugin granted `whole_world` reaches every world's blocks and entities, and players' NBT and inventories, in both. When an entity sets one off in any other way than with a pressure plate or a tripwire, such as an arrow in a wooden button or a sheep eating grass, players may be the only entities it can read. `entities_in_box` then returns `wrong_phase` and reading one by its handle `stale_handle`, and players' NBT leaves out what they ride and their ender pearls.
 
 `"weather_change"` runs in the global instance on the server's tick budget before rain or thunder changes, whether from the weather cycle, a command, a plugin's world settings, or sleeping. Cancelling keeps the previous flags; the natural cycle still advances its timers and consumes the same random draws. Editing `raining` or `thundering` changes the flags applied. Timer-only changes do not fire the event.
 

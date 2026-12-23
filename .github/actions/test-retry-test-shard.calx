@@ -6,7 +6,7 @@ fn fixture(first: String, second: String, second_code: i32) -> (Output, String, 
     return shard_fixture(first, second, second_code, "pull_request", "main", "2")
 }
 
-fn shard_fixture(first: String, second: String, second_code: i32, event: String, branch: String, attempt: String) -> (Output, String, bool) {
+fn shard_fixture(first: String, second: String, second_code: i32, event: String, branch: String, attempt: String, put_off: String = "") -> (Output, String, bool) {
     let dir = temp_dir()!
     let script = "{dir}/fixture.sh"
     let summary = "{dir}/summary"
@@ -26,7 +26,7 @@ case "$FIRST" in *FAIL*) exit 1;; esac
     command = command.env("RUNNER_TEMP", dir.copy()).env("GITHUB_STEP_SUMMARY", summary.copy())
     command = command.env("GITHUB_SERVER_URL", "https://github.com").env("GITHUB_REPOSITORY", "example/calcite")
     command = command.env("GITHUB_RUN_ID", "123").env("GITHUB_RUN_ATTEMPT", attempt)
-    command = command.env("GITHUB_EVENT_NAME", event).env("RIG_DEEP_TARGET_BRANCH", branch)
+    command = command.env("GITHUB_EVENT_NAME", event).env("RIG_DEEP_TARGET_BRANCH", branch).env("RIG_DEEP_WAS_PUT_OFF", put_off)
     let out = command.env("FIRST", first).env("SECOND", second).env("SECOND_CODE", "{second_code}").output()!
     let reported = read_text(summary)!!
     let retried = exists("{dir}/retried")
@@ -59,6 +59,29 @@ fn success_on_retry_reports_each_flake() {
     assert(out.status.success() and retried)
     assert(summary == "### Flakes on shard retry\n- `src/test/once.calx` ([run](https://github.com/example/calcite/actions/runs/123/attempts/2))\n- `src/server/level.calx` ([run](https://github.com/example/calcite/actions/runs/123/attempts/2))\n")
     assert(picked_by_nightly(out))
+}
+
+@test
+fn everything_that_passes_only_on_retry_is_named_in_the_summary_and_a_warning() {
+    let run = "([run](https://github.com/example/calcite/actions/runs/123/attempts/2))"
+    let named = [
+        ("FAIL src/test/once.calx (debug): status 101", "ok   src/test/once.calx (debug) [1.0s]", "src/test/once.calx"),
+        ("FAIL src/rig/session.calx builds (debug): status 1", "ok   src/rig/session.calx builds (debug) [9.1s]", "src/rig/session.calx builds"),
+        ("FAIL docs/plugins/guide.md block 3 (release): timed out", "", "docs/plugins/guide.md block 3"),
+    ]
+    for (first, second, name) in named {
+        let (out, summary, retried) = fixture(String(first), String(second), 0)
+        assert(out.status.success() and retried)
+        assert(summary == "### Flakes on shard retry\n- `{name}` {run}\n", summary)
+        assert(out.text().contains("\n::warning title=Flaky test::{name} failed, then passed when it ran again.\n"), out.text())
+    }
+    // A try that crashed names nothing, and still doesn't go unseen.
+    let (crashed, summary, _) = shard_fixture("a FAIL without a name", "", 0, "workflow_run", "main", "2", "true")
+    assert(crashed.status.success() and summary == "### Flakes on shard retry\n- A failure that names no test {run}\n", summary)
+    assert(crashed.text().contains("\n::warning title=Flaky test::This job failed without naming a test, then passed when it ran again.\n"), crashed.text())
+    // Of a job that stays red, only what did pass the second time.
+    let (red, left, _) = fixture("FAIL src/test/once.calx (debug): status 1\nFAIL src/rig/session.calx builds (debug): status 1", "ok   src/test/once.calx (debug)\nFAIL src/rig/session.calx builds (debug): status 1", 1)
+    assert(not red.status.success() and left == "### Flakes on shard retry\n- `src/test/once.calx` {run}\n", left)
 }
 
 @test
@@ -345,6 +368,17 @@ fn main_deep_second_failure_stays_red() {
     assert(second.status.code == some(1) and not retried and shard_summary.is_empty())
     let (trace, summary) = main_retry("failure", "2", "accepted")
     assert(trace.is_empty() and summary.is_empty())
+}
+
+@test
+fn main_deep_run_that_was_put_off_repeats_its_failed_tests_itself() {
+    // Its first attempt with tests is its second, which rig-deep-retry.yml doesn't repeat (CAL-3080).
+    let (flaked, _, retried) = shard_fixture("FAIL src/test/once.calx (debug)", "ok   src/test/once.calx (debug)", 0, "workflow_run", "main", "2", "true")
+    assert(flaked.status.success() and retried)
+    let (failed, _, _) = shard_fixture("FAIL src/test/twice.calx (debug)", "FAIL src/test/twice.calx (debug)", 1, "workflow_run", "main", "2", "true")
+    assert(failed.status.code == some(1))
+    let deep = read_text(".github/workflows/rig-deep.yml")!!
+    assert(deep.split("RIG_DEEP_TARGET_BRANCH: $\{\{ needs.plan.outputs.target_branch \}\}\n          RIG_DEEP_WAS_PUT_OFF: $\{\{ needs.plan.outputs.was_put_off \}\}\n").len() == 3, "both kinds of test job are told")
 }
 
 @test

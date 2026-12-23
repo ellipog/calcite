@@ -1,6 +1,7 @@
 // Tests which commit nightly.yml picks, how its workflow files are kept until its release, that the
-// release gets a Docker image, and when rig-deep-retry.yml starts it (CAL-2790). The scripts run as
-// they are in the workflows, against a `gh` and a `curl` that answer from files.
+// release gets a Docker image, when rig-deep-retry.yml starts it (CAL-2790), and which of main's deep
+// runs are put off (CAL-3080). The scripts run as they are in the workflows, against a `gh` and a
+// `curl` that answer from files.
 
 import std.env.{variable}
 import std.fs.{make_dir_all, read_text, remove_dir_all, temp_dir, write_text}
@@ -114,22 +115,31 @@ fn run(script: String, files: List<(String, String)>, refused: String = "none", 
     return Ran { code: i64(out.status.code ?? -1), said: said, calls: calls }
 }
 
-/// The nightly's pick, where main has two commits since the last nightly that passed everything.
-fn pick(published: String, refused: String = "none", refusal: String = REFUSED) -> Ran {
+/// The nightly's pick, where main has two commits since the last nightly that passed everything, and
+/// then `put_off` more whose deep runs were put off.
+fn pick(published: String, refused: String = "none", refusal: String = REFUSED, put_off: i32 = 0) -> Ran {
+    var commits = [(10, String(OLDER), "success"), (20, String(NEWER), "success")].to_list()
+    for i in 0..put_off { commits.push((30 + 10 * i, "{30 + 10 * i}".repeat(20), "skipped")) }
+    var rigs: List<String> = []
+    var deeps: List<String> = []
+    for (rig, sha, _) in commits {
+        rigs.insert(0, "\{\"id\":{rig},\"head_sha\":\"{sha}\",\"created_at\":\"2026-01-02T00:00:00Z\"\}")
+        deeps.insert(0, "\{\"id\":{rig + 1},\"event\":\"workflow_run\"\}")
+    }
     var files = [
         (String("releases"), #"[{"tag_name":"nightly-2026-01-01","draft":false,"prerelease":true,"published_at":"PUBLISHED"}]"#.replace("PUBLISHED", published)),
         (String("commits_nightly-2026-01-01"), "\{\"sha\":\"{CURRENT}\"\}"),
         (String("repos_ellipog_calx_releases"), String("[]")),
         (String("contents_src_protocol_ids.calx"), String("pub fn game_version() -> str \{\n    return \"26.4.1\"\n\}\n")),
-        (String("actions_workflows_rig.yml_runs"), "\{\"workflow_runs\":[\{\"id\":20,\"head_sha\":\"{NEWER}\",\"created_at\":\"2026-01-03T00:00:00Z\"\},\{\"id\":10,\"head_sha\":\"{OLDER}\",\"created_at\":\"2026-01-02T00:00:00Z\"\}]\}"),
-        (String("actions_workflows_rig-deep.yml_runs"), String(#"{"workflow_runs":[{"id":21,"event":"workflow_run"},{"id":11,"event":"workflow_run"}]}"#)),
+        (String("actions_workflows_rig.yml_runs"), "\{\"workflow_runs\":[{rigs.join(",")}]\}"),
+        (String("actions_workflows_rig-deep.yml_runs"), "\{\"workflow_runs\":[{deeps.join(",")}]\}"),
     ].to_list()
-    for (rig, sha) in [(10, OLDER), (20, NEWER)] {
+    for (rig, sha, tests) in commits {
         let deep = rig + 1
         files.push(("compare_{CURRENT}...{sha}", String(#"{"status":"ahead"}"#)))
         files.push(("commits_{sha}", String(#"{"commit":{"committer":{"date":"2026-01-02T00:00:00Z"}}}"#)))
         files.push(("actions_runs_{rig}_jobs", "\{\"jobs\":[\{\"id\":{rig}1,\"name\":\"Plan\",\"conclusion\":\"success\"\},\{\"id\":{rig}2,\"name\":\"Rig gate\",\"conclusion\":\"success\"\}]\}"))
-        files.push(("actions_runs_{deep}_jobs", "\{\"jobs\":[\{\"id\":{deep}1,\"name\":\"Plan deep checks\",\"conclusion\":\"success\"\},\{\"id\":{deep}2,\"name\":\"Debug (ubuntu-latest 1/2)\",\"conclusion\":\"success\"\},\{\"id\":{deep}3,\"name\":\"Stack depth (1/4)\",\"conclusion\":\"success\"\}]\}"))
+        files.push(("actions_runs_{deep}_jobs", "\{\"jobs\":[\{\"id\":{deep}1,\"name\":\"Plan deep checks\",\"conclusion\":\"success\"\},\{\"id\":{deep}2,\"name\":\"Debug (ubuntu-latest 1/2)\",\"conclusion\":\"{tests}\"\},\{\"id\":{deep}3,\"name\":\"Stack depth (1/4)\",\"conclusion\":\"{tests}\"\}]\}"))
         files.push(("log_{rig}1", "mode=full\ncalx-commit={CALX}\n"))
         files.push(("log_{deep}1", "mode=full\ncalx-commit={CALX}\ntarget-sha={sha}\ntarget-branch=main\ntrigger-rig-run={rig}\n"))
     }
@@ -156,6 +166,16 @@ fn commit_github_refuses_leaves_its_turn_to_the_next() {
     // Any other error isn't about the commit, so an older one doesn't take its place.
     let failed = pick("2026-01-01T04:00:00Z", String(NEWER), String("Server Error (HTTP 500)"))
     assert(failed.code == 1 and failed.said.contains("HTTP 500") and not failed.said.contains("build="), failed.said)
+}
+
+@test
+fn commit_whose_deep_run_was_put_off_is_never_picked() {
+    let ran = pick("2026-01-01T04:00:00Z", put_off: 4)
+    assert(ran.code == 0 and ran.said.contains("build=true\n") and ran.said.contains("\nsha={NEWER}\n"), ran.said)
+    // GitHub allows about a thousand calls an hour, so each of those runs costs one, not one a commit.
+    for deep in [31, 41, 51, 61] {
+        assert(ran.calls.filter(|c| c.starts_with("GET actions/runs/{deep}/jobs")).len() == 1, ran.calls.join("\n"))
+    }
 }
 
 @test
@@ -277,4 +297,175 @@ fn unsuccessful_deep_run_starts_the_nightly_once_a_day() {
     // A failed one is tried again, but not all day. One that another replaced as it waited is no try.
     assert(starts("{failed},{failed},{cancelled}"))
     assert(not starts("{failed},{failed},{failed}"))
+}
+
+/// A deep run of main in GitHub's answers. `did` is "tested", "put off", or "nothing" for one without
+/// anything to test.
+struct Deep {
+    id: i32
+    did: str
+    began: str
+    status: str = "completed"
+    conclusion: str = "success"
+    attempt: i32 = 1
+    branch: str = "main"
+}
+
+/// Runs `script` at `now`, after these deep runs.
+fn with_deeps(now: str, deeps: List<Deep>, script: String) -> Ran {
+    var runs: List<String> = []
+    var files = [(String("deep-pause.sh"), read_text(".github/actions/deep-pause.sh")!!)].to_list()
+    for d in deeps {
+        runs.push("\{\"id\":{d.id},\"display_title\":\"rig-deep {NEWER} ({d.branch}) rig:{d.id}\",\"status\":\"{d.status}\",\"conclusion\":\"{d.conclusion}\",\"run_attempt\":{d.attempt}\}")
+        let tests = if d.did == "tested" { "success" } else { "skipped" }
+        let left = if d.did == "put off" { "success" } else { "skipped" }
+        let plan = "\{\"name\":\"Plan deep checks\",\"started_at\":\"{d.began}\",\"conclusion\":\"success\",\"steps\":[\{\"name\":\"Put this run off\",\"conclusion\":\"{left}\"\}]\}"
+        files.push(("actions_runs_{d.id}_jobs", "\{\"jobs\":[{plan},\{\"name\":\"Build debug (ubuntu-latest)\",\"conclusion\":\"{tests}\"\}]\}"))
+    }
+    files.push((String("actions_workflows_rig-deep.yml_runs"), "\{\"workflow_runs\":[{runs.join(",")}]\}"))
+    let before = ##"
+export GITHUB_RUN_ID=100
+date() { if [[ " $* " == *" -d "* ]]; then command date "$@"; else command date -d NOW "$@"; fi; }
+export -f date
+for at in .github control/.github; do
+    mkdir -p "$at/actions"
+    cp deep-pause.sh "$at/actions/"
+done
+"##
+    return run("{before.replace("NOW", now)}\n{script}", files)
+}
+
+/// Why a new run of main is put off at `now`, or nothing if it isn't.
+fn wait_at(now: str, deeps: List<Deep>) -> String {
+    let ran = with_deeps(now, deeps, "export BEFORE=100\n{step("rig-deep.yml", "Look at main's last deep run")}")
+    assert(ran.code == 0, ran.said)
+    return ran.said.split("wait=")[1].trim()
+}
+
+@test
+fn main_has_a_deep_run_every_four_hours() {
+    let noon = "2026-01-02T12:00:00Z"
+    assert(wait_at(noon, []) == "")
+    let early = wait_at(noon, [Deep { id: 9, did: "tested", began: "2026-01-02T08:01:00Z" }])
+    assert(early == "Deep run 9 of main began at 08:01 UTC, so the next can begin at 12:01.", early)
+    assert(wait_at(noon, [Deep { id: 9, did: "tested", began: "2026-01-02T08:00:00Z" }]) == "")
+    // The last one that tested something counts, whatever came after it.
+    let since = [
+        Deep { id: 7, did: "nothing", began: "2026-01-02T10:30:00Z" },
+        Deep { id: 9, did: "put off", began: "2026-01-02T11:30:00Z" },
+        Deep { id: 5, did: "tested", began: "2026-01-02T10:00:00Z" },
+        Deep { id: 4, did: "tested", began: "2026-01-02T05:00:00Z", conclusion: "failure", attempt: 2 },
+    ].to_list()
+    assert(wait_at(noon, since).starts_with("Deep run 5 of main began at 10:00 UTC"))
+    // Runs of another branch, one that a newer one replaced and a newer one don't.
+    let others = [
+        Deep { id: 8, did: "tested", began: "2026-01-02T11:00:00Z", branch: "26.4" },
+        Deep { id: 7, did: "tested", began: "2026-01-02T11:00:00Z", conclusion: "cancelled" },
+        Deep { id: 101, did: "tested", began: "2026-01-02T11:00:00Z", status: "in_progress", conclusion: "null" },
+    ].to_list()
+    assert(wait_at(noon, others) == "")
+}
+
+@test
+fn deep_run_that_fails_twice_is_followed_at_once() {
+    let noon = "2026-01-02T12:00:00Z"
+    let began = "2026-01-02T11:00:00Z"
+    // The first time, rig-deep-retry.yml is about to repeat it.
+    assert(wait_at(noon, [Deep { id: 9, did: "tested", began: began, conclusion: "failure" }]) != "")
+    assert(wait_at(noon, [Deep { id: 9, did: "tested", began: "2026-01-02T04:00:00Z", status: "in_progress", conclusion: "null", attempt: 2 }]) == "Deep run 9 of main is still going.")
+    assert(wait_at(noon, [Deep { id: 9, did: "tested", began: began, conclusion: "failure", attempt: 2 }]) == "")
+    // Someone cancelled this repeat, so the run before it says nothing about the next one either.
+    assert(wait_at(noon, [Deep { id: 9, did: "tested", began: began, conclusion: "cancelled", attempt: 2 }, Deep { id: 8, did: "tested", began: "2026-01-02T10:00:00Z" }]) == "")
+    assert(wait_at(noon, [Deep { id: 9, did: "tested", began: began, attempt: 2 }]) != "")
+}
+
+@test
+fn first_deep_run_after_three_is_never_put_off() {
+    let before = Deep { id: 8, did: "tested", began: "2026-01-02T02:00:00Z" }
+    assert(wait_at("2026-01-02T02:50:00Z", [before]) != "")
+    assert(wait_at("2026-01-02T03:20:00Z", [before]) == "")
+    assert(wait_at("2026-01-02T03:50:00Z", [before, Deep { id: 9, did: "tested", began: "2026-01-02T03:20:00Z" }]) != "")
+}
+
+@test
+fn only_the_first_attempt_after_a_merge_is_put_off() {
+    // Not one started by hand, or a repeat by hand of one that was. Without an answer it goes ahead.
+    let look = read_text(".github/workflows/rig-deep.yml")!!.split("- name: Look at main's last deep run\n")[1].split("run: |")[0].copy()
+    assert(look.contains("if: github.event_name == 'workflow_run' && github.run_attempt == '1' && github.event.workflow_run.head_branch == 'main'\n"), look)
+    assert(look.contains("continue-on-error: true\n"), look)
+    let failed = run("export BEFORE=100\nmkdir -p control/.github/actions\ncp deep-pause.sh control/.github/actions/\n{step("rig-deep.yml", "Look at main's last deep run")}", [(String("deep-pause.sh"), read_text(".github/actions/deep-pause.sh")!!)])
+    assert(failed.code != 0 and not failed.said.contains("wait="), failed.said)
+}
+
+/// What a deep run after Rig run 10, which planned `mode`, does if main has to `wait`.
+fn selected(wait: str, mode: str) -> String {
+    let files = [
+        (String("actions_runs_10"), "\{\"path\":\".github/workflows/rig.yml\",\"event\":\"push\",\"conclusion\":\"success\",\"head_sha\":\"{NEWER}\",\"head_branch\":\"main\",\"head_repository\":\{\"full_name\":\"example/calcite\"\}\}"),
+        (String("actions_runs_10_jobs"), String(#"{"jobs":[{"id":101,"name":"Plan","conclusion":"success"}]}"#)),
+        (String("actions_workflows_rig-deep.yml_runs"), String(#"{"workflow_runs":[]}"#)),
+        (String("log_101"), "mode={mode}\ncalx-commit={CALX}\n"),
+    ].to_list()
+    let ran = run("export GITHUB_RUN_ID=100 WAIT='{wait}' EVENT=workflow_run WR_RUN_ID=10 INPUT_RIG_RUN_ID=\n{step("rig-deep.yml", "Select deep check target")}", files)
+    assert(ran.code == 0, ran.said)
+    return ran.said
+}
+
+@test
+fn only_a_run_with_something_to_test_is_put_off() {
+    let wait = "Deep run 9 of main is still going."
+    let later = selected(wait, "full")
+    assert(later == "put_off=true\nskip_all=true\n", later)
+    // Started later in place of the one before it, a change to only the docs would leave that untested.
+    let docs = selected(wait, "skip")
+    assert(docs.contains("skip_all=true\n") and not docs.contains("put_off"), docs)
+    let now = selected("", "full")
+    assert(now.contains("skip_all=false\n") and now.contains("\ntarget_sha={NEWER}\n") and not now.contains("put_off"), now)
+}
+
+@test
+fn run_that_was_put_off_knows_it_has_no_third_attempt() {
+    let deep = read_text(".github/workflows/rig-deep.yml")!!
+    let look = deep.split("- name: See if the first attempt was put off\n")[1].split("run: |")[0].copy()
+    assert(look.contains("github.run_attempt != '1' && github.event.workflow_run.head_branch == 'main'\n"), look)
+    assert(deep.contains("- name: Put this run off\n        if: steps.select.outputs.put_off == 'true'\n"))
+    let script = "export GITHUB_RUN_ID=100\n{step("rig-deep.yml", "See if the first attempt was put off")}"
+    for (steps, said) in [("\{\"name\":\"Put this run off\",\"conclusion\":\"success\"\}", "put_off=true\n"), ("\{\"name\":\"Put this run off\",\"conclusion\":\"skipped\"\}", "put_off=false\n")] {
+        let first = "\{\"jobs\":[\{\"name\":\"Plan deep checks\",\"steps\":[{steps}]\},\{\"name\":\"Debug\"\}]\}"
+        let ran = run(script.copy(), [(String("actions_runs_100_attempts_1_jobs"), first)])
+        assert(ran.code == 0 and ran.said == said, ran.said)
+    }
+}
+
+@test
+fn deep_run_that_was_put_off_starts_by_itself_later() {
+    let script = step("rig-deep-retry.yml", "Start the newest deep run that was put off")
+    var deeps = [
+        Deep { id: 9, did: "put off", began: "2026-01-02T11:30:00Z" },
+        Deep { id: 8, did: "put off", began: "2026-01-02T10:30:00Z" },
+        Deep { id: 7, did: "tested", began: "2026-01-02T10:00:00Z" },
+        Deep { id: 6, did: "put off", began: "2026-01-02T09:00:00Z" },
+    ].to_list()
+    assert(with_deeps("2026-01-02T13:59:00Z", deeps.copy(), script.copy()).changes().is_empty())
+    let ran = with_deeps("2026-01-02T14:00:00Z", deeps.copy(), script.copy())
+    assert(ran.code == 0 and ran.changes() == ["POST actions/runs/9/rerun"], "{ran.said}\n{ran.changes()}")
+    // A merge of only docs since then changes nothing.
+    deeps.insert(0, Deep { id: 10, did: "nothing", began: "2026-01-02T12:00:00Z" })
+    assert(with_deeps("2026-01-02T14:00:00Z", deeps.copy(), script.copy()).changes() == ["POST actions/runs/9/rerun"])
+    // Once the last one's repeat has failed too, it doesn't wait.
+    deeps[3] = Deep { id: 7, did: "tested", began: "2026-01-02T10:00:00Z", conclusion: "failure", attempt: 2 }
+    assert(with_deeps("2026-01-02T12:00:00Z", deeps.copy(), script.copy()).changes() == ["POST actions/runs/9/rerun"])
+    // It has its tests then, so nothing is left to start.
+    for (conclusion, attempt) in [("success", 2), ("failure", 2), ("cancelled", 2)] {
+        deeps[1] = Deep { id: 9, did: "tested", began: "2026-01-02T14:01:00Z", conclusion: conclusion, attempt: attempt }
+        let done = with_deeps("2026-01-02T23:00:00Z", deeps.copy(), script.copy())
+        assert(done.code == 0 and done.changes().is_empty() and done.said.contains("no deep run that was put off"), done.said)
+    }
+}
+
+@test
+fn put_off_run_is_looked_for_on_a_schedule_and_when_a_repeat_ends() {
+    let retry = read_text(".github/workflows/rig-deep-retry.yml")!!
+    assert(retry.contains("\n  schedule:\n    - cron: "))
+    let job = retry.split("\n  later:\n")[1].copy()
+    assert(job.contains("github.event_name == 'schedule' ||\n") and job.contains("github.event.workflow_run.run_attempt != 1)\n"), job)
 }

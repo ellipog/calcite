@@ -64,7 +64,7 @@ import random.taped.{TapedRandom}
 import registry.names.{Names}
 import registry.songs.{JukeboxSong, Songs}
 import random.xoroshiro.{mix_stafford13}
-import server.chunk_jobs.{ChunkContext, ChunkFlush, ChunkGate, ChunkJobs, ChunkWorkerBarrier, Done, GenDiag, INIT_FINISH, INIT_GONE, INIT_LEFT, INIT_WANT, Loaded, Proto, SavedChunk, VibrationPatch, Whole, checked_starts, decorated_saved, gen_thread, generated, has_pieces, held_structures, lit_as_saved, prepare, proto_of, report_io, saved_of, starts_of, whole_of, with_late_rest, with_read_light, with_structures}
+import server.chunk_jobs.{ChunkContext, ChunkFlush, ChunkGate, ChunkJobs, ChunkWorkerBarrier, Done, GenDiag, IoDiag, INIT_FINISH, INIT_GONE, INIT_LEFT, INIT_WANT, Loaded, Proto, SavedChunk, VibrationPatch, Whole, checked_starts, decorated_saved, gen_thread, generated, has_pieces, held_structures, lit_as_saved, prepare, proto_of, report_io, saved_of, starts_of, whole_of, with_late_rest, with_read_light, with_structures}
 import server.chunks.{Chunks, Next}
 import server.layout.{Layout, Placed as PlacedPlayer, TicketAnchor}
 import server.light_service.{LIGHT_ASKS, LightAsk, LightBlock, LightBody, LightDone, LightProbe, LightRegistryFence, LightRouter, LightService, LightSetup, LightThread, RESET_STEP, SavedLight, ShardDone, bulk_light_shards, light_halo_shards, light_shard_of, reset_done, saves_in}
@@ -3828,6 +3828,9 @@ pub struct Level {
     // chunk, each section's as its packet's encoded, or as it's found here where a block in it
     // changed since; and what finding them here is done with (D2490).
     reveals: OpenHashMap<i64, ChunkReveals> = OpenHashMap<i64, ChunkReveals>()
+    // The chunks that players a hot restart carried have from the old process, which no packet of this
+    // one may have told the hidden blocks of (CAL-3065).
+    carried_chunks: OpenHashSet<i64> = OpenHashSet<i64>()
     reveal_scratch: XrayScratch = XrayScratch()
     // The level's dimension, its whole ID, `dimension()`, which a location predicate asks
     // (CAL-164).
@@ -4007,6 +4010,9 @@ pub struct Level {
     /// once they've ticked (CAL-157).
     pub sent: SentLog = SentLog()
     pub navigation_notice: (u64, fn(u64, Level))? = none
+    /// Where the level's entities are while they're out of the network and one of them presses a plate or
+    /// a tripwire, for what a plugin reads of them in the events of it (CAL-3040); 0 otherwise.
+    pub entities_out: u64 = 0
     // Its random, `Level.random`, which the server seeds from its input as it starts, and which
     // can write its draws to the RNG tape (D312); here, so what a block set does can draw from it
     // as vanilla's does, and `none` only while it's lent out (D323).
@@ -4341,6 +4347,8 @@ pub struct Level {
     // What each container's block entity holds of who has it open, by its place, packed, which
     // goes with it, and the next number one's given (CAL-144).
     container_openers: Map<i64, Openers> = Map<i64, Openers>()
+    // The places of the shulker boxes among them whose lid isn't shut (CAL-3045).
+    lids_out: Set<i64> = Set<i64>()
     // The numbers of the containers opened whose block entity was removed with what it held
     // dropped, `Containers.dropContents`, which empties its stacks as it splits them, so a menu
     // still open on it sees it empty (CAL-530). Each is kept for the next tick, `emptied_before`,
@@ -4807,6 +4815,7 @@ impl Level {
         v.random_slot = self.random_slot.copy()
         v.motions = self.motions.copy()
         v.container_openers = self.container_openers.copy()
+        v.lids_out = self.lids_out.copy()
         for k in keys {
             if not self.full(unpacked(k)) { continue }
             let column = self.columns.slots.find(k) else continue
@@ -6493,6 +6502,7 @@ impl Level {
             }
             if not self.container_openers.is_empty() or not v.value.container_openers.is_empty() {
                 v.value.container_openers = self.container_openers.copy()
+                v.value.lids_out = self.lids_out.copy()
             }
             if not self.block_entity_made.is_empty() or not v.value.block_entity_made.is_empty() {
                 v.value.block_entity_made = self.block_entity_made.copy()
@@ -7460,7 +7470,7 @@ impl Level {
     fn daylight_moved(mut self, moved: List<(i64, i32)>) {
         let xray = self.xray.copy() else return
         // As while a world's made with no player in it.
-        if self.reveals.is_empty() {
+        if self.reveals.is_empty() and self.carried_chunks.is_empty() {
             return
         }
         let start = unsafe { Instant.now() }
@@ -7484,15 +7494,22 @@ impl Level {
         self.xray_ns += unsafe { Instant.now() }.nanos_since(start)
     }
 
+    /// Takes the `chunks` a hot restart's players keep as sent, with their hidden blocks hidden as this
+    /// level hides them (CAL-3065).
+    pub fn carry_chunks(mut self, chunks: List<i64>) {
+        for k in chunks { self.carried_chunks.insert(k) }
+    }
+
     // As `daylight_moved`, of the section at sx, sy, sz: a hidden block daylight now reaches is sent
     // as it is to everyone, as a packet would send it, and where any is hidden or no longer is, the
     // section's found again.
     fn daylight_in(mut self, xray: AntiXray, sx: i32, sy: i32, sz: i32) {
         let pos = ChunkPos { x: sx, z: sz }
         let k = pos.pack()
-        // Nothing's hidden in a chunk no packet was made of, nor where none of the kinds is. What's
-        // kept of a chunk the level no longer holds stays.
-        if not self.reveals.contains(k) or not self.body_ready(k) {
+        // Nothing's hidden in a chunk no packet was made of, here or by the process before a hot
+        // restart, nor where none of the kinds is. What's kept of a chunk the level no longer holds
+        // stays.
+        if not (self.reveals.contains(k) or self.carried_chunks.contains(k)) or not self.body_ready(k) {
             return
         }
         let index = usize.wrap(sy - self.min_section)
@@ -8212,7 +8229,7 @@ impl Level {
             if (cover ?? real) == was {
                 // Sent to no one, so where it's another vein's now, no chunk sent before says so.
                 if traced and self.sparse_anchor(made.value, x, y, z) != anchor {
-                    if let e = mut self.presentation_edits { e.value.doubt(x, z, 0) }
+                    if let e = mut self.presentation_edits { e.value.changed_vein(x, y, z) }
                 }
                 continue
             }
@@ -17585,7 +17602,8 @@ impl Level {
                 lv.dirty_freq = true
             }
             let power = received_power(arrived, pos.x, pos.y, pos.z, kind == LISTENER_CALIBRATED)
-            let by = self.source_of(arrived.source)
+            var by = self.source_of(arrived.source)
+            by.untargetable = by.untargetable or arrived.untargetable
             match sculk_activate(f, mut self, now, pos.x, pos.y, pos.z, power, frequency_of, by) {
                 ok => {},
                 err(thrown) => self.report(thrown.message),
@@ -19410,6 +19428,7 @@ impl Level {
             }
             for p in closed {
                 _ = self.container_openers.remove(p)
+                self.lids_out.remove(p)
                 self.shapes_revision += 1
             }
             if not closed.is_empty() {
@@ -21770,6 +21789,7 @@ impl Level {
             none => 0u64,
         }
         if self.container_openers.remove(pos.pack()) != none {
+            self.lids_out.remove(pos.pack())
             self.mob_view_meta_rev += 1
         }
         self.shapes_revision += 1
@@ -21995,10 +22015,8 @@ impl Level {
     // each recipe it's used, `RecipesUsed`, that the world has, `createExperience`: its times
     // used by its experience, the fraction one more where the level's random draws under it,
     // awarded at the block's middle. Vanilla's map of them goes by its keys' identity hashes,
-    // so where it's used two or more, their order here is the one they were saved in. One the
-    // world has that isn't a cooking recipe throws `ClassCastException` as it's cast, so none
-    // after it gives any; the removal goes on, which vanilla's doesn't, `setBlockState` stopped
-    // half done (CAL-1141).
+    // so where it's used two or more, their order here is the one they were saved in. One that
+    // isn't a cooking recipe gives none (CAL-3028).
     fn furnace_experience(mut self, tags: JavaHashMap<String, Tag>, pos: BlockPos) {
         if not tags.contains("RecipesUsed") {
             return
@@ -22006,10 +22024,7 @@ impl Level {
         let Tag.Compound(used) = tags["RecipesUsed"] else return
         let book = self.recipes.copy() else return
         for (id, times) in used {
-            if book.value.find(id.copy()) == none {
-                continue
-            }
-            let value = book.value.cooking_experience(id.copy()) else break
+            let value = book.value.cooking_experience(id.copy()) else continue
             self.pop_cooking_experience(f64(pos.x) + 0.5, f64(pos.y) + 0.5, f64(pos.z) + 0.5, times.number_int() ?? 0, value)
         }
     }
@@ -22167,6 +22182,7 @@ impl Level {
             self.columns.unmark_held_hopper(k, pos)
             self.mark_terrain_dirty(k)
             if self.container_openers.remove(pos.pack()) != none {
+                self.lids_out.remove(pos.pack())
                 self.mob_view_meta_rev += 1
             }
             self.shapes_revision += 1
@@ -24012,6 +24028,15 @@ impl Level {
         let release = jobs.stall_for_test()
         self.jobs = some(jobs)
         return release
+    }
+
+    /// For a test: what the chunk IO thread holds right now, if it's started (CAL-2891).
+    pub fn chunk_io_for_test(mut self) -> IoDiag? {
+        let held = self.jobs.take() else return none
+        var jobs = held
+        let io = jobs.io_for_test()
+        self.jobs = some(jobs)
+        return io
     }
 
     /// For a test: what the chunks' threads have done waits for the next `take_done`, not taken in.
@@ -26832,7 +26857,7 @@ impl Level {
                     if keep_for_journal or keep_for_preflush {
                         if let w = self.body_to_whole(k, gone, ticks) {
                             if keep_for_journal {
-                                self.journal_unloaded.insert(k, w.copy())
+                                self.journal_gone(k, w)
                             }
                             if keep_for_preflush {
                                 self.preflush_unloaded.insert(k, w)
@@ -26844,7 +26869,7 @@ impl Level {
                 if keep_for_journal or keep_for_preflush {
                     if let w = save {
                         if keep_for_journal {
-                            self.journal_unloaded.insert(k, w.copy())
+                            self.journal_gone(k, w)
                         }
                         if keep_for_preflush {
                             self.preflush_unloaded.insert(k, w.copy())
@@ -26855,7 +26880,7 @@ impl Level {
             } else if keep_for_journal or keep_for_preflush {
                 if let w = self.body_to_whole(k, gone, ticks) {
                     if keep_for_journal {
-                        self.journal_unloaded.insert(k, w.copy())
+                        self.journal_gone(k, w)
                     }
                     if keep_for_preflush {
                         self.preflush_unloaded.insert(k, w)
@@ -27008,9 +27033,32 @@ impl Level {
             self.journal_dirty.insert(k)
             self.journal_order.push_last(k)
         }
-        if not self.saves_whole(k) {
-            self.journal_unloaded.insert(k, whole.copy())
-        }
+        if not self.saves_whole(k) { self.journal_gone(k, whole) }
+    }
+
+    // Keeps `whole`, the unloaded chunk at `k`, for the rescue journal's next batch. Where only the
+    // journal's batches take it to its store, what reads the chunk before then has it too (CAL-3017).
+    fn journal_gone(mut self, k: i64, whole: Whole) {
+        self.journal_unloaded.insert(k, whole.copy())
+        self.hold_unstored(k, whole, true, false)
+    }
+
+    fn hold_unstored(mut self, k: i64, whole: Whole, gone: bool, ready: bool) {
+        if not self.chunks_checkpointed { return }
+        if let jobs = mut self.jobs { jobs.hold_unstored(unpacked(k), whole.copy(), gone, ready) }
+    }
+
+    /// What the rescue journal's saver tells the chunk IO thread with what came of the chunks it takes to
+    /// the storage provider that keeps the level (CAL-3017).
+    pub fn keep_unstored(mut self) -> ChunkGate? {
+        let jobs = mut self.jobs else return none
+        return some(jobs.keep_unstored())
+    }
+
+    /// The rescue journal's batch numbered `batch` has each chunk `journal_snapshots` gave so far. Told
+    /// before the saver has the batch.
+    pub fn batched(mut self, batch: u64) {
+        if let jobs = mut self.jobs { jobs.batched(batch) }
     }
 
     // Hands the chunk at `k` to the savers with `light`, its light on where `on`, and the reads of
@@ -27948,6 +27996,7 @@ impl Level {
                 // atomic even if the region write is still waiting on light or the journal gate.
                 self.journal_dirty.remove(k)
                 if let unloaded = self.journal_unloaded.remove(k) {
+                    self.hold_unstored(k, unloaded, true, true)
                     out.push((unpacked(k), some(unloaded)))
                 }
             } else if not self.waiting_places(k).is_empty() {
@@ -27960,6 +28009,7 @@ impl Level {
             } else if let whole = self.snapshot(k) {
                 self.journal_dirty.remove(k)
                 _ = self.journal_unloaded.remove(k)
+                self.hold_unstored(k, whole, false, true)
                 out.push((unpacked(k), some(whole)))
             } else {
                 self.journal_dirty.remove(k)
@@ -35734,6 +35784,11 @@ impl BlockLevel for Level {
             _ = self.openers(x, y, z)
         }
         if self.container_openers.get(pos.pack()) != none {
+            if o.status != SHULKER_CLOSED {
+                self.lids_out.insert(pos.pack())
+            } else {
+                self.lids_out.remove(pos.pack())
+            }
             self.container_openers.insert(pos.pack(), o)
             self.mob_view_meta_rev += 1
             self.shapes_revision += 1
@@ -36048,7 +36103,7 @@ impl BlockLevel for Level {
         return tag_vibration_has_current(saved)
     }
 
-    fn vibration_add_candidate_fast(mut self, p: i64, x: i32, y: i32, z: i32, kind: u8, event: String, freq: i32, distance: f32, ox: f64, oy: f64, oz: f64, source: (i64, i64)?, owner: (i64, i64)?, now: i64) {
+    fn vibration_add_candidate_fast(mut self, p: i64, x: i32, y: i32, z: i32, kind: u8, event: String, freq: i32, distance: f32, ox: f64, oy: f64, oz: f64, by: EventSource, now: i64) {
         if not self.live_vib.contains(p) {
             let k = ChunkPos { x: x >> 4, z: z >> 4 }.pack()
             let pos = BlockPos { x: x, y: y, z: z }
@@ -36070,8 +36125,9 @@ impl BlockLevel for Level {
                 x: ox,
                 y: oy,
                 z: oz,
-                source: source,
-                owner: owner,
+                source: by.uuid,
+                owner: by.owner,
+                untargetable: by.untargetable,
             })
             lv.selector.tick = now
             lv.selector_freq = freq
@@ -38832,6 +38888,10 @@ pub enum Push {
     Piston(PistonPush)
 }
 
+fn within(p: BlockPos, x0: i32, y0: i32, z0: i32, x1: i32, y1: i32, z1: i32) -> bool {
+    return p.x >= x0 and p.x <= x1 and p.y >= y0 and p.y <= y1 and p.z >= z0 and p.z <= z1
+}
+
 impl CollisionBlocks for Level {
     fn has_path_calls(self) -> bool {
         return self.plugin_paths != none
@@ -38853,6 +38913,24 @@ impl CollisionBlocks for Level {
 
     fn has_moving(self) -> bool {
         return not self.motions.is_empty()
+    }
+
+    fn shapes_move_near(self, x0: i32, y0: i32, z0: i32, x1: i32, y1: i32, z1: i32) -> bool {
+        // Only a few are told apart by their places, so one far off costs nothing but this.
+        if self.motions.len() + self.lids_out.len() > 8 {
+            return true
+        }
+        for (at, _) in self.motions {
+            if within(BlockPos.unpack(at), x0, y0, z0, x1, y1, z1) {
+                return true
+            }
+        }
+        for at in self.lids_out {
+            if within(BlockPos.unpack(at), x0, y0, z0, x1, y1, z1) {
+                return true
+            }
+        }
+        return false
     }
 
     // Every read `swept_state` and `swept_edge` make of the box asks the one chunk's cache
@@ -38922,6 +39000,26 @@ impl CollisionBlocks for Level {
         } else {
             _ = self.ask_across_to(box.x0, box.y0, box.z0, box.x1, box.y1, box.z1, last)
         }
+    }
+
+    fn ask_sweep(self, x0: i32, y0: i32, z0: i32, x1: i32, y1: i32, z1: i32) -> bool {
+        if self.region != none {
+            return true
+        }
+        if x0 >> 4 == x1 >> 4 and z0 >> 4 == z1 >> 4 {
+            return self.look_at_chunk(pack_chunk(x0 >> 4, z0 >> 4))
+        }
+        return self.ask_across(x0, y0, z0, x1, y1, z1)
+    }
+
+    fn look_about(self, x0: i32, z0: i32, x1: i32, z1: i32) -> bool {
+        if self.region != none {
+            return true
+        }
+        if x0 >> 4 == x1 >> 4 and z0 >> 4 == z1 >> 4 {
+            return self.look_at_chunk(pack_chunk(x0 >> 4, z0 >> 4))
+        }
+        return self.asks_nothing(x0, z0, x1, z1)
     }
 
     fn swept_flat(self, x0: i32, y0: i32, z0: i32, x1: i32, y1: i32, z1: i32) -> bool {
@@ -39353,12 +39451,19 @@ impl Level {
 
     // `ask_across` of the blocks up to `last`, x, y and z, and none past it (CAL-2897).
     fn ask_across_to(self, x0: i32, y0: i32, z0: i32, x1: i32, y1: i32, z1: i32, last: (i32, i32, i32)) -> bool {
+        var all_held = true
         for cz in (z0 >> 4)..=(z1 >> 4) {
             for cx in (x0 >> 4)..=(x1 >> 4) {
-                if self.read_cache_peek_full(pack_chunk(cx, cz)) == HELD_NONE {
+                let held = self.read_cache_peek_full(pack_chunk(cx, cz))
+                if held == HELD_NONE {
                     return false
                 }
+                all_held = all_held and held != NOT_HELD
             }
+        }
+        // One found among the 4 changes nothing.
+        if all_held {
+            return true
         }
         let (last_x, last_y, last_z) = last
         for cz in (z0 >> 4)..=(last_z >> 4) {
@@ -39417,6 +39522,20 @@ impl Level {
             panic("a move from ({box.x0}, {box.y0}, {box.z0}) to ({box.x1}, {box.y1}, {box.z1}) asked the chunk cache for other chunks than block by block")
         }
         self.put_read_slots(before)
+    }
+
+    // Asks the chunk cache for the chunk at `k` without loading it. False, with nothing asked, where
+    // it isn't full, or the cache remembers it as none (CAL-3031).
+    fn look_at_chunk(self, k: i64) -> bool {
+        let held = self.read_cache_peek_full(k)
+        if held != NOT_HELD {
+            return held != HELD_NONE
+        }
+        if not self.full_k(k) {
+            return false
+        }
+        self.read_cache_miss(k, READ_FULL, true, false)
+        return true
     }
 
     // Asks the chunk cache for the chunk at `k`, full, as a block's read does, or, where it
@@ -40221,6 +40340,24 @@ impl EntityTicking for Level {
         return (true, dirty)
     }
 
+    fn heard_about(mut self, chunk_x: i32, chunk_z: i32) -> bool {
+        if self.region != none or self.peeking or self.terrain != none or self.debug_views.on(DEBUG_GAME_EVENTS) {
+            return true
+        }
+        for x in chunk_x - 1..chunk_x + 2 {
+            for z in chunk_z - 1..chunk_z + 2 {
+                let k = pack_chunk(x, z)
+                if self.full_k(k) {
+                    self.columns.ensure_listeners(k)
+                    if self.columns.listeners.any_in(k) {
+                        return true
+                    }
+                }
+            }
+        }
+        return false
+    }
+
     fn collision_column_fast(self, bx: i32, bz: i32, y_hi: i32, y_lo: i32) -> (i32, u32) {
         if self.terrain != none or self.post_center != none or self.region != none or not self.opened {
             return (i32.MAX, 0u32)
@@ -40239,11 +40376,6 @@ impl EntityTicking for Level {
             }
         }
         let idx = li else return (i32.MAX, 0u32)
-        if not self.peeking and self.sections != 0 and not self.read_cache_hit(k, READ_FULL, true) {
-            if y_hi >= self.min_section * 16 and y_hi < (self.min_section + self.sections) * 16 and in_valid_across(bx, bz) {
-                self.read_cache_miss(k, READ_FULL, true, true)
-            }
-        }
         return self.columns.live_chunks[idx].column_first_non_air(bx & 15, bz & 15, y_hi, y_lo)
     }
 
@@ -44199,6 +44331,13 @@ impl CollisionBlocks for RoLevel {
         let cell: [u64; 1] = [self.addr]
         let lv = unsafe { cell.as_ptr().cast<*Level>().read().to_box() }
         let out = lv.value.has_moving()
+        unsafe { _ = lv.into_ptr() }
+        return out
+    }
+    fn shapes_move_near(self, x0: i32, y0: i32, z0: i32, x1: i32, y1: i32, z1: i32) -> bool {
+        let cell: [u64; 1] = [self.addr]
+        let lv = unsafe { cell.as_ptr().cast<*Level>().read().to_box() }
+        let out = lv.value.shapes_move_near(x0, y0, z0, x1, y1, z1)
         unsafe { _ = lv.into_ptr() }
         return out
     }

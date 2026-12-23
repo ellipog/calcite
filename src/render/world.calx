@@ -152,10 +152,38 @@ impl World {
     fn path(self, region: ChunkPos) -> String {
         return "{self.folder}/{file_name(ChunkPos { x: region.x * 32, z: region.z * 32 })}"
     }
+
+    // Whether the region opened last has the chunk at `pos`, readable or not.
+    fn has(self, pos: ChunkPos) -> bool {
+        return self.readable and stored_in(self.bytes, index_of(pos)) != none
+    }
+
+    /// The NBT the chunk at `pos`, in the region opened last, is saved as, or none where it isn't
+    /// there or can't be read. Where its bytes are cut off it's what there is of them, which may still
+    /// be all of the chunk.
+    pub fn saved(self, pos: ChunkPos) -> List<u8>? {
+        if not self.readable {
+            return none
+        }
+        var stored = stored_in(self.bytes, index_of(pos)) else return none
+        if let External.Missing(_) = stored.external {
+            // It's too large for the region file, so it has a file of its own.
+            let path = "{self.folder}/c.{pos.x}.{pos.z}.mcc"
+            match whole(path, MOST_CHUNK) {
+                ok(b) => stored.external = External.Bytes(b),
+                err(_) => return none,
+            }
+        }
+        var lines = List<Entry>()
+        return match unpack_cut(pos, stored, mut lines) {
+            ok(some(u)) => some(u.bytes),
+            _ => none,
+        }
+    }
 }
 
 impl Ground for World {
-    fn open(mut self, region: ChunkPos) {
+    fn open(mut self, region: ChunkPos, wanted: List<ChunkPos>) {
         self.bytes = List<u8>()
         self.readable = true
         match whole(self.path(region), MOST_REGION) {
@@ -166,27 +194,13 @@ impl Ground for World {
     }
 
     fn chunk(self, pos: ChunkPos) -> Found {
-        if not self.readable {
-            return Found.Unreadable
+        if not self.has(pos) {
+            return if self.readable { Found.Missing } else { Found.Unreadable }
         }
-        var stored = stored_in(self.bytes, index_of(pos)) else return Found.Missing
-        if let External.Missing(_) = stored.external {
-            // It's too large for the region file, so it has a file of its own.
-            let path = "{self.folder}/c.{pos.x}.{pos.z}.mcc"
-            match whole(path, MOST_CHUNK) {
-                ok(b) => stored.external = External.Bytes(b),
-                err(_) => return Found.Unreadable,
-            }
-        }
-        var lines = List<Entry>()
-        // Where its bytes are cut off, what there is of them may still be all of the chunk.
-        let unpacked = match unpack_cut(pos, stored, mut lines) {
-            ok(some(u)) => u,
-            _ => return Found.Unreadable,
-        }
+        let bytes = self.saved(pos) else return Found.Unreadable
         var at: usize = 0
         var accounter = Accounter.with_quota(MOST_NBT)
-        let root = match read_unnamed(unpacked.bytes, mut at, mut accounter) {
+        let root = match read_unnamed(bytes, mut at, mut accounter) {
             ok(Tag.Compound(m)) => m,
             _ => return Found.Unreadable,
         }
@@ -211,11 +225,10 @@ pub fn chunk_cells(pos: ChunkPos, root: own JavaHashMap<String, Tag>, dimension:
     }
     var fields = root
     if version < DATA_VERSION {
-        let needed = trimmed(fields, version) else return Found.Unreadable
         var warned = List<String>()
         // The generator's name decides only what a server makes anew once it has the chunk.
         let context = ChunkContext { dimension: dimension.copy(), generator: none }
-        let upgraded = fix_chunk(needed, version, context, mut warned) else return Found.Unreadable
+        let upgraded = fix_chunk(trimmed(fields, version), version, context, mut warned) else return Found.Unreadable
         fields = upgraded
     }
     // One read while a server moves its chunks can be another's.
@@ -272,10 +285,8 @@ pub fn chunk_cells(pos: ChunkPos, root: own JavaHashMap<String, Tag>, dimension:
 }
 
 // A chunk of an older `version` with only what a map is made from, so that nothing else in it costs
-// an upgrade, or none where a part of it is larger than any the game saves. A damaged one of those
-// can have the upgrade take all the memory there is: the length of `BlockStates` says how many
-// entries the palette is filled up to, as a power of two.
-fn trimmed(root: own JavaHashMap<String, Tag>, version: i32) -> JavaHashMap<String, Tag>? {
+// an upgrade.
+fn trimmed(root: own JavaHashMap<String, Tag>, version: i32) -> JavaHashMap<String, Tag> {
     var out = only(root, ["DataVersion", "Level", "xPos", "zPos", "Status", "status", "sections", "below_zero_retrogen", "retrogen"])
     if let whole_level = take_compound(mut out, "Level") {
         var level = only(whole_level, ["xPos", "zPos", "Status", "Sections", "Biomes", "TerrainPopulated", "LightPopulated", "convertedFromAlphaFormat", "TileEntities"])
@@ -283,47 +294,43 @@ fn trimmed(root: own JavaHashMap<String, Tag>, version: i32) -> JavaHashMap<Stri
         let entities = level.remove("TileEntities")
         if version <= 1451 {
             if let Tag.List(items) = entities ?? Tag.End {
-                if items.len() > 65536 {
-                    return none
-                }
                 level.insert("TileEntities", Tag.List(each_only(items, ["id", "x", "y", "z", "note", "powered", "color", "Item", "Data", "SkullType", "Rot", "Base"])))
             }
         }
-        if let item = level.remove("Sections") {
-            let sections = sections_of(item, if version <= 1451 { 16 } else { 256 }) else return none
-            level.insert("Sections", sections)
+        trim_sections(mut level, "Sections")
+        if let sections = level.remove("Sections") {
+            level.insert("Sections", without_light_past_edges(sections))
         }
         out.insert("Level", Tag.Compound(level))
     }
-    if let item = out.remove("sections") {
-        let sections = sections_of(item, 256) else return none
-        out.insert("sections", sections)
-    }
-    return some(out)
+    trim_sections(mut out, "sections")
+    return out
 }
 
-// A chunk's sections with only their blocks and biomes, no more of them than `most`.
-fn sections_of(item: own Tag, most: usize) -> Tag? {
-    let Tag.List(items) = item else return none
-    if items.len() > most {
-        return none
+// The chunk's sections, at `key`, with only their blocks and biomes.
+fn trim_sections(fields: mut JavaHashMap<String, Tag>, key: str) {
+    match fields.remove(key) {
+        some(Tag.List(items)) => fields.insert(String(key), Tag.List(each_only(items, ["Y", "Palette", "BlockStates", "Blocks", "Data", "Add", "block_states", "biomes", "noise_biomes"]))),
+        some(other) => fields.insert(String(key), other),
+        none => {},
     }
-    for s in items {
-        let Tag.Compound(section) = s else continue
-        for (key, longest) in [("Palette", 4096usize), ("BlockStates", 1024), ("Blocks", 4096), ("Data", 4096), ("Add", 4096)] {
-            let part = section.find(key) else continue
-            let length = match part {
-                Tag.List(l) => l.len(),
-                Tag.LongArray(l) => l.len(),
-                Tag.ByteArray(l) => l.len(),
-                _ => return none,
-            }
-            if length > longest {
-                return none
+}
+
+// A chunk's sections without those of nothing but light under and over the 16 a world had before
+// 1.18. The upgrade would fill them with air, as if the world went on there.
+fn without_light_past_edges(sections: own Tag) -> Tag {
+    let Tag.List(items) = sections else return sections
+    var kept = List<Tag>()
+    for item in items {
+        if let Tag.Compound(s) = item {
+            let y = byte(s, "Y")
+            if (y < 0 or y > 15) and not s.contains("Palette") and not s.contains("Blocks") {
+                continue
             }
         }
+        kept.push(item.copy())
     }
-    return some(Tag.List(each_only(items, ["Y", "Palette", "BlockStates", "Blocks", "Data", "Add", "block_states", "biomes", "noise_biomes"])))
+    return Tag.List(kept)
 }
 
 // `items`, each that's a compound with only its fields named in `keys`.
