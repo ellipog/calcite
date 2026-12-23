@@ -15,7 +15,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 278 | 1.20 | global | `web` | `web` | プロトコルバージョンに非依存 |
+| 301 | 1.21 | global, server | `web` | `web` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_web_route(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, const uint8_t* address_ptr, size_t address_len);
@@ -34,7 +34,7 @@ int32_t calcite_v1_web_route(uint64_t ctx, const uint8_t* path_ptr, size_t path_
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 279 | 1.20 | region, global, net | `web` | `web` | プロトコルバージョンに非依存 |
+| 302 | 1.21 | region, global, net, server | `web` | `web` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_web_url(uint64_t ctx, uint64_t connection, const uint8_t* path_ptr, size_t path_len, uint8_t* out_ptr, size_t out_cap);

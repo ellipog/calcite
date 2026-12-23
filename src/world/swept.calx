@@ -1,0 +1,115 @@
+/// The blocks something meets as it moves, read a section at a time (CAL-2849): `BlockCollisions` goes
+/// over every block of a box around the move, but asks most of them nothing.
+module world.swept
+
+// The most rows along x of a box read at once, and the most blocks.
+const ROWS: usize = 64
+const BLOCKS: usize = 256
+
+/// A box of blocks a move goes through, as `BlockCollisions` goes over it, x fastest, then y, then z, and
+/// those of them it may meet: a block inside it whose state has any flag, or one on a face of it, on one
+/// edge alone of `Cursor3D.getNextType`, whose state has the flag `face`, as its shape is bigger than a
+/// block.
+pub struct Swept {
+    pub x0: i32
+    pub y0: i32
+    pub z0: i32
+    pub x1: i32
+    pub y1: i32
+    pub z1: i32
+    /// The flag a state needs to be met from another block.
+    pub face: u8
+    /// The flags any of them has.
+    pub flags: u8
+    /// Whether every block of the box counts as inside it, for a look at blocks no move sweeps.
+    pub whole: bool
+    // Of each row along x, by y, then z, a bit for each block that may be met, from `x0` on.
+    rows: [u16; 64]
+    states: [u32; 256]
+}
+
+impl Swept {
+    /// The box from `x0`, `y0`, `z0` to `x1`, `y1`, `z1`, none of its blocks read yet.
+    pub fn new(x0: i32, y0: i32, z0: i32, x1: i32, y1: i32, z1: i32, face: u8) -> Swept {
+        return Swept { x0: x0, y0: y0, z0: z0, x1: x1, y1: y1, z1: z1, face: face, flags: 0u8, whole: false, rows: [0u16; 64], states: [0u32; 256] }
+    }
+
+    /// The box from `x0`, `y0`, `z0` to `x1`, `y1`, `z1` with every block of it inside, none read yet
+    /// (CAL-2858).
+    pub fn all_of(x0: i32, y0: i32, z0: i32, x1: i32, y1: i32, z1: i32) -> Swept {
+        return Swept { x0: x0, y0: y0, z0: z0, x1: x1, y1: y1, z1: z1, face: 0xFFu8, flags: 0u8, whole: true, rows: [0u16; 64], states: [0u32; 256] }
+    }
+
+    /// Whether it's small enough for its blocks to be read at once.
+    pub fn fits(self) -> bool {
+        let across = i64(self.x1) - i64(self.x0) + 1
+        let (high, deep) = (i64(self.y1) - i64(self.y0) + 1, i64(self.z1) - i64(self.z0) + 1)
+        return across > 0 and high > 0 and deep > 0 and across <= 16 and high <= 64 and high * deep <= i64.wrap(ROWS) and across * high * deep <= i64.wrap(BLOCKS)
+    }
+
+    /// The blocks a move may meet in the section whose lowest corner is at `x`, `y`, `z`: their states as
+    /// `at` reads them, by `y << 8 | z << 4 | x` in it, and their flags in `table`. Only those of its rows
+    /// `solid` has a bit for are read, as the others are air. `named` holds the flags of every state there
+    /// may be in it, so where none is bigger than a block, only the blocks inside the box are read.
+    pub fn take(mut self, x: i32, y: i32, z: i32, solid: u16, table: List<u8>, named: u8, at: Fn(usize) -> u32) {
+        if named == 0u8 {
+            return
+        }
+        let inset = if named & self.face != 0u8 { 0 } else { 1 }
+        let (across, high) = (self.x1 - self.x0 + 1, self.y1 - self.y0 + 1)
+        for bz in z.max(self.z0 + inset)..=(z + 15).min(self.z1 - inset) {
+            let on_z = not self.whole and (bz == self.z0 or bz == self.z1)
+            for by in y.max(self.y0 + inset)..=(y + 15).min(self.y1 - inset) {
+                let on_y = not self.whole and (by == self.y0 or by == self.y1)
+                if (on_y and on_z) or (u32(solid) >> u32.wrap(by - y)) & 1u32 == 0u32 {
+                    continue
+                }
+                let row = usize.wrap((bz - self.z0) * high + by - self.y0)
+                let base = usize.wrap(((by - y) << 8) | ((bz - z) << 4))
+                let short = if on_y or on_z { 1 } else { inset }
+                for bx in x.max(self.x0 + short)..=(x + 15).min(self.x1 - short) {
+                    let state = at(base | usize.wrap(bx - x))
+                    let flags = table[usize(state)]
+                    if flags == 0u8 or (flags & self.face == 0u8 and (on_y or on_z or bx == self.x0 or bx == self.x1)) {
+                        continue
+                    }
+                    self.flags |= flags
+                    let i = bx - self.x0
+                    self.rows[row] |= u16.wrap(1 << i)
+                    self.states[row * usize.wrap(across) + usize.wrap(i)] = state
+                }
+            }
+        }
+    }
+
+    /// The state at `x`, `y`, `z` in it where a move may meet it.
+    pub fn state_at(self, x: i32, y: i32, z: i32) -> u32? {
+        let row = usize.wrap((z - self.z0) * (self.y1 - self.y0 + 1) + y - self.y0)
+        let i = x - self.x0
+        if u32(self.rows[row]) & (1u32 << u32.wrap(i)) == 0u32 {
+            return none
+        }
+        return some(self.states[row * usize.wrap(self.x1 - self.x0 + 1) + usize.wrap(i)])
+    }
+
+    /// Whether `met` says yes to one of them, each given with its state in the box's order, none after the
+    /// first it says yes to.
+    pub fn any(self, met: FnMut(i32, i32, i32, u32) -> bool) -> bool {
+        let across = usize.wrap(self.x1 - self.x0 + 1)
+        var row = 0usize
+        for z in self.z0..=self.z1 {
+            for y in self.y0..=self.y1 {
+                var bits = u32(self.rows[row])
+                while bits != 0u32 {
+                    let i = bits.trailing_zeros()
+                    bits &= bits - 1u32
+                    if met(self.x0 + i, y, z, self.states[row * across + usize.wrap(i)]) {
+                        return true
+                    }
+                }
+                row += 1usize
+            }
+        }
+        return false
+    }
+}

@@ -344,6 +344,18 @@ void calcite_deadline_clock_store(uint64_t at, uint64_t ns) {
     }
 }
 
+// The host just took `ns` on this thread that no call pays for, which the service clocks already
+// hold: moves on the limits they don't reach, and takes back an interrupt set only for that time.
+void calcite_deadline_hold(uint64_t ns) {
+    for (Deadline *d = active; d; d = d->outer) {
+        lock(d->watch);
+        if (d->hard_limit) d->hard_limit += ns;
+        if (d->tick_cutoff) d->tick_cutoff += ns;
+        __atomic_store_n(&d->interrupted, expired(d, cx_clock_ns()), __ATOMIC_RELAXED);
+        unlock(d->watch);
+    }
+}
+
 int calcite_deadline_routes_expired(void) {
     uint64_t wall = 0;
     for (Deadline *d = active; d; d = d->outer) {

@@ -20,7 +20,7 @@ capabilities = ["files", "net_http"]
 
 Por defecto (`require-trusted-plugins=false`), cualquier capacidad conocida indicada en `plugin.toml` se concede salvo que aparezca en `deny` en `plugins/capabilities.toml`. Cuando un plugin recibe automáticamente capacidades elevadas (fuera de las 9 básicas y sin concesión explícita), Calcite las registra al arrancar.
 
-Configura `require-trusted-plugins=true` en `calcite.properties` para el modo estricto. En modo estricto, 9 de las 29 capacidades se conceden solo con pedirlas, y las otras 20 requieren que el operador las conceda en `plugins/capabilities.toml`, donde `deny` revoca una capacidad:
+Configura `require-trusted-plugins=true` en `calcite.properties` para el modo estricto. En modo estricto, 9 de las 32 capacidades se conceden solo con pedirlas, y las otras 23 requieren que el operador las conceda en `plugins/capabilities.toml`, donde `deny` revoca una capacidad:
 
 ```toml
 [plugins.notes]
@@ -37,12 +37,13 @@ Un plugin que pide una capacidad que no se le concede se carga igualmente. La co
 | Llamada | Presupuesto |
 |---|---|
 | La mayoría de llamadas en un tick: eventos, comandos, tareas | El presupuesto de tick, 10 ms por defecto, compartido por las llamadas del plugin en el tick. Cada llamada recibe lo que le queda al tick. |
+| Las mismas llamadas de un plugin con [`hold_tick`](#plugins-that-may-be-slow), y las que responden a lo que envía un cliente | 5 s, o una quinta parte de `crash-hang-seconds` o de `max-tick-time` si es menos |
 | Una llamada por lo que envió un cliente, como un manejador de `"player_move"`, o la llamada de un cliente de gestión a un [método RPC](services.md#management-rpc-methods) de un plugin | El presupuesto de tick para cada llamada, con las llamadas de cada cliente limitadas a una parte de otro presupuesto de tick ([avalanchas](events.md#floods)) |
 | Una etapa de generación del mundo | El presupuesto de generación del mundo, 500 ms por defecto, para cada etapa de un chunk |
 | La llamada de un hook de red en bruto por un paquete que envía el servidor | El presupuesto de tick, compartido por las llamadas del plugin por paquetes que envía el servidor en el tick, aparte de sus demás llamadas ([paquetes sin procesar](raw-packets.md#budget)) |
 | La llamada de otro plugin a uno de sus [servicios](services.md#time) | El presupuesto de tick para cada llamada, aparte de sus propias llamadas en el tick, y nunca más de lo que le queda a quien llama menos 1 ms |
 | Una [capa](providers.md#wraps) de `"mob_ai"` a la que la capa anterior le pasa una llamada | Lo que le queda al presupuesto de tick del plugin, como en sus otras llamadas del tick, y nunca más de lo que le queda a quien llama menos 1 ms. Su tiempo no se cobra a quien llama. |
-| `on_load` y `on_unload` | 5 s |
+| `on_load`, `on_unload`, `on_reload` y los manejadores de `"server_started"` y `"server_stopping"` | 5 s |
 
 Cuando las llamadas de un plugin en un tick han gastado su presupuesto de tick, sus llamadas siguientes en ese tick se omiten, sin fallo. Los mensajes y las tareas que se ejecutan una vez no se pierden: [esperan al tick siguiente](tasks-and-messages.md#messages).
 
@@ -59,9 +60,17 @@ heap-mb = 512
 
 En un traductor de protocolos, `frame-budget-ms` limita cada trama entrante o saliente y el aviso de cierre (de 1 a 60000 ms). Una instalación nueva permite 20 ms por trama y 10 ms para el trabajo normal del tick. Si se omite `frame-budget-ms`, se conserva el `tick-budget-ms` explícito del plugin o, en su defecto, el límite de tick personalizado del servidor. Las tramas entrantes siguen consumiendo la cuota del cliente que las envía. Un fallo del traductor desconecta al cliente.
 
+### Plugins que pueden ser lentos {#plugins-that-may-be-slow}
+
+El código escrito para Paper detiene el servidor mientras trabaja, y nada lo interrumpe. Por eso un plugin convertido de Java pide `hold_tick`. El servidor espera entonces hasta 5 segundos a sus llamadas de un tick, en vez de detener una a los 10 ms, y el límite del tick tampoco las detiene. Un `tick-budget-ms` que le des al plugin por su nombre cuenta en lugar de los 5 segundos. Los demás plugins conservan el presupuesto que tenían.
+
+Cuando un plugin así detiene el servidor 50 ms o más en un tick, el registro dice cuánto y en qué manejador, como mucho una vez cada 10 segundos. Una llamada que no termina nunca se detiene tras esos 5 segundos, mucho antes de que `crash-hang-seconds` reinicie el servidor. Cuando estos plugins han detenido un tick un segundo en total, sus llamadas posteriores en él se omiten, como al agotar un presupuesto.
+
+Con `require-trusted-plugins=true`, `hold_tick` necesita tu concesión o un plugin de confianza. Sin él, el plugin se carga igualmente, con los 10 ms de siempre, y la consola avisa de que puede dejar de funcionar.
+
 ### Qué mide un presupuesto {#what-a-budget-measures}
 
-Un presupuesto cuenta el tiempo de CPU que el hilo del plugin dedica a la llamada, incluidas las funciones del host a las que llama. El tiempo que el hilo pasa esperando para ejecutarse, como cuando la máquina está sobrecargada o usando swap, no cuenta. Una llamada que tarda más del cuádruple de su presupuesto en tiempo real, y al menos 50 ms, supera su presupuesto sea cual sea su tiempo de CPU, así que una que duerme o espera un bloqueo o E/S tampoco puede retener el tick. Una trama de un traductor tiene al menos 1 segundo de tiempo real, porque cada una que supera su presupuesto desconecta a un jugador.
+Un presupuesto cuenta el tiempo de CPU que el hilo del plugin dedica a la llamada, incluidas las funciones del host a las que llama. El tiempo que el hilo pasa esperando para ejecutarse, como cuando la máquina está sobrecargada o usando swap, no cuenta. Una llamada que tarda más del cuádruple de su presupuesto en tiempo real, y al menos 50 ms, supera su presupuesto sea cual sea su tiempo de CPU, así que una que duerme o espera un bloqueo o E/S tampoco puede retener el tick. Una trama de un traductor tiene al menos 1 segundo de tiempo real, porque cada una que supera su presupuesto desconecta a un jugador. El tiempo de las llamadas de la [carpeta de datos](data-and-config.md#the-data-folder) no cuenta para ninguno de los dos límites.
 
 ### Cómo se detiene una llamada {#how-a-call-is-stopped}
 
@@ -70,7 +79,7 @@ Un presupuesto cuenta el tiempo de CPU que el hilo del plugin dedica a la llamad
 
 ## Memoria {#memory}
 
-`plugin-heap-mb` en `calcite.properties` (256 MiB por defecto, de 1 a 1024) o el `heap-mb` propio de un plugin limita su memoria.
+`plugin-heap-mb` en `calcite.properties` (256 MiB por defecto, de 1 a 1024) o el `heap-mb` propio de un plugin limita su memoria. Mientras `plugin-heap-mb` sea 256, un plugin con `hold_tick` y sin `heap-mb` propio tiene 512.
 
 - **Nativo.** Cada llamada se ejecuta en un heap propio del plugin que admite hasta el límite y se vacía cuando la llamada vuelve. Una llamada que lo llena entra en pánico, lo que es un fallo. Lo que un plugin conserva entre llamadas vive en el host, como sus [datos y configuración](data-and-config.md), y en los handles de registro que fija en `on_load`.
 - **WebAssembly.** El límite se aplica a la memoria lineal de cada instancia, que se conserva entre llamadas y nunca se reduce. Las llamadas del plugin comparten una instancia, y un plugin de terreno tiene hasta 16 más para sus etapas de generación del mundo. El módulo no puede ampliar su memoria por encima del límite: un plugin en Calx entra en pánico, lo que es un fallo.

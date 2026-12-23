@@ -4,7 +4,7 @@ import sitemap from '@/app/sitemap';
 import { LOCALES } from '@/lib/i18n/config';
 import { STORE_EN } from '@/lib/i18n/store-en';
 import { getStoreDict } from '@/lib/i18n/store';
-import { bitsToPNG } from '@/lib/png';
+import { bitsToPNG, rowsOf } from '@/lib/png';
 import { catalogueOf, projectOf } from '@/lib/store/catalogue';
 import { publisherOf } from '@/lib/store/creators';
 import { NEWEST, releasesOf } from '@/lib/store/fixtures/listings';
@@ -128,12 +128,102 @@ test('a card draws an icon only when it is an https PNG or JPEG of at most 2 MiB
 	assert.equal(seen.length, before, 'no request for an icon that is not https');
 });
 
+test('an image of no stated size is read no further than its limit', async () => {
+	const part = new Uint8Array(256 * 1024);
+	part.set([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+	for (const headers of [{}, { 'content-length': '11' }] as Record<string, string>[]) {
+		let sent = 0;
+		let stopped = false;
+		const endless = new ReadableStream<Uint8Array>({
+			pull(c) {
+				sent++;
+				c.enqueue(part);
+			},
+			cancel() {
+				stopped = true;
+			},
+		});
+		assert.equal(await iconData('https://media.example.invalid/i.png', async () => new Response(endless, { headers })), null);
+		assert.ok(stopped, 'the rest is refused');
+		assert.ok(sent <= 11, `${sent} parts of 256 KiB for a limit of 2 MiB`);
+	}
+});
+
+/** A picture whose first third along its long side has ink on one side, its middle third in the
+ *  middle and its last third on the other side, so a crop shows where it was taken. */
+const steps = (cols: number, rows: number, k: number) => {
+	const along = Math.max(cols, rows), across = Math.min(cols, rows);
+	const third = (n: number, of: number) => Math.min(2, Math.floor((3 * n) / of));
+	const bits = Array.from({ length: cols * rows }, (_, i) => {
+		const x = i % cols, y = Math.floor(i / cols);
+		return third(rows > cols ? y : x, along) === third(rows > cols ? x : y, across) ? 1 : 0;
+	});
+	return bitsToPNG(bits, cols, rows, k, '#1F3FD0', '#F8F8F5');
+};
+/** Such steps as the directory encodes a JPEG gallery image, 72 by 128 pixels. */
+const STEPS_JPEG = Buffer.from(
+	'/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAMCAgMCAgMDAwMEAwMEBQgFBQQEBQoHBwYIDAoMDAsKCwsNDhIQDQ4RDgsLEBYQERMUFRUVDA8XGBYUGBIUFRT/2wBDAQMEBAUEBQkFBQkUDQsNFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBT/wAARCACAAEgDASIAAhEBAxEB/8QAFgABAQEAAAAAAAAAAAAAAAAAAAkI/8QAFBABAAAAAAAAAAAAAAAAAAAAAP/EABgBAQEBAQEAAAAAAAAAAAAAAAAHBggF/8QAOREBAAABAxEDDQAAAAAAAAAAABESFWMEBQcTF0NEYWSBgqGiwcLh4gEGQRQWISIjMTU3QlFikZL/2gAMAwEAAhEDEQA/AMyAO0E0F20JF20Usk4Jp8DTVmvmbeAIq0oAAACEgDtVNBdtCRdtFLJOCafA01Zr5m3gCKtKAAAAhILti1XSck2+hmpmpNXNCRdsQkPmFQWjTlS/4hCRjjHwh6Xwj8pWaEP3912xCQLm2V7HWTzR6+S7YCKtKAAAAISLtoSLVY2wvQ42arze8+4AWtmV2wHFSlgAAACEi7aEi1WNsL0ONmq83vPuAFrZldsBxUpYAAAAhIu2Nr3b7yeb1u9jbLZJ+qTCTHF2xjF5lW1F5ZJ9aEI+EffDGhILtja3Sck2+h5szUmrmCEgXNsr2Osnmj18l2xCQLm2V7HWTzR6+S7YCKtKAAAAhIA7VTQABdsBxUpYAAACEgDtVNAAH//Z',
+	'base64',
+);
+const CROPS = { url: 'https://media.example.invalid/shot.png', alt: '', width: 1080, height: 1920 };
+const ICON = { url: 'https://media.example.invalid/icon.png', alt: '', width: 16, height: 16 };
+
+/** The preview of a plugin with this gallery, whose images are all `shot` and its icon `icon`. */
+async function preview(gallery: (typeof CROPS & { focus?: number })[], shot: Uint8Array, icon: Uint8Array) {
+	const p = projectOf(releasesOf('pillowferry'));
+	const r = await projectImage({ ...p, listing: { ...p.listing, icon: ICON, gallery } }, async (input) => new Response(new Uint8Array(String(input) === ICON.url ? icon : shot)));
+	assert.equal(r.headers.get('content-type'), 'image/png');
+	assert.equal(r.headers.get('cache-control'), 'public, max-age=600');
+	const png = Buffer.from(await r.arrayBuffer());
+	assert.deepEqual([png.readUInt32BE(16), png.readUInt32BE(20)], [1200, 630]);
+	return png;
+}
+
+/** The third of the card with ink in it: along each of three rows for a tall image, down each of
+ *  three columns for a wide one. Mixed ones fail. */
+function inked(png: Buffer, tall: boolean): number {
+	const rows = rowsOf(png);
+	const ink = (x: number, y: number) => rows[y][4 * x] < 128;
+	const xs = [200, 600, 1000], ys = [105, 315, 525];
+	const at = (tall ? [20, 315, 610] : [20, 600, 1180]).map((n) => (tall ? xs.map((x) => ink(x, n)) : ys.map((y) => ink(n, y))));
+	for (const a of at) assert.deepEqual(a, at[0]);
+	assert.equal(at[0].filter(Boolean).length, 1);
+	return at[0].indexOf(true);
+}
+
+test("a preview's crop is the part of the image the banner shows, in PNG and JPEG", async () => {
+	const icon = steps(2, 2, 8);
+	for (const [name, image, tall] of [
+		['a tall PNG', steps(9, 18, 60), true],
+		['a tall JPEG', STEPS_JPEG, true],
+		['a wide PNG', steps(54, 9, 40), false],
+	] as const) {
+		const shown = await Promise.all([0, undefined, 100].map((focus) => preview([{ ...CROPS, focus }], image, icon)));
+		assert.deepEqual(shown.map((png) => inked(png, tall)), [0, 1, 2], name);
+	}
+});
+
+/** Images that start as one but can't be drawn: a PNG's first bytes, half a PNG and a cut JPEG. */
+const BROKEN = [steps(9, 18, 60).subarray(0, 8), steps(9, 18, 60).subarray(0, steps(9, 18, 60).length >> 1), STEPS_JPEG.subarray(0, 40)];
+
+test('an image that starts as one but cannot be drawn leaves the card', async () => {
+	const icon = steps(2, 2, 8);
+	const card = await preview([], new Uint8Array(), icon);
+	for (const b of BROKEN) assert.ok((await preview([CROPS], b, icon)).equals(card), `an image of ${b.length} bytes`);
+});
+
+test('an icon that starts as one but cannot be drawn leaves the crystal', async () => {
+	const none = new Uint8Array();
+	const bare = await preview([], none, none);
+	assert.ok(!(await preview([], none, steps(2, 2, 8))).equals(bare), 'an icon that can be drawn is');
+	for (const b of BROKEN) assert.ok((await preview([], none, b)).equals(bare), `an icon of ${b.length} bytes`);
+});
+
 test("a plugin's preview is its first gallery image, cropped as its banner, and the card with its icon without one", async () => {
 	const p = projectOf(releasesOf('pillowferry'));
-	const shot = { url: 'https://media.example.invalid/shot.png', alt: '', width: 1080, height: 1920 };
-	const icon = { url: 'https://media.example.invalid/icon.png', alt: '', width: 16, height: 16 };
-	// taller than the card, with ink only at its top, so the crop shows
-	const tall = bitsToPNG(Array.from({ length: 9 * 16 }, (_, i) => (i < 9 * 4 ? 1 : 0)), 9, 16, 120, '#1F3FD0', '#F8F8F5');
+	const shot = CROPS;
+	const icon = ICON;
+	const tall = steps(9, 18, 60);
 	const square = bitsToPNG([1, 0, 0, 1], 2, 2, 8, '#1F3FD0', '#F8F8F5');
 	const draw = async (gallery: (typeof shot & { focus?: number })[], status = 200) => {
 		const seen: string[] = [];

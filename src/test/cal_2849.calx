@@ -1,0 +1,463 @@
+/// Checks the reading of all the blocks a move goes through at once, `Level.swept_box` (CAL-2849),
+/// against reading them one by one, as `BlockCollisions` does: a move's colliders, how far it goes,
+/// the block it stands on and whether it meets anything at all are the same, and the server's chunk
+/// cache keeps the same 4 chunks and the same tickets. On a level's own chunks, on a worker's view of
+/// them, and with each region its own slots; over the corners of chunks and sections, by chunks not
+/// loaded or remembered as none, at the world's bottom and top, and for boxes too large to be read at
+/// once. The blocks are whole ones, taller ones, which are met from the block above, and those whose
+/// shape depends on what moves or on the level.
+module test.cal_2849
+
+import random.legacy.{LegacyRandom}
+import random.taped.{TapedRandom}
+import registry.registries.{Registries}
+import rig.registries.{load_vanilla}
+import server.chunk_jobs.{ChunkContext, Loaded}
+import server.layout.{Layout, Placed}
+import server.level.{Level, SPAWN_RADIUS}
+import server.regions.{Owners}
+import std.crypto.{RsaKey}
+import storage.chunk.{ChunkFormat}
+import test.support.hostile.{load_vanilla_data, one_player, stopped}
+import world.body.{Body}
+import world.chunk.{BlockStates}
+import world.collision.{Aabb, CollisionBlocks}
+import world.flat.{FlatBlocks, FlatChunk, FlatWorld}
+import world.level_writer.{UPDATE_ALL}
+import world.living.{LivingFacts}
+import world.mob.{ghast_reaches}
+import world.movement.{Colliders, MovementStates, Mover, swept}
+import world.pos.{ChunkPos}
+import world.swept.{Swept}
+import worldgen.facts.{Facts}
+import worldgen.providers.{GenContext}
+import worldgen.survive.{Env}
+
+// How a level's chunks are read: else its own, all from one chunk cache.
+const VIEW: i32 = 1
+const SPLIT: i32 = 2
+
+fn check(held: bool, what: String) {
+    if not held {
+        panic("cal_2849: {what}")
+    }
+}
+
+/// A level whose blocks are read one by one, whatever it can do.
+pub struct OneByOne {
+    pub level: Box<Level>
+}
+
+impl CollisionBlocks for OneByOne {
+    fn collision_state(self, x: i32, y: i32, z: i32) -> u32? {
+        return self.level.value.collision_state(x, y, z)
+    }
+
+    fn swept_state(self, x: i32, y: i32, z: i32) -> u32? {
+        return self.level.value.swept_state(x, y, z)
+    }
+
+    fn shulker_progress(self, x: i32, y: i32, z: i32) -> f32 {
+        return self.level.value.shulker_progress(x, y, z)
+    }
+}
+
+fn flat_chunk() -> FlatChunk {
+    var world = FlatWorld.new(FlatBlocks { bedrock: 88, dirt: 10, grass_block: 9, biome: 0 }, BlockStates.new([1], [1], 1))
+    return world.take_chunk() ?? panic("no flat chunk")
+}
+
+// A flat level with the chunks about its spawn full and none past them; `early` asks the chunk cache
+// for those at its middle before they're there, which it then remembers as none.
+pub fn make_level(f: Facts, r: Registries, seed: i64, early: bool) -> Level {
+    var level = Level.new(10, 10)
+    level.ground(flat_chunk())
+    level.open(none, ChunkContext { format: ChunkFormat.new(r.copy())!, table: BlockStates.new([1], [1], 1), min_section: -4, sections: 24, sky_light: true }, none)
+    let spawn = ChunkPos { x: 0, z: 0 }
+    level.load_spawn(spawn)
+    if early {
+        for (x, z) in [(0, 0), (1, 0), (0, 1)] {
+            check(level.swept_state(x * 16, -60, z * 16) == none, "chunk {x}, {z} is there before it's read")
+        }
+    }
+    let reach = SPAWN_RADIUS + 1
+    for x in -reach..=reach {
+        for z in -reach..=reach {
+            check(level.read_chunk(ChunkPos { x: x, z: z }, [], Loaded.Generate, []), "spawn chunk {x}, {z} not read")
+        }
+    }
+    check(level.full_around(spawn, SPAWN_RADIUS), "spawn not full")
+    if not early {
+        level.pump()
+    }
+    level.set_env(Env { facts: f.copy(), ctx: GenContext { min_y: -64, depth: 384, sea: -63 }, sky_light: true, gen_depth: 384 })
+    level.set_random(TapedRandom.new(seed))
+    return level
+}
+
+pub fn state(f: Facts, name: str) -> u32 {
+    return f.default_state(f.block_named(String(name)) ?? panic("no block {name}"))
+}
+
+fn with_int(f: Facts, s: u32, name: str, value: i32) -> u32 {
+    return match f.with_int(s, String(name), value) {
+        ok(v) => v,
+        err(_) => panic("no {name} of {s}"),
+    }
+}
+
+// The blocks put about: whole ones, taller ones, thin ones, ones moved about their block, and those
+// whose shape is asked of what moves or of the level.
+pub fn kinds(f: Facts) -> List<u32> {
+    var out = List<u32>()
+    for name in ["stone", "dirt", "oak_log", "glass", "oak_slab", "oak_stairs", "oak_fence", "cobblestone_wall", "oak_fence_gate", "short_grass", "white_carpet", "snow", "cactus", "honey_block", "bamboo", "pointed_dripstone", "lava", "water", "scaffolding", "powder_snow", "shulker_box", "cave_air", "chest", "soul_sand"] {
+        out.push(state(f, name))
+    }
+    out.push(with_int(f, state(f, "scaffolding"), "distance", 3))
+    out.push(with_int(f, state(f, "lava"), "level", 3))
+    out.push(with_int(f, state(f, "snow"), "layers", 7))
+    return out
+}
+
+fn split(level: mut Level) {
+    let placed: List<Placed> = [Placed { player: 1, dim: 0, x: 1, z: 0, simulation: 0, slot: 0 }, Placed { player: 2, dim: 0, x: 64, z: 0, simulation: 1, slot: 1 }]
+    var layout = Layout()
+    _ = layout.update_normalized(placed.copy(), [])
+    let owners = Owners.of_layout(layout, placed)
+    let ids = owners.regions_in(0)
+    check(ids.len() == 2, "two players apart share a region")
+    level.reconcile_read_owners(0, Shared(owners), ids)
+}
+
+// The chunks the cache was asked for before the move, near it, in the four places at a corner.
+pub fn ask_before(level: Level, seed: i64) {
+    var random = LegacyRandom.new(seed)
+    level.clear_reads()
+    level.clear_pending_chunk_tickets()
+    for _ in 0..random.next_int_below(9) {
+        let (x, z) = (random.next_int_below(5) * 16 - 32, random.next_int_below(5) * 16 - 32)
+        if random.next_int_below(2) == 0 {
+            _ = level.collision_state(x, -60, z)
+        } else {
+            _ = level.swept_state(x, -60, z)
+        }
+    }
+}
+
+pub fn asked(level: Level) -> String {
+    return "{level.asked_chunks_snapshot()} {level.read_slots()}"
+}
+
+/// A move of the box `b` by `dx`, `dy`, `dz`, or what's asked about it where it is.
+struct Move {
+    what: i32
+    b: Aabb
+    dx: f64
+    dy: f64
+    dz: f64
+    mover: Mover
+}
+
+fn bits(v: f64) -> String {
+    return "{v.to_bits()}"
+}
+
+fn told(c: Colliders) -> String {
+    var out = "{c.ends} {c.at} {c.grids.len()} {c.table != none}"
+    for b in c.boxes {
+        out.push_str(" {bits(b.min_x)},{bits(b.min_y)},{bits(b.min_z)},{bits(b.max_x)},{bits(b.max_y)},{bits(b.max_z)}")
+    }
+    for g in c.grids {
+        if let (shape, x, y, z) = g {
+            out.push_str(" {shape}:{bits(x)},{bits(y)},{bits(z)}")
+        } else {
+            out.push_str(" none")
+        }
+    }
+    return out
+}
+
+fn outcome<B: CollisionBlocks>(f: Facts, m: MovementStates, blocks: B, a: Move) -> String {
+    let b = a.b
+    let (x, z) = ((b.min_x + b.max_x) / 2.0, (b.min_z + b.max_z) / 2.0)
+    if a.what == 0 {
+        return told(m.colliders(f, blocks, swept(b, a.dx, a.dy, a.dz), a.mover))
+    }
+    if a.what == 1 {
+        let r = m.collide_move_direct_support(f, blocks, b, swept(b, a.dx, a.dy, a.dz), a.dx, a.dy, a.dz, a.mover, x, b.min_y, z, (b.max_x - b.min_x) / 2.0, true, true)
+        return "{bits(r.mx)} {bits(r.my)} {bits(r.mz)} {r.support_known} {r.support}"
+    }
+    if a.what == 2 {
+        let under = Aabb { min_x: b.min_x, min_y: b.min_y - 1.0e-6, min_z: b.min_z, max_x: b.max_x, max_y: b.min_y, max_z: b.max_z }
+        return "{m.supporting_at(f, blocks, under, x, b.min_y, z, a.mover)}"
+    }
+    return "{m.has_collider(f, blocks, b, a.mover)}"
+}
+
+fn floor(v: f64) -> i32 {
+    return i32.saturate(v.floor())
+}
+
+// The box of blocks the move goes through, as `BlockCollisions` has it.
+fn blocks_of(a: Move) -> Swept {
+    let b = if a.what < 2 { swept(a.b, a.dx, a.dy, a.dz) } else { a.b }
+    return Swept.new(floor(b.min_x - 1.0e-7) - 1, floor(b.min_y - 1.0e-7) - 1, floor(b.min_z - 1.0e-7) - 1, floor(b.max_x + 1.0e-7) + 1, floor(b.max_y + 1.0e-7) + 1, floor(b.max_z + 1.0e-7) + 1, 2u8)
+}
+
+fn some_move(random: mut LegacyRandom) -> Move {
+    let wide = [0.25, 0.6, 0.6, 0.9, 1.4, 1.95, 4.0, 13.0][usize.wrap(random.next_int_below(8))]
+    let tall = [0.25, 0.7, 1.4, 1.95, 1.95, 2.9, 4.0][usize.wrap(random.next_int_below(7))]
+    // Mostly about the corners of the chunks at the middle, else by the last full ones.
+    let edge = if random.next_int_below(8) == 0 { f64(SPAWN_RADIUS * 16 + 14) } else { 0.0 }
+    let x = f64(random.next_int_below(24)) - 4.0 + random.next_double() + edge
+    let z = f64(random.next_int_below(24)) - 4.0 + random.next_double()
+    let low = random.next_int_below(12)
+    let ground = if low == 0 { -64 } else if low == 1 { 318 } else { -61 + random.next_int_below(6) }
+    // As often on a block as a little over it or in it.
+    let y = f64(ground) + [0.0, 0.0, 0.5, 0.9375, 0.42, 0.001][usize.wrap(random.next_int_below(6))]
+    let far = if random.next_int_below(16) == 0 { 9.0 } else { 0.4 }
+    let still = random.next_int_below(3) == 0
+    let (dx, dz) = if still { (0.0, 0.0) } else { ((random.next_double() - 0.5) * far, (random.next_double() - 0.5) * far) }
+    let dy = [-0.0784000015258789, -0.0784000015258789, 0.42, -1.3, 0.0, 0.6][usize.wrap(random.next_int_below(6))]
+    let who = random.next_int_below(10)
+    let mover = Mover {
+        y: y,
+        fall: if who == 0 { 3.0 } else { 0.0 },
+        descending: who == 1,
+        walks_on_snow: who == 2,
+        stands_on_lava: who == 3,
+        placement: who == 4,
+        falling_block: who == 5,
+        skip_a: if who == 6 { some((floor(x), floor(y) - 1, floor(z))) } else { none },
+        skip_b: if who == 7 { some((floor(x) + 1, floor(y), floor(z))) } else { none },
+    }
+    return Move { what: random.next_int_below(4), b: Aabb.of(x - wide / 2.0, y, z - wide / 2.0, x + wide / 2.0, y + tall, z + wide / 2.0), dx: dx, dy: dy, dz: dz, mover: mover }
+}
+
+struct Counts {
+    at_once: i32 = 0
+    across: i32 = 0
+    met: i32 = 0
+    one_by_one: i32 = 0
+}
+
+fn both(f: Facts, m: MovementStates, one: OneByOne, a: Move, seed: i64, counts: mut Counts, what: String) {
+    ask_before(one.level.value, seed)
+    let want = outcome(f, m, one, a)
+    let by_block = asked(one.level.value)
+    ask_before(one.level.value, seed)
+    let got = outcome(f, m, one.level.value, a)
+    check(got == want, "{what}: went otherwise than block by block:\n{got}\n{want}")
+    check(asked(one.level.value) == by_block, "{what}: asked the chunk cache otherwise than block by block:\n{asked(one.level.value)}\n{by_block}")
+    var box = blocks_of(a)
+    if m.sweep_at_once(one.level.value, a.mover, mut box) {
+        counts.at_once += 1
+        if box.x0 >> 4 != box.x1 >> 4 or box.z0 >> 4 != box.z1 >> 4 {
+            counts.across += 1
+        }
+        if box.flags != 0u8 {
+            counts.met += 1
+        }
+    } else {
+        counts.one_by_one += 1
+    }
+}
+
+// The level read `how`, `VIEW`, `SPLIT` or as its own.
+pub fn seen(level: own Level, how: i32) -> OneByOne {
+    if how == SPLIT {
+        split(mut level)
+    }
+    var held = Box(level)
+    if how == VIEW {
+        let terrain = held.value.mob_terrain(none)
+        var view = Box(Level.new(0, 0))
+        held.value.mob_view(mut view, terrain)
+        held = view
+    }
+    return OneByOne { level: held }
+}
+
+fn fuzz(f: Facts, m: MovementStates, r: Registries) {
+    let blocks = kinds(f)
+    var counts = Counts()
+    for seed in 0i64..36 {
+        var random = LegacyRandom.new(seed)
+        var level = make_level(f, r, seed, false)
+        // From sparse, a few states a section, to crowded, with every kind in most.
+        let many = [0, 40, 400, 1600][usize.wrap(random.next_int_below(4))]
+        for _ in 0..many {
+            let edge = if random.next_int_below(8) == 0 { SPAWN_RADIUS * 16 + 14 } else { 0 }
+            let (x, z) = (random.next_int_below(28) - 6 + edge, random.next_int_below(28) - 6)
+            let low = random.next_int_below(12)
+            let y = if low == 0 { -64 } else if low == 1 { 319 } else { -61 + random.next_int_below(8) }
+            _ = level.set_block(x, y, z, blocks[usize.wrap(random.next_int_below(i32.wrap(blocks.len())))], UPDATE_ALL)
+        }
+        level.check_terrain = seed % 5 == 0
+        let one = seen(level, i32.wrap(seed % 3))
+        for ask in 0i64..150 {
+            let a = some_move(mut random)
+            both(f, m, one, a, seed * 1000 + ask, mut counts, "seed {seed}, ask {ask}: {a.what} from {a.b.min_x}, {a.b.min_y}, {a.b.min_z} by {a.dx}, {a.dy}, {a.dz}")
+        }
+    }
+    println("fuzz: {counts.at_once} moves read at once, {counts.across} of them across chunks and {counts.met} by a block, {counts.one_by_one} not")
+    // Each way it goes is gone enough for the checks to mean something.
+    check(counts.at_once > 2500 and counts.across > 800 and counts.met > 1200 and counts.one_by_one > 500, "too few moves of one kind")
+    println("ok fuzz")
+}
+
+// A ghast's look at the way it means to float, and a happy ghast's more careful one, each box of blocks
+// on the way read at once where it can be (CAL-2858): whether it's clear, and what the chunk cache was
+// asked, are as block by block. Over open air, by a block or two, and over ground with all sorts on it.
+fn ghasts(f: Facts, m: MovementStates, r: Registries) {
+    let lf = LivingFacts.new(f)
+    var blocks = kinds(f)
+    for name in ["sweet_berry_bush", "wither_rose", "magma_block", "fire", "campfire", "kelp", "seagrass", "bubble_column"] {
+        blocks.push(state(f, name))
+    }
+    var minds = 0
+    for s in blocks {
+        if f.in_set(s, lf.happy_ghast_avoids) {
+            minds += 1
+        }
+    }
+    check(minds >= 4, "only {minds} of the blocks put about are ones a happy ghast avoids")
+    var clear = [0, 0]
+    var not_clear = [0, 0]
+    for seed in 0i64..30 {
+        var random = LegacyRandom.new(seed + 500)
+        var level = make_level(f, r, seed, false)
+        let many = [0, 12, 60, 400][usize.wrap(random.next_int_below(4))]
+        for _ in 0..many {
+            let edge = if random.next_int_below(8) == 0 { SPAWN_RADIUS * 16 + 10 } else { 0 }
+            let (x, z) = (random.next_int_below(36) - 10 + edge, random.next_int_below(36) - 10)
+            _ = level.set_block(x, -60 + random.next_int_below(24), z, blocks[usize.wrap(random.next_int_below(i32.wrap(blocks.len())))], UPDATE_ALL)
+        }
+        level.check_terrain = seed % 5 == 0
+        let one = seen(level, i32.wrap(seed % 3))
+        for ask in 0i64..100 {
+            let edge = if random.next_int_below(8) == 0 { f64(SPAWN_RADIUS * 16 + 10) } else { 0.0 }
+            let (x, z) = (f64(random.next_int_below(24)) - 4.0 + random.next_double() + edge, f64(random.next_int_below(24)) - 4.0 + random.next_double())
+            // As often a ghastling as a grown one, and at times against the world's top.
+            let size = if random.next_int_below(3) == 0 { 0.95f32 } else { 4.0f32 }
+            let y = if random.next_int_below(12) == 0 { 317.0 } else { f64(random.next_int_below(24)) - 60.0 + random.next_double() }
+            var body = Body.made(1, ask, x, y, z, size, size, size * 0.65f32, 0.0)
+            body.in_water = random.next_int_below(4) == 0
+            body.lava = if random.next_int_below(4) == 0 { 0.5 } else { 0.0 }
+            let far = [0.5, 3.0, 9.0][usize.wrap(random.next_int_below(3))]
+            let (tx, ty, tz) = ((random.next_double() - 0.5) * far, (random.next_double() - 0.5) * far, (random.next_double() - 0.5) * far)
+            let careful = random.next_int_below(2) == 0
+            let start = seed * 1000 + ask + 700000
+            ask_before(one.level.value, start)
+            let want = ghast_reaches(body, lf, f, m, one, tx, ty, tz, careful)
+            let by_block = asked(one.level.value)
+            ask_before(one.level.value, start)
+            let got = ghast_reaches(body, lf, f, m, one.level.value, tx, ty, tz, careful)
+            let what = "seed {seed}, ask {ask}: a ghast of {size} at {x}, {y}, {z} by {tx}, {ty}, {tz}, careful {careful}"
+            check(got == want, "{what}: its way is clear {got}, block by block {want}")
+            check(asked(one.level.value) == by_block, "{what}: asked the chunk cache otherwise than block by block:\n{asked(one.level.value)}\n{by_block}")
+            let i = if careful { 1usize } else { 0usize }
+            if want {
+                clear[i] += 1
+            } else {
+                not_clear[i] += 1
+            }
+        }
+    }
+    println("ghasts: {clear[0]} ways clear and {not_clear[0]} not, {clear[1]} and {not_clear[1]} to a careful one")
+    check(clear[0] > 300 and not_clear[0] > 150 and clear[1] > 200 and not_clear[1] > 300, "too few ways of one kind")
+    println("ok ghasts")
+}
+
+// Through chunks the cache remembers as none, though they've come since, a move meets nothing.
+fn remembered(f: Facts, m: MovementStates, r: Registries) {
+    let fast = make_level(f, r, 0, true)
+    let slow = OneByOne { level: Box(make_level(f, r, 0, true)) }
+    check(asked(fast) == asked(slow.level.value), "two levels made alike aren't")
+    var fell = 0
+    var random = LegacyRandom.new(5)
+    for ask in 0..60 {
+        // By the corner of the four chunks, three of them remembered as none till others push them out.
+        let (x, z) = (15.0 + random.next_double() * 2.0, 15.0 + random.next_double() * 2.0)
+        let a = Move { what: ask % 4, b: Aabb.of(x - 0.3, -60.0, z - 0.3, x + 0.3, -58.05, z + 0.3), dx: 0.0, dy: -0.0784000015258789, dz: 0.0, mover: Mover { y: -60.0, fall: 0.0 } }
+        let (got, want) = (outcome(f, m, fast, a), outcome(f, m, slow, a))
+        check(got == want and asked(fast) == asked(slow.level.value), "ask {ask} at {x}, {z} by chunks remembered as none: {got}, not {want}")
+        if a.what == 1 and got.starts_with("0 {bits(a.dy)} 0") {
+            fell += 1
+        }
+        if ask == 30 {
+            for i in 0..4 {
+                _ = fast.swept_state(-i * 16, -60, -16)
+                _ = slow.level.value.swept_state(-i * 16, -60, -16)
+            }
+        }
+    }
+    check(fell > 0 and fell < 15, "{fell} moves of 15 went through the ground of a chunk remembered as none")
+    println("ok remembered")
+}
+
+// Mobs of many sizes over uneven ground, each of their moves read both ways, `check_mob_terrain`.
+fn strolls() {
+    let (made, _) = one_player(load_vanilla_data(), RsaKey.generate(1024), String("cal2849-strolls"), String("Alice"))
+    var rig = made
+    for rule in ["spawn_mobs false", "advance_time false", "random_tick_speed 0"] {
+        rig.console("gamerule {rule}")
+    }
+    rig.console(String("time set 18000"))
+    rig.console(String("gamemode creative Alice"))
+    rig.console(String("tp Alice 0 -60 0"))
+    var random = LegacyRandom.new(2849)
+    let raised: List<str> = ["stone", "oak_slab", "oak_stairs", "oak_fence", "cobblestone_wall", "short_grass", "white_carpet", "powder_snow", "shulker_box", "oak_leaves"]
+    for x in -20..=20 {
+        for z in -20..=20 {
+            if random.next_int_below(4) == 0 {
+                rig.console("setblock {x} -60 {z} minecraft:{raised[usize.wrap(random.next_int_below(10))]}")
+            }
+        }
+    }
+    let mobs: List<str> = ["cow", "sheep", "zombie", "skeleton", "spider", "creeper", "chicken", "wolf", "ravager", "strider", "slime", "bat"]
+    for (i, kind) in mobs.enumerate() {
+        for j in 0..3 {
+            rig.console("summon minecraft:{kind} {i32.wrap(i) * 3 - 17}.5 -57 {j * 11 - 11}.5")
+        }
+    }
+    rig.server.check_mob_terrain(true)
+    rig.tick_n(300)
+    check(rig.server.mob_ids_for_test(0).len() > 25, "most of the mobs are gone")
+    stopped(mut rig)
+    println("ok strolls")
+}
+
+// A plugin's blocks can have states numbered past what 16 bits hold, and a box gives them back whole.
+fn numbered() {
+    let far = 70000u32
+    var table: List<u8> = [0u8; 70001]
+    table[usize(far)] = 1u8
+    var box = Swept.new(0, 0, 0, 3, 3, 3, 2u8)
+    box.take(0, 0, 0, 0xFFFFu16, table, 1u8, |i| if i == usize.wrap((1 << 8) | (2 << 4) | 1) { far } else { 0u32 })
+    check(box.state_at(1, 1, 2) == some(far) and box.state_at(2, 1, 2) == none, "a state past 65535 isn't given back")
+    var met = List<u32>()
+    _ = box.any(|_x, _y, _z, s| {
+        met.push(s)
+        false
+    })
+    check(met == [far], "a state past 65535 is met as another")
+}
+
+pub fn main() {
+    numbered()
+    let loaded = load_vanilla()!
+    let r = loaded.registries.copy()
+    let blocks = r.find_builtin(String("block")) ?? panic("no blocks")
+    let fluids = r.find_builtin(String("fluid")) ?? panic("no fluids")
+    let f = match Facts.new(r.builtin[blocks].copy(), r.builtin[fluids].copy(), BlockStates.new([1], [1], 1)) {
+        ok(made) => made,
+        err(e) => panic("facts: {e}"),
+    }
+    let m = MovementStates.new(f)
+    fuzz(f, m, r)
+    ghasts(f, m, r)
+    remembered(f, m, r)
+    strolls()
+    println("ok")
+}

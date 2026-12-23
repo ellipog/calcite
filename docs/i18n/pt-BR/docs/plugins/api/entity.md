@@ -15,7 +15,7 @@ A posição, o movimento, a vida e as flags da entidade. Jogadores podem ser con
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 40 | 1.0 | region | nenhuma | `core` | independente da versão do protocolo |
+| 40 | 1.0 | region, server | nenhuma | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_entity_snapshot(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
@@ -33,7 +33,7 @@ Gera uma entidade no retorno da chamada, como em `/summon`. Reserva o ID e o UUI
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 41 | 1.0 | region | `world_write` | `core` | independente da versão do protocolo |
+| 41 | 1.0 | region, server | `world_write` | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_entity_spawn(uint64_t ctx, uint64_t world, uint64_t kind, const uint8_t* at_ptr, size_t at_len, const uint8_t* nbt_ptr, size_t nbt_len, uint64_t* out);
@@ -54,7 +54,7 @@ Remove uma entidade sem matá-la e sem deixar itens. Chamadas regionais normais 
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 42 | 1.0 | region | `world_write` | `core` | independente da versão do protocolo |
+| 42 | 1.0 | region, server | `world_write` | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_entity_remove(uint64_t ctx, uint64_t entity);
@@ -72,7 +72,7 @@ Solicita o teletransporte de uma entidade. Se sair da região, a transferência 
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 43 | 1.0 | region | `world_write` | `core` | independente da versão do protocolo |
+| 43 | 1.0 | region, server | `world_write` | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_entity_teleport(uint64_t ctx, uint64_t entity, const uint8_t* to_ptr, size_t to_len);
@@ -91,7 +91,7 @@ Define a velocidade de uma entidade. Disponível para o mob que está agindo em 
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 44 | 1.0 | region | `world_write` | `core` | independente da versão do protocolo |
+| 44 | 1.0 | region, server | `world_write` | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_entity_set_velocity(uint64_t ctx, uint64_t entity, const uint8_t* velocity_ptr, size_t velocity_len);
@@ -110,7 +110,7 @@ Causa dano a uma entidade seguindo as regras do jogo base e os provedores de com
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 45 | 1.0 | region | `world_write` | `core` | independente da versão do protocolo |
+| 45 | 1.0 | region, server | `world_write` | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_entity_damage(uint64_t ctx, uint64_t entity, float amount, uint64_t source, uint64_t attacker);
@@ -131,7 +131,7 @@ Cura uma entidade viva até sua vida máxima. Em `act` de `mob_ai`, vale para o 
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 46 | 1.0 | region | `world_write` | `core` | independente da versão do protocolo |
+| 46 | 1.0 | region, server | `world_write` | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_entity_heal(uint64_t ctx, uint64_t entity, float amount);
@@ -150,7 +150,7 @@ Aplica um efeito de status a uma entidade viva. Disponível em `act` de `mob_ai`
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 47 | 1.0 | region | `world_write` | `core` | independente da versão do protocolo |
+| 47 | 1.0 | region, server | `world_write` | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_entity_add_effect(uint64_t ctx, uint64_t entity, uint64_t effect, int32_t duration, int32_t amplifier, uint32_t flags);
@@ -172,7 +172,7 @@ O NBT completo da entidade, como exibido por `/data get entity`.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 48 | 1.0 | region | nenhuma | `core` | independente da versão do protocolo |
+| 48 | 1.0 | region, server | nenhuma | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_entity_nbt_read(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
@@ -190,7 +190,7 @@ Mescla NBT em uma entidade, como `/data merge entity`.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 49 | 1.0 | region | `world_write` | `core` | independente da versão do protocolo |
+| 49 | 1.0 | region, server | `world_write` | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_entity_nbt_merge(uint64_t ctx, uint64_t entity, const uint8_t* nbt_ptr, size_t nbt_len);
@@ -209,7 +209,7 @@ Retorna em uma chamada um instantâneo de cada entidade dentro da caixa. Em `mob
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 50 | 1.0 | region | nenhuma | `core` | independente da versão do protocolo |
+| 50 | 1.0 | region, server | nenhuma | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_entities_in_box(uint64_t ctx, uint64_t world, const uint8_t* box_ptr, size_t box_len, uint8_t* out_ptr, size_t out_cap);
@@ -323,7 +323,7 @@ Retira um efeito de status de uma entidade viva. Em `act` de `mob_ai`, vale para
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 152 | 1.0 | region | `world_write` | `core` | independente da versão do protocolo |
+| 152 | 1.0 | region, server | `world_write` | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_entity_remove_effect(uint64_t ctx, uint64_t entity, uint64_t effect);
@@ -335,3 +335,39 @@ int32_t calcite_v1_entity_remove_effect(uint64_t ctx, uint64_t entity, uint64_t 
 | `effect` | [`handle:registry_entry`](README.md#handles) | O efeito de status. |
 
 Retorna 0 se a operação for bem-sucedida.
+
+## entity_world
+
+O mundo em que uma entidade está. Também funciona com a entidade de um jogador.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 280 | 1.20 | region, server | nenhuma | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_entity_world(uint64_t ctx, uint64_t entity, uint64_t* out);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | A entidade, nesta região. |
+
+Resultado: [`handle:world`](README.md#handles). O mundo.
+
+## entity_by_uuid
+
+Busca pelo UUID uma entidade carregada de qualquer mundo. O UUID de um jogador online dá a entidade dele. Retorna `not_found` quando nenhuma está carregada.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 281 | 1.20 | server | nenhuma | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_entity_by_uuid(uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len, uint64_t* out);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `uuid` | [`layout:Uuid`](types.md#uuid) | O UUID. |
+
+Resultado: [`handle:entity`](README.md#handles). A entidade.

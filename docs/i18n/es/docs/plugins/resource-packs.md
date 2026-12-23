@@ -77,7 +77,7 @@ Si el dueño del servidor ha configurado `plugin-resource-pack-url`, todas las d
 | `not_found` | El plugin no tiene ningún paquete con ese nombre, o aún no está disponible |
 | `denied` | No se puede saber la dirección, porque el servidor está detrás del reenvío de Velocity o el cliente envió un host que no es un nombre normal ni una dirección IP. El dueño tiene que configurar `plugin-resource-pack-url` |
 
-La dirección contiene el SHA-1 del paquete, así que un paquete modificado recibe una dirección nueva y un cliente nunca toma una copia antigua por la nueva. La dirección no es secreta. Cualquiera que la tenga puede descargar el paquete, así que no incluyas nada que los jugadores no deban ver.
+La dirección contiene el SHA-1 del paquete, así que un paquete modificado recibe una dirección nueva y un cliente nunca toma una copia antigua por la nueva. Una petición con la cabecera HTTP `Range` recibe esa parte del paquete. La dirección no es secreta. Cualquiera que la tenga puede descargar el paquete, así que no incluyas nada que los jugadores no deban ver.
 
 Calcite no ofrece a nadie un paquete publicado. El plugin decide quién recibe la dirección y cómo.
 

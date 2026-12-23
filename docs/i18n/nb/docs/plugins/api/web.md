@@ -15,7 +15,7 @@ Fra nå av går nettforespørsler under `path` til programmet på `address`, ute
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 278 | 1.20 | global | `web` | `web` | versjonsuavhengig |
+| 301 | 1.21 | global, server | `web` | `web` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_web_route(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, const uint8_t* address_ptr, size_t address_len);
@@ -34,7 +34,7 @@ Adressen der nettleseren til en spiller finner en av sidene til denne pluginen. 
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 279 | 1.20 | region, global, net | `web` | `web` | versjonsuavhengig |
+| 302 | 1.21 | region, global, net, server | `web` | `web` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_web_url(uint64_t ctx, uint64_t connection, const uint8_t* path_ptr, size_t path_len, uint8_t* out_ptr, size_t out_cap);

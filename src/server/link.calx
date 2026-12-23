@@ -357,6 +357,12 @@ const WORLD_LIFECYCLE_DONE: u8 = 72
 const PLUGIN_ROSTER: u8 = 73
 const GATE_SETTLE: u8 = 74
 const CHUNK_EPOCH: u8 = 76
+// What a plugin's data folder call came to, kept as `PLUGIN_PLAYER_FILE` is, apart from what comes
+// in order (CAL-2839).
+const PLUGIN_DATA_FOLDER: u8 = 78
+
+// The most characters what a data folder call asks may be: a plugin's ID and two paths.
+const MAX_FOLDER_CALL: i32 = 2048
 
 const PACK_LISTENER_THREAD: str = "Plugin resource pack"
 
@@ -435,7 +441,7 @@ fn read_outcome(r: mut Reader) -> StreamOutcome ! DecodeError {
 }
 
 // What a record of each kind is, as a replay that went another way says.
-fn kind_name(tag: u8) -> String {
+pub fn kind_name(tag: u8) -> String {
     return match tag {
         ACCEPTED => String("accepted a connection"),
         RECEIVED => String("received bytes"),
@@ -462,12 +468,15 @@ fn kind_name(tag: u8) -> String {
         RESPONSE => String("took a request's response"),
         WORLD => String("opened its world folder"),
         FILE => String("read a file of its world"),
+        JSON_FILE => String("read one of its world's JSON files"),
         ENTITY_FOLDERS => String("opened its entities folders"),
         POIS => String("read a POI chunk"),
         LOOK => String("took what the generator found saved of a chunk"),
         STARTS => String("read a chunk's saved structure starts"),
         SAVED_POIS => String("read the saved chunks with points of interest"),
         LIGHT_WAITED => String("waited for a step of light"),
+        SENT => String("sent something"),
+        LOGGED => String("logged something"),
         PASS => String("began a main-thread pass in its tick"),
         PASSED => String("ended a main-thread pass in its tick"),
         RPC => String("ran a management client's requests"),
@@ -491,14 +500,20 @@ fn kind_name(tag: u8) -> String {
         CHUNK_EPOCH => String("took a plugin chunk event epoch"),
         AUTH_COMPLETION => String("settled a deferred offline login"),
         AUTH_LOGIN => String("asked an offline auth provider"),
+        STARTUP_GAME_PORT => String("started with a game port to tell plugins"),
+        STARTUP_PARALLEL_REGIONS => String("started with regions ticked in parallel"),
+        PLUGIN_ROSTER => String("listed the plugins it started with"),
+        BOOT_PLUGINS_HELD => String("held its plugins back as it started"),
         ADOPTION => String("took over a server"),
         ADOPTED => String("took over a connection"),
         TERRAIN => String("took what a terrain call of the generator came to"),
         TERRAIN_SETTLED => String("settled terrain providers' calls"),
         MOB_AI_SETTLED => String("settled what the clock decided of mob AI calls"),
         ROUTES => String("settled routed plugin calls and query answers"),
+        PLUGIN_LOAD_CLOCKS => String("settled what the clock decided as plugins loaded"),
         PLUGIN_CLOCKS => String("settled what the clock decided of plugin calls"),
         PLUGIN_PLAYER_FILE => String("read a plugin's saved player data file"),
+        PLUGIN_DATA_FOLDER => String("used a plugin's data folder"),
         BLOCK_NUMBERING => String("numbered plugins' block states"),
         WORLDGEN_LOCATE => String("took a worldgen provider's locate answer"),
         WORLD_OPEN => String("settled a provider-backed world open"),
@@ -524,6 +539,11 @@ struct Record {
 
 // Optional metadata for the local identity provider's server_started event.
 const STARTUP_GAME_PORT: u8 = 75
+
+// Whether natural spawning, random ticks, rain and snow ran by region, `parallel-regions`, which
+// changes what they draw. Kept only where they did, so a log without one is of a server that ran
+// them in one pass (CAL-2804).
+const STARTUP_PARALLEL_REGIONS: u8 = 77
 
 // A failed auth call that also disabled its owner. Like verdict 4, it
 // refuses the login and carries no profile. Only the replay needs the distinction.
@@ -562,6 +582,8 @@ fn read_plugin_roster(body: own List<u8>) -> List<ReplayPlugin> ! DecodeError {
     return plugins
 }
 
+/// A saved player file a plugin read, by its name, or a call it made on its data folder, by what it
+/// asked, with what that came to (CAL-2839).
 pub struct PlayerFileInput {
     pub key: String
     pub data: List<u8>
@@ -609,6 +631,7 @@ pub struct Link {
     // the plugin host takes whole (CAL-1760).
     routes: List<u8> = []
     player_files: List<PlayerFileInput>? = none
+    data_folders: List<PlayerFileInput>? = none
     // Replaying: what the clock decided of plugins' calls, every `PLUGIN_CLOCKS` record's in
     // order, which the plugin host takes whole; none if the log had none (CAL-1737).
     clocks: List<u8>? = none
@@ -616,6 +639,8 @@ pub struct Link {
     recorded_chunk_epochs: bool = false
     plugin_roster: List<ReplayPlugin>? = none
     recorded_game_port: u16 = 0
+    // Replaying: whether the recording ran natural spawning and random ticks by region.
+    recorded_parallel_regions: bool = false
     // Whether the end of the replay counted what the plugin host left of them, as once.
     clocks_counted: bool = false
     boot_plugins_held: bool = false
@@ -711,6 +736,9 @@ impl Link {
                 let ok(value) = port.u16() else fail "the log has an invalid startup game port"
                 if value == 0 or port.left() != 0 { fail "the log has an invalid startup game port" }
                 link.recorded_game_port = value
+            } else if tag == STARTUP_PARALLEL_REGIONS {
+                if not body.is_empty() { fail "the log has an invalid parallel regions record" }
+                link.recorded_parallel_regions = true
             } else if tag == PLUGIN_ROSTER {
                 if link.plugin_roster != none { fail "the log has more than one startup plugin roster" }
                 link.plugin_roster = some(match read_plugin_roster(body) {
@@ -725,6 +753,14 @@ impl Link {
                 }
                 if link.player_files == none { link.player_files = some(List<PlayerFileInput>()) }
                 if let files = mut link.player_files { files.push(PlayerFileInput { key: key, data: file.rest() }) }
+            } else if tag == PLUGIN_DATA_FOLDER {
+                var call = Reader.new(body)
+                let key = match call.string(MAX_FOLDER_CALL) {
+                    ok(key) => key,
+                    err(_) => fail "the log has an invalid plugin data folder call",
+                }
+                if link.data_folders == none { link.data_folders = some(List<PlayerFileInput>()) }
+                if let calls = mut link.data_folders { calls.push(PlayerFileInput { key: key, data: call.rest() }) }
             } else if tag == BLOCK_NUMBERING {
                 link.numbering = some(body)
             } else if tag == BOOT_PLUGINS_HELD and body.is_empty() {
@@ -773,6 +809,15 @@ impl Link {
         return bound
     }
 
+    /// Whether natural spawning, random ticks, rain and snow run by region: `wanted`, as
+    /// `parallel-regions` has it, or replaying, as the recording did, whatever it says now
+    /// (CAL-2804).
+    pub fn parallel_regions(mut self, wanted: bool) -> bool {
+        if self.replaying() { return self.recorded_parallel_regions }
+        if self.recording() and wanted { self.put(STARTUP_PARALLEL_REGIONS, Writer.new()) }
+        return wanted
+    }
+
     pub fn keep_plugin_roster(mut self, plugins: List<ReplayPlugin>) {
         if not self.recording() { return }
         var w = Writer.new()
@@ -806,6 +851,23 @@ impl Link {
         }
     }
 
+    /// The calls plugins make on their data folders: a recording's to keep, or a replay's to take.
+    pub fn take_data_folder_tape(mut self) -> PlayerFileTape {
+        if self.replaying() {
+            return PlayerFileTape { replay: some(self.data_folders.take() ?? List<PlayerFileInput>()) }
+        }
+        return PlayerFileTape { recording: self.recording() }
+    }
+
+    pub fn keep_data_folders(mut self, calls: List<PlayerFileInput>) {
+        for call in calls {
+            var w = Writer.new()
+            w.string(call.key, MAX_FOLDER_CALL)
+            w.raw(call.data)
+            self.put(PLUGIN_DATA_FOLDER, w)
+        }
+    }
+
     pub fn compare_player_files(mut self, problem: own String?) {
         if not self.replaying() { return }
         if let why = problem {
@@ -815,6 +877,11 @@ impl Link {
             if not unread.is_empty() {
                 self.compared += 1
                 self.differ("the replay did not read plugin player file {unread[0].key}")
+            }
+        } else if let unmade = self.data_folders.take() {
+            if not unmade.is_empty() {
+                self.compared += 1
+                self.differ("the replay did not make the data folder call {unmade[0].key}")
             }
         }
     }

@@ -1,0 +1,923 @@
+module test.cal_2931
+
+// CAL-2931: `/diag` makes one file of what the server runs on, its ticks, its crash reports, the end of
+// its log and a profile. A secret in every setting that isn't shared, in the lists, in the plugins'
+// configs, in the log and in a crash report isn't in it, nor are the seed, a player's name, address or
+// chat, a path outside the server's folder, a storage plugin's own words, or a line of the log that isn't
+// listed. `/diag full` has the names, the addresses, the chat, the paths and every line, but still not the
+// seed or what the settings hold. A stop waits ten seconds for the file and no longer.
+
+import auth.services.{Services}
+import chat.component.{Component}
+import chat.language.{Language}
+import java.properties.{Properties}
+import protocol.chat.{ServerboundChatCommand}
+import protocol.play.{ClientboundSystemChat}
+import protocol.state.{State}
+import protocol.wire.{Reader}
+import resources.identifier.{Identifier}
+import server.access.{Access}
+import server.config.{default_text}
+import server.crash.{CrashReport, ReportKind}
+import server.diag.{DIAG_SECONDS, DiagJob, write_diag}
+import server.diag_hider.{Hider}
+import server.diag_lines.{INFO, WARNINGS, log_copy, report_copy}
+import server.dashboard.{ToConsole}
+import server.i18n.{Locale, StoreEvent, StoreLine, cmd_diag_already, cmd_diag_done, cmd_diag_failed, cmd_diag_late, cmd_diag_started}
+import server.link.{Link}
+import server.log.{Entry, Log}
+import server.network.{LoginSettings, Network, StatusInfo}
+import server.status.{ServerStatus}
+import server.profiler.{PHASE_COUNT, SlowestPart}
+import server.profiler_ui.{OverloadCause, format_overload_cause}
+import server.properties.{settled}
+import std.crypto.{RsaKey}
+import std.env.{os}
+import std.fs.{absolute, exists, glob, make_dir_all, read, remove_dir_all, temp_dir, write}
+import std.net.{Net}
+import std.panic.{isolate}
+import std.process.{Command}
+import std.text.utf8.{decode_lossy}
+import std.thread.{sleep}
+import std.time.{Instant, Timestamp}
+import std.zlib.{Format, compress}
+import storage.level.{Spawn}
+import storage.rescue.{LiveJournal}
+import storage.store.{InstanceFactory, InstanceRead, RecordKind, StorageInstance, StoreId, StoreOwners, WorldId, store_error}
+import test.support.hostile.{Rig, Vanilla, answer, load_vanilla_data, one_player, packet, stopped}
+import world.pos.{BlockPos, ChunkPos}
+
+const SEED: i64 = -7712345678901234
+
+fn check(good: bool, what: String) {
+    if not good {
+        panic(what)
+    }
+}
+
+fn has(text: String, what: String) {
+    check(text.contains(what), "in:\n{text}\nthere's no '{what}'")
+}
+
+fn lacks(text: String, what: String) {
+    for line in text.lines() {
+        check(not line.to_lower_root().contains(what.to_lower_root()), "it has '{what}': {line}")
+    }
+}
+
+fn text_of(path: String) -> String {
+    return String.from_utf8(read(path)!) ?? panic("{path} isn't UTF-8")
+}
+
+fn put(path: String, text: String) {
+    write(path, text.to_bytes())!
+}
+
+// The settings that are shared in this test, as `Network.run_facts` names them.
+fn shared() -> List<String> {
+    return [String("online-mode"), String("max-tick-time"), String("chunk-workers"), String("difficulty")]
+}
+
+// A line that's listed and has an error's words in it, which the others here stand in for.
+const LISTED: str = "Can't generate the world, so its chunks are flat: "
+
+// A server's folder with a secret wherever there may be one, and the secrets.
+fn furnish(folder: String) -> List<String> {
+    var secrets = List<String>()
+    var warned = String()
+    for (file, usual) in [("server.properties", settled(Properties.new(), String())!), ("calcite.properties", Properties.parse(default_text())!)] {
+        var text = String()
+        for e in usual.entries() {
+            if shared().contains(e.key) {
+                text.push_str("{e.key}={e.value}\n")
+                continue
+            }
+            let secret = "Hush{secrets.len()}{e.key.replace("-", "").replace(".", "")}"
+            text.push_str("{e.key}={secret}\n")
+            // A warning about a setting may repeat what it's set to.
+            warned.push_str("[12:00:03] [Server thread/WARN]: {LISTED}{file} has {secret} for {e.key}\n")
+            secrets.push(secret)
+        }
+        put("{folder}/{file}", text)
+    }
+    check(secrets.len() > 60, "only {secrets.len()} settings had a secret")
+    put("{folder}/calcite-restart.secret", String("restartkeyrestartkey\n"))
+    make_dir_all("{folder}/plugins/shop")!
+    put("{folder}/plugins/shop/config.toml", String("webhook = \"hooks.example.com/shop-hook-one\"\nports = [30555]\n[db]\npassword = 'correct horse'\nvolume = 7\n"))
+    put("{folder}/plugins/shop/config.yml", String("# note: rainbows\ntoken: Yaml-Token-77\nmode: brisk\n"))
+    put("{folder}/plugins/shop/extra.json", String("\{\"key\": \"es\\\"caped\", \"n\": 3\}\n"))
+    warned.push_str("[12:00:04] [Server thread/ERROR]: {LISTED}can't reach hooks.example.com/shop-hook-one or port 30555 with correct horse, key restartkeyrestartkey, at volume 7\n")
+    warned.push_str("[12:00:04] [Server thread/ERROR]: {LISTED}yaml-token-77 and es\"caped in brisk mode, briskly over rainbows\n")
+
+    make_dir_all("{folder}/logs")!
+    let here = absolute(folder)!
+    let said: List<String> = [
+        String("[12:00:00] [Server thread/INFO]: Starting minecraft server version 26.3"),
+        String("[12:00:01] [Server thread/INFO]: Preparing level \"annas house\""),
+        String("[12:00:02] [User Authenticator #1/INFO]: UUID of player Visitor is 7e3c1b90-aaaa-4bbb-8ccc-1234567890ab"),
+        String("[12:00:02] [Server thread/INFO]: Visitor[/198.51.100.23:51234] logged in with entity id 12 at (1.5, 64.0, 2.5)"),
+        warned.trim_end().copy(),
+        String("[12:00:05] [Server thread/INFO]: <Visitor> meet me at the old mill"),
+        String("[12:00:06] [Server thread/INFO]: [Not Secure] <.Bedrock_Bo> the gate code is 9911"),
+        String("[12:00:07] [Server thread/INFO]: [Visitor: Gave 64 [Diamond] to Visitor]"),
+        String("[12:00:08] [Server thread/WARN]: visitor moved too quickly! 11.0,0.5,3.0"),
+        "[12:00:09] [Server thread/WARN]: {LISTED}Visitors came, .Bedrock_Bo too, and Keeper",
+        String("[12:00:10] [Server thread/ERROR]: Command exception: /login hunter2 again"),
+        "[12:00:11] [Server thread/WARN]: {LISTED}Lost 203.0.113.9:25565, [2001:db8::17]:25565 and mail to anna@example.com, see https://tok:en@example.com/x?key=1",
+        "[12:00:12] [Server thread/ERROR]: {LISTED}Couldn't read {here}/world/level.dat or /home/anna/my things/pack.zip or C:\\Users\\Anna\\old.txt",
+        String("java.nio.file.NoSuchFileException: /srv/private/spot.dat is gone"),
+        String("\tat server.network.Network.tick(/home/builder/calcite/src/server/network.calx:99)"),
+        "[12:00:13] [Server thread/WARN]: {LISTED}The world's seed is 7712345678901234",
+        String("[12:00:14] [Server thread/WARN]: Can't keep up! Is the server overloaded? Running 2310ms or 46 ticks behind"),
+        String("[12:00:14] [Server thread/WARN]: Slowest part: block and fluid ticks, 81%. Worst tick: 912 ms. Loaded chunks: 1,204. Memory: 1.9 GB"),
+        "[12:00:15] [Server thread/WARN]: {LISTED}A token abcDEF0123456789abcDEF0123456789 was refused",
+        "[12:00:15] [Server thread/ERROR]: {LISTED}the sign 'typedzero or so' isn't one of the players' signs, but 'oak_sign' is",
+        // What nobody has listed, a plugin's words, and a listed line with something else filled in.
+        String("[12:00:15] [Server thread/WARN]: A new warning of typedthirteen\njava.io.IOException: typedfourteen\n\tat some.new.Code.run(new.calx:7)"),
+        String("[12:00:15] [Server thread/ERROR]: [shop] typedfifteen\n\tat typed.sixteen.run(typed.calx:1)\nwhile: typedseventeen\ncalx.Panic: typedeighteen"),
+        String("[12:00:15] [Server thread/WARN]: Too many chained neighbor updates. Skipping the rest. First skipped position: typednineteen"),
+        String("[12:00:15] [Server thread/WARN]: typedtwenty moved wrongly!"),
+        String("[12:00:15] [Server thread/ERROR]: Encountered an unexpected exception\ncalx.Panic: index 4 is out of bounds for length 3\nwhile: entity 8123456789012345 -7123456789012345 12 3\nwhile: command /tell typedalice in level typedbob\nwhile: typedcarol 1 2\n\tat the.old.mill(typeddave is here)\n\tat the.new.mill(mill.calx:3)typederin\n\t... typedfay more\nthe.odd: typedgwen"),
+        String("[12:00:15] [Server thread/ERROR]: Couldn't place player in world\njava.lang.IllegalStateException: typedhal"),
+        // What vanilla's warnings repeat of what somebody typed or sent, some of it over lines.
+        String("[12:00:15] [Server thread/WARN]: Received expired chat: 'typedone'. Is the client/server system time unsynchronized?"),
+        String("[12:00:15] [Server thread/WARN]: Failed to validate message 'typedtwo\nand typedthree'\njava.io.IOException: filter gone"),
+        String("[12:00:15] [Server thread/WARN]: An exceptionCaught() event was fired.\njava.lang.IllegalStateException: Not a JSON Object: \"typedfour\""),
+        String("[12:00:15] [Server thread/WARN]: Failed to parse component: \{text:\"typedfive\"\}\nnot typedsix"),
+        String("[12:00:15] [Server thread/WARN]: Can't create item stack with properties \{id:\"minecraft:book\",title:\"typedseven\"\}, error: none"),
+        String("[12:00:15] [Server thread/WARN]: Failed to parse resource pack prompt 'typedeight\ntypednine'"),
+        String("[12:00:15] [Server thread/ERROR]: Failed to load function a:b\njava.util.concurrent.CompletionException: java.lang.IllegalArgumentException: Whilst parsing command on line 2: Expected integer at position 8: ...e typedten<--[HERE]"),
+        String("[12:00:15] [Server thread/ERROR]: Command exception: /login\ttypedtwelve"),
+        // Who never got in, and who's now called something else.
+        String("[12:00:15] [Server thread/INFO]: LeftEarly (/198.51.100.24:51234) lost connection: Disconnected"),
+        String("[12:00:15] [Server thread/INFO]: AlsoEarly (7e3c1b90-aaaa-4bbb-8ccc-1234567890ac) lost connection: Disconnected"),
+        String("[12:00:15] [Server thread/INFO]: System chat: NowNamed (formerly known as OnceNamed) joined the game"),
+        "[12:00:15] [Server thread/WARN]: {LISTED}LeftEarly, AlsoEarly, NowNamed and OnceNamed were here",
+        String("[12:00:16] [Server thread/INFO]: Stopping server"),
+    ]
+    put("{folder}/logs/latest.log", "{said.join("\n")}\n")
+    put("{folder}/logs/2026-12-21-1.log.gz", String(""))
+    write("{folder}/logs/2026-12-22-1.log.gz", compress("[11:00:00] [Server thread/INFO]: <Earlier_Eve> not here\n[11:00:01] [Server thread/ERROR]: {LISTED}It broke for Earlier_Eve\n".to_bytes(), Format.Gzip, 6))!
+
+    make_dir_all("{folder}/crash-reports")!
+    var report = CrashReport.new(String("Ticking entity"), "calx.Panic: Visitor stood at /home/anna/spot with {SEED}\n\tat world.mob.Mob.tick(mob.calx:12)\n\twhile: command login hunter2", 8)
+    report.add_category(String("Entity being ticked"), [
+        (String("Entity Type"), String("minecraft:player (server.level.ServerPlayer)")),
+        (String("Entity Name"), String("Visitor")),
+        (String("Entity's Exact location"), String("1.50, 64.00, 2.50")),
+        (String("Command"), String("login hunter2")),
+        (String("Something new"), String("a secret nobody knew of")),
+    ])
+    report.system_detail(String("Player Count"), String("1 / 20; [ServerPlayer['Visitor'/12, l='ServerLevel[annas house]']]"))
+    report.system_detail(String("World Seed"), "{SEED}")
+    report.system_detail(String("World Generation"), String("Stable"))
+    report.system_detail(String("Data Packs"), String("vanilla, file/annas pack"))
+    report.add_category(String("Last error output"), [
+        (String("Line 1"), String("panic at world.mob:12:5: index 4 is past the end")),
+        (String("Line 2"), String("a plugin wrote whatever it liked")),
+    ])
+    report.add_category(String("Chunk generator"), [(String("minecraft:overworld"), String("2 waiting"))])
+    report.add_category(String("Odd part"), [(String("some:thing"), String("unlisted by anyone"))])
+    put("{folder}/crash-reports/crash-2026-12-22_11.59.00-server.txt", report.friendly(ReportKind.Crash, Timestamp { unix_ms: 1798000000000 }.date_time(0), 0))
+    return secrets
+}
+
+fn job(folder: String, full: bool) -> DiagJob {
+    return DiagJob {
+        folder: folder.copy(),
+        full: full,
+        parts: [(String("Server"), [String("Minecraft: 26.3")]), (String("Settings"), [String("chunk-workers=4")])],
+        profile: some(String("\{\"format\":1\}")),
+        names: [String("Keeper"), String("OpAnna")],
+        seeds: [SEED],
+        shared: shared(),
+        at: unsafe { Timestamp.now() },
+        uptime_ms: 60000,
+        stem: String("diag-now"),
+    }
+}
+
+fn plain(folder: String, secrets: List<String>) {
+    let made = write_diag(job(folder, false))
+    check(made.why == none and made.path == "debug/diag/diag-now.txt", "it wasn't written: {made.path} {made.why}")
+    let text = text_of("{folder}/{made.path}")
+    // What it's for.
+    for wanted in [
+        "== Server ==", "Minecraft: 26.3", "chunk-workers=4", "== Profile ==", "\{\"format\":1\}",
+        "Starting minecraft server version 26.3", "Stopping server",
+        "[12:00:14] [Server thread/WARN]: Can't keep up! Is the server overloaded? Running 2310ms or 46 ticks behind",
+        "moved too quickly! 11.0,0.5,3.0", "Visitors came, .[player ", "at volume 7",
+        "Command exception: /login [left out]", "Couldn't read world/level.dat or [path] or [path]\n",
+        "[path]/network.calx:99)", "java.nio.file.NoSuchFileException: [path] is gone",
+        "\nCoordinates are in it, such as those of the busiest chunks.\n",
+        "Slowest part: block and fluid ticks, 81%. Worst tick: 912 ms. Loaded chunks: 1,204. Memory: 1.9 GB",
+        "[Server thread/WARN]: [left out]\njava.io.IOException: [left out]\n\tat some.new.Code.run(new.calx:7)\n",
+        "[Server thread/ERROR]: [shop] [left out]\n[", "[Server thread/WARN]: [left out]\n[",
+        "[Server thread/WARN]: [left out] moved wrongly!\n",
+        "Couldn't place player in world\njava.lang.IllegalStateException: [left out]\n",
+        "calx.Panic: index 4 is out of bounds for length 3\nwhile: entity [uuid] 12 3\nwhile: command /tell [left out]\nwhile: [left out]\n[",
+        "== crash-reports/crash-2026-12-22_11.59.00-server.txt ==", "Description: Ticking entity",
+        "at world.mob.Mob.tick(mob.calx:12)", "while: command login [left out]",
+        "Entity Type: minecraft:player", "Command: login [left out]", "Player Count: 1 / 20\n",
+        "World Seed: [left out]", "Something new: [left out]", "World Generation: Stable",
+        "== The log before, 2026-12-22-1.log.gz ==", "It broke for [player ",
+        "aren't here at all, such as chat, commands and",
+        "Received expired chat: [left out]\n",
+        "Failed to validate message [left out]\njava.io.IOException: [left out]\n",
+        "java.lang.IllegalStateException: [left out]\n",
+        "Failed to parse component: [left out]\n",
+        "Can't create item stack with properties [left out], error: [left out]\n",
+        "CompletionException: java.lang.IllegalArgumentException: [left out]\n",
+        "the sign [left out] isn't one of the players' signs, but 'oak_sign' is", "briskly over rainbows",
+        "] were here\n", "Line 1: panic at world.mob:12:5: index 4 is past the end", "Line 2: [left out]",
+        "minecraft:overworld: 2 waiting", "some:thing: [left out]",
+    ] { has(text, String(wanted)) }
+    // What isn't anybody's business.
+    for secret in secrets {
+        check(not text.contains(secret), "it has the setting '{secret}'")
+    }
+    for hidden in [
+        "7712345678901234", "Visitor[", "<Visitor", "[Visitor", "visitor moved", "Bedrock_Bo", "Keeper",
+        "OpAnna", "Earlier_Eve", "old mill", "9911", "hunter2", "198.51.100", "203.0.113", "2001:db8",
+        "anna", "example.com", "tok:en", "/srv", "/home", "my things", "Users\\", "abcDEF01",
+        "shop-hook", "30555", "correct horse", "restartkey", "7e3c1b90", "Diamond", "nobody knew",
+        "1.50, 64.00", "typed", "LeftEarly", "AlsoEarly", "NowNamed", "OnceNamed", "Yaml-Token", "caped",
+        "brisk mode", "whatever it liked", "unlisted by", "81234567", "71234567", "the.old", "the.new", "the.odd",
+    ] { lacks(text, String(hidden)) }
+    lacks(text, absolute(folder)!)
+    // One player has one number, however they're spelled: here `visitor`, and `Visitor` in the report.
+    let before = text[..text.find(" moved too quickly")!]
+    let number = before[before.find_last("[player ")!..].copy()
+    has(text, "calx.Panic: {number} stood at [path]")
+    check(not text.contains("{number} too, and"), String("two players have one number"))
+    // The next one doesn't take its name.
+    let again = write_diag(job(folder, false))
+    check(again.path == "debug/diag/diag-now-2.txt", "the second is {again.path}")
+}
+
+fn in_full(folder: String, secrets: List<String>) {
+    let made = write_diag(job(folder, true))
+    let text = text_of("{folder}/{made.path}")
+    for wanted in [
+        "Made with /diag full", "\nCoordinates are in it", "<Visitor> meet me at the old mill", "198.51.100.23:51234",
+        "/home/anna/my things/pack.zip", "/login hunter2 again", "Data Packs: vanilla, file/annas pack",
+        "World Seed: [left out]", "Player Count: 1 / 20; [ServerPlayer['Visitor'",
+        "A new warning of typedthirteen", "[shop] typedfifteen",
+    ] { has(text, String(wanted)) }
+    for secret in secrets {
+        check(not text.contains(secret), "in full it has the setting '{secret}'")
+    }
+    for hidden in ["7712345678901234", "shop-hook", "correct horse", "restartkey"] { lacks(text, String(hidden)) }
+}
+
+// Nothing it reads makes it long, and what it can't read isn't in the way.
+fn bounded(folder: String) {
+    var long = String("[10:00:00] [Server thread/INFO]: <Visitor> first\n")
+    for i in 0..60000 { long.push_str("[10:00:01] [Server thread/WARN]: Failed to load chunk {i},7\n") }
+    put("{folder}/logs/latest.log", long)
+    var trace = String("---- Minecraft Crash Report ----\nDescription: Long\n\n")
+    for i in 0..20000 { trace.push_str("\tat some.frame.Number{i}.run(file.calx:1)\n") }
+    for n in 0..6 { put("{folder}/crash-reports/crash-{n}.txt", trace.copy()) }
+    put("{folder}/crash-reports/crash-loop-9.txt", String("The server crashed 3 times in 10 minutes\n"))
+    let made = write_diag(job(folder, false))
+    let text = text_of("{folder}/{made.path}")
+    check(text.len() < 512 * 1024, "it's {text.len()} bytes")
+    has(text, "Failed to load chunk 59999,7")
+    lacks(text, "Failed to load chunk 59000,7")
+    has(text, "The rest isn't here.\n")
+    check(text.split("== crash-reports/").len() == 4, "it has {text.split("== crash-reports/").len() - 1} crash reports")
+    lacks(text, "crash-loop")
+
+    let bare = temp_dir()!
+    let little = write_diag(job(bare, false))
+    has(text_of("{bare}/{little.path}"), "== The log ==")
+    // Where its folder can't be made, it says why.
+    let blocked = temp_dir()!
+    put("{blocked}/debug", String("a file"))
+    check(write_diag(job(blocked, false)).why != none, String("it was written into a file"))
+    remove_dir_all(bare)!
+    remove_dir_all(blocked)!
+}
+
+fn shapes() {
+    let folder = temp_dir()!
+    var hide = Hider.new(folder.copy(), false)
+    hide.name(String("Sun"))
+    for (given, wanted) in [
+        ("at 12:30:45 on 26.3.1", "at 12:30:45 on 26.3.1"),
+        ("bound to 0.0.0.0:25565 and 127.0.0.1:8080", "bound to 0.0.0.0:25565 and 127.0.0.1:8080"),
+        ("from /10.0.0.4:1234 to ::1", "from [address] to [address]"),
+        ("Sunday, sun and SUN", "Sunday, [player 1] and [player 1]"),
+        ("minecraft:stone at 1/2 and and/or", "minecraft:stone at 1/2 and and/or"),
+        ("ran /gamerule and /say", "ran /gamerule and /say"),
+        ("see ~/x/y.txt, ../../up/z", "see [path], [path]"),
+        ("commit 0123456789abcdef0123456789abcdef01234567", "commit [hidden]"),
+        ("https://calcitemc.com/p/abc", "https://calcitemc.com/p/abc"),
+        ("https://calcitemc.com.evil.example/p", "[link]"),
+        ("https://calcitemc.com@evil.example/p", "[link]"),
+        ("to http://[2001:db8::1]:8080/secret?token=xyz now", "to [link] now"),
+        ("std::io::Error, fe80::1%eth0", "std::io::Error, [address]"),
+        ("in /home/anna/My Secret Folder", "in [path]"),
+        ("/opt/a b/c.jar is gone", "[path] is gone"),
+        ("minecraft:sun by sun", "minecraft:sun by [player 1]"),
+        ("Zoë går til søn, SUN", "Zoë går til søn, [player 1]"),
+        ("a_long_word_that_is_only_words", "a_long_word_that_is_only_words"),
+    ] {
+        let got = hide.clean(String(given))
+        check(got == wanted, "'{given}' became '{got}'")
+    }
+    // A line of a trace stays whole, and a head says who logged it, whatever a player's called.
+    hide.name(String("Server"))
+    let log = log_copy(String("[10:00:00] [Server thread/WARN]: Server moved wrongly!\n\tat a.b.C.d(e.calx:1)\n"), mut hide, 10)
+    check(log.lines == [String("[10:00:00] [Server thread/WARN]: [player 2] moved wrongly!"), String("\tat a.b.C.d(e.calx:1)")], "{log.lines}")
+    // A detail nobody has listed is left out with the lines that go on from it.
+    let report = report_copy(String("-- Mine --\nDetails:\n\tTick: 5\n\tNew: one\n\t\ttwo\n\tThread: main\n"), [], mut hide)
+    check(report == "-- Mine --\nDetails:\n\tTick: 5\n\tNew: [left out]\n\tThread: main\n", "{report}")
+    // One that's listed keeps its name, whatever a player's called.
+    let running = report_copy(String("-- System Details --\nDetails:\n\tServer Running: true\n"), [], mut hide)
+    has(running, "\tServer Running: true\n")
+    // A plugin's panic says what the plugin wrote, so it's shared only where it's Calx's own words.
+    let plugins = report_copy(String("---- Minecraft Crash Report ----\n// A comment\n\nTime: 2026-12-22 12:00:00\nDescription: Plugin shop panicked\n\ncalx.Panic: no price for the secret sword\n\tat shop.main.sell(main.calx:4)\n\nOdd words\n\nCaused by: calx.Panic: division by zero\n"), [], mut hide)
+    check(plugins == "---- Minecraft Crash Report ----\n\nTime: 2026-12-22 12:00:00\nDescription: Plugin shop panicked\n\ncalx.Panic: [left out]\n\tat shop.main.sell(main.calx:4)\n\n[left out]\n\nCaused by: calx.Panic: division by zero\n", "{plugins}")
+    // What a world's store says may be a storage plugin's words, over as many lines as it likes: only the
+    // classes in it are shown, and what says no more than what went wrong.
+    let lost = "java.net.ConnectException: db.example.com:5432 refused"
+    let swapped = "**** RESTART FAILED: the new process didn't take over, so this server runs on with its players. Why: it couldn't take over"
+    for (given, wanted) in [
+        ("Failed to store chunk [1, 2]: {lost}\n{lost}\nCaused by: java.io.EOFException: {lost}", "Failed to store chunk [1, 2]: java.net.ConnectException: [left out]\njava.net.ConnectException: [left out]\nCaused by: java.io.EOFException: java.net.ConnectException: [left out]"),
+        ("Failed to store chunk [1, 2]: not found\n{lost}", "Failed to store chunk [1, 2]: not found\njava.net.ConnectException: [left out]"),
+        ("Failed to store entity chunk [1, 2]: db.example.com: system error 28", "Failed to store entity chunk [1, 2]: [left out]: system error 28"),
+        ("Failed to close the region files: access denied", "Failed to close the region files: access denied"),
+        ("Failed to close the region files: {lost}", "Failed to close the region files: java.net.ConnectException: [left out]"),
+        ("Failed to close the entity region files: {lost}", "Failed to close the entity region files: java.net.ConnectException: [left out]"),
+        ("Failed to save chunk 1,2\njava.io.IOException: {lost}", "Failed to save chunk 1,2\njava.io.IOException: java.net.ConnectException: [left out]"),
+        ("Failed to save chunk 1,2\njava.io.IOException: not found\n{lost}", "Failed to save chunk 1,2\njava.io.IOException: not found\njava.net.ConnectException: [left out]"),
+        ("Failed to synchronize chunks\njava.io.IOException: system error 5", "Failed to synchronize chunks\njava.io.IOException: system error 5"),
+        ("Failed to load chunk 1,2\nStorageProviderException: {lost}\nCaused by: {lost}", "Failed to load chunk 1,2\nStorageProviderException: [left out]\nCaused by: java.net.ConnectException: [left out]"),
+        ("Failed to read chunk [1, 2]: StorageProviderException: not found\n{lost}", "Failed to read chunk [1, 2]: StorageProviderException: not found\njava.net.ConnectException: [left out]"),
+        ("Failed to read chunk [1, 2]: OddException: {lost}", "Failed to read chunk [1, 2]: OddException: java.net.ConnectException: [left out]"),
+        ("Failed to load chunk 1,2\nMissingPaletteEntryException: Missing Palette entry for index 3.", "Failed to load chunk 1,2\nMissingPaletteEntryException: Missing Palette entry for index 3."),
+        ("The poi store of minecraft:overworld in world could not load [1, 2]. The record was left untouched: {lost}\n{lost}", "The poi store of minecraft:overworld in [left out] could not load [1, 2]. The record was left untouched: [left out]\njava.net.ConnectException: [left out]"),
+        ("Failed to close the poi store of minecraft:overworld in world: {lost}", "Failed to close the poi store of minecraft:overworld in [left out]: [left out]"),
+        ("Failed to start the minecraft server: StorageProviderException: {lost}", "Failed to start the minecraft server: StorageProviderException: [left out]"),
+        ("{swapped}: StorageProviderException: {lost}", "**** RESTART FAILED: the new process didn't take over, so this server runs on with its players. Why: it couldn't take over: StorageProviderException: [left out]"),
+        ("The rescue journal wasn't applied, and was moved to rescue/a: the world has no level.dat. The server starts from the world as it was last saved", "The rescue journal wasn't applied, and was moved to rescue/a: the world has no level.dat. The server starts from the world as it was last saved"),
+        ("Failed to save chunk 1,2\njava.io.IOException: Invalid tag id: 77", "Failed to save chunk 1,2\njava.io.IOException: Invalid tag id: 77"),
+        ("The rescue journal in rescue/a couldn't be applied in full: {lost}. Nothing was put back: the journal is kept, with copies of anything it replaced, and the server doesn't start until it's applied. The next start applies it again", "The rescue journal in rescue/a couldn't be applied in full: java.net.ConnectException: [left out]. Nothing was put back: the journal is kept, with copies of anything it replaced, and the server doesn't start until it's applied. The next start applies it again"),
+    ] {
+        var seen = String()
+        for line in log_copy("[10:00:00] [Server thread/ERROR]: {given}", mut hide, 9).lines { seen.push_str("{line}\n") }
+        check(seen == "[10:00:00] [Server thread/ERROR]: {wanted}\n", "{given}\nbecame\n{seen}")
+    }
+    // The lines about a storage plugin that refuses saves, as the server words them (CAL-2991): neither the
+    // plugin's words nor the world's name is shown.
+    let refused = "The storage provider of minecraft:overworld in [left out] refused to save: [left out]"
+    for (event, wanted) in [
+        (StoreEvent.SavesRefused(String(lost)), "{refused}. Its saves are kept in the rescue journal and tried again until it takes them"),
+        (StoreEvent.SavesRefused("{lost}\n{lost}"), String(refused)),
+        (StoreEvent.SavesTaken, "The storage provider of minecraft:overworld in [left out] has now taken every save it refused"),
+        (StoreEvent.SavesInMemory, "Some changes to minecraft:overworld in [left out] can't be put in the rescue journal while its storage provider refuses saves. They're only kept in memory, so a crash would lose them"),
+        (StoreEvent.NoRoom, "No more changes to minecraft:overworld in [left out] can be kept while its storage provider refuses saves. New ones are lost unless the same records are saved again after it takes them"),
+        (StoreEvent.SaveDropped(1, -2), "A change to the entities record at [1, -2] in minecraft:overworld in [left out] couldn't be kept. It's lost unless the record is saved again"),
+        (StoreEvent.RecordForeign(1, -2), "Something other than this server changed the entities record at [1, -2] in minecraft:overworld in [left out]. It isn't written over: this server's changes to it stay in the rescue journal"),
+        (StoreEvent.SavesLost(3), "The last changes to minecraft:overworld in [left out] are lost, as they could neither be saved nor put in the rescue journal. Records affected: 3"),
+    ] {
+        let given = store_error(StoreLine { event: event.copy(), kind: String("entities"), dimension: String("minecraft:overworld"), world: String("annas house") }).message
+        let seen = log_copy("[10:00:00] [Server thread/ERROR]: {given}", mut hide, 9).lines
+        check(seen[0] == "[10:00:00] [Server thread/ERROR]: {wanted}", "{given}\nbecame\n{seen[0]}")
+        for line in seen { for hidden in ["annas", "db.example.com", "5432"] { lacks(line, String(hidden)) } }
+    }
+    let record = "dimensions/minecraft/overworld/entities/c.1.-2.chunk"
+    for (given, wanted) in [
+        ("Failed to save {record} to its storage provider: {lost}", "Failed to save {record} to its storage provider: [left out]"),
+        ("Failed to sync a provider checkpoint for {record}: {lost}", "Failed to sync a provider checkpoint for {record}: [left out]"),
+        ("Failed to prepare a provider checkpoint for {record}: {lost}", "Failed to prepare a provider checkpoint for {record}: [left out]"),
+        ("Failed to dispatch a synced provider checkpoint for {record}: {lost}", "Failed to dispatch a synced provider checkpoint for {record}: [left out]"),
+        ("Failed to flush a synced provider checkpoint for minecraft:overworld: {lost}", "Failed to flush a synced provider checkpoint for minecraft:overworld: [left out]"),
+    ] {
+        let seen = log_copy("[10:00:00] [Server thread/ERROR]: {given}", mut hide, 9).lines
+        check(seen == ["[10:00:00] [Server thread/ERROR]: {wanted}"], "{given}\nbecame\n{seen}")
+    }
+    let unsaved = report_copy("---- Minecraft Crash Report ----\nDescription: Chunk save failure\n\njava.io.IOException: not found\n{lost}\n\nCaused by: {lost}\n", [], mut hide)
+    check(unsaved == "---- Minecraft Crash Report ----\nDescription: Chunk save failure\n\njava.io.IOException: not found\njava.net.ConnectException: [left out]\n\nCaused by: java.net.ConnectException: [left out]\n", "{unsaved}")
+    // A setting's list is hidden by its parts, and a sentence isn't.
+    var set = Hider.new(folder.copy(), false)
+    set.setting(String("alphaone,betatwo"))
+    set.setting(String("Welcome, to the best server, all"))
+    let shown = set.clean(String("only betatwo, to the best server; welcome all"))
+    check(shown == "only [setting], to the best server; [setting] all", shown)
+    // Everything's inside a disk's root, so nothing counts as inside the server's folder.
+    var root = Hider.new(String("C:\\"), false)
+    let there = root.clean(String("C:\\Users\\Anna\\secret.txt"))
+    check(there == "[path]", there)
+    remove_dir_all(folder)!
+}
+
+// A report on a stuck server (CAL-2903) says which calls each of its threads was in, on a line for all
+// that were in the same ones, what the server had to do, its settings and who played where. All of it's
+// there but the players' names, a setting that isn't one a profile has, and what a command was given.
+fn stuck() {
+    let folder = temp_dir()!
+    var hide = Hider.new(folder.copy(), false)
+    let build = "354740422ede54bc2b32636df028a730"
+    let given = #"
+---- Minecraft Crash Report ----
+
+Time: 2026-12-22 21:19:30
+Description: Watching Server
+
+calx.Hang: no tick for 60 seconds while Early and others played, so the supervisor killed the server
+	at pthread_cond_wait(libc.so.6+0x974eb)
+	at q_wait(calx_thread.c:104)
+	at server.level.Level.tick(src/server/level.calx:12)
+
+-- Server thread --
+Details:
+	Working on: command /login hunter2 in level 0
+	Looks: 3 in 200 ms, in which it used 0 ms of processor time
+	In every look: at server.level.Level.tick(src/server/level.calx:12), and the 4 calls that led to it
+	Look 2:GAP
+	at read(libc.so.6+0x111ed1)
+	at server.level.Level.tick(src/server/level.calx:12)
+	Look 3: state D in nfs_wait_bit_killable, system call 0
+
+-- Light and entities --
+Details:
+	minecraft:overworld: light=(asks=3, lighting=true, no answer from 1 of 2 threads in 500 ms), entities=(queued=6, reads=1, writes=0, held=0, sealed=0), poi=no answer in 500 ms
+	minecraft:the_nether: light=no answer in 500 ms, entities=its thread has ended
+
+-- Calcite --
+Details:
+	Version: development build (0123456 with changes), linux-x64
+	Build ID: BUILD
+	Memory: 175 MiB in use, 189 MiB at most, of 4096 MiB
+	Threads: 18
+	Settings: difficulty=hard, chunk-workers=4, server-ip=typedone, max-tick-time=typed two, typedthree
+	Changed chunks not handed over to be saved: minecraft:overworld 12, minecraft:the_nether 0
+	Players: Early in minecraft:overworld at chunk 0, -3; Bo Rock in minecraft:the_nether at chunk 4, 4; Early in an unknown level at chunk 1, 2; typedfour
+	Plugins: shop 1.0.0
+
+-- Thread Dump --
+Details:
+	Threads: "main" Id=1355826
+	working on command /login hunter2 in level 0
+	at libc.so.6+0xa08f0
+	at q_wait(calx_thread.c:104)
+	at server.level.Level.tick(src/server/level.calx:12)
+	... more
+
+"worker 1" Id=12, "worker 2" Id=13, "User Authenticator #1" Id=14
+	at par_park(calx_rt.c:4718)
+	at calcite+0x12f0
+
+"Entity IO" Id=1355993, "Entity IO" Id=1355970 state D in nfs_wait_bit_killable, system call 0
+
+"Light" Id=15 there wasn't the time
+
+"typed: five" Id=16, "typed: six" Id=17
+	at C::run(int (*)(typed*))(plugin.cpp:3)
+	at typed.seven(/home/some (typed)/x.calx:40)
+	at typedeight(db.example.com:5432)
+	at typednine(/home/some typed/x.calx:40)
+	at typedten(typed ten+0x12)
+	at libc.so.6+0xtyped
+	at a.b(x.calx:typed)
+
+"worker 3" Id=typed
+
+-- Places --
+Details:
+	Build ID: /home/typed/spot
+	Calls: places in the build's files, as their names didn't come in time
+
+-- Last error output --
+Details:
+	Line 1: calx: the program didn't end within 30000 ms
+	Line 2: thread main: state D in nfs_wait_bit_killable, system call 0
+	Line 3: thread worker 1:
+	Line 4: 	at calcite+0x12f0
+	Line 5: Early said typedeleven
+"#
+    var wanted = given.replace("BUILD", build).replace("GAP", " ")
+    let report = report_copy(wanted, shared(), mut hide)
+    for (from, to) in [
+        ("while Early and", "while [player 1] and"), ("/login hunter2 in level 0", "/login [left out]"),
+        ("server-ip=typedone, max-tick-time=typed two, typedthree", "[left out], [left out], [left out]"),
+        ("Early in", "[player 1] in"), ("Bo Rock in", "[player] in"), ("; typedfour", "; [left out]"),
+        ("\"typed: five\" Id=16, \"typed: six\"", "\"[left out]\" Id=16, \"[left out]\""),
+        ("at C::run(int (*)(typed*))(", "at [left out]("),
+        ("\tat typed.seven(/home/some (typed)/x.calx:40)\n", "[left out]\n"),
+        ("\tat typedeight(db.example.com:5432)\n", "[left out]\n"),
+        ("\tat typednine(/home/some typed/x.calx:40)\n", "[left out]\n"),
+        ("\tat typedten(typed ten+0x12)\n", "[left out]\n"), ("\tat libc.so.6+0xtyped\n", "[left out]\n"),
+        ("\tat a.b(x.calx:typed)\n", "[left out]\n"), ("\"worker 3\" Id=typed", "[left out]"),
+        ("/home/typed/spot", "[path]"), ("Early said typedeleven", "[left out]"),
+    ] {
+        check(wanted.contains(from), "the report to try has no {from}")
+        wanted = wanted.replace(from, to)
+    }
+    let (got, want) = (report.lines(), wanted.lines())
+    for i in 0..got.len().min(want.len()) { check(got[i] == want[i], "line {i + 1} is\n{got[i]}\nnot\n{want[i]}") }
+    check(got.len() == want.len(), "{got.len()} lines, not {want.len()}")
+    // Whoever it names isn't named after it either.
+    let after = log_copy(String("[10:00:00] [Server thread/WARN]: Failed to save player data for Early"), mut hide, 9)
+    check(after.lines == [String("[10:00:00] [Server thread/WARN]: Failed to save player data for [player 1]")], "{after.lines}")
+    remove_dir_all(folder)!
+}
+
+// `line` with each `<kind>` in it filled in by `given`.
+fn filled<F: Fn(String) -> String>(line: str, given: F) -> String {
+    var out = String()
+    var rest = String(line)
+    while let at = rest.find("<") {
+        let end = rest.find(">")!
+        out.push_str("{rest[..at]}{given(rest[at + 1..end])}")
+        rest = rest[end + 1..].copy()
+    }
+    return "{out}{rest}"
+}
+
+// Every listed line is shown when it's what the list says, without what it says to leave out, and with
+// something else filled in it isn't.
+fn listed() {
+    let folder = temp_dir()!
+    var hide = Hider.new(folder.copy(), false)
+    hide.name(String("Keeper"))
+    var all = List<(str, str)>()
+    for line in INFO { all.push(("INFO", line)) }
+    for line in WARNINGS { all.push(("WARN", line)) }
+    for (level, line) in all {
+        let right = filled(line, |kind| String(match kind {
+            "n" => "12",
+            "time" => "1.5 ms",
+            "id" => "some:thing",
+            "title" => "two words",
+            "at" => "[1, -2]",
+            "path" => "world/level.dat",
+            "name" => "Keeper",
+            "command" => "login hunter2",
+            "why" => "the disk is full",
+            "store" => "system error 28",
+            "fault" => "panicked",
+            _ => "hunter2",
+        }))
+        let good = "[10:00:00] [Server thread/{level}]: {right}"
+        let shown = log_copy(good.copy(), mut hide, 9)
+        check(shown.lines.len() == 1 and shown.lines[0] != "[10:00:00] [Server thread/{level}]: [left out]", "it isn't shown: {good}")
+        lacks(shown.lines[0], "hunter2")
+        lacks(shown.lines[0], "Keeper")
+        let wrong = filled(line, |kind| String(if kind == "why" { "broken" } else { "hunter 2!" }))
+        for one in log_copy("[10:00:00] [Server thread/{level}]: {wrong}", mut hide, 9).lines { lacks(one, "hunter 2!") }
+        // Wherever a storage plugin's failure can be, what it said of it isn't.
+        let remote = filled(line, |kind| String(match kind {
+            "n" => "12",
+            "time" => "1.5 ms",
+            "id" => "some:thing",
+            "title" => "two words",
+            "at" => "[1, -2]",
+            "why" => "it failed: StorageProviderException: db.example.com is down",
+            "store" => "db.example.com is down",
+            "fault" => "panicked",
+            _ => "db.example.com",
+        }))
+        if remote.contains("is down") {
+            for one in log_copy("[10:00:00] [Server thread/{level}]: {remote}", mut hide, 9).lines { lacks(one, "is down") }
+        }
+    }
+    // What the server says of falling behind is what the file is for, so all of it's there.
+    var causes: List<OverloadCause> = [OverloadCause { chunks: 12048, rss: 5200000000 }, OverloadCause { between: true, chunks: 7, rss: 90000000 }]
+    for phase in 0..PHASE_COUNT { causes.push(OverloadCause { slowest: some(SlowestPart { phase: phase, percent: 81, worst_ns: 1912000000 }), chunks: 900, rss: 1900000000 }) }
+    for why in causes {
+        let line = "[10:00:00] [Server thread/WARN]: {format_overload_cause(why, Locale.En)}"
+        check(log_copy(line.copy(), mut hide, 9).lines == [line.copy()], "the file doesn't have it all: {line}")
+    }
+    remove_dir_all(folder)!
+}
+
+// What a profile begins with.
+const PROFILE: str = "\{\"format\":\"calcite-profile\""
+
+// `/diag` in a server: it says it has begun, profiles for ten seconds, and says where the file is, to an
+// owner and to the console.
+fn asked(v: Vanilla, rsa: RsaKey) {
+    let (made, c) = one_player(v, rsa, String("cal-2931"), String("Tester"))
+    var rig = made
+    rig.accept_pending(c)
+    let folder = temp_dir()!
+    let secrets = furnish(folder)
+    put("{folder}/logs/latest.log", "{text_of("{folder}/logs/latest.log")}[12:00:17] [Server thread/WARN]: Tester moved wrongly!\n")
+    var lines = List<Entry>()
+    rig.server.set_access(Access.load(folder.copy(), false, mut lines))
+    let en = Locale.En
+    let ticks = i32.wrap(DIAG_SECONDS * 20)
+    rig.clients[c].command_packets = some([])
+
+    run_as(mut rig, c, "diag")
+    check(heard(mut rig, c, 3).starts_with("command.unknown.command"), String("a player who isn't an owner may run it"))
+    rig.console(String("op Tester"))
+    _ = heard(mut rig, c, 2)
+    run_as(mut rig, c, "diag")
+    has(heard(mut rig, c, 3), cmd_diag_started(en, some(DIAG_SECONDS)))
+    has(answer(mut rig, String("diag full")), cmd_diag_already(en))
+    has(answer(mut rig, String("profile start")), "already running")
+    run(mut rig, ticks - 10)
+    check(not exists("{folder}/debug/diag"), String("it was written before its profile was over"))
+    let told = wait_for(mut rig, c, "debug/diag/diag-")
+    has(told, "%")
+    has(told, "Memory: ")
+    has(told, "Nothing was uploaded.")
+    let found = glob("{folder}/debug/diag/*.txt")!
+    check(found.len() == 1, "{found}")
+    let text = text_of(found[0].copy())
+    for wanted in ["== Ticks ==", "== Entities and chunks ==", "== Game rules ==", "random_tick_speed=3", "Data packs: ", PROFILE, "] moved wrongly!"] { has(text, String(wanted)) }
+    for secret in secrets { check(not text.contains(secret), "the server's own has '{secret}'") }
+    lacks(text, "Tester")
+    lacks(text, "hunter2")
+
+    // With another profile running it doesn't wait, and leaves that one alone.
+    _ = answer(mut rig, String("profile start"))
+    _ = rig.server.take_logs()
+    has(answer(mut rig, String("diag")), cmd_diag_started(en, none))
+    // RCON has had its answer by the time it's written, so the console hears where it is.
+    let start = unsafe { Instant.now() }
+    var console = String()
+    while not console.contains("debug/diag/diag-") {
+        check(unsafe { Instant.now() }.secs_since(start) < 60.0, "the console never heard: {console}")
+        run(mut rig, 1)
+        for e in rig.server.take_logs() { console.push_str("{e.message}\n") }
+        rig.wait_step()
+    }
+    has(answer(mut rig, String("profile status")), "running")
+    _ = answer(mut rig, String("profile cancel"))
+    // One whose profile somebody stops is written then.
+    _ = answer(mut rig, String("diag"))
+    run(mut rig, 3)
+    _ = answer(mut rig, String("profile cancel"))
+    run(mut rig, 3)
+    has(answer(mut rig, String("profile start")), "Profile")
+    _ = answer(mut rig, String("profile cancel"))
+    // And one the server stops under is written before it's gone.
+    _ = answer(mut rig, String("diag"))
+    run(mut rig, 1)
+    stopped(mut rig)
+    let all = glob("{folder}/debug/diag/*.txt")!
+    check(all.len() == 4, "there are {all.len()} files: {all}")
+    var profiled = 0
+    for path in all {
+        if text_of(path.copy()).contains(PROFILE) { profiled += 1 }
+    }
+    check(profiled == 2, "{profiled} have a profile")
+    remove_dir_all(folder)!
+}
+
+// What a storage plugin says when it fails, over two lines, the second as a trace has it.
+const TOLD: str = "java.net.ConnectException: db.example.com:5432 refused world_admin\nCaused by: java.io.EOFException: db.example.com hung up"
+
+// A storage plugin's instance that can't read the chunks at x 125, the entities at 250 and the points of
+// interest at 375, too far apart to be in each other's way, and whose saves and flushes fail. Where it
+// `panics`, only those reads fail, and what it's faulted with has its panic's words, as `ProviderInstance`
+// has them.
+struct Remote {
+    panics: bool
+    fault: String? = none
+}
+
+impl InstanceFactory for Remote {
+    fn make(mut self) -> dyn StorageInstance { return Remote { panics: self.panics } }
+}
+
+impl StorageInstance for Remote {
+    fn open(mut self, id: StoreId) -> String? { return none }
+    fn load(mut self, kind: RecordKind, pos: ChunkPos) -> InstanceRead {
+        let broken = match kind {
+            RecordKind.Chunk => 125,
+            RecordKind.Entities => 250,
+            RecordKind.Poi => 375,
+        }
+        if pos.x != broken { return InstanceRead.Absent }
+        if not self.panics { return InstanceRead.Corrupt(String(TOLD)) }
+        match isolate(|| reach(pos)) {
+            ok(got) => return got,
+            err(p) => {
+                self.fault = some("the storage callback faulted: {p.message}")
+                return InstanceRead.Corrupt(p.message.copy())
+            },
+        }
+    }
+    fn instance_fault(self) -> String? { return self.fault.copy() }
+    fn batches(self) -> bool { return true }
+    fn save(mut self, kind: RecordKind, records: List<(ChunkPos, List<u8>)>) -> List<String?> {
+        var out = List<String?>()
+        for _ in records { out.push(self.told()) }
+        return out
+    }
+    fn delete(mut self, kind: RecordKind, pos: ChunkPos) -> String? { return self.told() }
+    fn presence(mut self, kind: RecordKind, region: ChunkPos) -> List<u64> { return [0xFFFFFFFFFFFFFFFFu64; 16] }
+    fn regions(mut self, kind: RecordKind) -> List<ChunkPos> { return List<ChunkPos>() }
+    fn flush(mut self) -> String? { return self.told() }
+    fn close(mut self) {}
+}
+
+impl Remote {
+    fn told(self) -> String? { return if self.panics { none } else { some(String(TOLD)) } }
+}
+
+fn reach(pos: ChunkPos) -> InstanceRead {
+    if pos.x >= 125 { panic("no route to db.example.com for world_admin") }
+    return InstanceRead.Absent
+}
+
+// The log in `folder` so far, which a thread of its own writes.
+fn log_in(folder: String) -> String {
+    return match read("{folder}/logs/latest.log") {
+        ok(bytes) => decode_lossy(bytes, 0, bytes.len()),
+        err(_) => String(),
+    }
+}
+
+// A server whose Overworld a storage plugin keeps, which fails or `panics`: its log has the plugin's words,
+// and the file has none of them.
+fn provided(v: Vanilla, panics: bool) {
+    let folder = temp_dir()!
+    make_dir_all("{folder}/logs")!
+    var out = unsafe { Log.open("{folder}/logs", Timestamp.now()) }
+    let shown = Receiver<ToConsole>()
+    out.console_to(shown.sender())
+    let net = Net.new()!
+    var owners = StoreOwners.new()
+    let world = WorldId.mint()
+    let stores = if panics {
+        owners.open_pinned(folder.copy(), world, String("minecraft:overworld"), Remote { panics: true }, LiveJournal.new("world", world.to_string()))!
+    } else {
+        owners.open_instance(StoreId { world: String("world"), dimension: String("minecraft:overworld") }, Remote { panics: false })!
+    }
+    let login = LoginSettings { online_mode: false, accepts_transfers: false, compression_threshold: -1, log_ips: true, prevent_proxy_connections: false, velocity_secret: none, rate_limit: 0, login_throttle: 0 }
+    let status = StatusInfo { enabled: true, status: ServerStatus.starting(Component.literal("Remote"), 20, none), motd: "Remote" }
+    var server = Network.new(Link.live(net), status, login, v.lang.value.copy(), Services.offline(), v.configuration.copy(), v.world.copy())
+    server.set_spawn(Spawn { dimension: Identifier { namespace: "minecraft", path: "overworld" }, pos: BlockPos { x: 0, y: -60, z: 0 }, yaw: 0.0f32, pitch: 0.0f32 }, 0, none)
+    server.use_stores([stores])
+    var folders = List<List<String>>()
+    for kind in ["region", "entities", "poi"] {
+        var each = List<String>()
+        for d in 0..3 {
+            make_dir_all("{folder}/dims/{d}")!
+            each.push("{folder}/dims/{d}/{kind}")
+        }
+        folders.push(each)
+    }
+    server.open_world(folders[0])
+    server.open_entities(folders[1])
+    server.open_pois(folders[2])
+    server.prepare_levels()
+    let port = server.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    for _ in 0..400 {
+        if rig.server.ready() { break }
+        rig.tick()
+    }
+    check(rig.server.ready(), "panics {panics}: the server wasn't ready")
+    for x in [0, 2000, 4000, 6000] { rig.console("forceload add {x} 0") }
+    let wanted: List<str> = if panics {
+        ["Failed to load entity chunk [", ": StorageProviderException: ", "no route to db.example.com"]
+    } else {
+        [
+            "Failed to load entity chunk [250, 0]: StorageProviderException: ",
+            "The region store of minecraft:overworld in world could not load [125, 0]",
+            "The poi store of minecraft:overworld in world could not load [375, 0]",
+            "Failed to store entity chunk [0, 0]: ", "Failed to save chunk 0,0", "db.example.com:5432 refused",
+        ]
+    }
+    let start = unsafe { Instant.now() }
+    var log = String()
+    while not wanted.all(|line| log.contains(line)) {
+        if unsafe { Instant.now() }.secs_since(start) > 60.0 {
+            var rest = String()
+            for line in log.lines() {
+                if not line.contains("System chat: ") { rest.push_str("{line}\n") }
+            }
+            for line in wanted { check(log.contains(line), "panics {panics}: '{line}' isn't in the log, which has: {rest}") }
+        }
+        rig.tick_n(10)
+        if not panics {
+            // Something to save, once its chunk is loaded.
+            rig.console(String("summon minecraft:marker 0 -55 0"))
+        }
+        rig.console(String("save-all"))
+        _ = rig.server.log_to(mut out)
+        log = log_in(folder)
+    }
+    stopped(mut rig)
+    _ = rig.server.log_to(mut out)
+    out.close()
+    let made = write_diag(job(folder, false))
+    check(made.why == none, "it wasn't written: {made.why}")
+    let text = text_of("{folder}/{made.path}")
+    has(text, "StorageProviderException: [left out]")
+    for hidden in ["example", "world_admin", "5432", "hung up", "no route"] { lacks(text, String(hidden)) }
+    remove_dir_all(folder)!
+}
+
+// `/diag` in a server as it stops, with a log that isn't read before somebody writes to it, as on a disk
+// that hangs: the stop goes on without the file after ten seconds, and says so.
+fn hurried(v: Vanilla, rsa: RsaKey) {
+    let (made, _) = one_player(v, rsa, String("cal-2931-hurried"), String("Tester"))
+    var rig = made
+    let folder = temp_dir()!
+    make_dir_all("{folder}/logs")!
+    let pipe = "{folder}/logs/latest.log"
+    check(Command.new("mkfifo").arg(pipe.copy()).output()!.status.success(), String("no pipe"))
+    var lines = List<Entry>()
+    rig.server.set_access(Access.load(folder.copy(), false, mut lines))
+    _ = answer(mut rig, String("diag"))
+    rig.tick_n(2)
+    let start = unsafe { Instant.now() }
+    rig.server.halt()
+    let took = unsafe { Instant.now() }.secs_since(start)
+    check(took >= 10.0 and took < 40.0, "the stop took {took} s")
+    var told = false
+    for e in rig.server.take_logs() { told = told or e.message.contains(cmd_diag_late(Locale.En)) }
+    check(told, String("nobody was told there's no file"))
+    check(not exists("{folder}/debug/diag") or glob("{folder}/debug/diag/*.txt")!.is_empty(), String("there's a file"))
+    // Its thread goes on once somebody has opened it to write.
+    put(pipe, String())
+    while not exists("{folder}/debug/diag") or glob("{folder}/debug/diag/*.txt")!.is_empty() {
+        check(unsafe { Instant.now() }.secs_since(start) < 100.0, String("the file never came"))
+        rig.wait_step()
+    }
+    stopped(mut rig)
+    unsafe { sleep(200000000) }
+    remove_dir_all(folder)!
+}
+
+fn run_as(rig: mut Rig, c: usize, command: str) {
+    rig.send(c, packet(ServerboundChatCommand { command: String(command) }, State.Play))
+}
+
+// `n` ticks, each given to the profiler as the server's loop does.
+fn run(rig: mut Rig, n: i32) {
+    for _ in 0..n {
+        rig.tick_step()
+        rig.server.tick_took(2000000)
+    }
+    rig.settle()
+}
+
+// What the player `c` is told over `ticks` ticks.
+fn heard(rig: mut Rig, c: usize, ticks: i32) -> String {
+    run(mut rig, ticks)
+    var out = String()
+    let lang = Language.empty()
+    if let packets = mut rig.clients[c].command_packets {
+        for (name, body) in packets {
+            if name == "system_chat" {
+                var r = Reader.new(body.copy())
+                out.push_str("{ClientboundSystemChat.read(mut r)!.content.get_string(lang)}\n")
+            }
+        }
+        packets.clear()
+    }
+    return out
+}
+
+// What the player `c` is told until it says `what`.
+fn wait_for(rig: mut Rig, c: usize, what: str) -> String {
+    var all = String()
+    let start = unsafe { Instant.now() }
+    while unsafe { Instant.now() }.secs_since(start) < 60.0 {
+        all.push_str(heard(mut rig, c, 1))
+        if all.contains(what) { return all }
+        rig.wait_step()
+    }
+    panic("nobody said '{what}': {all}")
+}
+
+fn words() {
+    for loc in Locale.all() {
+        has(cmd_diag_started(loc, some(10)), "10")
+        check(cmd_diag_started(loc, none) != cmd_diag_started(loc, some(10)) and not cmd_diag_already(loc).is_empty(), "{loc}")
+        has(cmd_diag_done(loc, String("debug/diag/x.txt"), false), "debug/diag/x.txt")
+        check(cmd_diag_done(loc, String("x"), true) != cmd_diag_done(loc, String("x"), false), "{loc}: full says the same")
+        has(cmd_diag_failed(loc, String("the disk is full")), "the disk is full")
+        check(not cmd_diag_late(loc).is_empty(), "{loc}: nothing says it was late")
+    }
+}
+
+pub fn main() {
+    words()
+    shapes()
+    stuck()
+    listed()
+    let folder = temp_dir()!
+    let secrets = furnish(folder)
+    plain(folder, secrets)
+    in_full(folder, secrets)
+    bounded(folder)
+    remove_dir_all(folder)!
+    let v = load_vanilla_data()
+    provided(v, false)
+    provided(v, true)
+    let rsa = RsaKey.generate(1024)
+    asked(v, rsa)
+    if os() == "linux" { hurried(v, rsa) }
+    println("ok")
+}

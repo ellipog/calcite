@@ -17,6 +17,7 @@ module test.directory_media_e2e
 // the media host at once, and from the WebDAV store when the service next starts (CAL-2113). So is
 // a release (CAL-2758).
 
+import directory.media_process.{take_if_asked}
 import directory.settings.{MediaSettings}
 import server.i18n.{Locale, directory_log_blob_occupied, directory_log_blob_unkept, directory_log_media_purge}
 import std.bytes.{hex}
@@ -31,7 +32,7 @@ import std.process.{Command, current_exe}
 import std.thread.{sleep}
 import std.time.{Instant}
 import test.support.directory_uploads.{upload}
-import test.support.directory_web.{ADMIN, DISK_BLOBS, h, header, json_of, refused, send, service_settings, signed_in, started, write_headers}
+import test.support.directory_web.{ADMIN, ANSWER_MS, DISK_BLOBS, WAIT_MS, answer, h, header, json_of, overdue, refused, send, service_settings, signed_in, started, write_headers}
 import test.support.fake_dav.{Fake, finish, requests, start, start_with_image_gate}
 import test.support.fake_github.{FakeGitHub}
 import test.support.webm_files.{trailer}
@@ -115,19 +116,19 @@ fn at_media(method: str, port: u16, url: String, headers: List<Header>) -> http.
     return send(method, port, url[MEDIA.len() - 1..].copy(), headers, [])
 }
 
-// Whether `url` answers 200 within 3 seconds.
+// Whether `url` answers 200 while WebDAV holds its answer.
 fn answered(url: String) -> bool {
-    var asked = http.get(url, [], 3000, 1 << 20)
+    var asked = http.get(url, [], WAIT_MS, 1 << 20)
     return match asked.wait() {
         ok(resp) => resp.status == 200,
         err(_) => false,
     }
 }
 
-// Whether WebDAV holds its answer to the request for `path` within 3 seconds.
+// Whether WebDAV comes to hold its answer to the request for `path`.
 fn held_at(path: String, fake: mut Fake) -> bool {
     let began = unsafe { Instant.now() }
-    while unsafe { Instant.now() }.nanos_since(began) < 3000000000 {
+    while not overdue(began) {
         if requests(mut fake).contains("held /dav{path}") {
             return true
         }
@@ -140,14 +141,14 @@ fn held_at(path: String, fake: mut Fake) -> bool {
 // WebDAV holds its answer for.
 fn both_fetched(port: u16, first: (String, String), second: (String, String), fake: mut Fake, release_get: mut Sender<bool>) {
     release_get.send(true)
-    var one = http.get("http://127.0.0.1:{port}/media/{first.0}.{first.1}", [], 10000, 1 << 20)
+    let one = http.get("http://127.0.0.1:{port}/media/{first.0}.{first.1}", [], ANSWER_MS, 1 << 20)
     let held = held_at("/media/{first.0}.{first.1}", mut fake)
-    var two = http.get("http://127.0.0.1:{port}/media/{second.0}.{second.1}", [], 10000, 1 << 20)
+    let two = http.get("http://127.0.0.1:{port}/media/{second.0}.{second.1}", [], ANSWER_MS, 1 << 20)
     unsafe { sleep(300000000) }
     let waited = not one.done() and not two.done()
     release_get.send(true)
     check(held and waited, "both wait for WebDAV")
-    let (a, b) = (one.wait()!, two.wait()!)
+    let (a, b) = (answer(one, String("the first image")), answer(two, String("the second image")))
     check(a.status == 200 and digest(a.body) == first.0, "the first image: HTTP {a.status}")
     check(b.status == 200 and digest(b.body) == second.0, "the second image: HTTP {b.status}")
 }
@@ -173,7 +174,7 @@ fn media_waiting(site_port: u16, port: u16, icon_sha: String, other: String, fak
     let path = "/media/{icon_sha}.png"
     let url = "http://127.0.0.1:{port}{path}"
     release_get.send(true)
-    let first = http.request(String("GET"), url.copy(), [], [], 10000, 1 << 20)
+    let first = http.request(String("GET"), url.copy(), [], [], ANSWER_MS, 1 << 20)
     let held = held_at(path, mut fake)
     if not held { release_get.send(true) }
     check(held, "the first image request reached WebDAV")
@@ -182,10 +183,10 @@ fn media_waiting(site_port: u16, port: u16, icon_sha: String, other: String, fak
 
     var waiting: List<http.Request> = [first]
     for _ in 0..32 {
-        waiting.push(http.request(String("GET"), url.copy(), [], [], 10000, 1 << 20))
+        waiting.push(http.request(String("GET"), url.copy(), [], [], ANSWER_MS, 1 << 20))
     }
     let queued = unsafe { Instant.now() }
-    while not waiting.any(|r| r.done()) and unsafe { Instant.now() }.nanos_since(queued) < 3000000000 {
+    while not waiting.any(|r| r.done()) and not overdue(queued) {
         unsafe { sleep(1000000) }
     }
     let refused_while_held = waiting.any(|r| r.done())
@@ -194,8 +195,7 @@ fn media_waiting(site_port: u16, port: u16, icon_sha: String, other: String, fak
     var busy = 0
     var received = 0
     for r in waiting {
-        var req = r
-        let resp = req.wait()!
+        let resp = answer(r, String("a waiting image request"))
         if resp.status == 503 {
             check(header(resp.headers.copy(), "Retry-After") == some(String("10")), "a busy media response says when to retry")
             check(header(resp.headers.copy(), "Cache-Control") == some(String("no-store")), "a busy media response is not cacheable")
@@ -602,7 +602,7 @@ fn taken_down_while_away() {
     remove_file(away)!
     svc = started(settings)
     let began = unsafe { Instant.now() }
-    while (exists(file.copy()) or exists(bundle.copy())) and unsafe { Instant.now() }.nanos_since(began) < 30000000000 {
+    while (exists(file.copy()) or exists(bundle.copy())) and not overdue(began) {
         unsafe { sleep(10000000) }
     }
     check(not exists(file) and not exists(bundle), "both files go when the service starts")
@@ -615,6 +615,7 @@ fn taken_down_while_away() {
 }
 
 pub fn main() {
+    take_if_asked()
     if variable(REMOTE_CHILD) != none {
         on_remote()
         return

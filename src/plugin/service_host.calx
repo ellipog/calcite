@@ -17,7 +17,7 @@ import java.uuid.{Uuid}
 import nbt.tag.{CompoundScan, DEFAULT_QUOTA, Tag}
 import plugin.carry.{MAX_CHUNK_HANDLES}
 import plugin.abi_v1.{
-    ABI_VERSION, AbiHandle, CtxToken, DATA_OWNER_CHUNK, DATA_OWNER_ENTITY, DATA_OWNER_GLOBAL, DATA_OWNER_PLAYER,
+    ABI_VERSION, AbiHandle, CAP_WHOLE_WORLD, CtxToken, DATA_OWNER_CHUNK, DATA_OWNER_ENTITY, DATA_OWNER_GLOBAL, DATA_OWNER_PLAYER,
     DATA_OWNER_WORLD, FEATURES_ALL, HANDLE_CHUNK, HANDLE_COMMAND, HANDLE_ENTITY, HANDLE_PLAYER, HANDLE_RPC_METHOD, HANDLE_SERVICE, HANDLE_TASK,
     HANDLE_WORLD, HostV1, Invocation, LIFETIME_SAVED, LIFETIME_SESSION, MESSAGE_TARGET_CHUNK, MESSAGE_TARGET_ENTITY, MESSAGE_TARGET_GLOBAL,
     MESSAGE_TARGET_PLAYER, PLUGIN_EVENT_BASE, SCOPE_REGION, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_BUDGET_EXCEEDED, STATUS_CONFLICT,
@@ -27,10 +27,12 @@ import plugin.abi_v1.{
 import plugin.async_io.{AsyncIo, Completion, IoQueue, IoTape, MemoryTape, OpSeen}
 import plugin.packs.{listed, pack_address}
 import plugin.abi_v1.{Uuid as PluginUuid}
+import std.fs.{is_file, read_part}
 import plugin.commands.{ArgumentParsers, CommandRegistry, VanillaParsers}
 import plugin.config.{PluginConfig}
+import plugin.data_folder.{Answer as FolderAnswer, Ask as FolderAsk, DataFolders}
 import plugin.manifest.{ID_MAX, Version, VersionReq, id_problem}
-import plugin.permissions.{Answer, PermissionProvider, Permissions, RegionCache, valid_node}
+import plugin.permissions.{Answer, PermissionProvider, Permissions, RegionCache, default_allows, valid_node}
 import plugin.rpc_methods.{RpcMethod, RpcMethods}
 import plugin.services.{Clock, Delivery, Finder, Firing, Follows, Message, Place, Post, Randoms, Scheduler, Target, TaskBatch}
 import plugin.storage.{DataFiles, DiskFiles, Owner, Pending, RegionalWrites, SetAside, Store}
@@ -163,6 +165,26 @@ pub interface World {
 
     /// The name of the world `handle` names, or `none`.
     fn world_name(self, handle: u64) -> String?
+}
+
+/// What the server says of itself to plugins that ask, as Bukkit's do (CAL-2839).
+pub struct ServerFacts {
+    pub online_mode: bool = false
+    pub max_players: i32 = 0
+    pub level_name: String = ""
+    /// The operators and their levels, online or not.
+    pub ops: List<(Uuid, i32)> = []
+    pub worlds: List<OwnWorld> = []
+}
+
+/// A world as `world_uuid` needs it (CAL-2839).
+pub struct OwnWorld {
+    pub handle: u64
+    pub name: String
+    /// Its own UUID where Bukkit left none, and the file Bukkit would have left it in, empty where the
+    /// world isn't on a disk.
+    pub made: Uuid
+    pub file: String
 }
 
 /// The server's players as the services see them at the start of a tick: each player's handle,
@@ -622,6 +644,17 @@ pub struct ServiceHost {
     pub console: List<String>
     pub broadcasts: List<Broadcast> = []
     pub player_files: PlayerFileTape = PlayerFileTape {}
+    /// The folder of the players' saved data, once the server knows it, and the players known to
+    /// have some: those it was asked of, and those who have been here since it started, whose save
+    /// may still be on its way to the disk (CAL-2839).
+    pub players_folder: String? = none
+    pub visited: Set<Uuid> = Set<Uuid>()
+    /// What the server says of itself, once it knows (CAL-2839).
+    pub facts: Shared<ServerFacts>? = none
+    // Each world's own UUID, by its name, once a plugin asked.
+    world_uuids: Map<String, Uuid> = Map<String, Uuid>()
+    /// The folders plugins read and write at once (CAL-2839).
+    pub folders: DataFolders
     files: DiskFiles
     world: dyn World
     // The entity the call under way names, by its handle and UUID, set around each such call.
@@ -847,7 +880,8 @@ impl ServiceHost {
     pub fn register_command<T: ArgumentParsers>(mut self, ctx: CtxToken, spec: List<u8>, out: mut AbiHandle, definitions: T) -> i32 {
         let plugin = self.plugin_of(ctx)
         let h = handle_of(HANDLE_COMMAND, u64(self.next_command))
-        let (status, why) = self.commands.register_with(plugin, h.raw, spec, definitions)
+        let whole = self.has_capability(ctx, CAP_WHOLE_WORLD) == 1
+        let (status, why) = self.commands.register_with(plugin, h.raw, spec, definitions, whole)
         if status != STATUS_OK {
             if let w = why {
                 self.logs.push((plugin, 3, w))
@@ -883,6 +917,7 @@ impl ServiceHost {
             io: AsyncIo.new(plugins.copy(), replays),
             logs: [],
             console: [],
+            folders: DataFolders.new(plugins, replays),
             files: DiskFiles { root: universe.copy(), replay: replays },
             world: world,
             provider: none,
@@ -959,6 +994,7 @@ impl ServiceHost {
             queue.drop_plugin(id)
         }
         self.io.drop_plugin(id)
+        self.folders.drop_plugin(id)
         _ = self.web.take(id)
         self.randoms.forget(id)
         self.drop_events(id)
@@ -1047,6 +1083,7 @@ impl ServiceHost {
     /// `let_go` keeps the new version's where it took over.
     pub fn set_aside(mut self, id: String) -> Aside? {
         if not self.io.hold_reload() { return none }
+        self.folders.hold()
         self.invalidate_calls(id)
         var aside = Aside {
             commands: self.commands.copy(),
@@ -1095,6 +1132,7 @@ impl ServiceHost {
     pub fn put_back(mut self, id: String, aside: own Aside) {
         self.invalidate_calls(id)
         self.io.end_reload(id, aside.io, false)
+        self.folders.forget()
         self.commands.restore_plugin(id.copy(), aside.commands)
         self.rpc.restore_plugin(id.copy(), aside.rpc)
         self.permissions.restore_plugin(id.copy(), aside.permissions)
@@ -1135,6 +1173,7 @@ impl ServiceHost {
     /// version wrote as it loaded are saved now (CAL-2052).
     pub fn let_go(mut self, id: String, aside: own Aside) {
         self.io.end_reload(id, aside.io, true)
+        self.release_folders()
         for queue in mut self.queues.values() {
             queue.drop_plugin(id)
         }
@@ -1409,6 +1448,35 @@ impl ServiceHost {
     /// Limits the features this host gives, as `has_feature` and `check_call` see them.
     pub fn set_features(mut self, features: u64) {
         self.features = features
+    }
+
+    /// `permission_check` with `granted_to` for who has a node no plugin registered, given what the
+    /// permission provider said (CAL-2839). It isn't kept for the tick, as another caller's default
+    /// can differ.
+    pub fn permission_vote_default(self, player: AbiHandle, node: String, granted_to: u32, answer: Answer) -> i32 {
+        let has = match answer {
+            Answer.Granted => true,
+            Answer.Denied => false,
+            Answer.Default => default_allows(self.permissions.default_or(node, granted_to), self.world.op_level(player.raw)),
+        }
+        return if has { 1 } else { 0 }
+    }
+
+    /// The UUID of the player `player` names, for a permission provider to be asked about.
+    pub fn permission_subject(self, player: AbiHandle) -> Uuid ! i32 {
+        if not player.is(HANDLE_PLAYER) { fail STATUS_BAD_HANDLE }
+        let id = self.world.player_uuid(player.raw) else fail STATUS_STALE_HANDLE
+        return id
+    }
+
+    /// The operator level of the player `id`, whose handle is `online` where they're on the server.
+    pub fn op_level_of(self, id: Uuid, online: u64?) -> i32? {
+        if let raw = online { return some(self.world.op_level(raw)) }
+        let facts = self.facts else return none
+        for (op, level) in facts.value.ops {
+            if op == id { return some(level) }
+        }
+        return some(0)
     }
 
     /// Starts an invocation of `plugin` in `scope`, in region `region` for a region's, during its
@@ -1710,18 +1778,30 @@ impl ServiceHost {
     pub fn inherit_work(mut self, global: u32, regions: List<(u32, u32)>, holding: bool) {
         if holding { self.task_origin = none }
         self.io.inherit(global, holding)
+        if holding { self.folders.hold() }
         for (region, serial) in regions { self.queues.insert(region, IoQueue.new(region, serial)) }
     }
 
     pub fn release_work(mut self) {
         self.task_origin = some(if self.elapsed > 0 { self.elapsed - 1 } else { 0 })
         self.io.release()
+        self.release_folders()
+    }
+
+    fn release_folders(mut self) {
+        for (id, why) in self.folders.release() { self.logs.push((id.copy(), 4, why.copy())) }
+    }
+
+    /// Does what the plugin of call `ctx` asks of its data folder (CAL-2839).
+    pub fn data_folder(mut self, ctx: CtxToken, ask: FolderAsk) -> FolderAnswer {
+        return self.folders.run(self.plugin_of(ctx), ask)
     }
 
     // Packet callbacks can schedule work before the global phase extracts due tasks.
     pub fn start_tick(mut self, elapsed: i64, game_time: i64, now_ms: i64) {
         self.elapsed = elapsed
         self.clock.begin(game_time, now_ms)
+        self.folders.begin_tick()
         for c in mut self.caches.values() {
             c.begin(u64.wrap(elapsed))
         }
@@ -1967,6 +2047,71 @@ impl ServiceHost {
             return true
         }
         return self.store.load(self.files, plugin, owner) == none
+    }
+
+    /// The own UUID of the world `handle`: the one Bukkit left in `uid.dat`, or the one made for it.
+    /// None for a world that isn't there. What the file says is recorded the first time a plugin asks,
+    /// so a replay answers the same (CAL-2839).
+    pub fn own_world_uuid(mut self, handle: u64) -> Uuid? {
+        let facts = self.facts.copy() else return none
+        let at = facts.value.worlds.position(|w| w.handle == handle) else return none
+        let name = facts.value.worlds[at].name.copy()
+        if let known = self.world_uuids.get(name) { return some(known) }
+        let key = "worlds/{name}/uid.dat"
+        var left = List<u8>()
+        if self.player_files.replay != none {
+            let next = self.player_files.next
+            if next < self.player_files.replay!.len() and self.player_files.replay![next].key == key {
+                left = self.player_files.replay![next].data.copy()
+                self.player_files.next += 1
+            } else if self.player_files.mismatch == none {
+                self.player_files.mismatch = some("the replay read {key} out of order")
+            }
+        } else if not self.files.replay {
+            let file = facts.value.worlds[at].file.copy()
+            // One with another size isn't Bukkit's.
+            if not file.is_empty() {
+                if let ok(bytes) = read_part(file, 0, 17) {
+                    if bytes.len() == 16 { left = bytes }
+                }
+            }
+            if self.player_files.recording { self.player_files.kept.push(PlayerFileInput { key: key, data: left.copy() }) }
+        }
+        var id = facts.value.worlds[at].made
+        if left.len() == 16 {
+            var b: [u8; 16] = [0; 16]
+            for i in 0usize..16 { b[i] = left[i] }
+            id = Uuid.from_bytes(b)
+        }
+        self.world_uuids.insert(name, id)
+        return some(id)
+    }
+
+    /// Whether the player `id`, who isn't online, has saved data here (CAL-2839), none where a
+    /// replay can't tell. What the disk says is recorded, so a replay answers the same.
+    pub fn has_played(mut self, id: Uuid) -> bool? {
+        if self.visited.contains(id) { return some(true) }
+        let name = id.to_string()
+        let key = "players/data/{name}"
+        var there = false
+        if self.player_files.replay != none {
+            let next = self.player_files.next
+            if next >= self.player_files.replay!.len() or self.player_files.replay![next].key != key {
+                if self.player_files.mismatch == none {
+                    self.player_files.mismatch = some("the replay read player file {key} out of order")
+                }
+                return none
+            }
+            there = self.player_files.replay![next].data == [1u8]
+            self.player_files.next += 1
+        } else if self.files.replay {
+            return none
+        } else {
+            if let folder = self.players_folder { there = is_file(join(folder.copy(), "{name}.dat")) or is_file(join(folder, "{name}.dat_old")) }
+            if self.player_files.recording { self.player_files.kept.push(PlayerFileInput { key: key, data: [if there { 1u8 } else { 0u8 }] }) }
+        }
+        if there { self.visited.insert(id) }
+        return some(there)
     }
 
     fn session(self, player: u64?) -> (u64, Uuid)? {

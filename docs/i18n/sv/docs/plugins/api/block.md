@@ -15,7 +15,7 @@ Blocktillståndet på en position, från världen som den är medan anropet kör
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 58 | 1.0 | region | ingen | `core` | versionstålig |
+| 58 | 1.0 | region, server | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_block_get(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t* out);
@@ -34,7 +34,7 @@ Sätter blocktillståndet på en position, som vanillas `setBlock` gör med `fla
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 59 | 1.0 | region | `world_write` | `core` | versionstålig |
+| 59 | 1.0 | region, server | `world_write` | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_block_set(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t state, uint32_t flags);
@@ -55,7 +55,7 @@ Varje blocktillstånd i en låda, i ett anrop, varje block som `block_get` läse
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 60 | 1.0 | region | ingen | `core` | versionstålig |
+| 60 | 1.0 | region, server | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_blocks_read(uint64_t ctx, uint64_t world, const uint8_t* box_ptr, size_t box_len, uint8_t* out_ptr, size_t out_cap);
@@ -74,7 +74,7 @@ Sätter varje blocktillstånd i en låda, i ett anrop, vart och ett som `block_s
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 61 | 1.0 | region | `world_write` | `core` | versionstålig |
+| 61 | 1.0 | region, server | `world_write` | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_blocks_write(uint64_t ctx, uint64_t world, const uint8_t* box_ptr, size_t box_len, const uint8_t* states_ptr, size_t states_len, uint32_t flags);
@@ -95,7 +95,7 @@ En blockentitets NBT, som `/data get block` visar den.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 62 | 1.0 | region | ingen | `core` | versionstålig |
+| 62 | 1.0 | region, server | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_block_entity_nbt_read(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint8_t* out_ptr, size_t out_cap);
@@ -114,7 +114,7 @@ Slår ihop NBT med en blockentitet, som `/data merge block` gör, och synkar den
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 63 | 1.0 | region | `world_write` | `core` | versionstålig |
+| 63 | 1.0 | region, server | `world_write` | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_block_entity_nbt_merge(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, const uint8_t* nbt_ptr, size_t nbt_len);
@@ -134,7 +134,7 @@ En hel chunksektions blocktillstånd och biomer.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 64 | 1.0 | region | ingen | `core` | versionstålig |
+| 64 | 1.0 | region, server | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_chunk_section_read(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t section_y, int32_t chunk_z, uint8_t* out_ptr, size_t out_cap);
@@ -155,7 +155,7 @@ Ersätter en hel chunksektions blocktillstånd och biomer, belyser den på nytt 
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 65 | 1.0 | region | `world_write` | `core` | versionstålig |
+| 65 | 1.0 | region, server | `world_write` | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_chunk_section_write(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t section_y, int32_t chunk_z, const uint8_t* section_ptr, size_t section_len, uint32_t flags);
@@ -178,7 +178,7 @@ Chunken på chunkkoordinater, för chunkdata och chunkuppgifter.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 66 | 1.0 | region | ingen | `core` | versionstålig |
+| 66 | 1.0 | region, server | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_chunk_at(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z, uint64_t* out);
@@ -198,7 +198,7 @@ En chunks okomprimerade Anvil-NBT i filformat, i en tillfällig buffert.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 67 | 1.0 | region | ingen | `core` | versionstålig |
+| 67 | 1.0 | region, server | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_chunk_nbt_read(uint64_t ctx, uint64_t chunk, uint64_t* out);
@@ -216,7 +216,7 @@ Sätter den ej slumpade loot-tabellen och seeden för en inläst blockbehållare
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 165 | 1.0 | region | `world_write` | `core` | versionstålig |
+| 165 | 1.0 | region, server | `world_write` | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_container_set_loot_table(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, const uint8_t* table_ptr, size_t table_len, int64_t seed);
@@ -233,11 +233,11 @@ Returnerar 0 vid framgång.
 
 ## try_break_as_player
 
-Ställ ett block i kö för en senare tick. Prenumerera först på `player_mined` och `player_break_result`. Den senaste lyckade direkta brytningen i överlevnad godkänner förfrågningar i upp till 200 tickar. Servern kontrollerar den levande spelaren, världen, regionen, räckvidden, blocket och verktyget igen innan brytningen. En avvisad förfrågan bryter aldrig blocket. Med `mine_from_origin` godtas också ett mål utanför normal räckvidd inom högst 16 block från den ursprungliga brytningen i tre dimensioner. Följdbrytningar flyttar aldrig centrum och förnyar inte tidsgränsen.
+Ställ ett block i kö för en senare tick. Prenumerera först på `player_mined` och `player_break_result`. Den senaste lyckade direkta brytningen i överlevnad godkänner förfrågningar i upp till 200 tickar. Servern kontrollerar den levande spelaren, världen, regionen, räckvidden, blocket och verktyget igen innan brytningen. En avvisad förfrågan bryter aldrig blocket. Med `mine_from_origin` godtas också ett mål utanför normal räckvidd inom högst 16 block från den ursprungliga brytningen i tre dimensioner, eller så långt serverägaren har angett för pluginen. Följdbrytningar flyttar aldrig centrum och förnyar inte tidsgränsen.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 205 | 1.2 | region | `mine_as_player` | `core` | versionstålig |
+| 205 | 1.2 | region, server | `mine_as_player` | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_try_break_as_player(uint64_t ctx, uint64_t player, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t expected, int64_t origin, int64_t* out);
@@ -259,7 +259,7 @@ Läser ett block i en publicerad världs färdiga chunk, även utanför den anro
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 224 | 1.5 | region, global | ingen | `core` | versionstålig |
+| 224 | 1.5 | region, global, server | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_terrain_block_get(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t* out);
@@ -278,7 +278,7 @@ Speglar en låda med blocktillstånd och vrider den sedan. Positioner och tillst
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 239 | 1.6 | region | ingen | `core` | versionstålig |
+| 239 | 1.6 | region, server | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_blocks_transform(uint64_t ctx, const uint8_t* box_ptr, size_t box_len, const uint8_t* states_ptr, size_t states_len, uint32_t mirror, uint32_t rotation, uint8_t* out_ptr, size_t out_cap);
@@ -299,7 +299,7 @@ Ställ 1 till 1024 distinkta block i kö i ordning efter en direkt brytning i ö
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 244 | 1.6 | region | `mine_as_player` | `core` | versionstålig |
+| 244 | 1.6 | region, server | `mine_as_player` | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_break_blocks_as_player(uint64_t ctx, uint64_t player, uint64_t world, int64_t origin, const uint8_t* targets_ptr, size_t targets_len, int32_t reserve, int64_t* out);
@@ -321,7 +321,7 @@ Med start nästa tick, läs upp till 64 avgjorda resultat i ordning. Gå framåt
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 245 | 1.6 | region, global | `mine_as_player` | `core` | versionstålig |
+| 245 | 1.6 | region, global, server | `mine_as_player` | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_break_batch_result(uint64_t ctx, int64_t ticket, int32_t offset, uint8_t* out_ptr, size_t out_cap);
@@ -340,7 +340,7 @@ Köar ett naturligt tick för löv med persistent=false och avstånd 7. Samma ko
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 277 | 1.19 | region | `world_write` | `core` | versionstålig |
+| 277 | 1.19 | region, server | `world_write` | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_block_decay_leaves(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t state);

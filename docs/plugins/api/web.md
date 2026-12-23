@@ -15,7 +15,7 @@ From now on, web requests under `path` go to the program at `address`, off the t
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 278 | 1.20 | global | `web` | `web` | version-resilient |
+| 301 | 1.21 | global, server | `web` | `web` | version-resilient |
 
 ```c
 int32_t calcite_v1_web_route(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, const uint8_t* address_ptr, size_t address_len);
@@ -34,7 +34,7 @@ The address where a player's browser finds one of this plugin's pages. It is `pl
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 279 | 1.20 | region, global, net | `web` | `web` | version-resilient |
+| 302 | 1.21 | region, global, net, server | `web` | `web` | version-resilient |
 
 ```c
 int32_t calcite_v1_web_url(uint64_t ctx, uint64_t connection, const uint8_t* path_ptr, size_t path_len, uint8_t* out_ptr, size_t out_cap);
