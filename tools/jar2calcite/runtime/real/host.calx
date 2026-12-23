@@ -1,11 +1,11 @@
 module jrt.host
 
-import calcite.{AbiError, AsyncOp, BlockPos, CAP_DATA_FOLDER, Connection, Entity, EntitySnapshot, ExperienceStatus, HEIGHTMAP_MOTION_BLOCKING, LOG_LEVEL_ERROR, LOG_LEVEL_INFO, LOG_LEVEL_WARN, Location, PERMISSION_DEFAULT_EVERYONE, PERMISSION_DEFAULT_NOBODY, PERMISSION_DEFAULT_NOT_OP, PERMISSION_DEFAULT_OP_LEVEL_1, Player, RegistryEntry, STATUS_BAD_HANDLE, STATUS_NOT_FOUND, STATUS_DENIED, STATUS_STALE_HANDLE, STATUS_WRONG_SCOPE, ServerCtx, VIRTUAL_KIND_BOSS_BAR, VIRTUAL_KIND_SCOREBOARD, VIRTUAL_KIND_TAB_LIST, Vec3, World, Abilities as ServerAbilities, Uuid as ServerUuid}
+import calcite.{AbiError, AsyncOp, BlockPos, CAP_DATA_FOLDER, Connection, Entity, EntitySnapshot, ExperienceStatus, HEIGHTMAP_MOTION_BLOCKING, LOG_LEVEL_ERROR, LOG_LEVEL_INFO, LOG_LEVEL_WARN, Location, PERMISSION_DEFAULT_EVERYONE, PERMISSION_DEFAULT_NOBODY, PERMISSION_DEFAULT_NOT_OP, PERMISSION_DEFAULT_OP_LEVEL_1, Player, RegistryEntry, SOCKET_KIND_TCP, STATUS_BAD_HANDLE, STATUS_NOT_FOUND, STATUS_DENIED, STATUS_STALE_HANDLE, STATUS_WRONG_SCOPE, ServerCtx, VIRTUAL_KIND_BOSS_BAR, VIRTUAL_KIND_SCOREBOARD, VIRTUAL_KIND_TAB_LIST, Vec3, World, Abilities as ServerAbilities, Uuid as ServerUuid}
 import calcite.abi
 import calcite.kit.{IoResult, Request, arg_spec, command_spec, from_bytes, to_bytes}
 import jrt.access_lists.{OPERATORS, changed, whose}
 import jrt.bag_host.{BagHost}
-import jrt.outside.{Abilities, Border, CommandSpec, EntityInfo, Experience, FileError, FileInfo, Granted, Place, SqlAsk, TitleTimes, Uuid, WorldInfo}
+import jrt.outside.{Abilities, Border, CommandSpec, EntityInfo, Experience, FileError, FileInfo, Granted, LineNews, Place, SqlAsk, TitleTimes, Uuid, WorldInfo}
 import jrt.waits.{HttpAnswer, HttpAsk, HttpFailure, HttpHeader, HttpResult}
 import jrt.wire.{component_bytes}
 import std.nbt.{Tag}
@@ -19,6 +19,8 @@ import std.nbt.{Tag}
 
 /// What the answer to a request comes back to.
 pub const HTTP_CALLBACK: u32 = 1
+/// What the server calls with news of a line to another machine.
+pub const LINE_CALLBACK: u32 = 2
 
 /// The file bStats reads its settings from, in a folder every plugin with bStats shares. The plugin
 /// can't reach that folder, and this answers in its place: bStats is off. Its report describes the
@@ -92,6 +94,8 @@ pub struct Host {
     own_lines: List<String> = []
     /// What came of each request, by its number. One that never started has a number below zero.
     answers: Map<i64, HttpResult> = Map()
+    /// What came over each line to another machine that nobody has heard yet.
+    lines: Map<i64, List<LineNews>> = Map()
     never_started: i64 = 0
     /// How long each player's titles last, once the plugin has said.
     titles: Map<(i64, i64), TitleTimes> = Map()
@@ -176,6 +180,27 @@ impl Host {
             err(e) => HttpResult.Failed(HttpFailure.Failed(String(e.name()))),
         }
         self.answers.insert(i64.wrap(op), result)
+    }
+
+    /// Takes what came over a line.
+    pub fn take_line(mut self, op: u64) {
+        let news = match self.ctx().async_result(AsyncOp { raw: op }) {
+            ok(bytes) => match IoResult.read(bytes) {
+                ok(r) => if not r.ok {
+                    LineNews.Gone(r.error.copy())
+                } else if r.data.is_empty() {
+                    LineNews.Open
+                } else {
+                    LineNews.Bytes(r.data.copy())
+                },
+                err(why) => LineNews.Gone(why),
+            },
+            err(e) => LineNews.Gone(String(e.name())),
+        }
+        // One that the plugin has closed is forgotten.
+        if let all = mut self.lines.find(i64.wrap(op)) {
+            all.push(news)
+        }
     }
 
     pub fn world_of(self, raw: u64) -> String? {
@@ -603,6 +628,52 @@ impl Host {
 
     pub fn http_result(mut self, id: i64) -> HttpResult {
         return self.answers.remove(id) ?? HttpResult.Waiting
+    }
+
+    // Lines to other machines.
+
+    pub fn line_open(mut self, address: String) -> i64 {
+        match self.ctx().async_socket(SOCKET_KIND_TCP, address, LINE_CALLBACK) {
+            ok(op) => {
+                self.lines.insert(i64.wrap(op.raw), [])
+                return i64.wrap(op.raw)
+            },
+            err(e) => {
+                self.never_started -= 1
+                self.lines.insert(self.never_started, [LineNews.Gone("the server refused to connect: {e.name()}")])
+                return self.never_started
+            },
+        }
+    }
+
+    pub fn line_say(mut self, id: i64, bytes: List<u8>) {
+        if id < 0 {
+            return
+        }
+        if let err(e) = self.ctx().async_send(AsyncOp { raw: u64.wrap(id) }, bytes) {
+            if let all = mut self.lines.find(id) {
+                all.push(LineNews.Gone("the server refused to send: {e.name()}"))
+            }
+        }
+    }
+
+    pub fn line_has_news(self, id: i64) -> bool {
+        let all = self.lines.find(id) else return true
+        return not all.is_empty()
+    }
+
+    pub fn line_news(mut self, id: i64) -> LineNews {
+        let all = mut self.lines.find(id) else return LineNews.Gone("it's closed")
+        return if all.is_empty() { LineNews.Nothing } else { all.remove(0) }
+    }
+
+    pub fn line_close(mut self, id: i64) {
+        if self.lines.remove(id) != none and id >= 0 {
+            // It may have closed from the other end already.
+            if let err(_) = self.ctx().async_cancel(AsyncOp { raw: u64.wrap(id) }) {
+                return
+            }
+        }
     }
 
     // The server.

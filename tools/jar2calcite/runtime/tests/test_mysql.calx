@@ -1,0 +1,644 @@
+// MySQL's driver against a server that this plays: `jrt/host.calx` calls `server` with what the plugin
+// says on each line.
+import code.{start}
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.big_decimal
+import jrt.charsets.{new_byte_array}
+import jrt.classes.{BIG_DECIMAL, MYSQL_DRIVER, MYSQL_SOURCE, PACKAGE, PROPERTIES, SQLEXCEPTION, THREAD, TIMESTAMP}
+import jrt.hashes.{HashKind}
+import jrt.host.{FakeLine}
+import jrt.jobs.{run_due}
+import jrt.mysql
+import jrt.mysql_asks as asks
+import jrt.mysql_facts as facts
+import jrt.mysql_parts.{first_word, quoted, split}
+import jrt.mysql_rows as rows
+import jrt.mysql_talk.{BLOB, DATE, DATE_TIME, DECIMAL, DOUBLE, LONG, LONG_LONG, TIME, TIMESTAMP as STAMP, TINY, VAR_STRING, YEAR}
+import jrt.object.{box_int, text_of}
+import jrt.old_dates.{stamp_of_text}
+import jrt.outside.{LineNews}
+import jrt.properties
+import jrt.sql.{get_code, get_counts, get_state}
+import jrt.threads.{thread_init_both, thread_run, thread_start}
+import jrt.throwable.{get_cause}
+import jrt.vm.{MESSAGE, Vm}
+import std.bytes.{put_u32_le, u32_le}
+import std.memory.{Global}
+
+fn main() {
+    texts()
+    var vm = start()
+    vm.classes[usize.wrap(PACKAGE)].refs = 12
+    vm.hooks.run = job
+    vm.pausable = vm.hooks
+    let world = vm.new_object(PACKAGE)
+    unsafe { Global.put(Told { world: world, lines: [] }) }
+    vm.host.other_end = some(server)
+    let name = t(mut vm, "asks")
+    let thread = vm.new_object(THREAD)
+    thread_init_both(mut vm, thread, world, name)!
+    thread_start(mut vm, thread)!
+    for _ in 0..400 {
+        vm.host.clock += 50
+        let now = vm.host.now_millis()
+        run_due(mut vm, now)
+    }
+    let told = unsafe { Global<Told>.take() }!
+    is(told.lines.join("\n"), WANTED, "all of it")
+    println("mysql: all passed")
+}
+
+// What came of each step, for the end.
+struct Told {
+    world: Ref
+    lines: List<String>
+}
+
+fn tell(line: String) {
+    println(line)
+    var told = unsafe { Global<Told>.take() }!
+    told.lines.push(line.copy())
+    unsafe { Global.put(told) }
+}
+
+fn is(got: String, want: str, why: str) {
+    if got == want {
+        return
+    }
+    let ours = got.split("\n")
+    let theirs = String(want).split("\n")
+    for i in 0..ours.len().max(theirs.len()) {
+        let a = if i < ours.len() { ours[i].copy() } else { "nothing" }
+        let b = if i < theirs.len() { theirs[i].copy() } else { "nothing" }
+        if a != b {
+            println("{i}: got    {a}\n{i}: wanted {b}")
+        }
+    }
+    panic("{why} isn't as it should be")
+}
+
+fn t(vm: mut Vm, text: str) -> Ref {
+    return vm.new_text(String(text))
+}
+
+// Texts of statements.
+fn texts() {
+    is(split("select '?', \"?\", `?`, ? -- ?\n, /* ? */ ?", false).join("|"), "select '?', \"?\", `?`, | -- ?\n, /* ? */ |", "what's a parameter")
+    is(split("a = 'it\\'s ?' and b = ?", false).join("|"), "a = 'it\\'s ?' and b = |", "with a backslash")
+    is(split("a = '\\' and b = ?", true).join("|"), "a = '\\' and b = |", "with one that's only itself")
+    is(quoted("it's \\ a\nline\u{0}", false), "'it''s \\\\ a\\nline\\0'", "a text")
+    is(quoted("it's \\", true), "'it''s \\'", "a text where a backslash is only itself")
+    is(first_word("  /* hi */ -- there\n (select 1)"), "SELECT", "the first word")
+}
+
+// The plugin's thread. Each step has at most one question to the server, and is done again after a wait.
+fn job(vm: mut Vm, o: Ref) ! Thrown {
+    if vm.is_a(o, THREAD) {
+        try thread_run(mut vm, o)
+        return
+    }
+    var at: i64 = 0
+    if let f = vm.back_to(1) {
+        at = f.prims[0]
+    }
+    while at < STEPS {
+        if let err(e) = step(mut vm, o, at) {
+            if e == Thrown.Waiting {
+                fail vm.leave(e, 1, [], [at])
+            }
+            let thrown = try vm.landed(e)
+            let line = shown_error(vm, thrown)
+            tell(line)
+        }
+        at += 1
+    }
+}
+
+fn shown_error(vm: Vm, e: Ref) -> String {
+    let class = vm.class_name(vm.class_at(e))
+    let short = class[(class.find_last(".") ?? 0) + 1..].copy()
+    let message = vm.peek_r(e, MESSAGE)
+    let words = if message == NULL { String("null") } else { vm.text(message)!.replace("\n", "/") }
+    if not vm.is_a(e, SQLEXCEPTION) {
+        return "{class}: {words}"
+    }
+    let state = get_state(vm, e)!
+    let shown = if state == NULL { String("null") } else { vm.text(state)! }
+    return "{short}: {words} {shown} {get_code(vm, e)!}"
+}
+
+// The world's references: the connections, a statement, and a result.
+const MAIN: usize = 0
+const STATEMENT: usize = 2
+const RESULT: usize = 3
+const PREPARED: usize = 4
+const POINT: usize = 5
+const DRIVER: usize = 6
+
+fn info(vm: mut Vm, user: str, password: str) -> Ref {
+    let all = vm.new_object(PROPERTIES)
+    properties.init(mut vm, all)!
+    for (key, value) in [("user", user), ("password", password)] {
+        let k = t(mut vm, key)
+        let v = t(mut vm, value)
+        _ = properties.set_property(mut vm, all, k, v)!
+    }
+    return all
+}
+
+fn connect(vm: mut Vm, w: Ref, address: str, user: str, password: str) -> Ref ! Thrown {
+    let driver = vm.peek_r(w, DRIVER)
+    let url = t(mut vm, address)
+    let all = info(mut vm, user, password)
+    return try mysql.connect(mut vm, driver, url, all)
+}
+
+// A result's columns and rows as `getObject` gives them.
+fn show(vm: mut Vm, r: Ref) -> String ! Thrown {
+    let m = try rows.get_facts(mut vm, r)
+    let count = try rows.column_count(vm, m)
+    var out: List<String> = []
+    for i in 1..count + 1 {
+        let label = try rows.label(mut vm, m, i)
+        let kind = try rows.type_name(mut vm, m, i)
+        out.push("{vm.text(label)!}:{vm.text(kind)!}/{try rows.sql_type(mut vm, m, i)}")
+    }
+    var text = "[{out.join(", ")}]"
+    while try rows.next(mut vm, r) {
+        var cells: List<String> = []
+        for i in 1..count + 1 {
+            let v = try rows.get_object(mut vm, r, i)
+            if v == NULL {
+                cells.push("null")
+                continue
+            }
+            let class = vm.class_name(vm.class_at(v))
+            let shown = try text_of(mut vm, v)
+            cells.push(if class == "[B" { "bytes" } else { "{class[(class.find_last(".") ?? 0) + 1..]} {shown}" })
+        }
+        text.push_str(" [{cells.join(", ")}]")
+    }
+    return text
+}
+
+fn step(vm: mut Vm, w: Ref, at: i64) ! Thrown {
+    let c = vm.peek_r(w, MAIN)
+    let s = vm.peek_r(w, STATEMENT)
+    let r = vm.peek_r(w, RESULT)
+    let p = vm.peek_r(w, PREPARED)
+    match at {
+        0 => {
+            let driver = vm.new_object(MYSQL_DRIVER)
+            vm.put_r(w, DRIVER, driver)
+            let other = t(mut vm, "jdbc:sqlite:x.db")
+            let none_of_its = try mysql.connect(mut vm, driver, other, NULL)
+            tell("another's address: {none_of_its == NULL}")
+        },
+        1 => _ = try connect(mut vm, w, "jdbc:mysql://nobody:3306/homes", "me", "secret"),
+        40 => _ = try connect(mut vm, w, "jdbc:mysql://native/homes?sslMode=VERIFY_CA", "me", "secret"),
+        41 => _ = try connect(mut vm, w, "jdbc:mysql://stranger/homes?useSSL=false", "me", "secret"),
+        2 => _ = try connect(mut vm, w, "jdbc:mysql://native:3307/homes", "me", "wrong"),
+        3 => {
+            let made = try connect(mut vm, w, "jdbc:mysql://native:3307/homes?useSSL=false&characterEncoding=utf8", "me", "secret")
+            vm.put_r(w, MAIN, made)
+            let st = try mysql.statement(mut vm, made)
+            vm.put_r(w, STATEMENT, st)
+            tell("connected with a native password")
+        },
+        4 => {
+            _ = try connect(mut vm, w, "jdbc:mysql://caching/homes", "me", "secret")
+            tell("connected with a cached one")
+        },
+        5 => {
+            _ = try connect(mut vm, w, "jdbc:mysql://switching/homes", "me", "secret")
+            tell("connected once it was asked another way")
+        },
+        6 => {
+            let sql = t(mut vm, "select * from kinds")
+            let found = try asks.query(mut vm, s, sql)
+            vm.put_r(w, RESULT, found)
+            let text = try show(mut vm, found)
+            tell(text)
+        },
+        7 => {
+            // The same result again, by other types. It only goes on.
+            _ = try rows.previous(mut vm, r)
+        },
+        8 => {
+            let sql = t(mut vm, "select * from kinds")
+            let found = try asks.query(mut vm, s, sql)
+            _ = try rows.next(mut vm, found)
+            let id = t(mut vm, "ID")
+            let small = t(mut vm, "small")
+            let when = t(mut vm, "at")
+            let name = t(mut vm, "name")
+            let n = try rows.get_int_of(mut vm, found, id)
+            let l = try rows.get_long_of(mut vm, found, id)
+            let yes = try rows.get_boolean_of(mut vm, found, small)
+            let stamp = try rows.get_stamp_of(mut vm, found, when)
+            let day = try rows.get_date_of(mut vm, found, when)
+            let time = try rows.get_time_of(mut vm, found, when)
+            let text = try rows.get_string_of(mut vm, found, when)
+            let class = vm.class_object(TIMESTAMP)
+            let same = try rows.get_as_of(mut vm, found, when, class)
+            tell("{n} {l} {yes} {text_of(mut vm, stamp)!} {text_of(mut vm, day)!} {text_of(mut vm, time)!} {vm.text(text)!} {text_of(mut vm, same)! == text_of(mut vm, stamp)!}")
+            _ = try rows.get_int_of(mut vm, found, name)
+        },
+        9 => {
+            let found = vm.peek_r(s, 1)
+            let missing = t(mut vm, "nowhere")
+            _ = try rows.find(mut vm, found, missing)
+        },
+        10 => {
+            let found = vm.peek_r(s, 1)
+            _ = try rows.get_string(mut vm, found, 99)
+        },
+        11 => {
+            let sql = t(mut vm, "update homes set x = 1")
+            tell("changed {try asks.update(mut vm, s, sql)}, {try asks.get_count(vm, s)}")
+        },
+        12 => {
+            let sql = t(mut vm, "select * from homes")
+            _ = try asks.update(mut vm, s, sql)
+        },
+        13 => {
+            let sql = t(mut vm, "drop table homes")
+            _ = try asks.query(mut vm, s, sql)
+        },
+        14 => {
+            let sql = t(mut vm, "nonsense")
+            _ = try asks.execute(mut vm, s, sql)
+        },
+        15 => {
+            let sql = t(mut vm, "insert into homes values (1)")
+            _ = try asks.update(mut vm, s, sql)
+        },
+        16 => {
+            let sql = t(mut vm, "insert into homes values ('far too long')")
+            _ = try asks.update(mut vm, s, sql)
+        },
+        17 => {
+            let sql = t(mut vm, "deadlock")
+            _ = try asks.execute(mut vm, s, sql)
+        },
+        18 => {
+            let sql = t(mut vm, "insert into homes (name, x, y, at, data, d, b) values (?, ?, ?, ?, ?, ?, ?)")
+            let made = try mysql.prepare_for_keys(mut vm, c, sql, 1)
+            vm.put_r(w, PREPARED, made)
+            tell("{text_of(mut vm, made)!}")
+            _ = try asks.run_prepared(mut vm, made)
+        },
+        19 => {
+            let name = t(mut vm, "it's \\ here?")
+            let day = t(mut vm, "2024-02-29 12:30:00.5")
+            let bytes = new_byte_array(mut vm, [0, 255])
+            let stamp = try stamp_of_text(mut vm, day)
+            let text = t(mut vm, "12.50")
+            let decimal = vm.new_object(BIG_DECIMAL)
+            try big_decimal.init(mut vm, decimal, text)
+            let seven = box_int(mut vm, 7)
+            try asks.set_string(mut vm, p, 1, name)
+            try asks.set_object(mut vm, p, 2, seven)
+            try asks.set_double(mut vm, p, 3, 1.5)
+            try asks.set_stamp(mut vm, p, 4, stamp)
+            try asks.set_bytes(mut vm, p, 5, bytes)
+            try asks.set_decimal(mut vm, p, 6, decimal)
+            try asks.set_boolean(mut vm, p, 7, true)
+            tell(text_of(mut vm, p)!)
+            tell("changed {try asks.update_prepared(mut vm, p)}")
+        },
+        20 => {
+            let keys = try asks.get_keys(mut vm, p)
+            let text = try show(mut vm, keys)
+            tell(text)
+            let null_of_its = t(mut vm, "x")
+            try asks.set_string(mut vm, p, 8, null_of_its)
+        },
+        21 => {
+            let sql = t(mut vm, "insert into batch values (?)")
+            let made = try mysql.prepare(mut vm, c, sql)
+            vm.put_r(w, PREPARED, made)
+            for i in 0..3 {
+                try asks.set_int(mut vm, made, 1, i)
+                try asks.add_prepared(mut vm, made)
+            }
+        },
+        22 => {
+            let counts = try asks.run_batch(mut vm, p)
+            tell("a batch: {numbers(vm, counts)}")
+        },
+        23 => {
+            for i in [1, 13, 2] {
+                try asks.set_int(mut vm, p, 1, i)
+                try asks.add_prepared(mut vm, p)
+            }
+        },
+        24 => {
+            if let err(e) = asks.run_batch(mut vm, p) {
+                if e == Thrown.Waiting {
+                    fail e
+                }
+                let thrown = try vm.landed(e)
+                let counts = try get_counts(mut vm, thrown)
+                let cause = try get_cause(vm, thrown)
+                let line = shown_error(vm, thrown)
+                let inner = shown_error(vm, cause)
+                tell("{line} {numbers(vm, counts)}, by {inner}")
+            }
+        },
+        25 => try mysql.commit(mut vm, c),
+        26 => {
+            try mysql.set_commits_itself(mut vm, c, false)
+            tell("commits itself: {try mysql.commits_itself(mut vm, c)}")
+        },
+        27 => {
+            let point = try mysql.save(mut vm, c)
+            vm.put_r(w, POINT, point)
+        },
+        28 => {
+            let point = vm.peek_r(w, POINT)
+            try mysql.rollback_to(mut vm, c, point)
+            tell("back at {try mysql.get_save_number(mut vm, point)}")
+        },
+        29 => try mysql.commit(mut vm, c),
+        30 => tell("isolation {try mysql.get_isolation(mut vm, c)}"),
+        31 => {
+            let m = try mysql.facts(mut vm, c)
+            let name = t(mut vm, "hom%")
+            let found = try facts.tables(mut vm, m, NULL, NULL, name, NULL)
+            tell(show(mut vm, found)!)
+        },
+        32 => tell("valid: {try mysql.is_valid(mut vm, c, 2)}"),
+        33 => {
+            let name = t(mut vm, "other")
+            try mysql.set_catalog(mut vm, c, name)
+            let now = try mysql.get_catalog(vm, c)
+            tell("uses {vm.text(now)!}")
+        },
+        34 => {
+            let sql = t(mut vm, "select 1; select 2")
+            tell("{try asks.execute(mut vm, s, sql)}")
+            let first = try asks.get_result(vm, s)
+            tell(show(mut vm, first)!)
+            tell("{try asks.get_more(mut vm, s)}")
+            let second = try asks.get_result(vm, s)
+            tell(show(mut vm, second)!)
+            tell("{try asks.get_more(mut vm, s)} {try asks.get_count(vm, s)}")
+        },
+        35 => {
+            let sql = t(mut vm, "hang up")
+            _ = try asks.execute(mut vm, s, sql)
+        },
+        36 => {
+            let sql = t(mut vm, "select 1")
+            _ = try asks.query(mut vm, s, sql)
+        },
+        37 => {
+            tell("closed: {try mysql.is_closed(vm, c)}, valid: {try mysql.is_valid(mut vm, c, 2)}")
+            _ = try mysql.statement(mut vm, c)
+        },
+        38 => {
+            let source = vm.new_object(MYSQL_SOURCE)
+            try mysql.source_init(mut vm, source)
+            let server_name = t(mut vm, "native")
+            let database = t(mut vm, "homes")
+            let user = t(mut vm, "me")
+            let password = t(mut vm, "secret")
+            try mysql.set_source_server(mut vm, source, server_name)
+            try mysql.set_source_database(mut vm, source, database)
+            try mysql.set_source_user(mut vm, source, user)
+            try mysql.set_source_password(mut vm, source, password)
+            let made = try mysql.source_connect(mut vm, source)
+            vm.put_r(w, MAIN, made)
+            let url = try mysql.facts_address(vm, try mysql.facts(mut vm, made))
+            tell("connected to {vm.text(url)!}")
+        },
+        _ => {
+            try mysql.close(mut vm, c)
+            tell("closed: {try mysql.is_closed(vm, c)}")
+        },
+    }
+}
+
+const STEPS: i64 = 42
+
+const WANTED: str = "to be written"
+
+fn numbers(vm: Vm, a: Ref) -> String {
+    if let Ints(xs) = vm.objects[a.page()].value[a.slot()].data {
+        return "{xs}"
+    }
+    return "none"
+}
+
+// The server.
+
+fn packet(count: u8, body: List<u8>) -> List<u8> {
+    var out: List<u8> = [u8.wrap(body.len()), u8.wrap(body.len() >> 8), u8.wrap(body.len() >> 16), count]
+    out.extend(body)
+    return out
+}
+
+fn ended(text: String) -> List<u8> {
+    var out = text.to_bytes()
+    out.push(0)
+    return out
+}
+
+fn sized(text: String) -> List<u8> {
+    var out: List<u8> = [u8.wrap(text.len())]
+    out.extend(text.to_bytes())
+    return out
+}
+
+const CHALLENGE: str = "abcdefghijklmnopqrst"
+
+fn greeting(plugin: str, version: str) -> List<u8> {
+    let challenge = CHALLENGE.to_bytes()
+    var out: List<u8> = [10]
+    out.extend(ended(String(version)))
+    out.extend([42, 0, 0, 0])
+    out.extend(challenge[..8])
+    out.push(0)
+    // Everything it can but TLS, with the state after the first half.
+    out.extend([0xFF, 0xF7, 45, 2, 0, 0xFF, 0x81, 21])
+    for _ in 0..10 {
+        out.push(0)
+    }
+    out.extend(challenge[8..])
+    out.push(0)
+    out.extend(ended(String(plugin)))
+    return packet(0, out)
+}
+
+fn done(count: u8, changed: u8, id: u8, state: u8) -> List<u8> {
+    return packet(count, [0, changed, id, state, 0, 0, 0])
+}
+
+fn failed(count: u8, code: i32, state: str, words: String) -> List<u8> {
+    var out: List<u8> = [0xFF, u8.wrap(code), u8.wrap(code >> 8), b'#']
+    out.extend(state.to_bytes())
+    out.extend(words.to_bytes())
+    return packet(count, out)
+}
+
+fn result(columns: List<(str, u8, u32, u32, u8)>, all: List<List<str?>>, state: u8) -> List<u8> {
+    var count: u8 = 1
+    var out = packet(count, [u8.wrap(columns.len())])
+    for (name, kind, length, flags, charset) in columns {
+        count += 1
+        var c: List<u8> = []
+        for text in ["def", "homes", "k", "kinds", name, name] {
+            c.extend(sized(String(text)))
+        }
+        c.extend([12, charset, 0])
+        put_u32_le(mut c, length)
+        c.extend([kind, u8.wrap(flags), u8.wrap(flags >> 8), 0, 0, 0])
+        out.extend(packet(count, c))
+    }
+    count += 1
+    out.extend(packet(count, [0xFE, 0, 0, state, 0]))
+    for row in all {
+        count += 1
+        var body: List<u8> = []
+        for cell in row {
+            if let text = cell {
+                body.extend(sized(String(text)))
+            } else {
+                body.push(0xFB)
+            }
+        }
+        out.extend(packet(count, body))
+    }
+    count += 1
+    out.extend(packet(count, [0xFE, 0, 0, state, 0]))
+    return out
+}
+
+// Whether a proof shows the password, by what the server keeps of it: a hash of its hash.
+fn proves(plugin: str, said: List<u8>, password: str) -> bool {
+    let kind = if plugin == "caching_sha2_password" { HashKind.Sha256 } else { HashKind.Sha1 }
+    let kept = kind.digest(kind.digest(password.to_bytes()))
+    var mixed = CHALLENGE.to_bytes()
+    if plugin == "caching_sha2_password" {
+        mixed = kept.copy()
+        mixed.extend(CHALLENGE.to_bytes())
+    } else {
+        mixed.extend(kept)
+    }
+    let mask = kind.digest(mixed)
+    if said.len() != mask.len() {
+        return false
+    }
+    var once: List<u8> = []
+    for (i, b) in said.enumerate() {
+        once.push(b ^ mask[i])
+    }
+    return kind.digest(once) == kept
+}
+
+fn server(l: mut FakeLine) {
+    let host = l.address[..l.address.find(":") ?? 0].copy()
+    if host == "nobody" {
+        l.news.push(LineNews.Gone("Connection refused"))
+        return
+    }
+    if l.said.is_empty() {
+        l.news.push(LineNews.Open)
+        l.news.push(LineNews.Bytes(greeting(if host == "native" { "mysql_native_password" } else { "caching_sha2_password" }, "8.0.36")))
+        return
+    }
+    while l.said.len() >= 4 {
+        let len = usize(u32_le(l.said, 0) & 0xFFFFFF)
+        let count = l.said[3]
+        let body = l.said[4..4 + len].copy()
+        l.said = l.said[4 + len..].copy()
+        if count == 0 {
+            asked(mut l, body)
+            continue
+        }
+        // Logging in: past the numbers there are the user, the proof, the database and the plugin's name.
+        var proof = body.copy()
+        if count == 1 {
+            let user_ends = 32 + (body[32..].position(|b| b == 0) ?? 0)
+            let size = usize(body[user_ends + 1])
+            proof = body[user_ends + 2..user_ends + 2 + size].copy()
+        }
+        if host == "switching" and count == 1 {
+            var other: List<u8> = [0xFE]
+            other.extend(ended("mysql_native_password"))
+            other.extend(ended(String(CHALLENGE)))
+            l.news.push(LineNews.Bytes(packet(2, other)))
+            continue
+        }
+        let plugin = if host == "caching" or host == "stranger" { "caching_sha2_password" } else { "mysql_native_password" }
+        if not proves(plugin, proof, "secret") {
+            l.news.push(LineNews.Bytes(failed(count + 1, 1045, "28000", "Access denied for user 'me'@'localhost' (using password: YES)")))
+        } else if host == "stranger" {
+            l.news.push(LineNews.Bytes(packet(2, [1, 4])))
+        } else if host == "caching" {
+            l.news.push(LineNews.Bytes(packet(2, [1, 3])))
+            l.news.push(LineNews.Bytes(done(3, 0, 0, 2)))
+        } else {
+            l.news.push(LineNews.Bytes(done(count + 1, 0, 0, 2)))
+        }
+    }
+}
+
+fn asked(l: mut FakeLine, body: List<u8>) {
+    let text = String.from_utf8(body[1..].copy())!
+    var out: List<u8> = []
+    match body[0] {
+        1 => return,
+        2 | 14 => out = done(1, 0, 0, 2),
+        _ => match text {
+            "select * from kinds" => out = result(kinds(), [
+                [some("7"), some("1"), some("12.50"), some("2.5"), some("18446744073709551615"), some("Notch"), some("2024-02-29 12:30:00"), some("2024-02-29 12:30:00.250000"), some("2024-02-29"), some("23:59:59"), some("2024"), some("\u{1}\u{2}")],
+                [some("8"), none, none, none, none, none, none, none, none, none, none, none],
+            ], 2),
+            "update homes set x = 1" => out = done(1, 3, 0, 2),
+            "insert into homes values (1)" => out = failed(1, 1062, "23000", "Duplicate entry '1' for key 'PRIMARY'"),
+            "insert into homes values ('far too long')" => out = failed(1, 1406, "22001", "Data too long for column 'name' at row 1"),
+            "deadlock" => out = failed(1, 1213, "40001", "Deadlock found when trying to get lock; try restarting transaction"),
+            "insert into batch values (13)" => out = failed(1, 1062, "23000", "Duplicate entry '13' for key 'PRIMARY'"),
+            "SELECT @@session.transaction_isolation" => out = result([("i", VAR_STRING, 60, 0, 45)], [[some("REPEATABLE-READ")]], 2),
+            "select 1; select 2" => {
+                // The first says that another follows.
+                out = result([("1", LONG_LONG, 1, 1, 63)], [[some("1")]], 10)
+                out.extend(result([("2", LONG_LONG, 1, 1, 63)], [[some("2")]], 2))
+            },
+            "hang up" => {
+                l.news.push(LineNews.Gone("the other end closed it"))
+                return
+            },
+            "SAVEPOINT `SP_1`" | "ROLLBACK TO SAVEPOINT `SP_1`" | "COMMIT" | "SET autocommit=0" => {
+                tell("  the server hears {text}")
+                out = done(1, 0, 0, 2)
+            },
+            _ => {
+                if text.starts_with("insert into homes (") {
+                    tell("  the server hears {text}")
+                    out = done(1, 1, 9, 2)
+                } else if text.starts_with("insert into batch") {
+                    out = done(1, 1, 0, 2)
+                } else if text.contains("INFORMATION_SCHEMA.TABLES") {
+                    assert(text.contains(" WHERE TRUE AND TABLE_NAME LIKE 'hom%' ORDER BY "), text)
+                    out = result([("TABLE_CAT", VAR_STRING, 256, 1, 45), ("TABLE_NAME", VAR_STRING, 256, 1, 45)], [[some("homes"), some("homes")]], 2)
+                } else {
+                    out = failed(1, 1064, "42000", "You have an error in your SQL syntax near '{text}' at line 1")
+                }
+            },
+        },
+    }
+    // The network doesn't keep to packets.
+    let half = out.len() / 2
+    l.news.push(LineNews.Bytes(out[..half].copy()))
+    l.news.push(LineNews.Bytes(out[half..].copy()))
+}
+
+fn kinds() -> List<(str, u8, u32, u32, u8)> {
+    return [
+        ("id", LONG, 11, 515, 63), ("small", TINY, 1, 0, 63), ("price", DECIMAL, 12, 0, 63), ("d", DOUBLE, 22, 0, 63), ("big", LONG_LONG, 20, 32, 63), ("name", VAR_STRING, 64, 0, 45), ("at", DATE_TIME, 19, 0, 63),
+        ("seen", STAMP, 26, 0, 63), ("day", DATE, 10, 0, 63), ("clock", TIME, 10, 0, 63), ("y", YEAR, 4, 32, 63), ("data", BLOB, 65535, 144, 63),
+    ]
+}
