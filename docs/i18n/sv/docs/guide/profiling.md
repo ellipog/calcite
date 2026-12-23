@@ -65,6 +65,7 @@ Filen innehåller:
 - versionen, maskinen, minnet, trådarna, och de inställningar och spelregler som en profil har
 - hur lång tid tickarna tog, de senaste laggtopparna, entiteterna och de mest belastade chunkarna med koordinater, och varje plugins tid
 - de tre senaste kraschrapporterna från de senaste 30 dagarna
+- de tre senaste ögonblicksbilderna av en lång tick från de senaste 30 dagarna
 - loggens senaste varningar och fel, högst 500 rader, och de från loggen innan om servern startade för mindre än en halvtimme sedan
 - profilen, som går att öppna i visaren om du sparar den delen som en egen fil
 
@@ -125,6 +126,8 @@ Som vanilla varnar Calcite när tickloopen hamnar mer än `1 s + 20 * step` efte
 På grund av det fönstret på 300 tickar rapporterar en jämn överbelastning den samlade eftersläpningen över hela fönstret snarare än ett enskilt stopp: med i snitt 85 ms per tick tar 300 tickar ungefär 25,5 s verklig tid medan speltiden går fram 15 s, vilket ger en varning på cirka 10 500 ms (cirka 210 tickar) ungefär var 25:e sekund. Med `console-style=calcite` visar varningen fönstrets längd och den genomsnittliga ticktiden direkt (till exempel `10500 ms behind over the last 25 s (avg 85 ms/tick), skipping 210 ticks`). Använd `/mspt` eller `/profile spikes` för att skilja jämn överbelastning från enstaka stopp.
 
 Varningen säger också vad som tog tiden: den del av ticken som tog mest medan servern hamnade efter och dess andel, den längsta ticken, hur många chunkar som är laddade och hur mycket minne servern använder. Delen och den längsta ticken gäller högst de senaste 600 tickarna. I `logs/latest.log` och med `console-style=vanilla` är det en egen rad direkt efter vanillas, till exempel `Slowest part: entities, 62%. Worst tick: 412 ms. Loaded chunks: 2304. Memory: 3.10 GB`. Med `console-style=calcite` står det i slutet av samma rad. `The delay came between two ticks` betyder att det mesta av fördröjningen kom medan ingen tick kördes, till exempel för att maskinen var pausad.
+
+När en tick tar 5 sekunder eller mer och servern tar sig igenom den skriver Calcite också `debug/snapshots/stall-<time>.txt` och säger till i loggen. Filen har tiden för varje del av den ticken och av de 100 tickarna före den, från inspelaren som alltid är på, så du behöver inte framkalla det igen med en profilering igång. Högst en skrivs i minuten, och de fem nyaste sparas. En tick som servern aldrig tar sig igenom står i stället i vakthundens kraschrapport.
 
 ## Native CPU-profilering med Linux `perf` {#native-cpu-profiling-with-linux-perf}
 
