@@ -236,6 +236,7 @@ Hver tick utløser opptil 16 `"status_ping"`- og 16 `"pre_auth"`-hendelser. En k
 | `"player_dig_abort"` | nei | `player`, `pos`, `item`? |
 | `"player_release_item"` | nei | `player`, `hand`, `item`, `ticks` |
 | `"player_step"` | ja | `player`, `pos` |
+| `"player_hide"` | nei | `player`, `uuid`, `hidden` |
 | `"player_bed"` | ja | `player`, `world`, `pos`, `what`, `result` |
 | `"player_fish"` | ja | `player`, `hook`, `state`, `caught`?, `xp`*, `hand` |
 | `"player_food"` | ja | `player`, `food`*, `item`?, `why` |

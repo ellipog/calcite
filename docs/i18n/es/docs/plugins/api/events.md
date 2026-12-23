@@ -1391,6 +1391,20 @@ Un jugador está a punto de acostarse en una cama o se levanta de una. Cancelar 
 | `what` | `str` | no | `enter` o `leave`. |
 | `result` | `str` | no | Si dormiría: `ok`, `not_possible_now`, `not_safe`, `too_far_away` u `obstructed`. Solo `ok` pregunta: los demás ya se han rechazado. |
 
+## player_hide
+
+Un plugin ocultó un jugador o una entidad a un jugador, o se lo vuelve a mostrar. Se avisa al final de ese tick. Mientras un plugin escuche esto, quien se une no se muestra a nadie, ni nadie a esa persona, hasta que los plugins hayan recibido `player_join`, así que quien se oculta ahí nunca llegó a verse.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 89 | 1.21 | region | no | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | El jugador al que se le oculta. |
+| `uuid` | `str` | no | El UUID de quien o lo que se oculta, en minúsculas y con guiones. |
+| `hidden` | `bool` | no | Si ya no puede verlo. |
+
 ## client_payload
 
 Un cliente en juego envió datos personalizados por un canal que los plugins abrieron con `channel_open`. Lo oyen todos los plugins, sin importar quién lo abrió.

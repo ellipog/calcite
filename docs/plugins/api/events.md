@@ -1391,6 +1391,20 @@ A player is about to lie down in a bed, or gets out of one. Cancelling the first
 | `what` | `str` | no | `enter` or `leave`. |
 | `result` | `str` | no | Whether they'd sleep: `ok`, `not_possible_now`, `not_safe`, `too_far_away` or `obstructed`. Only `ok` asks: the others have been refused already. |
 
+## player_hide
+
+A plugin hid a player or entity from a player, or shows it to them again, told at the end of that tick. While a plugin listens to this, a player who joins is shown to nobody, and nobody to them, until plugins heard `player_join`, so one that's hidden there was never seen.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 89 | 1.21 | region | no | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player it's hidden from. |
+| `uuid` | `str` | no | The UUID of who or what is hidden, in lowercase with hyphens. |
+| `hidden` | `bool` | no | Whether they can't see it any more. |
+
 ## client_payload
 
 A client in play sent a custom payload on a channel that plugins opened with `channel_open`. Every plugin hears it, whoever opened the channel.

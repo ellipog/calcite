@@ -236,6 +236,7 @@ A tick fires at most 16 `"status_ping"` and 16 `"pre_auth"` events, so a peer th
 | `"player_dig_abort"` | no | `player`, `pos`, `item`? |
 | `"player_release_item"` | no | `player`, `hand`, `item`, `ticks` |
 | `"player_step"` | yes | `player`, `pos` |
+| `"player_hide"` | no | `player`, `uuid`, `hidden` |
 | `"player_bed"` | yes | `player`, `world`, `pos`, `what`, `result` |
 | `"player_fish"` | yes | `player`, `hook`, `state`, `caught`?, `xp`*, `hand` |
 | `"player_food"` | yes | `player`, `food`*, `item`?, `why` |

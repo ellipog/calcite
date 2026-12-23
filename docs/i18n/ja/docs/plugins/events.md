@@ -236,6 +236,7 @@ pub fn faster(ctx: GlobalCtx, e: Event) ! AbiError {
 | `"player_dig_abort"` | いいえ | `player`, `pos`, `item`? |
 | `"player_release_item"` | いいえ | `player`, `hand`, `item`, `ticks` |
 | `"player_step"` | はい | `player`, `pos` |
+| `"player_hide"` | いいえ | `player`, `uuid`, `hidden` |
 | `"player_bed"` | はい | `player`, `world`, `pos`, `what`, `result` |
 | `"player_fish"` | はい | `player`, `hook`, `state`, `caught`?, `xp`*, `hand` |
 | `"player_food"` | はい | `player`, `food`*, `item`?, `why` |

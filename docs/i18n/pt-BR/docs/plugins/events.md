@@ -236,6 +236,7 @@ Um tick dispara no máximo 16 eventos `"status_ping"` e 16 `"pre_auth"`, então 
 | `"player_dig_abort"` | não | `player`, `pos`, `item`? |
 | `"player_release_item"` | não | `player`, `hand`, `item`, `ticks` |
 | `"player_step"` | sim | `player`, `pos` |
+| `"player_hide"` | não | `player`, `uuid`, `hidden` |
 | `"player_bed"` | sim | `player`, `world`, `pos`, `what`, `result` |
 | `"player_fish"` | sim | `player`, `hook`, `state`, `caught`?, `xp`*, `hand` |
 | `"player_food"` | sim | `player`, `food`*, `item`?, `why` |

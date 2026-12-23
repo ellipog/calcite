@@ -1391,6 +1391,20 @@ En spiller skal til å legge seg i en seng, eller går ut av en. Avbryter du det
 | `what` | `str` | nei | `enter` eller `leave`. |
 | `result` | `str` | nei | Om de får sove: `ok`, `not_possible_now`, `not_safe`, `too_far_away` eller `obstructed`. Bare `ok` spør: de andre er allerede avvist. |
 
+## player_hide
+
+En plugin skjulte en spiller eller entitet for en spiller, eller viser den for dem igjen. Fortelles på slutten av samme tick. Så lenge en plugin lytter til dette, vises en spiller som blir med, ikke for noen, og ingen for dem, før pluginene har hørt `player_join`. En som skjules der, har derfor aldri vært synlig.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 89 | 1.21 | region | nei | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren den skjules for. |
+| `uuid` | `str` | nei | UUID-en til den eller det som skjules, med små bokstaver og bindestreker. |
+| `hidden` | `bool` | nei | Om de ikke lenger kan se den. |
+
 ## client_payload
 
 En klient i spill sendte en egen datapakke på en kanal plugins har åpnet med `channel_open`. Alle plugins hører det, uansett hvem som åpnet kanalen.

@@ -1,0 +1,291 @@
+/// A player that a converted plugin hides from one other, on a live server (CAL-2835, D2585). Ann is
+/// hidden from Bob while Cid sees them, and nothing Bob's client is sent has their UUID or their entity
+/// ID in it, whatever Ann and Bob do: they're off the tab list, they come near again after a teleport,
+/// another world, a death or a new connection, and what they ride, throw, hit and pick up doesn't tell
+/// on them. What Cid is sent shows that each of those does say who it was.
+module test.plugin_java_hiding
+
+import protocol.play.{PERFORM_RESPAWN, ServerboundClientCommand, ServerboundPlayerInput}
+import protocol.state.{State}
+import protocol.wire.{Writer}
+import std.bytes.{from_hex}
+import std.fs.{make_dir_all, remove_dir_all, temp_dir, write}
+import std.path.{join}
+import test.support.hostile.{answer, load_nether, named, packet, use_item}
+import test.support.java_lines.{plugin_jar}
+import test.support.java_server.{Server, convert}
+import test.support.plugin_compiler.{has_wasm_ld, test_calx}
+
+const PLUGIN: str = #"
+command who
+  log getServer().getPlayer("Ann").getUniqueId(), getServer().getPlayer("Ann").getEntityId()
+command hide
+  Player p = sender as Player
+  p.hidePlayer(this, getServer().getPlayer("Ann"))
+  log p.canSee(getServer().getPlayer("Ann")), getServer().getPlayer("Ann").canSee(p)
+command show
+  Player p = sender as Player
+  p.showPlayer(this, getServer().getPlayer("Ann"))
+  log p.canSee(getServer().getPlayer("Ann"))
+command sees
+  Player p = sender as Player
+  log p.canSee(getServer().getPlayer("Ann"))
+on PlayerJoinEvent
+  Player who = e.getPlayer()
+  if who.getName().equals("Dan")
+    getServer().getPlayer("Bob").hidePlayer(this, who)
+  end
+on PlayerHideEntityEvent
+  log "hidden", e.getPlayer().getName(), e.getEntity().getName()
+on PlayerShowEntityEvent
+  log "shown", e.getPlayer().getName(), e.getEntity().getName()
+"#
+
+// The entity IDs go on from here, so one is five bytes that nothing else in a packet is by chance.
+const IDS: i32 = 305_419_896
+
+struct Look {
+    uuid: List<u8>
+    id: List<u8>
+}
+
+fn has(body: List<u8>, part: List<u8>) -> bool {
+    if body.len() < part.len() { return false }
+    for at in 0..=body.len() - part.len() {
+        if body[at] != part[0] { continue }
+        var same = true
+        for i in 1..part.len() {
+            if body[at + i] != part[i] { same = false }
+        }
+        if same { return true }
+    }
+    return false
+}
+
+/// The packets among `all` that name whom `look` is of. A line of chat is told to everyone, and it's
+/// the plugin's to take it back: who joins, leaves or dies is hovered over there.
+fn naming(all: List<(String, List<u8>)>, look: Look) -> List<String> {
+    var out = List<String>()
+    for (name, body) in all {
+        if name == "system_chat" { continue }
+        if has(body, look.uuid) or has(body, look.id) { out.push(name.copy()) }
+    }
+    return out
+}
+
+/// Who `name` is in packets, as the plugin says.
+fn look_of(s: mut Server, at: usize) -> Look {
+    let line = said(mut s, at, "who")
+    let words = line[0].split_whitespace()
+    let id = i32.parse(words[1])!
+    assert(id > IDS, "an ID of its own: {id}")
+    var w = Writer.new()
+    w.varint(id)
+    return Look { uuid: from_hex(words[0].replace("-", ""))!, id: w.into_bytes() }
+}
+
+/// What the plugin logs as the player `at` runs `line`.
+fn said(s: mut Server, at: usize, line: str) -> List<String> {
+    s.listen()
+    s.log.clear()
+    _ = s.run(at, line)
+    s.listen()
+    assert(s.faults.is_empty(), "{line}: faults: {s.faults}")
+    return s.log.map(|l| l.trim_prefix("[vanish] ").copy())
+}
+
+struct Scene {
+    s: Server
+    bob: usize
+    cid: usize
+}
+
+impl Scene {
+    fn clear(mut self) {
+        _ = self.s.sent(self.bob)
+        _ = self.s.sent(self.cid)
+    }
+
+    /// Bob was sent nothing that names whom `look` is of since `clear`, and Cid was sent each of `cid`.
+    fn unnoticed(mut self, look: Look, what: str, cid: List<str>) {
+        self.s.rig.tick_n(5)
+        let told = naming(self.s.sent(self.bob), look)
+        assert(told.is_empty(), "{what}: Bob is told by {told}")
+        let seen = naming(self.s.sent(self.cid), look)
+        for want in cid { assert(seen.contains(want), "{what}: Cid has no {want}, only {seen}") }
+    }
+
+    fn console(mut self, lines: List<str>) {
+        for line in lines { self.s.rig.console(line) }
+    }
+
+    /// The client `at` takes where it was put, loaded.
+    fn settle(mut self, at: usize) {
+        self.s.rig.tick_n(2)
+        self.s.rig.accept_pending(at)
+        self.s.rig.send(at, named("player_loaded", Writer.new()))
+        self.s.rig.tick_n(3)
+    }
+
+    fn respawn(mut self, at: usize) {
+        self.s.rig.send(at, packet(ServerboundClientCommand { action: PERFORM_RESPAWN }, State.Play))
+        self.settle(at)
+    }
+
+    fn leave(mut self, at: usize) {
+        self.s.rig.net.close(self.s.rig.clients[at].conn)
+        self.s.rig.clients[at].closed = true
+        self.s.rig.settle()
+        self.s.rig.tick_n(3)
+    }
+}
+
+pub fn main() {
+    let calx = test_calx() ?? String()
+    if calx.is_empty() or not has_wasm_ld() {
+        println("ok")
+        return
+    }
+    let dir = temp_dir()!
+    let plugins = join(dir.copy(), "plugins")
+    make_dir_all(plugins)!
+    let jar = join(dir.copy(), "Vanish.jar")
+    write(jar, plugin_jar("Vanish", PLUGIN))!
+    let told = convert(calx, [jar], join(plugins, "vanish.calcite"))
+    assert(not told.contains("aren't there") and not told.contains("never tells it"), told)
+
+    var s = Server.start(dir.copy())
+    s.rig.server.continue_ids_for_test(IDS)
+    let bob = s.join("Bob")
+    let cid = s.join("Cid")
+    var ann = s.join("Ann")
+    var h = Scene { s: s, bob: bob, cid: cid }
+    h.console(["gamerule respawn_radius 0", "gamerule natural_health_regeneration false", "gamemode survival @a", "fill -3 99 -3 30 99 3 stone", "fill -3 100 -3 30 106 3 air",
+        "setworldspawn 0 100 0", "tp Ann 0.5 100 0.5 -90 0", "tp Bob 4.5 100 0.5 90 0", "tp Cid 4.5 100 2.5 90 0"])
+    for at in [ann, bob, cid] { h.settle(at) }
+    var look = look_of(mut h.s, h.cid)
+
+    // Both see them, so what's looked for is what a client is sent.
+    h.clear()
+    h.console(["tp Ann 0.5 100 1.5 -90 0"])
+    h.settle(ann)
+    let first = naming(h.s.sent(bob), look)
+    assert(not first.is_empty(), "Bob sees Ann")
+
+    // Hidden: off the screen, then off the tab list, and one event of it.
+    h.clear()
+    let hidden = said(mut h.s, bob, "hide")
+    assert(hidden == ["false true", "hidden Bob Ann"], "hidden: {hidden}")
+    h.s.rig.tick_n(3)
+    let gone = naming(h.s.sent(bob), look)
+    assert(gone == ["remove_entities", "player_info_remove"], "Bob's client drops Ann: {gone}")
+    assert(naming(h.s.sent(cid), look).is_empty(), "and nobody else's does")
+
+    // What Ann does near them.
+    h.clear()
+    h.s.rig.send(ann, packet(ServerboundPlayerInput { flags: 32u8 }, State.Play))
+    h.console(["tp Ann 1.5 100 0.5 -90 0", "effect give Ann glowing 1000", "item replace entity Ann armor.head with diamond_helmet", "gamemode adventure Ann"])
+    h.settle(ann)
+    h.s.rig.send(ann, packet(ServerboundPlayerInput { flags: 0u8 }, State.Play))
+    h.unnoticed(look, "moves", ["set_entity_data", "set_equipment", "player_info_update"])
+
+    h.console(["summon minecart 1.5 100 -1.5 \{Tags:[\"cart\"]\}", "summon pig 8.5 100 0.5 \{NoAI:1b,Tags:[\"pig\"]\}"])
+    h.s.rig.tick_n(3)
+    h.clear()
+    h.console(["ride Ann mount @e[tag=cart,limit=1]"])
+    h.unnoticed(look, "rides", ["set_passengers"])
+    h.console(["ride Ann dismount", "tp Ann 1.5 100 0.5 -90 0"])
+    h.settle(ann)
+    h.unnoticed(look, "gets off", [])
+    h.console(["damage @e[tag=pig,limit=1] 1 minecraft:player_attack by Ann"])
+    h.unnoticed(look, "hits", ["damage_event"])
+    h.console(["item replace entity Ann weapon.mainhand with snowball 4"])
+    h.s.rig.send(ann, use_item(1, -90.0f32, -10.0f32))
+    h.unnoticed(look, "throws", ["add_entity"])
+    h.console(["summon item 1.5 100 0.5 \{Item:\{id:\"minecraft:dirt\",count:3\},PickupDelay:0s\}"])
+    h.unnoticed(look, "picks up", ["take_item_entity"])
+
+    // Away and back, each of them, also in another world.
+    h.console(["tp Ann 300.5 100 0.5"])
+    h.settle(ann)
+    h.unnoticed(look, "goes far", ["remove_entities", "waypoint"])
+    h.console(["tp Ann 1.5 100 0.5 -90 0"])
+    h.settle(ann)
+    h.unnoticed(look, "comes back", ["add_entity"])
+    h.console(["tp Bob 300.5 100 0.5"])
+    h.settle(bob)
+    h.console(["tp Bob 4.5 100 0.5 90 0"])
+    h.settle(bob)
+    h.unnoticed(look, "Bob comes back", [])
+    load_nether(mut h.s.rig)
+    h.clear()
+    h.console(["execute in minecraft:the_nether run tp Ann 0.5 64 0.5"])
+    h.settle(ann)
+    h.unnoticed(look, "goes to the Nether", ["remove_entities"])
+    h.console(["execute in minecraft:the_nether run tp Bob 2.5 64 0.5"])
+    h.settle(bob)
+    h.unnoticed(look, "Bob is in the Nether too", [])
+    h.console(["execute in minecraft:overworld run tp Ann 1.5 100 0.5 -90 0"])
+    h.settle(ann)
+    h.unnoticed(look, "comes home", ["add_entity"])
+    h.console(["execute in minecraft:overworld run tp Bob 4.5 100 0.5 90 0"])
+    h.settle(bob)
+    h.unnoticed(look, "Bob comes home", [])
+
+    // Each dies.
+    h.console(["kill Ann"])
+    h.unnoticed(look, "dies", ["entity_event"])
+    h.respawn(ann)
+    h.unnoticed(look, "is back", ["add_entity"])
+    h.console(["kill Bob"])
+    h.s.rig.tick_n(3)
+    h.respawn(bob)
+    h.unnoticed(look, "Bob is back", [])
+    assert(said(mut h.s, bob, "sees") == ["false"], "still hidden")
+
+    // Ann connects again: the hiding goes by their UUID, and there's a moment before they join.
+    h.clear()
+    h.leave(ann)
+    h.unnoticed(look, "leaves", ["player_info_remove"])
+    ann = h.s.join("Ann")
+    h.console(["tp Ann 1.5 100 0.5 -90 0"])
+    h.settle(ann)
+    look = look_of(mut h.s, h.cid)
+    h.unnoticed(look, "joins again", [])
+    assert(said(mut h.s, bob, "sees") == ["false"], "hidden from Bob as before")
+
+    // Shown: on the tab list, then on the screen.
+    h.clear()
+    let shown = said(mut h.s, bob, "show")
+    assert(shown == ["true", "shown Bob Ann"], "shown: {shown}")
+    h.s.rig.tick_n(3)
+    let back = naming(h.s.sent(bob), look)
+    assert(back.len() >= 2 and back[0] == "player_info_update" and back[1] == "add_entity", "Bob's client has Ann again: {back}")
+
+    // One whom the plugin hides as they join was never there for Bob.
+    h.clear()
+    let dan = h.s.join("Dan")
+    h.settle(dan)
+    h.s.rig.tick_n(3)
+    let dans = answer(mut h.s.rig, "data get entity Dan UUID")
+    let numbers = dans[dans.find("[I; ")! + 4..dans.find("]")!].split(", ").map(|n| i32.parse(n.trim())!)
+    var w = Writer.new()
+    for n in numbers { w.i32(n) }
+    let him = Look { uuid: w.into_bytes(), id: [255u8, 255u8, 255u8, 255u8, 255u8, 255u8] }
+    let to_bob = naming(h.s.sent(bob), him)
+    assert(to_bob.is_empty(), "Bob hears of Dan by {to_bob}")
+    let to_cid = naming(h.s.sent(cid), him)
+    assert(to_cid.contains("player_info_update") and to_cid.contains("add_entity"), "Cid meets Dan: {to_cid}")
+
+    // Bob connects again, and has forgotten whom they weren't to see.
+    h.leave(bob)
+    let again = h.s.join("Bob")
+    h.bob = again
+    h.settle(again)
+    assert(not naming(h.s.sent(again), him).is_empty(), "nothing is hidden from who joins")
+
+    h.s.stop()
+    assert(h.s.faults.is_empty(), "faults: {h.s.faults}")
+    remove_dir_all(dir)!
+    println("ok")
+}
