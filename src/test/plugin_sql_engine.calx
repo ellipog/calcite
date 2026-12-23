@@ -76,19 +76,22 @@ fn open(e: mut Engine, file: String?) -> u32 {
     return u32_le(r.body, 0)
 }
 
-fn run(e: mut Engine, db: u32, sql: str) -> Reply { return read(e.run(db, sql.to_bytes(), 0)!) }
+// Asks as the server does, by which a call comes after one of the same connection that's off the tick.
+fn asked(e: mut Engine, what: SqlAsk, holds: u64? = none) -> Reply { return read(e.answer(what, none, true, 0, holds)!) }
+
+fn run(e: mut Engine, db: u32, sql: str) -> Reply { return asked(mut e, SqlAsk.Run(db, sql.to_bytes(), false)) }
 
 fn prepare(e: mut Engine, db: u32, sql: str) -> u32 {
-    let r = read(e.prepare(db, sql.to_bytes(), 0)!)
+    let r = asked(mut e, SqlAsk.Prepare(db, sql.to_bytes()))
     assert(r.code == SQLITE_OK, r.words)
     return u32_le(r.body, 0)
 }
 
 fn all(e: mut Engine, db: u32, sql: str) -> List<List<String>> {
     let s = prepare(mut e, db, sql)
-    let r = read(e.step(s, some([]), 1 << 20, 0)!)
+    let r = asked(mut e, SqlAsk.Step(s, some([]), 1 << 20, false))
     assert(r.code == SQLITE_DONE, r.words)
-    _ = read(e.reset(s, true)!)
+    _ = asked(mut e, SqlAsk.Reset(s, true))
     return rows(r)
 }
 
@@ -315,8 +318,6 @@ fn test_attach(folder: String) {
     println("attach: ok")
 }
 
-fn asked(e: mut Engine, what: SqlAsk, holds: u64?) -> Reply { return read(e.answer(what, none, true, 0, holds)!) }
-
 // A call that goes on off the tick, by its number.
 fn goes_on(e: mut Engine, what: SqlAsk) -> u32 {
     let r = asked(mut e, what, some(0))
@@ -333,12 +334,12 @@ fn test_later(folder: String) {
     let db = open(mut e, some(file.copy()))
     // It's done here where nothing may go later, and where it's done soon.
     let long: u64 = 60000000000
-    assert(asked(mut e, later(db, "create table t (v)"), none).flags & UNDER_WAY == 0)
+    assert(asked(mut e, later(db, "create table t (v)")).flags & UNDER_WAY == 0)
     var r = asked(mut e, later(db, "insert into t values (1)"), some(long))
     assert(r.code == SQLITE_OK and r.flags & UNDER_WAY == 0 and r.changes == 1 and u32_le(r.body, 0) == 24)
     // One that isn't has a number, by which its reply can be had once.
     var call = goes_on(mut e, later(db, "insert into t values (2), (3)"))
-    r = asked(mut e, SqlAsk.Result(call, true), none)
+    r = asked(mut e, SqlAsk.Result(call, true))
     assert(r.code == SQLITE_OK and r.changes == 2 and r.flags & UNDER_WAY == 0)
     match e.answer(SqlAsk.Result(call, true), none, true, 0) {
         err(Trouble.NoCall) => {},
@@ -348,29 +349,29 @@ fn test_later(folder: String) {
     var value: List<u8> = [VALUE_INTEGER]
     put_i64_le(mut value, 4)
     call = goes_on(mut e, SqlAsk.Step(s, some(value.copy()), 0, true))
-    r = asked(mut e, SqlAsk.Result(call, true), none)
+    r = asked(mut e, SqlAsk.Result(call, true))
     assert(r.code == SQLITE_DONE and r.changes == 1 and r.last == 4)
     call = goes_on(mut e, SqlAsk.Step(s, some([9u8]), 0, true))
-    assert(asked(mut e, SqlAsk.Result(call, true), none).code == 21)
+    assert(asked(mut e, SqlAsk.Result(call, true)).code == 21)
     match e.answer(SqlAsk.Step(s, some([9u8]), 0, true), none, true, 0, some(long)) {
         err(Trouble.Malformed) => {},
         _ => panic("took what's no value"),
     }
     // Another call of the same connection comes after it.
-    call = goes_on(mut e, later(db, "with recursive c(i) as (select 1 union all select i + 1 from c limit 200000) insert into t select i from c"))
+    call = goes_on(mut e, later(db, "with recursive c(i) as (select 1 union all select i + 1 from c limit 200000) insert into t select i + 10 from c"))
     assert(all(mut e, db, "select count(*) from t") == [["i 200004"]])
-    r = asked(mut e, SqlAsk.Result(call, false), none)
+    r = asked(mut e, SqlAsk.Result(call, false))
     assert(r.code == SQLITE_OK and r.changes == 200000)
     // One that never ends is under way until it's stopped, and other connections go on meanwhile.
     let forever = "with recursive c(i) as (select 1 union all select i + 1 from c) select count(*) from c"
     call = goes_on(mut e, later(db, forever))
     let other = open(mut e, some(file.copy()))
     assert(run(mut e, other, "pragma busy_timeout = 60000; delete from t where v > 3").code == SQLITE_OK)
-    r = asked(mut e, SqlAsk.Result(call, false), none)
+    r = asked(mut e, SqlAsk.Result(call, false))
     assert(r.flags == UNDER_WAY and u32_le(r.body, 0) == call)
     let from = unsafe { Instant.now() }
-    while asked(mut e, SqlAsk.Result(call, false), none).flags == UNDER_WAY {
-        _ = asked(mut e, SqlAsk.Set(db, SET_INTERRUPT, 0), none)
+    while asked(mut e, SqlAsk.Result(call, false)).flags == UNDER_WAY {
+        _ = asked(mut e, SqlAsk.Set(db, SET_INTERRUPT, 0))
         assert(since(from) < 20000, "nothing stops it")
         unsafe { sleep(1000000) }
     }
@@ -382,21 +383,21 @@ fn test_later(folder: String) {
     assert(run(mut e, other, "begin immediate; insert into t values (5)").code == SQLITE_OK)
     call = goes_on(mut e, later(db, "insert into t values (6)"))
     unsafe { sleep(30000000) }
-    assert(asked(mut e, SqlAsk.Result(call, false), none).flags == UNDER_WAY)
+    assert(asked(mut e, SqlAsk.Result(call, false)).flags == UNDER_WAY)
     assert(run(mut e, other, "commit").code == SQLITE_OK)
-    assert(asked(mut e, SqlAsk.Result(call, true), none).code == SQLITE_OK)
+    assert(asked(mut e, SqlAsk.Result(call, true)).code == SQLITE_OK)
     assert(all(mut e, db, "select v from t") == [["i 1"], ["i 2"], ["i 3"], ["i 5"], ["i 6"]])
     // Whoever waits for it hears of a lock that only the plugin can give back.
     assert(run(mut e, other, "begin immediate").code == SQLITE_OK)
     call = goes_on(mut e, later(db, "insert into t values (7)"))
     let then = unsafe { Instant.now() }
-    r = asked(mut e, SqlAsk.Result(call, true), none)
+    r = asked(mut e, SqlAsk.Result(call, true))
     assert(r.code == SQLITE_BUSY and r.flags & OWN_LOCK != 0 and since(then) < 20000, "{r.code} {r.flags}")
     assert(run(mut e, other, "commit").code == SQLITE_OK)
     // Closing comes after it too, and closing all doesn't wait for one that never ends.
     let third = open(mut e, some(file.copy()))
     call = goes_on(mut e, later(third, "insert into t values (8)"))
-    assert(read(e.close(third)!).code == SQLITE_OK)
+    assert(asked(mut e, SqlAsk.Close(third)).code == SQLITE_OK)
     _ = goes_on(mut e, later(db, "insert into t values (9)"))
     _ = goes_on(mut e, later(other, forever))
     let last = unsafe { Instant.now() }
