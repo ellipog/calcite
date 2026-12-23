@@ -392,6 +392,7 @@ export const STORE_JA: StoreDict = {
 			commands: 'コマンド',
 			trailer: '動画',
 			authors: '元の作者',
+			maintainers: '移植のメンテナー',
 			description: '説明',
 		},
 		problems: {
@@ -402,6 +403,7 @@ export const STORE_JA: StoreDict = {
 			tags: 'タグは {n} 個まで',
 			commands: 'コマンドは {n} 個まで',
 			link: '{field}は ? や # を含まない、ページへの https:// リンクにしてください',
+			license: '{field}は MIT や Apache-2.0 OR MIT のような SPDX 式で入力してください',
 			hidden: '{field}に見えない文字が含まれています（一部の絵文字などに含まれます）',
 		},
 		chooseCategory: 'カテゴリを選択',

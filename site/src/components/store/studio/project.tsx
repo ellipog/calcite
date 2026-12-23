@@ -11,7 +11,7 @@ import { utc } from '@/lib/store/admin';
 import { projectPath, STUDIO, STUDIO_TABS, studioPath, type StudioTab } from '@/lib/store/config';
 import { listedCapabilities } from '@/lib/store/directory';
 import { size } from '@/lib/store/format';
-import { emptyDraft, labelOf, uploadBundle, type StudioProject, type Upload } from '@/lib/store/studio';
+import { emptyDraft, labelOf, maintained, uploadBundle, type StudioProject, type Upload } from '@/lib/store/studio';
 import { useStore } from '../context';
 import { WorkHead } from '../workspace';
 import { CopyField } from '../parts';
@@ -84,6 +84,7 @@ export function ReleaseRow({ u, name }: { u: Upload; name?: string }) {
 
 function Overview({ p }: { p: StudioProject }) {
 	const { d, href } = useStore();
+	const { publisher } = useStudio();
 	const s = d.studio;
 	const shown = p.live ?? p.releases[0];
 	const targets = d.targets as Record<string, string>;
@@ -133,7 +134,7 @@ function Overview({ p }: { p: StudioProject }) {
 					</div>
 					<Preview p={p} card />
 				</section>
-				{p.draft && p.draft.revision > 0 && <TableOut draft={p.draft} />}
+				{p.draft && p.draft.revision > 0 && <TableOut draft={maintained(p.draft, publisher)} />}
 			</div>
 		</div>
 	);

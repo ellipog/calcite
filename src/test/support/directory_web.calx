@@ -13,7 +13,7 @@ import std.http
 import std.http.{Header}
 import std.json
 import std.json.{Json}
-import std.time.{Timestamp}
+import std.time.{Instant, Timestamp}
 import test.support.directory_uploads.{key, key_list, online}
 import test.support.fake_github.{FakeGitHub}
 
@@ -27,6 +27,13 @@ pub const REVIEWED: str = "0123456789abcdef0123456789abcdef01234567"
 pub const ADMIN: str = "4242"
 /// Blobs on disk in the service's folder.
 pub const DISK_BLOBS: str = "[blobs]\nbackend = \"disk\"\nroot = \"blobs\"\n"
+
+/// The longest a test's request may take. It only has to catch a hang: a busy CI runner can be
+/// slow to answer.
+pub const ANSWER_MS: u32 = 120000
+/// How long a test waits for something other than an answer to its own request. It's less than
+/// `ANSWER_MS`, so a request held meanwhile hasn't timed out.
+pub const WAIT_MS: u32 = 30000
 
 const DAY: i64 = 86400
 
@@ -88,10 +95,26 @@ pub fn h(name: str, value: own String) -> Header {
     return Header { name: String(name), value: value }
 }
 
+/// Whether `began` is so long ago that what a test waits for isn't coming.
+pub fn overdue(began: Instant) -> bool {
+    return unsafe { Instant.now() }.nanos_since(began) > u64(WAIT_MS) * 1000000
+}
+
+/// The answer to `request`, which `what` names if there's none.
+@track_caller
+pub fn answer(request: http.Request, what: String) -> http.Response {
+    var r = request
+    return match r.wait() {
+        ok(resp) => resp,
+        err(e) => panic("{what}: {e}"),
+    }
+}
+
 /// The service's answer on `port` to `method` `path`.
+@track_caller
 pub fn send(method: str, port: u16, path: String, headers: List<Header>, body: List<u8>) -> http.Response {
-    var r = http.request(String(method), "http://127.0.0.1:{port}{path}", headers, body, 10000, 1 << 20, http.Version.Http1, 0)
-    return r.wait()!
+    let r = http.request(String(method), "http://127.0.0.1:{port}{path}", headers, body, ANSWER_MS, 1 << 20, http.Version.Http1, 0)
+    return answer(r, "{method} {path}")
 }
 
 pub fn json_of(resp: http.Response) -> Json {
@@ -129,8 +152,8 @@ pub fn sign_in_callback(port: u16, who: str, query: str = "") -> (String, String
     check(start.status == 302, "sign-in: {start.status}")
     let state = set_cookie_of(start, SIGN_IN_COOKIE) ?? panic("no sign-in cookie")
     let location = start.header(String("Location")) ?? panic("no Location")
-    var at_provider = http.get("{location}&as={who}", List<Header>(), 10000, 65536, http.Version.Http1, 0)
-    let back = at_provider.wait()!.header(String("Location")) ?? panic("the provider didn't send the browser back")
+    let at_provider = http.get("{location}&as={who}", List<Header>(), ANSWER_MS, 65536, http.Version.Http1, 0)
+    let back = answer(at_provider, String("the provider's sign-in")).header(String("Location")) ?? panic("the provider didn't send the browser back")
     check(back.starts_with("{PUBLIC}/auth/callback?"), "back to the callback: {back}")
     return (back[PUBLIC.len()..].copy(), state)
 }
