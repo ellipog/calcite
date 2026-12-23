@@ -204,6 +204,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `face` | [`enum:Face`](types.md#face) | いいえ | クリックしたブロックの面。 |
 | `hand` | [`enum:Hand`](types.md#hand) | いいえ | 使った手。 |
 | `item` | `item` | いいえ | その手に持っているアイテム。素手の場合は省略されます。 省略できます。 |
+| `at` | `vec3` | いいえ | クリックしたブロック上の位置。ワールドの座標です。1.21 から。 |
 
 ## player_interact_entity
 
@@ -218,6 +219,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `player` | [`handle:player`](README.md#handles) | いいえ | プレイヤー。 |
 | `entity` | [`handle:entity`](README.md#handles) | いいえ | エンティティ。 |
 | `hand` | [`enum:Hand`](types.md#hand) | いいえ | 使った手。 |
+| `at` | `vec3` | いいえ | クリックしたエンティティ上の位置。足元からの相対位置です。1.21 から。 |
 
 ## block_break
 
@@ -250,6 +252,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `pos` | `block_pos` | いいえ | 設置した位置。 |
 | `state` | `u32` | はい | そのブロック状態の実行時 ID。 |
 | `against` | `block_pos` | いいえ | 設置面になったブロック。 |
+| `hand` | [`enum:Hand`](types.md#hand) | いいえ | ブロックを持っている手。1.21 から。 |
 
 ## item_drop
 
@@ -826,8 +829,9 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `hand` | [`enum:Hand`](types.md#hand) | いいえ | メインハンド。 |
 | `item` | `item` | いいえ | メインハンドのスタック。空なら省略する。 省略できます。 |
 | `sneaking` | `bool` | いいえ | サーバーから見てスニーク中かどうか。 |
-| `block` | `block_pos` | いいえ | 届く範囲にあれば、見ているブロック。 省略できます。 |
-| `face` | [`enum:Face`](types.md#face) | いいえ | 見ているブロックの面。 省略できます。 |
+| `block` | `block_pos` | いいえ | 届く範囲にあり、手前にエンティティがない場合の、見ているブロック。1.21 から。 省略できます。 |
+| `face` | [`enum:Face`](types.md#face) | いいえ | 見ているブロックの面。1.21 から。 省略できます。 |
+| `entity` | [`handle:entity`](README.md#handles) | いいえ | 手の届く範囲にあり、手前にブロックがない場合の、見ているエンティティ。1.21 から。 省略できます。 |
 
 ## player_slot_change
 
@@ -1058,6 +1062,9 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `sneaking` | `bool` | いいえ | サーバーから見てスニーク中かどうか。 |
 | `handled` | `bool` | はい | 通常の使用を置き換えるには true にします。サーバーはアイテムを消費せず、指定されたクールダウンだけを適用します。 |
 | `cooldown_ticks` | `i32` | はい | 使用を置き換えた場合、0 ならクールダウンなし、1～72000 ならアイテムの通常のグループに適用するティック数です。 |
+| `block` | `block_pos` | いいえ | 手の届く範囲で見ているブロック。手前のエンティティは無視します。1.21 から。 省略できます。 |
+| `face` | [`enum:Face`](types.md#face) | いいえ | 見ているブロックの面。1.21 から。 省略できます。 |
+| `at` | `vec3` | いいえ | 見ているブロック上の位置。ワールドの座標です。1.21 から。 省略できます。 |
 
 ## player_crafted
 
@@ -1344,6 +1351,48 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `face` | [`enum:Face`](types.md#face) | いいえ | クリックした面。 |
 | `item` | `item` | いいえ | メインハンドのアイテム。空なら省略されます。 省略できます。 |
 | `instant` | `bool` | はい | ブロックがすぐに壊れるかどうか。草や、クリエイティブモードのすべてのブロックが該当します。true にすると、すぐには壊れないブロックも壊れます。false は無視されます。 |
+
+## player_dig_abort
+
+プレイヤーが、手の届く範囲のブロックを壊す前に掘るのをやめました。掘ることを許されなかったブロックも含みます。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 107 | 1.21 | region | いいえ | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | いいえ | プレイヤー。 |
+| `pos` | `block_pos` | いいえ | ブロック。 |
+| `item` | `item` | いいえ | 利き手のアイテム。空の場合は省略されます。 省略できます。 |
+
+## player_release_item
+
+プレイヤーが、弓や盾のように使っていたアイテムを放しました。その効果が起きる前です。食べ物のように使い切るものは放したことになりません。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 108 | 1.21 | region | いいえ | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | いいえ | プレイヤー。 |
+| `hand` | [`enum:Hand`](types.md#hand) | いいえ | 持っている手。 |
+| `item` | `item` | いいえ | アイテム。 |
+| `ticks` | `i32` | いいえ | 使っていた tick 数。 |
+
+## player_step
+
+プレイヤーが踏んで、感圧板を押す、耕地を荒らす、またはカメの卵を割るところです。キャンセルするとブロックはそのままで、感圧板の上にいる間は毎 tick もう一度発生します。トリップワイヤーでは発生しません。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 109 | 1.21 | region | はい | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | いいえ | プレイヤー。 |
+| `pos` | `block_pos` | いいえ | ブロック。 |
 
 ## menu_drag
 

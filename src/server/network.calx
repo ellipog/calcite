@@ -86,7 +86,7 @@ import plugin.abi_v1.{EVENT_PLAYER_ACTION, EVENT_PLAYER_CHANGE_WORLD, EVENT_PLAY
 import plugin.abi_v1.{EVENT_WEATHER_CHANGE}
 import plugin.abi_v1.{EVENT_COMMAND_PREPROCESS, EVENT_PLAYER_TELEPORT, TELEPORT_CAUSE_CHORUS_FRUIT, TELEPORT_CAUSE_COMMAND, TELEPORT_CAUSE_ENDER_PEARL, TELEPORT_CAUSE_PLUGIN, TELEPORT_CAUSE_PORTAL}
 import plugin.abi_v1.{EVENT_VIRTUAL_INTERACT, VIRTUAL_INTERACT_ACTION_ATTACK, VIRTUAL_INTERACT_ACTION_INTERACT}
-import plugin.abi_v1.{EVENT_FALLING_BLOCK_LAND, EVENT_PLAYER_HIT_BLOCK, EVENT_PLAYER_ITEM_WEAR, EVENT_PLAYER_SLOT_CHANGE, EVENT_PLAYER_SWING, EVENT_RESOURCE_PACK_STATUS, HAND_MAIN, RESOURCE_PACK_ACTION_ACCEPTED, RESOURCE_PACK_ACTION_DECLINED, RESOURCE_PACK_ACTION_DISCARDED, RESOURCE_PACK_ACTION_DOWNLOADED, RESOURCE_PACK_ACTION_FAILED_DOWNLOAD, RESOURCE_PACK_ACTION_FAILED_RELOAD, RESOURCE_PACK_ACTION_INVALID_URL, RESOURCE_PACK_ACTION_SUCCESSFULLY_LOADED}
+import plugin.abi_v1.{EVENT_FALLING_BLOCK_LAND, EVENT_PLAYER_DIG_ABORT, EVENT_PLAYER_HIT_BLOCK, EVENT_PLAYER_RELEASE_ITEM, EVENT_PLAYER_STEP, EVENT_PLAYER_ITEM_WEAR, EVENT_PLAYER_SLOT_CHANGE, EVENT_PLAYER_SWING, EVENT_RESOURCE_PACK_STATUS, HAND_MAIN, RESOURCE_PACK_ACTION_ACCEPTED, RESOURCE_PACK_ACTION_DECLINED, RESOURCE_PACK_ACTION_DISCARDED, RESOURCE_PACK_ACTION_DOWNLOADED, RESOURCE_PACK_ACTION_FAILED_DOWNLOAD, RESOURCE_PACK_ACTION_FAILED_RELOAD, RESOURCE_PACK_ACTION_INVALID_URL, RESOURCE_PACK_ACTION_SUCCESSFULLY_LOADED}
 import plugin.loader.{AheadAsk, EventOutcome}
 import plugin.escape.{escaped as escape_log_text}
 import plugin.packs.{Pack as PublishedPack}
@@ -106,8 +106,8 @@ import world.smithing.{smithing_find}
 import plugin.menus.{BagKey, LentMenus, MenuOp, MenuOpening, MenuSource, MenuView, sized, view_tag}
 import plugin.abi_v1.{Vec3 as AbiVec3}
 import plugin.host.{InventoryChange, InventoryGrant, MAX_TRANSFER_HOST, PLAYER_SLOTS, PlayerItems, VirtualInventoryOpen, VirtualMenu, VirtualMenuOp, player_slot_id}
-import plugin.host.{BlockWrite, EntityAction, EntityDraws, EntityNbtRead, EntityOrder, LentChunks, LentPlayers, LentRegionEntities, LentWorlds, MOB_HANDLE_GENERATION, MobBlocks, MobCall, MobLayer, MobView, SpawnOrder, TerrainRequest, TerrainTicket, WholeReads, mob_handle}
-import plugin.abi_v1.{BlockBox, BlockPos as PluginBlockPos, ChunkSection, BLOCK_UPDATE_CLIENTS}
+import plugin.host.{BlockDeed, BlockWrite, EntityAction, EntityDraws, EntityNbtRead, EntityOrder, LentChunks, LentPlayers, LentRegionEntities, LentWorlds, MOB_HANDLE_GENERATION, MobBlocks, MobCall, MobLayer, MobView, SpawnOrder, TerrainRequest, TerrainTicket, WholeReads, mob_handle}
+import plugin.abi_v1.{BlockBox, BlockLook, BlockPos as PluginBlockPos, ChunkSection, BLOCK_UPDATE_CLIENTS}
 import plugin.worldgen_selection.{WORLDGEN_LOCATE, WORLDGEN_SPAWN}
 import plugin.abi_v1.{CALL_KIND_PROVIDER, HANDLE_PROVIDER, PROVIDER_AUTH_OP_LOGIN, PROVIDER_MOB_AI_OP_ACT, PROVIDER_MOB_AI_OP_GOAL, PROVIDER_MOB_AI_OP_SENSE}
 import plugin.isolation.{Clocked, tick_cutoff_ns}
@@ -215,6 +215,8 @@ import server.counters.{Drawn, IdBlock, Seeds}
 import server.lent.{Common, Sequences}
 import server.level.{ChunkPacket, DeferredWeatherHit, Dropped, EMPTY_TICKS, EdgeStats, ExpPending, FillRow, FullChange, Heard, Level, LevelEvent, LevelRegistryFence, LightChanges, LevelParticles, MinedSearch, MobTerrain, PORTAL_RADIUS, Push, SPAWN_RADIUS, SectionChanges, Shot, TickStop, VERSION_SHIFT, Vehicle, WeatherReadiness, collect_ticket_anchors, promotion_order, region_about, section_key}
 import server.link.{AUTH_PROVIDER_DISABLED, AdoptionStep, FileRead, InPass, Input, Link, LocateAnswer, LocateRequest, ReplayPlugin, Report, StreamOutcome, WorldOpen, WorldOpenOutcome, pack_publication}
+import server.plugin_blocks.{block_items, block_look, break_naturally, tick_fluid_there, tick_there, use_bone_meal}
+import server.plugin_worlds.{chunk_part, world_part}
 import server.play.{Dimension, DynamicDimensions, MobTypeSettings}
 import server.world_opens.{OpenRequest, OpenedWorld, PinnedOpens, WorldOpens}
 import server.functions.{Function, FunctionFiles, Unmade, exception_message, instantiate, needs_stamp, read_function, stamped}
@@ -954,6 +956,9 @@ struct Connection {
     menu_number: i64 = 0
     menu_asked: i64 = 0
     close_reason: str = ""
+    // What a player who died and everyone else is told of it, with their name, while plugins may still close
+    // the menu they have open (CAL-2835).
+    death_waits: Shared<(Component, Component)>? = none
     ready_drops: List<ReadyDrop> = []
     mining_origin: MiningOrigin? = none
     mining_views: Box<MiningViews>? = none
@@ -2917,6 +2922,22 @@ impl LentWorlds for LentLevels {
         return none
     }
 
+    fn look(self, dim: usize, pos: PluginBlockPos, state: u32) -> BlockLook? {
+        let lent = self.level(dim) else return none
+        let level = unsafe { level_at(lent.at) }
+        let look = block_look(level.value, pos.x, pos.y, pos.z, state)
+        unsafe { _ = level.into_ptr() }
+        return look
+    }
+
+    fn drops(self, dim: usize, pos: PluginBlockPos, state: u32, data: Tag?, tool: Tag?, by: i32?) -> List<Tag>? {
+        let lent = self.level(dim) else return none
+        var level = unsafe { level_at(lent.at) }
+        let items = block_items(mut level.value, pos.x, pos.y, pos.z, state, data, tool, by)
+        unsafe { _ = level.into_ptr() }
+        return items
+    }
+
     fn section(self, dim: usize, cx: i32, sy: i32, cz: i32) -> ChunkSection? {
         let lent = self.level(dim) else return none
         let level = unsafe { level_at(lent.at) }
@@ -3538,6 +3559,32 @@ impl LentChunks for ChunkLoads {
         let there = network.value.plugin_chunk_load(dim, ChunkPos { x: cx, z: cz }, mut draws)
         unsafe { _ = network.into_ptr() }
         return there
+    }
+
+    fn world_part(self, dim: usize, part: String) -> JavaHashMap<String, Tag>? {
+        let cell: [u64; 1] = [self.at]
+        let network = unsafe { cell.as_ptr().cast<*Network>().read().to_box() }
+        let found = if dim < network.value.levels.len() {
+            world_part(network.value.world, network.value.respawn, dim, network.value.levels[dim], part)
+        } else { none }
+        unsafe { _ = network.into_ptr() }
+        return found
+    }
+
+    fn chunk_part(self, dim: usize, cx: i32, cz: i32) -> JavaHashMap<String, Tag>? {
+        let cell: [u64; 1] = [self.at]
+        let network = unsafe { cell.as_ptr().cast<*Network>().read().to_box() }
+        let found = if dim < network.value.levels.len() { some(chunk_part(network.value.levels[dim], ChunkPos { x: cx, z: cz })) } else { none }
+        unsafe { _ = network.into_ptr() }
+        return found
+    }
+
+    fn feature(self, dim: usize, pos: PluginBlockPos, feature: String) -> (bool, List<(PluginBlockPos, u32)>)? {
+        let cell: [u64; 1] = [self.at]
+        var network = unsafe { cell.as_ptr().cast<*Network>().read().to_box() }
+        let found = network.value.plugin_feature(dim, pos, feature)
+        unsafe { _ = network.into_ptr() }
+        return found
     }
 }
 
@@ -11037,9 +11084,10 @@ pub struct Network {
     // once the player's connection is back among the others, `kill_deferred` (CAL-412).
     heart_kills: List<(usize, (i64, i64), i32)> = List<(usize, (i64, i64), i32)>()
     // The creakings of hearts broken in an owner's turn that another owner held, by level, UUID
-    // and what killed them, none where they tear down, in the order broken, done once no owner's
-    // turn runs, `split_creakings_done` (CAL-2624).
-    split_creakings: List<(usize, (i64, i64), Damage?)> = List<(usize, (i64, i64), Damage?)>()
+    // and what killed them, none where they tear down, with what caused that and what dealt it as
+    // the heart broke, `blamed_in`, in the order broken, done once no owner's turn runs,
+    // `split_creakings_done` (CAL-2624).
+    split_creakings: List<(usize, (i64, i64), Damage?, (LootEntity?, LootEntity?))> = List<(usize, (i64, i64), Damage?, (LootEntity?, LootEntity?))>()
     // The end crystals broken in an owner's turn while another owner held their level's dragon, by
     // level, the dragon's UUID, whether the dragon was healed by the crystal and the player to
     // blame as it broke, and the crystal, in the order broken, heard once no owner's turn runs,
@@ -37931,6 +37979,17 @@ impl Network {
         return there
     }
 
+    // What a feature would set at `pos` of world `dim`, for a plugin's call to set it itself
+    // (CAL-2839).
+    fn plugin_feature(mut self, dim: usize, pos: PluginBlockPos, feature: String) -> (bool, List<(PluginBlockPos, u32)>)? {
+        if dim >= self.levels.len() { return none }
+        self.give_env(dim)
+        let (placed, sets) = self.levels[dim].feature_tried(feature.copy(), pos.x, pos.y, pos.z) else return none
+        var out = List<(PluginBlockPos, u32)>()
+        for (at, state) in sets { out.push((PluginBlockPos { x: at.x, y: at.y, z: at.z }, state)) }
+        return some((placed, out))
+    }
+
     // Tells plugins of the chunks that came to be full while one's call waited for a chunk, those
     // still here (CAL-2839).
     fn tell_late_loads(mut self) {
@@ -41361,7 +41420,9 @@ impl Network {
         }
         self.give_back_draws(drawn)
         self.queue_plugin_writes()
+        if con.player.container != none { self.apply_closing(plugin_player(con)) }
         self.take_lent(mut con, lent)
+        self.tell_waiting_death(mut con)
         return outcome
     }
 
@@ -41850,6 +41911,25 @@ impl Network {
         }
     }
 
+    // The same up to the last time a plugin closed the menu of the player `raw`, for one who's dying: their
+    // client is told of the menu before it's told of the death, and what's left is done in its turn (CAL-2835).
+    fn apply_closing(mut self, raw: u64) {
+        if self.applying_menus { return }
+        var now = List<MenuOp>()
+        if let d = mut self.driver.value {
+            var upto = 0usize
+            for (n, op) in d.host.menu_ops.enumerate() {
+                if let MenuOp.Close(who) = op { if who == raw { upto = n + 1 } }
+            }
+            if upto == 0 { return }
+            now = d.host.menu_ops[..upto].copy()
+            d.host.menu_ops = d.host.menu_ops[upto..].copy()
+        }
+        self.applying_menus = true
+        for op in now { self.apply_menu_op(op) }
+        self.applying_menus = false
+    }
+
     fn apply_menu_op(mut self, op: MenuOp) {
         let raw = match op {
             MenuOp.Open(o) => o.player,
@@ -41871,8 +41951,14 @@ impl Network {
         match op {
             MenuOp.Open(o) => self.open_for_plugin(mut con, o),
             MenuOp.Close(_) => if con.player.container != none {
-                con.close_reason = "plugin"
+                // A dead player's is as they go 20 ticks later: what the cursor carries drops, and isn't
+                // put in an inventory that's gone.
+                let was_removed = con.player.removed
+                let dead = not player_alive(con)
+                con.close_reason = if dead { "death" } else { "plugin" }
+                con.player.removed = was_removed or dead
                 self.close_and_tell(mut con)
+                con.player.removed = was_removed
             },
             MenuOp.Title(_, title) => self.retitle_menu(mut con, title),
             MenuOp.Refresh(_) => if con.player.container != none { self.send_container(mut con) } else { self.send_inventory(mut con) },
@@ -43705,7 +43791,47 @@ impl Network {
                         self.world.dims[d].weather_override = some(accepted)
                     }
                 },
+                WorldChange.Sky(sky) => {
+                    let old = self.world.dims[d].weather_override ?? self.world.weather
+                    var weather = old
+                    weather.set_parameters(sky.clear ?? old.clear_weather_time, sky.rain ?? old.rain_time, sky.raining ?? old.raining, sky.thundering ?? old.thundering)
+                    weather.thunder_time = sky.thunder ?? old.thunder_time
+                    if let accepted = self.choose_weather(d, old, weather) {
+                        self.world.dims[d].weather_override = some(accepted)
+                    }
+                },
+                WorldChange.Rule(name, value) => {
+                    if self.world.game_rules.value_of(name.copy()) == some(value) { continue }
+                    self.world.game_rules.set(name.copy(), value)
+                    self.rule_changed(name.copy(), value)
+                },
+                WorldChange.Spawn(at, yaw, pitch) => {
+                    let spawn = Spawn { dimension: self.world.dims[d].id.copy(), pos: BlockPos { x: at.0, y: at.1, z: at.2 }, yaw: wrap_degrees(yaw), pitch: clamp_f32(pitch, -90.0, 90.0) }
+                    if self.dim_is(d, "overworld") or self.respawn.dimension == spawn.dimension { self.change_spawn(spawn) } else { self.world.dims[d].spawn_override = some(spawn) }
+                },
+                WorldChange.Edge(damage, buffer, distance, time) => self.set_border_edge(d, damage, buffer, distance, time),
+                WorldChange.Force(x, z, on) => {
+                    if self.levels[d].set_forced(ChunkPos { x: x, z: z }, on) {
+                        self.level_lines()
+                        self.levels[d].dispatch()
+                    }
+                },
             }
+        }
+    }
+
+    // The border's edge as a plugin sets it, each part where it's told, as `worldborder damage` and
+    // `worldborder warning` do (CAL-2839).
+    fn set_border_edge(mut self, d: usize, damage: f64?, buffer: f64?, distance: i32?, time: i32?) {
+        if let amount = damage { self.world.dims[d].border.damage_per_block = amount }
+        if let far = buffer { self.world.dims[d].border.safe_zone = far }
+        if let far = distance {
+            self.world.dims[d].border.warning_blocks = far
+            self.broadcast_in(d, encode_play(ClientboundSetBorderWarningDistance { warning_blocks: far }))
+        }
+        if let ticks = time {
+            self.world.dims[d].border.warning_time = ticks
+            self.broadcast_in(d, encode_play(ClientboundSetBorderWarningDelay { warning_delay: ticks }))
         }
     }
 
@@ -43729,11 +43855,11 @@ impl Network {
         return self.world.dims[d].clocks_override.copy() ?? self.world.clocks.copy()
     }
 
-    fn set_plugin_world_time(mut self, d: usize, ticks: i32) {
+    fn set_plugin_world_time(mut self, d: usize, ticks: i64) {
         let clock = self.world.dims[d].default_clock else return
         var clocks = self.clocks_in(d)
         let i = clocks.index_of(clock) else return
-        clocks.clocks[i].total_ticks = i64(ticks)
+        clocks.clocks[i].total_ticks = ticks
         clocks.clocks[i].partial_tick = 0.0f32
         clocks.dirty = true
         let update = clocks.update_at(i, self.world.advance_time)
@@ -44252,7 +44378,7 @@ impl Network {
         }
         for w in writes {
             let dim = self.plugin_world_slot(w.world) else continue
-            self.levels[dim].queue.push(LevelEntry.Set(PluginBlock { x: w.x, y: w.y, z: w.z, state: w.state, flags: w.flags, decay_leaves: w.decay_leaves, loot: w.loot.copy(), nbt: w.nbt.copy(), biomes: w.biomes.copy(), plugin: w.plugin.copy() }))
+            self.levels[dim].queue.push(LevelEntry.Set(PluginBlock { x: w.x, y: w.y, z: w.z, state: w.state, flags: w.flags, decay_leaves: w.decay_leaves, loot: w.loot.copy(), nbt: w.nbt.copy(), biomes: w.biomes.copy(), deed: w.deed.copy(), plugin: w.plugin.copy() }))
         }
         for order in entities {
             let dim = self.plugin_world_slot(order.world) else continue
@@ -45163,6 +45289,9 @@ impl Network {
         match what {
             "explode" => {
                 let (x, y, z) = point_field(m, "at") else return LiveAnswer.Refused(STATUS_BAD_ARGUMENT, "no place")
+                // The rays of a stronger one take minutes.
+                let power = float_field(m, "power", 4.0f32)
+                if not (power >= 0.0f32 and power <= 128.0f32) { return LiveAnswer.Refused(STATUS_BAD_ARGUMENT, "no such power") }
                 if not self.living_ready(d) { return LiveAnswer.Refused(STATUS_NOT_FOUND, "not ready") }
                 let lf = self.living_facts.take() else return LiveAnswer.Refused(STATUS_NOT_FOUND, "not ready")
                 let source = self.handled_in(m, "source")
@@ -45182,7 +45311,7 @@ impl Network {
                     }
                 }
                 let does = self.world.explosions.interaction(if int_or(m, "breaks", 1) == 0 { Cause.Nothing } else { Cause.Tnt }, self.world.mob_griefing)
-                let blast = Explosion { x: x, y: y, z: z, radius: float_field(m, "power", 4.0f32), fire: int_or(m, "fire", 0) != 0, interaction: does, calculator: Calculator.Plain, source: if let by = source { some(self.picked_id(by)) } else { none } }
+                let blast = Explosion { x: x, y: y, z: z, radius: power, fire: int_or(m, "fire", 0) != 0, interaction: does, calculator: Calculator.Plain, source: if let by = source { some(self.picked_id(by)) } else { none } }
                 self.explode(d, blast, dmg, plain_look(), false)
                 return LiveAnswer.Done(Tag.End)
             },
@@ -45496,6 +45625,7 @@ impl Network {
         self.levels[d].recipes = self.world.recipes.copy()
         let outer = self.levels[d].queue.generation
         self.levels[d].queue.generation = generation + 1
+
         self.refresh_entity_place(d)
         let lent_maps = self.maps_acquire(d)
         let previous = self.sequences_at
@@ -45505,6 +45635,8 @@ impl Network {
                 self.levels[d].decay_leaves(ticks, s.x, s.y, s.z, s.state)
                 self.world.random_ticks = some(ticks)
             }
+        } else if let deed = s.deed {
+            self.plugin_deed(d, s.x, s.y, s.z, deed)
         } else {
             _ = self.write_block(d, s.x, s.y, s.z, s.state, s.flags)
             self.levels[d].forget_replaced_hopper(s.x, s.y, s.z)
@@ -45513,6 +45645,53 @@ impl Network {
         self.restore_sequences(previous)
         self.levels[d].queue.generation = outer
         self.heard_now(d)
+    }
+
+    // What a plugin's call did to the block at x, y, z of the level `d` besides setting it, with what
+    // `plugin_set` lends the level for it (CAL-2839).
+    fn plugin_deed(mut self, d: usize, x: i32, y: i32, z: i32, deed: BlockDeed) {
+        if not self.levels[d].full(ChunkPos { x: x >> 4, z: z >> 4 }) { return }
+        match deed {
+            BlockDeed.Break(tool, drop, effect, experience) => {
+                break_naturally(mut self.levels[d], x, y, z, tool, drop, effect, experience)
+                self.levels[d].forget_replaced_hopper(x, y, z)
+            },
+
+            BlockDeed.Meal(face) => use_bone_meal(mut self.levels[d], x, y, z, face),
+            BlockDeed.Tick => tick_there(mut self.levels[d], x, y, z),
+            BlockDeed.FluidTick => tick_fluid_there(mut self.levels[d], x, y, z),
+            BlockDeed.RandomTick => {
+                if let ticks = self.world.random_ticks.take() {
+                    self.levels[d].random_tick(ticks, x, y, z)
+                    self.world.random_ticks = some(ticks)
+                }
+            },
+            BlockDeed.Event(event, data, record) => {
+                var number = data
+                if let item = record {
+                    let song = self.levels[d].jukebox_song(item) else return
+                    number = song.id
+                }
+                self.levels[d].event_at(event, x, y, z, number)
+            },
+            BlockDeed.Biome(biome) => {
+                let pos = ChunkPos { x: x >> 4, z: z >> 4 }
+                let takes: List<bool> = [true; self.biome_count()]
+                if self.levels[d].fill_biomes(pos, (x, y, z), (x, y, z), biome, takes) > 0 { self.show_biomes(d, pos) }
+            },
+            BlockDeed.Data(all) => {
+                let at = Accessor.Block(d, x, y, z)
+                let Tag.Compound(saved) = self.data_read(at) else return
+                let Tag.Compound(wanted) = all else return
+                var data = wanted.copy()
+                // Where and what it is stays as it is.
+                for key in ["id", "x", "y", "z"] {
+                    if let had = saved.find(key) { data.insert(String(key), had.copy()) }
+                }
+                if Tag.Compound(data.copy()) == Tag.Compound(saved.copy()) { return }
+                if let err(_) = self.data_write(at, Tag.Compound(data)) {}
+            },
+        }
     }
 
     fn plugin_container_loot(mut self, d: usize, x: i32, y: i32, z: i32, table: String, seed: i64) {
@@ -49066,6 +49245,13 @@ impl Network {
     fn player_plate(mut self, con: mut Connection, d: usize, at: (i32, i32, i32)) {
         let (x, y, z) = at
         if self.kept_from(con, ACT_STEP, x, y, z) { return }
+        // Only one that's up goes down, and only under a player who's on it.
+        if self.plugins_listen(EVENT_PLAYER_STEP) and con.player.mode != GameType.Spectator and on_plate(scaled_pose_box(con.player.entity_data.number(POSE_ID), con.player.scale, con.player.x, con.player.y, con.player.z), at) {
+            let env = self.levels[d].shared_env() else return
+            let Env { facts: f, .. } = env.value
+            let state = self.levels[d].read_block(x, y, z) else return
+            if plate_signal(f, state) == 0 and not self.step_let(mut con, x, y, z) { return }
+        }
         var counted = (0, 0)
         if d < self.entities.len() {
             if let cx_eb_32136 = self.entities[d] {
@@ -49084,7 +49270,7 @@ impl Network {
         var before: u32? = none
         if self.hooks.has(EVENT_PLAYER_ACTION) and players == 1 and all == 0 {
             if let bounds = mover {
-                if bounds.intersects(f64(x) + 0.0625, f64(y), f64(z) + 0.0625, f64(x) + 0.9375, f64(y) + 0.25, f64(z) + 0.9375) {
+                if on_plate(bounds, at) {
                     before = self.levels[d].read_block(x, y, z)
                 }
             }
@@ -56301,7 +56487,7 @@ impl Network {
             },
             Dropped.HeartBlown(u, source) => {
                 // A heart's creaking dead of the explosion that hit it (CAL-412).
-                self.kill_creaking(d, u, source)
+                self.kill_creaking(d, u, source, (none, none))
                 return none
             },
             Dropped.HeartGone(u) => {
@@ -72654,7 +72840,7 @@ impl Network {
         }
         if let source = dealt {
             self.death_event_client = client
-            self.kill_creaking(d, u, source)
+            self.kill_creaking(d, u, source, (none, none))
             self.death_event_client = previous
         }
     }
@@ -72673,7 +72859,9 @@ impl Network {
 
     // Whether the creaking `id` of the level `d` is another owner's while an owner's turn runs,
     // which only its owner changes, so its heart's `removeProtector` of `source`, or its tear down
-    // where that's none, waits for no owner's turn to run, `split_creakings` (CAL-2624).
+    // where that's none, waits for no owner's turn to run, `split_creakings` (CAL-2624). What the
+    // source blames is kept as it's now: a blast's TNT is gone by then, and a player who lit it may
+    // have left the level (CAL-3116).
     fn split_creaking(mut self, d: usize, id: i32, source: Damage?) -> bool {
         var remote = false
         var u: (i64, i64)? = none
@@ -72685,9 +72873,23 @@ impl Network {
             }
         }
         if let uuid = u {
-            self.split_creakings.push((d, uuid, source))
+            var seen: (LootEntity?, LootEntity?) = (none, none)
+            if let s = source {
+                let es = self.take_entities(d)
+                seen = self.blamed_in(es, d, s)
+                self.put_entities(d, es)
+            }
+            self.split_creakings.push((d, uuid, source, seen))
         }
         return remote
+    }
+
+    // What caused `source` and what dealt it, as loot conditions see them now, the level `d`'s
+    // entities `es` in hand: a blast's TNT, gone by now, among them, and what dealt it none where
+    // that's what caused it (CAL-2644).
+    fn blamed_in(mut self, es: LevelEntities, d: usize, source: Damage) -> (LootEntity?, LootEntity?) {
+        let cause = self.looted_in(es, d, source.cause)
+        return (cause, if source.direct != source.cause { self.looted_in(es, d, source.direct) } else { none })
     }
 
     // The creakings of hearts broken in an owner's turn that another owner held, `split_creakings`,
@@ -72703,9 +72905,9 @@ impl Network {
         let waiting = self.split_creakings.copy()
         self.split_creakings.clear()
         var levels = List<usize>()
-        for (d, u, source) in waiting {
+        for (d, u, source, seen) in waiting {
             if let s = source {
-                self.kill_creaking(d, u, s)
+                self.kill_creaking(d, u, s, seen.copy())
             } else if let id = self.creaking_of(d, u) {
                 self.tear_down_creaking(d, id)
             }
@@ -72722,17 +72924,19 @@ impl Network {
     // (CAL-412): what it blames, its death, `die`, its slots' chances by the player who broke its
     // heart (CAL-883), and its twitch heard, `creakingDeathEffects`; tearing down, `setTearingDown`, and none of its health left. Its
     // death goes to its level first, as `die` sends its event before the twitch's heard. Another
-    // owner's creaking waits for no owner's turn to run (CAL-2624).
-    fn kill_creaking(mut self, d: usize, u: (i64, i64), source: Damage) {
+    // owner's creaking waits for no owner's turn to run (CAL-2624), with what the source blames as
+    // it was then in `seen`, each looked for again where it wasn't found then (CAL-3116).
+    fn kill_creaking(mut self, d: usize, u: (i64, i64), source: Damage, seen: own (LootEntity?, LootEntity?)) {
         let id = self.creaking_of(d, u) else return
         if self.split_creaking(d, id, some(source)) {
             return
         }
         var es = self.take_entities(d)
-        // What caused it and what dealt it, a blast's TNT gone by now among them, as `die(source)`
-        // has them for its loot and its killer's `killing_blow` (CAL-2644).
-        let attacker = self.looted_in(es, d, source.cause)
-        let dealt_by = if source.direct != source.cause { self.looted_in(es, d, source.direct) } else { none }
+        // What caused it and what dealt it, as `die(source)` has them for its loot and its killer's
+        // `killing_blow` (CAL-2644).
+        let (caused, dealt) = self.blamed_in(es, d, source)
+        let (caused_then, dealt_then) = seen
+        let (attacker, dealt_by) = (caused_then ?? caused, dealt_then ?? dealt)
         let lf = self.living_facts.take() else {
             self.put_entities(d, es)
             return
@@ -72841,7 +73045,7 @@ impl Network {
             if let lf = self.living_facts {
                 source = some(Damage.of(lf.damage, "explosion"))
             }
-            self.kill_creaking(d, u, source ?? panic("no living facts"))
+            self.kill_creaking(d, u, source ?? panic("no living facts"), (none, none))
         } else if let torn = self.creaking_of(d, u) {
             self.tear_down_creaking(d, torn)
         }
@@ -107452,7 +107656,7 @@ impl Network {
         return if outcome.changed("result") { some(outcome.field("result") ?? given) } else { some(given) }
     }
 
-    fn block_interact_cancelled(mut self, con: mut Connection, hand: i32, face: i32, x: i32, y: i32, z: i32) -> bool {
+    fn block_interact_cancelled(mut self, con: mut Connection, hand: i32, face: i32, x: i32, y: i32, z: i32, at: (f64, f64, f64)) -> bool {
         let lent = self.lend_player(con)
         if not lent { return false }
         var fields = JavaHashMap<String, Tag>()
@@ -107460,6 +107664,7 @@ impl Network {
         fields.insert(String("pos"), Tag.IntArray([x, y, z]))
         fields.insert(String("face"), Tag.Int(face))
         fields.insert(String("hand"), Tag.Int(hand))
+        fields.insert(String("at"), point_tag(at))
         if let item = held_in(con, hand) { fields.insert(String("item"), item) }
         let outcome = self.slot_event(con.conn.slot(), EVENT_PLAYER_INTERACT_BLOCK, fields, true)
         self.take_lent(mut con, lent)
@@ -107537,7 +107742,7 @@ impl Network {
             self.send(mut con, ClientboundSystemChat { content: text, overlay: true }, State.Play)
         } else if not con.player.awaiting and self.world.dims[d].border.within(f64(x), f64(z)) {
             if self.plugins_listen(EVENT_PLAYER_INTERACT_BLOCK) {
-                let cancelled = self.block_interact_cancelled(mut con, hand, face, x, y, z)
+                let cancelled = self.block_interact_cancelled(mut con, hand, face, x, y, z, (at_x, at_y, at_z))
                 if cancelled or con.player.awaiting or con.player.dim != d or not in_reach(con.player.attributes, con.player.entity_data.number(POSE_ID), con.player.scale, con.player.x, con.player.y, con.player.z, x, y, z) {
                     let virtual_menu = if let open = con.player.container { open.virtual_slots != none } else { false }
                     if virtual_menu { self.send_unlisted_hand(mut con, hand) } else { self.send_inventory(mut con) }
@@ -112553,6 +112758,7 @@ impl Network {
         fields.insert(String("pos"), Tag.IntArray([c.x, c.y, c.z]))
         fields.insert(String("state"), Tag.Int(i32.wrap(state)))
         fields.insert(String("against"), Tag.IntArray([against.x, against.y, against.z]))
+        fields.insert(String("hand"), Tag.Int(hand))
         let outcome = self.slot_event(con.conn.slot(), EVENT_BLOCK_PLACE, fields, true)
         let live = self.plugin_teleport_slot(player) != none
         self.take_lent(mut con, true)
@@ -114281,21 +114487,68 @@ impl Network {
         return some(instant)
     }
 
-    // The block a player looks at within their reach, and which face of it.
-    fn block_in_sight(mut self, con: Connection) -> ((i32, i32, i32), i32)? {
+    // The block a player looks at within their reach, whatever entity is before it.
+    fn block_in_sight(mut self, con: Connection) -> BlockHit? {
         let d = con.player.dim
         let shared = self.levels[d].shared_env() else return none
         let Env { facts: f, .. } = shared.value
-        let eyes = scaled_eye_height(con.player.entity_data.number(POSE_ID), con.player.scale)
-        let from = (con.player.x, con.player.y + eyes, con.player.z)
-        let range = con.player.attributes.value(attribute_id(String("block_interaction_range")) ?? 0)
-        let (vx, vy, vz) = view_vector(con.player.x_rot, con.player.y_rot)
-        let to = (from.0 + vx * range, from.1 + vy * range, from.2 + vz * range)
+        let (from, to) = reach_line(con, "block_interaction_range")
         if self.movement == none { self.movement = some(MovementStates.new(f)) }
         let m = self.movement.take() else return none
         let hit = clip_outline(f, m, self.levels[d], from, to, stack_item(held_in(con, 0)) == "minecraft:scaffolding")
         self.movement = some(m)
-        return if hit.missed { none } else { some(((hit.bx, hit.by, hit.bz), hit.face)) }
+        return if hit.missed { none } else { some(hit) }
+    }
+
+    // The entity a player looks at within their reach, nearer than the block `before` if that's given:
+    // one a click can be on, and not what they ride.
+    fn entity_in_sight(mut self, con: Connection, before: BlockHit?) -> i32? {
+        let d = con.player.dim
+        if d >= self.entities.len() or self.entities[d] == none { return none }
+        let (from, to) = reach_line(con, "entity_interaction_range")
+        let (fx, fy, fz) = from
+        let (tx, ty, tz) = to
+        let area = Aabb { min_x: fx.min(tx) - 1.0, min_y: fy.min(ty) - 1.0, min_z: fz.min(tz) - 1.0, max_x: fx.max(tx) + 1.0, max_y: fy.max(ty) + 1.0, max_z: fz.max(tz) + 1.0 }
+        let me = con.player.entity_id
+        let es = self.take_entities(d)
+        let root = es.list.root_vehicle(me)
+        // A dragon itself can't be clicked, but its parts, which come by its ID.
+        let candidates = es.list.look_candidates(area, me).filter(|c| c.1 == none or ((es.list.pickable(c.0) or es.list.is_dragon(c.0)) and es.list.root_vehicle(c.0) != root))
+        self.put_entities(d, es)
+        var best = f64.MAX
+        if let hit = before { best = (hit.x - fx) * (hit.x - fx) + (hit.y - fy) * (hit.y - fy) + (hit.z - fz) * (hit.z - fz) }
+        var found: i32? = none
+        for (id, bounds, _) in candidates {
+            var b = bounds
+            if b == none {
+                let slot = self.slot_of_entity(id) else continue
+                let cell = self.connections[slot] else continue
+                let other = cell.value else panic("empty conn")
+                if other.player.mode == GameType.Spectator or not player_alive(other) { continue }
+                b = some(scaled_pose_box(other.player.entity_data.number(POSE_ID), other.player.scale, other.player.x, other.player.y, other.player.z))
+            }
+            let bb = b else continue
+            let clip = box_clip(bb.min_x, bb.min_y, bb.min_z, bb.max_x, bb.max_y, bb.max_z, from, to) else continue
+            let (cx, cy, cz) = clip
+            let far = (cx - fx) * (cx - fx) + (cy - fy) * (cy - fy) + (cz - fz) * (cz - fz)
+            if far < best {
+                best = far
+                found = some(id)
+            }
+        }
+        return found
+    }
+
+    // Whether plugins let the player's step do what it's about to do to the block at `x`, `y`, `z`
+    // (`player_step`), and they're still where they were.
+    fn step_let(mut self, con: mut Connection, x: i32, y: i32, z: i32) -> bool {
+        if self.dry != none or not self.plugins_listen(EVENT_PLAYER_STEP) { return true }
+        let d = con.player.dim
+        let state = self.levels[d].read_block(x, y, z)
+        var fields = JavaHashMap<String, Tag>()
+        fields.insert(String("pos"), Tag.IntArray([x, y, z]))
+        let outcome = self.client_player_event(mut con, EVENT_PLAYER_STEP, fields)
+        return not outcome.cancelled and not con.closing and not con.gone and player_alive(con) and con.player.dim == d and self.levels[d].read_block(x, y, z) == state
     }
 
     fn block_break_action(mut self, con: mut Connection, x: i32, y: i32, z: i32, action: i32, direction: i32) {
@@ -114435,6 +114688,12 @@ impl Network {
             }
         } else if action == ABORT_DESTROY_BLOCK {
             self.abort_destroy(mut con, x, y, z)
+            if self.dry == none and self.plugins_listen(EVENT_PLAYER_DIG_ABORT) {
+                var fields = JavaHashMap<String, Tag>()
+                fields.insert(String("pos"), Tag.IntArray([x, y, z]))
+                if let item = held_marked(con, 0) { fields.insert(String("item"), item) }
+                _ = self.client_player_event(mut con, EVENT_PLAYER_DIG_ABORT, fields)
+            }
         }
     }
 
@@ -117820,9 +118079,12 @@ impl Network {
                     fields.insert(String("hand"), Tag.Int(i32.wrap(HAND_MAIN)))
                     fields.insert(String("sneaking"), Tag.Byte(if con.player.shift { 1i8 } else { 0i8 }))
                     if let item = held_marked(con, 0) { fields.insert(String("item"), item) }
-                    if let ((x, y, z), face) = self.block_in_sight(con) {
-                        fields.insert(String("block"), Tag.IntArray([x, y, z]))
-                        fields.insert(String("face"), Tag.Int(face))
+                    let seen = self.block_in_sight(con)
+                    if let id = self.entity_in_sight(con, seen) {
+                        if let handle = self.entity_interact_handle(id) { fields.insert(String("entity"), Tag.Long(i64.wrap(handle))) }
+                    } else if let hit = seen {
+                        fields.insert(String("block"), Tag.IntArray([hit.bx, hit.by, hit.bz]))
+                        fields.insert(String("face"), Tag.Int(hit.face))
                     }
                     _ = self.client_player_event(mut con, EVENT_PLAYER_SWING, fields)
                 }
@@ -124444,7 +124706,7 @@ impl Network {
         return some(interaction_event_entity(es, dim, self.plugin_world_handle(dim), id, owners, body, health, on_fire, shared, kind))
     }
 
-    fn entity_interact_cancelled(mut self, con: mut Connection, id: i32, hand: i32) -> bool {
+    fn entity_interact_cancelled(mut self, con: mut Connection, id: i32, hand: i32, at: (f64, f64, f64)) -> bool {
         let target = self.entity_interact_handle(id) else return false
         let lent = self.lend_player(con)
         if not lent { return false }
@@ -124452,6 +124714,7 @@ impl Network {
         fields.insert(String("player"), Tag.Long(i64.wrap(plugin_player(con))))
         fields.insert(String("entity"), Tag.Long(i64.wrap(target)))
         fields.insert(String("hand"), Tag.Int(hand))
+        fields.insert(String("at"), point_tag(at))
         let non_player = if target == mob_handle(id) { some((con.player.dim, id)) } else { none }
         let outcome = self.slot_event_with_inventory(con.conn.slot(), EVENT_PLAYER_INTERACT_ENTITY, fields, true, none, target: non_player)
         self.take_lent(mut con, lent)
@@ -124736,7 +124999,7 @@ impl Network {
             }
         }
         if self.plugins_listen(EVENT_PLAYER_INTERACT_ENTITY) and self.entity_interact_in_reach(con, d, p.entity_id) {
-            let cancelled = self.entity_interact_cancelled(mut con, p.entity_id, hand)
+            let cancelled = self.entity_interact_cancelled(mut con, p.entity_id, hand, read_lp_vec3(p.rest, 0).0)
             if cancelled or con.player.awaiting or con.player.dim != d or not self.entity_interact_in_reach(con, d, p.entity_id) {
                 self.send_inventory(mut con)
                 return true
@@ -140950,23 +141213,26 @@ impl Network {
             yaw = turn_yaw
         }
         let spawn = Spawn { dimension: self.world.dims[source.dim].id.copy(), pos: pos, yaw: wrap_degrees(yaw), pitch: clamp_f32(pitch, -90.0, 90.0) }
-        let old = self.respawn.copy()
-        let unchanged = old.dimension == spawn.dimension and old.pos == spawn.pos and old.yaw == spawn.yaw and old.pitch == spawn.pitch
-        if not unchanged {
-            self.respawn = spawn.copy()
-            if let kept = self.level_data.take() {
-                var data = kept
-                data.spawn = spawn.copy()
-                self.level_data = some(data)
-            }
-            self.broadcast(encode_play(ClientboundSetDefaultSpawnPosition { pos: GlobalPos { dimension: spawn.dimension.copy(), pos: spawn.pos }, yaw: spawn.yaw, pitch: spawn.pitch }))
-            // `setRespawnData` works out the spawn players respawn by again, after it's sent the
-            // one it was given (CAL-705).
-            self.update_effective_respawn()
-        }
+        self.change_spawn(spawn)
         let args: List<Argument> = [Argument.Number(Tag.Int(pos.x)), Argument.Number(Tag.Int(pos.y)), Argument.Number(Tag.Int(pos.z)), Argument.Number(Tag.Float(spawn.yaw)), Argument.Number(Tag.Float(spawn.pitch)), Argument.Text(Component.literal(spawn.dimension.to_string()))]
         self.success(source, Component.translatable_args(String("commands.setworldspawn.success"), args), true)
         return 1
+    }
+
+    // The world's spawn made `spawn`, `setRespawnData`, unless it's that already.
+    fn change_spawn(mut self, spawn: Spawn) {
+        let old = self.respawn.copy()
+        if old.dimension == spawn.dimension and old.pos == spawn.pos and old.yaw == spawn.yaw and old.pitch == spawn.pitch { return }
+        self.respawn = spawn.copy()
+        if let kept = self.level_data.take() {
+            var data = kept
+            data.spawn = spawn.copy()
+            self.level_data = some(data)
+        }
+        self.broadcast(encode_play(ClientboundSetDefaultSpawnPosition { pos: GlobalPos { dimension: spawn.dimension.copy(), pos: spawn.pos }, yaw: spawn.yaw, pitch: spawn.pitch }))
+        // `setRespawnData` works out the spawn players respawn by again, after it's sent the
+        // one it was given (CAL-705).
+        self.update_effective_respawn()
     }
 
     // `setidletimeout` as `SetPlayerIdleTimeoutCommand` runs it (CAL-356): the timeout set, and
@@ -151710,7 +151976,7 @@ impl Network {
             let (px, py, pz) = at
             if f.is_a(block, String("FarmlandBlock")) and f64(self.levels[d].next_float()) < fell - 0.5 and not self.spawn_protected(con, d, px, pz) and not self.kept_from(con, ACT_TRAMPLE, px, py, pz) {
                 let (w, h) = scaled_pose_size(con.player.entity_data.number(POSE_ID), con.player.scale)
-                if w * w * h > 0.512f32 {
+                if w * w * h > 0.512f32 and self.step_let(mut con, px, py, pz) {
                     self.player_trample(mut con, px, py, pz)
                 }
             }
@@ -151729,8 +151995,9 @@ impl Network {
         if self.spawn_protected(con, d, x, z) or self.kept_from(con, ACT_TRAMPLE, x, y, z) {
             return
         }
+        if not self.levels[d].egg_breaks(x, y, z, randomness) or not self.step_let(mut con, x, y, z) { return }
         let lent_maps = self.maps_acquire(d)
-        self.levels[d].destroy_egg(x, y, z, randomness)
+        self.levels[d].break_egg(x, y, z)
         self.maps_release(d, lent_maps)
         self.make_drops_for(mut con)
         self.send_level_events_with(d, mut con)
@@ -155227,6 +155494,11 @@ impl Network {
         fields.insert(String("sneaking"), Tag.Byte(if con.player.shift { 1i8 } else { 0i8 }))
         fields.insert(String("handled"), Tag.Byte(0))
         fields.insert(String("cooldown_ticks"), Tag.Int(0))
+        if let hit = self.block_in_sight(con) {
+            fields.insert(String("block"), Tag.IntArray([hit.bx, hit.by, hit.bz]))
+            fields.insert(String("face"), Tag.Int(hit.face))
+            fields.insert(String("at"), point_tag((hit.x, hit.y, hit.z)))
+        }
         let outcome = self.client_player_event(mut con, EVENT_PLAYER_USE_ITEM, fields, 1u64 << u64.wrap(slot))
         if con.closing or con.gone or not in_world(con) or not player_alive(con) { return false }
         // A handler can teleport the player or edit either hand. Never use an old
@@ -155822,6 +156094,16 @@ impl Network {
     // `SpyglassItem.releaseUsing` returns true. Apply the cooldown and remainder after
     // the stop sound (CAL-214, CAL-1135).
     fn let_go(mut self, con: mut Connection) {
+        if using_item(con) and self.dry == none and self.plugins_listen(EVENT_PLAYER_RELEASE_ITEM) {
+            if let used = con.player.use_item.copy() {
+                var fields = JavaHashMap<String, Tag>()
+                fields.insert(String("hand"), Tag.Int(used_hand(con)))
+                fields.insert(String("item"), used.copy())
+                fields.insert(String("ticks"), Tag.Int(con.player.use_duration - con.player.use_remaining))
+                _ = self.client_player_event(mut con, EVENT_PLAYER_RELEASE_ITEM, fields)
+                if con.closing or con.gone or not in_world(con) or not player_alive(con) { return }
+            }
+        }
         // Each only where the used hand still holds the item in use, `isSameItem`, the held stack
         // then the one released (CAL-1353).
         if using_item(con) and stack_item(con.player.use_item.copy()) == "minecraft:spyglass" and stack_item(held_in(con, used_hand(con))) == "minecraft:spyglass" {
@@ -163620,6 +163902,36 @@ impl Network {
         return Blow { known: true, kind: source.kind, tags: types.tags_of(source.kind), cause: cause, direct: direct, is_direct: source.cause == source.direct }
     }
 
+    // Tells a player who died, whose name shows as `victim`, of it with `message`, and then everyone.
+    fn tell_death(mut self, con: mut Connection, message: Component, victim: Component) {
+        let me = con.player.entity_id
+        if self.world.show_death_messages {
+            // Where it can't be written, as vanilla's encoder fails on a string over 65535 bytes,
+            // `exceptionallySend`'s fallback (CAL-701): `death.attack.even_more_magic` naming them,
+            // `death.attack.message_too_long` with the first 256 units of its text in yellow shown
+            // over it.
+            var w = packet_writer(self.world.registries)
+            write_packet(ClientboundPlayerCombatKill { player_id: me, message: message.copy() }, State.Play, mut w)
+            if let problem = w.problem() {
+                let fake = death_too_long(message.get_string(self.lang), victim)
+                self.fell_back(problem, "player_combat_kill")
+                self.send(mut con, ClientboundPlayerCombatKill { player_id: me, message: fake }, State.Play)
+            } else {
+                self.send_bytes(mut con, w.into_bytes())
+            }
+            self.death_message(mut con, message.copy())
+        } else {
+            self.send(mut con, ClientboundPlayerCombatKill { player_id: me, message: Component.literal(String()) }, State.Play)
+        }
+    }
+
+    // The same where it waits for plugins.
+    fn tell_waiting_death(mut self, con: mut Connection) {
+        let waits = con.death_waits.take() else return
+        let (message, victim) = waits.value.copy()
+        self.tell_death(mut con, message, victim)
+    }
+
     // `ServerPlayer.die` of the player, the damage types `types` (D427): their `ENTITY_DIE` first
     // (CAL-275); their death's message,
     // `getDeathMessage`, sent them with `ClientboundPlayerCombatKillPacket` and told everyone,
@@ -163744,23 +164056,12 @@ impl Network {
         for m in missing {
             self.levels[d].unimplemented(m)
         }
-        if self.world.show_death_messages {
-            // Where it can't be written, as vanilla's encoder fails on a string over 65535 bytes,
-            // `exceptionallySend`'s fallback (CAL-701): `death.attack.even_more_magic` naming them,
-            // `death.attack.message_too_long` with the first 256 units of its text in yellow shown
-            // over it.
-            var w = packet_writer(self.world.registries)
-            write_packet(ClientboundPlayerCombatKill { player_id: me, message: message.copy() }, State.Play, mut w)
-            if let problem = w.problem() {
-                let fake = death_too_long(message.get_string(self.lang), victim)
-                self.fell_back(problem, "player_combat_kill")
-                self.send(mut con, ClientboundPlayerCombatKill { player_id: me, message: fake }, State.Play)
-            } else {
-                self.send_bytes(mut con, w.into_bytes())
-            }
-            self.death_message(mut con, message)
+        // A client that's told of a closed menu after its death would close the screen that says so. So where a
+        // plugin may close it, both wait until it has (CAL-2835).
+        if con.player.container != none and self.plugins_listen(EVENT_PLAYER_DEATH) and self.plugins_listen(EVENT_CONTAINER_CLOSE) {
+            con.death_waits = some(Shared((message, victim)))
         } else {
-            self.send(mut con, ClientboundPlayerCombatKill { player_id: me, message: Component.literal(String()) }, State.Play)
+            self.tell_death(mut con, message, victim)
         }
         // What sits on their shoulders let go, `removeEntitiesOnShoulder`, which their hurt did
         // already this tick unless it sat there within 20 ticks, when it stays (CAL-745).
@@ -163823,6 +164124,7 @@ impl Network {
         } else if self.plugins_listen(EVENT_PLAYER_DEATH) {
             _ = self.player_death_event(mut con, [], 0, source)
         }
+        self.tell_waiting_death(mut con)
         // Their scores of `deathCount` one more (CAL-164).
         self.score_criteria(mut con, String("deathCount"), 1, none)
         // Who has the credit for their death, `getKillCredit`, the player who hurt them lately,
@@ -171094,6 +171396,26 @@ fn lightable(f: Facts, state: u32) -> bool {
 
 fn face_step(face: i32) -> (i32, i32, i32) {
     return if face == 0 { (0, -1, 0) } else if face == 1 { (0, 1, 0) } else if face == 2 { (0, 0, -1) } else if face == 3 { (0, 0, 1) } else if face == 4 { (-1, 0, 0) } else { (1, 0, 0) }
+}
+
+// From a player's eyes to as far as their reach, the attribute `range`, goes the way they look.
+fn reach_line(con: Connection, range: str) -> ((f64, f64, f64), (f64, f64, f64)) {
+    let far = con.player.attributes.value(attribute_id(String(range)) ?? 0)
+    let y = con.player.y + scaled_eye_height(con.player.entity_data.number(POSE_ID), con.player.scale)
+    let (vx, vy, vz) = view_vector(con.player.x_rot, con.player.y_rot)
+    return ((con.player.x, y, con.player.z), (con.player.x + vx * far, y + vy * far, con.player.z + vz * far))
+}
+
+// A place as an event's field has it.
+fn point_tag(at: (f64, f64, f64)) -> Tag {
+    let (x, y, z) = at
+    return Tag.List([Tag.Double(x), Tag.Double(y), Tag.Double(z)])
+}
+
+// Whether what has the box `b` is on the pressure plate at `at`.
+fn on_plate(b: Aabb, at: (i32, i32, i32)) -> bool {
+    let (x, y, z) = at
+    return b.intersects(f64(x) + 0.0625, f64(y), f64(z) + 0.0625, f64(x) + 0.9375, f64(y) + 0.25, f64(z) + 0.9375)
 }
 
 // The hand the player uses with, `getUsedItemHand`: the off hand, 1, where their living flags'

@@ -750,6 +750,24 @@ En hel chunkseksjon på 16 × 16 × 16 med kjøretids-ID-er for blokktilstander 
 | `non_air` | `u32` | 16640 | Antall tilstander som ikke er luft. Ved skriving teller hosten på nytt. |
 | `reserved` | `u32` | 16644 | Null. |
 
+### BlockLook
+
+Hvordan en blokk er der den står, utenom tilstanden. 48 byte, justert til 8 byte.
+
+| Felt | Type | Forskyvning | Betydning |
+| --- | --- | --- | --- |
+| `biome` | `u64` | 0 | Biomet dens, en registeroppføring. |
+| `light` | `i32` | 8 | Det sterkeste av lyset fra himmelen og fra blokker, 0 til 15, om natten som om dagen. |
+| `sky_light` | `i32` | 12 | Lyset fra himmelen. |
+| `block_light` | `i32` | 16 | Lyset fra blokker. |
+| `power` | `u32` | 20 | Redstone-signalet blokken gir mot hver side, fire bit hver: ned, opp, nord, sør, vest og øst. |
+| `around` | `u32` | 24 | Signalet blokken ved hver side gir mot denne, på samme måte. |
+| `direct_power` | `i32` | 28 | Det sterkeste signalet blokkene rundt gir den direkte. |
+| `temperature` | `f32` | 32 | Hvor varmt det er der. Det blir kaldere med høyden. |
+| `downfall` | `f32` | 36 | Hvor vått biomet er. |
+| `stands` | `u32` | 40 | 1 hvis tilstanden det ble spurt om kan stå der, ellers 0. |
+| `reserved` | `u32` | 44 | Null. |
+
 ### StageInfo
 
 Trinnet i chunkgenereringen som kallet for verdensgenerering arbeider med. 40 byte, justert til 8 byte.

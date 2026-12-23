@@ -66,6 +66,7 @@ pub fn count(ctx: GlobalCtx) ! AbiError {
 | `server_broadcast` | Envía un mensaje del sistema a la consola y a todos los jugadores conectados, o solo a los que tengan un permiso. Solo en los ámbitos region y global. | `bad_argument` si los bytes no son un componente de texto o el permiso no es un nodo válido. |
 | `server_protocol` | La versión del protocolo que habla el servidor. | |
 | `server_game_version` | La versión de Minecraft, como `26.4.1`. | |
+| `server_data_version` | El número que el juego da al formato de sus datos guardados, que sube con cada versión: 5141 para 26.4.1. | |
 | `random_u64` | 64 bits del flujo propio del plugin en esta región, en la instancia global o en esta etapa de chunk. No disponible en el ámbito net. | |
 | `random_bytes` | `len` bytes del mismo flujo. No disponible en el ámbito net. | `bad_argument` por encima de 65.536 bytes. |
 

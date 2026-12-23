@@ -119,3 +119,31 @@ int32_t calcite_v1_tag_entries(uint64_t ctx, uint32_t registry, const uint8_t* t
 | `tag` | `str` | Taggen, till exempel `minecraft:logs`, utan `#`. |
 
 Resultat: `bytes`. En NBT-lista med ID:t för varje, i taggens ordning.
+
+## block_table
+
+Alla block med sina tillstånd och egenskaper, att läsa en gång: med dem kan ett tillägg räkna med tillståndsnummer självt. Ett tillstånds nummer är blockets första plus, för varje egenskap, värdets plats gånger hur många tillstånd egenskaperna efter den ger.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 380 | 1.21 | region, global, worldgen, net, storage, server | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_block_table(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+Resultat: `bytes`. En NBT-samling. Per block, i ID-ordning: `blocks` har namnen, heltalslistorna `first` och `default` det första tillståndet och standardtillståndet, `class` platsen i `classes` för den Java-klass vanilla har för dem, och `starts`, som har en till, var deras egenskaper börjar i heltalslistan `of`. Den har platser i `properties`, en lista med samlingar med `name` och `values`. `states` är hur många tillstånd det finns.
+
+## block_facts
+
+Hur varje blocktillstånd är, var det än står, att läsa en gång.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 381 | 1.21 | region, global, worldgen, net, storage, server | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_block_facts(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+Resultat: `bytes`. En NBT-samling. Per tillstånd: bytelistorna `light`, `map_color` och `sound`, en plats i `sounds`, heltalslistan `shape`, en plats i `shapes`, och heltalslistan `flags`. Per block: `hardness`, `resistance`, `push_reaction` (0 vanligt, 1 förstörs, 2 blockerar, 3 ignoreras, 4 kan bara knuffas) och `item`. En form är en lista med det lägsta och högsta hörnet för varje låda, sex tal per låda. Flaggorna är 1 fast, 2 kan ersättas, 4 inget att kollidera med, 8 en hel kub att kollidera med, 16 vätska, 32 lava sätter eld på det, 64 leder redstone, 128 slumpmässiga uppdateringar, 256 kan dölja sidor intill sig, 512 har en vätska, 1024 har en blockentitet, 2048 släpper inget utan rätt verktyg, 4096 säger självt om det kväver, och 8192 att det gör det. Från bit 14, sex bitar var: sidorna, ner, upp, norr, söder, väster och öster, som håller uppe något helt, något på mitten, och något styvt.
