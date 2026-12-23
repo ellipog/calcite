@@ -1151,8 +1151,10 @@ struct Connection {
     // What plugins hide from the player, none while they hide nothing from anyone (CAL-2835).
     hiding: Box<Hiding>? = none
     // What a plugin has their hearts scaled to, so their client shows that many however much health
-    // they may have, and what it has their compass point at (CAL-2835).
+    // they may have, what that was where it's turned off, and what it has their compass point at
+    // (CAL-2835).
     health_scale: f32? = none
+    kept_scale: f32 = 20.0
     compass: Box<GlobalPos>? = none
     // Where a plugin has them in the tab list, and whether it has the level's nights skipped without
     // them.
@@ -37035,6 +37037,11 @@ impl Network {
     // Replaying, it's what the recording read.
     fn player_data(mut self, con: Connection) -> JavaHashMap<String, Tag>? ! String {
         let profile = con.profile else return none
+        return try self.player_data_saved(profile)
+    }
+
+    // `player_data` of whoever has `profile`.
+    fn player_data_saved(mut self, profile: GameProfile) -> JavaHashMap<String, Tag>? ! String {
         var lines = List<Entry>()
         var found = FileRead.Absent
         if self.players != none {
@@ -44958,8 +44965,6 @@ impl Network {
                         "foodExhaustionLevel" => con.player.status.exhaustion = value.number_float() ?? 0.0f32,
                         "XpSeed" => con.player.status.xp_seed = n,
                         "seenCredits" => con.player.seen_credits = n != 0,
-                        "ArrowCount" => con.player.entity_data.set(ARROW_COUNT, Value.Number(n.max(0))),
-                        "StingerCount" => con.player.entity_data.set(STINGER_COUNT, Value.Number(n.max(0))),
                         "warden_spawn_tracker" => con.player.warden_tracker = WardenTracker.from_tag(some(value.copy())),
                         "LastDeathLocation" => if let Tag.Compound(at) = value {
                             if let ok(dimension) = Identifier.parse(text_field(at, "dimension") ?? String()) {
@@ -45137,6 +45142,9 @@ impl Network {
                 if m.contains("sprinting") { self.set_sprinting(mut con, int_or(m, "sprinting", 0) != 0) }
                 if m.contains("no_damage_ticks") { con.player.damage_cooldown = int_or(m, "no_damage_ticks", 0).max(0) }
                 if m.contains("last_damage") { con.player.last_hurt = float_field(m, "last_damage", 0.0f32) }
+                if m.contains("arrows") { con.player.entity_data.set(ARROW_COUNT, Value.Number(int_or(m, "arrows", 0).max(0))) }
+                if m.contains("stingers") { con.player.entity_data.set(STINGER_COUNT, Value.Number(int_or(m, "stingers", 0).max(0))) }
+                if m.contains("attack_ticks") { con.player.attack_ticker = int_or(m, "attack_ticks", 0).max(0) }
                 for (key, flag) in STATE_FLAGS {
                     if m.contains(key) { con.player.entity_data.set_flag(SHARED_FLAGS, flag, int_or(m, key, 0) != 0) }
                 }
@@ -45149,6 +45157,8 @@ impl Network {
                     if m.contains("jumping") { mob.living.jumping = int_or(m, "jumping", 0) != 0 }
                     if m.contains("no_damage_ticks") { mob.living.damage_cooldown = int_or(m, "no_damage_ticks", 0).max(0) }
                     if m.contains("last_damage") { mob.living.last_hurt = float_field(m, "last_damage", 0.0f32) }
+                    if m.contains("arrows") { mob.living.data.set(ARROW_COUNT, Value.Number(int_or(m, "arrows", 0).max(0))) }
+                    if m.contains("stingers") { mob.living.data.set(STINGER_COUNT, Value.Number(int_or(m, "stingers", 0).max(0))) }
                     for (key, flag) in STATE_FLAGS {
                         if m.contains(key) { mob.living.data.set_flag(SHARED_FLAGS, flag, int_or(m, key, 0) != 0) }
                     }
@@ -45241,6 +45251,13 @@ impl Network {
             },
             "respawn" => self.queued.push_last(Queued.ForPlugin(con.conn, PlayerTask.Respawn)),
             "commands" => self.queued.push_last(Queued.ForPlugin(con.conn, PlayerTask.Commands)),
+            // What they have on mended by experience, as an orb does it, and how much is left.
+            "mend" => {
+                let left = self.repair_with_xp(mut con, int_or(m, "amount", 0).max(0), -1)
+                var out = JavaHashMap<String, Tag>()
+                out.insert(String("left"), Tag.Int(left))
+                answer = LiveAnswer.Done(Tag.Compound(out))
+            },
             "save" => self.queued.push_last(Queued.ForPlugin(con.conn, PlayerTask.Save)),
             "active" => con.player.last_action = millis(self.now),
             "sleep_ignored" => {
@@ -45256,7 +45273,8 @@ impl Network {
             },
             "wake" => if con.player.sleeping != none { self.stop_sleep_in_bed(mut con, true, true) },
             "health_scale" => {
-                con.health_scale = if m.contains("scale") { some(float_field(m, "scale", 20.0f32)) } else { none }
+                con.kept_scale = float_field(m, "scale", con.kept_scale)
+                con.health_scale = if int_or(m, "on", 1) != 0 { some(con.kept_scale) } else { none }
                 self.send_own_health(mut con)
             },
             "compass" => {
@@ -45404,7 +45422,9 @@ impl Network {
         if let from = con.peer { out.insert(String("port"), Tag.Int(i32(from.port))) }
         if let name = con.brand { out.insert(String("brand"), Tag.Str(name.copy())) }
         if let mode = con.player.previous_mode { out.insert(String("previous_mode"), Tag.Str(mode.name())) }
-        if let scale = con.health_scale { out.insert(String("health_scale"), Tag.Float(scale)) }
+        if con.peer != none { out.insert(String("raw_address"), Tag.Str(addr_string(con.peer))) }
+        out.insert(String("health_scale"), Tag.Float(con.kept_scale))
+        out.insert(String("health_scaled"), Tag.Byte(if con.health_scale != none { 1 } else { 0 }))
         let compass = if let at = con.compass { at.value.copy() } else { GlobalPos { dimension: self.effective_respawn.dimension.copy(), pos: self.effective_respawn.pos } }
         out.insert(String("compass_dimension"), Tag.Str(compass.dimension.to_string()))
         out.insert(String("compass"), Tag.IntArray([compass.pos.x, compass.pos.y, compass.pos.z]))
@@ -45415,6 +45435,47 @@ impl Network {
         out.insert(String("input"), Tag.Int(i32(con.player.input_flags)))
         out.insert(String("unlisted"), Tag.List(if let h = con.hiding { h.value.unlisted().map(|id| Tag.IntArray(Uuid.new(id.0, id.1).ints())) } else { List<Tag>() }))
         self.put_conn(slot, con)
+        return LiveAnswer.Done(Tag.Compound(out))
+    }
+
+    // What the player of the UUID in `m` has saved, `data`, or how much of the statistic in `kind` and
+    // `value` where it has those, `count`. They needn't be here: it's what their files say then, and
+    // nothing for who has none (CAL-2835).
+    fn plugin_saved_look(mut self, m: JavaHashMap<String, Tag>) -> LiveAnswer {
+        let id = uuid_field(m, "uuid") else return LiveAnswer.Refused(STATUS_BAD_ARGUMENT, "no uuid")
+        let here = self.slot_of_uuid_anywhere((id.most, id.least))
+        var out = JavaHashMap<String, Tag>()
+        if let kind = text_field(m, "kind") {
+            let value = text_field(m, "value") ?? String()
+            if let slot = here {
+                out.insert(String("count"), Tag.Int(self.connections[slot]!.value!.player.stats.value(kind, value)))
+                return LiveAnswer.Done(Tag.Compound(out))
+            }
+            self.wait_player_saves(id)
+            var lines = List<Entry>()
+            var path = String()
+            var json: Json? = none
+            if let files = self.stats_files {
+                path = files.file(id.to_string())
+                json = files.load(path, mut lines)
+            }
+            let (path_read, json_read) = self.link.json_file(path, json, mut lines)
+            if let codecs = self.items {
+                let stats = PlayerStats.loaded(codecs, json_read, path_read, mut lines)
+                out.insert(String("count"), Tag.Int(stats.value(kind, value)))
+            }
+            for e in lines { self.logs.push(e.copy()) }
+            return LiveAnswer.Done(Tag.Compound(out))
+        }
+        if let slot = here {
+            out.insert(String("data"), self.player_data_tag(slot))
+            return LiveAnswer.Done(Tag.Compound(out))
+        }
+        match self.player_data_saved(GameProfile { id: id, name: String("a player who isn't here"), properties: List<ProfileProperty>() }) {
+            ok(some(data)) => out.insert(String("data"), Tag.Compound(data)),
+            ok(none) => {},
+            err(e) => self.logs.push(Entry.warn("Failed to load what {id.to_string()} has saved: {e}")),
+        }
         return LiveAnswer.Done(Tag.Compound(out))
     }
 
@@ -45785,6 +45846,10 @@ impl Network {
             let is_heard = self.hooks.has(EVENT_EXPLOSION) or self.hooks.has(EVENT_EXPLOSION_BLOCKS) or self.hooks.has(EVENT_ENTITY_DAMAGE)
             return LiveAnswer.Done(Tag.Byte(if is_heard { 1 } else { 0 }))
         }
+        if what == "get_saved" {
+            let Tag.Compound(m) = with else return LiveAnswer.Refused(STATUS_BAD_ARGUMENT, "not a compound")
+            return self.plugin_saved_look(m)
+        }
         if what == "get_ray" or what == "get_near" {
             let Tag.Compound(m) = with else return LiveAnswer.Refused(STATUS_BAD_ARGUMENT, "not a compound")
             if usize.wrap(entity) >= self.levels.len() { return LiveAnswer.Refused(STATUS_STALE_HANDLE, "no such world") }
@@ -45891,6 +45956,7 @@ impl Network {
         var riders = List<i32>()
         var shared = 0
         var target: i32? = none
+        var camera: i32? = none
         match who {
             Picked.Player(slot) => {
                 let bx = self.connections[slot] else return none
@@ -45905,7 +45971,6 @@ impl Network {
                 out.insert(String("eyes"), Tag.Double(scaled_eye_height(pose, c.player.scale)))
                 out.insert(String("pose"), Tag.Str(pose_word(pose)))
                 out.insert(String("ticks"), Tag.Int(c.player.own_ticks))
-                out.insert(String("ready"), Tag.Float(strength_scale(c)))
                 out.insert(String("last_damage"), Tag.Float(c.player.last_hurt))
                 out.insert(String("no_damage_ticks"), Tag.Int(c.player.damage_cooldown))
                 shared = i32(c.player.entity_data.byte(SHARED_FLAGS))
@@ -45921,7 +45986,10 @@ impl Network {
                     if c.player.use_duration - c.player.use_remaining >= 5 and self.stack_component(used.copy(), "minecraft:blocks_attacks") != none { flags.push(Tag.Str("blocking")) }
                 }
                 if let (most, least) = c.player.hurt_by_player { out.insert(String("killer"), Tag.IntArray(Uuid.new(most, least).ints())) }
-                if c.player.camera_id != c.player.entity_id and c.player.camera != none { out.insert(String("camera"), Tag.Int(c.player.camera_id)) }
+                out.insert(String("arrows"), Tag.Int(c.player.entity_data.number(ARROW_COUNT)))
+                out.insert(String("stingers"), Tag.Int(c.player.entity_data.number(STINGER_COUNT)))
+                out.insert(String("attack_ticks"), Tag.Int(c.player.attack_ticker))
+                if c.player.camera_id != c.player.entity_id and c.player.camera != none { camera = some(c.player.camera_id) }
                 if let es_box = self.entities[dim] { if let es = es_box.value { riders = es.list.passengers_of(c.player.entity_id) } }
             },
             Picked.Entity(d, id) => {
@@ -45956,6 +46024,8 @@ impl Network {
                         if self.stack_component(used.copy(), "minecraft:blocks_attacks") != none { flags.push(Tag.Str("blocking")) }
                     }
                     if mob.living.jumping { flags.push(Tag.Str("jumping")) }
+                    out.insert(String("arrows"), Tag.Int(mob.living.data.number(ARROW_COUNT)))
+                    out.insert(String("stingers"), Tag.Int(mob.living.data.number(STINGER_COUNT)))
                 } else {
                     out.insert(String("pose"), Tag.Str("standing"))
                 }
@@ -45976,6 +46046,7 @@ impl Network {
         out.insert(String("flags"), Tag.List(flags))
         if let v = vehicle { if let id = self.uuid_with(dim, v) { out.insert(String("vehicle"), Tag.IntArray(id.ints())) } }
         if let t = target { if let id = self.uuid_with(dim, t) { out.insert(String("target"), Tag.IntArray(id.ints())) } }
+        if let c = camera { if let id = self.uuid_with(dim, c) { out.insert(String("camera"), Tag.IntArray(id.ints())) } }
         if not riders.is_empty() {
             var all = List<Tag>()
             for r in riders { if let id = self.uuid_with(dim, r) { all.push(Tag.IntArray(id.ints())) } }
