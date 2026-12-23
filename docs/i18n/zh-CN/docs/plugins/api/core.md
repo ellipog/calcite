@@ -15,7 +15,7 @@ ABI 版本、特性、能力、错误、日志以及本次调用的输入和输�
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 0 | 1.0 | region, global, worldgen, net, storage | 无 | `core` | 不绑定协议版本 |
+| 0 | 1.0 | region, global, worldgen, net, storage, server | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_abi_version(uint64_t ctx, uint32_t* out);
@@ -29,7 +29,7 @@ int32_t calcite_v1_abi_version(uint64_t ctx, uint32_t* out);
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 1 | 1.0 | region, global, worldgen, net, storage | 无 | `core` | 不绑定协议版本 |
+| 1 | 1.0 | region, global, worldgen, net, storage, server | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_has_feature(uint64_t ctx, uint32_t feature);
@@ -47,7 +47,7 @@ int32_t calcite_v1_has_feature(uint64_t ctx, uint32_t feature);
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 2 | 1.0 | region, global, worldgen, net, storage | 无 | `core` | 不绑定协议版本 |
+| 2 | 1.0 | region, global, worldgen, net, storage, server | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_has_capability(uint64_t ctx, uint32_t capability);
@@ -65,7 +65,7 @@ int32_t calcite_v1_has_capability(uint64_t ctx, uint32_t capability);
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 3 | 1.0 | region, global, worldgen, net, storage | 无 | `core` | 不绑定协议版本 |
+| 3 | 1.0 | region, global, worldgen, net, storage, server | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_last_error(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
@@ -79,7 +79,7 @@ int32_t calcite_v1_last_error(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 4 | 1.0 | region, global, worldgen, net, storage | 无 | `core` | 不绑定协议版本 |
+| 4 | 1.0 | region, global, worldgen, net, storage, server | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_log(uint64_t ctx, uint32_t level, const uint8_t* message_ptr, size_t message_len);
@@ -98,7 +98,7 @@ int32_t calcite_v1_log(uint64_t ctx, uint32_t level, const uint8_t* message_ptr,
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 5 | 1.0 | region, global, worldgen, net, storage | 无 | `core` | 不绑定协议版本 |
+| 5 | 1.0 | region, global, worldgen, net, storage, server | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_plugin_id(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
@@ -112,7 +112,7 @@ int32_t calcite_v1_plugin_id(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 6 | 1.0 | region, global, worldgen, net, storage | 无 | `core` | 不绑定协议版本 |
+| 6 | 1.0 | region, global, worldgen, net, storage, server | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_invocation_input(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
@@ -126,7 +126,7 @@ int32_t calcite_v1_invocation_input(uint64_t ctx, uint8_t* out_ptr, size_t out_c
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 7 | 1.0 | region, global, worldgen, net, storage | 无 | `core` | 不绑定协议版本 |
+| 7 | 1.0 | region, global, worldgen, net, storage, server | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_invocation_output(uint64_t ctx, const uint8_t* data_ptr, size_t data_len);
@@ -144,7 +144,7 @@ int32_t calcite_v1_invocation_output(uint64_t ctx, const uint8_t* data_ptr, size
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 8 | 1.0 | region, global, worldgen, net, storage | 无 | `core` | 不绑定协议版本 |
+| 8 | 1.0 | region, global, worldgen, net, storage, server | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_scratch_read(uint64_t ctx, uint64_t buffer, uint64_t offset, uint32_t len, uint8_t* out_ptr, size_t out_cap);
@@ -164,7 +164,7 @@ int32_t calcite_v1_scratch_read(uint64_t ctx, uint64_t buffer, uint64_t offset, 
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 9 | 1.0 | region, global, worldgen, net, storage | 无 | `core` | 不绑定协议版本 |
+| 9 | 1.0 | region, global, worldgen, net, storage, server | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_scratch_free(uint64_t ctx, uint64_t buffer);
@@ -182,10 +182,24 @@ int32_t calcite_v1_scratch_free(uint64_t ctx, uint64_t buffer);
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 135 | 1.0 | region, global, worldgen, net, storage | 无 | `core` | 不绑定协议版本 |
+| 135 | 1.0 | region, global, worldgen, net, storage, server | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_take_result(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
 ```
 
 结果： `bytes`. 保留的结果字节。
+
+## plugin_limits
+
+此插件在这里可以使用多少内存和栈，运营者可以用 `heap-mb` 更改。自行管理内存的插件（例如从 Java 转换来的插件）会在加载时查询，并在被服务器停止之前以自己的方式报告资源耗尽。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 300 | 1.20 | region, global, worldgen, net, storage, server | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_plugin_limits(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+结果： [`layout:PluginLimits`](types.md#pluginlimits). 上限。

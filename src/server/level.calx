@@ -103,13 +103,13 @@ import world.block_entity_updates.{custom_update_tag}
 import world.level_queue.{LevelQueue, QueueEntry}
 import server.rays.{Reach as RayReach, Terrain as RayTerrain, TerrainView as RayTerrainView}
 import server.ray_work.{ColumnNow, ColumnWords}
-import world.anti_xray.{AntiXray, Band as XrayBand, COVERS, Config as XrayConfig, FAKEABLE, FAKE_REACH, FIELD_TRACED, GROUND, HIDES, IN_FIELD, NEAR as XRAY_NEAR, Scratch as XrayScratch, Setup as XraySetup, SkyLight, TRACED, TRACED_TAGS, UNCOVER_REACH, VEIN_SIDES, dark_kept as xray_dark_kept, kind_of as xray_kind, scatter_table}
+import world.anti_xray.{AIRY, AntiXray, Band as XrayBand, COVERS, Config as XrayConfig, DISGUISE, FAKEABLE, FAKE_REACH, FIELD_TRACED, GROUND, HIDES, IN_FIELD, NEAR as XRAY_NEAR, Scratch as XrayScratch, Setup as XraySetup, SkyLight, TRACED, TRACED_TAGS, UNCOVER_REACH, VEIN_SIDES, dark_kept as xray_dark_kept, kind_of as xray_kind, scatter_table}
 import world.change_log.{CHANGE_BLOCK, CHANGE_ENTITY_PUT, CHANGE_ITEM_GONE, Change, ChangeCause, ChangeLog, ItemNote, data_changes}
 import world.edits.{Edits}
 import world.guards.{Doer, GuardBox, GuardSet, Guards}
 import world.world_causes.{ACT_BUILD, CAUSE_COMMAND, CAUSE_DECAY, CAUSE_DISPENSER, CAUSE_FALLING, CAUSE_FLUID_FORM, CAUSE_FREEZE, CAUSE_GROWTH, CAUSE_HOPPER, CAUSE_LAVA_FLOW, CAUSE_LIGHTNING, CAUSE_MELT, CAUSE_MOB, CAUSE_OTHER, CAUSE_PISTON, CAUSE_PLAYER, CAUSE_PLUGIN, CAUSE_SOIL, CAUSE_SPREAD, CAUSE_WATER_FLOW, CAUSE_WEATHERING, cause_bit, refused_on_write}
 import world.chunk.{AIR_STATE, BlockStates, Chunk, HEIGHTMAP_KINDS, MOTION_BLOCKING, MOTION_BLOCKING_NO_LEAVES, OCEAN_FLOOR_WG, WORLD_SURFACE, WORLD_SURFACE_WG}
-import world.collision.{Aabb, CollisionBlocks, CollisionStates, PathCalls, ReadStamp, TravelCalls, facing_steps, lid_grown}
+import world.collision.{Aabb, CollisionBlocks, CollisionStates, PathCalls, ReadStamp, Rings, TravelCalls, facing_steps, lid_grown}
 import world.living_view.{LivingView}
 import world.distance.{DistanceManager, MAX_CHUNK_COORDINATE, Nearby, Ticking}
 import world.entities.{Entities, EntityTicking}
@@ -187,6 +187,7 @@ import world.pos.{BlockPos, ChunkPos, pack_chunk}
 import world.spawn.{respawn_pos_in_cave_live, respawn_pos_live, standing_y_live}
 import world.tickets.{FULL_LEVEL, Holders, REFERENCES_LEVEL, Ticket, TicketStorage, TicketType}
 import world.states.{StateCodec}
+import world.swept.{Swept}
 import world.chunk_reads.{ChunkReads, FullReads, HELD_CHUNK, HELD_NONE, NOT_HELD, READ_BIOMES, READ_FULL, READ_STARTS, READ_STRUCTURES, read_level}
 import world.ticks.{ChunkTicks, ScheduledTick}
 import server.region_ticks.{TickQueues}
@@ -213,7 +214,7 @@ import worldgen.interval.{Thrown}
 import worldgen.locate.{KnownStart, LevelStarts, Nearest, Reach, Saved as KnownStarts, SavedLook, SavedSource, Wanted, after_load, scan_known}
 import worldgen.references.{ChunkBitset, StartsCame}
 import worldgen.region.{BlockEntity, Placing, RegionChunk, Tick, light_value as region_light_value}
-import worldgen.pieces.{LateStarts, StartPatch}
+import worldgen.pieces.{LateStarts, StartPatch, with_late_pieces}
 import worldgen.scheduler.{Generator, Saved, WholeChunk}
 import worldgen.shapes.{Shape, edge_faces, is_in_playlist_mode, update_from_neighbours, update_shape}
 import worldgen.survive.{Env, can_survive, collision_full_at, facing_of}
@@ -763,6 +764,51 @@ impl TerrainColumns {
         return false
     }
 
+    // As `Columns.rows_lack`.
+    fn rows_lack(self, k: i64, y0: i32, y1: i32, wanted: Fn(u32) -> bool) -> bool {
+        let ct = self.chunk(k) else return true
+        if let c = ct.value.live {
+            return c.value.rows_lack(y0, y1, wanted)
+        }
+        let slot = ct.value.slot else return true
+        match slot {
+            SlotView.Saved(c) => return c.value.rows_lack(y0, y1, wanted),
+            SlotView.Flat => {
+                if let f = self.flat {
+                    return f.value.rows_lack(y0, y1, wanted)
+                }
+            },
+            SlotView.Loading => {},
+        }
+        return true
+    }
+
+    // As `Columns.sweep`, where the chunk is full.
+    fn sweep(self, k: i64, table: List<u8>, box: mut Swept) -> bool {
+        if self.buckets.is_empty() {
+            return false
+        }
+        let ct = self.buckets[terrain_bucket_of(k)].value.chunks.find(k) else return false
+        if not ct.value.full {
+            return false
+        }
+        let (cx, cz) = (i32.wrap(k), i32.wrap(k >> 32))
+        if let c = ct.value.live {
+            c.value.sweep(cx, cz, table, mut box)
+            return true
+        }
+        let slot = ct.value.slot else return false
+        match slot {
+            SlotView.Saved(c) => c.value.sweep(cx, cz, table, mut box),
+            SlotView.Flat => {
+                let f = self.flat else return false
+                f.value.sweep(cx, cz, table, mut box)
+            },
+            SlotView.Loading => return false,
+        }
+        return true
+    }
+
     // As `Columns.state`.
     fn state(self, k: i64, x: i32, y: i32, z: i32) -> u32? {
         let ct = self.chunk(k) else return none
@@ -778,6 +824,24 @@ impl TerrainColumns {
                 }
             },
             SlotView.Loading => {},
+        }
+        return none
+    }
+
+    // As `Columns.cached_conductor`, where the chunk is full, as a spawn reads no other's blocks.
+    fn known_conductor(self, k: i64, x: i32, y: i32, z: i32) -> bool? {
+        if self.buckets.is_empty() {
+            return none
+        }
+        let ct = self.buckets[terrain_bucket_of(k)].value.chunks.find(k) else return none
+        if not ct.value.full {
+            return none
+        }
+        if let c = ct.value.live {
+            return c.value.known_conductor(x, y, z)
+        }
+        if let SlotView.Saved(c) = ct.value.slot {
+            return c.value.known_conductor(x, y, z)
         }
         return none
     }
@@ -1333,6 +1397,18 @@ impl Columns {
             }
         }
         return AIR_STATE
+    }
+
+    // Whether the block there conducts redstone, where the chunk that's kept to be ticked knows.
+    fn cached_conductor(self, x: i32, y: i32, z: i32) -> bool? {
+        if self.rtick_kind == RTICK_SAVED {
+            if let sc = self.rtick_saved {
+                return sc.value.known_conductor(x, y, z)
+            }
+        } else if self.rtick_kind == RTICK_LIVE {
+            return self.live_chunks[self.rtick_live_idx].known_conductor(x, y, z)
+        }
+        return none
     }
 
     fn cached_air_rows(self, y0: i32, y1: i32) -> bool {
@@ -3313,6 +3389,9 @@ pub struct Level {
     // their holders came to be full, each to take the place of what's held as it comes.
     init_asked: OpenHashSet<i64> = OpenHashSet<i64>()
     init_bodies: OpenHashSet<i64> = OpenHashSet<i64>()
+    // Those held as `close_decorated` handed them to be saved, each with its last hand-over, which
+    // `drained` tells the generator.
+    held_decorated: Map<i64, u64> = Map<i64, u64>()
     finish_asked: OpenHashSet<i64> = OpenHashSet<i64>()
     // In a replay, the chunks whose next read the recording's generator handed back decorated and
     // no further (CAL-901).
@@ -3706,6 +3785,9 @@ pub struct Level {
     // Structure starts synchronously fetched for referenced start chunks not yet held in
     // `columns.rests` or `protos`, as `StructureManager.fillStartsForStructure` reads them.
     fetched_starts: OpenHashMap<i64, Tag?> = OpenHashMap<i64, Tag?>()
+    // The starts of the chunks that were in `protos` and are being loaded, till they're in, as
+    // vanilla's holder has its `ProtoChunk` all along, `keep_starts`.
+    loading_starts: OpenHashMap<i64, Tag?> = OpenHashMap<i64, Tag?>()
     /// What the network lends the loot the level rolls by itself, the world's scores, storages
     /// and attributes as they were when it last lent them, and the entities that may be its
     /// rolls' `THIS_ENTITY` (CAL-678); none till it's first lent.
@@ -3721,6 +3803,8 @@ pub struct Level {
     // nothing (D2490).
     xray_config: XrayConfig? = none
     xray: Shared<AntiXray>? = none
+    // Whether the flat world's chunk has anything it hides, once it's been looked for.
+    flat_hides: bool? = none
     // With the anti-xray's `ray`, which blocks stop sight, by column, for the players' watches,
     // and the blocks that changed since the network last took them, each with whether a line or
     // a candidate may have changed with it, `sight_block` (D2490).
@@ -4414,6 +4498,10 @@ pub struct Level {
     /// The ops plugins' `combat` claims ask of hurts in it this tick, by the victim's type, set as
     /// the tick starts; empty without any (CAL-2186).
     pub combat_claims: CombatAsks = CombatAsks()
+    /// What plugins are asked about in the middle of a turn here this tick, as the bits
+    /// `HEARS_DAMAGE` and `HEARS_HEAL` (CAL-2822). None on a worker's view of it, as no mob is lent
+    /// to one then.
+    pub hears: u32 = 0
     /// What calls plugins' `combat` ops for hurts in it, which the network lends it around what
     /// may hurt an entity a claim covers on the server's thread and takes away after; none
     /// otherwise, and always on a worker's view of it, whose mobs no such claim covers (CAL-2186).
@@ -4754,6 +4842,8 @@ impl Level {
                             v.columns.rests.index.insert(key, held.copy())
                         } else if let proto = self.protos.find(key) {
                             if proto.started { v.fetched_starts.insert(key, proto.starts.copy()) }
+                        } else if let kept = self.loading_starts.find(key) {
+                            v.fetched_starts.insert(key, kept.copy())
                         } else if let cached = self.fetched_starts.find(key) {
                             v.fetched_starts.insert(key, cached.copy())
                         }
@@ -4937,6 +5027,12 @@ impl Level {
     }
 
     fn put_column_body(mut self, k: i64, column: own Body) {
+        if not self.loading_starts.is_empty() {
+            match column {
+                Body.Loading => {},
+                _ => _ = self.loading_starts.remove(k),
+            }
+        }
         self.drop_chunk_vibrations(k)
         let tracked = self.tracks_weather_readiness()
         let before = tracked and self.weather_ready_key(k)
@@ -5740,6 +5836,16 @@ impl Level {
         var in_fresh = Box(Level.new(0, 0))
         self.mob_view(mut in_fresh, fresh)
         return (was_stale, was_kept, in_kept.value.has_catalyst_near(x, y, z), in_fresh.value.has_catalyst_near(x, y, z))
+    }
+
+    /// The chunks held whole and unsaved that the journal's next batch doesn't have, as no one
+    /// changed them since they were made, for tests (CAL-2917).
+    pub fn unqueued_for_test(self) -> List<ChunkPos> {
+        var out = List<ChunkPos>()
+        for k in self.unsaved {
+            if self.saves_whole(k) and not self.journal_dirty.contains(k) { out.push(unpacked(k)) }
+        }
+        return out
     }
 
     /// How many block entities wait to be promoted in the chunk at `pos`, for tests (CAL-2916).
@@ -6768,6 +6874,7 @@ impl Level {
     pub fn set_anti_xray(mut self, config: own XrayConfig?) {
         self.xray_config = config
         self.xray = none
+        self.flat_hides = none
         self.ray_terrain = none
         self.ray_changes.clear()
         self.ray_chunks.clear()
@@ -6852,6 +6959,9 @@ impl Level {
         if config.scatter {
             let picks = scatter_table(self.key.copy())
             ground = named_states(codec, picks.ground)
+            // And what the hidden blocks here are sent as, which a flat world's layers or a pack
+            // may choose, or the real ores would be the only ones in it (D2609).
+            ground.extend(named_states(codec, [config.low.copy(), config.high.copy()]))
             for b in picks.bands {
                 var band = XrayBand { from: b.from, high: [], low: [] }
                 for name in b.high {
@@ -6935,6 +7045,29 @@ impl Level {
         }
         let stamp = if near { self.reveal_ask(pos.pack()) } else { 0u64 }
         return some(Hiding { xray: xray, around: around, edges: edges, stamp: stamp })
+    }
+
+    // The flat world's chunk with what the packet of the one at `pos` hides, or none where its
+    // layers have nothing to hide, as the ordinary flat world's, and it's sent as it is (D2609).
+    fn flat_hidden(mut self, pos: ChunkPos) -> (Shared<Chunk>, Hiding)? {
+        if self.flat_hides == some(false) { return none }
+        let xray = self.anti_xray() else return none
+        let chunk = self.columns.shared_flat.copy() else return none
+        if self.flat_hides == none {
+            // Its columns are all alike. Ground is only sent as an ore well under the top.
+            var found = false
+            var top = i32.MIN
+            let bottom = chunk.value.min_y()
+            for y in (bottom..bottom + i32.wrap(chunk.value.section_count()) * 16).rev() {
+                let class = xray.value.class(chunk.value.block(0, y, 0))
+                if top == i32.MIN and class & AIRY == 0 { top = y }
+                if class & (HIDES | DISGUISE) != 0 or (class & GROUND != 0 and y <= top - FAKE_REACH) { found = true }
+            }
+            self.flat_hides = some(found)
+            if not found { return none }
+        }
+        let hiding = self.hiding_for(pos) else return none
+        return some((chunk, hiding))
     }
 
     /// The sides of chunks sent while the chunk beside wasn't held to read, `edges_owed`, looked
@@ -8452,6 +8585,7 @@ impl Level {
         }
         self.columns.flat_uniform_heights = heights
         self.columns.shared_flat = some(Shared(flat.chunk.copy()))
+        self.flat_hides = none
         self.columns.shared_gen_flat = none
         self.columns.shared_gen_flat_unpacked = none
         self.columns.flat = some(flat)
@@ -8475,6 +8609,7 @@ impl Level {
         self.has_sky = context.sky_light
         // Its anti-xray is made again for its sky (`anti_xray`).
         self.xray = none
+        self.flat_hides = none
         self.ray_terrain = none
         self.ray_changes.clear()
         self.ray_chunks.clear()
@@ -9548,6 +9683,7 @@ impl Level {
             }
         }
         _ = self.fetched_starts.remove(k)
+        _ = self.loading_starts.remove(k)
         self.protos.insert(k, proto)
         return true
     }
@@ -9734,6 +9870,19 @@ impl Level {
     fn drop_proto(mut self, k: i64) {
         _ = self.protos.remove(k)
         _ = self.fetched_starts.remove(k)
+        _ = self.loading_starts.remove(k)
+    }
+
+    // The same as its chunk loads, but for its starts, kept till that's in. A mob spawning in a
+    // chunk that refers to them asks for them before then, and reading them again waits behind
+    // every chunk asked for as players move, which held a tick for up to half a second.
+    fn keep_starts(mut self, k: i64) {
+        let held = self.protos.remove(k)
+        _ = self.fetched_starts.remove(k)
+        if self.columns.slots.contains(k) { return }
+        if let p = held {
+            if p.started { self.loading_starts.insert(k, p.starts) }
+        }
     }
 
     /// Whether `ensureLoadedAndValid` reads the chunk at `pos` at `EMPTY` now, its points of
@@ -10044,6 +10193,12 @@ impl Level {
     /// Whether the chunk at `pos` is full, as a chunk's future for `FULL` is done.
     pub fn full(self, pos: ChunkPos) -> bool {
         return self.full_k(pos.pack())
+    }
+
+    /// Whether `getBlockState` at x, y, z on the server's thread would wait for its chunk: in the
+    /// world's bounds, `isInValidBounds`, in a chunk that isn't full (CAL-2962).
+    pub fn waits_for_read(self, x: i32, y: i32, z: i32) -> bool {
+        return self.in_height(y) and in_valid_across(x, z) and not self.full_k(pack_chunk(x >> 4, z >> 4))
     }
 
     fn full_k(self, k: i64) -> bool {
@@ -20696,7 +20851,8 @@ impl Level {
 
     /// The chunk at `pos` as it's sent, `ClientboundLevelChunkWithLightPacket`'s ID and fields:
     /// as it was saved, or flat, with the light light gave for it. A flat chunk whose neighbours
-    /// are flat is the flat world's body. A far read in a flat world uses its saved light.
+    /// are flat is the flat world's body, unless its layers have something anti-xray hides.
+    /// A far read in a flat world uses its saved light.
     /// Each block entity in it is sent with its update tag,
     /// `BlockEntityInfo.create`.
     ///
@@ -20773,7 +20929,8 @@ impl Level {
                     }
                 } else {
                     let hiding = if let Body.Saved(_) = self.columns.slots[k] { self.hiding_for(pos) } else { none }
-                    self.packet_hidden(hiding != none)
+                    let flat_hidden = if let Body.Flat = self.columns.slots[k] { self.flat_hidden(pos) } else { none }
+                    self.packet_hidden(hiding != none or flat_hidden != none)
                     match self.columns.slots[k] {
                         Body.Saved(s) => {
                             if defer_encode {
@@ -20783,7 +20940,14 @@ impl Level {
                             }
                         },
                         Body.Flat => {
-                            if not self.flat_around(pos) {
+                            if let (chunk, hides) = flat_hidden {
+                                let lit = if self.flat_around(pos) { flat.light() } else { light }
+                                if defer_encode {
+                                    pending_made = some(PendingChunk { pos: pos, chunk: chunk, light: lit, block_entities: [], hiding: some(hides) })
+                                } else {
+                                    made = some(chunk_packet(pos, chunk.value, lit, [], some(hides)))
+                                }
+                            } else if not self.flat_around(pos) {
                                 if let f = self.columns.flat {
                                     if defer_encode {
                                         pending_made = some(PendingChunk { pos: pos, chunk: Shared(f.chunk.copy()), light: light, block_entities: [] })
@@ -20842,6 +21006,16 @@ impl Level {
             if let p = packet {
                 return ChunkPacket.Plain(p)
             }
+        }
+        if let (chunk, hides) = self.flat_hidden(pos) {
+            self.packet_hidden(true)
+            // The level doesn't hold it, so nothing's kept of it to look at again.
+            _ = self.edges_owed.remove(k)
+            _ = self.reveals.remove(k)
+            if defer_encode {
+                return ChunkPacket.Pending(PendingChunk { pos: pos, chunk: chunk, light: flat.light(), block_entities: [], hiding: some(hides) })
+            }
+            return ChunkPacket.Plain(chunk_packet(pos, chunk.value, flat.light(), [], some(hides)))
         }
         return ChunkPacket.Plain(flat.chunk_packet(pos.x, pos.z))
     }
@@ -22936,12 +23110,8 @@ impl Level {
         self.touched_tick = -1
     }
 
-    /// The generator, told the server's stopping, has no chunk out any more, and has handed over
-    /// every decoration that changed what's held decorated and no further, `Done.Drained`
-    /// (CAL-1066): each such chunk unsaved, as it was or as a decoration since changed it, is
-    /// handed to be saved, as `close_chunks` hands the rest, once light's given it its light, and
-    /// then the IO thread writes what it's been handed and closes the region files.
-    pub fn drained(mut self) {
+    /// Each unsaved chunk held decorated and no further handed to be saved, `drained`'s first step.
+    pub fn close_decorated(mut self) {
         var keys = List<i64>()
         for k in self.unsaved {
             if self.init_bodies.contains(k) {
@@ -22955,13 +23125,26 @@ impl Level {
                 if s.init_only { held.push((k, s.handed)) }
             }
         }
-        held.sort()
+        for (k, handed) in held { self.held_decorated.insert(k, handed) }
         for k in keys {
             self.close_chunk(k)
         }
+    }
+
+    /// The generator, told the server's stopping, has no chunk out any more, and has handed over
+    /// every decoration that changed what's held decorated and no further, `Done.Drained`
+    /// (CAL-1066): each such chunk unsaved, as it was or as a decoration since changed it, is
+    /// handed to be saved, as `close_chunks` hands the rest, once light's given it its light, and
+    /// then the IO thread writes what it's been handed and closes the region files.
+    pub fn drained(mut self) {
+        self.close_decorated()
         self.columns.invalidate_rtick()
         self.post_lit.clear()
         self.finish_light()
+        var held = List<(i64, u64)>()
+        for (k, handed) in self.held_decorated { held.push((k, handed)) }
+        held.sort()
+        self.held_decorated.clear()
         var jobs = self.jobs.take() else return
         // The generator writes what it kept of any other it handed over, which never came to be
         // held (CAL-2884).
@@ -24981,9 +25164,10 @@ impl Level {
     }
 
     /// What the IO threads, chunks' and points of interest's, logged since the server last took in
-    /// what they did, for a server that won't take in the rest, as one that failed to start, which
-    /// logs them as it ends (CAL-1886): a call they or their stores gave up on among them. The
-    /// rest `take_done` and `take_poi_done` give as they would have.
+    /// what they did, for a server that may not take in the rest, as one that failed to start, which
+    /// logs them as it ends (CAL-1886), or one a hot restart takes over from (CAL-2966): a call
+    /// they or their stores gave up on among them. The rest `take_done` and `take_poi_done` give as
+    /// they would have.
     pub fn take_io_lines(mut self) -> List<Entry> {
         var lines = List<Entry>()
         var rest = Deque<Done>()
@@ -24991,6 +25175,7 @@ impl Level {
         while let event = done.pop_first() {
             match event {
                 Done.Logged(e) => lines.push(e.copy()),
+                Done.Wrote(held) => lines.extend(held.copy()),
                 Done.DrainLogs(held) => lines.extend(held.copy()),
                 _ => rest.push_last(event),
             }
@@ -25493,6 +25678,14 @@ impl Level {
         if let packed = self.columns.rests.take(k) {
             self.columns.rests.put(k, with_late_rest(packed, pieces.value))
         }
+        if self.protos.contains(k) {
+            let starts = with_late_starts(self.protos[k].starts, pieces.value)
+            self.protos[k].starts = starts
+        }
+        if self.loading_starts.contains(k) {
+            let starts = with_late_starts(self.loading_starts[k], pieces.value)
+            self.loading_starts.insert(k, starts)
+        }
         if self.columns.slots.contains(k) {
             if let Body.Saved(s) = mut self.columns.slots[k] {
                 with_late_saved(mut s, pieces.value)
@@ -25508,10 +25701,14 @@ impl Level {
                 with_late_loaded(mut h.loaded, pieces.value)
             }
         }
+        // The last of them, queued for a storage provider before these pieces came (CAL-2917).
+        let queued = self.chunks_checkpointed
+        var again: Whole? = none
         for item in mut self.saving {
             if item.0 == k {
                 let r = with_late_rest(item.1.rest, pieces.value)
                 item.1.rest = r
+                if queued { again = some(item.1.copy()) }
             }
         }
         for shard in mut self.saving_per_shard {
@@ -25519,9 +25716,11 @@ impl Level {
                 if item.0 == k {
                     let r = with_late_rest(item.1.rest, pieces.value)
                     item.1.rest = r
+                    if queued { again = some(item.1.copy()) }
                 }
             }
         }
+        if let whole = again { self.queue_checkpoint(k, whole) }
         if self.preflush_unloaded.contains(k) {
             let r = with_late_rest(self.preflush_unloaded[k].rest, pieces.value)
             self.preflush_unloaded[k].rest = r
@@ -25927,8 +26126,10 @@ impl Level {
         let reach = if self.opened { LIGHT_BORDER } else { FULL }
         // What it held for a status before `FULL` goes once its level's past them, or its chunk
         // loads (CAL-526).
-        if level > PROTO_LEVEL or level <= reach {
+        if level > PROTO_LEVEL {
             self.drop_proto(k)
+        } else if level <= reach {
+            self.keep_starts(k)
         }
         // Taken past `STRUCTURE_REFERENCES` before it's read, its references are made; let go of
         // then, as its holder goes past 44, vanilla saves its `ProtoChunk` with them, and reads
@@ -26553,6 +26754,7 @@ impl Level {
     // Saves the chunk at `k` with the light light has for it, if it's lit, once light gives it,
     // as it `went` or as the server stops. A read of it waits for the save.
     fn save_lit(mut self, k: i64, whole: own Whole, went: bool) {
+        if self.chunks_checkpointed { self.queue_checkpoint(k, whole) }
         if not self.lighting {
             self.save_now(k, whole, none, false)
             return
@@ -26568,18 +26770,23 @@ impl Level {
         self.saves_waiting.insert(k, (self.saves_waiting.get(k) ?? 0) + 1)
     }
 
+    // The chunk at `k`, saved as `whole`, in the rescue journal's next batch, the only way to the
+    // storage provider that keeps the level. As it's handed over, not once light has given it its
+    // light, which a provider isn't given: the last batch may be taken before that, and a save that
+    // waited longer would go over a newer one (CAL-2917).
+    fn queue_checkpoint(mut self, k: i64, whole: Whole) {
+        if not self.journal_dirty.contains(k) {
+            self.journal_dirty.insert(k)
+            self.journal_order.push_last(k)
+        }
+        if not self.saves_whole(k) {
+            self.journal_unloaded.insert(k, whole.copy())
+        }
+    }
+
     // Hands the chunk at `k` to the savers with `light`, its light on where `on`, and the reads of
     // it that waited for its saves to the IO thread once it has none left waiting.
     fn save_now(mut self, k: i64, whole: own Whole, light: own LightData?, on: bool) {
-        if self.chunks_checkpointed {
-            if not self.journal_dirty.contains(k) {
-                self.journal_dirty.insert(k)
-                self.journal_order.push_last(k)
-            }
-            if not self.saves_whole(k) {
-                self.journal_unloaded.insert(k, whole.copy())
-            }
-        }
         let left = self.saves_waiting.get(k) ?? 0
         if let held = self.jobs.take() {
             var jobs = held
@@ -26936,6 +27143,9 @@ impl Level {
         let index = self.columns.live_idx[k]
         let count = self.plugin_biome_count()
         self.columns.live_chunks[index].replace_section_biomes(usize.wrap((y - low) >> 4), biomes, count)
+        // A flat world's one biome no longer answers for every chunk, as after `fill_biomes`.
+        self.columns.non_flat_biomes = true
+        self.columns.invalidate_rtick()
         _ = self.packets.remove(k)
         self.touched(k)
         self.mark_terrain_dirty(k)
@@ -30656,7 +30866,7 @@ fn spawn_index_test_facts(level: Level, inputs: Shared<SpawnInputs>) -> List<Str
     for (k, starts) in inputs.value.held.value {
         if let list = starts {
             for s in list.value {
-                out.push("held {k} {s.structure} {s.references} {s.pieces} {s.whole}")
+                out.push("held {k} {s.structure} {s.references} {s.pieces.value} {s.whole}")
             }
         } else {
             out.push("held {k} none")
@@ -30668,7 +30878,7 @@ fn spawn_index_test_facts(level: Level, inputs: Shared<SpawnInputs>) -> List<Str
         }
         for (k, list) in cache.starts {
             for s in list.value {
-                out.push("starts {k} {s.structure} {s.references} {s.pieces} {s.whole}")
+                out.push("starts {k} {s.structure} {s.references} {s.pieces.value} {s.whole}")
             }
         }
     }
@@ -30882,6 +31092,30 @@ fn led_data(first: str, second: str, w: f32) -> Tag {
     m.insert(String(second), Tag.Int(1))
     m.insert(String("w"), Tag.Float(w))
     return Tag.Compound(m)
+}
+
+// CAL-2917: a storage provider's chunk that waits for its light is in the journal's next batch again
+// once a piece of its structure comes late, though the last batch had it; an ordinary one isn't.
+@test
+fn a_late_piece_is_journaled_again() {
+    let pos = ChunkPos { x: 3, z: 5 }
+    let k = pos.pack()
+    let table = BlockStates.new([1], [1], 1)
+    for provider in [false, true] {
+        var level = Level.new(0, 0)
+        if provider { level.checkpoint_chunks() }
+        var piece = JavaHashMap<String, Tag>()
+        piece.insert("id", Tag.Str(String("minecraft:msroom")))
+        var start = JavaHashMap<String, Tag>()
+        start.insert("Children", Tag.List([Tag.Compound(piece.copy())]))
+        var starts = JavaHashMap<String, Tag>()
+        starts.insert("minecraft:mineshaft", Tag.Compound(start))
+        level.saving.push_last((k, Whole { chunk: Chunk.new(table, 0, 1, 0).into_shared(), rest: PackedRest.of(override_test_rest(JavaHashMap<String, Tag>(), starts)) }))
+        piece.insert("hps", Tag.Byte(1))
+        level.late_starts(pos, Shared([StartPatch { id: String("minecraft:mineshaft"), piece: 0, tag: Tag.Compound(piece) }]))
+        assert(level.journal_dirty.contains(k) == provider and level.journal_unloaded.contains(k) == provider)
+        if provider { assert(level.journal_unloaded[k].rest.unpack().structures.java_equals(level.saving[0].1.rest.unpack().structures) and "{level.journal_unloaded[k].rest.unpack().structures}".contains("hps")) }
+    }
 }
 
 // CAL-2560: a block entity led with values it already holds, to the bit and in its order, keeps
@@ -31628,6 +31862,19 @@ impl SpawnLevel for Level {
 
     fn chunk_state(self, x: i32, y: i32, z: i32) -> u32 {
         return self.state_here(x, y, z) ?? AIR_STATE
+    }
+
+    // From the level's terrain where it has some, else from the chunk cached for reads, which
+    // `chunk_state` reads first.
+    fn known_conductor(self, x: i32, y: i32, z: i32) -> bool? {
+        let k = pack_chunk(x >> 4, z >> 4)
+        if let t = self.terrain {
+            return t.value.columns.known_conductor(k, x, y, z)
+        }
+        if self.columns.rtick_key != k {
+            return none
+        }
+        return self.columns.cached_conductor(x, y, z)
     }
 
     // `Level.getHeight`: the world's bottom where the chunk isn't loaded.
@@ -32487,6 +32734,9 @@ impl Level {
             }
             return (true, saved_start(p.starts, id))
         }
+        if let starts = self.loading_starts.find(key) {
+            return (true, saved_start(starts, id))
+        }
         if self.fetched_starts.contains(key) {
             return (true, saved_start(self.fetched_starts[key], id))
         }
@@ -32643,7 +32893,7 @@ fn saved_start(starts: Tag?, id: String) -> HeldStart? {
 fn valid_starts(index: StructureIndex) -> List<KnownStart> {
     var out = List<KnownStart>()
     for s in index.starts {
-        if not s.pieces.is_empty() {
+        if not s.pieces.value.is_empty() {
             out.push(KnownStart { structure: s.structure.copy(), references: s.references })
         }
     }
@@ -32685,6 +32935,14 @@ impl SavedSource for GivenSaved {
         }
         return StartsScan {}
     }
+}
+
+// `starts`, a chunk's `structures.starts`, with `pieces` put in them (CAL-2554).
+fn with_late_starts(starts: Tag?, pieces: List<StartPatch>) -> Tag? {
+    let held = starts else return none
+    var structures = JavaHashMap<String, Tag>()
+    structures.insert("starts", held.copy())
+    return starts_of(with_late_pieces(Tag.Compound(structures), pieces))
 }
 
 // `s` with `pieces` put in its starts, where it has its rest (CAL-2554).
@@ -33120,6 +33378,22 @@ impl Warding for Level {
     fn combat_knockback(self, victim: Victim, d: Damage, types: DamageTypes, k: Knock) -> (f64, f64, f64)? {
         let calls = self.plugin_combat else return none
         return calls.knockback(unsafe { u64(addr_of(self).addr()) }, victim, d, types, k)
+    }
+
+    fn hears_of(self, what: u32) -> bool {
+        return self.hears & what != 0
+    }
+
+    // What plugins' `entity_damage` leaves of a hit, as `combat_damage` (CAL-2822).
+    fn ask_hurt(self, mob: u64, victim: Victim, d: Damage, amount: f32, push: f64) -> (f32, f64)? {
+        let calls = self.plugin_combat else return some((amount, push))
+        return calls.hurt(unsafe { u64(addr_of(self).addr()) }, mob, victim, d, amount, push)
+    }
+
+    // What plugins' `entity_heal` leaves of a heal, as `ask_hurt` (CAL-2822).
+    fn ask_heal(self, mob: u64, victim: Victim, amount: f32, reason: str) -> f32? {
+        let calls = self.plugin_combat else return some(amount)
+        return calls.heal(unsafe { u64(addr_of(self).addr()) }, mob, victim, amount, reason)
     }
 }
 
@@ -38307,9 +38581,41 @@ impl CollisionBlocks for Level {
         if cx0 == cx1 and cz0 == cz1 {
             return self.peek_block_chunk(x0, z0)
         }
-        for cz in cz0..=cz1 {
-            for cx in cx0..=cx1 {
-                if not self.peek_block_chunk(cx * 16, cz * 16) {
+        return self.ask_across(x0, y0, z0, x1, y1, z1)
+    }
+
+    // The blocks of `box` a move may meet, by `table`'s flags, read from the sections they're in
+    // (CAL-2849), where each of its chunks is full and none is one the chunk cache remembers as
+    // none, whose blocks a move doesn't meet; nothing's asked of the cache.
+    fn swept_box(self, table: List<u8>, box: mut Swept) -> bool {
+        if self.region != none or self.post_center != none {
+            return false
+        }
+        for cz in (box.z0 >> 4)..=(box.z1 >> 4) {
+            for cx in (box.x0 >> 4)..=(box.x1 >> 4) {
+                let k = pack_chunk(cx, cz)
+                if self.read_cache_peek_full(k) == HELD_NONE {
+                    return false
+                }
+                if let t = self.terrain {
+                    if not t.value.columns.sweep(k, table, mut box) {
+                        return false
+                    }
+                } else if not self.full_k(k) or not self.columns.sweep(k, table, mut box) {
+                    return false
+                }
+            }
+        }
+        if self.check_terrain {
+            self.check_swept(table, box)
+        }
+        return true
+    }
+
+    fn asks_nothing(self, x0: i32, z0: i32, x1: i32, z1: i32) -> bool {
+        for cz in (z0 >> 4)..=(z1 >> 4) {
+            for cx in (x0 >> 4)..=(x1 >> 4) {
+                if not self.read_cache_hit(pack_chunk(cx, cz), READ_FULL, true) {
                     return false
                 }
             }
@@ -38317,62 +38623,31 @@ impl CollisionBlocks for Level {
         return true
     }
 
-    fn swept_flat_box(self, x0: i32, z0: i32, x1: i32, z1: i32) -> bool {
-        if not self.columns.flat_uniform_blocks or self.region != none or self.post_center != none or self.terrain != none or self.has_moving() {
+    // What `swept_state` and `swept_edge` ask of the chunks of `box`, all of them full.
+    fn ask_swept(self, box: Swept) {
+        if box.x0 >> 4 == box.x1 >> 4 and box.z0 >> 4 == box.z1 >> 4 {
+            _ = self.peek_block_chunk(box.x0, box.z0)
+        } else {
+            _ = self.ask_across(box.x0, box.y0, box.z0, box.x1, box.y1, box.z1)
+        }
+    }
+
+    fn swept_flat(self, x0: i32, y0: i32, z0: i32, x1: i32, y1: i32, z1: i32) -> bool {
+        if not self.flat_chunks(x0, z0, x1, z1) {
             return false
         }
-        let cx0 = x0 >> 4
-        let cx1 = x1 >> 4
-        let cz0 = z0 >> 4
-        let cz1 = z1 >> 4
-        if self.columns.rtick_flat_around and cx0 >= self.columns.rtick_cx - 1 and cx1 <= self.columns.rtick_cx + 1 and cz0 >= self.columns.rtick_cz - 1 and cz1 <= self.columns.rtick_cz + 1 {
-            if cx0 == cx1 and cz0 == cz1 {
-                if (cx0 == self.columns.rtick_cx and cz0 == self.columns.rtick_cz) or self.full_k(ChunkPos { x: cx0, z: cz0 }.pack()) {
-                    return self.peek_block_chunk(x0, z0)
-                }
-                return false
-            }
-            for cz in cz0..=cz1 {
-                for cx in cx0..=cx1 {
-                    if (cx != self.columns.rtick_cx or cz != self.columns.rtick_cz) and not self.full_k(ChunkPos { x: cx, z: cz }.pack()) {
-                        return false
-                    }
-                }
-            }
-            for cz in cz0..=cz1 {
-                for cx in cx0..=cx1 {
-                    if not self.peek_block_chunk(cx * 16, cz * 16) {
-                        return false
-                    }
-                }
-            }
-            return true
-        }
-        if cx0 == cx1 and cz0 == cz1 {
-            let k = ChunkPos { x: cx0, z: cz0 }.pack()
-            if self.opened {
-                if (self.columns.cf_get(k) & (CF_FULL | CF_FLAT | CF_LIVE)) != (CF_FULL | CF_FLAT) {
-                    return false
-                }
-            } else if not self.full_k(k) or not self.columns.is_flat_template_k(k) {
-                return false
-            }
+        if x0 >> 4 == x1 >> 4 and z0 >> 4 == z1 >> 4 {
             return self.peek_block_chunk(x0, z0)
         }
-        for cz in cz0..=cz1 {
-            for cx in cx0..=cx1 {
-                let k = ChunkPos { x: cx, z: cz }.pack()
-                if self.opened {
-                    if (self.columns.cf_get(k) & (CF_FULL | CF_FLAT | CF_LIVE)) != (CF_FULL | CF_FLAT) {
-                        return false
-                    }
-                } else if not self.full_k(k) or not self.columns.is_flat_template_k(k) {
-                    return false
-                }
-            }
+        return self.ask_across(x0, y0, z0, x1, y1, z1)
+    }
+
+    fn swept_flat_box(self, x0: i32, z0: i32, x1: i32, z1: i32) -> bool {
+        if not self.flat_chunks(x0, z0, x1, z1) {
+            return false
         }
-        for cz in cz0..=cz1 {
-            for cx in cx0..=cx1 {
+        for cz in (z0 >> 4)..=(z1 >> 4) {
+            for cx in (x0 >> 4)..=(x1 >> 4) {
                 if not self.peek_block_chunk(cx * 16, cz * 16) {
                     return false
                 }
@@ -38613,6 +38888,63 @@ impl CollisionBlocks for Level {
         return self.columns.fluids(k, y0, y1)
     }
 
+    // A search of blocks by rings that can find none (CAL-2846): each chunk it goes through isn't
+    // full, so its blocks read as none, or has none of `want` in the rows gone through. Every row
+    // is in the world, so each place asks for its chunk, `ask_rings`; the blocks over it a search
+    // reads too are in the same chunk, and ask it nothing more.
+    fn rings_lack(self, f: Facts, rings: Rings, want: BlockSet) -> bool {
+        if self.sections == 0 or self.region != none or self.post_center != none or self.peeking {
+            return false
+        }
+        let reach = rings.range - 1
+        let (x0, x1, z0, z1) = (rings.x - reach, rings.x + reach, rings.z - reach, rings.z + reach)
+        let (y0, y1) = (rings.y + rings.first.min(-rings.last) - 1, rings.y + rings.last - 1)
+        if reach < 0 or not self.in_height(y0) or not self.in_height(y1) or not in_valid_across(x0, z0) or not in_valid_across(x1, z1) {
+            return false
+        }
+        let (cx0, cx1, cz0, cz1) = (x0 >> 4, x1 >> 4, z0 >> 4, z1 >> 4)
+        // As many as `ask_rings` tells apart.
+        if cx1 - cx0 >= 8 or cz1 - cz0 >= 8 {
+            return false
+        }
+        for cx in cx0..=cx1 {
+            for cz in cz0..=cz1 {
+                let k = pack_chunk(cx, cz)
+                if self.full_k(k) and not self.rows_lack(k, y0, y1, f, want) {
+                    return false
+                }
+            }
+        }
+        if self.check_terrain {
+            self.check_rings(f, rings, want)
+        } else {
+            self.ask_rings(rings)
+        }
+        return true
+    }
+
+    // By each chunk's palettes, as `rings_lack` (CAL-2865).
+    fn box_lacks(self, f: Facts, x0: i32, y0: i32, z0: i32, x1: i32, y1: i32, z1: i32, want: BlockSet) -> bool {
+        if self.sections == 0 or self.region != none or self.post_center != none or self.peeking {
+            return false
+        }
+        if not self.in_height(y0) or not self.in_height(y1) or not in_valid_across(x0, z0) or not in_valid_across(x1, z1) {
+            return false
+        }
+        for cx in (x0 >> 4)..=(x1 >> 4) {
+            for cz in (z0 >> 4)..=(z1 >> 4) {
+                let k = pack_chunk(cx, cz)
+                if self.full_k(k) and not self.rows_lack(k, y0, y1, f, want) {
+                    return false
+                }
+            }
+        }
+        if self.check_terrain {
+            self.check_lacks(f, x0, y0, z0, x1, y1, z1, want)
+        }
+        return true
+    }
+
     // `PathNavigationRegion`'s `getChunkNow` of each chunk, x then z (CAL-525).
     fn open_region(self, x0: i32, z0: i32, x1: i32, z1: i32) {
         for cx in (x0 >> 4)..=(x1 >> 4) {
@@ -38678,6 +39010,241 @@ impl Level {
             },
             err(_) => none,
         }
+    }
+
+    // Whether the rows from `y0` to `y1` of the chunk at `k` have no block of `want` (CAL-2846).
+    fn rows_lack(self, k: i64, y0: i32, y1: i32, f: Facts, want: BlockSet) -> bool {
+        if let t = self.terrain {
+            return t.value.columns.rows_lack(k, y0, y1, |state| f.in_set(state, want))
+        }
+        return self.columns.rows_lack(k, y0, y1, |state| f.in_set(state, want))
+    }
+
+    // Whether every chunk with a block from `x0`, `z0` to `x1`, `z1` is full and as the flat world
+    // has it, all of a height the same block, and no block is a moving piston.
+    fn flat_chunks(self, x0: i32, z0: i32, x1: i32, z1: i32) -> bool {
+        if not self.columns.flat_uniform_blocks or self.region != none or self.post_center != none or self.terrain != none or self.has_moving() {
+            return false
+        }
+        let (cx0, cx1, cz0, cz1) = (x0 >> 4, x1 >> 4, z0 >> 4, z1 >> 4)
+        let (rx, rz) = (self.columns.rtick_cx, self.columns.rtick_cz)
+        let around = self.columns.rtick_flat_around and cx0 >= rx - 1 and cx1 <= rx + 1 and cz0 >= rz - 1 and cz1 <= rz + 1
+        for cz in cz0..=cz1 {
+            for cx in cx0..=cx1 {
+                if around and cx == rx and cz == rz {
+                    continue
+                }
+                let k = pack_chunk(cx, cz)
+                if around {
+                    if not self.full_k(k) {
+                        return false
+                    }
+                } else if self.opened {
+                    if (self.columns.cf_get(k) & (CF_FULL | CF_FLAT | CF_LIVE)) != (CF_FULL | CF_FLAT) {
+                        return false
+                    }
+                } else if not self.full_k(k) or not self.columns.is_flat_template_k(k) {
+                    return false
+                }
+            }
+        }
+        return true
+    }
+
+    // Asks the chunk cache for the chunks a box from `x0`, `y0`, `z0` to `x1`, `y1`, `z1` is in, all
+    // full, as `BlockCollisions` does going over its blocks (CAL-2849): row after row, a chunk of a
+    // row asked for as the row comes to it, whether or not a row before had it, as others may have
+    // pushed it out since. False, with nothing asked, where it remembers one of them as none.
+    fn ask_across(self, x0: i32, y0: i32, z0: i32, x1: i32, y1: i32, z1: i32) -> bool {
+        for cz in (z0 >> 4)..=(z1 >> 4) {
+            for cx in (x0 >> 4)..=(x1 >> 4) {
+                if self.read_cache_peek_full(pack_chunk(cx, cz)) == HELD_NONE {
+                    return false
+                }
+            }
+        }
+        for cz in (z0 >> 4)..=(z1 >> 4) {
+            var found = false
+            for z in (cz << 4).max(z0)..=((cz << 4) + 15).min(z1) {
+                var y = y0
+                while y <= y1 and not found {
+                    // A row on two edges has none of the box's corners, `Cursor3D`'s, asked for.
+                    let on_edges = (z == z0 or z == z1) and (y == y0 or y == y1)
+                    let inset = if on_edges { 1 } else { 0 }
+                    var missed = false
+                    for cx in ((x0 + inset) >> 4)..=((x1 - inset) >> 4) {
+                        if self.ask_missed(pack_chunk(cx, cz), true) {
+                            missed = true
+                        }
+                    }
+                    // Once a whole row finds all its chunks among the 4, so do those after it.
+                    found = not on_edges and not missed
+                    y += 1
+                }
+            }
+        }
+        return true
+    }
+
+    // With CALCITE_CHECK_TERRAIN, `swept_box`'s blocks checked against those read each on its own,
+    // and what `ask_swept` leaves in the chunk cache against what their reads do (CAL-2849).
+    fn check_swept(self, table: List<u8>, box: Swept) {
+        let before = self.read_slots()
+        self.ask_swept(box)
+        let after = self.read_slots()
+        self.put_read_slots(before.copy())
+        for z in box.z0..=box.z1 {
+            for y in box.y0..=box.y1 {
+                for x in box.x0..=box.x1 {
+                    let edges = if box.whole { 0 } else { (if x == box.x0 or x == box.x1 { 1 } else { 0 }) + (if y == box.y0 or y == box.y1 { 1 } else { 0 }) + (if z == box.z0 or z == box.z1 { 1 } else { 0 }) }
+                    if edges == 3 {
+                        continue
+                    }
+                    if edges == 2 {
+                        self.swept_edge(x, y, z)
+                        continue
+                    }
+                    let state = self.swept_state(x, y, z) else panic("a move read the block at ({x}, {y}, {z}), which isn't there")
+                    let flags = table[usize(state)]
+                    let met = if flags != 0u8 and (edges == 0 or flags & box.face != 0u8) { some(state) } else { none }
+                    if box.state_at(x, y, z) != met {
+                        panic("a move from ({box.x0}, {box.y0}, {box.z0}) to ({box.x1}, {box.y1}, {box.z1}) was told of another block than {state} at ({x}, {y}, {z})")
+                    }
+                }
+            }
+        }
+        if not box.whole and after != self.read_slots() {
+            panic("a move from ({box.x0}, {box.y0}, {box.z0}) to ({box.x1}, {box.y1}, {box.z1}) asked the chunk cache for other chunks than block by block")
+        }
+        self.put_read_slots(before)
+    }
+
+    // Asks the chunk cache for the chunk at `k`, full, as a block's read does, or, where it
+    // `peeks`, without loading it; and whether it wasn't one of the 4 last asked for.
+    fn ask_missed(self, k: i64, peeks: bool) -> bool {
+        if peeks {
+            if self.read_cache_peek_full(k) != NOT_HELD {
+                return false
+            }
+        } else if self.read_cache_hit(k, READ_FULL, true) {
+            return false
+        }
+        self.read_cache_miss(k, READ_FULL, self.full_k(k), not peeks)
+        return true
+    }
+
+    // Asks the chunk cache for the chunk of each of the places of `rings`, in their order, all of
+    // them in the world (CAL-2846). A chunk found among the 4 changes nothing, so one asked for
+    // since the last that wasn't is still among them and isn't asked for again; and where a whole
+    // layer's are, so are the next's, which go over the same chunks. One that only peeks leaves no
+    // tickets, so where a layer begins with the 4 the last one began with, it ends with those that
+    // one did, and so does each after it.
+    fn ask_rings(self, rings: Rings) {
+        let (cx0, cz0) = ((rings.x - rings.range + 1) >> 4, (rings.z - rings.range + 1) >> 4)
+        var asked = 0u64
+        var layer = i32.MIN
+        var missed = true
+        var began = List<i64>()
+        _ = rings.first_at(|x, y, z| {
+            if y != layer and missed {
+                layer = y
+                missed = false
+                if rings.peeks {
+                    let held = self.read_slots()
+                    if held == began {
+                        layer = i32.MIN
+                    }
+                    began = held
+                }
+            }
+            let bit = 1u64 << u64.wrap((((x >> 4) - cx0) << 3) + (z >> 4) - cz0)
+            if y == layer and (asked & bit) == 0u64 {
+                if self.ask_missed(pack_chunk(x >> 4, z >> 4), rings.peeks) {
+                    asked = 0u64
+                    missed = true
+                }
+                asked |= bit
+            }
+            y != layer
+        })
+    }
+
+    // With CALCITE_CHECK_TERRAIN, `ask_rings` of a search that finds none, checked against the
+    // search made place by place: it finds none either, and leaves the same chunks in the chunk
+    // cache and the same tickets waiting (CAL-2846).
+    fn check_rings(self, f: Facts, rings: Rings, want: BlockSet) {
+        let waiting = self.asked_chunks.pending()
+        let before = self.read_slots()
+        self.ask_rings(rings)
+        let after = self.read_slots()
+        var tickets = List<(i64, i32)>()
+        for i in waiting..self.asked_chunks.pending() {
+            tickets.push(self.asked_chunks.pending_at(i))
+        }
+        self.put_read_slots(before)
+        self.asked_chunks.keep(waiting)
+        let found = rings.first_at(|x, y, z| {
+            let state = if rings.peeks { self.swept_state(x, y, z) } else { self.collision_state(x, y, z) }
+            if let s = state { f.in_set(s, want) } else { false }
+        })
+        if let (x, y, z) = found {
+            panic("a search about ({rings.x}, {rings.y}, {rings.z}) was told there's nothing to find, and found a block at ({x}, {y}, {z})")
+        }
+        var made = List<(i64, i32)>()
+        for i in waiting..self.asked_chunks.pending() {
+            made.push(self.asked_chunks.pending_at(i))
+        }
+        if tickets != made or after != self.read_slots() {
+            panic("a search about ({rings.x}, {rings.y}, {rings.z}) asked the chunk cache for other chunks than place by place")
+        }
+    }
+
+    // With CALCITE_CHECK_TERRAIN, that a box `box_lacks` finds nothing in has nothing to find, block by
+    // block, the chunk cache put back as it was (CAL-2865).
+    fn check_lacks(self, f: Facts, x0: i32, y0: i32, z0: i32, x1: i32, y1: i32, z1: i32, want: BlockSet) {
+        let waiting = self.asked_chunks.pending()
+        let before = self.read_slots()
+        for x in x0..=x1 {
+            for z in z0..=z1 {
+                for y in y0..=y1 {
+                    if let s = self.collision_state(x, y, z) {
+                        if f.in_set(s, want) {
+                            panic("a search from ({x0}, {y0}, {z0}) to ({x1}, {y1}, {z1}) was told there's nothing to find, and there's a block at ({x}, {y}, {z})")
+                        }
+                    }
+                }
+            }
+        }
+        self.put_read_slots(before)
+        self.asked_chunks.keep(waiting)
+    }
+
+    /// The slots of its chunk cache, after each region's where they have their own (CAL-2846).
+    pub fn read_slots(self) -> List<i64> {
+        var out = List<i64>()
+        if let local = self.region_reads {
+            for cache in local.caches {
+                for v in cache.slots() {
+                    out.push(v)
+                }
+            }
+        }
+        for v in self.asked_chunks.slots() {
+            out.push(v)
+        }
+        return out
+    }
+
+    // Puts back the slots `read_slots` read.
+    fn put_read_slots(self, saved: List<i64>) {
+        var at = 0usize
+        if let local = self.region_reads {
+            for cache in local.caches {
+                cache.restore_slots(slots_from(saved, at))
+                at += 12
+            }
+        }
+        self.asked_chunks.restore_slots(slots_from(saved, at))
     }
 
     // Whether the blocks from x0, y0, z0 to x1, y1, z1 are all air in one chunk loaded full,
@@ -39048,6 +39615,49 @@ impl Columns {
             Body.Loading => {},
         }
         return false
+    }
+
+    // Whether the rows from `y0` to `y1`, heights in the world, of the chunk at `k` have no block
+    // `wanted`, as `Chunk.rows_lack` tells; true where its blocks aren't here, which read as none
+    // (CAL-2846).
+    fn rows_lack(self, k: i64, y0: i32, y1: i32, wanted: Fn(u32) -> bool) -> bool {
+        if let idx = self.live_idx.get(k) {
+            return self.live_chunks[idx].rows_lack(y0, y1, wanted)
+        }
+        let slot = self.slots.find(k) else return true
+        match slot {
+            Body.Saved(s) => return s.chunk.value.rows_lack(y0, y1, wanted),
+            Body.Flat => {
+                if let f = self.flat {
+                    return f.chunk.rows_lack(y0, y1, wanted)
+                }
+            },
+            Body.Loading => {},
+        }
+        return true
+    }
+
+    // `Chunk.sweep` of the chunk at `k`; false where its blocks aren't here (CAL-2849).
+    fn sweep(self, k: i64, table: List<u8>, box: mut Swept) -> bool {
+        let (cx, cz) = (i32.wrap(k), i32.wrap(k >> 32))
+        if self.rtick_kind == RTICK_LIVE and self.rtick_key == k {
+            self.live_chunks[self.rtick_live_idx].sweep(cx, cz, table, mut box)
+            return true
+        }
+        if let i = self.live_idx.get(k) {
+            self.live_chunks[i].sweep(cx, cz, table, mut box)
+            return true
+        }
+        let slot = self.slots.find(k) else return false
+        match slot {
+            Body.Saved(s) => s.chunk.value.sweep(cx, cz, table, mut box),
+            Body.Flat => {
+                let f = self.flat else return false
+                f.chunk.sweep(cx, cz, table, mut box)
+            },
+            Body.Loading => return false,
+        }
+        return true
     }
 
     fn display_blocks(self, pos: ChunkPos, states: Map<u32, String>) -> List<(i32, i32, i32, u32)> {
@@ -39838,6 +40448,15 @@ fn chunk_fluid_sections(chunk: Chunk, y0: i32, y1: i32) -> bool {
         }
     }
     return false
+}
+
+// The 12 of `saved` from `at` on, as `ChunkReads.slots` read them.
+fn slots_from(saved: List<i64>, at: usize) -> [i64; 12] {
+    var out: [i64; 12] = [0i64; 12]
+    for i in 0usize..12usize {
+        out[i] = saved[at + i]
+    }
+    return out
 }
 
 // The chunk a packed position is.
@@ -43420,6 +44039,20 @@ impl CollisionBlocks for RoLevel {
         let cell: [u64; 1] = [self.addr]
         let lv = unsafe { cell.as_ptr().cast<*Level>().read().to_box() }
         let out = lv.value.swept_air(x0, y0, z0, x1, y1, z1)
+        unsafe { _ = lv.into_ptr() }
+        return out
+    }
+    fn swept_box(self, table: List<u8>, box: mut Swept) -> bool {
+        let cell: [u64; 1] = [self.addr]
+        let lv = unsafe { cell.as_ptr().cast<*Level>().read().to_box() }
+        let out = lv.value.swept_box(table, mut box)
+        unsafe { _ = lv.into_ptr() }
+        return out
+    }
+    fn asks_nothing(self, x0: i32, z0: i32, x1: i32, z1: i32) -> bool {
+        let cell: [u64; 1] = [self.addr]
+        let lv = unsafe { cell.as_ptr().cast<*Level>().read().to_box() }
+        let out = lv.value.asks_nothing(x0, z0, x1, z1)
         unsafe { _ = lv.into_ptr() }
         return out
     }

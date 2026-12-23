@@ -15,7 +15,7 @@ Slår upp ett id med namnrymd i ett register, vanillas eller en plugins.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 18 | 1.0 | region, global, worldgen, net, storage | ingen | `core` | versionstålig |
+| 18 | 1.0 | region, global, worldgen, net, storage, server | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_id_resolve(uint64_t ctx, uint32_t registry, const uint8_t* name_ptr, size_t name_len, uint64_t* out);
@@ -34,7 +34,7 @@ En registerposts id med namnrymd.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 19 | 1.0 | region, global, worldgen, net, storage | ingen | `core` | versionstålig |
+| 19 | 1.0 | region, global, worldgen, net, storage, server | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_id_name(uint64_t ctx, uint64_t entry, uint8_t* out_ptr, size_t out_cap);
@@ -52,7 +52,7 @@ Om en registerpost finns i en tagg, som datapaketen definierar den nu. Saknas ä
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 20 | 1.0 | region, global, worldgen, net, storage | ingen | `core` | versionstålig |
+| 20 | 1.0 | region, global, worldgen, net, storage, server | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_id_in_tag(uint64_t ctx, uint64_t entry, const uint8_t* tag_ptr, size_t tag_len);
@@ -71,7 +71,7 @@ Slår upp ett blocktillstånd skrivet som kommandon skriver ett.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 21 | 1.0 | region, global, worldgen, net, storage | ingen | `core` | versionstålig |
+| 21 | 1.0 | region, global, worldgen, net, storage, server | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_block_state_resolve(uint64_t ctx, const uint8_t* state_ptr, size_t state_len, uint32_t* out);
@@ -89,7 +89,7 @@ Ett blocktillstånd utskrivet med sitt block och varje egenskap.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 22 | 1.0 | region, global, worldgen, net, storage | ingen | `core` | versionstålig |
+| 22 | 1.0 | region, global, worldgen, net, storage, server | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_block_state_name(uint64_t ctx, uint32_t state, uint8_t* out_ptr, size_t out_cap);

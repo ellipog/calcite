@@ -67,6 +67,8 @@ struct Offer {
     native: bool = false
     // The library of a plugin that only has a native build, or empty.
     library: List<u8> = List<u8>()
+    // The one system it has a build for, where that isn't this one, or empty.
+    system: str = ""
 }
 
 struct Store {
@@ -151,7 +153,11 @@ fn offer(s: mut Store, o: Offer) -> List<u8> {
     m.insert("capabilities", quoted(first))
     if not apart.is_empty() { m.insert("owner_granted_capabilities", quoted(apart)) }
     var targets = LinkedMap<String, Json>()
-    if o.library.is_empty() { targets.insert("plugin.wasm", Json.Str(String("WASM Sandboxed"))) }
+    if o.system != "" {
+        targets.insert(String(o.system), Json.Str(String("Trusted Native")))
+    } else if o.library.is_empty() {
+        targets.insert("plugin.wasm", Json.Str(String("WASM Sandboxed")))
+    }
     if o.native or not o.library.is_empty() { targets.insert(target(), Json.Str(String("Trusted Native"))) }
     m.insert("targets", Json.Object(targets))
     var deps = LinkedMap<String, Json>()
@@ -764,6 +770,116 @@ fn updates() {
     closed(s)
 }
 
+// A release that asks for a capability this version doesn't know (CAL-2981): it's named, never
+// installed without it, and the store, its other releases and their updates work beside it.
+fn needs_newer() {
+    var s = store()
+    let base = offer(mut s, Offer { id: String("base"), name: String("Base"), caps: ["events"] })
+    let ahead = offer(mut s, Offer { id: String("base"), version: "1.1.0", name: String("Base"), caps: ["events", "time_travel"] })
+    let mid = offer(mut s, Offer { id: String("mid"), name: String("Mid") })
+    let mid_new = offer(mut s, Offer { id: String("mid"), version: "1.1.0", name: String("Mid") })
+    _ = offer(mut s, Offer { id: String("mid"), version: "1.2.0", name: String("Mid"), caps: ["time_travel", "teleport_moon"] })
+    _ = offer(mut s, Offer { id: String("only"), name: String("Only"), caps: ["moderation", "time_travel"] })
+    _ = offer(mut s, Offer { id: String("top"), name: String("Top"), needs: [("only", ">=1.0.0")] })
+    // Newer ones that a newer Calcite wouldn't run here either.
+    _ = offer(mut s, Offer { id: String("base"), version: "1.1.1", name: String("Base"), caps: ["time_travel"], minecraft: "1.21" })
+    _ = offer(mut s, Offer { id: String("base"), version: "1.1.2", name: String("Base"), caps: ["time_travel"], system: "plan9-x64" })
+    _ = offer(mut s, Offer { id: String("past"), name: String("Past"), caps: ["time_travel"], minecraft: "1.21" })
+    // Its newest is for another Minecraft version, and the one before for a newer Calcite.
+    _ = offer(mut s, Offer { id: String("turned"), name: String("Turned"), caps: ["time_travel"] })
+    _ = offer(mut s, Offer { id: String("turned"), version: "2.0.0", name: String("Turned"), minecraft: "27.1" })
+    // Named by its name, and asking for something that would style the line, end it or turn it.
+    _ = offer(mut s, Offer { id: String("clock"), name: String("Time Machine"), caps: ["§cred\n\u{1B}[31m\u{202E}"] })
+    let gone = offer(mut s, Offer { id: String("gone"), name: String("Gone") })
+    withdraw(mut s, "gone", "1.0.0")
+    publish(mut s)
+    let plugins = s.setup.plugins_dir.copy()
+    var up = Updater.start_with(s.setup.copy())
+    let base_line = String("base 1.1.0 needs a newer version of Calcite (it asks for: time_travel)")
+    let mid_line = String("mid 1.2.0 needs a newer version of Calcite (it asks for: time_travel, teleport_moon)")
+    let only_line = String("only 1.0.0 needs a newer version of Calcite (it asks for: time_travel)")
+    let turned_line = String("turned 1.0.0 needs a newer version of Calcite (it asks for: time_travel)")
+    let clock_line = "clock 1.0.0 needs a newer version of Calcite (it asks for: {String(#"\u{A7}cred\u{A}\u{1B}[31m\u{202E}"#)})"
+
+    let pages = ran(mut up, PluginAsk.Browse(1), loc: some(Locale.En))
+    same(pages.console, [
+        String("Plugin store, page 1 of 1"),
+        "Base (base) 1.0.0, {STORE_URL}/base",
+        "Mid (mid) 1.1.0, {STORE_URL}/mid",
+        "Top (top) 1.0.0, {STORE_URL}/top",
+        "Turned (turned) 2.0.0, doesn't run on this server, {STORE_URL}/turned",
+        String("Only for a newer version of Calcite: clock, only"),
+    ], "the store with releases this version doesn't know")
+    check(not safe(pages).0.contains(String("/plugin install only")), "nothing to install it by")
+    same(ran(mut up, PluginAsk.Search(String("ONL"), 1)).console, [String("Only for a newer version of Calcite: only")], "searching for it")
+    same(ran(mut up, PluginAsk.Search(String("machine"), 1)).console, [String("Only for a newer version of Calcite: clock")], "searching for one by its name")
+    check(ran(mut up, PluginAsk.Search(String("mid"), 1)).console.len() == 2, "a search it isn't in")
+    same(ran(mut up, PluginAsk.Info(String("past"))).console, ["No compatible release of past for this server (Minecraft {game_version()})"], "the info of one for another Minecraft version")
+    check(ran(mut up, PluginAsk.Info(String("turned"))).console[2] == turned_line, "the info of one whose newest is for another Minecraft version")
+    let odd = ran(mut up, PluginAsk.Info(String("clock")), loc: some(Locale.En))
+    check(odd.console == [clock_line.copy()] and odd.chat == odd.console, "a capability's name can't style a line: {odd.console}")
+    _ = safe(odd)
+    same(ran(mut up, PluginAsk.Info(String("only"))).console, [only_line.copy()], "its info")
+    check(ran(mut up, PluginAsk.Info(String("mid"))).console[1..3] == [String("Versions: 1.1.0, 1.0.0"), mid_line.copy()], "the info of one with an older release")
+
+    // An install by its ID or its version is refused, and so is one that needs it.
+    for (asked, want) in [
+        ("only", only_line.copy()),
+        ("only@1.0.0", only_line.copy()),
+        ("only@9.0.0", String("Plugin version only@9.0.0 isn't in the store")),
+        ("mid@1.2.0", mid_line.copy()),
+        ("clock", clock_line.copy()),
+        ("turned", turned_line.copy()),
+        ("past", "No compatible release of past for this server (Minecraft {game_version()})"),
+        ("past@1.0.0", "No compatible release of past@1.0.0 for this server (Minecraft {game_version()})"),
+        ("past@9.0.0", String("Plugin version past@9.0.0 isn't in the store")),
+        ("top", String("Top needs only >=1.0.0, and the store has no such version for this server")),
+    ] {
+        let said = ran(mut up, PluginAsk.Install(String(asked)))
+        same(said.console, [want.copy()], asked)
+        check(said.lines[0].level == Level.Error and not said.cold, "{asked} is an error")
+    }
+    same(ran(mut up, PluginAsk.Install(String("only")), loc: some(Locale.Nb)).chat, [String("only 1.0.0 trenger en nyere versjon av Calcite (ber om: time_travel)")], "in Norwegian")
+    check(installed(s).is_empty() and rollback_point(s.setup.backups_dir.copy()) == none, "a refused install changed something")
+
+    // Without a version, the newest this version knows goes in, and the newer one is said.
+    let said = ran(mut up, PluginAsk.Install(String("mid")))
+    check(said.console[0] == mid_line and said.lines[0].level == Level.Warn and said.has(String("Installed Mid 1.1.0.")), "an older release: {said.console}")
+    check(read("{plugins}/mid.calcite")! == mid_new, "the release that's in")
+    remove_file("{plugins}/mid.calcite")!
+    let asked_for = ran(mut up, PluginAsk.Install(String("mid@1.0.0")))
+    check(asked_for.console[0].starts_with("Installed Mid 1.0.0.") and read("{plugins}/mid.calcite")! == mid, "an older one by its version: {asked_for.console}")
+
+    // Updates: the one there is goes in, and what's held back is said.
+    write("{plugins}/base.calcite", base.copy())!
+    write("{plugins}/gone.calcite", gone.copy())!
+    let now: List<HostPlugin> = [runs_as("base", "1.0.0", base), runs_as("mid", "1.0.0", mid), runs_as("gone", "1.0.0", gone)]
+    let listed = ran(mut up, PluginAsk.List, now)
+    check(listed.console.contains("Base (base) 1.0.0, 1.1.0 needs a newer version of Calcite, {STORE_URL}/base"), "the list: {listed.console}")
+    check(listed.console[2].starts_with("Gone (gone) 1.0.0, withdrawn from the store"), "a withdrawal beside it: {listed.console}")
+    same(ran(mut up, PluginAsk.UpdateCheck, now).console, [String("Plugin updates: 1"), "Mid (mid) 1.0.0, 1.1.0 available, {STORE_URL}/mid", base_line.copy(), mid_line.copy()], "the updates")
+    let one = ran(mut up, PluginAsk.Update(some(String("base"))), now)
+    same(one.console, [base_line.copy()], "the update of one with only a held-back one")
+    check(one.lines[0].level == Level.Warn and one.updated.is_empty(), "it's no error")
+    let all = ran(mut up, PluginAsk.Update(none), now)
+    check(all.console[..2] == [base_line.copy(), mid_line.copy()] and all.updated == [String("mid")], "all of them: {all.console}")
+    check(read("{plugins}/mid.calcite")! == mid_new and read("{plugins}/base.calcite")! == base, "what an update put in")
+    let mid_now: List<HostPlugin> = [runs_as("base", "1.0.0", base), runs_as("mid", "1.1.0", mid_new), runs_as("gone", "1.0.0", gone)]
+    same(ran(mut up, PluginAsk.UpdateCheck, mid_now).console, [base_line.copy(), mid_line.copy()], "only held-back ones")
+
+    // One that's installed, as after going back to an older Calcite, is the store's all the same,
+    // and is updated from there.
+    write("{plugins}/base.calcite", ahead.copy())!
+    let back: List<HostPlugin> = [HostPlugin { id: String("base"), state: PluginState.Refused }]
+    check(ran(mut up, PluginAsk.List, back).console[1].starts_with("Base (base) 1.1.0, not running, see the log"), "a held-back release that's installed")
+    let newest = offer(mut s, Offer { id: String("base"), version: "1.2.0", name: String("Base"), caps: ["events"] })
+    publish(mut s)
+    let past = ran(mut up, PluginAsk.Update(some(String("base"))), back)
+    check(past.updated == [String("base")] and past.console[0].starts_with("Updated Base 1.2.0.") and read("{plugins}/base.calcite")! == newest, "the update past it: {past.console}")
+    up.stop()
+    closed(s)
+}
+
 fn reload_says(asked: ReloadAsked?, live: List<String>, idle: List<String>, taped: bool = false) -> List<String> {
     var out = List<String>()
     for l in reload_lines(asked, taped, live, idle, Locale.En) { out.push(l.plain.copy()) }
@@ -1056,6 +1172,7 @@ pub fn main() {
     plans_tried()
     trust()
     updates()
+    needs_newer()
     reloads()
     removals()
     rolls_back()

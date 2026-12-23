@@ -49,7 +49,7 @@ Where Calcite differs:
 - **`test`** runs function tests and block-based tests, vanilla's two kinds. A test of any other kind fails as one Calcite doesn't run yet.
 - **`version`** ends with a line for Calcite's build: its release or that it's a development build, its commit and its platform.
 
-Calcite's own commands come after vanilla's. `gmc` and its like, `flyspeed`, `dimension`, `language`, `tps`, `mspt` and `health` need permission level 2, `profile` level 3, and `pregen`, `restart`, `update`, `upgrade`, `quarantine` and `plugin` level 4:
+Calcite's own commands come after vanilla's. `gmc` and its like, `flyspeed`, `dimension`, `language`, `tps`, `mspt` and `health` need permission level 2, `profile` level 3, and `diag`, `pregen`, `restart`, `update`, `upgrade`, `quarantine` and `plugin` level 4:
 
 | Command | What it does |
 | --- | --- |
@@ -58,6 +58,7 @@ Calcite's own commands come after vanilla's. `gmc` and its like, `flyspeed`, `di
 | `mspt` | Tick time percentiles (avg, p50, p95, p99, max) over 10s, 1m, and 5m, plus top tick phases |
 | `health` | Server health snapshot: TPS, MSPT, CPU, RAM, per-dimension counts, worker queues, and spikes |
 | `profile ...` | Built-in profiler: `start`, `stop`, `status`, `cancel`, `spikes`, `entities`, `chunks`, `plugins`, `xray`, `monitor` ([Profiling](profiling.md)) |
+| `diag [full]` | Writes one file with what it takes to look into a problem: the version, the machine, the settings, the ticks, the last crash reports, the end of the log and a profile ([A file to hand over](profiling.md#a-file-to-hand-over)) |
 | `pregen ...` | Generates an area ahead of time ([Pregenerating chunks](../pregen.md)) |
 | `restart`, `restart transfer`, `restart into <path>` | Restarts the server, with the players kept connected where it can. Only the console can use `restart into`, and RCON with `restart-into-from-rcon=true` ([Hot restarts](../hosting.md#hot-restarts)) |
 | `update [check\|rollback\|<tag>] [--plugins] [--force]` | Installs the newest build for the same Minecraft version, says whether there is one, or goes back to the build before ([Updates and upgrades](configuration.md#updates-and-upgrades)) |

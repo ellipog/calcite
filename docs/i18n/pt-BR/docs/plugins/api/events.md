@@ -377,7 +377,7 @@ Uma entidade foi removida por morte, descarte ou desaparecimento. O servidor ain
 
 ## entity_damage
 
-Uma entidade está prestes a sofrer dano. O servidor ainda não dispara este evento.
+Um jogador ou uma criatura está prestes a sofrer dano. Se você cancelar, é como se o golpe nunca tivesse vindo.
 
 | ID | Desde | Escopos | Cancelável | Recurso |
 | --- | --- | --- | --- | --- |
@@ -388,8 +388,8 @@ Uma entidade está prestes a sofrer dano. O servidor ainda não dispara este eve
 | `entity` | [`handle:entity`](README.md#handles) | não | A entidade. |
 | `source` | [`handle:registry_entry`](README.md#handles) | não | O tipo de dano. |
 | `attacker` | [`handle:entity`](README.md#handles) | não | A entidade atacante, se houver. Opcional. |
-| `amount` | `f32` | sim | O dano antes da redução pela armadura. |
-| `knockback` | `f64` | sim | A intensidade da repulsão. |
+| `amount` | `f32` | sim | O dano antes do escudo e da armadura. Durante o cooldown de dano, é só o que passa do golpe anterior. Finito e no mínimo 0. |
+| `knockback` | `f64` | sim | A intensidade do empurrão que acompanha o dano. Finita e no mínimo 0. |
 
 ## entity_death
 
@@ -412,7 +412,7 @@ Uma criatura morreu.
 
 ## entity_heal
 
-Um jogador está prestes a recuperar vida. As outras entidades ainda não disparam o evento.
+Um jogador ou uma criatura está prestes a recuperar vida.
 
 | ID | Desde | Escopos | Cancelável | Recurso |
 | --- | --- | --- | --- | --- |

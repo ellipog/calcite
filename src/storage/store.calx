@@ -293,6 +293,19 @@ impl RevisionWrite {
     }
 }
 
+const OTHER_REVISION: str = "the stored revision is not in the journal chain"
+const OTHER_NBT: str = "provider revision has different contents"
+const OTHER_SECTIONS: str = "provider revision has different sections or metadata"
+
+/// Whether what a provider has of a record, `read`, doesn't fit the journal, for `why`, as
+/// something else changed it. One it doesn't have any more may be lost with others.
+pub fn changed_elsewhere(read: RevisionRead, why: String) -> bool {
+    return match read {
+        RevisionRead.Found(_, _) | RevisionRead.Sections(_, _) => why == OTHER_REVISION or why == OTHER_NBT or why == OTHER_SECTIONS,
+        _ => false,
+    }
+}
+
 pub fn revision_step(read: RevisionRead, write: JournalWrite) -> bool ! String {
     let revision = write.provider else fail "missing provider revision"
     match read {
@@ -300,7 +313,7 @@ pub fn revision_step(read: RevisionRead, write: JournalWrite) -> bool ! String {
         RevisionRead.Found(current, nbt) => {
             if write.sections != none { fail "the store did not negotiate section revisions" }
             if current == revision.next {
-                if nbt != write.nbt { fail "provider revision has different contents" }
+                if nbt != write.nbt { fail OTHER_NBT }
                 return false
             }
             if revision.base == some(current) { return true }
@@ -308,7 +321,7 @@ pub fn revision_step(read: RevisionRead, write: JournalWrite) -> bool ! String {
         RevisionRead.Sections(current, state) => {
             let entry = write.sections else fail "the journal requires whole-NBT revisions"
             if current == revision.next {
-                if not entry.matches(state) { fail "provider revision has different sections or metadata" }
+                if not entry.matches(state) { fail OTHER_SECTIONS }
                 return false
             }
             if revision.base == some(current) { return true }
@@ -316,7 +329,7 @@ pub fn revision_step(read: RevisionRead, write: JournalWrite) -> bool ! String {
         RevisionRead.Corrupt(why) => fail unreadable_revision(why),
         RevisionRead.Failed(_, why) => fail why.copy(),
     }
-    fail "the stored revision is not in the journal chain"
+    fail OTHER_REVISION
 }
 
 pub fn revision_start(read: RevisionRead, chain: List<JournalWrite>) -> usize ! String {
@@ -332,7 +345,7 @@ pub fn revision_start(read: RevisionRead, chain: List<JournalWrite>) -> usize ! 
             let revision = chain[i].provider else fail "missing provider revision"
             if revision.next == current {
                 if chain[i].sections != none { fail "the store did not negotiate section revisions" }
-                if nbt != chain[i].nbt { fail "provider revision has different contents" }
+                if nbt != chain[i].nbt { fail OTHER_NBT }
                 return i + 1
             }
         }
@@ -341,7 +354,7 @@ pub fn revision_start(read: RevisionRead, chain: List<JournalWrite>) -> usize ! 
         for i in 0..chain.len() {
             if chain[i].provider!.next == current {
                 let entry = chain[i].sections else fail "the journal requires whole-NBT revisions"
-                if not entry.matches(state) { fail "provider revision has different sections or metadata" }
+                if not entry.matches(state) { fail OTHER_SECTIONS }
                 return i + 1
             }
         }
@@ -424,6 +437,9 @@ const CALLS_BETWEEN: u32 = 16
 // How many bytes of the saves in memory alone are handed out to be journaled at once.
 const ASIDE_BYTES: u64 = 8388608
 
+// How many regions a store remembers which chunks of have a record.
+const REGIONS_MOST: usize = 256
+
 struct Repair {
     factory: dyn InstanceFactory
     journal: dyn JournalReplay
@@ -432,6 +448,10 @@ struct Repair {
     accepted: Map<(u8, i64), JournalRevision> = Map<(u8, i64), JournalRevision>()
     // The saves the provider refused, by their records (CAL-2828).
     saves: HeldSaves
+    // Which chunks of a region have a record, for the regions the open instance was asked about
+    // last. A chunk's record is never deleted, so where there's none its first save builds on
+    // nothing. An entity or POI record may be, and what's left of it has a revision.
+    chunks: LinkedMap<i64, List<u64>> = LinkedMap<i64, List<u64>>()
     // When the clock `saves` is told the time by began.
     began: Instant
     // What a retry read of a record, its next step to save what's held of it: the provider's
@@ -571,6 +591,12 @@ fn a_records_key_gives_its_place() {
     }
 }
 
+// The region a chunk is in, packed, and its word and bit among the 16 words of a region's presence.
+fn region_bit(pos: ChunkPos) -> (i64, usize, u64) {
+    let i = (pos.x & 31) + (pos.z & 31) * 32
+    return (ChunkPos { x: pos.x >> 5, z: pos.z >> 5 }.pack(), usize.wrap(i >> 6), 1u64 << u64.wrap(i & 63))
+}
+
 // A save's place in the journal, till it has one.
 fn unordered() -> JournalRevision {
     return JournalRevision { tick: 0, saver: false, prefix: String(), file: 0, batch: 0, index: 0 }
@@ -593,6 +619,44 @@ impl Repair {
         let current = health_now(mut self.health, self.bound)
         if let (_, why) = current.fault { return some(why.copy()) }
         return if epoch == current.epoch { none } else { some(String("the store instance was replaced")) }
+    }
+
+    // The instance was closed for a hot restart, which may be taken back. What it has is asked for
+    // again then: the new process may have saved to it, and a flush that failed may have lost some.
+    fn closed(mut self) {
+        self.saves.reopened()
+        self.chunks.clear()
+    }
+
+    // The provider has `revision` of the record, none where it has no record.
+    fn note(mut self, key: RecordKey, revision: [u8; 16]?) {
+        self.saves.note(key, revision)
+        if revision != none { self.there(key) }
+    }
+
+    // What the provider has of the record isn't known any more.
+    fn unknown(mut self, key: RecordKey) {
+        self.saves.unknown(key)
+        self.there(key)
+    }
+
+    // The record may be there now, whatever the provider said of its region.
+    fn there(mut self, key: RecordKey) {
+        let (kind, pos) = place_of(key)
+        if kind != RecordKind.Chunk { return }
+        let (region, word, bit) = region_bit(pos)
+        if let bits = mut self.chunks.find(region) { bits[word] |= bit }
+    }
+
+    // What the open instance has of the record, where a save can build on it without a read. A
+    // chunk saved by section needs its sections too, so only one with no record can.
+    fn current(self, key: RecordKey, by_section: bool) -> Known? {
+        if let known = self.saves.current(key) { return if by_section and known.revision != none { none } else { some(known) } }
+        let (kind, pos) = place_of(key)
+        if kind != RecordKind.Chunk { return none }
+        let (region, word, bit) = region_bit(pos)
+        let bits = self.chunks.find(region) else return none
+        return if bits[word] & bit == 0 { some(Known { revision: none }) } else { none }
     }
 
     // Shows the askers how many saves wait for the provider, before they get their answer.
@@ -715,6 +779,7 @@ impl Repair {
         if let why = refused { return some(why) }
         self.found = none
         self.saves.restart(self.now())
+        self.chunks.clear()
         var replayed = List<usize>()
         var chains = Map<(u8, i64), List<JournalWrite>>()
         for write in snapshot {
@@ -853,7 +918,7 @@ impl Repair {
             if let revision = write.provider {
                 self.saves.forget(key)
                 self.saves.accept(key, chain_size(chains[key]))
-                self.saves.note(key, some(revision.next))
+                self.note(key, some(revision.next))
             }
             self.accepted.insert(key, write.revision.copy())
         }
@@ -892,17 +957,35 @@ impl Repair {
 
     fn write(mut self, id: StoreId, kind: RecordKind, instance: mut InstanceBox, write: JournalWrite) -> String? {
         if let why = validate_journal(id, kind, write) { return some(why) }
-        if write.provider != none { return apply_journal(mut instance, write) }
-        let key = (kind.bit(), write.pos.pack())
+        let key = key_of(kind, write.pos)
+        if let revision = write.provider {
+            let refused = apply_journal(mut instance, write)
+            if refused == none { self.note(key, some(revision.next)) } else { self.unknown(key) }
+            return refused
+        }
         if let latest = self.accepted.find(key) {
             if write.revision.precedes(latest) { return some(String("the journal revision has been superseded")) }
             if not latest.precedes(write.revision) { return none }
         }
         let why = apply_journal(mut instance, write)
+        self.unknown(key)
         if why == none {
             self.accepted.insert(key, write.revision.copy())
         }
         return why
+    }
+
+    // The record at its revision, as the provider has it.
+    fn read_revision(mut self, kind: RecordKind, pos: ChunkPos, instance: mut InstanceBox) -> RevisionRead {
+        let read = instance.inner.load_revision(kind, pos)
+        let key = key_of(kind, pos)
+        match read {
+            RevisionRead.Absent => self.note(key, none),
+            RevisionRead.Found(revision, _) => self.note(key, some(revision)),
+            RevisionRead.Sections(revision, _) => self.note(key, some(revision)),
+            _ => {},
+        }
+        return read
     }
 
     // The record as the server saved it last: what's held of it, or what the provider has.
@@ -922,15 +1005,20 @@ impl Repair {
             return InstanceRead.Present(join_chunk_sections(newest))
         }
         let read = instance.inner.load(kind, pos)
-        if let at = instance.inner.last_revision() { self.saves.note(key, at.revision) }
+        if let at = instance.inner.last_revision() { self.note(key, at.revision) }
         return read
     }
 
     // Which chunks of `region` have a record, those of saves the provider refused among them.
-    fn presence(self, kind: RecordKind, region: ChunkPos, instance: mut InstanceBox) -> List<u64> {
+    fn presence(mut self, kind: RecordKind, region: ChunkPos, instance: mut InstanceBox) -> List<u64> {
         var bits = instance.inner.presence(kind, region)
         // One that won't say may have any, so each is read.
         if bits.len() != 16 { return [0xFFFFFFFFFFFFFFFFu64; 16] }
+        if kind == RecordKind.Chunk and instance.inner.instance_fault() == none {
+            _ = self.chunks.remove(region.pack())
+            while self.chunks.len() >= REGIONS_MOST { _ = self.chunks.pop_first() }
+            self.chunks.insert(region.pack(), bits.copy())
+        }
         for (key, there) in self.saves.changed() {
             let (k, pos) = place_of(key)
             if k != kind or pos.x >> 5 != region.x or pos.z >> 5 != region.z { continue }
@@ -953,8 +1041,9 @@ impl Repair {
     }
 
     // What the journal is to have of a record saved as `contents`, on its newest revision: the one
-    // held, or the one the provider has, or, where the provider won't say, the last one known. With
-    // `force`, whatever the journal holds already.
+    // held, or the one the provider has, which it's asked for only where that isn't known already
+    // (D2606), or, where it won't say, the last one known. With `force`, whatever the journal holds
+    // already.
     fn prepare(mut self, id: StoreId, kind: RecordKind, pos: ChunkPos, contents: Contents, force: bool, instance: mut InstanceBox) -> Prepared {
         let key = key_of(kind, pos)
         let by_section = kind == RecordKind.Chunk and instance.inner.takes_sections()
@@ -973,6 +1062,9 @@ impl Repair {
         if let h = self.saves.of(key) {
             base = h.newest()
             if let Contents.Sections(state) = h.contents { from = some(state.copy()) }
+        } else if let current = self.current(key, by_section) {
+            base = current.revision
+            if base == none { from = some(SectionState()) }
         } else {
             var refused = self.saves.unreadable()
             if not refused {
@@ -1003,7 +1095,7 @@ impl Repair {
                 if base == none { from = some(SectionState()) }
             } else {
                 self.saves.read_answered()
-                self.saves.note(key, base)
+                self.note(key, base)
             }
         }
         let prepared = match contents {
@@ -1086,7 +1178,7 @@ impl Repair {
                     self.saves.answered()
                     // The journal keeps it till a flush: the provider may have it in memory alone.
                     self.saves.accept(key, size_of(write))
-                    self.saves.note(key, some(revision.next))
+                    self.note(key, some(revision.next))
                     self.saves.drop_aside(key)
                     return Given.Done
                 },
@@ -1247,7 +1339,7 @@ impl Repair {
         let newest = revision == h.newest()
         if newest and has_contents(h.contents, nbt, state) {
             self.saves.took(key)
-            self.saves.note(key, revision)
+            self.note(key, revision)
             return
         }
         if newest or not h.has(revision) or (h.theirs != none and h.theirs == revision) {
@@ -1278,7 +1370,7 @@ impl Repair {
         if instance.inner.instance_fault() != none { return }
         if result == RevisionWrite.Accepted {
             self.saves.took(found.key)
-            self.saves.note(found.key, h.newest())
+            self.note(found.key, h.newest())
         } else {
             self.saves.refused_again(found.key)
         }
@@ -1314,9 +1406,9 @@ impl Repair {
                     self.saves.read_refused(key)
                     return
                 },
-                RevisionRead.Absent => self.saves.note(key, none),
-                RevisionRead.Found(revision, _) => self.saves.note(key, some(revision)),
-                RevisionRead.Sections(revision, _) => self.saves.note(key, some(revision)),
+                RevisionRead.Absent => self.note(key, none),
+                RevisionRead.Found(revision, _) => self.note(key, some(revision)),
+                RevisionRead.Sections(revision, _) => self.note(key, some(revision)),
                 // As it's put in the journal it's found again, and let go of.
                 RevisionRead.Corrupt(_) => {},
             }
@@ -1696,6 +1788,7 @@ impl Task for StoreService {
                     let closing = instance.inner.close_checked()
                     if why == none { why = closing }
                     open = false
+                    if let live = mut repair { live.closed() }
                     // A close given up on doesn't let go of the dimension either.
                     if heard(mut faults, mut faulted) {
                         reply_faulted(mut reply, mut gate, mut faults, mut faulted)
@@ -1748,8 +1841,9 @@ impl Task for StoreService {
                 Call.Open => Answer.Done(none),
                 Call.SectionMode => Answer.SectionMode(instance.inner.takes_sections()),
                 Call.Load(pos) => Answer.Read(if let live = mut repair { live.load(kind, pos, mut instance) } else { instance.inner.load(kind, pos) }),
-                Call.Revision(pos) => Answer.Revision(instance.inner.load_revision(kind, pos)),
+                Call.Revision(pos) => Answer.Revision(if let live = mut repair { live.read_revision(kind, pos, mut instance) } else { instance.inner.load_revision(kind, pos) }),
                 Call.Save(records) => {
+                    if let live = mut repair { for (pos, _) in records { live.unknown(key_of(kind, pos)) } }
                     // Asked whether it batches, a call too, before it's handed them.
                     if (instance.inner.batches() or records.len() <= 1) and not heard(mut faults, mut faulted) {
                         Answer.Saved(instance.inner.save(kind, records))
@@ -1767,7 +1861,10 @@ impl Task for StoreService {
                         Answer.Saved(each)
                     }
                 },
-                Call.Delete(pos) => Answer.Done(instance.inner.delete(kind, pos)),
+                Call.Delete(pos) => {
+                    if let live = mut repair { live.unknown(key_of(kind, pos)) }
+                    Answer.Done(instance.inner.delete(kind, pos))
+                },
                 Call.Journaled(write) => {
                     if let live = mut repair {
                         Answer.Done(live.write(self.id, kind, mut instance, write))
@@ -1786,6 +1883,7 @@ impl Task for StoreService {
                     } else {
                         instance.inner.write_revision_checked(write)
                     }
+                    if let live = mut repair { live.unknown(key_of(kind, write.pos)) }
                     Answer.RevisionWritten(result)
                 },
                 Call.SaveAll(items) => {
@@ -1814,7 +1912,7 @@ impl Task for StoreService {
                         Answer.Retrying(live.saves.in_pass())
                     } else { Answer.Retrying(false) }
                 },
-                Call.Presence(region) => Answer.Bits(if let live = repair { live.presence(kind, region, mut instance) } else { instance.inner.presence(kind, region) }),
+                Call.Presence(region) => Answer.Bits(if let live = mut repair { live.presence(kind, region, mut instance) } else { instance.inner.presence(kind, region) }),
                 Call.Regions => Answer.Regions(if let live = repair { live.regions(kind, mut instance) } else { instance.inner.regions(kind) }),
                 Call.Flush => Answer.Done(if let live = mut repair { live.flush(self.id, mut instance) } else { instance.inner.flush() }),
                 Call.Kept => Answer.Kept([]),
@@ -2076,6 +2174,8 @@ pub struct RecordStore {
     backend: Backend
     life: Life = Life.Open
     sections: bool = false
+    // Whether it was told that half-made chunks aren't kept, `half_made_refused`.
+    half_made_told: bool = false
     // Who's told when it's done with, where `StoreOwners` opened it.
     released: Sender<Released>? = none
 }
@@ -2083,6 +2183,9 @@ pub struct RecordStore {
 /// What a write of several records came to: each that failed, with why, in the order given.
 pub struct WriteFailures {
     pub failed: List<(ChunkPos, String)> = List<(ChunkPos, String)>()
+    /// Whether they failed only as the store has all it keeps from the rescue journal, which has none
+    /// of these.
+    pub not_journaled: bool = false
 }
 
 impl WriteFailures {
@@ -2116,6 +2219,14 @@ impl RecordStore {
             Backend.Anvil(_) => true,
             Backend.Instance(_) => false,
         }
+    }
+
+    /// That the half-made chunks it refused, as the rescue journal has none of them, aren't kept: and
+    /// whether that's the first time, to be told once (CAL-2985).
+    pub fn half_made_refused(mut self) -> (StoreLine, bool) {
+        let first = not self.half_made_told
+        self.half_made_told = true
+        return (self.line_of(StoreEvent.HalfMade), first)
     }
 
     pub fn watch_anvil_syncs(mut self, observer: own Sender<i64>) {
@@ -2252,6 +2363,7 @@ impl RecordStore {
         }
         if let Backend.Instance(link) = self.backend {
             if link.health != none and not link.takes_mutations {
+                out.not_journaled = true
                 for (pos, _) in records {
                     out.failed.push((pos, String("the store requires a synced journal revision")))
                 }
@@ -2314,6 +2426,7 @@ impl RecordStore {
         }
         if let Backend.Instance(link) = self.backend {
             if link.health != none and not link.takes_mutations {
+                out.not_journaled = true
                 for (pos, _) in records {
                     out.failed.push((pos, String("the store requires a synced journal revision")))
                 }
@@ -2602,8 +2715,8 @@ pub fn keep_late(from: List<Entry>, to: mut List<Entry>) {
 }
 
 /// Takes the late calls' lines out of `lines`, in their order: for a caller whose other lines wait
-/// to be handed on, as a chunk write's wait for the next chunk the generator hands back, so a late
-/// call is told of at once (CAL-1886).
+/// to be handed on, as a chunk read's wait for the chunk, or aren't logged, so a late call is told
+/// of at once (CAL-1886).
 pub fn take_late(lines: mut List<Entry>) -> List<Entry> {
     var late = List<Entry>()
     var rest = List<Entry>()

@@ -23,7 +23,7 @@ int32_t calcite_v1_command_register(uint64_t ctx, const uint8_t* spec_ptr, size_
 
 | Parameter | Type | Description |
 | --- | --- | --- |
-| `spec` | `bytes` | An NBT compound: `path`, the literal words; `args`, the arguments with their Brigadier parsers; `optional_from`, the index of the first optional one; `permission`, the node; and `scope`, `region` for players or `global` for the console too. |
+| `spec` | `bytes` | An NBT compound: `path`, the literal words; `args`, the arguments with their Brigadier parsers; `optional_from`, the index of the first optional one; `permission`, the node; `scope`, `region` for players or `global` for the console too; and `replace`, a bool, to take a name vanilla has, which needs `whole_world`. |
 
 Result: [`handle:command`](README.md#handles). The command.
 
@@ -33,7 +33,7 @@ Replies to the sender of the current command.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 81 | 1.0 | region, global | none | `core` | version-resilient |
+| 81 | 1.0 | region, global, server | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_command_reply(uint64_t ctx, const uint8_t* text_ptr, size_t text_len, uint32_t failure);
@@ -52,7 +52,7 @@ Runs a command as the console, at the barrier.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 82 | 1.0 | global | `console` | `core` | version-resilient |
+| 82 | 1.0 | global, server | `console` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_command_run_console(uint64_t ctx, const uint8_t* line_ptr, size_t line_len);

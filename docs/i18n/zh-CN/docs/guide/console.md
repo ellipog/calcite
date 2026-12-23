@@ -49,7 +49,7 @@ Calcite 与原版存在差异的命令：
 - **`test`**：支持运行函数测试和基于方块的测试，即原版的两种测试。其他类型的测试会按 Calcite 尚不支持的测试类型返回失败。
 - **`version`**：最后多一行 Calcite 的构建信息：发布版本或标明为开发构建、提交和平台。
 
-Calcite 额外提供的专用命令如下，列在原版命令之后。`gmc` 及同类简写、`flyspeed`、`dimension`、`language`、`tps`、`mspt` 和 `health` 需要 2 级权限，`profile` 需要 3 级，`pregen`、`restart`、`update`、`upgrade`、`quarantine` 和 `plugin` 需要 4 级：
+Calcite 额外提供的专用命令如下，列在原版命令之后。`gmc` 及同类简写、`flyspeed`、`dimension`、`language`、`tps`、`mspt` 和 `health` 需要 2 级权限，`profile` 需要 3 级，`diag`、`pregen`、`restart`、`update`、`upgrade`、`quarantine` 和 `plugin` 需要 4 级：
 
 | 命令 | 说明 |
 | --- | --- |
@@ -58,6 +58,7 @@ Calcite 额外提供的专用命令如下，列在原版命令之后。`gmc` 及
 | `mspt` | 10 秒、1 分钟和 5 分钟内的每刻耗时（平均、p50、p95、p99、最大），以及耗时最多的阶段 |
 | `health` | 服务端状态快照：TPS、MSPT、CPU、内存、各维度的数量统计、工作队列和卡顿尖峰 |
 | `profile ...` | 内置性能分析器：`start`、`stop`、`status`、`cancel`、`spikes`、`entities`、`chunks`、`plugins`、`xray`、`monitor`（见[性能分析](profiling.md)） |
+| `diag [full]` | 将排查问题所需的信息写入一个文件：版本、机器、设置、游戏刻、最近的崩溃报告、日志末尾和一份性能分析（见[用于排查的文件](profiling.md#a-file-to-hand-over)） |
 | `pregen ...` | 提前预生成指定区域的区块（见[预生成区块](../pregen.md)） |
 | `restart`, `restart transfer`, `restart into <path>` | 重启服务端，并尽可能保持玩家连接。`restart into` 仅限控制台使用，设置了 `restart-into-from-rcon=true` 时 RCON 也可使用（见[热重启](../hosting.md#hot-restarts)） |
 | `update [check\|rollback\|<tag>] [--plugins] [--force]` | 安装同一 Minecraft 版本的最新构建、检查是否有新构建，或退回上一个构建（见[更新与跨版本升级](configuration.md#updates-and-upgrades)） |

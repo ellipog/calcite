@@ -75,6 +75,7 @@ It may not hold files, sockets, processes or threads of its own, since the host 
 - Calls for one key complete in the order the host issued them. Calls for different keys may run in parallel.
 - A read sees the host's own earlier writes to that key, durable or not.
 - Each save names its base (the revision it replaces, or absence for a first write) and new revision. The provider checks the base and applies the save atomically. Redelivery of an already stored revision has no further effect.
+- The host takes the base from what the open instance last gave it or accepted, and loads the record first only where it doesn't know it, or for a section save of a chunk that has a record. A chunk that `presence` left out has no base till it's saved, so `presence` must list every chunk with a record. So a save, not a load before it, is what finds that something else changed a record since (D2606).
 - A failed save or an edit made while a save is in flight leaves the record dirty. Only acceptance of its newest revision clears it, or the journal having it where the provider refused it (Refused saves below). The host ignores stale acknowledgements.
 
 **Results.** The negotiated ops distinguish:
@@ -99,10 +100,11 @@ After a conflict the host reads the current base and reconciles its pending edit
 - The first retry comes after 1 second, then 2, 4, 8, 16 and every 30. For each record the provider gets a load, then one save from the revision it has to the newest one, with everything held of the record. A section provider gets a snapshot. A retry that gave it anything ends with a flush.
 - 8 refusals in a row end a pass, and the next pass goes on from there. A provider that has refused to save 8 records and taken none since gets no other saves meanwhile.
 - A refused flush is tried again the same way. Refusing one must not undo the saves the provider took: it still has them, and the next flush that works makes them durable too. The journal keeps every save the provider took since its last flush that worked, and hands them to it again after a crash.
-- A provider whose revision isn't one the host gave it for the record keeps its record. The log names it, and the journal keeps the host's.
+- A provider whose revision isn't one the host gave it for the record keeps its record, and the journal keeps the host's. That's a record something else changed while the world was open, or while a journal was left, such as one edited by hand in a database. The log names the world, the record and the two ways out: put the record back as it was, its revision included, and the next retry saves the host's changes, or stop the server and move the rescue journal away, which drops them. Till one of them is done a stop keeps the journal, and the next start stops before it changes anything, with the record and both ways in the log. The [hosting guide](../hosting.md#the-rescue-journal) has the steps for whoever runs the server.
 - An instance that replaces a faulted one and lacks a record the journal's saves build on ends the store until a restart.
 - The journal holds up to 256 MiB of refused saves for each dimension, and memory up to 256 MiB more. While flushes are refused, the saves taken since the last one count towards the first. Saves past both fail, till the provider takes some.
 - While anything is held, a full save doesn't prune its records, `save-all flush` reports a failure, an unload and a hot restart are refused, and a stop keeps the journal. The flush, the unload and the hot restart also fail while a record's last save has failed.
+- Chunks the generator hasn't finished aren't saved to a provider yet (CAL-2890), nor is what it changes later in a chunk the provider has (CAL-2944). The server says so once for each world. It isn't a refused save: a hot restart and a prune go on (CAL-2985).
 
 **Crash and journal sequencing.** A provider world never runs without the rescue journal. With `rescue-journal=false`, a world with a pin record doesn't start, with a translated line naming the setting, and neither does one whose record can't be read; a world with no record starts as before. The journal keeps its role for provider worlds:
 

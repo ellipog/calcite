@@ -34,7 +34,7 @@ Verifica se um jogador tem um nó de permissão. Se houver um provedor de permis
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 84 | 1.0 | region, global, net | nenhuma | `core` | independente da versão do protocolo |
+| 84 | 1.0 | region, global, net, server | nenhuma | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_permission_check(uint64_t ctx, uint64_t player, const uint8_t* node_ptr, size_t node_len);
@@ -65,3 +65,23 @@ int32_t calcite_v1_permission_register_namespace(uint64_t ctx, const uint8_t* pr
 | `granted_to` | [`enum:PermissionDefault`](types.md#permissiondefault) | Quem tem as permissões dos nós descendentes por padrão. |
 
 Retorna 0 se a operação for bem-sucedida.
+
+## permission_check_default
+
+Se um jogador tem um nó de permissão, como `permission_check` responde, mas com o padrão de quem chama para um nó que nenhum plugin registrou. Um plugin que cria nós enquanto roda, como os de Bukkit podem fazer, passa o padrão que deu a cada um.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 299 | 1.20 | region, global, server | nenhuma | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_permission_check_default(uint64_t ctx, uint64_t player, const uint8_t* node_ptr, size_t node_len, uint32_t granted_to);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | O jogador. |
+| `node` | `str` | O nó. |
+| `granted_to` | [`enum:PermissionDefault`](types.md#permissiondefault) | Quem o tem quando nenhum plugin o registrou. |
+
+Retorna 1 se a condição for verdadeira e 0 caso contrário.

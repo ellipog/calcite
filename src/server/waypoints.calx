@@ -78,11 +78,88 @@ pub struct PeerView {
     pub has_block: bool = false
 }
 
-/// On-demand lookup of a default-range peer's position, chunk view, and current icon metadata by
-/// dimension and entity ID.
+/// On-demand lookup of a peer's position, chunk view, current icon metadata, and all the locator bar
+/// asks of them, by dimension and entity ID.
 pub interface PeerLookup {
     fn peer(self, dim: usize, id: i32) -> PeerView?
     fn peer_icon(self, dim: usize, id: i32) -> ((i64, i64), String, i32?)?
+    fn beacon(self, dim: usize, id: i32) -> Beacon?
+}
+
+/// A player the quick ways can't take as they take the rest, whose links they look at one by one, as a
+/// look at every pair does (CAL-2909): one whose range is short, or who's a spectator, or past 100,000
+/// blocks. One who transmits nothing, as while they sneak or wear a pumpkin, is one only while
+/// they're tracked as a source.
+pub struct OddOne {
+    pub id: i32
+    /// Whether those who aren't spectators are never linked to them, as a spectator's waypoint ignores
+    /// them.
+    pub hidden: bool
+    /// Whether they're odd as a source, and as one who receives.
+    pub from: bool
+    pub to: bool
+}
+
+// One whose links the quick ways look at one by one, from them or to them: `tracked` as that, or loose;
+// `hidden` as `OddOne`'s.
+struct OddEnd {
+    id: i32
+    tracked: bool
+    hidden: bool
+}
+
+// Whether two lists of them are the same but for the player `id`, in any order.
+fn same_ends(a: List<OddEnd>, b: List<OddEnd>, id: i32) -> bool {
+    var here = 0usize
+    for o in a {
+        if o.id != id {
+            here += 1
+            if not b.any(|n| n.id == o.id and n.tracked == o.tracked and n.hidden == o.hidden) {
+                return false
+            }
+        }
+    }
+    return here == b.count(|n| n.id != id)
+}
+
+/// Whether the quick ways told, `got`, what a look at every pair does, `want`, each receiver the same in
+/// the same order.
+pub fn told_the_same(got: List<ToldBatch>, want: List<Told>) -> bool {
+    var here = List<Told>()
+    for b in got {
+        for r in b.receivers {
+            here.push(Told { receiver: r, operation: b.operation, body: b.body.copy() })
+        }
+    }
+    var there = want.copy()
+    here.sort_by_key(|t| t.receiver)
+    there.sort_by_key(|t| t.receiver)
+    if here.len() != there.len() {
+        return false
+    }
+    for i in 0..here.len() {
+        if here[i].receiver != there[i].receiver or here[i].operation != there[i].operation or here[i].body != there[i].body {
+            return false
+        }
+    }
+    return true
+}
+
+/// Whether there is past where the quick ways hold, 100,000 blocks.
+pub fn past_quick(x: f64, y: f64, z: f64) -> bool {
+    return not (x.abs() <= 100000.0) or not (y.abs() <= 100000.0) or not (z.abs() <= 100000.0)
+}
+
+/// The player `id` as the quick ways can't take them, or none where they can.
+pub fn odd_one(id: i32, x: f64, y: f64, z: f64, spectator: bool, transmit: f64, receive: f64) -> OddOne? {
+    let out = past_quick(x, y, z)
+    let from = out or spectator or not (transmit >= 1000000.0)
+    // A spectator is ignored by no source, however far.
+    let to = out or (not spectator and not (receive >= 1000000.0))
+    if not from and not to {
+        return none
+    }
+    return some(OddOne { id: id, hidden: spectator, from: from, to: to })
 }
 
 /// Conservative axis-aligned bounding box of all active default-range players' positions and chunk
@@ -211,11 +288,18 @@ pub struct Waypoints {
     rcv_chunk_view: OpenHashMap<i32, (i32, i32, i32, i32)> = OpenHashMap<i32, (i32, i32, i32, i32)>()
     source_uniform_icon: OpenHashMap<i32, ((i64, i64), String, i32?)> = OpenHashMap<i32, ((i64, i64), String, i32?)>()
     source_block_dirty: OpenHashSet<i32> = OpenHashSet<i32>()
-    any_limited: bool = false
+    /// The players whose links the quick ways look at one by one, those from them and those to them,
+    /// as they were last noted.
+    odd_sources: List<OddEnd> = List<OddEnd>()
+    odd_receivers: List<OddEnd> = List<OddEnd>()
+    /// Whether that still holds. A look at every pair ends it, and so does a change of who's tracked.
+    pub odd_noted: bool = false
+    /// Those who have had a link while they weren't tracked: from them, as a change of team links
+    /// everyone to them all the same (`remake`), or to them, as they may look for others in the tick
+    /// their range comes back, before it ends. Nothing else tells such a link of a move of theirs.
+    loose: List<i32> = List<i32>()
     non_block_links: usize = 0
     far: FarWays = FarWays()
-    /// Whether each quick look also looks at the ways it was not given, `CALCITE_CHECK_ENTITIES`.
-    pub check: bool = false
 }
 
 fn link_key(receiver: i32, source: i32) -> i64 {
@@ -305,6 +389,103 @@ impl Waypoints {
             return v.len()
         }
         return 0usize
+    }
+
+    /// The level's odd players, all of them, noted for the quick ways before they're asked.
+    pub fn note_odd(mut self, odd: List<OddOne>) {
+        let (sources, receivers) = self.odd_ends(odd)
+        self.odd_sources = sources
+        self.odd_receivers = receivers
+        self.odd_noted = true
+        if not self.loose.is_empty() {
+            var still = List<i32>()
+            for id in self.loose {
+                if self.loose_from(id) or self.loose_to(id) {
+                    still.push(id)
+                }
+            }
+            self.loose = still
+        }
+    }
+
+    fn loose_from(self, id: i32) -> bool {
+        return self.by_source.contains(id) and not self.sources_set.contains(id)
+    }
+
+    fn loose_to(self, id: i32) -> bool {
+        return self.by_receiver.contains(id) and not self.receivers_set.contains(id)
+    }
+
+    // Whose links are looked at one by one where the level's odd players are `odd`: from them, and to
+    // them. One who isn't tracked has none, but a loose one.
+    fn odd_ends(self, odd: List<OddOne>) -> (List<OddEnd>, List<OddEnd>) {
+        var sources = List<OddEnd>()
+        var receivers = List<OddEnd>()
+        for o in odd {
+            if o.from and self.sources_set.contains(o.id) {
+                sources.push(OddEnd { id: o.id, tracked: true, hidden: o.hidden })
+            }
+            if o.to and self.receivers_set.contains(o.id) {
+                receivers.push(OddEnd { id: o.id, tracked: true, hidden: false })
+            }
+        }
+        for id in self.loose {
+            if self.loose_from(id) {
+                sources.push(OddEnd { id: id, tracked: false, hidden: false })
+            }
+            if self.loose_to(id) {
+                receivers.push(OddEnd { id: id, tracked: false, hidden: false })
+            }
+        }
+        return (sources, receivers)
+    }
+
+    /// Whether the odd ones noted are still `now`, of all but the player `id`, `CALCITE_CHECK_ENTITIES`.
+    pub fn still_odd(self, id: i32, now: List<OddOne>) -> bool {
+        let (sources, receivers) = self.odd_ends(now)
+        return same_ends(self.odd_sources, sources, id) and same_ends(self.odd_receivers, receivers, id)
+    }
+
+    /// Whether the odd one `o`'s own moves look at every pair.
+    pub fn leaves(self, o: OddOne) -> bool {
+        return (o.from and self.sources_set.contains(o.id)) or (o.to and self.receivers_set.contains(o.id))
+    }
+
+    // Whether the links from the player `id` are looked at one by one, and those to them.
+    fn odd_from(self, id: i32) -> bool {
+        return self.odd_sources.any(|o| o.id == id)
+    }
+
+    fn odd_to(self, id: i32) -> bool {
+        return self.odd_receivers.any(|o| o.id == id)
+    }
+
+    // Whether those to anyone are.
+    fn any_odd_to(self) -> bool {
+        return not self.odd_receivers.is_empty()
+    }
+
+    /// Whether the quick ways take the moves of the player `id`, as those of no odd one.
+    pub fn takes(self, id: i32) -> bool {
+        return self.others.is_empty() and not self.odd_from(id) and not self.odd_to(id)
+    }
+
+    // Whether the player `id`, no odd one, is linked to each source they should be with no odd one to
+    // look at: a spectator they've no link to stays that way.
+    fn has_every_source(self, id: i32) -> bool {
+        var want = self.sources.len() - (if self.sources_set.contains(id) { 1usize } else { 0usize })
+        for o in self.odd_sources {
+            if o.id != id {
+                if (o.tracked and not o.hidden) or self.link_idx.contains(link_key(id, o.id)) {
+                    return false
+                }
+                if o.tracked {
+                    want -= 1
+                }
+            }
+        }
+        let have = if let v = self.by_receiver.find(id) { v.len() } else { 0usize }
+        return have >= want
     }
 
     fn add_kind_index(mut self, kind: i32, receiver: i32, source: i32, at: usize, from_reset: bool = false) {
@@ -439,6 +620,7 @@ impl Waypoints {
         if not self.sources_set.contains(source) {
             self.sources.push(source)
             self.sources_set.insert(source)
+            self.odd_noted = false
         }
         self.mark_other(source)
     }
@@ -567,6 +749,7 @@ impl Waypoints {
             self.others_set.remove(source)
             remove_in_place(mut self.others, source)
         }
+        self.odd_noted = false
         self.far.forget_source(source)
         if not self.receivers_set.contains(source) {
             self.far.leave(source)
@@ -578,7 +761,7 @@ impl Waypoints {
     /// any existing link and already has links with every source/receiver (so `beacons` and
     /// `update_moved` are guaranteed no-ops).
     pub fn same_block_noop(self, id: i32, bx: i32, by: i32, bz: i32, transmit: f64, receive: f64, spectator: bool, has_passengers: bool) -> bool {
-        if self.any_limited or self.src_non_block_count(id) > 0 or self.rcv_non_block_count(id) > 0 or spectator or has_passengers or not (transmit >= 1000000.0) or not (receive >= 1000000.0) or not self.others.is_empty() {
+        if self.any_odd_to() or not self.takes(id) or self.src_non_block_count(id) > 0 or self.rcv_non_block_count(id) > 0 or spectator or has_passengers or not (transmit >= 1000000.0) or not (receive >= 1000000.0) {
             return false
         }
         if not self.sources_set.contains(id) or not self.receivers_set.contains(id) {
@@ -588,13 +771,11 @@ impl Waypoints {
             return false
         }
         let exp_rcvs = self.receivers.len() - 1
-        let srcs_links = self.by_source.find(id) else return exp_rcvs == 0 and self.sources.len() <= 1
+        let srcs_links = self.by_source.find(id) else return exp_rcvs == 0 and self.sources.len() <= 1 and not self.by_receiver.contains(id)
         if srcs_links.len() < exp_rcvs {
             return false
         }
-        let exp_srcs = self.sources.len() - 1
-        let rcvs_links = self.by_receiver.find(id) else return exp_srcs == 0 and exp_rcvs == 0
-        if rcvs_links.len() < exp_srcs {
+        if not self.has_every_source(id) {
             return false
         }
         if not srcs_links.is_empty() {
@@ -618,7 +799,7 @@ impl Waypoints {
     }
 
     pub fn same_block_noop_view(self, id: i32, bx: i32, by: i32, bz: i32, center_x: i32, center_z: i32, view: i32, transmit: f64, receive: f64, spectator: bool, has_passengers: bool) -> bool {
-        if self.any_limited or self.src_azimuth_count(id) > 0 or self.rcv_azimuth_count(id) > 0 or spectator or has_passengers or not (transmit >= 1000000.0) or not (receive >= 1000000.0) or not self.others.is_empty() {
+        if self.any_odd_to() or not self.takes(id) or self.src_azimuth_count(id) > 0 or self.rcv_azimuth_count(id) > 0 or spectator or has_passengers or not (transmit >= 1000000.0) or not (receive >= 1000000.0) {
             return false
         }
         if not self.sources_set.contains(id) or not self.receivers_set.contains(id) {
@@ -634,13 +815,11 @@ impl Waypoints {
             return false
         }
         let exp_rcvs = self.receivers.len() - 1
-        let srcs_links = self.by_source.find(id) else return exp_rcvs == 0 and self.sources.len() <= 1
+        let srcs_links = self.by_source.find(id) else return exp_rcvs == 0 and self.sources.len() <= 1 and not self.by_receiver.contains(id)
         if srcs_links.len() < exp_rcvs {
             return false
         }
-        let exp_srcs = self.sources.len() - 1
-        let rcvs_links = self.by_receiver.find(id) else return exp_srcs == 0 and exp_rcvs == 0
-        if rcvs_links.len() < exp_srcs {
+        if not self.has_every_source(id) {
             return false
         }
         if let block_slots = self.src_block_at.find(id) {
@@ -676,7 +855,7 @@ impl Waypoints {
         has_passengers: bool,
         multi_icon: ((i64, i64), String, i32?)?,
     ) -> (List<i32>, i32, List<u8>)? {
-        if self.any_limited or self.src_azimuth_count(id) > 0 or self.rcv_azimuth_count(id) > 0 or spectator or has_passengers or not (transmit >= 1000000.0) or not (receive >= 1000000.0) or not self.others.is_empty() {
+        if self.any_odd_to() or not self.takes(id) or self.src_azimuth_count(id) > 0 or self.rcv_azimuth_count(id) > 0 or spectator or has_passengers or not (transmit >= 1000000.0) or not (receive >= 1000000.0) {
             return none
         }
         if not self.sources_set.contains(id) or not self.receivers_set.contains(id) {
@@ -692,7 +871,6 @@ impl Waypoints {
             return none
         }
         let exp_rcvs = self.receivers.len() - 1
-        let exp_srcs = self.sources.len() - 1
         if exp_rcvs == 0 {
             return none
         }
@@ -706,8 +884,7 @@ impl Waypoints {
             if srcs_links.len() < exp_rcvs {
                 return none
             }
-            let rcvs_links = self.by_receiver.find(id) else return none
-            if rcvs_links.len() < exp_srcs {
+            if not self.has_every_source(id) {
                 return none
             }
             let block_slots = self.src_block_at.find(id) else {
@@ -818,7 +995,7 @@ impl Waypoints {
         has_passengers: bool,
         multi_icon: ((i64, i64), String, i32?)?,
     ) -> (List<i32>, i32, List<u8>)? {
-        if self.any_limited or self.src_non_block_count(id) > 0 or self.rcv_non_block_count(id) > 0 or spectator or has_passengers or not (transmit >= 1000000.0) or not (receive >= 1000000.0) or not self.others.is_empty() {
+        if self.any_odd_to() or not self.takes(id) or self.src_non_block_count(id) > 0 or self.rcv_non_block_count(id) > 0 or spectator or has_passengers or not (transmit >= 1000000.0) or not (receive >= 1000000.0) {
             return none
         }
         if not self.sources_set.contains(id) or not self.receivers_set.contains(id) {
@@ -828,7 +1005,6 @@ impl Waypoints {
             return none
         }
         let exp_rcvs = self.receivers.len() - 1
-        let exp_srcs = self.sources.len() - 1
         if exp_rcvs == 0 {
             return none
         }
@@ -846,8 +1022,7 @@ impl Waypoints {
             if src_slots.len() != srcs_links.len() {
                 return none
             }
-            let rcvs_links = self.by_receiver.find(id) else return none
-            if rcvs_links.len() < exp_srcs {
+            if not self.has_every_source(id) {
                 return none
             }
             if let (sbx, sby, sbz) = self.source_block.get(id) {
@@ -932,8 +1107,8 @@ impl Waypoints {
 
     /// Whether `update_player` (receiver-side seek on move/chunk crossing) is a guaranteed no-op
     /// because all incoming links of `id` are already unlimited `BLOCK` links within range.
-    pub fn seek_noop(self, id: i32, bx: i32, by: i32, bz: i32, transmit: f64, receive: f64, spectator: bool, has_passengers: bool) -> bool {
-        if self.any_limited or self.rcv_non_block_count(id) > 0 or spectator or has_passengers or not (transmit >= 1000000.0) or not (receive >= 1000000.0) or not self.others.is_empty() {
+    pub fn seek_noop(self, id: i32, bx: i32, by: i32, bz: i32, receive: f64, spectator: bool, has_passengers: bool) -> bool {
+        if not self.takes(id) or self.rcv_non_block_count(id) > 0 or spectator or has_passengers or not (receive >= 1000000.0) {
             return false
         }
         if not self.receivers_set.contains(id) {
@@ -942,21 +1117,17 @@ impl Waypoints {
         if bx < -100000 or bx > 100000 or by < -100000 or by > 100000 or bz < -100000 or bz > 100000 {
             return false
         }
-        let exp_srcs = self.sources.len() - (if self.sources_set.contains(id) { 1usize } else { 0usize })
-        if exp_srcs == 0 {
-            return true
-        }
-        let rcvs_links = self.by_receiver.find(id) else return false
-        return rcvs_links.len() >= exp_srcs
+        return self.has_every_source(id)
     }
 
     /// Incremental `update_moved` for a default-range player `id` when every pair is already
     /// linked: handles mixed `BLOCK`, `CHUNK`, and `AZIMUTH` links (including transitions and
     /// multi-block steps) without constructing a full `Beacon` list, batching identical `BLOCK`
     /// and `CHUNK` payloads into shared `ToldBatch` entries. Returns `false` if prerequisites
-    /// aren't met and the caller should fall back to `beacons` + `update_moved`.
+    /// aren't met and the caller should fall back to `beacons` + `update_moved`. The links to and from
+    /// the odd ones are looked at one by one, in their places among the rest.
     pub fn update_moved_fast<P: PeerLookup>(mut self, id: i32, me: PeerView, uuid: (i64, i64), style: String, color: i32?, transmit: f64, receive: f64, spectator: bool, has_passengers: bool, dim: usize, peers: P, out: mut List<ToldBatch>) -> bool {
-        if self.any_limited or spectator or has_passengers or not (transmit >= 1000000.0) or not (receive >= 1000000.0) or not self.others.is_empty() {
+        if not self.takes(id) or spectator or has_passengers or not (transmit >= 1000000.0) or not (receive >= 1000000.0) {
             return false
         }
         if not self.sources_set.contains(id) or not self.receivers_set.contains(id) {
@@ -966,25 +1137,14 @@ impl Waypoints {
             return false
         }
         let exp_rcvs = self.receivers.len() - 1
-        let exp_srcs = self.sources.len() - 1
-        if exp_rcvs == 0 and exp_srcs == 0 {
+        // Any link is looked at, as one may be with someone who isn't tracked.
+        let tells = exp_rcvs > 0 or self.by_source.contains(id)
+        let sees = self.sources.len() > 1 or self.by_receiver.contains(id)
+        if not tells and not sees {
             return true
         }
-        if exp_rcvs > 0 {
-            let srcs_links = self.by_source.find(id) else return false
-            if srcs_links.len() < exp_rcvs {
-                return false
-            }
-            let src_slots = self.by_source_at.find(id) else return false
-            if src_slots.len() != srcs_links.len() {
-                return false
-            }
-        }
-        if exp_srcs > 0 {
-            let rcvs_links = self.by_receiver.find(id) else return false
-            if rcvs_links.len() < exp_srcs {
-                return false
-            }
+        if not self.linked_to_the_rest(id, true) or not self.linked_to_the_rest(id, false) {
+            return false
         }
         let (bx, by, bz) = block_of_view(me)
         let (cx, cz) = (bx >> 4, bz >> 4)
@@ -993,7 +1153,9 @@ impl Waypoints {
         // Source-side updates (`id` is the moving source), strictly in source-link insertion order
         // so receiver-side side effects (such as `stat_scores` broadcasts) cannot reorder. Only
         // contiguous runs with the same shared payload are merged into one `ToldBatch`.
-        if exp_rcvs > 0 {
+        if tells {
+            let one_by_one = self.any_odd_to()
+            let mine = if one_by_one { some(Beacon { id: id, uuid: uuid, x: me.x, y: me.y, z: me.z, center_x: me.center_x, center_z: me.center_z, view: me.view, spectator: false, first_tick: false, transmit: transmit, receive: receive, style: style.copy(), color: color }) } else { none }
             var blocks = self.src_block_count(id) > 0 and self.source_block.get(id) != some((bx, by, bz))
             let skip_chunks = self.src_chunk_count(id) == 0 or self.source_chunk.get(id) == some((cx, cz))
             var cached_block_body: List<u8>? = none
@@ -1002,7 +1164,7 @@ impl Waypoints {
             var fast_uniform_block = false
             if blocks {
                 if let (sbx, sby, sbz) = self.source_block.get(id) {
-                    if (bx - sbx).abs() + (by - sby).abs() + (bz - sbz).abs() == 1 {
+                    if not one_by_one and (bx - sbx).abs() + (by - sby).abs() + (bz - sbz).abs() == 1 {
                         if let cached = self.source_uniform_icon.find(id) {
                             if cached.0 == uuid and cached.1 == style and cached.2 == color {
                                 fast_uniform_block = true
@@ -1031,13 +1193,31 @@ impl Waypoints {
                 }
             }
             var slots = self.scratch_slots.take() ?? List<usize>()
-            self.slots_to_look_at(id, me, true, blocks, not skip_chunks, dim, peers, mut slots)
+            self.slots_to_look_at(id, true, blocks, not skip_chunks, mut slots)
             var all_seen = true
             var chunk_all_hidden = true
             var block_all_same = true
             var became_block = false
             for at in slots {
                 let h = self.link_hot[at]
+                if let src = mine {
+                    if self.odd_to(h.receiver) {
+                        let rcv = peers.beacon(dim, h.receiver) else {
+                            all_seen = false
+                            continue
+                        }
+                        self.look_at_one(h.receiver, id, src, rcv, mut out)
+                        last_tag = 0
+                        if let l = self.links[at] {
+                            if l.kind == BLOCK and (l.uuid != uuid or l.style != style or l.color != color) {
+                                block_all_same = false
+                            } else if l.kind == CHUNK and chunk_visible(l.x, l.z, rcv) {
+                                chunk_all_hidden = false
+                            }
+                        }
+                        continue
+                    }
+                }
                 if h.kind == BLOCK {
                     if fast_uniform_block {
                         push_shared_block_batch(mut out, h.receiver, UPDATE, 1, mut last_tag, mut cached_block_body, uuid, style, color, bx, by, bz)
@@ -1108,12 +1288,22 @@ impl Waypoints {
                 }
             }
             self.scratch_slots = some(slots)
+            // Then each odd one without a link, linked as they are now.
+            if let src = mine {
+                for r in self.receivers.copy() {
+                    if r != id and self.odd_to(r) and not self.link_idx.contains(link_key(r, id)) {
+                        if let rcv = peers.beacon(dim, r) {
+                            self.look_at_one(r, id, src, rcv, mut out)
+                        }
+                    }
+                }
+            }
         }
 
-        // Receiver-side updates (`id` is the moving receiver; incoming `BLOCK` links cannot break
-        // or move while all players are unlimited default-range).
-        if exp_srcs > 0 {
-            self.update_receiver_non_block_fast(id, me, dim, peers, mut out)
+        // Receiver-side updates (`id` is the moving receiver; incoming `BLOCK` links of all but the
+        // odd ones cannot break or move).
+        if sees {
+            self.update_receiver_fast(id, me, receive, dim, peers, mut out)
         }
         return true
     }
@@ -1121,8 +1311,8 @@ impl Waypoints {
     /// Incremental `update_player` (receiver-side seek on chunk crossing or view change) for a
     /// default-range player `id` when all incoming links exist: inspects only `id`'s non-block
     /// incoming links in exact insertion order without constructing a `Beacon` list.
-    pub fn update_player_fast<P: PeerLookup>(mut self, id: i32, me: PeerView, transmit: f64, receive: f64, spectator: bool, has_passengers: bool, dim: usize, peers: P, out: mut List<ToldBatch>) -> bool {
-        if self.any_limited or spectator or has_passengers or not (transmit >= 1000000.0) or not (receive >= 1000000.0) or not self.others.is_empty() {
+    pub fn update_player_fast<P: PeerLookup>(mut self, id: i32, me: PeerView, receive: f64, spectator: bool, has_passengers: bool, dim: usize, peers: P, out: mut List<ToldBatch>) -> bool {
+        if not self.takes(id) or spectator or has_passengers or not (receive >= 1000000.0) {
             return false
         }
         if not self.receivers_set.contains(id) {
@@ -1132,16 +1322,69 @@ impl Waypoints {
             return false
         }
         let exp_srcs = self.sources.len() - (if self.sources_set.contains(id) { 1usize } else { 0usize })
-        if exp_srcs == 0 {
+        if exp_srcs == 0 and not self.by_receiver.contains(id) {
             return true
         }
-        let rcv_len = if let v = self.by_receiver.find(id) { v.len() } else { return false }
-        if rcv_len < exp_srcs {
+        if not self.linked_to_the_rest(id, false) {
             return false
         }
         self.far.place(id, place_of(me))
-        self.update_receiver_non_block_fast(id, me, dim, peers, mut out)
+        self.update_receiver_fast(id, me, receive, dim, peers, mut out)
         return true
+    }
+
+    // Whether the player `id` is linked to each of the rest who's no odd one: to each who receives
+    // where they're the source, `source`, else to each source.
+    fn linked_to_the_rest(self, id: i32, source: bool) -> bool {
+        let all = if source { self.receivers.len() } else { self.sources.len() }
+        let itself = if source { self.receivers_set.contains(id) } else { self.sources_set.contains(id) }
+        let want = all - (if itself { 1usize } else { 0usize })
+        var have = 0usize
+        if source {
+            if let v = self.by_source.find(id) { have = v.len() }
+        } else if let v = self.by_receiver.find(id) {
+            have = v.len()
+        }
+        let (tracked, odd) = self.odd_links(id, source)
+        return have - odd.len() >= want - tracked
+    }
+
+    // Of the odd ones at the other end of the player `id`'s links, those they're the source of, `source`,
+    // or those they receive: how many are tracked, and the slots of the links to them.
+    fn odd_links(self, id: i32, source: bool) -> (usize, List<usize>) {
+        return if source { self.links_with(id, self.odd_receivers, true) } else { self.links_with(id, self.odd_sources, false) }
+    }
+
+    fn links_with(self, id: i32, odd: List<OddEnd>, source: bool) -> (usize, List<usize>) {
+        var tracked = 0usize
+        var slots = List<usize>()
+        for o in odd {
+            if o.id == id {
+                continue
+            }
+            if o.tracked {
+                tracked += 1
+            }
+            if let at = self.link_idx.get(if source { link_key(o.id, id) } else { link_key(id, o.id) }) {
+                slots.push(at)
+            }
+        }
+        return (tracked, slots)
+    }
+
+    // The link of `receiver`, at `rcv`, to `source`, at `src`, looked at as a look at every pair does,
+    // or made where there's none.
+    fn look_at_one(mut self, receiver: i32, source: i32, src: Beacon, rcv: Beacon, out: mut List<ToldBatch>) {
+        self.flush_source_block(source)
+        var now = List<Told>()
+        if let at = self.link_idx.get(link_key(receiver, source)) {
+            self.update_at(at, receiver, source, src, rcv, mut now)
+        } else {
+            self.create(receiver, source, src, rcv, mut now)
+        }
+        for one in now {
+            out.push(ToldBatch { receivers: [one.receiver], operation: one.operation, body: one.body.copy() })
+        }
     }
 
     fn step_source_link_fast(
@@ -1268,10 +1511,32 @@ impl Waypoints {
         return false
     }
 
-    fn update_receiver_non_block_fast<P: PeerLookup>(mut self, receiver: i32, rcv: PeerView, dim: usize, peers: P, out: mut List<ToldBatch>) {
+    // The links of one who receives, `receiver` at `rcv`, looked at: those by a chunk or a way that may
+    // have changed, and each to an odd one, but a spectator they've none to, who stays hidden.
+    fn update_receiver_fast<P: PeerLookup>(mut self, receiver: i32, rcv: PeerView, receive: f64, dim: usize, peers: P, out: mut List<ToldBatch>) {
+        var mine: Beacon? = none
+        for o in self.odd_sources {
+            if (o.tracked and not o.hidden) or self.link_idx.contains(link_key(receiver, o.id)) {
+                mine = some(Beacon { id: receiver, uuid: (0i64, 0i64), x: rcv.x, y: rcv.y, z: rcv.z, center_x: rcv.center_x, center_z: rcv.center_z, view: rcv.view, spectator: false, first_tick: false, transmit: 0.0, receive: receive, style: String(""), color: none })
+                break
+            }
+        }
+        self.update_receiver_non_block_fast(receiver, rcv, mine, dim, peers, mut out)
+        if let me = mine {
+            for s in self.sources.copy() {
+                if s != receiver and self.odd_from(s) and not self.link_idx.contains(link_key(receiver, s)) {
+                    if let src = peers.beacon(dim, s) {
+                        self.look_at_one(receiver, s, src, me, mut out)
+                    }
+                }
+            }
+        }
+    }
+
+    fn update_receiver_non_block_fast<P: PeerLookup>(mut self, receiver: i32, rcv: PeerView, mine: Beacon?, dim: usize, peers: P, out: mut List<ToldBatch>) {
         let skip_chunks = self.rcv_chunk_count(receiver) == 0 or self.rcv_chunks_safe(receiver, rcv.center_x, rcv.center_z, rcv.view)
         var slots = self.scratch_slots.take() ?? List<usize>()
-        self.slots_to_look_at(receiver, rcv, false, false, not skip_chunks, dim, peers, mut slots)
+        self.slots_to_look_at(receiver, false, false, not skip_chunks, mut slots)
         if slots.is_empty() {
             self.scratch_slots = some(slots)
             return
@@ -1283,6 +1548,27 @@ impl Waypoints {
         for at in slots {
             let h = self.link_hot[at]
             let src_id = h.source
+            if let me = mine {
+                if self.odd_from(src_id) {
+                    let odd = peers.beacon(dim, src_id) else {
+                        all_seen = false
+                        continue
+                    }
+                    self.look_at_one(receiver, src_id, odd, me, mut out)
+                    if let l = self.links[at] {
+                        if l.kind == CHUNK {
+                            if chunk_visible_view(l.x, l.z, rcv) {
+                                rcv_all_hidden = false
+                            }
+                            let g = max((l.x - rcv.center_x).abs(), (l.z - rcv.center_z).abs()) - rcv.view
+                            if g < min_chunk_gap {
+                                min_chunk_gap = g
+                            }
+                        }
+                    }
+                    continue
+                }
+            }
             let src = peers.peer(dim, src_id) else {
                 all_seen = false
                 continue
@@ -1371,10 +1657,11 @@ impl Waypoints {
         }
     }
 
-    // The slots of the links to look at as the player `id` is at `me`, in the order the links were
+    // The slots of the links to look at as the player `id` moves or looks, in the order the links were
     // made: those they're the source of, or those they receive; each by a block or a chunk where
-    // `blocks` and `chunks` ask for them, and each by a way that may have to be told again.
-    fn slots_to_look_at<P: PeerLookup>(mut self, id: i32, me: PeerView, source: bool, blocks: bool, chunks: bool, dim: usize, peers: P, slots: mut List<usize>) {
+    // `blocks` and `chunks` ask for them, each by a way that may have to be told again, and each to an
+    // odd one.
+    fn slots_to_look_at(mut self, id: i32, source: bool, blocks: bool, chunks: bool, slots: mut List<usize>) {
         slots.clear()
         if blocks {
             if let ats = self.src_block_at.find(id) {
@@ -1399,54 +1686,58 @@ impl Waypoints {
                     slots.push(at)
                 }
             }
-            if self.check {
-                self.check_ways(id, me, source, dim, peers)
+        }
+        for at in self.odd_links(id, source).1 {
+            if not slots.contains(at) {
+                slots.push(at)
             }
         }
         slots.sort()
     }
 
-    // With `CALCITE_CHECK_ENTITIES`, the ways of the player `id` that weren't given to look at,
-    // looked at all the same: the server stops where one would have been told, or where it holds
-    // another place for a player than where they are.
-    fn check_ways<P: PeerLookup>(self, id: i32, me: PeerView, source: bool, dim: usize, peers: P) {
-        var ats = List<usize>()
-        if source {
-            if let v = self.src_azimuth_at.find(id) {
-                ats.extend(v)
-            }
-        } else if let v = self.rcv_azimuth_at.find(id) {
-            ats.extend(v)
+    /// The bar with only the links from and to the player `id`, for a look at every pair of theirs
+    /// beside the quick one, `CALCITE_CHECK_ENTITIES`.
+    pub fn of_one(self, id: i32) -> Waypoints {
+        var one = Waypoints {}
+        one.sources = self.sources.copy()
+        one.sources_set = self.sources_set.copy()
+        one.others = self.others.copy()
+        one.others_set = self.others_set.copy()
+        one.receivers = self.receivers.copy()
+        one.receivers_set = self.receivers_set.copy()
+        var keys = List<i64>()
+        if let rs = self.by_source.find(id) {
+            for r in rs { keys.push(link_key(r, id)) }
         }
-        for at in ats {
-            let h = self.link_hot[at]
-            let other = if source { h.receiver } else { h.source }
-            let them = peers.peer(dim, other) else continue
-            if not self.far.keeps(other, place_of(them)) {
-                panic("CALCITE_CHECK_ENTITIES (locator bar): player {other} isn't where the far ways of {id} have them")
-            }
-            if self.scratch_ids.contains(other) {
-                continue
-            }
-            let src = if source { me } else { them }
-            let rcv = if source { them } else { me }
-            let (bx, _, bz) = block_of_view(src)
-            if chunk_visible_view(bx >> 4, bz >> 4, rcv) or not really_far_view(src, rcv) or turned(azimuth_view(src, rcv), h.angle) {
-                panic("CALCITE_CHECK_ENTITIES (locator bar): the way from {h.source} to {h.receiver} was left out as {id} moved")
-            }
+        if let ss = self.by_receiver.find(id) {
+            for s in ss { keys.push(link_key(id, s)) }
         }
+        let nowhere = PeerView { x: 0.0, y: 0.0, z: 0.0, center_x: 0, center_z: 0, view: 0 }
+        for k in keys {
+            let at = self.link_idx.get(k) else continue
+            let held = self.links[at] else continue
+            var l = held.copy()
+            // As `flush_source_block` would have it.
+            if l.kind == BLOCK and self.source_block_dirty.contains(l.source) {
+                if let (x, y, z) = self.source_block.get(l.source) {
+                    l.x = x
+                    l.y = y
+                    l.z = z
+                    if let (uuid, style, color) = self.source_uniform_icon.find(l.source) {
+                        l.uuid = uuid
+                        l.style = style.copy()
+                        l.color = color
+                    }
+                }
+            }
+            one.put(l, nowhere, nowhere)
+        }
+        return one
     }
 
-    // Where each player is, and whether any of them isn't a default one, whom the quick ways refuse.
+    // Where each player is. Who's odd is to be noted anew.
     fn note_beacons(mut self, bs: List<Beacon>) {
-        var limited = false
-        for b in bs {
-            if b.spectator or not b.riders.is_empty() or not (b.transmit >= 1000000.0) or not (b.receive >= 1000000.0) or not (b.x.abs() <= 100000.0) or not (b.y.abs() <= 100000.0) or not (b.z.abs() <= 100000.0) {
-                limited = true
-                break
-            }
-        }
-        self.any_limited = limited
+        self.odd_noted = false
         if not self.far.is_empty() {
             for b in bs {
                 self.far.place(b.id, place_of(view_of(b)))
@@ -1486,14 +1777,18 @@ impl Waypoints {
         self.flush_source_block(source)
         _ = self.source_uniform_icon.remove(source)
         let linked = if let v = self.by_source.find(source) { v.copy() } else { List<i32>() }
+        var expected = self.receivers.len() - (if self.receivers_set.contains(source) { 1usize } else { 0usize })
         var all_seen = true
         for r in linked {
+            // One who isn't tracked as receiving may be linked, and stands for nobody who is.
+            if not self.receivers_set.contains(r) {
+                expected += 1
+            }
             if not bidx.contains(r) {
                 all_seen = false
             }
             self.update_indexed(r, source, si, bs, bidx, bar, mut out)
         }
-        let expected = self.receivers.len() - (if self.receivers_set.contains(source) { 1usize } else { 0usize })
         let have = if let v = self.by_source.find(source) { v.len() } else { 0usize }
         if have < expected {
             for r in self.receivers.copy() {
@@ -1545,10 +1840,14 @@ impl Waypoints {
     fn update_player_with(mut self, p: i32, ri: usize, bs: List<Beacon>, bidx: Map<i32, usize>, bar: bool, out: mut List<Told>) {
         self.flush_all_source_blocks()
         let linked = if let v = self.by_receiver.find(p) { v.copy() } else { List<i32>() }
+        var expected = self.sources.len() - (if self.sources_set.contains(p) { 1usize } else { 0usize })
         for s in linked {
+            // One who isn't tracked may be linked (`remake`), and stands for no source that is.
+            if not self.sources_set.contains(s) {
+                expected += 1
+            }
             self.update_for_receiver(p, ri, s, bs, bidx, bar, mut out)
         }
-        let expected = self.sources.len() - (if self.sources_set.contains(p) { 1usize } else { 0usize })
         let have = if let v = self.by_receiver.find(p) { v.len() } else { 0usize }
         if have < expected {
             for s in self.sources.copy() {
@@ -1599,6 +1898,8 @@ impl Waypoints {
         self.source_block_dirty.clear()
         self.non_block_links = 0
         self.far.clear()
+        self.loose.clear()
+        self.odd_noted = false
     }
 
     /// `removePlayer`: the player `p` is told each waypoint they had is gone, their own's no
@@ -1714,6 +2015,9 @@ impl Waypoints {
     }
 
     fn drop_link(mut self, receiver: i32, source: i32, at: usize) {
+        if self.loose.contains(source) or self.loose.contains(receiver) {
+            self.odd_noted = false
+        }
         self.flush_source_block(source)
         _ = self.source_uniform_icon.remove(source)
         let k = link_key(receiver, source)
@@ -1745,18 +2049,22 @@ impl Waypoints {
         }
     }
 
-    // `createConnection`: the receiver linked to the source as it is now, and told of it, or,
-    // where it can't be, an old link gone and the receiver told so.
     fn create_indexed(mut self, receiver: i32, source: i32, bs: List<Beacon>, bidx: Map<i32, usize>, bar: bool, out: mut List<Told>) {
         if receiver == source or not bar {
             return
         }
         let si = bidx.get(source) else return
         let ri = bidx.get(receiver) else return
-        match make_link(bs[si], bs[ri]) {
+        self.create(receiver, source, bs[si], bs[ri], mut out)
+    }
+
+    // `createConnection`: the receiver linked to the source as it is now, and told of it, or,
+    // where it can't be, an old link gone and the receiver told so.
+    fn create(mut self, receiver: i32, source: i32, src: Beacon, rcv: Beacon, out: mut List<Told>) {
+        match make_link(src, rcv) {
             some(l) => {
                 out.push(told(l, TRACK))
-                self.put(l, view_of(bs[si]), view_of(bs[ri]))
+                self.put(l, view_of(src), view_of(rcv))
             },
             none => {
                 let k = link_key(receiver, source)
@@ -1867,6 +2175,14 @@ impl Waypoints {
             self.sync_source_block_after_put(source, new_kind == BLOCK, pos)
             self.hold(at, l, src, rcv)
             return
+        }
+        for (id, tracked) in [(source, self.sources_set.contains(source)), (receiver, self.receivers_set.contains(receiver))] {
+            if not tracked {
+                self.odd_noted = false
+                if not self.loose.contains(id) {
+                    self.loose.push(id)
+                }
+            }
         }
         let at = self.links.len()
         self.link_hot.push(LinkHot())

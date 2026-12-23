@@ -25,6 +25,7 @@ import test.support.plugin_fixture.{build_plugin, case_workers, fixture_runtimes
 import world.anti_xray.{Settings as XraySettings}
 import world.blocks.{default_offsets, first_states}
 import world.digging.{ABORT_DESTROY_BLOCK, START_DESTROY_BLOCK}
+import world.flat.{FlatWorld}
 import world.pos.{BlockPos}
 
 const SCOPE: str = #"
@@ -403,13 +404,14 @@ const AROUND: [(i32, i32, i32); 6] = [(1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 
 // A fake in the client's `view` near `mid` and still all stone out to seven steps but for its own
 // vein, and a block five steps from it: the way to it, which has nothing of another vein around.
 // The two blocks of air at `mid` are no ground, so a vein's arms stay off them, and the block
-// beside the way's fourth step is stone too, for a second dig.
-fn lone_fake(view: List<i32>, stone: i32, mid: (i32, i32, i32), used: List<(i32, i32, i32)>) -> ((i32, i32, i32), (i32, i32, i32))? {
+// beside the way's fourth step is stone too, for a second dig. With `flat`, not in the chunk with
+// the air in it, as those beside it are still the flat world's.
+fn lone_fake(view: List<i32>, stone: i32, mid: (i32, i32, i32), used: List<(i32, i32, i32)>, flat: bool) -> ((i32, i32, i32), (i32, i32, i32))? {
     for y in mid.1 - 9..mid.1 + 10 {
         for z in mid.2 - 10..mid.2 + 11 {
             for x in mid.0 - 10..mid.0 + 11 {
                 let st = had(view, x, y, z)
-                if st <= 0 or st == stone { continue }
+                if st <= 0 or st == stone or (flat and x >= mid.0 and z >= mid.2) { continue }
                 var arms = 0
                 for (dx, dy, dz) in AROUND { if had(view, x + dx, y + dy, z + dz) == st { arms += 1 } }
                 // Only an anchor has arms on several sides.
@@ -469,14 +471,22 @@ fn go(rig: mut Rig, who: usize, name: str, x: i32, y: i32, z: i32) {
 
 // Two players sent a box of stone chunks away, still to be encoded as it's queued, who then come
 // to it and mine near sparse fakes: what the plugin reads is what each client's own packets had.
-fn live_repairs(dir: String, runtime: String) {
+// With `flat`, the box is a flat world's own stone, which no one has written to.
+fn live_repairs(dir: String, runtime: String, flat: bool) {
     let host = observer_host(dir, runtime, false)
     let net = Net.new()!
     var v = load_vanilla_data()
     var config = XraySettings.parse_rays(true, String(""), false)
     _ = config.fake_ores(String("veins"))
     v.world.settings.anti_xray = config
-    var srv = open_server_on(v, Link.live(net), "{dir}/repairs", true)
+    if flat {
+        let plain = v.world.dims[0].ground.blocks()!
+        var layers = List<u32>()
+        for y in BOX_Y - 4..BOX_Y + BOX_HIGH { layers.push(if y < BOX_Y { plain.block(0, y, 0) } else { 1u32 }) }
+        v.world.dims[0].ground = FlatWorld.layered(layers, plain.biome_at(0, BOX_Y, 0), v.world.dims[0].context!.table, -64, 24)
+        v.world.dims[0].flat_spawn = some(BlockPos { x: 0, y: BOX_Y + BOX_HIGH, z: 0 })
+    }
+    var srv = open_server_on(v, Link.live(net), "{dir}/repairs-{flat}", true)
     srv.install_plugins(host)
     let port = srv.listen("127.0.0.1", 0)!
     var rig = Rig { net: net, server: srv, port: port, clients: [], now: 0, loud: false }
@@ -486,9 +496,10 @@ fn live_repairs(dir: String, runtime: String) {
     let alex = rig.join("Alex", some(later))
     for line in ["gamerule spawn_mobs false", "gamerule random_tick_speed 0", "gamemode survival @a", "effect give @a resistance infinite 4 true"] { rig.console(line) }
     let (mx, my, mz) = (BOX_X + 16, BOX_Y + 11, BOX_Z + 16)
+    let ground = if flat { BOX_Y + BOX_HIGH } else { BOX_Y }
     rig.console("forceload add {BOX_X} {BOX_Z} {BOX_X + BOX_SIDE - 1} {BOX_Z + BOX_SIDE - 1}")
     rig.tick_n(20)
-    rig.console("fill {BOX_X} {BOX_Y} {BOX_Z} {BOX_X + BOX_SIDE - 1} {BOX_Y + BOX_HIGH - 1} {BOX_Z + BOX_SIDE - 1} stone")
+    if not flat { rig.console("fill {BOX_X} {BOX_Y} {BOX_Z} {BOX_X + BOX_SIDE - 1} {BOX_Y + BOX_HIGH - 1} {BOX_Z + BOX_SIDE - 1} stone") }
     rig.console("fill {mx} {my} {mz} {mx} {my + 1} {mz} air")
     for name in ["Steve", "Alex"] {
         rig.console("attribute {name} minecraft:block_break_speed base set 1024")
@@ -499,22 +510,23 @@ fn live_repairs(dir: String, runtime: String) {
     // where chunks are read as they're queued.
     var views: List<List<i32>> = [[-1i32; 24576], [-1i32; 24576]]
     for (who, name) in [(steve, "Steve"), (alex, "Alex")] {
-        go(mut rig, who, name, 900, -60, 0)
+        go(mut rig, who, name, 900, ground, 0)
         rig.clients[who].play_bytes = some(List<(i32, List<u8>)>())
-        go(mut rig, who, name, mx - 32, -60, mz)
+        go(mut rig, who, name, mx - 32, ground, mz)
         rig.tick_n(20)
         follow(mut rig, who, mut views[who])
         assert(had(views[who], BOX_X, BOX_Y, BOX_Z) > 0, "{name} wasn't sent the box from afar")
         go(mut rig, who, name, mx, my, mz)
         follow(mut rig, who, mut views[who])
     }
-    let stone = had(views[steve], BOX_X, BOX_Y, BOX_Z)
+    // Its state, as any block of a flat world's box may be sent as a fake.
+    let stone = 1
     var used = List<(i32, i32, i32)>()
     var serial = 20
     var direct = 0
     for who in [steve, alex] {
         for _ in 0..2 {
-            let (target, dig) = lone_fake(views[who], stone, (mx, my, mz), used) else panic("no lone fake for {who}")
+            let (target, dig) = lone_fake(views[who], stone, (mx, my, mz), used, flat) else panic("no lone fake for {who}")
             used.push(target)
             serial += 1
             let before = views[who].copy()
@@ -532,12 +544,12 @@ fn live_repairs(dir: String, runtime: String) {
     println("  afar: attested {tally.attested}, cached {tally.cached}, unsent {tally.unsent}, stale {tally.stale}, late {tally.late}, edge {tally.edge}, sent again {tally.replaced}")
     assert(tally.attested > 0 and tally.attested + tally.cached >= i64(direct), "nothing came from the chunks queued")
     // Sent again: only the later packet's time is named.
-    go(mut rig, steve, "Steve", 900, -60, 0)
+    go(mut rig, steve, "Steve", 900, ground, 0)
     let left = i64.wrap(rig.server.host_tick_for_test())
-    go(mut rig, steve, "Steve", mx - 32, -60, mz)
+    go(mut rig, steve, "Steve", mx - 32, ground, mz)
     go(mut rig, steve, "Steve", mx, my, mz)
     follow(mut rig, steve, mut views[steve])
-    let (again, dig_again) = lone_fake(views[steve], stone, (mx, my, mz), used) else panic("no lone fake once back")
+    let (again, dig_again) = lone_fake(views[steve], stone, (mx, my, mz), used, flat) else panic("no lone fake once back")
     used.push(again)
     let returned = views[steve].copy()
     mine(mut rig, steve, dig_again, 40)
@@ -546,7 +558,7 @@ fn live_repairs(dir: String, runtime: String) {
     let (_, resent) = check_repairs(mut rig, steve, returned, again, "sent again")
     assert(resent > left, "the resent chunk's time is {resent}, not after {left}")
     // Two blocks near one fake in a tick: neither can be said to have taken it back.
-    let (both, first) = lone_fake(views[steve], stone, (mx, my, mz), used) else panic("no lone fake for two digs")
+    let (both, first) = lone_fake(views[steve], stone, (mx, my, mz), used, flat) else panic("no lone fake for two digs")
     let (ddx, ddy, ddz) = ((first.0 - both.0) / 5, (first.1 - both.1) / 5, (first.2 - both.2) / 5)
     let second = (both.0 + ddx * 4 + ddy, both.1 + ddy * 4 + ddz, both.2 + ddz * 4 + ddx)
     let whole_view = views[steve].copy()
@@ -751,9 +763,9 @@ pub fn main() {
         let runtime = variable("CALCITE_MINING_VIEWS_RUNTIME")!
         let workers = case_workers()
         set_workers(workers)
-        if variable("CALCITE_MINING_VIEWS_REPAIRS") != none {
-            live_repairs(dir, runtime.copy())
-            println("{runtime} live repairs")
+        if let where = variable("CALCITE_MINING_VIEWS_REPAIRS") {
+            live_repairs(dir, runtime.copy(), where == "flat")
+            println("{runtime} live repairs, {where}")
         } else if variable("CALCITE_MINING_VIEWS_STRICT") != none {
             live_strict(dir, runtime.copy())
             println("{runtime} strict rays")
@@ -795,9 +807,11 @@ pub fn main() {
             let counters = Command.new(current_exe()).arg("plugin_mining_views").env("CALCITE_MINING_VIEWS_DIR", dir.copy()).env("CALCITE_MINING_VIEWS_RUNTIME", String(runtime)).env("CALCITE_MINING_VIEWS_LIVE", "1").output()!
             assert(counters.status.success(), "{runtime}: {counters.text()}{counters.error_text()}")
             print(counters.text())
-            let repaired = Command.new(current_exe()).arg("plugin_mining_views").env("CALCITE_MINING_VIEWS_DIR", dir.copy()).env("CALCITE_MINING_VIEWS_RUNTIME", String(runtime)).env("CALCITE_MINING_VIEWS_REPAIRS", "1").output()!
-            assert(repaired.status.success(), "{runtime}: {repaired.text()}{repaired.error_text()}")
-            print(repaired.text())
+            for where in ["filled", "flat"] {
+                let repaired = Command.new(current_exe()).arg("plugin_mining_views").env("CALCITE_MINING_VIEWS_DIR", dir.copy()).env("CALCITE_MINING_VIEWS_RUNTIME", String(runtime)).env("CALCITE_MINING_VIEWS_REPAIRS", where).output()!
+                assert(repaired.status.success(), "{runtime}, {where}: {repaired.text()}{repaired.error_text()}")
+                print(repaired.text())
+            }
             let strict = Command.new(current_exe()).arg("plugin_mining_views").env("CALCITE_MINING_VIEWS_DIR", dir.copy()).env("CALCITE_MINING_VIEWS_RUNTIME", String(runtime)).env("CALCITE_MINING_VIEWS_STRICT", "1").output()!
             assert(strict.status.success(), "{runtime}: {strict.text()}{strict.error_text()}")
             print(strict.text())

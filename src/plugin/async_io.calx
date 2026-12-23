@@ -37,6 +37,8 @@ import plugin.manifest.{id_problem}
 import plugin.packs.{MAX_PACK, Pack, PackTable, make_pack, named, plain_file_name, published, read_published, valid_pack_name}
 import server.link.{Link, PlayerFileTape}
 import protocol.wire.{DecodeError, Reader, Writer}
+import std.bytes.{hex}
+import std.crypto.{random_bytes}
 import std.fs.{File, FsError, Kind, append, create_new, kind, list, make_dir_all, read_part, remove_file, rename}
 import std.http.{Header, Request, request}
 import std.http.websocket.{Message as WsMessage, WebSocket, open as ws_open}
@@ -58,6 +60,8 @@ const MAX_PACK_WAITING: u64 = 134217728
 
 /// How long an HTTP request may take, in milliseconds.
 pub const HTTP_TIMEOUT_MS: u32 = 30000
+/// The most redirects a request follows.
+pub const MAX_REDIRECTS: u32 = 10
 
 // --- the tape --------------------------------------------------------------------------------------
 
@@ -66,6 +70,7 @@ pub interface IoTape {
     /// True only for a server that neither records nor replays its inputs.
     fn allows_live_services(self) -> bool { return false }
     fn player_file_tape(mut self) -> PlayerFileTape { return PlayerFileTape {} }
+    fn data_folder_tape(mut self) -> PlayerFileTape { return PlayerFileTape {} }
     fn records_load_clocks(self) -> bool { return false }
     fn take_load_clocks(mut self) -> List<u8>? { return none }
     /// Recording, keeps `live`, the cut's completions, and gives them back; replaying, gives the
@@ -80,6 +85,7 @@ pub interface IoTape {
 impl IoTape for Link {
     fn allows_live_services(self) -> bool { return not self.checks_sent() }
     fn player_file_tape(mut self) -> PlayerFileTape { return self.take_player_file_tape() }
+    fn data_folder_tape(mut self) -> PlayerFileTape { return self.take_data_folder_tape() }
     fn records_load_clocks(self) -> bool { return self.recording() }
     fn take_load_clocks(mut self) -> List<u8>? { return self.take_load_clock_log() }
     fn tape_pass(mut self, live: own List<u8>) -> List<u8> {
@@ -223,8 +229,10 @@ fn value_tag(v: Value) -> Tag {
 
 // --- the sandbox ---------------------------------------------------------------------------------
 
-// Admission must give the same answer on replay, without consulting the filesystem.
-fn valid_relative(rel: String) -> bool {
+/// Whether `rel` can name something under a folder: at most 512 bytes of names with `/` between
+/// them, none that climbs out or that some system reads as another. It must give the same answer on
+/// a replay, so it never looks at the disk.
+pub fn valid_relative(rel: String) -> bool {
     if rel.is_empty() or rel.len() > 512 or rel.starts_with("/") or rel.contains("\\") or rel.contains(":") or rel.contains("\u{0}") {
         return false
     }
@@ -280,9 +288,14 @@ pub struct HttpAsk {
     pub url: String
     pub headers: List<Header>
     pub body: List<u8>
+    /// The most redirects it follows. With 0 the answer is the redirect itself (CAL-2839).
+    pub redirects: u32 = MAX_REDIRECTS
+    /// How long the whole request may take, in milliseconds.
+    pub timeout_ms: u32 = HTTP_TIMEOUT_MS
 }
 
-/// The request `nbt` holds, `method`, `url`, `headers` and `body`, or why it can't be sent: a URL
+/// The request `nbt` holds, `method`, `url`, `headers` and `body`, and `redirects` and
+/// `timeout_ms` where it wants fewer or less than the host's own, or why it can't be sent: a URL
 /// that isn't `http://` or `https://`, a method or header HTTP doesn't allow, a header the host
 /// sets itself, or a body on a `GET` or `HEAD`.
 pub fn read_request(nbt: List<u8>) -> HttpAsk ! String {
@@ -318,6 +331,12 @@ pub fn read_request(nbt: List<u8>) -> HttpAsk ! String {
     }
     if let Tag.ByteArray(b) = tag_at(m, "body") ?? Tag.End {
         ask.body = unsigned(b)
+    }
+    if let Tag.Int(n) = tag_at(m, "redirects") ?? Tag.End {
+        ask.redirects = u32.wrap(n.max(0)).min(MAX_REDIRECTS)
+    }
+    if let Tag.Int(n) = tag_at(m, "timeout_ms") ?? Tag.End {
+        if n > 0 { ask.timeout_ms = u32.wrap(n).min(HTTP_TIMEOUT_MS) }
     }
     if (ask.method == "GET" or ask.method == "HEAD") and not ask.body.is_empty() {
         fail "a {ask.method} has no body"
@@ -571,6 +590,7 @@ impl Task for Worker {
         thread_name("Plugin worker")
         var me = self
         var dbs = Map<String, Database>()
+        var cleared = Set<String>()
         while let job = me.jobs.wait() {
             match job {
                 Job.PauseForTest(resume) => {
@@ -598,7 +618,7 @@ impl Task for Worker {
                 },
                 Job.File(h, op, root, rel, data, cancel) => {
                     var signal = cancel
-                    me.back.send((h, if signal.next() == none { file_job(op, root, rel, data) } else { List<u8>() }))
+                    me.back.send((h, if signal.next() == none { file_job(op, root, rel, data, mut cleared) } else { List<u8>() }))
                 },
                 Job.Sql(h, db, sql, params, cancel) => {
                     var signal = cancel
@@ -782,7 +802,7 @@ impl DriverState {
                     return
                 }
                 self.requests += 1
-                self.live.insert(h, Live.Http(request(ask.method, ask.url, ask.headers, ask.body, HTTP_TIMEOUT_MS, MAX_BYTES, trust: self.trust.copy()), false))
+                self.live.insert(h, Live.Http(request(ask.method, ask.url, ask.headers, ask.body, ask.timeout_ms, MAX_BYTES, redirects: ask.redirects, trust: self.trust.copy()), false))
             },
             Command.Work(h, job) => {
                 self.wanted.insert(h)
@@ -1171,10 +1191,36 @@ pub fn http_result(status: u32, headers: List<Header>, body: List<u8>) -> List<u
     return nbt_bytes(Tag.Compound(m))
 }
 
-fn file_job(op: u32, root: String, rel: String, data: List<u8>) -> List<u8> {
+// What a write goes to before it's moved over its file, with 32 hex digits after it. A plugin can't
+// use such a name, so a file that has one is from a write the server was killed in.
+const TEMP: str = ".calcite-write-"
+
+fn is_temp(name: String) -> bool {
+    if name.len() != TEMP.len() + 32 or not name.starts_with(TEMP) { return false }
+    for b in name[TEMP.len()..].to_bytes() {
+        if b < 48 or (b > 57 and b < 97) or b > 102 { return false }
+    }
+    return true
+}
+
+// Removes what writes the server was killed in left in `folder`. A link or a folder isn't theirs.
+fn clear_temps(folder: String) {
+    let ok(names) = list(folder.copy()) else return
+    for name in names {
+        if not is_temp(name) { continue }
+        let at = path.join(folder.copy(), name.copy())
+        if let ok(some(Kind.File)) = kind(at.copy()) {
+            if let err(_) = remove_file(at) {}
+        }
+    }
+}
+
+// `cleared` has the folders `clear_temps` went through since the start.
+fn file_job(op: u32, root: String, rel: String, data: List<u8>, cleared: mut Set<String>) -> List<u8> {
     // Check both the plugin directory and files/ for links, on the worker.
     let files = sandboxed(root, String("files")) else return failure(String("path outside plugin folder"))
     let file = sandboxed(files, rel) else return failure(String("path outside plugin folder"))
+    if rel.split("/").any(|part| is_temp(part)) { return failure(String("a name the server keeps for itself")) }
     if op == FILE_OP_READ or op == FILE_OP_APPEND {
         match kind(file) {
             ok(some(Kind.File)) => {},
@@ -1193,6 +1239,7 @@ fn file_job(op: u32, root: String, rel: String, data: List<u8>) -> List<u8> {
         return match list(file) {
             ok(names) => {
                 var sorted = names.copy()
+                sorted.retain(|name| not is_temp(name))
                 sorted.sort()
                 success(some(sorted.join("\n").to_bytes()))
             },
@@ -1205,7 +1252,8 @@ fn file_job(op: u32, root: String, rel: String, data: List<u8>) -> List<u8> {
             err(e) => failure("{e}"),
         }
     }
-    if let err(e) = make_dir_all(path.parent_dir(file.copy()) ?? String(".")) {
+    let folder = path.parent_dir(file.copy()) ?? String(".")
+    if let err(e) = make_dir_all(folder.copy()) {
         return failure("{e}")
     }
     if op == FILE_OP_APPEND {
@@ -1214,8 +1262,15 @@ fn file_job(op: u32, root: String, rel: String, data: List<u8>) -> List<u8> {
             err(e) => failure("{e}"),
         }
     }
-    // Replaced whole: written beside it, then moved over it.
-    let temp = "{file}.calcite-tmp"
+    if not cleared.contains(folder) {
+        clear_temps(folder.copy())
+        // A plugin can have any number of folders, so they're not all kept.
+        if cleared.len() == 4096 { cleared.clear() }
+        cleared.insert(folder.copy())
+    }
+    // Replaced whole: written beside it, then moved over it. A fixed name would be taken for good
+    // once the server is killed before the move, and would be too long for a long file name.
+    let temp = path.join(folder, "{TEMP}{hex(random_bytes(16))}")
     let handle = match create_new(temp.copy(), 0o600) {
         ok(f) => f,
         err(e) => return failure("{e}"),

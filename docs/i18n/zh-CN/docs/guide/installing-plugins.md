@@ -41,6 +41,7 @@ description: 用 /plugin 查找、安装、更新、删除和回滚插件。
 
 - **它依赖的其他插件**会一起安装，使用能相互配合的版本，并会先列出名称。如果没有既适合你的服务器又能相互配合的版本，则什么都不会安装。
 - **它所需的权限**会在放入文件之前列出。更新时只列出当前版本没有要求过的权限。
+- **需要更高版本 Calcite 的插件版本**不会被安装。服务器会告诉你，如果有当前 Calcite 能用的版本，就使用其中最新的一个。使用 `/update` 可以升级 Calcite。
 - **设置了 `require-trusted-plugins=true` 时**，如果插件要等你把它加入 `trusted-plugins` 才会加载，或需要你授予某些权限，服务器会告诉你。见[插件](configuration.md#plugins)。
 
 所有内容都来自官方商店。服务器在放入插件之前会校验商店的签名和文件的 SHA-256，这一步无法跳过。如果你设置了自己的[插件目录](configuration.md#the-plugin-directory)，`/plugin` 不会从中安装，请改用 `/update --plugins`。

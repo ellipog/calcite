@@ -21,7 +21,8 @@ import world.collision_shapes.{shape_boxes, shape_starts, state_shapes}
 import world.state_shapes.{ShapeTable}
 import world.entity_data.{CROUCHING, DYING, FALL_FLYING, SLEEPING, SPIN_ATTACK, SWIMMING}
 import world.living_view.{LivingView}
-import worldgen.facts.{Facts, UP}
+import world.swept.{Swept}
+import worldgen.facts.{BlockSet, Facts, UP}
 
 pub interface TravelCalls {
     fn move(self, here: u64, subject: LivingView, wanted: (f64, f64, f64)) -> (f64, f64, f64)?
@@ -39,6 +40,46 @@ pub interface PathCalls {
     fn ops(self, kind: u32) -> u32
     fn find(self, subject: PathSubject, goals: List<(i32, i32, i32)>) -> List<(i32, i32, i32)>?
     fn price(self, subject: PathSubject, node: (i32, i32, i32), vanilla: f32) -> f32?
+}
+
+/// The places `MoveToBlockGoal.findNearestBlock` looks for a block at (CAL-159): about the block
+/// `x`, `y`, `z` a mob is in, a block down, by rings out to one short of `range`, in each layer
+/// from `first` on, up and down in turn, `y > 0 ? -y : 1 - y`, until it's past `last`.
+pub struct Rings {
+    pub x: i32
+    pub y: i32
+    pub z: i32
+    pub range: i32
+    pub first: i32
+    pub last: i32
+    /// Whether it asks for the chunk of each without loading it, `getChunk(x, z, FULL, false)`,
+    /// as `RemoveBlockGoal` does, where the others read the block, `getBlockState`.
+    pub peeks: bool = false
+}
+
+impl Rings {
+    /// The first of its places, in vanilla's order, `at` says yes to.
+    pub fn first_at(self, at: FnMut(i32, i32, i32) -> bool) -> (i32, i32, i32)? {
+        var y = self.first
+        while y <= self.last {
+            for r in 0..self.range {
+                var x = 0
+                while x <= r {
+                    var z = if x < r and x > -r { r } else { 0 }
+                    while z <= r {
+                        let (px, py, pz) = (self.x + x, self.y + y - 1, self.z + z)
+                        if at(px, py, pz) {
+                            return some((px, py, pz))
+                        }
+                        z = if z > 0 { -z } else { 1 - z }
+                    }
+                    x = if x > 0 { -x } else { 1 - x }
+                }
+            }
+            y = if y > 0 { -y } else { 1 - y }
+        }
+        return none
+    }
 }
 
 /// The blocks collisions are checked against: the state at each, or `none` where its chunk isn't
@@ -101,6 +142,35 @@ pub interface CollisionBlocks {
         return false
     }
 
+    /// `swept_flat_box` of the chunks a move through a box from x0, y0, z0 to x1, y1, z1 is in, once
+    /// what reading its blocks asks of the chunk cache has been asked.
+    fn swept_flat(self, x0: i32, y0: i32, z0: i32, x1: i32, y1: i32, z1: i32) -> bool {
+        _ = y0 + y1
+        return self.swept_flat_box(x0, z0, x1, z1)
+    }
+
+    /// Puts in `box` the blocks a move through it may meet, by the flags of `table`, a byte for each
+    /// state, reading its sections at once and asking the server's chunk cache nothing (CAL-2849). Only
+    /// where no block is a moving piston. False where a level can't, whose blocks are read each on its own.
+    fn swept_box(self, table: List<u8>, box: mut Swept) -> bool {
+        _ = (table.len(), box.x0)
+        return false
+    }
+
+    /// Whether reading any block of the chunks from `x0`, `z0` to `x1`, `z1` with `collision_state` leaves
+    /// the server's chunk cache as it is, each of them one of the 4 last asked for (CAL-2858). False where
+    /// a level can't tell.
+    fn asks_nothing(self, x0: i32, z0: i32, x1: i32, z1: i32) -> bool {
+        _ = x0 + z0 + x1 + z1
+        return false
+    }
+
+    /// Asks the chunk cache all that reading the blocks of `box` each on its own, as `swept_state` and
+    /// `swept_edge` do, would have, once `swept_box` has read them.
+    fn ask_swept(self, box: Swept) {
+        _ = box.x0
+    }
+
     fn flat_layer_state(self, y: i32) -> u32 {
         _ = y
         return 0u32
@@ -152,6 +222,23 @@ pub interface CollisionBlocks {
     fn fluid_sections(self, cx: i32, cz: i32, y0: i32, y1: i32) -> bool {
         _ = cx + cz + y0 + y1
         return true
+    }
+
+    /// Whether no block of `want` is at any of the places of `rings`, as the sections they're in
+    /// tell without looking at each (CAL-2846). Then all the search would ask of the server's
+    /// chunk cache, reading the block at each place, has been asked, in its order. False, with
+    /// nothing asked, where there may be one or a level can't tell.
+    fn rings_lack(self, f: Facts, rings: Rings, want: BlockSet) -> bool {
+        _ = (rings.x, f.block_count, want.contains(0))
+        return false
+    }
+
+    /// Whether no block from `x0`, `y0`, `z0` to `x1`, `y1`, `z1` is in `want`, as the sections they're in
+    /// tell without looking at each, one in a chunk that isn't full read as none is (CAL-2865). The chunk
+    /// cache is asked nothing. False where there may be one or a level can't tell.
+    fn box_lacks(self, f: Facts, x0: i32, y0: i32, z0: i32, x1: i32, y1: i32, z1: i32, want: BlockSet) -> bool {
+        _ = (x0 + y0 + z0 + x1 + y1 + z1, f.block_count, want.contains(0))
+        return false
     }
 
     /// A path's search over the blocks from x0, z0 to x1, z1 starts, `PathNavigationRegion`:

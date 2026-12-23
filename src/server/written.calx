@@ -1,0 +1,93 @@
+/// A new file written on a thread of its own, so a slow disk never holds the server's tick up: `/diag`'s
+/// (CAL-2931) and a long tick's snapshot (CAL-2930).
+module server.written
+
+import std.fs.{FsError, create_new, make_dir_all, remove_file}
+import std.panic.{isolate_owned}
+import std.thread.{Task, set_name as thread_name}
+
+/// How long a stop or a restart waits for such files, in nanoseconds, so a slow disk can't hold it up.
+pub const STOP_WAIT_NS: u64 = 10000000000
+
+/// Where the file is, from the server's folder, or why there's none.
+pub struct Written {
+    pub path: String = String()
+    pub why: String? = none
+}
+
+struct Writer<J: Send> {
+    job: J
+    write: fn(own J) -> Written
+    out: Sender<Written>
+}
+
+impl<J: Send> Task for Writer<J> {
+    fn run(own self) {
+        let me = self
+        thread_name("File writer")
+        var out = me.out
+        out.send(match isolate_owned(me.job, me.write) {
+            ok(done) => done,
+            err(p) => Written { why: some(p.message.copy()) },
+        })
+    }
+}
+
+/// A file being written.
+pub struct Writing {
+    rx: Receiver<Written>
+    worker: Thread?
+}
+
+impl Writing {
+    /// Has `write` make its file from `job`.
+    pub fn start<J: Send>(job: own J, write: fn(own J) -> Written) -> Writing {
+        let rx = Receiver<Written>()
+        let worker = unsafe { Thread.spawn(Writer<J> { job: job, write: write, out: rx.sender() }) }
+        return Writing { rx: rx, worker: some(worker) }
+    }
+
+    /// Where it's written, once it is.
+    pub fn try_take(mut self) -> Written? {
+        let done = self.rx.next() else return none
+        if let t = self.worker.take() { t.join() }
+        return some(done)
+    }
+
+    /// Waits until it's written, for at most `ns` nanoseconds. Where it isn't by then, its thread goes on
+    /// by itself.
+    pub fn wait(own self, ns: u64) -> Written? {
+        var me = self
+        let done = unsafe { me.rx.wait_for(ns) } else return none
+        if let t = me.worker.take() { t.join() }
+        return some(done)
+    }
+}
+
+/// Writes what `text` makes to `<stem>.txt` in `place`, a folder in the server's `folder`, which it
+/// makes, or to `<stem>-2.txt` and on where that's taken. Only the server's user can read it.
+pub fn write_new<F: Fn() -> String>(folder: String, place: str, stem: String, text: F) -> Written {
+    let into = "{folder}/{place}"
+    if let err(e) = make_dir_all(into) { return Written { why: some("{e}") } }
+    let bytes = text().to_bytes()
+    var n = 1
+    loop {
+        let name = if n == 1 { "{stem}.txt" } else { "{stem}-{n}.txt" }
+        match create_new("{into}/{name}", 0o600) {
+            ok(file) => {
+                var why: String? = none
+                if let err(e) = file.write_parts([(0u64, bytes)], false) { why = some("{e}") }
+                if let err(e) = file.close() {
+                    if why == none { why = some("{e}") }
+                }
+                // Half a file helps nobody, and a full disk least of all.
+                if why != none {
+                    match remove_file("{into}/{name}") { ok => {}, err(_) => {} }
+                }
+                return Written { path: "{place}/{name}", why: why }
+            },
+            err(FsError.Exists) => n += 1,
+            err(e) => return Written { why: some("{e}") },
+        }
+    }
+}
