@@ -103,7 +103,7 @@ import world.block_entity_updates.{custom_update_tag}
 import world.level_queue.{LevelQueue, QueueEntry}
 import server.rays.{Reach as RayReach, Terrain as RayTerrain, TerrainView as RayTerrainView}
 import server.ray_work.{ColumnNow, ColumnWords}
-import world.anti_xray.{AntiXray, Band as XrayBand, COVERS, Config as XrayConfig, FAKEABLE, FAKE_REACH, FIELD_TRACED, GROUND, HIDES, IN_FIELD, NEAR as XRAY_NEAR, Scratch as XrayScratch, Setup as XraySetup, SkyLight, TRACED, TRACED_TAGS, UNCOVER_REACH, VEIN_SIDES, dark_kept as xray_dark_kept, kind_of as xray_kind, scatter_table}
+import world.anti_xray.{AIRY, AntiXray, Band as XrayBand, COVERS, Config as XrayConfig, DISGUISE, FAKEABLE, FAKE_REACH, FIELD_TRACED, GROUND, HIDES, IN_FIELD, NEAR as XRAY_NEAR, Scratch as XrayScratch, Setup as XraySetup, SkyLight, TRACED, TRACED_TAGS, UNCOVER_REACH, VEIN_SIDES, dark_kept as xray_dark_kept, kind_of as xray_kind, scatter_table}
 import world.change_log.{CHANGE_BLOCK, CHANGE_ENTITY_PUT, CHANGE_ITEM_GONE, Change, ChangeCause, ChangeLog, ItemNote, data_changes}
 import world.edits.{Edits}
 import world.guards.{Doer, GuardBox, GuardSet, Guards}
@@ -3782,6 +3782,8 @@ pub struct Level {
     // nothing (D2490).
     xray_config: XrayConfig? = none
     xray: Shared<AntiXray>? = none
+    // Whether the flat world's chunk has anything it hides, once it's been looked for.
+    flat_hides: bool? = none
     // With the anti-xray's `ray`, which blocks stop sight, by column, for the players' watches,
     // and the blocks that changed since the network last took them, each with whether a line or
     // a candidate may have changed with it, `sight_block` (D2490).
@@ -6837,6 +6839,7 @@ impl Level {
     pub fn set_anti_xray(mut self, config: own XrayConfig?) {
         self.xray_config = config
         self.xray = none
+        self.flat_hides = none
         self.ray_terrain = none
         self.ray_changes.clear()
         self.ray_chunks.clear()
@@ -6921,6 +6924,9 @@ impl Level {
         if config.scatter {
             let picks = scatter_table(self.key.copy())
             ground = named_states(codec, picks.ground)
+            // And what the hidden blocks here are sent as, which a flat world's layers or a pack
+            // may choose, or the real ores would be the only ones in it (D2593).
+            ground.extend(named_states(codec, [config.low.copy(), config.high.copy()]))
             for b in picks.bands {
                 var band = XrayBand { from: b.from, high: [], low: [] }
                 for name in b.high {
@@ -7004,6 +7010,29 @@ impl Level {
         }
         let stamp = if near { self.reveal_ask(pos.pack()) } else { 0u64 }
         return some(Hiding { xray: xray, around: around, edges: edges, stamp: stamp })
+    }
+
+    // The flat world's chunk with what the packet of the one at `pos` hides, or none where its
+    // layers have nothing to hide, as the ordinary flat world's, and it's sent as it is (D2593).
+    fn flat_hidden(mut self, pos: ChunkPos) -> (Shared<Chunk>, Hiding)? {
+        if self.flat_hides == some(false) { return none }
+        let xray = self.anti_xray() else return none
+        let chunk = self.columns.shared_flat.copy() else return none
+        if self.flat_hides == none {
+            // Its columns are all alike. Ground is only sent as an ore well under the top.
+            var found = false
+            var top = i32.MIN
+            let bottom = chunk.value.min_y()
+            for y in (bottom..bottom + i32.wrap(chunk.value.section_count()) * 16).rev() {
+                let class = xray.value.class(chunk.value.block(0, y, 0))
+                if top == i32.MIN and class & AIRY == 0 { top = y }
+                if class & (HIDES | DISGUISE) != 0 or (class & GROUND != 0 and y <= top - FAKE_REACH) { found = true }
+            }
+            self.flat_hides = some(found)
+            if not found { return none }
+        }
+        let hiding = self.hiding_for(pos) else return none
+        return some((chunk, hiding))
     }
 
     /// The sides of chunks sent while the chunk beside wasn't held to read, `edges_owed`, looked
@@ -8521,6 +8550,7 @@ impl Level {
         }
         self.columns.flat_uniform_heights = heights
         self.columns.shared_flat = some(Shared(flat.chunk.copy()))
+        self.flat_hides = none
         self.columns.shared_gen_flat = none
         self.columns.shared_gen_flat_unpacked = none
         self.columns.flat = some(flat)
@@ -20779,7 +20809,8 @@ impl Level {
 
     /// The chunk at `pos` as it's sent, `ClientboundLevelChunkWithLightPacket`'s ID and fields:
     /// as it was saved, or flat, with the light light gave for it. A flat chunk whose neighbours
-    /// are flat is the flat world's body. A far read in a flat world uses its saved light.
+    /// are flat is the flat world's body, unless its layers have something anti-xray hides.
+    /// A far read in a flat world uses its saved light.
     /// Each block entity in it is sent with its update tag,
     /// `BlockEntityInfo.create`.
     ///
@@ -20856,7 +20887,8 @@ impl Level {
                     }
                 } else {
                     let hiding = if let Body.Saved(_) = self.columns.slots[k] { self.hiding_for(pos) } else { none }
-                    self.packet_hidden(hiding != none)
+                    let flat_hidden = if let Body.Flat = self.columns.slots[k] { self.flat_hidden(pos) } else { none }
+                    self.packet_hidden(hiding != none or flat_hidden != none)
                     match self.columns.slots[k] {
                         Body.Saved(s) => {
                             if defer_encode {
@@ -20866,7 +20898,14 @@ impl Level {
                             }
                         },
                         Body.Flat => {
-                            if not self.flat_around(pos) {
+                            if let (chunk, hides) = flat_hidden {
+                                let lit = if self.flat_around(pos) { flat.light() } else { light }
+                                if defer_encode {
+                                    pending_made = some(PendingChunk { pos: pos, chunk: chunk, light: lit, block_entities: [], hiding: some(hides) })
+                                } else {
+                                    made = some(chunk_packet(pos, chunk.value, lit, [], some(hides)))
+                                }
+                            } else if not self.flat_around(pos) {
                                 if let f = self.columns.flat {
                                     if defer_encode {
                                         pending_made = some(PendingChunk { pos: pos, chunk: Shared(f.chunk.copy()), light: light, block_entities: [] })
@@ -20925,6 +20964,16 @@ impl Level {
             if let p = packet {
                 return ChunkPacket.Plain(p)
             }
+        }
+        if let (chunk, hides) = self.flat_hidden(pos) {
+            self.packet_hidden(true)
+            // The level doesn't hold it, so nothing's kept of it to look at again.
+            _ = self.edges_owed.remove(k)
+            _ = self.reveals.remove(k)
+            if defer_encode {
+                return ChunkPacket.Pending(PendingChunk { pos: pos, chunk: chunk, light: flat.light(), block_entities: [], hiding: some(hides) })
+            }
+            return ChunkPacket.Plain(chunk_packet(pos, chunk.value, flat.light(), [], some(hides)))
         }
         return ChunkPacket.Plain(flat.chunk_packet(pos.x, pos.z))
     }
