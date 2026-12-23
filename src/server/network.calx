@@ -18803,6 +18803,7 @@ impl Network {
         let registries = self.world.registries.copy() else return
         var items = ItemCodecs.new(registries)
         items.set_language(self.lang.copy())
+        self.share_item_defaults(mut items)
         self.levels[d].shared_items = some(Shared(items))
     }
 
@@ -40927,7 +40928,9 @@ impl Network {
             level.world_seed = world_seed
             level.features = if self.level_data != none { self.world_features() } else { VANILLA_FEATURES }
             level.experimental_redstone = level.features & REDSTONE_EXPERIMENTS != 0
-            level.shared_items = some(Shared(ItemCodecs.new(self.world.registries.copy()!)))
+            var items = ItemCodecs.new(self.world.registries.copy()!)
+            self.share_item_defaults(mut items)
+            level.shared_items = some(Shared(items))
         }
         level.set_bounds(dim.min_y, dim.height, biome_seed)
         level.set_flat_light(dim.ground.light())
@@ -53560,6 +53563,17 @@ impl Network {
         }
         self.packet_items = some(items.copy())
         self.items = some(items)
+    }
+
+    // Gives `items`, codecs of the world's registries, the default components the server's own have
+    // read, so what reads stacks with them doesn't read those from their JSON each time (CAL-2683).
+    // Where a reload changed the registries, the server's own must have been made anew before.
+    fn share_item_defaults(mut self, items: mut ItemCodecs) {
+        if self.items_ready() {
+            if let bound = self.items {
+                items.share_defaults(bound)
+            }
+        }
     }
 
     // Whether players' items can be read and sent: the item codecs and their streams, made the
@@ -125538,10 +125552,11 @@ impl Network {
             var t = if let merged = self.plugin_commands { merged.tree.copy() } else { full_tree_for(self.world_features()) }
             t.resources = self.resource_names()
             // Codecs of its own, for `item_stack` arguments to read with as the tree's shared.
-            if let r = self.world.registries {
+            if let r = self.world.registries.copy() {
                 if let merged = self.plugin_commands { merged.bind_resources(r.value, mut t) }
                 var items = ItemCodecs.new(r.copy())
                 items.set_language(self.lang.copy())
+                self.share_item_defaults(mut items)
                 t.items = some(Shared(items))
                 var loot = LootCodecs.new(r.copy())
                 loot.set_language(self.lang.copy())
@@ -126286,7 +126301,6 @@ impl Network {
         // What's made from the registries is made again from these: the commands, the item
         // codecs and the loot, which the levels share.
         self.commands = none
-        self.lend_items_anew()
         self.mob_kinds.clear()
         self.envs_lent.clear()
         self.cached_watery = none
@@ -126296,6 +126310,8 @@ impl Network {
             let items = codecs_of(registries.copy(), self.lang)
             self.install_item_codecs(items)
         }
+        // After those, whose default components they take (CAL-2683).
+        self.lend_items_anew()
         self.ready_loot = none
         self.refresh_station_loot()
         // The block and fluid tags bound again for natural spawning, random ticks, precipitation
@@ -174315,6 +174331,42 @@ fn plugin_inventory_reload() {
     server.reload_packs(source, repository, ["vanilla"])
     assert(server.items!.stack(repair, false) != none, "reloaded item tag")
     assert(server.driver.value!.host.bindings.items!.value.stack(repair, false) == server.items!.stack(repair, false), "plugins use the reloaded item tags")
+}
+
+// What a level reads its chunks' items with after a reload has the default components of the new
+// tags, not those the server read before it (CAL-2683).
+@test
+fn level_item_defaults_reload() {
+    let net = Net.new()!
+    let (network, _) = ticking_server(net)
+    var server = network
+    server.world.registries = some(Shared(Registries { synced: [], builtin: builtin_registries() }))
+    server.levels[0].shared_items = none
+    server.lend_items(0)
+    let plate = String("minecraft:iron_chestplate")
+    let asked = ["minecraft:repairable", "minecraft:max_damage", "minecraft:lore"]
+    // Its own aren't read without the tag of what repairs it, so only those every item shares are told.
+    assert(server.levels[0].shared_items!.value.own_defaults_for_test() > 1000, "the level's codecs were lent no default components")
+    assert(server.levels[0].shared_items!.value.default_component(plate.copy(), String(asked[1])) == none, "a chestplate without its tag has a durability")
+    var pack = ZipWriter.new()
+    pack.add("data/minecraft/tags/item/repairs_iron_armor.json", #"{"values":["minecraft:iron_ingot"]}"#.to_bytes())
+    let setup = PackSetup {
+        datapacks: "build/no-default-packs", make: false, safe: false, init: true, features: VANILLA_FEATURES,
+        config: DataPacks { enabled: ["vanilla"], disabled: [] },
+    }
+    var logs = List<Entry>()
+    var allow = AllowList.nothing()
+    let repository = discover(Zip.open(pack.finish())!, setup, mut allow, mut logs)
+    let source = server.rcon_source()
+    server.reload_packs(source, repository, ["vanilla"])
+    let fresh = ItemCodecs.new(server.world.registries.copy()!)
+    let lent = server.levels[0].shared_items.copy() ?? panic("the level has no item codecs after the reload")
+    assert(lent.value.own_defaults_for_test() > 1000, "the reload lent the level no default components")
+    for name in asked {
+        let want = fresh.default_component(plate.copy(), String(name))
+        assert(want != none, "a chestplate has no {name} after the reload")
+        assert(lent.value.default_component(plate.copy(), String(name)) == want, "the level tells a chestplate's {name} as before the reload")
+    }
 }
 
 @test
