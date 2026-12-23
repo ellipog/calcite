@@ -15,8 +15,9 @@ module rig.lockstep
 // difference fails, with where it first was. Each session after the first carries on in the
 // world the one before left, the bots seeing 2 chunks further and starting from where they were,
 // so the chunks it parked part-way are made full (D683), and is replayed in turn (CAL-114). The
-// second also sends a bot 1,024 blocks away, so mobs spawn, plants grow and rain falls in two
-// regions on threads of their own (CAL-2804).
+// second also makes it rain and sends a bot 1,024 blocks away, so natural spawning, random ticks and
+// rain go by region. It's recorded on `--pool` workers and replayed on one and on `--pool`, and each
+// packet's bytes are compared (CAL-2804).
 //
 // `parallel-regions` is on in the recording, whatever machine this is, and a replay goes by its
 // recording. --one-pass records with it off.
@@ -1599,7 +1600,7 @@ summon minecraft:villager 3.5 -60 12.5
             }
             if args.regroup and (line.contains("Changed the block at") or line.contains("Summoned new ")) { regroup_built += 1 }
             if args.split and not args.regroup and not spread and line.contains("bot1[/") and line.contains(JOINED) {
-                if let err(e) = p.write_text("tp bot1 1024 100 0\n") {
+                if let err(e) = p.write_text(if args.whole_world { "tp bot1 1024 100 0\n" } else { "weather rain\ntp bot1 1024 100 0\n" }) {
                     p.kill()
                     die("lockstep: placing the east population: {e}")
                 }
@@ -1790,7 +1791,7 @@ fn portal_riders(server: String, world: String, ci_role: bool, workers: i64) {
     let config = base([("level-type", "minecraft:flat"), ("level-seed", "2460"), ("generate-structures", "false"), ("difficulty", "normal")]).seen(4).with_ops(["Bot"])
     let port = free_port()
     prepare_session(world.copy(), config, port, false)
-    put(path.join(world.copy(), "calcite.properties"), "console-dashboard=off\nrecord-inputs=true\nlevel-random-seed=1103\nchunk-send-boost=1\nchunk-send-batches=1\nplayer-chunk-loads=4\nrig-gate=true\ncrash-guard=false\nrescue-journal=false\nchunk-workers={workers}\n")
+    put(path.join(world.copy(), "calcite.properties"), "console-dashboard=off\nrecord-inputs=true\nlevel-random-seed=1103\nchunk-send-boost=1\nchunk-send-batches=1\nplayer-chunk-loads=4\nrig-gate=true\ncrash-guard=false\nrescue-journal=false\nparallel-regions=true\nchunk-workers={workers}\n")
     var envs: List<(String, String)> = [(String("CALCITE_LOCKSTEP_PACKETS"), String("recorded.packets")), (String("CALCITE_LOCKSTEP_POOL"), String("4"))]
     if ci_role {
         envs.push((String("CALCITE_CI_ROLE"), String("server")))
@@ -1816,7 +1817,7 @@ fn portal_riders(server: String, world: String, ci_role: bool, workers: i64) {
         if not same or not lines.any(|line| line.contains("Replayed ")) {
             die("lockstep: {scenario} replay at pool={pool} did not match")
         }
-        check_topology(lines, pool, false, false)
+        check_topology(lines, pool, false, true)
         compare_packets(world.copy(), dump)
     }
 }
@@ -1832,7 +1833,7 @@ struct Args {
     workers: i64 = 8
     /// Also compare full recorded and replayed packet bytes at one and many pool workers.
     raw: bool = false
-    /// Pool workers for the raw recording and its second replay.
+    /// Pool workers for a recording whose packets' bytes are compared, and for its second replay.
     pool: i64 = 4
     /// Teleport a bot away from spawn to exercise a split logical layout.
     split: bool = false
@@ -2155,7 +2156,10 @@ fn call(ctx: u64, kind: u32, claim: u64, len: u32) -> i32 {
     fresh(world.copy(), args)
     for session in 1..args.sessions + 1 {
         var how = args.copy()
-        if session == 2 and args.bots >= 2 { how.split = true }
+        if session == 2 and args.bots >= 2 and args.pool >= 2 {
+            how.split = true
+            how.raw = true
+        }
         check(server.copy(), swarm.copy(), world.copy(), how, session, args.workers, VIEW + 2 * (session - 1), ci_role, none)
     }
     println("same: one thread and many gave the same packets and lines")
@@ -2476,13 +2480,17 @@ fn check_regrouped(lines: List<String>) {
     die("lockstep: the server gave no count of its regions:\n{last(lines, 40)}")
 }
 
-/// Fails unless a session that sent a bot away went by region for some of its ticks.
+/// Fails unless a session that sent a bot away went by region for at least a fifth of its ticks, with
+/// two regions and the one for what's in none.
 fn check_apart(lines: List<String>) {
-    var pattern = Regex.new(#"^live regions: .*, apart-ticks=(\d+)"#)!
+    var pattern = Regex.new(#"^live regions: ticks=(\d+), peak-actors=(\d+), .*, apart-ticks=(\d+)"#)!
     for line in lines {
         if let found = pattern.captures(line) {
             println(line)
-            if i64.parse(found.get(1)!)! == 0 { die("lockstep: no tick went by region, though a bot was sent away: {line}") }
+            let ticks = i64.parse(found.get(1)!)!
+            let peak = i64.parse(found.get(2)!)!
+            let apart = i64.parse(found.get(3)!)!
+            if peak < 3 or apart == 0 or apart < ticks / 5 { die("lockstep: {apart} of {ticks} ticks went by region, though a bot was sent away: {line}") }
             return
         }
     }
