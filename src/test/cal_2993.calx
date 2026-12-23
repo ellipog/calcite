@@ -1,0 +1,291 @@
+/// Checks what a natural spawning worker knows of a chunk's redstone conductors without reading its
+/// blocks (CAL-2993): what the chunk in the level's terrain knows, as it came from the disk and
+/// after blocks were set in it, and nothing where the worker reads a chunk's blocks as air as it
+/// isn't full, where the chunk is a flat world's, and outside the world's height. And what a level
+/// without terrain knows, only of the chunk it reads from.
+module test.cal_2993
+
+import registry.builtin.{builtin_entries, builtin_names}
+import registry.registries.{Registries}
+import registry.registry.{Registry}
+import resources.identifier.{Identifier}
+import server.chunk_jobs.{ChunkContext, Loaded, SavedChunk}
+import server.level.{Level, SPAWN_RADIUS}
+import server.layout.{Layout}
+import server.regions.{GLOBAL, Owners}
+import std.palette.{PalettedContainer}
+import storage.chunk.{ChunkFormat}
+import world.biome_palette.{BiomeContainer}
+import world.chunk.{AIR_STATE, BlockStates, Chunk, Section}
+import world.flat.{FlatWorld}
+import world.level_writer.{UPDATE_KNOWN_SHAPE, UPDATE_SKIP_ON_PLACE}
+import world.natural.{Mobs, SpawnLevel}
+import world.pos.{ChunkPos, pack_chunk}
+import worldgen.facts.{Facts}
+import worldgen.providers.{GenContext}
+import worldgen.survive.{Env}
+
+const MIN_Y: i32 = -64
+const SECTIONS: i32 = 24
+// How far out the world's chunks are read: those furthest out are loaded and not full.
+const REACH: i32 = SPAWN_RADIUS + 1
+
+fn full(name: String) -> Identifier {
+    if let c = name.find(":") {
+        return Identifier { namespace: name[..c], path: name[c + 1..] }
+    }
+    return Identifier { namespace: "minecraft", path: name.copy() }
+}
+
+fn registry(index: usize, name: String) -> Registry {
+    var r = Registry.new(full(name), false)
+    for e in builtin_entries(index) {
+        r.add(full(e), none)
+    }
+    return r
+}
+
+fn make_context(table: BlockStates) -> ChunkContext {
+    var builtin = List<Registry>()
+    let names = builtin_names()
+    for i in 0..names.len() {
+        builtin.push(registry(i, names[i].copy()))
+    }
+    var biomes = Registry.new(full("worldgen/biome"), true)
+    biomes.add(full("plains"), some(0))
+    let made = ChunkFormat.new(Registries { synced: [biomes], builtin: builtin })!
+    return ChunkContext { format: made, table: table.copy(), min_section: MIN_Y >> 4, sections: SECTIONS, sky_light: true }
+}
+
+fn named(f: Facts, name: str) -> u32 {
+    return match f.named_block(String(name)) {
+        ok(b) => f.default_state(b),
+        err(_) => panic("no block {name}"),
+    }
+}
+
+// A number below `n` from the generator at `seed`.
+fn drawn(seed: mut u64, n: usize) -> usize {
+    seed ^= seed << 13
+    seed ^= seed >> 7
+    seed ^= seed << 17
+    return usize.wrap(seed % u64(n))
+}
+
+// Blocks that conduct redstone, that don't, and that have a block entity, which aren't known.
+fn common(f: Facts) -> List<u32> {
+    var out: List<u32> = [AIR_STATE]
+    for name in ["stone", "deepslate", "cave_air", "water", "grass_block", "oak_leaves", "shulker_box", "moving_piston"] {
+        out.push(named(f, name))
+    }
+    return out
+}
+
+// A chunk read from the disk: whole sections of one block, layers of them, a few others among one,
+// anything at all, and air above.
+fn saved_chunk(f: Facts, table: BlockStates) -> Chunk {
+    let blocks = common(f)
+    var seed = 0x9E3779B97F4A7C15u64
+    var sections = List<Section?>()
+    var empty = List<u32>()
+    for i in 0..SECTIONS {
+        empty.push(0)
+        if i > 7 {
+            sections.push(none)
+            continue
+        }
+        let filler = blocks[usize.wrap(i) % blocks.len()]
+        var states = List<u32>()
+        for cell in 0usize..4096 {
+            let any = blocks[drawn(mut seed, blocks.len())]
+            states.push(match i % 4 {
+                0 => filler,
+                1 => blocks[(cell >> 8) % blocks.len()],
+                2 => if drawn(mut seed, 40) == 0 { any } else { filler },
+                _ => any,
+            })
+        }
+        let section = Section.from(table, PalettedContainer.from_values(states[0], table.block_strategy(), states), BiomeContainer.new(0, 1))
+        sections.push(if section.only_uniform_air() { none } else { some(section) })
+    }
+    return Chunk.of_with_empty(MIN_Y, sections, empty, table)
+}
+
+// A flat world with the chunks around spawn read, all but those at an even x and z as `saved`.
+fn level_of(f: Facts, table: BlockStates, saved: Chunk) -> Level {
+    var world = FlatWorld.layered([named(f, "bedrock"), named(f, "stone")], 0, table, MIN_Y, SECTIONS)
+    var level = Level.new(10, 10)
+    level.set_bounds(MIN_Y, SECTIONS * 16, 0)
+    level.set_flat_light(world.light())
+    let template = world.take_chunk() else panic("the flat world has no chunk")
+    level.ground(template)
+    level.open(none, make_context(table), none)
+    let spawn = ChunkPos { x: 0, z: 0 }
+    level.load_spawn(spawn)
+    for x in -REACH..REACH + 1 {
+        for z in -REACH..REACH + 1 {
+            let loaded = if is_flat(x, z) { Loaded.Generate } else { Loaded.Saved(SavedChunk { chunk: saved.copy().into_shared(), sources: none, sky: [], block: [], lighted: true, whole: true }) }
+            assert(level.read_chunk_unpumped(ChunkPos { x: x, z: z }, [], loaded, []), "chunk {x}, {z} wasn't asked for")
+        }
+    }
+    level.pump()
+    assert(level.full_around(spawn, SPAWN_RADIUS))
+    level.set_env(Env { facts: f.copy(), ctx: GenContext { min_y: MIN_Y, depth: SECTIONS * 16, sea: 63 }, sky_light: true, gen_depth: SECTIONS * 16 })
+    level.reconcile_read_owners(0, Shared(Owners.of_layout(Layout.new(), [])), [])
+    return level
+}
+
+fn is_flat(x: i32, z: i32) -> bool {
+    return x & 1 == 0 and z & 1 == 0
+}
+
+// What a worker spawning in the chunk at `pos` reads.
+fn view(level: mut Level, pos: ChunkPos) -> Box<Level> {
+    let inputs = level.snapshot_spawn_inputs([pos], Mobs { by_biome: [], reduced_water: [], surface_slimes: [] })
+    let terrain = level.spawn_terrain_snapshot()
+    var worker = Box(Level.new(0, 0))
+    level.spawn_view(mut worker, terrain, inputs, GLOBAL)
+    return worker
+}
+
+// Whether the block conducts redstone, where `level` knows it unread, and the block it would read.
+fn asked<L: SpawnLevel>(level: L, x: i32, y: i32, z: i32) -> (bool?, u32) {
+    return (level.known_conductor(x, y, z), level.chunk_state(x, y, z))
+}
+
+// Each block of the chunk at `pos` as `worker` knows it, which is as `chunk` does, and as it is. How
+// many it knows to conduct redstone, how many not to, and how many it doesn't know.
+fn agrees(worker: Level, table: BlockStates, pos: ChunkPos, chunk: Chunk) -> (usize, usize, usize) {
+    var counts = (0usize, 0usize, 0usize)
+    for y in MIN_Y..MIN_Y + SECTIONS * 16 {
+        for z in 0..16 {
+            for x in 0..16 {
+                let (known, state) = asked(worker, pos.x * 16 + x, y, pos.z * 16 + z)
+                assert(state == chunk.block(x, y, z), "the worker reads another block at {x}, {y}, {z}")
+                assert(known == chunk.known_conductor(x, y, z), "the worker knows other than the chunk of {x}, {y}, {z}")
+                if let conducts = known {
+                    assert(table.always_conducts(state) == some(conducts), "the worker is wrong of {x}, {y}, {z}")
+                    if conducts { counts.0 += 1 } else { counts.1 += 1 }
+                } else {
+                    counts.2 += 1
+                }
+            }
+        }
+    }
+    return counts
+}
+
+// Every block of the chunk at `pos` is one `worker` knows nothing of.
+fn knows_nothing(worker: Level, pos: ChunkPos) {
+    for y in MIN_Y - 1..MIN_Y + SECTIONS * 16 + 1 {
+        for z in 0..16 {
+            let (known, _) = asked(worker, pos.x * 16, y, pos.z * 16 + z)
+            assert(known == none, "the worker knows the block at {y}, {z} of chunk {pos.x}, {pos.z}")
+        }
+    }
+}
+
+// What `chunk` knows of each 64 of its blocks, 4 rows of them side by side, is all that can be known
+// of them together: that they conduct redstone where each always does, that they don't where none ever
+// does.
+fn knows_all(table: BlockStates, chunk: Chunk) {
+    for y in MIN_Y..MIN_Y + SECTIONS * 16 {
+        for side in 0..4 {
+            var solid = true
+            var open = true
+            for cell in 0..64 {
+                let conducts = table.always_conducts(chunk.block(cell & 15, y, side * 4 + (cell >> 4)))
+                solid = solid and conducts == some(true)
+                open = open and conducts == some(false)
+            }
+            let all = if solid { some(true) } else if open { some(false) } else { none }
+            assert(chunk.known_conductor(0, y, side * 4) == all, "the chunk's wrong of the blocks at {y}, {side * 4}")
+        }
+    }
+}
+
+fn saved_chunks_are_known(f: Facts, table: BlockStates, chunk: Chunk) {
+    knows_all(table, chunk)
+    var level = level_of(f, table, chunk)
+    for pos in [ChunkPos { x: 1, z: 1 }, ChunkPos { x: -3, z: 2 }, ChunkPos { x: 0, z: -1 }] {
+        let worker = view(mut level, pos)
+        assert(worker.value.full(pos))
+        let (solid, open, unknown) = agrees(worker.value, table, pos, chunk)
+        assert(solid > 0 and open > 0 and unknown > 0, "{solid} conduct, {open} don't and {unknown} aren't known")
+        for y in [MIN_Y - 1, MIN_Y + SECTIONS * 16] {
+            let (known, state) = asked(worker.value, pos.x * 16, y, pos.z * 16)
+            assert(known == none and state == AIR_STATE)
+        }
+    }
+    println("ok 1 a worker knows a saved chunk's conductors as the chunk does")
+}
+
+fn set_chunks_are_known(f: Facts, table: BlockStates, chunk: Chunk) {
+    let blocks = common(f)
+    var level = level_of(f, table, chunk)
+    let pos = ChunkPos { x: -1, z: 1 }
+    var held = chunk.copy()
+    var seed = 0xD1B54A32D192ED03u64
+    for _ in 0..4 {
+        let before = view(mut level, pos)
+        let was = agrees(before.value, table, pos, held)
+        let old = held.copy()
+        for _ in 0..24 {
+            let (x, y, z) = (i32.wrap(drawn(mut seed, 16)), MIN_Y + i32.wrap(drawn(mut seed, 160)), i32.wrap(drawn(mut seed, 16)))
+            // Not the last two, which have a block entity.
+            let state = blocks[drawn(mut seed, blocks.len() - 2)]
+            _ = held.set_block(table, x, y, z, state)
+            _ = level.set_block(pos.x * 16 + x, y, pos.z * 16 + z, state, UPDATE_KNOWN_SHAPE | UPDATE_SKIP_ON_PLACE)
+        }
+        let after = view(mut level, pos)
+        let now = agrees(after.value, table, pos, held)
+        assert(now != was and now.0 > 0 and now.1 > 0)
+        // The one made before still reads what was there.
+        assert(agrees(before.value, table, pos, old) == was)
+    }
+    println("ok 2 a worker knows the conductors of a chunk that blocks were set in")
+}
+
+fn other_chunks_are_not(f: Facts, table: BlockStates, chunk: Chunk) {
+    var level = level_of(f, table, chunk)
+    let edge = ChunkPos { x: REACH, z: 1 }
+    let worker = view(mut level, edge)
+    assert(not worker.value.full(edge) and chunk.known_conductor(0, MIN_Y + 17, 0) == some(true))
+    let (_, state) = asked(worker.value, edge.x * 16, MIN_Y + 17, edge.z * 16)
+    assert(state == AIR_STATE)
+    knows_nothing(worker.value, edge)
+    // One never read.
+    knows_nothing(worker.value, ChunkPos { x: 60, z: 1 })
+    let flat = ChunkPos { x: 2, z: 0 }
+    let there = view(mut level, flat)
+    assert(there.value.full(flat))
+    let (_, ground) = asked(there.value, flat.x * 16, MIN_Y + 1, flat.z * 16)
+    assert(ground == named(f, "stone"))
+    knows_nothing(there.value, flat)
+    println("ok 3 a worker knows nothing of a chunk that isn't full, nor of a flat world's")
+}
+
+fn cached_chunks_are_known(f: Facts, table: BlockStates, chunk: Chunk) {
+    var level = level_of(f, table, chunk)
+    for pos in [ChunkPos { x: 1, z: 1 }, ChunkPos { x: -3, z: 2 }] {
+        level.cache_chunk_for_reads(pack_chunk(pos.x, pos.z))
+        let (solid, open, unknown) = agrees(level, table, pos, chunk)
+        assert(solid > 0 and open > 0 and unknown > 0, "{solid} conduct, {open} don't and {unknown} aren't known")
+        knows_nothing(level, ChunkPos { x: pos.x, z: pos.z + 1 })
+    }
+    println("ok 4 without terrain, a level knows the conductors of the chunk it reads from alone")
+}
+
+pub fn main() {
+    let table = BlockStates.new([1, 2], [1, 2], 1)
+    let f = match Facts.new(registry(5, "block"), registry(2, "fluid"), table.copy()) {
+        ok(made) => made,
+        err(e) => panic("the block facts: {e}"),
+    }
+    let chunk = saved_chunk(f, table)
+    saved_chunks_are_known(f, table, chunk)
+    set_chunks_are_known(f, table, chunk)
+    other_chunks_are_not(f, table, chunk)
+    cached_chunks_are_known(f, table, chunk)
+    println("ok")
+}

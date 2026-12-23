@@ -11,7 +11,7 @@ Para o diretório de plugins e o site de publicação, consulte o [guia de opera
 
 ## Reinícios sem queda {#hot-restarts}
 
-Um reinício sem queda troca o servidor em execução por um novo processo, com uma build nova ou a mesma, e os jogadores continuam conectados. Eles não veem tela de carregamento e não recebem os chunks de novo. O mundo para por um instante, mais ou menos o tempo de um pico de lag, e depois o jogo continua.
+Um reinício sem queda troca o servidor em execução por um novo processo, com uma build nova ou a mesma, e os jogadores continuam conectados. Eles não veem tela de carregamento e não recebem os chunks de novo, a não ser que os minérios falsos (`hide-ores-decoys`) estejam ativados. O mundo para por um instante, mais ou menos o tempo de um pico de lag, e depois o jogo continua.
 
 Formas de iniciar um:
 
@@ -22,7 +22,7 @@ Formas de iniciar um:
 
 SIGTERM, SIGINT e SIGHUP continuam parando o servidor.
 
-Reinícios sem queda precisam de Linux ou macOS e são testados no Linux. No Windows e quando o servidor está gravando as entradas (`record-inputs`), o `restart` faz o reinício por transferência (veja abaixo). Quem está conectado por um plugin que traduz a versão de protocolo é avisado para entrar de novo, e os outros jogadores continuam conectados.
+Reinícios sem queda precisam de Linux ou macOS e são testados no Linux. No Windows e quando o servidor está gravando as entradas (`record-inputs`), o `restart` faz o reinício por transferência (veja abaixo). Quem está conectado por um plugin que traduz a versão de protocolo também continua conectado se o plugin conseguir assumir a conexão de novo. Se não, é avisado para entrar de novo.
 
 ### O que acontece {#what-happens}
 
@@ -119,6 +119,7 @@ Uma configuração alterada antes do reinício, ou uma build nova, pode fazer o 
 | `bug-report-link` | Os links do servidor |
 | `resource-pack`, `resource-pack-sha1`, `resource-pack-id`, `resource-pack-prompt`, `require-resource-pack` | O resource pack antigo é retirado e o novo é oferecido. Recusar um resource pack obrigatório desconecta o jogador, como no login |
 | `max-world-size`, a borda do mundo | A borda do mundo |
+| `hide-ores`, `hide-ores-decoys`, `hide-ores-raycast`, `hide-ores-extra-blocks` | Os chunks deles de novo, os mais próximos primeiro, tantos dados quanto ao entrar. Com `hide-ores-decoys` ativado, isso acontece em todo reinício sem queda, porque cada processo coloca os próprios minérios falsos |
 | Tags, receitas e conquistas, de datapacks ou de uma build nova | As tags, as receitas, o livro de receitas e as conquistas |
 | Qualquer outra coisa no jogo | A lista de jogadores, o horário, o clima, o spawn, a taxa de ticks, a vida, a experiência, os efeitos, os atributos, as boss bars, os comandos e o inventário são enviados de novo |
 
@@ -186,7 +187,8 @@ O canal de controle é um par de sockets, não um arquivo nem um socket nomeado,
 - O que o vanilla não salva é resetado como seria ao parar e iniciar o servidor: um item em uso, como um arco sendo puxado ou comida sendo comida, e o `/tick freeze`. Os clientes recebem a taxa de ticks do novo processo e a informação de que ele não está congelado.
 - As entidades que não são jogadores recebem IDs novos, já que o mundo é carregado do zero, então são enviadas de novo aos clientes. Elas podem dar um pulo de volta para a posição exata.
 - As conexões que ainda estão fazendo login ou sendo configuradas são avisadas para entrar de novo.
-- Os jogadores conectados por um plugin que traduz a versão de protocolo deles também são, porque o que o plugin sabe da conexão está no processo antigo. Eles saem quando o servidor congela, salvos como em qualquer desconexão, e se o reinício falhar depois disso, ainda precisam entrar de novo.
+- Quem está conectado por um plugin que traduz a versão de protocolo vê o mundo carregar de novo por um instante. O que o plugin sabia da conexão está no processo antigo, então o novo passa o cliente outra vez pela configuração e coloca o jogador onde estava.
+- Isso exige um plugin que consiga começar no meio de uma conexão. Com um que não consegue, os jogadores são avisados para entrar de novo. Eles saem quando o servidor congela, salvos como em qualquer desconexão, e se o reinício falhar depois disso, ainda precisam entrar de novo.
 
 ## Reiniciando por transferência {#restarting-by-transfer}
 
@@ -207,7 +209,8 @@ O que isso exige:
 Quem recebe a mensagem em vez de uma transferência:
 
 - jogadores que ainda estão fazendo login, porque o protocolo de login não tem pacote de transferência;
-- jogadores conectados por um plugin que traduz a versão de protocolo deles, quando um novo processo assume, porque esse plugin para quando o servidor congela, antes de qualquer transferência ser enviada;
+- jogadores com uma versão anterior à 1.20.5, conectados por um plugin que a traduz, porque essas versões não têm pacote de transferência;
+- jogadores conectados por um plugin que traduz a versão de protocolo deles e não consegue assumir a conexão de novo, quando um novo processo assume, porque eles saem quando o servidor congela, antes de qualquer transferência ser enviada;
 - todos, quando `accepts-transfers` está desligado;
 - todos, atrás de um proxy Velocity (`velocity-forwarding=true`), porque uma transferência os levaria por fora do proxy.
 
@@ -490,7 +493,17 @@ Se o servidor der crash `crash-loop-limit` vezes dentro de `crash-loop-minutes`,
 
 ### Travamentos {#hangs}
 
-Um servidor que não rodou ticks por `crash-hang-seconds`, 25 por padrão, enquanto há jogadores em jogo, é morto: primeiro com SIGQUIT, para que o sistema possa guardar um core dump, depois SIGKILL, 2 segundos mais tarde, ou até um minuto mais tarde enquanto o sistema escreve o dump. O crash report dele é "Watching Server", como o do watchdog, e ele é iniciado de novo como qualquer crash. Um segundo antes do SIGQUIT, o supervisor pergunta ao servidor no que o gerador de chunks de cada dimensão está trabalhando e o que as leituras e os salvamentos de chunks dela estão esperando, e o crash report lista as respostas em "Chunk generator". Se o SIGQUIT já estiver na hora quando o supervisor começa a vigiar, como quando `stop` é digitado para um servidor travado sem jogadores em jogo, ele pergunta nesse momento, e o SIGQUIT espera a resposta por até um segundo. Os clientes desistem de um servidor depois de 30 segundos de silêncio. Um reinício sem queda avisa ao supervisor que pode levar até 150 segundos, para que um salvamento lento não seja confundido com um travamento. Sem jogadores em jogo, ou com `crash-hang-seconds=0`, os travamentos ficam a cargo de `max-tick-time`, como no vanilla. Depois de `stop` ou `/stop` ser digitado no console, um travamento encerra o supervisor em vez disso, também sem jogadores em jogo: veja [Quando o servidor dá crash](#when-the-server-crashes).
+Um servidor que não rodou ticks por `crash-hang-seconds`, 25 por padrão, enquanto há jogadores em jogo, é morto: primeiro com SIGQUIT, para que o sistema possa guardar um core dump, depois SIGKILL, 2 segundos mais tarde, ou até um minuto mais tarde enquanto o sistema escreve o dump. O crash report dele é "Watching Server", como o do watchdog, e ele é iniciado de novo como qualquer crash. Um segundo antes do SIGQUIT, o supervisor pergunta ao servidor o que ele está fazendo, para o crash report. Se o SIGQUIT já estiver na hora quando o supervisor começa a vigiar, como quando `stop` é digitado para um servidor travado sem jogadores em jogo, ele pergunta nesse momento, e o SIGQUIT espera a resposta por até um segundo. Os clientes desistem de um servidor depois de 30 segundos de silêncio. Um reinício sem queda avisa ao supervisor que pode levar até 150 segundos, para que um salvamento lento não seja confundido com um travamento. Sem jogadores em jogo, ou com `crash-hang-seconds=0`, os travamentos ficam a cargo de `max-tick-time`, como no vanilla. Depois de `stop` ou `/stop` ser digitado no console, um travamento encerra o supervisor em vez disso, também sem jogadores em jogo: veja [Quando o servidor dá crash](#when-the-server-crashes).
+
+O crash report diz onde o servidor travou, assim como o que o `max-tick-time` escreve:
+
+- Depois da exceção vêm as chamadas em que a thread do servidor estava, a mais interna primeiro, cada uma com seu arquivo e linha. As de um plugin também aparecem.
+- "Server thread" diz no que ela estava trabalhando, como uma entidade, um comando ou um plugin, e quanto tempo de processador usou enquanto era observada. Quase nada quer dizer que ela estava esperando.
+- "Chunk generator" e "Light and entities" dizem o que faltava para as threads de cada dimensão fazerem e o que as leituras e os salvamentos de chunks dela estavam esperando.
+- "Calcite" traz a versão e a build, a memória, as threads, as configurações que afetam a velocidade, as distâncias, os chunks alterados, quem estava jogando e onde, e os plugins.
+- "Thread Dump" traz as chamadas de todas as threads.
+
+Você pode publicar o crash report. O Calcite não coloca nele o endereço de nenhum jogador nem caminhos fora da pasta do servidor, e de um comando que alguém digitou só coloca o nome. Ele tem os nomes dos jogadores e onde estavam, a seed do mundo, como os do vanilla, e no do supervisor as últimas linhas que o servidor ou um plugin escreveu na saída de erro padrão. Se os nomes das chamadas não chegarem dentro desse segundo, o crash report traz no lugar deles as posições das chamadas da thread do servidor nos arquivos do Calcite, com o ID da build necessário para consultá-las.
 
 ### Configurações para crashes {#crash-settings}
 

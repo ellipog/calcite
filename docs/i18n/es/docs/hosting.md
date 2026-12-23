@@ -11,7 +11,7 @@ Para el directorio de plugins y el sitio de publicación, consulta la [guía de 
 
 ## Reinicios en caliente {#hot-restarts}
 
-Un reinicio en caliente sustituye el servidor en ejecución por un proceso nuevo, con una compilación nueva o la misma, manteniendo conectados a los jugadores. No ven pantalla de carga ni se les vuelven a enviar sus chunks. El mundo se detiene un instante, aproximadamente lo que dura un pico de lag, y luego la partida sigue.
+Un reinicio en caliente sustituye el servidor en ejecución por un proceso nuevo, con una compilación nueva o la misma, manteniendo conectados a los jugadores. No ven pantalla de carga ni se les vuelven a enviar sus chunks, salvo con las menas falsas (`hide-ores-decoys`) activadas. El mundo se detiene un instante, aproximadamente lo que dura un pico de lag, y luego la partida sigue.
 
 Formas de iniciar uno:
 
@@ -22,7 +22,7 @@ Formas de iniciar uno:
 
 SIGTERM, SIGINT y SIGHUP siguen deteniendo el servidor.
 
-Los reinicios en caliente requieren Linux o macOS, y están probados en Linux. En Windows y cuando el servidor graba sus entradas (`record-inputs`), `restart` reinicia por transferencia en su lugar (ver abajo). A los jugadores conectados a través de un plugin que traduce su versión del protocolo se les pide volver a entrar, y los demás siguen conectados.
+Los reinicios en caliente requieren Linux o macOS, y están probados en Linux. En Windows y cuando el servidor graba sus entradas (`record-inputs`), `restart` reinicia por transferencia en su lugar (ver abajo). Los jugadores conectados a través de un plugin que traduce su versión del protocolo también siguen conectados si el plugin puede volver a hacerse cargo de la conexión. Si no, se les pide volver a entrar.
 
 ### Qué ocurre {#what-happens}
 
@@ -119,6 +119,7 @@ Un ajuste modificado antes del reinicio, o una compilación nueva, puede hacer q
 | `bug-report-link` | Los enlaces del servidor |
 | `resource-pack`, `resource-pack-sha1`, `resource-pack-id`, `resource-pack-prompt`, `require-resource-pack` | Se retira el paquete anterior y se ofrece el nuevo. Rechazar un paquete obligatorio desconecta, igual que al entrar |
 | `max-world-size`, el borde del mundo | El borde del mundo |
+| `hide-ores`, `hide-ores-decoys`, `hide-ores-raycast`, `hide-ores-extra-blocks` | Sus chunks otra vez, primero los más cercanos: tantos datos como al entrar. Con `hide-ores-decoys` activado pasa en cada reinicio en caliente, porque cada proceso coloca sus propias menas falsas |
 | Etiquetas, recetas y avances, de datapacks o una compilación nueva | Las etiquetas, recetas, el libro de recetas y los avances |
 | Cualquier otra cosa en partida | Se vuelven a enviar la lista de jugadores, la hora, el clima, el punto de aparición, la frecuencia de ticks, la salud, la experiencia, los efectos, los atributos, las barras de jefe, los comandos y el inventario |
 
@@ -186,7 +187,8 @@ El canal de control es un par de sockets, no un archivo ni un socket con nombre,
 - Lo que vanilla no guarda se reinicia igual que en una parada y arranque: un objeto en uso, como un arco tensándose o comida consumiéndose, y `/tick freeze`. Se informa a los clientes la frecuencia de ticks del proceso nuevo y que no está congelado.
 - Las entidades que no son jugadores reciben IDs nuevos al cargarse el mundo de nuevo, así que se reenvían a los clientes. Pueden reajustarse a su posición exacta.
 - A las conexiones que aún están iniciando sesión o configurándose se les pide volver a entrar.
-- También a los jugadores conectados a través de un plugin que traduce su versión del protocolo, porque lo que el plugin sabe de su conexión está en el proceso antiguo. Salen cuando el servidor se congela, guardados como en cualquier desconexión, y si después el reinicio falla, igualmente tienen que volver a entrar.
+- Quien está conectado a través de un plugin que traduce su versión del protocolo ve cargar el mundo otra vez durante un momento. Lo que el plugin sabía de su conexión está en el proceso antiguo, así que el nuevo vuelve a pasar su cliente por la configuración y lo deja donde estaba.
+- Para eso hace falta un plugin que pueda empezar en mitad de una conexión. Con uno que no puede, se les pide volver a entrar. Salen cuando el servidor se congela, guardados como en cualquier desconexión, y si después el reinicio falla, igualmente tienen que volver a entrar.
 
 ## Reiniciar por transferencia {#restarting-by-transfer}
 
@@ -207,7 +209,8 @@ Qué necesita:
 Quién recibe el mensaje en lugar de una transferencia:
 
 - los jugadores que aún están iniciando sesión, porque el protocolo de inicio de sesión no tiene paquete de transferencia;
-- los jugadores conectados a través de un plugin que traduce su versión del protocolo, cuando un proceso nuevo toma el relevo, porque ese plugin se detiene cuando el servidor se congela, antes de que se envíe ninguna transferencia;
+- los jugadores con una versión anterior a 1.20.5, conectados a través de un plugin que la traduce, porque esas versiones no tienen paquete de transferencia;
+- los jugadores conectados a través de un plugin que traduce su versión del protocolo y no puede volver a hacerse cargo de la conexión, cuando un proceso nuevo toma el relevo, porque salen cuando el servidor se congela, antes de que se envíe ninguna transferencia;
 - todos, cuando `accepts-transfers` está desactivado;
 - todos, detrás de un proxy Velocity (`velocity-forwarding=true`), porque una transferencia los sacaría del proxy.
 
@@ -490,7 +493,17 @@ Si el servidor falla `crash-loop-limit` veces dentro de `crash-loop-minutes`, 3 
 
 ### Bloqueos {#hangs}
 
-Un servidor que no ha ejecutado ningún tick durante `crash-hang-seconds`, 25 por defecto, mientras hay jugadores en partida, es terminado: primero con SIGQUIT para que el sistema pueda guardar un volcado de memoria, y 2 segundos después con SIGKILL, o hasta un minuto después mientras el sistema escribe el volcado. Su informe figura como "Watching Server", igual que el del watchdog, y se vuelve a iniciar como cualquier fallo. Un segundo antes del SIGQUIT, el supervisor pregunta al servidor en qué trabaja el generador de chunks de cada dimensión y a qué esperan las lecturas y los guardados de chunks del servidor, y el informe recoge las respuestas en "Chunk generator". Si el SIGQUIT ya toca cuando el supervisor empieza a vigilar, como al escribir `stop` a un servidor bloqueado sin jugadores en partida, pregunta en ese momento, y el SIGQUIT espera la respuesta hasta un segundo. Los clientes abandonan un servidor tras 30 segundos de silencio. Un reinicio en caliente informa al supervisor de que puede tardar hasta 150 segundos, para que un guardado lento no se confunda con un bloqueo. Sin jugadores en partida, o con `crash-hang-seconds=0`, los bloqueos quedan a cargo de `max-tick-time`, igual que en vanilla. Tras escribir `stop` o `/stop` en la consola, un bloqueo termina el supervisor en su lugar, también sin jugadores en partida: consulta [Cuando falla el servidor](#when-the-server-crashes).
+Un servidor que no ha ejecutado ningún tick durante `crash-hang-seconds`, 25 por defecto, mientras hay jugadores en partida, es terminado: primero con SIGQUIT para que el sistema pueda guardar un volcado de memoria, y 2 segundos después con SIGKILL, o hasta un minuto después mientras el sistema escribe el volcado. Su informe figura como "Watching Server", igual que el del watchdog, y se vuelve a iniciar como cualquier fallo. Un segundo antes del SIGQUIT, el supervisor pregunta al servidor qué está haciendo, para el informe. Si el SIGQUIT ya toca cuando el supervisor empieza a vigilar, como al escribir `stop` a un servidor bloqueado sin jugadores en partida, pregunta en ese momento, y el SIGQUIT espera la respuesta hasta un segundo. Los clientes abandonan un servidor tras 30 segundos de silencio. Un reinicio en caliente informa al supervisor de que puede tardar hasta 150 segundos, para que un guardado lento no se confunda con un bloqueo. Sin jugadores en partida, o con `crash-hang-seconds=0`, los bloqueos quedan a cargo de `max-tick-time`, igual que en vanilla. Tras escribir `stop` o `/stop` en la consola, un bloqueo termina el supervisor en su lugar, también sin jugadores en partida: consulta [Cuando falla el servidor](#when-the-server-crashes).
+
+El informe dice dónde se quedó bloqueado el servidor, igual que el que escribe `max-tick-time`:
+
+- Tras la excepción vienen las llamadas en las que estaba el hilo del servidor, la más interna primero, cada una con su archivo y su línea. Las de un plugin también aparecen.
+- "Server thread" dice en qué trabajaba, como una entidad, un comando o un plugin, y cuánto tiempo de procesador usó mientras se le observaba. Si es casi nada, estaba esperando.
+- "Chunk generator" y "Light and entities" dicen qué les quedaba por hacer a los hilos de cada dimensión y a qué esperaban sus lecturas y guardados de chunks.
+- "Calcite" recoge la versión y la compilación, la memoria, los hilos, los ajustes que influyen en la velocidad, las distancias, los chunks modificados, quién jugaba y dónde, y los plugins.
+- "Thread Dump" recoge las llamadas de todos los hilos.
+
+Puedes publicar el informe. Calcite no pone en él la dirección de ningún jugador ni rutas fuera de la carpeta del servidor, y de un comando que alguien escribió solo pone el nombre. Sí contiene los nombres de los jugadores y dónde estaban, la semilla del mundo, como los informes de vanilla, y en el del supervisor las últimas líneas que el servidor o un plugin escribió en la salida de error estándar. Si los nombres de las llamadas no llegan en ese segundo, el informe da en su lugar la posición de las del hilo del servidor en los archivos de Calcite, con el ID de compilación que hace falta para buscarlas.
 
 ### Configuración ante fallos {#crash-settings}
 
