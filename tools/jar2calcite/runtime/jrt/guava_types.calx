@@ -1,0 +1,179 @@
+module jrt.guava_types
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.classes.{GENERIC_ARRAY_TYPE_IMPL, GUAVA_TYPE_SET, GUAVA_TYPE_TOKEN, LINKED_HASH_SET, PARAMETERIZED_TYPE_IMPL, TYPE_ARRAY, TYPE_VARIABLE_IMPL, WILDCARD_TYPE_IMPL}
+import jrt.generics.{get_generic_interfaces, get_generic_superclass, get_type_parameters, new_parameterized}
+import jrt.gson_objects.{guavas_token, raw_of}
+import jrt.mirrors.{elements}
+import jrt.object.{new_table}
+import jrt.vm.{Vm}
+
+// What Guava's `TypeToken` knows of the types above its own. Kyori's event bus asks it which classes an event is.
+
+/// A type without what's in its angle brackets, and for one that has any, what its variables stand for.
+struct Known {
+    names: List<String> = []
+    given: List<Ref> = []
+}
+
+fn known_of(vm: mut Vm, of: Ref) -> Known ! Thrown {
+    var k = Known()
+    if vm.class_at(of) == PARAMETERIZED_TYPE_IMPL {
+        let class = raw_of(mut vm, of)
+        let raw = vm.class_object(class)
+        for v in try elements(vm, try get_type_parameters(mut vm, raw)) {
+            k.names.push(try vm.text(vm.peek_r(v, 1)))
+        }
+        k.given = try elements(vm, vm.peek_r(of, 1))
+    }
+    return k
+}
+
+fn all_filled(vm: mut Vm, array: Ref, k: Known) -> List<Ref> ! Thrown {
+    var out: List<Ref> = []
+    for t in try elements(vm, array) {
+        out.push(try filled(mut vm, t, k))
+    }
+    return out
+}
+
+// A type with what the variables in it stand for.
+fn filled(vm: mut Vm, of: Ref, k: Known) -> Ref ! Thrown {
+    if k.names.is_empty() {
+        return of
+    }
+    match vm.class_at(of) {
+        TYPE_VARIABLE_IMPL => {
+            let name = try vm.text(vm.peek_r(of, 1))
+            let at = k.names.position(|n| n == name) else return of
+            return if at < k.given.len() { k.given[at] } else { of }
+        },
+        PARAMETERIZED_TYPE_IMPL => {
+            let raw = vm.peek_r(of, 0)
+            let owner = vm.peek_r(of, 2)
+            let had = vm.peek_r(of, 1)
+            let given = try all_filled(mut vm, had, k)
+            return new_parameterized(mut vm, raw, given, owner)
+        },
+        GENERIC_ARRAY_TYPE_IMPL => {
+            let had = vm.peek_r(of, 0)
+            let item = try filled(mut vm, had, k)
+            let made = vm.new_object(GENERIC_ARRAY_TYPE_IMPL)
+            vm.put_r(made, 0, item)
+            return made
+        },
+        WILDCARD_TYPE_IMPL => {
+            let made = vm.new_object(WILDCARD_TYPE_IMPL)
+            for i in 0usize..2 {
+                let had = vm.peek_r(of, i)
+                let bounds = try all_filled(mut vm, had, k)
+                let array = vm.new_array_of(TYPE_ARRAY, bounds)
+                vm.put_r(made, i, array)
+            }
+            return made
+        },
+        _ => return of,
+    }
+}
+
+// Adds a type and all above it, each with how many steps there are at most above it. An interface has one more than
+// it would, so that it's listed before `Object`.
+fn collect(vm: mut Vm, of: Ref, all: mut List<(Ref, i32)>) -> i32 ! Thrown {
+    for (t, above) in all {
+        if t == of or (try (vm.hooks.equals)(mut vm, t, of)) != 0 {
+            return above
+        }
+    }
+    let class = raw_of(mut vm, of)
+    let raw = vm.class_object(class)
+    let k = try known_of(mut vm, of)
+    var most = if vm.classes[usize.wrap(class)].is_interface { 1 } else { 0 }
+    for i in try elements(vm, try get_generic_interfaces(mut vm, raw)) {
+        let next = try filled(mut vm, i, k)
+        most = most.max(try collect(mut vm, next, mut all))
+    }
+    let up = try get_generic_superclass(mut vm, raw)
+    if up != NULL {
+        let next = try filled(mut vm, up, k)
+        most = most.max(try collect(mut vm, next, mut all))
+    }
+    all.push((of, most + 1))
+    return most + 1
+}
+
+// A set of what's in one, in its order.
+fn new_set(vm: mut Vm, class: i32, all: List<Ref>) -> Ref ! Thrown {
+    let set = new_table(mut vm, class, true)
+    for o in all {
+        _ = try (vm.hooks.add)(mut vm, set, o)
+    }
+    return set
+}
+
+fn tokens_in(vm: mut Vm, set: Ref) -> List<Ref> ! Thrown {
+    let array = try (vm.hooks.to_array)(mut vm, set)
+    return try elements(vm, array)
+}
+
+/// The type and each class and interface above it, each before those above it.
+//@ com/google/common/reflect/TypeToken.getTypes()Lcom/google/common/reflect/TypeToken$TypeSet;
+pub fn get_types(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let of = try vm.get_r(this, 0)
+    var all: List<(Ref, i32)> = []
+    _ = try collect(mut vm, of, mut all)
+    all.sort_by_key(|t| -t.1)
+    var tokens: List<Ref> = []
+    for (t, _) in all {
+        tokens.push(try guavas_token(mut vm, t))
+    }
+    return try new_set(mut vm, GUAVA_TYPE_SET, tokens)
+}
+
+//@ com/google/common/reflect/TypeToken$TypeSet.rawTypes()Ljava/util/Set;
+pub fn raw_types(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    var out: List<Ref> = []
+    for token in try tokens_in(mut vm, this) {
+        let of = vm.peek_r(token, 0)
+        let class = raw_of(mut vm, of)
+        out.push(vm.class_object(class))
+    }
+    return try new_set(mut vm, LINKED_HASH_SET, out)
+}
+
+fn only(vm: mut Vm, this: Ref, interfaces: bool) -> Ref ! Thrown {
+    var out: List<Ref> = []
+    for token in try tokens_in(mut vm, this) {
+        let of = vm.peek_r(token, 0)
+        let class = raw_of(mut vm, of)
+        if vm.classes[usize.wrap(class)].is_interface == interfaces {
+            out.push(token)
+        }
+    }
+    return try new_set(mut vm, GUAVA_TYPE_SET, out)
+}
+
+//@ com/google/common/reflect/TypeToken$TypeSet.interfaces()Lcom/google/common/reflect/TypeToken$TypeSet;
+pub fn only_interfaces(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    return try only(mut vm, this, true)
+}
+
+//@ com/google/common/reflect/TypeToken$TypeSet.classes()Lcom/google/common/reflect/TypeToken$TypeSet;
+pub fn only_classes(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    return try only(mut vm, this, false)
+}
+
+//@ com/google/common/reflect/TypeToken.equals(Ljava/lang/Object;)Z
+pub fn token_equals(vm: mut Vm, this: Ref, other: Ref) -> bool ! Thrown {
+    let of = try vm.get_r(this, 0)
+    if not vm.is_a(other, GUAVA_TYPE_TOKEN) {
+        return false
+    }
+    let theirs = vm.peek_r(other, 0)
+    return (try (vm.hooks.equals)(mut vm, of, theirs)) != 0
+}
+
+//@ com/google/common/reflect/TypeToken.hashCode()I
+pub fn token_hash(vm: mut Vm, this: Ref) -> i32 ! Thrown {
+    let of = try vm.get_r(this, 0)
+    return try (vm.hooks.hash_code)(mut vm, of)
+}
