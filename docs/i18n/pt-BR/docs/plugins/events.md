@@ -250,7 +250,7 @@ O campo opcional `filter_mask` é um composto com um `type` que pode ser `pass_t
 
 Para esconder uma mensagem de alguns jogadores, defina `excluded_recipients` como uma lista de handles de jogador, por exemplo todos que ignoram o remetente. O remetente também pode estar nela. Um handler que define a lista substitui a anterior, então leia-a primeiro e acrescente a ela. Handles vencidos, repetidos ou que não são de um jogador não fazem nada.
 
-`"command_preprocess"` roda antes do comando de um jogador, na região dele. Também roda na instância global para comandos do console, em que `player` falta. O handler recebe `u64` e os dois casos. Crie o contexto para as chamadas a partir desse token: `RegionCtx { token: token }` quando `player` está presente e `GlobalCtx { token: token }` quando falta. Cancelar pula o comando. Alterar `command` para o console exige a capacidade `console`.
+`"command_preprocess"` roda antes do comando de um jogador, na região dele. Também roda na instância global para comandos do console, em que `player` falta. O handler recebe `u64` e os dois casos. Crie o contexto para as chamadas a partir desse token: `RegionCtx { token: token }` quando `player` está presente e `GlobalCtx { token: token }` quando falta. Cancelar pula o comando. Alterar `command` para o console exige a capacidade `console`. Escreva-o sem a `/` que um jogador digita. Um `command` alterado para começar com `/` só roda se o comando de um plugin tiver esse nome, como `//set`. Se não tiver, ele é pulado.
 
 As interações com blocos, itens e entidades rodam no orçamento do cliente. Cancelar uma interação com um bloco ou uma entidade pula a ação normal dela. Em um handler de `"player_interact_entity"`, `entity_snapshot` lê a entidade que foi clicada.
 

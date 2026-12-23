@@ -182,7 +182,7 @@ A command is about to run, from a player in their region or from the console at 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | no | The player who sent it, left out for the console. Optional. |
-| `command` | `str` | yes | The command, without the `/`. |
+| `command` | `str` | yes | The command, without the `/` a player types. One changed to start with a `/` runs only if a plugin's command has that name, such as `//set`, and is dropped otherwise. |
 
 ## player_interact_block
 

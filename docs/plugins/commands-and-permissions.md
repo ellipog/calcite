@@ -89,7 +89,7 @@ A type of the plugin's own implements `Argument`: `READS` (`"word"`, `"phrase"` 
 
 | Helper | Does |
 | --- | --- |
-| `CommandInput.read(data)` | Reads a command call's input: `command` (the name it was registered under), `sender` (a `Source`), `args` by name, and `suggest`, the argument and partial text of a completion request. |
+| `CommandInput.read(data)` | Reads a command call's input: `command` (the name it was registered under), `path` (every word of its path), `sender` (a `Source`), `args` by name, and `suggest`, the argument and partial text of a completion request. |
 | `arg_text(cmd, name)` | A `String` argument, or a plugin argument's raw text. |
 | `arg_value<T>(cmd, name)` | An argument read as `T`, such as `i32`, `BlockPos` or `Greedy`. |
 | `arg_player(cmd, name)` | A `Player` argument. |
@@ -107,7 +107,7 @@ A spec gives commands more than `@command` can, such as a path of several words 
 
 | Key | Holds |
 | --- | --- |
-| `path` | A list of the command's literal words, 1 to 8. |
+| `path` | A list of the command's literal words, 1 to 8. The first may start with a `/`, which gives a command such as `//set`. |
 | `args` | A list of its arguments, up to 16. |
 | `optional_from` | The index of the first argument that may be left out, or the number of arguments for none. |
 | `permission` | The node it needs, or an empty string. |
@@ -147,7 +147,9 @@ impl Part for KitCommand {
 }
 ```
 
-Its `part_call` then handles the call, as in the Homes sample.
+Its `part_call` then handles the call, as in the Homes sample. `CommandInput.read` gives every word of the path in `path`, so commands that share their first word can be told apart. `command` is only the first word. An older server sends no more than that, and `path` then has one word. There, compare the call's `target` with the handle `command_register` returned.
+
+A command registered with the path `["/set"]`, or with `@command("/set")`, is `//set` in chat and `/<plugin>:/set` with the plugin's ID. The console and RCON take one `/` off the start of a line, so it's `//set` there too. A line in a function file can't start with a `/`, so write `<plugin>:/set` there. An older server refuses such a name with `bad_layout`.
 
 ## Permission nodes
 
@@ -171,7 +173,7 @@ Answers are cached in each region for the rest of the tick, so checking the same
 
 | Call | Does | Fails with |
 | --- | --- | --- |
-| `command_register(spec)` | Registers a command from an NBT spec: its literal path, its arguments with their parsers, the first optional argument, its permission node and its scope. Returns the command's handle. `@command` calls it. Global instance, load phase only. Needs `commands`. | `bad_layout` for a spec that doesn't read, with the reason in the server log: a path of more than 8 words, a word that isn't 1 to 64 lowercase letters, digits, `_`, `-` or `.`, more than 16 arguments, two arguments with one name, a `message` argument whose name is over 16 characters, limits that don't fit the parser, or a parser a plugin's command can't use. `conflict` for a path the plugin already registered, or a literal and an argument with the same name in one place. `bad_argument` for a plugin ID with a `.`, which can't prefix a command. `wrong_phase` after load. |
+| `command_register(spec)` | Registers a command from an NBT spec: its literal path, its arguments with their parsers, the first optional argument, its permission node and its scope. Returns the command's handle. `@command` calls it. Global instance, load phase only. Needs `commands`. | `bad_layout` for a spec that doesn't read, with the reason in the server log: a path of more than 8 words, a word that isn't 1 to 64 lowercase letters, digits, `_`, `-` or `.` (the first word may have a `/` before them), more than 16 arguments, two arguments with one name, a `message` argument whose name is over 16 characters, limits that don't fit the parser, or a parser a plugin's command can't use. `conflict` for a path the plugin already registered, or a literal and an argument with the same name in one place. `bad_argument` for a plugin ID with a `.`, which can't prefix a command. `wrong_phase` after load. |
 | `command_reply(text, failure)` | Replies to whoever ran the current command, in red when `failure` is true. `text` is an NBT text component. Replies are sent in order when the call returns, and dropped if it fails. Region or global instance. | `bad_argument` if `text` isn't a text component or is over 1 MiB. `budget_exceeded` once the call's queued changes pass 8 MiB. |
 | `command_run_console(line)` | Queues a command, without the `/`, to run as the console at the barrier. Commands queued by a failed callback are discarded. Global instance. Needs `console`, which runs any command there is, so with `require-trusted-plugins=true` an operator has to [grant it](capabilities-and-budgets.md#capabilities) or trust the plugin. | `bad_argument` for an empty line or one containing a newline; `budget_exceeded` when the call runs out of effect bytes. |
 | `permission_register(node, granted_to)` | Registers a node with its `PermissionDefault`. Registering it again changes its default. `@permission` calls it. Global instance, load phase only. | `bad_argument` for a node that isn't valid or a default above 5. `conflict` for a node another plugin registered. `wrong_phase` after load. |

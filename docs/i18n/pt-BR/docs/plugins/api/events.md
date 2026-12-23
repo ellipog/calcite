@@ -182,7 +182,7 @@ Um comando está prestes a ser executado: o de um jogador em sua região, ou o d
 | Campo | Tipo | Mutável | Descrição |
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | não | O jogador que enviou o comando. É omitido quando vem do console. Opcional. |
-| `command` | `str` | sim | O comando, sem a `/`. |
+| `command` | `str` | sim | O comando, sem a `/` que um jogador digita. Um alterado para começar com `/` só roda se o comando de um plugin tiver esse nome, como `//set`. Se não tiver, é descartado. |
 
 ## player_interact_block
 
