@@ -37,7 +37,7 @@ deny = ["files"]
 | 调用 | 预算 |
 |---|---|
 | tick 中的大多数调用：事件、命令、任务 | tick 预算，默认 10 ms，由插件在该 tick 中的调用共享。每次调用获得该 tick 剩下的预算。 |
-| 拥有 [`hold_tick`](#plugins-that-may-be-slow) 的插件的上述调用，以及针对客户端发送内容的调用 | 5 秒；若 `crash-hang-seconds` 的五分之一更短，则以它为准 |
+| 拥有 [`hold_tick`](#plugins-that-may-be-slow) 的插件的上述调用，以及针对客户端发送内容的调用 | 5 秒；若 `crash-hang-seconds` 或 `max-tick-time` 的五分之一更短，则以它为准 |
 | 针对客户端发送内容的调用，例如 `"player_move"` 处理函数，或管理客户端对插件 [RPC 方法](services.md#management-rpc-methods)的调用 | 每次调用一个 tick 预算，每个客户端的调用限制在另一个 tick 预算中的一份之内（[洪泛](events.md#floods)） |
 | 世界生成阶段 | 世界生成预算，默认 500 ms，每个区块阶段一份 |
 | 原始网络钩子针对服务器发送的数据包的调用 | tick 预算，由插件在该 tick 中针对服务器发送的数据包的调用共享，与其他调用分开（[原始数据包](raw-packets.md#budget)） |

@@ -133,7 +133,7 @@ export const STORE_PT: StoreDict = {
 		visibility_control: 'Deixa o anti-xray mais rígido para um jogador por um tempo',
 		whole_world: 'Alcança todos os jogadores, blocos e entidades a partir de qualquer chamada',
 		data_folder: 'Lê e grava uma pasta em plugins, como a que usava em Java',
-		hold_tick: 'Pode segurar o servidor tanto quanto um plugin de Paper',
+		hold_tick: 'Pode segurar o servidor por até 5 segundos de cada vez',
 		live: 'Lê e altera na hora o mundo, suas entidades e os jogadores, com memória própria',
 	},
 	targets: {

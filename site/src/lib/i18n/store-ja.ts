@@ -128,7 +128,7 @@ export const STORE_JA: StoreDict = {
 		visibility_control: '特定のプレイヤーに対するアンチ X-ray を一定時間厳しくする',
 		whole_world: 'どの呼び出しからでもすべてのプレイヤー、ブロック、エンティティに届く',
 		data_folder: 'Java 版で使っていたフォルダーなど、plugins 内の 1 つのフォルダーを読み書きする',
-		hold_tick: 'Paper のプラグインと同じくらいサーバーを待たせることがある',
+		hold_tick: '一度に最大 5 秒サーバーを待たせることがある',
 		live: '自身のメモリを保持したまま動き、ワールド、エンティティ、プレイヤーを即座に読み取り、変更する',
 	},
 	targets: {
