@@ -1,0 +1,202 @@
+/// Checks what a start does on the side (CAL-1820): server.properties written back on a thread of its
+/// own and waited for, level.dat as the saver's first save, before the rescue journal that starts
+/// with its hash, and the first web request made on a thread of its own. And the quick look at
+/// whether each layer of a chunk's light is one value.
+module test.cal_1820
+
+import nbt.tag.{Tag}
+import protocol.play.{LightData, LightLayer}
+import server.link.{Link}
+import server.log.{Log}
+import server.saving.{Save, Saving}
+import server.start_writes.{SettingsWrite}
+import std.fs.{current_dir, exists, make_dir_all, read, read_text, remove_dir_all, remove_file, set_current_dir, temp_dir, write}
+import std.http.server.{Response, Server}
+import std.net.{Net}
+import std.thread.{sleep}
+import std.time.{Timestamp}
+import storage.players.{PlayerFiles}
+import storage.rescue.{JournalSetup, file_hash, journal_files, read_journal}
+import storage.world.{gzipped}
+import worldgen.region.{even_layers, light_value}
+
+fn check(got: String, want: String, what: String) {
+    if got != want {
+        panic("{what}: got {got}, want {want}")
+    }
+}
+
+// No place in a section, which has 4096.
+const NOWHERE: usize = 4096
+
+// A section's light, each layer of blocks one value, but for another at the place `odd`.
+fn layer(from: i32, odd: usize) -> LightLayer {
+    var data = List<u8>()
+    for y in 0..16 {
+        for _ in 0..128 {
+            data.push(u8.wrap((from + y) % 16 * 17))
+        }
+    }
+    if odd < NOWHERE {
+        data[odd / 2] ^= if odd % 2 == 0 { 1u8 } else { 16u8 }
+    }
+    return LightLayer { data: data }
+}
+
+// Whether each layer of blocks of four sections from -1 up has one value, looked at a block at a time.
+fn even_by_block(data: LightData) -> bool {
+    for y in -16..48 {
+        let sky = light_value(data, true, -1, 4, 0, y, 0)
+        let block = light_value(data, false, -1, 4, 0, y, 0)
+        for z in 0..16 {
+            for x in 0..16 {
+                if light_value(data, true, -1, 4, x, y, z) != sky or light_value(data, false, -1, 4, x, y, z) != block {
+                    return false
+                }
+            }
+        }
+    }
+    return true
+}
+
+fn check_even_layers() {
+    // Sky in the two sections in the middle, block light in the first and the last.
+    for spot in [NOWHERE, 0, 1, 255, 256, 2049, 4095] {
+        for sky in [true, false] {
+            for upper in [true, false] {
+                let changed = LightData {
+                    sky_mask: [0b1100],
+                    block_mask: [0b10010],
+                    empty_sky_mask: [0b11],
+                    empty_block_mask: [0b1100],
+                    sky: [layer(3, if sky and not upper { spot } else { NOWHERE }), layer(9, if sky and upper { spot } else { NOWHERE })],
+                    block: [layer(0, if not sky and not upper { spot } else { NOWHERE }), layer(12, if not sky and upper { spot } else { NOWHERE })],
+                }
+                let want = even_by_block(changed)
+                check("{want}", "{spot == NOWHERE}", "the light at {spot} by blocks, sky {sky}, upper {upper}")
+                check("{even_layers(changed)}", "{want}", "the light at {spot}, sky {sky}, upper {upper}")
+            }
+        }
+    }
+    let dark = LightData { sky_mask: [], block_mask: [], empty_sky_mask: [], empty_block_mask: [], sky: [], block: [] }
+    check("{even_layers(dark)}", "true", "no light at all")
+}
+
+// Starts writing `text`, and leaves it to be waited for as it's dropped, as a start that fails does.
+fn start_and_leave(text: List<u8>, out: mut Log) {
+    let writing = SettingsWrite.start(text.copy(), out.share())
+    _ = writing
+}
+
+fn check_settings(root: String) {
+    let back = current_dir()!
+    set_current_dir(root)!
+    var out = unsafe { Log.open("logs", Timestamp { unix_ms: 0 }) }
+
+    write("server.properties", String("old=1\n").to_bytes())!
+    var long = List<u8>()
+    for i in 0..4000000 {
+        long.push(u8.wrap(97 + i % 26))
+    }
+    var writing = SettingsWrite.start(long.copy(), out.share())
+    writing.wait()
+    assert(read("server.properties")! == long, "the settings once they're waited for")
+    // A second wait has nothing to wait for, as has one where nothing's written.
+    writing.wait()
+    var idle = SettingsWrite.idle()
+    idle.wait()
+
+    long.reverse()
+    start_and_leave(long, mut out)
+    assert(read("server.properties")! == long, "the settings once what wrote them is dropped")
+
+    // A file that can't be written: vanilla's line, and the start goes on.
+    remove_file("server.properties")!
+    make_dir_all("server.properties")!
+    start_and_leave(long, mut out)
+    out.close()
+    let logged = (read_text("logs/latest.log")! ?? panic("a log that isn't text")).trim()
+    check("{logged.ends_with("[ServerMain/ERROR]: Failed to store properties to file: server.properties")} {logged.split("\n").len()}", "true 1", logged)
+    set_current_dir(back)!
+}
+
+fn level(name: String) -> Tag {
+    var data = JavaHashMap<String, Tag>()
+    data.insert(String("LevelName"), Tag.Str(name.copy()))
+    return Tag.Compound(data)
+}
+
+// The rescue journal starts with the hash of the level.dat the start wrote back, which recovery
+// after a crash knows the world by, not of the one there was before.
+fn check_level_first(root: String) {
+    let world = "{root}/world"
+    let rescue = "{root}/rescue/world"
+    make_dir_all("{world}/players/data")!
+    var before = JavaHashMap<String, Tag>()
+    before.insert(String("Data"), level(String("before")))
+    write("{world}/level.dat", gzipped(Tag.Compound(before)))!
+    let old = file_hash("{world}/level.dat")
+    let net = Net.new()!
+    var saving = Saving.start(PlayerFiles { folder: "{world}/players/data" }, world.copy(), net.waker()!)
+    saving.save(Save.Level(level(String("after"))))
+    saving.open_journal(JournalSetup { folder: rescue.copy(), level: String("world"), max_bytes: 1 << 30, id: String("1820"), started_ms: 1, prefix: String("journal") })
+    saving.wait()
+    for lines in saving.take_done() {
+        check("{lines.len()}", "0", "the saver's lines")
+    }
+    check(file_hash("{world}/level.dat_old"), old, "the level.dat there was")
+    let files = journal_files(rescue, String("journal"))
+    check("{files.len()}", "1", "the journals")
+    let header = read_journal(read(files[0].1.copy())!).header ?? panic("no header")
+    check(header.level_hash, file_hash("{world}/level.dat"), "the journal's level.dat")
+    assert(header.level_hash != old, "level.dat wasn't written before the journal was opened")
+}
+
+fn check_aside() {
+    let net = Net.new()!
+    var link = Link.live(net)
+    var site = Server.listen(0)!
+    site.log = false
+
+    // Asked for, then looked at till it's there, as the network looks at the services' answers.
+    var call = link.get_aside("{site.url()}discovery", [], 5000, 1 << 20)
+    let asked = site.next(5000) ?? panic("no request within 5 s")
+    check("{asked.method} {asked.path}", "GET /discovery", "the request")
+    check("{link.done(mut call)}", "false", "done before there's an answer")
+    site.respond(asked, Response.text(String("found")))
+    var looks = 0
+    while not link.done(mut call) {
+        looks += 1
+        if looks > 5000 { panic("no answer within 5 s") }
+        unsafe { sleep(1000000) }
+    }
+    check("{link.done(mut call)}", "true", "done again")
+    let answer = link.wait(mut call)!
+    check("{answer.status} {String.from_utf8(answer.body) ?? String()}", "200 found", "the answer")
+
+    // Waited for at once, before the request is even made.
+    var second = link.get_aside("{site.url()}keys", [], 5000, 1 << 20)
+    let site_url = site.url()
+    let next = site.next(5000) ?? panic("no second request within 5 s")
+    site.respond(next, Response.text(String("keys")))
+    check(String.from_utf8(link.wait(mut second)!.body) ?? String(), "keys", "the second answer")
+    site.shutdown(1000)
+
+    // Nobody there: an error like any other request's.
+    var third = link.get_aside("{site_url}gone", [], 5000, 1 << 20)
+    match link.wait(mut third) {
+        ok(_) => panic("an answer from a server that's gone"),
+        err(_) => {},
+    }
+}
+
+pub fn main() {
+    let root = temp_dir()!
+    check_even_layers()
+    check_settings(root)
+    check_level_first(root)
+    check_aside()
+    assert(exists(root), "the test's folder")
+    remove_dir_all(root)!
+    println("ok")
+}
