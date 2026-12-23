@@ -11,6 +11,7 @@ module server.updater
 
 import plugin.bundle.{Artifact, discover, target as plugin_target, wasm_bytes}
 import plugin.capabilities.{CAPABILITIES_FILE, Policy}
+import plugin.db_copy.{CopyAsk}
 import plugin.directory_client.{FetchProblem, Source, build_time, check_directory, stage_release as stage_plugin_release}
 import plugin.directory_index.{Directory, Index, VerifiedFile, official_directory}
 import plugin.directory_setting.{DirectorySettings, SettingProblem}
@@ -1691,6 +1692,9 @@ pub struct UpdaterSetup {
     /// Why calcite.properties' plugin directory settings can't be used, which stops
     /// `update --plugins` before anything is fetched (CAL-2088).
     pub plugin_setting_problem: SettingProblem? = none
+    /// Whether a server runs beside it that may have the plugins' databases open, and makes the
+    /// copies of them that `Updater.next_copy` gives.
+    pub copies_databases: bool = false
 }
 
 impl UpdaterSetup {
@@ -1717,6 +1721,8 @@ struct UpdaterWorker {
     setup: UpdaterSetup
     inbox: Receiver<UpdateMsg>
     out: Sender<UpdateEvent>
+    // Who copies the plugins' databases for a backup.
+    copies: Sender<CopyAsk>?
     permit: Receiver<bool>
     release: Sender<bool>
     staged_tag: String = String()
@@ -2138,11 +2144,17 @@ impl UpdaterWorker {
         })
     }
 
+    fn paths(self) -> PluginPaths {
+        var paths = PluginPaths.beside(self.setup.world_dir.copy(), self.setup.plugins_dir.copy())
+        paths.databases = self.copies.copy()
+        return paths
+    }
+
     // Puts `blobs` in after a backup. `with_binary` is for a Calcite build staged with them, which
     // `/update rollback` then puts back too. Where they `restart` the server, that starts them.
     // Otherwise the new ones wait for a restart, and the server reloads those that run.
     fn apply_plugins(mut self, blobs: PluginDownloads, with_binary: bool, restart: bool, new_only: bool = false) -> bool {
-        let paths = PluginPaths.beside(self.setup.world_dir.copy(), self.setup.plugins_dir.copy())
+        let paths = self.paths()
         match install_verified(paths, self.setup.backups_dir.copy(), blobs.files.copy(), not with_binary, new_only: new_only) {
             ok(installed) => {
                 if restart {
@@ -2230,7 +2242,7 @@ impl UpdaterWorker {
             self.say(true, |loc| [plain_line(if data { store_data_waits(loc, id.copy(), again.copy()) } else { store_runs_on(loc, id.copy()) }, Level.Warn)])
             return
         }
-        let paths = PluginPaths.beside(self.setup.world_dir.copy(), self.setup.plugins_dir.copy())
+        let paths = self.paths()
         match remove_plugin(paths, self.setup.backups_dir.copy(), id.copy(), data and not held, plugins_only: self.staged_tag.is_empty()) {
             ok(done) => {
                 self.fresh.retain(|f| f != id)
@@ -2492,7 +2504,7 @@ impl UpdaterWorker {
         }
         // Installed plugins are checked against the target before anything is backed up or
         // downloaded. Only `--force` goes past what doesn't fit or can't be checked.
-        let paths = PluginPaths.beside(self.setup.world_dir.copy(), self.setup.plugins_dir.copy())
+        let paths = self.paths()
         let has_plugins = paths.installed()
         let target = UpgradeTarget { api_major: advertised_api_major(line.plugin_api.copy()), mc_version: some(line.version.copy()), protocol: line.protocol, wasmtime_version: line.wasmtime_version.copy() }
         if has_plugins {
@@ -2808,6 +2820,7 @@ impl UpdaterWorker {
 pub struct Updater {
     to: Sender<UpdateMsg>
     from: Receiver<UpdateEvent>
+    copies: Receiver<CopyAsk>
     worker: Thread
     permit: Receiver<bool>
     release: Sender<bool>
@@ -2840,6 +2853,7 @@ impl Updater {
             locale: locale,
             plugin_settings: plugin_settings.copy(),
             plugin_state_dir: plugin_state_beside(world_dir),
+            copies_databases: true,
         }
         return Updater.start_with(setup.with_plugin_directory(plugins), restarting)
     }
@@ -2850,11 +2864,13 @@ impl Updater {
         let to = inbox.sender()
         let from = Receiver<UpdateEvent>()
         let out = from.sender()
+        let copies = Receiver<CopyAsk>()
+        let copier: Sender<CopyAsk>? = if setup.copies_databases { some(copies.sender()) } else { none }
         let permit = Receiver<bool>()
         var release = permit.sender()
         if not restarting { release.send(true) }
-        let worker = unsafe { Thread.spawn(UpdaterWorker { setup: setup, inbox: inbox, out: out, permit: permit.share(), release: release.share() }) }
-        return Updater { to: to, from: from, worker: worker, permit: permit, release: release, restarting: restarting }
+        let worker = unsafe { Thread.spawn(UpdaterWorker { setup: setup, inbox: inbox, out: out, copies: copier, permit: permit.share(), release: release.share() }) }
+        return Updater { to: to, from: from, copies: copies, worker: worker, permit: permit, release: release, restarting: restarting }
     }
 
     /// Holds the swap permit until the child is done starting or the server takes back.
@@ -2887,9 +2903,16 @@ impl Updater {
         return self.pending.take() ?? self.from.next()
     }
 
-    /// Signals the background worker to exit and joins it cleanly.
+    /// Takes the next copy of a plugin's database a backup waits for, without blocking.
+    pub fn next_copy(mut self) -> CopyAsk? {
+        return self.copies.next()
+    }
+
+    /// Signals the background worker to exit and joins it cleanly. A backup that waits for a copy
+    /// fails.
     pub fn stop(own self) {
         var me = self
+        me.copies.close()
         me.to.send(UpdateMsg.Stop)
         me.to.close()
         me.worker.join()

@@ -48,6 +48,7 @@ import std.env.{variable}
 import std.fs.{Kind, absolute, copy, copy_dir_all, is_dir, is_file, make_dir_all, read, remove_dir_all, remove_file, rename, set_mode, temp_dir, walk, write as write_bytes, write_text}
 import std.path.{join}
 import std.process.{Command, Stdio, current_exe, exit, which}
+import std.sqlite.{Database}
 import std.net.{Net}
 import std.nbt.{NbtFile, Tag as DataTag}
 import std.thread.{sleep}
@@ -1455,6 +1456,48 @@ fn run_startup(startup: String) -> (bool, bool, String) {
     return (ready, result.status.success(), output)
 }
 
+// `/plugin remove` on a real server backs up plugins/ first. The updater's thread waits for the server's
+// loop to have each plugin's database copied, or to say that no plugin has it open, as here (CAL-3019).
+fn backed_up_while_running(dir: String) {
+    let startup = join(dir, "production-backup")
+    give_vanilla(startup)
+    make_dir_all(join(startup, "plugins/homes"))!
+    let database = Database.open(join(startup, "plugins/homes/plugin.sqlite"))!
+    database.execute_script("CREATE TABLE homes (name TEXT); INSERT INTO homes VALUES ('spawn')")!
+    database.close()!
+    write_text(join(startup, "plugins/other.calcite"), "not a plugin")!
+    write_text(join(startup, "eula.txt"), "eula=true\n")!
+    write_text(join(startup, "server.properties"), "server-ip=127.0.0.1\nserver-port=0\nonline-mode=false\nlevel-seed=1234\nlevel-type=minecraft:flat\n")!
+    write_text(join(startup, "calcite.properties"), "console-dashboard=off\ncrash-guard=false\nheartbeat=false\n")!
+    var child = real_server(startup).spawn()!
+    var logs = List<String>()
+    var removed = false
+    while let line = child.read_line(SERVER_MS) {
+        logs.push(line.copy())
+        if line.contains("Done (") {
+            if let err(_) = child.write_text("plugin remove other\n") { break }
+        }
+        if line.contains("Removed other") {
+            removed = true
+            break
+        }
+    }
+    if removed {
+        if let err(_) = child.write_text("stop\n") { child.kill() }
+    } else { child.kill() }
+    if child.wait_timeout(SERVER_MS) == none { child.kill() }
+    let result = child.wait()
+    check(removed and result.status.success(), "a plugin wasn't removed while the server ran:\n{logs.join(String("\n"))}\n{result.text()}")
+    var copies = List<String>()
+    for entry in walk(startup.copy())! {
+        if entry.path.contains("backups") and entry.path.ends_with("plugin.sqlite") { copies.push(entry.path.copy()) }
+    }
+    check(copies.len() == 1, "the backup has {copies.len()} databases: {copies}")
+    let copied = Database.open_read(copies[0].copy())!
+    check(copied.query("SELECT name FROM homes")!.len() == 1, "the backup's database is without its row")
+    copied.close()!
+}
+
 fn pinned_startup(dir: String, key: String, prior: List<u8>, expected: List<u8>, opens: bool) {
     let startup = startup_fixture(dir, "production-{opens}-{prior.len()}")
     let record = join(startup, "world/dimensions/minecraft/overworld/storage/testmod/record")
@@ -2652,6 +2695,7 @@ pub fn main() {
             remove_dir_all(dir)!
             continue
         }
+        if not wasm { backed_up_while_running(dir) }
         let channels = Command.new(current_exe()).arg("plugin_boot").env("CALCITE_BOOT_PAYLOAD_DIR", dir.copy()).env("CALCITE_BOOT_BACKEND", kind.copy()).output()!
         check(channels.status.success() and channels.text().contains("passed {kind} payload channels"), "{kind} payloads:\n{channels.text()}{channels.error_text()}")
         print(channels.text())

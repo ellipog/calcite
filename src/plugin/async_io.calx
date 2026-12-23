@@ -32,6 +32,7 @@ import plugin.abi_v1.{
     STATUS_STALE_HANDLE,
 }
 import plugin.bundle.{device_name}
+import plugin.db_copy.{Copier, CopyAsk, CopyEnd, DATABASE}
 import plugin.local_sql.{Database, MAX_PARAMS, MAX_STATEMENT, asks_wal, use_wal}
 import plugin.manifest.{id_problem}
 import plugin.packs.{MAX_PACK, Pack, PackTable, make_pack, named, plain_file_name, published, read_published, valid_pack_name}
@@ -545,6 +546,7 @@ enum Command {
     PauseWorkerForTest(Receiver<bool>)
     FenceWorkerForTest(Sender<bool>)
     CloseDb(String)
+    CopyDb(String, String, Sender<CopyEnd>)
     Socket(u64, u32, String)
     Send(u64, List<u8>)
     Cancel(u64)
@@ -571,12 +573,29 @@ enum Job {
     // Copies of packs that are no longer up.
     Discard(List<String>)
     CloseDb(String)
+    // A plugin's database, the new file its copy goes in, and who asked.
+    CopyDb(String, String, Sender<CopyEnd>)
+    // The copies that aren't done are given up.
+    StopCopies
     PauseForTest(Receiver<bool>)
     FenceForTest(Sender<bool>)
 }
 
 // How long the driver waits for a command while something's in flight, before it looks again.
 const POLL_NS: u64 = 1000000
+
+// How long the worker waits for a job while a copy of a database can't go on, before it tries again.
+const HELD_POLL_NS: u64 = 5000000
+
+// The next job, none once no more come. The copies of databases go on between the jobs.
+fn next_job(jobs: mut Receiver<Job>, copies: mut Copier, dbs: mut Map<String, Database>) -> Job? {
+    while not copies.idle() {
+        let goes_on = copies.turn(mut dbs)
+        let next = if goes_on { jobs.next() } else { unsafe { jobs.wait_for(HELD_POLL_NS) } }
+        if let job = next { return some(job) }
+    }
+    return jobs.wait()
+}
 
 // The thread that runs what can block, file operations and statements on each plugin's database,
 // in the order it's given them, and hands each result back to the driver.
@@ -591,7 +610,8 @@ impl Task for Worker {
         var me = self
         var dbs = Map<String, Database>()
         var cleared = Set<String>()
-        while let job = me.jobs.wait() {
+        var copies = Copier {}
+        while let job = next_job(mut me.jobs, mut copies, mut dbs) {
             match job {
                 Job.PauseForTest(resume) => {
                     var gate = resume
@@ -602,10 +622,13 @@ impl Task for Worker {
                     ack.send(true)
                 },
                 Job.CloseDb(file) => {
+                    copies.closing(file)
                     if let db = dbs.remove(file) {
                         db.close()
                     }
                 },
+                Job.CopyDb(file, to, back) => copies.add(file, to, back),
+                Job.StopCopies => copies.stop(),
                 Job.Pack(h, source, root, data, to, cancel) => {
                     var signal = cancel
                     me.back.send((h, if signal.next() == none { pack_job(source, root, data, to) } else { List<u8>() }))
@@ -630,6 +653,7 @@ impl Task for Worker {
                         me.back.send((h, wal_job(dbs, db)))
                         continue
                     }
+                    copies.used(db)
                     if not dbs.contains(db) {
                         match Database.open(db.copy()) {
                             ok(d) => dbs.insert(db.copy(), d),
@@ -826,6 +850,7 @@ impl DriverState {
                     to.send(Job.CloseDb(file))
                 }
             },
+            Command.CopyDb(file, to, back) => self.job(Job.CopyDb(file, to, back), reports: false),
             Command.Socket(h, k, address) => self.open(h, k, address),
             Command.Send(h, data) => self.send(h, data),
             Command.Cancel(h) => {
@@ -1007,6 +1032,7 @@ impl DriverState {
                 thread.join()
             }
         }
+        if let to = mut self.jobs { to.send(Job.StopCopies) }
         self.jobs = none
         self.pack_jobs = none
         if let thread = self.worker.take() {
@@ -1774,11 +1800,28 @@ impl AsyncIo {
         return path.join(self.plugins.copy(), plugin.copy())
     }
 
-    // Asks the driver, started the first time it's needed. Nothing is asked in a replay.
+    /// Has the thread that runs the plugins' statements copy a plugin's database for a backup. It
+    /// says to `ask.back` how that went.
+    pub fn copy_database(mut self, ask: own CopyAsk) {
+        var to = ask.back
+        if self.replays or ask.plugins != self.plugins {
+            to.send(CopyEnd.NotOpen)
+            return
+        }
+        let file = path.join(self.folder(ask.plugin), DATABASE)
+        self.drive(Command.CopyDb(file, ask.to, to))
+    }
+
+    // Asks the driver. Nothing is asked in a replay.
     fn tell(mut self, c: own Command) {
         if self.replays or self.holding {
             return
         }
+        self.drive(c)
+    }
+
+    // Sends to the driver, started the first time it's needed.
+    fn drive(mut self, c: own Command) {
         if self.to == none {
             let commands = Receiver<Command>()
             self.to = some(commands.sender())
