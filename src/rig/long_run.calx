@@ -6,7 +6,8 @@ module rig.long_run
 // blocks apart, or at one of two in the Nether or in the End, where mobs kill some of them. The
 // others, about one in seven, fly in creative mode from place to place, so regions join and part all
 // the time. Each bot leaves after some minutes and comes back a little later. They also chat and use
-// the commands of the sample plugins, if those are in the folder.
+// the commands of the sample plugins, if those are in the folder. The first bots, `--explorers`, stay
+// and only fly on over land no one has been to, each on a line of its own (CAL-2692).
 //
 //     calx run --release src/rig/long_run.calx -- --server PATH --dir DIR --minutes 240
 //
@@ -22,6 +23,7 @@ module rig.long_run
 // It exits with 1 if:
 // - the server's process ended or changed other than by those restarts, or wrote a panic or an error,
 // - a tick took over 5 seconds, no report came, or a bot got nothing for 30 seconds,
+// - one that explores got no new land for 30 seconds,
 // - a bot was disconnected other than by the stop,
 // - fewer than half of the ticks went by region,
 // - the memory, open files or threads kept growing after the last server's first hour,
@@ -81,6 +83,8 @@ struct Args {
     /// 40 bots are in the air at a time, and with 32 about 17, which keeps four processors busy with
     /// chunks alone.
     flights: u64 = 10
+    /// How many of the bots only fly on over new land.
+    explorers: usize = 2
 }
 
 struct Counts {
@@ -97,6 +101,10 @@ struct Counts {
     chunks: i64 = 0
     // A bot in play that got nothing for 30 seconds.
     silent: i64 = 0
+    // One that explores got no new land for 30 seconds.
+    stuck: i64 = 0
+    // The blocks those have flown together.
+    explored: i64 = 0
     // How often a bot was sent back to the configuration and into play again, over one connection.
     again: i64 = 0
     reasons: List<(String, i64)> = []
@@ -126,6 +134,9 @@ struct Bot {
     flies: bool = false
     // Where it flies to.
     to: f64 = 0.0
+    // It only flies on over new land, and when it last did.
+    explores: bool = false
+    went_at: i64 = 0
     // The ticks, of the bots' own clock, at which it joins, leaves, does something else, respawns,
     // chats, and last got something.
     joins_at: i64 = 0
@@ -176,6 +187,13 @@ impl Bot {
         self.leaves_at = now + minutes_from(mut random, 2, 20)
         self.acts_at = now + 200
         self.chats_at = now + random.range(200, 1200)
+        self.went_at = now
+        if self.explores {
+            self.leaves_at = i64.MAX
+            // Not the plugins' commands, which could take it elsewhere.
+            self.chats_at = i64.MAX
+            if self.flies { self.acts_at = i64.MAX }
+        }
         self.send(net, packet(ClientIntention { protocol_version: PROTOCOL_VERSION, host_name: "localhost", port: port, intention: ClientIntent.Login }, State.Handshake))
         let hello = packet(ServerboundHello { name: "bot{self.index}", profile_id: Uuid.new(0, 0) }, State.Login)
         self.send(net, hello)
@@ -318,7 +336,10 @@ impl Bot {
 
     // A tick of the client's.
     fn tick(mut self, net: Net, now: i64, counts: mut Counts, random: mut Random) {
-        if self.conn == none or not self.placed { return }
+        if self.conn == none or not self.placed {
+            self.went_at = now
+            return
+        }
         match self.state {
             State.Play => {},
             _ => return,
@@ -341,7 +362,11 @@ impl Bot {
         }
         if self.flies {
             let step = (self.to - self.x).max(-1.0).min(1.0)
-            if self.has_at(self.x + step, self.z) { self.x += step }
+            if self.has_at(self.x + step, self.z) {
+                self.x += step
+                self.went_at = now
+                if self.explores { counts.explored += 1 }
+            }
         } else {
             if now >= self.turns_at {
                 self.turns_at = now + random.range(60, 400)
@@ -378,6 +403,17 @@ impl Bot {
         counts.commands += 1
         self.send(net, packet(ServerboundChatCommand { command: said }, State.Play))
     }
+}
+
+// Sends the bot to where it starts to explore, above the highest mountains.
+fn explore(bot: mut Bot, server: Child, now: i64) {
+    let me = "bot{bot.index}"
+    let i = i64.wrap(bot.index)
+    bot.flies = true
+    bot.to = 20000000.0
+    bot.went_at = now
+    bot.acts_at = i64.MAX
+    server.write_text("gamemode creative {me}\nexecute in minecraft:overworld run tp {me} {12000 + 1500 * i} 300 {6000 + 1500 * i}\n")!
 }
 
 // What the bot does next, typed into the console: to the ground near a place, to the Nether or the
@@ -606,7 +642,7 @@ pub fn main() {
     var random = Random.new(args.seed)
     var console = Console { file: "{args.dir}/console.txt" }
     let table = "{args.dir}/minutes.tsv"
-    if not exists(table.copy()) { write_text(table.copy(), "minute\tload\tprocess\tmemory MB\tmost MB\tfiles\tthreads\tCPU s\tonline\tjoins\tagain\tleaves\tkicks\tclosed\tsilent\tdeaths\trespawns\tdimensions\tmoves\tflights\tcommands\tchunks\tbehind\n")! }
+    if not exists(table.copy()) { write_text(table.copy(), "minute\tload\tprocess\tmemory MB\tmost MB\tfiles\tthreads\tCPU s\tonline\tjoins\tagain\tleaves\tkicks\tclosed\tsilent\tdeaths\trespawns\tdimensions\tmoves\tflights\tcommands\tchunks\tbehind\texplored\tstuck\n")! }
     let reports = "{args.dir}/reports.tsv"
     write_text(reports.copy(), "minute\tload\tprocess\tmemory MB\tfiles\tthreads\tticks\tmedian ms\tp99 ms\tworst ms\tticks by region\n")!
     var server = start(args)
@@ -615,14 +651,14 @@ pub fn main() {
         exit(1)
     }
     var pid = server_pid(server.id())
-    println("the server is up, process {pid}, started by {server.id()}")
+    println("the server is up, process {pid}, started by {server.id()}, and {args.explorers} of {args.bots} bots explore")
     flush()
     for line in ["gamerule respawn_radius 0", "gamerule send_command_feedback false", "time set noon", "forceload add 0 0", "setblock 3 250 3 minecraft:gold_block", "scoreboard objectives add minutes dummy", "scoreboard players set long minutes 60"] { server.write_text("{line}\n")! }
     let net = Net.new()!
     let port = u16.wrap(args.port)
     var counts = Counts()
     var bots = List<Bot>()
-    for i in 0..args.bots { bots.push(Bot { index: i, codec: Codec.new(), joins_at: 40 * i64.wrap(i) }) }
+    for i in 0..args.bots { bots.push(Bot { index: i, codec: Codec.new(), joins_at: 40 * i64.wrap(i), explores: i < args.explorers }) }
     let began = unsafe { Instant.now() }
     var now: i64 = 0
     var next: u64 = 0
@@ -764,6 +800,15 @@ pub fn main() {
                 bots[i].heard_at = now
             }
             bots[i].tick(net, now, mut counts, mut random)
+            if bots[i].explores {
+                if bots[i].placed and now >= bots[i].acts_at { explore(mut bots[i], server, now) }
+                if bots[i].flies and now - bots[i].went_at > 600 {
+                    counts.stuck += 1
+                    println("bot{i} got no new land for 30 s in minute {now / 1200}, at {bots[i].x:.0} {bots[i].z:.0}, with the machine's load at {load_now()}")
+                    bots[i].went_at = now
+                }
+                continue
+            }
             if bots[i].placed and bots[i].respawns_at == none and now >= bots[i].acts_at { act(mut bots[i], server, now, args.flights, mut counts, mut random) }
         }
         // The weather and the time change on their own; a storm now and then, and night comes sooner.
@@ -777,7 +822,7 @@ pub fn main() {
                 used.files.push(files)
                 used.threads.push(threads)
             }
-            append_text(table.copy(), "{now / 1200}\t{load_now()}\t{pid}\t{memory}\t{status_of(pid, "VmHWM:") / 1024}\t{files}\t{threads}\t{cpu_of(pid):.0}\t{playing(bots)}\t{counts.joins}\t{counts.again}\t{counts.leaves}\t{counts.kicks}\t{counts.closed}\t{counts.silent}\t{counts.deaths}\t{counts.respawns}\t{counts.dimensions}\t{counts.moves}\t{counts.flights}\t{counts.commands}\t{counts.chunks}\t{console.behind}\n")!
+            append_text(table.copy(), "{now / 1200}\t{load_now()}\t{pid}\t{memory}\t{status_of(pid, "VmHWM:") / 1024}\t{files}\t{threads}\t{cpu_of(pid):.0}\t{playing(bots)}\t{counts.joins}\t{counts.again}\t{counts.leaves}\t{counts.kicks}\t{counts.closed}\t{counts.silent}\t{counts.deaths}\t{counts.respawns}\t{counts.dimensions}\t{counts.moves}\t{counts.flights}\t{counts.commands}\t{counts.chunks}\t{console.behind}\t{counts.explored}\t{counts.stuck}\n")!
             flush()
         }
     }
@@ -797,12 +842,13 @@ pub fn main() {
         server.kill()
         _ = server.wait()
     }
-    println("joins {counts.joins}, sent back to configuration {counts.again}, leaves {counts.leaves}, kicks {counts.kicks}, closed {counts.closed}, silent {counts.silent}, deaths {counts.deaths}, respawns {counts.respawns}, dimension changes {counts.dimensions}, moves {counts.moves}, flights {counts.flights}, commands {counts.commands}, chunks {counts.chunks}")
+    println("joins {counts.joins}, sent back to configuration {counts.again}, leaves {counts.leaves}, kicks {counts.kicks}, closed {counts.closed}, silent {counts.silent}, deaths {counts.deaths}, respawns {counts.respawns}, dimension changes {counts.dimensions}, moves {counts.moves}, flights {counts.flights}, commands {counts.commands}, chunks {counts.chunks}, blocks explored {counts.explored}")
     for (reason, n) in counts.reasons { println("kicked {n} times: {reason}") }
     println("ticks {all_ticks:.0}, by region {by_region:.0}, said it can't keep up {console.behind} times")
     if by_region * 2.0 < all_ticks or all_ticks == 0.0 { problems.push("fewer than half of the ticks went by region") }
     if counts.kicks + counts.closed > 0 { problems.push("{counts.kicks + counts.closed} times a bot was disconnected") }
     if counts.silent > 0 { problems.push("{counts.silent} times a bot got nothing for 30 s") }
+    if counts.stuck > 0 { problems.push("{counts.stuck} times one that explores got no new land for 30 s") }
     if not console.bad.is_empty() { problems.push("the server wrote {console.bad.len()} lines a healthy one doesn't") }
     if exists("{args.dir}/crash-reports") {
         let crashes = list("{args.dir}/crash-reports")!
