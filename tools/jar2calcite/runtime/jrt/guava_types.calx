@@ -1,30 +1,39 @@
 module jrt.guava_types
 
 import jrt.base.{NULL, Ref, Thrown}
-import jrt.classes.{GENERIC_ARRAY_TYPE_IMPL, GUAVA_TYPE_SET, GUAVA_TYPE_TOKEN, LINKED_HASH_SET, PARAMETERIZED_TYPE_IMPL, TYPE_ARRAY, TYPE_VARIABLE_IMPL, WILDCARD_TYPE_IMPL}
-import jrt.generics.{get_generic_interfaces, get_generic_superclass, get_type_parameters, new_parameterized}
+import jrt.classes.{CLASS, GENERIC_ARRAY_TYPE_IMPL, GUAVA_TYPE_SET, GUAVA_TYPE_TOKEN, ILLEGAL_ARGUMENT_EXCEPTION, LINKED_HASH_SET, OBJECT, PARAMETERIZED_TYPE_IMPL, TYPE_ARRAY, TYPE_VARIABLE_IMPL, WILDCARD_TYPE_IMPL}
+import jrt.generics.{get_generic_interfaces, get_generic_superclass, get_type_parameters, new_parameterized, variable_bounds}
 import jrt.gson_objects.{guavas_token, raw_of}
-import jrt.mirrors.{elements}
-import jrt.object.{new_table}
+import jrt.handles.{boxed_class}
+import jrt.mirrors.{elements, is_primitive_name, number_of, outer_of, slashed}
+import jrt.object.{new_table, text_of}
+import jrt.reflection.{get_component_type, is_assignable_from}
 import jrt.vm.{Vm}
 
-// What Guava's `TypeToken` knows of the types above its own. Kyori's event bus asks it which classes an event is.
+// What Guava's `TypeToken` knows of the types above its own. Kyori's event bus asks it which classes an event is, and
+// Configurate which of its serializers a value's type is for.
 
-/// A type without what's in its angle brackets, and for one that has any, what its variables stand for.
+/// What the variables in a type stand for, each with the class that has it.
 struct Known {
-    names: List<String> = []
+    variables: List<(Ref, String)> = []
     given: List<Ref> = []
 }
 
+// What the variables of the type's class stand for in it, and those of the classes it's in.
 fn known_of(vm: mut Vm, of: Ref) -> Known ! Thrown {
     var k = Known()
-    if vm.class_at(of) == PARAMETERIZED_TYPE_IMPL {
-        let class = raw_of(mut vm, of)
+    var at = of
+    while at != NULL and vm.class_at(at) == PARAMETERIZED_TYPE_IMPL {
+        let class = raw_of(mut vm, at)
         let raw = vm.class_object(class)
-        for v in try elements(vm, try get_type_parameters(mut vm, raw)) {
-            k.names.push(try vm.text(vm.peek_r(v, 1)))
+        let given = try elements(vm, vm.peek_r(at, 1))
+        for (i, v) in (try elements(vm, try get_type_parameters(mut vm, raw))).enumerate() {
+            if i < given.len() {
+                k.variables.push((raw, try vm.text(vm.peek_r(v, 1))))
+                k.given.push(given[i])
+            }
         }
-        k.given = try elements(vm, vm.peek_r(of, 1))
+        at = vm.peek_r(at, 2)
     }
     return k
 }
@@ -39,14 +48,15 @@ fn all_filled(vm: mut Vm, array: Ref, k: Known) -> List<Ref> ! Thrown {
 
 // A type with what the variables in it stand for.
 fn filled(vm: mut Vm, of: Ref, k: Known) -> Ref ! Thrown {
-    if k.names.is_empty() {
+    if k.variables.is_empty() {
         return of
     }
     match vm.class_at(of) {
         TYPE_VARIABLE_IMPL => {
+            let by = vm.peek_r(of, 0)
             let name = try vm.text(vm.peek_r(of, 1))
-            let at = k.names.position(|n| n == name) else return of
-            return if at < k.given.len() { k.given[at] } else { of }
+            let at = k.variables.position(|v| v.0 == by and v.1 == name) else return of
+            return k.given[at]
         },
         PARAMETERIZED_TYPE_IMPL => {
             let raw = vm.peek_r(of, 0)
@@ -160,6 +170,277 @@ pub fn only_interfaces(vm: mut Vm, this: Ref) -> Ref ! Thrown {
 //@ com/google/common/reflect/TypeToken$TypeSet.classes()Lcom/google/common/reflect/TypeToken$TypeSet;
 pub fn only_classes(vm: mut Vm, this: Ref) -> Ref ! Thrown {
     return try only(mut vm, this, false)
+}
+
+// Which types are under which.
+
+// The type of `class` that `of` is, with what's in its angle brackets, or NULL if it's none. That's `List<String>` for
+// a `class Names extends ArrayList<String>`.
+fn seen_as(vm: mut Vm, of: Ref, class: i32) -> Ref ! Thrown {
+    let its_class = raw_of(mut vm, of)
+    if its_class == class {
+        return of
+    }
+    if class == OBJECT {
+        return vm.class_object(OBJECT)
+    }
+    let raw = vm.class_object(its_class)
+    var ups = try elements(vm, try get_generic_interfaces(mut vm, raw))
+    let up = try get_generic_superclass(mut vm, raw)
+    if up != NULL {
+        ups.push(up)
+    }
+    let k = try known_of(mut vm, of)
+    for t in ups {
+        let above = raw_of(mut vm, t)
+        if above == class or vm.extends(above, class) {
+            let next = try filled(mut vm, t, k)
+            return try seen_as(mut vm, next, class)
+        }
+    }
+    return NULL
+}
+
+// A class as a type with its own variables in the angle brackets, or itself if it has none.
+fn with_variables(vm: mut Vm, class: i32) -> Ref ! Thrown {
+    let raw = vm.class_object(class)
+    let own_ones = try elements(vm, try get_type_parameters(mut vm, raw))
+    if own_ones.is_empty() {
+        return raw
+    }
+    let outer = outer_of(mut vm, class)
+    let owner = if outer >= 0 { vm.class_object(outer) } else { NULL }
+    return new_parameterized(mut vm, raw, own_ones, owner)
+}
+
+// What's in an array of a type, or NULL if the type is no array.
+fn item_of(vm: mut Vm, of: Ref) -> Ref ! Thrown {
+    match vm.class_at(of) {
+        GENERIC_ARRAY_TYPE_IMPL => return vm.peek_r(of, 0),
+        CLASS => return try get_component_type(mut vm, of),
+        TYPE_VARIABLE_IMPL | WILDCARD_TYPE_IMPL => {
+            for b in try upper_bounds(mut vm, of) {
+                let item = try item_of(mut vm, b)
+                if item != NULL {
+                    return item
+                }
+            }
+            return NULL
+        },
+        _ => return NULL,
+    }
+}
+
+fn upper_bounds(vm: mut Vm, of: Ref) -> List<Ref> ! Thrown {
+    let array = if vm.class_at(of) == TYPE_VARIABLE_IMPL { try variable_bounds(mut vm, of) } else { vm.peek_r(of, 0) }
+    return try elements(vm, array)
+}
+
+fn same_type(vm: mut Vm, a: Ref, b: Ref) -> bool ! Thrown {
+    return a == b or (try (vm.hooks.equals)(mut vm, a, b)) != 0
+}
+
+fn any_under(vm: mut Vm, of: List<Ref>, above: Ref) -> bool ! Thrown {
+    for t in of {
+        if try is_under(mut vm, t, above) {
+            return true
+        }
+    }
+    return false
+}
+
+// Whether a value of type `of` is one of type `above`.
+fn is_under(vm: mut Vm, of: Ref, above: Ref) -> bool ! Thrown {
+    let kind = vm.class_at(above)
+    if kind == WILDCARD_TYPE_IMPL {
+        // `? super Number` is at least a `Number`, and `? extends Number` could be anything under it.
+        for b in try elements(vm, vm.peek_r(above, 1)) {
+            if try is_under(mut vm, of, b) {
+                return true
+            }
+        }
+        return false
+    }
+    match vm.class_at(of) {
+        WILDCARD_TYPE_IMPL => {
+            let bounds = try upper_bounds(mut vm, of)
+            return try any_under(mut vm, bounds, above)
+        },
+        TYPE_VARIABLE_IMPL => {
+            if try same_type(mut vm, of, above) {
+                return true
+            }
+            let bounds = try upper_bounds(mut vm, of)
+            return try any_under(mut vm, bounds, above)
+        },
+        GENERIC_ARRAY_TYPE_IMPL => {
+            let theirs = try item_of(mut vm, above)
+            if theirs != NULL and kind != TYPE_VARIABLE_IMPL {
+                let item = vm.peek_r(of, 0)
+                return try is_under(mut vm, item, theirs)
+            }
+            return kind == CLASS and (try number_of(vm, above)) == OBJECT
+        },
+        _ => {},
+    }
+    let class = raw_of(mut vm, of)
+    let raw = vm.class_object(class)
+    match kind {
+        CLASS => return try is_assignable_from(vm, above, raw),
+        PARAMETERIZED_TYPE_IMPL => return try is_under_filled(mut vm, of, above),
+        GENERIC_ARRAY_TYPE_IMPL => {
+            let item = try item_of(mut vm, of)
+            let theirs = vm.peek_r(above, 0)
+            return item != NULL and try is_under(mut vm, item, theirs)
+        },
+        _ => return false,
+    }
+}
+
+// Whether what's in the angle brackets fits too: an `ArrayList<String>` is a `List<? extends CharSequence>` and no
+// `List<CharSequence>`.
+fn is_under_filled(vm: mut Vm, of: Ref, above: Ref) -> bool ! Thrown {
+    let class = raw_of(mut vm, above)
+    let seen = try seen_as(mut vm, of, class)
+    if seen == NULL {
+        return false
+    }
+    let raw = vm.class_object(class)
+    let variables = try elements(vm, try get_type_parameters(mut vm, raw))
+    let ours = if vm.class_at(seen) == PARAMETERIZED_TYPE_IMPL { try elements(vm, vm.peek_r(seen, 1)) } else { variables.copy() }
+    for (i, wanted) in (try elements(vm, vm.peek_r(above, 1))).enumerate() {
+        if i >= ours.len() or i >= variables.len() or not try fits(mut vm, ours[i], wanted, variables[i]) {
+            return false
+        }
+    }
+    return true
+}
+
+// Whether `of` can stand where `wanted` is in the angle brackets, for the variable `variable`.
+fn fits(vm: mut Vm, of: Ref, wanted: Ref, variable: Ref) -> bool ! Thrown {
+    if try same_type(mut vm, of, wanted) {
+        return true
+    }
+    if vm.class_at(wanted) != WILDCARD_TYPE_IMPL {
+        return false
+    }
+    let least = try upper_bounds(mut vm, variable)
+    for b in try upper_bounds(mut vm, wanted) {
+        // What the variable has to be anyway says nothing.
+        if not (try any_under(mut vm, least, b)) and not try is_under(mut vm, of, b) {
+            return false
+        }
+    }
+    for b in try elements(vm, vm.peek_r(wanted, 1)) {
+        if not try is_under(mut vm, b, of) {
+            return false
+        }
+    }
+    return true
+}
+
+//@ com/google/common/reflect/TypeToken.isSubtypeOf(Ljava/lang/reflect/Type;)Z
+pub fn is_subtype_of(vm: mut Vm, this: Ref, above: Ref) -> bool ! Thrown {
+    let of = try vm.get_r(this, 0)
+    try vm.not_null(above)
+    return try is_under(mut vm, of, above)
+}
+
+//@ com/google/common/reflect/TypeToken.isSubtypeOf(Lcom/google/common/reflect/TypeToken;)Z
+pub fn is_subtype_of_token(vm: mut Vm, this: Ref, other: Ref) -> bool ! Thrown {
+    let above = try vm.get_r(other, 0)
+    return try is_subtype_of(mut vm, this, above)
+}
+
+//@ com/google/common/reflect/TypeToken.isSupertypeOf(Ljava/lang/reflect/Type;)Z
+pub fn is_supertype_of(vm: mut Vm, this: Ref, of: Ref) -> bool ! Thrown {
+    let above = try vm.get_r(this, 0)
+    try vm.not_null(of)
+    return try is_under(mut vm, of, above)
+}
+
+//@ com/google/common/reflect/TypeToken.isSupertypeOf(Lcom/google/common/reflect/TypeToken;)Z
+pub fn is_supertype_of_token(vm: mut Vm, this: Ref, other: Ref) -> bool ! Thrown {
+    let of = try vm.get_r(other, 0)
+    return try is_supertype_of(mut vm, this, of)
+}
+
+/// This type as the class `class`, which has to be above it: `Iterable<String>` for a `List<String>`.
+//@ com/google/common/reflect/TypeToken.getSupertype(Ljava/lang/Class;)Lcom/google/common/reflect/TypeToken;
+pub fn get_supertype(vm: mut Vm, this: Ref, class: Ref) -> Ref ! Thrown {
+    let of = try vm.get_r(this, 0)
+    let wanted = try number_of(vm, class)
+    let kind = vm.class_at(of)
+    let from = if kind == TYPE_VARIABLE_IMPL or kind == WILDCARD_TYPE_IMPL { try upper_bounds(mut vm, of) } else { [of] }
+    for t in from {
+        if not try is_under(mut vm, t, class) {
+            continue
+        }
+        let seen = try seen_as(mut vm, t, wanted)
+        if seen == NULL or vm.class_at(seen) == CLASS {
+            let made = try with_variables(mut vm, wanted)
+            return try guavas_token(mut vm, made)
+        }
+        return try guavas_token(mut vm, seen)
+    }
+    let shown = try text_of(mut vm, class)
+    let message = "{shown} is not a super class of {try text_of(mut vm, this)}"
+    fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, message)
+}
+
+/// A type with what its variables stand for here: a method's `E get(int)` gives a `String` for a `List<String>`.
+//@ com/google/common/reflect/TypeToken.resolveType(Ljava/lang/reflect/Type;)Lcom/google/common/reflect/TypeToken;
+pub fn resolve_type(vm: mut Vm, this: Ref, asked: Ref) -> Ref ! Thrown {
+    let of = try vm.get_r(this, 0)
+    try vm.not_null(asked)
+    var all: List<(Ref, i32)> = []
+    _ = try collect(mut vm, of, mut all)
+    var k = Known()
+    for (t, _) in all {
+        let its = try known_of(mut vm, t)
+        k.variables.extend(its.variables)
+        k.given.extend(its.given)
+    }
+    let out = try filled(mut vm, asked, k)
+    return try guavas_token(mut vm, out)
+}
+
+//@ com/google/common/reflect/TypeToken.getComponentType()Lcom/google/common/reflect/TypeToken;
+pub fn component_type(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let of = try vm.get_r(this, 0)
+    let item = try item_of(mut vm, of)
+    return if item == NULL { NULL } else { try guavas_token(mut vm, item) }
+}
+
+//@ com/google/common/reflect/TypeToken.isArray()Z
+pub fn is_array_type(vm: mut Vm, this: Ref) -> bool ! Thrown {
+    let of = try vm.get_r(this, 0)
+    return (try item_of(mut vm, of)) != NULL
+}
+
+//@ com/google/common/reflect/TypeToken.isPrimitive()Z
+pub fn is_primitive_type(vm: Vm, this: Ref) -> bool ! Thrown {
+    let of = try vm.get_r(this, 0)
+    return vm.class_at(of) == CLASS and is_primitive_name(slashed(vm, try number_of(vm, of)))
+}
+
+fn boxed(vm: mut Vm, this: Ref, to_box: bool) -> Ref ! Thrown {
+    let of = try vm.get_r(this, 0)
+    if vm.class_at(of) != CLASS {
+        return this
+    }
+    let other = try boxed_class(mut vm, of, to_box)
+    return if other == of { this } else { try guavas_token(mut vm, other) }
+}
+
+//@ com/google/common/reflect/TypeToken.wrap()Lcom/google/common/reflect/TypeToken;
+pub fn wrap(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    return try boxed(mut vm, this, true)
+}
+
+//@ com/google/common/reflect/TypeToken.unwrap()Lcom/google/common/reflect/TypeToken;
+pub fn unwrap(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    return try boxed(mut vm, this, false)
 }
 
 //@ com/google/common/reflect/TypeToken.equals(Ljava/lang/Object;)Z
