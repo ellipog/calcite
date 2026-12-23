@@ -104,8 +104,8 @@ import world.smithing.{smithing_find}
 import plugin.menus.{BagKey, LentMenus, MenuOp, MenuOpening, MenuSource, MenuView, sized, view_tag}
 import plugin.abi_v1.{Vec3 as AbiVec3}
 import plugin.host.{InventoryChange, InventoryGrant, MAX_TRANSFER_HOST, PLAYER_SLOTS, PlayerItems, VirtualInventoryOpen, VirtualMenu, VirtualMenuOp, player_slot_id}
-import plugin.host.{BlockWrite, EntityAction, EntityDraws, EntityNbtRead, EntityOrder, LentChunks, LentPlayers, LentRegionEntities, LentWorlds, MOB_HANDLE_GENERATION, MobBlocks, MobCall, MobLayer, MobView, SpawnOrder, TerrainRequest, TerrainTicket, WholeReads, mob_handle}
-import plugin.abi_v1.{BlockBox, BlockPos as PluginBlockPos, ChunkSection, BLOCK_UPDATE_CLIENTS}
+import plugin.host.{BlockDeed, BlockWrite, EntityAction, EntityDraws, EntityNbtRead, EntityOrder, LentChunks, LentPlayers, LentRegionEntities, LentWorlds, MOB_HANDLE_GENERATION, MobBlocks, MobCall, MobLayer, MobView, SpawnOrder, TerrainRequest, TerrainTicket, WholeReads, mob_handle}
+import plugin.abi_v1.{BlockBox, BlockLook, BlockPos as PluginBlockPos, ChunkSection, BLOCK_UPDATE_CLIENTS}
 import plugin.worldgen_selection.{WORLDGEN_LOCATE, WORLDGEN_SPAWN}
 import plugin.abi_v1.{CALL_KIND_PROVIDER, HANDLE_PROVIDER, PROVIDER_AUTH_OP_LOGIN, PROVIDER_MOB_AI_OP_ACT, PROVIDER_MOB_AI_OP_GOAL, PROVIDER_MOB_AI_OP_SENSE}
 import plugin.isolation.{Clocked, tick_cutoff_ns}
@@ -213,6 +213,7 @@ import server.counters.{Drawn, IdBlock, Seeds}
 import server.lent.{Common, Sequences}
 import server.level.{ChunkPacket, DeferredWeatherHit, Dropped, EMPTY_TICKS, EdgeStats, ExpPending, FillRow, FullChange, Heard, Level, LevelEvent, LevelRegistryFence, LightChanges, LevelParticles, MinedSearch, MobTerrain, PORTAL_RADIUS, Push, SPAWN_RADIUS, SectionChanges, Shot, TickStop, VERSION_SHIFT, Vehicle, WeatherReadiness, collect_ticket_anchors, promotion_order, region_about, section_key}
 import server.link.{AUTH_PROVIDER_DISABLED, AdoptionStep, FileRead, InPass, Input, Link, LocateAnswer, LocateRequest, ReplayPlugin, Report, StreamOutcome, WorldOpen, WorldOpenOutcome, pack_publication}
+import server.plugin_blocks.{block_items, block_look, break_naturally, tick_fluid_there, tick_there, use_bone_meal}
 import server.play.{Dimension, DynamicDimensions, MobTypeSettings}
 import server.world_opens.{OpenRequest, OpenedWorld, PinnedOpens, WorldOpens}
 import server.functions.{Function, FunctionFiles, Unmade, exception_message, instantiate, needs_stamp, read_function, stamped}
@@ -2916,6 +2917,22 @@ impl LentWorlds for LentLevels {
         unsafe { _ = level.into_ptr() }
         if let found = saved { return some(block_data_order(found)) }
         return none
+    }
+
+    fn look(self, dim: usize, pos: PluginBlockPos, state: u32) -> BlockLook? {
+        let lent = self.level(dim) else return none
+        let level = unsafe { level_at(lent.at) }
+        let look = block_look(level.value, pos.x, pos.y, pos.z, state)
+        unsafe { _ = level.into_ptr() }
+        return look
+    }
+
+    fn drops(self, dim: usize, pos: PluginBlockPos, state: u32, data: Tag?, tool: Tag?, by: i32?) -> List<Tag>? {
+        let lent = self.level(dim) else return none
+        var level = unsafe { level_at(lent.at) }
+        let items = block_items(mut level.value, pos.x, pos.y, pos.z, state, data, tool, by)
+        unsafe { _ = level.into_ptr() }
+        return items
     }
 
     fn section(self, dim: usize, cx: i32, sy: i32, cz: i32) -> ChunkSection? {
@@ -44034,7 +44051,7 @@ impl Network {
         }
         for w in writes {
             let dim = self.plugin_world_slot(w.world) else continue
-            self.levels[dim].queue.push(LevelEntry.Set(PluginBlock { x: w.x, y: w.y, z: w.z, state: w.state, flags: w.flags, decay_leaves: w.decay_leaves, loot: w.loot.copy(), nbt: w.nbt.copy(), biomes: w.biomes.copy(), plugin: w.plugin.copy() }))
+            self.levels[dim].queue.push(LevelEntry.Set(PluginBlock { x: w.x, y: w.y, z: w.z, state: w.state, flags: w.flags, decay_leaves: w.decay_leaves, loot: w.loot.copy(), nbt: w.nbt.copy(), biomes: w.biomes.copy(), deed: w.deed.copy(), plugin: w.plugin.copy() }))
         }
         for order in entities {
             let dim = self.plugin_world_slot(order.world) else continue
@@ -44368,6 +44385,8 @@ impl Network {
                 self.levels[d].decay_leaves(ticks, s.x, s.y, s.z, s.state)
                 self.world.random_ticks = some(ticks)
             }
+        } else if let deed = s.deed {
+            self.plugin_deed(d, s.x, s.y, s.z, deed)
         } else {
             _ = self.write_block(d, s.x, s.y, s.z, s.state, s.flags)
             self.levels[d].forget_replaced_hopper(s.x, s.y, s.z)
@@ -44376,6 +44395,52 @@ impl Network {
         self.restore_sequences(previous)
         self.levels[d].queue.generation = outer
         self.heard_now(d)
+    }
+
+    // What a plugin's call did to the block at x, y, z of the level `d` besides setting it, with what
+    // `plugin_set` lends the level for it (CAL-2839).
+    fn plugin_deed(mut self, d: usize, x: i32, y: i32, z: i32, deed: BlockDeed) {
+        if not self.levels[d].full(ChunkPos { x: x >> 4, z: z >> 4 }) { return }
+        match deed {
+            BlockDeed.Break(tool, drop, effect, experience) => {
+                break_naturally(mut self.levels[d], x, y, z, tool, drop, effect, experience)
+                self.levels[d].forget_replaced_hopper(x, y, z)
+            },
+            BlockDeed.Meal(face) => use_bone_meal(mut self.levels[d], x, y, z, face),
+            BlockDeed.Tick => tick_there(mut self.levels[d], x, y, z),
+            BlockDeed.FluidTick => tick_fluid_there(mut self.levels[d], x, y, z),
+            BlockDeed.RandomTick => {
+                if let ticks = self.world.random_ticks.take() {
+                    self.levels[d].random_tick(ticks, x, y, z)
+                    self.world.random_ticks = some(ticks)
+                }
+            },
+            BlockDeed.Event(event, data, record) => {
+                var number = data
+                if let item = record {
+                    let song = self.levels[d].jukebox_song(item) else return
+                    number = song.id
+                }
+                self.levels[d].event_at(event, x, y, z, number)
+            },
+            BlockDeed.Biome(biome) => {
+                let pos = ChunkPos { x: x >> 4, z: z >> 4 }
+                let takes: List<bool> = [true; self.biome_count()]
+                if self.levels[d].fill_biomes(pos, (x, y, z), (x, y, z), biome, takes) > 0 { self.show_biomes(d, pos) }
+            },
+            BlockDeed.Data(all) => {
+                let at = Accessor.Block(d, x, y, z)
+                let Tag.Compound(saved) = self.data_read(at) else return
+                let Tag.Compound(wanted) = all else return
+                var data = wanted.copy()
+                // Where and what it is stays as it is.
+                for key in ["id", "x", "y", "z"] {
+                    if let had = saved.find(key) { data.insert(String(key), had.copy()) }
+                }
+                if Tag.Compound(data.copy()) == Tag.Compound(saved.copy()) { return }
+                if let err(_) = self.data_write(at, Tag.Compound(data)) {}
+            },
+        }
     }
 
     fn plugin_container_loot(mut self, d: usize, x: i32, y: i32, z: i32, table: String, seed: i64) {

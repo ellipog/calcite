@@ -353,3 +353,64 @@ int32_t calcite_v1_block_decay_leaves(uint64_t ctx, uint64_t world, const uint8_
 | `state` | `u32` | 実行時のブロック状態 ID。 |
 
 成功時は 0 を返します。
+
+## block_look
+
+ブロックのバイオーム、明るさ、レッドストーン信号、気候と、ある状態がそこに置けるかどうか。呼び出し中のワールドの様子なので、その呼び出し自身がブロックに加えた変更は含みません。ブロックを読めないときは `block_get` と同じ値を返し、ワールドの上下の範囲外でも同様です。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 382 | 1.21 | region, server | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_block_look(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t state, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | ワールド。 |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | このリージョン内の位置。 |
+| `state` | `u32` | `stands` の対象となる状態。 |
+
+結果: [`layout:BlockLook`](types.md#blocklook). ブロックの様子。
+
+## block_act
+
+ゲームと同じやり方でブロックに何かをします。呼び出したステップが終わるときに、その呼び出しが置くブロックと順番どおりに行われます。`block_set` と同じ値を返し、ここにないものには `bad_argument` を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 383 | 1.21 | region, server | `world_write` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_block_act(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, const uint8_t* act_ptr, size_t act_len);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | ワールド。 |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | このリージョン内の位置。 |
+| `act` | `bytes` | `act` で内容を示す NBT compound。`break` はアイテム `tool`（省略可）でブロックを壊し、含んでいた液体を残します。`drop` が 1 ならその道具でのドロップ、`effect` が 1 ならパーティクルと音、`experience` が 1 なら経験値が出ます。`meal` は面 `face` に骨粉を使います。0 は下、1 は上、2 は北、3 は南、4 は西、5 は東です。`tick`、`random_tick`、`fluid_tick` はティックを行います。`data` はブロックエンティティのデータをすべて `data` に置き換えます。`event` はその場所でレベルイベント `event` を `data`、または音楽ディスク `record` の曲とともに表示します。`biome` はそのブロックを含む 4×4×4 ブロックを、レジストリのエントリが `biome` のバイオームにします。 |
+
+成功時は 0 を返します。
+
+## block_drops
+
+ブロックを壊さずに、壊したら何を落とすかを調べます。偶然で決まるものは毎回引き直します。ブロックを読めないときは `block_get` と同じ値、入りきらないときは `budget_exceeded`、存在しない状態には `bad_argument` を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 384 | 1.21 | region, server | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_block_drops(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t state, const uint8_t* how_ptr, size_t how_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | ワールド。 |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | このリージョン内の位置。 |
+| `state` | `u32` | ブロックの状態。 |
+| `how` | `bytes` | NBT compound。`tool` は壊すアイテム、`entity` は壊す者のハンドル、`data` はブロックエンティティのデータです。どれも省略でき、そのブロックがそこにあれば、データはそこにあるものになります。 |
+
+結果: `bytes`. `items` にアイテムが入った NBT compound。

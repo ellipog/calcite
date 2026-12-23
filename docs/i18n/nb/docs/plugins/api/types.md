@@ -750,6 +750,25 @@ En hel chunkseksjon på 16 × 16 × 16 med kjøretids-ID-er for blokktilstander 
 | `non_air` | `u32` | 16640 | Antall tilstander som ikke er luft. Ved skriving teller hosten på nytt. |
 | `reserved` | `u32` | 16644 | Null. |
 
+### BlockLook
+
+Hvordan en blokk er der den står, utenom tilstanden. 56 byte, justert til 8 byte.
+
+| Felt | Type | Forskyvning | Betydning |
+| --- | --- | --- | --- |
+| `biome` | `u64` | 0 | Biomet verdenen har for de 4 ganger 4 ganger 4 blokkene den er en av, en registeroppføring. |
+| `computed_biome` | `u64` | 8 | Biomet spillet går etter der. Nær kanten av et biom er det for noen blokker det på den andre siden, så kantene ikke blir rette. |
+| `light` | `i32` | 16 | Det sterkeste av lyset fra himmelen og fra blokker, 0 til 15, om natten som om dagen. |
+| `sky_light` | `i32` | 20 | Lyset fra himmelen. |
+| `block_light` | `i32` | 24 | Lyset fra blokker. |
+| `power` | `u32` | 28 | Redstone-signalet blokken gir mot hver side, fire bit hver: ned, opp, nord, sør, vest og øst. |
+| `around` | `u32` | 32 | Signalet blokken ved hver side gir mot denne, på samme måte. |
+| `direct_power` | `i32` | 36 | Det sterkeste signalet blokkene rundt gir den direkte. |
+| `temperature` | `f32` | 40 | Hvor varmt det er der. Det blir kaldere med høyden. |
+| `downfall` | `f32` | 44 | Hvor vått biomet er. |
+| `stands` | `u32` | 48 | 1 hvis tilstanden det ble spurt om kan stå der, ellers 0. |
+| `reserved` | `u32` | 52 | Null. |
+
 ### StageInfo
 
 Trinnet i chunkgenereringen som kallet for verdensgenerering arbeider med. 40 byte, justert til 8 byte.
