@@ -212,6 +212,8 @@ Hilos para 4 procesadores: por dimensión, 3 de generación de mundo y hasta 3 d
 
 `chunk-workers` sigue fijando los workers de generación, y los hilos de lectura y guardado lo siguen hasta 10. Las compilaciones anteriores dimensionaban sus grupos según los procesadores del host y no registran esa línea. En ellas, pon `chunk-workers` a uno menos que el límite de CPU: `CALCITE_PROPERTY_CHUNK_WORKERS=3` para 4 CPU, o `chunk-workers=3` en `calcite.properties` en un panel.
 
+Con tres procesadores o más, el servidor también reparte entre varios hilos la aparición natural, los ticks aleatorios, la lluvia y la nieve si los jugadores están lejos unos de otros, y registra `Parallel regions: on`. Para decidirlo tú, pon `parallel-regions` a `true` o `false`, o usa `CALCITE_PROPERTY_PARALLEL_REGIONS`.
+
 ### Tu propia imagen {#your-own-image}
 
 Las imágenes se basan en Debian 12 (glibc 2.36). Sobre otra imagen base, los tarballs de las versiones necesitan glibc 2.34 o posterior, libcurl y los certificados CA. [Primeros pasos](start.md#docker) tiene un `Dockerfile` que los instala.

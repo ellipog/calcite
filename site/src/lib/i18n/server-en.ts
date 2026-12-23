@@ -317,7 +317,7 @@ export const SERVER_EN: ServerDict = {
 		start: 'Installation guide',
 		warning: 'Nightly builds only. Back up your world before opening it.',
 		worlds: { title: 'Moving a vanilla world', text: 'Use a copy of your world folder. Your data packs, whitelist and server.properties work without conversion.' },
-		cores: { title: 'Multithreading', text: 'World generation, lighting and saves run on worker threads. The game simulation still ticks on one thread.' },
+		cores: { title: 'Multithreading', text: 'World generation, lighting and saves run on worker threads. So do spawning, growth and weather where players are far apart. Entities tick on one thread.' },
 		plugins: { title: 'Plugin support', text: 'Calcite loads native Calx and WebAssembly plugins, not Bukkit plugins. Try a player command with a permission check.' },
 		uptime: {
 			lead: 'On Linux and macOS, players stay connected through restarts and crashes. Windows reconnects players after a restart, but a crash stops the server.',
@@ -505,7 +505,7 @@ export const SERVER_EN: ServerDict = {
 		coversTitle: 'What the API covers',
 		coversLead: 'Each part of the API has a guide page. Native and WASM plugins call the same functions.',
 		whereTitle: 'Where code runs',
-		whereLead: 'The API separates work in one region from server-wide tasks. Simulation still runs on one thread.',
+		whereLead: 'The API separates work in one region from server-wide tasks. Entities still tick on one thread.',
 		samplesTitle: 'The five samples',
 		samplesLead: 'These were first drafted before Calx or the API existed, to find out what both would need. All five now build with the SDK, as native libraries or as WebAssembly, and Calcite tests both builds on a test server.',
 		samplesTabLabel: 'Sample plugins',

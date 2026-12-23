@@ -212,6 +212,8 @@ Tråder for 4 prosessorer: Hver dimensjon har 3 tråder for verdensgenerering, o
 
 `chunk-workers` bestemmer fortsatt antall tråder for verdensgenerering. Antall tråder for lesing og lagring av chunker følger samme verdi opp til 10. Eldre utgaver tok utgangspunkt i alle prosessorene på verten og skriver ikke denne logglinjen. Sett da `chunk-workers` til én mindre enn CPU-grensen. For fire prosessorer bruker du `CALCITE_PROPERTY_CHUNK_WORKERS=3` eller, i et panel, `chunk-workers=3` i `calcite.properties`.
 
+Med minst tre prosessorer fordeler serveren også naturlig spawning, tilfeldige tick, regn og snø på flere tråder når spillerne er langt fra hverandre, og logger `Parallel regions: on`. Vil du bestemme det selv, setter du `parallel-regions` eller `CALCITE_PROPERTY_PARALLEL_REGIONS` til `true` eller `false`.
+
 ### Ditt eget image {#your-own-image}
 
 Imagene bygger på Debian 12 (glibc 2.36). Bruker du et annet basisimage, trenger du glibc 2.34 eller nyere, libcurl og CA-sertifikater for å kjøre filene i utgivelsesarkivene. I [Kom i gang](start.md#docker) finner du en `Dockerfile` som installerer dem.

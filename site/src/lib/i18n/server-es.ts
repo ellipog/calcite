@@ -92,7 +92,7 @@ export const SERVER_ES: ServerDict = {
 		start: 'Guía de instalación',
 		warning: 'Solo hay versiones de desarrollo. Haz una copia de seguridad de tu mundo antes de abrirlo.',
 		worlds: { title: 'Migrar un mundo vanilla', text: 'Usa una copia de la carpeta del mundo. Los datapacks, la whitelist y server.properties no necesitan conversión.' },
-		cores: { title: 'Uso de varios núcleos', text: 'La generación, la iluminación y el guardado se reparten entre hilos. La simulación sigue en un solo hilo.' },
+		cores: { title: 'Uso de varios núcleos', text: 'La generación, la iluminación y el guardado se reparten entre hilos. También la aparición de mobs, el crecimiento y el clima si los jugadores están lejos entre sí. Las entidades siguen en un solo hilo.' },
 		plugins: { title: 'Plugins', text: 'Calcite carga plugins nativos de Calx y plugins WebAssembly, no de Bukkit. Prueba un comando de jugador con una comprobación de permisos.' },
 		uptime: {
 			lead: 'En Linux y macOS los jugadores siguen conectados durante reinicios y fallos. Windows los reconecta tras un reinicio, pero un fallo detiene el servidor.',
@@ -280,7 +280,7 @@ export const SERVER_ES: ServerDict = {
 		coversTitle: 'Qué cubre la API',
 		coversLead: 'Cada parte de la API tiene su página en la guía. Los plugins nativos y los WASM llaman a las mismas funciones.',
 		whereTitle: 'Dónde se ejecuta el código',
-		whereLead: 'La API separa el trabajo de una región de las tareas globales del servidor. La simulación aún se ejecuta en un solo hilo.',
+		whereLead: 'La API separa el trabajo de una región de las tareas globales del servidor. Las entidades aún se ejecutan en un solo hilo.',
 		samplesTitle: 'Los cinco ejemplos',
 		samplesLead: 'Se esbozaron antes de que existieran Calx o la API para descubrir qué necesitarían ambos. Ahora los cinco se compilan con el SDK, como bibliotecas nativas o como WebAssembly, y Calcite prueba ambas compilaciones en un servidor de pruebas.',
 		samplesTabLabel: 'Plugins de ejemplo',

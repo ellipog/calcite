@@ -212,6 +212,8 @@ Calcite はスレッドプールの大きさを、使えるプロセッサー数
 
 `chunk-workers` は引き続き生成ワーカー数を決め、チャンクの読み込みと保存のスレッドも最大 10 までそれに従います。以前のビルドはホストのプロセッサー数からプールの大きさを決めていて、この行を出しません。その場合は `chunk-workers` を CPU 制限より 1 少ない値にしてください。4 CPU なら `CALCITE_PROPERTY_CHUNK_WORKERS=3`、パネルでは `calcite.properties` に `chunk-workers=3` です。
 
+プロセッサーが 3 つ以上あれば、プレイヤー同士が離れている場所の自然スポーン、ランダムティック、雨と雪も複数のスレッドで処理し、ログに `Parallel regions: on` と出します。自分で決めるには、`parallel-regions` または `CALCITE_PROPERTY_PARALLEL_REGIONS` を `true` か `false` にしてください。
+
 ### 独自のイメージ {#your-own-image}
 
 これらのイメージは Debian 12（glibc 2.36）ベースです。別のベースイメージで動かす場合、リリースの tarball には glibc 2.34 以降、libcurl、CA 証明書が必要です。[はじめに](start.md#docker)にそれらをインストールする `Dockerfile` があります。

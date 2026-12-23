@@ -1,11 +1,11 @@
 ---
-title: Natural spawning differs between opted-in split worlds and WHOLE
+title: Natural spawning differs between worlds split by region and WHOLE
 kind: feature
 cases:
   - world:split-natural-spawning
 ---
 
-# Natural spawning differs between opted-in split worlds and WHOLE
+# Natural spawning differs between worlds split by region and WHOLE
 
 **Vanilla:** One dimension-wide spawn pass uses one random stream, and each
 spawned mob is available to later chunks in that pass.
@@ -21,6 +21,6 @@ The same layout is byte-identical across worker
 counts (D21).
 
 **Why:** [D2450](../../docs/decisions.md) permits parallel natural spawning in
-the opt-in split layout. The resulting mobs can graze or grief in different
+the split layout, and [D2607](../../docs/decisions/D2607.md) has it on by default. The resulting mobs can graze or grief in different
 places, changing terrain and which chunks are saved. The two-capture
 `src/rig/live_bot_gate.calx` harness compares these layouts.

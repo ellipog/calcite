@@ -212,6 +212,8 @@ Threads para 4 processadores: por dimensão, 3 de geração de mundo e até 3 de
 
 `chunk-workers` continua definindo os workers de geração, e as threads de leitura e salvamento o seguem até 10. Builds anteriores dimensionavam seus pools pelos processadores do host e não registram essa linha. Nelas, defina `chunk-workers` como um a menos que o limite de CPU: `CALCITE_PROPERTY_CHUNK_WORKERS=3` para 4 CPUs, ou `chunk-workers=3` no `calcite.properties` num painel.
 
+Com três processadores ou mais, o servidor também divide entre várias threads a geração natural de mobs, os ticks aleatórios, a chuva e a neve se os jogadores estiverem longe uns dos outros, e registra `Parallel regions: on`. Para decidir por conta própria, defina `parallel-regions` como `true` ou `false`, ou use `CALCITE_PROPERTY_PARALLEL_REGIONS`.
+
 ### Sua própria imagem {#your-own-image}
 
 As imagens são baseadas no Debian 12 (glibc 2.36). Em outra imagem base, os tarballs das releases precisam de glibc 2.34 ou mais recente, libcurl e os certificados CA. [Primeiros passos](start.md#docker) tem um `Dockerfile` que instala isso.

@@ -212,6 +212,8 @@ Calcite 按它可用的处理器数量设定线程池大小：默认是宿主机
 
 `chunk-workers` 仍然设定生成工作线程数，区块读取和保存线程随之变化，最多 10 个。较早的构建按宿主机的处理器数量设定线程池，也不会输出这一行。在这些构建上，请把 `chunk-workers` 设为比 CPU 限制少一：4 个 CPU 时用 `CALCITE_PROPERTY_CHUNK_WORKERS=3`，面板上则在 `calcite.properties` 中写 `chunk-workers=3`。
 
+有三个或更多处理器时，如果玩家相距较远，服务端还会用多个线程处理自然生成、随机刻以及雨雪，并在日志中输出 `Parallel regions: on`。如需自行决定，请将 `parallel-regions` 或 `CALCITE_PROPERTY_PARALLEL_REGIONS` 设为 `true` 或 `false`。
+
 ### 自建镜像 {#your-own-image}
 
 这些镜像基于 Debian 12（glibc 2.36）。如果使用其他基础镜像，发布的 tar 包需要 glibc 2.34 或更新版本、libcurl 以及 CA 证书。[快速开始](start.md#docker)中有安装它们的 `Dockerfile`。

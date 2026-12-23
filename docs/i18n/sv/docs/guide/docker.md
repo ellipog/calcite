@@ -212,6 +212,8 @@ Threads for 4 processors: per dimension 3 world generators and up to 3 chunk rea
 
 `chunk-workers` anger fortfarande arbetarna för generering, och chunkläsarna och de som sparar följer den upp till 10. Äldre byggen dimensionerade sina pooler efter värdens processorer och loggar inte den raden. På dem, sätt `chunk-workers` till en mindre än CPU-gränsen: `CALCITE_PROPERTY_CHUNK_WORKERS=3` för 4 CPU:er, eller `chunk-workers=3` i `calcite.properties` i en panel.
 
+Med minst tre processorer fördelar servern även naturlig spawning, slumpmässiga tick, regn och snö på flera trådar när spelarna är långt ifrån varandra, och loggar `Parallel regions: on`. Vill du bestämma själv sätter du `parallel-regions` eller `CALCITE_PROPERTY_PARALLEL_REGIONS` till `true` eller `false`.
+
 ### Din egen avbildning {#your-own-image}
 
 Avbildningarna bygger på Debian 12 (glibc 2.36). På en annan basavbildning behöver versionsarkiven glibc 2.34 eller senare, libcurl och CA-certifikaten. [Kom igång](start.md#docker) har en `Dockerfile` som installerar dem.
