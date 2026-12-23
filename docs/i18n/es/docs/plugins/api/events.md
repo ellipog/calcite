@@ -204,6 +204,7 @@ Un jugador usó un objeto en un bloque o hizo clic en él con la mano vacía.
 | `face` | [`enum:Face`](types.md#face) | no | La cara del bloque en la que se hizo clic. |
 | `hand` | [`enum:Hand`](types.md#hand) | no | La mano que se usó. |
 | `item` | `item` | no | El objeto de esa mano. Se omite si está vacía. Opcional. |
+| `at` | `vec3` | no | En qué parte del bloque hizo clic, como un lugar del mundo. Desde la 1.21. |
 
 ## player_interact_entity
 
@@ -218,6 +219,7 @@ Un jugador usó un objeto en una entidad o hizo clic en ella con la mano vacía.
 | `player` | [`handle:player`](README.md#handles) | no | El jugador. |
 | `entity` | [`handle:entity`](README.md#handles) | no | La entidad. |
 | `hand` | [`enum:Hand`](types.md#hand) | no | La mano que se usó. |
+| `at` | `vec3` | no | En qué parte de la entidad hizo clic, desde sus pies. Desde la 1.21. |
 
 ## block_break
 
@@ -250,6 +252,7 @@ Un jugador está colocando un bloque. Se dispara antes de que el servidor escrib
 | `pos` | `block_pos` | no | La posición donde se colocó. |
 | `state` | `u32` | sí | Su ID de estado de bloque en tiempo de ejecución. |
 | `against` | `block_pos` | no | El bloque contra el que se colocó. |
+| `hand` | [`enum:Hand`](types.md#hand) | no | La mano que sostiene el bloque. Desde la 1.21. |
 
 ## item_drop
 
@@ -836,8 +839,9 @@ El cliente pidió mover el brazo, antes de que el servidor lo procese. El paquet
 | `hand` | [`enum:Hand`](types.md#hand) | no | La mano principal. |
 | `item` | `item` | no | El objeto de la mano principal, si no está vacía. Opcional. |
 | `sneaking` | `bool` | no | Si el servidor considera que el jugador está agachado. |
-| `block` | `block_pos` | no | El bloque al que mira, si hay uno a su alcance. Opcional. |
-| `face` | [`enum:Face`](types.md#face) | no | La cara de ese bloque a la que mira. Opcional. |
+| `block` | `block_pos` | no | El bloque al que mira, si hay uno a su alcance y ninguna entidad delante. Desde la 1.21. Opcional. |
+| `face` | [`enum:Face`](types.md#face) | no | La cara de ese bloque a la que mira. Desde la 1.21. Opcional. |
+| `entity` | [`handle:entity`](README.md#handles) | no | La entidad que mira, si hay una a su alcance y ningún bloque delante. Desde la 1.21. Opcional. |
 
 ## player_slot_change
 
@@ -1068,6 +1072,9 @@ Antes de usar un objeto sin dirigir la acción a un bloque o entidad. El cliente
 | `sneaking` | `bool` | no | Si el servidor considera que el jugador está agachado. |
 | `handled` | `bool` | sí | Usa true para reemplazar el uso normal. El servidor conserva el objeto y aplica solo la recarga solicitada. |
 | `cooldown_ticks` | `i32` | sí | Para los usos reemplazados, 0 si no hay recarga o de 1 a 72000 ticks para el grupo de recarga del objeto. |
+| `block` | `block_pos` | no | El bloque a su alcance que mira, detrás de cualquier entidad. Desde la 1.21. Opcional. |
+| `face` | [`enum:Face`](types.md#face) | no | La cara de él que mira. Desde la 1.21. Opcional. |
+| `at` | `vec3` | no | A qué parte de él mira, como un lugar del mundo. Desde la 1.21. Opcional. |
 
 ## player_crafted
 
@@ -1354,6 +1361,48 @@ Un jugador hizo clic en un bloque para picarlo. Ocurre una vez por clic, antes d
 | `face` | [`enum:Face`](types.md#face) | no | La cara en la que hizo clic. |
 | `item` | `item` | no | El objeto de la mano principal. Se omite si está vacía. Opcional. |
 | `instant` | `bool` | sí | Si el bloque se rompe al instante, como la hierba, y todos en modo creativo. Ponlo en true para romper uno que no lo haría. False no tiene efecto. |
+
+## player_dig_abort
+
+Un jugador soltó un bloque a su alcance antes de romperlo, también uno que no se le dejaba picar.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 107 | 1.21 | region | no | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | El jugador. |
+| `pos` | `block_pos` | no | El bloque. |
+| `item` | `item` | no | El objeto en su mano principal; se omite si está vacía. Opcional. |
+
+## player_release_item
+
+Un jugador soltó un objeto que estaba usando, como un arco o un escudo, antes de que haga lo que hace entonces. Un objeto que se consume, como la comida, no se suelta.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 108 | 1.21 | region | no | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | El jugador. |
+| `hand` | [`enum:Hand`](types.md#hand) | no | La mano en la que está. |
+| `item` | `item` | no | El objeto. |
+| `ticks` | `i32` | no | Cuántos ticks se usó. |
+
+## player_step
+
+El paso de un jugador está a punto de hundir una placa de presión, pisotear tierra de cultivo o romper un huevo de tortuga. Si se cancela, el bloque queda como está, y por una placa sobre la que siga se vuelve a preguntar cada tick. No se avisa de un paso sobre un cable trampa.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 109 | 1.21 | region | sí | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | El jugador. |
+| `pos` | `block_pos` | no | El bloque. |
 
 ## menu_drag
 

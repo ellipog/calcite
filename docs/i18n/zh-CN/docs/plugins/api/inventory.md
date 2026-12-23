@@ -258,6 +258,24 @@ int32_t calcite_v1_player_item_lore(uint64_t ctx, uint64_t player, const uint8_t
 
 成功时返回 0。
 
+## item_parse
+
+读取以命令写法表示的物品，例如 `minecraft:stick[max_stack_size=5]`。其后的内容不会读取。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 316 | 1.21 | region, global, server | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_item_parse(uint64_t ctx, const uint8_t* text_ptr, size_t text_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `text` | `str` | 文本。 |
+
+结果： `bytes`. NBT compound：`item`，数量为一的物品堆；`read`，它占用文本的多少个 UTF-16 单元；无法读取时则为 `error`，以英文说明问题，措辞与命令相同。
+
 ## menu_info
 
 玩家打开的菜单，包含本次调用对它的更改。玩家自己的物品栏也算一个，编号为 0。

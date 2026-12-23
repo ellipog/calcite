@@ -204,6 +204,7 @@ En spiller brukte et item på en blokk eller klikket på den med tom hånd.
 | `face` | [`enum:Face`](types.md#face) | nei | Siden spilleren klikket på. |
 | `hand` | [`enum:Hand`](types.md#hand) | nei | Hånden spilleren brukte. |
 | `item` | `item` | nei | Itemet i den hånden. Utelates hvis hånden er tom. Valgfritt. |
+| `at` | `vec3` | nei | Hvor på blokken vedkommende klikket, som et sted i verdenen. Siden 1.21. |
 
 ## player_interact_entity
 
@@ -218,6 +219,7 @@ En spiller brukte et item på en entitet eller klikket på den med tom hånd.
 | `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
 | `entity` | [`handle:entity`](README.md#handles) | nei | Entiteten. |
 | `hand` | [`enum:Hand`](types.md#hand) | nei | Hånden spilleren brukte. |
+| `at` | `vec3` | nei | Hvor på entiteten vedkommende klikket, målt fra føttene dens. Siden 1.21. |
 
 ## block_break
 
@@ -250,6 +252,7 @@ En spiller er i ferd med å plassere en blokk. Hendelsen utløses før serveren 
 | `pos` | `block_pos` | nei | Hvor blokken ble plassert. |
 | `state` | `u32` | ja | Blokktilstandens kjøretids-ID. |
 | `against` | `block_pos` | nei | Blokken den ble plassert mot. |
+| `hand` | [`enum:Hand`](types.md#hand) | nei | Hånden som holder blokken. Siden 1.21. |
 
 ## item_drop
 
@@ -836,8 +839,9 @@ En klient ba om et slag. Hendelsen skjer før serveren behandler det. Pakken ang
 | `hand` | [`enum:Hand`](types.md#hand) | nei | Hovedhånden. |
 | `item` | `item` | nei | Stabelen i hovedhånden. Utelates hvis hånden er tom. Valgfritt. |
 | `sneaking` | `bool` | nei | Om serveren oppfatter at spilleren sniker. |
-| `block` | `block_pos` | nei | Blokken spilleren ser på, hvis en er innen rekkevidde. Valgfritt. |
-| `face` | [`enum:Face`](types.md#face) | nei | Siden av den spilleren ser på. Valgfritt. |
+| `block` | `block_pos` | nei | Blokken spilleren ser på, hvis en er innen rekkevidde og ingen entitet er foran den. Siden 1.21. Valgfritt. |
+| `face` | [`enum:Face`](types.md#face) | nei | Siden av den spilleren ser på. Siden 1.21. Valgfritt. |
+| `entity` | [`handle:entity`](README.md#handles) | nei | Entiteten vedkommende ser på, hvis en er innen rekkevidde og ingen blokk er foran den. Siden 1.21. Valgfritt. |
 
 ## player_slot_change
 
@@ -1068,6 +1072,9 @@ Før en spiller bruker et item uten å sikte handlingen mot en blokk eller en en
 | `sneaking` | `bool` | nei | Om serveren oppfatter at spilleren sniker. |
 | `handled` | `bool` | ja | Sett true for å erstatte vanlig bruk. Serveren beholder itemet og bruker bare den angitte ventetiden. |
 | `cooldown_ticks` | `i32` | ja | Ved erstattet bruk betyr 0 ingen ventetid og 1 til 72000 antall tick for itemets vanlige gruppe. |
+| `block` | `block_pos` | nei | Blokken innen rekkevidde som vedkommende ser på, bak en eventuell entitet. Siden 1.21. Valgfritt. |
+| `face` | [`enum:Face`](types.md#face) | nei | Siden av den som vedkommende ser på. Siden 1.21. Valgfritt. |
+| `at` | `vec3` | nei | Hvor på den vedkommende ser, som et sted i verdenen. Siden 1.21. Valgfritt. |
 
 ## player_crafted
 
@@ -1354,6 +1361,48 @@ En spiller klikket på en blokk for å grave den. Skjer én gang per klikk, før
 | `face` | [`enum:Face`](types.md#face) | nei | Siden spilleren klikket på. |
 | `item` | `item` | nei | Itemet i hovedhånden. Utelates hvis hånden er tom. Valgfritt. |
 | `instant` | `bool` | ja | Om blokken knuses med en gang, slik gress gjør, og alle blokker i kreativ modus. Sett den til true for å knuse en som ellers ikke ville gjort det. False har ingen virkning. |
+
+## player_dig_abort
+
+En spiller slapp en blokk innen rekkevidde før den ble ødelagt, også en som spilleren ikke fikk grave i.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 107 | 1.21 | region | nei | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
+| `pos` | `block_pos` | nei | Blokken. |
+| `item` | `item` | nei | Gjenstanden i hovedhånden, utelatt hvis den er tom. Valgfritt. |
+
+## player_release_item
+
+En spiller slapp en gjenstand vedkommende brukte, som en bue eller et skjold, før den gjør det den gjør da. En gjenstand som brukes opp, som mat, slippes ikke.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 108 | 1.21 | region | nei | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
+| `hand` | [`enum:Hand`](types.md#hand) | nei | Hånden den er i. |
+| `item` | `item` | nei | Gjenstanden. |
+| `ticks` | `i32` | nei | Hvor mange ticks den ble brukt. |
+
+## player_step
+
+En spillers skritt er i ferd med å trykke ned en trykkplate, tråkke ned dyrket jord eller knuse et skilpaddeegg. Avbrytes hendelsen, blir blokken som den er, og for en plate spilleren blir stående på, kommer spørsmålet igjen hvert tick. Et skritt på en snubletråd meldes ikke.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 109 | 1.21 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
+| `pos` | `block_pos` | nei | Blokken. |
 
 ## menu_drag
 
