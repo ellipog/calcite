@@ -53,7 +53,7 @@ Ett program som laddats upp utan sin körbit får tillbaka den innan omstarten s
 | `EPERM` | En säkerhetspolicy som SELinux, AppArmor eller en containers seccomp-profil, eller filens attribut, förbjuder att den körs |
 | `ETXTBSY` | Filen är fortfarande öppen för skrivning, som under en uppladdning |
 
-Om barnet avslutas, eller inte säger att det kör inom 60 sekunder, efter att det fått klartecken, tar den gamla servern tillbaka servern: den dödar barnet, tar tillbaka världens lås, lyssnar igen och startar RCON och query-lyssnaren igen. Hanteringsservern förblir av till nästa omstart. Spelarnas anslutningar hade redan gått vidare i barnet, och den gamla servern kan inte fortsätta därifrån, så de stängs och spelarna kan ansluta igen direkt. När supervisorn håller anslutningarna ([Spelare genom en krasch](#players-through-a-crash)) stängs de inte: den håller spelarna som genom en krasch, och den gamla servern konfigurerar dem igen och loggar in dem. Konsolen säger varför på en rad som börjar med `**** RESTART FAILED after the new process took over`.
+Om barnet avslutas, eller inte säger att det kör inom 60 sekunder, efter att det fått klartecken, tar den gamla servern tillbaka servern: den dödar barnet, tar tillbaka världens lås, lyssnar igen och startar RCON och query-lyssnaren igen. Hanteringsservern förblir av till nästa omstart. Spelarnas anslutningar hade redan gått vidare i barnet, och den gamla servern kan inte fortsätta därifrån, så de stängs och spelarna kan ansluta igen direkt. När supervisorn håller anslutningarna ([Spelare genom en krasch](#players-through-a-crash)) stängs de inte: den håller spelarna som genom en krasch, och den gamla servern konfigurerar dem igen och loggar in dem. Bara anslutningarna för spelare vars protokollversion en plugin översätter stängs. Konsolen säger varför på en rad som börjar med `**** RESTART FAILED after the new process took over`.
 
 När den gamla servern släppt taget avslutas den antingen eller, om den är den process som det som startade Calcite väntar på, blir en hållare (nedan). Den nya processen fortsätter skriva samma `logs/latest.log`. Ett nytt bygge som kraschar efter att det sagt att det kör är en krasch som vilken annan som helst: se [Spelare genom en krasch](#players-through-a-crash).
 
@@ -473,6 +473,7 @@ Vissa anslutningar kan inte hållas, eftersom klienten är mitt i något som int
 | I spelet | Hålls, och loggas sedan in igen |
 | Loggar in eller konfigureras, servern har inte svarat än | Lämnas till den nya servern som en ny anslutning |
 | Loggar in eller konfigureras, servern har svarat | Får `crash-message-rejoin` och stängs. Spelaren kan ansluta igen direkt |
+| Genom en plugin som översätter klientens protokollversion, servern har svarat | Stängs utan meddelande, eftersom supervisorn inte känner till den versionens paket. Spelaren kan ansluta igen direkt |
 | Ping från serverlistan | Besvaras med den senaste status som servern skickade medan ingen server är igång |
 | Ansluter medan ingen server är igång | Väntar, på klientens inloggningsskärm, tills servern är igång |
 
@@ -480,7 +481,7 @@ Om servern kraschar `crash-loop-limit` gånger och lämnas stoppad får alla som
 
 Ett häng räknas också som en krasch. Hängskyddet dödar en server som hänger sig efter `crash-hang-seconds`, 25 som standard. Klienterna har inte hört något från servern på så lång tid, och ger upp efter 30 sekunder, så håll det under 28.
 
-Om en hot restarts nya process dör efter att den tagit över spelarna håller supervisorn dem på samma sätt, och den gamla servern, som tar tillbaka servern, konfigurerar dem igen och loggar in dem.
+Om en hot restarts nya process dör efter att den tagit över spelarna håller supervisorn dem på samma sätt, och den gamla servern, som tar tillbaka servern, konfigurerar dem igen och loggar in dem. Spelare vars protokollversion en plugin översätter kopplas från även här.
 
 ### Kraschloopar {#crash-loops}
 

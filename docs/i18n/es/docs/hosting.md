@@ -53,7 +53,7 @@ Un programa subido sin permiso de ejecución lo recupera antes de que el reinici
 | `EPERM` | Una política de seguridad como SELinux, AppArmor o el perfil seccomp de un contenedor, o los atributos del archivo, impiden ejecutarlo |
 | `ETXTBSY` | El archivo aún está abierto para escritura, como durante una subida |
 
-Si el hijo termina, o no confirma que está en marcha en 60 segundos después de recibir el relevo, el servidor antiguo retoma el servidor: mata al hijo, recupera el bloqueo del mundo, vuelve a escuchar y reinicia RCON y el puerto de query. El servidor de gestión permanece apagado hasta el siguiente reinicio. Como las conexiones de los jugadores ya habían avanzado en el hijo y el servidor antiguo no puede retomar desde ahí, se cierran y los jugadores pueden reconectarse de inmediato. Con el supervisor manteniendo las conexiones ([Jugadores ante un fallo](#players-through-a-crash)), no se cierran: el supervisor retiene a los jugadores igual que ante un fallo, y el servidor antiguo vuelve a configurarlos e iniciar su sesión. La consola indica el motivo en una línea que empieza por `**** RESTART FAILED after the new process took over`.
+Si el hijo termina, o no confirma que está en marcha en 60 segundos después de recibir el relevo, el servidor antiguo retoma el servidor: mata al hijo, recupera el bloqueo del mundo, vuelve a escuchar y reinicia RCON y el puerto de query. El servidor de gestión permanece apagado hasta el siguiente reinicio. Como las conexiones de los jugadores ya habían avanzado en el hijo y el servidor antiguo no puede retomar desde ahí, se cierran y los jugadores pueden reconectarse de inmediato. Con el supervisor manteniendo las conexiones ([Jugadores ante un fallo](#players-through-a-crash)), no se cierran: el supervisor retiene a los jugadores igual que ante un fallo, y el servidor antiguo vuelve a configurarlos e iniciar su sesión. Solo se cierran las de los jugadores cuya versión del protocolo traduce un plugin. La consola indica el motivo en una línea que empieza por `**** RESTART FAILED after the new process took over`.
 
 Después de soltar el control, el servidor antiguo termina o, si es el proceso al que espera lo que inició Calcite, se convierte en un retenedor (ver abajo). El proceso nuevo sigue escribiendo en el mismo `logs/latest.log`. Una compilación nueva que falla después de confirmar que está en marcha es un fallo como cualquier otro: consulta [Jugadores ante un fallo](#players-through-a-crash).
 
@@ -473,6 +473,7 @@ Algunas conexiones no se pueden retener porque el cliente está a mitad de un pr
 | En partida | Retenida y reconectada de nuevo |
 | Iniciando sesión o configurando, sin respuesta aún del servidor | Entregada al servidor nuevo como conexión nueva |
 | Iniciando sesión o configurando, con respuesta ya enviada | Se le muestra `crash-message-rejoin` y se cierra. El jugador puede volver a entrar de inmediato |
+| A través de un plugin que traduce la versión del protocolo del cliente, con respuesta ya enviada | Se cierra sin mensaje, porque el supervisor no conoce los paquetes de esa versión. El jugador puede volver a entrar de inmediato |
 | Ping de lista de servidores | Respondido con el último estado enviado por el servidor mientras no hay servidor activo |
 | Conectándose mientras no hay servidor activo | Espera en la pantalla de inicio de sesión del cliente hasta que arranque el servidor |
 
@@ -480,7 +481,7 @@ Si el servidor falla `crash-loop-limit` veces y queda detenido, todos los reteni
 
 Un bloqueo también cuenta como fallo. El detector de bloqueos mata un servidor colgado tras `crash-hang-seconds`, 25 por defecto. Los clientes llevan ese tiempo sin noticias del servidor y se desconectan a los 30 segundos, así que mantenlo por debajo de 28.
 
-Si el proceso nuevo de un reinicio en caliente muere tras haber tomado el relevo de los jugadores, el supervisor los retiene de la misma forma, y el servidor antiguo, al retomar el servicio, los reconfigura e inicia su sesión.
+Si el proceso nuevo de un reinicio en caliente muere tras haber tomado el relevo de los jugadores, el supervisor los retiene de la misma forma, y el servidor antiguo, al retomar el servicio, los reconfigura e inicia su sesión. Los jugadores cuya versión del protocolo traduce un plugin se desconectan también en este caso.
 
 ### Bucles de fallos {#crash-loops}
 
