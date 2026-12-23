@@ -758,6 +758,9 @@ A hot restart carried a player over into this process. It comes in place of `pla
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | no | The player. |
 | `how` | [`enum:Adoption`](types.md#adoption) | no | How they came over. |
+| `connection` | [`handle:connection`](README.md#handles) | no | Their connection. |
+| `address` | `str` | no | The client's address, or the forwarded one behind a proxy. |
+| `transferred` | `bool` | no | Whether it came by a transfer. |
 
 ## player_move
 

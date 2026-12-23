@@ -758,6 +758,9 @@ En spiller ble overført til denne prosessen ved hot restart. Hendelsen erstatte
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
 | `how` | [`enum:Adoption`](types.md#adoption) | nei | Hvordan spilleren ble overført. |
+| `connection` | [`handle:connection`](README.md#handles) | nei | Tilkoblingen. |
+| `address` | `str` | nei | Klientens adresse, eller den videresendte adressen bak en proxy. |
+| `transferred` | `bool` | nei | Om klienten kom via en overføring. |
 
 ## player_move
 

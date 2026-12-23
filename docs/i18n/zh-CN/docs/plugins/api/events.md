@@ -758,6 +758,9 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
 | `how` | [`enum:Adoption`](types.md#adoption) | 否 | 交接方式。 |
+| `connection` | [`handle:connection`](README.md#handles) | 否 | 连接。 |
+| `address` | `str` | 否 | 客户端地址；使用代理时为转发的地址。 |
+| `transferred` | `bool` | 否 | 连接是否来自服务器转移。 |
 
 ## player_move
 

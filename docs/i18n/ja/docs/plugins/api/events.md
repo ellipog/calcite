@@ -758,6 +758,9 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | いいえ | プレイヤー。 |
 | `how` | [`enum:Adoption`](types.md#adoption) | いいえ | 引き継がれた方法。 |
+| `connection` | [`handle:connection`](README.md#handles) | いいえ | 接続。 |
+| `address` | `str` | いいえ | クライアントのアドレス。プロキシ経由では転送されたアドレス。 |
+| `transferred` | `bool` | いいえ | 転送による接続かどうか。 |
 
 ## player_move
 

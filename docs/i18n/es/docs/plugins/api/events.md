@@ -758,6 +758,9 @@ Un reinicio en caliente traspasó un jugador a este proceso. Este evento sustitu
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | no | El jugador. |
 | `how` | [`enum:Adoption`](types.md#adoption) | no | Cómo se realizó el traspaso. |
+| `connection` | [`handle:connection`](README.md#handles) | no | La conexión. |
+| `address` | `str` | no | La dirección del cliente, o la que reenvió el proxy. |
+| `transferred` | `bool` | no | Si la conexión se inició por una transferencia. |
 
 ## player_move
 

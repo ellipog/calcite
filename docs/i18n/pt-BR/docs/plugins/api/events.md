@@ -758,6 +758,9 @@ Uma reinicialização a quente transferiu um jogador para este processo. Este ev
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | não | O jogador. |
 | `how` | [`enum:Adoption`](types.md#adoption) | não | Como ocorreu a transferência. |
+| `connection` | [`handle:connection`](README.md#handles) | não | A conexão. |
+| `address` | `str` | não | O endereço do cliente, ou o encaminhado pelo proxy. |
+| `transferred` | `bool` | não | Se a conexão veio de uma transferência. |
 
 ## player_move
 

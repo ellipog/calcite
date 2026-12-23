@@ -758,6 +758,9 @@ En hot restart förde över en spelare till den här processen. Den kommer i st�
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
 | `how` | [`enum:Adoption`](types.md#adoption) | nej | Hur spelaren kom över. |
+| `connection` | [`handle:connection`](README.md#handles) | nej | Anslutningen. |
+| `address` | `str` | nej | Klientens adress, eller den vidarebefordrade bakom en proxy. |
+| `transferred` | `bool` | nej | Om den kom genom en överföring. |
 
 ## player_move
 
