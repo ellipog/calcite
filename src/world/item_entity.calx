@@ -36,7 +36,7 @@ import world.menu.{is_bundle_item}
 import world.inside.{Acted, BlockEffect, CLEAR_FREEZE, Collector, EXTINGUISH, FIRE_IGNITE, FREEZE, LAVA_IGNITE, Gateways, Inside, Movement, Rain, Told, Touched, bubble_open_above, fluid_effects, inside_told_for, touch_block_with}
 import world.pos.{BlockPos}
 import world.event_source.{EventSource}
-import world.movement.{MovementStates}
+import world.movement.{MovementStates, cut_tiny}
 import worldgen.facts.{Facts}
 
 /// How many ticks an item lasts, `LIFETIME`.
@@ -86,6 +86,18 @@ pub struct ItemEntity {
     old_vy: f64 = 0.0
     old_vz: f64 = 0.0
     pub resting_air_fast: bool = false
+}
+
+// Whether all the tick of an item at `x`, `z` moving by `vx`, `vz` asks of the chunk cache is asked
+// now, `look_about`: a block about where it is and where it goes, as `BlockCollisions` goes over them.
+fn look_along<B: CollisionBlocks>(blocks: B, x: f64, z: f64, vx: f64, vz: f64) -> bool {
+    let (nx, nz) = (x + vx, z + vz)
+    let reach = 0.125 + 1.0e-5
+    let x0 = i32.saturate((x.min(nx) - reach).floor() - 1.0)
+    let x1 = i32.saturate((x.max(nx) + reach).floor() + 1.0)
+    let z0 = i32.saturate((z.min(nz) - reach).floor() - 1.0)
+    let z1 = i32.saturate((z.max(nz) + reach).floor() + 1.0)
+    return blocks.look_about(x0, z0, x1, z1)
 }
 
 impl ItemEntity {
@@ -249,7 +261,10 @@ impl ItemEntity {
                 none => true,
                 some((bw, bn, be, bs)) => x >= bw + 2.0 and x <= be - 2.0 and z >= bn + 2.0 and z <= bs - 2.0,
             }
-            if border_ok and self.body.on_ground and self.body.fall == 0.0 and not self.body.no_physics and ovy <= 0.0 and ovy >= -0.2 {
+            // Its fluids and its collisions look at the chunks a block about it before anything loads
+            // them, so its tick leaves no ticket on its own (CAL-3031).
+            let looked = border_ok and look_along(blocks, x, z, ovx, ovz)
+            if looked and self.body.on_ground and self.body.fall == 0.0 and not self.body.no_physics and ovy <= 0.0 and ovy >= -0.2 {
                 let bx = i32.saturate(x.floor())
                 let by = i32.saturate(y.floor())
                 let bz = i32.saturate(z.floor())
@@ -257,15 +272,18 @@ impl ItemEntity {
                 let max_x = f64(bx + 1) - 0.125 - 1.0e-6
                 let min_z = f64(bz) + 0.125 + 1.0e-6
                 let max_z = f64(bz + 1) - 0.125 - 1.0e-6
-                let nx = x + ovx
-                let nz = z + ovz
+                // It meets the block it's on, so less than 1.0E-7 along x or z is nothing (CAL-3027).
+                let mx = cut_tiny(ovx)
+                let mz = cut_tiny(ovz)
+                let nx = x + mx
+                let nz = z + mz
                 let step4 = not resting_skip_move
                 let stay_in_cell = not step4 or (nx > min_x and nx < max_x and nz > min_z and nz < max_z)
-                if y == f64(by) and x > min_x and x < max_x and z > min_z and z < max_z and stay_in_cell and self.body.support == some((bx, by - 1, bz)) and self.body.last_moves_in_cell(bx, by, bz) {
+                if y == f64(by) and x > min_x and x < max_x and z > min_z and z < max_z and stay_in_cell and self.body.support == some((bx, by - 1, bz)) and self.body.last_moves_still(bx, by, bz) {
                     if blocks.collision_state(bx, by, bz) == some(0u32) {
                         if let bst = blocks.collision_state(bx, by - 1, bz) {
                             let bblk = f.block(bst)
-                            if f.collision_full_block(bst) and not f.is_air(bst) and not f.is_liquid(bst) and not f.in_tag(bst, "minecraft:fire") and t.is_plain_step(bblk) and m.bounce(bblk) == 0.0f32 and m.speed_factor(bblk) == 1.0f32 {
+                            if f.collision_full_block(bst) and not f.stands_out(bst) and not f.is_air(bst) and not f.is_liquid(bst) and not f.in_tag(bst, "minecraft:fire") and t.is_plain_step(bblk) and m.bounce(bblk) == 0.0f32 and m.speed_factor(bblk) == 1.0f32 and not blocks.reached_into(f, bx - 1, by - 1, bz - 1, bx + 1, by + 1, bz + 1) {
                                 self.body.count_down_unhurt()
                                 self.body.xo = x
                                 self.body.yo = y
@@ -282,7 +300,7 @@ impl ItemEntity {
                                 if not step4 {
                                     self.body.vy = next_vy
                                 } else {
-                                    let moved_xz = ovx * ovx + ovz * ovz > 1.0e-7
+                                    let moved_xz = mx * mx + mz * mz > 1.0e-7
                                     let fx = if moved_xz { nx } else { x }
                                     let fz = if moved_xz { nz } else { z }
                                     self.body.x = fx
@@ -309,7 +327,7 @@ impl ItemEntity {
                         }
                     }
                 }
-            } else if border_ok and not resting_skip_move {
+            } else if looked and not resting_skip_move {
                 let vy1 = ovy - 0.04
                 if ovx.abs() <= 1.5 and vy1.abs() <= 2.5 and ovz.abs() <= 1.5 {
                     let nx = x + ovx
@@ -317,7 +335,7 @@ impl ItemEntity {
                     let nz = z + ovz
                     let bx0 = i32.saturate(((if x < nx { x } else { nx }) - 0.125 - 1.0e-5).floor())
                     let bx1 = i32.saturate(((if x > nx { x } else { nx }) + 0.125 + 1.0e-5).floor())
-                    let by0 = i32.saturate((if ny < y { ny - 1.0e-7 } else { y }).floor())
+                    let by0 = i32.saturate(((if ny < y { ny } else { y }) - 1.0e-7).floor())
                     let by1 = i32.saturate(((if y > ny { y } else { ny }) + 0.25 + 1.0e-5).floor())
                     let bz0 = i32.saturate(((if z < nz { z } else { nz }) - 0.125 - 1.0e-5).floor())
                     let bz1 = i32.saturate(((if z > nz { z } else { nz }) + 0.125 + 1.0e-5).floor())
@@ -351,7 +369,21 @@ impl ItemEntity {
                         }
                         iy += 1
                     }
-                    if all_air {
+                    // A fence or a wall under what it goes through stands up into it (CAL-3045).
+                    var uz = bz0
+                    while all_air and uz <= bz1 {
+                        for ux in bx0..=bx1 {
+                            if let under = blocks.collision_state(ux, by0 - 1, uz) {
+                                if under == 0u32 or not f.stands_out(under) {
+                                    continue
+                                }
+                            }
+                            all_air = false
+                            break
+                        }
+                        uz += 1
+                    }
+                    if all_air and not blocks.reached_into(f, bx0 - 1, by0 - 1, bz0 - 1, bx1 + 1, by1 + 1, bz1 + 1) {
                         self.body.count_down_unhurt()
                         self.body.xo = x
                         self.body.yo = y
@@ -404,13 +436,14 @@ impl ItemEntity {
                 }
                 // Buried inside a full non-liquid solid block (e.g., sand fell on top of an item):
                 // skip fluid scans, VoxelShape collider tests, and no-op block-effect scans.
-                if not self.body.on_ground {
+                // Pushed out at up to 0.3 a tick, the rest of its motion cut to 0.75.
+                if not self.body.on_ground and ovx.abs() <= 0.6 and ovz.abs() <= 0.6 {
                     let bx = i32.saturate(x.floor())
                     let by = i32.saturate(y.floor())
                     let bz = i32.saturate(z.floor())
                     if x > f64(bx) + 0.125 + 1.0e-5 and x < f64(bx + 1) - 0.125 - 1.0e-5 and y > f64(by) + 1.0e-5 and y + 0.25 < f64(by + 1) - 1.0e-5 and z > f64(bz) + 0.125 + 1.0e-5 and z < f64(bz + 1) - 0.125 - 1.0e-5 {
                         if let cur_st = blocks.collision_state(bx, by, bz) {
-                            if cur_st != 0u32 and f.collision_full_block(cur_st) and not f.is_air(cur_st) and not f.is_liquid(cur_st) {
+                            if cur_st != 0u32 and f.collision_full_block(cur_st) and not f.is_air(cur_st) and not f.is_liquid(cur_st) and blocks.look_about(bx - 2, bz - 2, bx + 2, bz + 2) {
                                 self.body.count_down_unhurt()
                                 self.body.xo = x
                                 self.body.yo = y
