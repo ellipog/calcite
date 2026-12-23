@@ -1,0 +1,132 @@
+/// CAL-2821: a player whom a hot restart keeps is still one who connected where they did. A plugin
+/// reads the same host, typed host, port and protocol version of their connection as before it, and a
+/// later restart that sends players back by transfer sends them there.
+module test.cal_2821
+
+import plugin.loader.{Notice}
+import protocol.codec.{Codec}
+import protocol.common.{ClientboundTransfer}
+import protocol.chat.{ServerboundChatCommand}
+import protocol.state.{State}
+import protocol.wire.{Reader}
+import server.handoff.{Received, from_blob}
+import std.env.{os}
+import std.fs.{remove_dir_all, temp_dir}
+import std.time.{Instant}
+import test.support.hostile.{Client, Rig, packet, stopped}
+import test.support.plugin_fixture.{build_plugin, carried_server}
+
+const ASKER: str = #"
+import calcite.{LOG_LEVEL_INFO, RegionCtx}
+import calcite.attrs.{command, plugin}
+import calcite.kit.{Source, Text, from_bytes}
+import std.nbt.{Tag}
+
+@plugin(id: "asker", api: "1.20")
+pub struct Asker {
+    hosts: Hosts
+}
+
+@command("hosts")
+pub fn hosts(ctx: RegionCtx, src: Source) -> Text ! Text {
+    let me = src.player() else fail Text.plain("players only")
+    let ok(Tag.Compound(m)) = from_bytes(try ctx.connection_info(try ctx.player_connection(me))) else fail Text.plain("no compound")
+    var said = List<String>()
+    for key in ["host", "typed_host", "port", "protocol"] {
+        let tag = if let v = m.find(String(key)) { v.copy() } else { Tag.String("missing") }
+        said.push(match tag {
+            Tag.String(s) => s.copy(),
+            Tag.Int(n) => "{n}",
+            _ => String("another kind"),
+        })
+    }
+    try ctx.log(LOG_LEVEL_INFO, said.join(" "))
+    return Text.plain("done")
+}
+"#
+
+fn served(dir: String, now: u64, wipe: bool) -> Rig {
+    var rig = carried_server(dir.copy(), ["asker"], none, wipe: wipe)
+    rig.server.set_restart_secret_path("{dir}/restart.secret")
+    rig.now = now
+    rig.console("gamerule spawn_mobs false")
+    return rig
+}
+
+// What the plugin reads of the connection of the client at `at`.
+fn hosts(rig: mut Rig, at: usize) -> List<String> {
+    rig.send(at, packet(ServerboundChatCommand { command: "asker:hosts" }, State.Play))
+    rig.tick_n(3)
+    var out = List<String>()
+    let d = mut rig.server.driver.value else panic("no plugins")
+    for n in d.host.take_notices() {
+        if let Notice.Log(_, _, text) = n { out.push(text.copy()) }
+        if let Notice.Faulted(f) = n { panic("a plugin fault in {f.handler}: {f.message}") }
+    }
+    return out
+}
+
+// `old` stopped, and a server on its world that has its players, whose clients go on as they were.
+fn restarted(dir: String, old: own Rig) -> Rig {
+    var before = old
+    let blob = before.server.handed(before.net, -1, before.port, none, 0, before.now).to_blob()
+    let Received.Handed(read) = from_blob(blob) else panic("the handoff doesn't read")
+    var handed = read
+    stopped(mut before)
+    if let d = mut before.server.driver.value { d.host.shutdown() }
+    var rig = served(dir, before.now, false)
+    rig.server.continue_counts(handed)
+    for p in mut handed.players {
+        let (conn, socket) = rig.net.pair()!
+        p.socket = socket
+        rig.clients.push(Client { conn: conn, codec: Codec.new(), closed: false, state: State.Play, name: p.profile.name.copy() })
+    }
+    rig.server.stage_handed(handed.players, rig.now)
+    let start = unsafe { Instant.now() }
+    while not rig.server.staged_ready() {
+        assert(unsafe { Instant.now() }.secs_since(start) < 60.0, "the players weren't staged")
+        rig.wait_step()
+    }
+    assert(rig.server.adopt_handed(rig.net, handed.players, [], rig.now) == handed.players.len(), "the players weren't taken over")
+    rig.settle()
+    rig.tick_n(5)
+    return rig
+}
+
+pub fn main() {
+    // Net.pair is Unix-only, and so is a hot restart.
+    if os() == "windows" { return }
+    let dir = temp_dir()!
+    assert(build_plugin(dir.copy(), "asker", String(ASKER), "\"commands\", \"events\"", false, "1.20"), "building the plugin needs calx")
+    var rig = served(dir.copy(), 0, true)
+    // Steve typed play.example.com, whose SRV record sent them to node1.
+    let steve = rig.configure("Steve", host: "node1.example.com?_o=play.example.com%3A25565")
+    rig.finish_join(steve)
+    rig.tick_n(3)
+    let said: List<String> = ["node1.example.com play.example.com 25565 779"]
+    let first = hosts(mut rig, steve)
+    assert(first == said, "as they joined: {first}")
+
+    // Twice, as the second restart hands on what the first did.
+    for round in 1..3 {
+        rig = restarted(dir.copy(), rig)
+        let kept = hosts(mut rig, 0)
+        assert(kept == said, "after hot restart {round}: {kept}")
+    }
+
+    rig.server.set_restart_transfer_address(" ")
+    rig.clients[0].play_bytes = some(List<(i32, List<u8>)>())
+    let sent = rig.server.send_restart_transfers("a test")
+    rig.settle()
+    var sent_to = List<String>()
+    for (kind, body) in rig.clients[0].play_bytes.take() ?? List<(i32, List<u8>)>() {
+        if kind != ClientboundTransfer.id(State.Play) { continue }
+        var r = Reader.new(body.copy())
+        let t = ClientboundTransfer.read(mut r)!
+        sent_to.push("{t.host}:{t.port}")
+    }
+    assert(sent == 1 and sent_to == ["node1.example.com:25565"], "{sent} sent back, to {sent_to}")
+    if let d = mut rig.server.driver.value { d.host.shutdown() }
+    remove_dir_all(dir)!
+    println("ok")
+}
