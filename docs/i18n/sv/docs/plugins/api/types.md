@@ -602,6 +602,49 @@ Hur mycket `hide-ores-raycast` visar en spelare, för `player_set_visibility_pro
 | `ordinary` | 0 | Operatörens inställningar. |
 | `strict_rays` | 1 | Linjerna dras från där spelarens ögon är, inte från där de snart kommer att vara. |
 
+### WorldFlag
+
+Vad som gäller i en värld, som bitarna i `WorldState.flags`. En bitmängd.
+
+| Värde | Nummer | Betydelse |
+| --- | --- | --- |
+| `raining` | 1 | Det regnar, så som `weather_change` anger det. Spelarna ser regnet tillta under ungefär fem sekunder. |
+| `thundering` | 2 | Åskan är på, så som `weather_change` anger det. Den syns bara medan det också regnar. |
+| `has_weather` | 4 | Världen kan ha väder. Utan den här biten varken regnar eller åskar det. |
+| `has_clock` | 8 | Världen har en klocka som tiden följer. |
+| `fixed_time` | 16 | Världens typ håller himlen vid en och samma tid, som Nethers och Ends gör. Ends klocka går ändå. |
+| `time_running` | 32 | Klockan går: den är inte pausad och spelregeln `advance_time` är på. `/tick freeze` räknas inte, även om klockan står stilla då. |
+| `hardcore` | 64 | Serverns värld är i hardcoreläge. |
+| `pvp` | 128 | Spelare kan skada varandra. |
+| `spawning` | 256 | Mobbar dyker upp av sig själva. |
+
+### WorldStateField
+
+Vad en `world_state_change`-händelse gäller, och därmed vad dess `before` och `after` innehåller. Senare versioner kan lägga till fler.
+
+| Värde | Nummer | Betydelse |
+| --- | --- | --- |
+| `time` | 0 | `WorldState.time`, flyttad på annat sätt än att tiden går. |
+| `weather` | 1 | Bitarna `raining` och `thundering` från `WorldFlag`: 0 klart, 1 regn, 3 åska, 2 åska utan regn, som spelarna ser som klart. |
+| `difficulty` | 2 | `WorldState.difficulty`. |
+| `pvp` | 3 | Om spelare kan skada varandra, 0 eller 1. |
+| `spawning` | 4 | Om mobbar dyker upp av sig själva, 0 eller 1. |
+| `time_running` | 5 | Om klockan går, 0 eller 1, vilket `/tick freeze` inte ändrar. |
+
+### StateCause
+
+Vad som ändrade en världs tillstånd eller en spelregel. Senare versioner kan lägga till fler.
+
+| Värde | Nummer | Betydelse |
+| --- | --- | --- |
+| `command` | 0 | Ett kommando, oavsett vem som körde det. |
+| `sleep` | 1 | Spelare sov genom natten. |
+| `cycle` | 2 | Vädrets egen cykel. |
+| `plugin` | 3 | Ett `world_set_*`-anrop från en plugin. |
+| `client` | 4 | En operatör, från menyerna i sitt spel. |
+| `management` | 5 | Hanteringsservern. |
+| `test` | 6 | Ett speltests miljö. |
+
 ### DataFolderKind
 
 Vad en sökväg i pluginens datamapp är.
@@ -1102,6 +1145,21 @@ Vad ett plugins kod får använda på den här servern. 16 byte, justerat till 8
 | --- | --- | --- | --- |
 | `memory_bytes` | `u64` | 0 | Hur mycket minne det får ha, i byte. Behöver det mer stoppas det. |
 | `stack_bytes` | `u64` | 8 | Hur mycket av stacken ett anrop får använda, i byte, 0 för ett native plugin, vars anrop använder serverns egen. Ett anrop som går djupare stoppas. |
+
+### WorldState
+
+Tiden, vädret och inställningarna i en inläst värld. 48 byte, justerat till 8.
+
+| Fält | Typ | Förskjutning | Betydelse |
+| --- | --- | --- | --- |
+| `time` | `i64` | 0 | Hur många tick klockan har gått, 0 utan klocka. |
+| `day` | `i64` | 8 | Antalet dagar i `time`, 0 där `day_length` är 0. |
+| `dimension_type` | `u64` | 16 | `registry_entry`-handtaget för dess dimensionstyp. |
+| `day_length` | `u32` | 24 | Antalet tick på en dag på dess klocka, 24000 för vanillas klocka i Övervärlden, 0 för en klocka utan dagar. |
+| `moon_phase` | `u32` | 28 | 0 fullmåne, 1 avtagande måne, 2 sista kvarteret, 3 avtagande månskära, 4 nymåne, 5 tilltagande månskära, 6 första kvarteret, 7 tilltagande måne. |
+| `difficulty` | `u32` | 32 | 0 fredligt, 1 lätt, 2 normalt, 3 svårt. |
+| `flags` | `u32` | 36 | Bitar från `WorldFlag`. |
+| `reserved` | `u32[2]` | 40 | Noll. |
 
 ### DataFolderStat
 

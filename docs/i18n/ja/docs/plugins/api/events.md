@@ -1217,3 +1217,34 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `player` | [`handle:player`](README.md#handles) | いいえ | プレイヤー。 |
 | `old_level` | `i32` | いいえ | 以前のレベル。 |
 | `new_level` | `i32` | いいえ | 現在のレベル。 |
+
+## world_state_change
+
+原因を問わず、ワールドの時刻が動いた、時計が動き出したか止まった、または天候、難易度、PvP、モブのスポーンが以前と変わったことを知らせます。時間の経過では発火しません。次のプラグインバリアで、変わった順に、ワールドと項目ごとに 1 件ずつ届き、その間の変更は 1 件にまとめられます。天候は `weather_change` で事前に拒否できます。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 80 | 1.22 | global | いいえ | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | いいえ | ワールド。 |
+| `what` | [`enum:WorldStateField`](types.md#worldstatefield) | いいえ | 変わったもの。 |
+| `cause` | [`enum:StateCause`](types.md#statecause) | いいえ | 変えた原因。複数あれば最後のもの。 |
+| `before` | `i64` | いいえ | `what` に応じた、変更前の値。 |
+| `after` | `i64` | いいえ | 変更後の値。進んでいる時計は、その後さらに進んでいることがあります。 |
+
+## game_rule_change
+
+ゲームルールの値が新しくなりました。次のプラグインバリアで、`world_state_change` と合わせて変わった順に届き、その間の変更は 1 件にまとめられます。すでに同じ値のルールを設定しても発火しません。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 81 | 1.22 | global | いいえ | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `rule` | `str` | いいえ | ルールの ID。例：`minecraft:keep_inventory`。 |
+| `cause` | [`enum:StateCause`](types.md#statecause) | いいえ | 変えた原因。複数あれば最後のもの。 |
+| `before` | `str` | いいえ | 変更前の値。`true`、`false`、または整数。 |
+| `after` | `str` | いいえ | 現在の値。 |

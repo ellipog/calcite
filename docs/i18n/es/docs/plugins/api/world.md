@@ -682,3 +682,40 @@ int32_t calcite_v1_world_sound(uint64_t ctx, uint64_t world, const uint8_t* soun
 | `pitch` | `f32` | Tono, 1 para el normal. |
 
 Devuelve 0 si la operación se completa correctamente.
+
+## world_state
+
+Lee la hora, el clima, la dificultad y los ajustes de un mundo cargado, contando lo que esta llamada haya fijado con `world_set_*`. La luna sigue una hora fijada en esta llamada una vez aplicada. `server_tick` da el tiempo de juego, que comparten todos los mundos. Da `stale_handle` para un mundo que no está cargado, `pending` para uno que aún se está abriendo, `io_error` para uno que no se pudo abrir, `bad_handle` para un handle que no es de un mundo y `wrong_phase` mientras el plugin se carga.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 301 | 1.22 | region, global, server | ninguna | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_world_state(uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | El mundo cargado. |
+
+Resultado: [`layout:WorldState`](types.md#worldstate). El estado del mundo.
+
+## world_game_rule
+
+Lee una regla de juego en un mundo cargado. Los mundos comparten sus reglas, pero `pvp` y `spawn_mobs` dan lo que `world_set_pvp` y `world_set_spawning` hayan fijado para este mundo. Da `not_found` para una regla que el servidor no tiene, o una cuyo experimento está desactivado, `stale_handle` para un mundo que no está cargado, `pending` para uno que aún se está abriendo, `io_error` para uno que no se pudo abrir, `bad_handle` para un handle que no es de un mundo y `wrong_phase` mientras el plugin se carga.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 302 | 1.22 | region, global, server | ninguna | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_world_game_rule(uint64_t ctx, uint64_t world, const uint8_t* rule_ptr, size_t rule_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | El mundo cargado. |
+| `rule` | `str` | El ID de la regla, como `minecraft:keep_inventory`. Se puede omitir `minecraft:`. |
+
+Resultado: `str`. `true`, `false` o un número entero, como lo muestra `/gamerule`.

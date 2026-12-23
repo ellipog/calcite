@@ -32,9 +32,9 @@ extern "C" {
 #endif
 
 #define CALCITE_V1_ABI_MAJOR 1u
-#define CALCITE_V1_ABI_MINOR 21u
-#define CALCITE_V1_ABI_VERSION 0x10015u
-#define CALCITE_V1_FN_COUNT 301u
+#define CALCITE_V1_ABI_MINOR 22u
+#define CALCITE_V1_ABI_VERSION 0x10016u
+#define CALCITE_V1_FN_COUNT 303u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -435,6 +435,28 @@ extern "C" {
 #define CALCITE_V1_VIRTUAL_MENU_PHASE_REJECTED 3u
 #define CALCITE_V1_VISIBILITY_PROFILE_ORDINARY 0u
 #define CALCITE_V1_VISIBILITY_PROFILE_STRICT_RAYS 1u
+#define CALCITE_V1_WORLD_FLAG_RAINING 1u
+#define CALCITE_V1_WORLD_FLAG_THUNDERING 2u
+#define CALCITE_V1_WORLD_FLAG_HAS_WEATHER 4u
+#define CALCITE_V1_WORLD_FLAG_HAS_CLOCK 8u
+#define CALCITE_V1_WORLD_FLAG_FIXED_TIME 16u
+#define CALCITE_V1_WORLD_FLAG_TIME_RUNNING 32u
+#define CALCITE_V1_WORLD_FLAG_HARDCORE 64u
+#define CALCITE_V1_WORLD_FLAG_PVP 128u
+#define CALCITE_V1_WORLD_FLAG_SPAWNING 256u
+#define CALCITE_V1_WORLD_STATE_FIELD_TIME 0u
+#define CALCITE_V1_WORLD_STATE_FIELD_WEATHER 1u
+#define CALCITE_V1_WORLD_STATE_FIELD_DIFFICULTY 2u
+#define CALCITE_V1_WORLD_STATE_FIELD_PVP 3u
+#define CALCITE_V1_WORLD_STATE_FIELD_SPAWNING 4u
+#define CALCITE_V1_WORLD_STATE_FIELD_TIME_RUNNING 5u
+#define CALCITE_V1_STATE_CAUSE_COMMAND 0u
+#define CALCITE_V1_STATE_CAUSE_SLEEP 1u
+#define CALCITE_V1_STATE_CAUSE_CYCLE 2u
+#define CALCITE_V1_STATE_CAUSE_PLUGIN 3u
+#define CALCITE_V1_STATE_CAUSE_CLIENT 4u
+#define CALCITE_V1_STATE_CAUSE_MANAGEMENT 5u
+#define CALCITE_V1_STATE_CAUSE_TEST 6u
 #define CALCITE_V1_DATA_FOLDER_KIND_FILE 0u
 #define CALCITE_V1_DATA_FOLDER_KIND_FOLDER 1u
 #define CALCITE_V1_SOUND_CATEGORY_MASTER 0u
@@ -529,6 +551,8 @@ extern "C" {
 #define CALCITE_V1_EVENT_PLAYER_BOXES_CHANGED 77u
 #define CALCITE_V1_EVENT_PLAYER_EXPERIENCE_GAIN 78u
 #define CALCITE_V1_EVENT_PLAYER_LEVEL_CHANGE 79u
+#define CALCITE_V1_EVENT_WORLD_STATE_CHANGE 80u
+#define CALCITE_V1_EVENT_GAME_RULE_CHANGE 81u
 
 #define CALCITE_V1_PROVIDER_WORLDGEN 0u
 #define CALCITE_V1_PROVIDER_WORLDGEN_OP_STAGE 0u
@@ -1216,6 +1240,27 @@ CALCITE_V1_STATIC_ASSERT(sizeof(CalciteV1PluginLimits) == 16, "CalciteV1PluginLi
 CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1PluginLimits, memory_bytes) == 0, "CalciteV1PluginLimits.memory_bytes is at 0");
 CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1PluginLimits, stack_bytes) == 8, "CalciteV1PluginLimits.stack_bytes is at 8");
 
+/* A loaded world's time, weather and settings. */
+typedef struct CalciteV1WorldState {
+    int64_t time;
+    int64_t day;
+    uint64_t dimension_type;
+    uint32_t day_length;
+    uint32_t moon_phase;
+    uint32_t difficulty;
+    uint32_t flags;
+    uint32_t reserved[2];
+} CalciteV1WorldState;
+CALCITE_V1_STATIC_ASSERT(sizeof(CalciteV1WorldState) == 48, "CalciteV1WorldState is 48 bytes");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1WorldState, time) == 0, "CalciteV1WorldState.time is at 0");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1WorldState, day) == 8, "CalciteV1WorldState.day is at 8");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1WorldState, dimension_type) == 16, "CalciteV1WorldState.dimension_type is at 16");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1WorldState, day_length) == 24, "CalciteV1WorldState.day_length is at 24");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1WorldState, moon_phase) == 28, "CalciteV1WorldState.moon_phase is at 28");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1WorldState, difficulty) == 32, "CalciteV1WorldState.difficulty is at 32");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1WorldState, flags) == 36, "CalciteV1WorldState.flags is at 36");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1WorldState, reserved) == 40, "CalciteV1WorldState.reserved is at 40");
+
 /* What `data_folder_stat` found. */
 typedef struct CalciteV1DataFolderStat {
     uint64_t size;
@@ -1541,6 +1586,8 @@ typedef struct CalciteHostV1 {
     int32_t (*world_sound)(void* host, uint64_t ctx, uint64_t world, const uint8_t* sound_ptr, size_t sound_len, uint32_t category, const uint8_t* at_ptr, size_t at_len, float volume, float pitch);
     int32_t (*permission_check_default)(void* host, uint64_t ctx, uint64_t player, const uint8_t* node_ptr, size_t node_len, uint32_t granted_to);
     int32_t (*plugin_limits)(void* host, uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*world_state)(void* host, uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*world_game_rule)(void* host, uint64_t ctx, uint64_t world, const uint8_t* rule_ptr, size_t rule_len, uint8_t* out_ptr, size_t out_cap);
 } CalciteHostV1;
 
 /* The host's ABI version. A plugin built against a later minor version checks features before
@@ -2969,6 +3016,22 @@ CALCITE_V1_IMPORT("permission_check_default") int32_t calcite_v1_permission_chec
  * loads and reports running out in its own way, before the server stops it. (ID 300)
  */
 CALCITE_V1_IMPORT("plugin_limits") int32_t calcite_v1_plugin_limits(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+/* Reads a loaded world's time, weather, difficulty and settings, with what this call set through
+ * `world_set_*` counted in. The moon follows a time set in this call once it's applied.
+ * `server_tick` gives the game time, which every world shares. Returns `stale_handle` for a world
+ * that isn't loaded, `pending` for one that's still opening, `io_error` for one that couldn't be
+ * opened, `bad_handle` for a handle that isn't a world's, and `wrong_phase` while the plugin
+ * loads. (ID 301)
+ */
+CALCITE_V1_IMPORT("world_state") int32_t calcite_v1_world_state(uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
+/* Reads a game rule in a loaded world. Worlds share their rules, but `pvp` and `spawn_mobs` give
+ * what `world_set_pvp` and `world_set_spawning` set for this world. Returns `not_found` for a rule
+ * the server doesn't have, or one whose experiment is off, `stale_handle` for a world that isn't
+ * loaded, `pending` for one that's still opening, `io_error` for one that couldn't be opened,
+ * `bad_handle` for a handle that isn't a world's, and `wrong_phase` while the plugin loads. (ID
+ * 302)
+ */
+CALCITE_V1_IMPORT("world_game_rule") int32_t calcite_v1_world_game_rule(uint64_t ctx, uint64_t world, const uint8_t* rule_ptr, size_t rule_len, uint8_t* out_ptr, size_t out_cap);
 
 /* Read before anything else. A plugin whose major version differs from the host's is refused with
  * a clear message (D35). Returns The ABI version the plugin was built against, as `major << 16 |

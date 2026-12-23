@@ -682,3 +682,40 @@ int32_t calcite_v1_world_sound(uint64_t ctx, uint64_t world, const uint8_t* soun
 | `pitch` | `f32` | 音高，1 为正常。 |
 
 成功时返回 0。
+
+## world_state
+
+读取已加载世界的时间、天气、难度和设置，并计入本次调用通过 `world_set_*` 设置的内容。月相在本次调用设置的时间应用之后才会随之变化。所有世界共用的游戏时间由 `server_tick` 给出。世界未加载时返回 `stale_handle`，世界仍在打开时返回 `pending`，世界未能打开时返回 `io_error`，句柄不是世界的句柄时返回 `bad_handle`，插件加载期间返回 `wrong_phase`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 301 | 1.22 | region, global, server | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_world_state(uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 已加载的世界。 |
+
+结果： [`layout:WorldState`](types.md#worldstate). 世界的状态。
+
+## world_game_rule
+
+读取已加载世界中的一条游戏规则。各世界共用规则，但 `pvp` 和 `spawn_mobs` 返回 `world_set_pvp` 和 `world_set_spawning` 为该世界设置的值。服务器没有该规则，或其实验性内容未启用时，返回 `not_found`；世界未加载时返回 `stale_handle`，世界仍在打开时返回 `pending`，世界未能打开时返回 `io_error`，句柄不是世界的句柄时返回 `bad_handle`，插件加载期间返回 `wrong_phase`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 302 | 1.22 | region, global, server | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_world_game_rule(uint64_t ctx, uint64_t world, const uint8_t* rule_ptr, size_t rule_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 已加载的世界。 |
+| `rule` | `str` | 规则的 ID，例如 `minecraft:keep_inventory`。可以省略 `minecraft:`。 |
+
+结果： `str`. `true`、`false` 或整数，与 `/gamerule` 显示的一致。

@@ -682,3 +682,40 @@ int32_t calcite_v1_world_sound(uint64_t ctx, uint64_t world, const uint8_t* soun
 | `pitch` | `f32` | 音の高さ。通常は 1。 |
 
 成功時は 0 を返します。
+
+## world_state
+
+ロード済みワールドの時刻、天候、難易度、設定を読み取ります。この呼び出しで `world_set_*` により設定した値も反映されます。この呼び出しで設定した時刻に月が追従するのは、適用された後です。すべてのワールドで共通のゲーム時間は `server_tick` で得られます。ロードされていないワールドは `stale_handle`、まだ開いている途中のワールドは `pending`、開けなかったワールドは `io_error`、ワールドのものではないハンドルは `bad_handle`、プラグインのロード中は `wrong_phase` になります。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 301 | 1.22 | region, global, server | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_world_state(uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | ロード済みワールド。 |
+
+結果: [`layout:WorldState`](types.md#worldstate). ワールドの状態。
+
+## world_game_rule
+
+ロード済みワールドのゲームルールを読み取ります。ルールは全ワールドで共通ですが、`pvp` と `spawn_mobs` は `world_set_pvp` と `world_set_spawning` でこのワールドに設定した値を返します。サーバーにないルールや、実験的機能が無効なルールは `not_found`、ロードされていないワールドは `stale_handle`、まだ開いている途中のワールドは `pending`、開けなかったワールドは `io_error`、ワールドのものではないハンドルは `bad_handle`、プラグインのロード中は `wrong_phase` になります。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 302 | 1.22 | region, global, server | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_world_game_rule(uint64_t ctx, uint64_t world, const uint8_t* rule_ptr, size_t rule_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | ロード済みワールド。 |
+| `rule` | `str` | ルールの ID。例：`minecraft:keep_inventory`。`minecraft:` は省略できます。 |
+
+結果: `str`. `/gamerule` の表示と同じ `true`、`false`、または整数。

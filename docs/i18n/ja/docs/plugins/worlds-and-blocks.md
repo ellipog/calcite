@@ -154,7 +154,28 @@ pub fn watch(ctx: GlobalCtx) ! AbiError {
 
 ## ルール、時刻、天候 {#rules-time-and-weather}
 
-次の呼び出しも、読み込まれている任意のワールドに対してグローバルインスタンスで実行します。`world_write` が必要で、呼び出し成功後のティックバリアで適用されます：
+次の呼び出しは、リージョンからもグローバルインスタンスからも、読み込まれている任意のワールドを読み取れます。ケイパビリティは不要で、API 1.22 で加わりました。
+
+| 呼び出し | 動作 | 失敗するステータス |
+| --- | --- | --- |
+| `world_state(world)` | `WorldState`。時計の `time`、何日目かを示す `day`、1 日の長さ `day_length`、月相 `moon_phase`、難易度 `difficulty`、そして雨、雷、PvP、モブのスポーンなどの `WORLD_FLAG_` ビットです。 | 読み込まれていないワールドは `stale_handle`、まだ開いている途中のワールドは `pending`、開けなかったワールドは `io_error`。ワールドのものではないハンドルは `bad_handle`。プラグインの読み込み中は `wrong_phase`。 |
+| `world_game_rule(world, rule)` | `/gamerule` の表示と同じルールの値。`true`、`false`、または数値です。`pvp` と `spawn_mobs` は、プラグインが設定したワールドではそのワールド独自の値になります。 | 上と同じものに加え、サーバーにないルールは `not_found`。 |
+
+どちらも、同じ呼び出しの中で下の呼び出しにより変えた内容をすでに反映します。ただし月は、新しい時刻が適用されてから追従します。`WORLD_FLAG_TIME_RUNNING` は `/tick freeze` の間も立ったままです。よくある問いには `calcite.worlds` がこれらを使って答えます：
+
+```calx
+import calcite.{AbiError, GlobalCtx, World}
+import calcite.worlds.{is_night, rule_on}
+
+fn dark_and_dangerous(ctx: GlobalCtx, world: World) -> bool ! AbiError {
+    let state = try ctx.world_state(world)
+    return is_night(state) and state.difficulty != 0 and try rule_on(ctx, world, "spawn_mobs")
+}
+```
+
+これらが変わると、[`"world_state_change"` と `"game_rule_change"`](events.md#world) がプラグインに知らせます。
+
+これらを変更する呼び出しは、読み込まれている任意のワールドに対してグローバルインスタンスで実行します。`world_write` が必要で、呼び出し成功後のティックバリアで適用されます：
 
 | 呼び出し | 動作 | 失敗するステータス |
 | --- | --- | --- |

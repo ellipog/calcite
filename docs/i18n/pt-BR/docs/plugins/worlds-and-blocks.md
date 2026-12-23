@@ -154,7 +154,28 @@ Ao contrário da [borda virtual](virtual-objects.md#camera-and-border), a real b
 
 ## Regras, tempo e clima {#rules-time-and-weather}
 
-Estas também rodam na instância global em qualquer mundo carregado, exigem `world_write` e são aplicadas na barreira do tick depois que a chamada dá certo:
+Estas leem qualquer mundo carregado, de uma região ou da instância global, e não exigem nenhuma capacidade. Elas chegaram com a API 1.22.
+
+| Chamada | Faz | Falha com |
+| --- | --- | --- |
+| `world_state(world)` | Um `WorldState`: a hora (`time`) do relógio, o dia (`day`) em que está, a duração do dia (`day_length`), a fase da lua (`moon_phase`), a dificuldade (`difficulty`) e bits `WORLD_FLAG_` para chuva, trovoada, PvP, surgimento de mobs e mais. | `stale_handle` para um mundo que não está carregado, `pending` para um que ainda está abrindo e `io_error` para um que não pôde ser aberto. `bad_handle` para um handle que não é de um mundo. `wrong_phase` enquanto o plugin carrega. |
+| `world_game_rule(world, rule)` | O valor da regra como `/gamerule` mostra: `true`, `false` ou um número. `pvp` e `spawn_mobs` são os do próprio mundo onde um plugin os definiu. | O mesmo, e `not_found` para uma regra que o servidor não tem. |
+
+As duas já mostram o que a mesma chamada mudou com as de baixo, exceto a lua, que acompanha uma nova hora depois que ela é aplicada. `WORLD_FLAG_TIME_RUNNING` continua ativo durante `/tick freeze`. `calcite.worlds` responde às perguntas comuns a partir delas:
+
+```calx
+import calcite.{AbiError, GlobalCtx, World}
+import calcite.worlds.{is_night, rule_on}
+
+fn dark_and_dangerous(ctx: GlobalCtx, world: World) -> bool ! AbiError {
+    let state = try ctx.world_state(world)
+    return is_night(state) and state.difficulty != 0 and try rule_on(ctx, world, "spawn_mobs")
+}
+```
+
+[`"world_state_change"` e `"game_rule_change"`](events.md#world) avisam um plugin quando algo disso muda.
+
+As chamadas que os mudam rodam na instância global em qualquer mundo carregado, exigem `world_write` e são aplicadas na barreira do tick depois que a chamada dá certo:
 
 | Chamada | Faz | Falha com |
 | --- | --- | --- |

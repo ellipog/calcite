@@ -682,3 +682,40 @@ int32_t calcite_v1_world_sound(uint64_t ctx, uint64_t world, const uint8_t* soun
 | `pitch` | `f32` | Pitch, 1 for normal. |
 
 Returns 0 on success.
+
+## world_state
+
+Reads a loaded world's time, weather, difficulty and settings, with what this call set through `world_set_*` counted in. The moon follows a time set in this call once it's applied. `server_tick` gives the game time, which every world shares. Returns `stale_handle` for a world that isn't loaded, `pending` for one that's still opening, `io_error` for one that couldn't be opened, `bad_handle` for a handle that isn't a world's, and `wrong_phase` while the plugin loads.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 301 | 1.22 | region, global, server | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_world_state(uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | The loaded world. |
+
+Result: [`layout:WorldState`](types.md#worldstate). The world's state.
+
+## world_game_rule
+
+Reads a game rule in a loaded world. Worlds share their rules, but `pvp` and `spawn_mobs` give what `world_set_pvp` and `world_set_spawning` set for this world. Returns `not_found` for a rule the server doesn't have, or one whose experiment is off, `stale_handle` for a world that isn't loaded, `pending` for one that's still opening, `io_error` for one that couldn't be opened, `bad_handle` for a handle that isn't a world's, and `wrong_phase` while the plugin loads.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 302 | 1.22 | region, global, server | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_world_game_rule(uint64_t ctx, uint64_t world, const uint8_t* rule_ptr, size_t rule_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | The loaded world. |
+| `rule` | `str` | The rule's ID, such as `minecraft:keep_inventory`. `minecraft:` can be left out. |
+
+Result: `str`. `true`, `false` or a whole number, as `/gamerule` shows it.

@@ -1217,3 +1217,34 @@ El nivel de un jugador ya no es el último que conocían los plugins, sea cual s
 | `player` | [`handle:player`](README.md#handles) | no | El jugador. |
 | `old_level` | `i32` | no | El nivel anterior. |
 | `new_level` | `i32` | no | El nivel actual. |
+
+## world_state_change
+
+Se movió la hora de un mundo, su reloj arrancó o se detuvo, o su clima, dificultad, PvP o aparición de mobs ya no es lo que era, sea cual sea la causa. El paso del tiempo no lo dispara. Se entrega en la siguiente barrera de plugins, en el orden en que cambiaron las cosas, un evento por cada mundo y campo, con los cambios intermedios unidos en uno. `weather_change` puede rechazar el clima de antemano.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 80 | 1.22 | global | no | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | no | El mundo. |
+| `what` | [`enum:WorldStateField`](types.md#worldstatefield) | no | Qué cambió. |
+| `cause` | [`enum:StateCause`](types.md#statecause) | no | Qué lo cambió, lo último si fueron varias cosas. |
+| `before` | `i64` | no | El valor anterior, según diga `what`. |
+| `after` | `i64` | no | El valor al que se cambió. Un reloj en marcha puede haber avanzado desde entonces. |
+
+## game_rule_change
+
+Una regla de juego tiene un valor nuevo. Se entrega en la siguiente barrera de plugins, en orden junto con `world_state_change`, con los cambios intermedios unidos en uno. Fijar una regla al valor que ya tiene no lo dispara.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 81 | 1.22 | global | no | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `rule` | `str` | no | El ID de la regla, como `minecraft:keep_inventory`. |
+| `cause` | [`enum:StateCause`](types.md#statecause) | no | Qué la cambió, lo último si fueron varias cosas. |
+| `before` | `str` | no | El valor anterior: `true`, `false` o un número entero. |
+| `after` | `str` | no | El valor actual. |

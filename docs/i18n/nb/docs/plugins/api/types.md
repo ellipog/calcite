@@ -602,6 +602,49 @@ Hvor mye `hide-ores-raycast` viser én spiller, for `player_set_visibility_profi
 | `ordinary` | 0 | Operatørens innstillinger. |
 | `strict_rays` | 1 | Linjene trekkes fra der øynene til spilleren er, ikke fra der de snart vil være. |
 
+### WorldFlag
+
+Hva som gjelder i en verden, som bitene i `WorldState.flags`. Et sett med bitflagg.
+
+| Virkning | Verdi | Betydning |
+| --- | --- | --- |
+| `raining` | 1 | Det regner, slik `weather_change` oppgir det. Spillerne ser regnet tilta over omtrent fem sekunder. |
+| `thundering` | 2 | Torden er på, slik `weather_change` oppgir det. Den vises bare mens det også regner. |
+| `has_weather` | 4 | Verdenen kan ha vær. Uten denne biten verken regner eller tordner det. |
+| `has_clock` | 8 | Verdenen har en klokke som tiden følger. |
+| `fixed_time` | 16 | Verdenstypen holder himmelen på ett tidspunkt, slik Nethers og Ends gjør. Klokken i End går likevel. |
+| `time_running` | 32 | Klokken går: den er ikke satt på pause, og spillregelen `advance_time` er på. `/tick freeze` teller ikke, selv om klokken står stille da. |
+| `hardcore` | 64 | Serverens verden er i hardcore-modus. |
+| `pvp` | 128 | Spillere kan skade hverandre. |
+| `spawning` | 256 | Mobber dukker opp av seg selv. |
+
+### WorldStateField
+
+Hva en `world_state_change`-hendelse gjelder, og dermed hva `before` og `after` inneholder. Senere versjoner kan legge til flere.
+
+| Virkning | Verdi | Betydning |
+| --- | --- | --- |
+| `time` | 0 | `WorldState.time`, flyttet på annen måte enn ved at tiden går. |
+| `weather` | 1 | Bitene `raining` og `thundering` fra `WorldFlag`: 0 klart, 1 regn, 3 torden, 2 torden uten regn, som spillerne ser som klart. |
+| `difficulty` | 2 | `WorldState.difficulty`. |
+| `pvp` | 3 | Om spillere kan skade hverandre, 0 eller 1. |
+| `spawning` | 4 | Om mobber dukker opp av seg selv, 0 eller 1. |
+| `time_running` | 5 | Om klokken går, 0 eller 1, noe `/tick freeze` ikke endrer. |
+
+### StateCause
+
+Hva som endret en verdens tilstand eller en spillregel. Senere versjoner kan legge til flere.
+
+| Virkning | Verdi | Betydning |
+| --- | --- | --- |
+| `command` | 0 | En kommando, uansett hvem som kjørte den. |
+| `sleep` | 1 | Spillere sov gjennom natten. |
+| `cycle` | 2 | Værets egen syklus. |
+| `plugin` | 3 | Et `world_set_*`-kall fra en plugin. |
+| `client` | 4 | En operatør, fra menyene i spillet sitt. |
+| `management` | 5 | Administrasjonsserveren. |
+| `test` | 6 | Miljøet til en spilltest. |
+
 ### DataFolderKind
 
 Hva en sti i pluginens datamappe er.
@@ -1102,6 +1145,21 @@ Hva koden til en plugin kan bruke på denne serveren. 16 byte, justert til 8 byt
 | --- | --- | --- | --- |
 | `memory_bytes` | `u64` | 0 | Hvor mye minne den kan ha, i byte. Trenger den mer, stoppes den. |
 | `stack_bytes` | `u64` | 8 | Hvor mye av stacken et kall kan bruke, i byte, 0 for en native plugin, der kallene bruker serverens egen. Et kall som går dypere, stoppes. |
+
+### WorldState
+
+Tiden, været og innstillingene i en innlastet verden. 48 byte, justert til 8 byte.
+
+| Felt | Type | Forskyvning | Betydning |
+| --- | --- | --- | --- |
+| `time` | `i64` | 0 | Hvor mange tick klokken har gått, 0 uten klokke. |
+| `day` | `i64` | 8 | Antall dager i `time`, 0 der `day_length` er 0. |
+| `dimension_type` | `u64` | 16 | `registry_entry`-håndtaket til dimensjonstypen. |
+| `day_length` | `u32` | 24 | Antall tick i en dag på klokken, 24000 for vanillas klokke i Oververdenen, 0 for en klokke uten dager. |
+| `moon_phase` | `u32` | 28 | 0 fullmåne, 1 minkende måne, 2 siste kvarter, 3 minkende månesigd, 4 nymåne, 5 voksende månesigd, 6 første kvarter, 7 voksende måne. |
+| `difficulty` | `u32` | 32 | 0 fredelig, 1 lett, 2 normal, 3 vanskelig. |
+| `flags` | `u32` | 36 | Biter fra `WorldFlag`. |
+| `reserved` | `u32[2]` | 40 | Null. |
 
 ### DataFolderStat
 

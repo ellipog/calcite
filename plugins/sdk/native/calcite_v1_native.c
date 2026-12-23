@@ -2448,4 +2448,20 @@ int32_t calcite_v1_plugin_limits(uint64_t ctx, uint8_t* out_ptr, size_t out_cap)
     return t->plugin_limits(t->host, ctx, out_ptr, out_cap);
 }
 
+int32_t calcite_v1_world_state(uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 301u || (size_t)t->struct_size < offsetof(CalciteHostV1, world_state) + sizeof(t->world_state) || t->world_state == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->world_state(t->host, ctx, world, out_ptr, out_cap);
+}
+
+int32_t calcite_v1_world_game_rule(uint64_t ctx, uint64_t world, const uint8_t* rule_ptr, size_t rule_len, uint8_t* out_ptr, size_t out_cap) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 302u || (size_t)t->struct_size < offsetof(CalciteHostV1, world_game_rule) + sizeof(t->world_game_rule) || t->world_game_rule == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->world_game_rule(t->host, ctx, world, rule_ptr, rule_len, out_ptr, out_cap);
+}
+
 #endif

@@ -682,3 +682,40 @@ int32_t calcite_v1_world_sound(uint64_t ctx, uint64_t world, const uint8_t* soun
 | `pitch` | `f32` | Tonhöjd, 1 för normal. |
 
 Returnerar 0 vid framgång.
+
+## world_state
+
+Läser tiden, vädret, svårighetsgraden och inställningarna i en inläst värld, inräknat det som det här anropet har satt med `world_set_*`. Månen följer en tid som satts i det här anropet först när den har tillämpats. `server_tick` ger speltiden, som alla världar delar. Ger `stale_handle` för en värld som inte är inläst, `pending` för en som fortfarande öppnas, `io_error` för en som inte kunde öppnas, `bad_handle` för ett handtag som inte är en världs och `wrong_phase` medan pluginen laddas.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 301 | 1.22 | region, global, server | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_world_state(uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Den inlästa världen. |
+
+Resultat: [`layout:WorldState`](types.md#worldstate). Världens tillstånd.
+
+## world_game_rule
+
+Läser en spelregel i en inläst värld. Världarna delar regler, men `pvp` och `spawn_mobs` ger det som `world_set_pvp` och `world_set_spawning` har satt för den här världen. Ger `not_found` för en regel som servern inte har, eller en vars experiment är avstängt, `stale_handle` för en värld som inte är inläst, `pending` för en som fortfarande öppnas, `io_error` för en som inte kunde öppnas, `bad_handle` för ett handtag som inte är en världs och `wrong_phase` medan pluginen laddas.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 302 | 1.22 | region, global, server | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_world_game_rule(uint64_t ctx, uint64_t world, const uint8_t* rule_ptr, size_t rule_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Den inlästa världen. |
+| `rule` | `str` | Regelns ID, till exempel `minecraft:keep_inventory`. `minecraft:` kan utelämnas. |
+
+Resultat: `str`. `true`, `false` eller ett heltal, så som `/gamerule` visar det.

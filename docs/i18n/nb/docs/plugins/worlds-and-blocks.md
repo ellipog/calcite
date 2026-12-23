@@ -154,7 +154,28 @@ I motsetning til [den virtuelle grensen](virtual-objects.md#camera-and-border) s
 
 ## Regler, tid og vær {#rules-time-and-weather}
 
-Disse kallene kjører også i den globale instansen på en hvilken som helst innlastet verden. De krever `world_write` og trer i kraft ved tick-barrieren etter at kallet har lyktes:
+Disse leser en hvilken som helst innlastet verden, fra en region eller den globale instansen, og krever ingen kapabilitet. De kom med API 1.22.
+
+| Kall | Virkning | Mulige feil |
+| --- | --- | --- |
+| `world_state(world)` | En `WorldState`: klokkens `time`, dagen den er på (`day`), lengden på dagen (`day_length`), månefasen (`moon_phase`), vanskelighetsgraden (`difficulty`) og `WORLD_FLAG_`-biter for regn, torden, PvP, mobber som dukker opp og mer. | `stale_handle` for en verden som ikke er lastet inn, `pending` for en som fortsatt åpnes og `io_error` for en som ikke kunne åpnes. `bad_handle` for et handle som ikke tilhører en verden. `wrong_phase` mens pluginen lastes. |
+| `world_game_rule(world, rule)` | Regelens verdi slik `/gamerule` viser den: `true`, `false` eller et tall. `pvp` og `spawn_mobs` er verdenens egne der en plugin har satt dem. | Det samme, og `not_found` for en regel serveren ikke har. |
+
+Begge viser allerede det samme kall har endret med kallene nedenfor, bortsett fra månen, som følger en ny tid først når den er tatt i bruk. `WORLD_FLAG_TIME_RUNNING` forblir satt under `/tick freeze`. `calcite.worlds` svarer på de vanlige spørsmålene ut fra dem:
+
+```calx
+import calcite.{AbiError, GlobalCtx, World}
+import calcite.worlds.{is_night, rule_on}
+
+fn dark_and_dangerous(ctx: GlobalCtx, world: World) -> bool ! AbiError {
+    let state = try ctx.world_state(world)
+    return is_night(state) and state.difficulty != 0 and try rule_on(ctx, world, "spawn_mobs")
+}
+```
+
+[`"world_state_change"` og `"game_rule_change"`](events.md#world) sier fra til en plugin når noe av dette endres.
+
+Kallene som endrer dem, kjører i den globale instansen på en hvilken som helst innlastet verden. De krever `world_write` og trer i kraft ved tick-barrieren etter at kallet har lyktes:
 
 | Kall | Virkning | Mulige feil |
 | --- | --- | --- |

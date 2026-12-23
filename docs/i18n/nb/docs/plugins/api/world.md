@@ -682,3 +682,40 @@ int32_t calcite_v1_world_sound(uint64_t ctx, uint64_t world, const uint8_t* soun
 | `pitch` | `f32` | Tonehøyde, 1 for normal. |
 
 Returnerer 0 når kallet lykkes.
+
+## world_state
+
+Leser tiden, været, vanskelighetsgraden og innstillingene i en innlastet verden, medregnet det dette kallet har satt med `world_set_*`. Månen følger en tid satt i dette kallet først når den er tatt i bruk. `server_tick` gir spilltiden, som alle verdener deler. Gir `stale_handle` for en verden som ikke er lastet inn, `pending` for en som fortsatt åpnes, `io_error` for en som ikke kunne åpnes, `bad_handle` for et handle som ikke tilhører en verden, og `wrong_phase` mens pluginen lastes.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 301 | 1.22 | region, global, server | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_world_state(uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Den innlastede verdenen. |
+
+Resultat: [`layout:WorldState`](types.md#worldstate). Verdenens tilstand.
+
+## world_game_rule
+
+Leser en spillregel i en innlastet verden. Verdenene deler reglene, men `pvp` og `spawn_mobs` gir det `world_set_pvp` og `world_set_spawning` har satt for denne verdenen. Gir `not_found` for en regel serveren ikke har, eller en regel der eksperimentet er slått av, `stale_handle` for en verden som ikke er lastet inn, `pending` for en som fortsatt åpnes, `io_error` for en som ikke kunne åpnes, `bad_handle` for et handle som ikke tilhører en verden, og `wrong_phase` mens pluginen lastes.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 302 | 1.22 | region, global, server | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_world_game_rule(uint64_t ctx, uint64_t world, const uint8_t* rule_ptr, size_t rule_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Den innlastede verdenen. |
+| `rule` | `str` | Regelens ID, for eksempel `minecraft:keep_inventory`. `minecraft:` kan utelates. |
+
+Resultat: `str`. `true`, `false` eller et heltall, slik `/gamerule` viser det.

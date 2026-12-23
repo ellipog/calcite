@@ -32,7 +32,7 @@ import plugin.abi_v1.{CAP_CONSOLE, EVENT_COMMAND_PREPROCESS, EVENT_PLAYER_TELEPO
 import plugin.abi_v1.{Abilities, EntitySnapshot, ExperienceStatus, FoodStatus, HANDLE_PLAYER, Merchant, SCOPE_REGION, STATUS_BAD_LAYOUT, STATUS_OUT_OF_REGION, valid_game_mode}
 import plugin.abi_v1.{ABI_VERSION, AbiHandle, CALL_KIND_CONFIG_TASK, CALL_KIND_FRAME, CALL_KIND_MESSAGE, CALL_KIND_PACKET, CALL_KIND_PROVIDER, CtxToken, DIRECTION_CLIENTBOUND, DIRECTION_SERVERBOUND, FN_LOG, FRAME_DIRECTION_ACCEPTED, HANDLE_CONNECTION, HANDLE_SUBSCRIPTION, HostV1, Invocation, Memory, PARTICLE_FLAG_FORCE, PRIORITY_OBSERVE, PROTOCOL_STATE_HANDSHAKE, PROTOCOL_STATE_LOGIN, REGISTRY_BLOCK, SCOPE_GLOBAL, SCOPE_NET, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_BUDGET_EXCEEDED, STATUS_CONFLICT, STATUS_DENIED, STATUS_NOT_FOUND, STATUS_OK, STATUS_STALE_CONTEXT, STATUS_STALE_HANDLE, STATUS_UNSUPPORTED, STATUS_WRONG_PHASE, TRANSLATE_FLAG_CONNECTION_HEAP, TRANSLATE_FLAG_LEGACY_LOGIN, TRANSLATE_FLAG_NOTIFY_ACCEPTED, TRANSLATE_FLAG_OWN_LOGIN, TRANSLATE_FLAG_RESUME, check_call, dispatch, event_info, fn_info, status_name}
 import plugin.abi_v1.{CAP_AUTH, CAP_MODDED_CLIENTS, HANDLE_INVENTORY, PROVIDER_AUTH, STATUS_INTERNAL, STATUS_SERVICE_FAILED, WORLD_OPEN_STATE_PENDING, WORLD_OPEN_STATE_FAILED, STATUS_PENDING, STATUS_IO_ERROR}
-import plugin.abi_v1.{WorldBorderState, WorldInfo}
+import plugin.abi_v1.{WorldBorderState, WorldInfo, REGISTRY_DIMENSION_TYPE, WORLD_FLAG_HARDCORE, WORLD_FLAG_PVP, WORLD_FLAG_RAINING, WORLD_FLAG_SPAWNING, WORLD_FLAG_THUNDERING, WorldState}
 import plugin.abi_v1.{PROVIDER_LOOT, PROVIDER_TRADES}
 import plugin.item_stacks.{checked_stack}
 import plugin.particles.{read_particle}
@@ -1352,6 +1352,42 @@ impl WorldChange {
             _ => {},
         }
     }
+
+    fn project_state(self, row: mut WorldRow) {
+        match self {
+            WorldChange.Pvp(on) => row.set(WORLD_FLAG_PVP, on),
+            WorldChange.Spawning(on) => row.set(WORLD_FLAG_SPAWNING, on),
+            WorldChange.Difficulty(id) => row.difficulty = if row.has(WORLD_FLAG_HARDCORE) { 3u32 } else { u32.wrap(id) },
+            WorldChange.Time(ticks) => row.time = i64(ticks),
+            WorldChange.Weather(kind, _) => {
+                row.set(WORLD_FLAG_RAINING, kind != 0)
+                row.set(WORLD_FLAG_THUNDERING, kind == 2)
+            },
+            _ => {},
+        }
+    }
+}
+
+/// A world's state as `world_state` gives it: `flags` are `WorldFlag`'s, `time` and `day_length`
+/// its default clock's, 0 where it has none, and `world` its handle, 0 for one that's gone.
+pub struct WorldRow {
+    pub world: u64 = 0
+    pub time: i64 = 0
+    pub day_length: u32 = 0
+    pub type_id: u32 = 0
+    pub moon_phase: u32 = 0
+    pub difficulty: u32 = 0
+    pub flags: u32 = 0
+}
+
+impl WorldRow {
+    pub fn has(self, flag: u32) -> bool {
+        return self.flags & flag != 0
+    }
+
+    pub fn set(mut self, flag: u32, on: bool) {
+        self.flags = if on { self.flags | flag } else { self.flags & ~flag }
+    }
 }
 
 pub enum BanAction {
@@ -1872,6 +1908,10 @@ pub struct Bindings {
     pub world_clocks: Shared<Map<u64, bool>>? = none
     pub world_weather: Shared<Map<u64, bool>>? = none
     pub world_borders_read_only: bool = false
+    /// Each world's state, by its place among the dimensions, and each game rule's value by its
+    /// name: replaced whenever either changes, so every call sees them as they are.
+    pub world_rows: Shared<List<WorldRow>>? = none
+    pub game_rules: Shared<Map<String, String>>? = none
     pub world_opens: Shared<WorldOpens>? = none
     pub world_unloads: Shared<Map<u64, i32>>? = none
     pub world_lifecycle: Shared<Map<u64, (u8, i32)>>? = none
@@ -3112,6 +3152,44 @@ impl CoreHost {
         unsafe { _ = s.into_ptr() }
         let border = view else fail status
         return border
+    }
+
+    // `world`'s state, with this call's own changes of it that wait to be applied. What a plugin
+    // reads of it is refused as `world_name` refuses it, and while a plugin loads, when the
+    // server's worlds may not be read yet.
+    fn world_row(self, ctx: CtxToken, world: AbiHandle) -> WorldRow ! i32 {
+        if ctx.in_load() { fail STATUS_WRONG_PHASE }
+        if not world.is(HANDLE_WORLD) { fail STATUS_BAD_HANDLE }
+        if let p = self.permission_subject() {
+            if p.location.world != world.raw { fail STATUS_STALE_HANDLE }
+        }
+        if world.generation() == 2 {
+            let status = self.world_open_status(world)
+            if status != STATUS_OK { fail status }
+        }
+        var s = unsafe { state_at(self.state) }
+        var status = STATUS_WRONG_PHASE
+        var found: WorldRow? = none
+        if let b = s.value.bindings {
+            if let rows = b.world_rows {
+                status = STATUS_STALE_HANDLE
+                for row in rows.value {
+                    if row.world == world.raw { found = some(row) }
+                }
+            }
+        }
+        if s.value.effects != 0 {
+            if let row = mut found {
+                let e = s.value.changes()
+                for (raw, change) in e.value.world_changes {
+                    if raw == world.raw { change.project_state(mut row) }
+                }
+                unsafe { _ = e.into_ptr() }
+            }
+        }
+        unsafe { _ = s.into_ptr() }
+        let row = found else fail status
+        return row
     }
 
     fn keep_world_change(self, world: AbiHandle, change: WorldChange) -> i32 {
@@ -7330,6 +7408,48 @@ impl HostV1 for CoreHost {
             ok(border) => out = border,
             err(status) => return status,
         }
+        return STATUS_OK
+    }
+
+    fn world_state(mut self, ctx: CtxToken, world: AbiHandle, out: mut WorldState) -> i32 {
+        match self.world_row(ctx, world) {
+            ok(row) => out = WorldState {
+                time: row.time,
+                day: if row.day_length == 0 { 0 } else { row.time.floor_div(i64(row.day_length)) },
+                dimension_type: entry_handle(REGISTRY_DIMENSION_TYPE, row.type_id).raw,
+                day_length: row.day_length,
+                moon_phase: row.moon_phase,
+                difficulty: row.difficulty,
+                flags: row.flags,
+            },
+            err(status) => return status,
+        }
+        return STATUS_OK
+    }
+
+    fn world_game_rule(mut self, ctx: CtxToken, world: AbiHandle, rule: String, out: mut String) -> i32 {
+        let row = match self.world_row(ctx, world) {
+            ok(found) => found,
+            err(status) => return status,
+        }
+        let ok(id) = Identifier.parse(rule) else return STATUS_NOT_FOUND
+        if id.namespace != "minecraft" { return STATUS_NOT_FOUND }
+        let name = id.path
+        // A world has its own of these two where a plugin set it.
+        if name == "pvp" or name == "spawn_mobs" {
+            out = String(if row.has(if name == "pvp" { WORLD_FLAG_PVP } else { WORLD_FLAG_SPAWNING }) { "true" } else { "false" })
+            return STATUS_OK
+        }
+        let s = unsafe { state_at(self.state) }
+        var value: String? = none
+        if let b = s.value.bindings {
+            if let rules = b.game_rules {
+                if let text = rules.value.find(name) { value = some(text.copy()) }
+            }
+        }
+        unsafe { _ = s.into_ptr() }
+        let known = value else return STATUS_NOT_FOUND
+        out = known
         return STATUS_OK
     }
 

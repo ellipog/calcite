@@ -1217,3 +1217,34 @@ En spelares nivå är inte längre den som plugins senast kände till, oavsett o
 | `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
 | `old_level` | `i32` | nej | Nivån innan. |
 | `new_level` | `i32` | nej | Nivån nu. |
+
+## world_state_change
+
+En världs tid flyttades, dess klocka startade eller stannade, eller dess väder, svårighetsgrad, PvP eller mobbar som dyker upp är inte längre som förut, vad som än ändrade det. Att tiden går utlöser den inte. Levereras vid nästa pluginbarriär i den ordning saker ändrades, en händelse för varje värld och fält, med ändringar däremellan sammanslagna till en. `weather_change` kan neka vädret i förväg.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 80 | 1.22 | global | nej | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | nej | Världen. |
+| `what` | [`enum:WorldStateField`](types.md#worldstatefield) | nej | Vad som ändrades. |
+| `cause` | [`enum:StateCause`](types.md#statecause) | nej | Vad som ändrade det, det sista där det var flera. |
+| `before` | `i64` | nej | Värdet före, så som `what` anger. |
+| `after` | `i64` | nej | Värdet det ändrades till. En klocka som går kan ha gått vidare sedan dess. |
+
+## game_rule_change
+
+En spelregel har fått ett nytt värde. Levereras vid nästa pluginbarriär, i ordning tillsammans med `world_state_change`, med ändringar däremellan sammanslagna till en. Att sätta en regel till värdet den redan har utlöser den inte.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 81 | 1.22 | global | nej | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `rule` | `str` | nej | Regelns ID, till exempel `minecraft:keep_inventory`. |
+| `cause` | [`enum:StateCause`](types.md#statecause) | nej | Vad som ändrade den, det sista där det var flera. |
+| `before` | `str` | nej | Värdet före: `true`, `false` eller ett heltal. |
+| `after` | `str` | nej | Värdet nu. |

@@ -154,7 +154,28 @@ pub fn watch(ctx: GlobalCtx) ! AbiError {
 
 ## 规则、时间和天气 {#rules-time-and-weather}
 
-以下调用也在全局实例中运行，适用于任何已加载的世界，需要 `world_write`，并在调用成功后的刻屏障处应用：
+以下调用可从区域或全局实例读取任何已加载的世界，不需要任何能力。它们随 API 1.22 加入。
+
+| 调用 | 作用 | 失败情况 |
+| --- | --- | --- |
+| `world_state(world)` | 一个 `WorldState`：时钟的 `time`、所处的天数 `day`、一天的长度 `day_length`、月相 `moon_phase`、难度 `difficulty`，以及表示下雨、打雷、PvP、生物生成等的 `WORLD_FLAG_` 位。 | 世界未加载时返回 `stale_handle`，仍在打开时返回 `pending`，未能打开时返回 `io_error`。句柄不是世界的句柄时返回 `bad_handle`。插件加载期间返回 `wrong_phase`。 |
+| `world_game_rule(world, rule)` | 规则的值，与 `/gamerule` 显示的一致：`true`、`false` 或数字。插件为该世界设置过 `pvp` 和 `spawn_mobs` 时，返回该世界自己的值。 | 同上，服务器没有该规则时还会返回 `not_found`。 |
+
+两者都已反映同一次调用中通过下面的调用所做的更改，但月相要在新时间应用之后才会变化。`WORLD_FLAG_TIME_RUNNING` 在 `/tick freeze` 期间保持不变。`calcite.worlds` 用它们回答常见的问题：
+
+```calx
+import calcite.{AbiError, GlobalCtx, World}
+import calcite.worlds.{is_night, rule_on}
+
+fn dark_and_dangerous(ctx: GlobalCtx, world: World) -> bool ! AbiError {
+    let state = try ctx.world_state(world)
+    return is_night(state) and state.difficulty != 0 and try rule_on(ctx, world, "spawn_mobs")
+}
+```
+
+其中任何一项改变时，[`"world_state_change"` 和 `"game_rule_change"`](events.md#world) 会通知插件。
+
+更改它们的调用在全局实例中运行，适用于任何已加载的世界，需要 `world_write`，并在调用成功后的刻屏障处应用：
 
 | 调用 | 作用 | 失败情况 |
 | --- | --- | --- |

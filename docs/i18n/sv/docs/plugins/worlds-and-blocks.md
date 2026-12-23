@@ -154,7 +154,28 @@ Till skillnad från den [virtuella gränsen](virtual-objects.md#camera-and-borde
 
 ## Regler, tid och väder {#rules-time-and-weather}
 
-De här körs också i den globala instansen på vilken inläst värld som helst, kräver `world_write` och tillämpas vid tickbarriären efter att anropet har lyckats:
+De här läser vilken inläst värld som helst, från en region eller den globala instansen, och kräver ingen kapabilitet. De kom med API 1.22.
+
+| Anrop | Gör | Misslyckas med |
+| --- | --- | --- |
+| `world_state(world)` | En `WorldState`: klockans `time`, dagen den är på (`day`), dagens längd (`day_length`), månfasen (`moon_phase`), svårighetsgraden (`difficulty`) och `WORLD_FLAG_`-bitar för regn, åska, PvP, mobbar som dyker upp och mer. | `stale_handle` för en värld som inte är inläst, `pending` för en som fortfarande öppnas och `io_error` för en som inte kunde öppnas. `bad_handle` för ett handtag som inte är en världs. `wrong_phase` medan pluginen laddas. |
+| `world_game_rule(world, rule)` | Regelns värde så som `/gamerule` visar det: `true`, `false` eller ett tal. `pvp` och `spawn_mobs` är världens egna där en plugin har satt dem. | Detsamma, och `not_found` för en regel som servern inte har. |
+
+Båda visar redan det som samma anrop har ändrat med anropen nedan, utom månen, som följer en ny tid först när den har tillämpats. `WORLD_FLAG_TIME_RUNNING` förblir satt under `/tick freeze`. `calcite.worlds` svarar på de vanliga frågorna utifrån dem:
+
+```calx
+import calcite.{AbiError, GlobalCtx, World}
+import calcite.worlds.{is_night, rule_on}
+
+fn dark_and_dangerous(ctx: GlobalCtx, world: World) -> bool ! AbiError {
+    let state = try ctx.world_state(world)
+    return is_night(state) and state.difficulty != 0 and try rule_on(ctx, world, "spawn_mobs")
+}
+```
+
+[`"world_state_change"` och `"game_rule_change"`](events.md#world) säger till en plugin när något av detta ändras.
+
+Anropen som ändrar dem körs i den globala instansen på vilken inläst värld som helst, kräver `world_write` och tillämpas vid tickbarriären efter att anropet har lyckats:
 
 | Anrop | Gör | Misslyckas med |
 | --- | --- | --- |

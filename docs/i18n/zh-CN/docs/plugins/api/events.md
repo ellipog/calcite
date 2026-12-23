@@ -1217,3 +1217,34 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
 | `old_level` | `i32` | 否 | 之前的等级。 |
 | `new_level` | `i32` | 否 | 现在的等级。 |
+
+## world_state_change
+
+世界的时间被改动，时钟开始或停止，或其天气、难度、PvP 或生物生成与之前不同，无论原因为何。时间流逝不会触发。在下一个插件屏障处按更改发生的顺序送达，每个世界的每个字段一个事件，期间的多次更改合并为一个。`weather_change` 可以事先拒绝天气变化。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 80 | 1.22 | global | 否 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 否 | 世界。 |
+| `what` | [`enum:WorldStateField`](types.md#worldstatefield) | 否 | 改变的内容。 |
+| `cause` | [`enum:StateCause`](types.md#statecause) | 否 | 改变它的原因，有多个时为最后一个。 |
+| `before` | `i64` | 否 | 之前的值，含义由 `what` 决定。 |
+| `after` | `i64` | 否 | 改变后的值。走动中的时钟此后可能已继续前进。 |
+
+## game_rule_change
+
+某条游戏规则有了新值。在下一个插件屏障处送达，与 `world_state_change` 一起按顺序排列，期间的多次更改合并为一个。将规则设为其已有的值不会触发。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 81 | 1.22 | global | 否 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `rule` | `str` | 否 | 规则的 ID，例如 `minecraft:keep_inventory`。 |
+| `cause` | [`enum:StateCause`](types.md#statecause) | 否 | 改变它的原因，有多个时为最后一个。 |
+| `before` | `str` | 否 | 之前的值：`true`、`false` 或整数。 |
+| `after` | `str` | 否 | 现在的值。 |

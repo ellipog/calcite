@@ -154,7 +154,28 @@ Unlike the [virtual border](virtual-objects.md#camera-and-border), the real one 
 
 ## Rules, time and weather
 
-These also run in the global instance on any loaded world, need `world_write`, and are applied at the tick barrier after the call succeeds:
+These read any loaded world, from a region or the global instance, and need no capability. They came with API 1.22.
+
+| Call | Does | Fails with |
+| --- | --- | --- |
+| `world_state(world)` | A `WorldState`: the clock's `time`, the `day` it's in, the `day_length`, the `moon_phase`, the `difficulty` and `WORLD_FLAG_` bits for rain, thunder, PvP, mob spawning and more. | `stale_handle` for a world that isn't loaded, `pending` for one that's still opening and `io_error` for one that couldn't be opened. `bad_handle` for a handle that isn't a world's. `wrong_phase` while the plugin loads. |
+| `world_game_rule(world, rule)` | The rule's value as `/gamerule` shows it: `true`, `false` or a number. `pvp` and `spawn_mobs` are the world's own where a plugin set them. | The same, and `not_found` for a rule the server doesn't have. |
+
+Both already show what the same call changed with the calls below, except the moon, which follows a new time once it's applied. `WORLD_FLAG_TIME_RUNNING` stays set during `/tick freeze`. `calcite.worlds` answers the usual questions from them:
+
+```calx
+import calcite.{AbiError, GlobalCtx, World}
+import calcite.worlds.{is_night, rule_on}
+
+fn dark_and_dangerous(ctx: GlobalCtx, world: World) -> bool ! AbiError {
+    let state = try ctx.world_state(world)
+    return is_night(state) and state.difficulty != 0 and try rule_on(ctx, world, "spawn_mobs")
+}
+```
+
+[`"world_state_change"` and `"game_rule_change"`](events.md#world) tell a plugin when one of these changes.
+
+The calls that change them run in the global instance on any loaded world, need `world_write`, and are applied at the tick barrier after the call succeeds:
 
 | Call | Does | Fails with |
 | --- | --- | --- |

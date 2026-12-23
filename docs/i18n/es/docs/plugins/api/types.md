@@ -602,6 +602,49 @@ Cuánto muestra `hide-ores-raycast` a un jugador, para `player_set_visibility_pr
 | `ordinary` | 0 | Los ajustes del operador. |
 | `strict_rays` | 1 | Las líneas salen de donde están los ojos del jugador, no de donde estarán en breve. |
 
+### WorldFlag
+
+Lo que se cumple en un mundo, como bits de `WorldState.flags`. Un conjunto de bits.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `raining` | 1 | Llueve, tal como lo da `weather_change`. Los jugadores ven crecer la lluvia durante unos cinco segundos. |
+| `thundering` | 2 | El trueno está activado, tal como lo da `weather_change`. Solo se nota mientras también llueve. |
+| `has_weather` | 4 | El mundo puede tener clima. Sin este bit, ni llueve ni truena. |
+| `has_clock` | 8 | El mundo tiene un reloj que marca su hora. |
+| `fixed_time` | 16 | El tipo del mundo mantiene su cielo a una hora fija, como los del Nether y el End. El reloj del End sigue avanzando. |
+| `time_running` | 32 | El reloj avanza: no está en pausa y la regla de juego `advance_time` está activada. `/tick freeze` no cuenta, aunque entonces el reloj esté parado. |
+| `hardcore` | 64 | El mundo del servidor es extremo. |
+| `pvp` | 128 | Los jugadores pueden hacerse daño entre sí. |
+| `spawning` | 256 | Los mobs aparecen por sí solos. |
+
+### WorldStateField
+
+De qué trata un evento `world_state_change`, y por tanto qué contienen su `before` y su `after`. Versiones posteriores pueden añadir más.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `time` | 0 | `WorldState.time`, movido de otra forma que por el paso del tiempo. |
+| `weather` | 1 | Los bits `raining` y `thundering` de `WorldFlag`: 0 despejado, 1 lluvia, 3 tormenta, 2 trueno sin lluvia, que los jugadores ven como despejado. |
+| `difficulty` | 2 | `WorldState.difficulty`. |
+| `pvp` | 3 | Si los jugadores pueden hacerse daño entre sí, 0 o 1. |
+| `spawning` | 4 | Si los mobs aparecen por sí solos, 0 o 1. |
+| `time_running` | 5 | Si el reloj avanza, 0 o 1, algo que `/tick freeze` no cambia. |
+
+### StateCause
+
+Qué cambió el estado de un mundo o una regla de juego. Versiones posteriores pueden añadir más.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `command` | 0 | Un comando, sea quien sea quien lo ejecutó. |
+| `sleep` | 1 | Los jugadores durmieron toda la noche. |
+| `cycle` | 2 | El propio ciclo del clima. |
+| `plugin` | 3 | Una llamada `world_set_*` de un plugin. |
+| `client` | 4 | Un operador, desde los menús de su juego. |
+| `management` | 5 | El servidor de administración. |
+| `test` | 6 | El entorno de una prueba del juego. |
+
 ### DataFolderKind
 
 Qué es una ruta de la carpeta de datos del plugin.
@@ -1102,6 +1145,21 @@ Lo que el código de un plugin puede usar en este servidor. 16 bytes, con alinea
 | --- | --- | --- | --- |
 | `memory_bytes` | `u64` | 0 | La memoria máxima que puede tener, en bytes. Si necesita más, se detiene. |
 | `stack_bytes` | `u64` | 8 | Cuánta pila puede usar una llamada, en bytes; 0 para un plugin nativo, cuyas llamadas usan la del servidor. Una llamada que baje más se detiene. |
+
+### WorldState
+
+La hora, el clima y los ajustes de un mundo cargado. 48 bytes, con alineación de 8.
+
+| Campo | Tipo | Desplazamiento | Significado |
+| --- | --- | --- | --- |
+| `time` | `i64` | 0 | Cuántos ticks ha avanzado su reloj, 0 si no tiene reloj. |
+| `day` | `i64` | 8 | Los días que hay en `time`, 0 si `day_length` es 0. |
+| `dimension_type` | `u64` | 16 | El handle `registry_entry` de su tipo de dimensión. |
+| `day_length` | `u32` | 24 | Los ticks de un día en su reloj, 24000 para el reloj del Overworld de vanilla, 0 para un reloj sin días. |
+| `moon_phase` | `u32` | 28 | 0 luna llena, 1 gibosa menguante, 2 cuarto menguante, 3 luna menguante, 4 luna nueva, 5 luna creciente, 6 cuarto creciente, 7 gibosa creciente. |
+| `difficulty` | `u32` | 32 | 0 pacífico, 1 fácil, 2 normal, 3 difícil. |
+| `flags` | `u32` | 36 | Bits de `WorldFlag`. |
+| `reserved` | `u32[2]` | 40 | Cero. |
 
 ### DataFolderStat
 

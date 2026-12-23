@@ -602,6 +602,49 @@ How much `hide-ores-raycast` shows one player, for `player_set_visibility_profil
 | `ordinary` | 0 | The operator's settings. |
 | `strict_rays` | 1 | Lines are drawn from where the player's eyes are, and not from where they'll soon be. |
 
+### WorldFlag
+
+What holds in a world, as the bits of `WorldState.flags`. A bit set.
+
+| Value | Number | Means |
+| --- | --- | --- |
+| `raining` | 1 | It rains, as `weather_change` has it. Players see the rain grow over about five seconds. |
+| `thundering` | 2 | Thunder is on, as `weather_change` has it. It only shows while it rains too. |
+| `has_weather` | 4 | The world can have weather. Without this bit it neither rains nor thunders. |
+| `has_clock` | 8 | The world has a clock its time goes by. |
+| `fixed_time` | 16 | The world's type keeps its sky at one time, as the Nether's and the End's do. The End's clock still runs. |
+| `time_running` | 32 | The clock moves: it isn't paused, and the game rule `advance_time` is on. `/tick freeze` doesn't count, though the clock stands still then. |
+| `hardcore` | 64 | The server's world is hardcore. |
+| `pvp` | 128 | Players can hurt each other. |
+| `spawning` | 256 | Mobs spawn by themselves. |
+
+### WorldStateField
+
+What a `world_state_change` event is about, and so what its `before` and `after` hold. Later versions may add more.
+
+| Value | Number | Means |
+| --- | --- | --- |
+| `time` | 0 | `WorldState.time`, moved other than by passing. |
+| `weather` | 1 | The `raining` and `thundering` bits of `WorldFlag`: 0 clear, 1 rain, 3 thunder, 2 thunder without rain, which players see as clear. |
+| `difficulty` | 2 | `WorldState.difficulty`. |
+| `pvp` | 3 | Whether players can hurt each other, 0 or 1. |
+| `spawning` | 4 | Whether mobs spawn by themselves, 0 or 1. |
+| `time_running` | 5 | Whether the clock moves, 0 or 1, which `/tick freeze` doesn't change. |
+
+### StateCause
+
+What changed a world's state or a game rule. Later versions may add more.
+
+| Value | Number | Means |
+| --- | --- | --- |
+| `command` | 0 | A command, whoever ran it. |
+| `sleep` | 1 | Players slept through the night. |
+| `cycle` | 2 | The weather's own cycle. |
+| `plugin` | 3 | A plugin's `world_set_*` call. |
+| `client` | 4 | An operator, in their game's menus. |
+| `management` | 5 | The management server. |
+| `test` | 6 | A game test's environment. |
+
 ### DataFolderKind
 
 What a path in the plugin's data folder is.
@@ -1102,6 +1145,21 @@ What a plugin's code may use on this server. 16 bytes, aligned to 8.
 | --- | --- | --- | --- |
 | `memory_bytes` | `u64` | 0 | The most memory it may have, in bytes. One that needs more is stopped. |
 | `stack_bytes` | `u64` | 8 | How much of the stack a call may use, in bytes, 0 for a native plugin, whose calls run on the server's own. A call that goes deeper is stopped. |
+
+### WorldState
+
+A loaded world's time, weather and settings. 48 bytes, aligned to 8.
+
+| Field | Type | Offset | Means |
+| --- | --- | --- | --- |
+| `time` | `i64` | 0 | How many ticks its clock has run, 0 without a clock. |
+| `day` | `i64` | 8 | The days in `time`, 0 where `day_length` is 0. |
+| `dimension_type` | `u64` | 16 | Its dimension type's `registry_entry` handle. |
+| `day_length` | `u32` | 24 | The ticks in a day on its clock, 24000 for vanilla's Overworld clock, 0 for a clock without days. |
+| `moon_phase` | `u32` | 28 | 0 full moon, 1 waning gibbous, 2 third quarter, 3 waning crescent, 4 new moon, 5 waxing crescent, 6 first quarter, 7 waxing gibbous. |
+| `difficulty` | `u32` | 32 | 0 peaceful, 1 easy, 2 normal, 3 hard. |
+| `flags` | `u32` | 36 | `WorldFlag` bits. |
+| `reserved` | `u32[2]` | 40 | Zero. |
 
 ### DataFolderStat
 
