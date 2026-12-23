@@ -951,6 +951,9 @@ struct Connection {
     menu_number: i64 = 0
     menu_asked: i64 = 0
     close_reason: str = ""
+    // What a player who died and everyone else is told of it, with their name, while plugins may still close
+    // the menu they have open (CAL-2835).
+    death_waits: Shared<(Component, Component)>? = none
     ready_drops: List<ReadyDrop> = []
     mining_origin: MiningOrigin? = none
     mining_views: Box<MiningViews>? = none
@@ -41156,6 +41159,7 @@ impl Network {
         self.give_back_draws(drawn)
         self.queue_plugin_writes()
         self.take_lent(mut con, lent)
+        self.tell_waiting_death(mut con)
         return outcome
     }
 
@@ -162520,6 +162524,36 @@ impl Network {
         return Blow { known: true, kind: source.kind, tags: types.tags_of(source.kind), cause: cause, direct: direct, is_direct: source.cause == source.direct }
     }
 
+    // Tells a player who died, whose name shows as `victim`, of it with `message`, and then everyone.
+    fn tell_death(mut self, con: mut Connection, message: Component, victim: Component) {
+        let me = con.player.entity_id
+        if self.world.show_death_messages {
+            // Where it can't be written, as vanilla's encoder fails on a string over 65535 bytes,
+            // `exceptionallySend`'s fallback (CAL-701): `death.attack.even_more_magic` naming them,
+            // `death.attack.message_too_long` with the first 256 units of its text in yellow shown
+            // over it.
+            var w = packet_writer(self.world.registries)
+            write_packet(ClientboundPlayerCombatKill { player_id: me, message: message.copy() }, State.Play, mut w)
+            if let problem = w.problem() {
+                let fake = death_too_long(message.get_string(self.lang), victim)
+                self.fell_back(problem, "player_combat_kill")
+                self.send(mut con, ClientboundPlayerCombatKill { player_id: me, message: fake }, State.Play)
+            } else {
+                self.send_bytes(mut con, w.into_bytes())
+            }
+            self.death_message(mut con, message.copy())
+        } else {
+            self.send(mut con, ClientboundPlayerCombatKill { player_id: me, message: Component.literal(String()) }, State.Play)
+        }
+    }
+
+    // The same where it waits for plugins.
+    fn tell_waiting_death(mut self, con: mut Connection) {
+        let waits = con.death_waits.take() else return
+        let (message, victim) = waits.value.copy()
+        self.tell_death(mut con, message, victim)
+    }
+
     // `ServerPlayer.die` of the player, the damage types `types` (D427): their `ENTITY_DIE` first
     // (CAL-275); their death's message,
     // `getDeathMessage`, sent them with `ClientboundPlayerCombatKillPacket` and told everyone,
@@ -162644,23 +162678,12 @@ impl Network {
         for m in missing {
             self.levels[d].unimplemented(m)
         }
-        if self.world.show_death_messages {
-            // Where it can't be written, as vanilla's encoder fails on a string over 65535 bytes,
-            // `exceptionallySend`'s fallback (CAL-701): `death.attack.even_more_magic` naming them,
-            // `death.attack.message_too_long` with the first 256 units of its text in yellow shown
-            // over it.
-            var w = packet_writer(self.world.registries)
-            write_packet(ClientboundPlayerCombatKill { player_id: me, message: message.copy() }, State.Play, mut w)
-            if let problem = w.problem() {
-                let fake = death_too_long(message.get_string(self.lang), victim)
-                self.fell_back(problem, "player_combat_kill")
-                self.send(mut con, ClientboundPlayerCombatKill { player_id: me, message: fake }, State.Play)
-            } else {
-                self.send_bytes(mut con, w.into_bytes())
-            }
-            self.death_message(mut con, message)
+        // A client that's told of a closed menu after its death would close the screen that says so. So where a
+        // plugin may close it, both wait until it has (CAL-2835).
+        if con.player.container != none and self.plugins_listen(EVENT_PLAYER_DEATH) and self.plugins_listen(EVENT_CONTAINER_CLOSE) {
+            con.death_waits = some(Shared((message, victim)))
         } else {
-            self.send(mut con, ClientboundPlayerCombatKill { player_id: me, message: Component.literal(String()) }, State.Play)
+            self.tell_death(mut con, message, victim)
         }
         // What sits on their shoulders let go, `removeEntitiesOnShoulder`, which their hurt did
         // already this tick unless it sat there within 20 ticks, when it stays (CAL-745).
@@ -162723,6 +162746,7 @@ impl Network {
         } else if self.plugins_listen(EVENT_PLAYER_DEATH) {
             _ = self.player_death_event(mut con, [], 0, source)
         }
+        self.tell_waiting_death(mut con)
         // Their scores of `deathCount` one more (CAL-164).
         self.score_criteria(mut con, String("deathCount"), 1, none)
         // Who has the credit for their death, `getKillCredit`, the player who hurt them lately,
