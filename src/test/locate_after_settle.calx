@@ -1,0 +1,170 @@
+/// Regression tests for what's asked of a generator that had settled. With nothing to do for a few
+/// seconds it lets go of its workers. A structure search got none back, so an eye of ender or a
+/// chest's treasure map held the server's tick for good, and neither did the starts of a chunk that
+/// waited only for where the strongholds go (CAL-2920).
+module test.locate_after_settle
+
+import pack.data.{Data}
+import pack.vanilla.{vanilla_jar}
+import rig.registries.{load_vanilla}
+import server.chunk_jobs.{ChunkContext, ChunkJobs, Done, INIT_WANT}
+import server.play.{block_states}
+import std.fs.{is_dir, make_dir_all, remove_dir_all, temp_dir}
+import std.net.{Event, Net}
+import std.path.{join}
+import std.time.{Instant}
+import storage.chunk.{ChunkFormat}
+import world.pos.{ChunkPos}
+import worldgen.generator.{GenSetup}
+import worldgen.locate.{LevelStarts, Reach, Saved, Wanted}
+import worldgen.references.{StartsCame, chunk_key}
+
+const DEADLINE_NS: u64 = 30000000000
+// The generator settles after two seconds with nothing to do, then makes again what it needs about
+// the chunk held, and only two seconds after that do the workers go for good.
+const IDLE_NS: u64 = 6000000000
+
+fn since(start: Instant) -> u64 {
+    return unsafe { Instant.now() }.nanos_since(start)
+}
+
+// Takes in what comes from the jobs till `ns` pass.
+fn idle(net: Net, jobs: mut ChunkJobs, ns: u64) {
+    let start = unsafe { Instant.now() }
+    var events = List<Event>()
+    while since(start) < ns {
+        _ = jobs.take_done()
+        net.poll(20, mut events)
+    }
+}
+
+// Waits for the starts of the chunk at `wanted`, which must hold a stronghold's.
+fn wait_for_stronghold(net: Net, jobs: mut ChunkJobs, wanted: ChunkPos) {
+    let start = unsafe { Instant.now() }
+    var events = List<Event>()
+    loop {
+        var done = jobs.take_done()
+        while let d = done.pop_first() {
+            if let Done.Proto(pos, _, _, _, proto) = d {
+                if pos == wanted {
+                    assert("{proto.starts}".contains("minecraft:stronghold"), "no stronghold starts in its chunk")
+                    return
+                }
+            }
+        }
+        assert(since(start) < DEADLINE_NS, "the chunk's starts didn't come back")
+        net.poll(20, mut events)
+    }
+}
+
+fn wait_for_chunks(net: Net, jobs: mut ChunkJobs, wanted: List<ChunkPos>) {
+    let start = unsafe { Instant.now() }
+    var events = List<Event>()
+    var left = wanted.len()
+    while left > 0 {
+        var done = jobs.take_done()
+        while let d = done.pop_first() {
+            if let Done.Chunk(_, _, _, _, _) = d { left -= 1 }
+        }
+        assert(since(start) < DEADLINE_NS, "{left} of the chunks didn't come back")
+        net.poll(20, mut events)
+    }
+}
+
+// Searches for the nearest stronghold to the block `x`, `z`, as an eye of ender does; the chunk
+// it's in.
+fn find_stronghold(jobs: mut ChunkJobs, x_from: i32, z_from: i32) -> ChunkPos {
+    let known = LevelStarts { chunks: Map<i64, Saved>(), came: StartsCame(), structures: none }
+    var back = jobs.locate_later(Wanted.Tag(String("minecraft:eye_of_ender_located")), x_from, 64, z_from, Reach.Sectors(100), known) ?? panic("no generator")
+    let found = unsafe { back.wait_for(DEADLINE_NS) } ?? panic("the search got no answer")
+    let (x, _, z) = found.at ?? panic("no stronghold was found")
+    return ChunkPos { x: x >> 4, z: z >> 4 }
+}
+
+fn close_jobs(net: Net, jobs: mut ChunkJobs) {
+    let start = unsafe { Instant.now() }
+    var events = List<Event>()
+    var drained = false
+    jobs.close()
+    loop {
+        var done = jobs.take_done()
+        while let d = done.pop_first() {
+            match d {
+                Done.Drained => {
+                    drained = true
+                    jobs.close_io()
+                },
+                Done.Closed(_, _) => return,
+                _ => {},
+            }
+        }
+        assert(since(start) < DEADLINE_NS, "the jobs didn't close, drained: {drained}")
+        net.poll(20, mut events)
+    }
+}
+
+// Jobs that keep their chunks in the folder `root`, emptied first.
+fn jobs_in(net: Net, root: String, ctx: ChunkContext, setup: GenSetup) -> ChunkJobs {
+    if is_dir(root.copy()) { remove_dir_all(root.copy())! }
+    make_dir_all(root.copy())!
+    var jobs = ChunkJobs.new(root, ctx.copy(), some(setup.copy()), net.waker()!, 2, false)
+    jobs.close_permanently_on_stop()
+    return jobs
+}
+
+pub fn main() {
+    let net = Net.new()!
+    let regs = load_vanilla()!.registries
+    let table = block_states(regs)!
+    let blocks = regs.builtin[regs.find_builtin("block")!].copy()
+    let setup = GenSetup {
+        settings: "minecraft:overworld", seed: 1751, structures: true,
+        data: some(Shared(Data.of_zip(vanilla_jar("oracle/jars/server-26.4.1.jar")!))),
+        uncarvable: blocks.tag_values("uncarvable"), blocks: blocks, table: table.copy(),
+        fluids: regs.builtin[regs.find_builtin("fluid")!].copy(),
+        biomes: regs.synced[regs.find("worldgen/biome")!].copy(),
+    }
+    let ctx = ChunkContext { format: ChunkFormat.new(regs)!, table: table, min_section: -4, sections: 24, sky_light: true }
+
+    // Held decorated and no further, as one at the edge of what a player's view loads, so the
+    // generator keeps its scheduler as it settles and only its workers go.
+    let pos = ChunkPos { x: 0, z: 0 }
+    let root = join(temp_dir()!, "calcite-test-locate-after-settle")
+    var jobs = jobs_in(net, root.copy(), ctx, setup)
+    jobs.init_only(pos, INIT_WANT)
+    jobs.ask_chunk(pos)
+    wait_for_chunks(net, mut jobs, [pos])
+    idle(net, mut jobs, IDLE_NS)
+    let near = find_stronghold(mut jobs, 0, 0)
+    let far = find_stronghold(mut jobs, near.x * -16, near.z * -16)
+    assert(near != far, "the same stronghold twice")
+    close_jobs(net, mut jobs)
+    remove_dir_all(root)!
+
+    // With a big backlog to save, only the chunks waited for are made, so the searches for where
+    // the other strongholds go don't go out, and the generator settles without them. What it made
+    // of part of a stronghold it keeps, and nothing is left to make. The backlog gone, the starts
+    // where another stronghold is need such a search and nothing else.
+    let pressed_root = join(temp_dir()!, "calcite-test-starts-after-settle")
+    var pressed = jobs_in(net, pressed_root.copy(), ctx, setup)
+    pressed.press_saves_for_test(true)
+    var part = List<ChunkPos>()
+    var keys = List<i64>()
+    for dz in -1..2 {
+        for dx in -1..2 {
+            part.push(ChunkPos { x: near.x + dx, z: near.z + dz })
+            keys.push(chunk_key(near.x + dx, near.z + dz))
+        }
+    }
+    pressed.prioritize_chunk_wait(keys)
+    for at in part { pressed.ask_chunk(at) }
+    wait_for_chunks(net, mut pressed, part)
+    pressed.prioritize_chunk_wait([])
+    idle(net, mut pressed, IDLE_NS)
+    pressed.press_saves_for_test(false)
+    pressed.ask_proto(far, true)
+    wait_for_stronghold(net, mut pressed, far)
+    close_jobs(net, mut pressed)
+    remove_dir_all(pressed_root)!
+    println("ok")
+}

@@ -23,7 +23,7 @@ import registry.songs.{JukeboxSong, Songs}
 import server.counters.{IdBlock, Seeds}
 import server.log.{Entry}
 import std.palette.{BitStorage}
-import storage.chunk.{ChunkData, Upgrade}
+import storage.chunk.{ChunkData, SectionData, Upgrade}
 import world.biome_palette.{BiomeContainer}
 import world.block_flags.{AIR}
 import world.chunk.{Chunk, HEIGHTMAP_KINDS, MOTION_BLOCKING, MOTION_BLOCKING_NO_LEAVES, OCEAN_FLOOR, OCEAN_FLOOR_WG, TerrainEdits, WORLD_SURFACE, WORLD_SURFACE_WG, heightmap_mask}
@@ -388,6 +388,9 @@ pub struct RegionChunk {
     // Lazy O(1) position index into `block_entities` once a chunk accumulates >= 8 entries.
     be_index: Map<i64, usize>? = none
     pub entities: List<Tag>
+    /// How many of `entities`, the first ones, came with their UUIDs from the save the chunk was
+    /// read from, as what decorates it adds its own after them (CAL-2837).
+    pub saved_entities: usize = 0
     /// Whether its `WORLD_SURFACE_WG` and `OCEAN_FLOOR_WG` heightmaps were read, `get_height`,
     /// which a running level's chunk holds from then on as they were primed (CAL-472, CAL-912).
     pub surface_wg_read: bool = false
@@ -444,6 +447,30 @@ impl SavedLight {
             block.push(none)
         }
         return SavedLight { sky: sky, block: block }
+    }
+
+    /// The light of `sections`, a chunk's saved ones, taken out of them, for a world of `count`
+    /// sections from `min_section`, a later one's over an earlier's at the same height; none where
+    /// none of them has any.
+    pub fn taken_from(sections: mut List<SectionData>, min_section: i32, count: usize) -> SavedLight? {
+        var light: SavedLight? = none
+        for n in 0..sections.len() {
+            let at = sections.len() - 1 - n
+            let i = sections[at].y - min_section
+            if i < -1 or i > i32.wrap(count) or (sections[at].sky_light == none and sections[at].block_light == none) {
+                continue
+            }
+            let l = usize.wrap(i + 1)
+            var kept = light.take() ?? SavedLight.none_of(count)
+            if kept.sky[l] == none {
+                kept.sky[l] = sections[at].sky_light.take()
+            }
+            if kept.block[l] == none {
+                kept.block[l] = sections[at].block_light.take()
+            }
+            light = some(kept)
+        }
+        return light
     }
 
     /// Puts it in `data`, the chunk's save, each layer in its section, as `copyOf` saves them.
@@ -1082,22 +1109,11 @@ impl RegionChunk {
         for _ in 0..count {
             saved_biomes.push(none)
         }
-        var light: SavedLight? = none
+        let light = SavedLight.taken_from(mut sections, min_section, count)
         // From the last saved back, so the first found at a height is the one that's kept.
         while let popped = sections.pop() {
             var section = popped
             let i = section.y - min_section
-            if i >= -1 and i <= i32.wrap(count) and (section.sky_light != none or section.block_light != none) {
-                let l = usize.wrap(i + 1)
-                var kept = light.take() ?? SavedLight.none_of(count)
-                if kept.sky[l] == none {
-                    kept.sky[l] = section.sky_light.take()
-                }
-                if kept.block[l] == none {
-                    kept.block[l] = section.block_light.take()
-                }
-                light = some(kept)
-            }
             if i < 0 or usize.wrap(i) >= count or placed[usize.wrap(i)] {
                 continue
             }
@@ -1187,6 +1203,7 @@ impl RegionChunk {
         for t in fluid_ticks {
             c.fluid_ticks.push(Tick { kind: t.kind, x: t.x, y: t.y, z: t.z, priority: t.priority })
         }
+        c.saved_entities = entities.len()
         c.entities = entities
         for tag in block_entities {
             match tag {
@@ -1224,6 +1241,7 @@ impl RegionChunk {
         self.block_ticks = List<Tick>()
         self.fluid_ticks = List<Tick>()
         self.entities = List<Tag>()
+        self.saved_entities = 0
         for s in 0..self.filled.marked.len() {
             self.filled.marked[s] = List<u16>()
         }
@@ -1240,7 +1258,7 @@ impl RegionChunk {
     /// to -1; with `old`'s block entities, ticks and entities, and `upgrade`, its `UpgradeData`, kept
     /// till it ticks. Its heightmaps are made from its blocks, as `buildTerrain` primes them.
     pub fn retrogen(facts: Facts, made: own Filled?, old: own RegionChunk, missing: List<i64>, upgrade: own Upgrade?, upgrading: bool) -> RegionChunk {
-        let RegionChunk { filled: old_filled, block_entities: block_entities, be_index: old_be_index, block_ticks: block_ticks, fluid_ticks: fluid_ticks, entities: entities, map_log: map_log, pending_log: pending_log, upscaled_biomes: old_biomes, .. } = old
+        let RegionChunk { filled: old_filled, block_entities: block_entities, be_index: old_be_index, block_ticks: block_ticks, fluid_ticks: fluid_ticks, entities: entities, saved_entities: saved_entities, map_log: map_log, pending_log: pending_log, upscaled_biomes: old_biomes, .. } = old
         var f = padded(made ?? old_filled)
         let air = facts.ids.air_state
         var bedrock = air
@@ -1262,6 +1280,7 @@ impl RegionChunk {
         c.block_ticks = block_ticks
         c.fluid_ticks = fluid_ticks
         c.entities = entities
+        c.saved_entities = saved_entities
         c.upgrade = upgrade
         c.upgrading = upgrading
         c.custom_upscaled_biomes = not old_biomes.is_empty()

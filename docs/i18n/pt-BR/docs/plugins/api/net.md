@@ -385,7 +385,7 @@ Retorna 0 se a operação for bem-sucedida.
 
 ## connection_info
 
-Retorna metadados de `connection` como um composto NBT binário sem nome com `handle` (Long), `protocol` (Int), `server_protocol` (Int), `server_version` (String), `state` (Int, `ProtocolState`), `online_mode` (Byte), `velocity_forwarding` (Byte), `compression_threshold` (Int, limite configurado no servidor, -1 se desativada), `encrypted` (Byte), `compressed` (Byte), `translated` (Byte), `host` (String), `port` (Int), `peer_ip` (String) e `peer_port` (Int).
+Retorna metadados de `connection` como um composto NBT binário sem nome com `handle` (Long), `protocol` (Int), `server_protocol` (Int), `server_version` (String), `state` (Int, `ProtocolState`), `online_mode` (Byte), `velocity_forwarding` (Byte), `compression_threshold` (Int, limite configurado no servidor, -1 se desativada), `encrypted` (Byte), `compressed` (Byte), `translated` (Byte), `host` (String, onde o cliente se conectou), `typed_host` (String, o que o jogador digitou, diferente de `host` quando um registro SRV o enviou a outro lugar; só clientes a partir da 26.4 informam isso e, nos demais casos, é `host`), `port` (Int), `peer_ip` (String) e `peer_port` (Int).
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |

@@ -108,7 +108,7 @@ A replacement of a packet a client sends must read as exactly one packet of its 
 
 Play replacements also pass the normal codec checks for the packet, including those for container clicks and creative inventory stacks. Later interceptions see the last accepted body.
 
-For the handshake, Calcite then splits the host name at NUL bytes, where Forge and NeoForge clients add markers such as `FML3`. Velocity's modern forwarding comes later, in login, and these calls don't touch it.
+For the handshake, Calcite then splits the host name at NUL bytes, where Forge and NeoForge clients add markers such as `FML3`, and takes off the connection properties that clients since 26.4 put after a `?`. `connection_info` gives the rest as `host`, and the host the player typed as `typed_host`. `packet_read` gives the host name as the client sent it. A client can send any name, so don't decide who may join by it. Velocity's modern forwarding comes later, in login, and these calls don't touch it.
 
 Interceptions of what a client sends run on the plugin's budget for clients, as every net call for a client does. Their time counts toward what their client may take in the tick, so a slow interception makes that client's later packets wait for a later tick, still in the order it sent them, and leaves other clients' packets alone.
 

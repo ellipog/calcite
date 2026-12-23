@@ -184,6 +184,7 @@ pub fn watch(ctx: GlobalCtx) ! AbiError {
 | --- | --- | --- |
 | `block_get(world, pos)` | 位置にあるブロックステート。呼び出しが実行されている間のワールドから読み取ります。`mob_ai` の `sense` ではこのティックでどのエンティティも動く前の状態、`act` ではモブの番が始まった時点の状態で、それまでの番による変更を含みます。`combat` の呼び出しでは攻撃の時点の状態です。ワールドの上下は `minecraft:void_air` です。 | 別のワールドや呼び出し元のリージョン外の位置には `out_of_region`。チャンクが完全に読み込まれていなければ `not_found`。読み込まれていないワールドには `stale_handle`。権限プロバイダーの呼び出しでは `wrong_phase`。 |
 | `block_set(world, pos, state, flags)` | 呼び出しが成功した後、バニラの `setBlock` が `flags` で行うのと同じように、位置のブロックステートを設定します。[ブロックが設定されるタイミング](#when-blocks-are-set)を参照してください。 | ワールドの上下の位置、存在しないステート、不明なフラグには `bad_argument`。別のワールドや呼び出し元のリージョン外の位置には `out_of_region`。チャンクが完全に読み込まれていなければ `not_found`。1 回の呼び出しで、そのサービスの分も含めて 32,768 ブロックを超えると `budget_exceeded`。読み込まれていないワールドには `stale_handle`。`mob_ai`、`combat`、`block_rules` の呼び出し、権限プロバイダーの呼び出しでは `wrong_phase`。 |
+| `block_decay_leaves(world, pos, state)` | 距離 7 の永続化されていない葉に自然なティックを予約します。検査、上限、順序は `block_set` と同じです。成功は予約のみを示します。実行時に状態が変わっていた場合、他のブロック、支えのある葉、永続化された葉、保護された位置は対象外です。通常のティックとドロップの規則に従います。チャンクのランダムティック中に要求した場合は、それが終わった後に実行されます。 | `block_set` と同じです。 |
 | `blocks_read(world, box)` | `BlockBox` 内（両端の角を含む）のすべてのステート。Y、次に Z、次に X の順に並んだリトルエンディアンの `u32`。X が最も速く変わります。最大 4,096 ブロックで、たとえば 16×16×16 の立方体です。各ブロックを `block_get` と同じように読み取ります。 | 4,096 ブロックを超える場合や、辺の向きが逆の場合は `bad_argument`。別のワールドや、呼び出し元のリージョン外のチャンクにかかるボックスには `out_of_region`。ボックス内のチャンクが完全に読み込まれていなければ、何も読まずに `not_found`。読み込まれていないワールドには `stale_handle`。権限プロバイダーの呼び出しでは `wrong_phase`。 |
 | `blocks_write(world, box, states, flags)` | 同じ順序で、ボックス内のすべてのステートを設定します。各ブロックは `block_set` と同じように設定されます。最大 4,096 ブロックです。 | 4,096 ブロックを超える場合、辺の向きが逆の場合、ステートが 1 ブロックあたり 4 バイトでない場合は `bad_argument`。いずれかのブロックに `block_set` が返すはずの拒否があれば、ボックス全体が拒否され、何も設定されません。 |
 | `block_entity_nbt_read(world, pos)` | `/data get block` で表示されるブロックエンティティの NBT。 | `out_of_region`、`not_found`。 |
@@ -396,9 +397,34 @@ pub fn turned(ctx: RegionCtx, src: Source) -> Text ! Text {
 | --- | --- | --- |
 | `world_play_sound(world, sound, at, volume, pitch)` | そのサウンドのバニラでの範囲内にいるプレイヤーに、サウンドイベントを再生します。音量とピッチは 1 が通常の値です。 | 負か有限でない音量とピッチ、ワールドの外の位置は `bad_argument`。サウンドイベントでないものは `bad_handle`。`out_of_region`。 |
 | `world_particles(world, particle, at, spread, count, speed)` | 32 ブロック以内のプレイヤーにパーティクルを表示します。 | 負の数か速度、ワールドの外の位置は `bad_argument`。パーティクルの種類でないものは `bad_handle`。`out_of_region`。オプションの必要なパーティクルは `unsupported`。 |
+| `particle_show(world, particle, at, spread, count, speed, flags, player)` | オプション付きのパーティクルを、32 ブロック以内のプレイヤーか、1 人の `player` に表示します。`flags` に `PARTICLE_FLAG_FORCE` を入れると、`/particle` の `force` と同じく 512 ブロック先まで、パーティクルを減らす設定のプレイヤーにも表示します。入れない場合、クライアントは 32 ブロックより遠いものを表示しません。 | バニラが読み取れない種類かオプション、送信できないアイテム、1 MiB を超えるパーティクル、未知のフラグ、負の数か速度、ワールドの外の位置、`player` のいるワールドではない `world` は `bad_argument`。壊れた NBT は `bad_layout`。`out_of_region`。別のリージョンか別のワールドにいる `player` も同じです。退出したか死亡した `player` は `stale_handle`。プラグインが登録したパーティクルの種類は `unsupported`。 |
 
 `player_play_sound(player, sound, at, volume, pitch)` と `player_particles(player, particle, at, spread, count, speed)` は、その地点がどれだけ離れていても 1 人のプレイヤーに送信し、同じように失敗します。位置はプレイヤーのいるワールドのものです。
 
-オプションが必要で、これらのどの呼び出しでも指定できないパーティクルは、`block`、`block_marker`、`falling_dust`、`dust_pillar`、`block_crumble`、`dust`、`dust_color_transition`、`effect`、`instant_effect`、`entity_effect`、`tinted_leaves`、`flash`、`item`、`vibration`、`trail`、`shriek`、`sculk_charge`、`dragon_breath`、`current_down`、`bubble_column_up`、そして 4 つの `geyser` 系です。
+オプションのあるパーティクルは、`block`、`block_marker`、`falling_dust`、`dust_pillar`、`block_crumble`、`dust`、`dust_color_transition`、`effect`、`instant_effect`、`entity_effect`、`tinted_leaves`、`flash`、`item`、`vibration`、`trail`、`shriek`、`sculk_charge`、`dragon_breath`、`current_down`、`bubble_column_up`、そして 4 つの `geyser` 系です。表示できるのは `particle_show` だけです。`particle` は `type` とそのオプションを `/particle` と同じ名前で入れた NBT コンパウンドで、`calcite.kit.Particle` で作れます。
+
+| メソッド | パーティクル |
+| --- | --- |
+| `Particle.dust(color, scale: 1.0)` | 色が `0xRRGGBB` の粉。大きさは 0.01 から 4 です。 |
+| `Particle.dust_transition(from, to, scale: 1.0)` | ある色から別の色へ変わる粉。 |
+| `Particle.block(state, name: "minecraft:block")` | ブロックの破片。状態は `block_state_name` が返す形で書きます。`name` で、ブロックを使うほかのパーティクルを選べます。 |
+| `Particle.item(stack)` | `item_make` が返すアイテムの破片。 |
+| `Particle.of(name)` | 任意の種類。`set(option, value)` でオプションを付けます。 |
+
+プレイヤーの周りにオレンジ色の粉を出し、近くの全員に見せる例です。
+
+```calx
+@command("glow")
+pub fn glow(ctx: RegionCtx, src: Source) ! Text {
+    let player = src.player() else fail Text.plain("Only players can use this.")
+    let here = try ctx.player_location(player)
+    let at = Vec3 { x: here.x, y: here.y + 1.0, z: here.z }
+    let spread = Vec3 { x: 0.3, y: 0.5, z: 0.3 }
+    let dust = Particle.dust(0xff8000)
+    try ctx.particle_show(World { raw: here.world }, dust.bytes(), at, spread, 20, 0.0, 0, none)
+}
+```
+
+`particle_show` は API 1.18 で追加されました。それより古いサーバーも、ネイティブと WASM のどちらのプラグインも読み込みますが、この呼び出しは `unsupported` を返し、何も表示しません。プラグイン独自のパーティクルの種類でも `unsupported` になるので、先に `ctx.abi_version()` が `0x10012` (1.18) 以上かどうかを確かめてください。
 
 リファレンス（英語）：[ワールド](../../../../../docs/plugins/api/world.md)、[ブロック](../../../../../docs/plugins/api/block.md)。

@@ -1,0 +1,77 @@
+/// Full saves whose write of an entity chunk is replaced before it's on the disk, each followed by one
+/// that still lets go of the journal records from before it (CAL-2862, D2570).
+///
+/// The forced chunk E of `cal_1945_order`, with an item in it. In each round the item's changed, a full
+/// save writes E, and E's let unload some ticks later, one more in each round, which writes it again.
+/// The ticks run faster than the saver, so in about four of the ten the unload's write is of the next
+/// journal batch and replaces the full save's while that's still held. The entity thread then says it's
+/// written the full save once the unload's write is on the disk too, and the next full save lets go of
+/// the records before it. It said no before, so that one let go of nothing.
+module test.cal_2862
+
+import std.crypto.{RsaKey}
+import test.cal_1945_order.{finish, start, wait_saves}
+import test.support.hostile.{Rig, Vanilla, load_vanilla_data}
+
+// Two journal batches of 5 ticks.
+const ROUNDS: i32 = 10
+
+// `n` ticks one after the other, waiting for nothing between.
+fn rush(rig: mut Rig, n: i32) {
+    for _ in 0..n {
+        rig.now += 50000000
+        rig.server.tick(rig.now)
+    }
+}
+
+// Ticks till the chunk and entity threads have all said whether they've written the last full save, and
+// its tick: one can wait for the next batch, which only a tick hands out.
+fn answered(rig: mut Rig) -> u64 {
+    for _ in 0..400 {
+        if let (at, left) = rig.server.journal_probes_left() {
+            if left == 0 {
+                return at
+            }
+        }
+        rig.tick_step()
+        wait_saves(mut rig)
+    }
+    panic("cal_2862: the chunk and entity threads never said whether they'd written the full save")
+}
+
+fn pruned_where_writes_are_replaced(v: Vanilla, rsa: RsaKey) -> List<String> {
+    let (started, folder, rescue, _) = start(v, rsa, String("replaced"))
+    var rig = started
+    var skipped = List<String>()
+    for round in 0..ROUNDS {
+        rig.console(String("forceload add 160 160 175 175"))
+        rig.tick_n(10)
+        rig.console("data modify entity @e[tag=e,limit=1] Item.count set value {3 + round}")
+        rig.tick_n(1)
+        wait_saves(mut rig)
+        rig.server.save_everything()
+        rush(mut rig, round)
+        rig.server.rcon(String("forceload remove 160 160 175 175"))
+        _ = rig.server.rcon_reply()
+        rush(mut rig, 2)
+        // The full save's batch on the disk, and none after it handed out yet.
+        wait_saves(mut rig)
+        let at = answered(mut rig)
+        rig.server.save_everything()
+        if rig.server.journal_logs_waiting() != some(at) {
+            skipped.push("{round}")
+        }
+        wait_saves(mut rig)
+        _ = answered(mut rig)
+    }
+    finish(mut rig, folder, rescue)
+    return skipped
+}
+
+pub fn main() {
+    let v = load_vanilla_data()
+    let rsa = RsaKey.generate(1024)
+    let skipped = pruned_where_writes_are_replaced(v, rsa)
+    assert(skipped.is_empty(), "cal_2862: the full save after let go of nothing in {skipped.len()} of {ROUNDS} rounds, those where E was let go of this many ticks after the full save: {skipped.join(", ")}")
+    println("ok")
+}

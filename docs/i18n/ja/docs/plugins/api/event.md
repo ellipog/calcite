@@ -135,3 +135,17 @@ int32_t calcite_v1_event_lookup(uint64_t ctx, const uint8_t* plugin_ptr, size_t 
 | `name` | `str` | イベント名。 |
 
 結果: `u32`. イベント ID。
+
+## event_flags
+
+ハンドラーが現在のイベントに対してできることを返します。キャンセルできるか、フィールドを変更できるか、今の時点でキャンセルされているかが分かります。`block_break` のように、常にキャンセルできるとは限らないイベントがあるため、キャンセルを前提とする処理の前に読み取ってください。`observe` ハンドラーでは `cancellable` も `writable` も付きません。イベントハンドラーの外では `wrong_phase` を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 275 | 1.17 | region, global, net | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_event_flags(uint64_t ctx, uint32_t* out);
+```
+
+結果: [`enum:EventFlag`](types.md#eventflag). `EventFlag` のビット。

@@ -31,6 +31,7 @@ import std.thread.{sleep}
 import std.time.{Instant}
 import test.play.{permission_adoption, permission_commands, typed_border_commands}
 import test.support.hostile.{Rig, answer, load_vanilla_data, open_server, packet, stopped, use_on}
+import test.support.plugin_compiler.{has_wasm_ld}
 import test.support.plugin_fixture.{build_plugin, fixture_runtimes}
 import world.pos.{BlockPos}
 
@@ -236,7 +237,7 @@ fn typed_border_fixtures(prebuilt: String?, publish: String?) {
 
 fn events_only() -> String {
     return String(#"
-import calcite.{GlobalCtx, STATUS_MISSING_CAPABILITY}
+import calcite.{EVENT_FLAG_CANCELLABLE, EVENT_FLAG_WRITABLE, GlobalCtx, STATUS_MISSING_CAPABILITY}
 import calcite.attrs.{on, plugin}
 import calcite.kit.{Event, to_bytes}
 import std.nbt.{Tag}
@@ -251,8 +252,11 @@ pub fn preprocess(token: u64, event: Event) {
     let ctx = GlobalCtx { token: token }
     let Tag.String(line) = event.fields.find(String("command")) else return
     if line == "say hook-events-original" {
+        let flags = ctx.event_flags()!
         if let err(e) = ctx.event_set_field("command", to_bytes(Tag.String("say hook-events-rewritten"))) {
-            assert(e.code == STATUS_MISSING_CAPABILITY)
+            assert(e.code == STATUS_MISSING_CAPABILITY and flags == EVENT_FLAG_CANCELLABLE)
+        } else {
+            assert(flags == EVENT_FLAG_CANCELLABLE | EVENT_FLAG_WRITABLE)
         }
     } else if line == "say hook-events-cancel" {
         Event.cancel(ctx, true)!
@@ -505,7 +509,8 @@ fn build(scratch: String, dir: String, wasm: bool, id: String, code: String) {
         args.push(String("--plugin"))
     }
     args.extend(["{id}.calx", String("-o"), join(dir.copy(), "{id}.{ext}")])
-    let built = Command.new(variable("CALX") ?? which("calx")!).args(args).dir(scratch.copy()).env_remove(String("CALX_CC")).env_remove(String("STACK_REAL_CLANG")).env_remove(String("STACK_HOOK_OBJ")).env_remove(String("STACK_REPORT_DIR")).output()!
+    let calx = variable("CALX") ?? which("calx") else panic("the permission fixtures need calx")
+    let built = Command.new(calx).args(args).dir(scratch.copy()).env_remove(String("CALX_CC")).env_remove(String("STACK_REAL_CLANG")).env_remove(String("STACK_HOOK_OBJ")).env_remove(String("STACK_REPORT_DIR")).output()!
     if not built.status.success() { panic("{built.text()}{built.error_text()}") }
 }
 
@@ -714,7 +719,7 @@ pub fn main() {
     }
     if let dir = variable("CALCITE_PERMISSION_NATIVE_DIR") {
         let gone = if let value = variable("CALCITE_PERMISSION_LOST") { some(value == "fallback") } else { none }
-        exercise(dir, false, variable("CALCITE_PERMISSION_PINNED") != none, gone)
+        exercise(dir, variable("CALCITE_PERMISSION_WASM") != none, variable("CALCITE_PERMISSION_PINNED") != none, gone)
         return
     }
     let prebuilt = variable("CALCITE_PERMISSION_FIXTURES")
@@ -724,7 +729,7 @@ pub fn main() {
         let kind = if wasm { String("wasm") } else { String("native") }
         if let root = prebuilt {
             if wasm and not is_dir(join(root.copy(), kind.copy())) { continue }
-        } else if wasm and which("wasm-ld") == none { continue }
+        } else if wasm and not has_wasm_ld() { continue }
         let scratch = temp_dir()!
         let plugins = join(scratch.copy(), "plugins")
         if let root = prebuilt {
@@ -740,12 +745,12 @@ pub fn main() {
             copy_dir_all(plugins, join(root.copy(), kind.copy()))!
         } else {
             for fallback in [false, true] {
-                if wasm {
-                    exercise(scratch, true, false, some(fallback))
-                } else {
-                    let child = Command.new(current_exe()).arg("plugin_command_permissions").env("CALCITE_PERMISSION_NATIVE_DIR", scratch.copy()).env("CALCITE_PERMISSION_LOST", if fallback { "fallback" } else { "refuse" }).output()!
-                    assert(child.status.success(), "{child.text()}{child.error_text()}")
-                }
+                // This reloads a plugin, and the lock on a reload's copies is held until the process
+                // ends. Windows removes no file that's open.
+                var cmd = Command.new(current_exe()).arg("plugin_command_permissions").env("CALCITE_PERMISSION_NATIVE_DIR", scratch.copy()).env("CALCITE_PERMISSION_LOST", if fallback { "fallback" } else { "refuse" })
+                if wasm { cmd = cmd.env("CALCITE_PERMISSION_WASM", "1") }
+                let child = cmd.output()!
+                assert(child.status.success(), "{child.text()}{child.error_text()}")
             }
             for pinned in [false, true] {
                 if pinned { write_text(join(plugins.copy(), "overrides.toml"), String("permissions = \"ranks\"\n"))! }

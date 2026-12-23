@@ -516,7 +516,7 @@ Returnerar 0 vid framgång.
 
 ## player_particles
 
-Skickar partiklar bara till den här spelaren i den anropande regionen, utan kontroll av avstånd på serversidan. Partikeltyper som kräver alternativ returnerar `unsupported`.
+Skickar partiklar bara till den här spelaren i den anropande regionen, utan kontroll av avstånd på serversidan. Partikeltyper med alternativ returnerar `unsupported`: visa dem med `particle_show`.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |

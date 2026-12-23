@@ -87,6 +87,10 @@ Players are told what vanilla tells them: that they're banned, why and until whe
 
 Vanilla lets an address try to log in as often as it likes. On a public server, `login-throttle=4000` in `calcite.properties` refuses a try from an address that tried less than 4 seconds before, and tells the player to wait a moment.
 
+An address can also have at most 32 connections open whose players haven't joined yet, status pings included. Any more are closed at once, and the log says so at most once a minute for each address. An IPv6 address counts together with the rest of its /48. Players who have joined don't count, so any number of them can play from one address. `pending-connections-per-address` sets the limit, and `0` means no limit, as in vanilla.
+
+`127.0.0.1` and the addresses of private networks, Tailscale's `100.64.0.0/10` included, have no limit, since a proxy or tunnel you run may give every player one of those. With `velocity-forwarding` on, no address has one. If a proxy or tunnel elsewhere gives all players one public address, raise the limit.
+
 ## Anti-xray
 
 An x-ray client draws the world without its stone, so it shows every ore and buried chest the server sends it. Calcite's anti-xray stops sending what no player can see. It's off by default and comes in layers, each turned on in `calcite.properties`; the others need `hide-ores=true`.

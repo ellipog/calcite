@@ -385,7 +385,7 @@ int32_t calcite_v1_connection_protocol_set(uint64_t ctx, uint64_t connection, in
 
 ## connection_info
 
-以无名二进制 NBT 复合标签返回 `connection` 的元数据，包含 `handle` (Long)、`protocol` (Int)、`server_protocol` (Int)、`server_version` (String)、`state` (Int, `ProtocolState`)、`online_mode` (Byte)、`velocity_forwarding` (Byte)、`compression_threshold` (Int，服务器配置的阈值，禁用时为 -1)、`encrypted` (Byte)、`compressed` (Byte)、`translated` (Byte)、`host` (String)、`port` (Int)、`peer_ip` (String) 和 `peer_port` (Int)。
+以无名二进制 NBT 复合标签返回 `connection` 的元数据，包含 `handle` (Long)、`protocol` (Int)、`server_protocol` (Int)、`server_version` (String)、`state` (Int, `ProtocolState`)、`online_mode` (Byte)、`velocity_forwarding` (Byte)、`compression_threshold` (Int，服务器配置的阈值，禁用时为 -1)、`encrypted` (Byte)、`compressed` (Byte)、`translated` (Byte)、`host` (String，客户端连接的主机)、`typed_host` (String，玩家输入的主机；SRV 记录将其指向别处时与 `host` 不同。只有 26.4 及以后的客户端会提供，否则与 `host` 相同)、`port` (Int)、`peer_ip` (String) 和 `peer_port` (Int)。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |

@@ -2240,4 +2240,28 @@ int32_t calcite_v1_connection_resend(uint64_t ctx, uint64_t connection) {
     return t->connection_resend(t->host, ctx, connection);
 }
 
+int32_t calcite_v1_event_flags(uint64_t ctx, uint32_t* out) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 275u || (size_t)t->struct_size < offsetof(CalciteHostV1, event_flags) + sizeof(t->event_flags) || t->event_flags == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->event_flags(t->host, ctx, out);
+}
+
+int32_t calcite_v1_particle_show(uint64_t ctx, uint64_t world, const uint8_t* particle_ptr, size_t particle_len, const uint8_t* at_ptr, size_t at_len, const uint8_t* spread_ptr, size_t spread_len, int32_t count, float speed, uint32_t flags, uint64_t player) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 276u || (size_t)t->struct_size < offsetof(CalciteHostV1, particle_show) + sizeof(t->particle_show) || t->particle_show == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->particle_show(t->host, ctx, world, particle_ptr, particle_len, at_ptr, at_len, spread_ptr, spread_len, count, speed, flags, player);
+}
+
+int32_t calcite_v1_block_decay_leaves(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t state) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 277u || (size_t)t->struct_size < offsetof(CalciteHostV1, block_decay_leaves) + sizeof(t->block_decay_leaves) || t->block_decay_leaves == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->block_decay_leaves(t->host, ctx, world, pos_ptr, pos_len, state);
+}
+
 #endif

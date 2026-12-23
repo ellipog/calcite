@@ -7,7 +7,7 @@ import { Markdown, resolve } from '@/components/markdown';
 import { docHref, routes } from '@/lib/docs';
 import { DOCS_DIR, localePath, LOCALES } from '@/lib/i18n/config';
 import { docs, ROOT } from '@/lib/repo';
-import { PLUGIN_DOCS, PLUGIN_STORE } from '@/lib/site';
+import { PLUGIN_DOCS, PLUGIN_STORE, SITE } from '@/lib/site';
 import { STORE_BASE } from '@/lib/store/config';
 import nextConfig from '../../next.config';
 
@@ -33,6 +33,12 @@ test('old store URLs permanently redirect to /plugins within their locale, and /
 	assert.deepEqual(redirects?.find((r) => r.source === '/en/store/:path+'), { source: '/en/store/:path+', destination: '/plugins/:path+', permanent: true });
 	assert.deepEqual(redirects?.find((r) => r.source === '/en/plugins/plugins'), { source: '/en/plugins/plugins', destination: '/plugins', permanent: true });
 	assert.deepEqual(redirects?.find((r) => r.source === '/en/plugins/plugins/:path+'), { source: '/en/plugins/plugins/:path+', destination: '/plugins/:path+', permanent: true });
+});
+
+test("a decision's id in the text links to it, with three digits or four", () => {
+	const html = renderToStaticMarkup(<Markdown source="Settled (D16), then again (D2306, D2560), and D9999 isn't one." path="docs/plugins/STORAGE.md" />);
+	const links = [...html.matchAll(/<a [^>]*href="([^"]+)"[^>]*title="([^"]+)"[^>]*>(D\d+)<\/a>/g)].map((m) => [m[3], m[1].replace(SITE.blob, ''), m[2].slice(0, 15)]);
+	assert.deepEqual(links, [['D16', 'docs/decisions.md', 'Plugin instance'], ['D2306', 'docs/decisions.md', 'Rescue recovery'], ['D2560', 'docs/decisions/D2560.md', 'A new decision ']]);
 });
 
 // Use the generated files, not the index table that drives discovery.

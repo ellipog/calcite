@@ -451,7 +451,7 @@ Antes de aplicar um efeito de poção ou consumível a um alvo. Cancelar ignora 
 
 ## projectile_hit
 
-Um projétil atingiu uma entidade ou um bloco. Cancelar deixa o projétil passar. O servidor ainda não dispara este evento.
+Um projétil vai atingir uma entidade ou um bloco. Cancelar o impacto em uma entidade deixa o projétil passar por ela e seguir voando. Cancelar o impacto em um bloco deixa o bloco como está e impede o que o projétil faria ali.
 
 | ID | Desde | Escopos | Cancelável | Recurso |
 | --- | --- | --- | --- | --- |
@@ -497,7 +497,7 @@ Uma criatura está escolhendo um novo alvo. O servidor ainda não dispara este e
 
 ## portal_use
 
-Um jogador vai atravessar um portal, antes de a saída ser construída. As outras entidades ainda não disparam o evento.
+Um jogador ou outra entidade vai atravessar um portal, antes de a saída ser construída.
 
 | ID | Desde | Escopos | Cancelável | Recurso |
 | --- | --- | --- | --- | --- |

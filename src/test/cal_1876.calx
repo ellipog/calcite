@@ -49,8 +49,9 @@ import storage.players.{PlayerFiles}
 import storage.region.{Compression, External}
 import storage.regions.{ChunkRead, encode_tag}
 import storage.rescue.{ATTEMPT, Attempt, CHANGING, Header, Journal, JournalSetup, KEPT_PART, LiveJournal, LiveProviderJournal, PART, ProviderMutation, RECOVERING, Recovery, RecoveryStores, StoreFor, dimension_of, file_start, find_attempt, frame, journal_files, parse_attempt, provider_file_start, provider_record, read_journal, read_provider_journal, read_provider_record, read_section_journal, read_section_record, recover_in, recover_through, section_file_start, section_record, spatial_key}
+import storage.held.{Contents}
 import storage.section_delta.{SectionEntry, SectionResult, SectionState, read_section_state, wire_section_revision}
-import storage.store.{DimensionStores, InstanceFactory, InstanceRead, RecordKind, RecordStore, Refused, StorageInstance, StoreId, StoreOwners}
+import storage.store.{Checkpointed, DimensionStores, InstanceFactory, InstanceRead, RecordKind, RecordStore, Refused, StorageInstance, StoreId, StoreOwners}
 import storage.store.{JournalWrite, RevisionRead, RevisionWrite, revision_step}
 import storage.world.{gzipped}
 import test.support.rescue_handles.{check_rescue_handles_closed}
@@ -2444,11 +2445,11 @@ fn section_provider_recovery(dir: String) {
     var state = SectionState()
     state.sections.insert(0, [0u8; 64])
     state.sections.insert(1, [1u8; 4096])
-    check(checkpoint.write_sections(pos, state.copy(), mut lines) == none, "initial section snapshot")
+    check(checkpoint.write(RecordKind.Chunk, pos, Contents.Sections(state.copy()), mut lines) == Checkpointed.Saved, "initial section snapshot")
     let record_file = "{case}/store/0/region/9.0.nbt"
     let prior = read(record_file.copy())!
     state.sections[0][0] = 2
-    check(checkpoint.write_sections(pos, state.copy(), mut lines) == none, "delta conflict did not retry with a snapshot")
+    check(checkpoint.write(RecordKind.Chunk, pos, Contents.Sections(state.copy()), mut lines) == Checkpointed.Saved, "delta conflict did not retry with a snapshot")
     state.metadata.insert("clock", [3u8])
     var chunk_store = stores.take(RecordKind.Chunk)!
     check(chunk_store.write([(pos, some(state.encode_snapshot()!))], 0, mut lines).all_written(), "held section write failed")
@@ -2729,13 +2730,14 @@ fn provider_batch(case: String, factory: LiveMutationFactory, count: i32, kept: 
     return result.failed.copy()
 }
 
-// A batch whose fourth record the provider refuses, one the instance faults at, and one with a
-// record whose load faults every instance: only the records main's saves one at a time would lose
-// fail.
+// A batch whose fourth record the provider refuses once, which it has by the close (CAL-2828), one
+// the instance faults at, and one with a record whose load faults every instance: only that one
+// fails.
 fn provider_batch_failures(dir: String) {
     let refused = "{dir}/provider-batch-refused"
-    let after = provider_batch(refused.copy(), LiveMutationFactory { case: refused, refuse_at: 5 }, 6, 3, -1)
-    check(after.len() == 3 and after[0].0 == pos_at(3) and after[2].0 == pos_at(5) and after[0].1 == "no room left", "a refused record of a batch: {after}")
+    let after = provider_batch(refused.copy(), LiveMutationFactory { case: refused.copy(), refuse_at: 5 }, 6, 6, 3)
+    check(after.is_empty(), "a refused record of a batch isn't kept: {after}")
+    check(read("{refused}/store/0/entities/3.0.nbt")![16..].copy() == entities_nbt(pos_at(3), "batch"), "a refused record of a batch isn't saved by the close")
     let faulted = "{dir}/provider-batch-faulted"
     let none_lost = provider_batch(faulted.copy(), LiveMutationFactory { case: faulted, fault_at: 5 }, 6, 6, -1)
     check(none_lost.is_empty(), "a fault in a batch lost records: {none_lost}")

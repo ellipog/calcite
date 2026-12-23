@@ -113,7 +113,7 @@ fn flatten_batches(batches: List<ToldBatch>) -> List<Told> {
 // Compares two waypoint packet lists in exact global dispatch order: every `(receiver, operation,
 // body)` entry must match index-for-index, byte for byte, so receiver-side side effects such as
 // `stat_scores` broadcasts stay in exact vanilla order.
-fn assert_exact_told_equal(got: List<Told>, want: List<Told>, what: str) {
+fn assert_exact_told_equal(got: List<Told>, want: List<Told>, what: String) {
     expect(got.len() == want.len(), "{what}: total packets {got.len()} != {want.len()}")
     for i in 0..got.len() {
         expect(got[i].receiver == want[i].receiver, "{what}: pkt {i} receiver {got[i].receiver} != {want[i].receiver}")
@@ -287,7 +287,13 @@ fn bounds_of(bs: List<Beacon>) -> DimBounds {
     return b
 }
 
-fn run_parity_move(fast: mut Waypoints, reference: mut Waypoints, bs: List<Beacon>, mover_idx: usize, label: str) {
+fn run_parity_move(fast: mut Waypoints, reference: mut Waypoints, bs: List<Beacon>, mover_idx: usize, label: String) {
+    let (got, want) = both_moves(mut fast, mut reference, bs, mover_idx, label)
+    assert_exact_told_equal(got, want, label)
+}
+
+// What a move tells by the quick ways, and by a look at every link.
+fn both_moves(fast: mut Waypoints, reference: mut Waypoints, bs: List<Beacon>, mover_idx: usize, label: String) -> (List<Told>, List<Told>) {
     let m = bs[mover_idx].copy()
     let (bx, by, bz) = (i32.saturate(m.x.floor()), i32.saturate(m.y.floor()), i32.saturate(m.z.floor()))
     var ref_out = List<Told>()
@@ -313,11 +319,11 @@ fn run_parity_move(fast: mut Waypoints, reference: mut Waypoints, bs: List<Beaco
         expect(done, "{label}: update_moved_fast should succeed for default-range players")
         fast_out = flatten_batches(batches)
     }
-    assert_exact_told_equal(fast_out, ref_out, label)
     expect(fast.non_block_count() == reference.non_block_count(), "{label}: non_block_count {fast.non_block_count()} != {reference.non_block_count()}")
+    return (fast_out, ref_out)
 }
 
-fn run_parity_seek(fast: mut Waypoints, reference: mut Waypoints, bs: List<Beacon>, seeker_idx: usize, label: str) {
+fn run_parity_seek(fast: mut Waypoints, reference: mut Waypoints, bs: List<Beacon>, seeker_idx: usize, label: String) {
     let m = bs[seeker_idx].copy()
     let (bx, by, bz) = (i32.saturate(m.x.floor()), i32.saturate(m.y.floor()), i32.saturate(m.z.floor()))
     var ref_out = List<Told>()
@@ -849,8 +855,179 @@ fn diagonal_and_multi_block_steps_use_step_block_fast() {
     run_parity_move(mut mfast, mut mref, mbs, 0, "mixed mdist=6/mdist=1 parity")
 }
 
+// A player far off goes farther away, only looked at as one who receives, then comes back to near
+// where they were. The other walks across the way and is still told of each turn as it's due
+// (CAL-2710).
+fn a_receivers_look_counts_their_move() {
+    var fast = Waypoints()
+    var reference = Waypoints()
+    var bs: List<Beacon> = [player(1, 0.5, 0.5, 4), player(2, 1024.5, 0.5, 4)]
+    var fast_out = List<Told>()
+    var ref_out = List<Told>()
+    fast.add_player(1, [bs[0].copy()], true, mut fast_out)
+    fast.add_player(2, bs, true, mut fast_out)
+    reference.add_player(1, [bs[0].copy()], true, mut ref_out)
+    reference.add_player(2, bs, true, mut ref_out)
+    bs[0] = player(1, 0.5, 0.6, 4)
+    run_parity_move(mut fast, mut reference, bs, 0, "a step")
+    bs[0] = player(1, -59.5, 12.6, 4)
+    fast.update_player(1, bs, true, mut fast_out)
+    reference.update_player(1, bs, true, mut ref_out)
+    bs[1] = player(2, 1024.5, 0.75, 4)
+    run_parity_move(mut fast, mut reference, bs, 1, "the first step across")
+    bs[0] = player(1, 0.5, 4.1, 4)
+    run_parity_move(mut fast, mut reference, bs, 0, "back")
+    for i in 0..56 {
+        bs[1] = player(2, 1024.5, 1.0 + f64(i) * 0.25, 4)
+        run_parity_move(mut fast, mut reference, bs, 1, "walking across")
+    }
+}
+
+// The way to a player due south of another goes from half a turn one way to half a turn the other as
+// either steps across. That counts as a whole turn, `EntityAzimuthConnection.update`, so it's told
+// again, where the quick ways took it for none (CAL-2882).
+fn a_way_that_crosses_due_south_is_told() {
+    var fast = Waypoints()
+    var reference = Waypoints()
+    var bs: List<Beacon> = [player(1, 0.4, 0.5, 6), player(2, 0.5, 500.5, 6)]
+    var joined = List<Told>()
+    fast.add_player(1, bs, true, mut joined)
+    fast.add_player(2, bs, true, mut joined)
+    reference.add_player(1, bs, true, mut joined)
+    reference.add_player(2, bs, true, mut joined)
+    // The one told of steps across, then the one who's told.
+    for (i, x) in [(0usize, 0.6), (1usize, 0.7)] {
+        bs[i].x = x
+        var want = List<Told>()
+        reference.update_moved(bs[i].id, true, true, bs, true, mut want)
+        one(want, 2, UPDATE, 3, "across due south, a look at every link")
+        var batches = List<ToldBatch>()
+        let peers = TestPeers { beacons: bs.copy() }
+        check(fast.update_moved_fast(bs[i].id, view_of(bs[i]), bs[i].uuid, bs[i].style.copy(), bs[i].color, bs[i].transmit, bs[i].receive, false, false, 0, peers, mut batches), "across due south: the quick ways take it")
+        assert_exact_told_equal(flatten_batches(batches), want, "across due south")
+    }
+}
+
+// Numbers from a seed, the same each run.
+struct Dice {
+    state: u64
+}
+
+impl Dice {
+    fn next(mut self) -> u64 {
+        self.state ^= self.state << 13u64
+        self.state ^= self.state >> 7u64
+        self.state ^= self.state << 17u64
+        return self.state
+    }
+
+    fn below(mut self, n: u64) -> u64 {
+        return (self.next() >> 11u64) % n
+    }
+
+    fn below32(mut self, n: u32) -> u32 {
+        return u32.wrap(self.next() >> 20u64) % n
+    }
+
+    // From `low` up to `high`.
+    fn between(mut self, low: f64, high: f64) -> f64 {
+        return low + (high - low) * f64(self.below32(1u32 << 30u32)) / 1073741824.0
+    }
+}
+
+fn settle_view(b: mut Beacon) {
+    b.center_x = i32.saturate(b.x.floor()) >> 4
+    b.center_z = i32.saturate(b.z.floor()) >> 4
+}
+
+// Players in groups about `(ox, oz)`, most of them past 332 blocks from each other, move at random:
+// within a block, a block, a few, across the world, straight north or south of another, where the
+// way turns from half a turn one way to half a turn the other, or a little about the half degree it
+// has to turn. Each move and each look of the one who sees tells the same with the quick ways and
+// with a look at every link (CAL-2882).
+fn quick_ways_match_a_look_at_every_link(seed: u64, players: usize, apart: f64, ox: f64, oz: f64, view: i32, moves: i32) {
+    var dice = Dice { state: seed }
+    var fast = Waypoints { check: true }
+    var reference = Waypoints()
+    var bs = List<Beacon>()
+    for i in 0..players {
+        let group = f64(i32.wrap(i) % 5)
+        var b = player(i32.wrap(i) + 1, ox + group * apart + dice.between(-60.0, 60.0), oz + f64(i32.wrap(i) % 3) * apart + dice.between(-60.0, 60.0), view)
+        settle_view(mut b)
+        bs.push(b)
+        var af = List<Told>()
+        var ar = List<Told>()
+        fast.add_player(i32.wrap(i) + 1, bs, true, mut af)
+        reference.add_player(i32.wrap(i) + 1, bs, true, mut ar)
+        assert_exact_told_equal(af, ar, "joining")
+    }
+    var next = i32.wrap(players) + 1
+    for move in 0..moves {
+        let i = usize.wrap(dice.below(u64(players)))
+        let what = dice.below(100u64)
+        let other = usize.wrap(dice.below(u64(players)))
+        if what < 40u64 {
+            bs[i].x += dice.between(-0.3, 0.3)
+            bs[i].z += dice.between(-0.3, 0.3)
+        } else if what < 60u64 {
+            if what % 2u64 == 0u64 { bs[i].x += 1.0 } else { bs[i].z -= 1.0 }
+        } else if what < 75u64 {
+            bs[i].x += dice.between(-6.0, 6.0)
+            bs[i].z += dice.between(-6.0, 6.0)
+        } else if what < 79u64 {
+            bs[i].x += dice.between(-40.0, 40.0)
+            bs[i].z += dice.between(-40.0, 40.0)
+        } else if what < 81u64 {
+            bs[i].x = ox + dice.between(-0.5, 4.5) * apart
+            bs[i].z = oz + dice.between(-0.5, 2.5) * apart
+        } else if what < 88u64 {
+            bs[i].x = bs[other].x + (if what < 83u64 { 0.0 } else { dice.between(-0.02, 0.02) })
+        } else if what < 93u64 {
+            // By a little less or more than half a degree from where they are, about the other.
+            let dx = bs[i].x - bs[other].x
+            let dz = bs[i].z - bs[other].z
+            let turn = dice.between(0.00855, 0.0088) * (if what % 2u64 == 0u64 { 1.0 } else { -1.0 })
+            bs[i].x = bs[other].x + dx - dz * turn
+            bs[i].z = bs[other].z + dz + dx * turn
+        } else if what < 95u64 {
+            bs[i].color = if bs[i].color == none { some(0x3366ff) } else { none }
+        } else if what < 97u64 {
+            bs[i].y += dice.between(-1.5, 1.5)
+        } else if what == 97u64 {
+            // One leaves, and another comes in their place in the list and elsewhere in the world.
+            var bf = List<Told>()
+            var br = List<Told>()
+            fast.remove_player(bs[i].id, mut bf)
+            reference.remove_player(bs[i].id, mut br)
+            bs[i] = player(next, ox + dice.between(-0.5, 4.5) * apart, oz + dice.between(-0.5, 2.5) * apart, view)
+            fast.add_player(next, bs, true, mut bf)
+            reference.add_player(next, bs, true, mut br)
+            assert_exact_told_equal(bf, br, "{next} comes")
+            next += 1
+        } else {
+            bs[i].view = view + i32.wrap(dice.below(5u64)) - 2
+            settle_view(mut bs[i])
+            fast.invalidate_receiver_view(bs[i].id, true, view_of(bs[i]))
+        }
+        let label = "move {move} of {bs[i].id}, {what} by {bs[other].id}, seed {seed}"
+        var (got, want) = both_moves(mut fast, mut reference, bs, i, label)
+        // Those by a block may come before those by a way, each told no more than once.
+        got.sort_by_key(|t| t.receiver)
+        want.sort_by_key(|t| t.receiver)
+        assert_exact_told_equal(got, want, label)
+        let (was_cx, was_cz) = (bs[i].center_x, bs[i].center_z)
+        settle_view(mut bs[i])
+        if bs[i].center_x != was_cx or bs[i].center_z != was_cz {
+            fast.invalidate_receiver_view(bs[i].id, false, view_of(bs[i]))
+        }
+        run_parity_seek(mut fast, mut reference, bs, i, "look {move} of {bs[i].id}, {what} by {bs[other].id}, seed {seed}")
+    }
+}
+
 pub fn main() {
+    a_receivers_look_counts_their_move()
     receivers_linked_at_different_blocks()
+    a_way_that_crosses_due_south_is_told()
     fast_paths_survive_unrelated_non_block_links()
     fast_paths_resume_after_limited_player_leaves()
     diagonal_and_multi_block_steps_use_step_block_fast()
@@ -858,6 +1035,11 @@ pub fn main() {
     source_move_preserves_interleaved_receiver_dispatch_order()
     receiver_mixed_links_transition_matches_baseline()
     incremental_fast_path_parity_all_transitions()
+    quick_ways_match_a_look_at_every_link(1u64, 24, 400.0, 0.0, 0.0, 6, 20000)
+    quick_ways_match_a_look_at_every_link(2u64, 40, 400.0, -98000.0, 97000.0, 10, 20000)
+    quick_ways_match_a_look_at_every_link(3u64, 12, 400.0, 40000.0, -70000.0, 32, 20000)
+    quick_ways_match_a_look_at_every_link(4u64, 5, 90.0, 0.0, 0.0, 16, 40000)
+    quick_ways_match_a_look_at_every_link(5u64, 4, 60.0, 0.0, 0.0, 12, 40000)
     let a = player(1, 0.5, 0.5, 10)
     var b = player(2, 2.5, 0.5, 10)
     check(transmits(a) and receives(a), "a player transmits and receives")

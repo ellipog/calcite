@@ -12,23 +12,28 @@ import java.uuid.{Uuid}
 import nbt.snbt.{parse as parse_wire_snbt}
 import plugin.abi_v1.{VIRTUAL_KIND_DIALOG}
 import nbt.tag.{Tag as WireTag}
-import plugin.abi_v1.{AbiHandle, HANDLE_ENTITY, SCOPE_GLOBAL, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_BAD_LAYOUT, STATUS_DENIED, STATUS_STALE_HANDLE, STATUS_UNSUPPORTED, VIRTUAL_KIND_FAKE_BLOCK, VIRTUAL_KIND_FAKE_ENTITY, VIRTUAL_KIND_HOLOGRAM}
+import plugin.abi_v1.{AbiHandle, HANDLE_ENTITY, SCOPE_GLOBAL, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_BAD_LAYOUT, STATUS_DENIED, STATUS_STALE_HANDLE, STATUS_UNSUPPORTED, STATUS_WRONG_PHASE, VIRTUAL_KIND_FAKE_BLOCK, VIRTUAL_KIND_FAKE_ENTITY, VIRTUAL_KIND_HOLOGRAM}
 import plugin.loader.{Notice}
 import plugin.notices.{entries}
 import plugin.service_host.{ServiceHost, World}
-import plugin.virtual.{Draft, EidPool, FAKE_FIRST, FAKE_LAST, FakeBlock, FakeEntity, Live, MAX_BLOCKS, MAX_ENTITY_BYTES, MAX_OBJECTS, MAX_SEEN, MAX_SEEN_ENTITIES, MAX_SPEC, MAX_STAGED, MAX_STAGED_BLOCKS, MAX_TOTAL_BYTES, MOVED_FIRST, MOVED_LAST, OBJECT_BYTES, Spec, Staged, VIEWER_BYTES, VirtualOp, VirtualTable, carried_bytes, fake_entity_type, is_fake_id, object_handle, object_id, read_carried_entity_spec, read_spec, write_entity_spec}
-import plugin.virtual_dialog.{wire_dialog}
+import plugin.virtual.{Draft, EidPool, FAKE_FIRST, FAKE_LAST, FakeBlock, FakeEntity, Live, MAX_BLOCKS, MAX_ENTITY_BYTES, MAX_OBJECTS, MAX_SEEN, MAX_SEEN_ENTITIES, MAX_SPEC, MAX_STAGED, MAX_STAGED_BLOCKS, MAX_TOTAL_BYTES, MOVED_FIRST, MOVED_LAST, OBJECT_BYTES, Spec, Staged, VIEWER_BYTES, VirtualOp, VirtualTable, carried_bytes, fake_entity_type, is_fake_id, object_handle, object_id, read_carried_entity_spec, read_spec, read_spec_with, write_entity_spec}
+import plugin.virtual_dialog.{Control, Dialog, Input, MAX_INPUTS, MAX_OPTIONS, MAX_PARTS, NumberInput, answer_bytes, read_answer, wire_dialog}
 import protocol.common.{ClientboundShowDialog, DialogHolder}
 import protocol.play.{BlockEntityInfo, ChunkData, ClientboundAddTransientBlock, ClientboundBlockEntityData, ClientboundBlockUpdate, ClientboundLevelChunkWithLight, ClientboundSectionBlocksUpdate, ClientboundSetTime, Heightmap, LightData, LightLayer}
 import protocol.play.{ClientboundResetScore, ClientboundSetDisplayObjective, ClientboundSetObjective, ClientboundSetScore, ClientboundTabList, ObjectiveBody, ScoreValue}
 import protocol.play.{ClientboundPlayerInfoUpdate, ClientboundSetPlayerTeam, NumberFormat, PlayerEntry, PlayerInfo, TeamBody, TeamParams, UPDATE_LISTED}
 import chat.component.{Component}
 import protocol.state.{State}
+import registry.components.{ItemCodecs}
+import registry.registries.{Registries, builtin_registries}
 import protocol.wire.{DecodeError, Reader, Writer}
 import server.fake_blocks.{FakeSpot, FakeView, overlaid}
 import server.fake_entities.{FakeEntities, ShownEntity}
 import server.i18n.{Locale}
 import server.log.{Level, Look}
+import std.bytes.{put_i32_be}
+import std.env.{variable}
+import std.fs.{write}
 import std.nbt.{Tag as PluginTag, encode_any, parse_snbt}
 import std.palette.{BitStorage}
 import test.support.hostile.{packet}
@@ -622,6 +627,300 @@ fn dialog_bytes() {
     }
 }
 
+fn item_codecs() -> Shared<ItemCodecs> {
+    return Shared(ItemCodecs.new(Shared(Registries { synced: [], builtin: builtin_registries() })))
+}
+
+fn dialog_of(snbt: String, codecs: Shared<ItemCodecs>?) -> Dialog ! i32 {
+    let read = try read_spec_with(VIRTUAL_KIND_DIALOG, spec_bytes(snbt), 100, none, codecs)
+    return read.dialog ?? panic("{snbt} made no dialog")
+}
+
+fn hex(bytes: List<u8>) -> String {
+    let digits = "0123456789abcdef".to_bytes()
+    var out = List<u8>()
+    for b in bytes {
+        out.push(digits[usize(b) >> 4])
+        out.push(digits[usize(b) & 15])
+    }
+    return String.from_utf8(out) ?? panic("not text")
+}
+
+// Show Dialog packets with every kind of input and body, each read by vanilla 26.4.1's play codec
+// and written back by it to the same bytes. `CALCITE_VIRTUAL_DIALOG_BYTES` names a folder to
+// write them to, as the oracle's `PacketCheck` reads them.
+fn dialog_control_bytes() {
+    let codecs = item_codecs()
+    let dialogs = [
+        #"{title:"Text",buttons:["Send"],inputs:[{kind:"text",name:"bio",label:"About you",max_length:200,lines:4,initial:"Hi\nthere"},{kind:"text",name:"nick",label:"Nickname",max_length:32,lines:1,initial:""}]}"#,
+        #"{title:"Checks",buttons:["OK"],inputs:[{kind:"checkbox",name:"pvp",label:"Allow PvP",initial:1b},{kind:"checkbox",name:"chat",label:"Hear chat",initial:0b}]}"#,
+        #"{kind:"notice",title:"Colour",buttons:["Pick"],inputs:[{kind:"choice",name:"colour",label:"Colour",options:[{id:"red",label:"Red"},{id:"blue",label:"Blue"}],initial:"blue"},{kind:"choice",name:"size",label:"Size",options:[{id:"s",label:"Small"}]}]}"#,
+        #"{title:"Numbers",buttons:["Buy"],inputs:[{kind:"number",name:"count",label:"How many",start:1f,end:10f,step:1f},{kind:"number",name:"speed",label:"Speed",start:-1.5f,end:2.5f,initial:0.25f}]}"#,
+        #"{title:"Shop",message:"Today",buttons:["Close"],body:[{text:"One offer"},{item:{id:"minecraft:diamond_sword",count:1,components:{"minecraft:damage":5,"minecraft:custom_name":"Edge"}},description:"Sharp",tooltip:0b,decorations:0b},{item:{id:"minecraft:dirt",count:64}}]}"#,
+        #"{kind:"confirmation",title:"Sell",buttons:["Yes","No"],body:[{item:{id:"minecraft:dirt",count:1},tooltip:1b,decorations:1b}]}"#,
+        #"{title:"All",buttons:["Go"],inputs:[{kind:"checkbox",name:"b",label:"B"}],fields:{a:"A"}}"#,
+    ]
+    let captured = [
+        "9001000a090006696e707574730a00000002080007696e697469616c000848690a74686572650a00096d756c74696c696e650300096d61785f6c696e657300000004000800056c6162656c000941626f757420796f7508000474797065000e6d696e6563726166743a746578740800036b6579000362696f03000a6d61785f6c656e677468000000c8000800056c6162656c00084e69636b6e616d6508000474797065000e6d696e6563726166743a746578740800036b657900046e69636b000800057469746c650004546578740800047479706500166d696e6563726166743a6d756c74695f616374696f6e090007616374696f6e730a000000010a0006616374696f6e0800026964001463616c636974653a6469616c6f672f312f312f300800047479706500186d696e6563726166743a64796e616d69632f637573746f6d000800056c6162656c000453656e640001000570617573650000",
+        "9001000a090006696e707574730a00000002010007696e697469616c010800056c6162656c0009416c6c6f77205076500800047479706500116d696e6563726166743a626f6f6c65616e0800036b65790003707670000800056c6162656c00094865617220636861740800047479706500116d696e6563726166743a626f6f6c65616e0800036b6579000463686174000800057469746c650006436865636b730800047479706500166d696e6563726166743a6d756c74695f616374696f6e090007616374696f6e730a000000010a0006616374696f6e0800026964001463616c636974653a6469616c6f672f312f322f300800047479706500186d696e6563726166743a64796e616d69632f637573746f6d000800056c6162656c00024f4b0001000570617573650000",
+        "9001000a090006696e707574730a000000020900076f7074696f6e730a00000002080007646973706c617900035265640800026964000372656400010007696e697469616c01080007646973706c61790004426c756508000269640004626c7565000800056c6162656c0006436f6c6f75720800047479706500176d696e6563726166743a73696e676c655f6f7074696f6e0800036b65790006636f6c6f7572000900076f7074696f6e730a00000001080007646973706c61790005536d616c6c0800026964000173000800056c6162656c000453697a650800047479706500176d696e6563726166743a73696e676c655f6f7074696f6e0800036b6579000473697a65000a0006616374696f6e0a0006616374696f6e0800026964001463616c636974653a6469616c6f672f312f332f300800047479706500186d696e6563726166743a64796e616d69632f637573746f6d000800056c6162656c00045069636b000800057469746c650006436f6c6f75720800047479706500106d696e6563726166743a6e6f7469636501000570617573650000",
+        "9001000a090006696e707574730a00000002050007696e697469616c3f80000005000573746172743f800000050003656e6441200000050004737465703f8000000800056c6162656c0008486f77206d616e790800047479706500166d696e6563726166743a6e756d6265725f72616e67650800036b65790005636f756e7400050007696e697469616c3e8000000500057374617274bfc00000050003656e64402000000800056c6162656c000553706565640800047479706500166d696e6563726166743a6e756d6265725f72616e67650800036b657900057370656564000800057469746c6500074e756d626572730800047479706500166d696e6563726166743a6d756c74695f616374696f6e090007616374696f6e730a000000010a0006616374696f6e0800026964001463616c636974653a6469616c6f672f312f342f300800047479706500186d696e6563726166743a64796e616d69632f637573746f6d000800056c6162656c00034275790001000570617573650000",
+        "9001000a0800057469746c65000453686f70090004626f64790a00000004080008636f6e74656e74730005546f6461790800047479706500176d696e6563726166743a706c61696e5f6d65737361676500080008636f6e74656e747300094f6e65206f666665720800047479706500176d696e6563726166743a706c61696e5f6d657373616765000a00046974656d0a000a636f6d706f6e656e74730300106d696e6563726166743a64616d616765000000050800156d696e6563726166743a637573746f6d5f6e616d6500044564676500080002696400176d696e6563726166743a6469616d6f6e645f73776f72640001001073686f775f6465636f726174696f6e730001000c73686f775f746f6f6c746970000a000b6465736372697074696f6e080008636f6e74656e7473000553686172700008000474797065000e6d696e6563726166743a6974656d000a00046974656d030005636f756e74000000400800026964000e6d696e6563726166743a646972740008000474797065000e6d696e6563726166743a6974656d000800047479706500166d696e6563726166743a6d756c74695f616374696f6e090007616374696f6e730a000000010a0006616374696f6e0800026964001463616c636974653a6469616c6f672f312f352f300800047479706500106d696e6563726166743a637573746f6d000800056c6162656c0005436c6f73650001000570617573650000",
+        "9001000a0a00026e6f0a0006616374696f6e0800026964001463616c636974653a6469616c6f672f312f362f310800047479706500106d696e6563726166743a637573746f6d000800056c6162656c00024e6f000a00037965730a0006616374696f6e0800026964001463616c636974653a6469616c6f672f312f362f300800047479706500106d696e6563726166743a637573746f6d000800056c6162656c0003596573000800057469746c65000453656c6c0a0004626f64790a00046974656d0800026964000e6d696e6563726166743a646972740008000474797065000e6d696e6563726166743a6974656d000800047479706500166d696e6563726166743a636f6e6669726d6174696f6e01000570617573650000",
+        "9001000a090006696e707574730a000000020800056c6162656c00014108000474797065000e6d696e6563726166743a746578740800036b6579000161000800056c6162656c0001420800047479706500116d696e6563726166743a626f6f6c65616e0800036b6579000162000800057469746c650003416c6c0800047479706500166d696e6563726166743a6d756c74695f616374696f6e090007616374696f6e730a000000010a0006616374696f6e0800026964001463616c636974653a6469616c6f672f312f372f300800047479706500186d696e6563726166743a64796e616d69632f637573746f6d000800056c6162656c0002476f0001000570617573650000",
+    ]
+    for (i, input) in dialogs.enumerate() {
+        let d = match dialog_of(input, some(codecs.copy())) {
+            ok(d) => d,
+            err(s) => panic("{input} is refused with {s}"),
+        }
+        let payload = packet(ClientboundShowDialog { dialog: DialogHolder { inline: some(wire_dialog(d, 1, u64(i + 1))) } }, State.Play)
+        if let folder = variable("CALCITE_VIRTUAL_DIALOG_BYTES") {
+            write("{folder}/dialog-{i}.bin", captured_packet(payload))!
+            println("dialog {i} {hex(payload)}")
+            continue
+        }
+        check(hex(payload) == captured[i], "{d.title} differs from vanilla: {hex(payload)}")
+    }
+}
+
+// `payload` as a capture file holds one packet: the play state, its length and its bytes.
+fn captured_packet(payload: List<u8>) -> List<u8> {
+    var out: List<u8> = [4]
+    put_i32_be(mut out, i32.wrap(payload.len()))
+    out.extend(payload)
+    return out
+}
+
+fn dialog_specs() {
+    let codecs = item_codecs()
+    let whole = dialog_of(#"{title:"T",buttons:["B"],inputs:[{kind:"text",name:"a",label:"A",max_length:8160},{kind:"number",name:"n",label:"N",start:1f,end:10f,step:1f}],fields:{f:"F"},body:[{text:"P"}]}"#, some(codecs.copy()))!
+    check(whole.inputs.len() == 3 and whole.inputs[0].name == "f" and whole.inputs[1].name == "a", "fields don't come first")
+    check(whole.body.len() == 1, "the body wasn't kept")
+    if let Control.Number(n) = whole.inputs[2].control {
+        check(n.initial == 1.0f32, "a slider doesn't start at its start")
+    } else {
+        panic("the number isn't a slider")
+    }
+    let refused = [
+        // No such input, or one with something missing or over.
+        #"inputs:[{kind:"colour",name:"a",label:"A"}]"#,
+        #"inputs:[{name:"a",label:"A"}]"#,
+        #"inputs:[{kind:"checkbox",label:"A"}]"#,
+        #"inputs:[{kind:"checkbox",name:"a"}]"#,
+        #"inputs:[{kind:"checkbox",name:"a",label:""}]"#,
+        #"inputs:[{kind:"checkbox",name:"A",label:"A"}]"#,
+        #"inputs:[{kind:"checkbox",name:"a",label:"A",max_length:1}]"#,
+        #"inputs:[{kind:"checkbox",name:"a",label:"A",initial:2b}]"#,
+        #"inputs:[{kind:"checkbox",name:"a",label:"A",initial:"true"}]"#,
+        #"inputs:{a:"A"}"#,
+        #"inputs:["a"]"#,
+        // Two of one name.
+        #"inputs:[{kind:"checkbox",name:"a",label:"A"},{kind:"checkbox",name:"a",label:"B"}]"#,
+        #"fields:{a:"A"},inputs:[{kind:"checkbox",name:"a",label:"A"}]"#,
+        // Text.
+        #"inputs:[{kind:"text",name:"a",label:"A",max_length:0}]"#,
+        #"inputs:[{kind:"text",name:"a",label:"A",max_length:8193}]"#,
+        #"inputs:[{kind:"text",name:"a",label:"A",max_length:8161}],fields:{f:"F"}"#,
+        #"inputs:[{kind:"text",name:"a",label:"A",lines:0}]"#,
+        #"inputs:[{kind:"text",name:"a",label:"A",lines:65}]"#,
+        #"inputs:[{kind:"text",name:"a",label:"A",max_length:3,initial:"four"}]"#,
+        #"inputs:[{kind:"text",name:"a",label:"A",initial:"two\nlines"}]"#,
+        #"inputs:[{kind:"text",name:"a",label:"A",initial:1}]"#,
+        #"inputs:[{kind:"text",name:"a",label:"A",width:1}]"#,
+        // Choices.
+        #"inputs:[{kind:"choice",name:"a",label:"A"}]"#,
+        #"inputs:[{kind:"choice",name:"a",label:"A",options:[]}]"#,
+        #"inputs:[{kind:"choice",name:"a",label:"A",options:["x"]}]"#,
+        #"inputs:[{kind:"choice",name:"a",label:"A",options:[{id:"x"}]}]"#,
+        #"inputs:[{kind:"choice",name:"a",label:"A",options:[{id:"x",label:"X",initial:1b}]}]"#,
+        #"inputs:[{kind:"choice",name:"a",label:"A",options:[{id:"X",label:"X"}]}]"#,
+        #"inputs:[{kind:"choice",name:"a",label:"A",options:[{id:"x",label:"X"},{id:"x",label:"Y"}]}]"#,
+        #"inputs:[{kind:"choice",name:"a",label:"A",options:[{id:"x",label:"X"}],initial:"y"}]"#,
+        // Numbers.
+        #"inputs:[{kind:"number",name:"a",label:"A",start:1f}]"#,
+        #"inputs:[{kind:"number",name:"a",label:"A",start:1,end:2}]"#,
+        #"inputs:[{kind:"number",name:"a",label:"A",start:2f,end:1f}]"#,
+        #"inputs:[{kind:"number",name:"a",label:"A",start:1f,end:1f}]"#,
+        #"inputs:[{kind:"number",name:"a",label:"A",start:-3e38f,end:3e38f}]"#,
+        #"inputs:[{kind:"number",name:"a",label:"A",start:1f,end:2f,initial:3f}]"#,
+        #"inputs:[{kind:"number",name:"a",label:"A",start:1f,end:2f,initial:0f}]"#,
+        #"inputs:[{kind:"number",name:"a",label:"A",start:1f,end:2f,step:0f}]"#,
+        #"inputs:[{kind:"number",name:"a",label:"A",start:1f,end:2f,step:-1f}]"#,
+        #"inputs:[{kind:"number",name:"a",label:"A",start:1f,end:2f,step:1.5f}]"#,
+        // Bodies.
+        #"body:{text:"P"}"#,
+        #"body:["P"]"#,
+        #"body:[{}]"#,
+        #"body:[{text:""}]"#,
+        #"body:[{text:"P",description:"D"}]"#,
+        #"body:[{text:"P",item:{id:"minecraft:dirt",count:1}}]"#,
+        #"body:[{item:"minecraft:dirt"}]"#,
+        #"body:[{item:{id:"minecraft:air",count:1}}]"#,
+        #"body:[{item:{id:"minecraft:nothing_here",count:1}}]"#,
+        #"body:[{item:{id:"minecraft:dirt",count:0}}]"#,
+        #"body:[{item:{id:"minecraft:dirt",count:65}}]"#,
+        #"body:[{item:{id:"minecraft:dirt",count:1,components:{"minecraft:map_post_processing":0}}}]"#,
+        #"body:[{item:{id:"minecraft:dirt",count:1,components:{"minecraft:damage":-1}}}]"#,
+        #"body:[{item:{id:"minecraft:dirt",count:1,components:{"minecraft:custom_data":{"calcite:item":"x"}}}}]"#,
+        #"body:[{item:{id:"minecraft:dirt",count:1},description:""}]"#,
+        #"body:[{item:{id:"minecraft:dirt",count:1},tooltip:1}]"#,
+        #"body:[{item:{id:"minecraft:dirt",count:1},decorations:2b}]"#,
+        #"body:[{item:{id:"minecraft:dirt",count:1},width:16}]"#,
+    ]
+    for text in refused {
+        let given = "\{title:\"T\",buttons:[\"B\"],{text}\}"
+        match dialog_of(given, some(codecs.copy())) {
+            ok(_) => panic("{text} isn't refused"),
+            err(s) => check(s == STATUS_BAD_ARGUMENT, "{text} is refused with {s}"),
+        }
+    }
+    // One over each limit is refused, and the limit isn't.
+    for (most, over, each) in [
+        ("inputs", MAX_INPUTS, #"{kind:"checkbox",name:"@",label:"A"}"#),
+        ("body", MAX_PARTS, #"{text:"@"}"#),
+        ("options", MAX_OPTIONS, #"{id:"@",label:"A"}"#),
+    ] {
+        for n in [over, over + 1] {
+            var list = List<String>()
+            for i in 0..n { list.push(String(each).replace("@", "o{i}")) }
+            let inner = list.join(",")
+            let text = if most == "options" { "inputs:[\{kind:\"choice\",name:\"a\",label:\"A\",options:[{inner}]\}]" } else { "{most}:[{inner}]" }
+            let accepted = match dialog_of("\{title:\"T\",buttons:[\"B\"],{text}\}", none) { ok(_) => true, err(_) => false }
+            check(accepted == (n == over), "{n} {most} accepted: {accepted}")
+        }
+    }
+    // Without the items' codecs only an item is refused, as a call that came too early.
+    check(match dialog_of(#"{title:"T",buttons:["B"],body:[{item:{id:"minecraft:dirt",count:1}}]}"#, none) { ok(_) => false, err(s) => s == STATUS_WRONG_PHASE }, "an item needs no codecs")
+    check(match dialog_of(#"{title:"T",buttons:["B"],body:[{text:"P"}]}"#, none) { ok(_) => true, err(_) => false }, "a text needs codecs")
+}
+
+// What a client shown the dialog `input` would give a plugin by answering `given`, as SNBT, or
+// "dropped".
+fn answer_to(input: String, given: String) -> String {
+    let d = dialog_of(input, none)!
+    let payload: WireTag? = if given.is_empty() { none } else { some(parse_wire_snbt(given)!) }
+    let values = read_answer(d, payload) else return "dropped"
+    var out = List<String>()
+    for (name, value) in values {
+        out.push(match value {
+            PluginTag.String(s) => "{name}={s}",
+            PluginTag.Byte(b) => "{name}={b}b",
+            PluginTag.Float(v) => "{name}={v}f",
+            _ => panic("{name} is another type"),
+        })
+    }
+    return out.join(" ")
+}
+
+// A dialog with nothing but `fields` gives its plugin the bytes it gave before `inputs` came
+// (D2563), so a plugin built then reads its answers the same. The bytes are what the server wrote
+// before that change.
+fn text_answer_bytes() {
+    for (input, given, player, button, bytes) in [
+        (#"{title:"T",buttons:["B"]}"#, "", 0x0102030405060708u64, 0usize, "0a040006706c617965720102030405060708030006627574746f6e000000000a00066669656c64730000"),
+        (#"{title:"T",buttons:["B"],fields:{name:"Name"}}"#, #"{name:"Ada"}"#, 0x8000000000000001u64, 0usize, "0a040006706c617965728000000000000001030006627574746f6e000000000a00066669656c64730800046e616d6500034164610000"),
+        // In the dialog's order, whichever the client's is.
+        (#"{title:"T",buttons:["A","B","C"],fields:{town:"Town",name:"Name"}}"#, #"{name:"",town:"Tromsø 😀"}"#, 7u64, 2usize, "0a040006706c617965720000000000000007030006627574746f6e000000020a00066669656c6473080004746f776e000e54726f6d73c3b820eda0bdedb8800800046e616d6500000000"),
+    ] {
+        let payload: WireTag? = if given.is_empty() { none } else { some(parse_wire_snbt(given)!) }
+        let answered = read_answer(dialog_of(input, none)!, payload) else panic("{given} is dropped")
+        let got = hex(answer_bytes(player, button, answered))
+        check(got == bytes, "{given} gives the plugin {got}")
+    }
+}
+
+fn dialog_answers() {
+    let bare = #"{title:"T",buttons:["B"]}"#
+    check(answer_to(bare, "") == "", "no answer to a dialog with no inputs is dropped")
+    check(answer_to(bare, "\{\}") == "dropped" and answer_to(bare, #"{a:"x"}"#) == "dropped", "an answer to nothing is kept")
+    let every = #"{title:"T",buttons:["B"],fields:{f:"F"},inputs:[{kind:"text",name:"t",label:"T",max_length:5,lines:2},{kind:"checkbox",name:"b",label:"B"},{kind:"choice",name:"c",label:"C",options:[{id:"x",label:"X"},{id:"y",label:"Y"}]},{kind:"number",name:"n",label:"N",start:1f,end:10f,step:3f}]}"#
+    check(answer_to(every, #"{f:"one",t:"a\nb",b:1b,c:"y",n:4f}"#) == "f=one t=a\nb b=1b c=y n=4.0f", "an answer to every input reads wrong: {answer_to(every, #"{f:"one",t:"a\nb",b:1b,c:"y",n:4f}"#)}")
+    check(answer_to(every, #"{n:10f,c:"x",b:0b,t:"",f:""}"#) == "f= t= b=0b c=x n=10.0f", "an answer in another order reads wrong")
+    for given in [
+        "",
+        "\{\}",
+        #""text""#,
+        // One missing, one over, one of another name.
+        #"{f:"one",t:"a",b:1b,c:"y"}"#,
+        #"{f:"one",t:"a",b:1b,c:"y",n:4f,z:1b}"#,
+        #"{f:"one",t:"a",b:1b,c:"y",z:4f}"#,
+        // Another type.
+        #"{f:1b,t:"a",b:1b,c:"y",n:4f}"#,
+        #"{f:"one",t:"a",b:"true",c:"y",n:4f}"#,
+        #"{f:"one",t:"a",b:1b,c:1,n:4f}"#,
+        #"{f:"one",t:"a",b:1b,c:"y",n:4}"#,
+        #"{f:"one",t:"a",b:1b,c:"y",n:4d}"#,
+        // A value the input hasn't.
+        #"{f:"123456789012345678901234567890123",t:"a",b:1b,c:"y",n:4f}"#,
+        #"{f:"o\ne",t:"a",b:1b,c:"y",n:4f}"#,
+        #"{f:"one",t:"123456",b:1b,c:"y",n:4f}"#,
+        #"{f:"one",t:"a\nb\nc",b:1b,c:"y",n:4f}"#,
+        #"{f:"one",t:"a",b:2b,c:"y",n:4f}"#,
+        #"{f:"one",t:"a",b:1b,c:"z",n:4f}"#,
+        #"{f:"one",t:"a",b:1b,c:"Y",n:4f}"#,
+        #"{f:"one",t:"a",b:1b,c:"y",n:5f}"#,
+        #"{f:"one",t:"a",b:1b,c:"y",n:-2f}"#,
+        #"{f:"one",t:"a",b:1b,c:"y",n:13f}"#,
+    ] {
+        check(answer_to(every, given) == "dropped", "{given} isn't dropped")
+    }
+    // Java counts a text box's length in UTF-16 units, two for each of these.
+    let short = #"{title:"T",buttons:["B"],inputs:[{kind:"text",name:"t",label:"T",max_length:4}]}"#
+    check(answer_to(short, #"{t:"😀😀"}"#) != "dropped" and answer_to(short, #"{t:"😀😀😀"}"#) == "dropped", "a text's length isn't counted in UTF-16 units")
+    // Every value vanilla's slider sends, as `NumberRangeInput.RangeInfo` works it out in floats,
+    // is taken and comes out as the step it's on.
+    for (start, end, step, initial) in [
+        (0.0f32, 1.0f32, 0.1f32, 0.0f32),
+        (1.0f32, 10.0f32, 1.0f32, 5.0f32),
+        (-1000000.0f32, 1000000.0f32, 0.5f32, 3.0f32),
+        (-7.3f32, 1234.5f32, 0.07f32, 11.11f32),
+        (16777000.0f32, 16777200.0f32, 3.0f32, 16777003.0f32),
+    ] {
+        let slider = Dialog { title: "T", message: "", buttons: ["B"], bytes: 0, inputs: [Input { name: "n", label: "N", control: Control.Number(NumberInput { start: start, end: end, step: some(step), initial: initial }) }] }
+        for i in 0..2001 {
+            let sent = slider_sends(start, end, step, initial, f32.nearest(f64(i)) / 2000.0f32)
+            var m = JavaHashMap<String, WireTag>()
+            m.insert(String("n"), WireTag.Float(sent))
+            let values = read_answer(slider, some(WireTag.Compound(m))) else panic("{start} to {end} by {step}: {sent} is dropped")
+            let PluginTag.Float(got) = values["n"] else panic("not a float")
+            let steps = (f64(got) - f64(initial)) / f64(step)
+            check(got >= start and got <= end, "{got} is out of {start} to {end}")
+            check((got - sent).abs() <= start.abs().max(end.abs()) * 1e-6f32, "{sent} came out as {got}")
+            check((steps - (steps + 0.5).floor()).abs() * f64(step) <= f64(start.abs().max(end.abs())) * 1e-6, "{got} isn't on a step of {step}")
+        }
+    }
+    // The step nearest either end is past it here, so what's close to the end isn't on a step.
+    let uneven = #"{title:"T",buttons:["B"],inputs:[{kind:"number",name:"n",label:"N",start:0f,end:999999f,step:2f},{kind:"number",name:"m",label:"M",start:-999999f,end:0f,step:2f,initial:0f}]}"#
+    for (sent, answer) in [
+        ("n:999998f,m:-999998f", "n=999998.0f m=-999998.0f"),
+        ("n:999999.125f,m:0f", "dropped"),
+        ("n:999999f,m:0f", "dropped"),
+        ("n:0f,m:-999999f", "dropped"),
+        ("n:0f,m:-999999.125f", "dropped"),
+    ] {
+        check(answer_to(uneven, "\{{sent}\}") == answer, "{sent} came out as {answer_to(uneven, "\{{sent}\}")}")
+    }
+    let smooth = #"{title:"T",buttons:["B"],inputs:[{kind:"number",name:"n",label:"N",start:-1f,end:3f}]}"#
+    check(answer_to(smooth, "\{n:0.123f\}") == "n=0.123f" and answer_to(smooth, "\{n:3.000001f\}") == "n=3.0f", "a slider with no step lost a value in its range")
+    check(answer_to(smooth, "\{n:3.1f\}") == "dropped" and answer_to(smooth, "\{n:-1.1f\}") == "dropped", "a value past the range is kept")
+    var odd = JavaHashMap<String, WireTag>()
+    for bits in [0x7fc00000u32, 0x7f800000u32, 0xff800000u32] {
+        odd.insert(String("n"), WireTag.Float(f32.from_bits(bits)))
+        check(read_answer(dialog_of(smooth, none)!, some(WireTag.Compound(odd.copy()))) == none, "a number that isn't finite is kept")
+    }
+}
+
+// `NumberRangeInput.RangeInfo.computeScaledValue` of the slider's place `at`, from 0 to 1.
+fn slider_sends(start: f32, end: f32, step: f32, initial: f32, at: f32) -> f32 {
+    let scaled = start + at * (end - start)
+    let steps = i32.saturate(f64((scaled - initial) / step + 0.5f32).floor())
+    let value = initial + f32.nearest(f64(steps)) * step
+    let place = (value - start) / (end - start)
+    if place >= 0.0f32 and place <= 1.0f32 { return value }
+    return initial + f32.nearest(f64(if steps > 0 { steps - 1 } else { steps + 1 })) * step
+}
+
 fn hud_bytes() {
     // Complete packet payloads encoded by the Vanilla 26.4 play codec.
     let name = String("\ncalcite_hud_1")
@@ -677,6 +976,10 @@ pub fn main() {
     handles()
     specs()
     dialog_bytes()
+    dialog_control_bytes()
+    dialog_specs()
+    dialog_answers()
+    text_answer_bytes()
     hud_bytes()
     table_ops()
     limits()
@@ -920,7 +1223,7 @@ impl World for NoWorld {
 fn host_denied(h: mut ServiceHost, plugin: str) -> bool {
     let ctx = h.begin(String(plugin), SCOPE_GLOBAL, none, false, [])
     var out = AbiHandle { raw: 0 }
-    let s = h.stage_virtual_create(ctx, VIRTUAL_KIND_FAKE_BLOCK, spec_bytes("\{world:\"overworld\",blocks:[\{pos:[I;0,-64,0],state:1\}]\}"), 100, none, mut out)
+    let s = h.stage_virtual_create(ctx, VIRTUAL_KIND_FAKE_BLOCK, spec_bytes("\{world:\"overworld\",blocks:[\{pos:[I;0,-64,0],state:1\}]\}"), 100, none, none, mut out)
     h.abort(ctx)
     return s == STATUS_DENIED
 }

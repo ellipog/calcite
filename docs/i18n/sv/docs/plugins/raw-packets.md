@@ -108,7 +108,7 @@ En ersättning av ett paket som en klient skickar måste läsas som exakt ett pa
 
 Ersättningar i spelet passerar också de vanliga codec-kontrollerna för paketet, inklusive de för behållarklick och stackar i det kreativa inventariet. Senare uppfångningar ser den senast godtagna kroppen.
 
-För handskakningen delar Calcite sedan upp värdnamnet vid NUL-bytes, där Forge- och NeoForge-klienter lägger till markörer som `FML3`. Velocitys moderna vidarebefordran kommer senare, i inloggningen, och de här anropen rör den inte.
+För handskakningen delar Calcite sedan upp värdnamnet vid NUL-bytes, där Forge- och NeoForge-klienter lägger till markörer som `FML3`, och tar bort anslutningsegenskaperna som klienter från och med 26.4 sätter efter ett `?`. `connection_info` ger resten som `host`, och värden som spelaren skrev in som `typed_host`. `packet_read` ger värdnamnet som klienten skickade det. En klient kan skicka vilket namn som helst, så använd det inte för att avgöra vem som får gå med. Velocitys moderna vidarebefordran kommer senare, i inloggningen, och de här anropen rör den inte.
 
 Uppfångningar av det som en klient skickar körs på pluginens budget för klienter, som varje nätanrop för en klient gör. Deras tid räknas mot det som deras klient får ta i ticken, så en långsam uppfångning får den klientens senare paket att vänta på en senare tick, fortfarande i den ordning den skickade dem, och lämnar andra klienters paket i fred.
 
