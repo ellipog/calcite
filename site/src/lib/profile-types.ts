@@ -177,6 +177,27 @@ export interface ProfileCpu {
 	stolen_us?: number;
 }
 
+/** What a pool of threads did while the profile ran: its threads' times, on Linux, and how much work it had at the end of a tick. */
+export interface ProfilePoolUse {
+	id: string;
+	/** The most at once, in all dimensions. */
+	threads?: number;
+	run_ns?: number;
+	wait_ns?: number;
+	idle_ns?: number;
+	queue_mean?: number;
+	queue_max?: number;
+}
+
+/** Something the tick thread waited for. */
+export interface ProfileWait {
+	id: string;
+	total_ns: number;
+	/** The most in one tick. */
+	max_ns: number;
+	times: number;
+}
+
 export interface ProfileTreeNode {
 	name: string;
 	total_ns: number;
@@ -258,6 +279,7 @@ export interface ProfileSpike extends ProfileTickCpu {
 	xray_part?: string;
 	xray_part_ns?: number;
 	steps?: { id: string; ns: number }[];
+	waits?: { id: string; ns: number }[];
 }
 
 /** Where an anti-xray part runs: only `tick` holds up a tick. */
@@ -333,6 +355,9 @@ export interface CalciteProfile {
 	phases: ProfilePhase[];
 	steps?: ProfileStep[];
 	cpu?: ProfileCpu;
+	/** From revision 4 on. */
+	pools?: ProfilePoolUse[];
+	waits?: ProfileWait[];
 	tree: ProfileTreeNode;
 	entities: ProfileEntityRow[];
 	block_entities: ProfileEntityRow[];
@@ -444,6 +469,11 @@ function sanitizeRun(srv: Record<string, unknown>): Partial<ProfileServer> {
 const TICK_CPU = ['run_ns', 'wait_ns', 'throttled_us', 'stolen_us'] as const;
 const CPU = ['ticks', 'tick_run_ns', 'tick_wait_ns', 'quota_cpus', 'quota_period_us', 'periods', 'throttled_periods', 'throttled_us', 'processors', 'stolen_us'] as const;
 
+// A slow tick's steps or waits.
+function namedTimes(raw: unknown[]): { id: string; ns: number }[] {
+	return raw.slice(0, 16).filter(isObj).map((s) => ({ id: str(s.id, 'other', 48), ns: Math.max(0, num(s.ns)) }));
+}
+
 function pluginStats(raw: Record<string, unknown>): ProfilePluginStats {
 	return {
 		calls: Math.max(0, Math.floor(num(raw.calls))),
@@ -553,9 +583,8 @@ export function validateProfile(raw: unknown): CalciteProfile | null {
 			...(typeof sp.plugin === 'string' && { plugin: str(sp.plugin, '', 128) }),
 			...(typeof sp.handler === 'string' && { handler: str(sp.handler, '', 128) }),
 			...(typeof sp.xray_part === 'string' && { xray_part: str(sp.xray_part, '', 48) }),
-			...(Array.isArray(sp.steps) && {
-				steps: sp.steps.slice(0, 16).filter(isObj).map((s) => ({ id: str(s.id, 'other', 48), ns: Math.max(0, num(s.ns)) })),
-			}),
+			...(Array.isArray(sp.steps) && { steps: namedTimes(sp.steps) }),
+			...(Array.isArray(sp.waits) && { waits: namedTimes(sp.waits) }),
 		}));
 
 	const plugins: ProfilePlugin[] | undefined = Array.isArray(raw.plugins)
@@ -634,6 +663,12 @@ export function validateProfile(raw: unknown): CalciteProfile | null {
 		phases,
 		...(steps && { steps }),
 		...(isObj(raw.cpu) && { cpu: { process_ns: Math.max(0, num(raw.cpu.process_ns)), ...optionalNumbers(raw.cpu, CPU) } }),
+		...(Array.isArray(raw.pools) && {
+			pools: raw.pools.slice(0, 32).filter(isObj).map((p) => ({ id: str(p.id, 'other', 48), ...optionalNumbers(p, ['threads', 'run_ns', 'wait_ns', 'idle_ns', 'queue_mean', 'queue_max']) })),
+		}),
+		...(Array.isArray(raw.waits) && {
+			waits: raw.waits.slice(0, 32).filter(isObj).map((w) => ({ id: str(w.id, 'other', 48), total_ns: Math.max(0, num(w.total_ns)), max_ns: Math.max(0, num(w.max_ns)), times: Math.max(0, Math.floor(num(w.times))) })),
+		}),
 		tree: sanitizeTree(raw.tree),
 		entities: mapEntities(raw.entities),
 		block_entities: mapEntities(raw.block_entities),

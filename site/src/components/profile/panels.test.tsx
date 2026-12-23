@@ -6,7 +6,7 @@ import { getClientDict } from '@/lib/i18n/client';
 import type { Locale } from '@/lib/i18n/config';
 import { profileText } from '@/lib/i18n/profile';
 import { profileCharts, profilePhases } from '@/lib/i18n/profile-charts';
-import { poolLabel, runText } from '@/lib/i18n/profile-run';
+import { poolLabel, runText, waitLabel } from '@/lib/i18n/profile-run';
 import { stepLabel, stepText } from '@/lib/i18n/profile-steps';
 import { analyzeProfile, diffProfiles, makeSampleProfile, parseUploadedFile, tickCause, type CalciteProfile } from '@/lib/profile-types';
 import { ChunkHeatmap } from './chunk-heatmap';
@@ -162,6 +162,51 @@ test('a profile without the CPU readings, or older than the steps, says nothing 
 			</LocaleProvider>,
 		);
 		for (const word of [text.throttled, text.short, text.waiting, text.quota, text.ran, text.stolen.replace("'", '&#x27;'), 'Slow ticks']) assert.ok(!html.includes(word), word);
+	}
+});
+
+test('the pools say how busy they were, and slow ticks what they waited for, in every language', () => {
+	for (const locale of LOCALES) {
+		const text = runText(locale);
+		const p = makeSampleProfile();
+		p.server.pools = [{ id: 'generators', threads: 7, per_dimension: true }, { id: 'packets', threads: 6, per_dimension: false }];
+		p.pools = [
+			{ id: 'generators', threads: 14, run_ns: 3e9, wait_ns: 1e9, idle_ns: 4e9, queue_mean: 2.5, queue_max: 40 },
+			{ id: 'light', threads: 3, run_ns: 0, wait_ns: 0, idle_ns: 9e9 },
+			{ id: 'made_later', queue_mean: 0, queue_max: 0 },
+		];
+		p.waits = [
+			{ id: 'chunk', total_ns: 80_000_000, max_ns: 60_000_000, times: 3 },
+			{ id: 'made_later_wait', total_ns: 1_000_000, max_ns: 1_000_000, times: 1 },
+		];
+		p.spikes = p.spikes.map((s) => ({ ...s, ns: 100_000_000, waits: [{ id: 'light', ns: 60_000_000 }, { id: 'region_sync', ns: 9_000_000 }] }));
+		const show = (profile: CalciteProfile) => renderToStaticMarkup(
+			<LocaleProvider locale={locale} dict={getClientDict(locale)}>
+				<SpikesPanel profile={profile} fills={phaseFills(profile)} onShow={() => {}} />
+				<SystemPanel profile={profile} />
+			</LocaleProvider>,
+		);
+		const html = show(p);
+		const said = new Set([...html.matchAll(/>([^<>]+)</g)].map((m) => m[1].replace(/\s+/g, ' ')));
+		for (const label of [text.busy, text.inLine, text.queue, text.waits, text.times, poolLabel(locale, 'generators'), poolLabel(locale, 'packets'), poolLabel(locale, 'light'), 'made_later', waitLabel(locale, 'chunk'), 'made_later_wait']) {
+			assert.ok(said.has(label), `${locale} ${label}`);
+		}
+		assert.ok(html.includes(text.perDimension.replace('{count}', '7')), `${locale} threads of a dimension`);
+		// 3 s of 8 on a processor, 1 s in line for one, and 2.5 chunks in hand, 40 at most.
+		for (const number of [/>37[.,]5\s?%</, />12[.,]5\s?%</, />2[.,]5 \/ 40</]) assert.match(html, number, `${locale} ${number}`);
+		// The light took over half of the slow tick, the region files less than a tenth.
+		assert.ok(html.includes(text.waitedFor.replace('{what}', waitLabel(locale, 'light'))), `${locale} waited for the light`);
+		assert.ok(!html.includes(waitLabel(locale, 'region_sync')), `${locale} names a short wait`);
+		assert.doesNotMatch(html, /\{\w+\}|NaN/);
+		const older = show(makeSampleProfile());
+		for (const label of [`>${text.busy}<`, text.queue, text.waits, text.waitedFor.split('{')[0].trim()]) assert.ok(!older.includes(label), `${locale} ${label}`);
+	}
+	const words = runText('en');
+	for (const locale of LOCALES.slice(1)) {
+		const text = runText(locale);
+		for (const key of ['region_files', 'light', 'generator_lead', 'other', 'busy', 'inLine', 'queue', 'waits', 'waitedFor', 'times', 'wait_chunk', 'wait_light', 'wait_generator', 'wait_region_read', 'wait_region_sync', 'wait_save_writers'] as const) {
+			assert.notEqual(text[key], words[key], `${locale} ${key}`);
+		}
 	}
 });
 
