@@ -377,7 +377,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 
 ## entity_damage
 
-プレイヤーがダメージを受ける直前です。無敵、ダメージのクールダウン、難易度の判定後、防御と防具の計算前に発火します。キャンセルするとダメージを受けません。Mob やその他のエンティティに対しては、サーバーはまだこのイベントを発火しません。
+プレイヤーかモブがダメージを受ける直前です。キャンセルすると、その攻撃はなかったことになります。
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
@@ -388,8 +388,8 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `entity` | [`handle:entity`](README.md#handles) | いいえ | エンティティ。 |
 | `source` | [`handle:registry_entry`](README.md#handles) | いいえ | ダメージタイプ。 |
 | `attacker` | [`handle:entity`](README.md#handles) | いいえ | 攻撃元のエンティティ（存在する場合）。 省略できます。 |
-| `amount` | `f32` | はい | 防具で軽減される前のダメージ。 |
-| `knockback` | `f64` | はい | ノックバックの強さ。 |
+| `amount` | `f32` | はい | 盾と防具で軽減される前のダメージ。ダメージクールダウン中は、前回の攻撃を超えた分だけです。0 以上の有限の値。 |
+| `knockback` | `f64` | はい | ダメージに伴う押し出しの強さ。0 以上の有限の値。 |
 
 ## entity_death
 
@@ -412,7 +412,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 
 ## entity_heal
 
-プレイヤーが回復する直前です。その他のエンティティではまだ発火しません。
+プレイヤーかモブが回復する直前です。
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |

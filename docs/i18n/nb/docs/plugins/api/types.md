@@ -326,6 +326,7 @@ Valg som sendes til `connection_translate` når en plugin tar over en tilkobling
 | `connection_heap` | 2 | Bare for det native Calx-SDK-et. `calcite.abi.connection_frame` lagrer tilstand i en egen heap per tilkobling (begrenset til 256 aktive tilkoblingsheaper på hele serveren) med samme grense som pluginens heap. Den frigjøres ved lukking, feil eller avlasting. Andre kjøremiljøer returnerer unsupported. |
 | `notify_accepted` | 4 | Krever `own_login`. Be om én `accepted`-melding etter alle adgangskontroller, også venting på en tidligere tilkobling. Ingen melding ved avslag. |
 | `legacy_login` | 8 | La Calcite autentisere oversatte klienter fra utgitte versjoner fra 1.8 til og med 26.3 med klientens egen nøkkelutveksling. Kan ikke kombineres med `own_login`. |
+| `resume` | 16 | Pluginen kan ta over tilkoblingen igjen i play etter en varm omstart, så spilleren fortsatt er tilkoblet. Den nye prosessen viser pluginene klientens håndtrykk på nytt. Den som gjør krav på tilkoblingen med dette valget, får rammer til klienten i `play` som fjerner bosslinjene og spillerlisten, og deretter `start_configuration`, konfigurasjon og `login` som for en ny spiller. `connection_state_read` gir den det pluginen med samme ID sist lagret i den gamle prosessen. Uten dette valget må spilleren koble til på nytt. |
 
 ### EventFlag
 
