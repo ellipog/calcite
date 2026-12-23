@@ -1,0 +1,586 @@
+module jrt.chunks
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.block_data.{block_table, state_of}
+import jrt.block_states.{get_state_as}
+import jrt.bounds.{corners}
+import jrt.chunk_host.{chunk_biomes, chunk_blocks, chunk_field, chunk_viewers}
+import jrt.biomes.{biome_text}
+import jrt.classes.{CHUNK_GENERATION_STATE, CHUNK_TICKETS, HASH_MAP, ILLEGAL_ARGUMENT_EXCEPTION, LOAD_LEVEL, NULL_POINTER_EXCEPTION, UNSUPPORTED_OPERATION_EXCEPTION}
+import jrt.entity_host.{entities_in}
+import jrt.enums_bukkit.{known}
+import jrt.game.{add_to, array_of, listed, log_thrown, name_in, named_in, need, set_listed, values_of}
+import jrt.locations.{block_spot, world_of}
+import jrt.maps.{new_linked_hash_map}
+import jrt.object.{new_table, table_put, table_remove}
+import jrt.players.{player_ref}
+import jrt.vm.{Vm}
+import jrt.world_entities.{ref_seen}
+import jrt.world_state.{change, says, seed}
+import jrt.worlds.{AT, CHUNK_X, CHUNK_Z, get_chunk, id_of, is_chunk_loaded, key_of, load_chunk, loaded, new_block, new_chunk}
+import std.nbt.{Tag}
+
+// Chunks: what's in them, how long they stay, and who sees them. `jrt.chunk_loads` has those that come later,
+// and `jrt.chunk_snapshots` a chunk as it was.
+
+fn spot_of(vm: Vm, chunk: Ref) -> (Ref, i32, i32) ! Thrown {
+    return (try vm.get_r(chunk, AT), vm.peek_i(chunk, CHUNK_X), vm.peek_i(chunk, CHUNK_Z))
+}
+
+fn field(vm: Vm, world: Ref, x: i32, z: i32, part: str, name: str) -> Tag ! Thrown {
+    return chunk_field(vm.host, try id_of(vm, world), x, z, part, name)
+}
+
+fn is_so(vm: Vm, world: Ref, x: i32, z: i32, name: str) -> bool ! Thrown {
+    return ((try field(vm, world, x, z, "state", name)).as_int() ?? 0) != 0
+}
+
+fn place(x: i32, z: i32) -> List<(str, Tag)> {
+    return [("x", Tag.Int(x)), ("z", Tag.Int(z))]
+}
+
+// The chunks a world lists by a field of what it says of them.
+fn chunks_of(vm: mut Vm, world: Ref, name: str) -> List<Ref> ! Thrown {
+    let LongArray(all) = try says(mut vm, world, "chunks", name) else return []
+    var out: List<Ref> = []
+    for k in all {
+        out.push(new_chunk(mut vm, world, i32.wrap(k), i32.wrap(k >> 32)))
+    }
+    return out
+}
+
+// Finding them.
+
+//@ org/bukkit/Chunk.getChunkKey(Lorg/bukkit/Location;)J
+pub fn key_at(vm: Vm, at: Ref) -> i64 ! Thrown {
+    let (x, _, z) = try block_spot(vm, at)
+    return key_of(x >> 4, z >> 4)
+}
+
+/// A chunk that's only loaded for `makes`: without it, the object is of one that may not be there.
+//@ org/bukkit/World.getChunkAt(IIZ)Lorg/bukkit/Chunk;
+pub fn chunk_if(vm: mut Vm, this: Ref, x: i32, z: i32, makes: bool) -> Ref ! Thrown {
+    try vm.not_null(this)
+    return if makes { try get_chunk(mut vm, this, x, z) } else { new_chunk(mut vm, this, x, z) }
+}
+
+//@ org/bukkit/World.getChunkAt(J)Lorg/bukkit/Chunk;
+pub fn chunk_by_key(vm: mut Vm, this: Ref, key: i64) -> Ref ! Thrown {
+    return try chunk_if(mut vm, this, i32.wrap(key), i32.wrap(key >> 32), true)
+}
+
+//@ org/bukkit/World.getChunkAt(JZ)Lorg/bukkit/Chunk;
+pub fn chunk_by_key_if(vm: mut Vm, this: Ref, key: i64, makes: bool) -> Ref ! Thrown {
+    return try chunk_if(mut vm, this, i32.wrap(key), i32.wrap(key >> 32), makes)
+}
+
+//@ org/bukkit/World.getLoadedChunks()[Lorg/bukkit/Chunk;
+pub fn loaded_chunks(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let all = try chunks_of(mut vm, this, "loaded")
+    return array_of(mut vm, "org/bukkit/Chunk", all)
+}
+
+//@ org/bukkit/World.getChunkCount()I
+pub fn chunk_count(vm: mut Vm, this: Ref) -> i32 ! Thrown {
+    let LongArray(all) = try says(mut vm, this, "chunks", "loaded") else return 0
+    return i32.wrap(all.len())
+}
+
+/// The chunks a box reaches into, by X and then Z.
+//@ org/bukkit/World.getIntersectingChunks(Lorg/bukkit/util/BoundingBox;)Ljava/util/Collection;
+pub fn chunks_in_box(vm: mut Vm, this: Ref, box: Ref) -> Ref ! Thrown {
+    try vm.not_null(box)
+    let b = try corners(vm, box)
+    var out: List<Ref> = []
+    for x in chunk_of(b.0)..=chunk_of(b.3) {
+        for z in chunk_of(b.2)..=chunk_of(b.5) {
+            out.push(try get_chunk(mut vm, this, x, z))
+        }
+    }
+    return vm.new_list(out)
+}
+
+fn chunk_of(v: f64) -> i32 {
+    return i32.saturate(v.floor()) >> 4
+}
+
+// Loading and letting go.
+
+//@ org/bukkit/World.isChunkGenerated(II)Z
+pub fn is_generated_at(vm: Vm, this: Ref, x: i32, z: i32) -> bool ! Thrown {
+    return try is_so(vm, this, x, z, "generated")
+}
+
+//@ org/bukkit/World.isChunkGenerated(J)Z
+pub fn is_generated_by_key(vm: Vm, this: Ref, key: i64) -> bool ! Thrown {
+    return try is_so(vm, this, i32.wrap(key), i32.wrap(key >> 32), "generated")
+}
+
+//@ org/bukkit/Chunk.isGenerated()Z
+pub fn is_generated(vm: Vm, this: Ref) -> bool ! Thrown {
+    let (world, x, z) = try spot_of(vm, this)
+    return try is_so(vm, world, x, z, "generated")
+}
+
+/// Whether there's a chunk there, loaded or not.
+//@ org/bukkit/Location.isGenerated()Z
+pub fn is_generated_there(vm: mut Vm, this: Ref) -> bool ! Thrown {
+    let world = try world_of(mut vm, this)
+    let (x, _, z) = try block_spot(vm, this)
+    return try is_generated_at(vm, world, x >> 4, z >> 4)
+}
+
+//@ org/bukkit/World.getChunkGenerationState(II)Lio/papermc/paper/world/chunk/ChunkGenerationState;
+pub fn generation_state(vm: mut Vm, this: Ref, x: i32, z: i32) -> Ref ! Thrown {
+    let made = try is_so(vm, this, x, z, "generated")
+    return known(mut vm, CHUNK_GENERATION_STATE, if made { "GENERATED" } else { "NOT_GENERATED" })
+}
+
+//@ org/bukkit/World.loadChunk(IIZ)Z
+pub fn load_if(vm: mut Vm, this: Ref, x: i32, z: i32, makes: bool) -> bool ! Thrown {
+    if not makes and not try is_so(vm, this, x, z, "generated") {
+        return false
+    }
+    try load_chunk(mut vm, this, x, z)
+    return true
+}
+
+//@ org/bukkit/World.loadChunk(Lorg/bukkit/Chunk;)V
+pub fn load_this(vm: mut Vm, this: Ref, chunk: Ref) ! Thrown {
+    try need(mut vm, chunk, "null chunk")
+    let (x, z) = (vm.peek_i(chunk, CHUNK_X), vm.peek_i(chunk, CHUNK_Z))
+    try load_chunk(mut vm, this, x, z)
+}
+
+//@ org/bukkit/Chunk.load(Z)Z
+pub fn load_with(vm: mut Vm, this: Ref, makes: bool) -> bool ! Thrown {
+    let (world, x, z) = try spot_of(vm, this)
+    return try load_if(mut vm, world, x, z, makes)
+}
+
+// The server lets a chunk go by itself once nobody needs it, and a plugin's asking doesn't hurry it, as on
+// Paper: right after, a loaded one is still there. So this says whether it's gone.
+//@ org/bukkit/World.unloadChunk(II)Z
+pub fn unload_at(vm: Vm, this: Ref, x: i32, z: i32) -> bool ! Thrown {
+    return not try is_chunk_loaded(vm, this, x, z)
+}
+
+//@ org/bukkit/World.unloadChunk(IIZ)Z
+pub fn unload_at_saving(vm: Vm, this: Ref, x: i32, z: i32, _saves: bool) -> bool ! Thrown {
+    return try unload_at(vm, this, x, z)
+}
+
+//@ org/bukkit/World.unloadChunk(Lorg/bukkit/Chunk;)Z
+pub fn unload_this(vm: Vm, this: Ref, chunk: Ref) -> bool ! Thrown {
+    try vm.not_null(chunk)
+    return try unload_at(vm, this, vm.peek_i(chunk, CHUNK_X), vm.peek_i(chunk, CHUNK_Z))
+}
+
+//@ org/bukkit/Chunk.unload()Z
+pub fn unload(vm: Vm, this: Ref) -> bool ! Thrown {
+    let (world, x, z) = try spot_of(vm, this)
+    return try unload_at(vm, world, x, z)
+}
+
+//@ org/bukkit/Chunk.unload(Z)Z
+pub fn unload_saving(vm: Vm, this: Ref, _saves: bool) -> bool ! Thrown {
+    return try unload(vm, this)
+}
+
+//@ org/bukkit/World.unloadChunkRequest(II)Z
+pub fn request_unload(vm: Vm, this: Ref, _x: i32, _z: i32) -> bool ! Thrown {
+    try vm.not_null(this)
+    return true
+}
+
+//@ org/bukkit/World.isChunkInUse(II)Z
+pub fn is_in_use(vm: Vm, this: Ref, x: i32, z: i32) -> bool ! Thrown {
+    return try is_chunk_loaded(vm, this, x, z)
+}
+
+/// Sends a chunk again to those who have it, and says whether there are any.
+//@ org/bukkit/World.refreshChunk(II)Z
+pub fn refresh(vm: mut Vm, this: Ref, x: i32, z: i32) -> bool ! Thrown {
+    let id = try id_of(vm, this)
+    if chunk_viewers(vm.host, id, x, z).is_empty() {
+        return false
+    }
+    return try change(mut vm, this, "resend", place(x, z))
+}
+
+//@ org/bukkit/World.regenerateChunk(II)Z
+pub fn regenerate(vm: mut Vm, _this: Ref, _x: i32, _z: i32) -> bool ! Thrown {
+    fail vm.raise(UNSUPPORTED_OPERATION_EXCEPTION, "Not supported in this Minecraft version! This is not a bug.")
+}
+
+/// Has the server write the world to disk, with what's changed by now.
+//@ org/bukkit/World.save()V
+pub fn save(vm: mut Vm, this: Ref) ! Thrown {
+    _ = try change(mut vm, this, "save", [])
+}
+
+//@ org/bukkit/World.save(Z)V
+pub fn save_flushing(vm: mut Vm, this: Ref, _flush: bool) ! Thrown {
+    try save(mut vm, this)
+}
+
+//@ org/bukkit/Chunk.getLoadLevel()Lorg/bukkit/Chunk$LoadLevel;
+pub fn load_level(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let (world, x, z) = try spot_of(vm, this)
+    let name = if not try is_chunk_loaded(vm, world, x, z) {
+        "UNLOADED"
+    } else {
+        match (try field(vm, world, x, z, "state", "ticking")).as_int() ?? 0 {
+            2 => "ENTITY_TICKING",
+            1 => "TICKING",
+            _ => "BORDER",
+        }
+    }
+    return known(mut vm, LOAD_LEVEL, name)
+}
+
+// Chunks the server keeps loaded because `/forceload` or a plugin says so.
+
+//@ org/bukkit/World.isChunkForceLoaded(II)Z
+pub fn is_forced_at(vm: Vm, this: Ref, x: i32, z: i32) -> bool ! Thrown {
+    return try is_so(vm, this, x, z, "forced")
+}
+
+//@ org/bukkit/Chunk.isForceLoaded()Z
+pub fn is_forced(vm: Vm, this: Ref) -> bool ! Thrown {
+    let (world, x, z) = try spot_of(vm, this)
+    return try is_forced_at(vm, world, x, z)
+}
+
+//@ org/bukkit/World.setChunkForceLoaded(IIZ)V
+pub fn force_at(vm: mut Vm, this: Ref, x: i32, z: i32, yes: bool) ! Thrown {
+    var fields = place(x, z)
+    fields.push(("forced", Tag.Byte(if yes { 1 } else { 0 })))
+    _ = try change(mut vm, this, "force", fields)
+}
+
+//@ org/bukkit/Chunk.setForceLoaded(Z)V
+pub fn force(vm: mut Vm, this: Ref, yes: bool) ! Thrown {
+    let (world, x, z) = try spot_of(vm, this)
+    try force_at(mut vm, world, x, z, yes)
+}
+
+//@ org/bukkit/World.getForceLoadedChunks()Ljava/util/Collection;
+pub fn forced_chunks(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let all = try chunks_of(mut vm, this, "forced")
+    return vm.new_list(all)
+}
+
+// Tickets: a chunk stays loaded while a plugin has one on it. The server has the plugins of a bundle as one,
+// so which of them it is is kept here.
+
+fn tickets(vm: mut Vm) -> Ref {
+    let o = vm.single(CHUNK_TICKETS)
+    if vm.peek_r(o, 0) == NULL {
+        let all = new_table(mut vm, HASH_MAP, true)
+        vm.put_r(o, 0, all)
+        vm.leavers.push(leave)
+    }
+    return vm.peek_r(o, 0)
+}
+
+// The plugins with a ticket on a chunk, after the chunk itself, or null where there's none.
+fn holders(vm: mut Vm, world: Ref, x: i32, z: i32, makes: bool) -> Ref ! Thrown {
+    let all = tickets(mut vm)
+    let name = "{x} {z} {try id_of(vm, world)}"
+    let had = named_in(vm, all, name)
+    if had != NULL or not makes {
+        return had
+    }
+    let chunk = new_chunk(mut vm, world, x, z)
+    let made = vm.new_list([chunk])
+    name_in(mut vm, all, name, made)
+    return made
+}
+
+fn hold(vm: mut Vm, world: Ref, x: i32, z: i32, yes: bool) ! Thrown {
+    var fields = place(x, z)
+    fields.push(("held", Tag.Byte(if yes { 1 } else { 0 })))
+    _ = try change(mut vm, world, "ticket", fields)
+}
+
+fn leave(vm: mut Vm, plugin: Ref) {
+    let all = tickets(mut vm)
+    for list in values_of(vm, all) {
+        if let err(e) = take_ticket(mut vm, list, plugin) {
+            log_thrown(mut vm, "ERROR", "Could not let go of a chunk", e)
+        }
+    }
+}
+
+fn take_ticket(vm: mut Vm, list: Ref, plugin: Ref) -> bool ! Thrown {
+    var all = listed(vm, list)
+    let at = all.position(|o| o == plugin) else return false
+    _ = all.remove(at)
+    let is_last = all.len() == 1
+    let (world, x, z) = try spot_of(vm, all[0])
+    set_listed(mut vm, list, all)
+    if is_last {
+        let id = try id_of(vm, world)
+        let name = vm.new_text("{x} {z} {id}")
+        let table = tickets(mut vm)
+        _ = try table_remove(mut vm, table, name)
+        try hold(mut vm, world, x, z, false)
+    }
+    return true
+}
+
+//@ org/bukkit/World.addPluginChunkTicket(IILorg/bukkit/plugin/Plugin;)Z
+pub fn add_ticket_at(vm: mut Vm, this: Ref, x: i32, z: i32, plugin: Ref) -> bool ! Thrown {
+    try need(mut vm, plugin, "null plugin")
+    let list = try holders(mut vm, this, x, z, true)
+    let had = listed(vm, list)
+    if had.contains(plugin) {
+        return false
+    }
+    // The chunk is there right away, as on Paper.
+    try load_chunk(mut vm, this, x, z)
+    if had.len() == 1 {
+        try hold(mut vm, this, x, z, true)
+    }
+    add_to(mut vm, list, plugin)
+    return true
+}
+
+//@ org/bukkit/World.removePluginChunkTicket(IILorg/bukkit/plugin/Plugin;)Z
+pub fn remove_ticket_at(vm: mut Vm, this: Ref, x: i32, z: i32, plugin: Ref) -> bool ! Thrown {
+    try is_plugin(mut vm, plugin)
+    let list = try holders(mut vm, this, x, z, false)
+    return list != NULL and try take_ticket(mut vm, list, plugin)
+}
+
+// Taking one away for nobody isn't the exception that adding one is, on Paper either.
+fn is_plugin(vm: mut Vm, plugin: Ref) ! Thrown {
+    if plugin == NULL {
+        fail vm.raise(NULL_POINTER_EXCEPTION, "null plugin")
+    }
+}
+
+//@ org/bukkit/World.removePluginChunkTickets(Lorg/bukkit/plugin/Plugin;)V
+pub fn remove_tickets(vm: mut Vm, this: Ref, plugin: Ref) ! Thrown {
+    try is_plugin(mut vm, plugin)
+    let all = tickets(mut vm)
+    for list in values_of(vm, all) {
+        if vm.peek_r(listed(vm, list)[0], AT) == this {
+            _ = try take_ticket(mut vm, list, plugin)
+        }
+    }
+}
+
+//@ org/bukkit/World.getPluginChunkTickets(II)Ljava/util/Collection;
+pub fn tickets_at(vm: mut Vm, this: Ref, x: i32, z: i32) -> Ref ! Thrown {
+    let list = try holders(mut vm, this, x, z, false)
+    let all = if list == NULL { List<Ref>() } else { listed(vm, list)[1..].copy() }
+    return vm.new_list(all)
+}
+
+/// Each plugin with the chunks of the world it holds.
+//@ org/bukkit/World.getPluginChunkTickets()Ljava/util/Map;
+pub fn tickets_by_plugin(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    var found: List<(Ref, List<Ref>)> = []
+    let all = tickets(mut vm)
+    for list in values_of(vm, all) {
+        let held = listed(vm, list)
+        if vm.peek_r(held[0], AT) != this {
+            continue
+        }
+        for plugin in held[1..] {
+            if let at = found.position(|f| f.0 == plugin) {
+                found[at].1.push(held[0])
+            } else {
+                found.push((plugin, [held[0]]))
+            }
+        }
+    }
+    let map = try new_linked_hash_map(mut vm, 16)
+    for (plugin, chunks) in found {
+        let list = vm.new_list(chunks.copy())
+        _ = try table_put(mut vm, map, plugin, list)
+    }
+    return map
+}
+
+//@ org/bukkit/Chunk.addPluginChunkTicket(Lorg/bukkit/plugin/Plugin;)Z
+pub fn add_ticket(vm: mut Vm, this: Ref, plugin: Ref) -> bool ! Thrown {
+    let (world, x, z) = try spot_of(vm, this)
+    return try add_ticket_at(mut vm, world, x, z, plugin)
+}
+
+//@ org/bukkit/Chunk.removePluginChunkTicket(Lorg/bukkit/plugin/Plugin;)Z
+pub fn remove_ticket(vm: mut Vm, this: Ref, plugin: Ref) -> bool ! Thrown {
+    let (world, x, z) = try spot_of(vm, this)
+    return try remove_ticket_at(mut vm, world, x, z, plugin)
+}
+
+//@ org/bukkit/Chunk.getPluginChunkTickets()Ljava/util/Collection;
+pub fn tickets_of(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let (world, x, z) = try spot_of(vm, this)
+    return try tickets_at(mut vm, world, x, z)
+}
+
+// What's in one.
+
+/// True for one that isn't loaded as well, as Paper says it.
+//@ org/bukkit/Chunk.isEntitiesLoaded()Z
+pub fn has_entities(vm: Vm, this: Ref) -> bool ! Thrown {
+    _ = try spot_of(vm, this)
+    return true
+}
+
+//@ org/bukkit/Chunk.getEntities()[Lorg/bukkit/entity/Entity;
+pub fn entities_of(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let (world, x, z) = try spot_of(vm, this)
+    let id = try id_of(vm, world)
+    var out: List<Ref> = []
+    let (west, north) = (f64(x) * 16.0, f64(z) * 16.0)
+    let far = 1.0e9
+    for s in entities_in(vm.host, id, some((west, 0.0 - far, north, west + 16.0, far, north + 16.0))) {
+        // One that only reaches in from the next chunk isn't in this one.
+        let at = s.info.place.copy()
+        if chunk_of(at.x) != x or chunk_of(at.z) != z {
+            continue
+        }
+        let o = ref_seen(mut vm, s)
+        if o != NULL {
+            out.push(o)
+        }
+    }
+    return array_of(mut vm, "org/bukkit/entity/Entity", out)
+}
+
+// The states of the block entities in a chunk whose block `keep` takes, if it isn't null.
+fn tiles_of(vm: mut Vm, chunk: Ref, keep: Ref, snapshot: bool) -> List<Ref> ! Thrown {
+    let (world, x, z) = try spot_of(vm, chunk)
+    let id = try id_of(vm, world)
+    try loaded(mut vm, id, x, z)
+    var out: List<Ref> = []
+    let IntArray(all) = chunk_field(vm.host, id, x, z, "contents", "block_entities") else return out
+    for i in 0..all.len() / 3 {
+        let block = new_block(mut vm, world, all[i * 3], all[i * 3 + 1], all[i * 3 + 2])
+        if keep == NULL or (try (vm.hooks.test_one)(mut vm, keep, block)) != 0 {
+            out.push(try get_state_as(mut vm, block, snapshot))
+        }
+    }
+    return out
+}
+
+//@ org/bukkit/Chunk.getTileEntities()[Lorg/bukkit/block/BlockState;
+pub fn tile_states(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    return try tile_states_as(mut vm, this, true)
+}
+
+//@ org/bukkit/Chunk.getTileEntities(Z)[Lorg/bukkit/block/BlockState;
+pub fn tile_states_as(vm: mut Vm, this: Ref, snapshot: bool) -> Ref ! Thrown {
+    let all = try tiles_of(mut vm, this, NULL, snapshot)
+    return array_of(mut vm, "org/bukkit/block/BlockState", all)
+}
+
+//@ org/bukkit/Chunk.getTileEntities(Ljava/util/function/Predicate;Z)Ljava/util/Collection;
+pub fn tile_states_if(vm: mut Vm, this: Ref, keep: Ref, snapshot: bool) -> Ref ! Thrown {
+    try need(mut vm, keep, "blockPredicate cannot be null")
+    let all = try tiles_of(mut vm, this, keep, snapshot)
+    return vm.new_list(all)
+}
+
+//@ org/bukkit/World.getTileEntityCount()I
+pub fn tile_count(vm: mut Vm, this: Ref) -> i32 ! Thrown {
+    let id = try id_of(vm, this)
+    let LongArray(all) = try says(mut vm, this, "chunks", "loaded") else return 0
+    var n: usize = 0
+    for k in all {
+        if let IntArray(places) = chunk_field(vm.host, id, i32.wrap(k), i32.wrap(k >> 32), "contents", "block_entities") {
+            n += places.len() / 3
+        }
+    }
+    return i32.wrap(n)
+}
+
+//@ org/bukkit/Chunk.contains(Lorg/bukkit/block/data/BlockData;)Z
+pub fn contains_block(vm: mut Vm, this: Ref, data: Ref) -> bool ! Thrown {
+    try need(mut vm, data, "Block cannot be null")
+    let state = i16.wrap(try state_of(vm, data))
+    let (world, x, z) = try spot_of(vm, this)
+    let id = try id_of(vm, world)
+    try loaded(mut vm, id, x, z)
+    let table = block_table(mut vm)
+    let sections = chunk_blocks(vm.host, table.value, id, x, z) else return false
+    return sections.any(|s| s.contains(state))
+}
+
+//@ org/bukkit/Chunk.contains(Lorg/bukkit/block/Biome;)Z
+pub fn contains_biome(vm: mut Vm, this: Ref, biome: Ref) -> bool ! Thrown {
+    try need(mut vm, biome, "Biome cannot be null")
+    let name = try biome_text(vm, biome)
+    let (world, x, z) = try spot_of(vm, this)
+    let id = try id_of(vm, world)
+    try loaded(mut vm, id, x, z)
+    let (_, names) = chunk_biomes(mut vm.host, id, x, z) else return false
+    return names.contains(name)
+}
+
+//@ org/bukkit/Chunk.getInhabitedTime()J
+pub fn inhabited_time(vm: Vm, this: Ref) -> i64 ! Thrown {
+    let (world, x, z) = try spot_of(vm, this)
+    return (try field(vm, world, x, z, "state", "inhabited")).as_int() ?? 0
+}
+
+//@ org/bukkit/Chunk.setInhabitedTime(J)V
+pub fn set_inhabited_time(vm: mut Vm, this: Ref, ticks: i64) ! Thrown {
+    if ticks < 0 {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "ticks cannot be negative")
+    }
+    let (world, x, z) = try spot_of(vm, this)
+    var fields = place(x, z)
+    fields.push(("ticks", Tag.Long(ticks)))
+    _ = try change(mut vm, world, "inhabited", fields)
+}
+
+/// Whether slimes spawn in it far down, which the seed and its place decide as in vanilla.
+//@ org/bukkit/Chunk.isSlimeChunk()Z
+pub fn is_slime_chunk(vm: mut Vm, this: Ref) -> bool ! Thrown {
+    let (world, x, z) = try spot_of(vm, this)
+    let of = try seed(mut vm, world)
+    // The products are Java's of two ints, which wrap, but for the one that isn't.
+    let mixed = of.wrapping_add(i64(x.wrapping_mul(x).wrapping_mul(4987142))).wrapping_add(i64(x.wrapping_mul(5947611))).wrapping_add(i64(z.wrapping_mul(z)).wrapping_mul(4392871)).wrapping_add(i64(z.wrapping_mul(389711))) ^ 987234911
+    let mask: i64 = (1 << 48) - 1
+    var state = (mixed ^ 0x5DEECE66D) & mask
+    loop {
+        state = state.wrapping_mul(0x5DEECE66D).wrapping_add(11) & mask
+        let bits = i32.wrap(state >> 17)
+        let value = bits % 10
+        // `Random.nextInt` draws again where the last ten wouldn't be whole.
+        if bits.wrapping_sub(value).wrapping_add(9) >= 0 {
+            return value == 0
+        }
+    }
+}
+
+// Who sees one.
+
+//@ org/bukkit/World.getPlayersSeeingChunk(II)Ljava/util/Collection;
+pub fn viewers_at(vm: mut Vm, this: Ref, x: i32, z: i32) -> Ref ! Thrown {
+    let id = try id_of(vm, this)
+    var all: List<Ref> = []
+    for who in chunk_viewers(vm.host, id, x, z) {
+        all.push(player_ref(mut vm, who))
+    }
+    return vm.new_list(all)
+}
+
+//@ org/bukkit/World.getPlayersSeeingChunk(Lorg/bukkit/Chunk;)Ljava/util/Collection;
+pub fn viewers_in(vm: mut Vm, this: Ref, chunk: Ref) -> Ref ! Thrown {
+    try need(mut vm, chunk, "chunk cannot be null")
+    let (x, z) = (vm.peek_i(chunk, CHUNK_X), vm.peek_i(chunk, CHUNK_Z))
+    return try viewers_at(mut vm, this, x, z)
+}
+
+//@ org/bukkit/Chunk.getPlayersSeeingChunk()Ljava/util/Collection;
+pub fn viewers_of(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let (world, x, z) = try spot_of(vm, this)
+    return try viewers_at(mut vm, world, x, z)
+}

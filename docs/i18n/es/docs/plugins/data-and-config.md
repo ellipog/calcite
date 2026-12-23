@@ -164,7 +164,20 @@ Lo que escribe una llamada se conserva aunque la llamada falle después. Mientra
 
 Si la carpeta se llama igual que el ID del plugin, sin distinguir mayúsculas, no se lee ningún paquete de datos de `plugins/<id>/data/`.
 
-Desde la 1.21, la misma capacidad da a un plugin bases de datos SQLite en su carpeta de datos, como el `homes.db` que tenía en Paper, con las [llamadas de base de datos](api/database.md). Son para código que trae su propio controlador de base de datos: a un plugin escrito para Calcite le conviene más [`async_sql`](async-io.md). Siguen las reglas de la carpeta para las rutas y sus límites de bytes y de tiempo, pero no cuentan entre sus llamadas. Una sentencia que sigue en marcha cuando se agota el tiempo del tick termina con el `interrupted` de SQLite, y una en `on_load` o `on_unload` mientras el servidor arranca o se detiene tiene 10 minutos. SQLite escribe el archivo por sí mismo, así que lo que una versión nueva cambia mientras se carga o está a prueba no se guarda en memoria: está en el archivo enseguida, también si esa versión no toma el relevo. Las bases de datos de la versión antigua se cierran cuando la nueva lo toma.
+Desde la 1.21, la misma capacidad da a un plugin bases de datos SQLite en su carpeta de datos, como el `homes.db` que tenía en Paper, con las [llamadas de base de datos](api/database.md). Son para código que trae su propio controlador de base de datos: a un plugin escrito para Calcite le conviene más [`async_sql`](async-io.md). Siguen las reglas de la carpeta para las rutas y sus límites de bytes y de tiempo, pero no cuentan entre sus llamadas. Una sentencia que sigue en marcha cuando se agota el tiempo del tick termina con el `interrupted` de SQLite, y una en `on_load` o `on_unload` mientras el servidor arranca o se detiene tiene 10 minutos. Una llamada con `later` retrasa el tick 5 ms como máximo, que comparten todos los plugins, y después sigue fuera de él. SQLite escribe el archivo por sí mismo, así que lo que una versión nueva cambia mientras se carga o está a prueba no se guarda en memoria: está en el archivo enseguida, también si esa versión no toma el relevo. Las bases de datos de la versión antigua se cierran cuando la nueva lo toma.
+
+| Llamada | Qué hace |
+| --- | --- |
+| `database_open(path, flags)` | Abre un archivo, o una base de datos en memoria si la ruta está vacía. |
+| `database_run(database, sql, later)` | Ejecuta todas las sentencias del texto, sin devolver sus filas. |
+| `database_prepare(database, sql)` | Compila una sentencia e indica qué parámetros y columnas tiene. |
+| `database_step(statement, start, values, most, later)` | Continúa una sentencia y devuelve sus siguientes filas. |
+| `database_result(call, wait)` | Devuelve la respuesta de una llamada que siguió fuera del tick. |
+| `database_columns(statement)` | Indica la tabla y el tipo de cada columna. |
+| `database_reset(statement, drop)` | Hace que una sentencia empiece de nuevo, o la descarta. |
+| `database_set(database, setting, value)` | Fija cuánto espera un bloqueo o uno de los límites de SQLite, o detiene lo que está en marcha. |
+| `database_copy(database, name, path, restore)` | Copia una base de datos a un archivo, o un archivo sobre ella. |
+| `database_close(database)` | Cierra una base de datos. |
 
 Los datos de los plugins son independientes de dónde se guardan los chunks del mundo. Un plugin también puede guardar los chunks de los mundos creados con `world_create`: consulta [cómo crear mundos](worlds-and-blocks.md#storage) y el [contrato del proveedor de almacenamiento del mundo](../../../../../docs/plugins/STORAGE.md) (en inglés).
 

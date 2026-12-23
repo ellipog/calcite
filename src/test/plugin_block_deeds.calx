@@ -4,7 +4,9 @@
 /// block entity's whole data. A call of the server scope reads the data it gave a block entity, also
 /// one it placed in the same call. Then what `world_look`, `world_change`, `feature_look` and `chunk_look`
 /// say and do of the world: its rules, clock, weather, spawn, border and forced chunks, read back in
-/// the call that changed them and as the game has them after, and a tree that's only looked at.
+/// the call that changed them and as the game has them after, and a tree that's only looked at. Of a
+/// chunk: who sees it, what's in it, its layers, a plugin's ticket for it, one loaded without waiting,
+/// and the outline of a block.
 module test.plugin_block_deeds
 
 import plugin.loader.{Notice, PluginHost, Settings}
@@ -28,6 +30,7 @@ const MASON: str = #"
 import calcite.{AbiError, BlockPos, REGISTRY_BIOME, RegistryEntry, ServerCtx, World}
 import calcite.attrs.{command, plugin}
 import calcite.kit.{Greedy, Phrase, Text}
+import std.bytes.{u32_le, u64_le}
 import std.nbt.{Tag, decode_any, encode_any, parse_snbt}
 
 @plugin(id: "mason", api: "1.21")
@@ -41,6 +44,8 @@ pub struct Mason {
     change: Change
     feature: Feature
     chunk: Chunk
+    layer: Layer
+    outline: Outline
 }
 
 fn code(e: AbiError) -> Text {
@@ -77,7 +82,7 @@ pub fn look(ctx: ServerCtx, x: i32, y: i32, z: i32, state: Greedy) -> Text ! Tex
     let of = match ctx.block_state_resolve(state.text) { ok(n) => n, err(e) => fail code(e) }
     let l = match ctx.block_look(w, BlockPos { x: x, y: y, z: z }, of) { ok(l) => l, err(e) => fail code(e) }
     let there = match ctx.id_name(RegistryEntry { raw: l.biome }) { ok(k) => k, err(e) => fail Text.plain("biome {l.biome:x} has no name, {e.code}.") }
-    return Text.plain("{there} light {l.light} {l.sky_light} {l.block_light} power {l.power:x} around {l.around:x} direct {l.direct_power} climate {l.temperature} {l.downfall} stands {l.stands}.")
+    return Text.plain("{there} light {l.light} {l.sky_light} {l.block_light} power {l.power:x} around {l.around:x} direct {l.direct_power} climate {l.temperature} {l.downfall} stands {l.stands} working {l.working}.")
 }
 
 // Does something to a block, and reads it back in the same call.
@@ -163,10 +168,61 @@ pub fn feature(ctx: ServerCtx, x: i32, y: i32, z: i32, name: Greedy) -> Text ! T
 }
 
 @command("chunk")
-pub fn chunk(ctx: ServerCtx, x: i32, z: i32) -> Text ! Text {
+pub fn chunk(ctx: ServerCtx, x: i32, z: i32, part: Greedy) -> Text ! Text {
     let w = try overworld(ctx)
-    let bytes = match ctx.chunk_look(w, x, z) { ok(b) => b, err(e) => fail code(e) }
+    let bytes = match ctx.chunk_look(w, x, z, part.text) { ok(b) => b, err(e) => fail code(e) }
     return Text.plain("chunk {read(bytes)}.")
+}
+
+// How many sections a layer of a chunk has, and what the block at `at`, counted from the chunk's
+// lowest corner by X, then Z, then Y, has in it.
+@command("layer")
+pub fn layer(ctx: ServerCtx, x: i32, z: i32, which: i32, at: i32) -> Text ! Text {
+    let w = try overworld(ctx)
+    return try layer_at(ctx, w, x, z, which, at)
+}
+
+// The same of a chunk's blocks once this call has set the one at `at`.
+@command("laid")
+pub fn laid(ctx: ServerCtx, x: i32, z: i32, at: i32, state: Greedy) -> Text ! Text {
+    let w = try overworld(ctx)
+    let to = match ctx.block_state_resolve(state.text) { ok(n) => n, err(e) => fail code(e) }
+    let pos = BlockPos { x: x * 16 + (at & 15), y: (at >> 8) - 64, z: z * 16 + ((at >> 4) & 15) }
+    if let err(e) = ctx.block_set(w, pos, to, 3) { fail code(e) }
+    return try layer_at(ctx, w, x, z, 3, at)
+}
+
+fn layer_at(ctx: ServerCtx, w: World, x: i32, z: i32, which: i32, at: i32) -> Text ! Text {
+    let bytes = match ctx.chunk_layer(w, x, z, u32.wrap(which)) { ok(b) => b, err(e) => fail code(e) }
+    let wide: usize = if which == 0 or which == 3 { 4 } else { 1 }
+    let (section, inside) = (usize.wrap(at / 4096), usize.wrap(at % 4096))
+    var i: usize = 0
+    var sections: usize = 0
+    var value: u32 = 0
+    while i < bytes.len() {
+        let alike = bytes[i] == 1
+        let first = i + 1
+        if sections == section {
+            let there = first + (if alike { 0usize } else { inside * wide })
+            value = if wide == 4 { u32_le(bytes, there) } else { u32(bytes[there]) }
+        }
+        i = first + (if alike { wide } else { 4096 * wide })
+        sections += 1
+    }
+    if which == 3 {
+        let name = match ctx.block_state_name(value) { ok(n) => n, err(e) => fail code(e) }
+        return Text.plain("{sections} sections with {name}.")
+    }
+    return Text.plain("{sections} sections with {value}.")
+}
+
+@command("outline")
+pub fn outline(ctx: ServerCtx, state: Greedy) -> Text ! Text {
+    let of = match ctx.block_state_resolve(state.text) { ok(n) => n, err(e) => fail code(e) }
+    let bytes = match ctx.block_outline(of, 0, 0) { ok(b) => b, err(e) => fail code(e) }
+    var edges: List<String> = []
+    for i in 0..bytes.len() / 8 { edges.push("{f64.from_bits(u64_le(bytes, i * 8))}") }
+    return Text.plain("outline {edges.join(" ")}.")
 }
 "#
 
@@ -238,10 +294,32 @@ fn exercise(dir: String, runtime: String) {
     rig.console(String("setblock 6 -60 4 minecraft:glowstone"))
     rig.tick_n(5)
     expect(mut rig, steve, "mason:look 4 -59 4 minecraft:lever[face=floor]", "minecraft:plains light 15 15 ")
-    expect(mut rig, steve, "mason:look 4 -59 4 minecraft:lever[face=floor]", " power ffffff around f direct 0 climate 0.8 0.4 stands 1.")
+    expect(mut rig, steve, "mason:look 4 -59 4 minecraft:lever[face=floor]", " power ffffff around f direct 0 climate 0.8 0.4 stands 1 working 0.")
     expect(mut rig, steve, "mason:look 4 -60 4 minecraft:lever[face=floor]", " power ffffff around f0 direct 15 ")
-    expect(mut rig, steve, "mason:look 5 -60 4 minecraft:wheat", "light 15 15 14 power 0 around f0000 direct 0 climate 0.8 0.4 stands 0.")
+    expect(mut rig, steve, "mason:look 5 -60 4 minecraft:wheat", "light 15 15 14 power 0 around f0000 direct 0 climate 0.8 0.4 stands 0 working 0.")
     expect(mut rig, steve, "mason:look 4 400 4 minecraft:stone", "refused ")
+
+    // Lids a plugin holds open show and sound as if a player had them open, and stay so until it lets go.
+    for (x, block) in [(20, "chest"), (22, "barrel"), (24, "shulker_box"), (26, "ender_chest")] {
+        rig.console("setblock {x} -60 4 minecraft:{block}")
+        rig.tick_n(2)
+        _ = said(mut rig, steve, "mason:act {x} -60 4 \"\{act:'lid',open:1b\}\"")
+        rig.tick_n(30)
+        expect(mut rig, steve, "mason:look {x} -60 4 minecraft:stone", " working 65536.")
+        check(block != "barrel" or holds(mut rig, String("block 22 -60 4 minecraft:barrel[open=true]")), String("a barrel held open looks closed"))
+        _ = said(mut rig, steve, "mason:act {x} -60 4 \"\{act:'lid',open:0b\}\"")
+        rig.tick_n(30)
+        expect(mut rig, steve, "mason:look {x} -60 4 minecraft:stone", " working 0.")
+        check(block != "barrel" or holds(mut rig, String("block 22 -60 4 minecraft:barrel[open=false]")), String("a barrel let go looks open"))
+    }
+    // It's gone with the block, and a block without a lid has none.
+    _ = said(mut rig, steve, "mason:act 20 -60 4 \"\{act:'lid',open:1b\}\"")
+    rig.console(String("setblock 20 -60 4 minecraft:stone"))
+    rig.tick_n(2)
+    rig.console(String("setblock 20 -60 4 minecraft:chest"))
+    expect(mut rig, steve, "mason:look 20 -60 4 minecraft:stone", " working 0.")
+    _ = said(mut rig, steve, "mason:act 4 -60 4 \"\{act:'lid',open:1b\}\"")
+    expect(mut rig, steve, "mason:look 4 -60 4 minecraft:stone", " working 0.")
 
     // What a block drops goes by the tool, and by what its block entity has.
     rig.console(String("setblock 8 -60 4 minecraft:stone"))
@@ -337,9 +415,57 @@ fn world(rig: mut Rig, steve: usize) {
     expect(mut rig, steve, String("mason:feature 30 -60 30 minecraft:oak"), String("placed 1 with blocks."))
     check(holds(mut rig, String("block 30 -60 30 minecraft:air")), String("a tree that was only looked at stands"))
     expect(mut rig, steve, String("mason:feature 30 -60 30 minecraft:no_such_tree"), String("refused "))
-    expect(mut rig, steve, String("mason:chunk 0 0"), String("loaded:1b"))
-    expect(mut rig, steve, String("mason:chunk 0 0"), String("2,-60,2"))
-    expect(mut rig, steve, String("mason:chunk 900 900"), String("loaded:0b"))
+    expect(mut rig, steve, String("mason:chunk 0 0 state"), String("loaded:1b"))
+    expect(mut rig, steve, String("mason:chunk 0 0 state"), String("generated:1b"))
+    expect(mut rig, steve, String("mason:chunk 0 0 state"), String("ticking:2b"))
+    expect(mut rig, steve, String("mason:chunk 0 0 contents"), String("2,-60,2"))
+    expect(mut rig, steve, String("mason:chunk 0 0 structures"), String("structures:["))
+    expect(mut rig, steve, String("mason:chunk 0 0 weather"), String("refused "))
+    expect(mut rig, steve, String("mason:chunk 900 900 state"), String("loaded:0b"))
+    expect(mut rig, steve, String("mason:chunk 900 900 state"), String("generated:0b"))
+    expect(mut rig, steve, String("mason:chunk 900 900 state"), String("ticking:0b"))
+    check(not said(mut rig, steve, String("mason:chunk 0 0 viewers")).contains("players:[L;]"), String("nobody sees the chunk Steve is in"))
+    expect(mut rig, steve, String("mason:chunk 900 900 viewers"), String("players:[L;]"))
+    expect(mut rig, steve, String("mason:change \"\{act:'inhabited',x:0,z:0,ticks:7000000L\}\" weather"), String("raining:0b"))
+    expect(mut rig, steve, String("mason:chunk 0 0 state"), String("inhabited:7000"))
+    expect(mut rig, steve, String("mason:change \"\{act:'inhabited',x:0,z:0,ticks:-1L\}\" weather"), String("refused "))
+    expect(mut rig, steve, String("mason:change \"\{act:'resend',x:0,z:0\}\" weather"), String("raining:0b"))
+
+    // The chunk the plugin holds is there until it lets go, and stays saved.
+    expect(mut rig, steve, String("mason:change \"\{act:'ticket',x:60,z:60\}\" weather"), String("raining:0b"))
+    rig.tick_n(100)
+    expect(mut rig, steve, String("mason:chunk 60 60 state"), String("loaded:1b"))
+    expect(mut rig, steve, String("mason:chunk 60 60 state"), String("tickets:[\"mason\"]"))
+    expect(mut rig, steve, String("mason:change \"\{act:'ticket',x:60,z:60,held:0b\}\" weather"), String("raining:0b"))
+    rig.tick_n(100)
+    expect(mut rig, steve, String("mason:chunk 60 60 state"), String("loaded:0b"))
+    expect(mut rig, steve, String("mason:chunk 60 60 state"), String("generated:1b"))
+    expect(mut rig, steve, String("mason:chunk 60 60 state"), String("tickets:[]"))
+    // One that's only asked for comes, and goes again.
+    expect(mut rig, steve, String("mason:change \"\{act:'load',x:-60,z:60\}\" weather"), String("raining:0b"))
+    rig.tick_n(200)
+    expect(mut rig, steve, String("mason:chunk -60 60 state"), String("generated:1b"))
+    expect(mut rig, steve, String("mason:chunk -60 60 state"), String("loaded:0b"))
+
+    // The flat world's sky lights the block above its grass, and none in it.
+    expect(mut rig, steve, String("mason:layer 1 1 1 1024"), String("24 sections with 15."))
+    expect(mut rig, steve, String("mason:layer 1 1 1 768"), String("24 sections with 0."))
+    expect(mut rig, steve, String("mason:layer 1 1 2 1024"), String("24 sections with 0."))
+    expect(mut rig, steve, String("mason:layer 1 1 0 1024"), String("24 sections with "))
+    // Its blocks are there with one the same call sets, in a section that was all air too.
+    expect(mut rig, steve, String("mason:layer 1 1 3 0"), String("24 sections with minecraft:bedrock."))
+    expect(mut rig, steve, String("mason:layer 1 1 3 768"), String("24 sections with minecraft:grass_block[snowy=false]."))
+    expect(mut rig, steve, String("mason:layer 1 1 3 8192"), String("24 sections with minecraft:air."))
+    expect(mut rig, steve, String("mason:laid 1 1 0 minecraft:stone"), String("24 sections with minecraft:stone."))
+    expect(mut rig, steve, String("mason:laid 1 1 8196 minecraft:oak_log[axis=x]"), String("24 sections with minecraft:oak_log[axis=x]."))
+    expect(mut rig, steve, String("mason:layer 1 1 3 8196"), String("24 sections with minecraft:oak_log[axis=x]."))
+    expect(mut rig, steve, String("mason:layer 1 1 3 8197"), String("24 sections with minecraft:air."))
+    expect(mut rig, steve, String("mason:layer 1 1 4 0"), String("refused "))
+    expect(mut rig, steve, String("mason:layer 900 900 1 0"), String("refused "))
+
+    expect(mut rig, steve, String("mason:outline minecraft:stone"), String("outline 0.0 0.0 0.0 1.0 1.0 1.0."))
+    expect(mut rig, steve, String("mason:outline minecraft:oak_slab[type=bottom]"), String("outline 0.0 0.0 0.0 1.0 0.5 1.0."))
+    expect(mut rig, steve, String("mason:outline minecraft:air"), String("outline ."))
 }
 
 pub fn main() {

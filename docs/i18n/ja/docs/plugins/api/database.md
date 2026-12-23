@@ -7,7 +7,7 @@ description: calcite_v1 のデータベースグループの関数。
 
 tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成したファイルです。手動で編集しないでください。
 
-プラグインのデータフォルダーにある SQLite データベース。SQLite 自身のインターフェースと同じく、1 回の呼び出しで 1 つの操作をします。Java から変換したプラグインのように、独自のデータベースドライバーを持つコードのためのものです。`async_sql` のほうが簡単で、ティックを待たせません。SQL はフォルダーの外のファイルに届きません。`database_run` に単独で渡した `ATTACH` はフォルダー内のパスを受け付け、それ以外の `ATTACH` と `VACUUM INTO` が受け付けるのはメモリー内のデータベースだけです。どの呼び出しも応答を返し、応答はリトルエンディアンの 33 バイトで始まります。SQLite の結果コード (`i32`)、フラグ (`u8`。1 はトランザクションが開いていること、2 は、SQLite ならロックを待つところで呼び出しが失敗したこと。そのロックはプラグインの別の接続が持っている場合があります)、`changes()`、`total_changes()`、最後に挿入した行の ID (各 `i64`)、エラーについての SQLite の文の長さ (`u32`) です。その文は応答の末尾にあります。SQLite のエラーもこの応答で返ります。失敗した呼び出しは、存在しないデータベースや文なら `bad_handle`、フォルダーの外のパスなら `denied`、データフォルダーの上限を超えると `budget_exceeded` を返します。これらの呼び出しにかかった時間は、プラグインの予算に含まれません。
+プラグインのデータフォルダーにある SQLite データベース。SQLite 自身のインターフェースと同じく、1 回の呼び出しで 1 つの操作をします。Java から変換したプラグインのように、独自のデータベースドライバーを持つコードのためのものです。`async_sql` のほうが簡単で、ティックを待たせません。SQL はフォルダーの外のファイルに届きません。`database_run` に単独で渡した `ATTACH` はフォルダー内のパスを受け付け、それ以外の `ATTACH` と `VACUUM INTO` が受け付けるのはメモリー内のデータベースだけです。どの呼び出しも応答を返し、応答はリトルエンディアンの 33 バイトで始まります。SQLite の結果コード (`i32`)、フラグ (`u8`。1 はトランザクションが開いていること、2 は、SQLite ならロックを待つところで呼び出しが失敗したこと。そのロックはプラグインの別の接続が持っている場合があります。4 は呼び出しがティックの外で続いていること)、`changes()`、`total_changes()`、最後に挿入した行の ID (各 `i64`)、エラーについての SQLite の文の長さ (`u32`) です。その文は応答の末尾にあります。SQLite のエラーもこの応答で返ります。失敗した呼び出しは、存在しないデータベースや文なら `bad_handle`、フォルダーの外のパスなら `denied`、データフォルダーの上限を超えると `budget_exceeded` を返します。これらの呼び出しにかかった時間は、プラグインの予算に含まれません。
 
 ## database_open
 
@@ -55,13 +55,14 @@ int32_t calcite_v1_database_close(uint64_t ctx, uint32_t database, uint8_t* out_
 | 402 | 1.21 | region, global, net, server | `data_folder` | `data_folder` | プロトコルバージョンに非依存 |
 
 ```c
-int32_t calcite_v1_database_run(uint64_t ctx, uint32_t database, const uint8_t* sql_ptr, size_t sql_len, uint8_t* out_ptr, size_t out_cap);
+int32_t calcite_v1_database_run(uint64_t ctx, uint32_t database, const uint8_t* sql_ptr, size_t sql_len, uint32_t later, uint8_t* out_ptr, size_t out_cap);
 ```
 
 | 引数 | 型 | 説明 |
 | --- | --- | --- |
 | `database` | `u32` | データベース。 |
 | `sql` | `bytes` | UTF-8 の文。 |
+| `later` | `bool` | ディスクを待つコミットのように時間がかかるとき、ティックの外で続けてよいかどうか。その場合の応答にはフラグ 4 と `database_result` に渡す番号 (`u32`) があり、このデータベースへのほかの呼び出しは終わるまで待ちます。 |
 
 結果: `bytes`. テキストのうち処理が済んだバイト数 (`u32`) を含む応答。失敗した文があれば、その文の手前までです。
 
@@ -93,7 +94,7 @@ int32_t calcite_v1_database_prepare(uint64_t ctx, uint32_t database, const uint8
 | 404 | 1.21 | region, global, net, server | `data_folder` | `data_folder` | プロトコルバージョンに非依存 |
 
 ```c
-int32_t calcite_v1_database_step(uint64_t ctx, uint32_t statement, uint32_t start, const uint8_t* values_ptr, size_t values_len, uint32_t most, uint8_t* out_ptr, size_t out_cap);
+int32_t calcite_v1_database_step(uint64_t ctx, uint32_t statement, uint32_t start, const uint8_t* values_ptr, size_t values_len, uint32_t most, uint32_t later, uint8_t* out_ptr, size_t out_cap);
 ```
 
 | 引数 | 型 | 説明 |
@@ -102,6 +103,7 @@ int32_t calcite_v1_database_step(uint64_t ctx, uint32_t statement, uint32_t star
 | `start` | `bool` | `values` の値で最初から始めるかどうか。そうでなければ、止まったところから続けます。 |
 | `values` | `bytes` | 各パラメーターの値。種類を示す 1 バイトの後に値が続きます。0 は null、1 は整数 (`i64`)、2 は小数 (`f64`)、3 はテキスト、4 は blob で、3 と 4 は長さ (`u32`) が先に来ます。 |
 | `most` | `u32` | 行の合計がこのバイト数を超えた行の後で止まります。0 なら 1 行です。 |
+| `later` | `bool` | ディスクを待つコミットのように時間がかかるとき、ティックの外で続けてよいかどうか。その場合の応答にはフラグ 4 と `database_result` に渡す番号 (`u32`) があり、このデータベースへのほかの呼び出しは終わるまで待ちます。 |
 
 結果: `bytes`. 行の列数と行数 (各 `u32`)、続いて各行の値を `values` と同じ形で含む応答。小数の後には、SQLite がその数に使うテキストが長さ (`u32`) に続いて入ります。
 
@@ -182,3 +184,22 @@ int32_t calcite_v1_database_copy(uint64_t ctx, uint32_t database, const uint8_t*
 | `restore` | `bool` | ファイルからデータベースへコピーするかどうか。 |
 
 結果: `bytes`. コピーしたページ数 (`u32`) を含む応答。
+
+## database_result
+
+ティックの外で続いた呼び出しの応答を 1 回だけ返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 409 | 1.21 | region, global, net, server | `data_folder` | `data_folder` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_database_result(uint64_t ctx, uint32_t call, uint32_t wait, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `call` | `u32` | 呼び出しの番号。 |
+| `wait` | `bool` | 終わるまで待つかどうか。待つとティックも待ちます。 |
+
+結果: `bytes`. 呼び出しの応答。実行中なら、またフラグ 4 の応答です。

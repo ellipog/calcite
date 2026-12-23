@@ -390,7 +390,7 @@ int32_t calcite_v1_block_act(uint64_t ctx, uint64_t world, const uint8_t* pos_pt
 | --- | --- | --- |
 | `world` | [`handle:world`](README.md#handles) | ワールド。 |
 | `pos` | [`layout:BlockPos`](types.md#blockpos) | このリージョン内の位置。 |
-| `act` | `bytes` | `act` で内容を示す NBT compound。`break` はアイテム `tool`（省略可）でブロックを壊し、含んでいた液体を残します。`drop` が 1 ならその道具でのドロップ、`effect` が 1 ならパーティクルと音、`experience` が 1 なら経験値が出ます。`meal` は面 `face` に骨粉を使います。0 は下、1 は上、2 は北、3 は南、4 は西、5 は東です。`tick`、`random_tick`、`fluid_tick` はティックを行います。`data` はブロックエンティティのデータをすべて `data` に置き換えます。`event` はその場所でレベルイベント `event` を `data`、または音楽ディスク `record` の曲とともに表示します。`biome` はそのブロックを、レジストリのエントリが `biome` のバイオームにします。 |
+| `act` | `bytes` | `act` で内容を示す NBT compound。`break` はアイテム `tool`（省略可）でブロックを壊し、含んでいた液体を残します。`drop` が 1 ならその道具でのドロップ、`effect` が 1 ならパーティクルと音、`experience` が 1 なら経験値が出ます。`meal` は面 `face` に骨粉を使います。0 は下、1 は上、2 は北、3 は南、4 は西、5 は東です。`tick`、`random_tick`、`fluid_tick` はティックを行います。`data` はブロックエンティティのデータをすべて `data` に置き換えます。`event` はその場所でレベルイベント `event` を `data`、または音楽ディスク `record` の曲とともに表示します。`biome` はそのブロックを、レジストリのエントリが `biome` のバイオームにします。`lid` は `open` が 1 なら、もう 1 人のプレイヤーが開いているかのようにチェスト、樽、シュルカーボックスのふたを開けたままにし、0 なら離します。 |
 
 成功時は 0 を返します。
 
@@ -414,3 +414,23 @@ int32_t calcite_v1_block_drops(uint64_t ctx, uint64_t world, const uint8_t* pos_
 | `how` | `bytes` | NBT compound。`tool` は壊すアイテム、`entity` は壊す者のハンドル、`data` はブロックエンティティのデータです。どれも省略でき、そのブロックがそこにあれば、データはそこにあるものになります。 |
 
 結果: `bytes`. `items` にアイテムが入った NBT compound。
+
+## block_outline
+
+見ているプレイヤーに見える、ブロック状態の輪郭。ぶつかる部分は `block_facts` にあります。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 390 | 1.21 | server | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_block_outline(uint64_t ctx, uint32_t state, int32_t x, int32_t z, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `state` | `u32` | 状態。 |
+| `x` | `i32` | ブロックの X。植物によっては位置がずれます。 |
+| `z` | `i32` | ブロックの Z。 |
+
+結果: `bytes`. ブロック内のそれぞれの箱の、最も低い角と最も高い角。箱ごとにリトルエンディアンの `f64` が 6 つです。
