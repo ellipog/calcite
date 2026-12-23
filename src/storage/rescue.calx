@@ -4995,9 +4995,11 @@ struct Merging {
     done: Receiver<Merged>
 }
 
-// The size of the file a merge made, and its records with their places in it; or why it failed.
+// The size of the file a merge made, its batches, and its records with their places in it; or why
+// it failed.
 struct Merged {
     size: u64 = 0
+    batches: u64 = 0
     meta: Map<String, LatestMeta> = Map<String, LatestMeta>()
     failed: String? = none
 }
@@ -5077,6 +5079,7 @@ impl Merge {
             out.size += size
             from = to
         }
+        out.batches = seq
         return out
     }
 
@@ -5376,21 +5379,63 @@ impl Journal {
             Keep.All => {},
             _ => self.forgot = n - 1,
         }
-        self.closed = []
-        self.merge_due = false
         self.shared = not shared_frames.is_empty()
-        self.meta = want
-        self.order = kept_order
-        self.oldest = oldest
-        self.seq = new_seq
-        self.batches += new_seq
-        self.bytes += u64(bytes.len())
-        self.size = u64(bytes.len())
-        self.publish()
-        self.set_cap()
+        self.hold_alone(Merged { size: u64(bytes.len()), batches: new_seq, meta: want }, kept_order, oldest)
         if older { self.sweep() }
         release_thread_mem()
         return true
+    }
+
+    // The file it writes now, as `made` says, has all it holds, the keys in the order `order`, and
+    // `oldest` as the lowest number of a record.
+    fn hold_alone(mut self, made: own Merged, order: own List<String>, oldest: u64?) {
+        self.closed = []
+        self.merge_due = false
+        self.meta = made.meta
+        self.order = order
+        self.oldest = oldest
+        self.seq = made.batches
+        self.batches += made.batches
+        self.bytes += made.size
+        self.size = made.size
+        self.publish()
+        self.set_cap()
+    }
+
+    // As `start_file` with `Keep.Without(world)`, for a journal with no provider's records in it: a
+    // piece at a time, as a merge writes its file, as its files may hold twice what they're merged at.
+    fn write_without(mut self, world: String) ! String {
+        self.stop_merge()
+        var files = Map<u64, String>()
+        for f in self.closed { files.insert(f.number, f.path.copy()) }
+        if let p = self.current_path { files.insert(self.number, p.copy()) }
+        var records = List<(String, LatestMeta)>()
+        var order = List<String>()
+        var oldest: u64? = none
+        for key in self.order {
+            let m = self.meta.get(key) else continue
+            if in_world(key, world) { continue }
+            if not files.contains(m.file) { fail log_rescue_start_failed(self.setup.locale, self.setup.folder.copy()) }
+            oldest = lower(oldest, m.gen)
+            records.push((key.copy(), m))
+            order.push(key.copy())
+        }
+        if let err(e) = make_dir_all(self.setup.folder.copy()) { fail log_rescue_mkdir_failed(self.setup.locale, self.setup.folder.copy(), "{e}") }
+        let n = self.last_number() + 1
+        let name = self.file_name(n)
+        self.know_of(name)
+        records.sort_by(|a, b| (a.1.file, a.1.at).cmp((b.1.file, b.1.at)))
+        var pieces = Merge { number: n, into: name.copy(), start: self.start_bytes(true), files: files, records: records, stop: Receiver<bool>(), done: Receiver<Merged>().sender() }
+        let made = match pieces.write() {
+            ok(m) => m,
+            err(_) => fail self.not_made(name),
+        }
+        let file = try self.open_made(name)
+        self.write_to(n, file)
+        self.forgot = n - 1
+        self.syncs += made.batches
+        self.hold_alone(made, order, oldest)
+        release_thread_mem()
     }
 
     // Every batch of its files, in order, each file up to what's synced of it, or the file that
@@ -5444,14 +5489,21 @@ impl Journal {
             },
             err(_) => false,
         }
-        if not made {
-            forget(temp)
-            // It may be in place, with only that not synced. A recovery would take it for newer than
-            // the file the journal goes on in.
-            forget(name.copy())
-            self.know_held()
-            fail log_rescue_start_failed(self.setup.locale, name)
-        }
+        if not made { fail self.not_made(name) }
+        return try self.open_made(name)
+    }
+
+    // What's left of its file `name` that couldn't be made removed, and the line that says so.
+    fn not_made(self, name: String) -> String {
+        forget("{name}.tmp")
+        // It may be in place, with only that not synced. A recovery would take it for newer than
+        // the file the journal goes on in.
+        forget(name.copy())
+        self.know_held()
+        return log_rescue_start_failed(self.setup.locale, name)
+    }
+
+    fn open_made(self, name: String) -> File ! String {
         match open(name.copy()) {
             ok(f) => return f,
             err(e) => {
@@ -5902,13 +5954,18 @@ impl Journal {
     pub fn forget_world(mut self, world: String) ! String {
         // A closed file may still have records of keys that a full save's base let go of.
         if not self.active() or self.order.any(|key| in_world(key, world)) or self.closed.any(|f| f.number <= self.forgot) {
-            let was = self.active()
-            var lines = List<Entry>()
-            self.last_ok = self.start_file(Keep.Without(world.copy()), false, mut lines)
-            if not self.last_ok {
-                // The file before is whole, so with no room for another the next batch still goes on in it.
-                if was { self.resume() }
-                fail lines[0].message.copy()
+            if self.setup.prefix == SAVER and not self.shared {
+                try self.write_without(world)
+                self.last_ok = true
+            } else {
+                let was = self.active()
+                var lines = List<Entry>()
+                self.last_ok = self.start_file(Keep.Without(world.copy()), false, mut lines)
+                if not self.last_ok {
+                    // The file before is whole, so with no room for another the next batch still goes on in it.
+                    if was { self.resume() }
+                    fail lines[0].message.copy()
+                }
             }
         }
         // The oldest first, as a recovery takes a key's last record.
