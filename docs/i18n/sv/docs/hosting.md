@@ -153,7 +153,7 @@ De här berättar ingenting för klienterna och gäller från den nya processens
 
 `level-seed`, `level-type`, `generator-settings`, `generate-structures`, `initial-enabled-packs` och `initial-disabled-packs` används bara när en värld skapas, så de ändrar ingenting för en värld som finns. `use-native-transport` och `enable-jmx-monitoring` gör ingenting i Calcite.
 
-Spelarna skickas bort bara när den nya processen inte alls kan föra över deras anslutningar: klienterna talar ett protokoll som den inte talar (en ny spelversion), den kan inte läsa överlämningens format, `restart transfer` bad om det, en värld som en lagringsplugin håller har fortfarande en återställning som väntar, servern körs på Windows, eller den spelar in sina indata (`record-inputs`). Konsolen säger vilket på omstartens rader, och spelarna skickas tillbaka genom överföring, eller ombeds ansluta igen där `accepts-transfers` är av (nedan).
+Spelarna skickas bort bara när den nya processen inte alls kan föra över deras anslutningar: klienterna talar ett protokoll som den inte talar (en ny spelversion), den kan inte läsa överlämningens format, `restart transfer` bad om det, en värld som en lagringsplugin håller har fortfarande en återställning som väntar, servern körs på Windows, eller den spelar in sina indata (`record-inputs`). Konsolen säger vilket på omstartens rader, och spelarna skickas tillbaka genom överföring, eller ombeds ansluta igen där `accepts-transfers` är av (nedan). Ett äldre bygge kan ofta inte läsa det ett nyare lämnar över, så en omstart tillbaka till ett äldre bygge skickar oftast bort spelarna.
 
 ### Hållaren {#the-holder}
 
