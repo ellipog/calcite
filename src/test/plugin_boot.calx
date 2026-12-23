@@ -45,7 +45,7 @@ import server.properties.{ServerProperties}
 import server.saving.{SAVER_FLUSH_TRIM_INTERVAL_NANOS, SAVER_IDLE_NANOS, Save, Saving}
 import std.bytes.{hex, u64_le}
 import std.env.{variable}
-import std.fs.{Kind, absolute, copy, copy_dir_all, is_dir, is_file, make_dir_all, read, remove_dir_all, rename, temp_dir, walk, write as write_bytes, write_text}
+import std.fs.{Kind, absolute, copy, copy_dir_all, is_dir, is_file, make_dir_all, read, remove_dir_all, remove_file, rename, set_mode, temp_dir, walk, write as write_bytes, write_text}
 import std.path.{join}
 import std.process.{Command, Stdio, current_exe, exit, which}
 import std.net.{Net}
@@ -55,6 +55,8 @@ import storage.chunk.{ChunkData, ChunkFormat, ChunkRest, PackedRest}
 import storage.held.{Contents}
 import storage.players.{PlayerFiles}
 import storage.pin.{pin_first, pin_read}
+import storage.region.{Compression}
+import storage.regions.{encode_tag}
 import storage.section_delta.{SectionState, read_section_state}
 import storage.rescue.{Journal, JournalSetup, LiveJournal, LiveProviderJournal, ProviderMutation, Recovery, journal_files, preview_pinned_recovery, provider_record, read_journal, read_section_journal, recover_through, shared_provider_record, shared_section_record, spatial_key}
 import storage.world.{gzipped}
@@ -74,7 +76,7 @@ import world.pos.{ChunkPos}
 fn plugin_source(storage_format: u32) -> String {
     let code = String(#"
 import calcite.abi
-import calcite.{Abilities, Connection, DIRECTION_CLIENTBOUND, DIRECTION_SERVERBOUND, EVENT_PLAYER_JOIN, EVENT_TICK_START, GlobalCtx, Location, NetCtx, Player, PRIORITY_EARLY, PRIORITY_LATE, PRIORITY_NORMAL, PRIORITY_OBSERVE, PROTOCOL_STATE_PLAY, RegionCtx, SCOPE_GLOBAL, SCOPE_NET, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_NOT_FOUND, STATUS_OUT_OF_REGION, STATUS_STALE_HANDLE, STATUS_WRONG_PHASE}
+import calcite.{Abilities, Connection, DIRECTION_CLIENTBOUND, DIRECTION_SERVERBOUND, EVENT_PLAYER_JOIN, EVENT_TICK_START, GlobalCtx, Location, NetCtx, Player, PRIORITY_EARLY, PRIORITY_LATE, PRIORITY_NORMAL, PRIORITY_OBSERVE, PROTOCOL_STATE_PLAY, RegionCtx, SCOPE_GLOBAL, SCOPE_NET, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_IO_ERROR, STATUS_NOT_FOUND, STATUS_OUT_OF_REGION, STATUS_STALE_HANDLE, STATUS_WRONG_PHASE}
 import calcite.kit.{from_bytes, recall, remember, to_bytes}
 import calcite.{CALL_KIND_ASYNC, CALL_KIND_PROVIDER, CALL_KIND_RELOAD, PROVIDER_AUTH, STATUS_DENIED}
 import calcite.{FEATURE_DYNAMIC_WORLDS, PROVIDER_CHUNK_STORAGE, PROVIDER_MODE_REPLACE, STATUS_CONFLICT, STATUS_UNSUPPORTED}
@@ -256,8 +258,14 @@ fn storage_callback(ctx: u64, target: u64, input: List<u8>) -> i32 {
         }
     } else if op == 5 {
         let handle = current
+        var size = 0u64
         for file in ["section", "record", "poi"] {
+            if file == "record" and abi.storage_file_size(ctx, handle, "never-sync", mut size) == 0 { continue }
             let synced = abi.storage_file_sync(ctx, handle, file)
+            if synced == STATUS_IO_ERROR {
+                if abi.storage_file_size(ctx, handle, "refuse", mut size) == 0 { return abi.invocation_output(ctx, [3, 1, 4, 0, 0, 0, 100, 105, 115, 107]) }
+                if abi.storage_file_size(ctx, handle, "careless", mut size) == 0 { continue }
+            }
             if synced != 0 and synced != STATUS_NOT_FOUND { panic("storage_file_sync({file}): status {synced}") }
         }
         let synced = abi.storage_file_sync(ctx, handle, "")
@@ -1896,6 +1904,82 @@ fn await_saver_exit(saving: own Saving, exited: mut Receiver<bool>) {
     check(unsafe { exited.wait_for(5000000000) } == some(true), "wire section saver did not exit")
 }
 
+// A disk that fails as a record is synced, whose file it leaves as it was: the store isn't flushed till
+// the record is on the disk, whether its plugin faults, says so, or takes no notice (CAL-2951). Where
+// it's `journaled`, an instance that faulted is replaced at once, by one that looks for the journal's
+// records in the file.
+fn failing_disk(dir: String, host: mut PluginHost, owners: mut StoreOwners, journaled: bool) {
+    let case = "{dir}/disk-{if journaled { "journaled" } else { "alone" }}"
+    let folder = "{case}/world"
+    let faults = "{case}/faults"
+    for made in [folder.copy(), faults.copy()] { make_dir_all(made.copy())! }
+    write_bytes("{folder}/level.dat", gzipped(parse_compound("\{Data:\{version:19133,Time:1L,LevelName:\"world\",DataVersion:{DATA_VERSION}\}\}")!))!
+    let pin = pin_first(folder.copy(), "testmod", 7)!
+    let root = "{case}/store"
+    var factory = host.storage_factory("testmod:store", 7, root)!
+    factory.faults = some(faults.copy())
+    let id = StoreId { world: pin.world.to_string(), dimension: String("minecraft:overworld") }
+    var lines = List<Entry>()
+    let source = LiveJournal.new("world", id.world.copy())
+    var stores = if journaled {
+        let setup = JournalSetup { folder: "{case}/rescue", level: String("world"), provider_records: true, max_bytes: 1048576, id: String("0114"), started_ms: 1, prefix: String("entities-provider-disk") }
+        owners.open_pinned(folder.copy(), pin.world.copy(), id.dimension.copy(), factory, LiveProviderJournal.open(setup, folder.copy(), id.dimension, source.copy(), mut lines)!)!
+    } else {
+        owners.open_pinned(folder.copy(), pin.world.copy(), id.dimension.copy(), factory, source.copy())!
+    }
+    var store = stores.take(RecordKind.Entities)!
+    let opened = store.open_provider(mut lines)
+    check(opened == none, "open on a failing disk: {opened}")
+    var base: [u8; 16]? = none
+    var on_disk = List<u8>()
+    for (i, how) in ["fault", "refuse", "careless"].enumerate() {
+        write_bytes("{root}/{how}", [])!
+        let next: [u8; 16] = [u8.wrap(i + 1); 16]
+        let pos = ChunkPos { x: 9, z: 0 }
+        let tag = parse_compound("\{Position:[I;9,0],DataVersion:{DATA_VERSION},Entities:[],step:{i}\}")!
+        var nbt = List<u8>()
+        tag.write_unnamed(mut nbt)
+        if journaled {
+            let saved = store.write([(pos, some(encode_tag(tag, Compression.Deflate)))], 1, mut lines)
+            check(saved.all_written(), "{how}: save: {saved.failed}")
+        } else {
+            let revision = JournalRevision { tick: u64(i + 1), saver: false, prefix: String("disk"), file: 1, batch: u64(i + 1), index: 0 }
+            let write = JournalWrite { id: id.copy(), kind: RecordKind.Entities, pos: pos, nbt: some(nbt.copy()), revision: revision, provider: some(ProviderRevision { base: base, next: next }) }
+            let saved = store.write_journaled(write, mut lines)
+            check(saved == none, "{how}: save: {saved}")
+        }
+        write_bytes("{faults}/sync-record", on_disk.copy())!
+        let refused = store.sync()
+        check(refused != none or (journaled and how == "fault"), "{how}: a flush the disk failed counts")
+        check(how != "refuse" or refused == some(String("disk")), "{how}: {refused}")
+        let again: String? = if refused == none { none } else { store.sync() }
+        check(again == none and not is_file("{faults}/sync-record"), "{how}: the flush after: {again}")
+        on_disk = read("{root}/record")!
+        check(on_disk.len() > 20 and on_disk[20..] == nbt and (journaled or on_disk[..16] == next.to_list()), "{how}: the record the disk failed to take isn't there: {on_disk}")
+        base = some(next)
+        remove_file("{root}/{how}")!
+    }
+    if not journaled {
+        check(store.close() == none and stores.drain_rest().is_empty(), "close on a disk that works again")
+        return
+    }
+    // A call that ends halfway through one of the server's own file operations takes the files with it.
+    // Nobody knows then what they lack, so no other instance goes on from there and no flush counts.
+    write_bytes("{faults}/sync-record", on_disk)!
+    set_mode(faults, 0o500)!
+    // Windows and an administrator still write there.
+    if let err(_) = write_bytes("{faults}/probe", []) {
+        let tag = parse_compound("\{Position:[I;9,0],DataVersion:{DATA_VERSION},Entities:[],step:9\}")!
+        let saved = store.write([(ChunkPos { x: 9, z: 0 }, some(encode_tag(tag, Compression.Deflate)))], 1, mut lines)
+        check(saved.all_written(), "save before the files are lost: {saved.failed}")
+        for i in 0..2usize { check(store.sync() != none, "time {i}: a flush counts though nobody knows what the disk has") }
+        check(not source.snapshot(id)!.is_empty(), "the journal let go of a save nobody knows the disk has")
+    }
+    set_mode(faults, 0o700)!
+    _ = store.close()
+    _ = stores.drain_rest()
+}
+
 fn pinned_wire(dir: String, settings: Settings, regs: Shared<Registries>, parity: String, wasm: bool) {
     let config = isolated_settings(settings.copy(), "{dir}/wire-plugins")
     var host = PluginHost.before_packs(config.copy())
@@ -1957,6 +2041,7 @@ fn pinned_wire(dir: String, settings: Settings, regs: Shared<Registries>, parity
     check(store.open_provider(mut lines) == none, "wire replacement must reject the faulted handle")
     check(u64_le(read(handle_file)!, 0) != reopened, "wire replacement reused the faulted handle")
     check(store.close() == none and stores.drain_rest().is_empty(), "wire close")
+    for journaled in [false, true] { failing_disk(dir, mut host, mut owners, journaled) }
     let refused = host.storage_factory("testmod:close-fails", 8, "{dir}/wire-close-fails")!
     let other = WorldId.mint()
     var bad = owners.open_pinned("{dir}/wire-close-case", other, id.dimension.copy(), refused, LiveJournal.new("world", other.to_string()))!
@@ -2153,7 +2238,21 @@ fn pinned_wire(dir: String, settings: Settings, regs: Shared<Registries>, parity
     if let err(e) = recovering_host.pinned_storage_factory("testmod", 9) {
         panic("recovered plugin data was not visible on load: {e}, {recovering_host.take_notices()}")
     }
-    let pinned = recovering_host.pinned_storage_factory(pin.provider.copy(), pin.format)!
+    var pinned = recovering_host.pinned_storage_factory(pin.provider.copy(), pin.format)!
+    // The plugin says all is on the disk with no sync of the record, which the disk then fails. The
+    // journal stays, for the next start.
+    let disk = "{dir}/recovery-faults"
+    make_dir_all(disk.copy())!
+    write_bytes("{disk}/sync-record", prior.copy())!
+    pinned.faults = some(disk)
+    write_bytes("{provider_dir}/never-sync", [])!
+    var unsure = PinnedRecovery.new(pinned.copy(), folder.copy(), pin.world.copy())
+    match recover_through(rescue, folder.copy(), "world", pin.world.to_string(), "2026-12-16_04-59-59", none, Locale.En, mut unsure, mut lines) {
+        Recovery.Retry(reason) => check(reason.contains("the disk failed"), "a recovery on a failing disk: {reason}"),
+        result => panic("a recovery on a failing disk counts: {result}"),
+    }
+    check(read("{provider_dir}/record")! == prior, "the disk took what it failed to")
+    remove_file("{provider_dir}/never-sync")!
     var recovery = PinnedRecovery.new(pinned, folder.copy(), pin.world.copy())
     match recover_through(rescue, folder.copy(), "world", pin.world.to_string(), "2026-12-16_05-00-00", none, Locale.En, mut recovery, mut lines) {
         Recovery.Done(_) => {},
