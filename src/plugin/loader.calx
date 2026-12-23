@@ -71,7 +71,7 @@ import plugin.cache.{cache_directory, remove_cache_tree}
 import plugin.capabilities.{Budgets, CAPABILITIES_FILE, Policy, WASM_STACK, capability_names}
 import plugin.abi_v1.{Location, Uuid as PluginUuid}
 import plugin.host.{Bindings, EventCall, EventEntity, GOAL_EDIT_MOVE, GOAL_EDIT_REMOVE, GoalEditReg, HostBox, INVENTORY_SERIAL_MASK, InventoryChange, LOG_BYTES, LOG_LINES, LogLine, NetCall, PlayerChange, PlayerItems, collect_effects, frame_event, log_lines, ordered_players}
-import plugin.host.{BanChange, DEFAULT_TERRAIN_TICKETS, LentRegionEntities, LentWorlds, MineRequest, MineUpdate, WorldChange}
+import plugin.host.{BanChange, DEFAULT_TERRAIN_TICKETS, LentRegionEntities, LentWorlds, MineRequest, MineUpdate, Placed, WorldChange}
 import plugin.restore.{RestoreRequest}
 import plugin.host.{Fare, MAX_CALL_EDITS}
 import world.edits.{EditJob, JOB_BYTES}
@@ -467,6 +467,16 @@ pub enum Work {
     PruneCache
     /// Calls plugin `usize`'s `on_call` with this kind and target, in the global scope.
     Call(usize, u32, u64)
+}
+
+/// Why what's at a path in `plugins/` couldn't be read, as a reason a plugin didn't load.
+pub fn unread(e: ReadError) -> Problem {
+    return match e {
+        ReadError.Failed(detail) => Problem.Unreadable(detail.copy()),
+        ReadError.Changed(path) => Problem.BundleChanged(path.copy()),
+        ReadError.TooLarge(path, limit) => Problem.BundleTooLarge(path.copy(), limit),
+        ReadError.DuplicateEntry(path, name) => Problem.DuplicateEntry(path.copy(), name.copy()),
+    }
 }
 
 // What runs a loaded plugin.
@@ -3913,7 +3923,7 @@ pub struct PluginHost {
     /// The moves calls in the server scope asked for since the last barrier, which makes them.
     pub waiting_moves: List<PlayerChange> = []
     // The states among the first of them, as calls in the server scope read them (CAL-2839).
-    waiting_blocks: (usize, Shared<Map<(u64, i32, i32, i32), u32>>)? = none
+    waiting_blocks: (usize, Shared<Placed>)? = none
     pub terrain_requests: List<TerrainRequest> = []
     pub terrain_tickets: List<TerrainTicket> = []
     terrain_held_cache: Shared<Set<TerrainRequest>>? = none
@@ -4221,13 +4231,7 @@ impl PluginHost {
         if host.settings.wall_clock { host.call_clock = host.call_clock.on_wall() }
         var refused = 0usize
         for u in unreadable {
-            let problem = match u {
-                ReadError.Failed(e) => Problem.Unreadable(e.copy()),
-                ReadError.Changed(path) => Problem.BundleChanged(path.copy()),
-                ReadError.TooLarge(path, limit) => Problem.BundleTooLarge(path.copy(), limit),
-                ReadError.DuplicateEntry(path, name) => Problem.DuplicateEntry(path.copy(), name.copy()),
-            }
-            host.notices.push(Notice.Refused(host.settings.dir.copy(), problem))
+            host.notices.push(Notice.Refused(host.settings.dir.copy(), unread(u)))
             refused += 1
         }
         let policy = match Policy.load(join(host.settings.dir.copy(), CAPABILITIES_FILE), host.settings.trusted.copy(), host.settings.budgets, host.settings.require_trusted) {
@@ -6160,6 +6164,7 @@ impl PluginHost {
         self.bindings.whole = false
         self.bindings.placed = none
         self.bindings.ordered = none
+        self.bindings.world_changes = none
         self.bindings.menu_ops = none
         self.bindings.recipe_ops = none
         return out
@@ -6227,6 +6232,7 @@ impl PluginHost {
         for change in self.waiting_moves { self.bindings.project_player(change) }
         self.bindings.placed = none
         self.bindings.ordered = if self.entity_orders.is_empty() { none } else { some(Shared(self.entity_orders.copy())) }
+        self.bindings.world_changes = if self.world_changes.is_empty() { none } else { some(Shared(self.world_changes.copy())) }
         self.bindings.menu_ops = if self.menu_ops.is_empty() { none } else { some(Shared(self.menu_ops.copy())) }
         self.bindings.recipe_ops = if self.recipe_ops.is_empty() { none } else { some(Shared(self.recipe_ops.copy())) }
         if self.block_writes.is_empty() {
@@ -6235,7 +6241,7 @@ impl PluginHost {
         }
         // `take_block_writes` forgets what was read, so a longer list goes on from it.
         var read = 0usize
-        var states = Map<(u64, i32, i32, i32), u32>()
+        var states = Placed {}
         if let (count, kept) = self.waiting_blocks.copy() {
             if count == self.block_writes.len() {
                 self.bindings.placed = some(kept.copy())
@@ -6247,7 +6253,7 @@ impl PluginHost {
             }
         }
         for w in self.block_writes[read..] {
-            if w.loot == none and w.nbt == none and w.biomes == none { states.insert((w.world, w.x, w.y, w.z), w.state) }
+            states.note(w)
         }
         let shared = Shared(states)
         self.waiting_blocks = some((self.block_writes.len(), shared.copy()))

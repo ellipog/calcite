@@ -79,6 +79,17 @@ Los tipos de mapas de altura del juego original.
 | `motion_blocking` | 4 | El bloque más alto que impide el movimiento o contiene un fluido. |
 | `motion_blocking_no_leaves` | 5 | Como `motion_blocking`, sin contar las hojas. |
 
+### ChunkLayer
+
+Lo que `chunk_layer` lee de un chunk.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `biomes` | 0 | Sus biomas. |
+| `sky_light` | 1 | Su luz del cielo. |
+| `block_light` | 2 | Su luz de los bloques. |
+| `blocks` | 3 | Sus bloques. |
+
 ### BlockMirror
 
 La dirección en la que se refleja una selección de bloques antes de girarla.
@@ -749,6 +760,24 @@ Una sección de chunk de 16×16×16 transferida en bloque: los ID de estado de b
 | `biomes` | `u32[64]` | 16384 | ID de bioma en tiempo de ejecución para cada celda de 4×4×4, en el índice `(y * 4 + z) * 4 + x`. |
 | `non_air` | `u32` | 16640 | Cuántos estados no son aire. El host los vuelve a contar al escribir. |
 | `reserved` | `u32` | 16644 | Cero. |
+
+### BlockLook
+
+Cómo es un bloque donde está, aparte de su estado. 48 bytes, con alineación de 8.
+
+| Campo | Tipo | Desplazamiento | Significado |
+| --- | --- | --- | --- |
+| `biome` | `u64` | 0 | Su bioma, una entrada de registro. |
+| `light` | `i32` | 8 | La más fuerte entre la luz del cielo y la de los bloques, de 0 a 15, igual de noche que de día. |
+| `sky_light` | `i32` | 12 | La luz que recibe del cielo. |
+| `block_light` | `i32` | 16 | La luz que recibe de los bloques. |
+| `power` | `u32` | 20 | La señal de redstone que da el bloque hacia cada lado, cuatro bits por lado: abajo, arriba, norte, sur, oeste y este. |
+| `around` | `u32` | 24 | La señal que da hacia este bloque el que está junto a cada lado, de la misma forma. |
+| `direct_power` | `i32` | 28 | La señal más fuerte que le dan directamente los bloques de alrededor. |
+| `temperature` | `f32` | 32 | La temperatura que hace ahí, que baja con la altura. |
+| `downfall` | `f32` | 36 | Lo húmedo que es el bioma. |
+| `stands` | `u32` | 40 | 1 si el estado por el que se pregunta puede quedarse ahí; si no, 0. |
+| `working` | `u32` | 44 | Para un contenedor con tapa, cuántos jugadores lo tienen abierto, y 65536 más mientras un plugin lo mantiene abierto. Para un canalizador, 1 mientras está activo. 0 para cualquier otro bloque. |
 
 ### StageInfo
 

@@ -682,3 +682,103 @@ int32_t calcite_v1_world_sound(uint64_t ctx, uint64_t world, const uint8_t* soun
 | `pitch` | `f32` | Tom, 1 para o normal. |
 
 Retorna 0 se a operação for bem-sucedida.
+
+## world_look
+
+Lê uma parte de um mundo carregado, contando o que esta chamada e as anteriores fizeram com ele. `time` tem `time`, os ticks do relógio dele, ou 0 sem relógio, `game_time`, `fixed` onde o dia não avança, e `bright` onde o céu está claro demais para dormir. `weather` tem `raining`, `thundering` e quantos ticks ainda duram o tempo limpo, `clear`, a chuva, `rain`, e a trovoada, `thunder`. `rules` tem as regras de jogo do servidor, com as de sim ou não como byte. `settings` tem `seed`, `difficulty`, `hardcore`, `pvp`, `spawning`, `sea_level`, `logical_height`, `scale`, `ambient_light`, `sky_light`, `ceiling`, `flat` e `weather`, que é 1 onde pode chover. `border` tem `damage` por bloco além de `buffer`, `warning_distance` e `warning_time` em ticks. `spawn` tem `pos`, `yaw` e `pitch`, ou só `height`, o Y em que o gerador o colocaria, se o mundo não recebeu nenhum. `chunks` tem os chunks carregados, `loaded`, e os que são mantidos carregados, `forced`, empacotados como `x & 0xFFFFFFFF | z << 32`. Retorna `bad_argument` para outra parte.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 385 | 1.21 | server | nenhuma | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_world_look(uint64_t ctx, uint64_t world, const uint8_t* part_ptr, size_t part_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | O mundo carregado. |
+| `part` | `str` | Qual parte. |
+
+Resultado: `bytes`. A parte, como um compound NBT.
+
+## world_change
+
+Muda algo em um mundo carregado na barreira do tick, depois de uma chamada bem-sucedida. `world_look` mostra na hora. Retorna `not_found` para uma regra de jogo que não existe, `unsupported` para um relógio ou clima que o mundo não tem, e `bad_argument` para qualquer outra coisa impossível.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 386 | 1.21 | server | `world_write` | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_world_change(uint64_t ctx, uint64_t world, const uint8_t* act_ptr, size_t act_len);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | O mundo carregado. |
+| `act` | `bytes` | Um compound NBT cujo `act` diz o quê. `rule` define a regra de jogo `rule` do servidor como `value`, 1 ou 0 para as de sim ou não. `time` acerta o relógio do mundo em `time` ticks. `weather` define `raining`, `thundering` e quantos ticks ainda duram o tempo limpo, `clear`, a chuva, `rain`, e a trovoada, `thunder`. `spawn` define o ponto de surgimento: `pos`, `yaw` e `pitch`. Os jogadores só surgem ali no mundo superior. `border` define `damage`, `buffer`, `warning_distance` e `warning_time`. `force` mantém carregado o chunk `x`, `z` se `forced` for 1, e o solta se for 0. `ticket` faz isso pelo plugin, com `held`, até que seja solto ou o plugin pare. `load` carrega o chunk `x`, `z` em ticks seguintes e o solta pouco depois: `chunk_loaded` diz quando ele está lá. `inhabited` define quantos ticks, `ticks`, jogadores estiveram perto dele. `resend` o envia de novo aos jogadores que o têm. `save` salva os mundos. O que for omitido em `weather` e `border` fica como está. |
+
+Retorna 0 se a operação for bem-sucedida.
+
+## feature_look
+
+O que uma feature, como uma árvore, colocaria em um lugar, sem colocar. Sai diferente a cada vez. Os chunks em volta que não estão carregados contam como ar. Retorna o mesmo que `block_get` onde não pode ler o bloco, `not_found` para uma feature que não existe, e `budget_exceeded` para uma com mais blocos do que cabem.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 387 | 1.21 | server | nenhuma | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_feature_look(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, const uint8_t* feature_ptr, size_t feature_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | O mundo. |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | A posição. |
+| `feature` | `str` | O ID da feature. |
+
+Resultado: `bytes`. Um compound NBT: `placed`, 1 se ela seria colocada ali, e `blocks`, o X, o Y, o Z e o estado de cada bloco, um após o outro.
+
+## chunk_look
+
+Lê uma parte de como um chunk está agora, sem carregá-lo. `state` tem `loaded`, `generated`, `forced`, `inhabited`, os ticks em que jogadores estiveram por perto, `ticking`, quanto dele executa ticks: 0 nada, 1 os blocos, 2 as entidades também, e `tickets`, os IDs dos plugins que o mantêm carregado. `contents` tem `block_entities`, X, Y e Z de cada entidade de bloco, uma após a outra. `viewers` tem `players`, os identificadores dos jogadores cujos clientes o têm. `structures` tem `structures`, uma lista das estruturas que chegam até ele, cada uma com o `id`, o chunk `x`, `z` em que começa e `pieces`, o canto mais baixo e o mais alto de cada peça, seis números cada. Retorna `bad_argument` para outra parte.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 388 | 1.21 | server | nenhuma | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_chunk_look(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z, const uint8_t* part_ptr, size_t part_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | O mundo. |
+| `chunk_x` | `i32` | O X do chunk. |
+| `chunk_z` | `i32` | O Z do chunk. |
+| `part` | `str` | Qual parte. |
+
+Resultado: `bytes`. A parte, como um compound NBT.
+
+## chunk_layer
+
+Os blocos, os biomas ou a luz de um chunk carregado inteiro em uma só chamada. Retorna `not_found` onde o chunk não está carregado.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 389 | 1.21 | server | nenhuma | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_chunk_layer(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z, uint32_t layer, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | O mundo. |
+| `chunk_x` | `i32` | O X do chunk. |
+| `chunk_z` | `i32` | O Z do chunk. |
+| `layer` | [`enum:ChunkLayer`](types.md#chunklayer) | Qual deles. |
+
+Resultado: `bytes`. As seções do chunk a partir da mais baixa. Cada uma começa com um byte: 1 onde segue um só valor para a seção inteira, 0 onde há um para cada bloco, no índice `(y * 16 + z) * 16 + x`. Um bloco é um `u32` little-endian, o estado dele, um bioma também, o número dele no registro, e um nível de luz é um byte.

@@ -204,6 +204,7 @@ A player used an item on a block, or clicked it with an empty hand.
 | `face` | [`enum:Face`](types.md#face) | no | The face clicked. |
 | `hand` | [`enum:Hand`](types.md#hand) | no | The hand used. |
 | `item` | `item` | no | The item in that hand, left out if empty. Optional. |
+| `at` | `vec3` | no | Where on the block they clicked, as a place in the world. Since 1.21. |
 
 ## player_interact_entity
 
@@ -218,6 +219,7 @@ A player used an item on an entity, or clicked it with an empty hand.
 | `player` | [`handle:player`](README.md#handles) | no | The player. |
 | `entity` | [`handle:entity`](README.md#handles) | no | The entity. |
 | `hand` | [`enum:Hand`](types.md#hand) | no | The hand used. |
+| `at` | `vec3` | no | Where on the entity they clicked, from its feet. Since 1.21. |
 
 ## block_break
 
@@ -250,6 +252,7 @@ A player is placing a block. It fires before the server writes the block or uses
 | `pos` | `block_pos` | no | Where it was placed. |
 | `state` | `u32` | yes | Its runtime block-state ID. |
 | `against` | `block_pos` | no | The block it was placed against. |
+| `hand` | [`enum:Hand`](types.md#hand) | no | The hand that holds the block. Since 1.21. |
 
 ## item_drop
 
@@ -546,6 +549,8 @@ A chunk loaded into the region.
 | `world` | [`handle:world`](README.md#handles) | no | The world. |
 | `chunk` | [`handle:chunk`](README.md#handles) | no | The chunk. |
 | `generated` | `bool` | no | Whether it was generated just now. |
+| `x` | `i32` | no | Its X, in chunks. Hosts from 1.21 on send it. Optional. |
+| `z` | `i32` | no | Its Z, in chunks. Hosts from 1.21 on send it. Optional. |
 
 ## chunk_unload
 
@@ -559,6 +564,8 @@ A chunk is about to unload.
 | --- | --- | --- | --- |
 | `world` | [`handle:world`](README.md#handles) | no | The world. |
 | `chunk` | [`handle:chunk`](README.md#handles) | no | The chunk. |
+| `x` | `i32` | no | Its X, in chunks. Hosts from 1.21 on send it. Optional. |
+| `z` | `i32` | no | Its Z, in chunks. Hosts from 1.21 on send it. Optional. |
 
 ## block_physics
 
@@ -620,6 +627,9 @@ A world's weather is changing.
 | `world` | [`handle:world`](README.md#handles) | no | The world. |
 | `raining` | `bool` | yes | Whether it rains. |
 | `thundering` | `bool` | yes | Whether it thunders. |
+| `was_raining` | `bool` | no | Whether it rained before. Hosts from 1.21 on send it. Optional. |
+| `was_thundering` | `bool` | no | Whether it thundered before. Hosts from 1.21 on send it. Optional. |
+| `cause` | `i32` | no | What changes it: 0 for the weather itself, 1 for a night slept through, 2 for a plugin and 3 for a command. Hosts from 1.21 on send it. Optional. |
 
 ## tick_start
 
@@ -832,8 +842,9 @@ A client requested a swing, before the server handles it. The packet supplies no
 | `hand` | [`enum:Hand`](types.md#hand) | no | The main hand. |
 | `item` | `item` | no | The main-hand stack, omitted when empty. Optional. |
 | `sneaking` | `bool` | no | Whether the server sees the player sneaking. |
-| `block` | `block_pos` | no | The block they look at, if one is in their reach. Optional. |
-| `face` | [`enum:Face`](types.md#face) | no | The face of it they look at. Optional. |
+| `block` | `block_pos` | no | The block they look at, if one is in their reach and no entity is before it. Since 1.21. Optional. |
+| `face` | [`enum:Face`](types.md#face) | no | The face of it they look at. Since 1.21. Optional. |
+| `entity` | [`handle:entity`](README.md#handles) | no | The entity they look at, if one is in their reach and no block is before it. Since 1.21. Optional. |
 
 ## player_slot_change
 
@@ -1064,6 +1075,9 @@ Before a player uses a held stack outside a targeted block or entity interaction
 | `sneaking` | `bool` | no | Whether the server sees the player sneaking. |
 | `handled` | `bool` | yes | Set true to replace normal use. The server keeps the item and applies only the requested cooldown. |
 | `cooldown_ticks` | `i32` | yes | For a handled use, 0 for no cooldown or 1 to 72000 ticks for the stack's normal cooldown group. |
+| `block` | `block_pos` | no | The block in their reach that they look at, behind any entity. Since 1.21. Optional. |
+| `face` | [`enum:Face`](types.md#face) | no | The face of it they look at. Since 1.21. Optional. |
+| `at` | `vec3` | no | Where on it they look, as a place in the world. Since 1.21. Optional. |
 
 ## player_crafted
 
@@ -1497,6 +1511,48 @@ A player clicked a block to dig it, once a click, before the block hears of it a
 | `item` | `item` | no | The item in their main hand, left out if empty. Optional. |
 | `instant` | `bool` | yes | Whether the block breaks at once, as grass does, and every block for a player in creative mode. Set to true to break one that wouldn't. False is ignored. |
 
+## player_dig_abort
+
+A player let go of a block in their reach before it broke, also of one they weren't let dig.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 107 | 1.21 | region | no | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player. |
+| `pos` | `block_pos` | no | The block. |
+| `item` | `item` | no | The item in their main hand, left out if empty. Optional. |
+
+## player_release_item
+
+A player let go of an item they were using, such as a bow or a shield, before it does what it does then. An item that's used up, as food is, isn't let go of.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 108 | 1.21 | region | no | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player. |
+| `hand` | [`enum:Hand`](types.md#hand) | no | The hand it's in. |
+| `item` | `item` | no | The item. |
+| `ticks` | `i32` | no | How many ticks they used it for. |
+
+## player_step
+
+A player's step is about to press a pressure plate down, to trample farmland or to break a turtle egg. Cancelling leaves the block as it is, and a plate they stay on is asked about again every tick. A step on tripwire isn't told of.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 109 | 1.21 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player. |
+| `pos` | `block_pos` | no | The block. |
+
 ## menu_drag
 
 A player let go after dragging a stack over the slots of a menu, before it's put in them. One slot counts too.
@@ -1778,3 +1834,134 @@ A player is picking an offer in a merchant's menu, which moves the payment in fr
 | `player` | [`handle:player`](README.md#handles) | no | The player. |
 | `info` | `nbt` | no | What `menu_info` says of the menu. |
 | `index` | `i32` | no | The offer's place, from 0. It can be one there isn't. |
+
+## block_ignite
+
+Fire is about to be lit where there was none. What a plugin or a command puts there doesn't fire it.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 150 | 1.21 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | no | The world. |
+| `pos` | `block_pos` | no | The block that changes. |
+| `state` | `u32` | yes | The runtime block-state ID it becomes. |
+| `was` | `u32` | no | The runtime block-state ID it has now. |
+| `cause` | `i32` | no | What does it, as `world_guards_set` numbers causes. |
+| `source` | `str` | no | The type of the entity behind it, such as `minecraft:player`, or empty for none. |
+| `actor` | `nbt` | no | Whoever is behind it, as a compound with the `uuid` as four ints. Optional. |
+| `from` | `block_pos` | no | The block it comes from, if any. Optional. |
+
+## block_burn
+
+Fire is about to burn a block away.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 151 | 1.21 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | no | The world. |
+| `pos` | `block_pos` | no | The block that changes. |
+| `was` | `u32` | no | The runtime block-state ID it has now. |
+| `cause` | `i32` | no | What does it, as `world_guards_set` numbers causes. |
+| `source` | `str` | no | The type of the entity behind it, such as `minecraft:player`, or empty for none. |
+| `actor` | `nbt` | no | Whoever is behind it, as a compound with the `uuid` as four ints. Optional. |
+| `from` | `block_pos` | no | The block it comes from, if any. Optional. |
+
+## block_spread
+
+A block is about to spread to another place, as fire, grass and mushrooms do.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 152 | 1.21 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | no | The world. |
+| `pos` | `block_pos` | no | The block that changes. |
+| `state` | `u32` | yes | The runtime block-state ID it becomes. |
+| `was` | `u32` | no | The runtime block-state ID it has now. |
+| `cause` | `i32` | no | What does it, as `world_guards_set` numbers causes. |
+| `source` | `str` | no | The type of the entity behind it, such as `minecraft:player`, or empty for none. |
+| `actor` | `nbt` | no | Whoever is behind it, as a compound with the `uuid` as four ints. Optional. |
+| `from` | `block_pos` | no | The block it comes from, if any. Optional. |
+
+## block_form
+
+A block is about to form: snow and ice in the cold, stone where lava and water meet, concrete, older copper, and what a snow golem or frost walker leaves.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 153 | 1.21 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | no | The world. |
+| `pos` | `block_pos` | no | The block that changes. |
+| `state` | `u32` | yes | The runtime block-state ID it becomes. |
+| `was` | `u32` | no | The runtime block-state ID it has now. |
+| `cause` | `i32` | no | What does it, as `world_guards_set` numbers causes. |
+| `source` | `str` | no | The type of the entity behind it, such as `minecraft:player`, or empty for none. |
+| `actor` | `nbt` | no | Whoever is behind it, as a compound with the `uuid` as four ints. Optional. |
+| `from` | `block_pos` | no | The block it comes from, if any. Optional. |
+
+## block_fade
+
+A block is about to melt, die, dry out or go out: ice and snow, grass, coral, farmland, leaves and fire.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 154 | 1.21 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | no | The world. |
+| `pos` | `block_pos` | no | The block that changes. |
+| `state` | `u32` | yes | The runtime block-state ID it becomes. |
+| `was` | `u32` | no | The runtime block-state ID it has now. |
+| `cause` | `i32` | no | What does it, as `world_guards_set` numbers causes. |
+| `source` | `str` | no | The type of the entity behind it, such as `minecraft:player`, or empty for none. |
+| `actor` | `nbt` | no | Whoever is behind it, as a compound with the `uuid` as four ints. Optional. |
+| `from` | `block_pos` | no | The block it comes from, if any. Optional. |
+
+## block_grow
+
+A plant is about to grow a stage or a block. Trees and what else grows many blocks at once don't fire it.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 155 | 1.21 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | no | The world. |
+| `pos` | `block_pos` | no | The block that changes. |
+| `state` | `u32` | yes | The runtime block-state ID it becomes. |
+| `was` | `u32` | no | The runtime block-state ID it has now. |
+| `cause` | `i32` | no | What does it, as `world_guards_set` numbers causes. |
+| `source` | `str` | no | The type of the entity behind it, such as `minecraft:player`, or empty for none. |
+| `actor` | `nbt` | no | Whoever is behind it, as a compound with the `uuid` as four ints. Optional. |
+| `from` | `block_pos` | no | The block it comes from, if any. Optional. |
+
+## fluid_flow
+
+Water or lava is about to flow from one block to the next.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 156 | 1.21 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | no | The world. |
+| `pos` | `block_pos` | no | The block that changes. |
+| `was` | `u32` | no | The runtime block-state ID it has now. |
+| `cause` | `i32` | no | What does it, as `world_guards_set` numbers causes. |
+| `source` | `str` | no | The type of the entity behind it, such as `minecraft:player`, or empty for none. |
+| `actor` | `nbt` | no | Whoever is behind it, as a compound with the `uuid` as four ints. Optional. |
+| `from` | `block_pos` | no | The block it comes from, if any. Optional. |

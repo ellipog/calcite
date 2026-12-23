@@ -119,3 +119,31 @@ int32_t calcite_v1_tag_entries(uint64_t ctx, uint32_t registry, const uint8_t* t
 | `tag` | `str` | Taggen, for eksempel `minecraft:logs`, uten `#`. |
 
 Resultat: `bytes`. En NBT-liste med ID-en til hver, i taggens rekkefølge.
+
+## block_table
+
+Alle blokker med tilstandene og egenskapene deres, til å lese én gang: med dem kan en utvidelse regne med tilstandsnumre selv. Nummeret til en tilstand er blokkens første pluss, for hver egenskap, plassen til verdien ganget med hvor mange tilstander egenskapene etter den gir.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 380 | 1.21 | region, global, worldgen, net, storage, server | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_block_table(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+Resultat: `bytes`. En NBT-samling. Per blokk, i ID-rekkefølge: `blocks` har navnene, heltallslistene `first` og `default` den første tilstanden og standardtilstanden, `class` plassen i `classes` for Java-klassen vanilla har for dem, og `starts`, som har én mer, hvor egenskapene deres begynner i heltallslisten `of`. Den har plasser i `properties`, en liste med samlinger med `name` og `values`. `states` er hvor mange tilstander det finnes.
+
+## block_facts
+
+Hvordan hver blokktilstand er, uansett hvor den står, til å lese én gang.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 381 | 1.21 | region, global, worldgen, net, storage, server | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_block_facts(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+Resultat: `bytes`. En NBT-samling. Per tilstand: bytelistene `light`, `map_color` og `sound`, en plass i `sounds`, heltallslisten `shape`, en plass i `shapes`, og heltallslisten `flags`. Per blokk: `hardness`, `resistance`, `push_reaction` (0 vanlig, 1 ødelegges, 2 blokkerer, 3 overses, 4 kan bare dyttes) og `item`. En form er en liste med det laveste og høyeste hjørnet til hver boks, seks tall per boks. Flaggene er 1 fast, 2 kan byttes ut, 4 ingenting å kollidere med, 8 en hel kube å kollidere med, 16 væske, 32 lava setter fyr på den, 64 leder redstone, 128 tilfeldige oppdateringer, 256 kan skjule sider ved siden av seg, 512 har en væske, 1024 har en blokkentitet, 2048 slipper ingenting uten riktig verktøy, 4096 sier selv om den kveler, og 8192 at den gjør det. Fra bit 14, seks biter hver: sidene, ned, opp, nord, sør, vest og øst, som holder oppe noe helt, noe på midten, og noe stivt.

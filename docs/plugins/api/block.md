@@ -353,3 +353,84 @@ int32_t calcite_v1_block_decay_leaves(uint64_t ctx, uint64_t world, const uint8_
 | `state` | `u32` | The expected runtime block-state ID. |
 
 Returns 0 on success.
+
+## block_look
+
+The biome, the light, the redstone signals and the climate of a block, and whether a state could stay there. It's as the world is while the call runs, so what the call did to blocks isn't in it. Returns what `block_get` does where it can't read the block, and above and below the world too.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 382 | 1.21 | region, server | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_block_look(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t state, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | The world. |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | The position, in this region. |
+| `state` | `u32` | The state `stands` is about. |
+
+Result: [`layout:BlockLook`](types.md#blocklook). What it's like.
+
+## block_act
+
+Does something to a block as the game does it, when the step that made the call ends, in turn with the blocks the call sets. Returns what `block_set` does, and `bad_argument` for something else than what's here.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 383 | 1.21 | region, server | `world_write` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_block_act(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, const uint8_t* act_ptr, size_t act_len);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | The world. |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | The position, in this region. |
+| `act` | `bytes` | An NBT compound whose `act` says what. `break` breaks it with the item `tool`, which can be left out, and leaves the fluid it held: with what it drops for the tool if `drop` is 1, its particles and sound if `effect` is, and its experience if `experience` is. `meal` uses bone meal on its side `face`: 0 down, 1 up, 2 north, 3 south, 4 west, 5 east. `tick`, `random_tick` and `fluid_tick` tick it. `data` gives its block entity all of the data `data` in place of what it has. `event` shows the level event `event` there, with `data` for it, or with the song of the music disc `record`. `biome` gives it the biome whose registry entry is `biome`. `lid` holds the lid of a chest, barrel or shulker box open if `open` is 1, as if one more player had it open, and lets it go if it's 0. |
+
+Returns 0 on success.
+
+## block_drops
+
+What a block would drop if it were broken, without breaking it. What's left to chance is drawn anew each time. Returns what `block_get` does where it can't read the block, `budget_exceeded` for more than fits, and `bad_argument` for a state that isn't one.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 384 | 1.21 | region, server | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_block_drops(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t state, const uint8_t* how_ptr, size_t how_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | The world. |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | The position, in this region. |
+| `state` | `u32` | The block's state. |
+| `how` | `bytes` | An NBT compound: `tool`, the item it's broken with, `entity`, the handle of who breaks it, and `data`, the block entity's data. Each can be left out, and the data is what's there then if the block is. |
+
+Result: `bytes`. An NBT compound whose `items` are the items.
+
+## block_outline
+
+The outline of a block state, as a player who looks at it sees it. `block_facts` has what there is to bump into.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 390 | 1.21 | server | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_block_outline(uint64_t ctx, uint32_t state, int32_t x, int32_t z, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `state` | `u32` | The state. |
+| `x` | `i32` | The block's X, which moves some plants. |
+| `z` | `i32` | The block's Z. |
+
+Result: `bytes`. The lowest and highest corner of each of its boxes within the block, six little-endian `f64`s each.

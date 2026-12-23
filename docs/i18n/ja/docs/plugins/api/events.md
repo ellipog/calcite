@@ -204,6 +204,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `face` | [`enum:Face`](types.md#face) | いいえ | クリックしたブロックの面。 |
 | `hand` | [`enum:Hand`](types.md#hand) | いいえ | 使った手。 |
 | `item` | `item` | いいえ | その手に持っているアイテム。素手の場合は省略されます。 省略できます。 |
+| `at` | `vec3` | いいえ | クリックしたブロック上の位置。ワールドの座標です。1.21 から。 |
 
 ## player_interact_entity
 
@@ -218,6 +219,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `player` | [`handle:player`](README.md#handles) | いいえ | プレイヤー。 |
 | `entity` | [`handle:entity`](README.md#handles) | いいえ | エンティティ。 |
 | `hand` | [`enum:Hand`](types.md#hand) | いいえ | 使った手。 |
+| `at` | `vec3` | いいえ | クリックしたエンティティ上の位置。足元からの相対位置です。1.21 から。 |
 
 ## block_break
 
@@ -250,6 +252,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `pos` | `block_pos` | いいえ | 設置した位置。 |
 | `state` | `u32` | はい | そのブロック状態の実行時 ID。 |
 | `against` | `block_pos` | いいえ | 設置面になったブロック。 |
+| `hand` | [`enum:Hand`](types.md#hand) | いいえ | ブロックを持っている手。1.21 から。 |
 
 ## item_drop
 
@@ -546,6 +549,8 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `world` | [`handle:world`](README.md#handles) | いいえ | ワールド。 |
 | `chunk` | [`handle:chunk`](README.md#handles) | いいえ | チャンク。 |
 | `generated` | `bool` | いいえ | 生成されたばかりかどうか。 |
+| `x` | `i32` | いいえ | チャンク単位の X。1.21 以降のホストが送ります。 省略できます。 |
+| `z` | `i32` | いいえ | チャンク単位の Z。1.21 以降のホストが送ります。 省略できます。 |
 
 ## chunk_unload
 
@@ -559,6 +564,8 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | --- | --- | --- | --- |
 | `world` | [`handle:world`](README.md#handles) | いいえ | ワールド。 |
 | `chunk` | [`handle:chunk`](README.md#handles) | いいえ | チャンク。 |
+| `x` | `i32` | いいえ | チャンク単位の X。1.21 以降のホストが送ります。 省略できます。 |
+| `z` | `i32` | いいえ | チャンク単位の Z。1.21 以降のホストが送ります。 省略できます。 |
 
 ## block_physics
 
@@ -620,6 +627,9 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `world` | [`handle:world`](README.md#handles) | いいえ | ワールド。 |
 | `raining` | `bool` | はい | 雨が降るかどうか。 |
 | `thundering` | `bool` | はい | 雷が鳴るかどうか。 |
+| `was_raining` | `bool` | いいえ | それまで雨が降っていたかどうか。1.21 以降のホストが送ります。 省略できます。 |
+| `was_thundering` | `bool` | いいえ | それまで雷が鳴っていたかどうか。1.21 以降のホストが送ります。 省略できます。 |
+| `cause` | `i32` | いいえ | 何が変えるか。0 は天候そのもの、1 は眠って過ごした夜、2 はプラグイン、3 はコマンドです。1.21 以降のホストが送ります。 省略できます。 |
 
 ## tick_start
 
@@ -832,8 +842,9 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `hand` | [`enum:Hand`](types.md#hand) | いいえ | メインハンド。 |
 | `item` | `item` | いいえ | メインハンドのスタック。空なら省略する。 省略できます。 |
 | `sneaking` | `bool` | いいえ | サーバーから見てスニーク中かどうか。 |
-| `block` | `block_pos` | いいえ | 届く範囲にあれば、見ているブロック。 省略できます。 |
-| `face` | [`enum:Face`](types.md#face) | いいえ | 見ているブロックの面。 省略できます。 |
+| `block` | `block_pos` | いいえ | 届く範囲にあり、手前にエンティティがない場合の、見ているブロック。1.21 から。 省略できます。 |
+| `face` | [`enum:Face`](types.md#face) | いいえ | 見ているブロックの面。1.21 から。 省略できます。 |
+| `entity` | [`handle:entity`](README.md#handles) | いいえ | 手の届く範囲にあり、手前にブロックがない場合の、見ているエンティティ。1.21 から。 省略できます。 |
 
 ## player_slot_change
 
@@ -1064,6 +1075,9 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `sneaking` | `bool` | いいえ | サーバーから見てスニーク中かどうか。 |
 | `handled` | `bool` | はい | 通常の使用を置き換えるには true にします。サーバーはアイテムを消費せず、指定されたクールダウンだけを適用します。 |
 | `cooldown_ticks` | `i32` | はい | 使用を置き換えた場合、0 ならクールダウンなし、1～72000 ならアイテムの通常のグループに適用するティック数です。 |
+| `block` | `block_pos` | いいえ | 手の届く範囲で見ているブロック。手前のエンティティは無視します。1.21 から。 省略できます。 |
+| `face` | [`enum:Face`](types.md#face) | いいえ | 見ているブロックの面。1.21 から。 省略できます。 |
+| `at` | `vec3` | いいえ | 見ているブロック上の位置。ワールドの座標です。1.21 から。 省略できます。 |
 
 ## player_crafted
 
@@ -1497,6 +1511,48 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `item` | `item` | いいえ | メインハンドのアイテム。空なら省略されます。 省略できます。 |
 | `instant` | `bool` | はい | ブロックがすぐに壊れるかどうか。草や、クリエイティブモードのすべてのブロックが該当します。true にすると、すぐには壊れないブロックも壊れます。false は無視されます。 |
 
+## player_dig_abort
+
+プレイヤーが、手の届く範囲のブロックを壊す前に掘るのをやめました。掘ることを許されなかったブロックも含みます。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 107 | 1.21 | region | いいえ | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | いいえ | プレイヤー。 |
+| `pos` | `block_pos` | いいえ | ブロック。 |
+| `item` | `item` | いいえ | 利き手のアイテム。空の場合は省略されます。 省略できます。 |
+
+## player_release_item
+
+プレイヤーが、弓や盾のように使っていたアイテムを放しました。その効果が起きる前です。食べ物のように使い切るものは放したことになりません。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 108 | 1.21 | region | いいえ | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | いいえ | プレイヤー。 |
+| `hand` | [`enum:Hand`](types.md#hand) | いいえ | 持っている手。 |
+| `item` | `item` | いいえ | アイテム。 |
+| `ticks` | `i32` | いいえ | 使っていた tick 数。 |
+
+## player_step
+
+プレイヤーが踏んで、感圧板を押す、耕地を荒らす、またはカメの卵を割るところです。キャンセルするとブロックはそのままで、感圧板の上にいる間は毎 tick もう一度発生します。トリップワイヤーでは発生しません。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 109 | 1.21 | region | はい | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | いいえ | プレイヤー。 |
+| `pos` | `block_pos` | いいえ | ブロック。 |
+
 ## menu_drag
 
 プレイヤーがメニューのスロットの上でスタックをドラッグして放し、まだ置かれる前。スロットが1つだけでも発生します。
@@ -1778,3 +1834,134 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `player` | [`handle:player`](README.md#handles) | いいえ | プレイヤー。 |
 | `info` | `nbt` | いいえ | メニューについて`menu_info`が返すもの。 |
 | `index` | `i32` | いいえ | 取引の位置。0から数えます。存在しないものの場合もあります。 |
+
+## block_ignite
+
+火のなかった場所に火がつこうとしています。プラグインやコマンドが置いた火では発火しません。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 150 | 1.21 | region | はい | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | いいえ | ワールド。 |
+| `pos` | `block_pos` | いいえ | 変わるブロック。 |
+| `state` | `u32` | はい | 変わった後の実行時ブロック状態ID。 |
+| `was` | `u32` | いいえ | 現在の実行時ブロック状態ID。 |
+| `cause` | `i32` | いいえ | 何が起こすか。`world_guards_set` の原因番号です。 |
+| `source` | `str` | いいえ | 起こしたエンティティの種類（`minecraft:player` など）。なければ空です。 |
+| `actor` | `nbt` | いいえ | 起こした者。`uuid` を4つの整数で持つコンパウンドです。 省略できます。 |
+| `from` | `block_pos` | いいえ | 元のブロック（ある場合）。 省略できます。 |
+
+## block_burn
+
+火がブロックを焼き尽くそうとしています。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 151 | 1.21 | region | はい | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | いいえ | ワールド。 |
+| `pos` | `block_pos` | いいえ | 変わるブロック。 |
+| `was` | `u32` | いいえ | 現在の実行時ブロック状態ID。 |
+| `cause` | `i32` | いいえ | 何が起こすか。`world_guards_set` の原因番号です。 |
+| `source` | `str` | いいえ | 起こしたエンティティの種類（`minecraft:player` など）。なければ空です。 |
+| `actor` | `nbt` | いいえ | 起こした者。`uuid` を4つの整数で持つコンパウンドです。 省略できます。 |
+| `from` | `block_pos` | いいえ | 元のブロック（ある場合）。 省略できます。 |
+
+## block_spread
+
+火、草、キノコのように、ブロックが別の場所へ広がろうとしています。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 152 | 1.21 | region | はい | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | いいえ | ワールド。 |
+| `pos` | `block_pos` | いいえ | 変わるブロック。 |
+| `state` | `u32` | はい | 変わった後の実行時ブロック状態ID。 |
+| `was` | `u32` | いいえ | 現在の実行時ブロック状態ID。 |
+| `cause` | `i32` | いいえ | 何が起こすか。`world_guards_set` の原因番号です。 |
+| `source` | `str` | いいえ | 起こしたエンティティの種類（`minecraft:player` など）。なければ空です。 |
+| `actor` | `nbt` | いいえ | 起こした者。`uuid` を4つの整数で持つコンパウンドです。 省略できます。 |
+| `from` | `block_pos` | いいえ | 元のブロック（ある場合）。 省略できます。 |
+
+## block_form
+
+ブロックができようとしています。寒さによる雪や氷、溶岩と水が出会ってできる石、コンクリート、古びた銅、スノーゴーレムや氷渡りが残すものです。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 153 | 1.21 | region | はい | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | いいえ | ワールド。 |
+| `pos` | `block_pos` | いいえ | 変わるブロック。 |
+| `state` | `u32` | はい | 変わった後の実行時ブロック状態ID。 |
+| `was` | `u32` | いいえ | 現在の実行時ブロック状態ID。 |
+| `cause` | `i32` | いいえ | 何が起こすか。`world_guards_set` の原因番号です。 |
+| `source` | `str` | いいえ | 起こしたエンティティの種類（`minecraft:player` など）。なければ空です。 |
+| `actor` | `nbt` | いいえ | 起こした者。`uuid` を4つの整数で持つコンパウンドです。 省略できます。 |
+| `from` | `block_pos` | いいえ | 元のブロック（ある場合）。 省略できます。 |
+
+## block_fade
+
+氷や雪、草、サンゴ、耕地、葉、火などのブロックが、溶ける、枯れる、乾く、または消えようとしています。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 154 | 1.21 | region | はい | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | いいえ | ワールド。 |
+| `pos` | `block_pos` | いいえ | 変わるブロック。 |
+| `state` | `u32` | はい | 変わった後の実行時ブロック状態ID。 |
+| `was` | `u32` | いいえ | 現在の実行時ブロック状態ID。 |
+| `cause` | `i32` | いいえ | 何が起こすか。`world_guards_set` の原因番号です。 |
+| `source` | `str` | いいえ | 起こしたエンティティの種類（`minecraft:player` など）。なければ空です。 |
+| `actor` | `nbt` | いいえ | 起こした者。`uuid` を4つの整数で持つコンパウンドです。 省略できます。 |
+| `from` | `block_pos` | いいえ | 元のブロック（ある場合）。 省略できます。 |
+
+## block_grow
+
+植物が1段階または1ブロック成長しようとしています。木など、一度に多くのブロックが育つものでは発火しません。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 155 | 1.21 | region | はい | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | いいえ | ワールド。 |
+| `pos` | `block_pos` | いいえ | 変わるブロック。 |
+| `state` | `u32` | はい | 変わった後の実行時ブロック状態ID。 |
+| `was` | `u32` | いいえ | 現在の実行時ブロック状態ID。 |
+| `cause` | `i32` | いいえ | 何が起こすか。`world_guards_set` の原因番号です。 |
+| `source` | `str` | いいえ | 起こしたエンティティの種類（`minecraft:player` など）。なければ空です。 |
+| `actor` | `nbt` | いいえ | 起こした者。`uuid` を4つの整数で持つコンパウンドです。 省略できます。 |
+| `from` | `block_pos` | いいえ | 元のブロック（ある場合）。 省略できます。 |
+
+## fluid_flow
+
+水または溶岩が、あるブロックから次のブロックへ流れようとしています。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 156 | 1.21 | region | はい | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | いいえ | ワールド。 |
+| `pos` | `block_pos` | いいえ | 変わるブロック。 |
+| `was` | `u32` | いいえ | 現在の実行時ブロック状態ID。 |
+| `cause` | `i32` | いいえ | 何が起こすか。`world_guards_set` の原因番号です。 |
+| `source` | `str` | いいえ | 起こしたエンティティの種類（`minecraft:player` など）。なければ空です。 |
+| `actor` | `nbt` | いいえ | 起こした者。`uuid` を4つの整数で持つコンパウンドです。 省略できます。 |
+| `from` | `block_pos` | いいえ | 元のブロック（ある場合）。 省略できます。 |

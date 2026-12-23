@@ -204,6 +204,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | `face` | [`enum:Face`](types.md#face) | 否 | 被点击的方块面。 |
 | `hand` | [`enum:Hand`](types.md#hand) | 否 | 使用的手。 |
 | `item` | `item` | 否 | 该手持有的物品；空手时省略。 可选。 |
+| `at` | `vec3` | 否 | 点击方块的位置，以世界坐标表示。自 1.21 起。 |
 
 ## player_interact_entity
 
@@ -218,6 +219,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
 | `entity` | [`handle:entity`](README.md#handles) | 否 | 实体。 |
 | `hand` | [`enum:Hand`](types.md#hand) | 否 | 使用的手。 |
+| `at` | `vec3` | 否 | 点击实体的位置，以其脚部为原点。自 1.21 起。 |
 
 ## block_break
 
@@ -250,6 +252,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | `pos` | `block_pos` | 否 | 放置位置。 |
 | `state` | `u32` | 是 | 其运行时方块状态 ID。 |
 | `against` | `block_pos` | 否 | 放置时所依附的方块。 |
+| `hand` | [`enum:Hand`](types.md#hand) | 否 | 拿着方块的那只手。自 1.21 起。 |
 
 ## item_drop
 
@@ -546,6 +549,8 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | `world` | [`handle:world`](README.md#handles) | 否 | 世界。 |
 | `chunk` | [`handle:chunk`](README.md#handles) | 否 | 区块。 |
 | `generated` | `bool` | 否 | 是否刚刚生成。 |
+| `x` | `i32` | 否 | 区块的 X 坐标，以区块为单位。1.21 起的宿主会发送。 可选。 |
+| `z` | `i32` | 否 | 区块的 Z 坐标，以区块为单位。1.21 起的宿主会发送。 可选。 |
 
 ## chunk_unload
 
@@ -559,6 +564,8 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | --- | --- | --- | --- |
 | `world` | [`handle:world`](README.md#handles) | 否 | 世界。 |
 | `chunk` | [`handle:chunk`](README.md#handles) | 否 | 区块。 |
+| `x` | `i32` | 否 | 区块的 X 坐标，以区块为单位。1.21 起的宿主会发送。 可选。 |
+| `z` | `i32` | 否 | 区块的 Z 坐标，以区块为单位。1.21 起的宿主会发送。 可选。 |
 
 ## block_physics
 
@@ -620,6 +627,9 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | `world` | [`handle:world`](README.md#handles) | 否 | 世界。 |
 | `raining` | `bool` | 是 | 是否下雨。 |
 | `thundering` | `bool` | 是 | 是否打雷。 |
+| `was_raining` | `bool` | 否 | 之前是否下雨。1.21 起的宿主会发送。 可选。 |
+| `was_thundering` | `bool` | 否 | 之前是否打雷。1.21 起的宿主会发送。 可选。 |
+| `cause` | `i32` | 否 | 改变天气的原因：0 为天气自身，1 为睡过一夜，2 为插件，3 为命令。1.21 起的宿主会发送。 可选。 |
 
 ## tick_start
 
@@ -832,8 +842,9 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | `hand` | [`enum:Hand`](types.md#hand) | 否 | 主手。 |
 | `item` | `item` | 否 | 主手中的物品堆，空手时省略。 可选。 |
 | `sneaking` | `bool` | 否 | 服务器是否认为玩家正在潜行。 |
-| `block` | `block_pos` | 否 | 玩家看着的方块（如果在触及范围内）。 可选。 |
-| `face` | [`enum:Face`](types.md#face) | 否 | 玩家看着的那个方块的面。 可选。 |
+| `block` | `block_pos` | 否 | 玩家看着的方块（在触及范围内且前面没有实体时）。自 1.21 起。 可选。 |
+| `face` | [`enum:Face`](types.md#face) | 否 | 玩家看着的那个方块的面。自 1.21 起。 可选。 |
+| `entity` | [`handle:entity`](README.md#handles) | 否 | 玩家看着的实体，前提是在其触及范围内且前面没有方块。自 1.21 起。 可选。 |
 
 ## player_slot_change
 
@@ -1064,6 +1075,9 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | `sneaking` | `bool` | 否 | 服务器是否认为玩家正在潜行。 |
 | `handled` | `bool` | 是 | 设为 true 可替代正常使用。服务器保留物品，只应用指定的冷却时间。 |
 | `cooldown_ticks` | `i32` | 是 | 替代使用时，0 表示无冷却，1 到 72000 表示物品原冷却组的游戏刻数。 |
+| `block` | `block_pos` | 否 | 玩家触及范围内所看的方块，忽略其前面的实体。自 1.21 起。 可选。 |
+| `face` | [`enum:Face`](types.md#face) | 否 | 所看的那一面。自 1.21 起。 可选。 |
+| `at` | `vec3` | 否 | 所看的位置，以世界坐标表示。自 1.21 起。 可选。 |
 
 ## player_crafted
 
@@ -1497,6 +1511,48 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | `item` | `item` | 否 | 主手中的物品；空手时省略。 可选。 |
 | `instant` | `bool` | 是 | 方块是否立即破坏，例如草，以及创造模式下的所有方块。设为 true 可立即破坏原本不会立即破坏的方块。设为 false 无效。 |
 
+## player_dig_abort
+
+玩家在触及范围内的方块被破坏之前停止了挖掘，包括不允许其挖掘的方块。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 107 | 1.21 | region | 否 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
+| `pos` | `block_pos` | 否 | 方块。 |
+| `item` | `item` | 否 | 主手中的物品，空手时省略。 可选。 |
+
+## player_release_item
+
+玩家松开了正在使用的物品（例如弓或盾牌），发生在该物品生效之前。像食物那样用完的物品不算松开。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 108 | 1.21 | region | 否 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
+| `hand` | [`enum:Hand`](types.md#hand) | 否 | 所在的手。 |
+| `item` | `item` | 否 | 物品。 |
+| `ticks` | `i32` | 否 | 使用了多少 tick。 |
+
+## player_step
+
+玩家的脚步即将踩下压力板、踩坏耕地或踩碎海龟蛋。取消后方块保持原样；如果玩家仍站在压力板上，每个 tick 都会再次询问。踩到绊线不会触发。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 109 | 1.21 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
+| `pos` | `block_pos` | 否 | 方块。 |
+
 ## menu_drag
 
 玩家在菜单的栏位上拖动一堆物品后松开，物品尚未放入。只有一个栏位也算。
@@ -1778,3 +1834,134 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
 | `info` | `nbt` | 否 | `menu_info` 对该菜单的描述。 |
 | `index` | `i32` | 否 | 交易的位置，从 0 开始。可能是不存在的交易。 |
+
+## block_ignite
+
+原本没有火的地方即将着火。插件或命令放置的火不会触发此事件。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 150 | 1.21 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 否 | 世界。 |
+| `pos` | `block_pos` | 否 | 发生变化的方块。 |
+| `state` | `u32` | 是 | 变化后的运行时方块状态 ID。 |
+| `was` | `u32` | 否 | 当前的运行时方块状态 ID。 |
+| `cause` | `i32` | 否 | 造成变化的原因，使用 `world_guards_set` 的原因编号。 |
+| `source` | `str` | 否 | 造成变化的实体的类型，例如 `minecraft:player`；没有实体时为空。 |
+| `actor` | `nbt` | 否 | 造成变化者，为一个复合标签，其中 `uuid` 为四个整数。 可选。 |
+| `from` | `block_pos` | 否 | 变化来自的方块（如果有）。 可选。 |
+
+## block_burn
+
+火即将烧毁一个方块。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 151 | 1.21 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 否 | 世界。 |
+| `pos` | `block_pos` | 否 | 发生变化的方块。 |
+| `was` | `u32` | 否 | 当前的运行时方块状态 ID。 |
+| `cause` | `i32` | 否 | 造成变化的原因，使用 `world_guards_set` 的原因编号。 |
+| `source` | `str` | 否 | 造成变化的实体的类型，例如 `minecraft:player`；没有实体时为空。 |
+| `actor` | `nbt` | 否 | 造成变化者，为一个复合标签，其中 `uuid` 为四个整数。 可选。 |
+| `from` | `block_pos` | 否 | 变化来自的方块（如果有）。 可选。 |
+
+## block_spread
+
+方块即将蔓延到另一处，例如火、草和蘑菇。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 152 | 1.21 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 否 | 世界。 |
+| `pos` | `block_pos` | 否 | 发生变化的方块。 |
+| `state` | `u32` | 是 | 变化后的运行时方块状态 ID。 |
+| `was` | `u32` | 否 | 当前的运行时方块状态 ID。 |
+| `cause` | `i32` | 否 | 造成变化的原因，使用 `world_guards_set` 的原因编号。 |
+| `source` | `str` | 否 | 造成变化的实体的类型，例如 `minecraft:player`；没有实体时为空。 |
+| `actor` | `nbt` | 否 | 造成变化者，为一个复合标签，其中 `uuid` 为四个整数。 可选。 |
+| `from` | `block_pos` | 否 | 变化来自的方块（如果有）。 可选。 |
+
+## block_form
+
+方块即将形成：寒冷中的雪和冰、熔岩与水相遇形成的石头、混凝土、氧化的铜，以及雪傀儡或冰霜行者留下的方块。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 153 | 1.21 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 否 | 世界。 |
+| `pos` | `block_pos` | 否 | 发生变化的方块。 |
+| `state` | `u32` | 是 | 变化后的运行时方块状态 ID。 |
+| `was` | `u32` | 否 | 当前的运行时方块状态 ID。 |
+| `cause` | `i32` | 否 | 造成变化的原因，使用 `world_guards_set` 的原因编号。 |
+| `source` | `str` | 否 | 造成变化的实体的类型，例如 `minecraft:player`；没有实体时为空。 |
+| `actor` | `nbt` | 否 | 造成变化者，为一个复合标签，其中 `uuid` 为四个整数。 可选。 |
+| `from` | `block_pos` | 否 | 变化来自的方块（如果有）。 可选。 |
+
+## block_fade
+
+方块即将融化、枯死、变干或熄灭：冰和雪、草、珊瑚、耕地、树叶和火。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 154 | 1.21 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 否 | 世界。 |
+| `pos` | `block_pos` | 否 | 发生变化的方块。 |
+| `state` | `u32` | 是 | 变化后的运行时方块状态 ID。 |
+| `was` | `u32` | 否 | 当前的运行时方块状态 ID。 |
+| `cause` | `i32` | 否 | 造成变化的原因，使用 `world_guards_set` 的原因编号。 |
+| `source` | `str` | 否 | 造成变化的实体的类型，例如 `minecraft:player`；没有实体时为空。 |
+| `actor` | `nbt` | 否 | 造成变化者，为一个复合标签，其中 `uuid` 为四个整数。 可选。 |
+| `from` | `block_pos` | 否 | 变化来自的方块（如果有）。 可选。 |
+
+## block_grow
+
+植物即将生长一个阶段或一格。树木等一次生长多格的植物不会触发此事件。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 155 | 1.21 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 否 | 世界。 |
+| `pos` | `block_pos` | 否 | 发生变化的方块。 |
+| `state` | `u32` | 是 | 变化后的运行时方块状态 ID。 |
+| `was` | `u32` | 否 | 当前的运行时方块状态 ID。 |
+| `cause` | `i32` | 否 | 造成变化的原因，使用 `world_guards_set` 的原因编号。 |
+| `source` | `str` | 否 | 造成变化的实体的类型，例如 `minecraft:player`；没有实体时为空。 |
+| `actor` | `nbt` | 否 | 造成变化者，为一个复合标签，其中 `uuid` 为四个整数。 可选。 |
+| `from` | `block_pos` | 否 | 变化来自的方块（如果有）。 可选。 |
+
+## fluid_flow
+
+水或熔岩即将从一个方块流到下一个方块。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 156 | 1.21 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 否 | 世界。 |
+| `pos` | `block_pos` | 否 | 发生变化的方块。 |
+| `was` | `u32` | 否 | 当前的运行时方块状态 ID。 |
+| `cause` | `i32` | 否 | 造成变化的原因，使用 `world_guards_set` 的原因编号。 |
+| `source` | `str` | 否 | 造成变化的实体的类型，例如 `minecraft:player`；没有实体时为空。 |
+| `actor` | `nbt` | 否 | 造成变化者，为一个复合标签，其中 `uuid` 为四个整数。 可选。 |
+| `from` | `block_pos` | 否 | 变化来自的方块（如果有）。 可选。 |
