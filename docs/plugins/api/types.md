@@ -316,7 +316,7 @@ Options passed to `connection_translate` when claiming a connection for raw-fram
 | `connection_heap` | 2 | Native Calx SDK only. Dispatch frame calls in a private heap per claimed connection, capped at 256 active connection heaps across the server. Use calcite.abi.connection_frame for persistent state. The plugin heap limit applies to each connection. Close, failure or unload frees it. Other runtimes return unsupported. |
 | `notify_accepted` | 4 | Requires `own_login`. Request one `accepted` frame after all admission checks and any duplicate login wait. No notice on refusal. |
 | `legacy_login` | 8 | Have Calcite authenticate translated release clients from 1.8 through 26.3 using their protocol's key exchange. Incompatible with `own_login`. |
-| `resume` | 16 | The plugin can take the connection up again in play after a hot restart, so the player stays connected. The new process shows the client's handshake to the plugins again. The one that claims it with this flag gets a clientbound `start_configuration` in `play` as its first frame, then configuration and `login` as for a new player. Without this flag the player has to join again. |
+| `resume` | 16 | The plugin can take the connection up again in play after a hot restart, so the player stays connected. The new process shows the client's handshake to the plugins again. The one that claims it with this flag gets a clientbound `start_configuration` in `play` as its first frame, then configuration and `login` as for a new player. `connection_state_read` gives it what the plugin with the same ID last stored in the old process. Without this flag the player has to join again. |
 
 ### EventFlag
 
