@@ -15,7 +15,7 @@ Inicia una solicitud HTTP o HTTPS fuera del tick. En el ámbito net, solo pueden
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 115 | 1.0 | region, global, net | `net_http` | `async_io` | independiente de la versión del protocolo |
+| 115 | 1.0 | region, global, net, server | `net_http` | `async_io` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_async_http(uint64_t ctx, const uint8_t* request_ptr, size_t request_len, uint32_t callback, uint64_t* out);
@@ -34,7 +34,7 @@ Inicia una operación de archivo en `plugins/<id>/files/` fuera del tick.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 116 | 1.0 | region, global | `files` | `async_io` | independiente de la versión del protocolo |
+| 116 | 1.0 | region, global, server | `files` | `async_io` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_async_file(uint64_t ctx, uint32_t op, const uint8_t* path_ptr, size_t path_len, const uint8_t* data_ptr, size_t data_len, uint32_t callback, uint64_t* out);
@@ -55,7 +55,7 @@ Ejecuta una instrucción en la base SQLite del complemento fuera del tick. En el
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 117 | 1.0 | region, global, net | `sqlite` | `async_io` | independiente de la versión del protocolo |
+| 117 | 1.0 | region, global, net, server | `sqlite` | `async_io` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_async_sql(uint64_t ctx, const uint8_t* sql_ptr, size_t sql_len, const uint8_t* params_ptr, size_t params_len, uint32_t callback, uint64_t* out);
@@ -75,7 +75,7 @@ Abre un socket fuera del tick. Cada mensaje recibido vuelve a completar la opera
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 118 | 1.0 | region, global | `sockets` | `async_io` | independiente de la versión del protocolo |
+| 118 | 1.0 | region, global, server | `sockets` | `async_io` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_async_socket(uint64_t ctx, uint32_t kind, const uint8_t* address_ptr, size_t address_len, uint32_t callback, uint64_t* out);
@@ -95,7 +95,7 @@ Envía bytes por un socket abierto.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 119 | 1.0 | region, global | ninguna | `async_io` | independiente de la versión del protocolo |
+| 119 | 1.0 | region, global, server | ninguna | `async_io` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_async_send(uint64_t ctx, uint64_t op, const uint8_t* data_ptr, size_t data_len);
@@ -114,7 +114,7 @@ El resultado de una operación completada, tal como consta en el registro de ent
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 120 | 1.0 | region, global | ninguna | `async_io` | independiente de la versión del protocolo |
+| 120 | 1.0 | region, global, server | ninguna | `async_io` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_async_result(uint64_t ctx, uint64_t op, uint8_t* out_ptr, size_t out_cap);
@@ -132,7 +132,7 @@ Cancela una operación o cierra un socket.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 121 | 1.0 | region, global | ninguna | `async_io` | independiente de la versión del protocolo |
+| 121 | 1.0 | region, global, server | ninguna | `async_io` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_async_cancel(uint64_t ctx, uint64_t op);
@@ -150,7 +150,7 @@ Escucha fuera del tick. El primer resultado correcto confirma la apertura. Las l
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 232 | 1.6 | global | `udp_listen` | `async_io` | independiente de la versión del protocolo |
+| 232 | 1.6 | global, server | `udp_listen` | `async_io` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_async_udp_listen(uint64_t ctx, const uint8_t* address_ptr, size_t address_len, uint32_t callback, uint64_t* out);

@@ -15,7 +15,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 110 | 1.0 | region, global | `virtual` | `virtual` | プロトコルバージョンに非依存 |
+| 110 | 1.0 | region, global, server | `virtual` | `virtual` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_virtual_create(uint64_t ctx, uint32_t kind, const uint8_t* spec_ptr, size_t spec_len, uint64_t* out);
@@ -34,7 +34,7 @@ int32_t calcite_v1_virtual_create(uint64_t ctx, uint32_t kind, const uint8_t* sp
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 111 | 1.0 | region, global | `virtual` | `virtual` | プロトコルバージョンに非依存 |
+| 111 | 1.0 | region, global, server | `virtual` | `virtual` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_virtual_update(uint64_t ctx, uint64_t object, const uint8_t* spec_ptr, size_t spec_len);
@@ -53,7 +53,7 @@ int32_t calcite_v1_virtual_update(uint64_t ctx, uint64_t object, const uint8_t* 
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 112 | 1.0 | region | `virtual` | `virtual` | プロトコルバージョンに非依存 |
+| 112 | 1.0 | region, server | `virtual` | `virtual` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_virtual_show(uint64_t ctx, uint64_t object, uint64_t player);
@@ -72,7 +72,7 @@ int32_t calcite_v1_virtual_show(uint64_t ctx, uint64_t object, uint64_t player);
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 113 | 1.0 | region | `virtual` | `virtual` | プロトコルバージョンに非依存 |
+| 113 | 1.0 | region, server | `virtual` | `virtual` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_virtual_hide(uint64_t ctx, uint64_t object, uint64_t player);
@@ -91,7 +91,7 @@ int32_t calcite_v1_virtual_hide(uint64_t ctx, uint64_t object, uint64_t player);
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 114 | 1.0 | region, global | `virtual` | `virtual` | プロトコルバージョンに非依存 |
+| 114 | 1.0 | region, global, server | `virtual` | `virtual` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_virtual_destroy(uint64_t ctx, uint64_t object);

@@ -307,6 +307,63 @@ fn look(ctx: RegionCtx, e: Event) ! AbiError {
 }
 "#
 
+// It runs in the server scope (CAL-2839), and reads and changes what's in the Nether as something is hurt
+// elsewhere.
+const ABROAD: str = #"
+import calcite.{AbiError, BlockBox, BlockPos, Entity, LOG_LEVEL_INFO, REGISTRY_MOB_EFFECT, RegistryEntry, STATUS_UNSUPPORTED, ServerCtx, Uuid}
+import calcite.attrs.{on, plugin}
+import calcite.kit.{Event}
+
+@plugin(id: "abroad", api: "1.20")
+pub struct Abroad {
+    hit: Hit
+}
+
+fn said(code: i32) -> String {
+    return if code == STATUS_UNSUPPORTED { String("unsupported") } else { "{code}" }
+}
+
+// What's read of the entity `raw`, how often it's found about where it is, and whether its UUID finds it.
+fn read(ctx: ServerCtx, raw: u64) -> String ! AbiError {
+    let one = Entity { raw: raw }
+    let at = try ctx.entity_snapshot(one)
+    let world = try ctx.entity_world(one)
+    let (x, y, z) = (i32.saturate(at.x.floor()), i32.saturate(at.y.floor()), i32.saturate(at.z.floor()))
+    let near = try ctx.entities_in_box(world, BlockBox { min_x: x - 1, min_y: y - 1, min_z: z - 1, max_x: x + 1, max_y: y + 1, max_z: z + 1 })
+    let found = try ctx.entity_by_uuid(Uuid { most: at.uuid_most, least: at.uuid_least })
+    let nbt = match ctx.entity_nbt_read(one) {
+        ok(_) => String("read"),
+        err(refused) => said(refused.code),
+    }
+    let kind = (try ctx.id_name(RegistryEntry { raw: at.kind })).replace("minecraft:", "")
+    return "{kind} in {(try ctx.world_name(world)).replace("minecraft:", "")} {near.filter(|s| s.entity == raw).len()} {found.raw == raw} {nbt}"
+}
+
+@on("entity_damage")
+pub fn hit(ctx: ServerCtx, e: Event) ! AbiError {
+    let raw: u64? = e.get("entity")
+    let by: u64? = e.get("attacker")
+    var told = try read(ctx, raw ?? 0)
+    if let b = by { told.push_str(", by {try read(ctx, b)}") }
+    let nether = try ctx.world_by_name(String("minecraft:the_nether"))
+    for s in try ctx.entities_in_box(nether, BlockBox { min_x: 0, min_y: 118, min_z: 0, max_x: 15, max_y: 124, max_z: 15 }) {
+        if s.flags & 128 != 0 { continue }
+        told.push_str(", there {try read(ctx, s.entity)}")
+        try ctx.entity_add_effect(Entity { raw: s.entity }, try ctx.id_resolve(REGISTRY_MOB_EFFECT, "minecraft:glowing"), 6000, 0, 0u32)
+    }
+    let pos = BlockPos { x: 6, y: 120, z: 6 }
+    let gold = try ctx.block_state_resolve(String("minecraft:gold_block"))
+    told.push_str(", gold {(try ctx.block_get(nether, pos)) == gold}")
+    try ctx.block_set(nether, pos, gold, 3u32)
+    let near = try ctx.world_by_name(String("minecraft:overworld"))
+    told.push_str(match ctx.chunk_load(near, 400, 400) {
+        ok(there) => ", loads {there}",
+        err(refused) => ", loads {said(refused.code)}",
+    })
+    try ctx.log(LOG_LEVEL_INFO, told)
+}
+"#
+
 fn check(okay: bool, reason: String) {
     if not okay {
         panic("failed: {reason}")
@@ -1436,6 +1493,55 @@ fn left_alone(dir: String) {
     same_run(text_of(dir, "crowd-false.txt"), text_of(dir, "crowd-true.txt"), String("with no plugin and with one that changes nothing"))
 }
 
+// --- In the server scope ---------------------------------------------------------------------
+
+// A plugin whose calls run in the server scope reads and changes another world in the middle of a mob's
+// turn, and as a mob hits a player. No chunk loads for it then.
+fn abroad(dir: String) {
+    set_workers(case_workers())
+    let loads = if is_file(join(dir.copy(), "plugins/abroad.{native_ext()}")) { "unsupported" } else { "false" }
+    var tape = LiveInputs {}
+    let (vanilla, host) = load_vanilla_data_for(host_of("abroad", dir, join(dir.copy(), "abroad"), mut tape))
+    check(host.whole_world(), String("the plugin wasn't granted whole_world"))
+    let net = Net.new()!
+    var server = open_server(vanilla, net, RsaKey.generate(1024), join(dir, "abroad-world"), true)
+    server.install_plugins(host)
+    let port = server.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    let steve = rig.join("Steve")
+    let alex = rig.join("Alex")
+    for c in ["gamerule spawn_mobs false", "gamerule advance_time false", "gamerule random_tick_speed 0", "gamerule natural_health_regeneration false", "time set midnight", "difficulty normal", "gamemode creative Alex", "gamemode survival Steve", "execute in minecraft:the_nether run tp Alex 4.5 120 4.5"] { rig.console(String(c)) }
+    rig.tick_n(3)
+    rig.accept_pending(alex)
+    steve_to(mut rig, steve, 6.5, 17)
+    rig.tick_n(80)
+    for c in ["fill 0 120 0 15 124 15 minecraft:air", "fill 0 119 0 15 119 15 minecraft:stone", "summon pig 8.5 120 8.5 \{NoAI:1b,Silent:1b\}"] { rig.console("execute in minecraft:the_nether run {c}") }
+    rig.tick_n(2)
+    _ = heard(mut rig)
+
+    // In its own turn: the pig that burns, but not another's NBT.
+    stands(mut rig, "pig", 1, ",Fire:30s")
+    rig.tick_n(25)
+    let burnt = heard(mut rig)
+    check(burnt.len() >= 1 and burnt[0] == "pig in overworld 1 true read, there pig in the_nether 1 true unsupported, gold false, loads {loads}", "what's read as a pig burns: {burnt}")
+    passes(mut rig, "in minecraft:the_nether if block 6 120 6 minecraft:gold_block")
+    check(answer(mut rig, "execute in minecraft:the_nether positioned 8 120 8 run data get entity @e[type=pig,distance=..4,limit=1] active_effects").contains("minecraft:glowing"), String("the pig in the Nether doesn't glow"))
+    rig.console("kill @e[type=pig,x=0,y=-64,z=1,dx=12,dy=24,dz=0]")
+    rig.tick_n(25)
+    _ = heard(mut rig)
+
+    // As a zombie hits a player: both of them, and what's in the other world, as it is by now.
+    rig.console("summon zombie 5.3 -60 17.5 \{IsBaby:0b\}")
+    var struck = List<String>()
+    for _ in 0..200 {
+        rig.tick()
+        struck.extend(heard(mut rig))
+        if not struck.is_empty() { break }
+    }
+    check(struck.len() == 1 and struck[0] == "player in overworld 1 true read, by zombie in overworld 1 true read, there pig in the_nether 1 true read, gold true, loads {loads}", "what's read as a zombie hits: {struck}")
+    stopped(mut rig)
+}
+
 pub fn main() {
     if let dir = variable("CALCITE_HURTS_RECORD") {
         recorded(dir)
@@ -1443,6 +1549,10 @@ pub fn main() {
     }
     if let dir = variable("CALCITE_HURTS_REPLAY") {
         replayed(dir)
+        return
+    }
+    if let dir = variable("CALCITE_HURTS_ABROAD") {
+        abroad(dir)
         return
     }
     if let dir = variable("CALCITE_HURTS_SPLIT") {
@@ -1458,16 +1568,17 @@ pub fn main() {
     let prebuilt = variable("CALCITE_HURTS_FIXTURES")
     let publish = "CALCITE_BUILD_HURTS_FIXTURES"
     var seen = Map<String, List<String>>()
-    for runtime in fixture_runtimes(prebuilt.copy(), publish, ["ward", "witness"]) {
+    for runtime in fixture_runtimes(prebuilt.copy(), publish, ["ward", "witness", "abroad"]) {
         let built = temp_dir()!
         if let root = prebuilt {
             copy_dir_all(join(root, String(runtime)), join(built.copy(), "plugins"))!
         } else {
-            for (id, code) in [("ward", WARD), ("witness", WITNESS)] {
-                check(build_plugin(built.copy(), id, String(code), "\"events\", \"world_write\", \"providers\"", runtime == "wasm", "1.10"), "building {id} needs calx")
+            for (id, code, grants, api) in [("ward", WARD, "\"events\", \"world_write\", \"providers\"", "1.10"), ("witness", WITNESS, "\"events\", \"world_write\", \"providers\"", "1.10"), ("abroad", ABROAD, "\"events\", \"world_write\", \"whole_world\"", "1.20")] {
+                check(build_plugin(built.copy(), id, String(code), grants, runtime == "wasm", api), "building {id} needs calx")
             }
         }
         if published(built.copy(), publish, runtime) { continue }
+        run_child_on("plugin_entity_damage", "CALCITE_HURTS_ABROAD", just(built, "abroad"), 1)
         let dir = just(built, "ward")
         // On Wasmtime all of it has to come out as it did natively, so the split on 4 workers is
         // enough there.

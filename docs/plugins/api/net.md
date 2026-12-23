@@ -82,7 +82,7 @@ Sends a packet the plugin built to a connection.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 126 | 1.0 | region, global, net | `raw_packets` | `raw_packets` | protocol-pinned |
+| 126 | 1.0 | region, global, net, server | `raw_packets` | `raw_packets` | protocol-pinned |
 
 ```c
 int32_t calcite_v1_packet_send(uint64_t ctx, uint64_t connection, uint32_t state, uint32_t packet, const uint8_t* data_ptr, size_t data_len);
@@ -154,7 +154,7 @@ Sends a custom payload on a registered channel. In region and global calls, succ
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 130 | 1.0 | region, global, net | `modded_clients` | `modded_clients` | version-resilient |
+| 130 | 1.0 | region, global, net, server | `modded_clients` | `modded_clients` | version-resilient |
 
 ```c
 int32_t calcite_v1_custom_payload_send(uint64_t ctx, uint64_t connection, const uint8_t* channel_ptr, size_t channel_len, const uint8_t* payload_ptr, size_t payload_len);
@@ -233,7 +233,7 @@ Decides a login handled by an auth provider. In the provider call, use the conne
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 134 | 1.0 | net, global | `auth` | `providers` | version-resilient |
+| 134 | 1.0 | net, global, server | `auth` | `providers` | version-resilient |
 
 ```c
 int32_t calcite_v1_auth_complete(uint64_t ctx, uint64_t connection, uint32_t accept, const uint8_t* profile_ptr, size_t profile_len);
@@ -253,7 +253,7 @@ Turns one of the plugin's clientbound interceptions on or off for one connection
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 160 | 1.0 | global, region, net | `raw_packets` | `raw_packets` | protocol-pinned |
+| 160 | 1.0 | global, region, net, server | `raw_packets` | `raw_packets` | protocol-pinned |
 
 ```c
 int32_t calcite_v1_packet_intercept_for(uint64_t ctx, uint64_t subscription, uint64_t connection, uint32_t on);
@@ -312,7 +312,7 @@ Emits a raw protocol frame on a connection this plugin claimed with `connection_
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 208 | 1.3 | net, global | `raw_packets` | `raw_packets` | protocol-pinned |
+| 208 | 1.3 | net, global, server | `raw_packets` | `raw_packets` | protocol-pinned |
 
 ```c
 int32_t calcite_v1_frame_emit(uint64_t ctx, uint64_t connection, uint32_t direction, uint32_t packet, const uint8_t* data_ptr, size_t data_len);
@@ -333,7 +333,7 @@ Reads this plugin's private per-connection byte buffer stored on `connection`, o
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 209 | 1.3 | net, region, global | none | `core` | version-resilient |
+| 209 | 1.3 | net, region, global, server | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_connection_state_read(uint64_t ctx, uint64_t connection, uint8_t* out_ptr, size_t out_cap);
@@ -351,7 +351,7 @@ Stores this plugin's private per-connection byte buffer on `connection` (up to 2
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 210 | 1.3 | net, region, global | none | `core` | version-resilient |
+| 210 | 1.3 | net, region, global, server | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_connection_state_write(uint64_t ctx, uint64_t connection, const uint8_t* data_ptr, size_t data_len);
@@ -389,7 +389,7 @@ Returns metadata for `connection` as an unnamed binary NBT compound with `handle
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 212 | 1.3 | net, region, global | none | `core` | version-resilient |
+| 212 | 1.3 | net, region, global, server | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_connection_info(uint64_t ctx, uint64_t connection, uint8_t* out_ptr, size_t out_cap);
@@ -407,7 +407,7 @@ Cleanly disconnects `connection` with `reason`, sending the appropriate state di
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 213 | 1.3 | net, global | `raw_packets` | `core` | version-resilient |
+| 213 | 1.3 | net, global, server | `raw_packets` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_connection_disconnect(uint64_t ctx, uint64_t connection, const uint8_t* reason_ptr, size_t reason_len);
@@ -426,7 +426,7 @@ Activates AES-128-CFB8 transport encryption on a connection this plugin claimed 
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 214 | 1.3 | net, global | `raw_packets` | `raw_packets` | protocol-pinned |
+| 214 | 1.3 | net, global, server | `raw_packets` | `raw_packets` | protocol-pinned |
 
 ```c
 int32_t calcite_v1_connection_set_encryption(uint64_t ctx, uint64_t connection, const uint8_t* keys_ptr, size_t keys_len);
@@ -445,7 +445,7 @@ Sets zlib wire compression on a connection this plugin claimed with `connection_
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 215 | 1.3 | net, global | `raw_packets` | `raw_packets` | protocol-pinned |
+| 215 | 1.3 | net, global, server | `raw_packets` | `raw_packets` | protocol-pinned |
 
 ```c
 int32_t calcite_v1_connection_set_compression(uint64_t ctx, uint64_t connection, int32_t threshold);
@@ -464,7 +464,7 @@ Completes login for a connection this plugin claimed with `connection_translate`
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 216 | 1.3 | net, global | `raw_packets` | `raw_packets` | protocol-pinned |
+| 216 | 1.3 | net, global, server | `raw_packets` | `raw_packets` | protocol-pinned |
 
 ```c
 int32_t calcite_v1_connection_login_complete(uint64_t ctx, uint64_t connection, const uint8_t* profile_ptr, size_t profile_len);

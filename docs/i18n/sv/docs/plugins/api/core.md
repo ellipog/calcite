@@ -15,7 +15,7 @@ Värdens ABI-version. En plugin som byggts mot en senare minorversion kontroller
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 0 | 1.0 | region, global, worldgen, net, storage | ingen | `core` | versionstålig |
+| 0 | 1.0 | region, global, worldgen, net, storage, server | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_abi_version(uint64_t ctx, uint32_t* out);
@@ -29,7 +29,7 @@ Om den här värden tillhandahåller en funktion (`host.has(feature)`).
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 1 | 1.0 | region, global, worldgen, net, storage | ingen | `core` | versionstålig |
+| 1 | 1.0 | region, global, worldgen, net, storage, server | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_has_feature(uint64_t ctx, uint32_t feature);
@@ -47,7 +47,7 @@ Om den här pluginen har tilldelats en behörighet.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 2 | 1.0 | region, global, worldgen, net, storage | ingen | `core` | versionstålig |
+| 2 | 1.0 | region, global, worldgen, net, storage, server | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_has_capability(uint64_t ctx, uint32_t capability);
@@ -65,7 +65,7 @@ Varför det senaste anropet i det här anropet misslyckades, i ord, för loggar 
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 3 | 1.0 | region, global, worldgen, net, storage | ingen | `core` | versionstålig |
+| 3 | 1.0 | region, global, worldgen, net, storage, server | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_last_error(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
@@ -79,7 +79,7 @@ Skriver en rad till serverloggen under pluginens namn.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 4 | 1.0 | region, global, worldgen, net, storage | ingen | `core` | versionstålig |
+| 4 | 1.0 | region, global, worldgen, net, storage, server | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_log(uint64_t ctx, uint32_t level, const uint8_t* message_ptr, size_t message_len);
@@ -98,7 +98,7 @@ Pluginens id, från dess `plugin.toml`.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 5 | 1.0 | region, global, worldgen, net, storage | ingen | `core` | versionstålig |
+| 5 | 1.0 | region, global, worldgen, net, storage, server | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_plugin_id(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
@@ -112,7 +112,7 @@ Indata för det aktuella anropet från värden, som dess `CallKind` beskriver. I
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 6 | 1.0 | region, global, worldgen, net, storage | ingen | `core` | versionstålig |
+| 6 | 1.0 | region, global, worldgen, net, storage, server | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_invocation_input(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
@@ -126,7 +126,7 @@ Sätter utdata för det aktuella anropet från värden: resultatet av en leveran
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 7 | 1.0 | region, global, worldgen, net, storage | ingen | `core` | versionstålig |
+| 7 | 1.0 | region, global, worldgen, net, storage, server | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_invocation_output(uint64_t ctx, const uint8_t* data_ptr, size_t data_len);
@@ -144,7 +144,7 @@ Läser upp till `len` byte av en tillfällig buffert med början vid `offset`, f
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 8 | 1.0 | region, global, worldgen, net, storage | ingen | `core` | versionstålig |
+| 8 | 1.0 | region, global, worldgen, net, storage, server | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_scratch_read(uint64_t ctx, uint64_t buffer, uint64_t offset, uint32_t len, uint8_t* out_ptr, size_t out_cap);
@@ -164,7 +164,7 @@ Frigör en tillfällig buffert innan anropet slutar, vilket ändå skulle frigö
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 9 | 1.0 | region, global, worldgen, net, storage | ingen | `core` | versionstålig |
+| 9 | 1.0 | region, global, worldgen, net, storage, server | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_scratch_free(uint64_t ctx, uint64_t buffer);
@@ -182,10 +182,24 @@ Hela resultatet av det här anropets senaste anrop vars resultat av typen `str`,
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 135 | 1.0 | region, global, worldgen, net, storage | ingen | `core` | versionstålig |
+| 135 | 1.0 | region, global, worldgen, net, storage, server | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_take_result(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
 ```
 
 Resultat: `bytes`. De behållna resultatbytena.
+
+## plugin_limits
+
+Hur mycket minne och stack det här pluginet får använda här, vilket operatören kan ändra med `heap-mb`. Ett plugin som sköter sitt minne själv, som ett konverterat från Java, frågar när det laddas och säger till på sitt eget sätt när det tar slut, innan servern stoppar det.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 300 | 1.20 | region, global, worldgen, net, storage, server | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_plugin_limits(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+Resultat: [`layout:PluginLimits`](types.md#pluginlimits). Gränserna.

@@ -15,7 +15,7 @@ Lê a configuração do plugin no tick atual. O recarregamento entra em vigor na
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 88 | 1.0 | region, global, net | nenhuma | `core` | independente da versão do protocolo |
+| 88 | 1.0 | region, global, net, server | nenhuma | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_config_read(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
