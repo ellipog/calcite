@@ -1687,6 +1687,10 @@ pub const PART: str = ".part"
 /// key's own name or one of its folders'.
 pub const KEPT_PART: str = "#part"
 
+// How many times the last move of a recovery is tried again while another program holds the folder, a
+// quarter of a second apart: the server doesn't start without it. Any other move is tried again 4 times.
+const LAST_MOVE_TRIES: i32 = 20
+
 /// A recovery begun, as its marker has it (D2306).
 pub struct Attempt {
     /// The level it's for.
@@ -3244,6 +3248,8 @@ fn recover_restartable<S: RecoveryStores>(rescue: String, world: String, stamp: 
     if failed == none {
         for p in planned_files {
             if not p.differs {
+                // The start that was cut off may have written it, and the log's line has all that came back.
+                if resumed { count_file(mut done, p.target) }
                 continue
             }
             let file = file_in(world, p.key)
@@ -3271,13 +3277,7 @@ fn recover_restartable<S: RecoveryStores>(rescue: String, world: String, stamp: 
                 failed = some("{p.key} can't be written: {e}")
                 break
             }
-            match p.target {
-                Target.Level => done.levels += 1,
-                Target.Player(_) => done.players += 1,
-                Target.Saved => done.saved += 1,
-                Target.Plugin(_) => done.plugins += 1,
-                _ => done.progress += 1,
-            }
+            count_file(mut done, p.target)
         }
     }
     // The records, each that differs from the journal's written through its store, one a call,
@@ -3428,7 +3428,7 @@ fn recover_restartable<S: RecoveryStores>(rescue: String, world: String, stamp: 
     }
     if failed == none {
         stores.before_change()
-        if let err(e) = rename_recovering(recovering.copy(), kept.copy(), mut stores, true) {
+        if let err(e) = rename_held(recovering.copy(), kept.copy(), mut stores, LAST_MOVE_TRIES) {
             failed = some("{recovering} can't be moved to {kept}: {e}")
         }
     }
@@ -3440,6 +3440,17 @@ fn recover_restartable<S: RecoveryStores>(rescue: String, world: String, stamp: 
     prune_applied(rescue)
     lines.push(Entry.warn(log_rescue_recovered(loc, after_crash, done.players, done.levels, done.saved, done.progress, done.chunks, done.entities, done.plugins, tick, torn > 0, kept)))
     return Recovery.Done(done)
+}
+
+// Counts a file put back, `target`, for the log's line.
+fn count_file(done: mut Applied, target: Target) {
+    match target {
+        Target.Level => done.levels += 1,
+        Target.Player(_) => done.players += 1,
+        Target.Saved => done.saved += 1,
+        Target.Plugin(_) => done.plugins += 1,
+        _ => done.progress += 1,
+    }
 }
 
 // Each file the journal writes, in `order`, as `latest` has it and as the world holds it now:
@@ -3785,7 +3796,7 @@ fn end_attempt<S: RecoveryStores>(recovering: String, kept: String, stores: mut 
     // Moved aside first where it goes, so a crash as it's removed leaves only what the next start clears.
     let to = if copies { kept.copy() } else { part }
     stores.before_change()
-    if let err(e) = rename_recovering(recovering.copy(), to.copy(), mut stores, true) {
+    if let err(e) = rename_held(recovering.copy(), to.copy(), mut stores, LAST_MOVE_TRIES) {
         return some("{recovering} can't be moved to {to}: {e}")
     }
     if copies { forget(join(to, String(ATTEMPT))) } else { forget_dir(to) }
@@ -3811,11 +3822,13 @@ fn keep_once<S: RecoveryStores>(replaced: String, key: String, bytes: List<u8>, 
 }
 
 fn rename_recovering<S: RecoveryStores>(from: String, to: String, stores: mut S, restartable: bool) ! FsError {
-    if not restartable {
-        try rename_synced(from, to)
-        return
-    }
-    var left = if stores.retry_recovery_renames() { 4 } else { 0 }
+    if restartable { try rename_held(from, to, mut stores, 4) } else { try rename_synced(from, to) }
+}
+
+// Moves `from` to `to` for a recovery, and tries it again, `tries` times, where another program holds one
+// of them on Windows.
+fn rename_held<S: RecoveryStores>(from: String, to: String, stores: mut S, tries: i32) ! FsError {
+    var left = if stores.retry_recovery_renames() { tries } else { 0 }
     loop {
         match stores.rename_recovery(from.copy(), to.copy()) {
             ok => return,
