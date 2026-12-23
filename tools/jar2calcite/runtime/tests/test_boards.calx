@@ -1,0 +1,173 @@
+// Scoreboards against the stand-in host: a plugin's own board and what players see of it, and the
+// world's, which is read from the server and changed there.
+import code.{start}
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.board_parts
+import jrt.board_views
+import jrt.classes.{DISPLAY_SLOT, ILLEGAL_ARGUMENT_EXCEPTION, ILLEGAL_STATE_EXCEPTION, TEAM_OPTION, TEAM_OPTION_STATUS}
+import jrt.enums_bukkit.{known}
+import jrt.object.{text_of}
+import jrt.player_list
+import jrt.players.{player_ref}
+import jrt.plugins
+import jrt.scoreboards
+import jrt.text_tags.{json_tag}
+import jrt.vm.{Vm}
+import std.nbt.{Tag}
+
+fn main() {
+    own_board()
+    worlds_board()
+    list_texts()
+    println("boards: all passed")
+}
+
+fn server() -> Vm {
+    var vm = start()
+    vm.host.add_world("minecraft:overworld", -64, 384)
+    _ = vm.host.add_player("Ann", 1.5, 64.0, -2.5)
+    _ = vm.host.add_player("Bob", 10.0, 70.0, 10.0)
+    return vm
+}
+
+fn text(vm: mut Vm, s: str) -> Ref {
+    return vm.new_text(String(s))
+}
+
+fn shown(vm: mut Vm, o: Ref) -> String {
+    return if o == NULL { "null" } else { text_of(mut vm, o)! }
+}
+
+fn done(vm: mut Vm) -> List<String> {
+    let all = vm.host.done.copy()
+    vm.host.done.clear()
+    return all
+}
+
+fn throws(vm: mut Vm, got: Thrown, class: i32, message: str) {
+    let e = vm.caught(got)
+    let said = vm.text(vm.peek_r(e, 0))!
+    assert(vm.is_a(e, class) and said == message, "{vm.class_name(vm.class_at(e))}: {said}")
+}
+
+fn set_score(vm: mut Vm, objective: Ref, holder: str, to: i32) {
+    let name = text(mut vm, holder)
+    let score = board_parts.get_score(mut vm, objective, name)!
+    board_parts.set_score(mut vm, score, to)!
+}
+
+fn own_board() {
+    var vm = server()
+    let manager = scoreboards.manager(mut vm, NULL)
+    let board = scoreboards.fresh_board(mut vm, manager)
+    let ann_id = vm.host.players[0].id
+    let ann = player_ref(mut vm, ann_id)
+    let name = text(mut vm, "side")
+    let dummy = text(mut vm, "dummy")
+    let title = text(mut vm, "§aMine")
+    let side = scoreboards.register_text(mut vm, board, name, dummy, title)!
+    let err(twice) = scoreboards.register_plain(mut vm, board, name, dummy) else panic("twice")
+    throws(mut vm, twice, ILLEGAL_ARGUMENT_EXCEPTION, "An objective of name 'side' already exists")
+    let slot = known(mut vm, DISPLAY_SLOT, "SIDEBAR")
+    board_parts.set_display_slot(mut vm, side, slot)!
+    assert(board_parts.get_display_slot(mut vm, side)! == slot, "where it shows")
+    let title_now = board_parts.objective_title_text(mut vm, side)!
+    assert(shown(mut vm, title_now) == "§aMine", "its title: {shown(mut vm, title_now)}")
+    set_score(mut vm, side, "Kills", 3)
+    set_score(mut vm, side, "§1", 5)
+    // A line whose text is its team's, as most sidebars are drawn.
+    let line = text(mut vm, "line")
+    let team = scoreboards.register_team(mut vm, board, line)!
+    let entry = text(mut vm, "§1")
+    board_parts.add_entry(mut vm, team, entry)!
+    let prefix = text(mut vm, "Online: ")
+    let suffix = text(mut vm, "2")
+    board_parts.set_team_part_text(mut vm, "prefix", team, prefix)!
+    board_parts.set_team_part_text(mut vm, "suffix", team, suffix)!
+    assert(done(mut vm).is_empty(), "nobody sees it yet")
+
+    board_views.set_scoreboard(mut vm, ann, board)!
+    assert(board_views.get_scoreboard(mut vm, ann)! == board, "Ann has it")
+    vm.host.done.clear()
+    plugins.tick(mut vm)
+    let first = done(mut vm)
+    assert(first.len() == 2 and first[0].starts_with("hud board ") and first[0].contains("Online: ") and first[0].contains("score:5") and first[0].contains("Kills") and first[1].starts_with("show board ") and first[1].ends_with(" Ann"), "the sidebar: {first}")
+    assert(first[0].find("Online: ")! < first[0].find("Kills")!, "the highest score is first")
+    plugins.tick(mut vm)
+    assert(done(mut vm).is_empty(), "nothing's new")
+    // Many changes in a tick are shown once.
+    for n in 0..5 {
+        set_score(mut vm, side, "Kills", 10 + n)
+    }
+    plugins.tick(mut vm)
+    let second = done(mut vm)
+    assert(second.len() == 1 and second[0].contains("score:14"), "one change: {second}")
+    // A team with a player in it is shown as one.
+    let player = text(mut vm, "Bob")
+    board_parts.add_entry(mut vm, team, player)!
+    plugins.tick(mut vm)
+    let third = done(mut vm)
+    assert(third.len() == 2 and third[0].contains(" team line ") and third[0].contains("members:[Bob]") and third[1].starts_with("show board "), "a team: {third}")
+
+    board_parts.unregister_team(mut vm, team)!
+    let err(late) = board_parts.team_name(mut vm, team) else panic("it's gone")
+    throws(mut vm, late, ILLEGAL_STATE_EXCEPTION, "Unregistered scoreboard component")
+    let worlds = scoreboards.main_board(mut vm, manager)
+    board_views.set_scoreboard(mut vm, ann, worlds)!
+    let last = done(mut vm)
+    assert(last.len() == 2 and last.all(|l| l.ends_with(" gone")), "she sees none of it: {last}")
+}
+
+// NBT from JSON, for the world's saved board.
+fn saved(json: str) -> Tag {
+    return json_tag(String(json))
+}
+
+fn worlds_board() {
+    var vm = server()
+    vm.host.board = some(saved(#"{"text":"","Objectives":[{"Name":"kills","CriteriaName":"playerKillCount","DisplayName":"Kills"},{"Name":"hp","CriteriaName":"health","DisplayName":"HP","RenderType":"hearts"}],"PlayerScores":[{"Name":"Ann","Objective":"kills","Score":4}],"DisplaySlots":{"sidebar":"kills"},"Teams":[{"Name":"red","DisplayName":"Red","TeamColor":"red","Players":["Ann"],"NameTagVisibility":"hideForOtherTeams"}]}"#))
+    let manager = scoreboards.manager(mut vm, NULL)
+    let board = scoreboards.main_board(mut vm, manager)
+    let name = text(mut vm, "kills")
+    let kills = scoreboards.get_objective(mut vm, board, name)!
+    let ann = text(mut vm, "Ann")
+    let score = board_parts.get_score(mut vm, kills, ann)!
+    assert(board_parts.score_value(mut vm, score)! == 4 and board_parts.is_score_set(mut vm, score)!, "Ann's score")
+    let red = scoreboards.entry_team(mut vm, board, ann)!
+    let color = board_parts.team_chat_color(mut vm, red)!
+    let tags = known(mut vm, TEAM_OPTION, "NAME_TAG_VISIBILITY")
+    let others = known(mut vm, TEAM_OPTION_STATUS, "FOR_OTHER_TEAMS")
+    assert(shown(mut vm, color) == "§c" and board_parts.team_option(mut vm, red, tags)! == others, "her team")
+
+    board_parts.set_score(mut vm, score, 6)!
+    assert(board_parts.score_value(mut vm, score)! == 6, "it's changed at once")
+    let bob = text(mut vm, "Bob")
+    board_parts.add_entry(mut vm, red, bob)!
+    let all = done(mut vm)
+    assert(all.len() == 2 and all[0].starts_with("board \{op:score,holder:Ann,objective:kills,value:6") and all[1] == "board \{op:join,holder:Bob,name:red\}", "the server's told: {all}")
+    // The next call reads it again, and what the server has counts.
+    vm.host.call += 1
+    assert(board_parts.score_value(mut vm, score)! == 4, "read again")
+    let health = text(mut vm, "hp")
+    let hp = scoreboards.get_objective(mut vm, board, health)!
+    let held = board_parts.get_score(mut vm, hp, ann)!
+    let err(no) = board_parts.set_score(mut vm, held, 3) else panic("health is the game's")
+    throws(mut vm, no, ILLEGAL_STATE_EXCEPTION, "Cannot modify read-only score")
+}
+
+fn list_texts() {
+    var vm = server()
+    let ann_id = vm.host.players[0].id
+    let ann = player_ref(mut vm, ann_id)
+    let over = text(mut vm, "§aWelcome")
+    let under = text(mut vm, "2 online")
+    player_list.set_both(mut vm, ann, over, under)!
+    let first = done(mut vm)
+    assert(first.len() == 2 and first[0].starts_with("hud tab ") and first[0].contains("Welcome") and first[0].contains("2 online") and first[1].starts_with("show tab ") and first[1].ends_with(" Ann"), "both: {first}")
+    let now = text(mut vm, "3 online")
+    player_list.set_one(mut vm, "1", ann, now)!
+    let second = done(mut vm)
+    assert(second.len() == 1 and second[0].contains("Welcome") and second[0].contains("3 online"), "a new footer: {second}")
+    let shown_now = player_list.get_one_text(mut vm, "0", ann)!
+    assert(shown(mut vm, shown_now) == "§aWelcome", "the header")
+}

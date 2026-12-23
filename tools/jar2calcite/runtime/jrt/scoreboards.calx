@@ -1,0 +1,703 @@
+module jrt.scoreboards
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.boards.{Board, Edit, Goal, Points, Side}
+import jrt.chat.{COLOR_NAMES}
+import jrt.classes.{CRAFT_OBJECTIVE, CRAFT_SCORE, CRAFT_SCOREBOARD, CRAFT_SCOREBOARD_MANAGER, CRAFT_TEAM, HASH_MAP, ILLEGAL_ARGUMENT_EXCEPTION, ILLEGAL_STATE_EXCEPTION, LINKED_HASH_SET, SCOREBOARDS}
+import jrt.data.{Data}
+import jrt.game.{json_of, need}
+import jrt.legacy.{text_json}
+import jrt.object.{new_table, table_put}
+import jrt.players.{offline_named, uuid_of}
+import jrt.text_tags.{json_tag, tag_json}
+import jrt.vm.{Vm}
+import std.nbt.{Tag}
+
+// Scoreboards. The world's is the server's own, read again in each call that asks for it, and what a
+// plugin changes there is changed on the server. Any other board is the plugin's: who's given it sees its
+// sidebar, lists and teams as the server's virtual ones, brought up to date once a tick.
+
+// The places of what's kept: the world's board, each player's by their UUID, and the criteria by name.
+pub const MAIN: usize = 0
+pub const VIEWED: usize = 1
+pub const CRITERIA: usize = 2
+
+// The places of an objective and a team.
+const BOARD: usize = 0
+const NAME: usize = 1
+
+const SLOTS: [str; 3] = ["below_name", "list", "sidebar"]
+const VISIBILITY: [str; 4] = ["always", "never", "hideForOtherTeams", "hideForOwnTeam"]
+const COLLISION: [str; 4] = ["always", "never", "pushOtherTeams", "pushOwnTeam"]
+
+pub fn kept(vm: mut Vm) -> Ref {
+    let o = vm.single(SCOREBOARDS)
+    if vm.peek_r(o, MAIN) == NULL {
+        let main = new_board(mut vm, true)
+        vm.put_r(o, MAIN, main)
+        for at in [VIEWED, CRITERIA] {
+            let table = new_table(mut vm, HASH_MAP, false)
+            vm.put_r(o, at, table)
+        }
+    }
+    return o
+}
+
+fn new_board(vm: mut Vm, is_main: bool) -> Ref {
+    vm.boards_made += 1
+    let id = vm.boards_made
+    return vm.new_with(CRAFT_SCOREBOARD, Data.Board(Box(Board { is_main: is_main, id: id })))
+}
+
+//@ org/bukkit/Server.getScoreboardManager()Lorg/bukkit/scoreboard/ScoreboardManager;
+pub fn manager(vm: mut Vm, _this: Ref) -> Ref {
+    return vm.single(CRAFT_SCOREBOARD_MANAGER)
+}
+
+//@ org/bukkit/scoreboard/ScoreboardManager.getMainScoreboard()Lorg/bukkit/scoreboard/Scoreboard;
+pub fn main_board(vm: mut Vm, _this: Ref) -> Ref {
+    let o = kept(mut vm)
+    return vm.peek_r(o, MAIN)
+}
+
+//@ org/bukkit/scoreboard/ScoreboardManager.getNewScoreboard()Lorg/bukkit/scoreboard/Scoreboard;
+pub fn fresh_board(vm: mut Vm, _this: Ref) -> Ref {
+    _ = kept(mut vm)
+    return new_board(mut vm, false)
+}
+
+// Reading the world's.
+
+fn field(m: Tag, name: str) -> Tag {
+    if let Compound(all) = m {
+        if let t = all.find(name) {
+            return t.copy()
+        }
+    }
+    return Tag.End
+}
+
+fn some_of(t: Tag) -> List<Tag> {
+    return if let List(all) = t { all.copy() } else { [] }
+}
+
+fn place_in(names: [str; 4], name: String?) -> i32 {
+    let word = name else return 0
+    return if let at = names.position(|n| n == word) { i32.wrap(at) } else { 0 }
+}
+
+fn read_board(saved: Tag, id: i32, call: i64) -> Board {
+    var b = Board { is_main: true, id: id, read_at: call }
+    for o in some_of(field(saved, "Objectives")) {
+        let name = field(o, "Name").as_str() else continue
+        b.serials += 1
+        b.goals.insert(name.copy(), Goal {
+            name: name.copy(), criteria: field(o, "CriteriaName").as_str() ?? "dummy", title: tag_json(field(o, "DisplayName")) ?? "\"\"",
+            hearts: field(o, "RenderType").as_str() == some("hearts"), auto_update: field(o, "display_auto_update").as_bool() ?? false,
+            format: if let End = field(o, "format") { none } else { some(field(o, "format")) }, serial: name.java_hash(),
+        })
+    }
+    for s in some_of(field(saved, "PlayerScores")) {
+        let holder = field(s, "Name").as_str() else continue
+        let objective = field(s, "Objective").as_str() else continue
+        let read = Points {
+            value: i32.wrap(field(s, "Score").as_int() ?? 0), title: tag_json(field(s, "display")),
+            format: if let End = field(s, "format") { none } else { some(field(s, "format")) }, locked: field(s, "Locked").as_bool() ?? false,
+        }
+        if not b.scores.contains(holder) {
+            b.scores.insert(holder.copy(), LinkedMap())
+        }
+        if let held = mut b.scores.find(holder) {
+            held.insert(objective, read)
+        }
+    }
+    if let Compound(slots) = field(saved, "DisplaySlots") {
+        for (slot, shows) in slots {
+            if let name = shows.as_str() {
+                b.slots.insert(slot.copy(), name)
+            }
+        }
+    }
+    for t in some_of(field(saved, "Teams")) {
+        let name = field(t, "Name").as_str() else continue
+        b.serials += 1
+        let members = some_of(field(t, "Players")).map(|p| p.as_str() ?? "")
+        for m in members {
+            b.side_of.insert(m.copy(), name.copy())
+        }
+        let color = field(t, "TeamColor").as_str()
+        b.sides.insert(name.copy(), Side {
+            name: name.copy(), title: tag_json(field(t, "DisplayName")) ?? "\"\"", prefix: tag_json(field(t, "MemberNamePrefix")) ?? "\"\"",
+            suffix: tag_json(field(t, "MemberNameSuffix")) ?? "\"\"",
+            color: if let c = color { if let at = COLOR_NAMES.position(|n| n == c) { i32.wrap(at) } else { -1 } } else { -1 },
+            friendly_fire: field(t, "AllowFriendlyFire").as_bool() ?? true, sees_invisible: field(t, "SeeFriendlyInvisibles").as_bool() ?? true,
+            name_tags: place_in(VISIBILITY, field(t, "NameTagVisibility").as_str()), death_messages: place_in(VISIBILITY, field(t, "DeathMessageVisibility").as_str()),
+            collision: place_in(COLLISION, field(t, "CollisionRule").as_str()), members: members, serial: name.java_hash(),
+        })
+    }
+    return b
+}
+
+// Brings the world's board up to date, if that's the one and this is another call.
+pub fn refresh(vm: mut Vm, board: Ref) ! Thrown {
+    try vm.not_null(board)
+    let call = vm.host.call_number()
+    var id = 0
+    if let Board(b) = vm.objects[board.page()].value[board.slot()].data {
+        if not b.value.is_main or b.value.read_at == call {
+            return
+        }
+        id = b.value.id
+    }
+    let read = read_board(vm.host.board_read(), id, call)
+    vm.set_data(board, Data.Board(Box(read)))
+}
+
+// Looking.
+
+pub fn goal(vm: Vm, board: Ref, name: String) -> Goal? {
+    if let Board(b) = vm.objects[board.page()].value[board.slot()].data {
+        if let g = b.value.goals.find(name) {
+            return some(g.copy())
+        }
+    }
+    return none
+}
+
+pub fn side(vm: Vm, board: Ref, name: String) -> Side? {
+    if let Board(b) = vm.objects[board.page()].value[board.slot()].data {
+        if let s = b.value.sides.find(name) {
+            return some(s.copy())
+        }
+    }
+    return none
+}
+
+pub fn points(vm: Vm, board: Ref, holder: String, objective: String) -> Points? {
+    if let Board(b) = vm.objects[board.page()].value[board.slot()].data {
+        if let held = b.value.scores.find(holder) {
+            if let p = held.find(objective) {
+                return some(p.copy())
+            }
+        }
+    }
+    return none
+}
+
+fn goal_names(vm: Vm, board: Ref) -> List<String> {
+    var out: List<String> = []
+    if let Board(b) = vm.objects[board.page()].value[board.slot()].data {
+        for (name, _) in b.value.goals {
+            out.push(name.copy())
+        }
+    }
+    return out
+}
+
+fn side_names(vm: Vm, board: Ref) -> List<String> {
+    var out: List<String> = []
+    if let Board(b) = vm.objects[board.page()].value[board.slot()].data {
+        for (name, _) in b.value.sides {
+            out.push(name.copy())
+        }
+    }
+    return out
+}
+
+fn holders(vm: Vm, board: Ref) -> List<String> {
+    var out: List<String> = []
+    if let Board(b) = vm.objects[board.page()].value[board.slot()].data {
+        for (holder, held) in b.value.scores {
+            if held.len() > 0 {
+                out.push(holder.copy())
+            }
+        }
+        for (holder, _) in b.value.side_of {
+            if not out.contains(holder) {
+                out.push(holder.copy())
+            }
+        }
+    }
+    return out
+}
+
+pub fn slot_shows(vm: Vm, board: Ref, slot: String) -> String? {
+    if let Board(b) = vm.objects[board.page()].value[board.slot()].data {
+        if let name = b.value.slots.find(slot) {
+            return some(name.copy())
+        }
+    }
+    return none
+}
+
+pub fn side_name(vm: Vm, board: Ref, holder: String) -> String? {
+    if let Board(b) = vm.objects[board.page()].value[board.slot()].data {
+        if let name = b.value.side_of.find(holder) {
+            return some(name.copy())
+        }
+    }
+    return none
+}
+
+// Changing.
+
+fn op(name: str, fields: List<(str, Tag)>) -> Tag {
+    var out = LinkedMap<String, Tag>()
+    out.insert("op", Tag.String(String(name)))
+    for (f, t) in fields {
+        out.insert(String(f), t.copy())
+    }
+    return Tag.Compound(out)
+}
+
+fn yes_no(on: bool) -> Tag {
+    return Tag.Byte(if on { 1 } else { 0 })
+}
+
+fn change_of(e: Edit) -> Tag {
+    let nothing = Tag.Compound(LinkedMap())
+    return match e {
+        SetGoal(g) => op("objective", [("name", Tag.String(g.name.copy())), ("criteria", Tag.String(g.criteria.copy())), ("display_name", json_tag(g.title)), ("hearts", yes_no(g.hearts)), ("auto_update", yes_no(g.auto_update)), ("format", g.format.copy() ?? nothing)]),
+        DropGoal(name) => op("remove_objective", [("name", Tag.String(name.copy()))]),
+        SetPoints(holder, objective, p) => op("score", [("holder", Tag.String(holder.copy())), ("objective", Tag.String(objective.copy())), ("value", Tag.Int(p.value)), ("display_name", if let t = p.title { json_tag(t) } else { nothing.copy() }), ("format", p.format.copy() ?? nothing), ("locked", yes_no(p.locked))]),
+        Reset(holder, objective) => op("reset", [("holder", Tag.String(holder.copy())), ("objective", Tag.String(objective.copy() ?? ""))]),
+        Slot(slot, shows) => op("display", [("slot", Tag.String(slot.copy())), ("objective", Tag.String(shows.copy() ?? ""))]),
+        SetSide(s) => op("team", [
+            ("name", Tag.String(s.name.copy())), ("display_name", json_tag(s.title)), ("prefix", json_tag(s.prefix)), ("suffix", json_tag(s.suffix)), ("color", Tag.Int(s.color)),
+            ("friendly_fire", yes_no(s.friendly_fire)), ("see_friendly_invisibles", yes_no(s.sees_invisible)), ("name_tags", Tag.Int(s.name_tags)), ("death_messages", Tag.Int(s.death_messages)), ("collision", Tag.Int(s.collision)),
+        ]),
+        DropSide(name) => op("remove_team", [("name", Tag.String(name.copy()))]),
+        Join(holder, name) => op("join", [("holder", Tag.String(holder.copy())), ("name", Tag.String(name.copy()))]),
+        Leave(holder) => op("leave", [("holder", Tag.String(holder.copy()))]),
+    }
+}
+
+// Makes a change on a board, and on the server where it's the world's.
+pub fn edit(vm: mut Vm, board: Ref, e: Edit) {
+    var is_main = false
+    if let Board(b) = mut vm.objects[board.page()].value[board.slot()].data {
+        b.value.apply(e)
+        is_main = b.value.is_main
+    }
+    if is_main {
+        vm.host.board_change(change_of(e))
+    } else {
+        vm.boards_changed = true
+    }
+}
+
+fn next_serial(vm: mut Vm, board: Ref) -> i32 {
+    if let Board(b) = mut vm.objects[board.page()].value[board.slot()].data {
+        b.value.serials += 1
+        return b.value.serials
+    }
+    return 0
+}
+
+// Objects over them.
+
+fn objective_ref(vm: mut Vm, board: Ref, g: Goal) -> Ref {
+    let o = vm.new_object(CRAFT_OBJECTIVE)
+    vm.put_r(o, BOARD, board)
+    let name = vm.new_text(g.name.copy())
+    vm.put_r(o, NAME, name)
+    vm.put_i(o, 0, g.serial)
+    return o
+}
+
+fn team_ref(vm: mut Vm, board: Ref, s: Side) -> Ref {
+    let o = vm.new_object(CRAFT_TEAM)
+    vm.put_r(o, BOARD, board)
+    let name = vm.new_text(s.name.copy())
+    vm.put_r(o, NAME, name)
+    vm.put_i(o, 0, s.serial)
+    return o
+}
+
+fn gone(vm: mut Vm) -> Thrown {
+    return vm.raise(ILLEGAL_STATE_EXCEPTION, "Unregistered scoreboard component")
+}
+
+// The board an objective is on and what it is now, if it's still there.
+pub fn of_objective(vm: mut Vm, this: Ref) -> (Ref, Goal) ! Thrown {
+    let board = try vm.get_r(this, BOARD)
+    try refresh(mut vm, board)
+    let name = try vm.text(vm.peek_r(this, NAME))
+    if let g = goal(vm, board, name) {
+        if g.serial == vm.peek_i(this, 0) {
+            return (board, g)
+        }
+    }
+    fail gone(mut vm)
+}
+
+pub fn of_team(vm: mut Vm, this: Ref) -> (Ref, Side) ! Thrown {
+    let board = try vm.get_r(this, BOARD)
+    try refresh(mut vm, board)
+    let name = try vm.text(vm.peek_r(this, NAME))
+    if let s = side(vm, board, name) {
+        if s.serial == vm.peek_i(this, 0) {
+            return (board, s)
+        }
+    }
+    fail gone(mut vm)
+}
+
+fn set_of(vm: mut Vm, all: List<Ref>) -> Ref ! Thrown {
+    let out = new_table(mut vm, LINKED_HASH_SET, true)
+    for o in all {
+        _ = try table_put(mut vm, out, o, NULL)
+    }
+    return out
+}
+
+pub fn text_set(vm: mut Vm, all: List<String>) -> Ref ! Thrown {
+    var out: List<Ref> = []
+    for t in all {
+        out.push(vm.new_text(t.copy()))
+    }
+    return try set_of(mut vm, out)
+}
+
+/// Whose scores and team an entity's are: a player by their name, anything else by its UUID.
+pub fn entry_of(vm: Vm, entity: Ref) -> String ! Thrown {
+    try vm.not_null(entity)
+    let who = try uuid_of(vm, entity)
+    return vm.host.player_name(who) ?? who.text()
+}
+
+pub fn name_of_player(vm: mut Vm, player: Ref) -> String ! Thrown {
+    try need(mut vm, player, "OfflinePlayer cannot be null")
+    return try entry_of(vm, player)
+}
+
+pub fn entry_text(vm: mut Vm, entry: Ref) -> String ! Thrown {
+    try need(mut vm, entry, "Entry cannot be null")
+    return try vm.text(entry)
+}
+
+// `Scoreboard`.
+
+fn make_goal(vm: mut Vm, board: Ref, name: Ref, criteria: String, title: String?, hearts: bool?) -> Ref ! Thrown {
+    try refresh(mut vm, board)
+    try need(mut vm, name, "Objective name cannot be null")
+    let called = try vm.text(name)
+    if called.utf16_len() > 32767 {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "The name '{called}' is longer than the limit of 32767 characters")
+    }
+    if goal(vm, board, called) != none {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "An objective of name '{called}' already exists")
+    }
+    let shown = title.copy() ?? (try text_json(mut vm, called))
+    var serial = next_serial(mut vm, board)
+    if is_main_board(vm, board) {
+        serial = called.java_hash()
+    }
+    let made = Goal { name: called, criteria: criteria.copy(), title: shown, hearts: hearts ?? (criteria == "health"), serial: serial }
+    edit(mut vm, board, Edit.SetGoal(made.copy()))
+    return objective_ref(mut vm, board, made)
+}
+
+pub fn is_main_board(vm: Vm, board: Ref) -> bool {
+    return if let Board(b) = vm.objects[board.page()].value[board.slot()].data { b.value.is_main } else { false }
+}
+
+fn criteria_name(vm: mut Vm, criteria: Ref) -> String ! Thrown {
+    try need(mut vm, criteria, "Criteria cannot be null")
+    return try vm.text(try vm.get_r(criteria, 0))
+}
+
+fn criteria_text(vm: mut Vm, criteria: Ref) -> String ! Thrown {
+    try need(mut vm, criteria, "Criteria cannot be null")
+    return try vm.text(criteria)
+}
+
+pub fn title_text(vm: mut Vm, title: Ref) -> String ! Thrown {
+    try need(mut vm, title, "Display name cannot be null")
+    let text = try vm.text(title)
+    return try text_json(mut vm, text)
+}
+
+pub fn is_hearts(vm: mut Vm, kind: Ref) -> bool ! Thrown {
+    try need(mut vm, kind, "RenderType cannot be null")
+    return vm.peek_i(kind, 0) == 1
+}
+
+//@ org/bukkit/scoreboard/Scoreboard.registerNewObjective(Ljava/lang/String;Ljava/lang/String;)Lorg/bukkit/scoreboard/Objective;
+pub fn register_plain(vm: mut Vm, this: Ref, name: Ref, criteria: Ref) -> Ref ! Thrown {
+    let c = try criteria_text(mut vm, criteria)
+    return try make_goal(mut vm, this, name, c, none, none)
+}
+
+//@ org/bukkit/scoreboard/Scoreboard.registerNewObjective(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)Lorg/bukkit/scoreboard/Objective;
+pub fn register_text(vm: mut Vm, this: Ref, name: Ref, criteria: Ref, title: Ref) -> Ref ! Thrown {
+    let c = try criteria_text(mut vm, criteria)
+    let t = try title_text(mut vm, title)
+    return try make_goal(mut vm, this, name, c, some(t), none)
+}
+
+//@ org/bukkit/scoreboard/Scoreboard.registerNewObjective(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Lorg/bukkit/scoreboard/RenderType;)Lorg/bukkit/scoreboard/Objective;
+pub fn register_text_as(vm: mut Vm, this: Ref, name: Ref, criteria: Ref, title: Ref, kind: Ref) -> Ref ! Thrown {
+    let c = try criteria_text(mut vm, criteria)
+    let t = try title_text(mut vm, title)
+    let hearts = try is_hearts(mut vm, kind)
+    return try make_goal(mut vm, this, name, c, some(t), some(hearts))
+}
+
+//@ org/bukkit/scoreboard/Scoreboard.registerNewObjective(Ljava/lang/String;Ljava/lang/String;Lnet/kyori/adventure/text/Component;)Lorg/bukkit/scoreboard/Objective;
+pub fn register_component(vm: mut Vm, this: Ref, name: Ref, criteria: Ref, title: Ref) -> Ref ! Thrown {
+    let c = try criteria_text(mut vm, criteria)
+    let t = (try json_of(vm, title)) ?? "\"\""
+    return try make_goal(mut vm, this, name, c, some(t), none)
+}
+
+//@ org/bukkit/scoreboard/Scoreboard.registerNewObjective(Ljava/lang/String;Ljava/lang/String;Lnet/kyori/adventure/text/Component;Lorg/bukkit/scoreboard/RenderType;)Lorg/bukkit/scoreboard/Objective;
+pub fn register_component_as(vm: mut Vm, this: Ref, name: Ref, criteria: Ref, title: Ref, kind: Ref) -> Ref ! Thrown {
+    let c = try criteria_text(mut vm, criteria)
+    let t = (try json_of(vm, title)) ?? "\"\""
+    let hearts = try is_hearts(mut vm, kind)
+    return try make_goal(mut vm, this, name, c, some(t), some(hearts))
+}
+
+//@ org/bukkit/scoreboard/Scoreboard.registerNewObjective(Ljava/lang/String;Lorg/bukkit/scoreboard/Criteria;Ljava/lang/String;)Lorg/bukkit/scoreboard/Objective;
+pub fn register_criteria_text(vm: mut Vm, this: Ref, name: Ref, criteria: Ref, title: Ref) -> Ref ! Thrown {
+    let c = try criteria_name(mut vm, criteria)
+    let t = try title_text(mut vm, title)
+    return try make_goal(mut vm, this, name, c, some(t), none)
+}
+
+//@ org/bukkit/scoreboard/Scoreboard.registerNewObjective(Ljava/lang/String;Lorg/bukkit/scoreboard/Criteria;Ljava/lang/String;Lorg/bukkit/scoreboard/RenderType;)Lorg/bukkit/scoreboard/Objective;
+pub fn register_criteria_text_as(vm: mut Vm, this: Ref, name: Ref, criteria: Ref, title: Ref, kind: Ref) -> Ref ! Thrown {
+    let c = try criteria_name(mut vm, criteria)
+    let t = try title_text(mut vm, title)
+    let hearts = try is_hearts(mut vm, kind)
+    return try make_goal(mut vm, this, name, c, some(t), some(hearts))
+}
+
+//@ org/bukkit/scoreboard/Scoreboard.registerNewObjective(Ljava/lang/String;Lorg/bukkit/scoreboard/Criteria;Lnet/kyori/adventure/text/Component;)Lorg/bukkit/scoreboard/Objective;
+pub fn register_criteria(vm: mut Vm, this: Ref, name: Ref, criteria: Ref, title: Ref) -> Ref ! Thrown {
+    let c = try criteria_name(mut vm, criteria)
+    let t = (try json_of(vm, title)) ?? "\"\""
+    return try make_goal(mut vm, this, name, c, some(t), none)
+}
+
+//@ org/bukkit/scoreboard/Scoreboard.registerNewObjective(Ljava/lang/String;Lorg/bukkit/scoreboard/Criteria;Lnet/kyori/adventure/text/Component;Lorg/bukkit/scoreboard/RenderType;)Lorg/bukkit/scoreboard/Objective;
+pub fn register_criteria_as(vm: mut Vm, this: Ref, name: Ref, criteria: Ref, title: Ref, kind: Ref) -> Ref ! Thrown {
+    let c = try criteria_name(mut vm, criteria)
+    let t = (try json_of(vm, title)) ?? "\"\""
+    let hearts = try is_hearts(mut vm, kind)
+    return try make_goal(mut vm, this, name, c, some(t), some(hearts))
+}
+
+//@ org/bukkit/scoreboard/Scoreboard.getObjective(Ljava/lang/String;)Lorg/bukkit/scoreboard/Objective;
+pub fn get_objective(vm: mut Vm, this: Ref, name: Ref) -> Ref ! Thrown {
+    try refresh(mut vm, this)
+    try need(mut vm, name, "Objective name cannot be null")
+    let g = goal(vm, this, try vm.text(name)) else return NULL
+    return objective_ref(mut vm, this, g)
+}
+
+//@ org/bukkit/scoreboard/Scoreboard.getObjectives()Ljava/util/Set;
+pub fn get_objectives(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    return try objectives_by(mut vm, this, none)
+}
+
+fn objectives_by(vm: mut Vm, this: Ref, criteria: String?) -> Ref ! Thrown {
+    try refresh(mut vm, this)
+    var out: List<Ref> = []
+    for name in goal_names(vm, this) {
+        let g = goal(vm, this, name) else continue
+        if criteria == none or criteria == some(g.criteria.copy()) {
+            out.push(objective_ref(mut vm, this, g))
+        }
+    }
+    return try set_of(mut vm, out)
+}
+
+//@ org/bukkit/scoreboard/Scoreboard.getObjectivesByCriteria(Ljava/lang/String;)Ljava/util/Set;
+pub fn objectives_by_text(vm: mut Vm, this: Ref, criteria: Ref) -> Ref ! Thrown {
+    let c = try criteria_text(mut vm, criteria)
+    return try objectives_by(mut vm, this, some(c))
+}
+
+//@ org/bukkit/scoreboard/Scoreboard.getObjectivesByCriteria(Lorg/bukkit/scoreboard/Criteria;)Ljava/util/Set;
+pub fn objectives_by_criteria(vm: mut Vm, this: Ref, criteria: Ref) -> Ref ! Thrown {
+    let c = try criteria_name(mut vm, criteria)
+    return try objectives_by(mut vm, this, some(c))
+}
+
+// A `DisplaySlot` as the server names it.
+pub fn slot_text(vm: mut Vm, slot: Ref) -> String ! Thrown {
+    try need(mut vm, slot, "Display slot cannot be null")
+    let at = usize.wrap(vm.peek_i(slot, 0))
+    return if at < 3 { String(SLOTS[at]) } else { "sidebar.team.{COLOR_NAMES[at - 3]}" }
+}
+
+//@ org/bukkit/scoreboard/DisplaySlot.getId()Ljava/lang/String;
+pub fn slot_id(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    let text = try slot_text(mut vm, this)
+    return vm.new_text(text)
+}
+
+//@ org/bukkit/scoreboard/Scoreboard.getObjective(Lorg/bukkit/scoreboard/DisplaySlot;)Lorg/bukkit/scoreboard/Objective;
+pub fn objective_in(vm: mut Vm, this: Ref, slot: Ref) -> Ref ! Thrown {
+    try refresh(mut vm, this)
+    let name = slot_shows(vm, this, try slot_text(mut vm, slot)) else return NULL
+    let g = goal(vm, this, name) else return NULL
+    return objective_ref(mut vm, this, g)
+}
+
+//@ org/bukkit/scoreboard/Scoreboard.clearSlot(Lorg/bukkit/scoreboard/DisplaySlot;)V
+pub fn clear_slot(vm: mut Vm, this: Ref, slot: Ref) ! Thrown {
+    try refresh(mut vm, this)
+    let name = try slot_text(mut vm, slot)
+    if slot_shows(vm, this, name) != none {
+        edit(mut vm, this, Edit.Slot(name, none))
+    }
+}
+
+fn scores_of(vm: mut Vm, this: Ref, holder: String) -> Ref ! Thrown {
+    try refresh(mut vm, this)
+    var out: List<Ref> = []
+    for name in goal_names(vm, this) {
+        let g = goal(vm, this, name) else continue
+        let o = objective_ref(mut vm, this, g)
+        out.push(score_ref(mut vm, o, holder))
+    }
+    return try set_of(mut vm, out)
+}
+
+//@ org/bukkit/scoreboard/Scoreboard.getScores(Ljava/lang/String;)Ljava/util/Set;
+pub fn get_scores(vm: mut Vm, this: Ref, entry: Ref) -> Ref ! Thrown {
+    let holder = try entry_text(mut vm, entry)
+    return try scores_of(mut vm, this, holder)
+}
+
+//@ org/bukkit/scoreboard/Scoreboard.getScores(Lorg/bukkit/OfflinePlayer;)Ljava/util/Set;
+pub fn get_scores_player(vm: mut Vm, this: Ref, player: Ref) -> Ref ! Thrown {
+    let holder = try name_of_player(mut vm, player)
+    return try scores_of(mut vm, this, holder)
+}
+
+//@ org/bukkit/scoreboard/Scoreboard.getScoresFor(Lorg/bukkit/entity/Entity;)Ljava/util/Set;
+pub fn get_scores_for(vm: mut Vm, this: Ref, entity: Ref) -> Ref ! Thrown {
+    let holder = try entry_of(vm, entity)
+    return try scores_of(mut vm, this, holder)
+}
+
+fn reset(vm: mut Vm, this: Ref, holder: String) ! Thrown {
+    try refresh(mut vm, this)
+    edit(mut vm, this, Edit.Reset(holder.copy(), none))
+}
+
+//@ org/bukkit/scoreboard/Scoreboard.resetScores(Ljava/lang/String;)V
+pub fn reset_scores(vm: mut Vm, this: Ref, entry: Ref) ! Thrown {
+    let holder = try entry_text(mut vm, entry)
+    try reset(mut vm, this, holder)
+}
+
+//@ org/bukkit/scoreboard/Scoreboard.resetScores(Lorg/bukkit/OfflinePlayer;)V
+pub fn reset_scores_player(vm: mut Vm, this: Ref, player: Ref) ! Thrown {
+    let holder = try name_of_player(mut vm, player)
+    try reset(mut vm, this, holder)
+}
+
+//@ org/bukkit/scoreboard/Scoreboard.resetScoresFor(Lorg/bukkit/entity/Entity;)V
+pub fn reset_scores_for(vm: mut Vm, this: Ref, entity: Ref) ! Thrown {
+    let holder = try entry_of(vm, entity)
+    try reset(mut vm, this, holder)
+}
+
+//@ org/bukkit/scoreboard/Scoreboard.getEntries()Ljava/util/Set;
+pub fn get_entries(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try refresh(mut vm, this)
+    let all = holders(vm, this)
+    return try text_set(mut vm, all)
+}
+
+//@ org/bukkit/scoreboard/Scoreboard.getPlayers()Ljava/util/Set;
+pub fn get_players(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try refresh(mut vm, this)
+    let all = holders(vm, this)
+    return try players_of(mut vm, all)
+}
+
+pub fn players_of(vm: mut Vm, names: List<String>) -> Ref ! Thrown {
+    var out: List<Ref> = []
+    for name in names {
+        out.push(offline_named(mut vm, name))
+    }
+    return try set_of(mut vm, out)
+}
+
+//@ org/bukkit/scoreboard/Scoreboard.registerNewTeam(Ljava/lang/String;)Lorg/bukkit/scoreboard/Team;
+pub fn register_team(vm: mut Vm, this: Ref, name: Ref) -> Ref ! Thrown {
+    try refresh(mut vm, this)
+    try need(mut vm, name, "Team name cannot be null")
+    let called = try vm.text(name)
+    if side(vm, this, called) != none {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Team name '{called}' is already in use")
+    }
+    var serial = next_serial(mut vm, this)
+    if is_main_board(vm, this) {
+        serial = called.java_hash()
+    }
+    let title = try text_json(mut vm, called)
+    let made = Side { name: called, title: title, serial: serial }
+    edit(mut vm, this, Edit.SetSide(made.copy()))
+    return team_ref(mut vm, this, made)
+}
+
+//@ org/bukkit/scoreboard/Scoreboard.getTeam(Ljava/lang/String;)Lorg/bukkit/scoreboard/Team;
+pub fn get_team(vm: mut Vm, this: Ref, name: Ref) -> Ref ! Thrown {
+    try refresh(mut vm, this)
+    try need(mut vm, name, "Team name cannot be null")
+    let s = side(vm, this, try vm.text(name)) else return NULL
+    return team_ref(mut vm, this, s)
+}
+
+//@ org/bukkit/scoreboard/Scoreboard.getTeams()Ljava/util/Set;
+pub fn get_teams(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try refresh(mut vm, this)
+    var out: List<Ref> = []
+    for name in side_names(vm, this) {
+        let s = side(vm, this, name) else continue
+        out.push(team_ref(mut vm, this, s))
+    }
+    return try set_of(mut vm, out)
+}
+
+fn team_of(vm: mut Vm, this: Ref, holder: String) -> Ref ! Thrown {
+    try refresh(mut vm, this)
+    let name = side_name(vm, this, holder) else return NULL
+    let s = side(vm, this, name) else return NULL
+    return team_ref(mut vm, this, s)
+}
+
+//@ org/bukkit/scoreboard/Scoreboard.getEntryTeam(Ljava/lang/String;)Lorg/bukkit/scoreboard/Team;
+pub fn entry_team(vm: mut Vm, this: Ref, entry: Ref) -> Ref ! Thrown {
+    let holder = try entry_text(mut vm, entry)
+    return try team_of(mut vm, this, holder)
+}
+
+//@ org/bukkit/scoreboard/Scoreboard.getPlayerTeam(Lorg/bukkit/OfflinePlayer;)Lorg/bukkit/scoreboard/Team;
+pub fn player_team(vm: mut Vm, this: Ref, player: Ref) -> Ref ! Thrown {
+    let holder = try name_of_player(mut vm, player)
+    return try team_of(mut vm, this, holder)
+}
+
+//@ org/bukkit/scoreboard/Scoreboard.getEntityTeam(Lorg/bukkit/entity/Entity;)Lorg/bukkit/scoreboard/Team;
+pub fn entity_team(vm: mut Vm, this: Ref, entity: Ref) -> Ref ! Thrown {
+    let holder = try entry_of(vm, entity)
+    return try team_of(mut vm, this, holder)
+}
+
+/// Somebody's score of an objective, which is there to set whether they have one or not.
+pub fn score_ref(vm: mut Vm, objective: Ref, holder: String) -> Ref {
+    let o = vm.new_object(CRAFT_SCORE)
+    vm.put_r(o, 0, objective)
+    let text = vm.new_text(holder.copy())
+    vm.put_r(o, 1, text)
+    return o
+}

@@ -1,0 +1,793 @@
+module jrt.conversations
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.boxes.{double_box, float_box, int_box, long_box}
+import jrt.classes.{CONVERSATION, CONVERSATIONS, CONVERSATION_ABANDONED_EVENT, CONVERSATION_CONTEXT, CONVERSATION_STATE, CRAFT_PLAYER, EXACT_MATCH_CONVERSATION_CANCELLER, HASH_MAP, INACTIVITY_CONVERSATION_CANCELLER, MANUALLY_ABANDONED_CONVERSATION_CANCELLER, NOT_PLAYER_PROMPT, NULL_CONVERSATION_PREFIX}
+import jrt.enums_bukkit.{constant_at}
+import jrt.game.{listed, log_thrown, set_listed}
+import jrt.object.{new_table, table_entries, table_get, table_put}
+import jrt.outside.{Uuid}
+import jrt.players.{is_here, online_or_null, send_text, uuid_of}
+import jrt.regex.{compile, matcher, matches}
+import jrt.vm.{Vm}
+
+// Bukkit's conversations: a plugin asks a player something in chat, and what they write next is the answer
+// and no chat message. A player can have several, and answers the one that began first.
+
+// The places of a Conversation.
+const FIRST: usize = 0
+const CURRENT: usize = 1
+const CONTEXT: usize = 2
+const PREFIX: usize = 3
+const CANCELLERS: usize = 4
+const LISTENERS: usize = 5
+const STATE: usize = 0
+const MODAL: usize = 1
+const ECHO: usize = 2
+const ANSWERED: usize = 3
+// Its states, after 0 for one that hasn't begun.
+const STARTED: i32 = 1
+const ABANDONED: i32 = 2
+// The places of a ConversationFactory that a Conversation hasn't got.
+const PLUGIN: usize = 0
+const FACTORY_FIRST: usize = 1
+const DATA: usize = 2
+const FOR_PLAYERS_ONLY: usize = 6
+
+fn kept(vm: mut Vm) -> Ref {
+    let o = vm.single(CONVERSATIONS)
+    if vm.peek_r(o, 0) == NULL {
+        let all = vm.new_list([])
+        vm.put_r(o, 0, all)
+        vm.tickers.push(look_after)
+        vm.hear_answer = some(answer)
+    }
+    return vm.peek_r(o, 0)
+}
+
+// The one `who` is having, if they are.
+fn with(vm: mut Vm, who: Uuid) -> Ref {
+    let all = kept(mut vm)
+    for c in listed(vm, all) {
+        if is_with(vm, c, who) {
+            return c
+        }
+    }
+    return NULL
+}
+
+fn whom(vm: Vm, conversation: Ref) -> Ref {
+    return vm.peek_r(vm.peek_r(conversation, CONTEXT), 1)
+}
+
+fn is_with(vm: Vm, conversation: Ref, who: Uuid) -> bool {
+    let them = whom(vm, conversation)
+    if not vm.is_a(them, CRAFT_PLAYER) {
+        return false
+    }
+    let ok(id) = uuid_of(vm, them) else return false
+    return id.most == who.most and id.least == who.least
+}
+
+// Those who are told nothing but what the conversation says.
+fn note_modal(vm: mut Vm) {
+    let all = kept(mut vm)
+    var out: List<Uuid> = []
+    for c in listed(vm, all) {
+        // The console can have one too, and hears everything all the same.
+        if vm.peek_i(c, MODAL) != 0 and vm.is_a(whom(vm, c), CRAFT_PLAYER) {
+            if let ok(who) = uuid_of(vm, whom(vm, c)) {
+                out.push(who)
+            }
+        }
+    }
+    vm.in_conversation = out
+}
+
+// Once a tick: those who left, and those who take too long.
+fn look_after(vm: mut Vm) {
+    let all = kept(mut vm)
+    for c in listed(vm, all) {
+        let them = whom(vm, c)
+        var ends = NULL
+        if vm.is_a(them, CRAFT_PLAYER) {
+            if let ok(here) = is_here(vm, them) {
+                if not here {
+                    ends = vm.new_object(MANUALLY_ABANDONED_CONVERSATION_CANCELLER)
+                }
+            }
+        }
+        if ends == NULL {
+            let limits = vm.peek_r(c, CANCELLERS)
+            for canceller in listed(vm, limits) {
+                if vm.is_a(canceller, INACTIVITY_CONVERSATION_CANCELLER) and vm.host.now_millis() - vm.peek_l(c, ANSWERED) >= i64(vm.peek_i(canceller, 0)) * 1000 {
+                    ends = canceller
+                    break
+                }
+            }
+        }
+        if ends != NULL {
+            if let err(why) = end(mut vm, c, ends) {
+                log_thrown(mut vm, "ERROR", "Could not end a conversation", why)
+            }
+        }
+    }
+}
+
+// What a player wrote, if somebody's waiting for it.
+fn answer(vm: mut Vm, who: Uuid, said: String) -> bool {
+    let c = with(mut vm, who)
+    if c == NULL {
+        return false
+    }
+    let input = vm.new_text(said.copy())
+    if let err(why) = accept(mut vm, c, input) {
+        log_thrown(mut vm, "ERROR", "Could not take the answer in a conversation", why)
+    }
+    return true
+}
+
+fn say(vm: mut Vm, c: Ref, text: String) ! Thrown {
+    let context = vm.peek_r(c, CONTEXT)
+    let how = vm.peek_r(c, PREFIX)
+    let prefix = try (vm.hooks.conversation_prefix)(mut vm, how, context)
+    let before = if prefix == NULL { String("null") } else { try vm.text(prefix) }
+    let them = whom(vm, c)
+    try send_text(mut vm, them, "{before}{text}")
+}
+
+// `Conversation`.
+
+//@ org/bukkit/conversations/Conversation.<init>(Lorg/bukkit/plugin/Plugin;Lorg/bukkit/conversations/Conversable;Lorg/bukkit/conversations/Prompt;)V
+pub fn init_conversation(vm: mut Vm, this: Ref, plugin: Ref, them: Ref, first: Ref) ! Thrown {
+    try init_with_data(mut vm, this, plugin, them, first, NULL)
+}
+
+//@ org/bukkit/conversations/Conversation.<init>(Lorg/bukkit/plugin/Plugin;Lorg/bukkit/conversations/Conversable;Lorg/bukkit/conversations/Prompt;Ljava/util/Map;)V
+pub fn init_with_data(vm: mut Vm, this: Ref, plugin: Ref, them: Ref, first: Ref, data: Ref) ! Thrown {
+    let context = vm.new_object(CONVERSATION_CONTEXT)
+    let mine_now = new_table(mut vm, HASH_MAP, false)
+    if data != NULL {
+        for (key, value) in try table_entries(vm, data) {
+            _ = try table_put(mut vm, mine_now, key, value)
+        }
+    }
+    try init_context(mut vm, context, plugin, them, mine_now)
+    vm.put_r(this, FIRST, first)
+    vm.put_r(this, CONTEXT, context)
+    let prefix = vm.new_object(NULL_CONVERSATION_PREFIX)
+    vm.put_r(this, PREFIX, prefix)
+    for at in [CANCELLERS, LISTENERS] {
+        let all = vm.new_list([])
+        vm.put_r(this, at, all)
+    }
+    vm.put_i(this, MODAL, 1)
+    vm.put_i(this, ECHO, 1)
+}
+
+//@ org/bukkit/conversations/Conversation.getForWhom()Lorg/bukkit/conversations/Conversable;
+pub fn for_whom(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(try vm.get_r(this, CONTEXT), 1)
+}
+
+//@ org/bukkit/conversations/Conversation.getContext()Lorg/bukkit/conversations/ConversationContext;
+pub fn get_context(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, CONTEXT)
+}
+
+//@ org/bukkit/conversations/Conversation.getPrefix()Lorg/bukkit/conversations/ConversationPrefix;
+pub fn get_prefix(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, PREFIX)
+}
+
+//@ org/bukkit/conversations/Conversation.getCancellers()Ljava/util/List;
+pub fn get_cancellers(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, CANCELLERS)
+}
+
+//@ org/bukkit/conversations/Conversation.isModal()Z
+pub fn is_modal(vm: Vm, this: Ref) -> bool ! Thrown {
+    return (try vm.get_i(this, MODAL)) != 0
+}
+
+//@ org/bukkit/conversations/Conversation.isLocalEchoEnabled()Z
+pub fn is_echoing(vm: Vm, this: Ref) -> bool ! Thrown {
+    return (try vm.get_i(this, ECHO)) != 0
+}
+
+//@ org/bukkit/conversations/Conversation.setLocalEchoEnabled(Z)V
+pub fn set_echo(vm: mut Vm, this: Ref, on: bool) ! Thrown {
+    try vm.not_null(this)
+    vm.put_i(this, ECHO, if on { 1 } else { 0 })
+}
+
+//@ org/bukkit/conversations/Conversation.getState()Lorg/bukkit/conversations/Conversation$ConversationState;
+pub fn get_state(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let at = try vm.get_i(this, STATE)
+    return constant_at(mut vm, CONVERSATION_STATE, at)
+}
+
+//@ org/bukkit/conversations/Conversation.addConversationAbandonedListener(Lorg/bukkit/conversations/ConversationAbandonedListener;)V
+pub fn add_listener(vm: mut Vm, this: Ref, listener: Ref) ! Thrown {
+    let list = try vm.get_r(this, LISTENERS)
+    var all = listed(vm, list)
+    all.push(listener)
+    set_listed(mut vm, list, all)
+}
+
+//@ org/bukkit/conversations/Conversation.removeConversationAbandonedListener(Lorg/bukkit/conversations/ConversationAbandonedListener;)V
+pub fn remove_listener(vm: mut Vm, this: Ref, listener: Ref) ! Thrown {
+    let list = try vm.get_r(this, LISTENERS)
+    var all = listed(vm, list)
+    if let at = all.position(|l| l == listener) {
+        _ = all.remove(at)
+    }
+    set_listed(mut vm, list, all)
+}
+
+//@ org/bukkit/conversations/Conversation.begin()V
+pub fn begin(vm: mut Vm, this: Ref) ! Thrown {
+    if (try vm.get_r(this, CURRENT)) != NULL {
+        return
+    }
+    let first = vm.peek_r(this, FIRST)
+    vm.put_r(this, CURRENT, first)
+    vm.put_i(this, STATE, STARTED)
+    let them = whom(vm, this)
+    _ = try begin_with(mut vm, them, this)
+}
+
+/// Whether it could begin, and doesn't wait for another to end.
+//@ org/bukkit/conversations/Conversable.beginConversation(Lorg/bukkit/conversations/Conversation;)Z
+pub fn begin_with(vm: mut Vm, _this: Ref, conversation: Ref) -> bool ! Thrown {
+    try vm.not_null(conversation)
+    let list = kept(mut vm)
+    var all = listed(vm, list)
+    if all.contains(conversation) {
+        return true
+    }
+    let is_first = not all.any(|c| whom(vm, c) == whom(vm, conversation))
+    all.push(conversation)
+    set_listed(mut vm, list, all)
+    let now = vm.host.now_millis()
+    vm.put_l(conversation, ANSWERED, now)
+    note_modal(mut vm)
+    if is_first {
+        try show_next(mut vm, conversation)
+    }
+    return is_first
+}
+
+//@ org/bukkit/conversations/Conversation.outputNextPrompt()V
+pub fn show_next(vm: mut Vm, this: Ref) ! Thrown {
+    try vm.not_null(this)
+    // One that waits for no answer goes on to the next, and a plugin may make it one that never ends.
+    var left = 1000
+    loop {
+        let prompt = vm.peek_r(this, CURRENT)
+        if prompt == NULL {
+            try end(mut vm, this, NULL)
+            return
+        }
+        let context = vm.peek_r(this, CONTEXT)
+        let text = try (vm.hooks.prompt_text)(mut vm, prompt, context)
+        let shown = if text == NULL { String("null") } else { try vm.text(text) }
+        try say(mut vm, this, shown)
+        if (try (vm.hooks.prompt_waits)(mut vm, prompt, context)) != 0 or left == 0 {
+            return
+        }
+        left -= 1
+        let next = try (vm.hooks.prompt_answer)(mut vm, prompt, context, NULL)
+        if vm.peek_i(this, STATE) == ABANDONED {
+            return
+        }
+        vm.put_r(this, CURRENT, next)
+    }
+}
+
+//@ org/bukkit/conversations/Conversation.acceptInput(Ljava/lang/String;)V
+pub fn accept(vm: mut Vm, this: Ref, input: Ref) ! Thrown {
+    let prompt = try vm.get_r(this, CURRENT)
+    if prompt == NULL {
+        return
+    }
+    let now = vm.host.now_millis()
+    vm.put_l(this, ANSWERED, now)
+    let context = vm.peek_r(this, CONTEXT)
+    if vm.peek_i(this, ECHO) != 0 {
+        let said = try vm.text(input)
+        try say(mut vm, this, said)
+    }
+    let all = vm.peek_r(this, CANCELLERS)
+    for canceller in listed(vm, all) {
+        if (try (vm.hooks.cancels)(mut vm, canceller, context, input)) != 0 {
+            try end(mut vm, this, canceller)
+            return
+        }
+    }
+    let next = try (vm.hooks.prompt_answer)(mut vm, prompt, context, input)
+    if vm.peek_i(this, STATE) == ABANDONED {
+        return
+    }
+    vm.put_r(this, CURRENT, next)
+    try show_next(mut vm, this)
+}
+
+//@ org/bukkit/conversations/Conversation.abandon()V
+pub fn abandon(vm: mut Vm, this: Ref) ! Thrown {
+    try vm.not_null(this)
+    let by = vm.new_object(MANUALLY_ABANDONED_CONVERSATION_CANCELLER)
+    try end(mut vm, this, by)
+}
+
+//@ org/bukkit/conversations/Conversation.abandon(Lorg/bukkit/conversations/ConversationAbandonedEvent;)V
+pub fn abandon_with(vm: mut Vm, this: Ref, event: Ref) ! Thrown {
+    if (try vm.get_i(this, STATE)) == ABANDONED {
+        return
+    }
+    vm.put_i(this, STATE, ABANDONED)
+    vm.put_r(this, CURRENT, NULL)
+    let list = kept(mut vm)
+    var all = listed(vm, list)
+    all.retain(|c| c != this)
+    set_listed(mut vm, list, all)
+    note_modal(mut vm)
+    // Whoever waited behind it is next.
+    let them = whom(vm, this)
+    var next = NULL
+    for c in listed(vm, list) {
+        if whom(vm, c) == them {
+            next = c
+            break
+        }
+    }
+    let told = vm.peek_r(this, LISTENERS)
+    for l in listed(vm, told) {
+        try (vm.hooks.conversation_ended)(mut vm, l, event)
+    }
+    if next != NULL {
+        try show_next(mut vm, next)
+    }
+}
+
+fn end(vm: mut Vm, this: Ref, canceller: Ref) ! Thrown {
+    let event = vm.new_object(CONVERSATION_ABANDONED_EVENT)
+    try init_event_with(mut vm, event, this, canceller)
+    try abandon_with(mut vm, this, event)
+}
+
+// Those who can have one.
+
+//@ org/bukkit/conversations/Conversable.isConversing()Z
+pub fn is_conversing(vm: mut Vm, this: Ref) -> bool ! Thrown {
+    try vm.not_null(this)
+    let all = kept(mut vm)
+    return listed(vm, all).any(|c| whom(vm, c) == this)
+}
+
+//@ org/bukkit/conversations/Conversable.acceptConversationInput(Ljava/lang/String;)V
+pub fn accept_for(vm: mut Vm, this: Ref, input: Ref) ! Thrown {
+    let all = kept(mut vm)
+    for c in listed(vm, all) {
+        if whom(vm, c) == this {
+            try accept(mut vm, c, input)
+            return
+        }
+    }
+}
+
+//@ org/bukkit/conversations/Conversable.abandonConversation(Lorg/bukkit/conversations/Conversation;)V
+pub fn abandon_for(vm: mut Vm, _this: Ref, conversation: Ref) ! Thrown {
+    try abandon(mut vm, conversation)
+}
+
+//@ org/bukkit/conversations/Conversable.abandonConversation(Lorg/bukkit/conversations/Conversation;Lorg/bukkit/conversations/ConversationAbandonedEvent;)V
+pub fn abandon_for_with(vm: mut Vm, _this: Ref, conversation: Ref, event: Ref) ! Thrown {
+    try abandon_with(mut vm, conversation, event)
+}
+
+// What happened to it.
+
+//@ org/bukkit/conversations/ConversationAbandonedEvent.<init>(Lorg/bukkit/conversations/Conversation;)V
+pub fn init_event(vm: mut Vm, this: Ref, conversation: Ref) ! Thrown {
+    try init_event_with(mut vm, this, conversation, NULL)
+}
+
+//@ org/bukkit/conversations/ConversationAbandonedEvent.<init>(Lorg/bukkit/conversations/Conversation;Lorg/bukkit/conversations/ConversationCanceller;)V
+pub fn init_event_with(vm: mut Vm, this: Ref, conversation: Ref, canceller: Ref) ! Thrown {
+    let context = try vm.get_r(conversation, CONTEXT)
+    vm.put_r(this, 0, conversation)
+    vm.put_r(this, 1, canceller)
+    vm.put_r(this, 2, context)
+}
+
+/// Whether it came to its end, and nothing cut it short.
+//@ org/bukkit/conversations/ConversationAbandonedEvent.gracefulExit()Z
+pub fn is_graceful(vm: Vm, this: Ref) -> bool ! Thrown {
+    return (try vm.get_r(this, 1)) == NULL
+}
+
+// `ConversationContext`.
+
+//@ org/bukkit/conversations/ConversationContext.<init>(Lorg/bukkit/plugin/Plugin;Lorg/bukkit/conversations/Conversable;Ljava/util/Map;)V
+pub fn init_context(vm: mut Vm, this: Ref, plugin: Ref, them: Ref, data: Ref) ! Thrown {
+    try vm.not_null(this)
+    vm.put_r(this, 0, plugin)
+    vm.put_r(this, 1, them)
+    vm.put_r(this, 2, data)
+}
+
+//@ org/bukkit/conversations/ConversationContext.getSessionData(Ljava/lang/Object;)Ljava/lang/Object;
+pub fn session_data(vm: mut Vm, this: Ref, key: Ref) -> Ref ! Thrown {
+    let all = try vm.get_r(this, 2)
+    return try table_get(mut vm, all, key)
+}
+
+//@ org/bukkit/conversations/ConversationContext.setSessionData(Ljava/lang/Object;Ljava/lang/Object;)V
+pub fn set_session_data(vm: mut Vm, this: Ref, key: Ref, value: Ref) ! Thrown {
+    let all = try vm.get_r(this, 2)
+    _ = try table_put(mut vm, all, key, value)
+}
+
+// `ConversationFactory`.
+
+//@ org/bukkit/conversations/ConversationFactory.<init>(Lorg/bukkit/plugin/Plugin;)V
+pub fn init_factory(vm: mut Vm, this: Ref, plugin: Ref) ! Thrown {
+    try vm.not_null(this)
+    vm.put_r(this, PLUGIN, plugin)
+    let prefix = vm.new_object(NULL_CONVERSATION_PREFIX)
+    vm.put_r(this, PREFIX, prefix)
+    for at in [CANCELLERS, LISTENERS] {
+        let all = vm.new_list([])
+        vm.put_r(this, at, all)
+    }
+    vm.put_i(this, 0, 1)
+    vm.put_i(this, 1, 1)
+}
+
+//@ org/bukkit/conversations/ConversationFactory.withModality(Z)Lorg/bukkit/conversations/ConversationFactory; = 0
+//@ org/bukkit/conversations/ConversationFactory.withLocalEcho(Z)Lorg/bukkit/conversations/ConversationFactory; = 1
+pub fn with_switch(vm: mut Vm, which: str, this: Ref, on: bool) -> Ref ! Thrown {
+    try vm.not_null(this)
+    vm.put_i(this, if which == "1" { 1 } else { 0 }, if on { 1 } else { 0 })
+    return this
+}
+
+//@ org/bukkit/conversations/ConversationFactory.withPrefix(Lorg/bukkit/conversations/ConversationPrefix;)Lorg/bukkit/conversations/ConversationFactory; = prefix
+//@ org/bukkit/conversations/ConversationFactory.withFirstPrompt(Lorg/bukkit/conversations/Prompt;)Lorg/bukkit/conversations/ConversationFactory; = first
+//@ org/bukkit/conversations/ConversationFactory.withInitialSessionData(Ljava/util/Map;)Lorg/bukkit/conversations/ConversationFactory; = data
+//@ org/bukkit/conversations/ConversationFactory.thatExcludesNonPlayersWithMessage(Ljava/lang/String;)Lorg/bukkit/conversations/ConversationFactory; = players
+pub fn with_part(vm: mut Vm, which: str, this: Ref, part: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    let at = match which {
+        "prefix" => PREFIX,
+        "first" => FACTORY_FIRST,
+        "data" => DATA,
+        _ => FOR_PLAYERS_ONLY,
+    }
+    vm.put_r(this, at, part)
+    return this
+}
+
+fn add_to(vm: mut Vm, factory: Ref, at: usize, one: Ref) ! Thrown {
+    let list = try vm.get_r(factory, at)
+    var all = listed(vm, list)
+    all.push(one)
+    set_listed(mut vm, list, all)
+}
+
+//@ org/bukkit/conversations/ConversationFactory.withTimeout(I)Lorg/bukkit/conversations/ConversationFactory;
+pub fn with_timeout(vm: mut Vm, this: Ref, seconds: i32) -> Ref ! Thrown {
+    let canceller = vm.new_object(INACTIVITY_CONVERSATION_CANCELLER)
+    let plugin = try vm.get_r(this, PLUGIN)
+    try init_inactivity(mut vm, canceller, plugin, seconds)
+    try add_to(mut vm, this, CANCELLERS, canceller)
+    return this
+}
+
+//@ org/bukkit/conversations/ConversationFactory.withEscapeSequence(Ljava/lang/String;)Lorg/bukkit/conversations/ConversationFactory;
+pub fn with_escape(vm: mut Vm, this: Ref, word: Ref) -> Ref ! Thrown {
+    let canceller = vm.new_object(EXACT_MATCH_CONVERSATION_CANCELLER)
+    try init_exact(mut vm, canceller, word)
+    try add_to(mut vm, this, CANCELLERS, canceller)
+    return this
+}
+
+//@ org/bukkit/conversations/ConversationFactory.withConversationCanceller(Lorg/bukkit/conversations/ConversationCanceller;)Lorg/bukkit/conversations/ConversationFactory;
+pub fn with_canceller(vm: mut Vm, this: Ref, canceller: Ref) -> Ref ! Thrown {
+    try add_to(mut vm, this, CANCELLERS, canceller)
+    return this
+}
+
+//@ org/bukkit/conversations/ConversationFactory.addConversationAbandonedListener(Lorg/bukkit/conversations/ConversationAbandonedListener;)Lorg/bukkit/conversations/ConversationFactory;
+pub fn with_listener(vm: mut Vm, this: Ref, listener: Ref) -> Ref ! Thrown {
+    try add_to(mut vm, this, LISTENERS, listener)
+    return this
+}
+
+//@ org/bukkit/conversations/ConversationFactory.buildConversation(Lorg/bukkit/conversations/Conversable;)Lorg/bukkit/conversations/Conversation;
+pub fn build(vm: mut Vm, this: Ref, them: Ref) -> Ref ! Thrown {
+    let plugin = try vm.get_r(this, PLUGIN)
+    let only = vm.peek_r(this, FOR_PLAYERS_ONLY)
+    let out = vm.new_object(CONVERSATION)
+    let first = vm.peek_r(this, FACTORY_FIRST)
+    let data = vm.peek_r(this, DATA)
+    try init_with_data(mut vm, out, plugin, them, first, data)
+    let prefix = vm.peek_r(this, PREFIX)
+    vm.put_r(out, PREFIX, prefix)
+    let is_quiet = vm.peek_i(this, 0)
+    vm.put_i(out, MODAL, is_quiet)
+    let says_back = vm.peek_i(this, 1)
+    vm.put_i(out, ECHO, says_back)
+    if only != NULL and not vm.is_a(them, CRAFT_PLAYER) {
+        // They're told that, and it's over.
+        let end_text = vm.new_object(NOT_PLAYER_PROMPT)
+        vm.put_r(end_text, 0, only)
+        vm.put_r(out, FIRST, end_text)
+    }
+    // Each conversation has cancellers of its own.
+    let mine = vm.peek_r(this, CANCELLERS)
+    for canceller in listed(vm, mine) {
+        let mine_now = try (vm.hooks.copy_canceller)(mut vm, canceller)
+        try (vm.hooks.canceller_for)(mut vm, mine_now, out)
+        try add_to(mut vm, out, CANCELLERS, mine_now)
+    }
+    let told = vm.peek_r(this, LISTENERS)
+    for l in listed(vm, told) {
+        try add_to(mut vm, out, LISTENERS, l)
+    }
+    return out
+}
+
+//@ calcite/NotPlayerPrompt.getPromptText(Lorg/bukkit/conversations/ConversationContext;)Ljava/lang/String;
+pub fn not_player_text(vm: Vm, this: Ref, _context: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, 0)
+}
+
+//@ calcite/NotPlayerPrompt.getNextPrompt(Lorg/bukkit/conversations/ConversationContext;)Lorg/bukkit/conversations/Prompt;
+pub fn not_player_next(_this: Ref, _context: Ref) -> Ref {
+    return NULL
+}
+
+// Prefixes.
+
+//@ org/bukkit/conversations/NullConversationPrefix.<init>()V
+//@ org/bukkit/conversations/ManuallyAbandonedConversationCanceller.<init>()V
+//@ org/bukkit/conversations/StringPrompt.<init>()V
+//@ org/bukkit/conversations/MessagePrompt.<init>()V
+//@ org/bukkit/conversations/ValidatingPrompt.<init>()V
+//@ org/bukkit/conversations/NumericPrompt.<init>()V
+//@ org/bukkit/conversations/BooleanPrompt.<init>()V
+pub fn init_plain(vm: Vm, this: Ref) ! Thrown {
+    try vm.not_null(this)
+}
+
+//@ org/bukkit/conversations/NullConversationPrefix.getPrefix(Lorg/bukkit/conversations/ConversationContext;)Ljava/lang/String;
+pub fn no_prefix(vm: mut Vm, _this: Ref, _context: Ref) -> Ref {
+    return vm.new_text("")
+}
+
+//@ org/bukkit/conversations/PluginNameConversationPrefix.<init>(Lorg/bukkit/plugin/Plugin;)V
+pub fn init_name_prefix(vm: mut Vm, this: Ref, plugin: Ref) ! Thrown {
+    let name = try vm.text(try vm.get_r(plugin, 0))
+    let text = vm.new_text("§d{name} > §f")
+    vm.put_r(this, 0, text)
+}
+
+//@ org/bukkit/conversations/PluginNameConversationPrefix.<init>(Lorg/bukkit/plugin/Plugin;Ljava/lang/String;Lorg/bukkit/ChatColor;)V
+pub fn init_name_prefix_with(vm: mut Vm, this: Ref, plugin: Ref, between: Ref, color: Ref) ! Thrown {
+    let name = try vm.text(try vm.get_r(plugin, 0))
+    let separator = try vm.text(between)
+    let code = try vm.text(try (vm.hooks.to_string)(mut vm, color))
+    let text = vm.new_text("{code}{name}{separator}§f")
+    vm.put_r(this, 0, text)
+}
+
+//@ org/bukkit/conversations/PluginNameConversationPrefix.getPrefix(Lorg/bukkit/conversations/ConversationContext;)Ljava/lang/String;
+pub fn name_prefix(vm: Vm, this: Ref, _context: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, 0)
+}
+
+// What ends one.
+
+//@ org/bukkit/conversations/ExactMatchConversationCanceller.<init>(Ljava/lang/String;)V
+pub fn init_exact(vm: mut Vm, this: Ref, word: Ref) ! Thrown {
+    try vm.not_null(this)
+    vm.put_r(this, 0, word)
+}
+
+//@ org/bukkit/conversations/InactivityConversationCanceller.<init>(Lorg/bukkit/plugin/Plugin;I)V
+pub fn init_inactivity(vm: mut Vm, this: Ref, plugin: Ref, seconds: i32) ! Thrown {
+    try vm.not_null(this)
+    vm.put_r(this, 0, plugin)
+    vm.put_i(this, 0, seconds)
+}
+
+//@ org/bukkit/conversations/ExactMatchConversationCanceller.cancelBasedOnInput(Lorg/bukkit/conversations/ConversationContext;Ljava/lang/String;)Z
+pub fn is_exact(vm: Vm, this: Ref, _context: Ref, input: Ref) -> bool ! Thrown {
+    return (try vm.text(input)) == (try vm.text(try vm.get_r(this, 0)))
+}
+
+//@ org/bukkit/conversations/InactivityConversationCanceller.cancelBasedOnInput(Lorg/bukkit/conversations/ConversationContext;Ljava/lang/String;)Z
+//@ org/bukkit/conversations/ManuallyAbandonedConversationCanceller.cancelBasedOnInput(Lorg/bukkit/conversations/ConversationContext;Ljava/lang/String;)Z
+pub fn never_by_input(_this: Ref, _context: Ref, _input: Ref) -> bool {
+    return false
+}
+
+//@ org/bukkit/conversations/ExactMatchConversationCanceller.setConversation(Lorg/bukkit/conversations/Conversation;)V
+//@ org/bukkit/conversations/InactivityConversationCanceller.setConversation(Lorg/bukkit/conversations/Conversation;)V
+//@ org/bukkit/conversations/ManuallyAbandonedConversationCanceller.setConversation(Lorg/bukkit/conversations/Conversation;)V
+pub fn needs_no_conversation(_this: Ref, _conversation: Ref) {
+}
+
+/// They hold nothing that's one conversation's, so one does for all.
+//@ org/bukkit/conversations/ExactMatchConversationCanceller.clone()Lorg/bukkit/conversations/ConversationCanceller;
+//@ org/bukkit/conversations/InactivityConversationCanceller.clone()Lorg/bukkit/conversations/ConversationCanceller;
+//@ org/bukkit/conversations/ManuallyAbandonedConversationCanceller.clone()Lorg/bukkit/conversations/ConversationCanceller;
+pub fn same_canceller(this: Ref) -> Ref {
+    return this
+}
+
+// Prompts.
+
+//@ org/bukkit/conversations/StringPrompt.blocksForInput(Lorg/bukkit/conversations/ConversationContext;)Z
+//@ org/bukkit/conversations/ValidatingPrompt.blocksForInput(Lorg/bukkit/conversations/ConversationContext;)Z
+pub fn waits(_this: Ref, _context: Ref) -> bool {
+    return true
+}
+
+//@ org/bukkit/conversations/MessagePrompt.blocksForInput(Lorg/bukkit/conversations/ConversationContext;)Z
+pub fn waits_for_nothing(_this: Ref, _context: Ref) -> bool {
+    return false
+}
+
+//@ org/bukkit/conversations/MessagePrompt.acceptInput(Lorg/bukkit/conversations/ConversationContext;Ljava/lang/String;)Lorg/bukkit/conversations/Prompt;
+pub fn message_next(vm: mut Vm, this: Ref, context: Ref, _input: Ref) -> Ref ! Thrown {
+    return try (vm.hooks.next_prompt)(mut vm, this, context)
+}
+
+//@ org/bukkit/conversations/ValidatingPrompt.acceptInput(Lorg/bukkit/conversations/ConversationContext;Ljava/lang/String;)Lorg/bukkit/conversations/Prompt;
+pub fn validated(vm: mut Vm, this: Ref, context: Ref, input: Ref) -> Ref ! Thrown {
+    if (try (vm.hooks.is_input_valid)(mut vm, this, context, input)) != 0 {
+        return try (vm.hooks.accept_valid)(mut vm, this, context, input)
+    }
+    let wrong = try (vm.hooks.failed_text)(mut vm, this, context, input)
+    if wrong != NULL {
+        let text = try vm.text(wrong)
+        let them = try vm.get_r(context, 1)
+        try send_text(mut vm, them, "§c{text}")
+    }
+    // The same is asked again.
+    return this
+}
+
+//@ org/bukkit/conversations/ValidatingPrompt.getFailedValidationText(Lorg/bukkit/conversations/ConversationContext;Ljava/lang/String;)Ljava/lang/String;
+//@ org/bukkit/conversations/NumericPrompt.getFailedValidationText(Lorg/bukkit/conversations/ConversationContext;Ljava/lang/Number;)Ljava/lang/String;
+//@ org/bukkit/conversations/NumericPrompt.getInputNotNumericText(Lorg/bukkit/conversations/ConversationContext;Ljava/lang/String;)Ljava/lang/String;
+pub fn says_nothing(_this: Ref, _context: Ref, _input: Ref) -> Ref {
+    return NULL
+}
+
+// The number in an answer, of the smallest type that holds it, or null.
+fn number_in(vm: mut Vm, input: Ref) -> Ref ! Thrown {
+    let text = try vm.text(input)
+    if text.is_empty() or text.to_bytes().any(|b| not ((b >= b'0' and b <= b'9') or b == b'-' or b == b'.' or b == b'e' or b == b'E' or b == b'+')) {
+        return NULL
+    }
+    if let n = i32.parse(text) {
+        return int_box(mut vm, n)
+    }
+    if let n = i64.parse(text) {
+        return long_box(mut vm, n)
+    }
+    let n = f64.parse(text) else return NULL
+    let decimals = if let (_, after) = text.split_once(".") { after.len() } else { 0 }
+    return if decimals <= 7 and f32.nearest(n).is_finite() { float_box(mut vm, f32.nearest(n)) } else { double_box(mut vm, n) }
+}
+
+//@ org/bukkit/conversations/NumericPrompt.isInputValid(Lorg/bukkit/conversations/ConversationContext;Ljava/lang/String;)Z
+pub fn is_numeric(vm: mut Vm, this: Ref, context: Ref, input: Ref) -> bool ! Thrown {
+    let number = try number_in(mut vm, input)
+    return number != NULL and (try (vm.hooks.is_number_valid)(mut vm, this, context, number)) != 0
+}
+
+//@ org/bukkit/conversations/NumericPrompt.isNumberValid(Lorg/bukkit/conversations/ConversationContext;Ljava/lang/Number;)Z
+pub fn any_number(_this: Ref, _context: Ref, _number: Ref) -> bool {
+    return true
+}
+
+//@ org/bukkit/conversations/NumericPrompt.acceptValidatedInput(Lorg/bukkit/conversations/ConversationContext;Ljava/lang/String;)Lorg/bukkit/conversations/Prompt;
+pub fn accept_number(vm: mut Vm, this: Ref, context: Ref, input: Ref) -> Ref ! Thrown {
+    let number = try number_in(mut vm, input)
+    return try (vm.hooks.number_given)(mut vm, this, context, number)
+}
+
+//@ org/bukkit/conversations/NumericPrompt.getFailedValidationText(Lorg/bukkit/conversations/ConversationContext;Ljava/lang/String;)Ljava/lang/String;
+pub fn failed_number_text(vm: mut Vm, this: Ref, context: Ref, input: Ref) -> Ref ! Thrown {
+    let number = try number_in(mut vm, input)
+    if number == NULL {
+        return try (vm.hooks.not_numeric_text)(mut vm, this, context, input)
+    }
+    return try (vm.hooks.failed_number_text)(mut vm, this, context, number)
+}
+
+const YES: [str; 8] = ["true", "on", "yes", "y", "1", "right", "correct", "valid"]
+const NO: [str; 8] = ["false", "off", "no", "n", "0", "wrong", "incorrect", "invalid"]
+
+//@ org/bukkit/conversations/BooleanPrompt.isInputValid(Lorg/bukkit/conversations/ConversationContext;Ljava/lang/String;)Z
+pub fn is_yes_or_no(vm: Vm, _this: Ref, _context: Ref, input: Ref) -> bool ! Thrown {
+    let said = (try vm.text(input)).to_lower_root()
+    return YES.any(|w| w == said) or NO.any(|w| w == said)
+}
+
+//@ org/bukkit/conversations/BooleanPrompt.acceptValidatedInput(Lorg/bukkit/conversations/ConversationContext;Ljava/lang/String;)Lorg/bukkit/conversations/Prompt;
+pub fn accept_yes_or_no(vm: mut Vm, this: Ref, context: Ref, input: Ref) -> Ref ! Thrown {
+    let said = (try vm.text(input)).to_lower_root()
+    return try (vm.hooks.boolean_given)(mut vm, this, context, if YES.any(|w| w == said) { 1 } else { 0 })
+}
+
+//@ org/bukkit/conversations/FixedSetPrompt.<init>([Ljava/lang/String;)V
+pub fn init_fixed(vm: mut Vm, this: Ref, answers: Ref) ! Thrown {
+    var all: List<Ref> = []
+    for i in 0..try vm.array_length(answers) {
+        all.push(try vm.load_r(answers, i))
+    }
+    let list = vm.new_list(all)
+    vm.put_r(this, 0, list)
+}
+
+//@ org/bukkit/conversations/FixedSetPrompt.isInputValid(Lorg/bukkit/conversations/ConversationContext;Ljava/lang/String;)Z
+pub fn is_one_of(vm: Vm, this: Ref, _context: Ref, input: Ref) -> bool ! Thrown {
+    let said = try vm.text(input)
+    for word in listed(vm, try vm.get_r(this, 0)) {
+        if (try vm.text(word)) == said {
+            return true
+        }
+    }
+    return false
+}
+
+//@ org/bukkit/conversations/FixedSetPrompt.formatFixedSet()Ljava/lang/String;
+pub fn fixed_text(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    var all: List<String> = []
+    for word in listed(vm, try vm.get_r(this, 0)) {
+        all.push(try vm.text(word))
+    }
+    return vm.new_text("[{all.join(", ")}]")
+}
+
+//@ org/bukkit/conversations/RegexPrompt.<init>(Ljava/lang/String;)V
+pub fn init_regex(vm: mut Vm, this: Ref, text: Ref) ! Thrown {
+    let pattern = try compile(mut vm, text)
+    vm.put_r(this, 0, pattern)
+}
+
+//@ org/bukkit/conversations/RegexPrompt.<init>(Ljava/util/regex/Pattern;)V
+//@ org/bukkit/conversations/PlayerNamePrompt.<init>(Lorg/bukkit/plugin/Plugin;)V
+pub fn init_holding(vm: mut Vm, this: Ref, what: Ref) ! Thrown {
+    try vm.not_null(this)
+    vm.put_r(this, 0, what)
+}
+
+//@ org/bukkit/conversations/RegexPrompt.isInputValid(Lorg/bukkit/conversations/ConversationContext;Ljava/lang/String;)Z
+pub fn does_match(vm: mut Vm, this: Ref, _context: Ref, input: Ref) -> bool ! Thrown {
+    let pattern = try vm.get_r(this, 0)
+    let found = try matcher(mut vm, pattern, input)
+    return try matches(mut vm, found)
+}
+
+fn player_called(vm: mut Vm, name: Ref) -> Ref ! Thrown {
+    let who = vm.host.find_player(try vm.text(name)) else return NULL
+    return online_or_null(mut vm, who)
+}
+
+//@ org/bukkit/conversations/PlayerNamePrompt.isInputValid(Lorg/bukkit/conversations/ConversationContext;Ljava/lang/String;)Z
+pub fn is_player_name(vm: mut Vm, _this: Ref, _context: Ref, input: Ref) -> bool ! Thrown {
+    return (try player_called(mut vm, input)) != NULL
+}
+
+//@ org/bukkit/conversations/PlayerNamePrompt.acceptValidatedInput(Lorg/bukkit/conversations/ConversationContext;Ljava/lang/String;)Lorg/bukkit/conversations/Prompt;
+pub fn accept_player(vm: mut Vm, this: Ref, context: Ref, input: Ref) -> Ref ! Thrown {
+    let player = try player_called(mut vm, input)
+    return try (vm.hooks.player_given)(mut vm, this, context, player)
+}
