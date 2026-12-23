@@ -86,7 +86,7 @@ capabilities = ["files", "net_http"]
 
 Por defecto, un plugin recibe todas las capacidades que solicita, salvo que el operador las incluya en `deny` en `plugins/capabilities.toml`.
 
-Con `require-trusted-plugins=true` en `calcite.properties`, solo 9 de las 28 capacidades se conceden al solicitarlas, como `files`. Las otras 19, como `providers`, `console` o `net_http`, además requieren que el operador las conceda en `plugins/capabilities.toml`:
+Con `require-trusted-plugins=true` en `calcite.properties`, solo 9 de las 29 capacidades se conceden al solicitarlas, como `files`. Las otras 20, como `providers`, `console` o `net_http`, además requieren que el operador las conceda en `plugins/capabilities.toml`:
 
 ```toml
 [plugins.notes]
@@ -123,8 +123,9 @@ Las páginas describen la ABI 1.11. El host todavía no implementa todas las fun
 16. [Paquetes sin procesar y clientes con mods](../../docs/plugins/raw-packets.md)
 17. [E/S asíncrona](../../docs/plugins/async-io.md)
 18. [Paquetes de recursos](../../docs/plugins/resource-packs.md)
-19. [Empaquetar un plugin nativo](../../docs/plugins/packaging.md)
-20. [Compilar un plugin WASM](../../docs/plugins/wasm.md)
-21. [Recargar en vivo](../../docs/plugins/reloading.md)
-22. [Capacidades y presupuestos](../../docs/plugins/capabilities-and-budgets.md)
-23. [Probar un plugin](../../docs/plugins/testing.md)
+19. [Páginas web](../../docs/plugins/web-pages.md)
+20. [Empaquetar un plugin nativo](../../docs/plugins/packaging.md)
+21. [Compilar un plugin WASM](../../docs/plugins/wasm.md)
+22. [Recargar en vivo](../../docs/plugins/reloading.md)
+23. [Capacidades y presupuestos](../../docs/plugins/capabilities-and-budgets.md)
+24. [Probar un plugin](../../docs/plugins/testing.md)

@@ -100,7 +100,9 @@ import plugin.manifest.{id_problem}
 import server.plugin_store.{StoreLine, changed_since, installed_plugins, reload_lines, rollback_hint}
 import server.configuration.{CodeOfConduct, Configuration, ResourcePack, read_codes, resource_pack, server_links}
 import server.plugin_resource_pack.{settings as plugin_resource_pack_settings}
-import server.i18n.{log_boxes_unread, log_plugin_resource_pack}
+import server.i18n.{log_boxes_unread, log_plugin_resource_pack, log_plugin_web}
+import server.network.{PageSettings}
+import plugin.web.{Place as PagePlace, read_bind, read_place}
 import server.console.{ConsoleInput, ConsoleReader, StopNote}
 import server.dashboard.{ToConsole, can_draw, place_of}
 import server.link.{FileRead, Link, run_http_helper as link_run_http_helper}
@@ -130,6 +132,7 @@ import server.supervisor.{supervise, supervises}
 import server.watchdog.{HangDiagCmd, HangResponder, Watch, Watchdog}
 import server.text_filter.{TextFilter, from_config as text_filter_of}
 import std.bytes.{hex}
+import std.url.{Url}
 import std.crypto.{random_bytes}
 import std.c.{CLibrary}
 import std.env.{args, os, variable}
@@ -3333,6 +3336,7 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, packe
     if let name = gate_socket {
         network.set_gate(name.copy())
         network.set_gate_sends(restarter.gate_sends)
+        network.set_gate_pages(restarter.gate_pages)
         let gate_port = u16.parse(flag(arguments, "--gate-port") ?? String()) ?? port
         restarter.port = gate_port
         network.set_listen_port(gate_port)
@@ -3583,6 +3587,15 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, packe
             say(mut out, Level.Warn, log_plugin_resource_pack(loc, e), Look.Plain)
         },
     }
+    if config.plugin_web {
+        match read_place(config.plugin_web_bind, config.plugin_web_url) {
+            ok(_) => network.set_pages(page_settings(config)),
+            err(e) => {
+                let loc = out.locale()
+                say(mut out, Level.Warn, log_plugin_web(loc, e), Look.Plain)
+            },
+        }
+    }
     if let n = net {
         var threads = 0
         if props.enable_query {
@@ -3763,6 +3776,7 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, packe
         t.join()
     }
     network.stop_plugin_resource_pack()
+    network.stop_pages()
     let supervised_upgrade = cold_exec and restarter.ask_supervised_cold_upgrade(net!, update_exe.copy())
     if not supervised_upgrade {
         restarter.say_exit(net!, 0)
@@ -4138,6 +4152,11 @@ fn run(net: Net, network: mut Network, start: Instant, typed: own Receiver<Conso
             let loc = out.locale()
             say(mut out, Level.Warn, log_plugin_resource_pack(loc, problem), Look.Plain)
         }
+        if let problem = network.serve_pages() {
+            let loc = out.locale()
+            say(mut out, Level.Warn, log_plugin_web(loc, problem), Look.Plain)
+        }
+        if let line = network.take_pages_line() { restarter.tell_pages(net, line) }
         // Every stop signal that came is taken, so one that comes while the server is stopping
         // waits for nothing and changes nothing: the saves run to their end (CAL-571). SIGUSR2
         // asks for a hot restart, and the holder in the server's place passes its own on
@@ -4788,6 +4807,16 @@ fn keep_old_wasmtime() -> PinnedSidecar {
     return unsafe { PinnedSidecar.at_start(beside_server(), variable("CALCITE_WASMTIME")) }
 }
 
+// How plugins' web pages are served, from settings that have been checked (CAL-2732).
+fn page_settings(config: CalciteConfig) -> PageSettings {
+    var s = PageSettings { per_address: usize.wrap(config.plugin_web_connections) }
+    if let ok(bind) = read_bind(config.plugin_web_bind) { s.bind = some(bind) }
+    if config.plugin_web_url.starts_with("https://") {
+        if let ok(url) = Url.parse(config.plugin_web_url.copy()) { s.secure_host = (url.host.copy() ?? String()).to_lower_root() }
+    }
+    return s
+}
+
 /// The plugin host's settings from calcite.properties (CAL-1563): `--dev` builds source plugins,
 /// `CALX` names the calx that builds them, and the plugins `/quarantine` holds don't load.
 pub fn plugin_settings(config: CalciteConfig, dev: bool, held: List<String>, locale: Locale) -> Settings {
@@ -4806,6 +4835,17 @@ fn pinned_plugin_settings(config: CalciteConfig, dev: bool, held: List<String>, 
     }
     s.resource_assets = config.plugin_resource_pack_assets and addressed
     s.pack_url = config.plugin_resource_pack_url.copy()
+    // An address that's refused as the server starts leaves plugins without web pages.
+    match read_place(config.plugin_web_bind, config.plugin_web_url) {
+        ok(place) => {
+            s.web = config.plugin_web
+            s.web_place = place
+        },
+        err(_) => {
+            s.web = false
+            s.web_place = PagePlace {}
+        },
+    }
     s.trusted_source = parse_trusted(config.trusted_source_plugins.copy())
     s.trusted = parse_trusted(config.trusted_plugins.copy())
     s.require_trusted = config.require_trusted_plugins

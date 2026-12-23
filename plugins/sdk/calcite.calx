@@ -14,13 +14,13 @@ pub const ABI_NAME: str = "calcite_v1"
 /// The ABI's major version. A plugin built for another major version is refused at load (D35).
 pub const ABI_MAJOR: u32 = 1
 /// The ABI's minor version. Minor versions only append.
-pub const ABI_MINOR: u32 = 19
+pub const ABI_MINOR: u32 = 20
 /// The version as `major << 16 | minor`, as `abi_version` and `calcite_v1_plugin_abi` give it.
-pub const ABI_VERSION: u32 = 0x10013
+pub const ABI_VERSION: u32 = 0x10014
 /// The first ID `event_define` gives a plugin event.
 pub const PLUGIN_EVENT_BASE: u32 = 65536
 /// How many functions the ABI has, which is also the native host table's slot count.
-pub const FN_COUNT: u32 = 278
+pub const FN_COUNT: u32 = 280
 /// How many events the ABI defines.
 pub const EVENT_COUNT: u32 = 80
 /// How many providers the ABI defines.
@@ -143,8 +143,12 @@ pub const FEATURE_MANAGEMENT_RPC: u32 = 11
 /// The `resource_packs` feature's bit, for `has_feature`. Resource packs a plugin publishes while
 /// the server runs, which players download from the server's own port or the operator's address.
 pub const FEATURE_RESOURCE_PACKS: u32 = 12
+/// The `web` feature's bit, for `has_feature`. Web pages on the server's own port, or on one the
+/// operator sets, answered by a program on this machine. A host with `plugin-web=false` doesn't
+/// have it.
+pub const FEATURE_WEB: u32 = 13
 /// Every feature this version of the ABI defines, as a bit set.
-pub const FEATURES_ALL: u64 = 0x1fff
+pub const FEATURES_ALL: u64 = 0x3fff
 
 /// The `events` capability's bit. Subscribe to events and change their outcome.
 pub const CAP_EVENTS: u32 = 0
@@ -221,6 +225,9 @@ pub const CAP_MINING_OBSERVER: u32 = 26
 /// The `visibility_control` capability's bit. Manage temporary stricter visibility for a local
 /// player. In strict mode, even trusted plugins need an explicit grant.
 pub const CAP_VISIBILITY_CONTROL: u32 = 27
+/// The `web` capability's bit. Pass web requests from outside on to a program on this machine,
+/// which only this machine could reach before.
+pub const CAP_WEB: u32 = 28
 /// The capabilities granted on request, without the operator, as a bit set.
 pub const CAPS_GRANTED: u64 = 0x1ff
 
@@ -6515,6 +6522,25 @@ fn do_block_decay_leaves(token: u64, world: World, pos: BlockPos, state: u32) ! 
     }
 }
 
+fn do_web_route(token: u64, path: String, address: String) ! AbiError {
+    let status = abi.web_route(token, path, address)
+    if status < 0 {
+        fail AbiError { code: status }
+    }
+}
+
+fn do_web_url(token: u64, connection: Connection, path: String) -> String ! AbiError {
+    var out: List<u8> = []
+    let status = abi.web_url(token, connection.raw, path, mut out)
+    if status < 0 {
+        fail AbiError { code: status }
+    }
+    let decoded = String.from_utf8(out) else {
+        fail AbiError { code: STATUS_BAD_UTF8 }
+    }
+    return decoded
+}
+
 impl RegionCtx {
     /// The host's ABI version. A plugin built against a later minor version checks features before
     /// using functions added since.
@@ -7824,6 +7850,17 @@ impl RegionCtx {
     pub fn block_decay_leaves(self, world: World, pos: BlockPos, state: u32) ! AbiError {
         try do_block_decay_leaves(self.token, world, pos, state)
     }
+
+    /// The address where a player's browser finds one of this plugin's pages. It is
+    /// `plugin-web-url` followed by `path` when the operator has set that. Otherwise it is
+    /// `http://<host>:<port><path>`, with the host that player's client connected to and the port
+    /// the pages are on. Returns `not_found` for a path under none of this plugin's routes. Returns
+    /// `denied` without the setting when the address can't be known: behind Velocity forwarding,
+    /// when the client sent a host that isn't a plain name or IP address, or when `plugin-web-bind`
+    /// is an address only this machine reaches.
+    pub fn web_url(self, connection: Connection, path: String) -> String ! AbiError {
+        return try do_web_url(self.token, connection, path)
+    }
 }
 
 impl GlobalCtx {
@@ -8915,6 +8952,30 @@ impl GlobalCtx {
     pub fn event_flags(self) -> u32 ! AbiError {
         return try do_event_flags(self.token)
     }
+
+    /// From now on, web requests under `path` go to the program at `address`, off the tick. The
+    /// longest path that fits a request wins. The route is this plugin's until it gives it up, is
+    /// disabled or unloads. A live reload's new version sets its own, as does every start. Calcite
+    /// takes out what a client says about where it comes from, and adds `X-Forwarded-For`,
+    /// `X-Forwarded-Host`, `X-Forwarded-Proto`, `X-Real-IP` and `Forwarded` of its own, so the
+    /// program can tell outside requests from the plugin's. Visitors get a 503 while nothing
+    /// answers at `address`. Setting the same path again changes its address. Returns `conflict` if
+    /// another plugin has the path, `bad_argument` for a path or address that can't be one, and
+    /// `budget_exceeded` past 32 routes.
+    pub fn web_route(self, path: String, address: String) ! AbiError {
+        try do_web_route(self.token, path, address)
+    }
+
+    /// The address where a player's browser finds one of this plugin's pages. It is
+    /// `plugin-web-url` followed by `path` when the operator has set that. Otherwise it is
+    /// `http://<host>:<port><path>`, with the host that player's client connected to and the port
+    /// the pages are on. Returns `not_found` for a path under none of this plugin's routes. Returns
+    /// `denied` without the setting when the address can't be known: behind Velocity forwarding,
+    /// when the client sent a host that isn't a plain name or IP address, or when `plugin-web-bind`
+    /// is an address only this machine reaches.
+    pub fn web_url(self, connection: Connection, path: String) -> String ! AbiError {
+        return try do_web_url(self.token, connection, path)
+    }
 }
 
 impl WorldgenCtx {
@@ -9697,6 +9758,17 @@ impl NetCtx {
     /// gets neither `cancellable` nor `writable`. Returns `wrong_phase` outside an event handler.
     pub fn event_flags(self) -> u32 ! AbiError {
         return try do_event_flags(self.token)
+    }
+
+    /// The address where a player's browser finds one of this plugin's pages. It is
+    /// `plugin-web-url` followed by `path` when the operator has set that. Otherwise it is
+    /// `http://<host>:<port><path>`, with the host that player's client connected to and the port
+    /// the pages are on. Returns `not_found` for a path under none of this plugin's routes. Returns
+    /// `denied` without the setting when the address can't be known: behind Velocity forwarding,
+    /// when the client sent a host that isn't a plain name or IP address, or when `plugin-web-bind`
+    /// is an address only this machine reaches.
+    pub fn web_url(self, connection: Connection, path: String) -> String ! AbiError {
+        return try do_web_url(self.token, connection, path)
     }
 }
 

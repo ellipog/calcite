@@ -1,0 +1,310 @@
+/// The thread that serves plugins' web pages (`server.web_proxy`), and how a client's connection gets
+/// there from the `Net` it came to, the game's or the gate's.
+///
+/// - **Linux and macOS.** The connection itself is handed over (`server.web_move`), so nothing that
+///   comes or goes on it touches the thread it came to again.
+/// - **Windows** can't hand one over. There the thread that has it passes its bytes on through a pipe
+///   between two ticks, till it closes. The pipe's name is random, and it opens with a token that
+///   only these two threads know and that's good once, since who a client is comes from what's said
+///   with it: no other program may say that.
+/// - **A bug** in the loop itself closes its connections and starts it afresh, a few times at most.
+///   Nothing that happens here ends the process.
+module server.web_thread
+
+import server.web_proxy.{BUDGET, PAIR_BUDGET, PageServer, TOKEN, Table}
+import server.web_move.{Mover}
+import std.bytes.{hex}
+import std.crypto.{random_bytes}
+import std.net.{Address, Conn, Event, Net, Waker, close_socket}
+import std.panic.{isolate_owned}
+import std.thread.{Task, set_name as thread_name}
+import std.time.{Instant}
+
+// How many bugs it goes on after. What one was doing isn't freed, so there's an end to it.
+const MOST_PANICS: usize = 50
+
+const LINGER_MS: i64 = 5000
+
+enum Say {
+    Tell(Table)
+    Take { socket: i64, peer: Address, origin: i64, bytes: List<u8> }
+    Expect { token: List<u8>, peer: Address, origin: i64 }
+    /// For the tests: a request for `/panic` meets a bug, or the loop does.
+    Trap(bool)
+    Stop
+}
+
+/// What the thread has to say, to be logged.
+pub enum Told {
+    /// A bug ended a connection, or all of them.
+    Panicked
+    /// It met too many, and serves nothing more.
+    GaveUp
+}
+
+/// The thread, for the one that has the clients.
+pub struct Pages {
+    to: Sender<Say>
+    told: Receiver<Told>
+    waker: Waker
+    thread: Thread
+    // Of the `Net` the clients come to.
+    mover: Mover
+    // Where the pipes lead, empty where connections are handed over, and each client that has one.
+    pipe: String
+    relays: List<(Conn, Conn)> = List<(Conn, Conn)>()
+    /// The port it listens on itself, 0 where it doesn't.
+    pub port: u16
+}
+
+impl Pages {
+    /// Starts it, listening on `bind` where that's given. With `pipes` it works as on Windows.
+    pub fn start(bind: (String, u16)?, pipes: bool = false) -> Pages ! String {
+        let net = match Net.new() {
+            ok(n) => n,
+            err(e) => fail "{e}",
+        }
+        var port: u16 = 0
+        if let (host, wanted) = bind {
+            match net.listen(host.copy(), wanted) {
+                ok(p) => port = p,
+                err(e) => {
+                    net.free()
+                    fail "{host}:{wanted}: {e}"
+                },
+            }
+        }
+        let mover = Mover.new()
+        var pipe = String()
+        if pipes or not mover.moves() {
+            pipe = "calcite-pages-{hex(random_bytes(16))}"
+            if let err(e) = net.listen_local(pipe.copy()) {
+                net.free()
+                fail "{e}"
+            }
+        }
+        let waker = match net.waker() {
+            ok(w) => w,
+            err(e) => fail "{e}",
+        }
+        let inbox = Receiver<Say>()
+        let to = inbox.sender()
+        let told = Receiver<Told>()
+        let thread = unsafe { Thread.spawn(Serving { net: net, inbox: inbox, told: told.sender(), port: port }) }
+        return Pages { to: to, told: told, waker: waker, thread: thread, mover: mover, pipe: pipe, port: port }
+    }
+
+    /// Has it serve `table` from now on.
+    pub fn tell(mut self, table: own Table) {
+        self.to.send(Say.Tell(table))
+        self.waker.wake()
+    }
+
+    /// Hands over the connection `c` of `net`, from `peer`, whose address counts as `origin`, and who
+    /// has sent `bytes`. `net` reports it closed after, which means nothing any more. False where it
+    /// can't be, and it's still the caller's.
+    pub fn give(mut self, net: Net, c: Conn, peer: Address, origin: i64, bytes: own List<u8>) -> bool {
+        var all = bytes
+        _ = net.read(c, mut all)
+        if self.pipe.is_empty() {
+            let moved = self.mover.take(net, c) else return false
+            self.to.send(Say.Take { socket: moved.socket, peer: peer, origin: origin, bytes: all })
+            self.waker.wake()
+            return true
+        }
+        let token = random_bytes(TOKEN)
+        let pipe = match net.connect_local(self.pipe.copy()) {
+            ok(p) => p,
+            err(_) => return false,
+        }
+        self.to.send(Say.Expect { token: token.copy(), peer: peer, origin: origin })
+        self.waker.wake()
+        net.write(pipe, token)
+        net.write(pipe, all)
+        self.relays.push((c, pipe))
+        return true
+    }
+
+    /// Whether `e` is of a connection whose bytes it passes on, done.
+    pub fn handle(mut self, net: Net, e: Event) -> bool {
+        if self.relays.is_empty() { return false }
+        let c = match e {
+            Event.Received(c) => c,
+            Event.Closed(c) => c,
+            Event.Connected(c) => c,
+            _ => return false,
+        }
+        let at = self.relays.position(|r| r.0 == c or r.1 == c) else return false
+        let (client, pipe) = self.relays[at]
+        let other = if c == client { pipe } else { client }
+        match e {
+            Event.Received(_) => {
+                var bytes = List<u8>()
+                _ = net.read(c, mut bytes)
+                net.write(other, bytes)
+                self.keep_to_budget(net)
+            },
+            Event.Closed(_) => {
+                _ = self.relays.remove(at)
+                net.close(other, LINGER_MS)
+            },
+            _ => {},
+        }
+        return true
+    }
+
+    // Cuts off whoever has the most waiting, till it all fits. `Net` reads what comes whatever is
+    // waiting, so nothing gentler works here.
+    fn keep_to_budget(mut self, net: Net) {
+        loop {
+            var all: u64 = 0
+            var most: u64 = 0
+            var at: usize = 0
+            for i in 0..self.relays.len() {
+                let (client, pipe) = self.relays[i]
+                let n = u64(net.queued(client) + net.queued(pipe))
+                all += n
+                if n > most {
+                    most = n
+                    at = i
+                }
+            }
+            if most <= PAIR_BUDGET and all <= BUDGET { return }
+            let (client, pipe) = self.relays.remove(at)
+            net.abort(client)
+            net.abort(pipe)
+        }
+    }
+
+    /// How many clients it passes bytes on for.
+    pub fn relaying(self) -> usize {
+        return self.relays.len()
+    }
+
+    /// What it has to say since last time.
+    pub fn next_told(mut self) -> Told? {
+        return self.told.next()
+    }
+
+    /// For the tests: has a request for `/panic` meet a bug, or the loop itself.
+    pub fn trap(mut self, whole: bool) {
+        self.to.send(Say.Trap(whole))
+        self.waker.wake()
+    }
+
+    /// Ends every connection, and the thread. The gate doesn't wait for that: a thread that's stuck
+    /// may not hold up the supervisor.
+    pub fn stop(own self, net: Net?, waits: bool = true) {
+        var me = self
+        me.to.send(Say.Stop)
+        me.waker.wake()
+        if let n = net {
+            for (client, pipe) in me.relays {
+                n.abort(client)
+                n.abort(pipe)
+            }
+        }
+        if waits { me.thread.join() }
+    }
+}
+
+struct Serving {
+    net: Net
+    inbox: Receiver<Say>
+    told: Sender<Told>
+    port: u16
+}
+
+// One turn of the loop, which `isolate_owned` runs.
+struct Round {
+    server: PageServer
+    events: List<Event>
+    orders: List<Say>
+    now: u64
+}
+
+fn round(own_round: own Round) -> PageServer {
+    let r = own_round
+    var server = r.server
+    for order in r.orders {
+        match order {
+            Say.Tell(table) => server.tell(table.copy()),
+            Say.Take { socket: socket, peer: peer, origin: origin, bytes: bytes } => server.take(socket, peer, origin, bytes.copy(), r.now),
+            Say.Expect { token: token, peer: peer, origin: origin } => server.expect(token, peer, origin, r.now),
+            Say.Trap(whole) => {
+                if whole { panic("a trap") }
+                server.trap = "/panic"
+            },
+            Say.Stop => {},
+        }
+    }
+    for e in r.events { server.handle(e, r.now) }
+    server.step(r.now)
+    return server
+}
+
+impl Task for Serving {
+    fn run(own self) {
+        thread_name("Web pages")
+        var me = self
+        let net = me.net
+        let start = unsafe { Instant.now() }
+        var server = PageServer.new(net)
+        var table = Shared(Table {})
+        var wait: i64 = 2000
+        var bugs: usize = 0
+        var seen: usize = 0
+        // Its connections, for when a bug loses the rest of what's known of them.
+        var open = List<Conn>()
+        var sockets = List<i64>()
+        loop {
+            var events = List<Event>()
+            net.poll(wait, mut events)
+            var orders = List<Say>()
+            var stop = false
+            while let order = me.inbox.next() {
+                if order == Say.Stop { stop = true }
+                orders.push(order)
+            }
+            if stop or bugs > MOST_PANICS {
+                server.stop()
+                for order in orders {
+                    if let Say.Take { socket: socket, peer: _, origin: _, bytes: _ } = order { close_socket(socket) }
+                }
+                if me.port != 0 { _ = net.stop_listening(me.port) }
+                net.flush()
+                if stop { return }
+                // Nothing more is served, and whoever still comes is closed, not left waiting.
+                for e in events {
+                    if let Event.Accepted(c) = e { net.abort(c) }
+                }
+                me.port = 0
+                wait = 2000
+                continue
+            }
+            let now = unsafe { Instant.now() }.nanos_since(start)
+            match isolate_owned(Round { server: server, events: events, orders: orders, now: now }, round) {
+                ok(after) => {
+                    server = after
+                    if server.panics > seen {
+                        bugs += server.panics - seen
+                        seen = server.panics
+                        me.told.send(if bugs > MOST_PANICS { Told.GaveUp } else { Told.Panicked })
+                    }
+                },
+                err(_) => {
+                    for c in open { net.abort(c) }
+                    for s in sockets { close_socket(s) }
+                    bugs += 1
+                    seen = 0
+                    me.told.send(if bugs > MOST_PANICS { Told.GaveUp } else { Told.Panicked })
+                    server = PageServer.new(net)
+                    server.table = table.copy()
+                },
+            }
+            table = server.table.copy()
+            server.open(mut open, mut sockets)
+            wait = server.wait_ms()
+        }
+    }
+}

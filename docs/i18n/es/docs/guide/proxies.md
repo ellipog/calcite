@@ -26,6 +26,8 @@ Después añade el servidor a `[servers]` de Velocity como cualquier otro. Mant�
 
 Los jugadores no pueden descargar a través del proxy los paquetes de recursos de los plugins. Si alguno de tus plugins tiene uno, pon en `plugin-resource-pack-url` una dirección a la que lleguen los jugadores. Consulta [Paquetes de recursos de plugins](configuration.md#plugin-resource-packs).
 
+Lo mismo ocurre con las páginas web de los plugins. Pon en `plugin-web-url` una dirección a la que lleguen los navegadores. Consulta [Páginas web de plugins](configuration.md#plugin-web-pages).
+
 ## Qué hace {#what-it-does}
 
 - Tras el saludo inicial del jugador, Calcite solicita los datos del jugador al proxy mediante `velocity:player_info`, versión 4, y verifica su firma con el secreto.

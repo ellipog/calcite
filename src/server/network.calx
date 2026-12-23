@@ -6,7 +6,7 @@
 /// `ServerGamePacketListenerImpl` and `PlayerList` do, with players' chat as they handle it.
 module server.network
 
-import server.address_limit.{LatelyNamed, is_public}
+import server.address_limit.{LatelyNamed, is_public, origin_key}
 import server.profile_cache.{ProfileCache}
 import auth.profile.{GameProfile, ProfileProperty, is_valid_name}
 import auth.services.{Asked, JoinCheck, KeySet, Looked, Services, named_answer, profile_answer}
@@ -220,8 +220,13 @@ import server.terrain_loan.{BlockChange, TerrainDestination, TerrainLoan, barrie
 import std.mail.{Mail}
 import server.rpc.{Admin, Code as RpcCode, IpBan, Operator, RpcError, Run as RpcRun, Setting, UserBan, Value as SettingValue, ip_ban_json, notification, operator_json, player_json, rule_json, run_request, runs_of, runs_text, status_json, text as rpc_text_of, user_ban_json}
 import server.restart_transfer.{COOKIE_KEY, MOST_COOKIE, SECRET_FILE, answers as target_answers, REMOUNT_REACH, REMOUNT_TICKS, Place, Rejection, Rejoin, Restarts, Secret, from_unsigned, open as open_token, parse_address, read_secret, seal, secret_at, token_for, transfer_host, unsigned}
-import server.pack_serving.{Downloads, Found as PackFound, asks_http, found as pack_found}
-import server.proxy.{CLOSE, DATA, INFO, Offer, PHASE, PROFILE, Records, Resume, gate_hello, gate_turns_away, phase_byte}
+import server.pack_feed.{Found as PackFound, found as pack_found, pack_at}
+import server.pack_serving.{Downloads, asks_http}
+import server.web_http.{Request as PageRequest, Speaks, away_answer, first_target, head_end, read_request as read_page_request, speaks, waiting_page}
+import server.web_proxy.{Table as PageTable}
+import server.web_thread.{Pages, Told as PagesTold}
+import server.i18n.{log_web_gave_up, log_web_old_gate, log_web_panicked, web_page_again, web_page_away, web_page_title}
+import server.proxy.{CLOSE, DATA, INFO, Offer, PHASE, PROFILE, Records, Resume, gate_hello, gate_turns_away, phase_byte, record as gate_record}
 import server.rays.{Eyes as RayEyes, NEVER as RAY_NEVER, RayStats, Reach as RayReach, ReachStats, Reached as RayReached, Watch as RayWatch, section_of as ray_section_of}
 import server.ray_work.{RayDone, RayJob, RayOp, Rays as RayThreads}
 import server.cpu_probe.{cpu_model, in_container}
@@ -237,7 +242,7 @@ import server.entity_regions.{EntityRegions}
 import server.crash.{LevelPlace, ServerNow, culprit_of, frames_in}
 import server.i18n.{RescuePruneWait, StoreEvent, journal_kept_unflushed, log_replay_plugin, log_rescue_prune_resumed, log_rescue_prune_waiting, plugin_pack_source, replay_plugin_trust, restart_stores}
 import server.i18n.{anti_xray_layers, log_queue_too_deep, log_sets_too_deep, mspt_anti_xray}
-import server.i18n.{log_boxes_unread, log_plugin_asset_conflict, log_plugin_assets_behind_velocity, log_plugin_resource_pack, plugin_invalid_provider_starts}
+import server.i18n.{log_boxes_unread, log_plugin_asset_conflict, log_plugin_assets_behind_velocity, log_plugin_resource_pack, log_plugin_web, plugin_invalid_provider_starts}
 import plugin.abi_v1.{BlockBreakCall, BlockNeighborCall, BlockPlaceCall, BlockTickCall, BlockUseCall, BLOCK_CALLBACK_TICK, CALL_KIND_CALLBACK, EntityCollideCall, EntityHurtCall, EntityInteractCall, EntityPhysicsCall, EntityTickCall, REGISTRY_BLOCK, REGISTRY_BLOCK_ENTITY_TYPE}
 import plugin.callbacks.{delay_of, handled as answered_handled}
 import plugin.stats.{SLOT_CALLBACK, SLOT_OTHER}
@@ -648,6 +653,19 @@ const MOST_UNREAD: usize = MAX_FRAME + 3
 /// (CAL-2019) as long as its keep-alives let it, 30 seconds: 8 MiB, where a real client sends a few
 /// KB a second, with room for an item or a book as long as a frame holds.
 const MOST_UNREAD_IN_PLAY: usize = 4 * MOST_UNREAD
+
+/// Where and how plugins' web pages are served (CAL-2732).
+pub struct PageSettings {
+    /// The address and port of `plugin-web-bind`, or none for the game's own port.
+    pub bind: (String, u16)? = none
+    /// `plugin-web-connections-per-address`.
+    pub per_address: usize = 32
+    /// The host of `plugin-web-url` where that's HTTPS, in lowercase.
+    pub secure_host: String = String()
+    /// Whether connections are passed on through pipes even where they could be handed over, for the
+    /// tests of what Windows does.
+    pub pipes: bool = false
+}
 
 /// How many `status_ping` events a tick fires at most, and how many `pre_auth` events, so a peer
 /// that opens connection after connection can't have the plugins called for each (D2315). A
@@ -9514,6 +9532,17 @@ pub struct Network {
     // The connections that download a resource pack, and one that just turned out to ask for one.
     downloads: Downloads = Downloads {}
     asks_pack: Conn? = none
+    // The plugins' web pages (CAL-2732): the settings, the thread that serves them once there's a
+    // visitor or a port to listen on, and by how often the routes and packs had changed when it or
+    // the gate was last told of them. What the gate's to be told waits in `pages_line`.
+    page_settings: PageSettings = PageSettings {}
+    web_pages: Pages? = none
+    pages_told: (u64, u64)? = none
+    pages_line: String? = none
+    pages_stopped: bool = false
+    gate_pages: bool = false
+    old_gate_named: bool = false
+    listens_on: u16 = 0
     plugin_asset_pack: PluginPackZip? = none
     display_models: DisplayModels = DisplayModels {}
     plugin_asset_offer: Uuid? = none
@@ -11537,6 +11566,10 @@ impl Network {
     /// The port the server listens on, as it bound it or a hot restart's new process took its
     /// listener over (CAL-909), which a restart pauses and a restart by transfer stops listening on.
     pub fn set_listen_port(mut self, port: u16) {
+        if self.listens_on != port {
+            self.listens_on = port
+            self.pages_told = none
+        }
         self.hot.port = port
     }
 
@@ -17538,6 +17571,7 @@ impl Network {
                 return (true, false)
             },
             Event.Received(c) => {
+                if self.page_event(e) { return (true, false) }
                 if self.downloads.has(c) {
                     self.link.received(c, now)
                     let bytes = self.link.read(c)
@@ -17558,6 +17592,7 @@ impl Network {
                 return (true, true)
             },
             Event.Closed(c) => {
+                if self.page_event(e) { return (true, false) }
                 if self.turned_away(c) { return (true, false) }
                 if self.downloads.has(c) {
                     self.link.closed(c, now)
@@ -17585,6 +17620,7 @@ impl Network {
                 return (true, false)
             },
             Event.Connected(c) => {
+                if self.page_event(e) { return (true, false) }
                 if not self.turned_away(c) { return (false, false) }
                 self.link.close(c)
                 return (true, false)
@@ -32655,9 +32691,12 @@ impl Network {
             con.bytes_in += u64(came)
             con.last_read = now
         }
-        if con.phase == Phase.Handshake and con.pending_handshake == none and self.publishes_packs() and asks_http(con.codec.peek()) {
-            self.asks_pack = some(con.conn)
-            return true
+        if con.phase == Phase.Handshake and con.pending_handshake == none {
+            let pages = self.has_pages() and speaks(con.codec.peek()) == Speaks.Http
+            if pages or (self.publishes_packs() and asks_http(con.codec.peek())) {
+                self.asks_pack = some(con.conn)
+                return true
+            }
         }
         if not con.started {
             if came == 0 { return true }
@@ -32691,7 +32730,165 @@ impl Network {
     fn begin_download(mut self, c: Conn, now: u64) {
         let con = self.take_conn(c.slot()) else return
         let origin = if let peer = con.peer { origin_key(peer.ip) } else { 0 }
+        if self.is_for_pages(con.codec.peek()) {
+            self.give_to_pages(c, con.peer, origin, con.out.is_gated(), con.codec.peek())
+            return
+        }
         if self.downloads.take(self.link.sockets(), c, origin, con.out.is_gated(), now) { self.pack_asked(c, con.codec.peek(), now) }
+    }
+
+    // Whether a plugin has web pages on the game's own port.
+    fn has_pages(self) -> bool {
+        if self.page_settings.bind != none { return false }
+        let d = self.driver.value else return false
+        return d.host.has_web()
+    }
+
+    // Whether a request that began with `first` is for the pages: any but for a pack that's published.
+    fn is_for_pages(self, first: List<u8>) -> bool {
+        if not self.has_pages() { return false }
+        let target = first_target(first) else return true
+        let d = self.driver.value else return false
+        let hash = pack_at(target, d.host.pack_path()) ?? pack_at(target, "/") else return true
+        return d.host.published_pack(hash) == none
+    }
+
+    // The connection `c`, which isn't one of the server's any more, goes to the pages' thread with
+    // what it has sent. A replay has no sockets, and does no more than let go of it too.
+    fn give_to_pages(mut self, c: Conn, peer: Address?, origin: i64, by_gate: bool, bytes: List<u8>) {
+        let net = self.link.sockets() else return
+        if not by_gate and peer != none and not self.pages_stopped {
+            if self.web_pages == none {
+                match Pages.start(none, pipes: self.page_settings.pipes) {
+                    ok(started) => {
+                        var p = started
+                        p.tell(self.page_table())
+                        self.web_pages = some(p)
+                    },
+                    err(e) => self.logs.push(Entry.warn(log_plugin_web(self.locale, e))),
+                }
+            }
+            if let p = mut self.web_pages {
+                if p.give(net, c, peer!, origin, bytes.copy()) { return }
+            }
+        }
+        // The gate takes these itself. One of an older build can't, nor before it's told of a page.
+        var asked: PageRequest? = none
+        if let end = head_end(bytes, 0) {
+            if let ok(r) = read_page_request(bytes[..end].copy()) { asked = some(r) }
+        }
+        let said = away_answer(asked, web_page_away(self.locale), self.waiting_page(), false)
+        if by_gate {
+            net.write(c, gate_record(DATA, said))
+            net.write(c, gate_record(CLOSE, [0u8]))
+        } else {
+            net.write(c, said)
+        }
+        net.close(c, 1000)
+    }
+
+    // Whether `e` is of a page's connection that the pages' thread couldn't be handed.
+    fn page_event(mut self, e: Event) -> bool {
+        if self.web_pages == none { return false }
+        let net = self.link.sockets() else return false
+        if let p = mut self.web_pages { return p.handle(net, e) }
+        return false
+    }
+
+    // What a browser shows that opens a page while its program doesn't answer.
+    fn waiting_page(self) -> String {
+        return waiting_page(self.locale.tag(), web_page_title(self.locale), web_page_again(self.locale))
+    }
+
+    fn page_table(self) -> PageTable {
+        var t = PageTable { per_address: self.page_settings.per_address, downloads: self.downloads.per_address, secure_host: self.page_settings.secure_host.copy(), away: web_page_away(self.locale) }
+        t.away_page = self.waiting_page()
+        if self.listens_on != 0 { t.own_ports.push(self.listens_on) }
+        if let (_, port) = self.page_settings.bind { t.own_ports.push(port) }
+        if let d = self.driver.value {
+            t.routes = d.host.web_routes()
+            t.packs = d.host.published_packs()
+            t.pack_path = d.host.pack_path()
+        }
+        return t
+    }
+
+    /// Where and how plugins' web pages are served.
+    pub fn set_pages(mut self, settings: own PageSettings) {
+        self.page_settings = settings
+        self.pages_told = none
+    }
+
+    /// Whether the gate can serve them, where there is one.
+    pub fn set_gate_pages(mut self, can: bool) {
+        self.gate_pages = can
+    }
+
+    /// Tells the pages' thread, or the gate, what plugins have pages for since the last time, and
+    /// starts the listener of `plugin-web-bind` with the first. Run often, on a live server alone,
+    /// and before its ticks. Gives why the listener couldn't start, to be logged.
+    pub fn serve_pages(mut self) -> String? {
+        var told = List<PagesTold>()
+        if let p = mut self.web_pages {
+            while let t = p.next_told() { told.push(t) }
+        }
+        for t in told {
+            self.logs.push(match t {
+                PagesTold.Panicked => Entry.warn(log_web_panicked(self.locale)),
+                PagesTold.GaveUp => Entry.warn(log_web_gave_up(self.locale)),
+            })
+        }
+        let changes = if let d = self.driver.value { (d.host.web_changes(), d.host.pack_changes()) } else { (0u64, 0u64) }
+        if self.pages_stopped or self.pages_told == some(changes) { return none }
+        self.pages_told = some(changes)
+        let table = self.page_table()
+        let any = not table.routes.is_empty()
+        if self.page_settings.bind == none and self.behind_gate() {
+            if self.gate_pages {
+                self.pages_line = some(bytes_hex(table.encode()))
+            } else if any and not self.old_gate_named {
+                self.old_gate_named = true
+                self.logs.push(Entry.warn(log_web_old_gate(self.locale)))
+            }
+            return none
+        }
+        if self.web_pages == none and any and self.page_settings.bind != none {
+            match Pages.start(self.page_settings.bind.copy(), pipes: self.page_settings.pipes) {
+                ok(p) => self.web_pages = some(p),
+                err(e) => return some(e),
+            }
+        }
+        if let p = mut self.web_pages { p.tell(table) }
+        return none
+    }
+
+    /// What the gate's to be told of the pages, once each time it changes.
+    pub fn take_pages_line(mut self) -> String? {
+        return self.pages_line.take()
+    }
+
+    /// Ends every page's connection here, and the listener, as the server stops or hands over.
+    pub fn stop_pages(mut self) {
+        self.pages_stopped = true
+        self.pages_told = none
+        let net = self.link.sockets()
+        if let p = self.web_pages.take() { p.stop(net) }
+    }
+
+    /// Serves them again, after a restart that failed.
+    pub fn resume_pages(mut self) {
+        self.pages_stopped = false
+        self.pages_told = none
+    }
+
+    /// For the tests: has a request for `/panic` meet a bug, or the pages' whole loop, and how many
+    /// connections' bytes are passed on here.
+    pub fn trap_pages(mut self, whole: bool) {
+        if let p = mut self.web_pages { p.trap(whole) }
+    }
+
+    pub fn page_relays(self) -> usize {
+        return if let p = self.web_pages { p.relaying() } else { 0 }
     }
 
     // What came on a download's connection.
@@ -165549,27 +165746,6 @@ fn ip_text(ip: Ip) -> String {
 fn addr_string(a: Address?) -> String {
     let addr = a else return String("<unknown>")
     return ip_addr_string(addr.ip)
-}
-
-/// The address a login counts against while it waits at `pre_auth` (D2315): an IPv4 address, as
-/// such or mapped into IPv6 by a dual-stack socket, or an IPv6 address's first 48 bits, the most
-/// a site is commonly given, so the addresses one site holds count once.
-pub fn origin_key(ip: Ip) -> i64 {
-    match ip {
-        Ip.V4(b) => return (i64(b[0]) << 24) | (i64(b[1]) << 16) | (i64(b[2]) << 8) | i64(b[3]),
-        Ip.V6(b, _) => {
-            var v4 = b[10] == 0xff and b[11] == 0xff
-            for i in 0usize..10 {
-                if b[i] != 0 { v4 = false }
-            }
-            if v4 { return (i64(b[12]) << 24) | (i64(b[13]) << 16) | (i64(b[14]) << 8) | i64(b[15]) }
-            var key: i64 = 1
-            for i in 0usize..6 {
-                key = (key << 8) | i64(b[i])
-            }
-            return key
-        },
-    }
 }
 
 // The IP as Guava's `InetAddresses.toAddrString` writes it: an IPv4 address dotted; an IPv6 one

@@ -26,6 +26,8 @@ Lägg sedan till servern under Velocitys `[servers]` som vilken annan server som
 
 Spelarna kan inte ladda ner pluginernas resurspaket genom proxyn. Om någon av dina pluginer har ett sätter du `plugin-resource-pack-url` till en adress som spelarna når. Se [Resurspaket för pluginer](configuration.md#plugin-resource-packs).
 
+Detsamma gäller pluginernas webbsidor. Sätt `plugin-web-url` till en adress som webbläsare når. Se [Webbsidor från pluginer](configuration.md#plugin-web-pages).
+
 ## Vad den gör {#what-it-does}
 
 - Efter en spelares hello ber Calcite proxyn om spelarens data på `velocity:player_info`, version 4, och kontrollerar signaturen med hemligheten.

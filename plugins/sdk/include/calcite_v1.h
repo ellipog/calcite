@@ -32,9 +32,9 @@ extern "C" {
 #endif
 
 #define CALCITE_V1_ABI_MAJOR 1u
-#define CALCITE_V1_ABI_MINOR 19u
-#define CALCITE_V1_ABI_VERSION 0x10013u
-#define CALCITE_V1_FN_COUNT 278u
+#define CALCITE_V1_ABI_MINOR 20u
+#define CALCITE_V1_ABI_VERSION 0x10014u
+#define CALCITE_V1_FN_COUNT 280u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -120,6 +120,7 @@ extern "C" {
 #define CALCITE_V1_FEATURE_PLUGIN_EVENTS 10u
 #define CALCITE_V1_FEATURE_MANAGEMENT_RPC 11u
 #define CALCITE_V1_FEATURE_RESOURCE_PACKS 12u
+#define CALCITE_V1_FEATURE_WEB 13u
 
 #define CALCITE_V1_CAP_EVENTS 0u
 #define CALCITE_V1_CAP_COMMANDS 1u
@@ -149,6 +150,7 @@ extern "C" {
 #define CALCITE_V1_CAP_MINE_FROM_ORIGIN 25u
 #define CALCITE_V1_CAP_MINING_OBSERVER 26u
 #define CALCITE_V1_CAP_VISIBILITY_CONTROL 27u
+#define CALCITE_V1_CAP_WEB 28u
 
 #define CALCITE_V1_HANDLE_PLAYER 1u
 #define CALCITE_V1_HANDLE_ENTITY 2u
@@ -1463,6 +1465,8 @@ typedef struct CalciteHostV1 {
     int32_t (*event_flags)(void* host, uint64_t ctx, uint32_t* out);
     int32_t (*particle_show)(void* host, uint64_t ctx, uint64_t world, const uint8_t* particle_ptr, size_t particle_len, const uint8_t* at_ptr, size_t at_len, const uint8_t* spread_ptr, size_t spread_len, int32_t count, float speed, uint32_t flags, uint64_t player);
     int32_t (*block_decay_leaves)(void* host, uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t state);
+    int32_t (*web_route)(void* host, uint64_t ctx, const uint8_t* path_ptr, size_t path_len, const uint8_t* address_ptr, size_t address_len);
+    int32_t (*web_url)(void* host, uint64_t ctx, uint64_t connection, const uint8_t* path_ptr, size_t path_len, uint8_t* out_ptr, size_t out_cap);
 } CalciteHostV1;
 
 /* The host's ABI version. A plugin built against a later minor version checks features before
@@ -2802,6 +2806,26 @@ CALCITE_V1_IMPORT("particle_show") int32_t calcite_v1_particle_show(uint64_t ctx
  * tick rules and drops apply. (ID 277)
  */
 CALCITE_V1_IMPORT("block_decay_leaves") int32_t calcite_v1_block_decay_leaves(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t state);
+/* From now on, web requests under `path` go to the program at `address`, off the tick. The longest
+ * path that fits a request wins. The route is this plugin's until it gives it up, is disabled or
+ * unloads. A live reload's new version sets its own, as does every start. Calcite takes out what a
+ * client says about where it comes from, and adds `X-Forwarded-For`, `X-Forwarded-Host`,
+ * `X-Forwarded-Proto`, `X-Real-IP` and `Forwarded` of its own, so the program can tell outside
+ * requests from the plugin's. Visitors get a 503 while nothing answers at `address`. Setting the
+ * same path again changes its address. Returns `conflict` if another plugin has the path,
+ * `bad_argument` for a path or address that can't be one, and `budget_exceeded` past 32 routes.
+ * (ID 278)
+ */
+CALCITE_V1_IMPORT("web_route") int32_t calcite_v1_web_route(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, const uint8_t* address_ptr, size_t address_len);
+/* The address where a player's browser finds one of this plugin's pages. It is `plugin-web-url`
+ * followed by `path` when the operator has set that. Otherwise it is `http://<host>:<port><path>`,
+ * with the host that player's client connected to and the port the pages are on. Returns
+ * `not_found` for a path under none of this plugin's routes. Returns `denied` without the setting
+ * when the address can't be known: behind Velocity forwarding, when the client sent a host that
+ * isn't a plain name or IP address, or when `plugin-web-bind` is an address only this machine
+ * reaches. (ID 279)
+ */
+CALCITE_V1_IMPORT("web_url") int32_t calcite_v1_web_url(uint64_t ctx, uint64_t connection, const uint8_t* path_ptr, size_t path_len, uint8_t* out_ptr, size_t out_cap);
 
 /* Read before anything else. A plugin whose major version differs from the host's is refused with
  * a clear message (D35). Returns The ABI version the plugin was built against, as `major << 16 |

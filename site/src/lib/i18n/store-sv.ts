@@ -126,6 +126,7 @@ export const STORE_SV: StoreDict = {
 		mine_from_origin: 'Fortsätter att bryta block åt en spelare som har gått vidare, upp till 16 block från det första',
 		mining_observer: 'Läser vad spelare bryter och vad anti-xray visar dem i närheten',
 		visibility_control: 'Gör anti-xray strängare för en spelare under en stund',
+		web: 'Lägger ut webbsidor från ett program på den här maskinen på serverns adress',
 	},
 	targets: {
 		'linux-x64': 'Linux x64',

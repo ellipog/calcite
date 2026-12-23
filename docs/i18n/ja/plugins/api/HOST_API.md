@@ -86,7 +86,7 @@ capabilities = ["files", "net_http"]
 
 デフォルトでは、サーバー管理者が `plugins/capabilities.toml` の `deny` に挙げたものを除き、プラグインが要求したすべての権限が付与されます。
 
-`calcite.properties` で `require-trusted-plugins=true` を設定すると、28 個の権限のうち、`files` のように要求するだけで付与されるのは 9 個だけになります。`providers`、`console`、`net_http` などの残り 19 個は、さらにサーバー管理者が `plugins/capabilities.toml` で付与する必要があります。
+`calcite.properties` で `require-trusted-plugins=true` を設定すると、29 個の権限のうち、`files` のように要求するだけで付与されるのは 9 個だけになります。`providers`、`console`、`net_http` などの残り 20 個は、さらにサーバー管理者が `plugins/capabilities.toml` で付与する必要があります。
 
 ```toml
 [plugins.notes]
@@ -123,8 +123,9 @@ ABI の現在のバージョンは 1.11 です。`calcite_v1` 向けにビルド
 16. [生のパケットと Mod 入りクライアント](../../docs/plugins/raw-packets.md)
 17. [非同期 I/O](../../docs/plugins/async-io.md)
 18. [リソースパック](../../docs/plugins/resource-packs.md)
-19. [ネイティブプラグインのパッケージ化](../../docs/plugins/packaging.md)
-20. [WASM プラグインのビルド](../../docs/plugins/wasm.md)
-21. [ライブリロード](../../docs/plugins/reloading.md)
-22. [権限と予算](../../docs/plugins/capabilities-and-budgets.md)
-23. [プラグインのテスト](../../docs/plugins/testing.md)
+19. [ウェブページ](../../docs/plugins/web-pages.md)
+20. [ネイティブプラグインのパッケージ化](../../docs/plugins/packaging.md)
+21. [WASM プラグインのビルド](../../docs/plugins/wasm.md)
+22. [ライブリロード](../../docs/plugins/reloading.md)
+23. [権限と予算](../../docs/plugins/capabilities-and-budgets.md)
+24. [プラグインのテスト](../../docs/plugins/testing.md)

@@ -2264,4 +2264,20 @@ int32_t calcite_v1_block_decay_leaves(uint64_t ctx, uint64_t world, const uint8_
     return t->block_decay_leaves(t->host, ctx, world, pos_ptr, pos_len, state);
 }
 
+int32_t calcite_v1_web_route(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, const uint8_t* address_ptr, size_t address_len) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 278u || (size_t)t->struct_size < offsetof(CalciteHostV1, web_route) + sizeof(t->web_route) || t->web_route == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->web_route(t->host, ctx, path_ptr, path_len, address_ptr, address_len);
+}
+
+int32_t calcite_v1_web_url(uint64_t ctx, uint64_t connection, const uint8_t* path_ptr, size_t path_len, uint8_t* out_ptr, size_t out_cap) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 279u || (size_t)t->struct_size < offsetof(CalciteHostV1, web_url) + sizeof(t->web_url) || t->web_url == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->web_url(t->host, ctx, connection, path_ptr, path_len, out_ptr, out_cap);
+}
+
 #endif
