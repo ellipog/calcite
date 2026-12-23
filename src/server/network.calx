@@ -49165,7 +49165,10 @@ impl Network {
             for n in 0..MENU_SLOTS { contents.push(con.player.inventory.menu_slot(n)) }
             let menu = menu_identity(con)
             let cancelled = self.inventory_click_cancelled(mut con, slot, i32(c.button), input, contents)
-            if menu_identity(con) != menu or con.closing or con.gone { return true }
+            if menu_identity(con) != menu or con.closing or con.gone {
+                self.send_unclicked(mut con)
+                return true
+            }
             if cancelled or not player_alive(con) or con.player.awaiting or con.player.mode == GameType.Spectator {
                 con.player.menu.reset_quickcraft()
                 self.send_inventory(mut con)
@@ -49184,7 +49187,7 @@ impl Network {
         var receipts = List<(usize, Tag)>()
         let done = if slot == 0 and self.watches_crafts() and slots.used != none {
             let (ok_click, edited) = self.craft_click(mut con, mut menu, mut slots, who, i32(c.button), input, mut fx, mut receipts) else {
-                self.correct_drop(mut con, true)
+                self.correct_own_click(mut con)
                 return true
             }
             resync = resync or edited
@@ -49196,7 +49199,7 @@ impl Network {
             accepted
         }
         if self.drops_asked(con) and not self.allow_menu_throws(mut con, mut fx) {
-            self.correct_drop(mut con, true)
+            self.correct_own_click(mut con)
             return true
         }
         // A swap moves stacks whole, the one held among them where it's swapped (CAL-1308).
@@ -51015,6 +51018,22 @@ impl Network {
         self.send_menu_data(mut con, true)
     }
 
+    // The off hand, after F on a container's slot that came to something other than the swap the
+    // client has shown by then. `send_container` can't put it right, as no container's menu has
+    // that slot.
+    fn send_off_hand(mut self, con: mut Connection) {
+        let shown = self.viewer_stack(con, held_in(con, 1))
+        self.send(mut con, ClientboundSetPlayerInventory { slot: 40, stack: shown }, State.Play)
+    }
+
+    // The inventory, off hand too, after a click that comes to nothing as a handler has opened
+    // another menu by then or moved the player away. The client has shown what the click did, and
+    // neither the new menu nor the old one's closing puts all of it right.
+    fn send_unclicked(mut self, con: mut Connection) {
+        if con.closing or con.gone or not in_world(con) or con.player.removed { return }
+        self.send_inventory(mut con)
+    }
+
     // The data slots of the menu the player has open, a beacon's, `dataAccess` (D521): each the
     // client hasn't got, `synchronizeDataSlotToRemote`, or all of them, as `sendInitialData` sends
     // them, with `ClientboundContainerSetData`.
@@ -51237,9 +51256,14 @@ impl Network {
         if c.container_id != id {
             return true
         }
+        let input = if c.input >= 0 and c.input <= 6 { c.input } else { 0 }
+        let off_hand = input == SWAP and i32(c.button) == 40
         // A spectator, or one dead or dying, `isDeadOrDying` (CAL-496).
         if con.player.mode == GameType.Spectator or not (con.player.entity_data.float(HEALTH) > 0.0f32) {
             self.send_container(mut con)
+            // Vanilla leaves the off hand as a spectator's client has swapped it with a chest's slot.
+            let ours = if let open = con.player.container { open.virtual_slots != none } else { false }
+            if off_hand and ours { self.send_off_hand(mut con) }
             return true
         }
         if not self.container_valid(con) {
@@ -51271,9 +51295,9 @@ impl Network {
         }
         if stale_take {
             self.send_container(mut con)
+            if off_hand { self.send_off_hand(mut con) }
             return true
         }
-        let input = if c.input >= 0 and c.input <= 6 { c.input } else { 0 }
         var cancelled = false
         // A virtual button can perform an action even though no stack moves.
         // Resend the view below if the click used an older state. Real menus
@@ -51286,17 +51310,21 @@ impl Network {
             for n in 0..size { contents.push(stack_in(slots, n)) }
             let menu = menu_identity(con)
             cancelled = self.inventory_click_cancelled(mut con, slot, i32(c.button), input, contents)
-            if menu_identity(con) != menu or con.closing or con.gone { return true }
             // A handler can move the viewer or change the block without
             // replacing the window. Recheck reach before moving any stacks.
-            if not self.container_valid(con) { return true }
+            if menu_identity(con) != menu or con.closing or con.gone or not self.container_valid(con) {
+                self.send_unclicked(mut con)
+                return true
+            }
             if not player_alive(con) or con.player.awaiting or con.player.mode == GameType.Spectator { cancelled = true }
         }
         if valid and not cancelled {
             if let view = menu_view {
-                if let still = con.player.container {
-                    if still.state != shown or still.id != id or still.tracked != some(view) { return true }
-                } else { return true }
+                let same = if let still = con.player.container { still.state == shown and still.id == id and still.tracked == some(view) } else { return true }
+                if not same {
+                    if off_hand { self.send_off_hand(mut con) }
+                    return true
+                }
                 if not self.menu_owner_live(view) {
                     self.close_and_tell(mut con)
                     return true
@@ -51304,9 +51332,14 @@ impl Network {
                 self.virtual_menu_event(mut con, view, VIRTUAL_MENU_PHASE_CLICK, some((slot, i32(c.button), input)))
                 // An edit already sent the new slots. Never resync a replacement
                 // as though it were the menu the player clicked.
-                let current = con.player.container else return true
-                let after = current.tracked else return true
-                if current.id != id or current.state != shown or after.view != view.view { return true }
+                let edited = if let current = con.player.container {
+                    let after = current.tracked else return true
+                    current.id != id or current.state != shown or after.view != view.view
+                } else { return true }
+                if edited {
+                    if off_hand { self.send_off_hand(mut con) }
+                    return true
+                }
             }
         }
         if cancelled or virtual_menu {
@@ -51314,6 +51347,7 @@ impl Network {
                 open.menu.reset_quickcraft()
             }
             self.send_container(mut con, stale: virtual_menu and c.state_id != shown)
+            if off_hand { self.send_off_hand(mut con) }
             return true
         }
         let who = clicker(con)
@@ -51352,11 +51386,15 @@ impl Network {
             slots.single_trade = true
         }
         var receipts = List<(usize, Tag)>()
+        // Whether a handler gave the craft another result than the one the client has shown.
+        var remade = false
         let done = if crafting {
             let (ok_click, edited) = self.craft_click(mut con, mut open.menu, mut slots, who, i32(c.button), input, mut fx, mut receipts) else {
                 self.correct_drop(mut con, true)
+                if off_hand { self.send_off_hand(mut con) }
                 return true
             }
+            remade = edited
             resync = resync or edited
             ok_click
         } else {
@@ -51368,6 +51406,7 @@ impl Network {
         if watched or crafting {
             if watched and not self.allow_menu_throws(mut con, mut fx) {
                 self.correct_drop(mut con, true)
+                if off_hand { self.send_off_hand(mut con) }
                 return true
             }
             con.player.container = none
@@ -51504,6 +51543,7 @@ impl Network {
             // `broadcastFullState`: each slot told to the listeners, then all of it sent (CAL-164).
             self.listen_container(mut con)
             self.send_container(mut con)
+            if off_hand and remade { self.send_off_hand(mut con) }
         } else {
             // A menu that broadcast its changes during the click, with remote updates held, has
             // told its listeners of each slot already, before any's sent (CAL-338).
@@ -110132,6 +110172,8 @@ impl Network {
             // Never send a replacement block's items through the stale menu.
             if not self.container_valid(con) {
                 self.close_and_tell(mut con)
+                // The client has thrown it by then, and a chest's closing doesn't say otherwise.
+                if click { self.send_unclicked(mut con) }
                 return
             }
             if click {
@@ -110145,6 +110187,13 @@ impl Network {
             if click { con.player.menu.reset_quickcraft() }
             self.send_inventory(mut con)
         }
+    }
+
+    // `correct_drop` for a click in the player's own inventory. A menu a handler has opened by then
+    // has no slots for the off hand, the armor or the 2x2 grid.
+    fn correct_own_click(mut self, con: mut Connection) {
+        self.correct_drop(mut con, true)
+        if con.player.container != none { self.send_unclicked(mut con) }
     }
 
     // `ServerPlayer.drop(all)`: one of what the player holds taken, or all of it, and the menu's
@@ -175103,6 +175152,14 @@ fn creative_mode_flushes_and_skips_redundant_item_lore() {
     server.refresh_item_lore(mut cur)
     let (initial_sent, has_one) = captured_contains_text(cur.carried.captured, ClientboundContainerSetContent.id(State.Play), "VIP One")
     assert(initial_sent == 1 and has_one)
+
+    // The off hand sent alone, after F in a container, has it too.
+    cur.carried.captured.clear()
+    let badge = cur.player.inventory.menu_slot(36)
+    cur.player.inventory.set_menu_slot(45, badge)
+    server.send_off_hand(mut cur)
+    let (hand_sent, hand_has_one) = captured_contains_text(cur.carried.captured, ClientboundSetPlayerInventory.id(State.Play), "VIP One")
+    assert(hand_sent == 1 and hand_has_one)
 
     // Transitioning into Creative must flush projected lore immediately without waiting for any tick/barrier.
     cur.carried.captured.clear()
