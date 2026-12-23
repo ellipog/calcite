@@ -1,0 +1,156 @@
+/// Checks that the server takes in every step its light did while it was busy, however many there are
+/// (CAL-3068). Light wakes the server's poll for each step, but the wakes that come before the poll
+/// are one, and the server takes in at most 64 of a dimension's steps for it. The rest used to wait
+/// for whatever woke the server next, which here is nothing.
+///
+/// A flat world with no one in it has `STEPS` blocks set, its poll not run meanwhile. Light is done
+/// with each before the next is set, so each is a step of its own. Then the server's polled, with no
+/// tick:
+///
+/// - `one thread`: it takes them in over more than one wake, so a long run of light doesn't hold it
+///   up, and then nothing wakes it any more.
+/// - `split`: the same with light split over threads, as a bulk pregeneration has it.
+/// - `gated`: the same with `rig-gate`, which holds the steps till there are no more.
+/// - `recorded`: the same as it's recorded, and the recording replays the same.
+/// - `joined` and `stopped`: after one wake, light goes back to one thread, or the server stops. Both
+///   wait for all of light's steps, the one the server found but didn't take in among them.
+module test.cal_3068
+
+import server.link.{Link}
+import server.network.{Network}
+import std.net.{Event, Net}
+import std.thread.{sleep}
+import std.time.{Instant}
+import test.disconnect_journal_save.{stop_server}
+import test.support.hostile.{Rig, Vanilla, WORLDS, load_vanilla_data, open_server_on}
+import world.pos.{BlockPos}
+
+// More than two wakes' steps.
+const STEPS: i32 = 150
+
+const WAIT_SECS: f64 = 120.0
+
+const LAMP: BlockPos = BlockPos { x: 8, y: -40, z: 8 }
+
+enum After {
+    Polls
+    Joins
+    Stops
+}
+
+fn check(good: bool, what: String) {
+    if not good {
+        panic("cal_3068: {what}")
+    }
+}
+
+// Waits, without polling, till the Overworld's light has done all it was handed.
+fn light_idle(rig: Rig) {
+    let start = unsafe { Instant.now() }
+    loop {
+        var idle = true
+        for (dimension, probe) in rig.server.light_probes_for_test() {
+            if dimension != "minecraft:overworld" { continue }
+            for asked in probe.ask() {
+                var reply = asked.share()
+                let d = unsafe { reply.wait_for(60000000000) } ?? panic("cal_3068: light didn't answer in a minute")
+                idle = idle and d.asks == 0 and not d.lighting
+            }
+        }
+        if idle { return }
+        check(unsafe { Instant.now() }.secs_since(start) < WAIT_SECS, "light never got to the end of what it was handed")
+        unsafe { sleep(1000000) }
+    }
+}
+
+// Polls once, for up to `ms` milliseconds: whether anything woke the server.
+fn woken(rig: mut Rig, ms: i64) -> bool {
+    var events = List<Event>()
+    rig.net.poll(ms, mut events)
+    for e in events { _ = rig.server.handle(e, rig.now) }
+    return not events.is_empty()
+}
+
+fn poll_all(rig: mut Rig, what: str) {
+    var wakes = 0
+    while rig.server.work_away() {
+        check(woken(mut rig, 30000), "{what}: nothing woke the server for 30 s after {wakes} wakes: {rig.server.loopback_work_for_test()}")
+        wakes += 1
+    }
+    check(wakes > 2, "{what}: the server took in the steps of {STEPS} asks in {wakes} wakes")
+    var again = 0
+    while again < 20 and woken(mut rig, 0) { again += 1 }
+    check(again < 20, "{what}: something still wakes the server with all of light's steps taken in")
+}
+
+fn busy(v: Vanilla, what: str, shards: usize = 1, gated: bool = false, records: bool = false, after: After = After.Polls) -> List<u8> {
+    var given = v.copy()
+    given.world.settings.rig_gate = gated
+    let net = Net.new()!
+    let server = open_server_on(given, if records { Link.record(net) } else { Link.live(net) }, "{WORLDS}/cal3068", true)
+    var rig = Rig { net: net, server: server, port: 0, clients: [], now: 0, loud: false }
+    rig.server.rcon("forceload add 0 0")
+    check(rig.server.rcon_reply().contains("force load"), "forceload: {rig.server.rcon_reply()}")
+    for _ in 0..20 {
+        rig.now += 50000000
+        rig.server.tick(rig.now)
+        rig.settle()
+    }
+    let (_, dark) = rig.server.light_at_for_test(0, LAMP)
+    check(dark == 0, "{what}: the block light was {dark} before any was set")
+    if shards > 1 {
+        rig.server.split_light_for_test(0, shards)
+        rig.settle()
+    }
+
+    for i in 0..STEPS {
+        // The last one's a light.
+        let block = if i % 2 == 1 { "glowstone" } else { "stone" }
+        rig.server.rcon("setblock {LAMP.x} {LAMP.y} {LAMP.z} {block}")
+        let said = rig.server.rcon_reply()
+        check(said.contains("Changed the block"), "{what}: setblock {block}: {said}")
+        light_idle(rig)
+    }
+    match after {
+        After.Polls => poll_all(mut rig, what),
+        After.Joins | After.Stops => {
+            check(woken(mut rig, 30000) and rig.server.work_away(), "{what}: the server took in all of light's steps in one wake")
+        },
+    }
+
+    if after != After.Stops {
+        if shards > 1 {
+            rig.server.split_light_for_test(0, 0)
+            rig.settle()
+        }
+        let (_, lit) = rig.server.light_at_for_test(0, LAMP)
+        check(lit == 15, "{what}: the block light is {lit} by the last block, not 15")
+    }
+    var log = List<u8>()
+    if records {
+        _ = rig.server.take_logs()
+        log = rig.server.take_log()
+    }
+    stop_server(mut rig)
+    check(rig.server.closing() == 0 and not rig.server.work_away(), "{what}: the server stopped with work left: {rig.server.loopback_work_for_test()}")
+    println("ok {what}")
+    return log
+}
+
+fn replayed(v: Vanilla, log: own List<u8>) {
+    var server: Network = open_server_on(v, Link.replay(log)!, "{WORLDS}/cal3068-replay", true, false)
+    let report = server.replay_all()
+    check(report.same() and report.compared > 0, "the recording doesn't replay the same: {report.to_string()}")
+    println("ok replayed")
+}
+
+pub fn main() {
+    let v = load_vanilla_data()
+    _ = busy(v, "one thread")
+    _ = busy(v, "split", shards: 2)
+    _ = busy(v, "gated", gated: true)
+    _ = busy(v, "joined", shards: 2, after: After.Joins)
+    _ = busy(v, "stopped", after: After.Stops)
+    replayed(v, busy(v, "recorded", records: true))
+    println("ok")
+}

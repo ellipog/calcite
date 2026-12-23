@@ -182,7 +182,7 @@ Un comando está por ejecutarse: el de un jugador en su región, o el de la cons
 | Campo | Tipo | Mutable | Descripción |
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | no | El jugador que envió el comando. Se omite cuando viene de la consola. Opcional. |
-| `command` | `str` | sí | El comando, sin la `/`. |
+| `command` | `str` | sí | El comando, sin la `/` que teclea un jugador. Uno cambiado para que empiece con `/` solo se ejecuta si el comando de un plugin tiene ese nombre, como `//set`. Si no, se descarta. |
 | `rcon` | `bool` | no | Si llegó por RCON. Se omite en los demás casos. Opcional. |
 
 ## player_interact_block

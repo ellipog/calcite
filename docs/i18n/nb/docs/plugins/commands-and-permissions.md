@@ -89,7 +89,7 @@ En egendefinert type implementerer `Argument`. Den angir `READS` (`"word"`, `"ph
 
 | Hjelpefunksjon | Hva den gjør |
 | --- | --- |
-| `CommandInput.read(data)` | Leser inndataene til et kommandokall. `command` er navnet kommandoen ble registrert med, `label` er navnet slik det ble skrevet, for eksempel `shop:balance`, `sender` er avsenderen (en `Source`), `args` gir argumentene etter navn og `suggest` gir argumentet og den uferdige teksten i en forespørsel om fullføring. |
+| `CommandInput.read(data)` | Leser inndataene til et kommandokall. `command` er navnet kommandoen ble registrert med, `label` er navnet slik det ble skrevet, for eksempel `shop:balance`, `path` er alle ordene i stien, `sender` er avsenderen (en `Source`), `args` gir argumentene etter navn og `suggest` gir argumentet og den uferdige teksten i en forespørsel om fullføring. |
 | `arg_text(cmd, name)` | Et `String`-argument eller råteksten i et egendefinert argument. |
 | `arg_value<T>(cmd, name)` | Et argument lest som `T`, for eksempel `i32`, `BlockPos` eller `Greedy`. |
 | `arg_player(cmd, name)` | Et `Player`-argument. |
@@ -107,7 +107,7 @@ En spesifikasjon kan mer enn `@command`, for eksempel en sti på flere ord eller
 
 | Nøkkel | Innhold |
 | --- | --- |
-| `path` | En liste med de faste ordene i kommandoen, 1 til 8. |
+| `path` | En liste med de faste ordene i kommandoen, 1 til 8. Det første kan begynne med en `/`, som gir en kommando som `//set`. |
 | `args` | En liste med argumentene, opptil 16. |
 | `optional_from` | Indeksen til det første argumentet som kan utelates, eller antallet argumenter hvis ingen kan utelates. |
 | `permission` | Noden kommandoen krever, eller en tom streng. |
@@ -148,7 +148,9 @@ impl Part for KitCommand {
 }
 ```
 
-`part_call` i samme del håndterer deretter kallet, som i eksempelet Homes.
+`part_call` i samme del håndterer deretter kallet, som i eksempelet Homes. `CommandInput.read` gir alle ordene i stien i `path`, så kommandoer med samme første ord kan skilles fra hverandre. `command` er bare det første ordet. En eldre server sender ikke mer enn det, og da har `path` ett ord. Sammenlign i så fall `target` i kallet med handlet som `command_register` returnerte.
+
+En kommando som er registrert med stien `["/set"]`, eller med `@command("/set")`, er `//set` i chatten og `/<plugin>:/set` med pluginens ID. Konsollen og RCON fjerner én `/` fra starten av en linje, så der er den også `//set`. En linje i en funksjonsfil kan ikke begynne med `/`, så skriv `<plugin>:/set` der. `command_run_console` bruker linjen som den er, så der er den `/set`. En eldre server avviser et slikt navn med `bad_layout`.
 
 ## Tillatelsesnoder {#permission-nodes}
 
@@ -172,7 +174,7 @@ Svarene mellomlagres i hver region ut ticken, så det koster lite å sjekke samm
 
 | Kall | Hva det gjør | Mulige feil |
 | --- | --- | --- |
-| `command_register(spec)` | Registrerer en kommando fra en NBT-spesifikasjon med fast kommandosti, argumenter og parsere, første valgfrie argument, tillatelsesnode og virkeområde. Returnerer kommandoens handle. Kalles av `@command`. Bare i den globale instansen ved innlasting. Krever `commands`. | `bad_layout` for en ugyldig spesifikasjon. Serverloggen viser årsaken. Stien kan ha opptil 8 ord på 1 til 64 tegn, med små bokstaver, tall, `_`, `-` eller `.`. Det kan være opptil 16 argumenter med ulike navn, og navnet på et `message`-argument kan ha opptil 16 tegn. Grenser må passe til parseren, og parserne må være tillatt for pluginkommandoer. `conflict` for en sti pluginen allerede har registrert, eller en fast tekst og et argument med samme navn på samme sted. `bad_argument` for plugin-ID-er med `.`, som ikke kan brukes som kommandoprefiks. `wrong_phase` etter innlasting. |
+| `command_register(spec)` | Registrerer en kommando fra en NBT-spesifikasjon med fast kommandosti, argumenter og parsere, første valgfrie argument, tillatelsesnode og virkeområde. Returnerer kommandoens handle. Kalles av `@command`. Bare i den globale instansen ved innlasting. Krever `commands`. | `bad_layout` for en ugyldig spesifikasjon. Serverloggen viser årsaken. Stien kan ha opptil 8 ord på 1 til 64 tegn, med små bokstaver, tall, `_`, `-` eller `.`, og det første kan ha en `/` foran. Det kan være opptil 16 argumenter med ulike navn, og navnet på et `message`-argument kan ha opptil 16 tegn. Grenser må passe til parseren, og parserne må være tillatt for pluginkommandoer. `conflict` for en sti pluginen allerede har registrert, eller en fast tekst og et argument med samme navn på samme sted. `bad_argument` for plugin-ID-er med `.`, som ikke kan brukes som kommandoprefiks. `wrong_phase` etter innlasting. |
 | `command_reply(text, failure)` | Svarer den som kjørte kommandoen, i rødt når `failure` er true. `text` er en tekstkomponent i NBT. Svar sendes i rekkefølge når kallet returnerer, og forkastes ved feil. Regional eller global instans. | `bad_argument` hvis `text` ikke er en tekstkomponent eller er større enn 1 MiB. `budget_exceeded` når endringene kallet har lagt i kø, overstiger 8 MiB. |
 | `command_run_console(line)` | Legger en kommando uten `/` i kø. Den kjøres som konsollen ved barrieren. Kommandoer fra en callback som gir feil, forkastes. Global instans. Krever `console`, som lar pluginen kjøre alle kommandoer som finnes. Med `require-trusted-plugins=true` må derfor en operatør [gi rettigheten](capabilities-and-budgets.md#capabilities) eller klarere pluginen. | `bad_argument` for tom linje eller linjeskift i kommandoen. `budget_exceeded` når kallet har brukt opp bytebudsjettet for effekter. |
 | `permission_register(node, granted_to)` | Registrerer en node med tilhørende `PermissionDefault`. Ny registrering endrer standarden. Kalles av `@permission`. Bare i den globale instansen ved innlasting. | `bad_argument` for ugyldig node eller standardverdi over 5. `conflict` for en node en annen plugin har registrert. `wrong_phase` etter innlasting. |

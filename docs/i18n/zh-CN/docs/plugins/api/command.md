@@ -23,7 +23,7 @@ int32_t calcite_v1_command_register(uint64_t ctx, const uint8_t* spec_ptr, size_
 
 | 参数 | 类型 | 说明 |
 | --- | --- | --- |
-| `spec` | `bytes` | 一个 NBT 复合标签：`path` 为字面词；`args` 为参数及其 Brigadier 解析器；`optional_from` 为第一个可选参数的索引；`permission` 为权限节点；`scope` 为 `region`（仅限玩家）或 `global`（控制台也可运行）。另有 `replace`（布尔值，用于占用原版已有的名称，需要 `whole_world`）和 `namespace`（插件某个数据文件夹的小写名称，代替插件 ID 放在命令名称之前）。 |
+| `spec` | `bytes` | 一个 NBT 复合标签：`path` 为字面词，其中第一个词本身可以以 `/` 开头；`args` 为参数及其 Brigadier 解析器；`optional_from` 为第一个可选参数的索引；`permission` 为权限节点；`scope` 为 `region`（仅限玩家）或 `global`（控制台也可运行）。另有 `replace`（布尔值，用于占用原版已有的名称，需要 `whole_world`）和 `namespace`（插件某个数据文件夹的小写名称，代替插件 ID 放在命令名称之前）。 |
 
 结果： [`handle:command`](README.md#handles). 命令。
 

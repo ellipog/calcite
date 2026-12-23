@@ -182,7 +182,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | 否 | 发出命令的玩家；由控制台发出时省略。 可选。 |
-| `command` | `str` | 是 | 命令，不含开头的 `/`。 |
+| `command` | `str` | 是 | 命令，不含玩家输入的开头 `/`。如果改成以 `/` 开头，只有某个插件的命令正好叫这个名称（例如 `//set`）时才会运行，否则会被丢弃。 |
 | `rcon` | `bool` | 否 | 是否通过 RCON 发来；否则省略。 可选。 |
 
 ## player_interact_block

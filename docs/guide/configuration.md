@@ -46,7 +46,7 @@ What each setting does:
 | `bug-report-link` | The link the game's pause menu offers for reporting a bug |
 | `region-file-compression`, `sync-chunk-writes` | How region files are written |
 | `entity-broadcast-range-percentage` | How far away players see entities, as a percentage of each kind's range |
-| `max-tick-time` | A tick that runs this many milliseconds late stops the server and writes a crash report to `crash-reports/`. 60000 by default, `-1` turns it off |
+| `max-tick-time` | A tick that takes this many milliseconds too long stops the server and writes a crash report to `crash-reports/`. A server that's only behind goes on. 60000 by default, `-1` turns it off |
 | `enable-rcon`, `rcon.port`, `rcon.password` | Remote console. Off by default, and off while the password is empty. Port 25575 |
 | `enable-query`, `query.port` | Answers GameSpy 4 queries, on UDP. Off by default. Port 25565. `query-plugins` in `calcite.properties` says whether it lists plugins |
 | `management-server-enabled`, `management-server-host`, `management-server-port`, `management-server-secret`, `management-server-allowed-origins`, `status-heartbeat-interval` | The management server: its address, `localhost` by default, its port, where 0 picks a free one, the 40 letters and digits a client signs in with, made as the file's first written, the web origins let in, and the seconds between the status notices it sends, 0 for none. Off by default |
@@ -124,6 +124,17 @@ With `seed-protection=true` in `calcite.properties`, Calcite places ores (the la
 - The world stays an ordinary world: vanilla opens it, ignores the key file and generates any new chunks from the seed.
 - `/seed` still shows the seed to operators.
 - It costs a few microseconds a chunk, and only as chunks are generated.
+
+## Big TNT explosions
+
+When thousands of TNT go off together, vanilla works out every explosion in the tick it's due in, and the server stands still until it's done. `tnt-max-tick-time=20` in `calcite.properties` keeps it running: once a tick has taken 20 milliseconds, TNT that hasn't had its turn waits for the next tick.
+
+- All of it still goes off, and an explosion still pushes TNT that waits. It takes longer until the last one has gone off, and players see waiting TNT hang in the air.
+- Each TNT waits for as many ticks as the others, and TNT always gets at least 5 milliseconds of a tick.
+- The rest of a tick comes after its TNT, so ticks take longer than the setting says. That's why 20 suits most servers, not 50.
+- While all TNT fits in the time it has, everything goes off in the tick it would in vanilla. Past that, a TNT cannon may miss. Leave the setting off where that matters more than lag.
+
+It's off by default, and does nothing while the server records its inputs.
 
 ## Language
 

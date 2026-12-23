@@ -122,7 +122,7 @@ Plugins nativos e WASM podem usar `player_join` ou `tick_start` global. As alter
 
 Emita uma chave de criador em uma conta autenticada no diretório. Clientes HTTP enviam a chave como token Bearer para `POST /mcp`. Para stdio, compile o agente com `calx build src/directory/agent.calx -o build/directory-agent`. Informe a URL completa, o caminho absoluto da chave e o caminho absoluto de um diretório de pacotes dedicado e confiável. Use HTTPS, exceto em conexões de loopback local.
 
-Crie um rascunho privado com `create_project` e consulte a revisão atual com `get_project` antes de editar ou enviar. Use `upload_release` com um arquivo em Base64 ou `upload_file` no stdio com apenas o nome de um arquivo `.calcite`. O rascunho não reserva o ID do plugin nem altera a ficha assinada.
+Crie um rascunho privado com `create_project` e consulte a revisão atual com `get_project` antes de editar ou enviar. Use `upload_release` com um arquivo em Base64 ou `upload_file` no stdio com apenas o nome de um arquivo `.calcite`. Um arquivo enviado via MCP pode ter no máximo 50 MiB (52428800 bytes). Se for maior, envie-o pelo Creator Studio. O rascunho não reserva o ID do plugin nem altera a ficha assinada.
 
 Use `update_project` para editar o nome, o resumo, a descrição em Markdown, a categoria, as tags, os links e as traduções (`en`, `zh`, `ja`, `es`, `pt`, `nb`, `sv`). `delete_project` exclui um rascunho privado, não uma versão publicada. Consulte o estado da revisão e os comentários com `list_releases`, `get_release` e `list_events`. Só um administrador da Loja pode aprovar ou publicar uma versão.
 

@@ -182,7 +182,7 @@ En kommando skal kjøres fra en spiller i spillerens region eller fra konsollen 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | nei | Spilleren som sendte kommandoen. Utelates for konsollen. Valgfritt. |
-| `command` | `str` | ja | Kommandoen uten `/`. |
+| `command` | `str` | ja | Kommandoen uten den `/`-en en spiller taster inn. En som er endret til å begynne med `/`, kjøres bare hvis en plugin har en kommando med det navnet, for eksempel `//set`. Ellers forkastes den. |
 | `rcon` | `bool` | nei | Om den kom over RCON. Utelates ellers. Valgfritt. |
 
 ## player_interact_block

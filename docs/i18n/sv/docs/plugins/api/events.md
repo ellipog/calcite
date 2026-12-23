@@ -182,7 +182,7 @@ Ett kommando ska just köras, från en spelare i spelarens region eller från ko
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | nej | Spelaren som skickade det, utelämnad för konsolen. Valfritt. |
-| `command` | `str` | ja | Kommandot, utan `/`. |
+| `command` | `str` | ja | Kommandot, utan det `/` som en spelare skriver. Ett som ändrats till att börja med `/` körs bara om en plugins kommando har det namnet, till exempel `//set`. Annars kastas det. |
 | `rcon` | `bool` | nej | Om det kom över RCON. Utelämnas annars. Valfritt. |
 
 ## player_interact_block

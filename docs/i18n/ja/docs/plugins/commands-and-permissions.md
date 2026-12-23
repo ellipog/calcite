@@ -89,7 +89,7 @@ pub fn ping(ctx: GlobalCtx, src: Source, target: Player?) -> Text ! Text {
 
 | ヘルパー | 動作 |
 | --- | --- |
-| `CommandInput.read(data)` | コマンド呼び出しの入力を読み取ります：`command`（登録時の名前）、`label`（`shop:balance` のような、入力されたままの名前）、`sender`（`Source`）、名前ごとの `args`、補完要求の引数と入力途中のテキストである `suggest`。 |
+| `CommandInput.read(data)` | コマンド呼び出しの入力を読み取ります：`command`（登録時の名前）、`label`（`shop:balance` のような、入力されたままの名前）、`path`（パスのすべての語）、`sender`（`Source`）、名前ごとの `args`、補完要求の引数と入力途中のテキストである `suggest`。 |
 | `arg_text(cmd, name)` | `String` の引数、またはプラグイン独自の引数の生のテキスト。 |
 | `arg_value<T>(cmd, name)` | `i32`、`BlockPos`、`Greedy` などの `T` として読み取った引数。 |
 | `arg_player(cmd, name)` | `Player` の引数。 |
@@ -107,7 +107,7 @@ pub fn ping(ctx: GlobalCtx, src: Source, target: Player?) -> Text ! Text {
 
 | キー | 内容 |
 | --- | --- |
-| `path` | コマンドのリテラルの語のリスト。1 から 8 個。 |
+| `path` | コマンドのリテラルの語のリスト。1 から 8 個。最初の語は `/` で始めることができ、その場合は `//set` のようなコマンドになります。 |
 | `args` | 引数のリスト。最大 16 個。 |
 | `optional_from` | 省略できる最初の引数のインデックス。省略できる引数がなければ引数の数。 |
 | `permission` | 必要なノード、または空の文字列。 |
@@ -148,7 +148,9 @@ impl Part for KitCommand {
 }
 ```
 
-その後、Homes サンプルと同じように、部品の `part_call` が呼び出しを処理します。
+その後、Homes サンプルと同じように、部品の `part_call` が呼び出しを処理します。`CommandInput.read` の `path` にはパスのすべての語が入るので、最初の語が同じコマンドも区別できます。`command` は最初の語だけです。古いサーバーは最初の語しか送らないため、`path` も 1 語になります。その場合は、呼び出しの `target` を `command_register` が返したハンドルと比べてください。
+
+パス `["/set"]` または `@command("/set")` で登録したコマンドは、チャットでは `//set`、プラグイン ID を付けると `/<plugin>:/set` になります。コンソールと RCON は行の先頭の `/` を 1 つ取り除くので、そこでも `//set` と入力します。関数ファイルの行は `/` で始められないので、`<plugin>:/set` と書いてください。`command_run_console` は渡された行をそのまま使うので、そこでは `/set` と書きます。古いサーバーはこのような名前を `bad_layout` で拒否します。
 
 ## パーミッションノード {#permission-nodes}
 
@@ -172,7 +174,7 @@ impl Part for KitCommand {
 
 | 呼び出し | 動作 | 失敗するステータス |
 | --- | --- | --- |
-| `command_register(spec)` | NBT の仕様からコマンドを登録します：リテラルのパス、パーサー付きの引数、最初の省略可能な引数、パーミッションノード、スコープ。コマンドのハンドルを返します。`@command` がこれを呼び出します。グローバルインスタンスで、読み込みフェーズのみ。`commands` が必要です。 | 読み取れない仕様は `bad_layout` で、理由はサーバーログに出ます：9 語以上のパス、1 から 64 文字の小文字の英字、数字、`_`、`-`、`.` でない語、17 個以上の引数、同じ名前の 2 つの引数、名前が 16 文字を超える `message` 引数、パーサーに合わない範囲、プラグインのコマンドが使えないパーサー。プラグインがすでに登録したパス、または同じ位置にある同じ名前のリテラルと引数は `conflict`。`.` を含むプラグイン ID は、コマンドの接頭辞にできないため `bad_argument`。読み込み後は `wrong_phase`。 |
+| `command_register(spec)` | NBT の仕様からコマンドを登録します：リテラルのパス、パーサー付きの引数、最初の省略可能な引数、パーミッションノード、スコープ。コマンドのハンドルを返します。`@command` がこれを呼び出します。グローバルインスタンスで、読み込みフェーズのみ。`commands` が必要です。 | 読み取れない仕様は `bad_layout` で、理由はサーバーログに出ます：9 語以上のパス、1 から 64 文字の小文字の英字、数字、`_`、`-`、`.` でない語（最初の語だけは、その前に `/` を付けられます）、17 個以上の引数、同じ名前の 2 つの引数、名前が 16 文字を超える `message` 引数、パーサーに合わない範囲、プラグインのコマンドが使えないパーサー。プラグインがすでに登録したパス、または同じ位置にある同じ名前のリテラルと引数は `conflict`。`.` を含むプラグイン ID は、コマンドの接頭辞にできないため `bad_argument`。読み込み後は `wrong_phase`。 |
 | `command_reply(text, failure)` | 現在のコマンドを実行した相手に応答します。`failure` が true の場合は赤字です。`text` は NBT のテキストコンポーネントです。応答は呼び出しが戻ったときに順番に送られ、呼び出しが失敗した場合は破棄されます。リージョンまたはグローバルインスタンス。 | `text` がテキストコンポーネントでないか 1 MiB を超える場合は `bad_argument`。呼び出しのキューに入った変更が 8 MiB を超えると `budget_exceeded`。 |
 | `command_run_console(line)` | `/` なしのコマンドをキューに入れ、バリアでコンソールとして実行します。失敗した呼び出しのコマンドは破棄されます。グローバルインスタンス。`console` が必要です。この権限はあらゆるコマンドを実行できるため、`require-trusted-plugins=true` の場合は、サーバー管理者が[付与する](capabilities-and-budgets.md#capabilities)か、プラグインを信頼する必要があります。 | 空行または改行を含む場合は `bad_argument`。呼び出しの効果予算を使い切った場合は `budget_exceeded`。 |
 | `permission_register(node, granted_to)` | ノードをその `PermissionDefault` とともに登録します。再度登録すると既定値が変わります。`@permission` がこれを呼び出します。グローバルインスタンスで、読み込みフェーズのみ。 | 無効なノード、または 5 を超える既定値は `bad_argument`。ほかのプラグインが登録したノードは `conflict`。読み込み後は `wrong_phase`。 |
