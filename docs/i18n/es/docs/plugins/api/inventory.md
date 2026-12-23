@@ -258,6 +258,24 @@ int32_t calcite_v1_player_item_lore(uint64_t ctx, uint64_t player, const uint8_t
 
 Devuelve 0 si la operación se completa correctamente.
 
+## item_parse
+
+Lee un objeto escrito como en un comando, por ejemplo `minecraft:stick[max_stack_size=5]`. Lo que viene después no se lee.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 316 | 1.21 | region, global, server | ninguna | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_item_parse(uint64_t ctx, const uint8_t* text_ptr, size_t text_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `text` | `str` | El texto. |
+
+Resultado: `bytes`. Un compuesto NBT: `item`, una pila de uno, y `read`, cuántas unidades UTF-16 del texto ocupa, o si no `error`, qué tiene de malo, en inglés, como lo dice un comando.
+
 ## menu_info
 
 El menú que un jugador tiene abierto, con lo que esta llamada haya cambiado en él. Su propio inventario también es uno, con el número 0.

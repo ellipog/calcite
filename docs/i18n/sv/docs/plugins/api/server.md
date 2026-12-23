@@ -288,3 +288,17 @@ int32_t calcite_v1_server_set_setting(uint64_t ctx, const uint8_t* name_ptr, siz
 | `value` | `bytes` | Värdet, som `server_settings` ger det. |
 
 Returnerar 0 vid framgång.
+
+## server_data_version
+
+Numret som spelet ger formatet på sina sparade data, som ökar med varje version: 5141 för 26.4.1.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 315 | 1.21 | region, global, worldgen, net, storage, server | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_server_data_version(uint64_t ctx, int32_t* out);
+```
+
+Resultat: `i32`. Numret.
