@@ -839,6 +839,15 @@ pub fn drop_item(ctx: RegionCtx, e: Event) ! AbiError {
     let Tag.Int(count) = stack["count"] else fail AbiError { code: -1 }
     if id == "minecraft:stone" {
         try Event.cancel(ctx, true)
+    } else if id == "minecraft:flint" {
+        try Event.cancel(ctx, true)
+        var to = where
+        to.x = 14.5
+        try ctx.player_teleport(player, to)
+    } else if id == "minecraft:bone" {
+        try Event.cancel(ctx, true)
+        let menu = try ctx.id_resolve(REGISTRY_MENU, String("minecraft:generic_9x3"))
+        _ = try ctx.inventory_open_virtual(player, menu, nbt("'Bones'"))
     } else if id == "minecraft:diamond" {
         // A rejected edit leaves the callback free to submit a valid one.
         let err(failure) = ctx.event_set_field("item", nbt("\{id:'minecraft:iron_sword',count:2\}")) else fail AbiError { code: -1 }
@@ -1131,6 +1140,21 @@ fn seen(c: mut Vanilla, rig: Rig, at: usize, from: usize, what: str, window: i32
             out.cursor = read_sent(mut c, mut rd, "{what}: the cursor")
             out.packets.push(name)
         }
+    }
+    return out
+}
+
+// The off hand in each `set_player_inventory` the client's been sent since `from`. No container's
+// menu has that slot, so it's all that puts F right after the server refuses it.
+fn off_hands(c: mut Vanilla, rig: Rig, at: usize, from: usize) -> List<Tag?> {
+    let names = packet_names(State.Play, Bound.Clientbound)
+    let raw = rig.clients[at].play_bytes.copy() ?? panic("no packets kept")
+    var out = List<Tag?>()
+    for i in from..raw.len() {
+        let (id, payload) = raw[i].copy()
+        if names[usize.wrap(id)] != "set_player_inventory" { continue }
+        var rd = Reader.new(payload)
+        if rd.varint()! == 40 { out.push(read_sent(mut c, mut rd, "the off hand")) }
     }
     return out
 }
@@ -1913,6 +1937,10 @@ fn exercise_virtual_menus(dir: String, runtime: String, drops: bool = false) {
     let names = packet_names(State.Play, Bound.Clientbound)
     var capture = Writer.new()
     for (z, type_id, own_slots) in [(2, 2u8, 27), (3, 9u8, 3), (4, 17u8, 5)] {
+        // Something in the off hand for the second menu only.
+        let spare = if z == 3 { some(parse(#"{id:"minecraft:shield",count:1}"#)!) } else { none }
+        rig.console(if z == 3 { "item replace entity Steve weapon.offhand with minecraft:shield" } else { "item replace entity Steve weapon.offhand with minecraft:air" })
+        rig.tick()
         let from = kept_count(rig, at)
         rig.send(at, use_on(BlockPos { x: 2, y: -60, z: z }, z))
         rig.tick()
@@ -1985,6 +2013,23 @@ fn exercise_virtual_menus(dir: String, runtime: String, drops: bool = false) {
                 synced += 1
             }
             assert(synced == 2 and rig.clients[at].state_id == latest, "{runtime}: expected both virtual replies, got {synced}")
+            // F has already swapped the client's off hand with the button. Neither reply has it.
+            let hands = off_hands(mut client, rig, at, before)
+            let swapped = action == 2 and button == 40i8
+            assert(hands == (if swapped { [spare.copy(), spare.copy()] } else { List<Tag?>() }), "{runtime}: off hand after {slot} {button} {action}: {hands}")
+        }
+        if z == 3 {
+            // A spectator's client swaps too, though no plugin hears of it.
+            rig.console("gamemode spectator Steve")
+            rig.tick()
+            let before = kept_count(rig, at)
+            let state = rig.clients[at].state_id
+            rig.send(at, click_slot(id, state, 0i16, 40i8, 2))
+            rig.tick()
+            let hands = off_hands(mut client, rig, at, before)
+            assert(lines(mut rig).is_empty() and hands == [spare.copy()], "{runtime}: a spectator's off hand: {hands}")
+            rig.console("gamemode survival Steve")
+            rig.tick()
         }
         // The next distinct click can arrive before the duplicate's reply.
         let current = rig.clients[at].state_id
@@ -2107,6 +2152,74 @@ fn changed_merchant_drop(rig: mut Rig, at: usize, runtime: String) {
     rig.console("clear Steve")
     rig.tick()
     println("{runtime} rejected stale merchant drops before and after one committed trade")
+}
+
+// F on an enchanting table's slot, which holds one. The stone in it has to go to the inventory,
+// and as that's full it's thrown, which the plugin refuses. The client's off hand is a stick short
+// by then.
+fn refused_swap(client: mut Vanilla, rig: mut Rig, at: usize, runtime: String) {
+    rig.console("setblock 3 -60 3 minecraft:enchanting_table")
+    rig.console("item replace entity Steve hotbar.0 with minecraft:stone")
+    rig.tick()
+    rig.send(at, use_on(BlockPos { x: 3, y: -60, z: 3 }, 23))
+    rig.tick()
+    let table = rig.clients[at].container
+    drop_click(mut rig, at, table, 29i16, 0i8, 1)
+    rig.tick()
+    for n in 0..9 { rig.console("item replace entity Steve hotbar.{n} with minecraft:cobblestone 64") }
+    for n in 0..27 { rig.console("item replace entity Steve inventory.{n} with minecraft:cobblestone 64") }
+    rig.console("item replace entity Steve weapon.offhand with minecraft:stick 4")
+    rig.tick()
+    let quiet = lines(mut rig)
+    assert(table != 0 and quiet.is_empty(), "{runtime}: table: {quiet}")
+    let from = kept_count(rig, at)
+    drop_click(mut rig, at, table, 0i16, 40i8, 2)
+    rig.tick()
+    expect_drop(mut rig, String("drop minecraft:stone 1"))
+    let hands = off_hands(mut client, rig, at, from)
+    let kept = seen(mut client, rig, at, from, "refused F", table)
+    assert(hands == [some(parse(#"{id:"minecraft:stick",count:4}"#)!)] and kept.slots[0] == some(parse(#"{id:"minecraft:stone",count:1}"#)!), "{runtime}: after a refused throw by F: {hands}, {kept.packets}")
+    rig.console("clear Steve")
+    rig.tick()
+    send_close(mut rig, at, table)
+    _ = lines(mut rig)
+
+    // One of the player's own, thrown with the menu open, which the plugin refuses and moves the
+    // player away. The menu closes, and the client has it back.
+    rig.console("item replace entity Steve hotbar.0 with minecraft:flint 4")
+    rig.tick()
+    rig.send(at, use_on(BlockPos { x: 3, y: -60, z: 3 }, 24))
+    rig.tick()
+    let left = rig.clients[at].container
+    let thrown = kept_count(rig, at)
+    drop_click(mut rig, at, left, 29i16, 0i8, 4)
+    rig.tick()
+    let said = lines(mut rig)
+    assert(left != table and said.contains("drop minecraft:flint 1"), "{runtime}: {said}")
+    let back = seen(mut client, rig, at, thrown, "refused throw and moved")
+    assert(back.slots[36] == some(parse(#"{id:"minecraft:flint",count:4}"#)!), "{runtime}: a refused throw by a player moved away: {back.packets}")
+    rig.console("tp Steve 2.5 -60 1.5")
+    rig.tick()
+    rig.accept_pending(at)
+    rig.tick()
+    _ = lines(mut rig)
+    rig.console("setblock 3 -60 3 minecraft:air")
+
+    // The off hand's, thrown in the player's own inventory, which the plugin refuses and opens a
+    // menu instead. That menu hasn't the off hand's slot.
+    rig.console("item replace entity Steve weapon.offhand with minecraft:bone 4")
+    rig.tick()
+    let since = kept_count(rig, at)
+    drop_click(mut rig, at, 0, 45i16, 0i8, 4)
+    rig.tick()
+    expect_drop(mut rig, String("drop minecraft:bone 1"))
+    let opened = rig.clients[at].container
+    let hand = seen(mut client, rig, at, since, "refused throw and a menu")
+    assert(opened != 0 and opened != left and hand.slots[45] == some(parse(#"{id:"minecraft:bone",count:4}"#)!), "{runtime}: a refused throw from the off hand with menu {opened} opened: {hand.packets}")
+    send_close(mut rig, at, opened)
+    _ = lines(mut rig)
+    rig.console("clear Steve")
+    rig.tick()
 }
 
 // Continue the recorded scene with the same client, four stone on the cursor
@@ -2258,6 +2371,7 @@ fn drop_cases(client: mut Vanilla, rig: mut Rig, at: usize, runtime: String) {
     rig.console("gamemode survival Steve")
     rig.console("clear Steve")
     rig.tick()
+    refused_swap(mut client, mut rig, at, runtime.copy())
     changed_merchant_drop(mut rig, at, runtime.copy())
     println("{runtime} item drops checked held, cursor, click order, inventory edits, chest, bundle and creative")
 }
@@ -2902,6 +3016,12 @@ fn live_recipe_previews(dir: String, runtime: String) {
         assert(after.slots[0] == none and after.cursor == none and after.slots[first] == none)
         assert(after.slots[1] == some(parse(#"{id:"minecraft:quartz",count:3}"#)!) and after.slots[2] == some(parse(#"{id:"minecraft:flint",count:3}"#)!), "stale ingredients: {after.slots}")
         assert(not saved(mut rig, 0).contains("gems:ruby"))
+        // F as late. The inventory's own menu has the off hand, the table's hasn't.
+        let late = kept_count(rig, at)
+        rig.send(at, click_slot(menu, offer.state_id!, 0i16, 40i8, 2))
+        rig.tick()
+        let hands = off_hands(mut client, rig, at, late)
+        assert(lines(mut rig).is_empty() and hands == (if table { [none] } else { List<Tag?>() }), "off hand after a stale take: {hands}")
 
         // Removing the shadow restores the declared recipe without a new
         // input click. Three takes consume precisely the original six items.
@@ -3310,13 +3430,14 @@ fn craft_inputs(client: mut Vanilla, rig: mut Rig, at: usize, runtime: String) {
         assert(answer(mut rig, "execute unless entity @e[type=minecraft:item] unless items entity Steve weapon.offhand *").contains("Test passed"))
 
         // F takes one batch. A second press has no valid destination.
-        _ = result_click(mut rig, at, 40i8, 2, [
+        let taken = result_click(mut rig, at, 40i8, 2, [
             "cherry {width} 2/40 batch 1 left 3",
             "made minecraft:cherry_planks {width} 2/40 1/1 left 3 minecraft:cherry_planks 4",
         ], menu)
         let hand = answer(mut rig, "data get entity Steve equipment.offhand")
         assert(hand.contains("minecraft:cherry_planks") and hand.contains("count: 4"), "offhand result: {hand}")
         _ = result_click(mut rig, at, 40i8, 2, [], menu)
+        assert(off_hands(mut client, rig, at, taken).is_empty(), "off hand sent after an accepted take")
 
         // Ctrl+Q starts at batch one again. Both offers must precede drops.
         let drop = "drop minecraft:cherry_planks 4"
@@ -3339,6 +3460,34 @@ fn craft_inputs(client: mut Vanilla, rig: mut Rig, at: usize, runtime: String) {
         assert((ground.ends_with(": 2") or ground.ends_with(": 1")) and matched == ground, "{runtime} {width}x{width}: dropped {ground}, matched {matched}")
     }
     println("{runtime} crafting: 2x2 and 3x3 second-batch veto, offhand, Ctrl+Q and item counts")
+}
+
+// F over the result, refused by a handler and then with another item in its place. The client has
+// put the planks it saw in the off hand by then, which the table's menu can't put right.
+fn offhand_crafts(client: mut Vanilla, rig: mut Rig, at: usize, runtime: String) {
+    for table in [false, true] {
+        let width = if table { 3 } else { 2 }
+        let refused = fill_grid(mut rig, at, "birch", 2, table)
+        let first = result_click(mut rig, at, 40i8, 2, ["craft minecraft:birch_planks 4"], refused)
+        let kept = seen(mut client, rig, at, first, "refused F", refused)
+        assert(kept.slots[0] == some(parse(#"{id:"minecraft:birch_planks",count:4}"#)!))
+        let hands = off_hands(mut client, rig, at, first)
+        assert(hands == (if table { [none] } else { List<Tag?>() }) and (table or kept.slots[45] == none), "{runtime}: off hand after a refused craft: {hands}")
+        send_close(mut rig, at, refused)
+        _ = lines(mut rig)
+
+        let edited = fill_grid(mut rig, at, "spruce", 1, table)
+        let second = result_click(mut rig, at, 40i8, 2, [
+            "craft minecraft:spruce_planks 4",
+            "made minecraft:spruce_planks {width} 2/40 1/1 left 1 minecraft:emerald 3",
+        ], edited)
+        let emeralds = some(parse(#"{id:"minecraft:emerald",count:3}"#)!)
+        let given = off_hands(mut client, rig, at, second)
+        let shown = seen(mut client, rig, at, second, "edited F", edited)
+        assert(given == (if table { [emeralds.copy()] } else { List<Tag?>() }) and (table or shown.slots[45] == emeralds), "{runtime}: off hand after an edited craft: {given}")
+        close_recipe_grid(mut rig, at, edited)
+    }
+    println("{runtime} crafts by F: the off hand after a refusal and an edited result")
 }
 
 // This inner template weighs 1/64, leaving room for the result. It cannot
@@ -3533,6 +3682,7 @@ fn exercise_crafting(dir: String, runtime: String) {
     dose_crafts(mut client, mut rig, at, runtime.copy())
     registered_crafts(mut client, mut rig, at, runtime.copy())
     craft_inputs(mut client, mut rig, at, runtime.copy())
+    offhand_crafts(mut client, mut rig, at, runtime.copy())
     failed_bundle_craft(mut client, mut rig, at, runtime.copy())
     edited_shift_one_slot(mut client, mut rig, at, runtime.copy())
 
@@ -3809,6 +3959,9 @@ pub fn menu_changed(ctx: RegionCtx, event: Event) ! AbiError {
         try ctx.inventory_set(top, 13, icon(button == 0))
         let name = if button == 0 { "Settings" } else { "Controls" }
         try ctx.inventory_set_virtual_title(top, to_bytes(Tag.String(String(name))))
+    } else if (slot == 15 or slot == 16) and action == 2 {
+        let top = try ctx.inventory_edit_virtual(player, view)
+        try ctx.inventory_set(top, 13, icon(slot == 16))
     } else if slot == 14 and action == 0 {
         let top = try ctx.inventory_edit_virtual(player, view)
         try ctx.inventory_set(top, 13, icon(true))
@@ -3873,7 +4026,7 @@ pub fn check_pending(ctx: RegionCtx, event: Event) ! AbiError {
 
 const TURNSTILE: str = #"
 import calcite.{AbiError, Inventory, LOG_LEVEL_INFO, REGISTRY_MENU, RegionCtx, STATUS_DENIED}
-import calcite.attrs.{command, on, plugin}
+import calcite.attrs.{Owner, command, on, plugin, session}
 import calcite.kit.{Event, Source, Text, to_bytes}
 import std.nbt.{Tag, parse_snbt}
 
@@ -3884,6 +4037,22 @@ pub struct Turnstile {
     closing: CheckClose
     private_event: OtherMenu
     probe: PanelProbe
+    own_view: OwnView
+    own_menu: OwnMenu
+}
+
+// The view of its own menu, which it edits from inventory_click.
+@session(per: Owner.Player)
+pub struct OwnView {
+    pub view: i64 = 0
+}
+
+@command("ownmenu")
+pub fn own_menu(ctx: RegionCtx, src: Source) ! Text {
+    let player = src.player() else fail Text.plain("Player required")
+    let menu = try ctx.id_resolve(REGISTRY_MENU, String("minecraft:generic_9x3"))
+    let top = try ctx.inventory_open_virtual(player, menu, to_bytes(Tag.String(String("Own"))))
+    try (OwnView { view: try ctx.inventory_track_virtual(top, 99) }).put(ctx, player)
 }
 
 @on("container_close")
@@ -3903,21 +4072,32 @@ pub fn check_open(ctx: RegionCtx, event: Event) ! AbiError {
 @on("inventory_click")
 pub fn check_click(ctx: RegionCtx, event: Event) ! AbiError {
     let raw = event.get<u64>("inventory") else fail AbiError { code: -1 }
-    if (try ctx.inventory_size(Inventory { raw: raw })) != 63 { return }
+    let size = try ctx.inventory_size(Inventory { raw: raw })
     let Tag.Int(slot) = event.fields["slot"] else fail AbiError { code: -1 }
     let Tag.Int(button) = event.fields["button"] else fail AbiError { code: -1 }
     let Tag.Int(action) = event.fields["action"] else fail AbiError { code: -1 }
-    if slot == 0 and action == 1 {
+    // A shift-click, or F.
+    let moves = action == 1 or (action == 2 and button == 40)
+    // In the player's own inventory, only on the first slot of the hotbar.
+    let bag = size == 46 and slot == 36 and moves
+    if size != 63 and not bag { return }
+    if slot == 0 and moves {
         let player = event.player("player") else fail AbiError { code: -1 }
         var to = try ctx.player_location(player)
         to.x = 14.5
         try ctx.player_teleport(player, to)
-    } else if (slot == 20 or slot == 54) and action == 1 {
+    } else if bag or ((slot == 20 or slot == 21 or slot == 54) and moves) {
         let player = event.player("player") else fail AbiError { code: -1 }
         let menu = try ctx.id_resolve(REGISTRY_MENU, String("minecraft:generic_9x3"))
         let title = to_bytes(Tag.String(String("Next")))
-        for _ in 0..99 { _ = try ctx.inventory_open_virtual(player, menu, title.copy()) }
+        if slot == 20 or slot == 54 {
+            for _ in 0..99 { _ = try ctx.inventory_open_virtual(player, menu, title.copy()) }
+        }
         let top = try ctx.inventory_open_virtual(player, menu, title)
+        try ctx.inventory_set(top, 20, to_bytes(parse_snbt("\{id:'minecraft:emerald',count:1\}")!))
+    } else if slot == 17 and moves {
+        let player = event.player("player") else fail AbiError { code: -1 }
+        let top = try ctx.inventory_edit_virtual(player, (try OwnView.of(ctx, player)).view)
         try ctx.inventory_set(top, 20, to_bytes(parse_snbt("\{id:'minecraft:emerald',count:1\}")!))
     } else if action == 1 {
         try Event.cancel(ctx, true)
@@ -3926,7 +4106,8 @@ pub fn check_click(ctx: RegionCtx, event: Event) ! AbiError {
 }
 
 @on("virtual_menu")
-pub fn other_menu(ctx: RegionCtx, _event: Event) ! AbiError {
+pub fn other_menu(ctx: RegionCtx, event: Event) ! AbiError {
+    if event.get<i64>("key") == some(99i64) { return }
     try ctx.log(LOG_LEVEL_INFO, "received another plugin's event")
 }
 
@@ -3949,7 +4130,7 @@ fn build_panels(dir: String, wasm: bool) {
     let fixture = temp_dir()!
     let caps = "\"commands\", \"events\", \"world_write\", \"virtual\""
     assert(build_plugin(fixture.copy(), "panel", String(PANEL), caps, wasm, "1.6"))
-    assert(build_plugin(fixture.copy(), "turnstile", String(TURNSTILE), caps, wasm, "1.6"))
+    assert(build_plugin(fixture.copy(), "turnstile", String(TURNSTILE), "\"commands\", \"events\", \"world_write\", \"virtual\", \"persistence\"", wasm, "1.6"))
     copy_dir_all(join(fixture.copy(), "plugins"), join(dir, "plugins/tracked-fixture/plugins"))!
     remove_dir_all(fixture)!
 }
@@ -4127,11 +4308,22 @@ fn panel_drops(server: Network) {
     assert(drops == 1 and server.rcon_reply().ends_with("Count: 1"), "lost or duplicated cursor: {drops} drops, {server.rcon_reply()}")
 }
 
+// The client's inventory is right again after a click it has shown and the server hasn't done.
+fn panel_unclicked(c: mut Vanilla, rig: Rig, at: usize, from: usize, what: String) {
+    let told = seen(mut c, rig, at, from, "after a click not done")
+    assert(told.slots.len() == 46 and told.cursor == none, "{what}: {told.packets}")
+    for (slot, item) in told.slots {
+        let want = if slot == 36 { some(parse(#"{id:"minecraft:diamond",count:2}"#)!) } else if slot == 43 { some(parse(#"{id:"minecraft:stone",count:5}"#)!) } else if slot == 45 { some(parse(#"{id:"minecraft:stick",count:1}"#)!) } else { none }
+        assert(item == want, "{what}: the client has {item} in {slot}")
+    }
+}
+
 // A listener can replace the chest during the click. A shift-click must neither
 // take a display item nor deposit a real stack in a virtual slot, even when
 // the two windows happen to have the same ID.
-fn panel_replacement(rig: mut Rig, at: usize, trace: mut List<String>) {
+fn panel_replacement(rig: mut Rig, at: usize, c: mut Vanilla, trace: mut List<String>) {
     rig.console("setblock 3 -60 2 minecraft:chest")
+    rig.console("item replace entity Steve weapon.offhand with minecraft:stick")
     rig.tick()
     for slot in [54i16, 20i16] {
         rig.send(at, use_on(BlockPos { x: 3, y: -60, z: 2 }, i32(slot)))
@@ -4154,31 +4346,73 @@ fn panel_replacement(rig: mut Rig, at: usize, trace: mut List<String>) {
         send_close(mut rig, at, id)
         assert(lines(mut rig).is_empty() and answer(mut rig, "data get entity Steve Inventory") == before)
     }
+    // F in the chest and in their own inventory, with one menu opened over it. It doesn't have the
+    // off hand's slot, which their client has swapped by then.
+    for (chest, slot) in [(true, 21i16), (false, 36i16)] {
+        if chest {
+            rig.send(at, use_on(BlockPos { x: 3, y: -60, z: 2 }, i32(slot)))
+            rig.tick()
+            trace.extend(lines(mut rig))
+        }
+        let open = if chest { rig.clients[at].container } else { 0 }
+        assert((open > 0) == chest)
+        let state = rig.clients[at].state_id
+        let from = kept_count(rig, at)
+        rig.send(at, click_slot(open, state, slot, 40i8, 2))
+        rig.tick()
+        let got = lines(mut rig)
+        assert(got == ["checked {slot} 40 2", "opening 27"] and rig.clients[at].container > 0, "F on {slot}: {got}")
+        trace.extend(got)
+        panel_unclicked(mut c, rig, at, from, "F on {slot}")
+        let next = rig.clients[at].container
+        send_close(mut rig, at, next)
+        assert(lines(mut rig).is_empty())
+    }
+    // The menu's owner edits it before the click gets to it.
+    trace.extend(gems_command(mut rig, at, "ownmenu"))
+    let edits = rig.clients[at].container
+    let shown = rig.clients[at].state_id
+    let from = kept_count(rig, at)
+    rig.send(at, click_slot(edits, shown, 17i16, 40i8, 2))
+    rig.tick()
+    let edited = lines(mut rig)
+    let hands = off_hands(mut c, rig, at, from)
+    assert(edited == ["checked 17 40 2"] and hands == [some(parse(#"{id:"minecraft:stick",count:1}"#)!)], "F with an edit: {edited} {hands}")
+    trace.extend(edited)
+    send_close(mut rig, at, edits)
+    assert(lines(mut rig).is_empty())
+
     // A same-world teleport can invalidate a chest without replacing its window.
     rig.console("item replace block 3 -60 2 container.0 with minecraft:apple 3")
     rig.tick()
-    rig.send(at, use_on(BlockPos { x: 3, y: -60, z: 2 }, 55))
-    rig.tick()
-    let id = rig.clients[at].container
-    let opened = lines(mut rig)
-    assert(id > 0 and opened == ["opening 27"], "chest did not reopen: {opened}")
-    trace.extend(opened)
-    let chest = answer(mut rig, "data get block 3 -60 2 Items")
-    let inventory = answer(mut rig, "data get entity Steve Inventory")
-    assert(chest.contains("minecraft:apple") and not inventory.contains("minecraft:apple"))
-    let displayed = rig.clients[at].state_id
-    rig.send(at, click_slot(id, displayed, 0i16, 0i8, 1))
-    rig.tick()
-    let moved = lines(mut rig)
-    assert(moved == ["checked 0 0 1"] and rig.server.player_awaiting_teleport(String("Steve")) != none, "teleport: {moved}")
-    trace.extend(moved)
-    rig.accept_pending(at)
-    rig.tick()
-    assert(answer(mut rig, "data get block 3 -60 2 Items") == chest, "took a stack from a chest after leaving its range")
-    assert(answer(mut rig, "data get entity Steve Inventory") == inventory)
-    rig.console("tp Steve 0.5 -60 0.5")
-    rig.tick()
-    rig.accept_pending(at)
+    for (button, action) in [(0i8, 1), (40i8, 2)] {
+        rig.send(at, use_on(BlockPos { x: 3, y: -60, z: 2 }, 55 + action))
+        rig.tick()
+        let id = rig.clients[at].container
+        let opened = lines(mut rig)
+        assert(id > 0 and opened == ["opening 27"], "chest did not reopen: {opened}")
+        trace.extend(opened)
+        let chest = answer(mut rig, "data get block 3 -60 2 Items")
+        let inventory = answer(mut rig, "data get entity Steve Inventory")
+        assert(chest.contains("minecraft:apple") and not inventory.contains("minecraft:apple"))
+        let displayed = rig.clients[at].state_id
+        let left = kept_count(rig, at)
+        rig.send(at, click_slot(id, displayed, 0i16, button, action))
+        rig.tick()
+        let moved = lines(mut rig)
+        assert(moved == ["checked 0 {button} {action}"] and rig.server.player_awaiting_teleport(String("Steve")) != none, "teleport: {moved}")
+        trace.extend(moved)
+        panel_unclicked(mut c, rig, at, left, "teleport on {action}")
+        rig.accept_pending(at)
+        rig.tick()
+        assert(answer(mut rig, "data get block 3 -60 2 Items") == chest, "took a stack from a chest after leaving its range")
+        assert(answer(mut rig, "data get entity Steve Inventory") == inventory)
+        rig.console("tp Steve 0.5 -60 0.5")
+        rig.tick()
+        rig.accept_pending(at)
+        rig.tick()
+    }
+    rig.console("item replace entity Steve weapon.offhand with minecraft:air")
     rig.tick()
 }
 
@@ -4281,8 +4515,8 @@ fn panel_play(rig: mut Rig, solo: bool) -> (List<String>, usize) {
     rig.tick()
     rig.accept_pending(other)
     var trace = List<String>()
-    if not solo { panel_replacement(mut rig, at, mut trace) }
     var c = vanilla_client()
+    if not solo { panel_replacement(mut rig, at, mut c, mut trace) }
     let stone = parse(#"{id:"minecraft:stone",count:4}"#)!
     let five = parse(#"{id:"minecraft:stone",count:5}"#)!
     let initial = rig.clients[at].state_id
@@ -4404,6 +4638,13 @@ fn panel_play(rig: mut Rig, solo: bool) -> (List<String>, usize) {
         for (slot, button, action) in [(13i16, 0i8, 1), (13i16, 0i8, 2), (13i16, 40i8, 2), (-999i16, 0i8, 5), (1i16, 1i8, 5), (-999i16, 2i8, 5), (54i16, 0i8, 0)] {
             let checked = panel_input(mut rig, at, first, 0, slot, button, action, mut trace, false)
             panel_contents(mut c, rig, at, checked, true)
+        }
+        // F on a button that edits the menu. The edit answers the click, without the off hand.
+        for slot in [15i16, 16i16] {
+            let turned = panel_input(mut rig, at, first, 0, slot, 40i8, 2, mut trace, false)
+            panel_contents(mut c, rig, at, turned, slot == 16)
+            let hands = off_hands(mut c, rig, at, turned)
+            assert(hands == [none], "off hand after an edit by F: {hands}")
         }
     }
     let right = panel_input(mut rig, at, first, 0, 13i16, 1i8, 0, mut trace, solo)
@@ -4820,6 +5061,29 @@ fn interaction_checks(c: mut Vanilla, rig: mut Rig, at: usize) {
     let kept = answer(mut rig, String("data get block 1 -60 3 Items[0].id"))
     assert(kept.contains("minecraft:stone"), "cancelled chest click moved the stack")
     let stones = parse(#"{id:"minecraft:stone",count:4}"#)!
+    // Clicks on the first slot are cancelled, those on the second aren't. F swaps the stick in the
+    // off hand with the four stones there and back, which needs no word about it.
+    let quiet = List<Tag?>()
+    let stick: List<Tag?> = [some(parse(#"{id:"minecraft:stick",count:1}"#)!)]
+    let four: List<Tag?> = [some(stones.copy())]
+    for (slot, button, hands) in [(0i16, 40i8, stick), (0i16, 0i8, quiet.copy()), (1i16, 40i8, quiet.copy()), (0i16, 40i8, four), (1i16, 40i8, quiet)] {
+        let state = rig.clients[at].state_id
+        let before = kept_count(rig, at)
+        rig.send(at, click_slot(menu, state, slot, button, 2))
+        rig.tick()
+        if slot == 0i16 { expected_client_event(mut rig, "inventory click 63 0 {button} 2 true denied") }
+        let sent = off_hands(mut c, rig, at, before)
+        assert(sent == hands, "off hand after {slot} {button} in a chest: {sent}")
+    }
+    // Vanilla says nothing of it to a spectator.
+    _ = answer(mut rig, "gamemode spectator Steve")
+    let watching = rig.clients[at].state_id
+    let looked = kept_count(rig, at)
+    rig.send(at, click_slot(menu, watching, 1i16, 40i8, 2))
+    rig.tick()
+    let unsaid = off_hands(mut c, rig, at, looked)
+    assert(lines(mut rig).is_empty() and unsaid.is_empty(), "a spectator's off hand in a chest: {unsaid}")
+    _ = answer(mut rig, "gamemode survival Steve")
     let pickup_state = rig.clients[at].state_id
     rig.send(at, click(c, pickup_state, 1i16, none, some(stones.copy()), none, menu))
     rig.tick()

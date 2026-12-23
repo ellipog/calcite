@@ -153,7 +153,7 @@ Calcite 自身的命令、游戏内提示（热重启与崩溃快捷栏提示、
 
 Calcite 将同版本更新与跨 Minecraft 大版本升级分开处理：
 
-- `update` 会下载当前 Minecraft 版本对应的最新构建，直接根据 `https://github.com/ellipog/calcite/releases/download/<tag>/SHA256SUMS` 校验 SHA-256 哈希，将当前二进制及其旁边的 Wasmtime 库备份为 `calcite.prev` 和 `libwasmtime.so.prev`（`wasmtime.dll.prev`、`libwasmtime.dylib.prev`），一并替换为新文件并执行热重启而不踢出玩家（支持 Linux 和 macOS；Windows 会重命名正在运行的 `.exe` 并正常重启）。不带 Wasmtime 库的构建（例如 26.3 的构建）不会改动服务器旁边的库。使用 `update check` 仅检查不安装，`update <tag>` 指定构建，`update rollback` 恢复之前的二进制和库。如果某次更新被中断并已撤销，正在运行的二进制和库已经是更新前的版本，`update rollback` 会提示没有可回滚的更新并保持不变。如果上一次变更包含插件，`update rollback` 还会在重启时恢复 `plugins/` 和 `plugins-data/`；如果只变更了插件，则不改动服务端程序（见[升级与回滚中的插件](../hosting.md#plugins-across-upgrades-and-rollbacks)）。`update --plugins` 还会更新已安装的插件。它会先检查 `calcite.properties` 选定的插件目录（见[插件目录](#the-plugin-directory)），检查失败则停止更新。
+- `update` 会下载当前 Minecraft 版本对应的最新构建，直接根据 `https://github.com/ellipog/calcite/releases/download/<tag>/SHA256SUMS` 校验 SHA-256 哈希，将当前二进制及其旁边的 Wasmtime 库备份为 `calcite.prev` 和 `libwasmtime.so.prev`（Windows 上为 `wasmtime.dll.prev` 和 `calcite.pdb.prev`，macOS 上为 `libwasmtime.dylib.prev`），一并替换为新文件并执行热重启而不踢出玩家（支持 Linux 和 macOS；Windows 会重命名正在运行的 `.exe` 并正常重启）。不带 Wasmtime 库的构建（例如 26.3 的构建）不会改动服务器旁边的库。使用 `update check` 仅检查不安装，`update <tag>` 指定构建，`update rollback` 恢复之前的二进制和库。如果某次更新被中断并已撤销，正在运行的二进制和库已经是更新前的版本，`update rollback` 会提示没有可回滚的更新并保持不变。如果上一次变更包含插件，`update rollback` 还会在重启时恢复 `plugins/` 和 `plugins-data/`；如果只变更了插件，则不改动服务端程序（见[升级与回滚中的插件](../hosting.md#plugins-across-upgrades-and-rollbacks)）。`update --plugins` 还会更新已安装的插件。它会先检查 `calcite.properties` 选定的插件目录（见[插件目录](#the-plugin-directory)），检查失败则停止更新。
 - `upgrade`（或 `upgrade <version>`）用于升级到更新的 Minecraft 版本（不允许降级）。在备份或下载任何内容之前，它会将 `plugins/` 中的每个插件与目标版本对照：`api_version` 中的插件 API 主版本、固定的 `mc_version` 以及固定的 `protocol` 编号。它会列出每个不兼容的插件及原因，并把因目标的插件 API 版本或协议未知而无法检查的插件单独列为一行，然后停止。在 `releases.json` 提供协议之前发布的版本没有协议，因此升级到这类版本时，固定了 `protocol` 的插件总会让升级停止。`upgrade <version> --force` 可强制继续；`--no-plugins` 不会跳过检查。如果有插件以 WASM 运行，它接着会下载要升级到的版本，并检查这些插件能否都用该版本的 Wasmtime 库编译。只要有一个不能，升级就会停止，`--force` 也不会跳过这项检查。之后默认会将世界目录备份至 `backups/pre-upgrade-<from>-<timestamp>/`，有插件时还会将 `plugins/` 和 `plugins-data/` 备份至 `backups/pre-upgrade-<from>-<timestamp>-plugins/`（`--no-backup` 可同时跳过两者），随后向玩家发送新版本提示并启动升级后的二进制。插件更新目前还不包含在升级中。执行 `upgrade check` 可列出更新的 Minecraft 版本。
 
 Legacy x86-64-v2 构建（见[下载每夜构建](start.md#download-a-nightly)）只会更新或升级到 Legacy 构建。若要安装的版本没有 Legacy 归档，`update` 和 `upgrade` 会在备份或下载任何内容之前停止并给出提示，绝不会安装需要 AVX2 的 Standard x86-64-v3 构建。
@@ -197,7 +197,7 @@ Legacy x86-64-v2 构建（见[下载每夜构建](start.md#download-a-nightly)�
 - `usize` 和 `isize` 是 32 位，而不是 64 位。
 - `plugin-heap-mb` 限制的是它每个实例的内存，而不是单次调用占用的内存。这部分内存在调用之间保留，且不会缩小。它的调用共用一个实例，地形插件另有最多 16 个实例用于世界生成阶段。
 - 超出时间预算的调用会在当前位置被停止，大约超出 1 ms（Windows 上为 16 ms）。原生调用只有在带燃料构建时才会在燃料耗尽时被停止，返回过晚的调用计为一次故障。
-- 发生 panic、陷阱或调用因超出预算被停止后，在重新加载插件之前，之后的每次调用都会失败，但世界生成阶段会获得新的实例。原生插件的下一次调用照常运行。
+- 发生 panic、陷阱或调用因超出预算被停止后，插件的下一次调用会在新的实例中运行，因此它保留在自己内存中的内容会丢失。服务器替它保管的内容（例如数据和任务）会保留。请求 `hold_tick` 的插件不会得到新的实例：在它被重新加载或停用之前，之后的调用都会出现故障。
 
 回放会用当前的 `calcite.properties` 运行 `plugins/` 中的插件，而不管录制时运行的是什么。用不同的 `wasm-plugins` 回放录制，只有在两种构建行为相同时才会一致。
 

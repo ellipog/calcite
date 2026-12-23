@@ -10,6 +10,9 @@
 ///   journal opens, no batch holding more than a few of them; and the journal, put back into a
 ///   world as a crash's next start puts it back, brings back each chunk's entities as the server's
 ///   own save writes them.
+/// - `journal_batches_on_time`: with 90 chunks changing in every tick, a batch goes out every 5
+///   ticks, and every 7 where a copy takes three times as long; and each holds the chunks, the
+///   player and the entity of one tick (CAL-2967).
 module test.journal_shares
 
 import java.uuid.{Uuid}
@@ -20,7 +23,7 @@ import protocol.play.{PERFORM_RESPAWN, ServerboundClientCommand}
 import server.crash_keeper.{Flush, Keep}
 import server.entity_io.{EntityJobs}
 import server.log.{Entry}
-import server.network.{journal_entity_share, journal_progress_due, journal_progress_share, journal_share_due, next_journal_dim}
+import server.network.{journal_copy_limits, journal_entity_share, journal_progress_due, journal_progress_share, journal_share_due, next_journal_dim}
 import server.saving.{Save, Saving}
 import std.crypto.{RsaKey}
 import std.fs.{copy, is_dir, is_file, list, make_dir_all, read, remove_dir_all, remove_file, write}
@@ -468,12 +471,12 @@ fn journal_hopper_transfers(v: Vanilla, rsa: RsaKey) {
     println("ok journal_hopper_transfers")
 }
 
-// Atomic crash recovery across the 16-chunk live budget boundary (CAL-1761): moving a diamond out
-// of a chest in the 20th dirty chunk into Alice's inventory in the same tick must never commit
-// Alice's new inventory without the 20th chunk. Recovering after the first partial staging tick
-// restores the consistent pre-transfer state (diamond in chest, not in inventory); recovering
-// after staging finishes restores the consistent post-transfer state (diamond in inventory, chest
-// empty).
+// Atomic crash recovery of a batch copied over several ticks, 16 chunks in each (CAL-1761): moving
+// a diamond out of a chest in the 20th dirty chunk into Alice's inventory in the same tick must
+// never commit Alice's new inventory without the 20th chunk. Recovering after the first partial
+// staging tick restores the consistent pre-transfer state (diamond in chest, not in inventory);
+// recovering after staging finishes restores the consistent post-transfer state (diamond in
+// inventory, chest empty).
 fn journal_atomic_chunk_and_player_transfer(v: Vanilla, rsa: RsaKey) {
     let base = "{WORLDS}/journal-atomic-transfer"
     let folder = "{base}/world"
@@ -490,6 +493,7 @@ fn journal_atomic_chunk_and_player_transfer(v: Vanilla, rsa: RsaKey) {
     server.open_saving(PlayerFiles { folder: "{folder}/players/data" }, folder.copy())
     let port = server.listen("127.0.0.1", 0)!
     var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    rig.server.journal_budget_by_chunks_for_test()
     _ = rig.join(String("Alice"))
     // Force-load 5x4 = 20 chunks at cx = 10..15, cz = 10..14.
     rig.console(String("forceload add 160 160 239 223"))
@@ -505,7 +509,7 @@ fn journal_atomic_chunk_and_player_transfer(v: Vanilla, rsa: RsaKey) {
     rig.tick_n(6)
     wait_saves(mut rig)
     // Now dirty 19 chunks before the chest chunk, then in the same tick take the diamond out of
-    // the chest (20th chunk, past the 16-chunk live budget) and give it to Alice.
+    // the chest (20th chunk, past the first tick's 16) and give it to Alice.
     for cx in 10..15 {
         for cz in 10..14 {
             if cx == 14 and cz == 13 {
@@ -543,8 +547,7 @@ fn journal_atomic_chunk_and_player_transfer(v: Vanilla, rsa: RsaKey) {
     let mid_chunk = saved_snbt("{restored_mid}/dimensions/minecraft/overworld/region", chest_pos)
     assert(not mid_player.contains("minecraft:diamond"), "mid-stage recovery split state: player already has diamond before chest chunk committed: {mid_player}")
     assert(mid_chunk.contains("minecraft:diamond"), "mid-stage recovery lost baseline diamond in chest: {mid_chunk}")
-    // Drain the remaining chunks in a bounded loop (handles the 2 ms time budget firing on busy runners)
-    // and verify ONE atomic commit.
+    // Drain the remaining chunks in a bounded loop and verify ONE atomic commit.
     var committed = false
     for _ in 0..30 {
         rig.tick()
@@ -572,7 +575,7 @@ fn journal_atomic_chunk_and_player_transfer(v: Vanilla, rsa: RsaKey) {
     println("ok journal_atomic_chunk_and_player_transfer")
 }
 
-// Disconnecting a player while >16 chunks are dirty in the journal backlog must drain all dirty
+// Disconnecting a player while many chunks are dirty in the journal backlog must drain all dirty
 // chunks atomically with the departing player's save (CAL-1761).
 fn journal_disconnect_drains_backlog(v: Vanilla, rsa: RsaKey) {
     let base = "{WORLDS}/journal-disconnect-backlog"
@@ -589,7 +592,7 @@ fn journal_disconnect_drains_backlog(v: Vanilla, rsa: RsaKey) {
     let port = server.listen("127.0.0.1", 0)!
     var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
     let alice = rig.join(String("Alice"))
-    // Force-load 6x4 = 24 chunks (>16 budget).
+    // Force-load 6x4 = 24 chunks.
     rig.console(String("forceload add 160 160 255 223"))
     rig.tick_n(35)
     write("{folder}/level.dat", [1u8, 2u8, 3u8])!
@@ -944,6 +947,7 @@ fn journal_unloaded_dirty_chunk_atomic(v: Vanilla, rsa: RsaKey) {
     server.open_saving(PlayerFiles { folder: "{folder}/players/data" }, folder.copy())
     let port = server.listen("127.0.0.1", 0)!
     var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    rig.server.journal_budget_by_chunks_for_test()
     let alice = rig.join(String("Alice"))
     let alice_id = Uuid.name_based("OfflinePlayer:Alice".to_bytes()).to_string()
     // Force-load 50 chunks at cx = 10..20, cz = 10..15 plus isolated chest chunks (30,30) and
@@ -1097,6 +1101,7 @@ fn journal_progress_no_drift_under_multistep_staging(v: Vanilla, rsa: RsaKey) {
     server.open_saving(PlayerFiles { folder: "{folder}/players/data" }, folder.copy())
     let port = server.listen("127.0.0.1", 0)!
     var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    rig.server.journal_budget_by_chunks_for_test()
     _ = rig.join(String("Alice"))
     rig.console(String("advancement grant Alice only minecraft:story/root"))
     // Force-load 5x4 = 20 chunks (>16 budget) so dirtying all 20 forces multi-step staging.
@@ -1243,6 +1248,7 @@ fn journal_entity_unload_gated_during_staging(v: Vanilla, rsa: RsaKey) {
     server.open_saving(PlayerFiles { folder: "{folder}/players/data" }, folder.copy())
     let port = server.listen("127.0.0.1", 0)!
     var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    rig.server.journal_budget_by_chunks_for_test()
     _ = rig.join(String("Alice"))
     let chest_pos = ChunkPos { x: 30, z: 30 }
     // Force-load 50 staging chunks plus isolated chest chunk (30, 30).
@@ -1496,6 +1502,7 @@ fn journal_tick_freeze_cap_and_progress(v: Vanilla, rsa: RsaKey) {
     server.open_saving(PlayerFiles { folder: "{folder}/players/data" }, folder.copy())
     let port = server.listen("127.0.0.1", 0)!
     var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    rig.server.journal_budget_by_chunks_for_test()
     _ = rig.join(String("Alice"))
     rig.console(String("advancement grant Alice only minecraft:story/root"))
     rig.console(String("forceload add 160 160 239 223"))
@@ -1585,6 +1592,7 @@ fn journal_entity_sweep_no_drift_under_multistep_staging(v: Vanilla, rsa: RsaKey
     server.open_saving(PlayerFiles { folder: "{folder}/players/data" }, folder.copy())
     let port = server.listen("127.0.0.1", 0)!
     var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    rig.server.journal_budget_by_chunks_for_test()
     _ = rig.join(String("Alice"))
     // 20 staging chunks (cx=10..15, cz=10..14) plus 6x6 = 36 quiet entity chunks far from spawn
     // and Alice (cx=30..36, cz=30..36).
@@ -2363,6 +2371,7 @@ fn journal_crash_keeper_chunk_flush_respects_chunk_gate(v: Vanilla, rsa: RsaKey)
     server.open_saving(PlayerFiles { folder: "{folder}/players/data" }, folder.copy())
     let port = server.listen("127.0.0.1", 0)!
     var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    rig.server.journal_budget_by_chunks_for_test()
     _ = rig.join(String("Alice"))
     let alice_id = Uuid.name_based("OfflinePlayer:Alice".to_bytes()).to_string()
     let chest_pos = ChunkPos { x: 30, z: 30 }
@@ -2891,6 +2900,132 @@ fn custom_prefix_journal_files_increment_without_collision() {
     println("ok custom_prefix_journal_files_increment_without_collision")
 }
 
+// The number after the first `word` in `text`.
+fn number_after(text: String, word: str) -> i64 {
+    let from = (text.find(word) ?? panic("no {word} in {text}")) + word.len()
+    var n: i64 = 0
+    var digits = 0
+    for b in text[from..text.len()].to_bytes() {
+        if b < 48 or b > 57 { break }
+        n = n * 10 + i64(b - 48)
+        digits += 1
+    }
+    assert(digits > 0, "no number after {word} in {text}")
+    return n
+}
+
+// The tick of each batch in the journal in `rescue`.
+fn batch_ticks(rescue: String) -> List<u64> {
+    var ticks = List<u64>()
+    for (_, file) in journal_files(rescue.copy(), String("journal")) {
+        let r = read_journal(read(file.copy())!)
+        assert(r.problem == none, "the journal reads back: {r.problem}")
+        for b in r.batches {
+            ticks.push(b.tick)
+        }
+    }
+    return ticks
+}
+
+// The rescue journal copies for 2 ms in the tick a batch is due and 2 ms more in each tick it's
+// late, to 10 ms, and has no limit on how many chunks that is (CAL-2967, D2604).
+//
+// All of 90 chunks change in every tick, so each tick a batch is late has all of them to copy
+// again. At the 17 us a copy took with 100 players the 90 fit the 2 ms, and a batch goes out every
+// 5 ticks, as `rescue-interval-ticks` says. At three times that, 39 fit the first tick, 78 the
+// second and all of them the third: every 7 ticks. With 16 chunks a tick none ever went out before
+// the 60 ticks were up.
+//
+// Two barrels, a marker and Alice's hand have the tick's number, and a world put back from the
+// journal as each batch left it must have the same one in all four.
+fn journal_batches_on_time(v: Vanilla, rsa: RsaKey) {
+    for (late, ms) in [(0u64, 2u64), (1u64, 4u64), (2u64, 6u64), (3u64, 8u64), (4u64, 10u64), (5u64, 10u64), (u64.MAX, 10u64)] {
+        let (chunks, ns) = journal_copy_limits(none, late)
+        assert(ns == ms * 1000000, "{late} ticks late the journal copies for {ns} ns, not {ms} ms")
+        assert(chunks > 1000000, "{late} ticks late the journal copies {chunks} chunks at most")
+    }
+    let base = "{WORLDS}/journal-on-time"
+    let folder = "{base}/world"
+    let rescue = "{base}/rescue"
+    let crashed = "{base}/crashed"
+    let restored = "{base}/restored"
+    fresh(base.copy())
+    fresh(rescue.copy())
+    make_dir_all("{folder}/players/data")!
+    let net = Net.new()!
+    var server = open_server(v, net, rsa, folder.copy(), true)
+    server.open_saving(PlayerFiles { folder: "{folder}/players/data" }, folder.copy())
+    let port = server.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    _ = rig.join(String("Alice"))
+    let alice_id = Uuid.name_based("OfflinePlayer:Alice".to_bytes()).to_string()
+    // 10 by 9 chunks, a barrel in the first and one in the last, and a marker beside Alice.
+    rig.console(String("forceload add 160 160 319 303"))
+    rig.tick_n(50)
+    let first = ChunkPos { x: 10, z: 10 }
+    let last = ChunkPos { x: 19, z: 18 }
+    rig.console(String("setblock 168 -50 168 minecraft:barrel"))
+    rig.console(String("setblock 312 -50 296 minecraft:barrel"))
+    rig.console(String("tp Alice 8.5 -60 8.5"))
+    rig.console(String("summon minecraft:marker 8.5 -60 8.5 \{data:\{n:0\}\}"))
+    rig.tick()
+    write("{folder}/level.dat", [1u8, 2u8, 3u8])!
+    rig.server.open_journal(JournalSetup { folder: rescue.copy(), level: String("world"), max_bytes: 1 << 30, id: String("67"), started_ms: 0, prefix: String("journal") }, 5)
+    wait_saves(mut rig)
+    var n: i64 = 0
+    var seen = batch_ticks(rescue.copy()).len()
+    for (copy_ns, apart) in [(17000u64, 5u64), (51000u64, 7u64)] {
+        rig.server.journal_copy_takes_for_test(copy_ns)
+        var before: u64? = none
+        var gaps = 0
+        for _ in 0..30 {
+            n += 1
+            let block = if n % 2 == 0 { "minecraft:stone" } else { "minecraft:cobblestone" }
+            for cx in 10..20 {
+                for cz in 10..19 {
+                    rig.console_fast("setblock {cx * 16 + 4} -60 {cz * 16 + 4} {block}")
+                }
+            }
+            rig.console("item replace block 168 -50 168 container.0 with minecraft:stone {n}")
+            rig.console("item replace block 312 -50 296 container.0 with minecraft:stone {n}")
+            rig.console("item replace entity Alice hotbar.0 with minecraft:stone {n}")
+            rig.console("execute as @e[type=minecraft:marker] run data modify entity @s data.n set value {n}")
+            rig.tick()
+            wait_saves(mut rig)
+            let ticks = batch_ticks(rescue.copy())
+            if ticks.len() == seen {
+                continue
+            }
+            assert(ticks.len() == seen + 1, "{ticks.len() - seen} batches in a tick")
+            seen += 1
+            copy_main_journals(rescue.copy(), crashed.copy())
+            fresh(restored.copy())
+            write("{restored}/level.dat", [1u8, 2u8, 3u8])!
+            var lines = List<Entry>()
+            match recover(crashed.copy(), restored.copy(), String("world"), String("test"), none, mut lines) {
+                Recovery.Done(_) => {},
+                Recovery.Refused(why) => panic("recovery refused: {why}"),
+                _ => panic("recovery returned nothing"),
+            }
+            let region = "{restored}/dimensions/minecraft/overworld/region"
+            let one = number_after(saved_snbt(region.copy(), first), "count:")
+            let two = number_after(saved_snbt(region, last), "count:")
+            let hand = number_after(read_nbt_snbt("{restored}/players/data/{alice_id}.dat"), "count:")
+            let marker = number_after(saved_snbt("{restored}/{ENTITIES}", ChunkPos { x: 0, z: 0 }), "\{n:")
+            assert(one == n and two == n and hand == n and marker == n, "a batch of tick {n} has its first chunk as of {one}, its last as of {two}, Alice as of {hand} and the marker as of {marker}")
+            let tick = ticks[seen - 1]
+            if let b = before {
+                assert(tick - b == apart, "at {copy_ns} ns a copy, batches are {tick - b} ticks apart, not {apart}")
+                gaps += 1
+            }
+            before = some(tick)
+        }
+        assert(gaps >= 3, "only {gaps} batches followed another at {copy_ns} ns a copy")
+    }
+    stop_rig(mut rig)
+    println("ok journal_batches_on_time")
+}
+
 pub fn main() {
     shares_cover_and_spread()
     progress_shares_cover_and_spread()
@@ -2930,5 +3065,6 @@ pub fn main() {
     journal_tick_freeze_cap_and_progress(v, rsa)
     journal_entity_sweep_no_drift_under_multistep_staging(v, rsa)
     journal_three_dims_backpressure(v, rsa)
+    journal_batches_on_time(v, rsa)
     println("ok")
 }

@@ -2,13 +2,15 @@
 /// ticks names nearly all the time no phase covers, each step is part of the phase it says and takes no
 /// more than it, and, on Linux, the tick thread's time on a CPU is counted. The server is recorded as
 /// the profile runs, and the recording replays the same without a profile and with one, so nothing the
-/// timers read gets into the game or the recording.
+/// timers read gets into the game or the recording. On a server nobody's on, the save as it pauses is
+/// counted as saving, `persistence`, not as `other` (CAL-2935).
 module test.profile_steps
 
 import protocol.play.{ServerboundClientTickEnd}
 import protocol.state.{State}
 import server.link.{Link}
-import server.profiler.{STEP_COUNT, phase_id, step_id, step_phase}
+import server.play.{WorldState}
+import server.profiler.{FLAG_AUTOSAVE, FLAG_PAUSED, PHASE_PERSISTENCE, STEP_COUNT, phase_id, step_id, step_phase}
 import std.env.{os}
 import std.fs.{read_text}
 import std.json.{Json, parse}
@@ -16,6 +18,8 @@ import std.net.{Net}
 import std.thread
 import std.time.{Instant}
 import test.support.hostile.{Rig, Vanilla, WORLDS, chunks_received, load_vanilla_data, open_server_on, packet, stopped}
+import world.clocks.{Clocks}
+import world.weather.{Weather}
 
 // `n` ticks, each timed and given to the profiler as the server's loop does, `tick_took`.
 fn ticks(rig: mut Rig, a: usize, n: i32) {
@@ -108,8 +112,50 @@ fn check_profile(profile: Json) {
     }
 }
 
+// With nobody on for a second, the 20th tick saves and pauses (CAL-105).
+fn check_pause(v: Vanilla) {
+    let folder = "{WORLDS}/profile_steps_pause"
+    var server = open_server_on(v, Link.live(Net.new()!), folder.copy(), true)
+    server.set_world_state(WorldState { weather: Weather(), clocks: Clocks.new([]), borders: [], pause_when_empty: 1, seeds: [] })
+    server.start_cli_profile("{folder}/steps.json")
+    var now: u64 = 0
+    for _ in 0..30 {
+        now += 50000000
+        let start = unsafe { Instant.now() }
+        server.open_tick(now)
+        server.tick(now)
+        server.tick_took(unsafe { Instant.now() }.nanos_since(start))
+    }
+    let saved = server.finish_cli_profile() else panic("profile_steps: no profile was saved of the server nobody's on")
+    let profile = parse(read_text(saved)!!)!
+    var paused = 0
+    var saves = 0
+    for t in rows(profile, "ticks") {
+        let flags = u8.wrap(number(t, "flags"))
+        if (flags & FLAG_PAUSED) == 0 { continue }
+        paused += 1
+        if (flags & FLAG_AUTOSAVE) == 0 { continue }
+        saves += 1
+        let took = rows(t, "p")[PHASE_PERSISTENCE].as_u64() ?? panic("profile_steps: no time saving in {t}")
+        println("the save as it paused: {took / 1000} us of the tick's {number(t, "ns") / 1000}")
+        assert(paused == 1 and took > 0, "profile_steps: the save as the server paused isn't counted as saving: {t}")
+    }
+    assert(paused > 5 and saves == 1, "profile_steps: {paused} paused ticks, and {saves} of them saved, not 1")
+    var saving: u64 = 0
+    var named: u64 = 0
+    for p in rows(profile, "phases") {
+        if word(p, "id") == phase_id(PHASE_PERSISTENCE) { saving = number(p, "total_ns") }
+    }
+    for s in rows(profile, "steps") {
+        if word(s, "phase") == phase_id(PHASE_PERSISTENCE) { named += number(s, "total_ns") }
+    }
+    assert(named > 0 and named <= saving, "profile_steps: the steps of saving came to {named} ns, and it took {saving}")
+    server.halt()
+}
+
 pub fn main() {
     let v = load_vanilla_data()
+    check_pause(v)
     let net = Net.new()!
     let server = open_server_on(v, Link.record(net), "{WORLDS}/profile_steps", true)
     let port = server.listen("127.0.0.1", 0)!

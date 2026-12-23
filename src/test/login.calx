@@ -44,6 +44,7 @@ import std.http.{Error as HttpError, Header}
 import std.net.{Net, Conn, Event}
 import std.path.{join}
 import std.process.{current_exe, exit}
+import std.time.{Instant}
 
 fn check(got: String, want: String) {
     if got != want {
@@ -325,6 +326,22 @@ fn settle(net: Net, s: mut Network, clients: mut List<Client>) {
     }
 }
 
+// Whether the server closes the connection of the client at `at`. The close comes after the last
+// packet, so on a busy machine `settle` can end between the two (CAL-3006).
+fn left(net: Net, s: mut Network, clients: mut List<Client>, at: usize) -> bool {
+    let began = unsafe { Instant.now() }
+    while not clients[at].closed and unsafe { Instant.now() }.secs_since(began) < 30.0 {
+        settle(net, mut s, mut clients)
+    }
+    return clients[at].closed
+}
+
+// The server closes the connection of the client at `at`, and nothing's left to read.
+fn closes(net: Net, s: mut Network, clients: mut List<Client>, at: usize) {
+    _ = left(net, mut s, mut clients, at)
+    check(clients[at].next(), "closed")
+}
+
 // One poll of up to `ms` milliseconds, its events handled. Whether there were any.
 fn poll(net: Net, s: mut Network, clients: mut List<Client>, ms: i64) -> bool {
     var events = List<Event>()
@@ -521,7 +538,7 @@ fn refused(net: Net, s: mut Network, port: u16, name: String, send: List<u8>, ra
     }
     settle(net, mut s, mut clients)
     let reason = clients[a].reason()
-    check(clients[a].next(), "closed")
+    closes(net, mut s, mut clients, a)
     // Its listener logs it in the tick's connections (D445).
     s.tick(0)
     return (reason, clients[a].address.copy())
@@ -540,7 +557,7 @@ fn failures(net: Net) {
     let a = start(net, mut s, port, mut clients, "bad name")
     let unexpected = "java.lang.IllegalStateException: "
     check(clients[a].reason(), generic("{unexpected}Invalid characters in username"))
-    check(clients[a].next(), "closed")
+    closes(net, mut s, mut clients, a)
     // Its listener logs it in the tick's connections (D445).
     s.tick(0)
     check(logs(mut s), "{clients[a].address} lost connection: Error: Internal Exception: {unexpected}Invalid characters in username|")
@@ -589,7 +606,7 @@ fn failures(net: Net) {
     s.tick(0)
     settle(net, mut s, mut slow)
     check(slow[b].reason(), "\{\"translate\":\"multiplayer.disconnect.slow_login\"\}")
-    check(slow[b].next(), "closed")
+    closes(net, mut s, mut slow, b)
     // Kicked as its connection ticked, it's handed to its listener in the next tick's
     // connections (D445).
     s.tick(0)
@@ -768,7 +785,7 @@ fn legacy_online(net: Net, protocol: i32) {
         } else {
             let reason = if name == "Nobody" { "unverified_username" } else { "authservers_down" }
             assert(clients[a].reason().contains("multiplayer.disconnect.{reason}"), "wrong encrypted refusal for {name}")
-            check(clients[a].next(), "closed")
+            closes(net, mut s, mut clients, a)
         }
     }
 
@@ -777,9 +794,9 @@ fn legacy_online(net: Net, protocol: i32) {
     let bad = legacy_start(net, mut s, port, mut clients, protocol, "BadToken")
     _ = answer_legacy(net, mut clients[bad], true, protocol, none)
     settle(net, mut s, mut clients)
-    assert(clients[bad].closed, "bad challenge accepted")
+    assert(left(net, mut s, mut clients, bad), "bad challenge accepted")
     let native = legacy_start(net, mut s, port, mut clients, PROTOCOL_VERSION, "Native")
-    check(clients[native].next(), "closed")
+    closes(net, mut s, mut clients, native)
     var requests = 0
     for url in web.asked {
         if url.starts_with("/hasJoined?") { requests += 1 }
@@ -867,7 +884,7 @@ fn legacy_signatures(net: Net, protocol: i32) {
         let request = "/hasJoined?serverId={hash}&username={name}"
         if mode == "wrong_nonce" or mode == "stripped" or mode == "invented" {
             settle(net, mut s, mut clients)
-            assert(clients[a].closed and not web.asked.contains(request), "invalid challenge accepted for {mode}")
+            assert(left(net, mut s, mut clients, a) and not web.asked.contains(request), "invalid challenge accepted for {mode}")
             continue
         }
         var seen = String()
@@ -889,7 +906,7 @@ fn legacy_signatures(net: Net, protocol: i32) {
                 _ => "invalid_public_key_signature",
             }
             assert(clients[a].reason().contains("multiplayer.disconnect.{reason}"), "wrong signed refusal for {mode}")
-            check(clients[a].next(), "closed")
+            closes(net, mut s, mut clients, a)
         }
     }
     var requests = 0
@@ -918,14 +935,14 @@ fn legacy_admission(net: Net) {
     for protocol in [759, 760] {
         s.set_net_hooks(legacy_hooks(protocol))
         let changed = legacy_start(net, mut s, port, mut clients, protocol, "RenameMe")
-        check(clients[changed].next(), "closed")
+        closes(net, mut s, mut clients, changed)
         let mismatch = legacy_start(net, mut s, port, mut clients, 758, "Mismatch")
-        check(clients[mismatch].next(), "closed")
+        closes(net, mut s, mut clients, mismatch)
     }
     for protocol in [48, 339, 778, PROTOCOL_VERSION] {
         s.set_net_hooks(legacy_hooks(protocol))
         let unsupported = legacy_start(net, mut s, port, mut clients, protocol, "Unsupported")
-        check(clients[unsupported].next(), "closed")
+        closes(net, mut s, mut clients, unsupported)
     }
 
     // Merely rewriting the handshake does not change the host's key exchange.
@@ -944,7 +961,7 @@ fn legacy_admission(net: Net) {
     run_until(net, mut web, mut s, mut clients, denied, "", mut seen)
     assert(web.asked.contains("/hasJoined?serverId={hash}&username=Unlisted"))
     assert(clients[denied].reason().contains("multiplayer.disconnect.not_whitelisted"))
-    check(clients[denied].next(), "closed")
+    closes(net, mut s, mut clients, denied)
 }
 
 fn online(net: Net) {
@@ -1019,7 +1036,7 @@ fn online(net: Net) {
         var lines = String()
         run_until(net, mut web, mut s, mut clients, b, "", mut lines)
         check(clients[b].reason(), "\{\"translate\":\"multiplayer.disconnect.{reasons[i]}\"\}")
-        check(clients[b].next(), "closed")
+        closes(net, mut s, mut clients, b)
         let thread = "User Authenticator #{i + 2}: "
         let user = "{name} ({clients[b].address})"
         var want = String()
@@ -1076,7 +1093,7 @@ fn online(net: Net) {
         clients[d].send(net, packet(ServerboundKey { client_key: pub_der, signature: KeySignature { bytes: sig } }, State.Login))
         settle(net, mut s, mut clients)
         check(clients[d].reason(), protocol_error)
-        check(clients[d].next(), "closed")
+        closes(net, mut s, mut clients, d)
         s.tick(0)
         let prefix = if wrong == 0 { "Signature mismatch, potential tampering detected!|" } else { "" }
         check(logs(mut s), "{prefix}Steve ({clients[d].address}) lost connection: Error: Internal Exception: java.lang.IllegalStateException: Protocol error|")
@@ -1220,14 +1237,14 @@ fn velocity(net: Net) {
     for i in 0..answers.len() {
         let c = velocity_start(net, mut s, port, mut clients, "Steve", answers[i], false)
         check(clients[c].reason(), "\"{messages[i]}\"")
-        check(clients[c].next(), "closed")
+        closes(net, mut s, mut clients, c)
         s.tick(0)
         let user = "Steve ({clients[c].address})"
         check(logs(mut s), "Disconnecting {user}: {messages[i]}|{user} lost connection: {messages[i]}|")
     }
     let d = velocity_start(net, mut s, port, mut clients, "Steve", forwarded(secret, 4, "203.0.113.7", "Notch"), true)
     check(clients[d].reason(), "\{\"translate\":\"multiplayer.disconnect.unexpected_query_response\"\}")
-    check(clients[d].next(), "closed")
+    closes(net, mut s, mut clients, d)
     _ = logs(mut s)
     replays(mut s, velocity_settings(secret), Services.offline())
 }
@@ -1291,7 +1308,7 @@ fn velocity_translated(net: Net, protocol: i32?) {
         let c = legacy_start(net, mut s, port, mut clients, wire, "Steve")
         answer_query(net, mut s, mut clients, c, answer)
         check(clients[c].reason(), "\"{message}\"")
-        check(clients[c].next(), "closed")
+        closes(net, mut s, mut clients, c)
         s.tick(0)
         let user = "Steve ({clients[c].address})"
         check(logs(mut s), "Disconnecting {user}: {message}|{user} lost connection: {message}|")
@@ -1303,7 +1320,7 @@ fn velocity_translated(net: Net, protocol: i32?) {
     clients[silent].send(net, packet(ServerboundLoginAcknowledged {}, State.Login))
     settle(net, mut s, mut clients)
     assert(clients[silent].reason().contains("Unexpected login acknowledgement packet"))
-    check(clients[silent].next(), "closed")
+    closes(net, mut s, mut clients, silent)
 
     _ = s.take_logs()
     var replay = with_link(Link.replay(s.take_log())!, velocity_settings(secret), Services.offline())
@@ -1322,7 +1339,7 @@ fn velocity_old(net: Net, protocol: i32) {
     let message = "This server only lets players in through its Velocity proxy, and that needs Minecraft 1.13 or newer"
     let a = legacy_start(net, mut s, port, mut clients, protocol, "Steve")
     check(clients[a].reason(), "\"{message}\"")
-    check(clients[a].next(), "closed")
+    closes(net, mut s, mut clients, a)
     s.tick(0)
     check(logs(mut s), "Disconnecting {clients[a].address}: {message}|")
 }
@@ -1407,7 +1424,7 @@ fn allowed_ids(net: Net) {
         clients[a].send(net, p.copy())
     }
     settle(net, mut s, mut clients)
-    check(clients[a].next(), "closed")
+    closes(net, mut s, mut clients, a)
     // Rejected with wrong _id.
     connect(net, mut s, port, mut clients)
     let b = clients.len() - 1
@@ -1415,7 +1432,7 @@ fn allowed_ids(net: Net) {
         clients[b].send(net, p.copy())
     }
     settle(net, mut s, mut clients)
-    check(clients[b].next(), "closed")
+    closes(net, mut s, mut clients, b)
     // Rejected with empty _id.
     connect(net, mut s, port, mut clients)
     let empty_id = clients.len() - 1
@@ -1423,7 +1440,7 @@ fn allowed_ids(net: Net) {
         clients[empty_id].send(net, p.copy())
     }
     settle(net, mut s, mut clients)
-    check(clients[empty_id].next(), "closed")
+    closes(net, mut s, mut clients, empty_id)
     // Rejected when an unrelated property is malformed too: URLDecoder reads the whole map.
     connect(net, mut s, port, mut clients)
     let malformed = clients.len() - 1
@@ -1431,7 +1448,7 @@ fn allowed_ids(net: Net) {
         clients[malformed].send(net, p.copy())
     }
     settle(net, mut s, mut clients)
-    check(clients[malformed].next(), "closed")
+    closes(net, mut s, mut clients, malformed)
     // Set but with no entry after trimming, it lets nobody in, as vanilla's isEmpty check on the
     // raw value leaves acceptsConnectionId to refuse every id.
     for blank in [String(" , "), String("   "), String(",,,")] {
@@ -1447,7 +1464,7 @@ fn allowed_ids(net: Net) {
                 strict_clients[e].send(net, p.copy())
             }
             settle(net, mut strict, mut strict_clients)
-            check(strict_clients[e].next(), "closed")
+            closes(net, mut strict, mut strict_clients, e)
         }
         _ = logs(mut strict)
     }
@@ -1481,7 +1498,7 @@ fn allowed_ids(net: Net) {
             spaced_clients[r].send(net, p.copy())
         }
         settle(net, mut spaced, mut spaced_clients)
-        check(spaced_clients[r].next(), "closed")
+        closes(net, mut spaced, mut spaced_clients, r)
     }
     for host in [String("localhost?_id=lobby"), String("localhost?_id=a+b")] {
         connect(net, mut spaced, spaced_port, mut spaced_clients)
@@ -2040,7 +2057,7 @@ pub fn auth_provider(plugins: Settings) {
     let duplicate = start(net, mut s, port, mut clients, "Different")
     s.tick(0)
     settle(net, mut s, mut clients)
-    assert(clients[a].closed, "a login with the same verified UUID must kick the existing player")
+    assert(left(net, mut s, mut clients, a), "a login with the same verified UUID must kick the existing player")
     s.tick(0)
     settle(net, mut s, mut clients)
     let (again, _) = clients[duplicate].finished()

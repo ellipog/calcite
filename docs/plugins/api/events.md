@@ -391,7 +391,7 @@ An entity was removed: killed, discarded or despawned. The server doesn't fire t
 
 ## entity_damage
 
-A player is about to take damage, after invulnerability, the damage cooldown and difficulty, and before blocking and armor. Cancelling leaves them unhurt. The server doesn't fire it for mobs and other entities yet.
+A player or a mob is about to be hurt. Cancelling it undoes the hit as if it never came.
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
@@ -402,8 +402,8 @@ A player is about to take damage, after invulnerability, the damage cooldown and
 | `entity` | [`handle:entity`](README.md#handles) | no | The entity. |
 | `source` | [`handle:registry_entry`](README.md#handles) | no | The damage type. |
 | `attacker` | [`handle:entity`](README.md#handles) | no | The attacking entity, if any. Optional. |
-| `amount` | `f32` | yes | The damage, before armor. |
-| `knockback` | `f64` | yes | The knockback strength. |
+| `amount` | `f32` | yes | The damage before a shield and armor, and during the damage cooldown only what's past the last hit. Finite and at least 0. |
+| `knockback` | `f64` | yes | The strength of the push that comes with the damage. Finite and at least 0. |
 
 ## entity_death
 
@@ -426,7 +426,7 @@ A mob died.
 
 ## entity_heal
 
-A player is about to heal. Other entities don't fire it yet.
+A player or a mob is about to heal.
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
