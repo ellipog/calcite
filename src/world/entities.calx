@@ -101,7 +101,7 @@ import world.path_ahead.{PathAhead, PathAsk}
 import world.paths.{PathTable, PathTypeCache, state_at}
 import world.poi.{Pois}
 import world.portal.{free_center}
-import world.pos.{BlockPos, ChunkPos}
+import world.pos.{BlockPos, ChunkPos, pack_chunk}
 import world.vibrations.{EntityListener, post_chunk_reads}
 import std.panic.{pop_context, push_context_values}
 import world.lodestone.{TrackerTick, lodestone_tick}
@@ -7152,7 +7152,7 @@ impl Entities {
         if not self.any_boats {
             return true
         }
-        let eps = 1.0e-7
+        let area = b.inflate(1.0e-7, 1.0e-7, 1.0e-7)
         for id in self.collider_ids {
             let row = self.at.get(id) else continue
             let key = self.section_of.get(id) else continue
@@ -7162,7 +7162,7 @@ impl Entities {
             let e = self.stores[self.source(row)].rows[self.offset[row]] else continue
             if hard_box(e.value!) and not body_of(e.value!).removed {
                 let o = box_of(e.value!)
-                if o.intersects(b.min_x - eps, b.min_y - eps, b.min_z - eps, b.max_x + eps, b.max_y + eps, b.max_z + eps) {
+                if o.intersects(area.min_x, area.min_y, area.min_z, area.max_x, area.max_y, area.max_z) and o.found_from(area) {
                     return false
                 }
             }
@@ -19924,7 +19924,7 @@ impl Entities {
         let has_mobs_here = not self.mob_ids.is_empty()
         let nav_spheres = if allow_land and has_mobs_here { self.nav_spheres_conservative() } else { List<(f64, f64, f64, f64)>() }
         let max_y = self.max_y
-        let hard = if self.any_boats { self.hard_boxes() } else { List<Aabb>() }
+        var hard = HardAbout { boxes: self.hard_boxes() }
         while self.compact_cursor < self.compact_end {
             let idx = self.compact_cursor
             let alive = self.compact_falling[idx].alive
@@ -19982,7 +19982,7 @@ impl Entities {
             var (hit_y, hit_st) = blocks.collision_column_fast(bx, bz, check_hi, check_lo - 1)
             // Whether its tick is made step by step: where a chunk isn't loaded, or something other than a
             // block of the column it falls through may be in its way.
-            var by_steps = holds_up(hard, bx, bz, y1, y0)
+            var by_steps = hard.holds_up(bx, bz, y1, y0)
             // Its move's collisions look at the chunks about it before anything loads them, so its
             // tick leaves no ticket on its own (CAL-3031). Asked once it's known to be made here.
             var looked = false
@@ -20181,7 +20181,7 @@ impl Entities {
         var floor0_ok = false
         var floor1_st: u32 = u32.MAX
         var floor1_ok = false
-        let hard = if self.any_boats { self.hard_boxes() } else { List<Aabb>() }
+        var hard = HardAbout { boxes: self.hard_boxes() }
         let hot_len = self.hot.len()
         let allow_land = can_fast_land and self.mob_ids.is_empty()
         var ears = Ears()
@@ -20249,7 +20249,7 @@ impl Entities {
                             last_land_ok = lo
                             (a, c, lo)
                         }
-                        if holds_up(hard, bx, bz, p.body.y + p.body.vy - 0.04, p.body.y) {
+                        if hard.holds_up(bx, bz, p.body.y + p.body.vy - 0.04, p.body.y) {
                             break
                         }
                         let (fk, ly, hst) = p.tick_air_or_land_fast(f, blocks, air, concrete, allow_land and st_land_ok, min_y, self.max_y)
@@ -37623,15 +37623,44 @@ fn ask_as_landed<B: CollisionBlocks + Rain>(blocks: B, fell: bool, x: i32, y: i3
     }
 }
 
-// Whether a box of `hard`, `hard_boxes`, is in the way of a block that falls down the column `bx`, `bz` to
-// `y1` from `y0`, a hair wider than it is so what it touches counts too (CAL-3043).
-fn holds_up(hard: List<Aabb>, bx: i32, bz: i32, y1: f64, y0: f64) -> bool {
-    for b in hard {
-        if b.intersects(f64(bx) - 0.01, y1 - 0.01, f64(bz) - 0.01, f64(bx) + 1.01, y0 + 1.0, f64(bz) + 1.01) {
-            return true
+// `hard_boxes` for the blocks that fall in one streak (CAL-3059). Those over a chunk are looked for once, for
+// the first block that falls in it, so a streak costs the boxes times its chunks, not times its blocks.
+struct HardAbout {
+    boxes: List<Aabb>
+    // The place in `over` of each chunk looked at, and the last one's.
+    places: OpenHashMap<i64, usize> = OpenHashMap<i64, usize>()
+    over: List<List<Aabb>> = List<List<Aabb>>()
+    key: i64 = 0
+    at: usize = 0
+}
+
+impl HardAbout {
+    // Whether one of them is in the way of a block that falls down the column `bx`, `bz` to `y1` from
+    // `y0`, a hair wider than it is so what it touches counts too (CAL-3043).
+    fn holds_up(mut self, bx: i32, bz: i32, y1: f64, y0: f64) -> bool {
+        if self.boxes.is_empty() {
+            return false
         }
+        let key = pack_chunk(bx >> 4, bz >> 4)
+        if self.over.is_empty() or self.key != key {
+            self.key = key
+            if let i = self.places.get(key) {
+                self.at = i
+            } else {
+                let x0 = f64(bx & -16) - 0.01
+                let z0 = f64(bz & -16) - 0.01
+                self.at = self.over.len()
+                self.places.insert(key, self.at)
+                self.over.push(self.boxes.filter(|b| b.min_x < x0 + 16.02 and b.max_x > x0 and b.min_z < z0 + 16.02 and b.max_z > z0))
+            }
+        }
+        for b in self.over[self.at] {
+            if b.intersects(f64(bx) - 0.01, y1 - 0.01, f64(bz) - 0.01, f64(bx) + 1.01, y0 + 1.0, f64(bz) + 1.01) {
+                return true
+            }
+        }
+        return false
     }
-    return false
 }
 
 // Whether `e` is collided with as a block is, `canBeCollidedWith`: a boat, or a living shulker
