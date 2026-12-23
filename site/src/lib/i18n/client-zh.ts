@@ -13,7 +13,7 @@ export const CLIENT_ZH: ClientDict = {
 		start: '记录游戏刻的各个阶段、实体、方块实体、区块、函数和插件。',
 		stop: '保存性能报告并发出私密链接，关闭标签页后即删除。',
 		share: '改为发出有效期为 24 小时的链接。',
-		spikes: '列出飞行记录器中最近的延迟峰值。',
+		spikes: '列出飞行记录器中最近的卡顿峰值。',
 		stats: '实时显示 TPS、MSPT 百分位数、CPU、内存和世界统计数据。',
 		replay: '分析回放，以便精确进行 A/B 比较。',
 		loading: '正在加载性能报告',
