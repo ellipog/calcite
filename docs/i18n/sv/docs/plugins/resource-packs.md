@@ -58,7 +58,7 @@ Arbetet görs utanför ticken, och [`@io`](async-io.md)-callbacken körs när pa
 
 - Namnet är pluginens eget: 1 till 64 tecken av `a` till `z`, `0` till `9`, `_`, `-` och `.`. Två pluginer kan använda samma namn.
 - Om du publicerar ett namn igen byts paketet ut när det nya är klart. Om det nya misslyckas ligger det gamla kvar.
-- Ett paket kan vara 64 MiB. En plugin kan ha 128 paket, tillsammans 512 MiB.
+- Ett paket kan vara 250 MiB. En plugin kan ha 128 paket, tillsammans 1 GiB.
 - En webbläsare sparar paketet som `<name>.zip`. Ange `file_name` för att välja ett annat namn.
 - Paketen finns kvar när pluginen laddas om och vid en hot restart. Efter en vanlig start måste du publicera dem igen.
 
