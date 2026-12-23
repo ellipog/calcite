@@ -29,6 +29,7 @@ import std.fs.{append_text, is_file, make_dir_all, read, read_text, remove_file,
 import std.net.{Event, Net}
 import std.path
 import std.process.{Command, current_exe, exit}
+import std.time.{Instant}
 import test.support.crash_child.{crash_output, with_crash_dir}
 import storage.level.{Spawn}
 import storage.players.{PlayerFiles}
@@ -45,6 +46,8 @@ pub const KILLED: u8 = 77
 
 // The Overworld's region folder, as the journal's keys name it.
 pub const REGION: str = "dimensions/minecraft/overworld/region"
+// The seconds a wait on the saver or on the chunk and entity threads may take.
+const WAIT_SECS: f64 = 120.0
 
 fn check(holds: bool, what: String) {
     if not holds {
@@ -442,27 +445,32 @@ pub fn journal_keys(rescue: String) -> List<String> {
     return out
 }
 
-// Ticks till the server's handed on everything it saved, at most 2,000 waits.
+// Waits, without a tick, till the server's handed on everything it saved.
 fn saves_settled(rig: mut Rig) {
-    var waits = 0
-    while rig.server.saves_away() > 0 and waits < 2000 {
+    let start = unsafe { Instant.now() }
+    while rig.server.saves_away() > 0 {
+        check(unsafe { Instant.now() }.secs_since(start) < WAIT_SECS, "the saver still has {rig.server.saves_away()} saves after {WAIT_SECS} s")
         rig.wait_step()
-        waits += 1
     }
-    check(rig.server.saves_away() == 0, "the saver didn't settle: {rig.server.saves_away()} saves still away")
 }
 
-fn answered_save(rig: mut Rig, after: u64?) -> u64 {
-    for _ in 0..200 {
+/// Ticks till every thread asked about a full save, one of a tick past `after`, has said whether it's
+/// written it, and gives that save's tick. The next full save lets go of the journal's records of
+/// then. How many ticks it takes hangs on the machine, as a chunk thread answers only once it's
+/// encoded all it was handed before: over 90 where a new world's half-made chunks were in its way on
+/// a busy one (CAL-3032).
+pub fn answered_save(rig: mut Rig, after: u64?) -> u64 {
+    let start = unsafe { Instant.now() }
+    loop {
         if let (at, left) = rig.server.journal_probes_left() {
             if left == 0 and (after == none or at > (after ?? 0)) {
                 return at
             }
         }
+        check(unsafe { Instant.now() }.secs_since(start) < WAIT_SECS, "the threads didn't say whether they'd written the full save within {WAIT_SECS} s")
         rig.tick()
         saves_settled(mut rig)
     }
-    panic("the full save's probes didn't answer after {after}")
 }
 
 // The server of `cut_server`, in the child: started on the instance, a block placed with the
@@ -490,10 +498,10 @@ fn serve_child(case: String, fails: bool) {
         check(journal_holds(rescue.copy(), key.copy()), "the later full save released the failed save's chunk")
     }
     var let_go = false
+    var asked: u64? = none
     for _ in 0..5 {
         rig.console(String("save-all"))
-        rig.tick_n(12)
-        saves_settled(mut rig)
+        asked = some(answered_save(mut rig, asked))
         if not journal_holds(rescue.copy(), key.copy()) {
             let_go = true
             break
