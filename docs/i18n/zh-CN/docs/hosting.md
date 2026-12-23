@@ -525,3 +525,5 @@ calcite --check-world <folder>
 ### Docker 与 systemd {#docker-and-systemd}
 
 请保持使用 `restart: unless-stopped` 或 `Restart=on-failure`。常规崩溃均由守护进程自行处理；守护进程仅在服务端正常停止时以相同退出码退出，或在处于崩溃循环停机状态并收到停机信号时以退出码 1 退出。与之前一样，请为 `docker stop` 设置 `--stop-timeout 60` 以预留存盘时间。
+
+与 Java 一样，Calcite 启动时会将打开文件数限制提高到系统允许的上限。如果仍低于 4096，启动时日志会发出警告。可在 systemd 单元中用 `LimitNOFILE=` 提高，或使用 `docker run --ulimit nofile=`。

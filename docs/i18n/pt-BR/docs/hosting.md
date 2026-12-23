@@ -525,3 +525,5 @@ No calcite.properties, lidas quando o servidor inicia e de novo antes de cada in
 ### Docker e systemd {#docker-and-systemd}
 
 Mantenha `restart: unless-stopped` ou `Restart=on-failure`. O supervisor trata os crashes sozinho. Ele só termina quando o servidor para, com o status do servidor, ou com status 1 quando recebe a ordem de parar depois de ter deixado o servidor parado. Dê tempo ao `docker stop` para salvar, como antes: `--stop-timeout 60`.
+
+Assim como o Java, o Calcite aumenta seu limite de arquivos abertos até onde o sistema permite. Se ainda ficar abaixo de 4096, o log avisa quando o servidor inicia. Aumente-o com `LimitNOFILE=` na unit do systemd ou com `docker run --ulimit nofile=`.

@@ -525,3 +525,5 @@ In calcite.properties, read when the server starts and again before each start a
 ### Docker and systemd
 
 Keep `restart: unless-stopped` or `Restart=on-failure`. The supervisor handles crashes itself. It ends only when the server stops, with the server's status, or with status 1 when it's told to stop while it's left the server stopped. Give `docker stop` time to save, as before: `--stop-timeout 60`.
+
+As Java does, Calcite raises its limit on open files as far as the system lets it. If that's still under 4096, the log warns of it as the server starts. Raise it with `LimitNOFILE=` in the systemd unit, or with `docker run --ulimit nofile=`.

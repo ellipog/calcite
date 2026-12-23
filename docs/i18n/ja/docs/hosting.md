@@ -525,3 +525,5 @@ calcite --check-world <folder>
 ### Docker と systemd {#docker-and-systemd}
 
 `restart: unless-stopped` または `Restart=on-failure` のままで構いません。クラッシュの復旧はスーパーバイザー自身が処理します。スーパーバイザーが終了するのは、サーバーが停止したとき（サーバーの終了コードで終了）か、クラッシュループ停止中に停止シグナルを受けたとき（終了コード 1 で終了）だけです。これまでどおり保存時間を確保するため `docker stop` には `--stop-timeout 60` を指定してください。
+
+Calcite は Java と同じく、オープンファイル数の制限をシステムが許す上限まで引き上げます。それでも 4096 に満たない場合は、サーバーの起動時にログで警告します。systemd ユニットの `LimitNOFILE=` か、`docker run --ulimit nofile=` で引き上げてください。
