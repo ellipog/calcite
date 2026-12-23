@@ -1,8 +1,8 @@
 module tools.check_pr
 
 // Validates PR titles and descriptions against CONTRIBUTING.md and
-// .github/PULL_REQUEST_TEMPLATE.md (CAL-1536), and that neither they nor the changed files
-// link the private task tracker.
+// .github/PULL_REQUEST_TEMPLATE.md (CAL-1536), that neither they nor the changed files
+// link the private task tracker, and that a changed test prints `ok` wherever it ends (CAL-3122).
 //
 //     calx tools/check_pr.calx --title-file PATH --body-file PATH
 //                              [--draft] [--summary PATH] [--changed-files PATH]
@@ -424,10 +424,74 @@ pub fn check_tracker_refs(label: String, text: String) -> List<String> {
     return errors
 }
 
+/// Whether `line` in a test's `main` starts a block that only a part of the test runs in, a child
+/// process or a run by hand, which the suite doesn't read an `ok` from. `parts` are the names
+/// `main` keeps an environment variable in.
+fn is_part(line: String, parts: List<String>) -> bool {
+    if line.contains("os()") { return false }
+    if ["variable(", "args", "published(", "showcase_server("].any(|p| line.contains(p)) { return true }
+    return parts.any(|name| line == "if {name} \{" or line.ends_with(" = {name} \{"))
+}
+
+/// An error for each `return` in the `main` of the test `text`, at the path `label`, with no `ok`
+/// printed right before it. The suite counts a test as passed only where its last line is `ok`, so
+/// one that skips a system by returning fails there, and only there (CAL-3122).
+pub fn check_test_ends(label: String, text: String) -> List<String> {
+    var errors: List<String> = []
+    var in_main = false
+    var in_raw = false
+    var blocks: List<(usize, String)> = []
+    var parts: List<String> = []
+    var before = String()
+    var n: usize = 0
+    for line in text.lines() {
+        n += 1
+        // Source a test writes out, which can have a `main` of its own.
+        if in_raw {
+            in_raw = not line.contains("\"#")
+            continue
+        }
+        let pieces = line.split("#\"")
+        in_raw = pieces.len() > 1 and not pieces[pieces.len() - 1].contains("\"#")
+        let code = line.trim()
+        if line.starts_with("pub fn main(") or line.starts_with("fn main(") {
+            in_main = code.ends_with("\{")
+            continue
+        }
+        if line.starts_with("\}") { in_main = false }
+        if not in_main or code.is_empty() or code.starts_with("//") { continue }
+        let depth = line.len() - line.trim_start().len()
+        while blocks.len() > 0 and blocks[blocks.len() - 1].0 >= depth { _ = blocks.pop() }
+        if code.starts_with("let ") and code.contains(" = variable(") {
+            parts.push(code[4..].split(" ")[0].replace(":", ""))
+        }
+        let inline = code.ends_with("\{ return \}") or code.ends_with("; return \}")
+        if code == "return" or inline {
+            let said = if inline { code.copy() } else { before.copy() }
+            let passes = said.contains("println(\"ok\")") or said.contains("print(\"ok\\n\")")
+            let part = blocks.any(|b| is_part(b.1.copy(), parts)) or (inline and is_part(code.copy(), parts))
+            if not passes and not part {
+                errors.push("{label}:{n} ends the test without printing `ok`, which the suite counts as failed; print what was skipped and `ok` before it.")
+            }
+        }
+        if code.ends_with("\{") { blocks.push((depth, code.copy())) }
+        before = code
+    }
+    return errors
+}
+
+/// `check_test_ends` if `rel` is a test the suite runs, or nothing.
+fn check_if_test(rel: String, text: String) -> List<String> {
+    if not rel.starts_with("src/test/") or not rel.ends_with(".calx") or rel == "src/test/run.calx" { return [] }
+    if rel["src/test/".len()..].contains("/") { return [] }
+    return check_test_ends(rel, text)
+}
+
 /// `check_tracker_refs` over one path from the changed-file list, relative to `base`. A file is
 /// read as bytes, with U+FFFD for what isn't UTF-8, and a link by where it leads, as git keeps
 /// it. A directory, as a submodule is, has nothing to read. A path that isn't UTF-8 or isn't
-/// there is an error, since the list holds only files the PR adds or changes.
+/// there is an error, since the list holds only files the PR adds or changes. A test's file goes
+/// through `check_test_ends` too.
 fn check_listed(base: String, raw: own List<u8>) -> List<String> {
     let shown = decode_lossy(raw.copy(), 0, raw.len())
     let rel = String.from_utf8(raw) else return ["changed-file list: path isn't UTF-8: {shown}"]
@@ -439,7 +503,12 @@ fn check_listed(base: String, raw: own List<u8>) -> List<String> {
     let k = what else return ["{rel}: listed as changed but not there"]
     return match k {
         Kind.File => match read(full.copy()) {
-            ok(bytes) => check_tracker_refs(rel, decode_lossy(bytes.copy(), 0, bytes.len())),
+            ok(bytes) => {
+                let text = decode_lossy(bytes.copy(), 0, bytes.len())
+                var errors = check_tracker_refs(rel.copy(), text.copy())
+                for e in check_if_test(rel, text) { errors.push(e.copy()) }
+                errors
+            },
             err(e) => ["{rel}: can't read it: {e}"],
         },
         Kind.Link => match read_link(full.copy()) {
@@ -535,7 +604,7 @@ struct Args {
     draft: bool = false
     /// Optional path to append a Markdown summary (e.g. $GITHUB_STEP_SUMMARY).
     summary: String?
-    /// File listing the PR's changed files, repo-relative, as `git diff --name-only -z` writes them, to check for the tracker.
+    /// File listing the PR's changed files, repo-relative, as `git diff --name-only -z` writes them, to check for the tracker and for tests that end without `ok`.
     changed_files: String?
 }
 
@@ -578,7 +647,7 @@ pub fn main() {
         }
         var md = "{existing}### PR Standards Check\n\n"
         if errors.is_empty() {
-            md.push_str("All PR title, plain-English summary, performance chart, verification, checklist, and tracker link checks passed.\n\n")
+            md.push_str("All PR title, plain-English summary, performance chart, verification, checklist, tracker link, and test ending checks passed.\n\n")
         } else {
             md.push_str("Please update the PR title/description to match `CONTRIBUTING.md` and `.github/PULL_REQUEST_TEMPLATE.md`:\n\n")
             for e in errors {
@@ -872,6 +941,60 @@ fn checks_changed_files_byte_for_byte() {
     assert(errs.len() == 2, "expected errors for the two linked files, got: {errs}")
     assert(errs[0].starts_with("linked.md:1 "), "got: {errs[0]}")
     assert(errs[1].starts_with(" lead space.md:1 "), "the leading space must be kept: {errs[1]}")
+}
+
+/// A test whose `main` has `body` in it, each line of which is indented once.
+fn test_with(body: List<str>) -> String {
+    var lines: List<String> = [String("module test.x"), String(), String("pub fn main() \{")]
+    for l in body { lines.push("    {l}") }
+    for l in ["    println(\"ok\")", "\}", ""] { lines.push(String(l)) }
+    return lines.join("\n")
+}
+
+@test
+fn a_test_that_skips_a_system_has_to_print_ok() {
+    let silent: List<List<str>> = [
+        ["if os() == \"windows\" \{ return \}"],
+        ["if os() == \"windows\" \{", "    return", "\}"],
+        ["if os() == \"windows\" \{", "    println(\"skipped: not on Windows\")", "    return", "\}"],
+        ["if not has_wasm_ld() \{", "    println(\"no wasm-ld, skipping the plugins\")", "    return", "\}"],
+        ["if variable(\"X\") == none and os() == \"windows\" \{ return \}"],
+        ["if let dir = variable(\"X\") \{", "    child(dir)", "    return", "\}", "if os() == \"windows\" \{ return \}"],
+    ]
+    for body in silent {
+        let errs = check_test_ends(String("src/test/x.calx"), test_with(body))
+        assert(errs.len() == 1 and errs[0].contains("without printing `ok`"), "{body}: {errs}")
+    }
+    let errs = check_test_ends(String("src/test/x.calx"), test_with(["// Unix-only.", "if os() == \"windows\" \{ return \}"]))
+    assert(errs[0].starts_with("src/test/x.calx:5 "), "{errs}")
+}
+
+@test
+fn a_test_may_end_early_with_ok_or_in_a_part_of_it() {
+    let fine: List<List<str>> = [
+        [],
+        ["if os() == \"windows\" \{", "    println(\"skipped: not on Windows\")", "    println(\"ok\")", "    return", "\}"],
+        ["if os() == \"windows\" \{ println(\"ok\"); return \}"],
+        ["if let dir = variable(\"X\") \{", "    child(dir)", "    return", "\}"],
+        ["if let dir = variable(\"X\") \{", "    if os() != \"windows\" \{ child(dir) \}", "    return", "\}"],
+        ["let mode = variable(\"X\")", "if let m = mode \{", "    if not m.is_empty() \{", "        child(m)", "        return", "    \}", "\}"],
+        ["if published(dir.copy(), \"X\", \"miner\") \{ return \}"],
+        ["check(read(\"return 5\", 2), \"return 5\", \"return a value\")"],
+        ["let source = #\"", "fn main() \{", "    return", "\}", "\"#", "print(source)"],
+    ]
+    for body in fine {
+        let errs = check_test_ends(String("src/test/x.calx"), test_with(body))
+        assert(errs.is_empty(), "{body}: {errs}")
+    }
+}
+
+@test
+fn only_the_suites_tests_have_to_print_ok() {
+    let silent = test_with(["if os() == \"windows\" \{ return \}"])
+    assert(check_if_test(String("src/test/x.calx"), silent.copy()).len() == 1, "a test")
+    for rel in ["src/test/support/x.calx", "src/test/run.calx", "src/server/x.calx", "src/test/x.md"] {
+        assert(check_if_test(String(rel), silent.copy()).is_empty(), "{rel}")
+    }
 }
 
 @test

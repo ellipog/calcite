@@ -1,11 +1,15 @@
 # Post-gate deep CI checks for Calcite (`Debug` and `Stack depth`, CAL-1721):
 # - Coalesces main/maintenance runs per branch so rapid merges test the latest commit instead of
 #   piling up stale deep runs. `rig-deep-retry.yml` retries only genuine failures/interruptions.
+# - Tests main at most every four hours, as pull requests wait for the same runners. A run that comes
+#   sooner is put off: the next one tests its commit too, or `rig-deep-retry.yml` starts it later if
+#   nothing more is merged. One started or repeated by hand never is (CAL-3080).
 # - Builds each debug suite and instrumented stack-depth suite once, then fans out shards that
 #   share the prebuilt binary and test plugins. They take both from the artifact: another run can
 #   delete the `plugin-fixtures-v2` cache entry before they start (CAL-3058).
 # - Reports `debug` and `stack-depth` outcomes on `main` through `tools/ci_red_main.calx`, and
 #   dispatches `nightly.yml` only when a nightly or maintenance release is actually due.
+# - Skips a draft pull request, and runs once it's marked ready (CAL-3042).
 name: rig-deep
 run-name: >-
   ${{
@@ -20,7 +24,7 @@ on:
     types: [completed]
     branches: [main, '26.*']
   pull_request:
-    types: [opened, synchronize, reopened]
+    types: [opened, synchronize, reopened, ready_for_review]
     paths:
       - '.github/calx-min-commit'
       - '.github/workflows/rig-deep.yml'
@@ -84,7 +88,7 @@ jobs:
   plan:
     name: Plan deep checks
     if: >-
-      github.event_name != 'workflow_run' ||
+      (github.event_name != 'workflow_run' && !github.event.pull_request.draft) ||
       (github.event.workflow_run.event == 'push' &&
        github.event.workflow_run.head_repository.full_name == github.repository &&
        github.event.workflow_run.conclusion == 'success' &&
@@ -100,6 +104,7 @@ jobs:
       target_ref: ${{ steps.select.outputs.target_ref || steps.manual-target.outputs.target_ref }}
       trigger_rig_run: ${{ steps.select.outputs.trigger_rig_run }}
       trigger_event: ${{ steps.select.outputs.trigger_event }}
+      was_put_off: ${{ steps.first.outputs.put_off }}
       calx_sha: ${{ steps.calx.outputs.sha }}
       calx_release: ${{ steps.calx.outputs.release }}
       calx_version: ${{ steps.calx.outputs.version }}
@@ -126,10 +131,36 @@ jobs:
           ref: ${{ github.workflow_sha }}
           fetch-depth: 1
 
+      # If GitHub doesn't answer, the run goes ahead.
+      - name: Look at main's last deep run
+        id: last
+        if: github.event_name == 'workflow_run' && github.run_attempt == '1' && github.event.workflow_run.head_branch == 'main'
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BEFORE: ${{ github.run_id }}
+        run: |
+          bash control/.github/actions/deep-pause.sh >> "$GITHUB_OUTPUT"
+
+      # rig-deep-retry.yml repeats only a first attempt, and that one tested nothing. So the test jobs
+      # repeat what fails themselves, as they do for a pull request.
+      - name: See if the first attempt was put off
+        id: first
+        if: github.event_name == 'workflow_run' && github.run_attempt != '1' && github.event.workflow_run.head_branch == 'main'
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          put_off=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/1/jobs?per_page=100" \
+            | jq -r 'any(.jobs[].steps[]?; .name == "Put this run off" and .conclusion == "success")')
+          echo "put_off=$put_off" >> "$GITHUB_OUTPUT"
+
       - name: Select deep check target
         id: select
         env:
           GH_TOKEN: ${{ github.token }}
+          WAIT: ${{ steps.last.outputs.wait }}
           EVENT: ${{ github.event_name }}
           INPUT_REF: ${{ inputs.ref || '' }}
           INPUT_RIG_RUN_ID: ${{ inputs.rig_run_id || '' }}
@@ -172,6 +203,10 @@ jobs:
                 exit 0
               fi
               echo "Rig run $rig_run_id skipped game checks, but prior $target_branch Rig-deep run status was '$prior_conclusion'; running deep checks on $target_sha."
+            fi
+            if [ -n "$WAIT" ]; then
+              printf '%s\n' put_off=true skip_all=true >> "$GITHUB_OUTPUT"
+              exit 0
             fi
             calx_sha=$(sed -nE 's/^([0-9T:.\-]+Z[[:space:]]+)?calx-commit=([0-9a-f]{40})$/\2/p' <<< "$plan_log" | sort -u)
             if ! [[ "$calx_sha" =~ ^[0-9a-f]{40}$ ]]; then
@@ -222,6 +257,13 @@ jobs:
             echo "trigger_event=pull_request"
             echo "trigger_calx_sha="
           } >> "$GITHUB_OUTPUT"
+
+      # deep-pause.sh knows a run that was put off by this step.
+      - name: Put this run off
+        if: steps.select.outputs.put_off == 'true'
+        env:
+          WAIT: ${{ steps.last.outputs.wait }}
+        run: echo "$WAIT To test this commit now, re-run all jobs." | tee -a "$GITHUB_STEP_SUMMARY"
 
       - uses: actions/checkout@v4
         if: steps.select.outputs.skip_all != 'true'
@@ -628,6 +670,7 @@ jobs:
         env:
           CALCITE_PLATFORM: ${{ matrix.platform }}
           RIG_DEEP_TARGET_BRANCH: ${{ needs.plan.outputs.target_branch }}
+          RIG_DEEP_WAS_PUT_OFF: ${{ needs.plan.outputs.was_put_off }}
           # Windows CALX_LEAKS=1 unwinds PE .pdata tables on every malloc (~10x slower; CLX-590).
           # The Linux Debug and Stack depth shards run the full suite with CALX_LEAKS=1.
           CALX_LEAKS: ${{ matrix.platform == 'windows' && '0' || '1' }}
@@ -893,6 +936,7 @@ jobs:
           TESTS: ${{ needs.plan.outputs.tests }}
           SHARD: ${{ matrix.shard }}
           RIG_DEEP_TARGET_BRANCH: ${{ needs.plan.outputs.target_branch }}
+          RIG_DEEP_WAS_PUT_OFF: ${{ needs.plan.outputs.was_put_off }}
           CALCITE_CLX585_RETRY: "1"
         run: |
           set -euo pipefail

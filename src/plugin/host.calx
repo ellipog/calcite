@@ -768,9 +768,8 @@ pub interface LentRegionEntities {
     }
 }
 
-/// What a handler asked about something in the middle of a turn reads of a player past what's in
-/// the directory, as they are when it asks: each of these costs too much to make for every player
-/// ahead of a handler that may read none (CAL-2822).
+/// What a call reads of a player past what's in the directory, as they are when it asks: each of these
+/// costs too much to make for every player ahead of a call that may read none (CAL-2822, CAL-2911).
 pub interface LentPlayers {
     /// The NBT of the player whose handle is `player`, none where they aren't at hand.
     fn nbt(self, player: u64) -> Tag?
@@ -778,6 +777,17 @@ pub interface LentPlayers {
     fn items(self, player: u64) -> PlayerItems?
     /// Whether they're at hand, and the stack in the slot `slot` of `items`.
     fn stack(self, player: u64, slot: u32) -> (bool, Tag?)
+}
+
+/// What a call in the server scope reads in an event that a level fires in the middle of its own work,
+/// where a region's reads the blocks of that level alone (CAL-3040): every world's blocks and entities,
+/// and the inventories that calls before it changed.
+pub struct WholeReads {
+    pub levels: dyn LentWorlds
+    /// None where the level's own entities are out, as one of them ticks or is hit: then no entity can be
+    /// read, as an empty list would say there are none.
+    pub entities: dyn LentRegionEntities?
+    pub inventories: Shared<List<PlayerItems>>
 }
 
 /// What a `mob_ai` call reads of the blocks of its mob's world: the world's level itself, read
@@ -966,19 +976,18 @@ pub struct InventoryChange {
 }
 
 /// One inventory addition that the command's sender can acknowledge on the
-/// next command. Keep the existing immutable snapshot until the call commits.
+/// next command. `before` is the player's inventory it was planned on, kept until the call commits.
 pub struct InventoryGrant {
     pub player: u64
     pub sequence: i64
-    pub before: Shared<List<PlayerItems>>
-    pub index: usize
+    pub before: PlayerItems
     pub changes: List<(usize, Tag)>
     bytes: usize
 }
 
 // Never fall back to read_stack's registry-free bootstrap path for a reward.
 // Validate the entire list before considering space for any stack.
-fn inventory_grant(player: u64, sequence: i64, payload: List<u8>, selected: u32, all: Shared<List<PlayerItems>>, codecs: Shared<ItemCodecs>) -> InventoryGrant ! i32 {
+fn inventory_grant(player: u64, sequence: i64, payload: List<u8>, selected: u32, items: PlayerItems?, codecs: Shared<ItemCodecs>) -> InventoryGrant ! i32 {
     if payload.is_empty() or payload.len() > 262144 { fail STATUS_BAD_ARGUMENT }
     let ok(tag) = component_tag(payload) else fail STATUS_BAD_LAYOUT
     let Tag.List(stacks) = tag else fail STATUS_BAD_ARGUMENT
@@ -1018,13 +1027,13 @@ fn inventory_grant(player: u64, sequence: i64, payload: List<u8>, selected: u32,
         if let err(_) = read_any(normalized, mut at, mut quota) { fail STATUS_BAD_ARGUMENT }
         ready.push(stack)
     }
-    let index = all.value.position(|p| p.player == player) else fail STATUS_STALE_HANDLE
-    if all.value[index].slots.len() < 36 or selected >= 9 { fail STATUS_STALE_HANDLE }
+    let held = items else fail STATUS_STALE_HANDLE
+    if held.slots.len() < 36 or selected >= 9 { fail STATUS_STALE_HANDLE }
     // Use the real selected-slot and merge order. An empty equipment array
     // rules out merging into the offhand, and creative overflow must fail too.
     var bag = Inventory.empty()
     for n in 0usize..36 {
-        bag.set_item_raw(n, all.value[index].slots[n].copy())
+        bag.set_item_raw(n, held.slots[n].copy())
     }
     let who = Clicker { selected: i32.wrap(selected), infinite: false }
     for stack in ready {
@@ -1034,7 +1043,7 @@ fn inventory_grant(player: u64, sequence: i64, payload: List<u8>, selected: u32,
     var changes = List<(usize, Tag)>()
     for n in 0usize..36 {
         let now = bag.items[n] else continue
-        if let old = all.value[index].slots[n] {
+        if let old = held.slots[n] {
             if now.java_equals(old) { continue }
             if not same_held_components(now, old) or count_of(some(now.copy())) <= count_of(some(old.copy())) {
                 fail STATUS_CONFLICT
@@ -1048,7 +1057,7 @@ fn inventory_grant(player: u64, sequence: i64, payload: List<u8>, selected: u32,
         changes.push((n, now.copy()))
     }
     if changes.is_empty() { fail STATUS_DENIED }
-    return InventoryGrant { player: player, sequence: sequence, before: all.copy(), index: index, changes: changes, bytes: cost }
+    return InventoryGrant { player: player, sequence: sequence, before: held.copy(), changes: changes, bytes: cost }
 }
 
 /// A menu is bound to one session and one loaded instance. Only display
@@ -1690,7 +1699,6 @@ pub struct OnlinePlayer {
     pub entity_id: i32 = -1
     // The merchant whose trading menu they have open, where the directory has their snapshot.
     pub merchant: Merchant? = none
-    pub nbt: Shared<Tag>? = none
 }
 
 impl OnlinePlayer {
@@ -1971,10 +1979,10 @@ pub struct Bindings {
     pub net_info: ConnSnapshot? = none
     pub conn_snapshots: Shared<Map<u64, ConnSnapshot>>? = none
     pub event: EventCall? = none
-    /// The online players' own inventories, in a call that may read and change them.
+    /// In a call that may read and change the online players' inventories, those that calls before
+    /// it changed. The rest are read through `players`.
     pub inventories: Shared<List<PlayerItems>>? = none
-    /// Where the players are read as they are when a handler asks: `inventories` then has only
-    /// those an earlier handler changed, and the directory no NBT.
+    /// Where the players' inventories and NBT are read, as they are when the call asks.
     pub players: dyn LentPlayers? = none
     pub grant_command: (u32, i64)? = none
     /// The item codecs, once the world has its registries.
@@ -1999,6 +2007,9 @@ pub struct Bindings {
     /// own thread (CAL-2200).
     pub levels: dyn LentWorlds? = none
     pub terrain_levels: dyn LentWorlds? = none
+    /// What a call in the server scope reads in place of `levels`, `region_entities` and `inventories`
+    /// where a level fired the event in the middle of its own work.
+    pub whole_reads: WholeReads? = none
     pub terrain_requests_open: bool = false
     pub terrain_ticket_limit: usize = DEFAULT_TERRAIN_TICKETS
     pub terrain_held: Shared<Set<TerrainRequest>>? = none
@@ -2016,10 +2027,9 @@ impl Bindings {
     /// The inventory of the player `player` as earlier handlers left it, none for one who isn't
     /// online or in a call that may read none.
     pub fn items_of(self, player: u64) -> PlayerItems? {
-        if let all = self.inventories {
-            for p in all.value {
-                if p.player == player { return some(p.copy()) }
-            }
+        let all = self.inventories else return none
+        for p in all.value {
+            if p.player == player { return some(p.copy()) }
         }
         if let lent = self.players { return lent.items(player) }
         return none
@@ -2551,7 +2561,7 @@ impl CoreState {
     fn grant_inventory(mut self, player: u64) -> AbiHandle ! i32 {
         var here = false
         if let b = self.bindings {
-            if b.inventories == none and b.players == none { fail STATUS_WRONG_PHASE }
+            if b.inventories == none { fail STATUS_WRONG_PHASE }
             if let all = b.inventories { here = all.value.any(|p| p.player == player) }
             if let lent = b.players { here = here or lent.stack(player, 0).0 }
         } else {
@@ -2592,7 +2602,7 @@ impl CoreState {
             unsafe { _ = e.into_ptr() }
         }
         let b = self.bindings else return (STATUS_WRONG_PHASE, none)
-        if b.inventories == none and b.players == none { return (STATUS_WRONG_PHASE, none) }
+        if b.inventories == none { return (STATUS_WRONG_PHASE, none) }
         if let all = b.inventories {
             for p in all.value {
                 if p.player != player { continue }
@@ -5345,9 +5355,16 @@ impl HostV1 for CoreHost {
         if e.value.grant != none or e.value.inventory.position(|c| c.player == player.raw) != none {
             return leave(s, e, STATUS_CONFLICT)
         }
-        let bound: (Shared<List<PlayerItems>>?, Shared<ItemCodecs>?) = if let b = s.value.bindings { (b.inventories.copy(), b.items.copy()) } else { (none, none) }
-        let (some(all), some(codecs)) = bound else return leave(s, e, STATUS_WRONG_PHASE)
-        let plan = match inventory_grant(player.raw, sequence, items, selected, all, codecs) {
+        var held: PlayerItems? = none
+        var bound: Shared<ItemCodecs>? = none
+        if let b = s.value.bindings {
+            if b.inventories != none {
+                held = b.items_of(player.raw)
+                bound = b.items.copy()
+            }
+        }
+        let codecs = bound else return leave(s, e, STATUS_WRONG_PHASE)
+        let plan = match inventory_grant(player.raw, sequence, items, selected, held, codecs) {
             ok(g) => g,
             err(status) => return leave(s, e, status),
         }
@@ -6475,14 +6492,8 @@ impl HostV1 for CoreHost {
     fn entity_nbt_read(mut self, ctx: CtxToken, entity: AbiHandle, out: mut List<u8>) -> i32 {
         let (_, _, player) = match self.region_entity(entity) { ok(v) => v, err(e) => return e }
         if player != 0 {
-            let online = self.directory() else return STATUS_STALE_HANDLE
-            let p = online.value.find(|p| p.info.player == player) else return STATUS_STALE_HANDLE
-            if let tag = p.nbt {
-                if let err(_) = tag.value.write_any(mut out) { return STATUS_INTERNAL }
-            } else {
-                let tag = self.lent_nbt(player) else return STATUS_UNSUPPORTED
-                if let err(_) = tag.write_any(mut out) { return STATUS_INTERNAL }
-            }
+            let tag = self.lent_nbt(player) else return STATUS_UNSUPPORTED
+            if let err(_) = tag.write_any(mut out) { return STATUS_INTERNAL }
         } else {
             let whole = self.whole()
             let (entities, _, world) = if whole {

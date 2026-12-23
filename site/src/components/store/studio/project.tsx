@@ -5,13 +5,13 @@
 
 import Link from 'next/link';
 import { useSearchParams } from 'next/navigation';
-import { useCallback, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { fill } from '@/lib/i18n/store-en';
 import { utc } from '@/lib/store/admin';
 import { projectPath, STUDIO, STUDIO_TABS, studioPath, type StudioTab } from '@/lib/store/config';
 import { listedCapabilities } from '@/lib/store/directory';
 import { size } from '@/lib/store/format';
-import { emptyDraft, labelOf, maintained, uploadBundle, type StudioProject, type Upload } from '@/lib/store/studio';
+import { emptyDraft, labelOf, maintained, uploadBundle, wholeOf, type Draft, type StudioProject, type Upload } from '@/lib/store/studio';
 import { useStore } from '../context';
 import { WorkHead } from '../workspace';
 import { CopyField } from '../parts';
@@ -82,7 +82,7 @@ export function ReleaseRow({ u, name }: { u: Upload; name?: string }) {
 	);
 }
 
-function Overview({ p }: { p: StudioProject }) {
+function Overview({ p, draft }: { p: StudioProject; draft: Draft | null }) {
 	const { d, href } = useStore();
 	const { publisher } = useStudio();
 	const s = d.studio;
@@ -134,7 +134,7 @@ function Overview({ p }: { p: StudioProject }) {
 					</div>
 					<Preview p={p} card />
 				</section>
-				{p.draft && p.draft.revision > 0 && <TableOut draft={maintained(p.draft, publisher)} />}
+				{draft && <TableOut draft={maintained(draft, publisher)} />}
 			</div>
 		</div>
 	);
@@ -166,6 +166,13 @@ function Releases({ p }: { p: StudioProject }) {
 	);
 }
 
+/** The listing's form, once the draft it starts from is whole. It stays from then on, so a refresh takes nothing that's typed. */
+function Listing({ p, draft }: { p: StudioProject; draft: Draft | null }) {
+	const [initial, setInitial] = useState<Draft | null>(p.draft ? draft : { ...emptyDraft(), id: p.id, name: p.name, port: p.port });
+	if (!initial && draft) setInitial(draft);
+	return initial && <DraftForm fixedId initial={initial} />;
+}
+
 export function ProjectStudio() {
 	const { d, href } = useStore();
 	const s = d.studio;
@@ -173,10 +180,15 @@ export function ProjectStudio() {
 	const id = query.get('id') ?? '';
 	const given = query.get('tab') ?? 'overview';
 	const tab: StudioTab = (STUDIO_TABS as readonly string[]).includes(given) ? (given as StudioTab) : 'overview';
-	const { projects, uploads } = useStudio();
+	const { projects, uploads, opened, openDraft, fail } = useStudio();
 	const [edits, setEdits] = useState(0);
 	const onEdit = useCallback(() => setEdits((n) => n + 1), []);
 	const p = projects.find((x) => x.id === id);
+	const listed = p?.draft ?? null;
+	const draft = wholeOf(listed, opened);
+	useEffect(() => {
+		if (listed && !draft) openDraft(listed.id).catch(fail);
+	}, [listed, draft, openDraft, fail]);
 	if (!p) return uploads === null ? null : <p className="empty">{s.noProject}</p>;
 	const owned = p.releases.some((u) => u.state === 'approved');
 	const name = labelOf(p.id, projects);
@@ -197,12 +209,12 @@ export function ProjectStudio() {
 					</Link>
 				))}
 			</nav>
-			{tab === 'overview' && <Overview p={p} />}
+			{tab === 'overview' && <Overview p={p} draft={draft} />}
 			{tab === 'releases' && <Releases p={p} />}
 			{tab === 'media' && (owned ? <MediaEditor id={p.id} onEdit={onEdit} /> : <p className="empty">{s.mediaAfterApproval}</p>)}
 			{tab === 'preview' && <h2 className="sr-only">{s.tabs.preview}</h2>}
-			{tab === 'preview' && <Preview p={p} />}
-			{tab === 'listing' && <DraftForm key={p.id} fixedId initial={p.draft ?? { ...emptyDraft(), id: p.id, name: p.name, port: p.port }} />}
+			{tab === 'preview' && <Preview p={p} description={draft?.description} />}
+			{tab === 'listing' && <Listing key={p.id} p={p} draft={draft} />}
 		</>
 	);
 }

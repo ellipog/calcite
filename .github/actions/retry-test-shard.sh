@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Main Rig-deep delegates both attempts and retry reporting to rig-deep-retry.yml.
-if [[ "${GITHUB_EVENT_NAME:-}" == workflow_run && "${RIG_DEEP_TARGET_BRANCH:-}" == main ]]; then
+# Main Rig-deep delegates both attempts and retry reporting to rig-deep-retry.yml, except for a run whose
+# first attempt was put off (CAL-3080).
+if [[ "${GITHUB_EVENT_NAME:-}" == workflow_run && "${RIG_DEEP_TARGET_BRANCH:-}" == main && "${RIG_DEEP_WAS_PUT_OFF:-}" != true ]]; then
     exec "$@"
 fi
 
@@ -207,14 +208,24 @@ fi
 status=0
 "${retry_cmd[@]}" 2>&1 | tee "$log_dir/second" || status=$?
 
-# Report only tests that were explicitly observed failing and then passing.
+# Name everything that failed and then passed, in the summary and as a warning on the job, as the job
+# ends green and a race could hide behind that (CAL-3080).
 run_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT"
-awk -v url="$run_url" '
+SUMMARY="${GITHUB_STEP_SUMMARY:?}" awk -v url="$run_url" -v status="$status" '
+    function flaked(what, warning) {
+        if (!header++) print "### Flakes on shard retry" >> ENVIRON["SUMMARY"]
+        printf "- %s ([run](%s))\n", what, url >> ENVIRON["SUMMARY"]
+        printf "::warning title=Flaky test::%s, then passed when it ran again.\n", warning
+    }
     { sub(/\r$/, "") }
     FILENAME == ARGV[1] {
         if (/^FAIL / && $3 != "builds" && $2 ~ /^src\/[^[:space:]]+\.calx:?$/) {
             sub(/:$/, "", $2)
             if (!failed[$2]++) order[++n] = $2
+        } else if (sub(/^FAIL +/, "")) {
+            # A build, or an example in the docs. The second try names those only if they fail again.
+            sub(/( \((debug|release)\))?: .*/, "")
+            if (!failed[$0]++) { order[++n] = $0; other[$0] = 1 }
         }
         next
     }
@@ -223,13 +234,12 @@ awk -v url="$run_url" '
         passed[$2] = 1
     }
     END {
-        header = 0
         for (i = 1; i <= n; i++) {
             name = order[i]
-            if (!passed[name]) continue
-            if (!header++) print "### Flakes on shard retry"
-            printf "- `%s` ([run](%s))\n", name, url
+            if (status == 0 || (passed[name] && !other[name])) flaked("`" name "`", name " failed")
         }
+        # As when the first try crashed.
+        if (status == 0 && !header) flaked("A failure that names no test", "This job failed without naming a test")
     }
-' "$log_dir/first" "$log_dir/second" >> "${GITHUB_STEP_SUMMARY:?}"
+' "$log_dir/first" "$log_dir/second"
 exit "$status"

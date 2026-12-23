@@ -40,7 +40,7 @@ export const STORE_NB: StoreDict = {
 	clients: { vanilla: 'Vanilla-klient' },
 	port: { unofficial: 'Uoffisiell', confirmed: 'Bekreftet offisiell' },
 	byline: 'Plugins og porterte mods fra {name}.',
-	badges: { 'WASM Sandboxed': 'WASM i sandbox', 'Safe Native Calx': 'Sikker native Calx', 'Trusted Native': 'Betrodd native kode', 'Verified CI Build': 'Verifisert CI-bygg' },
+	badges: { 'WASM Sandboxed': 'WASM i sandbox', 'Safe Native Calx': 'Sikker native Calx', 'Trusted Native': 'Klarert native kode', 'Verified CI Build': 'Verifisert CI-bygg' },
 	page: {
 		source: 'Kildekode',
 		download: '1 nedlasting',
