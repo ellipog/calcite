@@ -153,7 +153,7 @@ These tell clients nothing and apply from the new process's start: `allow-flight
 
 `level-seed`, `level-type`, `generator-settings`, `generate-structures`, `initial-enabled-packs` and `initial-disabled-packs` are used only when a world is made, so they change nothing for a world that exists. `use-native-transport` and `enable-jmx-monitoring` do nothing in Calcite.
 
-Players are sent away only when the new process can't carry their connections at all: the clients speak a protocol it doesn't (a new game version), it can't read the handoff's format, `restart transfer` asked for it, a world kept by a storage plugin still has a recovery waiting, the server runs on Windows, or it records its inputs (`record-inputs`). The console says which on the restart's lines, and the players are sent back by transfer, or told to join again where `accepts-transfers` is off (below).
+Players are sent away only when the new process can't carry their connections at all: the clients speak a protocol it doesn't (a new game version), it can't read the handoff's format, `restart transfer` asked for it, a world kept by a storage plugin still has a recovery waiting, the server runs on Windows, or it records its inputs (`record-inputs`). The console says which on the restart's lines, and the players are sent back by transfer, or told to join again where `accepts-transfers` is off (below). An older build often can't read what a newer one hands over, so a restart back into one usually sends the players away.
 
 ### The holder
 
@@ -349,7 +349,7 @@ If the original storage is gone for good, restore a matching backup if you have 
 | --- | --- | --- |
 | `rescue-journal` | `true` | `false` turns the journal off, and a crash loses what vanilla's does |
 | `rescue-interval-ticks` | 5 | Ticks between the journal's writes, from 1 to 1200. 5 is a quarter second |
-| `rescue-journal-max-mb` | 256 | Size in MiB past which the journal is compacted to each file's and chunk's last copy, from 16 to 65536 |
+| `rescue-journal-max-mb` | 256 | Size in MiB past which the journal is compacted to each file's and chunk's last copy, from 16 to 65536. Until that's done it can take about twice as much on the disk, and more if it fails |
 
 What it costs, measured with 20 bots walking and a few chunks changing every second: at the default quarter second, about 110 KiB/s written and 3.5 syncs a second; at a second (`rescue-interval-ticks=20`), about 45 KiB/s and 1 sync. Each write takes the server's tick about a millisecond at the default with 20 players, and about 5 at a second, where it holds more. With 100 players in 8 places it's about 2.8 MiB/s and 4 syncs a second at the default, and each write takes about 3 milliseconds of a tick. Chunks are saved to the world when vanilla saves them, and each is written to the disk once the journal's next write is, most often within a quarter second, so the world is never ahead of the journal.
 

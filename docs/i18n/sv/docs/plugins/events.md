@@ -514,7 +514,7 @@ Kör `/reload` efter att du redigerat filen. Vid en lyckad omladdning behåller 
 
 `"redstone_change"` körs på tickbudgeten i stoftets region, innan någon av trådutvärderarna skriver en strömändring. Ändringar av `new_power` begränsas till intervallet 0 till 15 och påverkar stoft längre fram. Andra redstonekomponenter utlöser inte den här händelsen.
 
-Ett plugin med `whole_world` kan läsa spelares NBT i båda. Om en mobb eller en annan entitet utlöser en av dem, till exempel genom att kliva på en tryckplatta, har den NBT:n inte med det en spelare rider på eller deras enderpärlor.
+Ett plugin med `whole_world` når blocken och entiteterna i alla världar, och spelares NBT och inventarier, i båda. När en entitet utlöser en av dem på något annat sätt än med en tryckplatta eller snubbeltråd, till exempel en pil i en träknapp eller ett får som äter gräs, kan spelare vara de enda entiteter det kan läsa. Då ger `entities_in_box` `wrong_phase` och läsning med ett handtag `stale_handle`, och spelares NBT har inte med det de rider på eller deras enderpärlor.
 
 `"weather_change"` körs i den globala instansen på serverns tickbudget innan regn eller åska ändras, vare sig det kommer från vädercykeln, ett kommando, en plugins världsinställningar eller sömn. Att avbryta behåller de föregående flaggorna; den naturliga cykeln flyttar ändå fram sina timers och förbrukar samma slumpdragningar. Att redigera `raining` eller `thundering` ändrar flaggorna som tillämpas. Ändringar som bara gäller timers utlöser inte händelsen.
 

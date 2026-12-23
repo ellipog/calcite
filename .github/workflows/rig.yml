@@ -5,6 +5,8 @@
 #   signals), and report through `Rig gate` (CAL-2669). Inline source tests are scoped to affected
 #   files and run in debug mode on PRs (plus release on `mode=full`). A PR builds with the newest
 #   Calx that main has passed on; main and the baseline refresh test newer ones.
+# - A draft leaves out `PR server tests` and `PR server checks`, so its `Rig gate` fails where the plan
+#   had any. Marking it ready runs them all (CAL-3042).
 # - `main`, `26.*`, `workflow_dispatch`, and `full-ci` / `windows-ci` PRs use the split pipeline
 #   (`Plan` -> `Build release (ubuntu-latest/windows-latest)` + `Inline source tests` -> sharded
 #   `Release tests` + parallel `Score & lockstep` -> `Rig gate`).
@@ -23,7 +25,7 @@ on:
   push:
     branches: [main, '26.*']
   pull_request:
-    types: [opened, synchronize, reopened, labeled]
+    types: [opened, synchronize, reopened, labeled, ready_for_review]
   workflow_dispatch:
     inputs:
       full:
@@ -57,9 +59,10 @@ concurrency:
       (github.event_name == 'workflow_dispatch' && inputs.refresh_baseline && inputs.calx_ref == '') && format('rig-refresh-{0}', github.ref) ||
       (github.event_name == 'workflow_dispatch') && format('rig-dispatch-{0}', github.run_id) ||
       (github.event_name == 'pull_request' && github.event.action == 'labeled' && github.event.label.name != 'full-ci' && github.event.label.name != 'windows-ci') && format('rig-noop-{0}', github.run_id) ||
+      (github.event_name == 'pull_request' && github.event.action == 'ready_for_review' && (contains(github.event.pull_request.labels.*.name, 'full-ci') || contains(github.event.pull_request.labels.*.name, 'windows-ci'))) && format('rig-noop-{0}', github.run_id) ||
       format('rig-{0}', github.ref)
     }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' && !(github.event.action == 'labeled' && github.event.label.name != 'full-ci' && github.event.label.name != 'windows-ci') }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' && !(github.event.action == 'labeled' && github.event.label.name != 'full-ci' && github.event.label.name != 'windows-ci') && !(github.event.action == 'ready_for_review' && (contains(github.event.pull_request.labels.*.name, 'full-ci') || contains(github.event.pull_request.labels.*.name, 'windows-ci'))) }}
 
 env:
   CXX: clang++
@@ -344,7 +347,7 @@ jobs:
   pr-tests:
     name: PR server tests (${{ matrix.shard }})
     needs: pr-build
-    if: needs.pr-build.outputs.server_shards != '[]'
+    if: needs.pr-build.outputs.server_shards != '[]' && !github.event.pull_request.draft
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
@@ -404,7 +407,7 @@ jobs:
   pr-checks:
     name: PR server checks
     needs: pr-build
-    if: needs.pr-build.outputs.run_checks == 'true'
+    if: needs.pr-build.outputs.run_checks == 'true' && !github.event.pull_request.draft
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
@@ -598,10 +601,11 @@ jobs:
           overwrite: true
           retention-days: 7
 
-  # Split pipeline for main, 26.*, workflow_dispatch, and PRs labeled full-ci / windows-ci.
+  # Split pipeline for main, 26.*, workflow_dispatch, and PRs labeled full-ci / windows-ci. It runs in
+  # full on a labeled draft too, so marking one ready runs nothing again.
   plan:
     name: Plan
-    if: ${{ (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-ci') || contains(github.event.pull_request.labels.*.name, 'windows-ci')) && !(github.event_name == 'pull_request' && github.event.action == 'labeled' && github.event.label.name != 'full-ci' && github.event.label.name != 'windows-ci') }}
+    if: ${{ (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-ci') || contains(github.event.pull_request.labels.*.name, 'windows-ci')) && !(github.event_name == 'pull_request' && github.event.action == 'labeled' && github.event.label.name != 'full-ci' && github.event.label.name != 'windows-ci') && !(github.event_name == 'pull_request' && github.event.action == 'ready_for_review') }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -2191,9 +2195,9 @@ jobs:
           done
 
   gate:
-    name: ${{ (github.event_name == 'pull_request' && github.event.action == 'labeled' && github.event.label.name != 'full-ci' && github.event.label.name != 'windows-ci') && 'Rig gate (ignored label)' || 'Rig gate' }}
+    name: ${{ (github.event_name == 'pull_request' && ((github.event.action == 'labeled' && github.event.label.name != 'full-ci' && github.event.label.name != 'windows-ci') || (github.event.action == 'ready_for_review' && (contains(github.event.pull_request.labels.*.name, 'full-ci') || contains(github.event.pull_request.labels.*.name, 'windows-ci'))))) && 'Rig gate (ignored event)' || 'Rig gate' }}
     needs: [pr-build, pr-unit, pr-tests, pr-checks, plan, release-build-linux, inline-source-tests, release-build-windows, release-tests-linux, release-tests-windows, release-checks-linux, release-checks-windows]
-    if: ${{ !cancelled() && !(github.event_name == 'pull_request' && github.event.action == 'labeled' && github.event.label.name != 'full-ci' && github.event.label.name != 'windows-ci') }}
+    if: ${{ !cancelled() && !(github.event_name == 'pull_request' && ((github.event.action == 'labeled' && github.event.label.name != 'full-ci' && github.event.label.name != 'windows-ci') || (github.event.action == 'ready_for_review' && (contains(github.event.pull_request.labels.*.name, 'full-ci') || contains(github.event.pull_request.labels.*.name, 'windows-ci'))))) }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -2214,9 +2218,13 @@ jobs:
           UNIT_PLAN: ${{ needs.pr-unit.outputs.plan_hash }}
           SERVER_SHARDS: ${{ needs.pr-build.outputs.server_shards }}
           RUN_CHECKS: ${{ needs.pr-build.outputs.run_checks }}
+          DRAFT: ${{ github.event.pull_request.draft }}
         run: |
           set -euo pipefail
           echo "PR build: $BUILD_RESULT, PR unit tests: $UNIT_RESULT, PR server tests: $TESTS_RESULT (planned $SERVER_SHARDS), PR server checks: $CHECKS_RESULT (planned $RUN_CHECKS)"
+          if [ "${DRAFT:-}" = "true" ]; then
+            echo "::notice::A draft leaves out the server tests and checks, so this fails where the plan has any. Mark the pull request ready for review to run them."
+          fi
           if [ "$BUILD_RESULT" != "success" ] || [ "$UNIT_RESULT" != "success" ]; then
             echo "::error::PR build or PR unit tests did not succeed (build=$BUILD_RESULT, unit=$UNIT_RESULT)."
             exit 1

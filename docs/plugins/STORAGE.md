@@ -75,7 +75,7 @@ It may not hold files, sockets, processes or threads of its own, since the host 
 **Order and revisions.**
 
 - Calls for one key complete in the order the host issued them. Calls for different keys may run in parallel.
-- A read sees the host's own earlier writes to that key, durable or not.
+- A read sees the host's own earlier writes to that key, durable or not. The host answers it from memory while the write is on its way to the provider (D2622).
 - Each save names its base (the revision it replaces, or absence for a first write) and new revision. The provider checks the base and applies the save atomically. Redelivery of an already stored revision has no further effect.
 - The host takes the base from what the open instance last gave it or accepted, and loads the record first only where it doesn't know it, or for a section save of a chunk that has a record. A chunk that `presence` left out has no base till it's saved, so `presence` must list every chunk with a record. So a save, not a load before it, is what finds that something else changed a record since (D2606).
 - A failed save or an edit made while a save is in flight leaves the record dirty. Only acceptance of its newest revision clears it, or the journal having it where the provider refused it (Refused saves below). The host ignores stale acknowledgements.
@@ -119,7 +119,7 @@ If a store returns bytes that cannot be unpacked during restartable recovery, th
 
 The host reports a world save done only when the durable prefix covers the save.
 
-**Lifecycle.** World unload, plugin reload and hot restart drain the storage instance: no new calls, in-flight calls complete or fail, a final flush, then close. One process owns a world at a time, and each world and dimension store has one writer instance at a time, through reload and hot restart too. In a hot restart the parent drains and closes every instance before the child opens any. A reload, or a new instance after a fault, opens only after the old one is closed. A server that fails to start once its stores are open drains and closes every instance before it ends. Any other process that ends without a stop (the watchdog, a crash, a kill, running out of memory) doesn't close its instances: the next start opens new ones and replays the journal into them.
+**Lifecycle.** World unload, plugin reload and hot restart drain the storage instance: no new calls, in-flight calls complete or fail, a final flush, then close. One process owns a world at a time, and each world and dimension store has one writer instance at a time, through reload and hot restart too. In a hot restart the parent drains and closes every instance before the child opens any. A server whose own dimensions a provider keeps stops first, and starts the new process once its stores are closed (D2645). A reload, or a new instance after a fault, opens only after the old one is closed. A server that fails to start once its stores are open drains and closes every instance before it ends. Any other process that ends without a stop (the watchdog, a crash, a kill, running out of memory) doesn't close its instances: the next start opens new ones and replays the journal into them.
 
 **Ephemeral storage.** `memory` storage and providers that declare themselves ephemeral are never journaled and never reported as durable. Their worlds are gone after a stop. A provider is not described as persistent until its recovery tests pass.
 

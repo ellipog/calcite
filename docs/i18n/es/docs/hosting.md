@@ -153,7 +153,7 @@ Estos ajustes no notifican nada a los clientes y se aplican desde el arranque de
 
 `level-seed`, `level-type`, `generator-settings`, `generate-structures`, `initial-enabled-packs` e `initial-disabled-packs` solo se usan al crear un mundo, así que no cambian nada en un mundo existente. `use-native-transport` y `enable-jmx-monitoring` no hacen nada en Calcite.
 
-Los jugadores solo son desconectados cuando el proceso nuevo no puede continuar sus conexiones en absoluto: los clientes hablan un protocolo que no soporta (una versión nueva del juego), no puede leer el formato del traspaso, se pidió `restart transfer`, un mundo guardado por un plugin de almacenamiento todavía tiene una recuperación pendiente, el servidor corre en Windows o está grabando sus entradas (`record-inputs`). La consola indica cuál es el motivo en las líneas del reinicio, y los jugadores se reenvían por transferencia o se les pide reconectar si `accepts-transfers` está desactivado (ver abajo).
+Los jugadores solo son desconectados cuando el proceso nuevo no puede continuar sus conexiones en absoluto: los clientes hablan un protocolo que no soporta (una versión nueva del juego), no puede leer el formato del traspaso, se pidió `restart transfer`, un mundo guardado por un plugin de almacenamiento todavía tiene una recuperación pendiente, el servidor corre en Windows o está grabando sus entradas (`record-inputs`). La consola indica cuál es el motivo en las líneas del reinicio, y los jugadores se reenvían por transferencia o se les pide reconectar si `accepts-transfers` está desactivado (ver abajo). Una compilación más antigua a menudo no puede leer lo que le traspasa una más nueva, así que volver a una con un reinicio suele desconectar a los jugadores.
 
 ### El retenedor {#the-holder}
 
@@ -349,7 +349,7 @@ Si el almacenamiento original se ha perdido definitivamente, restaura una copia 
 | --- | --- | --- |
 | `rescue-journal` | `true` | `false` desactiva el diario, y un fallo pierde lo mismo que en vanilla |
 | `rescue-interval-ticks` | 5 | Ticks entre escrituras del diario, de 1 a 1200. 5 es un cuarto de segundo |
-| `rescue-journal-max-mb` | 256 | Tamaño en MiB a partir del cual el diario se compacta a la última copia de cada archivo y chunk, de 16 a 65536 |
+| `rescue-journal-max-mb` | 256 | Tamaño en MiB a partir del cual el diario se compacta a la última copia de cada archivo y chunk, de 16 a 65536. Hasta que termina puede ocupar alrededor del doble en el disco, y más si falla |
 
 Qué cuesta, medido con 20 bots caminando y unos cuantos chunks cambiando por segundo: al cuarto de segundo predeterminado, unos 110 KiB/s escritos y 3.5 sincronizaciones por segundo; a un segundo (`rescue-interval-ticks=20`), unos 45 KiB/s y 1 sincronización. Cada escritura le toma al tick del servidor alrededor de un milisegundo con el valor predeterminado y 20 jugadores, y unos 5 ms a un segundo, donde acumula más cambios. Con 100 jugadores en 8 lugares son unos 2.8 MiB/s y 4 sincronizaciones por segundo con el valor predeterminado, y cada escritura ocupa unos 3 ms de un tick. Los chunks se guardan en el mundo cuando los guarda vanilla, y cada uno se escribe a disco una vez que lo hace la siguiente escritura del diario, casi siempre en menos de un cuarto de segundo, para que el mundo nunca vaya por delante del diario.
 

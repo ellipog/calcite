@@ -23,6 +23,7 @@ import storage.pin.{pin_first}
 import storage.players.{PlayerFiles}
 import storage.region.{Compression}
 import storage.regions.{ChunkRead, encode_tag}
+import storage.chunk.{join_chunk_sections}
 import storage.held.{Contents, Known}
 import storage.rescue.{JournalSetup, LiveJournal, LiveProviderJournal, Recovery, RecoveryStores, StoreFor, dimension_of, journal_files, recover_shared, recover_through}
 import storage.section_delta.{SectionEntry, SectionResult, SectionState, wire_section_revision}
@@ -74,6 +75,7 @@ struct Disk {
     // `nbt` as a flush last left it, which is all that a crash of its machine leaves.
     flushed: Map<(u8, i64), ([u8; 16], List<u8>?)> = Map<(u8, i64), ([u8; 16], List<u8>?)>()
     sections: Map<i64, SectionState> = Map<i64, SectionState>()
+    flushed_sections: Map<i64, SectionState> = Map<i64, SectionState>()
     // `save`, `read`, `flush` and `presence`, or `save 9` for the record at x = 9 alone. With
     // `corrupt 9` what it has at x = 9 doesn't read, and with `changes 9` it wants the chunk there
     // whole.
@@ -84,6 +86,8 @@ struct Disk {
     faults: String? = none
     // How long each call takes.
     slow_ns: u64 = 0
+    // Whether an instance that faults takes with it what no flush had.
+    forgets: bool = false
     calls: List<String> = List<String>()
 }
 
@@ -106,9 +110,11 @@ impl Provider {
         return (queue.wait() ?? panic("the provider's disk is gone"), put)
     }
 
-    fn refuse(self, what: List<str>) { self.refuse_all(what.map(|w| String(w))) }
+    /// Refuses the calls in `what` from now on, as `Disk.refuses` has them.
+    pub fn refuse(self, what: List<str>) { self.refuse_all(what.map(|w| String(w))) }
 
-    fn refuse_all(self, what: List<String>) {
+    /// Has it refuse each of `what`, as `Disk.refuses` names them, till it's told otherwise.
+    pub fn refuse_all(self, what: List<String>) {
         var (disk, put) = self.take()
         disk.refuses = what.copy()
         put.send(disk)
@@ -122,9 +128,18 @@ impl Provider {
         return found
     }
 
-    fn fault(self, what: str) {
+    /// Has the next call `what`, as `Disk.refuses` names it, fault the instance.
+    pub fn fault(self, what: str) {
         var (disk, put) = self.take()
         disk.faults = some(String(what))
+        put.send(disk)
+    }
+
+    /// Has each instance that faults take with it what no flush had, as one that keeps its saves in
+    /// memory till then does.
+    pub fn forget_with_a_fault(self) {
+        var (disk, put) = self.take()
+        disk.forgets = true
         put.send(disk)
     }
 
@@ -134,14 +149,15 @@ impl Provider {
         put.send(disk)
     }
 
-    fn slow(self, ns: u64) {
+    /// Each call takes `ns` nanoseconds from now on.
+    pub fn slow(self, ns: u64) {
         var (disk, put) = self.take()
         disk.slow_ns = ns
         put.send(disk)
     }
 
-    // What it was asked since this was last called.
-    fn calls(self) -> List<String> {
+    /// What it was asked since this was last called.
+    pub fn calls(self) -> List<String> {
         var (disk, put) = self.take()
         let calls = disk.calls
         disk.calls = List<String>()
@@ -169,7 +185,8 @@ impl Provider {
         return found
     }
 
-    fn sections_of(self, x: i32) -> SectionState? {
+    /// What it has by section of the chunk at `x`, 0.
+    pub fn sections_of(self, x: i32) -> SectionState? {
         let (disk, back) = self.take()
         var put = back
         let found = if let state = disk.sections.find(at(x).pack()) { some(state.copy()) } else { none }
@@ -197,15 +214,32 @@ impl Provider {
         put.send(disk)
     }
 
-    // The provider after a crash of its machine: only what it flushed.
-    fn after_a_crash(self) -> Provider {
-        let left = self.copy_disk().flushed
+    /// The provider after a crash of its machine: only what it flushed.
+    pub fn after_a_crash(self) -> Provider {
+        let left = self.copy_disk()
         let after = Provider.new()
         var (disk, put) = after.take()
-        disk.nbt = left.copy()
-        disk.flushed = left
+        disk.nbt = left.flushed.copy()
+        disk.flushed = left.flushed.copy()
+        disk.sections = left.flushed_sections.copy()
+        disk.flushed_sections = left.flushed_sections.copy()
         put.send(disk)
         return after
+    }
+
+    /// The bytes it has of the chunk at `pos`, whole or section by section, empty where it has none.
+    pub fn chunk_bytes(self, pos: ChunkPos) -> List<u8> {
+        let (disk, back) = self.take()
+        var put = back
+        var out = List<u8>()
+        if let (_, nbt) = disk.nbt.find(key_of(RecordKind.Chunk, pos)) {
+            if let whole = nbt { out.extend(whole) }
+        }
+        if let state = disk.sections.find(pos.pack()) {
+            for (_, bytes) in state.sections { out.extend(bytes) }
+        }
+        put.send(disk)
+        return out
     }
 
     fn copy_disk(self) -> Disk {
@@ -245,6 +279,10 @@ impl MemoryInstance {
         let refused = disk.refuses.contains(String(what)) or disk.refuses.contains(whole)
         if disk.faults == some(whole.copy()) {
             disk.faults = none
+            if disk.forgets {
+                disk.nbt = disk.flushed.copy()
+                disk.sections = disk.flushed_sections.copy()
+            }
             self.fault = some("trapped in {whole}")
         }
         let wait = disk.slow_ns
@@ -292,6 +330,7 @@ impl StorageInstance for MemoryInstance {
         }
         return match got {
             RevisionRead.Found(_, some(nbt)) => InstanceRead.Present(nbt.copy()),
+            RevisionRead.Sections(_, state) => InstanceRead.Present(join_chunk_sections(state)),
             RevisionRead.Failed(_, why) => InstanceRead.Corrupt(why.copy()),
             _ => InstanceRead.Absent,
         }
@@ -376,6 +415,7 @@ impl StorageInstance for MemoryInstance {
         if let why = self.asked("flush", none) { return some(why) }
         var (disk, put) = self.provider.take()
         disk.flushed = disk.nbt.copy()
+        disk.flushed_sections = disk.sections.copy()
         put.send(disk)
         return none
     }
