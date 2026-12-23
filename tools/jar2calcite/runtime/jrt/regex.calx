@@ -23,6 +23,10 @@ const REGION_END: usize = 1
 pub const MATCHED: usize = 2
 const NEXT: usize = 3
 const APPENDED: usize = 4
+/// 1 where `^` and `$` don't count the region's ends, and 2 where a pattern can look past them.
+const BOUNDS: usize = 5
+/// Where in the input the text begins that's searched.
+const BASE: usize = 6
 
 // After what `Throwable` has: three references and a number.
 const DESCRIPTION: usize = 3
@@ -232,7 +236,14 @@ pub fn matcher(vm: mut Vm, this: Ref, input: Ref) -> Ref ! Thrown {
 fn set_region(vm: mut Vm, m: Ref, from: i32, to: i32) ! Thrown {
     let pattern = try vm.get_r(m, MATCHER_PATTERN)
     let input = try str_at(vm, vm.peek_r(m, INPUT))
-    let units = units_of(part(input, from, to))
+    // Without either of its ends a region is only where the search starts, if it goes on to the text's end.
+    let bounds = vm.peek_i(m, BOUNDS)
+    let is_whole = from == 0 and to == input.units
+    if bounds != 0 and not is_whole and (bounds != 3 or to != input.units) {
+        fail vm.raise(NO_SUCH_METHOD_ERROR, "java.util.regex.Matcher with a region that ends before the text and has other bounds than usual, or only one of them")
+    }
+    let base = if bounds == 3 { 0 } else { from }
+    let units = units_of(part(input, base, to))
     var fresh: Matcher? = none
     if let Regex(p) = vm.objects[pattern.page()].value[pattern.slot()].data {
         fresh = some(p.value.matcher(units, DEPTH))
@@ -240,6 +251,7 @@ fn set_region(vm: mut Vm, m: Ref, from: i32, to: i32) ! Thrown {
     vm.set_data(m, Data.Search(if let f = fresh { some(Box(f)) } else { none }))
     vm.put_i(m, REGION_START, from)
     vm.put_i(m, REGION_END, to)
+    vm.put_i(m, BASE, base)
     vm.put_i(m, MATCHED, 0)
     vm.put_i(m, NEXT, -1)
     vm.put_i(m, APPENDED, 0)
@@ -250,13 +262,15 @@ pub fn set_region_as_is(vm: mut Vm, m: Ref) ! Thrown {
     let next = vm.peek_i(m, NEXT)
     let appended = vm.peek_i(m, APPENDED)
     let (from, to) = (vm.peek_i(m, REGION_START), vm.peek_i(m, REGION_END))
+    let base = vm.peek_i(m, BASE)
     try set_region(mut vm, m, from, to)
-    vm.put_i(m, NEXT, next)
+    let moved = base - vm.peek_i(m, BASE)
+    vm.put_i(m, NEXT, if next < 0 { next } else { next + moved })
     vm.put_i(m, APPENDED, appended)
 }
 
 enum How {
-    /// From here on, in the region's units.
+    /// From here on, in the units of the text that's searched.
     From(i32)
     AtStart
     Whole
@@ -264,6 +278,7 @@ enum How {
 
 fn search(vm: mut Vm, m: Ref, how: How) -> bool ! Thrown {
     let pattern = try vm.get_r(m, MATCHER_PATTERN)
+    let start = vm.peek_i(m, REGION_START) - vm.peek_i(m, BASE)
     var held: Box<Matcher>? = none
     if let Search(s) = mut vm.objects[m.page()].value[m.slot()].data {
         held = s.take()
@@ -277,11 +292,11 @@ fn search(vm: mut Vm, m: Ref, how: How) -> bool ! Thrown {
                 ok(b) => some(b),
                 err(_) => none,
             },
-            AtStart => match p.value.match_start(mut s.value, false) {
+            AtStart => match p.value.match_at(mut s.value, start, false) {
                 ok(b) => some(b),
                 err(_) => none,
             },
-            Whole => match p.value.match_start(mut s.value, true) {
+            Whole => match p.value.match_at(mut s.value, start, true) {
                 ok(b) => some(b),
                 err(_) => none,
             },
@@ -314,8 +329,9 @@ pub fn looking_at(vm: mut Vm, this: Ref) -> bool ! Thrown {
 
 //@ java/util/regex/Matcher.find()Z
 pub fn find(vm: mut Vm, this: Ref) -> bool ! Thrown {
-    let next = (try vm.get_i(this, NEXT)).max(0)
-    if next > vm.peek_i(this, REGION_END) - vm.peek_i(this, REGION_START) {
+    let base = try vm.get_i(this, BASE)
+    let next = vm.peek_i(this, NEXT).max(vm.peek_i(this, REGION_START) - base)
+    if next > vm.peek_i(this, REGION_END) - base {
         vm.put_i(this, MATCHED, 0)
         return false
     }
@@ -376,6 +392,36 @@ pub fn region_end(vm: Vm, this: Ref) -> i32 ! Thrown {
     return try vm.get_i(this, REGION_END)
 }
 
+fn set_bounds(vm: mut Vm, this: Ref, bit: i32, on: bool) -> Ref ! Thrown {
+    let had = try vm.get_i(this, BOUNDS)
+    let now = if on { had | bit } else { had & ~bit }
+    if now != had {
+        vm.put_i(this, BOUNDS, now)
+        try set_region_as_is(mut vm, this)
+    }
+    return this
+}
+
+//@ java/util/regex/Matcher.useAnchoringBounds(Z)Ljava/util/regex/Matcher;
+pub fn use_anchoring(vm: mut Vm, this: Ref, on: bool) -> Ref ! Thrown {
+    return try set_bounds(mut vm, this, 1, not on)
+}
+
+//@ java/util/regex/Matcher.useTransparentBounds(Z)Ljava/util/regex/Matcher;
+pub fn use_transparent(vm: mut Vm, this: Ref, on: bool) -> Ref ! Thrown {
+    return try set_bounds(mut vm, this, 2, on)
+}
+
+//@ java/util/regex/Matcher.hasAnchoringBounds()Z
+pub fn is_anchoring(vm: Vm, this: Ref) -> bool ! Thrown {
+    return (try vm.get_i(this, BOUNDS)) & 1 == 0
+}
+
+//@ java/util/regex/Matcher.hasTransparentBounds()Z
+pub fn is_transparent(vm: Vm, this: Ref) -> bool ! Thrown {
+    return (try vm.get_i(this, BOUNDS)) & 2 != 0
+}
+
 //@ java/util/regex/Matcher.pattern()Ljava/util/regex/Pattern;
 pub fn matcher_pattern(vm: Vm, this: Ref) -> Ref ! Thrown {
     return try vm.get_r(this, MATCHER_PATTERN)
@@ -426,7 +472,7 @@ fn span(vm: mut Vm, m: Ref, group: i32) -> (i32, i32) ! Thrown {
     if group < 0 or group > try group_count_of(vm, m) {
         fail vm.raise(INDEX_OUT_OF_BOUNDS_EXCEPTION, "No group {group}")
     }
-    let base = vm.peek_i(m, REGION_START)
+    let base = vm.peek_i(m, BASE)
     if let Search(held) = vm.objects[m.page()].value[m.slot()].data {
         if let s = held {
             let (from, to) = s.value.span(group)
@@ -438,7 +484,7 @@ fn span(vm: mut Vm, m: Ref, group: i32) -> (i32, i32) ! Thrown {
 
 // The input from `from` up to `to`, from the units the search has where it can.
 fn between(vm: Vm, m: Ref, from: i32, to: i32) -> Str ! Thrown {
-    let base = vm.peek_i(m, REGION_START)
+    let base = vm.peek_i(m, BASE)
     if from >= base and to <= vm.peek_i(m, REGION_END) {
         if let Search(held) = vm.objects[m.page()].value[m.slot()].data {
             if let s = held {
