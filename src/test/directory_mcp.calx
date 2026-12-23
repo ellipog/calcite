@@ -1,7 +1,7 @@
 module test.directory_mcp
 
 import directory.agent.{run as run_agent}
-import directory.mcp.{BODY_MAX, BUNDLE_MAX, REST_MAX, Request, bundle_max, bundle_of, read as read_request}
+import directory.mcp.{BODY_MAX, BUNDLE_MAX, PARTS_MAX, REST_MAX, Request, bundle_max, bundle_of, read as read_request}
 import directory.media.{MediaLimits}
 import directory.media_process.{take_if_asked}
 import directory.routes.{SESSION_COOKIE}
@@ -95,8 +95,16 @@ fn asked(body: String) -> String {
     }
 }
 
-// Only the archive or the media in a request may be long. One with more than `REST_MAX` bytes
-// beside it is refused, whatever those bytes are.
+// `n` empty strings as the members of an object.
+fn members(n: usize) -> String {
+    var all: List<String> = []
+    for i in 0..n { all.push(#""m#{i}":"""#) }
+    return "{'{'}{all.join(",")}{'}'}"
+}
+
+// Only the archive or the media in a request may be long, and only for a tool that takes one. One
+// with more than `REST_MAX` bytes beside it, or more than `PARTS_MAX` parts, is refused, whatever
+// those are.
 fn long_requests() {
     let long = "0".repeat(REST_MAX)
     let carried = #""project":"sample","revision":1,"bundle":"#{long}""#
@@ -105,38 +113,55 @@ fn long_requests() {
     for (name, args, said) in [
         ("upload_release", #"{#{carried}}"#, "upload sample: {REST_MAX}"),
         ("upload_release", #"{"bundle" :#{"\r\n\t"} "#{long}","notes":"\"bundle\":","project":"sample","revision":1}"#, "upload sample: {REST_MAX}"),
+        ("upload_release", #"{"notes":"a \" b\\",#{carried}}"#, "upload sample: {REST_MAX}"),
         ("upload_media", #"{"project":"sample","kind":"trailer","base64":"#{long}"}"#, "upload_media sample: {REST_MAX}"),
+        ("create_project", #"{#{carried}}"#, String("Request too large")),
+        ("list_media", #"{"project":"sample","base64":"#{long}"}"#, String("Request too large")),
         ("upload_media", #"{"project":"sample","kind":"trailer","base64":"","url":"https://example.org/a.webm"}"#, String("invalid_tool_or_arguments")),
         ("upload_release", #"{#{carried},"notes":"#{long}"}"#, String("Request too large")),
         ("upload_release", #"{#{carried},"bundle":"#{long}"}"#, String("Request too large")),
         ("upload_release", #"{#{small},"notes":"\"bundle\":\"#{long}"}"#, String("Request too large")),
         ("upload_release", #"{#{small},"b":["bundle","#{long}"]}"#, String("Request too large")),
         ("upload_release", #"{#{small},"b":[#{"0,".repeat(REST_MAX / 2)}0]}"#, String("Request too large")),
+        // The request itself has three objects, the arguments' among them, and four commas.
+        ("upload_release", members(PARTS_MAX - 5), String("Request too large")),
+        ("upload_release", members(PARTS_MAX - 6), String("invalid_tool_or_arguments")),
+        ("upload_release", #"{#{small},"b":[#{"[],".repeat(PARTS_MAX / 2)}0]}"#, String("Request too large")),
+        ("upload_release", #"{#{small},"notes":"#{"[\{,".repeat(PARTS_MAX)}"}"#, String("invalid_tool_or_arguments")),
         ("upload_release", #"{#{carried},"base64":"#{long}"}"#, String("Request too large")),
         ("upload_release", #"{"project":"sample","revision":1,"#{backslash}u0062undle":"#{long}"}"#, String("Request too large")),
         ("upload_release", #"{#{small},"bundle":"#{long}"}"#, String("Parse error")),
         ("upload_release", #"{#{small},"#{backslash}u0062undle":"MDA="}"#, String("Parse error")),
         ("upload_release", #"{"bundle":"#{long}"#, String("Parse error")),
-        ("upload_release", "[".repeat(REST_MAX - 1000), String("Parse error")),
-        ("upload_release", "{"[".repeat(REST_MAX / 2 - 1000)}{"]".repeat(REST_MAX / 2 - 1000)}", String("Parse error")),
-        ("upload_release", many_values(), String("invalid_tool_or_arguments")),
+        ("upload_release", "[".repeat(REST_MAX - 1000), String("Request too large")),
+        ("upload_release", "[".repeat(PARTS_MAX - 10), String("Parse error")),
+        ("upload_release", "{"[".repeat(PARTS_MAX - 10)}{"]".repeat(PARTS_MAX - 10)}", String("Parse error")),
+        ("upload_release", long_notes(), String("invalid_tool_or_arguments")),
     ] {
         let got = asked(line(name, args.copy()))
         assert(got == said, "{name} with {args[..args.len().min(60)]}: {got}")
     }
-    // The longest texts a draft can have, in every language, with each character as an escape.
-    let text = "{'\\'}u5b57".repeat(20000)
-    var translations: List<String> = []
-    for language in ["en", "zh", "ja", "es", "pt", "nb", "sv"] {
-        translations.push(#""#{language}":{"description":"#{text}"}"#)
+    // The longest texts a draft can have, in every language, with each character as an escape of
+    // six bytes, and full of what counts as a part outside a text.
+    for text in ["{'\\'}u5b57".repeat(20000), #",[{\"\\"#.repeat(4000)] {
+        var translations: List<String> = []
+        for language in ["en", "zh", "ja", "es", "pt", "nb", "sv"] {
+            translations.push(#""#{language}":{"description":"#{text}"}"#)
+        }
+        let draft = #"{"project":"sample","revision":3,"description":"#{text}","translations":{#{translations.join(",")}}"#
+        assert(asked(line("update_project", "{draft}{'}'}")) == "update sample 3", "every text of a draft fits a request")
+        // It has 11 objects and 13 commas, and the tags a list and one comma more.
+        let tags = PARTS_MAX - 25
+        let full = #"#{draft},"tags":[#{"0,".repeat(tags - 1)}0]}"#
+        assert(asked(line("update_project", full)) == "update sample 3", "a draft of {PARTS_MAX} parts")
+        let over = #"#{draft},"tags":[#{"0,".repeat(tags)}0]}"#
+        assert(asked(line("update_project", over)) == "Request too large", "a draft of one part more")
     }
-    let draft = #"{"project":"sample","revision":3,"description":"#{text}","translations":{#{translations.join(",")}}}"#
-    assert(asked(line("update_project", draft)) == "update sample 3", "every text of a draft fits a request")
 }
 
-// Arguments of nearly `REST_MAX` bytes, all of them values of one digit.
-fn many_values() -> String {
-    return "[{"0,".repeat(REST_MAX / 2 - 100)}0]"
+// Arguments of nearly `REST_MAX` bytes, none of them an archive.
+fn long_notes() -> String {
+    return #"{"project":"sample","revision":1,"bundle":"MDA=","notes":"#{"0".repeat(REST_MAX - 1000)}"}"#
 }
 
 // A line of this process's status, in bytes.
@@ -149,7 +174,7 @@ fn status_of(name: str) -> i64 {
 }
 
 // The memory the process has, after giving back what it can, with the most it has had counted
-// from here on. 0 where the system doesn't say.
+// from here on. 0 on other systems than Linux.
 fn memory_now() -> i64 {
     trim()
     if os() != "linux" { return 0 }
@@ -166,8 +191,7 @@ fn took_at_most(before: i64, most: usize, what: str) {
 }
 
 // An archive as large as there may be is read whole, and one byte more isn't. Beside the request
-// itself, reading it takes no more than its base64 and the archive. The longest request that
-// carries nothing takes less.
+// itself, reading it takes no more than its base64 and the archive.
 fn largest() {
     let archive = "0".repeat(BUNDLE_MAX).to_bytes()
     let body = line("upload_release", #"{"project":"sample","revision":1,"bundle":"#{base64(archive.copy())}"}"#).to_bytes()
@@ -177,10 +201,6 @@ fn largest() {
     let bytes = bundle_of(encoded, BUNDLE_MAX)!
     took_at_most(before, length + BUNDLE_MAX, "the largest archive")
     assert(bytes == archive, "an archive of {BUNDLE_MAX} bytes is read as it was")
-    let values = line("upload_release", many_values()).to_bytes()
-    let empty = memory_now()
-    let Request.Reply(_) = read_request(values) else panic("a list isn't a tool's arguments")
-    took_at_most(empty, 64 * REST_MAX, "a request of many values")
     var over = archive
     over.push(48)
     assert(refusal_of(base64(over), BUNDLE_MAX) == "bundle_too_large: at most {BUNDLE_MAX} bytes", "and one byte more is refused")
@@ -208,7 +228,7 @@ fn answered(port: u16, sent: String, end: str) -> String {
 // Eight requests at once, as many as the proxy lets through, each as long as one that carries
 // nothing may be. All are answered.
 fn eight_at_once(port: u16, token: String) {
-    let body = line("upload_release", many_values())
+    let body = line("upload_release", long_notes())
     let sent = "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {body.len()}\r\n\r\n{body}".to_bytes()
     let net = Net.new()!
     var conns: List<Conn> = []
@@ -536,9 +556,25 @@ pub fn main() {
     }
     assert(takes_null == 2, "create_project and update_project say null is allowed")
     assert(data(call(port, token, "delete_project", #"{"project":"ported"}"#)) == Json.Bool(true))
-    let updated = #"{"project":"sample","revision":1,"summary":"Edited","translations":{"ja":{"name":"Draft Japanese"},"nb":{"name":"Norsk utkast"}}}"#
+    let updated = #"{"project":"sample","revision":1,"summary":"Edited","description":"Long","translations":{"ja":{"name":"Draft Japanese"},"nb":{"name":"Norsk utkast"}}}"#
     let edited = data(call(port, token, "update_project", updated))
     assert(edited.pointer("/id") == some(Json.Str(String("sample"))) and edited.pointer("/revision") == some(Json.Int(2)), "updated draft has its id and revision: {edited}")
+    // The list leaves a draft's long texts to `get_project`.
+    let long_texts = data(call(port, token, "get_project", #"{"project":"sample"}"#))
+    assert(long_texts.pointer("/description") != none and long_texts.pointer("/translations/ja/name") != none, "read draft has its long texts: {long_texts}")
+    let uri = #"{"jsonrpc":"2.0","id":1,"method":"resources/read","params":{"uri":"calcite://studio/projects"}}"#
+    let read = parse(json_of(request(port, token, uri)).pointer("/result/contents/0/text")!.as_str()!)!
+    for rows in [data(call(port, token, "list_projects", #"{}"#)), read] {
+        let Json.Array(items) = rows else panic("the drafts aren't a list: {rows}")
+        var found = 0
+        for item in items {
+            if item.pointer("/id") != some(Json.Str(String("sample"))) { continue }
+            found += 1
+            assert(item.pointer("/summary") == some(Json.Str(String("Edited"))), "listed draft has its summary: {item}")
+            assert(item.pointer("/description") == none and item.pointer("/translations") == none, "listed draft has no long texts: {item}")
+        }
+        assert(found == 1, "the draft is listed once: {rows}")
+    }
     assert(edited.pointer("/updated") != none, "updated draft has its updated time: {edited}")
     assert(edited.pointer("/translations/nb/name") == some(Json.Str(String("Norsk utkast"))))
     assert(edited.pointer("/translations/ja/name") == some(Json.Str(String("Draft Japanese"))))

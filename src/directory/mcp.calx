@@ -13,11 +13,15 @@ import std.json.{Json, parse}
 /// JSON, so taking one in holds its base64 twice for a moment (D2643).
 pub const BUNDLE_MAX: usize = 52428800
 /// The most bytes a request may have beside the archive or media it carries. A draft's texts in
-/// all seven languages fit, with each character written as an escape.
+/// all seven languages fit, with each character as an escape of six bytes.
 pub const REST_MAX: usize = 1048576
+/// The most lists, objects and commas a request may have, which bounds its values too. An edit of
+/// every field of a draft has about a hundred.
+pub const PARTS_MAX: usize = 1000
 /// The longest request: an archive or a trailer that large in base64, and the JSON around it. The
 /// proxy's limit in `deploy/store/store.calx` is the same.
 pub const BODY_MAX: usize = 4 * ((BUNDLE_MAX + 2) / 3) + 16384
+const TOO_LARGE: str = "Request too large"
 pub const PROJECTS: str = "calcite://studio/projects"
 pub const RELEASES: str = "calcite://studio/releases"
 
@@ -89,16 +93,18 @@ pub fn release_json(d: ReviewDetails, submission: Json?) -> Json {
 }
 
 // How long the longest archive or media in `text` is, with its quotes: a string that's the value
-// of a member named `bundle` or `base64`. Text that isn't JSON gets a length too, and is refused
-// when it's parsed.
-fn carried(text: String) -> usize {
+// of a member named `bundle` or `base64`. Then how many lists, objects and commas there are
+// outside its strings. Text that isn't JSON gets both too, and is refused when it's parsed.
+fn carried(text: String) -> (usize, usize) {
     var longest: usize = 0
+    var parts: usize = 0
     // Whether the last string was one of those names, with only space and a colon since.
     var named = false
     var at: usize = 0
     while at < text.len() {
         let b = text.byte_at(at)
         if b != b'"' {
+            if b == b',' or b == b'[' or b == b'{' { parts += 1 }
             named = named and (b == b':' or b == b' ' or b == b'\t' or b == b'\n' or b == b'\r')
             at += 1
             continue
@@ -112,14 +118,15 @@ fn carried(text: String) -> usize {
         if named { longest = longest.max(at - start) }
         named = text[start..at] == "\"bundle\"" or text[start..at] == "\"base64\""
     }
-    return longest
+    return (longest, parts)
 }
 
 // The JSON in a request, or the reply to one that has none, or that has over `REST_MAX` bytes
-// beside what it carries, which is looked at first.
+// beside what it carries or over `PARTS_MAX` parts, which are looked at first.
 fn document(bytes: own List<u8>) -> Json ! Response {
     let text = String.from_utf8(bytes) else fail failure(Json.Null, -32700, "Parse error")
-    if text.len() - carried(text) > REST_MAX { fail failure(Json.Null, -32600, "Request too large") }
+    let (longest, parts) = carried(text)
+    if text.len() - longest > REST_MAX or parts > PARTS_MAX { fail failure(Json.Null, -32600, TOO_LARGE) }
     return match parse_strict(text) {
         ok(doc) => doc,
         err(_) => fail failure(Json.Null, -32700, "Parse error"),
@@ -129,6 +136,7 @@ fn document(bytes: own List<u8>) -> Json ! Response {
 /// What the request in `bytes` asks for, or the reply to one that can't be asked. What it carries
 /// is moved from its JSON to the tool, never copied.
 pub fn read(bytes: own List<u8>) -> Request {
+    let long = bytes.len() > REST_MAX
     let doc = match document(bytes) {
         ok(d) => d,
         err(reply) => return Request.Reply(reply),
@@ -163,6 +171,8 @@ pub fn read(bytes: own List<u8>) -> Request {
         },
         "tools/call" => {
             let name = field(params, "name")
+            // No other tool takes an archive or media, so none waits for its answer with one.
+            if long and name != "upload_release" and name != "upload_media" { return Request.Reply(failure(id, -32600, TOO_LARGE)) }
             let args = take_member(params, "arguments") ?? parse(#"{}"#)!
             let call = tool(name, args) else return Request.Reply(tool_error(id, "invalid_tool_or_arguments"))
             return Request.Work(id, call, none)
