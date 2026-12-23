@@ -371,3 +371,98 @@ int32_t calcite_v1_entity_by_uuid(uint64_t ctx, const uint8_t* uuid_ptr, size_t 
 | `uuid` | [`layout:Uuid`](types.md#uuid) | UUID。 |
 
 结果： [`handle:entity`](README.md#handles). 实体。
+
+## entity_body
+
+以 NBT compound 返回实体当前的状态中没有写在存档数据里的部分，玩家也可以。`number` 是数据包里的 ID；`box` 是碰撞箱，六个小数；`eyes` 是眼睛的高度；`pose` 是姿势；`vehicle` 和 `passengers` 是 UUID；`flags` 列出 `water`、`lava`、`rain`、`snow`、`bubbles`、`gliding`、`swimming`、`sneaking`、`sprinting`、`glowing`、`invisible`、`climbing` 和 `blocking` 中成立的几项；`ticks` 是已经存活多久。如果有，还包括 `target`、`killer`、正在使用的物品的 `hand` 和 `using`、下一次攻击蓄力多少的 `ready`，以及 `last_damage`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 350 | 1.21 | server | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_entity_body(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | 实体，可以在任何世界。 |
+
+结果： `bytes`. NBT compound。
+
+## entity_attribute
+
+以 NBT compound 返回实体的一个属性，玩家也可以：`base`、算上全部修饰符的 `value`，以及 `modifiers`，每个修饰符有 `id`、`amount` 和 `operation`。实体没有该属性时返回 `not_found`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 351 | 1.21 | server | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_entity_attribute(uint64_t ctx, uint64_t entity, const uint8_t* attribute_ptr, size_t attribute_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | 实体，可以在任何世界。 |
+| `attribute` | `str` | 属性，例如 `minecraft:max_health`。 |
+
+结果： `bytes`. NBT compound。
+
+## world_entities
+
+一个世界中所有已加载实体的快照：先是按加入顺序排列的玩家，然后是按实体 ID 排列的其他实体。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 352 | 1.21 | server | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_world_entities(uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 世界。 |
+
+结果： [`layouts:EntitySnapshot`](types.md#entitysnapshot). 每个实体一个快照。
+
+## entity_act
+
+立即对实体做某件事，玩家也可以，这样下一次调用就能读到结果。本次调用之前为实体排队的更改会先完成。即使调用随后失败，结果也会保留，而且不会触发插件的事件：调用者知道自己做了什么。处理事件时服务器正处在某个步骤中间，所以会等该步骤结束后再做，返回值为 `{later: 1b}`。名称以 `get_` 开头的操作只查看，因此在那里也会给出结果。能做的事列在实体指南中。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 353 | 1.21 | server | `world_write` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_entity_act(uint64_t ctx, uint64_t entity, const uint8_t* act_ptr, size_t act_len, const uint8_t* with_ptr, size_t with_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | 实体，可以在任何世界。 |
+| `act` | `str` | 要做的事，例如 `set`、`hurt` 或 `ride`。 |
+| `with` | `bytes` | 这件事需要的内容，一个 NBT compound。 |
+
+结果： `bytes`. 结果，一个 NBT compound，也可能为空。
+
+## world_act
+
+立即在世界中做某件事，就像 `entity_act` 对实体那样：`explode`，以及只查看的 `get_ray`。各自需要什么见实体指南。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 354 | 1.21 | server | `world_write` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_world_act(uint64_t ctx, uint64_t world, const uint8_t* act_ptr, size_t act_len, const uint8_t* with_ptr, size_t with_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 世界。 |
+| `act` | `str` | 要做的事。 |
+| `with` | `bytes` | 这件事需要的内容，一个 NBT compound。 |
+
+结果： `bytes`. 结果，一个 NBT compound，也可能为空。

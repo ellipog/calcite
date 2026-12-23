@@ -2,20 +2,22 @@ module jrt.item_data
 
 import jrt.base.{NULL, Ref, Thrown}
 import jrt.boxes.{int_value}
-import jrt.classes.{BANNER_PATTERN, COLOR, BYTE_ARRAY, FIREWORK_EFFECT, ILLEGAL_ARGUMENT_EXCEPTION, ITEM_META, ITEM_STACK, LINKED_HASH_MAP, MAP, NUMBER, PLAYER_PROFILE, POTION_EFFECT, STRING, VECTOR}
-import jrt.colors.{color_deserialize, firework_deserialize, firework_tag, put_named, rgb_of}
+import jrt.classes.{BANNER_PATTERN, COLOR, BYTE_ARRAY, FIREWORK_EFFECT, ILLEGAL_ARGUMENT_EXCEPTION, ILLEGAL_STATE_EXCEPTION, ITEM_META, ITEM_STACK, LINKED_HASH_MAP, LIST, MAP, MATERIAL, NUMBER, PLAYER_PROFILE, POTION_EFFECT, STRING}
+import jrt.colors.{firework_tag, lacks, put_named, rgb_of, typed_in}
 import jrt.data.{Data}
 import jrt.enchants.{enchantment_id}
-import jrt.game.{elements, need}
+import jrt.enums_bukkit.{find_constant}
+import jrt.game.{elements, need, set_listed}
+import jrt.ids.{uuid_from_text}
 import jrt.items.{item_array, map_pairs, put_flag, put_hides_tooltip, put_levels, stack_nbt}
 import jrt.legacy.{text_json}
 import jrt.item_meta.{meta_ref}
-import jrt.metas.{pattern_tag, tag_pattern}
+import jrt.metas.{pattern_tag}
 import jrt.nbt_order.{in_order, value_in_order}
 import jrt.object.{box_int, new_table, table_put, text_of}
-import jrt.potions.{effect_of, effect_tag, init_map}
-import jrt.profiles.{profile_tag, tag_profile}
-import jrt.slots.{new_item, stack_of}
+import jrt.potions.{effect_of, effect_tag}
+import jrt.profiles.{new_profile, new_property, profile_tag}
+import jrt.slots.{new_item, new_server_item, stack_of}
 import jrt.stack.{Stack, compound, whole}
 import jrt.text_tags.{json_tag, settled}
 import jrt.vm.{Vm}
@@ -31,6 +33,8 @@ import std.zlib.{Format, compress, decompress}
 /// The version of Minecraft's data that items are written in.
 pub const DATA_VERSION: i32 = 5141
 const MOST_BYTES: usize = 268435456
+/// How long a player's name can be.
+const MOST_IN_NAME: usize = 16
 
 // Bytes.
 
@@ -276,25 +280,33 @@ pub fn deserialize(vm: mut Vm, map: Ref) -> Ref ! Thrown {
             root.insert("components", Tag.Compound(parts))
         }
         let s = updated(vm, root)
-        return new_item(mut vm, s)
+        if not is_item(mut vm, s.id) {
+            fail vm.raise(ILLEGAL_STATE_EXCEPTION, "Unknown registry key in ResourceKey[minecraft:root / minecraft:item]: {s.id}")
+        }
+        return new_server_item(mut vm, s)
     }
     let s = try from_old(mut vm, fields)
-    return new_item(mut vm, s)
+    return new_server_item(mut vm, s)
+}
+
+fn is_item(vm: mut Vm, id: String) -> bool {
+    return find_constant(mut vm, MATERIAL, id.trim_prefix("minecraft:").to_upper_root()) != NULL
 }
 
 // The form from before 1.21.5: a Material's name and an ItemMeta.
 fn from_old(vm: mut Vm, fields: LinkedMap<String, Ref>) -> Stack ! Thrown {
     let kind = (try text_at(mut vm, fields, "type")) ?? ""
-    let amount = try whole_in(vm, fields, "amount", 1)
     let version = try whole_in(vm, fields, "v", DATA_VERSION)
+    let number = try vm.cast(fields.get("amount") ?? NULL, NUMBER)
+    let amount = if number == NULL { 1 } else { try int_value(vm, number) }
     var root: LinkedMap<String, Tag> = LinkedMap()
     // Names from before 1.13 had other words for some, which the server knows by the version.
     root.insert("id", Tag.String(whole(kind.trim_prefix("LEGACY_").to_lower_root())))
     root.insert("count", Tag.Int(amount))
     root.insert("DataVersion", Tag.Int(version))
     var s = updated(vm, root)
-    if s.is_air() and kind != "AIR" and kind != "" {
-        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "No item called {kind}")
+    if kind == "" or (s.is_air() and kind != "AIR") or not is_item(mut vm, s.id) {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Material cannot be null")
     }
     let meta = fields.get("meta") ?? NULL
     if meta == NULL {
@@ -582,15 +594,21 @@ fn read_book(vm: mut Vm, s: mut Stack, fields: LinkedMap<String, Ref>) ! Thrown 
 /// An `ItemMeta` saved on its own. Its `meta-type` says of which kind of item.
 pub fn deserialize_meta(vm: mut Vm, map: Ref) -> Ref ! Thrown {
     let fields = try fields_of(mut vm, map)
-    let kind = (try text_at(mut vm, fields, "meta-type")) ?? "UNSPECIFIC"
-    var s = Stack.new(item_with_meta(kind), 1)
+    let kind = try text_at(mut vm, fields, "meta-type") else {
+        fail try lacks(mut vm, map, "meta-type")
+    }
+    let id = item_with_meta(kind) else {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "{kind} is not a valid meta-type")
+    }
+    var s = Stack.new(id, 1)
     try read_meta(mut vm, mut s, fields)
     return meta_ref(mut vm, s)
 }
 
 // An item that has the kind of meta a `meta-type` names.
-fn item_with_meta(kind: String) -> str {
-    return match kind {
+fn item_with_meta(kind: String) -> str? {
+    return some(match kind {
+        "UNSPECIFIC" => "minecraft:stone",
         "SKULL" => "minecraft:player_head",
         "TILE_ENTITY" => "minecraft:chest",
         "LEATHER_ARMOR" | "COLORABLE_ARMOR" => "minecraft:leather_chestplate",
@@ -615,34 +633,14 @@ fn item_with_meta(kind: String) -> str {
         "SHIELD" => "minecraft:shield",
         "ARMOR_STAND" => "minecraft:armor_stand",
         "OMINOUS_BOTTLE" => "minecraft:ominous_bottle",
-        _ => "minecraft:stone",
-    }
+        _ => return none,
+    })
 }
 
 // The smaller things that go with items.
 
 fn tag_at(m: LinkedMap<String, Tag>, name: str) -> Tag? {
     return if let t = m.find(name) { some(t.copy()) } else { none }
-}
-
-//@ org/bukkit/block/banner/Pattern.serialize()Ljava/util/Map;
-pub fn serialize_pattern(vm: mut Vm, this: Ref) -> Ref ! Thrown {
-    let t = compound(some(try pattern_tag(vm, this)))
-    let map = new_table(mut vm, LINKED_HASH_MAP, true)
-    for name in ["color", "pattern"] {
-        if let String(value) = tag_at(t, name) ?? Tag.End {
-            try put_text(mut vm, map, name, if name == "color" { value.to_upper_root() } else { value })
-        }
-    }
-    return map
-}
-
-pub fn deserialize_pattern(vm: mut Vm, map: Ref) -> Ref ! Thrown {
-    let fields = try fields_of(mut vm, map)
-    var m: LinkedMap<String, Tag> = LinkedMap()
-    m.insert("color", Tag.String(((try text_at(mut vm, fields, "color")) ?? "white").to_lower_root()))
-    m.insert("pattern", Tag.String(whole((try text_at(mut vm, fields, "pattern")) ?? "base")))
-    return tag_pattern(mut vm, Tag.Compound(m))
 }
 
 //@ org/bukkit/profile/PlayerProfile.serialize()Ljava/util/Map;
@@ -677,65 +675,40 @@ pub fn serialize_profile(vm: mut Vm, this: Ref) -> Ref ! Thrown {
     return map
 }
 
+/// A profile from what a configuration kept of it, any part of which can be missing.
 pub fn deserialize_profile(vm: mut Vm, map: Ref) -> Ref ! Thrown {
     let fields = try fields_of(mut vm, map)
-    var m: LinkedMap<String, Tag> = LinkedMap()
-    if let name = try text_at(mut vm, fields, "name") {
-        m.insert("name", Tag.String(name))
+    var id = fields.get("uniqueId") ?? NULL
+    if id != NULL {
+        let text = try typed_in(mut vm, id, "uniqueId", STRING)
+        id = try uuid_from_text(mut vm, text)
     }
-    if let id = try text_at(mut vm, fields, "uniqueId") {
-        let hex = id.replace("-", "")
-        if hex.len() == 32 {
-            var parts: List<i32> = []
-            for i in 0usize..4 {
-                parts.push(i32.wrap(u32.parse_radix(hex[i * 8..i * 8 + 8].copy(), 16) ?? 0))
-            }
-            m.insert("id", Tag.IntArray(parts))
+    let name = fields.get("name") ?? NULL
+    if name != NULL {
+        let text = try vm.text(try typed_in(mut vm, name, "name", STRING))
+        if text.utf16_len() > MOST_IN_NAME {
+            fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Name cannot be longer than {MOST_IN_NAME} characters")
         }
     }
-    var properties: List<Tag> = []
+    var all: List<Ref> = []
+    _ = try vm.cast(fields.get("properties") ?? NULL, LIST)
     for property in try list_at(mut vm, fields, "properties") {
+        if not vm.is_a(property, MAP) {
+            let shown = try text_of(mut vm, property)
+            fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Property data ({shown}) is not a valid Map")
+        }
         let given = try fields_of(mut vm, property)
-        var one: LinkedMap<String, Tag> = LinkedMap()
-        for key in ["name", "value", "signature"] {
-            if let text = try text_at(mut vm, given, key) {
-                one.insert(String(key), Tag.String(text))
-            }
+        let key = try text_at(mut vm, given, "name") else {
+            fail try lacks(mut vm, property, "name")
         }
-        properties.push(Tag.Compound(one))
-    }
-    if not properties.is_empty() {
-        m.insert("properties", Tag.List(properties))
-    }
-    return tag_profile(mut vm, Tag.Compound(m))
-}
-
-/// The name a class of ours has after `==` in a config, or `none` for one that has none of its own.
-pub fn alias_of(vm: Vm, class: i32) -> str? {
-    for (kind, name) in [
-        (ITEM_STACK, "org.bukkit.inventory.ItemStack"), (ITEM_META, "ItemMeta"), (COLOR, "Color"), (POTION_EFFECT, "PotionEffect"), (FIREWORK_EFFECT, "Firework"), (BANNER_PATTERN, "Pattern"), (PLAYER_PROFILE, "PlayerProfile"), (VECTOR, "Vector"),
-    ] {
-        if vm.extends(class, kind) {
-            return some(name)
+        let value = try text_at(mut vm, given, "value") else {
+            fail try lacks(mut vm, property, "value")
         }
+        let signature = try text_at(mut vm, given, "signature")
+        all.push(new_property(mut vm, key, value, signature))
     }
-    return none
-}
-
-/// What a config's map makes, by what's after its `==`, or `none` for a name that isn't one of these.
-pub fn made_of(vm: mut Vm, name: String, map: Ref) -> Ref? ! Thrown {
-    return some(match name {
-        "org.bukkit.inventory.ItemStack" | "ItemStack" => try deserialize(mut vm, map),
-        "ItemMeta" => try deserialize_meta(mut vm, map),
-        "org.bukkit.Color" | "Color" => try color_deserialize(mut vm, map),
-        "org.bukkit.potion.PotionEffect" | "PotionEffect" => {
-            let o = vm.new_object(POTION_EFFECT)
-            try init_map(mut vm, o, map)
-            o
-        },
-        "org.bukkit.FireworkEffect" | "Firework" => try firework_deserialize(mut vm, map),
-        "org.bukkit.block.banner.Pattern" | "Pattern" => try deserialize_pattern(mut vm, map),
-        "org.bukkit.profile.PlayerProfile" | "PlayerProfile" => try deserialize_profile(mut vm, map),
-        _ => return none,
-    })
+    let o = new_profile(mut vm, id, name)
+    let kept = vm.peek_r(o, 2)
+    set_listed(mut vm, kept, all)
+    return o
 }
