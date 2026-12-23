@@ -11,7 +11,7 @@ Se [Drift av butikken](../../../store-operations.md) for informasjon om pluginka
 
 ## Hot restart {#hot-restarts}
 
-Ved en hot restart tar en ny prosess over for serveren som kjører – med en ny versjon eller den samme – og spillerne blir værende pålogget. De ser ingen lasteskjerm og får ikke tilsendt chunkene sine på nytt. Verdenen står stille et øyeblikk, omtrent like lenge som en lag spike, og så fortsetter spillet.
+Ved en hot restart tar en ny prosess over for serveren som kjører – med en ny versjon eller den samme – og spillerne blir værende pålogget. De ser ingen lasteskjerm og får ikke tilsendt chunkene sine på nytt, med mindre falsk malm (`hide-ores-decoys`) er slått på. Verdenen står stille et øyeblikk, omtrent like lenge som en lag spike, og så fortsetter spillet.
 
 Slik starter du en:
 
@@ -22,7 +22,7 @@ Slik starter du en:
 
 SIGTERM, SIGINT og SIGHUP stopper fortsatt serveren.
 
-Hot restart krever Linux eller macOS, og er testet på Linux. På Windows, og når serveren tar opp inndataene sine (`record-inputs`), gjør `restart` i stedet en omstart med overføring (se under). Spillere som er koblet til gjennom en plugin som oversetter protokollversjonen til klienten, får beskjed om å koble til igjen, og alle andre forblir tilkoblet.
+Hot restart krever Linux eller macOS, og er testet på Linux. På Windows, og når serveren tar opp inndataene sine (`record-inputs`), gjør `restart` i stedet en omstart med overføring (se under). Spillere som er koblet til gjennom en plugin som oversetter protokollversjonen til klienten, forblir også tilkoblet hvis pluginen kan ta over tilkoblingen igjen. Ellers får de beskjed om å koble til igjen.
 
 ### Hva som skjer {#what-happens}
 
@@ -119,6 +119,7 @@ En innstilling som er endret før omstarten, eller en ny versjon, kan bety at de
 | `bug-report-link` | Serverlenkene |
 | `resource-pack`, `resource-pack-sha1`, `resource-pack-id`, `resource-pack-prompt`, `require-resource-pack` | Den gamle resource packen fjernes, og den nye tilbys. Avslår spilleren en påkrevd pakke, blir spilleren koblet fra, slik som ved innlogging |
 | `max-world-size`, world borderen | World borderen |
+| `hide-ores`, `hide-ores-decoys`, `hide-ores-raycast`, `hide-ores-extra-blocks` | Chunkene sine på nytt, de nærmeste først, like mye data som når de kommer inn. Med `hide-ores-decoys` på skjer dette ved hver hot restart, fordi hver prosess legger ut sin egen falske malm |
 | Tagger, oppskrifter og advancements, fra datapacks eller en ny versjon | Taggene, oppskriftene, oppskriftsboken og advancementene |
 | Alt annet i spillet | Tab-listen, tiden, været, spawnpunktet, tick-raten, helsen, erfaringen, effektene, attributtene, boss bars, kommandoene og inventaret sendes på nytt |
 
@@ -186,7 +187,8 @@ Kontrollkanalen er et socketpar, ikke en fil eller en navngitt socket, så ingen
 - Ting vanilla ikke lagrer, tilbakestilles slik de ville blitt ved stopp og start: et item som er i bruk, for eksempel en bue som spennes eller mat som spises, og `/tick freeze`. Klientene får vite tick-raten til den nye prosessen, og at den ikke er frosset.
 - Andre entiteter enn spillerne får nye ID-er, siden verdenen lastes inn på nytt, så de sendes til klientene igjen. De kan hoppe tilbake til den nøyaktige posisjonen sin.
 - Tilkoblinger som fortsatt holder på å logge inn eller konfigureres, får beskjed om å koble til igjen.
-- Det samme gjelder spillere som er koblet til gjennom en plugin som oversetter protokollversjonen til klienten, siden det pluginen vet om tilkoblingen, ligger i den gamle prosessen. De går ut når serveren fryser, lagret som ved enhver frakobling, og mislykkes omstarten etter det, må de likevel koble til igjen.
+- En spiller som er koblet til gjennom en plugin som oversetter protokollversjonen til klienten, ser verdenen lastes på nytt et øyeblikk. Det pluginen visste om tilkoblingen, ligger i den gamle prosessen, så den nye sender klienten gjennom konfigurasjonen igjen og slipper spilleren inn der hen var.
+- Det krever en plugin som kan begynne midt i en tilkobling. Med en som ikke kan det, får spillerne beskjed om å koble til igjen. De går ut når serveren fryser, lagret som ved enhver frakobling, og mislykkes omstarten etter det, må de likevel koble til igjen.
 
 ## Omstart med overføring {#restarting-by-transfer}
 
@@ -207,7 +209,8 @@ Hva det krever:
 Hvem som får meldingen i stedet for en overføring:
 
 - spillere som fortsatt holder på å logge inn, fordi innloggingsprotokollen ikke har noen overføringspakke;
-- spillere som er koblet til gjennom en plugin som oversetter protokollversjonen til klienten, når en ny prosess tar over, fordi den pluginen stopper når serveren fryser, før noen overføring sendes;
+- spillere med en eldre versjon enn 1.20.5, koblet til gjennom en plugin som oversetter den, fordi de versjonene ikke har noen overføringspakke;
+- spillere som er koblet til gjennom en plugin som oversetter protokollversjonen til klienten og ikke kan ta over tilkoblingen igjen, når en ny prosess tar over, fordi de går ut når serveren fryser, før noen overføring sendes;
 - alle, når `accepts-transfers` er av;
 - alle, bak en Velocity-proxy (`velocity-forwarding=true`), fordi en overføring ville ført dem utenom proxyen.
 
@@ -330,6 +333,8 @@ En chunk som ble lagret etter den siste batchen, settes tilbake til den batchen,
 
 Hvis en plugin lagrer chunker eller entiteter i sitt eget lager, skriver serveren journalen tilbake gjennom det samme lageret i trinn som kan fullføres ved neste oppstart. Før første endring oppretter serveren `rescue/<level-name>/recovering-<id>/attempt.bin`. Filen inneholder nivå, verden, om hver regionmappe bruker pluginens lager, og størrelse og SHA-256 for hver journal som skal brukes. Før hver endring kopieres det som skal erstattes, til `replaced/` ved siden av filen. Hvis lageret ikke kan åpnes, eller en skriving, tømming av buffere eller kontrollesing mislykkes, rulles ikke endringene tilbake. Journalen og kopiene blir liggende. Loggen viser hvorfor journalen ikke kunne brukes fullt ut. Serveren stanser med vilje, slik at ingen spiller i en verden som bare er delvis gjenopprettet. Sjekk at pluginen er installert og lastes inn, og at lageret er tilgjengelig. Start så serveren på nytt. Den prøver igjen med samme lager. Uten pluginen endrer den ingenting og nekter å starte. Hvis lageret ikke kan lese en chunk- eller entitetsoppføring, overskrives den med oppføringen fra journalen, akkurat som en lesbar oppføring, men uten at det tas en kopi. Loggen viser hvilken oppføring det gjelder. Når alt kan leses tilbake, skifter `recovering-<id>/` navn til `applied-<time>/`.
 
+Ikke rediger oppføringene i et slikt lager mens serveren kjører, eller etter at den stoppet og lot en journal ligge igjen. Hvis noe annet enn serveren endrer en oppføring, for eksempel når noen redigerer den for hånd i en database, overskriver ikke serveren den. Serverens egne endringer i oppføringen blir liggende i journalen, loggen viser hvilken verden og oppføring det gjelder, og serveren kan ikke starte igjen så lenge de ligger der. Loggen fra en oppstart som stanser på grunn av dette, viser også oppføringen. Det finnes to løsninger. For å lagre serverens endringer setter du oppføringen tilbake slik den var, også revisjonen. En server som kjører, prøver igjen innen omtrent 30 sekunder, og en som er stoppet, prøver igjen ved oppstart. For å beholde den andre endringen stopper du serveren og flytter `rescue/<level-name>/` til et annet sted. Etter en vanlig stopp mister du da bare det lageret ikke hadde godtatt. Etter et krasj mister du alt siden siste lagring.
+
 En tidligere oppstart kan allerede ha endret verdenen ved å begynne å bruke journalen. Hvis en av journalfilene nå mangler eller er endret, `level.dat` er ukjent for journalen eller dataversjonen har endret seg, flyttes ingenting. Loggen forklarer hva som er galt. Legg tilbake nøyaktig de journalene som var i bruk, eller gjenopprett verdensmappen, pluginens lager og `rescue/<level-name>/` samlet fra samme sikkerhetskopi. La `recovering-<id>/` ligge. Den forteller serveren ved neste oppstart at verdenen kan være delvis gjenopprettet.
 
 Den nyeste oppføringen for en chunk kan ligge i hvilken som helst av journalene i et sett. Derfor tas alle ut av bruk samlet. Før serveren flytter den første, skriver den `rescue/<level-name>/retiring.bin` med navn, størrelse, SHA-256 og målmappe for hver journal. Filen fjernes når den siste er flyttet. Finner serveren filen ved oppstart, fullfører den flyttingen først og logger det. En journal som er endret i mellomtiden, beholdes og brukes til gjenoppretting som vanlig. En journal som ikke kan flyttes, slettes. Det står i så fall i loggen. Hvis `retiring.bin` er uleselig eller tilhører en annen verden, starter ikke serveren og ingenting flyttes. Hvis en journal i listen ikke kan leses eller verken kan flyttes eller slettes, stopper oppstarten. Journalene som allerede er flyttet, blir liggende på det nye stedet. `retiring.bin` blir igjen og neste oppstart fullfører resten. I begge tilfeller viser loggen hva du må gjøre.
@@ -346,7 +351,7 @@ Hvis det opprinnelige lageret er tapt, gjenoppretter du en tilhørende sikkerhet
 | `rescue-interval-ticks` | 5 | Antall tick mellom hver gang journalen skriver, fra 1 til 1 200. 5 er et kvart sekund |
 | `rescue-journal-max-mb` | 256 | Hvor stor journalen kan bli i MiB før den pakkes sammen til siste kopi av hver fil og chunk, fra 16 til 65 536 |
 
-Hva det koster, målt med 20 boter som går rundt og noen chunker som endres hvert sekund: Med standardverdien på et kvart sekund skrives omtrent 110 KiB/s, med 3,5 synkroniseringer i sekundet. Med ett sekund (`rescue-interval-ticks=20`) blir det omtrent 45 KiB/s og 1 synkronisering. Hver skriving tar omtrent ett millisekund av serverens tick med standardverdien og 20 spillere, og omtrent 5 med ett sekund, siden den da har mer å skrive. Chunker lagres i verdenen når vanilla lagrer dem, og hver av dem skrives til disken først når journalens neste skriving er det, høyst et kvart sekund senere, så verdenen er aldri foran journalen.
+Hva det koster, målt med 20 boter som går rundt og noen chunker som endres hvert sekund: Med standardverdien på et kvart sekund skrives omtrent 110 KiB/s, med 3,5 synkroniseringer i sekundet. Med ett sekund (`rescue-interval-ticks=20`) blir det omtrent 45 KiB/s og 1 synkronisering. Hver skriving tar omtrent ett millisekund av serverens tick med standardverdien og 20 spillere, og omtrent 5 med ett sekund, siden den da har mer å skrive. Med 100 spillere på 8 steder blir det omtrent 2,8 MiB/s og 4 synkroniseringer i sekundet med standardverdien, og hver skriving tar omtrent 3 millisekunder av en tick. Chunker lagres i verdenen når vanilla lagrer dem, og hver av dem skrives til disken først når journalens neste skriving er det, som oftest innen et kvart sekund, så verdenen er aldri foran journalen.
 
 ### Hva som går tapt i et krasj {#what-a-crash-loses}
 
@@ -358,6 +363,8 @@ Hva det koster, målt med 20 boter som går rundt og noen chunker som endres hve
 | Blokker og blokkentiteter som er endret under spillingen, også innholdet i kister | omtrent et kvart sekund |
 | Entiteter nær en spiller, eller som har flyttet mellom chunker: kjæledyr, kastede items, item frames, gruvevogner | omtrent et kvart sekund |
 | Posisjon og tilstand for andre entiteter, for eksempel en mob som vandrer rundt inni chunken sin | 10 sekunder |
+
+En skriving kommer senere når flere chunker er endret enn en tick rekker å kopiere, eller når de to forrige ikke er på disken ennå. Med 100 spillere kom 99 av 100 skrivinger innen 6 tick (0,3 sekunder) etter den forrige, og innen 8 (0,4 sekunder) mens alle holdt på å logge inn. Det lengste mellomrommet var 40 tick (2 sekunder), under en autolagring, som journalen venter på. Med en tredel av tiden til å kopiere, som på en tregere maskin, kom 99 av 100 innen 7 tick, og innen 10 under innloggingen, og det lengste mellomrommet var 17.
 
 Med `rescue-journal=false` mister et krasj like mye som i vanilla: omtrent 10 sekunder med blokker, og alt annet siden siste autolagring (opptil 5 minutter). Items som er flyttet inn i en kiste de siste minuttene, kommer tilbake begge steder. De målte tallene, med og uten journalen, står i [Hva et krasj koster en spiller](#what-a-crash-costs-a-player).
 

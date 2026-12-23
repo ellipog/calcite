@@ -110,4 +110,4 @@ Servern öppnar Wasmtime, ett delat bibliotek, när den första WASM-pluginen la
 - Importera något annat än värdens funktioner. Servern nekar en modul som importerar från en annan modul än `calcite_v1`, utom krokarna som ett Calx-bygge lägger till själv.
 - Ladda ett datapaket. Ett pakets `data/`-paket laddas bara för en plugin som körs native, och med `require-trusted-plugins=true` bara för en betrodd.
 
-Den körs också annorlunda än ett native bygge: `usize` är 32 bitar, `plugin-heap-mb` begränsar minnet för var och en av dess instanser, ett anrop som överskrider sin tidsbudget stoppas där det är, och efter en krasch kraschar dess senare anrop tills den laddas om. [Guiden om inställningar](../guide/configuration.md#plugins) ger detaljerna.
+Den körs också annorlunda än ett native bygge: `usize` är 32 bitar, `plugin-heap-mb` begränsar minnet för var och en av dess instanser, ett anrop som överskrider sin tidsbudget stoppas där det är, och när ett anrop stoppas eller får panik försvinner det som modulen hade i minnet mellan anrop ([Krascher](capabilities-and-budgets.md#faults)). [Guiden om inställningar](../guide/configuration.md#plugins) ger detaljerna.

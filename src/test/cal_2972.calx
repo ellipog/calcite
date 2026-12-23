@@ -1,0 +1,176 @@
+/// Test for CAL-2972: what a mob's push and two more searches find by the rows kept of each entity is what
+/// the entities themselves say, in the same order.
+///
+/// Mobs, boats, orbs, snowballs and players come, move, die and go in two sections, with one mob lent out
+/// as the one that pushes is in its tick, and now and then another. Each search is made twice, once with
+/// those rows left aside, and so is one of a box that only touches the pusher's.
+module test.cal_2972
+
+import registry.builtin.{builtin_entries, builtin_names}
+import registry.registry.{Registry}
+import resources.identifier.{Identifier}
+import nbt.tag.{Tag}
+import world.boat.{Boat}
+import world.chunk.{BlockStates}
+import world.collision.{Aabb}
+import world.entities.{Entities}
+import world.experience_orb.{ExperienceOrb, Follower}
+import world.living.{LivingFacts}
+import world.mob.{CHICKEN, COW, Mob, RAVAGER, ZOMBIE}
+import world.thrown.{ThrownItem}
+import world.variants.{MobFacts}
+import worldgen.facts.{Facts}
+
+fn full_id(name: String) -> Identifier {
+    if let c = name.find(":") {
+        return Identifier { namespace: name[..c], path: name[c + 1..] }
+    }
+    return Identifier { namespace: "minecraft", path: name.copy() }
+}
+
+fn registry(name: str) -> Registry {
+    let names = builtin_names()
+    for i in 0..names.len() {
+        if names[i] == name {
+            var r = Registry.new(Identifier { namespace: "minecraft", path: names[i].copy() }, false)
+            for e in builtin_entries(i) {
+                r.add(full_id(e), none)
+            }
+            return r
+        }
+    }
+    panic("cal_2972: no registry {name}")
+}
+
+// The searches in `b` by the rows, which are to be those by the entities themselves.
+fn both(list: mut Entities, b: Aabb, except: i32, players: List<Follower>, step: i32) -> List<i32> {
+    let (quick, quick_near, quick_lent) = list.finds_for_test(b, except, players)
+    list.debug_no_hot_reads = true
+    let (slow, slow_near, slow_lent) = list.finds_for_test(b, except, players)
+    list.debug_no_hot_reads = false
+    if quick != slow or quick_near != slow_near or quick_lent != slow_lent {
+        panic("cal_2972: at step {step} the rows find {quick}, {quick_near} and {quick_lent}, the entities {slow}, {slow_near} and {slow_lent}")
+    }
+    return quick
+}
+
+fn box_at(x: f64, y: f64, z: f64, half: f64, high: f64) -> Aabb {
+    return Aabb { min_x: x - half, min_y: y, min_z: z - half, max_x: x + half, max_y: y + high, max_z: z + half }
+}
+
+// A player, whose box a push goes by where they can be pushed.
+fn player(id: i32, x: f64, y: f64, z: f64, pushable: bool) -> Follower {
+    return Follower { id: id, x: x, y: y, z: z, eyes: 1.62f32, spectator: not pushable, dead: false, pushable: if pushable { some(box_at(x, y, z, 0.3, 1.8)) } else { none } }
+}
+
+pub fn main() {
+    let f = Facts.new(registry("block"), registry("fluid"), BlockStates.new([1], [1], 1))!
+    let lf = LivingFacts.new(f)
+    let mf = MobFacts.vanilla(1, [0], [0])
+    var list = Entities.new()
+    list.set_check_entities(true)
+    var players = List<Follower>()
+    var here = List<i32>()
+    var seed = 11u32
+    var hits = 0
+    var player_hits = 0
+    var misses = 0
+    var others = 0
+    var touches = 0
+    for step in 0..4000 {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223)
+        let roll = i32.wrap(seed >> 6)
+        // About the edge of two sections, x 16, and the one above.
+        let (x, z) = (12.0 + f64(roll & 31) * 0.25, 4.0 + f64(roll >> 5 & 31) * 0.25)
+        let y = if roll >> 10 & 7 == 0 { 81.0 } else { 78.5 }
+        let id = step + 1
+        let what = roll >> 13 & 15
+        // It fills and empties again, so sections are compacted and rows are used again.
+        let filling = here.len() < 12 or (step / 400 % 2 == 0 and here.len() < 90)
+        if filling {
+            if what < 8 {
+                let kinds = [COW, CHICKEN, ZOMBIE, RAVAGER]
+                list.add_mob(Mob.made(lf, mf, kinds[usize.wrap(what % 4)], 1, id, i64(id), x, y, z))
+            } else if what < 10 {
+                list.add_boat(Boat.placed(id, i64(id), x, y, z, 0.0f32, String("minecraft:oak_boat")))
+            } else if what < 12 {
+                list.add_orb(ExperienceOrb.new(id, i64(id), x, y, z, 3))
+            } else if what < 14 {
+                list.add_thrown(ThrownItem.snowball_thrown(id, i64(id), x, y, z, (1i64, 2i64), Tag.End))
+            } else {
+                list.place_player(id, x, y, z)
+                players.push(player(id, x, y, z, what == 14))
+            }
+            here.push(id)
+        } else {
+            let at = usize.wrap(roll >> 17 & 1023) % here.len()
+            let one = here[at]
+            var seat: usize? = none
+            for i in 0..players.len() {
+                if players[i].id == one {
+                    seat = some(i)
+                }
+            }
+            if let i = seat {
+                if what < 6 {
+                    list.remove_player(one)
+                    _ = players.remove(i)
+                    _ = here.swap_remove(at)
+                } else {
+                    list.move_player(one, x, y, z)
+                    players[i] = player(one, x, y, z, what < 12)
+                }
+            } else if what < 5 {
+                list.remove(one)
+                _ = here.swap_remove(at)
+            } else if let m = list.lend_mob(one) {
+                var moved = m
+                moved.living.body.x = x
+                moved.living.body.y = y
+                moved.living.body.z = z
+                list.give_back_mob(moved)
+            }
+        }
+        // The one that pushes is lent out, as in its tick.
+        let pusher = here[usize.wrap(step) % here.len()]
+        let lent = list.lend_mob(pusher)
+        let second = here[usize.wrap(step * 7 + 3) % here.len()]
+        let other = if second != pusher and step % 3 == 0 { list.lend_mob(second) } else { none }
+        let b = box_at(x, y, z, 0.7, 1.4)
+        let quick = both(mut list, b, pusher, players, step)
+        if let m = other {
+            others += 1
+            list.give_back_mob(m)
+        }
+        if let m = lent {
+            // A box that begins where the pusher's ends doesn't meet it.
+            var beside = m.living.body.bounding_box()
+            beside.min_x = beside.max_x
+            beside.max_x += 1.0
+            list.give_back_mob(m)
+            if both(mut list, beside, -1, players, step).contains(pusher) {
+                panic("cal_2972: at step {step} a box that only touches {pusher} finds it")
+            }
+            touches += 1
+        }
+        for one in quick {
+            var is_player = false
+            for p in players {
+                if p.id == one {
+                    is_player = true
+                }
+            }
+            if is_player {
+                player_hits += 1
+            } else {
+                hits += 1
+            }
+        }
+        if quick.is_empty() {
+            misses += 1
+        }
+    }
+    assert(hits > 1000 and player_hits > 100 and misses > 100, "cal_2972: only {hits} found, {player_hits} players and {misses} with none")
+    assert(others > 300 and touches > 1000, "cal_2972: only {others} with two lent out and {touches} beside the pusher")
+    println("ok")
+}

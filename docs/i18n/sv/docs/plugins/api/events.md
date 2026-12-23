@@ -377,7 +377,7 @@ En entitet togs bort: dödad, kasserad eller despawnad. Servern utlöser inte de
 
 ## entity_damage
 
-En spelare ska just ta skada, efter osårbarhet, skadepaus och svårighetsgrad och före blockering och rustning. Att avbryta lämnar spelaren oskadd. Servern utlöser inte händelsen för mobbar och andra entiteter ännu.
+En spelare eller en mobb ska just skadas. Om du avbryter är det som om träffen aldrig kom.
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
@@ -388,8 +388,8 @@ En spelare ska just ta skada, efter osårbarhet, skadepaus och svårighetsgrad o
 | `entity` | [`handle:entity`](README.md#handles) | nej | Entiteten. |
 | `source` | [`handle:registry_entry`](README.md#handles) | nej | Skadetypen. |
 | `attacker` | [`handle:entity`](README.md#handles) | nej | Den anfallande entiteten, om någon. Valfritt. |
-| `amount` | `f32` | ja | Skadan, före rustning. |
-| `knockback` | `f64` | ja | Knuffens styrka. |
+| `amount` | `f32` | ja | Skadan före sköld och rustning, och under skadenedkylningen bara det som går utöver den förra träffen. Ett ändligt tal, minst 0. |
+| `knockback` | `f64` | ja | Styrkan hos knuffen som följer med skadan. Ett ändligt tal, minst 0. |
 
 ## entity_death
 
@@ -412,7 +412,7 @@ En mobb dog.
 
 ## entity_heal
 
-En spelare ska just läka. Andra entiteter utlöser den inte ännu.
+En spelare eller en mobb ska just läka.
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
