@@ -1500,3 +1500,17 @@ En spelare förtrollar ett föremål vid ett förtrollningsbord. Att avbryta lä
 | `enchantments` | `nbt` | ja | Nivån på varje förtrollning det får, efter ID. |
 | `hint` | `str` | nej | Förtrollningen erbjudandet visade. Valfritt. |
 | `hint_level` | `i32` | nej | Nivån det visade. Valfritt. |
+
+## trade_select
+
+En spelare väljer ett erbjudande i en köpmans meny, vilket flyttar in betalningen från inventariet. Att avbryta låter den ligga kvar.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 137 | 1.21 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
+| `info` | `nbt` | nej | Vad `menu_info` säger om menyn. |
+| `index` | `i32` | nej | Erbjudandets plats, från 0. Det kan vara ett som inte finns. |

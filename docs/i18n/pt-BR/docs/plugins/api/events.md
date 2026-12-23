@@ -1500,3 +1500,17 @@ Um jogador está encantando um item em uma mesa de encantamentos. Cancelar deixa
 | `enchantments` | `nbt` | sim | O nível de cada encantamento que ele recebe, pelo ID. |
 | `hint` | `str` | não | O encantamento que a oferta mostrava. Opcional. |
 | `hint_level` | `i32` | não | O nível que ela mostrava. Opcional. |
+
+## trade_select
+
+Um jogador está escolhendo uma oferta no menu de um comerciante, o que move o pagamento do inventário dele para lá. Cancelar o deixa onde está.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 137 | 1.21 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador. |
+| `info` | `nbt` | não | O que `menu_info` diz do menu. |
+| `index` | `i32` | não | O lugar da oferta, a partir de 0. Pode ser uma que não existe. |

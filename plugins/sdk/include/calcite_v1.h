@@ -34,7 +34,7 @@ extern "C" {
 #define CALCITE_V1_ABI_MAJOR 1u
 #define CALCITE_V1_ABI_MINOR 21u
 #define CALCITE_V1_ABI_VERSION 0x10015u
-#define CALCITE_V1_FN_COUNT 348u
+#define CALCITE_V1_FN_COUNT 349u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -545,6 +545,7 @@ extern "C" {
 #define CALCITE_V1_EVENT_BREW_FUEL 134u
 #define CALCITE_V1_EVENT_ENCHANT_OFFERS 135u
 #define CALCITE_V1_EVENT_ENCHANT_ITEM 136u
+#define CALCITE_V1_EVENT_TRADE_SELECT 137u
 
 #define CALCITE_V1_PROVIDER_WORLDGEN 0u
 #define CALCITE_V1_PROVIDER_WORLDGEN_OP_STAGE 0u
@@ -1581,6 +1582,7 @@ typedef struct CalciteHostV1 {
     int32_t (*recipe_match)(void* host, uint64_t ctx, int32_t width, int32_t height, const uint8_t* items_ptr, size_t items_len, uint8_t* out_ptr, size_t out_cap);
     int32_t (*recipe_book_read)(void* host, uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
     int32_t (*recipe_book_change)(void* host, uint64_t ctx, uint64_t player, const uint8_t* recipes_ptr, size_t recipes_len, uint32_t learn, int32_t* out);
+    int32_t (*menu_set_offers)(void* host, uint64_t ctx, uint64_t player, const uint8_t* offers_ptr, size_t offers_len, uint32_t show);
 } CalciteHostV1;
 
 /* The host's ABI version. A plugin built against a later minor version checks features before
@@ -3074,6 +3076,10 @@ CALCITE_V1_IMPORT("recipe_book_read") int32_t calcite_v1_recipe_book_read(uint64
  * (ID 347)
  */
 CALCITE_V1_IMPORT("recipe_book_change") int32_t calcite_v1_recipe_book_change(uint64_t ctx, uint64_t player, const uint8_t* recipes_ptr, size_t recipes_len, uint32_t learn, int32_t* out);
+/* Changes what a merchant's menu sells, where the plugin opened it with `offers`. `unsupported`
+ * for any other. (ID 348)
+ */
+CALCITE_V1_IMPORT("menu_set_offers") int32_t calcite_v1_menu_set_offers(uint64_t ctx, uint64_t player, const uint8_t* offers_ptr, size_t offers_len, uint32_t show);
 
 /* Read before anything else. A plugin whose major version differs from the host's is refused with
  * a clear message (D35). Returns The ABI version the plugin was built against, as `major << 16 |

@@ -1,13 +1,16 @@
 module jrt.merchants
 
 import jrt.base.{NULL, Ref, Thrown}
-import jrt.classes.{ILLEGAL_STATE_EXCEPTION, INDEX_OUT_OF_BOUNDS_EXCEPTION}
-import jrt.game.{elements, need}
+import jrt.classes.{CRAFT_MERCHANT_CUSTOM, ILLEGAL_STATE_EXCEPTION, INDEX_OUT_OF_BOUNDS_EXCEPTION, MERCHANT_RECIPE}
+import jrt.game.{component, elements, need}
 import jrt.items.{clone as clone_item, most_of}
-import jrt.slots.{set_stack, stack_of}
+import jrt.legacy.{text_json}
+import jrt.slots.{new_item, set_stack, stack_of}
+import jrt.stack.{Stack}
 import jrt.vm.{Vm, int}
+import std.nbt.{Tag}
 
-// `MerchantRecipe`, a villager's trade.
+// `MerchantRecipe`, a villager's trade, and the merchants plugins make. `jrt.trades` opens them.
 
 const RESULT: usize = 0
 const TAKES: usize = 1
@@ -20,6 +23,180 @@ const MULTIPLIER: usize = 4
 const DEMAND: usize = 5
 const SPECIAL: usize = 6
 const NO_DISCOUNTS: usize = 7
+// How often it was used as the server last had it, for what's sold since to count.
+const SEEN: usize = 8
+
+// A plugin's own merchant: a list of its trades, and its title, a component or null.
+const TRADES: usize = 0
+const NAME: usize = 1
+
+/// A trade as the server saves a villager's.
+pub fn offer_of(vm: mut Vm, recipe: Ref) -> Tag ! Thrown {
+    let held = try vm.get_r(recipe, TAKES)
+    let takes = try vm.items(held)
+    if takes.is_empty() {
+        fail vm.raise(ILLEGAL_STATE_EXCEPTION, "A trade has to take something")
+    }
+    var m: LinkedMap<String, Tag> = LinkedMap()
+    m.insert("buy", cost_of(try stack_of(vm, takes[0])))
+    if takes.len() > 1 {
+        let second = try stack_of(vm, takes[1])
+        if not second.is_empty() {
+            m.insert("buyB", cost_of(second))
+        }
+    }
+    m.insert("sell", (try stack_of(vm, vm.peek_r(recipe, RESULT))).to_nbt() ?? Tag.Compound(LinkedMap()))
+    m.insert("uses", Tag.Int(vm.peek_i(recipe, USES)))
+    m.insert("maxUses", Tag.Int(vm.peek_i(recipe, MOST_USES)))
+    m.insert("rewardExp", Tag.Byte(if vm.peek_i(recipe, GIVES_XP) != 0 { 1 } else { 0 }))
+    m.insert("xp", Tag.Int(vm.peek_i(recipe, VILLAGER_XP)))
+    m.insert("priceMultiplier", Tag.Float(vm.peek_f(recipe, MULTIPLIER)))
+    m.insert("specialPrice", Tag.Int(vm.peek_i(recipe, SPECIAL)))
+    m.insert("demand", Tag.Int(vm.peek_i(recipe, DEMAND)))
+    return Tag.Compound(m)
+}
+
+// What a trade takes: an item with the components it has to have. One it lacks isn't asked for.
+fn cost_of(s: Stack) -> Tag {
+    var asked = s.copy()
+    var lacks: List<String> = []
+    for (name, _) in s.parts {
+        if name.starts_with("!") {
+            lacks.push(name.copy())
+        }
+    }
+    for name in lacks {
+        _ = asked.parts.remove(name)
+    }
+    return asked.to_nbt() ?? Tag.Compound(LinkedMap())
+}
+
+/// A trade from what the server saves.
+pub fn recipe_from(vm: mut Vm, offer: Tag) -> Ref ! Thrown {
+    let o = vm.new_object(MERCHANT_RECIPE)
+    let result = new_item(mut vm, Stack.from_nbt(offer.get("sell") ?? Tag.End))
+    let gives = i32.wrap((offer.get("rewardExp") ?? Tag.End).as_int() ?? 1) != 0
+    let multiplier = match offer.get("priceMultiplier") ?? Tag.End {
+        Float(x) => x,
+        Double(x) => f32.nearest(x),
+        _ => 0.0,
+    }
+    let uses = number_in(offer, "uses", 0)
+    try init_all(mut vm, o, result, uses, number_in(offer, "maxUses", 4), gives, number_in(offer, "xp", 1), multiplier, number_in(offer, "demand", 0), number_in(offer, "specialPrice", 0), false)
+    vm.put_i(o, SEEN, uses)
+    var takes: List<Ref> = []
+    for name in ["buy", "buyB"] {
+        let s = Stack.from_nbt(offer.get(name) ?? Tag.End)
+        if not s.is_empty() {
+            takes.push(new_item(mut vm, s))
+        }
+    }
+    let list = vm.new_list(takes)
+    vm.put_r(o, TAKES, list)
+    return o
+}
+
+fn number_in(offer: Tag, name: str, usual: i32) -> i32 {
+    return i32.wrap((offer.get(name) ?? Tag.End).as_int() ?? i64(usual))
+}
+
+/// The trades of a plugin's own merchant.
+pub fn trades_of(vm: Vm, merchant: Ref) -> List<Ref> ! Thrown {
+    return try vm.items(try vm.get_r(merchant, TRADES))
+}
+
+/// They're the merchant's from here: a change to one it was given changes nothing.
+pub fn set_trades(vm: mut Vm, merchant: Ref, recipes: List<Ref>) ! Thrown {
+    var out: List<Ref> = []
+    for recipe in recipes {
+        out.push(try own_copy(mut vm, recipe))
+    }
+    let list = vm.new_list(out)
+    try vm.set_r(merchant, TRADES, list)
+}
+
+pub fn own_copy(vm: mut Vm, recipe: Ref) -> Ref ! Thrown {
+    try need(mut vm, recipe, "recipe cannot be null")
+    let o = vm.new_object(MERCHANT_RECIPE)
+    try init_copy(mut vm, o, recipe)
+    return o
+}
+
+/// What a merchant sells, for the server, which has their uses from here.
+pub fn offers_of(vm: mut Vm, merchant: Ref) -> List<Tag> ! Thrown {
+    var out: List<Tag> = []
+    for recipe in try trades_of(vm, merchant) {
+        out.push(try offer_of(mut vm, recipe))
+        let uses = vm.peek_i(recipe, USES)
+        vm.put_i(recipe, SEEN, uses)
+    }
+    return out
+}
+
+/// Counts what was sold since the server was last told, by what it has now.
+pub fn count_sold(vm: mut Vm, merchant: Ref, now: List<Tag>) ! Thrown {
+    for (i, recipe) in (try trades_of(vm, merchant)).enumerate() {
+        if i >= now.len() {
+            return
+        }
+        let uses = number_in(now[i], "uses", 0)
+        let sold = uses - vm.peek_i(recipe, SEEN)
+        if sold > 0 {
+            let had = vm.peek_i(recipe, USES)
+            vm.put_i(recipe, USES, had + sold)
+        }
+        vm.put_i(recipe, SEEN, uses)
+    }
+}
+
+/// The title a merchant was made with, or null.
+pub fn merchant_title(vm: Vm, merchant: Ref) -> Ref ! Thrown {
+    return try vm.get_r(merchant, NAME)
+}
+
+fn new_merchant(vm: mut Vm, title: Ref) -> Ref {
+    let o = vm.new_object(CRAFT_MERCHANT_CUSTOM)
+    let list = vm.new_list([])
+    vm.put_r(o, TRADES, list)
+    vm.put_r(o, NAME, title)
+    return o
+}
+
+//@ org/bukkit/Bukkit.createMerchant()Lorg/bukkit/inventory/Merchant;
+pub fn create_merchant(vm: mut Vm) -> Ref {
+    return new_merchant(mut vm, NULL)
+}
+
+//@ org/bukkit/Bukkit.createMerchant(Lnet/kyori/adventure/text/Component;)Lorg/bukkit/inventory/Merchant;
+pub fn create_merchant_titled(vm: mut Vm, title: Ref) -> Ref {
+    return new_merchant(mut vm, title)
+}
+
+//@ org/bukkit/Bukkit.createMerchant(Ljava/lang/String;)Lorg/bukkit/inventory/Merchant;
+pub fn create_merchant_named(vm: mut Vm, title: Ref) -> Ref ! Thrown {
+    if title == NULL {
+        return new_merchant(mut vm, NULL)
+    }
+    let text = try vm.text(title)
+    let json = try text_json(mut vm, text)
+    let shown = component(mut vm, some(json))
+    return new_merchant(mut vm, shown)
+}
+
+//@ org/bukkit/Server.createMerchant()Lorg/bukkit/inventory/Merchant;
+pub fn server_create_merchant(vm: mut Vm, _this: Ref) -> Ref {
+    return create_merchant(mut vm)
+}
+
+//@ org/bukkit/Server.createMerchant(Lnet/kyori/adventure/text/Component;)Lorg/bukkit/inventory/Merchant;
+pub fn server_create_merchant_titled(vm: mut Vm, _this: Ref, title: Ref) -> Ref {
+    return create_merchant_titled(mut vm, title)
+}
+
+//@ org/bukkit/Server.createMerchant(Ljava/lang/String;)Lorg/bukkit/inventory/Merchant;
+pub fn server_create_merchant_named(vm: mut Vm, _this: Ref, title: Ref) -> Ref ! Thrown {
+    return try create_merchant_named(mut vm, title)
+}
 
 //@ org/bukkit/inventory/MerchantRecipe.<init>(Lorg/bukkit/inventory/ItemStack;IIZIFIIZ)V
 pub fn init_all(vm: mut Vm, this: Ref, result: Ref, uses: i32, most: i32, gives_xp: bool, villager_xp: i32, multiplier: f32, demand: i32, special: i32, no_discounts: bool) ! Thrown {

@@ -1500,3 +1500,17 @@ En spiller fortryller en gjenstand ved et fortryllelsesbord. Avbryting lar gjens
 | `enchantments` | `nbt` | ja | Nivået til hver fortryllelse den får, etter ID. |
 | `hint` | `str` | nei | Fortryllelsen tilbudet viste. Valgfritt. |
 | `hint_level` | `i32` | nei | Nivået det viste. Valgfritt. |
+
+## trade_select
+
+En spiller velger et tilbud i menyen til en handelsmann, som flytter betalingen inn fra inventaret. Avbryting lar den ligge.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 137 | 1.21 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
+| `info` | `nbt` | nei | Det `menu_info` sier om menyen. |
+| `index` | `i32` | nei | Plassen til tilbudet, fra 0. Det kan være et som ikke finnes. |

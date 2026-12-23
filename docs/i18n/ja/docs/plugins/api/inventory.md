@@ -274,7 +274,7 @@ int32_t calcite_v1_menu_info(uint64_t ctx, uint64_t player, uint8_t* out_ptr, si
 | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | プレイヤー。 |
 
-結果: `bytes`. NBTコンパウンド: 開くたびに変わる`number`、メニュータイプのIDの`menu`（自分のものは`inventory`、動物のものは`mount`）、自分のスロットより上の数の`size`、全スロット数の`slots`、`title`。あるものだけ: プラグイン自身の`container`、ブロックの`world`と`pos`、`entity`、ブロックまたはエンティティタイプのIDの`of`。
+結果: `bytes`. NBTコンパウンド: 開くたびに変わる`number`、メニュータイプのIDの`menu`（自分のものは`inventory`、動物のものは`mount`）、自分のスロットより上の数の`size`、全スロット数の`slots`、`title`。あるものだけ: プラグイン自身の`container`、ブロックの`world`と`pos`、`entity`、ブロックまたはエンティティタイプのIDの`of`、金床に入力された`name`、商人が売るものの`offers`。
 
 ## inventory_find
 
@@ -329,7 +329,7 @@ int32_t calcite_v1_menu_open(uint64_t ctx, uint64_t player, const uint8_t* menu_
 | `player` | [`handle:player`](README.md#handles) | プレイヤー。 |
 | `menu` | `str` | メニュータイプのID。空ならブロックまたはエンティティに合わせます。 |
 | `title` | `bytes` | NBTテキストコンポーネントのタイトル。空なら元のタイトルです。 |
-| `over` | `bytes` | 表示するもの。`inventory_find`と同じ`player`、`ender_chest`、`entity`、`block`、`container`で、新しいものにはプラグインが好きな番号を付けます。金床のようにそれだけで動くメニューなら空にします。プレイヤーのワールドの位置の`station`なら、そのブロックで同じメニューを開き、`stay`が1でなければ離れると閉じます。 |
+| `over` | `bytes` | 表示するもの。`inventory_find`と同じ`player`、`ender_chest`、`entity`、`block`、`container`で、新しいものにはプラグインが好きな番号を付けます。金床のようにそれだけで動くメニューなら空にします。プレイヤーのワールドの位置の`station`なら、そのブロックで同じメニューを開き、`stay`が1でなければ離れると閉じます。`menu_set_offers`が受け取るのと同じリストの`offers`なら、それを売る商人のメニューです。 |
 | `items` | `bytes` | 新しいコンテナ、またはそれだけで動くメニューに最初から入っているもの。`inventory_read`が返す形です。空なら何も入りません。 |
 
 結果: `i64`. メニューの番号。開いたあと`menu_info`が返すものです。
@@ -464,3 +464,23 @@ int32_t calcite_v1_item_upgrade(uint64_t ctx, const uint8_t* item_ptr, size_t it
 | `version` | `i32` | そのバージョンのデータバージョン。1.20.4なら3700。 |
 
 結果: `bytes`. NBTのアイテムスタック。
+
+## menu_set_offers
+
+プラグインが`offers`で開いた商人のメニューで売るものを変えます。ほかのメニューでは`unsupported`。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 348 | 1.21 | server | `world_write` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_menu_set_offers(uint64_t ctx, uint64_t player, const uint8_t* offers_ptr, size_t offers_len, uint32_t show);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | プレイヤー。 |
+| `offers` | `bytes` | 取引のNBTリスト。それぞれ村人のものが保存される形です。 |
+| `show` | `bool` | プレイヤーにすぐ見せるかどうか。支払いはどちらの場合もこれと照合されます。 |
+
+成功時は 0 を返します。

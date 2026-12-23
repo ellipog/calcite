@@ -2632,4 +2632,12 @@ int32_t calcite_v1_recipe_book_change(uint64_t ctx, uint64_t player, const uint8
     return t->recipe_book_change(t->host, ctx, player, recipes_ptr, recipes_len, learn, out);
 }
 
+int32_t calcite_v1_menu_set_offers(uint64_t ctx, uint64_t player, const uint8_t* offers_ptr, size_t offers_len, uint32_t show) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 348u || (size_t)t->struct_size < offsetof(CalciteHostV1, menu_set_offers) + sizeof(t->menu_set_offers) || t->menu_set_offers == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->menu_set_offers(t->host, ctx, player, offers_ptr, offers_len, show);
+}
+
 #endif

@@ -1500,3 +1500,17 @@ Un jugador está encantando un objeto en una mesa de encantamientos. Si se cance
 | `enchantments` | `nbt` | sí | El nivel de cada encantamiento que recibe, por su ID. |
 | `hint` | `str` | no | El encantamiento que mostraba la oferta. Opcional. |
 | `hint_level` | `i32` | no | El nivel que mostraba. Opcional. |
+
+## trade_select
+
+Un jugador está eligiendo una oferta en el menú de un comerciante, lo que mueve el pago desde su inventario. Si se cancela, se queda allí.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 137 | 1.21 | region | sí | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | El jugador. |
+| `info` | `nbt` | no | Lo que `menu_info` dice del menú. |
+| `index` | `i32` | no | El lugar de la oferta, desde 0. Puede ser una que no existe. |

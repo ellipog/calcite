@@ -274,7 +274,7 @@ int32_t calcite_v1_menu_info(uint64_t ctx, uint64_t player, uint8_t* out_ptr, si
 | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | Spilleren. |
 
-Resultat: `bytes`. En NBT-samling: `number`, et nytt for hver åpning, `menu`, ID-en til menytypen, `inventory` for spillerens eget eller `mount` for et dyrs, `size`, plassene over spillerens egne, `slots`, alle sammen, og `title`. De den har: `container`, pluginens egen, `world` og `pos` for blokken, `entity`, og `of`, ID-en til blokken eller enhetstypen.
+Resultat: `bytes`. En NBT-samling: `number`, et nytt for hver åpning, `menu`, ID-en til menytypen, `inventory` for spillerens eget eller `mount` for et dyrs, `size`, plassene over spillerens egne, `slots`, alle sammen, og `title`. De den har: `container`, pluginens egen, `world` og `pos` for blokken, `entity`, `of`, ID-en til blokken eller enhetstypen, `name`, det som er skrevet i en ambolt, og `offers`, det en handelsmann selger.
 
 ## inventory_find
 
@@ -329,7 +329,7 @@ int32_t calcite_v1_menu_open(uint64_t ctx, uint64_t player, const uint8_t* menu_
 | `player` | [`handle:player`](README.md#handles) | Spilleren. |
 | `menu` | `str` | ID-en til menytypen, eller tom for å gå etter blokken eller enheten. |
 | `title` | `bytes` | Tittelen som en NBT-tekstkomponent, eller tom for menyens egen. |
-| `over` | `bytes` | Hva den viser, som for `inventory_find`: `player`, `ender_chest`, `entity`, `block` eller `container`, med et tall pluginen velger for en ny. Tom for en meny som virker av seg selv, slik som en ambolt. `station`, en posisjon i spillerens verden, er det samme ved den blokken, og den lukkes langt derfra hvis ikke `stay` er 1. |
+| `over` | `bytes` | Hva den viser, som for `inventory_find`: `player`, `ender_chest`, `entity`, `block` eller `container`, med et tall pluginen velger for en ny. Tom for en meny som virker av seg selv, slik som en ambolt. `station`, en posisjon i spillerens verden, er det samme ved den blokken, og den lukkes langt derfra hvis ikke `stay` er 1. `offers`, en liste som `menu_set_offers` tar, er menyen til en handelsmann som selger dem. |
 | `items` | `bytes` | Det en ny beholder eller en meny som virker av seg selv, starter med, slik `inventory_read` gir det, eller tom for ingenting. |
 
 Resultat: `i64`. Tallet til menyen, som `menu_info` har når den er åpen.
@@ -464,3 +464,23 @@ int32_t calcite_v1_item_upgrade(uint64_t ctx, const uint8_t* item_ptr, size_t it
 | `version` | `i32` | Dataversjonen til den versjonen, for eksempel 3700 for 1.20.4. |
 
 Resultat: `bytes`. Gjenstandsstabelen som NBT.
+
+## menu_set_offers
+
+Endrer hva menyen til en handelsmann selger, der pluginen åpnet den med `offers`. `unsupported` for alle andre.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 348 | 1.21 | server | `world_write` | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_menu_set_offers(uint64_t ctx, uint64_t player, const uint8_t* offers_ptr, size_t offers_len, uint32_t show);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spilleren. |
+| `offers` | `bytes` | En NBT-liste med tilbud, hvert slik en landsbyboers lagres. |
+| `show` | `bool` | Om spilleren ser dem nå. Betalingen sjekkes mot dem uansett. |
+
+Returnerer 0 når kallet lykkes.

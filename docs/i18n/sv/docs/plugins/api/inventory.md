@@ -274,7 +274,7 @@ int32_t calcite_v1_menu_info(uint64_t ctx, uint64_t player, uint8_t* out_ptr, si
 | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | Spelaren. |
 
-Resultat: `bytes`. En NBT-samling: `number`, ett nytt för varje öppning, `menu`, menytypens ID, `inventory` för spelarens eget eller `mount` för ett djurs, `size`, platserna ovanför spelarens egna, `slots`, alla, och `title`. De den har: `container`, pluginens egen, `world` och `pos` för blocket, `entity`, och `of`, blockets eller entitetstypens ID.
+Resultat: `bytes`. En NBT-samling: `number`, ett nytt för varje öppning, `menu`, menytypens ID, `inventory` för spelarens eget eller `mount` för ett djurs, `size`, platserna ovanför spelarens egna, `slots`, alla, och `title`. De den har: `container`, pluginens egen, `world` och `pos` för blocket, `entity`, `of`, blockets eller entitetstypens ID, `name`, det som är skrivet i ett städ, och `offers`, det en köpman säljer.
 
 ## inventory_find
 
@@ -329,7 +329,7 @@ int32_t calcite_v1_menu_open(uint64_t ctx, uint64_t player, const uint8_t* menu_
 | `player` | [`handle:player`](README.md#handles) | Spelaren. |
 | `menu` | `str` | Menytypens ID, eller tomt för att gå efter blocket eller entiteten. |
 | `title` | `bytes` | Titeln som en NBT-textkomponent, eller tomt för menyns egen. |
-| `over` | `bytes` | Vad den visar, som för `inventory_find`: `player`, `ender_chest`, `entity`, `block` eller `container`, med ett tal som pluginen väljer för en ny. Tomt för en meny som fungerar av sig själv, som ett städs. `station`, en position i spelarens värld, är samma sak vid det blocket, och den stängs långt därifrån om inte `stay` är 1. |
+| `over` | `bytes` | Vad den visar, som för `inventory_find`: `player`, `ender_chest`, `entity`, `block` eller `container`, med ett tal som pluginen väljer för en ny. Tomt för en meny som fungerar av sig själv, som ett städs. `station`, en position i spelarens värld, är samma sak vid det blocket, och den stängs långt därifrån om inte `stay` är 1. `offers`, en lista som `menu_set_offers` tar, är menyn hos en köpman som säljer dem. |
 | `items` | `bytes` | Det en ny behållare eller en meny som fungerar av sig själv börjar med, så som `inventory_read` ger det, eller tomt för ingenting. |
 
 Resultat: `i64`. Menyns tal, som `menu_info` har när den är öppen.
@@ -464,3 +464,23 @@ int32_t calcite_v1_item_upgrade(uint64_t ctx, const uint8_t* item_ptr, size_t it
 | `version` | `i32` | Den versionens dataversion, till exempel 3700 för 1.20.4. |
 
 Resultat: `bytes`. Föremålsstapeln som NBT.
+
+## menu_set_offers
+
+Ändrar vad en köpmans meny säljer, där pluginen öppnade den med `offers`. `unsupported` för alla andra.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 348 | 1.21 | server | `world_write` | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_menu_set_offers(uint64_t ctx, uint64_t player, const uint8_t* offers_ptr, size_t offers_len, uint32_t show);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spelaren. |
+| `offers` | `bytes` | En NBT-lista med erbjudanden, vart och ett som en bybos sparas. |
+| `show` | `bool` | Om spelaren ser dem nu. Betalningen kontrolleras mot dem i vilket fall. |
+
+Returnerar 0 vid framgång.

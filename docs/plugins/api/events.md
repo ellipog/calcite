@@ -1500,3 +1500,17 @@ A player is enchanting an item at an enchanting table. Cancelling leaves the ite
 | `enchantments` | `nbt` | yes | The level of each enchantment it gets, by its ID. |
 | `hint` | `str` | no | The enchantment the offer showed. Optional. |
 | `hint_level` | `i32` | no | The level it showed. Optional. |
+
+## trade_select
+
+A player is picking an offer in a merchant's menu, which moves the payment in from their inventory. Cancelling leaves it there.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 137 | 1.21 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player. |
+| `info` | `nbt` | no | What `menu_info` says of the menu. |
+| `index` | `i32` | no | The offer's place, from 0. It can be one there isn't. |

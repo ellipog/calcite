@@ -274,7 +274,7 @@ int32_t calcite_v1_menu_info(uint64_t ctx, uint64_t player, uint8_t* out_ptr, si
 | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | 玩家。 |
 
-结果： `bytes`. 一个 NBT 复合标签：`number`，每次打开都不同；`menu`，菜单类型的 ID，玩家自己的为 `inventory`，动物的为 `mount`；`size`，玩家自己栏位上方的栏位数；`slots`，全部栏位数；以及 `title`。有则包含：`container`，插件自己的容器；方块的 `world` 和 `pos`；`entity`；以及 `of`，方块或实体类型的 ID。
+结果： `bytes`. 一个 NBT 复合标签：`number`，每次打开都不同；`menu`，菜单类型的 ID，玩家自己的为 `inventory`，动物的为 `mount`；`size`，玩家自己栏位上方的栏位数；`slots`，全部栏位数；以及 `title`。有则包含：`container`，插件自己的容器；方块的 `world` 和 `pos`；`entity`；`of`，方块或实体类型的 ID；`name`，铁砧中输入的文字；以及 `offers`，商人出售的内容。
 
 ## inventory_find
 
@@ -329,7 +329,7 @@ int32_t calcite_v1_menu_open(uint64_t ctx, uint64_t player, const uint8_t* menu_
 | `player` | [`handle:player`](README.md#handles) | 玩家。 |
 | `menu` | `str` | 菜单类型的 ID，留空则由方块或实体决定。 |
 | `title` | `bytes` | 标题，NBT 文本组件，留空则用它自己的。 |
-| `over` | `bytes` | 它显示的内容，与 `inventory_find` 相同：`player`、`ender_chest`、`entity`、`block` 或 `container`，新容器可用插件自选的任意编号。对铁砧这类自行工作的菜单则留空。`station`，玩家所在世界中的一个位置，表示在该方块处打开同样的菜单，除非 `stay` 为 1，否则离开那里就会关闭。 |
+| `over` | `bytes` | 它显示的内容，与 `inventory_find` 相同：`player`、`ender_chest`、`entity`、`block` 或 `container`，新容器可用插件自选的任意编号。对铁砧这类自行工作的菜单则留空。`station`，玩家所在世界中的一个位置，表示在该方块处打开同样的菜单，除非 `stay` 为 1，否则离开那里就会关闭。`offers`，与 `menu_set_offers` 所用相同的列表，表示出售这些交易的商人菜单。 |
 | `items` | `bytes` | 新容器或自行工作的菜单一开始包含的物品，格式与 `inventory_read` 给出的相同，留空则什么都没有。 |
 
 结果： `i64`. 菜单的编号，打开后 `menu_info` 会给出它。
@@ -464,3 +464,23 @@ int32_t calcite_v1_item_upgrade(uint64_t ctx, const uint8_t* item_ptr, size_t it
 | `version` | `i32` | 该版本的数据版本，例如 1.20.4 为 3700。 |
 
 结果： `bytes`. NBT 形式的物品堆。
+
+## menu_set_offers
+
+更改商人菜单出售的内容，仅限插件用 `offers` 打开的菜单。其他菜单返回 `unsupported`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 348 | 1.21 | server | `world_write` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_menu_set_offers(uint64_t ctx, uint64_t player, const uint8_t* offers_ptr, size_t offers_len, uint32_t show);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 玩家。 |
+| `offers` | `bytes` | 一个 NBT 交易列表，每项与村民保存的格式相同。 |
+| `show` | `bool` | 玩家是否立即看到。无论如何，付款都会按它们检查。 |
+
+成功时返回 0。

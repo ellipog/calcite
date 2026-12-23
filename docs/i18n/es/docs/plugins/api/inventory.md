@@ -274,7 +274,7 @@ int32_t calcite_v1_menu_info(uint64_t ctx, uint64_t player, uint8_t* out_ptr, si
 | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | El jugador. |
 
-Resultado: `bytes`. Un compuesto NBT: `number`, otro en cada apertura, `menu`, el ID del tipo de menú, `inventory` para el suyo propio o `mount` para el de un animal, `size`, las ranuras por encima de las suyas, `slots`, todas, y `title`. Las que tenga: `container`, el del propio plugin, `world` y `pos` de su bloque, `entity`, y `of`, el ID del bloque o del tipo de entidad.
+Resultado: `bytes`. Un compuesto NBT: `number`, otro en cada apertura, `menu`, el ID del tipo de menú, `inventory` para el suyo propio o `mount` para el de un animal, `size`, las ranuras por encima de las suyas, `slots`, todas, y `title`. Las que tenga: `container`, el del propio plugin, `world` y `pos` de su bloque, `entity`, `of`, el ID del bloque o del tipo de entidad, `name`, lo escrito en un yunque, y `offers`, lo que vende un comerciante.
 
 ## inventory_find
 
@@ -329,7 +329,7 @@ int32_t calcite_v1_menu_open(uint64_t ctx, uint64_t player, const uint8_t* menu_
 | `player` | [`handle:player`](README.md#handles) | El jugador. |
 | `menu` | `str` | El ID del tipo de menú, o vacío para guiarse por el bloque o la entidad. |
 | `title` | `bytes` | El título como componente de texto NBT, o vacío para el suyo propio. |
-| `over` | `bytes` | Lo que muestra, como en `inventory_find`: `player`, `ender_chest`, `entity`, `block` o `container`, con cualquier número que elija el plugin para uno nuevo. Vacío para un menú que funciona por sí mismo, como el de un yunque. `station`, una posición en el mundo del jugador, es lo mismo en ese bloque, y se cierra al alejarse de él salvo que `stay` sea 1. |
+| `over` | `bytes` | Lo que muestra, como en `inventory_find`: `player`, `ender_chest`, `entity`, `block` o `container`, con cualquier número que elija el plugin para uno nuevo. Vacío para un menú que funciona por sí mismo, como el de un yunque. `station`, una posición en el mundo del jugador, es lo mismo en ese bloque, y se cierra al alejarse de él salvo que `stay` sea 1. `offers`, una lista como la que recibe `menu_set_offers`, es el menú de un comerciante que las vende. |
 | `items` | `bytes` | Con qué empieza un contenedor nuevo o un menú que funciona por sí mismo, como lo da `inventory_read`, o vacío para nada. |
 
 Resultado: `i64`. El número del menú, que `menu_info` tiene cuando está abierto.
@@ -464,3 +464,23 @@ int32_t calcite_v1_item_upgrade(uint64_t ctx, const uint8_t* item_ptr, size_t it
 | `version` | `i32` | La versión de datos de esa versión, como 3700 para 1.20.4. |
 
 Resultado: `bytes`. La pila de objetos como NBT.
+
+## menu_set_offers
+
+Cambia lo que vende el menú de un comerciante, si el plugin lo abrió con `offers`. `unsupported` para cualquier otro.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 348 | 1.21 | server | `world_write` | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_menu_set_offers(uint64_t ctx, uint64_t player, const uint8_t* offers_ptr, size_t offers_len, uint32_t show);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | El jugador. |
+| `offers` | `bytes` | Una lista NBT de ofertas, cada una como se guardan las de un aldeano. |
+| `show` | `bool` | Si el jugador las ve ahora. Lo que paga se comprueba con ellas en cualquier caso. |
+
+Devuelve 0 si la operación se completa correctamente.
