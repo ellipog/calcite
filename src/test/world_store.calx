@@ -5,7 +5,8 @@
 /// empty save, each refusal's line in English in logs/latest.log and in Calcite's console style
 /// in the language the console has as it shows it; an instance's calls holding no key twice, a
 /// delete a call of its own, each record's result its own, and one save a call for an instance
-/// that doesn't batch; and a hot
+/// that doesn't batch; a record whose write to a region file fails still there as it was saved
+/// before, even once another is written to the same file (CAL-2963); and a hot
 /// restart's seal and a stop flushing and closing an instance whose kinds' threads didn't all
 /// start, or weren't all handed a store.
 module test.world_store
@@ -20,7 +21,9 @@ import server.entity_io.{EntityJobs}
 import server.i18n.{Locale}
 import server.log.{Entry, styled_in}
 import server.paint.{Colors}
-import std.fs.{is_dir, list, read, remove_dir_all, temp_dir, write}
+import std.c.{CLibrary}
+import std.env.{os}
+import std.fs.{is_dir, list, metadata, read, read_part, remove_dir_all, temp_dir, try_lock, write}
 import std.net.{Event, Net}
 import std.time.{Timestamp}
 import storage.chunk.{ChunkFormat}
@@ -288,6 +291,76 @@ fn hollow_saves(dir: String) {
 
 fn kinds_each() -> List<RecordKind> {
     return [RecordKind.Chunk, RecordKind.Entities, RecordKind.Poi]
+}
+
+// --- A region file that can't be written ---
+
+// `records` written while the region file at `path` can't be: on Windows another handle has it locked,
+// and on Linux no file may grow more than a little past its size, as on a disk that gets full.
+fn written_in_vain(store: mut RecordStore, path: String, records: List<(ChunkPos, List<u8>?)>, owned: bool, what: String) {
+    var lines = List<Entry>()
+    var got = WriteFailures()
+    if os() == "windows" {
+        let lock = try_lock(path.copy(), read_part(path.copy(), 0, 4)!)! else panic("{what}: not locked")
+        got = put(mut store, records, owned, mut lines)
+        lock.release()!
+    } else {
+        let room = metadata(path.copy())!.size + 5000
+        unsafe {
+            let libc = CLibrary.open("libc.so.6")!
+            let signal = libc.symbol("signal").to_fn<extern "C" fn(i32, usize) -> usize>()
+            let getrlimit = libc.symbol("getrlimit").to_fn<extern "C" fn(i32, *u64) -> i32>()
+            let setrlimit = libc.symbol("setrlimit").to_fn<extern "C" fn(i32, *const u64) -> i32>()
+            // SIGXFSZ ignored, so a write past RLIMIT_FSIZE fails and doesn't end the test.
+            let before = signal(25, 1)
+            var had: List<u64> = [0, 0]
+            check(getrlimit(1, had.as_mut_ptr()) == 0, "{what}: the limit wasn't read")
+            let small: List<u64> = [room, had[1]]
+            check(setrlimit(1, small.as_ptr()) == 0, "{what}: the limit wasn't set")
+            got = put(mut store, records, owned, mut lines)
+            check(setrlimit(1, had.as_ptr()) == 0, "{what}: the limit wasn't put back")
+            _ = signal(25, before)
+            libc.close()
+        }
+    }
+    check(got.failed.len() == records.len(), "{what}: {got.failed.len()} of {records.len()} failed")
+}
+
+fn put(store: mut RecordStore, records: List<(ChunkPos, List<u8>?)>, owned: bool, lines: mut List<Entry>) -> WriteFailures {
+    if owned {
+        return store.write_owned(records.copy(), 1700000001, mut lines)
+    }
+    return store.write(records, 1700000001, mut lines)
+}
+
+// Two records in one region file. A write of the first fails, one of the second works, and the first
+// is still there as it was saved before, until it's written again.
+fn older_save_kept(dir: String) {
+    let a = ChunkPos { x: 3, z: 4 }
+    let b = ChunkPos { x: 5, z: 4 }
+    for kind in kinds_each() {
+        for owned in [false, true] {
+            let what = "{kind}, owned {owned}"
+            let folder = "{dir}/kept-{kind}-{owned}"
+            let path = "{folder}/r.0.0.mca"
+            var lines = List<Entry>()
+            var store = RecordStore.anvil(StoreId.of_folder(folder.copy()), kind, folder.copy(), false)
+            all_written(put(mut store, [(a, some(bytes(a, 300, 1))), (b, some(bytes(b, 300, 2)))], owned, mut lines), "{what}: the first saves")
+            written_in_vain(mut store, path.copy(), [(a, some(bytes(a, 9000, 3)))], owned, what.copy())
+            reads_as(mut store, a, some(root(a, 300, 1)), "{what}: the failed one, after")
+            all_written(put(mut store, [(b, some(bytes(b, 700, 4)))], owned, mut lines), "{what}: the other one")
+            reads_as(mut store, a, some(root(a, 300, 1)), "{what}: the failed one, with the other written")
+            reads_as(mut store, b, some(root(b, 700, 4)), "{what}: the other one")
+            all_written(put(mut store, [(a, some(bytes(a, 9000, 3)))], owned, mut lines), "{what}: the failed one again")
+            check(store.sync() == none, "{what}: synced")
+            check(store.close() == none, "{what}: closed")
+            check(lines.is_empty(), "{what}: lines")
+            var again = RecordStore.anvil(StoreId.of_folder(folder.copy()), kind, folder.copy(), false)
+            reads_as(mut again, a, some(root(a, 9000, 3)), "{what}: the failed one, from the disk")
+            reads_as(mut again, b, some(root(b, 700, 4)), "{what}: the other one, from the disk")
+            check(again.close() == none, "{what}: closed again")
+        }
+    }
 }
 
 // --- An instance ---
@@ -887,6 +960,7 @@ pub fn main() {
     anvil_writes_as_before(dir.copy())
     deletes_only_entities(dir.copy())
     hollow_saves(dir.copy())
+    older_save_kept(dir.copy())
     instance_lifetime()
     instance_that_wont_open()
     language_changed(dir.copy())
