@@ -1446,7 +1446,7 @@ Um jogador pegou o que uma fornalha fez e recebe a experiência por isso. Vem um
 | `world` | [`handle:world`](README.md#handles) | não | O mundo. |
 | `pos` | `block_pos` | não | A fornalha. |
 | `recipe` | `str` | não | O ID da receita. |
-| `item` | `item` | não | O que a receita faz, tantos quantos foram pegos. |
+| `item` | `item` | não | O que foi pego, tudo. |
 | `amount` | `i32` | não | Quantos foram pegos. |
 | `xp` | `i32` | sim | A experiência. |
 

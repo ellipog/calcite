@@ -1446,7 +1446,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | `world` | [`handle:world`](README.md#handles) | 否 | 世界。 |
 | `pos` | `block_pos` | 否 | 熔炉。 |
 | `recipe` | `str` | 否 | 配方的 ID。 |
-| `item` | `item` | 否 | 配方做出的物品，数量为取走的数量。 |
+| `item` | `item` | 否 | 取走的全部物品。 |
 | `amount` | `i32` | 否 | 取走了多少个。 |
 | `xp` | `i32` | 是 | 经验。 |
 

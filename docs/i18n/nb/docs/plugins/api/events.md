@@ -1446,7 +1446,7 @@ En spiller tok det en ovn har laget, og får erfaringen for det. Den kommer én 
 | `world` | [`handle:world`](README.md#handles) | nei | Verdenen. |
 | `pos` | `block_pos` | nei | Ovnen. |
 | `recipe` | `str` | nei | ID-en til oppskriften. |
-| `item` | `item` | nei | Det oppskriften lager, så mange som ble tatt. |
+| `item` | `item` | nei | Det som ble tatt, alt sammen. |
 | `amount` | `i32` | nei | Hvor mange som ble tatt. |
 | `xp` | `i32` | ja | Erfaringen. |
 

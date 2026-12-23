@@ -1446,7 +1446,7 @@ Un jugador tomó lo que hizo un horno y recibe la experiencia por ello. Llega un
 | `world` | [`handle:world`](README.md#handles) | no | El mundo. |
 | `pos` | `block_pos` | no | El horno. |
 | `recipe` | `str` | no | El ID de la receta. |
-| `item` | `item` | no | Lo que hace la receta, tantos como se tomaron. |
+| `item` | `item` | no | Lo que se tomó, todo. |
 | `amount` | `i32` | no | Cuántos se tomaron. |
 | `xp` | `i32` | sí | La experiencia. |
 

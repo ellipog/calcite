@@ -1446,7 +1446,7 @@ A player took what a furnace made, and gets the experience for it. It comes once
 | `world` | [`handle:world`](README.md#handles) | no | The world. |
 | `pos` | `block_pos` | no | The furnace. |
 | `recipe` | `str` | no | The recipe's ID. |
-| `item` | `item` | no | What the recipe makes, as many as were taken. |
+| `item` | `item` | no | What was taken, all of it. |
 | `amount` | `i32` | no | How many were taken. |
 | `xp` | `i32` | yes | The experience. |
 

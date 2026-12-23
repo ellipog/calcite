@@ -1446,7 +1446,7 @@ En spelare tog det en ugn har gjort och får erfarenheten för det. Den kommer e
 | `world` | [`handle:world`](README.md#handles) | nej | Världen. |
 | `pos` | `block_pos` | nej | Ugnen. |
 | `recipe` | `str` | nej | Receptets ID. |
-| `item` | `item` | nej | Vad receptet ger, så många som togs. |
+| `item` | `item` | nej | Det som togs, allt. |
 | `amount` | `i32` | nej | Hur många som togs. |
 | `xp` | `i32` | ja | Erfarenheten. |
 

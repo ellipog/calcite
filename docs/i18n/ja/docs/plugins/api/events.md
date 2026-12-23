@@ -1446,7 +1446,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `world` | [`handle:world`](README.md#handles) | いいえ | ワールド。 |
 | `pos` | `block_pos` | いいえ | かまど。 |
 | `recipe` | `str` | いいえ | レシピのID。 |
-| `item` | `item` | いいえ | レシピでできるもの。取り出した数だけあります。 |
+| `item` | `item` | いいえ | 取り出したもの全部。 |
 | `amount` | `i32` | いいえ | 取り出した数。 |
 | `xp` | `i32` | はい | 経験値。 |
 
