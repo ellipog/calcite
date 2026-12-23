@@ -388,7 +388,7 @@ The server handles up to 32 requested breaks per tick across all players, includ
 
 Starting next tick, call `poll_breaks(ctx, ticket, offset)` in a region or globally, or read `break_batch_result` directly. Start `offset` at zero. Each page has up to 64 settled `results` in submission order. Count only `mined` as success, but advance by `results.len()` including failures. On an empty page, keep the same offset and wait until the next tick. Stop when `complete()` is true, meaning the page ends at `count`, the total number submitted. Tickets belong to the plugin instance and expire 200 ticks after completion. A reload or an expired ticket can give `not_found`. Never retry a break just because its result is missing.
 
-`"inventory_click"` runs on the client's budget. Cancelling it resends the menu and cursor without applying the click. Its inventory is a read-only snapshot in menu slot order, valid only in that handler. `slot` is -999 for a click outside the window, and `carried` is the stack on the cursor, missing when there is none.
+`"inventory_click"` runs on the client's budget. Cancelling it leaves everything where it was. The client has moved the items already, so the server sends back each slot the client says it changed, and the cursor, or the whole menu when the click's state ID is an old one. Its inventory is a read-only snapshot in menu slot order, valid only in that handler. `slot` is -999 for a click outside the window, and `carried` is the stack on the cursor, missing when there is none.
 
 `"player_attack_entity"` fires before a player's own hit on any entity they can reach, including players, item frames, armor stands and vehicles. It doesn't fire for projectiles.
 

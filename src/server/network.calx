@@ -646,6 +646,9 @@ pub const READ_TIMEOUT_NS: u64 = 30000000000
 /// logins still waiting at the server's door.
 const EXTRA_CLIENTS: usize = 256
 
+/// The off hand's slot in a player's inventory menu.
+const OFF_HAND_SLOT: usize = 45
+
 /// How many ticks a login may take before it's closed, as vanilla's `MAX_TICKS_BEFORE_LOGIN`.
 pub const MAX_LOGIN_TICKS: i32 = 600
 
@@ -49526,17 +49529,20 @@ impl Network {
             let menu = menu_identity(con)
             let cancelled = self.inventory_click_cancelled(mut con, slot, i32(c.button), input, contents)
             if menu_identity(con) != menu or con.closing or con.gone { return true }
-            if cancelled or not player_alive(con) or con.player.awaiting or con.player.mode == GameType.Spectator {
+            if not player_alive(con) or con.player.awaiting or con.player.mode == GameType.Spectator {
                 con.player.menu.reset_quickcraft()
                 self.send_inventory(mut con)
+                return true
+            }
+            if cancelled {
+                self.click_stopped(mut con, c, click, resync)
                 return true
             }
         }
         var left: (bool, Tag?) = (false, none)
         if not self.drag_allowed(mut con, slot, i32(c.button), input, mut left) {
             if con.player.container == none {
-                con.player.menu.reset_quickcraft()
-                self.send_inventory(mut con)
+                self.click_stopped(mut con, c, click, resync)
             }
             return true
         }
@@ -49611,6 +49617,43 @@ impl Network {
         }
         if receipts.len() != 0 { self.completed_crafts(mut con, fx, receipts, 2, i32(c.button), input) }
         return true
+    }
+
+    // After a click a plugin stopped (CAL-2835). Nothing in the menu moved, and the client's put right
+    // where it thinks something did, as after any other click: each slot it says it changed, then the
+    // cursor, or all of it where `resync` says its click was from an older state of the menu. A swap
+    // with the off hand changes that in the client too, which a container's menu has no slot for, so
+    // it can't say so and is always told.
+    fn click_stopped(mut self, con: mut Connection, c: ServerboundContainerClick, click: Click, resync: bool) {
+        let menu_open = con.player.container != none
+        if let open = mut con.player.container {
+            open.menu.reset_quickcraft()
+            for i in 0..click.slots.len() {
+                open.menu.receive(click.slots[i], click.stacks[i])
+            }
+            open.menu.receive_carried(click.carried)
+        } else {
+            con.player.menu.reset_quickcraft()
+            for i in 0..click.slots.len() {
+                con.player.menu.receive(click.slots[i], click.stacks[i])
+            }
+            con.player.menu.receive_carried(click.carried)
+        }
+        if not resync {
+            self.broadcast_menu(mut con)
+        } else if menu_open {
+            self.listen_container(mut con)
+            self.send_container(mut con)
+        } else {
+            self.broadcast_full(mut con)
+        }
+        if menu_open and c.input == SWAP and c.button == 40i8 {
+            let held = con.player.inventory.menu_slot(OFF_HAND_SLOT)
+            let sent = self.viewer_stack(con, held)
+            con.player.menu_state = (con.player.menu_state + 1) & 32767
+            let state = con.player.menu_state
+            self.send(mut con, ClientboundContainerSetSlot { container_id: 0, state_id: state, slot: i16.wrap(OFF_HAND_SLOT), stack: sent }, State.Play)
+        }
     }
 
     // `doCloseContainer`, as `handleContainerClose` runs it whatever container the client names:
@@ -51842,7 +51885,12 @@ impl Network {
             // A handler can move the viewer or change the block without
             // replacing the window. Recheck reach before moving any stacks.
             if not self.container_valid(con) { return true }
-            if not player_alive(con) or con.player.awaiting or con.player.mode == GameType.Spectator { cancelled = true }
+            let able = player_alive(con) and not con.player.awaiting and con.player.mode != GameType.Spectator
+            if cancelled and able and not virtual_menu {
+                self.click_stopped(mut con, c, click, c.state_id != shown)
+                return true
+            }
+            if not able { cancelled = true }
         }
         if valid and not cancelled {
             if let view = menu_view {
@@ -51871,11 +51919,10 @@ impl Network {
         var left: (bool, Tag?) = (false, none)
         if not self.drag_allowed(mut con, slot, i32(c.button), input, mut left) {
             var is_same = false
-            if let open = mut con.player.container {
+            if let open = con.player.container {
                 is_same = open.id == id
-                if is_same { open.menu.reset_quickcraft() }
             }
-            if is_same { self.send_container(mut con) }
+            if is_same { self.click_stopped(mut con, c, click, c.state_id != shown) }
             return true
         }
         let who = clicker(con)
