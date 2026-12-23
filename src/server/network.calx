@@ -67,7 +67,7 @@ import plugin.loader.{Driver, Entry as PluginEntry, PluginHost, Problem as Plugi
 import plugin.bundle.{Artifact}
 import plugin.block_views.{BlockView}
 import plugin.capabilities.{Budgets}
-import plugin.service_host.{Departures, OwnWorld, ServerFacts, Snapshot as PluginSnapshot}
+import plugin.service_host.{Departures, OwnWorld, ServerFacts, Snapshot as PluginSnapshot, TypedLine}
 import plugin.permissions.{Answer as PermissionAnswer}
 import plugin.async_io.{Completion as PluginCompletion}
 import plugin.manifest.{Manifest}
@@ -15351,18 +15351,38 @@ impl Network {
             self.run_console_input(line.copy())
         }
         let typed = if let d = mut self.driver.value { d.host.take_typed_commands() } else { [] }
-        for (player, line) in typed { self.run_as_player(player, line) }
+        for t in typed { self.run_as_player(t) }
     }
 
-    // A command a plugin runs as a player (`player_run_command`), unless they're gone by now.
-    fn run_as_player(mut self, player: u64, line: String) {
-        let slot = self.plugin_slot(player) else return
-        let input = if line.starts_with("/") { line[1..].copy() } else { line.copy() }
+    // A command a plugin runs as a player (`player_run_command`), unless they're gone by now. They have
+    // what they had as the plugin asked: one that gives a player a permission or an operator's rights for
+    // one command has taken them back by now (D2592).
+    fn run_as_player(mut self, typed: TypedLine) {
+        let slot = self.plugin_slot(typed.player) else return
+        let input = if typed.line.starts_with("/") { typed.line[1..].copy() } else { typed.line.copy() }
         self.task_begun()
+        // What they may run is worked out from these, so they come before anything looks at the line.
+        if typed.as_operator { self.lend_level(slot, true) }
+        let before = if let d = mut self.driver.value { d.host.give_permissions(typed.plugin, typed.player, typed.given.copy()) } else { Map<String, bool>() }
         if self.unsigned_command_allowed(slot, input) {
             if let source = self.player_source(slot) { self.run_command(source, input, []) }
         }
+        if let d = mut self.driver.value { _ = d.host.give_permissions(typed.plugin, typed.player, before) }
+        if typed.as_operator { self.lend_level(slot, false) }
         self.task_ended()
+    }
+
+    // Has the player in `slot` be an operator of the server's own level for one command, or no more.
+    fn lend_level(mut self, slot: usize, on: bool) {
+        var con = self.take_conn(slot) else return
+        if on {
+            con.player.level = con.player.level.max(self.access.op_level)
+            if let d = mut self.driver.value { d.host.authority_changed() }
+        } else {
+            let id = player_id(con)
+            self.refresh_authority(mut con, id)
+        }
+        self.put_conn(slot, con)
     }
 
     fn run_console_input(mut self, input: own String) {
@@ -36283,7 +36303,7 @@ impl Network {
                 }
                 con.command_access = none
                 let had = con.command_grants.copy()
-                con.command_grants = Decisions { ready: true, level: level }.grants(self.driver.value!.host, self.plugin_commands!.permissions())
+                con.command_grants = Decisions { ready: true, level: level }.grants(self.driver.value!.host, self.plugin_commands!.permissions(), player)
                 // Another player's rights changed, and theirs are as they were (CAL-2839).
                 if alike and had == con.command_grants { return }
                 let allowed = self.plugin_commands!.packet_for(level, con.command_grants)
@@ -36362,7 +36382,7 @@ impl Network {
                     let branches = command_roots(self.commands!.tree, self.commands!.types, input, suggesting)
                     access.current.resolve(mut d.host, subject, self.permission_paths!, branches, polling)
                     if let merged = self.plugin_commands {
-                        con.command_grants = access.current.grants(d.host, merged.permissions())
+                        con.command_grants = access.current.grants(d.host, merged.permissions(), player)
                     }
                 }
                 if stale or force or attempt == none {
@@ -36380,7 +36400,7 @@ impl Network {
         let access = projection else return
         var t = if let merged = self.plugin_commands { merged.tree.copy() } else { full_tree_for(features) }
         if let merged = self.plugin_commands {
-            merged.project(mut t, access.grants(self.driver.value!.host, merged.permissions()))
+            merged.project(mut t, access.grants(self.driver.value!.host, merged.permissions(), player))
         }
         access.apply(mut t)
         let told = self.commands_told(mut con, command_packet(t, level))

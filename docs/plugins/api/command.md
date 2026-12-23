@@ -102,7 +102,7 @@ Returns 0 on success.
 
 ## player_run_command
 
-Runs a command as a player, with what they may do, at the barrier. It's as if they had typed it, but `command_preprocess` isn't fired. One that signs its message, such as `/msg`, isn't run on a server that enforces signatures.
+Runs a command as a player, with what they may do, at the barrier. It's as if they had typed it, but `command_preprocess` isn't fired. One that signs its message, such as `/msg`, isn't run on a server that enforces signatures. The player has what `player_set_permissions` and the operators' list gave them when it was asked for, also if the same call takes that back.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |

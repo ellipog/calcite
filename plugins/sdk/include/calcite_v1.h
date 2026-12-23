@@ -3049,7 +3049,8 @@ CALCITE_V1_IMPORT("command_add") int32_t calcite_v1_command_add(uint64_t ctx, co
 CALCITE_V1_IMPORT("command_remove") int32_t calcite_v1_command_remove(uint64_t ctx, uint64_t command);
 /* Runs a command as a player, with what they may do, at the barrier. It's as if they had typed it,
  * but `command_preprocess` isn't fired. One that signs its message, such as `/msg`, isn't run on a
- * server that enforces signatures. (ID 303)
+ * server that enforces signatures. The player has what `player_set_permissions` and the operators'
+ * list gave them when it was asked for, also if the same call takes that back. (ID 303)
  */
 CALCITE_V1_IMPORT("player_run_command") int32_t calcite_v1_player_run_command(uint64_t ctx, uint64_t player, const uint8_t* line_ptr, size_t line_len);
 /* Opens a custom payload channel in play, at any time, once the call is over. Unlike one from

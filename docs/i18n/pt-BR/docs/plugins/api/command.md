@@ -102,7 +102,7 @@ Retorna 0 se a operação for bem-sucedida.
 
 ## player_run_command
 
-Executa um comando como um jogador, com as permissões dele, na barreira. É como se ele o tivesse digitado, mas `command_preprocess` não é disparado. Um que assina a mensagem, como `/msg`, não é executado em um servidor que exige assinaturas.
+Executa um comando como um jogador, com as permissões dele, na barreira. É como se ele o tivesse digitado, mas `command_preprocess` não é disparado. Um que assina a mensagem, como `/msg`, não é executado em um servidor que exige assinaturas. O jogador tem o que `player_set_permissions` e a lista de operadores lhe davam quando foi pedido, mesmo que a mesma chamada retire isso.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |

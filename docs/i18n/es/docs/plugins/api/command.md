@@ -102,7 +102,7 @@ Devuelve 0 si la operación se completa correctamente.
 
 ## player_run_command
 
-Ejecuta un comando como un jugador, con sus permisos, en la barrera. Es como si lo hubiera escrito, pero no se dispara `command_preprocess`. Uno que firma su mensaje, como `/msg`, no se ejecuta en un servidor que exige firmas.
+Ejecuta un comando como un jugador, con sus permisos, en la barrera. Es como si lo hubiera escrito, pero no se dispara `command_preprocess`. Uno que firma su mensaje, como `/msg`, no se ejecuta en un servidor que exige firmas. El jugador tiene lo que `player_set_permissions` y la lista de operadores le daban cuando se pidió, aunque la misma llamada lo retire.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |

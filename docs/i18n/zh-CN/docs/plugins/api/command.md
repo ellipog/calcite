@@ -102,7 +102,7 @@ int32_t calcite_v1_command_remove(uint64_t ctx, uint64_t command);
 
 ## player_run_command
 
-在屏障处以玩家身份、按其权限执行命令。效果如同玩家亲自输入，但不会触发 `command_preprocess`。对消息签名的命令（例如 `/msg`）在强制签名的服务器上不会执行。
+在屏障处以玩家身份、按其权限执行命令。效果如同玩家亲自输入，但不会触发 `command_preprocess`。对消息签名的命令（例如 `/msg`）在强制签名的服务器上不会执行。玩家拥有请求时 `player_set_permissions` 和管理员名单所给予的权限，即使同一次调用随后将其收回。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |

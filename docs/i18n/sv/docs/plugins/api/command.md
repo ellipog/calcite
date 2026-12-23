@@ -102,7 +102,7 @@ Returnerar 0 vid framgång.
 
 ## player_run_command
 
-Kör ett kommando som en spelare, med det spelaren får göra, vid barriären. Det är som om spelaren hade skrivit det, men `command_preprocess` utlöses inte. Ett kommando som signerar sitt meddelande, till exempel `/msg`, körs inte på en server som kräver signaturer.
+Kör ett kommando som en spelare, med det spelaren får göra, vid barriären. Det är som om spelaren hade skrivit det, men `command_preprocess` utlöses inte. Ett kommando som signerar sitt meddelande, till exempel `/msg`, körs inte på en server som kräver signaturer. Spelaren har det som `player_set_permissions` och operatörslistan gav när kommandot begärdes, även om samma anrop tar tillbaka det.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
