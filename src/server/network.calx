@@ -2961,6 +2961,15 @@ fn entities_address(es: LevelEntities) -> u64 {
     return unsafe { u64(addr_of(es).addr()) }
 }
 
+// Where the entities are that the `NavigationNotice` at `addr` has, for `level_entities_at`.
+fn notice_entities(addr: u64) -> u64 {
+    let cell: [u64; 1] = [addr]
+    let notice = unsafe { cell.as_ptr().cast<*NavigationNotice>().read().to_box() }
+    let at = entities_address(notice.value.entities)
+    unsafe { _ = notice.into_ptr() }
+    return at
+}
+
 // The network at `addr`, borrowed where it is, as `level_entities_at` borrows.
 unsafe fn network_at(addr: u64) -> Box<Network> {
     let cell: [u64; 1] = [addr]
@@ -3393,25 +3402,28 @@ impl TurnEntities {
     }
 }
 
-/// The players as a plugin's handler reads them when it's asked about something in the middle of a
-/// turn (CAL-2822), of the network at `network`: one's inventory and NBT are made as it asks for
-/// them, from the player as they are then. No worker runs a mob's turn while plugins listen, so
-/// that's the same on any number of them. An inventory has the stacks handlers asked before put in
-/// it, `put`, which are given to the player only later, but the NBT doesn't. Nor has it anything of
-/// the level's entities, as they may be out: what they ride and their ender pearls.
-struct TurnPlayers {
+/// The players as plugins' calls read them (CAL-2822), of the network at `network`: one's inventory
+/// and NBT are made as a call asks for them, from the player as they are then. All such calls are made
+/// on the server's thread, so that's the same on any number of workers. An inventory has the stacks
+/// calls before put in it, `put`, which are given to the player only later, but the NBT doesn't. Where
+/// a call is made in the middle of a mob's turn, `alone`, the NBT has nothing of the level's entities
+/// either, as they may be out: what they ride and their ender pearls. `leaving` is a player who's going
+/// and can be read all the same.
+struct PlayersNow {
     network: u64
     put: List<InventoryChange>
+    alone: bool = false
+    leaving: u64? = none
 }
 
-impl LentPlayers for TurnPlayers {
+impl LentPlayers for PlayersNow {
     fn nbt(self, player: u64) -> Tag? {
         let network = unsafe { network_at(self.network) }
         var tag: Tag? = none
-        let at = network.value.conn_of(player)
+        let at = network.value.conn_of(player, some(player))
         if at != 0 {
             let con = unsafe { conn_at(at) }
-            tag = some(network.value.player_data_of(con.value, alone: true))
+            tag = some(network.value.player_data_of(con.value, alone: self.alone))
             unsafe { _ = con.into_ptr() }
         }
         unsafe { _ = network.into_ptr() }
@@ -3421,12 +3433,14 @@ impl LentPlayers for TurnPlayers {
     fn items(self, player: u64) -> PlayerItems? {
         let network = unsafe { network_at(self.network) }
         var items: PlayerItems? = none
-        let at = network.value.conn_of(player)
+        let at = network.value.conn_of(player, self.leaving)
         if at != 0 {
             let con = unsafe { conn_at(at) }
-            var seen = seen_items(con.value)
-            put_stacks(self.put, mut seen)
-            items = some(seen)
+            if not con.value.player.removed {
+                var seen = seen_items(con.value)
+                put_stacks(self.put, mut seen)
+                items = some(seen)
+            }
             unsafe { _ = con.into_ptr() }
         }
         unsafe { _ = network.into_ptr() }
@@ -3436,17 +3450,19 @@ impl LentPlayers for TurnPlayers {
     fn stack(self, player: u64, slot: u32) -> (bool, Tag?) {
         let network = unsafe { network_at(self.network) }
         var held: Tag? = none
-        let at = network.value.conn_of(player)
-        if at != 0 and slot < PLAYER_SLOTS {
+        var here = false
+        let at = network.value.conn_of(player, self.leaving)
+        if at != 0 {
             let con = unsafe { conn_at(at) }
-            held = con.value.player.inventory.slot(player_slot_id(slot), con.value.player.selected)
+            here = not con.value.player.removed
+            if slot < PLAYER_SLOTS { held = con.value.player.inventory.slot(player_slot_id(slot), con.value.player.selected) }
             unsafe { _ = con.into_ptr() }
         }
         unsafe { _ = network.into_ptr() }
         for change in self.put {
             if change.player == player and change.slot == slot { held = change.stack.copy() }
         }
-        return (at != 0, held)
+        return (here, held)
     }
 }
 
@@ -3505,12 +3521,20 @@ fn unbind_whole(host: mut PluginHost) -> EntityDraws? {
     host.bindings.worlds = none
     host.bindings.levels = none
     host.bindings.region_entities = none
-    host.bindings.inventories = none
+    take_players(mut host)
     host.bindings.profiles = none
     host.bindings.conn_snapshots = none
     return host.bindings.draws.take()
 }
 
+// Takes back what `lend_players` lent.
+fn take_players(host: mut PluginHost) {
+    host.bindings.inventories = none
+    host.bindings.players = none
+}
+
+// Takes back what a call in the middle of a turn or a step was lent, but the players, which the step
+// may have lent for its own calls too, `take_players`.
 fn unbind_mob_ai(host: mut PluginHost) {
     host.bindings.blocks = none
     host.bindings.levels = none
@@ -3699,7 +3723,7 @@ fn hurt_left(outcome: EventOutcome, amount: f32, push: f64) -> (f32, f64)? {
 // dispatched in the middle of the turn `turn` in the level `d`, which is at the address `here`
 // (CAL-2822): what became of it, none where no one could be asked. Its handlers read the players as
 // `frame` has them, as the tick began, but their inventories and NBT as they are now,
-// `TurnPlayers`, as they do the blocks and the level's other entities, `TurnEntities`, with `by`, what
+// `PlayersNow`, as they do the blocks and the level's other entities, `TurnEntities`, with `by`, what
 // caused a hit. What they ask for waits in the plugin host till the turn ends, `end_goal_turn`.
 fn turn_event(turn: mut GoalTurn, frame: CombatFrame, d: usize, here: u64, mob: u64, victim: Victim, event: u32, fields: own JavaHashMap<String, Tag>, by: u64 = 0) -> EventOutcome? {
     if turn.driver.host.bindings.service_ctx != 0 { return none }
@@ -3742,13 +3766,12 @@ fn turn_event(turn: mut GoalTurn, frame: CombatFrame, d: usize, here: u64, mob: 
     turn.driver.host.bindings.inventories = some(Shared(List<PlayerItems>()))
     var put = turn.driver.host.inventory_changes.copy()
     put.extend(turn.driver.host.kept_inventory.copy())
-    turn.driver.host.bindings.players = some(TurnPlayers { network: turn.network, put: put })
+    turn.driver.host.bindings.players = some(PlayersNow { network: turn.network, put: put, alone: true })
     let client = turn.driver.host.client
     turn.driver.host.client = 0
     let outcome = turn.driver.host.dispatch_fields(event, SCOPE_REGION, input, some(subject))
     turn.driver.host.client = client
-    turn.driver.host.bindings.inventories = none
-    turn.driver.host.bindings.players = none
+    take_players(mut turn.driver.host)
     turn.driver.host.bindings.region_entities = none
     turn.draws = turn.driver.host.bindings.draws.take()
     unbind_mob_ai(mut turn.driver.host)
@@ -3882,14 +3905,16 @@ struct RuleFrame {
 /// turn or hurt has it in, which `lend_goal_turn` points the callers at right after the driver
 /// goes in and `end_goal_turn` points them back from right after it comes out. `loan` is how many
 /// times a turn had taken the driver or given it back as the caller was pointed, which the count
-/// at `loans` must still be for `at` to be where the driver is. `seed` is the world's seed. The
-/// level hands each call the address it asks from, which the call's block reads read through, and
-/// its game time, which with the seed seeds the call.
+/// at `loans` must still be for `at` to be where the driver is. `network` is where the network is,
+/// for what its events' handlers read of players. `seed` is the world's seed. The level hands each
+/// call the address it asks from, which the call's block reads read through, and its game time,
+/// which with the seed seeds the call.
 struct RuleCaller {
     at: u64
     turn: bool
     loans: u64
     loan: u64
+    network: u64
     d: usize
     levels: LentLevels
     frame: RuleFrame
@@ -3902,6 +3927,12 @@ impl RuleCaller {
         var levels = self.levels
         levels.active = some((self.d, here))
         return levels
+    }
+
+    // The players whose NBT an event's handlers in the server scope may read. None here may read an
+    // inventory, so what's been put in those doesn't matter (CAL-2911).
+    fn players(self) -> PlayersNow {
+        return PlayersNow { network: self.network, put: List<InventoryChange>(), alone: self.turn }
     }
 }
 
@@ -3976,10 +4007,14 @@ fn dispatch_block_physics(dr: mut Driver, c: RuleCaller, here: u64, pos: BlockPo
     dr.host.bindings.online = some(c.frame.directory.copy())
     dr.host.bindings.conn_snapshots = some(c.frame.conn_snapshots.copy())
     dr.host.bindings.profiles = some(c.frame.profiles.copy())
+    // A piston's step has lent its own calls the players already, and calls it again after this.
+    let lent = dr.host.bindings.players != none
+    if not lent { dr.host.bindings.players = some(c.players()) }
     let client = dr.host.client
     dr.host.client = 0
     let outcome = dr.host.dispatch_fields(EVENT_BLOCK_PHYSICS, SCOPE_REGION, input)
     dr.host.client = client
+    if not lent { dr.host.bindings.players = none }
     unbind_mob_ai(mut dr.host)
     return outcome.cancelled
 }
@@ -4004,10 +4039,14 @@ fn dispatch_redstone_change(dr: mut Driver, c: RuleCaller, here: u64, pos: Block
     dr.host.bindings.online = some(c.frame.directory.copy())
     dr.host.bindings.conn_snapshots = some(c.frame.conn_snapshots.copy())
     dr.host.bindings.profiles = some(c.frame.profiles.copy())
+    // A piston's step has lent its own calls the players already, and calls it again after this.
+    let lent = dr.host.bindings.players != none
+    if not lent { dr.host.bindings.players = some(c.players()) }
     let client = dr.host.client
     dr.host.client = 0
     let outcome = dr.host.dispatch_fields(EVENT_REDSTONE_CHANGE, SCOPE_REGION, input)
     dr.host.client = client
+    if not lent { dr.host.bindings.players = none }
     unbind_mob_ai(mut dr.host)
     let edited = outcome.fields else return proposed
     let Tag.Int(power) = edited["new_power"] else return proposed
@@ -16863,13 +16902,11 @@ impl Network {
         let dimension = self.world.dims[d].id.to_string()
         var ridden: (f64, f64)? = none
         if let v = con.player.vehicle {
-            if d < self.entities.len() and not alone {
-                if let cx_eb_11403 = self.entities[d] {
-                    let es = cx_eb_11403.value else panic("empty es")
-                    if let (vx, _, vz) = es.list.place(v) {
-                        ridden = some((vx, vz))
-                    }
-                }
+            let at = if alone { 0u64 } else { self.entities_from(d) }
+            if at != 0 {
+                let es = unsafe { level_entities_at(at) }
+                if let (vx, _, vz) = es.value.list.place(v) { ridden = some((vx, vz)) }
+                unsafe { _ = es.into_ptr() }
             }
         }
         var book: Tag? = none
@@ -16878,6 +16915,18 @@ impl Network {
         }
         if alone { return player_tag(con.player, id, dimension, none, none, book, List<Tag>()) }
         return player_tag(con.player, id, dimension, ridden, self.saved_root_vehicle(con), book, self.saved_pearls(con))
+    }
+
+    // Where the entities of the level `d` are, for `level_entities_at`: in `entities`, or with the
+    // level while it writes blocks, `NavigationNotice`; 0 where they're out (CAL-2911).
+    fn entities_from(self, d: usize) -> u64 {
+        if d >= self.entities.len() { return 0 }
+        if let held = self.entities[d] {
+            let es = held.value else panic("empty es")
+            return entities_address(es)
+        }
+        if let (at, _) = self.levels[d].navigation_notice { return notice_entities(at) }
+        return 0
     }
 
     fn player_save_snap(self, con: Connection, id: Uuid) -> PlayerSaveSnap {
@@ -23621,7 +23670,9 @@ impl Network {
             ok(s) => s,
             err(_) => return,
         }
+        self.out_conns.push(conn_address(con))
         _ = self.write_block(d, x, y, z, shrieking, 2)
+        _ = self.out_conns.pop()
         self.levels[d].schedule_block_tick(f.block(state), x, y, z, 90, 0)
         self.levels[d].level_event(SHRIEKER_SHRIEKS, x, y, z, 0)
         match post(f, mut self.levels[d], String("minecraft:shriek"), f64(x) + 0.5, f64(y) + 0.5, f64(z) + 0.5, event_source_of(con), none) {
@@ -37041,8 +37092,7 @@ impl Network {
         self.send_bytes(mut con, packet)
     }
 
-    // `nbt` is whether a regional one has the players' NBT, which claims' calls can't read.
-    fn player_directory(mut self, slots: List<usize>, joins: bool, joined: mut List<usize>, regional: bool = false, leaving: usize? = none, nbt: bool = true) -> (Shared<List<OnlinePlayer>>, Shared<Owners>?) {
+    fn player_directory(mut self, slots: List<usize>, joins: bool, joined: mut List<usize>, regional: bool = false, leaving: usize? = none) -> (Shared<List<OnlinePlayer>>, Shared<Owners>?) {
         var online = List<OnlinePlayer>()
         var online_slots = List<usize>()
         // Each joining player's callback is due where its own event has a listener (D2336).
@@ -37127,7 +37177,6 @@ impl Network {
                     }
                 }
                 online[i].merchant = self.plugin_merchant(online_slots[i])
-                if nbt { online[i].nbt = some(Shared(self.player_data_tag(online_slots[i]))) }
             }
             snapshot = some(Shared(Owners.of_layout(layout.value, placed)))
         }
@@ -37260,7 +37309,7 @@ impl Network {
         let (directory, owners) = self.player_directory(slots, false, mut joined, true)
         let worlds = Shared(self.plugin_worlds())
         let entities = self.lend_region_entities(worlds.copy(), owners.copy())
-        self.bind_player_inventories(directory.value)
+        self.lend_players()
         return some(WholeLoan {
             online: some(directory), owners: owners, worlds: some(worlds), levels: some(LentLevels.of(self.levels)), entities: some(entities),
             draws: some(self.lend_draws()), profiles: some(self.users.profiles_snapshot(self.clock.unix_ms)), conn_snapshots: some(Shared(self.all_conn_snapshots())),
@@ -37322,7 +37371,7 @@ impl Network {
         // A call in the server scope reads as much in every phase as a region's does in its own.
         let whole = self.whole_world()
         let (directory, placed) = self.player_directory(slots, joins, mut joined, regional or whole)
-        if regional or whole or not joined.is_empty() { self.bind_player_inventories(directory.value) }
+        if regional or whole or not joined.is_empty() { self.lend_players() }
         let profiles = self.users.profiles_snapshot(self.clock.unix_ms)
         var pending = List<(usize, PlayerChange)>()
         var said = List<(u64, Component)>()
@@ -37398,7 +37447,7 @@ impl Network {
                 d.host.service_clock(self.world.game_time, self.clock.unix_ms)
                 tick_end_events(mut d.host, self.world.game_time)
             }
-            d.host.bindings.inventories = none
+            take_players(mut d.host)
             d.host.bindings.owners = none
             d.host.bindings.region_entities = none
             drawn = d.host.bindings.draws.take()
@@ -37440,7 +37489,7 @@ impl Network {
         var c = self.take_conn(slot) else return false
         for n in 0usize..36 {
             let live = c.player.inventory.slot(i32.wrap(n), c.player.selected)
-            let matches = match (live, plan.before.value[plan.index].slots[n].copy()) {
+            let matches = match (live, plan.before.slots[n].copy()) {
                 (none, none) => true,
                 (some(left), some(right)) => left.java_equals(right),
                 _ => false,
@@ -37497,7 +37546,7 @@ impl Network {
             self.bind_plugin_items()
         } else {
             if world == 0 and not whole { return none }
-            self.bind_player_inventories(directory.value)
+            self.lend_players()
         }
         let anchor = if session != 0 and not suggesting { self.grant_anchor(owner, call.plugin, session) } else { none }
         var grant: InventoryGrant? = none
@@ -37555,7 +37604,7 @@ impl Network {
             d.host.bindings.region_world = 0
             d.host.bindings.region_player = 0
             d.host.bindings.region_entities = none
-            d.host.bindings.inventories = none
+            take_players(mut d.host)
             d.host.bindings.online = none
             d.host.bindings.conn_snapshots = none
             d.host.bindings.profiles = none
@@ -37988,7 +38037,10 @@ impl Network {
         let draws: EntityDraws? = if allow_draws { some(self.lend_draws()) } else { none }
         var drawn: EntityDraws? = none
         var answer: List<u8>? = none
+        // Their NBT alone: a callback may not read inventories.
+        let players = self.players_now()
         if let dr = mut self.driver.value {
+            dr.host.bindings.players = some(players)
             dr.host.bindings.worlds = some(frame.worlds.copy())
             dr.host.bindings.owners = frame.owners.copy()
             dr.host.bindings.profiles = some(frame.profiles.copy())
@@ -38006,6 +38058,7 @@ impl Network {
             if out.fault == none and out.status != none and out.code() >= 0 { answer = some(out.output.copy()) }
             dr.host.bindings.region_entities = none
             drawn = dr.host.bindings.draws.take()
+            dr.host.bindings.players = none
             unbind_mob_ai(mut dr.host)
         }
         self.give_back_draws(drawn)
@@ -38414,22 +38467,10 @@ impl Network {
         if reads == none {
             var joined = List<usize>()
             let slots = self.by_joining()
-            let (online, held) = self.player_directory(slots, false, mut joined, true, nbt: false)
+            let (online, held) = self.player_directory(slots, false, mut joined, true)
             reads = some((online, Shared(self.all_conn_snapshots()), held, Shared(self.plugin_worlds()), self.users.profiles_snapshot(self.clock.unix_ms)))
         }
-        let (players, conn_snaps, owners, worlds, profiles) = reads ?? panic("the players were just read")
-        var directory = players
-        // A plugin granted `whole_world` can read the players' NBT as it hears `block_physics` and
-        // `redstone_change`, which a region's call can't (CAL-3033). The combat frames keep theirs
-        // without: a call about a hit reads it as it is then.
-        if self.whole_world() and (self.plugins_listen(EVENT_BLOCK_PHYSICS) or self.plugins_listen(EVENT_REDSTONE_CHANGE)) {
-            var online = directory.value.copy()
-            for i in 0..online.len() {
-                let slot = self.plugin_slot(online[i].info.player) else continue
-                online[i].nbt = some(Shared(self.player_data_tag(slot)))
-            }
-            directory = Shared(online)
-        }
+        let (directory, conn_snaps, owners, worlds, profiles) = reads ?? panic("the players were just read")
         for d in 0..self.levels.len() {
             let (seen, index) = if let f = combat[d] { (f.mobs.copy(), f.index.copy()) } else { self.mob_frame(d, owners.copy()) }
             self.rule_frames.insert(d, RuleFrame {
@@ -38470,13 +38511,14 @@ impl Network {
         let seed = u64.wrap(self.world.seed)
         let loan = self.rule_loans.value
         let loans = unsafe { u64(addr_of(mut self.rule_loans.value).addr()) }
+        let network = unsafe { u64(addr_of(mut self).addr()) }
         let levels = LentLevels.of(self.levels)
         for d in 0..self.levels.len() {
             if not self.levels[d].rule_claims.on and not self.levels[d].physics_events and not self.levels[d].wire_power_events { continue }
             var framed: RuleFrame? = none
             if let frame = self.rule_frames.find(d) { framed = some(frame.copy()) }
             let frame = framed.take() else continue
-            self.levels[d].rule_calls = some(RuleCaller { at: at, turn: turn, loans: loans, loan: loan, d: d, levels: levels, frame: frame, seed: seed })
+            self.levels[d].rule_calls = some(RuleCaller { at: at, turn: turn, loans: loans, loan: loan, network: network, d: d, levels: levels, frame: frame, seed: seed })
         }
     }
 
@@ -38694,7 +38736,7 @@ impl Network {
         if self.combat_player == none { self.combat_player = some(player_kind()) }
         var joined = List<usize>()
         let slots = self.by_joining()
-        let (directory, owners) = self.player_directory(slots, false, mut joined, true, nbt: false)
+        let (directory, owners) = self.player_directory(slots, false, mut joined, true)
         self.bind_plugin_items()
         let codecs = if let driver = self.driver.value { driver.host.bindings.items.copy() } else { none }
         let conn_snaps = Shared(self.all_conn_snapshots())
@@ -39410,7 +39452,7 @@ impl Network {
         let conn_snaps = Shared(self.all_conn_snapshots())
         let levels = LentLevels.of(self.levels)
         let at = self.driver_at()
-        self.bind_player_inventories(directory.value)
+        self.lend_players()
         let navigation = self.begin_block_navigation(d)
         let ran = self.levels[d].step_block_event_with(checking, observing, |pos: BlockPos, extending: bool, plan: PistonPlan| {
             var driver = unsafe { driver_at(at) }
@@ -39466,7 +39508,7 @@ impl Network {
         self.give_back_draws(some(draws))
         var pending = List<(usize, PlayerChange)>()
         if let dr = mut self.driver.value {
-            dr.host.bindings.inventories = none
+            take_players(mut dr.host)
             pending = dr.host.player_changes.copy()
             dr.host.player_changes.clear()
         }
@@ -39576,7 +39618,7 @@ impl Network {
         let entities = self.lend_region_entities(worlds.copy(), snapshot.copy(), world_handle)
         let draws = self.lend_draws()
         var drawn: EntityDraws? = none
-        self.bind_player_inventories(directory.value, some(leaving))
+        self.lend_players(some(leaving))
         var said = message
         var pending = List<(usize, PlayerChange)>()
         var changed = false
@@ -39609,7 +39651,7 @@ impl Network {
                 }
                 break
             }
-            d.host.bindings.inventories = none
+            take_players(mut d.host)
             d.host.bindings.region_entities = none
             drawn = d.host.bindings.draws.take()
             d.host.bindings.online = none
@@ -39705,7 +39747,7 @@ impl Network {
         // level's list.
         let busy = event == EVENT_ENTITY_DAMAGE and (self.ticking_entities or striker != none)
         var drawn: EntityDraws? = none
-        self.bind_player_inventories(directory.value)
+        self.lend_players()
         var outcome = missed_player_event(event)
         var pending = List<(usize, PlayerChange)>()
         var effect_players = List<(usize, PlayerChange)>()
@@ -39767,7 +39809,7 @@ impl Network {
                 d.host.bindings.levels = none
                 break
             }
-            d.host.bindings.inventories = none
+            take_players(mut d.host)
             // A potion is partway through consuming its stack or distributing
             // a dose. Move effect-apply writes into a dedicated deferred buffer
             // so a nested event (such as container_close on lethal harm) cannot
@@ -39971,7 +40013,7 @@ impl Network {
         let entities = self.lend_region_entities(worlds.copy(), snapshot.copy(), world_handle)
         let draws = self.lend_draws()
         var drawn: EntityDraws? = none
-        self.bind_player_inventories(directory.value)
+        self.lend_players()
         var outcome = EventOutcome { cancelled: event == EVENT_PLAYER_BREAK_CHECK, check_failed: event == EVENT_PLAYER_BREAK_CHECK }
         let conn_snaps = Shared(self.all_conn_snapshots())
         if let d = mut self.driver.value {
@@ -40026,7 +40068,7 @@ impl Network {
                 d.host.bindings.levels = none
                 break
             }
-            d.host.bindings.inventories = none
+            take_players(mut d.host)
         }
         // Queued before the break it fired for goes on, set as the packet ends (CAL-2200, D2372).
         self.give_back_draws(drawn)
@@ -40035,23 +40077,27 @@ impl Network {
         return outcome
     }
 
-    fn bind_player_inventories(mut self, directory: List<OnlinePlayer>, leaving: u64? = none) {
+    // Lends the host's calls the players, `leaving` among them though they're going: their inventories
+    // and NBT are made as a call asks for them, as making everyone's for one event takes far longer than
+    // the event (CAL-2911). `take_players` takes them back.
+    fn lend_players(mut self, leaving: u64? = none) {
         self.bind_plugin_items()
-        var inventories = List<PlayerItems>()
-        for p in directory {
-            if p.removed { continue }
-            let slot = self.plugin_slot(p.info.player, leaving) else continue
-            let cx_cb_28126 = self.connections[slot] else continue
-            let c = cx_cb_28126.value else panic("empty conn")
-            inventories.push(seen_items(c))
-        }
+        let players = self.players_now(leaving)
         if let d = mut self.driver.value {
-            for items in mut inventories {
-                put_stacks(d.host.inventory_changes, mut items)
-                put_stacks(d.host.kept_inventory, mut items)
-            }
-            d.host.bindings.inventories = some(Shared(inventories))
+            d.host.bindings.inventories = some(Shared(List<PlayerItems>()))
+            d.host.bindings.players = some(players)
         }
+    }
+
+    // The players as the host's calls read them from now, until what plugins asked for is done. Their
+    // address is taken through the view of the network that the method making the calls holds.
+    fn players_now(mut self, leaving: u64? = none) -> PlayersNow {
+        var put = List<InventoryChange>()
+        if let d = self.driver.value {
+            put = d.host.inventory_changes.copy()
+            put.extend(d.host.kept_inventory.copy())
+        }
+        return PlayersNow { network: unsafe { u64(addr_of(mut self).addr()) }, put: put, leaving: leaving }
     }
 
     // Kill credit may survive a later environmental killing blow. Report
@@ -40246,7 +40292,7 @@ impl Network {
         let entities = self.lend_region_entities(worlds.copy(), owners.copy(), worlds.value[d].0)
         let draws: EntityDraws? = if defers_writes(event) and self.ticking_entities { none } else { some(self.lend_draws()) }
         var drawn: EntityDraws? = none
-        self.bind_player_inventories(directory.value)
+        self.lend_players()
         var outcome = EventOutcome()
         var effect_players = List<(usize, PlayerChange)>()
         var effect_menus = List<VirtualInventoryOpen>()
@@ -40275,7 +40321,7 @@ impl Network {
             driver.host.clear_region()
             driver.host.bindings.region_entities = none
             drawn = driver.host.bindings.draws.take()
-            driver.host.bindings.inventories = none
+            take_players(mut driver.host)
             driver.host.bindings.online = none
             driver.host.bindings.conn_snapshots = none
             driver.host.bindings.profiles = none
@@ -40377,7 +40423,7 @@ impl Network {
         let draws: EntityDraws? = if self.ticking_entities { none } else { some(self.lend_draws()) }
         let entities: LentEntities? = if self.whole_world() { some(self.lend_region_entities(worlds.copy(), owners.copy())) } else { none }
         var drawn: EntityDraws? = none
-        self.bind_player_inventories(directory.value)
+        self.lend_players()
         var outcome = EventOutcome()
         let conn_snaps = Shared(self.all_conn_snapshots())
         var fields = self.death_fields(self.player_death_credit(con), source.kind, source.cause, source.direct, source.player)
@@ -40413,7 +40459,7 @@ impl Network {
                 d.host.bindings.levels = none
                 break
             }
-            d.host.bindings.inventories = none
+            take_players(mut d.host)
         }
         self.give_back_draws(drawn)
         self.queue_plugin_writes()
@@ -42901,9 +42947,10 @@ impl Network {
     }
 
     // Where the connection of the player whose handle is `raw` is, for `conn_at`: in `connections`,
-    // or out of them where whoever has it said so, `out_conns`; 0 where it's neither (CAL-2822).
-    fn conn_of(self, raw: u64) -> u64 {
-        if let slot = self.plugin_slot(raw) {
+    // or out of them where whoever has it said so, `out_conns`; 0 where it's neither (CAL-2822), nor
+    // one who's going, but for `leaving`.
+    fn conn_of(self, raw: u64, leaving: u64? = none) -> u64 {
+        if let slot = self.plugin_slot(raw, leaving) {
             if let held = self.connections[slot] {
                 if let con = held.value { return conn_address(con) }
             }
@@ -45072,21 +45119,21 @@ impl Network {
     // and that bottom one as it's saved, with all that rides it but players, `Entity`.
     fn saved_root_vehicle(self, con: Connection) -> Tag? {
         let vehicle = con.player.vehicle else return none
-        let d = con.player.dim
-        if d >= self.entities.len() {
-            return none
+        let at = self.entities_from(con.player.dim)
+        if at == 0 { return none }
+        let es = unsafe { level_entities_at(at) }
+        var saved: Tag? = none
+        let root = es.value.list.root_vehicle(vehicle)
+        if es.value.list.place(root) != none and es.value.list.one_player_rides(root) {
+            if let attach = es.value.list.uuid_at(vehicle) {
+                var out = JavaHashMap<String, Tag>()
+                out.insert(String("Attach"), uuid_tag(attach))
+                out.insert(String("Entity"), es.value.list.saved(root))
+                saved = some(Tag.Compound(out))
+            }
         }
-        let cx_eb_31027 = self.entities[d] else return none
-        let es = cx_eb_31027.value else panic("empty es")
-        let root = es.list.root_vehicle(vehicle)
-        if es.list.place(root) == none or not es.list.one_player_rides(root) {
-            return none
-        }
-        let attach = es.list.uuid_at(vehicle) else return none
-        var out = JavaHashMap<String, Tag>()
-        out.insert(String("Attach"), uuid_tag(attach))
-        out.insert(String("Entity"), es.list.saved(root))
-        return some(Tag.Compound(out))
+        unsafe { _ = es.into_ptr() }
+        return saved
     }
 
     // `PlayerList.remove`'s for the leaving player `con` (CAL-328): where they ride and are the
@@ -45267,15 +45314,17 @@ impl Network {
     fn saved_pearls(self, con: Connection) -> List<Tag> {
         var out = List<Tag>()
         for d in 0..self.entities.len() {
-            let cx_eb_31214 = self.entities[d] else continue
-            let es = cx_eb_31214.value else panic("empty es")
-            for (_, saved) in es.list.pearls_of(con.player.serial) {
+            let at = self.entities_from(d)
+            if at == 0 { continue }
+            let es = unsafe { level_entities_at(at) }
+            for (_, saved) in es.value.list.pearls_of(con.player.serial) {
                 if let Tag.Compound(m) = saved {
                     var t = m.copy()
                     t.insert(String("ender_pearl_dimension"), Tag.Str(self.world.dims[d].id.to_string()))
                     out.push(Tag.Compound(t))
                 }
             }
+            unsafe { _ = es.into_ptr() }
         }
         return out
     }
@@ -52449,10 +52498,12 @@ impl Network {
             if let shared = self.levels[d].shared_env() {
                 let Env { facts: f, .. } = shared.value
                 let lent_maps = self.maps_acquire(d)
+                self.out_conns.push(conn_address(con))
                 match stop_open(f, mut self.levels[d], open.opening, event_source_of(con)) {
                     ok => {},
                     err(thrown) => self.levels[d].unimplemented(thrown.message),
                 }
+                _ = self.out_conns.pop()
                 self.maps_release(d, lent_maps)
             }
             self.give_carts_loot(d)
@@ -54869,6 +54920,7 @@ impl Network {
         {
             var con_box = self.connections[slot].take() else return
             if let con = mut con_box.value {
+                self.out_conns.push(conn_address(con))
                 if con.player.invulnerable_time == 1 {
                     slot_dirty = true
                 }
@@ -54941,6 +54993,7 @@ impl Network {
                 if con.player.post_effects_dirty {
                     self.send_post_effects(mut con)
                 }
+                _ = self.out_conns.pop()
             }
             if let con = con_box.value {
                 self.sync_fast_send(slot, con)
@@ -58047,6 +58100,12 @@ impl Network {
     // and then, and the push's move forgotten, `player_steps_along`, even where the limit leaves
     // them nowhere to go (CAL-1108).
     fn piston_move_player(mut self, d: usize, f: Facts, con: mut Connection, noclip: i32, delta: f64, along: i32, now: i64, fast: bool) {
+        self.out_conns.push(conn_address(con))
+        self.piston_move_out(d, f, mut con, noclip, delta, along, now, fast)
+        _ = self.out_conns.pop()
+    }
+
+    fn piston_move_out(mut self, d: usize, f: Facts, con: mut Connection, noclip: i32, delta: f64, along: i32, now: i64, fast: bool) {
         let lent = self.lend_moving(f) else return
         let (lf, m, t) = lent
         let was = (con.player.x, con.player.y, con.player.z)
@@ -58152,7 +58211,9 @@ impl Network {
                 con.player.rode = true
                 self.moved_from(mut con, was)
                 self.play_steps(d, mut con, sounds)
+                self.out_conns.push(conn_address(con))
                 self.post_player_events(d, f, mut con, posted)
+                _ = self.out_conns.pop()
                 self.body_fall_reset(mut con)
             }
             self.put_conn(slot, con)
@@ -103826,6 +103887,12 @@ impl Network {
     // they're sent where they are. Put where they get up to, they're there at once, their
     // waypoint with them, as `setPos` puts them, before the level's sleepers are counted.
     fn stop_sleep_in_bed(mut self, con: mut Connection, forceful: bool, update: bool) {
+        self.out_conns.push(conn_address(con))
+        self.stop_sleep_out(mut con, forceful, update)
+        _ = self.out_conns.pop()
+    }
+
+    fn stop_sleep_out(mut self, con: mut Connection, forceful: bool, update: bool) {
         let d = con.player.dim
         let id = con.player.entity_id
         if con.player.sleeping != none {
@@ -112018,12 +112085,14 @@ impl Network {
         let previous = self.sequences_at
         self.sequences_to(d)
         self.playing_slot = some(slot)
+        self.out_conns.push(conn_address(con))
         let reason = self.break_for_player(mut con, req, mut attempt)
         self.playing_slot = none
         if attempt.op != 0 {
             self.make_drops_for(mut con)
             self.packet_callbacks(mut con)
         }
+        _ = self.out_conns.pop()
         self.put_conn(slot, con)
         if attempt.op != 0 { self.finish_packet_changes() }
         self.restore_sequences(previous)
@@ -118884,6 +118953,13 @@ impl Network {
     // weapon, breach's, `weapon_armor` (D443). An ender dragon hurt through its part `part`,
     // `EnderDragonPart.hurtServer`, as `hurt_part` hurts it, else as the mob it is (CAL-167).
     fn hurt_mob(mut self, con: mut Connection, d: usize, es_in: own LevelEntities, mob_in: own Mob, source: Damage, amount: f32, part: usize?, missing: mut List<String>) -> (LevelEntities, Mob, Hurt) {
+        self.out_conns.push(conn_address(con))
+        let hurt = self.hurt_mob_out(mut con, d, es_in, mob_in, source, amount, part, mut missing)
+        _ = self.out_conns.pop()
+        return hurt
+    }
+
+    fn hurt_mob_out(mut self, con: mut Connection, d: usize, es_in: own LevelEntities, mob_in: own Mob, source: Damage, amount: f32, part: usize?, missing: mut List<String>) -> (LevelEntities, Mob, Hurt) {
         var es = es_in
         var mob = mob_in
         let lf_in = self.living_facts.take() else return (es, mob, Hurt())
@@ -118943,9 +119019,7 @@ impl Network {
         // prices by as it's hurt (CAL-488).
         mob.tell_hero(con.player.entity_id, hero_of(con.player.effects))
         // A sleeper got up first, `hurtServer`'s `stopSleeping` (CAL-205).
-        self.out_conns.push(conn_address(con))
         if let told = self.ask_sleeper(d, es, mob, lf, source, amount, ward) { ward = told }
-        _ = self.out_conns.pop()
         if not ward.refused() {
             let (woken_es, woken_mob) = self.wake_hurt(d, es, mob, lf, source, ward.immune, now, sounds.len())
             es = woken_es
@@ -118982,14 +119056,12 @@ impl Network {
         // Its `actuallyHurt` draws from the level's random, lent it (CAL-807).
         let lent_random = self.lend_mob_random(d, mut mob)
         // Its hurt's `combat` calls, where its level has a combat frame (CAL-2186).
-        self.out_conns.push(conn_address(con))
         let lent_turn = self.lend_goal_turn(d, false, entities: entities_address(es))
         let h = match part {
             some(p) => mob.hurt_part_defer_dismount(lf, lf.damage, dmg, amount, now, ward, p, self.levels[d], mut sounds, mut missing),
             none => mob.hurt_defer_dismount(lf, lf.damage, dmg, amount, now, ward, self.levels[d], mut sounds, mut missing),
         }
         if lent_turn { self.end_goal_turn(d) }
-        _ = self.out_conns.pop()
         if let pending = mob.warded_tp_dismount.take() {
             let target_id = mob.living.body.id
             mob = self.dismount_mob_for_warded_tp(mut es, d, target_id, mob, sounds.len())
@@ -123491,6 +123563,7 @@ impl Network {
                     }
                     self.sequences_to(con.player.dim)
                     self.playing_slot = some(slot)
+                    self.out_conns.push(conn_address(con))
                     let resuming = con.registry_configuring
                     open = match s.packet {
                         ScheduledPacket.MovePos(x, y, z, flags) => {
@@ -123524,6 +123597,7 @@ impl Network {
                     self.playing_slot = none
                     self.make_drops_for(mut con)
                     self.packet_callbacks(mut con)
+                    _ = self.out_conns.pop()
                     if open and con.held and con.phase == Phase.Play {
                         if not resuming {
                             need_join_callbacks = true
@@ -146182,7 +146256,7 @@ impl Network {
         let entities = self.lend_region_entities(worlds.copy(), snapshot.copy(), world_handle)
         let draws = self.lend_draws()
         var drawn: EntityDraws? = none
-        self.bind_player_inventories(directory.value)
+        self.lend_players()
         var by: u32? = none
         let conn_snaps = Shared(self.all_conn_snapshots())
         if let d = mut self.driver.value {
@@ -146209,7 +146283,7 @@ impl Network {
                 d.host.clear_region()
                 break
             }
-            d.host.bindings.inventories = none
+            take_players(mut d.host)
             d.host.bindings.region_entities = none
             drawn = d.host.bindings.draws.take()
             d.host.bindings.online = none
@@ -160695,7 +160769,9 @@ impl Network {
                     match f.with_int(state, String("charges"), charges - 1) {
                         ok(used) => {
                             let lent_maps = self.maps_acquire(d)
+                            self.out_conns.push(conn_address(con))
                             _ = self.write_block(d, x, y, z, used, 3)
+                            _ = self.out_conns.pop()
                             self.maps_release(d, lent_maps)
                         },
                         err(thrown) => self.levels[d].unimplemented(thrown.message),
@@ -162862,10 +162938,12 @@ impl Network {
                 if let shared = self.levels[d].shared_env() {
                     let Env { facts: f, .. } = shared.value
                     let lent_maps = self.maps_acquire(d)
+                    self.out_conns.push(conn_address(con))
                     match stop_open(f, mut self.levels[d], open.opening, event_source_of(con)) {
                         ok => {},
                         err(thrown) => self.levels[d].unimplemented(thrown.message),
                     }
+                    _ = self.out_conns.pop()
                     self.maps_release(d, lent_maps)
                 }
                 self.give_carts_loot(d)
@@ -171583,7 +171661,7 @@ impl Admin for Network {
                 skipped = true
             }
             if whole != none { drawn = unbind_whole(mut d.host) }
-            d.host.bindings.inventories = none
+            take_players(mut d.host)
             d.host.bindings.online = none
             d.host.bindings.conn_snapshots = none
             d.host.bindings.profiles = none
@@ -174464,9 +174542,9 @@ fn plugin_inventory_quit_session() {
     next.accepted += 1
     next.player.inventory = Inventory.empty()
     server.put_conn(slot, next)
-    let old = OnlinePlayer { info: DirectoryInfo { player: leaving }, name: "Alex" }
-    server.bind_player_inventories([old], some(leaving))
-    assert(server.driver.value!.host.bindings.inventories!.value.is_empty(), "quit exposed a replacement session")
+    server.lend_players(some(leaving))
+    let lent = server.driver.value!.host.bindings.players.copy()!
+    assert(not lent.stack(leaving, 0).0 and lent.items(leaving) == none and lent.nbt(leaving) == none, "quit exposed a replacement session")
     if let d = mut server.driver.value { d.host.inventory_changes.push(change) }
     server.apply_inventory_changes(some(leaving))
     assert(server.connections[slot]!.value!.player.inventory.items[0] == none, "quit write reached a replacement session")
