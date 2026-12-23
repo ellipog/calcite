@@ -10189,6 +10189,25 @@ impl Entities {
         return out
     }
 
+    /// The entity the brain of the mob `id` holds in `memory`, by ID, and where that mob's own turn
+    /// would find it among `players` or, gone from the level, as `hurt_by_went` does; none where it
+    /// holds none or would find it nowhere (CAL-2899).
+    pub fn holds_for_test(self, id: i32, memory: i32, players: List<Follower>, lf: LivingFacts) -> (i32, f64, f64, f64)? {
+        let a = self.mob(id)
+        let held = (a.with_live_brain(|b| b.entity(memory)) ?? none) else return none
+        for p in players {
+            if p.id == held {
+                return some((held, p.x, p.y, p.z))
+            }
+        }
+        for n in self.hurt_by_went(a, lf, players) {
+            if n.id == held {
+                return some((held, n.x, n.y, n.z))
+            }
+        }
+        return none
+    }
+
     // Whether the item `id` went emptied, as `item_went` keeps it (CAL-200).
     fn was_emptied(self, id: i32) -> bool {
         let last = self.items_went.find(id) else return false
@@ -15009,9 +15028,10 @@ impl Entities {
             some(border) => border_collides(border, it.living.body.x, it.living.body.z, old_box),
             none => false,
         }
-        let room = m.colliders(f, blocks, old_box, mover).is_empty() and none_meet(checks, old_box) and not bordered
+        // Asked only where it went wrong.
+        let room = wrong and not m.has_collider(f, blocks, old_box, mover) and none_meet(checks, old_box) and not bordered
         let (yr, xr) = (y_rot % 360.0f32, clamp_f32(x_rot, -90.0f32, 90.0f32) % 360.0f32)
-        if (wrong and room) or meets_new(f, m, blocks, it.living.body, old_box, tx, ty, tz, checks) {
+        if room or meets_new(f, m, blocks, it.living.body, old_box, tx, ty, tz, checks) {
             snap_body(mut it.living, ox, oy, oz, yr, xr)
             it.living.body.forget_move()
             _ = self.keep_shown(id, mut it)
@@ -20478,19 +20498,21 @@ impl Entities {
         }
         let n_lanes = accepted.min(max_lanes)
         while lanes.len() < n_lanes {
-            lanes.push(IsoMobLane { jobs: List<IsoMobJob>(), cache: some(PathTypeCache.new()), frozen_gen: u64.MAX })
+            lanes.push(IsoMobLane { jobs: List<IsoMobJob>(), cache: some(PathTypeCache.new()) })
         }
+        // Each level counts its own, and plugins may have it start again (CAL-2997).
         let pt_gen = if any_needs_nav { self.path_types!.gen } else { 0u64 }
+        let from: (String, u64, u64)? = some((self.dimension.copy(), self.path_epoch, pt_gen))
         for li in 0..lanes.len() {
             lanes[li].jobs.clear()
-            if li < n_lanes and any_needs_nav and lanes[li].frozen_gen != pt_gen {
+            if li < n_lanes and any_needs_nav and lanes[li].frozen_from != from {
                 var froze = false
                 if let c = mut lanes[li].cache {
                     c.freeze(self.path_types!)
                     froze = true
                 }
                 if froze {
-                    lanes[li].frozen_gen = pt_gen
+                    lanes[li].frozen_from = from.copy()
                 }
             }
         }
@@ -29299,8 +29321,8 @@ impl Entities {
                     ids.push(id)
                 }
             },
+            Sought.Mob(id) => ids.push(id),
             Sought.Caravans => self.push_mobs_in(me, b.inflate(9.0, 4.0, 9.0), List<i32>(), false, |s| llama_kind(s), mut ids),
-            Sought.Mob(id) => self.push_mobs_in(me, b.inflate(20.0, 20.0, 20.0), [id], true, |_| false, mut ids),
             Sought.Followed(far) => self.push_mobs_in(me, b.inflate(f64(far), f64(far), f64(far)), List<i32>(), false, |s| s != a.species and s != MANNEQUIN, mut ids),
             Sought.Mimicked => self.push_mobs_in(me, b.inflate(20.0, 20.0, 20.0), List<i32>(), false, |s| parrot_mimic_of(s) != none, mut ids),
         }
@@ -30120,18 +30142,25 @@ impl Entities {
         }
     }
 
-    // Those near the mob `a` that fit what its goals look for, `asked`, and those of the IDs `held`, of the
-    // ones `kin_near` finds and in its order (CAL-2820).
+    // Those near the mob `a` that fit what its goals look for, `asked`, of the ones `kin_near` finds and in
+    // its order (CAL-2820); and those of the IDs `held`, wherever they are (CAL-2888).
     fn kin_found(self, a: Mob, asked: u32, held: List<i32>) -> List<Kin> {
-        let b = a.living.body.bounding_box()
-        // As far as the goals that look for them do, `getEntitiesOfClass`'s boxes.
-        let far = not held.is_empty() or asked & ~(KIN_PARENT | KIN_CUBS | KIN_PARTNER) != 0
-        let across = if far { 16.0 } else { 8.0 }
-        let up = if far { 16.0 } else if asked & KIN_PARTNER != 0 { 8.0 } else { 4.0 }
-        let wide = Aabb { min_x: b.min_x - across, min_y: b.min_y - up, min_z: b.min_z - across, max_x: b.max_x + across, max_y: b.max_y + up, max_z: b.max_z + across }
         let me = a.living.body.id
         var ids = List<i32>()
-        self.push_mobs_in(me, wide, held, asked == 0, |s| a.kin_species(asked, s), mut ids)
+        if asked != 0 {
+            let b = a.living.body.bounding_box()
+            // As far as the goals that look for them do, `getEntitiesOfClass`'s boxes.
+            let far = asked & ~(KIN_PARENT | KIN_CUBS | KIN_PARTNER) != 0
+            let across = if far { 16.0 } else { 8.0 }
+            let up = if far { 16.0 } else if asked & KIN_PARTNER != 0 { 8.0 } else { 4.0 }
+            let wide = Aabb { min_x: b.min_x - across, min_y: b.min_y - up, min_z: b.min_z - across, max_x: b.max_x + across, max_y: b.max_y + up, max_z: b.max_z + across }
+            self.push_mobs_in(me, wide, held, false, |s| a.kin_species(asked, s), mut ids)
+        }
+        for id in held {
+            if self.at.contains(id) and not ids.contains(id) {
+                ids.push(id)
+            }
+        }
         var out = List<Kin>()
         for id in ids {
             let row = self.at[id]
@@ -30148,7 +30177,8 @@ impl Entities {
     // The mobs whose boxes meet the box 16 beyond the mob `a`'s on every side, but it, as `found`
     // finds them, as the goals of a mob there read them, `getEntitiesOfClass`'s for its kind
     // within less, and its parent's to 16 away (CAL-158); a cod's with itself among them
-    // (CAL-178).
+    // (CAL-178). After them the partner it breeds with and the parent it follows where they're farther
+    // off: vanilla's goals hold the animal itself (CAL-2888).
     fn kin_near(self, a: Mob) -> List<Kin> {
         let b = a.living.body.bounding_box()
         let me = a.living.body.id
@@ -30170,6 +30200,15 @@ impl Entities {
             let slot = self.stores[self.source(self.at[id])].rows[self.offset[self.at[id]]] else continue
             let Entity.Mob(__mb375) = slot.value else continue
             let o = __mb375.value else panic("empty mob")
+            out.push(self.kin_of_mob(id, o, me, a.living.alive()))
+        }
+        for id in a.kin_held() {
+            if not self.at.contains(id) or out.any(|k| k.id == id) {
+                continue
+            }
+            let slot = self.stores[self.source(self.at[id])].rows[self.offset[self.at[id]]] else continue
+            let Entity.Mob(held) = slot.value else continue
+            let o = held.value else panic("empty mob")
             out.push(self.kin_of_mob(id, o, me, a.living.alive()))
         }
         return out
@@ -30279,7 +30318,9 @@ impl Entities {
 
     // Those the mob `a`'s goals may look among as its tick begins: all of them, or only those it
     // already has to do with where the rest can wait till one looks, `Mob.look_about` (CAL-2684).
-    // One `on_worker` can't look then, but needn't in a tick its goals only go on in.
+    // One `on_worker` can't look then, but needn't in a tick its goals only go on in. Where all are found
+    // now, those about any place it may teleport to before its goals run are too: the goals choose by where
+    // it is then (CAL-2734).
     fn start_prey(mut self, a: mut Mob, lf: LivingFacts, players: List<Follower>, on_worker: bool) {
         a.prey_first = none
         if not a.wants_prey() or (a.no_ai() and a.species != PUFFERFISH and a.species != TRADER_LLAMA and a.species != WITHER_BOSS) {
@@ -30290,17 +30331,20 @@ impl Entities {
             return
         }
         a.prey_waits = not self.prey_early and a.prey_may_wait() and not (on_worker and a.goals_start_next())
-        a.prey = self.prey_found(a, lf, players, a.prey_waits)
+        // As far as `Enderman.teleport`, `Shulker.teleportSomewhere` and a fox's chorus fruit take them.
+        let jump = if a.prey_waits { 0.0 } else if a.species == ENDERMAN { 32.0 } else if a.species == SHULKER or a.species == FOX { 8.0 } else { 0.0 }
+        a.prey = self.prey_found(a, lf, players, a.prey_waits, jump)
         if a.prey_waits and self.check_entities {
             a.prey_first = some((a.living.body.bounding_box(), self.prey_found(a, lf, players, false).map(|p| p.value.id)))
         }
     }
 
     // Those the mob `a` may take up as `prey_near` finds them, then those of its level and others
-    // it already has to do with that aren't among them; only those it has to do with where `held`.
-    fn prey_found(mut self, a: Mob, lf: LivingFacts, players: List<Follower>, held: bool) -> List<Shared<Follower>> {
+    // it already has to do with that aren't among them; only those it has to do with where `held`; and
+    // those as near any place up to `jump` away across or up, or below, where it may teleport first.
+    fn prey_found(mut self, a: Mob, lf: LivingFacts, players: List<Follower>, held: bool, jump: f64 = 0.0) -> List<Shared<Follower>> {
         let id = a.living.body.id
-        var prey = self.prey_near(a, lf, held)
+        var prey = self.prey_near(a, lf, held, jump)
         // A tame one's owner's foes are looked for with the rest, seen as those are.
         if not held {
             if let o = a.owner_in(players) {
@@ -30547,8 +30591,9 @@ impl Entities {
     // each way, as `found` finds them, the level's order, which `getEntitiesOfClass` has; then its
     // target and the mob that hurt it wherever they are in the level, as vanilla holds them, which
     // a target goal may keep or take up out of that reach.
-    // Only those it already has to do with where `held` (CAL-2684).
-    pub fn prey_near(mut self, a: Mob, lf: LivingFacts, held: bool = false) -> List<Shared<Follower>> {
+    // Only those it already has to do with where `held` (CAL-2684). Where it may teleport up to `jump`
+    // first, across or up, and from there down to the ground, those about there too (CAL-2734).
+    pub fn prey_near(mut self, a: Mob, lf: LivingFacts, held: bool = false, jump: f64 = 0.0) -> List<Shared<Follower>> {
         // An evoker's as far as 16 off, for the vexes it counts and the sheep it may turn red
         // (CAL-200); a wolf's as far as 24, for the llamas it flees, `WolfAvoidEntityGoal`
         // (CAL-201); a fox's as far as 32, for the one who hurt whom it trusts, as far as its
@@ -30556,9 +30601,11 @@ impl Entities {
         // golem's as far as 32, for the villagers who want a golem it walks toward,
         // `getPositionTowardsVillagerWhoWantsGolem`'s `inflate(32)` (CAL-1257).
         let follow = a.living.cached_follow_range_val(lf)
-        let r = if a.species == EVOKER and follow < 16.0 { 16.0 } else if a.species == WOLF and follow < 24.0 { 24.0 } else if (a.species == FOX or a.species == IRON_GOLEM) and follow < 32.0 { 32.0 } else { follow }
+        let reach = if a.species == EVOKER and follow < 16.0 { 16.0 } else if a.species == WOLF and follow < 24.0 { 24.0 } else if (a.species == FOX or a.species == IRON_GOLEM) and follow < 32.0 { 32.0 } else { follow }
+        let r = reach + jump
+        let down = if jump > 0.0 { r + 4096.0 } else { r }
         let b = a.living.body.bounding_box()
-        let wide = Aabb { min_x: b.min_x - r, min_y: b.min_y - r, min_z: b.min_z - r, max_x: b.max_x + r, max_y: b.max_y + r, max_z: b.max_z + r }
+        let wide = Aabb { min_x: b.min_x - r, min_y: b.min_y - down, min_z: b.min_z - r, max_x: b.max_x + r, max_y: b.max_y + r, max_z: b.max_z + r }
         let me = a.living.body.id
         var ids = self.prey_ids(a, wide, lf, held)
         // A pufferfish's armor stands too, which puff it up, `PufferfishPuffGoal` (CAL-201), and a
@@ -37625,9 +37672,9 @@ fn steered_boat<B: CollisionBlocks>(f: Facts, m: MovementStates, t: BodyFacts, b
         some(border) => border_collides(border, it.body.x, it.body.z, old_box),
         none => false,
     }
-    let room = m.colliders(f, blocks, old_box, mover).is_empty() and none_meet(checks, old_box) and not bordered
+    let room = wrong and not m.has_collider(f, blocks, old_box, mover) and none_meet(checks, old_box) and not bordered
     let (yr, xr) = (y_rot % 360.0f32, clamp_f32(x_rot, -90.0f32, 90.0f32) % 360.0f32)
-    if (wrong and room) or meets_new(f, m, blocks, it.body, old_box, tx, ty, tz, checks) {
+    if room or meets_new(f, m, blocks, it.body, old_box, tx, ty, tz, checks) {
         snap_plain(mut it.body, ox, oy, oz, yr, xr)
         it.body.forget_move()
         return (Steered.Refused((ox, oy, oz), yr, xr, wx * wx + wz * wz), it)
@@ -38715,7 +38762,9 @@ pub struct IsoMobJob {
 pub struct IsoMobLane {
     pub jobs: List<IsoMobJob>
     pub cache: PathTypeCache?
-    pub frozen_gen: u64 = u64.MAX
+    // Which level's path types `cache` holds, by its dimension, how often plugins had changed them and
+    // their `gen`; none where the lane worked others out since.
+    frozen_from: (String, u64, u64)? = none
 }
 
 struct IsoMobDone {
@@ -38934,7 +38983,7 @@ pub fn run_iso_mob_lane<B: CollisionBlocks + MobLight + NavLevel + Rain + Wardin
         }
     }
     if wake_ctx.cache.gen != cache_gen_before {
-        lane.frozen_gen = u64.MAX
+        lane.frozen_from = none
     }
     lane.cache = some(wake_ctx.cache)
 }

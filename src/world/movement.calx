@@ -1514,12 +1514,17 @@ impl MovementStates {
     /// nothing asked, where they have to be read each on its own: the level can't, `mover` passes through
     /// one, or there's one whose shape is asked of the level, a shulker box, or lava for what stands on it.
     pub fn sweep_at_once<B: CollisionBlocks>(self, blocks: B, mover: Mover, box: mut Swept) -> bool {
-        let asked = SWEEP_SHULKER | (if mover.stands_on_lava { SWEEP_LAVA } else { 0u8 })
-        if mover.skip_a != none or mover.skip_b != none or not box.fits() or not blocks.swept_box(self.sweep, mut box) or box.flags & asked != 0u8 {
+        if not self.read_at_once(blocks, mover, mut box) {
             return false
         }
         blocks.ask_swept(box)
         return true
+    }
+
+    // `sweep_at_once`, the chunk cache not asked yet.
+    fn read_at_once<B: CollisionBlocks>(self, blocks: B, mover: Mover, box: mut Swept) -> bool {
+        let asked = SWEEP_SHULKER | (if mover.stands_on_lava { SWEEP_LAVA } else { 0u8 })
+        return mover.skip_a == none and mover.skip_b == none and box.fits() and blocks.swept_box(self.sweep, mut box) and box.flags & asked == 0u8
     }
 
     // Adds to `met` the shape of the block at x, y, z with `flags`, one that isn't whole, where it
@@ -1745,6 +1750,8 @@ impl MovementStates {
         return best
     }
 
+    /// Whether any block's shape meets `b`, `noBlockCollision`'s other way round: none is read past the
+    /// first that does (CAL-2897).
     pub fn has_collider<B: CollisionBlocks>(self, f: Facts, blocks: B, b: Aabb, mover: Mover) -> bool {
         let x0 = i32.saturate((b.min_x - 1.0e-7).floor()) - 1
         let x1 = i32.saturate((b.max_x + 1.0e-7).floor()) + 1
@@ -1752,10 +1759,20 @@ impl MovementStates {
         let z0 = i32.saturate((b.min_z - 1.0e-7).floor()) - 1
         let z1 = i32.saturate((b.max_z + 1.0e-7).floor()) + 1
         let moving = blocks.has_moving()
+        // As `colliders` has it.
+        let sized = not (b.max_x - b.min_x < 1.0e-7) and not (b.max_y - b.min_y < 1.0e-7) and not (b.max_z - b.min_z < 1.0e-7)
         var box = Swept.new(x0, y0, z0, x1, y1, z1, SWEEP_FACE)
-        if not moving and self.sweep_at_once(blocks, mover, mut box) {
-            let sized = b.max_x - b.min_x > 1.0e-7 and b.max_y - b.min_y > 1.0e-7 and b.max_z - b.min_z > 1.0e-7
-            return box.any(|x, y, z, state| self.meets_shape(f, blocks, state, self.sweep[usize(state)], x, y, z, b, mover, sized))
+        if not moving and self.read_at_once(blocks, mover, mut box) {
+            var last = (x1, y1, z1)
+            let met = box.any(|x, y, z, state| {
+                let hit = self.meets_shape(f, blocks, state, self.sweep[usize(state)], x, y, z, b, mover, sized)
+                if hit {
+                    last = (x, y, z)
+                }
+                hit
+            })
+            blocks.ask_swept_to(box, last)
+            return met
         }
         if not moving and blocks.swept_air(x0, y0, z0, x1, y1, z1) {
             return false
@@ -1765,9 +1782,7 @@ impl MovementStates {
         if not moving and one_chunk and y0 + 2 <= y1 and blocks.swept_air(x0, y0 + 2, z0, x1, y1, z1) {
             y_hi = y0 + 1
         }
-        let sized = b.max_x - b.min_x > 1.0e-7 and b.max_y - b.min_y > 1.0e-7 and b.max_z - b.min_z > 1.0e-7
         let has_skip = mover.skip_a != none or mover.skip_b != none
-        var found = false
         var has_last = false
         var last_cx = 0
         var last_cz = 0
@@ -1798,19 +1813,13 @@ impl MovementStates {
                     if state == 0u32 {
                         continue
                     }
-                    if found {
-                        continue
-                    }
                     if has_skip and (mover.skip_a == some((x, y, z)) or mover.skip_b == some((x, y, z))) {
                         continue
                     }
                     if moving and f.block(state) == f.ids.moving_piston {
                         if let pieces = blocks.moving_shape(x, y, z, mover.noclip) {
                             if self.moving_meets(pieces, x, y, z, b, sized) {
-                                if one_chunk {
-                                    return true
-                                }
-                                found = true
+                                return true
                             }
                         }
                         continue
@@ -1826,15 +1835,12 @@ impl MovementStates {
                         continue
                     }
                     if self.meets_shape(f, blocks, state, flags, x, y, z, b, mover, sized) {
-                        if one_chunk {
-                            return true
-                        }
-                        found = true
+                        return true
                     }
                 }
             }
         }
-        return found
+        return false
     }
 
     fn lid_meets(self, state: u32, progress: f32, x: i32, y: i32, z: i32, b: Aabb, sized: bool) -> bool {
