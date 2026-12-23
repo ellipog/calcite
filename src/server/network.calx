@@ -249,7 +249,8 @@ import plugin.stats.{SLOT_CALLBACK, SLOT_OTHER}
 import world.callbacks.{BLOCK_BREAK, BLOCK_NEIGHBOR, BLOCK_PLACE, BLOCK_USE, BlockAsk, ENTITY_COLLIDE, ENTITY_HURT, ENTITY_INTERACT, ENTITY_PHYSICS, ENTITY_TICK, EntityAsk}
 import world.level_queue.{MAX_GENERATION, PluginBlock, QueueEntry as LevelEntry, Queued as LateOrder}
 import server.suppressed.{Suppressed}
-import server.crash_keeper.{Flush, Keep}
+import server.crash_keeper.{Flush, Keep, ServerLoad}
+import server.light_service.{LightProbe}
 import server.quarantine.{Held as QuarantineHeld, QUARANTINE_FILE, Quarantine, describe as describe_held, describe_in as describe_held_in, entity_file}
 import server.player_save.{PlayerSaveSnap}
 import server.saving.{SETTLE_NANOS, Save, Saving, WRITERS as SAVE_WRITERS}
@@ -10307,6 +10308,10 @@ pub struct Network {
     keeper_levels_sent: usize = 0
     keeper_functions_sent: usize = 0
     keeper_flushers_sent: Set<String> = Set<String>()
+    // What it was last told the server has to do, and how many light threads each level had then
+    // (CAL-2903).
+    keeper_load: ServerLoad = ServerLoad()
+    keeper_lights_sent: List<usize> = List<usize>()
     crash_test_entity: String? = none
     // The supervisor's channel, where one started the server, told the server's stopping as a
     // stop begins, before its saves, which its hang guard would otherwise take for a hang
@@ -11985,8 +11990,13 @@ impl Network {
     }
 
     /// What the server was built from and the settings it started with, `start_settings`, which a
-    /// profile says (CAL-2869).
+    /// profile says (CAL-2869), and the report on a stuck server, where there's a crash keeper by
+    /// now to hold them for it (CAL-2903).
     pub fn describe_to_profiles(mut self, built: own BuildFacts, settings: own List<Fact>) {
+        if let keeper = self.keeper.copy() {
+            var to = keeper
+            to.send(Keep.Start(built.copy(), settings.copy()))
+        }
         self.built = built
         self.start_facts = settings
     }
@@ -15757,7 +15767,7 @@ impl Network {
                 let block_types = self.levels[d].watchdog_block_entity_types()
                 let (block_ticks, fluid_ticks) = self.levels[d].tick_count()
                 let chunks = self.levels[d].dm.visible_chunk_count()
-                stats.push("{self.world.dims[d].id}: players: {players}, entities: {manager} [{watchdog_type_counts(types)}], block_entities: {block_types.len()} [{watchdog_type_counts(block_types)}], block_ticks: {block_ticks}, fluid_ticks: {fluid_ticks}, chunk_source: {chunks}")
+                stats.push("{self.world.dims[d].id.to_string()}: players: {players}, entities: {manager} [{watchdog_type_counts(types)}], block_entities: {block_types.len()} [{watchdog_type_counts(block_types)}], block_ticks: {block_ticks}, fluid_ticks: {fluid_ticks}, chunk_source: {chunks}")
             }
         }
         return ServerNow { players: "{n} / {self.max_players()}; [{players_shown}]", tick_speed: "{self.world.random_tick_speed}", level_stats: stats.join(",\n"), packs: self.packs_line.copy(), available: available, suppressed: self.suppressed.copy() }
@@ -15797,6 +15807,8 @@ impl Network {
         self.keeper_levels_sent = 0
         self.keeper_functions_sent = 0
         self.keeper_flushers_sent.clear()
+        self.keeper_load = ServerLoad()
+        self.keeper_lights_sent = List<usize>()
     }
 
     /// Tells the crash keeper, every 5 seconds, what its report would say of the server, the levels
@@ -15824,14 +15836,14 @@ impl Network {
             let dim = self.world.dims[d].copy()
             let (chunks, pois) = self.levels[d].flushers()
             if let c = chunks {
-                let name = "chunks of {dim.id}"
+                let name = "chunks of {dim.id.to_string()}"
                 if not self.keeper_flushers_sent.contains(name) {
                     sent_names.push(name.copy())
                     to.send(Keep.Flusher(name, Flush.Chunks(c)))
                 }
             }
             if let p = pois {
-                let name = "points of interest of {dim.id}"
+                let name = "points of interest of {dim.id.to_string()}"
                 if not self.keeper_flushers_sent.contains(name) {
                     sent_names.push(name.copy())
                     to.send(Keep.Flusher(name, Flush.Entities(p)))
@@ -15842,7 +15854,7 @@ impl Network {
                     let es = cx_eb_10691.value else panic("empty es")
                     if let j = es.jobs {
                         if let e = j.flusher() {
-                            let name = "entities of {dim.id}"
+                            let name = "entities of {dim.id.to_string()}"
                             if not self.keeper_flushers_sent.contains(name) {
                                 sent_names.push(name.copy())
                                 to.send(Keep.Flusher(name, Flush.Entities(e)))
@@ -15880,6 +15892,64 @@ impl Network {
             self.keeper_flushers_sent.insert(name.copy())
         }
         self.keeper = some(to)
+    }
+
+    /// The crash keeper's queue, for what reports a stuck server to ask what it was told (CAL-2903).
+    pub fn crash_notes(self) -> Sender<Keep>? {
+        return self.keeper.copy()
+    }
+
+    /// Tells the crash keeper, once a second, what the server has to do and who plays where, and
+    /// how to ask light, where that changed since (CAL-2903).
+    pub fn tell_load(mut self) {
+        let held = self.keeper.take() else return
+        var to = held
+        let load = self.server_load()
+        if load != self.keeper_load {
+            self.keeper_load = load.copy()
+            to.send(Keep.Load(load))
+        }
+        // Worlds are only ever added at the end, and a light thread lasts as long as its world. A
+        // bulk pregeneration's come and go.
+        var lights = List<(String, LightProbe)>()
+        var threads = List<usize>()
+        var pooled = false
+        for d in 0..self.levels.len() {
+            let probe = self.levels[d].light_probe()
+            threads.push(probe.to.len())
+            pooled = pooled or probe.to.len() > 1
+            if not probe.to.is_empty() {
+                lights.push((self.world.dims[d].id.to_string(), probe))
+            }
+        }
+        if pooled or threads != self.keeper_lights_sent {
+            self.keeper_lights_sent = threads
+            to.send(Keep.Lights(lights))
+        }
+        self.keeper = some(to)
+    }
+
+    fn server_load(self) -> ServerLoad {
+        var levels = List<(String, usize)>()
+        for d in 0..self.levels.len() {
+            // One that's been unloaded keeps its place.
+            levels.push(if self.world.dims[d].inactive { (String(), 0usize) } else { (self.world.dims[d].id.to_string(), self.levels[d].unsaved_count()) })
+        }
+        var players = List<(String, usize, i32, i32)>()
+        for slot in 0..self.connections.len() {
+            if not self.playing(slot) {
+                continue
+            }
+            if let boxed = self.connections[slot] {
+                let con = boxed.value else panic("empty conn")
+                players.push((player_name(con), con.player.dim, i32.saturate(con.player.x.floor()) >> 4, i32.saturate(con.player.z.floor()) >> 4))
+            }
+        }
+        let plugins = match self.driver.value {
+            some(d) => d.host.versions(),
+            none => List<String>(),
+        }
+        return ServerLoad { view_distance: self.world.settings.server_view(), simulation_distance: self.world.settings.simulation_distance, levels: levels, players: players, plugins: plugins, settings: live_settings(self.world.settings, self.pause_when_empty) }
     }
 
     /// With `--crash-test entity=NAME`, an entity with the custom name `name` panics as its tick
