@@ -1459,11 +1459,13 @@ fn run_startup(startup: String) -> (bool, bool, String) {
 
 // `/plugin remove` on a real server backs up plugins/ first. The updater's thread waits for the server's
 // loop to have each plugin's database copied (CAL-3019). Another program has this one open, with a row in
-// its log that isn't in the database itself yet, so a copy made of its files would have the log beside it.
-// Nobody's on, so the loop sleeps up to 30 seconds at a time, and has to be woken for each copy.
-fn backed_up_while_running(dir: String) {
-    let startup = join(dir, "production-backup")
+// its log that isn't in the database itself yet. Where the server has a plugin, SQLite makes the copy, so
+// it's one file. Without any, it's a copy of the files, and the loop sleeps up to 30 seconds at a time, so it
+// has to be woken for each.
+fn backed_up_while_running(dir: String, loads: bool) {
+    let startup = join(dir, "production-backup-{loads}")
     give_vanilla(startup)
+    if loads { copy_dir_all(join(dir, "plugins"), join(startup, "plugins"))! }
     make_dir_all(join(startup, "plugins/homes"))!
     let database = Database.open(join(startup, "plugins/homes/plugin.sqlite"))!
     _ = database.query("PRAGMA journal_mode = wal")!
@@ -1471,7 +1473,7 @@ fn backed_up_while_running(dir: String) {
     write_text(join(startup, "plugins/other.calcite"), "not a plugin")!
     write_text(join(startup, "eula.txt"), "eula=true\n")!
     write_text(join(startup, "server.properties"), "server-ip=127.0.0.1\nserver-port=0\nonline-mode=false\nlevel-seed=1234\nlevel-type=minecraft:flat\npause-when-empty-seconds=1\n")!
-    write_text(join(startup, "calcite.properties"), "console-dashboard=off\ncrash-guard=false\nheartbeat=false\n")!
+    write_text(join(startup, "calcite.properties"), "console-dashboard=off\ncrash-guard=false\nheartbeat=false\ntrusted-plugins=testmod,broken\nplugin-tick-budget-ms=500\n")!
     var child = real_server(startup).spawn()!
     var logs = List<String>()
     var removed = false
@@ -1496,14 +1498,17 @@ fn backed_up_while_running(dir: String) {
     } else { child.kill() }
     if child.wait_timeout(SERVER_MS) == none { child.kill() }
     let result = child.wait()
-    check(removed and result.status.success(), "a plugin wasn't removed while the server ran:\n{logs.join(String("\n"))}\n{result.text()}")
-    check(took < 20.0, "an idle server took {took} s to remove a plugin:\n{logs.join(String("\n"))}")
+    let log = logs.join(String("\n"))
+    check(removed and result.status.success(), "a plugin wasn't removed while the server ran:\n{log}\n{result.text()}")
+    check(took < 20.0, "it took {took} s to remove a plugin:\n{log}")
+    check(log.contains("Server empty for 1 seconds, pausing"), "it didn't pause:\n{log}")
     var copies = List<String>()
     for entry in walk(startup.copy())! {
         if entry.path.contains("backups") and entry.path.contains("plugin.sqlite") { copies.push(entry.path.copy()) }
     }
-    check(copies.len() == 1 and copies[0].ends_with("plugin.sqlite"), "the backup has these of the database: {copies}")
-    let copied = Database.open_read(copies[0].copy())!
+    copies.sort()
+    check(copies[0].ends_with("plugin.sqlite") and copies.len() == if loads { 1 } else { 2 }, "with a plugin: {loads}, the backup has these of the database: {copies}\n{log}")
+    let copied = Database.open(copies[0].copy())!
     check(copied.query("SELECT name FROM homes")!.len() == 1, "the backup's database is without its row")
     copied.close()!
     database.close()!
@@ -2706,7 +2711,10 @@ pub fn main() {
             remove_dir_all(dir)!
             continue
         }
-        if not wasm { backed_up_while_running(dir) }
+        if not wasm {
+            backed_up_while_running(dir, false)
+            backed_up_while_running(dir, true)
+        }
         let channels = Command.new(current_exe()).arg("plugin_boot").env("CALCITE_BOOT_PAYLOAD_DIR", dir.copy()).env("CALCITE_BOOT_BACKEND", kind.copy()).output()!
         check(channels.status.success() and channels.text().contains("passed {kind} payload channels"), "{kind} payloads:\n{channels.text()}{channels.error_text()}")
         print(channels.text())
