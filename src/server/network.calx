@@ -251,7 +251,7 @@ import plugin.stats.{SLOT_CALLBACK, SLOT_OTHER}
 import world.callbacks.{BLOCK_BREAK, BLOCK_NEIGHBOR, BLOCK_PLACE, BLOCK_USE, BlockAsk, ENTITY_COLLIDE, ENTITY_HURT, ENTITY_INTERACT, ENTITY_PHYSICS, ENTITY_TICK, EntityAsk}
 import world.level_queue.{MAX_GENERATION, PluginBlock, QueueEntry as LevelEntry, Queued as LateOrder}
 import server.suppressed.{Suppressed}
-import server.crash_keeper.{Flush, Keep, ServerLoad}
+import server.crash_keeper.{Flush, Keep, ServerLoad, saving_names}
 import server.light_service.{LightProbe}
 import server.quarantine.{Held as QuarantineHeld, QUARANTINE_FILE, Quarantine, describe as describe_held, describe_in as describe_held_in, entity_file}
 import server.player_save.{PlayerSaveSnap}
@@ -16099,20 +16099,18 @@ impl Network {
         }
         var sent_names = List<String>()
         for d in 0..self.levels.len() {
-            let dim = self.world.dims[d].copy()
+            let (chunks_name, pois_name, entities_name) = saving_names(self.world.dims[d].id.to_string())
             let (chunks, pois) = self.levels[d].flushers()
             if let c = chunks {
-                let name = "chunks of {dim.id.to_string()}"
-                if not self.keeper_flushers_sent.contains(name) {
-                    sent_names.push(name.copy())
-                    to.send(Keep.Flusher(name, Flush.Chunks(c)))
+                if not self.keeper_flushers_sent.contains(chunks_name) {
+                    sent_names.push(chunks_name.copy())
+                    to.send(Keep.Flusher(chunks_name, Flush.Chunks(c)))
                 }
             }
             if let p = pois {
-                let name = "points of interest of {dim.id.to_string()}"
-                if not self.keeper_flushers_sent.contains(name) {
-                    sent_names.push(name.copy())
-                    to.send(Keep.Flusher(name, Flush.Entities(p)))
+                if not self.keeper_flushers_sent.contains(pois_name) {
+                    sent_names.push(pois_name.copy())
+                    to.send(Keep.Flusher(pois_name, Flush.Entities(p)))
                 }
             }
             if d < self.entities.len() {
@@ -16120,10 +16118,9 @@ impl Network {
                     let es = cx_eb_10691.value else panic("empty es")
                     if let j = es.jobs {
                         if let e = j.flusher() {
-                            let name = "entities of {dim.id.to_string()}"
-                            if not self.keeper_flushers_sent.contains(name) {
-                                sent_names.push(name.copy())
-                                to.send(Keep.Flusher(name, Flush.Entities(e)))
+                            if not self.keeper_flushers_sent.contains(entities_name) {
+                                sent_names.push(entities_name.copy())
+                                to.send(Keep.Flusher(entities_name, Flush.Entities(e)))
                             }
                         }
                     }
@@ -16156,6 +16153,25 @@ impl Network {
         }
         for name in sent_names {
             self.keeper_flushers_sent.insert(name.copy())
+        }
+        self.keeper = some(to)
+    }
+
+    // Has the crash keeper drop the threads that saved the world at `d`, which have ended, so it
+    // doesn't wait for them, and is told the new ones of a world loaded by the same name (CAL-2928).
+    fn keeper_forget(mut self, d: usize) {
+        let held = self.keeper.take() else return
+        var to = held
+        let (chunks, pois, entities) = saving_names(self.world.dims[d].id.to_string())
+        var told = List<String>()
+        for name in [chunks, pois, entities] {
+            if self.keeper_flushers_sent.contains(name) {
+                self.keeper_flushers_sent.remove(name)
+                told.push(name.copy())
+            }
+        }
+        if not told.is_empty() {
+            to.send(Keep.Forget(told))
         }
         self.keeper = some(to)
     }
@@ -42642,6 +42658,7 @@ impl Network {
             self.link.pass_end()
         }
         self.unloading_world = none
+        self.keeper_forget(d)
         if let chunk = self.journaled_dynamic_anvil.remove(d) {
             let folder = self.dim_folder(d)
             if let saving = mut self.saving { saving.retire_gates(folder, chunk) }
