@@ -22,7 +22,7 @@ Ways to start one:
 
 SIGTERM, SIGINT and SIGHUP still stop the server.
 
-Hot restarts need Linux or macOS, and are tested on Linux. On Windows, and when the server records its inputs (`record-inputs`), `restart` restarts by transfer instead (below). A player connected through a plugin that translates their protocol version is told to join again, and everyone else stays connected.
+Hot restarts need Linux or macOS, and are tested on Linux. On Windows, and when the server records its inputs (`record-inputs`), `restart` restarts by transfer instead (below). A player connected through a plugin that translates their protocol version stays connected too if the plugin can take the connection up again. Otherwise they're told to join again.
 
 ### What happens
 
@@ -186,7 +186,8 @@ The control channel is a socket pair, not a file or a named socket, so no other 
 - Things vanilla doesn't save reset as they would on a stop and start: an item being used, such as a bow being drawn or food being eaten, `/tick freeze`. Clients are told the new process's tick rate and that it isn't frozen.
 - Entities other than the players get new IDs, since the world is loaded fresh, so clients are sent them again. They may jump back to their exact position.
 - Connections that are still logging in or configuring are told to join again.
-- So are players connected through a plugin that translates their protocol version, as what the plugin knows of their connection is in the old process. They leave as the server freezes, saved as on any disconnect, and if the restart then fails they still have to join again.
+- A player connected through a plugin that translates their protocol version sees the world load again for a moment. What the plugin knew of their connection is in the old process, so the new one sends their client through configuration and lets them in where they were.
+- That needs a plugin that can begin in the middle of a connection. With one that can't, they're told to join again. They leave as the server freezes, saved as on any disconnect, and if the restart then fails they still have to join again.
 
 ## Restarting by transfer
 
@@ -207,7 +208,8 @@ What it needs:
 Who gets the message instead of a transfer:
 
 - players still logging in, because the login protocol has no transfer packet;
-- players connected through a plugin that translates their protocol version, when a new process takes over, because that plugin stops as the server freezes, before any transfer is sent;
+- players on a version older than 1.20.5, connected through a plugin that translates it, because those versions have no transfer packet;
+- players connected through a plugin that translates their protocol version and can't take the connection up again, when a new process takes over, because they leave as the server freezes, before any transfer is sent;
 - everyone, when `accepts-transfers` is off;
 - everyone, behind a Velocity proxy (`velocity-forwarding=true`), because a transfer would take them around the proxy.
 
@@ -330,6 +332,8 @@ A chunk saved after the last batch is put back to that batch, so it matches the 
 
 Where a plugin keeps the world's chunks or entities in a storage of its own, the journal is written back through that storage in steps a later start can finish. Before the first change, the server writes `rescue/<level-name>/recovering-<id>/attempt.bin`, which names the level, the world, whether each region folder goes through the plugin's storage, and each journal being applied with its size and SHA-256, and what each change replaces is copied first to `replaced/` beside it. If the storage can't be opened, or a write, a flush or a read-back fails, nothing is put back: the journal and the copies stay, the log says the journal couldn't be applied in full and why, and the server doesn't start, on purpose, so the world is never played part way between its last save and the journal's. Check that the plugin is installed and loads and that its storage can be reached, then start the server again: the next start applies the journal again. It goes on only through the same storage, so a start without that plugin changes nothing and doesn't start either. A chunk or entity record the storage can't read is written over with the journal's, as one that reads is, with no copy kept, and the log names it. Once everything reads back, `recovering-<id>/` becomes `applied-<time>/`.
 
+Don't edit the records in such a storage while the server runs, or after it stopped with a journal left. If something other than the server changes a record there, as an edit by hand in a database can, the server doesn't write over it. The server's own changes to that record stay in the journal, the log names the world and the record, and the server can't start again while they're there. The log of a start that stops for this names the record too. There are two ways out. To save the server's changes, put the record back as it was, its revision included: a running server tries again within about 30 seconds, and a stopped one as it starts. To keep the other change, stop the server and move `rescue/<level-name>/` aside. After a clean stop that loses only what the storage hadn't taken. After a crash it loses everything since the last save.
+
 If a start before this one began applying the journal, so it may have changed the world, and the journal can't be applied now, because one of its journals is gone or changed, the world's `level.dat` isn't one the journal saw, or the server's data version changed, nothing is moved or set aside either, and the log says what's wrong. To start the server, put back the journals that start was applying, unchanged, or restore the world's folder, the plugin's storage and `rescue/<level-name>/` together from one backup. Leave `recovering-<id>/` where it is: it's how the next start knows the world may be part way to the journal's.
 
 Any journal of a set may hold some chunk's newest record, so the journals are let go of together. Before moving the first, the server writes `rescue/<level-name>/retiring.bin`, which names each journal with its size and SHA-256 and where they go, and it removes the file once the last is moved. A start that finds it finishes moving those journals before anything else and logs that it did; a journal changed since is kept and recovered like any other. A journal that can't be moved is removed, and the log says so. If `retiring.bin` can't be read or is another world's, the server doesn't start and moves nothing. If a journal it names can't be read, or can be neither moved nor removed, the server doesn't start: the journals already moved stay moved, `retiring.bin` stays, and the next start finishes the rest. Either way the log says what to do.
@@ -346,7 +350,7 @@ If the original storage is gone for good, restore a matching backup if you have 
 | `rescue-interval-ticks` | 5 | Ticks between the journal's writes, from 1 to 1200. 5 is a quarter second |
 | `rescue-journal-max-mb` | 256 | Size in MiB past which the journal is compacted to each file's and chunk's last copy, from 16 to 65536 |
 
-What it costs, measured with 20 bots walking and a few chunks changing every second: at the default quarter second, about 110 KiB/s written and 3.5 syncs a second; at a second (`rescue-interval-ticks=20`), about 45 KiB/s and 1 sync. Each write takes the server's tick about a millisecond at the default with 20 players, and about 5 at a second, where it holds more. With 100 players in 8 places it's about 2.8 MiB/s and 4 syncs a second at the default, and each write takes about 4.5 milliseconds of a tick. Chunks are saved to the world when vanilla saves them, and each is written to the disk once the journal's next write is, most often within a quarter second, so the world is never ahead of the journal.
+What it costs, measured with 20 bots walking and a few chunks changing every second: at the default quarter second, about 110 KiB/s written and 3.5 syncs a second; at a second (`rescue-interval-ticks=20`), about 45 KiB/s and 1 sync. Each write takes the server's tick about a millisecond at the default with 20 players, and about 5 at a second, where it holds more. With 100 players in 8 places it's about 2.8 MiB/s and 4 syncs a second at the default, and each write takes about 3 milliseconds of a tick. Chunks are saved to the world when vanilla saves them, and each is written to the disk once the journal's next write is, most often within a quarter second, so the world is never ahead of the journal.
 
 ### What a crash loses
 

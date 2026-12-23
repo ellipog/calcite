@@ -211,7 +211,7 @@ Undoing a call reaches what it asked the host to do, not the service plugin itse
 
 List exported names in `service_undo = ["bank"]` in `plugin.toml` to receive `CALL_KIND_SERVICE_UNDO` once per undone invocation. After the outermost call ends, the host sends it in the same scope with the original handle and input. The notification cannot route other services.
 
-A service that fails or faults undoes its own work and whatever it called, and its caller gets the status and carries on. A fault counts against the service that had it, never its caller, and enough of them disable the service's plugin as they would any plugin's. A WebAssembly service that traps stays broken: each later call to it gets `service_failed` and counts another fault, until enough of them disable its plugin and calls get `stale_handle`.
+A service that fails or faults undoes its own work and whatever it called, and its caller gets the status and carries on. A fault counts against the service that had it, never its caller, and enough of them disable the service's plugin as they would any plugin's. A WebAssembly service that traps gets a [new instance](capabilities-and-budgets.md#faults) for its next call, unless its plugin asks for `hold_tick`. Once its plugin is disabled, calls get `stale_handle`.
 
 A change a service makes to a player, such as a prefix, is the service's plugin's, not its caller's: that plugin can undo it, and it goes when that plugin is disabled.
 
