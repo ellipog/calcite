@@ -1,18 +1,22 @@
 /// What happens to a chunk's entities while the read of those saved there is still out (CAL-1902). A tick
 /// goes on without it, so a chunk can unload, be saved, be walked into, or the server stop before it's in.
 /// Each case keeps the read of one chunk back and checks that each entity is there once: in the world, on
-/// the disk, and after a crash. Two more have an entity in a chunk nobody asked for.
+/// the disk, and after a crash. Two more have an entity in a chunk nobody asked for, and the pregens' cases
+/// one in a chunk made after it came there (CAL-2913).
 module test.cal_1902_late
 
 import nbt.snbt.{parse_compound}
+import nbt.tag.{Tag}
 import resources.identifier.{Identifier}
 import server.link.{Link}
 import server.log.{Entry}
 import server.network.{RestartDeadline, RestartSettle}
-import std.env.{args}
-import std.fs.{copy, is_dir, list, make_dir_all, remove_dir_all, write}
+import std.bytes.{u32_be}
+import std.env.{os, variable}
+import std.fs.{copy, is_dir, list, make_dir_all, read, remove_dir_all, rename, write}
 import std.net.{Net}
 import std.pool.{set_workers, workers}
+import std.thread.{sleep}
 import std.time.{Instant}
 import storage.level.{Spawn}
 import storage.players.{PlayerFiles}
@@ -23,6 +27,8 @@ import world.pos.{BlockPos, ChunkPos}
 
 // The chunk whose read is slow, with a pig saved in it. A cow's in chunk 60, which is always loaded.
 const SLOW: ChunkPos = ChunkPos { x: 64, z: 0 }
+// The chunk a pregen makes.
+const MADE: ChunkPos = ChunkPos { x: 70, z: 0 }
 const PIG: str = "\"stored\""
 const COW: str = "\"came\""
 const ITEM: str = "minecraft:emerald"
@@ -59,7 +65,7 @@ impl Case {
         self.rig.console(String(command))
     }
 
-    fn live(mut self, what: str, count: i32, at: str) {
+    fn live(mut self, what: str, count: i32, at: String) {
         let found = answer(mut self.rig, "execute if entity @e[{what}]")
         assert(if count == 0 { found.contains("failed") } else { found.contains("Count: {count}") }, "{at}: {what} should be in the world {count} times: {found}")
     }
@@ -137,6 +143,39 @@ impl Case {
     fn stop(mut self) {
         self.rig.server.halt()
         self.wait_stopped()
+    }
+
+    fn settle_restart(mut self, deadline: RestartDeadline) {
+        loop {
+            match self.rig.server.restart_settle(some(deadline)) {
+                RestartSettle.Settled => break,
+                RestartSettle.Waiting => self.rig.wait_step(),
+                _ => panic("the world's save failed"),
+            }
+            assert(deadline.left_ns() > 0, "the world wasn't saved in 30 seconds")
+        }
+        assert(self.rig.server.seal_world().is_empty(), "a store didn't let go")
+    }
+
+    // A pregen makes `MADE` with a pig in it and lets go of it at once. With `large`, the pig takes over a
+    // megabyte, so its chunk is saved in a file of its own.
+    fn make(mut self, large: bool = false) {
+        let whole = parse_compound("\{id:\"minecraft:pig\",Pos:[1126.5d,-60.0d,8.5d],UUID:[I;1,2,3,4],NoAI:1b,PersistenceRequired:1b,Tags:[\"stored\"]\}")!
+        let Tag.Compound(m) = whole else panic("a pig that's no compound")
+        var pig = m.copy()
+        if large {
+            var noise = List<i32>()
+            var x: u32 = 2463534242
+            for _ in 0..300000 {
+                x ^= x << 13
+                x ^= x >> 17
+                x ^= x << 5
+                noise.push(i32.wrap(x))
+            }
+            pig.insert(String("noise"), Tag.IntArray(noise))
+        }
+        self.rig.server.stash_generated_entities(0, MADE, [Tag.Compound(pig)])
+        self.rig.server.flush_unloaded_generated(0)
     }
 
     fn wait_stopped(mut self) {
@@ -330,6 +369,37 @@ fn stops(v: Vanilla, journal: bool) {
     println("ok stops with {if journal { "a" } else { "no" }} journal")
 }
 
+// The server stops with several chunks' entities asked for, which come in at once: eight a pregen made, each
+// with a pig, and a cow in four of them. Each is saved, not only those of the first to come (CAL-2913).
+fn stops_with_many(v: Vanilla, made: bool) {
+    var c = start(v, "stops-with-many-{made}", false)
+    for x in 65..73 {
+        c.rig.console("summon cow 966.5 -60 4.5 \{NoAI:1b,PersistenceRequired:1b,Tags:[\"cow{x}\"]\}")
+    }
+    c.rig.tick_n(2)
+    for x in 65..73 {
+        if not made or x % 2 == 0 { c.rig.console("tp @e[tag=cow{x}] {x * 16 + 4}.5 -60 4.5") }
+        if made {
+            c.rig.server.stash_generated_entities(0, ChunkPos { x: x, z: 0 }, [parse_compound("\{id:\"minecraft:pig\",Pos:[{x * 16 + 6}.5d,-60.0d,8.5d],UUID:[I;1,2,4,{x}],NoAI:1b,PersistenceRequired:1b,Tags:[\"pig{x}\"]\}")!])
+        }
+    }
+    c.rig.server.flush_unloaded_generated(0)
+    // Long enough for the reads to all be back before the server looks.
+    unsafe { sleep(300000000) }
+    c.rig.server.halt()
+    unsafe { sleep(300000000) }
+    c.wait_stopped()
+    let disk = saved("{c.base}/world/dim0/entities")
+    for x in 65..73 {
+        for kind in ["cow", "pig"] {
+            if kind == "pig" and not made { continue }
+            let n = disk.split("\"{kind}{x}\"").len() - 1
+            assert(n == 1, "stopped with many, made {made}: {kind}{x} is saved {n} times:\n{disk}")
+        }
+    }
+    println("ok stops with many chunks {if made { "a pregen made" } else { "nobody asked for" }}")
+}
+
 // A hot restart comes with the read out and a cow in the chunk, and a sheep in one nobody asked for. The new
 // process has only the files, so this one hands on once both are in them.
 fn restarts(v: Vanilla, journal: bool) {
@@ -347,34 +417,152 @@ fn restarts(v: Vanilla, journal: bool) {
     }
     c.still_out("frozen")
     c.rig.server.slow_entity_read_for_test(0, none)
-    loop {
-        match c.rig.server.restart_settle(some(deadline)) {
-            RestartSettle.Settled => break,
-            RestartSettle.Waiting => c.rig.wait_step(),
-            _ => panic("the world's save failed"),
-        }
-        assert(deadline.left_ns() > 0, "the world wasn't saved in 30 seconds")
-    }
-    assert(c.rig.server.seal_world().is_empty(), "a store didn't let go")
+    c.settle_restart(deadline)
     once(saved("{c.base}/world/dim0/entities"), [PIG, COW, "\"away\""], "handed on")
     println("ok restarts with {if journal { "a" } else { "no" }} journal")
 }
 
-// A pregen makes a chunk with a pig in it, and lets go of it at once, after a cow was teleported there: the
-// journal hasn't asked for the chunk before, so the save after puts the two together.
-fn pregens(v: Vanilla) {
-    var c = start(v, String("pregens"), true, true)
+// A pregen makes a chunk with a pig in it, and lets go of it at once, after a cow was teleported there. Each
+// is saved once, whether the cow's only in the world, a save has asked for the chunk, or it's been saved
+// there and unloaded, and after a crash too (CAL-2913).
+fn pregens(v: Vanilla, journal: bool) {
+    for before in ["in the world", "asked for", "on the disk"] {
+        var c = start(v, "pregens-{journal}", journal, true)
+        c.run("tp @e[type=cow] 1124.5 -60 4.5")
+        c.rig.tick_n(12)
+        if before == "asked for" {
+            c.run("save-all")
+            c.rig.tick_n(6)
+        }
+        if before == "on the disk" {
+            c.run("save-all")
+            c.rig.tick_n(6)
+            once(c.on_disk(), [COW], String(before))
+        }
+        c.make()
+        c.rig.tick_n(6)
+        if journal { once(c.after_crash(), [PIG, COW], "{before}, and a crash") }
+        once(c.on_disk(), [PIG, COW], "{before}, and a save")
+        c.rig.server.flush_unloaded_generated(0)
+        c.rig.tick_n(6)
+        once(c.on_disk(), [PIG, COW], "{before}, and the pregen's next chunk")
+        c.run("forceload add 1120 0")
+        c.rig.tick_n(20)
+        c.live("tag=came", 1, "with the cow {before}, loaded")
+        c.live("tag=stored", 1, "with the cow {before}, loaded")
+        c.stop()
+        once(saved("{c.base}/world/dim0/entities"), [PIG, COW], "{before}, and stopped")
+        println("ok pregens with the cow {before} and {if journal { "a" } else { "no" }} journal")
+    }
+}
+
+// A pregen makes a chunk while the read of what's saved there is out: a full save, a stop and a hot restart
+// each have what it made once that's in, and none before, as it would be written over what's there.
+fn pregens_wait(v: Vanilla, how: str) {
+    var c = start(v, "pregens-{how}", true, true)
     c.run("tp @e[type=cow] 1124.5 -60 4.5")
-    c.rig.tick_n(12)
-    let pig = parse_compound("\{id:\"minecraft:pig\",Pos:[1126.5d,-60.0d,8.5d],UUID:[I;1,2,3,4],NoAI:1b,PersistenceRequired:1b,Tags:[\"stored\"]\}")!
-    c.rig.server.stash_generated_entities(0, ChunkPos { x: 70, z: 0 }, [pig])
-    c.rig.server.flush_unloaded_generated(0)
+    c.run("save-all")
     c.rig.tick_n(6)
-    once(c.on_disk(), [PIG, COW], "made with a cow in it")
-    c.rig.server.flush_unloaded_generated(0)
+    once(c.on_disk(), [COW], "before the pregen")
+    c.rig.server.slow_entity_read_for_test(0, some(MADE))
+    c.make()
+    c.rig.tick_n(30)
+    c.still_out("made")
+    once(c.on_disk(), [COW], "saved with the read out")
+    let deadline = RestartDeadline { frozen: unsafe { Instant.now() }, budget_ns: 30000000000 }
+    match how {
+        "restart" => {
+            c.rig.server.freeze_for_restart(c.rig.now)
+            for _ in 0..50 {
+                let RestartSettle.Waiting = c.rig.server.restart_settle(some(deadline)) else panic("the world was handed on without the chunk")
+                c.rig.wait_step()
+            }
+        },
+        "stop" => {
+            c.rig.server.halt()
+            for _ in 0..100 { c.rig.wait_step() }
+            assert(c.rig.server.saves_away() > 0, "the server stopped without the chunk")
+        },
+        _ => {},
+    }
+    c.still_out(how)
+    match how {
+        "restart" => {
+            c.rig.server.slow_entity_read_for_test(0, none)
+            c.settle_restart(deadline)
+        },
+        "stop" => {
+            c.rig.server.slow_entity_read_for_test(0, none)
+            c.wait_stopped()
+        },
+        "stop once it's in" => {
+            c.rig.server.slow_entity_read_for_test(0, none)
+            while c.rig.server.entity_reads_away_for_test(0) > 0 { c.rig.tick() }
+            c.stop()
+        },
+        _ => {
+            c.read_in()
+            _ = c.on_disk()
+        },
+    }
+    once(saved("{c.base}/world/dim0/entities"), [PIG, COW], how)
+    println("ok pregens with the read out, then a {how}")
+}
+
+// The write of what a pregen made with what was there fails, and what was there is still on the disk. Not on
+// Windows, which won't move a folder with an open file in it.
+fn pregens_refused(v: Vanilla) {
+    var c = start(v, String("pregens-refused"), true, true)
+    c.run("tp @e[type=cow] 1124.5 -60 4.5")
+    c.run("save-all")
+    c.rig.tick_n(6)
+    once(c.on_disk(), [COW], "before the pregen")
+    // The chunk's own file can't be made while its folder's somewhere else.
+    let (folder, aside) = ("{c.base}/world/dim0/entities", "{c.base}/world/dim0/aside")
+    rename(folder.copy(), aside.copy())!
+    c.make(true)
+    c.rig.tick_n(12)
+    c.run("save-all flush")
+    rename(aside, folder.copy())!
+    let disk = saved(folder)
+    assert(times(disk, COW) == 1 and times(disk, PIG) == 0, "with the write refused, the disk has the cow {times(disk, COW)} times and the pig {times(disk, PIG)}")
+    let logged = c.rig.server.take_logs()
+    assert(logged.any(|e| "{e.message}".contains("Failed to store entity chunk [{MADE.x}, {MADE.z}]")), "the write wasn't refused")
     c.stop()
-    once(saved("{c.base}/world/dim0/entities"), [PIG, COW], "made with a cow in it, and stopped")
-    println("ok pregens")
+    println("ok pregens with a write that's refused")
+}
+
+// A chunk whose saved entities can't be read stays as it is on the disk when a pregen makes it. Not on
+// Windows, which won't write over a file another has open.
+fn pregens_unreadable(v: Vanilla) {
+    var c = start(v, String("pregens-unreadable"), false, true)
+    c.run("tp @e[type=cow] 1124.5 -60 4.5")
+    c.run("save-all")
+    c.rig.tick_n(6)
+    once(c.on_disk(), [COW], "before the pregen")
+    let file = "{c.base}/world/dim0/entities/r.2.0.mca"
+    var bytes = read(file.copy())!
+    // The first byte of the chunk's zlib stream, after its length and compression. A compression there
+    // isn't would do for no chunk at all, in vanilla too, and be written over.
+    let place = usize.wrap(MADE.x & 31) * 4
+    let sectors = u32_be(bytes, place)
+    let at = usize(sectors >> 8) * 4096 + 5
+    assert(bytes[at - 1] == 2 and bytes[at] == 0x78, "the chunk's compressed as {bytes[at - 1]}, {bytes[at]}")
+    bytes[at] = 0xFF
+    write(file.copy(), bytes)!
+    c.make()
+    c.rig.tick_n(6)
+    c.run("save-all flush")
+    c.rig.server.flush_unloaded_generated(0)
+    let logged = c.rig.server.take_logs()
+    assert(logged.any(|e| "{e.message}".contains("Failed to load entity chunk [{MADE.x}, {MADE.z}]")), "the chunk was read")
+    c.stop()
+    bytes = read(file.copy())!
+    assert(u32_be(bytes, place) == sectors and bytes[at] == 0xFF, "the pregen wrote over a chunk that can't be read")
+    bytes[at] = 0x78
+    write(file, bytes)!
+    once(saved("{c.base}/world/dim0/entities"), [COW], "once it can be read")
+    println("ok pregens with a chunk that can't be read")
 }
 
 // A recording of a cow teleported into the chunk with the read out, and out of it again, and of a sheep
@@ -408,7 +596,9 @@ fn replays(v: Vanilla) {
 pub fn main() {
     var v = load_vanilla_data()
     v.world.settings.entities_wait_ns = 5000000
-    let only = if args().len() > 0 { args()[0].copy() } else { String() }
+    // Not an argument: CI's suite is one program, whose arguments are the names of the tests it runs.
+    let only = variable("CALCITE_CAL1902_CASE") ?? String()
+    assert(only.is_empty() or ["unloads", "saves", "moves", "leaves", "stops", "restarts", "regions", "pregens", "replays"].any(|name| only == name), "there's no case {only}")
     if only.is_empty() or only == "unloads" { unloads(v) }
     if only.is_empty() or only == "saves" { saves(v) }
     if only.is_empty() or only == "moves" {
@@ -419,6 +609,8 @@ pub fn main() {
     if only.is_empty() or only == "stops" {
         stops(v, false)
         stops(v, true)
+        stops_with_many(v, false)
+        stops_with_many(v, true)
     }
     if only.is_empty() or only == "restarts" {
         restarts(v, false)
@@ -430,7 +622,15 @@ pub fn main() {
         moves(v, some(4))
         set_workers(original)
     }
-    if only.is_empty() or only == "pregens" { pregens(v) }
+    if only.is_empty() or only == "pregens" {
+        pregens(v, false)
+        pregens(v, true)
+        for how in ["save", "stop", "stop once it's in", "restart"] { pregens_wait(v, how) }
+        if os() != "windows" {
+            pregens_refused(v)
+            pregens_unreadable(v)
+        }
+    }
     if only.is_empty() or only == "replays" { replays(v) }
     println("ok")
 }

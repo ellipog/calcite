@@ -38,9 +38,6 @@
 /// each, as the rig's agent writes vanilla's with `trace`, to line their moves up (CAL-159);
 /// with `--entity-controls` too, each mob's line goes on with its move and look controls, as the
 /// agent's `controls` writes them (CAL-180).
-/// `--live-region-actors` enables read-only world actors and prints phase timings at exit.
-/// Gameplay still runs on the coordinator. Pass the flag again to exercise actors in replay
-/// (D21, D52).
 ///
 /// `--contain-test DIRECTIVES` panics inside the jobs whose panics are contained, as
 /// `server.contain` lists them, for the crash rig (CAL-1046).
@@ -87,8 +84,9 @@ import plugin.notices.{entries, ops_chat}
 import plugin.pack.{describe, pack_plugin, warning}
 import server.config.{CalciteConfig, default_text}
 import server.heartbeat.{DEFAULT_URL as HEARTBEAT_URL, Heartbeat, ID_FILE as HEARTBEAT_ID_FILE, INITIAL_DELAY_MS as HEARTBEAT_INITIAL_DELAY_MS, INTERVAL_MS as HEARTBEAT_INTERVAL_MS, send_once as heartbeat_send_once, suppressed_by_env as heartbeat_suppressed_by_env}
-import server.i18n.{Locale, console_after_crash, console_bad_port, console_cant_listen, console_eula_hint, console_heartbeat, console_mgmt_cant_start, console_overload, console_services_env, console_stopping, log_launch_updated_failed, log_anti_xray_fake_ores_bad, log_launch_upgraded, log_restart_ip_change_failed, log_restart_ip_change_lost, log_restart_ip_changed, log_restart_ip_port_change_failed, log_restart_ip_port_changed, log_restart_ip_unknown, log_restart_mgmt_failed, log_restart_port_change_failed, log_restart_port_changed, updater_empty_restarting, updater_handoff_received, updater_restart_resuming, updater_start_rollback_failed, updater_start_rolled_back, updater_waiting_empty, updater_waiting_restart}
-import server.i18n.{log_local_identity_inactive, log_plugins_restore_aside, log_plugins_restore_aside_stuck, log_plugins_restore_kept, log_plugins_restore_not_done, log_plugins_restore_sessions_dropped, log_plugins_restore_stuck, log_plugins_restore_waiting, log_plugins_restore_waiting_held, log_plugins_restored, log_restart_plugin_state, log_threads, pack_done, pack_failed}
+import server.i18n.{Locale, console_after_crash, console_bad_port, console_cant_listen, console_eula_hint, console_heartbeat, console_mgmt_cant_start, console_services_env, console_stopping, log_launch_updated_failed, log_anti_xray_fake_ores_bad, log_launch_upgraded, log_restart_ip_change_failed, log_restart_ip_change_lost, log_restart_ip_changed, log_restart_ip_port_change_failed, log_restart_ip_port_changed, log_restart_ip_unknown, log_restart_mgmt_failed, log_restart_port_change_failed, log_restart_port_changed, updater_empty_restarting, updater_handoff_received, updater_restart_resuming, updater_start_rollback_failed, updater_start_rolled_back, updater_waiting_empty, updater_waiting_restart}
+import server.i18n.{log_local_identity_inactive, log_parallel_regions_option, log_plugins_restore_aside, log_plugins_restore_aside_stuck, log_plugins_restore_kept, log_plugins_restore_not_done, log_plugins_restore_sessions_dropped, log_plugins_restore_stuck, log_plugins_restore_waiting, log_plugins_restore_waiting_held, log_plugins_restored, log_restart_plugin_state, log_threads, pack_done, pack_failed}
+import server.profiler_ui.{overload_entries}
 import server.threads.{here as thread_plan}
 import server.build_info.{BUILD_COMMIT}
 import server.profile_facts.{BuildFacts, start_settings}
@@ -116,7 +114,7 @@ import server.pregen.{Task as PregenTask, saved_id as pregen_id, saved_tasks}
 import server.profiler.{STEP_LOOP_END, STEP_SWEEP}
 import server.properties.{ServerProperties, load, new_secret, settled}
 import server.eula.{EULA_LINK, read_eula}
-import server.options.{HELP, Options, parse, split}
+import server.options.{HELP, Options, parallel_regions, parse, split}
 import server.query.{Query, QueryInfo}
 import server.rcon.{Rcon}
 import server.restart.{Adoption, QueryPlace, RconPlace, Restarter, adopt_control, program_path, receive, receive_prewarmed}
@@ -715,6 +713,12 @@ fn flag(arguments: List<String>, name: String) -> String? {
         }
     }
     return none
+}
+
+// How many regions there were and how long the tick's parts took, for the benchmark and the lockstep
+// check, which ask for it with `CALCITE_REGION_REPORT`.
+fn region_report(network: Network) -> String? {
+    return if variable("CALCITE_REGION_REPORT") != none { network.live_actor_report() } else { none }
 }
 
 // A link replaying the input log at `path`, which fails if it can't be read or isn't one.
@@ -3158,9 +3162,8 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, packe
     if packet_dump != none {
         network.watch_lockstep_topology()
     }
-    if arguments.contains("--live-region-actors") {
-        network.enable_live_actors()
-    }
+    if arguments.contains("--live-region-actors") and replaying == none { info(mut out, log_parallel_regions_option(server_locale)) }
+    let by_region = network.use_parallel_regions(parallel_regions(config.parallel_regions, arguments))
     network.set_locale(server_locale, locale_auto)
     network.allow_registry_reload(config.reconfigure_plugin_registries())
     // Before the plugins, which are handed the item codecs as they're installed.
@@ -3244,7 +3247,9 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, packe
     network.set_idle_timeout(props.player_idle_timeout, kept_properties)
     network.set_text_filter(text_filter)
     network.configure_profiler(config.profile_upload, config.profile_url.copy(), config.profile_spike_ms)
-    network.describe_to_profiles(built_from(), start_settings(props, config))
+    var ran_with = config.copy()
+    ran_with.parallel_regions = some(by_region)
+    network.describe_to_profiles(built_from(), start_settings(props, ran_with))
     let entity_trace = flag(arguments, "--entity-trace")
     if entity_trace != none {
         network.trace_entities()
@@ -3333,7 +3338,7 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, packe
     network.set_pack_downloads(config.plugin_resource_pack_downloads)
     if let name = gate_socket {
         network.set_gate(name.copy())
-        network.set_gate_sends(restarter.gate_sends)
+        network.set_gate_sends(restarter.gate_sends, restarter.gate_parts)
         let gate_port = u16.parse(flag(arguments, "--gate-port") ?? String()) ?? port
         restarter.port = gate_port
         network.set_listen_port(gate_port)
@@ -3640,9 +3645,7 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, packe
         if packet_dump != none {
             try network.finish_lockstep_dump()
         }
-        if let report = network.live_actor_report() {
-            println(report)
-        }
+        if let report = region_report(network) { println(report) }
         if let saved = network.finish_cli_profile() {
             info(mut out, "Wrote replay profile to {saved}")
         }
@@ -3715,9 +3718,7 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, packe
     if packet_dump != none {
         try network.finish_lockstep_dump()
     }
-    if let report = network.live_actor_report() {
-        println(report)
-    }
+    if let report = region_report(network) { println(report) }
     if let d = mut network.driver.value { d.host.shutdown() }
     network.clear_plugin_players()
     plugin_notices(mut network, mut out)
@@ -4488,8 +4489,9 @@ fn run(net: Net, network: mut Network, start: Instant, typed: own Receiver<Conso
                 } else {
                     step = network.tick_nanos()
                     if let warn = overload.check(now, mut next, step) {
-                        let loc = out.locale()
-                        out.entry("Server thread", Entry.warn("Can't keep up! Is the server overloaded? Running {warn.behind_ms}ms or {warn.skipped_ticks} ticks behind").calcite(Look.Words(console_overload(loc, warn.behind_ms, warn.skipped_ticks, warn.window_s, warn.avg_ms))).diagnostic())
+                        for e in overload_entries(warn, network.overload_cause(warn.ticks), out.locale()) {
+                            out.entry("Server thread", e.copy())
+                        }
                     }
                 }
                 next += step

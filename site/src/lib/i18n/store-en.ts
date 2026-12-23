@@ -310,7 +310,7 @@ export interface StudioDict {
 	replace: string;
 	trailerProblems: Record<'type' | 'size' | 'length' | 'frame', string>;
 	fields: Record<DraftField | 'kind', string>;
-	problems: { required: string; format: string; long: string; taken: string; tags: string; commands: string; link: string; hidden: string };
+	problems: { required: string; format: string; long: string; taken: string; tags: string; commands: string; link: string; license: string; hidden: string };
 	chooseCategory: string;
 	translations: string;
 	tagsPlaceholder: string;
@@ -495,7 +495,7 @@ export const STORE_EN: StoreDict = {
 		protect_mining: 'Can stop players from mining blocks',
 		action_audit: 'Reads who changes blocks and items, with the contents of containers and inventories, and can stop players from mining',
 		udp_listen: 'Receives UDP messages on a network port and answers them',
-		mine_from_origin: 'Keeps mining for a player who has moved away, up to 16 blocks from the first block',
+		mine_from_origin: 'Keeps mining for a player who has moved away, up to 16 blocks from the first block unless you set another distance',
 		mining_observer: 'Reads what players mine and what anti-xray shows them nearby',
 		visibility_control: 'Makes anti-xray stricter for a player for a while',
 		whole_world: 'Reaches every player, block and entity from any call',
@@ -767,6 +767,7 @@ export const STORE_EN: StoreDict = {
 			commands: 'Commands',
 			trailer: 'Video',
 			authors: 'Original authors',
+			maintainers: 'Port maintainers',
 			description: 'Description',
 		},
 		problems: {
@@ -777,6 +778,7 @@ export const STORE_EN: StoreDict = {
 			tags: 'At most {n} tags',
 			commands: 'At most {n} commands',
 			link: '{field} must be an https:// link to a page, with no ? or #',
+			license: '{field} must be an SPDX expression, such as MIT or Apache-2.0 OR MIT',
 			hidden: '{field} has a hidden character, such as the one in some emoji',
 		},
 		chooseCategory: 'Choose category',

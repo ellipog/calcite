@@ -233,7 +233,7 @@ Returnerar 0 vid framgång.
 
 ## try_break_as_player
 
-Ställ ett block i kö för en senare tick. Prenumerera först på `player_mined` och `player_break_result`. Den senaste lyckade direkta brytningen i överlevnad godkänner förfrågningar i upp till 200 tickar. Servern kontrollerar den levande spelaren, världen, regionen, räckvidden, blocket och verktyget igen innan brytningen. En avvisad förfrågan bryter aldrig blocket. Med `mine_from_origin` godtas också ett mål utanför normal räckvidd inom högst 16 block från den ursprungliga brytningen i tre dimensioner. Följdbrytningar flyttar aldrig centrum och förnyar inte tidsgränsen.
+Ställ ett block i kö för en senare tick. Prenumerera först på `player_mined` och `player_break_result`. Den senaste lyckade direkta brytningen i överlevnad godkänner förfrågningar i upp till 200 tickar. Servern kontrollerar den levande spelaren, världen, regionen, räckvidden, blocket och verktyget igen innan brytningen. En avvisad förfrågan bryter aldrig blocket. Med `mine_from_origin` godtas också ett mål utanför normal räckvidd inom högst 16 block från den ursprungliga brytningen i tre dimensioner, eller så långt serverägaren har angett för pluginen. Följdbrytningar flyttar aldrig centrum och förnyar inte tidsgränsen.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
