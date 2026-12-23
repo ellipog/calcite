@@ -4,10 +4,12 @@
 module plugin.live_recipes
 
 import json.tree.{Json, Member}
-import nbt.tag.{Tag}
+import nbt.snbt.{parse_compound}
+import nbt.tag.{Accounter, Tag, read_any}
 import plugin.crafting.{RecipeReader}
 import registry.components.{ItemCodecs}
 import registry.codecs.{field}
+import registry.registries.{Registries, builtin_registries}
 import resources.identifier.{Identifier}
 import world.recipes.{EXACT, Recipes}
 import world.strict_stack.{strict_error}
@@ -93,96 +95,113 @@ pub fn changed_by(now: Recipes, ops: List<RecipeOp>) -> LiveRecipes {
 }
 
 /// A recipe as a plugin gives it while the server runs: what a data pack's reads as in NBT, but its
-/// result is a whole stack, any component in it, and an ingredient can be a compound with whole
+/// result is a whole stack, with any component, and an ingredient can be a compound with whole
 /// stacks in `calcite:exact`. As the server keeps it, or none where it's no recipe.
 pub fn read_live(reader: RecipeReader, recipe: Tag, items: ItemCodecs) -> List<u8>? {
-    let Tag.Compound(given) = recipe else return none
     let Tag.Str(kind) = field(recipe, "type") else return none
     let ok(named) = Identifier.parse(kind) else return none
     let whole = named.to_string()
-    let makes = whole != "minecraft:smithing_trim"
-    let made_in = if whole == "minecraft:brewing" { "output" } else { "result" }
-    // The codec reads the rest, with a plain result and plain items in the whole stacks' places.
-    var exact = List<(String, String, Tag)>()
-    var members = List<Member>()
-    for (name, value) in given {
-        if name == made_in and makes {
-            members.push(Member { key: name.copy(), value: Json.Str(String("minecraft:stone")) })
-            continue
-        }
-        if name == "key" {
-            let Tag.Compound(symbols) = value else return none
-            var shown = List<Member>()
-            for (symbol, ingredient) in symbols {
-                let plain = plain_ingredient(ingredient, items, "key", symbol, mut exact) else return none
-                shown.push(Member { key: symbol.copy(), value: plain })
-            }
-            members.push(Member { key: name.copy(), value: Json.Object(shown) })
-            continue
-        }
-        if name == "ingredients" {
-            let Tag.List(list) = value else return none
-            var shown = List<Json>()
-            for i in 0..list.len() {
-                let plain = plain_ingredient(list[i], items, "ingredients", "{i}", mut exact) else return none
-                shown.push(plain)
-            }
-            members.push(Member { key: name.copy(), value: Json.Array(shown) })
-            continue
-        }
-        let plain = plain_ingredient(value, items, "", name, mut exact) else return none
-        members.push(Member { key: name.copy(), value: plain })
+    let made_in = match whole {
+        "minecraft:smithing_trim" => "",
+        "minecraft:brewing" => "output",
+        _ => "result",
     }
-    let read = reader.canonical(Json.Object(members)) else return none
-    let Tag.Compound(fields) = read else return none
-    var out = fields.copy()
-    if makes {
-        let stack = whole_stack(field(recipe, made_in), items) else return none
-        out.insert(String(made_in), stack)
-    }
-    for (within, name, stacks) in exact {
-        if within.is_empty() {
-            out.insert(name.copy(), stacks.copy())
-        } else if within == "key" {
-            var symbols = JavaHashMap<String, Tag>()
-            if let Tag.Compound(read_key) = out.find("key") { symbols = read_key.copy() }
-            symbols.insert(name.copy(), stacks.copy())
-            out.insert(String("key"), Tag.Compound(symbols))
-        } else {
-            let at = usize.parse(name) else return none
-            var put = List<Tag>()
-            if let Tag.List(list) = out.find("ingredients") { put = list.copy() }
-            if at >= put.len() { return none }
-            put[at] = stacks.copy()
-            out.insert(String("ingredients"), Tag.List(put))
-        }
+    // The codec reads the rest, with a plain result, and plain items in the whole stacks' places.
+    var kept = List<(List<String>, Tag)>()
+    let plain = plain_part(recipe, [], made_in, items, mut kept) else return none
+    var read = reader.canonical(plain) else return none
+    for (path, part) in kept {
+        let whole_again = put_back(read, path, 0, part) else return none
+        read = whole_again
     }
     var bytes = List<u8>()
-    if let err(_) = Tag.Compound(out).write_any(mut bytes) { return none }
+    if let err(_) = read.write_any(mut bytes) { return none }
     return some(bytes)
 }
 
-// What stands for `value` in the JSON the codec reads. Whole stacks are kept in `exact`, by what
-// they're in and their name there, with their items in their place.
-fn plain_ingredient(value: Tag, items: ItemCodecs, within: str, name: String, exact: mut List<(String, String, Tag)>) -> Json? {
-    if let Tag.Compound(m) = value {
-        if let Tag.List(stacks) = m.find(EXACT) {
-            if stacks.is_empty() { return none }
-            var kept = List<Tag>()
-            var ids = List<Json>()
-            for given in stacks {
-                let stack = whole_stack(given, items) else return none
-                let Tag.Str(id) = field(stack, "id") else return none
-                if not ids.contains(Json.Str(id.copy())) { ids.push(Json.Str(id)) }
-                kept.push(stack)
-            }
-            var one = JavaHashMap<String, Tag>()
-            one.insert(String(EXACT), Tag.List(kept))
-            exact.push((String(within), name.copy(), Tag.Compound(one)))
-            return some(Json.Array(ids))
-        }
+// What stands for `value` in the JSON the codec reads. What it can't read as it is, whole stacks,
+// goes in `kept` by its path.
+fn plain_part(value: Tag, path: List<String>, made_in: String, items: ItemCodecs, kept: mut List<(List<String>, Tag)>) -> Json? {
+    if path.len() == 1 and path[0] == made_in {
+        let stack = whole_stack(value, items) else return none
+        kept.push((path.copy(), stack))
+        return some(Json.Str(String("minecraft:stone")))
     }
-    return as_json(value, name)
+    return match value {
+        Tag.Str(s) => some(Json.Str(s.copy())),
+        Tag.Byte(n) => some(if path == ["show_notification"] { Json.Bool(n != 0i8) } else { Json.Number("{n}") }),
+        Tag.Short(n) => some(Json.Number("{n}")),
+        Tag.Int(n) => some(Json.Number("{n}")),
+        Tag.Long(n) => some(Json.Number("{n}")),
+        Tag.Float(x) => some(Json.Number("{x}")),
+        Tag.Double(x) => some(Json.Number("{x}")),
+        Tag.List(list) => {
+            var out = List<Json>()
+            for i in 0..list.len() {
+                var there = path.copy()
+                there.push("{i}")
+                let plain = plain_part(list[i], there, made_in, items, mut kept) else return none
+                out.push(plain)
+            }
+            some(Json.Array(out))
+        },
+        Tag.Compound(m) => {
+            if let Tag.List(stacks) = m.find(EXACT) {
+                let ids = exact_ids(stacks, path, items, mut kept) else return none
+                return some(Json.Array(ids))
+            }
+            var out = List<Member>()
+            for (key, one) in m {
+                var there = path.copy()
+                there.push(key.copy())
+                let plain = plain_part(one, there, made_in, items, mut kept) else return none
+                out.push(Member { key: key.copy(), value: plain })
+            }
+            some(Json.Object(out))
+        },
+        _ => none,
+    }
+}
+
+// The items of an ingredient's whole stacks, which go in `kept`.
+fn exact_ids(stacks: List<Tag>, path: List<String>, items: ItemCodecs, kept: mut List<(List<String>, Tag)>) -> List<Json>? {
+    var ids = List<Json>()
+    var whole = List<Tag>()
+    for given in stacks {
+        let stack = whole_stack(given, items) else return none
+        let Tag.Str(id) = field(stack, "id") else return none
+        let shown = Json.Str(id)
+        if not ids.contains(shown) { ids.push(shown) }
+        whole.push(stack)
+    }
+    if ids.is_empty() { return none }
+    var one = JavaHashMap<String, Tag>()
+    one.insert(String(EXACT), Tag.List(whole))
+    kept.push((path.copy(), Tag.Compound(one)))
+    return some(ids)
+}
+
+// `value` with `part` at the rest of `path`, or none where there's no such place in it.
+fn put_back(value: Tag, path: List<String>, from: usize, part: Tag) -> Tag? {
+    if from == path.len() { return some(part.copy()) }
+    match value {
+        Tag.Compound(m) => {
+            let was = m.find(path[from]) else return none
+            let now = put_back(was, path, from + 1, part) else return none
+            var out = m.copy()
+            out.insert(path[from].copy(), now)
+            return some(Tag.Compound(out))
+        },
+        Tag.List(list) => {
+            let at = usize.parse(path[from]) else return none
+            if at >= list.len() { return none }
+            let now = put_back(list[at], path, from + 1, part) else return none
+            var out = list.copy()
+            out[at] = now
+            return some(Tag.List(out))
+        },
+        _ => return none,
+    }
 }
 
 // A stack with everything in it, as the server saves one, or none for one it wouldn't have.
@@ -192,32 +211,25 @@ fn whole_stack(given: Tag, items: ItemCodecs) -> Tag? {
     return some(stack)
 }
 
-// The few kinds of value a recipe has besides its stacks, as JSON.
-fn as_json(value: Tag, name: String) -> Json? {
-    return match value {
-        Tag.Str(s) => some(Json.Str(s.copy())),
-        Tag.Byte(n) => some(if name == "show_notification" { Json.Bool(n != 0i8) } else { Json.Number("{n}") }),
-        Tag.Short(n) => some(Json.Number("{n}")),
-        Tag.Int(n) => some(Json.Number("{n}")),
-        Tag.Long(n) => some(Json.Number("{n}")),
-        Tag.Float(x) => some(Json.Number("{x}")),
-        Tag.Double(x) => some(Json.Number("{x}")),
-        Tag.List(list) => {
-            var out = List<Json>()
-            for one in list {
-                let plain = as_json(one, name) else return none
-                out.push(plain)
-            }
-            some(Json.Array(out))
-        },
-        Tag.Compound(m) => {
-            var out = List<Member>()
-            for (key, one) in m {
-                let plain = as_json(one, key) else return none
-                out.push(Member { key: key.copy(), value: plain })
-            }
-            some(Json.Object(out))
-        },
-        _ => none,
+@test
+fn a_live_recipe_keeps_its_stacks_as_they_are() {
+    let reader = RecipeReader.new()
+    let items = ItemCodecs.new(Shared(Registries { builtin: builtin_registries(), synced: [] }))
+    let given = parse_compound(#"{type:"crafting_shaped",pattern:["AB"],key:{A:"stone",B:{"calcite:exact":[{id:"minecraft:stick",count:3,components:{"minecraft:custom_data":{level:5b}}}]}},result:{id:"minecraft:diamond",count:2,components:{"minecraft:custom_data":{power:7L}}}}"#)!
+    let bytes = read_live(reader, given, items)!
+    var at = 0usize
+    var quota = Accounter.unlimited()
+    let read = read_any(bytes, mut at, mut quota)!
+    assert(field(read, "type") == Tag.Str(String("minecraft:crafting_shaped")))
+    let result = field(field(field(read, "result"), "components"), "minecraft:custom_data")
+    let said = result.to_snbt()
+    assert(said == #"{power:7L}"#, said)
+    let key = field(read, "key")
+    assert(field(key, "A") == Tag.Str(String("minecraft:stone")))
+    let exact = field(key, "B").to_snbt()
+    assert(exact == #"{"calcite:exact":[{components:{"minecraft:custom_data":{level:5b}},count:3,id:"minecraft:stick"}]}"#, exact)
+    // What's no recipe isn't read.
+    for wrong in [#"{type:"crafting_shaped",pattern:["AB"],key:{A:"stone"},result:{id:"stone"}}"#, #"{type:"nothing"}"#, #"{type:"stonecutting",ingredient:{"calcite:exact":[]},result:{id:"stone"}}"#, #"{type:"stonecutting",ingredient:"stone",result:{id:"minecraft:stone",count:100}}"#] {
+        assert(read_live(reader, parse_compound(wrong)!, items) == none, wrong)
     }
 }
