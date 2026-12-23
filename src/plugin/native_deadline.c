@@ -256,9 +256,16 @@ static uint64_t cpu_ns(const Deadline *d) {
 #endif
 }
 
+// Whether a call's CPU time is counted from the runtime's own reading as it began. Only where that's
+// of the clock the ticker reads: on the others it's counted from a reading taken here.
+#if defined(_WIN32) || defined(__APPLE__)
+enum { RUNTIME_READINGS = 0 };
+#else
+enum { RUNTIME_READINGS = 1 };
+#endif
+
 // Counts the calling thread's CPU time from `reading`, one of its CPU clock no later than now, and
-// holds it to `limit` from there. Only where the runtime's readings come from the clock the ticker
-// reads: on the others it counts from a reading of its own, to the call's own limit.
+// holds it to `limit` from there, or from a reading taken here to the call's own limit.
 static void begin_cpu(Deadline *d, uint64_t reading, uint64_t limit) {
 #if defined(_WIN32)
     HANDLE self = GetCurrentThread();
@@ -276,14 +283,9 @@ static void begin_cpu(Deadline *d, uint64_t reading, uint64_t limit) {
     d->cpu_clock = d->thread != MACH_PORT_NULL;
 #else
     d->cpu_clock = pthread_getcpuclockid(pthread_self(), &d->thread) == 0;
-    d->began_cpu = reading;
-    d->cpu_limit = limit;
-    return;
 #endif
-    (void)reading;
-    (void)limit;
-    d->began_cpu = cpu_ns(d);
-    d->cpu_limit = d->limit;
+    d->began_cpu = RUNTIME_READINGS ? reading : cpu_ns(d);
+    d->cpu_limit = RUNTIME_READINGS ? limit : d->limit;
 }
 
 uint64_t calcite_deadline_clock_load(uint64_t at) {
@@ -321,9 +323,9 @@ static enum Expiry budget_expiry(const Deadline *d, uint64_t wall) {
     if (elapsed - d->limit < credit) return NOT_EXPIRED;
     if (!d->cpu_clock) return WALL_LIMIT;
     uint64_t cpu = cpu_ns(d);
-    if (!cpu) return NOT_EXPIRED;
-    // One past the thread's own time is another thread's, which leaves the call its wall time.
-    if (cpu < d->began_cpu) return WALL_LIMIT;
+    // A runtime's reading past the thread's own time is another thread's, which leaves the call its
+    // wall time.
+    if (cpu < d->began_cpu) return cpu && RUNTIME_READINGS ? WALL_LIMIT : NOT_EXPIRED;
     return cpu - d->began_cpu >= d->cpu_limit + credit ? CPU_LIMIT : NOT_EXPIRED;
 }
 
