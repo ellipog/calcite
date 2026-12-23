@@ -235,6 +235,8 @@ calx rig/runner/sessions.calx --compare-only --show 0
 
 `--config-file FILE` names the configurations in a file, one a line, and `--jobs N` runs N at once. `--server-bin` and `--bot-bin` use a Calcite and a bot already built. `--per-config-dir DIR` writes each configuration's output to a file of its own there as it finishes, and `--done-file FILE` adds a line to FILE for each (CAL-1429).
 
+`--setting NAME=VALUE`, given once for each, puts that line at the end of Calcite's `calcite.properties`, so any session can run with a setting that's off by default, such as `--setting parallel-regions=true` (CAL-2988). Vanilla's side is the same with it as without, so its cached recordings still count.
+
 #### What both servers are given
 
 Both servers get the same `server.properties`: offline, a flat world named by its seed with no structures, peaceful, a view of 4 chunks, a pause once they've been empty 2 seconds, and `white-list=true`, with a `whitelist.json` that lists the bot. The bot runs only once each server has paused, so it joins both at the same game time ([D315](../docs/decisions.md)).
