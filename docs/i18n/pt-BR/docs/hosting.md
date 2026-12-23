@@ -443,6 +443,7 @@ Alguns panics derrubam só aquilo em que estavam, e o servidor continua. Isso va
 | Codificando pacotes para um jogador | A conexão desse jogador é fechada |
 | Interpretando um comando | Quem o enviou recebe "An unexpected error occurred while trying to execute that command" |
 | Iluminando chunks | A iluminação da dimensão recomeça e ilumina de novo todo chunk carregado; até lá, os chunks mantêm a luz que tinham. Os chunks salvos nesse meio-tempo são salvos sem iluminação e são iluminados de novo quando carregam outra vez. |
+| Consultar plugins sobre um golpe ou uma cura durante a [chamada live](plugins/live-instance.md) de um plugin | O golpe ou a cura continua como se nenhum plugin tivesse sido consultado |
 
 Cada um escreve um crash report em `crash-reports/contained-<time>-<where>.txt`, ou, no caso de um chunk, em `debug/`, e registra onde ele está. Mais de 20 deles em um minuto no mesmo lugar é um crash, ou mais de 3 na iluminação. Um panic em qualquer outro lugar é um crash.
 

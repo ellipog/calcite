@@ -2220,13 +2220,14 @@ struct ServiceFrame {
     tape: u64 = 0
     // The plugins subscribed to each plugin event, by load-order slot (CAL-2085).
     subs: Shared<Map<u32, List<(usize, u32)>>>
-    // The plugin whose live call this invocation is made in the middle of (CAL-2676).
-    within: usize? = none
+    // The plugins whose calls this invocation is made in the middle of, `PluginHost.living_all`
+    // (CAL-2676).
+    within: List<usize> = []
 }
 
 impl ServiceFrame {
     fn available(self, slot: usize) -> bool {
-        if slot >= self.plugins.count or self.within == some(slot) { return false }
+        if slot >= self.plugins.count or self.within.contains(slot) { return false }
         for i in 0..=usize(self.depth) {
             if self.active[i] == slot { return false }
         }
@@ -4075,10 +4076,18 @@ pub struct PluginHost {
     // which the calls `step_out` lets run in the middle of it go through (CAL-2676).
     living: usize? = none
     living_at: u64 = 0
+    // The address of that call's `ServiceFrame`, 0 where it has none: whose services and plugin events
+    // it's in now.
+    living_frame: u64 = 0
     // Whether that call was lent `bindings` themselves, as `invoke_live` lends them.
     living_lent: bool = false
     // While they do: what's that call's alone, the client it's charged to and the fuel it had left.
     aside: List<(CallAside, u64, i64)> = []
+    /// What panicked as plugins were asked in the middle of a live call, which goes on as if they
+    /// hadn't been, for the server to report (CAL-2676).
+    pub asked_panics: List<Panic> = []
+    /// Has the next plugins asked in the middle of a live call panic in the server's own code.
+    pub ask_panics_for_test: bool = false
     // The service clock `Bindings.folder_clock` points at, laid out as `invoke_routed` has its own.
     folder_clock: Box<[u64; 5]>? = none
     // The clock calls are timed on, which each guard has a copy of, a set clock's time and thread
@@ -6389,36 +6398,52 @@ impl PluginHost {
     // Whether plugin `i`'s calls run: it's enabled, and so is the account of its terrain pool
     // where it has one.
     fn calls_run(self, i: usize) -> bool {
-        if not self.plugins[i].enabled or self.within() == some(i) { return false }
+        if not self.plugins[i].enabled or self.within(i) { return false }
         if let pool = self.plugins[i].pool { return not pool.account.disabled() }
         return true
     }
 
-    // The plugin whose live call `step_out` stepped out of, which no call reaches meanwhile: its
-    // instance is in the middle of that one (CAL-2676).
-    fn within(self) -> usize? {
-        return if self.aside.is_empty() { none } else { self.living }
+    // The plugins the live instance's call under way is in the middle of: its own, and those whose
+    // service or handler of a plugin event it called, one in another (CAL-2676).
+    fn living_all(self) -> List<usize> {
+        let i = self.living else return []
+        var all: List<usize> = [i]
+        if self.living_frame == 0 { return all }
+        let cell: [u64; 1] = [self.living_frame]
+        let frame = unsafe { cell.as_ptr().cast<*ServiceFrame>().read().to_box() }
+        for n in 1..=usize(frame.value.depth) { all.push(frame.value.active[n]) }
+        unsafe { _ = frame.into_ptr() }
+        return all
     }
 
-    /// Whether, in the middle of a live instance's call, an enabled plugin other than the one it's of
-    /// subscribes to the built-in event `event` (CAL-2676).
+    // Whether `step_out` stepped out of a live call that plugin `i` is in the middle of, so no call
+    // reaches it meanwhile: its memory is in use (CAL-2676).
+    fn within(self, i: usize) -> bool {
+        return not self.aside.is_empty() and self.living_all().contains(i)
+    }
+
+    /// Whether, in the middle of a live instance's call, an enabled plugin that call isn't in the middle
+    /// of, `living_all`, subscribes to the built-in event `event` (CAL-2676).
     pub fn heard_outside(self, event: u32) -> bool {
-        let i = self.living else return false
-        if not self.hooks.has(event) { return false }
+        if self.living == none or not self.hooks.has(event) { return false }
+        let all = self.living_all()
         for (plugin, _) in self.events[usize(event)] {
-            if plugin != i and self.plugins[plugin].enabled { return true }
+            if not all.contains(plugin) and self.plugins[plugin].enabled { return true }
         }
         return false
     }
 
     /// Steps out of the live instance's call under way, so other plugins' handlers can be called as if
-    /// it weren't, all but its own plugin's, till `step_back`; false where there's none to step out of
-    /// (CAL-2676).
+    /// it weren't, all but those of the plugins it's in the middle of, till `step_back`; false where
+    /// there's none to step out of. What runs till then has its own fuel, and must be contained, so
+    /// that `step_back` comes whatever becomes of it (CAL-2676).
     pub fn step_out(mut self) -> bool {
         if not self.calling or not self.aside.is_empty() { return false }
         let i = self.living else return false
         self.swap_living(i)
-        self.aside.push((self.bindings.put_aside(), self.client, unsafe { cx_fuel_left() }))
+        let fuel = unsafe { cx_fuel_left() }
+        self.aside.push((self.bindings.put_aside(), self.client, fuel))
+        if fuel >= 0 { unsafe { cx_fuel_set(-1) } }
         self.client = 0
         self.calling = false
         return true
@@ -6719,7 +6744,7 @@ impl PluginHost {
         // Like on_unload, a notification during shutdown cannot borrow a
         // service or permission provider that may already have shut down. Nor can a call made in the
         // middle of a provider's own live call borrow it (CAL-2676).
-        let busy = if let w = self.within() { winner == some(u32.wrap(w)) } else { false }
+        let busy = if let w = winner { self.within(usize(w)) } else { false }
         var voting = not self.bindings.unrouted and winner != none and winner != some(u32.wrap(i)) and not busy and self.services != none
         if voting {
             if let Backend.Foreign(_, _) = self.plugins[usize(winner!)].backend { voting = false }
@@ -6849,6 +6874,10 @@ impl PluginHost {
     /// Dispatch a built-in event and return what its handlers made of it. Each handler gets the
     /// fields as the ones before it left them; a fault drops what that handler set.
     pub fn dispatch_fields(mut self, event: u32, scope: u32, input: List<u8>, entity: EventEntity? = none) -> EventOutcome {
+        if self.ask_panics_for_test and self.stepped_out() {
+            self.ask_panics_for_test = false
+            panic("a test has this fail")
+        }
         return self.dispatch_without_tape(event, scope, input, none, true, none, entity: entity)
     }
 
@@ -8029,9 +8058,10 @@ impl PluginHost {
         let left = self.plugins[i].guard.left_ns(budget)
         var active = [0usize; 1 + usize(MAX_SERVICE_DEPTH)]
         active[0] = i
-        var frame = ServiceFrame { plugins: plugins, active: active, bindings_at: unsafe { u64(addr_of(mut self.bindings).addr()) }, service_clock: self.bindings.service_clock, call_clock: self.call_clock, began: self.call_clock.stamp(), deadline_ns: left, room_ns: self.plugins[i].guard.backstop_left_ns(budget), tape: self.routes_at, subs: self.plugin_subs.copy(), within: self.within() }
+        var frame = ServiceFrame { plugins: plugins, active: active, bindings_at: unsafe { u64(addr_of(mut self.bindings).addr()) }, service_clock: self.bindings.service_clock, call_clock: self.call_clock, began: self.call_clock.stamp(), deadline_ns: left, room_ns: self.plugins[i].guard.backstop_left_ns(budget), tape: self.routes_at, subs: self.plugin_subs.copy(), within: if self.aside.is_empty() { [] } else { self.living_all() } }
         let lent_at = unsafe { u64(addr_of(mut frame).addr()) }
         frame.stack_at = lent_at
+        if scope == SCOPE_LIVE { self.living_frame = lent_at }
         var provider: Box<ProviderFrame>? = none
         if let owner = voter {
             var bindings = self.bindings.copy()
@@ -8045,6 +8075,7 @@ impl PluginHost {
         }
         self.bindings.router = some(Router { at: lent_at })
         var out = invoke(mut self.plugins[i], mut self.runtimes, self.bindings, handler, slot, Entry.Call, scope, false, budget, kind, subject, input, statuses_fault)
+        if scope == SCOPE_LIVE { self.living_frame = 0 }
         if frame.act_service and (frame.act_failed or frame.exhausted) {
             out.effects = Effects()
             if out.fault == none and out.code() >= 0 {

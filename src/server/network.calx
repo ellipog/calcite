@@ -291,7 +291,7 @@ import std.pool.{Pool, workers}
 import std.env.{arch, args as program_args, os, variable}
 import std.thread
 import std.thread.{Task as ThreadTask}
-import std.panic.{Panic, isolate, isolate_owned}
+import std.panic.{Panic, isolate, isolate_owned, isolate_unsafe}
 import std.time.{Instant, ThreadClock, Timestamp}
 import std.panic.{pop_context, push_context_values}
 import storage.entities.{logger as entity_logger, write_entities}
@@ -3712,12 +3712,26 @@ fn turn_event(turn: mut GoalTurn, frame: CombatFrame, d: usize, here: u64, mob: 
     let world = frame.worlds.value[d].0
     if world == 0 { return none }
     let ok(input) = frame_event(fields) else return none
-    if turn.live {
-        if not turn.driver.host.heard_outside(event) or not turn.driver.host.step_out() { return none }
+    if not turn.live { return turn_asked(mut turn, frame, d, here, mob, victim, event, input, by) }
+    if not turn.driver.host.heard_outside(event) or not turn.driver.host.step_out() { return none }
+    // A panic is contained, as `Network.step_back_from` has it.
+    let at = unsafe { u64(addr_of(mut turn).addr()) }
+    var asked: EventOutcome? = none
+    var failed_as: Panic? = none
+    match unsafe {
+        isolate_unsafe(|| {
+            var lent = turn_at(at)
+            let outcome = turn_asked(mut lent.value, frame, d, here, mob, victim, event, input, by)
+            _ = lent.into_ptr()
+            outcome
+        })
+    } {
+        ok(outcome) => asked = outcome,
+        err(p) => failed_as = some(p),
     }
-    let outcome = turn_asked(mut turn, frame, d, here, mob, victim, event, input, by)
-    if turn.live { turn.driver.host.step_back() }
-    return outcome
+    turn.driver.host.step_back()
+    if let p = failed_as { turn.driver.host.asked_panics.push(p) }
+    return asked
 }
 
 fn turn_asked(turn: mut GoalTurn, frame: CombatFrame, d: usize, here: u64, mob: u64, victim: Victim, event: u32, input: List<u8>, by: u64) -> EventOutcome? {
@@ -10198,6 +10212,7 @@ pub struct Network {
     permission_cleanup_pending: bool = false
     // The panics contained as packets were read, and commands parsed, in the last minute (CAL-1046).
     packet_panics: Budget = Budget { site: Site.PacketDecode }
+    asked_panics: Budget = Budget { site: Site.PluginAsk }
     parse_panics: Budget = Budget { site: Site.CommandParse }
     codec_panics: Budget = Budget { site: Site.PacketEncode }
     link: Link
@@ -33415,7 +33430,7 @@ impl Network {
     fn placed_players(self, leaving: usize? = none) -> List<Placed> {
         var placed = List<Placed>()
         for i in 0..self.connections.len() {
-            if leaving != some(i) and not self.playing(i) {
+            if (leaving != some(i) and not self.playing(i)) or self.stands_in(i) {
                 continue
             }
             if let cx_cb_23548 = self.connections[i] {
@@ -38606,11 +38621,64 @@ impl Network {
         return out
     }
 
-    // Goes on with the live call `step_out` stepped out of, where it did, `out`.
-    fn step_back(mut self, out: bool) {
-        if not out { return }
+    // Goes on with the live call `step_out` stepped out of.
+    fn step_back(mut self) {
         if let d = mut self.driver.value { d.host.step_back() }
         self.swap_driver()
+    }
+
+    // Goes on with the live call `step_out` stepped out of though asking plugins about the event
+    // `event` panicked, `p`. Such a panic would otherwise come back to the plugin's call the server is
+    // in, with that call's bindings still aside and the driver not where it was, so it's contained
+    // where they're asked: it's as if nobody had been, and it's reported as the live call ends
+    // (CAL-2676).
+    fn step_back_from(mut self, event: u32, p: Panic) -> EventOutcome {
+        self.step_back()
+        if let d = mut self.driver_away.value { d.host.asked_panics.push(p.copy()) }
+        return missed_player_event(event)
+    }
+
+    // `slot_event`, out of the live call under way where one is.
+    fn slot_event_apart(mut self, slot: usize, event: u32, fields: own JavaHashMap<String, Tag>, striker: Striker? = none) -> EventOutcome {
+        if not self.step_out() { return self.slot_event(slot, event, fields, striker: striker) }
+        let at = unsafe { u64(addr_of(mut self).addr()) }
+        match unsafe {
+            isolate_unsafe(|| {
+                var net = network_at(at)
+                let told = net.value.slot_event(slot, event, fields.copy(), striker: striker)
+                _ = net.into_ptr()
+                told
+            })
+        } {
+            ok(outcome) => {
+                self.step_back()
+                return outcome
+            },
+            err(p) => return self.step_back_from(event, p),
+        }
+    }
+
+    // Reports what panicked as plugins were asked in the middle of the live call that just ended.
+    fn report_asked(mut self) {
+        let dr = mut self.driver.value else return
+        if dr.host.asked_panics.is_empty() { return }
+        let panics = dr.host.asked_panics.copy()
+        dr.host.asked_panics.clear()
+        for p in panics {
+            self.asked_panics.spend(p)
+            for e in contained_report(Site.PluginAsk, p, [(String("Plugin"), self.live_name.copy())], String("Server thread")) { self.logs.push(e.copy()) }
+        }
+    }
+
+    // How many levels have their entities out, being worked on.
+    fn entities_out(self) -> usize {
+        var out: usize = 0
+        for e in self.entities {
+            if let held = e {
+                if held.value == none { out += 1 }
+            }
+        }
+        return out
     }
 
     // Gives each level with claims a caller of its `block_rules` calls through the driver where it
@@ -40452,9 +40520,9 @@ impl Network {
 
     fn has_effect_writes(self) -> bool {
         // In the middle of a live call they wait till it's over.
-        let d = self.driver.value else return false
+        if self.live_custom != none { return false }
         if not self.deferred_effect_writes.players.is_empty() or not self.deferred_effect_writes.menus.is_empty() { return true }
-        return not d.host.kept_inventory.is_empty() or not d.host.dosed_inventory.is_empty() or not d.host.inventory_changes.is_empty()
+        return if let d = self.driver.value { not d.host.kept_inventory.is_empty() or not d.host.dosed_inventory.is_empty() or not d.host.inventory_changes.is_empty() } else { false }
     }
 
     fn flush_effect_writes(mut self) {
@@ -43959,6 +44027,7 @@ impl Network {
     fn all_conn_snapshots(self, leaving: usize? = none) -> Map<u64, ConnSnapshot> {
         var out = Map<u64, ConnSnapshot>()
         for slot in 0..self.connections.len() {
+            if self.stands_in(slot) { continue }
             if let cx_cb = self.connections[slot] {
                 if let con = cx_cb.value {
                     if leaving == some(slot) or (not con.gone and not con.closing) {
@@ -76942,9 +77011,7 @@ impl Network {
         if amount > 0.0f32 and self.dry == none and self.plugins_listen(EVENT_ENTITY_HEAL) and player_alive(con) and con.player.entity_data.float(HEALTH) < max_health {
             let entity = player_handle(mut con.player, mut self.plugin_entities)
             if self.lend_player(con) {
-                let out = self.step_out()
-                let outcome = self.slot_event(con.conn.slot(), EVENT_ENTITY_HEAL, heal_fields(entity, amount, reason))
-                self.step_back(out)
+                let outcome = self.slot_event_apart(con.conn.slot(), EVENT_ENTITY_HEAL, heal_fields(entity, amount, reason))
                 self.take_lent(mut con, true)
                 let left = heal_left(outcome, amount) else return
                 gained = left
@@ -76972,9 +77039,23 @@ impl Network {
             if let snapshot = target {
                 self.put_entities(d, all)
                 let queued = self.levels[d].queue.len()
-                let out = self.step_out()
-                let outcome = self.entity_region_event(d, EVENT_ENTITY_HEAL, heal_fields(snapshot.entity, amount, reason), snapshot)
-                self.step_back(out)
+                let outcome = if self.step_out() {
+                    let at = unsafe { u64(addr_of(mut self).addr()) }
+                    match unsafe {
+                        isolate_unsafe(|| {
+                            var net = network_at(at)
+                            let told = net.value.entity_region_event(d, EVENT_ENTITY_HEAL, heal_fields(snapshot.entity, amount, reason), snapshot)
+                            _ = net.into_ptr()
+                            told
+                        })
+                    } {
+                        ok(told) => {
+                            self.step_back()
+                            told
+                        },
+                        err(p) => self.step_back_from(EVENT_ENTITY_HEAL, p),
+                    }
+                } else { self.entity_region_event(d, EVENT_ENTITY_HEAL, heal_fields(snapshot.entity, amount, reason), snapshot) }
                 self.after_hit(d, queued)
                 all = self.take_entities(d)
                 let left = heal_left(outcome, amount) else return all
@@ -145325,7 +145406,7 @@ impl Network {
     fn by_joining(self) -> List<usize> {
         var order = List<(u64, usize)>()
         for slot in 0..self.connections.len() {
-            if self.playing(slot) {
+            if self.playing(slot) and not self.stands_in(slot) {
                 if let cx_cb_119187 = self.connections[slot] {
                     let c = cx_cb_119187.value else panic("empty conn")
                     order.push((c.player.joined, slot))
@@ -151397,6 +151478,9 @@ impl Network {
     // read it; none where nothing did, or it's gone (CAL-2822).
     fn attacker_handle(mut self, con: mut Connection, source: Damage, striker: Striker?) -> u64? {
         if source.cause < 0 { return none }
+        if let slot = self.slot_of_entity(source.cause) {
+            if self.stands_in(slot) { return none }
+        }
         if source.cause == con.player.entity_id { return some(player_handle(mut con.player, mut self.plugin_entities)) }
         if let s = striker {
             if s.seen.id == source.cause { return some(mob_handle(source.cause)) }
@@ -151731,9 +151815,7 @@ impl Network {
         fields.insert(String("amount"), Tag.Float(amount))
         fields.insert(String("knockback"), Tag.Double(push))
         let queued = self.levels[con.player.dim].queue.len()
-        let out = self.step_out()
-        let outcome = self.slot_event(con.conn.slot(), EVENT_ENTITY_DAMAGE, fields, striker: striker)
-        self.step_back(out)
+        let outcome = self.slot_event_apart(con.conn.slot(), EVENT_ENTITY_DAMAGE, fields, striker)
         self.take_lent(mut con, true)
         // Behind what plugins asked for of the projectile's hit it's part of, where that waits.
         self.after_hit(con.player.dim, queued)
@@ -178606,6 +178688,7 @@ impl Network {
         self.live_plugin = plugin
         self.live_name = name
         for i in 0..self.levels.len() { self.levels[i].in_call = true }
+        let entities_out = self.entities_out()
         self.swap_driver()
         let out = if let dr = mut self.driver_away.value {
             dr.host.bindings.worlds = some(frame.worlds)
@@ -178623,9 +178706,15 @@ impl Network {
             ended
         } else { panic("a live call without its driver") }
         self.swap_driver()
+        // The server's own panic in the middle of what the call had it do comes back here as the
+        // plugin's fault. Where that lost a level its entities, or the plugins theirs, it can't go on.
+        if self.driver.value == none or self.entities_out() != entities_out {
+            panic("the server failed in the middle of a live call of the plugin {self.live_name}{if let f = out.fault { ": {f.message}" } else { "" }}")
+        }
         self.clear_waypoint_defaults()
         self.clear_player_sync()
         for i in 0..self.levels.len() { self.levels[i].in_call = false }
+        self.report_asked()
         self.live_acting = false
         self.live_stack_only = false
         self.live_block_only = false
@@ -182383,6 +182472,12 @@ impl Network {
         let bx = self.entities[d] else return none
         let es = bx.value else return none
         return es.list.place(id)
+    }
+
+    // Whether `slot` is that of whoever `live_act` has act now, who's no player anyone else knows of:
+    // they're among the connections while what they hit is hurt (CAL-2676).
+    fn stands_in(self, slot: usize) -> bool {
+        return self.live_acting and self.live_actor_slot == some(slot)
     }
 
     // Whoever does `act` in the level `d` with `held` in their main hand: a player at full health,

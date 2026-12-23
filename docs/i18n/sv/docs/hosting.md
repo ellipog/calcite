@@ -443,6 +443,7 @@ Viss panik får bara den sak den inträffade i att misslyckas, och servern forts
 | Kodning av paket till en spelare | Den spelarens anslutning stängs |
 | Tolkning av ett kommando | Avsändaren får ”Ett oväntat fel inträffade när kommandot skulle köras” |
 | Belysning av chunkar | Dimensionens ljus börjar om och belyser varje inläst chunk på nytt; fram till dess behåller chunkarna det ljus de hade. Chunkar som sparas under tiden sparas obelysta, och belyses igen när de läses in nästa gång. |
+| Fråga pluginer om en träff eller en läkning under en plugins [liveanrop](plugins/live-instance.md) | Träffen eller läkningen fortsätter som om ingen plugin hade tillfrågats |
 
 Var och en skriver en rapport till `crash-reports/contained-<time>-<where>.txt`, eller för en chunk till `debug/`, och loggar var den är. Fler än 20 av dem på en minut på ett ställe är en krasch, eller fler än 3 i ljuset. En panik någon annanstans är en krasch.
 
