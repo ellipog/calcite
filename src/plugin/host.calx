@@ -24,12 +24,12 @@ import world.implicit_components.{op_only}
 import plugin.mining_views.{VisibilitySnapshot, ViewRow, view_page}
 import plugin.abi_v1.{CAP_VIRTUAL, EVENT_VIRTUAL_MENU, VISIBILITY_PROFILE_ORDINARY}
 import plugin.abi_v1.{CAP_MINE_AS_PLAYER, EVENT_PLAYER_BREAK_CHECK, EVENT_PLAYER_BREAK_RESULT, EVENT_PLAYER_MINED, CAP_PROTECT_MINING}
-import plugin.abi_v1.{ACCESS_LIST_IP_BANS, ACCESS_LIST_OPERATORS, EVENT_PLAYER_KICK}
+import plugin.abi_v1.{ACCESS_LIST_IP_BANS, ACCESS_LIST_OPERATORS, EVENT_PLAYER_JOIN, EVENT_PLAYER_KICK}
 import plugin.abi_v1.{EVENT_FLAG_CANCELLABLE, EVENT_FLAG_CANCELLED, EVENT_FLAG_WRITABLE, EVENT_PLAYER_EQUIPMENT_CHANGED, event_mutable_fields}
 import plugin.abi_v1.{EVENT_BLOCK_BREAK, EVENT_BREW, EVENT_BREW_START, EVENT_ENTITY_DAMAGE, EVENT_ENTITY_DEATH, EVENT_CRAFT_ITEM, EVENT_EFFECT_APPLY, EVENT_ENTITY_HEAL, EVENT_ITEM_DROP, EVENT_PLAYER_RESPAWN, EVENT_PLAYER_TRANSFER, EVENT_PLAYER_USE_ITEM, event_field}
 import world.effects.{effect_id as gear_effect_id}
 import plugin.abi_v1.{CAP_ACTION_AUDIT, EVENT_BLOCK_BREAK_CHECK, EVENT_BLOCK_BREAK_COMMITTED, EVENT_ITEM_PICKUP_COMMITTED, EVENT_WORLD_RESTORE_RESULT}
-import plugin.abi_v1.{CAP_CONSOLE, EVENT_COMMAND_PREPROCESS, EVENT_PLAYER_TELEPORT, STATUS_MISSING_CAPABILITY}
+import plugin.abi_v1.{CAP_CONSOLE, EVENT_COMMAND_PREPROCESS, EVENT_PLAYER_TELEPORT, EVENT_SERVER_STARTED, EVENT_SERVER_STOPPING, STATUS_MISSING_CAPABILITY}
 import plugin.abi_v1.{Abilities, EntitySnapshot, ExperienceStatus, FoodStatus, HANDLE_PLAYER, Merchant, SCOPE_REGION, STATUS_BAD_LAYOUT, STATUS_OUT_OF_REGION, valid_game_mode}
 import plugin.abi_v1.{ABI_VERSION, AbiHandle, CALL_KIND_CONFIG_TASK, CALL_KIND_FRAME, CALL_KIND_MESSAGE, CALL_KIND_PACKET, CALL_KIND_PROVIDER, CtxToken, DIRECTION_CLIENTBOUND, DIRECTION_SERVERBOUND, FN_LOG, FRAME_DIRECTION_ACCEPTED, HANDLE_CONNECTION, HANDLE_SUBSCRIPTION, HostV1, Invocation, Memory, PARTICLE_FLAG_FORCE, PRIORITY_OBSERVE, PROTOCOL_STATE_HANDSHAKE, PROTOCOL_STATE_LOGIN, REGISTRY_BLOCK, SCOPE_GLOBAL, SCOPE_NET, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_BUDGET_EXCEEDED, STATUS_CONFLICT, STATUS_DENIED, STATUS_NOT_FOUND, STATUS_OK, STATUS_STALE_CONTEXT, STATUS_STALE_HANDLE, STATUS_UNSUPPORTED, STATUS_WRONG_PHASE, TRANSLATE_FLAG_CONNECTION_HEAP, TRANSLATE_FLAG_LEGACY_LOGIN, TRANSLATE_FLAG_NOTIFY_ACCEPTED, TRANSLATE_FLAG_OWN_LOGIN, TRANSLATE_FLAG_RESUME, check_call, dispatch, event_info, fn_info, status_name}
 import plugin.abi_v1.{CAP_AUTH, CAP_MODDED_CLIENTS, HANDLE_INVENTORY, PROVIDER_AUTH, STATUS_INTERNAL, STATUS_SERVICE_FAILED, WORLD_OPEN_STATE_PENDING, WORLD_OPEN_STATE_FAILED, STATUS_PENDING, STATUS_IO_ERROR}
@@ -762,6 +762,36 @@ pub interface LentChunks {
     fn load(self, dim: usize, cx: i32, cz: i32, draws: mut EntityDraws?) -> bool
 }
 
+/// What came of something a call in the server scope asked of the world as it is (CAL-2835).
+pub enum LiveAnswer {
+    /// Done, with what there's to say of it.
+    Done(Tag)
+    /// It can't be done in the middle of what the server's doing, so it has to wait for the step to end.
+    Later
+    Refused(i32, String)
+}
+
+/// Something a plugin's call does at once (CAL-2835): to `entity`, or to the world `dim` where that's 0.
+pub struct LiveAct {
+    pub entity: u64
+    pub dim: usize
+    pub what: String
+    pub with: Tag
+    pub plugin: String
+}
+
+/// The world as it is while a call in the server scope runs (CAL-2835), for what Bukkit's code does at
+/// once and reads back in the next line. `read` changes nothing and works whenever what it's about is in
+/// its place. `act` changes things there and then, where no step of the server's is half done, after
+/// `orders`, and draws the IDs and seeds what it makes takes from the ones the call was lent. The call
+/// reads players from what it was lent as it began, so `players` gives them as they are after it.
+pub interface LentLive {
+    fn read(self, entity: u64, what: String, with: Tag) -> LiveAnswer
+    fn act(self, act: LiveAct, orders: List<EntityOrder>, draws: mut EntityDraws?) -> LiveAnswer
+    fn everyone(self, dim: usize) -> List<u64>
+    fn players(self) -> Shared<List<OnlinePlayer>>
+}
+
 pub enum EntityNbtRead {
     Missing
     Empty
@@ -1282,9 +1312,14 @@ pub enum EntityAction {
     Remove
     Teleport(Location)
     MergeNbt(Tag)
+    // Something `LentLive` couldn't do as it was asked, by its name (CAL-2835).
+    Act(String, Tag)
 }
 
 pub struct EntityOrder {
+    /// Whether it waits for the call to be over though what's after it is done at once (CAL-2835), so
+    /// that plugins hear of what comes of it.
+    pub after: bool = false
     pub world: u64
     pub region: u32
     pub owners: Shared<Owners>
@@ -1935,6 +1970,20 @@ fn region_at(worlds: Shared<List<(u64, String)>>?, owners: Shared<Owners>?, worl
 // puts it, where a teleport moves it, its new motion, or none once it's removed. A spawned one's
 // type is for the caller to fill in from its name, which comes with it; it has no health until
 // it's in its world.
+// What a live answer is to the plugin: its NBT and how long that is, or a status.
+fn live_answer(answer: LiveAnswer, out: mut List<u8>) -> i32 {
+    out.clear()
+    match answer {
+        LiveAnswer.Done(tag) => {
+            if let Tag.End = tag { return STATUS_OK }
+            if let err(_) = tag.write_any(mut out) { return STATUS_INTERNAL }
+            return if out.len() > MAX_PAYLOAD { STATUS_BUDGET_EXCEEDED } else { STATUS_OK }
+        },
+        LiveAnswer.Later => return STATUS_WRONG_PHASE,
+        LiveAnswer.Refused(status, _) => return status,
+    }
+}
+
 fn after_orders(orders: List<EntityOrder>, raw: u64, view: own EventEntity?, spawned: mut String) -> EventEntity? {
     var now = view
     for o in orders {
@@ -2061,6 +2110,8 @@ pub struct Bindings {
     /// Whether a level made the call in the middle of its own work, such as unloading chunks, which
     /// loading one would change under it.
     pub in_level: bool = false
+    /// The world as it is, for a call in the server scope (CAL-2835).
+    pub live: dyn LentLive? = none
     /// The address of the loader's own service clock, 0 for none, as on a set clock: what the time
     /// of data folder calls is kept off, for a call no other service clock times and for the end of
     /// the tick (CAL-2839).
@@ -4069,6 +4120,101 @@ impl CoreHost {
         return view
     }
 
+    // The world as it is, for a call in the server scope (CAL-2835). A native plugin's calls run on
+    // its own heap, which what the server makes for one can't go on, as for `chunk_load`.
+    fn live(self) -> dyn LentLive? {
+        let s = unsafe { state_at(self.state) }
+        var found: dyn LentLive? = none
+        if not s.value.native {
+            if let b = s.value.bindings {
+                if b.whole and b.subject == none and not b.serving and b.mob == none { found = b.live.copy() }
+            }
+        }
+        unsafe { _ = s.into_ptr() }
+        return found
+    }
+
+    fn live_read(self, entity: u64, what: String, with: Tag, out: mut List<u8>) -> i32 {
+        let live = self.live() else return STATUS_WRONG_PHASE
+        return live_answer(live.read(entity, what, with), mut out)
+    }
+
+    // Does `act` now, after what this call staged for entities before it, so what the call reads next
+    // has both. In a handler of an event the server's in the middle of a step, so there it's staged as
+    // an order, which is done as the step ends.
+    fn live_act(self, entity: AbiHandle, dim: usize, act: String, with: Tag, size: usize, out: mut List<u8>) -> i32 {
+        let live = self.live() else return STATUS_WRONG_PHASE
+        if act.starts_with("get_") { return live_answer(live.read(if entity.raw == 0 { u64(dim) } else { entity.raw }, act, with), mut out) }
+        var s = unsafe { state_at(self.state) }
+        var draws: EntityDraws? = none
+        var is_free = false
+        let plugin = s.value.id.copy()
+        if let b = s.value.bindings {
+            draws = b.draws
+            // Those run in the plugins' own turn, as commands and tasks do.
+            is_free = match b.event { some(e) => e.event == EVENT_SERVER_STARTED or e.event == EVENT_SERVER_STOPPING or e.event == EVENT_PLAYER_JOIN, none => true }
+        }
+        var orders = List<EntityOrder>()
+        // One that's to wait, for plugins to hear of what comes of it, which can't be in this call.
+        var waits = false
+        if let Tag.Compound(m) = with { waits = m.contains("after") }
+        if waits { is_free = false }
+        if is_free and s.value.effects != 0 {
+            var e = s.value.changes()
+            for o in e.value.entity_orders { if not o.after { orders.push(o.copy()) } }
+            e.value.entity_orders.retain(|o| o.after)
+            unsafe { _ = e.into_ptr() }
+        }
+        unsafe { _ = s.into_ptr() }
+        if is_free {
+            let answer = live.act(LiveAct { entity: entity.raw, dim: dim, what: act.copy(), with: with.copy(), plugin: plugin }, orders, mut draws)
+            let is_done = if let LiveAnswer.Later = answer { false } else { true }
+            // What it may have done to players.
+            let touches = (entity.generation() != MOB_HANDLE_GENERATION and entity.raw != 0) or act == "explode" or act == "ride" or act == "hurt" or orders.any(|o| o.player != 0)
+            var after = unsafe { state_at(self.state) }
+            if let current = mut after.value.bindings {
+                current.draws = draws
+                if is_done and touches {
+                    // What they carry is read as it is whenever the call asks.
+                    current.online = some(live.players())
+                }
+            }
+            if after.value.effects != 0 {
+                var e = after.value.changes()
+                if e.value.draws != none { e.value.draws = draws }
+                if let LiveAnswer.Later = answer {
+                    // Nothing was done, so they wait as before.
+                    orders.extend(e.value.entity_orders)
+                    e.value.entity_orders = orders
+                }
+                unsafe { _ = e.into_ptr() }
+            }
+            unsafe { _ = after.into_ptr() }
+            if let LiveAnswer.Later = answer {} else { return live_answer(answer, mut out) }
+        }
+        var said = JavaHashMap<String, Tag>()
+        said.insert(String("later"), Tag.Byte(1))
+        let status = live_answer(LiveAnswer.Done(Tag.Compound(said)), mut out)
+        if status != STATUS_OK or act == "settle" { return status }
+        if entity.raw == 0 { return self.queue_world_act(dim, act, with, size, waits) }
+        return self.queue_entity(entity, EntityAction.Act(act.copy(), with.copy()), true, size, waits)
+    }
+
+    // The same for something that's about a world and no entity.
+    fn queue_world_act(self, dim: usize, act: String, with: Tag, size: usize, after: bool) -> i32 {
+        let worlds = self.worlds() else return STATUS_WRONG_PHASE
+        var s = unsafe { state_at(self.state) }
+        let owners = s.value.bindings!.owners.copy() else {
+            unsafe { _ = s.into_ptr() }
+            return STATUS_WRONG_PHASE
+        }
+        if not s.value.reserve(MOB_ORDER_BYTES + size) { return exhausted(s) }
+        let plugin = s.value.id.copy()
+        var e = s.value.changes()
+        e.value.entity_orders.push(EntityOrder { world: worlds.value[dim].0, region: 0, owners: owners, target: 0, plugin: plugin, whole: true, after: after, action: EntityAction.Act(act.copy(), with.copy()) })
+        return leave(s, e, STATUS_OK)
+    }
+
     // What `region_entity` gives a call in the server scope (CAL-2839), whichever region and world
     // `entity` is in.
     fn any_entity(self, entity: AbiHandle, attacker: bool) -> (u64, u32, u64) ! i32 {
@@ -4199,7 +4345,7 @@ impl CoreHost {
         return (owner, key, some((key, found)))
     }
 
-    fn queue_entity(self, entity: AbiHandle, action: own EntityAction, valid: bool, extra: usize = 0) -> i32 {
+    fn queue_entity(self, entity: AbiHandle, action: own EntityAction, valid: bool, extra: usize = 0, after: bool = false) -> i32 {
         let (world, region, player) = match self.region_entity(entity) { ok(v) => v, err(e) => return e }
         if not valid { return STATUS_BAD_ARGUMENT }
         if player != 0 {
@@ -4228,7 +4374,7 @@ impl CoreHost {
                 return leave(s, e, STATUS_OK)
             }
         }
-        e.value.entity_orders.push(EntityOrder { world: world, region: region, owners: owners, target: entity.raw, player: player, plugin: plugin, whole: whole, action: action })
+        e.value.entity_orders.push(EntityOrder { world: world, region: region, owners: owners, target: entity.raw, player: player, plugin: plugin, whole: whole, after: after, action: action })
         return leave(s, e, STATUS_OK)
     }
 
@@ -7152,6 +7298,48 @@ impl HostV1 for CoreHost {
         e.value.draws = some(left)
         out = AbiHandle { raw: mob_handle(id) }
         return leave(s, e, STATUS_OK)
+    }
+
+    // What an entity is that it doesn't save, and its attributes (CAL-2835).
+    fn entity_body(mut self, ctx: CtxToken, entity: AbiHandle, out: mut List<u8>) -> i32 {
+        return self.live_read(entity.raw, "body", Tag.End, mut out)
+    }
+
+    fn entity_attribute(mut self, ctx: CtxToken, entity: AbiHandle, attribute: String, out: mut List<u8>) -> i32 {
+        return self.live_read(entity.raw, "attribute", Tag.Str(attribute.copy()), mut out)
+    }
+
+    fn world_entities(mut self, ctx: CtxToken, world: AbiHandle, out: mut List<EntitySnapshot>) -> i32 {
+        let worlds = self.worlds() else return STATUS_WRONG_PHASE
+        let dim = world_slot(worlds.value, world) else return STATUS_STALE_HANDLE
+        let live = self.live() else return STATUS_WRONG_PHASE
+        out.clear()
+        if let online = self.directory() {
+            for p in online.value {
+                if not p.removed and p.snapshot.entity != 0 and p.info.world == world.raw { out.push(p.snapshot) }
+            }
+        }
+        for raw in live.everyone(dim) {
+            if let seen = self.seen_entity(raw) { out.push(seen.snapshot) }
+        }
+        return STATUS_OK
+    }
+
+    fn entity_act(mut self, ctx: CtxToken, entity: AbiHandle, act: String, with: List<u8>, out: mut List<u8>) -> i32 {
+        if with.len() > MAX_PAYLOAD { return STATUS_BUDGET_EXCEEDED }
+        let given = match generation_nbt(with) { ok(v) => v, err(e) => return e }
+        let (world, _, _) = match self.region_entity(entity) { ok(v) => v, err(e) => return e }
+        let worlds = self.worlds() else return STATUS_WRONG_PHASE
+        let dim = world_slot(worlds.value, AbiHandle { raw: world }) else return STATUS_STALE_HANDLE
+        return self.live_act(entity, dim, act, Tag.Compound(given), with.len(), mut out)
+    }
+
+    fn world_act(mut self, ctx: CtxToken, world: AbiHandle, act: String, with: List<u8>, out: mut List<u8>) -> i32 {
+        if with.len() > MAX_PAYLOAD { return STATUS_BUDGET_EXCEEDED }
+        let given = match generation_nbt(with) { ok(v) => v, err(e) => return e }
+        let worlds = self.worlds() else return STATUS_WRONG_PHASE
+        let dim = world_slot(worlds.value, world) else return STATUS_STALE_HANDLE
+        return self.live_act(AbiHandle { raw: 0 }, dim, act, Tag.Compound(given), with.len(), mut out)
     }
 
     fn entity_remove(mut self, ctx: CtxToken, entity: AbiHandle) -> i32 {

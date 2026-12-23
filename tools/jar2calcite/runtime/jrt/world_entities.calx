@@ -1,0 +1,576 @@
+module jrt.world_entities
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.bodies.{Seen, tag_of}
+import jrt.bounds.{corners}
+import jrt.classes.{CREATURE_SPAWN_EVENT, CREATURE_SPAWN_EVENT_SPAWN_REASON, ENTITY, ENTITY_SPAWN_EVENT, ILLEGAL_ARGUMENT_EXCEPTION, ITEM_SPAWN_EVENT, LIVING_ENTITY, PROJECTILE, PROJECTILE_LAUNCH_EVENT, VEHICLE, VEHICLE_CREATE_EVENT}
+import jrt.entities.{ref_with, uuid_of}
+import jrt.entity_host.{act, body, entities_in, explode as blow_up, remove as take_away, spawn as make}
+import jrt.entity_kinds.{kind_of_class}
+import jrt.enums_bukkit.{known, whole_key}
+import jrt.events.{new_event}
+import jrt.game.{need}
+import jrt.iterators.{array_items}
+import jrt.items.{stack_nbt}
+import jrt.locations.{spot, world_of}
+import jrt.outside.{Place, Uuid}
+import jrt.player_events.{tell}
+import jrt.players.{entity_ref, player_ref}
+import jrt.vm.{Vm}
+import jrt.worlds.{id_of}
+import std.java.math.{atan2}
+import std.nbt.{Tag}
+
+// What of `World` makes entities and finds them.
+//
+// The server has an entity the moment a plugin asks for it. A function that sets it up runs right after,
+// before the event about it, and before any player can have seen it, which is at the tick's end.
+
+fn empty() -> Tag {
+    return Tag.Compound(LinkedMap())
+}
+
+// A location of a plugin's as a place, in the world it was asked of.
+fn place_at(vm: mut Vm, world: Ref, at: Ref) -> Place ! Thrown {
+    try need(mut vm, at, "Location cannot be null")
+    let (x, y, z) = try spot(vm, at)
+    return Place { world: try id_of(vm, world), x: x, y: y, z: z, yaw: vm.peek_f(at, 3), pitch: vm.peek_f(at, 4) }
+}
+
+/// The class of the event about something new of the class `class`.
+fn event_for(vm: Vm, kind: String, entity: Ref) -> i32 {
+    if kind == "minecraft:item" {
+        return ITEM_SPAWN_EVENT
+    }
+    if vm.is_a(entity, LIVING_ENTITY) {
+        return CREATURE_SPAWN_EVENT
+    }
+    if vm.is_a(entity, PROJECTILE) {
+        return PROJECTILE_LAUNCH_EVENT
+    }
+    return if vm.is_a(entity, VEHICLE) { VEHICLE_CREATE_EVENT } else { ENTITY_SPAWN_EVENT }
+}
+
+/// Makes an entity, has `setup` see to it if it isn't null, and tells of it. It's gone again if a
+/// listener stops it, and the plugin has it all the same, as on Paper.
+pub fn spawn_one(vm: mut Vm, kind: String, at: Place, tag: Tag, reason: Ref, setup: Ref) -> Ref ! Thrown {
+    let who = make(mut vm.host, kind, at, tag) else fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Cannot spawn an entity of the type {kind}")
+    let entity = entity_ref(mut vm, who)
+    if entity == NULL {
+        return NULL
+    }
+    if setup != NULL {
+        try (vm.hooks.accept)(mut vm, setup, entity)
+    }
+    let class = event_for(vm, kind, entity)
+    let event = new_event(mut vm, class, entity)
+    if class == CREATURE_SPAWN_EVENT {
+        let why = if reason == NULL { known(mut vm, CREATURE_SPAWN_EVENT_SPAWN_REASON, "CUSTOM") } else { reason }
+        vm.put_r(event, 2, why)
+    }
+    if tell(mut vm, event) {
+        _ = take_away(mut vm.host, who)
+    }
+    return entity
+}
+
+// The type a plugin means by a class of Bukkit's.
+fn kind_for(vm: mut Vm, class: Ref) -> String ! Thrown {
+    try need(mut vm, class, "Entity class cannot be null")
+    let number = vm.peek_i(class, 0)
+    if let kind = kind_of_class(number) {
+        return kind
+    }
+    let name = vm.class_name(number)
+    fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Cannot spawn an entity for {name}")
+}
+
+// `EntityType`'s key.
+fn kind_in(vm: mut Vm, kind: Ref) -> String ! Thrown {
+    try need(mut vm, kind, "EntityType cannot be null")
+    return try whole_key(vm, kind)
+}
+
+//@ org/bukkit/RegionAccessor.spawnEntity(Lorg/bukkit/Location;Lorg/bukkit/entity/EntityType;)Lorg/bukkit/entity/Entity;
+pub fn spawn_entity(vm: mut Vm, this: Ref, at: Ref, kind: Ref) -> Ref ! Thrown {
+    let place = try place_at(mut vm, this, at)
+    let name = try kind_in(mut vm, kind)
+    return try spawn_one(mut vm, name, place, empty(), NULL, NULL)
+}
+
+//@ org/bukkit/RegionAccessor.spawnEntity(Lorg/bukkit/Location;Lorg/bukkit/entity/EntityType;Z)Lorg/bukkit/entity/Entity;
+pub fn spawn_entity_plain(vm: mut Vm, this: Ref, at: Ref, kind: Ref, random: bool) -> Ref ! Thrown {
+    let place = try place_at(mut vm, this, at)
+    let name = try kind_in(mut vm, kind)
+    let tag = if random { empty() } else { turned(place) }
+    return try spawn_one(mut vm, name, place, tag, NULL, NULL)
+}
+
+// A tag that says only where an entity looks, so that nothing else about it's left to chance.
+fn turned(at: Place) -> Tag {
+    return tag_of("Rotation", Tag.List([Tag.Float(at.yaw), Tag.Float(at.pitch)]))
+}
+
+//@ org/bukkit/RegionAccessor.spawnEntity(Lorg/bukkit/Location;Lorg/bukkit/entity/EntityType;Lorg/bukkit/event/entity/CreatureSpawnEvent$SpawnReason;)Lorg/bukkit/entity/Entity;
+pub fn spawn_entity_for(vm: mut Vm, this: Ref, at: Ref, kind: Ref, reason: Ref) -> Ref ! Thrown {
+    return try spawn_entity_set(mut vm, this, at, kind, reason, NULL)
+}
+
+//@ org/bukkit/RegionAccessor.spawnEntity(Lorg/bukkit/Location;Lorg/bukkit/entity/EntityType;Lorg/bukkit/event/entity/CreatureSpawnEvent$SpawnReason;Ljava/util/function/Consumer;)Lorg/bukkit/entity/Entity;
+pub fn spawn_entity_set(vm: mut Vm, this: Ref, at: Ref, kind: Ref, reason: Ref, setup: Ref) -> Ref ! Thrown {
+    let place = try place_at(mut vm, this, at)
+    let name = try kind_in(mut vm, kind)
+    return try spawn_one(mut vm, name, place, empty(), reason, setup)
+}
+
+//@ org/bukkit/RegionAccessor.spawn(Lorg/bukkit/Location;Ljava/lang/Class;)Lorg/bukkit/entity/Entity;
+pub fn spawn_class(vm: mut Vm, this: Ref, at: Ref, class: Ref) -> Ref ! Thrown {
+    return try spawn_all(mut vm, this, at, class, NULL, true, NULL)
+}
+
+//@ org/bukkit/RegionAccessor.spawn(Lorg/bukkit/Location;Ljava/lang/Class;Ljava/util/function/Consumer;)Lorg/bukkit/entity/Entity;
+pub fn spawn_class_set(vm: mut Vm, this: Ref, at: Ref, class: Ref, setup: Ref) -> Ref ! Thrown {
+    return try spawn_all(mut vm, this, at, class, NULL, true, setup)
+}
+
+//@ org/bukkit/RegionAccessor.spawn(Lorg/bukkit/Location;Ljava/lang/Class;Lorg/bukkit/event/entity/CreatureSpawnEvent$SpawnReason;)Lorg/bukkit/entity/Entity;
+pub fn spawn_class_for(vm: mut Vm, this: Ref, at: Ref, class: Ref, reason: Ref) -> Ref ! Thrown {
+    return try spawn_all(mut vm, this, at, class, reason, true, NULL)
+}
+
+//@ org/bukkit/RegionAccessor.spawn(Lorg/bukkit/Location;Ljava/lang/Class;Lorg/bukkit/event/entity/CreatureSpawnEvent$SpawnReason;Ljava/util/function/Consumer;)Lorg/bukkit/entity/Entity;
+pub fn spawn_class_for_set(vm: mut Vm, this: Ref, at: Ref, class: Ref, reason: Ref, setup: Ref) -> Ref ! Thrown {
+    return try spawn_all(mut vm, this, at, class, reason, true, setup)
+}
+
+//@ org/bukkit/RegionAccessor.spawn(Lorg/bukkit/Location;Ljava/lang/Class;Ljava/util/function/Consumer;Lorg/bukkit/event/entity/CreatureSpawnEvent$SpawnReason;)Lorg/bukkit/entity/Entity;
+pub fn spawn_class_set_for(vm: mut Vm, this: Ref, at: Ref, class: Ref, setup: Ref, reason: Ref) -> Ref ! Thrown {
+    return try spawn_all(mut vm, this, at, class, reason, true, setup)
+}
+
+//@ org/bukkit/RegionAccessor.spawn(Lorg/bukkit/Location;Ljava/lang/Class;ZLjava/util/function/Consumer;)Lorg/bukkit/entity/Entity;
+pub fn spawn_class_plain(vm: mut Vm, this: Ref, at: Ref, class: Ref, random: bool, setup: Ref) -> Ref ! Thrown {
+    return try spawn_all(mut vm, this, at, class, NULL, random, setup)
+}
+
+//@ org/bukkit/World.spawn(Lorg/bukkit/Location;Ljava/lang/Class;Lorg/bukkit/event/entity/CreatureSpawnEvent$SpawnReason;ZLjava/util/function/Consumer;)Lorg/bukkit/entity/LivingEntity;
+pub fn spawn_living(vm: mut Vm, this: Ref, at: Ref, class: Ref, reason: Ref, random: bool, setup: Ref) -> Ref ! Thrown {
+    return try spawn_all(mut vm, this, at, class, reason, random, setup)
+}
+
+fn spawn_all(vm: mut Vm, this: Ref, at: Ref, class: Ref, reason: Ref, random: bool, setup: Ref) -> Ref ! Thrown {
+    let place = try place_at(mut vm, this, at)
+    let kind = try kind_for(mut vm, class)
+    let tag = if random { empty() } else { turned(place) }
+    return try spawn_one(mut vm, kind, place, tag, reason, setup)
+}
+
+// Items.
+
+// A number from 0 to 1 of the server's own.
+fn chance(vm: mut Vm) -> f64 {
+    return f64.nearest(vm.host.random_bits() >> 11) / 9007199254740992.0
+}
+
+fn drop_at(vm: mut Vm, place: Place, item: Ref, setup: Ref) -> Ref ! Thrown {
+    try need(mut vm, item, "ItemStack cannot be null")
+    let stack = (try stack_nbt(vm, item)) else fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Cannot drop AIR items")
+    var m = LinkedMap<String, Tag>()
+    m.insert("Item", stack)
+    m.insert("PickupDelay", Tag.Short(10))
+    // It pops up a little, as an item does.
+    let side = chance(mut vm) * 0.2 - 0.1
+    let along = chance(mut vm) * 0.2 - 0.1
+    m.insert("Motion", Tag.List([Tag.Double(side), Tag.Double(0.2), Tag.Double(along)]))
+    let turn = f32.nearest(chance(mut vm) * 360.0)
+    m.insert("Rotation", Tag.List([Tag.Float(turn), Tag.Float(0.0)]))
+    return try spawn_one(mut vm, "minecraft:item", place, Tag.Compound(m), NULL, setup)
+}
+
+//@ org/bukkit/World.dropItem(Lorg/bukkit/Location;Lorg/bukkit/inventory/ItemStack;)Lorg/bukkit/entity/Item;
+pub fn drop_item(vm: mut Vm, this: Ref, at: Ref, item: Ref) -> Ref ! Thrown {
+    return try drop_item_set(mut vm, this, at, item, NULL)
+}
+
+//@ org/bukkit/World.dropItem(Lorg/bukkit/Location;Lorg/bukkit/inventory/ItemStack;Ljava/util/function/Consumer;)Lorg/bukkit/entity/Item;
+pub fn drop_item_set(vm: mut Vm, this: Ref, at: Ref, item: Ref, setup: Ref) -> Ref ! Thrown {
+    let place = try place_at(mut vm, this, at)
+    return try drop_at(mut vm, place, item, setup)
+}
+
+//@ org/bukkit/World.dropItemNaturally(Lorg/bukkit/Location;Lorg/bukkit/inventory/ItemStack;)Lorg/bukkit/entity/Item;
+pub fn drop_loosely(vm: mut Vm, this: Ref, at: Ref, item: Ref) -> Ref ! Thrown {
+    return try drop_loosely_set(mut vm, this, at, item, NULL)
+}
+
+//@ org/bukkit/World.dropItemNaturally(Lorg/bukkit/Location;Lorg/bukkit/inventory/ItemStack;Ljava/util/function/Consumer;)Lorg/bukkit/entity/Item;
+pub fn drop_loosely_set(vm: mut Vm, this: Ref, at: Ref, item: Ref, setup: Ref) -> Ref ! Thrown {
+    var place = try place_at(mut vm, this, at)
+    place.x += chance(mut vm) * 0.5 + 0.25
+    place.y += chance(mut vm) * 0.5 + 0.25
+    place.z += chance(mut vm) * 0.5 + 0.25
+    return try drop_at(mut vm, place, item, setup)
+}
+
+// Arrows, lightning and explosions.
+
+/// The way a projectile goes: `toward` made as long as `speed`, a little off by `spread` as a bow's is.
+pub fn aimed(vm: mut Vm, toward: (f64, f64, f64), speed: f64, spread: f64) -> (f64, f64, f64) {
+    let long = (toward.0 * toward.0 + toward.1 * toward.1 + toward.2 * toward.2).sqrt()
+    if long == 0.0 {
+        return (0.0, 0.0, 0.0)
+    }
+    let off = 0.0172275 * spread
+    let x = toward.0 / long + (chance(mut vm) - chance(mut vm)) * off
+    let y = toward.1 / long + (chance(mut vm) - chance(mut vm)) * off
+    let z = toward.2 / long + (chance(mut vm) - chance(mut vm)) * off
+    return (x * speed, y * speed, z * speed)
+}
+
+/// Where something looks that goes that way, a yaw and a pitch, as an arrow has them.
+pub fn turn_of(way: (f64, f64, f64)) -> (f32, f32) {
+    let flat = (way.0 * way.0 + way.2 * way.2).sqrt()
+    return (f32.nearest(atan2(way.0, way.2) * 57.2957763671875), f32.nearest(atan2(way.1, flat) * 57.2957763671875))
+}
+
+fn shoot_from(vm: mut Vm, this: Ref, at: Ref, toward: Ref, speed: f32, spread: f32, kind: String) -> Ref ! Thrown {
+    try need(mut vm, toward, "Vector cannot be null")
+    let place = try place_at(mut vm, this, at)
+    let way = try spot(vm, toward)
+    let motion = aimed(mut vm, way, f64(speed), f64(spread))
+    let (yaw, pitch) = turn_of(motion)
+    var m = LinkedMap<String, Tag>()
+    m.insert("Motion", Tag.List([Tag.Double(motion.0), Tag.Double(motion.1), Tag.Double(motion.2)]))
+    m.insert("Rotation", Tag.List([Tag.Float(yaw), Tag.Float(pitch)]))
+    return try spawn_one(mut vm, kind, place, Tag.Compound(m), NULL, NULL)
+}
+
+//@ org/bukkit/World.spawnArrow(Lorg/bukkit/Location;Lorg/bukkit/util/Vector;FF)Lorg/bukkit/entity/Arrow;
+pub fn spawn_arrow(vm: mut Vm, this: Ref, at: Ref, toward: Ref, speed: f32, spread: f32) -> Ref ! Thrown {
+    return try shoot_from(mut vm, this, at, toward, speed, spread, "minecraft:arrow")
+}
+
+//@ org/bukkit/World.spawnArrow(Lorg/bukkit/Location;Lorg/bukkit/util/Vector;FFLjava/lang/Class;)Lorg/bukkit/entity/AbstractArrow;
+pub fn spawn_arrow_class(vm: mut Vm, this: Ref, at: Ref, toward: Ref, speed: f32, spread: f32, class: Ref) -> Ref ! Thrown {
+    let kind = try kind_for(mut vm, class)
+    return try shoot_from(mut vm, this, at, toward, speed, spread, kind)
+}
+
+//@ org/bukkit/World.strikeLightning(Lorg/bukkit/Location;)Lorg/bukkit/entity/LightningStrike; = real
+//@ org/bukkit/World.strikeLightningEffect(Lorg/bukkit/Location;)Lorg/bukkit/entity/LightningStrike; = show
+pub fn strike(vm: mut Vm, what: str, this: Ref, at: Ref) -> Ref ! Thrown {
+    let place = try place_at(mut vm, this, at)
+    let who = make(mut vm.host, "minecraft:lightning_bolt", place, turned(place)) else return NULL
+    if what == "show" {
+        _ = act(mut vm.host, who, "state", [("visual_only", Tag.Byte(1))])
+    }
+    return entity_ref(mut vm, who)
+}
+
+fn blast(vm: mut Vm, this: Ref, at: (f64, f64, f64), power: f32, fire: bool, breaks: bool, source: Ref) -> bool ! Thrown {
+    let world = try id_of(vm, this)
+    var by: Uuid? = none
+    if source != NULL {
+        by = some(try uuid_of(vm, source))
+    }
+    return blow_up(mut vm.host, world, at, power, fire, breaks, by)
+}
+
+//@ org/bukkit/World.createExplosion(DDDF)Z
+pub fn explode_at(vm: mut Vm, this: Ref, x: f64, y: f64, z: f64, power: f32) -> bool ! Thrown {
+    return try blast(mut vm, this, (x, y, z), power, false, true, NULL)
+}
+
+//@ org/bukkit/World.createExplosion(DDDFZ)Z
+pub fn explode_at_fire(vm: mut Vm, this: Ref, x: f64, y: f64, z: f64, power: f32, fire: bool) -> bool ! Thrown {
+    return try blast(mut vm, this, (x, y, z), power, fire, true, NULL)
+}
+
+//@ org/bukkit/World.createExplosion(DDDFZZ)Z
+pub fn explode_at_break(vm: mut Vm, this: Ref, x: f64, y: f64, z: f64, power: f32, fire: bool, breaks: bool) -> bool ! Thrown {
+    return try blast(mut vm, this, (x, y, z), power, fire, breaks, NULL)
+}
+
+//@ org/bukkit/World.createExplosion(DDDFZZLorg/bukkit/entity/Entity;)Z
+pub fn explode_at_by(vm: mut Vm, this: Ref, x: f64, y: f64, z: f64, power: f32, fire: bool, breaks: bool, by: Ref) -> bool ! Thrown {
+    return try blast(mut vm, this, (x, y, z), power, fire, breaks, by)
+}
+
+//@ org/bukkit/World.createExplosion(Lorg/bukkit/Location;F)Z
+pub fn explode_there(vm: mut Vm, this: Ref, at: Ref, power: f32) -> bool ! Thrown {
+    return try explode_there_by(mut vm, this, at, power, false, true, NULL)
+}
+
+//@ org/bukkit/World.createExplosion(Lorg/bukkit/Location;FZ)Z
+pub fn explode_there_fire(vm: mut Vm, this: Ref, at: Ref, power: f32, fire: bool) -> bool ! Thrown {
+    return try explode_there_by(mut vm, this, at, power, fire, true, NULL)
+}
+
+//@ org/bukkit/World.createExplosion(Lorg/bukkit/Location;FZZ)Z
+pub fn explode_there_break(vm: mut Vm, this: Ref, at: Ref, power: f32, fire: bool, breaks: bool) -> bool ! Thrown {
+    return try explode_there_by(mut vm, this, at, power, fire, breaks, NULL)
+}
+
+//@ org/bukkit/World.createExplosion(Lorg/bukkit/Location;FZZLorg/bukkit/entity/Entity;)Z
+pub fn explode_there_by(vm: mut Vm, this: Ref, at: Ref, power: f32, fire: bool, breaks: bool, by: Ref) -> bool ! Thrown {
+    try need(mut vm, at, "Location cannot be null")
+    let there = try spot(vm, at)
+    return try blast(mut vm, this, there, power, fire, breaks, by)
+}
+
+//@ org/bukkit/World.createExplosion(Lorg/bukkit/entity/Entity;Lorg/bukkit/Location;FZZ)Z
+pub fn explode_from(vm: mut Vm, this: Ref, by: Ref, at: Ref, power: f32, fire: bool, breaks: bool) -> bool ! Thrown {
+    return try explode_there_by(mut vm, this, at, power, fire, breaks, by)
+}
+
+//@ org/bukkit/World.createExplosion(Lorg/bukkit/entity/Entity;Lorg/bukkit/Location;FZ)Z
+pub fn explode_from_fire(vm: mut Vm, this: Ref, by: Ref, at: Ref, power: f32, fire: bool) -> bool ! Thrown {
+    return try explode_there_by(mut vm, this, at, power, fire, true, by)
+}
+
+//@ org/bukkit/World.createExplosion(Lorg/bukkit/entity/Entity;Lorg/bukkit/Location;F)Z
+pub fn explode_from_plain(vm: mut Vm, this: Ref, by: Ref, at: Ref, power: f32) -> bool ! Thrown {
+    return try explode_there_by(mut vm, this, at, power, true, true, by)
+}
+
+fn explode_where(vm: mut Vm, this: Ref, by: Ref, power: f32, fire: bool, breaks: bool) -> bool ! Thrown {
+    try need(mut vm, by, "Source entity cannot be null")
+    let who = try uuid_of(vm, by)
+    let e = vm.host.entity(who) else return false
+    return try blast(mut vm, this, (e.place.x, e.place.y, e.place.z), power, fire, breaks, by)
+}
+
+//@ org/bukkit/World.createExplosion(Lorg/bukkit/entity/Entity;FZZ)Z
+pub fn explode_itself(vm: mut Vm, this: Ref, by: Ref, power: f32, fire: bool, breaks: bool) -> bool ! Thrown {
+    return try explode_where(mut vm, this, by, power, fire, breaks)
+}
+
+//@ org/bukkit/World.createExplosion(Lorg/bukkit/entity/Entity;FZ)Z
+pub fn explode_itself_fire(vm: mut Vm, this: Ref, by: Ref, power: f32, fire: bool) -> bool ! Thrown {
+    return try explode_where(mut vm, this, by, power, fire, true)
+}
+
+//@ org/bukkit/World.createExplosion(Lorg/bukkit/entity/Entity;F)Z
+pub fn explode_itself_plain(vm: mut Vm, this: Ref, by: Ref, power: f32) -> bool ! Thrown {
+    return try explode_where(mut vm, this, by, power, true, true)
+}
+
+// Finding them.
+
+/// The object of one of a list.
+pub fn ref_seen(vm: mut Vm, s: Seen) -> Ref {
+    return if s.info.kind == "minecraft:player" { player_ref(mut vm, s.id) } else { ref_with(mut vm, s.id, s.info) }
+}
+
+// Those of a world that are of the class `kind`, in a box if there's one, and that `keep` takes if it
+// isn't null.
+fn those(vm: mut Vm, this: Ref, box: (f64, f64, f64, f64, f64, f64)?, kinds: List<i32>, keep: Ref) -> Ref ! Thrown {
+    let world = try id_of(vm, this)
+    var out: List<Ref> = []
+    for s in entities_in(vm.host, world, box) {
+        let o = ref_seen(mut vm, s)
+        if o == NULL or not kinds.any(|k| vm.is_a(o, k)) {
+            continue
+        }
+        if keep == NULL or (try (vm.hooks.test_one)(mut vm, keep, o)) != 0 {
+            out.push(o)
+        }
+    }
+    return vm.new_list(out)
+}
+
+//@ org/bukkit/World.getEntities()Ljava/util/List; = #org/bukkit/entity/Entity
+//@ org/bukkit/RegionAccessor.getEntities()Ljava/util/List; = #org/bukkit/entity/Entity
+//@ org/bukkit/World.getLivingEntities()Ljava/util/List; = #org/bukkit/entity/LivingEntity
+//@ org/bukkit/RegionAccessor.getLivingEntities()Ljava/util/List; = #org/bukkit/entity/LivingEntity
+pub fn all_there(vm: mut Vm, kind: i32, this: Ref) -> Ref ! Thrown {
+    return try those(mut vm, this, none, [kind], NULL)
+}
+
+//@ org/bukkit/World.getEntityCount()I
+pub fn count_there(vm: Vm, this: Ref) -> i32 ! Thrown {
+    let world = try id_of(vm, this)
+    return i32.wrap(entities_in(vm.host, world, none).len())
+}
+
+//@ org/bukkit/World.getPlayerCount()I
+pub fn players_there(vm: Vm, this: Ref) -> i32 ! Thrown {
+    let world = try id_of(vm, this)
+    return i32.wrap(entities_in(vm.host, world, none).filter(|s| s.info.kind == "minecraft:player").len())
+}
+
+//@ org/bukkit/World.getEntitiesByClass(Ljava/lang/Class;)Ljava/util/Collection;
+//@ org/bukkit/RegionAccessor.getEntitiesByClass(Ljava/lang/Class;)Ljava/util/Collection;
+pub fn of_class(vm: mut Vm, this: Ref, class: Ref) -> Ref ! Thrown {
+    try vm.not_null(class)
+    let kind = vm.peek_i(class, 0)
+    return try those(mut vm, this, none, [kind], NULL)
+}
+
+//@ org/bukkit/World.getEntitiesByClasses([Ljava/lang/Class;)Ljava/util/Collection;
+//@ org/bukkit/RegionAccessor.getEntitiesByClasses([Ljava/lang/Class;)Ljava/util/Collection;
+//@ org/bukkit/World.getEntitiesByClass([Ljava/lang/Class;)Ljava/util/Collection;
+pub fn of_classes(vm: mut Vm, this: Ref, classes: Ref) -> Ref ! Thrown {
+    let kinds = (try array_items(vm, classes)).map(|c| vm.peek_i(c, 0))
+    return try those(mut vm, this, none, kinds, NULL)
+}
+
+//@ org/bukkit/World.getEntity(Ljava/util/UUID;)Lorg/bukkit/entity/Entity;
+pub fn one_there(vm: mut Vm, this: Ref, id: Ref) -> Ref ! Thrown {
+    try need(mut vm, id, "UUID cannot be null")
+    let world = try id_of(vm, this)
+    let who = Uuid { most: vm.peek_l(id, 0), least: vm.peek_l(id, 1) }
+    let e = vm.host.entity(who) else return NULL
+    return if e.place.world == world { entity_ref(mut vm, who) } else { NULL }
+}
+
+// The box around a location, `x`, `y` and `z` to each side.
+fn around(vm: mut Vm, this: Ref, at: Ref, x: f64, y: f64, z: f64) -> (f64, f64, f64, f64, f64, f64) ! Thrown {
+    try vm.not_null(this)
+    try need(mut vm, at, "Location cannot be null")
+    let c = try spot(vm, at)
+    return (c.0 - x, c.1 - y, c.2 - z, c.0 + x, c.1 + y, c.2 + z)
+}
+
+//@ org/bukkit/World.getNearbyEntities(Lorg/bukkit/Location;DDD)Ljava/util/Collection; = #org/bukkit/entity/Entity
+//@ org/bukkit/World.getNearbyLivingEntities(Lorg/bukkit/Location;DDD)Ljava/util/Collection; = #org/bukkit/entity/LivingEntity
+//@ org/bukkit/World.getNearbyPlayers(Lorg/bukkit/Location;DDD)Ljava/util/Collection; = #org/bukkit/entity/Player
+pub fn near(vm: mut Vm, kind: i32, this: Ref, at: Ref, x: f64, y: f64, z: f64) -> Ref ! Thrown {
+    let box = try around(mut vm, this, at, x, y, z)
+    return try those(mut vm, this, some(box), [kind], NULL)
+}
+
+//@ org/bukkit/World.getNearbyEntities(Lorg/bukkit/Location;DDDLjava/util/function/Predicate;)Ljava/util/Collection; = #org/bukkit/entity/Entity
+//@ org/bukkit/World.getNearbyLivingEntities(Lorg/bukkit/Location;DDDLjava/util/function/Predicate;)Ljava/util/Collection; = #org/bukkit/entity/LivingEntity
+//@ org/bukkit/World.getNearbyPlayers(Lorg/bukkit/Location;DDDLjava/util/function/Predicate;)Ljava/util/Collection; = #org/bukkit/entity/Player
+pub fn near_kept(vm: mut Vm, kind: i32, this: Ref, at: Ref, x: f64, y: f64, z: f64, keep: Ref) -> Ref ! Thrown {
+    let box = try around(mut vm, this, at, x, y, z)
+    return try those(mut vm, this, some(box), [kind], keep)
+}
+
+//@ org/bukkit/World.getNearbyLivingEntities(Lorg/bukkit/Location;D)Ljava/util/Collection; = #org/bukkit/entity/LivingEntity
+//@ org/bukkit/World.getNearbyPlayers(Lorg/bukkit/Location;D)Ljava/util/Collection; = #org/bukkit/entity/Player
+pub fn near_all(vm: mut Vm, kind: i32, this: Ref, at: Ref, r: f64) -> Ref ! Thrown {
+    return try near(mut vm, kind, this, at, r, r, r)
+}
+
+//@ org/bukkit/World.getNearbyLivingEntities(Lorg/bukkit/Location;DD)Ljava/util/Collection; = #org/bukkit/entity/LivingEntity
+//@ org/bukkit/World.getNearbyPlayers(Lorg/bukkit/Location;DD)Ljava/util/Collection; = #org/bukkit/entity/Player
+pub fn near_round(vm: mut Vm, kind: i32, this: Ref, at: Ref, flat: f64, up: f64) -> Ref ! Thrown {
+    return try near(mut vm, kind, this, at, flat, up, flat)
+}
+
+//@ org/bukkit/World.getNearbyLivingEntities(Lorg/bukkit/Location;DLjava/util/function/Predicate;)Ljava/util/Collection; = #org/bukkit/entity/LivingEntity
+//@ org/bukkit/World.getNearbyPlayers(Lorg/bukkit/Location;DLjava/util/function/Predicate;)Ljava/util/Collection; = #org/bukkit/entity/Player
+pub fn near_all_kept(vm: mut Vm, kind: i32, this: Ref, at: Ref, r: f64, keep: Ref) -> Ref ! Thrown {
+    return try near_kept(mut vm, kind, this, at, r, r, r, keep)
+}
+
+//@ org/bukkit/World.getNearbyLivingEntities(Lorg/bukkit/Location;DDLjava/util/function/Predicate;)Ljava/util/Collection; = #org/bukkit/entity/LivingEntity
+//@ org/bukkit/World.getNearbyPlayers(Lorg/bukkit/Location;DDLjava/util/function/Predicate;)Ljava/util/Collection; = #org/bukkit/entity/Player
+pub fn near_round_kept(vm: mut Vm, kind: i32, this: Ref, at: Ref, flat: f64, up: f64, keep: Ref) -> Ref ! Thrown {
+    return try near_kept(mut vm, kind, this, at, flat, up, flat, keep)
+}
+
+//@ org/bukkit/World.getNearbyEntitiesByType(Ljava/lang/Class;Lorg/bukkit/Location;D)Ljava/util/Collection;
+pub fn near_class(vm: mut Vm, this: Ref, class: Ref, at: Ref, r: f64) -> Ref ! Thrown {
+    return try near_class_kept(mut vm, this, class, at, r, r, r, NULL)
+}
+
+//@ org/bukkit/World.getNearbyEntitiesByType(Ljava/lang/Class;Lorg/bukkit/Location;DD)Ljava/util/Collection;
+pub fn near_class_round(vm: mut Vm, this: Ref, class: Ref, at: Ref, flat: f64, up: f64) -> Ref ! Thrown {
+    return try near_class_kept(mut vm, this, class, at, flat, up, flat, NULL)
+}
+
+//@ org/bukkit/World.getNearbyEntitiesByType(Ljava/lang/Class;Lorg/bukkit/Location;DDD)Ljava/util/Collection;
+pub fn near_class_box(vm: mut Vm, this: Ref, class: Ref, at: Ref, x: f64, y: f64, z: f64) -> Ref ! Thrown {
+    return try near_class_kept(mut vm, this, class, at, x, y, z, NULL)
+}
+
+//@ org/bukkit/World.getNearbyEntitiesByType(Ljava/lang/Class;Lorg/bukkit/Location;DLjava/util/function/Predicate;)Ljava/util/Collection;
+pub fn near_class_all_kept(vm: mut Vm, this: Ref, class: Ref, at: Ref, r: f64, keep: Ref) -> Ref ! Thrown {
+    return try near_class_kept(mut vm, this, class, at, r, r, r, keep)
+}
+
+//@ org/bukkit/World.getNearbyEntitiesByType(Ljava/lang/Class;Lorg/bukkit/Location;DDLjava/util/function/Predicate;)Ljava/util/Collection;
+pub fn near_class_round_kept(vm: mut Vm, this: Ref, class: Ref, at: Ref, flat: f64, up: f64, keep: Ref) -> Ref ! Thrown {
+    return try near_class_kept(mut vm, this, class, at, flat, up, flat, keep)
+}
+
+//@ org/bukkit/World.getNearbyEntitiesByType(Ljava/lang/Class;Lorg/bukkit/Location;DDDLjava/util/function/Predicate;)Ljava/util/Collection;
+pub fn near_class_kept(vm: mut Vm, this: Ref, class: Ref, at: Ref, x: f64, y: f64, z: f64, keep: Ref) -> Ref ! Thrown {
+    let kind = if class == NULL { ENTITY } else { vm.peek_i(class, 0) }
+    return try near_kept(mut vm, kind, this, at, x, y, z, keep)
+}
+
+//@ org/bukkit/World.getNearbyEntities(Lorg/bukkit/util/BoundingBox;)Ljava/util/Collection;
+pub fn in_bounds(vm: mut Vm, this: Ref, box: Ref) -> Ref ! Thrown {
+    return try in_bounds_kept(mut vm, this, box, NULL)
+}
+
+//@ org/bukkit/World.getNearbyEntities(Lorg/bukkit/util/BoundingBox;Ljava/util/function/Predicate;)Ljava/util/Collection;
+pub fn in_bounds_kept(vm: mut Vm, this: Ref, box: Ref, keep: Ref) -> Ref ! Thrown {
+    try need(mut vm, box, "BoundingBox cannot be null")
+    let edges = try corners(vm, box)
+    return try those(mut vm, this, some(edges), [ENTITY], keep)
+}
+
+//@ org/bukkit/entity/Entity.getNearbyEntities(DDD)Ljava/util/List;
+pub fn near_entity(vm: mut Vm, this: Ref, x: f64, y: f64, z: f64) -> Ref ! Thrown {
+    let who = try uuid_of(vm, this)
+    let e = vm.host.entity(who) else return vm.new_list([])
+    // To each side of its own box.
+    let own_box = if let b = entities_box(vm, who) { b } else { (e.place.x, e.place.y, e.place.z, e.place.x, e.place.y, e.place.z) }
+    var out: List<Ref> = []
+    for s in entities_in(vm.host, e.place.world, some((own_box.0 - x, own_box.1 - y, own_box.2 - z, own_box.3 + x, own_box.4 + y, own_box.5 + z))) {
+        if s.id != who {
+            let o = ref_seen(mut vm, s)
+            if o != NULL {
+                out.push(o)
+            }
+        }
+    }
+    return vm.new_list(out)
+}
+
+fn entities_box(vm: Vm, who: Uuid) -> (f64, f64, f64, f64, f64, f64)? {
+    return if let b = body(vm.host, who) { some(b.box) } else { none }
+}
+
+// The same of a place.
+
+//@ org/bukkit/Location.getNearbyEntities(DDD)Ljava/util/Collection; = #org/bukkit/entity/Entity
+//@ org/bukkit/Location.getNearbyLivingEntities(DDD)Ljava/util/Collection; = #org/bukkit/entity/LivingEntity
+//@ org/bukkit/Location.getNearbyPlayers(DDD)Ljava/util/Collection; = #org/bukkit/entity/Player
+pub fn near_place(vm: mut Vm, kind: i32, this: Ref, x: f64, y: f64, z: f64) -> Ref ! Thrown {
+    let world = try world_of(mut vm, this)
+    return try near(mut vm, kind, world, this, x, y, z)
+}
+
+//@ org/bukkit/Location.getNearbyLivingEntities(D)Ljava/util/Collection; = #org/bukkit/entity/LivingEntity
+//@ org/bukkit/Location.getNearbyPlayers(D)Ljava/util/Collection; = #org/bukkit/entity/Player
+pub fn near_place_all(vm: mut Vm, kind: i32, this: Ref, r: f64) -> Ref ! Thrown {
+    return try near_place(mut vm, kind, this, r, r, r)
+}
+
+//@ org/bukkit/Location.getNearbyLivingEntities(DD)Ljava/util/Collection; = #org/bukkit/entity/LivingEntity
+//@ org/bukkit/Location.getNearbyPlayers(DD)Ljava/util/Collection; = #org/bukkit/entity/Player
+pub fn near_place_round(vm: mut Vm, kind: i32, this: Ref, flat: f64, up: f64) -> Ref ! Thrown {
+    return try near_place(mut vm, kind, this, flat, up, flat)
+}
+
+//@ org/bukkit/Location.createExplosion(F)Z
+pub fn explode_place(vm: mut Vm, this: Ref, power: f32) -> bool ! Thrown {
+    return try explode_place_break(mut vm, this, power, true, true)
+}
+
+//@ org/bukkit/Location.createExplosion(FZ)Z
+pub fn explode_place_fire(vm: mut Vm, this: Ref, power: f32, fire: bool) -> bool ! Thrown {
+    return try explode_place_break(mut vm, this, power, fire, true)
+}
+
+//@ org/bukkit/Location.createExplosion(FZZ)Z
+pub fn explode_place_break(vm: mut Vm, this: Ref, power: f32, fire: bool, breaks: bool) -> bool ! Thrown {
+    let world = try world_of(mut vm, this)
+    return try explode_there_by(mut vm, world, this, power, fire, breaks, NULL)
+}
