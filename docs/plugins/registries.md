@@ -216,6 +216,10 @@ An item's `base` is a vanilla item other than air, and every client is sent a st
 
 The server refuses an item with no `base` unless the plugin has the `modded_clients` capability, since only a client with a mod that adds the item can show it.
 
+An item whose `components` make it `enchantable` takes the enchantments its `base` takes: in the enchanting table and the anvil, with `/enchant` and from loot. With `base: "minecraft:mace"` and `enchantable: {value: 15}` it takes `minecraft:density` but not `minecraft:sharpness`. A data pack that changes what the base takes changes it for the item too. An item without `enchantable`, such as a menu's button that looks like a sword, takes nothing by its base. An enchantment whose `supported_items` names an item, or a tag it's in, goes on it whatever its base. Only a `minecraft:mace` makes the mace's smash attack, so Density, which adds to it, does nothing on an item that's only shown as one. Sweeping Edge works only on an item in the item tag `minecraft:swords`, as only those sweep.
+
+An item with a `max_damage` and a `max_stack` of 1 starts with a `damage` of 0, as in vanilla, unless its `components` give another. So it can wear and break, two of it join in an anvil, a grindstone or a crafting grid, and Unbreaking and Mending work on it. What wears it is in its own `components`, not its base's: with `weapon`, each hit does. Give it `unbreakable: {}` if it should never wear.
+
 `custom_data` is the client's to write in creative mode, as it is in vanilla, so a creative player can make a stack of any custom item by giving a stack of its base the marker. The server makes it the custom item, without the plugin's own components, which the client is never sent. An item with `creative` set to false (default true) can't be made that way. The server ignores a creative slot it would fill, and in creative a stack that is or holds one can't be moved or taken away: the client is sent the slot again.
 
 `"calcite:item"` in `custom_data` is the server's: `registry_register` refuses an item definition whose components set it, and `item_make` refuses components that set it.
