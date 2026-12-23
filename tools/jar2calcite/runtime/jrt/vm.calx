@@ -701,7 +701,15 @@ pub struct Vm {
     collect_at: usize = LOOP_BYTES
     /// Counts the collections, and how things were after the last one.
     round: u32 = 0
-    after_last: Began = Began { count: 1, free_left: 0, revived: 0, round: 0 }
+    after_last: Began = Began { count: 1, free_left: 0, revived: 0, round: 0, full: 0 }
+    /// What each collection in a loop left of what was made before it and since the one before that, in
+    /// this call, so a loop around that one can free it.
+    earlier: List<Made>? = none
+    /// What was made before `made_bytes` began again, and more each time memory gets short. With
+    /// `made_bytes`, it's what a loop compares with what it was as its method began.
+    counted: u64 = 0
+    /// What that has to come to for a loop of the library's.
+    full_at: u64 = u64(LOOP_BYTES)
     /// What a collection works with, kept from one to the next. They're large, and the allocator would
     /// leave holes where they were.
     finder: Finder? = some(Finder())
@@ -942,6 +950,18 @@ pub struct Began {
     free_left: usize
     revived: usize
     round: u32
+    /// How much has to be made for its loops to collect.
+    full: u64
+}
+
+/// What was made in one round, which is from one collection to the next, and stayed.
+struct Made {
+    round: u32
+    /// A bit for each place that was new, and for each of any kind of the rounds after it.
+    added: List<u64>
+    /// The free places and the spares that were taken, each with where in its list it was.
+    taken: List<(u32, u32)> = []
+    revived: List<(u32, u32)> = []
 }
 
 impl Vm {
@@ -1124,6 +1144,13 @@ impl Vm {
         let inside = if self.made_bytes == 0 { less(used, self.settled_bytes + gaps + BASE_BYTES) / 2 } else { 0 }
         self.left = less(self.memory_limit + SPARE_BYTES / 2 + inside, used)
         self.collect_at = if self.left / 2 > LEAST_ROOM { self.left / 2 } else { LEAST_ROOM }
+        self.hurry()
+    }
+
+    // Has every loop that's going collect as it gets to its next pass: what it was to wait for before it did
+    // was for when there was more room.
+    fn hurry(mut self) {
+        self.counted += u64(self.memory_limit)
     }
 
     /// The memory it has. As WebAssembly, memory never shrinks, so it's how far that has grown.
@@ -2168,12 +2195,15 @@ impl Vm {
         self.settled_bytes = f.bytes
         self.finder = some(f)
         self.owes = false
+        self.earlier = none
         self.drop_spares()
         self.collected()
+        self.full_at = self.counted + u64(self.collect_at)
     }
 
     // Starts counting again after a collection.
     fn collected(mut self) {
+        self.counted += u64(self.made_bytes)
         self.made_bytes = 0
         self.revived.clear()
         self.round += 1
@@ -2185,32 +2215,56 @@ impl Vm {
             self.runs_out()
         } else {
             self.collect_at = if room / 2 > LEAST_ROOM { room / 2 } else { LEAST_ROOM }
+            if self.collect_at < usual {
+                self.hurry()
+            }
         }
         if self.collect_at > usual {
             self.collect_at = usual
         }
     }
 
-    /// How things are as a method begins, for `clean` in its loops.
+    /// How things are as a method begins, for `clean` and `clear` in its loops.
     @inline
     pub fn began(self) -> Began {
-        return Began { count: self.count, free_left: self.free_left, revived: self.revived.len(), round: self.round }
+        return Began { count: self.count, free_left: self.free_left, revived: self.revived.len(), round: self.round, full: self.counted + u64(self.made_bytes) + u64(self.collect_at) }
     }
 
-    /// Whether a loop should call `clean`.
+    /// Whether a loop of a method that began at `from` should call `clear`.
+    @inline
+    pub fn is_due(self, from: Began) -> bool {
+        return self.counted + u64(self.made_bytes) > from.full
+    }
+
+    /// Whether one of the library's should call `clean`.
     @inline
     pub fn is_full(self) -> bool {
-        return self.made_bytes > self.collect_at
+        return self.counted + u64(self.made_bytes) > self.full_at
+    }
+
+    /// `clean`, for a loop with a count of its own. Loops in what it calls collect too, and the count they
+    /// all shared would always have begun again just before this one's next pass.
+    @cold
+    pub fn clear(mut self, from: mut Began, held: List<Ref>) {
+        self.clean_from(from, held)
+        from.full = self.counted + u64(self.collect_at)
     }
 
     /// Frees what was made since `from`, when the method running began, and nothing reaches, `held`
     /// and every older object included. `held` is every reference in that method's locals.
     @cold
     pub fn clean(mut self, from: Began, held: List<Ref>) {
-        let since = if from.round == self.round { from } else { self.after_last }
+        self.clean_from(from, held)
+        self.full_at = self.counted + u64(self.collect_at)
+    }
+
+    fn clean_from(mut self, from: Began, held: List<Ref>) {
+        let base = self.after_last
+        let since = if from.round == self.round { from } else { base }
         if self.is_out {
             self.soften()
         }
+        var earlier: List<Made> = self.earlier.take() ?? List<Made>()
         var f = self.finder.take() ?? Finder()
         f.begin(self.count)
         for id in since.count..self.count {
@@ -2224,11 +2278,15 @@ impl Vm {
             let id = self.revived[i]
             f.newer[usize(id >> 6)] |= 1u64 << (id & 63)
         }
+        for m in earlier {
+            m.mark_newer(from, mut f)
+        }
         for o in held {
             f.waiting.push(o)
         }
         self.reach_newer(mut f)
         self.let_go(f, false)
+        var left = self.left_of(f, from, since, base)
         // The places that are free again go where they were taken from.
         var at = self.free_left
         for i in self.free_left..since.free_left {
@@ -2259,12 +2317,65 @@ impl Vm {
                 self.free.push(u32.wrap(id))
             }
         }
+        var kept: List<Made> = []
+        while let m = earlier.pop() {
+            var was = m
+            if was.round >= from.round {
+                for gone in was.lose(f) {
+                    if self.drop_object(Ref { id: gone }) {
+                        self.free.push(gone)
+                    }
+                }
+            }
+            if was.round > from.round {
+                left.take_in(was)
+            } else {
+                kept.push(was)
+            }
+        }
+        kept.reverse()
+        kept.push(left)
+        self.earlier = some(kept)
         self.free_left = self.free.len()
         self.settled_bytes = f.bytes
         self.finder = some(f)
         self.owes = true
         self.drop_spares()
         self.collected()
+    }
+
+    // What this round made that stays. Where the method began in an earlier one, all of it is newer than that,
+    // and so is what's left of the rounds between: they count as one from now on. No other method that's
+    // still going began in those.
+    fn left_of(self, f: Finder, from: Began, since: Began, base: Began) -> Made {
+        let is_same = from.round == self.round
+        var out = Made { round: if is_same { self.round } else { from.round + 1 }, added: [] }
+        no_bits(mut out.added, self.count)
+        for i in self.free_left..base.free_left {
+            let id = self.free[i]
+            if i >= since.free_left or has_bit(f.marks, usize(id)) {
+                if is_same {
+                    out.taken.push((id, u32.wrap(i)))
+                } else {
+                    out.add(id)
+                }
+            }
+        }
+        for (i, id) in self.revived.enumerate() {
+            if i < since.revived or has_bit(f.marks, usize(id)) {
+                if is_same {
+                    out.revived.push((id, u32.wrap(i)))
+                } else {
+                    out.add(id)
+                }
+            }
+        }
+        for id in base.count..self.count {
+            if id < since.count or has_bit(f.marks, id) {
+                out.add(u32.wrap(id))
+            }
+        }
+        return out
     }
 
     // Marks each of the `newer` objects that something reaches. Each older one counts as reached.
@@ -2522,6 +2633,90 @@ impl Vm {
         }
         self.free_left = self.free.len()
     }
+}
+
+impl Made {
+    fn add(mut self, id: u32) {
+        self.added[usize(id >> 6)] |= 1u64 << (id & 63)
+    }
+
+    // Marks what's newer than a method that began at `from`, in this round or before it.
+    fn mark_newer(self, from: Began, f: mut Finder) {
+        if self.round < from.round {
+            return
+        }
+        let is_all = self.round > from.round
+        for (w, bits) in self.added.enumerate() {
+            let first = w * 64
+            // There can be fewer places than there were.
+            if bits == 0 {
+                continue
+            }
+            if is_all or first >= from.count {
+                f.newer[w] |= bits
+            } else if first + 64 > from.count {
+                f.newer[w] |= bits & (u64.MAX << u32.wrap(from.count - first))
+            }
+        }
+        for (id, at) in self.taken {
+            if is_all or usize(at) < from.free_left {
+                f.newer[usize(id >> 6)] |= 1u64 << (id & 63)
+            }
+        }
+        for (id, at) in self.revived {
+            if is_all or usize(at) >= from.revived {
+                f.newer[usize(id >> 6)] |= 1u64 << (id & 63)
+            }
+        }
+    }
+
+    // Takes out what's newer and nothing reaches, and gives it.
+    fn lose(mut self, f: Finder) -> List<u32> {
+        var out: List<u32> = []
+        for w in 0..self.added.len() {
+            if self.added[w] == 0 {
+                continue
+            }
+            var bits = self.added[w] & f.newer[w] & ~f.marks[w]
+            self.added[w] &= ~bits
+            while bits != 0 {
+                out.push(u32.wrap(w * 64) + u32.wrap(bits.trailing_zeros()))
+                bits &= bits - 1
+            }
+        }
+        for (id, _) in self.taken {
+            if goes(f, id) {
+                out.push(id)
+            }
+        }
+        for (id, _) in self.revived {
+            if goes(f, id) {
+                out.push(id)
+            }
+        }
+        self.taken.retain(|t| not goes(f, t.0))
+        self.revived.retain(|t| not goes(f, t.0))
+        return out
+    }
+
+    // Adds what a round has that isn't told from this one any more.
+    fn take_in(mut self, m: Made) {
+        for (w, bits) in m.added.enumerate() {
+            if bits != 0 {
+                self.added[w] |= bits
+            }
+        }
+        for (id, _) in m.taken {
+            self.add(id)
+        }
+        for (id, _) in m.revived {
+            self.add(id)
+        }
+    }
+}
+
+fn goes(f: Finder, id: u32) -> bool {
+    return has_bit(f.newer, usize(id)) and not has_bit(f.marks, usize(id))
 }
 
 /// The bytes it takes to collect while there are few objects, between calls and in a loop, and the
