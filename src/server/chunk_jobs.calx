@@ -1142,6 +1142,9 @@ pub enum Done {
     Terrain(ChunkPos, List<u8>)
     /// What a worker logged as a panic was contained, where nothing else carries it (CAL-1046).
     Logged(Entry)
+    /// What the IO thread logged writing, syncing or sealing, at once (CAL-2966).
+    Wrote(List<Entry>)
+    /// What the generator had logged since the last chunk it handed back, as the server stops.
     DrainLogs(List<Entry>)
     /// The chunk the server handed to be saved, which panicked as it was encoded, so it wasn't
     /// (CAL-1046).
@@ -2943,7 +2946,7 @@ pub fn step_io(s: mut IoState, asks: mut Receiver<Ask>, wait_for_ask: bool) -> b
                 s.latest_park.insert(key, (s.asked_saves, gen))
                 s.saves.send(Work.Park(pos, s.asked_saves, gen, parked))
             } else {
-                s.gen.send(GenIn.Written([], [(key, gen, ParkFailure.Closed)], []))
+                s.gen.send(GenIn.Written([], [(key, gen, ParkFailure.Closed)]))
             }
         },
         Ask.ParkStarts(pos, gen, structures) => {
@@ -2959,7 +2962,7 @@ pub fn step_io(s: mut IoState, asks: mut Receiver<Ask>, wait_for_ask: bool) -> b
                 s.latest_park.insert(key, (s.asked_saves, gen))
                 s.saves.send(Work.ParkStarts(pos, s.asked_saves, gen, structures))
             } else {
-                s.gen.send(GenIn.Written([], [(key, gen, ParkFailure.Closed)], []))
+                s.gen.send(GenIn.Written([], [(key, gen, ParkFailure.Closed)]))
             }
         },
         Ask.ParkBiomes(pos, gen, biomes, structures) => {
@@ -2975,14 +2978,14 @@ pub fn step_io(s: mut IoState, asks: mut Receiver<Ask>, wait_for_ask: bool) -> b
                 s.latest_park.insert(key, (s.asked_saves, gen))
                 s.saves.send(Work.ParkBiomes(pos, s.asked_saves, gen, biomes, structures))
             } else {
-                s.gen.send(GenIn.Written([], [(key, gen, ParkFailure.Closed)], []))
+                s.gen.send(GenIn.Written([], [(key, gen, ParkFailure.Closed)]))
             }
         },
         // Once what's being encoded of it is, so it goes over the newest there is (CAL-2884).
         Ask.ParkLate(pos, gen, parked) => {
             let key = chunk_key(pos.x, pos.z)
             if s.closed {
-                s.gen.send(GenIn.Written([], [(key, gen, ParkFailure.Closed)], []))
+                s.gen.send(GenIn.Written([], [(key, gen, ParkFailure.Closed)]))
             } else if s.encoding.contains(key) {
                 s.late_parks.insert(key, (gen, parked))
             } else {
@@ -3056,7 +3059,7 @@ pub fn step_io(s: mut IoState, asks: mut Receiver<Ask>, wait_for_ask: bool) -> b
                 // saves (and drops stale full_unwritten/init_saved for gen == 0) while older held
                 // writes carry their own generation and never falsely ack newer saves (CAL-1879).
                 if gen != 0 or n >= (s.latest_save.get(key) ?? 0) {
-                    s.gen.send(GenIn.Written([], [(key, gen, ParkFailure.Encode)], []))
+                    s.gen.send(GenIn.Written([], [(key, gen, ParkFailure.Encode)]))
                 }
             } else if gen > 0 and (s.written_gen.get(key) ?? 0) == 0 {
                 if let (pn, _) = s.latest_park.get(key) {
@@ -3647,7 +3650,7 @@ impl IoState {
         // (CAL-1046).
         if self.kept.contains(key) {
             _ = self.latest_park.remove(key)
-            self.gen.send(GenIn.Written([(key, HELD_GEN)], [], []))
+            self.gen.send(GenIn.Written([(key, HELD_GEN)], []))
             return
         }
         let prev_gen = self.writes.gen_of(key)
@@ -3782,26 +3785,25 @@ impl IoState {
         _ = self.latest_park.remove(key)
         _ = self.late_parks.remove(key)
         self.writes.remove(key, self.now_ns())
-        self.gen.send(GenIn.Written([(key, HELD_GEN)], [], []))
+        self.gen.send(GenIn.Written([(key, HELD_GEN)], []))
     }
 
     // An instance may keep the saves it accepted in memory till it's flushed, so a flush waiting
     // has it flush them, and hears whether it did: the rescue journal that covers them may go only
     // once it has (CAL-1877). Anvil's are in its files once written.
     fn sync_instance(mut self) {
-        if not self.storage.is_anvil() {
-            match self.storage.sync() {
-                none => self.sync_failed = false,
-                some(e) => {
-                    self.sync_failed = true
-                    var lines = List<Entry>()
-                    var logged = self.storage.untold()
-                    self.tell_late(mut logged)
-                    logged.push(Entry.warn("Failed to synchronize chunks\njava.io.IOException: {e}"))
-                    on(logged, io_thread(), mut lines)
-                    self.gen.send(GenIn.Written([], [], lines))
-                },
-            }
+        if not self.storage.is_anvil() { self.sync_storage() }
+    }
+
+    // Has the store force what it was handed to the disk, logging vanilla's warning where that fails
+    // (CAL-1130).
+    fn sync_storage(mut self) {
+        let why = self.storage.sync()
+        self.sync_failed = why != none
+        if let e = why {
+            var logged = self.storage.untold()
+            logged.push(Entry.warn("Failed to synchronize chunks\njava.io.IOException: {e}"))
+            self.tell(logged)
         }
     }
 
@@ -3885,18 +3887,7 @@ impl IoState {
         while self.writes.ready_len() > 0 {
             self.write_ready()
         }
-        match self.storage.sync() {
-            none => self.sync_failed = false,
-            some(e) => {
-                self.sync_failed = true
-                var lines = List<Entry>()
-                var logged = self.storage.untold()
-                self.tell_late(mut logged)
-                logged.push(Entry.warn("Failed to synchronize chunks\njava.io.IOException: {e}"))
-                on(logged, io_thread(), mut lines)
-                self.gen.send(GenIn.Written([], [], lines))
-            },
-        }
+        self.sync_storage()
         let good = self.failed_writes.is_empty() and not self.sync_failed and (not self.writes.gated() or (self.gate_failed_from == 0 and self.writes.is_empty()))
         while let to = self.ready_syncs.pop() {
             var reply = to
@@ -3918,20 +3909,7 @@ impl IoState {
             }
         }
         let instance = not self.storage.is_anvil() and not self.flushes.is_empty()
-        if syncs or instance {
-            match self.storage.sync() {
-                none => self.sync_failed = false,
-                some(e) => {
-                    self.sync_failed = true
-                    var lines = List<Entry>()
-                    var logged = self.storage.untold()
-                    self.tell_late(mut logged)
-                    logged.push(Entry.warn("Failed to synchronize chunks\njava.io.IOException: {e}"))
-                    on(logged, io_thread(), mut lines)
-                    self.gen.send(GenIn.Written([], [], lines))
-                },
-            }
-        }
+        if syncs or instance { self.sync_storage() }
         let good = self.failed_writes.is_empty() and not self.sync_failed
         while let (to, _) = self.flushes.pop() {
             var reply = to
@@ -3984,6 +3962,17 @@ impl IoState {
         }
     }
 
+    // Hands the server what writing, syncing or sealing logged at once, as vanilla's `IOWorker`
+    // logs it itself: a server where nobody moves may have no chunk made for hours, and a level
+    // with no generator never has one (CAL-2966).
+    fn tell(mut self, logged: List<Entry>) {
+        if logged.is_empty() { return }
+        var lines = List<Entry>()
+        on(logged, io_thread(), mut lines)
+        self.done.send(Done.Wrote(lines))
+        self.waker.wake()
+    }
+
     // Hands the server the late calls' lines in `logged` at once, taking them out of it: not
     // with the next chunk the generator hands back, which a quiet server may not have before it
     // stops, nor lost with lines no one logs. A call given up on isn't made again, so its line is
@@ -4028,9 +4017,9 @@ impl IoState {
                 self.parking.remove(key)
             }
         }
-        var late = List<Entry>()
-        let (ok_keys, failed_keys) = write_out_result(mut self.storage, outgoing, ordered_gens, batch_io_gens, mut self.gen, self.report, mut self.failed_writes, mut late, self.deterministic_saves)
-        self.tell_late(mut late)
+        var logged = List<Entry>()
+        let (ok_keys, failed_keys) = write_out_result(mut self.storage, outgoing, ordered_gens, batch_io_gens, mut self.gen, self.report, mut self.failed_writes, mut logged, self.deterministic_saves)
+        self.tell(logged)
         for fk in failed_keys {
             self.recent_full_keys.remove(fk)
             _ = self.recent_proto.remove(fk)
@@ -4260,7 +4249,7 @@ impl IoState {
     fn park_late(mut self, pos: ChunkPos, gen: u64, parked: own Shared<Parked>) {
         let key = chunk_key(pos.x, pos.z)
         if self.kept.contains(key) {
-            self.gen.send(GenIn.Written([(key, HELD_GEN)], [], []))
+            self.gen.send(GenIn.Written([(key, HELD_GEN)], []))
             return
         }
         var read = ChunkRead.Absent
@@ -4475,21 +4464,7 @@ impl IoState {
             logged.push(Entry.error("Failed to close the region files: {e}"))
             let_go = self.storage.is_anvil()
         }
-        self.tell_late(mut logged)
-        if not let_go {
-            // To the server at once, which runs on.
-            var lines = List<Entry>()
-            on(logged, io_thread(), mut lines)
-            for e in lines {
-                self.done.send(Done.Logged(e.copy()))
-            }
-            self.waker.wake()
-        } else if not logged.is_empty() {
-            // Logged as a failed write's lines are.
-            var lines = List<Entry>()
-            on(logged, io_thread(), mut lines)
-            self.gen.send(GenIn.Written([], [], lines))
-        }
+        self.tell(logged)
         self.sealed = true
         var reply = to
         reply.send(let_go)
@@ -4638,7 +4613,7 @@ impl IoGenReader {
                 Saved.Nothing => some("peek_nothing:{x},{z}"),
                 _ => some("peek_other:{x},{z}"),
             },
-            GenIn.Written(keys, failed, _) => if failed.is_empty() {
+            GenIn.Written(keys, failed) => if failed.is_empty() {
                 some("written:{keys.len()}")
             } else {
                 some("written:{keys.len()}:failed:{failed.len()}")
@@ -4651,7 +4626,7 @@ impl IoGenReader {
     pub fn next_written(mut self) -> (List<i64>, List<i64>)? {
         let ev = self.pop_relevant() else return none
         return match ev {
-            GenIn.Written(keys, failed, _) => {
+            GenIn.Written(keys, failed) => {
                 var ks = List<i64>()
                 for (k, _) in keys {
                     ks.push(k)
@@ -4666,18 +4641,10 @@ impl IoGenReader {
         }
     }
 
-    /// What the next answer about writes logged.
-    pub fn next_lines(mut self) -> List<String>? {
-        while let ev = self.pop_relevant() {
-            if let GenIn.Written(_, _, lines) = ev { return some(lines.map(|e| e.message.copy())) }
-        }
-        return none
-    }
-
     pub fn next_written_gens(mut self) -> (List<(i64, u64)>, List<(i64, u64)>)? {
         let ev = self.pop_relevant() else return none
         return match ev {
-            GenIn.Written(keys, failed, _) => some((keys, failed.map(|f| (f.0, f.1)))),
+            GenIn.Written(keys, failed) => some((keys, failed.map(|f| (f.0, f.1)))),
             _ => none,
         }
     }
@@ -4712,32 +4679,11 @@ fn byte_count(bytes: List<u8>?) -> usize {
 
 // Writes the chunks waiting, then tells the generator's thread which `(key, gen)` pairs are on
 // the disk and which failed: not those whose write failed, when each logs vanilla's `IOWorker`
-// line, and they're kept to hand back. Anvil's write fails every chunk of it at once, as a region
-// file's write does. Each entry carries its save generation so the generator never lets an older
-// flush acknowledge a newer parked save (CAL-1879), and its monotonic IO write generation so an
-// older held write never clears a newer unresolved write failure (CAL-1761).
-fn write_out(storage: mut RecordStore, writes: mut List<(ChunkPos, List<u8>?)>, gens: List<u64>, gen: mut Sender<GenIn>, report: IoReport?) {
-    var failed_writes = Map<i64, u64>()
-    var late = List<Entry>()
-    var owned = List<(ChunkPos, List<u8>?)>()
-    owned.reserve(writes.len())
-    while let item = writes.pop() {
-        owned.push(item)
-    }
-    owned.reverse()
-    _ = write_out_result(mut storage, owned, gens, List<u64>(), mut gen, report, mut failed_writes, mut late)
-    // With no way to the server of its own, it hands a late call's line on as the others.
-    if not late.is_empty() {
-        var lines = List<Entry>()
-        on(late, io_thread(), mut lines)
-        gen.send(GenIn.Written([], [], lines))
-    }
-}
-
-// As `write_out`, the late calls' lines its store logged put in `late`, for the IO thread to hand
-// on at once (CAL-1886).
-fn write_out_result(storage: mut RecordStore, writes: own List<(ChunkPos, List<u8>?)>, gens: List<u64>, io_gens: List<u64>, gen: mut Sender<GenIn>, report: IoReport?, failed_writes: mut Map<i64, u64>, late: mut List<Entry>, deterministic_saves: bool = false) -> (List<(i64, u64)>, List<i64>) {
-    var logged = List<Entry>()
+// line in `logged`. Anvil's write fails every chunk of it at once, as a region file's write does.
+// Each entry carries its save generation so the generator never lets an older flush acknowledge a
+// newer parked save (CAL-1879), and its monotonic IO write generation so an older held write never
+// clears a newer unresolved write failure (CAL-1761).
+fn write_out_result(storage: mut RecordStore, writes: own List<(ChunkPos, List<u8>?)>, gens: List<u64>, io_gens: List<u64>, gen: mut Sender<GenIn>, report: IoReport?, failed_writes: mut Map<i64, u64>, logged: mut List<Entry>, deterministic_saves: bool = false) -> (List<(i64, u64)>, List<i64>) {
     var keys = List<(i64, u64)>()
     var failed_keys = List<i64>()
     let now = if deterministic_saves { 0 } else { i32.wrap(unsafe { Timestamp.now() }.unix_ms / 1000) }
@@ -4747,7 +4693,6 @@ fn write_out_result(storage: mut RecordStore, writes: own List<(ChunkPos, List<u
         write_keys.push(chunk_key(writes[i].0.x, writes[i].0.z))
     }
     let result = storage.write_owned(writes, now, mut logged)
-    late = take_late(mut logged)
     var failed = List<(i64, u64, ParkFailure)>()
     if result.failed.is_empty() {
         keys.reserve(write_keys.len())
@@ -4812,9 +4757,7 @@ fn write_out_result(storage: mut RecordStore, writes: own List<(ChunkPos, List<u
             }
         }
     }
-    var lines = List<Entry>()
-    on(logged, io_thread(), mut lines)
-    gen.send(GenIn.Written(keys.copy(), failed, lines))
+    gen.send(GenIn.Written(keys.copy(), failed))
     return (keys, failed_keys)
 }
 
@@ -5949,9 +5892,10 @@ fn per_section(bits: List<u8>, given: List<LightLayer>, count: usize) -> List<Li
 
 // What the generator's thread is handed: a chunk to generate, with what reading it logged; what a
 // job of a scheduler's epoch made, or a chunk a worker finished as the server's, with its bytes
-// for its region file, none if it couldn't be encoded, each with the nanoseconds it took; the chunks the IO thread wrote, with what
-// it logged; the chunk a worker found the spawn is looked for from; or a new world's spawn to
-// find; or a chunk nothing wants any more (D243); or a search for the nearest structure (D599).
+// for its region file, none if it couldn't be encoded, each with the nanoseconds it took; the
+// chunks the IO thread wrote; the chunk a worker found the spawn is looked for from; or a new
+// world's spawn to find; or a chunk nothing wants any more (D243); or a search for the nearest
+// structure (D599).
 enum GenIn {
     ChunkWait(List<i64>)
     TicketLevel(ChunkPos, i32, u64)
@@ -5999,8 +5943,8 @@ enum GenIn {
     MadeBatch(u32, List<(Made, u64)>)
     Finished(u32, i32, i32, SavedChunk, u64, List<Entry>)
     FinishedBatch(u32, List<(i32, i32, SavedChunk, u64, List<Entry>)>)
-    // `(key, gen)` pairs confirmed written and failed, plus IO log lines (CAL-1879).
-    Written(List<(i64, u64)>, List<(i64, u64, ParkFailure)>, List<Entry>)
+    // `(key, gen)` pairs confirmed written and failed (CAL-1879).
+    Written(List<(i64, u64)>, List<(i64, u64, ParkFailure)>)
     // A pending partial save `(key, gen)` was replaced or superseded by a newer level write
     // (`gen == 0`); `flushed` is true if the newer write already left `PendingWrites` (CAL-1879).
     Superseded(i64, u64, bool)
@@ -7093,7 +7037,7 @@ fn gen_in_needs_init(m: GenIn) -> bool {
     return match m {
         GenIn.TicketLevel(_, _, _) => false,
         GenIn.FenceRegistry(_) | GenIn.CancelRegistry(_) | GenIn.RegistryProbed(_, _) => false,
-        GenIn.Written(_, _, _) | GenIn.Superseded(_, _, _) | GenIn.Time(_) | GenIn.Bulk(_) | GenIn.Pregen(_, _) | GenIn.SavePressure(_) | GenIn.SaverCount(_) | GenIn.JoinUrgent(_) | GenIn.ChunkWait(_) | GenIn.ForwardChunks(_) | GenIn.PauseTerrain(_) | GenIn.ResumeTerrain | GenIn.Close | GenIn.Drop(_, _) | GenIn.RefsSaved(_, _) | GenIn.InitOnly(_, _, _, _) | GenIn.Flush(_, _) | GenIn.Rest(_, _) | GenIn.PeekLines(_) | GenIn.AskDone(_) | GenIn.Diag(_) | GenIn.TouchRegion(_) => false,
+        GenIn.Written(_, _) | GenIn.Superseded(_, _, _) | GenIn.Time(_) | GenIn.Bulk(_) | GenIn.Pregen(_, _) | GenIn.SavePressure(_) | GenIn.SaverCount(_) | GenIn.JoinUrgent(_) | GenIn.ChunkWait(_) | GenIn.ForwardChunks(_) | GenIn.PauseTerrain(_) | GenIn.ResumeTerrain | GenIn.Close | GenIn.Drop(_, _) | GenIn.RefsSaved(_, _) | GenIn.InitOnly(_, _, _, _) | GenIn.Flush(_, _) | GenIn.Rest(_, _) | GenIn.PeekLines(_) | GenIn.AskDone(_) | GenIn.Diag(_) | GenIn.TouchRegion(_) => false,
         _ => true,
     }
 }
@@ -7344,7 +7288,7 @@ impl GenOut {
         }
         let work = match m {
             GenIn.FenceRegistry(_) | GenIn.CancelRegistry(_) | GenIn.RegistryProbed(_, _) => false,
-            GenIn.Written(_, _, _) | GenIn.Superseded(_, _, _) | GenIn.Time(_) | GenIn.PeekLines(_) | GenIn.SavePressure(_) | GenIn.SaverCount(_) | GenIn.JoinUrgent(_) | GenIn.ChunkWait(_) | GenIn.ForwardChunks(_) | GenIn.AskDone(_) | GenIn.Diag(_) | GenIn.AuxiliaryDone | GenIn.TouchRegion(_) | GenIn.Flush(_, _) => false,
+            GenIn.Written(_, _) | GenIn.Superseded(_, _, _) | GenIn.Time(_) | GenIn.PeekLines(_) | GenIn.SavePressure(_) | GenIn.SaverCount(_) | GenIn.JoinUrgent(_) | GenIn.ChunkWait(_) | GenIn.ForwardChunks(_) | GenIn.AskDone(_) | GenIn.Diag(_) | GenIn.AuxiliaryDone | GenIn.TouchRegion(_) | GenIn.Flush(_, _) => false,
             _ => true,
         }
         if work {
@@ -7354,7 +7298,7 @@ impl GenOut {
         let asked = match m {
             GenIn.FenceRegistry(_) | GenIn.CancelRegistry(_) | GenIn.RegistryProbed(_, _) => false,
             GenIn.AuxiliaryDone | GenIn.Flush(_, _) => false,
-            GenIn.Written(_, _, _) | GenIn.Superseded(_, _, _) | GenIn.Time(_) | GenIn.PeekLines(_) | GenIn.AskDone(_) | GenIn.Diag(_) | GenIn.ChunkWait(_) | GenIn.ForwardChunks(_) | GenIn.Made(_, _, _) | GenIn.MadeBatch(_, _) | GenIn.Finished(_, _, _, _, _, _) | GenIn.FinishedBatch(_, _) | GenIn.Free | GenIn.Failed(_, _) | GenIn.Origin(_, _, _) | GenIn.Terrain(_, _, _) | GenIn.ProviderStage(_, _, _) | GenIn.Peeked(_, _, _, _, _, _, _, _) | GenIn.Whole(_, _, _, _) | GenIn.ProviderLookFailed(_, _, _) | GenIn.Presence(_, _) | GenIn.TouchRegion(_) | GenIn.SaverCount(_) => false,
+            GenIn.Written(_, _) | GenIn.Superseded(_, _, _) | GenIn.Time(_) | GenIn.PeekLines(_) | GenIn.AskDone(_) | GenIn.Diag(_) | GenIn.ChunkWait(_) | GenIn.ForwardChunks(_) | GenIn.Made(_, _, _) | GenIn.MadeBatch(_, _) | GenIn.Finished(_, _, _, _, _, _) | GenIn.FinishedBatch(_, _) | GenIn.Free | GenIn.Failed(_, _) | GenIn.Origin(_, _, _) | GenIn.Terrain(_, _, _) | GenIn.ProviderStage(_, _, _) | GenIn.Peeked(_, _, _, _, _, _, _, _) | GenIn.Whole(_, _, _, _) | GenIn.ProviderLookFailed(_, _, _) | GenIn.Presence(_, _) | GenIn.TouchRegion(_) | GenIn.SaverCount(_) => false,
             _ => true,
         }
         if asked {
@@ -7646,10 +7590,7 @@ impl GenOut {
                 s.protos_now.push(w)
                 s.protos_dirty = true
             },
-            GenIn.Written(keys, failed, lines) => {
-                for e in lines {
-                    s.lines.push(e.copy())
-                }
+            GenIn.Written(keys, failed) => {
                 let now = unsafe { Instant.now() }.nanos_since(s.began)
                 for (k, gen, why) in failed {
                     if gen > 0 {
@@ -11499,7 +11440,7 @@ impl ChunkJobs {
                 Done.RefsDropped(_) => {},
                 Done.Terrain(_, _) => {},
                 Done.Logged(_) => {},
-                Done.DrainLogs(_) => {},
+                Done.Wrote(_) | Done.DrainLogs(_) => {},
                 Done.NotSaved(_) => {},
                 Done.SavePressure(_) => {},
                 Done.Blended(_, _) => {},
@@ -11970,6 +11911,20 @@ impl ChunkJobs {
     }
 }
 
+/// Verifies what the generator had still to hand on with a chunk is told to the server as it
+/// drains, before it says it has (CAL-2183).
+pub fn check_drain_lines(waker: Waker) {
+    let asks = Receiver<Ask>()
+    var done = Receiver<Done>()
+    var out = GenOut { done: done.sender(), waker: waker }
+    var s = GenState { sched: none, to_tasks: none, to_io: asks.sender(), workers: 1, began: unsafe { Instant.now() } }
+    s.lines.push(Entry.warn("The last of it"))
+    out.finish_drain(mut s)
+    let Done.DrainLogs(lines) = done.next()! else panic("the generator drained without its lines")
+    assert(lines.map(|e| e.message.copy()) == [String("The last of it")], "it handed on {lines.len()} lines")
+    let Done.Drained = done.next()! else panic("the generator didn't say it had drained")
+}
+
 /// Verifies a partial-batch parking write failure (region A commits before region B fails)
 /// rearms idle settlement while keeping `GenState.parking` intact so a subsequent `look()` still
 /// reads region A's committed terrain from disk instead of returning `Saved.Nothing` (CAL-1751).
@@ -11996,20 +11951,15 @@ pub fn check_partial_batch_park_read(region_dir: String, context: ChunkContext, 
     s.parking.insert(key_b, true)
     s.parked_pending.insert(key_a, PendingPark { gen: 1, save: ParkedSave.Starts(pos_a, Shared(start_structures_tag(pos_a, 1))) })
     s.parked_pending.insert(key_b, PendingPark { gen: 2, save: ParkedSave.Starts(pos_b, Shared(start_structures_tag(pos_b, 2))) })
-    var writes: List<(ChunkPos, List<u8>?)> = [(pos_a, some(bytes_a)), (pos_b, some(bytes_b))]
-    write_out(mut storage, mut writes, [1u64, 2u64], mut to_gen, none)
-    let msg = gen_rx.next() else panic("write_out did not send GenIn.Written")
+    var failed_writes = Map<i64, u64>()
+    var logged = List<Entry>()
+    _ = write_out_result(mut storage, [(pos_a, some(bytes_a)), (pos_b, some(bytes_b))], [1u64, 2u64], [], mut to_gen, none, mut failed_writes, mut logged)
+    let msg = gen_rx.next() else panic("write_out_result did not send GenIn.Written")
     out.take_in(mut s, msg)
     assert(s.parked_failed.contains(key_a) and s.parked_failed.contains(key_b), "failed parking batch did not record keys for bounded retry")
     assert(s.parking.contains(key_a) and s.parking.contains(key_b), "failed parking batch dropped parking markers")
     assert(s.idle_renewed, "failed parked_pending write should retry without triggering idle scheduler renewal")
-    var saw_error = false
-    for e in s.lines {
-        if e.message.starts_with("Failed to store chunk") {
-            saw_error = true
-        }
-    }
-    assert(saw_error, "write_out did not log a storage failure")
+    assert(logged.any(|e| e.message.starts_with("Failed to store chunk")), "write_out_result did not log a storage failure")
     look(mut s, mut out, mut sched, pos_a.x, pos_a.z)
     assert(s.waiting_peeks.contains(key_a) and io_rx.next() == none, "look() bypassed backoff before retry_at")
     let due_a = s.parked_pending[key_a].retry_at
@@ -12577,7 +12527,7 @@ pub fn check_failed_park_encode_retried_on_stop(region_dir: String, context: Chu
     var saw_written = 0
     while let msg = gen_rx.next() {
         match msg {
-            GenIn.Written(_, _, _) => saw_written += 1,
+            GenIn.Written(_, _) => saw_written += 1,
             _ => {},
         }
         out.take_in(mut gs, msg)
@@ -12839,7 +12789,7 @@ pub fn check_settle_retries_failed_park_with_backoff_and_cap(waker: Waker) {
     gs.parked_pending.insert(key, PendingPark { gen: 1, save: ParkedSave.Starts(pos, Shared(start_structures_tag(pos, 7))) })
 
     // Initial failure -> schedules retry #1 after 2 s (no scheduler renewal).
-    out.take_in(mut gs, GenIn.Written([], [(key, 1u64, ParkFailure.Encode)], []))
+    out.take_in(mut gs, GenIn.Written([], [(key, 1u64, ParkFailure.Encode)]))
     assert(gs.parked_failed.contains(key), "initial failure did not record parked_failed")
     assert(gs.idle_renewed, "failed parked_pending should not clear idle_renewed")
     let first_at = gs.parked_pending[key].retry_at
@@ -12874,7 +12824,7 @@ pub fn check_settle_retries_failed_park_with_backoff_and_cap(waker: Waker) {
         // Fail this retry too.
         let before_fail = unsafe { Instant.now() }.nanos_since(gs.began)
         let why = if attempt + 1 == usize(PARK_RETRY_MAX) { ParkFailure.Store("test write failure") } else { ParkFailure.Encode }
-        out.take_in(mut gs, GenIn.Written([], [(key, expected_gen, why)], []))
+        out.take_in(mut gs, GenIn.Written([], [(key, expected_gen, why)]))
         if attempt + 1 < usize(PARK_RETRY_MAX) {
             assert(gs.parked_failed.contains(key), "still-under-cap failure not queued for next retry")
             let next_delay = PARK_RETRY_BASE_NS << u64(attempt + 1)
@@ -13134,7 +13084,7 @@ pub fn check_full_save_failure_and_hold_clear_state(region_dir: String, context:
     gs.full_unwritten.insert(key_full, true)
     gs.init_saved.insert(key_full, true)
     gs.parking.insert(key_full, true)
-    out.take_in(mut gs, GenIn.Written([], [(key_full, 0u64, ParkFailure.Encode)], []))
+    out.take_in(mut gs, GenIn.Written([], [(key_full, 0u64, ParkFailure.Encode)]))
     assert(not gs.full_unwritten.contains(key_full) and not gs.init_saved.contains(key_full) and not gs.parking.contains(key_full), "gen=0 failure leaked full_unwritten/init_saved/parking")
 
     // Note 2b: Ask.Hold drops held write and clears parking + parked_pending without setting presence.
@@ -13293,7 +13243,7 @@ pub fn check_look_and_peeked_honor_retry_backoff(sched: mut Scheduler, waker: Wa
     }
 
     // Initial failure schedules retry #1 after 2 s.
-    out.take_in(mut gs, GenIn.Written([], [(key, 1u64, ParkFailure.Encode)], []))
+    out.take_in(mut gs, GenIn.Written([], [(key, 1u64, ParkFailure.Encode)]))
     let due = gs.parked_pending[key].retry_at
     assert(due >= PARK_RETRY_BASE_NS, "initial retry_at missing 2 s backoff")
 
@@ -13495,7 +13445,7 @@ pub fn check_init_gone_gen0_ack_preserves_init_saved_during_park(sched_a: own Sc
             // set so `park()` does NOT send `Ask.Park` for `pos`.
             out.take_in(mut gs, GenIn.InitOnly(pos, INIT_GONE, 0, 0))
             assert(gs.init_saved.contains(key), "INIT_GONE did not mark init_saved")
-            out.take_in(mut gs, GenIn.Written([(key, 0u64)], [], []))
+            out.take_in(mut gs, GenIn.Written([(key, 0u64)], []))
             assert(gs.init_saved.contains(key), "successful gen=0 ack wrongly cleared init_saved")
             _ = park(mut gs, mut out, mut sched)
             while let ask = io_rx.next() {
@@ -13669,7 +13619,7 @@ pub fn check_late_parks(region_dir: String, context: ChunkContext, made: List<Re
     while step_io(mut io, mut asks, false) {}
     var failed = false
     while let m = gen_rx.next() {
-        if let GenIn.Written(_, why, _) = m {
+        if let GenIn.Written(_, why) = m {
             for (k, g, _) in why { failed = failed or (k == key and g == 5) }
         }
     }
@@ -13702,7 +13652,7 @@ pub fn check_late_parks(region_dir: String, context: ChunkContext, made: List<Re
     while step_io(mut io, mut asks, false) {}
     var closed = false
     while let m = gen_rx.next() {
-        if let GenIn.Written(_, why, _) = m {
+        if let GenIn.Written(_, why) = m {
             for (k, g, _) in why { closed = closed or (k == key and g == 8) }
         }
     }
@@ -13767,7 +13717,7 @@ fn late_made(s: mut GenState, out: mut GenOut, made: own Made) {
 // couldn't be encoded.
 fn late_answered(s: mut GenState, out: mut GenOut, key: i64, worked: bool) {
     let gen = if let p = s.parked_pending.find(key) { p.gen } else { s.next_park_gen }
-    out.take_in(mut s, if worked { GenIn.Written([(key, gen)], [], []) } else { GenIn.Written([], [(key, gen, ParkFailure.Encode)], []) })
+    out.take_in(mut s, if worked { GenIn.Written([(key, gen)], []) } else { GenIn.Written([], [(key, gen, ParkFailure.Encode)]) })
 }
 
 fn late_snapshots(s: mut GenState, out: mut GenOut) {
@@ -14032,7 +13982,7 @@ pub fn check_stale_older_gen_failure_ignored(waker: Waker) {
     gs.parked_pending.insert(key, PendingPark { gen: 2, save: ParkedSave.Starts(pos, Shared(start_structures_tag(pos, 7))) })
 
     // Deliver stale failure for older gen=1 while gen=2 is in flight.
-    out.take_in(mut gs, GenIn.Written([], [(key, 1u64, ParkFailure.Encode)], []))
+    out.take_in(mut gs, GenIn.Written([], [(key, 1u64, ParkFailure.Encode)]))
     assert(not gs.parked_failed.contains(key), "stale gen=1 failure marked newer gen=2 save as failed")
     assert(gs.parked_pending[key].gen == 2 and gs.parked_pending[key].retries == 0, "stale gen=1 failure mutated gen=2 state")
 }
@@ -14274,7 +14224,7 @@ pub fn check_late_starts_patch(region_dir: String, context: ChunkContext, waker:
     io.flush_batch(patched_out, patched_gens)
     var wrote_patch = false
     while let m = gen_rx.next() {
-        if let GenIn.Written(keys, failed, _) = m {
+        if let GenIn.Written(keys, failed) = m {
             assert(failed.is_empty(), "a write failed")
             for (k, g) in keys {
                 if k == mid_key and g == PATCH_GEN {
@@ -14321,7 +14271,7 @@ pub fn check_late_starts_patch(region_dir: String, context: ChunkContext, waker:
     assert(looked_at, "the look at the part-way save wasn't answered from its patch")
     while let m = gen_rx.next() {
         match m {
-            GenIn.Written(_, failed, _) => {
+            GenIn.Written(_, failed) => {
                 assert(failed.is_empty(), "a patch that changed nothing was told as a failed save")
             },
             GenIn.Superseded(_, _, _) => panic("a patch was told as superseding a save"),
@@ -14426,7 +14376,7 @@ pub fn check_late_starts_patch(region_dir: String, context: ChunkContext, waker:
     let saved_key = chunk_key(11, 5)
     s.full_unwritten.insert(saved_key, true)
     s.parking.insert(saved_key, true)
-    out.take_in(mut s, GenIn.Written([(saved_key, PATCH_GEN)], [(saved_key, PATCH_GEN, ParkFailure.Encode)], []))
+    out.take_in(mut s, GenIn.Written([(saved_key, PATCH_GEN)], [(saved_key, PATCH_GEN, ParkFailure.Encode)]))
     assert(s.full_unwritten.contains(saved_key) and s.parking.contains(saved_key) and not s.failed_full_saves.contains(saved_key), "a write as PATCH_GEN changed what the generator keeps of a chunk")
 }
 

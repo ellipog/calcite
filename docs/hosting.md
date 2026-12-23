@@ -349,7 +349,7 @@ If the original storage is gone for good, restore a matching backup if you have 
 | `rescue-interval-ticks` | 5 | Ticks between the journal's writes, from 1 to 1200. 5 is a quarter second |
 | `rescue-journal-max-mb` | 256 | Size in MiB past which the journal is compacted to each file's and chunk's last copy, from 16 to 65536 |
 
-What it costs, measured with 20 bots walking and a few chunks changing every second: at the default quarter second, about 110 KiB/s written and 3.5 syncs a second; at a second (`rescue-interval-ticks=20`), about 45 KiB/s and 1 sync. Each write takes the server's tick about a millisecond at the default with 20 players, and about 5 at a second, where it holds more. Chunks are saved to the world when vanilla saves them, and each is written to the disk once the journal's next write is, a quarter second later at most, so the world is never ahead of the journal.
+What it costs, measured with 20 bots walking and a few chunks changing every second: at the default quarter second, about 110 KiB/s written and 3.5 syncs a second; at a second (`rescue-interval-ticks=20`), about 45 KiB/s and 1 sync. Each write takes the server's tick about a millisecond at the default with 20 players, and about 5 at a second, where it holds more. With 100 players in 8 places it's about 2.8 MiB/s and 4 syncs a second at the default, and each write takes about 4.5 milliseconds of a tick. Chunks are saved to the world when vanilla saves them, and each is written to the disk once the journal's next write is, most often within a quarter second, so the world is never ahead of the journal.
 
 ### What a crash loses
 
@@ -361,6 +361,8 @@ What it costs, measured with 20 bots walking and a few chunks changing every sec
 | Blocks and block entities changed in play, chest contents among them | about a quarter second |
 | Entities near a player, or that moved between chunks: pets, dropped items, item frames, minecarts | about a quarter second |
 | Other entities' place and state, such as a mob wandering inside its chunk | 10 seconds |
+
+A write comes later when more chunks have changed than a tick has time to copy, or when the last two aren't on the disk yet. With 100 players, 99 of 100 writes came within 6 ticks (0.3 seconds) of the one before, and within 8 (0.4 seconds) while all of them were joining. The longest gap was 40 ticks (2 seconds), during an autosave, which the journal waits for. With a third of the time to copy, to stand in for a slower machine, 99 of 100 came within 7 ticks, and within 10 while joining, and the longest gap was 17.
 
 With `rescue-journal=false` a crash loses what vanilla's does: blocks about 10 seconds, everything else the time since the last autosave (up to 5 minutes), and items moved into a chest in the last minutes come back in both places. The measured numbers, with and without it, are in [What a crash costs a player](#what-a-crash-costs-a-player).
 

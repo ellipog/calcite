@@ -349,7 +349,7 @@ Si el almacenamiento original se ha perdido definitivamente, restaura una copia 
 | `rescue-interval-ticks` | 5 | Ticks entre escrituras del diario, de 1 a 1200. 5 es un cuarto de segundo |
 | `rescue-journal-max-mb` | 256 | Tamaño en MiB a partir del cual el diario se compacta a la última copia de cada archivo y chunk, de 16 a 65536 |
 
-Qué cuesta, medido con 20 bots caminando y unos cuantos chunks cambiando por segundo: al cuarto de segundo predeterminado, unos 110 KiB/s escritos y 3.5 sincronizaciones por segundo; a un segundo (`rescue-interval-ticks=20`), unos 45 KiB/s y 1 sincronización. Cada escritura le toma al tick del servidor alrededor de un milisegundo con el valor predeterminado y 20 jugadores, y unos 5 ms a un segundo, donde acumula más cambios. Los chunks se guardan en el mundo cuando los guarda vanilla, y cada uno se escribe a disco una vez que lo hace la siguiente escritura del diario, como máximo un cuarto de segundo después, para que el mundo nunca vaya por delante del diario.
+Qué cuesta, medido con 20 bots caminando y unos cuantos chunks cambiando por segundo: al cuarto de segundo predeterminado, unos 110 KiB/s escritos y 3.5 sincronizaciones por segundo; a un segundo (`rescue-interval-ticks=20`), unos 45 KiB/s y 1 sincronización. Cada escritura le toma al tick del servidor alrededor de un milisegundo con el valor predeterminado y 20 jugadores, y unos 5 ms a un segundo, donde acumula más cambios. Con 100 jugadores en 8 lugares son unos 2.8 MiB/s y 4 sincronizaciones por segundo con el valor predeterminado, y cada escritura ocupa unos 4.5 ms de un tick. Los chunks se guardan en el mundo cuando los guarda vanilla, y cada uno se escribe a disco una vez que lo hace la siguiente escritura del diario, casi siempre en menos de un cuarto de segundo, para que el mundo nunca vaya por delante del diario.
 
 ### Qué se pierde en un fallo {#what-a-crash-loses}
 
@@ -361,6 +361,8 @@ Qué cuesta, medido con 20 bots caminando y unos cuantos chunks cambiando por se
 | Bloques y entidades de bloque cambiados en partida, incluido el contenido de cofres | alrededor de un cuarto de segundo |
 | Entidades cerca de un jugador o que cambiaron de chunk: mascotas, objetos tirados, marcos de objetos, vagonetas | alrededor de un cuarto de segundo |
 | Posición y estado de otras entidades, como un mob deambulando dentro de su chunk | 10 segundos |
+
+Una escritura llega más tarde cuando han cambiado más chunks de los que un tick tiene tiempo de copiar, o cuando las dos anteriores aún no están en el disco. Con 100 jugadores, 99 de cada 100 escrituras llegaron como máximo 6 ticks (0.3 segundos) después de la anterior, y como máximo 8 (0.4 segundos) mientras entraban todos. El intervalo más largo fue de 40 ticks (2 segundos), durante un autoguardado, al que el diario tiene que esperar. Con un tercio del tiempo para copiar, para representar una máquina más lenta, 99 de cada 100 llegaron como máximo a los 7 ticks, y a los 10 mientras entraban todos, y el intervalo más largo fue de 17.
 
 Con `rescue-journal=false` un fallo pierde lo mismo que en vanilla: unos 10 segundos de bloques, todo lo demás desde el último autoguardado (hasta 5 minutos), y los objetos movidos a un cofre en los últimos minutos reaparecen en ambos sitios. Las cifras medidas, con y sin diario, están en [Qué le cuesta un fallo a un jugador](#what-a-crash-costs-a-player).
 
