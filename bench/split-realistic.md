@@ -48,6 +48,19 @@ Use `windows OUT FIXTURE BENCH_SERVER SWARM [LEGS] [MODE]` for a change that can
 
 Set `CALCITE_REALISTIC_HUB` to a spacing from 1 to 64 blocks to put every bot at the first site instead, on a square grid that far apart, so they make one crowded region. The bots don't fall, so the fixture gives each bot a stone floor at y 127 under all of its roam, with air above it, and each bot is teleported there as soon as it joins. The pads follow `CALCITE_REALISTIC_BOTS` and `CALCITE_REALISTIC_HUB`, so prepare and run a hub fixture with the same values. With 100 bots, a spacing of 48 needs a fixture prepared with a 512-block radius, and its region weighs enough to be cut into cells (D2512).
 
+Set `CALCITE_REALISTIC_SITES` to a number of sites from 8 to 64, with at least a bot for each. A fixture prepared with it set also has a fence around each platform, which keeps the mobs `loads` adds there. Prepare and run such a fixture with the same number.
+
+Use `loads OUT FIXTURE BENCH_SERVER SWARM LOADS [ROUNDS] [MODE]` to see what one overloaded region does to the others. It times one server in one mode, `split-8` by default, under each of the loads in `LOADS`, which has commas between them and the one to compare with first:
+
+- `even`: the fixture as it is.
+- `heavy`: more mobs and clocks, all at one site.
+- `spread`: as many more, shared out over all the sites.
+- `spikes`: TNT that goes off over one site, all in the same tick of every 100.
+
+`CALCITE_REALISTIC_EXTRA` has the number of mobs, clocks and TNT, `2000,225,500` unless it's set. Natural spawning is off under every load. A lone player soon has some 75 mobs around them, and with 64 players and the full view those alone take the tick to about 500 ms, which hides what a load adds. Set `CALCITE_REALISTIC_VIEW=3` for the same reason; the platform and its mobs still fit. Each bot also uses an item every 470 ms and times how long the server takes to answer, which it does in its next tick. `answers.csv` has those times for the bots at the light sites and for those at the heavy one, and `late.csv` how many ticks took over 50 ms. The rest is as for `run`. `CALCITE_REALISTIC_LOAD` sets the load for `run`, `ab`, `windows`, `smoke` and `parity`.
+
+With `CALCITE_WEATHER_LOAN_AUDIT=1` the servers also print what each region cost in every tick to their `console.txt`. [`region_order.calx`](region_order.calx) reads those files and gives what each kind of work cost the heaviest region and the others, how long the workers waited for each other, and the most that another order of the regions could save. The audit takes time of its own, so don't use such a run's times for anything else.
+
 Use `smoke OUT FIXTURE BENCH_SERVER SWARM MODE` for one leg without a timing CSV. For example, set `CALCITE_REALISTIC_BOTS=8` and use `split-16` to check that the harness launches the 16-worker mode before starting the full benchmark.
 
 The benchmark executable sets the Calx worker count and caps packet encoding at three threads in every mode. Timing runs do not record inputs or dump packets. Parity records WHOLE with the benchmark executable and replays it on the unwrapped server, then records split at pool 4 and replays at pool 1. Each comparison checks the replay result and raw packet bytes, and removes both packet streams once they match, keeping them when they differ. See D21 and D52 in [the decisions](../docs/decisions.md).
@@ -129,6 +142,68 @@ Each phase in every mode, in ms/tick, the median of the rounds:
 | Saving and journal | 0.45 | 0.40 | 0.44 | 0.44 | 0.45 | 0.51 |
 | Block events | 0.02 | 0.02 | 0.02 | 0.02 | 0.02 | 0.02 |
 | Datapack functions | 0.00 | 0.00 | 0.00 | 0.00 | 0.00 | 0.00 |
+
+### One overloaded region on 22 December 2026
+
+`loads` with 64 bots at 64 sites, so 64 regions, three rounds each for 8 and 4 threads. It ran on the same machine at loads of 40 to 67 from other work, with the settings [above](#on-a-busy-machine) and `CALCITE_REALISTIC_VIEW=3`. The server is revision `7c758815f` plus the audit, switched off, built with Calx `0.1.0-nightly.202612220620`. It ran split, which ticks mobs by region. A default server has ticked them in one pass since ([D2568](../docs/decisions/D2568.md)). That has been timed under the even load, [below](#64-regions-under-an-even-load-on-22-december-2026), but not with one region overloaded.
+
+Times are in ms, the median of the rounds (lowest to highest). An answer is what a bot waits after it uses an item, and these are the bots at the 63 light sites. The 8 and 4 thread runs came one after the other, so don't compare them with each other.
+
+| Threads and load | Tick mean | Tick p50 | Tick p95 | Tick p99 | Answer p50 | Answer p95 | Answer p99 | Ticks over 50 ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 8, even | 97.1 (67.5 to 109.4) | 86.8 (55.8 to 100.1) | 185.1 (128.8 to 199.9) | 291.3 (264.4 to 329.3) | 149.3 (103.7 to 170.6) | 372.9 (366.2 to 375.9) | 616.6 (502.5 to 723.3) | 901 of 1,131 |
+| 8, heavy | 152.6 (133.0 to 184.6) | 139.0 (105.6 to 174.1) | 292.8 (268.0 to 344.5) | 417.7 (373.2 to 461.5) | 234.8 (210.2 to 296.9) | 552.0 (515.9 to 639.8) | 719.2 (686.5 to 814.6) | all |
+| 8, spread | 116.6 (112.7 to 143.4) | 96.3 (89.7 to 133.9) | 259.6 (237.5 to 275.7) | 365.9 (346.7 to 431.6) | 182.2 (164.8 to 227.3) | 508.4 (499.4 to 548.4) | 680.5 (635.8 to 868.4) | all |
+| 8, spikes | 99.3 (72.5 to 137.8) | 87.7 (58.0 to 128.4) | 225.1 (175.5 to 303.5) | 305.8 (258.5 to 417.4) | 151.0 (112.4 to 217.1) | 440.0 (360.8 to 633.4) | 665.5 (561.8 to 936.2) | 845 of 1,026 |
+| 4, even | 102.1 (83.0 to 122.0) | 90.6 (68.1 to 102.7) | 199.3 (186.1 to 243.2) | 338.0 (259.1 to 435.1) | 154.7 (123.5 to 178.3) | 399.5 (363.7 to 496.7) | 609.5 (483.3 to 775.5) | 964 of 988 |
+| 4, heavy | 166.7 (133.8 to 170.9) | 145.1 (111.5 to 147.4) | 318.4 (262.1 to 361.5) | 406.8 (380.8 to 475.3) | 244.8 (204.3 to 254.9) | 514.8 (484.6 to 641.4) | 656.1 (647.7 to 820.7) | all |
+
+| Threads and load | Tick mean against even (95% range) | By round |
+| --- | ---: | ---: |
+| 8, heavy | +72.7% (+57.2 to +88.2) | +40.5 to +98.5 |
+| 8, spread | +41.7% (+24.4 to +59.0) | +9.4 to +76.1 |
+| 8, spikes | +17.7% (+2.9 to +32.5) | -5.4 to +47.6 |
+| 4, heavy | +51.2% (+41.1 to +61.3) | +39.4 to +60.6 |
+
+Every region ticks at the same time, so one that's overloaded delays all players alike: the bot at the heavy site waited 269 ms for an answer on average and those at the light sites 266. When TNT goes off, that one tick's entities take about 145 ms where they took 35.
+
+Two runs of one round with the audit on, on 8 threads, give what the tick waited for. In them the tick took 77 and 111 ms under the even load, and 122 and 170 under the heavy one.
+
+- **The heavy region's own work is about two thirds of what the load adds**, 31 and 38 ms. Of that, 96 to 97% is its mobs, which run one after another once no other region has any left, and 3% is its clocks. Random ticks are under 0.2%.
+- **The rest is the server's**: telling players of more mobs, chunk tickets, and the tick thread's passes over all the regions between mobs.
+
+The workers wait for each other in two kinds of loops. "Least" is how long a loop would take with its work shared out perfectly, so what's above it is all that another order of the regions, or one worker taking work from another, could save.
+
+| Loop | Load | Took, ms/tick | Least, ms/tick | Workers' time spent waiting |
+| --- | --- | ---: | ---: | ---: |
+| Mobs' turns, 37 to 40 rounds a tick | Even | 5.5 and 9.4 | 1.7 and 2.3 | 67 and 73% |
+| | Heavy | 6.5 and 9.7 | 1.6 and 2.3 | 71 and 74% |
+| Random ticks and weather | Even | 1.1 and 1.5 | 0.7 and 0.8 | 30 and 40% |
+| | Heavy | 1.2 and 1.6 | 0.7 and 0.8 | 37 and 41% |
+| Random ticks and weather | 40 bots at 8 sites, full view | 2.6 | 1.4 | 53% |
+| Natural spawning | 40 bots at 8 sites, full view | 2.4 | 1.3 | 57% |
+
+Under the heavy load, all of it together is at most 4.5 and 4.9% of the tick, and 2.1 and 8.6% of its p95. Nearly all the waiting is in the mobs' turns, which only `--live-region-actors` splits. In random ticks and weather it's 0.4 to 0.8 ms, at most 0.7% of the tick. With natural spawning on, at 40 bots in 8 places, random ticks, weather and spawning have 2.3 ms of it together, 3% of the 72 ms tick. There were as many threads as regions there, so no order would save any of that, only cutting the largest region into parts.
+
+What makes distant players wait for each other, most first:
+
+1. **The shared tick.** Nothing about an overloaded region stays in it. Clocks of their own for the regions would give the other 63 back at most what the load adds: 73% on 8 threads and 51% on 4. If a region may only fall a few ticks behind, that absorbs a spike, not a lasting load. Such clocks would also need mobs ticked by region again, and with 64 regions split 8 takes twice as long as one pass.
+2. **The tick thread's own work**, which every region waits for: mobs in one pass, scheduled ticks, block entities, chunk tickets and packets.
+3. **Handing over what crossed between regions, and working out the regions again**, about 1 ms a tick under the even load and 1.5 to 2 under the heavy one.
+4. **Commands and functions that reach the whole world**, 0.005 ms a tick here, and 0.05 with TNT placed by command.
+
+Under the heavy load, split recorded on 4 threads and replayed on 1 gave the same 917 MB of packets, with the heavy region cut into cells in between (`parity` with `CALCITE_REALISTIC_LOAD=heavy`).
+
+### 64 regions under an even load on 22 December 2026
+
+Three rounds of `CALCITE_REALISTIC_MODES=whole,split-8` with `CALCITE_REALISTIC_LOAD=even` and the settings of the runs above, at loads of 33 to 67. The server is revision `29b8e7c09` with mobs in one pass merged in ([D2568](../docs/decisions/D2568.md)). A third server with an unfinished change took turns with these two and isn't shown. Times are in ms, the median of the rounds (lowest to highest).
+
+| Mode | Tick mean | Tick p50 | Tick p95 | Tick p99 | Answer p50 | Answer p95 | Ticks over 50 ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| WHOLE, mobs in one pass | 38.8 (36.1 to 51.8) | 32.9 (26.7 to 43.2) | 85.1 (74.1 to 107.1) | 197.4 (134.1 to 202.9) | 56.9 (56.2 to 73.9) | 233.9 (167.6 to 261.8) | 422 of 2,392 |
+| Split 8 | 71.8 (63.7 to 118.4) | 58.5 (55.1 to 98.4) | 136.1 (130.0 to 240.9) | 262.6 (244.6 to 333.8) | 117.1 (92.6 to 171.9) | 307.9 (285.5 to 456.6) | 914 of 1,258 |
+
+Split 8 took 102% longer than one pass (95% range +79 to +126, by round +72 to +131). Of the 46 ms that is, 39 are in the entities. Chunk ticking took as long in both.
 
 ### Earlier runs
 

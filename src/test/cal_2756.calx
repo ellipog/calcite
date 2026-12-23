@@ -10,12 +10,14 @@
 /// Then frogs and goats leap about a level that makes each search again apart and stops the server where
 /// the two differ, and about two others, of which one makes every search apart: tick by tick every chunk
 /// has the same tickets, every mob does the same and the levels hold the same path types, with types out
-/// of date too.
+/// of date too. The last ones leap about two players far apart, whose level splits its tick, and do the
+/// same on one worker and on four.
 module test.cal_2756
 
 import random.legacy.{LegacyRandom}
 import registry.registries.{Registries}
 import std.crypto.{RsaKey}
+import std.pool.{set_workers, workers}
 import test.support.hostile.{Rig, Vanilla, answer_fast, load_vanilla_data, one_player, stopped}
 import world.chunk.{AIR_STATE, BlockStates}
 import world.chunk_reads.{ChunkReads, READ_FULL}
@@ -278,8 +280,9 @@ fn one_ground(f: Facts, p: PathStates, m: MovementStates, seed: i64, stale: bool
 }
 
 // Frogs among lily pads, stones and water, and goats among steps, about to leap as soon as they may, `apart`
-// times as far from each other.
-fn leapers(v: Vanilla, rsa: RsaKey, folder: String, apart: i32) -> Rig {
+// times as far from each other; where `split`, as many again about a second player, far enough away that
+// the level splits its tick between the two.
+fn leapers(v: Vanilla, rsa: RsaKey, folder: String, apart: i32, split: bool) -> Rig {
     let (made, _) = one_player(v, rsa, folder, String("Alice"))
     var rig = made
     for rule in ["spawn_mobs false", "advance_time false", "advance_weather false", "mob_griefing false"] {
@@ -287,21 +290,38 @@ fn leapers(v: Vanilla, rsa: RsaKey, folder: String, apart: i32) -> Rig {
     }
     rig.console(String("gamemode creative Alice"))
     rig.console(String("tp Alice 0 -60 0"))
-    rig.console(String("fill -24 -61 -24 24 -61 24 minecraft:grass_block"))
+    var places: List<i32> = [0]
+    if split {
+        rig.server.split_entities_for_test()
+        let joins = rig.game_time() + 100
+        let bob = rig.join("Bob", some(joins))
+        rig.console(String("gamemode creative Bob"))
+        rig.console(String("tp Bob 720 -60 0"))
+        rig.accept_pending(bob)
+        rig.tick_n(20)
+        places.push(720)
+    }
+    for by in places {
+        rig.console("fill {by - 24} -61 -24 {by + 24} -61 24 minecraft:grass_block")
+    }
     var random = LegacyRandom.new(2756)
     for _ in 0..60 * apart * apart {
         let (x, z) = (random.next_int_below(44 * apart) - 22 * apart, random.next_int_below(44 * apart) - 22 * apart)
         let block = ["stone", "water", "oak_slab", "cobblestone_wall", "oak_fence"][usize.wrap(random.next_int_below(5))]
-        rig.console_fast("setblock {x} {if block == "water" { -61 } else { -60 }} {z} minecraft:{block}")
-        if block == "water" {
-            rig.console_fast("setblock {x} -60 {z} minecraft:lily_pad")
+        for by in places {
+            rig.console_fast("setblock {by + x} {if block == "water" { -61 } else { -60 }} {z} minecraft:{block}")
+            if block == "water" {
+                rig.console_fast("setblock {by + x} -60 {z} minecraft:lily_pad")
+            }
         }
     }
     let ready = "Brain:\{memories:\{\"minecraft:long_jump_cooling_down\":\{value:5\}\}\}"
     for k in 0..24 {
-        rig.console_fast("summon minecraft:frog {(k % 6 * 6 - 15) * apart} -59 {(k / 6 * 9 - 13) * apart} \{{ready}\}")
-        if k < 8 {
-            rig.console_fast("summon minecraft:goat {(k * 5 - 17) * apart} -59 {18 * apart} \{{ready}\}")
+        for by in places {
+            rig.console_fast("summon minecraft:frog {by + (k % 6 * 6 - 15) * apart} -59 {(k / 6 * 9 - 13) * apart} \{{ready}\}")
+            if k < 8 {
+                rig.console_fast("summon minecraft:goat {by + (k * 5 - 17) * apart} -59 {18 * apart} \{{ready}\}")
+            }
         }
     }
     return rig
@@ -309,7 +329,7 @@ fn leapers(v: Vanilla, rsa: RsaKey, folder: String, apart: i32) -> Rig {
 
 // Leapers whose level makes each search again apart, and stops the server where the two differ.
 fn checked(v: Vanilla) {
-    var rig = leapers(v, RsaKey.generate(1024), String("cal2756"), 1)
+    var rig = leapers(v, RsaKey.generate(1024), String("cal2756"), 1, false)
     rig.server.check_mob_terrain(true)
     var leaps = 0
     for _ in 0..500 {
@@ -332,8 +352,8 @@ fn checked(v: Vanilla) {
 // levels hold path types out of date.
 fn two_servers(v: Vanilla, stale: bool) {
     let rsa = RsaKey.generate(1024)
-    var rig = leapers(v, rsa, "cal2756-kept-{stale}", 3)
-    var other = leapers(v, rsa, "cal2756-apart-{stale}", 3)
+    var rig = leapers(v, rsa, "cal2756-kept-{stale}", 3, false)
+    var other = leapers(v, rsa, "cal2756-apart-{stale}", 3, false)
     other.server.make_leap_searches_apart_for_test(0)
     rig.server.trace_entities()
     other.server.trace_entities()
@@ -373,6 +393,63 @@ fn two_servers(v: Vanilla, stale: bool) {
     println("ok two servers, stale {stale}: {kept} times kept, {undone} times made again apart, {went_by} reads told by what they'd leave, {read} times a chunk got a ticket for a read")
 }
 
+// What the leapers of a split level do in 300 ticks on `threads` workers, each tick's trace, and what path
+// types the level holds then; how many times their searches kept what they found, and none where `keeps`
+// isn't. Where `live`, each region's turns are its own actor's, and its reads its own cache's (D2417).
+fn split_level(v: Vanilla, rsa: RsaKey, threads: usize, live: bool, keeps: bool) -> (List<String>, String, u64) {
+    set_workers(threads)
+    var rig = leapers(v, rsa, "cal2756-split-{threads}-{live}-{keeps}", 1, true)
+    if live {
+        rig.server.enable_live_actors()
+    }
+    if not keeps {
+        rig.server.make_leap_searches_apart_for_test(0)
+    }
+    rig.server.trace_entities()
+    rig.server.trace_mob_controls()
+    var traces = List<String>()
+    var width = 0usize
+    for _ in 0..300 {
+        rig.tick()
+        width = width.max(rig.server.mob_turn_width(0))
+        traces.push(rig.server.take_trace())
+    }
+    check(width == 2, "{threads} workers: {width} regions' mobs took their turns")
+    let (kept, undone, _) = rig.server.leap_searches_kept(0)
+    check(undone == 0, "{threads} workers: {undone} times searches were made again apart, with no path type out of date")
+    let types = rig.server.path_cache_for_test(0)
+    stopped(mut rig)
+    return (traces, types, kept)
+}
+
+fn same_split(a: (List<String>, String, u64), b: (List<String>, String, u64), what: String) {
+    for k in 0..a.0.len() {
+        let (x, y) = (a.0[k].split("\n"), b.0[k].split("\n"))
+        for i in 0..x.len().min(y.len()) {
+            check(x[i] == y[i], "{what} differ in tick {k}:\n{x[i]}\n{y[i]}")
+        }
+        check(x.len() == y.len(), "{what}: {x.len()} and {y.len()} lines in tick {k}")
+    }
+    check(a.1 == b.1, "{what}: the levels hold other path types")
+}
+
+fn split_levels(v: Vanilla) {
+    let rsa = RsaKey.generate(1024)
+    let original = unsafe { workers() }
+    let modes: List<bool> = [false, true]
+    for live in modes {
+        let one = split_level(v, rsa, 1, live, true)
+        let four = split_level(v, rsa, 4, live, true)
+        let apart = split_level(v, rsa, 4, live, false)
+        check(one.2 > 20 and four.2 == one.2, "live {live}: searches were kept {one.2} times on 1 worker and {four.2} on 4")
+        check(apart.2 == 0, "live {live}: searches made apart kept what they found {apart.2} times")
+        same_split(one, four, "live {live}: 1 worker and 4")
+        same_split(four, apart, "live {live}: searches kept and made apart, on 4 workers")
+        println("ok split, live {live}: {one.2} times kept on 1 worker and on 4, with the same traces as made apart")
+    }
+    set_workers(original)
+}
+
 pub fn main() {
     let v = load_vanilla_data()
     let f = facts_from_registries(v.registries.value)
@@ -396,5 +473,6 @@ pub fn main() {
     checked(v)
     two_servers(v, false)
     two_servers(v, true)
+    split_levels(v)
     println("ok")
 }
