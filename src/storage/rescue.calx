@@ -116,7 +116,7 @@ import plugin.storage.{FOLDER as PLUGIN_FOLDER, file_problem as plugin_file_prob
 import protocol.ids.{DATA_VERSION}
 import server.i18n.{Locale, log_rescue_apply_failed, log_rescue_cant_let_go, log_rescue_empty, log_rescue_half_applied, log_rescue_matched, log_rescue_recovering, log_rescue_mkdir_failed, log_rescue_none, log_rescue_not_put_back, log_rescue_open_failed, log_rescue_other_level, log_rescue_prune_left, log_rescue_prune_unlisted, log_rescue_recovered, log_rescue_refused, log_rescue_removed_unmoved, log_rescue_retiring_changed, log_rescue_retiring_finished, log_rescue_retiring_unreadable, log_rescue_start_failed, log_rescue_unfinished, log_rescue_unread, log_rescue_unreadable, log_rescue_write_failed, rescue_why_also, rescue_why_begun_anvil, rescue_why_begun_pinned, rescue_why_begun_unasked, rescue_why_begun_unnamed, rescue_why_begun_world, rescue_why_folder_unseen, rescue_why_move_unknown, rescue_why_not_file, rescue_why_not_retiring, rescue_why_other_world, rescue_why_pinned_anvil, rescue_why_record_kept, rescue_why_record_stuck, rescue_why_record_unknown, rescue_why_unread, rescue_why_unremovable, rescue_why_unsized}
 import server.log.{Entry}
-import server.i18n.{rescue_why_corrupt_revision}
+import server.i18n.{rescue_why_changed_record, rescue_why_corrupt_revision}
 import std.bytes.{from_hex, hex, put_u32_le, u16_le, u32_le, u64_le}
 import std.crypto.{random_bytes}
 import std.env.{os}
@@ -129,8 +129,8 @@ import storage.check.{Checked, RegionKind, check_json, check_nbt, check_region}
 import storage.pin.{pin_read}
 import storage.region.{External, Stored, file_name as region_file, unpack}
 import storage.regions.{ChunkRead, unpack_root}
-import storage.section_delta.{SectionEntry, decode_section_entry, wire_section_revision}
-import storage.store.{JournalReplay, JournalRevision, JournalWrite, ProviderRevision, RecordKind, RecordStore, RevisionRead, RevisionWrite, StoreId, WorldId, keep_late, revision_start, revision_step}
+import storage.section_delta.{SectionEntry, decode_section_entry, validate_section_entry, wire_section_revision}
+import storage.store.{JournalReplay, JournalRevision, JournalWrite, ProviderRevision, RecordKind, RecordStore, RevisionRead, RevisionWrite, StoreId, WorldId, changed_elsewhere, keep_late, revision_start, revision_step}
 import storage.world.{join, read_gzipped, replace_file}
 import world.pos.{ChunkPos}
 
@@ -778,7 +778,7 @@ unsafe fn write_frame_record(out: *u8, kind: u8, tick: u64, key: String, bytes: 
     return RECORD_HEAD + klen + plen
 }
 
-fn frame_selected(seq: u64, tick: u64, kind: u8, entries: List<(String, u64, List<u8>)>, providers: List<Record>, keep: List<usize>) -> List<u8> {
+fn frame_selected(seq: u64, tick: u64, default_kind: u8, entries: List<(String, u64, List<u8>)>, section_kinds: List<u8>, providers: List<Record>, keep: List<usize>) -> List<u8> {
     var body_len: usize = BATCH_HEAD
     for idx in keep {
         if idx < entries.len() {
@@ -802,10 +802,11 @@ fn frame_selected(seq: u64, tick: u64, kind: u8, entries: List<(String, u64, Lis
         for idx in keep {
             if idx < entries.len() {
                 let (key, t, bytes) = entries[idx]
+                let kind = if idx < section_kinds.len() { section_kinds[idx] } else { default_kind }
                 at += write_frame_record(base.add(at), kind, t, key, bytes)
             } else {
                 let p = idx - entries.len()
-                at += write_frame_record(base.add(at), KIND_PROVIDER, providers[p].tick, providers[p].key, providers[p].payload)
+                at += write_frame_record(base.add(at), providers[p].kind, providers[p].tick, providers[p].key, providers[p].payload)
             }
         }
         out.set_len(total)
@@ -3516,7 +3517,13 @@ fn plan_records(latest: Map<String, Latest>, order: List<String>, folders: mut L
             let corrupt = if let RevisionRead.Corrupt(why) = current { some(why.copy()) } else { none }
             let start = match revision_start(current, chain) {
                 ok(i) => i,
-                err(why) => return some(if let damage = corrupt { rescue_why_corrupt_revision(loc, key.copy(), damage.copy()) } else { "{key}: {why}" }),
+                err(why) => return some(if let damage = corrupt {
+                    rescue_why_corrupt_revision(loc, key.copy(), damage.copy())
+                } else if changed_elsewhere(current, why) {
+                    rescue_why_changed_record(loc, key.copy())
+                } else {
+                    "{key}: {why}"
+                }),
             }
             let original: List<u8>? = if let RevisionRead.Found(_, old_nbt) = current { old_nbt.copy() } else { none }
             out.push(PlannedRecord { at: at, key: key.copy(), pos: pos, bytes: none, nbt: none, old: original, differs: start < chain.len(), chain: chain, start: start, corrupt: corrupt })
@@ -4515,24 +4522,47 @@ impl JournalReplay for LiveProviderJournal {
     }
 
     fn sync_sections_batch(mut self, id: StoreId, items: List<(ChunkPos, SectionEntry)>) -> List<JournalWrite> ! String {
+        var encoded = List<(ChunkPos, SectionEntry?, List<u8>)>()
+        encoded.reserve(items.len())
+        for (pos, entry) in items {
+            let payload = try entry.encode()
+            encoded.push((pos, some(entry.copy()), payload))
+        }
+        return try self.sync_sections_encoded_batch(id, encoded)
+    }
+
+    fn sync_sections_encoded_batch(mut self, id: StoreId, items: own List<(ChunkPos, SectionEntry?, List<u8>)>) -> List<JournalWrite> ! String {
         if items.is_empty() { return List<JournalWrite>() }
         if id.world != self.live.world or id.dimension != self.dimension { fail "the journal belongs to another store" }
         if self.failed { fail "the provider journal has an unresolved sync failure" }
         let names = id.dimension.split(":")
         if names.len() != 2 { fail "invalid provider dimension" }
         let folder = "dimensions/{names[0]}/{names[1]}/region"
+        let count = items.len()
+        var pending = items
+        pending.reverse()
+        var meta = List<(ChunkPos, SectionEntry?)>()
         var entries = List<(String, u64, List<u8>)>()
         var force = List<bool>()
         var kinds = List<u8>()
-        entries.reserve(items.len())
-        force.reserve(items.len())
-        kinds.reserve(items.len())
-        for (pos, entry) in items {
+        meta.reserve(count)
+        entries.reserve(count)
+        force.reserve(count)
+        kinds.reserve(count)
+        while let (pos, entry, payload) = pending.pop() {
             let key = spatial_key(folder.copy(), pos)
-            let record = try section_record(key.copy(), 0, entry)
-            entries.push((key, 0u64, record.payload))
+            if not section_key(key) { fail "a section entry needs a chunk record key" }
+            if payload.len() > usize(4294967295u32) - key.len() - RECORD_HEAD - BATCH_HEAD {
+                fail "section record is too large for a journal batch"
+            }
+            // What a restart couldn't read would stop it from reading any save after this one.
+            let (base, revision, snapshot) = if let e = entry { (e.base, e.revision, e.snapshot) } else { (0u64, 1u64, true) }
+            if (try validate_section_entry(payload, snapshot)) != (base, revision) { fail "the section journal has mismatched revisions" }
+            let kind = if snapshot { KIND_SECTION_SNAPSHOT } else { KIND_SECTION_DELTA }
+            meta.push((pos, entry))
+            entries.push((key, 0u64, payload))
             force.push(true)
-            kinds.push(record.kind)
+            kinds.push(kind)
         }
         var lines = List<Entry>()
         var section_queue = self.sections.value.share()
@@ -4556,7 +4586,7 @@ impl JournalReplay for LiveProviderJournal {
             section = some(section_log)
         }
         var section_log = section else panic("missing section journal")
-        section_log.add(0, entries, mut lines, force, [], kinds)
+        section_log.add(0, entries, mut lines, force, [], kinds, validated: true)
         let active = section_log.active()
         let prefix = section_log.setup.prefix.copy()
         let file = section_log.number
@@ -4567,12 +4597,21 @@ impl JournalReplay for LiveProviderJournal {
             fail "the provider section mutation could not be synced"
         }
         var out = List<JournalWrite>()
-        out.reserve(items.len())
-        for i in 0..items.len() {
-            let (pos, entry) = items[i]
+        out.reserve(count)
+        meta.reverse()
+        entries.reverse()
+        var i = 0usize
+        while let (pos, entry) = meta.pop() {
+            let (_, _, payload) = entries.pop()!
             let order = JournalRevision { tick: 0, saver: false, prefix: prefix.copy(), file: file, batch: batch, index: i }
-            let base: [u8; 16]? = if entry.base == 0 { none } else { some(wire_section_revision(entry.base)) }
-            out.push(JournalWrite { id: id.copy(), kind: RecordKind.Chunk, pos: pos, nbt: none, sections: some(entry.copy()), revision: order, provider: some(ProviderRevision { base: base, next: wire_section_revision(entry.revision) }) })
+            let provider = if let e = entry {
+                let base: [u8; 16]? = if e.base == 0 { none } else { some(wire_section_revision(e.base)) }
+                ProviderRevision { base: base, next: wire_section_revision(e.revision) }
+            } else {
+                ProviderRevision { base: none, next: wire_section_revision(1) }
+            }
+            out.push(JournalWrite { id: id.copy(), kind: RecordKind.Chunk, pos: pos, nbt: none, sections: entry, section_bytes: some(payload), revision: order, provider: some(provider) })
+            i += 1
         }
         return out
     }
@@ -4606,7 +4645,7 @@ impl JournalReplay for LiveProviderJournal {
         var from = self.journal.value.share()
         var put = from.sender()
         var journal = from.wait()!
-        journal.add(tick, entries, mut lines, force)
+        journal.add(tick, entries, mut lines, force, validated: true)
         let synced = journal.active()
         let prefix = journal.setup.prefix.copy()
         let file = journal.number
@@ -4642,6 +4681,7 @@ enum Keep {
 // before it was taken (CAL-1976), 24 bytes vs ~20 KB per chunk. The number isn't in the file.
 struct LatestMeta {
     tick: u64
+    // The payload's CRC-32C, 0 for a provider's record, which is always written.
     sum: u32
     len: usize
     gen: u64 = 0
@@ -4928,16 +4968,16 @@ impl Journal {
     /// deduplicate against this journal alone, since the other writer may have a newer value.
     /// If writing or rotating fails, the last valid journal file and its recorded metadata are
     /// kept intact so a subsequent retry preserves prior committed records.
-    pub fn add(mut self, tick: u64, entries: List<(String, u64, List<u8>)>, lines: mut List<Entry>, force: List<bool> = [], gens: List<u64> = [], section_kinds: List<u8> = []) {
+    pub fn add(mut self, tick: u64, entries: List<(String, u64, List<u8>)>, lines: mut List<Entry>, force: List<bool> = [], gens: List<u64> = [], section_kinds: List<u8> = [], validated: bool = false) {
         var orders = List<JournalRevision>()
-        self.add_batch(tick, entries, mut lines, force, gens, section_kinds, [], mut orders)
+        self.add_batch(tick, entries, mut lines, force, gens, section_kinds, [], mut orders, validated)
     }
 
     pub fn add_shared(mut self, tick: u64, entries: List<(String, u64, List<u8>)>, providers: List<Record>, lines: mut List<Entry>, orders: mut List<JournalRevision>) {
-        self.add_batch(tick, entries, mut lines, [], [], [], providers, mut orders)
+        self.add_batch(tick, entries, mut lines, [], [], [], providers, mut orders, false)
     }
 
-    fn add_batch(mut self, tick: u64, entries: List<(String, u64, List<u8>)>, lines: mut List<Entry>, force: List<bool>, gens: List<u64>, section_kinds: List<u8>, providers: List<Record>, orders: mut List<JournalRevision>) {
+    fn add_batch(mut self, tick: u64, entries: List<(String, u64, List<u8>)>, lines: mut List<Entry>, force: List<bool>, gens: List<u64>, section_kinds: List<u8>, providers: List<Record>, orders: mut List<JournalRevision>, validated: bool) {
         if self.file == none {
             let keep = if self.current_path != none and not self.meta.is_empty() { Keep.All } else { Keep.Nothing }
             if not self.start_file(keep, true, mut lines) {
@@ -4952,7 +4992,6 @@ impl Journal {
         var batch_oldest: u64? = none
         var section_io = SectionJournalIo {}
         let section_records = self.section_records()
-        let section_batch = section_records or providers.any(|record| record.kind != KIND_PROVIDER)
         for i in 0..entries.len() + providers.len() {
             let provider = i >= entries.len()
             let (key, t, sum, len, kind) = if provider {
@@ -4968,7 +5007,7 @@ impl Journal {
                     return
                 }
                 let n = providers[p].payload.len()
-                (providers[p].key.copy(), providers[p].tick, crc32c_range(providers[p].payload, 0, n), n, providers[p].kind)
+                (providers[p].key.copy(), providers[p].tick, 0u32, n, providers[p].kind)
             } else {
                 let (k, entry_tick, bytes) = entries[i]
                 if section_records and i >= section_kinds.len() {
@@ -4977,7 +5016,7 @@ impl Journal {
                     return
                 }
                 let kind = if section_records { section_kinds[i] } else { self.record_kind() }
-                if section_records or self.setup.provider_records {
+                if not validated and (section_records or self.setup.provider_records) {
                     let record = Record { kind: kind, tick: entry_tick, key: k.copy(), payload: bytes.copy() }
                     let problem: String? = if section_records {
                         match read_section_record(record) {
@@ -4996,7 +5035,9 @@ impl Journal {
                         return
                     }
                 }
-                (k.copy(), entry_tick, crc32c_range(bytes, 0, bytes.len()), bytes.len(), kind)
+                let is_forced = i < force.len() and force[i]
+                let sum = if is_forced and (section_records or self.setup.provider_records) { 0u32 } else { crc32c_range(bytes, 0, bytes.len()) }
+                (k.copy(), entry_tick, sum, bytes.len(), kind)
             }
             let forced = provider or (not providers.is_empty() and key.starts_with("players/data/")) or (i < force.len() and force[i])
             let gen = if i < gens.len() { gens[i] } else { self.gen }
@@ -5023,7 +5064,9 @@ impl Journal {
             keep.push(i)
             if section_records or (provider and kind != KIND_PROVIDER) {
                 section_io.encoded += u64(len)
-                section_io.copied += u64(len)
+                if not validated {
+                    section_io.copied += u64(len)
+                }
             }
         }
         if keep.is_empty() {
@@ -5032,34 +5075,18 @@ impl Journal {
         }
         let next_seq = self.seq + 1
         let first_provider = keep.len() - providers.len()
-        let framed = if section_batch {
-            var records = List<Record>()
-            for i in keep {
-                if i < entries.len() {
-                    let (key, t, bytes) = entries[i]
-                    let kind = if section_records { section_kinds[i] } else { self.record_kind() }
-                    records.push(Record { kind: kind, tick: t, key: key.copy(), payload: bytes.copy() })
-                } else {
-                    records.push(providers[i - entries.len()].copy())
-                }
-            }
-            frame(next_seq, tick, records)
-        } else {
-            frame_selected(next_seq, tick, self.record_kind(), entries, providers, keep)
-        }
+        let framed = frame_selected(next_seq, tick, self.record_kind(), entries, section_kinds, providers, keep)
         let framed_len = u64(framed.len())
         let count_sections = section_io.encoded != 0
         if count_sections {
-            section_io.copied += section_io.encoded + framed_len - u64(FRAME_HEAD)
+            section_io.copied += framed_len - u64(FRAME_HEAD)
         }
         let inject_sync_fail = self.next_sync_fails
         self.next_sync_fails = false
         var failed = true
         if let f = self.file.take() {
             let held = f
-            let pending = if count_sections { framed.copy() } else { framed }
-            if count_sections { section_io.copied += framed_len }
-            failed = match held.write_parts([(self.size, pending)], not inject_sync_fail) {
+            failed = match held.write_parts([(self.size, framed)], not inject_sync_fail) {
                 ok => inject_sync_fail,
                 err(_) => true,
             }
