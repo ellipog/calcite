@@ -1,0 +1,1055 @@
+/// A plugin's data folder (CAL-2839): the one folder in `plugins/` its `plugin.toml` names with
+/// `data_folder`, read and written by calls that answer at once. A plugin converted from Java names
+/// the folder it had on Paper, `plugins/<Name>/`, so its old homes and settings are there, and its
+/// code can read a file and go on with what it holds, as `YamlConfiguration.loadConfiguration` does.
+///
+/// - **The sandbox.** The name is one plain folder name (`manifest.data_folder_problem`), and the
+///   loader refuses a plugin whose folder is another plugin's. A path is relative to the folder, by
+///   the rules of `async_io.valid_relative`, and nothing on the way may be a link, a device or a
+///   pipe. `plugin.toml` right in the folder is refused, as Calcite takes a folder in `plugins/` that
+///   has one for a plugin, which the next start would build and run.
+/// - **Writing.** A file is replaced by one written beside it, as `.calcite-tmp`, and renamed over it,
+///   so a server that stops part way leaves the old file or the new one. It isn't synced, as
+///   Java's `Files.write` isn't, so a power cut can lose the last writes. No plugin sees what a stop
+///   left of these, and the folder's later writes go over it.
+/// - **Recording and replay.** What each call came to is kept in the order they were made, as the
+///   saved player files plugins read are (`link.PLUGIN_DATA_FOLDER`). A replay takes them from there
+///   and touches no disk. A call it makes that the recording didn't is a difference, as is a write of
+///   other bytes.
+/// - **Reloads and hot restarts.** While a new version loads in a live reload, or a new process is on
+///   probation, changes are kept in memory, where its own calls see them. They're written once it has
+///   taken over, and dropped if it doesn't, as async I/O is held.
+/// - **Time and limits.** Time spent in here is kept off the plugin's budgets (`off_budget`), so
+///   a slow disk holds the tick up, as on Paper, and faults nothing. What a plugin may ask for in a
+///   tick, or in a load or unload, is limited by calls and bytes instead, and how long a tick may
+///   wait is limited for all plugins together, with the chunks `chunk_load` waits for. A call past a
+///   limit gets `budget_exceeded`. One that has begun is waited for to its end, as the system can't
+///   be told to give up on a disk.
+module plugin.data_folder
+
+import plugin.abi_v1.{
+    DATA_FOLDER_KIND_FILE, DATA_FOLDER_KIND_FOLDER, DataFolderStat, STATUS_BUDGET_EXCEEDED, STATUS_DENIED, STATUS_IO_ERROR, STATUS_NOT_FOUND,
+    STATUS_OK, STATUS_UNSUPPORTED,
+}
+import plugin.async_io.{valid_relative}
+import plugin.escape.{escaped}
+import protocol.wire.{DecodeError, Reader, Writer}
+import server.link.{PlayerFileInput, PlayerFileTape}
+import std.fs.{FsError, Kind, append, create_new, kind, list, make_dir, metadata, read_part, real_path, remove_dir, remove_file, rename}
+import std.lz4.{xxh32}
+import std.path.{join}
+import std.thread.{sleep}
+import std.time.{Instant, Timestamp}
+
+/// The most bytes a file read, a write or an append may be.
+pub const MAX_FILE: usize = 16777216
+/// The most calls a plugin may make in one tick, and in one load or unload.
+pub const TICK_CALLS: usize = 4096
+pub const LOAD_CALLS: usize = 65536
+/// The most bytes a plugin may read and write in one tick, and in one load or unload.
+pub const TICK_BYTES: u64 = 67108864
+pub const LOAD_BYTES: u64 = 1073741824
+/// How long a tick may wait for plugins' files and for chunks they load at once, all plugins' waits
+/// together, where the hang restart leaves room for it (`isolation.tick_wait_ns`). Once it has, the
+/// next such call isn't waited for.
+pub const TICK_WAIT_NS: u64 = 15000000000
+/// The most bytes of changes a plugin may have waiting for it to take over.
+pub const MAX_HELD: usize = 67108864
+
+/// What a file is written as before it's renamed into place, in the same folder.
+const TEMP: str = ".calcite-tmp"
+/// What's put after the name of a file that couldn't be written and may be nowhere else.
+const KEPT: str = ".calcite-kept"
+/// The mode a new file gets, as Java's has under the usual umask.
+const NEW_FILE: u32 = 0o644
+
+extern "C" fn calcite_deadline_clock_load(at: u64) -> u64
+extern "C" fn calcite_deadline_clock_store(at: u64, ns: u64)
+extern "C" fn calcite_deadline_hold(ns: u64)
+
+/// Keeps `wall_ns` of the clock and `cpu_ns` of the thread's CPU time, just spent in a data folder
+/// call, off the budgets of every plugin call under way, as if the clocks had stood still. `clocks`
+/// are the service clocks those calls are timed on, whose cells `plugin.isolation` lays out: the
+/// time a caller doesn't pay for, the time a service doesn't, and, two on, the CPU time neither
+/// does. The native watchdog's deadlines may have passed meanwhile, and are moved on.
+pub fn off_budget(clocks: List<u64>, wall_ns: u64, cpu_ns: u64) {
+    for at in clocks {
+        for (cell, ns) in [(at, wall_ns), (at + 8, wall_ns), (at + 32, cpu_ns)] {
+            unsafe { calcite_deadline_clock_store(cell, calcite_deadline_clock_load(cell) + ns) }
+        }
+    }
+    unsafe { calcite_deadline_hold(wall_ns) }
+}
+
+/// What a plugin asks of its data folder, each path relative to it.
+pub enum Ask {
+    Read(String)
+    Write(String, List<u8>)
+    Append(String, List<u8>)
+    Stat(String)
+    List(String)
+    Make(String)
+    Remove(String)
+    Rename(String, String)
+}
+
+impl Ask {
+    // What it's kept as in a recording, but for what it writes.
+    fn key(self, plugin: String) -> String {
+        return match self {
+            Ask.Read(p) => "{plugin} read {p}",
+            Ask.Write(p, _) => "{plugin} write {p}",
+            Ask.Append(p, _) => "{plugin} append {p}",
+            Ask.Stat(p) => "{plugin} stat {p}",
+            Ask.List(p) => "{plugin} list {p}",
+            Ask.Make(p) => "{plugin} make {p}",
+            Ask.Remove(p) => "{plugin} remove {p}",
+            Ask.Rename(from, to) => "{plugin} rename {from}\n{to}",
+        }
+    }
+
+    // What it writes, 0 for a call that writes no bytes.
+    fn digest(self) -> u32 {
+        return match self {
+            Ask.Write(_, data) => xxh32(data, 0),
+            Ask.Append(_, data) => xxh32(data, 0),
+            _ => 0,
+        }
+    }
+
+    fn written(self) -> usize {
+        return match self {
+            Ask.Write(_, data) => data.len(),
+            Ask.Append(_, data) => data.len(),
+            _ => 0,
+        }
+    }
+
+    // Why it's refused whatever is on the disk, so a replay refuses it too, or none.
+    fn refused(self) -> Failure? {
+        return match self {
+            Ask.Read(p) => path_problem(p),
+            Ask.Write(p, _) => path_problem(p),
+            Ask.Append(p, _) => path_problem(p),
+            Ask.Stat(p) => if p.is_empty() { none } else { path_problem(p) },
+            Ask.List(p) => if p.is_empty() { none } else { path_problem(p) },
+            Ask.Make(p) => if p.is_empty() { none } else { path_problem(p) },
+            Ask.Remove(p) => path_problem(p),
+            Ask.Rename(from, to) => path_problem(from) ?? path_problem(to),
+        }
+    }
+}
+
+/// What a call came to.
+pub struct Answer {
+    /// `STATUS_OK` or more, or why it failed.
+    pub status: i32 = STATUS_OK
+    /// Why it failed, in words.
+    pub why: String = String()
+    /// What `Read` read, or the names `List` found with a zero byte between them.
+    pub data: List<u8> = []
+    /// What `Stat` found.
+    pub stat: DataFolderStat? = none
+}
+
+struct Failure {
+    status: i32
+    // The path it's about, relative to the data folder, and what's wrong with it.
+    path: String
+    why: String
+}
+
+fn denied(path: String, why: String) -> Failure { return Failure { status: STATUS_DENIED, path: path.copy(), why: why.copy() } }
+
+fn missing(path: String) -> Failure { return Failure { status: STATUS_NOT_FOUND, path: path.copy(), why: String("not found") } }
+
+fn broken(path: String, why: String) -> Failure { return Failure { status: STATUS_IO_ERROR, path: path.copy(), why: why.copy() } }
+
+fn failed(path: String, e: FsError) -> Failure {
+    let status = if e == FsError.NotFound { STATUS_NOT_FOUND } else if e == FsError.Denied { STATUS_DENIED } else { STATUS_IO_ERROR }
+    return Failure { status: status, path: path.copy(), why: "{e}" }
+}
+
+// `name` as a disk that folds case and passes over characters it can't show, as HFS+ does, may
+// take it: its ASCII letters small, and nothing past ASCII.
+fn plain(name: String) -> String {
+    var out = List<u8>()
+    for b in name.to_bytes() {
+        if b < 128 { out.push(if b >= b'A' and b <= b'Z' { b + 32 } else { b }) }
+    }
+    return String.from_utf8(out) ?? String()
+}
+
+// Whether a file is one that's written before it's renamed into place: `TEMP`, or where several of a
+// folder's wait for each other, that and a number.
+fn is_temp(name: String) -> bool {
+    let folded = plain(name)
+    if not folded.starts_with(TEMP) { return false }
+    let rest = folded[TEMP.len()..]
+    return rest.is_empty() or (rest.len() > 1 and rest.starts_with("-") and rest[1..].to_bytes().all(|b| b >= b'0' and b <= b'9'))
+}
+
+fn path_problem(path: String) -> Failure? {
+    // A long one isn't said back, as it's only cut off by the plugin's memory.
+    if path.len() > 512 { return some(denied(String(), String("the path is over 512 bytes"))) }
+    // Nor is one with a control character, which could write lines of its own in the log.
+    if not valid_relative(path) or path.to_bytes().any(|b| b < 32 or b == 127) { return some(denied(path, String("not a path in the data folder"))) }
+    for (i, part) in path.split("/").enumerate() {
+        if is_temp(part) or (i == 0 and plain(part) == "plugin.toml") { return some(denied(path, String("a name Calcite keeps for itself"))) }
+    }
+    return none
+}
+
+fn parent_of(path: String) -> String {
+    return if let slash = path.find_last("/") { path[..slash].copy() } else { String() }
+}
+
+// The folders on the way to `path` from the data folder itself, the nearest last.
+fn way_to(path: String) -> List<String> {
+    if path.is_empty() { return [] }
+    var out: List<String> = [String()]
+    for i in 0..path.len() {
+        if path.byte_at(i) == b'/' { out.push(path[..i].copy()) }
+    }
+    return out
+}
+
+fn now_ms() -> i64 { return unsafe { Timestamp.now() }.unix_ms }
+
+// --- one plugin's folder ----------------------------------------------------------------------------
+
+// What's at a path.
+enum Look {
+    Missing
+    // Its size, when it was changed, and whether its owner may write it.
+    File(u64, i64, bool)
+    Folder(i64)
+}
+
+// A change that waits in memory.
+enum Change {
+    File(List<u8>, i64)
+    Folder(i64)
+    Gone
+}
+
+struct Held {
+    changes: SortedMap<String, Change> = SortedMap<String, Change>()
+    bytes: usize = 0
+    // The files whose contents were moved to where they are, and from what path on the disk.
+    moved: Map<String, String> = Map<String, String>()
+}
+
+// A file that's on the disk beside its place.
+struct Staged {
+    path: String
+    temp: String
+}
+
+// What `View.settle` has come to.
+struct Settling {
+    problems: List<Failure> = []
+    // Where what was at a path on the disk is to be.
+    takers: Map<String, String> = Map<String, String>()
+    done: Set<String> = Set<String>()
+    // How many files each folder has had beside their places.
+    temps: Map<String, usize> = Map<String, usize>()
+}
+
+impl Settling {
+    fn next_temp(mut self, path: String) -> usize {
+        let folder = parent_of(path)
+        let n = self.temps.get(folder) ?? 0
+        self.temps.insert(folder, n + 1)
+        return n
+    }
+
+    // Whether what's at `path` on the disk is still to be somewhere else.
+    fn waits(self, path: String) -> bool {
+        return if let taker = self.takers.find(path) { not self.done.contains(taker) } else { false }
+    }
+}
+
+impl Held {
+    fn put(mut self, path: String, change: own Change) {
+        var before = 0usize
+        if let Change.File(old, _) = self.changes.find(path) { before = old.len() }
+        self.bytes -= before
+        if let Change.File(new, _) = change { self.bytes += new.len() }
+        _ = self.moved.remove(path)
+        self.changes.insert(path.copy(), change)
+    }
+}
+
+// A data folder as its plugin sees it: what's on the disk under `root`, and over it what's held.
+struct View {
+    root: String
+    held: Held? = none
+}
+
+impl View {
+    fn at(self, path: String) -> String {
+        return if path.is_empty() { self.root.copy() } else { join(self.root, path) }
+    }
+
+    // What's on the disk at `path`, looking at each name on the way so no link is ever followed.
+    fn on_disk(self, path: String) -> Look ! Failure {
+        var way = way_to(path)
+        way.push(path.copy())
+        for step in way {
+            match kind(self.at(step)) {
+                ok(some(Kind.Dir)) => {},
+                ok(some(Kind.File)) => if step != path { return Look.Missing },
+                ok(some(Kind.Link)) => fail denied(step, String("a link, which a plugin can't follow")),
+                ok(some(Kind.Other)) => fail denied(step, String("not a file or a folder")),
+                ok(none) => return Look.Missing,
+                err(e) => {
+                    if e == FsError.NotFound { return Look.Missing }
+                    fail failed(step, e)
+                },
+            }
+        }
+        let info = match metadata(self.at(path)) {
+            ok(m) => m,
+            err(FsError.NotFound) => return Look.Missing,
+            err(e) => fail failed(path, e),
+        }
+        let changed = info.modified.unix_ms
+        return if info.kind == Kind.Dir { Look.Folder(changed) } else { Look.File(info.size, changed, info.mode & 0o200 != 0) }
+    }
+
+    fn look(self, path: String) -> Look ! Failure {
+        if let held = self.held {
+            if let change = held.changes.find(path) {
+                return match change {
+                    Change.File(bytes, changed) => Look.File(u64(bytes.len()), changed, true),
+                    Change.Folder(changed) => Look.Folder(changed),
+                    Change.Gone => Look.Missing,
+                }
+            }
+            for step in way_to(path) {
+                if let change = held.changes.find(step) {
+                    match change {
+                        Change.Folder(_) => {},
+                        _ => return Look.Missing,
+                    }
+                }
+            }
+        }
+        return try self.on_disk(path)
+    }
+
+    // Fails unless the folder `path` goes in is there.
+    fn needs_parent(self, path: String) ! Failure {
+        let parent = parent_of(path)
+        match try self.look(parent) {
+            Look.Folder(_) => {},
+            Look.File(_, _, _) => fail broken(path, String("a file is in the way")),
+            Look.Missing => fail missing(path),
+        }
+    }
+
+    // Fails unless a file can be put at `path`.
+    fn needs_file_place(self, path: String) ! Failure {
+        try self.needs_parent(path)
+        match try self.look(path) {
+            Look.Folder(_) => fail broken(path, String("is a directory")),
+            Look.File(_, _, writable) => if not writable { fail denied(path, String("the file is read-only")) },
+            Look.Missing => {},
+        }
+    }
+
+    fn read(self, path: String, room: u64) -> List<u8> ! Failure {
+        match try self.look(path) {
+            Look.Missing => fail missing(path),
+            Look.Folder(_) => fail broken(path, String("is a directory")),
+            Look.File(size, _, _) => {
+                if size > u64(MAX_FILE) { fail broken(path, String("over the 16 MiB a plugin can read")) }
+                if size > room { fail spent(path) }
+            },
+        }
+        if let held = self.held {
+            if let Change.File(bytes, _) = held.changes.find(path) { return bytes.copy() }
+        }
+        let bytes = match read_part(self.at(path), 0, MAX_FILE + 1) {
+            ok(b) => b,
+            err(e) => fail failed(path, e),
+        }
+        if bytes.len() > MAX_FILE { fail broken(path, String("over the 16 MiB a plugin can read")) }
+        return bytes
+    }
+
+    fn write(mut self, path: String, data: List<u8>) ! Failure {
+        if data.len() > MAX_FILE { fail broken(path, String("over the 16 MiB a plugin can write at once")) }
+        try self.needs_file_place(path)
+        if self.held != none {
+            try self.hold(path, Change.File(data.copy(), now_ms()))
+        } else {
+            try self.replace(path, data)
+        }
+    }
+
+    // Writes `data` beside the file at `path` and renames it over it, keeping its mode.
+    fn replace(self, path: String, data: List<u8>) ! Failure {
+        let temp = try self.stage(path, data, 0)
+        if let err(e) = rename(temp, self.at(path)) {
+            discard(temp)
+            fail failed(path, e)
+        }
+    }
+
+    // Writes `data` beside `path`, with the mode of the file there, as the `n`th file of its folder
+    // that waits there: where it is.
+    fn stage(self, path: String, data: List<u8>, n: usize) -> String ! Failure {
+        let file = self.at(path)
+        let temp = join(self.at(parent_of(path)), if n == 0 { String(TEMP) } else { "{TEMP}-{n}" })
+        var mode = NEW_FILE
+        if let ok(m) = metadata(file) {
+            if m.kind == Kind.File { mode = m.mode & 0o777 }
+        }
+        // One a stop left. A link there is removed, not followed.
+        if let ok(some(_)) = kind(temp) {
+            if let err(e) = remove_file(temp) { fail failed(path, e) }
+        }
+        let out = match create_new(temp, mode) {
+            ok(f) => f,
+            err(e) => fail failed(path, e),
+        }
+        var problem: FsError? = none
+        if let err(e) = out.write_parts([(0u64, data.copy())], false) { problem = some(e) }
+        if let err(e) = out.close() { problem = problem ?? some(e) }
+        if let e = problem {
+            discard(temp)
+            fail failed(path, e)
+        }
+        return temp
+    }
+
+    fn append(mut self, path: String, data: List<u8>) ! Failure {
+        if data.len() > MAX_FILE { fail broken(path, String("over the 16 MiB a plugin can write at once")) }
+        try self.needs_file_place(path)
+        if self.held != none {
+            var whole = match try self.look(path) {
+                Look.File(_, _, _) => try self.read(path, u64(MAX_FILE)),
+                _ => List<u8>(),
+            }
+            whole.extend(data)
+            let from = self.disk_place(path)
+            try self.hold(path, Change.File(whole, now_ms()))
+            self.note_moved(path, from)
+        } else if let err(e) = append(self.at(path), data) {
+            fail failed(path, e)
+        }
+    }
+
+    fn stat(self, path: String) -> DataFolderStat ! Failure {
+        return match try self.look(path) {
+            Look.Missing => fail missing(path),
+            Look.File(size, changed, _) => DataFolderStat { size: size, modified: changed, kind: DATA_FOLDER_KIND_FILE, reserved: 0 },
+            Look.Folder(changed) => DataFolderStat { size: 0, modified: changed, kind: DATA_FOLDER_KIND_FOLDER, reserved: 0 },
+        }
+    }
+
+    fn names(self, path: String) -> List<String> ! Failure {
+        match try self.look(path) {
+            Look.Missing => fail missing(path),
+            Look.File(_, _, _) => fail broken(path, String("not a directory")),
+            Look.Folder(_) => {},
+        }
+        var out = List<String>()
+        // A folder only held isn't on the disk, or a file it replaces is.
+        if let Look.Folder(_) = try self.on_disk(path) {
+            match list(self.at(path)) {
+                ok(names) => out = names,
+                err(e) => fail failed(path, e),
+            }
+        }
+        out.retain(|n| not is_temp(n))
+        if let held = self.held {
+            let inside = if path.is_empty() { String() } else { "{path}/" }
+            for (at, change) in held.changes {
+                if at.is_empty() or not at.starts_with(inside) { continue }
+                let name = at[inside.len()..].copy()
+                if name.contains("/") { continue }
+                out.retain(|n| n != name)
+                match change {
+                    Change.Gone => {},
+                    _ => out.push(name),
+                }
+            }
+            out.sort()
+        }
+        return out
+    }
+
+    // Makes the folder at `path` and those missing on the way: whether it wasn't there.
+    fn make(mut self, path: String) -> bool ! Failure {
+        var way = way_to(path)
+        way.push(path.copy())
+        var made = false
+        for step in way {
+            match try self.look(step) {
+                Look.Folder(_) => made = false,
+                Look.File(_, _, _) => fail broken(step, String("a file is in the way")),
+                Look.Missing => {
+                    if self.held != none {
+                        try self.hold(step, Change.Folder(now_ms()))
+                    } else if let err(e) = make_dir(self.at(step)) {
+                        fail failed(step, e)
+                    }
+                    made = true
+                },
+            }
+        }
+        return made
+    }
+
+    fn remove(mut self, path: String) ! Failure {
+        let folder = match try self.look(path) {
+            Look.Missing => fail missing(path),
+            Look.File(_, _, _) => false,
+            Look.Folder(_) => true,
+        }
+        if folder and not (try self.names(path)).is_empty() { fail failed(path, FsError.NotEmpty) }
+        if self.held != none {
+            try self.hold(path, Change.Gone)
+            return
+        }
+        if let err(e) = self.take_away(path, folder) { fail failed(path, e) }
+    }
+
+    fn take_away(self, path: String, folder: bool) ! FsError {
+        let at = self.at(path)
+        if not folder {
+            try remove_file(at)
+            return
+        }
+        // What a stop left isn't the plugin's to see, or to be stopped by.
+        for name in try list(at) {
+            if is_temp(name) { try remove_file(join(at, name)) }
+        }
+        try remove_dir(at)
+    }
+
+    fn rename(mut self, from: String, to: String) ! Failure {
+        let moved = try self.look(from)
+        if let Look.Missing = moved { fail missing(from) }
+        if from == to { return }
+        if to.starts_with("{from}/") { fail broken(to, String("a folder can't go inside itself")) }
+        try self.needs_parent(to)
+        match (moved, try self.look(to)) {
+            (_, Look.Missing) => {},
+            (Look.File(_, _, _), Look.File(_, _, writable)) => if not writable { fail denied(to, String("the file is read-only")) },
+            // `Data` to `data`, where the disk takes both for one.
+            _ => if not self.one_place(from, to) { fail failed(to, FsError.Exists) },
+        }
+        if self.held != none {
+            // A folder too big to hold isn't left with some of it moved.
+            let before = self.held.copy()
+            if let err(e) = self.carry(from, to) {
+                self.held = before
+                fail e
+            }
+        } else if let err(e) = rename(self.at(from), self.at(to)) {
+            fail failed(from, e)
+        }
+    }
+
+    // Whether two paths are one place on the disk, spelled in two ways, with nothing held for either.
+    fn one_place(self, a: String, b: String) -> bool {
+        if let held = self.held {
+            if held.changes.contains(a) or held.changes.contains(b) { return false }
+        }
+        let ok(first) = real_path(self.at(a)) else return false
+        let ok(second) = real_path(self.at(b)) else return false
+        return first == second
+    }
+
+    // Moves what's at `from` to `to` in memory, everything in it too.
+    fn carry(mut self, from: String, to: String) ! Failure {
+        match try self.look(from) {
+            Look.Missing => return,
+            Look.File(_, changed, _) => {
+                let bytes = try self.read(from, u64(MAX_FILE))
+                let place = self.disk_place(from)
+                try self.hold(to, Change.File(bytes, changed))
+                self.note_moved(to, place)
+            },
+            Look.Folder(changed) => {
+                try self.hold(to, Change.Folder(changed))
+                for name in try self.names(from) { try self.carry("{from}/{name}", "{to}/{name}") }
+            },
+        }
+        try self.hold(from, Change.Gone)
+    }
+
+    // Where on the disk what the file at `path` holds is, if it was there before.
+    fn disk_place(self, path: String) -> String? {
+        if let held = self.held {
+            if held.changes.contains(path) { return if let place = held.moved.find(path) { some(place.copy()) } else { none } }
+        }
+        return some(path.copy())
+    }
+
+    fn note_moved(mut self, path: String, from: String?) {
+        let place = from else return
+        if place == path { return }
+        if let held = mut self.held { held.moved.insert(path.copy(), place.copy()) }
+    }
+
+    fn hold(mut self, path: String, change: own Change) ! Failure {
+        let held = mut self.held else return
+        let size = if let Change.File(bytes, _) = change { bytes.len() } else { 0 }
+        if held.bytes + size > MAX_HELD { fail broken(path, String("over 64 MiB is waiting for this version to take over")) }
+        held.put(path, change)
+    }
+
+    // Writes what was held to the disk, now that its plugin has taken over: what couldn't be.
+    //
+    // A file that was moved is held as its new place and a removal of the old one. So nothing's
+    // removed until everything that can be written without that is on the disk, and once one of those
+    // writes failed, nothing is: better a file too many than one that's nowhere. What needs something
+    // out of its way, a file where a folder is or the other way round, waits for the others too.
+    //
+    // A file's place may have what was moved to another, `homes.yml` once it was renamed to
+    // `homes.yml.bak` and written anew. So all of them are written beside their places first, and
+    // each goes over what's there once that is where it was moved to.
+    fn settle(mut self) -> List<Failure> {
+        let held = self.held.take() else return []
+        var run = Settling {}
+        for (to, from) in held.moved { run.takers.insert(from.copy(), to.copy()) }
+        var gone = List<String>()
+        var staged = List<Staged>()
+        // In the order of the paths, so a folder comes before what's in it.
+        var blocked = List<String>()
+        for (path, change) in held.changes {
+            if let Change.Gone = change {
+                gone.push(path.copy())
+                continue
+            }
+            if way_to(path).any(|step| blocked.contains(step)) or self.in_the_way(path, change) {
+                blocked.push(path.copy())
+                continue
+            }
+            if let Change.File(bytes, _) = change {
+                match self.stage(path, bytes, run.next_temp(path)) {
+                    ok(temp) => staged.push(Staged { path: path.copy(), temp: temp }),
+                    err(e) => run.problems.push(e),
+                }
+            } else if let err(e) = self.settle_folder(path) {
+                run.problems.push(e)
+            }
+        }
+        var waiting = self.place(staged, mut run)
+        // What's in a folder goes before it.
+        gone.reverse()
+        if not run.problems.is_empty() {
+            for s in waiting {
+                discard(s.temp)
+                run.problems.push(broken(s.path, String("not written, as another change couldn't be")))
+            }
+            for path in blocked { run.problems.push(broken(path, String("not written, as another change couldn't be"))) }
+            for path in gone { run.problems.push(broken(path, String("still there, as another change couldn't be written"))) }
+            return run.problems
+        }
+        // A file goes in a folder's place in one step, once it's on the disk beside it.
+        var kept = self.places(held)
+        var removed = List<String>()
+        for path in blocked {
+            let Change.File(bytes, _) = held.changes[path] else continue
+            if not self.in_the_way(path, held.changes[path]) { continue }
+            match self.stage(path, bytes, run.next_temp(path)) {
+                ok(temp) => {
+                    var why: Failure? = none
+                    for inside in gone {
+                        if inside.starts_with("{path}/") {
+                            removed.push(inside.copy())
+                            if let err(e) = self.clear_old(inside, kept) { why = why ?? some(e) }
+                        }
+                    }
+                    if why == none {
+                        if let err(e) = self.clear(path) { why = some(e) }
+                    }
+                    if let e = why {
+                        discard(temp)
+                        run.problems.push(e)
+                    } else {
+                        self.put(Staged { path: path.copy(), temp: temp }, mut run)
+                    }
+                },
+                err(e) => run.problems.push(e),
+            }
+            removed.push(path.copy())
+        }
+        for path in blocked {
+            if removed.contains(path) { continue }
+            if not run.problems.is_empty() {
+                run.problems.push(broken(path, String("not written, as another change couldn't be")))
+            } else if let Change.File(bytes, _) = held.changes[path] {
+                match self.stage(path, bytes, run.next_temp(path)) {
+                    ok(temp) => self.put(Staged { path: path.copy(), temp: temp }, mut run),
+                    err(e) => run.problems.push(e),
+                }
+            } else if let err(e) = self.settle_folder(path) {
+                run.problems.push(e)
+            }
+        }
+        if run.problems.is_empty() { waiting = self.place(waiting, mut run) }
+        // Where these were moved from may be gone by now.
+        for s in waiting { run.problems.push(self.keep(s, String("not written, as another change couldn't be"))) }
+        let written = run.problems.is_empty()
+        kept = self.places(held)
+        for path in gone {
+            if removed.contains(path) { continue }
+            if not written {
+                run.problems.push(broken(path, String("still there, as another change couldn't be written")))
+            } else if let err(e) = self.clear_old(path, kept) {
+                run.problems.push(e)
+            }
+        }
+        return run.problems
+    }
+
+    // Puts files in their places. One whose place has what was moved to another waits till that's
+    // there, and is given back if it never was.
+    fn place(self, staged: own List<Staged>, run: mut Settling) -> List<Staged> {
+        var rest = staged
+        loop {
+            var waiting = List<Staged>()
+            var any = false
+            for s in rest {
+                if run.waits(s.path) {
+                    waiting.push(s.copy())
+                    continue
+                }
+                self.put(s, mut run)
+                any = true
+            }
+            rest = waiting
+            if rest.is_empty() { return rest }
+            if any { continue }
+            // Files that took each other's places wait in a ring. All of it is on the disk by now.
+            let paths = rest.map(|s| s.path.copy())
+            var ring = List<String>()
+            for path in paths {
+                if not ring.is_empty() { break }
+                var way: List<String> = [path.copy()]
+                while let next = run.takers.find(way[way.len() - 1]) {
+                    if next == path {
+                        ring = way.copy()
+                        break
+                    }
+                    if not paths.contains(next) or way.contains(next) { break }
+                    way.push(next.copy())
+                }
+            }
+            if ring.is_empty() { return rest }
+            var others = List<Staged>()
+            for s in rest {
+                if not ring.contains(s.path) {
+                    others.push(s.copy())
+                } else if let err(e) = rename(s.temp, self.at(s.path)) {
+                    run.problems.push(self.keep(s, "{e}"))
+                } else {
+                    run.done.insert(s.path.copy())
+                }
+            }
+            rest = others
+        }
+    }
+
+    fn put(self, s: Staged, run: mut Settling) {
+        if let err(e) = rename(s.temp, self.at(s.path)) {
+            discard(s.temp)
+            run.problems.push(failed(s.path, e))
+            return
+        }
+        run.done.insert(s.path.copy())
+    }
+
+    // Leaves what was to be at a path beside it, by a name its owner can find, as it may be nowhere
+    // else.
+    fn keep(self, s: Staged, why: String) -> Failure {
+        let beside = "{s.path}{KEPT}"
+        if let err(_) = rename(s.temp, self.at(beside)) { return broken(s.path, why) }
+        return broken(s.path, "{why}; what it was to hold is in {beside}")
+    }
+
+    // The files and folders of `held` that are on the disk, by what the disk calls them.
+    fn places(self, held: Held) -> Map<String, String> {
+        var out = Map<String, String>()
+        for (path, change) in held.changes {
+            if let Change.Gone = change { continue }
+            if let ok(real) = real_path(self.at(path)) { out.insert(real, path.copy()) }
+        }
+        return out
+    }
+
+    // Removes what was at `path`. A disk that takes `Homes.yml` and `homes.yml` for one name, as
+    // Windows' and macOS's do, may have something of `kept` there: that stays, and gets the letters
+    // it was given.
+    fn clear_old(self, path: String, kept: Map<String, String>) ! Failure {
+        if let ok(real) = real_path(self.at(path)) {
+            if let new = kept.find(real) {
+                // Only its spelling is at stake.
+                if let err(_) = rename(self.at(path), self.at(new)) {}
+                return
+            }
+        }
+        try self.clear(path)
+    }
+
+    // Whether what's on the disk at `path` has to go before `change` can be there.
+    fn in_the_way(self, path: String, change: Change) -> bool {
+        // One that can't be looked at fails as it's written.
+        let ok(there) = self.on_disk(path) else return false
+        return match there {
+            Look.Folder(_) => if let Change.File(_, _) = change { true } else { false },
+            Look.File(_, _, _) => if let Change.Folder(_) = change { true } else { false },
+            Look.Missing => false,
+        }
+    }
+
+    fn clear(self, path: String) ! Failure {
+        let folder = match try self.on_disk(path) {
+            Look.Missing => return,
+            Look.File(_, _, _) => false,
+            Look.Folder(_) => true,
+        }
+        if let err(e) = self.take_away(path, folder) { fail failed(path, e) }
+    }
+
+    fn settle_folder(self, path: String) ! Failure {
+        match try self.on_disk(path) {
+            Look.Folder(_) => return,
+            Look.File(_, _, _) => try self.clear(path),
+            Look.Missing => {},
+        }
+        if let err(e) = make_dir(self.at(path)) { fail failed(path, e) }
+    }
+}
+
+fn discard(path: String) {
+    if let err(_) = remove_file(path) {}
+}
+
+fn spent(path: String) -> Failure {
+    return Failure { status: STATUS_BUDGET_EXCEEDED, path: path.copy(), why: String("the plugin has used up its data folder calls or bytes for now, or the tick its time to wait") }
+}
+
+// --- every plugin's folder --------------------------------------------------------------------------
+
+// What a plugin has used of its limits in this tick, or in this load or unload.
+struct Used {
+    loading: bool = false
+    // Whether nobody waits for a tick meanwhile, as before the server's first and after its last.
+    untimed: bool = false
+    calls: usize = 0
+    bytes: u64 = 0
+}
+
+/// The plugins' data folders.
+pub struct DataFolders {
+    // `plugins/`.
+    plugins: String
+    // Whether this is a replay, which touches no disk even where the log has no calls to take.
+    replays: bool
+    // Each plugin's folder, by its ID.
+    folders: Map<String, String> = Map<String, String>()
+    used: Map<String, Used> = Map<String, Used>()
+    /// How long a tick may wait for all plugins' files and chunks, `isolation.tick_wait_ns`, and how
+    /// long this one has, with what was waited between it and the last one the hang guard heard of.
+    pub wait_limit_ns: u64 = TICK_WAIT_NS
+    waited_ns: u64 = 0
+    heard_ns: u64? = none
+    ticking: bool = false
+    holding: bool = false
+    held: SortedMap<String, Held> = SortedMap<String, Held>()
+    /// What the calls came to: kept in a recording, and taken from in a replay.
+    pub tape: PlayerFileTape = PlayerFileTape {}
+    /// Tests only: how long the disk takes over each call, in nanoseconds.
+    pub slow_ns: u64 = 0
+    /// Tests only: what each call is taken to have waited, in place of what the clock says, or 0.
+    pub counted_ns: u64 = 0
+}
+
+impl DataFolders {
+    pub fn new(plugins: String, replays: bool) -> DataFolders {
+        return DataFolders { plugins: plugins.copy(), replays: replays }
+    }
+
+    /// Gives plugin `id` the folder `folder`, which `manifest.data_folder_problem` found nothing
+    /// wrong with and no other plugin has.
+    pub fn open(mut self, id: String, folder: String) { self.folders.insert(id.copy(), folder.copy()) }
+
+    pub fn drop_plugin(mut self, id: String) {
+        _ = self.folders.remove(id.copy())
+        _ = self.used.remove(id.copy())
+        _ = self.held.remove(id.copy())
+    }
+
+    /// Starts plugin `id`'s limits again for its load or unload, which has more calls and bytes than a
+    /// tick. On a server that's ticking it's in a tick, with players waiting, and has what's left of
+    /// the tick's time. Before the first tick, and as the server `stops`, it has all it takes.
+    pub fn begin_load(mut self, id: String, stops: bool = false) {
+        if self.folders.contains(id.copy()) { self.used.insert(id.copy(), Used { loading: true, untimed: stops or not self.ticking }) }
+    }
+
+    /// Starts every plugin's limits again, for a tick.
+    pub fn begin_tick(mut self) {
+        self.ticking = true
+        self.waited_ns = if let before = self.heard_ns.take() { self.waited_ns.saturating_sub(before) } else { 0 }
+        if not self.used.is_empty() { self.used.clear() }
+    }
+
+    /// The hang guard hears from the server now, `PluginHost.tick_heard`: what's waited from here on
+    /// counts in the next tick.
+    pub fn heard(mut self) { self.heard_ns = some(self.waited_ns) }
+
+    /// How long this tick may still wait for plugins' files and chunks.
+    pub fn wait_left_ns(self) -> u64 { return self.wait_limit_ns.saturating_sub(self.waited_ns) }
+
+    /// Counts `ns` a plugin's call waited in this tick.
+    pub fn waited(mut self, ns: u64) { self.waited_ns += ns }
+
+    /// Keeps changes in memory from now on, till `release` or `forget`.
+    pub fn hold(mut self) { self.holding = true }
+
+    /// Writes what was held, as the version that made the changes took over: what couldn't be
+    /// written, by its plugin's ID, in words.
+    pub fn release(mut self) -> List<(String, String)> {
+        self.holding = false
+        var problems = List<(String, String)>()
+        while let (id, held) = self.held.pop_first() {
+            let folder = self.folders.find(id) else continue
+            // A replay's changes were never anywhere but in the recording.
+            if self.replays { continue }
+            var view = View { root: join(self.plugins, folder), held: some(held) }
+            for f in view.settle() { problems.push((id.copy(), "a change to the data folder was lost: {escaped(said(folder, f))}")) }
+        }
+        return problems
+    }
+
+    /// Drops what was held, as the version that made the changes didn't take over.
+    pub fn forget(mut self) {
+        self.holding = false
+        self.held.clear()
+    }
+
+    /// Does what `plugin` asks of its folder, or on a replay, gives what the recording's call came
+    /// to.
+    pub fn run(mut self, plugin: String, ask: Ask) -> Answer {
+        if not self.folders.contains(plugin) { return Answer { status: STATUS_UNSUPPORTED } }
+        let folder = self.folders[plugin].copy()
+        if let f = ask.refused() { return Answer { status: f.status, why: said(folder, f) } }
+        if self.tape.replay != none { return self.replayed(ask.key(plugin), ask.digest()) }
+        if self.replays { return Answer { status: STATUS_IO_ERROR, why: String("the recording has no data folder calls") } }
+        let answer = self.live(plugin, folder, ask)
+        if self.tape.recording { self.tape.kept.push(PlayerFileInput { key: ask.key(plugin), data: encode(answer, ask.digest()) }) }
+        return answer
+    }
+
+    fn live(mut self, plugin: String, folder: String, ask: Ask) -> Answer {
+        var used = self.used.get(plugin) ?? Used {}
+        let calls = if used.loading { LOAD_CALLS } else { TICK_CALLS }
+        let bytes = if used.loading { LOAD_BYTES } else { TICK_BYTES }
+        let room = bytes.saturating_sub(used.bytes)
+        if used.calls >= calls or u64(ask.written()) > room or (not used.untimed and self.wait_left_ns() == 0) {
+            return Answer { status: STATUS_BUDGET_EXCEEDED, why: said(folder, spent(String())) }
+        }
+        let began = unsafe { Instant.now() }
+        var view = View { root: join(self.plugins, folder) }
+        if self.holding { view.held = some(self.held.remove(plugin.copy()) ?? Held {}) }
+        if self.slow_ns != 0 { unsafe { sleep(self.slow_ns) } }
+        let answer = match act(mut view, ask, room) {
+            ok(a) => a,
+            err(f) => Answer { status: f.status, why: said(folder, f) },
+        }
+        if let held = view.held.take() { self.held.insert(plugin.copy(), held) }
+        used.calls += 1
+        used.bytes += u64(ask.written() + answer.data.len())
+        let took = if self.counted_ns != 0 { self.counted_ns } else { unsafe { Instant.now() }.nanos_since(began) }
+        if not used.untimed { self.waited(took) }
+        self.used.insert(plugin.copy(), used)
+        return answer
+    }
+
+    // The next call of the recording, which is to be this one.
+    fn replayed(mut self, key: String, digest: u32) -> Answer {
+        let next = self.tape.next
+        let input = if next < self.tape.replay!.len() { some(self.tape.replay![next].copy()) } else { none }
+        if let i = input {
+            if i.key == key {
+                if let ok((answer, recorded)) = decode(i.data) {
+                    self.tape.next += 1
+                    if recorded != digest { self.differ("the replay wrote other bytes in the data folder call {key}") }
+                    return answer
+                }
+            }
+        }
+        self.differ("the replay made the data folder call {key} out of order")
+        return Answer { status: STATUS_IO_ERROR, why: String("the recording has no such data folder call here") }
+    }
+
+    fn differ(mut self, why: String) {
+        if self.tape.mismatch == none { self.tape.mismatch = some(why.copy()) }
+    }
+
+    /// Replaying, how its calls differed from the recording's, or none.
+    pub fn problem(self) -> String? {
+        if let why = self.tape.mismatch { return some(why.copy()) }
+        let replay = self.tape.replay else return none
+        return if self.tape.next < replay.len() { some("the replay did not make the data folder call {replay[self.tape.next].key}") } else { none }
+    }
+}
+
+fn said(folder: String, f: Failure) -> String {
+    return if f.path.is_empty() { "plugins/{folder}: {f.why}" } else { "plugins/{folder}/{f.path}: {f.why}" }
+}
+
+fn act(view: mut View, ask: Ask, room: u64) -> Answer ! Failure {
+    match ask {
+        Ask.Read(path) => return Answer { data: try view.read(path, room) },
+        Ask.Write(path, data) => try view.write(path, data),
+        Ask.Append(path, data) => try view.append(path, data),
+        Ask.Stat(path) => return Answer { stat: some(try view.stat(path)) },
+        Ask.List(path) => return Answer { data: (try view.names(path)).join("\u{0}").to_bytes() },
+        Ask.Make(path) => return Answer { status: if try view.make(path) { 1 } else { 0 } },
+        Ask.Remove(path) => try view.remove(path),
+        Ask.Rename(from, to) => try view.rename(from, to),
+    }
+    return Answer {}
+}
+
+// --- the recording ----------------------------------------------------------------------------------
+
+const MAX_WHY: i32 = 4096
+
+fn encode(a: Answer, digest: u32) -> List<u8> {
+    var w = Writer.new()
+    w.i32(a.status)
+    w.i32(i32.wrap(digest))
+    w.string(a.why, MAX_WHY)
+    w.bool(a.stat != none)
+    if let s = a.stat {
+        w.i64(i64.wrap(s.size))
+        w.i64(s.modified)
+        w.i32(i32.wrap(s.kind))
+    }
+    w.raw(a.data)
+    return w.into_bytes()
+}
+
+fn decode(bytes: List<u8>) -> (Answer, u32) ! DecodeError {
+    var r = Reader.new(bytes.copy())
+    var a = Answer { status: try r.i32() }
+    let digest = u32.wrap(try r.i32())
+    a.why = try r.string(MAX_WHY)
+    if try r.bool() {
+        let size = u64.wrap(try r.i64())
+        let modified = try r.i64()
+        a.stat = some(DataFolderStat { size: size, modified: modified, kind: u32.wrap(try r.i32()), reserved: 0 })
+    }
+    a.data = r.rest()
+    return (a, digest)
+}

@@ -1,0 +1,242 @@
+/// Checks that half-made chunks don't stop a hot restart, or keep the rescue journal from being pruned,
+/// in a world that's saved through the journal alone, as one a plugin made with its own storage is
+/// (CAL-2985). Its store refuses what the generator hands over of them.
+///
+/// - `chunk_thread`: a chunk thread whose store refused half-made chunks says all's written, and tells
+///   once that they aren't kept. A whole chunk refused there, and a half-made one a disk couldn't
+///   write, are saves that failed.
+/// - `server`: a server with such an Overworld, whose generator has half-made chunks, lets go of the
+///   End's chunk once it's in its region file, and freezes for a hot restart. It tells once that
+///   half-made chunks aren't kept. Where the End's region file can't be written, the freeze fails and
+///   names it.
+module test.cal_2985
+
+import nbt.tag.{Tag}
+import protocol.ids.{DATA_VERSION}
+import server.chunk_jobs.{Ask, Done, open_io_state, step_io}
+import server.i18n.{Locale, restart_stores}
+import server.link.{Link}
+import server.network.{RestartSettle}
+import std.fs.{is_dir, make_dir_all, remove_dir_all, write}
+import std.net.{Net}
+import std.time.{Instant}
+import storage.players.{PlayerFiles}
+import storage.region.{Compression}
+import storage.regions.{encode_tag}
+import storage.rescue.{JournalSetup, LiveJournal, spatial_key}
+import storage.store.{RecordKind, RecordStore, StoreId, StoreOwners, WorldId}
+import test.cal_1877.{journal_holds}
+import test.forced_generation.{normal_world}
+import test.storage_refused.{MemoryFactory, Provider}
+import test.support.hostile.{Rig, WORLDS, answer, open_server_in}
+import world.pos.{ChunkPos}
+
+const NOT_KEPT: str = "Half-made chunks"
+const FAILED: str = "Failed to store chunk"
+
+fn check(holds: bool, what: String) {
+    if not holds {
+        panic("cal_2985: {what}")
+    }
+}
+
+// The bytes of a chunk's save.
+fn a_chunk(status: str) -> List<u8> {
+    let at: List<i32> = [0, 0]
+    var root = JavaHashMap<String, Tag>()
+    root.insert("DataVersion", Tag.Int(DATA_VERSION))
+    root.insert("Position", Tag.IntArray(at))
+    root.insert("Status", Tag.Str(String(status)))
+    return encode_tag(Tag.Compound(root), Compression.Deflate)
+}
+
+// What a chunk thread on `store` answers a flush after one chunk of each of `gens`, 0 for a save of the
+// server's and any other for a half-made chunk of the generator's, and the lines it logged.
+fn answered(net: Net, store: own RecordStore, gens: List<u64>) -> (bool?, List<String>) {
+    let (state, asks, to_asks, work, saves, back, gen) = open_io_state(store, net.waker()!)
+    var io = state
+    var inbox = asks
+    var to = to_asks
+    for i in 0..gens.len() {
+        let pos = ChunkPos { x: i32.wrap(i), z: 0 }
+        if gens[i] == 0 {
+            to.send(Ask.Write(pos, a_chunk("minecraft:full")))
+        } else {
+            to.send(Ask.Saved(pos, u64(i) + 1, gens[i], some(a_chunk("minecraft:carvers"))))
+        }
+    }
+    var reply = Receiver<bool>()
+    to.send(Ask.Flush(reply.sender()))
+    var said: bool? = none
+    for _ in 0..20 {
+        _ = step_io(mut io, mut inbox, false)
+        said = reply.next()
+        if said != none { break }
+    }
+    var lines = List<String>()
+    var done = back
+    while let d = done.next() {
+        if let Done.Wrote(more) = d { lines.extend(more.map(|e| e.message.copy())) }
+    }
+    to.send(Ask.Close)
+    for _ in 0..20 {
+        if not step_io(mut io, mut inbox, false) { break }
+    }
+    _ = (work, saves, gen)
+    return (said, lines)
+}
+
+fn count(lines: List<String>, word: str) -> usize {
+    return lines.filter(|l| l.contains(word)).len()
+}
+
+fn chunk_thread() {
+    let folder = "{WORLDS}/cal2985-thread"
+    if is_dir(folder) { remove_dir_all(folder)! }
+    make_dir_all(folder.copy())!
+    let net = Net.new()!
+    let cases: List<(List<u64>, bool)> = [([7, 8], true), ([0], false), ([7, 0], false)]
+    for (gens, want) in cases {
+        var owners = StoreOwners.new()
+        let id = WorldId.mint()
+        var stores = owners.open_pinned("{folder}/world", id, "minecraft:overworld", MemoryFactory { provider: Provider.new(), by_section: false }, LiveJournal.new("world", id.to_string()))!
+        let store = stores.take(RecordKind.Chunk) else panic("cal_2985: no chunk store")
+        _ = stores.drain_rest()
+        let (said, lines) = answered(net, store, gens)
+        check(said == some(want), "a flush after {gens} was answered {said}: {lines}")
+        let half = gens.filter(|g| g != 0).len()
+        check(count(lines, NOT_KEPT) == half.min(1), "after {gens} it logged {lines}")
+        check(count(lines, FAILED) == gens.len() - half, "after {gens} it logged {lines}")
+    }
+    // A file where the region files' folder would be: nothing can be written there.
+    write("{folder}/region", [1u8])!
+    let anvil = RecordStore.anvil(StoreId { world: String("world"), dimension: String("minecraft:overworld") }, RecordKind.Chunk, "{folder}/region", false)
+    let (said, lines) = answered(net, anvil, [7u64])
+    check(said == some(false) and count(lines, FAILED) == 1 and count(lines, NOT_KEPT) == 0, "a disk that can't be written was answered {said}: {lines}")
+    remove_dir_all(folder)!
+    println("ok chunk_thread")
+}
+
+// Ticks till the answer to `command` has `want` in it.
+fn until(rig: mut Rig, command: String, want: str) {
+    let start = unsafe { Instant.now() }
+    loop {
+        let said = answer(mut rig, command.copy())
+        if said.contains(want) { return }
+        check(unsafe { Instant.now() }.secs_since(start) < 300.0, "`{command}` still says: {said}")
+        rig.wait_step()
+        rig.tick_step()
+    }
+}
+
+// A block placed in the End's chunk at `x` 0, once it's loaded.
+fn change_end(rig: mut Rig, x: i32) {
+    rig.console("execute in the_end run forceload add {x * 16} 0")
+    until(mut rig, "execute in the_end run setblock {x * 16 + 8} 100 8 gold_block", "Changed the block")
+}
+
+// Ticks till the server's handed on all it saved.
+fn saved(rig: mut Rig) {
+    let start = unsafe { Instant.now() }
+    while rig.server.saves_away() > 0 {
+        check(unsafe { Instant.now() }.secs_since(start) < 120.0, "the saver still has {rig.server.saves_away()} saves")
+        rig.wait_step()
+    }
+}
+
+// The generators done with all they've been asked for, and what they had half made handed over.
+fn rested(rig: mut Rig) {
+    let start = unsafe { Instant.now() }
+    while not rig.server.rest_generators(false) {
+        check(unsafe { Instant.now() }.secs_since(start) < 120.0, String("the generators don't rest"))
+        rig.wait_step()
+        rig.tick_step()
+    }
+}
+
+// How a freeze for a hot restart ends: nothing where it's settled, or what failed.
+fn frozen(rig: mut Rig) -> String {
+    rig.server.freeze_for_restart(rig.now)
+    let start = unsafe { Instant.now() }
+    loop {
+        match rig.server.restart_settle(none) {
+            RestartSettle.Settled => return String(),
+            RestartSettle.Waiting => {},
+            RestartSettle.Failed(stores) => return restart_stores(Locale.En, stores.copy()),
+            RestartSettle.Late(stores) => return "late: {restart_stores(Locale.En, stores.copy())}",
+        }
+        check(unsafe { Instant.now() }.secs_since(start) < 120.0, String("the freeze's saves didn't settle"))
+        rig.wait_step()
+    }
+}
+
+fn server() {
+    let folder = "{WORLDS}/cal2985-server"
+    if is_dir(folder) { remove_dir_all(folder)! }
+    make_dir_all("{folder}/world/players/data")!
+    let rescue = "{folder}/rescue"
+    let net = Net.new()!
+    var owners = StoreOwners.new()
+    let id = WorldId.mint()
+    let stores = owners.open_pinned("{folder}/world", id, "minecraft:overworld", MemoryFactory { provider: Provider.new(), by_section: false }, LiveJournal.new("world", id.to_string()))!
+    let checkpoint = stores.shared_checkpoint() ?? panic("cal_2985: the store has no checkpoint")
+    var made = open_server_in(normal_world(), Link.live(net), "{folder}/dims", false, true, none, none, -1, false, some(stores), none)
+    made.open_saving(PlayerFiles { folder: "{folder}/world/players/data" }, "{folder}/world")
+    made.open_journal(JournalSetup { folder: rescue.copy(), level: String("world"), max_bytes: 1 << 30, id: String("2985"), started_ms: 1, prefix: String("journal") }, 5)
+    made.share_provider_for_test(0, checkpoint)
+    var rig = Rig { net: net, server: made, port: 0, clients: [], now: 0, loud: false }
+    rig.console(String("forceload add 0 0"))
+    until(mut rig, String("execute if block 0 -64 0 bedrock"), "passed")
+    rested(mut rig)
+    var wrong = List<String>()
+
+    change_end(mut rig, 0)
+    let key = spatial_key(String("dimensions/minecraft/the_end/region"), ChunkPos { x: 0, z: 0 })
+    var held = false
+    for _ in 0..40 {
+        rig.tick_n(5)
+        saved(mut rig)
+        held = journal_holds(rescue.copy(), key.copy())
+        if held { break }
+    }
+    check(held, String("the journal never had the End's chunk"))
+    for _ in 0..5 {
+        rig.console(String("save-all"))
+        for _ in 0..12 {
+            rig.tick()
+            saved(mut rig)
+        }
+        held = journal_holds(rescue.copy(), key.copy())
+        if not held { break }
+    }
+    if held { wrong.push(String("the journal still has the End's chunk after five full saves")) }
+
+    let first = frozen(mut rig)
+    if not first.is_empty() { wrong.push("the freeze failed: {first}") }
+
+    // The restart came to nothing, and the server runs on. The generator's lines come with the next
+    // chunk it's done with, so it makes more, twice, with half-made ones around them.
+    rig.server.set_restarting(false)
+    for x in [20, 40] {
+        rig.console("forceload add {x * 16} 0")
+        until(mut rig, "execute if block {x * 16} -64 0 bedrock", "passed")
+        rested(mut rig)
+    }
+    let lines = rig.server.take_logs().map(|e| e.message.copy())
+    if count(lines, FAILED) > 0 { wrong.push("{count(lines, FAILED)} chunks were told of as failed") }
+    if count(lines, NOT_KEPT) != 1 { wrong.push("it was told {count(lines, NOT_KEPT)} times that half-made chunks aren't kept") }
+    check(wrong.is_empty(), "{wrong}")
+
+    make_dir_all("{folder}/dims/dim2/region/r.6.0.mca")!
+    change_end(mut rig, 200)
+    let second = frozen(mut rig)
+    check(second.contains("the_end") and not second.contains("overworld"), "the freeze with a region file that can't be written ended with: {second}")
+    remove_dir_all(folder)!
+    println("ok server")
+}
+
+pub fn main() {
+    chunk_thread()
+    server()
+    println("ok")
+}

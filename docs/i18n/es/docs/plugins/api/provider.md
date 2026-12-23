@@ -36,7 +36,7 @@ Ejecuta el siguiente proveedor de la cadena para la operación actual: un envolt
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 100 | 1.0 | region, global, worldgen, net, storage | ninguna | `providers` | independiente de la versión del protocolo |
+| 100 | 1.0 | region, global, worldgen, net, storage, server | ninguna | `providers` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_provider_call_next(uint64_t ctx, uint64_t provider, const uint8_t* input_ptr, size_t input_len, uint8_t* out_ptr, size_t out_cap);
@@ -55,7 +55,7 @@ Ejecuta la implementación de vanilla de la operación actual y omite el resto d
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 101 | 1.0 | region, global, worldgen, net, storage | ninguna | `providers` | independiente de la versión del protocolo |
+| 101 | 1.0 | region, global, worldgen, net, storage, server | ninguna | `providers` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_provider_call_vanilla(uint64_t ctx, uint64_t provider, const uint8_t* input_ptr, size_t input_len, uint8_t* out_ptr, size_t out_cap);
@@ -74,7 +74,7 @@ El proveedor de permisos activo lo llama fuera de una comprobación de permisos 
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 136 | 1.0 | global, region, net | `providers` | `providers` | independiente de la versión del protocolo |
+| 136 | 1.0 | global, region, net, server | `providers` | `providers` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_permission_invalidate(uint64_t ctx);

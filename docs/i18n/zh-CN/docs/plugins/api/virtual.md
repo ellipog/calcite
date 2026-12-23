@@ -15,7 +15,7 @@ description: calcite_v1 虚拟对象组中的函数。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 110 | 1.0 | region, global | `virtual` | `virtual` | 不绑定协议版本 |
+| 110 | 1.0 | region, global, server | `virtual` | `virtual` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_virtual_create(uint64_t ctx, uint32_t kind, const uint8_t* spec_ptr, size_t spec_len, uint64_t* out);
@@ -34,7 +34,7 @@ int32_t calcite_v1_virtual_create(uint64_t ctx, uint32_t kind, const uint8_t* sp
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 111 | 1.0 | region, global | `virtual` | `virtual` | 不绑定协议版本 |
+| 111 | 1.0 | region, global, server | `virtual` | `virtual` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_virtual_update(uint64_t ctx, uint64_t object, const uint8_t* spec_ptr, size_t spec_len);
@@ -53,7 +53,7 @@ int32_t calcite_v1_virtual_update(uint64_t ctx, uint64_t object, const uint8_t* 
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 112 | 1.0 | region | `virtual` | `virtual` | 不绑定协议版本 |
+| 112 | 1.0 | region, server | `virtual` | `virtual` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_virtual_show(uint64_t ctx, uint64_t object, uint64_t player);
@@ -72,7 +72,7 @@ int32_t calcite_v1_virtual_show(uint64_t ctx, uint64_t object, uint64_t player);
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 113 | 1.0 | region | `virtual` | `virtual` | 不绑定协议版本 |
+| 113 | 1.0 | region, server | `virtual` | `virtual` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_virtual_hide(uint64_t ctx, uint64_t object, uint64_t player);
@@ -91,7 +91,7 @@ int32_t calcite_v1_virtual_hide(uint64_t ctx, uint64_t object, uint64_t player);
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 114 | 1.0 | region, global | `virtual` | `virtual` | 不绑定协议版本 |
+| 114 | 1.0 | region, global, server | `virtual` | `virtual` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_virtual_destroy(uint64_t ctx, uint64_t object);

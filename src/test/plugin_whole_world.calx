@@ -1,0 +1,696 @@
+/// A plugin granted `whole_world` (CAL-2839), whose calls run in the server scope: from a command,
+/// a timer, a task or an event of a player in one region it reaches the players, blocks and
+/// entities of every other region and world, and its later reads in the same call see what it
+/// changed. The run comes out the same on one worker and on four, natively and on Wasmtime. A
+/// plugin beside it that didn't ask for the capability is still held to its region. The regions tick
+/// in parallel all the while, unless a plugin hears hits or heals.
+module test.plugin_whole_world
+
+import plugin.bundle.{native_ext}
+import plugin.loader.{Notice, PluginHost, Settings}
+import plugin.notices.{why}
+import plugin.wasm.{WasmConfig}
+import protocol.chat.{ServerboundChatCommand}
+import protocol.play.{ClientboundSystemChat, PERFORM_RESPAWN, ServerboundClientCommand, ServerboundMovePlayerPos}
+import protocol.state.{State}
+import protocol.wire.{Reader}
+import server.i18n.{Locale}
+import std.crypto.{RsaKey}
+import std.env.{variable}
+import std.fs.{copy, copy_dir_all, exists, make_dir_all, remove_dir_all, temp_dir}
+import std.net.{Net}
+import std.path.{join}
+import std.pool.{set_workers}
+import std.process.{Child, Command, Stdio, current_exe}
+import test.support.hostile.{Rig, load_vanilla_data, open_server, packet, stopped}
+import test.support.plugin_fixture.{build_plugin, case_workers, closed, fixture_runtimes}
+
+const REACH: str = #"
+import calcite.{AbiError, BlockBox, BlockPos, Entity, Location, Player, REGISTRY_ENTITY_TYPE, REGISTRY_SOUND_EVENT, RegistryEntry, STATUS_NOT_FOUND, STATUS_STALE_HANDLE, ServerCtx, Task, Uuid, Vec3, World}
+import calcite.attrs.{command, every, on, plugin, task}
+import calcite.kit.{Event, Source, TaskOn, Text, to_bytes}
+import std.nbt.{Tag}
+
+@plugin(id: "reach", api: "1.20")
+pub struct Reach {
+    locate: Locate
+    go: Go
+    jump: Jump
+    dig: Dig
+    herd: Herd
+    wilt: Wilt
+    worlds: Worlds
+    seen: Seen
+    later: Later
+    ask: Ask
+    ring: Ring
+    ping: Ping
+    pulse: Pulse
+    on_move: OnMove
+    on_quit: OnQuit
+    on_join: OnJoin
+    on_damage: OnDamage
+    on_death: OnDeath
+}
+
+fn send(ctx: ServerCtx, p: Player, line: String) ! AbiError {
+    try ctx.player_send(p, try Text.plain(line).component(ctx), false)
+}
+
+fn others(ctx: ServerCtx, not_this: u64) -> List<Player> ! AbiError {
+    var out = List<Player>()
+    for info in try ctx.server_players() {
+        if info.player != not_this { out.push(Player { raw: info.player }) }
+    }
+    return out
+}
+
+fn place(ctx: ServerCtx, at: Location) -> String ! AbiError {
+    let name = try ctx.world_name(World { raw: at.world })
+    return "{name} {at.x} {at.y} {at.z} {at.yaw} {at.pitch}"
+}
+
+// Anyone online by name, wherever they are.
+@command("locate")
+pub fn locate(ctx: ServerCtx, src: Source, name: String) -> Text ! Text {
+    let p = try ctx.player_by_name(name)
+    let at = try ctx.player_location(p)
+    let id = try ctx.player_uuid(p)
+    let back = try ctx.player_by_uuid(id)
+    let mode = try ctx.player_game_mode(p)
+    let may = try ctx.permission_check(p, "reach.none")
+    let who = if src.player() == none { "console" } else { "player" }
+    return Text.plain("{try ctx.player_name(back)} at {try place(ctx, at)} mode {mode} may {may} of {(try ctx.server_players()).len()} for {who}.")
+}
+
+// To another player, whichever world they're in, and where the sender is once they've asked.
+@command("go")
+pub fn go(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
+    let me = src.player() else fail Text.plain("players only")
+    let e = try ctx.player_entity(target)
+    let s = try ctx.entity_snapshot(e)
+    let w = try ctx.entity_world(e)
+    try ctx.player_teleport(me, Location { world: w.raw, x: s.x, y: s.y, z: s.z, yaw: 90.0f32, pitch: 10.0f32 })
+    let now = try ctx.player_location(me)
+    let mine = try ctx.entity_world(try ctx.player_entity(me))
+    return Text.plain("went to {try place(ctx, now)} same {mine.raw == w.raw}.")
+}
+
+// Twice in one call, over a region's edge and back: the last one counts.
+@command("jump")
+pub fn jump(ctx: ServerCtx, src: Source, x: f64, z: f64) -> Text ! Text {
+    let me = src.player() else fail Text.plain("players only")
+    var to = try ctx.player_location(me)
+    to.world = (try ctx.world_by_name("minecraft:overworld")).raw
+    to.y = -60.0
+    to.x = x + 5000.0
+    to.z = z
+    try ctx.player_teleport(me, to)
+    to.x = x
+    to.yaw = 0.0f32
+    to.pitch = 0.0f32
+    try ctx.player_teleport(me, to)
+    return Text.plain("jumped to {try place(ctx, try ctx.player_location(me))}.")
+}
+
+fn state_at(ctx: ServerCtx, w: World, at: BlockPos) -> String ! AbiError {
+    return try ctx.block_state_name(try ctx.block_get(w, at))
+}
+
+// Blocks under another player, read back in the same call before the server has set them.
+@command("dig")
+pub fn dig(ctx: ServerCtx, target: Player) -> Text ! Text {
+    let at = try ctx.player_location(target)
+    let w = World { raw: at.world }
+    let x = i32.saturate(at.x.floor())
+    let z = i32.saturate(at.z.floor())
+    let pos = BlockPos { x: x + 2, y: 120, z: z + 2 }
+    let before = try state_at(ctx, w, pos)
+    let gold = try ctx.block_state_resolve("minecraft:gold_block")
+    try ctx.block_set(w, pos, gold, 3)
+    let after = try state_at(ctx, w, pos)
+    let box = BlockBox { min_x: pos.x, min_y: pos.y, min_z: pos.z, max_x: pos.x + 1, max_y: pos.y, max_z: pos.z }
+    let row = try ctx.blocks_read(w, box)
+    let first = u32(row[0]) | (u32(row[1]) << 8) | (u32(row[2]) << 16) | (u32(row[3]) << 24)
+    let far = BlockPos { x: 400000, y: 0, z: 400000 }
+    let err(missing) = ctx.block_get(w, far) else fail Text.plain("read an unloaded chunk")
+    let there = try ctx.chunk_loaded(w, x >> 4, z >> 4)
+    let absent = try ctx.chunk_loaded(w, far.x >> 4, far.z >> 4)
+    return Text.plain("dug {before} then {after} row {row.len()} {first == gold} far {missing.code == STATUS_NOT_FOUND} loaded {there} {absent}.")
+}
+
+fn pigs(ctx: ServerCtx, w: World, near: Location) -> usize ! AbiError {
+    let kind = (try ctx.id_resolve(REGISTRY_ENTITY_TYPE, "minecraft:pig")).raw
+    let x = i32.saturate(near.x.floor())
+    let z = i32.saturate(near.z.floor())
+    var n: usize = 0
+    for s in try ctx.entities_in_box(w, BlockBox { min_x: x - 8, min_y: -64, min_z: z - 8, max_x: x + 8, max_y: 200, max_z: z + 8 }) {
+        if s.kind == kind { n += 1 }
+    }
+    return n
+}
+
+// Entities made, moved between worlds and removed next to another player, in one call.
+// Leaves by another player, which decay as vanilla's do.
+@command("wilt")
+pub fn wilt(ctx: ServerCtx, target: Player) -> Text ! Text {
+    let at = try ctx.player_location(target)
+    let w = World { raw: at.world }
+    let pos = BlockPos { x: i32.saturate(at.x.floor()) + 3, y: 120, z: i32.saturate(at.z.floor()) + 3 }
+    try ctx.block_decay_leaves(w, pos, try ctx.block_get(w, pos))
+    return Text.plain("asked {try state_at(ctx, w, pos)}.")
+}
+
+@command("herd")
+pub fn herd(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
+    let me = src.player() else fail Text.plain("players only")
+    let home = try ctx.player_location(me)
+    let away = try ctx.player_location(target)
+    let there = World { raw: away.world }
+    let here = World { raw: home.world }
+    let kind = try ctx.id_resolve(REGISTRY_ENTITY_TYPE, "minecraft:pig")
+    let none_yet = try pigs(ctx, there, away)
+    let one = try ctx.entity_spawn(there, kind, Vec3 { x: away.x + 1.0, y: away.y, z: away.z }, [])
+    let two = try ctx.entity_spawn(there, kind, Vec3 { x: away.x + 2.0, y: away.y, z: away.z }, [])
+    let made = try ctx.entity_snapshot(one)
+    let found = try ctx.entity_by_uuid(Uuid { most: made.uuid_most, least: made.uuid_least })
+    let spawned = try pigs(ctx, there, away)
+    try ctx.entity_teleport(one, Location { world: home.world, x: home.x + 1.0, y: home.y, z: home.z, yaw: 0.0f32, pitch: 0.0f32 })
+    // Asked of it once it's on its way, and done before it goes.
+    var name = LinkedMap<String, Tag>()
+    name.insert("CustomName", Tag.String("Traveller"))
+    try ctx.entity_nbt_merge(one, to_bytes(Tag.Compound(name)))
+    try ctx.entity_remove(two)
+    let moved = try ctx.entity_world(one)
+    let err(gone) = ctx.entity_snapshot(two) else fail Text.plain("a removed pig is still there")
+    let left = try pigs(ctx, there, away)
+    let came = try pigs(ctx, here, home)
+    return Text.plain("herd {none_yet} {spawned} {left} {came} found {found.raw == one.raw} kind {made.kind == kind.raw} moved {moved.raw == home.world} gone {gone.code == STATUS_STALE_HANDLE}.")
+}
+
+@command("worlds")
+pub fn worlds(ctx: ServerCtx) -> Text ! Text {
+    var parts = List<String>()
+    for w in try ctx.server_worlds() {
+        let border = try ctx.world_border(World { raw: w.world })
+        parts.push("{try ctx.world_name(World { raw: w.world })} {w.min_y} {w.height} {border.diameter}")
+    }
+    return Text.plain("{parts.join("; ")}.")
+}
+
+// Someone who may be offline, and whether they've been here.
+@command("seen")
+pub fn seen(ctx: ServerCtx, name: String) -> Text ! Text {
+    let p = match ctx.player_by_name(name) {
+        ok(found) => found,
+        err(_) => return Text.plain("{name} is unknown."),
+    }
+    let id = try ctx.player_uuid(p)
+    return Text.plain("{try ctx.player_name(p)} online {try ctx.player_online(p)} played {try ctx.player_has_played(id)}.")
+}
+
+// A chunk nobody's near, asked for and then looked at.
+@command("ask")
+pub fn ask(ctx: ServerCtx) -> Text ! Text {
+    let w = try ctx.world_by_name("minecraft:overworld")
+    let there = try ctx.chunk_loaded(w, 3000, 3000)
+    if there {
+        return Text.plain("asked true {try state_at(ctx, w, BlockPos { x: 48000, y: -61, z: 48000 })}.")
+    }
+    try ctx.terrain_request(w, 48000, 48000)
+    return Text.plain("asked false.")
+}
+
+// A task on the global instance, then one every two ticks that stops itself, each reaching the
+// other players.
+@task
+pub fn ring(ctx: ServerCtx, captures: List<u8>) ! AbiError {
+    for p in try others(ctx, 0) { try send(ctx, p, "ring {String.from_utf8(captures.copy()) ?? "?"}") }
+}
+
+@task
+pub fn ping(ctx: ServerCtx, _captures: List<u8>) ! AbiError {
+    for p in try others(ctx, 0) {
+        let at = try ctx.player_location(p)
+        try send(ctx, p, "ping {try ctx.world_name(World { raw: at.world })}")
+    }
+}
+
+@command("later")
+pub fn later(ctx: ServerCtx, src: Source, delay: i32) -> Text ! Text {
+    let me = src.player() else fail Text.plain("players only")
+    _ = try Ring.after(ctx, TaskOn.Global, u32.wrap(delay), 0, "after {delay}".to_bytes())
+    let gone = try Ring.after(ctx, TaskOn.Global, u32.wrap(delay), 0, "never".to_bytes())
+    try ctx.task_cancel(Task { raw: gone.raw })
+    _ = try Ping.after(ctx, TaskOn.Player(me), u32.wrap(delay), 0, [])
+    return Text.plain("later.")
+}
+
+// A timer that looks at everyone on every tick, so its call and the regions' turns interleave.
+@every(1)
+pub fn pulse(ctx: ServerCtx) ! AbiError {
+    for info in try ctx.server_players() {
+        let ok(e) = ctx.player_entity(Player { raw: info.player }) else continue
+        _ = try ctx.entity_snapshot(e)
+    }
+}
+
+// A step past x 7 is refused, and those elsewhere hear of it.
+@on("player_move")
+pub fn on_move(ctx: ServerCtx, e: Event) ! AbiError {
+    let p = e.player("player") else return
+    let to: Vec3? = e.get("to")
+    let at = to else return
+    if at.x < 7.0 or at.x > 8.0 { return }
+    try Event.cancel(ctx, true)
+    for other in try others(ctx, p.raw) {
+        let there = try ctx.player_location(other)
+        try send(ctx, other, "{try ctx.player_name(p)} stopped, you're in {try ctx.world_name(World { raw: there.world })}")
+    }
+}
+
+@on("player_quit")
+pub fn on_quit(ctx: ServerCtx, e: Event) ! AbiError {
+    let p = e.player("player") else return
+    let at = try ctx.player_location(p)
+    for other in try others(ctx, p.raw) { try send(ctx, other, "{try ctx.player_name(p)} left {try ctx.world_name(World { raw: at.world })}") }
+}
+
+@on("player_join")
+pub fn on_join(ctx: ServerCtx, e: Event) ! AbiError {
+    let p = e.player("player") else return
+    let sound = try ctx.id_resolve(REGISTRY_SOUND_EVENT, "minecraft:block.note_block.pling")
+    let played = try ctx.player_has_played(try ctx.player_uuid(p))
+    for other in try others(ctx, p.raw) {
+        let at = try ctx.player_location(other)
+        try ctx.player_play_sound(other, sound, Vec3 { x: at.x, y: at.y, z: at.z }, 1.0f32, 1.0f32)
+        try ctx.player_send_title(other, try Text.plain("joined").component(ctx), try Text.plain("now").component(ctx), 5, 20, 5)
+        try ctx.player_send(other, try Text.plain("bar").component(ctx), true)
+        try send(ctx, other, "{try ctx.player_name(p)} joined before {played}")
+    }
+}
+
+// Where someone died, and whether their entity can still be read, told to the others.
+@on("player_death")
+pub fn on_death(ctx: ServerCtx, e: Event) ! AbiError {
+    let p = e.player("player") else return
+    let body = try ctx.player_entity(p)
+    let at = try ctx.entity_world(body)
+    for other in try others(ctx, p.raw) { try send(ctx, other, "{try ctx.player_name(p)} died in {try ctx.world_name(at)}") }
+}
+
+// A hit of 3 is refused and one of 6 halved, and whoever's hurt is told of either.
+@on("entity_damage")
+pub fn on_damage(ctx: ServerCtx, e: Event) ! AbiError {
+    let raw: u64? = e.get("entity")
+    let amount: f32? = e.get("amount")
+    let source: u64? = e.get("source")
+    let hit = amount else return
+    let hurt = Entity { raw: raw ?? 0 }
+    var event = e.copy()
+    var said = "hit {hit}"
+    if hit == 3.0f32 {
+        try Event.cancel(ctx, true)
+        said = "spared {hit}"
+    } else if hit == 6.0f32 {
+        try event.set(ctx, "amount", 3.0f32)
+        said = "halved {hit}"
+    }
+    let what = try ctx.id_name(RegistryEntry { raw: source ?? 0 })
+    let by: u64? = e.get("attacker")
+    for info in try ctx.server_players() {
+        let ok(mine) = ctx.player_entity(Player { raw: info.player }) else continue
+        if mine.raw == hurt.raw { try send(ctx, Player { raw: info.player }, "{said} from {what} by {by != none}") }
+    }
+}
+"#
+
+// It reaches everyone as `reach` does, but hears no hits or heals, so the regions' mobs still
+// take their turns on workers.
+const WIDE: str = #"
+import calcite.{AbiError, Player, ServerCtx, World}
+import calcite.attrs.{command, every, plugin}
+import calcite.kit.{Text}
+
+@plugin(id: "wide", api: "1.20")
+pub struct Wide {
+    locate: Locate
+    pulse: Pulse
+}
+
+fn place(ctx: ServerCtx, p: Player) -> String ! AbiError {
+    let at = try ctx.player_location(p)
+    return "{try ctx.player_name(p)} at {try ctx.world_name(World { raw: at.world })} {at.x} {at.y} {at.z}"
+}
+
+@command("locate")
+pub fn locate(ctx: ServerCtx, name: String) -> Text ! Text {
+    return Text.plain("{try place(ctx, try ctx.player_by_name(name))}.")
+}
+
+// Everyone is told each tick where the others are, so its calls and the regions' turns interleave.
+@every(1)
+pub fn pulse(ctx: ServerCtx) ! AbiError {
+    let online = try ctx.server_players()
+    for info in online {
+        for other in online {
+            if other.player == info.player { continue }
+            let line = try Text.plain("pulse {try place(ctx, Player { raw: other.player })}").component(ctx)
+            try ctx.player_send(Player { raw: info.player }, line, true)
+        }
+    }
+}
+"#
+
+const PLAIN: str = #"
+import calcite.{AbiError, Player, RegionCtx, STATUS_OUT_OF_REGION, World}
+import calcite.attrs.{command, plugin}
+import calcite.kit.{Source, Text}
+
+@plugin(id: "plain", api: "1.0")
+pub struct Plain {
+    peek: Peek
+}
+
+@command("peek")
+pub fn peek(ctx: RegionCtx, src: Source, target: Player) -> Text ! Text {
+    let me = src.player() else fail Text.plain("players only")
+    let mine = try ctx.player_location(me)
+    let near = try ctx.world_name(World { raw: mine.world })
+    let err(e) = ctx.player_location(target) else return Text.plain("peek saw them from {near}.")
+    return Text.plain("peek refused {e.code == STATUS_OUT_OF_REGION} from {near}.")
+}
+"#
+
+// Puts the plugins `ids` of the folder `from` in the `plugins` folder of the server folder `home`.
+fn copy_plugins(from: String, home: String, ids: List<str>) {
+    let to = join(home.copy(), "plugins")
+    make_dir_all(to.copy())!
+    for id in ids {
+        for file in ["{id}.toml", "{id}.wasm", "{id}.{native_ext()}"] {
+            let one = join(from.copy(), file.copy())
+            if exists(one.copy()) { copy(one, join(to.copy(), file))! }
+        }
+    }
+}
+
+fn started(dir: String, runtime: String, ids: List<str>) -> Rig {
+    var vanilla = load_vanilla_data()
+    vanilla.world.settings.command_spam_threshold_seconds = 0
+    var settings = Settings { dir: join(dir.copy(), "plugins"), cache: join(dir.copy(), "cache"), reports: join(dir.copy(), "reports"), universe: dir.copy(), trusted: ids.map(|id| String(id)) }
+    settings.budgets.tick_ms = 5000
+    if runtime == "wasm" { settings.wasm = some(WasmConfig { allow_download: true }) }
+    var host = PluginHost.start(settings, [])
+    for n in host.take_notices() {
+        if let Notice.Refused(id, problem) = n { panic("{id}: {why(problem, Locale.En)}") }
+    }
+    assert(host.plugins.len() == ids.len() and host.plugins.all(|p| p.runtime == runtime))
+    assert(host.whole_world(), "no plugin was granted whole_world")
+    host.bind_registries(vanilla.registries.copy())
+    let net = Net.new()!
+    var srv = open_server(vanilla, net, RsaKey.generate(1024), join(dir, "world"), true)
+    srv.install_plugins(host)
+    srv.enable_live_actors()
+    let port = srv.listen("127.0.0.1", 0)!
+    return Rig { net: net, server: srv, port: port, clients: [], now: 0, loud: false }
+}
+
+// The plain text of what the client at `at` was told since the last time, oldest first.
+fn told(rig: mut Rig, at: usize) -> List<String> {
+    let packets: List<(String, List<u8>)> = rig.clients[at].command_packets.take() ?? []
+    rig.clients[at].command_packets = some([])
+    var out = List<String>()
+    for (name, body) in packets {
+        if name != "system_chat" { continue }
+        var r = Reader.new(body.copy())
+        let heard = ClientboundSystemChat.read(mut r)!
+        let text = heard.content.to_json()
+        if text.contains("chat.type.advancement.") or text.contains("multiplayer.player.") { continue }
+        out.push(if heard.overlay { "over {text}" } else { text })
+    }
+    return out
+}
+
+fn must(lines: List<String>, wanted: String) {
+    assert(lines.any(|l| l.contains(wanted)), "expected {wanted}, got {lines}")
+}
+
+// What the client at `at` is told of the command `line`, kept in `log`.
+fn said(rig: mut Rig, at: usize, line: String, log: mut List<String>) -> List<String> {
+    _ = told(mut rig, at)
+    rig.send(at, packet(ServerboundChatCommand { command: line.copy() }, State.Play))
+    rig.tick_n(2)
+    let got = told(mut rig, at)
+    log.push("{line}: {got}")
+    return got
+}
+
+fn exercise(dir: String, runtime: String, log: mut List<String>) {
+    var rig = started(dir, runtime, ["reach", "plain"])
+    rig.console("gamerule spawn_mobs false")
+    rig.console("gamerule natural_health_regeneration false")
+    let ann = rig.join("Ann")
+    let bob = rig.join("Bob")
+    _ = told(mut rig, ann)
+    // Bob in the Nether and later 2,000 blocks off, each a region of its own.
+    rig.console("execute in minecraft:the_nether run tp Bob 4.5 120 4.5")
+    rig.tick_n(3)
+    rig.accept_pending(bob)
+    rig.console("execute in minecraft:the_nether run fill 0 120 0 15 124 15 minecraft:air")
+    rig.console("execute in minecraft:the_nether run fill 0 119 0 15 119 15 minecraft:stone")
+    rig.console("effect give Bob minecraft:instant_health 1 5")
+    rig.console("tp Ann 4.5 -60 4.5")
+    rig.tick_n(3)
+    rig.accept_pending(ann)
+    rig.tick_n(20)
+
+    must(said(mut rig, ann, "reach:locate Bob", mut log), "Bob at minecraft:the_nether 4.5 120.0 4.5 0.0 0.0 mode 0 may false of 2 for player.")
+    must(said(mut rig, bob, "reach:locate Ann", mut log), "Ann at minecraft:overworld 4.5 -60.0 4.5 0.0 0.0 mode 0 may false of 2 for player.")
+    rig.server.rcon("reach:locate Bob")
+    let console = rig.server.rcon_reply()
+    assert(console.contains("Bob at minecraft:the_nether 4.5 120.0 4.5") and console.contains("for console."), "console: {console}")
+    must(said(mut rig, ann, "plain:peek Bob", mut log), "peek refused true from minecraft:overworld.")
+    must(said(mut rig, ann, "reach:worlds", mut log), "minecraft:overworld -64 384 ")
+
+    must(said(mut rig, ann, "reach:dig Bob", mut log), "dug minecraft:air then minecraft:gold_block row 8 true far true loaded true false.")
+    rig.server.rcon("execute in minecraft:the_nether run execute if block 6 120 6 minecraft:gold_block")
+    let set = rig.server.rcon_reply()
+    assert(set.contains("Test passed"), "the block was not set: {set}")
+
+    rig.console("execute in minecraft:the_nether run setblock 7 120 7 minecraft:oak_leaves[distance=7,persistent=false]")
+    must(said(mut rig, ann, "reach:wilt Bob", mut log), "asked minecraft:oak_leaves[distance=7,")
+    rig.tick_n(2)
+    rig.server.rcon("execute in minecraft:the_nether run execute if block 7 120 7 minecraft:air")
+    let gone = rig.server.rcon_reply()
+    assert(gone.contains("Test passed"), "the leaves are still there: {gone}")
+
+    must(said(mut rig, ann, "reach:herd Bob", mut log), "herd 0 2 0 1 found true kind true moved true gone true.")
+    rig.tick_n(2)
+    rig.server.rcon("execute in minecraft:overworld run execute positioned 4 -60 4 if entity @e[type=pig,distance=..6,name=Traveller]")
+    let came = rig.server.rcon_reply()
+    rig.server.rcon("execute in minecraft:the_nether run execute positioned 4 120 4 if entity @e[type=pig,distance=..6]")
+    let left = rig.server.rcon_reply()
+    assert(came.contains("Count: 1") and left.contains("Test failed"), "the pigs: {came}, {left}")
+
+    // Tasks and timers.
+    _ = told(mut rig, bob)
+    must(said(mut rig, ann, "reach:later 4", mut log), "later.")
+    rig.tick_n(6)
+    let heard = told(mut rig, bob)
+    log.push("bob heard {heard}")
+    must(heard, "ring after 4")
+    must(heard, "ping minecraft:the_nether")
+    assert(not heard.any(|l| l.contains("never")), "a cancelled task ran: {heard}")
+
+    // A step refused, told to the player in the other world.
+    let start = rig.clients[ann].at
+    _ = told(mut rig, bob)
+    rig.send(ann, packet(ServerboundMovePlayerPos { x: start.0 + 3.0, y: start.1, z: start.2, flags: 1u8 }, State.Play))
+    rig.tick_n(2)
+    let stop = told(mut rig, bob)
+    log.push("move {stop}")
+    must(stop, "Ann stopped, you're in minecraft:the_nether")
+    rig.accept_pending(ann)
+
+    // Damage to a player in another region than the console's or the other's.
+    for (amount, reply, health) in [(3, "spared 3.0 from minecraft:generic by false", "20.0f"), (6, "halved 6.0 from minecraft:generic by false", "17.0f"), (2, "hit 2.0 from minecraft:generic by false", "15.0f")] {
+        _ = told(mut rig, bob)
+        rig.console("damage Bob {amount} minecraft:generic")
+        rig.tick_n(25)
+        let hurt = told(mut rig, bob)
+        log.push("damage {amount}: {hurt}")
+        must(hurt, String(reply))
+        rig.server.rcon("data get entity Bob Health")
+        let now = rig.server.rcon_reply()
+        assert(now.contains(health), "after {amount}, {now}, not {health}")
+    }
+
+    _ = told(mut rig, ann)
+    rig.console("kill Bob")
+    rig.tick_n(2)
+    let grief = told(mut rig, ann)
+    log.push("death {grief}")
+    must(grief, "Bob died in minecraft:the_nether")
+    rig.send(bob, packet(ServerboundClientCommand { action: PERFORM_RESPAWN }, State.Play))
+    rig.tick_n(2)
+    rig.accept_pending(bob)
+    rig.console("execute in minecraft:the_nether run tp Bob 4.5 120 4.5")
+    rig.tick_n(3)
+    rig.accept_pending(bob)
+
+    // Teleports to another world, then over a region's edge and back in one call.
+    must(said(mut rig, ann, "reach:go Bob", mut log), "went to minecraft:the_nether 4.5 120.0 4.5 90.0 10.0 same true.")
+    // The client answers with a turn of its own.
+    rig.server.rcon("data get entity Ann Rotation")
+    let turned = rig.server.rcon_reply()
+    assert(turned.contains("[90.0f, 10.0f]"), "Ann faces {turned}")
+    rig.accept_pending(ann)
+    rig.tick_n(2)
+    assert(rig.clients[ann].at == (4.5, 120.0, 4.5), "Ann is at {rig.clients[ann].at}")
+    must(said(mut rig, bob, "reach:locate Ann", mut log), "Ann at minecraft:the_nether 4.5 120.0 4.5 ")
+    must(said(mut rig, bob, "reach:jump 2004.5 4.5", mut log), "jumped to minecraft:overworld 2004.5 -60.0 4.5 0.0 0.0.")
+    rig.accept_pending(bob)
+    rig.tick_n(2)
+    assert(rig.clients[bob].at == (2004.5, -60.0, 4.5), "Bob is at {rig.clients[bob].at}")
+    must(said(mut rig, ann, "reach:jump 4.5 4.5", mut log), "jumped to minecraft:overworld 4.5 -60.0 4.5 0.0 0.0.")
+    rig.accept_pending(ann)
+    rig.tick_n(20)
+
+    // Two regions of one world with mobs in both. `reach` hears hits, and is asked about one in the
+    // middle of a mob's turn, so none of them run on workers (D2564). In `waves` they do.
+    let ran = herds(mut rig)
+    log.push("parallel turns {ran}")
+    assert(ran == 0, "{ran} mob turns ran on workers, though a plugin hears hits")
+    must(said(mut rig, ann, "reach:locate Bob", mut log), "Bob at minecraft:overworld 2004.5 -60.0 4.5")
+    must(said(mut rig, ann, "plain:peek Bob", mut log), "peek refused true from minecraft:overworld.")
+
+    // A chunk nobody's near.
+    must(said(mut rig, ann, "reach:ask", mut log), "asked false.")
+    rig.tick_n(40)
+    must(said(mut rig, ann, "reach:ask", mut log), "asked true minecraft:grass_block")
+
+    // Leaving, being offline and coming back.
+    _ = told(mut rig, ann)
+    closed(mut rig, bob)
+    rig.tick_n(2)
+    let bye = told(mut rig, ann)
+    log.push("quit {bye}")
+    must(bye, "Bob left minecraft:overworld")
+    must(said(mut rig, ann, "reach:seen Bob", mut log), "Bob online false played true.")
+    must(said(mut rig, ann, "reach:seen Ann", mut log), "Ann online true played false.")
+    must(said(mut rig, ann, "reach:seen Nobody", mut log), "Nobody is unknown.")
+    _ = told(mut rig, ann)
+    let again = rig.join("Bob")
+    rig.tick_n(2)
+    let hello = told(mut rig, ann)
+    log.push("join {hello}")
+    must(hello, "Bob joined before true")
+    must(hello, "over ")
+    must(said(mut rig, again, "reach:locate Bob", mut log), "Bob at minecraft:overworld 0.5 -60.0 0.5")
+
+    unfaulted(mut rig)
+    stopped(mut rig)
+    if let d = mut rig.server.driver.value { d.host.shutdown() }
+}
+
+// How many of the mobs' turns run on workers in 40 ticks, with cows in two regions of the
+// overworld, about x 0 and x 2000.
+fn herds(rig: mut Rig) -> u64 {
+    let (a, regions) = rig.server.work_owner_for_test(0, 0, 0)
+    let (b, _) = rig.server.work_owner_for_test(0, 2004 >> 4, 0)
+    assert(regions.len() == 2 and a != b and a != 0 and b != 0, "one region: {regions}, {a}, {b}")
+    for x in [0, 2000] {
+        for n in 0..6 { rig.console("summon minecraft:cow {x + n} -60 {n + 8}") }
+    }
+    let turns = rig.server.live_actor_turns()
+    rig.tick_n(40)
+    return rig.server.live_actor_turns() - turns
+}
+
+// With `wide` alone, the mobs of two regions take their turns on workers, its timer calling between
+// them, and its command reads the player in the other region right after.
+fn waves(dir: String, runtime: String, log: mut List<String>) {
+    var rig = started(dir, runtime, ["wide"])
+    rig.console("gamerule spawn_mobs false")
+    let ann = rig.join("Ann")
+    let bob = rig.join("Bob")
+    rig.console("tp Ann 4.5 -60 4.5")
+    rig.console("tp Bob 2004.5 -60 4.5")
+    rig.tick_n(3)
+    for c in [ann, bob] { rig.accept_pending(c) }
+    rig.tick_n(20)
+    _ = told(mut rig, ann)
+    let ran = herds(mut rig)
+    let heard = told(mut rig, ann)
+    log.push("parallel turns beside wide {ran}, {heard}")
+    assert(ran > 100, "only {ran} mob turns ran in the regions' waves")
+    let pulses = heard.filter(|l| l.contains("pulse Bob at minecraft:overworld 2004.5 -60.0 4.5")).len()
+    assert(pulses >= 39, "{pulses} calls of the timer: {heard}")
+    must(said(mut rig, ann, "wide:locate Bob", mut log), "Bob at minecraft:overworld 2004.5 -60.0 4.5.")
+    must(said(mut rig, bob, "wide:locate Ann", mut log), "Ann at minecraft:overworld 4.5 -60.0 4.5.")
+    unfaulted(mut rig)
+    stopped(mut rig)
+    if let d = mut rig.server.driver.value { d.host.shutdown() }
+}
+
+fn unfaulted(rig: mut Rig) {
+    if let d = mut rig.server.driver.value {
+        for n in d.host.take_notices() {
+            if let Notice.Faulted(f) = n { panic("a plugin fault in {f.handler}: {f.message}") }
+        }
+    }
+}
+
+pub fn main() {
+    if let dir = variable("CALCITE_WHOLE_WORLD_DIR") {
+        let runtime = variable("CALCITE_WHOLE_WORLD_RUNTIME")!
+        set_workers(case_workers())
+        var log = List<String>()
+        exercise(dir, runtime, mut log)
+        waves(join(dir.copy(), "waves"), runtime, mut log)
+        for line in log { println(line) }
+        return
+    }
+    let prebuilt = variable("CALCITE_WHOLE_WORLD_FIXTURES")
+    let publish = "CALCITE_BUILD_WHOLE_WORLD_FIXTURES"
+    var first: String? = none
+    for runtime in fixture_runtimes(prebuilt.copy(), publish, ["reach", "plain", "wide"]) {
+        let dir = temp_dir()!
+        let plugins = join(dir.copy(), "plugins")
+        if let root = prebuilt {
+            copy_dir_all(join(root, String(runtime)), plugins.copy())!
+        } else {
+            let wasm = runtime == "wasm"
+            assert(build_plugin(dir.copy(), "reach", String(REACH), "\"commands\", \"events\", \"world_write\", \"whole_world\"", wasm, "1.20"), "building reach needs calx")
+            assert(build_plugin(dir.copy(), "plain", String(PLAIN), "\"commands\"", wasm), "building plain needs calx")
+            assert(build_plugin(dir.copy(), "wide", String(WIDE), "\"commands\", \"whole_world\"", wasm, "1.20"), "building wide needs calx")
+        }
+        if let root = variable(publish) {
+            make_dir_all(root.copy())!
+            copy_dir_all(plugins, join(root, String(runtime)))!
+        } else {
+            // Both worker counts at once, each with a server folder of its own.
+            var running = List<(i32, String, Child)>()
+            for workers in [1, 4] {
+                let home = temp_dir()!
+                copy_plugins(plugins, home, ["reach", "plain"])
+                copy_plugins(plugins, join(home.copy(), "waves"), ["wide"])
+                let child = Command.new(current_exe()).arg("plugin_whole_world").env("CALCITE_WHOLE_WORLD_DIR", home.copy()).env("CALCITE_WHOLE_WORLD_RUNTIME", String(runtime)).env("CALCITE_CASE_WORKERS", "{workers}").stdout(Stdio.Pipe).stderr(Stdio.Pipe).spawn()!
+                running.push((workers, home, child))
+            }
+            while let (workers, home, begun) = running.pop() {
+                var child = begun
+                let done = child.wait()
+                assert(done.status.success(), "{runtime} on {workers} workers: {done.text()}{done.error_text()}")
+                let text = done.text()
+                if let before = first {
+                    assert(text == before, "{runtime} on {workers} workers went another way than the first run:\n{text}\n{before}")
+                } else { first = some(text) }
+                println("{runtime} whole world, {workers} workers")
+                remove_dir_all(home)!
+            }
+        }
+        remove_dir_all(dir)!
+    }
+    println("ok")
+}

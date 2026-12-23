@@ -126,6 +126,9 @@ export const STORE_JA: StoreDict = {
 		mine_from_origin: 'プレイヤーが離れた後も、最初のブロックから 16 ブロック以内（別の距離も設定可能）でそのプレイヤーとして採掘を続ける',
 		mining_observer: 'プレイヤーが掘ったものと、アンチ X-ray がその近くで見せたものを読み取る',
 		visibility_control: '特定のプレイヤーに対するアンチ X-ray を一定時間厳しくする',
+		whole_world: 'どの呼び出しからでもすべてのプレイヤー、ブロック、エンティティに届く',
+		data_folder: 'Java 版で使っていたフォルダーなど、plugins 内の 1 つのフォルダーを読み書きする',
+		hold_tick: '一度に最大 5 秒サーバーを待たせることがある',
 	},
 	targets: {
 		'linux-x64': 'Linux x64',

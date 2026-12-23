@@ -6,7 +6,8 @@
 /// waits for comes back: the provider's answers to a sign-in, the CI key set, the store, or an
 /// upload's inspection. The store has a thread of its own, since its calls read files and the
 /// remote blob store. Each inspection, and each listing image taken in, runs on a thread of its
-/// own, as many at once as the limits allow. Nothing waits in a queue: what's over a limit is
+/// own, as many at once as the limits allow. An image's thread starts a process of its own to
+/// decode it (`directory.media_process`). Nothing waits in a queue: what's over a limit is
 /// refused, with when to try again.
 ///
 /// With a `[media]` table, listing images are served by a second listener on a thread of its own
@@ -49,8 +50,9 @@ import directory.ci_gate.{FetchedKeys, KEY_SET_BYTES_MAX, KeyRing, KeyStep, key_
 import directory.ci_token.{CiKeys, CiToken, CiTokenProblem, official, verify_ci_token}
 import directory.limits.{Inspections, Over}
 import directory.logins.{Logins}
-import directory.media.{Intake, MediaKind, MediaLimits, MediaRefusal, alt_text, take_media}
+import directory.media.{Intake, MediaKind, MediaLimits, MediaRefusal, alt_text}
 import directory.media_host.{ImageRequest, ImageRoute, WAITING_MAX, busy as image_busy, image_bytes, image_headers, image_route, not_found as image_not_found, preview_headers, wrong_method as image_wrong_method}
+import directory.media_process.{TakeProblem, take_if_asked, take_upload}
 import directory.online_key.{OnlineKey}
 import directory.public_blobs.{PublicBlobs}
 import directory.admin_mcp
@@ -1160,7 +1162,7 @@ impl Task for InspectTask {
 // An image upload's intake, from its thread.
 enum Taken {
     Good(u64, Intake)
-    Bad(u64, MediaRefusal)
+    Bad(u64, TakeProblem)
     Fetched(u64, List<u8>?)
 }
 
@@ -1191,6 +1193,8 @@ struct MediaTask {
     what: MediaKind
     bytes: List<u8>
     limits: MediaLimits
+    // What a test starts this program with to take an image in (`take_upload`).
+    start: List<String>
     out: Sender<Taken>
     waker: Waker
 }
@@ -1199,7 +1203,7 @@ impl Task for MediaTask {
     fn run(own self) {
         thread_name("Dir media in")
         var out = self.out
-        let result = match take_media(self.what, self.bytes, self.limits) {
+        let result = match take_upload(self.what, self.bytes, self.limits, self.start) {
             ok(intake) => Taken.Good(self.ticket, intake),
             err(why) => Taken.Bad(self.ticket, why),
         }
@@ -1517,6 +1521,8 @@ struct Loop {
     sends: List<Outgoing> = List<Outgoing>()
     // Image uploads being taken in, and the media host, when the settings have one.
     media_limits: MediaLimits
+    // What a test starts this program with to take an image in (`take_upload`).
+    image_start: List<String> = []
     taken: Receiver<Taken>
     taken_to: Sender<Taken>
     media_uploads: List<MediaUpload> = List<MediaUpload>()
@@ -3118,7 +3124,7 @@ impl Loop {
         parked.req.body = List<u8>()
         let ticket = self.ticket()
         let thread = if url.is_empty() {
-            unsafe { Thread.spawn(MediaTask { ticket: ticket, what: what, bytes: bytes, limits: self.media_limits, out: self.taken_to.copy(), waker: self.waker }) }
+            unsafe { Thread.spawn(MediaTask { ticket: ticket, what: what, bytes: bytes, limits: self.media_limits, start: self.image_start.copy(), out: self.taken_to.copy(), waker: self.waker }) }
         } else {
             unsafe { Thread.spawn(MediaFetch { ticket: ticket, url: url, limit: usize.wrap(self.media_limits.bytes_for(what)), out: self.taken_to.copy(), waker: self.waker }) }
         }
@@ -3150,14 +3156,24 @@ impl Loop {
                             self.send(u.at, over_limit(over, loc))
                         } else {
                             let next = self.ticket()
-                            let thread = unsafe { Thread.spawn(MediaTask { ticket: next, what: u.what, bytes: data, limits: self.media_limits, out: self.taken_to.copy(), waker: self.waker }) }
+                            let thread = unsafe { Thread.spawn(MediaTask { ticket: next, what: u.what, bytes: data, limits: self.media_limits, start: self.image_start.copy(), out: self.taken_to.copy(), waker: self.waker }) }
                             self.media_uploads.push(MediaUpload { ticket: next, at: u.at, account: u.account, id: u.id, what: u.what, alt: u.alt, thread: thread })
                         }
                     } else {
                         self.send(u.at, refusal(400, "media_fetch_failed", directory_bad_request(loc)))
                     }
                 },
-                Taken.Bad(_, why) => {
+                // The log says how its process ended, and the uploader that it can't be read.
+                Taken.Bad(_, TakeProblem.Ended(how)) => {
+                    self.note(how)
+                    let why = MediaRefusal.Unreadable(String("decoding it failed"))
+                    self.send(u.at, refusal(400, why.code(), why.describe(loc)))
+                },
+                Taken.Bad(_, TakeProblem.NotStarted(why)) => {
+                    self.note(why)
+                    self.unavailable(u.at)
+                },
+                Taken.Bad(_, TakeProblem.Refused(why)) => {
                     let status: u16 = match why {
                         MediaRefusal.TooLarge(_) => 413,
                         _ => 400,
@@ -3661,6 +3677,7 @@ fn session_json(s: Session, admin: bool, verified: bool, login: String?) -> Json
 struct LoopTask {
     settings: Settings
     jammed: bool
+    image_start: List<String>
     ready: Sender<Ready>
     stop: Receiver<bool>
 }
@@ -3688,6 +3705,7 @@ impl Task for LoopTask {
             l.hooks.jam()!
             l.store_asks.send(StoreAsk.Jam)
         }
+        l.image_start = self.image_start
         let media_port = if let h = l.image_host { h.port } else { 0 }
         ready.send(Ready.Up(l.server.port, media_port, l.waker))
         l.run(self.stop)
@@ -3708,12 +3726,13 @@ pub struct Service {
 
 impl Service {
     /// The service the settings describe, listening, or why it can't start. `jammed` leaves each of
-    /// its databases as a rollback that failed does.
-    pub fn start(settings: own Settings, jammed: bool = false) -> Service ! String {
+    /// its databases as a rollback that failed does. `image_start` is what it starts this program
+    /// with to take each image in, instead of `TAKE_ARG`.
+    pub fn start(settings: own Settings, jammed: bool = false, image_start: List<String> = []) -> Service ! String {
         var ready = Receiver<Ready>()
         let stop = Receiver<bool>()
         let stop_to = stop.sender()
-        let thread = unsafe { Thread.spawn(LoopTask { settings: settings, jammed: jammed, ready: ready.sender(), stop: stop }) }
+        let thread = unsafe { Thread.spawn(LoopTask { settings: settings, jammed: jammed, image_start: image_start.copy(), ready: ready.sender(), stop: stop }) }
         return match ready.wait() {
             some(Ready.Up(port, media_port, waker)) => Service { port: port, media_port: media_port, stopping: stop_to, waker: waker, thread: thread },
             some(Ready.Failed(why)) => {
@@ -3737,6 +3756,7 @@ impl Service {
 }
 
 pub fn main() {
+    take_if_asked()
     let loc = Locale.detect_system()
     let given = args()
     if given.len() != 1 {

@@ -1,0 +1,281 @@
+module test.directory_media_process
+
+// Taking an uploaded image in in a process of its own (CAL-2995): it comes to what `take_image`
+// comes to in this one, for images taken and refused. A process that ends without an answer, gives
+// one that isn't the image it says, writes without end, runs out of time or can't be started is
+// told from an image that's refused. The service goes on after each, and answers the upload. The
+// process gets no environment, and on Linux leaves no core dump.
+
+import directory.media.{MediaKind, MediaLimits, take_image}
+import directory.media_process.{TAKE_ARG, TakeProblem, take_if_asked, take_upload, taken_by}
+import directory.service.{Service}
+import directory.settings.{MediaSettings}
+import std.bytes.{hex}
+import std.env.{args, os, user_id, variable}
+import std.fs.{read, remove_dir_all, temp_dir}
+import std.hash.{sha256}
+import std.http
+import std.http.{Header}
+import std.image.{Color, Image, Kind}
+import std.io
+import std.process.{Command, Stdio, current_exe, exit}
+import std.thread.{sleep}
+import std.time.{Instant}
+import test.support.directory_uploads.{upload}
+import test.support.directory_web.{ADMIN, DISK_BLOBS, refused, send, service_settings, signed_in, write_headers}
+import test.support.fake_github.{FakeGitHub}
+
+// What starts this program as a process that does what the argument after it names, instead of
+// taking an image in: after this test's name, so that any program of tests gets here.
+const TEST: str = "directory_media_process"
+
+fn check(good: bool, what: String) {
+    if not good {
+        panic(what)
+    }
+}
+
+fn png(width: usize, height: usize) -> List<u8> {
+    var image = Image.new(width, height, Kind.Rgb, Color.rgb(90, 120, 200))
+    for y in 0..height {
+        for x in 0..width {
+            image.set(x, y, Color.rgb(u8.wrap(x * 3), u8.wrap(x + y), u8.wrap(y * 5)))
+        }
+    }
+    return image.encode_png()
+}
+
+fn jpeg(width: usize, height: usize) -> List<u8> {
+    return Image.decode(png(width, height))!.encode_jpeg(80)
+}
+
+// Pixel art 40 by 40, of two colors.
+fn art() -> List<u8> {
+    var image = Image.new(40, 40, Kind.Rgb, Color.rgb(30, 60, 200))
+    for x in 3usize..14 {
+        image.set(x, x, Color.rgb(250, 240, 90))
+    }
+    return image.encode_png()
+}
+
+fn told(p: TakeProblem) -> String {
+    return match p {
+        TakeProblem.Refused(why) => "refused: {why.code()}",
+        TakeProblem.Ended(how) => "ended: {how}",
+        TakeProblem.NotStarted(why) => "not started: {why}",
+    }
+}
+
+fn same() {
+    let std = MediaLimits {}
+    let icon = png(700, 700)
+    let photo = jpeg(1200, 900)
+    let scene = png(640, 360)
+    for (kind, file) in [(MediaKind.Icon, icon), (MediaKind.Icon, art()), (MediaKind.Icon, jpeg(64, 64)), (MediaKind.Gallery, photo), (MediaKind.Gallery, scene)] {
+        let here = match take_image(kind, file, std) {
+            ok(i) => i,
+            err(why) => panic("refused here: {why.code()}"),
+        }
+        let there = match take_upload(kind, file, std) {
+            ok(i) => i,
+            err(why) => panic(told(why)),
+        }
+        check(there.ty == here.ty and there.bytes == here.bytes, "the same image: {there.bytes.len()} bytes, not {here.bytes.len()}")
+        check(there.sha256 == here.sha256 and there.input_sha256 == here.input_sha256, "named the same")
+        check(there.width == here.width and there.height == here.height and there.pixels == here.pixels, "the same size: {there.width}x{there.height}")
+    }
+    var cut = png(320, 320)
+    cut.truncate(cut.len() / 2)
+    let long = "a".repeat(usize.wrap(std.icon_bytes) + 1).to_bytes()
+    let wrong = [
+        (MediaKind.Icon, String("not an image").to_bytes()),
+        (MediaKind.Icon, List<u8>()),
+        (MediaKind.Icon, png(64, 32)),
+        (MediaKind.Icon, png(8, 8)),
+        (MediaKind.Icon, cut),
+        (MediaKind.Icon, long),
+        (MediaKind.Gallery, png(12, 12)),
+        (MediaKind.Gallery, png(1000, 350)),
+        (MediaKind.Gallery, png(3000, 2900)),
+    ]
+    for (kind, file) in wrong {
+        let here = match take_image(kind, file, std) {
+            ok(_) => panic("taken here"),
+            err(why) => why,
+        }
+        match take_upload(kind, file, std) {
+            err(TakeProblem.Refused(why)) => check(why == here, "refused for the same reason: {why.code()}, not {here.code()}"),
+            err(other) => panic(told(other)),
+            ok(_) => panic("taken there"),
+        }
+    }
+    println("ok same")
+}
+
+// This program again, doing what `child` names.
+fn started_as(child: str) -> Command {
+    return Command.new(current_exe()).args([String(TEST), String(child), String("gallery")])
+}
+
+fn problem_of(child: str, file: List<u8>, ms: u64) -> String {
+    return match taken_by(started_as(child), MediaKind.Gallery, file, MediaLimits {}, ms) {
+        ok(_) => String("taken"),
+        err(why) => told(why),
+    }
+}
+
+fn ended_early() {
+    let file = png(640, 360)
+    // More than a pipe holds, so a process that never reads it leaves it in part unwritten.
+    let large = "a".repeat(4000000).to_bytes()
+    check(problem_of("fail", large.copy(), 60000) == "ended: the process that takes an image in exited with status 3", "one that fails: {problem_of("fail", large.copy(), 60000)}")
+    let unread = "ended: the process that takes an image in gave no answer that can be read"
+    for child in ["quiet", "words", "half", "long_line", "other_size", "other_type", "no_image", "cut", "longer"] {
+        let why = problem_of(child, file, 60000)
+        check(why == unread, "{child}: {why}")
+    }
+    check(problem_of("answer", file, 60000) == "taken", "an answer that's right is taken: {problem_of("answer", file, 60000)}")
+    let began = unsafe { Instant.now() }
+    let late = problem_of("hang", large, 1000)
+    check(late == "ended: the process that takes an image in ran out of time, and was killed", "one that never ends: {late}")
+    check(unsafe { Instant.now() }.secs_since(began) < 50.0, "and isn't waited for")
+
+    let endless = problem_of("endless", file, 60000)
+    check(endless == "ended: the process that takes an image in wrote more than an image may have, and was killed", "one that writes without end: {endless}")
+    let nowhere = match taken_by(Command.new(String("./no/such/program")), MediaKind.Gallery, file, MediaLimits {}, 60000) {
+        err(TakeProblem.NotStarted(_)) => true,
+        _ => false,
+    }
+    check(nowhere, "one that can't be started")
+    println("ok ended_early")
+}
+
+fn readable(path: String) -> bool {
+    return match read(path) {
+        ok(_) => true,
+        err(_) => false,
+    }
+}
+
+fn on_its_own() {
+    check(variable("PATH") != none, "this process has an environment")
+    let bare = match taken_by(started_as("bare").env(String("CALCITE_TEST_KEY"), String("a")), MediaKind.Gallery, png(640, 360), MediaLimits {}, 60000) {
+        ok(_) => String("taken"),
+        err(why) => told(why),
+    }
+    check(bare == "taken", "the process has none: {bare}")
+
+    // Linux lets only root read the environment of a process that leaves no dump.
+    if os() == "linux" and user_id() != some(0) {
+        var child = Command.new(current_exe()).args([String(TAKE_ARG), String("gallery")]).stdin(Stdio.Pipe).stdout(Stdio.Pipe).spawn()!
+        var tries = 0
+        while tries < 1000 and readable("/proc/{child.id()}/environ") {
+            unsafe { sleep(10000000) }
+            tries += 1
+        }
+        check(tries < 1000 and not child.ended(), "the process that takes an image in leaves no dump")
+        child.kill()
+        _ = child.wait()
+    }
+    println("ok on_its_own")
+}
+
+// The process `started_as` starts.
+fn be(child: String) {
+    let made = png(64, 64)
+    match child {
+        "fail" => exit(3),
+        "hang" => unsafe { sleep(60000000000) },
+        "endless" => {
+            while not io.reader_gone() {
+                io.write(made)
+                io.flush()
+            }
+        },
+        "quiet" => {},
+        "bare" => {
+            if variable("PATH") != none or variable("CALCITE_TEST_KEY") != none {
+                exit(4)
+            }
+            be(String("answer"))
+        },
+        "words" => println("no JSON here"),
+        "half" => print("\{\"type\":\"png\""),
+        other => {
+            let (ty, width) = match other {
+                "other_size" => ("png", 65),
+                "other_type" => ("jpg", 64),
+                _ => ("png", 64),
+            }
+            // Right but for its length.
+            if other == "long_line" {
+                print(" ".repeat(5000))
+            }
+            println("\{\"type\":\"{ty}\",\"width\":{width},\"height\":64,\"pixels\":null,\"sha256\":\"{hex(sha256(made))}\"\}")
+            match other {
+                "no_image" => {},
+                "cut" => io.write(made[..60].copy()),
+                "longer" => {
+                    io.write(made)
+                    io.write(made)
+                },
+                _ => io.write(made),
+            }
+        },
+    }
+    io.flush()
+    exit(0)
+}
+
+fn image_sent(port: u16, mine: List<Header>) -> http.Response {
+    return send("POST", port, String("/api/v1/ids/sample/media?kind=gallery&alt=A%20view"), mine, png(640, 360))
+}
+
+// The service whose images' processes each do what `child` names, or can't be started: no system
+// takes an argument that long. Its answer comes, and it takes the next upload of the same account,
+// so the place the first one had is free again.
+fn served() {
+    for child in ["fail", "quiet", "endless", "unstarted", "answer"] {
+        let dir = temp_dir()!
+        let gh = FakeGitHub.start("kid-1")
+        var settings = service_settings(dir.copy(), gh, false, String(DISK_BLOBS))
+        settings.media = some(MediaSettings { listen_host: String("127.0.0.1"), listen_port: 0, public_url: String("https://media.example.net/") })
+        let does = if child == "unstarted" { "a".repeat(200000) } else { String(child) }
+        let svc = Service.start(settings, image_start: [String(TEST), does])!
+        let (session, form) = signed_in(svc.port, "8999999999990001")
+        let mine = write_headers(session, form)
+        let release = upload("sample", "1.0.0", "media")
+        check(send("POST", svc.port, String("/api/v1/uploads"), mine.copy(), release).status == 202, "the plugin is staged")
+        let (admin_session, admin_form) = signed_in(svc.port, ADMIN)
+        let approved = send("POST", svc.port, "/api/v1/admin/reviews/{hex(sha256(release))}", write_headers(admin_session, admin_form), String(#"{"decision":"approve"}"#).to_bytes())
+        check(approved.status == 200, "and approved, so its ID is taken: HTTP {approved.status}")
+        for _ in 0..2 {
+            let resp = image_sent(svc.port, mine.copy())
+            if child == "answer" {
+                check(resp.status == 202, "one that's right: HTTP {resp.status}")
+            } else if child == "unstarted" {
+                refused(resp, 503, "unavailable", child)
+            } else {
+                refused(resp, 400, "bad_image", child)
+            }
+        }
+        check(send("GET", svc.port, String("/index.json"), [], []).status == 200, "{child}: it still serves the index")
+        svc.stop()
+        gh.stop()
+        remove_dir_all(dir)!
+    }
+    println("ok served")
+}
+
+pub fn main() {
+    take_if_asked()
+    let given = args()
+    if given.len() == 3 and given[0] == TEST and MediaKind.of_name(given[2].copy()) != none {
+        be(given[1].copy())
+    }
+    same()
+    ended_early()
+    on_its_own()
+    served()
+    println("ok")
+}
