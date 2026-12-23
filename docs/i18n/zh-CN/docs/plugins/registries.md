@@ -220,6 +220,8 @@ fn wisp_hurt(ctx: RegionCtx, call: EntityHurtCall) -> bool ! AbiError {
 
 带有 `max_damage` 且 `max_stack` 为 1 的物品与原版一样，`damage` 从 0 开始，除非其 `components` 给出其他值。因此它会磨损并最终损坏，两个可以在铁砧、砂轮或合成格中合并，耐久和经验修补附魔也对它有效。它因什么而磨损取决于自己的 `components`，而不是基础物品的：带有 `weapon` 时，每次攻击都会磨损。如果它永远不应磨损，请加上 `unbreakable: {}`。
 
+无论发射器如何处理 `base`，它都会把插件的物品掷出，除非其 `components` 给出 `dispense_behavior`。
+
 与原版一样，创造模式下 `custom_data` 由客户端写入，因此创造模式玩家可以给基础物品的堆叠加上标记，制造任意自定义物品的堆叠。服务器会把它变回自定义物品，但不带插件自己的组件，因为这些组件从不发送给客户端。`creative` 为 false（默认 true）的物品不能这样制造。服务器会忽略将放入它的创造模式槽位操作，在创造模式下也不能移动或移除该物品或装有它的堆叠：服务器会把该槽位重新发给客户端。
 
 `custom_data` 中的 `"calcite:item"` 归服务器所有：`registry_register` 拒绝组件中设置了它的物品定义，`item_make` 拒绝设置了它的组件。

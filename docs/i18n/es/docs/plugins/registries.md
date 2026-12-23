@@ -220,6 +220,8 @@ Un objeto cuyos `components` lo hacen `enchantable` admite los encantamientos qu
 
 Un objeto con `max_damage` y un `max_stack` de 1 empieza con un `damage` de 0, como en vanilla, salvo que sus `components` den otro. Así puede desgastarse y romperse, dos de ellos se unen en un yunque, una afiladora o una cuadrícula de fabricación, y funcionan en él Irrompibilidad y Reparación. Lo que lo desgasta está en sus propios `components`, no en los de su base: con `weapon`, lo hace cada golpe. Dale `unbreakable: {}` si nunca debe desgastarse.
 
+Un dispensador suelta el objeto de un plugin, haga lo que haga con la `base`, salvo que sus `components` den un `dispense_behavior`.
+
 En el modo creativo `custom_data` lo escribe el cliente, como en vanilla, así que un jugador en creativo puede crear un stack de cualquier objeto personalizado dando la marca a un stack de su base. El servidor lo convierte en el objeto personalizado, sin los componentes propios del plugin, que nunca se envían al cliente. Un objeto con `creative` en false (por defecto true) no se puede crear así. El servidor ignora un slot de creativo que lo llenaría, y en creativo un stack que lo es o lo contiene no se puede mover ni quitar: al cliente se le vuelve a enviar el slot.
 
 `"calcite:item"` en `custom_data` es del servidor: `registry_register` rechaza una definición de objeto cuyos componentes lo ponen, y `item_make` rechaza componentes que lo ponen.

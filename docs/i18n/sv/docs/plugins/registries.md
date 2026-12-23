@@ -220,6 +220,8 @@ Ett föremål vars `components` gör det `enchantable` tar de förtrollningar so
 
 Ett föremål med `max_damage` och `max_stack` på 1 börjar med `damage` på 0, som i vanilla, om inte dess `components` anger något annat. Då kan det slitas och gå sönder, två av det kan slås ihop i ett städ, en slipsten eller ett tillverkningsrutnät, och Unbreaking och Mending fungerar på det. Vad som sliter det står i dess egna `components`, inte i basens: med `weapon` slits det av varje slag. Ge det `unbreakable: {}` om det aldrig ska slitas.
 
+En utmatare släpper ett föremål från en plugin, vad den än gör med `base`, om inte dess `components` anger `dispense_behavior`.
+
 `custom_data` får klienten skriva i kreativt läge, som i vanilla, så en kreativ spelare kan skapa en stack av vilket eget föremål som helst genom att ge en stack av dess bas markören. Servern gör den till det egna föremålet, utan pluginens egna komponenter, som klienten aldrig får skickade. Ett föremål med `creative` satt till false (standard true) kan inte skapas på det sättet. Servern ignorerar en kreativ plats som det skulle fylla, och i kreativt läge kan en stack som är eller håller ett sådant inte flyttas eller tas bort: klienten får platsen skickad igen.
 
 `"calcite:item"` i `custom_data` tillhör servern: `registry_register` nekar en föremålsdefinition vars komponenter sätter den, och `item_make` nekar komponenter som sätter den.
