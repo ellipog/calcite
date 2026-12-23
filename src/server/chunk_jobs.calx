@@ -4665,6 +4665,14 @@ impl IoGenReader {
         }
     }
 
+    /// What the next answer about writes logged.
+    pub fn next_lines(mut self) -> List<String>? {
+        while let ev = self.pop_relevant() {
+            if let GenIn.Written(_, _, lines) = ev { return some(lines.map(|e| e.message.copy())) }
+        }
+        return none
+    }
+
     pub fn next_written_gens(mut self) -> (List<(i64, u64)>, List<(i64, u64)>)? {
         let ev = self.pop_relevant() else return none
         return match ev {
@@ -4757,17 +4765,27 @@ fn write_out_result(storage: mut RecordStore, writes: own List<(ChunkPos, List<u
             keys.push((key, g))
         }
     } else {
-        var key_io_gen = Map<i64, u64>()
+        var key_gens = Map<i64, (u64, u64)>()
         for i in 0..write_keys.len() {
+            let g = if i < gens.len() { gens[i] } else { 0u64 }
             let ig = if i < io_gens.len() { io_gens[i] } else { 0u64 }
-            key_io_gen.insert(write_keys[i], ig)
+            key_gens.insert(write_keys[i], (g, ig))
         }
-        var failed_reasons = Map<i64, String>()
+        var failed_reasons = Map<i64, ParkFailure>()
         for (pos, e) in result.failed {
             let key = chunk_key(pos.x, pos.z)
             failed_keys.push(key)
-            failed_reasons.insert(key, "{e}")
-            let fg = key_io_gen.get(key) ?? 0
+            let (from_gen, fg) = key_gens.get(key) ?? (0u64, 0u64)
+            // What the generator hands over, half-made chunks and what it changed of saved ones, such a
+            // store can't take yet (CAL-2890). That's no save of the server's that failed: counted as
+            // one, no hot restart could be taken, nor the rescue journal pruned (CAL-2985).
+            if result.not_journaled and from_gen != 0 {
+                let (line, first) = storage.half_made_refused()
+                if first { logged.push(Entry.warn(line.words(Locale.En)).calcite(Look.Store(line.copy()))) }
+                failed_reasons.insert(key, ParkFailure.NotKept(line))
+                continue
+            }
+            failed_reasons.insert(key, ParkFailure.Store("{e}"))
             let g = if fg == 0 { 1u64 } else { fg }
             if (failed_writes.get(key) ?? 0) < g {
                 failed_writes.insert(key, g)
@@ -4781,7 +4799,7 @@ fn write_out_result(storage: mut RecordStore, writes: own List<(ChunkPos, List<u
             let key = write_keys[i]
             let g = if i < gens.len() { gens[i] } else { 0u64 }
             if let why = failed_reasons.find(key) {
-                failed.push((key, g, ParkFailure.Store(why.copy())))
+                failed.push((key, g, why.copy()))
             } else {
                 let wg = if i < io_gens.len() { io_gens[i] } else { 0u64 }
                 if let fg = failed_writes.get(key) {
@@ -6609,6 +6627,8 @@ fn give_up_park(s: mut GenState, out: mut GenOut, key: i64, on_close: bool) {
     s.parked_failed.remove(key)
     s.retried_on_close.remove(key)
     _ = s.waiting_peeks.remove(key)
+    // Told once for all of them.
+    if let ParkFailure.NotKept(_) = pending.failure { return }
     let x = i32.wrap(key)
     let z = i32.wrap(key >> 32)
     let line = ParkLine {
