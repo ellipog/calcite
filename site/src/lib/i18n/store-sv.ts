@@ -123,7 +123,7 @@ export const STORE_SV: StoreDict = {
 		protect_mining: 'Kan hindra spelare från att bryta block',
 		action_audit: 'Läser vem som ändrar block och föremål, med innehållet i behållare och inventarier, och kan hindra spelare från att bryta block',
 		udp_listen: 'Tar emot UDP-meddelanden på en nätverksport och svarar på dem',
-		mine_from_origin: 'Fortsätter att bryta block åt en spelare som har gått vidare, upp till 16 block från det första',
+		mine_from_origin: 'Fortsätter att bryta block åt en spelare som har gått vidare, upp till 16 block från det första om du inte anger ett annat avstånd',
 		mining_observer: 'Läser vad spelare bryter och vad anti-xray visar dem i närheten',
 		visibility_control: 'Gör anti-xray strängare för en spelare under en stund',
 	},
