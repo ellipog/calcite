@@ -197,7 +197,7 @@ Un plugin forzado a WASM conserva sus capacidades: con `require-trusted-plugins=
 - `usize` e `isize` tienen 32 bits, no 64.
 - `plugin-heap-mb` limita la memoria de cada una de sus instancias, y no lo que ocupa una sola llamada, y esa memoria se conserva entre llamadas y nunca se reduce. Sus llamadas comparten una instancia, y un plugin de terreno tiene hasta 16 más para sus etapas de generación del mundo.
 - Una llamada que supera su presupuesto de tiempo se detiene donde esté, alrededor de 1 ms después (16 ms en Windows). Una llamada nativa solo se detiene al agotar su combustible, si se compiló con él, y una que termina tarde cuenta como fallo.
-- Tras un pánico, un trap o una llamada detenida por exceder su presupuesto, todas las llamadas siguientes fallan hasta que se recargue el plugin, aunque sus etapas de generación del mundo reciben una instancia nueva. En un plugin nativo, la siguiente llamada se ejecuta con normalidad.
+- Tras un pánico, un trap o una llamada detenida por exceder su presupuesto, la siguiente llamada del plugin se ejecuta en una instancia nueva, así que se pierde lo que guardaba en su propia memoria. Lo que el servidor guarda por él, como sus datos y sus tareas, se conserva. Un plugin que pide `hold_tick` no recibe una instancia nueva: sus llamadas siguientes fallan hasta que se recargue o se desactive.
 
 Una repetición ejecuta los plugins de `plugins/` con el `calcite.properties` actual, sin importar lo que ejecutó la grabación. Repetir una grabación con otro `wasm-plugins` solo coincide si ambas versiones se comportan igual.
 
