@@ -78,7 +78,7 @@ Retorna 0 se a operação for bem-sucedida.
 
 ## packet_send
 
-Envia a uma conexão um pacote montado pelo plugin.
+Envia a uma conexão um pacote montado pelo plugin. No escopo do servidor, ele sai na ordem com as mensagens, os títulos e os menus da mesma chamada; em uma região ou na instância global, no início do próximo tick.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
@@ -249,7 +249,7 @@ Retorna 0 se a operação for bem-sucedida.
 
 ## packet_intercept_for
 
-Ativa ou desativa uma interceptação do plugin de pacotes para o cliente em uma conexão ou em todas. Para todas vale também para conexões futuras e limpa as configurações individuais. Começa ativa para todas. Durante o carregamento, só pode ser chamada para todas e define o estado inicial. Em chamada de rede, afeta pacotes enviados após o retorno; nos outros casos, a partir do próximo tick. Retorna `bad_handle` se a assinatura não for interceptação de saída do plugin ou se a chave não for um identificador de conexão, e `stale_handle` se a conexão já tiver acabado.
+Ativa ou desativa uma interceptação do plugin de pacotes para o cliente em uma conexão ou em todas. Para todas vale também para conexões futuras e limpa as configurações individuais. Começa ativa para todas. Durante o carregamento, só pode ser chamada para todas e define o estado inicial. Em chamada de rede, afeta pacotes enviados após o retorno; no escopo do servidor, o que é enviado depois dela na ordem da chamada; nos outros casos, a partir do próximo tick. Retorna `bad_handle` se a assinatura não for interceptação de saída do plugin ou se a chave não for um identificador de conexão, e `stale_handle` se a conexão já tiver acabado.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |

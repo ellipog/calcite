@@ -40547,7 +40547,25 @@ impl Network {
         // A queued send fires `player_transfer`, whose handlers' changes are applied in turn, so
         // it goes once the rest of what queued it is applied, inventories too (D2336).
         var sends = List<(usize, PlayerChange)>()
+        // A packet a call in the server scope sent, and what it did to a menu, goes after what the call
+        // did before it and before what it did next (D2930). Several in a row, or the last ones, take one
+        // turn. A menu shows the items and the recipes the call gave, so those are there first.
+        var sent = 0u64
+        var inventory_done = false
         for (owner, change) in pending {
+            if let PlayerChange.Sent(upto) = change {
+                sent = upto
+                continue
+            }
+            if sent != 0 {
+                if not inventory_done {
+                    self.apply_inventory_list(inventory, leaving)
+                    inventory_done = true
+                }
+                self.apply_recipe_ops()
+                self.apply_menus_to(sent)
+                sent = 0
+            }
             let send = match change {
                 PlayerChange.Transfer(_, _, _) => true,
                 // A kick fires `player_kick` the same way.
@@ -40572,7 +40590,7 @@ impl Network {
             }
             if projected or self.plugin_enabled(owner) { self.player_change(owner, change, leaving) }
         }
-        self.apply_inventory_list(inventory, leaving)
+        if not inventory_done { self.apply_inventory_list(inventory, leaving) }
         self.apply_virtual_inventory_opens(menus)
         self.apply_recipe_ops()
         self.apply_menu_ops()
@@ -41806,24 +41824,32 @@ impl Network {
         var found: (usize, i64, Opening, usize)? = none
         var typed: String? = none
         var sold = List<Tag>()
+        var id = 0
+        var last_id = 0
         if let cx_menu_1 = self.connections[slot] {
             let c = cx_menu_1.value else return none
+            last_id = c.player.container_counter
             if let open = c.player.container {
+                id = open.id
                 found = some((c.player.dim, c.menu_number, open.opening.copy(), open.menu.slots()))
                 if open.opening.kind == ANVIL_MENU { typed = open.anvil.name.copy() }
                 if open.opening.kind == MERCHANT_MENU { sold = self.container_slots(c).offers.copy() }
             }
         }
-        let (d, number, opening_now, slots) = found else return some(MenuView())
+        let (d, number, opening_now, slots) = found else return some(MenuView { last_id: last_id })
         var v = self.opening_view(d, number, opening_now, slots)
+        v.id = id
+        v.last_id = last_id
         v.name = typed
         v.offers = sold
         return some(v)
     }
 
     fn menu_view(mut self, con: Connection) -> MenuView {
-        let open = con.player.container else return MenuView()
+        let open = con.player.container else return MenuView { last_id: con.player.container_counter }
         var v = self.opening_view(con.player.dim, con.menu_number, open.opening, open.menu.slots())
+        v.id = open.id
+        v.last_id = con.player.container_counter
         if open.opening.kind == ANVIL_MENU { v.name = open.anvil.name.copy() }
         if open.opening.kind == MERCHANT_MENU { v.offers = self.container_slots(con).offers.copy() }
         return v
@@ -42096,8 +42122,8 @@ impl Network {
         for _ in 0..64 {
             var ops = List<MenuOp>()
             if let d = mut self.driver.value {
-                ops = d.host.menu_ops.copy()
-                d.host.menu_ops.clear()
+                let all = d.host.menu_ops.len()
+                ops = d.host.take_menus(all)
             }
             if ops.is_empty() { return }
             self.applying_menus = true
@@ -42117,8 +42143,22 @@ impl Network {
                 if let MenuOp.Close(who) = op { if who == raw { upto = n + 1 } }
             }
             if upto == 0 { return }
-            now = d.host.menu_ops[..upto].copy()
-            d.host.menu_ops = d.host.menu_ops[upto..].copy()
+            now = d.host.take_menus(upto)
+        }
+        self.applying_menus = true
+        for op in now { self.apply_menu_op(op) }
+        self.applying_menus = false
+    }
+
+    // The same up to the number `upto` of all there were since the server started, for what a call did
+    // after it to go after it. While one of them is being done, what its handlers did comes after the
+    // rest (D2930).
+    fn apply_menus_to(mut self, upto: u64) {
+        if self.applying_menus { return }
+        var now = List<MenuOp>()
+        if let d = mut self.driver.value {
+            let n = d.host.menus_up_to(upto)
+            now = d.host.take_menus(n)
         }
         self.applying_menus = true
         for op in now { self.apply_menu_op(op) }
@@ -42138,6 +42178,26 @@ impl Network {
             MenuOp.Sell(who, _, _) => who,
             MenuOp.Put(bag, at, stack) => {
                 self.put_in_bag(bag, usize.wrap(at), stack)
+                return
+            },
+            MenuOp.Packet(plugin, connection, packet) => {
+                if not self.sent_late(plugin, player_of(connection), op) { self.plugin_packet(connection, packet.value.copy()) }
+                return
+            },
+            MenuOp.Message(plugin, player, on_name, payload) => {
+                if not self.sent_late(plugin, player, op) { self.plugin_message(plugin, player, on_name, payload.value) }
+                return
+            },
+            MenuOp.Payload(connection, on_name, payload) => {
+                _ = self.plugin_send(connection, on_name, payload.value)
+                return
+            },
+            MenuOp.Channel(plugin, on_name, on) => {
+                self.switch_channel(plugin, on_name, on)
+                return
+            },
+            MenuOp.Catch(plugin, subscription, connection, on) => {
+                self.intercept_for(plugin, subscription, connection, on)
                 return
             },
         }
@@ -42188,8 +42248,22 @@ impl Network {
                 }
             },
             MenuOp.Put(_, _, _) => {},
+            MenuOp.Packet(_, _, _) => {},
+            MenuOp.Catch(_, _, _, _) => {},
+            MenuOp.Message(_, _, _, _) => {},
+            MenuOp.Channel(_, _, _) => {},
+            MenuOp.Payload(_, _, _) => {},
         }
         self.put_conn(slot, con)
+    }
+
+    // Whether what plugin `plugin` sends the player `raw` waits until they're in the world it has moved
+    // them to.
+    fn sent_late(mut self, plugin: u32, raw: u64, op: MenuOp) -> bool {
+        let change = PlayerChange.Late(raw, op.copy())
+        if not self.waits_for_move(usize(plugin), change) { return false }
+        self.late_shows.push((usize(plugin), change))
+        return true
     }
 
     // The menu of the merchant `id` opened for a plugin, as interacting with it opens it. Whether
@@ -46772,6 +46846,13 @@ impl Network {
                 let slot = self.plugin_slot(raw, leaving) else return
                 _ = self.change_mode(slot, mode, leaving == some(raw))
             },
+            // Its place was all it was for.
+            PlayerChange.Sent(_) => {},
+            PlayerChange.Late(_, op) => match op {
+                MenuOp.Packet(_, connection, packet) => self.plugin_packet(connection, packet.value.copy()),
+                MenuOp.Message(plugin, raw, on_name, payload) => self.plugin_message(plugin, raw, on_name, payload.value),
+                _ => {},
+            },
             PlayerChange.MerchantReset(raw) => {
                 if leaving == some(raw) { return }
                 let slot = self.plugin_slot(raw) else return
@@ -47039,6 +47120,7 @@ impl Network {
             PlayerChange.Send(raw, _, _) => (raw, 0u64),
             PlayerChange.Title(raw, _, _, _, _, _) => (raw, 0u64),
             PlayerChange.ClearTitle(raw, _) => (raw, 0u64),
+            PlayerChange.Late(raw, _) => (raw, 0u64),
             _ => return false,
         }
         if place == 0 and (owner >= driver.host.plugins.len() or not driver.host.plugins[owner].whole()) { return false }
@@ -47457,25 +47539,30 @@ impl Network {
                 Post.SetEncryption(plugin, connection, in_k, in_iv, out_k, out_iv) => self.post_set_encryption(plugin, connection, in_k.copy(), in_iv.copy(), out_k.copy(), out_iv.copy()),
                 Post.SetCompression(plugin, connection, threshold) => self.post_set_compression(plugin, connection, threshold),
                 Post.LoginComplete(plugin, connection, profile) => self.post_login_complete(plugin, connection, profile.copy()),
-                Post.Channel(plugin, on_name, on) => {
-                    if let epoch = self.plugin_epoch(usize(plugin)) {
-                        if self.net_hooks.set_open(plugin, epoch, on_name, on) { self.tell_channel(on_name, on) }
-                    }
-                },
-                Post.Message(plugin, player, on_name, payload) => {
-                    if not self.net_hooks.has_open(plugin, on_name) { continue }
-                    let slot = self.plugin_slot(player) else continue
-                    var con = self.take_conn(slot) else continue
-                    // A client gets payloads only on channels it announced, as on Paper.
-                    if con.hooks.client_has(on_name) {
-                        con.hooks.queue_payload(on_name, payload.copy())
-                        self.flush_hooks(mut con)
-                    }
-                    self.put_conn(slot, con)
-                },
+                Post.Channel(plugin, on_name, on) => self.switch_channel(plugin, on_name, on),
+                Post.Message(plugin, player, on_name, payload) => self.plugin_message(plugin, player, on_name, payload),
             }
         }
         self.flush()
+    }
+
+    // `channel_open` and `channel_close` of plugin `plugin` (D2592).
+    fn switch_channel(mut self, plugin: u32, on_name: String, on: bool) {
+        let epoch = self.plugin_epoch(usize(plugin)) else return
+        if self.net_hooks.set_open(plugin, epoch, on_name, on) { self.tell_channel(on_name, on) }
+    }
+
+    // `player_send_payload`: what plugin `plugin` says to the player `raw` on a channel plugins share.
+    fn plugin_message(mut self, plugin: u32, raw: u64, on_name: String, payload: List<u8>) {
+        if not self.net_hooks.has_open(plugin, on_name) { return }
+        let slot = self.plugin_slot(raw) else return
+        var con = self.take_conn(slot) else return
+        // A client gets payloads only on channels it announced, as on Paper.
+        if con.hooks.client_has(on_name) {
+            con.hooks.queue_payload(on_name, payload.copy())
+            self.flush_hooks(mut con)
+        }
+        self.put_conn(slot, con)
     }
 
     // Every client in play told that a channel plugins share is open now, or isn't any more (D2592).
@@ -47552,8 +47639,8 @@ impl Network {
         }
     }
 
-    // `packet_send` from a region or the global scope: `packet`, a play packet's ID and body, to
-    // the connection `connection`, a `connection` handle the plugin's call found online. Dropped
+    // `packet_send` from a region, the global or the server scope: `packet`, a play packet's ID and body,
+    // to the connection `connection`, a `connection` handle the plugin's call found online. Dropped
     // where the connection has gone, its slot is another's, or it has left play since (CAL-2069).
     fn plugin_packet(mut self, connection: u64, packet: own List<u8>) {
         let slot = usize(AbiHandle { raw: connection }.index())
@@ -53776,7 +53863,10 @@ impl Network {
         var fields = JavaHashMap<String, Tag>()
         fields.insert(String("player"), Tag.Long(i64.wrap(plugin_player(con))))
         if let o = opens {
-            fields.insert(String("info"), view_tag(self.opening_view(con.player.dim, con.menu_number, o, inventory.len() + 36)))
+            var view = self.opening_view(con.player.dim, con.menu_number, o, inventory.len() + 36)
+            // A mount's is given its number once nobody has refused it.
+            view.id = if o.mount == none { con.player.container_counter } else { con.player.container_counter % 100 + 1 }
+            fields.insert(String("info"), view_tag(view))
             fields.insert(String("title"), o.title.to_nbt())
         }
         if let (x, y, z) = pos {
@@ -174819,6 +174909,12 @@ fn without_stack(saved: Tag) -> Tag {
     var rest = m.copy()
     _ = rest.remove("Item")
     return Tag.Compound(rest)
+}
+
+// The player of a connection in play, whose handle has its slot and its generation.
+fn player_of(connection: u64) -> u64 {
+    let c = AbiHandle { raw: connection }
+    return AbiHandle.make(HANDLE_PLAYER, c.index(), c.generation()).raw
 }
 
 // The number plugins know the menu a player has open by, 0 for their own (CAL-2835).

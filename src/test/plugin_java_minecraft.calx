@@ -1,0 +1,147 @@
+/// Converted plugins that go past Bukkit to Minecraft's own classes, on a live server (CAL-2839). One
+/// shows a menu that's open with another title, as the libraries do that build menus: it finds the
+/// player's connection through `CraftPlayer.getHandle()` and sends an `open_screen` packet of its own,
+/// which the client gets in its place among what the same call sends (D2930). The numbers of the packets
+/// the library knows are the server's.
+module test.plugin_java_minecraft
+
+import protocol.ids.{PROTOCOL_VERSION, packet_names}
+import protocol.play.{ClientboundOpenScreen, ClientboundSystemChat}
+import protocol.state.{Bound, State}
+import protocol.wire.{Reader}
+import std.fs.{make_dir_all, read_text, remove_dir_all, temp_dir, write}
+import std.path.{join}
+import test.support.java_class.{jar_of}
+import test.support.java_server.{Server, convert}
+import test.support.plugin_compiler.{has_wasm_ld, test_calx}
+
+const PLUGIN: str = #"
+file plugin.yml
+name: Titles
+version: 1
+main: probe.Main
+api-version: '1.21'
+commands:
+  title: {}
+endfile
+class probe/Main extends org/bukkit/plugin/java/JavaPlugin
+method <init> ()V public
+aload_0
+invokespecial org/bukkit/plugin/java/JavaPlugin.<init> ()V
+return
+end
+# Inventory menu = Bukkit.createInventory(null, 27, "First"); player.openInventory(menu); then a new title
+method onCommand (Lorg/bukkit/command/CommandSender;Lorg/bukkit/command/Command;Ljava/lang/String;[Ljava/lang/String;)Z public
+aload_1
+checkcast org/bukkit/entity/Player
+astore 5
+aload 5
+ldc text "before
+invokeinterface org/bukkit/entity/Player.sendMessage (Ljava/lang/String;)V
+aconst_null
+bipush 27
+ldc text "First
+invokestatic org/bukkit/Bukkit.createInventory (Lorg/bukkit/inventory/InventoryHolder;ILjava/lang/String;)Lorg/bukkit/inventory/Inventory;
+astore 6
+aload 5
+aload 6
+invokeinterface org/bukkit/entity/Player.openInventory (Lorg/bukkit/inventory/Inventory;)Lorg/bukkit/inventory/InventoryView;
+pop
+aload 5
+aload 6
+ldc text "{"text":"Second","color":"red"}
+invokestatic probe/Main.retitle (Lorg/bukkit/entity/Player;Lorg/bukkit/inventory/Inventory;Ljava/lang/String;)V
+aload 5
+ldc text "after
+invokeinterface org/bukkit/entity/Player.sendMessage (Ljava/lang/String;)V
+iconst_1
+ireturn
+end
+# ServerPlayer handle = (ServerPlayer) ((CraftEntity) player).getHandle(); int id = handle.containerMenu.containerId;
+# handle.connection.send(new ClientboundOpenScreenPacket(id, CraftContainer.getNotchInventoryType(menu), CraftChatMessage.fromJSON(json)));
+# handle.containerMenu.sendAllDataToRemote();
+method retitle (Lorg/bukkit/entity/Player;Lorg/bukkit/inventory/Inventory;Ljava/lang/String;)V public static
+aload_0
+checkcast org/bukkit/craftbukkit/entity/CraftEntity
+invokevirtual org/bukkit/craftbukkit/entity/CraftEntity.getHandle ()Lnet/minecraft/world/entity/Entity;
+checkcast net/minecraft/server/level/ServerPlayer
+astore 4
+aload 4
+getfield net/minecraft/server/level/ServerPlayer.connection Lnet/minecraft/server/network/ServerGamePacketListenerImpl;
+new net/minecraft/network/protocol/game/ClientboundOpenScreenPacket
+dup
+aload 4
+getfield net/minecraft/server/level/ServerPlayer.containerMenu Lnet/minecraft/world/inventory/AbstractContainerMenu;
+getfield net/minecraft/world/inventory/AbstractContainerMenu.containerId I
+aload_1
+invokestatic org/bukkit/craftbukkit/inventory/CraftContainer.getNotchInventoryType (Lorg/bukkit/inventory/Inventory;)Lnet/minecraft/world/inventory/MenuType;
+aload_2
+invokestatic org/bukkit/craftbukkit/util/CraftChatMessage.fromJSON (Ljava/lang/String;)Lnet/minecraft/network/chat/Component;
+invokespecial net/minecraft/network/protocol/game/ClientboundOpenScreenPacket.<init> (ILnet/minecraft/world/inventory/MenuType;Lnet/minecraft/network/chat/Component;)V
+invokevirtual net/minecraft/server/network/ServerGamePacketListenerImpl.send (Lnet/minecraft/network/protocol/Packet;)V
+aload 4
+getfield net/minecraft/server/level/ServerPlayer.containerMenu Lnet/minecraft/world/inventory/AbstractContainerMenu;
+invokevirtual net/minecraft/world/inventory/AbstractContainerMenu.sendAllDataToRemote ()V
+return
+end
+endclass
+"#
+
+// The packets the library names have the numbers the server gives them, and a plugin's manifest the
+// protocol they're of.
+fn numbers() {
+    for (start, bound) in [("pub const CLIENTBOUND_", Bound.Clientbound), ("pub const SERVERBOUND_", Bound.Serverbound)] {
+        let names = packet_names(State.Play, bound)
+        for line in (read_text("tools/jar2calcite/runtime/jrt/minecraft_packets.calx")! ?? "").lines() {
+            if not line.starts_with(start) { continue }
+            let (name, number) = line[start.len()..].split_once(": i32 = ")!
+            assert(names[usize.parse(number)!] == name.to_lower_root(), "{line}: it's {names[usize.parse(number)!]}")
+        }
+    }
+    let packer = read_text("tools/jar2calcite/pack.calx")! ?? ""
+    assert(packer.contains("const PROTOCOL: i32 = {PROTOCOL_VERSION}\n"), "the packer writes another protocol than {PROTOCOL_VERSION}")
+}
+
+pub fn main() {
+    numbers()
+    let calx = test_calx() ?? String()
+    if calx.is_empty() or not has_wasm_ld() {
+        println("ok")
+        return
+    }
+    let dir = temp_dir()!
+    let plugins = join(dir.copy(), "plugins")
+    make_dir_all(plugins)!
+    let jar = join(dir.copy(), "Titles.jar")
+    write(jar, jar_of(PLUGIN))!
+    let said = convert(calx, [jar], join(plugins, "titles.calcite"))
+    assert(not said.contains("aren't there") and said.contains("only runs with Minecraft"), said)
+
+    var s = Server.start(dir.copy())
+    let ann = s.join("Ann")
+    s.rig.tick_n(5)
+    let sent = s.packets_of(ann, "title")
+    var got = List<String>()
+    var window = 0
+    for (name, body) in sent {
+        var r = Reader.new(body.copy())
+        match name {
+            "system_chat" => got.push("chat {ClientboundSystemChat.read(mut r)!.content.to_json()}"),
+            "open_screen" => {
+                let p = ClientboundOpenScreen.read(mut r)!
+                assert(p.menu_type == 2 and (window == 0 or p.container_id == window), "screen {p.container_id} of type {p.menu_type}, after {window}")
+                window = p.container_id
+                got.push("screen {p.title.to_json()}")
+            },
+            "container_set_content" => if r.varint()! != 0 { got.push("content") },
+            _ => {},
+        }
+    }
+    let want: List<str> = ["chat \"before\"", "screen \"First\"", "content", "screen \{\"text\":\"Second\",\"color\":\"red\"\}", "content", "chat \"after\""]
+    assert(got == want.map(|w| String(w)), "{got}, not {want}")
+
+    s.stop()
+    assert(s.faults.is_empty(), "faults: {s.faults}")
+    remove_dir_all(dir)!
+    println("ok")
+}
