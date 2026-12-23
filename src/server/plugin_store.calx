@@ -11,7 +11,7 @@ module server.plugin_store
 import chat.component.{ClickEvent, Component, HoverEvent, Style, TextColor}
 import plugin.abi_v1.{ABI_MAJOR, ABI_MINOR}
 import plugin.bundle.{Kind, discover, target as plugin_target}
-import plugin.directory_index.{Index, Release}
+import plugin.directory_index.{Index, NewerRelease, Release}
 import plugin.directory_members.{Creator}
 import plugin.directory_review.{ReleaseVersion, Review, submission}
 import plugin.escape.{clipped, escaped}
@@ -23,7 +23,8 @@ import server.i18n.{
     Locale, StoreButton, StoreField, cmd_plugin_reload_busy, cmd_plugin_reload_nothing, cmd_plugin_reload_recording, cmd_plugin_reload_readying,
     cmd_plugin_reload_stopping, cmd_plugin_reload_unknown, store_button, store_cant_update, store_empty, store_everything_new, store_field,
     store_reload_later, store_restart_to_start,
-    store_installed_mark, store_installed_title, store_last_page, store_missing_dependency, store_newest, store_next_restart, store_no_capabilities,
+    store_installed_mark, store_installed_title, store_last_page, store_missing_dependency, store_needs_newer, store_newer_only, store_newest,
+    store_next_restart, store_no_capabilities,
     store_none_installed, store_not_for_server, store_not_from, store_not_installed, store_not_running, store_open, store_page_title,
     store_removed_mark, store_rollback_hint, store_rollback_waiting, store_search_title, store_unchecked, store_unreadable, store_update_to,
     store_second_copy, store_updates_title, store_twice, store_version_withdrawn, store_withdrawn_mark, store_wrong_dependency, updater_plugin_already_installed,
@@ -289,7 +290,8 @@ pub fn store_url(r: Release) -> String {
     return if r.entry.get(String("port")) != none { "{STORE_URL}/ports/{r.id}" } else { "{STORE_URL}/{r.id}" }
 }
 
-/// The capabilities `r` asks for, those only an owner grants among them.
+/// The capabilities `r` asks for: its entry has the newer ones, and those only an owner grants, in
+/// a list of their own (D2602).
 pub fn release_asks_for(r: Release) -> List<String> {
     var out = texts_of(r.entry, "capabilities")
     for c in texts_of(r.entry, "owner_granted_capabilities") {
@@ -320,6 +322,21 @@ pub fn runs_here(r: Release, minecraft: String) -> bool {
     let targets = r.entry.get(String("targets")) ?? Json.Null
     if targets.get(plugin_target()) == none and targets.get(String("plugin.wasm")) == none { return false }
     return row_for(r, minecraft) != none
+}
+
+// Whether a newer version of Calcite could run `n` here, by what its entry says of systems and
+// Minecraft versions where that can be read.
+fn could_run_here(n: NewerRelease, minecraft: String) -> bool {
+    let targets = n.entry.get(String("targets")) ?? Json.Null
+    if let Json.Object(_) = targets {
+        if targets.get(plugin_target()) == none and targets.get(String("plugin.wasm")) == none { return false }
+    }
+    let Json.Array(rows) = n.entry.get(String("compatibility")) ?? Json.Null else return true
+    for row in rows {
+        let v = text_of(row, "mc_version") else return true
+        if v == minecraft { return true }
+    }
+    return false
 }
 
 // The plugins `r` needs on this server, by ID, each with the versions it takes.
@@ -384,12 +401,58 @@ impl Narrowed {
 /// A checked index's releases, for the Minecraft version this server runs.
 pub struct Shelf {
     pub releases: List<Release>
+    /// The releases that need a newer version of Calcite, which are only ever named.
+    pub newer: List<NewerRelease>
     pub minecraft: String
 }
 
 impl Shelf {
     pub fn of(index: Index, minecraft: String) -> Shelf {
-        return Shelf { releases: index.releases(), minecraft: minecraft.copy() }
+        return Shelf { releases: index.releases(), newer: index.newer.copy(), minecraft: minecraft.copy() }
+    }
+
+    /// The newest release of `id` for this server, published after `after`, that needs a newer
+    /// version of Calcite.
+    pub fn newer_of(self, id: String, after: i64 = 0) -> NewerRelease? {
+        var best: NewerRelease? = none
+        for n in self.newer {
+            if n.id == id and n.order > (best?.order ?? after) and could_run_here(n, self.minecraft.copy()) { best = some(n.copy()) }
+        }
+        return best
+    }
+
+    // Whether the store has a release of `id`, for this server or not.
+    fn has(self, id: String) -> bool {
+        for r in self.releases {
+            if r.id == id { return true }
+        }
+        for n in self.newer {
+            if n.id == id { return true }
+        }
+        return false
+    }
+
+    // Why nothing of `id` goes in, where it has no release for this server.
+    fn nothing_of(self, id: String) -> PlanProblem {
+        return if self.has(id.copy()) { PlanProblem.NotForServer(id.copy(), self.minecraft.copy()) } else { PlanProblem.Unknown(id.copy()) }
+    }
+
+    // The plugins with `needle` in their ID or name of which there's no release but for this server
+    // on a newer version of Calcite, as a line, or none where there are none.
+    fn newer_only(self, needle: String, loc: Locale) -> StoreLine? {
+        var ids = List<String>()
+        for n in self.newer {
+            let named = n.id.contains(needle.copy()) or (text_of(n.entry, "name") ?? String()).to_lower_root().contains(needle.copy())
+            if n.id.is_empty() or not named or ids.contains(n.id.copy()) or not could_run_here(n, self.minecraft.copy()) { continue }
+            if self.versions(n.id.copy()).is_empty() { ids.push(n.id.copy()) }
+        }
+        if ids.is_empty() { return none }
+        ids.sort()
+        if ids.len() > PAGE_SIZE {
+            ids.truncate(PAGE_SIZE)
+            ids.push(String("…"))
+        }
+        return some(plain_line(store_newer_only(loc, ids.join(", ")), Level.Warn))
     }
 
     /// The releases of `id`, newest first.
@@ -510,6 +573,9 @@ pub enum PlanProblem {
     NotFromStore(String)
     /// It's the newest already: its name and version.
     Newest(String, String)
+    /// It needs a newer version of Calcite: its ID and version, and the capabilities it asks for
+    /// that this one doesn't have.
+    NeedsNewer(String, List<String>)
     /// A plugin, by name, needs another at these versions, and the store has none for this server.
     Missing(String, String, String)
     /// A plugin, by name, needs another at these versions, and that one would be at this version.
@@ -519,6 +585,10 @@ pub enum PlanProblem {
 }
 
 impl PlanProblem {
+    fn newer(n: NewerRelease) -> PlanProblem {
+        return PlanProblem.NeedsNewer("{n.id} {n.version}", n.asks.copy())
+    }
+
     pub fn words(self, loc: Locale) -> String {
         return match self {
             PlanProblem.Usage => updater_plugin_install_usage(loc),
@@ -530,6 +600,11 @@ impl PlanProblem {
             PlanProblem.NotInstalled(id) => store_not_installed(loc, id.copy()),
             PlanProblem.NotFromStore(id) => store_cant_update(loc, id.copy()),
             PlanProblem.Newest(name, version) => store_newest(loc, name.copy(), version.copy()),
+            PlanProblem.NeedsNewer(release, asks) => {
+                var caps = List<String>()
+                for c in asks { caps.push(shown(c.copy())) }
+                store_needs_newer(loc, release.copy(), caps.join(", "))
+            },
             PlanProblem.Missing(name, dep, req) => store_missing_dependency(loc, name.copy(), dep.copy(), req.copy()),
             PlanProblem.Wrong(name, dep, req, found) => store_wrong_dependency(loc, name.copy(), dep.copy(), req.copy(), found.copy()),
             PlanProblem.Twice(id, files) => store_twice(loc, id.copy(), files.copy()),
@@ -671,13 +746,19 @@ pub fn plan_install(index: Index, shelf: Shelf, disk: List<InstalledPlugin>, ask
             for w in index.withdrawn {
                 if w.id == id and w.version == v { fail PlanProblem.Withdrawn("{id}@{v}") }
             }
-            fail if all.is_empty() { PlanProblem.Unknown(id) } else { PlanProblem.NoVersion("{id}@{v}") }
+            for n in shelf.newer {
+                if n.id != id or n.version != v { continue }
+                fail if could_run_here(n, shelf.minecraft.copy()) { PlanProblem.newer(n) } else { PlanProblem.NotForServer("{id}@{v}", shelf.minecraft.copy()) }
+            }
+            fail if shelf.has(id.copy()) { PlanProblem.NoVersion("{id}@{v}") } else { PlanProblem.Unknown(id) }
         }
         if not runs_here(r, shelf.minecraft.copy()) { fail PlanProblem.NotForServer("{id}@{v}", shelf.minecraft.copy()) }
         r
     } else {
-        if all.is_empty() { fail PlanProblem.Unknown(id) }
-        let newest = shelf.pick(id.copy(), none) else fail PlanProblem.NotForServer(id, shelf.minecraft.copy())
+        let newest = shelf.pick(id.copy(), none) else {
+            if let n = shelf.newer_of(id.copy()) { fail PlanProblem.newer(n) }
+            fail shelf.nothing_of(id)
+        }
         newest
     }
     var tries = PLANS_TRIED
@@ -687,6 +768,16 @@ pub fn plan_install(index: Index, shelf: Shelf, disk: List<InstalledPlugin>, ask
     }
 }
 
+/// The newer release of what `/plugin install <asked>` puts in as `steps`, where there's one that
+/// needs a newer version of Calcite and no version was asked for.
+pub fn held_back(shelf: Shelf, steps: List<Step>, asked: String) -> List<PlanProblem> {
+    for s in steps {
+        if s.release.id != asked.trim() { continue }
+        if let n = shelf.newer_of(s.release.id.copy(), after: s.release.order) { return [PlanProblem.newer(n)] }
+    }
+    return []
+}
+
 /// What the store says of an installed plugin.
 pub struct Standing {
     /// Whether it's one of the index's releases, published or withdrawn.
@@ -694,6 +785,8 @@ pub struct Standing {
     pub withdrawn: bool = false
     /// The newest release after it that runs here.
     pub next: Release? = none
+    /// The newest release after that one that needs a newer version of Calcite.
+    pub newer: NewerRelease? = none
     /// A release of it to link and name it by.
     pub release: Release? = none
 }
@@ -707,6 +800,7 @@ pub fn standing(index: Index, shelf: Shelf, d: InstalledPlugin) -> Standing {
     out.listed = true
     out.withdrawn = check.withdrawn
     out.next = shelf.pick(d.id.copy(), none, after: order)
+    out.newer = shelf.newer_of(d.id.copy(), after: out.next?.order ?? order)
     out.release = shelf.shows(d.id.copy())
     return out
 }
@@ -754,10 +848,12 @@ pub fn plan_update(index: Index, shelf: Shelf, disk: List<InstalledPlugin>, only
         if files.len() > 1 { fail PlanProblem.Twice(id.copy(), files.join(", ")) }
         let s = standing(index, shelf, d)
         if not s.listed { fail PlanProblem.NotFromStore(id.copy()) }
-        let next = s.next else fail PlanProblem.Newest(shown(d.name.copy()), d.version.copy())
+        var held = List<PlanProblem>()
+        if let n = s.newer { held.push(PlanProblem.newer(n)) }
+        let next = s.next else fail held.pop() ?? PlanProblem.Newest(shown(d.name.copy()), d.version.copy())
         var tries = PLANS_TRIED
         return match fitted(shelf, disk, [Step { release: next.copy(), from: d.version.copy(), root: id.copy() }], mut tries) {
-            ok(steps) => (steps, []),
+            ok(steps) => (steps, held),
             err(r) => fail r.why,
         }
     }
@@ -769,8 +865,10 @@ pub fn plan_update(index: Index, shelf: Shelf, disk: List<InstalledPlugin>, only
             if files[0] == d.path { left.push(PlanProblem.Twice(d.id.copy(), files.join(", "))) }
             continue
         }
-        if let next = standing(index, shelf, d).next {
-            wanted.push(Step { release: next, from: d.version.copy(), root: d.id.copy() })
+        let s = standing(index, shelf, d)
+        if let n = s.newer { left.push(PlanProblem.newer(n)) }
+        if let next = s.next {
+            wanted.push(Step { release: next.copy(), from: d.version.copy(), root: d.id.copy() })
         }
     }
     // One count of plans for the whole update, however many are left out (CAL-2762).
@@ -935,15 +1033,21 @@ fn page_lines(found: List<Release>, asked: i32, shelf: Shelf, disk: List<Install
 /// `/plugin browse <page>`.
 pub fn browse_lines(shelf: Shelf, disk: List<InstalledPlugin>, page: i32, loc: Locale) -> List<StoreLine> {
     let all = shelf.plugins()
-    if all.is_empty() { return [plain_line(store_empty(loc))] }
-    return page_lines(all, page, shelf, disk, none, loc)
+    let newer = shelf.newer_only("", loc)
+    if all.is_empty() { return [newer ?? plain_line(store_empty(loc))] }
+    var out = page_lines(all, page, shelf, disk, none, loc)
+    if let line = newer { out.push(line) }
+    return out
 }
 
 /// `/plugin search <query> --page <page>`.
 pub fn search_lines(shelf: Shelf, disk: List<InstalledPlugin>, query: String, page: i32, loc: Locale) -> List<StoreLine> {
     let found = shelf.search(query.copy())
-    if found.is_empty() { return [plain_line(updater_plugin_search_empty(loc))] }
-    return page_lines(found, page, shelf, disk, some(query.copy()), loc)
+    let newer = shelf.newer_only(query.trim().to_lower_root(), loc)
+    if found.is_empty() { return [newer ?? plain_line(updater_plugin_search_empty(loc))] }
+    var out = page_lines(found, page, shelf, disk, some(query.copy()), loc)
+    if let line = newer { out.push(line) }
+    return out
 }
 
 // A line of `/plugin info`.
@@ -964,7 +1068,16 @@ pub fn info_lines(checked: (Index, Shelf)?, disk: List<InstalledPlugin>, asked: 
     if id_problem(id.copy()) != none { fail PlanProblem.Unknown(shown(id)) }
     let here = installed_as(disk, id.copy())
     var found: Release? = none
-    if let (_, shelf) = checked { found = shelf.shows(id.copy()) }
+    // What an install says of a newer release than the one it would put in, or than none.
+    var held: PlanProblem? = none
+    if let (_, shelf) = checked {
+        found = shelf.shows(id.copy())
+        if let n = shelf.newer_of(id.copy(), after: shelf.pick(id.copy(), none)?.order ?? 0) {
+            held = some(PlanProblem.newer(n))
+        } else if found == none and shelf.has(id.copy()) {
+            held = some(shelf.nothing_of(id.copy()))
+        }
+    }
     var out = List<StoreLine>()
     if let r = found {
         let (index, shelf) = checked!
@@ -998,6 +1111,7 @@ pub fn info_lines(checked: (Index, Shelf)?, disk: List<InstalledPlugin>, asked: 
             versions.push(v.version.copy())
         }
         out.push(field(loc, StoreField.Versions, versions.join(", ")))
+        if let p = held { out.push(plain_line(p.words(loc), Level.Warn)) }
         out.push(field(loc, StoreField.WorksWith, works_with(r)))
         out.push(capabilities_line(loc, release_asks_for(r)))
         var wants = List<String>()
@@ -1014,12 +1128,17 @@ pub fn info_lines(checked: (Index, Shelf)?, disk: List<InstalledPlugin>, asked: 
         out.push(foot.done())
         return out
     }
-    let d = here else fail PlanProblem.Unknown(id)
+    let d = here else fail held ?? PlanProblem.Unknown(id)
     var head = title(shown(d.name.copy()))
     with_id(mut head, d.name.copy(), id.copy())
     head.text(" {shown(d.version.copy())}", "white")
-    if checked != none { head.text(", {store_not_from(loc)}") }
-    out.push(head.done())
+    if let p = held {
+        out.push(head.done())
+        out.push(plain_line(p.words(loc), Level.Warn))
+    } else {
+        if checked != none { head.text(", {store_not_from(loc)}") }
+        out.push(head.done())
+    }
     out.push(capabilities_line(loc, d.capabilities.copy()))
     var wants = List<String>()
     for need in d.depends {
@@ -1119,6 +1238,7 @@ pub fn list_lines(checked: (Index, Shelf)?, problem: String, at: Installation, l
                 updates += 1
                 row.text(", {store_update_to(loc, next.version.copy())}", "green")
             }
+            if let n = s.newer { row.text(", {store_needs_newer(loc, n.version.copy(), "")}", "yellow") }
             if let r = s.release { row.console(", {store_url(r)}") }
         }
         if s.next != none { row.button(loc, StoreButton.Update, "/plugin update {d.id}") }
@@ -1190,8 +1310,10 @@ pub fn reload_lines(asked: ReloadAsked?, taped: bool, live: List<String>, idle: 
 /// `/plugin update check`: each installed plugin with a newer version for this server.
 pub fn update_lines(index: Index, shelf: Shelf, disk: List<InstalledPlugin>, loc: Locale) -> List<StoreLine> {
     var rows = List<StoreLine>()
+    var held = List<StoreLine>()
     for d in disk {
         let s = standing(index, shelf, d)
+        if let n = s.newer { held.push(plain_line(PlanProblem.newer(n).words(loc), Level.Warn)) }
         let next = s.next else continue
         let name = shown(d.name.copy())
         var row = Row {}
@@ -1204,11 +1326,12 @@ pub fn update_lines(index: Index, shelf: Shelf, disk: List<InstalledPlugin>, loc
         row.button(loc, StoreButton.Update, "/plugin update {d.id}")
         rows.push(row.done())
     }
-    if rows.is_empty() { return [plain_line(store_everything_new(loc))] }
+    if rows.is_empty() { return if held.is_empty() { [plain_line(store_everything_new(loc))] } else { held } }
     var head = title(store_updates_title(loc, rows.len()))
     if rows.len() > 1 { head.button(loc, StoreButton.UpdateAll, "/plugin update all") }
     var out: List<StoreLine> = [head.done()]
     for r in rows { out.push(r.copy()) }
+    for r in held { out.push(r.copy()) }
     return out
 }
 

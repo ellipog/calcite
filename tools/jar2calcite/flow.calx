@@ -1,7 +1,10 @@
 module tools.jar2calcite.flow
 
-import tools.jar2calcite.classfile.{ACC_ENUM, Annotation, Element, Member, signature}
+import std.fs.{read}
+import std.zip.{Zip}
+import tools.jar2calcite.classfile.{ACC_ENUM, Annotation, Element, Member, names_in, signature}
 import tools.jar2calcite.ir.{CallKind, Kind, Op, Stmt, Val, kind_of, val_kind}
+import tools.jar2calcite.loaders.{shown_class}
 import tools.jar2calcite.program.{Program}
 
 // Which classes and texts get to where the plugin reflects. A plugin asks for a class or a method by
@@ -47,15 +50,29 @@ pub enum Value {
 
 pub enum Taken: u8 { Same = 0, Objects = 1, Above = 2, AboveObjects = 3 }
 
-/// The most texts a place has before it's any text, the most a joined one can be, and how long one
-/// can be: a name is shorter.
-const MOST_TEXTS: usize = 200
+/// The most texts a place has before it's any text, which only a jar that's made for it gets to: which
+/// ones come before the limit is luck. Then the most that a changed or a joined one can be, and how
+/// long one can be: a name is shorter.
+const MOST_TEXTS: usize = 2000
+const MOST_CHANGED: usize = 200
 const MOST_JOINED: usize = 64
+/// The most values all places can have together, which is several times what the largest plugins come
+/// to, and how many one can have by itself once they do. After that it's any of its kind.
+const MOST_HELD: usize = 3000000
+const FEW: usize = 16
+/// How many names with something unknown in them are looked for by what's known of them.
+const MOST_PATTERNS: usize = 2000
+/// How often joined and changed texts are put together before they're any text.
+const MOST_JOINS: usize = 100000
 const MOST_BYTES: usize = 400
 /// The most classes of the library's that an object can be of for their names to be known.
 const MOST_BEHIND: usize = 8
 /// The most classes a name with something unknown in it can find.
 const MOST_BETWEEN: usize = 40
+
+/// Where a node's values are from, if that's not one other node: nowhere yet, or more than one place.
+const NOTHING: i32 = -1
+const MORE: i32 = -2
 
 /// What the plugin asks of a class.
 pub enum Asks {
@@ -71,8 +88,15 @@ pub enum Asks {
 }
 
 /// The calls of `Gson` and what goes with it.
-const GSON: str = "com/google/gson/Gson"
-pub const TOKEN: str = "com/google/gson/reflect/TypeToken"
+pub const GSON: str = "com/google/gson/Gson"
+const TOKEN: str = "com/google/gson/reflect/TypeToken"
+/// Guava has one of its own, which works the same.
+const GUAVA_TOKEN: str = "com/google/common/reflect/TypeToken"
+
+/// Whether a class is a `TypeToken` or extends one.
+pub fn is_token(p: Program, class: i32) -> bool {
+    return [TOKEN, GUAVA_TOKEN].any(|t| p.is_a(class, p.class_ids.get(t) ?? -1))
+}
 
 /// A call that reflects: the places of the class, of a member's name, and of an array of what it takes.
 pub struct Site {
@@ -80,8 +104,17 @@ pub struct Site {
     pub class: usize
     pub name: usize?
     pub takes: usize?
-    /// The method it's in.
+    /// The method it's in, and that one's class file.
     pub where_at: String
+    pub file: usize
+}
+
+/// Where a class is looked for by its name.
+struct Asker {
+    where_at: String
+    file: usize
+    /// Whether it's only looked for where the code's own class finds it, and not by a loader it's given.
+    by_itself: bool
 }
 
 enum Piece {
@@ -130,7 +163,7 @@ struct Step {
 }
 
 /// What an edge lets by. The library's texts aren't kept apart, so none go in.
-enum Lets { All, Classes, Texts, NoTexts }
+enum Lets: u8 { All = 0, Classes = 1, Texts = 2, NoTexts = 3 }
 
 /// What a node is needed for.
 const FOR_TEXTS: u8 = 1
@@ -152,6 +185,50 @@ struct Held {
     sent: usize = 0
 }
 
+/// Numbers, of which the highest comes first.
+struct Queue {
+    heap: List<usize> = []
+}
+
+impl Queue {
+    fn push(mut self, n: usize) {
+        self.heap.push(n)
+        var at = self.heap.len() - 1
+        while at > 0 and self.heap[(at - 1) / 2] < self.heap[at] {
+            let up = (at - 1) / 2
+            let moved = self.heap[up]
+            self.heap[up] = self.heap[at]
+            self.heap[at] = moved
+            at = up
+        }
+    }
+
+    fn pop(mut self) -> usize? {
+        let last = self.heap.pop() else return none
+        if self.heap.is_empty() {
+            return some(last)
+        }
+        let first = self.heap[0]
+        self.heap[0] = last
+        var at: usize = 0
+        loop {
+            var next = at
+            for down in [at * 2 + 1, at * 2 + 2] {
+                if down < self.heap.len() and self.heap[down] > self.heap[next] {
+                    next = down
+                }
+            }
+            if next == at {
+                return some(first)
+            }
+            let moved = self.heap[next]
+            self.heap[next] = self.heap[at]
+            self.heap[at] = moved
+            at = next
+        }
+    }
+}
+
 pub struct Flow {
     values: List<Value> = []
     text_ids: Map<String, i32> = Map()
@@ -159,14 +236,30 @@ pub struct Flow {
     /// Each node's place in `sets`, or -1 while it has nothing, and its first edge or -1.
     set_of: List<i32> = []
     first_edge: List<i32> = []
+    /// The node each one has the values of, once `join_nodes` has found those that have the same.
+    same_as: List<usize> = []
     needs: List<u8> = []
     sets: List<Held> = []
+    /// How many values they have together.
+    held_by_all: usize = 0
+    /// The number of `Object`.
+    object: i32 = 0
+    /// How many names with something unknown in them have been looked for.
+    patterns: usize = 0
     edges: List<Edge> = []
     steps: List<Step> = []
     /// The steps that read a node.
     steps_at: Map<usize, List<usize>> = Map()
-    waiting: List<usize> = []
+    /// The nodes with something to pass on, by their place in `ranks`: what's nearer to where values come
+    /// from goes first, so a node gets all it can before it passes anything on. Then the joined and
+    /// changed texts to put together again, once no node has anything.
+    waiting: Queue = Queue()
     is_waiting: Set<usize> = Set()
+    ranks: List<usize> = []
+    rank_of: List<usize> = []
+    joins_waiting: List<usize> = []
+    is_join_waiting: Set<usize> = Set()
+    joins_done: usize = 0
     /// Where each function's nodes start: its temporaries, then its locals and then its slots.
     base: List<usize> = []
     locals: List<usize> = []
@@ -195,13 +288,18 @@ pub struct Flow {
     /// The names of `java.lang.reflect`'s and the like's methods that are called.
     pub calls: Set<String> = Set()
     /// The method that looks for a class by the name at a node.
-    asked_at: Map<usize, String> = Map()
-    /// The plugin's classes whose names are texts in the code, once something looks for one by a name
-    /// that isn't known.
-    named: List<i32>? = none
-    /// Where that is, and the names that can't be told to be there or not.
+    asked_at: Map<usize, Asker> = Map()
+    /// `classes_behind`'s answers, by its class.
+    behind: Map<i32, List<i32>> = Map()
+    /// The class file whose code is being read.
+    file: usize = 0
+    /// The classes whose names are texts in the code, once something looks for one by a name that isn't
+    /// known, by the loader that looks.
+    named: Map<i32, List<i32>> = Map()
+    /// Where that is, and whether that's in a library. Then the names that can't be told to be there or
+    /// not, with where they're looked for.
     pub by_unknown_name: SortedMap<String, bool> = SortedMap()
-    pub undecided: SortedMap<String, String> = SortedMap()
+    pub undecided: SortedMap<String, (String, bool)> = SortedMap()
 }
 
 /// The classes the server has, for names that aren't in the jar or the library.
@@ -211,6 +309,10 @@ pub struct Names {
     not_there: List<String> = []
     /// Those that are known not to be there, of the ones where that has to be said.
     gone: Set<String> = Set()
+    /// Where the vanilla server's jar is, if `oracle/fetch.calx` put it on this machine, and whether the
+    /// names of all of Minecraft's classes are here from it.
+    pub vanilla: String = ""
+    has_all: bool = false
 }
 
 /// Reads `paper.txt`.
@@ -239,6 +341,30 @@ pub fn read_names(text: String) -> Names {
 }
 
 impl Names {
+    /// Adds the names of all of Minecraft's classes from the vanilla server's jar, once something looks
+    /// for one that the list doesn't settle. Says whether that's new: nothing is without the jar, whose
+    /// names are never kept (D30).
+    pub fn look_in_vanilla(mut self) -> bool {
+        if self.has_all or self.vanilla.is_empty() {
+            return false
+        }
+        let file = self.vanilla.copy()
+        self.vanilla = ""
+        let ok(bytes) = read(file) else return false
+        let ok(bundle) = Zip.open(bytes) else return false
+        // The server is a jar in the one that's downloaded.
+        let at = bundle.entries().position(|e| e.name.starts_with("META-INF/versions/") and e.name.ends_with(".jar")) else return false
+        let ok(inner) = bundle.read(at) else return false
+        let ok(jar) = Zip.open(inner) else return false
+        for e in jar.entries() {
+            if e.name.starts_with("net/minecraft/") and e.name.ends_with(".class") {
+                self.names.insert(e.name.trim_suffix(".class").copy())
+            }
+        }
+        self.has_all = true
+        return true
+    }
+
     /// Whether Paper has the class, by its name in bytecode.
     pub fn has(self, name: String) -> bool {
         return self.names.contains(name) or (self.under.any(|u| name.starts_with(u)) and not self.not_there.any(|n| name.starts_with(n)))
@@ -288,33 +414,6 @@ fn types_in(text: String) -> List<String> {
     return out
 }
 
-/// The classes a type or a signature names, by their names in bytecode.
-pub fn names_in(desc: String) -> List<String> {
-    var out: List<String> = []
-    var from: usize = 0
-    // 0 outside of a name, 1 in a class's, and 2 in a type variable's.
-    var inside = 0
-    for i in 0..desc.len() {
-        let c = desc.byte_at(i)
-        if inside == 1 {
-            if c == b';' or c == b'<' {
-                out.push(desc[from..i].copy())
-                inside = 0
-            }
-        } else if inside == 2 {
-            if c == b';' {
-                inside = 0
-            }
-        } else if c == b'L' {
-            from = i + 1
-            inside = 1
-        } else if c == b'T' {
-            inside = 2
-        }
-    }
-    return out
-}
-
 // What a type can be: any object, a class, a text, or something else that isn't followed.
 enum Holds { Any, Classes, Texts, Nothing }
 
@@ -342,7 +441,7 @@ fn result_of(desc: String) -> String {
 
 /// Follows the constants over every method of the program that can run.
 pub fn follow(p: mut Program, server: Names) -> Flow {
-    var f = Flow {}
+    var f = Flow { object: p.object_class() }
     f.library = f.node()
     f.types = f.node()
     f.owners = f.node()
@@ -427,7 +526,13 @@ impl Flow {
         return self.needs[node] & bit != 0
     }
 
-    fn add_id(mut self, node: usize, id: i32) {
+    // The node that has a node's values.
+    fn one(self, node: usize) -> usize {
+        return if node < self.same_as.len() { self.same_as[node] } else { node }
+    }
+
+    fn add_id(mut self, for_node: usize, id: i32) {
+        let node = self.one(for_node)
         if not self.matters(node, id) {
             return
         }
@@ -445,11 +550,15 @@ impl Flow {
                 new_id = self.value(Value.AnyText)
             }
         }
+        if self.held_by_all >= MOST_HELD and self.sets[set].ids.len() >= FEW {
+            new_id = self.any_like(new_id)
+        }
         let many = self.sets[set].ids.len() > 16
         if (many and self.sets[set].known.contains(new_id)) or (not many and self.sets[set].ids.contains(new_id)) {
             return
         }
         self.sets[set].ids.push(new_id)
+        self.held_by_all += 1
         if self.is_text(id) {
             self.sets[set].texts += 1
         }
@@ -460,9 +569,22 @@ impl Flow {
         } else if many {
             self.sets[set].known.insert(new_id)
         }
-        if not self.is_waiting.contains(node) {
+        // `join_nodes` goes over them all once more, so until then none has to wait.
+        if not self.rank_of.is_empty() and not self.is_waiting.contains(node) {
             self.is_waiting.insert(node)
-            self.waiting.push(node)
+            self.waiting.push(self.rank_of[node])
+        }
+    }
+
+    // What stands for anything of a value's kind.
+    fn any_like(mut self, id: i32) -> i32 {
+        let object = self.object
+        return match self.values[usize.wrap(id)] {
+            Text(_) | Between(_, _) | AnyText => self.value(Value.AnyText),
+            Class(_) | Below(_) | Near(_) | Over(_) => self.value(Value.Below(object)),
+            Exact(_) | Kin(_) => self.value(Value.Kin(object)),
+            Count(_) => self.value(Value.Count(-1)),
+            From(_, _) => id,
         }
     }
 
@@ -499,13 +621,20 @@ impl Flow {
 
     fn add_step(mut self, s: own Step) {
         let i = self.steps.len()
-        for n in s.reads {
-            if not self.steps_at.contains(n) {
-                self.steps_at.insert(n, [])
-            }
-            self.steps_at[n].push(i)
+        for at in s.reads {
+            self.reads_at(at, i)
         }
         self.steps.push(s)
+    }
+
+    fn reads_at(mut self, node: usize, step: usize) {
+        let n = self.one(node)
+        if not self.steps_at.contains(n) {
+            self.steps_at.insert(n, [])
+        }
+        if self.steps_at[n].is_empty() or self.steps_at[n][self.steps_at[n].len() - 1] != step {
+            self.steps_at[n].push(step)
+        }
     }
 
     // A step from the one place in `from`, if it's followed.
@@ -569,8 +698,15 @@ impl Flow {
         return out
     }
 
+    // How much can be at a place, without copying it.
+    fn count_at(self, node: usize) -> usize {
+        let set = self.set_of[self.one(node)]
+        return if set < 0 { 0 } else { self.sets[usize.wrap(set)].ids.len() }
+    }
+
     /// What can be at a place.
-    pub fn at(self, node: usize) -> List<Value> {
+    pub fn at(self, for_node: usize) -> List<Value> {
+        let node = self.one(for_node)
         if self.set_of[node] < 0 {
             return []
         }
@@ -584,9 +720,13 @@ impl Flow {
         for (c, bits) in p.reflected.kept {
             self.add(owners, Value.Class(c))
             let Plugin(k) = p.classes[usize.wrap(c)].origin else continue
+            // What a library's own members name leads to all of the library, so it isn't followed.
+            let is_followed = not p.is_librarys(k)
             if bits & 1 != 0 {
                 for x in p.files[k].fields {
-                    self.add_types(p, if x.signature.is_empty() { x.desc.copy() } else { x.signature.copy() })
+                    if is_followed {
+                        self.add_types(p, if x.signature.is_empty() { x.desc.copy() } else { x.signature.copy() })
+                    }
                     self.add_noted(p, x.annotations)
                     // What it holds can be read and set.
                     if holds(x.desc) != Holds.Nothing {
@@ -598,7 +738,9 @@ impl Flow {
             }
             if bits & 6 != 0 {
                 for m in p.files[k].methods {
-                    self.add_types(p, if m.signature.is_empty() { m.desc.copy() } else { m.signature.copy() })
+                    if is_followed {
+                        self.add_types(p, if m.signature.is_empty() { m.desc.copy() } else { m.signature.copy() })
+                    }
                     self.add_noted(p, m.annotations)
                     for one in m.param_annotations {
                         self.add_noted(p, one)
@@ -618,11 +760,10 @@ impl Flow {
 
     // The plugin's classes of `TypeToken`, each made to say a type.
     fn read_tokens(mut self, p: Program) {
-        let token = p.class_ids.get(TOKEN) else return
         let tokens = self.tokens
         for (i, c) in p.classes.enumerate() {
             let Plugin(k) = c.origin else continue
-            if c.made and p.is_a(i32.wrap(i), token) {
+            if c.made and is_token(p, i32.wrap(i)) {
                 self.add(tokens, Value.Class(i32.wrap(i)))
                 self.add_types(p, p.files[k].signature)
             }
@@ -805,6 +946,7 @@ impl Flow {
         }
         let file = p.functions[i].class
         let method = p.functions[i].method
+        self.file = file
         let where_at = "{p.files[file].name}.{p.files[file].methods[method].name}"
         let gives = result_of(p.files[file].methods[method].desc)
         for (b, block) in p.functions[i].body.blocks.enumerate() {
@@ -1161,14 +1303,17 @@ impl Flow {
     // Gson, which goes over the fields of the classes it's given and of what's in them. What isn't
     // known here is left to `read_known`.
     fn read_gson(mut self, p: Program, i: usize, m: Member, args: List<Val>, given: List<usize?>, to: usize, where_at: String) -> bool {
-        let token = p.class_ids.get(TOKEN) else return false
-        if p.class_ids.contains(m.owner) and p.is_a(p.class_ids[m.owner], token) {
+        // The jar's own Gson calls itself, and what it's given by others is what counts.
+        if p.files[self.file].name.starts_with("com/google/gson/") {
+            return false
+        }
+        if p.class_ids.contains(m.owner) and is_token(p, p.class_ids[m.owner]) {
             match m.name {
                 "getType" | "getRawType" => {
                     self.token_at(p, i, args[0], to)
                     return true
                 },
-                "get" | "getParameterized" | "getArray" => {
+                "get" | "getParameterized" | "getArray" | "of" => {
                     let tokens = self.tokens
                     for from in given {
                         if let at = from {
@@ -1442,7 +1587,11 @@ impl Flow {
                 9 => CallKind.Interface,
                 _ => CallKind.Virtual,
             }
-            let where_at = p.classes[usize.wrap(p.lambdas[k].maker)].name.copy()
+            let maker = usize.wrap(p.lambdas[k].maker)
+            let where_at = p.classes[maker].name.copy()
+            if let Plugin(file) = p.classes[maker].origin {
+                self.file = file
+            }
             let to = self.node()
             let held = self.held
             self.edge_for(to, library, Lets.NoTexts)
@@ -1467,6 +1616,7 @@ impl Flow {
     // What's known of the library's own methods: those that reflect, and those that only pass a class
     // or a text on.
     fn read_known(mut self, p: Program, m: Member, given: List<usize?>, to: usize, where_at: String) -> bool {
+        let in_gson = p.files[self.file].name.starts_with("com/google/gson/")
         let nothing: usize? = none
         let first = if given.is_empty() { nothing } else { given[0] }
         let second = if given.len() > 1 { given[1] } else { nothing }
@@ -1476,7 +1626,7 @@ impl Flow {
             self.calls.insert("{m.owner[(m.owner.find_last("/") ?? 0) + 1..]}.{m.name}")
         }
         if (m.name == "loadClass" or m.name == "findClass") and m.desc.starts_with("(Ljava/lang/String;") and m.desc.ends_with(")Ljava/lang/Class;") and not p.is_plugin(m.owner) {
-            self.asks_name(second, to, where_at)
+            self.asks_name(second, to, where_at, false)
             return true
         }
         if reflects and (m.name == "getDeclaringClass" or m.name == "getDeclaringRecord" or m.name == "getGenericDeclaration") {
@@ -1513,7 +1663,7 @@ impl Flow {
             },
             "java/lang/invoke/MethodHandles$Lookup" => {
                 if m.name == "findClass" {
-                    self.asks_name(second, to, where_at)
+                    self.asks_name(second, to, where_at, false)
                     return true
                 }
                 if m.name == "findConstructor" {
@@ -1531,7 +1681,9 @@ impl Flow {
             },
             "com/google/gson/Gson" | "com/google/gson/JsonSerializationContext" => {
                 // Those `read_gson` hasn't seen: a method that's passed on as a lambda.
-                if m.name == "fromJson" and not m.desc.contains("L{TOKEN};") {
+                if in_gson {
+                    return false
+                } else if m.name == "fromJson" and not m.desc.contains("L{TOKEN};") {
                     self.site(Asks.Reads, third, none, none, where_at)
                 } else if m.name.starts_with("toJson") or m.name == "serialize" {
                     let made = self.node()
@@ -1539,7 +1691,11 @@ impl Flow {
                     self.site(Asks.Writes, some(made), none, none, where_at)
                 }
             },
-            "com/google/gson/JsonDeserializationContext" => self.site(Asks.Reads, third, none, none, where_at),
+            "com/google/gson/JsonDeserializationContext" => {
+                if not in_gson {
+                    self.site(Asks.Reads, third, none, none, where_at)
+                }
+            },
             "java/lang/Enum" => {
                 if m.name == "valueOf" and given.len() == 2 {
                     self.site(Asks.Constant, first, none, none, where_at)
@@ -1555,18 +1711,7 @@ impl Flow {
                     self.site(Asks.Constants, first, none, none, where_at)
                 }
             },
-            "java/util/concurrent/atomic/AtomicReferenceFieldUpdater" => {
-                if m.name == "newUpdater" {
-                    self.site(Asks.Field, first, third, none, where_at)
-                    return true
-                }
-            },
-            "java/util/concurrent/atomic/AtomicIntegerFieldUpdater" | "java/util/concurrent/atomic/AtomicLongFieldUpdater" => {
-                if m.name == "newUpdater" {
-                    self.site(Asks.Field, first, second, none, where_at)
-                    return true
-                }
-            },
+
             "sun/misc/Unsafe" => {
                 if m.name == "allocateInstance" {
                     self.site(Asks.Allocate, second, none, none, where_at)
@@ -1598,22 +1743,22 @@ impl Flow {
 
     fn site(mut self, asks: Asks, class: usize?, name: usize?, takes: usize?, where_at: String) {
         if let at = class {
-            self.sites.push(Site { asks: asks, class: at, name: name, takes: takes, where_at: where_at.copy() })
+            self.sites.push(Site { asks: asks, class: at, name: name, takes: takes, where_at: where_at.copy(), file: self.file })
         }
     }
 
-    fn asks_name(mut self, from: usize?, to: usize, where_at: String) {
+    fn asks_name(mut self, from: usize?, to: usize, where_at: String, by_itself: bool) {
         let at = from else return
         // The step has no place for where it is, so a node between has it.
         let made = self.node()
         self.edge(at, made)
-        self.asked_at.insert(made, where_at.copy())
+        self.asked_at.insert(made, Asker { where_at: where_at.copy(), file: self.file, by_itself: by_itself })
         self.step(Does.ToClass, [made], to)
     }
 
     fn read_class_call(mut self, m: Member, first: usize?, second: usize?, third: usize?, to: usize, where_at: String) -> bool {
         match m.name {
-            "forName" => self.asks_name(first, to, where_at),
+            "forName" => self.asks_name(first, to, where_at, m.desc.starts_with("(Ljava/lang/String;)")),
             "getDeclaredFields" | "getFields" => self.site(Asks.Fields, first, none, none, where_at),
             "getDeclaredField" | "getField" => self.site(Asks.Field, first, second, none, where_at),
             "getDeclaredMethods" | "getMethods" | "getEnclosingMethod" => self.site(Asks.Methods, first, none, none, where_at),
@@ -1798,33 +1943,235 @@ impl Flow {
         self.needs = needs
     }
 
-    fn run(mut self, p: mut Program, server: Names) {
-        self.find_needs()
-        while let n = self.waiting.pop() {
-            self.is_waiting.remove(n)
-            let set = usize.wrap(self.set_of[n])
-            let fresh = self.sets[set].ids[self.sets[set].sent..].filter(|id| self.matters(n, id))
-            self.sets[set].sent = self.sets[set].ids.len()
+    // Nodes that pass all they have to each other in a circle end up with the same values, and so does
+    // one that only gets what another has. Each lot of them is made into one node, so a value is passed
+    // on once and not to each: a library's own code can have thousands in one circle.
+    fn join_nodes(mut self) {
+        let count = self.set_of.len()
+        var same = self.find_circles()
+        self.rank_of = [0; count]
+        for (rank, n) in self.ranks.enumerate() {
+            self.rank_of[n] = rank
+        }
+        // What gets to each circle: the one other node it's all from, or more, or something else.
+        var from: List<i32> = [NOTHING; count]
+        for n in 0..count {
+            if self.set_of[n] >= 0 {
+                from[same[n]] = MORE
+            }
             var e = self.first_edge[n]
             while e >= 0 {
-                let to = self.edges[usize.wrap(e)].to
-                let lets = self.edges[usize.wrap(e)].lets
-                for id in fresh {
-                    if self.lets_by(lets, id) {
-                        self.add_id(to, id)
-                    } else if lets == Lets.Texts and self.is_shared(id) {
-                        // The library's texts aren't kept apart.
-                        self.add(to, Value.AnyText)
+                let edge = usize.wrap(e)
+                let to = same[self.edges[edge].to]
+                e = self.edges[edge].next
+                if to == same[n] {
+                    continue
+                }
+                let is_all = self.edges[edge].lets == Lets.All
+                from[to] = if is_all and (from[to] == NOTHING or from[to] == i32.wrap(same[n])) { i32.wrap(same[n]) } else { MORE }
+            }
+        }
+        for s in self.steps {
+            from[same[s.to]] = MORE
+        }
+        // Back to where it's all from. There's no way round in a circle here, as those are one node.
+        for n in 0..count {
+            var at = same[n]
+            var way = [n].to_list()
+            loop {
+                if same[at] != at {
+                    at = same[at]
+                } else if from[at] >= 0 {
+                    way.push(at)
+                    at = usize.wrap(from[at])
+                } else {
+                    break
+                }
+            }
+            for w in way {
+                same[w] = at
+            }
+        }
+        self.same_as = same
+        // Everything that's kept by a node, by the new ones.
+        let sets = self.sets.copy()
+        let set_of = self.set_of.copy()
+        self.sets = []
+        self.set_of = [-1; count]
+        self.held_by_all = 0
+        for n in 0..count {
+            if set_of[n] >= 0 {
+                for id in sets[usize.wrap(set_of[n])].ids {
+                    self.add_id(n, id)
+                }
+            }
+        }
+        let edges = self.edges.copy()
+        let first_edge = self.first_edge.copy()
+        self.edges = []
+        self.first_edge = [-1; count]
+        var had = Set<(usize, usize, u8)>()
+        for n in 0..count {
+            var e = first_edge[n]
+            while e >= 0 {
+                let edge = usize.wrap(e)
+                let (start, to, lets) = (self.one(n), self.one(edges[edge].to), edges[edge].lets)
+                e = edges[edge].next
+                if start == to or self.needs[to] == 0 or had.contains((start, to, u8(lets))) {
+                    continue
+                }
+                had.insert((start, to, u8(lets)))
+                self.edge_for(start, to, lets)
+            }
+        }
+        self.steps_at = Map()
+        for i in 0..self.steps.len() {
+            for n in self.steps[i].reads.copy() {
+                self.reads_at(n, i)
+            }
+        }
+    }
+
+    // One node for each circle of them, by Tarjan's way of finding them, with a list for a stack: a
+    // circle can be longer than the stack is deep. A circle is done after all it leads to, which gives
+    // the order in `ranks`.
+    fn find_circles(mut self) -> List<usize> {
+        let count = self.set_of.len()
+        var same: List<usize> = [0; count]
+        var order: List<i32> = [-1; count]
+        var lowest: List<i32> = [0; count]
+        var is_open: List<bool> = [false; count]
+        var next_edge = self.first_edge.copy()
+        var open: List<usize> = []
+        var way: List<usize> = []
+        var seen: i32 = 0
+        for start in 0..count {
+            if order[start] >= 0 {
+                continue
+            }
+            way.push(start)
+            while not way.is_empty() {
+                let n = way[way.len() - 1]
+                if order[n] < 0 {
+                    order[n] = seen
+                    lowest[n] = seen
+                    seen += 1
+                    open.push(n)
+                    is_open[n] = true
+                }
+                var deeper = false
+                while next_edge[n] >= 0 {
+                    let edge = usize.wrap(next_edge[n])
+                    let to = self.edges[edge].to
+                    if self.edges[edge].lets == Lets.All {
+                        if order[to] < 0 {
+                            // It's looked at again once that one's done.
+                            way.push(to)
+                            deeper = true
+                            break
+                        }
+                        if is_open[to] {
+                            lowest[n] = lowest[n].min(lowest[to])
+                        }
+                    }
+                    next_edge[n] = self.edges[edge].next
+                }
+                if deeper {
+                    continue
+                }
+                _ = way.pop()
+                if lowest[n] == order[n] {
+                    self.ranks.push(n)
+                    while let m = open.pop() {
+                        is_open[m] = false
+                        same[m] = n
+                        if m == n {
+                            break
+                        }
                     }
                 }
-                e = self.edges[usize.wrap(e)].next
             }
-            var steps: List<usize> = []
-            if let all = self.steps_at.find(n) {
-                steps = all.copy()
+        }
+        return same
+    }
+
+    fn run(mut self, p: mut Program, server: Names) {
+        self.find_needs()
+        self.join_nodes()
+        loop {
+            if let rank = self.waiting.pop() {
+                let n = self.ranks[rank]
+                self.pass_on(mut p, server, n)
+            } else if let s = self.joins_waiting.pop() {
+                self.is_join_waiting.remove(s)
+                self.put_together(s)
+            } else {
+                break
             }
-            for s in steps {
-                self.take(mut p, server, s, fresh)
+        }
+    }
+
+    // Hands what's new at a node to the ones after it, and to the steps that read it.
+    fn pass_on(mut self, p: mut Program, server: Names, n: usize) {
+        self.is_waiting.remove(n)
+        let set = usize.wrap(self.set_of[n])
+        let had = self.sets[set].sent
+        let fresh = self.sets[set].ids[had..].filter(|id| self.matters(n, id))
+        self.sets[set].sent = self.sets[set].ids.len()
+        var e = self.first_edge[n]
+        while e >= 0 {
+            let to = self.edges[usize.wrap(e)].to
+            let lets = self.edges[usize.wrap(e)].lets
+            for id in fresh {
+                if self.lets_by(lets, id) {
+                    self.add_id(to, id)
+                } else if lets == Lets.Texts and self.is_shared(id) {
+                    // The library's texts aren't kept apart.
+                    self.add(to, Value.AnyText)
+                }
+            }
+            e = self.edges[usize.wrap(e)].next
+        }
+        var steps: List<usize> = []
+        if let all = self.steps_at.find(n) {
+            steps = all.copy()
+        }
+        for s in steps {
+            // These need all there is. Once it was too much to tell apart, more makes no difference.
+            let enough = match self.steps[s].does {
+                Join => MOST_JOINED,
+                Replace => MOST_CHANGED,
+                _ => {
+                    self.take(mut p, server, s, fresh)
+                    continue
+                },
+            }
+            if had <= enough and not self.is_join_waiting.contains(s) {
+                self.is_join_waiting.insert(s)
+                self.joins_waiting.push(s)
+            }
+        }
+    }
+
+    // A text made of others, from all that's known of those.
+    fn put_together(mut self, i: usize) {
+        let does = self.steps[i].does
+        let reads = self.steps[i].reads.copy()
+        let to = self.steps[i].to
+        if self.needs[to] & does.gives() == 0 {
+            return
+        }
+        self.joins_done += 1
+        if self.joins_done > MOST_JOINS {
+            self.add(to, Value.AnyText)
+        } else if does == Does.Join {
+            let pieces = self.steps[i].pieces.copy()
+            self.join(pieces, to)
+        } else if self.count_at(reads[0]) * self.count_at(reads[1]) * self.count_at(reads[2]) > MOST_CHANGED {
+            self.add(to, Value.AnyText)
+        } else {
+            for v in self.at(reads[0]) {
+                self.replace(v, reads[1], reads[2], to)
             }
         }
     }
@@ -1834,22 +2181,6 @@ impl Flow {
         let reads = self.steps[i].reads.copy()
         let to = self.steps[i].to
         if does != Does.ToClass and self.needs[to] & does.gives() == 0 {
-            return
-        }
-        if does == Does.Join {
-            let pieces = self.steps[i].pieces.copy()
-            self.join(pieces, to)
-            return
-        }
-        if does == Does.Replace {
-            let all = self.at(reads[0])
-            if all.len() * self.at(reads[1]).len() * self.at(reads[2]).len() > MOST_TEXTS {
-                self.add(to, Value.AnyText)
-                return
-            }
-            for v in all {
-                self.replace(v, reads[1], reads[2], to)
-            }
             return
         }
         for id in fresh {
@@ -1917,21 +2248,10 @@ impl Flow {
         if let Plugin(_) = p.classes[usize.wrap(c)].origin {
             return false
         }
-        var all: List<i32> = []
-        for (i, x) in p.classes.enumerate() {
-            let id = i32.wrap(i)
-            if x.is_interface or not p.is_a(id, c) {
-                continue
-            }
-            if let Library(_) = x.origin {
-                all.push(id)
-            } else if x.made {
-                return false
-            }
-            if all.len() > MOST_BEHIND {
-                return false
-            }
+        if not self.behind.contains(c) {
+            self.behind.insert(c, classes_behind(p, c))
         }
+        let all = self.behind[c].copy()
         for id in all {
             self.take_class(p, does, id, to)
         }
@@ -1942,13 +2262,13 @@ impl Flow {
     fn take_class(mut self, p: Program, does: Does, c: i32, to: usize) {
         let class = usize.wrap(c)
         match does {
-            ToName => self.add(to, Value.Text(p.classes[class].name.replace("/", "."))),
+            ToName => self.add(to, Value.Text(shown_class(p.classes[class].name).replace("/", "."))),
             ToPackage => {
                 let name = p.classes[class].name.copy()
                 self.add(to, Value.Text(name[..name.find_last("/") ?? 0].replace("/", ".")))
             },
             ToSimple => {
-                let name = p.classes[class].name.copy()
+                let name = shown_class(p.classes[class].name)
                 self.add(to, Value.Text(name[name.find_last("/").map(|at| at + 1) ?? 0..].copy()))
             },
             Parent => {
@@ -2043,6 +2363,10 @@ impl Flow {
     fn join(mut self, pieces: List<Piece>, to: usize) {
         var made: List<String> = [String()]
         for (i, x) in pieces.enumerate() {
+            // Nothing's known of the pieces before this one yet, or they've been seen to with the rest.
+            if made.is_empty() {
+                return
+            }
             var next: List<String> = []
             match x {
                 Fixed(s) => {
@@ -2051,19 +2375,30 @@ impl Flow {
                     }
                 },
                 At(n) => {
-                    // Nothing gets here yet, and then `next` stays empty.
-                    for v in self.at(n) {
-                        if let Text(s) = v {
-                            for m in made {
-                                next.push("{m}{s}")
+                    // How what isn't known here can start. With too much to tell apart that's any way,
+                    // and what's around it still says something.
+                    var starts: List<String> = []
+                    if self.count_at(n) * made.len() > MOST_JOINED {
+                        starts.push(String())
+                    } else {
+                        for v in self.at(n) {
+                            match v {
+                                Text(s) => {
+                                    for m in made {
+                                        next.push("{m}{s}")
+                                    }
+                                },
+                                Between(first, _) => starts.push(first.copy()),
+                                _ => starts.push(String()),
                             }
-                            continue
                         }
-                        let start = if let Between(first, _) = v { first.copy() } else { String() }
+                    }
+                    if not starts.is_empty() {
                         for end in self.ends_of(pieces, i) {
-                            self.add_between(made.map(|m| "{m}{start}"), end, to)
+                            for start in starts {
+                                self.add_between(made.map(|m| "{m}{start}"), end, to)
+                            }
                         }
-                        return
                     }
                 },
             }
@@ -2099,12 +2434,11 @@ impl Flow {
             match pieces[i] {
                 Fixed(s) => out = out.map(|o| "{s}{o}"),
                 At(n) => {
-                    let all = self.at(n)
-                    if all.len() * out.len() > MOST_JOINED {
+                    if self.count_at(n) * out.len() > MOST_JOINED {
                         return out
                     }
                     var next: List<String> = []
-                    for v in all {
+                    for v in self.at(n) {
                         match v {
                             Text(s) => {
                                 for o in out {
@@ -2123,88 +2457,109 @@ impl Flow {
 
     // The class a name finds.
     fn find_class(mut self, p: mut Program, server: Names, v: Value, from: usize, to: usize) {
-        let where_at = self.asked_at[from].copy()
+        let asker = self.asked_at[from].copy()
+        let loader = p.loader_of(asker.file)
+        let in_library = p.is_librarys(asker.file)
         match v {
             Text(text) => {
                 if text.contains("/") {
                     return
                 }
                 let name = text.replace(".", "/")
-                if let id = p.class_ids.get(name) {
+                let found = p.class_for(loader, name)
+                if let id = found {
                     if let Unknown = p.classes[usize.wrap(id)].origin {
                         if not server.has(name) {
-                            self.cannot_tell(name, server, where_at)
+                            self.cannot_tell(name, server, asker, in_library)
                             return
                         }
                         p.reflected.elsewhere.insert(id, true)
                     }
-                    self.found(mut p, id, to)
+                    self.found(mut p, id, to, asker)
                 } else if server.has(name) {
                     let id = p.class_id(name)
                     p.reflected.elsewhere.insert(id, true)
                     self.add(to, Value.Class(id))
                 } else {
-                    self.cannot_tell(name, server, where_at)
+                    self.cannot_tell(name, server, asker, in_library)
                 }
             },
             Between(start, end) => {
+                self.patterns += 1
+                if self.patterns > MOST_PATTERNS {
+                    self.find_class(mut p, server, Value.AnyText, from, to)
+                    return
+                }
                 let a = start.replace(".", "/")
                 let b = end.replace(".", "/")
-                self.by_unknown_name.insert(where_at, true)
-                var all: List<i32> = []
-                if a.len() > 3 or b.len() > 3 {
-                    for (i, c) in p.classes.enumerate() {
-                        if let Plugin(_) = c.origin {
-                            if c.name.len() > a.len() + b.len() and c.name.starts_with(a) and c.name.ends_with(b) {
-                                all.push(i32.wrap(i))
-                            }
+                self.by_unknown_name.insert(asker.where_at.copy(), in_library)
+                let says_much = a.len() > 3 or b.len() > 3
+                let all = if says_much { p.names_like(a, b, MOST_BETWEEN + 1) } else { [] }
+                if says_much and all.len() <= MOST_BETWEEN {
+                    for name in all {
+                        if let id = p.class_for(loader, name) {
+                            self.found(mut p, id, to, asker)
                         }
                     }
+                    return
                 }
-                if all.len() <= MOST_BETWEEN {
-                    for id in all {
-                        self.found(mut p, id, to)
+                // Too many to have them all, so it's those that are in the code by name.
+                for id in self.classes_in_texts(mut p, loader) {
+                    let name = shown_class(p.classes[usize.wrap(id)].name)
+                    if name.len() >= a.len() + b.len() and name.starts_with(a) and name.ends_with(b) {
+                        self.found(mut p, id, to, asker)
                     }
                 }
             },
             AnyText => {
-                self.by_unknown_name.insert(where_at, true)
-                for id in self.classes_in_texts(p) {
-                    self.found(mut p, id, to)
+                self.by_unknown_name.insert(asker.where_at.copy(), in_library)
+                for id in self.classes_in_texts(mut p, loader) {
+                    self.found(mut p, id, to, asker)
                 }
             },
             _ => {},
         }
     }
 
-    // A name that isn't known can be any text in the code that's one of the plugin's classes.
-    fn classes_in_texts(mut self, p: Program) -> List<i32> {
-        if let had = self.named {
+    // A name that isn't known can be any text in the code that's a class of the plugins' or of the
+    // libraries they came with.
+    fn classes_in_texts(mut self, p: mut Program, loader: i32) -> List<i32> {
+        if let had = self.named.find(loader) {
             return had.copy()
         }
-        var out: List<i32> = []
+        var names: List<String> = []
         for text in self.texts {
-            if text.contains("/") or not text.contains(".") {
-                continue
+            if text.contains(".") and not text.contains("/") {
+                let name = text.replace(".", "/")
+                if p.world.is_somebodys(name) {
+                    names.push(name)
+                }
             }
-            let id = p.class_ids.get(text.replace(".", "/")) else continue
-            if let Plugin(_) = p.classes[usize.wrap(id)].origin {
+        }
+        names.sort()
+        var out: List<i32> = []
+        for name in names {
+            if let id = p.class_for(loader, name) {
                 out.push(id)
             }
         }
-        out.sort()
-        self.named = some(out.copy())
+        self.named.insert(loader, out.copy())
         return out
     }
 
     // The list only has Minecraft's own classes that plugins are known to look for.
-    fn cannot_tell(mut self, name: String, server: Names, where_at: String) {
-        if (name.starts_with("net/minecraft/") or name.starts_with("org/bukkit/craftbukkit/")) and not server.gone.contains(name) and not name.contains("//") and not name.ends_with("/") {
-            self.undecided.insert(name.copy(), where_at.copy())
+    fn cannot_tell(mut self, name: String, server: Names, asker: Asker, in_library: bool) {
+        let is_open = (name.starts_with("net/minecraft/") and not server.has_all) or name.starts_with("org/bukkit/craftbukkit/")
+        if is_open and not server.gone.contains(name) and not name.contains("//") and not name.ends_with("/") {
+            self.undecided.insert(name.copy(), (asker.where_at.copy(), in_library))
         }
     }
 
-    fn found(mut self, p: mut Program, id: i32, to: usize) {
+    fn found(mut self, p: mut Program, id: i32, to: usize, asker: Asker) {
+        // The code of a library of Paper's doesn't find a plugin's class by itself.
+        if asker.by_itself and not p.finds(p.loader_of(asker.file), id) {
+            return
+        }
         self.add(to, Value.Class(id))
         if let Plugin(k) = p.classes[usize.wrap(id)].origin {
             // Finding it sets it up.
@@ -2281,6 +2636,26 @@ impl Flow {
         }
         return if found.is_empty() { object } else { found }
     }
+}
+
+// The library's classes that are behind one of its interfaces, or none if that isn't known.
+fn classes_behind(p: Program, c: i32) -> List<i32> {
+    var all: List<i32> = []
+    for (i, x) in p.classes.enumerate() {
+        let id = i32.wrap(i)
+        if x.is_interface or not p.is_a(id, c) {
+            continue
+        }
+        if let Library(_) = x.origin {
+            all.push(id)
+        } else if x.made {
+            return []
+        }
+        if all.len() > MOST_BEHIND {
+            return []
+        }
+    }
+    return all
 }
 
 // What's between the brackets of a method's signature.

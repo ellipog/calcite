@@ -556,6 +556,24 @@ fn status_code(sch: Schema, name: str) -> i32 {
     return die("gen_plugin_abi: no status `{name}`")
 }
 
+/// The minor version whose functions and events may leave IDs out: several branches add to it at once,
+/// each in a range of its own. A call to an ID that's left out answers `unsupported`. Before it's
+/// released its IDs are numbered in one row and this goes.
+const GAPS_IN: u32 = 21
+
+/// How many IDs there are up to the last of `ids`, those left out among them.
+fn slots(ids: List<u32>) -> u32 {
+    return if ids.is_empty() { 0 } else { ids[ids.len() - 1] + 1 }
+}
+
+fn fn_slots(sch: Schema) -> u32 {
+    return slots(sch.function.map(|f| f.id))
+}
+
+fn event_slots(sch: Schema) -> u32 {
+    return slots(sch.event.map(|e| e.id))
+}
+
 fn since_minor(s: String) -> u32 {
     if let (_, minor) = s.split_once(".") {
         return u32.parse(minor) ?? 0
@@ -972,6 +990,9 @@ fn validate(sch: Schema) -> List<String> {
         if f.name == "invocation" or f.name == "keep_result" or f.name == "take_kept" {
             c.wrong("{what}: `{f.name}` is the host interface's own method")
         }
+        if f.id > index and since_minor(f.since.copy()) == GAPS_IN {
+            index = f.id
+        }
         if f.id != index {
             c.wrong("{what}: id {f.id} should be {index}; ids are dense and in order")
         }
@@ -1047,6 +1068,9 @@ fn validate(sch: Schema) -> List<String> {
         c.doc(what.copy(), e.doc.copy())
         c.name(what.copy(), e.name.copy())
         c.since(what.copy(), e.since.copy(), sch)
+        if e.id > index and since_minor(e.since.copy()) == GAPS_IN {
+            index = e.id
+        }
         if e.id != index {
             c.wrong("{what}: id {e.id} should be {index}; ids are dense and in order")
         }
@@ -1232,10 +1256,11 @@ fn emit_consts(lines: mut List<String>, sch: Schema, host: bool) {
     lines.push("pub const ABI_VERSION: u32 = {hex(u64((a.major << 16) | a.minor))}")
     lines.push(String("/// The first ID `event_define` gives a plugin event."))
     lines.push("pub const PLUGIN_EVENT_BASE: u32 = {a.plugin_event_base}")
-    lines.push(String("/// How many functions the ABI has, which is also the native host table's slot count."))
-    lines.push("pub const FN_COUNT: u32 = {sch.function.len()}")
-    lines.push(String("/// How many events the ABI defines."))
-    lines.push("pub const EVENT_COUNT: u32 = {sch.event.len()}")
+    lines.push(String("/// How many functions the ABI has, which is also the native host table's slot count. IDs that"))
+    lines.push(String("/// are left out count too, and `fn_info` has none for them."))
+    lines.push("pub const FN_COUNT: u32 = {fn_slots(sch)}")
+    lines.push(String("/// How many events the ABI defines, those left out among them."))
+    lines.push("pub const EVENT_COUNT: u32 = {event_slots(sch)}")
     lines.push(String("/// How many providers the ABI defines."))
     lines.push("pub const PROVIDER_COUNT: u32 = {sch.provider.len()}")
     lines.push(String(""))
@@ -1594,7 +1619,7 @@ fn gen_host(sch: Schema) -> String {
     }
     lines.push(String("/// Whether `v` is an event this version defines or a plugin event's ID."))
     lines.push(String(#"pub fn valid_event(v: u64) -> bool {"#))
-    lines.push(String("    return v < u64(EVENT_COUNT) or (v >= u64(PLUGIN_EVENT_BASE) and v <= 0xFFFFFFFF)"))
+    lines.push(String("    return (v < u64(EVENT_COUNT) and event_info(u32.wrap(v)) != none) or (v >= u64(PLUGIN_EVENT_BASE) and v <= 0xFFFFFFFF)"))
     lines.push(String(#"}"#))
     lines.push(String(""))
     lines.push(String("/// Whether `v` is a provider this version defines."))
@@ -2233,9 +2258,9 @@ fn gen_native(sch: Schema) -> String {
     lines.push(String("/// The table's header: its version, size, function count, features and `host` pointer, in words."))
     lines.push(String("pub const TABLE_HEADER_WORDS: usize = 4"))
     lines.push(String("/// The table's words, its header and then one function pointer a slot."))
-    lines.push("pub const TABLE_WORDS: usize = {4 + sch.function.len()}")
+    lines.push("pub const TABLE_WORDS: usize = {4 + fn_slots(sch)}")
     lines.push(String("/// The table's size in bytes, its `struct_size`."))
-    lines.push("pub const TABLE_BYTES: u32 = {(4 + sch.function.len()) * 8}")
+    lines.push("pub const TABLE_BYTES: u32 = {(4 + fn_slots(sch)) * 8}")
     lines.push(String(""))
     for f in sch.function {
         let ws = fn_wires(f.copy())
@@ -2260,7 +2285,13 @@ fn gen_native(sch: Schema) -> String {
     lines.push(String("    t.push(u64(TABLE_BYTES) | (u64(FN_COUNT) << 32))"))
     lines.push(String("    t.push(features)"))
     lines.push(String("    t.push(host)"))
+    var next: u32 = 0
     for f in sch.function {
+        // The SDK answers `unsupported` for an empty slot.
+        if f.id > next {
+            lines.push("    for _ in {next}..{f.id} \{ t.push(0) \}")
+        }
+        next = f.id + 1
         var types: List<String> = [String("*u8"), String("u64")]
         for w in fn_wires(f.copy()) {
             types.push(calx_wire_type(w.kind.copy()))
@@ -2734,7 +2765,7 @@ fn gen_c_header(sch: Schema) -> String {
     lines.push("#define {cp}ABI_MAJOR {a.major}u")
     lines.push("#define {cp}ABI_MINOR {a.minor}u")
     lines.push("#define {cp}ABI_VERSION {hex(u64((a.major << 16) | a.minor))}u")
-    lines.push("#define {cp}FN_COUNT {sch.function.len()}u")
+    lines.push("#define {cp}FN_COUNT {fn_slots(sch)}u")
     lines.push("#define {cp}PLUGIN_EVENT_BASE {a.plugin_event_base}u")
     lines.push(String(""))
     for s in sch.status {
@@ -2798,7 +2829,12 @@ fn gen_c_header(sch: Schema) -> String {
     lines.push(String("    uint32_t fn_count;"))
     lines.push(String("    uint64_t features;"))
     lines.push(String("    void* host;"))
+    var next: u32 = 0
     for f in sch.function {
+        if f.id > next {
+            lines.push("    void* reserved_{next}[{f.id - next}];")
+        }
+        next = f.id + 1
         lines.push("    int32_t (*{f.name})({c_params(fn_wires(f.copy()), [String("void* host"), String("uint64_t ctx")])});")
     }
     lines.push(String(#"} CalciteHostV1;"#))

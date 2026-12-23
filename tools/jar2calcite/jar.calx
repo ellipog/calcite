@@ -2,6 +2,7 @@ module tools.jar2calcite.jar
 
 import std.yaml.{Yaml, parse}
 import std.zip.{Zip}
+import tools.jar2calcite.bytecode.{INVOKESPECIAL, LDC, decode}
 import tools.jar2calcite.classfile.{ACC_ABSTRACT, ClassFile, read_class}
 
 // Reads a jar: what it's for, its classes, and the other files in it. A jar is somebody else's
@@ -47,8 +48,19 @@ pub struct PluginInfo {
     pub commands: List<CommandInfo>
     pub needs: List<String>
     pub likes: List<String>
-    /// Libraries Paper would download.
+    /// The plugins that load after it, if they're there.
+    pub before: List<String>
+    /// Other names it goes by.
+    pub provides: List<String>
+    /// The plugins whose classes its code finds, for one with Paper's own file. One with `plugin.yml`
+    /// finds everybody's.
+    pub joins: List<String>
+    /// Whether Paper enables it before the worlds are there.
+    pub is_early: bool
+    /// Libraries Paper would download, for `libraries` or as its loader says.
     pub libraries: List<String>
+    /// The class its main class extends that isn't in the jar, or nothing.
+    pub extends_outside: String
     /// What Paper does for the plugin that Calcite doesn't, a sentence each.
     pub differences: List<String>
     /// Why the plugin can't work on Calcite at all, or nothing.
@@ -230,20 +242,14 @@ impl Jar {
             if not f.0.starts_with(SERVICES) or f.2 > MOST_DESCRIPTION {
                 continue
             }
-            let ok(bytes) = self.archive.read(f.1) else continue
-            var providers: List<String> = []
-            for line in (String.from_utf8(bytes) ?? String()).lines() {
-                let name = line[..line.find("#") ?? line.len()].trim().copy()
-                if not name.is_empty() {
-                    providers.push(name)
-                }
+            if let ok(bytes) = self.archive.read(f.1) {
+                out.push(service_in(f.0, bytes))
             }
-            out.push((f.0[SERVICES.len()..].replace(".", "/"), providers))
         }
         return out
     }
 
-    fn class(self, name: String) -> usize? {
+    pub fn class(self, name: String) -> usize? {
         return self.classes.position(|c| c.name == name)
     }
 
@@ -277,7 +283,12 @@ impl Jar {
             commands: [],
             needs: [],
             likes: [],
+            before: [],
+            provides: [],
+            joins: [],
+            is_early: false,
             libraries: [],
+            extends_outside: "",
             differences: [],
             refused: "",
         }
@@ -329,9 +340,51 @@ impl Jar {
             return
         }
         let k = self.class(name.replace(".", "/")) else fail "{info.file} names the loader {name}, which isn't in the jar"
-        if not self.does_nothing(k, "classloader") {
-            info.differences.push("its loader {name} doesn't run, so the libraries it fetches as Paper starts aren't there. What the plugin calls in them is listed as missing")
+        if self.does_nothing(k, "classloader") {
+            return
         }
+        let read = self.loader_libraries(k)
+        for l in read.libraries {
+            add(mut info.libraries, l)
+        }
+        if read.unread > 0 or read.libraries.is_empty() {
+            let what = if read.libraries.is_empty() { String("what it fetches as Paper starts can't be told from its code, so that isn't there") } else { "{read.unread} of the libraries it fetches as Paper starts can't be told from its code, so those aren't there" }
+            info.differences.push("its loader {name} doesn't run, and {what}. What the plugin calls in them is listed as missing")
+        }
+    }
+
+    // The libraries a loader asks for by a name that's written out in its code. It's the usual way: a
+    // `DefaultArtifact` of a text for each, whatever is around it.
+    fn loader_libraries(self, class: usize) -> LoaderRead {
+        var out = LoaderRead()
+        for m in self.classes[class].methods {
+            let code = m.code else continue
+            let ok(all) = decode(code.bytes) else continue
+            for (i, x) in all.enumerate() {
+                if x.op != INVOKESPECIAL {
+                    continue
+                }
+                let ok(called) = self.classes[class].member(usize.wrap(x.a)) else continue
+                if called.owner != "org/eclipse/aether/artifact/DefaultArtifact" or called.name != "<init>" {
+                    continue
+                }
+                let text = if i > 0 and all[i - 1].op == LDC and called.desc == "(Ljava/lang/String;)V" { self.text_at(class, all[i - 1].a) } else { none }
+                if let named = text {
+                    if not out.libraries.contains(named) {
+                        out.libraries.push(named)
+                    }
+                } else {
+                    out.unread += 1
+                }
+            }
+        }
+        return out
+    }
+
+    fn text_at(self, class: usize, at: i32) -> String? {
+        let ok(c) = self.classes[class].constant(usize.wrap(at)) else return none
+        let Text(t) = c else return none
+        return if let ok(text) = self.classes[class].utf8(t) { some(text) } else { none }
     }
 
     // Whether each method called `name` in the class returns at once.
@@ -379,7 +432,12 @@ impl Jar {
         var seen = Set<String>()
         while at != "org/bukkit/plugin/java/JavaPlugin" {
             let up = self.class(at) else {
-                info.refused = if at == "java/lang/Object" { "its main class {main} doesn't extend JavaPlugin" } else { "its main class {main} extends {at.replace("/", ".")}, which isn't in the jar" }
+                if at == "java/lang/Object" {
+                    info.refused = "its main class {main} doesn't extend JavaPlugin"
+                } else {
+                    // Another plugin's or a library's, which `group.calx` looks for.
+                    info.extends_outside = at
+                }
                 return
             }
             if seen.contains(at) {
@@ -392,17 +450,26 @@ impl Jar {
     }
 }
 
+/// What came of reading a loader's code: the libraries it names, and how many it asks for otherwise.
+struct LoaderRead {
+    libraries: List<String> = []
+    unread: usize = 0
+}
+
 // `load`, `provides` and `api-version`, which both files have.
 fn start_order(doc: Yaml, info: mut PluginInfo) ! String {
     let load = field(doc, "load")
     match load.to_upper_root() {
         "" | "POSTWORLD" => {},
-        "STARTUP" => info.differences.push("Paper enables it before the worlds are there (`load: STARTUP`). Calcite enables every plugin once they are, so a world is made without what it would change, such as a generator"),
+        "STARTUP" => {
+            info.is_early = true
+            info.differences.push("Paper enables it before the worlds are there (`load: STARTUP`). Calcite enables every plugin once they are, so a world is made without what it would change, such as a generator")
+        },
         _ => fail "{info.file} says `load: {short(load)}`, and Paper only takes STARTUP and POSTWORLD",
     }
-    let provides = texts(doc.get("provides"))
-    if not provides.is_empty() {
-        info.differences.push("on Paper it also goes by {names(provides)} (`provides`). Calcite knows a plugin by one name, so a plugin that needs {names(provides)} doesn't find this one")
+    info.provides = texts(doc.get("provides"))
+    if not info.provides.is_empty() {
+        info.differences.push("it also goes by {names(info.provides)} (`provides`), which only the plugins converted with it into one bundle know")
     }
     if info.api_version.is_empty() and info.file == "plugin.yml" {
         info.differences.push("it doesn't say which Minecraft it was made for (`api-version`), so Paper translates names from before 1.13 for it, such as old materials. Calcite only has today's")
@@ -418,20 +485,16 @@ fn bukkit_keys(doc: Yaml, info: mut PluginInfo) {
     info.needs = texts(doc.get("depend"))
     info.likes = texts(doc.get("softdepend"))
     starts_before(mut info, "loadbefore", texts(doc.get("loadbefore")))
-    let libraries = texts(doc.get("libraries"))
     // Paper leaves them to the plugin's loader then.
-    if is_true(doc, "paper-skip-libraries") {
-        return
+    if not is_true(doc, "paper-skip-libraries") {
+        info.libraries = texts(doc.get("libraries"))
     }
-    if not libraries.is_empty() {
-        info.differences.push("Paper downloads {names(libraries)} for it (`libraries`). They aren't in the jar, so they aren't converted, and what the plugin calls in them is listed as missing")
-    }
-    info.libraries = libraries
 }
 
 fn starts_before(info: mut PluginInfo, key: str, others: List<String>) {
     if not others.is_empty() {
-        info.differences.push("Paper starts it before {names(others)} (`{key}`). Calcite starts a plugin after those it depends on and otherwise by their IDs, so a plugin that wants this one first has to depend on it")
+        info.before = others.copy()
+        info.differences.push("Paper starts it before {names(others)} (`{key}`). So does Calcite where they're converted with it into one bundle. It starts bundles by what they depend on and otherwise by their IDs")
     }
 }
 
@@ -447,6 +510,9 @@ fn paper_keys(doc: Yaml, info: mut PluginInfo) {
                         let name = shown(k)
                         let required = is_not_false(about, "required")
                         let after = field(about, "load").to_upper_root() == "AFTER"
+                        if is_not_false(about, "join-classpath") {
+                            add(mut info.joins, name)
+                        }
                         if after {
                             add(mut later, name)
                         }
@@ -463,6 +529,7 @@ fn paper_keys(doc: Yaml, info: mut PluginInfo) {
         Seq(plugins) => {
             for about in plugins {
                 let name = field(about, "name")
+                add(mut info.joins, name)
                 if is_not_false(about, "required") {
                     add(mut info.needs, name)
                 } else {
@@ -500,8 +567,8 @@ fn add(all: mut List<String>, name: String) {
     }
 }
 
-// `A`, `A and B` or `A, B and C`.
-fn names(all: List<String>) -> String {
+/// `A`, `A and B` or `A, B and C`.
+pub fn names(all: List<String>) -> String {
     if all.len() < 2 {
         return all.join("")
     }
@@ -542,4 +609,16 @@ fn texts(v: own Yaml?) -> List<String> {
         other => out.push(shown(other)),
     }
     return out
+}
+
+/// What the file `name`, one in `META-INF/services`, says: the service, and the classes that provide it.
+pub fn service_in(name: String, bytes: own List<u8>) -> (String, List<String>) {
+    var providers: List<String> = []
+    for line in (String.from_utf8(bytes) ?? String()).lines() {
+        let provider = line[..line.find("#") ?? line.len()].trim().copy()
+        if not provider.is_empty() {
+            providers.push(provider)
+        }
+    }
+    return (name[SERVICES.len()..].replace(".", "/"), providers)
 }

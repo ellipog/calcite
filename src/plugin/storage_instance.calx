@@ -17,6 +17,7 @@ import std.crypto.{random_bytes}
 import std.fs.{make_dir_all}
 import storage.rescue.{LiveJournal, RecoveryStores, StoreFor, dimension_of}
 import storage.chunk.{join_chunk_sections}
+import storage.held.{Known}
 import storage.section_delta.{read_section_state, wire_section_revision}
 import storage.store.{DimensionStores, InstanceFactory, InstanceRead, JournalWrite, RecordKind, RevisionRead, RevisionWrite, StorageInstance, StoreId, StoreOwners, WorldId}
 import storage.world.{join}
@@ -58,6 +59,11 @@ impl StorageFactory {
     }
 }
 
+// How many milliseconds of CPU time a storage call may take in a crash recovery, unless its budget
+// is more, and so four times that on the clock: nobody is playing, and one that runs out stops the
+// server from starting (CAL-2855).
+const RECOVERY_CALL_MS: i32 = 30000
+
 pub struct PinnedRecovery {
     factory: StorageFactory?
     folder: String
@@ -70,11 +76,11 @@ pub struct PinnedRecovery {
 
 impl PinnedRecovery {
     pub fn new(factory: own StorageFactory, folder: String, world: own WorldId) -> PinnedRecovery {
-        return PinnedRecovery { factory: some(factory), folder: folder.copy(), world: some(world), owners: StoreOwners.new() }
+        return PinnedRecovery { factory: some(factory), folder: folder.copy(), world: some(world), owners: StoreOwners.for_recovery() }
     }
 
     pub fn shared(folder: String, dynamic: own Map<String, (WorldId, StorageFactory)>) -> PinnedRecovery {
-        return PinnedRecovery { factory: none, folder: folder.copy(), world: none, dynamic: dynamic, owners: StoreOwners.new() }
+        return PinnedRecovery { factory: none, folder: folder.copy(), world: none, dynamic: dynamic, owners: StoreOwners.for_recovery() }
     }
 }
 
@@ -84,13 +90,15 @@ impl RecoveryStores for PinnedRecovery {
         var stores = if let opened = self.dimensions.remove(dimension) {
             opened
         } else {
-            let (world, factory) = if let entry = self.dynamic.find(dimension) {
+            let (world, given) = if let entry = self.dynamic.find(dimension) {
                 entry.copy()
-            } else if let factory = self.factory {
-                (self.world.copy()!, try factory.in_dimension(self.folder, dimension))
+            } else if let pinned = self.factory {
+                (self.world.copy()!, try pinned.in_dimension(self.folder, dimension))
             } else {
                 return StoreFor.Anvil
             }
+            var factory = given
+            if factory.budgets.worldgen_ms < RECOVERY_CALL_MS { factory.budgets.worldgen_ms = RECOVERY_CALL_MS }
             match self.owners.open_pinned(self.folder, world, dimension, factory, LiveJournal.new("", world.to_string())) {
                 ok(opened) => opened,
                 err(refused) => fail refused.words(Locale.En),
@@ -144,6 +152,8 @@ struct ProviderInstance {
     opened: bool = false
     sections: bool = false
     callback_fault: String? = none
+    // What the last load read of its record's revision.
+    read: Known? = none
 }
 
 impl ProviderInstance {
@@ -273,7 +283,14 @@ impl StorageInstance for ProviderInstance {
     }
 
     fn load(mut self, kind: RecordKind, pos: ChunkPos) -> InstanceRead {
-        return match self.load_revision(kind, pos) {
+        let got = self.load_revision(kind, pos)
+        self.read = match got {
+            RevisionRead.Absent => some(Known { revision: none }),
+            RevisionRead.Found(revision, _) => some(Known { revision: some(revision) }),
+            RevisionRead.Sections(revision, _) => some(Known { revision: some(revision) }),
+            _ => none,
+        }
+        return match got {
             RevisionRead.Absent | RevisionRead.Found(_, none) => InstanceRead.Absent,
             RevisionRead.Found(_, some(bytes)) => InstanceRead.Present(bytes),
             RevisionRead.Sections(_, state) => InstanceRead.Present(join_chunk_sections(state)),
@@ -281,6 +298,8 @@ impl StorageInstance for ProviderInstance {
             RevisionRead.Failed(_, why) => InstanceRead.Corrupt(why),
         }
     }
+
+    fn last_revision(self) -> Known? { return self.read }
 
     fn load_revision(mut self, kind: RecordKind, pos: ChunkPos) -> RevisionRead {
         let sections = self.sections and kind == RecordKind.Chunk
@@ -306,6 +325,8 @@ impl StorageInstance for ProviderInstance {
     }
 
     fn batches(self) -> bool { return false }
+
+    fn takes_raw_sections(self) -> bool { return self.sections }
 
     fn instance_fault(self) -> String? {
         if not self.opened { return none }
@@ -334,7 +355,12 @@ impl StorageInstance for ProviderInstance {
     fn write_revision_checked(mut self, mutation: JournalWrite) -> RevisionWrite {
         let revision = mutation.provider else return RevisionWrite.Failed(String("the provider requires a synced revision"))
         let seq = self.sequence + 1
-        let request = if let entry = mutation.sections {
+        let request = if let raw = mutation.section_bytes {
+            if not self.sections { return RevisionWrite.Failed(String("the provider did not negotiate section saves")) }
+            if raw.len() > MAX_BYTES - 63 { return RevisionWrite.Failed(String("section mutation is too large")) }
+            let snapshot = if let entry = mutation.sections { entry.snapshot } else { true }
+            StorageRequest.SaveSections(mutation.pos, seq, revision.base, revision.next, snapshot, raw.copy())
+        } else if let entry = mutation.sections {
             if not self.sections { return RevisionWrite.Failed(String("the provider did not negotiate section saves")) }
             if entry.encoded_size() > MAX_BYTES - 63 { return RevisionWrite.Failed(String("section mutation is too large")) }
             let payload = match entry.encode() {

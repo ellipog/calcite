@@ -7,53 +7,60 @@ import jrt.generics.{type_parameters, type_text}
 import jrt.lang.{all_constants}
 import jrt.members.{construct, field_info, left_out, method_info, own_constructors, own_fields, own_methods}
 import jrt.meta.{types_of}
-import jrt.mirrors.{ABSTRACT, ANNOTATION, PUBLIC, STATIC, SYNTHETIC, array_depth, check_use, class_array, class_flags, class_of_type, elements, flag_words, interfaces_of, is_primitive_name, member_class, member_name, member_type, notes_of, number_of, outer_of, slashed, type_name, type_of}
+import jrt.mirrors.{ABSTRACT, ANNOTATION, FINAL, INTERFACE, PUBLIC, STATIC, SYNTHETIC, array_depth, check_use, class_array, class_flags, class_of_type, elements, flag_words, interfaces_of, is_primitive_name, member_class, member_name, member_type, notes_of, number_of, outer_of, slashed, type_name, type_of}
+import jrt.sources.{callers, class_seen, number_of_loader}
 import jrt.throwable.{init_cause}
-import jrt.vm.{Vm, absent}
+import jrt.vm.{Vm, absent, java_name}
 
 // `Class` and `Package`. A class's object keeps its number. `jrt.members` has what's in one,
 // `jrt.generics` its generic types and `jrt.annotations` its annotations.
 
 // Looking one up.
 
-/// The class called `text` as Java writes it, with dots, or none.
-pub fn class_called(vm: mut Vm, text: String) -> i32? {
+/// The class that code from the loader numbered `loader` finds by `text`, a name as Java writes it, with
+/// dots, or none.
+pub fn class_called(vm: mut Vm, loader: i32, text: String) -> i32? {
     if text.contains("/") or is_primitive_name(text) {
         return none
     }
     let wanted = text.replace(".", "/")
-    if let had = vm.find_class(wanted) {
-        return if vm.classes[usize.wrap(had)].is_known { some(had) } else { none }
+    let depth = array_depth(wanted)
+    if depth == 0 {
+        return class_seen(mut vm, loader, wanted)
     }
-    // An array nothing has made yet, of elements that are there.
-    let element = wanted[array_depth(wanted)..].copy()
-    if element.len() == wanted.len() {
-        return none
+    // An array, which nothing may have made yet, of elements that are there.
+    let element = wanted[depth..].copy()
+    if element.starts_with("L") and element.ends_with(";") {
+        let of = class_seen(mut vm, loader, element[1..element.len() - 1].copy()) else return none
+        let name = "{wanted[..depth]}L{slashed(vm, of)};"
+        return some(vm.class_named(name))
     }
-    let is_there = if element.starts_with("L") and element.ends_with(";") { class_called(mut vm, element[1..element.len() - 1].replace("/", ".")) != none } else { element.len() == 1 and "ZBSCIJFD".contains(element) }
-    return if is_there { some(vm.class_named(wanted)) } else { none }
+    return if element.len() == 1 and "ZBSCIJFD".contains(element) { some(vm.class_named(wanted)) } else { none }
 }
 
-fn found(vm: mut Vm, name: Ref) -> i32 ! Thrown {
+fn found(vm: mut Vm, loader: i32, name: Ref) -> i32 ! Thrown {
     let text = try vm.text(name)
-    let class = class_called(mut vm, text) else fail vm.raise(CLASS_NOT_FOUND_EXCEPTION, text)
+    let class = class_called(mut vm, loader, text) else fail vm.raise(CLASS_NOT_FOUND_EXCEPTION, text)
     return class
 }
 
 //@ java/lang/Class.forName(Ljava/lang/String;)Ljava/lang/Class;
 pub fn for_name(vm: mut Vm, name: Ref) -> Ref ! Thrown {
-    let class = try found(mut vm, name)
+    let loader = callers(vm)
+    let class = try found(mut vm, loader, name)
     let set_up = vm.set_up
     _ = try set_up(mut vm, class)
     return vm.class_object(class)
 }
 
 //@ java/lang/Class.forName(Ljava/lang/String;ZLjava/lang/ClassLoader;)Ljava/lang/Class;
-pub fn for_name_in(vm: mut Vm, name: Ref, set_up: bool, _loader: Ref) -> Ref ! Thrown {
+pub fn for_name_in(vm: mut Vm, name: Ref, set_up: bool, loader: Ref) -> Ref ! Thrown {
+    let from = number_of_loader(vm, loader)
+    let class = try found(mut vm, from, name)
     if set_up {
-        return try for_name(mut vm, name)
+        let ready = vm.set_up
+        _ = try ready(mut vm, class)
     }
-    let class = try found(mut vm, name)
     return vm.class_object(class)
 }
 
@@ -147,7 +154,7 @@ pub fn describe_class(vm: mut Vm, this: Ref) -> Ref ! Thrown {
 
 //@ java/lang/Class.descriptorString()Ljava/lang/String;
 pub fn descriptor_string(vm: mut Vm, this: Ref) -> Ref ! Thrown {
-    let text = type_of(slashed(vm, try number_of(vm, this)))
+    let text = type_of(java_name(slashed(vm, try number_of(vm, this))))
     return vm.new_text(text)
 }
 
@@ -666,16 +673,22 @@ pub fn get_record_components(vm: mut Vm, this: Ref) -> Ref ! Thrown {
 
 /// What its constructor throws comes as it is, unlike through `Constructor.newInstance`.
 //@ java/lang/Class.newInstance()Ljava/lang/Object;
+//~ pausable
 pub fn new_instance(vm: mut Vm, this: Ref) -> Ref ! Thrown {
     let class = try number_of(vm, this)
     let name = vm.class_name(class)
-    if class_flags(mut vm, class) & ABSTRACT != 0 {
-        fail Thrown.Ex(vm.new_object(INSTANTIATION_EXCEPTION))
-    }
-    for c in try own_constructors(mut vm, class) {
+    let flags = class_flags(mut vm, class)
+    // An interface has no constructor, and neither have an array and a primitive type, which are both
+    // abstract and final. An abstract class has, so it only fails after that.
+    let has_none = flags & INTERFACE != 0 or (flags & ABSTRACT != 0 and flags & FINAL != 0)
+    let all = if has_none { List<Ref>() } else { try own_constructors(mut vm, class) }
+    for c in all {
         if (try member_type(vm, c)) == "()V" {
             let info = try method_info(mut vm, c)
             try check_use(mut vm, c, class, info.flags)
+            if flags & ABSTRACT != 0 {
+                fail Thrown.Ex(vm.new_object(INSTANTIATION_EXCEPTION))
+            }
             return try construct(mut vm, c, info, NULL)
         }
     }

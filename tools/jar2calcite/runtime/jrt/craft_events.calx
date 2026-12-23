@@ -1,0 +1,215 @@
+module jrt.craft_events
+
+import jrt.bags.{Bag, menu_from}
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.classes.{PREPARE_ANVIL_EVENT, PREPARE_GRINDSTONE_EVENT, PREPARE_ITEM_CRAFT_EVENT, PREPARE_RESULT_EVENT, PREPARE_SMITHING_EVENT}
+import jrt.events.{new_event}
+import jrt.game.{log_thrown}
+import jrt.happenings.{Happening, Reply}
+import jrt.inventories.{stack_or_none}
+import jrt.menus.{get_viewer, is_open, number_in, set_number_in, view_now}
+import jrt.outside.{Uuid}
+import jrt.player_events.{tell}
+import jrt.players.{player_ref, uuid_of}
+import jrt.recipes.{recipe_ref}
+import jrt.slots.{KIND, MENU, OWNER, new_item}
+import jrt.stack.{Stack}
+import jrt.vm.{Vm, int}
+import std.nbt.{Tag}
+
+// What a crafting grid, an anvil and the other stations are about to make, which plugins can change,
+// and an anvil's name and costs.
+
+/// The recipe that mends two worn items with each other.
+const REPAIR: str = "minecraft:repair_item"
+
+/// The numbers of an anvil's menu.
+const COST: i32 = 0
+const TAKES: i32 = 1
+const MOST: i32 = 2
+/// Whether enchantments may go past their highest level.
+const PAST: i32 = 3
+
+/// The recipe the grid a player has open makes something by, or null. A player's own grid is 2 wide.
+pub fn recipe_in(vm: mut Vm, who: Uuid, own_grid: bool) -> Ref {
+    let slots = vm.host.bags.slots(Bag.Menu(who))
+    var grid: List<Stack?> = []
+    for i in 0usize..9 {
+        // A 2 by 2 grid sits in the corner of the 3 by 3 one.
+        let from = if not own_grid { i + 1 } else if i % 3 == 2 or i > 4 { 0usize } else { i / 3 * 2 + i % 3 + 1 }
+        grid.push(if from != 0 and from < slots.len() { slots[from].copy() } else { none })
+    }
+    let made = vm.host.bags.match_grid(grid) else return NULL
+    return recipe_known(mut vm, made.recipe, grid)
+}
+
+/// The recipe `name`, which made something of `grid`. Mending two worn items is a recipe without
+/// ingredients to the server, and one of the two items to Bukkit.
+fn recipe_known(vm: mut Vm, name: String, grid: List<Stack?>) -> Ref {
+    let read = vm.host.bags.recipe(name) else return NULL
+    var tag = read.copy()
+    if name == REPAIR {
+        var ids: List<Tag> = []
+        for there in grid {
+            if let s = there {
+                ids.push(Tag.String(s.id.copy()))
+            }
+        }
+        var m: LinkedMap<String, Tag> = LinkedMap()
+        m.insert("type", Tag.String("minecraft:crafting_shapeless"))
+        if not ids.is_empty() {
+            var made: LinkedMap<String, Tag> = LinkedMap()
+            made.insert("id", ids[0].copy())
+            made.insert("count", Tag.Int(1))
+            m.insert("result", Tag.Compound(made))
+        }
+        m.insert("ingredients", Tag.List(ids))
+        tag = Tag.Compound(m)
+    }
+    match recipe_ref(mut vm, name, tag) {
+        ok(recipe) => return recipe,
+        err(why) => {
+            log_thrown(mut vm, "ERROR", "Could not read the recipe {name}", why)
+            return NULL
+        },
+    }
+}
+
+//@on menu_result org/bukkit/event/inventory/PrepareItemCraftEvent org/bukkit/event/inventory/PrepareInventoryResultEvent com/destroystokyo/paper/event/inventory/PrepareResultEvent com/destroystokyo/paper/event/inventory/PrepareGrindstoneEvent org/bukkit/event/inventory/PrepareGrindstoneEvent org/bukkit/event/inventory/PrepareAnvilEvent org/bukkit/event/inventory/PrepareSmithingEvent
+pub fn prepared(vm: mut Vm, e: Happening, reply: mut Reply) {
+    let who = e.player(vm, "player") else return
+    let said = e.tag("info") else return
+    let info = menu_from(said, |raw: u64| vm.host.world_of(raw), |raw: u64| vm.host.uuid_of_entity(raw))
+    let player = player_ref(mut vm, who)
+    let view = view_now(mut vm, player, info)
+    if info.menu == "inventory" or info.menu == "minecraft:crafting" {
+        let event = new_event(mut vm, PREPARE_ITEM_CRAFT_EVENT, view)
+        if let name = e.text("recipe") {
+            let slots = vm.host.bags.slots(Bag.Menu(who))
+            var grid: List<Stack?> = []
+            for i in 1usize..if info.menu == "inventory" { 5usize } else { 10usize } {
+                grid.push(if i < slots.len() { slots[i].copy() } else { none })
+            }
+            let recipe = recipe_known(mut vm, name, grid)
+            vm.put_r(event, 2, recipe)
+            vm.put_i(event, 2, if name == REPAIR { 1 } else { 0 })
+        }
+        _ = tell(mut vm, event)
+        return
+    }
+    let class = match info.menu {
+        "minecraft:anvil" => PREPARE_ANVIL_EVENT,
+        "minecraft:smithing" => PREPARE_SMITHING_EVENT,
+        "minecraft:grindstone" => PREPARE_GRINDSTONE_EVENT,
+        _ => PREPARE_RESULT_EVENT,
+    }
+    let event = new_event(mut vm, class, view)
+    let before = Stack.from_nbt(e.tag("result") ?? Tag.End)
+    let item = if before.is_empty() { NULL } else { new_item(mut vm, before.copy()) }
+    vm.put_r(event, 2, item)
+    _ = tell(mut vm, event)
+    match stack_or_none(vm, vm.peek_r(event, 2)) {
+        ok(after) => {
+            let now = after ?? Stack()
+            if now != before {
+                reply.set("result", now.to_nbt() ?? Tag.End)
+            }
+        },
+        err(why) => log_thrown(mut vm, "ERROR", "Could not use a plugin's result", why),
+    }
+}
+
+// An anvil's name and costs.
+
+/// Whose menu a view or an inventory is, or `none` for one that isn't open.
+fn whose(vm: Vm, o: Ref, is_view: bool) -> Uuid? ! Thrown {
+    if is_view {
+        return some(try uuid_of(vm, try get_viewer(vm, o)))
+    }
+    if vm.peek_i(o, KIND) != MENU {
+        return none
+    }
+    return some(try uuid_of(vm, try vm.get_r(o, OWNER)))
+}
+
+//@ org/bukkit/inventory/view/AnvilView.getRenameText()Ljava/lang/String; = view
+//@ org/bukkit/inventory/AnvilInventory.getRenameText()Ljava/lang/String; = inventory
+pub fn get_rename_text(vm: mut Vm, of: str, this: Ref) -> Ref ! Thrown {
+    let who = try whose(vm, this, of == "view") else return NULL
+    let info = vm.host.bags.menu(who) else return NULL
+    let typed = info.typed else return NULL
+    return vm.new_text(typed.copy())
+}
+
+fn number(vm: mut Vm, this: Ref, is_view: bool, which: i32) -> i32 ! Thrown {
+    if is_view {
+        let n = try number_in(mut vm, this, which)
+        // What an anvil starts with, for one that isn't open yet.
+        return if n == 0 and which == MOST and not is_open(mut vm, this) { 40 } else { n }
+    }
+    let who = try whose(vm, this, false) else return if which == MOST { 40 } else { 0 }
+    return vm.host.bags.property(who, which)
+}
+
+fn set_number(vm: mut Vm, this: Ref, is_view: bool, which: i32, to: i32) ! Thrown {
+    if is_view {
+        try set_number_in(mut vm, this, which, to)
+        return
+    }
+    let who = try whose(vm, this, false) else return
+    vm.host.bags.set_property(who, which, to)
+}
+
+/// Whether enchantments may go past their highest level here.
+//@ org/bukkit/inventory/view/AnvilView.bypassesEnchantmentLevelRestriction()Z
+pub fn is_past_levels(vm: mut Vm, this: Ref) -> bool ! Thrown {
+    return (try number_in(mut vm, this, PAST)) != 0
+}
+
+//@ org/bukkit/inventory/view/AnvilView.bypassEnchantmentLevelRestriction(Z)V
+pub fn set_past_levels(vm: mut Vm, this: Ref, to: bool) ! Thrown {
+    try set_number_in(mut vm, this, PAST, int(to))
+}
+
+//@ org/bukkit/inventory/view/AnvilView.getRepairCost()I = view
+//@ org/bukkit/inventory/AnvilInventory.getRepairCost()I = inventory
+pub fn get_repair_cost(vm: mut Vm, of: str, this: Ref) -> i32 ! Thrown {
+    return try number(mut vm, this, of == "view", COST)
+}
+
+//@ org/bukkit/inventory/view/AnvilView.setRepairCost(I)V = view
+//@ org/bukkit/inventory/AnvilInventory.setRepairCost(I)V = inventory
+pub fn set_repair_cost(vm: mut Vm, of: str, this: Ref, cost: i32) ! Thrown {
+    try set_number(mut vm, this, of == "view", COST, cost)
+}
+
+//@ org/bukkit/inventory/view/AnvilView.getRepairItemCountCost()I = view
+//@ org/bukkit/inventory/AnvilInventory.getRepairCostAmount()I = inventory
+pub fn get_repair_items(vm: mut Vm, of: str, this: Ref) -> i32 ! Thrown {
+    return try number(mut vm, this, of == "view", TAKES)
+}
+
+//@ org/bukkit/inventory/view/AnvilView.setRepairItemCountCost(I)V = view
+//@ org/bukkit/inventory/AnvilInventory.setRepairCostAmount(I)V = inventory
+pub fn set_repair_items(vm: mut Vm, of: str, this: Ref, amount: i32) ! Thrown {
+    try set_number(mut vm, this, of == "view", TAKES, amount)
+}
+
+//@ org/bukkit/inventory/view/AnvilView.getMaximumRepairCost()I = view
+//@ org/bukkit/inventory/AnvilInventory.getMaximumRepairCost()I = inventory
+pub fn get_most_cost(vm: mut Vm, of: str, this: Ref) -> i32 ! Thrown {
+    return try number(mut vm, this, of == "view", MOST)
+}
+
+//@ org/bukkit/inventory/view/AnvilView.setMaximumRepairCost(I)V = view
+//@ org/bukkit/inventory/AnvilInventory.setMaximumRepairCost(I)V = inventory
+pub fn set_most_cost(vm: mut Vm, of: str, this: Ref, levels: i32) ! Thrown {
+    try set_number(mut vm, this, of == "view", MOST, levels)
+}
+
+//@ org/bukkit/inventory/CraftingInventory.getRecipe()Lorg/bukkit/inventory/Recipe;
+pub fn get_grid_recipe(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let who = try whose(vm, this, false) else return NULL
+    let info = vm.host.bags.menu(who) else return NULL
+    return recipe_in(mut vm, who, info.menu == "inventory")
+}

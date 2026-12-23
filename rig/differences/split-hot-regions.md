@@ -10,15 +10,19 @@ cases:
 **Vanilla:** The dimension ticks chunks in order using its level and block-position
 random streams. Later chunks see terrain effects from earlier chunks.
 
-**Calcite:** WHOLE keeps that behavior. With `--live-region-actors`, every 20 ticks
+**Calcite:** WHOLE keeps that behavior. With `parallel-regions` on, every 20 ticks
 the barrier weighs each region by its block-ticking chunks plus the entities in
 them. A region over 2048 is hot until it weighs under 1536. A hot region whose
 footprints (its players' simulation squares and its ticket anchors' squares)
 reach two or more cells of a fixed grid of 16 by 16 chunks is cut along that grid
 for the random-tick and precipitation wave: each cell's chunks run on their own
 worker, as a separate owner's would (see
-[split-random-ticks.md](split-random-ticks.md)). Everything else, entities,
-spawning and scheduled ticks included, still runs by region. Cells abut, so a
+[split-random-ticks.md](split-random-ticks.md)). No region is cut in a dimension
+without players in two or more of its regions
+([D2616](../../docs/decisions/D2616.md)), so a server whose players are together
+ticks as it does with the setting off. Everything else is as it is for a region that isn't cut: natural
+spawning runs by region, and entities and scheduled ticks run for the whole
+dimension in one pass. Cells abut, so a
 border chunk's grass, mycelium and dirt writes into a neighbouring cell go to
 the barrier as mail. Each such letter is made after the workers' own writes and
 their letters to the global actor, and only while the block still has the state
@@ -56,6 +60,7 @@ rows (CAL-2677).
 
 ## When mobs run on workers
 
+Mobs run on workers only in tests, which can split entity turns by region too.
 A split tick lends mobs to workers only while two or more regions each have a mob
 ready at the same moment, and then one mob from each region at a time. Mobs tick
 in the order they came into the level, with the players among them, so mobs that

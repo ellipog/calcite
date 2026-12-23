@@ -92,6 +92,20 @@ pub enum Ask {
     /// What was asked since `Seal` done, in order, each file's header read again as it's next
     /// used, as the new process may have written it since (CAL-1054).
     Unseal
+    /// How much it has left to do sent back, for the report on a stuck server (CAL-2903). It's
+    /// answered ahead of what was asked before it, and changes nothing.
+    Diag(Sender<EntityIoDiag>)
+}
+
+/// What an entity or point of interest thread has left to do (CAL-2903): what it was asked and
+/// hasn't answered, how many of that are reads, and the chunks it holds to write.
+pub struct EntityIoDiag {
+    pub queued: usize = 0
+    pub reads: usize = 0
+    pub writes: usize = 0
+    /// Of the writes, those a batch of the rescue journal's holds back till it's on the disk.
+    pub held: usize = 0
+    pub sealed: bool = false
 }
 
 /// Result of decoding an entity chunk's NBT off the server thread (CAL-898).
@@ -514,10 +528,15 @@ impl EntityIoState {
     pub fn drain_asks(mut self, asks: mut Receiver<Ask>) {
         while self.inbox.len() < 16384 {
             let next = asks.next() else break
-            if is_read_ask(next) {
-                self.inbox_reads += 1
+            match next {
+                Ask.Diag(to) => self.reply_diag(to),
+                other => {
+                    if is_read_ask(other) {
+                        self.inbox_reads += 1
+                    }
+                    self.inbox.push_last(other)
+                },
             }
-            self.inbox.push_last(next)
         }
     }
 
@@ -549,6 +568,17 @@ impl EntityIoState {
                 return 0
             },
         }
+    }
+
+    fn reply_diag(self, to: own Sender<EntityIoDiag>) {
+        var reply = to
+        reply.send(EntityIoDiag {
+            queued: self.inbox.len() + self.deferred.len() + if self.finishing != none { 1 } else { 0 },
+            reads: self.inbox_reads + self.deferred_reads,
+            writes: self.writes.len() + self.pending_encoded.len(),
+            held: self.writes.len() - self.writes.ready_len(self.gated, self.durable),
+            sealed: self.sealed,
+        })
     }
 
     fn pop_inbox(mut self) -> Ask? {
@@ -1100,6 +1130,7 @@ impl EntityIoState {
                 var reply = to
                 reply.send(List<(ChunkPos, Tag)>())
             },
+            Ask.Diag(to) => self.reply_diag(to),
             other => {
                 if is_read_ask(other) {
                     self.deferred_reads += 1
@@ -1321,10 +1352,15 @@ fn wait_backoff_or_disconnect(s: mut EntityIoState, asks: mut Receiver<Ask>) -> 
         return false
     }
     if let w = woken {
-        if is_read_ask(w) {
-            s.inbox_reads += 1
+        match w {
+            Ask.Diag(to) => s.reply_diag(to),
+            other => {
+                if is_read_ask(other) {
+                    s.inbox_reads += 1
+                }
+                s.inbox.push_last(other)
+            },
         }
-        s.inbox.push_last(w)
     }
     return true
 }
@@ -1472,6 +1508,7 @@ pub fn step_entity_io(s: mut EntityIoState, asks: mut Receiver<Ask>, wait_for_as
             reply.send(drain_ok and s.seal_good())
         },
         Ask.Unseal => {},
+        Ask.Diag(to) => s.reply_diag(to),
         Ask.Read(pos) => {
             s.read_one(pos)
             s.waker.wake()
@@ -1878,7 +1915,7 @@ fn on_io(from: List<Entry>, to: mut List<Entry>) {
 /// What the crash keeper holds to ask the entity or POI thread to write what it was handed
 /// (CAL-1044).
 pub struct EntityFlush {
-    to: Sender<Ask>
+    pub to: Sender<Ask>
 }
 
 impl EntityFlush {
@@ -1888,6 +1925,13 @@ impl EntityFlush {
     pub fn ask(mut self) -> Receiver<bool> {
         let reply = Receiver<bool>()
         self.to.send(Ask.FlushReady(reply.sender()))
+        return reply
+    }
+
+    /// Asks the thread how much it has left to do, without waiting (CAL-2903).
+    pub fn ask_diag(mut self) -> Receiver<EntityIoDiag> {
+        let reply = Receiver<EntityIoDiag>()
+        self.to.send(Ask.Diag(reply.sender()))
         return reply
     }
 }

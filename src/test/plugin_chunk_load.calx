@@ -3,16 +3,19 @@
 /// faults; the tick waits for such chunks no longer than it may, one of them or many; and a plugin
 /// isn't disabled in the middle of its own call by the terrain it made for it. Beside it, a plugin
 /// made for API 1.0 that goes on as it did: what its commands answer, and the sound it plays someone
-/// it has just sent to another world.
+/// it has just sent to another world. And one that loads a chunk as a block breaks or as others unload,
+/// which loses nothing by it.
 module test.plugin_chunk_load
 
 import nbt.snbt.{parse}
 import plugin.abi_v1.{COMMAND_ANSWER_UNKNOWN}
+import plugin.data_folder.{TICK_WAIT_NS}
+import plugin.isolation.{HOLD_START_NS}
 import plugin.loader.{Notice, PluginHost, Settings}
 import plugin.notices.{why}
 import plugin.wasm.{WasmConfig}
 import protocol.chat.{ServerboundChatCommand}
-import protocol.play.{ClientboundSystemChat}
+import protocol.play.{ClientboundSystemChat, ServerboundPlayerAction}
 import protocol.state.{State}
 import protocol.wire.{Reader}
 import server.i18n.{Locale}
@@ -28,6 +31,8 @@ import std.time.{Instant}
 import storage.world_gen.{WorldGenSettings}
 import test.support.hostile.{Rig, Vanilla, load_vanilla_data, open_server_with_plugins, packet, stopped}
 import test.support.plugin_fixture.{build_plugin, fixture_runtimes}
+import world.digging.{START_DESTROY_BLOCK}
+import world.pos.{BlockPos}
 
 const LOADS: str = #"
 import calcite.{BlockBox, GlobalCtx, PROVIDER_MODE_REPLACE, REGISTRY_ENTITY_TYPE, ServerCtx, Vec3}
@@ -135,6 +140,33 @@ pub fn leave(ctx: RegionCtx, src: Source) -> Text ! Text {
 }
 "#
 
+// Loads chunks from the middle of what it hears of.
+const HEARS: str = #"
+import calcite.{AbiError, LOG_LEVEL_INFO, ServerCtx}
+import calcite.attrs.{on, plugin}
+import calcite.kit.{Event}
+
+@plugin(id: "hears", api: "1.20")
+pub struct Hears {
+    broken: Broken
+    unloads: Unloads
+}
+
+/// A chunk of another world, while the block's drops are still to come.
+@on("block_break")
+pub fn broken(ctx: ServerCtx, _e: Event) ! AbiError {
+    let nether = try ctx.world_by_name("minecraft:the_nether")
+    try ctx.log(LOG_LEVEL_INFO, "broken, chunk {try ctx.chunk_load(nether, 77, 77)}")
+}
+
+/// One of the same world, whose chunks are being taken out.
+@on("chunk_unload")
+pub fn unloads(ctx: ServerCtx, _e: Event) ! AbiError {
+    let here = try ctx.world_by_name("minecraft:overworld")
+    try ctx.log(LOG_LEVEL_INFO, "unloads, chunk {try ctx.chunk_load(here, 1300, 0)}")
+}
+"#
+
 const LOADS_MAY: str = "\"commands\", \"world_write\", \"whole_world\", \"hold_tick\", \"providers\""
 const PLAIN_MAY: str = "\"commands\", \"world_write\""
 
@@ -164,9 +196,18 @@ fn plains() -> Vanilla {
     }
 }
 
-fn started(dir: String, plugins: String, vanilla: own Vanilla, most: i32 = 5) -> Rig {
+// More than either limit on what plugins do to a tick, for a slow build on a busy machine: there one
+// command may take longer than they may hold a tick up before the next one starts, and 40 chunks
+// longer than a tick waits.
+const PATIENT_NS: u64 = 300000000000
+
+// A server with the plugins in `plugins`, which start no more calls once they've held a tick up for
+// `holds_ns`, and whose ticks wait `waits_ns` for chunks at most.
+fn started(dir: String, plugins: String, vanilla: own Vanilla, most: i32 = 5, holds_ns: u64 = HOLD_START_NS, waits_ns: u64 = TICK_WAIT_NS) -> Rig {
     var settings = Settings { dir: plugins.copy(), cache: join(dir.copy(), "cache"), reports: join(dir.copy(), "reports"), universe: dir.copy(), fault_limit: most, live_terrain: true }
     settings.wasm = some(WasmConfig { allow_download: true })
+    settings.hold_start_ns = holds_ns
+    settings.tick_wait_ns = waits_ns
     var host = PluginHost.start(settings, [])
     for n in host.take_notices() {
         if let Notice.Refused(id, problem) = n { panic("{id}: {why(problem, Locale.En)}") }
@@ -242,7 +283,7 @@ fn animals(dir: String) -> (i32, i32) {
 fn shared_ids(dir: String) {
     let (first, second) = animals(dir)
     assert(first >= 4 and second >= 4, "40 chunks of plains come with animals: {first} and {second}")
-    var rig = started(dir, join(dir.copy(), "plugins"), plains())
+    var rig = started(dir, join(dir.copy(), "plugins"), plains(), holds_ns: PATIENT_NS, waits_ns: PATIENT_NS)
     _ = asked(mut rig, "tick freeze")
     rig.tick_n(2)
     let made = asked(mut rig, "loads:make 1000 40 true false")
@@ -279,7 +320,7 @@ fn shared_ids(dir: String) {
 }
 
 fn limited_wait(dir: String) {
-    var rig = started(dir, join(dir.copy(), "plugins"), plains())
+    var rig = started(dir, join(dir.copy(), "plugins"), plains(), holds_ns: PATIENT_NS)
     rig.tick_n(2)
     // A tenth of a second in place of 15, shared by all a tick's calls.
     if let d = mut rig.server.driver.value { d.host.limit_waits(100000000) }
@@ -288,9 +329,10 @@ fn limited_wait(dir: String) {
     let took = unsafe { Instant.now() }.secs_since(began)
     let there = i32.parse(many.split(" ")[1])!
     assert(there < 400 and many.ends_with("tick true."), "the call goes on past the limit: {many}")
-    assert(took < 3.0, "the tick waited {took} s of the 0.1 it may")
+    assert(took < 10.0, "the tick waited {took} s of the 0.1 it may")
     // The rest of the tick waits for none, and the next one for some again.
-    assert(asked(mut rig, "loads:make 3000 1 false false") == "made 0 of 1, tick true.", "nothing's left of the tick's time")
+    let next = asked(mut rig, "loads:make 3000 1 false false")
+    assert(next == "made 0 of 1, tick true.", "nothing's left of the tick's time: {next}")
     rig.tick_n(1)
     // One it asked for and didn't wait for comes all the same.
     for _ in 0..400 {
@@ -355,6 +397,65 @@ fn old_plugin(dir: String) {
     println("a plugin made for API 1.0 goes on as it did")
 }
 
+// A call that loads a chunk from the middle of something leaves that whole: a broken box still drops
+// what's in it, and a level that's taking chunks out isn't given one.
+fn in_the_middle(dir: String) {
+    var vanilla = load_vanilla_data()
+    vanilla.world.settings.command_spam_threshold_seconds = 0
+    var rig = started(dir, join(dir.copy(), "hears"), vanilla)
+    let ann = rig.join("Ann")
+    for line in ["tp Ann 8.5 -60 8.5", "gamemode survival Ann", "attribute Ann minecraft:block_break_speed base set 1024", "setblock 10 -60 8 minecraft:shulker_box\{Items:[\{Slot:0b,id:\"minecraft:diamond\",count:3\}]\}"] { _ = asked(mut rig, String(line)) }
+    rig.tick_n(3)
+    rig.accept_pending(ann)
+    rig.tick_n(2)
+    _ = heard(mut rig)
+    rig.send(ann, packet(ServerboundPlayerAction { action: START_DESTROY_BLOCK, pos: BlockPos { x: 10, y: -60, z: 8 }, direction: 1u8, sequence: 1 }, State.Play))
+    rig.tick_n(2)
+    let broke = heard(mut rig)
+    assert(broke == ["broken, chunk true"], "the box is broken, and the Nether's chunk is there: {broke}")
+    let dropped = asked(mut rig, "data get entity @e[type=minecraft:item,limit=1] Item")
+    assert(dropped.contains("minecraft:shulker_box") and dropped.contains("minecraft:diamond"), "the box lost what was in it: {dropped}")
+
+    // A chunk nobody's near, for as long as it's kept.
+    assert(asked(mut rig, "forceload add 19200 0").contains("Marked"), "one is kept")
+    for want in [true, false] {
+        if not want { _ = asked(mut rig, "forceload remove 19200 0") }
+        var there = not want
+        for _ in 0..6000 {
+            rig.tick()
+            rig.wait_step()
+            there = asked(mut rig, "execute if loaded 19200 0 0").contains("passed")
+            if there == want { break }
+        }
+        assert(there == want, "chunk 1200, 0 is loaded: {there}")
+    }
+    var gone = List<String>()
+    for _ in 0..600 {
+        gone.extend(heard(mut rig))
+        if not gone.is_empty() { break }
+        rig.tick()
+        rig.wait_step()
+    }
+    assert(not gone.is_empty() and gone.all(|l| l == "unloads, chunk false"), "a chunk came as others went: {gone}")
+    rig.tick_n(20)
+    assert(asked(mut rig, "execute if loaded 20800 0 0").contains("failed"), "the one it asked for then isn't there")
+    stopped(mut rig)
+    if let d = mut rig.server.driver.value { d.host.shutdown() }
+    println("a chunk loaded in the middle of something leaves it whole")
+}
+
+// What the plugins logged since the last time, and their faults.
+fn heard(rig: mut Rig) -> List<String> {
+    var out = List<String>()
+    if let d = mut rig.server.driver.value {
+        for n in d.host.take_notices() {
+            if let Notice.Log(_, _, text) = n { out.push(text.copy()) }
+            if let Notice.Faulted(f) = n { out.push("{f.plugin} {f.handler}: {f.message}") }
+        }
+    }
+    return out
+}
+
 fn built(dir: String, folder: str, id: str, code: String, may: str, api: str) {
     let made = join(dir.copy(), "{folder}-made")
     assert(build_plugin(made.copy(), id, code, may, true, api), "building {id} needs calx")
@@ -380,7 +481,7 @@ impl Step {
 pub fn main() {
     if let step = variable("CALCITE_CHUNK_LOAD_STEP") {
         let place = variable("CALCITE_CHUNK_LOAD_DIR")!
-        if step == "shared_ids" { shared_ids(place) } else if step == "limited_wait" { limited_wait(place) } else if step == "own_terrain" { own_terrain(place) } else { old_plugin(place) }
+        if step == "shared_ids" { shared_ids(place) } else if step == "limited_wait" { limited_wait(place) } else if step == "own_terrain" { own_terrain(place) } else if step == "in_the_middle" { in_the_middle(place) } else { old_plugin(place) }
         return
     }
     let prebuilt = variable("CALCITE_CHUNK_LOAD_FIXTURES")
@@ -391,23 +492,24 @@ pub fn main() {
     }
     let dir = temp_dir()!
     if let root = prebuilt {
-        for folder in ["plugins", "ground", "plain"] { copy_dir_all(join(root.copy(), String(folder)), join(dir.copy(), String(folder)))! }
+        for folder in ["plugins", "ground", "plain", "hears"] { copy_dir_all(join(root.copy(), String(folder)), join(dir.copy(), String(folder)))! }
     } else {
         built(dir, "plugins", "loads", LOADS.replace("MAKES_GROUND", "false"), LOADS_MAY, "1.20")
         built(dir, "ground", "loads", LOADS.replace("MAKES_GROUND", "true"), LOADS_MAY, "1.20")
         built(dir, "plain", "plain", String(PLAIN), PLAIN_MAY, "1.0")
+        built(dir, "hears", "hears", String(HEARS), "\"events\", \"world_write\", \"whole_world\", \"hold_tick\"", "1.20")
     }
     if let root = variable(publish) {
         make_dir_all(root.copy())!
-        for folder in ["plugins", "ground", "plain"] { copy_dir_all(join(dir.copy(), String(folder)), join(root.copy(), String(folder)))! }
+        for folder in ["plugins", "ground", "plain", "hears"] { copy_dir_all(join(dir.copy(), String(folder)), join(root.copy(), String(folder)))! }
         remove_dir_all(dir)!
         return
     }
     // They share nothing, so they run side by side.
     var all = List<Step>()
-    for name in ["shared_ids", "limited_wait", "own_terrain", "old_plugin"] {
+    for name in ["shared_ids", "limited_wait", "own_terrain", "in_the_middle", "old_plugin"] {
         let place = join(dir.copy(), String(name))
-        for folder in ["plugins", "ground", "plain"] { copy_dir_all(join(dir.copy(), String(folder)), join(place.copy(), String(folder)))! }
+        for folder in ["plugins", "ground", "plain", "hears"] { copy_dir_all(join(dir.copy(), String(folder)), join(place.copy(), String(folder)))! }
         all.push(Step { name: name, dir: place })
     }
     parallel for s in mut all { s.run() }

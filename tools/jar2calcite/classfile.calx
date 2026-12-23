@@ -821,6 +821,134 @@ impl ClassFile {
         let (name, desc) = try self.name_and_type(pair)
         return Member { owner: try self.class_name(class), name: name, desc: desc, on_interface: on_interface }
     }
+    /// Every class it names, in its code or a type, more than once where it's named so.
+    pub fn classes_named(self) -> List<String> {
+        var out: List<String> = []
+        for c in self.consts.value {
+            match c {
+                Class(t) => {
+                    let ok(name) = self.utf8(t) else continue
+                    if name.starts_with("[") {
+                        add_classes(mut out, name)
+                    } else {
+                        out.push(name)
+                    }
+                },
+                NameAndType(_, t) => {
+                    if let ok(desc) = self.utf8(t) {
+                        add_classes(mut out, desc)
+                    }
+                },
+                MethodType(t) => {
+                    if let ok(desc) = self.utf8(t) {
+                        add_classes(mut out, desc)
+                    }
+                },
+                _ => {},
+            }
+        }
+        add_signature(mut out, self.signature)
+        add_annotations(mut out, self.annotations)
+        for i in self.inner {
+            out.push(i.name.copy())
+            out.push(i.outer.copy())
+        }
+        if let (outer, _, desc) = self.enclosing {
+            out.push(outer.copy())
+            add_classes(mut out, desc)
+        }
+        if let all = self.components {
+            for c in all {
+                add_classes(mut out, c.desc)
+                add_signature(mut out, c.signature)
+                add_annotations(mut out, c.annotations)
+            }
+        }
+        for f in self.fields {
+            add_classes(mut out, f.desc)
+            add_signature(mut out, f.signature)
+            add_annotations(mut out, f.annotations)
+        }
+        for m in self.methods {
+            add_classes(mut out, m.desc)
+            add_signature(mut out, m.signature)
+            add_annotations(mut out, m.annotations)
+            out.extend(m.throws)
+            for one in m.param_annotations {
+                add_annotations(mut out, one)
+            }
+            if let v = m.default_value {
+                add_element(mut out, v)
+            }
+        }
+        return out
+    }
+
+    /// The same class where each class in `to` is called what that has for it. Its texts stay as they
+    /// are, though Java keeps a text and a name that are the same in one place.
+    pub fn renamed(self, to: Map<String, String>) -> ClassFile {
+        var consts = self.consts.value.copy()
+        for i in 0..consts.len() {
+            let (at, is_class) = match consts[i] {
+                Class(t) => (t, true),
+                NameAndType(_, t) => (t, false),
+                MethodType(t) => (t, false),
+                _ => continue,
+            }
+            let ok(had) = self.utf8(at) else continue
+            let now = if is_class and not had.starts_with("[") { new_name(had, to) } else { new_types(had, to) }
+            if now == had {
+                continue
+            }
+            let place = consts.len()
+            consts.push(Const.Utf8(now))
+            consts[i] = match self.consts.value[i] {
+                Class(_) => Const.Class(place),
+                NameAndType(n, _) => Const.NameAndType(n, place),
+                _ => Const.MethodType(place),
+            }
+        }
+        var c = self.copy()
+        c.name = new_name(self.name, to)
+        c.super_name = new_name(self.super_name, to)
+        c.interfaces = self.interfaces.map(|n| new_name(n, to))
+        c.consts = Shared(consts)
+        c.signature = new_signature(self.signature, to)
+        c.annotations = new_annotations(self.annotations, to)
+        c.inner = self.inner.map(|i| Inner { name: new_name(i.name, to), outer: new_name(i.outer, to), simple: i.simple.copy(), flags: i.flags })
+        if let (outer, name, desc) = self.enclosing {
+            c.enclosing = some((new_name(outer, to), name.copy(), new_types(desc, to)))
+        }
+        if let all = self.components {
+            c.components = some(all.map(|x| Component { name: x.name.copy(), desc: new_types(x.desc, to), signature: new_signature(x.signature, to), annotations: new_annotations(x.annotations, to) }))
+        }
+        for i in 0..c.fields.len() {
+            c.fields[i].desc = new_types(self.fields[i].desc, to)
+            c.fields[i].signature = new_signature(self.fields[i].signature, to)
+            c.fields[i].annotations = new_annotations(self.fields[i].annotations, to)
+        }
+        c.method_ids = Map()
+        for i in 0..c.methods.len() {
+            let desc = new_types(self.methods[i].desc, to)
+            c.method_ids.insert("{c.methods[i].name}{desc}", i)
+            c.methods[i].desc = desc
+            c.methods[i].signature = new_signature(self.methods[i].signature, to)
+            c.methods[i].annotations = new_annotations(self.methods[i].annotations, to)
+            c.methods[i].throws = self.methods[i].throws.map(|n| new_name(n, to))
+            c.methods[i].param_annotations = self.methods[i].param_annotations.map(|one| new_annotations(one, to))
+            if let v = self.methods[i].default_value {
+                c.methods[i].default_value = some(new_element(v, to))
+            }
+            if let code = mut c.methods[i].code {
+                for k in 0..code.handlers.len() {
+                    if let caught = code.handlers[k].catches.copy() {
+                        code.handlers[k].catches = some(new_name(caught, to))
+                    }
+                }
+            }
+        }
+        return c
+    }
 
     pub fn is_interface(self) -> bool {
         return self.flags & ACC_INTERFACE != 0
@@ -843,6 +971,162 @@ impl Method {
     pub fn is_abstract(self) -> bool {
         return self.flags & ACC_ABSTRACT != 0
     }
+}
+
+// Adds each class a generic type names. The name after a `.` is a member's of the class before it, which
+// is renamed with that one.
+fn add_signature(out: mut List<String>, text: String) {
+    for (from, to) in names_at(text) {
+        out.push(text[from..to].copy())
+    }
+}
+
+/// The classes a type or a signature names, by their names in bytecode, but for a member of a generic
+/// class, which goes by that one's.
+pub fn names_in(text: String) -> List<String> {
+    return names_at(text).map(|n| text[n.0..n.1].copy())
+}
+
+// Where the classes' names are in a signature, each from its first byte to the one after its last. It
+// can start with the type variables it declares, `<T:Ljava/lang/Object;L::Ljava/lang/Runnable;>`, whose
+// names can start with any letter.
+fn names_at(text: String) -> List<(usize, usize)> {
+    var out: List<(usize, usize)> = []
+    var at: usize = 0
+    if text.starts_with("<") {
+        at = 1
+        while at < text.len() and text.byte_at(at) != b'>' {
+            while at < text.len() and text.byte_at(at) != b':' {
+                at += 1
+            }
+            while at < text.len() and text.byte_at(at) == b':' {
+                at += 1
+                if at < text.len() and text.byte_at(at) != b':' {
+                    at = past_type(text, at, mut out)
+                }
+            }
+        }
+        at += 1
+    }
+    while at < text.len() {
+        at = past_type(text, at, mut out)
+    }
+    return out
+}
+
+// Goes past one type, or a bracket between two, and adds the names in it.
+fn past_type(text: String, from: usize, out: mut List<(usize, usize)>) -> usize {
+    var at = from
+    var depth = 0
+    while at < text.len() {
+        let c = text.byte_at(at)
+        at += 1
+        if c == b'L' or c == b'T' or c == b'.' {
+            let start = at
+            while at < text.len() and not (text.byte_at(at) == b';' or text.byte_at(at) == b'<' or (text.byte_at(at) == b'.' and c != b'T' and not is_number_at(text, at + 1))) {
+                at += 1
+            }
+            if c == b'L' {
+                out.push((start, at))
+            }
+        } else if c == b'<' {
+            depth += 1
+        } else if c == b'>' {
+            depth -= 1
+        } else if depth <= 0 and (c == b';' or c != b'[') {
+            return at
+        }
+    }
+    return at
+}
+
+// Whether there's only a number up to the end of the name: what sets a class apart from another's of
+// the same name (`loaders.calx`). No member of a class is called that.
+fn is_number_at(text: String, from: usize) -> bool {
+    var at = from
+    while at < text.len() and text.byte_at(at) >= b'0' and text.byte_at(at) <= b'9' {
+        at += 1
+    }
+    return at > from and at < text.len() and (text.byte_at(at) == b';' or text.byte_at(at) == b'<' or text.byte_at(at) == b'.')
+}
+
+fn new_signature(text: String, to: Map<String, String>) -> String {
+    var out = String()
+    var had: usize = 0
+    for (from, end) in names_at(text) {
+        out.push_str(text[had..from])
+        out.push_str(new_name(text[from..end].copy(), to))
+        had = end
+    }
+    out.push_str(text[had..])
+    return out
+}
+
+fn add_annotations(out: mut List<String>, all: List<Annotation>) {
+    for a in all {
+        add_classes(mut out, a.desc)
+        for (_, v) in a.values {
+            add_element(mut out, v)
+        }
+    }
+}
+
+fn add_element(out: mut List<String>, v: Element) {
+    match v {
+        EnumOf(desc, _) => add_classes(mut out, desc),
+        ClassOf(desc) => add_classes(mut out, desc),
+        Nested(a) => add_annotations(mut out, [a.copy()]),
+        Many(all) => {
+            for x in all {
+                add_element(mut out, x)
+            }
+        },
+        _ => {},
+    }
+}
+
+fn new_annotations(all: List<Annotation>, to: Map<String, String>) -> List<Annotation> {
+    return all.map(|a| Annotation { desc: new_types(a.desc, to), values: a.values.map(|v| (v.0.copy(), new_element(v.1, to))) })
+}
+
+fn new_element(v: Element, to: Map<String, String>) -> Element {
+    return match v {
+        EnumOf(desc, name) => Element.EnumOf(new_types(desc, to), name.copy()),
+        ClassOf(desc) => Element.ClassOf(new_types(desc, to)),
+        Nested(a) => Element.Nested(Annotation { desc: new_types(a.desc, to), values: a.values.map(|x| (x.0.copy(), new_element(x.1, to))) }),
+        Many(all) => Element.Many(all.map(|x| new_element(x, to))),
+        _ => v.copy(),
+    }
+}
+
+// Adds each class the type `desc` names.
+fn add_classes(out: mut List<String>, desc: String) {
+    var at: usize = 0
+    while let from = desc[at..].find("L") {
+        let end = desc[at + from..].find(";") else return
+        out.push(desc[at + from + 1..at + from + end].copy())
+        at += from + end + 1
+    }
+}
+
+fn new_name(name: String, to: Map<String, String>) -> String {
+    if let now = to.find(name) {
+        return now.copy()
+    }
+    return if name.starts_with("[") { new_types(name, to) } else { name.copy() }
+}
+
+fn new_types(desc: String, to: Map<String, String>) -> String {
+    var out = String()
+    var at: usize = 0
+    while let from = desc[at..].find("L") {
+        let end = desc[at + from..].find(";") else break
+        out.push_str(desc[at..=at + from])
+        out.push_str(new_name(desc[at + from + 1..at + from + end].copy(), to))
+        at += from + end
+    }
+    out.push_str(desc[at..])
+    return out
 }
 
 /// What a method takes and gives back, from its descriptor.

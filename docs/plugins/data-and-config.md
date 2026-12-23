@@ -136,6 +136,8 @@ A plugin written for Calcite does better with the records and config above, or w
 
 The name is 1 to 64 letters, digits, `_`, `-` and `.`, spelled as the folder is. A plugin isn't loaded if its folder is the folder of another plugin or of a plugin's sources, whatever the case of the letters. If two plugins name one folder, neither is loaded: remove one, or put `data_folder` under `deny` for one in `plugins/capabilities.toml`. With `require-trusted-plugins=true`, the operator has to grant the capability or trust the plugin.
 
+`data_folder` can also be a list, such as `["Vault", "Shop"]`, for a plugin that was several Java plugins. Each name follows the same rules, and a path then starts with its folder's name: `Vault/config.yml`. `data_folder_rename` can move a file from one folder to another. A line in the log that starts with `[Vault] ` shows that name in place of the plugin's ID, and a command can have a folder's name before it: see [commands](commands-and-permissions.md).
+
 | Call | Does |
 | --- | --- |
 | `data_folder_read(path)` | Reads a whole file, up to 16 MiB. |
@@ -154,7 +156,7 @@ They work in a region, the global instance and `NetCtx`. A path is relative to t
 | `not_found` | The file, or a folder on the way to it, isn't there. |
 | `denied` | The path leaves the folder or passes through a link, the system refuses it, the file is read-only, or it's `plugin.toml` right in the folder. |
 | `io_error` | Anything else: a full disk, a folder where a file is wanted, a folder that isn't empty, or a file over 16 MiB. |
-| `budget_exceeded` | The plugin has made 4,096 calls or moved 64 MiB in this tick, or this tick has waited 15 seconds for plugins' files and [chunks](calling-the-host.md), all plugins together. That's less where `crash-hang-seconds` is under 25. In `on_load` and `on_unload` it's 65,536 calls and 1 GiB, with no time limit as the server starts and stops. |
+| `budget_exceeded` | The plugin has made 4,096 calls or moved 64 MiB in this tick, or this tick has waited 15 seconds for plugins' files and [chunks](calling-the-host.md), all plugins together. That's less where `crash-hang-seconds` or `max-tick-time` comes to under 25 seconds. In `on_load` and `on_unload` it's 65,536 calls and 1 GiB, with no time limit as the server starts and stops. |
 
 The server waits for the disk, as Paper does, so a slow disk makes a slow tick. That time isn't charged to the plugin: it doesn't count toward its [budgets](capabilities-and-budgets.md#what-a-budget-measures), and can't make a call fault.
 

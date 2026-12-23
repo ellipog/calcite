@@ -1,11 +1,12 @@
 module tools.jar2calcite.pack
 
-import std.fs.{make_dir_all, read, read_text, remove_dir_all, remove_file, rename, temp_dir, write}
+import std.fs.{list, make_dir_all, read, read_text, remove_dir_all, remove_file, rename, temp_dir, write}
 import std.path
 import std.process.{Command}
 import std.toml.{Toml, parse as parse_toml}
 import std.zip.{Writer}
-import tools.jar2calcite.jar.{PluginInfo}
+import tools.jar2calcite.jar.{PluginInfo, names as listed}
+import tools.jar2calcite.library.{Bringer, REAL}
 import tools.jar2calcite.program.{Program}
 import tools.repo.{find_calx, root}
 
@@ -13,15 +14,18 @@ import tools.repo.{find_calx, root}
 // SDK, `calx build` for wasm32, `plugin.toml`, and the bundle.
 
 /// The version of the `calcite_v1` interface the host in `runtime/real` is written for.
-const API: str = "1.20"
+const API: str = "1.21"
 const ABI: str = "plugins/api/v1/calcite_v1.toml"
-const REAL: str = "tools/jar2calcite/runtime/real"
 
-/// The plugin as it's packed.
+/// The plugin as it's packed, which can have several of Paper's in it.
 pub struct Plan {
     pub id: String
+    pub name: String
     pub version: String
-    pub folder: String
+    /// The folder in `plugins/` each of Paper's has, in the order they load.
+    pub folders: List<String>
+    /// What it starts after if it's there.
+    pub likes: List<String>
 }
 
 /// What came of packing.
@@ -32,7 +36,8 @@ pub struct Packed {
 }
 
 /// Bukkit's events by class, each with the name of the server's that brings it, which is also the
-/// function in `real/server.calx` that takes it.
+/// function in `real/server.calx` that takes it. New ones have a `//@on` line instead, as
+/// `library.calx` says.
 fn event_names() -> List<(str, List<str>)> {
     return [
         ("org/bukkit/event/player/PlayerJoinEvent", ["player_join"]),
@@ -41,7 +46,7 @@ fn event_names() -> List<(str, List<str>)> {
         ("org/bukkit/event/player/PlayerTeleportEvent", ["player_teleport"]),
         ("org/bukkit/event/player/PlayerRespawnEvent", ["player_respawn"]),
         ("org/bukkit/event/player/AsyncPlayerChatEvent", ["player_chat"]),
-        ("org/bukkit/event/player/PlayerCommandPreprocessEvent", ["command_preprocess"]),
+
         ("org/bukkit/event/player/PlayerInteractEvent", ["player_interact_block", "player_use_item"]),
         ("org/bukkit/event/entity/EntityDamageEvent", ["entity_damage"]),
         ("org/bukkit/event/entity/EntityDamageByEntityEvent", ["entity_damage"]),
@@ -70,13 +75,38 @@ fn heard(p: Program) -> List<String> {
     return out
 }
 
-/// Bukkit's events the program listens to that the server never brings it.
+/// The library's functions that bring the program the events it listens to, by the server's event.
+fn brought(p: Program) -> SortedMap<String, List<Bringer>> {
+    var out: SortedMap<String, List<Bringer>> = SortedMap()
+    for b in p.lib.bringers {
+        if b.event.is_empty() or not p.hears(b) {
+            continue
+        }
+        if let all = mut out.find(b.event) {
+            all.push(b.copy())
+        } else {
+            out.insert(b.event.copy(), [b.copy()])
+        }
+    }
+    return out
+}
+
+/// The capabilities the program needs for what it may do in the events it hears: only one with `console`
+/// may change a command of the console's.
+pub fn asks_for(p: Program) -> List<String> {
+    let changes_commands = p.registers_by_class or p.handlers.any(|h| p.is_related(h.event, "org/bukkit/event/server/ServerCommandEvent"))
+    return if changes_commands { ["console"] } else { [] }
+}
+
+/// Bukkit's events the program listens to that nothing brings it.
 pub fn unheard(p: Program) -> List<String> {
     var out: List<String> = []
     for h in p.handlers {
         let name = p.classes[usize.wrap(h.event)].name.copy()
         let is_theirs = p.files.any(|f| f.name == name)
-        if name.starts_with("org/bukkit/") and not is_theirs and not event_names().any(|e| e.0 == name) and not out.contains(name) {
+        let is_papers = ["org/bukkit/", "io/papermc/", "com/destroystokyo/", "org/spigotmc/"].any(|s| name.starts_with(s))
+        let comes = event_names().any(|e| e.0 == name) or p.lib.bringers.any(|b| b.classes.any(|c| p.is_related(h.event, c)))
+        if is_papers and not is_theirs and not comes and not out.contains(name) {
             out.push(name)
         }
     }
@@ -84,23 +114,38 @@ pub fn unheard(p: Program) -> List<String> {
 }
 
 // The module with the plugin's exports.
-fn main_module(p: Program, folder: String) -> String {
-    let events = heard(p)
+fn main_module(p: Program, folders: List<String>) -> String {
+    var events = heard(p)
     var names: List<String> = ["CALL_KIND_EVENT"]
     var arms = String()
     for e in events {
         names.push("EVENT_{e.to_upper_root()}")
         arms.push_str("            EVENT_{e.to_upper_root()} => server.{e}(token, event),\n")
     }
+    var modules = Set<String>()
+    for (e, all) in brought(p) {
+        assert(not events.contains(e), "{e} is brought by both a `//@on` line and `event_names`")
+        events.push(e.copy())
+        names.push("EVENT_{e.to_upper_root()}")
+        for b in all {
+            modules.insert(b.module_name.copy())
+        }
+        arms.push_str("            EVENT_{e.to_upper_root()} => server.happened(token, event, [{all.filter(|b| b.replies).map(|b| "{b.module_name}.{b.name}").join(", ")}], [{all.filter(|b| not b.replies).map(|b| "{b.module_name}.{b.name}").join(", ")}]),\n")
+    }
+    var imports: List<String> = []
+    for m in modules {
+        imports.push("import jrt.{m}\n")
+    }
+    imports.sort()
     return #"
         // Generated by tools/jar2calcite.calx. Do not edit.
         import calcite.{#{names.join(", ")}}
-        import code.{make_plugin, start}
+        import code.{plugin_makers, start}
         import jrt.server
-
+        #{imports.join("")}
         @export_c("calcite_v1_on_load")
         fn calcite_v1_on_load(token: u64) -> i32 {
-            return server.load(token, start, make_plugin, "#{folder}", [#{events.map(|e| "EVENT_{e.to_upper_root()}").join(", ")}])
+            return server.load(token, start, plugin_makers(), [#{folders.map(|f| "\"{f}\"").join(", ")}], [#{events.map(|e| "EVENT_{e.to_upper_root()}").join(", ")}])
         }
 
         @export_c("calcite_v1_on_unload")
@@ -122,22 +167,38 @@ fn main_module(p: Program, folder: String) -> String {
 }
 
 /// The files that make the program one for a server, over or beside the ones for the stand-in.
-pub fn server_files(p: Program, folder: String) -> List<(String, String)> ! Error {
+pub fn server_files(p: Program, folders: List<String>) -> List<(String, String)> ! Error {
     var out: List<(String, String)> = []
     // These take the stand-in's place, so they come after it.
-    for name in ["host", "server", "wire"] {
-        let file = path.join(path.join(root(), REAL), "{name}.calx")
+    let folder = path.join(root(), REAL)
+    var names = try list(folder).context("reading {folder}")
+    names.sort()
+    for name in names {
+        let file = path.join(folder, name)
         let text = (try read_text(file).context("reading {file}")) else fail "{file} isn't UTF-8"
-        out.push(("jrt/{name}.calx", text))
+        out.push(("jrt/{name}", text))
     }
     let sdk = path.join(root(), "plugins/sdk").replace("\\", "/")
-    out.push(("main.calx", main_module(p, folder)))
+    out.push(("main.calx", main_module(p, folders)))
     out.push(("calx.toml", "[package]\nname = \"converted\"\nversion = \"1.0.0\"\n\n[dependencies]\ncalcite = \{ path = '{sdk}' \}\n"))
     return out
 }
 
-/// What the plugin is called on the server, or why it can't be one.
-pub fn plan(info: PluginInfo) -> Plan ! String {
+/// What the plugins `all` are called on the server as one bundle, or why they can't be. `called` is the
+/// bundle's own name, which only several need. `likes` is the plugins they start after that aren't in it.
+pub fn plan(all: List<PluginInfo>, called: String, likes: List<String>) -> Plan ! String {
+    var folders: List<String> = []
+    for info in all {
+        folders.push(try folder_of(info))
+    }
+    if all.len() == 1 {
+        return Plan { id: plugin_id(folders[0]), name: all[0].name.copy(), version: plugin_version(all[0].version), folders: folders, likes: likes.copy() }
+    }
+    return Plan { id: plugin_id(called), name: listed(all.map(|i| i.name.copy())), version: "1.0.0", folders: folders, likes: likes.copy() }
+}
+
+// The folder a plugin has in `plugins/`.
+fn folder_of(info: PluginInfo) -> String ! String {
     // Bukkit makes a space in a name a `_` too.
     let folder = info.name.replace(" ", "_")
     // What `data_folder_problem` and `id_problem` in src/plugin/manifest.calx refuse, but for names
@@ -146,7 +207,7 @@ pub fn plan(info: PluginInfo) -> Plan ! String {
     if not fine or folder.is_empty() or folder.len() > 62 or folder.starts_with(".") or folder.ends_with(".") {
         fail "Calcite can't give the plugin {info.name} a folder: its name is up to 62 letters, digits, spaces, `_`, `-` and `.`"
     }
-    return Plan { id: plugin_id(folder), version: plugin_version(info.version), folder: folder }
+    return folder
 }
 
 /// A plugin's ID from its name: in small letters, with `_` for what an ID can't have.
@@ -235,15 +296,15 @@ pub fn plugin_version(version: String) -> String {
 }
 
 /// Builds the program in `files` in a folder of its own in the system's temporary folder, which is
-/// gone after, however that went, and packs it as `out`.
-pub fn pack(files: List<(String, String)>, info: PluginInfo, as_plugin: Plan, out: String) -> Packed ! Error {
+/// gone after, however that went, and packs it as `out`, with the `notices` of the libraries in it.
+pub fn pack(files: List<(String, String)>, notices: List<(String, String)>, as_plugin: Plan, asks: List<String>, out: String) -> Packed ! Error {
     if let above = path.parent_dir(out) {
         if not above.is_empty() {
             try make_dir_all(above)
         }
     }
     let dir = try temp_dir()
-    match pack_in(dir, files, info, as_plugin, out) {
+    match pack_in(dir, files, notices, as_plugin, asks, out) {
         ok(made) => {
             try remove_dir_all(dir)
             return made
@@ -267,7 +328,7 @@ pub fn write_all(dir: String, files: List<(String, String)>) ! Error {
 }
 
 // `out` is there whole or not at all.
-fn pack_in(dir: String, files: List<(String, String)>, info: PluginInfo, as_plugin: Plan, out: String) -> Packed ! Error {
+fn pack_in(dir: String, files: List<(String, String)>, notices: List<(String, String)>, as_plugin: Plan, asks: List<String>, out: String) -> Packed ! Error {
     try write_all(dir, files)
     let built = try Command.new(find_calx()).args(["build", "--release", "--target", "wasm32", "main.calx", "-o", "plugin.wasm"]).dir(dir).output()
     if not built.status.success() {
@@ -279,11 +340,19 @@ fn pack_in(dir: String, files: List<(String, String)>, info: PluginInfo, as_plug
         fail "calx couldn't build the plugin:\n{said}"
     }
     let module_bytes = try read(path.join(dir, "plugin.wasm"))
-    let capabilities = try needed(module_bytes)
-    let manifest = manifest_text(info, as_plugin, capabilities)
+    var also = asks.copy()
+    // Several have a folder each, whose names their commands and their lines in the log go by too.
+    if as_plugin.folders.len() > 1 {
+        also.push("data_folder")
+    }
+    let capabilities = try needed(module_bytes, also)
+    let manifest = manifest_text(as_plugin, capabilities)
     var w = Writer.new()
     w.add("plugin.toml", manifest.to_bytes())
     w.add("plugin.wasm", module_bytes)
+    for (name, text) in notices {
+        w.add(name, text.to_bytes())
+    }
     let bundle = w.finish()
     let part = "{out}.part"
     if let err(e) = write(part, bundle) {
@@ -296,37 +365,37 @@ fn pack_in(dir: String, files: List<(String, String)>, info: PluginInfo, as_plug
     return Packed { capabilities: capabilities, module_size: module_bytes.len(), bundle_size: bundle.len() }
 }
 
-fn manifest_text(info: PluginInfo, as_plugin: Plan, capabilities: List<String>) -> String {
-    var t = "id = {Toml.Str(as_plugin.id.copy())}\nname = {Toml.Str(info.name.copy())}\nversion = {Toml.Str(as_plugin.version.copy())}\napi_version = \"{API}\"\n"
+fn manifest_text(as_plugin: Plan, capabilities: List<String>) -> String {
+    var t = "id = {Toml.Str(as_plugin.id.copy())}\nname = {Toml.Str(as_plugin.name.copy())}\nversion = {Toml.Str(as_plugin.version.copy())}\napi_version = \"{API}\"\n"
     t.push_str("capabilities = [{capabilities.map(|c| "\"{c}\"").join(", ")}]\n")
     // The two go together.
     if capabilities.any(|c| c == "data_folder") {
-        t.push_str("data_folder = {Toml.Str(as_plugin.folder.copy())}\n")
+        let folders = as_plugin.folders.map(|f| "{Toml.Str(f.copy())}")
+        t.push_str("data_folder = {if folders.len() == 1 { folders[0].copy() } else { "[{folders.join(", ")}]" }}\n")
     }
-    for (table, names) in [("dependencies", info.needs.copy()), ("soft-dependencies", info.likes.copy())] {
-        var lines: List<String> = []
-        for n in names {
-            let line = "{plugin_id(n.replace(" ", "_"))} = \"*\""
-            if not n.is_empty() and not lines.contains(line) and plugin_id(n) != as_plugin.id {
-                lines.push(line)
-            }
+    var lines: List<String> = []
+    for n in as_plugin.likes {
+        let line = "{plugin_id(n.replace(" ", "_"))} = \"*\""
+        if not n.is_empty() and not lines.contains(line) and plugin_id(n) != as_plugin.id {
+            lines.push(line)
         }
-        if not lines.is_empty() {
-            t.push_str("\n[{table}]\n{lines.join("\n")}\n")
-        }
+    }
+    if not lines.is_empty() {
+        t.push_str("\n[soft-dependencies]\n{lines.join("\n")}\n")
     }
     return t
 }
 
 /// The capabilities a module needs: those of the server's functions it can reach, which are all it
-/// imports, in the order the server lists them.
-fn needed(module_bytes: List<u8>) -> List<String> ! Error {
+/// imports, and those it needs `also`, in the order the server lists them.
+fn needed(module_bytes: List<u8>, also: List<String>) -> List<String> ! Error {
     let text = (try read_text(path.join(root(), ABI))) else fail "{ABI} isn't UTF-8"
     let abi = try parse_toml(text)
     let imports = try import_names(module_bytes)
     // One made for Paper reaches the whole server from any call, and may take longer over one than a
     // Calcite plugin does.
     var wanted: List<String> = ["whole_world", "hold_tick"]
+    wanted.extend(also)
     for f in tables(abi, "function") {
         let name = f.get("name")?.as_str() ?? ""
         if let c = f.get("capability") {

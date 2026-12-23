@@ -1,0 +1,442 @@
+module jrt.recipe_book
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.classes.{ILLEGAL_ARGUMENT_EXCEPTION, ILLEGAL_STATE_EXCEPTION, ITEM_CRAFT_RESULT, KEYED, NO_SUCH_ELEMENT_EXCEPTION, RECIPE_ITR}
+import jrt.enums_bukkit.{new_key, whole_key}
+import jrt.game.{elements, listed, need, text_list}
+import jrt.items.{item_array, stack_ref}
+import jrt.iterators.{gathered}
+import jrt.players.{uuid_of}
+import jrt.recipes.{recipe_ref, recipe_tag}
+import jrt.sets.{fixed_set}
+import jrt.slots.{set_stack, stack_of}
+import jrt.stack.{Stack}
+import jrt.vm.{Vm}
+import std.nbt.{Tag}
+
+// The server's recipes, and those in each player's book.
+
+fn name_of(vm: Vm, recipe: Ref) -> String ! Thrown {
+    return try whole_key(vm, try vm.get_r(recipe, 0))
+}
+
+//@ org/bukkit/Bukkit.addRecipe(Lorg/bukkit/inventory/Recipe;)Z
+pub fn add_recipe(vm: mut Vm, recipe: Ref) -> bool ! Thrown {
+    if recipe == NULL {
+        return false
+    }
+    // A plugin's own kind of `Recipe` says nothing of how it's made.
+    if not vm.is_a(recipe, KEYED) {
+        return false
+    }
+    let tag = try recipe_tag(mut vm, recipe)
+    let name = try name_of(vm, recipe)
+    let refused = vm.host.bags.add_recipe(name, tag) else return true
+    if refused == "there" {
+        fail vm.raise(ILLEGAL_STATE_EXCEPTION, "Duplicate recipe ignored with ID ResourceKey[minecraft:recipe / {name}]")
+    }
+    fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Can't add the recipe {name}: {refused}")
+}
+
+//@ org/bukkit/Bukkit.addRecipe(Lorg/bukkit/inventory/Recipe;Z)Z
+pub fn add_recipe_sent(vm: mut Vm, recipe: Ref, _resend: bool) -> bool ! Thrown {
+    return try add_recipe(mut vm, recipe)
+}
+
+//@ org/bukkit/Bukkit.addRecipes(Ljava/lang/Iterable;)Z
+pub fn add_recipes(vm: mut Vm, recipes: Ref) -> bool ! Thrown {
+    try vm.not_null(recipes)
+    var any = false
+    for recipe in try gathered(mut vm, recipes) {
+        if try add_recipe(mut vm, recipe) {
+            any = true
+        }
+    }
+    return any
+}
+
+//@ org/bukkit/Bukkit.removeRecipe(Lorg/bukkit/NamespacedKey;)Z
+pub fn remove_recipe(vm: mut Vm, key: Ref) -> bool ! Thrown {
+    try need(mut vm, key, "recipeKey cannot be null")
+    let name = try whole_key(vm, key)
+    return vm.host.bags.remove_recipe(name)
+}
+
+//@ org/bukkit/Bukkit.removeRecipe(Lorg/bukkit/NamespacedKey;Z)Z
+pub fn remove_recipe_sent(vm: mut Vm, key: Ref, _resend: bool) -> bool ! Thrown {
+    return try remove_recipe(mut vm, key)
+}
+
+//@ org/bukkit/Bukkit.removeRecipes(Ljava/lang/Iterable;)Z
+pub fn remove_recipes(vm: mut Vm, keys: Ref) -> bool ! Thrown {
+    try vm.not_null(keys)
+    var any = false
+    for key in try gathered(mut vm, keys) {
+        if try remove_recipe(mut vm, key) {
+            any = true
+        }
+    }
+    return any
+}
+
+//@ org/bukkit/Bukkit.clearRecipes()V
+pub fn clear_recipes(vm: mut Vm) {
+    vm.host.bags.reset_recipes(true)
+}
+
+//@ org/bukkit/Bukkit.resetRecipes()V
+pub fn reset_recipes(vm: mut Vm) {
+    vm.host.bags.reset_recipes(false)
+}
+
+/// Everyone is told of each change as it's made, so there's nothing left to send.
+//@ org/bukkit/Bukkit.updateRecipes()V
+pub fn update_recipes(_vm: Vm) {
+}
+
+fn recipe_named(vm: mut Vm, name: String) -> Ref ! Thrown {
+    let tag = vm.host.bags.recipe(name) else return NULL
+    return try recipe_ref(mut vm, name, tag)
+}
+
+//@ org/bukkit/Bukkit.getRecipe(Lorg/bukkit/NamespacedKey;)Lorg/bukkit/inventory/Recipe;
+pub fn get_recipe(vm: mut Vm, key: Ref) -> Ref ! Thrown {
+    try need(mut vm, key, "recipeKey cannot be null")
+    let name = try whole_key(vm, key)
+    return try recipe_named(mut vm, name)
+}
+
+//@ org/bukkit/Bukkit.hasRecipe(Lorg/bukkit/NamespacedKey;)Z
+pub fn has_recipe(vm: mut Vm, key: Ref) -> bool ! Thrown {
+    try need(mut vm, key, "key cannot be null")
+    let name = try whole_key(vm, key)
+    return vm.host.bags.recipe(name) != none
+}
+
+/// The ones that make the same item, whatever how many. A damage of -1 is any damage.
+//@ org/bukkit/Bukkit.getRecipesFor(Lorg/bukkit/inventory/ItemStack;)Ljava/util/List;
+pub fn get_recipes_for(vm: mut Vm, result: Ref) -> Ref ! Thrown {
+    try need(mut vm, result, "result cannot be null")
+    let wanted = try stack_of(vm, result)
+    let damage = wanted.int_part("damage") ?? 0
+    var out: List<Ref> = []
+    for name in vm.host.bags.recipe_names() {
+        let tag = vm.host.bags.recipe(name) else continue
+        // Most make something else, which the recipe says without making it.
+        let made = made_by(tag)
+        if made.id != wanted.id or (damage != -1 and (made.int_part("damage") ?? 0) != damage) {
+            continue
+        }
+        let recipe = try recipe_ref(mut vm, name, tag)
+        if recipe != NULL {
+            out.push(recipe)
+        }
+    }
+    return vm.new_list(out)
+}
+
+fn made_by(recipe: Tag) -> Stack {
+    let Compound(m) = recipe else return Stack()
+    for name in ["result", "output"] {
+        if let t = m.find(name) {
+            return Stack.from_nbt(t)
+        }
+    }
+    return Stack()
+}
+
+// Going over them.
+
+//@ org/bukkit/Bukkit.recipeIterator()Ljava/util/Iterator;
+pub fn recipe_iterator(vm: mut Vm) -> Ref {
+    let names = vm.host.bags.recipe_names()
+    let list = text_list(mut vm, names)
+    let o = vm.new_object(RECIPE_ITR)
+    vm.put_r(o, 0, list)
+    return o
+}
+
+//@ org/bukkit/craftbukkit/inventory/RecipeIterator.hasNext()Z
+pub fn has_next(vm: Vm, this: Ref) -> bool ! Thrown {
+    let list = try vm.get_r(this, 0)
+    return usize.wrap(vm.peek_i(this, 0)) < listed(vm, list).len()
+}
+
+//@ org/bukkit/craftbukkit/inventory/RecipeIterator.next()Ljava/lang/Object;
+//@ org/bukkit/craftbukkit/inventory/RecipeIterator.next()Lorg/bukkit/inventory/Recipe;
+pub fn next(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let list = try vm.get_r(this, 0)
+    let names = listed(vm, list)
+    loop {
+        let at = usize.wrap(vm.peek_i(this, 0))
+        if at >= names.len() {
+            fail vm.raise(NO_SUCH_ELEMENT_EXCEPTION, "")
+        }
+        vm.put_i(this, 0, i32.wrap(at + 1))
+        let name = try vm.text(names[at])
+        // One that was taken away since is passed over.
+        let recipe = try recipe_named(mut vm, name)
+        if recipe != NULL {
+            vm.put_r(this, 1, names[at])
+            return recipe
+        }
+    }
+}
+
+//@ org/bukkit/craftbukkit/inventory/RecipeIterator.remove()V
+pub fn remove(vm: mut Vm, this: Ref) ! Thrown {
+    let last = try vm.get_r(this, 1)
+    if last == NULL {
+        fail vm.raise(ILLEGAL_STATE_EXCEPTION, "remove comes after next")
+    }
+    let name = try vm.text(last)
+    _ = vm.host.bags.remove_recipe(name)
+    vm.put_r(this, 1, NULL)
+}
+
+// Crafting without a table.
+
+/// The grid's stacks, 9 of them.
+fn grid_of(vm: mut Vm, matrix: Ref) -> List<Stack?> ! Thrown {
+    try need(mut vm, matrix, "craftingMatrix cannot be null")
+    let count = try vm.array_length(matrix)
+    if count > 9 {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "craftingMatrix has more than 9 items")
+    }
+    var out: List<Stack?> = []
+    for i in 0..count {
+        let item = try vm.load_r(matrix, i)
+        let s = if item == NULL { Stack() } else { try stack_of(vm, item) }
+        out.push(if s.is_empty() { none } else { some(s) })
+    }
+    while out.len() < 9 {
+        out.push(none)
+    }
+    return out
+}
+
+//@ org/bukkit/Bukkit.getCraftingRecipe([Lorg/bukkit/inventory/ItemStack;Lorg/bukkit/World;)Lorg/bukkit/inventory/Recipe;
+pub fn get_crafting_recipe(vm: mut Vm, matrix: Ref, _world: Ref) -> Ref ! Thrown {
+    let grid = try grid_of(mut vm, matrix)
+    let made = vm.host.bags.match_grid(grid) else return NULL
+    return try recipe_named(mut vm, made.recipe)
+}
+
+/// Takes one of each from the matrix, as crafting it does, and gives what it makes.
+//@ org/bukkit/Bukkit.craftItem([Lorg/bukkit/inventory/ItemStack;Lorg/bukkit/World;)Lorg/bukkit/inventory/ItemStack;
+pub fn craft_item(vm: mut Vm, matrix: Ref, _world: Ref) -> Ref ! Thrown {
+    let grid = try grid_of(mut vm, matrix)
+    let made = vm.host.bags.match_grid(grid) else return stack_ref(mut vm, Tag.End)
+    let (left, _) = after_craft(grid, made.left)
+    for i in 0..try vm.array_length(matrix) {
+        let item = try vm.load_r(matrix, i)
+        let now = left[usize.wrap(i)].copy()
+        if item != NULL {
+            try set_stack(mut vm, item, now ?? Stack())
+        } else if let s = now {
+            let put = stack_ref(mut vm, s.to_nbt() ?? Tag.End)
+            try vm.store_r(matrix, i, put)
+        }
+    }
+    return stack_ref(mut vm, made.result.to_nbt() ?? Tag.End)
+}
+
+/// The grid once it's crafted: one less of each, with what that leaves, and what has no room there.
+fn after_craft(grid: List<Stack?>, left: Map<i32, Stack>) -> (List<Stack?>, List<Stack>) {
+    var out: List<Stack?> = []
+    var over: List<Stack> = []
+    for i in 0..grid.len() {
+        var now: Stack? = none
+        if let s = grid[i] {
+            if s.count > 1 {
+                var fewer = s.copy()
+                fewer.count -= 1
+                now = some(fewer)
+            }
+        }
+        if let rest = left.find(i32.wrap(i)) {
+            var put = rest.copy()
+            var fits = true
+            if let s = now {
+                fits = s.is_like(rest)
+                put.count += s.count
+            }
+            if fits {
+                now = some(put)
+            } else {
+                over.push(rest.copy())
+            }
+        }
+        out.push(now)
+    }
+    return (out, over)
+}
+
+//@ org/bukkit/Bukkit.craftItemResult([Lorg/bukkit/inventory/ItemStack;Lorg/bukkit/World;)Lorg/bukkit/inventory/ItemCraftResult;
+pub fn craft_item_result(vm: mut Vm, matrix: Ref, _world: Ref) -> Ref ! Thrown {
+    let grid = try grid_of(mut vm, matrix)
+    let made = vm.host.bags.match_grid(grid)
+    let (kept, over) = if let m = made { after_craft(grid, m.left) } else { (grid.copy(), []) }
+    let o = vm.new_object(ITEM_CRAFT_RESULT)
+    let item = stack_ref(mut vm, if let m = made { m.result.to_nbt() ?? Tag.End } else { Tag.End })
+    vm.put_r(o, 0, item)
+    var all: List<Ref> = []
+    for s in kept {
+        all.push(if let there = s { stack_ref(mut vm, there.to_nbt() ?? Tag.End) } else { NULL })
+    }
+    let array = item_array(mut vm, all)
+    vm.put_r(o, 1, array)
+    var rest: List<Ref> = []
+    for s in over {
+        rest.push(stack_ref(mut vm, s.to_nbt() ?? Tag.End))
+    }
+    let list = vm.new_list(rest)
+    vm.put_r(o, 2, list)
+    return o
+}
+
+//@ org/bukkit/inventory/ItemCraftResult.getResult()Lorg/bukkit/inventory/ItemStack;
+pub fn result_item(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, 0)
+}
+
+//@ org/bukkit/inventory/ItemCraftResult.getResultingMatrix()[Lorg/bukkit/inventory/ItemStack;
+pub fn result_matrix(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, 1)
+}
+
+//@ org/bukkit/inventory/ItemCraftResult.getOverflowItems()Ljava/util/List;
+pub fn result_overflow(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, 2)
+}
+
+// The same on `Server`.
+
+//@ org/bukkit/Server.addRecipe(Lorg/bukkit/inventory/Recipe;)Z
+pub fn server_add_recipe(vm: mut Vm, _this: Ref, recipe: Ref) -> bool ! Thrown {
+    return try add_recipe(mut vm, recipe)
+}
+
+//@ org/bukkit/Server.addRecipe(Lorg/bukkit/inventory/Recipe;Z)Z
+pub fn server_add_recipe_sent(vm: mut Vm, _this: Ref, recipe: Ref, _resend: bool) -> bool ! Thrown {
+    return try add_recipe(mut vm, recipe)
+}
+
+//@ org/bukkit/Server.addRecipes(Ljava/lang/Iterable;)Z
+pub fn server_add_recipes(vm: mut Vm, _this: Ref, recipes: Ref) -> bool ! Thrown {
+    return try add_recipes(mut vm, recipes)
+}
+
+//@ org/bukkit/Server.removeRecipe(Lorg/bukkit/NamespacedKey;)Z
+pub fn server_remove_recipe(vm: mut Vm, _this: Ref, key: Ref) -> bool ! Thrown {
+    return try remove_recipe(mut vm, key)
+}
+
+//@ org/bukkit/Server.removeRecipe(Lorg/bukkit/NamespacedKey;Z)Z
+pub fn server_remove_recipe_sent(vm: mut Vm, _this: Ref, key: Ref, _resend: bool) -> bool ! Thrown {
+    return try remove_recipe(mut vm, key)
+}
+
+//@ org/bukkit/Server.removeRecipes(Ljava/lang/Iterable;)Z
+pub fn server_remove_recipes(vm: mut Vm, _this: Ref, keys: Ref) -> bool ! Thrown {
+    return try remove_recipes(mut vm, keys)
+}
+
+//@ org/bukkit/Server.clearRecipes()V
+pub fn server_clear_recipes(vm: mut Vm, _this: Ref) {
+    clear_recipes(mut vm)
+}
+
+//@ org/bukkit/Server.resetRecipes()V
+pub fn server_reset_recipes(vm: mut Vm, _this: Ref) {
+    reset_recipes(mut vm)
+}
+
+//@ org/bukkit/Server.updateRecipes()V
+pub fn server_update_recipes(_vm: Vm, _this: Ref) {
+}
+
+//@ org/bukkit/Server.getRecipe(Lorg/bukkit/NamespacedKey;)Lorg/bukkit/inventory/Recipe;
+pub fn server_get_recipe(vm: mut Vm, _this: Ref, key: Ref) -> Ref ! Thrown {
+    return try get_recipe(mut vm, key)
+}
+
+//@ org/bukkit/Server.hasRecipe(Lorg/bukkit/NamespacedKey;)Z
+pub fn server_has_recipe(vm: mut Vm, _this: Ref, key: Ref) -> bool ! Thrown {
+    return try has_recipe(mut vm, key)
+}
+
+//@ org/bukkit/Server.getRecipesFor(Lorg/bukkit/inventory/ItemStack;)Ljava/util/List;
+pub fn server_get_recipes_for(vm: mut Vm, _this: Ref, result: Ref) -> Ref ! Thrown {
+    return try get_recipes_for(mut vm, result)
+}
+
+//@ org/bukkit/Server.recipeIterator()Ljava/util/Iterator;
+pub fn server_recipe_iterator(vm: mut Vm, _this: Ref) -> Ref {
+    return recipe_iterator(mut vm)
+}
+
+//@ org/bukkit/Server.getCraftingRecipe([Lorg/bukkit/inventory/ItemStack;Lorg/bukkit/World;)Lorg/bukkit/inventory/Recipe;
+pub fn server_get_crafting_recipe(vm: mut Vm, _this: Ref, matrix: Ref, world: Ref) -> Ref ! Thrown {
+    return try get_crafting_recipe(mut vm, matrix, world)
+}
+
+//@ org/bukkit/Server.craftItem([Lorg/bukkit/inventory/ItemStack;Lorg/bukkit/World;)Lorg/bukkit/inventory/ItemStack;
+pub fn server_craft_item(vm: mut Vm, _this: Ref, matrix: Ref, world: Ref) -> Ref ! Thrown {
+    return try craft_item(mut vm, matrix, world)
+}
+
+//@ org/bukkit/Server.craftItemResult([Lorg/bukkit/inventory/ItemStack;Lorg/bukkit/World;)Lorg/bukkit/inventory/ItemCraftResult;
+pub fn server_craft_item_result(vm: mut Vm, _this: Ref, matrix: Ref, world: Ref) -> Ref ! Thrown {
+    return try craft_item_result(mut vm, matrix, world)
+}
+
+// The recipes in a player's book.
+
+fn learn(vm: mut Vm, this: Ref, keys: List<Ref>, put_in: bool) -> i32 ! Thrown {
+    let who = try uuid_of(vm, this)
+    var names: List<String> = []
+    for key in keys {
+        names.push(try whole_key(vm, key))
+    }
+    return vm.host.bags.learn_recipes(who, names, put_in)
+}
+
+//@ org/bukkit/entity/HumanEntity.discoverRecipe(Lorg/bukkit/NamespacedKey;)Z
+pub fn discover_recipe(vm: mut Vm, this: Ref, key: Ref) -> bool ! Thrown {
+    return try learn(mut vm, this, [key], true) != 0
+}
+
+//@ org/bukkit/entity/HumanEntity.discoverRecipes(Ljava/util/Collection;)I
+pub fn discover_recipes(vm: mut Vm, this: Ref, keys: Ref) -> i32 ! Thrown {
+    let all = try elements(mut vm, keys)
+    return try learn(mut vm, this, all, true)
+}
+
+//@ org/bukkit/entity/HumanEntity.undiscoverRecipe(Lorg/bukkit/NamespacedKey;)Z
+pub fn undiscover_recipe(vm: mut Vm, this: Ref, key: Ref) -> bool ! Thrown {
+    return try learn(mut vm, this, [key], false) != 0
+}
+
+//@ org/bukkit/entity/HumanEntity.undiscoverRecipes(Ljava/util/Collection;)I
+pub fn undiscover_recipes(vm: mut Vm, this: Ref, keys: Ref) -> i32 ! Thrown {
+    let all = try elements(mut vm, keys)
+    return try learn(mut vm, this, all, false)
+}
+
+//@ org/bukkit/entity/HumanEntity.hasDiscoveredRecipe(Lorg/bukkit/NamespacedKey;)Z
+pub fn has_discovered(vm: Vm, this: Ref, key: Ref) -> bool ! Thrown {
+    let name = try whole_key(vm, key)
+    return vm.host.bags.known_recipes(try uuid_of(vm, this)).contains(name)
+}
+
+//@ org/bukkit/entity/HumanEntity.getDiscoveredRecipes()Ljava/util/Set;
+pub fn get_discovered(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let who = try uuid_of(vm, this)
+    var out: List<Ref> = []
+    for name in vm.host.bags.known_recipes(who) {
+        let (namespace, path) = name.split_once(":") else continue
+        out.push(new_key(mut vm, namespace, path))
+    }
+    return try fixed_set(mut vm, out, true)
+}

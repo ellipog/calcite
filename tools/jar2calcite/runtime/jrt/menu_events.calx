@@ -1,0 +1,242 @@
+module jrt.menu_events
+
+import jrt.bags.{Bag, MenuInfo, menu_from}
+import jrt.base.{NULL, Ref}
+import jrt.classes.{CLICK_TYPE, CRAFT_ITEM_EVENT, DRAG_TYPE, INVENTORY_ACTION, INVENTORY_CLICK_EVENT, INVENTORY_CREATIVE_EVENT, INVENTORY_DRAG_EVENT, INVENTORY_OPEN_EVENT, LINKED_HASH_MAP, SLOT_TYPE, SMITH_ITEM_EVENT}
+import jrt.clicks.{Clicked, fill_click, is_bundle, room_in}
+import jrt.craft_events.{recipe_in}
+import jrt.enums_bukkit.{known}
+import jrt.events.{new_event}
+import jrt.game.{json_of, log_thrown}
+import jrt.happenings.{Happening, Reply}
+import jrt.inventories.{stack_or_none}
+import jrt.items.{most_of}
+import jrt.menus.{closed, count_last, get_top, known_view, local_slot, slot_type_of, stack_at, tell_closed, type_of, view_now}
+import jrt.object.{box_int, new_table, table_put}
+import jrt.outside.{Uuid}
+import jrt.player_events.{tell}
+import jrt.players.{player_ref}
+import jrt.slots.{new_item}
+import jrt.stack.{Stack}
+
+import jrt.vm.{Vm}
+import std.nbt.{Tag}
+
+// The server's events about menus as Bukkit's: opening, closing, clicking and dragging. A menu the
+// plugin opened or closed itself told its listeners in the middle of that call, so here it's let go
+// by: its view is in the list already, or isn't any more.
+
+const SWAP: i32 = 2
+const QUICK_CRAFT: i32 = 5
+const OFF_HAND: i32 = 40
+
+/// What an event says of its menu, or `none` where it says nothing, as of a virtual one.
+fn info_of(vm: Vm, e: Happening) -> MenuInfo? {
+    let info = e.tag("info") else return none
+    return some(menu_from(info, |raw: u64| vm.host.world_of(raw), |raw: u64| vm.host.uuid_of_entity(raw)))
+}
+
+// The player an event is about and the menu they have open, as a view.
+fn view_in(vm: mut Vm, e: Happening) -> (Uuid, Ref, Ref)? {
+    let who = e.player(vm, "player") else return none
+    let info = vm.host.bags.menu(who) else return none
+    let player = player_ref(mut vm, who)
+    let view = view_now(mut vm, player, info)
+    return some((who, player, view))
+}
+
+//@on container_open org/bukkit/event/inventory/InventoryOpenEvent org/bukkit/event/inventory/InventoryCloseEvent
+pub fn opened(vm: mut Vm, e: Happening, reply: mut Reply) {
+    let info = info_of(vm, e) else return
+    let who = e.player(vm, "player") else return
+    let player = player_ref(mut vm, who)
+    if known_view(mut vm, player, info.number) != NULL {
+        return
+    }
+    let view = view_now(mut vm, player, info)
+    let event = new_event(mut vm, INVENTORY_OPEN_EVENT, view)
+    if tell(mut vm, event) {
+        closed(mut vm, view)
+        reply.cancel()
+        return
+    }
+    let title = vm.peek_r(event, 2)
+    if title != NULL {
+        if let ok(json) = json_of(vm, title) {
+            reply.set_json("title", json)
+        }
+    }
+}
+
+// What a player put in a plugin's own inventory is the plugin's again as it's closed, so one that opens
+// any hears of it, whatever it listens to.
+//@on container_close org/bukkit/event/inventory/InventoryCloseEvent org/bukkit/event/inventory/InventoryOpenEvent org/bukkit/event/inventory/InventoryClickEvent org/bukkit/event/inventory/InventoryDragEvent +openInventory +open +openMerchant
+pub fn closed_by(vm: mut Vm, e: Happening) {
+    let info = info_of(vm, e) else return
+    let who = e.player(vm, "player") else return
+    let player = player_ref(mut vm, who)
+    var view = known_view(mut vm, player, info.number)
+    let reason = e.text("reason") ?? "unknown"
+    if view == NULL {
+        // One the plugin closed. Any other was open before the plugin started.
+        if reason == "plugin" {
+            return
+        }
+        view = view_now(mut vm, player, info)
+    }
+    count_last(mut vm, view, info)
+    // Paper's words for a player who left and one who went to another world.
+    let why = match reason {
+        "disconnect" => String("CANT_USE"),
+        "teleport" => String("UNLOADED"),
+        other => other.to_upper_root(),
+    }
+    tell_closed(mut vm, view, why)
+    closed(mut vm, view)
+}
+
+/// A player closed their own inventory, for which Bukkit has the same event.
+//@on inventory_close org/bukkit/event/inventory/InventoryCloseEvent
+pub fn closed_own(vm: mut Vm, e: Happening) {
+    let (_, _, view) = view_in(mut vm, e) else return
+    tell_closed(mut vm, view, "PLAYER")
+}
+
+/// The class a click's event has: taking what a grid or a smithing table made has its own, and the
+/// grid's recipe with it.
+fn taking(vm: mut Vm, who: Uuid, view: Ref, c: Clicked) -> (i32, Ref) {
+    if c.there.is_empty() {
+        return (INVENTORY_CLICK_EVENT, NULL)
+    }
+    let kind = if let ok(top) = get_top(vm, view) { type_of(vm, top) } else { String() }
+    if kind == "SMITHING" and c.slot == 3 {
+        return (SMITH_ITEM_EVENT, NULL)
+    }
+    if c.slot != 0 or (kind != "WORKBENCH" and kind != "CRAFTING") {
+        return (INVENTORY_CLICK_EVENT, NULL)
+    }
+    let recipe = recipe_in(mut vm, who, kind == "CRAFTING")
+    // One a plugin put there with no recipe behind it is an ordinary click.
+    return if recipe == NULL { (INVENTORY_CLICK_EVENT, NULL) } else { (CRAFT_ITEM_EVENT, recipe) }
+}
+
+//@on inventory_click org/bukkit/event/inventory/InventoryClickEvent org/bukkit/event/inventory/CraftItemEvent org/bukkit/event/inventory/SmithItemEvent
+pub fn clicked(vm: mut Vm, e: Happening, reply: mut Reply) {
+    let kind = e.int("action") ?? 0
+    // Each step of a drag comes as a click too, and the whole of it as `menu_drag`.
+    if kind == QUICK_CRAFT {
+        return
+    }
+    let (who, _, view) = view_in(mut vm, e) else return
+    let slot = e.int("slot") ?? -1
+    var c = Clicked { kind: kind, button: e.int("button") ?? 0, slot: slot, accepts: e.flag("accepts"), gives: e.flag("gives"), most: e.int("most") ?? 0 }
+    if let held = e.tag("carried") {
+        c.held = Stack.from_nbt(held)
+    }
+    if slot >= 0 {
+        if let ok(there) = stack_at(mut vm, view, slot) {
+            c.there = there
+        }
+        c.stack_size = most_of(mut vm, c.there)
+    }
+    if kind == SWAP and (c.button == OFF_HAND or (c.button >= 0 and c.button < 9)) {
+        c.other = vm.host.bags.slot(Bag.Player(who), c.button) ?? Stack()
+    }
+    c.creative = vm.host.game_mode(who) == 1
+    if is_bundle(c.there) {
+        c.room = room_in(mut vm, c.there, c.held)
+    } else if is_bundle(c.held) {
+        c.room = room_in(mut vm, c.held, c.there)
+    }
+    let (class, recipe) = taking(mut vm, who, view, c)
+    let event = new_event(mut vm, class, view)
+    if class == CRAFT_ITEM_EVENT {
+        vm.put_r(event, 5, recipe)
+    }
+    if let err(why) = fill_click(mut vm, event, c) {
+        log_thrown(mut vm, "ERROR", "Could not pass event InventoryClickEvent", why)
+        return
+    }
+    if tell(mut vm, event) {
+        reply.cancel()
+    }
+}
+
+//@on menu_drag org/bukkit/event/inventory/InventoryDragEvent
+pub fn dragged(vm: mut Vm, e: Happening, reply: mut Reply) {
+    let (_, _, view) = view_in(mut vm, e) else return
+    let event = new_event(mut vm, INVENTORY_DRAG_EVENT, view)
+    let kind = known(mut vm, DRAG_TYPE, if e.int("kind") == some(1) { "SINGLE" } else { "EVEN" })
+    vm.put_r(event, 2, kind)
+    let left = item_in(mut vm, e.tag("left"))
+    vm.put_r(event, 3, left)
+    let was = item_in(mut vm, e.tag("carried"))
+    vm.put_r(event, 4, was)
+    let items = new_table(mut vm, LINKED_HASH_MAP, true)
+    if let Compound(all) = e.tag("slots") ?? Tag.End {
+        var slots: List<(i32, Stack)> = []
+        for (name, stack) in all {
+            slots.push((i32.parse(name) ?? -1, Stack.from_nbt(stack)))
+        }
+        slots.sort_by(|a, b| a.0.cmp(b.0))
+        for (slot, stack) in slots {
+            let item = new_item(mut vm, stack.copy())
+            let key = box_int(mut vm, slot)
+            if let err(why) = table_put(mut vm, items, key, item) {
+                log_thrown(mut vm, "ERROR", "Could not pass event InventoryDragEvent", why)
+                return
+            }
+        }
+    }
+    vm.put_r(event, 5, items)
+    let before = left_on(vm, event)
+    if tell(mut vm, event) {
+        reply.cancel()
+        return
+    }
+    let now = left_on(vm, event)
+    if now != before {
+        reply.set("left", now.to_nbt() ?? Tag.End)
+    }
+}
+
+// An item as a field has it, or null for none.
+fn item_in(vm: mut Vm, tag: Tag?) -> Ref {
+    let given = tag else return NULL
+    let s = Stack.from_nbt(given)
+    return if s.is_empty() { NULL } else { new_item(mut vm, s) }
+}
+
+// What a drag leaves on the cursor.
+fn left_on(vm: Vm, event: Ref) -> Stack {
+    return if let ok(s) = stack_or_none(vm, vm.peek_r(event, 3)) { s ?? Stack() } else { Stack() }
+}
+
+//@on creative_slot org/bukkit/event/inventory/InventoryCreativeEvent org/bukkit/event/inventory/InventoryClickEvent
+pub fn placed_in_creative(vm: mut Vm, e: Happening, reply: mut Reply) {
+    let (_, _, view) = view_in(mut vm, e) else return
+    let raw = e.int("slot") ?? -1
+    let event = new_event(mut vm, INVENTORY_CREATIVE_EVENT, view)
+    let slot = if let ok(n) = local_slot(vm, view, raw) { n } else { raw }
+    let kind = if let ok(name) = slot_type_of(vm, view, raw) { name } else { "CONTAINER" }
+    let slot_kind = known(mut vm, SLOT_TYPE, kind)
+    vm.put_r(event, 2, slot_kind)
+    let click = known(mut vm, CLICK_TYPE, "CREATIVE")
+    vm.put_r(event, 3, click)
+    let action = known(mut vm, INVENTORY_ACTION, "PLACE_ALL")
+    vm.put_r(event, 4, action)
+    let given = Stack.from_nbt(e.tag("item") ?? Tag.End)
+    let item = new_item(mut vm, given.copy())
+    vm.put_r(event, 5, item)
+    vm.put_i(event, 3, raw)
+    vm.put_i(event, 4, slot)
+    vm.put_i(event, 5, -1)
+    if tell(mut vm, event) {
+        reply.cancel()
+        return
+    }
+    let now = if let ok(s) = stack_or_none(vm, vm.peek_r(event, 5)) { s ?? Stack() } else { given.copy() }
+    if now != given {
+        reply.set("item", now.to_nbt() ?? Tag.End)
+    }
+}

@@ -37,7 +37,7 @@ A plugin that asks for a capability it isn't granted still loads. The console na
 | Call | Budget |
 |---|---|
 | Most calls in a tick: events, commands, tasks | The tick budget, 10 ms by default, shared by the plugin's calls in the tick. Each call gets what the tick has left of it. |
-| The same calls of a plugin with [`hold_tick`](#plugins-that-may-be-slow), and those for what a client sent | 5 s, or a fifth of `crash-hang-seconds` where that's less |
+| The same calls of a plugin with [`hold_tick`](#plugins-that-may-be-slow), and those for what a client sent | 5 s, or a fifth of `crash-hang-seconds` or `max-tick-time` where that's less |
 | A call for what a client sent, such as a `"player_move"` handler, or a management client's call of a plugin's [RPC method](services.md#management-rpc-methods) | The tick budget for each call, with each client's calls held to a share of one more tick budget ([floods](events.md#floods)) |
 | A world generation stage | The worldgen budget, 500 ms by default, for each chunk stage |
 | A raw network hook's call for a packet the server sends | The tick budget, shared by the plugin's calls for packets the server sends in the tick, apart from its other calls ([raw packets](raw-packets.md#budget)) |
@@ -92,7 +92,16 @@ A call faults when:
 - it runs out of fuel or past its budget,
 - its `on_call` returns a negative status, except a service's or a handler's for another plugin's event, whose status goes back to its caller.
 
-All but a negative status write `crash-reports/plugin-<time>-<id>.txt`, laid out as vanilla's crash reports are. After a panic, a trap or a call stopped over its budget, a WebAssembly plugin's instance refuses every later call, which faults, until the plugin is reloaded, though its worldgen stages get a fresh instance. A native plugin's next call runs as usual.
+All but a negative status write `crash-reports/plugin-<time>-<id>.txt`, laid out as vanilla's crash reports are.
+
+A fault costs a plugin that one call, and its next call runs as usual. After a panic, a trap or a call stopped over its budget, a WebAssembly plugin gets a new instance for it:
+
+- What the host keeps stays: the plugin's records, tasks, handlers, commands, claims, services and handles, and whatever it's waiting for, such as a file.
+- What the module kept in its own memory between calls is gone. A Calx plugin keeps something there only if it uses `Global` from `std.memory`, which is then empty. In a C or Rust plugin every static goes back to its first value, and `on_load` doesn't run again to set it. Keep what has to last in a [record](data-and-config.md), and have the code that needs a cached value read it again when it isn't there. `on_unload` runs in the new instance too, so one that saves statics has to check first that they were loaded, or it writes their first values over the record.
+
+A plugin that asks for [`hold_tick`](#plugins-that-may-be-slow) isn't given a new instance after a fault. One converted from Java has everything it knows in that memory, so in a new instance it would do nothing and report no fault. Its later calls fault instead, until you reload it or the fault limit disables it.
+
+A plugin that [stores worlds](STORAGE.md) does so in an instance apart from its other calls. A fault in a storage call closes that instance, native or WebAssembly, and the server opens a new one.
 
 When a protocol translator faults on a frame, the line in the log and the report also say what it was working on: the packet, the player and the size of the packet's body, such as `in play/minecraft:container_set_content to Steve, 214312 bytes`. A packet from an older client is given by its number in that client's protocol.
 
@@ -100,7 +109,7 @@ After `plugin-fault-limit` faults (5 by default) within `plugin-fault-window-sec
 
 Set `plugin-fault-limit=0` to never disable a plugin for its faults, for example a translator that every player on an older version depends on. For one plugin, set `fault-limit` (0 to 1000) under `[plugins.<id>]` in `plugins/capabilities.toml`. It takes the place of the server's limit for that plugin.
 
-With a limit of 0, a call that faults is still stopped, and a client whose frame a translator faulted on is still disconnected. In each window, only the first 5 faults get a line in the log and a crash report. One line then says how many more there were. A WebAssembly plugin that has stopped answering after a panic keeps faulting until it's reloaded.
+With a limit of 0, a call that faults is still stopped, and a client whose frame a translator faulted on is still disconnected. In each window, only the first 5 faults get a line in the log and a crash report. One line then says how many more there were.
 
 ## Quarantine
 

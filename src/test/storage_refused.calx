@@ -1,0 +1,1657 @@
+/// Checks what becomes of the saves a storage provider refuses (CAL-2828, D2580): they're in the
+/// rescue journal, so the server goes on saving everyone, and the provider is asked again till it
+/// has them. One refusal, a while of them, one record refused for good and more than a pass gives
+/// up after, with others behind them; a refused read and a refused flush; a chunk saved by its
+/// sections; what's read, and which chunks are said to be there, while a save waits; the journal's
+/// limit, and going on after it; a replaced instance that refuses too; a record something else
+/// changed; a stop and a crash while a save waits, and the next start; and the saver, whose batches
+/// have a player in them, with a flush, a prune and a stop while a save waits. Also which saves the
+/// provider is asked for a revision before (D2606), and that none builds on a wrong one.
+module test.storage_refused
+
+import java.uuid.{Uuid}
+import nbt.tag.{Tag}
+import protocol.ids.{DATA_VERSION}
+import server.i18n.{Locale, StoreEvent}
+import server.log.{Entry, Look}
+import server.saving.{SETTLE_NANOS, Save, Saving}
+import std.fs.{copy_dir_all, make_dir_all, read, remove_dir_all, temp_dir, walk, write}
+import std.net.{Net}
+import std.thread
+import std.time.{Instant}
+import storage.pin.{pin_first}
+import storage.players.{PlayerFiles}
+import storage.region.{Compression}
+import storage.regions.{ChunkRead, encode_tag}
+import storage.held.{Contents, Known}
+import storage.rescue.{JournalSetup, LiveJournal, LiveProviderJournal, Recovery, RecoveryStores, StoreFor, dimension_of, journal_files, recover_shared, recover_through}
+import storage.section_delta.{SectionEntry, SectionResult, SectionState, wire_section_revision}
+import storage.store.{DimensionStores, InstanceFactory, InstanceRead, RecordKind, RecordStore, StorageInstance, StoreId, StoreOwners}
+import storage.store.{JournalRevision, JournalWrite, Prepared, RevisionRead, RevisionWrite, revision_step}
+import storage.world.{gzipped}
+import world.pos.{ChunkPos}
+
+const DIMENSION: str = "minecraft:overworld"
+const PLAYER: str = "0b4f7c5e-2c51-4d6e-9a43-3d2a5f1e6b70"
+
+// How long after a refusal the provider is asked again, short of the second it is in play.
+const RETRY: u64 = 2000000
+
+fn check(holds: bool, what: String) {
+    if not holds { panic("storage_refused: {what}") }
+}
+
+fn compound(entries: List<(str, Tag)>) -> Tag {
+    var m = JavaHashMap<String, Tag>()
+    for (k, v) in entries { m.insert(String(k), v.copy()) }
+    return Tag.Compound(m)
+}
+
+fn at(x: i32) -> ChunkPos {
+    return ChunkPos { x: x, z: 0 }
+}
+
+// An entity chunk with one entity named `name`.
+fn named(pos: ChunkPos, name: String) -> Tag {
+    let place: List<i32> = [pos.x, pos.z]
+    return compound([("Position", Tag.IntArray(place)), ("DataVersion", Tag.Int(DATA_VERSION)), ("Entities", Tag.List([compound([("CustomName", Tag.Str(name.copy()))])]))])
+}
+
+fn nbt_of(pos: ChunkPos, name: String) -> List<u8> {
+    var nbt = List<u8>()
+    named(pos, name).write_unnamed(mut nbt)
+    return nbt
+}
+
+fn record(pos: ChunkPos, name: String) -> List<u8> {
+    return encode_tag(named(pos, name), Compression.Deflate)
+}
+
+// What a provider has on its disk, what a test has it refuse, and what it was asked.
+struct Disk {
+    nbt: Map<(u8, i64), ([u8; 16], List<u8>?)> = Map<(u8, i64), ([u8; 16], List<u8>?)>()
+    // `nbt` as a flush last left it, which is all that a crash of its machine leaves.
+    flushed: Map<(u8, i64), ([u8; 16], List<u8>?)> = Map<(u8, i64), ([u8; 16], List<u8>?)>()
+    sections: Map<i64, SectionState> = Map<i64, SectionState>()
+    // `save`, `read`, `flush` and `presence`, or `save 9` for the record at x = 9 alone. With
+    // `corrupt 9` what it has at x = 9 doesn't read, and with `changes 9` it wants the chunk there
+    // whole.
+    refuses: List<String> = List<String>()
+    // The next saves it takes though it says it doesn't.
+    lies: u32 = 0
+    // The call that faults the instance, once.
+    faults: String? = none
+    // How long each call takes.
+    slow_ns: u64 = 0
+    calls: List<String> = List<String>()
+}
+
+/// A provider's disk, which outlives its instances, for the test and the store's thread by turns.
+pub struct Provider {
+    cell: Shared<Receiver<Disk>>
+}
+
+impl Provider {
+    pub fn new() -> Provider {
+        let cell = Receiver<Disk>()
+        var put = cell.sender()
+        put.send(Disk {})
+        return Provider { cell: Shared(cell) }
+    }
+
+    fn take(self) -> (Disk, Sender<Disk>) {
+        var queue = self.cell.value.share()
+        let put = queue.sender()
+        return (queue.wait() ?? panic("the provider's disk is gone"), put)
+    }
+
+    fn refuse(self, what: List<str>) { self.refuse_all(what.map(|w| String(w))) }
+
+    fn refuse_all(self, what: List<String>) {
+        var (disk, put) = self.take()
+        disk.refuses = what.copy()
+        put.send(disk)
+    }
+
+    fn corrupt(self, x: i32) -> bool {
+        let (disk, back) = self.take()
+        var put = back
+        let found = disk.refuses.contains("corrupt {x}")
+        put.send(disk)
+        return found
+    }
+
+    fn fault(self, what: str) {
+        var (disk, put) = self.take()
+        disk.faults = some(String(what))
+        put.send(disk)
+    }
+
+    fn lie(self, times: u32) {
+        var (disk, put) = self.take()
+        disk.lies = times
+        put.send(disk)
+    }
+
+    fn slow(self, ns: u64) {
+        var (disk, put) = self.take()
+        disk.slow_ns = ns
+        put.send(disk)
+    }
+
+    // What it was asked since this was last called.
+    fn calls(self) -> List<String> {
+        var (disk, put) = self.take()
+        let calls = disk.calls
+        disk.calls = List<String>()
+        put.send(disk)
+        return calls
+    }
+
+    fn has(self, kind: RecordKind, x: i32) -> List<u8>? { return self.nbt_at(kind, at(x)) }
+
+    /// The NBT it has of the record at `pos`, none where it has none.
+    pub fn nbt_at(self, kind: RecordKind, pos: ChunkPos) -> List<u8>? {
+        let (disk, back) = self.take()
+        var put = back
+        let found = if let (_, nbt) = disk.nbt.find(key_of(kind, pos)) { nbt.copy() } else { none }
+        put.send(disk)
+        return found
+    }
+
+    /// The revision of the record at `pos`, which each save changes.
+    pub fn revision_at(self, kind: RecordKind, pos: ChunkPos) -> [u8; 16]? {
+        let (disk, back) = self.take()
+        var put = back
+        let found: [u8; 16]? = if let (revision, _) = disk.nbt.find(key_of(kind, pos)) { some(revision) } else { none }
+        put.send(disk)
+        return found
+    }
+
+    fn sections_of(self, x: i32) -> SectionState? {
+        let (disk, back) = self.take()
+        var put = back
+        let found = if let state = disk.sections.find(at(x).pack()) { some(state.copy()) } else { none }
+        put.send(disk)
+        return found
+    }
+
+    fn put_sections(self, x: i32, state: SectionState) {
+        var (disk, put) = self.take()
+        disk.sections.insert(at(x).pack(), state.copy())
+        put.send(disk)
+    }
+
+    // Its files are gone.
+    fn empty(self) {
+        var (disk, put) = self.take()
+        disk.nbt.clear()
+        put.send(disk)
+    }
+
+    // Something other than the server changes the entity chunk at `x`.
+    fn change(self, x: i32, name: str) {
+        var (disk, put) = self.take()
+        disk.nbt.insert(key_of(RecordKind.Entities, at(x)), ([99u8; 16], some(nbt_of(at(x), String(name)))))
+        put.send(disk)
+    }
+
+    // The provider after a crash of its machine: only what it flushed.
+    fn after_a_crash(self) -> Provider {
+        let left = self.copy_disk().flushed
+        let after = Provider.new()
+        var (disk, put) = after.take()
+        disk.nbt = left.copy()
+        disk.flushed = left
+        put.send(disk)
+        return after
+    }
+
+    fn copy_disk(self) -> Disk {
+        let (disk, back) = self.take()
+        var put = back
+        let now = disk.copy()
+        put.send(disk)
+        return now
+    }
+}
+
+fn key_of(kind: RecordKind, pos: ChunkPos) -> (u8, i64) {
+    let bit = match kind {
+        RecordKind.Chunk => 1u8,
+        RecordKind.Entities => 2u8,
+        RecordKind.Poi => 4u8,
+    }
+    return (bit, pos.pack())
+}
+
+struct MemoryInstance {
+    provider: Provider
+    by_section: bool = false
+    // Whether it takes a chunk's sections as bytes alone.
+    raw: bool = true
+    fault: String? = none
+    read: Known? = none
+}
+
+impl MemoryInstance {
+    // Notes the call `what`, of the record at `x` where it's of one: why it's refused, if it is.
+    fn asked(mut self, what: str, x: i32?) -> String? {
+        check(self.fault == none, "a faulted instance was asked to {what}")
+        var (disk, put) = self.provider.take()
+        let whole = if let i = x { "{what} {i}" } else { String(what) }
+        disk.calls.push(whole.copy())
+        let refused = disk.refuses.contains(String(what)) or disk.refuses.contains(whole)
+        if disk.faults == some(whole.copy()) {
+            disk.faults = none
+            self.fault = some("trapped in {whole}")
+        }
+        let wait = disk.slow_ns
+        put.send(disk)
+        if wait > 0 { unsafe { thread.sleep(wait) } }
+        if let why = self.fault { return some(why.copy()) }
+        return if refused { some(String("the provider is busy")) } else { none }
+    }
+
+    fn revision_of(self, kind: RecordKind, pos: ChunkPos) -> RevisionRead {
+        let (disk, back) = self.provider.take()
+        var put = back
+        let got = if self.by_section and kind == RecordKind.Chunk {
+            if let state = disk.sections.find(pos.pack()) { RevisionRead.Sections(wire_section_revision(state.revision), state.copy()) } else { RevisionRead.Absent }
+        } else {
+            if let (revision, nbt) = disk.nbt.find(key_of(kind, pos)) { RevisionRead.Found(revision, nbt.copy()) } else { RevisionRead.Absent }
+        }
+        put.send(disk)
+        return got
+    }
+}
+
+impl StorageInstance for MemoryInstance {
+    fn open(mut self, id: StoreId) -> String? { return self.asked("open", none) }
+    fn takes_sections(self) -> bool { return self.by_section }
+    fn takes_raw_sections(self) -> bool { return self.by_section and self.raw }
+    fn instance_fault(self) -> String? { return self.fault.copy() }
+    fn last_revision(self) -> Known? { return self.read }
+    fn batches(self) -> bool { return false }
+    fn close(mut self) {}
+
+    fn load(mut self, kind: RecordKind, pos: ChunkPos) -> InstanceRead {
+        self.read = none
+        let got = self.load_revision(kind, pos)
+        match got {
+            RevisionRead.Absent => self.read = some(Known { revision: none }),
+            RevisionRead.Found(revision, _) => self.read = some(Known { revision: some(revision) }),
+            RevisionRead.Sections(revision, _) => self.read = some(Known { revision: some(revision) }),
+            _ => {},
+        }
+        return match got {
+            RevisionRead.Found(_, some(nbt)) => InstanceRead.Present(nbt.copy()),
+            RevisionRead.Failed(_, why) => InstanceRead.Corrupt(why.copy()),
+            _ => InstanceRead.Absent,
+        }
+    }
+
+    fn load_revision(mut self, kind: RecordKind, pos: ChunkPos) -> RevisionRead {
+        if let why = self.asked("read", some(pos.x)) { return RevisionRead.Failed(true, why) }
+        if self.provider.corrupt(pos.x) { return RevisionRead.Corrupt(String("its bytes don't read")) }
+        return self.revision_of(kind, pos)
+    }
+
+    fn write_revision(mut self, mutation: JournalWrite) -> String? {
+        return self.write_revision_checked(mutation).problem()
+    }
+
+    fn write_revision_checked(mut self, mutation: JournalWrite) -> RevisionWrite {
+        if let why = self.asked("save", some(mutation.pos.x)) { return RevisionWrite.Failed(why) }
+        var (disk, put) = self.provider.take()
+        let key = key_of(mutation.kind, mutation.pos)
+        var result = RevisionWrite.Accepted
+        if let entry = mutation.section_entry()! {
+            check(self.raw or mutation.sections != none, "a provider that doesn't take bytes alone was given them")
+            var state = if let had = disk.sections.find(key.1) { had.copy() } else { SectionState() }
+            if disk.refuses.contains("changes {mutation.pos.x}") and not entry.snapshot {
+                result = RevisionWrite.Conflict
+            } else {
+                match state.apply(entry)! {
+                    SectionResult.Conflict => result = RevisionWrite.Conflict,
+                    _ => disk.sections.insert(key.1, state),
+                }
+            }
+        } else {
+            let current = if let (revision, nbt) = disk.nbt.find(key) { RevisionRead.Found(revision, nbt.copy()) } else { RevisionRead.Absent }
+            match revision_step(current, mutation) {
+                ok(true) => disk.nbt.insert(key, (mutation.provider!.next, mutation.nbt.copy())),
+                ok(false) => {},
+                err(_) => result = RevisionWrite.Conflict,
+            }
+        }
+        if disk.lies > 0 {
+            disk.lies -= 1
+            result = RevisionWrite.Failed(String("no answer came back"))
+        }
+        put.send(disk)
+        return result
+    }
+
+    fn save(mut self, kind: RecordKind, records: List<(ChunkPos, List<u8>)>) -> List<String?> {
+        return records.map(|_| some(String("a save without a revision")))
+    }
+
+    fn delete(mut self, kind: RecordKind, pos: ChunkPos) -> String? {
+        return some(String("a delete without a revision"))
+    }
+
+    fn presence(mut self, kind: RecordKind, region: ChunkPos) -> List<u64> {
+        if self.asked("presence", none) != none { return [] }
+        let (disk, back) = self.provider.take()
+        var put = back
+        var there = List<i64>()
+        if self.by_section and kind == RecordKind.Chunk {
+            for (packed, _) in disk.sections { there.push(packed) }
+        } else {
+            for (key, (_, nbt)) in disk.nbt {
+                if key.0 == key_of(kind, region).0 and nbt != none { there.push(key.1) }
+            }
+        }
+        put.send(disk)
+        var bits: List<u64> = [0u64; 16]
+        for one in there {
+            let (x, z) = (i32.wrap(one), i32.wrap(one >> 32))
+            if x >> 5 != region.x or z >> 5 != region.z { continue }
+            let i = (x & 31) + (z & 31) * 32
+            bits[usize.wrap(i >> 6)] |= 1u64 << u64.wrap(i & 63)
+        }
+        return bits
+    }
+
+    fn regions(mut self, kind: RecordKind) -> List<ChunkPos> { return List<ChunkPos>() }
+
+    fn flush(mut self) -> String? {
+        if let why = self.asked("flush", none) { return some(why) }
+        var (disk, put) = self.provider.take()
+        disk.flushed = disk.nbt.copy()
+        put.send(disk)
+        return none
+    }
+}
+
+/// Makes instances of `provider`.
+pub struct MemoryFactory {
+    pub provider: Provider
+    pub by_section: bool
+    pub raw: bool = true
+}
+
+impl InstanceFactory for MemoryFactory {
+    fn make(mut self) -> dyn StorageInstance {
+        return MemoryInstance { provider: self.provider.copy(), by_section: self.by_section, raw: self.raw }
+    }
+}
+
+// A crash recovery's way to the provider.
+struct MemoryStores {
+    provider: Provider
+    by_section: bool
+    named: String
+    owners: StoreOwners
+    opened: DimensionStores?
+}
+
+impl RecoveryStores for MemoryStores {
+    fn store(mut self, folder: String, kind: RecordKind) -> StoreFor ! String {
+        if self.opened == none {
+            self.opened = some(try self.owners.open_instance(StoreId { world: self.named.copy(), dimension: dimension_of(folder) }, MemoryInstance { provider: self.provider.copy(), by_section: self.by_section }))
+        }
+        let stores = mut self.opened else fail "no store"
+        let store = stores.take(kind) else fail "the {kind.folder()} store was taken already"
+        return StoreFor.Pinned(store)
+    }
+
+    fn tell(mut self, line: Entry) {}
+    fn finish(mut self, lines: mut List<Entry>) -> String? { return none }
+    fn before_change(mut self) {}
+}
+
+fn setup_of(case: String, prefix: str, provider: bool) -> JournalSetup {
+    var setup = JournalSetup { folder: "{case}/rescue", level: String("world"), max_bytes: 1 << 30, id: String("0011"), started_ms: 5, prefix: String(prefix) }
+    setup.provider_records = provider
+    return setup
+}
+
+fn new_world(case: String) {
+    make_dir_all("{case}/world/players/data")!
+    write("{case}/world/level.dat", gzipped(compound([("Data", compound([("LevelName", Tag.Str(String("world"))), ("DataVersion", Tag.Int(DATA_VERSION)), ("Time", Tag.Long(1))]))])))!
+}
+
+// A dimension a provider keeps, with a journal of its own, as the server has a world's.
+struct World {
+    case: String
+    provider: Provider
+    id: StoreId
+    source: LiveJournal
+    owners: StoreOwners
+    stores: DimensionStores
+    entities: RecordStore
+    by_section: bool
+    // What the store of entities has logged.
+    lines: List<Entry> = List<Entry>()
+}
+
+fn open_world(dir: String, name: String, by_section: bool = false, limit: u64 = 1 << 20, retry: u64 = RETRY, raw: bool = true) -> World {
+    let case = "{dir}/{name}"
+    new_world(case)
+    let folder = "{case}/world"
+    let pin = pin_first(folder.copy(), "test-store", 1)!
+    let id = StoreId { world: pin.world.to_string(), dimension: String(DIMENSION) }
+    let source = LiveJournal.new("world", id.world)
+    var lines = List<Entry>()
+    let journal = LiveProviderJournal.open(setup_of(case, "entities-provider-minecraft_overworld", true), folder.copy(), id.dimension, source.copy(), mut lines)!
+    let provider = Provider.new()
+    var owners = StoreOwners.new()
+    owners.set_retries_for_test(limit, retry)
+    var stores = owners.open_pinned(folder, pin.world, id.dimension, MemoryFactory { provider: provider.copy(), by_section: by_section, raw: raw }, journal)!
+    check(stores.open_provider(mut lines) == none and lines.is_empty(), "{name}: the provider opens: {lines}")
+    let entities = stores.take(RecordKind.Entities)!
+    return World { case: case, provider: provider, id: id, source: source, owners: owners, stores: stores, entities: entities, by_section: by_section }
+}
+
+impl World {
+    // Saves the entity chunk at `x`, which must count as saved.
+    fn save(mut self, x: i32, name: String) {
+        let failed = self.entities.write([(at(x), some(record(at(x), name)))], 1, mut self.lines)
+        check(failed.all_written(), "the save of {x} failed: {failed.failed}, {self.lines}")
+    }
+
+    // The entity chunk at `x` as the store reads it.
+    fn reads(mut self, x: i32, name: String, what: str) {
+        match self.entities.read(at(x), mut self.lines) {
+            ok(some(tag)) => check(tag == named(at(x), name), "{what}: {x} reads as {tag}"),
+            ok(none) => panic("storage_refused: {what}: {x} reads as nothing"),
+            err(e) => panic("storage_refused: {what}: {x} reads as {e.message}"),
+        }
+    }
+
+    // Waits till the store has logged each of `want` since it opened, in their order.
+    fn told(mut self, want: List<str>, what: str) { told(mut self.entities, want, what, mut self.lines) }
+
+    fn close(mut self) -> String? {
+        let why = self.entities.close()
+        var all = why
+        for (_, rest, _) in self.stores.drain_rest() {
+            if all == none { all = some(rest.copy()) }
+        }
+        for kind in [RecordKind.Chunk, RecordKind.Poi] {
+            if let held = self.stores.take(kind) {
+                var store = held
+                if let rest = store.close() {
+                    if all == none { all = some(rest) }
+                }
+            }
+        }
+        return all
+    }
+
+    // The next start: what a crash recovery comes to.
+    fn start(self, stamp: str, lines: mut List<Entry>) -> Recovery {
+        var stores = MemoryStores { provider: self.provider.copy(), by_section: self.by_section, named: self.id.world.copy(), owners: StoreOwners.new(), opened: none }
+        return recover_through("{self.case}/rescue", "{self.case}/world", String("world"), self.id.world.copy(), "2026-12-22_{stamp}", none, Locale.En, mut stores, mut lines)
+    }
+}
+
+// The store's lines of what a provider refused, by a word for each.
+fn events(lines: List<Entry>) -> List<String> {
+    var out = List<String>()
+    for e in lines {
+        if let Look.Store(line) = e.look {
+            match line.event {
+                StoreEvent.SavesRefused(_) => out.push(String("refused")),
+                StoreEvent.SavesTaken => out.push(String("taken")),
+                StoreEvent.SavesInMemory => out.push(String("in memory")),
+                StoreEvent.NoRoom => out.push(String("no room")),
+                StoreEvent.SaveDropped(x, _) => out.push("dropped {x}"),
+                StoreEvent.RecordForeign(x, _) => out.push("foreign {x}"),
+                StoreEvent.SavesLost(n) => out.push("lost {n}"),
+                _ => out.push("{line.event}"),
+            }
+        }
+    }
+    return out
+}
+
+// Waits till the store has logged each of `want`, in their order, adding what it logged to `lines`.
+fn told(store: mut RecordStore, want: List<str>, what: str, lines: mut List<Entry>) {
+    let began = unsafe { Instant.now() }
+    loop {
+        lines.extend(store.untold())
+        if events(lines) == want.map(|w| String(w)) { return }
+        if unsafe { Instant.now() }.nanos_since(began) > 20000000000 { panic("storage_refused: {what}: the store said {events(lines)}, not {want}") }
+        unsafe { thread.sleep(500000) }
+    }
+}
+
+fn saves_in(calls: List<String>) -> List<String> {
+    return calls.filter(|c| c.starts_with("save"))
+}
+
+// A provider that refuses a save, or several, and then works: the saves count as saved, the last
+// one is read, and the provider gets it as one save on what it has.
+fn refused_then_taken(dir: String) {
+    var w = open_world(dir, "then-taken")
+    w.save(1, "first")
+    check(w.provider.has(RecordKind.Entities, 1) == some(nbt_of(at(1), "first")), "a save the provider takes isn't there")
+    w.provider.refuse(["save"])
+    _ = w.provider.calls()
+    for name in ["second", "third", "fourth"] { w.save(1, name) }
+    w.reads(1, "fourth", "a refused save")
+    check(w.provider.has(RecordKind.Entities, 1) == some(nbt_of(at(1), "first")), "a refused save is on the provider's disk")
+    w.told(["refused"], "refusals")
+    check(w.source.snapshot(w.id)!.len() == 4, "the journal doesn't have each save")
+    w.provider.refuse([])
+    w.told(["refused", "taken"], "a provider that takes saves again")
+    check(w.provider.has(RecordKind.Entities, 1) == some(nbt_of(at(1), "fourth")), "the provider has another save than the last")
+    _ = w.provider.calls()
+    w.save(1, "fifth")
+    w.save(2, "other")
+    let calls = saves_in(w.provider.calls())
+    check(calls == [String("save 1"), String("save 2")], "a store with nothing held asks for more than its saves: {calls}")
+    w.reads(1, "fifth", "a save after them")
+    check(w.close() == none, "the store didn't close")
+}
+
+// One record the provider never takes doesn't keep the others from it, and more of them than end a
+// pass in a row don't keep those behind them from their turn.
+fn refused_for_good(dir: String) {
+    var w = open_world(dir, "for-good")
+    w.provider.refuse(["save 0"])
+    w.save(0, "stuck")
+    for x in 1i32..6 {
+        w.save(x, "beside")
+        check(w.provider.has(RecordKind.Entities, x) == some(nbt_of(at(x), "beside")), "one refused record held up {x}")
+    }
+    w.provider.refuse(["save"])
+    for x in 0i32..40 { w.save(x, "held {x}") }
+    // The first twenty in line are refused for good.
+    w.provider.refuse_all(saves_of(20))
+    let began = unsafe { Instant.now() }
+    for x in 20i32..40 {
+        while w.provider.has(RecordKind.Entities, x) != some(nbt_of(at(x), "held {x}")) {
+            check(unsafe { Instant.now() }.nanos_since(began) < 20000000000, "{x} never got its turn behind those refused for good")
+            unsafe { thread.sleep(500000) }
+        }
+    }
+    for x in 0i32..20 {
+        check(w.provider.has(RecordKind.Entities, x) != some(nbt_of(at(x), "held {x}")), "{x} was saved though it's refused")
+        w.reads(x, "held {x}", "a record refused for good")
+    }
+    w.provider.refuse([])
+    w.told(["refused", "taken"], "all taken in the end")
+    for x in 0i32..40 { check(w.provider.has(RecordKind.Entities, x) == some(nbt_of(at(x), "held {x}")), "{x} isn't what was saved last") }
+    check(w.close() == none, "the store didn't close")
+}
+
+// A provider that won't say what it has of a record: saved on what's known of it, or kept in memory
+// where nothing is.
+fn refused_reads(dir: String) {
+    var w = open_world(dir, "reads")
+    w.save(1, "known")
+    w.provider.refuse(["read", "save"])
+    w.save(1, "on what is known")
+    w.told(["refused"], "a refused read")
+    check(w.source.snapshot(w.id)!.len() == 2, "a save on a known revision isn't in the journal")
+    w.save(2, "unknown")
+    w.told(["refused", "in memory"], "a refused read of a record nobody read")
+    check(w.source.snapshot(w.id)!.len() == 2, "a save on an unknown revision is in the journal")
+    w.reads(1, "on what is known", "a refused read")
+    w.reads(2, "unknown", "a refused read")
+    // Presence and the list of regions have both, though the provider says neither.
+    w.provider.refuse(["read", "save", "presence"])
+    let all = w.entities.presence(at(0), mut w.lines)
+    check(all.len() == 16 and all[0] == 0xFFFFFFFFFFFFFFFFu64, "a provider that won't say which chunks it has hides them")
+    w.provider.refuse(["read", "save"])
+    let bits = w.entities.presence(at(0), mut w.lines)
+    check(bits.len() == 16 and bits[0] == 0b110, "the chunks saved aren't said to be there: {bits}")
+    check(w.entities.regions() == [at(0)], "the region of the chunks saved isn't listed")
+    w.provider.refuse([])
+    w.told(["refused", "in memory", "taken"], "reads answered again")
+    check(w.provider.has(RecordKind.Entities, 1) == some(nbt_of(at(1), "on what is known")) and w.provider.has(RecordKind.Entities, 2) == some(nbt_of(at(2), "unknown")), "the provider doesn't have both")
+    check(w.source.snapshot(w.id)!.len() == 3, "the save kept in memory never got in the journal")
+    check(w.close() == none, "the store didn't close")
+}
+
+// A provider that takes saves and can't make them durable, and one that takes a save and says it
+// didn't.
+fn refused_flushes(dir: String) {
+    var w = open_world(dir, "flushes")
+    w.save(1, "taken")
+    w.provider.refuse(["flush"])
+    check(w.entities.sync() != none, "a refused flush says it's done")
+    w.told(["refused"], "a refused flush")
+    var checkpoint = w.stores.checkpoint()!
+    check(checkpoint.waiting().unflushed, "the store doesn't say a flush was refused")
+    check(checkpoint.kept(mut w.lines) == some([(RecordKind.Entities, at(1))]), "the journal may let go of a save that was never flushed")
+    w.provider.refuse([])
+    w.told(["refused", "taken"], "a flush after it")
+    check(checkpoint.kept(mut w.lines) == some([]), "the journal must keep a save that was flushed")
+    check(w.entities.sync() == none, "a flush after it fails")
+    w.provider.lie(1)
+    w.save(1, "taken and denied")
+    w.save(1, "after it")
+    w.told(["refused", "taken", "refused", "taken"], "a save taken and denied")
+    check(w.provider.has(RecordKind.Entities, 1) == some(nbt_of(at(1), "after it")), "a save after one taken and denied isn't there")
+    // A delete waits its turn too, and reads as none meanwhile.
+    w.provider.refuse(["save"])
+    check(w.entities.write([(at(1), none)], 1, mut w.lines).all_written(), "a refused delete failed")
+    check(w.entities.read_chunk(at(1), mut w.lines) == ChunkRead.Absent, "a refused delete reads as a record")
+    w.provider.refuse([])
+    w.told(["refused", "taken", "refused", "taken", "refused", "taken"], "a delete")
+    check(w.provider.has(RecordKind.Entities, 1) == none, "the delete isn't the provider's")
+    check(w.close() == none, "the store didn't close")
+}
+
+fn sections_with(values: List<(u32, u8)>) -> SectionState {
+    var state = SectionState()
+    for (y, v) in values { state.sections.insert(y, [v; 64]) }
+    return state
+}
+
+// A chunk saved by its sections: the journal has each change, the provider the whole. `raw` for a
+// provider that takes a first save as bytes alone.
+fn refused_sections(dir: String, raw: bool) {
+    var w = open_world(dir, "sections-{raw}", by_section: true, raw: raw)
+    var chunks = w.stores.take(RecordKind.Chunk)!
+    var lines = List<Entry>()
+    let first = sections_with([(0, 1u8), (1, 1u8)])
+    check(chunks.write([(at(3), some(first.encode_snapshot()!))], 1, mut lines).all_written(), "a chunk's first save failed: {lines}")
+    w.provider.refuse(["save"])
+    let second = sections_with([(0, 2u8), (1, 1u8)])
+    let third = sections_with([(0, 2u8), (2, 3u8)])
+    for state in [second, third] {
+        check(chunks.write([(at(3), some(state.encode_snapshot()!))], 1, mut lines).all_written(), "a refused chunk failed: {lines}")
+    }
+    let chain = w.source.snapshot(w.id)!
+    check(chain.len() == 3 and chain[0].sections!.snapshot and not chain[1].sections!.snapshot and not chain[2].sections!.snapshot, "the journal doesn't have the chunk and two changes of it")
+    check(chain[1].sections!.sections.len() == 1, "a change of one section holds more")
+    match chunks.read_revision(at(3), mut lines) {
+        RevisionRead.Sections(_, state) => check(state.sections == first.sections, "the provider has a refused chunk"),
+        other => panic("storage_refused: a chunk's revision reads as {other}"),
+    }
+    // One that replaces it has the journal's changes to build on.
+    w.provider.fault("read 50")
+    _ = chunks.read_revision(at(50), mut lines)
+    let last = sections_with([(0, 2u8), (2, 4u8)])
+    check(chunks.write([(at(3), some(last.encode_snapshot()!))], 1, mut lines).all_written(), "a refused chunk after a fault failed: {lines}")
+    w.provider.refuse([])
+    told(mut chunks, ["refused", "taken"], "a chunk's sections", mut lines)
+    let has = w.provider.sections_of(3)!
+    check(has.sections == last.sections and has.revision == 4, "the provider has {has}")
+    // Nothing changed is no save at all.
+    _ = w.provider.calls()
+    check(chunks.write([(at(3), some(last.encode_snapshot()!))], 1, mut lines).all_written(), "an unchanged chunk failed")
+    check(saves_in(w.provider.calls()).is_empty() and w.source.snapshot(w.id)!.len() == 4, "an unchanged chunk was saved")
+    check(chunks.close() == none and w.close() == none, "the store didn't close")
+}
+
+// A chunk's first saves, which go as bytes: one the provider refuses and one it takes but doesn't
+// say so are there after a crash, whether or not another save came after.
+fn first_saves_through_a_crash(dir: String) {
+    var w = open_world(dir, "first-crash", by_section: true)
+    var chunks = w.stores.take(RecordKind.Chunk)!
+    var lines = List<Entry>()
+    var states = Map<i32, SectionState>()
+    for x in 1..=3 {
+        var state = sections_with([(0, u8.wrap(x)), (5, 9u8)])
+        state.metadata.insert("made", [u8.wrap(x)])
+        states.insert(x, state)
+    }
+    w.provider.refuse(["save"])
+    for x in 1..=2 { check(chunks.write([(at(x), some(states[x].encode_snapshot()!))], 1, mut lines).all_written(), "a refused first save failed: {lines}") }
+    states[2].sections.insert(6, [4u8; 64])
+    check(chunks.write([(at(2), some(states[2].encode_snapshot()!))], 1, mut lines).all_written(), "a save after it failed: {lines}")
+    let chain = w.source.snapshot(w.id)!
+    check(chain.len() == 3 and chain[0].sections!.snapshot and chain[1].sections!.snapshot and not chain[2].sections!.snapshot, "the journal has other saves than those: {chain.len()}")
+    // As the disk was the moment the process ended.
+    let copied = "{w.case}-crashed"
+    copy_dir_all(w.case.copy(), copied.copy())!
+    w.provider.refuse([])
+    told(mut chunks, ["refused", "taken"], "first saves refused", mut lines)
+    w.provider.lie(1)
+    check(chunks.write([(at(3), some(states[3].encode_snapshot()!))], 1, mut lines).all_written(), "a first save with no answer failed: {lines}")
+    told(mut chunks, ["refused", "taken", "refused", "taken"], "a first save with no answer", mut lines)
+    for x in 1..=3 { holds_chunk(w.provider, x, states[x], "the provider") }
+    check(chunks.close() == none and w.close() == none, "the store didn't close")
+    let fresh = Provider.new()
+    w.provider = fresh
+    w.case = copied
+    match w.start("04-00-00", mut lines) {
+        Recovery.Done(_) => {},
+        other => panic("storage_refused: the start after a crash came to {other}: {lines}"),
+    }
+    for x in 1..=2 { holds_chunk(w.provider, x, states[x], "the start after a crash") }
+}
+
+fn holds_chunk(provider: Provider, x: i32, want: SectionState, what: str) {
+    let has = provider.sections_of(x) else panic("storage_refused: {what} lost the chunk at {x}")
+    check(has.sections == want.sections and has.metadata == want.metadata, "{what} has another chunk at {x}")
+}
+
+// The journal takes no bytes that don't read as the save they're said to be, as those would stop the
+// next start from reading what's after them, and goes on with the next.
+fn journal_checks_the_bytes(dir: String) {
+    let case = "{dir}/bytes"
+    new_world(case)
+    let pin = pin_first("{case}/world", "test-store", 1)!
+    let id = StoreId { world: pin.world.to_string(), dimension: String(DIMENSION) }
+    let source = LiveJournal.new("world", id.world)
+    var lines = List<Entry>()
+    var journal = LiveProviderJournal.open(setup_of(case, "entities-provider-minecraft_overworld", true), "{case}/world", id.dimension, source.copy(), mut lines)!
+    let good = sections_with([(0, 1u8), (1, 2u8)]).encode_snapshot()!
+    let change = SectionState { revision: 1 }.change(sections_with([(0, 1u8)]), 2, false)!
+    var other = change.copy()
+    other.revision = 3
+    var long = good.copy()
+    long.push(0)
+    let bad: List<(str, SectionEntry?, List<u8>)> = [
+        ("cut short", none, good[..good.len() - 1].copy()),
+        ("too long", none, long),
+        ("a change said to be a first save", none, change.encode()!),
+        ("the bytes of another save", some(other), change.encode()!),
+    ]
+    for (what, entry, bytes) in bad {
+        let taken = match journal.sync_sections_encoded_batch(id, [(at(1), none, good.copy()), (at(2), entry.copy(), bytes.copy())]) {
+            ok(_) => true,
+            err(_) => false,
+        }
+        check(not taken, "the journal took bytes that are {what}")
+        check(source.snapshot(id)!.is_empty(), "a batch with bytes that are {what} is in the journal")
+    }
+    let writes = journal.sync_sections_encoded_batch(id, [(at(1), none, good.copy()), (at(2), some(change.copy()), change.encode()!)])!
+    check(writes.len() == 2 and writes[0].pos == at(1) and writes[1].pos == at(2) and writes[1].provider!.next == wire_section_revision(2), "the journal gave back other saves")
+    let back = source.snapshot(id)!
+    check(back.len() == 2 and back[0].sections!.encode()! == good and back[1].sections == some(change), "the journal reads as other saves")
+}
+
+// The chunk at `x` saved with section 0 full of `v`, which must count as saved.
+fn save_chunk(chunks: mut RecordStore, x: i32, v: u8, lines: mut List<Entry>) {
+    let state = sections_with([(0, v)])
+    check(chunks.write([(at(x), some(state.encode_snapshot()!))], 1, mut lines).all_written(), "the save of the chunk at {x} failed: {lines}")
+}
+
+fn calls_of(calls: List<str>) -> List<String> {
+    return calls.map(|c| String(c))
+}
+
+// A record whose revision the provider gave or took since it opened is saved without asking for it
+// again, deletes among them.
+fn saves_without_a_read(dir: String) {
+    var w = open_world(dir, "known")
+    w.save(1, "first")
+    _ = w.provider.calls()
+    w.save(1, "second")
+    check(w.entities.write([(at(1), none)], 1, mut w.lines).all_written(), "a delete failed")
+    w.save(1, "after a delete")
+    check(w.provider.calls() == calls_of(["save 1", "save 1", "save 1"]), "a record it knows was read before a save")
+    check(w.provider.has(RecordKind.Entities, 1) == some(nbt_of(at(1), "after a delete")), "the last save isn't there")
+    // One that was loaded, there or not.
+    w.provider.change(2, "from before")
+    for x in [2i32, 3] {
+        _ = w.entities.read_chunk(at(x), mut w.lines)
+        _ = w.provider.calls()
+        w.save(x, "loaded")
+        check(w.provider.calls() == ["save {x}"], "a loaded record was read again before its save")
+        check(w.provider.has(RecordKind.Entities, x) == some(nbt_of(at(x), "loaded")), "the save of {x} isn't there")
+    }
+    // The next instance is asked again: the last one may have lost what it hadn't flushed.
+    _ = w.entities.read_chunk(at(4), mut w.lines)
+    _ = w.provider.calls()
+    w.provider.fault("read 50")
+    _ = w.entities.read_revision(at(50), mut w.lines)
+    w.save(4, "new")
+    check(w.provider.calls().contains("read 4"), "a new instance wasn't asked what it has")
+    check(events(w.lines).is_empty(), "saves on known revisions were refused: {events(w.lines)}")
+    check(w.close() == none, "the store didn't close")
+}
+
+// A store let go of for a hot restart that's taken back asks again: the new process may have saved.
+fn asks_again_after_a_drain(dir: String) {
+    var w = open_world(dir, "drained", by_section: true)
+    var chunks = w.stores.take(RecordKind.Chunk)!
+    var lines = List<Entry>()
+    w.save(1, "ours")
+    _ = chunks.presence(at(0), mut lines)
+    check(w.entities.drain() == none and chunks.drain() == none and w.stores.drain_rest().is_empty(), "the store wasn't let go of")
+    w.provider.change(1, "the new process's")
+    var theirs = sections_with([(0, 1), (1, 7)])
+    theirs.revision = 1
+    w.provider.put_sections(3, theirs)
+    _ = w.provider.calls()
+    w.save(1, "ours again")
+    save_chunk(mut chunks, 3, 2, mut lines)
+    check(w.provider.calls() == calls_of(["open", "read 1", "save 1", "read 3", "save 3"]), "a store that was let go of didn't ask what's there now")
+    check(w.provider.has(RecordKind.Entities, 1) == some(nbt_of(at(1), "ours again")), "the save after a drain isn't there")
+    check(w.provider.sections_of(3)!.sections == sections_with([(0, 2)]).sections, "the chunk after a drain isn't what was saved")
+    lines.extend(chunks.untold())
+    check(events(w.lines).is_empty() and events(lines).is_empty(), "a save after a drain was refused: {events(w.lines)}, {events(lines)}")
+    check(chunks.close() == none and w.close() == none, "the store didn't close")
+}
+
+// The regions asked about are remembered up to a number, those below zero as the rest.
+fn first_saves_by_region(dir: String) {
+    var w = open_world(dir, "regions", by_section: true)
+    var chunks = w.stores.take(RecordKind.Chunk)!
+    var lines = List<Entry>()
+    save_chunk(mut chunks, -1, 1, mut lines)
+    check(chunks.presence(at(-1), mut lines)[0] == 1u64 << 31, "the provider doesn't say which chunk it has below zero")
+    _ = w.provider.calls()
+    save_chunk(mut chunks, -32, 1, mut lines)
+    save_chunk(mut chunks, -1, 2, mut lines)
+    save_chunk(mut chunks, -33, 1, mut lines)
+    check(w.provider.calls() == calls_of(["save -32", "read -1", "save -1", "read -33", "save -33"]), "chunks below zero weren't told apart")
+    // Asked about again, a region is the newest of them. The oldest is let go of for the 257th.
+    for x in 1000..1255i32 { _ = chunks.presence(at(x), mut lines) }
+    _ = chunks.presence(at(-1), mut lines)
+    _ = chunks.presence(at(1255), mut lines)
+    _ = w.provider.calls()
+    save_chunk(mut chunks, -30, 1, mut lines)
+    save_chunk(mut chunks, 1001 * 32, 1, mut lines)
+    save_chunk(mut chunks, 1000 * 32, 1, mut lines)
+    check(w.provider.calls() == calls_of(["save -30", "save 32032", "read 32000", "save 32000"]), "the regions asked about last weren't the ones remembered")
+    lines.extend(chunks.untold())
+    check(events(lines).is_empty(), "a first save was refused: {events(lines)}")
+    check(chunks.close() == none and w.close() == none, "the store didn't close")
+}
+
+// Something else changes a record the store has saved: the next save finds it there, isn't written
+// over it and is held, as one found on a retry is.
+fn changed_since_it_was_known(dir: String) {
+    var w = open_world(dir, "changed-since")
+    w.save(1, "ours")
+    w.provider.change(1, "theirs")
+    w.save(1, "ours too")
+    w.told(["refused", "foreign 1"], "a record something else changed since")
+    check(w.provider.has(RecordKind.Entities, 1) == some(nbt_of(at(1), "theirs")), "a record something else changed was written over")
+    w.reads(1, "ours too", "a record something else changed")
+    // Loaded in between, it's built on.
+    w.provider.change(2, "theirs")
+    _ = w.entities.read_chunk(at(2), mut w.lines)
+    w.save(2, "ours")
+    check(w.provider.has(RecordKind.Entities, 2) == some(nbt_of(at(2), "ours")), "a record that was loaded after it changed wasn't saved")
+    check(w.close() != none, "a stop with a save left says it's done")
+}
+
+// The first save of a chunk where the provider said there's none builds on nothing without a read,
+// and no later one does: one whose first was refused, or taken and denied, or that was asked about
+// again while it was held. Another instance is asked again.
+fn first_saves_without_a_read(dir: String) {
+    var w = open_world(dir, "first-saves", by_section: true)
+    var chunks = w.stores.take(RecordKind.Chunk)!
+    var lines = List<Entry>()
+    save_chunk(mut chunks, 0, 1, mut lines)
+    check(chunks.presence(at(0), mut lines)[0] == 1, "the provider doesn't say which chunk it has")
+    _ = w.provider.calls()
+    save_chunk(mut chunks, 3, 1, mut lines)
+    check(w.provider.calls() == calls_of(["save 3"]), "a chunk's first save read it")
+    save_chunk(mut chunks, 3, 2, mut lines)
+    save_chunk(mut chunks, 0, 2, mut lines)
+    check(w.provider.calls() == calls_of(["read 3", "save 3", "read 0", "save 0"]), "what a chunk's changes build on wasn't read")
+    save_chunk(mut chunks, 40, 1, mut lines)
+    check(w.provider.calls() == calls_of(["read 40", "save 40"]), "a chunk in a region nobody asked about wasn't read")
+    w.provider.refuse(["save"])
+    save_chunk(mut chunks, 4, 1, mut lines)
+    save_chunk(mut chunks, 5, 1, mut lines)
+    save_chunk(mut chunks, 5, 2, mut lines)
+    check(chunks.presence(at(0), mut lines)[0] == 0b111001, "the chunks held aren't said to be there")
+    w.provider.refuse([])
+    told(mut chunks, ["refused", "taken"], "first saves held", mut lines)
+    for x in [4i32, 5] {
+        save_chunk(mut chunks, x, 3, mut lines)
+        check(w.provider.sections_of(x)!.sections == sections_with([(0, 3)]).sections, "the chunk at {x} isn't what was saved after a refusal")
+    }
+    w.provider.lie(1)
+    save_chunk(mut chunks, 6, 1, mut lines)
+    told(mut chunks, ["refused", "taken", "refused", "taken"], "a first save taken and denied", mut lines)
+    save_chunk(mut chunks, 6, 2, mut lines)
+    check(w.provider.sections_of(6)!.sections == sections_with([(0, 2)]).sections, "the chunk at 6 isn't what was saved last")
+    w.provider.fault("read 50")
+    _ = chunks.read_revision(at(50), mut lines)
+    _ = w.provider.calls()
+    save_chunk(mut chunks, 7, 1, mut lines)
+    check(w.provider.calls().contains("read 7"), "a new instance wasn't asked what it has")
+    lines.extend(chunks.untold())
+    check(events(lines) == calls_of(["refused", "taken", "refused", "taken"]), "a save after them was refused: {events(lines)}")
+    check(chunks.close() == none and w.close() == none, "the store didn't close")
+}
+
+// Past what the journal may hold, saves are kept in memory, and past that they fail and are said to
+// be lost; each goes on by itself once the provider takes what's held.
+fn past_the_limit(dir: String) {
+    let size = u64(nbt_of(at(1), "save 000").len())
+    var w = open_world(dir, "limit", limit: size * 2)
+    w.provider.refuse(["save 1"])
+    for i in 0i32..2 { w.save(1, "save 00{i}") }
+    check(w.source.snapshot(w.id)!.len() == 2, "saves under the limit aren't in the journal")
+    w.save(1, "save 002")
+    w.told(["refused", "in memory"], "the limit")
+    check(w.source.snapshot(w.id)!.len() == 2, "a save past the limit is in the journal")
+    w.reads(1, "save 002", "past the limit")
+    // Records the provider takes go on as before.
+    w.save(2, "beside")
+    check(w.provider.has(RecordKind.Entities, 2) == some(nbt_of(at(2), "beside")), "the limit stopped another record")
+    let huge = "{String("x").repeat(4000)}"
+    let failed = w.entities.write([(at(1), some(record(at(1), huge)))], 1, mut w.lines)
+    check(failed.failed.len() == 1, "a save there's no room for counts as saved")
+    let more = w.entities.write([(at(1), some(record(at(1), huge)))], 1, mut w.lines)
+    check(more.failed.len() == 1, "a second save there's no room for counts as saved")
+    w.told(["refused", "in memory", "no room"], "no room in memory")
+    w.reads(1, "save 002", "no room in memory")
+    w.provider.refuse([])
+    w.told(["refused", "in memory", "no room", "taken"], "going on after the limit")
+    check(w.provider.has(RecordKind.Entities, 1) == some(nbt_of(at(1), "save 002")), "the save kept in memory isn't the provider's")
+    check(w.source.snapshot(w.id)!.len() == 4, "the save kept in memory never got in the journal")
+    w.save(1, "save 003")
+    check(w.provider.has(RecordKind.Entities, 1) == some(nbt_of(at(1), "save 003")), "saves don't go on after the limit")
+    check(w.close() == none, "the store didn't close")
+}
+
+// A provider that takes saves and can't flush: the journal has to keep them all, so they count
+// towards its limit, and those past it wait in memory till a flush works.
+fn unflushed_past_the_limit(dir: String) {
+    let size = u64(nbt_of(at(1), "save 000").len())
+    var w = open_world(dir, "limit-flush", limit: size * 2)
+    w.provider.refuse(["flush"])
+    // Before a flush is refused they're no more than any others.
+    for x in 1i32..4 { w.save(x, "save 000") }
+    check(w.entities.sync() != none, "a refused flush says it's done")
+    w.told(["refused"], "a refused flush")
+    w.save(1, "save 001")
+    w.told(["refused", "in memory"], "the limit of what isn't flushed")
+    check(w.source.snapshot(w.id)!.len() == 3 and w.provider.has(RecordKind.Entities, 1) == some(nbt_of(at(1), "save 000")), "a save past the limit is in the journal")
+    w.reads(1, "save 001", "past the limit of what isn't flushed")
+    w.provider.refuse([])
+    w.told(["refused", "in memory", "taken"], "going on after a flush")
+    check(w.provider.has(RecordKind.Entities, 1) == some(nbt_of(at(1), "save 001")) and w.source.snapshot(w.id)!.len() == 4, "the save kept in memory isn't the provider's")
+    check(w.close() == none, "the store didn't close")
+}
+
+// A stop puts what waits in memory past the limit in the store's own journal, whether the provider
+// refuses the saves or only to flush them, and the next start gives it to the provider.
+fn stopped_past_the_limit(dir: String) {
+    let size = u64(nbt_of(at(1), "save 000").len())
+    for way in ["save", "flush"] {
+        var w = open_world(dir, "limit-stop-{way}", limit: size * 2, retry: 60000000000)
+        for x in 1i32..4 { w.save(x, "save 000") }
+        w.provider.refuse([way])
+        if way == "save" {
+            for i in 1i32..3 { w.save(1, "save 00{i}") }
+        } else {
+            check(w.entities.sync() != none, "a refused flush says it's done")
+        }
+        w.save(1, "save 003")
+        w.told(["refused", "in memory"], "the limit before a stop")
+        let had = w.source.snapshot(w.id)!.len()
+        check(w.close() != none, "a stop with saves left says it's done")
+        w.told(["refused", "in memory"], "a stop that loses nothing")
+        let all = w.source.snapshot(w.id)!
+        check(all.len() == had + 1 and all[had].nbt == some(nbt_of(at(1), "save 003")), "a stop while it refuses to {way} lost what was in memory: {all.len()} of {had}")
+        w.provider.refuse([])
+        var lines = List<Entry>()
+        match w.start("05-00-00", mut lines) {
+            Recovery.Done(_) => {},
+            other => panic("storage_refused: the start after a stop past the limit came to {other}: {lines}"),
+        }
+        check(w.provider.has(RecordKind.Entities, 1) == some(nbt_of(at(1), "save 003")), "the start after a stop past the limit lost a save")
+    }
+}
+
+// A save whose base the provider never said can't go in the journal, so a stop says it's lost, also
+// where the last flush is refused.
+fn lost_at_the_stop(dir: String) {
+    for flushes in [false, true] {
+        var w = open_world(dir, "lost-{flushes}", retry: 60000000000)
+        w.provider.refuse(if flushes { ["read", "save"] } else { ["read", "save", "flush"] })
+        w.save(1, "unknown")
+        w.save(2, "unknown too")
+        w.told(["in memory"], "saves on unknown revisions")
+        check(w.close() != none, "a stop that loses saves says it's done")
+        w.told(if flushes { ["in memory", "lost 2"] } else { ["in memory", "refused", "lost 2"] }, "a stop that loses saves")
+    }
+}
+
+// One that refuses everything isn't asked for each save, only in the retries, till it takes one.
+fn left_alone_while_away(dir: String) {
+    var w = open_world(dir, "away", retry: 60000000000)
+    w.provider.refuse(["save"])
+    for x in 0i32..12 { w.save(x, "held") }
+    let asked = saves_in(w.provider.calls())
+    check(asked == saves_of(8), "a provider that's away was asked for {asked}")
+    w.provider.refuse([])
+    w.save(12, "still away")
+    check(saves_in(w.provider.calls()).is_empty(), "a provider counts as back though it took nothing")
+    var checkpoint = w.stores.checkpoint()!
+    checkpoint.retry(20000000000, mut w.lines)
+    for x in 0i32..12 { check(w.provider.has(RecordKind.Entities, x) == some(nbt_of(at(x), "held")), "{x} wasn't taken in the retry") }
+    _ = w.provider.calls()
+    w.save(13, "back")
+    check(saves_in(w.provider.calls()) == [String("save 13")], "a provider that's back isn't given its saves")
+    check(w.close() == none, "the store didn't close")
+}
+
+// `save 0` and on, for `count` records.
+fn saves_of(count: i32) -> List<String> {
+    var out = List<String>()
+    for x in 0i32..count { out.push("save {x}") }
+    return out
+}
+
+// As `saves_of(12)`, and what it has of the records past the tenth can't be read, so none of them
+// is let in the journal while it's filled.
+fn filling() -> List<String> {
+    var out = saves_of(12)
+    for x in 10i32..26 { out.push("read {x}") }
+    return out
+}
+
+// Records refused for good that fill all the journal may hold don't keep the ones behind them, which
+// are in memory alone by then, from the provider.
+fn stuck_past_the_limit(dir: String) {
+    let size = u64(nbt_of(at(1), "stuck").len())
+    var w = open_world(dir, "stuck", limit: size * 10)
+    w.provider.refuse_all(filling())
+    for x in 0i32..12 { w.save(x, "stuck") }
+    for x in 20i32..26 { w.save(x, "stuck") }
+    check(w.source.snapshot(w.id)!.len() == 10, "the journal has more or less than its limit")
+    w.provider.refuse_all(saves_of(12))
+    let began = unsafe { Instant.now() }
+    for x in 20i32..26 {
+        while w.provider.has(RecordKind.Entities, x) == none {
+            check(unsafe { Instant.now() }.nanos_since(began) < 20000000000, "{x} never got past those refused for good")
+            unsafe { thread.sleep(500000) }
+        }
+    }
+    for x in 0i32..12 {
+        check(w.provider.has(RecordKind.Entities, x) == none, "{x} was saved though it's refused")
+        w.reads(x, "stuck", "a record refused for good, past the limit")
+    }
+    w.provider.refuse([])
+    w.told(["refused", "in memory", "taken"], "those refused for good, taken")
+    for x in 0i32..12 { check(w.provider.has(RecordKind.Entities, x) == some(nbt_of(at(x), "stuck")), "{x} isn't the provider's in the end") }
+    check(w.close() == none, "the store didn't close")
+}
+
+// While the provider is asked again for many saves, each call slow, reads are answered between.
+fn reads_come_first(dir: String) {
+    var w = open_world(dir, "reads-first")
+    w.save(100, "read")
+    w.provider.refuse(["save"])
+    for x in 0i32..60 { w.save(x, "held") }
+    w.provider.slow(3000000)
+    w.provider.refuse([])
+    _ = w.provider.calls()
+    let reads = 40usize
+    for _ in 0..reads { w.reads(100, "read", "reads while saves are tried again") }
+    let calls = w.provider.calls()
+    let mine = calls.filter(|c| c == "read 100").len()
+    check(mine == reads, "the reads weren't all the provider's: {calls}")
+    // All of them, but for those this thread had to wait for a processor to ask for.
+    var before = 0usize
+    var among = 0usize
+    for c in calls {
+        if c == "read 100" { before += 1 } else { among = before }
+    }
+    check(among * 2 >= reads, "only {among} of {reads} reads were answered before a pass was over: {calls}")
+    w.provider.slow(0)
+    w.told(["refused", "taken"], "a slow provider")
+    check(w.close() == none, "the store didn't close")
+}
+
+// An instance that faults while saves are held, and one in its place that refuses them too.
+fn replaced_while_refusing(dir: String) {
+    var w = open_world(dir, "replaced")
+    w.save(1, "before")
+    w.provider.refuse(["save"])
+    w.save(1, "held")
+    w.save(2, "held new")
+    w.provider.fault("read 50")
+    match w.entities.read_revision(at(50), mut w.lines) {
+        RevisionRead.Failed(true, _) => {},
+        other => panic("storage_refused: a faulted read came to {other}"),
+    }
+    w.reads(1, "held", "a replaced instance")
+    w.save(1, "held after it")
+    w.reads(2, "held new", "a replaced instance")
+    check(w.provider.has(RecordKind.Entities, 1) == some(nbt_of(at(1), "before")), "a refused save is there after a replacement")
+    w.provider.refuse([])
+    w.told(["refused", "taken"], "a replaced instance")
+    check(w.provider.has(RecordKind.Entities, 1) == some(nbt_of(at(1), "held after it")) and w.provider.has(RecordKind.Entities, 2) == some(nbt_of(at(2), "held new")), "the replaced instance doesn't have what was held")
+    check(w.close() == none, "the store didn't close")
+}
+
+// A record something else changed isn't written over: it stays held, the log names it, the close
+// says so, and the next start doesn't begin and keeps the journal.
+fn changed_by_another(dir: String) {
+    var w = open_world(dir, "foreign")
+    w.save(1, "ours")
+    w.provider.refuse(["save"])
+    w.save(1, "ours too")
+    w.provider.change(1, "theirs")
+    w.provider.refuse([])
+    w.told(["refused", "foreign 1"], "a record something else changed")
+    w.save(2, "beside")
+    check(w.provider.has(RecordKind.Entities, 2) == some(nbt_of(at(2), "beside")), "a foreign record stopped another")
+    w.reads(1, "ours too", "a foreign record")
+    unsafe { thread.sleep(RETRY * 5) }
+    let more = w.entities.untold()
+    w.lines.extend(more)
+    check(events(w.lines) == [String("refused"), String("foreign 1")], "a foreign record is named more than once: {events(w.lines)}")
+    check(w.provider.has(RecordKind.Entities, 1) == some(nbt_of(at(1), "theirs")), "a foreign record was written over")
+    // A new instance leaves it alone too, and goes on with the others.
+    w.provider.fault("read 50")
+    _ = w.entities.read_revision(at(50), mut w.lines)
+    w.save(3, "after a fault")
+    check(w.provider.has(RecordKind.Entities, 3) == some(nbt_of(at(3), "after a fault")), "a foreign record stopped another after a fault")
+    w.reads(1, "ours too", "a foreign record after a fault")
+    unsafe { thread.sleep(RETRY * 5) }
+    let after = w.entities.untold()
+    w.lines.extend(after)
+    check(events(w.lines) == [String("refused"), String("foreign 1")], "a foreign record is named again after a fault: {events(w.lines)}")
+    check(w.provider.has(RecordKind.Entities, 1) == some(nbt_of(at(1), "theirs")), "a foreign record was written over after a fault")
+    check(w.close() != none, "a stop with a save left says it's done")
+    let before = w.provider.copy_disk().nbt
+    var lines = List<Entry>()
+    match w.start("01-00-00", mut lines) {
+        Recovery.Done(_) => panic("storage_refused: a start wrote over a record something else changed"),
+        _ => {},
+    }
+    let said = lines[lines.len() - 1].message.copy()
+    check(said.contains("something other than this server changed the record dimensions/minecraft/overworld/entities/c.1.0.chunk. Put it back as it was, or move the rescue journal away"), "a start that stops doesn't say what to do: {said}")
+    check(w.provider.copy_disk().nbt == before, "a start that stops changed the provider")
+    var kept = false
+    for entry in walk("{w.case}/rescue")! {
+        if entry.path.contains("entities-provider-minecraft_overworld") { kept = true }
+    }
+    check(kept, "a start that stops let go of the journal")
+}
+
+// A chunk's revisions are numbers, so something else that saved it may have come to the same one:
+// it isn't taken for the save that's held. Nor for one before the newest, once another instance has
+// compared the two.
+fn chunk_changed_by_another(dir: String) {
+    for held in 1u8..3 {
+        var w = open_world(dir, "foreign-chunk-{held}", by_section: true)
+        var chunks = w.stores.take(RecordKind.Chunk)!
+        var lines = List<Entry>()
+        check(chunks.write([(at(3), some(sections_with([(0, 1u8)]).encode_snapshot()!))], 1, mut lines).all_written(), "a chunk's first save failed: {lines}")
+        w.provider.refuse(["save"])
+        for v in 0u8..held { check(chunks.write([(at(3), some(sections_with([(0, 2 + v)]).encode_snapshot()!))], 1, mut lines).all_written(), "a refused chunk failed: {lines}") }
+        var theirs = sections_with([(0, 9u8)])
+        theirs.revision = 2
+        w.provider.put_sections(3, theirs)
+        if held > 1 {
+            w.provider.fault("read 50")
+            _ = chunks.read_revision(at(50), mut lines)
+        }
+        w.provider.refuse([])
+        told(mut chunks, ["refused", "foreign 3"], "a chunk something else changed", mut lines)
+        unsafe { thread.sleep(RETRY * 5) }
+        check(w.provider.sections_of(3) == some(theirs.copy()), "a foreign chunk was written over")
+        let first = chunks.close()
+        check(w.close() != none or first != none, "a stop with a chunk left says it's done")
+        check(w.provider.sections_of(3) == some(theirs.copy()), "a stop wrote over a foreign chunk")
+    }
+}
+
+// An instance that comes up with nothing in the place of one that faulted ends the store, rather
+// than have every chunk made anew over what may only be missing.
+fn replaced_by_an_empty_one(dir: String) {
+    var w = open_world(dir, "emptied")
+    w.provider.change(1, "from before")
+    w.save(1, "ours")
+    w.provider.empty()
+    w.provider.fault("read 50")
+    _ = w.entities.read_revision(at(50), mut w.lines)
+    check(not w.entities.write([(at(2), some(record(at(2), "beside")))], 1, mut w.lines).all_written(), "a store goes on without the records it had: {w.lines}")
+    match w.entities.read_revision(at(1), mut w.lines) {
+        RevisionRead.Failed(_, _) => {},
+        other => panic("storage_refused: a record that's gone reads as {other}"),
+    }
+    check(w.provider.copy_disk().nbt.is_empty(), "a store that ended was given a save")
+    check(w.close() != none, "a store that ended says it's done")
+}
+
+// A stop, and a crash, while saves are held: the journal has them, and the next start gives them to
+// the provider, whatever it had taken by then.
+fn stopped_while_refusing(dir: String) {
+    for crash in [false, true] {
+        for partly in [false, true] {
+            var w = open_world(dir, "stopped-{crash}-{partly}")
+            w.save(1, "first")
+            let old = w.provider.copy_disk().nbt
+            w.provider.refuse(["save"])
+            w.save(1, "second")
+            w.save(1, "third")
+            w.save(2, "new")
+            var lines = List<Entry>()
+            if partly {
+                // The provider takes one of them before the server ends.
+                w.provider.refuse(["save 2"])
+                let began = unsafe { Instant.now() }
+                while w.provider.has(RecordKind.Entities, 1) != some(nbt_of(at(1), "third")) {
+                    check(unsafe { Instant.now() }.nanos_since(began) < 20000000000, "one record alone was never taken")
+                    unsafe { thread.sleep(500000) }
+                }
+            }
+            let copied = "{w.case}-crashed"
+            if crash {
+                // As the disk was the moment the process ended.
+                copy_dir_all(w.case.copy(), copied.copy())!
+            }
+            let why = w.close()
+            check(why != none and why!.contains("refused"), "a stop with saves left says {why}")
+            check(partly or w.provider.copy_disk().nbt == old, "a refused save is on the provider's disk")
+            w.provider.refuse([])
+            if crash { w.case = copied }
+            match w.start("02-00-00", mut lines) {
+                Recovery.Done(_) => {},
+                other => panic("storage_refused: the start after a stop while saves were refused came to {other}: {lines}"),
+            }
+            check(w.provider.has(RecordKind.Entities, 1) == some(nbt_of(at(1), "third")) and w.provider.has(RecordKind.Entities, 2) == some(nbt_of(at(2), "new")), "the start after it lost a save (crash: {crash}, partly: {partly})")
+        }
+    }
+}
+
+fn player_tag(score: u64) -> Tag {
+    let id = Uuid.parse(String(PLAYER))!
+    return compound([("UUID", Tag.IntArray(id.ints())), ("DataVersion", Tag.Int(DATA_VERSION)), ("Score", Tag.Int(i32.wrap(score)))])
+}
+
+// The saver of a server with a dimension a provider keeps, in the saver's own journal with the
+// players, as a plugin's world is, or in one of the dimension's own.
+struct Server {
+    case: String
+    provider: Provider
+    id: StoreId
+    saving: Saving
+    playback: LiveJournal
+    owners: StoreOwners
+    stores: DimensionStores
+    tick: u64
+    net: Net
+}
+
+fn open_server(dir: String, name: String, limit: u64 = 1 << 20, own_journal: bool = false, by_section: bool = false, retry: u64 = RETRY, dimension: str = DIMENSION) -> Server {
+    let case = "{dir}/{name}"
+    new_world(case)
+    let folder = "{case}/world"
+    let pin = pin_first(folder.copy(), "test-store", 1)!
+    let id = StoreId { world: pin.world.to_string(), dimension: String(dimension) }
+    let source = LiveJournal.new("world", folder)
+    let playback = source.for_provider(id.world.copy())
+    let provider = Provider.new()
+    var owners = StoreOwners.new()
+    owners.set_retries_for_test(limit, retry)
+    var lines = List<Entry>()
+    let factory = MemoryFactory { provider: provider.copy(), by_section: by_section }
+    var stores = if own_journal {
+        let journal = LiveProviderJournal.open(setup_of(case, "entities-provider-minecraft_overworld", true), folder.copy(), id.dimension, playback.copy(), mut lines)!
+        owners.open_pinned(folder, pin.world, id.dimension, factory, journal)!
+    } else {
+        owners.open_pinned(folder, pin.world, id.dimension, factory, playback.copy())!
+    }
+    check(stores.open_provider(mut lines) == none and lines.is_empty(), "{name}: the provider opens: {lines}")
+    let net = Net.new()!
+    var saving = Saving.start(PlayerFiles { folder: "{folder}/players/data" }, folder.copy(), net.waker()!)
+    saving.open_journal_with(setup_of(case, "journal", false), some(source))
+    saving.provider(String(dimension), if own_journal { stores.checkpoint()! } else { stores.shared_checkpoint()! })
+    return Server { case: case, provider: provider, id: id, saving: saving, playback: playback, owners: owners, stores: stores, tick: 0, net: net }
+}
+
+impl Server {
+    // A tick's batch: the player, with their file, and the entity chunk at `x` named `name`.
+    fn batch(mut self, x: i32, name: String) -> List<Entry> {
+        self.hand_over(x, name)
+        return self.done()
+    }
+
+    fn hand_over(mut self, x: i32, name: String) {
+        self.tick += 1
+        self.saving.tick = self.tick
+        self.saving.snapshot(self.tick, [Save.Entities("dimensions/{self.id.dimension.replace(":", "/")}/entities", at(x), some(named(at(x), name)))], live: [Save.Player(Uuid.parse(String(PLAYER))!, String("Tester"), player_tag(self.tick))], batch_seq: self.tick, entity_tick: some(self.tick))
+    }
+
+    // What the journal lets go of after a full save: everything before it that needn't stay.
+    fn full_save(mut self) {
+        self.saving.base()
+        let gen = self.saving.bases()
+        _ = self.saving.prune(gen)!
+        _ = self.done()
+    }
+
+    // Whether the saver says that everything handed to it is written.
+    fn all_written(self) -> bool {
+        var keeper = self.saving.flusher()
+        var asked = keeper.ask()
+        return asked.wait() == some(true)
+    }
+
+    fn done(mut self) -> List<Entry> {
+        self.saving.wait()
+        var lines = List<Entry>()
+        for logged in self.saving.take_done() { lines.extend(logged.copy()) }
+        return lines
+    }
+
+    // The player's file and the journal are both of the last batch.
+    fn saved_player(mut self, what: str) {
+        let seq = self.saving.take_journal_durable()
+        check(seq == self.tick, "{what}: the journal says {seq}, not {self.tick}")
+        check(read("{self.case}/world/players/data/{PLAYER}.dat")! == gzipped(player_tag(self.tick)), "{what}: the player isn't saved")
+    }
+
+    fn has(self, x: i32, name: String) -> bool {
+        return self.provider.has(RecordKind.Entities, x) == some(nbt_of(at(x), name))
+    }
+}
+
+// The saver goes on saving players while the provider refuses, says so to a flush, keeps what's held
+// through a prune, and gives the provider all of it after.
+fn saver_goes_on(dir: String) {
+    var s = open_server(dir, "saver")
+    check(s.batch(1, "one").is_empty(), "a batch the provider takes logs something")
+    s.saved_player("a batch the provider takes")
+    s.saving.begin_flush()
+    check(s.saving.flush_status() == (true, true), "a flush with nothing refused isn't done")
+    s.provider.refuse(["save"])
+    var lines = s.batch(1, "two")
+    s.saved_player("a refused save")
+    lines.extend(s.batch(2, "new"))
+    lines.extend(s.batch(1, "three"))
+    s.saved_player("several refused saves")
+    check(events(lines) == [String("refused")], "the saver logs {lines}")
+    s.saving.begin_flush()
+    check(s.saving.flush_status() == (true, false), "a flush says it's done while saves are refused")
+    check(not s.all_written(), "the saver says all is written while saves are refused")
+    // A full save, and the prune after it: only what's held stays.
+    s.saving.base()
+    let gen = s.saving.bases()
+    let pruned = s.saving.prune(gen)!
+    _ = s.done()
+    var said = pruned
+    check(said.wait() == some(true), "the prune doesn't say the journal is its own")
+    let kept = s.playback.snapshot(s.id)!
+    check(kept.len() == 4, "the prune kept {kept.len()} records of the two held")
+    s.provider.refuse([])
+    s.saving.begin_flush()
+    check(s.saving.flush_status() == (true, true), "a flush doesn't say it's done once the provider takes saves")
+    check(s.has(1, "three") and s.has(2, "new"), "the provider doesn't have what was held")
+    lines = s.batch(1, "four")
+    check(events(lines) == [String("taken")], "the saver logs {lines} once all is taken")
+    s.saved_player("a batch after it")
+    check(s.has(1, "four"), "saves don't go on")
+    s.full_save()
+    check(s.playback.snapshot(s.id)!.is_empty(), "a prune with nothing held keeps records")
+    s.saving.clean()
+    _ = s.done()
+    check(journal_files("{s.case}/rescue", "journal").is_empty(), "a clean stop left its journal")
+    check(s.stores.drain_rest().is_empty(), "the store didn't close")
+}
+
+// What the provider took and never flushed stays in the journal through every prune, so a crash
+// that takes it from the provider loses none of it: taken at once, in a retry, and by an instance
+// that replaced the one it was refused by.
+fn saver_keeps_what_is_not_flushed(dir: String) {
+    for way in ["at-once", "in-a-retry", "by-another"] {
+        // Only the way that's tried takes the saves.
+        var s = open_server(dir, "saver-unflushed-{way}", retry: if way == "in-a-retry" { RETRY } else { 60000000000 })
+        _ = s.batch(1, "one")
+        s.provider.refuse(if way == "at-once" { ["flush"] } else { ["save", "flush"] })
+        _ = s.batch(1, "two")
+        _ = s.batch(2, "new")
+        s.provider.refuse(["flush"])
+        if way == "by-another" {
+            var entities = s.stores.take(RecordKind.Entities)!
+            var lines = List<Entry>()
+            check(not s.has(1, "two"), "the save was taken before the instance was replaced")
+            s.provider.fault("read 50")
+            _ = entities.read_revision(at(50), mut lines)
+            _ = entities.read_revision(at(50), mut lines)
+            check(entities.close() == none, "the entities' store didn't close")
+        }
+        let began = unsafe { Instant.now() }
+        while not s.has(1, "two") or not s.has(2, "new") {
+            check(unsafe { Instant.now() }.nanos_since(began) < 20000000000, "{way}: the provider never took the saves")
+            unsafe { thread.sleep(500000) }
+        }
+        s.full_save()
+        s.full_save()
+        let left = s.provider.after_a_crash()
+        check(left.has(RecordKind.Entities, 1) == some(nbt_of(at(1), "one")) and left.has(RecordKind.Entities, 2) == none, "{way}: a flush went through")
+        let crashed = "{s.case}-crashed"
+        copy_dir_all(s.case.copy(), crashed.copy())!
+        start_shared(crashed, left, s.id.world, "04-00-00")
+        check(left.has(RecordKind.Entities, 1) == some(nbt_of(at(1), "two")) and left.has(RecordKind.Entities, 2) == some(nbt_of(at(2), "new")), "{way}: a save the provider never flushed is lost")
+        // Once it's flushed, the journal lets go of it.
+        s.provider.refuse([])
+        s.saving.begin_flush()
+        check(s.saving.flush_status() == (true, true), "{way}: a flush that works isn't done")
+        s.full_save()
+        check(s.playback.snapshot(s.id)!.is_empty(), "{way}: a prune keeps what was flushed")
+        check(s.stores.drain_rest().is_empty(), "the store didn't close")
+    }
+}
+
+// The next start of a server with its records in the saver's journal, which must go well.
+fn start_shared(case: String, provider: Provider, world: String, stamp: str) {
+    var lines = List<Entry>()
+    var stores = MemoryStores { provider: provider.copy(), by_section: false, named: world.copy(), owners: StoreOwners.new(), opened: none }
+    match recover_shared("{case}/rescue", "{case}/world", String("world"), "2026-12-22_{stamp}", none, Locale.En, mut stores, mut lines, Set<String>()) {
+        Recovery.Done(_) => {},
+        other => panic("storage_refused: the start after it came to {other}: {lines}"),
+    }
+}
+
+// A world let go of right after a save of it: the save goes to its provider first.
+fn saver_lets_go_after_the_saves(dir: String) {
+    var s = open_server(dir, "saver-retires")
+    // The saver takes them all at once.
+    s.saving.hold()
+    s.hand_over(1, "one")
+    s.hand_over(2, "last")
+    s.saving.retire_provider(String(DIMENSION))
+    s.saving.release()
+    _ = s.done()
+    check(s.has(1, "one") and s.has(2, "last"), "a save handed over before its world was let go of is lost")
+    check(s.stores.drain_rest().is_empty(), "the store didn't close")
+}
+
+// A world let go of takes its own failed saves along, not those of one whose name starts with its.
+fn saver_keeps_the_failures_of_others(dir: String) {
+    var s = open_server(dir, "saver-names", dimension: "test:a/b")
+    s.provider.refuse(["corrupt 5"])
+    check(s.batch(5, "one").len() == 1 and not s.all_written(), "a corrupt record is saved")
+    for other in ["test:a", "test:a/b/c", "other:a/b"] {
+        s.saving.retire_provider(String(other))
+        _ = s.done()
+        check(not s.all_written(), "letting go of {other} let go of a failed save of another world")
+    }
+    s.saving.retire_provider(s.id.dimension.copy())
+    _ = s.done()
+    check(s.all_written(), "a world's failed save is left after it was let go of")
+    check(s.stores.drain_rest().is_empty(), "the store didn't close")
+}
+
+// Past the limit, players are saved as before and the saves of what's held stay in memory; they go
+// in the journal by themselves once the provider has taken some, or as the server stops.
+fn saver_past_the_limit(dir: String) {
+    let size = u64(nbt_of(at(1), "save 000").len())
+    for stops in [false, true] {
+        var s = open_server(dir, "saver-limit-{stops}", limit: size * 2)
+        s.provider.refuse(["save"])
+        var lines = List<Entry>()
+        for i in 0i32..5 { lines.extend(s.batch(1, "save 00{i}")) }
+        s.saved_player("past the limit")
+        check(events(lines) == [String("refused"), String("in memory")], "the saver logs {lines} past the limit")
+        check(s.playback.snapshot(s.id)!.len() == 2, "the journal has more than its limit")
+        if stops {
+            s.saving.settle_providers(SETTLE_NANOS)
+            _ = s.done()
+            let all = s.playback.snapshot(s.id)!
+            check(all.len() == 3 and all[2].nbt == some(nbt_of(at(1), "save 004")), "a stop didn't put what's in memory in the journal: {all.len()}")
+            check(not s.stores.drain_rest().is_empty(), "a stop with saves left says it's done")
+            // The journal stays, though the saver is told of a clean stop.
+            s.saving.clean()
+            _ = s.done()
+            check(journal_files("{s.case}/rescue", "journal").len() == 1, "a stop with saves left removed the journal")
+            continue
+        }
+        s.provider.refuse([])
+        let began = unsafe { Instant.now() }
+        while not s.has(1, "save 004") {
+            check(unsafe { Instant.now() }.nanos_since(began) < 20000000000, "saves don't go on after the limit: {lines}")
+            unsafe { thread.sleep(RETRY) }
+            lines.extend(s.batch(2, "beside"))
+            s.saved_player("going on after the limit")
+        }
+        s.saving.begin_flush()
+        check(s.saving.flush_status() == (true, true), "a flush after the limit isn't done")
+        lines.extend(s.batch(2, "last"))
+        check(events(lines) == [String("refused"), String("in memory"), String("taken")], "the saver logs {lines} after the limit")
+        check(s.stores.drain_rest().is_empty(), "the store didn't close")
+    }
+}
+
+// As `stuck_past_the_limit`, in the saver's journal: each batch takes what may go in it.
+fn saver_goes_past_the_stuck(dir: String) {
+    let size = u64(nbt_of(at(1), "stuck").len())
+    var s = open_server(dir, "saver-stuck", limit: size * 10)
+    s.provider.refuse_all(filling())
+    var lines = List<Entry>()
+    for x in 0i32..12 { lines.extend(s.batch(x, "stuck")) }
+    for x in 20i32..26 { lines.extend(s.batch(x, "stuck")) }
+    check(s.playback.snapshot(s.id)!.len() == 10, "the journal has more or less than its limit")
+    s.provider.refuse_all(saves_of(12))
+    let began = unsafe { Instant.now() }
+    for x in 20i32..26 {
+        while not s.has(x, "stuck") {
+            check(unsafe { Instant.now() }.nanos_since(began) < 20000000000, "{x} never got past those refused for good: {lines}")
+            unsafe { thread.sleep(RETRY) }
+            lines.extend(s.batch(100, "beside"))
+            s.saved_player("records refused for good")
+        }
+    }
+    for x in 0i32..12 { check(not s.has(x, "stuck"), "{x} was saved though it's refused") }
+    s.provider.refuse([])
+    s.saving.begin_flush()
+    lines.extend(s.batch(100, "last"))
+    s.saving.begin_flush()
+    check(s.saving.flush_status() == (true, true), "a flush isn't done once all are taken")
+    for x in 0i32..12 { check(s.has(x, "stuck"), "{x} isn't the provider's in the end") }
+    check(s.stores.drain_rest().is_empty(), "the store didn't close")
+}
+
+// A chunk whose provider wants it whole rather than what changed of it, in the saver's journal: the
+// whole chunk is journaled in its place, at the same revision. The store hands the saver the save,
+// as it couldn't know what it builds on at first.
+fn saver_saves_a_chunk_whole(dir: String) {
+    var s = open_server(dir, "saver-whole", by_section: true)
+    var first = sections_with([(0, 1u8), (1, 1u8)])
+    first.revision = 1
+    s.provider.put_sections(3, first)
+    s.provider.refuse(["read"])
+    var direct = s.stores.shared_checkpoint()!
+    let second = sections_with([(0, 2u8), (1, 1u8)])
+    var lines = List<Entry>()
+    let order = JournalRevision { tick: 0, saver: true, prefix: String("journal"), file: 0, batch: 0, index: 0 }
+    check(direct.prepare(RecordKind.Chunk, at(3), Contents.Sections(second.copy()), order, false, mut lines) == Prepared.Aside, "a save on an unknown revision may be journaled")
+    s.provider.refuse(["changes 3"])
+    lines.extend(s.batch(1, "beside"))
+    let has = s.provider.sections_of(3)!
+    check(has.sections == second.sections and has.revision == 2, "the provider has {has}: {lines}")
+    let chunks = s.playback.snapshot(s.id)!.filter(|given| given.kind == RecordKind.Chunk)
+    check(chunks.len() == 1 and chunks[0].sections!.snapshot and chunks[0].sections!.base == 1 and chunks[0].sections!.revision == 2, "the journal doesn't have the whole chunk: {chunks.len()}")
+    s.saved_player("a chunk saved whole")
+    check(s.stores.drain_rest().is_empty(), "the store didn't close")
+}
+
+// A record that can't be saved, as what the provider has of it doesn't read, stops no other save,
+// and the log says so once.
+fn saver_goes_past_a_corrupt_record(dir: String) {
+    for own_journal in [false, true] {
+        var s = open_server(dir, "saver-corrupt-{own_journal}", own_journal: own_journal)
+        s.provider.refuse(["corrupt 5"])
+        let first = s.batch(5, "one")
+        check(first.len() == 1 and first[0].message.contains("Failed to save") and first[0].message.contains("its bytes don't read"), "a corrupt record logs {first}")
+        s.saved_player("a corrupt record")
+        s.saving.begin_flush()
+        check(s.batch(5, "two").is_empty(), "a corrupt record is logged again")
+        check(s.saving.flush_status() == (true, false), "a flush says it's done though a record can't be saved")
+        check(not s.all_written(), "the saver says all is written though a record can't be saved")
+        s.saving.begin_flush()
+        check(s.saving.flush_status() == (true, false), "a later flush says it's done though a record's last save failed")
+        check(s.batch(1, "beside").is_empty() and s.has(1, "beside"), "a corrupt record stopped another")
+        s.saved_player("a save beside a corrupt record")
+        s.provider.refuse([])
+        s.saving.begin_flush()
+        check(s.batch(5, "three").is_empty() and s.has(5, "three"), "a record that reads again isn't saved")
+        check(s.saving.flush_status() == (true, true), "a flush isn't done once the record reads again")
+        check(s.all_written(), "the saver never says again that all is written")
+        check(s.stores.drain_rest().is_empty(), "the store didn't close")
+    }
+}
+
+// A stop and the next start of a server whose provider refused to the end.
+fn saver_stops_while_refusing(dir: String) {
+    var s = open_server(dir, "saver-stop")
+    _ = s.batch(1, "one")
+    s.provider.refuse(["save", "flush"])
+    _ = s.batch(1, "two")
+    _ = s.batch(2, "new")
+    s.saving.settle_providers(SETTLE_NANOS)
+    _ = s.done()
+    check(not s.stores.drain_rest().is_empty(), "a stop with saves left says it's done")
+    s.provider.refuse([])
+    // What the stop left, copied: this process's saver still has the journal's file open, and Windows
+    // moves no folder with an open file in it.
+    let left = "{s.case}-left"
+    copy_dir_all(s.case.copy(), left.copy())!
+    start_shared(left, s.provider, s.id.world, "03-00-00")
+    check(s.has(1, "two") and s.has(2, "new"), "the start after it lost a save")
+}
+
+pub fn main() {
+    let dir = temp_dir()!
+    refused_then_taken(dir)
+    refused_for_good(dir)
+    refused_reads(dir)
+    refused_flushes(dir)
+    refused_sections(dir, true)
+    refused_sections(dir, false)
+    first_saves_through_a_crash(dir)
+    journal_checks_the_bytes(dir)
+    past_the_limit(dir)
+    unflushed_past_the_limit(dir)
+    stopped_past_the_limit(dir)
+    lost_at_the_stop(dir)
+    left_alone_while_away(dir)
+    stuck_past_the_limit(dir)
+    reads_come_first(dir)
+    replaced_while_refusing(dir)
+    changed_by_another(dir)
+    chunk_changed_by_another(dir)
+    saves_without_a_read(dir)
+    changed_since_it_was_known(dir)
+    first_saves_without_a_read(dir)
+    first_saves_by_region(dir)
+    asks_again_after_a_drain(dir)
+    replaced_by_an_empty_one(dir)
+    stopped_while_refusing(dir)
+    saver_goes_on(dir)
+    saver_keeps_what_is_not_flushed(dir)
+    saver_lets_go_after_the_saves(dir)
+    saver_keeps_the_failures_of_others(dir)
+    saver_past_the_limit(dir)
+    saver_goes_past_the_stuck(dir)
+    saver_saves_a_chunk_whole(dir)
+    saver_goes_past_a_corrupt_record(dir)
+    saver_stops_while_refusing(dir)
+    remove_dir_all(dir)!
+    println("ok")
+}

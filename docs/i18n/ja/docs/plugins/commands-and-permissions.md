@@ -89,7 +89,7 @@ pub fn ping(ctx: GlobalCtx, src: Source, target: Player?) -> Text ! Text {
 
 | ヘルパー | 動作 |
 | --- | --- |
-| `CommandInput.read(data)` | コマンド呼び出しの入力を読み取ります：`command`（登録時の名前）、`sender`（`Source`）、名前ごとの `args`、補完要求の引数と入力途中のテキストである `suggest`。 |
+| `CommandInput.read(data)` | コマンド呼び出しの入力を読み取ります：`command`（登録時の名前）、`label`（`shop:balance` のような、入力されたままの名前）、`sender`（`Source`）、名前ごとの `args`、補完要求の引数と入力途中のテキストである `suggest`。 |
 | `arg_text(cmd, name)` | `String` の引数、またはプラグイン独自の引数の生のテキスト。 |
 | `arg_value<T>(cmd, name)` | `i32`、`BlockPos`、`Greedy` などの `T` として読み取った引数。 |
 | `arg_player(cmd, name)` | `Player` の引数。 |
@@ -113,6 +113,7 @@ pub fn ping(ctx: GlobalCtx, src: Source, target: Player?) -> Text ! Text {
 | `permission` | 必要なノード、または空の文字列。 |
 | `scope` | プレイヤーだけがそのリージョンで実行するなら `"region"`、グローバルインスタンスで実行し、コンソールと RCON も実行できるようにするなら `"global"`。 |
 | `replace` | `whole_world` を持つプラグイン用の bool。Bukkit プラグインのコマンドと同じく、バニラにその名前があっても `/<name>` を使います。そのときバニラのコマンドは `/minecraft:<name>` になり、関数からは以前のまま使えます。Calcite 自身の名前は使えません。 |
+| `namespace` | `shop` のような、プラグインの[データフォルダー](data-and-config.md)の名前（小文字）。コマンドは `/<plugin>:<name>` の代わりに `/shop:<name>` になります。`path` が同じでも `namespace` が違えば別のコマンドで、最初のものが短い名前を使います。`data_folder` の権限が必要です。 |
 
 コマンドの呼び出しが `COMMAND_ANSWER_UNKNOWN` を返すと、送信者にはそのコマンドがないことになり、未知のコマンドに対するサーバー自身の返答が届きます。
 

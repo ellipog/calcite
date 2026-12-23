@@ -9,6 +9,7 @@ import jrt.mirrors.{ABSTRACT, BRIDGE, ENUM_FLAG, FINAL, IS_ACCESSIBLE, MEMBER_AT
 import jrt.object.{hash_of}
 import jrt.throwable.{init_wrapping}
 import jrt.vm.{Vm}
+import jrt.waits.{MAKE_FRAME, MEMBER_FRAME}
 
 // `Field`, `Method`, `Constructor`, `Parameter`, `RecordComponent` and `Modifier`.
 //
@@ -99,12 +100,13 @@ pub fn own_constructors(vm: mut Vm, class: i32) -> List<Ref> ! Thrown {
 }
 
 /// What's known of a method or a constructor. One of an interface the converter wrote nothing about
-/// is an ordinary abstract one.
+/// is an ordinary abstract one, and one of a class, such as `Object`'s that a proxy answers, isn't.
 pub fn method_info(vm: mut Vm, m: Ref) -> MethodInfo ! Thrown {
     let class = try member_class(vm, m)
     let at = vm.peek_i(m, MEMBER_AT)
     if at < 0 {
-        return MethodInfo { flags: PUBLIC | ABSTRACT, code: -1, name: try member_name(vm, m), desc: try member_type(vm, m), signature: "", annotations: "", throws: [], param_annotations: [], default_value: "", param_names: [] }
+        let flags = if vm.classes[usize.wrap(class)].is_interface { PUBLIC | ABSTRACT } else { PUBLIC }
+        return MethodInfo { flags: flags, code: -1, name: try member_name(vm, m), desc: try member_type(vm, m), signature: "", annotations: "", throws: [], param_annotations: [], default_value: "", param_names: [] }
     }
     return notes_of(mut vm, class).value.methods[usize.wrap(at)].copy()
 }
@@ -678,15 +680,27 @@ fn unpack(vm: mut Vm, takes: List<String>, args: Ref) -> (List<Ref>, List<i64>) 
 }
 
 /// Runs a method or a constructor on `on` with an `Object[]`, and gives what it gives in a box.
+//~ pausable
 pub fn run_member(vm: mut Vm, this: Ref, info: MethodInfo, on: Ref, args: Ref) -> Ref ! Thrown {
-    let (takes, _) = types_of(info.desc)
-    let (refs, numbers) = try unpack(mut vm, takes, args)
+    let (refs, numbers) = try given_to(mut vm, info, args)
     if info.code < 0 {
         let message = "the code of {try member_text(mut vm, this)}"
         return try left_out<Ref>(mut vm, message)
     }
-    let call = vm.call_member
-    return try call(mut vm, info.code, on, refs, numbers)
+    match (vm.pausable_member)(mut vm, info.code, on, refs, numbers) {
+        ok(v) => return v,
+        err(e) => fail vm.leave(e, MEMBER_FRAME, refs, numbers),
+    }
+}
+
+// The arguments for `run_member`, which are what they were if it goes on after a wait: the plugin may
+// have changed its array since.
+fn given_to(vm: mut Vm, info: MethodInfo, args: Ref) -> (List<Ref>, List<i64>) ! Thrown {
+    if let f = vm.back_to(MEMBER_FRAME) {
+        return (f.refs, f.prims)
+    }
+    let (takes, _) = types_of(info.desc)
+    return try unpack(mut vm, takes, args)
 }
 
 // `InvocationTargetException` with what the method threw.
@@ -698,8 +712,13 @@ fn wrapped(vm: mut Vm, e: Thrown) -> Thrown ! Thrown {
 }
 
 /// `run_member` for a method, after Java's checks of its class and its object.
+//~ pausable
 pub fn call_method(vm: mut Vm, this: Ref, info: MethodInfo, on: Ref, args: Ref) -> Ref ! Thrown {
     let class = try member_class(vm, this)
+    // One that goes on after a wait passed them before.
+    if vm.goes_into(MEMBER_FRAME) {
+        return try run_wrapped(mut vm, this, info, on, args)
+    }
     if info.flags & STATIC != 0 {
         let set_up = vm.set_up
         _ = try set_up(mut vm, class)
@@ -712,41 +731,79 @@ pub fn call_method(vm: mut Vm, this: Ref, info: MethodInfo, on: Ref, args: Ref) 
             fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, its_message)
         }
     }
-    let (takes, _) = types_of(info.desc)
+    return try run_wrapped(mut vm, this, info, on, args)
+}
+
+// `run_member` with what the method throws in an exception of reflection's.
+//~ pausable
+fn run_wrapped(vm: mut Vm, this: Ref, info: MethodInfo, on: Ref, args: Ref) -> Ref ! Thrown {
     // What's wrong with the call itself isn't the method's, so it isn't wrapped.
-    let (refs, numbers) = try unpack(mut vm, takes, args)
+    let (refs, numbers) = try given_to(mut vm, info, args)
     if info.code < 0 {
         let message = "the code of {try member_text(mut vm, this)}"
         return try left_out<Ref>(mut vm, message)
     }
-    let call = vm.call_member
-    match call(mut vm, info.code, on, refs, numbers) {
+    match (vm.pausable_member)(mut vm, info.code, on, refs, numbers) {
         ok(v) => return v,
-        err(e) => fail try wrapped(mut vm, e),
+        err(e) => {
+            let left = vm.leave(e, MEMBER_FRAME, refs, numbers)
+            fail try wrapped(mut vm, left)
+        },
     }
 }
 
 //@ java/lang/reflect/Method.invoke(Ljava/lang/Object;[Ljava/lang/Object;)Ljava/lang/Object;
+//~ pausable
 pub fn invoke(vm: mut Vm, this: Ref, on: Ref, args: Ref) -> Ref ! Thrown {
     let info = try method_info(mut vm, this)
     let class = try member_class(vm, this)
-    try check_use(mut vm, this, class, info.flags)
+    if not vm.goes_on() {
+        try check_use(mut vm, this, class, info.flags)
+    }
     return try call_method(mut vm, this, info, on, args)
 }
 
 /// A new object of a constructor's class, with whatever it throws as it is.
+//~ pausable
 pub fn construct(vm: mut Vm, this: Ref, info: MethodInfo, args: Ref) -> Ref ! Thrown {
-    let class = try member_class(vm, this)
-    let set_up = vm.set_up
-    _ = try set_up(mut vm, class)
-    let made = try vm.create(class)
-    _ = try run_member(mut vm, this, info, made, args)
+    var made = NULL
+    if let f = vm.back_to(MAKE_FRAME) {
+        made = f.refs[0]
+    } else {
+        let class = try member_class(vm, this)
+        let set_up = vm.set_up
+        _ = try set_up(mut vm, class)
+        made = try vm.create(class)
+    }
+    if let err(e) = run_member(mut vm, this, info, made, args) {
+        fail vm.leave(e, MAKE_FRAME, [made], [])
+    }
     return made
 }
 
+/// `construct` for library code that couldn't go on after a wait in the constructor.
+//~ boundary
+pub fn construct_now(vm: mut Vm, this: Ref, info: MethodInfo, args: Ref) -> Ref ! Thrown {
+    let hidden = vm.pin()
+    match construct(mut vm, this, info, args) {
+        ok(made) => {
+            vm.unpin(hidden)
+            return made
+        },
+        err(e) => {
+            vm.unpin(hidden)
+            fail e
+        },
+    }
+}
+
 //@ java/lang/reflect/Constructor.newInstance([Ljava/lang/Object;)Ljava/lang/Object;
+//~ pausable
 pub fn new_instance(vm: mut Vm, this: Ref, args: Ref) -> Ref ! Thrown {
     let info = try method_info(mut vm, this)
+    if vm.goes_into(MAKE_FRAME) {
+        return try make_wrapped(mut vm, info, 0, [], [])
+    }
     let class = try member_class(vm, this)
     try check_use(mut vm, this, class, info.flags)
     let flags = class_flags(mut vm, class)
@@ -764,10 +821,24 @@ pub fn new_instance(vm: mut Vm, this: Ref, args: Ref) -> Ref ! Thrown {
         let message = "the code of {try member_text(mut vm, this)}"
         return try left_out<Ref>(mut vm, message)
     }
-    let made = try vm.create(class)
-    let call = vm.call_member
-    if let err(e) = call(mut vm, info.code, made, refs, numbers) {
-        fail try wrapped(mut vm, e)
+    return try make_wrapped(mut vm, info, class, refs, numbers)
+}
+
+// The object itself. Its frame has that and then its arguments.
+//~ pausable
+fn make_wrapped(vm: mut Vm, info: MethodInfo, class: i32, refs: List<Ref>, numbers: List<i64>) -> Ref ! Thrown {
+    var all = refs.copy()
+    var given = numbers.copy()
+    if let f = vm.back_to(MAKE_FRAME) {
+        all = f.refs
+        given = f.prims
+    } else {
+        all.push(try vm.create(class))
+    }
+    let made = all[all.len() - 1]
+    if let err(e) = (vm.pausable_member)(mut vm, info.code, made, all, given) {
+        let left = vm.leave(e, MAKE_FRAME, all, given)
+        fail try wrapped(mut vm, left)
     }
     return made
 }

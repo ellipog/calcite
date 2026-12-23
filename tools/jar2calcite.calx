@@ -7,14 +7,18 @@ import std.process.{exit}
 import std.time.{Instant}
 import tools.jar2calcite.emit.{Written, write as write_program}
 import tools.jar2calcite.flow.{Names, read_names}
-import tools.jar2calcite.jar.{Jar, MOST_JAR, Platform, PluginInfo, platform_name, read_jar}
+import tools.jar2calcite.group.{Group, PluginJar, grouped}
+import tools.jar2calcite.jar.{Jar, MOST_JAR, Platform, PluginInfo, names as listed, platform_name, read_jar}
 import tools.jar2calcite.library.{Lib, read_library}
-import tools.jar2calcite.pack.{pack, plan, server_files, unheard, write_all}
+import tools.jar2calcite.licences.{judge}
+import tools.jar2calcite.loaders.{LibraryJar, Member, World, new_world, open_library}
+import tools.jar2calcite.maven.{Artifact, CENTRAL, Store, artifact, is_not_there, open_store}
+import tools.jar2calcite.pack.{Plan, asks_for, pack, plan, server_files, unheard, write_all}
 import tools.jar2calcite.program.{Program}
 import tools.jar2calcite.reflect.{build}
 import tools.repo.{root}
 
-// Turns a Java plugin's jar into a Calcite plugin. `HELP` says how it's used.
+// Turns Java plugins' jars into a Calcite plugin. `HELP` says how it's used.
 
 const HELP: str = #"
 Turns a Java plugin for Bukkit or Paper into a Calcite plugin. No Java is needed.
@@ -22,16 +26,25 @@ Turns a Java plugin for Bukkit or Paper into a Calcite plugin. No Java is needed
   calx tools/jar2calcite.calx PLUGIN.jar [OUT.calcite]
       Makes the bundle that goes in a server's `plugins` folder. Without OUT it's named after the
       plugin and goes in the folder this is run from.
-  calx tools/jar2calcite.calx --inspect PLUGIN.jar
+  calx tools/jar2calcite.calx A.jar B.jar... OUT.calcite
+  calx tools/jar2calcite.calx FOLDER [OUT.calcite]
+      Makes one bundle of several plugins, or of all in a folder. Plugins that use each other, as many
+      do Vault or PlaceholderAPI, have to be in one: apart, they can't reach each other's Java objects.
+      Each keeps its name, its settings and its commands.
+  calx tools/jar2calcite.calx --inspect PLUGIN.jar...
       Says what's in the jar, what works differently on Calcite and what's missing. Makes nothing.
   calx tools/jar2calcite.calx --help
       Shows this.
 
+A plugin can use libraries that aren't in its jar: Paper's own, and those it has Paper download. They're
+downloaded once, from where Paper gets them, and kept in the system's folder for caches, or in
+JAR2CALCITE_CACHE if that's set. After that it needs no network.
+
 For work on the converter itself:
 
-  calx tools/jar2calcite.calx --calx PLUGIN.jar FOLDER
+  calx tools/jar2calcite.calx --calx PLUGIN.jar... FOLDER
       Writes the plugin as Calx, on the stand-in for a server that tests use.
-  calx tools/jar2calcite.calx --sdk PLUGIN.jar FOLDER
+  calx tools/jar2calcite.calx --sdk PLUGIN.jar... FOLDER
       Writes what the bundle is built from.
   calx tools/jar2calcite.calx --runtime FOLDER
       Writes the Java library with its tests, which run with `calx FOLDER/test_NAME.calx`.
@@ -44,6 +57,8 @@ gets there.
 const RUNTIME: str = "tools/jar2calcite/runtime"
 /// The classes Paper has, for a plugin that looks for one by its name.
 const PAPER: str = "tools/jar2calcite/paper.txt"
+/// Where `oracle/fetch.calx` puts the vanilla server's jar, which isn't on every machine.
+const VANILLA: str = "oracle/jars/server-26.4.1.jar"
 /// How much code a plugin may have that can run, in the statements it's translated to. The most among
 /// the plugins `classfile.calx` tells of: 1.5 million, for every class in Geyser.
 const MOST_STATEMENTS: usize = 5000000
@@ -56,7 +71,12 @@ fn runtime_folder() -> String {
 fn paper_names() -> Names ! Error {
     let file = path.join(root(), PAPER)
     let text = (try read_text(file).context("reading {file}")) else fail "{file} isn't UTF-8"
-    return read_names(text)
+    var names = read_names(text)
+    let vanilla = path.join(root(), VANILLA)
+    if is_file(vanilla) {
+        names.vanilla = vanilla
+    }
+    return names
 }
 
 fn main() {
@@ -108,33 +128,42 @@ fn run() ! Error {
             try write_runtime(rest[0])
         },
         "--inspect" => {
-            if rest.len() != 1 {
-                wrong("--inspect takes one jar")
+            if rest.is_empty() {
+                wrong("--inspect takes a jar, or several")
             }
-            try inspect(rest[0])
+            try inspect(rest)
         },
         "--calx" | "--sdk" => {
-            if rest.len() != 2 {
+            if rest.len() < 2 {
                 wrong("{how} takes a jar and the folder to write to")
             }
+            let jars = rest[..rest.len() - 1]
             if how == "--calx" {
-                try write_calx(rest[0], rest[1])
+                try write_calx(jars, rest[rest.len() - 1])
             } else {
-                try write_sdk(rest[0], rest[1])
+                try write_sdk(jars, rest[rest.len() - 1])
             }
         },
         _ => {
             if how.starts_with("-") {
                 wrong("there's no option {how}")
             }
-            if given.len() > 2 {
-                wrong("one jar at a time, and then where the bundle goes")
+            var jars = given.copy()
+            var out = String()
+            let last = given[given.len() - 1].copy()
+            if last.ends_with(".calcite") {
+                out = last
+                _ = jars.pop()
+            } else if given.len() > 1 and not last.ends_with(".jar") and not is_dir(last) {
+                wrong("a Calcite plugin's name ends in .calcite, and {last} doesn't")
             }
-            let out = if given.len() == 2 { given[1].copy() } else { String() }
-            if not out.is_empty() and not out.ends_with(".calcite") {
-                wrong("a Calcite plugin's name ends in .calcite, and {out} doesn't")
+            if jars.is_empty() {
+                wrong("name the plugin's jar before {out}")
             }
-            try convert_jar(how, out)
+            if jars.len() > 1 and out.is_empty() {
+                wrong("say what the bundle with all of them is called, as in plugins.calcite, after the last jar")
+            }
+            try convert_jars(jars, out)
         },
     }
 }
@@ -184,83 +213,291 @@ fn plugin_of(jar: Jar) -> PluginInfo ! Error {
     return info.copy()
 }
 
+// The jars `files` names, a folder for all in it. `see` gets each before it's known whether it can be
+// converted.
+fn open_jars(files: List<String>, see: Fn(String, Jar)) -> List<PluginJar> ! Error {
+    var out: List<PluginJar> = []
+    for f in files {
+        var each: List<String> = [f.copy()]
+        if is_dir(f) {
+            each = (try list(f)).filter(|n| n.ends_with(".jar")).map(|n| path.join(f, n))
+            if each.is_empty() {
+                fail "{f} is a folder with no .jar in it"
+            }
+        }
+        for file in each {
+            let jar = try open_jar(file)
+            see(file, jar)
+            let info = match plugin_of(jar) {
+                ok(i) => i,
+                err(e) => fail "{file} can't be converted: {e}",
+            }
+            out.push(PluginJar { file: path.file_name(file) ?? file.copy(), jar: jar, info: info })
+        }
+    }
+    return out
+}
+
+/// The plugins as one program can have them, and what there's to say about each one's libraries.
+struct Ready {
+    group: Group
+    world: World
+    notes: List<List<String>>
+}
+
+fn ready(jars: own List<PluginJar>) -> Ready ! Error {
+    let group = try grouped(jars)
+    if let why = group.trouble() {
+        fail "{if group.all.len() == 1 { String("it") } else { group.title() }} can't be converted: {why}"
+    }
+    var store = open_store()
+    var members: List<Member> = []
+    var notes: List<List<String>> = []
+    for (n, p) in group.all.enumerate() {
+        var said: List<String> = []
+        let libraries = try own_libraries(mut store, p.info, mut said)
+        members.push(Member { classes: p.jar.classes.copy(), libraries: libraries, services: p.jar.services(), sees: group.sees(n) })
+        notes.push(said)
+    }
+    var world = try new_world(store)
+    world.add_plugins(members)
+    return Ready { group: group, world: world, notes: notes }
+}
+
+// The libraries a plugin has Paper download, with what they need. What can't be in a plugin is said.
+fn own_libraries(store: mut Store, info: PluginInfo, said: mut List<String>) -> List<LibraryJar> ! Error {
+    var wanted: List<Artifact> = []
+    for text in info.libraries {
+        match artifact(text) {
+            ok(a) => wanted.push(a),
+            err(e) => said.push("{e}, so Paper can't get it either"),
+        }
+    }
+    var lost: List<String> = []
+    var out: List<LibraryJar> = []
+    for r in try store.resolve(wanted, mut lost) {
+        let (id, source) = match judge(r.licences) {
+            Fine(id) => (id, String()),
+            WithSource(id) => (id, r.artifact.source()),
+            No(why) => {
+                said.push("it uses {r.artifact.shown()}, which has {why}. That doesn't let it be in a plugin somebody passes on, so it isn't, and what the plugin calls in it is listed as missing")
+                continue
+            },
+        }
+        match store.jar(r.artifact, CENTRAL, "") {
+            ok(bytes) => out.push(try open_library(r.artifact, bytes, id, r.about, source)),
+            err(e) => {
+                if not is_not_there("{e}") {
+                    fail e
+                }
+                lost.push("{r.artifact.shown()} isn't on Maven Central")
+            },
+        }
+    }
+    for l in lost {
+        said.push("it uses a library that can't be got: {l}, the one place this gets a plugin's own from. What it calls there is listed as missing")
+    }
+    return out
+}
+
 // Everything about the jar a server's owner should know of before they use the plugin.
-fn tell_differences(jar: Jar, info: PluginInfo) {
-    for d in info.differences {
-        say("  {d}")
+fn tell_differences(p: PluginJar, notes: List<String>, alone: bool) {
+    let start = if alone { String("  ") } else { "  {p.info.name}: " }
+    for d in p.info.differences {
+        say("{start}{d}")
     }
-    for inner in jar.inner {
-        say("  it holds another jar, {inner}, which isn't converted")
+    for n in notes {
+        say("{start}{n}")
     }
-    for note in jar.notes {
-        say("  couldn't read {note}. It only matters if the plugin gets to it")
+    for inner in p.jar.inner {
+        say("{start}it holds another jar, {inner}, which isn't converted")
+    }
+    for note in p.jar.notes {
+        say("{start}couldn't read {note}. It only matters if the plugin gets to it")
     }
 }
 
+// The libraries that are in the program, and why some it wanted aren't.
+fn tell_libraries(p: Program) {
+    let used = p.world.libraries.filter(|l| l.is_used).map(|l| l.name.copy())
+    if not used.is_empty() {
+        say("  it has code of {listed(used)} in it. Their licences are in the bundle, under licenses/")
+    }
+    for (why, _) in p.world.refused {
+        say("  what it calls in a library of Paper's is listed as missing: {why}")
+    }
+    for n in p.world.notes {
+        say("  couldn't read {n}. It only matters if the plugin gets to it")
+    }
+}
+
+// What the bundle is called on the server.
+fn plan_of(r: Ready, called: String) -> Plan ! String {
+    var likes: List<String> = []
+    for p in r.group.all {
+        for n in r.group.absent(p.info) {
+            if not likes.contains(n) {
+                likes.push(n.copy())
+            }
+        }
+    }
+    return try plan(r.group.all.map(|p| p.info.copy()), called, likes)
+}
+
 // Makes the bundle, and says what it is and what it can't do.
-fn convert_jar(file: String, wanted: String) ! Error {
+fn convert_jars(jars: List<String>, wanted: String) ! Error {
     if is_dir(wanted) {
         fail "{wanted} is a folder. Say what the bundle is called in it, as in {path.join(wanted, "plugin.calcite")}"
     }
     let started = unsafe { Instant.now() }
-    let jar = try open_jar(file)
-    let info = try plugin_of(jar).context("{file} can't be converted")
-    let as_plugin = try plan(info)
-    let p = try convert(jar, info)
+    let r = try ready(try open_jars(jars, tell_nothing))
+    if let why = r.group.short_of() {
+        fail why
+    }
+    let alone = r.group.all.len() == 1
+    // Several are called what the bundle is, or the folder they're in.
+    let called = path.file_stem(if wanted.is_empty() { path.normalize(jars[0]) } else { wanted.copy() }) ?? "plugins"
+    let as_plugin = try plan_of(r, called)
+    let p = try convert(r)
     let out = if wanted.is_empty() { "{as_plugin.id}.calcite" } else { wanted.copy() }
     let missing = p.missing.copy()
+    let in_libraries = p.only_libraries.copy()
     let deaf = unheard(p)
+    let asks = asks_for(p)
     let notes = p.reflected.notes.copy()
     let has_bstats = p.files.any(|f| f.name.contains("bstats/"))
-    let (files, methods) = try for_a_server(jar, p, info.main, as_plugin.folder)
+    let notices = try notices_of(p)
+    tell_libraries(p)
+    let (files, methods) = try for_a_server(r, p, as_plugin.folders)
     let translated = seconds_since(started)
-    let packed = try pack(files, info, as_plugin, out)
-    say("{out}: {info.name} {info.version} as the plugin {as_plugin.id} {as_plugin.version}, {packed.bundle_size / 1024} KiB")
+    let packed = try pack(files, notices, as_plugin, asks, out)
+    if alone {
+        let info = r.group.all[0].info.copy()
+        say("{out}: {info.name} {info.version} as the plugin {as_plugin.id} {as_plugin.version}, {packed.bundle_size / 1024} KiB")
+    } else {
+        say("{out}: {r.group.title()} as one plugin, {as_plugin.id}, {packed.bundle_size / 1024} KiB. They load in that order")
+    }
     say("  {methods} methods, a module of {packed.module_size / 1024} KiB, in {seconds_since(started):.1} s, {translated:.1} s of it translating")
     say("  put it in a server's plugins folder. It asks for {packed.capabilities.join(", ")}. A server in strict mode holds some of these back until plugins/capabilities.toml grants them")
     if packed.capabilities.contains("data_folder") {
-        say("  its settings and files are in plugins/{as_plugin.folder}/, so what it had there on Paper can be copied over")
-    }
-    if not info.needs.is_empty() {
-        say("  it only starts with {info.needs.join(", ")} there as a Calcite plugin too. It can't call their Java code, so such calls are listed as missing")
+        say("  its settings and files are in {listed(as_plugin.folders.map(|f| "plugins/{f}/"))}, so what it had there on Paper can be copied over")
     }
     if has_bstats {
         say("  bStats is off in it: its report is about the Java server a plugin runs on")
     }
-    tell_differences(jar, info)
+    for (n, one) in r.group.all.enumerate() {
+        tell_absent(r.group, one)
+        tell_differences(one, r.notes[n], alone)
+    }
     for name in deaf {
         say("  Calcite never tells it of {name.replace("/", ".")}, so what it does then never happens")
     }
-    for (note, _) in notes {
-        say("  {note}")
-    }
-    if not missing.is_empty() {
-        say("  {missing.len()} things it calls aren't there. It works until it gets to one, and that fails with a NoSuchMethodError in the log:")
-        for (what, needed_by) in missing {
-            say("    {what}, in {needed_by}")
+    tell_missing(missing, in_libraries, " in the log")
+    tell_notes(notes)
+}
+
+// What depends on something that's only worked out as the plugin runs: first in its own code, and then in
+// its libraries'.
+fn tell_notes(notes: SortedMap<String, bool>) {
+    for by_library in [false, true] {
+        for (note, in_library) in notes {
+            if in_library == by_library {
+                say("  {note}")
+            }
         }
     }
 }
 
+// What's called and isn't there: first by the plugins' own code, and then by the libraries it uses.
+fn tell_missing(missing: SortedMap<String, String>, in_libraries: Set<String>, where_it_shows: str) {
+    for by_library in [false, true] {
+        var lines: List<String> = []
+        for (what, needed_by) in missing {
+            if in_libraries.contains(what) == by_library {
+                lines.push("    {what}, in {needed_by}")
+            }
+        }
+        if lines.is_empty() {
+            continue
+        }
+        if by_library {
+            say("  {lines.len()} things that libraries it uses call aren't there. That only matters where the plugin's use of one gets that far:")
+        } else {
+            say("  {lines.len()} things it calls aren't there. It works until it gets to one, and that fails with a NoSuchMethodError{where_it_shows}:")
+        }
+        for l in lines {
+            say(l)
+        }
+    }
+}
+
+// The plugins it can use that aren't in the bundle.
+fn tell_absent(g: Group, p: PluginJar) {
+    let names = g.absent(p.info)
+    if not names.is_empty() {
+        say("  {if g.all.len() == 1 { String("it") } else { p.info.name.copy() }} can use {names.join(", ")}, if {if names.len() == 1 { "that's" } else { "they're" }} converted with it into one bundle")
+    }
+}
+
 // What the bundle is built from, for a look at it or a build by hand.
-fn write_sdk(file: String, out: String) ! Error {
-    let jar = try open_jar(file)
-    let info = try plugin_of(jar).context("{file} can't be converted")
-    let as_plugin = try plan(info)
-    let p = try convert(jar, info)
-    let (files, methods) = try for_a_server(jar, p, info.main, as_plugin.folder)
+fn write_sdk(jars: List<String>, out: String) ! Error {
+    let r = try ready(try open_jars(jars, tell_nothing))
+    let as_plugin = try plan_of(r, path.file_stem(out) ?? "plugins")
+    let p = try convert(r)
+    let notices = try notices_of(p)
+    let (files, methods) = try for_a_server(r, p, as_plugin.folders)
     try write_all(out, files)
+    try write_all(out, notices)
     say("{out}: {methods} methods. Build it with calx build --release --target wasm32 main.calx -o plugin.wasm")
 }
 
-// Every file of the program on Calcite's SDK, and how many of the plugin's methods are in it.
-fn for_a_server(jar: Jar, p: own Program, start_at: String, folder: String) -> (List<(String, String)>, usize) ! Error {
+// Every file of the program on Calcite's SDK, and how many of the plugins' methods are in it.
+fn for_a_server(r: Ready, p: own Program, folders: List<String>) -> (List<(String, String)>, usize) ! Error {
     var files = p.lib.files.copy()
-    let for_server = try server_files(p, folder)
-    let written = try write_program(p, start_at, try jar.kept_files())
+    let for_server = try server_files(p, folders)
+    let resources = try jars_files(r.group, p)
+    let written = try write_program(p, mains_of(r), resources)
     files.extend(written.files)
     files.extend(for_server)
     return (files, written.functions)
+}
+
+// The files in the plugins' jars, and in those of libraries that ask for them. The machine has the first
+// plugin's by their paths alone, and another jar's after its number (`Program.source_of`).
+fn jars_files(g: Group, p: Program) -> List<(String, List<u8>)> ! String {
+    var out: List<(String, List<u8>)> = []
+    for (n, one) in g.all.enumerate() {
+        for (name, bytes) in try one.jar.kept_files() {
+            out.push((if n == 0 { name.copy() } else { "\u{1}{n}/{name}" }, bytes.copy()))
+        }
+    }
+    for (i, l) in p.world.libraries.enumerate() {
+        if l.is_used and (l.reads_files or l.gives_services) {
+            for (name, bytes) in try l.files() {
+                out.push(("\u{1}{g.all.len() + i}/{name}", bytes.copy()))
+            }
+        }
+    }
+    return out
+}
+
+// The main classes, in the order the plugins load, by the names the program has for them.
+fn mains_of(r: Ready) -> List<String> {
+    var out: List<String> = []
+    for (n, p) in r.group.all.enumerate() {
+        out.push(r.world.main_name(n, p.info.main))
+    }
+    return out
+}
+
+fn notices_of(p: Program) -> List<(String, String)> ! Error {
+    var out: List<(String, String)> = []
+    for l in p.world.libraries {
+        if l.is_used {
+            out.extend(try l.notices())
+        }
+    }
+    return out
 }
 
 fn platforms_of(jar: Jar) -> String {
@@ -268,8 +505,8 @@ fn platforms_of(jar: Jar) -> String {
     return if names.is_empty() { "neither a plugin nor a mod" } else { "for {names.join(" and ")}" }
 }
 
-fn convert(jar: Jar, info: PluginInfo) -> Program ! Error {
-    let p = try build(try read_library(runtime_folder()), jar.classes.copy(), info.main, jar.services(), try paper_names())
+fn convert(r: Ready) -> Program ! Error {
+    let p = try build(try read_library(runtime_folder()), r.world.copy(), mains_of(r), try paper_names())
     var statements: usize = 0
     for f in p.functions {
         for b in f.body.blocks {
@@ -282,69 +519,78 @@ fn convert(jar: Jar, info: PluginInfo) -> Program ! Error {
     return p
 }
 
-fn inspect(file: String) ! Error {
-    let jar = try open_jar(file)
+fn tell_nothing(_file: String, _jar: Jar) {
+}
+
+// What's in a jar, whether it can be converted or not.
+fn tell_jar(file: String, jar: Jar) {
     say("{path.file_name(file) ?? file.copy()}: {platforms_of(jar)}, {jar.classes.len()} classes, Java {jar.java} or later")
-    if let info = jar.info {
-        let api = if info.api_version.is_empty() { String("before 1.13") } else { info.api_version.copy() }
-        say("  {info.name} {info.version}, for Minecraft {api}, with {info.commands.len()} commands")
-        if jar.platforms.contains(Platform.Folia) {
-            say("  it says it supports Folia, so it's written for regions")
-        }
-        for (what, names) in [("needs", info.needs.copy()), ("can use", info.likes.copy())] {
-            if not names.is_empty() {
-                say("  {what} {names.join(", ")}, as Calcite plugins")
-            }
-        }
-        tell_differences(jar, info)
+    let info = jar.info else return
+    let api = if info.api_version.is_empty() { String("before 1.13") } else { info.api_version.copy() }
+    say("  {info.name} {info.version}, for Minecraft {api}, with {info.commands.len()} commands")
+    if jar.platforms.contains(Platform.Folia) {
+        say("  it says it supports Folia, so it's written for regions")
     }
-    let info = try plugin_of(jar).context("it can't be converted")
+    // The rest is said once it's known what else is there.
+    if not info.refused.is_empty() {
+        tell_differences(PluginJar { file: file.copy(), jar: jar.copy(), info: info.copy() }, [], true)
+    }
+}
+
+fn inspect(files: List<String>) ! Error {
+    let r = try ready(try open_jars(files, tell_jar))
+    let alone = r.group.all.len() == 1
+    if not alone {
+        say("as one bundle, they load in this order: {r.group.title()}")
+    }
+    for (n, one) in r.group.all.enumerate() {
+        tell_absent(r.group, one)
+        tell_differences(one, r.notes[n], alone)
+    }
+    if let why = r.group.short_of() {
+        say("  {why}")
+    }
     // Both can stop it later on.
-    _ = try plan(info)
-    _ = try jar.kept_files()
-    let p = try convert(jar, info)
-    say("  {p.functions.len()} of its methods can run, with {p.lambdas.len()} lambdas and {p.handlers.len()} event handlers")
+    _ = try plan_of(r, "plugins")
+    for one in r.group.all {
+        _ = try one.jar.kept_files()
+    }
+    let p = try convert(r)
+    say("  {p.functions.len()} methods can run, with {p.lambdas.len()} lambdas and {p.handlers.len()} event handlers")
+    tell_libraries(p)
     for name in unheard(p) {
         say("  Calcite never tells it of {name.replace("/", ".")}, so what it does then never happens")
     }
-    tell_notes(p)
+    tell_notes(p.reflected.notes)
     if p.missing.is_empty() {
         say("  everything it calls is there")
         return
     }
-    say("  {p.missing.len()} things it calls aren't there. It works until it gets to one, and that fails with a NoSuchMethodError:")
-    for (what, needed_by) in p.missing {
-        say("    {what}, in {needed_by}")
-    }
+    tell_missing(p.missing, p.only_libraries, "")
 }
 
-// What depends on something the plugin only works out as it runs.
-fn tell_notes(p: Program) {
-    for (note, _) in p.reflected.notes {
-        say("  {note}")
-    }
-}
-
-fn write_calx(file: String, out: String) ! Error {
-    let jar = try open_jar(file)
-    let info = try plugin_of(jar).context("{file} can't be converted")
-    let p = try convert(jar, info)
+fn write_calx(jars: List<String>, out: String) ! Error {
+    let r = try ready(try open_jars(jars, tell_nothing))
+    let p = try convert(r)
     let lib = p.lib.copy()
     let missing = p.missing.copy()
-    let written = try write_program(p, info.main, try jar.kept_files())
+    let resources = try jars_files(r.group, p)
+    let written = try write_program(p, mains_of(r), resources)
     try write_files(out, lib, written)
     say("{out}: {written.functions} methods, {missing.len()} missing calls")
     for (what, needed_by) in missing {
         say("  {what}, in {needed_by}")
     }
-    tell_differences(jar, info)
+    for (n, one) in r.group.all.enumerate() {
+        tell_differences(one, r.notes[n], r.group.all.len() == 1)
+    }
 }
 
 fn write_runtime(out: String) ! Error {
     let lib = try read_library(runtime_folder())
     let copied = lib.copy()
-    let p = try build(lib, [], "", [], Names {})
-    let written = try write_program(p, "", [])
+    let p = try build(lib, try new_world(open_store()), [], Names {})
+    let written = try write_program(p, [], [])
     try write_files(out, copied, written)
     let tests = path.join(runtime_folder(), "tests")
     var count = 0

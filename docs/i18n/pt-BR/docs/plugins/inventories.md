@@ -264,6 +264,78 @@ pub fn clicked(ctx: RegionCtx, e: Event) ! AbiError {
 
 O plugin solicita `commands`, `events`, `persistence`, `virtual` e `world_write`. [Eventos](events.md#blocks-items-and-inventories) explica melhor as fases, e como `"inventory_click"` pode barrar um clique antes. Um segundo clique enviado antes de o cliente ver o resultado do primeiro não é repassado: em vez disso, o servidor reenvia a tela.
 
+## Menus sobre qualquer coisa {#menus-over-anything}
+
+Uma chamada no [escopo do servidor](calling-the-host.md) pode abrir um menu sobre qualquer coisa com slots: o inventário ou o baú do Ender de um jogador, um baú no mundo, ou slots que o plugin inventar. É um menu comum, então cliques movem itens, jogadores que abrem o mesmo o compartilham, e um tratador de `"container_open"` pode impedi-lo. `/bin` abre um baú em que todos colocam coisas:
+
+```calx
+import calcite.{ServerCtx}
+import calcite.attrs.{command, permission, plugin}
+import calcite.kit.{Source, Text, to_bytes}
+import std.nbt.{Tag}
+
+@plugin(id: "bin", name: "Bin", version: "0.1.0")
+pub struct Bin {
+    use_bin: UseBin
+    bin: OpenBin
+}
+
+@permission("bin.use")
+pub struct UseBin {}
+
+// A number of the plugin's own choice. Whoever opens the same one sees the same items.
+const SHARED: i64 = 1
+
+@command("bin", requires: "bin.use")
+pub fn open_bin(ctx: ServerCtx, src: Source) ! Text {
+    let player = src.player() else fail Text.plain("Only players can use this.")
+    var over: LinkedMap<String, Tag> = LinkedMap()
+    over.insert("container", Tag.Long(SHARED))
+    _ = try ctx.menu_open(player, "minecraft:generic_9x3", try Text.plain("Bin").component(ctx), to_bytes(Tag.Compound(over)), [])
+}
+```
+
+Ele solicita `commands`, `world_write` e `whole_world`. O que está nele some quando o último jogador o fecha. `"container_close"` traz os slots, para um plugin que os guarde.
+
+| Chamada | O que faz |
+| --- | --- |
+| `menu_open`, `menu_close` | Abre um menu quando a chamada termina, e fecha o que o jogador tiver. Uma bigorna, uma bancada de trabalho e outros menus que funcionam sozinhos não precisam estar sobre nada, e o de um comerciante recebe `offers`. |
+| `menu_info` | O menu que um jogador tem aberto. |
+| `menu_set_title`, `menu_refresh` | Muda o título, e envia de novo ao jogador tudo o que há nele. |
+| `menu_property`, `menu_set_property` | Um número que ele mostra, como o custo de uma bigorna. |
+| `menu_set_offers` | O que vende o menu de um comerciante que o plugin abriu. |
+| `inventory_find`, `inventory_read` | O inventário de qualquer coisa que tenha um, e todos os slots dele em uma chamada. |
+| `container_revision` | Se um contêiner do plugin mudou desde a última vez que ele olhou. |
+| `player_select_slot` | Faz um jogador segurar outro slot da barra rápida. |
+| `player_cooldown`, `player_set_cooldown` | Quanto falta para um jogador poder usar um item de novo. |
+| `item_upgrade` | Um item salvo por uma versão mais antiga do jogo, como esta o salva. |
+| `tag_entries` | O que há em uma tag, como todos os troncos. |
+
+Estes eventos vêm antes de algo acontecer em um menu ou com um item, e um tratador pode impedir ou mudar o que acontece:
+
+| Evento | Quando |
+| --- | --- |
+| `"menu_drag"`, `"creative_slot"`, `"trade_select"` | Um jogador arrasta sobre slots, põe um item em um slot no modo criativo, ou escolhe a oferta de um comerciante. |
+| `"menu_result"` | Uma grade, uma bigorna, um rebolo ou uma mesa de ferraria fez algo. |
+| `"inventory_close"`, `"swap_hands"` | Um jogador fecha o próprio inventário, ou troca o que tem nas mãos. |
+| `"item_damage"`, `"item_break"`, `"item_mend"` | Um item se desgasta, quebra ou é consertado com experiência. |
+| `"item_move"`, `"hopper_pickup"` | Um funil, um liberador ou um fabricador move um item, ou um funil pega um do chão. |
+| `"furnace_burn"`, `"furnace_start"`, `"furnace_smelt"`, `"furnace_extract"` | Uma fornalha acende o combustível, começa um item ou termina com ele, ou um jogador pega o que ela fez. |
+| `"brew_fuel"` | Um suporte de poções recebe pó de blaze. |
+| `"enchant_offers"`, `"enchant_item"` | Uma mesa de encantamentos mostra as ofertas, ou um jogador escolhe uma. |
+
+## Receitas com o servidor em funcionamento {#recipes-while-the-server-runs}
+
+Os [registros](registries.md) adicionam receitas quando um plugin carrega. Uma chamada no escopo do servidor também pode mudá-las depois, e o livro de receitas de cada jogador acompanha. Elas duram até o servidor parar ou os pacotes de dados recarregarem.
+
+| Chamada | O que faz |
+| --- | --- |
+| `recipe_add`, `recipe_remove` | Adiciona uma receita, escrita como em um pacote de dados, ou tira qualquer uma. |
+| `recipe_reset` | Volta às dos pacotes de dados. |
+| `recipe_names`, `recipe_read` | O ID de todas as receitas, e uma delas. |
+| `recipe_match` | O que uma grade de itens faz. |
+| `recipe_book_read`, `recipe_book_change` | As receitas que um jogador conhece. |
+
 ## Entregar um kit inteiro {#giving-a-whole-kit}
 
 `player_grant_items(player, sequence, items)` entrega várias pilhas a um jogador, ou nenhuma se não couberem todas. Só funciona em um comando que o jogador executa na própria região (`denied` em qualquer outro lugar) e exige `world_write`.

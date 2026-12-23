@@ -1,40 +1,87 @@
 module jrt.loaders
 
 import jrt.base.{NULL, Ref, Thrown}
-import jrt.classes.{APP_CLASS_LOADER, CLASS_NOT_FOUND_EXCEPTION, FIRST_PLUGIN_CLASS, PLATFORM_CLASS_LOADER, PLUGIN_CLASS_LOADER, SERVICE_CONFIGURATION_ERROR, SERVICE_LOADER, URL}
+import jrt.classes.{APP_CLASS_LOADER, CLASS_NOT_FOUND_EXCEPTION, PLATFORM_CLASS_LOADER, PLUGIN_CLASS_LOADER, SERVICE_CONFIGURATION_ERROR, SERVICE_LOADER, URL, URLCLASS_LOADER}
 import jrt.data.{Data, Items}
-import jrt.game.{plugin_of}
+import jrt.events.{full_name}
+import jrt.game.{all_plugins, jar_of}
 import jrt.iterators.{list_iterator}
 import jrt.iterators
-import jrt.members.{construct, method_info, own_constructors}
+import jrt.members.{construct_now, method_info, own_constructors}
 import jrt.mirrors.{is_primitive_name, member_type, number_of, slashed}
 import jrt.net.{url_init}
 import jrt.optionals
+import jrt.plugins.{is_enabled}
 import jrt.reflection.{class_called}
+import jrt.sources.{NUMBER, PARENT, jar_path, jars_seen, loader_number, number_of_loader}
 import jrt.streams_io.{new_input}
+import jrt.jobs.{THREAD_LOADER}
 import jrt.vm.{Vm}
 
-// `ClassLoader`, the files in the plugin's jar, and `ServiceLoader`. Every class there is was
+// `ClassLoader`, the files in the plugins' jars, and `ServiceLoader`. Every class there is was
 // converted with the plugin, so a loader finds one or it isn't there: none can be read from a file
-// or fetched as the plugin runs, and what would do that is left out.
+// or fetched as the plugin runs, and what would do that is left out. `jrt.sources` says which finds
+// what, by its number.
 
-const PARENT: usize = 0
 const LOADER_NAME: usize = 1
+/// The places of the others in the server's loader, and of the one threads have.
+const LOADERS: usize = 2
+const CONTEXT: usize = 3
 
-/// The loader the plugin's own classes have, whose parent has the server's.
-pub fn plugin_loader(vm: mut Vm) -> Ref {
-    let made = vm.single(PLUGIN_CLASS_LOADER)
-    if vm.peek_r(made, PARENT) == NULL {
-        let parent = system_loader(mut vm)
-        vm.put_r(made, PARENT, parent)
+/// The loader numbered `number`: a plugin's, the one for its libraries, or the server's.
+pub fn loader_numbered(vm: mut Vm, number: i32) -> Ref ! Thrown {
+    let servers = system_loader(mut vm)
+    if number < 0 {
+        return servers
     }
+    let list = vm.peek_r(servers, LOADERS)
+    var all = if list == NULL { List<Ref>() } else { try vm.items(list) }
+    let at = usize.wrap(number)
+    if at < all.len() and all[at] != NULL {
+        return all[at]
+    }
+    let made = vm.new_object(if number % 2 == 0 { PLUGIN_CLASS_LOADER } else { URLCLASS_LOADER })
+    vm.put_r(made, PARENT, servers)
+    vm.put_i(made, NUMBER, number + 1)
+    while all.len() <= at {
+        all.push(NULL)
+    }
+    all[at] = made
+    let kept = vm.new_list(all)
+    vm.put_r(servers, LOADERS, kept)
+    return made
+}
+
+/// A thread has the loader it's given, or that of the thread that made it. The one they start with is
+/// a plain `URLClassLoader` on a running Paper, the same on all of them and not the plugin's, so it
+/// only finds what the server's does.
+//@ java/lang/Thread.getContextClassLoader()Ljava/lang/ClassLoader;
+pub fn context_loader(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let given = try vm.get_r(this, THREAD_LOADER)
+    if given != NULL {
+        return given
+    }
+    let servers = system_loader(mut vm)
+    let had = vm.peek_r(servers, CONTEXT)
+    if had != NULL {
+        return had
+    }
+    let made = vm.new_object(URLCLASS_LOADER)
+    vm.put_r(made, PARENT, servers)
+    vm.put_r(servers, CONTEXT, made)
     return made
 }
 
 /// Which plugins ask a loader for in place of `JavaPlugin.getProvidingPlugin`.
 //@ org/bukkit/plugin/java/PluginClassLoader.plugin:Lorg/bukkit/plugin/java/JavaPlugin;
-pub fn loaders_plugin(vm: mut Vm, _this: Ref) -> Ref {
-    return plugin_of(mut vm)
+pub fn loaders_plugin(vm: mut Vm, this: Ref) -> Ref {
+    let number = number_of_loader(vm, this)
+    for p in all_plugins(mut vm) {
+        if jar_of(vm, p) == number / 2 {
+            return p
+        }
+    }
+    return NULL
 }
 
 //@ java/lang/ClassLoader.getSystemClassLoader()Ljava/lang/ClassLoader;
@@ -78,7 +125,8 @@ pub fn loader_of(vm: mut Vm, this: Ref) -> Ref ! Thrown {
     if is_primitive_name(name) or name.starts_with("java/") or name.starts_with("jdk/internal/") or name.starts_with("sun/") {
         return NULL
     }
-    return if of >= FIRST_PLUGIN_CLASS { plugin_loader(mut vm) } else { system_loader(mut vm) }
+    let number = loader_number(vm, of)
+    return try loader_numbered(mut vm, number)
 }
 
 //@ java/lang/ClassLoader.<init>()V
@@ -117,26 +165,14 @@ pub fn get_name(vm: Vm, this: Ref) -> Ref ! Thrown {
     return try vm.get_r(this, LOADER_NAME)
 }
 
-// Whether a loader has what's in the plugin's jar: its own does, and any under that one.
-fn has_the_jar(vm: mut Vm, loader: Ref) -> bool {
-    let of_plugin = plugin_loader(mut vm)
-    var at = loader
-    while at != NULL {
-        if at == of_plugin {
-            return true
-        }
-        at = vm.peek_r(at, PARENT)
-    }
-    return false
-}
-
 //@ java/lang/ClassLoader.loadClass(Ljava/lang/String;)Ljava/lang/Class;
 pub fn load_class(vm: mut Vm, this: Ref, name: Ref) -> Ref ! Thrown {
     try vm.not_null(this)
     let text = try vm.text(name)
-    if let class = class_called(mut vm, text) {
-        // `loadClass` doesn't know arrays, and a loader above the plugin's doesn't know its classes.
-        if not text.starts_with("[") and (class < FIRST_PLUGIN_CLASS or has_the_jar(mut vm, this)) {
+    // `loadClass` doesn't know arrays.
+    if not text.starts_with("[") {
+        let number = number_of_loader(vm, this)
+        if let class = class_called(mut vm, number, text) {
             return vm.class_object(class)
         }
     }
@@ -161,61 +197,66 @@ pub fn find_class(vm: mut Vm, this: Ref, name: Ref) -> Ref ! Thrown {
 pub fn find_loaded(vm: mut Vm, this: Ref, name: Ref) -> Ref ! Thrown {
     try vm.not_null(this)
     let text = try vm.text(name)
-    let class = class_called(mut vm, text) else return NULL
-    let of_plugin = plugin_loader(mut vm)
-    return if this == of_plugin and class >= FIRST_PLUGIN_CLASS { vm.class_object(class) } else { NULL }
+    // Only the ones it has itself.
+    let number = vm.peek_i(this, NUMBER) - 1
+    let class = class_called(mut vm, number, text) else return NULL
+    return if number >= 0 and loader_number(vm, class) == number { vm.class_object(class) } else { NULL }
 }
 
 //@ java/lang/ClassLoader.toString()Ljava/lang/String;
 pub fn describe(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    if (try vm.class_of(this)) == PLUGIN_CLASS_LOADER {
+        let plugin = loaders_plugin(mut vm, this)
+        let its_name = if plugin == NULL { String("null") } else { full_name(vm, plugin) }
+        let is_on = plugin != NULL and (try is_enabled(vm, plugin))
+        let jar = jar_path(vm, number_of_loader(vm, this) / 2)
+        return vm.new_text("PluginClassLoader\{plugin={its_name}, pluginEnabled={is_on}, url={jar}\}")
+    }
     let name = vm.class_name(try vm.class_of(this))
     let hash = i32.wrap(this.id) * 31 + 17
     return vm.new_text("{name}@{u32.wrap(hash):x}")
 }
 
-// The files in the jar.
+// The files in the jars.
 
-// A file's path in the jar, or none if it isn't there.
-fn resource(vm: Vm, name: String) -> List<u8>? {
-    let found = vm.resources.find(name) else return none
-    return some(found.copy())
-}
-
-fn stream_of(vm: mut Vm, name: String) -> Ref {
-    let bytes = resource(vm, name) else return NULL
-    return new_input(mut vm, bytes)
-}
-
-/// Where a file in the jar is, as Java writes it: `jar:file:/.../plugins/Name.jar!/config.yml`.
-fn url_of(vm: mut Vm, name: String) -> Ref ! Thrown {
-    if not vm.resources.contains(name) {
-        return NULL
-    }
-    let folder = vm.host.server_folder()
-    let made = vm.new_object(URL)
-    let message = "jar:file:{folder.trim_suffix("/")}/plugins/{jar_name(vm)}.jar!/{name}"
-    let text = vm.new_text(message)
-    try url_init(mut vm, made, text)
-    return made
-}
-
-// The server knows the jar's file only by the plugin's name, which its description starts a line with.
-fn jar_name(vm: Vm) -> String {
-    for file in ["paper-plugin.yml", "plugin.yml"] {
-        let bytes = resource(vm, file) else continue
-        for line in (String.from_utf8(bytes) ?? String()).lines() {
-            if line.starts_with("name:") {
-                return line[5..].trim().trim_prefix("'").trim_suffix("'").trim_prefix("\"").trim_suffix("\"").copy()
-            }
+// The file called `name` in the first jar the loader numbered `loader` finds one in.
+fn stream_of(vm: mut Vm, loader: i32, name: String) -> Ref {
+    for source in jars_seen(vm, loader) {
+        if let bytes = vm.file_in(source, name) {
+            return new_input(mut vm, bytes)
         }
     }
-    return "plugin"
+    return NULL
+}
+
+// Where each file called `name` is that the loader finds, as Java writes it:
+// `jar:file:/.../plugins/Name.jar!/config.yml`.
+fn urls_of(vm: mut Vm, loader: i32, name: String) -> List<Ref> ! Thrown {
+    var out: List<Ref> = []
+    for source in jars_seen(vm, loader) {
+        if vm.file_in(source, name) == none {
+            continue
+        }
+        let folder = vm.host.server_folder()
+        let address = "jar:file:{folder.trim_suffix("/")}/{jar_path(vm, source)}!/{name}"
+        let made = vm.new_object(URL)
+        let text = vm.new_text(address)
+        try url_init(mut vm, made, text)
+        out.push(made)
+    }
+    return out
+}
+
+fn url_of(vm: mut Vm, loader: i32, name: String) -> Ref ! Thrown {
+    let all = try urls_of(mut vm, loader, name)
+    return if all.is_empty() { NULL } else { all[0] }
 }
 
 //@ org/bukkit/plugin/java/JavaPlugin.getClassLoader()Ljava/lang/ClassLoader;
 pub fn loader_of_plugin(vm: mut Vm, this: Ref) -> Ref ! Thrown {
     try vm.not_null(this)
-    return plugin_loader(mut vm)
+    let number = jar_of(vm, this) * 2
+    return try loader_numbered(mut vm, number)
 }
 
 // A name given to a `Class` starts from its package, unless it starts with `/`.
@@ -232,36 +273,40 @@ fn from_class(vm: Vm, class: Ref, name: Ref) -> String ! Thrown {
     return if folder.is_empty() { text } else { "{folder}/{text}" }
 }
 
-// Whether a class is the plugin's, so its files are.
-fn is_plugins(vm: mut Vm, class: Ref) -> bool ! Thrown {
+// The number of the loader a `Class` is from, for its files.
+fn loader_from(vm: mut Vm, class: Ref) -> i32 ! Thrown {
     let loader = try loader_of(mut vm, class)
-    return has_the_jar(mut vm, loader)
+    return number_of_loader(vm, loader)
 }
 
 //@ java/lang/Class.getResourceAsStream(Ljava/lang/String;)Ljava/io/InputStream;
 pub fn class_resource_stream(vm: mut Vm, this: Ref, name: Ref) -> Ref ! Thrown {
     let path = try from_class(vm, this, name)
-    return if try is_plugins(mut vm, this) { stream_of(mut vm, path) } else { NULL }
+    let loader = try loader_from(mut vm, this)
+    return stream_of(mut vm, loader, path)
 }
 
 //@ java/lang/Class.getResource(Ljava/lang/String;)Ljava/net/URL;
 pub fn class_resource(vm: mut Vm, this: Ref, name: Ref) -> Ref ! Thrown {
     let path = try from_class(vm, this, name)
-    return if try is_plugins(mut vm, this) { try url_of(mut vm, path) } else { NULL }
+    let loader = try loader_from(mut vm, this)
+    return try url_of(mut vm, loader, path)
 }
 
 //@ java/lang/ClassLoader.getResourceAsStream(Ljava/lang/String;)Ljava/io/InputStream;
 pub fn loader_resource_stream(vm: mut Vm, this: Ref, name: Ref) -> Ref ! Thrown {
     try vm.not_null(this)
     let path = try vm.text(name)
-    return if has_the_jar(mut vm, this) { stream_of(mut vm, path) } else { NULL }
+    let loader = number_of_loader(vm, this)
+    return stream_of(mut vm, loader, path)
 }
 
 //@ java/lang/ClassLoader.getResource(Ljava/lang/String;)Ljava/net/URL;
 pub fn loader_resource(vm: mut Vm, this: Ref, name: Ref) -> Ref ! Thrown {
     try vm.not_null(this)
     let path = try vm.text(name)
-    return if has_the_jar(mut vm, this) { try url_of(mut vm, path) } else { NULL }
+    let loader = number_of_loader(vm, this)
+    return try url_of(mut vm, loader, path)
 }
 
 //@ java/net/URLClassLoader.findResource(Ljava/lang/String;)Ljava/net/URL;
@@ -276,8 +321,11 @@ fn enumeration(vm: mut Vm, all: List<Ref>) -> Ref ! Thrown {
 
 //@ java/lang/ClassLoader.getResources(Ljava/lang/String;)Ljava/util/Enumeration;
 pub fn loader_resources(vm: mut Vm, this: Ref, name: Ref) -> Ref ! Thrown {
-    let one = try loader_resource(mut vm, this, name)
-    return try enumeration(mut vm, if one == NULL { [] } else { [one] })
+    try vm.not_null(this)
+    let path = try vm.text(name)
+    let loader = number_of_loader(vm, this)
+    let all = try urls_of(mut vm, loader, path)
+    return try enumeration(mut vm, all)
 }
 
 /// The system's loader has the server's files, none of which are here.
@@ -299,11 +347,13 @@ pub fn system_resources(vm: mut Vm, name: Ref) -> Ref ! Thrown {
     return try loader_resources(mut vm, loader, name)
 }
 
-// `ServiceLoader`: the classes the jar's `META-INF/services` files name, each made when it's reached.
+// `ServiceLoader`: the classes that `META-INF/services` files name, in every jar its loader finds files
+// in, each made when it's reached.
 
 const SERVICE: usize = 0
 const MADE: usize = 1
 const IS_DONE: usize = 0
+const FROM: usize = 1
 
 fn new_service_loader(vm: mut Vm, class: Ref) -> Ref ! Thrown {
     try vm.not_null(class)
@@ -317,9 +367,8 @@ fn new_service_loader(vm: mut Vm, class: Ref) -> Ref ! Thrown {
 //@ java/util/ServiceLoader.load(Ljava/lang/Class;Ljava/lang/ClassLoader;)Ljava/util/ServiceLoader;
 pub fn service_load_from(vm: mut Vm, class: Ref, loader: Ref) -> Ref ! Thrown {
     let made = try new_service_loader(mut vm, class)
-    // With no loader it's the system's, which has none of the plugin's files.
-    let sees_it = loader != NULL and has_the_jar(mut vm, loader)
-    vm.put_i(made, IS_DONE, if sees_it { 0 } else { 1 })
+    let from = number_of_loader(vm, loader)
+    vm.put_i(made, FROM, from)
     return made
 }
 
@@ -351,17 +400,26 @@ fn providers(vm: mut Vm, this: Ref) -> Ref ! Thrown {
     }
     vm.put_i(this, IS_DONE, 1)
     let service = try number_of(vm, vm.peek_r(this, SERVICE))
+    let from = vm.peek_i(this, FROM)
     let shown = vm.class_name(service)
-    let bytes = resource(vm, "META-INF/services/{shown}") else return list
-    for name in names_in(String.from_utf8(bytes) ?? String()) {
-        let class = class_called(mut vm, name) else fail vm.raise(SERVICE_CONFIGURATION_ERROR, "{shown}: Provider {name} not found")
+    var names: List<String> = []
+    for source in jars_seen(vm, from) {
+        let bytes = vm.file_in(source, "META-INF/services/{shown}") else continue
+        for name in names_in(String.from_utf8(bytes) ?? String()) {
+            if not names.contains(name) {
+                names.push(name.copy())
+            }
+        }
+    }
+    for name in names {
+        let class = class_called(mut vm, from, name) else fail vm.raise(SERVICE_CONFIGURATION_ERROR, "{shown}: Provider {name} not found")
         if not vm.extends(class, service) {
             fail vm.raise(SERVICE_CONFIGURATION_ERROR, "{shown}: Provider {name} not a subtype")
         }
         for c in try own_constructors(mut vm, class) {
             if (try member_type(vm, c)) == "()V" {
                 let info = try method_info(mut vm, c)
-                let made = try construct(mut vm, c, info, NULL)
+                let made = try construct_now(mut vm, c, info, NULL)
                 var all = try vm.items(list)
                 all.push(made)
                 vm.set_data(list, Data.Items(Items { list: all }))

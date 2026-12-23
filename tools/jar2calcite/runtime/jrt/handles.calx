@@ -9,6 +9,7 @@ import jrt.mirrors.{FINAL, IS_ACCESSIBLE, STATIC, box_value, class_object_of, el
 import jrt.object.{hash_of, same}
 import jrt.reflect_arrays.{element, new_of_class, put_element}
 import jrt.vm.{Vm}
+import jrt.waits.{HANDLE_FRAME, HANDLE_LIST_FRAME}
 
 // `java.lang.invoke`. A handle keeps what it goes to and does its work with its arguments in boxes,
 // as the generated code hands them over: a call of `invoke` or `invokeExact`, which take whatever
@@ -346,8 +347,69 @@ fn converted(vm: mut Vm, v: Ref, class: Ref) -> Ref ! Thrown {
     return try vm.cast(v, to)
 }
 
-/// Calls a handle with its arguments in boxes, and gives the result in one.
+// The other handles one calls while it runs. What it does besides changes nothing, so after a wait it
+// begins again, and gets the results of those that were over from here.
+struct Steps {
+    had: List<Ref> = []
+    /// Whether the first of them threw what's in `had`, which only `catchException` goes on after.
+    threw: bool = false
+    at: usize = 0
+}
+
+//~ pausable
+fn step(vm: mut Vm, s: mut Steps, handle: Ref, args: List<Ref>) -> Ref ! Thrown {
+    if s.at < s.had.len() {
+        s.at += 1
+        if s.threw {
+            fail Thrown.Ex(s.had[s.at - 1])
+        }
+        return s.had[s.at - 1]
+    }
+    match run_handle(mut vm, handle, args) {
+        ok(v) => {
+            s.had.push(v)
+            s.at += 1
+            return v
+        },
+        err(e) => {
+            if e != Thrown.Waiting and s.had.is_empty() {
+                s.had.push(vm.caught(e))
+                s.threw = true
+                s.at += 1
+                fail Thrown.Ex(s.had[0])
+            }
+            fail e
+        },
+    }
+}
+
+/// Calls a handle with its arguments in boxes, and gives the result in one. Its frame has the arguments
+/// and what the handles it called so far gave.
+//~ pausable
 pub fn run_handle(vm: mut Vm, this: Ref, args: List<Ref>) -> Ref ! Thrown {
+    var given = args.copy()
+    var s = Steps()
+    if let f = vm.back_to(HANDLE_FRAME) {
+        let count = usize.wrap(f.prims[0])
+        given = f.refs[..count].copy()
+        s.had = f.refs[count..].copy()
+        s.threw = f.prims[1] != 0
+    }
+    match run_steps(mut vm, this, given, mut s) {
+        ok(v) => return v,
+        err(e) => {
+            if e != Thrown.Waiting {
+                fail e
+            }
+            let count = i64.wrap(given.len())
+            given.extend(s.had)
+            fail vm.leave(e, HANDLE_FRAME, given, [count, if s.threw { 1 } else { 0 }])
+        },
+    }
+}
+
+//~ pausable
+fn run_steps(vm: mut Vm, this: Ref, args: List<Ref>, s: mut Steps) -> Ref ! Thrown {
     try vm.not_null(this)
     let target = vm.peek_r(this, TARGET)
     let of = vm.peek_r(this, HANDLE_TYPE)
@@ -404,14 +466,14 @@ pub fn run_handle(vm: mut Vm, this: Ref, args: List<Ref>) -> Ref ! Thrown {
             for (i, v) in extra[1..].enumerate() {
                 all.insert(at + i, v)
             }
-            return try run_handle(mut vm, target, all)
+            return try step(mut vm, mut s, target, all)
         },
         DROPS => {
             let at = usize.wrap(vm.peek_i(extra[0], 0))
             let count = usize.wrap(vm.peek_i(extra[1], 0))
             var all = args[..at].copy()
             all.extend(args[at + count..])
-            return try run_handle(mut vm, target, all)
+            return try step(mut vm, mut s, target, all)
         },
         CONVERTS => {
             let inner = try takes_of(vm, vm.peek_r(target, HANDLE_TYPE))
@@ -419,7 +481,7 @@ pub fn run_handle(vm: mut Vm, this: Ref, args: List<Ref>) -> Ref ! Thrown {
             for (i, v) in args.enumerate() {
                 all.push(try converted(mut vm, v, inner[i]))
             }
-            let result = try run_handle(mut vm, target, all)
+            let result = try step(mut vm, mut s, target, all)
             let its_handle_type = vm.peek_r(target, HANDLE_TYPE)
             return try result_as(mut vm, result, its_handle_type, of)
         },
@@ -430,15 +492,15 @@ pub fn run_handle(vm: mut Vm, this: Ref, args: List<Ref>) -> Ref ! Thrown {
             let at = usize.wrap(vm.peek_i(extra[0], 0))
             for (i, f) in extra[1..].enumerate() {
                 if f != NULL {
-                    all[at + i] = try run_handle(mut vm, f, [all[at + i]])
+                    all[at + i] = try step(mut vm, mut s, f, [all[at + i]])
                 }
             }
-            return try run_handle(mut vm, target, all)
+            return try step(mut vm, mut s, target, all)
         },
         CHANGES_RESULT => {
-            let result = try run_handle(mut vm, target, args)
+            let result = try step(mut vm, mut s, target, args)
             let count = (try takes_of(vm, vm.peek_r(extra[0], HANDLE_TYPE))).len()
-            return try run_handle(mut vm, extra[0], if count == 0 { [] } else { [result] })
+            return try step(mut vm, mut s, extra[0], if count == 0 { [] } else { [result] })
         },
         SPREADS => {
             var all = args[..args.len() - 1].copy()
@@ -449,7 +511,7 @@ pub fn run_handle(vm: mut Vm, this: Ref, args: List<Ref>) -> Ref ! Thrown {
                 fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "array is not of length {count}")
             }
             all.extend(items)
-            return try run_handle(mut vm, target, all)
+            return try step(mut vm, mut s, target, all)
         },
         COLLECTS | COLLECTS_ANY => {
             let inner = try takes_of(vm, vm.peek_r(target, HANDLE_TYPE))
@@ -457,7 +519,7 @@ pub fn run_handle(vm: mut Vm, this: Ref, args: List<Ref>) -> Ref ! Thrown {
             if does == COLLECTS_ANY and args.len() == inner.len() {
                 let last = args[fixed]
                 if last == NULL or vm.is_a(last, try number_of(vm, inner[fixed])) {
-                    return try run_handle(mut vm, target, args)
+                    return try step(mut vm, mut s, target, args)
                 }
             }
             if args.len() < fixed {
@@ -468,16 +530,16 @@ pub fn run_handle(vm: mut Vm, this: Ref, args: List<Ref>) -> Ref ! Thrown {
             let array = try array_with(mut vm, class, args[fixed..].copy())
             var all = args[..fixed].copy()
             all.push(array)
-            return try run_handle(mut vm, target, all)
+            return try step(mut vm, mut s, target, all)
         },
         TESTS => {
             let count = (try takes_of(vm, vm.peek_r(extra[0], HANDLE_TYPE))).len()
-            let said = try run_handle(mut vm, extra[0], args[..count].copy())
+            let said = try step(mut vm, mut s, extra[0], args[..count].copy())
             let its_given = if (unbox(vm, said, b'Z') ?? 0) != 0 { target } else { extra[1] }
-            return try run_handle(mut vm, its_given, args)
+            return try step(mut vm, mut s, its_given, args)
         },
         CATCHES => {
-            match run_handle(mut vm, target, args) {
+            match step(mut vm, mut s, target, args) {
                 ok(v) => return v,
                 err(e) => {
                     let thrown = try vm.landed(e)
@@ -487,7 +549,7 @@ pub fn run_handle(vm: mut Vm, this: Ref, args: List<Ref>) -> Ref ! Thrown {
                     let count = (try takes_of(vm, vm.peek_r(extra[1], HANDLE_TYPE))).len()
                     var all: List<Ref> = [thrown]
                     all.extend(args[..count - 1])
-                    return try run_handle(mut vm, extra[1], all)
+                    return try step(mut vm, mut s, extra[1], all)
                 },
             }
         },
@@ -510,17 +572,17 @@ pub fn run_handle(vm: mut Vm, this: Ref, args: List<Ref>) -> Ref ! Thrown {
             for at in extra {
                 all.push(args[usize.wrap(vm.peek_i(at, 0))])
             }
-            return try run_handle(mut vm, target, all)
+            return try step(mut vm, mut s, target, all)
         },
         FOLDS => {
             let first = vm.peek_r(extra[0], HANDLE_TYPE)
             let count = (try takes_of(vm, first)).len()
-            let made = try run_handle(mut vm, extra[0], args[..count].copy())
+            let made = try step(mut vm, mut s, extra[0], args[..count].copy())
             var all = args.copy()
             if slashed(vm, try number_of(vm, vm.peek_r(first, 0))) != "void" {
                 all.insert(0, made)
             }
-            return try run_handle(mut vm, target, all)
+            return try step(mut vm, mut s, target, all)
         },
         THROWS => fail Thrown.Ex(vm.thrown(args[0])),
         _ => fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "an unknown method handle"),
@@ -565,6 +627,7 @@ fn array_with(vm: mut Vm, class: i32, items: List<Ref>) -> Ref ! Thrown {
 }
 
 // `invoke`, which makes the arguments fit first.
+//~ pausable
 fn run_as_given(vm: mut Vm, this: Ref, args: List<Ref>) -> Ref ! Thrown {
     try vm.not_null(this)
     if vm.peek_i(this, DOES) == COLLECTS_ANY {
@@ -585,6 +648,7 @@ fn run_as_given(vm: mut Vm, this: Ref, args: List<Ref>) -> Ref ! Thrown {
 
 /// A call of `invoke` or `invokeExact` with the type its code has, and its arguments in boxes. The
 /// result is in a box of that type.
+//~ pausable
 pub fn call_handle(vm: mut Vm, this: Ref, exact: bool, desc: String, args: List<Ref>) -> Ref ! Thrown {
     try vm.not_null(this)
     let of = vm.peek_r(this, HANDLE_TYPE)
@@ -602,17 +666,30 @@ pub fn call_handle(vm: mut Vm, this: Ref, exact: bool, desc: String, args: List<
 }
 
 //@ java/lang/invoke/MethodHandle.invokeWithArguments([Ljava/lang/Object;)Ljava/lang/Object;
+//~ pausable
 pub fn invoke_with_arguments(vm: mut Vm, this: Ref, args: Ref) -> Ref ! Thrown {
-    let all = try elements(vm, args)
-    return try run_as_given(mut vm, this, all)
+    let all = if let f = vm.back_to(HANDLE_LIST_FRAME) { f.refs } else { try elements(vm, args) }
+    return try run_list(mut vm, this, all)
+}
+
+// With what was in the array or the list, whatever the plugin has done to it since.
+//~ pausable
+fn run_list(vm: mut Vm, this: Ref, all: List<Ref>) -> Ref ! Thrown {
+    match run_as_given(mut vm, this, all) {
+        ok(v) => return v,
+        err(e) => fail vm.leave(e, HANDLE_LIST_FRAME, all.copy(), []),
+    }
 }
 
 //@ java/lang/invoke/MethodHandle.invokeWithArguments(Ljava/util/List;)Ljava/lang/Object;
+//~ pausable
 pub fn invoke_with_list(vm: mut Vm, this: Ref, args: Ref) -> Ref ! Thrown {
-    let to_array = vm.hooks.to_array
-    let array = try to_array(mut vm, args)
+    if let f = vm.back_to(HANDLE_LIST_FRAME) {
+        return try run_list(mut vm, this, f.refs)
+    }
+    let array = try (vm.hooks.to_array)(mut vm, args)
     let all = try elements(vm, array)
-    return try run_as_given(mut vm, this, all)
+    return try run_list(mut vm, this, all)
 }
 
 //@ java/lang/invoke/MethodHandle.type()Ljava/lang/invoke/MethodType;
@@ -867,7 +944,7 @@ pub fn array_setter(vm: mut Vm, class: Ref) -> Ref ! Thrown {
 //@ java/lang/invoke/MethodHandles.lookup()Ljava/lang/invoke/MethodHandles$Lookup;
 pub fn lookup(vm: mut Vm) -> Ref {
     let made = vm.new_object(LOOKUP)
-    let its_caller = vm.caller
+    let its_caller = if vm.caller < 0 { OBJECT } else { vm.caller }
     let class = vm.class_object(its_caller)
     vm.put_r(made, 0, class)
     return made
@@ -1190,6 +1267,7 @@ fn new_function(vm: mut Vm, target: Ref, extra: List<Ref>, captured: List<Ref>) 
 }
 
 /// A call of the one method of an object `LambdaMetafactory` made.
+//~ pausable
 pub fn call_function(vm: mut Vm, this: Ref, args: List<Ref>) -> Ref ! Thrown {
     let handler = vm.peek_r(this, HANDLER)
     return try run_as_given(mut vm, handler, args)

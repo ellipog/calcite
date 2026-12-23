@@ -37,7 +37,7 @@ Un plugin que pide una capacidad que no se le concede se carga igualmente. La co
 | Llamada | Presupuesto |
 |---|---|
 | La mayoría de llamadas en un tick: eventos, comandos, tareas | El presupuesto de tick, 10 ms por defecto, compartido por las llamadas del plugin en el tick. Cada llamada recibe lo que le queda al tick. |
-| Las mismas llamadas de un plugin con [`hold_tick`](#plugins-that-may-be-slow), y las que responden a lo que envía un cliente | 5 s, o una quinta parte de `crash-hang-seconds` si es menos |
+| Las mismas llamadas de un plugin con [`hold_tick`](#plugins-that-may-be-slow), y las que responden a lo que envía un cliente | 5 s, o una quinta parte de `crash-hang-seconds` o de `max-tick-time` si es menos |
 | Una llamada por lo que envió un cliente, como un manejador de `"player_move"`, o la llamada de un cliente de gestión a un [método RPC](services.md#management-rpc-methods) de un plugin | El presupuesto de tick para cada llamada, con las llamadas de cada cliente limitadas a una parte de otro presupuesto de tick ([avalanchas](events.md#floods)) |
 | Una etapa de generación del mundo | El presupuesto de generación del mundo, 500 ms por defecto, para cada etapa de un chunk |
 | La llamada de un hook de red en bruto por un paquete que envía el servidor | El presupuesto de tick, compartido por las llamadas del plugin por paquetes que envía el servidor en el tick, aparte de sus demás llamadas ([paquetes sin procesar](raw-packets.md#budget)) |
@@ -92,7 +92,16 @@ Una llamada falla cuando:
 - se queda sin combustible o supera su presupuesto,
 - su `on_call` devuelve un estado negativo, salvo el de un servicio o el de un manejador de un evento de otro plugin, cuyo estado vuelve a quien llamó.
 
-Todos salvo un estado negativo escriben `crash-reports/plugin-<hora>-<id>.txt`, con la estructura de los informes de fallo de vanilla. Tras un pánico, un trap o una llamada detenida por superar su presupuesto, la instancia de un plugin WebAssembly rechaza todas las llamadas siguientes, que fallan, hasta que el plugin se recarga, aunque sus etapas de generación del mundo reciben una instancia nueva. La siguiente llamada de un plugin nativo se ejecuta con normalidad.
+Todos salvo un estado negativo escriben `crash-reports/plugin-<hora>-<id>.txt`, con la estructura de los informes de fallo de vanilla.
+
+Un fallo le cuesta a un plugin solo esa llamada, y la siguiente se ejecuta con normalidad. Tras un pánico, un trap o una llamada detenida por superar su presupuesto, un plugin WebAssembly recibe una instancia nueva para la siguiente:
+
+- Lo que guarda el host se conserva: los registros, las tareas, los manejadores, los comandos, las reclamaciones, los servicios y los handles del plugin, y todo lo que esté esperando, como un archivo.
+- Lo que el módulo guardaba en su propia memoria entre llamadas se pierde. Un plugin en Calx solo guarda algo ahí si usa `Global` de `std.memory`, que entonces queda vacío. En un plugin en C o Rust, todas las variables estáticas vuelven a su valor inicial, y `on_load` no se ejecuta otra vez para asignarles un valor. Guarda en un [registro](data-and-config.md) lo que tenga que perdurar, y haz que el código que necesita un valor en caché lo vuelva a leer cuando falte. `on_unload` también se ejecuta en la instancia nueva, así que, si guarda variables estáticas, antes tiene que comprobar que se cargaron. Si no, sobrescribe el registro con los valores iniciales.
+
+Un plugin que pide [`hold_tick`](#plugins-that-may-be-slow) no recibe una instancia nueva tras un fallo. Uno convertido de Java tiene todo lo que sabe en esa memoria, así que en una instancia nueva no haría nada ni registraría ningún fallo. En su lugar, sus llamadas siguientes fallan hasta que lo recargues o el límite de fallos lo desactive.
+
+Un plugin que [guarda mundos](../../../../../docs/plugins/STORAGE.md) (en inglés) lo hace en una instancia aparte de la de sus demás llamadas. Un fallo en una llamada de almacenamiento cierra esa instancia, sea nativa o WebAssembly, y el servidor abre otra nueva.
 
 Cuando un traductor de protocolo falla con una trama, la línea del registro y el informe también dicen en qué trabajaba: el paquete, el jugador y el tamaño del cuerpo del paquete, por ejemplo `in play/minecraft:container_set_content to Steve, 214312 bytes`. Un paquete de un cliente más antiguo se indica con su número en el protocolo de ese cliente.
 
@@ -100,7 +109,7 @@ Tras `plugin-fault-limit` fallos (5 por defecto) en `plugin-fault-window-seconds
 
 Pon `plugin-fault-limit=0` para no desactivar nunca un plugin por sus fallos, por ejemplo un traductor del que dependen todos los jugadores con una versión anterior. Para un solo plugin, pon `fault-limit` (de 0 a 1000) en `[plugins.<id>]` de `plugins/capabilities.toml`. Para ese plugin sustituye al límite del servidor.
 
-Con un límite de 0, una llamada que falla se sigue deteniendo, y se sigue desconectando al cliente cuya trama hizo fallar al traductor. En cada ventana, solo los 5 primeros fallos dejan una línea en el registro y un informe. Después, una sola línea dice cuántos más hubo. Un plugin WebAssembly que dejó de responder tras un pánico sigue fallando hasta que se recarga.
+Con un límite de 0, una llamada que falla se sigue deteniendo, y se sigue desconectando al cliente cuya trama hizo fallar al traductor. En cada ventana, solo los 5 primeros fallos dejan una línea en el registro y un informe. Después, una sola línea dice cuántos más hubo.
 
 ## Cuarentena {#quarantine}
 

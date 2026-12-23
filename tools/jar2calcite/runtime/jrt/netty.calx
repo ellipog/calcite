@@ -1,0 +1,1169 @@
+module jrt.netty
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.charsets.{decode, encode, signed, unsigned}
+import jrt.classes.{BUF_MEMORY, BYTE_ARRAY, BYTE_BUF, DUPLICATED_BUF, HEAP_BUF, ILLEGAL_ARGUMENT_EXCEPTION, ILLEGAL_REFERENCE_COUNT_EXCEPTION, INDEX_OUT_OF_BOUNDS_EXCEPTION, SLICED_BUF, UNPOOLED_BYTE_BUF_ALLOCATOR}
+import jrt.data.{Data}
+import jrt.vm.{Vm}
+
+// Netty's `ByteBuf`, for plugins that put bytes together or take them apart. It keeps to what Netty's
+// buffer on the heap does: how it grows, what it throws and what it prints. The numbers' methods, which
+// are all alike, are at the end.
+
+const START: usize = 0
+const SIZE: usize = 1
+const MOST: usize = 2
+const READER: usize = 3
+const WRITER: usize = 4
+const READER_MARK: usize = 5
+const WRITER_MARK: usize = 6
+const REFERENCES: usize = 0
+/// Where Netty stops doubling a buffer, and what it adds from there.
+const STEP: i32 = 4194304
+
+// Making one.
+
+fn new_buffer(vm: mut Vm, bytes: own List<i8>, most: i32, written: i32) -> Ref ! Thrown {
+    try vm.need(bytes.len(), 1)
+    let array = vm.new_with(BYTE_ARRAY, Data.Bytes(bytes))
+    return over(mut vm, array, most, written)
+}
+
+fn over(vm: mut Vm, array: Ref, most: i32, written: i32) -> Ref {
+    let memory = vm.new_object(BUF_MEMORY)
+    vm.put_r(memory, 0, array)
+    vm.put_i(memory, REFERENCES, 1)
+    let b = vm.new_object(HEAP_BUF)
+    vm.put_r(b, 0, memory)
+    vm.put_i(b, SIZE, -1)
+    vm.put_i(b, MOST, most)
+    vm.put_i(b, WRITER, written)
+    return b
+}
+
+fn zeros(n: i32) -> List<i8> {
+    return [0i8; usize.wrap(n)]
+}
+
+//@ io/netty/buffer/Unpooled.buffer()Lio/netty/buffer/ByteBuf;
+//@ io/netty/buffer/Unpooled.directBuffer()Lio/netty/buffer/ByteBuf;
+pub fn buffer(vm: mut Vm) -> Ref ! Thrown {
+    return try new_buffer(mut vm, zeros(256), i32.MAX, 0)
+}
+
+//@ io/netty/buffer/Unpooled.buffer(I)Lio/netty/buffer/ByteBuf;
+//@ io/netty/buffer/Unpooled.directBuffer(I)Lio/netty/buffer/ByteBuf;
+pub fn buffer_of(vm: mut Vm, size: i32) -> Ref ! Thrown {
+    return try buffer_up_to(mut vm, size, i32.MAX)
+}
+
+//@ io/netty/buffer/Unpooled.buffer(II)Lio/netty/buffer/ByteBuf;
+//@ io/netty/buffer/Unpooled.directBuffer(II)Lio/netty/buffer/ByteBuf;
+pub fn buffer_up_to(vm: mut Vm, size: i32, most: i32) -> Ref ! Thrown {
+    if size < 0 {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "initialCapacity : {size} (expected: >= 0)")
+    }
+    if size > most {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "initialCapacity: {size} (expected: not greater than maxCapacity({most})")
+    }
+    try vm.need(usize.wrap(size), 1)
+    return try new_buffer(mut vm, zeros(size), most, 0)
+}
+
+/// The array itself, so a change to either shows in both.
+//@ io/netty/buffer/Unpooled.wrappedBuffer([B)Lio/netty/buffer/ByteBuf;
+pub fn wrapped(vm: mut Vm, array: Ref) -> Ref ! Thrown {
+    let n = try vm.array_length(array)
+    return over(mut vm, array, n, n)
+}
+
+//@ io/netty/buffer/Unpooled.wrappedBuffer([BII)Lio/netty/buffer/ByteBuf;
+pub fn wrapped_part(vm: mut Vm, array: Ref, from: i32, n: i32) -> Ref ! Thrown {
+    let whole = try wrapped(mut vm, array)
+    return try slice(mut vm, whole, from, n)
+}
+
+//@ io/netty/buffer/Unpooled.copiedBuffer([B)Lio/netty/buffer/ByteBuf;
+pub fn copied(vm: mut Vm, array: Ref) -> Ref ! Thrown {
+    let n = try vm.array_length(array)
+    let bytes = try bytes_in(vm, array, 0, n)
+    return try new_buffer(mut vm, bytes, n, n)
+}
+
+//@ io/netty/buffer/Unpooled.copiedBuffer(Lio/netty/buffer/ByteBuf;)Lio/netty/buffer/ByteBuf;
+pub fn copied_buffer(vm: mut Vm, from: Ref) -> Ref ! Thrown {
+    let n = try readable(vm, from)
+    let first = vm.peek_i(from, READER)
+    let bytes = try taken(mut vm, from, first, n)
+    return try new_buffer(mut vm, bytes, n, n)
+}
+
+//@ io/netty/buffer/Unpooled.copiedBuffer(Ljava/lang/CharSequence;Ljava/nio/charset/Charset;)Lio/netty/buffer/ByteBuf;
+pub fn copied_text(vm: mut Vm, text: Ref, charset: Ref) -> Ref ! Thrown {
+    let given_text = try vm.text(text)
+    let bytes = signed(try encode(vm, given_text, charset))
+    let n = i32.wrap(bytes.len())
+    return try new_buffer(mut vm, bytes, n, n)
+}
+
+//@ io/netty/buffer/Unpooled.EMPTY_BUFFER:Lio/netty/buffer/ByteBuf;
+pub fn empty(vm: mut Vm) -> Ref ! Thrown {
+    return try new_buffer(mut vm, [], 0, 0)
+}
+
+//@ io/netty/buffer/UnpooledByteBufAllocator.DEFAULT:Lio/netty/buffer/UnpooledByteBufAllocator;
+//@ io/netty/buffer/ByteBufAllocator.DEFAULT:Lio/netty/buffer/ByteBufAllocator;
+pub fn allocator(vm: mut Vm) -> Ref {
+    return vm.single(UNPOOLED_BYTE_BUF_ALLOCATOR)
+}
+
+//@ io/netty/buffer/ByteBufAllocator.buffer()Lio/netty/buffer/ByteBuf;
+//@ io/netty/buffer/ByteBufAllocator.heapBuffer()Lio/netty/buffer/ByteBuf;
+//@ io/netty/buffer/ByteBufAllocator.ioBuffer()Lio/netty/buffer/ByteBuf;
+//@ io/netty/buffer/ByteBufAllocator.directBuffer()Lio/netty/buffer/ByteBuf;
+pub fn allocate(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    return try buffer(mut vm)
+}
+
+//@ io/netty/buffer/ByteBufAllocator.buffer(I)Lio/netty/buffer/ByteBuf;
+//@ io/netty/buffer/ByteBufAllocator.heapBuffer(I)Lio/netty/buffer/ByteBuf;
+//@ io/netty/buffer/ByteBufAllocator.ioBuffer(I)Lio/netty/buffer/ByteBuf;
+//@ io/netty/buffer/ByteBufAllocator.directBuffer(I)Lio/netty/buffer/ByteBuf;
+pub fn allocate_of(vm: mut Vm, this: Ref, size: i32) -> Ref ! Thrown {
+    try vm.not_null(this)
+    return try buffer_of(mut vm, size)
+}
+
+//@ io/netty/buffer/ByteBuf.alloc()Lio/netty/buffer/ByteBufAllocator;
+pub fn alloc(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    return allocator(mut vm)
+}
+
+// Its bytes.
+
+fn array_of(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return vm.peek_r(try vm.get_r(this, 0), 0)
+}
+
+fn size_of(vm: Vm, this: Ref) -> i32 ! Thrown {
+    let own_size = try vm.get_i(this, SIZE)
+    return if own_size >= 0 { own_size } else { try vm.array_length(try array_of(vm, this)) }
+}
+
+fn bytes_in(vm: Vm, array: Ref, from: i32, n: i32) -> List<i8> ! Thrown {
+    try vm.not_null(array)
+    if let Bytes(all) = vm.objects[array.page()].value[array.slot()].data {
+        if from >= 0 and n >= 0 and i64(from) + i64(n) <= i64.wrap(all.len()) {
+            return all[usize.wrap(from)..usize.wrap(from + n)]
+        }
+    }
+    fail Thrown.Bounds(from + n, try vm.array_length(array))
+}
+
+fn put_bytes(vm: mut Vm, array: Ref, at: i32, bytes: List<i8>) {
+    if let Bytes(all) = mut vm.objects[array.page()].value[array.slot()].data {
+        for (i, b) in bytes.enumerate() {
+            all[usize.wrap(at) + i] = b
+        }
+    }
+}
+
+// Fails once nobody has a reference to it any more.
+fn check_there(vm: mut Vm, this: Ref) ! Thrown {
+    let memory = try vm.get_r(this, 0)
+    if vm.peek_i(memory, REFERENCES) <= 0 {
+        fail vm.raise(ILLEGAL_REFERENCE_COUNT_EXCEPTION, "refCnt: 0")
+    }
+}
+
+fn check_index(vm: mut Vm, this: Ref, at: i32, n: i32) ! Thrown {
+    try check_there(mut vm, this)
+    let size = try size_of(vm, this)
+    if at < 0 or n < 0 or i64(at) + i64(n) > i64(size) {
+        fail vm.raise(INDEX_OUT_OF_BOUNDS_EXCEPTION, "index: {at}, length: {n} (expected: range(0, {size}))")
+    }
+}
+
+// The `n` bytes at `at`.
+fn taken(vm: mut Vm, this: Ref, at: i32, n: i32) -> List<i8> ! Thrown {
+    try check_index(mut vm, this, at, n)
+    let array = try array_of(vm, this)
+    return try bytes_in(vm, array, vm.peek_i(this, START) + at, n)
+}
+
+fn given(vm: mut Vm, this: Ref, at: i32, bytes: List<i8>) ! Thrown {
+    try check_index(mut vm, this, at, i32.wrap(bytes.len()))
+    let array = try array_of(vm, this)
+    let from = vm.peek_i(this, START) + at
+    put_bytes(mut vm, array, from, bytes)
+}
+
+fn next_bytes(vm: mut Vm, this: Ref, n: i32) -> List<i8> ! Thrown {
+    try check_there(mut vm, this)
+    let from = vm.peek_i(this, READER)
+    let end = vm.peek_i(this, WRITER)
+    if n < 0 {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "minimumReadableBytes : {n} (expected: >= 0)")
+    }
+    if n > end - from {
+        let shown = try described(vm, this)
+        fail vm.raise(INDEX_OUT_OF_BOUNDS_EXCEPTION, "readerIndex({from}) + length({n}) exceeds writerIndex({end}): {shown}")
+    }
+    let out = try taken(mut vm, this, from, n)
+    vm.put_i(this, READER, from + n)
+    return out
+}
+
+fn add_bytes(vm: mut Vm, this: Ref, bytes: List<i8>) ! Thrown {
+    try make_room(mut vm, this, i32.wrap(bytes.len()))
+    let at = vm.peek_i(this, WRITER)
+    try given(mut vm, this, at, bytes)
+    vm.put_i(this, WRITER, at + i32.wrap(bytes.len()))
+}
+
+fn make_room(vm: mut Vm, this: Ref, n: i32) ! Thrown {
+    try check_there(mut vm, this)
+    let at = vm.peek_i(this, WRITER)
+    let size = try size_of(vm, this)
+    if n <= size - at {
+        return
+    }
+    let most = if vm.peek_i(this, SIZE) >= 0 { size } else { vm.peek_i(this, MOST) }
+    if n > most - at {
+        let shown = try described(vm, this)
+        fail vm.raise(INDEX_OUT_OF_BOUNDS_EXCEPTION, "writerIndex({at}) + minWritableBytes({n}) exceeds maxCapacity({most}): {shown}")
+    }
+    let least = at + n
+    var to = 64
+    if least > STEP {
+        let whole = least / STEP * STEP
+        to = if whole > most - STEP { most } else { whole + STEP }
+    } else {
+        while to < least {
+            to *= 2
+        }
+        to = to.min(most)
+    }
+    try grow(mut vm, this, to)
+}
+
+// Gives it and whoever shares its bytes a larger array.
+fn grow(vm: mut Vm, this: Ref, to: i32) ! Thrown {
+    try vm.need(usize.wrap(to), 1)
+    let old = try array_of(vm, this)
+    let had = try vm.array_length(old)
+    var bytes = try bytes_in(vm, old, 0, had)
+    bytes.extend([0i8; usize.wrap(to - had)])
+    let array = vm.new_with(BYTE_ARRAY, Data.Bytes(bytes))
+    let memory = vm.peek_r(this, 0)
+    vm.put_r(memory, 0, array)
+}
+
+// Slices and copies.
+
+fn sharing(vm: mut Vm, class: i32, this: Ref, start: i32, size: i32) -> Ref {
+    let b = vm.new_object(class)
+    let memory = vm.peek_r(this, 0)
+    let from = vm.peek_i(this, START) + start
+    vm.put_r(b, 0, memory)
+    vm.put_i(b, START, from)
+    vm.put_i(b, SIZE, size)
+    return b
+}
+
+//@ io/netty/buffer/ByteBuf.slice(II)Lio/netty/buffer/ByteBuf;
+pub fn slice(vm: mut Vm, this: Ref, at: i32, n: i32) -> Ref ! Thrown {
+    try check_index(mut vm, this, at, n)
+    let b = sharing(mut vm, SLICED_BUF, this, at, n)
+    vm.put_i(b, MOST, n)
+    vm.put_i(b, WRITER, n)
+    return b
+}
+
+//@ io/netty/buffer/ByteBuf.slice()Lio/netty/buffer/ByteBuf;
+pub fn slice_rest(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let n = try readable(vm, this)
+    let at = vm.peek_i(this, READER)
+    return try slice(mut vm, this, at, n)
+}
+
+//@ io/netty/buffer/ByteBuf.readSlice(I)Lio/netty/buffer/ByteBuf;
+pub fn read_slice(vm: mut Vm, this: Ref, n: i32) -> Ref ! Thrown {
+    let at = try vm.get_i(this, READER)
+    _ = try next_bytes(mut vm, this, n)
+    return try slice(mut vm, this, at, n)
+}
+
+//@ io/netty/buffer/ByteBuf.readRetainedSlice(I)Lio/netty/buffer/ByteBuf;
+pub fn read_kept_slice(vm: mut Vm, this: Ref, n: i32) -> Ref ! Thrown {
+    let b = try read_slice(mut vm, this, n)
+    return try retain(mut vm, b)
+}
+
+//@ io/netty/buffer/ByteBuf.duplicate()Lio/netty/buffer/ByteBuf;
+pub fn duplicate(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try check_there(mut vm, this)
+    let size = vm.peek_i(this, SIZE)
+    let b = sharing(mut vm, DUPLICATED_BUF, this, 0, size)
+    for at in [MOST, READER, WRITER] {
+        let v = vm.peek_i(this, at)
+        vm.put_i(b, at, v)
+    }
+    return b
+}
+
+//@ io/netty/buffer/ByteBuf.retainedDuplicate()Lio/netty/buffer/ByteBuf;
+pub fn kept_duplicate(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let b = try duplicate(mut vm, this)
+    return try retain(mut vm, b)
+}
+
+//@ io/netty/buffer/ByteBuf.copy()Lio/netty/buffer/ByteBuf;
+pub fn copy_rest(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let n = try readable(vm, this)
+    let at = vm.peek_i(this, READER)
+    return try copy_part(mut vm, this, at, n)
+}
+
+//@ io/netty/buffer/ByteBuf.copy(II)Lio/netty/buffer/ByteBuf;
+pub fn copy_part(vm: mut Vm, this: Ref, at: i32, n: i32) -> Ref ! Thrown {
+    let bytes = try taken(mut vm, this, at, n)
+    let most = vm.peek_i(this, MOST)
+    return try new_buffer(mut vm, bytes, most, n)
+}
+
+//@ io/netty/buffer/ByteBuf.readBytes(I)Lio/netty/buffer/ByteBuf;
+pub fn read_buffer(vm: mut Vm, this: Ref, n: i32) -> Ref ! Thrown {
+    let bytes = try next_bytes(mut vm, this, n)
+    return try new_buffer(mut vm, bytes, i32.MAX, n)
+}
+
+// References to it. The memory is Java's to free, so only the count matters.
+
+//@ io/netty/util/ReferenceCounted.refCnt()I
+pub fn references(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return vm.peek_i(try vm.get_r(this, 0), REFERENCES)
+}
+
+fn count(vm: mut Vm, this: Ref, by: i32) -> i32 ! Thrown {
+    let memory = try vm.get_r(this, 0)
+    let had = vm.peek_i(memory, REFERENCES)
+    if had <= 0 or had + by < 0 {
+        fail vm.raise(ILLEGAL_REFERENCE_COUNT_EXCEPTION, "refCnt: {had}, {if by > 0 { "increment" } else { "decrement" }}: {by.abs()}")
+    }
+    vm.put_i(memory, REFERENCES, had + by)
+    return had + by
+}
+
+//@ io/netty/buffer/ByteBuf.retain()Lio/netty/buffer/ByteBuf;
+//@ io/netty/util/ReferenceCounted.retain()Lio/netty/util/ReferenceCounted;
+pub fn retain(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    _ = try count(mut vm, this, 1)
+    return this
+}
+
+//@ io/netty/buffer/ByteBuf.retain(I)Lio/netty/buffer/ByteBuf;
+//@ io/netty/util/ReferenceCounted.retain(I)Lio/netty/util/ReferenceCounted;
+pub fn retain_more(vm: mut Vm, this: Ref, n: i32) -> Ref ! Thrown {
+    if n <= 0 {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "increment : {n} (expected: > 0)")
+    }
+    _ = try count(mut vm, this, n)
+    return this
+}
+
+//@ io/netty/util/ReferenceCounted.release()Z
+pub fn release(vm: mut Vm, this: Ref) -> bool ! Thrown {
+    return (try count(mut vm, this, -1)) == 0
+}
+
+//@ io/netty/util/ReferenceCounted.release(I)Z
+pub fn release_more(vm: mut Vm, this: Ref, n: i32) -> bool ! Thrown {
+    if n <= 0 {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "decrement : {n} (expected: > 0)")
+    }
+    return (try count(mut vm, this, 0 - n)) == 0
+}
+
+// Its places.
+
+//@ io/netty/buffer/ByteBuf.capacity()I
+pub fn capacity(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return try size_of(vm, this)
+}
+
+//@ io/netty/buffer/ByteBuf.maxCapacity()I
+pub fn max_capacity(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return try vm.get_i(this, MOST)
+}
+
+//@ io/netty/buffer/ByteBuf.readerIndex()I
+pub fn reader(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return try vm.get_i(this, READER)
+}
+
+//@ io/netty/buffer/ByteBuf.writerIndex()I
+pub fn writer(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return try vm.get_i(this, WRITER)
+}
+
+fn set_places(vm: mut Vm, this: Ref, r: i32, w: i32) -> Ref ! Thrown {
+    let size = try size_of(vm, this)
+    if r < 0 or r > w or w > size {
+        fail vm.raise(INDEX_OUT_OF_BOUNDS_EXCEPTION, "readerIndex: {r}, writerIndex: {w} (expected: 0 <= readerIndex <= writerIndex <= capacity({size}))")
+    }
+    vm.put_i(this, READER, r)
+    vm.put_i(this, WRITER, w)
+    return this
+}
+
+//@ io/netty/buffer/ByteBuf.readerIndex(I)Lio/netty/buffer/ByteBuf;
+pub fn set_reader(vm: mut Vm, this: Ref, to: i32) -> Ref ! Thrown {
+    let w = try vm.get_i(this, WRITER)
+    return try set_places(mut vm, this, to, w)
+}
+
+//@ io/netty/buffer/ByteBuf.writerIndex(I)Lio/netty/buffer/ByteBuf;
+pub fn set_writer(vm: mut Vm, this: Ref, to: i32) -> Ref ! Thrown {
+    let r = try vm.get_i(this, READER)
+    return try set_places(mut vm, this, r, to)
+}
+
+//@ io/netty/buffer/ByteBuf.setIndex(II)Lio/netty/buffer/ByteBuf;
+pub fn set_index(vm: mut Vm, this: Ref, r: i32, w: i32) -> Ref ! Thrown {
+    return try set_places(mut vm, this, r, w)
+}
+
+//@ io/netty/buffer/ByteBuf.clear()Lio/netty/buffer/ByteBuf;
+pub fn clear(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    return try set_places(mut vm, this, 0, 0)
+}
+
+//@ io/netty/buffer/ByteBuf.readableBytes()I
+pub fn readable(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return (try vm.get_i(this, WRITER)) - vm.peek_i(this, READER)
+}
+
+//@ io/netty/buffer/ByteBuf.writableBytes()I
+pub fn writable(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return (try size_of(vm, this)) - vm.peek_i(this, WRITER)
+}
+
+//@ io/netty/buffer/ByteBuf.isReadable()Z
+pub fn is_readable(vm: Vm, this: Ref) -> bool ! Thrown {
+    return (try readable(vm, this)) > 0
+}
+
+//@ io/netty/buffer/ByteBuf.isReadable(I)Z
+pub fn has_readable(vm: Vm, this: Ref, n: i32) -> bool ! Thrown {
+    return (try readable(vm, this)) >= n
+}
+
+//@ io/netty/buffer/ByteBuf.isWritable()Z
+pub fn is_writable(vm: Vm, this: Ref) -> bool ! Thrown {
+    return (try writable(vm, this)) > 0
+}
+
+//@ io/netty/buffer/ByteBuf.markReaderIndex()Lio/netty/buffer/ByteBuf;
+pub fn mark_reader(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let at = try vm.get_i(this, READER)
+    vm.put_i(this, READER_MARK, at)
+    return this
+}
+
+//@ io/netty/buffer/ByteBuf.resetReaderIndex()Lio/netty/buffer/ByteBuf;
+pub fn reset_reader(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let at = try vm.get_i(this, READER_MARK)
+    return try set_reader(mut vm, this, at)
+}
+
+//@ io/netty/buffer/ByteBuf.markWriterIndex()Lio/netty/buffer/ByteBuf;
+pub fn mark_writer(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let at = try vm.get_i(this, WRITER)
+    vm.put_i(this, WRITER_MARK, at)
+    return this
+}
+
+//@ io/netty/buffer/ByteBuf.resetWriterIndex()Lio/netty/buffer/ByteBuf;
+pub fn reset_writer(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let at = try vm.get_i(this, WRITER_MARK)
+    return try set_writer(mut vm, this, at)
+}
+
+//@ io/netty/buffer/ByteBuf.skipBytes(I)Lio/netty/buffer/ByteBuf;
+pub fn skip(vm: mut Vm, this: Ref, n: i32) -> Ref ! Thrown {
+    _ = try next_bytes(mut vm, this, n)
+    return this
+}
+
+//@ io/netty/buffer/ByteBuf.ensureWritable(I)Lio/netty/buffer/ByteBuf;
+pub fn ensure_writable(vm: mut Vm, this: Ref, n: i32) -> Ref ! Thrown {
+    if n < 0 {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "minWritableBytes : {n} (expected: >= 0)")
+    }
+    try make_room(mut vm, this, n)
+    return this
+}
+
+//@ io/netty/buffer/ByteBuf.hasArray()Z
+pub fn has_array(vm: Vm, this: Ref) -> bool ! Thrown {
+    try vm.not_null(this)
+    return true
+}
+
+//@ io/netty/buffer/ByteBuf.array()[B
+pub fn get_backing(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try check_there(mut vm, this)
+    return try array_of(vm, this)
+}
+
+//@ io/netty/buffer/ByteBuf.arrayOffset()I
+pub fn array_offset(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return try vm.get_i(this, START)
+}
+
+//@ io/netty/buffer/ByteBuf.isDirect()Z
+pub fn is_direct(vm: Vm, this: Ref) -> bool ! Thrown {
+    try vm.not_null(this)
+    return false
+}
+
+// Many bytes at once.
+
+//@ io/netty/buffer/ByteBuf.readBytes([B)Lio/netty/buffer/ByteBuf;
+pub fn read_array(vm: mut Vm, this: Ref, into: Ref) -> Ref ! Thrown {
+    let n = try vm.array_length(into)
+    return try read_into(mut vm, this, into, 0, n)
+}
+
+//@ io/netty/buffer/ByteBuf.readBytes([BII)Lio/netty/buffer/ByteBuf;
+pub fn read_into(vm: mut Vm, this: Ref, into: Ref, at: i32, n: i32) -> Ref ! Thrown {
+    try check_part(mut vm, into, at, n)
+    let bytes = try next_bytes(mut vm, this, n)
+    put_bytes(mut vm, into, at, bytes)
+    return this
+}
+
+fn check_part(vm: mut Vm, array: Ref, at: i32, n: i32) ! Thrown {
+    let size = try vm.array_length(array)
+    if at < 0 or n < 0 or i64(at) + i64(n) > i64(size) {
+        fail vm.raise(INDEX_OUT_OF_BOUNDS_EXCEPTION, "index: {at}, length: {n} (expected: range(0, {size}))")
+    }
+}
+
+//@ io/netty/buffer/ByteBuf.getBytes(I[B)Lio/netty/buffer/ByteBuf;
+pub fn get_array(vm: mut Vm, this: Ref, at: i32, into: Ref) -> Ref ! Thrown {
+    let n = try vm.array_length(into)
+    let bytes = try taken(mut vm, this, at, n)
+    put_bytes(mut vm, into, 0, bytes)
+    return this
+}
+
+//@ io/netty/buffer/ByteBuf.setBytes(I[B)Lio/netty/buffer/ByteBuf;
+pub fn set_array(vm: mut Vm, this: Ref, at: i32, from: Ref) -> Ref ! Thrown {
+    let n = try vm.array_length(from)
+    let bytes = try bytes_in(vm, from, 0, n)
+    try given(mut vm, this, at, bytes)
+    return this
+}
+
+//@ io/netty/buffer/ByteBuf.writeBytes([B)Lio/netty/buffer/ByteBuf;
+pub fn write_array(vm: mut Vm, this: Ref, from: Ref) -> Ref ! Thrown {
+    let n = try vm.array_length(from)
+    return try write_from(mut vm, this, from, 0, n)
+}
+
+//@ io/netty/buffer/ByteBuf.writeBytes([BII)Lio/netty/buffer/ByteBuf;
+pub fn write_from(vm: mut Vm, this: Ref, from: Ref, at: i32, n: i32) -> Ref ! Thrown {
+    try check_part(mut vm, from, at, n)
+    let bytes = try bytes_in(vm, from, at, n)
+    try add_bytes(mut vm, this, bytes)
+    return this
+}
+
+//@ io/netty/buffer/ByteBuf.writeBytes(Lio/netty/buffer/ByteBuf;)Lio/netty/buffer/ByteBuf;
+pub fn write_buffer(vm: mut Vm, this: Ref, from: Ref) -> Ref ! Thrown {
+    let n = try readable(vm, from)
+    return try write_buffer_part(mut vm, this, from, n)
+}
+
+//@ io/netty/buffer/ByteBuf.writeBytes(Lio/netty/buffer/ByteBuf;I)Lio/netty/buffer/ByteBuf;
+pub fn write_buffer_part(vm: mut Vm, this: Ref, from: Ref, n: i32) -> Ref ! Thrown {
+    let bytes = try next_bytes(mut vm, from, n)
+    try add_bytes(mut vm, this, bytes)
+    return this
+}
+
+//@ io/netty/buffer/ByteBuf.writeBytes(Lio/netty/buffer/ByteBuf;II)Lio/netty/buffer/ByteBuf;
+pub fn write_buffer_at(vm: mut Vm, this: Ref, from: Ref, at: i32, n: i32) -> Ref ! Thrown {
+    let bytes = try taken(mut vm, from, at, n)
+    try add_bytes(mut vm, this, bytes)
+    return this
+}
+
+//@ io/netty/buffer/ByteBuf.readBytes(Lio/netty/buffer/ByteBuf;)Lio/netty/buffer/ByteBuf;
+pub fn read_to_buffer(vm: mut Vm, this: Ref, to: Ref) -> Ref ! Thrown {
+    let n = try writable(vm, to)
+    let bytes = try next_bytes(mut vm, this, n)
+    try add_bytes(mut vm, to, bytes)
+    return this
+}
+
+//@ io/netty/buffer/ByteBuf.writeZero(I)Lio/netty/buffer/ByteBuf;
+pub fn write_zeros(vm: mut Vm, this: Ref, n: i32) -> Ref ! Thrown {
+    if n < 0 {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "minWritableBytes : {n} (expected: >= 0)")
+    }
+    try vm.need(usize.wrap(n), 1)
+    try add_bytes(mut vm, this, zeros(n))
+    return this
+}
+
+//@ io/netty/buffer/ByteBufUtil.getBytes(Lio/netty/buffer/ByteBuf;)[B
+pub fn bytes_of(vm: mut Vm, from: Ref) -> Ref ! Thrown {
+    let n = try readable(vm, from)
+    let at = vm.peek_i(from, READER)
+    let bytes = try taken(mut vm, from, at, n)
+    return vm.new_with(BYTE_ARRAY, Data.Bytes(bytes))
+}
+
+//@ io/netty/buffer/ByteBufUtil.hexDump(Lio/netty/buffer/ByteBuf;)Ljava/lang/String;
+pub fn hex_dump(vm: mut Vm, from: Ref) -> Ref ! Thrown {
+    let n = try readable(vm, from)
+    let at = vm.peek_i(from, READER)
+    var out = String()
+    for b in try taken(mut vm, from, at, n) {
+        out.push_str("{u8.wrap(b):02x}")
+    }
+    return vm.new_text(out)
+}
+
+// Texts.
+
+//@ io/netty/buffer/ByteBuf.toString(Ljava/nio/charset/Charset;)Ljava/lang/String;
+pub fn text_in(vm: mut Vm, this: Ref, charset: Ref) -> Ref ! Thrown {
+    let n = try readable(vm, this)
+    let at = vm.peek_i(this, READER)
+    return try text_at(mut vm, this, at, n, charset)
+}
+
+//@ io/netty/buffer/ByteBuf.toString(IILjava/nio/charset/Charset;)Ljava/lang/String;
+pub fn text_at(vm: mut Vm, this: Ref, at: i32, n: i32, charset: Ref) -> Ref ! Thrown {
+    let bytes = try taken(mut vm, this, at, n)
+    let text = try decode(vm, unsigned(bytes), charset)
+    return vm.new_text(text)
+}
+
+//@ io/netty/buffer/ByteBuf.readCharSequence(ILjava/nio/charset/Charset;)Ljava/lang/CharSequence;
+pub fn read_text(vm: mut Vm, this: Ref, n: i32, charset: Ref) -> Ref ! Thrown {
+    let bytes = try next_bytes(mut vm, this, n)
+    let text = try decode(vm, unsigned(bytes), charset)
+    return vm.new_text(text)
+}
+
+//@ io/netty/buffer/ByteBuf.writeCharSequence(Ljava/lang/CharSequence;Ljava/nio/charset/Charset;)I
+pub fn write_text(vm: mut Vm, this: Ref, text: Ref, charset: Ref) -> i32 ! Thrown {
+    let given_text = try vm.text(text)
+    let bytes = signed(try encode(vm, given_text, charset))
+    try add_bytes(mut vm, this, bytes)
+    return i32.wrap(bytes.len())
+}
+
+fn described(vm: Vm, this: Ref) -> String ! Thrown {
+    let class = vm.class_name(try vm.class_of(this))
+    let name = class[(class.find_last(".") ?? 0)..].trim_prefix(".")
+    if vm.peek_i(vm.peek_r(this, 0), REFERENCES) <= 0 {
+        return "{name}(freed)"
+    }
+    let size = try size_of(vm, this)
+    let limit = vm.peek_i(this, MOST)
+    return "{name}(ridx: {vm.peek_i(this, READER)}, widx: {vm.peek_i(this, WRITER)}, cap: {size}{if limit == i32.MAX { String() } else { "/{limit}" }})"
+}
+
+//@ io/netty/buffer/ByteBuf.toString()Ljava/lang/String;
+pub fn to_text(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let text = try described(vm, this)
+    return vm.new_text(text)
+}
+
+/// Whether both have the same bytes to read.
+//@ io/netty/buffer/ByteBuf.equals(Ljava/lang/Object;)Z
+pub fn equals(vm: mut Vm, this: Ref, other: Ref) -> bool ! Thrown {
+    if other == NULL or not vm.is_a(other, BYTE_BUF) {
+        return false
+    }
+    let n = try readable(vm, this)
+    if n != try readable(vm, other) {
+        return false
+    }
+    let at = vm.peek_i(this, READER)
+    let there = vm.peek_i(other, READER)
+    let mine = try taken(mut vm, this, at, n)
+    return mine == try taken(mut vm, other, there, n)
+}
+
+// Numbers.
+
+// The number in `bytes`, the high byte first unless it's `little`.
+fn number(bytes: List<i8>, little: bool) -> u64 {
+    var v: u64 = 0
+    for i in 0..bytes.len() {
+        v = (v << 8) | u64(u8.wrap(bytes[if little { bytes.len() - 1 - i } else { i }]))
+    }
+    return v
+}
+
+fn bytes_for(v: u64, n: usize, little: bool) -> List<i8> {
+    var out: List<i8> = []
+    for i in 0..n {
+        let place = if little { i } else { n - 1 - i }
+        out.push(i8.wrap(v >> u32.wrap(place * 8)))
+    }
+    return out
+}
+
+//@ io/netty/buffer/ByteBuf.readByte()B
+pub fn read_byte(vm: mut Vm, this: Ref) -> i8 ! Thrown {
+    let v = number(try next_bytes(mut vm, this, 1), false)
+    return i8.wrap(v)
+}
+
+//@ io/netty/buffer/ByteBuf.getByte(I)B
+pub fn get_byte(vm: mut Vm, this: Ref, at: i32) -> i8 ! Thrown {
+    let v = number(try taken(mut vm, this, at, 1), false)
+    return i8.wrap(v)
+}
+
+//@ io/netty/buffer/ByteBuf.readUnsignedByte()S
+pub fn read_unsigned_byte(vm: mut Vm, this: Ref) -> i16 ! Thrown {
+    let v = number(try next_bytes(mut vm, this, 1), false)
+    return i16.wrap(v)
+}
+
+//@ io/netty/buffer/ByteBuf.getUnsignedByte(I)S
+pub fn get_unsigned_byte(vm: mut Vm, this: Ref, at: i32) -> i16 ! Thrown {
+    let v = number(try taken(mut vm, this, at, 1), false)
+    return i16.wrap(v)
+}
+
+//@ io/netty/buffer/ByteBuf.readBoolean()Z
+pub fn read_boolean(vm: mut Vm, this: Ref) -> bool ! Thrown {
+    let v = number(try next_bytes(mut vm, this, 1), false)
+    return v != 0
+}
+
+//@ io/netty/buffer/ByteBuf.getBoolean(I)Z
+pub fn get_boolean(vm: mut Vm, this: Ref, at: i32) -> bool ! Thrown {
+    let v = number(try taken(mut vm, this, at, 1), false)
+    return v != 0
+}
+
+//@ io/netty/buffer/ByteBuf.readShort()S
+pub fn read_short(vm: mut Vm, this: Ref) -> i16 ! Thrown {
+    let v = number(try next_bytes(mut vm, this, 2), false)
+    return i16.wrap(v)
+}
+
+//@ io/netty/buffer/ByteBuf.getShort(I)S
+pub fn get_short(vm: mut Vm, this: Ref, at: i32) -> i16 ! Thrown {
+    let v = number(try taken(mut vm, this, at, 2), false)
+    return i16.wrap(v)
+}
+
+//@ io/netty/buffer/ByteBuf.readShortLE()S
+pub fn read_short_le(vm: mut Vm, this: Ref) -> i16 ! Thrown {
+    let v = number(try next_bytes(mut vm, this, 2), true)
+    return i16.wrap(v)
+}
+
+//@ io/netty/buffer/ByteBuf.getShortLE(I)S
+pub fn get_short_le(vm: mut Vm, this: Ref, at: i32) -> i16 ! Thrown {
+    let v = number(try taken(mut vm, this, at, 2), true)
+    return i16.wrap(v)
+}
+
+//@ io/netty/buffer/ByteBuf.readUnsignedShort()I
+pub fn read_unsigned_short(vm: mut Vm, this: Ref) -> i32 ! Thrown {
+    let v = number(try next_bytes(mut vm, this, 2), false)
+    return i32.wrap(v)
+}
+
+//@ io/netty/buffer/ByteBuf.getUnsignedShort(I)I
+pub fn get_unsigned_short(vm: mut Vm, this: Ref, at: i32) -> i32 ! Thrown {
+    let v = number(try taken(mut vm, this, at, 2), false)
+    return i32.wrap(v)
+}
+
+//@ io/netty/buffer/ByteBuf.readUnsignedShortLE()I
+pub fn read_unsigned_short_le(vm: mut Vm, this: Ref) -> i32 ! Thrown {
+    let v = number(try next_bytes(mut vm, this, 2), true)
+    return i32.wrap(v)
+}
+
+//@ io/netty/buffer/ByteBuf.getUnsignedShortLE(I)I
+pub fn get_unsigned_short_le(vm: mut Vm, this: Ref, at: i32) -> i32 ! Thrown {
+    let v = number(try taken(mut vm, this, at, 2), true)
+    return i32.wrap(v)
+}
+
+//@ io/netty/buffer/ByteBuf.readChar()C
+pub fn read_char(vm: mut Vm, this: Ref) -> u16 ! Thrown {
+    let v = number(try next_bytes(mut vm, this, 2), false)
+    return u16.wrap(v)
+}
+
+//@ io/netty/buffer/ByteBuf.getChar(I)C
+pub fn get_char(vm: mut Vm, this: Ref, at: i32) -> u16 ! Thrown {
+    let v = number(try taken(mut vm, this, at, 2), false)
+    return u16.wrap(v)
+}
+
+//@ io/netty/buffer/ByteBuf.readMedium()I
+pub fn read_medium(vm: mut Vm, this: Ref) -> i32 ! Thrown {
+    let v = number(try next_bytes(mut vm, this, 3), false)
+    return i32.wrap(u32.wrap(v) << 8) >> 8
+}
+
+//@ io/netty/buffer/ByteBuf.getMedium(I)I
+pub fn get_medium(vm: mut Vm, this: Ref, at: i32) -> i32 ! Thrown {
+    let v = number(try taken(mut vm, this, at, 3), false)
+    return i32.wrap(u32.wrap(v) << 8) >> 8
+}
+
+//@ io/netty/buffer/ByteBuf.readMediumLE()I
+pub fn read_medium_le(vm: mut Vm, this: Ref) -> i32 ! Thrown {
+    let v = number(try next_bytes(mut vm, this, 3), true)
+    return i32.wrap(u32.wrap(v) << 8) >> 8
+}
+
+//@ io/netty/buffer/ByteBuf.getMediumLE(I)I
+pub fn get_medium_le(vm: mut Vm, this: Ref, at: i32) -> i32 ! Thrown {
+    let v = number(try taken(mut vm, this, at, 3), true)
+    return i32.wrap(u32.wrap(v) << 8) >> 8
+}
+
+//@ io/netty/buffer/ByteBuf.readUnsignedMedium()I
+pub fn read_unsigned_medium(vm: mut Vm, this: Ref) -> i32 ! Thrown {
+    let v = number(try next_bytes(mut vm, this, 3), false)
+    return i32.wrap(v)
+}
+
+//@ io/netty/buffer/ByteBuf.getUnsignedMedium(I)I
+pub fn get_unsigned_medium(vm: mut Vm, this: Ref, at: i32) -> i32 ! Thrown {
+    let v = number(try taken(mut vm, this, at, 3), false)
+    return i32.wrap(v)
+}
+
+//@ io/netty/buffer/ByteBuf.readUnsignedMediumLE()I
+pub fn read_unsigned_medium_le(vm: mut Vm, this: Ref) -> i32 ! Thrown {
+    let v = number(try next_bytes(mut vm, this, 3), true)
+    return i32.wrap(v)
+}
+
+//@ io/netty/buffer/ByteBuf.getUnsignedMediumLE(I)I
+pub fn get_unsigned_medium_le(vm: mut Vm, this: Ref, at: i32) -> i32 ! Thrown {
+    let v = number(try taken(mut vm, this, at, 3), true)
+    return i32.wrap(v)
+}
+
+//@ io/netty/buffer/ByteBuf.readInt()I
+pub fn read_int(vm: mut Vm, this: Ref) -> i32 ! Thrown {
+    let v = number(try next_bytes(mut vm, this, 4), false)
+    return i32.wrap(v)
+}
+
+//@ io/netty/buffer/ByteBuf.getInt(I)I
+pub fn get_int(vm: mut Vm, this: Ref, at: i32) -> i32 ! Thrown {
+    let v = number(try taken(mut vm, this, at, 4), false)
+    return i32.wrap(v)
+}
+
+//@ io/netty/buffer/ByteBuf.readIntLE()I
+pub fn read_int_le(vm: mut Vm, this: Ref) -> i32 ! Thrown {
+    let v = number(try next_bytes(mut vm, this, 4), true)
+    return i32.wrap(v)
+}
+
+//@ io/netty/buffer/ByteBuf.getIntLE(I)I
+pub fn get_int_le(vm: mut Vm, this: Ref, at: i32) -> i32 ! Thrown {
+    let v = number(try taken(mut vm, this, at, 4), true)
+    return i32.wrap(v)
+}
+
+//@ io/netty/buffer/ByteBuf.readUnsignedInt()J
+pub fn read_unsigned_int(vm: mut Vm, this: Ref) -> i64 ! Thrown {
+    let v = number(try next_bytes(mut vm, this, 4), false)
+    return i64.wrap(v)
+}
+
+//@ io/netty/buffer/ByteBuf.getUnsignedInt(I)J
+pub fn get_unsigned_int(vm: mut Vm, this: Ref, at: i32) -> i64 ! Thrown {
+    let v = number(try taken(mut vm, this, at, 4), false)
+    return i64.wrap(v)
+}
+
+//@ io/netty/buffer/ByteBuf.readUnsignedIntLE()J
+pub fn read_unsigned_int_le(vm: mut Vm, this: Ref) -> i64 ! Thrown {
+    let v = number(try next_bytes(mut vm, this, 4), true)
+    return i64.wrap(v)
+}
+
+//@ io/netty/buffer/ByteBuf.getUnsignedIntLE(I)J
+pub fn get_unsigned_int_le(vm: mut Vm, this: Ref, at: i32) -> i64 ! Thrown {
+    let v = number(try taken(mut vm, this, at, 4), true)
+    return i64.wrap(v)
+}
+
+//@ io/netty/buffer/ByteBuf.readLong()J
+pub fn read_long(vm: mut Vm, this: Ref) -> i64 ! Thrown {
+    let v = number(try next_bytes(mut vm, this, 8), false)
+    return i64.wrap(v)
+}
+
+//@ io/netty/buffer/ByteBuf.getLong(I)J
+pub fn get_long(vm: mut Vm, this: Ref, at: i32) -> i64 ! Thrown {
+    let v = number(try taken(mut vm, this, at, 8), false)
+    return i64.wrap(v)
+}
+
+//@ io/netty/buffer/ByteBuf.readLongLE()J
+pub fn read_long_le(vm: mut Vm, this: Ref) -> i64 ! Thrown {
+    let v = number(try next_bytes(mut vm, this, 8), true)
+    return i64.wrap(v)
+}
+
+//@ io/netty/buffer/ByteBuf.getLongLE(I)J
+pub fn get_long_le(vm: mut Vm, this: Ref, at: i32) -> i64 ! Thrown {
+    let v = number(try taken(mut vm, this, at, 8), true)
+    return i64.wrap(v)
+}
+
+//@ io/netty/buffer/ByteBuf.readFloat()F
+pub fn read_float(vm: mut Vm, this: Ref) -> f32 ! Thrown {
+    let v = number(try next_bytes(mut vm, this, 4), false)
+    return f32.from_bits(u32.wrap(v))
+}
+
+//@ io/netty/buffer/ByteBuf.getFloat(I)F
+pub fn get_float(vm: mut Vm, this: Ref, at: i32) -> f32 ! Thrown {
+    let v = number(try taken(mut vm, this, at, 4), false)
+    return f32.from_bits(u32.wrap(v))
+}
+
+//@ io/netty/buffer/ByteBuf.readFloatLE()F
+pub fn read_float_le(vm: mut Vm, this: Ref) -> f32 ! Thrown {
+    let v = number(try next_bytes(mut vm, this, 4), true)
+    return f32.from_bits(u32.wrap(v))
+}
+
+//@ io/netty/buffer/ByteBuf.getFloatLE(I)F
+pub fn get_float_le(vm: mut Vm, this: Ref, at: i32) -> f32 ! Thrown {
+    let v = number(try taken(mut vm, this, at, 4), true)
+    return f32.from_bits(u32.wrap(v))
+}
+
+//@ io/netty/buffer/ByteBuf.readDouble()D
+pub fn read_double(vm: mut Vm, this: Ref) -> f64 ! Thrown {
+    let v = number(try next_bytes(mut vm, this, 8), false)
+    return f64.from_bits(v)
+}
+
+//@ io/netty/buffer/ByteBuf.getDouble(I)D
+pub fn get_double(vm: mut Vm, this: Ref, at: i32) -> f64 ! Thrown {
+    let v = number(try taken(mut vm, this, at, 8), false)
+    return f64.from_bits(v)
+}
+
+//@ io/netty/buffer/ByteBuf.readDoubleLE()D
+pub fn read_double_le(vm: mut Vm, this: Ref) -> f64 ! Thrown {
+    let v = number(try next_bytes(mut vm, this, 8), true)
+    return f64.from_bits(v)
+}
+
+//@ io/netty/buffer/ByteBuf.getDoubleLE(I)D
+pub fn get_double_le(vm: mut Vm, this: Ref, at: i32) -> f64 ! Thrown {
+    let v = number(try taken(mut vm, this, at, 8), true)
+    return f64.from_bits(v)
+}
+
+//@ io/netty/buffer/ByteBuf.writeByte(I)Lio/netty/buffer/ByteBuf;
+pub fn write_byte(vm: mut Vm, this: Ref, v: i32) -> Ref ! Thrown {
+    try add_bytes(mut vm, this, bytes_for(u64.wrap(v), 1, false))
+    return this
+}
+
+//@ io/netty/buffer/ByteBuf.setByte(II)Lio/netty/buffer/ByteBuf;
+pub fn set_byte(vm: mut Vm, this: Ref, at: i32, v: i32) -> Ref ! Thrown {
+    try given(mut vm, this, at, bytes_for(u64.wrap(v), 1, false))
+    return this
+}
+
+//@ io/netty/buffer/ByteBuf.writeBoolean(Z)Lio/netty/buffer/ByteBuf;
+pub fn write_boolean(vm: mut Vm, this: Ref, v: bool) -> Ref ! Thrown {
+    try add_bytes(mut vm, this, bytes_for(if v { 1 } else { 0 }, 1, false))
+    return this
+}
+
+//@ io/netty/buffer/ByteBuf.setBoolean(IZ)Lio/netty/buffer/ByteBuf;
+pub fn set_boolean(vm: mut Vm, this: Ref, at: i32, v: bool) -> Ref ! Thrown {
+    try given(mut vm, this, at, bytes_for(if v { 1 } else { 0 }, 1, false))
+    return this
+}
+
+//@ io/netty/buffer/ByteBuf.writeShort(I)Lio/netty/buffer/ByteBuf;
+pub fn write_short(vm: mut Vm, this: Ref, v: i32) -> Ref ! Thrown {
+    try add_bytes(mut vm, this, bytes_for(u64.wrap(v), 2, false))
+    return this
+}
+
+//@ io/netty/buffer/ByteBuf.setShort(II)Lio/netty/buffer/ByteBuf;
+pub fn set_short(vm: mut Vm, this: Ref, at: i32, v: i32) -> Ref ! Thrown {
+    try given(mut vm, this, at, bytes_for(u64.wrap(v), 2, false))
+    return this
+}
+
+//@ io/netty/buffer/ByteBuf.writeShortLE(I)Lio/netty/buffer/ByteBuf;
+pub fn write_short_le(vm: mut Vm, this: Ref, v: i32) -> Ref ! Thrown {
+    try add_bytes(mut vm, this, bytes_for(u64.wrap(v), 2, true))
+    return this
+}
+
+//@ io/netty/buffer/ByteBuf.setShortLE(II)Lio/netty/buffer/ByteBuf;
+pub fn set_short_le(vm: mut Vm, this: Ref, at: i32, v: i32) -> Ref ! Thrown {
+    try given(mut vm, this, at, bytes_for(u64.wrap(v), 2, true))
+    return this
+}
+
+//@ io/netty/buffer/ByteBuf.writeChar(I)Lio/netty/buffer/ByteBuf;
+pub fn write_char(vm: mut Vm, this: Ref, v: i32) -> Ref ! Thrown {
+    try add_bytes(mut vm, this, bytes_for(u64.wrap(v), 2, false))
+    return this
+}
+
+//@ io/netty/buffer/ByteBuf.setChar(II)Lio/netty/buffer/ByteBuf;
+pub fn set_char(vm: mut Vm, this: Ref, at: i32, v: i32) -> Ref ! Thrown {
+    try given(mut vm, this, at, bytes_for(u64.wrap(v), 2, false))
+    return this
+}
+
+//@ io/netty/buffer/ByteBuf.writeMedium(I)Lio/netty/buffer/ByteBuf;
+pub fn write_medium(vm: mut Vm, this: Ref, v: i32) -> Ref ! Thrown {
+    try add_bytes(mut vm, this, bytes_for(u64.wrap(v), 3, false))
+    return this
+}
+
+//@ io/netty/buffer/ByteBuf.setMedium(II)Lio/netty/buffer/ByteBuf;
+pub fn set_medium(vm: mut Vm, this: Ref, at: i32, v: i32) -> Ref ! Thrown {
+    try given(mut vm, this, at, bytes_for(u64.wrap(v), 3, false))
+    return this
+}
+
+//@ io/netty/buffer/ByteBuf.writeMediumLE(I)Lio/netty/buffer/ByteBuf;
+pub fn write_medium_le(vm: mut Vm, this: Ref, v: i32) -> Ref ! Thrown {
+    try add_bytes(mut vm, this, bytes_for(u64.wrap(v), 3, true))
+    return this
+}
+
+//@ io/netty/buffer/ByteBuf.setMediumLE(II)Lio/netty/buffer/ByteBuf;
+pub fn set_medium_le(vm: mut Vm, this: Ref, at: i32, v: i32) -> Ref ! Thrown {
+    try given(mut vm, this, at, bytes_for(u64.wrap(v), 3, true))
+    return this
+}
+
+//@ io/netty/buffer/ByteBuf.writeInt(I)Lio/netty/buffer/ByteBuf;
+pub fn write_int(vm: mut Vm, this: Ref, v: i32) -> Ref ! Thrown {
+    try add_bytes(mut vm, this, bytes_for(u64.wrap(v), 4, false))
+    return this
+}
+
+//@ io/netty/buffer/ByteBuf.setInt(II)Lio/netty/buffer/ByteBuf;
+pub fn set_int(vm: mut Vm, this: Ref, at: i32, v: i32) -> Ref ! Thrown {
+    try given(mut vm, this, at, bytes_for(u64.wrap(v), 4, false))
+    return this
+}
+
+//@ io/netty/buffer/ByteBuf.writeIntLE(I)Lio/netty/buffer/ByteBuf;
+pub fn write_int_le(vm: mut Vm, this: Ref, v: i32) -> Ref ! Thrown {
+    try add_bytes(mut vm, this, bytes_for(u64.wrap(v), 4, true))
+    return this
+}
+
+//@ io/netty/buffer/ByteBuf.setIntLE(II)Lio/netty/buffer/ByteBuf;
+pub fn set_int_le(vm: mut Vm, this: Ref, at: i32, v: i32) -> Ref ! Thrown {
+    try given(mut vm, this, at, bytes_for(u64.wrap(v), 4, true))
+    return this
+}
+
+//@ io/netty/buffer/ByteBuf.writeLong(J)Lio/netty/buffer/ByteBuf;
+pub fn write_long(vm: mut Vm, this: Ref, v: i64) -> Ref ! Thrown {
+    try add_bytes(mut vm, this, bytes_for(u64.wrap(v), 8, false))
+    return this
+}
+
+//@ io/netty/buffer/ByteBuf.setLong(IJ)Lio/netty/buffer/ByteBuf;
+pub fn set_long(vm: mut Vm, this: Ref, at: i32, v: i64) -> Ref ! Thrown {
+    try given(mut vm, this, at, bytes_for(u64.wrap(v), 8, false))
+    return this
+}
+
+//@ io/netty/buffer/ByteBuf.writeLongLE(J)Lio/netty/buffer/ByteBuf;
+pub fn write_long_le(vm: mut Vm, this: Ref, v: i64) -> Ref ! Thrown {
+    try add_bytes(mut vm, this, bytes_for(u64.wrap(v), 8, true))
+    return this
+}
+
+//@ io/netty/buffer/ByteBuf.setLongLE(IJ)Lio/netty/buffer/ByteBuf;
+pub fn set_long_le(vm: mut Vm, this: Ref, at: i32, v: i64) -> Ref ! Thrown {
+    try given(mut vm, this, at, bytes_for(u64.wrap(v), 8, true))
+    return this
+}
+
+//@ io/netty/buffer/ByteBuf.writeFloat(F)Lio/netty/buffer/ByteBuf;
+pub fn write_float(vm: mut Vm, this: Ref, v: f32) -> Ref ! Thrown {
+    try add_bytes(mut vm, this, bytes_for(u64(v.to_bits()), 4, false))
+    return this
+}
+
+//@ io/netty/buffer/ByteBuf.setFloat(IF)Lio/netty/buffer/ByteBuf;
+pub fn set_float(vm: mut Vm, this: Ref, at: i32, v: f32) -> Ref ! Thrown {
+    try given(mut vm, this, at, bytes_for(u64(v.to_bits()), 4, false))
+    return this
+}
+
+//@ io/netty/buffer/ByteBuf.writeFloatLE(F)Lio/netty/buffer/ByteBuf;
+pub fn write_float_le(vm: mut Vm, this: Ref, v: f32) -> Ref ! Thrown {
+    try add_bytes(mut vm, this, bytes_for(u64(v.to_bits()), 4, true))
+    return this
+}
+
+//@ io/netty/buffer/ByteBuf.setFloatLE(IF)Lio/netty/buffer/ByteBuf;
+pub fn set_float_le(vm: mut Vm, this: Ref, at: i32, v: f32) -> Ref ! Thrown {
+    try given(mut vm, this, at, bytes_for(u64(v.to_bits()), 4, true))
+    return this
+}
+
+//@ io/netty/buffer/ByteBuf.writeDouble(D)Lio/netty/buffer/ByteBuf;
+pub fn write_double(vm: mut Vm, this: Ref, v: f64) -> Ref ! Thrown {
+    try add_bytes(mut vm, this, bytes_for(v.to_bits(), 8, false))
+    return this
+}
+
+//@ io/netty/buffer/ByteBuf.setDouble(ID)Lio/netty/buffer/ByteBuf;
+pub fn set_double(vm: mut Vm, this: Ref, at: i32, v: f64) -> Ref ! Thrown {
+    try given(mut vm, this, at, bytes_for(v.to_bits(), 8, false))
+    return this
+}
+
+//@ io/netty/buffer/ByteBuf.writeDoubleLE(D)Lio/netty/buffer/ByteBuf;
+pub fn write_double_le(vm: mut Vm, this: Ref, v: f64) -> Ref ! Thrown {
+    try add_bytes(mut vm, this, bytes_for(v.to_bits(), 8, true))
+    return this
+}
+
+//@ io/netty/buffer/ByteBuf.setDoubleLE(ID)Lio/netty/buffer/ByteBuf;
+pub fn set_double_le(vm: mut Vm, this: Ref, at: i32, v: f64) -> Ref ! Thrown {
+    try given(mut vm, this, at, bytes_for(v.to_bits(), 8, true))
+    return this
+}

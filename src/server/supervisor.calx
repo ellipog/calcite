@@ -39,7 +39,9 @@
 ///   restart hands on as it does the console channel (CAL-1958). A second before the hang guard's
 ///   SIGQUIT is due it asks once, `probe N`, and a thread off the server's answers with a line for
 ///   each dimension, `gen N`, saying what its chunk generator is working on, then `end N`. The
-///   answer is read as the rest are, and the hang guard's report has it as "Chunk generator". A
+///   answer is read as the rest are, and the hang guard's report has it as "Chunk generator". So
+///   has it which calls the server thread was in, what every other thread was doing and what the
+///   server had to do, which the lines between say (`server.stuck.HangAnswer`, CAL-2903). A
 ///   beat or `busy` forgets the probe before the SIGQUIT, as does `starting` before the first tick. The
 ///   SIGQUIT is sent when it was before, answered or not, except where the guard only begins
 ///   watching once it's due, as a stop's typed to a hung server no one plays on: it asks then, and
@@ -59,7 +61,8 @@ import protocol.state.{State}
 import protocol.status.{ClientboundPongResponse, ClientboundStatusResponse, StatusIn}
 import protocol.wire.{Packet, Reader, Wire, Writer, write_packet}
 import server.config.{CRASH_LOOP_MESSAGE, CalciteConfig}
-import server.crash.{CrashReport, ReportKind, crash_file, file_time}
+import server.crash.{CrashReport, ReportKind, crash_file, file_time, frames_in}
+import server.stuck.{HangAnswer, doing}
 import server.i18n.{Locale, crash_loop, log_restart_ip_change_failed, log_restart_ip_change_lost, log_restart_ip_changed, log_restart_ip_port_change_failed, log_restart_ip_port_changed, log_restart_port_change_failed, log_restart_port_changed, log_supervisor_channel_failed, log_supervisor_core_dump, log_supervisor_crashed_count, log_supervisor_crashed_stop_typed, log_supervisor_crashed_stopping, log_supervisor_ending, log_supervisor_gate_relisten_failed, log_supervisor_hung, log_supervisor_hung_stop_typed, log_supervisor_own_report, log_supervisor_park_listen_failed, log_supervisor_parked, log_supervisor_pid_failed, log_supervisor_signals_warn, log_supervisor_sigusr2_restart, log_supervisor_spawn_failed, log_supervisor_starting_again, log_supervisor_stderr_failed}
 import server.suppressed.{Suppressed}
 import server.handoff.{Control, SwitchResult, cold_upgrade_program, gate_listen_line, listen_label, signal_line, switch_listener}
@@ -67,7 +70,7 @@ import server.log.{Entry, Level, Log, Look, Style}
 import server.options.{parse, split}
 import server.properties.{ServerProperties, load}
 import server.proxy.{Proxy, Said}
-import server.restart.{CONSOLE_CHANNEL, GATE_SENDS, HANG_DIAG_CHANNEL, SUPERVISOR_COLD_UPGRADE}
+import server.restart.{CONSOLE_CHANNEL, GATE_PARTS, GATE_SENDS, HANG_DIAG_CHANNEL, SUPERVISOR_COLD_UPGRADE}
 import server.status.{ServerStatus}
 import std.c.{CLibrary}
 import std.env.{os}
@@ -435,6 +438,8 @@ struct Supervisor {
     probes_sent: u64 = 0
     probing: u64 = 0
     gen_diag: List<(String, String)> = List<(String, String)>()
+    // The rest of what the server answered it: its calls and what it had to do (CAL-2903).
+    said: HangAnswer = HangAnswer()
     probe_ended: bool = false
     probe_at: Instant? = none
     probe_late: bool = false
@@ -654,7 +659,7 @@ impl Supervisor {
         }
         // Behind the gate, it listens on no port, and connects to the gate for each client.
         if let p = self.proxy {
-            command = command.args([String("--gate-socket"), p.local.copy(), String("--gate-port"), "{p.port}", String(GATE_SENDS)])
+            command = command.args([String("--gate-socket"), p.local.copy(), String("--gate-port"), "{p.port}", String(GATE_SENDS), String(GATE_PARTS)])
         }
         if let report = after {
             command = command.args([String("--after-crash"), report.copy()])
@@ -1185,6 +1190,7 @@ impl Supervisor {
         self.probes_sent += 1
         self.probing = self.probes_sent
         self.gen_diag.clear()
+        self.said = HangAnswer()
         self.probe_ended = false
         self.probe_at = some(unsafe { Instant.now() })
         self.probe_late = late
@@ -1197,13 +1203,15 @@ impl Supervisor {
     fn forget_probe(mut self) {
         self.probing = 0
         self.gen_diag.clear()
+        self.said = HangAnswer()
         self.probe_ended = false
         self.probe_at = none
         self.probe_late = false
     }
 
     // What came on the hang diagnostics channel, a line at a time: `gen N` lines, each a
-    // dimension's, and `end N`, kept for the probe out, and nothing for another.
+    // dimension's, those `HangAnswer` takes in, and `end N`, kept for the probe out, and nothing for
+    // another.
     fn read_diag(mut self) {
         let c = self.diag else return
         _ = self.net.read(c, mut self.diag_buf)
@@ -1227,10 +1235,13 @@ impl Supervisor {
                 self.gen_diag.push((parts[1].copy(), parts[2].copy()))
             } else if head[0] == "end" {
                 self.probe_ended = true
+            } else {
+                self.said.take(head[0].copy(), parts[1..])
             }
         }
-        // A line's never this long: what's short of an end past it is let go.
-        if self.diag_buf.len() > 65536 {
+        // A line's never this long: what's short of an end past it is let go. The longest says where
+        // each player was.
+        if self.diag_buf.len() > 1048576 {
             self.diag_buf.clear()
         }
     }
@@ -1258,9 +1269,11 @@ impl Supervisor {
         for (k, v) in self.gen_diag {
             lines.push((k.copy(), v.copy()))
         }
-        if lines.is_empty() and not self.probe_ended {
+        // The parts come once each generator's line has.
+        let all = self.probe_ended or not self.said.parts.is_empty()
+        if lines.is_empty() and not all {
             lines.push((String("Answer"), String("no answer came before the server was killed")))
-        } else if not self.probe_ended {
+        } else if not all {
             lines.push((String("Answer"), String("not all of it came before the server was killed")))
         } else if lines.is_empty() {
             lines.push((String("Answer"), String("the server listed no dimension generators")))
@@ -1289,7 +1302,7 @@ impl Supervisor {
         // Hung, where it ended by the hang guard's SIGQUIT or SIGKILL, not a signal of its own.
         if self.hung_by_guard(status) {
             title = String("Watching Server")
-            exception = "calx.Hang: no tick for {self.config.crash_hang_seconds} seconds while {self.players} players played, so the supervisor killed the server"
+            exception = "calx.Hang: no tick for {self.config.crash_hang_seconds} seconds while {self.players} players played, so the supervisor killed the server{self.said.calls()}"
         } else if let p = found {
             title = String("Exception in server tick loop")
             exception = "calx.Panic: {p.message}"
@@ -1319,7 +1332,12 @@ impl Supervisor {
             process.push((String("Panic location"), p.location.copy()))
         }
         report.add_category(String("Server process"), process)
-        // What the chunk generators were working on (CAL-1958).
+        // What the server was doing (CAL-2903), and what the chunk generators were working on
+        // (CAL-1958).
+        let hung = self.hung_by_guard(status)
+        if hung {
+            self.said.add_parts(mut report)
+        }
         let gen = self.generator_lines(status)
         if not gen.is_empty() {
             report.add_category(String("Chunk generator"), gen)
@@ -1330,7 +1348,7 @@ impl Supervisor {
             let from = if all.len() > 20 { all.len() - 20 } else { 0 }
             for i in from..all.len() {
                 if not all[i].is_empty() {
-                    lines.push(("Line {i + 1 - from}", all[i].copy()))
+                    lines.push(("Line {i + 1 - from}", error_line(all[i])))
                 }
             }
             if not lines.is_empty() {
@@ -1346,6 +1364,10 @@ impl Supervisor {
             } else {
                 report.system_detail(k.copy(), v.copy())
             }
+        }
+        // Last, as it's the longest.
+        if hung {
+            self.said.add_threads(mut report, self.probe_ended)
         }
         let now = unsafe { Timestamp.now() }
         let time = now.date_time(unsafe { now.local_offset() })
@@ -1753,10 +1775,17 @@ impl Supervisor {
     }
 }
 
+/// A line the server wrote to standard error, as a report posted in public may have it: where it
+/// says which command was being run, as a watchdog out of time writes it, only the command's name
+/// (CAL-2903).
+pub fn error_line(line: String) -> String {
+    return if line.starts_with("while: command ") { "while: {doing(frames_in(line))}" } else { line.copy() }
+}
+
 /// What the supervisor saw, watching a server a test plays (CAL-1958): whether the hang guard sent
 /// it SIGQUIT and how long after its last tick and its last probe, how many probes it sent, whether
-/// a stop was typed, the details it said, the crash report's "Chunk generator" lines, what it wrote
-/// to standard error, and how it ended.
+/// a stop was typed, the details it said, the crash report's "Chunk generator" lines and the rest it
+/// answered the probe, what it wrote to standard error, and how it ended.
 pub struct Watched {
     pub hung: bool
     pub quit_after_ms: u64
@@ -1765,6 +1794,7 @@ pub struct Watched {
     pub stop_typed: bool
     pub details: List<(String, String)>
     pub generator: List<(String, String)>
+    pub said: HangAnswer
     pub errors: String
     pub status: Status?
 }
@@ -1806,6 +1836,7 @@ pub fn watch_played(net: Net, control: Conn, errors: Conn, console: Conn, diag: 
         stop_typed: s.stop_typed,
         details: s.details.copy(),
         generator: s.generator_lines(status),
+        said: s.said.copy(),
         errors: decode_lossy(s.tail, s.mark, s.tail.len()),
         status: status,
     }

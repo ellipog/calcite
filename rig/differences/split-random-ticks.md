@@ -10,9 +10,10 @@ cases:
 **Vanilla:** The dimension ticks chunks in order using its level and block-position
 random streams. Later chunks see terrain effects from earlier chunks.
 
-**Calcite:** WHOLE keeps that behavior. With `--live-region-actors` and multiple
-owners in a dimension, eligible chunks run on their owners' workers, each on its
-own streams seeded by world, dimension, tick, and chunk. An unsupported state
+**Calcite:** WHOLE keeps that behavior. With `parallel-regions` on and players in
+two or more of a dimension's regions
+([D2616](../../docs/decisions/D2616.md)), eligible chunks run on their owners'
+workers, each on its own streams seeded by world, dimension, tick, and chunk. An unsupported state
 does not exclude a chunk. At the chunk's first unsupported hit, the worker
 records the position, state, and consumed block-position draw, keeps what the
 chunk did before it, and goes on with its next chunk. A chunk with work the

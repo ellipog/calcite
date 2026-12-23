@@ -1,0 +1,714 @@
+module jrt.scanners
+
+import java.character.{is_whitespace}
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.boxes.{whole_in}
+import jrt.chars.{from_units, give, points_of, sequence, str_at, units_of}
+import jrt.classes.{CLOSEABLE, FILE_INPUT_STREAM, ILLEGAL_ARGUMENT_EXCEPTION, ILLEGAL_STATE_EXCEPTION, INPUT_MISMATCH_EXCEPTION, INPUT_STREAM_READER, IOEXCEPTION, NO_SUCH_ELEMENT_EXCEPTION, NULL_POINTER_EXCEPTION}
+import jrt.iterators.{no_element}
+import jrt.locales.{default_locale}
+import jrt.regex.{compile, find, looking_at, match_end, match_start, matcher_for, matches, region, to_match_result}
+import jrt.streams.{stream_of_ints, stream_of_list}
+import jrt.streams_io.{file_input_init, read_text, stream_reader_init, stream_reader_init_in, stream_reader_init_named}
+import jrt.vm.{Vm}
+
+// `StringTokenizer`, `Scanner` and a text's characters as a stream.
+
+//@ java/lang/CharSequence.chars()Ljava/util/stream/IntStream;
+//@ java/lang/String.chars()Ljava/util/stream/IntStream;
+pub fn chars(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let units = units_of(try sequence(mut vm, this))
+    return stream_of_ints(mut vm, units.map(|u| i32(u)))
+}
+
+//@ java/lang/CharSequence.codePoints()Ljava/util/stream/IntStream;
+//@ java/lang/String.codePoints()Ljava/util/stream/IntStream;
+pub fn code_points(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let points = points_of(try sequence(mut vm, this))
+    return stream_of_ints(mut vm, points.map(|p| i32.wrap(p)))
+}
+
+// `StringTokenizer`. refs: the text and the delimiters. prims: where it is, and whether it gives the
+// delimiters too.
+
+const T_TEXT: usize = 0
+const T_ENDS: usize = 1
+const T_AT: usize = 0
+const T_GIVES: usize = 1
+
+//@ java/util/StringTokenizer.<init>(Ljava/lang/String;Ljava/lang/String;Z)V
+pub fn tokenizer_init(vm: mut Vm, this: Ref, text: Ref, ends: Ref, gives: bool) ! Thrown {
+    try vm.not_null(text)
+    vm.put_r(this, T_TEXT, text)
+    vm.put_r(this, T_ENDS, ends)
+    vm.put_i(this, T_GIVES, if gives { 1 } else { 0 })
+}
+
+//@ java/util/StringTokenizer.<init>(Ljava/lang/String;Ljava/lang/String;)V
+pub fn tokenizer_init_ends(vm: mut Vm, this: Ref, text: Ref, ends: Ref) ! Thrown {
+    try tokenizer_init(mut vm, this, text, ends, false)
+}
+
+//@ java/util/StringTokenizer.<init>(Ljava/lang/String;)V
+pub fn tokenizer_init_spaces(vm: mut Vm, this: Ref, text: Ref) ! Thrown {
+    let ends = vm.new_text(" \t\n\r\u{C}")
+    try tokenizer_init(mut vm, this, text, ends, false)
+}
+
+// The next token as the places of its ends, from `at`, or none.
+fn token_from(text: List<u16>, ends: List<u16>, gives: bool, at: usize) -> (usize, usize)? {
+    var from = at
+    if not gives {
+        while from < text.len() and ends.contains(text[from]) {
+            from += 1
+        }
+    }
+    if from >= text.len() {
+        return none
+    }
+    var to = from
+    while to < text.len() and not ends.contains(text[to]) {
+        to += 1
+    }
+    return some((from, if to == from { to + 1 } else { to }))
+}
+
+fn tokenizer_parts(vm: Vm, this: Ref) -> (List<u16>, List<u16>, bool, usize) ! Thrown {
+    let text = units_of(try str_at(vm, try vm.get_r(this, T_TEXT)))
+    let ends = units_of(try str_at(vm, vm.peek_r(this, T_ENDS)))
+    return (text, ends, vm.peek_i(this, T_GIVES) != 0, usize.wrap(vm.peek_i(this, T_AT)))
+}
+
+//@ java/util/StringTokenizer.hasMoreTokens()Z
+//@ java/util/StringTokenizer.hasMoreElements()Z
+pub fn has_more_tokens(vm: Vm, this: Ref) -> bool ! Thrown {
+    let (text, ends, gives, at) = try tokenizer_parts(vm, this)
+    return token_from(text, ends, gives, at) != none
+}
+
+//@ java/util/StringTokenizer.nextToken()Ljava/lang/String;
+//@ java/util/StringTokenizer.nextElement()Ljava/lang/Object;
+pub fn next_token(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let (text, ends, gives, at) = try tokenizer_parts(vm, this)
+    let (from, to) = token_from(text, ends, gives, at) else fail no_element(mut vm)
+    vm.put_i(this, T_AT, i32.wrap(to))
+    return give(mut vm, from_units(text[from..to]))
+}
+
+//@ java/util/StringTokenizer.nextToken(Ljava/lang/String;)Ljava/lang/String;
+pub fn next_token_to(vm: mut Vm, this: Ref, ends: Ref) -> Ref ! Thrown {
+    try vm.set_r(this, T_ENDS, ends)
+    return try next_token(mut vm, this)
+}
+
+//@ java/util/StringTokenizer.countTokens()I
+pub fn count_tokens(vm: Vm, this: Ref) -> i32 ! Thrown {
+    let (text, ends, gives, start) = try tokenizer_parts(vm, this)
+    var n = 0
+    var at = start
+    while let (_, to) = token_from(text, ends, gives, at) {
+        n += 1
+        at = to
+    }
+    return n
+}
+
+// `Scanner`. It reads all there is when it's first asked for something, so what it reads from can still
+// be changed until then, as in Java. refs: what it reads from, the text it had, its delimiter or null
+// for spaces, that one's matcher, the matcher of the last search, and an IOException it met.
+
+const SOURCE: usize = 0
+const TEXT: usize = 1
+const DELIMITER: usize = 2
+const ENDS: usize = 3
+const LAST: usize = 4
+const FAILURE: usize = 5
+const AT: usize = 0
+const IS_CLOSED: usize = 1
+const RADIX: usize = 2
+
+fn begin(vm: mut Vm, this: Ref, source: Ref) {
+    vm.put_r(this, SOURCE, source)
+    vm.put_i(this, RADIX, 10)
+}
+
+//@ java/util/Scanner.<init>(Ljava/lang/String;)V
+pub fn scan_text(vm: mut Vm, this: Ref, text: Ref) ! Thrown {
+    if text == NULL {
+        fail vm.raise(NULL_POINTER_EXCEPTION, "source")
+    }
+    begin(mut vm, this, NULL)
+    vm.put_r(this, TEXT, text)
+}
+
+//@ java/util/Scanner.<init>(Ljava/lang/Readable;)V
+pub fn scan_reader(vm: mut Vm, this: Ref, reader: Ref) ! Thrown {
+    if reader == NULL {
+        fail vm.raise(NULL_POINTER_EXCEPTION, "source")
+    }
+    begin(mut vm, this, reader)
+}
+
+//@ java/util/Scanner.<init>(Ljava/io/InputStream;)V
+pub fn scan_stream(vm: mut Vm, this: Ref, stream: Ref) ! Thrown {
+    if stream == NULL {
+        fail vm.raise(NULL_POINTER_EXCEPTION, "source")
+    }
+    let reader = vm.new_object(INPUT_STREAM_READER)
+    try stream_reader_init(mut vm, reader, stream)
+    begin(mut vm, this, reader)
+}
+
+//@ java/util/Scanner.<init>(Ljava/io/InputStream;Ljava/lang/String;)V
+pub fn scan_stream_named(vm: mut Vm, this: Ref, stream: Ref, charset: Ref) ! Thrown {
+    if stream == NULL {
+        fail vm.raise(NULL_POINTER_EXCEPTION, "source")
+    }
+    let reader = vm.new_object(INPUT_STREAM_READER)
+    if let err(e) = stream_reader_init_named(mut vm, reader, stream, charset) {
+        if charset == NULL or e == Thrown.Waiting {
+            fail e
+        }
+        let name = try vm.text(charset)
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, name)
+    }
+    begin(mut vm, this, reader)
+}
+
+//@ java/util/Scanner.<init>(Ljava/io/InputStream;Ljava/nio/charset/Charset;)V
+pub fn scan_stream_in(vm: mut Vm, this: Ref, stream: Ref, charset: Ref) ! Thrown {
+    let reader = vm.new_object(INPUT_STREAM_READER)
+    try stream_reader_init_in(mut vm, reader, stream, charset)
+    begin(mut vm, this, reader)
+}
+
+fn opened(vm: mut Vm, file: Ref) -> Ref ! Thrown {
+    let stream = vm.new_object(FILE_INPUT_STREAM)
+    try file_input_init(mut vm, stream, file)
+    return stream
+}
+
+//@ java/util/Scanner.<init>(Ljava/io/File;)V
+pub fn scan_file(vm: mut Vm, this: Ref, file: Ref) ! Thrown {
+    let stream = try opened(mut vm, file)
+    try scan_stream(mut vm, this, stream)
+}
+
+//@ java/util/Scanner.<init>(Ljava/io/File;Ljava/lang/String;)V
+pub fn scan_file_named(vm: mut Vm, this: Ref, file: Ref, charset: Ref) ! Thrown {
+    let stream = try opened(mut vm, file)
+    try scan_stream_named(mut vm, this, stream, charset)
+}
+
+//@ java/util/Scanner.<init>(Ljava/io/File;Ljava/nio/charset/Charset;)V
+pub fn scan_file_in(vm: mut Vm, this: Ref, file: Ref, charset: Ref) ! Thrown {
+    let stream = try opened(mut vm, file)
+    try scan_stream_in(mut vm, this, stream, charset)
+}
+
+// The text and where the scanner is in it.
+fn ready(vm: mut Vm, this: Ref) -> (List<u16>, usize) ! Thrown {
+    if (try vm.get_i(this, IS_CLOSED)) != 0 {
+        fail vm.raise(ILLEGAL_STATE_EXCEPTION, "Scanner closed")
+    }
+    if vm.peek_r(this, TEXT) == NULL {
+        let source = vm.peek_r(this, SOURCE)
+        var text = String()
+        match read_text(mut vm, source) {
+            ok(all) => text = all,
+            err(e) => {
+                // One that can't be read ends there, and `ioException` says why.
+                let o = try vm.landed(e)
+                if not vm.is_a(o, IOEXCEPTION) {
+                    fail Thrown.Ex(o)
+                }
+                vm.put_r(this, FAILURE, o)
+            },
+        }
+        let made = vm.new_text(text)
+        vm.put_r(this, TEXT, made)
+    }
+    let units = units_of(try str_at(vm, vm.peek_r(this, TEXT)))
+    return (units, usize.wrap(vm.peek_i(this, AT)))
+}
+
+fn is_space(c: u16) -> bool {
+    return is_whitespace(char(c))
+}
+
+// The matcher of the delimiter, over the text from `at`.
+fn ends_from(vm: mut Vm, this: Ref, at: usize, n: usize) -> Ref ! Thrown {
+    if vm.peek_r(this, ENDS) == NULL {
+        let pattern = vm.peek_r(this, DELIMITER)
+        let text = try str_at(vm, vm.peek_r(this, TEXT))
+        let made = try matcher_for(mut vm, pattern, text)
+        vm.put_r(this, ENDS, made)
+    }
+    let m = vm.peek_r(this, ENDS)
+    return try region(mut vm, m, i32.wrap(at), i32.wrap(n))
+}
+
+// The ends of the next token, or none.
+fn token(vm: mut Vm, this: Ref) -> (List<u16>, usize, usize)? ! Thrown {
+    let (units, at) = try ready(mut vm, this)
+    let n = units.len()
+    var from = at
+    if vm.peek_r(this, DELIMITER) == NULL {
+        while from < n and is_space(units[from]) {
+            from += 1
+        }
+        if from == n {
+            return none
+        }
+        var to = from
+        while to < n and not is_space(units[to]) {
+            to += 1
+        }
+        return some((units, from, to))
+    }
+    if at == n {
+        return none
+    }
+    let before = try ends_from(mut vm, this, at, n)
+    if try looking_at(mut vm, before) {
+        from = usize.wrap(try match_end(mut vm, before))
+    }
+    if from >= n {
+        return none
+    }
+    let after = try ends_from(mut vm, this, from, n)
+    var is_found = try find(mut vm, after)
+    // One that matches nothing right here isn't where the token ends.
+    if is_found and usize.wrap(try match_end(mut vm, after)) == from {
+        is_found = try find(mut vm, after)
+    }
+    let to = if is_found { usize.wrap(try match_start(mut vm, after)) } else { n }
+    return some((units, from, to))
+}
+
+//@ java/util/Scanner.hasNext()Z
+pub fn has_next(vm: mut Vm, this: Ref) -> bool ! Thrown {
+    return (try token(mut vm, this)) != none
+}
+
+//@ java/util/Scanner.next()Ljava/lang/String;
+//@ java/util/Scanner.next()Ljava/lang/Object;
+pub fn next(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let (units, from, to) = (try token(mut vm, this)) else fail no_element(mut vm)
+    vm.put_i(this, AT, i32.wrap(to))
+    return give(mut vm, from_units(units[from..to]))
+}
+
+// Whether the next token is what `pattern` says, all of it.
+fn next_fits(vm: mut Vm, this: Ref, pattern: Ref) -> (bool, i32) ! Thrown {
+    try vm.not_null(pattern)
+    let (units, from, to) = (try token(mut vm, this)) else return (false, -1)
+    let m = try matcher_for(mut vm, pattern, from_units(units[from..to]))
+    vm.put_r(this, LAST, m)
+    return (try matches(mut vm, m), i32.wrap(to))
+}
+
+//@ java/util/Scanner.hasNext(Ljava/util/regex/Pattern;)Z
+pub fn has_next_as(vm: mut Vm, this: Ref, pattern: Ref) -> bool ! Thrown {
+    let (fits, _) = try next_fits(mut vm, this, pattern)
+    return fits
+}
+
+//@ java/util/Scanner.hasNext(Ljava/lang/String;)Z
+pub fn has_next_like(vm: mut Vm, this: Ref, text: Ref) -> bool ! Thrown {
+    let pattern = try compile(mut vm, text)
+    return try has_next_as(mut vm, this, pattern)
+}
+
+//@ java/util/Scanner.next(Ljava/util/regex/Pattern;)Ljava/lang/String;
+pub fn next_as(vm: mut Vm, this: Ref, pattern: Ref) -> Ref ! Thrown {
+    let (fits, to) = try next_fits(mut vm, this, pattern)
+    if to < 0 {
+        fail no_element(mut vm)
+    }
+    if not fits {
+        fail Thrown.Ex(vm.new_object(INPUT_MISMATCH_EXCEPTION))
+    }
+    return try next(mut vm, this)
+}
+
+//@ java/util/Scanner.next(Ljava/lang/String;)Ljava/lang/String;
+pub fn next_like(vm: mut Vm, this: Ref, text: Ref) -> Ref ! Thrown {
+    let pattern = try compile(mut vm, text)
+    return try next_as(mut vm, this, pattern)
+}
+
+//@ java/util/Scanner.tokens()Ljava/util/stream/Stream;
+pub fn tokens(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    var all: List<Ref> = []
+    while try has_next(mut vm, this) {
+        all.push(try next(mut vm, this))
+    }
+    return try stream_of_list(mut vm, all)
+}
+
+// Lines.
+
+fn is_line_end(c: u16) -> bool {
+    return c == 10 or c == 13 or c == 0x2028 or c == 0x2029 or c == 0x85
+}
+
+fn line_end(units: List<u16>, at: usize) -> usize {
+    var to = at
+    while to < units.len() and not is_line_end(units[to]) {
+        to += 1
+    }
+    return to
+}
+
+//@ java/util/Scanner.hasNextLine()Z
+pub fn has_next_line(vm: mut Vm, this: Ref) -> bool ! Thrown {
+    let (units, at) = try ready(mut vm, this)
+    return at < units.len()
+}
+
+//@ java/util/Scanner.nextLine()Ljava/lang/String;
+pub fn next_line(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let (units, at) = try ready(mut vm, this)
+    if at >= units.len() {
+        fail vm.raise(NO_SUCH_ELEMENT_EXCEPTION, "No line found")
+    }
+    let to = line_end(units, at)
+    var after = to
+    if after < units.len() {
+        after += if units[to] == 13 and to + 1 < units.len() and units[to + 1] == 10 { 2 } else { 1 }
+    }
+    vm.put_i(this, AT, i32.wrap(after))
+    return give(mut vm, from_units(units[at..to]))
+}
+
+// Looks for `pattern` from here up to `end`, and goes past it.
+fn found_before(vm: mut Vm, this: Ref, pattern: Ref, at: usize, end: usize, here: bool) -> Ref ! Thrown {
+    try vm.not_null(pattern)
+    let text = try str_at(vm, vm.peek_r(this, TEXT))
+    let made = try matcher_for(mut vm, pattern, text)
+    let m = try region(mut vm, made, i32.wrap(at), i32.wrap(end))
+    vm.put_r(this, LAST, m)
+    if not (if here { try looking_at(mut vm, m) } else { try find(mut vm, m) }) {
+        return NULL
+    }
+    let from = usize.wrap(try match_start(mut vm, m))
+    let to = try match_end(mut vm, m)
+    vm.put_i(this, AT, to)
+    let units = units_of(try str_at(vm, vm.peek_r(this, TEXT)))
+    return give(mut vm, from_units(units[from..usize.wrap(to)]))
+}
+
+//@ java/util/Scanner.findInLine(Ljava/util/regex/Pattern;)Ljava/lang/String;
+pub fn find_in_line(vm: mut Vm, this: Ref, pattern: Ref) -> Ref ! Thrown {
+    let (units, at) = try ready(mut vm, this)
+    let end = line_end(units, at)
+    return try found_before(mut vm, this, pattern, at, end, false)
+}
+
+//@ java/util/Scanner.findInLine(Ljava/lang/String;)Ljava/lang/String;
+pub fn find_text_in_line(vm: mut Vm, this: Ref, text: Ref) -> Ref ! Thrown {
+    let pattern = try compile(mut vm, text)
+    return try find_in_line(mut vm, this, pattern)
+}
+
+//@ java/util/Scanner.findWithinHorizon(Ljava/util/regex/Pattern;I)Ljava/lang/String;
+pub fn find_within(vm: mut Vm, this: Ref, pattern: Ref, most: i32) -> Ref ! Thrown {
+    if most < 0 {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "horizon < 0")
+    }
+    let (units, at) = try ready(mut vm, this)
+    let far = at + usize.wrap(most)
+    return try found_before(mut vm, this, pattern, at, if most == 0 or far > units.len() { units.len() } else { far }, false)
+}
+
+//@ java/util/Scanner.findWithinHorizon(Ljava/lang/String;I)Ljava/lang/String;
+pub fn find_text_within(vm: mut Vm, this: Ref, text: Ref, most: i32) -> Ref ! Thrown {
+    let pattern = try compile(mut vm, text)
+    return try find_within(mut vm, this, pattern, most)
+}
+
+//@ java/util/Scanner.skip(Ljava/util/regex/Pattern;)Ljava/util/Scanner;
+pub fn skip(vm: mut Vm, this: Ref, pattern: Ref) -> Ref ! Thrown {
+    let (units, at) = try ready(mut vm, this)
+    if (try found_before(mut vm, this, pattern, at, units.len(), true)) == NULL {
+        fail no_element(mut vm)
+    }
+    return this
+}
+
+//@ java/util/Scanner.skip(Ljava/lang/String;)Ljava/util/Scanner;
+pub fn skip_text(vm: mut Vm, this: Ref, text: Ref) -> Ref ! Thrown {
+    let pattern = try compile(mut vm, text)
+    return try skip(mut vm, this, pattern)
+}
+
+// Numbers. Java takes the commas that English puts between thousands.
+
+// The text without its commas, or none if they aren't where they belong.
+fn ungrouped(text: String) -> String? {
+    if not text.contains(",") {
+        return some(text.copy())
+    }
+    let sign: usize = if text.starts_with("-") or text.starts_with("+") { 1 } else { 0 }
+    let whole = text[sign..].split(".")[0].copy()
+    let groups = whole.split(",")
+    for (i, g) in groups.enumerate() {
+        let is_right = if i == 0 { g.len() >= 1 and g.len() <= 3 } else { g.len() == 3 }
+        if not is_right or not g.to_bytes().all(|b| b >= b'0' and b <= b'9') {
+            return none
+        }
+    }
+    let rest = text[sign + whole.len()..].copy()
+    return if rest.contains(",") { none } else { some("{text[..sign]}{groups.join("")}{rest}") }
+}
+
+fn token_text(vm: mut Vm, this: Ref) -> (String, i32)? ! Thrown {
+    let (units, from, to) = (try token(mut vm, this)) else return none
+    return some((from_units(units[from..to]).text, i32.wrap(to)))
+}
+
+fn check_radix(vm: mut Vm, radix: i32) ! Thrown {
+    if radix < 2 or radix > 36 {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "radix:{radix}")
+    }
+}
+
+fn is_whole(text: String, radix: i32, low: i64, high: i64) -> i64? {
+    let plain = ungrouped(text) else return none
+    return whole_in(plain, radix, low, high)
+}
+
+fn has_whole(vm: mut Vm, this: Ref, radix: i32, low: i64, high: i64) -> bool ! Thrown {
+    try check_radix(mut vm, radix)
+    let (text, _) = (try token_text(mut vm, this)) else return false
+    return is_whole(text, radix, low, high) != none
+}
+
+fn next_whole(vm: mut Vm, this: Ref, radix: i32, low: i64, high: i64) -> i64 ! Thrown {
+    try check_radix(mut vm, radix)
+    let (text, to) = (try token_text(mut vm, this)) else fail no_element(mut vm)
+    let v = is_whole(text, radix, low, high) else {
+        // One that's a number, only too big, says so.
+        let digits = (ungrouped(text) ?? String()).trim_prefix("-").trim_prefix("+").copy()
+        var is_number = not digits.is_empty()
+        for r in digits.runes() {
+            if whole_in("{r}", radix, 0, 35) == none {
+                is_number = false
+            }
+        }
+        if is_number {
+            let under = if radix == 10 { String() } else { " under radix {radix}" }
+            fail vm.raise(INPUT_MISMATCH_EXCEPTION, "For input string: \"{text}\"{under}")
+        }
+        fail Thrown.Ex(vm.new_object(INPUT_MISMATCH_EXCEPTION))
+    }
+    vm.put_i(this, AT, to)
+    return v
+}
+
+fn radix_of(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return try vm.get_i(this, RADIX)
+}
+
+//@ java/util/Scanner.hasNextInt()Z
+pub fn has_next_int(vm: mut Vm, this: Ref) -> bool ! Thrown {
+    let radix = try radix_of(vm, this)
+    return try has_whole(mut vm, this, radix, i64(i32.MIN), i64(i32.MAX))
+}
+
+//@ java/util/Scanner.hasNextInt(I)Z
+pub fn has_next_int_in(vm: mut Vm, this: Ref, radix: i32) -> bool ! Thrown {
+    return try has_whole(mut vm, this, radix, i64(i32.MIN), i64(i32.MAX))
+}
+
+//@ java/util/Scanner.nextInt()I
+pub fn next_int(vm: mut Vm, this: Ref) -> i32 ! Thrown {
+    let radix = try radix_of(vm, this)
+    return try next_int_in(mut vm, this, radix)
+}
+
+//@ java/util/Scanner.nextInt(I)I
+pub fn next_int_in(vm: mut Vm, this: Ref, radix: i32) -> i32 ! Thrown {
+    return i32.wrap(try next_whole(mut vm, this, radix, i64(i32.MIN), i64(i32.MAX)))
+}
+
+//@ java/util/Scanner.hasNextLong()Z
+pub fn has_next_long(vm: mut Vm, this: Ref) -> bool ! Thrown {
+    let radix = try radix_of(vm, this)
+    return try has_whole(mut vm, this, radix, i64.MIN, i64.MAX)
+}
+
+//@ java/util/Scanner.nextLong()J
+pub fn next_long(vm: mut Vm, this: Ref) -> i64 ! Thrown {
+    let radix = try radix_of(vm, this)
+    return try next_whole(mut vm, this, radix, i64.MIN, i64.MAX)
+}
+
+//@ java/util/Scanner.hasNextShort()Z
+pub fn has_next_short(vm: mut Vm, this: Ref) -> bool ! Thrown {
+    let radix = try radix_of(vm, this)
+    return try has_whole(mut vm, this, radix, -32768, 32767)
+}
+
+//@ java/util/Scanner.nextShort()S
+pub fn next_short(vm: mut Vm, this: Ref) -> i16 ! Thrown {
+    let radix = try radix_of(vm, this)
+    return i16.wrap(try next_whole(mut vm, this, radix, -32768, 32767))
+}
+
+//@ java/util/Scanner.hasNextByte()Z
+pub fn has_next_byte(vm: mut Vm, this: Ref) -> bool ! Thrown {
+    let radix = try radix_of(vm, this)
+    return try has_whole(mut vm, this, radix, -128, 127)
+}
+
+//@ java/util/Scanner.nextByte()B
+pub fn next_byte(vm: mut Vm, this: Ref) -> i8 ! Thrown {
+    let radix = try radix_of(vm, this)
+    return i8.wrap(try next_whole(mut vm, this, radix, -128, 127))
+}
+
+fn is_real(text: String) -> f64? {
+    if text == "NaN" or text == "\u{FFFD}" {
+        return some(f64.NAN)
+    }
+    if text == "Infinity" or text == "\u{221E}" {
+        return some(f64.INFINITY)
+    }
+    if text == "-Infinity" or text == "-\u{221E}" {
+        return some(f64.NEG_INFINITY)
+    }
+    let plain = ungrouped(text) else return none
+    // Only digits, a point and an exponent: Java's own parser takes more, such as `1d`.
+    let is_plain = plain.to_bytes().all(|b| (b >= b'0' and b <= b'9') or b == b'.' or b == b'-' or b == b'+' or b == b'e' or b == b'E')
+    return if is_plain { f64.parse(plain) } else { none }
+}
+
+//@ java/util/Scanner.hasNextDouble()Z
+//@ java/util/Scanner.hasNextFloat()Z
+pub fn has_next_double(vm: mut Vm, this: Ref) -> bool ! Thrown {
+    let (text, _) = (try token_text(mut vm, this)) else return false
+    return is_real(text) != none
+}
+
+//@ java/util/Scanner.nextDouble()D
+pub fn next_double(vm: mut Vm, this: Ref) -> f64 ! Thrown {
+    let (text, to) = (try token_text(mut vm, this)) else fail no_element(mut vm)
+    let v = is_real(text) else fail Thrown.Ex(vm.new_object(INPUT_MISMATCH_EXCEPTION))
+    vm.put_i(this, AT, to)
+    return v
+}
+
+//@ java/util/Scanner.nextFloat()F
+pub fn next_float(vm: mut Vm, this: Ref) -> f32 ! Thrown {
+    let (text, to) = (try token_text(mut vm, this)) else fail no_element(mut vm)
+    let v = is_real(text) else fail Thrown.Ex(vm.new_object(INPUT_MISMATCH_EXCEPTION))
+    vm.put_i(this, AT, to)
+    // Straight from the text, since rounding twice can give another number.
+    return f32.parse(ungrouped(text) ?? text) ?? f32.nearest(v)
+}
+
+fn bool_of(text: String) -> bool? {
+    let lower = text.to_lower_root()
+    return if lower == "true" { some(true) } else if lower == "false" { some(false) } else { none }
+}
+
+//@ java/util/Scanner.hasNextBoolean()Z
+pub fn has_next_boolean(vm: mut Vm, this: Ref) -> bool ! Thrown {
+    let (text, _) = (try token_text(mut vm, this)) else return false
+    return bool_of(text) != none
+}
+
+//@ java/util/Scanner.nextBoolean()Z
+pub fn next_boolean(vm: mut Vm, this: Ref) -> bool ! Thrown {
+    let (text, to) = (try token_text(mut vm, this)) else fail no_element(mut vm)
+    let v = bool_of(text) else fail Thrown.Ex(vm.new_object(INPUT_MISMATCH_EXCEPTION))
+    vm.put_i(this, AT, to)
+    return v
+}
+
+// The scanner itself.
+
+//@ java/util/Scanner.useDelimiter(Ljava/util/regex/Pattern;)Ljava/util/Scanner;
+pub fn use_delimiter(vm: mut Vm, this: Ref, pattern: Ref) -> Ref ! Thrown {
+    try vm.not_null(pattern)
+    try vm.set_r(this, DELIMITER, pattern)
+    vm.put_r(this, ENDS, NULL)
+    return this
+}
+
+//@ java/util/Scanner.useDelimiter(Ljava/lang/String;)Ljava/util/Scanner;
+pub fn use_delimiter_text(vm: mut Vm, this: Ref, text: Ref) -> Ref ! Thrown {
+    let pattern = try compile(mut vm, text)
+    return try use_delimiter(mut vm, this, pattern)
+}
+
+//@ java/util/Scanner.delimiter()Ljava/util/regex/Pattern;
+pub fn delimiter(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let had = try vm.get_r(this, DELIMITER)
+    if had != NULL {
+        return had
+    }
+    let text = vm.new_text("\\p\{javaWhitespace\}+")
+    return try compile(mut vm, text)
+}
+
+//@ java/util/Scanner.useRadix(I)Ljava/util/Scanner;
+pub fn use_radix(vm: mut Vm, this: Ref, radix: i32) -> Ref ! Thrown {
+    try vm.not_null(this)
+    try check_radix(mut vm, radix)
+    vm.put_i(this, RADIX, radix)
+    return this
+}
+
+//@ java/util/Scanner.radix()I
+pub fn radix_now(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return try radix_of(vm, this)
+}
+
+//@ java/util/Scanner.locale()Ljava/util/Locale;
+pub fn locale(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    return try default_locale(mut vm)
+}
+
+//@ java/util/Scanner.reset()Ljava/util/Scanner;
+pub fn reset(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.set_r(this, DELIMITER, NULL)
+    vm.put_r(this, ENDS, NULL)
+    vm.put_i(this, RADIX, 10)
+    return this
+}
+
+//@ java/util/Scanner.match()Ljava/util/regex/MatchResult;
+pub fn last_match(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let m = try vm.get_r(this, LAST)
+    if m == NULL {
+        fail vm.raise(ILLEGAL_STATE_EXCEPTION, "No match result available")
+    }
+    return try to_match_result(mut vm, m)
+}
+
+//@ java/util/Scanner.ioException()Ljava/io/IOException;
+pub fn io_exception(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, FAILURE)
+}
+
+//@ java/util/Scanner.close()V
+pub fn close(vm: mut Vm, this: Ref) ! Thrown {
+    if (try vm.get_i(this, IS_CLOSED)) != 0 {
+        return
+    }
+    vm.put_i(this, IS_CLOSED, 1)
+    let source = vm.peek_r(this, SOURCE)
+    if source != NULL and vm.is_a(source, CLOSEABLE) {
+        if let err(e) = (vm.hooks.close)(mut vm, source) {
+            let o = try vm.landed(e)
+            if not vm.is_a(o, IOEXCEPTION) {
+                fail Thrown.Ex(o)
+            }
+            vm.put_r(this, FAILURE, o)
+        }
+    }
+}

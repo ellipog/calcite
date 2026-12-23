@@ -119,6 +119,8 @@ import plugin.abi_v1.{PROVIDER_SPAWNING, PROVIDER_SPAWNING_OP_RAID_WAVE}
 import plugin.spawning.{RAID_CHAIN, SPAWNING_OPS, spawning_handler, spawning_routes}
 import plugin.trades.{TRADE_OPS, TRADE_TARGETS}
 import plugin.loot.{LOOT_OPS}
+import plugin.live_recipes.{RecipeOp}
+import plugin.menus.{MenuOp}
 import world.living.{WORKER_COMBAT_OPS}
 import plugin.hooks.{ActiveHooks}
 import std.toml.{Toml}
@@ -208,6 +210,9 @@ pub struct Settings {
     /// made before calls were charged CPU time, whose tape has no `CPU_MARK`, decides its calls
     /// as its recording did (CAL-1967).
     pub wall_clock: bool = false
+    /// Whether a WebAssembly plugin's calls all fail once a fault broke its instance: the replay of
+    /// a log whose tape has no `FRESH_MARK`, as they failed in its recording.
+    pub stay_broken: bool = false
     pub game_time: i64 = 0
     pub recovered_data: Shared<Map<String, List<u8>>>? = none
     /// What a hot restart's old server carried of the services, which they start from.
@@ -375,6 +380,9 @@ pub enum Notice {
     Refused(String, Problem)
     /// Capabilities a plugin asked for and wasn't granted, and names that aren't capabilities.
     Denied(String, List<String>, List<String>)
+    /// The operator's `mining-origin-radius` for a plugin, by ID, isn't a whole number in its range,
+    /// so the plugin has the default.
+    BadMiningRadius(String)
     /// A plugin, by ID, that `wasm-plugins=*` would run as WASM has no `plugin.wasm`, so it runs
     /// its native build (CAL-2091).
     RunsNative(String)
@@ -479,6 +487,8 @@ pub struct Plugin {
     pub trusted: bool
     /// The capabilities it's granted.
     pub granted: u64
+    /// How many blocks from the block a player mined it may go on mining for them.
+    pub mining_radius: i32
     /// Whether it loaded and hasn't been disabled.
     pub enabled: bool
     pub reload_epoch: u64 = 0
@@ -544,8 +554,8 @@ impl Plugin {
     // it has none to run on, which leaves them all to run in their turns. A library opened as
     // trusted, whether it's on the trusted list or a prebuilt one the settings let load, runs
     // outside the sandbox, so it has none, nor has a plugin where one can't be made. A WASM plugin
-    // whose own store a fault left unusable faults each call in its turn, so it has none either,
-    // and its lanes give their stores back till it has one again (CAL-2555).
+    // with no usable store of its own faults each call in its turn, so it has none either, and its
+    // lanes give their stores back till it has one again (CAL-2555).
     fn ready_ahead(mut self, n: usize) -> bool {
         let unusable = if let Backend.Wasm(wasm, _) = self.backend { not wasm.healthy() } else { false }
         if unusable {
@@ -1990,6 +2000,7 @@ impl ProviderFrame {
         b.whole = false
         b.event = none
         b.menu_owner = none
+        b.bag_owner = none
         b.menu_serial = 0
         b.plugin = b.permissions!
         let input = permission_input(player, node)
@@ -2714,6 +2725,7 @@ impl Router {
         b.lent = true
         b.whole = false
         b.menu_owner = none
+        b.bag_owner = none
         b.menu_serial = 0
         if layer { b.mob = lending.mob.copy() }
         if layer { frame.value.act_failed = false }
@@ -3794,7 +3806,18 @@ pub struct PluginHost {
     pub entity_orders: List<EntityOrder> = []
     /// Accepted inventory writes in callback order, keyed by the original player session.
     pub inventory_changes: List<InventoryChange> = []
+    /// Those of handlers of events in the middle of something, `keep_inventory`, given to the players
+    /// once that's over. A later write to the same slot takes the place of one here.
+    pub kept_inventory: List<InventoryChange> = []
+    /// The same of `effect_apply`, which no handler sees before they're given: what's consumed is read
+    /// as it was till its doses are all done.
+    pub dosed_inventory: List<InventoryChange> = []
     pub virtual_inventory_opens: List<VirtualInventoryOpen> = []
+    /// What calls did to menus and to inventories other than players' own, for the server to do in
+    /// this order (CAL-2835).
+    pub menu_ops: List<MenuOp> = []
+    /// What the calls so far did to the recipes, for the server to do (CAL-2835).
+    pub recipe_ops: List<RecipeOp> = []
     pub permission_tick: u64 = 0
     pub brew_policy_epoch: u64 = 0
     pub permission_conflict: Notice? = none
@@ -4125,6 +4148,12 @@ impl PluginHost {
         self.language = some(language)
     }
 
+    /// The registries as `/reload` left them, the same entries with the tags data packs have now
+    /// (CAL-2835).
+    pub fn retag(mut self, registries: Shared<Registries>) {
+        if self.bindings.vanilla != none { self.bindings.vanilla = some(registries.copy()) }
+    }
+
     pub fn bind_registries(mut self, registries: Shared<Registries>) {
         self.bindings.before_packs = false
         self.bindings.vanilla = some(registries.copy())
@@ -4336,6 +4365,7 @@ impl PluginHost {
                     }
                 }
             }
+            if policy.bad_mining_radius(m.id.copy()) { self.notices.push(Notice.BadMiningRadius(m.id.copy())) }
             let d = policy.decide(m.id.copy(), m.capabilities.copy())
             if not d.denied.is_empty() or not d.unknown.is_empty() {
                 self.notices.push(Notice.Denied(m.id.copy(), d.denied.copy(), d.unknown.copy()))
@@ -4425,7 +4455,8 @@ impl PluginHost {
         if let (cached, ms) = c.compiled {
             self.notices.push(Notice.Compiled(id.copy(), cached, ms))
         }
-        let budgets = policy.budgets_with(id.copy(), c.granted, self.settings.hold_ms)
+        var budgets = policy.budgets_with(id.copy(), c.granted, self.settings.hold_ms)
+        budgets.keeps_state = c.manifest.capabilities.contains("hold_tick")
         // Only the selected owner takes an open heap. Release it before its guard
         // claims a slot, so the last slot always goes to the first ready plugin.
         var native: NativeLib? = none
@@ -4512,6 +4543,7 @@ impl PluginHost {
             runtime: runtime.copy(),
             trusted: c.trusted,
             granted: c.granted,
+            mining_radius: policy.mining_radius(id.copy()),
             enabled: false,
             ready_micros: c.micros,
             load_micros: 0,
@@ -4533,7 +4565,7 @@ impl PluginHost {
                 if let problem = s.value.add_with_inputs(id.copy(), join(self.settings.dir.copy(), id.copy()), c.granted, mut tape) {
                     self.notices.push(Notice.Log(id.copy(), LOG_LEVEL_WARN, problem))
                 }
-                if let folder = c.manifest.data_folder { s.value.folders.open(id, folder) }
+                if not c.manifest.data_folders.is_empty() { s.value.folders.open(id, c.manifest.data_folders, c.manifest.names_folders) }
             }
         }
         let token = self.begin_service_call(id, SCOPE_GLOBAL, true, [])
@@ -4687,7 +4719,7 @@ impl PluginHost {
         // A fast machine burns several times the usual fuel in a millisecond, so a plugin that may be
         // slow has enough for its time to run out first (CAL-2839).
         if budgets.holds { rate = rate.saturating_mul(HOLD_FUEL) }
-        return WasmLimits { tick_ms: u32.wrap(budgets.tick_ms), worldgen_ms: u32.wrap(budgets.worldgen_ms), load_ms: u32.wrap(LOAD_BUDGET_MS), memory_bytes: u64.wrap(budgets.heap_mb) * 1048576, fuel_per_ms: rate, cpu_floor: wall_floor(self.settings.wall_clock) }
+        return WasmLimits { tick_ms: u32.wrap(budgets.tick_ms), worldgen_ms: u32.wrap(budgets.worldgen_ms), load_ms: u32.wrap(LOAD_BUDGET_MS), memory_bytes: u64.wrap(budgets.heap_mb) * 1048576, fuel_per_ms: rate, cpu_floor: wall_floor(self.settings.wall_clock), renews: not self.settings.stay_broken and not budgets.keeps_state }
     }
 
     /// The plugin with ID `id`, by its place, or none.
@@ -5649,7 +5681,7 @@ impl PluginHost {
         }
         for report in reports {
             for line in report.logs {
-                self.notices.push(Notice.Log(self.plugins[i].manifest.id.copy(), line.level, line.text.copy()))
+                self.notices.push(logged(self.plugins[i].manifest, line.level, line.text))
             }
             if let fault = report.fault {
                 self.plugins[i].guard.count_told(fault)
@@ -5952,17 +5984,20 @@ impl PluginHost {
         if not self.watches.is_empty() {
             for (key, _) in self.watches { if key.0 == id { self.bindings.watching.push(key.1) } }
         }
-        // A service or permission provider called by the owner cannot act on its views.
-        if (fired_in == SCOPE_REGION or whole) and self.hooks.has(EVENT_VIRTUAL_MENU) and
-            (kind == CALL_KIND_EVENT or kind == CALL_KIND_TASK or (kind == CALL_KIND_COMMAND and slot == SLOT_COMMAND)) and
+        // A service or permission provider called by the owner cannot act on its views. A call in the
+        // server scope can open menus of any kind, whatever made it (CAL-2835).
+        if (whole or (fired_in == SCOPE_REGION and self.hooks.has(EVENT_VIRTUAL_MENU) and
+            (kind == CALL_KIND_EVENT or kind == CALL_KIND_TASK or (kind == CALL_KIND_COMMAND and slot == SLOT_COMMAND)))) and
             not self.bindings.lent and not self.bindings.serving and self.bindings.subject == none {
-            let epoch = self.plugins[i].reload_epoch
-            if self.menu_serial < 0x7fffffffffff and self.menu_owner_live(i, epoch) {
-                self.menu_serial += 1
-                self.bindings.menu_serial = self.menu_serial << 16
-                self.bindings.menu_owner = some((u32.wrap(i), epoch))
+                let epoch = self.plugins[i].reload_epoch
+                let views = self.menu_owner_live(i, epoch)
+                if self.menu_serial < 0x7fffffffffff and (whole or views) {
+                    self.menu_serial += 1
+                    self.bindings.menu_serial = self.menu_serial << 16
+                    if views { self.bindings.menu_owner = some((u32.wrap(i), epoch)) }
+                    if whole { self.bindings.bag_owner = some((u32.wrap(i), epoch)) }
+                }
             }
-        }
         let holds = self.plugins[i].guard.budgets.holds and budget != Budget.Load and budget != Budget.Worldgen
         let since = if holds { some(self.held_stamp()) } else { none }
         self.calling = true
@@ -5971,6 +6006,7 @@ impl PluginHost {
         self.bindings.terrain_requests_open = false
         self.bindings.terrain_held = none
         self.bindings.menu_owner = none
+        self.bindings.bag_owner = none
         self.bindings.menu_serial = 0
         self.bindings.mining = none
         self.bindings.batch_mining = none
@@ -6012,6 +6048,8 @@ impl PluginHost {
                 if let target = change.tracked { self.bindings.pending_views.insert(target.view) }
             }
             self.virtual_inventory_opens.extend(out.effects.virtual_inventories)
+            self.menu_ops.extend(out.effects.menus)
+            self.recipe_ops.extend(out.effects.recipes)
             for request in out.effects.mines {
                 self.mines.push((i, self.plugins[i].reload_epoch, request))
             }
@@ -6112,6 +6150,8 @@ impl PluginHost {
         self.bindings.whole = false
         self.bindings.placed = none
         self.bindings.ordered = none
+        self.bindings.menu_ops = none
+        self.bindings.recipe_ops = none
         return out
     }
 
@@ -6154,6 +6194,8 @@ impl PluginHost {
         for change in self.waiting_moves { self.bindings.project_player(change) }
         self.bindings.placed = none
         self.bindings.ordered = if self.entity_orders.is_empty() { none } else { some(Shared(self.entity_orders.copy())) }
+        self.bindings.menu_ops = if self.menu_ops.is_empty() { none } else { some(Shared(self.menu_ops.copy())) }
+        self.bindings.recipe_ops = if self.recipe_ops.is_empty() { none } else { some(Shared(self.recipe_ops.copy())) }
         if self.block_writes.is_empty() {
             self.waiting_blocks = none
             return
@@ -6409,12 +6451,42 @@ impl PluginHost {
     fn take_inventory(mut self, changes: List<InventoryChange>) {
         var shown = if let all = self.bindings.inventories { all.value.copy() } else { List<PlayerItems>() }
         for c in changes {
+            if self.bindings.players != none and not shown.any(|p| p.player == c.player) {
+                if let p = self.bindings.items_of(c.player) { shown.push(p) }
+            }
             for p in mut shown {
                 if p.player == c.player and usize(c.slot) < p.slots.len() { p.slots[usize(c.slot)] = c.stack.copy() }
             }
             self.inventory_changes.push(c.copy())
+            if not self.kept_inventory.is_empty() {
+                self.kept_inventory = self.kept_inventory.filter(|k| k.player != c.player or k.slot != c.slot)
+            }
+            if not self.dosed_inventory.is_empty() {
+                self.dosed_inventory = self.dosed_inventory.filter(|k| k.player != c.player or k.slot != c.slot)
+            }
         }
         if self.bindings.inventories != none { self.bindings.inventories = some(Shared(shown)) }
+    }
+
+    /// Moves the inventory writes past the first `before`, of an event in the middle of something, to
+    /// `kept_inventory`, or to `dosed_inventory` where that's a dose.
+    pub fn keep_inventory(mut self, before: usize, dose: bool = false) {
+        for i in before..self.inventory_changes.len() {
+            let c = self.inventory_changes[i].copy()
+            if dose { self.dosed_inventory.push(c) } else { self.kept_inventory.push(c) }
+        }
+        while self.inventory_changes.len() > before { _ = self.inventory_changes.pop() }
+    }
+
+    /// The inventory writes of `player` that wait, in order, taken out, where any of them is of an
+    /// event in the middle of something; a dose's wait on.
+    pub fn take_kept_inventory(mut self, player: u64) -> List<InventoryChange> {
+        if not self.kept_inventory.any(|k| k.player == player) { return [] }
+        var taken = self.inventory_changes.filter(|c| c.player == player)
+        taken.extend(self.kept_inventory.filter(|k| k.player == player))
+        self.inventory_changes = self.inventory_changes.filter(|c| c.player != player)
+        self.kept_inventory = self.kept_inventory.filter(|k| k.player != player)
+        return taken
     }
 
     fn invoke_call(mut self, i: usize, handler: String, slot: usize, scope: u32, budget: Budget, kind: u32, subject: u64, input: List<u8>) -> Outcome {
@@ -6459,6 +6531,13 @@ impl PluginHost {
     }
 
     /// A view belongs to the plugin instance that opened it, even across an in-place reload.
+    /// Whether the plugin in the load order's slot `owner` still runs as it was loaded at `epoch`.
+    /// Its containers and merchants close once it doesn't (CAL-2835).
+    pub fn bag_owner_live(self, owner: usize, epoch: u64) -> bool {
+        return owner < self.plugins.len() and self.plugins[owner].reload_epoch == epoch and
+            self.calls_run(owner) and not self.plugins[owner].guard.disabled
+    }
+
     pub fn menu_owner_live(self, owner: usize, epoch: u64) -> bool {
         return owner < self.plugins.len() and self.plugins[owner].reload_epoch == epoch and
             self.calls_run(owner) and not self.plugins[owner].guard.disabled and
@@ -7182,9 +7261,9 @@ impl PluginHost {
         var out = List<PluginRow>()
         for p in self.plugins {
             let m = p.guard.metrics()
-            // A WASM memory only grows, so its size is the most it has held too.
+            // A WASM plugin's is the most its memory has held, before a stop gave it a new one too.
             let heap: u64 = match p.backend {
-                Backend.Wasm(w, _) => w.memory_bytes(),
+                Backend.Wasm(w, _) => w.memory_peak(),
                 _ => u64(m.heap_peak),
             }
             out.push(PluginRow {
@@ -7208,15 +7287,18 @@ impl PluginHost {
     /// plugin's ID and version, `Calcite 1.2: a 1.0; b 2.0`, or empty with none, as vanilla
     /// answers.
     pub fn query_list(self, server: String) -> String {
-        var listed = String()
+        let on = self.versions()
+        if on.is_empty() { return String() }
+        return "{server}: {on.join("; ")}"
+    }
+
+    /// Each enabled plugin's ID and version, `a 1.0`, in load order.
+    pub fn versions(self) -> List<String> {
+        var out = List<String>()
         for p in self.plugins {
-            if not p.enabled { continue }
-            let sep = if listed.is_empty() { ": " } else { "; " }
-            listed.push_str(sep)
-            listed.push_str("{p.manifest.id} {p.manifest.version}")
+            if p.enabled { out.push("{p.manifest.id} {p.manifest.version}") }
         }
-        if listed.is_empty() { return String() }
-        return "{server}{listed}"
+        return out
     }
 
     /// Puts `work` off until the server is listening.
@@ -8600,8 +8682,19 @@ fn drain_logs_into(notices: mut List<Notice>, p: mut Plugin) {
         _ => [],
     }
     for l in lines {
-        notices.push(Notice.Log(p.manifest.id.copy(), l.level, l.text.copy()))
+        notices.push(logged(p.manifest, l.level, l.text))
     }
+}
+
+// A line plugin `m` logged. One made of several of Paper's plugins starts it with the name of the one
+// that says it, `[Vault] `, and the log shows that name, not the plugin's ID (D2574).
+fn logged(m: Manifest, level: u32, text: String) -> Notice {
+    if m.names_folders and text.starts_with("[") {
+        if let (name, rest) = text[1..].split_once("] ") {
+            if m.data_folders.contains(name) { return Notice.Log(name, level, rest) }
+        }
+    }
+    return Notice.Log(m.id.copy(), level, text.copy())
 }
 
 fn cache_hash(name: String) -> bool {
@@ -8976,7 +9069,7 @@ fn invoke_backend(p: mut Plugin, runtimes: mut List<dyn Runtime>, bindings: Bind
     let status_faults = entry == Entry.Call and statuses_fault
     // A call that routes no services has no clock of its own to keep the time of data folder calls
     // and of chunks it waits for off its budget, so it's on the loader's (CAL-2839).
-    let service_clock = if bindings.service_clock == 0 and (p.manifest.data_folder != none or p.whole()) { bindings.folder_clock } else { bindings.service_clock }
+    let service_clock = if bindings.service_clock == 0 and (not p.manifest.data_folders.is_empty() or p.whole()) { bindings.folder_clock } else { bindings.service_clock }
     // A service's own time leaves out every service it calls; any other call's, only those that
     // faulted (CAL-1760).
     let clock = if budget == Budget.Service { routed_clock(service_clock) } else { service_clock }
@@ -9126,6 +9219,11 @@ fn invoke_backend(p: mut Plugin, runtimes: mut List<dyn Runtime>, bindings: Bind
                 if (f.fault == CLOCK_FUEL or f.fault == CLOCK_EPOCH) and stop == none { wasm.poison_global() }
             }
             host.end(load and out.fault == none and out.code() >= 0)
+            // A call cut short leaves its guest's memory half changed. The next one runs in a new
+            // instance, as a library's next call runs in a new heap, so the fault is only its own.
+            // A plugin that isn't staying gets none, nor does a service's answer, whose instance
+            // the router made for it alone.
+            if not load and not p.guard.disabled and not p.guard.query { wasm.renew() }
             if out.fault == none and out.code() >= 0 {
                 out.effects = effects
             } else {
@@ -9181,24 +9279,23 @@ fn invoke(p: mut Plugin, runtimes: mut List<dyn Runtime>, bindings: Bindings, ha
     return out
 }
 
-// Why candidate `i` can't have the data folder it names, or none: it's the folder of another plugin
+// Why candidate `i` can't have a data folder it names, or none: it's the folder of another plugin
 // in `plugins/`, loaded or not, or of its sources, whatever the case of its letters, as some disks
 // take one for the other. Two plugins that name one folder are both refused, since which was first
 // would decide whose old data the other gets (CAL-2839). A plugin that isn't granted the capability
 // has no folder, so an operator settles it with `deny`.
 fn folder_problem(i: usize, all: List<Candidate>, ids: Map<String, String>, found: List<Artifact>) -> Problem? {
     let mask = 1u64 << u64(CAP_DATA_FOLDER)
-    let mine = all[i].manifest.data_folder else return none
     if all[i].granted & mask == 0 { return none }
-    let folded = mine.to_lower_root()
-    if folded != all[i].manifest.id and ids.contains(folded) { return some(Problem.FolderTaken(mine.copy(), folded)) }
-    for a in found {
-        if a.kind == Kind.Source and (file_name(a.path) ?? String()).to_lower_root() == folded { return some(Problem.FolderBuilt(mine.copy())) }
-    }
-    for (j, other) in all.enumerate() {
-        if j == i or other.granted & mask == 0 { continue }
-        if let theirs = other.manifest.data_folder {
-            if theirs.to_lower_root() == folded { return some(Problem.FolderTaken(mine.copy(), other.manifest.id.copy())) }
+    for mine in all[i].manifest.data_folders {
+        let folded = mine.to_lower_root()
+        if folded != all[i].manifest.id and ids.contains(folded) { return some(Problem.FolderTaken(mine.copy(), folded)) }
+        for a in found {
+            if a.kind == Kind.Source and (file_name(a.path) ?? String()).to_lower_root() == folded { return some(Problem.FolderBuilt(mine.copy())) }
+        }
+        for (j, other) in all.enumerate() {
+            if j == i or other.granted & mask == 0 { continue }
+            if other.manifest.data_folders.any(|theirs| theirs.to_lower_root() == folded) { return some(Problem.FolderTaken(mine.copy(), other.manifest.id.copy())) }
         }
     }
     return none
@@ -9253,6 +9350,8 @@ struct Readied {
     budgets: Budgets = Budgets {}
     // How many faults disable it, 0 for never.
     faults: i32 = 0
+    mining_radius: i32 = 0
+    bad_mining_radius: bool = false
     // The copy of its native library to map, or none for one a runtime loads.
     input: NativeInput? = none
     // A loose library without a manifest, which says its version itself once it's mapped, at the
@@ -9419,8 +9518,11 @@ fn ready_one(s: Settings, id: String, found: List<Artifact>, policy: Policy, run
     }
     let d = policy.decide(id.copy(), c.manifest.capabilities.copy())
     r.granted = d.granted
+    r.mining_radius = policy.mining_radius(id.copy())
+    r.bad_mining_radius = policy.bad_mining_radius(id.copy())
     r.trusted = c.trusted
     r.budgets = policy.budgets_with(id.copy(), d.granted, s.hold_ms)
+    r.budgets.keeps_state = c.manifest.capabilities.contains("hold_tick")
     r.faults = policy.fault_limit(id.copy(), s.fault_limit)
     r.foreign = c.foreign
     r.cache_entry = c.cache_entry.copy()
@@ -9723,6 +9825,7 @@ impl PluginHost {
             runtime: runtime.copy(),
             trusted: r.trusted,
             granted: r.granted,
+            mining_radius: r.mining_radius,
             enabled: false,
             ready_micros: r.micros,
             load_micros: 0,
@@ -9945,6 +10048,7 @@ impl PluginHost {
         if was_trades or is_trades { self.resolve_trades() }
         if was_loot or is_loot { self.resolve_loot() }
         let took = unsafe { Instant.now() }.nanos_since(began) / 1000
+        if r.bad_mining_radius { self.notices.push(Notice.BadMiningRadius(id.copy())) }
         self.notices.push(Notice.Reloaded(id.copy(), from.copy(), to, runtime, took))
         // The old version is only gone now, after the replacement committed.
         self.queue_change(i, PluginChange.Reload)
@@ -10047,7 +10151,7 @@ impl PluginHost {
             return some(Problem.ReloadCapabilities)
         }
         // Only a start checks it against every other plugin's.
-        if m.data_folder != self.plugins[i].manifest.data_folder { return some(Problem.ReloadRestart) }
+        if m.data_folders != self.plugins[i].manifest.data_folders or m.names_folders != self.plugins[i].manifest.names_folders { return some(Problem.ReloadRestart) }
         if a.data_hash != self.plugins[i].artifact.data_hash {
             return some(Problem.ReloadPacks)
         }

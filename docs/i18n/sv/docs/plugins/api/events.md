@@ -183,6 +183,7 @@ Ett kommando ska just köras, från en spelare i spelarens region eller från ko
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | nej | Spelaren som skickade det, utelämnad för konsolen. Valfritt. |
 | `command` | `str` | ja | Kommandot, utan `/`. |
+| `rcon` | `bool` | nej | Om det kom över RCON. Utelämnas annars. Valfritt. |
 
 ## player_interact_block
 
@@ -258,6 +259,9 @@ En spelare håller på att släppa ett föremål. Att avbryta behåller det där
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
 | `item` | `item` | ja | Stacken som släpptes. |
+| `uuid` | `str` | nej | UUID:t som föremålsentiteten kommer att ha. Den är inte i världen än. Valfritt. |
+| `nbt` | `nbt` | ja | Det som entiteten kommer att spara, så som `entity_nbt_read` skulle ge det, men utan stapeln. Ändringar vävs in i den när den kommer till världen. `id`, `UUID` och `Pos` kan inte ändras. Valfritt. |
+| `spawns` | `bool` | ja | Sätt till falskt för att låta stapeln försvinna: den lämnar inventariet, och ingenting kommer till världen. Avbrytande går före. Valfritt. |
 
 ## item_pickup
 
@@ -284,7 +288,9 @@ En spelare har ätit eller druckit upp ett föremål. Att avbryta behåller för
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
-| `item` | `item` | nej | Stacken. |
+| `item` | `item` | ja | Stapeln. En annan äts i dess ställe, och det som är kvar av den hamnar i handen. |
+| `hand` | [`enum:Hand`](types.md#hand) | nej | Handen den är i. Valfritt. |
+| `replacement` | `item` | ja | Det som är i den handen efteråt, om det ska vara något annat än vanligt. Valfritt. |
 
 ## inventory_click
 
@@ -302,6 +308,10 @@ En spelare klickade i en öppen behållare eller sitt inventarium, även i en vi
 | `button` | `i32` | nej | Musknappen eller snabbfältstangenten. |
 | `action` | [`enum:ClickAction`](types.md#clickaction) | nej | Vad klicket gör. |
 | `carried` | `item` | nej | Stacken på markören, utelämnad om den är tom. Valfritt. |
+| `menu` | `i64` | nej | Menyns tal, så som `menu_info` ger det. Valfritt. |
+| `accepts` | `bool` | nej | Om platsen tar emot det som klicket skulle lägga där: det på muspekaren eller, vid ett byte, det i den andra platsen. Utelämnas utanför fönstret. Valfritt. |
+| `gives` | `bool` | nej | Om spelaren får ta det som ligger i platsen. Valfritt. |
+| `most` | `i32` | nej | Hur många av det som klicket skulle lägga där platsen rymmer. Valfritt. |
 
 ## container_open
 
@@ -316,6 +326,8 @@ En spelare håller på att öppna en behållare.
 | `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
 | `pos` | `block_pos` | nej | Behållarens block, utelämnat för en behållare utan block, som en entitets. Valfritt. |
 | `inventory` | [`handle:inventory`](README.md#handles) | nej | Behållarens inventarium. |
+| `info` | `nbt` | nej | Det `menu_info` kommer att säga om menyn, utelämnat för en virtuell. Valfritt. |
+| `title` | `text` | ja | Titeln som spelaren ser. Valfritt. |
 
 ## container_close
 
@@ -329,6 +341,8 @@ En spelare stängde en behållare.
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
 | `inventory` | [`handle:inventory`](README.md#handles) | nej | Behållarens inventarium. |
+| `info` | `nbt` | nej | Det `menu_info` sade om menyn. Valfritt. |
+| `reason` | `str` | nej | Varför den stängdes: `player`, `open_new` för en annan meny, `plugin`, `cant_use`, `death`, `teleport`, `disconnect` eller `unknown`. Valfritt. |
 
 ## craft_item
 
@@ -377,7 +391,7 @@ En entitet togs bort: dödad, kasserad eller despawnad. Servern utlöser inte de
 
 ## entity_damage
 
-En spelare ska just ta skada, efter osårbarhet, skadepaus och svårighetsgrad och före blockering och rustning. Att avbryta lämnar spelaren oskadd. Servern utlöser inte händelsen för mobbar och andra entiteter ännu.
+En spelare eller en mobb ska just skadas. Om du avbryter är det som om träffen aldrig kom.
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
@@ -388,8 +402,8 @@ En spelare ska just ta skada, efter osårbarhet, skadepaus och svårighetsgrad o
 | `entity` | [`handle:entity`](README.md#handles) | nej | Entiteten. |
 | `source` | [`handle:registry_entry`](README.md#handles) | nej | Skadetypen. |
 | `attacker` | [`handle:entity`](README.md#handles) | nej | Den anfallande entiteten, om någon. Valfritt. |
-| `amount` | `f32` | ja | Skadan, före rustning. |
-| `knockback` | `f64` | ja | Knuffens styrka. |
+| `amount` | `f32` | ja | Skadan före sköld och rustning, och under skadenedkylningen bara det som går utöver den förra träffen. Ett ändligt tal, minst 0. |
+| `knockback` | `f64` | ja | Styrkan hos knuffen som följer med skadan. Ett ändligt tal, minst 0. |
 
 ## entity_death
 
@@ -412,7 +426,7 @@ En mobb dog.
 
 ## entity_heal
 
-En spelare ska just läka. Andra entiteter utlöser den inte ännu.
+En spelare eller en mobb ska just läka.
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
@@ -1003,6 +1017,7 @@ På sista ticken av en giltig bryggning, innan ingrediensen förbrukas. Att avbr
 | `recipes` | `nbt` | nej | Matchade recept-id:n per flaskplats. |
 | `results` | `nbt` | ja | Resultatstackar per flaskplats. Ersätt hela compoundet i en ändring, med samma nycklar och ett föremål per ändrad plats. |
 | `ticks` | `i32` | nej | Omgångens totala bryggtid i tickar. |
+| `fuel` | `i32` | nej | Hur många brygder till bränslet räcker till. |
 
 ## brew_start
 
@@ -1217,3 +1232,285 @@ En spelares nivå är inte längre den som plugins senast kände till, oavsett o
 | `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
 | `old_level` | `i32` | nej | Nivån innan. |
 | `new_level` | `i32` | nej | Nivån nu. |
+
+## menu_drag
+
+En spelare släppte efter att ha dragit en stapel över platserna i en meny, innan den läggs i dem. En enda plats räknas också.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 120 | 1.21 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
+| `menu` | `i64` | nej | Menyns tal, så som `menu_info` ger det. |
+| `kind` | `i32` | nej | 0 för att fördela den jämnt, 1 för ett i varje, 2 för en full stapel i varje i kreativt läge. |
+| `slots` | `nbt` | nej | Det varje plats skulle ha, efter dess nummer i menyn. |
+| `carried` | `item` | nej | Stapeln på muspekaren. Valfritt. |
+| `left` | `item` | ja | Det som blir kvar på muspekaren, utelämnat för ingenting. Valfritt. |
+
+## creative_slot
+
+En spelare i kreativt läge lägger en stapel i sitt inventarie, eller släpper en, från den kreativa menyn.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 121 | 1.21 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
+| `slot` | `i32` | nej | Platsen i inventariets meny, eller -1 för att släppa den. |
+| `item` | `item` | ja | Stapeln, utelämnad för att tömma platsen. Valfritt. |
+
+## inventory_close
+
+En spelare stängde sitt eget inventarie, innan det som ligger i tillverkningsrutnätet läggs tillbaka.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 122 | 1.21 | region | nej | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
+
+## swap_hands
+
+En spelare byter det de håller med det i andra handen.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 123 | 1.21 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
+| `main` | `item` | ja | Det som hamnar i huvudhanden, utelämnat för ingenting. Valfritt. |
+| `off` | `item` | ja | Det som hamnar i andra handen, utelämnat för ingenting. Valfritt. |
+
+## item_damage
+
+Ett föremål som en spelare använder eller bär är på väg att slitas.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 124 | 1.21 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
+| `item` | `item` | nej | Stapeln, innan det. |
+| `slot` | `i32` | nej | Platsen i spelarens inventarie, eller -1 för muspekaren. |
+| `amount` | `i32` | ja | Hur mycket hållbarhet det förlorar. |
+| `asked` | `i32` | nej | Hur mycket det skulle förlora utan sina förtrollningar. |
+
+## item_break
+
+Ett föremål som en spelare använder eller bär är utslitet och på väg att gå sönder.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 125 | 1.21 | region | nej | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
+| `item` | `item` | nej | Stapeln. |
+| `slot` | `i32` | nej | Platsen i spelarens inventarie, eller -1 för muspekaren. |
+
+## item_mend
+
+Erfarenhet är på väg att laga ett föremål som en spelare håller eller bär. Avbrytande låter föremålet vara, och spelaren får all erfarenhet.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 126 | 1.21 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
+| `item` | `item` | nej | Stapeln, innan det. |
+| `slot` | `i32` | nej | Platsen i spelarens inventarie. |
+| `orb` | [`handle:entity`](README.md#handles) | nej | Erfarenhetskulan, utelämnad för erfarenhet från brytning. Valfritt. |
+| `points` | `i32` | nej | Erfarenheten som finns. |
+| `amount` | `i32` | ja | Hur mycket hållbarhet det får tillbaka. |
+
+## menu_result
+
+Det som ligger i ett tillverkningsrutnät, ett städ, ett smidesbord, en slipsten, ett kartritarbord, en vävstol eller en stensåg har ändrats, eller så har namnet i ett städ det, och resultatet räknas ut på nytt. När ett klick tillverkar flera kommer den före var och en. `menu_info` och menyns platser visar den som den är nu.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 127 | 1.21 | region | nej | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
+| `info` | `nbt` | nej | Vad `menu_info` säger om menyn. |
+| `slot` | `i32` | nej | Resultatets plats i menyn. |
+| `result` | `item` | ja | Vad den ger, utelämnat för ingenting. Valfritt. |
+| `recipe` | `str` | nej | Receptets ID, för ett tillverkningsrutnät eller ett smidesbord som ger något. Valfritt. |
+
+## item_move
+
+En tratt, en gruvvagn med tratt, en utmatare eller en tillverkningsmaskin är på väg att flytta ett föremål från en behållare till en annan. Att avbryta låter det ligga kvar, och en tratt väntar innan den försöker igen.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 128 | 1.21 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | nej | Världen. |
+| `from` | `nbt` | nej | Behållaren det lämnar: `pos` för ett block, den första halvan för en stor kista, eller en `entity`. |
+| `to` | `nbt` | nej | Behållaren det går in i, på samma sätt. |
+| `item` | `item` | ja | Det som flyttas. Något annat som sätts här går in i stället, och behållaren det skulle ha lämnat behåller sitt. |
+| `pushes` | `bool` | nej | Om det är behållaren det lämnar som flyttar det, och inte den det går in i. |
+
+## hopper_pickup
+
+En tratt är på väg att ta in ett föremål som ligger på den eller ovanför den. Att avbryta låter föremålet ligga, och tratten frågar igen nästa gång den försöker.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 129 | 1.21 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | nej | Världen. |
+| `pos` | `block_pos` | nej | Tratten. |
+| `entity` | [`handle:entity`](README.md#handles) | nej | Föremålsentiteten. |
+| `item` | `item` | nej | Dess stapel. |
+
+## furnace_burn
+
+En ugn, en masugn eller en rökugn är på väg att elda bränsle. Att avbryta låter bränslet ligga, och ugnen frågar igen nästa tick.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 130 | 1.21 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | nej | Världen. |
+| `pos` | `block_pos` | nej | Ugnen. |
+| `item` | `item` | nej | Bränslet, innan den tar ett. |
+| `burn_time` | `i32` | ja | Hur många tick det brinner. |
+| `consume` | `bool` | ja | Om den tar ett av bränslet. |
+
+## furnace_start
+
+En ugn, en masugn eller en rökugn börjar på ett föremål.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 131 | 1.21 | region | nej | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | nej | Världen. |
+| `pos` | `block_pos` | nej | Ugnen. |
+| `item` | `item` | nej | Vad den tillagar. |
+| `recipe` | `str` | nej | Receptets ID. |
+| `ticks` | `i32` | ja | Hur många tick det tar. |
+
+## furnace_smelt
+
+En ugn, en masugn eller en rökugn är klar med ett föremål. Att avbryta låter föremålet ligga, och ugnen börjar på det igen.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 132 | 1.21 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | nej | Världen. |
+| `pos` | `block_pos` | nej | Ugnen. |
+| `item` | `item` | nej | Vad den tillagade, innan den tar ett. |
+| `result` | `item` | ja | Vad det blir av det. Om det inte får plats med det som redan ligger i ugnen blir det ingenting. |
+| `recipe` | `str` | nej | Receptets ID. |
+
+## furnace_extract
+
+En spelare tog det en ugn har gjort och får erfarenheten för det. Den kommer en gång för varje recept som användes.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 133 | 1.21 | region | nej | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
+| `world` | [`handle:world`](README.md#handles) | nej | Världen. |
+| `pos` | `block_pos` | nej | Ugnen. |
+| `recipe` | `str` | nej | Receptets ID. |
+| `item` | `item` | nej | Det som togs, allt. |
+| `amount` | `i32` | nej | Hur många som togs. |
+| `xp` | `i32` | ja | Erfarenheten. |
+
+## brew_fuel
+
+Ett brygdställ är på väg att ta bränsle. Att avbryta låter bränslet ligga, och stället frågar igen nästa tick.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 134 | 1.21 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | nej | Världen. |
+| `pos` | `block_pos` | nej | Brygdstället. |
+| `item` | `item` | nej | Bränslet, innan det tar ett. |
+| `power` | `i32` | ja | Hur många brygder det räcker till. |
+| `consume` | `bool` | ja | Om det tar ett av bränslet. |
+
+## enchant_offers
+
+Ett förtrollningsbord är på väg att visa en spelare vad det kan göra med ett föremål. Att avbryta visar inga erbjudanden.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 135 | 1.21 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
+| `info` | `nbt` | nej | Vad `menu_info` säger om menyn. |
+| `item` | `item` | nej | Föremålet på bordet. |
+| `offers` | `nbt` | ja | `offers`, en lista med tre sammansättningar med `enchantment`, dess ID, `level` och `cost`, erfarenhetsnivån som krävs. En tom sammansättning är inget erbjudande. |
+| `shelves` | `i32` | nej | Hur många bokhyllor bordet har. |
+
+## enchant_item
+
+En spelare förtrollar ett föremål vid ett förtrollningsbord. Att avbryta lämnar föremålet, nivåerna och lapis lazulin orörda.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 136 | 1.21 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
+| `info` | `nbt` | nej | Vad `menu_info` säger om menyn. |
+| `item` | `item` | nej | Föremålet. |
+| `cost` | `i32` | ja | Erfarenhetsnivån som krävs. Färre går åt. |
+| `button` | `i32` | nej | Erbjudandet de valde, 0 till 2. |
+| `enchantments` | `nbt` | ja | Nivån på varje förtrollning det får, efter ID. |
+| `hint` | `str` | nej | Förtrollningen erbjudandet visade. Valfritt. |
+| `hint_level` | `i32` | nej | Nivån det visade. Valfritt. |
+
+## trade_select
+
+En spelare väljer ett erbjudande i en köpmans meny, vilket flyttar in betalningen från inventariet. Att avbryta låter den ligga kvar.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 137 | 1.21 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
+| `info` | `nbt` | nej | Vad `menu_info` säger om menyn. |
+| `index` | `i32` | nej | Erbjudandets plats, från 0. Det kan vara ett som inte finns. |

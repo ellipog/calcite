@@ -1215,3 +1215,99 @@ int32_t calcite_v1_player_sound(uint64_t ctx, uint64_t player, const uint8_t* so
 | `pitch` | `f32` | Pitch, 1 for normal. |
 
 Returns 0 on success.
+
+## player_select_slot
+
+Has a player hold another slot of their hotbar.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 334 | 1.21 | server | `world_write` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_player_select_slot(uint64_t ctx, uint64_t player, int32_t slot);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | The player. |
+| `slot` | `i32` | The slot, 0 to 8. |
+
+Returns 0 on success.
+
+## player_cooldown
+
+How long a player must wait to use a group of items again.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 335 | 1.21 | server | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_player_cooldown(uint64_t ctx, uint64_t player, const uint8_t* group_ptr, size_t group_len);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | The player. |
+| `group` | `str` | The group: an item's ID, or the one in its `use_cooldown`. |
+
+Returns the count. Ticks, 0 if they needn't.
+
+## player_set_cooldown
+
+Sets how long a player must wait to use a group of items again.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 336 | 1.21 | server | `world_write` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_player_set_cooldown(uint64_t ctx, uint64_t player, const uint8_t* group_ptr, size_t group_len, int32_t ticks);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | The player. |
+| `group` | `str` | The group: an item's ID, or the one in its `use_cooldown`. |
+| `ticks` | `i32` | Ticks, or 0 to end it. |
+
+Returns 0 on success.
+
+## recipe_book_read
+
+The recipes in a player's recipe book.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 346 | 1.21 | server | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_recipe_book_read(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | The player. |
+
+Result: `bytes`. An NBT list with the ID of each, in the order they came.
+
+## recipe_book_change
+
+Puts recipes in a player's recipe book, or takes them out of it. IDs of no recipe are skipped.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 347 | 1.21 | server | `world_write` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_recipe_book_change(uint64_t ctx, uint64_t player, const uint8_t* recipes_ptr, size_t recipes_len, uint32_t learn, int32_t* out);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | The player. |
+| `recipes` | `bytes` | An NBT list with the recipes' IDs. |
+| `learn` | `bool` | Whether to put them in. |
+
+Result: `i32`. How many recipes that changed.

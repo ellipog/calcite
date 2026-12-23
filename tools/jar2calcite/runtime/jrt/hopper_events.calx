@@ -1,0 +1,93 @@
+module jrt.hopper_events
+
+import jrt.bags.{Bag}
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.classes.{INVENTORY_MOVE_ITEM_EVENT}
+import jrt.events.{new_event}
+import jrt.game.{log_thrown, need}
+import jrt.happenings.{Happening, Reply}
+import jrt.inventories.{block_inventory, entity_inventory, stack_or_none}
+import jrt.menus.{type_for_block}
+import jrt.players.{entity_ref}
+import jrt.player_events.{tell}
+import jrt.slots.{new_item}
+import jrt.stack.{Stack}
+import jrt.vm.{Vm, int}
+import jrt.worlds.{new_block, world_ref}
+import std.nbt.{Tag}
+
+// What hoppers, droppers and crafters move between containers.
+
+const SOURCE: usize = 1
+const ITEM: usize = 2
+const DESTINATION: usize = 3
+const PUSHES: usize = 2
+
+/// The inventory of a container the server names by its block or its entity, or null for one that's
+/// gone.
+fn container(vm: mut Vm, world: String, place: Tag) -> Ref {
+    let Compound(fields) = place else return NULL
+    let at = Happening { fields: fields.copy() }
+    if let (x, y, z) = at.block("pos") {
+        let state = vm.host.block(world, x, y, z) else return NULL
+        let id = if let end = state.find("[") { state[..end].copy() } else { state.copy() }
+        let size = vm.host.bags.size(Bag.Block(world.copy(), x, y, z)) ?? 0
+        let there = world_ref(mut vm, world)
+        let block = new_block(mut vm, there, x, y, z)
+        return block_inventory(mut vm, block, type_for_block(id), size, NULL)
+    }
+    let who = at.entity(vm, "entity") else return NULL
+    let size = vm.host.bags.size(Bag.Entity(who)) ?? 0
+    let entity = entity_ref(mut vm, who)
+    // A hopper minecart has 5 slots, and the others that carry anything a chest's.
+    return entity_inventory(mut vm, entity, if size == 5 { "HOPPER" } else { "CHEST" }, size, false)
+}
+
+//@on item_move org/bukkit/event/inventory/InventoryMoveItemEvent
+pub fn moving(vm: mut Vm, e: Happening, reply: mut Reply) {
+    let world = e.world(vm, "world") else return
+    let from = container(mut vm, world, e.tag("from") ?? Tag.End)
+    let to = container(mut vm, world, e.tag("to") ?? Tag.End)
+    if from == NULL or to == NULL {
+        return
+    }
+    let before = Stack.from_nbt(e.tag("item") ?? Tag.End)
+    let event = new_event(mut vm, INVENTORY_MOVE_ITEM_EVENT, from)
+    let item = new_item(mut vm, before.copy())
+    vm.put_r(event, ITEM, item)
+    vm.put_r(event, DESTINATION, to)
+    vm.put_i(event, PUSHES, int(e.flag("pushes")))
+    if tell(mut vm, event) {
+        reply.cancel()
+        return
+    }
+    match stack_or_none(vm, vm.peek_r(event, ITEM)) {
+        ok(after) => {
+            let now = after ?? Stack()
+            if now != before {
+                reply.set("item", now.to_nbt() ?? Tag.End)
+            }
+        },
+        err(why) => log_thrown(mut vm, "ERROR", "Could not use a plugin's item", why),
+    }
+}
+
+//@ org/bukkit/event/inventory/InventoryMoveItemEvent.<init>(Lorg/bukkit/inventory/Inventory;Lorg/bukkit/inventory/ItemStack;Lorg/bukkit/inventory/Inventory;Z)V
+pub fn init_move(vm: mut Vm, this: Ref, source: Ref, item: Ref, destination: Ref, pushes: bool) ! Thrown {
+    try need(mut vm, item, "item cannot be null")
+    vm.put_r(this, SOURCE, source)
+    vm.put_r(this, ITEM, item)
+    vm.put_r(this, DESTINATION, destination)
+    vm.put_i(this, PUSHES, int(pushes))
+}
+
+//@ org/bukkit/event/inventory/InventoryMoveItemEvent.setItem(Lorg/bukkit/inventory/ItemStack;)V
+pub fn set_item(vm: mut Vm, this: Ref, item: Ref) ! Thrown {
+    try need(mut vm, item, "item cannot be null")
+    try vm.set_r(this, ITEM, item)
+}
+
+//@ org/bukkit/event/inventory/InventoryMoveItemEvent.getInitiator()Lorg/bukkit/inventory/Inventory;
+pub fn get_initiator(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, if vm.peek_i(this, PUSHES) != 0 { SOURCE } else { DESTINATION })
+}

@@ -1,23 +1,21 @@
 module jrt.net
 
-import jrt.base.{NULL, Ref, Thrown}
+import jrt.base.{JAVA_VERSION, NULL, Ref, Thrown}
 import jrt.charsets.{Coding, byte_array, compare_texts, decode, decode_as, encode, for_name, new_byte_array}
 import jrt.classes.{BODY_HANDLER_IMPL, BYTE_ARRAY_OUTPUT_STREAM, BYTE_ARRAY_PUBLISHER, CONNECT_EXCEPTION, FILE_NOT_FOUND_EXCEPTION, HASH_MAP, HTTPS_URLCONNECTION, HTTP_CLIENT, HTTP_CLIENT_BUILDER_IMPL, HTTP_HEADERS, HTTP_REQUEST, HTTP_REQUEST_BUILDER_IMPL, HTTP_RESPONSE_IMPL, HTTP_TIMEOUT_EXCEPTION, HTTP_URLCONNECTION, HTTP_VERSION, ILLEGAL_ARGUMENT_EXCEPTION, ILLEGAL_STATE_EXCEPTION, IOEXCEPTION, JAR_CONNECTION, MALFORMED_URLEXCEPTION, NO_SUCH_METHOD_ERROR, PROTOCOL_EXCEPTION, REDIRECT, SOCKET_EXCEPTION, SOCKET_TIMEOUT_EXCEPTION, SSLHANDSHAKE_EXCEPTION, UNKNOWN_HOST_EXCEPTION, UNRESOLVED_ADDRESS_EXCEPTION, URI, URISYNTAX_EXCEPTION, URL}
 import jrt.data.{Data}
 import jrt.lang.{library_enum}
 import jrt.files.{place_of}
 import jrt.streams_io.{bytes_out_init, new_input, written}
+import jrt.sources.{file_at, jar_path}
 import jrt.table.{Table}
-import jrt.tasks.{exchange}
+import jrt.jobs.{exchange}
 import jrt.throwable.{init_cause}
 import jrt.vm.{Vm}
 import jrt.waits.{HttpAnswer, HttpAsk, HttpFailure, HttpHeader}
 import std.url.{Url, decode as percent_decode}
 
 // `java.net` and `java.net.http`. `jrt.waits` says how a request can wait for its answer.
-
-/// The version Java names in its own `User-Agent`.
-const JAVA_VERSION: str = "25.0.1"
 
 // Small things.
 
@@ -536,17 +534,15 @@ const CONNECTED: usize = 5
 const STATUS: usize = 6
 const USE_CACHES: usize = 7
 
-// The name of a file in the plugin's own jar, by the address its class loader has for it.
-fn name_in_jar(vm: Vm, url: Ref) -> String? ! Thrown {
-    let text = (try field(vm, url, TEXT)) ?? ""
-    let at = text.find("!/") else return none
-    return if text.starts_with("jar:file:{vm.host.server_folder().trim_suffix("/")}/plugins/") { some(text[at + 2..].copy()) } else { none }
+// The jar and the name of a file in it, by the address a class loader has for it.
+fn in_a_jar(vm: Vm, url: Ref) -> (i32, String)? ! Thrown {
+    return file_at(vm, (try field(vm, url, TEXT)) ?? "")
 }
 
 //@ java/net/URL.openConnection()Ljava/net/URLConnection;
 pub fn open_connection(vm: mut Vm, this: Ref) -> Ref ! Thrown {
     let scheme = (try field(vm, this, SCHEME)) ?? ""
-    let is_in_jar = scheme == "jar" and (try name_in_jar(vm, this)) != none
+    let is_in_jar = scheme == "jar" and (try in_a_jar(vm, this)) != none
     if scheme != "http" and scheme != "https" and not is_in_jar {
         fail vm.raise(IOEXCEPTION, "Calcite can't open a {scheme}: URL")
     }
@@ -564,6 +560,7 @@ pub fn open_connection(vm: mut Vm, this: Ref) -> Ref ! Thrown {
 }
 
 //@ java/net/URL.openStream()Ljava/io/InputStream;
+//~ pausable
 pub fn open_stream(vm: mut Vm, this: Ref) -> Ref ! Thrown {
     let c = try open_connection(mut vm, this)
     return try get_input_stream(mut vm, c)
@@ -787,14 +784,13 @@ fn header(name: str, value: String) -> HttpHeader {
 }
 
 // Sends the request if it hasn't been, and keeps what came of it.
+//~ pausable
 fn answered(vm: mut Vm, this: Ref) ! Thrown {
     if (try vm.get_i(this, CONNECTED)) == 0 and vm.class_at(this) == JAR_CONNECTION {
-        let name = (try name_in_jar(vm, vm.peek_r(this, C_URL))) ?? ""
-        var bytes: List<u8> = []
-        if let found = vm.resources.find(name) {
-            bytes = found.copy()
-        } else {
-            fail vm.raise(FILE_NOT_FOUND_EXCEPTION, "JAR entry {name} not found in the plugin's jar")
+        let (source, name) = (try in_a_jar(vm, vm.peek_r(this, C_URL))) ?? (0, String())
+        let bytes = vm.file_in(source, name) else {
+            let message = "JAR entry {name} not found in {jar_path(vm, source)}"
+            fail vm.raise(FILE_NOT_FOUND_EXCEPTION, message)
         }
         let stream = new_input(mut vm, bytes)
         vm.put_r(this, IN, stream)
@@ -821,7 +817,7 @@ fn answered(vm: mut Vm, this: Ref) ! Thrown {
         let to_connect = vm.peek_l(this, CONNECT_TIMEOUT)
         let to_read = vm.peek_l(this, READ_TIMEOUT)
         let ask = HttpAsk { method: method, url: without_fragment(text), headers: headers, body: body, follow: vm.peek_i(this, FOLLOW) != 0, timeout: if to_connect == 0 or to_read == 0 { 0 } else { to_connect + to_read } }
-        match try exchange(mut vm, ask) {
+        match try exchange(mut vm, ask, false) {
             Answered(a) => {
                 let got = vm.peek_r(this, GOT)
                 set_pairs(mut vm, got, a.headers)
@@ -861,6 +857,7 @@ fn connection_failure(vm: mut Vm, why: HttpFailure, host: String) -> Ref {
 }
 
 //@ java/net/URLConnection.connect()V
+//~ pausable
 pub fn connect(vm: mut Vm, this: Ref) ! Thrown {
     // With a body to come, the request can't go yet, so a failure shows when the answer is read.
     if (try vm.get_i(this, DO_OUTPUT)) == 0 {
@@ -869,6 +866,7 @@ pub fn connect(vm: mut Vm, this: Ref) ! Thrown {
 }
 
 //@ java/net/URLConnection.getInputStream()Ljava/io/InputStream;
+//~ pausable
 pub fn get_input_stream(vm: mut Vm, this: Ref) -> Ref ! Thrown {
     if (try vm.get_i(this, DO_INPUT)) == 0 {
         fail vm.raise(PROTOCOL_EXCEPTION, "Cannot read from URLConnection if doInput=false (call setDoInput(true))")
@@ -891,6 +889,7 @@ pub fn get_error_stream(vm: Vm, this: Ref) -> Ref ! Thrown {
 }
 
 //@ java/net/HttpURLConnection.getResponseCode()I
+//~ pausable
 pub fn get_response_code(vm: mut Vm, this: Ref) -> i32 ! Thrown {
     try answered(mut vm, this)
     return vm.peek_i(this, STATUS)
@@ -928,6 +927,7 @@ fn reason(status: i32) -> str? {
 }
 
 //@ java/net/HttpURLConnection.getResponseMessage()Ljava/lang/String;
+//~ pausable
 pub fn get_response_message(vm: mut Vm, this: Ref) -> Ref ! Thrown {
     let status = try get_response_code(mut vm, this)
     let words = reason(status) else return NULL
@@ -935,6 +935,7 @@ pub fn get_response_message(vm: mut Vm, this: Ref) -> Ref ! Thrown {
 }
 
 // The answer's headers. Asking for one makes the request, and one that fails has none.
+//~ pausable
 fn got_headers(vm: mut Vm, this: Ref) -> List<HttpHeader> ! Thrown {
     try vm.not_null(this)
     if let err(e) = answered(mut vm, this) {
@@ -946,6 +947,7 @@ fn got_headers(vm: mut Vm, this: Ref) -> List<HttpHeader> ! Thrown {
     return try pairs(vm, vm.peek_r(this, GOT))
 }
 
+//~ pausable
 fn got_header(vm: mut Vm, this: Ref, name: String) -> String? ! Thrown {
     return last_value(try got_headers(mut vm, this), name)
 }
@@ -956,6 +958,7 @@ fn text_or_null(vm: mut Vm, text: String?) -> Ref {
 }
 
 //@ java/net/URLConnection.getHeaderField(Ljava/lang/String;)Ljava/lang/String;
+//~ pausable
 pub fn get_header_field(vm: mut Vm, this: Ref, name: Ref) -> Ref ! Thrown {
     if name == NULL {
         return try header_at(mut vm, this, 0, true)
@@ -966,6 +969,7 @@ pub fn get_header_field(vm: mut Vm, this: Ref, name: Ref) -> Ref ! Thrown {
 }
 
 // The status line comes first, and has no name.
+//~ pausable
 fn header_at(vm: mut Vm, this: Ref, index: i32, value: bool) -> Ref ! Thrown {
     let all = try got_headers(mut vm, this)
     let status = vm.peek_i(this, STATUS)
@@ -980,16 +984,19 @@ fn header_at(vm: mut Vm, this: Ref, index: i32, value: bool) -> Ref ! Thrown {
 }
 
 //@ java/net/URLConnection.getHeaderField(I)Ljava/lang/String;
+//~ pausable
 pub fn get_header_at(vm: mut Vm, this: Ref, index: i32) -> Ref ! Thrown {
     return try header_at(mut vm, this, index, true)
 }
 
 //@ java/net/URLConnection.getHeaderFieldKey(I)Ljava/lang/String;
+//~ pausable
 pub fn get_header_name_at(vm: mut Vm, this: Ref, index: i32) -> Ref ! Thrown {
     return try header_at(mut vm, this, index, false)
 }
 
 //@ java/net/URLConnection.getHeaderFields()Ljava/util/Map;
+//~ pausable
 pub fn get_header_fields(vm: mut Vm, this: Ref) -> Ref ! Thrown {
     let all = try got_headers(mut vm, this)
     var names: List<String> = []
@@ -1018,24 +1025,28 @@ pub fn get_header_fields(vm: mut Vm, this: Ref) -> Ref ! Thrown {
 }
 
 //@ java/net/URLConnection.getContentType()Ljava/lang/String;
+//~ pausable
 pub fn get_content_type(vm: mut Vm, this: Ref) -> Ref ! Thrown {
     let value = try got_header(mut vm, this, "Content-Type")
     return text_or_null(mut vm, value)
 }
 
 //@ java/net/URLConnection.getContentEncoding()Ljava/lang/String;
+//~ pausable
 pub fn get_content_encoding(vm: mut Vm, this: Ref) -> Ref ! Thrown {
     let value = try got_header(mut vm, this, "Content-Encoding")
     return text_or_null(mut vm, value)
 }
 
 //@ java/net/URLConnection.getContentLengthLong()J
+//~ pausable
 pub fn get_content_length_long(vm: mut Vm, this: Ref) -> i64 ! Thrown {
     let value = (try got_header(mut vm, this, "Content-Length")) else return -1
     return i64.parse(value.trim()) ?? -1
 }
 
 //@ java/net/URLConnection.getContentLength()I
+//~ pausable
 pub fn get_content_length(vm: mut Vm, this: Ref) -> i32 ! Thrown {
     return i32.try_from(try get_content_length_long(mut vm, this)) ?? -1
 }
@@ -1427,6 +1438,7 @@ fn answer_text(vm: mut Vm, a: HttpAnswer, charset: Ref) -> String ! Thrown {
 }
 
 //@ java/net/http/HttpClient.send(Ljava/net/http/HttpRequest;Ljava/net/http/HttpResponse$BodyHandler;)Ljava/net/http/HttpResponse;
+//~ pausable
 pub fn send(vm: mut Vm, this: Ref, request: Ref, handler: Ref) -> Ref ! Thrown {
     try vm.not_null(this)
     let uri = try vm.get_r(request, R_URI)
@@ -1443,7 +1455,7 @@ pub fn send(vm: mut Vm, this: Ref, request: Ref, handler: Ref) -> Ref ! Thrown {
     let given = vm.peek_r(request, R_BODY)
     let body = if given == NULL { List<u8>() } else { try byte_array(vm, given) }
     let ask = HttpAsk { method: method, url: url, headers: headers, body: body, follow: vm.peek_i(this, K_FOLLOW) != 0, timeout: vm.peek_l(request, R_TIMEOUT) }
-    match try exchange(mut vm, ask) {
+    match try exchange(mut vm, ask, true) {
         Answered(a) => {
             let r = vm.new_object(HTTP_RESPONSE_IMPL)
             vm.put_i(r, 0, a.status)

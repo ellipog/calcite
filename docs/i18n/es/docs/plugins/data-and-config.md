@@ -136,6 +136,8 @@ A un plugin escrito para Calcite le convienen más los registros y la configurac
 
 El nombre tiene de 1 a 64 letras, dígitos, `_`, `-` y `.`, escrito igual que la carpeta. Un plugin no se carga si su carpeta es la de otro plugin o la del código fuente de alguno, sin distinguir mayúsculas de minúsculas. Si dos plugins indican la misma carpeta, no se carga ninguno: quita uno o pon `data_folder` en `deny` para uno de ellos en `plugins/capabilities.toml`. Con `require-trusted-plugins=true`, el operador debe conceder la capacidad o confiar en el plugin.
 
+`data_folder` también puede ser una lista, como `["Vault", "Shop"]`, para un plugin que era varios plugins de Java. Cada nombre sigue las mismas reglas, y entonces una ruta empieza por el nombre de su carpeta: `Vault/config.yml`. `data_folder_rename` puede mover un archivo de una carpeta a otra. Una línea del registro que empieza por `[Vault] ` se muestra con ese nombre en lugar del ID del plugin, y un comando puede llevar delante el nombre de una carpeta: consulta [comandos](commands-and-permissions.md).
+
 | Llamada | Qué hace |
 | --- | --- |
 | `data_folder_read(path)` | Lee un archivo entero, de hasta 16 MiB. |
@@ -154,7 +156,7 @@ Funcionan en una región, en la instancia global y en `NetCtx`. Una ruta es rela
 | `not_found` | No existe el archivo o una carpeta del camino. |
 | `denied` | La ruta sale de la carpeta o pasa por un enlace, el sistema la rechaza, el archivo es de solo lectura o es `plugin.toml` directamente en la carpeta. |
 | `io_error` | Cualquier otra cosa: un disco lleno, una carpeta donde se espera un archivo, una carpeta que no está vacía o un archivo de más de 16 MiB. |
-| `budget_exceeded` | El plugin ha hecho 4096 llamadas o movido 64 MiB en este tick, o este tick ha esperado 15 segundos por los archivos y [chunks](calling-the-host.md) de los plugins, todos juntos. Es menos si `crash-hang-seconds` está por debajo de 25. En `on_load` y `on_unload` son 65 536 llamadas y 1 GiB, sin límite de tiempo mientras el servidor arranca y se detiene. |
+| `budget_exceeded` | El plugin ha hecho 4096 llamadas o movido 64 MiB en este tick, o este tick ha esperado 15 segundos por los archivos y [chunks](calling-the-host.md) de los plugins, todos juntos. Es menos si `crash-hang-seconds` o `max-tick-time` equivale a menos de 25 segundos. En `on_load` y `on_unload` son 65 536 llamadas y 1 GiB, sin límite de tiempo mientras el servidor arranca y se detiene. |
 
 El servidor espera al disco, como hace Paper, así que un disco lento produce un tick lento. Ese tiempo no se le cobra al plugin: no cuenta para sus [presupuestos](capabilities-and-budgets.md#what-a-budget-measures) ni puede hacer fallar una llamada.
 

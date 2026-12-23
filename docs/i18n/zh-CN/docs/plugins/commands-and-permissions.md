@@ -89,7 +89,7 @@ pub fn ping(ctx: GlobalCtx, src: Source, target: Player?) -> Text ! Text {
 
 | 辅助函数 | 作用 |
 | --- | --- |
-| `CommandInput.read(data)` | 读取一次命令调用的输入：`command`（注册时所用的名称）、`sender`（一个 `Source`）、按名称索引的 `args`，以及 `suggest`，即补全请求中的参数和部分文本。 |
+| `CommandInput.read(data)` | 读取一次命令调用的输入：`command`（注册时所用的名称）、`label`（输入时的名称，例如 `shop:balance`）、`sender`（一个 `Source`）、按名称索引的 `args`，以及 `suggest`，即补全请求中的参数和部分文本。 |
 | `arg_text(cmd, name)` | 一个 `String` 参数，或插件参数的原始文本。 |
 | `arg_value<T>(cmd, name)` | 按 `T` 读取的参数，如 `i32`、`BlockPos` 或 `Greedy`。 |
 | `arg_player(cmd, name)` | 一个 `Player` 参数。 |
@@ -113,6 +113,7 @@ pub fn ping(ctx: GlobalCtx, src: Source, target: Player?) -> Text ! Text {
 | `permission` | 所需的节点，或空字符串。 |
 | `scope` | `"region"` 表示只有玩家能运行，在其所在区域中运行；`"global"` 表示在全局实例中运行，控制台和 RCON 也能运行。 |
 | `replace` | 布尔值，用于拥有 `whole_world` 的插件：即使原版已有 `/<name>` 也占用它，与 Bukkit 插件的命令一样。此时原版命令为 `/minecraft:<name>`，函数仍照旧使用它。Calcite 自己的名称不能占用。 |
+| `namespace` | 插件某个[数据文件夹](data-and-config.md)的小写名称，例如 `shop`：此时命令为 `/shop:<name>`，而不是 `/<plugin>:<name>`。`path` 相同而 `namespace` 不同的是不同的命令，第一个使用短名称。需要 `data_folder` 能力。 |
 
 命令调用返回 `COMMAND_ANSWER_UNKNOWN` 时，表示对发送者来说没有这个命令，服务器会像对待未知命令那样回答。
 

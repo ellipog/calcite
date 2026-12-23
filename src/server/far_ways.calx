@@ -1,0 +1,223 @@
+/// The ways the locator bar last told its players to each other, for those past 332 blocks
+/// (CAL-2882). A way is told again only once it has turned by half a degree, so nearly every look
+/// at one finds nothing to tell. Here the ways lie side by side as cosines and sines, a row a
+/// player, and a move looks through its player's row eight at a time for the few that may have to
+/// be told. It may give one that needn't be, which the locator bar's own look then leaves, but
+/// never leaves out one that must.
+module server.far_ways
+
+import std.java.math.{cos, sin}
+
+// The square of the sine of the turn a way is given from, 0.0086197 of the 0.0087266 radians it's
+// told from. What's between them is more than what `f32` places within 100,000 blocks, at least
+// 332 apart, and `Mth.atan2` can be off by, 0.00005.
+const TURNED: f32 = 7.43e-5f32
+
+// The distance no way holds within, 332, and half a block for the rounding of places.
+const HOLDS_PAST: f64 = 332.5
+
+/// Where a player is, and the chunks they see: the one in the middle and how many each way, below
+/// nought where they see none.
+pub struct FarPlace {
+    pub x: f64
+    pub z: f64
+    pub center_x: i32
+    pub center_z: i32
+    pub view: i32
+}
+
+pub struct FarWays {
+    row_of: OpenHashMap<i32, usize> = OpenHashMap<i32, usize>()
+    ids: List<i32> = List<i32>()
+    free: List<usize> = List<usize>()
+    // The rows there's room for, eight at a time.
+    room: usize = 0
+    // Each row's place, and the square of how near a source has to be looked at.
+    xs: List<f32> = List<f32>()
+    zs: List<f32> = List<f32>()
+    near: List<f32> = List<f32>()
+    // Each way twice, in its source's row by receiver and in its receiver's by source. Noughts where
+    // there's none.
+    from_cos: List<f32> = List<f32>()
+    from_sin: List<f32> = List<f32>()
+    to_cos: List<f32> = List<f32>()
+    to_sin: List<f32> = List<f32>()
+}
+
+impl FarWays {
+    pub fn is_empty(self) -> bool {
+        return self.row_of.is_empty()
+    }
+
+    /// The player `id` is at `p` now, where any way has been told of or to them.
+    pub fn place(mut self, id: i32, p: FarPlace) {
+        let row = self.row_of.get(id) else return
+        self.put(row, p)
+    }
+
+    /// `receiver`, at `rcv`, was told the way `angle` to `source`, at `src`.
+    pub fn told(mut self, receiver: i32, rcv: FarPlace, source: i32, src: FarPlace, angle: f32) {
+        let r = self.row(receiver)
+        let s = self.row(source)
+        self.put(r, rcv)
+        self.put(s, src)
+        let c = f32.nearest(cos(f64(angle)))
+        // With the angle's sign, so a turn past half a turn shows: half a turn in `f32` is a little
+        // more than half, and its sine has the other one.
+        let size = f32.nearest(sin(f64(angle))).abs()
+        let n = if angle < 0.0f32 { -size } else { size }
+        self.from_cos[s * self.room + r] = c
+        self.from_sin[s * self.room + r] = n
+        self.to_cos[r * self.room + s] = c
+        self.to_sin[r * self.room + s] = n
+    }
+
+    /// `receiver` no longer goes by the way to `source`.
+    pub fn forget(mut self, receiver: i32, source: i32) {
+        let r = self.row_of.get(receiver) else return
+        let s = self.row_of.get(source) else return
+        self.clear_way(r, s)
+    }
+
+    /// No one goes by the way to `source` any longer.
+    pub fn forget_source(mut self, source: i32) {
+        let s = self.row_of.get(source) else return
+        for r in 0..self.ids.len() {
+            self.clear_way(r, s)
+        }
+    }
+
+    /// The player `id` is out of the level.
+    pub fn leave(mut self, id: i32) {
+        let row = self.row_of.remove(id) else return
+        for other in 0..self.ids.len() {
+            self.clear_way(other, row)
+            self.clear_way(row, other)
+        }
+        self.free.push(row)
+        if self.row_of.is_empty() {
+            self.clear()
+        }
+    }
+
+    pub fn clear(mut self) {
+        self = FarWays()
+    }
+
+    /// Those whose way to `id` may have to be told again, where `id` is their `source`, or those
+    /// whom the way to may have to be, where it's told to `id`, added to `out`.
+    pub fn turned(self, id: i32, source: bool, out: mut List<i32>) {
+        let row = self.row_of.get(id) else return
+        let first = row * self.room
+        let many = self.ids.len()
+        unsafe {
+            let xp = self.xs.as_ptr()
+            let zp = self.zs.as_ptr()
+            let np = self.near.as_ptr()
+            let cp = (if source { self.from_cos.as_ptr() } else { self.to_cos.as_ptr() }).add(first)
+            let sp = (if source { self.from_sin.as_ptr() } else { self.to_sin.as_ptr() }).add(first)
+            // From the source to the receiver, whichever of them `id` is.
+            let toward = f32x8.splat(if source { 1.0f32 } else { -1.0f32 })
+            let px = f32x8.splat(self.xs[row])
+            let pz = f32x8.splat(self.zs[row])
+            let mine = f32x8.splat(self.near[row])
+            let limit = f32x8.splat(TURNED)
+            let half = f32x8.splat(0.5f32)
+            let zero = f32x8.zero()
+            var j: usize = 0
+            while j < many {
+                let c = f32x8.load(cp.add(j))
+                let s = f32x8.load(sp.add(j))
+                let y = (f32x8.load(xp.add(j)) - px) * toward
+                let x = (pz - f32x8.load(zp.add(j))) * toward
+                let far2 = x * x + y * y
+                let across = y * c - x * s
+                let near = if source { f32x8.load(np.add(j)) } else { mine }
+                // What has to hold for it to stay as told: turned by less, the same way round, past
+                // where it's told by its chunk or block, and on the same side of half a turn.
+                let still = (across * across).lt(far2 * limit) & (x * c + y * s).gt(zero) & far2.gt(near) & ((y * s).gt(zero) | x.gt(zero))
+                let held = (c * c + s * s).gt(half)
+                var bits = (held & ~still).movemask()
+                while bits != 0u32 {
+                    out.push(self.ids[j + usize.wrap(bits.trailing_zeros())])
+                    bits &= bits - 1u32
+                }
+                j += 8
+            }
+        }
+    }
+
+    fn put(mut self, row: usize, p: FarPlace) {
+        self.xs[row] = f32.nearest(p.x)
+        self.zs[row] = f32.nearest(p.z)
+        self.near[row] = near_of(p)
+    }
+
+    fn clear_way(mut self, r: usize, s: usize) {
+        self.from_cos[s * self.room + r] = 0.0f32
+        self.from_sin[s * self.room + r] = 0.0f32
+        self.to_cos[r * self.room + s] = 0.0f32
+        self.to_sin[r * self.room + s] = 0.0f32
+    }
+
+    fn row(mut self, id: i32) -> usize {
+        if let row = self.row_of.get(id) {
+            return row
+        }
+        var row = self.ids.len()
+        if let freed = self.free.pop() {
+            row = freed
+            self.ids[row] = id
+        } else {
+            if row == self.room {
+                self.grow()
+            }
+            self.ids.push(id)
+        }
+        self.row_of.insert(id, row)
+        return row
+    }
+
+    fn grow(mut self) {
+        let was = self.room
+        let room = if was == 0 { 32usize } else { was * 2 }
+        self.from_cos = wider(self.from_cos, was, room)
+        self.from_sin = wider(self.from_sin, was, room)
+        self.to_cos = wider(self.to_cos, was, room)
+        self.to_sin = wider(self.to_sin, was, room)
+        for _ in was..room {
+            self.xs.push(0.0f32)
+            self.zs.push(0.0f32)
+            self.near.push(0.0f32)
+        }
+        self.room = room
+    }
+}
+
+// The same rows with room for more.
+fn wider(rows: List<f32>, was: usize, room: usize) -> List<f32> {
+    var out: List<f32> = [0.0f32; room * room]
+    for i in 0..was {
+        for j in 0..was {
+            out[i * room + j] = rows[i * was + j]
+        }
+    }
+    return out
+}
+
+// The square of how near a source has to be for the player at `p` to go by its chunk or block: 332
+// blocks, or within what they see, `isChunkVisible`. A chunk they see is at most the view and a
+// corner past it, 1.42 chunks, from the middle one, and the source up to 11.4 blocks from its
+// middle.
+fn near_of(p: FarPlace) -> f32 {
+    var near = HOLDS_PAST
+    if p.view >= 0 {
+        let dx = p.x - (f64(p.center_x) * 16.0 + 8.0)
+        let dz = p.z - (f64(p.center_z) * 16.0 + 8.0)
+        let seen = (dx * dx + dz * dz).sqrt() + f64(p.view) * 16.0 + 35.0
+        if not (seen <= near) {
+            near = seen
+        }
+    }
+    return f32.nearest(near * near)
+}

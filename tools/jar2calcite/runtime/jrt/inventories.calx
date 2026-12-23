@@ -1,0 +1,1145 @@
+module jrt.inventories
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.classes.{CRAFT_INVENTORY, CRAFT_INVENTORY_ANVIL, CRAFT_INVENTORY_BEACON, CRAFT_INVENTORY_BREWER, CRAFT_INVENTORY_CARTOGRAPHY, CRAFT_INVENTORY_CRAFTER, CRAFT_INVENTORY_CRAFTING, CRAFT_INVENTORY_CUSTOM, CRAFT_INVENTORY_DOUBLE_CHEST, CRAFT_INVENTORY_ENCHANTING, CRAFT_INVENTORY_FURNACE, CRAFT_INVENTORY_GRINDSTONE, CRAFT_INVENTORY_HORSE, CRAFT_INVENTORY_JUKEBOX, CRAFT_INVENTORY_LECTERN, CRAFT_INVENTORY_LOOM, CRAFT_INVENTORY_MERCHANT, CRAFT_INVENTORY_PLAYER, CRAFT_INVENTORY_SMITHING, CRAFT_INVENTORY_STONECUTTER, HASH_MAP, ILLEGAL_ARGUMENT_EXCEPTION, ILLEGAL_STATE_EXCEPTION, INVENTORY_ITERATOR, INVENTORY_TYPE, NO_SUCH_ELEMENT_EXCEPTION, UNSUPPORTED_OPERATION_EXCEPTION}
+import jrt.data.{Data}
+import jrt.enums_bukkit.{constant_name, key_text, known}
+import jrt.equipment.{slot_name}
+import jrt.game.{component, need}
+import jrt.items.{item_array, most_of}
+import jrt.legacy.{text_json}
+import jrt.object.{box_int, new_table, table_put}
+import jrt.materials.{is_fuel, material_ref}
+import jrt.outside.{Uuid}
+import jrt.players.{player_ref}
+import jrt.slots.{BLOCK, CUSTOM, ENDER, ENTITY, HOLDER, KIND, KIND_REF, MENU, MOST, NUMBER, OWNER, PLAYER, SIZE, START, TITLE, bag_of, item_in, items_in, new_item, put_in, stack_of, stacks_in}
+import jrt.stack.{Stack}
+import jrt.vm.{Vm}
+import jrt.worlds.{block_location, location_at}
+
+// `Inventory`, the player's among them, and `EntityEquipment`. Where the slots are is in `jrt.slots`,
+// and the menus over them in `jrt.menus`.
+
+/// The slots a player's inventory has to Bukkit: the hotbar and the rest, what they wear, the off hand,
+/// and a body and a saddle, which stay empty.
+pub const PLAYER_SIZE: i32 = 43
+/// The slots of it that things are stored in.
+const STORAGE: i32 = 36
+const OFF_HAND: i32 = 40
+
+/// The class an inventory of a type has.
+fn class_for(type_name: String, kind: i32) -> i32 {
+    return match type_name {
+        "PLAYER" => if kind == PLAYER { CRAFT_INVENTORY_PLAYER } else { CRAFT_INVENTORY_CUSTOM },
+        "FURNACE" | "BLAST_FURNACE" | "SMOKER" => CRAFT_INVENTORY_FURNACE,
+        "BREWING" => CRAFT_INVENTORY_BREWER,
+        "WORKBENCH" | "CRAFTING" => CRAFT_INVENTORY_CRAFTING,
+        "ANVIL" => CRAFT_INVENTORY_ANVIL,
+        "GRINDSTONE" => CRAFT_INVENTORY_GRINDSTONE,
+        "SMITHING" | "SMITHING_NEW" => CRAFT_INVENTORY_SMITHING,
+        "ENCHANTING" => CRAFT_INVENTORY_ENCHANTING,
+        "BEACON" => CRAFT_INVENTORY_BEACON,
+        "MERCHANT" => CRAFT_INVENTORY_MERCHANT,
+        "LECTERN" => CRAFT_INVENTORY_LECTERN,
+        "LOOM" => CRAFT_INVENTORY_LOOM,
+        "CARTOGRAPHY" => CRAFT_INVENTORY_CARTOGRAPHY,
+        "STONECUTTER" => CRAFT_INVENTORY_STONECUTTER,
+        "CRAFTER" => CRAFT_INVENTORY_CRAFTER,
+        "JUKEBOX" => CRAFT_INVENTORY_JUKEBOX,
+        _ => if kind == CUSTOM { CRAFT_INVENTORY_CUSTOM } else { CRAFT_INVENTORY },
+    }
+}
+
+fn make(vm: mut Vm, class: i32, kind: i32, size: i32, type_name: str, owner: Ref, holder: Ref) -> Ref {
+    let type_ref = known(mut vm, INVENTORY_TYPE, type_name)
+    let o = if kind == CUSTOM { vm.new_with(class, Data.Refs([NULL; usize.wrap(size)])) } else { vm.new_object(class) }
+    vm.put_i(o, KIND, kind)
+    vm.put_i(o, SIZE, size)
+    vm.put_i(o, MOST, 99)
+    vm.put_r(o, KIND_REF, type_ref)
+    vm.put_r(o, OWNER, owner)
+    vm.put_r(o, HOLDER, holder)
+    return o
+}
+
+/// A player's own inventory.
+pub fn player_inventory(vm: mut Vm, player: Ref) -> Ref {
+    return make(mut vm, CRAFT_INVENTORY_PLAYER, PLAYER, PLAYER_SIZE, "PLAYER", player, player)
+}
+
+/// Their ender chest, which belongs to them and nobody else.
+pub fn ender_inventory(vm: mut Vm, player: Ref) -> Ref {
+    return make(mut vm, CRAFT_INVENTORY, ENDER, 27, "ENDER_CHEST", player, player)
+}
+
+/// The upper part of the menu `number` a player has open.
+pub fn menu_inventory(vm: mut Vm, player: Ref, number: i64, type_name: str, size: i32, holder: Ref) -> Ref {
+    let o = make(mut vm, class_for(String(type_name), MENU), MENU, size, type_name, player, holder)
+    vm.put_l(o, NUMBER, number)
+    return o
+}
+
+/// What a block holds: `size` slots, both halves of a double chest.
+pub fn block_inventory(vm: mut Vm, block: Ref, type_name: str, size: i32, holder: Ref) -> Ref {
+    let class = if type_name == "CHEST" and size == 54 { CRAFT_INVENTORY_DOUBLE_CHEST } else { class_for(String(type_name), BLOCK) }
+    return make(mut vm, class, BLOCK, size, type_name, block, holder)
+}
+
+/// One half of a double chest: the first 27 of its slots, or the others.
+//@ org/bukkit/inventory/DoubleChestInventory.getLeftSide()Lorg/bukkit/inventory/Inventory; = 0
+//@ org/bukkit/inventory/DoubleChestInventory.getRightSide()Lorg/bukkit/inventory/Inventory; = 27
+pub fn half_of(vm: mut Vm, start: str, this: Ref) -> Ref ! Thrown {
+    let block = try vm.get_r(this, OWNER)
+    let half = block_inventory(mut vm, block, "CHEST", 27, NULL)
+    vm.put_i(half, START, i32.parse(String(start)) ?? 0)
+    return half
+}
+
+/// What an entity carries, an animal with a saddle among them.
+pub fn entity_inventory(vm: mut Vm, entity: Ref, type_name: str, size: i32, is_mount: bool) -> Ref {
+    let class = if is_mount { CRAFT_INVENTORY_HORSE } else { class_for(String(type_name), ENTITY) }
+    return make(mut vm, class, ENTITY, size, type_name, entity, entity)
+}
+
+// Making a plugin's own.
+
+fn default_size(type_name: String) -> i32 {
+    return match type_name {
+        "CHEST" | "ENDER_CHEST" | "SHULKER_BOX" | "BARREL" => 27,
+        "DISPENSER" | "DROPPER" | "CREATIVE" | "CRAFTER" => 9,
+        "FURNACE" | "BLAST_FURNACE" | "SMOKER" | "MERCHANT" | "ANVIL" | "CARTOGRAPHY" | "GRINDSTONE" | "SHELF" => 3,
+        "WORKBENCH" => 10,
+        "CRAFTING" | "BREWING" | "HOPPER" => 5,
+        "ENCHANTING" | "STONECUTTER" => 2,
+        "PLAYER" => PLAYER_SIZE,
+        "SMITHING" | "SMITHING_NEW" | "LOOM" => 4,
+        "CHISELED_BOOKSHELF" => 6,
+        _ => 1,
+    }
+}
+
+/// The title of a type's window where nobody gave it one.
+pub fn default_title(type_name: String) -> str {
+    return match type_name {
+        "CHEST" => "Chest",
+        "DISPENSER" => "Dispenser",
+        "DROPPER" => "Dropper",
+        "FURNACE" => "Furnace",
+        "WORKBENCH" | "CRAFTING" => "Crafting",
+        "ENCHANTING" => "Enchanting",
+        "BREWING" => "Brewing",
+        "PLAYER" => "Player",
+        "CREATIVE" => "Creative",
+        "MERCHANT" => "Villager",
+        "ENDER_CHEST" => "Ender Chest",
+        "ANVIL" => "Repairing",
+        "SMITHING" | "SMITHING_NEW" => "Upgrade Gear",
+        "BEACON" => "container.beacon",
+        "HOPPER" => "Item Hopper",
+        "SHULKER_BOX" => "Shulker Box",
+        "BARREL" => "Barrel",
+        "BLAST_FURNACE" => "Blast Furnace",
+        "LECTERN" => "Lectern",
+        "SMOKER" => "Smoker",
+        "LOOM" => "Loom",
+        "CARTOGRAPHY" => "Cartography Table",
+        "GRINDSTONE" => "Repair & Disenchant",
+        "STONECUTTER" => "Stonecutter",
+        "COMPOSTER" => "Composter",
+        "CHISELED_BOOKSHELF" => "Chiseled Bookshelf",
+        "SHELF" => "Shelf",
+        "JUKEBOX" => "Jukebox",
+        "DECORATED_POT" => "Decorated Pot",
+        _ => "Crafter",
+    }
+}
+
+/// The menu type of a plugin's own inventory, or empty for a type a player can't be shown.
+pub fn menu_for(type_name: String, size: i32) -> str {
+    return match type_name {
+        "CHEST" | "ENDER_CHEST" | "BARREL" | "PLAYER" | "CREATIVE" => match (size + 8) / 9 {
+            1 => "minecraft:generic_9x1",
+            2 => "minecraft:generic_9x2",
+            3 => "minecraft:generic_9x3",
+            4 => "minecraft:generic_9x4",
+            5 => "minecraft:generic_9x5",
+            _ => "minecraft:generic_9x6",
+        },
+        "DISPENSER" | "DROPPER" => "minecraft:generic_3x3",
+        "FURNACE" => "minecraft:furnace",
+        "WORKBENCH" => "minecraft:crafting",
+        "ENCHANTING" => "minecraft:enchantment",
+        "BREWING" => "minecraft:brewing_stand",
+        "MERCHANT" => "minecraft:merchant",
+        "ANVIL" => "minecraft:anvil",
+        "SMITHING" | "SMITHING_NEW" => "minecraft:smithing",
+        "BEACON" => "minecraft:beacon",
+        "HOPPER" => "minecraft:hopper",
+        "SHULKER_BOX" => "minecraft:shulker_box",
+        "BLAST_FURNACE" => "minecraft:blast_furnace",
+        "LECTERN" => "minecraft:lectern",
+        "SMOKER" => "minecraft:smoker",
+        "LOOM" => "minecraft:loom",
+        "CARTOGRAPHY" => "minecraft:cartography_table",
+        "GRINDSTONE" => "minecraft:grindstone",
+        "STONECUTTER" => "minecraft:stonecutter",
+        "CRAFTER" => "minecraft:crafter_3x3",
+        "JUKEBOX" => "minecraft:jukebox",
+        _ => "",
+    }
+}
+
+/// Whether a plugin can make one of a type.
+fn is_creatable(type_name: String) -> bool {
+    return not ["CRAFTING", "CREATIVE", "MERCHANT", "COMPOSTER", "CHISELED_BOOKSHELF", "SHELF", "DECORATED_POT", "JUKEBOX"].any(|n| type_name == n)
+}
+
+fn new_custom(vm: mut Vm, holder: Ref, type_ref: Ref, size: i32, title: Ref) -> Ref ! Thrown {
+    let type_name = try constant_name(vm, type_ref)
+    let class = class_for(type_name, CUSTOM)
+    let o = vm.new_with(class, Data.Refs([NULL; usize.wrap(size)]))
+    vm.put_i(o, KIND, CUSTOM)
+    vm.put_i(o, SIZE, size)
+    vm.put_i(o, MOST, 99)
+    vm.put_r(o, KIND_REF, type_ref)
+    vm.put_r(o, HOLDER, holder)
+    vm.put_r(o, TITLE, title)
+    return o
+}
+
+/// A plugin's own inventory for a menu type's view: `type_name` is the inventory's type.
+pub fn own_inventory(vm: mut Vm, type_name: str, menu: String) -> Ref ! Thrown {
+    let type_ref = known(mut vm, INVENTORY_TYPE, type_name)
+    let rows = i32.parse(menu.trim_prefix("minecraft:generic_9x")) ?? 0
+    let size = if rows > 0 { rows * 9 } else { default_size(String(type_name)) }
+    return try new_custom(mut vm, NULL, type_ref, size, NULL)
+}
+
+fn of_size(vm: mut Vm, holder: Ref, size: i32, title: Ref) -> Ref ! Thrown {
+    if size < 9 or size > 54 or size % 9 != 0 {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Size for custom inventory must be a multiple of 9 between 9 and 54 slots (got {size})")
+    }
+    let chest = known(mut vm, INVENTORY_TYPE, "CHEST")
+    return try new_custom(mut vm, holder, chest, size, title)
+}
+
+fn of_type(vm: mut Vm, holder: Ref, type_ref: Ref, title: Ref) -> Ref ! Thrown {
+    try need(mut vm, type_ref, "InventoryType cannot be null")
+    let type_name = try constant_name(vm, type_ref)
+    if not is_creatable(type_name) {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "InventoryType.{type_name} cannot be used to create a inventory")
+    }
+    return try new_custom(mut vm, holder, type_ref, default_size(type_name), title)
+}
+
+fn title_from(vm: mut Vm, text: Ref) -> Ref ! Thrown {
+    try need(mut vm, text, "Title cannot be null")
+    let shown = try vm.text(text)
+    let json = try text_json(mut vm, shown)
+    return component(mut vm, some(json))
+}
+
+//@ org/bukkit/Bukkit.createInventory(Lorg/bukkit/inventory/InventoryHolder;I)Lorg/bukkit/inventory/Inventory;
+pub fn create(vm: mut Vm, holder: Ref, size: i32) -> Ref ! Thrown {
+    return try of_size(mut vm, holder, size, NULL)
+}
+
+//@ org/bukkit/Bukkit.createInventory(Lorg/bukkit/inventory/InventoryHolder;ILnet/kyori/adventure/text/Component;)Lorg/bukkit/inventory/Inventory;
+pub fn create_titled(vm: mut Vm, holder: Ref, size: i32, title: Ref) -> Ref ! Thrown {
+    return try of_size(mut vm, holder, size, title)
+}
+
+//@ org/bukkit/Bukkit.createInventory(Lorg/bukkit/inventory/InventoryHolder;ILjava/lang/String;)Lorg/bukkit/inventory/Inventory;
+pub fn create_named(vm: mut Vm, holder: Ref, size: i32, title: Ref) -> Ref ! Thrown {
+    let made = try title_from(mut vm, title)
+    return try of_size(mut vm, holder, size, made)
+}
+
+//@ org/bukkit/Bukkit.createInventory(Lorg/bukkit/inventory/InventoryHolder;Lorg/bukkit/event/inventory/InventoryType;)Lorg/bukkit/inventory/Inventory;
+pub fn create_type(vm: mut Vm, holder: Ref, type_ref: Ref) -> Ref ! Thrown {
+    return try of_type(mut vm, holder, type_ref, NULL)
+}
+
+//@ org/bukkit/Bukkit.createInventory(Lorg/bukkit/inventory/InventoryHolder;Lorg/bukkit/event/inventory/InventoryType;Lnet/kyori/adventure/text/Component;)Lorg/bukkit/inventory/Inventory;
+pub fn create_type_titled(vm: mut Vm, holder: Ref, type_ref: Ref, title: Ref) -> Ref ! Thrown {
+    return try of_type(mut vm, holder, type_ref, title)
+}
+
+//@ org/bukkit/Bukkit.createInventory(Lorg/bukkit/inventory/InventoryHolder;Lorg/bukkit/event/inventory/InventoryType;Ljava/lang/String;)Lorg/bukkit/inventory/Inventory;
+pub fn create_type_named(vm: mut Vm, holder: Ref, type_ref: Ref, title: Ref) -> Ref ! Thrown {
+    let made = try title_from(mut vm, title)
+    return try of_type(mut vm, holder, type_ref, made)
+}
+
+//@ org/bukkit/Server.createInventory(Lorg/bukkit/inventory/InventoryHolder;I)Lorg/bukkit/inventory/Inventory;
+pub fn server_create(vm: mut Vm, _this: Ref, holder: Ref, size: i32) -> Ref ! Thrown {
+    return try create(mut vm, holder, size)
+}
+
+//@ org/bukkit/Server.createInventory(Lorg/bukkit/inventory/InventoryHolder;ILnet/kyori/adventure/text/Component;)Lorg/bukkit/inventory/Inventory;
+pub fn server_create_titled(vm: mut Vm, _this: Ref, holder: Ref, size: i32, title: Ref) -> Ref ! Thrown {
+    return try create_titled(mut vm, holder, size, title)
+}
+
+//@ org/bukkit/Server.createInventory(Lorg/bukkit/inventory/InventoryHolder;ILjava/lang/String;)Lorg/bukkit/inventory/Inventory;
+pub fn server_create_named(vm: mut Vm, _this: Ref, holder: Ref, size: i32, title: Ref) -> Ref ! Thrown {
+    return try create_named(mut vm, holder, size, title)
+}
+
+//@ org/bukkit/Server.createInventory(Lorg/bukkit/inventory/InventoryHolder;Lorg/bukkit/event/inventory/InventoryType;)Lorg/bukkit/inventory/Inventory;
+pub fn server_create_type(vm: mut Vm, _this: Ref, holder: Ref, type_ref: Ref) -> Ref ! Thrown {
+    return try create_type(mut vm, holder, type_ref)
+}
+
+//@ org/bukkit/Server.createInventory(Lorg/bukkit/inventory/InventoryHolder;Lorg/bukkit/event/inventory/InventoryType;Lnet/kyori/adventure/text/Component;)Lorg/bukkit/inventory/Inventory;
+pub fn server_create_type_titled(vm: mut Vm, _this: Ref, holder: Ref, type_ref: Ref, title: Ref) -> Ref ! Thrown {
+    return try create_type_titled(mut vm, holder, type_ref, title)
+}
+
+//@ org/bukkit/Server.createInventory(Lorg/bukkit/inventory/InventoryHolder;Lorg/bukkit/event/inventory/InventoryType;Ljava/lang/String;)Lorg/bukkit/inventory/Inventory;
+pub fn server_create_type_named(vm: mut Vm, _this: Ref, holder: Ref, type_ref: Ref, title: Ref) -> Ref ! Thrown {
+    return try create_type_named(mut vm, holder, type_ref, title)
+}
+
+// `InventoryType`.
+
+//@ org/bukkit/event/inventory/InventoryType.getDefaultSize()I
+pub fn type_size(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return default_size(try constant_name(vm, this))
+}
+
+//@ org/bukkit/event/inventory/InventoryType.getDefaultTitle()Ljava/lang/String;
+pub fn type_title(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let title = default_title(try constant_name(vm, this))
+    return vm.new_text(String(title))
+}
+
+//@ org/bukkit/event/inventory/InventoryType.defaultTitle()Lnet/kyori/adventure/text/Component;
+pub fn type_title_component(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let name = try constant_name(vm, this)
+    return plain_title(mut vm, name)
+}
+
+/// The title Bukkit has for a type.
+pub fn plain_title(vm: mut Vm, type_name: String) -> Ref {
+    return component(mut vm, some("\{\"text\":\"{default_title(type_name)}\"\}"))
+}
+
+//@ org/bukkit/event/inventory/InventoryType.isCreatable()Z
+pub fn type_is_creatable(vm: Vm, this: Ref) -> bool ! Thrown {
+    return is_creatable(try constant_name(vm, this))
+}
+
+// The slots.
+
+fn size_of(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return try vm.get_i(this, SIZE)
+}
+
+/// The slots of an inventory that things are stored in, which come first.
+fn storage_of(vm: Vm, this: Ref) -> i32 ! Thrown {
+    let size = try size_of(vm, this)
+    return if vm.peek_i(this, KIND) == PLAYER { STORAGE } else { size }
+}
+
+fn check_slot(vm: Vm, this: Ref, slot: i32) ! Thrown {
+    let size = try size_of(vm, this)
+    if slot < 0 or slot >= size {
+        fail Thrown.Bounds(slot, size)
+    }
+}
+
+//@ org/bukkit/inventory/Inventory.getSize()I
+pub fn get_size(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return try size_of(vm, this)
+}
+
+//@ org/bukkit/inventory/Inventory.getItem(I)Lorg/bukkit/inventory/ItemStack;
+pub fn get_item(vm: mut Vm, this: Ref, slot: i32) -> Ref ! Thrown {
+    try check_slot(vm, this, slot)
+    return item_in(mut vm, this, slot)
+}
+
+/// The item of an `ItemStack`, or none for null and for no item.
+pub fn stack_or_none(vm: Vm, item: Ref) -> Stack? ! Thrown {
+    if item == NULL {
+        return none
+    }
+    let s = try stack_of(vm, item)
+    return if s.is_empty() { none } else { some(s) }
+}
+
+//@ org/bukkit/inventory/Inventory.setItem(ILorg/bukkit/inventory/ItemStack;)V
+pub fn set_item(vm: mut Vm, this: Ref, slot: i32, item: Ref) ! Thrown {
+    try check_slot(vm, this, slot)
+    let s = try stack_or_none(vm, item)
+    put_in(mut vm, this, slot, s)
+}
+
+//@ org/bukkit/inventory/Inventory.getMaxStackSize()I
+pub fn get_max_stack(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return try vm.get_i(this, MOST)
+}
+
+//@ org/bukkit/inventory/Inventory.setMaxStackSize(I)V
+pub fn set_max_stack(vm: mut Vm, this: Ref, size: i32) ! Thrown {
+    if size < 0 {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Maximum stack size cannot be negative")
+    }
+    try vm.set_i(this, MOST, size)
+}
+
+//@ org/bukkit/inventory/Inventory.getContents()[Lorg/bukkit/inventory/ItemStack;
+pub fn get_contents(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    let all = items_in(mut vm, this)
+    return item_array(mut vm, all)
+}
+
+//@ org/bukkit/inventory/Inventory.getStorageContents()[Lorg/bukkit/inventory/ItemStack;
+pub fn get_storage(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let n = try storage_of(vm, this)
+    var all = items_in(mut vm, this)
+    all.truncate(usize.wrap(n))
+    return item_array(mut vm, all)
+}
+
+// Sets `count` slots from `start` on to an array's items, and the ones past its end to nothing.
+fn set_range(vm: mut Vm, this: Ref, start: i32, count: i32, items: Ref) ! Thrown {
+    let n = try vm.array_length(items)
+    if n > count {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Invalid inventory size ({n}); expected {count} or less")
+    }
+    for i in 0..count {
+        let item = if i < n { try vm.load_r(items, i) } else { NULL }
+        let s = try stack_or_none(vm, item)
+        put_in(mut vm, this, start + i, s)
+    }
+}
+
+//@ org/bukkit/inventory/Inventory.setContents([Lorg/bukkit/inventory/ItemStack;)V
+pub fn set_contents(vm: mut Vm, this: Ref, items: Ref) ! Thrown {
+    let size = try size_of(vm, this)
+    try set_range(mut vm, this, 0, size, items)
+}
+
+//@ org/bukkit/inventory/Inventory.setStorageContents([Lorg/bukkit/inventory/ItemStack;)V
+pub fn set_storage(vm: mut Vm, this: Ref, items: Ref) ! Thrown {
+    let n = try storage_of(vm, this)
+    try set_range(mut vm, this, 0, n, items)
+}
+
+// Putting items in and taking them out. Each looks at all the slots once, and writes those it changes.
+
+// The items a method was given, none of which may be null.
+fn given(vm: mut Vm, items: Ref, message: str) -> List<(Ref, Stack)> ! Thrown {
+    try need(mut vm, items, "items cannot be null")
+    var out: List<(Ref, Stack)> = []
+    for i in 0..try vm.array_length(items) {
+        let item = try vm.load_r(items, i)
+        try need(mut vm, item, message)
+        out.push((item, try stack_of(vm, item)))
+    }
+    return out
+}
+
+// A `HashMap` from each place in what was given to what's left of it.
+fn left_over(vm: mut Vm, all: List<(i32, Ref)>) -> Ref ! Thrown {
+    let out = new_table(mut vm, HASH_MAP, false)
+    for (at, item) in all {
+        let key = box_int(mut vm, at)
+        _ = try table_put(mut vm, out, key, item)
+    }
+    return out
+}
+
+// The amount of a given item that's left, which Bukkit says on the item itself.
+fn say_left(vm: mut Vm, item: Ref, s: Stack, left: i32) ! Thrown {
+    if left != s.count {
+        var now = s.copy()
+        now.count = left
+        vm.set_data(item, Data.Item(Box(now)))
+    }
+}
+
+/// Puts what it can of one item in slots, first where there's some already and then in empty ones,
+/// and gives how many are left.
+pub fn add_stack(vm: mut Vm, this: Ref, slots: mut List<Stack?>, s: Stack) -> i32 {
+    var left = s.count
+    let most = most_of(mut vm, s).min(vm.peek_i(this, MOST))
+    for empty_ones in [false, true] {
+        for i in 0..slots.len() {
+            if left <= 0 {
+                return 0
+            }
+            var had = 0
+            if let there = slots[i] {
+                if empty_ones or there.count >= most or not there.is_like(s) {
+                    continue
+                }
+                had = there.count
+            } else if not empty_ones {
+                continue
+            }
+            let more = left.min(most - had)
+            if more <= 0 {
+                continue
+            }
+            var now = s.copy()
+            now.count = had + more
+            left -= more
+            put_in(mut vm, this, i32.wrap(i), some(now.copy()))
+            slots[i] = some(now)
+        }
+    }
+    return left
+}
+
+//@ org/bukkit/inventory/Inventory.addItem([Lorg/bukkit/inventory/ItemStack;)Ljava/util/HashMap;
+pub fn add_item(vm: mut Vm, this: Ref, items: Ref) -> Ref ! Thrown {
+    let n = try storage_of(vm, this)
+    let all = try given(mut vm, items, "ItemStack cannot be null")
+    var slots = stacks_in(mut vm, this)
+    slots.truncate(usize.wrap(n))
+    var left: List<(i32, Ref)> = []
+    for (i, (item, s)) in all.enumerate() {
+        if s.is_empty() {
+            continue
+        }
+        let rest = add_stack(mut vm, this, mut slots, s)
+        // What went in is a copy, so only one that didn't all fit says how many are left.
+        if rest > 0 {
+            try say_left(mut vm, item, s, rest)
+            left.push((i32.wrap(i), item))
+        }
+    }
+    return try left_over(mut vm, left)
+}
+
+fn take(vm: mut Vm, this: Ref, items: Ref, among: i32) -> Ref ! Thrown {
+    let all = try given(mut vm, items, "ItemStack cannot be null")
+    var slots = stacks_in(mut vm, this)
+    slots.truncate(usize.wrap(among))
+    var left: List<(i32, Ref)> = []
+    for (at, (item, s)) in all.enumerate() {
+        var rest = s.count
+        for i in 0..slots.len() {
+            if rest <= 0 {
+                break
+            }
+            let there = slots[i].copy() ?? Stack()
+            if there.is_empty() or not there.is_like(s) {
+                continue
+            }
+            let less = rest.min(there.count)
+            rest -= less
+            var now = there
+            now.count -= less
+            let kept: Stack? = if now.count > 0 { some(now) } else { none }
+            put_in(mut vm, this, i32.wrap(i), kept)
+            slots[i] = kept
+        }
+        if rest > 0 {
+            try say_left(mut vm, item, s, rest)
+            left.push((i32.wrap(at), item))
+        }
+    }
+    return try left_over(mut vm, left)
+}
+
+//@ org/bukkit/inventory/Inventory.removeItem([Lorg/bukkit/inventory/ItemStack;)Ljava/util/HashMap;
+pub fn remove_item(vm: mut Vm, this: Ref, items: Ref) -> Ref ! Thrown {
+    let n = try storage_of(vm, this)
+    return try take(mut vm, this, items, n)
+}
+
+//@ org/bukkit/inventory/Inventory.removeItemAnySlot([Lorg/bukkit/inventory/ItemStack;)Ljava/util/HashMap;
+pub fn remove_item_anywhere(vm: mut Vm, this: Ref, items: Ref) -> Ref ! Thrown {
+    let n = try size_of(vm, this)
+    return try take(mut vm, this, items, n)
+}
+
+// Looking for items. One goes by its ID for a material, and by all it has and its amount for an item.
+
+fn material_id(vm: mut Vm, material: Ref) -> String ! Thrown {
+    try need(mut vm, material, "Material cannot be null")
+    return try key_text(vm, material)
+}
+
+// The storage slots with a material, with how many each has.
+fn with_material(vm: mut Vm, this: Ref, material: Ref) -> List<(i32, i32)> ! Thrown {
+    let n = usize.wrap(try storage_of(vm, this))
+    let id = try material_id(mut vm, material)
+    var out: List<(i32, i32)> = []
+    for (i, there) in stacks_in(mut vm, this).enumerate() {
+        if i < n {
+            let s = there.copy() ?? Stack()
+            if not s.is_empty() and s.id == id {
+                out.push((i32.wrap(i), s.count))
+            }
+        }
+    }
+    return out
+}
+
+// The storage slots with an item like this one, with how many each has.
+fn with_item(vm: mut Vm, this: Ref, item: Ref) -> List<(i32, i32)> ! Thrown {
+    let n = usize.wrap(try storage_of(vm, this))
+    if item == NULL {
+        return []
+    }
+    let wanted = try stack_of(vm, item)
+    var out: List<(i32, i32)> = []
+    for (i, there) in stacks_in(mut vm, this).enumerate() {
+        if i < n {
+            let s = there.copy() ?? Stack()
+            if not s.is_empty() and s.is_like(wanted) {
+                out.push((i32.wrap(i), s.count))
+            }
+        }
+    }
+    return out
+}
+
+// Those of them with just as many as this one.
+fn with_same(vm: mut Vm, this: Ref, item: Ref) -> List<i32> ! Thrown {
+    let count = if item == NULL { 0 } else { (try stack_of(vm, item)).count }
+    return (try with_item(mut vm, this, item)).filter(|p| p.1 == count).map(|p| p.0)
+}
+
+fn total(all: List<(i32, i32)>) -> i64 {
+    var n: i64 = 0
+    for (_, count) in all {
+        n += i64(count)
+    }
+    return n
+}
+
+//@ org/bukkit/inventory/Inventory.contains(Lorg/bukkit/Material;)Z
+pub fn contains_material(vm: mut Vm, this: Ref, material: Ref) -> bool ! Thrown {
+    return not (try with_material(mut vm, this, material)).is_empty()
+}
+
+//@ org/bukkit/inventory/Inventory.contains(Lorg/bukkit/Material;I)Z
+pub fn contains_materials(vm: mut Vm, this: Ref, material: Ref, amount: i32) -> bool ! Thrown {
+    let there = total(try with_material(mut vm, this, material))
+    return amount <= 0 or there >= i64(amount)
+}
+
+//@ org/bukkit/inventory/Inventory.contains(Lorg/bukkit/inventory/ItemStack;)Z
+pub fn contains_item(vm: mut Vm, this: Ref, item: Ref) -> bool ! Thrown {
+    return not (try with_same(mut vm, this, item)).is_empty()
+}
+
+//@ org/bukkit/inventory/Inventory.contains(Lorg/bukkit/inventory/ItemStack;I)Z
+pub fn contains_items(vm: mut Vm, this: Ref, item: Ref, amount: i32) -> bool ! Thrown {
+    let there = (try with_same(mut vm, this, item)).len()
+    return item != NULL and (amount <= 0 or there >= usize.wrap(amount))
+}
+
+//@ org/bukkit/inventory/Inventory.containsAtLeast(Lorg/bukkit/inventory/ItemStack;I)Z
+pub fn contains_at_least(vm: mut Vm, this: Ref, item: Ref, amount: i32) -> bool ! Thrown {
+    let there = total(try with_item(mut vm, this, item))
+    return item != NULL and (amount <= 0 or there >= i64(amount))
+}
+
+fn slot_map(vm: mut Vm, this: Ref, slots: List<i32>) -> Ref ! Thrown {
+    let out = new_table(mut vm, HASH_MAP, false)
+    for slot in slots {
+        let key = box_int(mut vm, slot)
+        let item = item_in(mut vm, this, slot)
+        _ = try table_put(mut vm, out, key, item)
+    }
+    return out
+}
+
+//@ org/bukkit/inventory/Inventory.all(Lorg/bukkit/Material;)Ljava/util/HashMap;
+pub fn all_material(vm: mut Vm, this: Ref, material: Ref) -> Ref ! Thrown {
+    let slots = (try with_material(mut vm, this, material)).map(|p| p.0)
+    return try slot_map(mut vm, this, slots)
+}
+
+//@ org/bukkit/inventory/Inventory.all(Lorg/bukkit/inventory/ItemStack;)Ljava/util/HashMap;
+pub fn all_items(vm: mut Vm, this: Ref, item: Ref) -> Ref ! Thrown {
+    let slots = try with_same(mut vm, this, item)
+    return try slot_map(mut vm, this, slots)
+}
+
+//@ org/bukkit/inventory/Inventory.first(Lorg/bukkit/Material;)I
+pub fn first_material(vm: mut Vm, this: Ref, material: Ref) -> i32 ! Thrown {
+    let all = try with_material(mut vm, this, material)
+    return if all.is_empty() { -1 } else { all[0].0 }
+}
+
+//@ org/bukkit/inventory/Inventory.first(Lorg/bukkit/inventory/ItemStack;)I
+pub fn first_item(vm: mut Vm, this: Ref, item: Ref) -> i32 ! Thrown {
+    let all = try with_same(mut vm, this, item)
+    return if all.is_empty() { -1 } else { all[0] }
+}
+
+//@ org/bukkit/inventory/Inventory.firstEmpty()I
+pub fn first_empty(vm: mut Vm, this: Ref) -> i32 ! Thrown {
+    let n = usize.wrap(try storage_of(vm, this))
+    let at = stacks_in(mut vm, this).position(|s| s == none) else return -1
+    return if at < n { i32.wrap(at) } else { -1 }
+}
+
+//@ org/bukkit/inventory/Inventory.isEmpty()Z
+pub fn is_empty(vm: mut Vm, this: Ref) -> bool ! Thrown {
+    try vm.not_null(this)
+    return stacks_in(mut vm, this).all(|s| s == none)
+}
+
+//@ org/bukkit/inventory/Inventory.remove(Lorg/bukkit/Material;)V
+pub fn remove_material(vm: mut Vm, this: Ref, material: Ref) ! Thrown {
+    for (slot, _) in try with_material(mut vm, this, material) {
+        put_in(mut vm, this, slot, none)
+    }
+}
+
+//@ org/bukkit/inventory/Inventory.remove(Lorg/bukkit/inventory/ItemStack;)V
+pub fn remove_like(vm: mut Vm, this: Ref, item: Ref) ! Thrown {
+    for slot in try with_same(mut vm, this, item) {
+        put_in(mut vm, this, slot, none)
+    }
+}
+
+//@ org/bukkit/inventory/Inventory.clear(I)V
+pub fn clear_slot(vm: mut Vm, this: Ref, slot: i32) ! Thrown {
+    try check_slot(vm, this, slot)
+    put_in(mut vm, this, slot, none)
+}
+
+//@ org/bukkit/inventory/Inventory.clear()V
+//@ org/bukkit/inventory/EntityEquipment.clear()V
+pub fn clear(vm: mut Vm, this: Ref) ! Thrown {
+    try vm.not_null(this)
+    for (i, s) in stacks_in(mut vm, this).enumerate() {
+        if s != none {
+            put_in(mut vm, this, i32.wrap(i), none)
+        }
+    }
+}
+
+// Whose it is.
+
+//@ org/bukkit/inventory/Inventory.getType()Lorg/bukkit/event/inventory/InventoryType;
+pub fn get_type(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, KIND_REF)
+}
+
+//@ org/bukkit/inventory/Inventory.getHolder()Lorg/bukkit/inventory/InventoryHolder;
+//@ org/bukkit/inventory/PlayerInventory.getHolder()Lorg/bukkit/entity/HumanEntity;
+pub fn get_holder(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, HOLDER)
+}
+
+//@ org/bukkit/inventory/Inventory.getHolder(Z)Lorg/bukkit/inventory/InventoryHolder;
+pub fn get_holder_as(vm: Vm, this: Ref, _snapshot: bool) -> Ref ! Thrown {
+    return try vm.get_r(this, HOLDER)
+}
+
+/// Null for one a plugin made.
+//@ org/bukkit/inventory/Inventory.getLocation()Lorg/bukkit/Location;
+pub fn get_location(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let owner = try vm.get_r(this, OWNER)
+    return match vm.peek_i(this, KIND) {
+        BLOCK => try block_location(mut vm, owner),
+        PLAYER | ENTITY => {
+            let who = Uuid { most: vm.peek_l(owner, 0), least: vm.peek_l(owner, 1) }
+            let e = vm.host.entity(who) else return NULL
+            location_at(mut vm, e.place)
+        },
+        _ => NULL,
+    }
+}
+
+/// Who has it open. A player always has their own.
+//@ org/bukkit/inventory/Inventory.getViewers()Ljava/util/List;
+pub fn get_viewers(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    let out = viewers_of(mut vm, this)
+    return vm.new_list(out)
+}
+
+pub fn viewers_of(vm: mut Vm, this: Ref) -> List<Ref> {
+    var out: List<Ref> = []
+    let kind = vm.peek_i(this, KIND)
+    if kind == PLAYER or kind == MENU {
+        out.push(vm.peek_r(this, OWNER))
+    }
+    if let bag = bag_of(vm, this) {
+        for who in vm.host.bags.viewers(bag) {
+            let player = player_ref(mut vm, who)
+            if not out.contains(player) {
+                out.push(player)
+            }
+        }
+    }
+    return out
+}
+
+// Going over it.
+
+fn new_iterator(vm: mut Vm, this: Ref, at: i32) -> Ref {
+    let o = vm.new_object(INVENTORY_ITERATOR)
+    vm.put_r(o, 0, this)
+    vm.put_i(o, 0, at)
+    // The slot it gave last.
+    vm.put_i(o, 1, -1)
+    return o
+}
+
+//@ org/bukkit/inventory/Inventory.iterator()Ljava/util/ListIterator;
+//@ org/bukkit/inventory/Inventory.iterator()Ljava/util/Iterator;
+pub fn iterator(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    return new_iterator(mut vm, this, 0)
+}
+
+//@ org/bukkit/inventory/Inventory.iterator(I)Ljava/util/ListIterator;
+pub fn iterator_from(vm: mut Vm, this: Ref, at: i32) -> Ref ! Thrown {
+    let size = try size_of(vm, this)
+    return new_iterator(mut vm, this, if at < 0 { at + size + 1 } else { at })
+}
+
+//@ org/bukkit/craftbukkit/inventory/InventoryIterator.hasNext()Z
+pub fn has_next(vm: Vm, this: Ref) -> bool ! Thrown {
+    return (try vm.get_i(this, 0)) < (try size_of(vm, vm.peek_r(this, 0)))
+}
+
+fn step(vm: mut Vm, this: Ref, slot: i32, after: i32) -> Ref ! Thrown {
+    let inventory = try vm.get_r(this, 0)
+    let size = try size_of(vm, inventory)
+    if slot < 0 or slot >= size {
+        fail Thrown.Ex(vm.new_object(NO_SUCH_ELEMENT_EXCEPTION))
+    }
+    vm.put_i(this, 0, after)
+    vm.put_i(this, 1, slot)
+    return item_in(mut vm, inventory, slot)
+}
+
+//@ org/bukkit/craftbukkit/inventory/InventoryIterator.next()Ljava/lang/Object;
+//@ org/bukkit/craftbukkit/inventory/InventoryIterator.next()Lorg/bukkit/inventory/ItemStack;
+pub fn next(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let at = try vm.get_i(this, 0)
+    return try step(mut vm, this, at, at + 1)
+}
+
+//@ org/bukkit/craftbukkit/inventory/InventoryIterator.hasPrevious()Z
+pub fn has_previous(vm: Vm, this: Ref) -> bool ! Thrown {
+    return (try vm.get_i(this, 0)) > 0
+}
+
+//@ org/bukkit/craftbukkit/inventory/InventoryIterator.previous()Ljava/lang/Object;
+//@ org/bukkit/craftbukkit/inventory/InventoryIterator.previous()Lorg/bukkit/inventory/ItemStack;
+pub fn previous(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let at = (try vm.get_i(this, 0)) - 1
+    return try step(mut vm, this, at, at)
+}
+
+//@ org/bukkit/craftbukkit/inventory/InventoryIterator.nextIndex()I
+pub fn next_index(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return try vm.get_i(this, 0)
+}
+
+//@ org/bukkit/craftbukkit/inventory/InventoryIterator.previousIndex()I
+pub fn previous_index(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return (try vm.get_i(this, 0)) - 1
+}
+
+//@ org/bukkit/craftbukkit/inventory/InventoryIterator.set(Ljava/lang/Object;)V
+//@ org/bukkit/craftbukkit/inventory/InventoryIterator.set(Lorg/bukkit/inventory/ItemStack;)V
+pub fn iterator_set(vm: mut Vm, this: Ref, item: Ref) ! Thrown {
+    let slot = try vm.get_i(this, 1)
+    if slot < 0 {
+        fail vm.raise(ILLEGAL_STATE_EXCEPTION, "No current item!")
+    }
+    let inventory = vm.peek_r(this, 0)
+    try set_item(mut vm, inventory, slot, item)
+}
+
+//@ org/bukkit/craftbukkit/inventory/InventoryIterator.remove()V
+pub fn iterator_remove(vm: mut Vm, _this: Ref) ! Thrown {
+    fail vm.raise(UNSUPPORTED_OPERATION_EXCEPTION, "Can't change the size of an inventory!")
+}
+
+//@ org/bukkit/craftbukkit/inventory/InventoryIterator.add(Ljava/lang/Object;)V
+//@ org/bukkit/craftbukkit/inventory/InventoryIterator.add(Lorg/bukkit/inventory/ItemStack;)V
+pub fn iterator_add(vm: mut Vm, _this: Ref, _item: Ref) ! Thrown {
+    fail vm.raise(UNSUPPORTED_OPERATION_EXCEPTION, "Can't change the size of an inventory!")
+}
+
+/// Two objects for one inventory are the same one, as Paper gives a new one each time too.
+//@ org/bukkit/craftbukkit/inventory/CraftInventory.equals(Ljava/lang/Object;)Z
+pub fn equals(vm: Vm, this: Ref, other: Ref) -> bool ! Thrown {
+    try vm.not_null(this)
+    if this == other {
+        return true
+    }
+    if not vm.is_a(other, CRAFT_INVENTORY) or vm.peek_i(this, KIND) == CUSTOM {
+        return false
+    }
+    let a = bag_of(vm, this) else return false
+    let b = bag_of(vm, other) else return false
+    return a == b and vm.peek_l(this, NUMBER) == vm.peek_l(other, NUMBER) and vm.peek_i(this, START) == vm.peek_i(other, START)
+}
+
+//@ org/bukkit/craftbukkit/inventory/CraftInventory.hashCode()I
+pub fn hash_code(vm: Vm, this: Ref) -> i32 ! Thrown {
+    try vm.not_null(this)
+    if vm.peek_i(this, KIND) == CUSTOM {
+        return i32.wrap(this.id) * 31 + 7
+    }
+    let owner = vm.peek_r(this, OWNER)
+    if vm.peek_i(this, KIND) == BLOCK {
+        return (vm.peek_i(owner, 0) * 31 + vm.peek_i(owner, 1)) * 31 + vm.peek_i(owner, 2)
+    }
+    return i32.wrap(vm.peek_l(owner, 0) ^ vm.peek_l(owner, 1)) + vm.peek_i(this, KIND)
+}
+
+// A player's.
+
+fn held_slot(vm: Vm, this: Ref) -> i32 {
+    let owner = vm.peek_r(this, OWNER)
+    return vm.host.bags.hand(Uuid { most: vm.peek_l(owner, 0), least: vm.peek_l(owner, 1) })
+}
+
+// The slot of a player's inventory an `EquipmentSlot` is.
+fn slot_for(vm: mut Vm, this: Ref, slot: Ref) -> i32 ! Thrown {
+    try need(mut vm, slot, "slot must not be null")
+    let name = try slot_name(vm, slot)
+    return match name {
+        "mainhand" => held_slot(vm, this),
+        "offhand" => OFF_HAND,
+        "feet" => 36,
+        "legs" => 37,
+        "chest" => 38,
+        "head" => 39,
+        "body" => 41,
+        _ => 42,
+    }
+}
+
+// An item that's in a slot of the player's, which is air for none.
+fn worn(vm: mut Vm, this: Ref, slot: i32) -> Ref ! Thrown {
+    try vm.not_null(this)
+    let item = item_in(mut vm, this, slot)
+    return if item == NULL { new_item(mut vm, Stack()) } else { item }
+}
+
+fn wear(vm: mut Vm, this: Ref, slot: i32, item: Ref) ! Thrown {
+    try vm.not_null(this)
+    let s = try stack_or_none(vm, item)
+    put_in(mut vm, this, slot, s)
+}
+
+//@ org/bukkit/inventory/PlayerInventory.getItem(Lorg/bukkit/inventory/EquipmentSlot;)Lorg/bukkit/inventory/ItemStack;
+pub fn get_worn(vm: mut Vm, this: Ref, slot: Ref) -> Ref ! Thrown {
+    let at = try slot_for(mut vm, this, slot)
+    return try worn(mut vm, this, at)
+}
+
+//@ org/bukkit/inventory/PlayerInventory.setItem(Lorg/bukkit/inventory/EquipmentSlot;Lorg/bukkit/inventory/ItemStack;)V
+pub fn set_worn(vm: mut Vm, this: Ref, slot: Ref, item: Ref) ! Thrown {
+    let at = try slot_for(mut vm, this, slot)
+    try wear(mut vm, this, at, item)
+}
+
+//@ org/bukkit/inventory/PlayerInventory.getItemInMainHand()Lorg/bukkit/inventory/ItemStack;
+//@ org/bukkit/inventory/PlayerInventory.getItemInHand()Lorg/bukkit/inventory/ItemStack;
+pub fn get_main_hand(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    let at = held_slot(vm, this)
+    return try worn(mut vm, this, at)
+}
+
+//@ org/bukkit/inventory/PlayerInventory.setItemInMainHand(Lorg/bukkit/inventory/ItemStack;)V
+//@ org/bukkit/inventory/PlayerInventory.setItemInHand(Lorg/bukkit/inventory/ItemStack;)V
+pub fn set_main_hand(vm: mut Vm, this: Ref, item: Ref) ! Thrown {
+    try vm.not_null(this)
+    let at = held_slot(vm, this)
+    try wear(mut vm, this, at, item)
+}
+
+//@ org/bukkit/inventory/PlayerInventory.getItemInOffHand()Lorg/bukkit/inventory/ItemStack;
+pub fn get_off_hand(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    return try worn(mut vm, this, OFF_HAND)
+}
+
+//@ org/bukkit/inventory/PlayerInventory.setItemInOffHand(Lorg/bukkit/inventory/ItemStack;)V
+pub fn set_off_hand(vm: mut Vm, this: Ref, item: Ref) ! Thrown {
+    try wear(mut vm, this, OFF_HAND, item)
+}
+
+//@ org/bukkit/inventory/PlayerInventory.getBoots()Lorg/bukkit/inventory/ItemStack;
+pub fn get_boots(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    return try worn(mut vm, this, 36)
+}
+
+//@ org/bukkit/inventory/PlayerInventory.getLeggings()Lorg/bukkit/inventory/ItemStack;
+pub fn get_leggings(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    return try worn(mut vm, this, 37)
+}
+
+//@ org/bukkit/inventory/PlayerInventory.getChestplate()Lorg/bukkit/inventory/ItemStack;
+pub fn get_chestplate(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    return try worn(mut vm, this, 38)
+}
+
+//@ org/bukkit/inventory/PlayerInventory.getHelmet()Lorg/bukkit/inventory/ItemStack;
+pub fn get_helmet(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    return try worn(mut vm, this, 39)
+}
+
+//@ org/bukkit/inventory/PlayerInventory.setBoots(Lorg/bukkit/inventory/ItemStack;)V
+pub fn set_boots(vm: mut Vm, this: Ref, item: Ref) ! Thrown {
+    try wear(mut vm, this, 36, item)
+}
+
+//@ org/bukkit/inventory/PlayerInventory.setLeggings(Lorg/bukkit/inventory/ItemStack;)V
+pub fn set_leggings(vm: mut Vm, this: Ref, item: Ref) ! Thrown {
+    try wear(mut vm, this, 37, item)
+}
+
+//@ org/bukkit/inventory/PlayerInventory.setChestplate(Lorg/bukkit/inventory/ItemStack;)V
+pub fn set_chestplate(vm: mut Vm, this: Ref, item: Ref) ! Thrown {
+    try wear(mut vm, this, 38, item)
+}
+
+//@ org/bukkit/inventory/PlayerInventory.setHelmet(Lorg/bukkit/inventory/ItemStack;)V
+pub fn set_helmet(vm: mut Vm, this: Ref, item: Ref) ! Thrown {
+    try wear(mut vm, this, 39, item)
+}
+
+fn part_of(vm: mut Vm, this: Ref, start: usize, end: usize) -> Ref ! Thrown {
+    try vm.not_null(this)
+    let all = items_in(mut vm, this)
+    return item_array(mut vm, all[start..end].copy())
+}
+
+//@ org/bukkit/inventory/PlayerInventory.getArmorContents()[Lorg/bukkit/inventory/ItemStack;
+pub fn get_armor(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    return try part_of(mut vm, this, 36, 40)
+}
+
+//@ org/bukkit/inventory/PlayerInventory.setArmorContents([Lorg/bukkit/inventory/ItemStack;)V
+pub fn set_armor(vm: mut Vm, this: Ref, items: Ref) ! Thrown {
+    try need(mut vm, items, "items cannot be null")
+    try set_range(mut vm, this, 36, 4, items)
+}
+
+//@ org/bukkit/inventory/PlayerInventory.getExtraContents()[Lorg/bukkit/inventory/ItemStack;
+pub fn get_extra(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    return try part_of(mut vm, this, 40, 43)
+}
+
+//@ org/bukkit/inventory/PlayerInventory.setExtraContents([Lorg/bukkit/inventory/ItemStack;)V
+pub fn set_extra(vm: mut Vm, this: Ref, items: Ref) ! Thrown {
+    try need(mut vm, items, "items cannot be null")
+    try set_range(mut vm, this, 40, 3, items)
+}
+
+//@ org/bukkit/inventory/PlayerInventory.getHeldItemSlot()I
+pub fn get_held_slot(vm: Vm, this: Ref) -> i32 ! Thrown {
+    try vm.not_null(this)
+    return held_slot(vm, this)
+}
+
+//@ org/bukkit/inventory/PlayerInventory.setHeldItemSlot(I)V
+pub fn set_held_slot(vm: mut Vm, this: Ref, slot: i32) ! Thrown {
+    let owner = try vm.get_r(this, OWNER)
+    if slot < 0 or slot > 8 {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Slot ({slot}) is not between 0 and 8 (inclusive)")
+    }
+    let who = Uuid { most: vm.peek_l(owner, 0), least: vm.peek_l(owner, 1) }
+    vm.host.bags.set_hand(who, slot)
+}
+
+// The inventories of blocks that have a name for each slot. What a slot is of comes after its `=`.
+
+//@ org/bukkit/inventory/FurnaceInventory.isFuel(Lorg/bukkit/inventory/ItemStack;)Z
+pub fn is_fuel_here(vm: mut Vm, this: Ref, item: Ref) -> bool ! Thrown {
+    try vm.not_null(this)
+    if item == NULL {
+        return false
+    }
+    let s = try stack_of(vm, item)
+    let material = material_ref(mut vm, s.id)
+    return material != NULL and try is_fuel(vm, material)
+}
+
+//@ org/bukkit/inventory/FurnaceInventory.getSmelting()Lorg/bukkit/inventory/ItemStack; = 0
+//@ org/bukkit/inventory/FurnaceInventory.getFuel()Lorg/bukkit/inventory/ItemStack; = 1
+//@ org/bukkit/inventory/FurnaceInventory.getResult()Lorg/bukkit/inventory/ItemStack; = 2
+//@ org/bukkit/inventory/BrewerInventory.getIngredient()Lorg/bukkit/inventory/ItemStack; = 3
+//@ org/bukkit/inventory/BrewerInventory.getFuel()Lorg/bukkit/inventory/ItemStack; = 4
+//@ org/bukkit/inventory/AnvilInventory.getFirstItem()Lorg/bukkit/inventory/ItemStack; = 0
+//@ org/bukkit/inventory/AnvilInventory.getSecondItem()Lorg/bukkit/inventory/ItemStack; = 1
+//@ org/bukkit/inventory/AnvilInventory.getResult()Lorg/bukkit/inventory/ItemStack; = 2
+//@ org/bukkit/inventory/GrindstoneInventory.getUpperItem()Lorg/bukkit/inventory/ItemStack; = 0
+//@ org/bukkit/inventory/GrindstoneInventory.getLowerItem()Lorg/bukkit/inventory/ItemStack; = 1
+//@ org/bukkit/inventory/GrindstoneInventory.getResult()Lorg/bukkit/inventory/ItemStack; = 2
+//@ org/bukkit/inventory/SmithingInventory.getInputTemplate()Lorg/bukkit/inventory/ItemStack; = 0
+//@ org/bukkit/inventory/SmithingInventory.getInputEquipment()Lorg/bukkit/inventory/ItemStack; = 1
+//@ org/bukkit/inventory/SmithingInventory.getInputMineral()Lorg/bukkit/inventory/ItemStack; = 2
+//@ org/bukkit/inventory/SmithingInventory.getResult()Lorg/bukkit/inventory/ItemStack; = 3
+//@ org/bukkit/inventory/EnchantingInventory.getItem()Lorg/bukkit/inventory/ItemStack; = 0
+//@ org/bukkit/inventory/EnchantingInventory.getSecondary()Lorg/bukkit/inventory/ItemStack; = 1
+//@ org/bukkit/inventory/BeaconInventory.getItem()Lorg/bukkit/inventory/ItemStack; = 0
+//@ org/bukkit/inventory/CartographyInventory.getResult()Lorg/bukkit/inventory/ItemStack; = 2
+//@ org/bukkit/inventory/LecternInventory.getBook()Lorg/bukkit/inventory/ItemStack; = 0
+//@ org/bukkit/inventory/JukeboxInventory.getRecord()Lorg/bukkit/inventory/ItemStack; = 0
+//@ org/bukkit/inventory/StonecutterInventory.getInputItem()Lorg/bukkit/inventory/ItemStack; = 0
+//@ org/bukkit/inventory/StonecutterInventory.getResult()Lorg/bukkit/inventory/ItemStack; = 1
+//@ org/bukkit/inventory/CraftingInventory.getResult()Lorg/bukkit/inventory/ItemStack; = 0
+//@ org/bukkit/inventory/SaddledMountInventory.getSaddle()Lorg/bukkit/inventory/ItemStack; = 0
+//@ org/bukkit/inventory/ArmoredMountInventory.getArmor()Lorg/bukkit/inventory/ItemStack; = 1
+//@ org/bukkit/inventory/LlamaInventory.getDecor()Lorg/bukkit/inventory/ItemStack; = 1
+pub fn named_slot(vm: mut Vm, which: str, this: Ref) -> Ref ! Thrown {
+    return try get_item(mut vm, this, i32.parse(String(which)) ?? 0)
+}
+
+//@ org/bukkit/inventory/FurnaceInventory.setSmelting(Lorg/bukkit/inventory/ItemStack;)V = 0
+//@ org/bukkit/inventory/FurnaceInventory.setFuel(Lorg/bukkit/inventory/ItemStack;)V = 1
+//@ org/bukkit/inventory/FurnaceInventory.setResult(Lorg/bukkit/inventory/ItemStack;)V = 2
+//@ org/bukkit/inventory/BrewerInventory.setIngredient(Lorg/bukkit/inventory/ItemStack;)V = 3
+//@ org/bukkit/inventory/BrewerInventory.setFuel(Lorg/bukkit/inventory/ItemStack;)V = 4
+//@ org/bukkit/inventory/AnvilInventory.setFirstItem(Lorg/bukkit/inventory/ItemStack;)V = 0
+//@ org/bukkit/inventory/AnvilInventory.setSecondItem(Lorg/bukkit/inventory/ItemStack;)V = 1
+//@ org/bukkit/inventory/AnvilInventory.setResult(Lorg/bukkit/inventory/ItemStack;)V = 2
+//@ org/bukkit/inventory/GrindstoneInventory.setUpperItem(Lorg/bukkit/inventory/ItemStack;)V = 0
+//@ org/bukkit/inventory/GrindstoneInventory.setLowerItem(Lorg/bukkit/inventory/ItemStack;)V = 1
+//@ org/bukkit/inventory/GrindstoneInventory.setResult(Lorg/bukkit/inventory/ItemStack;)V = 2
+//@ org/bukkit/inventory/SmithingInventory.setInputTemplate(Lorg/bukkit/inventory/ItemStack;)V = 0
+//@ org/bukkit/inventory/SmithingInventory.setInputEquipment(Lorg/bukkit/inventory/ItemStack;)V = 1
+//@ org/bukkit/inventory/SmithingInventory.setInputMineral(Lorg/bukkit/inventory/ItemStack;)V = 2
+//@ org/bukkit/inventory/SmithingInventory.setResult(Lorg/bukkit/inventory/ItemStack;)V = 3
+//@ org/bukkit/inventory/EnchantingInventory.setItem(Lorg/bukkit/inventory/ItemStack;)V = 0
+//@ org/bukkit/inventory/EnchantingInventory.setSecondary(Lorg/bukkit/inventory/ItemStack;)V = 1
+//@ org/bukkit/inventory/BeaconInventory.setItem(Lorg/bukkit/inventory/ItemStack;)V = 0
+//@ org/bukkit/inventory/CartographyInventory.setResult(Lorg/bukkit/inventory/ItemStack;)V = 2
+//@ org/bukkit/inventory/LecternInventory.setBook(Lorg/bukkit/inventory/ItemStack;)V = 0
+//@ org/bukkit/inventory/JukeboxInventory.setRecord(Lorg/bukkit/inventory/ItemStack;)V = 0
+//@ org/bukkit/inventory/StonecutterInventory.setInputItem(Lorg/bukkit/inventory/ItemStack;)V = 0
+//@ org/bukkit/inventory/StonecutterInventory.setResult(Lorg/bukkit/inventory/ItemStack;)V = 1
+//@ org/bukkit/inventory/CraftingInventory.setResult(Lorg/bukkit/inventory/ItemStack;)V = 0
+//@ org/bukkit/inventory/SaddledMountInventory.setSaddle(Lorg/bukkit/inventory/ItemStack;)V = 0
+//@ org/bukkit/inventory/ArmoredMountInventory.setArmor(Lorg/bukkit/inventory/ItemStack;)V = 1
+//@ org/bukkit/inventory/LlamaInventory.setDecor(Lorg/bukkit/inventory/ItemStack;)V = 1
+pub fn set_named_slot(vm: mut Vm, which: str, this: Ref, item: Ref) ! Thrown {
+    try set_item(mut vm, this, i32.parse(String(which)) ?? 0, item)
+}
+
+/// The grid, without the result.
+//@ org/bukkit/inventory/CraftingInventory.getMatrix()[Lorg/bukkit/inventory/ItemStack;
+pub fn get_matrix(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let n = usize.wrap(try size_of(vm, this))
+    return try part_of(mut vm, this, 1, n.max(1))
+}
+
+//@ org/bukkit/inventory/CraftingInventory.setMatrix([Lorg/bukkit/inventory/ItemStack;)V
+pub fn set_matrix(vm: mut Vm, this: Ref, items: Ref) ! Thrown {
+    let n = try size_of(vm, this)
+    try set_range(mut vm, this, 1, n - 1, items)
+}

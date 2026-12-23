@@ -123,12 +123,14 @@ fn synced_source(stage: str, version: str, block: str = "[]", channel: str = "1u
 // version hears and the second doesn't, or the other way round, and a greeting for each player
 // @GREET@ names. @RECORD@ is the count's record version; the new version's migration marks a
 // count the old one stored. Every version but the first logs each login, `LOGIN`. Each has a
-// management RPC method named and answering with its word, registered before `last` loads.
+// management RPC method named and answering with its word, and sets a registration slot to its own
+// @SLOT@, before `last` loads.
 const KEEPER: str = #"
 import calcite.{AbiError, FILE_OP_WRITE, GlobalCtx, LOG_LEVEL_INFO, @NET@PROTOCOL_STATE_PLAY, RegionCtx}
 import calcite.attrs.{Owner, command, io, migrate, on, on_reload, override, plugin, rpc_method, save, session}
 import calcite.kit.{Event, IoResult, Part, Text}
 import std.nbt.{Tag}
+import std.registration
 
 @plugin(id: "keeper", version: "@VERSION@")
 pub struct Keeper {
@@ -147,7 +149,24 @@ pub struct Keeper {
     said: Said
     obsolete: ObsoleteWrite
     kept: KeptWrite
+    slotted: Slotted
+    slot: Slot
     last: @LAST@
+}
+
+pub struct Slotted {}
+
+impl Part for Slotted {
+    fn part_load(ctx: GlobalCtx) ! AbiError {
+        _ = ctx
+        if not registration.set(7, @SLOT@) { fail AbiError { code: -8 } }
+    }
+}
+
+@command("keeper-slot")
+pub fn slot(ctx: GlobalCtx) -> Text {
+    _ = ctx
+    return Text.plain("slot: {registration.get(7) ?? 0}!")
 }
 
 // Answers with the version's word.
@@ -430,7 +449,8 @@ fn source(word: str, version: str, stored: str, last: str) -> String {
     let net = if first { "" } else { "NetCtx, " }
     let part = if first { "" } else { "\n    login: Login" }
     let login = if first { "" } else { LOGIN }
-    return String(KEEPER).replace("@LOGIN@", login).replace("@NET@", net).replace("@LOGIN_PART@", part).replace("@WORD@", word).replace("@VERSION@", version).replace("@RECORD@", stored).replace("@EVENT@", event).replace("@GREET@", greet).replace("@LAST@", last)
+    let slot = if first { "77" } else if word == "v2" { "78" } else { "79" }
+    return String(KEEPER).replace("@LOGIN@", login).replace("@NET@", net).replace("@LOGIN_PART@", part).replace("@WORD@", word).replace("@VERSION@", version).replace("@RECORD@", stored).replace("@EVENT@", event).replace("@GREET@", greet).replace("@LAST@", last).replace("@SLOT@", slot)
 }
 
 fn manifest(version: str, api: str, synced: bool = false) -> String {
@@ -581,6 +601,12 @@ fn tally(rig: mut Rig, at: usize, want: str) -> i32 {
     return n
 }
 
+// The registration slot the version that runs set as it loaded.
+fn holds_slot(rig: mut Rig, want: i32) {
+    let got = answer(mut rig, "keeper-slot")
+    assert(got.contains("slot: {want}!"), "expected slot {want}, got {got}")
+}
+
 // Which of the two events the server builds for the plugins: one only while a plugin that runs
 // hears it. Logins, a net event, are heard with tick starts, by every version but the first.
 fn hears(rig: Rig, autosave: bool, tick_start: bool) {
@@ -610,6 +636,7 @@ fn reload_notices(rig: mut Rig) -> List<Notice> {
         for notice in d.host.take_notices() {
             match notice {
                 Notice.MoreFaults(_, _) => out.push(notice.copy()),
+                Notice.BadMiningRadius(_) => out.push(notice.copy()),
                 Notice.Reloaded(_, _, _, _, _) => out.push(notice.copy()),
                 Notice.NotReloaded(_, _, _) => out.push(notice.copy()),
                 _ => {},
@@ -751,7 +778,8 @@ fn loose_reload(boot: VanillaBoot, dir: String, fixtures: String) {
     let config = join(config_dir, "config.toml")
     write_text(config.copy(), String("n = 1\n"))!
     // Never disabled for its faults, so those it has past the first few are only counted.
-    write_text(join(join(home.copy(), "plugins"), "capabilities.toml"), "[plugins.{ID}]\nfault-limit = 0\n")!
+    let policy = join(join(home.copy(), "plugins"), "capabilities.toml")
+    write_text(policy.copy(), "[plugins.{ID}]\nfault-limit = 0\n")!
     var rig = server(boot, home, "native")
     let version = "{rig.server.driver.value!.host.plugins[0].manifest.version}"
     assert(version == "1.0.0", "the loose library's initial version: {version}")
@@ -765,7 +793,18 @@ fn loose_reload(boot: VanillaBoot, dir: String, fixtures: String) {
     assert(told.len() == 2 and told[0] == Notice.MoreFaults(String(ID), 3), "the old version's faults went with it: {told}")
     reloaded([told[1].copy()], "1.0.0", "1.0.0", "native")
     assert(rig.server.driver.value!.host.plugins[0].guard.faults == 0, "the new version has the old one's faults")
-    for _ in 1..MOST_NATIVE_RELOADS {
+    // Each reload reads the operator's mining radius again. One out of range is told of and leaves
+    // the default, and the plugin reloads.
+    write_text(policy.copy(), "[plugins.{ID}]\nfault-limit = 0\nmining-origin-radius = 48\n")!
+    reloaded(reload_loose(mut rig), "1.0.0", "1.0.0", "native")
+    assert(rig.server.driver.value!.host.plugins[0].mining_radius == 48, "a reload's mining radius")
+    write_text(policy.copy(), "[plugins.{ID}]\nfault-limit = 0\nmining-origin-radius = 65\n")!
+    let warned = reload_loose(mut rig)
+    assert(warned.len() == 2 and warned[0] == Notice.BadMiningRadius(String(ID)), "a radius out of range: {warned}")
+    reloaded([warned[1].copy()], "1.0.0", "1.0.0", "native")
+    assert(rig.server.driver.value!.host.plugins[0].mining_radius == 16, "a radius out of range leaves the default")
+    write_text(policy, "[plugins.{ID}]\nfault-limit = 0\n")!
+    for _ in 3..MOST_NATIVE_RELOADS {
         reloaded(reload_loose(mut rig), "1.0.0", "1.0.0", "native")
     }
     not_reloaded(reload_loose(mut rig), Problem.ReloadLimit(MOST_NATIVE_RELOADS))
@@ -944,16 +983,18 @@ fn live(boot: VanillaBoot, dir: String, fixtures: String, runtime: str) {
     assert(answer(mut rig, "keeper-unafk").contains("afk cleared"))
     assert(answer(mut rig, "keeper-prefix").contains("prefix: [Rank] !"))
     _ = answer(mut rig, "keeper-afk")
+    holds_slot(mut rig, 77)
     let first = claim(rig)
     hears(rig, true, false)
     runs_method(mut rig, "v1")
 
     // A version whose load fails after it changed the count and the session the host keeps,
     // started a file write and registered its RPC method: the old one runs on with its count,
-    // session, command, claim, events and method, and the write never happens.
+    // session, command, slot, claim, events and method, and the write never happens.
     put(join(stages.copy(), "broken"), plugins.copy(), runtime, mut moved)
     not_reloaded(reload(mut rig, "plugin reload keeper"), Problem.OnLoad(-7))
     assert(answer(mut rig, "keeper-prefix").contains("prefix: [AFK] [Rank] !"))
+    holds_slot(mut rig, 77)
     _ = tally(mut rig, alex, "v1 2 from - migrated 0 ticks 0")
     assert(claim(rig) == first, "the failed load moved the claim")
     hears(rig, true, false)
@@ -965,6 +1006,7 @@ fn live(boot: VanillaBoot, dir: String, fixtures: String, runtime: str) {
     // can: it doesn't take over, and the same is put back.
     put(join(stages.copy(), "grown"), plugins.copy(), runtime, mut moved)
     not_reloaded(reload(mut rig, "plugin reload keeper"), Problem.ReloadRegistries)
+    holds_slot(mut rig, 77)
     _ = tally(mut rig, alex, "v1 3 from - migrated 0 ticks 0")
     assert(claim(rig) == first, "the refused load moved the claim")
     hears(rig, true, false)
@@ -988,6 +1030,7 @@ fn live(boot: VanillaBoot, dir: String, fixtures: String, runtime: str) {
     let before = rig.server.driver.value!.host.rows()[0].total().calls
     reloaded(reload(mut rig, "plugin reload all"), "1.0.0", "2.0.0", runtime)
     assert(answer(mut rig, "keeper-prefix").contains("prefix: [Rank] !"))
+    holds_slot(mut rig, 78)
     assert(not rig.clients[alex].closed and "{rig.server.driver.value!.host.plugins[0].manifest.version}" == "2.0.0")
     // The new version's row goes on from the old one's, its `on_reload` a call of its own.
     let rows = rig.server.driver.value!.host.rows()

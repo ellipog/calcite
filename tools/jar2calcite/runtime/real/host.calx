@@ -1,10 +1,11 @@
 module jrt.host
 
-import calcite.{AbiError, AsyncOp, BlockPos, Entity, EntitySnapshot, ExperienceStatus, HEIGHTMAP_MOTION_BLOCKING, LOG_LEVEL_ERROR, LOG_LEVEL_INFO, LOG_LEVEL_WARN, Location, PERMISSION_DEFAULT_EVERYONE, PERMISSION_DEFAULT_NOBODY, PERMISSION_DEFAULT_NOT_OP, PERMISSION_DEFAULT_OP_LEVEL_1, Player, RegistryEntry, STATUS_NOT_FOUND, STATUS_DENIED, STATUS_STALE_HANDLE, ServerCtx, Vec3, World, Abilities as ServerAbilities, Uuid as ServerUuid}
+import calcite.{AbiError, AsyncOp, BlockPos, CAP_DATA_FOLDER, Entity, EntitySnapshot, ExperienceStatus, HEIGHTMAP_MOTION_BLOCKING, LOG_LEVEL_ERROR, LOG_LEVEL_INFO, LOG_LEVEL_WARN, Location, PERMISSION_DEFAULT_EVERYONE, PERMISSION_DEFAULT_NOBODY, PERMISSION_DEFAULT_NOT_OP, PERMISSION_DEFAULT_OP_LEVEL_1, Player, RegistryEntry, STATUS_NOT_FOUND, STATUS_DENIED, STATUS_STALE_HANDLE, ServerCtx, Vec3, World, Abilities as ServerAbilities, Uuid as ServerUuid}
 import calcite.abi
 import calcite.kit.{IoResult, Request, arg_spec, command_spec, to_bytes}
+import jrt.bag_host.{BagHost}
 import jrt.outside.{Abilities, Border, CommandSpec, EntityInfo, Experience, FileError, FileInfo, Granted, Place, TitleTimes, Uuid, WorldInfo}
-import jrt.waits.{HttpAnswer, HttpAsk, HttpFailure, HttpHeader, HttpResult, Journal}
+import jrt.waits.{HttpAnswer, HttpAsk, HttpFailure, HttpHeader, HttpResult}
 import jrt.wire.{component_bytes}
 import std.nbt.{Tag}
 
@@ -32,9 +33,11 @@ struct Going {
 }
 
 pub struct Host {
-    pub journal: Journal = Journal()
-    /// The name of the plugin's folder in `plugins/`.
-    pub folder: String = ""
+    /// Inventories, menus and items.
+    pub bags: BagHost = BagHost()
+    /// The names of the folders in `plugins/` the plugins in this one have. The server gives the paths in
+    /// the only one as they are, and where there are more, each after its folder's name.
+    pub folders: List<String> = []
     /// Where the server's folder is, to the plugin. It's a made-up place, as Calcite doesn't say where
     /// it runs, but a path in it is the same one the plugin's data folder has.
     root: String = "/server"
@@ -49,6 +52,7 @@ pub struct Host {
     leaving: Uuid? = none
     /// The block a player is placing, which isn't in the world yet, and Bukkit says it is.
     placing: (String, (i32, i32, i32), String)? = none
+    /// How often it has done something, so no two random numbers of one tick are the same.
     made: usize = 0
     clock: i64 = 0
     worlds: List<(u64, WorldInfo)> = []
@@ -81,12 +85,14 @@ impl Host {
         if let ok(now) = self.ctx().server_now_millis() {
             self.clock = now
         }
+        self.lend_bags()
         if loading {
             return
         }
         let ok(all) = self.ctx().server_worlds() else return
         // Their names don't change, so only a list that isn't the same is read.
         if all.map(|w| w.world) == self.worlds.map(|w| w.0) {
+            self.lend_bags()
             return
         }
         var worlds: List<(u64, WorldInfo)> = []
@@ -96,6 +102,12 @@ impl Host {
             }
         }
         self.worlds = worlds
+        self.lend_bags()
+    }
+
+    // What the part with the inventories needs of a call.
+    fn lend_bags(mut self) {
+        self.bags.begin(self.token, self.worlds.map(|w| (w.0, w.1.id.copy())))
     }
 
     pub fn answer_console(mut self) {
@@ -154,6 +166,11 @@ impl Host {
         return if let ok(name) = self.ctx().block_state_name(state) { name } else { "minecraft:air" }
     }
 
+    /// The player whose handle is `raw`.
+    pub fn player_with(self, raw: u64) -> Uuid? {
+        return self.uuid_of(Player { raw: raw })
+    }
+
     pub fn uuid_of(self, p: Player) -> Uuid? {
         return if let ok(id) = self.ctx().player_uuid(p) { some(ours(id)) } else { none }
     }
@@ -202,20 +219,16 @@ impl Host {
     // The log, the clock and chance.
 
     pub fn log(mut self, level: str, text: String) {
-        if self.journal.again("log {level} {text}") {
-            return
-        }
         let kind = match level {
             "ERROR" => LOG_LEVEL_ERROR,
             "WARN" => LOG_LEVEL_WARN,
             _ => LOG_LEVEL_INFO,
         }
-        // The server writes the plugin's name first itself.
-        _ = abi.log(self.token, kind, text.trim_prefix("[{self.folder}] "))
-    }
-
-    pub fn changes(self) -> usize {
-        return self.made
+        // The server writes a plugin's name first itself. Where there are several, it takes the one the
+        // text starts with.
+        let said = if self.folders.len() == 1 { text.trim_prefix("[{self.folders[0]}] ").copy() } else { text.copy() }
+        _ = abi.log(self.token, kind, said)
+        self.made += 1
     }
 
     pub fn now_millis(self) -> i64 {
@@ -235,24 +248,31 @@ impl Host {
         return u64.wrap(self.clock) * 6364136223846793005 + u64(self.made) * 1442695040888963407
     }
 
-    // Files. The server gives the plugin one folder, its own in `plugins/`.
+    // Files. The server gives the plugin its own folder in `plugins/`, or each of those in it theirs.
 
     pub fn server_folder(self) -> String {
         return self.root.copy()
     }
 
-    // The path in the plugin's folder, empty for the folder itself, or `none` for one outside.
+    // The path as the server has it: in the plugin's folder, empty for the folder itself, or `none` for
+    // one outside.
     fn inside(self, path: String) -> String? {
-        let mine = "plugins/{self.folder}"
-        if path == mine {
-            return some("")
+        let below = path.trim_prefix("plugins/")
+        if below.len() == path.len() {
+            return none
         }
-        let start = "{mine}/"
-        return if path.starts_with(start) { some(path[start.len()..].copy()) } else { none }
+        let name = below[..below.find("/") ?? below.len()].copy()
+        if not self.folders.contains(name) {
+            return none
+        }
+        if self.folders.len() > 1 {
+            return some(below.copy())
+        }
+        return some(below[name.len()..].trim_prefix("/").copy())
     }
 
     fn outside(self) -> FileError {
-        return FileError.Denied("a converted plugin has only plugins/{self.folder}")
+        return FileError.Denied("a converted plugin has only {self.folders.map(|f| "plugins/{f}").join(" and ")}")
     }
 
     fn file_error(self, e: AbiError) -> FileError {
@@ -305,7 +325,7 @@ impl Host {
             return some(["plugins"])
         }
         if path == "plugins" {
-            return some([self.folder.copy()])
+            return some(self.folders.copy())
         }
         let at = self.inside(path) else return none
         let ok(names) = self.ctx().data_folder_list(at) else return none
@@ -718,18 +738,40 @@ impl Host {
                 needed = node
             }
         }
+        // It goes by `plugin:name` too, with the plugin's own name as Bukkit has it: one of several, or
+        // the only one, whose ID can't have all the characters of its name.
+        var owner = spec.plugin.copy()
+        if owner.is_empty() {
+            let named = self.folders[0].to_lower_root()
+            if let ok(id) = self.ctx().plugin_id() {
+                if id != named and abi.has_capability(self.token, CAP_DATA_FOLDER) == 1 {
+                    owner = named
+                }
+            }
+        }
         var names: List<String> = [spec.name.copy()]
         names.extend(spec.aliases)
         for name in names {
             let args: List<Tag> = [arg_spec("args", "greedy_string", LinkedMap<String, Tag>(), true)]
             var handle: u64 = 0
-            var made = abi.command_register(self.token, command_spec([name.copy()], args, 0, needed, "global", replace: true), mut handle)
+            var made = abi.command_register(self.token, command_spec([name.copy()], args, 0, needed, "global", replace: true, namespace: owner), mut handle)
             if made < 0 and not needed.is_empty() {
                 // A permission whose name Calcite can't take.
-                made = abi.command_register(self.token, command_spec([name.copy()], args, 0, "", "global", replace: true), mut handle)
+                made = abi.command_register(self.token, command_spec([name.copy()], args, 0, "", "global", replace: true, namespace: owner), mut handle)
             }
             _ = self.did("the command /{name}", made)
         }
+    }
+
+    /// A command's name as it was typed, with what Bukkit has before it: the plugin's name, where the
+    /// server may have its ID.
+    pub fn label(self, typed: String) -> String {
+        if self.folders.len() == 1 {
+            if let (_, name) = typed.split_once(":") {
+                return "{self.folders[0].to_lower_root()}:{name}"
+            }
+        }
+        return typed.copy()
     }
 
     pub fn run_console(mut self, line: String) -> bool {

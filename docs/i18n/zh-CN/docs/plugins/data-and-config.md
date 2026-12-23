@@ -136,6 +136,8 @@ data_folder = "SetHome"
 
 名称为 1 到 64 个字母、数字、`_`、`-` 和 `.`，写法与文件夹一致。如果该文件夹属于另一个插件，或是某个插件的源代码文件夹，则无论大小写如何，插件都不会加载。如果两个插件指定同一个文件夹，两者都不会加载：请移除其中一个，或在 `plugins/capabilities.toml` 中把 `data_folder` 加入其中一个的 `deny`。设为 `require-trusted-plugins=true` 时，需要管理员授予该能力或信任该插件。
 
+`data_folder` 也可以是列表，例如 `["Vault", "Shop"]`，用于原本是多个 Java 插件的插件。每个名称都遵循同样的规则，此时路径以文件夹名称开头：`Vault/config.yml`。`data_folder_rename` 可以把文件从一个文件夹移到另一个。以 `[Vault] ` 开头的日志行会显示该名称，而不是插件 ID；命令前也可以使用文件夹名称：参见[命令](commands-and-permissions.md)。
+
 | 调用 | 作用 |
 | --- | --- |
 | `data_folder_read(path)` | 读取整个文件，最多 16 MiB。 |
@@ -154,7 +156,7 @@ data_folder = "SetHome"
 | `not_found` | 文件或途经的文件夹不存在。 |
 | `denied` | 路径越出文件夹或经过链接、被系统拒绝、文件为只读，或是直接位于文件夹中的 `plugin.toml`。 |
 | `io_error` | 其他情况：磁盘已满、应为文件处是文件夹、文件夹非空，或文件超过 16 MiB。 |
-| `budget_exceeded` | 插件在本 tick 内已调用 4,096 次或读写了 64 MiB，或本 tick 已为所有插件的文件和[区块](calling-the-host.md)总共等待了 15 秒。`crash-hang-seconds` 低于 25 时会更短。在 `on_load` 和 `on_unload` 中为 65,536 次和 1 GiB，服务器启动和停止期间没有时间限制。 |
+| `budget_exceeded` | 插件在本 tick 内已调用 4,096 次或读写了 64 MiB，或本 tick 已为所有插件的文件和[区块](calling-the-host.md)总共等待了 15 秒。`crash-hang-seconds` 或 `max-tick-time` 低于 25 秒时会更短。在 `on_load` 和 `on_unload` 中为 65,536 次和 1 GiB，服务器启动和停止期间没有时间限制。 |
 
 服务器会像 Paper 一样等待磁盘，因此磁盘慢时 tick 也会变慢。这段时间不算在插件头上：不计入其[预算](capabilities-and-budgets.md#what-a-budget-measures)，也不会使调用出错。
 

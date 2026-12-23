@@ -1,0 +1,130 @@
+module jrt.references
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.classes.{ILLEGAL_ARGUMENT_EXCEPTION, SOFT_REFERENCE}
+import jrt.data.{Data, Items}
+import jrt.iterators.{held}
+import jrt.jobs.{NEVER, pause, until}
+import jrt.vm.{Vm, Want}
+
+// `java.lang.ref`. A `Reference` has the number of what it refers to where the collector doesn't look,
+// and `Vm.collect` puts it on its queue once nothing else has that. Calcite collects between calls, and
+// only when there are many more objects than last time, as Java's only does when it needs to.
+
+const QUEUE: usize = 0
+/// What a `SoftReference` refers to, which it keeps until there are very many objects.
+const STRONG: usize = 1
+const WEAK: usize = 0
+const IS_QUEUED: usize = 1
+
+//@ java/lang/ref/WeakReference.<init>(Ljava/lang/Object;Ljava/lang/ref/ReferenceQueue;)V
+//@ java/lang/ref/SoftReference.<init>(Ljava/lang/Object;Ljava/lang/ref/ReferenceQueue;)V
+//@ java/lang/ref/PhantomReference.<init>(Ljava/lang/Object;Ljava/lang/ref/ReferenceQueue;)V
+pub fn init_queue(vm: mut Vm, this: Ref, to: Ref, queue: Ref) {
+    vm.put_r(this, QUEUE, queue)
+    vm.put_l(this, WEAK, i64(to.id))
+    if to == NULL {
+        return
+    }
+    if vm.is_a(this, SOFT_REFERENCE) {
+        vm.put_r(this, STRONG, to)
+    }
+    vm.weak.push(this)
+}
+
+//@ java/lang/ref/WeakReference.<init>(Ljava/lang/Object;)V
+//@ java/lang/ref/SoftReference.<init>(Ljava/lang/Object;)V
+pub fn init(vm: mut Vm, this: Ref, to: Ref) {
+    init_queue(mut vm, this, to, NULL)
+}
+
+fn referent(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return Ref { id: u32.wrap(try vm.get_l(this, WEAK)) }
+}
+
+//@ java/lang/ref/Reference.get()Ljava/lang/Object;
+pub fn get(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try referent(vm, this)
+}
+
+//@ java/lang/ref/PhantomReference.get()Ljava/lang/Object;
+pub fn get_none(vm: Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    return NULL
+}
+
+//@ java/lang/ref/Reference.refersTo(Ljava/lang/Object;)Z
+pub fn refers_to(vm: Vm, this: Ref, o: Ref) -> bool ! Thrown {
+    return (try referent(vm, this)) == o
+}
+
+//@ java/lang/ref/Reference.clear()V
+pub fn clear(vm: mut Vm, this: Ref) ! Thrown {
+    try vm.set_l(this, WEAK, 0)
+    vm.put_r(this, STRONG, NULL)
+}
+
+//@ java/lang/ref/Reference.enqueue()Z
+pub fn enqueue(vm: mut Vm, this: Ref) -> bool ! Thrown {
+    try clear(mut vm, this)
+    let queue = vm.peek_r(this, QUEUE)
+    if queue == NULL or vm.peek_i(this, IS_QUEUED) != 0 {
+        return false
+    }
+    vm.put_i(this, IS_QUEUED, 1)
+    if let Items(xs) = mut vm.objects[queue.page()].value[queue.slot()].data {
+        xs.list.push(this)
+    }
+    return true
+}
+
+//@ java/lang/ref/Reference.reachabilityFence(Ljava/lang/Object;)V
+pub fn stays(_o: Ref) {
+}
+
+//@ java/lang/ref/ReferenceQueue.<init>()V
+pub fn queue_init(vm: mut Vm, this: Ref) {
+    vm.set_data(this, Data.Items(Items { list: [] }))
+}
+
+//@ java/lang/ref/ReferenceQueue.poll()Ljava/lang/ref/Reference;
+pub fn poll(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    if let Items(xs) = mut vm.objects[this.page()].value[this.slot()].data {
+        if not xs.list.is_empty() {
+            return xs.list.remove(0)
+        }
+    }
+    return NULL
+}
+
+fn has_any(vm: mut Vm, queue: Ref, _n: i64) -> bool {
+    vm.touch()
+    return held(vm, queue) > 0
+}
+
+//~ pausable
+fn take(vm: mut Vm, queue: Ref, nanos: i64) -> Ref ! Thrown {
+    let ends = until(mut vm, nanos)
+    try vm.not_null(queue)
+    if not try pause(mut vm, Want { what: "ReferenceQueue.remove", check: has_any, on: queue, until: ends }) {
+        return NULL
+    }
+    return try poll(mut vm, queue)
+}
+
+//@ java/lang/ref/ReferenceQueue.remove()Ljava/lang/ref/Reference;
+//~ pausable
+pub fn remove(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    return try take(mut vm, this, NEVER)
+}
+
+//@ java/lang/ref/ReferenceQueue.remove(J)Ljava/lang/ref/Reference;
+//~ pausable
+pub fn remove_for(vm: mut Vm, this: Ref, millis: i64) -> Ref ! Thrown {
+    if millis < 0 {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Negative timeout value")
+    }
+    let nanos = if millis == 0 or millis > i64.MAX / 1000000 { NEVER } else { millis * 1000000 }
+    return try take(mut vm, this, nanos)
+}

@@ -1,0 +1,269 @@
+module jrt.timers
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.classes.{ILLEGAL_ARGUMENT_EXCEPTION, ILLEGAL_STATE_EXCEPTION, TIMER, TIMER_THREAD}
+import jrt.data.{Data, Items}
+import jrt.jobs.{NEVER, pause}
+import jrt.threads.{thread_init_both, thread_set_daemon, thread_start}
+import jrt.old_dates.{date_time}
+import jrt.vm.{Vm, Want}
+import jrt.waits.{TIMER_FRAME, WAIT_FRAME}
+
+// `Timer` and `TimerTask`. A timer is one thread that waits for the first of its tasks and runs it, so
+// one that takes long holds the others up, and one that throws ends them all.
+
+// A timer's payload is its tasks. Its reference is its thread, and its number says if it's over.
+const THREAD_OF: usize = 0
+const IS_OVER: usize = 0
+/// Where its thread keeps the timer, after what every thread has.
+const TIMER_OF: usize = 5
+
+// A task's numbers.
+const STATE: usize = 0
+/// When it's next due, in milliseconds.
+const DUE: usize = 1
+/// How often it runs, counted from when it was due, or below 0 from when it last began. 0 is once.
+const PERIOD: usize = 2
+
+const NEW: i32 = 0
+const WAITS: i32 = 1
+const RAN: i32 = 2
+const CANCELLED: i32 = 3
+
+fn begin(vm: mut Vm, this: Ref, given: Ref, daemon: bool) ! Thrown {
+    var name = given
+    if name == NULL {
+        let holder = vm.single(TIMER)
+        let number = vm.peek_i(holder, IS_OVER)
+        vm.put_i(holder, IS_OVER, number + 1)
+        name = vm.new_text("Timer-{number}")
+    }
+    vm.set_data(this, Data.Items(Items { list: [] }))
+    let thread = vm.new_object(TIMER_THREAD)
+    try thread_init_both(mut vm, thread, NULL, name)
+    try thread_set_daemon(mut vm, thread, daemon)
+    vm.put_r(thread, TIMER_OF, this)
+    vm.put_r(this, THREAD_OF, thread)
+    try thread_start(mut vm, thread)
+}
+
+//@ java/util/Timer.<init>()V
+pub fn init(vm: mut Vm, this: Ref) ! Thrown {
+    try begin(mut vm, this, NULL, false)
+}
+
+//@ java/util/Timer.<init>(Z)V
+pub fn init_daemon(vm: mut Vm, this: Ref, daemon: bool) ! Thrown {
+    try begin(mut vm, this, NULL, daemon)
+}
+
+//@ java/util/Timer.<init>(Ljava/lang/String;)V
+pub fn init_named(vm: mut Vm, this: Ref, name: Ref) ! Thrown {
+    try vm.not_null(name)
+    try begin(mut vm, this, name, false)
+}
+
+//@ java/util/Timer.<init>(Ljava/lang/String;Z)V
+pub fn init_both(vm: mut Vm, this: Ref, name: Ref, daemon: bool) ! Thrown {
+    try vm.not_null(name)
+    try begin(mut vm, this, name, daemon)
+}
+
+fn tasks_of(vm: Vm, timer: Ref) -> List<Ref> {
+    if let Items(xs) = vm.objects[timer.page()].value[timer.slot()].data {
+        return xs.list.copy()
+    }
+    return []
+}
+
+fn put_tasks(vm: mut Vm, timer: Ref, tasks: own List<Ref>) {
+    vm.set_data(timer, Data.Items(Items { list: tasks }))
+}
+
+// The first task that's due, or null. Of two at once, the one that was there first goes first.
+fn first(vm: Vm, timer: Ref) -> Ref {
+    var best = NULL
+    for t in tasks_of(vm, timer) {
+        if best == NULL or vm.peek_l(t, DUE) < vm.peek_l(best, DUE) {
+            best = t
+        }
+    }
+    return best
+}
+
+fn is_due(vm: mut Vm, timer: Ref, _n: i64) -> bool {
+    vm.touch()
+    let next = first(vm, timer)
+    return vm.peek_i(timer, IS_OVER) != 0 or (next != NULL and vm.peek_l(next, DUE) <= vm.now_millis())
+}
+
+// Takes the task that's due, and puts it back for its next time if it has one. Null if it was cancelled.
+fn take(vm: mut Vm, timer: Ref) -> Ref {
+    let task = first(vm, timer)
+    if task == NULL or vm.peek_l(task, DUE) > vm.now_millis() {
+        return NULL
+    }
+    let period = vm.peek_l(task, PERIOD)
+    let is_cancelled = vm.peek_i(task, STATE) == CANCELLED
+    if is_cancelled or period == 0 {
+        let left = tasks_of(vm, timer).filter(|t| t != task)
+        put_tasks(mut vm, timer, left)
+    }
+    if is_cancelled {
+        return NULL
+    }
+    if period == 0 {
+        vm.put_i(task, STATE, RAN)
+    } else {
+        let next = if period < 0 { vm.now_millis() - period } else { vm.peek_l(task, DUE) + period }
+        vm.put_l(task, DUE, next)
+    }
+    return task
+}
+
+//@ java/util/TimerThread.run()V
+//~ pausable
+pub fn run(vm: mut Vm, this: Ref) ! Thrown {
+    let timer = try vm.get_r(this, TIMER_OF)
+    let since = vm.began()
+    loop {
+        if vm.is_full() {
+            vm.clean(since, [])
+        }
+        var task = NULL
+        if let frame = vm.back_to(TIMER_FRAME) {
+            task = frame.refs[0]
+        } else {
+            // What it waited for before may not be the first any more.
+            _ = vm.back_to(WAIT_FRAME)
+            let next = first(vm, timer)
+            let ends = if next == NULL { NEVER } else { vm.peek_l(next, DUE).saturating_mul(1000000) }
+            _ = try pause(mut vm, Want { what: "Timer", check: is_due, on: timer, until: ends, breaks: false })
+            if vm.peek_i(timer, IS_OVER) != 0 {
+                return
+            }
+            // It begins when it's due, however late in a tick that is, so a sleep in it counts from then.
+            let due: i64 = if next == NULL { 0 } else { ends }
+            if due > vm.waits.woke and due <= vm.now_nanos() {
+                vm.waits.woke = due
+            }
+            task = take(mut vm, timer)
+            if task == NULL {
+                continue
+            }
+        }
+        if let err(e) = (vm.pausable.run)(mut vm, task) {
+            if e != Thrown.Waiting {
+                vm.put_i(timer, IS_OVER, 1)
+                put_tasks(mut vm, timer, [])
+            }
+            fail vm.leave(e, TIMER_FRAME, [task], [])
+        }
+    }
+}
+
+fn add(vm: mut Vm, timer: Ref, task: Ref, due: i64, period: i64) ! Thrown {
+    if due < 0 {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Illegal execution time.")
+    }
+    if (try vm.get_i(timer, IS_OVER)) != 0 {
+        fail vm.raise(ILLEGAL_STATE_EXCEPTION, "Timer already cancelled.")
+    }
+    if (try vm.get_i(task, STATE)) != NEW {
+        fail vm.raise(ILLEGAL_STATE_EXCEPTION, "Task already scheduled or cancelled")
+    }
+    vm.put_i(task, STATE, WAITS)
+    vm.put_l(task, DUE, due)
+    vm.put_l(task, PERIOD, period)
+    try vm.list_room(timer, 1)
+    if let Items(xs) = mut vm.objects[timer.page()].value[timer.slot()].data {
+        xs.list.push(task)
+    }
+}
+
+fn check_delay(vm: mut Vm, delay: i64) -> i64 ! Thrown {
+    if delay < 0 {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Negative delay.")
+    }
+    return vm.now_millis().saturating_add(delay)
+}
+
+fn check_period(vm: mut Vm, period: i64) ! Thrown {
+    if period <= 0 {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Non-positive period.")
+    }
+}
+
+//@ java/util/Timer.schedule(Ljava/util/TimerTask;J)V
+pub fn schedule(vm: mut Vm, this: Ref, task: Ref, delay: i64) ! Thrown {
+    let due = try check_delay(mut vm, delay)
+    try add(mut vm, this, task, due, 0)
+}
+
+//@ java/util/Timer.schedule(Ljava/util/TimerTask;Ljava/util/Date;)V
+pub fn schedule_at(vm: mut Vm, this: Ref, task: Ref, date: Ref) ! Thrown {
+    let due = try date_time(vm, date)
+    try add(mut vm, this, task, due, 0)
+}
+
+//@ java/util/Timer.schedule(Ljava/util/TimerTask;JJ)V
+pub fn schedule_every(vm: mut Vm, this: Ref, task: Ref, delay: i64, period: i64) ! Thrown {
+    let due = try check_delay(mut vm, delay)
+    try check_period(mut vm, period)
+    try add(mut vm, this, task, due, -period)
+}
+
+//@ java/util/Timer.schedule(Ljava/util/TimerTask;Ljava/util/Date;J)V
+pub fn schedule_every_from(vm: mut Vm, this: Ref, task: Ref, date: Ref, period: i64) ! Thrown {
+    try check_period(mut vm, period)
+    let due = try date_time(vm, date)
+    try add(mut vm, this, task, due, -period)
+}
+
+//@ java/util/Timer.scheduleAtFixedRate(Ljava/util/TimerTask;JJ)V
+pub fn schedule_rate(vm: mut Vm, this: Ref, task: Ref, delay: i64, period: i64) ! Thrown {
+    let due = try check_delay(mut vm, delay)
+    try check_period(mut vm, period)
+    try add(mut vm, this, task, due, period)
+}
+
+//@ java/util/Timer.scheduleAtFixedRate(Ljava/util/TimerTask;Ljava/util/Date;J)V
+pub fn schedule_rate_from(vm: mut Vm, this: Ref, task: Ref, date: Ref, period: i64) ! Thrown {
+    try check_period(mut vm, period)
+    let due = try date_time(vm, date)
+    try add(mut vm, this, task, due, period)
+}
+
+//@ java/util/Timer.cancel()V
+pub fn cancel(vm: mut Vm, this: Ref) ! Thrown {
+    try vm.set_i(this, IS_OVER, 1)
+    put_tasks(mut vm, this, [])
+}
+
+//@ java/util/Timer.purge()I
+pub fn purge(vm: mut Vm, this: Ref) -> i32 ! Thrown {
+    try vm.not_null(this)
+    let all = tasks_of(vm, this)
+    let left = all.filter(|t| vm.peek_i(t, STATE) != CANCELLED)
+    let gone = i32.wrap(all.len() - left.len())
+    put_tasks(mut vm, this, left)
+    return gone
+}
+
+//@ java/util/TimerTask.<init>()V
+pub fn task_init(_this: Ref) {
+}
+
+//@ java/util/TimerTask.cancel()Z
+pub fn task_cancel(vm: mut Vm, this: Ref) -> bool ! Thrown {
+    let was = try vm.get_i(this, STATE)
+    vm.put_i(this, STATE, CANCELLED)
+    return was == WAITS
+}
+
+//@ java/util/TimerTask.scheduledExecutionTime()J
+pub fn task_time(vm: Vm, this: Ref) -> i64 ! Thrown {
+    let due = try vm.get_l(this, DUE)
+    let period = vm.peek_l(this, PERIOD)
+    return if period < 0 { due + period } else { due - period }
+}

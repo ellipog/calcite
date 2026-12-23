@@ -1,0 +1,576 @@
+module jrt.base64
+
+import jrt.base.{Ref, Thrown}
+import jrt.chars.{from_units, give, sequence, str_at, units_of}
+import jrt.charsets.{byte_array, new_byte_array}
+import jrt.classes.{BASE64_DECODER, BASE64_ENCODER, HEX_FORMAT, ILLEGAL_ARGUMENT_EXCEPTION, INDEX_OUT_OF_BOUNDS_EXCEPTION, NUMBER_FORMAT_EXCEPTION}
+import jrt.vm.{Vm}
+
+// `Base64` and `HexFormat`.
+
+// An encoder's numbers: which alphabet, whether it leaves the `=` out, and how many characters it has
+// in a line, or 0 for one long line. Its reference is what goes between the lines. A decoder has only
+// the first number.
+const KIND: usize = 0
+const NO_PADDING: usize = 1
+const IN_LINE: usize = 2
+
+const BASIC: i32 = 0
+const URL: i32 = 1
+const MIME: i32 = 2
+
+fn illegal(vm: mut Vm, message: String) -> Thrown {
+    return vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, message)
+}
+
+fn letter(value: i32, kind: i32) -> u8 {
+    return match value {
+        0..=25 => b'A' + u8.wrap(value),
+        26..=51 => b'a' + u8.wrap(value - 26),
+        52..=61 => b'0' + u8.wrap(value - 52),
+        62 => if kind == URL { b'-' } else { b'+' },
+        _ => if kind == URL { b'_' } else { b'/' },
+    }
+}
+
+// What a character is worth, or -1.
+fn worth(c: u8, kind: i32) -> i32 {
+    return match c {
+        b'A'..=b'Z' => i32(c - b'A'),
+        b'a'..=b'z' => i32(c - b'a') + 26,
+        b'0'..=b'9' => i32(c - b'0') + 52,
+        b'+' => if kind == URL { -1 } else { 62 },
+        b'/' => if kind == URL { -1 } else { 63 },
+        b'-' => if kind == URL { 62 } else { -1 },
+        b'_' => if kind == URL { 63 } else { -1 },
+        _ => -1,
+    }
+}
+
+fn coder(vm: mut Vm, class: i32, kind: i32) -> Ref {
+    let o = vm.new_object(class)
+    vm.put_i(o, KIND, kind)
+    return o
+}
+
+//@ java/util/Base64.getEncoder()Ljava/util/Base64$Encoder;
+pub fn encoder(vm: mut Vm) -> Ref {
+    return coder(mut vm, BASE64_ENCODER, BASIC)
+}
+
+//@ java/util/Base64.getUrlEncoder()Ljava/util/Base64$Encoder;
+pub fn url_encoder(vm: mut Vm) -> Ref {
+    return coder(mut vm, BASE64_ENCODER, URL)
+}
+
+//@ java/util/Base64.getMimeEncoder()Ljava/util/Base64$Encoder;
+pub fn mime_encoder(vm: mut Vm) -> Ref {
+    let o = coder(mut vm, BASE64_ENCODER, MIME)
+    let ends = new_byte_array(mut vm, [13, 10])
+    vm.put_r(o, 0, ends)
+    vm.put_i(o, IN_LINE, 76)
+    return o
+}
+
+//@ java/util/Base64.getMimeEncoder(I[B)Ljava/util/Base64$Encoder;
+pub fn mime_encoder_with(vm: mut Vm, in_line: i32, ends: Ref) -> Ref ! Thrown {
+    let between = try byte_array(vm, ends)
+    for b in between {
+        if worth(b, BASIC) >= 0 {
+            fail illegal(mut vm, "Illegal base64 line separator character 0x{b:x}")
+        }
+    }
+    let length = in_line & ~3
+    if length <= 0 {
+        return encoder(mut vm)
+    }
+    let o = coder(mut vm, BASE64_ENCODER, MIME)
+    let copy = new_byte_array(mut vm, between)
+    vm.put_r(o, 0, copy)
+    vm.put_i(o, IN_LINE, length)
+    return o
+}
+
+//@ java/util/Base64.getDecoder()Ljava/util/Base64$Decoder;
+pub fn decoder(vm: mut Vm) -> Ref {
+    return coder(mut vm, BASE64_DECODER, BASIC)
+}
+
+//@ java/util/Base64.getUrlDecoder()Ljava/util/Base64$Decoder;
+pub fn url_decoder(vm: mut Vm) -> Ref {
+    return coder(mut vm, BASE64_DECODER, URL)
+}
+
+//@ java/util/Base64.getMimeDecoder()Ljava/util/Base64$Decoder;
+pub fn mime_decoder(vm: mut Vm) -> Ref {
+    return coder(mut vm, BASE64_DECODER, MIME)
+}
+
+//@ java/util/Base64$Encoder.withoutPadding()Ljava/util/Base64$Encoder;
+pub fn without_padding(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let kind = try vm.get_i(this, KIND)
+    let o = coder(mut vm, BASE64_ENCODER, kind)
+    let ends = vm.peek_r(this, 0)
+    let in_line = vm.peek_i(this, IN_LINE)
+    vm.put_r(o, 0, ends)
+    vm.put_i(o, IN_LINE, in_line)
+    vm.put_i(o, NO_PADDING, 1)
+    return o
+}
+
+fn encoded(vm: Vm, this: Ref, bytes: List<u8>) -> List<u8> ! Thrown {
+    let kind = try vm.get_i(this, KIND)
+    let pads = vm.peek_i(this, NO_PADDING) == 0
+    let in_line = usize.wrap(vm.peek_i(this, IN_LINE))
+    let between: List<u8> = if in_line > 0 { try byte_array(vm, vm.peek_r(this, 0)) } else { [] }
+    var out: List<u8> = []
+    out.reserve(bytes.len() / 3 * 4 + 4)
+    var in_this: usize = 0
+    var i: usize = 0
+    while i < bytes.len() {
+        // The line before ends only once there's more, so nothing comes after the last one.
+        if in_line > 0 and in_this == in_line {
+            out.extend(between)
+            in_this = 0
+        }
+        let n = bytes.len() - i
+        let b1 = i32(bytes[i])
+        let b2 = if n > 1 { i32(bytes[i + 1]) } else { 0 }
+        let b3 = if n > 2 { i32(bytes[i + 2]) } else { 0 }
+        out.push(letter(b1 >> 2, kind))
+        out.push(letter(((b1 & 3) << 4) | (b2 >> 4), kind))
+        if n > 1 {
+            out.push(letter(((b2 & 15) << 2) | (b3 >> 6), kind))
+        } else if pads {
+            out.push(b'=')
+        }
+        if n > 2 {
+            out.push(letter(b3 & 63, kind))
+        } else if pads {
+            out.push(b'=')
+        }
+        in_this += 4
+        i += 3
+    }
+    return out
+}
+
+// The bytes of an array that's to be written another way, which takes about `times` as many.
+fn read_for(vm: mut Vm, bytes: Ref, times: usize) -> List<u8> ! Thrown {
+    let n = try vm.array_length(bytes)
+    try vm.need(usize.wrap(n), times)
+    return try byte_array(vm, bytes)
+}
+
+//@ java/util/Base64$Encoder.encode([B)[B
+pub fn encode(vm: mut Vm, this: Ref, bytes: Ref) -> Ref ! Thrown {
+    let given = try read_for(mut vm, bytes, 4)
+    let out = try encoded(vm, this, given)
+    return new_byte_array(mut vm, out)
+}
+
+//@ java/util/Base64$Encoder.encodeToString([B)Ljava/lang/String;
+pub fn encode_text(vm: mut Vm, this: Ref, bytes: Ref) -> Ref ! Thrown {
+    let given = try read_for(mut vm, bytes, 5)
+    let out = try encoded(vm, this, given)
+    // The bytes between lines can be anything, each a character of its own.
+    if vm.peek_i(this, IN_LINE) > 0 {
+        return give(mut vm, from_units(out.map(|b| u16(b))))
+    }
+    return vm.new_text(String.from_utf8(out) ?? String())
+}
+
+fn put_in(vm: mut Vm, to: Ref, bytes: List<u8>, what: str) -> i32 ! Thrown {
+    let room = try vm.array_length(to)
+    if usize.wrap(room) < bytes.len() {
+        fail illegal(mut vm, "Output byte array is too small for {what} all input bytes")
+    }
+    if let Bytes(xs) = mut vm.objects[to.page()].value[to.slot()].data {
+        for (i, b) in bytes.enumerate() {
+            xs[i] = i8.wrap(b)
+        }
+    }
+    return i32.wrap(bytes.len())
+}
+
+//@ java/util/Base64$Encoder.encode([B[B)I
+pub fn encode_into(vm: mut Vm, this: Ref, bytes: Ref, to: Ref) -> i32 ! Thrown {
+    let out = try encoded(vm, this, try byte_array(vm, bytes))
+    return try put_in(mut vm, to, out, "encoding")
+}
+
+fn decoded(vm: mut Vm, this: Ref, bytes: List<u8>) -> List<u8> ! Thrown {
+    let kind = try vm.get_i(this, KIND)
+    let is_mime = kind == MIME
+    var out: List<u8> = []
+    if bytes.is_empty() {
+        return out
+    }
+    if bytes.len() < 2 {
+        if is_mime and worth(bytes[0], kind) < 0 and bytes[0] != b'=' {
+            return out
+        }
+        fail illegal(mut vm, "Input byte[] should at least have 2 bytes for base64 bytes")
+    }
+    out.reserve(bytes.len() / 4 * 3 + 3)
+    var held = 0
+    var count = 0
+    var i: usize = 0
+    while i < bytes.len() {
+        let c = bytes[i]
+        i += 1
+        let v = worth(c, kind)
+        if v >= 0 {
+            held = (held << 6) | v
+            count += 1
+            if count == 4 {
+                out.push(u8.wrap(held >> 16))
+                out.push(u8.wrap(held >> 8))
+                out.push(u8.wrap(held))
+                held = 0
+                count = 0
+            }
+            continue
+        }
+        if c == b'=' {
+            // Two characters need two of them, three need one, and none or one can't have any.
+            var is_right = count != 0
+            if count == 2 {
+                is_right = i < bytes.len() and bytes[i] == b'='
+                i += 1
+            }
+            if not is_right {
+                fail illegal(mut vm, "Input byte array has wrong 4-byte ending unit")
+            }
+            break
+        }
+        if not is_mime {
+            let shown = i8.wrap(c)
+            let sign = if shown < 0 { "-" } else { "" }
+            fail illegal(mut vm, "Illegal base64 character {sign}{i32(shown).abs():x}")
+        }
+    }
+    match count {
+        1 => fail illegal(mut vm, "Last unit does not have enough valid bits"),
+        2 => out.push(u8.wrap(held >> 4)),
+        3 => {
+            out.push(u8.wrap(held >> 10))
+            out.push(u8.wrap(held >> 2))
+        },
+        _ => {},
+    }
+    // Nothing comes after the end, except what a mail can have between its lines.
+    while i < bytes.len() {
+        let c = bytes[i]
+        i += 1
+        if not is_mime or worth(c, kind) >= 0 {
+            fail illegal(mut vm, "Input byte array has incorrect ending byte at {i}")
+        }
+    }
+    return out
+}
+
+//@ java/util/Base64$Decoder.decode([B)[B
+pub fn decode(vm: mut Vm, this: Ref, bytes: Ref) -> Ref ! Thrown {
+    let given = try read_for(mut vm, bytes, 3)
+    let out = try decoded(mut vm, this, given)
+    return new_byte_array(mut vm, out)
+}
+
+//@ java/util/Base64$Decoder.decode(Ljava/lang/String;)[B
+pub fn decode_text(vm: mut Vm, this: Ref, text: Ref) -> Ref ! Thrown {
+    let units = units_of(try str_at(vm, text))
+    try vm.need(units.len(), 3)
+    let out = try decoded(mut vm, this, units.map(|u| if u > 0xFF { b'?' } else { u8.wrap(u) }))
+    return new_byte_array(mut vm, out)
+}
+
+//@ java/util/Base64$Decoder.decode([B[B)I
+pub fn decode_into(vm: mut Vm, this: Ref, bytes: Ref, to: Ref) -> i32 ! Thrown {
+    let given = try byte_array(vm, bytes)
+    let out = try decoded(mut vm, this, given)
+    return try put_in(mut vm, to, out, "decoding")
+}
+
+// `HexFormat`. refs: what goes between two bytes, before each and after each. Its number says whether
+// it writes capital letters.
+
+const DELIMITER: usize = 0
+const PREFIX: usize = 1
+const SUFFIX: usize = 2
+
+//@ java/util/HexFormat.of()Ljava/util/HexFormat;
+pub fn hex(vm: mut Vm) -> Ref {
+    let o = vm.new_object(HEX_FORMAT)
+    for at in 0..3usize {
+        let empty = vm.new_text(String())
+        vm.put_r(o, at, empty)
+    }
+    return o
+}
+
+fn hex_with(vm: mut Vm, of: Ref, at: usize, text: Ref) -> Ref ! Thrown {
+    try vm.not_null(of)
+    try vm.not_null(text)
+    let o = vm.new_object(HEX_FORMAT)
+    for i in 0..3usize {
+        let part = if i == at { text } else { vm.peek_r(of, i) }
+        vm.put_r(o, i, part)
+    }
+    let capital = vm.peek_i(of, 0)
+    vm.put_i(o, 0, capital)
+    return o
+}
+
+//@ java/util/HexFormat.ofDelimiter(Ljava/lang/String;)Ljava/util/HexFormat;
+pub fn hex_delimited(vm: mut Vm, text: Ref) -> Ref ! Thrown {
+    let o = hex(mut vm)
+    return try hex_with(mut vm, o, DELIMITER, text)
+}
+
+//@ java/util/HexFormat.withDelimiter(Ljava/lang/String;)Ljava/util/HexFormat;
+pub fn with_delimiter(vm: mut Vm, this: Ref, text: Ref) -> Ref ! Thrown {
+    return try hex_with(mut vm, this, DELIMITER, text)
+}
+
+//@ java/util/HexFormat.withPrefix(Ljava/lang/String;)Ljava/util/HexFormat;
+pub fn with_prefix(vm: mut Vm, this: Ref, text: Ref) -> Ref ! Thrown {
+    return try hex_with(mut vm, this, PREFIX, text)
+}
+
+//@ java/util/HexFormat.withSuffix(Ljava/lang/String;)Ljava/util/HexFormat;
+pub fn with_suffix(vm: mut Vm, this: Ref, text: Ref) -> Ref ! Thrown {
+    return try hex_with(mut vm, this, SUFFIX, text)
+}
+
+fn cased(vm: mut Vm, of: Ref, capital: i32) -> Ref ! Thrown {
+    let between = try vm.get_r(of, DELIMITER)
+    let o = try hex_with(mut vm, of, DELIMITER, between)
+    vm.put_i(o, 0, capital)
+    return o
+}
+
+//@ java/util/HexFormat.withUpperCase()Ljava/util/HexFormat;
+pub fn with_upper_case(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    return try cased(mut vm, this, 1)
+}
+
+//@ java/util/HexFormat.withLowerCase()Ljava/util/HexFormat;
+pub fn with_lower_case(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    return try cased(mut vm, this, 0)
+}
+
+//@ java/util/HexFormat.delimiter()Ljava/lang/String;
+pub fn delimiter(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, DELIMITER)
+}
+
+//@ java/util/HexFormat.prefix()Ljava/lang/String;
+pub fn prefix(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, PREFIX)
+}
+
+//@ java/util/HexFormat.suffix()Ljava/lang/String;
+pub fn suffix(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, SUFFIX)
+}
+
+//@ java/util/HexFormat.isUpperCase()Z
+pub fn is_upper_case(vm: Vm, this: Ref) -> bool ! Thrown {
+    return (try vm.get_i(this, 0)) != 0
+}
+
+// The last `digits` hexadecimal digits of a number.
+fn hex_text(vm: Vm, this: Ref, v: i64, digits: i32) -> String ! Thrown {
+    let capital = (try vm.get_i(this, 0)) != 0
+    var out = String()
+    var i = digits
+    while i > 0 {
+        i -= 1
+        let d = u8.wrap((v >>> (i * 4)) & 15)
+        out.push(rune(if d < 10 { b'0' + d } else if capital { b'A' + d - 10 } else { b'a' + d - 10 }))
+    }
+    return out
+}
+
+//@ java/util/HexFormat.toHexDigits(B)Ljava/lang/String;
+pub fn hex_byte(vm: mut Vm, this: Ref, v: i8) -> Ref ! Thrown {
+    let text = try hex_text(vm, this, i64(v), 2)
+    return vm.new_text(text)
+}
+
+//@ java/util/HexFormat.toHexDigits(C)Ljava/lang/String;
+pub fn hex_char(vm: mut Vm, this: Ref, v: u16) -> Ref ! Thrown {
+    let text = try hex_text(vm, this, i64(v), 4)
+    return vm.new_text(text)
+}
+
+//@ java/util/HexFormat.toHexDigits(S)Ljava/lang/String;
+pub fn hex_short(vm: mut Vm, this: Ref, v: i16) -> Ref ! Thrown {
+    let text = try hex_text(vm, this, i64(v), 4)
+    return vm.new_text(text)
+}
+
+//@ java/util/HexFormat.toHexDigits(I)Ljava/lang/String;
+pub fn hex_int(vm: mut Vm, this: Ref, v: i32) -> Ref ! Thrown {
+    let text = try hex_text(vm, this, i64(v), 8)
+    return vm.new_text(text)
+}
+
+//@ java/util/HexFormat.toHexDigits(J)Ljava/lang/String;
+pub fn hex_long(vm: mut Vm, this: Ref, v: i64) -> Ref ! Thrown {
+    let text = try hex_text(vm, this, v, 16)
+    return vm.new_text(text)
+}
+
+//@ java/util/HexFormat.toHexDigits(JI)Ljava/lang/String;
+pub fn hex_digits(vm: mut Vm, this: Ref, v: i64, digits: i32) -> Ref ! Thrown {
+    if digits < 0 or digits > 16 {
+        fail illegal(mut vm, "number of digits: {digits}")
+    }
+    let text = try hex_text(vm, this, v, digits)
+    return vm.new_text(text)
+}
+
+fn formatted(vm: mut Vm, this: Ref, bytes: List<u8>) -> Ref ! Thrown {
+    try vm.not_null(this)
+    let between = try vm.text(vm.peek_r(this, DELIMITER))
+    let before = try vm.text(vm.peek_r(this, PREFIX))
+    let after = try vm.text(vm.peek_r(this, SUFFIX))
+    try vm.need(bytes.len(), 2 * (2 + between.len() + before.len() + after.len()))
+    var out = String()
+    for (i, b) in bytes.enumerate() {
+        if i > 0 {
+            out.push_str(between)
+        }
+        out.push_str(before)
+        out.push_str(try hex_text(vm, this, i64(b), 2))
+        out.push_str(after)
+    }
+    return vm.new_text(out)
+}
+
+//@ java/util/HexFormat.formatHex([B)Ljava/lang/String;
+pub fn format_hex(vm: mut Vm, this: Ref, bytes: Ref) -> Ref ! Thrown {
+    let xs = try byte_array(vm, bytes)
+    return try formatted(mut vm, this, xs)
+}
+
+//@ java/util/HexFormat.formatHex([BII)Ljava/lang/String;
+pub fn format_hex_part(vm: mut Vm, this: Ref, bytes: Ref, from: i32, to: i32) -> Ref ! Thrown {
+    let xs = try byte_array(vm, bytes)
+    let n = i32.wrap(xs.len())
+    if from < 0 or from > to or to > n {
+        fail vm.raise(INDEX_OUT_OF_BOUNDS_EXCEPTION, "Range [{from}, {to}) out of bounds for length {n}")
+    }
+    return try formatted(mut vm, this, xs[usize.wrap(from)..usize.wrap(to)])
+}
+
+fn hex_worth(c: i32) -> i32 {
+    return match c {
+        0x30..=0x39 => c - 0x30,
+        0x41..=0x46 => c - 0x41 + 10,
+        0x61..=0x66 => c - 0x61 + 10,
+        _ => -1,
+    }
+}
+
+//@ java/util/HexFormat.isHexDigit(I)Z
+pub fn is_hex_digit(c: i32) -> bool {
+    return hex_worth(c) >= 0
+}
+
+//@ java/util/HexFormat.fromHexDigit(I)I
+pub fn from_hex_digit(vm: mut Vm, c: i32) -> i32 ! Thrown {
+    let v = hex_worth(c)
+    if v < 0 {
+        let shown = rune.try_from(u32.wrap(c)) ?? '?'
+        fail vm.raise(NUMBER_FORMAT_EXCEPTION, "not a hexadecimal digit: \"{shown}\" = {c}")
+    }
+    return v
+}
+
+fn from_digits(vm: mut Vm, text: Ref, most: usize) -> i64 ! Thrown {
+    let units = units_of(try sequence(mut vm, text))
+    if units.is_empty() or units.len() > most {
+        fail illegal(mut vm, "string is empty or contains more than {most} characters")
+    }
+    var v: i64 = 0
+    for u in units {
+        v = (v << 4) | i64(try from_hex_digit(mut vm, i32(u)))
+    }
+    return v
+}
+
+//@ java/util/HexFormat.fromHexDigits(Ljava/lang/CharSequence;)I
+pub fn from_hex_digits(vm: mut Vm, text: Ref) -> i32 ! Thrown {
+    return i32.wrap(try from_digits(mut vm, text, 8))
+}
+
+//@ java/util/HexFormat.fromHexDigitsToLong(Ljava/lang/CharSequence;)J
+pub fn from_hex_digits_long(vm: mut Vm, text: Ref) -> i64 ! Thrown {
+    return try from_digits(mut vm, text, 16)
+}
+
+//@ java/util/HexFormat.parseHex(Ljava/lang/CharSequence;)[B
+pub fn parse_hex(vm: mut Vm, this: Ref, text: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    let units = units_of(try sequence(mut vm, text))
+    let between = units_of(try str_at(vm, vm.peek_r(this, DELIMITER)))
+    let before = units_of(try str_at(vm, vm.peek_r(this, PREFIX)))
+    let after = units_of(try str_at(vm, vm.peek_r(this, SUFFIX)))
+    if units.is_empty() {
+        return new_byte_array(mut vm, [])
+    }
+    let one = before.len() + 2 + after.len()
+    let step = one + between.len()
+    if units.len() < one or (units.len() - one) % step != 0 {
+        fail illegal(mut vm, "extra or missing delimiters or values consisting of prefix, two hexadecimal digits, and suffix in the string")
+    }
+    var out: List<u8> = []
+    var at: usize = 0
+    while at < units.len() {
+        for (part, from) in [(before.copy(), at), (after.copy(), at + before.len() + 2)] {
+            if units[from..from + part.len()] != part {
+                fail illegal(mut vm, "found: \"{plain(units[from..from + part.len()])}\", expected: \"{plain(part)}\", index: {from}")
+            }
+        }
+        let next = at + one
+        if next < units.len() and units[next..next + between.len()] != between {
+            fail illegal(mut vm, "found: \"{plain(units[next..next + between.len()])}\", expected: \"{plain(between)}\", index: {next}")
+        }
+        let digits = at + before.len()
+        let high = try from_hex_digit(mut vm, i32(units[digits]))
+        let low = try from_hex_digit(mut vm, i32(units[digits + 1]))
+        out.push(u8.wrap(high * 16 + low))
+        at += step
+    }
+    return new_byte_array(mut vm, out)
+}
+
+fn plain(units: List<u16>) -> String {
+    return from_units(units.copy()).text
+}
+
+//@ java/util/HexFormat.toString()Ljava/lang/String;
+pub fn describe_hex(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let capital = try is_upper_case(vm, this)
+    let between = try vm.text(vm.peek_r(this, DELIMITER))
+    let before = try vm.text(vm.peek_r(this, PREFIX))
+    let after = try vm.text(vm.peek_r(this, SUFFIX))
+    return vm.new_text("uppercase: {capital}, delimiter: \"{between}\", prefix: \"{before}\", suffix: \"{after}\"")
+}
+
+//@ java/util/HexFormat.equals(Ljava/lang/Object;)Z
+pub fn same_hex(vm: Vm, this: Ref, other: Ref) -> bool ! Thrown {
+    let capital = try vm.get_i(this, 0)
+    if not vm.is_a(other, HEX_FORMAT) or vm.peek_i(other, 0) != capital {
+        return false
+    }
+    for i in 0..3usize {
+        if (try vm.text(vm.peek_r(this, i))) != (try vm.text(vm.peek_r(other, i))) {
+            return false
+        }
+    }
+    return true
+}
