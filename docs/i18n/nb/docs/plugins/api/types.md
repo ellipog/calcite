@@ -147,6 +147,7 @@ Hva et kall til en plugins kommando returnerer når det ikke feilet.
 | --- | --- | --- |
 | `done` | 0 | Den kjørte, slik alle andre verdier fra null og opp også sier. |
 | `unknown` | 1313820229 | Kommandoen finnes ikke for den som ga den, og serveren svarer som for en ukjent kommando. Tallet er ett ingen returnerer ved et uhell. |
+| `threw` | 1414025815 | Det kom et unntak ut av den. Den som ga den ytterste kommandoen som kjører, får vite at den feilet, med det kallet ga ut som grunn, og det som fortsatt venter i køen, droppes, som når en av spillets egne kommandoer kaster et unntak. |
 
 ### PermissionDefault
 

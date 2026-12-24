@@ -240,6 +240,7 @@ extern "C" {
 #define CALCITE_V1_PRIORITY_OBSERVE 3u
 #define CALCITE_V1_COMMAND_ANSWER_DONE 0u
 #define CALCITE_V1_COMMAND_ANSWER_UNKNOWN 1313820229u
+#define CALCITE_V1_COMMAND_ANSWER_THREW 1414025815u
 #define CALCITE_V1_PERMISSION_DEFAULT_EVERYONE 0u
 #define CALCITE_V1_PERMISSION_DEFAULT_OP_LEVEL_1 1u
 #define CALCITE_V1_PERMISSION_DEFAULT_OP_LEVEL_2 2u
@@ -1740,7 +1741,8 @@ typedef struct CalciteHostV1 {
     int32_t (*advancement_read)(void* host, uint64_t ctx, const uint8_t* id_ptr, size_t id_len, uint8_t* out_ptr, size_t out_cap);
     int32_t (*player_advancement_read)(void* host, uint64_t ctx, uint64_t player, const uint8_t* id_ptr, size_t id_len, uint8_t* out_ptr, size_t out_cap);
     int32_t (*player_advancement_change)(void* host, uint64_t ctx, uint64_t player, const uint8_t* id_ptr, size_t id_len, const uint8_t* criterion_ptr, size_t criterion_len, uint32_t grant, uint32_t* out);
-    void* reserved_322[2];
+    int32_t (*command_run_now)(void* host, uint64_t ctx, const uint8_t* from_ptr, size_t from_len, const uint8_t* line_ptr, size_t line_len, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*player_run_command_now)(void* host, uint64_t ctx, uint64_t player, const uint8_t* line_ptr, size_t line_len, uint8_t* out_ptr, size_t out_cap);
     int32_t (*registry_names)(void* host, uint64_t ctx, const uint8_t* registry_ptr, size_t registry_len, uint32_t tags, uint8_t* out_ptr, size_t out_cap);
     int32_t (*menu_info)(void* host, uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
     int32_t (*inventory_find)(void* host, uint64_t ctx, const uint8_t* holder_ptr, size_t holder_len, uint64_t* out);
@@ -1812,7 +1814,10 @@ typedef struct CalciteHostV1 {
     int32_t (*menu_leave)(void* host, uint64_t ctx, uint64_t player);
     void* reserved_423[17];
     int32_t (*argument_look)(void* host, uint64_t ctx, const uint8_t* ask_ptr, size_t ask_len, uint8_t* out_ptr, size_t out_cap);
-    void* reserved_441[59];
+    void* reserved_441[19];
+    int32_t (*command_turn)(void* host, uint64_t ctx, int64_t number, uint32_t* out);
+    int32_t (*command_check)(void* host, uint64_t ctx, const uint8_t* from_ptr, size_t from_len, const uint8_t* line_ptr, size_t line_len, uint8_t* out_ptr, size_t out_cap);
+    void* reserved_462[38];
     int32_t (*brew_mix_add)(void* host, uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* mix_ptr, size_t mix_len);
     int32_t (*brew_mix_remove)(void* host, uint64_t ctx, const uint8_t* name_ptr, size_t name_len);
     int32_t (*brew_mix_reset)(void* host, uint64_t ctx);
@@ -3354,6 +3359,25 @@ CALCITE_V1_IMPORT("player_advancement_read") int32_t calcite_v1_player_advanceme
  * this ID. (ID 321)
  */
 CALCITE_V1_IMPORT("player_advancement_change") int32_t calcite_v1_player_advancement_change(uint64_t ctx, uint64_t player, const uint8_t* id_ptr, size_t id_len, const uint8_t* criterion_ptr, size_t criterion_len, uint32_t grant, uint32_t* out);
+/* Runs a command as the console, an entity or a command block before it returns, after everything
+ * the call has done so far, so the next call reads what came of it. It stays done if the call then
+ * fails. `command_preprocess` isn't fired. While a command runs, as within a plugin's own or an
+ * event it set off, this one goes into that one's queue, as in the game: it runs once the call and
+ * what was given before it are over, `later` is `command`, and `known` says whether it's a command
+ * they have. With `hears` it doesn't wait for that. If it can't run yet for another reason, it's
+ * queued as `command_run_console` queues it, and `later` says why: `heard`, a plugin listens to
+ * something the command can set off, and the server calls no plugin while another's call is under
+ * way; `before`, a command given before it still waits; `packets`, a plugin intercepts what
+ * clients are sent; `busy`, the server is in the middle of something; `plugin`, it's another
+ * plugin's command; or `native`, the caller is a native plugin. A line that can't be read isn't
+ * run, nobody is told, and `fault` says what's wrong with it. (ID 322)
+ */
+CALCITE_V1_IMPORT("command_run_now") int32_t calcite_v1_command_run_now(uint64_t ctx, const uint8_t* from_ptr, size_t from_len, const uint8_t* line_ptr, size_t line_len, uint8_t* out_ptr, size_t out_cap);
+/* Runs a command as a player, with what they may do, before it returns, as `command_run_now` does
+ * for the console. If it can't run yet, it's queued as `player_run_command` queues it, and `later`
+ * says why. (ID 323)
+ */
+CALCITE_V1_IMPORT("player_run_command_now") int32_t calcite_v1_player_run_command_now(uint64_t ctx, uint64_t player, const uint8_t* line_ptr, size_t line_len, uint8_t* out_ptr, size_t out_cap);
 /* The IDs in a registry, a data pack's and a plugin's too, or those of its tags as data packs
  * define them now. `not_found` if the server has no such registry. Recipes have `recipe_names`.
  * (ID 324)
@@ -3670,6 +3694,17 @@ CALCITE_V1_IMPORT("menu_leave") int32_t calcite_v1_menu_leave(uint64_t ctx, uint
  * `game_profile`, which may have to wait for Mojang's answer. (ID 440)
  */
 CALCITE_V1_IMPORT("argument_look") int32_t calcite_v1_argument_look(uint64_t ctx, const uint8_t* ask_ptr, size_t ask_len, uint8_t* out_ptr, size_t out_cap);
+/* While a command runs, has its queue call the plugin back once it comes to that, after what was
+ * given before: a call for a command whose input has `turn`, the number, and an empty `command`.
+ * So a plugin that runs a command of its own keeps to the game's order. False if no command runs,
+ * and nothing's done then. (ID 460)
+ */
+CALCITE_V1_IMPORT("command_turn") int32_t calcite_v1_command_turn(uint64_t ctx, int64_t number, uint32_t* out);
+/* Whether a line could be run: whether whoever would run it has the command its first word names,
+ * and what's wrong with the rest, as `command_run_now` would see it. Nothing's run and nobody's
+ * told. (ID 461)
+ */
+CALCITE_V1_IMPORT("command_check") int32_t calcite_v1_command_check(uint64_t ctx, const uint8_t* from_ptr, size_t from_len, const uint8_t* line_ptr, size_t line_len, uint8_t* out_ptr, size_t out_cap);
 /* Adds a mix for brewing stands while the server runs. It uses one of the ingredient and turns
  * each bottle it takes into the result. Mixes come before recipes, in the order they were added,
  * and aren't in the list of recipes. It's there until a restart, `brew_mix_remove` or a reload of
