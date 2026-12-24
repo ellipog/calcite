@@ -758,6 +758,9 @@ Uma reinicialização a quente transferiu um jogador para este processo. Este ev
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | não | O jogador. |
 | `how` | [`enum:Adoption`](types.md#adoption) | não | Como ocorreu a transferência. |
+| `connection` | [`handle:connection`](README.md#handles) | não | A conexão. |
+| `address` | `str` | não | O endereço do cliente, ou o encaminhado pelo proxy. |
+| `transferred` | `bool` | não | Se a conexão veio de uma transferência. |
 
 ## player_move
 
@@ -1553,6 +1556,14 @@ O passo de um jogador está prestes a afundar uma placa de pressão, pisotear te
 | `player` | [`handle:player`](README.md#handles) | não | O jogador. |
 | `pos` | `block_pos` | não | O bloco. |
 
+## restart_handoff
+
+Um hot restart está prestes a salvar o mundo e entregar os jogadores ao novo processo. `on_unload` vem depois do handler do último plugin. O que um handler altera é salvo e levado para o novo processo. Os handlers rodam do último plugin carregado ao primeiro. Se o restart falhar, este processo continua, e um plugin que tem `whole_world` recebe `on_reload` com a própria versão.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 112 | 1.21 | global | não | `core` |
+
 ## menu_drag
 
 Um jogador soltou depois de arrastar uma pilha pelos espaços de um menu, antes de ela ser posta neles. Um só espaço também conta.
@@ -1965,3 +1976,33 @@ A água ou a lava está prestes a fluir de um bloco para o próximo.
 | `source` | `str` | não | O tipo da entidade por trás disso, como `minecraft:player`, ou vazio se não houver. |
 | `actor` | `nbt` | não | Quem está por trás disso, como um composto com o `uuid` em quatro inteiros. Opcional. |
 | `from` | `block_pos` | não | O bloco de onde vem, se houver. Opcional. |
+
+## lectern_take
+
+Um jogador está tirando o livro de um atril. Cancelar o deixa lá.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 180 | 1.21 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador. |
+| `pos` | `block_pos` | não | O atril. |
+| `item` | `item` | não | O livro. |
+
+## book_edit
+
+Um jogador escreveu em um livro ou o assinou, e o servidor está prestes a guardar isso. Cancelar deixa o livro como estava.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 181 | 1.21 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador. |
+| `slot` | `i32` | não | O espaço da barra rápida onde o livro está, a partir de 0, ou 40 para a mão secundária. |
+| `before` | `item` | não | O livro como está. |
+| `after` | `item` | sim | O livro como ficará. |
+| `signing` | `bool` | não | Se o assinou, o que o torna um livro escrito. |

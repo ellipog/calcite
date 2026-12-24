@@ -5,6 +5,7 @@ import jrt.classes.{ILLEGAL_MONITOR_STATE_EXCEPTION, ILLEGAL_STATE_EXCEPTION, IN
 import jrt.data.{Data, Items}
 import jrt.throwable.{log_lines, stack_text}
 import jrt.vm.{Began, Stopped, Vm, Want}
+import jrt.outside.{Held}
 import jrt.waits.{EXCHANGE_FRAME, Frame, HttpAsk, HttpResult, Run, WAIT_FRAME}
 
 // A plugin's Java threads, on the one it has. `tools/jar2calcite/THREADS.md` says why it's like this.
@@ -80,6 +81,9 @@ const MOST_RUNS: i32 = 10000
 
 // How far one wait may move the plugin's clock: a minute, after which Paper stops a server that hangs.
 const MOST_AHEAD: i64 = 60000000000
+
+// The most to ask of the server in one wait, in milliseconds. It has a limit of its own, far below that.
+const MOST_HELD: i64 = 600000
 
 /// Never, as the end of a wait.
 pub const NEVER: i64 = i64.MAX
@@ -350,6 +354,7 @@ pub fn run_due(vm: mut Vm, now: i64) {
     vm.waits.at = now * 1000000
     vm.waits.newest = first_new
     vm.waits.left = MOST_RUNS
+    vm.waits.gave_up = 0
     vm.put_i(q, IS_AT_IT, 1)
     var at_first = true
     loop {
@@ -629,6 +634,24 @@ pub fn until(vm: mut Vm, nanos: i64) -> i64 {
     return if nanos == NEVER { NEVER } else { vm.now_nanos().saturating_add(nanos.max(0)) }
 }
 
+// Puts a job aside that waits, to go on in this turn of the queue or a later one.
+fn stops(vm: mut Vm, want: Want) -> Thrown {
+    vm.stop_in(Frame { who: WAIT_FRAME, prims: [want.until] })
+    vm.wanted = some(want)
+    return Thrown.Waiting
+}
+
+// Holds the server up until something comes from outside, or it's `next`, as Paper's main thread does, and says
+// how that ended.
+fn holds(vm: mut Vm, next: i64) -> Held {
+    let now = vm.now_nanos()
+    let millis = if next == NEVER { MOST_HELD } else { ((next - now).max(0) + 999999) / 1000000 }
+    let (took, how) = vm.host.wait_outside(millis.min(MOST_HELD))
+    let then = now.saturating_add(took * 1000000)
+    vm.waits.ahead = if how == Held.TimeUp and next != NEVER { then.max(next) } else { then }
+    return how
+}
+
 fn hurry(vm: mut Vm) -> bool {
     for i in 0..vm.hurries.len() {
         let work = vm.hurries[i]
@@ -639,7 +662,8 @@ fn hurry(vm: mut Vm) -> bool {
     return false
 }
 
-/// Waits. True once what it waits for is there, and false once its time is up.
+/// Waits. True once what it waits for is there, and false once its time is up, or for something from outside
+/// that the server can't wait for any longer.
 //~ pausable
 pub fn pause(vm: mut Vm, want: Want) -> bool ! Thrown {
     let most = vm.now_nanos().saturating_add(MOST_AHEAD)
@@ -658,10 +682,9 @@ pub fn pause(vm: mut Vm, want: Want) -> bool ! Thrown {
             }
         }
         rests = false
-        if vm.waits.pins == 0 and (not is_server_thread(mut vm) or want.outside or asks_outside(vm)) {
-            vm.stop_in(Frame { who: WAIT_FRAME, prims: [want.until] })
-            vm.wanted = some(want)
-            fail Thrown.Waiting
+        let can_stop = vm.waits.pins == 0
+        if can_stop and not is_server_thread(mut vm) {
+            fail stops(mut vm, want)
         }
         // It can't stop, so the others get their turn while it stands here.
         if run_another(mut vm, since) {
@@ -671,10 +694,34 @@ pub fn pause(vm: mut Vm, want: Want) -> bool ! Thrown {
             continue
         }
         let next = next_time(mut vm).min(want.until)
+        if want.outside or asks_outside(vm) {
+            match holds(mut vm, next) {
+                Came | TimeUp => continue,
+                Limit => {
+                    // The server has stood still for as long as it may, so a task of its own goes on in a later tick.
+                    if can_stop {
+                        fail stops(mut vm, want)
+                    }
+                    // A loop that looks for an answer time and again would never get it now.
+                    if vm.waits.gave_up == 0 {
+                        vm.waits.gave_up = vm.now_nanos()
+                    }
+                    if vm.now_nanos() - vm.waits.gave_up > MOST_AHEAD {
+                        fail vm.raise(ILLEGAL_STATE_EXCEPTION, "{want.what} waited for something from outside for as long as the server can stand still. A scheduled task or another thread can wait longer")
+                    }
+                },
+                // What's waited for is a file somebody else writes, say, which a later tick can find.
+                Nothing => if can_stop and (want.outside or next > most) {
+                    fail stops(mut vm, want)
+                },
+            }
+        }
         if next <= most {
             vm.waits.ahead = next
         } else if want.until != NEVER {
             vm.waits.ahead = most
+            return false
+        } else if want.outside {
             return false
         } else {
             fail vm.raise(ILLEGAL_STATE_EXCEPTION, "{want.what} would wait for ever: nothing the plugin's other threads do ends it, and here it can't wait for a later tick")
@@ -716,7 +763,11 @@ pub fn give_way(vm: mut Vm) ! Thrown {
         return
     }
     if vm.waits.pins > 0 or is_server_thread(mut vm) {
-        _ = run_other(mut vm)
+        // One that gives way until an answer is there would spin here otherwise.
+        if not run_other(mut vm) and asks_outside(vm) {
+            let soon = vm.now_nanos() + 1000000
+            _ = holds(mut vm, soon)
+        }
         return
     }
     let tick = current_tick(mut vm)
@@ -851,14 +902,15 @@ pub fn exchange(vm: mut Vm, ask: HttpAsk, breaks: bool) -> HttpResult ! Thrown {
     if let f = vm.back_to(EXCHANGE_FRAME) {
         id = f.prims[0]
     } else {
-        if vm.waits.pins > 0 {
-            fail vm.raise(IOEXCEPTION, "Calcite can't wait for {ask.url} here, since the whole server would stop. A scheduled task or another thread can")
-        }
         id = vm.host.http_start(ask)
     }
     let ends = until(mut vm, NEVER)
-    if let err(e) = pause(mut vm, Want { what: "the network", check: is_answered, n: id, until: ends, outside: true, breaks: breaks }) {
-        fail vm.leave(e, EXCHANGE_FRAME, [], [id])
+    match pause(mut vm, Want { what: "the network", check: is_answered, n: id, until: ends, outside: true, breaks: breaks }) {
+        ok(true) => return vm.waits.answers.remove(id) ?? HttpResult.Waiting,
+        ok(false) => {
+            vm.host.http_forget(id)
+            fail vm.raise(IOEXCEPTION, "Calcite can't wait any longer for {ask.url} here, since the whole server stands still meanwhile. A scheduled task or another thread can")
+        },
+        err(e) => fail vm.leave(e, EXCHANGE_FRAME, [], [id]),
     }
-    return vm.waits.answers.remove(id) ?? HttpResult.Waiting
 }

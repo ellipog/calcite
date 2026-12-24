@@ -1,14 +1,15 @@
 module jrt.server
 
-import calcite.{CALL_KIND_ASYNC, CALL_KIND_COMMAND, CALL_KIND_RELOAD, CALL_KIND_TASK, CAP_WHOLE_WORLD, COMMAND_ANSWER_DONE, COMMAND_ANSWER_UNKNOWN, EVENT_SERVER_STARTED, EVENT_SERVER_STOPPING, LOG_LEVEL_ERROR, PRIORITY_NORMAL, PluginLimits, STATUS_BAD_LAYOUT, STATUS_INTERNAL, STATUS_MISSING_CAPABILITY, STATUS_OK, TASK_OWNER_GLOBAL, TELEPORT_CAUSE_CHORUS_FRUIT, TELEPORT_CAUSE_COMMAND, TELEPORT_CAUSE_ENDER_PEARL, TELEPORT_CAUSE_PLUGIN, TELEPORT_CAUSE_PORTAL}
+import calcite.{CALL_KIND_ASYNC, CALL_KIND_COMMAND, CALL_KIND_RELOAD, CALL_KIND_TASK, CAP_WHOLE_WORLD, COMMAND_ANSWER_DONE, COMMAND_ANSWER_UNKNOWN, EVENT_RESTART_HANDOFF, EVENT_SERVER_STARTED, EVENT_SERVER_STOPPING, LOG_LEVEL_ERROR, PRIORITY_NORMAL, PluginLimits, STATUS_BAD_LAYOUT, STATUS_INTERNAL, STATUS_MISSING_CAPABILITY, STATUS_OK, TASK_OWNER_GLOBAL, TELEPORT_CAUSE_CHORUS_FRUIT, TELEPORT_CAUSE_COMMAND, TELEPORT_CAUSE_ENDER_PEARL, TELEPORT_CAUSE_PLUGIN, TELEPORT_CAUSE_PORTAL}
 import calcite.abi
 import calcite.kit.{CommandInput, Event, input_of, to_bytes, u64_le}
 import jrt.base.{Ref, Thrown}
+import jrt.carried.{all_back}
 import jrt.completions.{for_client, last_word}
 import jrt.happenings.{Happening, Reply}
 import jrt.host.{HTTP_CALLBACK, SOCKET_CALLBACK}
 import jrt.outside.{Place, Uuid}
-import jrt.players.{Who}
+import jrt.players.{Who, forget, player_ref}
 import jrt.plugins.{Moved, Spot, enable_all, shut_down}
 import jrt.plugins
 import jrt.vm.{SPARE_BYTES, Vm}
@@ -22,7 +23,8 @@ import std.nbt.{Tag}
 //
 // The plugin's constructor and `onLoad` run as Calcite loads it, when the server takes its commands
 // but has no worlds yet. `onEnable` waits for `server_started`, before anyone can join, and
-// `onDisable` runs in `server_stopping`. Both have the five seconds a load has.
+// `onDisable` runs in `server_stopping`, or in `restart_handoff` where a new process takes over. Each has
+// the five seconds a load has.
 
 /// The callback of the task that runs every tick.
 const TICK_CALLBACK: u32 = 2
@@ -31,8 +33,11 @@ struct Machine {
     vm: Vm
     /// Whether it's been enabled since it was loaded, however that went.
     begun: bool = false
-    /// Whether a reload put it away. If the new version then won't load, the server goes on with it.
+    /// Whether a reload or a hot restart put it away. If the new version then won't load, or the restart
+    /// fails, the server goes on with it.
     put_away: bool = false
+    /// Whether that was a hot restart.
+    handed: bool = false
     stopping: bool = false
     /// How many ticks it has had.
     ticks: i64 = 0
@@ -57,7 +62,7 @@ pub fn load(token: u64, start: fn() -> Vm, makers: List<fn(mut Vm) -> Ref ! Thro
     }
     plugins.load_all(mut vm)
     var handle: u64 = 0
-    var wanted: List<u32> = [EVENT_SERVER_STARTED, EVENT_SERVER_STOPPING]
+    var wanted: List<u32> = [EVENT_SERVER_STARTED, EVENT_SERVER_STOPPING, EVENT_RESTART_HANDOFF]
     wanted.extend(events)
     for event in wanted {
         let status = abi.event_subscribe(token, event, PRIORITY_NORMAL, mut handle)
@@ -92,7 +97,7 @@ fn limit(vm: mut Vm, token: u64) {
 /// The plugin is being taken out: a reload puts another version in, or the server has stopped.
 pub fn unload(token: u64) -> i32 {
     var m = take(token) else return STATUS_OK
-    if m.begun and not m.stopping {
+    if m.begun and not m.stopping and not m.put_away {
         shut_down(mut m.vm)
         m.put_away = true
     }
@@ -131,21 +136,36 @@ pub fn lend(token: u64, runs: bool, part: fn(mut Vm, u64), n: u64) -> i32 {
 }
 
 fn begin_plugin(m: mut Machine) {
+    let was_handed = m.handed
     m.begun = true
     m.put_away = false
+    m.handed = false
     enable_all(mut m.vm)
+    if was_handed {
+        all_back(mut m.vm)
+    }
 }
 
-/// The server started or is stopping.
+/// The server started, is stopping or hands over to a new process.
 pub fn lifecycle(token: u64, event: u32) -> i32 {
     var m = take(token) else return STATUS_OK
     if event == EVENT_SERVER_STARTED and not m.begun {
         begin_plugin(mut m)
     }
+    // To the plugins a hot restart is a stop. Should it fail, they begin again.
+    if event == EVENT_RESTART_HANDOFF and m.begun and not m.stopping and not m.put_away {
+        m.put_away = true
+        m.handed = true
+        m.vm.host.stopping = true
+        shut_down(mut m.vm)
+        m.vm.host.stopping = false
+    }
     if event == EVENT_SERVER_STOPPING and not m.stopping {
         m.stopping = true
         m.vm.host.stopping = true
-        shut_down(mut m.vm)
+        if not m.put_away {
+            shut_down(mut m.vm)
+        }
     }
     put(m)
     return STATUS_OK
@@ -164,7 +184,7 @@ pub fn call(token: u64, kind: u32, target: u64, input_len: u32) -> i32 {
 
 fn reloaded(token: u64) -> i32 {
     var m = take(token) else return STATUS_OK
-    if not m.begun {
+    if not m.begun or m.handed {
         begin_plugin(mut m)
     }
     put(m)
@@ -357,6 +377,14 @@ pub fn player_quit(token: u64, id: u32) -> i32 {
         return STATUS_OK
     }
     m.vm.host.see_off(who)
+    if let at = m.vm.turned_away.position(|t| t == who) {
+        // The plugins didn't let them in as a hot restart carried them over, so nobody of theirs left.
+        _ = m.vm.turned_away.remove(at)
+        let player = player_ref(mut m.vm, who)
+        forget(mut m.vm, player, none, 0)
+        put(m)
+        return STATUS_OK
+    }
     let had = message_of(e)
     // Calcite doesn't say why they left.
     let now = plugins.player_quit(mut m.vm, who, had, "DISCONNECTED")

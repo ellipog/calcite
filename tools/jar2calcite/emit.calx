@@ -7,7 +7,7 @@ import tools.jar2calcite.pausing.{SYNCHRONIZED, can_be_dynamic, call_waits, find
 import tools.jar2calcite.library.{LibFn, VmUse, word_parts}
 import tools.jar2calcite.loaders.{shown_text}
 import tools.jar2calcite.mirror.{mirror_of, mirrored}
-import tools.jar2calcite.program.{Program, Target, Virtual, WHOLE_BOXES, check_lambda, given_by, is_nothing, is_polymorphic, is_unseen, lambda_trouble, number_method, owner_of, plain, primitive_of, runs_polymorphic, taken_by}
+import tools.jar2calcite.program.{Program, Target, Virtual, WHOLE_BOXES, check_lambda, given_by, is_around, is_nothing, is_polymorphic, is_unseen, lambda_trouble, number_method, owner_of, plain, primitive_of, runs_polymorphic, taken_by}
 
 // Writes a program as Calx. Each Java method becomes a function that takes the machine, `_vm`, and
 // fails with `Thrown` where Java throws. A method that jumps is a loop over its blocks, with the
@@ -456,6 +456,7 @@ impl Writer {
                         match self.p.exact_target(m.owner, m.name, m.desc) {
                             Function(_) | Lambda(_) => return true,
                             Library(f) => if f.vm == VmUse.Changes { return true },
+                            Around(_) => return true,
                             Nothing => {},
                         }
                     },
@@ -1528,7 +1529,8 @@ impl Writer {
             Function(i) => Call { text: "{self.p.functions[i].name}({with_vm(args)})", fails: true, wrap: "", waits: self.p.functions[i].waits },
             Library(f) => self.library_call(f, sig.result, Writer.library_args(args, sig.params)),
             Lambda(k) => Call { text: "lambda_{k}({with_vm(args)})", fails: true, wrap: "", waits: self.p.lambdas[k].waits },
-            Nothing => self.absent(what, sig.result),
+            // Only a call on any class can end up there, and `dispatcher` writes that.
+            Around(_) | Nothing => self.absent(what, sig.result),
         }
     }
 
@@ -1702,7 +1704,7 @@ impl Writer {
         if some_of.is_empty() and not is_dynamic {
             return self.target_call(other, sig, args, what)
         }
-        if some_of.len() == 1 and is_nothing(other) and not is_dynamic {
+        if some_of.len() == 1 and is_nothing(other) and not is_dynamic and not is_around(some_of[0].0) {
             if let r = receiver {
                 self.check_null(r, args[0], landing)
             } else {
@@ -1764,9 +1766,20 @@ impl Writer {
         }
         self.line("match try _vm.class_of(_o) \{")
         self.indent = "        "
+        var inside = names.copy()
+        inside[0] = "_in"
         for (t, ids) in some_of {
+            let pattern = ids.map(|i| "{i}").join(" | ")
+            if let Around(at) = t {
+                // The same call again, on the object it's around.
+                self.line("{pattern} => \{")
+                self.line("    let _in = try _vm.get_r(_o, {at})")
+                self.line("    {if sig.result == "V" { "" } else { "return " }}try call_{v}_{plain(call.name)}({with_vm(inside)})")
+                self.line("\},")
+                continue
+            }
             let c = self.target_call(t, sig, names, "")
-            self.arm(ids.map(|i| "{i}").join(" | "), c, sig.result, is_generated(t))
+            self.arm(pattern, c, sig.result, is_generated(t))
         }
         let rest = self.target_call(other, sig, names, "{call.owner}.{call.name}{call.desc}")
         self.arm("_", rest, sig.result, is_generated(other))
@@ -2220,6 +2233,20 @@ impl Writer {
         if not c.desc.starts_with("(") {
             let m = Member { owner: owner, name: c.name.copy(), desc: c.desc.copy(), on_interface: false }
             let (f, by_name) = self.p.library_static(m) else fail "the library has no {what}"
+            if c.name.ends_with("=") {
+                let value = match kind_of(c.desc) {
+                    R => "_r[0]",
+                    I => "i32.wrap(_p[0])",
+                    L => "_p[0]",
+                    F => "f32.from_bits(u32.wrap(_p[0]))",
+                    D => "f64.from_bits(u64.wrap(_p[0]))",
+                }
+                let its_args = Writer.library_args([String("_o"), String(value)], [c.desc.copy()])
+                let sets = self.library_call(f, "V", its_args)
+                self.run(sets, -1)
+                self.line("return NULL")
+                return
+            }
             let read = self.library_call(f, c.desc, if by_name { [quoted(c.name)] } else if c.is_static { [] } else { ["_o"] })
             let v = self.name()
             self.bind("let {v} = ", read, -1)
