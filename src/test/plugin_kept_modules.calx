@@ -1,0 +1,209 @@
+/// Compiled WebAssembly modules that are kept from one start to the next (D2994): a plugin is compiled once, one that
+/// counts fuel apart from one that doesn't, and runs the same from the cache. A compiled module is the machine's own code,
+/// so one that's damaged, somebody else's or could have been written by somebody else is thrown away and made again. The
+/// ones whose plugins are gone go too.
+module test.plugin_kept_modules
+
+import plugin.loader.{Notice, PluginHost, Settings}
+import plugin.module_cache.{MODULES_FOLDER, keep_module, kept_module, prune_modules}
+import plugin.wasm.{WasmConfig, WasmLimits, WasmRuntime}
+import std.env.{os}
+import std.fs.{Kind, exists, kind, list, make_dir_all, make_link, metadata, read, remove_dir_all, remove_file, rename, set_mode, temp_dir, write, write_text}
+import std.path.{join}
+
+fn joined(parts: List<List<u8>>) -> List<u8> {
+    var out = List<u8>()
+    for part in parts { out.extend(part.copy()) }
+    return out
+}
+
+// `bytes`, fewer than 128, after their number.
+fn counted(bytes: List<u8>) -> List<u8> {
+    assert(bytes.len() < 128)
+    return joined([[u8.wrap(bytes.len())], bytes.copy()])
+}
+
+fn section(id: u8, parts: List<List<u8>>) -> List<u8> {
+    return joined([[id], counted(joined(parts))])
+}
+
+// A module that loads with the status `status`.
+fn guest(status: u8) -> List<u8> {
+    let version: List<u8> = [0, 0x41, 0x80, 0x80, 0x04, 0x0B]
+    var out: List<u8> = [0x00, 0x61, 0x73, 0x6D, 1, 0, 0, 0]
+    out.extend(section(1, [[2], [0x60, 0, 1, 0x7F], [0x60, 1, 0x7E, 1, 0x7F]]))
+    out.extend(section(3, [[2, 0, 1]]))
+    out.extend(section(5, [[1, 0, 1]]))
+    out.extend(section(7, [[3], counted("memory".to_bytes()), [2, 0], counted("calcite_v1_plugin_abi".to_bytes()), [0, 0], counted("calcite_v1_on_load".to_bytes()), [0, 1]]))
+    out.extend(section(10, [[2], counted(version), counted([0, 0x41, status, 0x0B])]))
+    return out
+}
+
+fn runtime(modules: String) -> WasmRuntime {
+    return match unsafe { WasmRuntime.open(WasmConfig { allow_download: true, modules: modules.copy() }) } {
+        ok(r) => r,
+        err(_) => panic("no Wasmtime"),
+    }
+}
+
+// The files kept in `dir`, in order.
+fn names(dir: String) -> List<String> {
+    var all = list(dir)!
+    all.sort()
+    return all
+}
+
+fn compiles(dir: String) {
+    let modules = join(dir, "modules")
+    let rt = runtime(modules)
+    let first = rt.compiler().compile(guest(1), true)!
+    assert(not first.kept and first.counts_fuel and names(modules) == ["{first.key}.module"], "{names(modules)}")
+    // Only the server's own user can get at it.
+    if os() != "windows" {
+        assert(metadata(modules)!.mode & 0o777 == 0o700 and metadata(join(modules, "{first.key}.module"))!.mode & 0o777 == 0o600)
+    }
+    // The next start's runtime takes it as it is, and it's the same plugin.
+    let later = runtime(modules)
+    let again = later.compiler().compile(guest(1), true)!
+    assert(again.kept and again.key == first.key)
+    let plugin = match later.load_compiled("kept", again, 0, WasmLimits {}) {
+        ok(p) => p,
+        err(_) => panic("a kept module doesn't load"),
+    }
+    assert(plugin.abi_version >> 16 == 1 and plugin.limits.counts_fuel)
+    // One that counts no fuel is another, and so is another module.
+    let bare = later.compiler().compile(guest(1), false)!
+    let other = later.compiler().compile(guest(2), true)!
+    assert(not bare.kept and not other.kept and bare.key != first.key and other.key != first.key and other.key != bare.key and names(modules).len() == 3)
+    let bare_again = rt.compiler().compile(guest(1), false)!
+    assert(bare_again.kept and not bare_again.counts_fuel)
+    // Without a folder nothing is kept.
+    let none_kept = runtime("").compiler().compile(guest(1), true)!
+    assert(not none_kept.kept and none_kept.key.is_empty())
+}
+
+// What can be wrong with a kept module.
+const WRONGS: [str; 6] = ["a changed byte", "one cut short", "an empty one", "another one's code", "something else that's whole", "one for the other engine"]
+// What can be wrong with who may get at it.
+const RIGHTS: [str; 4] = ["one that others can write", "one that others can read", "a link to a good one", "a folder others can write to"]
+
+// Does `what` to the good module `key`, which guest 1 is compiled to.
+fn spoil(what: str, rt: WasmRuntime, dir: String, key: String, good: List<u8>) {
+    let modules = join(dir, "modules")
+    let path = join(modules, "{key}.module")
+    match what {
+        "a changed byte" => {
+            var bad = good.copy()
+            bad[bad.len() - 9] ^= 1
+            write(path, bad)!
+        },
+        "one cut short" => write(path, good[..good.len() - 1].copy())!,
+        "an empty one" => write(path, [])!,
+        "another one's code" => {
+            let other = rt.compiler().compile(guest(2), true)!
+            rename(join(modules, "{other.key}.module"), path)!
+        },
+        // Whole by its hash, and nothing Wasmtime made.
+        "something else that's whole" => assert(keep_module(modules, key, "not a module".to_bytes())),
+        // Whole by its hash, and Wasmtime's, for the engine that counts no fuel.
+        "one for the other engine" => {
+            let bare = rt.compiler().compile(guest(1), false)!
+            assert(keep_module(modules, key, kept_module(modules, bare.key)!))
+        },
+        "one that others can write" => set_mode(path, 0o622)!,
+        "one that others can read" => set_mode(path, 0o644)!,
+        "a link to a good one" => {
+            let elsewhere = join(dir, "elsewhere")
+            write(elsewhere, good)!
+            set_mode(elsewhere, 0o600)!
+            remove_file(path)!
+            make_link(elsewhere, path)!
+        },
+        "a folder others can write to" => set_mode(modules, 0o777)!,
+        _ => panic(what),
+    }
+}
+
+// Whatever is wrong with a kept module, the plugin is compiled again, and what's kept then is good.
+fn distrusts(dir: String) {
+    let modules = join(dir, "modules")
+    let rt = runtime(modules)
+    let key = rt.compiler().compile(guest(1), true)!.key.copy()
+    let path = join(modules, "{key}.module")
+    let good = read(path)!
+    let code = good[112..].copy()
+    var all: List<str> = []
+    for what in WRONGS { all.push(what) }
+    if os() != "windows" { for what in RIGHTS { all.push(what) } }
+    for what in all {
+        spoil(what, rt, dir, key, good)
+        let made = rt.compiler().compile(guest(1), true)!
+        assert(not made.kept, "{what} was taken")
+        assert(kind(path)! == some(Kind.File) and kept_module(modules, key)! == code, "{what}: a good one isn't back")
+        assert(rt.compiler().compile(guest(1), true)!.kept, "{what}: the new one isn't taken")
+    }
+    if os() != "windows" {
+        assert(read(join(dir, "elsewhere"))! == good, "what the link went to is left alone")
+        // A folder that others could only look into is closed, and what's in it is good.
+        set_mode(modules, 0o755)!
+        assert(rt.compiler().compile(guest(1), true)!.kept and metadata(modules)!.mode & 0o777 == 0o700)
+    }
+}
+// Only what's no longer used goes, and only files of its own.
+fn prunes(dir: String) {
+    let modules = join(dir, "modules")
+    let rt = runtime(modules)
+    let one = rt.compiler().compile(guest(1), true)!.key.copy()
+    _ = rt.compiler().compile(guest(2), true)!
+    let part = "0123456789abcdef0123456789abcdef.part"
+    write_text(join(modules, part), "half")!
+    write_text(join(modules, "notes.module"), "mine")!
+    var used = Set<String>()
+    used.insert(one.copy())
+    prune_modules(modules, used)
+    var left: List<String> = ["{one}.module", String("notes.module")]
+    left.sort()
+    assert(names(modules) == left, "{names(modules)}")
+    prune_modules(join(dir, "nowhere"), used)
+    assert(not exists(join(dir, "nowhere")))
+}
+
+// A server keeps its plugins' modules in its cache, and throws them away once their plugin is gone.
+fn serves(dir: String) {
+    let plugins = join(dir, "plugins")
+    make_dir_all(plugins)!
+    for (id, status) in [("one", 1u8), ("two", 2)] {
+        write(join(plugins, "{id}.wasm"), guest(status))!
+        write_text(join(plugins, "{id}.toml"), "id = \"{id}\"\nversion = \"1.0.0\"\napi_version = \"1.0\"\ncapabilities = []\n")!
+    }
+    let modules = join(join(dir, "cache"), MODULES_FOLDER)
+    var before = List<String>()
+    for start in 0..3 {
+        if start == 2 {
+            remove_file(join(plugins, "two.wasm"))!
+            remove_file(join(plugins, "two.toml"))!
+        }
+        var host = PluginHost.start(Settings { dir: plugins.copy(), cache: join(dir, "cache"), reports: join(dir, "reports"), universe: dir.copy(), wasm: some(WasmConfig { allow_download: true }) }, [])
+        for n in host.take_notices() {
+            if let Notice.Refused(id, _) = n { panic("{id} was refused") }
+        }
+        host.post_listen()
+        let now = names(modules)
+        if start == 0 { before = now.copy() }
+        assert(if start < 2 { now.len() == 2 and now == before } else { now.len() == 1 and before.contains(now[0]) }, "start {start}: {now}, not {before}")
+        host.shutdown()
+    }
+    assert(names(plugins) == ["one.toml", "one.wasm"], "nothing is kept beside the plugins")
+}
+
+pub fn main() {
+    let dir = temp_dir()!
+    for (name, test) in [("compiles", compiles), ("distrusts", distrusts), ("prunes", prunes), ("serves", serves)] {
+        let folder = join(dir, name)
+        make_dir_all(folder)!
+        test(folder)
+        println(name)
+    }
+    remove_dir_all(dir)!
+    println("ok")
+}

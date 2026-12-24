@@ -108,6 +108,7 @@ import plugin.native_v1.{table as native_table}
 import plugin.manifest.{Manifest, Version, id_problem, reserved_namespace}
 import pack.repository.{PluginPack}
 import plugin.load_watch.{LoadWatch}
+import plugin.module_cache.{MODULES_FOLDER, prune_modules}
 import plugin.load_packs.{LoadPacks, MADE_FOLDER, MadePack, PackSource, made_root}
 import plugin.native.{MappedLib, NativeInput, NativeLib, OpenError, peek, run_call, run_entry}
 import plugin.net_hooks.{ConnHooks, NetActions, NetPlugins, OutCall}
@@ -258,6 +259,13 @@ pub struct ReadsPacks {
 impl Settings {
     pub fn configure_dynamic_worlds(mut self) {
         self.features |= 1u64 << FEATURE_DYNAMIC_WORLDS
+    }
+
+    // How its WebAssembly runtime is set up: with the modules it compiles kept in the server's cache (D2994).
+    fn wasm_config(self) -> WasmConfig? {
+        var config = self.wasm.copy() else return none
+        if not self.cache.is_empty() { config.modules = join(self.cache, MODULES_FOLDER) }
+        return some(config)
     }
 
     // The budgets of the plugin `m` with the capabilities `granted`. One converted from Java has a data folder for each
@@ -4247,6 +4255,8 @@ pub struct PluginHost {
     pub running: bool = false
     /// Whether players are on, as the server says before it puts new versions in place and before it starts or stops.
     pub crowded: bool = false
+    // The compiled modules of its plugins, of those that failed to load too, so that `prune_cache` keeps them (D2994).
+    modules_used: Set<String> = Set<String>()
     // How long plugins' loading calls have taken since this tick started (D2993).
     loading_ns: u64 = 0
     /// The moves calls in the server scope asked for since the last barrier, which makes them.
@@ -4485,8 +4495,8 @@ impl PluginHost {
             if c.problem != none { continue }
             if c.foreign {
                 if warm.wasm == none {
-                    if let config = settings.wasm {
-                        if let ok(runtime) = unsafe { WasmRuntime.open(config.copy()) } {
+                    if let config = settings.wasm_config() {
+                        if let ok(runtime) = unsafe { WasmRuntime.open(config) } {
                             warm.wasm = some(runtime)
                         }
                     }
@@ -5129,19 +5139,21 @@ impl PluginHost {
 
     fn open_wasm(mut self, a: Artifact, id: String, granted: u64, budgets: Budgets) -> WasmPlugin ! String {
         if self.wasm == none {
-            let config = self.settings.wasm.copy() else fail id.copy()
+            let config = self.settings.wasm_config() else fail id.copy()
             self.wasm = some(match unsafe { WasmRuntime.open(config) } {
                 ok(runtime) => runtime,
                 err(e) => fail e.message(self.settings.locale),
             })
         }
         let limits = self.wasm_limits(budgets)
-        let engine = self.wasm else fail id.copy()
+        let compiler = if let runtime = self.wasm { runtime.compiler(gives_back: not self.crowded) } else { fail id.copy() }
         let bytes = try wasm_bytes(a)
-        let compiled = match engine.compiler(gives_back: not self.crowded).compile(bytes, limits.counts_fuel) {
+        let compiled = match compiler.compile(bytes, limits.counts_fuel) {
             ok(m) => m,
             err(why) => fail WasmError.Invalid(id.copy(), why).message(self.settings.locale),
         }
+        self.modules_used.insert(compiled.key.copy())
+        let engine = self.wasm else fail id.copy()
         return match engine.load_compiled(id.copy(), compiled, granted, limits) {
             ok(instance) => instance,
             err(e) => fail e.message(self.settings.locale),
@@ -5156,6 +5168,7 @@ impl PluginHost {
         if not fits { return try self.open_wasm(a, id, granted, budgets) }
         match precompiled {
             some(compiled) => {
+                self.modules_used.insert(compiled.key.copy())
                 let limits = self.wasm_limits(budgets)
                 let engine = self.wasm else fail id.copy()
                 return match engine.load_compiled(id.copy(), compiled, granted, limits) {
@@ -8116,6 +8129,7 @@ impl PluginHost {
             return
         }
         prune_copies(self.settings.cache.copy(), self.reloads.run.copy())
+        prune_modules(join(self.settings.cache.copy(), MODULES_FOLDER), self.modules_used)
         let made = join(self.settings.cache.copy(), MADE_FOLDER)
         if let ok(ids) = list(made.copy()) {
             for id in ids {

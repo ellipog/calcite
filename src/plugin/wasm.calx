@@ -9,6 +9,8 @@
 ///   advances their epochs each millisecond. Counting takes from a third to half of a plugin's
 ///   time, so one that may hold the tick, which its time stops long before its fuel would, runs
 ///   without it, unless a log is to replay its calls (D2992).
+/// - `WasmCompiler` compiles a module, or takes it as it was compiled at an earlier start, from the
+///   server's cache (`plugin.module_cache`, D2994).
 /// - `WasmPlugin` is one compiled plugin, from a standalone `.wasm` file or a `.calcite` bundle's
 ///   `plugin.wasm` bytes, with one dedicated `Store` for its global instance and per-worker pools of
 ///   `Store` + `Instance` for region and worldgen dispatches, one per worker so no two threads share
@@ -35,10 +37,11 @@ import plugin.abi_v1.{
     STATUS_OK, STATUS_STALE_CONTEXT, STATUS_UNSUPPORTED, check_call, dispatch, fn_by_name, fn_info,
 }
 import plugin.isolation.{WasmTiming, backstop_ns, clock_ns, native_heap, own_ns, set_clock, stalled_clock}
+import plugin.module_cache.{forget_module, keep_module, kept_module, module_key}
 import plugin.thread_clock.{call_clock_ns, call_time_since, leave_out_waits}
 import plugin.wasm_bridge.{EndpointCall, FaultKind, PluginEndpoint, PluginFault, PluginRuntime}
 import plugin.wasm_capi.{
-    Api, EXTERN_WORDS, INSTANCE_WORDS, Raw, TRAP_INTERRUPT, TRAP_OUT_OF_FUEL, Trapped, UPDATE_DEADLINE_CONTINUE,
+    Api, ENGINE_SETTINGS, EXTERN_WORDS, INSTANCE_WORDS, Raw, TRAP_INTERRUPT, TRAP_OUT_OF_FUEL, Trapped, UPDATE_DEADLINE_CONTINUE,
     Wasmtime, give_back_memory, null, words,
 }
 import plugin.wasm_sidecar.{SidecarError, WASMTIME_VERSION, library_name, locate, startup_library}
@@ -165,6 +168,8 @@ pub struct WasmConfig {
     pub allow_download: bool = false
     /// Where a downloaded sidecar is kept.
     pub cache: String = "cache"
+    /// The folder compiled modules are kept in from one start to the next, or an empty text to keep none (D2994).
+    pub modules: String = ""
     /// The default limits.
     pub limits: WasmLimits = WasmLimits {}
     /// The running server's startup selection, including a missing or unusable library.
@@ -817,19 +822,36 @@ pub fn wasmtime_version() -> str {
 pub struct WasmCompiler {
     api: Api
     engines: Engines
+    modules: String
     gives_back: bool
 }
 
 impl WasmCompiler {
     /// Compiles `bytes` into a module whose calls count fuel where `counts_fuel`, or gives
-    /// Wasmtime's words.
+    /// Wasmtime's words. One that's kept from an earlier start is taken as it is, and one that isn't
+    /// is kept for the next (D2994).
     pub fn compile(self, bytes: List<u8>, counts_fuel: bool) -> WasmModule ! String {
-        let compiled = match unsafe { self.api.compile(self.engines.of(counts_fuel), bytes) } {
+        let engine = self.engines.of(counts_fuel)
+        let keeps = not self.modules.is_empty()
+        let key = if keeps { module_key(bytes, WASMTIME_VERSION, "{if counts_fuel { "fuel" } else { "no fuel" }}, {ENGINE_SETTINGS}") } else { String() }
+        if keeps {
+            if let code = kept_module(self.modules, key) {
+                match unsafe { self.api.load_code(engine, code) } {
+                    ok(m) => return WasmModule { api: self.api, compiled: m, counts_fuel: counts_fuel, key: key, kept: true },
+                    err(_) => forget_module(self.modules, key),
+                }
+            }
+        }
+        let compiled = match unsafe { self.api.compile(engine, bytes) } {
             ok(m) => m,
             err(why) => fail why,
         }
         if self.gives_back { _ = unsafe { give_back_memory() } }
-        return WasmModule { api: self.api, compiled: compiled, counts_fuel: counts_fuel }
+        if keeps {
+            // Without room on the disk, say, the next start compiles it again.
+            if let ok(code) = unsafe { self.api.code_of(compiled) } { _ = keep_module(self.modules, key, code) }
+        }
+        return WasmModule { api: self.api, compiled: compiled, counts_fuel: counts_fuel, key: key }
     }
 }
 
@@ -841,6 +863,9 @@ pub struct WasmModule {
     compiled: Raw
     /// Whether its calls count fuel, as `WasmLimits.counts_fuel` has to say too.
     pub counts_fuel: bool
+    /// What it's called where compiled modules are kept, empty where none are, and whether it came from there.
+    pub key: String = ""
+    pub kept: bool = false
 }
 
 impl WasmModule {
@@ -906,7 +931,7 @@ impl WasmRuntime {
     /// to the system at once. A tick can wait for that, so it's not for when players are on: then it goes back once
     /// nobody is.
     pub fn compiler(self, gives_back: bool = false) -> WasmCompiler {
-        return WasmCompiler { api: self.wasmtime.value.api, engines: self.engines, gives_back: gives_back }
+        return WasmCompiler { api: self.wasmtime.value.api, engines: self.engines, modules: self.config.modules.copy(), gives_back: gives_back }
     }
 
     /// Compiles and links plugin `id` from its module's bytes, a standalone `.wasm` file's or a

@@ -1,0 +1,118 @@
+/// WebAssembly modules as Wasmtime compiled them, so that a plugin is compiled once and not at each start (D2994). A
+/// big plugin takes seconds to compile, and longer on a slow server, where it also kept a hot restart from finishing.
+///
+/// A compiled module is the machine's own code, and Wasmtime runs what it's given. So whoever can write one can run
+/// anything as the server:
+///
+/// - They're in a folder of the server's own cache that nobody else may open, never in a plugin's. If somebody else
+///   could write there, all of them are thrown away.
+/// - A file is named by what it was made from: the hash of the module, of Wasmtime's version and of the engine's
+///   settings, one that counts fuel or one that doesn't (D2992).
+/// - It's read only if it's a file, not a link, that nobody else can read or write, says it's that one, and holds what
+///   its hash says. Wasmtime then checks that it was made by the same version, for this machine. One that fails any of
+///   it is thrown away and made again.
+/// - Those of plugins that aren't there any more go once the server is up.
+module plugin.module_cache
+
+import plugin.cache.{cache_directory}
+import std.bytes.{hex}
+import std.crypto.{random_bytes}
+import std.env.{os}
+import std.fs.{Kind, create_new, kind, list, metadata, open_read, remove_file, rename, set_mode}
+import std.hash.{sha256}
+import std.path.{join}
+
+/// The folder in the server's plugin cache.
+pub const MODULES_FOLDER: str = "modules"
+const SUFFIX: str = ".module"
+// What a file begins with. Then come what it's called and the hash of what follows them.
+const MARK: str = "calcite module 1"
+const KEY: usize = 64
+const HEAD: usize = 112
+
+/// What the file for the module `bytes` is called, compiled by Wasmtime `version` with `settings`.
+pub fn module_key(bytes: List<u8>, version: str, settings: String) -> String {
+    return hex(sha256("{MARK}\n{version}\n{settings}\n{hex(sha256(bytes))}".to_bytes()))
+}
+
+// Whether only the server's user can get at something whose permission bits are `mode`. Windows has none: there it has
+// the rights of the folder the server is in.
+fn is_own(mode: u32) -> bool {
+    return mode & 0o077 == 0 or os() == "windows"
+}
+
+// Whether the folder `dir`, made if it isn't there, is the server's alone. One that others could open, as after somebody
+// copied it back, is closed to them, and is emptied first if they could write to it.
+fn own_folder(dir: String) -> bool {
+    let fresh = if let ok(none) = kind(dir) { true } else { false }
+    if let err(_) = cache_directory(dir, true) { return false }
+    let ok(about) = metadata(dir) else return false
+    if is_own(about.mode) { return true }
+    if let err(_) = set_mode(dir, 0o700) { return false }
+    if not fresh and about.mode & 0o022 != 0 { prune_modules(dir, Set<String>()) }
+    return true
+}
+
+/// The compiled module `key` in `dir`, as Wasmtime gave it, or none where there isn't one that can be trusted. One that
+/// can't is thrown away.
+pub fn kept_module(dir: String, key: String) -> List<u8>? {
+    if not own_folder(dir) { return none }
+    let path = join(dir, "{key}{SUFFIX}")
+    match kind(path) {
+        ok(none) => return none,
+        ok(some(Kind.File)) => {
+            if let good = read_module(path, key) { return some(good) }
+        },
+        _ => {},
+    }
+    forget_module(dir, key)
+    return none
+}
+
+// What the file at `path` holds, if it's whole and the one called `key`.
+fn read_module(path: String, key: String) -> List<u8>? {
+    let ok(file) = open_read(path) else return none
+    let ok(about) = file.metadata() else return none
+    if not is_own(about.mode) or about.size <= u64(HEAD) or about.size > u64(u32.MAX) { return none }
+    let ok(head) = file.read_part(0, HEAD) else return none
+    if head.len() != HEAD or head[..MARK.len() + KEY] != "{MARK}{key}".to_bytes() { return none }
+    let size = usize.wrap(about.size) - HEAD
+    let ok(code) = file.read_part(u64(HEAD), size) else return none
+    if code.len() != size or sha256(code) != head[MARK.len() + KEY..] { return none }
+    return some(code)
+}
+
+/// Keeps `code` as the compiled module `key` in `dir`: whether it could. The file is there whole or not at all.
+pub fn keep_module(dir: String, key: String, code: List<u8>) -> bool {
+    if not own_folder(dir) { return false }
+    var head = "{MARK}{key}".to_bytes()
+    head.extend(sha256(code))
+    let part = join(dir, "{hex(random_bytes(16))}.part")
+    let ok(file) = create_new(part, 0o600) else return false
+    var whole = true
+    if let err(_) = file.write_parts([(0u64, head), (u64(HEAD), code.copy())], false) { whole = false }
+    if let err(_) = file.close() { whole = false }
+    if whole {
+        if let ok = rename(part, join(dir, "{key}{SUFFIX}")) { return true }
+    }
+    if let err(_) = remove_file(part) {}
+    return false
+}
+
+/// Throws the compiled module `key` in `dir` away.
+pub fn forget_module(dir: String, key: String) {
+    if let err(_) = remove_file(join(dir, "{key}{SUFFIX}")) {}
+}
+
+/// Throws away the compiled modules in `dir` whose keys aren't in `used`, and what a server that ended while it wrote
+/// one left.
+pub fn prune_modules(dir: String, used: Set<String>) {
+    if let err(_) = cache_directory(dir) { return }
+    let ok(names) = list(dir) else return
+    for name in names {
+        let stem = if name.ends_with(SUFFIX) { name.trim_suffix(SUFFIX) } else if name.ends_with(".part") { name.trim_suffix(".part") } else { continue }
+        let ours = stem.len() == (if name.ends_with(SUFFIX) { KEY } else { KEY / 2 }) and stem.to_bytes().all(|b| (b >= b'0' and b <= b'9') or (b >= b'a' and b <= b'f'))
+        if not ours or used.contains(stem) { continue }
+        if let err(_) = remove_file(join(dir, name)) {}
+    }
+}
