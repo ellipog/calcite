@@ -16,8 +16,12 @@ pub const MAX_PLUGIN_PORTS: usize = 4
 const MAX_PORTS: usize = 32
 /// How many connections to one plugin's ports can be open at once. More wait.
 pub const MAX_CALLERS: usize = 128
-// How many can wait for a handle at one port, past which a new one is refused, as by a full backlog.
-const MAX_WAITING: usize = 128
+/// How many can wait for a handle at one port before it accepts no more. Whoever comes then waits with the
+/// system until there's room, as at a port of Java's.
+pub const MAX_WAITING: usize = 128
+// How many are taken in past that, where the system hands over all it has at once, as Linux does, or can't
+// hold them back, as Windows. A new one is refused then.
+const MOST_WAITING: usize = 1024
 // How much is read at a port between two collections. The rest stays with the system, which has the
 // other side wait.
 const MAX_HELD: usize = 4194304
@@ -141,6 +145,8 @@ struct Port {
     handle: u64
     // Whether the system still has it open. Windows closes it with its last connection (std.net).
     listens: bool = true
+    // Whether it accepts nobody for now, as enough are waiting.
+    paused: bool = false
     callers: SortedMap<u32, Caller> = SortedMap<u32, Caller>()
     held: usize = 0
 }
@@ -231,10 +237,11 @@ impl Ports {
         for p in mut self.all.values() {
             if p.held < MAX_HELD {
                 p.net.poll(0, mut events)
+                var waits = p.waits()
                 for e in events {
                     match e {
                         Event.Accepted(c) => {
-                            p.accept(c)
+                            if p.accept(c, waits) { waits += 1 }
                             self.has_news = true
                         },
                         Event.Received(c) => p.receive(c, mut out),
@@ -250,6 +257,7 @@ impl Ports {
                     }
                 }
             }
+            p.hold_back()
             if p.handle == 0 and p.callers.is_empty() { empty.push(p.number) }
         }
         for number in empty { self.drop_port(number) }
@@ -384,17 +392,37 @@ fn give(handle: u64, bytes: List<u8>, out: mut List<Came>) {
 }
 
 impl Port {
-    fn accept(mut self, conn: Conn) {
-        var waits = 0usize
+    // How many are here without a handle.
+    fn waits(self) -> usize {
+        var n = 0usize
         for (_, c) in self.callers {
-            if c.handle == 0 and not c.closing { waits += 1 }
+            if c.handle == 0 and not c.closing { n += 1 }
         }
+        return n
+    }
+
+    // Has the system keep who comes while enough are waiting, and takes them in again after that.
+    fn hold_back(mut self) {
+        if not self.listens or self.handle == 0 { return }
+        let is_full = self.waits() >= MAX_WAITING
+        if is_full and not self.paused {
+            self.paused = self.net.pause_listening(self.port)
+        } else if self.paused and not is_full {
+            self.paused = not self.net.resume_listening(self.port)
+        }
+    }
+
+    // Takes in one that came while `waits` wait. Whether it could.
+    fn accept(mut self, conn: Conn, waits: usize) -> bool {
         let from = self.net.peer(conn)
-        if self.handle == 0 or waits >= MAX_WAITING or from == none {
-            self.net.abort(conn)
-            return
+        if self.handle != 0 and waits < MOST_WAITING {
+            if let a = from {
+                self.callers.insert(conn.id(), Caller { conn: conn, from: Address { ip: plain(a.ip), port: a.port } })
+                return true
+            }
         }
-        if let a = from { self.callers.insert(conn.id(), Caller { conn: conn, from: Address { ip: plain(a.ip), port: a.port } }) }
+        self.net.abort(conn)
+        return false
     }
 
     // Ends one that has no handle, at once.
