@@ -31,6 +31,7 @@ struct Group {
 /// Recipe groups are encoded once on table changes, outside plugin callbacks.
 pub struct RecipeWire {
     groups: Map<String, Group> = Map<String, Group>()
+    holders: List<u8>? = none
 }
 
 pub fn prepare(recipes: Recipes, registries: Registries) -> RecipeWire {
@@ -38,32 +39,72 @@ pub fn prepare(recipes: Recipes, registries: Registries) -> RecipeWire {
     let codec = Codec { items: registries.builtin[index].copy(), registries: registries.copy(),
         streams: Streams.new(), shown: shown_item_ids(registries) }
     var groups = Map<String, Group>()
+    var holder_body = Writer.new()
+    var holder_count = 0i32
+    var types = Set<i32>()
     for recipe in recipes.all {
         if let group = groups.find(recipe.kind) {
             if group.oversized { continue }
         }
         var writer = Writer.new()
-        writer.string(recipe.id.to_string(), 32767)
         let value = recipe.tag()
         if field(value, "calcite:ingredients") != Tag.End or field(value, "calcite:player_only") != Tag.End {
             continue
         }
         if not codec.write(recipe.kind, value, mut writer) or writer.problem() != none { continue }
         let body = writer.into_bytes()
+        let name = recipe.id.to_string()
+        if holder_body.len() <= MAX_PAYLOAD {
+            let serializer = network_id(registries, String("minecraft:recipe_serializer"), recipe.kind.copy())
+            let kind = recipe_type(recipe.kind)
+            let type_id = network_id(registries, String("minecraft:recipe_type"), kind)
+            if let (some(serializer_id), some(t)) = (serializer, type_id) {
+                types.insert(t)
+                holder_count += 1
+                holder_body.string(name, 32767)
+                holder_body.varint(serializer_id)
+                holder_body.raw(body)
+            }
+        }
+        var entry = Writer.new()
+        entry.string(name, 32767)
+        entry.raw(body)
+        let encoded = entry.into_bytes()
         var group = groups.remove(recipe.kind) ?? Group()
-        if group.body.len() + body.len() > MAX_PAYLOAD {
+        if group.body.len() + encoded.len() > MAX_PAYLOAD {
             group.oversized = true
             group.body.clear()
         } else {
             group.count += 1
-            group.body.extend(body)
+            group.body.extend(encoded)
         }
         groups.insert(recipe.kind.copy(), group)
     }
-    return RecipeWire { groups: groups }
+    var header = Writer.new()
+    var sorted = List<i32>()
+    for t in types { sorted.push(t) }
+    sorted.sort()
+    header.varint(i32.wrap(sorted.len()))
+    for t in sorted { header.varint(t) }
+    header.varint(holder_count)
+    let holders = if header.len() + holder_body.len() <= MAX_PAYLOAD {
+        header.raw(holder_body.into_bytes())
+        some(header.into_bytes())
+    } else { none }
+    return RecipeWire { groups: groups, holders: holders }
+}
+
+fn recipe_type(serializer: String) -> String {
+    if serializer.starts_with("minecraft:crafting_") { return String("minecraft:crafting") }
+    if serializer.starts_with("minecraft:smithing_") { return String("minecraft:smithing") }
+    return serializer.copy()
 }
 
 impl RecipeWire {
+    pub fn encode_holders(self) -> List<u8>? {
+        return self.holders.copy()
+    }
+
     pub fn encode(self, serializers: List<String>) -> List<u8>? {
         var sent = Set<String>()
         var count = 0i32
@@ -356,4 +397,11 @@ fn recipe_stream_filters_serializers_and_server_only_predicates() {
     assert(reader.varint()! == 1)
     assert(reader.string(32767)! == "minecraft:repair")
     assert(reader.left() == 0)
+    var holders = Reader.new(wire.encode_holders()!)
+    assert(holders.varint()! == 1)
+    assert(holders.varint()! == network_id(registry, String("minecraft:recipe_type"), String("minecraft:crafting"))!)
+    assert(holders.varint()! == 1)
+    assert(holders.string(32767)! == "minecraft:repair")
+    assert(holders.varint()! == network_id(registry, String("minecraft:recipe_serializer"), repair)!)
+    assert(holders.left() == 0)
 }

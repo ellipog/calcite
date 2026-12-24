@@ -84,3 +84,17 @@ int32_t calcite_v1_recipe_stream(uint64_t ctx, const uint8_t* serializers_ptr, s
 | `serializers` | `str` | 客户端支持的序列化器 ID，带命名空间，以空格分隔，最多 32 KiB。 |
 
 结果： `bytes`. 以 VarInt 表示的组数。每组包含序列化器 ID 和一个表示配方数的 VarInt，随后是每条配方的 ID 及其原版网络编解码器数据。
+
+## recipe_holders_stream
+
+使用原版网络格式编码当前配方及其类型。仅由提供器匹配或无法用原版编解码器表示的配方会被省略。配方尚不可用时返回 `wrong_phase`，结果超过 1 MiB 时返回 `budget_exceeded`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 424 | 1.23 | global, region, net, live | `modded_clients` | `modded_clients` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_recipe_holders_stream(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+结果： `bytes`. 先写入 VarInt 类型数量和各类型的 VarInt 注册表 ID，再写入 VarInt 配方数量。每条配方包含标识符、VarInt 序列化器注册表 ID 和原版网络编解码器数据。

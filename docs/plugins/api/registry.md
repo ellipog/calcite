@@ -84,3 +84,17 @@ int32_t calcite_v1_recipe_stream(uint64_t ctx, const uint8_t* serializers_ptr, s
 | `serializers` | `str` | Space-separated namespaced IDs of client-supported serializers, up to 32 KiB. |
 
 Result: `bytes`. Group count as a VarInt. Each group contains a serializer identifier and a VarInt recipe count, then each recipe's identifier and vanilla stream codec body.
+
+## recipe_holders_stream
+
+Encodes the active recipes as vanilla recipe holders, including the recipe types present. Provider-only recipes and recipes that cannot be represented by vanilla codecs are omitted. Returns `wrong_phase` before recipes are ready and `budget_exceeded` if the result exceeds 1 MiB.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 424 | 1.23 | global, region, net, live | `modded_clients` | `modded_clients` | version-resilient |
+
+```c
+int32_t calcite_v1_recipe_holders_stream(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+Result: `bytes`. A VarInt count of recipe types followed by their VarInt registry IDs, then a VarInt count of recipe holders followed by each holder's identifier, VarInt serializer registry ID, and vanilla stream codec body.

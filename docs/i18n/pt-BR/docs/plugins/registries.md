@@ -268,7 +268,7 @@ No modo criativo quem escreve `custom_data` é o cliente, como no vanilla, entã
 
 `recipe_register(name, definition)` adiciona uma receita enquanto o plugin carrega. `definition` é um texto JSON na forma que uma receita de data pack tem, com um `type` completo. A chamada exige `registries`.
 
-Um plugin que sincroniza receitas com clientes com mods pode chamar `recipe_stream` quando a tabela estiver pronta. Passe os IDs de serializador que o cliente anunciou. A função codifica a tabela ativa, incluindo declarações de plugins compatíveis, com os codecs de rede vanilla. O plugin decide quando e em qual canal enviar os dados.
+Um plugin que sincroniza receitas com clientes com mods pode chamar `recipe_stream` quando a tabela estiver pronta. Passe os IDs de serializador que o cliente anunciou. A função codifica a tabela ativa, incluindo declarações de plugins compatíveis, com os codecs de rede vanilla. O plugin decide quando e em qual canal enviar os dados. Para o formato de rede de receitas vanilla, use `recipe_holders_stream`.
 
 ```calx
 import calcite.{AbiError, GlobalCtx}

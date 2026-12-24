@@ -84,3 +84,17 @@ int32_t calcite_v1_recipe_stream(uint64_t ctx, const uint8_t* serializers_ptr, s
 | `serializers` | `str` | IDs com namespace dos serializadores compatíveis com o cliente, separados por espaços. Limite de 32 KiB. |
 
 Resultado: `bytes`. A quantidade de grupos como VarInt. Cada grupo contém o ID do serializador, a quantidade de receitas como VarInt e, para cada receita, seu ID e o corpo do codec de rede vanilla.
+
+## recipe_holders_stream
+
+Codifica as receitas ativas no formato de rede vanilla e inclui os tipos presentes. Omite receitas exclusivas de provedores ou incompatíveis com os codecs vanilla. Retorna `wrong_phase` antes de as receitas estarem prontas e `budget_exceeded` se o resultado exceder 1 MiB.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 424 | 1.23 | global, region, net, live | `modded_clients` | `modded_clients` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_recipe_holders_stream(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+Resultado: `bytes`. Quantidade de tipos e seus IDs de registro em VarInt, seguidos da quantidade de receitas em VarInt. Cada receita contém seu identificador, o ID do serializador em VarInt e o corpo do codec de rede vanilla.

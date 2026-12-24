@@ -268,7 +268,7 @@ A dispenser drops a plugin's item, whatever it does with the item's `base`, unle
 
 `recipe_register(name, definition)` adds a recipe while the plugin loads. `definition` is JSON text in the form a data pack recipe has, with a full `type`. It needs `registries`.
 
-A plugin that synchronizes recipes to modded clients can call `recipe_stream` after the recipe table is ready. Pass the serializer IDs the client announced. It encodes the active table, including compatible plugin declarations, with the vanilla network codecs. The plugin decides when and on which channel to send the bytes.
+A plugin that synchronizes recipes to modded clients can call `recipe_stream` after the recipe table is ready. Pass the serializer IDs the client announced. It encodes the active table, including compatible plugin declarations, with the vanilla network codecs. The plugin decides when and on which channel to send the bytes. For a payload that uses vanilla recipe holders, use `recipe_holders_stream`.
 
 ```calx
 import calcite.{AbiError, GlobalCtx}

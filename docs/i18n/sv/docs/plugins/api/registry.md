@@ -84,3 +84,17 @@ int32_t calcite_v1_recipe_stream(uint64_t ctx, const uint8_t* serializers_ptr, s
 | `serializers` | `str` | Namnrymds-ID:n för de serialiserare som klienten stöder, åtskilda med mellanslag. Högst 32 KiB. |
 
 Resultat: `bytes`. Antalet grupper som VarInt. Varje grupp innehåller serialiserarens ID, antalet recept som VarInt och sedan varje recepts ID och data enligt vanillas nätverkskodek.
+
+## recipe_holders_stream
+
+Kodar aktiva recept och deras typer i vanillas nätverksformat. Utelämnar recept som bara en provider känner till och recept som vanillas kodekar inte kan uttrycka. Ger `wrong_phase` innan recepten är klara och `budget_exceeded` om resultatet överstiger 1 MiB.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 424 | 1.23 | global, region, net, live | `modded_clients` | `modded_clients` | versionstålig |
+
+```c
+int32_t calcite_v1_recipe_holders_stream(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+Resultat: `bytes`. Antal typer och deras register-ID:n som VarInt, följt av antalet recept som VarInt. Varje recept har sin identifierare, serialiserarens register-ID som VarInt och vanillas kodade receptdata.

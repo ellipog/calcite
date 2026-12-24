@@ -84,3 +84,17 @@ int32_t calcite_v1_recipe_stream(uint64_t ctx, const uint8_t* serializers_ptr, s
 | `serializers` | `str` | Navneroms-ID-er til serializerne klienten støtter, atskilt med mellomrom. Høyst 32 KiB. |
 
 Resultat: `bytes`. Antall grupper som VarInt. Hver gruppe har en serializer-ID, antall oppskrifter som VarInt og deretter hver oppskrifts ID og vanilla-nettverkskodekens data.
+
+## recipe_holders_stream
+
+Koder aktive oppskrifter og oppskriftstypene i vanillas nettverksformat. Utelater oppskrifter som bare en provider kjenner, og oppskrifter uten egnet vanilla-kodek. Gir `wrong_phase` før oppskriftene er klare, og `budget_exceeded` over 1 MiB.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 424 | 1.23 | global, region, net, live | `modded_clients` | `modded_clients` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_recipe_holders_stream(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+Resultat: `bytes`. Antall typer og type-ID-er som VarInt, så antall oppskrifter som VarInt. Hver oppskrift har identifikator, serializerens register-ID som VarInt og data etter vanillas kodek.
