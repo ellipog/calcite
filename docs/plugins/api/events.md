@@ -3531,6 +3531,19 @@ A command block, or a minecart with one, is about to run its command. Cancelling
 | `name` | `str` | no | The name it goes by: its custom name, or `@`. |
 | `command` | `str` | yes | The command as it's written, with a `/` first or without. |
 
+## player_lunge
+
+A player is about to lunge with their spear, after what the stab itself did. Cancelling keeps them where they are, without the lunge's wear, exhaustion and sound.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 247 | 1.23 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player. |
+| `power` | `i32` | yes | How strong it is: the level of the spear's enchantment. The push and the exhaustion grow with it. Any number will do: 0 doesn't push them, and one below that pushes them backwards. |
+
 ## block_shear
 
 A player is about to use shears on a block: to carve a pumpkin, take honeycomb from a hive, or stop a plant from growing.

@@ -3531,6 +3531,19 @@ Ett kommandoblock, eller en gruvvagn med ett, är på väg att köra sitt komman
 | `name` | `str` | nej | Namnet det går under: namnet det har fått, eller `@`. |
 | `command` | `str` | ja | Kommandot som det är skrivet, med eller utan ett `/` först. |
 
+## player_lunge
+
+En spelare är på väg att göra ett utfall med sitt spjut, efter det själva stöten gjorde. Avbryter du stannar de där de är, utan utfallets slitage, utmattning och ljud.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 247 | 1.23 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
+| `power` | `i32` | ja | Hur kraftigt det är: nivån på spjutets förtrollning. Knuffen och utmattningen ökar med den. Vilket tal som helst går bra: 0 knuffar dem inte, och ett tal under det knuffar dem bakåt. |
+
 ## block_shear
 
 En spelare är på väg att använda sax på ett block: för att snida en pumpa, ta vaxkakor ur en bikupa eller hindra en växt från att växa.

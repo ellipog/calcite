@@ -3531,6 +3531,19 @@ Un bloque de comandos, o una vagoneta con uno, está a punto de ejecutar su coma
 | `name` | `str` | no | El nombre con el que se le conoce: el que se le ha puesto, o `@`. |
 | `command` | `str` | sí | El comando tal como está escrito, con o sin una `/` delante. |
 
+## player_lunge
+
+Un jugador está a punto de hacer una embestida con su lanza, después de lo que hizo la estocada en sí. Al cancelar se queda donde está, sin el desgaste, el agotamiento ni el sonido de la embestida.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 247 | 1.23 | region | sí | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | El jugador. |
+| `power` | `i32` | sí | Lo fuerte que es: el nivel del encantamiento de la lanza. El empuje y el agotamiento crecen con él. Vale cualquier número: 0 no lo empuja, y uno menor lo empuja hacia atrás. |
+
 ## block_shear
 
 Un jugador está a punto de usar tijeras en un bloque: para tallar una calabaza, sacar panal de una colmena o detener el crecimiento de una planta.

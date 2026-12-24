@@ -3531,6 +3531,19 @@ Um bloco de comando, ou um carrinho com um, está prestes a executar o comando d
 | `name` | `str` | não | O nome pelo qual ele atende: o que recebeu, ou `@`. |
 | `command` | `str` | sim | O comando como está escrito, com ou sem uma `/` na frente. |
 
+## player_lunge
+
+Um jogador está prestes a dar uma investida com a lança, depois do que a estocada em si fez. Cancelar o deixa onde está, sem o desgaste, a exaustão e o som da investida.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 247 | 1.23 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador. |
+| `power` | `i32` | sim | A força dela: o nível do encantamento da lança. O empurrão e a exaustão crescem com ele. Qualquer número serve: 0 não o empurra, e um menor o empurra para trás. |
+
 ## block_shear
 
 Um jogador está prestes a usar uma tesoura em um bloco: para esculpir uma abóbora, tirar favos de uma colmeia ou impedir uma planta de crescer.
