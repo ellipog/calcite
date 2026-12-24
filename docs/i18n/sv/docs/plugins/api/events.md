@@ -4011,6 +4011,19 @@ En klient under konfigurationen är på väg att få uppförandekoden, som spela
 | `player` | [`handle:player`](README.md#handles) | nej | Spelaren som loggar in. De är inte online ännu. |
 | `text` | `str` | ja | Texten, på klientens språk om servern har den. Saknas om servern inte har någon. En tom ber inte om något, och en på över 32767 tecken ändrar inget. Valfritt. |
 
+## player_loaded
+
+En spelares klient säger att den har läst in världen runt spelaren, eller har inte sagt det inom 60 ticks efter att spelaren kom in eller återuppstod. Fram till dess bortser servern från hur spelaren rör sig och vad spelaren gör.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 318 | 1.23 | region | nej | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
+| `timeout` | `bool` | nej | Om de 60 ticken har gått utan att klienten har sagt det. |
+
 ## bundle_select
 
 En spelare gick till ett annat föremål i en bunt i menyn som är öppen eller i sitt inventarium. Det kommer ut först.

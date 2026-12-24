@@ -4011,6 +4011,19 @@ Um cliente em configuração está prestes a receber o código de conduta, que o
 | `player` | [`handle:player`](README.md#handles) | não | O jogador que está entrando. Ele ainda não está online. |
 | `text` | `str` | sim | O texto, no idioma do cliente se o servidor o tiver. Falta se o servidor não tem nenhum. Um vazio não pede nada, e um com mais de 32767 caracteres não muda nada. Opcional. |
 
+## player_loaded
+
+O cliente de um jogador diz que carregou o mundo ao redor dele, ou não disse isso nos 60 ticks depois de entrar ou renascer. Até lá, o servidor ignora como o jogador se move e o que faz.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 318 | 1.23 | region | não | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador. |
+| `timeout` | `bool` | não | Se os 60 ticks passaram sem o cliente dizer isso. |
+
 ## bundle_select
 
 Um jogador passou para outro item de uma trouxa no menu que tem aberto ou no inventário. Esse sai primeiro.

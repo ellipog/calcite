@@ -20,6 +20,7 @@ import jrt.object_out.{level_of, place_in}
 import jrt.object.{box_bool, box_double, box_float, box_int, box_long, new_table}
 import jrt.queues.{init as queue_init}
 import jrt.serial.{FIRST_HANDLE, MAGIC, SC_BLOCK_DATA, SC_EXTERNALIZABLE, SC_SERIALIZABLE, SC_WRITE_METHOD, Slot, TC_ARRAY, TC_BLOCKDATA, TC_BLOCKDATALONG, TC_CLASS, TC_CLASSDESC, TC_ENDBLOCKDATA, TC_ENUM, TC_EXCEPTION, TC_LONGSTRING, TC_NULL, TC_OBJECT, TC_PROXYCLASSDESC, TC_REFERENCE, TC_RESET, TC_STRING, add_item, class_description, item_at, item_count, known, new_items, set_item}
+import jrt.serial_filter.{BYTES, COUNT, FILTER, check, check_named}
 import jrt.serial_time.{time_from}
 import jrt.sets.{empty_set, of_array as set_of, singleton, unmodifiable_set}
 import jrt.streams_io.{is_read_whole, ready_now, take_bytes}
@@ -106,7 +107,17 @@ fn raw(vm: mut Vm, this: Ref, n: usize) -> List<u8> ! Thrown {
     if out.len() < n {
         fail at_end(mut vm)
     }
+    let had = vm.peek_l(this, BYTES)
+    vm.put_l(this, BYTES, had + i64.wrap(n))
     return out
+}
+
+// Asks the plugin's filter whether it lets this class be read.
+fn filtered(vm: mut Vm, this: Ref, name: String, length: i64) ! Thrown {
+    if vm.peek_r(this, FILTER) == NULL { return }
+    let is_there = name.starts_with("[") or known(name) != none or vm.classes.any(|c| c.is_known and c.name == name)
+    let depth = vm.peek_i(this, DEPTH)
+    try check_named(mut vm, this, name, is_there, length, depth)
 }
 
 // The next byte, which stays.
@@ -315,6 +326,8 @@ fn read_one(vm: mut Vm, this: Ref) -> Ref ! Thrown {
     let depth = vm.peek_i(this, DEPTH)
     vm.put_i(this, IN_BLOCK, 0)
     vm.put_i(this, DEPTH, depth + 1)
+    let read = vm.peek_l(this, COUNT)
+    vm.put_l(this, COUNT, read + 1)
     let deep = (try vm.deeper(EACH)) - EACH
     var made = NULL
     var problem: Thrown? = none
@@ -349,7 +362,12 @@ fn read_any(vm: mut Vm, this: Ref) -> Ref ! Thrown {
     let what = (try raw(mut vm, this, 1))[0]
     match what {
         TC_NULL => return NULL,
-        TC_REFERENCE => return try referred(mut vm, this),
+        TC_REFERENCE => {
+            let had = try referred(mut vm, this)
+            let depth = vm.peek_i(this, DEPTH)
+            try check(mut vm, this, NULL, -1, depth)
+            return had
+        },
         TC_STRING | TC_LONGSTRING => {
             let n = if what == TC_STRING { (try raw_number(mut vm, this, 2)) & 0xFFFF } else { try raw_number(mut vm, this, 8) }
             if n < 0 or n > i64(i32.MAX) {
@@ -389,8 +407,17 @@ fn resolved(vm: mut Vm, this: Ref, at: i32, o: Ref) -> Ref ! Thrown {
     if made != o {
         let handles = vm.peek_r(this, HANDLES)
         set_item(mut vm, handles, at, made)
+        try replaced(mut vm, this, made)
     }
     return made
+}
+
+// Another object in place of the one that was read, which the filter is asked of too.
+fn replaced(vm: mut Vm, this: Ref, made: Ref) ! Thrown {
+    if made == NULL or vm.peek_r(this, FILTER) == NULL { return }
+    let class = vm.classes[usize.wrap(vm.class_at(made))].name.copy()
+    let length = if class.starts_with("[") { i64(try vm.array_length(made)) } else { -1i64 }
+    try filtered(mut vm, this, class, length)
 }
 
 fn text_of(vm: Vm, o: Ref) -> String {
@@ -445,6 +472,9 @@ fn read_class(vm: mut Vm, this: Ref) -> Ref ! Thrown {
         var desc = kind.copy()
         if kind == "L" or kind == "[" {
             let text = try read_one(mut vm, this)
+            // Not one of the stream's objects to a filter.
+            let read = vm.peek_l(this, COUNT)
+            vm.put_l(this, COUNT, read - 1)
             desc = try vm.text(text)
             if not desc.starts_with(kind) {
                 fail corrupted(mut vm, "invalid type of {slot}: {desc}")
@@ -470,6 +500,8 @@ fn read_class(vm: mut Vm, this: Ref) -> Ref ! Thrown {
             vm.put_r(about, D_NAME, chosen)
         }
     }
+    let its = name_in(vm, about)
+    try filtered(mut vm, this, its, -1)
     let above = try read_class(mut vm, this)
     vm.put_r(about, D_ABOVE, above)
     return about
@@ -531,6 +563,7 @@ fn read_array(vm: mut Vm, this: Ref) -> Ref ! Thrown {
     if not name.starts_with("[") or n < 0 {
         fail corrupted(mut vm, "invalid array: {name}, {n}")
     }
+    try filtered(mut vm, this, name, i64(n))
     let class = vm.class_named(name)
     let kind = name[1..2].copy()
     let each: usize = match kind {
@@ -651,6 +684,8 @@ fn read_ordinary(vm: mut Vm, this: Ref) -> Ref ! Thrown {
     if made != o or item_at(vm, handles, at) != made {
         set_item(mut vm, handles, at, made)
     }
+    // Java's own classes that become another as they're read.
+    if made != NULL and vm.classes[usize.wrap(vm.class_at(made))].name != name { try replaced(mut vm, this, made) }
     return try resolved(mut vm, this, at, made)
 }
 
