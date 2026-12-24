@@ -41,13 +41,14 @@ module server.chunk_jobs
 
 import datafix.chunk.{ChunkContext as FixContext, upgrade_chunk}
 import datafix.fixes.{Upgrade as Fixed}
+import gpu.service.{Card, CardUse, Ticket, start_card}
 import nbt.tag.{Tag}
 import pack.data.{Data}
 import protocol.ids.{DATA_VERSION}
 import protocol.play.{LightData, LightLayer}
 import server.contain.{Budget, ContainTest, Site, contained_report}
 import server.crash.{Category, ContainedReport, ContainedTarget, CrashReport, ReportKind, chunk_file, sanitize_name}
-import server.i18n.{Locale, ParkEvent, ParkFailure, ParkLine}
+import server.i18n.{CardLine, Locale, ParkEvent, ParkFailure, ParkLine}
 import server.log.{Entry, Look}
 import server.threads.{here, readers_at_once, savers_at_once}
 import server.unstored.{Unstored}
@@ -7427,6 +7428,361 @@ struct GenState {
     looked: Map<i64, bool> = Map<i64, bool>()
     terrain: PendingTerrain = PendingTerrain {}
     record_terrain: bool = false
+    // The graphics card, where it's used, once it's been asked for anything (D2619).
+    card: CardLink? = none
+}
+
+// What the generator's asked the graphics card for: the chunks whose terrain is next.
+struct CardLink {
+    card: Card? = none
+    // How many values a chunk has, once it's known the card can work them out.
+    count: usize = 0
+    // Whether the card's been given up on and the log says so.
+    ended: bool = false
+    asked: Map<i64, Shared<Ticket>> = Map<i64, Shared<Ticket>>()
+    // Those a worker has now, and how many chunks have been made with the card's values in each
+    // region, by its place: what there is to look over if the card turns out to be wrong.
+    given: Map<i64, Shared<Ticket>> = Map<i64, Shared<Ticket>>()
+    made: Map<(i32, i32), u64> = Map<(i32, i32), u64>()
+    // The chunks asked for, oldest first, and when, in nanoseconds from when the thread began.
+    order: Deque<(i64, u64)> = Deque<(i64, u64)>()
+    // Whether a pregeneration was running, and what had been made with the card's values, and
+    // without as they hadn't come, when it started.
+    pregen: bool = false
+    used: u64 = 0
+    missed: u64 = 0
+}
+
+// The most values asked for and not yet used, 64 MB of them: about a thousand of the Overworld's
+// chunks, at 64 KB each.
+const MOST_ASKED: usize = 16777216
+
+// How many of them are kept while there's nothing to make: what's around a player who's stopped,
+// or who gets to the next chunks only every few seconds.
+const KEPT_ASKED: usize = 4194304
+
+// How long a chunk that's been asked for in play isn't given up for another's sake. When more are
+// wanted at once than there's room for, the first are the next to be made. A pregeneration's
+// oldest is always given up, as the card does the last asked for first and is long past it.
+const SOON_NANOS: u64 = 2000000000
+
+// And for the sake of one that may never be made.
+const MAYBE_NANOS: u64 = 10000000000
+
+// Whether the graphics card's to be asked for anything now.
+fn card_wanted(s: GenState) -> bool {
+    if let setup = s.saved_setup {
+        if let card = setup.value.card {
+            if card.standing.value.off() {
+                return false
+            }
+            return match card.settings.use {
+                CardUse.Always => true,
+                CardUse.Pregen => s.pregen == some(true),
+            }
+        }
+    }
+    return false
+}
+
+// Asks the graphics card for the terrain of the chunk at `x`, `z`, unless it has been already.
+// `sure` is whether that terrain's next to be made: one that may not be is only asked for while
+// half the room's free, or what takes it has been there long.
+fn ask_card(s: mut GenState, x: i32, z: i32, sure: bool) {
+    if s.card == none {
+        s.card = start_link(mut s)
+    }
+    if let link = mut s.card {
+        let key = chunk_key(x, z)
+        if link.count == 0 or link.asked.contains(key) {
+            return
+        }
+        let most = (MOST_ASKED / link.count).max(1)
+        if let card = link.card {
+            if card.standing.value.held() >= u64(most) * 2 {
+                // The service has more than the card gets to, or is stuck: it isn't given more.
+                return
+            }
+        }
+        let now = unsafe { Instant.now() }.nanos_since(s.began)
+        let room = if sure { most } else { (most / 2).max(1) }
+        let spared = if s.pregen == some(true) { 0u64 } else if sure { SOON_NANOS } else { MAYBE_NANOS }
+        while link.asked.len() >= room {
+            let (oldest, when) = link.order.pop_first() ?? { break }
+            if now - when < spared and link.asked.contains(oldest) {
+                link.order.push_first((oldest, when))
+                return
+            }
+            if let t = link.asked.remove(oldest) {
+                // What never came to be made isn't worked out either.
+                _ = t.value.take()
+            }
+        }
+        if link.order.len() > 4 * most {
+            // Those made since are still in the order: only those not made are kept.
+            var order = Deque<(i64, u64)>()
+            while let (k, when) = link.order.pop_first() {
+                if link.asked.contains(k) {
+                    order.push_last((k, when))
+                }
+            }
+            link.order = order
+        }
+        let ticket = Shared(Ticket.new(x, z, link.count))
+        link.asked.insert(key, ticket.copy())
+        link.order.push_last((key, now))
+        if let card = mut link.card {
+            card.ask(ticket)
+        }
+    }
+}
+
+// How often the thread looks at how the graphics card's doing while there's nothing else to do.
+const CARD_LOOK: u64 = 5000000000
+
+// Whether there may be something to say of the graphics card: it's still used here, or chunks it
+// made here would have to be told of if it's found out in another dimension.
+fn card_watched(s: GenState) -> bool {
+    if let link = s.card {
+        return link.card != none and (not link.ended or not link.made.is_empty())
+    }
+    return false
+}
+
+// The card's service, started for the dimension's terrain, or none while there's no generator.
+fn start_link(s: mut GenState) -> CardLink? {
+    let made = s.made.copy() ?? { return none }
+    let setup = s.saved_setup.copy() ?? { return none }
+    let card = setup.value.card.copy() ?? { return none }
+    // A level without a density, as a flat one, has nothing for it to do.
+    let terrain = made.value.card_terrain() ?? { return some(CardLink {}) }
+    if let program = terrain.value.program {
+        if program.fill == none {
+            s.lines.push(card_entry(CardLine.PartIn("{setup.value.dimension}", program.no_fill.copy())))
+        }
+        card.standing.value.set_bulk(s.bulk)
+        let count = program.plan.result_bytes() / 4
+        return some(CardLink { card: some(start_card(program.plan.copy(), card.settings.program.copy(), card.settings.device.copy(), card.standing.copy())), count: count })
+    }
+    s.lines.push(card_entry(CardLine.NotIn("{setup.value.dimension}", terrain.value.refused.copy())))
+    return some(CardLink {})
+}
+
+// A replay makes the same chunks without the card, so it doesn't look for these.
+fn card_entry(line: own CardLine) -> Entry {
+    let words = line.words(Locale.En)
+    let entry = if line.warns() { Entry.warn(words) } else { Entry.info(words) }
+    return entry.on(gen_thread()).calcite(Look.Card(line)).diagnostic()
+}
+
+@test
+fn replays_skip_the_cards_lines() {
+    let lines = [
+        CardLine.Using(String("a card")),
+        CardLine.NotIn(String("minecraft:the_end"), String("it's flat")),
+        CardLine.PartIn(String("minecraft:the_end"), String("it rounds")),
+        CardLine.Share { dimension: String("minecraft:overworld"), used: 1, all: 2 },
+        CardLine.Wrong { dimension: String("minecraft:overworld"), x: 3, z: -4 },
+    ]
+    for line in lines {
+        let entry = card_entry(line.copy())
+        assert(not entry.replay_check, "a replay looks for \"{entry.message}\"")
+    }
+}
+
+// `job` as it goes to a worker: a terrain job with what the graphics card was asked for its
+// chunk. The card's asked as a chunk's biomes go to be made. In a pregeneration its terrain
+// follows, but in play biomes are made for chunks nobody may get to, and those mustn't take the
+// room of the ones that are made. So the chunks just past the terrain that's made are asked for
+// with it, and are there when a player moves on.
+fn with_card(s: mut GenState, sched: Scheduler, job: own Job) -> Job {
+    let pregen = s.pregen == some(true)
+    if not card_wanted(s) {
+        if let link = s.card {
+            if let card = link.card {
+                if pregen and job.corners_at() != none {
+                    // The card's been given up. The pregeneration still says out of how many
+                    // chunks its share is.
+                    card.standing.value.count_missed()
+                }
+            }
+        }
+        return job
+    }
+    for (x, z) in job.biomes_of() {
+        let sure = pregen or sched.awaits_terrain(x, z)
+        ask_card(mut s, x, z, sure: sure)
+    }
+    let (x, z) = job.terrain_at() ?? { return job }
+    if not pregen {
+        for (nx, nz) in sched.terrain_beyond(x, z) {
+            ask_card(mut s, nx, nz, sure: true)
+        }
+    }
+    if job.corners_at() == none {
+        return job
+    }
+    if let link = mut s.card {
+        if let ticket = link.asked.remove(chunk_key(x, z)) {
+            link.given.insert(chunk_key(x, z), ticket.copy())
+            return job.with_corners(ticket)
+        }
+        if let card = link.card {
+            // It wasn't asked, having enough to do.
+            card.standing.value.count_missed()
+        }
+    }
+    return job
+}
+
+// Lets go of what the graphics card was asked for and nothing made, all but the last `keep`
+// chunks: those past the edge of what was wanted.
+fn forget_asked(s: mut GenState, keep: usize) {
+    if let link = mut s.card {
+        while link.asked.len() > keep {
+            let (oldest, _) = link.order.pop_first() ?? { break }
+            if let t = link.asked.remove(oldest) {
+                _ = t.value.take()
+            }
+        }
+    }
+}
+
+// Notes the chunk at `x`, `z` as one made with the graphics card's values, if it was, now that its
+// terrain's come back from a worker.
+fn note_card(s: mut GenState, x: i32, z: i32) {
+    if let link = mut s.card {
+        if let ticket = link.given.remove(chunk_key(x, z)) {
+            if ticket.value.used() {
+                let region = (x >> 5, z >> 5)
+                link.made.insert(region, (link.made.get(region) ?? 0) + 1)
+            }
+        }
+    }
+}
+
+// The region files of `made`, those that make a rectangle as its first and last: a pregeneration
+// is one, and names thousands of them otherwise.
+fn files_of(made: Map<(i32, i32), u64>) -> String {
+    var left = Set<(i32, i32)>()
+    var order = List<(i32, i32)>()
+    for ((x, z), _) in made {
+        left.insert((x, z))
+        order.push((z, x))
+    }
+    order.sort()
+    var out = List<String>()
+    for (z, x) in order {
+        if not left.contains((x, z)) {
+            continue
+        }
+        var last_x = x
+        while left.contains((last_x + 1, z)) {
+            last_x += 1
+        }
+        var last_z = z
+        while whole_row(left, x, last_x, last_z + 1) {
+            last_z += 1
+        }
+        for rz in z..last_z + 1 {
+            for rx in x..last_x + 1 {
+                left.remove((rx, rz))
+            }
+        }
+        out.push("r.{span(x, last_x)}.{span(z, last_z)}.mca")
+    }
+    return out.join(", ")
+}
+
+fn whole_row(left: Set<(i32, i32)>, from: i32, to: i32, z: i32) -> bool {
+    for x in from..to + 1 {
+        if not left.contains((x, z)) {
+            return false
+        }
+    }
+    return true
+}
+
+// `from` to `to`, as a shell writes them out for names.
+fn span(from: i32, to: i32) -> String {
+    return if from == to { "{from}" } else { "\{{from}..{to}\}" }
+}
+
+@test
+fn files_make_rectangles() {
+    var made = Map<(i32, i32), u64>()
+    for z in -2..2 {
+        for x in -3..1 {
+            made.insert((x, z), 1024)
+        }
+    }
+    assert(files_of(made) == "r.\{-3..0\}.\{-2..1\}.mca", files_of(made))
+    made.insert((5, 0), 3)
+    made.insert((5, 1), 3)
+    made.insert((9, 9), 3)
+    made.insert((1, -2), 3)
+    assert(files_of(made) == "r.\{-3..1\}.-2.mca, r.\{-3..0\}.\{-1..1\}.mca, r.5.\{0..1\}.mca, r.9.9.mca", files_of(made))
+}
+
+// Logs what the graphics card's service says, and once a pregeneration ends how much it did.
+fn hear_card(s: mut GenState) {
+    var lines = List<CardLine>()
+    let running = s.pregen == some(true)
+    let setup = s.saved_setup.copy() ?? { return }
+    let given = setup.value.card.copy() ?? { return }
+    if let link = mut s.card {
+        if let card = mut link.card {
+            while let said = card.says() {
+                lines.push(said)
+            }
+        }
+        let standing = given.standing.copy()
+        if running and not link.pregen {
+            link.used = standing.value.used()
+            link.missed = standing.value.missed()
+        }
+        if link.pregen and not running {
+            let used = standing.value.used() - link.used
+            let all = used + standing.value.missed() - link.missed
+            if all > 0 {
+                lines.push(CardLine.Share { dimension: "{setup.value.dimension}", used: used, all: all })
+            }
+        }
+        link.pregen = running
+    }
+    if given.standing.value.off() {
+        // Here and not by the service, which may be waiting to be asked for more.
+        var ended = false
+        if let link = mut s.card {
+            ended = link.ended
+            link.ended = true
+            if let card = mut link.card {
+                card.close()
+            }
+        }
+        if not ended {
+            forget_asked(mut s, 0)
+            if let (x, z) = given.standing.value.wrong_at() {
+                lines.push(CardLine.Wrong { dimension: "{setup.value.dimension}", x: x, z: z })
+            }
+        }
+        // Each dimension says which of its own chunks the card made, once no worker has any more.
+        if given.standing.value.found_wrong() {
+            if let link = mut s.card {
+                if link.given.is_empty() and not link.made.is_empty() {
+                    var chunks: u64 = 0
+                    for (_, n) in link.made {
+                        chunks += n
+                    }
+                    lines.push(CardLine.Suspect { dimension: "{setup.value.dimension}", chunks: chunks, files: files_of(link.made) })
+                    link.made.clear()
+                }
+            }
+        }
+    }
+    for said in lines {
+        s.lines.push(card_entry(said.copy()))
+    }
 }
 
 // How often the stage times are written while the workers are busy: every second.
@@ -7654,6 +8010,9 @@ impl Task for GenThread {
                 s.busy()
                 progressed = true
             }
+            if s.card != none {
+                hear_card(mut s)
+            }
             out.flush_wake(mut s)
             if s.stages_changed and unsafe { Instant.now() }.nanos_since(s.began) >= s.stages_written_at + STAGES_EVERY {
                 write_stages(mut s)
@@ -7735,7 +8094,17 @@ impl Task for GenThread {
                     if let tx = mut dispatch_out {
                         tx.send(GEN_WAIT_ENTER)
                     }
-                    next = inbox.wait()
+                    if card_watched(s) {
+                        // What the graphics card's service has to say, or what another dimension
+                        // found of the card, doesn't wait for something to come here.
+                        let from = unsafe { Instant.now() }
+                        next = unsafe { inbox.wait_for(CARD_LOOK) }
+                        if next == none and unsafe { Instant.now() }.nanos_since(from) >= CARD_LOOK {
+                            continue
+                        }
+                    } else {
+                        next = inbox.wait()
+                    }
                 }
                 let m = next else return
                 if let GenIn.Ended = m { return }
@@ -7973,6 +8342,11 @@ impl GenOut {
             GenIn.Bulk(active) => {
                 let was_bulk = s.bulk
                 s.bulk = active
+                if let setup = s.saved_setup {
+                    if let card = setup.value.card {
+                        card.standing.value.set_bulk(active)
+                    }
+                }
                 if let g = s.sched.take() {
                     var sched = g
                     sched.cache_disk = false
@@ -8582,6 +8956,11 @@ impl GenOut {
             if stage == 1 {
                 any_starts = true
             }
+            match batch[i].0 {
+                Made.Terrain(x, z, _, _) => note_card(mut s, x, z),
+                Made.Unavailable(x, z) => note_card(mut s, x, z),
+                _ => {},
+            }
         }
         if epoch != s.epoch {
             return
@@ -8964,7 +9343,8 @@ impl GenOut {
             let task_cap = if bulk { gen_cap * 2 } else if s.save_pressured and s.join_urgent { 1usize.max(s.workers / 2) } else { s.workers * 2 }
             let save_throttled = s.save_pressured and not bulk and not urgent_gen
             while s.tasks_out < task_cap and not s.renew_due and not s.closing and not s.paused and not resting and (not save_throttled or not s.urgent_wants.is_empty()) and s.withdrawals.is_empty() {
-                let job = sched.next(urgent_only: save_throttled) else break
+                let next_job = sched.next(urgent_only: save_throttled) else break
+                let job = with_card(mut s, sched, next_job)
                 let stage_q = job.stage_queue()
                 let first_kind = job.kind()
                 var spots = List<(i32, i32)>()
@@ -8982,7 +9362,7 @@ impl GenOut {
                                 if let spot = more.terrain_at() {
                                     spots.push(spot)
                                 }
-                                jobs.push(more)
+                                jobs.push(with_card(mut s, sched, more))
                             },
                             none => i += 1,
                         }
@@ -9023,7 +9403,7 @@ impl GenOut {
                             },
                             _ => {},
                         }
-                        jobs.push(more)
+                        jobs.push(with_card(mut s, sched, more))
                     }
                 }
                 tasks.send(s.given(GenTask.Jobs(s.epoch, jobs)))
@@ -10341,6 +10721,8 @@ fn settle(s: mut GenState, out: mut GenOut, now: u64) {
     if not s.parked_failed.is_empty() {
         _ = retry_failed_parks(mut s, mut out, false, now)
     }
+    let keep = if card_wanted(s) { KEPT_ASKED / (if let link = s.card { link.count.max(1) } else { 1usize }) } else { 0usize }
+    forget_asked(mut s, keep)
     s.to_io.send(Ask.Trim)
     release_thread_mem()
 }
