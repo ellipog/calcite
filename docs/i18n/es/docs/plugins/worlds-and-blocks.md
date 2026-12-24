@@ -372,7 +372,8 @@ Desde la API 1.21. La referencia de cada llamada dice qué recibe, qué devuelve
 | [`block_drops(world, pos, state, how)`](api/block.md#block_drops) | Lo que soltaría un bloque si se rompiera, sin romperlo. |
 | [`block_act(world, pos, act)`](api/block.md#block_act) | Le hace algo a un bloque como lo hace el juego, cuando termina el paso que hizo la llamada, por orden con los bloques que coloca la llamada. |
 | [`block_update(world, pos, flags)`](api/block.md#block_update) | Hace lo que haría fijar un bloque que ya está ahí, sin fijarlo: se enteran los vecinos, los clientes o ambos. |
-| [`feature_look(world, pos, feature)`](api/world.md#feature_look) | Lo que una feature, como un árbol, colocaría en un lugar, sin colocarlo. |
+| [`feature_look(world, pos, feature, is_placed)`](api/world.md#feature_look) | Lo que una feature, como un árbol, colocaría en un lugar, sin colocarlo. |
+| [`structure_look(world, pos, structure, chunk_x, chunk_z)`](api/world.md#structure_look) | Lo que una estructura hecha en un lugar colocaría en un chunk, sin colocarlo. |
 | [`loot_look(world, roll)`](api/world.md#loot_look) | Lo que da una tabla de botín, sacado de un azar del plugin, sin ponerlo en ningún sitio. |
 | [`template_read(name)`](api/world.md#template_read) | Lee una plantilla de estructura como la tiene su archivo: una de los paquetes de datos o de la carpeta `generated` del mundo. |
 | [`template_look(world, template)`](api/world.md#template_look) | Lo que una plantilla de estructura colocaría en un lugar, sin colocarlo. |

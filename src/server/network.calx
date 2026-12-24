@@ -244,7 +244,7 @@ import server.counters.{Drawn, IdBlock, Seeds}
 import server.lent.{Common, Sequences}
 import server.level.{ChunkPacket, DeferredWeatherHit, Dropped, EMPTY_TICKS, EdgeStats, ExpPending, FillRow, FullChange, Heard, Level, LevelEvent, LevelRegistryFence, LightChanges, LevelParticles, MinedSearch, MobTerrain, PORTAL_RADIUS, Push, SPAWN_RADIUS, SectionChanges, Shot, TickStop, VERSION_SHIFT, Vehicle, WeatherReadiness, collect_ticket_anchors, promotion_order, region_about, section_key}
 import server.plugin_blocks.{block_items, block_look, break_naturally, hold_lid, place_there, tell_of_neighbor, tick_fluid_there, tick_there, update_there, use_bone_meal, work_there}
-import server.plugin_templates.{template_asked, template_tried}
+import server.plugin_templates.{placing_tried, template_asked, template_tried}
 import server.plugin_worlds.{chunk_layer, chunk_part, world_part}
 import server.link.{AUTH_PROVIDER_DISABLED, AdoptionStep, FileRead, InPass, Input, Link, LocateAnswer, LocateCame, LocateRequest, LocateStage, ReplayPlugin, Report, StreamOutcome, WorldOpen, WorldOpenOutcome, pack_publication}
 import server.play.{Dimension, DynamicDimensions, MobTypeSettings, WorldTuning}
@@ -472,8 +472,9 @@ import world.trees.{growth_fields}
 import world.block_updates.{portal_fields, let_ring, after_removal, chain_next, command_block_automatic, command_block_begins, command_block_ends, command_block_mode_switched, command_block_placed, comparator_turns_on, diode_input, falling_free, fire_state, tilt_leaf}
 import world.states.{Prop, StateCodec}
 import worldgen.shapes.{concrete_of, mossy_topper, touches_liquid, update_from_neighbours}
-import worldgen.generator.{JigsawPlacement, Placement as GenPlacement, StructurePlacement, TemplatePlacement}
+import worldgen.generator.{JigsawPlacement, PlaceBack, Placement as GenPlacement, StructurePlacement, TemplatePlacement}
 import worldgen.pieces.{Start}
+import worldgen.region.{Placing}
 import worldgen.template.{Bounds, CLOCKWISE_180, CLOCKWISE_90, COUNTERCLOCKWISE_90, FRONT_BACK, LEFT_RIGHT, MIRROR_NONE, ROTATION_NONE, EntityInfo, Template, TemplateAsk, template_path_valid, template_tag}
 import worldgen.block_entities.{light_limit, randomizable as loot_container_kind, trial_config as trial_config_read}
 import world.containers.{OpenBag, Opening, Part, items_at, items_of, keep_items, opening, put_items, start_open, stop_open}
@@ -3839,10 +3840,18 @@ impl LentChunks for ChunkLoads {
         return found
     }
 
-    fn feature(self, dim: usize, pos: PluginBlockPos, feature: String) -> (bool, List<(PluginBlockPos, u32)>)? {
+    fn feature(self, dim: usize, pos: PluginBlockPos, feature: String, is_placed: bool) -> JavaHashMap<String, Tag>? {
         let cell: [u64; 1] = [self.at]
         var network = unsafe { cell.as_ptr().cast<*Network>().read().to_box() }
-        let found = network.value.plugin_feature(dim, pos, feature)
+        let found = network.value.plugin_feature(dim, pos, feature, is_placed)
+        unsafe { _ = network.into_ptr() }
+        return found
+    }
+
+    fn structure(self, dim: usize, pos: PluginBlockPos, structure: String, chunk_x: i32, chunk_z: i32) -> JavaHashMap<String, Tag>? {
+        let cell: [u64; 1] = [self.at]
+        var network = unsafe { cell.as_ptr().cast<*Network>().read().to_box() }
+        let found = network.value.plugin_structure(dim, pos, structure, chunk_x, chunk_z)
         unsafe { _ = network.into_ptr() }
         return found
     }
@@ -39999,13 +40008,41 @@ impl Network {
 
     // What a feature would set at `pos` of world `dim`, for a plugin's call to set it itself
     // (CAL-2839).
-    fn plugin_feature(mut self, dim: usize, pos: PluginBlockPos, feature: String) -> (bool, List<(PluginBlockPos, u32)>)? {
+    fn plugin_feature(mut self, dim: usize, pos: PluginBlockPos, feature: String, is_placed: bool) -> JavaHashMap<String, Tag>? {
         if dim >= self.levels.len() { return none }
         self.give_env(dim)
-        let (placed, sets) = self.levels[dim].feature_tried(feature.copy(), pos.x, pos.y, pos.z) else return none
-        var out = List<(PluginBlockPos, u32)>()
-        for (at, state) in sets { out.push((PluginBlockPos { x: at.x, y: at.y, z: at.z }, state)) }
-        return some((placed, out))
+        let facts = self.block_facts(dim) else return none
+        self.ready_placing(dim)
+        let back = self.levels[dim].feature_tried(feature.copy(), is_placed, pos.x, pos.y, pos.z) else return none
+        self.numbered_so_far(back)
+        return some(placing_tried(facts, back.placed, back.done, self.world.settings.difficulty))
+    }
+
+    // What the structure `id` made at `pos` of world `dim` would set in one chunk, for a plugin's
+    // call to set it itself, and the box about all of it (CAL-2839).
+    fn plugin_structure(mut self, dim: usize, pos: PluginBlockPos, id: String, cx: i32, cz: i32) -> JavaHashMap<String, Tag>? {
+        if dim >= self.levels.len() { return none }
+        self.give_env(dim)
+        let facts = self.block_facts(dim) else return none
+        self.ready_placing(dim)
+        let (box, tried) = self.levels[dim].structure_tried(id, pos.x, pos.y, pos.z, cx, cz) else return none
+        var done = List<Placing>()
+        if let back = tried {
+            self.numbered_so_far(back)
+            done = back.done.copy()
+        }
+        var out = placing_tried(facts, box != none, done, self.world.settings.difficulty)
+        if let b = box { out.insert("box", Tag.IntArray([b.min_x, b.min_y, b.min_z, b.max_x, b.max_y, b.max_z])) }
+        return some(out)
+    }
+
+    // The entities made in trying a placement had their IDs and seeds, though none of them came into
+    // the world, so the next one made goes on from there.
+    fn numbered_so_far(mut self, back: PlaceBack) {
+        if let (ids, seeds) = back.numbered {
+            self.give_back_ids(ids)
+            self.give_back_seeds(seeds)
+        }
     }
 
     // The structure template `name`, as a file has it: one a structure block saved, one of the

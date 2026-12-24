@@ -730,7 +730,7 @@ O que uma feature, como uma árvore, colocaria em um lugar, sem colocar. Sai dif
 | 587 | 1.23 | server | nenhuma | `core` | independente da versão do protocolo |
 
 ```c
-int32_t calcite_v1_feature_look(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, const uint8_t* feature_ptr, size_t feature_len, uint8_t* out_ptr, size_t out_cap);
+int32_t calcite_v1_feature_look(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, const uint8_t* feature_ptr, size_t feature_len, uint32_t is_placed, uint8_t* out_ptr, size_t out_cap);
 ```
 
 | Parâmetro | Tipo | Descrição |
@@ -738,8 +738,9 @@ int32_t calcite_v1_feature_look(uint64_t ctx, uint64_t world, const uint8_t* pos
 | `world` | [`handle:world`](README.md#handles) | O mundo. |
 | `pos` | [`layout:BlockPos`](types.md#blockpos) | A posição. |
 | `feature` | `str` | O ID da feature. |
+| `is_placed` | `bool` | Se é o ID de uma feature posicionada, que escolhe sozinha os lugares em volta da posição. |
 
-Resultado: `bytes`. Um compound NBT: `placed`, 1 se ela seria colocada ali, e `blocks`, o X, o Y, o Z e o estado de cada bloco, um após o outro.
+Resultado: `bytes`. Um compound NBT: `placed`, 1 se ela seria colocada ali, `blocks`, o X, o Y, o Z e o estado de cada bloco, um após o outro, `data`, uma lista das entidades de bloco, cada uma com `pos` e `data`, e `entities`, os dados das entidades.
 
 ## chunk_look
 
@@ -948,6 +949,28 @@ int32_t calcite_v1_map_change(uint64_t ctx, const uint8_t* act_ptr, size_t act_l
 | `act` | `bytes` | Um compound NBT cujo `act` diz o quê. `make` faz um mapa de `world`, um handle, em volta de `x`, `z`, com o seu `scale`, `tracking` e `unlimited`, como `map_look` os tem. `explore` cria um que mostra os contornos do terreno, como um mapa de explorador, de `world` em volta de `x`, `z` com `scale`. `set` dá ao `map` os de `x`, `z`, `scale`, `world`, `tracking`, `unlimited` e `locked` que estiverem lá. `draw` diz se o próprio plugin desenha o `map`, `drawn`. O servidor não envia um mapa assim a ninguém: `map_wanted` o pede ao plugin, que o mostra com `show_map` de `entity_act`. |
 
 Resultado: `bytes`. Um compound NBT com o número do `map`.
+
+## structure_look
+
+O que uma estrutura feita em um lugar colocaria em um chunk, sem colocar. É a estrutura que a semente do mundo dá àquele lugar, em qualquer bioma. Perguntando pelos chunks um após o outro dentro de um tick, ela é sempre a mesma, e as partes mantêm a altura que o primeiro chunk deu a elas. Os chunks que não estão carregados contam como ar. Retorna `not_found` para uma estrutura que não existe, `bad_argument` para um lugar fora do mundo, e `budget_exceeded` para um chunk com mais blocos do que cabem. Só plugins WebAssembly podem perguntar: um plugin nativo recebe `unsupported`.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 624 | 1.23 | server | nenhuma | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_structure_look(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, const uint8_t* structure_ptr, size_t structure_len, int32_t chunk_x, int32_t chunk_z, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | O mundo. |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | A posição. A estrutura começa no chunk da posição. |
+| `structure` | `str` | O ID da estrutura. |
+| `chunk_x` | `i32` | O X do chunk. A resposta tem `box` para qualquer chunk, também para um em que a estrutura não está. |
+| `chunk_z` | `i32` | O Z do chunk. |
+
+Resultado: `bytes`. Um compound NBT: `placed`, 1 se a estrutura pode estar ali, `box`, o canto mais baixo e o mais alto dela inteira, e o que ela colocaria no chunk: `blocks`, `data` e `entities` como `feature_look` os tem.
 
 ## data_upgrade
 

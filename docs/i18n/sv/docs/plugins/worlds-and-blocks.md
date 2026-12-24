@@ -372,7 +372,8 @@ Sedan API 1.21. Varje anrops referens säger vad det tar, vad det ger och vad de
 | [`block_drops(world, pos, state, how)`](api/block.md#block_drops) | Vad ett block skulle släppa om det slogs sönder, utan att slå sönder det. |
 | [`block_act(world, pos, act)`](api/block.md#block_act) | Gör något med ett block så som spelet gör det, när steget som gjorde anropet är klart, i tur och ordning med blocken anropet sätter. |
 | [`block_update(world, pos, flags)`](api/block.md#block_update) | Gör det som att sätta ett block som redan står där skulle göra, utan att sätta det: säger till grannarna, klienterna eller båda. |
-| [`feature_look(world, pos, feature)`](api/world.md#feature_look) | Vad en feature, som ett träd, skulle sätta på en plats, utan att sätta det. |
+| [`feature_look(world, pos, feature, is_placed)`](api/world.md#feature_look) | Vad en feature, som ett träd, skulle sätta på en plats, utan att sätta det. |
+| [`structure_look(world, pos, structure, chunk_x, chunk_z)`](api/world.md#structure_look) | Vad en struktur gjord på en plats skulle sätta i en chunk, utan att sätta det. |
 | [`loot_look(world, roll)`](api/world.md#loot_look) | Vad en loot table ger, draget ur pluginens egen slump, utan att lägga det någonstans. |
 | [`template_read(name)`](api/world.md#template_read) | Läser en strukturmall så som filen har den: en från datapaketen eller från världens `generated`-mapp. |
 | [`template_look(world, template)`](api/world.md#template_look) | Vad en strukturmall skulle sätta på en plats, utan att sätta det. |

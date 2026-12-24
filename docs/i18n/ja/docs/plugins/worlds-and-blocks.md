@@ -372,7 +372,8 @@ API 1.21 以降で使えます。引数、返すもの、失敗のしかたは�
 | [`block_drops(world, pos, state, how)`](api/block.md#block_drops) | ブロックを壊さずに、壊したら何を落とすかを調べます。 |
 | [`block_act(world, pos, act)`](api/block.md#block_act) | ゲームと同じやり方でブロックに何かをします。 |
 | [`block_update(world, pos, flags)`](api/block.md#block_update) | すでにあるブロックを設定したときに起こることを、設定せずに行います。隣のブロックやクライアントに知らせます。 |
-| [`feature_look(world, pos, feature)`](api/world.md#feature_look) | 木などの feature がある場所に置くはずのブロックを、置かずに調べます。 |
+| [`feature_look(world, pos, feature, is_placed)`](api/world.md#feature_look) | 木などの feature がある場所に置くはずのブロックを、置かずに調べます。 |
+| [`structure_look(world, pos, structure, chunk_x, chunk_z)`](api/world.md#structure_look) | ある場所に作った構造物が 1 つのチャンクに置くはずのものを、置かずに調べます。 |
 | [`loot_look(world, roll)`](api/world.md#loot_look) | ルートテーブルから出るものを、どこにも入れずに、プラグイン自身の乱数で引きます。 |
 | [`template_read(name)`](api/world.md#template_read) | 構造物テンプレートをファイルにあるとおりに読みます。 |
 | [`template_look(world, template)`](api/world.md#template_look) | 構造物テンプレートがある場所に置くはずのものを、置かずに調べます。 |

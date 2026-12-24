@@ -730,7 +730,7 @@ int32_t calcite_v1_world_change(uint64_t ctx, uint64_t world, const uint8_t* act
 | 587 | 1.23 | server | 无 | `core` | 不绑定协议版本 |
 
 ```c
-int32_t calcite_v1_feature_look(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, const uint8_t* feature_ptr, size_t feature_len, uint8_t* out_ptr, size_t out_cap);
+int32_t calcite_v1_feature_look(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, const uint8_t* feature_ptr, size_t feature_len, uint32_t is_placed, uint8_t* out_ptr, size_t out_cap);
 ```
 
 | 参数 | 类型 | 说明 |
@@ -738,8 +738,9 @@ int32_t calcite_v1_feature_look(uint64_t ctx, uint64_t world, const uint8_t* pos
 | `world` | [`handle:world`](README.md#handles) | 世界。 |
 | `pos` | [`layout:BlockPos`](types.md#blockpos) | 位置。 |
 | `feature` | `str` | feature 的 ID。 |
+| `is_placed` | `bool` | 是否为已放置 feature 的 ID，它会自行在该位置周围选择地点。 |
 
-结果： `bytes`. 一个 NBT compound：会放置在那里时为 1 的 `placed`，以及依次列出每个方块的 X、Y、Z 和状态的 `blocks`。
+结果： `bytes`. 一个 NBT compound：会放置在那里时为 1 的 `placed`，依次列出每个方块的 X、Y、Z 和状态的 `blocks`，方块实体列表 `data`，每个含 `pos` 和 `data`，以及实体数据 `entities`。
 
 ## chunk_look
 
@@ -948,6 +949,28 @@ int32_t calcite_v1_map_change(uint64_t ctx, const uint8_t* act_ptr, size_t act_l
 | `act` | `bytes` | 一个 NBT 复合标签，其 `act` 说明要做什么。`make` 创建一张 `world`（句柄）中以 `x`、`z` 为中心的地图，其 `scale`、`tracking` 和 `unlimited` 与 `map_look` 中的相同。`explore` 创建一张像探险家地图那样显示地形轮廓的地图，以 `world` 的 `x`、`z` 为中心，使用 `scale`。`set` 把给出的 `x`、`z`、`scale`、`world`、`tracking`、`unlimited` 和 `locked` 设给 `map`。`draw` 用 `drawn` 说明是否由插件自己绘制 `map`。服务器不会向任何人发送这样的地图：`map_wanted` 会向插件索取，插件用 `entity_act` 的 `show_map` 来显示它。 |
 
 结果： `bytes`. 一个 NBT 复合标签，含 `map` 的编号。
+
+## structure_look
+
+在某处生成的结构会在一个区块中放置什么，但不实际放置。这是世界种子为该处给出的结构，不受生物群系限制。在同一 tick 内依次查询各区块时，始终是同一个结构，其各部分保持第一个区块所定的高度。未加载的区块视为空气。对不存在的结构返回 `not_found`，对世界之外的位置返回 `bad_argument`，区块中的方块多到放不下时返回 `budget_exceeded`。只有 WebAssembly 插件可以查询：原生插件会得到 `unsupported`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 624 | 1.23 | server | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_structure_look(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, const uint8_t* structure_ptr, size_t structure_len, int32_t chunk_x, int32_t chunk_z, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 世界。 |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | 位置。结构从该位置所在的区块开始。 |
+| `structure` | `str` | 结构的 ID。 |
+| `chunk_x` | `i32` | 区块的 X。任何区块的结果都有 `box`，包括结构不在其中的区块。 |
+| `chunk_z` | `i32` | 区块的 Z。 |
+
+结果： `bytes`. 一个 NBT compound：结构可以位于那里时为 1 的 `placed`；`box`，整个结构的最低角和最高角；以及它会在该区块中放置的内容：与 `feature_look` 形式相同的 `blocks`、`data` 和 `entities`。
 
 ## data_upgrade
 

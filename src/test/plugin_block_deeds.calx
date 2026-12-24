@@ -4,9 +4,10 @@
 /// block entity's whole data. A call of the server scope reads the data it gave a block entity, also
 /// one it placed in the same call. `block_update` does what setting a block would, for one that was put
 /// there without it, in the same call or later, and such a call sets more than 32,768 blocks. Then what
-/// `world_look`, `world_change`, `feature_look` and `chunk_look`
+/// `world_look`, `world_change`, `feature_look`, `structure_look` and `chunk_look`
 /// say and do of the world: its rules, clock, weather, spawn, border and forced chunks, read back in
-/// the call that changed them and as the game has them after, and a tree that's only looked at. Of a
+/// the call that changed them and as the game has them after, a tree that's only looked at, and a
+/// swamp hut, which stands as it was looked at once a command places it there. Of a
 /// chunk: who sees it, what's in it, its layers, a plugin's ticket for it, one loaded without waiting,
 /// and the outline of a block.
 module test.plugin_block_deeds
@@ -51,6 +52,7 @@ pub struct Mason {
     piece: Piece
     change: Change
     feature: Feature
+    structure: Structure
     chunk: Chunk
     layer: Layer
     laid: Laid
@@ -198,14 +200,52 @@ pub fn change(ctx: ServerCtx, how: Phrase, what: Greedy) -> Text ! Text {
 }
 
 @command("feature")
-pub fn feature(ctx: ServerCtx, x: i32, y: i32, z: i32, name: Greedy) -> Text ! Text {
+pub fn feature(ctx: ServerCtx, x: i32, y: i32, z: i32, is_placed: bool, name: Greedy) -> Text ! Text {
     let w = try overworld(ctx)
-    let bytes = match ctx.feature_look(w, BlockPos { x: x, y: y, z: z }, name.text) { ok(b) => b, err(e) => fail code(e) }
+    let bytes = match ctx.feature_look(w, BlockPos { x: x, y: y, z: z }, name.text, is_placed) { ok(b) => b, err(e) => fail code(e) }
+    return Text.plain("{try looked_at(ctx, bytes)}.")
+}
+
+@command("structure")
+pub fn structure(ctx: ServerCtx, x: i32, y: i32, z: i32, cx: i32, cz: i32, name: Greedy) -> Text ! Text {
+    let w = try overworld(ctx)
+    let bytes = match ctx.structure_look(w, BlockPos { x: x, y: y, z: z }, name.text, cx, cz) { ok(b) => b, err(e) => fail code(e) }
+    return Text.plain("{try looked_at(ctx, bytes)}.")
+}
+
+// Whether something would be placed, its box, which entities it has, how many block entities, and every
+// eighth of the blocks that would be there in the end.
+fn looked_at(ctx: ServerCtx, bytes: List<u8>) -> String ! Text {
     var at: usize = 0
     let Tag.Compound(fields) = decode_any(bytes, mut at)! else fail Text.plain("no compound.")
     let Tag.Byte(placed) = fields.find("placed") else fail Text.plain("no placed.")
     let Tag.IntArray(blocks) = fields.find("blocks") else fail Text.plain("no blocks.")
-    return Text.plain("placed {placed} with {if blocks.len() >= 16 and blocks.len() % 4 == 0 { "blocks" } else { "nothing" }}.")
+    let Tag.List(data) = fields.find("data") else fail Text.plain("no data.")
+    let Tag.List(entities) = fields.find("entities") else fail Text.plain("no entities.")
+    var kinds: List<String> = []
+    for one in entities {
+        if let Tag.Compound(all) = one {
+            if let Tag.String(id) = all.find("id") { kinds.push(id.copy()) }
+            for (name, _) in all { if name.starts_with("calcite:") { kinds.push(name.copy()) } }
+        }
+    }
+    var last: LinkedMap<(i32, i32, i32), i32> = LinkedMap()
+    var i: usize = 0
+    while i + 3 < blocks.len() {
+        last.insert((blocks[i], blocks[i + 1], blocks[i + 2]), blocks[i + 3])
+        i += 4
+    }
+    var some_of: List<String> = []
+    var n = 0
+    for ((x, y, z), state) in last {
+        if n % 8 == 0 {
+            let name = match ctx.block_state_name(u32.wrap(state)) { ok(t) => t, err(e) => fail code(e) }
+            some_of.push("{x} {y} {z} {name}")
+        }
+        n += 1
+    }
+    let box = if let t = fields.find("box") { t.to_snbt() } else { "none" }
+    return "placed {placed} with {if last.len() >= 4 { "blocks" } else { "nothing" }} box {box} entities {kinds.join(" ")} data {data.len()} blocks {some_of.join(";")}"
 }
 
 @command("chunk")
@@ -639,6 +679,37 @@ fn told(rig: Rig, at: usize, name: str) -> i32 {
     return n
 }
 
+// A swamp hut looked at, which then stands as it was told once `place structure` makes it there.
+fn hut(rig: mut Rig, steve: usize, waits: bool) {
+    let line = String("mason:structure 40 -60 40 2 2 minecraft:swamp_hut")
+    if not waits {
+        expect(mut rig, steve, line, "refused {STATUS_UNSUPPORTED}.")
+        return
+    }
+    rig.console(String("difficulty easy"))
+    let seen = said(mut rig, steve, line)
+    for part in ["placed 1 with blocks box [I;", "entities minecraft:witch minecraft:cat data 0 "] { check(seen.contains(part), "the hut: {seen}, not {part}") }
+    let outside = said(mut rig, steve, String("mason:structure 40 -60 40 9 9 minecraft:swamp_hut"))
+    for part in ["placed 1 with nothing box [I;", "entities  data 0 "] { check(outside.contains(part), "a chunk without the hut: {outside}, not {part}") }
+    expect(mut rig, steve, String("mason:structure 40 -60 40 2 2 minecraft:no_such_hut"), String("refused "))
+    expect(mut rig, steve, String("mason:structure 40 -60 40 2000000 2 minecraft:swamp_hut"), String("refused "))
+    check(not holds(mut rig, String("entity @e[type=minecraft:witch]")), String("the witch of a hut that was only looked at is there"))
+    let (_, listed) = seen.split_once(" blocks ") ?? (String(), String())
+    let (_, blocks) = listed.split_once(" blocks ") ?? (String(), String())
+    let (whole, _) = blocks.split_once(".\"") ?? (blocks.copy(), String())
+    let all: List<String> = whole.split(";").map(|t| t.copy())
+    check(all.len() >= 10, "too few blocks of the hut: {seen}")
+    var standing: usize = 0
+    for one in all { if holds(mut rig, "block {one}") { standing += 1 } }
+    check(standing < all.len() / 2, "{standing} of {all.len()} blocks of the hut stand before it's there")
+    rig.console(String("place structure minecraft:swamp_hut 40 -60 40"))
+    rig.tick_n(5)
+    for one in all { check(holds(mut rig, "block {one}"), "the hut hasn't {one}") }
+    check(holds(mut rig, String("entity @e[type=minecraft:witch]")), String("the placed hut has no witch"))
+    rig.console(String("kill @e[type=!minecraft:player]"))
+    rig.tick_n(25)
+}
+
 // The world's own state, as a plugin reads and changes it. One that `waits` can ask the threads
 // that read and make chunks.
 fn world(rig: mut Rig, steve: usize, waits: bool) {
@@ -666,9 +737,12 @@ fn world(rig: mut Rig, steve: usize, waits: bool) {
     check(answer(mut rig, "forceload query").contains("[3, -3]"), String("the chunk isn't forced"))
     expect(mut rig, steve, String("mason:change \"\{act:'force',x:3,z:-3,forced:0b\}\" chunks"), String("forced:[L;]"))
 
-    expect(mut rig, steve, String("mason:feature 30 -60 30 minecraft:oak"), if waits { String("placed 1 with blocks.") } else { "refused {STATUS_UNSUPPORTED}." })
+    expect(mut rig, steve, String("mason:feature 30 -60 30 false minecraft:oak"), if waits { String("placed 1 with blocks ") } else { "refused {STATUS_UNSUPPORTED}." })
+    expect(mut rig, steve, String("mason:feature 30 -60 30 true minecraft:oak_checked"), if waits { String("placed 1 with blocks ") } else { "refused {STATUS_UNSUPPORTED}." })
     check(holds(mut rig, String("block 30 -60 30 minecraft:air")), String("a tree that was only looked at stands"))
-    expect(mut rig, steve, String("mason:feature 30 -60 30 minecraft:no_such_tree"), String("refused "))
+    expect(mut rig, steve, String("mason:feature 30 -60 30 false minecraft:no_such_tree"), String("refused "))
+    expect(mut rig, steve, String("mason:feature 30 -60 30 true minecraft:no_such_tree"), String("refused "))
+    hut(mut rig, steve, waits)
     expect(mut rig, steve, String("mason:chunk 0 0 state"), String("loaded:1b"))
     expect(mut rig, steve, String("mason:chunk 0 0 state"), String("generated:1b"))
     expect(mut rig, steve, String("mason:chunk 0 0 state"), String("ticking:2b"))
