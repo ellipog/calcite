@@ -1,0 +1,314 @@
+// The packets a plugin takes apart and puts together again as the server sends them: blocks, gear, an entity's
+// data and where it is, and what players do to one, against the stand-in host.
+import code.{start}
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.boxes.{byte_box, byte_value, short_box}
+import jrt.classes.{CLIENTBOUND_BLOCK_UPDATE_PACKET, CLIENTBOUND_ENTITY_POSITION_SYNC_PACKET, CLIENTBOUND_SECTION_BLOCKS_UPDATE_PACKET, CLIENTBOUND_SET_ENTITY_DATA_PACKET, CLIENTBOUND_SET_ENTITY_MOTION_PACKET, CLIENTBOUND_SET_EQUIPMENT_PACKET, DATA_VALUE, MINECRAFT_EQUIPMENT_SLOT, MINECRAFT_INTERACTION_HAND, OBJECT, OBJECT_ARRAY, SERVERBOUND_ATTACK_PACKET, SERVERBOUND_INTERACT_PACKET}
+import jrt.enums_bukkit.{constant_at}
+import jrt.minecraft_block_packets as blocks
+import jrt.minecraft_boxes.{in_section, section_with}
+import jrt.minecraft_bundles.{build_equippable, equippable_for}
+import jrt.minecraft_entity_packets as moves
+import jrt.minecraft_items as items
+import jrt.minecraft_packet_codecs as codecs
+import jrt.minecraft_packet_parts as parts
+import jrt.minecraft_packets.{Body, PLAY, bytes_of, packet_from}
+import jrt.minecraft_places as places
+import jrt.minecraft_player_packets as players
+import jrt.minecraft_syncher as data
+import jrt.minecraft_blocks.{state_ref}
+import jrt.packet_types.{type_of}
+import jrt.object.{text_of}
+import jrt.stack.{Stack}
+import jrt.vm.{MESSAGE, Vm}
+import std.nbt.{Tag}
+
+fn main() {
+    var failed: usize = 0
+    let all: List<(str, fn(mut List<String>))> = [
+        ("one_block", one_block),
+        ("blocks_of_a_section", blocks_of_a_section),
+        ("what_is_worn", what_is_worn),
+        ("data_of_every_kind", data_of_every_kind),
+        ("where_it_is", where_it_is),
+        ("what_players_do", what_players_do),
+        ("two_halves", two_halves),
+    ]
+    for (name, part) in all {
+        var faults: List<String> = []
+        part(mut faults)
+        for f in faults {
+            println("{name}: {f}")
+        }
+        failed += faults.len()
+    }
+    assert(failed == 0, "{failed} things are wrong")
+    println("minecraft_changed_packets: all passed")
+}
+
+fn want(faults: mut List<String>, is_so: bool, said: String) {
+    if not is_so {
+        faults.push(said.copy())
+    }
+}
+
+fn why(vm: mut Vm, e: Thrown) -> String {
+    let o = vm.caught(e)
+    return "{vm.class_name(vm.class_of(o)!)}: {vm.text(vm.peek_r(o, MESSAGE))!}"
+}
+
+// The virtual machine with what a plugin has of `Pair` and of its lambdas, whose objects are arrays here.
+fn ready() -> Vm {
+    var vm = start()
+    vm.hooks.new_pair = new_pair
+    vm.hooks.pair_first = first
+    vm.hooks.pair_second = second
+    vm.hooks.accept_two = put_down
+    vm.hooks.stream_encode = halve
+    vm.hooks.stream_decode = same_buffer
+    return vm
+}
+
+fn new_pair(vm: mut Vm, a: Ref, b: Ref) -> Ref ! Thrown {
+    return vm.new_array_of(OBJECT_ARRAY, [a, b])
+}
+
+fn first(vm: mut Vm, pair: Ref) -> Ref ! Thrown {
+    _ = vm.new_text("")
+    return try vm.load_r(pair, 0)
+}
+
+fn second(vm: mut Vm, pair: Ref) -> Ref ! Thrown {
+    _ = vm.new_text("")
+    return try vm.load_r(pair, 1)
+}
+
+// Adds both to the list that's the consumer.
+fn put_down(vm: mut Vm, taker: Ref, a: Ref, b: Ref) ! Thrown {
+    var all = try vm.items(taker)
+    all.push(a)
+    all.push(b)
+    let made = vm.new_list(all)
+    let now = vm.objects[made.page()].value[made.slot()].data.copy()
+    vm.set_data(taker, now)
+}
+
+fn halve(vm: mut Vm, half: Ref, _buffer: Ref, value: Ref) ! Thrown {
+    try put_down(mut vm, half, value, value)
+}
+
+fn same_buffer(vm: mut Vm, _half: Ref, buffer: Ref) -> Ref ! Thrown {
+    _ = vm.new_text("")
+    return buffer
+}
+
+fn one_block(faults: mut List<String>) {
+    var vm = ready()
+    let at = places.new_block_pos(mut vm, -5, 70, 12)
+    let state = state_ref(mut vm, 1)
+    let packet = vm.new_object(CLIENTBOUND_BLOCK_UPDATE_PACKET)
+    blocks.new_block_update(mut vm, packet, at, state)!
+    let (id, body) = bytes_of(mut vm, packet)!
+    want(mut faults, id == 9 and body.len() == 9 and body[8] == 1, "a long and a number: {id} {body}")
+    // One from the server.
+    let came = packet_from(mut vm, false, PLAY, id, body)
+    want(mut faults, vm.class_at(came) == CLIENTBOUND_BLOCK_UPDATE_PACKET, "it has its class")
+    let its_at = blocks.block_at(mut vm, came)!
+    want(mut faults, places.pos_equals(vm, at, its_at)!, "where it was")
+    want(mut faults, blocks.block_state(mut vm, came)! == state, "the state is the same object")
+    if let ok = blocks.new_block_update(mut vm, packet, at, NULL) {
+        faults.push("a block has a state")
+    }
+}
+
+fn blocks_of_a_section(faults: mut List<String>) {
+    var vm = ready()
+    let a = places.new_block_pos(mut vm, -5, -60, 12)
+    let b = places.new_block_pos(mut vm, -16, -49, 1)
+    let section = section_with(mut vm, a)!
+    var set: List<Ref> = []
+    for at in [a, b] {
+        let place = in_section(vm, at)!
+        set.push(short_box(mut vm, place))
+    }
+    let two = vm.new_list(set)
+    let (stone, air) = (state_ref(mut vm, 1), state_ref(mut vm, 0))
+    let states = vm.new_array_of(OBJECT_ARRAY, [stone, air])
+    let packet = vm.new_object(CLIENTBOUND_SECTION_BLOCKS_UPDATE_PACKET)
+    blocks.new_section_update(mut vm, packet, section, two, states)!
+    let (id, body) = bytes_of(mut vm, packet)!
+    // X -1, Z 0 and Y -4; two blocks; 11, 12, 4 of stone and 0, 1, 15 of air.
+    want(mut faults, id == 87 and body[..9] == [255, 255, 252, 0, 0, 15, 255, 252, 2], "the section: {body}")
+    let taker = vm.new_list([])
+    let came = packet_from(mut vm, false, PLAY, id, body)
+    blocks.run_updates(mut vm, came, taker)!
+    let got = vm.items(taker)!
+    want(mut faults, got.len() == 4, "a call for each block")
+    if got.len() == 4 {
+        want(mut faults, places.pos_equals(vm, a, got[0])! and got[1] == stone, "the first: {places.pos_of(vm, got[0])}")
+        want(mut faults, places.pos_equals(vm, b, got[2])! and got[3] == air, "the second: {places.pos_of(vm, got[2])}")
+    }
+}
+
+fn what_is_worn(faults: mut List<String>) {
+    var vm = ready()
+    let head = constant_at(mut vm, MINECRAFT_EQUIPMENT_SLOT, 5)
+    let saddle = constant_at(mut vm, MINECRAFT_EQUIPMENT_SLOT, 7)
+    let stone = items.around(mut vm, Stack.new("minecraft:stone", 3))
+    let nothing = items.around(mut vm, Stack())
+    let one = new_pair(mut vm, head, stone)!
+    let other = new_pair(mut vm, saddle, nothing)!
+    let worn = vm.new_list([one, other])
+    let packet = vm.new_object(CLIENTBOUND_SET_EQUIPMENT_PACKET)
+    items.new_equipment(mut vm, packet, 300, worn)!
+    want(mut faults, parts.whose(vm, packet)! == 300, "whose it is")
+    let list = parts.worn_slots(mut vm, packet)!
+    let all = vm.items(list)!
+    want(mut faults, all.len() == 2, "two slots: {all.len()}")
+    if all.len() == 2 {
+        want(mut faults, first(mut vm, all[0])! == head and first(mut vm, all[1])! == saddle, "each slot")
+        let (held, left) = (second(mut vm, all[0])!, second(mut vm, all[1])!)
+        want(mut faults, items.item_in(vm, held)!.count == 3 and items.item_in(vm, left)!.is_empty(), "each stack")
+    }
+    // A saddle nobody sees.
+    let builder = equippable_for(mut vm, saddle)
+    let value = build_equippable(mut vm, builder)!
+    let which = items.component_constant(mut vm, "EQUIPPABLE")!
+    let (name, tag) = items.part_from(mut vm, which, value)!
+    var slot = String()
+    if let Compound(m) = tag {
+        if let worn_at = m.find("slot") {
+            slot = worn_at.as_str() ?? ""
+        }
+    }
+    want(mut faults, name == "minecraft:equippable" and slot == "saddle", "it's worn as a saddle: {name} {slot}")
+}
+
+fn data_of_every_kind(faults: mut List<String>) {
+    var vm = ready()
+    vm.host.packets.entries.insert("particle_type minecraft:entity_effect", 28)
+    let stack = items.around(mut vm, Stack.new("minecraft:stone", 2))
+    let stone = items.item_bytes(mut vm, stack)!
+    var text = Body {}
+    text.tag(Tag.String("hi"))
+    var maybe = Body {}
+    maybe.byte(1)
+    maybe.tag(Tag.String("ho"))
+    let floats: List<u8> = [63, 128, 0, 0, 0, 0, 0, 0, 64, 0, 0, 0]
+    // Each kind with a value as the packet has it.
+    let kinds: List<(i32, List<u8>)> = [
+        (0, [32]),
+        (1, [172, 2]),
+        (2, [255, 1]),
+        (3, [63, 128, 0, 0]),
+        (4, [2, 104, 105]),
+        (5, text.so_far()),
+        (6, maybe.so_far()),
+        (6, [0]),
+        (7, stone),
+        (8, [1]),
+        (9, floats.copy()),
+        (10, [0, 0, 0, 0, 0, 0, 16, 70]),
+        (11, [0]),
+        (11, [1, 0, 0, 0, 0, 0, 0, 16, 70]),
+        (12, [3]),
+        (13, [1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]),
+        (14, [1]),
+        (17, [2, 28, 255, 1, 2, 3, 5]),
+        (19, [0]),
+        (34, [7]),
+        (37, [2]),
+        (39, floats.copy()),
+        (40, [63, 128, 0, 0, 0, 0, 0, 0, 64, 0, 0, 0, 0, 0, 0, 0]),
+        (41, [0, 1, 1, 65, 0, 0, 0, 0, 0, 0]),
+        (43, [4]),
+        (16, [28, 255, 1, 2, 3]),
+    ]
+    var body = Body {}
+    body.varint(300)
+    for (n, (kind, bytes)) in kinds.enumerate() {
+        body.byte(i32.wrap(n))
+        body.varint(kind)
+        body.plain(bytes)
+    }
+    body.byte(255)
+    let whole = body.so_far()
+    let packet = packet_from(mut vm, false, PLAY, 102, whole)
+    want(mut faults, vm.class_at(packet) == CLIENTBOUND_SET_ENTITY_DATA_PACKET and parts.whose(vm, packet)! == 300, "whose it is")
+    match parts.data_items(mut vm, packet) {
+        ok(list) => {
+            let all = vm.items(list)!
+            want(mut faults, all.len() == kinds.len(), "{all.len()} values of {kinds.len()}")
+            let flags = data.value_value(vm, all[0])!
+            want(mut faults, data.value_id(vm, all[7])! == 7 and byte_value(vm, flags)! == 32, "the first is what it was")
+            // Put together again, it's what it was.
+            let again = vm.new_object(CLIENTBOUND_SET_ENTITY_DATA_PACKET)
+            match data.new_set_data(mut vm, again, 300, list) {
+                ok => {
+                    let (_, now) = bytes_of(mut vm, again)!
+                    want(mut faults, now == whole, "the same bytes")
+                },
+                err(e) => faults.push("put together again: {why(mut vm, e)}"),
+            }
+            // One of them another, as a plugin does that hides an entity.
+            let how = data.value_serializer(vm, all[0])!
+            let seen = byte_box(mut vm, 0)
+            let other = vm.new_object(DATA_VALUE)
+            data.init_value(mut vm, other, 0, how, seen)
+            want(mut faults, data.value_id(vm, other)! == 0, "a value of its own")
+        },
+        err(e) => faults.push(why(mut vm, e)),
+    }
+    // One nobody knows the end of.
+    let strange = packet_from(mut vm, false, PLAY, 102, [1, 4, 33, 1, 255])
+    if let err(e) = parts.data_items(mut vm, strange) {
+        want(mut faults, why(mut vm, e).contains("where value 4"), "it says which")
+    } else {
+        faults.push("a kind that isn't known is refused")
+    }
+}
+
+fn where_it_is(faults: mut List<String>) {
+    var vm = ready()
+    let at = places.new_vec(mut vm, 1.0, 2.0, -0.5)
+    let path = moves.path_to(mut vm, at)
+    let packet = vm.new_object(CLIENTBOUND_ENTITY_POSITION_SYNC_PACKET)
+    moves.new_position_sync(mut vm, packet, 5, path, 90.0, 0.0, 1.0, true)!
+    let (id, body) = bytes_of(mut vm, packet)!
+    want(mut faults, id == 36 and body == [5, 0, 63, 240, 0, 0, 0, 0, 0, 0, 64, 0, 0, 0, 0, 0, 0, 0, 191, 224, 0, 0, 0, 0, 0, 0, 66, 180, 0, 0, 0, 0, 0, 0, 63, 128, 0, 0, 1], "where it is: {id} {body}")
+    let still = places.new_vec(mut vm, 0.0, 0.0, 0.0)
+    let motion = vm.new_object(CLIENTBOUND_SET_ENTITY_MOTION_PACKET)
+    moves.new_motion(mut vm, motion, 300, still)!
+    want(mut faults, bytes_of(mut vm, motion)! == (104, [172, 2, 0]), "no motion is one byte")
+}
+
+fn what_players_do(faults: mut List<String>) {
+    var vm = ready()
+    let hit = packet_from(mut vm, true, PLAY, 1, [172, 2])
+    want(mut faults, vm.class_at(hit) == SERVERBOUND_ATTACK_PACKET and players.at_whom(vm, hit)! == 300, "whom they hit")
+    let used = packet_from(mut vm, true, PLAY, 26, [7, 1, 0, 0])
+    let off = constant_at(mut vm, MINECRAFT_INTERACTION_HAND, 1)
+    want(mut faults, vm.class_at(used) == SERVERBOUND_INTERACT_PACKET and players.at_whom(vm, used)! == 7, "whom they used it on")
+    want(mut faults, players.with_hand(mut vm, used)! == off, "with their off hand")
+    for (packet, name) in [(hit, "serverbound/minecraft:attack"), (used, "serverbound/minecraft:interact")] {
+        let kind = type_of(mut vm, packet)!
+        let shown = text_of(mut vm, kind)!
+        want(mut faults, shown == name, "its kind: {shown}")
+    }
+    if let ok = players.handle(mut vm, hit, NULL) {
+        faults.push("only the server does what a packet says")
+    }
+    let mine = vm.new_object(SERVERBOUND_ATTACK_PACKET)
+    players.new_attack(mut vm, mine, 300)
+    want(mut faults, bytes_of(mut vm, mine)! == (1, [172, 2]), "one of a plugin's own")
+}
+
+fn two_halves(faults: mut List<String>) {
+    var vm = ready()
+    let half = vm.new_list([])
+    let codec = codecs.of_halves(mut vm, half, half)
+    let (buffer, value) = (vm.new_object(OBJECT), vm.new_object(OBJECT))
+    codecs.encode_by_half(mut vm, codec, buffer, value)!
+    want(mut faults, vm.items(half)! == [value, value], "the plugin's half is asked to write it")
+    want(mut faults, codecs.decode_by_half(mut vm, codec, buffer)! == buffer, "and the other to read it")
+}
