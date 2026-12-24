@@ -1,0 +1,121 @@
+/// A real server whose first start fails on a port that's taken: the world it leaves keeps the seed and
+/// the generators server.properties asked for (CAL-3119).
+///
+/// - The next start finds them, with no line about settings that can't be read, and its world is the one
+///   asked for, whatever server.properties says by then.
+/// - A failed start leaves a world that has its settings as it is.
+/// - One that lost them some other way says so, as it did before, also after a failed start.
+/// - One whose `level.dat` is gone but not its `level.dat_old` is no new world, and keeps its settings.
+/// - One that ended between the two files has no `level.dat`, and is made as server.properties says.
+/// - Where the settings can't be written, `level.dat` isn't either, and the log says so.
+module test.cal_3119
+
+import calcite.{main as server_main}
+import std.env.{variable}
+import std.fs.{copy, exists, make_dir_all, read, remove_file, temp_dir, write_text}
+import std.net.{Net}
+import std.path.{join}
+import std.process.{Command, Stdio, current_exe, exit}
+import test.support.server_console.{Console, clear_folder, give_program, give_settings, give_vanilla}
+
+const LOST: str = "Unable to read or access the world gen settings file!"
+
+fn console(exe: String, startup: String, port: own String) -> Console {
+    let command = Command.new(exe).args([String("--port"), port]).dir(startup).env("CALCITE_CI_ROLE", "server")
+    return Console { server: command.stdin(Stdio.Pipe).stdout(Stdio.Pipe).stderr(Stdio.Stdout).own_group().spawn()! }
+}
+
+// A flat world of gold on bedrock, with `seed`.
+fn ask_for(startup: String, seed: str, block: str) {
+    let layers = "\{\"layers\":[\{\"block\":\"minecraft:bedrock\",\"height\":1\},\{\"block\":\"minecraft:{block}\",\"height\":2\}],\"biome\":\"minecraft:desert\"\}"
+    write_text(join(startup, "server.properties"), "server-ip=127.0.0.1\nserver-port=0\nonline-mode=false\nlevel-seed={seed}\nlevel-type=minecraft\\:flat\ngenerator-settings={layers.replace(":", "\\:")}\n")!
+}
+
+// A start on `port`, which something else has. Whether it said `text`.
+fn fails(exe: String, startup: String, port: u16, text: str = LOST) -> bool {
+    var c = console(exe, startup, "{port}")
+    _ = c.end()
+    if c.heard(0, "Done (") or not c.heard(0, "**** FAILED TO BIND TO PORT!") { c.give_up("the server started, or failed at something else") }
+    return c.heard(0, text)
+}
+
+// A start that works: whether it said the settings are lost. Its world must have `seed`, and gold over
+// the bedrock where `gold`.
+fn starts(exe: String, startup: String, seed: str?, gold: bool) -> bool {
+    var c = console(exe, startup, String("0"))
+    c.hear(0, "Done (")
+    if let s = seed {
+        let from = c.lines.len()
+        c.enter(String("seed"))
+        c.hear(from, "Seed: [")
+        if not c.heard(from, s) { c.give_up("the world doesn't have the seed {s}") }
+    }
+    if gold {
+        c.enter(String("forceload add 0 0"))
+        c.holds("0 -63 0")
+    }
+    c.stop()
+    return c.heard(0, LOST)
+}
+
+fn run() {
+    let startup = temp_dir()!
+    give_vanilla(startup)
+    give_settings(startup, String("crash-guard=false\n"))
+    let exe = give_program(startup, variable("CALCITE_TEST_SERVER") ?? current_exe())
+    let level = join(startup.copy(), "world/level.dat")
+    let settings = join(startup.copy(), "world/data/minecraft/world_gen_settings.dat")
+    let holder = Net.new()!
+    let port = holder.listen("127.0.0.1", 0)!
+
+    ask_for(startup, "1234", "gold_block")
+    assert(not fails(exe, startup, port), "a new world's first start said its settings are lost")
+    assert(exists(level.copy()), "a start that failed left no level.dat")
+    assert(exists(settings.copy()), "a start that failed on its port lost the new world's seed and generators")
+    let first = read(settings.copy())!
+
+    // server.properties is only for a new world, which this one no longer is.
+    ask_for(startup, "99", "stone")
+    assert(not starts(exe, startup, some("[1234]"), true), "the start after one that failed said the settings are lost")
+    assert(read(settings.copy())! == first, "the settings a failed start leaves aren't those a server saves")
+    assert(not fails(exe, startup, port), "a world with its settings said they're lost")
+    assert(read(settings.copy())! == first, "a start that failed changed a world's settings")
+
+    remove_file(level.copy())!
+    assert(exists("{level}_old"), "the world has no level.dat_old")
+    assert(not fails(exe, startup, port), "a world with a level.dat_old said its settings are lost")
+    assert(read(settings.copy())! == first, "a world with only a level.dat_old was taken for a new one")
+
+    // Lost some other way.
+    let kept = join(startup.copy(), "kept.dat")
+    copy(settings.copy(), kept.copy())!
+    remove_file(settings.copy())!
+    assert(fails(exe, startup, port), "a world that lost its settings didn't say so")
+    assert(not exists(settings.copy()), "a start that failed hid that the world lost its settings")
+    assert(starts(exe, startup, none, false), "a world that lost its settings didn't say so after a start that failed")
+
+    // Ended between the two files.
+    clear_folder(join(startup.copy(), "world"))
+    make_dir_all(join(startup.copy(), "world/data/minecraft"))!
+    copy(kept, settings.copy())!
+    assert(not starts(exe, startup, some("[99]"), false), "a new world said its settings are lost")
+
+    // Nothing takes the place of a folder with something in it.
+    clear_folder(join(startup.copy(), "world"))
+    make_dir_all(join(settings.copy(), "kept"))!
+    assert(fails(exe, startup, port, "Could not save data to world_gen_settings.dat"), "the start didn't say that it can't write the settings")
+    assert(not exists(level), "a world whose settings couldn't be written has a level.dat")
+    clear_folder(startup)
+}
+
+pub fn main() {
+    if variable("CALCITE_CI_ROLE") == some(String("server")) {
+        if let err(e) = server_main() {
+            eprintln(e)
+            exit(1)
+        }
+        return
+    }
+    run()
+    println("ok")
+}
