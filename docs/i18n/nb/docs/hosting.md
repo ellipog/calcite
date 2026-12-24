@@ -22,7 +22,7 @@ Slik starter du en:
 
 SIGTERM, SIGINT og SIGHUP stopper fortsatt serveren.
 
-Hot restart krever Linux eller macOS, og er testet på Linux. På Windows, og når serveren tar opp inndataene sine (`record-inputs`), gjør `restart` i stedet en omstart med overføring (se under). Spillere som er koblet til gjennom en plugin som oversetter protokollversjonen til klienten, forblir også tilkoblet hvis pluginen kan ta over tilkoblingen igjen. Ellers får de beskjed om å koble til igjen.
+Hot restart krever Linux eller macOS, og er testet på Linux. På Windows, og når serveren tar opp inndataene sine (`record-inputs`), stopper `restart` serveren og starter den deretter igjen ([Omstarter som stopper serveren først](#restarts-that-stop-first)). Spillere som er koblet til gjennom en plugin som oversetter protokollversjonen til klienten, forblir også tilkoblet hvis pluginen kan ta over tilkoblingen igjen. Ellers får de beskjed om å koble til igjen.
 
 ### Hva som skjer {#what-happens}
 
@@ -122,6 +122,7 @@ En innstilling som er endret før omstarten, eller en ny versjon, kan bety at de
 | `max-world-size`, world borderen | World borderen |
 | `hide-ores`, `hide-ores-decoys`, `hide-ores-raycast`, `hide-ores-extra-blocks` | Chunkene sine på nytt, de nærmeste først, like mye data som når de kommer inn. Med `hide-ores-decoys` på skjer dette ved hver hot restart, fordi hver prosess legger ut sin egen falske malm |
 | Tagger, oppskrifter og advancements, fra datapacks eller en ny versjon | Taggene, oppskriftene, oppskriftsboken og advancementene |
+| Kanalene pluginer registrerer | Den nye listen |
 | Alt annet i spillet | Tab-listen, tiden, været, spawnpunktet, tick-raten, helsen, erfaringen, effektene, attributtene, boss bars, kommandoene og inventaret sendes på nytt |
 
 Disse innstillingene sendes ikke til klientene og gjelder fra den nye prosessen starter: `allow-flight`, `allowed-connection-ids`, `broadcast-console-to-ops`, `broadcast-rcon-to-ops`, `chat-spam-threshold-seconds`, `command-spam-threshold-seconds`, `enable-legacy-status`, `enable-status`, `entity-broadcast-range-percentage`, `function-permission-level`, `hide-online-players`, `key-rotation-period-seconds`, `log-ips`, `max-chained-neighbor-updates`, `max-tick-time`, `pause-when-empty-seconds`, `player-idle-timeout`, `rate-limit`, `region-file-compression`, `spawn-protection`, `status-contact-details`, `sync-chunk-writes`, `text-filtering-config`, `text-filtering-version`. Det samme gjelder lytterne `enable-query`, `query.port`, `enable-rcon`, `rcon.port`, `rcon.password`, `management-server-*` og `status-heartbeat-interval`, og alle innstillinger i calcite.properties som de andre tabellene i denne delen ikke nevner. `crash-guard` og `crash-keep-players` leses bare når du selv starter prosessen, så en omstart endrer dem ikke.
@@ -149,12 +150,29 @@ Disse innstillingene sendes ikke til klientene og gjelder fra den nye prosessen 
 | Dimensjonene, for eksempel med en datapack som legger til eller fjerner en |
 | Registrene, for eksempel med en datapack som endrer en malerivariant, et biom eller en dimensjonstype, eller en ny versjon med andre registre |
 | Feature flags som er slått på, for eksempel med en feature pack |
+| Blokkene, gjenstandene, entitetene og annet som pluginer registrerer, for eksempel når en plugin legges til, fjernes eller oppdateres |
+| Et register fra en datapack som en plugin sender til klienter med moden sin |
 | `level-name`, en annen verden |
 | Noe den gamle versjonen fortalte klientene, som denne versjonen ikke kjenner til |
 
 `level-seed`, `level-type`, `generator-settings`, `generate-structures`, `initial-enabled-packs` og `initial-disabled-packs` brukes bare når en verden lages, så de endrer ingenting for en verden som allerede finnes. `use-native-transport` og `enable-jmx-monitoring` gjør ingenting i Calcite.
 
 Spillere blir bare sendt bort når den nye prosessen ikke kan ta over tilkoblingene deres i det hele tatt: klientene bruker en protokoll den ikke kan (en ny spillversjon), den kan ikke lese formatet på overleveringen, `restart transfer` ba om det, en verden som lagres av en plugin, har fortsatt en gjenoppretting som venter, serveren kjører på Windows, eller den tar opp inndataene sine (`record-inputs`). Konsollen sier hvilken av grunnene det er, i linjene om omstarten, og spillerne sendes tilbake med overføring, eller får beskjed om å koble til igjen der `accepts-transfers` er av (se under). Et eldre bygg kan ofte ikke lese det et nyere overleverer, så en omstart tilbake til et eldre bygg sender vanligvis spillerne bort.
+
+### Omstarter som stopper serveren først {#restarts-that-stop-first}
+
+Noen ganger kan ingen ny prosess ta over for en server som fortsatt kjører. Da stopper `restart` serveren slik `stop` gjør, og starter den igjen når den har gitt slipp på verdenen. En oppdatering gjør det samme. Det gjelder:
+
+- på Windows
+- når serveren tar opp inndataene sine (`record-inputs`)
+- når en lagringsplugin har serverens egen verden
+- når gjenopprettingen av en verden som en plugin har laget, fortsatt venter
+
+Spillerne sendes tilbake med overføring eller får beskjed om å koble til igjen, som beskrevet i [Omstart med overføring](#restarting-by-transfer).
+
+Prosessen du starter, blir værende til den siste serveren har stoppet. En container, en tjeneste, et hostingpanel eller en terminal ser derfor aldri at den avslutter, og starter ingen server nummer to. Hvis serveren blir bedt om å stoppe i mellomtiden, med `stop`, Ctrl+C eller et signal, forblir den stoppet. På Linux og macOS er det supervisoren som starter serveren igjen, og med `crash-guard=false` tar det nye programmet plassen til det gamle med samme prosess-ID.
+
+På Windows kjører prosessen du starter, serveren som en egen `calcite.exe` og venter på den, så Oppgavebehandling viser to. Den første bruker rundt 5 MB, overlater konsollen til serveren og avslutter med serverens status, og `--pidFile` får prosess-ID-en dens. Avslutter du en av dem i Oppgavebehandling, avslutter serveren uten å lagre. Med `crash-guard=false` er det bare én prosess. Da stopper `restart` serveren uten å starte den igjen, og en oppdatering starter den nye serveren som en egen prosess.
 
 ### Holderen {#the-holder}
 
@@ -205,7 +223,7 @@ Hva som skjer:
 Hva det krever:
 
 - `accepts-transfers=true` i server.properties. Er den av, ville serveren avvist spillere som kommer tilbake med overføring, så hver spiller får i stedet beskjed om å koble til igjen, med teksten fra `restart-rejoin-message`.
-- Noe må allerede ta imot tilkoblinger på den adressen når overføringen sendes. En vanilla-klient kobler til én gang, umiddelbart, og viser «Failed to connect to the server» hvis ingenting svarer. Ved en hot restart har den nye prosessen allerede lyttesocketen da. En omstart uten ny prosess, for eksempel en der den nye prosessen ikke kunne startes, overfører bare spillere når `restart-transfer-address` peker på en server som svarer. Ellers stopper den serveren med meldingen over, og det som kjører Calcite, starter den igjen: `restart: unless-stopped` i Docker, eller en systemd-enhet med `Restart=always`.
+- Noe må allerede ta imot tilkoblinger på den adressen når overføringen sendes. En vanilla-klient kobler til én gang, umiddelbart, og viser «Failed to connect to the server» hvis ingenting svarer. Ved en hot restart har den nye prosessen allerede lyttesocketen da. En omstart som [stopper serveren først](#restarts-that-stop-first), overfører bare spillere når `restart-transfer-address` peker på en server som svarer. Ellers får de meldingen over.
 
 Hvem som får meldingen i stedet for en overføring:
 
@@ -217,7 +235,7 @@ Hvem som får meldingen i stedet for en overføring:
 
 ### restart-transfer-address {#restart-transfer-address}
 
-`restart-transfer-address` i calcite.properties er dit spillerne sendes i stedet for adressen de koblet til, som `host` eller `host:port`. Porten er 25565 som standard, og en IPv6-adresse skrives i hakeparenteser: `[2001:db8::1]:25565`. Sett den når serveren kommer tilbake et annet sted, eller når adressen spillerne skriver inn, ikke er en serveren kan sende dem tilbake til. Før en omstart uten ny prosess sender noen dit, slutter den å lytte og sjekker så at adressen tar imot en tilkobling. En adresse som peker tilbake på denne serveren, stryker dermed på sjekken i stedet for å svare for en server som holder på å stoppe.
+`restart-transfer-address` i calcite.properties er dit spillerne sendes i stedet for adressen de koblet til, som `host` eller `host:port`. Porten er 25565 som standard, og en IPv6-adresse skrives i hakeparenteser: `[2001:db8::1]:25565`. Sett den når spillerne skal til en annen server mens denne starter på nytt, for eksempel en lobby, eller når adressen spillerne skriver inn, ikke er en serveren kan sende dem tilbake til. Før en omstart som [stopper serveren først](#restarts-that-stop-first), sender noen dit, slutter den å lytte og sjekker så at adressen tar imot en tilkobling. En adresse som peker tilbake på denne serveren, stryker dermed på sjekken i stedet for å svare for en server som holder på å stoppe. Serveren starter igjen her enten spillerne ble sendt dit eller ikke. Skal du flytte en server for godt, bruker du `stop`.
 
 Serveren på den adressen trenger den samme `calcite-restart.secret` for å slippe spillerne stille inn. Uten den kommer de inn som alle andre. Hold klokkene på de to maskinene innenfor noen få sekunder av hverandre.
 
@@ -246,7 +264,7 @@ Når en cookie avvises, sier loggen hvorfor, og spilleren kommer inn som alle an
 
 Hvis en oppdatering eller tilbakeføring av serverprogrammet ble avbrutt, må du vente med å bytte programfilen manuelt til en eldre versjon. Den eldre utgaven kan mangle støtte for byttejournalen og nekte å starte. La en utgave som forstår journalen, fullføre gjenopprettingen før du nedgraderer. Behold journalen, siden programfilen og Wasmtime-biblioteket kan tilhøre ulike versjoner.
 
-Etter at `upgrade` har sikkerhetskopiert verdenen, men før den bytter ut programmet, kopierer den `plugins/` og `plugins-data/` til `backups/pre-upgrade-<from>-<timestamp>-plugins/`. Kjører noen av pluginene som WASM, er utgivelsen allerede lastet ned da, fordi de må sjekkes mot Wasmtime-biblioteket i den. Hver fil leses tilbake etter skriving og sjekkes mot SHA-256. I mappen finner du `plugin-set.txt` med størrelse og SHA-256 for hver fil. Akkurat som for verdenen tas kopien mens serveren kjører. En fil som en plugin skriver til akkurat da, kan derfor bli med bare delvis. Hvis kopieringen mislykkes, stopper oppgraderingen før noe er endret på serveren.
+Etter at `upgrade` har sikkerhetskopiert verdenen, men før den bytter ut programmet, kopierer den `plugins/` og `plugins-data/` til `backups/pre-upgrade-<from>-<timestamp>-plugins/`. Kjører noen av pluginene som WASM, er utgivelsen allerede lastet ned da, fordi de må sjekkes mot Wasmtime-biblioteket i den. Hver fil leses tilbake etter skriving og sjekkes mot SHA-256. I mappen finner du `plugin-set.txt` med størrelse og SHA-256 for hver fil. Akkurat som for verdenen tas kopien mens serveren kjører. Databasen til hver plugin, `plugins/<id>/plugin.sqlite`, kopieres hel, med alt pluginen hadde lagret til da. Andre filer som en plugin skriver til akkurat da, kan bli med bare delvis. Hvis kopieringen mislykkes, stopper oppgraderingen før noe er endret på serveren.
 
 Du må selv gjenopprette sikkerhetskopiene etter en oppgradering. Stopp serveren og flytt først dagens mapper et annet sted. Gjenopprett verdensmappen fra `backups/pre-upgrade-<from>-<timestamp>/` og legg `plugins` og `plugins-data` fra `backups/pre-upgrade-<from>-<timestamp>-plugins/` tilbake som `plugins/` og `plugins-data/`. Bruk alltid de to kopiene fra samme oppgradering. Gjenoppretter du bare den ene, stemmer ikke plugindataene med verdenen. `upgrade` oppgir begge mappenavnene når den lagrer kopiene.
 
@@ -324,7 +342,7 @@ Hvert kvarte sekund, på slutten av en tick, skriver serveren det som er endret,
 
 Hver skriving er én batch med sjekksum, synkronisert til disken. Siden en spiller og kisten spilleren la items i, eller itemene spilleren kastet, ligger i samme batch, kommer de tilbake sammen etter et krasj. På en travel server eller en treg disk kan en skriving komme noen sekunder senere, fordi den venter til alt den trenger, kan gå i én batch. Hver vanlig lagring av en spiller eller av verdensdataene går inn i journalen før den når filen sin, og entitetslagringene for hver dimensjon logges først i en egen journal, så journalen er aldri eldre enn verdenen. Selve verdensmappen skrives nøyaktig slik vanilla skriver den. Et rent stopp fjerner journalen, og det gjør også en hot restart når lagringen dens er på disken. Hvis noe ikke kunne lagres, beholder stoppet journalen og sier fra i loggen, og neste start gjenoppretter fra den.
 
-Ved neste oppstart, før verdenen leses inn, bruker serveren journalen til å gjenopprette verdenen hvis alle batchene kan leses og kontrolleres. Den sjekker sjekksummene, at alle filer og chunker lar seg tolke, at spillerfilene tilhører riktig spiller og at hver chunk er på riktig sted. Den sjekker også dataversjonen og at verdensfilen `level.dat` er en journalen kjenner igjen. Dermed overskriver den ikke en verden du har gjenopprettet fra en sikkerhetskopi. Hvis krasjet avbrøt siste batch, utelates den. Hvis en sjekk feiler og ingen tidligere oppstart har begynt gjenopprettingen (se nedenfor), flyttes hele journalen til `rescue/<level-name>/refused-<time>/`. Serveren logger en feil og starter med verdenen slik den var ved siste lagring. Det som allerede er endret, settes først tilbake. Hvis det ikke går, for eksempel fordi disken er full, eller hvis oppstarten blir avbrutt underveis, for eksempel av et nytt krasj, blir journalen liggende, og neste oppstart fortsetter med den. Serveren starter ikke før hele journalen er brukt. Er disken full, må du frigjøre plass og starte på nytt. Filer og regionfiler som skal erstattes, kopieres først til `replaced/` i `rescue/<level-name>/recovering-<id>/`. Mappen skifter navn til `rescue/<level-name>/applied-<time>/` når gjenopprettingen er ferdig. De tre siste journalene som ble brukt, beholdes. Chunker gjenopprettes uten lys. Lyset beregnes på nytt ved innlasting. Loggen viser hva som ble gjenopprettet:
+Ved neste oppstart, før verdenen leses inn, bruker serveren journalen til å gjenopprette verdenen hvis alle batchene kan leses og kontrolleres. Den sjekker sjekksummene, at alle filer og chunker lar seg tolke, at spillerfilene tilhører riktig spiller og at hver chunk er på riktig sted. Den sjekker også dataversjonen og at verdensfilen `level.dat` er en journalen kjenner igjen. Dermed overskriver den ikke en verden du har gjenopprettet fra en sikkerhetskopi. Hvis krasjet avbrøt siste batch, utelates den. Hvis en fil ikke kan leses eller skrives, for eksempel fordi disken er full, et annet program har den åpen i Windows eller serveren mangler tilgang, setter serveren tilbake det den har endret, og prøver på nytt i fem sekunder. Hvis et annet program har filen åpen i Windows, prøver den i ett minutt, og loggen sier med en gang hvilken fil den venter på: Det holder å lukke det programmet. Deretter stopper den, og journalen blir liggende. Loggen sier hvilken fil det gjelder og hvorfor, og omtrent hvor mange MB som mangler hvis disken er full. Du har to valg. Frigjør plass, eller ordne det som er i veien, og start serveren på nytt: Alt kommer tilbake. Eller, hvis loggen sier at verdenen er som den sist ble lagret, flytt `rescue/<level-name>/` et annet sted, og start uten journalen: Det som har skjedd siden siste fulle lagring, går da tapt. En fil med et navn som er for langt for disken, kunne aldri lagres i verdenen heller. Den utelates og nevnes i loggen, og alt annet kommer tilbake. Hvis `level.dat` aldri kan leses igjen, legger du en eldre kopi på plassen dens, for eksempel fra en sikkerhetskopi. Journalen er som regel nyere enn kopien. Da flyttes den unna som beskrevet under, og det som har skjedd siden sist lagring, går tapt. Hvis noe er galt med selve journalen, eller noe ikke kan leses tilbake slik det ble skrevet, og ingen tidligere oppstart har begynt gjenopprettingen (se nedenfor), flyttes hele journalen til `rescue/<level-name>/refused-<time>/`. Serveren logger en feil og starter med verdenen slik den var ved siste lagring. Det som allerede er endret, settes først tilbake. Hvis noe ikke kan settes tilbake, for eksempel fordi disken er full, eller hvis oppstarten blir avbrutt underveis, for eksempel av et nytt krasj, blir journalen liggende, og neste oppstart fortsetter med den. Serveren starter ikke før hele journalen er brukt. Er disken full, må du frigjøre plass og starte på nytt. La rescue-mappen ligge i så fall: Uten den kan verdenen være ufullstendig. Filer og regionfiler som skal erstattes, kopieres først til `replaced/` i `rescue/<level-name>/recovering-<id>/`. Mappen skifter navn til `rescue/<level-name>/applied-<time>/` når gjenopprettingen er ferdig. De tre siste journalene som ble brukt, beholdes. Chunker gjenopprettes uten lys. Lyset beregnes på nytt ved innlasting. Loggen viser hva som ble gjenopprettet:
 
 ```
 Gjenopprettet med rescue-journalen etter at serveren ikke stoppet ordentlig: 3 spillere, level.dat, 7 filer med lagrede data, 3 filer med advancements og statistikk, 9 chunker og 105 entitetschunker, slik de var ved tick 800, 3 av chunkene satt tilbake fra en lagring etter den siste batchen. Det de erstattet, ligger i ./rescue/world/applied-2026-12-05_16-19-52/replaced
@@ -418,6 +436,8 @@ Den endrer ingenting og låser ikke verdenen. Kjør den mens serveren er stoppet
 
 Vanilla avslutter når den krasjer, og det som startet den, må starte den igjen. Calcite starter seg selv på nytt. Med `crash-guard=true`, som er standard på Linux og macOS, er prosessen du starter, en supervisor: Den kjører serveren som en egen prosess og starter den på nytt etter et krasj. Supervisoren beholder prosess-ID-en sin hele tiden, så PID 1 i en container, en systemd-tjeneste eller en terminal fortsetter å vente på den, og den er [holderen](#the-holder) ved hot restart.
 
+På Windows er det ingen supervisor. Et krasj avslutter prosessen du startet, og det som startet den, må starte den igjen. Der gjør `crash-guard=true` bare at serveren starter igjen [etter en omstart](#restarts-that-stop-first).
+
 - **Signaler** går gjennom den: SIGTERM, SIGINT og SIGHUP stopper serveren, SIGUSR2 starter den på nytt, og supervisoren avslutter med samme status som serveren stoppet med.
 - **Konsollen** er serverens, som før. Supervisoren sender serverens standard error videre til sin egen og tar vare på de siste 256 KB av den.
 - **`--pidFile`** får supervisorens prosess-ID, siden det er den som blir værende.
@@ -448,6 +468,7 @@ Noen panics stopper bare den ene tingen de skjedde i, og serveren fortsetter. De
 | Koding av pakker til en spiller | Tilkoblingen til spilleren lukkes |
 | Tolking av en kommando | Avsenderen får «An unexpected error occurred while trying to execute that command» |
 | Lysberegning for chunker | Lysberegningen for dimensjonen starter på nytt og lyser opp alle innlastede chunker på nytt. Fram til da beholder chunkene lyset de hadde. Chunker som lagres i mellomtiden, lagres uten lys og får lys igjen neste gang de lastes inn. |
+| Spørre pluginer om et treff eller en helbredelse under en plugins [live-kall](plugins/live-instance.md) | Treffet eller helbredelsen fortsetter som om ingen plugin var spurt |
 
 Hver av dem skriver en rapport til `crash-reports/contained-<time>-<where>.txt`, eller til `debug/` for en chunk, og logger hvor den ligger. Mer enn 20 av dem på ett minutt på samme sted regnes som et krasj, eller mer enn 3 i lysberegningen. En panic noe annet sted er et krasj.
 
@@ -517,7 +538,7 @@ Disse står i calcite.properties og leses når serveren starter, og på nytt fø
 
 | Innstilling | Standard | Hva den gjør |
 | --- | --- | --- |
-| `crash-guard` | `true` | `false` kjører serveren i prosessen du starter, slik vanilla gjør, uten omstart etter et krasj. Leses bare når prosessen starter |
+| `crash-guard` | `true` | `false` kjører serveren i prosessen du starter, slik vanilla gjør, uten omstart etter et krasj. På Windows stopper `restart` da serveren uten å starte den igjen. Leses bare når prosessen starter |
 | `crash-loop-limit` | 3 | Hvor mange krasj innenfor `crash-loop-minutes` som gjør at serveren ikke lenger startes på nytt, fra 1 til 100 |
 | `crash-loop-minutes` | 10 | Antall minutter krasjene telles over, fra 1 til 1 440 |
 | `crash-hang-seconds` | 25 | Hvor lenge serveren kan gå uten en tick mens spillere spiller, før den drepes og startes på nytt, fra 3 til 600. 0 slår det av |

@@ -1,0 +1,533 @@
+/// Checks that the rescue journal still knows the world it was written for where a crash came while
+/// `level.dat` was being replaced, and where another program kept `level.dat` from being read (CAL-3121,
+/// D2654).
+///
+/// - `replaced`: a crash between the two moves that replace `level.dat` leaves only `level.dat_old`. What
+///   the journal has is put back, with a newer `level.dat` in it or without one.
+/// - `not_this_one`: a backup from before, with only its `level.dat_old`, is refused, and so is a world
+///   with neither.
+/// - `past_the_journal`: in a world written past its journal, a `level.dat_old` or a player's `.dat_old`
+///   that's newer than the journal stays, and an older one doesn't.
+/// - `damaged`: with a `level.dat` that reads and is none, the journal goes by `level.dat_old`, as the
+///   server does.
+/// - `unread_at_start`: a start that can't read `level.dat` tries for some seconds. It sets nothing aside,
+///   and the next one that can puts the journal back.
+/// - `another_time`: a journal that couldn't read `level.dat` itself is only put back where its time and
+///   size are the same, and the log says so where they aren't.
+/// - `unread_by_journal`: a journal that can't read `level.dat`, from its first file on or later, is put
+///   back whatever it has been through since, and never over a backup.
+/// - `fails_halfway`: a recovery that has replaced a `level.dat` known by its time and size, and then fails,
+///   is one the next start can do again, wherever it's cut off. While the copy it kept can't be read, a start
+///   waits for that too (CAL-3141).
+module test.cal_3121
+
+import java.uuid.{Uuid}
+import nbt.tag.{Tag}
+import protocol.ids.{DATA_VERSION}
+import server.i18n.{Locale, log_rescue_level_unread, log_rescue_unfinished}
+import server.log.{Entry}
+import std.fs.{copy_dir_all, exists, list, make_dir_all, metadata, read, remove_dir_all, remove_file, rename, set_modified, temp_dir, write}
+import std.time.{Timestamp}
+import storage.store.{RecordKind}
+import storage.rescue.{Journal, JournalSetup, Recovery, RecoveryStores, StoreFor, journal_files, mark_past, preview_pinned_recovery, read_journal, recover, recover_through}
+import storage.world.{gzipped, join}
+import test.support.kept_file.{Kept, Later, can_be_kept, keep, let_go}
+
+const LEVEL: str = "level.dat"
+const OLD_LEVEL: str = "level.dat_old"
+const UUID: str = "069a79f4-44e9-4726-a5be-fca90e38aaf5"
+const PLAYER: str = "players/data/069a79f4-44e9-4726-a5be-fca90e38aaf5.dat"
+const OLD_PLAYER: str = "players/data/069a79f4-44e9-4726-a5be-fca90e38aaf5.dat_old"
+const SCORES: str = "data/minecraft/scoreboard.dat"
+const STAMP: str = "2026-12-24_10-00-00"
+
+fn compound(entries: List<(str, Tag)>) -> Tag {
+    var m = JavaHashMap<String, Tag>()
+    for (k, v) in entries { m.insert(String(k), v.copy()) }
+    return Tag.Compound(m)
+}
+
+fn level(n: i32) -> List<u8> {
+    return gzipped(compound([("Data", compound([("LevelName", Tag.Str(String("world"))), ("DataVersion", Tag.Int(DATA_VERSION)), ("Time", Tag.Long(i64(n)))]))]))
+}
+
+fn player(n: i32) -> List<u8> {
+    let id = Uuid.parse(String(UUID)) ?? panic("cal_3121: the player's ID")
+    return gzipped(compound([("UUID", Tag.IntArray(id.ints())), ("DataVersion", Tag.Int(DATA_VERSION)), ("XpTotal", Tag.Int(n))]))
+}
+
+fn scores(n: i32) -> List<u8> {
+    return gzipped(compound([("data", compound([("score", Tag.Int(n))])), ("DataVersion", Tag.Int(DATA_VERSION))]))
+}
+
+struct Server {
+    dir: String
+    journal: Journal
+    lines: List<Entry> = []
+    tick: u64 = 0
+    // The player's number, as the last batch has it.
+    n: i32 = 0
+    // And the scoreboard's, which only some have: a merge keeps the last one of those.
+    scores: i32 = 0
+    gen: u64 = 0
+}
+
+fn setup(dir: String, max_bytes: u64, merge_from: u64) -> JournalSetup {
+    return JournalSetup { folder: "{dir}/rescue", level: String("world"), max_bytes: max_bytes, id: String("0011"), started_ms: 5, prefix: String("journal"), merge_from: merge_from }
+}
+
+// A world with everything at 0.
+fn new_world(dir: String) {
+    make_dir_all("{dir}/world/players/data")!
+    make_dir_all("{dir}/world/data/minecraft")!
+    write("{dir}/world/{LEVEL}", level(0))!
+    write("{dir}/world/{PLAYER}", player(0))!
+    write("{dir}/world/{SCORES}", scores(0))!
+}
+
+fn start(dir: String, max_bytes: u64 = 3000, merge_from: u64 = 0) -> Server {
+    var lines = List<Entry>()
+    let journal = Journal.open(setup(dir, max_bytes, merge_from), "{dir}/world", mut lines)
+    return Server { dir: dir.copy(), journal: journal, lines: lines }
+}
+
+impl Server {
+    fn world(self, name: str) -> String { return "{self.dir}/world/{name}" }
+
+    // A batch with the player at the next number, and `level.dat` at `level`, if that's given.
+    fn batch(mut self, at_level: i32? = none) {
+        self.tick += 20
+        self.n += 1
+        var entries: List<(String, u64, List<u8>)> = [(String(PLAYER), self.tick, player(self.n))]
+        if let n = at_level { entries.push((String(LEVEL), self.tick, level(n))) }
+        if self.n % 5 == 0 {
+            self.scores = self.n
+            entries.push((String(SCORES), self.tick, scores(self.n)))
+        }
+        self.journal.add(self.tick, entries, mut self.lines)
+        self.says_nothing("a batch")
+    }
+
+    fn says_nothing(self, what: String) {
+        assert(self.lines.is_empty() and self.journal.active(), "cal_3121: {self.dir}: {what} logged {self.lines}")
+    }
+
+    fn numbers(self) -> String {
+        var out = List<String>()
+        for (n, _) in journal_files("{self.dir}/rescue", String("journal")) { out.push("{n}") }
+        return out.join(" ")
+    }
+}
+
+// The next start in `dir`.
+fn next_start(dir: String) -> Recovery {
+    var lines = List<Entry>()
+    return next_start_saying(dir, mut lines)
+}
+
+fn next_start_saying(dir: String, lines: mut List<Entry>) -> Recovery {
+    return recover("{dir}/rescue", "{dir}/world", String("world"), String(STAMP), none, mut lines)
+}
+
+fn put_back(r: Recovery, what: String) {
+    match r {
+        Recovery.Done(_) => {},
+        Recovery.Refused(why) => panic("cal_3121: {what}: refused: {why}"),
+        Recovery.Retry(why) => panic("cal_3121: {what}: the server doesn't start: {why}"),
+        _ => panic("cal_3121: {what}: nothing was put back"),
+    }
+}
+
+fn refused(r: Recovery, why: str, what: String) {
+    let Recovery.Refused(said) = r else panic("cal_3121: {what}: the journal wasn't refused")
+    assert(said.contains(why), "cal_3121: {what}: refused, as {said}")
+}
+
+fn is_at(file: String, bytes: List<u8>, what: String) {
+    assert(exists(file) and read(file)! == bytes, "cal_3121: {what}: {file} doesn't hold what it should")
+}
+
+// A `level.dat` at `n` is moved into place, up to the crash that comes once the old one is moved away.
+fn half_replace(s: Server, n: i32) {
+    write(s.world("level4711.dat"), level(n))!
+    rename(s.world(LEVEL), s.world(OLD_LEVEL))!
+}
+
+// With `in_journal`, the new `level.dat` is in the journal, as a full save's is. With `twice`, so is the one
+// before, which was written after the journal's file was started.
+fn replaced(dir: String, in_journal: bool, twice: bool) {
+    let what = "a crash between the moves, with {in_journal} {twice}"
+    new_world(dir)
+    var s = start(dir)
+    s.batch()
+    var before = 0
+    if twice {
+        s.batch(some(1))
+        write(s.world(LEVEL), level(1))!
+        before = 1
+    }
+    s.batch(if in_journal { some(2) } else { none })
+    half_replace(s, 2)
+    s.journal.close()
+    put_back(next_start(dir), what)
+    is_at(s.world(PLAYER), player(s.n), what)
+    is_at(s.world(OLD_LEVEL), level(before), what)
+    // One the journal knows only as the world's own isn't its to put back.
+    if in_journal or twice { is_at(s.world(LEVEL), level(if in_journal { 2 } else { 1 }), what) } else { assert(not exists(s.world(LEVEL)), "cal_3121: {what}: a level.dat from nowhere") }
+}
+
+fn not_this_one(dir: String) {
+    for only_old in [true, false] {
+        let what = if only_old { "a backup with only level.dat_old" } else { "a world with neither" }
+        let case = "{dir}/{only_old}"
+        new_world(case)
+        var s = start(case)
+        s.batch(some(1))
+        write(s.world(LEVEL), level(1))!
+        // The files before the full save are gone with its base, and what they know of `level.dat` with them.
+        s.gen += 1
+        s.journal.base(mut s.lines, s.gen)
+        s.journal.prune(s.gen, mut s.lines)
+        s.batch()
+        s.journal.close()
+        remove_file(s.world(LEVEL))!
+        if only_old { write(s.world(OLD_LEVEL), level(0))! }
+        refused(next_start(case), if only_old { "isn't one the journal saw" } else { "no level.dat" }, String(what))
+        is_at(s.world(PLAYER), player(0), String(what))
+        assert(exists("{case}/rescue/refused-{STAMP}"), "cal_3121: {what}: the journal isn't set aside")
+    }
+}
+
+fn past_the_journal(dir: String) {
+    for newer in [true, false] {
+        let what = "past the journal, with {newer}"
+        let case = "{dir}/{newer}"
+        new_world(case)
+        var s = start(case)
+        s.batch(some(1))
+        s.journal.close()
+        // Without the mark on it, each `_old` is from before.
+        rename(s.world(LEVEL), s.world(OLD_LEVEL))!
+        rename(s.world(PLAYER), s.world(OLD_PLAYER))!
+        mark_past(s.world(""), String("0011"))!
+        if newer {
+            write(s.world(OLD_LEVEL), level(7))!
+            write(s.world(OLD_PLAYER), player(7))!
+        }
+        // A server with a plugin's store reads what's in the journal first, and a file it leaves in the world.
+        var lines = List<Entry>()
+        let seen = preview_pinned_recovery("{case}/rescue", "{case}/world", String("world"), String("world"), Locale.En, mut lines, none)!
+        assert(seen.level == (if newer { none } else { some(level(1)) }), "cal_3121: {what}: the level.dat seen beforehand is another")
+        let r = next_start(case)
+        if newer {
+            match r {
+                Recovery.Refused(why) => panic("cal_3121: {what}: refused: {why}"),
+                Recovery.Retry(why) => panic("cal_3121: {what}: the server doesn't start: {why}"),
+                _ => {},
+            }
+            assert(not exists(s.world(LEVEL)) and not exists(s.world(PLAYER)), "cal_3121: {what}: an older record is put over the world's")
+            is_at(s.world(OLD_LEVEL), level(7), what)
+            is_at(s.world(OLD_PLAYER), player(7), what)
+        } else {
+            put_back(r, what)
+            is_at(s.world(LEVEL), level(1), what)
+            is_at(s.world(PLAYER), player(s.n), what)
+        }
+    }
+}
+
+fn damaged(dir: String) {
+    for (old, in_journal) in [(some(0), true), (some(0), false), (some(5), true), (none, true)] {
+        let what = "a damaged level.dat, with {old} and {in_journal}"
+        let case = "{dir}/{old}-{in_journal}"
+        new_world(case)
+        var s = start(case)
+        s.batch(if in_journal { some(2) } else { none })
+        s.journal.close()
+        let bytes = level(2)
+        write(s.world(LEVEL), bytes[..12].copy())!
+        if let n = old { write(s.world(OLD_LEVEL), level(n))! }
+        let r = next_start(case)
+        if old != some(0) {
+            refused(r, "isn't one the journal saw", what)
+            is_at(s.world(PLAYER), player(0), what)
+            continue
+        }
+        put_back(r, what)
+        is_at(s.world(PLAYER), player(s.n), what)
+        is_at(s.world(LEVEL), if in_journal { level(2) } else { bytes[..12].copy() }, what)
+        is_at(s.world(OLD_LEVEL), level(0), what)
+    }
+}
+
+fn unread_at_start(dir: String) {
+    for name in [LEVEL, OLD_LEVEL] {
+        for a_moment in [false, true] {
+            let what = "a start that can't read {name}, {a_moment}"
+            let case = "{dir}/{name}-{a_moment}"
+            new_world(case)
+            var s = start(case)
+            s.batch()
+            s.journal.close()
+            if name == OLD_LEVEL { rename(s.world(LEVEL), s.world(OLD_LEVEL))! }
+            let files = s.numbers()
+            let kept = keep(s.world(name))
+            if a_moment {
+                let thread = unsafe { Thread.spawn(Later { kept: kept }) }
+                put_back(next_start(case), what)
+                thread.join()
+                is_at(s.world(PLAYER), player(s.n), what)
+                continue
+            }
+            var lines = List<Entry>()
+            let r = next_start_saying(case, mut lines)
+            let_go(kept)
+            let Recovery.Retry(why) = r else panic("cal_3121: {what} went on")
+            let file = join("{case}/world", String(name))
+            let lead = "{file} can't be read: "
+            assert(why.starts_with(lead), "cal_3121: {what} says {why}")
+            assert(lines.len() == 1 and lines[0].message == log_rescue_level_unread(Locale.En, "{case}/rescue", file, why[lead.len()..].copy()), "cal_3121: {what} logs {lines}")
+            let left = list("{case}/rescue")!
+            assert(s.numbers() == files and left.len() == 1, "cal_3121: {what} left {left}")
+            is_at(s.world(PLAYER), player(0), what)
+            put_back(next_start(case), "the start after {what}")
+            is_at(s.world(PLAYER), player(s.n), what)
+        }
+    }
+}
+
+// A journal that only knows its world's `level.dat` by its time and size isn't put back where either is
+// another: what it holds is, in a world copied without its times, or it's of another world.
+fn another_time(dir: String) {
+    let same = level(0)
+    var other: i32 = 1
+    while level(other).len() != same.len() { other += 1 }
+    var longer: i32 = 1
+    while level(longer).len() == same.len() { longer += 1 }
+    for (name, bytes, later) in [("copied", same.copy(), true), ("other-time", level(other), true), ("other-size", level(longer), false), ("own", same.copy(), false)] {
+        let case = "{dir}/{name}"
+        new_world(case)
+        let at = metadata("{case}/world/{LEVEL}")!.modified
+        let kept = keep("{case}/world/{LEVEL}")
+        var s = start(case)
+        s.batch()
+        s.journal.close()
+        let_go(kept)
+        write(s.world(LEVEL), bytes)!
+        set_modified(s.world(LEVEL), Timestamp { unix_ms: at.unix_ms + (if later { 1 } else { 0 }) })!
+        var lines = List<Entry>()
+        let r = next_start_saying(case, mut lines)
+        if name == "own" {
+            put_back(r, String(name))
+            is_at(s.world(PLAYER), player(s.n), String(name))
+            continue
+        }
+        refused(r, "isn't one the journal saw", String(name))
+        is_at(s.world(PLAYER), player(0), String(name))
+        // The log says where the journal is, and that it wasn't put back.
+        let aside = join("{case}/rescue", "refused-{STAMP}")
+        assert(exists("{aside}/journal-1.bin") and lines.len() == 1 and lines[0].message.contains("wasn't applied, and was moved to {aside}: "), "cal_3121: {name} logs {lines}")
+    }
+}
+
+// The start after a crash now, once `level.dat` can be read again: it puts the journal back, but not over a
+// backup from before.
+fn crash(s: Server, what: String) {
+    let state = "{what}, with the journal's files {s.numbers()}"
+    let case = "{s.dir}/crash"
+    for backup in [false, true] {
+        copy_dir_all("{s.dir}/rescue", "{case}/rescue")!
+        make_dir_all("{case}/world/players/data")!
+        make_dir_all("{case}/world/data/minecraft")!
+        write("{case}/world/{PLAYER}", player(0))!
+        write("{case}/world/{SCORES}", read(s.world(SCORES))!)!
+        write("{case}/world/{LEVEL}", level(if backup { 9 } else { 0 }))!
+        var at = metadata(s.world(LEVEL))!.modified
+        if backup { at.unix_ms -= 60000 }
+        set_modified("{case}/world/{LEVEL}", at)!
+        let r = next_start(case)
+        if backup {
+            refused(r, "isn't one the journal saw", state.copy())
+        } else {
+            put_back(r, state.copy())
+            is_at("{case}/world/{PLAYER}", player(s.n), state.copy())
+            is_at("{case}/world/{SCORES}", scores(s.scores), state.copy())
+        }
+        remove_dir_all(case)!
+    }
+}
+
+// Whether the newest of the journal's files names `level.dat` by what it holds.
+fn hashed(s: Server) -> bool {
+    let files = journal_files("{s.dir}/rescue", String("journal"))
+    let header = read_journal(read(files[files.len() - 1].1)!).header ?? panic("cal_3121: {s.dir}: a file without its start")
+    return not header.level_hash.is_empty()
+}
+
+// Whether a file of the journal took an even number, as only a merge's does.
+fn merged(s: Server) -> bool {
+    for (n, _) in journal_files("{s.dir}/rescue", String("journal")) {
+        if n % 2 == 0 { return true }
+    }
+    return false
+}
+
+// `from_start`: the journal's first file is started as `level.dat` can't be read. `apart`: it goes on in new
+// files, with merges, rather than being written again.
+fn unread_by_journal(dir: String, from_start: bool, apart: bool) {
+    new_world(dir)
+    let file = "{dir}/world/{LEVEL}"
+    let merge_from: u64 = if apart { 0 } else { 1000000 }
+    var kept: Kept? = if from_start { some(keep(file)) } else { none }
+    var s = start(dir, merge_from: merge_from)
+    if not from_start {
+        s.batch()
+        crash(s, String("before"))
+        kept = some(keep(file))
+    }
+    var merges = 0
+    for round in 0..3 {
+        for _ in 0..40 {
+            s.batch()
+            s.journal.wait_merge()
+            if s.n % 3 == 0 { crash(s, "round {round}, a batch") }
+            if merged(s) { merges += 1 }
+        }
+        s.gen += 1
+        // What the full save writes, as the journal lets go of it.
+        write(s.world(SCORES), scores(s.scores))!
+        // The files of the last full save are written beside the journal, where that can be, `level.dat` not
+        // among them.
+        if round == 2 and s.journal.begin_base(s.gen) {
+            s.batch()
+            crash(s, "round {round}, the files on their way")
+            s.journal.end_base(true, mut s.lines)
+        } else {
+            s.journal.base(mut s.lines, s.gen)
+        }
+        s.says_nothing("a base")
+        s.batch()
+        crash(s, "round {round}, a base")
+        s.journal.prune(s.gen, mut s.lines)
+        s.says_nothing("a prune")
+        s.batch()
+        crash(s, "round {round}, a prune")
+        assert(not hashed(s), "cal_3121: {dir}: the journal read a level.dat that can't be")
+    }
+    assert(merges > 0 or not apart, "cal_3121: {dir}: no merge came")
+    // It can be read again.
+    if let k = kept.take() { let_go(k) }
+    write(s.world(SCORES), scores(s.scores))!
+    s.gen += 1
+    s.journal.base(mut s.lines, s.gen)
+    s.batch()
+    assert(hashed(s), "cal_3121: {dir}: the journal still doesn't read level.dat")
+    crash(s, String("once it can be read again"))
+    s.journal.clean()
+}
+
+// Copies the folder `from` into `to`, if there's one, before each change that a recovery makes, by the
+// change's number, with the time that `level.dat` has. It's tried once.
+struct Cuts {
+    from: String
+    to: String? = none
+    steps: i32 = 0
+}
+
+impl RecoveryStores for Cuts {
+    fn store(mut self, folder: String, kind: RecordKind) -> StoreFor ! String { return StoreFor.Anvil }
+
+    fn before_change(mut self) {
+        self.steps += 1
+        let to = self.to.copy() else return
+        let case = "{to}/{self.steps}"
+        copy_dir_all(self.from.copy(), case.copy())!
+        set_modified("{case}/world/{LEVEL}", metadata("{self.from}/world/{LEVEL}")!.modified)!
+    }
+
+    fn patience(self, held: bool) -> u64 { return 0 }
+
+    fn tell(mut self, line: Entry) {}
+
+    fn finish(mut self, lines: mut List<Entry>) -> String? { return none }
+}
+
+// The scoreboard can't be written, as a folder has its place, once `level.dat` has been: the one put back is
+// written anew. Then the folder is gone, and the start after that puts everything back.
+fn fails_halfway(dir: String) {
+    let first = "{dir}/first"
+    new_world(first)
+    let file = "{first}/world/{LEVEL}"
+    var at = metadata(file)!.modified
+    at.unix_ms -= 60000
+    set_modified(file, at)!
+    let kept = keep(file)
+    var s = start(first)
+    let entries: List<(String, u64, List<u8>)> = [(String(LEVEL), 20u64, level(1)), (String(PLAYER), 20u64, player(1)), (String(SCORES), 20u64, scores(1))]
+    s.journal.add(20, entries, mut s.lines)
+    s.says_nothing("the batch")
+    s.journal.close()
+    let_go(kept)
+    assert(not hashed(s), "cal_3121: {first}: the journal read a level.dat that can't be")
+    remove_file(s.world(SCORES))!
+    make_dir_all("{s.world(SCORES)}/in-the-way")!
+    var lines = List<Entry>()
+    var stores = Cuts { from: first.copy(), to: some("{dir}/cut") }
+    let Recovery.Retry(_) = start_through(first, mut stores, mut lines) else panic("cal_3121: {first}: a start that can't write the scoreboard goes on: {lines}")
+    is_at(file, level(0), first.copy())
+    assert(metadata(file)!.modified.unix_ms == at.unix_ms, "cal_3121: {first}: the level.dat put back has another time")
+    var waited = 0
+    for n in 1..=stores.steps {
+        let what = "a recovery that fails, cut off before change {n} of {stores.steps}"
+        let case = "{dir}/cut/{n}"
+        remove_dir_all("{case}/world/{SCORES}")!
+        // Put back, and its time not yet: only the copy says whose it is.
+        let now = "{case}/world/{LEVEL}"
+        if read(now)! == level(0) and metadata(now)!.modified.unix_ms != at.unix_ms {
+            waited += 1
+            let kept_copy = keep(copy_kept(case) ?? panic("cal_3121: {what}: no copy of level.dat"))
+            var said = List<Entry>()
+            var once = Cuts { from: case.copy() }
+            let r = start_through(case, mut once, mut said)
+            let_go(kept_copy)
+            let Recovery.Retry(why) = r else panic("cal_3121: {what}, and its copy of level.dat can't be read: the start goes on: {said}")
+            assert(why.contains("can't be read") and said.len() == 1 and said[0].message == log_rescue_unfinished(Locale.En, "{case}/rescue", why), "cal_3121: {what}, and its copy of level.dat can't be read: {said}")
+        }
+        put_back(next_start(case), what)
+        is_at("{case}/world/{LEVEL}", level(1), what)
+        is_at("{case}/world/{PLAYER}", player(1), what)
+        is_at("{case}/world/{SCORES}", scores(1), what)
+    }
+    assert(waited > 0, "cal_3121: no cut of {stores.steps} left a level.dat known only by the copy of it")
+}
+
+fn start_through(case: String, stores: mut Cuts, lines: mut List<Entry>) -> Recovery {
+    return recover_through("{case}/rescue", "{case}/world", String("world"), String("world"), String(STAMP), none, Locale.En, mut stores, mut lines)
+}
+
+// The copy of `level.dat` that a recovery cut off in `case` kept, if it got that far.
+fn copy_kept(case: String) -> String? {
+    for name in list("{case}/rescue")! {
+        let copy = "{case}/rescue/{name}/replaced/{LEVEL}"
+        if name.starts_with("recovering-") and exists(copy.copy()) { return some(copy) }
+    }
+    return none
+}
+
+pub fn main() {
+    let dir = temp_dir()!
+    let ways = [(true, true), (true, false), (false, true), (false, false)]
+    for (in_journal, twice) in ways { replaced("{dir}/replaced-{in_journal}-{twice}", in_journal, twice) }
+    not_this_one("{dir}/other")
+    past_the_journal("{dir}/past")
+    damaged("{dir}/damaged")
+    // As root there's nothing to try.
+    if can_be_kept("{dir}/kept") {
+        unread_at_start("{dir}/start")
+        another_time("{dir}/time")
+        for (from_start, apart) in ways { unread_by_journal("{dir}/journal-{from_start}-{apart}", from_start, apart) }
+        fails_halfway("{dir}/halfway")
+    }
+    remove_dir_all(dir)!
+    println("ok")
+}

@@ -1,0 +1,374 @@
+/// Checks what a live instance's own entities carry and show (CAL-2676): their box, where they seat
+/// a mob and a player, where one that gets off goes, what clients get as they see them, what's kept
+/// as they're saved, and entities by their network IDs.
+module test.plugin_live_riders
+
+import plugin.abi_v1.{REGISTRY_ENTITY_TYPE}
+import protocol.common.{ClientboundCustomPayload}
+import protocol.ids.{packet_names}
+import protocol.play.{ClientboundAddEntity, ServerboundClientTickEnd, ServerboundMovePlayerPos, ServerboundPlayerInput}
+import protocol.state.{Bound, State}
+import protocol.wire.{Reader}
+import std.bytes.{put_u32_le}
+import std.env.{variable}
+import test.support.hostile.{Rig, chunks_received, packet, stopped}
+import test.support.live_probe.{joined, lines, probe, probe_server, step, went}
+import test.support.plugin_fixture.{live_fixture, run_child}
+
+const ID: str = "probe"
+
+// What the client that knows the plugin's type numbers it.
+const CLIENT_KIND: i32 = 500
+
+const IMPORTS: str = "Aabb, AbiError, Entity, LIVE_CALL_ENTITY_DISMOUNT, LIVE_CALL_ENTITY_LOAD, LIVE_CALL_ENTITY_SAVE, LIVE_CALL_ENTITY_SEEN, LIVE_CALL_ENTITY_UNLOAD, LIVE_CALL_SAVE, LIVE_ENTITIES_OWN, LIVE_PLACE_SET, LIVE_REMOVE_DISCARD, LiveEntityCall, Location, REGISTRY_ENTITY_TYPE, RegistryEntry, Vec3"
+
+const CODE: str = #"
+import std.bytes.{u64_le}
+
+struct Probe {
+    a: u64 = 0
+    b: u64 = 0
+    pig: u64 = 0
+    me: u64 = 0
+    to: Vec3? = none
+    asked: i32 = 0
+    saves: i32 = 0
+    gives: bool = false
+}
+
+fn register(ctx: GlobalCtx) ! AbiError {
+    _ = try ctx.registry_register(REGISTRY_ENTITY_TYPE, "crate", nbt("\{template:'minecraft:interaction',width:1f,height:1f\}"))
+}
+
+fn vec(x: f64, y: f64, z: f64) -> Vec3 {
+    return Vec3 { x: x, y: y, z: z }
+}
+
+fn place(v: Vec3) -> String {
+    return "{v.x:.3} {v.y:.3} {v.z:.3}"
+}
+
+fn spot(x: f64, y: f64, z: f64) -> Location {
+    return Location { x: x, y: y, z: z, yaw: 90.0f32, pitch: 0.0f32 }
+}
+
+fn feet(ctx: LiveCtx, e: u64) -> String ! AbiError {
+    let now = try ctx.live_entity(Entity { raw: e })
+    return "{place(vec(now.x, now.y, now.z))} on {if now.vehicle == 0 { "nothing" } else { "it" }}"
+}
+
+fn box(ctx: LiveCtx, e: u64) -> String ! AbiError {
+    let now = try ctx.live_entity(Entity { raw: e })
+    return "{place(vec(now.min_x, now.min_y, now.min_z))} to {place(vec(now.max_x, now.max_y, now.max_z))}"
+}
+
+fn crate_kind(ctx: LiveCtx) -> RegistryEntry ! AbiError {
+    return try ctx.id_resolve(REGISTRY_ENTITY_TYPE, "probe:crate")
+}
+
+impl Probe {
+    fn name(self, e: u64) -> str {
+        return if e == 0 { "nothing" } else if e == self.a { "a" } else if e == self.b { "b" } else if e == self.pig { "pig" } else if e == self.me { "me" } else { "another" }
+    }
+
+    fn other(mut self, ctx: LiveCtx, what: u32, input: List<u8>) -> bool ! AbiError {
+        if what == LIVE_CALL_ENTITY_SEEN {
+            let c = LiveEntityCall.read(input, 0)
+            self.asked += 1
+            say(ctx, "seen {self.name(c.entity)} by {(try ctx.live_player(Player { raw: u64_le(input, 32) })).entity == self.me}, {input.len()} bytes")
+            if self.asked != 2 { _ = abi.invocation_output(ctx.token, [6, u8.wrap(self.asked)]) }
+        } else if what == LIVE_CALL_ENTITY_DISMOUNT {
+            let c = LiveEntityCall.read(input, 0)
+            say(ctx, "{self.name(u64_le(input, 32))} left {self.name(c.entity)} at {place(Vec3.read(input, 40))}, {input.len()} bytes")
+            if let to = self.to { _ = abi.invocation_output(ctx.token, to.encode()) }
+        } else if what == LIVE_CALL_ENTITY_SAVE {
+            let c = LiveEntityCall.read(input, 0)
+            self.saves += 1
+            say(ctx, "save {self.name(c.entity)}")
+            _ = abi.invocation_output(ctx.token, nbt("\{saves:{self.saves}\}"))
+        } else if what == LIVE_CALL_SAVE {
+            say(ctx, "save the world")
+        } else if what == LIVE_CALL_ENTITY_LOAD {
+            let c = LiveEntityCall.read(input, 0)
+            // One read from disk is another entity.
+            if self.a == 0 and self.b == 0 { self.b = c.entity }
+            if self.gives { try ctx.live_entity_spawn_data(Entity { raw: c.entity }, "probe:spawn", [4, 2], false) }
+            say(ctx, "came {self.name(c.entity)}")
+        } else if what == LIVE_CALL_ENTITY_UNLOAD {
+            let c = LiveEntityCall.read(input, 0)
+            say(ctx, "gone {self.name(c.entity)} for good {u32_le(input, 32)}")
+            if c.entity == self.a { self.a = 0 }
+            if c.entity == self.b { self.b = 0 }
+        }
+        return false
+    }
+
+    fn step(mut self, ctx: LiveCtx, n: i32, world: World, player: Player) ! AbiError {
+        let nobody: Entity? = none
+        self.me = (try ctx.live_player(player)).entity
+        let me = Entity { raw: self.me }
+        let a = Entity { raw: self.a }
+        let b = Entity { raw: self.b }
+        let pig = Entity { raw: self.pig }
+        if n == 0 {
+            say(ctx, "{u32.wrap((try crate_kind(ctx)).raw)}")
+        } else if n == 1 {
+            let e = try ctx.live_entity_spawn(world, try crate_kind(ctx), spot(3.5, -60.0, 5.5), [])
+            self.a = e.raw
+            try ctx.live_entity_spawn_data(e, "probe:spawn", [7, 8, 9], false)
+            try ctx.live_entity_client(e, "probe:crate", [1])
+            let p = try ctx.live_entity_spawn(world, try ctx.id_resolve(REGISTRY_ENTITY_TYPE, "pig"), spot(6.5, -60.0, 1.5), nbt("\{NoAI:1b,Silent:1b\}"))
+            self.pig = p.raw
+            for x in [e, p, me] {
+                let id = (try ctx.live_entity(x)).id
+                say(ctx, "numbered {self.name((try ctx.live_entity_numbered(world, id)).raw)}")
+            }
+            if let err(x) = ctx.live_entity_numbered(world, 123456789) { say(ctx, "none numbered: {x.name()}") }
+            if let err(x) = ctx.live_entity_spawn_data(p, "probe:spawn", [], false) { say(ctx, "a pig's data: {x.name()}") }
+            if let err(x) = ctx.live_entity_spawn_data(e, "No Channel", [], false) { say(ctx, "no channel: {x.name()}") }
+            if let err(x) = ctx.live_entity_box(p, Aabb { min_x: 0.0, min_y: 0.0, min_z: 0.0, max_x: 1.0, max_y: 1.0, max_z: 1.0 }) { say(ctx, "a pig's box: {x.name()}") }
+            if let err(x) = ctx.live_entity_seat(p, me, vec(0.0, 0.0, 0.0)) { say(ctx, "a pig's seat: {x.name()}") }
+        } else if n == 2 {
+            say(ctx, "box {try box(ctx, self.a)}")
+            try ctx.live_entity_box(a, Aabb { min_x: 0.5, min_y: -62.0, min_z: 4.5, max_x: 7.5, max_y: -57.0, max_z: 6.5 })
+            let far = Aabb { min_x: 7.0, min_y: -58.0, min_z: 5.0, max_x: 7.25, max_y: -57.5, max_z: 5.25 }
+            say(ctx, "box {try box(ctx, self.a)} found {(try ctx.live_entities(world, far, LIVE_ENTITIES_OWN)).len()}")
+            try ctx.live_entity_place(a, spot(3.5, -59.0, 5.5), LIVE_PLACE_SET)
+            say(ctx, "moved {try box(ctx, self.a)}")
+            if let err(x) = ctx.live_entity_box(a, Aabb { min_x: 1.0, min_y: 0.0, min_z: 0.0, max_x: 0.0, max_y: 1.0, max_z: 1.0 }) { say(ctx, "inside out: {x.name()}") }
+            if let err(x) = ctx.live_entity_box(a, Aabb { min_x: 0.0, min_y: 0.0, min_z: 0.0, max_x: 0.0 / 0.0, max_y: 1.0, max_z: 1.0 }) { say(ctx, "no number: {x.name()}") }
+        } else if n == 3 {
+            say(ctx, "held {place(try ctx.live_entity_held(pig, a))} {place(try ctx.live_entity_held(me, a))}")
+            say(ctx, "unasked {try ctx.live_entity_ride(pig, some(a), false)}")
+            try ctx.live_entity_seat(a, pig, vec(2.0, 1.0, 0.25))
+            try ctx.live_entity_seat(a, me, vec(-1.0, 0.5, -0.5))
+            say(ctx, "on {try ctx.live_entity_ride(pig, some(a), true)} {try ctx.live_entity_ride(me, some(a), true)}")
+            say(ctx, "pig {try feet(ctx, self.pig)}, me {try feet(ctx, self.me)}")
+        } else if n == 4 {
+            say(ctx, "pig {try feet(ctx, self.pig)}, me {try feet(ctx, self.me)}")
+        } else if n == 5 {
+            try ctx.live_entity_seat(a, pig, vec(1.0, 1.0, 1.0))
+            try ctx.live_entity_seat(a, me, vec(-1.0, 1.0, 0.0))
+            say(ctx, "pig {try feet(ctx, self.pig)}, me {try feet(ctx, self.me)}")
+            try ctx.live_entity_place(a, spot(3.5, -59.0, 5.0), LIVE_PLACE_SET)
+        } else if n == 6 {
+            self.to = none
+            say(ctx, "off {try ctx.live_entity_ride(pig, nobody, false)}")
+            let got = try ctx.live_event()
+            say(ctx, "event {u64_le(got, 0)} {u32_le(got, 8) == LIVE_CALL_ENTITY_DISMOUNT} {self.name(u64_le(got, 44))} left {self.name(u64_le(got, 12))} at {place(Vec3.read(got, 52))}, {got.len()} bytes, then {(try ctx.live_event()).len()}")
+            try ctx.live_entity_place(pig, spot(6.5, -60.0, 1.5), LIVE_PLACE_SET)
+        } else if n == 7 {
+            self.to = some(vec(1.5, -60.0, 5.5))
+            say(ctx, "off {try ctx.live_entity_ride(me, nobody, false)}")
+        } else if n == 8 {
+            self.to = some(vec(2.5, -60.0, 4.5))
+            say(ctx, "on {try ctx.live_entity_ride(me, some(a), true)} {try ctx.live_entity_ride(pig, some(a), true)}")
+        } else if n == 9 {
+            self.to = some(vec(1.5, -50.0, 1.5))
+            say(ctx, "on {try ctx.live_entity_ride(me, some(a), true)}")
+            try ctx.live_entity_remove(a, LIVE_REMOVE_DISCARD)
+        } else if n == 10 {
+            let e = try ctx.live_entity_spawn(world, try crate_kind(ctx), spot(4.5, -60.0, 4.5), [])
+            self.b = e.raw
+            try ctx.live_entity_spawn_data(e, "probe:spawn", [5], true)
+        } else if n == 11 {
+            say(ctx, "kept {text(try ctx.live_entity_kept(b))}")
+        } else if n == 12 {
+            let e = try ctx.live_entity_spawn(world, try crate_kind(ctx), spot(5.5, -60.0, 3.5), [])
+            try ctx.live_entity_spawn_data(e, "probe:spawn", [5], true)
+            try ctx.live_entity_spawn_data(e, "", [], false)
+        } else if n == 13 {
+            self.gives = true
+        } else if n == 14 {
+            self.gives = false
+        }
+    }
+}
+"#
+
+// What the player `at` was sent of entities and of the plugin's since it was last asked, in order,
+// but for bundles and how they look.
+fn wire(rig: mut Rig, client: usize) -> String {
+    let names = packet_names(State.Play, Bound.Clientbound)
+    let raw = rig.clients[client].play_bytes.copy() ?? List<(i32, List<u8>)>()
+    rig.clients[client].play_bytes = some(List<(i32, List<u8>)>())
+    var out = List<String>()
+    for (id, body) in raw {
+        let name = names[usize.wrap(id)].copy()
+        var r = Reader.new(body.copy())
+        if name == "custom_payload" {
+            let p = ClientboundCustomPayload.read(mut r)!
+            let channel = p.channel.to_string()
+            if channel == "probe:spawn" {
+                var q = Reader.new(p.payload.copy())
+                _ = q.varint()!
+                out.push("spawn {added(q.rest())}")
+            } else {
+                out.push("{channel} {p.payload}")
+            }
+        } else if name == "add_entity" {
+            out.push("add {added(ClientboundAddEntity.read(mut r)!.body)}")
+        } else if name == "set_passengers" or name == "remove_entities" {
+            out.push(name)
+        }
+    }
+    return out.join(", ")
+}
+
+// `add_entity`'s body: its type and place, and what follows it.
+fn added(body: List<u8>) -> String {
+    var r = Reader.new(body.copy())
+    _ = r.i64()!
+    _ = r.i64()!
+    let kind = r.varint()!
+    let x = r.f64()!
+    let y = r.f64()!
+    let z = r.f64()!
+    // Its velocity, one byte for none and else six, and three turns and no data.
+    var skip: usize = 4
+    if r.u8()! != 0 { skip = 9 }
+    let rest = r.rest()
+    let shown = if kind == CLIENT_KIND { String("crate") } else { "{kind}" }
+    return "{shown} at {x} {y} {z} with {rest[skip..].copy()}"
+}
+
+// Has clients number the plugin's type `kind` as theirs where they know it.
+fn known(rig: mut Rig, kind: u32, knows: bool) {
+    var hooks = rig.server.driver.value!.host.bindings.net_hooks()
+    if knows {
+        var mapping = List<u8>()
+        put_u32_le(mut mapping, kind)
+        put_u32_le(mut mapping, u32.wrap(CLIENT_KIND))
+        assert(hooks.server_remap.set(REGISTRY_ENTITY_TYPE, mapping) == 0, "the type's number")
+    }
+    rig.server.set_net_hooks(hooks)
+}
+
+// Sends the player `client` to `x` by a command, gives them the chunks there and has them move, as
+// who they see is looked at then.
+fn go(rig: mut Rig, client: usize, x: i32) {
+    let who = rig.clients[client].name.copy()
+    rig.console("tp {who} {x} -60 3")
+    rig.accept_pending(client)
+    for _ in 0..6 {
+        rig.tick_n(1)
+        rig.send(client, chunks_received())
+    }
+    rig.send(client, packet(ServerboundMovePlayerPos { x: f64(x), y: -60.0, z: 3.125, flags: 1u8 }, State.Play))
+    // Two moves in one of the client's ticks end its connection.
+    rig.send(client, packet(ServerboundClientTickEnd {}, State.Play))
+    rig.tick_n(2)
+}
+
+fn at(rig: Rig, client: usize) -> String {
+    let (x, y, z) = rig.clients[client].at
+    return "{x:.3} {y:.3} {z:.3}"
+}
+
+pub fn main() {
+    if variable("CALCITE_LIVE_RIDERS") == none {
+        let built = live_fixture("riders", ID, probe(IMPORTS, CODE), "\"live\", \"registries\", \"modded_clients\"") else return
+        run_child("plugin_live_riders", "CALCITE_LIVE_RIDERS", built)
+        println("ok")
+        return
+    }
+    var rig = probe_server(variable("CALCITE_LIVE_RIDERS")!, ID)
+    var got = List<String>()
+    _ = lines(mut rig)
+    let steve = joined(mut rig, "Steve")
+    let said = step(mut rig, steve, 0)
+    known(mut rig, u32.parse(said[0])!, true)
+    rig.clients[steve].play_bytes = some(List<(i32, List<u8>)>())
+    got.push("spawn {step(mut rig, steve, 1)} {wire(mut rig, steve)}")
+    got.push("box {step(mut rig, steve, 2)}")
+    got.push("ride {step(mut rig, steve, 3)} {wire(mut rig, steve)}")
+    rig.tick_n(5)
+    got.push("after ticks {step(mut rig, steve, 4)}")
+    got.push("seats {step(mut rig, steve, 5)}")
+    rig.tick_n(2)
+    got.push("after ticks {step(mut rig, steve, 4)}")
+    _ = wire(mut rig, steve)
+    got.push("pig off {step(mut rig, steve, 6)} {wire(mut rig, steve)}")
+    got.push("me off {step(mut rig, steve, 7)} {at(rig, steve)}")
+    got.push("both on {step(mut rig, steve, 8)}")
+    rig.tick_n(1)
+    got.push("own seats {step(mut rig, steve, 4)}")
+    rig.send(steve, packet(ServerboundPlayerInput { flags: 32u8 }, State.Play))
+    rig.tick_n(2)
+    got.push("sneaked {lines(mut rig)} {at(rig, steve)}")
+    rig.send(steve, packet(ServerboundPlayerInput { flags: 0u8 }, State.Play))
+    rig.accept_pending(steve)
+    rig.tick_n(2)
+    got.push("discarded {step(mut rig, steve, 9)}")
+    rig.tick_n(1)
+    got.push("then {step(mut rig, steve, 4)}")
+    _ = wire(mut rig, steve)
+    got.push("asked {step(mut rig, steve, 10)} {wire(mut rig, steve)}")
+    rig.console(String("save-all"))
+    got.push("saved {lines(mut rig)}")
+    got.push("kept {step(mut rig, steve, 11)}")
+    let alex = rig.join(String("Alex"))
+    rig.clients[alex].play_bytes = some(List<(i32, List<u8>)>())
+    rig.console(String("gamemode creative Alex"))
+    got.push("alex {lines(mut rig)}")
+    go(mut rig, alex, 600)
+    got.push("alex away {lines(mut rig)} {wire(mut rig, alex)}")
+    go(mut rig, alex, 2)
+    got.push("alex back {lines(mut rig)} {wire(mut rig, alex)}")
+    go(mut rig, steve, 600)
+    got.push("away {lines(mut rig)} {wire(mut rig, steve)}")
+    go(mut rig, steve, 2)
+    got.push("back {lines(mut rig)} {wire(mut rig, steve)}")
+    go(mut rig, steve, 600)
+    go(mut rig, alex, 600)
+    rig.tick_n(60)
+    got.push("all away {lines(mut rig)}")
+    _ = wire(mut rig, steve)
+    go(mut rig, steve, 2)
+    rig.tick_n(20)
+    got.push("read {lines(mut rig)} {wire(mut rig, steve)}")
+    got.push("kept {step(mut rig, steve, 11)}")
+    // One a command adds waits for its `entity_load` in the next tick, which may say what clients
+    // get with it.
+    _ = step(mut rig, steve, 13)
+    rig.console(String("summon probe:crate 3.5 -60 2.5"))
+    rig.tick_n(1)
+    got.push("summoned {lines(mut rig)} {wire(mut rig, steve)}")
+    _ = step(mut rig, steve, 14)
+    rig.console(String("summon probe:crate 2.5 -60 2.5"))
+    rig.tick_n(1)
+    got.push("summoned plain {lines(mut rig)} {wire(mut rig, steve)}")
+    known(mut rig, 0, false)
+    got.push("unknown {step(mut rig, steve, 12)} {wire(mut rig, steve)}")
+    rig.accept_pending(steve)
+    stopped(mut rig)
+    went(got, [
+        "spawn [numbered a, numbered pig, numbered me, none numbered: not_found, a pig's data: bad_argument, no channel: bad_argument, a pig's box: bad_argument, a pig's seat: bad_argument, came a] add 103 at 6.5 -60.0 1.5 with [], spawn crate at 3.5 -60.0 5.5 with [7, 8, 9], probe:crate [1]",
+        "box [box 3.000 -60.000 5.000 to 4.000 -59.000 6.000, box 0.500 -62.000 4.500 to 7.500 -57.000 6.500 found 1, moved 0.500 -61.000 4.500 to 7.500 -56.000 6.500, inside out: bad_argument, no number: bad_argument]",
+        "ride [held 0.000 0.000 0.000 0.000 0.600 0.000, unasked false, on true true, pig 6.500 -60.000 1.500 on it, me 2.500 -58.500 5.000 on it] set_passengers, set_passengers",
+        "after ticks [pig 5.500 -58.000 5.750 on it, me 2.500 -58.500 5.000 on it]",
+        "seats [pig 4.500 -58.000 6.500 on it, me 2.500 -58.000 5.500 on it]",
+        "after ticks [pig 4.500 -58.000 6.000 on it, me 2.500 -58.000 5.000 on it]",
+        "pig off [off true, event 0 true pig left a at 3.500 -56.000 5.000, 76 bytes, then 0] set_passengers",
+        "me off [off true, me left a at 3.500 -56.000 5.000, 64 bytes] 1.500 -60.000 5.500",
+        "both on [on true true]",
+        "own seats [pig 3.500 -58.000 5.000 on it, me 3.500 -58.600 5.000 on it]",
+        "sneaked [me left a at 3.500 -56.000 5.000, 64 bytes] 2.500 -60.000 4.500",
+        "discarded [on true, me left a at 3.500 -58.600 5.000, 64 bytes, pig left a at 3.500 -58.000 5.000, 64 bytes, gone a for good 1]",
+        "then [pig 3.500 -58.000 5.000 on nothing, me 3.500 -58.600 5.000 on nothing]",
+        "asked [came b] spawn crate at 4.5 -60.0 4.5 with [5]",
+        "saved [save b, save the world]",
+        "kept [kept \{saves:1\}]",
+        "alex [seen b by false, 40 bytes]",
+        "alex away [] remove_entities, remove_entities, remove_entities",
+        "alex back [seen b by false, 40 bytes] add 161 at 3.5 -58.6 5.0 with [], add 103 at 3.5 -58.0 5.0 with [], add crate at 4.5 -60.0 4.5 with []",
+        "away [] add 161 at 0.5 -60.0 0.5 with [], remove_entities, add 161 at 600.0 -60.0 3.125 with [], remove_entities, remove_entities, remove_entities",
+        "back [seen b by true, 40 bytes] add 103 at 3.5 -58.0 5.0 with [], add 161 at 2.0 -60.0 3.125 with [], spawn crate at 4.5 -60.0 4.5 with [6, 3]",
+        "all away [save b, gone b for good 0]",
+        "read [came b] remove_entities, add 103 at 3.5 -58.0 5.0 with [], add crate at 4.5 -60.0 4.5 with []",
+        "kept [kept \{saves:2\}]",
+        "summoned [came another] spawn crate at 3.5 -60.0 2.5 with [4, 2]",
+        "summoned plain [came another] add crate at 2.5 -60.0 2.5 with []",
+        "unknown [came another] add 72 at 5.5 -60.0 3.5 with []",
+    ])
+}

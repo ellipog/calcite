@@ -82,4 +82,6 @@ Den mottagande pluginen får payloaden på kanalen i sin globala instans, som de
 
 När en plugin laddas ur kastas dess uppgifter och meddelandena till och från den.
 
+I en plugin med en [liveinstans](live-instance.md#later) ser uppgifter och meddelanden dess minne, men de kan inte använda `live_*`-funktionerna.
+
 Referens: [task](api/task.md), [message](api/message.md).

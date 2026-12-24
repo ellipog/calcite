@@ -82,4 +82,6 @@ El plugin receptor recibe el payload en el canal en su instancia global, igual q
 
 Cuando un plugin se descarga, se descartan sus tareas y los mensajes que envió o que iban a él.
 
+En un plugin con una [instancia live](live-instance.md#later), las tareas y los mensajes ven su memoria, pero no pueden usar las funciones `live_*`.
+
 Referencia (en inglés): [tarea](../../../../../docs/plugins/api/task.md), [mensaje](../../../../../docs/plugins/api/message.md).

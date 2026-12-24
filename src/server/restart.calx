@@ -37,7 +37,7 @@ import server.configuration.{Configuration}
 import server.console.{ConsoleInput, is_stop}
 import server.crash.{system_details}
 import server.handoff.{Control, HandedServer, Heard, MAGIC, Received, SwitchResult, cold_upgrade_line, contract_changes, contract_detail, exit_line, from_blob, hold, holder_signals, listen_label, needs_configuring, socket_local_ip, split_gate_listen, switch_listener}
-import server.i18n.{Locale, console_restart_failed, console_restart_failed_after, console_restart_failed_timeout, log_restart_adopt_listener_failed, log_restart_cant_carry, log_restart_cant_in_place, log_restart_cant_take_over, log_restart_changed_contract, log_restart_config_fallback, log_restart_handed, log_restart_into, log_restart_listening_again, log_restart_made_executable, log_restart_needs_unix, log_restart_new_has_players, log_restart_new_running, log_restart_new_stopping, log_restart_no_program, log_restart_old_signal, log_restart_other_owns_world, log_restart_passing_signal, log_restart_preflushed, log_restart_prewarm_spawn_failed, log_restart_relisten_after_fail, log_restart_relock_failed, log_restart_spawn_eacces, log_restart_spawn_enoent, log_restart_spawn_enoexec, log_restart_spawn_eperm, log_restart_spawn_error, log_restart_spawn_etxtbsy, log_restart_spawn_failed, log_restart_stops_first, log_restart_took_over, log_restart_transfer_fallback, log_restart_transfer_running, log_restart_transfer_sent, restart_stores, restart_why_flush_failed, restart_why_flush_late, updater_handoff_forwarding}
+import server.i18n.{Locale, console_restart_failed, console_restart_failed_after, console_restart_failed_timeout, log_restart_adopt_listener_failed, log_restart_cant_carry, log_restart_cant_in_place, log_restart_cant_take_over, log_restart_changed_contract, log_restart_config_fallback, log_restart_handed, log_restart_into, log_restart_listening_again, log_restart_made_executable, log_restart_needs_unix, log_restart_new_has_players, log_restart_new_running, log_restart_new_stopping, log_restart_no_program, log_restart_old_signal, log_restart_other_owns_world, log_restart_passing_signal, log_restart_preflushed, log_restart_prewarm_spawn_failed, log_restart_relisten_after_fail, log_restart_relock_failed, log_restart_spawn_eacces, log_restart_spawn_enoent, log_restart_spawn_enoexec, log_restart_spawn_eperm, log_restart_spawn_error, log_restart_spawn_etxtbsy, log_restart_spawn_failed, log_restart_stays_stopped, log_restart_stops_first, log_restart_took_over, log_restart_transfer_fallback, log_restart_transfer_running, log_restart_transfer_sent, restart_stores, restart_why_flush_failed, restart_why_flush_late, updater_handoff_forwarding}
 import server.proxy.{Offer, split_offers}
 import server.sleep.{Slept, asleep_line}
 import server.start_pulse.{StartPulse}
@@ -216,6 +216,43 @@ pub const GATE_SENDS: str = "-Dcalcite.gateSends=true"
 /// The same for a part of a file, `proxy.PART`.
 pub const GATE_PARTS: str = "-Dcalcite.gateParts=true"
 
+/// How the holder on Windows (`server.windows_holder`) says it holds the server's place, its process's
+/// ID after it, for the same reason (D2655).
+pub const HELD_BY: str = "-Dcalcite.heldBy="
+
+/// The ID of the process that holds this server's place on Windows, as `arguments` have it. Only the
+/// one that started this one does: a build from before D2655 that a rollback ran under a holder
+/// passes the option on to the build it updates to, with nothing left to hold that one's place.
+pub fn held_by(arguments: List<String>) -> u64? {
+    for a in arguments {
+        if a.starts_with(HELD_BY) {
+            let given = u64.parse(a[HELD_BY.len()..]) else continue
+            if parent_pid() == some(given) {
+                return some(given)
+            }
+        }
+    }
+    return none
+}
+
+// The ID of the process that started this one on Windows, from `NtQueryInformationProcess`: none
+// elsewhere, where nothing asks, or where it isn't given.
+fn parent_pid() -> u64? {
+    if os() != "windows" {
+        return none
+    }
+    let ok(lib) = unsafe { CLibrary.open(String("ntdll.dll")) } else return none
+    if not lib.has(String("NtQueryInformationProcess")) {
+        return none
+    }
+    // `PROCESS_BASIC_INFORMATION`, whose last field is `InheritedFromUniqueProcessId`.
+    var info: List<u64> = [0; 6]
+    let query = unsafe { lib.symbol(String("NtQueryInformationProcess")).to_fn<extern "C" fn(i64, u32, *u64, u32, u64) -> i32>() }
+    // -1 is this process.
+    let status = unsafe { query(-1, 0, info.as_mut_ptr(), 48, 0) }
+    return if status == 0 { some(info[5]) } else { none }
+}
+
 /// What a server needs to restart: the program it was started as, at the path it was started
 /// from, its arguments without a handoff's, the port it listens on, its world's folder, whose
 /// lock the new program takes, and the channel to the holder in its place, where there is one,
@@ -307,6 +344,8 @@ pub struct Restarter {
     last_child_had_update: bool = false
     // The program that a restart starts once this server has stopped (D2645).
     start_again: String? = none
+    // The process that holds this server's place on Windows, by its ID (D2655).
+    held: u64? = none
 }
 
 fn count_dirty(dims: List<(usize, List<i64>)>) -> usize {
@@ -599,6 +638,11 @@ impl Restarter {
                 i += 1
                 continue
             }
+            if a.starts_with(HELD_BY) {
+                r.held = held_by(arguments)
+                i += 1
+                continue
+            }
             if a.starts_with(CONSOLE_CHANNEL) {
                 r.console_channel = i64.parse(a[CONSOLE_CHANNEL.len()..]) ?? -1
                 i += 1
@@ -744,6 +788,28 @@ impl Restarter {
     /// The program to start once this server has stopped, where a restart couldn't start it before.
     pub fn take_start_again(mut self) -> String? {
         return self.start_again.take()
+    }
+
+    /// Has the server that's stopping for a restart stay stopped, as it was asked to stop meanwhile.
+    pub fn stay_stopped(mut self) {
+        self.start_again = none
+    }
+
+    /// The holder that starts the next program on Windows, by its ID, so this one only names it
+    /// (D2655).
+    pub fn holder_id(self) -> u64? {
+        return self.held
+    }
+
+    /// `program` in this process's place, which it can take on Linux and macOS where no supervisor
+    /// started this server, so whatever waits for this process never sees it end (D2655). It's told
+    /// of the holder that a hot restart left.
+    pub fn in_place(self, program: String) -> Command? {
+        if os() == "windows" or self.gated {
+            return none
+        }
+        let command = Command.new(program).args(self.clean_args())
+        return some(if self.holder >= 0 { command.args([String("--holder"), "{self.holder}"]).pass(self.holder) } else { command })
     }
 
     /// Clean user command-line arguments without internal hot-restart / supervisor flags.
@@ -967,6 +1033,23 @@ impl Restarter {
         let out = self.signals.copy()
         self.signals.clear()
         return out
+    }
+
+    /// The signals that came and weren't taken yet, the holder's, read or still to be, and this
+    /// process's own. One that comes from here on waits, held.
+    pub fn last_signals(mut self, net: Net) -> List<Signal> {
+        hold_signals()
+        var came = self.take_signals()
+        if let c = self.holder_conn {
+            _ = net.read(c, mut self.holder_buf)
+            for s in holder_signals(mut self.holder_buf) {
+                came.push(s)
+            }
+        }
+        while let s = take() {
+            came.push(s)
+        }
+        return came
     }
 
     /// Tells the holder, where there is one, the code the server ends with, as it ends.
@@ -1292,9 +1375,7 @@ impl Restarter {
         if let why = network.hot_restart_refused() {
             let_go(control, child)
             network.preflush_clear()
-            let loc = out.locale()
-            say(mut out, Level.Warn, log_restart_cant_in_place(loc, why.copy()))
-            network.restart_by_transfer(why.copy())
+            self.stop_first(program, why, mut network, mut out)
             network.set_restarting(false)
             return
         }
@@ -1309,9 +1390,7 @@ impl Restarter {
             network.unseal_world()
             network.requeue_unsent(net)
             _ = net.resume_listening(self.port)
-            let loc = out.locale()
-            say(mut out, Level.Warn, log_restart_cant_in_place(loc, why.copy()))
-            network.restart_by_transfer(why.copy())
+            self.stop_first(program, why, mut network, mut out)
             network.set_restarting(false)
             return
         }
@@ -1374,20 +1453,13 @@ impl Restarter {
             err(_) => named,
         }
         let loc = out.locale()
-        let stops_first = network.stops_to_restart()
-        if os() == "windows" and not stops_first {
-            say(mut out, Level.Warn, log_restart_needs_unix(loc))
-            network.restart_by_transfer(String("Windows can't hand the players' connections to the new process"))
+        // On Windows without a holder nothing here can start the server again: a process of its own
+        // would be taken for a second server by whatever started this one, and by its console.
+        if os() == "windows" and self.held == none {
+            say(mut out, Level.Warn, log_restart_stays_stopped(loc))
+            network.restart_by_transfer(String("crash-guard=false has nothing start the server again on Windows"))
             network.set_restarting(false)
             return
-        }
-        if not stops_first {
-            if let why = network.hot_restart_refused() {
-                say(mut out, Level.Warn, log_restart_cant_in_place(loc, why.copy()))
-                network.restart_by_transfer(why.copy())
-                network.set_restarting(false)
-                return
-            }
         }
         if not is_file(program) {
             say(mut out, Level.Error, log_restart_no_program(loc, program.copy()))
@@ -1398,10 +1470,16 @@ impl Restarter {
         if give_execute_bit(program.copy()) {
             say(mut out, Level.Info, log_restart_made_executable(loc, program.copy()))
         }
-        if stops_first {
-            say(mut out, Level.Info, log_restart_stops_first(loc))
+        if let why = network.hot_restart_refused() {
+            self.stop_first(program, why, mut network, mut out)
+            network.set_restarting(false)
+            return
+        }
+        if os() == "windows" or network.stops_to_restart() {
+            let kept = network.stops_to_restart()
+            say(mut out, Level.Info, if kept { log_restart_stops_first(loc) } else { log_restart_needs_unix(loc) })
             self.start_again = some(program)
-            network.restart_by_transfer(String("a storage provider keeps its world"))
+            network.restart_by_transfer(String(if kept { "a storage provider keeps its world" } else { "Windows can't hand the players' connections to the new process" }))
             network.set_restarting(false)
             return
         }
@@ -1430,14 +1508,21 @@ impl Restarter {
         network.set_restarting(false)
     }
 
+    // Stops the server, as a new process can't take its players over for `why`, and has `program`
+    // started once it has let go of its world (D2655).
+    fn stop_first(mut self, program: String, why: String, network: mut Network, out: mut Log) {
+        let loc = out.locale()
+        say(mut out, Level.Warn, log_restart_cant_in_place(loc, why.copy()))
+        self.start_again = some(program.copy())
+        network.restart_by_transfer(why)
+    }
+
     // The restart, once it's begun: the server frozen and saved, then handed to `program`, started
     // now.
     fn restart_with(mut self, program: String, transfer: bool, config: CalciteConfig, bad_format: bool, save_ms: i64, theirs_once: List<String>, net: Net, network: mut Network, rcon: mut Rcon?, query: mut Query?, start: Instant, console: mut Receiver<ConsoleInput>, updater: mut Updater?, auto_update_when: String, out: mut Log) {
         if not transfer {
             if let why = network.hot_restart_refused() {
-                let loc = out.locale()
-                say(mut out, Level.Warn, log_restart_cant_in_place(loc, why.copy()))
-                network.restart_by_transfer(why.copy())
+                self.stop_first(program, why, mut network, mut out)
                 return
             }
         }
@@ -1448,9 +1533,7 @@ impl Restarter {
                 network.unseal_world()
                 network.requeue_unsent(net)
                 _ = net.resume_listening(self.port)
-                let loc = out.locale()
-                say(mut out, Level.Warn, log_restart_cant_in_place(loc, why.copy()))
-                network.restart_by_transfer(why.copy())
+                self.stop_first(program, why, mut network, mut out)
                 return
             }
         }
@@ -2040,20 +2123,11 @@ impl Restarter {
         }
         flush_logs(mut network, mut out)
         out.flush()
-        hold_signals()
-        // What came before the hold: the holder's, read or still to be, and this process's own.
-        var passing = self.take_signals()
+        let passing = self.last_signals(net)
         if let c = self.holder_conn.take() {
-            _ = net.read(c, mut self.holder_buf)
-            for s in holder_signals(mut self.holder_buf) {
-                passing.push(s)
-            }
             // The new program reads the holder's channel from here: close only this process's
             // descriptor without shutting down the shared socket (CAL-1425).
             net.close(c, 0)
-        }
-        while let s = take() {
-            passing.push(s)
         }
         for s in passing {
             if s != Signal.User1 and s != Signal.User2 {
@@ -2441,7 +2515,7 @@ impl Adoption {
                 if s.protocol != PROTOCOL_VERSION {
                     refusal = some("the clients speak protocol {s.protocol}, and this build {PROTOCOL_VERSION}")
                 } else {
-                    let contract = network.handoff_contract()
+                    let contract = network.handoff_contract(s.contract.copy())
                     changes = contract_changes(s.contract.copy(), contract.copy())
                     detail = contract_detail(s.contract.copy(), contract)
                     // The check's: registries that differ, as a build with other registries'.
