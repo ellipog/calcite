@@ -729,6 +729,9 @@ pub enum MobOrder {
     /// Hit the mob or player with this entity ID where it reaches and sees them, as a melee goal's
     /// `checkAndPerformAttack` does (CAL-1799).
     Attack(i32)
+    /// Shoot at the mob or player with this entity ID in the way of its kind, its bow drawn to this
+    /// power where it has one, `performRangedAttack` (CAL-2835).
+    Shoot(i32, f32)
     /// Be hurt by an amount of the damage type named, by the entity with this ID where there's
     /// one, `hurtServer`, as `damage` deals it (CAL-1799).
     Hurt(String, f32, i32?)
@@ -758,6 +761,7 @@ impl MobOrder {
             MobOrder.Velocity(_, _, _) => 2,
             MobOrder.Target(_) => 3,
             MobOrder.Attack(_) => 4,
+            MobOrder.Shoot(_, _) => 4,
             MobOrder.Hurt(_, _, _) => 5,
             MobOrder.Heal(_) => 6,
             MobOrder.Effect(_, _, _, _) => 7,
@@ -806,6 +810,11 @@ pub fn queue_order(orders: mut List<MobOrder>, order: own MobOrder) {
     }
     kept.push(order)
     orders = kept
+}
+
+// Whether it shoots a bow, `AbstractSkeleton` and `Illusioner`.
+fn bow_kind(species: i32) -> bool {
+    return [SKELETON, WITHER_SKELETON, STRAY, BOGGED, PARCHED, ILLUSIONER].contains(species)
 }
 
 pub fn brain_driven(species: i32) -> bool {
@@ -2797,6 +2806,8 @@ pub struct Mob {
     /// reads it, and doesn't change during a tick (CAL-1799).
     pub ai_claimed: bool = false
     pub ai_orders: List<MobOrder>? = none
+    /// What's still to be heard of a teleport a plugin had it do between its turns (CAL-2835).
+    told_sounds: List<EntitySound>? = none
     /// Whether plugins' `mob_ai` wrap its type, so its `act` runs as its turn begins whether or not
     /// one replaces its AI, and it follows `ai_orders`, its goals running where they say, as its
     /// level sets `ai_claimed` (CAL-1800).
@@ -3184,6 +3195,7 @@ fn orders_refs_into(os: List<MobOrder>, r: mut EntityRefs) {
         match o {
             MobOrder.Target(t) => r.some_id(t),
             MobOrder.Attack(t) => r.id(t),
+            MobOrder.Shoot(t, _) => r.id(t),
             MobOrder.Hurt(_, _, by) => r.some_id(by),
             _ => {},
         }
@@ -5951,7 +5963,7 @@ impl Mob {
                     MobOrder.Target(t) => {
                         if t != none { return true }
                     },
-                    MobOrder.Attack(_) => return true,
+                    MobOrder.Attack(_) | MobOrder.Shoot(_, _) => return true,
                     _ => {},
                 }
             }
@@ -6060,7 +6072,7 @@ impl Mob {
                     MobOrder.Target(t) => {
                         if t != none { return true }
                     },
-                    MobOrder.Attack(_) => return true,
+                    MobOrder.Attack(_) | MobOrder.Shoot(_, _) => return true,
                     _ => {},
                 }
             }
@@ -11581,7 +11593,7 @@ impl Mob {
             self.think(lf, f, m, blocks, mut rows, mut wake_ctx, players, min_y, mut sounds)
         } else {
             // One without AI still deals the hits a plugin had it deal between its turns (CAL-2835).
-            if self.no_ai() and self.living.alive() and not self.ai_claimed and not self.ai_wrapped { self.strike_told(mut sounds) }
+            if (self.no_ai() or self.unaware) and self.living.alive() and not self.ai_claimed and not self.ai_wrapped { self.strike_told(players, mut sounds) }
             // Orders it didn't think through this tick are stale by its next, and so is a hit by them.
             self.ai_orders = none
             self.struck_by_order = false
@@ -26864,7 +26876,7 @@ impl Mob {
             return
         }
         // Hits a plugin had it deal between its turns (CAL-2835).
-        self.strike_told(mut sounds)
+        self.strike_told(players, mut sounds)
         self.goals_step(lf, f, m, blocks, mut rows, mut wake_ctx, players, min_y, mut sounds)
         self.thought = true
     }
@@ -26902,13 +26914,23 @@ impl Mob {
                     if self.target == some(p.id) and prey_at(self.prey, p.id) == none { self.prey.push(Shared(p.copy())) }
                 }
             },
-            MobOrder.Attack(id) => {
+            MobOrder.Attack(_) | MobOrder.Shoot(_, _) => {
                 var told = self.ai_orders.take() ?? List<MobOrder>()
-                told.push(MobOrder.Attack(id))
+                told.push(order.copy())
                 self.ai_orders = some(told)
             },
             _ => {},
         }
+    }
+
+    /// Has an enderman teleport between its turns, somewhere near `to` or anywhere about, and says whether it
+    /// did. It's heard as its next turn begins (CAL-2835).
+    pub fn blink<B: CollisionBlocks>(mut self, to: Follower?, lf: LivingFacts, f: Facts, m: MovementStates, blocks: B, min_y: i32) -> bool {
+        if self.species != ENDERMAN or self.live_ai.is_empty() or not self.living.alive() { return false }
+        var heard = self.told_sounds.take() ?? List<EntitySound>()
+        let did = if let p = to { self.teleport_towards(lf, f, m, blocks, min_y, p, mut heard) } else { self.teleport(lf, f, m, blocks, min_y, mut heard) }
+        if not heard.is_empty() { self.told_sounds = some(heard) }
+        return did
     }
 
     /// The path it would find to the block at `to`, within `reach` of it, or the one it's on, its nodes'
@@ -27160,6 +27182,7 @@ impl Mob {
                         }
                     }
                 },
+                MobOrder.Shoot(_, _) => {},
                 MobOrder.Hurt(_, _, _) => {},
                 MobOrder.Heal(_) => {},
                 MobOrder.Effect(_, _, _, _) => {},
@@ -27302,6 +27325,7 @@ impl Mob {
                         if let id = t { out.push(id) }
                     },
                     MobOrder.Attack(id) => out.push(id),
+                    MobOrder.Shoot(id, _) => out.push(id),
                     _ => {},
                 }
             }
@@ -33233,15 +33257,48 @@ impl Mob {
         self.strike(p.id, heard, mut sounds)
     }
 
-    // The hits a plugin had it deal between its turns, each on whoever it named, wherever they are, with no
-    // swing (CAL-2835).
-    fn strike_told(mut self, sounds: mut List<EntitySound>) {
+    // What a plugin had it do between its turns: the hits, each on whoever it named, wherever they are, with
+    // no swing, its shots, and what's to be heard of its teleports (CAL-2835).
+    fn strike_told(mut self, players: List<Follower>, sounds: mut List<EntitySound>) {
+        if let heard = self.told_sounds.take() { sounds.extend(heard) }
         let told = self.ai_orders.take() else return
         for o in told {
-            if let MobOrder.Attack(id) = o {
-                let heard = sounds.len()
-                self.strike(id, heard, mut sounds)
+            match o {
+                MobOrder.Attack(id) => {
+                    let heard = sounds.len()
+                    self.strike(id, heard, mut sounds)
+                },
+                MobOrder.Shoot(id, power) => {
+                    if let p = self.followed(players, id) { self.shoot_at(p, power, mut sounds) }
+                },
+                _ => {},
             }
+        }
+    }
+
+    /// Whether its kind shoots or throws, `RangedAttackMob`.
+    pub fn is_shooter(self) -> bool {
+        return bow_kind(self.species) or llama_kind(self.species) or [DROWNED, FROSTBITE, SNOW_GOLEM, WITHER_BOSS, WITCH, PILLAGER, PIGLIN].contains(self.species)
+    }
+
+    // `performRangedAttack` at `p` in the way of its kind, the bow drawn to `power` where it has one.
+    fn shoot_at(mut self, p: Follower, power: f32, sounds: mut List<EntitySound>) {
+        if bow_kind(self.species) {
+            self.ranged_attack(p, power, mut sounds)
+        } else if self.species == PILLAGER or self.species == PIGLIN {
+            self.crossbow_attack(p, sounds.len())
+        } else if self.species == DROWNED {
+            self.drowned_throw(p, mut sounds)
+        } else if self.species == FROSTBITE {
+            self.frostbite_throw(p, mut sounds)
+        } else if self.species == SNOW_GOLEM {
+            self.snow_throw(p, mut sounds)
+        } else if self.species == WITHER_BOSS {
+            self.wither_shoot_at(0, p, sounds.len())
+        } else if llama_kind(self.species) {
+            self.llama_spit(p, mut sounds)
+        } else if self.species == WITCH {
+            self.witch_throw(p, mut sounds)
         }
     }
 
