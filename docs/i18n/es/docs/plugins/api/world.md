@@ -798,7 +798,7 @@ int32_t calcite_v1_world_open(uint64_t ctx, const uint8_t* name_ptr, size_t name
 | Parámetro | Tipo | Descripción |
 | --- | --- | --- |
 | `name` | `str` | El ID del mundo, en cualquier espacio de nombres. |
-| `settings` | `bytes` | Un compuesto NBT: la cadena `dimension_type`, la cadena `generator` (un ID de ajustes de ruido o `minecraft:flat`), el entero largo `seed`, el compuesto `flat` con los ajustes de un mundo plano, tal como los tiene `generator_settings` en `server.properties`, y el byte opcional `structures`, que es 0 para un mundo sin estructuras. La cadena `like` puede nombrar un mundo cargado en lugar de `dimension_type`, `generator`, `seed` y `flat`. |
+| `settings` | `bytes` | Un compuesto NBT: la cadena `dimension_type`, la cadena `generator` (un ID de ajustes de ruido o `minecraft:flat`), el entero largo `seed`, el compuesto `flat` con los ajustes de un mundo plano, tal como los tiene `generator_settings` en `server.properties`, y el byte opcional `structures`, que es 0 para un mundo sin estructuras. La cadena `like` puede nombrar un mundo cargado en lugar de `dimension_type`, `generator`, `seed` y `flat`. El entero `made` es lo que el propio plugin genera del mundo, `1 << stage` para las etapas `biomes`, `terrain` y `surface_and_carvers` de `WorldgenStage`: `terrain_wanted` avisa de los chunks que lo esperan. El entero `without` es lo que vanilla no genera: 1 para el ruido, 2 para la superficie, 4 para las cuevas, 8 para las features y aquello de lo que se construyen las estructuras, y 16 para los mobs con los que viene un chunk. Ninguno se guarda con el mundo, que es el de vanilla cuando se abre sin ellos. |
 
 Resultado: [`handle:world`](README.md#handles). El mundo.
 
@@ -818,5 +818,40 @@ int32_t calcite_v1_world_close(uint64_t ctx, uint64_t world, uint32_t save);
 | --- | --- | --- |
 | `world` | [`handle:world`](README.md#handles) | El mundo. |
 | `save` | `bool` | Indica si se guarda lo que cambió en él. Sin eso, al volver a abrirlo está como se guardó por última vez, y el servidor guarda los mundos por sí solo cada pocos minutos. |
+
+Devuelve 0 si la operación se completa correctamente.
+
+## terrain_next
+
+El siguiente chunk que espera a este plugin, de un mundo que abrió con `made`. Un hilo de chunks espera con él hasta que `terrain_make` da la respuesta. Devuelve `not_found` cuando no espera ninguno. El evento `terrain_wanted` avisa cuando hay alguno. `chunk_load` no puede esperar un chunk así y devuelve 0: entonces el plugin genera lo que espera y vuelve a cargarlo. Los plugins nativos reciben `unsupported`: para ellos genera el terreno un proveedor `worldgen`.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 393 | 1.21 | region, global, server | `dynamic_worlds` | `dynamic_worlds` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_terrain_next(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+Resultado: `bytes`. Un compuesto NBT: el entero largo `id`, la cadena `name` con el ID del mundo, los enteros `x` y `z`, el entero `stage`, un `WorldgenStage`, los enteros `min_y` y `height`, el array de bytes `biomes` y, cuando vanilla ya ha generado algo de él, el array de bytes `blocks`, ambos como los recibe `terrain_make`.
+
+## terrain_make
+
+Da a un chunk de `terrain_next` sus bloques y biomas, y deja que siga su generación. Devuelve `not_found` cuando el chunk ya no espera, y `bad_argument` para bloques o biomas que no son los de un chunk de este mundo, y entonces sigue esperando.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 394 | 1.21 | region, global, server | `dynamic_worlds` | `dynamic_worlds` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_terrain_make(uint64_t ctx, uint64_t id, const uint8_t* blocks_ptr, size_t blocks_len, const uint8_t* biomes_ptr, size_t biomes_len, uint32_t again);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `id` | `u64` | El `id` del chunk. |
+| `blocks` | `bytes` | Los bloques del chunk, una sección tras otra desde la más baja, o nada para dejarlos. Cada una empieza con un byte: 1 cuando sigue un solo estado para toda la sección, 0 cuando sigue uno por bloque, en el índice `(y * 16 + z) * 16 + x`. Un estado es un `u32` little-endian. |
+| `biomes` | `bytes` | Sus biomas en la misma forma, con 64 por sección, uno por cada 4 bloques en cada dirección, en el índice `(y * 4 + z) * 4 + x`, o nada para dejarlos. |
+| `again` | `bool` | Si hay que pedirle al plugin esta etapa de los demás chunks del mundo. Si no, se quedan como están a partir de ahora. |
 
 Devuelve 0 si la operación se completa correctamente.

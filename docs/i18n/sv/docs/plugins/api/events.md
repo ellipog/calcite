@@ -2485,6 +2485,18 @@ En värld stängdes medan servern kör, och finns inte längre. Händelsen utlö
 | `name` | `str` | nej | Dess id. |
 | `plugin` | `str` | nej | Id för pluginen som stängde den. |
 
+## terrain_wanted
+
+Chunkar i världar som ett plugin öppnade med `made` väntar på det. Pluginet hämtar dem med `terrain_next` och svarar på var och en med `terrain_make`. Händelsen kommer mellan tickarna, och mitt i en när servern inte kommer vidare utan chunken. Ett plugin som låter chunkar vänta får frågan om dem igen en sekund senare.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 172 | 1.21 | global | nej | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `plugin` | `str` | nej | Id:t för pluginet de väntar på. |
+
 ## lectern_take
 
 En spelare är på väg att ta boken ur en läspulpet. Avbryts händelsen ligger den kvar.

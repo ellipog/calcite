@@ -422,7 +422,16 @@ pub struct StartOutput {
     pub rejected: String? = none
 }
 
+/// Which of vanilla's steps a provider leaves out, as `TerrainProvider.leaves_out` says it.
+pub const LEAVES_SURFACE: u32 = 1
+pub const LEAVES_CAVES: u32 = 2
+pub const LEAVES_FEATURES: u32 = 4
+
 pub interface TerrainProvider {
+    /// The steps vanilla makes no chunk with, `LEAVES_*` (CAL-2839).
+    fn leaves_out(self) -> u32 { return 0 }
+    /// Has the workers wait for nobody, as the server's thread waits for them, until it's over.
+    fn hold(self, still: bool) { _ = still }
     fn worker_cache(self) -> bool { return false }
     fn batch(self, opening: bool)
     fn queue(self, joining: bool)
@@ -494,6 +503,10 @@ pub struct TerrainHook {
 unsafe impl Send for TerrainHook {}
 
 impl TerrainHook {
+    pub fn leaves_out(self) -> u32 { return self.provider.leaves_out() }
+
+    pub fn hold(self, still: bool) { self.provider.hold(still) }
+
     pub fn worker_cache(self) -> bool { return self.provider.worker_cache() }
     pub fn claims_starts(self) -> bool { return self.provider.claims_starts() }
 
@@ -1167,8 +1180,11 @@ impl Terrain {
         } else { none }
         let before = if surface != none { some(stage_chunk(self.table, f, upscaled, job.biomes[4].value)) } else { none }
         let (_, noise_height) = clamped(self.shape, self.min_y, self.height)
-        if noise_height > 0 {
-            let cd_opt: CarvingData? = some(try generate_carving_mask_program(self.functions.value.program, self.mat.value, self.ctx, mut self.biomes, mut self.corners, self.carvers.value, self.seed, x, z, self.min_y, self.height, false))
+        let left_out = if let hook = job.hook { hook.value.leaves_out() } else { 0u32 }
+        // Vanilla's surface and its caves are made in one go, so where the caves alone are wanted, the
+        // surface comes with them.
+        if noise_height > 0 and left_out & (LEAVES_SURFACE | LEAVES_CAVES) != LEAVES_SURFACE | LEAVES_CAVES {
+            let cd_opt: CarvingData? = if left_out & LEAVES_CAVES != 0 { none } else { some(try generate_carving_mask_program(self.functions.value.program, self.mat.value, self.ctx, mut self.biomes, mut self.corners, self.carvers.value, self.seed, x, z, self.min_y, self.height, false)) }
             var err_out: Thrown? = none
             match build_surface_fused_program(mut f, self.functions.value.program, self.shape, self.mat.value, self.rules.value, self.table, mut self.ctx, mut chunk_biomes, mut aquifer, cd_opt, x, z) {
                 ok => {},
@@ -2222,6 +2238,12 @@ impl Worker {
 
     // Decorates the job's chunk, in the region of the nine around it, its starts first pointed at
     // this worker's pools and templates.
+    // Whether the level's chunks stay without features and the pieces of their structures (CAL-2839).
+    fn undecorated(self) -> bool {
+        let hook = self.setup.value.terrain_hook else return false
+        return hook.value.leaves_out() & LEAVES_FEATURES != 0
+    }
+
     fn decorate(mut self, job: own DecorateJob) -> Made {
         let DecorateJob { x: x, z: z, chunks: chunks, biomes: biomes, refs: refs, starts: given, time: time, border: border, below_zero: below_zero, .. } = job
         var starts = given
@@ -2268,7 +2290,7 @@ impl Worker {
                 ok => {},
                 err(t) => problems.push(Entry.warn("Couldn't decorate chunk [{x}, {z}]: {t.exception}: {t.message}")),
             }
-        } else if problems.is_empty() {
+        } else if problems.is_empty() and not self.undecorated() {
             match decorate_structured(self.g, self.w, self.placer, mut starts, refs, mut r, self.seed) {
                 ok => {},
                 err(t) => problems.push(Entry.warn("Couldn't decorate chunk [{x}, {z}]: {t.exception}: {t.message}")),

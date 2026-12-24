@@ -798,7 +798,7 @@ int32_t calcite_v1_world_open(uint64_t ctx, const uint8_t* name_ptr, size_t name
 | Parameter | Typ | Beskrivning |
 | --- | --- | --- |
 | `name` | `str` | Världens id, i vilken namnrymd som helst. |
-| `settings` | `bytes` | En NBT-compound: strängen `dimension_type`, strängen `generator` (ett id för brusinställningar eller `minecraft:flat`), long `seed`, compounden `flat` med inställningarna för en platt värld, som `generator_settings` har dem i `server.properties`, och valfri byte `structures`, som är 0 för en värld utan strukturer. Strängen `like` kan namnge en laddad värld i stället för `dimension_type`, `generator`, `seed` och `flat`. |
+| `settings` | `bytes` | En NBT-compound: strängen `dimension_type`, strängen `generator` (ett id för brusinställningar eller `minecraft:flat`), long `seed`, compounden `flat` med inställningarna för en platt värld, som `generator_settings` har dem i `server.properties`, och valfri byte `structures`, som är 0 för en värld utan strukturer. Strängen `like` kan namnge en laddad värld i stället för `dimension_type`, `generator`, `seed` och `flat`. Int `made` är det pluginet gör av världen självt, `1 << stage` för stegen `biomes`, `terrain` och `surface_and_carvers` i `WorldgenStage`: `terrain_wanted` säger till om chunkar som väntar på det. Int `without` är det vanilla inte gör: 1 för bruset, 2 för ytan, 4 för grottor, 8 för features och det strukturer byggs av, och 16 för mobbarna en chunk kommer med. Inget av dem sparas med världen, som är vanillas när den öppnas utan dem. |
 
 Resultat: [`handle:world`](README.md#handles). Världen.
 
@@ -818,5 +818,40 @@ int32_t calcite_v1_world_close(uint64_t ctx, uint64_t world, uint32_t save);
 | --- | --- | --- |
 | `world` | [`handle:world`](README.md#handles) | Världen. |
 | `save` | `bool` | Om det som har ändrats i den ska sparas. Utan det är den som den senast sparades när den öppnas igen, och servern sparar världar av sig själv med några minuters mellanrum. |
+
+Returnerar 0 vid framgång.
+
+## terrain_next
+
+Nästa chunk som väntar på det här pluginet, i en värld det öppnade med `made`. En chunkarbetare väntar med den tills `terrain_make` ger svaret. Returnerar `not_found` när ingen väntar. Händelsen `terrain_wanted` säger när en gör det. `chunk_load` kan inte vänta på en sådan chunk och ger 0: då gör pluginet det som väntar och laddar den igen. Nativa plugin får `unsupported`: en `worldgen`-leverantör gör terräng för dem.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 393 | 1.21 | region, global, server | `dynamic_worlds` | `dynamic_worlds` | versionstålig |
+
+```c
+int32_t calcite_v1_terrain_next(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+Resultat: `bytes`. En NBT-compound: long `id`, strängen `name` med världens id, int `x` och `z`, int `stage`, en `WorldgenStage`, int `min_y` och `height`, bytearrayen `biomes` och, när vanilla redan har gjort något av den, bytearrayen `blocks`, båda som `terrain_make` tar dem.
+
+## terrain_make
+
+Ger en chunk från `terrain_next` dess block och biom, och låter genereringen av den gå vidare. Returnerar `not_found` när chunken inte väntar längre, och `bad_argument` för block eller biom som inte är en chunk i den här världen. Då väntar den fortfarande.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 394 | 1.21 | region, global, server | `dynamic_worlds` | `dynamic_worlds` | versionstålig |
+
+```c
+int32_t calcite_v1_terrain_make(uint64_t ctx, uint64_t id, const uint8_t* blocks_ptr, size_t blocks_len, const uint8_t* biomes_ptr, size_t biomes_len, uint32_t again);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `id` | `u64` | Chunkens `id`. |
+| `blocks` | `bytes` | Chunkens block, en sektion efter den andra från den lägsta, eller ingenting för att låta dem vara. Varje börjar med en byte: 1 när ett tillstånd för hela sektionen följer, 0 när ett för varje block gör det, på indexet `(y * 16 + z) * 16 + x`. Ett tillstånd är en `u32` i little-endian. |
+| `biomes` | `bytes` | Biomen i samma form, med 64 av dem per sektion, ett för var fjärde block i varje riktning, på indexet `(y * 4 + z) * 4 + x`, eller ingenting för att låta dem vara. |
+| `again` | `bool` | Om pluginet ska få frågan om det här steget för världens andra chunkar. Annars förblir de som de är härifrån. |
 
 Returnerar 0 vid framgång.

@@ -2485,6 +2485,18 @@ Se cerró un mundo mientras el servidor funciona, y ya no existe. Se dispara cua
 | `name` | `str` | no | Su ID. |
 | `plugin` | `str` | no | El ID del plugin que lo cerró. |
 
+## terrain_wanted
+
+Hay chunks de mundos que un plugin abrió con `made` esperándolo. El plugin los toma con `terrain_next` y responde a cada uno con `terrain_make`. Se dispara entre ticks, y en medio de uno cuando el servidor no puede seguir sin el chunk. A un plugin que deja chunks esperando se le vuelven a pedir un segundo después.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 172 | 1.21 | global | no | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `plugin` | `str` | no | El ID del plugin al que esperan. |
+
 ## lectern_take
 
 Un jugador está sacando el libro de un atril. Si se cancela, se queda ahí.

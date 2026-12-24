@@ -798,7 +798,7 @@ int32_t calcite_v1_world_open(uint64_t ctx, const uint8_t* name_ptr, size_t name
 | 引数 | 型 | 説明 |
 | --- | --- | --- |
 | `name` | `str` | ワールドの ID。名前空間は問いません。 |
-| `settings` | `bytes` | NBT コンパウンド: 文字列 `dimension_type`、文字列 `generator`（ノイズ設定 ID または `minecraft:flat`）、long 型の `seed`、`server.properties` の `generator_settings` と同じ形でフラットワールドの設定を持つコンパウンド `flat`、省略できる byte 型の `structures`（0 なら構造物のないワールド）。`dimension_type`、`generator`、`seed`、`flat` の代わりに、文字列 `like` で読み込み済みのワールドを指定できます。 |
+| `settings` | `bytes` | NBT コンパウンド: 文字列 `dimension_type`、文字列 `generator`（ノイズ設定 ID または `minecraft:flat`）、long 型の `seed`、`server.properties` の `generator_settings` と同じ形でフラットワールドの設定を持つコンパウンド `flat`、省略できる byte 型の `structures`（0 なら構造物のないワールド）。`dimension_type`、`generator`、`seed`、`flat` の代わりに、文字列 `like` で読み込み済みのワールドを指定できます。int 型の `made` は、プラグイン自身が生成する段階です。`WorldgenStage` の `biomes`、`terrain`、`surface_and_carvers` について `1 << stage` で指定します。プラグインを待つチャンクは `terrain_wanted` で知らされます。int 型の `without` は、バニラが生成しないものです。1 はノイズ、2 は地表、4 は洞窟、8 は地物と構造物を形作るブロック、16 はチャンクと一緒に現れるモブです。どちらもワールドには保存されず、指定せずに開いたワールドはバニラの生成になります。 |
 
 結果: [`handle:world`](README.md#handles). ワールド。
 
@@ -818,5 +818,40 @@ int32_t calcite_v1_world_close(uint64_t ctx, uint64_t world, uint32_t save);
 | --- | --- | --- |
 | `world` | [`handle:world`](README.md#handles) | ワールド。 |
 | `save` | `bool` | 変更された内容を保存するかどうか。保存しない場合、次に開いたときには最後に保存された状態になります。サーバーは数分ごとに自動でワールドを保存します。 |
+
+成功時は 0 を返します。
+
+## terrain_next
+
+このプラグインが `made` を付けて開いたワールドで、このプラグインを待っている次のチャンクです。`terrain_make` が答えるまで、チャンクワーカーがそのチャンクで待ちます。待っているチャンクがなければ `not_found` を返します。待ち始めるとイベント `terrain_wanted` で知らされます。`chunk_load` はそのようなチャンクを待てないので 0 を返します。その場合プラグインは、待っているものを生成してからもう一度読み込みます。ネイティブプラグインは `unsupported` を受け取ります。その場合は `worldgen` プロバイダーで地形を生成します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 393 | 1.21 | region, global, server | `dynamic_worlds` | `dynamic_worlds` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_terrain_next(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+結果: `bytes`. NBT コンパウンド: long 型の `id`、ワールドの ID の文字列 `name`、int 型の `x` と `z`、`WorldgenStage` を表す int 型の `stage`、int 型の `min_y` と `height`、byte 配列 `biomes`。バニラがすでに一部を生成していれば byte 配列 `blocks` もあります。どちらの配列も `terrain_make` が受け取る形式です。
+
+## terrain_make
+
+`terrain_next` で受け取ったチャンクにブロックとバイオームを与え、生成を先に進めます。チャンクがもう待っていなければ `not_found` を返します。このワールドのチャンクに合わないブロックやバイオームには `bad_argument` を返し、チャンクは待ったままになります。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 394 | 1.21 | region, global, server | `dynamic_worlds` | `dynamic_worlds` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_terrain_make(uint64_t ctx, uint64_t id, const uint8_t* blocks_ptr, size_t blocks_len, const uint8_t* biomes_ptr, size_t biomes_len, uint32_t again);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `id` | `u64` | チャンクの `id`。 |
+| `blocks` | `bytes` | チャンクのブロック。いちばん下のセクションから順に並べます。変えない場合は空にします。各セクションは 1 バイトで始まります。1 ならセクション全体で 1 つのブロック状態が続き、0 ならブロックごとに 1 つずつ、インデックス `(y * 16 + z) * 16 + x` で続きます。ブロック状態はリトルエンディアンの `u32` です。 |
+| `biomes` | `bytes` | 同じ形式のバイオーム。1 セクションに 64 個で、各方向 4 ブロックごとに 1 つ、インデックスは `(y * 4 + z) * 4 + x` です。変えない場合は空にします。 |
+| `again` | `bool` | ワールドのほかのチャンクについても、この段階をプラグインに求めるかどうか。求めない場合、以後のチャンクはそのままになります。 |
 
 成功時は 0 を返します。
