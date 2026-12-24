@@ -399,10 +399,13 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | `made_of` | [`handle:entity`](README.md#handles) | 否 | 转变为它的原实体。`why` 说明转变方式：`infection`、`cured`、`drowned`、`frozen`、`piglin_zombified`、`lightning`、`metamorphosis` 或 `sheared`。原实体此时仍在，取消后会留下来。1.21 起的宿主会发送。 可选。 |
 | `dropper` | [`handle:entity`](README.md#handles) | 否 | 如果是物品，则为掉落它的实体。1.21 起的宿主会发送。 可选。 |
 | `bolt` | [`handle:entity`](README.md#handles) | 否 | 使 `made_of` 转变为它的闪电。1.21 起的宿主会发送。 可选。 |
+| `spawner` | `block_pos` | 否 | 如果来自方块，则为生成它的刷怪笼或试炼刷怪笼。1.21 起的宿主会发送。 可选。 |
+| `thrower` | [`handle:player`](README.md#handles) | 否 | 投掷它的玩家，适用于由物品投出的实体：雪球、鸡蛋、末影珍珠、药水、附魔之瓶、风弹、三叉戟或烟花火箭。此时 `hand` 和 `stack` 是该玩家的。1.21 起的宿主会发送。 可选。 |
+| `spends` | `bool` | 是 | 投掷是否消耗一个 `stack`。1.21 起的宿主会发送。 可选。 |
 
 ## entity_remove
 
-实体已被移除，可能是被杀死、被丢弃或自然消失。服务器目前还不会触发此事件。
+实体离开了世界：被杀死、被丢弃、自然消失、被卸载或去了另一个世界。在刻结束时触发。
 
 | ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
@@ -410,8 +413,12 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 
 | 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
-| `entity` | [`handle:entity`](README.md#handles) | 否 | 实体。 |
-| `reason` | `str` | 否 | 原版移除原因，例如 `killed` 或 `discarded`。 |
+| `entity` | [`handle:entity`](README.md#handles) | 否 | 实体。它已经不在了，只有 `body` 说明它原来是什么。 |
+| `reason` | `str` | 否 | 原版的移除原因：`killed`、`discarded`、`unloaded_to_chunk` 或 `changed_dimension`。 |
+| `why` | `str` | 否 | 离开的原因，比 `reason` 更详细：`death`、`despawn`、`drop`、`explode`、`hit`、`merge`、`out_of_world`、`pickup`、`plugin`、`transformation`、`unload`、`world` 或 `discard`。1.21 起的宿主会发送。 可选。 |
+| `body` | `nbt` | 否 | 它原来是什么：带有 `id` 和 `UUID` 的保存数据。1.21 起的宿主会发送。 可选。 |
+| `world` | [`handle:world`](README.md#handles) | 否 | 它原来所在的世界。1.21 起的宿主会发送。 可选。 |
+| `at` | `vec3` | 否 | 它原来的位置。1.21 起的宿主会发送。 可选。 |
 
 ## entity_damage
 
@@ -550,9 +557,9 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | --- | --- | --- | --- |
 | `entity` | [`handle:entity`](README.md#handles) | 否 | 实体。 |
 | `from` | [`handle:world`](README.md#handles) | 否 | 实体离开的世界。 |
-| `to` | [`handle:world`](README.md#handles) | 是 | 实体前往的世界。 |
-| `kind` | `str` | 否 | 类型：`nether`、`end` 或 `gateway`。仅用于玩家，自 1.21 起。 可选。 |
-| `at` | `vec3` | 是 | 在那里寻找出口之前的目的地。下界传送门可以修改。仅用于玩家，自 1.21 起。 可选。 |
+| `to` | [`handle:world`](README.md#handles) | 是 | 实体前往的世界。只有玩家能在所在的世界内被带往别处：其他实体会留在原地。 |
+| `kind` | `str` | 否 | 类型：`nether`、`end` 或 `gateway`。1.21 起的宿主会发送。 可选。 |
+| `at` | `vec3` | 是 | 在那里寻找出口之前的目的地。下界传送门可以修改。1.21 起的宿主会发送。 可选。 |
 | `search_radius` | `i32` | 是 | 在那里寻找传送门的范围，以方块计，最大 256。仅用于下界传送门，自 1.21 起。 可选。 |
 | `creates` | `bool` | 是 | 找不到传送门时是否建造一个。不建造则玩家哪里也不去。仅用于下界传送门，自 1.21 起。 可选。 |
 | `creation_radius` | `i32` | 是 | 寻找建造位置的范围，最大 64。仅用于下界传送门，自 1.21 起。 可选。 |
@@ -1508,6 +1515,20 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | `source` | [`handle:registry_entry`](README.md#handles) | 否 | 受到伤害时的伤害类型。 可选。 |
 | `item` | `bool` | 否 | 是否只打落展示框中的物品，展示框本身留下。 |
 
+## entity_air
+
+玩家或生物的空气值即将改变：在水下减少，离开水后增加。取消会让它保持原样。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 95 | 1.21 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | 否 | 玩家或生物。 |
+| `had` | `i32` | 否 | 现在的值，以刻为单位。 |
+| `air` | `i32` | 是 | 即将变成的值。到 -20 时会受到伤害，并回到 0。 |
+
 ## entity_leash
 
 实体的拴绳即将系到某处，或者脱落。由玩家操作时，取消可以阻止。否则它已经发生。
@@ -1822,6 +1843,25 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | `held` | `item` | 否 | 玩家手持的东西。 可选。 |
 | `has` | `item` | 否 | 盔甲架在该位置上的东西。 可选。 |
 
+## vehicle_move
+
+船或矿车移动或转向了。在刻结束时触发一次。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 119 | 1.21 | region | 否 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | 否 | 船或矿车。 |
+| `world` | [`handle:world`](README.md#handles) | 否 | 它所在的世界。 |
+| `from` | `vec3` | 否 | 它原来的位置。 |
+| `to` | `vec3` | 否 | 它现在的位置。 |
+| `from_yaw` | `f32` | 否 | 原来面朝的方向。 |
+| `from_pitch` | `f32` | 否 | 原来向上或向下的角度。 |
+| `yaw` | `f32` | 否 | 面朝的方向。 |
+| `pitch` | `f32` | 否 | 向上或向下的角度。 |
+
 ## menu_drag
 
 玩家在菜单的栏位上拖动一堆物品后松开，物品尚未放入。只有一个栏位也算。
@@ -2103,6 +2143,147 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
 | `info` | `nbt` | 否 | `menu_info` 对该菜单的描述。 |
 | `index` | `i32` | 否 | 交易的位置，从 0 开始。可能是不存在的交易。 |
+
+## entity_add
+
+实体进入了世界：生成、随区块加载，或来自另一个世界。在刻结束时触发，只针对仍在的实体。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 140 | 1.21 | region | 否 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | 否 | 实体。 |
+| `world` | [`handle:world`](README.md#handles) | 否 | 它所在的世界。 |
+
+## merchant_offer
+
+村民或流浪商人即将多出一项交易。取消会去掉这一项。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 141 | 1.21 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | 否 | 村民或流浪商人。 |
+| `offer` | `nbt` | 是 | 游戏保存的交易内容：`buy`、`buyB`、`sell` 等。 |
+
+## xp_bottle
+
+附魔之瓶碎了，即将给出经验。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 142 | 1.21 | region | 否 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | 否 | 附魔之瓶。 |
+| `hit` | [`handle:entity`](README.md#handles) | 否 | 它击中的实体。 可选。 |
+| `pos` | `block_pos` | 否 | 它击中的方块。 可选。 |
+| `face` | [`enum:Face`](types.md#face) | 否 | 该方块的面。 可选。 |
+| `xp` | `i32` | 是 | 经验值，0 表示没有。 |
+| `shows` | `bool` | 是 | 是否能看到和听到飞溅。 |
+
+## item_merge
+
+地上的物品即将与另一个同类物品合并。取消会让它们保持分开，只要两者仍靠近，就会再次询问。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 143 | 1.21 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | 否 | 并入另一个的物品。 |
+| `target` | [`handle:entity`](README.md#handles) | 否 | 另一个物品。 |
+
+## cloud_apply
+
+效果云（例如滞留药水留下的）即将把效果给予其中的对象。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 144 | 1.21 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | 否 | 效果云。 |
+| `targets` | [`list:handle:entity`](README.md#handles) | 是 | 受到效果的对象。处理程序可以去掉一部分，也可以加入同一世界的其他对象。 |
+
+## entity_moved
+
+玩家以外的实体即将瞬间移动到别处：由 `/teleport` 引起，或末影人、潜影贝、宠物自行传送。传送门和插件的传送不会触发。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 145 | 1.21 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | 否 | 实体。 |
+| `world` | [`handle:world`](README.md#handles) | 否 | 它所在的世界。 |
+| `from` | `vec3` | 否 | 它现在的位置。 |
+| `to_world` | [`handle:world`](README.md#handles) | 是 | 它要去的世界。 |
+| `to` | `vec3` | 是 | 在该世界中的位置。 |
+
+## portal_touch
+
+玩家或其他实体在传送门中。只要还在里面，每刻结束时都会触发，并给出其中一个方块。取消会让这段时间不计入穿过传送门所需的时间。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 146 | 1.21 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | 否 | 玩家或实体。 |
+| `world` | [`handle:world`](README.md#handles) | 否 | 它所在的世界。 |
+| `pos` | `block_pos` | 否 | 传送门的方块。 |
+| `kind` | `str` | 否 | `nether`、`end` 或 `gateway`。 |
+
+## arrow_pickup
+
+玩家即将捡起箭或三叉戟。取消会让它留在原处。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 147 | 1.21 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
+| `entity` | [`handle:entity`](README.md#handles) | 否 | 箭或三叉戟。 |
+| `item` | `item` | 否 | 玩家得到的物品。 |
+
+## player_exhaustion
+
+玩家做的事或发生在玩家身上的事即将让其更饿。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 148 | 1.21 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
+| `why` | `str` | 否 | `mined`、`hunger`、`hurt`、`attack`、`jump`、`sprint_jump`、`swim`、`under_water`、`on_water`、`sprint`、`sneak`、`walk`、`healing`、`enchantment` 或 `unknown`。 |
+| `amount` | `f32` | 是 | 增加多少。达到 4 时会失去一点饱和度或饥饿值。 |
+
+## orb_pickup
+
+玩家即将拾取经验球。取消会让它留在原处。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 149 | 1.21 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
+| `entity` | [`handle:entity`](README.md#handles) | 否 | 经验球。 |
 
 ## block_ignite
 
@@ -2784,6 +2965,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 
 | 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | 否 | 该玩家的连接。 |
 | `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
 | `world` | [`handle:world`](README.md#handles) | 是 | 玩家进入的世界。 |
 | `at` | `vec3` | 是 | 在该世界中的位置。超出世界范围的位置不会有任何效果。 |
