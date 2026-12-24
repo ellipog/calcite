@@ -1,37 +1,29 @@
 module tools.jar2calcite.gen_constants
 
 import std.env.{args}
-import std.fs.{list, read_text, write}
+import std.fs.{is_file, read_text, write}
+import std.http.{Request, get}
+import std.path.{join}
 import tools.repo.{under}
 
-// Writes `runtime/constants.txt`, the values of Java's constants: `calx tools/jar2calcite/gen_constants.calx PAGE`. PAGE is
-// "Constant Field Values" of Java 25's documentation, as a file:
-// https://docs.oracle.com/en/java/javase/25/docs/api/constant-values.html. What's only for windows, printing and sound is left
-// out, but for the classes the library has. Run it again once `runtime/classes` has more of those.
+// Writes what Java 25's documentation says of its public static fields: `calx tools/jar2calcite/gen_constants.calx FOLDER`.
+// The pages it reads are kept in FOLDER, and those that aren't there yet are fetched.
 //
-// `javac` writes such a value into the code that uses it, so most plugins never ask for one. Code made in another way does.
+// `runtime/constants.txt` has the values of the constants. `javac` writes such a value into the code that uses it, so most
+// plugins never ask for one. Code made in another way does, and the converter writes the value there itself.
+//
+// `java_statics.txt` has the fields that hold an object, which only a function of the library can give. The converter doesn't
+// read that: test.plugin_java_constants does, to find those the library lacks.
 
-const OUT: str = "tools/jar2calcite/runtime/constants.txt"
-const CLASSES: str = "tools/jar2calcite/runtime/classes"
+const PAGES: str = "https://docs.oracle.com/en/java/javase/25/docs/api/"
+const VALUES: str = "tools/jar2calcite/runtime/constants.txt"
+const STATICS: str = "tools/jar2calcite/java_statics.txt"
+const LETTERS: i32 = 27
 
-// The library's classes, by their names with dots, as the page has them.
-fn library_classes() -> Map<String, String> {
-    var out = Map<String, String>()
-    for file in list(under(CLASSES))! {
-        let text = read_text("{under(CLASSES)}/{file}")! ?? panic("{file} isn't UTF-8")
-        for line in text.lines() {
-            let words = line.split(" ")
-            if words.len() < 2 or (words[0] != "class" and words[0] != "interface") { continue }
-            out.insert(words[1].replace("/", ".").replace("$", "."), words[1].copy())
-        }
-    }
-    return out
-}
+/// Packages no plugin on a server has a use for, which the library has nothing of. The test sees to that.
+const OTHERS: [str; 7] = ["java.applet.", "java.awt.desktop.", "java.awt.dnd.", "javax.swing.", "javax.accessibility.", "javax.print.", "javax.sound."]
 
-/// Packages whose constants a server's plugin has no use for.
-const OTHERS: [str; 11] = ["java.awt.", "java.beans.", "java.applet.", "javax.swing.", "javax.accessibility.", "javax.print.", "javax.sound.", "javax.imageio.", "com.sun.", "jdk.", "sun."]
-
-// The name of a class the library hasn't, in the form that code has: one inside another begins with a capital too.
+/// A class's name in the form that code has: one inside another begins with a capital too.
 fn inner_name(dotted: String) -> String? {
     if OTHERS.any(|p| dotted.starts_with(p)) { return none }
     var out = String()
@@ -44,14 +36,14 @@ fn inner_name(dotted: String) -> String? {
     return some(out)
 }
 
-fn between(text: String, from: str, to: str) -> String? {
+fn between(text: String, from: String, to: str) -> String? {
     let at = text.find(from) else return none
     let rest = text[at + from.len()..].copy()
     let end = rest.find(to) else return none
     return some(rest[..end].copy())
 }
 
-// A value as the converter reads it: a whole number in decimals, and a text as it is.
+/// What a value is as the converter reads it: a whole number in decimals, and a text as it is.
 fn written(kind: String, shown: String) -> (String, String)? {
     let text = shown.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&amp;", "&")
     return match kind {
@@ -72,14 +64,67 @@ fn written(kind: String, shown: String) -> (String, String)? {
     }
 }
 
-fn main() {
-    let page = read_text(args()[0])! ?? panic("the page isn't UTF-8")
-    let known = library_classes()
+/// The pages at `places`, from `dir` or fetched, a few at a time.
+fn pages(dir: String, places: List<String>) -> List<String> {
+    let files = places.map(|p| join(dir.copy(), p.replace("/", "_")))
+    var at: usize = 0
+    while at < places.len() {
+        let end = (at + 4).min(places.len())
+        var asked: List<(usize, Request)> = []
+        for i in at..end {
+            if not is_file(files[i]) { asked.push((i, get("{PAGES}{places[i]}", [], 60000, 1 << 26))) }
+        }
+        for it in mut asked {
+            let page = it.1.wait()!
+            assert(page.status == 200, "{places[it.0]}: {page.status}")
+            write(files[it.0], page.body)!
+        }
+        at = end
+    }
+    return files.map(|f| read_text(f)! ?? panic("{f} isn't UTF-8"))
+}
+
+/// The type a class's page gives the field `name`, as code has it.
+fn type_on(page: String, place: String, name: String) -> String {
+    let part = between(page, "<section class=\"detail\" id=\"{name}\">", "</section>") ?? panic("{place} has no {name}")
+    let shown = between(part, "<span class=\"return-type\">", "</span>") ?? panic("{place}: {name} has no type")
+    let (plain, params) = shown.split_once("&lt;") ?? (shown.copy(), String())
+    _ = params
+    let dims = shown.split("[]").len() - 1
+    var out = String()
+    for _ in 0..dims { out.push('[') }
+    let link = between(plain, "<a href=\"", "\"") else {
+        let kind = plain.replace("[]", "").trim().copy()
+        out.push_str(match kind {
+            "boolean" => "Z",
+            "byte" => "B",
+            "char" => "C",
+            "short" => "S",
+            "int" => "I",
+            "long" => "J",
+            "float" => "F",
+            "double" => "D",
+            _ => panic("{place}: what's {kind}?"),
+        })
+        return out
+    }
+    // The link goes from the page's own folder, or up from there, or to another module.
+    var folder = place.split("/")
+    _ = folder.pop()
+    for step in link.split("/") {
+        if step == ".." { _ = folder.pop() } else { folder.push(step.copy()) }
+    }
+    let class = folder[1..].join("/").trim_suffix(".html").replace(".", "$")
+    out.push_str("L{class};")
+    return out
+}
+
+fn values_in(page: String) -> List<String> {
     var lines: List<String> = []
     for row in page.split("<code id=\"")[1..] {
         let (name, rest) = row.split_once("\"")!
         let dot = name.find_last(".") else continue
-        let class = if let c = known.find(name[..dot].copy()) { c.copy() } else if let c = inner_name(name[..dot].copy()) { c } else { continue }
+        let class = inner_name(name[..dot].copy()) else continue
         let first = between(rest, ">", "</code>")!.replace("&nbsp;", " ")
         let kind = if first.contains("java/lang/String.html") { String("String") } else { first[(first.find_last(" ") ?? 0) + 1..].copy() }
         let value = between(rest[rest.find("col-last")!..].copy(), "<code>", "</code>")!
@@ -88,7 +133,49 @@ fn main() {
         lines.push("{class}.{name[dot + 1..]} {desc} {text}")
     }
     lines.sort()
-    let head = "# The values of Java's constants, from \"Constant Field Values\" in the documentation of Java 25. `gen_constants.calx` writes this.\n# Each line has CLASS.NAME, its type, T for a String, and the value.\n"
-    write(under(OUT), "{head}{lines.join("\n")}\n".to_bytes())!
-    println("{OUT}: {lines.len()} constants")
+    return lines
+}
+
+fn main() {
+    let dir = args()[0].copy()
+    let values = values_in(pages(dir, ["constant-values.html"])[0])
+    var known = Set<String>()
+    for line in values { known.insert(line[..line.find(" ")!].copy()) }
+
+    var letters: List<String> = []
+    for i in 1..=LETTERS { letters.push("index-files/index-{i}.html") }
+    // The others by their class's page, with the names of each.
+    var statics: List<String> = []
+    var places: List<String> = []
+    var names: Map<String, List<(String, String)>> = Map()
+    for page in pages(dir, letters) {
+        for line in page.lines() {
+            let is_enum = line.contains(" - Enum constant in enum class ")
+            if not is_enum and not line.contains(" - Static variable in ") { continue }
+            let (place, name) = between(line, "<a href=\"../", "\" class=\"member-name-link\">")!.split_once(".html#")!
+            let (_, class_at) = place.split_once("/")!
+            let class = inner_name(class_at.replace("/", ".")) else continue
+            if known.contains("{class}.{name}") { continue }
+            if is_enum {
+                statics.push("{class}.{name} L{class};")
+                continue
+            }
+            let whole = "{place}.html"
+            if not names.contains(whole) {
+                names.insert(whole.copy(), [])
+                places.push(whole.copy())
+            }
+            names[whole].push((class, name))
+        }
+    }
+    places.sort()
+    for (i, page) in pages(dir, places).enumerate() {
+        for (class, name) in names[places[i]] { statics.push("{class}.{name} {type_on(page, places[i], name)}") }
+    }
+    statics.sort()
+
+    let source = "in the documentation of Java 25. `gen_constants.calx` writes this.\n"
+    write(under(VALUES), "# The values of Java's constants, from \"Constant Field Values\" {source}# Each line has CLASS.NAME, its type, T for a String, and the value.\n{values.join("\n")}\n".to_bytes())!
+    write(under(STATICS), "# Java's public static fields that hold an object, enums' constants with them, from the index {source}# Each line has CLASS.NAME and its type.\n{statics.join("\n")}\n".to_bytes())!
+    println("{values.len()} values in {places.len()} classes' pages and {statics.len()} objects")
 }
