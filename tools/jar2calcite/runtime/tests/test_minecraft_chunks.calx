@@ -1,12 +1,14 @@
 // Minecraft's block states, sections and the packet a chunk comes in, as plugins that hide ores change
 // them, against the stand-in host.
 import code.{start}
-import jrt.base.{Ref, Thrown}
+import jrt.base.{NULL, Ref, Thrown}
 import jrt.block_data.{block_table}
-import jrt.classes.{BYTE_ARRAY, CLIENTBOUND_LEVEL_CHUNK_PACKET_DATA, CLIENTBOUND_LEVEL_CHUNK_WITH_LIGHT_PACKET, LEVEL_CHUNK_SECTION}
+import jrt.classes.{BLOCK_STATE_NUMBERS, BYTE_ARRAY, CLIENTBOUND_LEVEL_CHUNK_PACKET_DATA, CLIENTBOUND_LEVEL_CHUNK_WITH_LIGHT_PACKET, LEVEL_CHUNK_SECTION, PALETTED_CONTAINER}
 import jrt.data.{Data}
 import jrt.minecraft_blocks as blocks
 import jrt.minecraft_chunks as chunks
+import jrt.minecraft_containers as containers
+import jrt.minecraft_id_maps as id_maps
 import jrt.minecraft_levels as levels
 import jrt.minecraft_packets.{Body, bytes_of, packet_from, world_in}
 import jrt.minecraft_sections as sections
@@ -25,6 +27,7 @@ fn main() {
         ("one_object_for_each_state", one_object_for_each_state),
         ("a_section_and_back", a_section_and_back),
         ("a_section_changed", a_section_changed),
+        ("a_box_of_blocks", a_box_of_blocks),
         ("a_packet_taken_apart", a_packet_taken_apart),
         ("a_chunk_as_it_is_now", a_chunk_as_it_is_now),
         ("the_world_they_are_in", the_world_they_are_in),
@@ -172,6 +175,77 @@ fn a_section_changed(faults: mut List<String>) {
     _ = sections.set_state(mut vm, section, 3, 2, 1, stone, false)!
     want(mut faults, written(mut vm, section) == bytes, "all as it was, in the shortest form")
     want(mut faults, not sections.has_only_air(vm, section)!, "check 6 of it")
+}
+
+/// A box of blocks that a plugin makes for itself, as Axiom does, with the server's numbers and with its own.
+fn a_box_of_blocks(faults: mut List<String>) {
+    var vm = start()
+    let stone = state(mut vm, "minecraft:stone")
+    let ore = state(mut vm, "minecraft:redstone_ore[lit=false]")
+    let air = state(mut vm, "minecraft:air")
+    let all = id_maps.state_numbers(mut vm)
+    let strategy = containers.for_block_states(mut vm, all)!
+    let box = vm.new_object(PALETTED_CONTAINER)
+    containers.init(mut vm, box, air, strategy)!
+    want(mut faults, bits(mut vm, box) == 0, "one state takes no bits")
+    want(mut faults, containers.get_and_set(mut vm, box, 3, 2, 1, stone)! == air and containers.get(mut vm, box, 3, 2, 1)! == stone and containers.get(mut vm, box, 1, 2, 3)! == air, "it's set where it's said")
+    want(mut faults, bits(mut vm, box) == 4, "two take four bits")
+
+    // More of them than fit in a palette, some in one, and only one.
+    for kinds in [300, 20, 1] {
+        let from = vm.new_object(PALETTED_CONTAINER)
+        containers.init(mut vm, from, stone, strategy)!
+        for n in 0..4096 {
+            let one = blocks.state_ref(mut vm, n % kinds)
+            containers.set(mut vm, from, n & 15, n >> 8, n >> 4 & 15, one)!
+        }
+        let buffer = buffer_with(mut vm, [])!
+        containers.write(mut vm, from, buffer)!
+        let to = vm.new_object(PALETTED_CONTAINER)
+        containers.init(mut vm, to, ore, strategy)!
+        containers.read(mut vm, to, buffer)!
+        want(mut faults, readable(vm, buffer)! == 0, "{kinds} states are read to the end")
+        var wrong = 0
+        for n in 0..4096 {
+            if containers.get(mut vm, to, n & 15, n >> 8, n >> 4 & 15)! != blocks.state_ref(mut vm, n % kinds) { wrong += 1 }
+        }
+        want(mut faults, wrong == 0, "{wrong} of {kinds} states come out otherwise")
+    }
+
+    // With numbers of its own, the first of which is what's written for a state that has none.
+    let few = vm.new_object(BLOCK_STATE_NUMBERS)
+    id_maps.init(mut vm, few)!
+    id_maps.add(mut vm, few, air)!
+    id_maps.add_with(mut vm, few, stone, 5)!
+    id_maps.add(mut vm, few, ore)!
+    want(mut faults, id_maps.number_of(mut vm, few, ore)! == 6 and id_maps.by_number(mut vm, few, 5)! == stone and id_maps.by_number(mut vm, few, 3)! == NULL, "its own numbers")
+    want(mut faults, id_maps.size(mut vm, few)! == 3 and id_maps.size(mut vm, all)! == block_table(mut vm).value.total, "how many there are")
+    let buffer = buffer_with(mut vm, [])!
+    let own_strategy = containers.for_block_states(mut vm, few)!
+    let full = vm.new_object(PALETTED_CONTAINER)
+    containers.init(mut vm, full, ore, own_strategy)!
+    containers.write(mut vm, full, buffer)!
+    want(mut faults, next_bytes(mut vm, buffer, 2)! == [0, 6], "one of the plugin's own numbers")
+    let dirt = state(mut vm, "minecraft:dirt")
+    if let err(e) = id_maps.number_or_throw(mut vm, few, dirt) { want(mut faults, why(mut vm, e).contains("Can't find id for"), "a state without a number") } else { faults.push("a number for dirt") }
+    if let err(e) = id_maps.by_number_or_throw(mut vm, few, 3) { want(mut faults, why(mut vm, e).ends_with("No value with id 3"), "a number without a state") } else { faults.push("a state for 3") }
+
+    // A section's own states are the section's.
+    let only = vm.peek_i(stone, blocks.NUMBER)
+    let bytes = section_bytes(mut vm, 4096, 0, [only])
+    let section = read_section(mut vm, bytes)
+    let its = containers.section_states(mut vm, section)!
+    containers.put_in_section(mut vm, its, 1, 2, 3, ore)!
+    want(mut faults, sections.get_state(mut vm, section, 1, 2, 3)! == ore and containers.get_in_section(mut vm, its, 1, 2, 3)! == ore, "what's set there is in the section")
+    containers.write_section(mut vm, its, buffer)!
+    containers.read(mut vm, box, buffer)!
+    want(mut faults, containers.get(mut vm, box, 1, 2, 3)! == ore and containers.get(mut vm, box, 3, 2, 1)! == stone, "and in what's written of it")
+}
+
+fn bits(vm: mut Vm, box: Ref) -> i32 {
+    let data = containers.data(mut vm, box)!
+    let how = containers.configuration(mut vm, data)!
+    return containers.bits_in_memory(vm, how)!
 }
 
 // A chunk's packet with two sections, a height map, a block entity and something for its light.
