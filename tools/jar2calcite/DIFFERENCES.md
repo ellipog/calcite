@@ -189,6 +189,10 @@ What a converted plugin gets that a running Paper 26.4.1 was recorded to do othe
 | On Paper | In a converted plugin | What the same would take |
 | --- | --- | --- |
 | There's a pack called `paper` that's always on, and `getPacks()` has it. | The server has no such pack, so `getPack("paper")` is null. | Nothing: what's in it is Paper's own. |
+| `RegistryEvents` has an event for each registry a plugin can add to. | Enchantments and damage types are there. For another registry the report names the event, and a handler for it is never called, which the log says. | A builder in the library for each registry (`runtime/jrt/registry_entries.calx`), once a plugin needs one. |
+| What a bootstrapper adds is only in the server's memory. | It's a data pack that the server makes anew at each start, `plugin/<name>/made`, so `/datapack list` shows it, and `/datapack disable` switches it off for the next start, the plugin's enchantments with it. | Nothing planned: this way clients, tags and `/reload` treat it as any other pack. |
+| `LifecycleEvents.TAGS` comes again at each `/reload`, with the cause `RELOAD`. | It comes once, as the server starts. What was added stays through a `/reload`. A pack that changes a tag after the start isn't seen by the handler until the next one. | Making the pack again as the server reads its packs again. |
+| `LifecycleEvents.DATAPACK_DISCOVERY` lets a bootstrapper add a pack from its jar or from a folder. | The report names it, and its handler is never called, which the log says. | Putting the files of such a pack in the one the plugin makes. |
 
 ## Texts
 

@@ -1,0 +1,381 @@
+module jrt.boot_events
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.boot_data.{BootData, in_paths_order, path_in_pack}
+import jrt.classes.{BOOT_EVENT_TYPE, BOOT_FACTORY, BOOT_HANDLERS, COMPOSE_EVENT, ENTRIES_TO_BE, ENTRY_ADD_EVENT, ENTRY_FACTORY, ILLEGAL_ARGUMENT_EXCEPTION, ILLEGAL_STATE_EXCEPTION, NAMED_KEY_SET, POST_FLATTEN_TAGS, PRE_FLATTEN_TAGS, TAGS_EVENT}
+import jrt.events.{full_name}
+import jrt.game.{listed, log_thrown}
+import jrt.object.{same}
+import jrt.pack_host.{give_file}
+import jrt.registries.{registry_id, registry_key_ref}
+import jrt.registry_entries.{WITH_BUILDERS, entry_from, entry_json, new_entry}
+import jrt.registry_keys.{id_of, typed_key_of}
+import jrt.tag_registrars.{files_in, flatten}
+import jrt.vm.{Vm}
+
+// The events in which a bootstrapper adds to Minecraft's registries and tags, which Paper brings while it reads its data.
+// Here they come once every bootstrapper has run, still before the server reads anything. What comes of them is a data
+// pack of the plugins' own, which the server reads with the rest: an entry is a file as a pack has it, and so is a tag.
+//
+// They come in Paper's order, as recorded from 26.4.1: the tags of the registries the game has built in, each before and
+// after it's only its entries. Then each registry that data packs fill, with first a call for each entry the packs have,
+// then the event to add some, in which each new one is told of within the call that adds it, and then its tags.
+
+/// Which event a type is of.
+pub const BEFORE: i32 = 1
+pub const AFTER: i32 = 2
+pub const COMPOSE: i32 = 3
+pub const ENTRY_ADD: i32 = 4
+
+/// Whether a bootstrapper failed, among the numbers of what it's given.
+const FAILED: usize = 1
+
+// The registries the game has built in whose tags data packs have.
+const BUILT_IN: str = "game_event fluid mob_effect block entity_type item potion villager_type point_of_interest_type"
+
+/// The type of one of these events, called `name`, for the registry `of`. What waits for it is told after the
+/// bootstrappers.
+pub fn heard(vm: mut Vm, which: i32, name: String, of: Ref) -> Ref {
+    let o = vm.new_object(BOOT_EVENT_TYPE)
+    let text = vm.new_text(name.copy())
+    vm.put_r(o, 0, text)
+    vm.put_r(o, 1, of)
+    vm.put_i(o, 0, which)
+    vm.after_boots = some(bring_all)
+    return o
+}
+
+fn handlers(vm: mut Vm) -> List<Ref> {
+    let holder = vm.single(BOOT_HANDLERS)
+    let all = vm.peek_r(holder, 0)
+    return if all == NULL { [] } else { listed(vm, all) }
+}
+
+// Those that wait for an event, in the order they're told: by priority and then as they registered, and those that only
+// look last.
+fn waiting(vm: mut Vm, which: i32, registry: String) -> List<Ref> {
+    var order: List<(i32, i32, i32, Ref)> = []
+    for (i, h) in handlers(mut vm).enumerate() {
+        let kind = vm.peek_r(h, 2)
+        let owner = vm.peek_r(h, 1)
+        if vm.peek_i(kind, 0) != which or vm.peek_i(owner, FAILED) != 0 {
+            continue
+        }
+        let of = if let ok(id) = registry_id(vm, vm.peek_r(kind, 1)) { id } else { String() }
+        if of == registry {
+            order.push((vm.peek_i(h, 1), vm.peek_i(h, 0), i32.wrap(i), h))
+        }
+    }
+    order.sort_by_key(|o| (o.0, o.1, o.2))
+    return order.map(|o| o.3)
+}
+
+fn run(vm: mut Vm, h: Ref, event: Ref) {
+    let handler = vm.peek_r(h, 0)
+    if let err(e) = (vm.hooks.handle_lifecycle)(mut vm, handler, event) {
+        let name = if let ok(t) = vm.text(vm.peek_r(vm.peek_r(h, 2), 0)) { t } else { String() }
+        let owner = full_name(vm, vm.peek_r(h, 1))
+        log_thrown(mut vm, "ERROR", "Could not run '{name}' lifecycle event handler from {owner}", e)
+    }
+}
+
+fn bring_tags(vm: mut Vm, registry: String) {
+    for (which, class) in [(BEFORE, PRE_FLATTEN_TAGS), (AFTER, POST_FLATTEN_TAGS)] {
+        let those = waiting(mut vm, which, registry)
+        if those.is_empty() {
+            continue
+        }
+        if which == AFTER {
+            flatten(mut vm, registry)
+        }
+        let of = registry_key_ref(mut vm, registry)
+        let registrar = vm.new_object(class)
+        vm.put_r(registrar, 0, of)
+        let event = vm.new_object(TAGS_EVENT)
+        vm.put_r(event, 0, registrar)
+        for h in those {
+            run(mut vm, h, event)
+        }
+    }
+}
+
+// Tells those that wait for it of an entry that's about to be in its registry.
+fn adding(vm: mut Vm, registry: String, key: Ref, builder: Ref) {
+    let those = waiting(mut vm, ENTRY_ADD, registry)
+    if those.is_empty() {
+        return
+    }
+    let event = vm.new_object(ENTRY_ADD_EVENT)
+    let of = registry_key_ref(mut vm, registry)
+    vm.put_r(event, 0, of)
+    vm.put_r(event, 1, key)
+    vm.put_r(event, 2, builder)
+    for h in those {
+        let filter = vm.peek_r(h, 3)
+        match passes(mut vm, filter, key) {
+            ok(it_does) => if it_does { run(mut vm, h, event) },
+            err(e) => {
+                let owner = full_name(vm, vm.peek_r(h, 1))
+                log_thrown(mut vm, "ERROR", "Could not ask a filter of {owner}", e)
+            },
+        }
+    }
+}
+
+// A handler's filter is the one key it's for, or a predicate.
+fn passes(vm: mut Vm, filter: Ref, key: Ref) -> bool ! Thrown {
+    if filter == NULL {
+        return true
+    }
+    if vm.class_at(filter) == vm.class_at(key) {
+        return try same(mut vm, filter, key)
+    }
+    return (try (vm.hooks.test_one)(mut vm, filter, key)) != 0
+}
+
+fn give(vm: mut Vm, path: String, text: String) {
+    var boot = vm.boot.take() ?? BootData {}
+    boot.files.insert(path.copy(), text.copy())
+    vm.boot = some(boot)
+}
+
+fn has_file(vm: Vm, path: String) -> bool {
+    return if let boot = vm.boot { boot.files.contains(path) } else { false }
+}
+
+fn bring_registry(vm: mut Vm, registry: String) {
+    // Those of the game and of data packs first, as they're read.
+    if not waiting(mut vm, ENTRY_ADD, registry).is_empty() {
+        for (id, text) in there_are(mut vm, registry) {
+            if let err(e) = change_entry(mut vm, registry, id, text) {
+                log_thrown(mut vm, "ERROR", "Could not change {id} in the registry {registry}", e)
+            }
+        }
+    }
+    let those = waiting(mut vm, COMPOSE, registry)
+    if those.is_empty() {
+        return
+    }
+    let of = registry_key_ref(mut vm, registry)
+    let into = vm.new_object(ENTRIES_TO_BE)
+    vm.put_r(into, 0, of)
+    let event = vm.new_object(COMPOSE_EVENT)
+    vm.put_r(event, 0, of)
+    vm.put_r(event, 1, into)
+    for h in those {
+        run(mut vm, h, event)
+    }
+    vm.put_i(into, 0, 1)
+}
+
+// Reads the entries the data packs have, once.
+fn read_entries(vm: mut Vm, registry: String) {
+    if let boot = vm.boot {
+        if boot.entries.contains(registry) { return }
+    }
+    let all = in_paths_order(files_in(mut vm, registry))
+    var boot = vm.boot.take() ?? BootData {}
+    boot.entries.insert(registry.copy(), all)
+    vm.boot = some(boot)
+}
+
+fn there_are(vm: mut Vm, registry: String) -> List<(String, String)> {
+    read_entries(mut vm, registry)
+    let boot = vm.boot else return []
+    return if let all = boot.entries.find(registry) { all.copy() } else { [] }
+}
+
+// The file of one of them, as the highest pack has it.
+fn entry_there(vm: mut Vm, registry: String, id: String) -> String? {
+    read_entries(mut vm, registry)
+    let boot = vm.boot else return none
+    let all = boot.entries.find(registry) else return none
+    for (name, text) in all { if name == id { return some(text.copy()) } }
+    return none
+}
+
+fn change_entry(vm: mut Vm, registry: String, id: String, text: String) ! Thrown {
+    let builder = try entry_from(mut vm, registry, text)
+    let was = try entry_json(mut vm, registry, builder)
+    let key = typed_key_of(mut vm, registry, id)
+    adding(mut vm, registry, key, builder)
+    let now = try entry_json(mut vm, registry, builder)
+    if now != was {
+        give(mut vm, path_in_pack(registry, id), now)
+    }
+}
+
+// Brings them all, and gives the server what came of it.
+fn bring_all(vm: mut Vm) {
+    let built_in = BUILT_IN.split(" ")
+    // The registries that have a tag's handler, those the game has built in first.
+    var tagged: List<String> = []
+    for h in handlers(mut vm) {
+        let kind = vm.peek_r(h, 2)
+        if vm.peek_i(kind, 0) != BEFORE and vm.peek_i(kind, 0) != AFTER {
+            continue
+        }
+        if let ok(id) = registry_id(vm, vm.peek_r(kind, 1)) {
+            if not tagged.contains(id) { tagged.push(id) }
+        }
+    }
+    for registry in built_in {
+        if tagged.contains(registry) { bring_tags(mut vm, registry) }
+    }
+    for registry in tagged {
+        if not built_in.contains(registry) and not WITH_BUILDERS.any(|r| r == registry) { bring_tags(mut vm, registry) }
+    }
+    for registry in WITH_BUILDERS {
+        bring_registry(mut vm, String(registry))
+        bring_tags(mut vm, String(registry))
+    }
+    var boot = vm.boot.take() ?? BootData {}
+    boot.close()
+    for (path, text) in boot.files {
+        if let why = give_file(mut vm.host, path, text) {
+            vm.host.log("ERROR", "What plugins gave for {path} isn't in the game: {why}")
+        }
+    }
+}
+
+// The registry events.
+
+//@ io/papermc/paper/registry/event/RegistryEvent.registryKey()Lio/papermc/paper/registry/RegistryKey;
+pub fn event_registry(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, 0)
+}
+
+//@ io/papermc/paper/registry/event/RegistryComposeEvent.registry()Lio/papermc/paper/registry/event/WritableRegistry;
+pub fn entries_to_be(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, 1)
+}
+
+//@ io/papermc/paper/registry/event/RegistryEntryAddEvent.key()Lio/papermc/paper/registry/TypedKey;
+pub fn added_key(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, 1)
+}
+
+//@ io/papermc/paper/registry/event/RegistryEntryAddEvent.builder()Lio/papermc/paper/registry/RegistryBuilder;
+pub fn added_builder(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, 2)
+}
+
+//@ io/papermc/paper/registry/event/RegistryComposeEvent.factory()Lio/papermc/paper/registry/event/RegistryFactory;
+//@ io/papermc/paper/registry/event/RegistryEntryAddEvent.factory()Lio/papermc/paper/registry/event/RegistryFactory;
+pub fn factory(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    return vm.single(BOOT_FACTORY)
+}
+
+/// A tag by its key. What's in it nobody knows before the server has read it.
+//@ io/papermc/paper/registry/event/RegistryComposeEvent.getOrCreateTag(Lio/papermc/paper/registry/tag/TagKey;)Lio/papermc/paper/registry/tag/Tag;
+//@ io/papermc/paper/registry/event/RegistryEntryAddEvent.getOrCreateTag(Lio/papermc/paper/registry/tag/TagKey;)Lio/papermc/paper/registry/tag/Tag;
+//@ io/papermc/paper/registry/event/RegistryFactory.getOrCreateTag(Lio/papermc/paper/registry/tag/TagKey;)Lio/papermc/paper/registry/tag/Tag;
+pub fn tag_to_be(vm: mut Vm, this: Ref, key: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    let of = try vm.get_r(key, 1)
+    let o = vm.new_object(NAMED_KEY_SET)
+    vm.put_r(o, 0, of)
+    vm.put_r(o, 1, key)
+    return o
+}
+
+fn take_entry(vm: mut Vm, this: Ref, key: Ref, builder: Ref) ! Thrown {
+    let registry = try registry_id(vm, try vm.get_r(this, 0))
+    adding(mut vm, registry, key, builder)
+    let text = try entry_json(mut vm, registry, builder)
+    let path = path_in_pack(registry, try id_of(vm, key))
+    give(mut vm, path, text)
+}
+
+fn may_add(vm: mut Vm, this: Ref, key: Ref) ! Thrown {
+    if (try vm.get_i(this, 0)) != 0 {
+        fail vm.raise(ILLEGAL_STATE_EXCEPTION, "Cannot register values outside of the event")
+    }
+    try vm.not_null(key)
+    let registry = try registry_id(vm, vm.peek_r(this, 0))
+    let id = try id_of(vm, key)
+    if has_file(vm, path_in_pack(registry, id)) or entry_there(mut vm, registry, id) != none {
+        fail vm.raise(ILLEGAL_STATE_EXCEPTION, "Adding duplicate key 'ResourceKey[minecraft:{registry} / {id}]' to registry")
+    }
+}
+
+//@ io/papermc/paper/registry/event/WritableRegistry.register(Lio/papermc/paper/registry/TypedKey;Ljava/util/function/Consumer;)V
+pub fn register_entry(vm: mut Vm, this: Ref, key: Ref, value: Ref) ! Thrown {
+    try may_add(mut vm, this, key)
+    try vm.not_null(value)
+    let registry = try registry_id(vm, vm.peek_r(this, 0))
+    let builder = new_entry(mut vm, registry)
+    try (vm.hooks.accept)(mut vm, value, builder)
+    try take_entry(mut vm, this, key, builder)
+}
+
+//@ io/papermc/paper/registry/event/WritableRegistry.registerWith(Lio/papermc/paper/registry/TypedKey;Ljava/util/function/Consumer;)V
+pub fn register_with(vm: mut Vm, this: Ref, key: Ref, value: Ref) ! Thrown {
+    try may_add(mut vm, this, key)
+    try vm.not_null(value)
+    let of = vm.peek_r(this, 0)
+    let gives = vm.new_object(ENTRY_FACTORY)
+    vm.put_r(gives, 1, of)
+    try (vm.hooks.accept)(mut vm, value, gives)
+    let builder = vm.peek_r(gives, 0)
+    if builder == NULL {
+        fail vm.raise(ILLEGAL_STATE_EXCEPTION, "Builder not created yet")
+    }
+    try take_entry(mut vm, this, key, builder)
+}
+
+fn given(vm: mut Vm, this: Ref, builder: Ref) -> Ref ! Thrown {
+    if (try vm.get_r(this, 0)) != NULL {
+        fail vm.raise(ILLEGAL_STATE_EXCEPTION, "Already created a builder")
+    }
+    vm.put_r(this, 0, builder)
+    return builder
+}
+
+//@ calcite/EntryFactory.empty()Lio/papermc/paper/registry/RegistryBuilder;
+pub fn empty_entry(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let registry = try registry_id(vm, try vm.get_r(this, 1))
+    let builder = new_entry(mut vm, registry)
+    return try given(mut vm, this, builder)
+}
+
+//@ calcite/EntryFactory.copyFrom(Lio/papermc/paper/registry/TypedKey;)Lio/papermc/paper/registry/RegistryBuilder;
+pub fn copied_entry(vm: mut Vm, this: Ref, key: Ref) -> Ref ! Thrown {
+    let registry = try registry_id(vm, try vm.get_r(this, 1))
+    let id = try id_of(vm, key)
+    // What plugins gave so far is there too.
+    var text: String? = none
+    if let boot = vm.boot {
+        if let had = boot.files.find(path_in_pack(registry, id)) { text = some(had.copy()) }
+    }
+    if text == none { text = entry_there(mut vm, registry, id) }
+    let file = text else {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Key <{id}> doesn't exist")
+    }
+    let builder = try entry_from(mut vm, registry, file)
+    return try given(mut vm, this, builder)
+}
+
+// Which entries a handler hears of.
+
+//@ io/papermc/paper/registry/event/type/RegistryEntryAddConfiguration.filter(Lio/papermc/paper/registry/TypedKey;)Lio/papermc/paper/registry/event/type/RegistryEntryAddConfiguration;
+//@ io/papermc/paper/registry/event/type/RegistryEntryAddConfiguration.filter(Ljava/util/function/Predicate;)Lio/papermc/paper/registry/event/type/RegistryEntryAddConfiguration;
+pub fn set_filter(vm: mut Vm, this: Ref, filter: Ref) -> Ref ! Thrown {
+    try vm.not_null(filter)
+    try vm.set_r(this, 3, filter)
+    return this
+}
+
+//@ io/papermc/paper/registry/event/type/RegistryEntryAddConfiguration.priority(I)Lio/papermc/paper/registry/event/type/RegistryEntryAddConfiguration;
+pub fn set_adder_priority(vm: mut Vm, this: Ref, to: i32) -> Ref ! Thrown {
+    try vm.set_i(this, 0, to)
+    vm.put_i(this, 1, 0)
+    return this
+}
+
+//@ io/papermc/paper/registry/event/type/RegistryEntryAddConfiguration.monitor()Lio/papermc/paper/registry/event/type/RegistryEntryAddConfiguration;
+pub fn set_adder_monitor(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.set_i(this, 1, 1)
+    return this
+}
