@@ -730,7 +730,7 @@ Vad en feature, som ett träd, skulle sätta på en plats, utan att sätta det. 
 | 587 | 1.23 | server | ingen | `core` | versionstålig |
 
 ```c
-int32_t calcite_v1_feature_look(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, const uint8_t* feature_ptr, size_t feature_len, uint8_t* out_ptr, size_t out_cap);
+int32_t calcite_v1_feature_look(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, const uint8_t* feature_ptr, size_t feature_len, uint32_t is_placed, uint8_t* out_ptr, size_t out_cap);
 ```
 
 | Parameter | Typ | Beskrivning |
@@ -738,8 +738,9 @@ int32_t calcite_v1_feature_look(uint64_t ctx, uint64_t world, const uint8_t* pos
 | `world` | [`handle:world`](README.md#handles) | Världen. |
 | `pos` | [`layout:BlockPos`](types.md#blockpos) | Positionen. |
 | `feature` | `str` | Featurens ID. |
+| `is_placed` | `bool` | Om det är ID:t för en placerad feature, som själv väljer platser runt positionen. |
 
-Resultat: `bytes`. En NBT-compound: `placed`, 1 om den skulle placeras där, och `blocks`, X, Y, Z och tillståndet för varje block i tur och ordning.
+Resultat: `bytes`. En NBT-compound: `placed`, 1 om den skulle placeras där, `blocks`, X, Y, Z och tillståndet för varje block i tur och ordning, `data`, en lista med blockentiteterna, var och en med `pos` och `data`, och `entities`, entiteternas data.
 
 ## chunk_look
 
@@ -948,6 +949,28 @@ int32_t calcite_v1_map_change(uint64_t ctx, const uint8_t* act_ptr, size_t act_l
 | `act` | `bytes` | En NBT-compound vars `act` säger vad. `make` gör en karta över `world`, ett handtag, kring `x`, `z`, med sin `scale`, `tracking` och `unlimited`, så som `map_look` har dem. `explore` gör en som visar landskapets konturer, som en utforskarkarta gör, av `world` runt `x`, `z` med `scale`. `set` ger `map` de av `x`, `z`, `scale`, `world`, `tracking`, `unlimited` och `locked` som är med. `draw` säger om pluginen ritar `map` själv, `drawn`. Servern skickar ingen en sådan karta: `map_wanted` frågar pluginen efter den, och den visar den med `show_map` i `entity_act`. |
 
 Resultat: `bytes`. En NBT-compound med numret på `map`.
+
+## structure_look
+
+Vad en struktur gjord på en plats skulle sätta i en chunk, utan att sätta det. Det är den struktur som världens seed ger platsen, oavsett biom. Frågar man om chunkarna efter varandra inom ett tick är det samma struktur hela tiden, och delarna behåller höjden som den första chunken gav dem. Chunkar som inte är inlästa räknas som luft. Returnerar `not_found` för en struktur som inte finns, `bad_argument` för en plats utanför världen, och `budget_exceeded` för en chunk med fler block än vad som får plats. Bara WebAssembly-plugins kan fråga: en native plugin får `unsupported`.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 624 | 1.23 | server | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_structure_look(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, const uint8_t* structure_ptr, size_t structure_len, int32_t chunk_x, int32_t chunk_z, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Världen. |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | Positionen. Strukturen börjar i positionens chunk. |
+| `structure` | `str` | Strukturens ID. |
+| `chunk_x` | `i32` | Chunkens X. Svaret har `box` för alla chunkar, också dem strukturen inte är i. |
+| `chunk_z` | `i32` | Chunkens Z. |
+
+Resultat: `bytes`. En NBT-compound: `placed`, 1 om strukturen kan vara där, `box`, det lägsta och det högsta hörnet av hela strukturen, och det den skulle sätta i chunken: `blocks`, `data` och `entities` så som `feature_look` har dem.
 
 ## data_upgrade
 
