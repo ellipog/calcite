@@ -2167,6 +2167,25 @@ fn event_number(outcome: EventOutcome, field: str, given: i32) -> i32 {
     return if let Tag.Int(n) = outcome.field(field) ?? Tag.End { n } else { given }
 }
 
+// Takes what plugins did to the entity `raw` itself from what waits in `host`, but for what isn't done till
+// a call is over: its saved data, attributes and state, in their order (CAL-2835).
+fn orders_at_once(host: mut PluginHost, raw: u64) -> List<EntityOrder> {
+    var mine = List<EntityOrder>()
+    if raw == 0 or not host.entity_orders.any(|o| o.target == raw and is_at_once(o)) { return mine }
+    var rest = List<EntityOrder>()
+    for o in host.entity_orders {
+        if o.target == raw and is_at_once(o) { mine.push(o.copy()) } else { rest.push(o.copy()) }
+    }
+    host.entity_orders = rest
+    return mine
+}
+
+fn is_at_once(o: EntityOrder) -> bool {
+    if o.after or not o.whole { return false }
+    if let EntityAction.Act(act, _) = o.action { return act == "set" or act == "attribute" or act == "state" }
+    return false
+}
+
 // The message an event's `message` field ends as: `given` where no handler changed it, none
 // where one left it out, and what one set where it reads as text, or `given` where it doesn't.
 fn event_message(outcome: EventOutcome, given: own Component?) -> Component? {
@@ -4432,6 +4451,8 @@ fn turn_event(turn: mut GoalTurn, frame: CombatFrame, d: usize, here: u64, mob: 
         let network = unsafe { network_at(turn.network) }
         levels = LentLevels.of(network.value.levels)
         levels.active = some((d, here))
+        // For what's asked of the entities to be done, which waits for the turn to end.
+        turn.driver.host.bindings.live = some(LiveWorld { at: turn.network })
         let count = network.value.entities.len().min(frame.worlds.value.len())
         rest = some(LentEntities { network: turn.network, count: count, worlds: frame.worlds.copy(), owners: owners.copy(), items: frame.codecs.copy(), custom_entities: frame.custom_entities.copy() })
         unsafe { _ = network.into_ptr() }
@@ -42678,6 +42699,7 @@ impl Network {
         }
         // Set as the packet or command it came in ends (CAL-2200, D2372).
         self.give_back_draws(drawn)
+        if event == EVENT_ENTITY_DAMAGE or event == EVENT_ENTITY_HEAL { _ = self.done_to_player(slot) }
         self.queue_plugin_writes()
         if defers_writes(event) {
             self.deferred_effect_writes.players.extend(effect_players)
@@ -43350,13 +43372,34 @@ impl Network {
             take_players(mut d.host)
         }
         self.give_back_draws(drawn)
+        // Who's given health lives on, whatever else comes of their death.
+        let lives = self.done_to_player(con.conn.slot())
         self.queue_plugin_writes()
         // Closed as they die, what's in the menu and on their cursor falls. It isn't among the drops.
-        self.closing_dead = not outcome.cancelled
+        self.closing_dead = not outcome.cancelled and not lives
         if con.player.container != none { self.apply_closing(plugin_player(con)) }
         self.closing_dead = false
         self.take_lent(mut con, lent)
         return outcome
+    }
+
+    // Does what plugins did to the player of `slot` themselves as they heard of what's to happen to them,
+    // before it goes on, as it goes by how they are then: their saved data, attributes and state. The rest of
+    // what was asked for waits for the step to end. Whether they're alive now (CAL-2835).
+    fn done_to_player(mut self, slot: usize) -> bool {
+        var raw = 0u64
+        var at = 0usize
+        if let bx = self.connections[slot] {
+            if let c = bx.value {
+                raw = c.player.plugin_entity
+                at = c.player.dim
+            }
+        }
+        var asked = List<EntityOrder>()
+        if let dr = mut self.driver.value { asked = orders_at_once(mut dr.host, raw) }
+        for order in asked { self.plugin_entity_order(at, order) }
+        if let bx = self.connections[slot] { if let c = bx.value { return player_alive(c) } }
+        return false
     }
 
     // Asks plugins about the death of the player `con` in the level `d` before anything's done of it, as
@@ -89045,7 +89088,8 @@ impl Network {
     fn died(mut self, d: usize, id: i32, given: Death, attack_gear: List<Tag?> = []) {
         var death = given.copy()
         let (x, y, z) = (death.x, death.y, death.z)
-        let cry: EntitySound? = death.sound.take()?.value.copy()
+        var cry: EntitySound? = none
+        if let held = death.sound.take() { cry = some(held.value.copy()) }
         // A villager gives back its points of interest first, `Villager.die`'s `releaseAllPois`,
         // so one a zombie turns gives back its bed too (CAL-167).
         self.villager_died(d, id, death)
@@ -132852,7 +132896,8 @@ impl Network {
     // where they're out, as `lend_dying` puts it back among them (CAL-850). Whether it was in a raid, and
     // whether plugins had it live on instead (CAL-2835).
     fn mob_dies(mut self, con: mut Connection, d: usize, es: mut LevelEntities, lf: LivingFacts, mob: mut Mob, source: Damage, tags: u32, by: EventSource, logged: Component?) -> (bool, bool) {
-        let cry: EntitySound? = mob.death_sound.take()?.value.copy()
+        var cry: EntitySound? = none
+        if let held = mob.death_sound.take() { cry = some(held.value.copy()) }
         let before: Mob? = if self.plugins_listen(EVENT_ENTITY_DEATH) { some(mob.copy()) } else { none }
         // `Sniffer.die`: idle first, before `super.die` (CAL-1453).
         if mob.species == SNIFFER {
@@ -173733,9 +173778,12 @@ impl Network {
                 self.make_drops_for(mut con)
             }
         }
+        // Who a plugin gave health as it heard of their death lives on, though all of it happened, with the
+        // level they had (CAL-2835).
+        let lives = left != none and player_alive(con)
         if let l = left {
             self.keep_items(mut con, l.items)
-            con.player.death_kept = some(l.kept)
+            if not lives { con.player.death_kept = some(l.kept) }
         }
         // Their scores of `deathCount` one more (CAL-164).
         self.score_criteria(mut con, String("deathCount"), 1, none)
@@ -173775,10 +173823,11 @@ impl Network {
         con.player.fire = 0
         con.player.entity_data.set(TICKS_FROZEN, Value.Number(0))
         con.player.entity_data.set_flag(SHARED_FLAGS, ON_FIRE_FLAG, false)
-        self.recheck_combat(mut con, false)
+        self.recheck_combat(mut con, lives)
         let block = BlockPos { x: i32.saturate(con.player.x.floor()), y: i32.saturate(con.player.y.floor()), z: i32.saturate(con.player.z.floor()) }
         con.player.last_death = some(GlobalPos { dimension: self.world.dims[d].id.copy(), pos: block })
-        con.player.waiting_for_respawn = true
+        con.player.waiting_for_respawn = not lives
+        if lives { con.player.status.sent_health = -1.0f32 }
         return true
     }
 
