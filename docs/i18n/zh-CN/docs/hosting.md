@@ -22,7 +22,7 @@ Calcite 基于 [MIT 许可证](../../../../LICENSE)开源。任何个人、服�
 
 SIGTERM、SIGINT 与 SIGHUP 仍用于停止服务端。
 
-热重启需要 Linux 或 macOS，目前在 Linux 上经过完整测试。在 Windows 上，以及当服务端开启输入录制（`record-inputs`）时，`restart` 会改为执行转移重启（见下文）。通过转换其协议版本的插件连接的玩家，如果插件能够重新接管连接，也会保持连接，否则会被要求重新加入。
+热重启需要 Linux 或 macOS，目前在 Linux 上经过完整测试。在 Windows 上，以及当服务端开启输入录制（`record-inputs`）时，`restart` 会先停止服务端，再重新启动（见[先停止再启动的重启](#restarts-that-stop-first)）。通过转换其协议版本的插件连接的玩家，如果插件能够重新接管连接，也会保持连接，否则会被要求重新加入。
 
 ### 执行过程 {#what-happens}
 
@@ -122,6 +122,7 @@ SIGTERM、SIGINT 与 SIGHUP 仍用于停止服务端。
 | `max-world-size`, 世界边界 | 更新世界边界 |
 | `hide-ores`, `hide-ores-decoys`, `hide-ores-raycast`, `hide-ores-extra-blocks` | 由近到远重新发送视距内的区块，数据量与玩家加入时相当。启用 `hide-ores-decoys` 后每次热重启都会如此，因为每个进程的假矿石位置都不同 |
 | 数据包或新构建带来的标签、配方与进度变化 | 重新下发标签、配方、配方书与进度 |
+| 插件注册的频道 | 新的频道列表 |
 | 其他游戏内状态 | 重新同步玩家列表（Tab 栏）、时间、天气、出生点、刻速率、生命值、经验、状态效果、属性、Boss 血条、命令与背包 |
 
 以下配置项不涉及通知客户端，直接在新进程启动时生效：`allow-flight`、`allowed-connection-ids`、`broadcast-console-to-ops`、`broadcast-rcon-to-ops`、`chat-spam-threshold-seconds`、`command-spam-threshold-seconds`、`enable-legacy-status`、`enable-status`、`entity-broadcast-range-percentage`、`function-permission-level`、`hide-online-players`、`key-rotation-period-seconds`、`log-ips`、`max-chained-neighbor-updates`、`max-tick-time`、`pause-when-empty-seconds`、`player-idle-timeout`、`rate-limit`、`region-file-compression`、`spawn-protection`、`status-contact-details`、`sync-chunk-writes`、`text-filtering-config`、`text-filtering-version`；监听器配置 `enable-query`、`query.port`、`enable-rcon`、`rcon.port`、`rcon.password`、`management-server-*`、`status-heartbeat-interval`；以及 `calcite.properties` 中本节其他各表未列出的所有设置。`crash-guard` 和 `crash-keep-players` 仅在你启动的进程启动时读取，因此重启不会改变它们。
@@ -149,12 +150,29 @@ SIGTERM、SIGINT 与 SIGHUP 仍用于停止服务端。
 | 维度变更（如数据包新增或移除维度） |
 | 注册表变更（如数据包修改画作变种、生物群系或维度类型，或新构建带有不同注册表） |
 | 启用的特性包（feature pack） |
+| 插件注册的方块、物品、实体等（如添加、移除或更新插件） |
+| 插件发送给装有其模组的客户端的数据包注册表 |
 | `level-name`（切换为另一个世界） |
 | 旧构建曾发送给客户端但当前构建不识别的未知变更 |
 
 `level-seed`、`level-type`、`generator-settings`、`generate-structures`、`initial-enabled-packs` 和 `initial-disabled-packs` 仅在创建新世界时生效，对已有世界没有影响。`use-native-transport` 和 `enable-jmx-monitoring` 在 Calcite 中不起作用。
 
 只有在进程间完全无法移交连接时，服务端才会送走玩家：客户端协议版本不兼容（例如升级到新的游戏版本）、新进程无法解析交接数据格式、手动执行了 `restart transfer`、由存储插件保存的世界仍有待完成的恢复、运行在 Windows 平台，或开启了输入录制（`record-inputs`）。控制台会在重启日志中写明原因，随后玩家会通过转移数据包自动重连，或在 `accepts-transfers` 关闭时收到重连提示（见下文）。旧版本往往无法读取新版本移交的数据，因此重启回旧版本时通常会送走玩家。
+
+### 先停止再启动的重启 {#restarts-that-stop-first}
+
+有些情况下，新进程无法接管仍在运行的服务端。这时 `restart` 会像 `stop` 一样停止服务端，待其释放世界后再重新启动。更新也是如此。以下情况属于此类：
+
+- 在 Windows 上运行；
+- 服务端开启了输入录制（`record-inputs`）；
+- 服务端自身的世界由存储插件保存；
+- 插件创建的世界仍在等待恢复。
+
+玩家会通过转移返回，或被要求重新加入，见[通过转移重启](#restarting-by-transfer)。
+
+你启动的进程会一直保留到最后一个服务端停止，因此容器、服务、托管面板或终端不会认为它已退出，也不会启动第二个服务端。如果期间通过 `stop`、Ctrl+C 或信号要求停止，服务端将保持停止。在 Linux 和 macOS 上由守护进程重新启动服务端；设置 `crash-guard=false` 时，新程序会以相同的 PID 取代旧程序。
+
+在 Windows 上，你启动的进程会以另一个 `calcite.exe` 运行服务端并等待它结束，因此任务管理器中会显示两个。第一个进程约占用 5 MB 内存，将控制台留给服务端，并以服务端的退出码退出；`--pidFile` 写入的是它的 PID。在任务管理器中结束其中任意一个，服务端都会在未保存的情况下结束。设置 `crash-guard=false` 时只有一个进程。此时 `restart` 只会停止服务端，不会重新启动；更新则会以单独的进程启动新的服务端。
 
 ### 进程保持器 {#the-holder}
 
@@ -205,7 +223,7 @@ SIGTERM、SIGINT 与 SIGHUP 仍用于停止服务端。
 前提条件：
 
 - `server.properties` 中必须开启 `accepts-transfers=true`。若关闭，服务端会拒绝通过转移返回的连接，因此重启时会直接断开连接并显示 `restart-rejoin-message` 请玩家手动重连。
-- 发送转移数据包时，目标地址必须已经处于可接受连接状态。原版客户端收到转移包后会立即尝试连接一次，若无响应则会直接报错“连接服务器失败”。热重启时新进程此时已持有监听套接字。若本次重启没有启动新进程（例如新进程无法启动），只有在 `restart-transfer-address` 指向一个当前可响应的服务器时才会执行转移；否则服务端会输出上述提示后停机，交由外部管理器（如 Docker 的 `restart: unless-stopped` 或 systemd 的 `Restart=always`）重新拉起。
+- 发送转移数据包时，目标地址必须已经处于可接受连接状态。原版客户端收到转移包后会立即尝试连接一次，若无响应则会直接报错“连接服务器失败”。热重启时新进程此时已持有监听套接字。[先停止再启动的重启](#restarts-that-stop-first)只有在 `restart-transfer-address` 指向一个当前可响应的服务器时才会执行转移；否则玩家会看到上述提示。
 
 以下情况会收到重连提示而非转移包：
 
@@ -217,7 +235,7 @@ SIGTERM、SIGINT 与 SIGHUP 仍用于停止服务端。
 
 ### restart-transfer-address {#restart-transfer-address}
 
-`calcite.properties` 中的 `restart-transfer-address` 用于指定转移的目标地址，替代玩家原本连接的地址，格式为 `host` 或 `host:port`（默认端口 25565；IPv6 地址需加方括号，如 `[2001:db8::1]:25565`）。当服务端将在另一处地址恢复，或玩家输入的域名不适合作为回连目标时可配置此项。对于不启动新进程的重启，服务端在发送转移前会先停止监听再探测目标地址是否可连，从而避免目标指回自身时误判为可用。
+`calcite.properties` 中的 `restart-transfer-address` 用于指定转移的目标地址，替代玩家原本连接的地址，格式为 `host` 或 `host:port`（默认端口 25565；IPv6 地址需加方括号，如 `[2001:db8::1]:25565`）。如果希望玩家在重启期间前往另一个服务器（例如大厅服），或玩家输入的域名不适合作为回连目标时可配置此项。对于[先停止再启动的重启](#restarts-that-stop-first)，服务端在发送转移前会先停止监听再探测目标地址是否可连，从而避免目标指回自身时误判为可用。无论玩家是否被转移过去，服务端都会在原处重新启动。若要永久迁移服务端，请使用 `stop`。
 
 目标地址上的服务端需要拥有相同的 `calcite-restart.secret` 才能让玩家静默重入；否则玩家会像普通重连一样进入。请确保两台机器的系统时钟误差在几秒以内。
 
@@ -418,6 +436,8 @@ calcite --check-world <folder>
 
 原版崩溃后进程直接结束，必须依赖外部工具重新拉起。Calcite 会自行拉起。在 Linux 和 macOS 上默认开启 `crash-guard=true` 时，你启动的进程是一个守护进程（supervisor）：它以独立子进程运行服务端，并在服务端崩溃后自动重启。守护进程全程保持自身 PID 不变，因此容器的 PID 1、systemd 服务或终端都会持续等待它；同时它也兼任热重启的[进程保持器](#the-holder)。
 
+Windows 上没有守护进程。崩溃会结束你启动的进程，需要由启动它的工具重新拉起。在 Windows 上，`crash-guard=true` 只负责在[重启之后](#restarts-that-stop-first)重新启动服务端。
+
 - **信号** 均经由它传递：SIGTERM、SIGINT 与 SIGHUP 停止服务端，SIGUSR2 触发热重启，守护进程最终以服务端的退出码退出。
 - **控制台** 仍归服务端所有。守护进程将服务端的标准错误原样转发至自身标准错误，并在内存中保留最后 256 KB。
 - **`--pidFile`** 写入的是守护进程的 PID，因为它才是持续存活的进程。
@@ -448,6 +468,7 @@ calcite --check-world <folder>
 | 为玩家编码数据包 | 关闭该玩家连接 |
 | 解析命令 | 向发送者返回 `"An unexpected error occurred while trying to execute that command"` |
 | 计算区块光照 | 重置该维度的光照引擎并对所有已加载区块重新计算光照；在此之前区块保持原有光照。期间保存的区块按未光照状态落盘，下次加载时重新计算 |
+| 在插件的 [live 调用](plugins/live-instance.md)期间就伤害或治疗询问其他插件 | 伤害或治疗照常进行，如同没有询问任何插件 |
 
 上述每次受控异常都会将报告写入 `crash-reports/contained-<time>-<where>.txt`（区块问题写入 `debug/`）并在日志中指出路径。同一位置一分钟内触发超过 20 次（光照引擎超过 3 次）将升级为完整崩溃。其他任何位置的 panic 均直接视为崩溃。
 
@@ -517,7 +538,7 @@ calcite --check-world <folder>
 
 | 配置项 | 默认值 | 说明 |
 | --- | --- | --- |
-| `crash-guard` | `true` | 设为 `false` 时在当前进程直接运行服务端（与原版一致），崩溃后不自动重启。仅在进程启动时读取 |
+| `crash-guard` | `true` | 设为 `false` 时在当前进程直接运行服务端（与原版一致），崩溃后不自动重启。在 Windows 上，此时 `restart` 只会停止服务端，不会重新启动。仅在进程启动时读取 |
 | `crash-loop-limit` | 3 | 在 `crash-loop-minutes` 内触发停止拉起的崩溃次数上限，范围 1 至 100 |
 | `crash-loop-minutes` | 10 | 统计崩溃次数的时间窗口（分钟），范围 1 至 1440 |
 | `crash-hang-seconds` | 25 | 有玩家在线时允许停止推进游戏刻的最长秒数，超时则强杀重启，范围 3 至 600；设为 0 关闭 |

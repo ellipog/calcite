@@ -16,6 +16,7 @@
 /// - `many`: 576 chunks unloaded at once and loaded again, with a slow provider.
 module test.cal_3017
 
+import nbt.tag.{Tag}
 import server.chunk_jobs.{Ask, HeldSave, IoGenReader, IoState, UNSTORED_HIGH, UNSTORED_LOW, Whole, Work, open_io_state, step_io}
 import server.i18n.{StoreEvent}
 import server.log.{Look}
@@ -60,29 +61,29 @@ fn held() {
     all.put(key(1), 11, true, true)
     all.put(key(2), 20, true, false)
     check(all.waiting == 2, "{all.waiting} chunks wait, not 2")
-    all.stored(1, [])
+    _ = all.stored(1, [])
     check(kept(all) == [(key(1), 11), (key(2), 20)], "after the first batch: {kept(all)}")
     all.batched(2)
-    all.stored(2, [])
+    _ = all.stored(2, [])
     check(kept(all) == [(key(2), 20)], "after the second batch: {kept(all)}")
     // Only now it's in a batch. The store has it, but not another, which stays till there's a newer one.
     all.put(key(2), 20, true, true)
     all.put(key(3), 30, false, true)
     all.batched(3)
-    all.stored(3, [key(3), key(9)])
+    _ = all.stored(3, [key(3), key(9)])
     check(kept(all) == [(key(3), 30)] and all.waiting == 0, "with one refused: {kept(all)}, {all.waiting} wait")
     all.batched(4)
-    all.stored(4, [])
+    _ = all.stored(4, [])
     check(kept(all) == [(key(3), 30)], "a batch later: {kept(all)}")
     all.put(key(3), 31, true, true)
     all.batched(5)
-    all.stored(5, [])
+    _ = all.stored(5, [])
     check(kept(all).is_empty() and all.waiting == 0, "saved again: {kept(all)}, {all.waiting} wait")
     // Its store ends, with some on their way. The newest are kept.
     for i in 0..8 { all.put(key(i), i, true, true) }
     all.batched(6)
     all.lose_all()
-    all.stored(6, [])
+    _ = all.stored(6, [])
     check(kept(all).len() == 8 and all.waiting == 0, "the store ended: {kept(all)}, {all.waiting} wait")
     all.put(key(0), 100, true, true)
     all.put(key(8), 8, true, true)
@@ -127,6 +128,7 @@ fn chunk_thread() {
     let (state, asks, to_asks, work, saves, done, reader) = open_io_state(store, net.waker()!)
     var thread = ChunkThread { io: state, inbox: asks, to: to_asks, gen: reader }
     var to_read = work
+    var to_encode = saves
     let context = Shared(test_context())
     let full = Whole { chunk: Shared(sample_chunk(context.value.table, 1)), rest: empty_rest(), last_update: 100, inhabited: 1 }
     var half = full.copy()
@@ -148,19 +150,36 @@ fn chunk_thread() {
     thread.tell(Ask.Peek(TICKS))
     check(thread.events() == [String("peek_nothing:10,0")], String("it's read from the store once the store has it"))
 
+    // Its starts change while an older save of it is encoded, and before that's done the level hands
+    // it over finished, with the change in it. So there's no more to encode of it.
+    thread.tell(Ask.ParkStarts(TICKS, 7, Shared(Tag.Compound(JavaHashMap<String, Tag>()))))
+    let Work.ParkStarts(_, n, _, _) = to_encode.next() else panic("cal_3017: a half-made chunk isn't encoded")
+    thread.tell(Ask.PatchStarts(TICKS, Shared([]), 1))
+    thread.tell(Ask.Unstored(TICKS, HeldSave { whole: full.copy(), context: context.copy() }, true, true))
+    thread.tell(Ask.Saved(TICKS, n, 7, some([1u8])))
+    if let _ = to_encode.next() { panic("cal_3017: the change of an older save is put in a finished chunk's") }
+    _ = thread.events()
+    thread.tell(Ask.Peek(TICKS))
+    check(thread.events() == [String("peek_full:10,0")], String("a full chunk's save, handed over while an older one was encoded"))
+    thread.tell(Ask.Batched(2))
+    thread.tell(Ask.Stored(2, []))
+    check(thread.events() == [String("written:1")], String("worldgen isn't told that the store has it"))
+
     let high = i32.wrap(UNSTORED_HIGH)
     let low = i32.wrap(UNSTORED_LOW)
     for i in 0..high - 1 { thread.tell(Ask.Unstored(ChunkPos { x: i, z: 1 }, HeldSave { whole: full.copy(), context: context.copy() }, true, true)) }
     thread.tell(Ask.Unstored(TICKS, HeldSave { whole: full.copy(), context: context.copy() }, false, true))
     check(thread.events().is_empty(), "worldgen waits with {high - 1} chunks unloaded")
-    thread.tell(Ask.Batched(2))
+    thread.tell(Ask.Batched(3))
     for i in 0..low { thread.tell(Ask.Unstored(ChunkPos { x: i, z: 2 }, HeldSave { whole: full.copy(), context: context.copy() }, true, true)) }
     check(thread.events() == [String("save_pressure:true")], "worldgen doesn't wait with {high} chunks unloaded")
-    thread.tell(Ask.Stored(2, []))
-    check(thread.events() == [String("save_pressure:false")], "worldgen waits with {low} chunks unloaded")
+    thread.tell(Ask.Stored(3, []))
+    // Worldgen's told that the store has each finished chunk, so it needn't keep what it knows of it.
+    let events = thread.events()
+    check(events == ["written:{high}", String("save_pressure:false")], "with {low} chunks unloaded worldgen was told {events}")
     thread.tell(Ask.Close)
     check(thread.io.unstored.saves.is_empty(), String("a closed thread holds saves"))
-    _ = (saves, done)
+    _ = done
     remove_dir_all(folder)!
     println("ok chunk_thread")
 }

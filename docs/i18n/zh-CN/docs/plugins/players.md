@@ -220,4 +220,6 @@ SDK 的[装备辅助函数](inventories.md#equipment-sets-and-stats)根据套装
 
 `kit.player_head(ctx, player)` 以物品堆的 NBT 形式返回一个玩家头颅，带有其他人看到的皮肤。
 
+在 [live 实例](live-instance.md#players)中，这些调用对所有玩家都有效，`live_player` 等函数则立即生效。
+
 参考文档（英文）：[player](../../../../../docs/plugins/api/player.md)。

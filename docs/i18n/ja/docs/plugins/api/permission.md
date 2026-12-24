@@ -34,7 +34,7 @@ int32_t calcite_v1_permission_register(uint64_t ctx, const uint8_t* node_ptr, si
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 84 | 1.0 | region, global, net, server | なし | `core` | プロトコルバージョンに非依存 |
+| 84 | 1.0 | region, global, net, server, live | なし | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_permission_check(uint64_t ctx, uint64_t player, const uint8_t* node_ptr, size_t node_len);
@@ -72,7 +72,7 @@ int32_t calcite_v1_permission_register_namespace(uint64_t ctx, const uint8_t* pr
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 299 | 1.20 | region, global, server | なし | `core` | プロトコルバージョンに非依存 |
+| 299 | 1.20 | region, global, server, live | なし | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_permission_check_default(uint64_t ctx, uint64_t player, const uint8_t* node_ptr, size_t node_len, uint32_t granted_to);

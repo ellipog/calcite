@@ -69,7 +69,9 @@ param(
     $program = 'calcite.exe', 'calcite.pdb', 'wasmtime.dll', 'start.cmd', 'uninstall.cmd', 'setup.ps1', 'LICENSE', 'NOTICE', 'README.txt', 'THIRD_PARTY.txt'
     # What `update` leaves beside the program.
     $updates = 'calcite.prev.exe', 'calcite.new.exe', 'calcite.exe.kept', 'calcite.exe.swapping', 'calcite.exe.update-undone',
-        'wasmtime.dll.prev', 'wasmtime.dll.new', 'wasmtime.dll.kept', 'wasmtime.dll.prev-none', 'calcite.pdb.prev', 'calcite.pdb.new'
+        'wasmtime.dll.prev', 'wasmtime.dll.new', 'wasmtime.dll.kept', 'wasmtime.dll.prev-none', 'calcite.pdb.prev', 'calcite.pdb.new',
+        'calcite.prev.exe.old', 'calcite.prev.exe.old2', 'calcite.exe.kept.old', 'calcite.exe.kept.old2',
+        'wasmtime.dll.prev.old', 'wasmtime.dll.prev.old2', 'wasmtime.dll.kept.old', 'wasmtime.dll.kept.old2'
     $utf8 = New-Object Text.UTF8Encoding $false
     # With -File, PowerShell passes a list with commas as one word.
     $Set = @($Set -split ',(?=[a-z0-9.-]+=)')

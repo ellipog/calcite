@@ -650,6 +650,7 @@ impl World {
         if let r = custom {
             if r.value.custom_count(REGISTRY_BLOCK) > 0 {
                 format.states = r.value.states_codec(format.states)
+                format.fluids = r.value.fluid_names(format.fluids)
                 table = r.value.states_table(table, format.states)
                 extra = some(r.copy())
             }
@@ -660,7 +661,10 @@ impl World {
             fail String("there's no decoration of the chat type minecraft:chat")
         }
         let compression = Compression.from_name(props.region_file_compression) ?? Compression.Deflate
-        var world = World.new(FlatWorld.new(blocks, table.copy()), settings, chat_types, chat)
+        // What light needs of the block states, made once for every dimension and for whoever reads,
+        // makes and lights their chunks (CAL-1820).
+        let light = LightStates.with_table(some(table.copy()))
+        var world = World.new(FlatWorld.new_lit(blocks, table, light), settings, chat_types, chat)
         world.custom_blocks = extra
         if let r = custom {
             if r.value.custom_count(REGISTRY_ENTITY_TYPE) > 0 {
@@ -690,19 +694,15 @@ impl World {
             // debug world's is `minecraft:debug`, which 2832's fix doesn't take for `noise`
             // (CAL-1075).
             let fixer_generator = match generator { StemGen.Flat(_) => String("minecraft:flat"), StemGen.Debug => String("minecraft:debug"), _ => String("minecraft:noise") }
-            let context = ChunkContext { format: format.copy(), table: table.copy(), min_section: min_y >> 4, sections: height >> 4, sky_light: sky_light, compression: compression, dimension: some(name.copy()), generator: some(fixer_generator), biome_seed: obfuscate_seed(seed) }
-            var ground = FlatWorld.empty(table.copy(), min_y, height >> 4, blocks.biome)
-            if name == "minecraft:overworld" {
-                if let f = flat.take() {
-                    ground = f.ground
-                }
-            }
+            let context = ChunkContext { format: format.copy(), table: table.copy(), min_section: min_y >> 4, sections: height >> 4, sky_light: sky_light, compression: compression, dimension: some(name.copy()), generator: some(fixer_generator), biome_seed: obfuscate_seed(seed), light: some(light.copy()) }
+            let first = if name == "minecraft:overworld" { flat.take() } else { none }
+            let ground = if let f = first { f.ground } else { FlatWorld.empty_lit(table, min_y, height >> 4, blocks.biome, light) }
             let weathered = sky_light and not t.ceiling and name != "minecraft:the_end"
             let environment = try environment_of(registries.value, type_id, weathered)
             var dim = Dimension { id: id, type_id: type_id, context: some(context), ground: ground, min_y: min_y, height: height, logical_height: t.logical_height, ceiling: t.ceiling, scale: t.scale, weathered: weathered, environment: environment, fixed_time: t.fixed_time, sky_light: sky_light, default_clock: t.default_clock, dragon_fight: t.dragon_fight }
             try spawning_of_type(registries.value, type_id, mut dim)
             match generator {
-                StemGen.Flat(written) => try flat_dimension(registries, table, blocks.biome, world.settings.difficulty, seed, name, written, mut dim),
+                StemGen.Flat(written) => try flat_dimension(registries, table, light, blocks.biome, world.settings.difficulty, seed, name, written, mut dim),
                 StemGen.Debug => try debug_dimension(registries, table, seed, name, mut dim),
                 StemGen.Noise(noise, source, inline) => {
                     var gen = try gen_setup(registries.value, table.copy(), noise.copy(), seed)
@@ -1116,6 +1116,8 @@ impl DynamicDimensions {
         context.sections = t.height >> 4
         context.sky_light = t.sky
         context.biome_seed = obfuscate_seed(seed)
+        let light = base.light.copy() ?? LightStates.with_table(some(base.table.copy()))
+        context.light = some(light.copy())
         var gen = try gen_setup(registries.value, base.table.copy(), settings.copy(), seed)
         gen.source = some(source)
         gen.data = data.copy()
@@ -1130,7 +1132,7 @@ impl DynamicDimensions {
         let (min, depth) = noise_shape(data, settings, none, t.min_y, t.height)
         let weathered = t.sky and not t.ceiling
         let environment = try environment_of(registries.value, type_id, weathered)
-        let ground = FlatWorld.empty(base.table.copy(), t.min_y, t.height >> 4, (try flat_blocks(registries.value)).biome)
+        let ground = FlatWorld.empty_lit(base.table, t.min_y, t.height >> 4, (try flat_blocks(registries.value)).biome, light)
         var dim = Dimension { id: id.copy(), type_id: type_id, context: some(context), gen: some(gen), ground: ground,
             sea_level: noise_sea_level(data, settings, none), flat: false, gen_min_y: min, gen_depth: depth,
             min_y: t.min_y, height: t.height, logical_height: t.logical_height, ceiling: t.ceiling, scale: t.scale,
@@ -1172,9 +1174,10 @@ impl World {
         gen.dimension = id.to_string()
         var context = read
         context.dimension = some(id.to_string())
-        context.light = some(LightStates.with_table(some(context.table.copy())))
+        let light = context.light.copy() ?? LightStates.with_table(some(context.table.copy()))
+        context.light = some(light.copy())
         let from = self.dims[d].copy()
-        let ground = FlatWorld.empty(context.table.copy(), from.min_y, from.height >> 4, (try flat_blocks(registries.value)).biome)
+        let ground = FlatWorld.empty_lit(context.table, from.min_y, from.height >> 4, (try flat_blocks(registries.value)).biome, light)
         return Dimension { id: id.copy(), type_id: from.type_id, context: some(context), gen: some(gen), ground: ground,
             sea_level: from.sea_level, flat: from.flat, gen_min_y: from.gen_min_y, gen_depth: from.gen_depth, stone: from.stone.copy(),
             deep_stone: from.deep_stone.copy(), deep_below: from.deep_below, min_y: from.min_y, height: from.height,
@@ -1240,7 +1243,7 @@ enum StemGen {
 // Overworld's chunks are all the same, its ground of its layers, unless the world's settings
 // make them vary (`World.generate_flat`); the others', which keep no ground of their own, are
 // generated. Settings that don't read are the codec's error, which stops the server.
-fn flat_dimension(registries: Shared<Registries>, table: BlockStates, plains: u32, difficulty: Difficulty, seed: i64, name: String, written: Tag, dim: mut Dimension) ! String {
+fn flat_dimension(registries: Shared<Registries>, table: BlockStates, light: LightStates, plains: u32, difficulty: Difficulty, seed: i64, name: String, written: Tag, dim: mut Dimension) ! String {
     let block = try block_registry(registries.value)
     let biome_registry = registries.value.find(String("worldgen/biome")) else fail String("there's no biome registry")
     let read = FlatSettings.read_saved(written, registries.value)
@@ -1268,7 +1271,7 @@ fn flat_dimension(registries: Shared<Registries>, table: BlockStates, plains: u3
     dim.deep_below = below
     dim.flat = true
     if name == "minecraft:overworld" {
-        dim.ground = FlatWorld.layered(flat_gen.adjusted(table), u32.wrap(biome), table.copy(), dim.min_y, dim.height >> 4)
+        dim.ground = FlatWorld.layered_lit(flat_gen.adjusted(table), u32.wrap(biome), table, dim.min_y, dim.height >> 4, light)
         if let chunk = dim.ground.blocks() {
             let at = spawn_in(CollisionStates.with_table(some(table.copy())), chunk, 0, 0) ?? BlockPos { x: 8, y: spawn_height(i32.wrap(flat_gen.layers.len()), dim.min_y, dim.height), z: 8 }
             dim.flat_spawn = some(at)
@@ -2745,7 +2748,8 @@ fn block_registry(registries: Registries) -> usize ! String {
 fn tag_values(registry: Registry, name: String) -> List<i32> {
     for tag in registry.tags {
         if tag.name.namespace == "minecraft" and tag.name.path == name {
-            return tag.values.copy()
+            // Not plugins' entries, which come after the registry's own.
+            return tag.values.filter(|v| usize.wrap(v) < registry.entries.len())
         }
     }
     return []
