@@ -398,6 +398,7 @@ En entitet er i ferd med å komme inn i verdenen sin. Avbryter du, slipper den i
 | `stack` | `item` | nei | Gjenstanden `placer` holder. Sendes av verter fra 1.21. Valgfritt. |
 | `made_of` | [`handle:entity`](README.md#handles) | nei | Entiteten som blir til denne. `why` sier hvordan: `infection`, `cured`, `drowned`, `frozen`, `piglin_zombified`, `lightning`, `metamorphosis` eller `sheared`. Den er der fortsatt, og blir hvis dette avbrytes. Sendes av verter fra 1.21. Valgfritt. |
 | `dropper` | [`handle:entity`](README.md#handles) | nei | Entiteten som slipper den, for en gjenstand. Sendes av verter fra 1.21. Valgfritt. |
+| `bolt` | [`handle:entity`](README.md#handles) | nei | Lynet som gjør `made_of` til denne. Sendes av verter fra 1.21. Valgfritt. |
 
 ## entity_remove
 
@@ -425,6 +426,7 @@ En spiller eller en mob er i ferd med å bli skadet. Avbryter du, er det som om 
 | `entity` | [`handle:entity`](README.md#handles) | nei | Entiteten. |
 | `source` | [`handle:registry_entry`](README.md#handles) | nei | Skadetype. |
 | `attacker` | [`handle:entity`](README.md#handles) | nei | Entiteten som angriper, hvis det er en. Valgfritt. |
+| `direct` | [`handle:entity`](README.md#handles) | nei | Det som traff, når det ikke er `attacker`, for eksempel pilen. Sendes av verter fra 1.21. Valgfritt. |
 | `amount` | `f32` | ja | Skaden før skjold og rustning. I ventetiden mellom skader er det bare det som overstiger forrige treff. Et endelig tall på minst 0. |
 | `knockback` | `f64` | ja | Styrken på skyvet som følger med skaden. Et endelig tall på minst 0. |
 
@@ -548,7 +550,12 @@ En spiller eller en annen entitet er på vei gjennom en portal, før utgangen by
 | --- | --- | --- | --- |
 | `entity` | [`handle:entity`](README.md#handles) | nei | Entiteten. |
 | `from` | [`handle:world`](README.md#handles) | nei | Verdenen den forlater. |
-| `to` | [`handle:world`](README.md#handles) | nei | Verdenen den skal til. |
+| `to` | [`handle:world`](README.md#handles) | ja | Verdenen den skal til. |
+| `kind` | `str` | nei | Hva slags: `nether`, `end` eller `gateway`. Bare for en spiller, siden 1.21. Valgfritt. |
+| `at` | `vec3` | ja | Hvor den sender dem, før en utgang er funnet der. Kan endres for en Nether-portal. Bare for en spiller, siden 1.21. Valgfritt. |
+| `search_radius` | `i32` | ja | Hvor langt unna den leter etter en portal der, i blokker, høyst 256. Bare for en Nether-portal, siden 1.21. Valgfritt. |
+| `creates` | `bool` | ja | Om det bygges en portal når ingen finnes. Uten en går de ingen steder. Bare for en Nether-portal, siden 1.21. Valgfritt. |
+| `creation_radius` | `i32` | ja | Hvor langt unna den leter etter plass til å bygge en, høyst 64. Bare for en Nether-portal, siden 1.21. Valgfritt. |
 
 ## chunk_load
 
@@ -1480,6 +1487,7 @@ En båt eller en gruvevogn skal til å bli skadet av et angrep, et prosjektil el
 | `entity` | [`handle:entity`](README.md#handles) | nei | Båten eller gruvevognen. |
 | `source` | [`handle:registry_entry`](README.md#handles) | nei | Skadetype. |
 | `attacker` | [`handle:entity`](README.md#handles) | nei | Den som gjorde det. Valgfritt. |
+| `direct` | [`handle:entity`](README.md#handles) | nei | Det som traff, når det ikke er `attacker`, for eksempel pilen. Valgfritt. |
 | `amount` | `f32` | ja | Skaden. Endres den når `breaks` er sant, har det ingen virkning. |
 | `breaks` | `bool` | nei | Om den skal til å gå i stykker. |
 
@@ -1496,6 +1504,7 @@ Et maleri, en ramme, en knute på et bånd eller en pute skal til å gå i stykk
 | `entity` | [`handle:entity`](README.md#handles) | nei | Det som henger der. |
 | `cause` | `str` | nei | `physics` når ingenting holder det lenger, `obstruction` når noe er i veien, `entity`, `explosion` eller `default`. |
 | `by` | [`handle:entity`](README.md#handles) | nei | Den eller det som ødelegger det. Valgfritt. |
+| `direct` | [`handle:entity`](README.md#handles) | nei | Det som traff, når det ikke er `by`, for eksempel pilen. Valgfritt. |
 | `source` | [`handle:registry_entry`](README.md#handles) | nei | Skadetypen, når det blir skadet. Valgfritt. |
 | `item` | `bool` | nei | Om bare gjenstanden i en ramme slås ut, og rammen blir. |
 
@@ -1714,6 +1723,104 @@ En hot restart er i ferd med å lagre verdenen og overlate spillerne til den nye
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
 | 112 | 1.21 | global | nei | `core` |
+
+## item_despawn
+
+En gjenstand har ligget der i fem minutter og skal til å forsvinne. Avbryter du, blir den liggende like lenge til.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 113 | 1.21 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nei | Gjenstanden. |
+| `at` | `vec3` | nei | Der den ligger. |
+
+## potion_splash
+
+En kastet eliksir gikk i stykker, før den gjør noe med noen. Avbryter du, virker verken effektene eller vannet, og en dvelende eliksir etterlater ingen sky. Ild på stedet den traff, er slukket allerede.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 114 | 1.21 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nei | Eliksiren. |
+| `world` | [`handle:world`](README.md#handles) | nei | Verdenen den er i. |
+| `at` | `vec3` | nei | Der den er. |
+| `hit` | [`handle:entity`](README.md#handles) | nei | Entiteten den traff. Valgfritt. |
+| `pos` | `block_pos` | nei | Blokken den traff. Valgfritt. |
+| `face` | [`enum:Face`](types.md#face) | nei | Siden av den blokken. Valgfritt. |
+| `lingering` | `bool` | nei | Om det er en dvelende eliksir. |
+| `targets` | [`list:handle:entity`](README.md#handles) | ja | De som får effektene, hvis den har noen: mober og spillere i nærheten. En håndterer kan legge til andre i samme verden. Tom for en dvelende eliksir. |
+| `strengths` | `nbt` | ja | En liste med desimaltall, ett for hver av `targets`: hvor sterkt den når dem, opptil 1. De med 0 får ingenting. |
+| `hurt` | [`list:handle:entity`](README.md#handles) | ja | De som vannet skader. En håndterer kan ta ut noen og legge til andre mober. Valgfritt. |
+| `put_out` | [`list:handle:entity`](README.md#handles) | ja | De som brenner og slukkes av vannet. Valgfritt. |
+| `refreshed` | [`list:handle:entity`](README.md#handles) | ja | Aksolotlene som får luft av vannet. Valgfritt. |
+| `cloud` | [`handle:entity`](README.md#handles) | nei | Skyen en dvelende eliksir etterlater. Den er ikke i verdenen ennå, og en håndterer kan endre den. Valgfritt. |
+
+## entity_breed
+
+To dyr eller landsbyboere skal til å få en unge. Avbryter du, blir den ikke født. `entity_spawn` kommer etterpå. Sendes ikke for dem som legger egg eller gyter: skilpadder, frosker og snusere.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 115 | 1.21 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nei | Ungen. Den er ikke i verdenen ennå, og en håndterer kan endre den. |
+| `mother` | [`handle:entity`](README.md#handles) | nei | Den som får den. |
+| `father` | [`handle:entity`](README.md#handles) | nei | Den andre. |
+| `breeder` | [`handle:player`](README.md#handles) | nei | Spilleren som matet dem. Valgfritt. |
+| `xp` | `i32` | ja | Erfaringen det gir, 0 for ingen. |
+
+## player_totem
+
+En spiller er i ferd med å dø hvis ikke en udødelighetstotem redder dem. Sendes enten de holder en eller ikke, men ikke for det en totem aldri redder noen fra, som tomrommet og `/kill`.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 116 | 1.21 | region | nei | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
+| `hand` | [`enum:Hand`](types.md#hand) | nei | Hånden som holder totemen, utelatt når ingen av dem gjør det. Valgfritt. |
+| `saves` | `bool` | ja | Om de overlever, noe som bruker opp totemen. En håndterer kan redde dem uten en også. |
+
+## slime_split
+
+En slim, en magmakube eller en svovelkube døde og skal til å dele seg i mindre. Avbryter du, blir det ingen.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 117 | 1.21 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `body` | `nbt` | nei | Hva den var, slik `entity_body` har det, uten alt den hadde på seg eller gjorde. Den er borte allerede. |
+| `world` | [`handle:world`](README.md#handles) | nei | Verdenen den var i. |
+| `count` | `i32` | ja | Hvor mange den deler seg i, opptil 1024. |
+
+## stand_swap
+
+En spiller skal til å gi et rustningsstativ noe, ta noe fra det, eller begge deler. Avbryter du, blir begge som de er.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 118 | 1.21 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
+| `entity` | [`handle:entity`](README.md#handles) | nei | Rustningsstativet. |
+| `hand` | [`enum:Hand`](types.md#hand) | nei | Hånden de bruker. |
+| `slot` | `str` | nei | Hvor på stativet: `mainhand`, `offhand`, `feet`, `legs`, `chest` eller `head`. |
+| `held` | `item` | nei | Det de holder. Valgfritt. |
+| `has` | `item` | nei | Det stativet har der. Valgfritt. |
 
 ## menu_drag
 
@@ -2407,3 +2514,250 @@ En spiller har skrevet i en bok eller signert den, og serveren er i ferd med å 
 | `before` | `item` | nei | Boken slik den er. |
 | `after` | `item` | ja | Boken slik den blir. |
 | `signing` | `bool` | nei | Om spilleren signerte den, som gjør den til en skrevet bok. |
+
+## player_game_mode
+
+Spillmodusen til en spiller er i ferd med å endre seg. Avbrytes hendelsen, blir spilleren i den nåværende.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 182 | 1.21 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
+| `from` | [`enum:GameMode`](types.md#gamemode) | nei | Spillmodusen spilleren er i. |
+| `to` | [`enum:GameMode`](types.md#gamemode) | nei | Spillmodusen spilleren er i ferd med å få. |
+| `cause` | `str` | nei | Hvorfor: `command`, `switcher` for klientens egen meny, `default` for en spillmodus serveren setter alle i, `hardcore` for en død i hardcore, eller `plugin`. |
+
+## player_jump
+
+En spiller hoppet, før `player_move` for den samme bevegelsen. Avbrytes hendelsen, sendes spilleren tilbake og ser samme vei som før.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 183 | 1.21 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
+| `from` | `vec3` | nei | Hvor spilleren var. |
+| `to` | `vec3` | nei | Hvor spilleren skal. |
+| `from_yaw` | `f32` | nei | Vannrett synsvinkel før. |
+| `from_pitch` | `f32` | nei | Loddrett synsvinkel før. |
+| `to_yaw` | `f32` | nei | Vannrett synsvinkel etterpå. |
+| `to_pitch` | `f32` | nei | Loddrett synsvinkel etterpå. |
+
+## elytra_boost
+
+En spiller som svever, er i ferd med å bruke en fyrverkerirakett for å få mer fart. Avbrytes hendelsen, fortsetter spilleren som før med raketten i hånden.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 184 | 1.21 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
+| `item` | `item` | nei | Stabelen raketten er fra. |
+| `hand` | [`enum:Hand`](types.md#hand) | nei | Hånden som holder den. |
+| `uuid` | `str` | nei | UUID-en raketten får som entitet. Den er ikke i verdenen ennå. |
+| `nbt` | `nbt` | nei | Det raketten kommer til å lagre. |
+| `spends` | `bool` | ja | Om raketten tas fra stabelen. |
+
+## egg_throw
+
+Et egg en spiller kastet, traff noe, enten det klekkes eller ikke.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 185 | 1.21 | region | nei | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nei | Den som kastet det. |
+| `uuid` | `str` | nei | UUID-en egget har som entitet. |
+| `nbt` | `nbt` | nei | Det egget lagrer. |
+| `hatches` | `bool` | ja | Om noe klekkes. |
+| `count` | `i32` | ja | Hvor mange som klekkes, høyst 127. |
+
+## sign_open
+
+En spiller er i ferd med å redigere et skilt, og klienten med å åpne redigeringen av det. Avbrytes hendelsen, åpnes den ikke.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 186 | 1.21 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
+| `pos` | `block_pos` | nei | Skiltet. |
+| `front` | `bool` | nei | Om det er forsiden det skrives på. |
+| `cause` | `str` | nei | Hvorfor: `place` for et skilt spilleren nettopp satte ut, eller `use` for et som ble klikket på. |
+
+## deep_sleep
+
+En spiller har sovet lenge nok til å hjelpe natten med å gå. Avbrytes hendelsen, teller ikke spilleren med før de har stått opp og lagt seg igjen.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 187 | 1.21 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
+
+## flower_pot
+
+En spiller er i ferd med å sette en plante i en blomsterpotte eller ta en ut. Avbrytes hendelsen, blir potten og det spilleren holder, som de er.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 188 | 1.21 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
+| `pos` | `block_pos` | nei | Potten. |
+| `item` | `item` | nei | Planten. |
+| `places` | `bool` | nei | Om den settes i, og ikke tas ut. |
+
+## move_failed
+
+Serveren er i ferd med å avvise en spillers bevegelse og sende spilleren tilbake.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 189 | 1.21 | region | nei | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
+| `from` | `vec3` | nei | Hvor spilleren var. |
+| `to` | `vec3` | nei | Hvor spilleren skal. |
+| `from_yaw` | `f32` | nei | Vannrett synsvinkel før. |
+| `from_pitch` | `f32` | nei | Loddrett synsvinkel før. |
+| `to_yaw` | `f32` | nei | Vannrett synsvinkel etterpå. |
+| `to_pitch` | `f32` | nei | Loddrett synsvinkel etterpå. |
+| `reason` | `str` | nei | Hvorfor: `too_quickly`, `wrongly` når serveren ender et annet sted enn klienten, eller `into_block`. |
+| `allowed` | `bool` | ja | Sett den til true for å godta bevegelsen likevel. |
+| `logged` | `bool` | ja | Om serveren logger advarselen sin. Den har ingen for `into_block`. |
+
+## player_velocity
+
+Serveren er i ferd med å fortelle spillerens klient hvordan spilleren beveger seg, for eksempel etter et slag, en eksplosjon eller et dytt fra en plugin. Avbrytes hendelsen, får klienten ikke vite det og fortsetter som før.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 190 | 1.21 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
+| `velocity` | `vec3` | ja | Bevegelsen, i blokker per tick. |
+
+## player_riptide
+
+En spiller slipper en trefork med Strømdrag og er i ferd med å bli kastet av gårde. Klienten har allerede begynt på egen hånd, så avbrytes hendelsen, er det bare serveren som lar være.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 191 | 1.21 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
+| `item` | `item` | nei | Treforken. |
+| `velocity` | `vec3` | nei | Det som legges til bevegelsen, i blokker per tick. |
+
+## advancement_done
+
+En spiller har fullført en advancement og fått belønningene. Så får alle beskjed. Advancements som bare gir oppskrifter, kommer også hit.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 192 | 1.21 | region | nei | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
+| `advancement` | `str` | nei | ID-en til advancementen. |
+| `message` | `text` | ja | Det alle får beskjed om. Utelates hvis ingen får beskjed. Valgfritt. |
+
+## advancement_criterion
+
+En spiller fikk et av kriteriene i en advancement, eller mistet det igjen. Avbrytes hendelsen, gjøres det om, før advancementen kriteriet ville ha fullført, blir fullført.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 193 | 1.21 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
+| `advancement` | `str` | nei | ID-en til advancementen. |
+| `criterion` | `str` | nei | Navnet på kriteriet. |
+| `granted` | `bool` | nei | Om spilleren fikk det. Usann når det tas tilbake. |
+
+## block_harvest
+
+En spiller er i ferd med å plukke bærene av en søtbærbusk eller huleranker, som blir stående. Avbrytes hendelsen, blir bærene hengende.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 194 | 1.21 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
+| `pos` | `block_pos` | nei | Busken eller ranken. |
+| `hand` | [`enum:Hand`](types.md#hand) | nei | Hånden spilleren bruker. |
+| `items` | `list:item` | ja | Det som plukkes av. |
+
+## bucket_entity
+
+En spiller er i ferd med å ta en fisk, en aksolotl, et rumpetroll eller en svovelkube opp i en bøtte. Avbrytes hendelsen, blir den der den er, og bøtta er som før.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 195 | 1.21 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
+| `entity` | [`handle:entity`](README.md#handles) | nei | Moben. |
+| `item` | `item` | nei | Bøtta spilleren holder. |
+| `result` | `item` | nei | Bøtta med moben i. |
+| `hand` | [`enum:Hand`](types.md#hand) | nei | Hånden som holder bøtta. |
+
+## recipe_discover
+
+En spiller er i ferd med å få en oppskrift i oppskriftsboka som de ikke hadde. Avbrytes hendelsen, kommer den ikke inn.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 196 | 1.21 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
+| `recipe` | `str` | nei | ID-en til oppskriften. |
+| `notify` | `bool` | ja | Om klienten viser det til spilleren. |
+
+## inventory_slot_change
+
+Det en plass i inventaret til en spiller holder, har endret seg, uansett hva som endret det. Serveren merker det når den oppdaterer klienten til spilleren, så en plass som endres to ganger før det, kommer én gang.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 197 | 1.21 | region | nei | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
+| `slot` | `i32` | nei | Plassen, slik inventarkallene teller dem. |
+| `raw_slot` | `i32` | nei | Plassen i menyen spilleren har åpen, eller i menyen til sitt eget inventar. |
+| `old` | `item` | nei | Det plassen holdt. Utelates hvis den var tom. Valgfritt. |
+| `item` | `item` | nei | Det plassen holder nå. Utelates hvis den er tom. Valgfritt. |
+| `triggers` | `bool` | ja | Om advancements som ser på inventaret, får vite om det. |

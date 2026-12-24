@@ -2,10 +2,15 @@ module jrt.net
 
 import jrt.base.{JAVA_VERSION, NULL, Ref, Thrown}
 import jrt.charsets.{Coding, byte_array, compare_texts, decode, decode_as, encode, for_name, new_byte_array}
-import jrt.classes.{BODY_HANDLER_IMPL, BYTE_ARRAY_OUTPUT_STREAM, BYTE_ARRAY_PUBLISHER, CONNECTION_DEFAULTS, CONNECT_EXCEPTION, FILE_NOT_FOUND_EXCEPTION, HASH_MAP, HTTPS_URLCONNECTION, HTTP_CLIENT, HTTP_CLIENT_BUILDER_IMPL, HTTP_HEADERS, HTTP_REQUEST, HTTP_REQUEST_BUILDER_IMPL, HTTP_RESPONSE_IMPL, HTTP_SENDER, HTTP_TIMEOUT_EXCEPTION, HTTP_URLCONNECTION, HTTP_VERSION, ILLEGAL_ARGUMENT_EXCEPTION, ILLEGAL_STATE_EXCEPTION, IOEXCEPTION, JAR_CONNECTION, MALFORMED_URLEXCEPTION, NO_SUCH_METHOD_ERROR, PROTOCOL_EXCEPTION, REDIRECT, SOCKET_EXCEPTION, SOCKET_TIMEOUT_EXCEPTION, SSLHANDSHAKE_EXCEPTION, UNKNOWN_HOST_EXCEPTION, UNRESOLVED_ADDRESS_EXCEPTION, URI, URISYNTAX_EXCEPTION, URL}
+import jrt.classes.{BODY_HANDLER_IMPL, BYTE_ARRAY_OUTPUT_STREAM, BYTE_ARRAY_PUBLISHER, CONNECTION_DEFAULTS, CONNECT_EXCEPTION, FILE_NOT_FOUND_EXCEPTION, HASH_MAP, HTTPS_URLCONNECTION, HTTP_CLIENT, HTTP_CLIENT_BUILDER_IMPL, HTTP_HEADERS, HTTP_REQUEST, HTTP_REQUEST_BUILDER_IMPL, HTTP_RESPONSE_IMPL, HTTP_SENDER, HTTP_TIMEOUT_EXCEPTION, HTTP_URLCONNECTION, HTTP_VERSION, ILLEGAL_ARGUMENT_EXCEPTION, ILLEGAL_STATE_EXCEPTION, IOEXCEPTION, JAR_CONNECTION, MALFORMED_URLEXCEPTION, NO_SUCH_METHOD_ERROR, PROTOCOL_EXCEPTION, REDIRECT, RESPONSE_INFO_IMPL, SOCKET_EXCEPTION, SOCKET_TIMEOUT_EXCEPTION, SSLHANDSHAKE_EXCEPTION, UNKNOWN_HOST_EXCEPTION, UNRESOLVED_ADDRESS_EXCEPTION, URI, URISYNTAX_EXCEPTION, URL}
 import jrt.data.{Data}
 import jrt.lang.{library_enum}
-import jrt.files.{place_of}
+import jrt.chars.{give, str_at}
+import jrt.files.{files_write, place_of, resolve_text}
+import jrt.lists.{fixed_list}
+import jrt.optionals.{empty, of as optional_of}
+import jrt.streams.{stream_of_list}
+import jrt.strings.{lines_of}
 import jrt.streams_io.{bytes_out_init, new_input, written}
 import jrt.sources.{file_at, jar_path}
 import jrt.table.{Table}
@@ -584,7 +589,7 @@ pub fn pairs(vm: Vm, o: Ref) -> List<HttpHeader> ! Thrown {
     return out
 }
 
-fn set_pairs(vm: mut Vm, o: Ref, all: List<HttpHeader>) {
+pub fn set_pairs(vm: mut Vm, o: Ref, all: List<HttpHeader>) {
     var refs: List<Ref> = []
     for h in all {
         refs.push(vm.new_text(h.name.copy()))
@@ -1086,17 +1091,22 @@ pub fn connection_text(vm: mut Vm, this: Ref) -> Ref ! Thrown {
 // The places in a HttpRequest and its builder.
 const R_URI: usize = 0
 const R_METHOD: usize = 1
-const R_HEADERS: usize = 2
-const R_BODY: usize = 3
+pub const R_HEADERS: usize = 2
+pub const R_BODY: usize = 3
 const R_TIMEOUT: usize = 0
 // The places in a client and its builder.
 const K_CONNECT: usize = 0
-const K_FOLLOW: usize = 1
+pub const K_FOLLOW: usize = 1
 // The places in a response.
 const A_BODY: usize = 0
 const A_HEADERS: usize = 1
 const A_REQUEST: usize = 2
 const A_URI: usize = 3
+// What `HttpRequest` and `HttpClient` give back as they were given it. A version is its place in the enum and one, or 0.
+pub const K_SINCE: usize = 1
+pub const K_VERSION: usize = 2
+pub const R_SINCE: usize = 4
+pub const R_VERSION: usize = 1
 
 //@ java/net/http/HttpClient$Redirect.*:Ljava/net/http/HttpClient$Redirect;
 pub fn redirect(vm: mut Vm, name: String) -> Ref {
@@ -1135,21 +1145,29 @@ fn milliseconds(vm: mut Vm, duration: Ref) -> i64 ! Thrown {
 pub fn client_connect_timeout(vm: mut Vm, this: Ref, duration: Ref) -> Ref ! Thrown {
     let ms = try milliseconds(mut vm, duration)
     try vm.set_l(this, K_CONNECT, ms)
+    vm.put_r(this, K_SINCE, duration)
     return this
 }
 
 //@ java/net/http/HttpClient$Builder.followRedirects(Ljava/net/http/HttpClient$Redirect;)Ljava/net/http/HttpClient$Builder;
 pub fn client_follow(vm: mut Vm, this: Ref, policy: Ref) -> Ref ! Thrown {
     let which = try vm.get_i(policy, 0)
-    try vm.set_i(this, K_FOLLOW, if which == 0 { 0 } else { 1 })
+    try vm.set_i(this, K_FOLLOW, which)
     return this
 }
 
+// A version is only what Java would rather have, and the server decides.
 //@ java/net/http/HttpClient$Builder.version(Ljava/net/http/HttpClient$Version;)Ljava/net/http/HttpClient$Builder;
+pub fn client_wants_version(vm: mut Vm, this: Ref, version: Ref) -> Ref ! Thrown {
+    let at = try vm.get_i(version, 0)
+    try vm.set_i(this, K_VERSION, at + 1)
+    return this
+}
+
 //@ java/net/http/HttpRequest$Builder.version(Ljava/net/http/HttpClient$Version;)Ljava/net/http/HttpRequest$Builder;
-pub fn any_version(vm: Vm, this: Ref, version: Ref) -> Ref ! Thrown {
-    // It's only what Java would rather have, and the server decides.
-    try vm.not_null(version)
+pub fn request_wants_version(vm: mut Vm, this: Ref, version: Ref) -> Ref ! Thrown {
+    let at = try vm.get_i(version, 0)
+    try vm.set_i(this, R_VERSION, at + 1)
     return this
 }
 
@@ -1157,12 +1175,14 @@ pub fn any_version(vm: Vm, this: Ref, version: Ref) -> Ref ! Thrown {
 pub fn build_client(vm: mut Vm, this: Ref) -> Ref ! Thrown {
     try vm.not_null(this)
     let c = vm.new_object(HTTP_CLIENT)
-    for at in [K_CONNECT, K_FOLLOW] {
+    for at in [K_CONNECT, K_FOLLOW, K_VERSION] {
         let v = vm.peek_l(this, at)
         vm.put_l(c, at, v)
     }
-    let executor = vm.peek_r(this, 0)
-    vm.put_r(c, 0, executor)
+    for at in [0usize, K_SINCE] {
+        let v = vm.peek_r(this, at)
+        vm.put_r(c, at, v)
+    }
     return c
 }
 
@@ -1258,6 +1278,7 @@ pub fn add_headers(vm: mut Vm, this: Ref, all: Ref) -> Ref ! Thrown {
 pub fn request_timeout(vm: mut Vm, this: Ref, duration: Ref) -> Ref ! Thrown {
     let ms = try milliseconds(mut vm, duration)
     try vm.set_l(this, R_TIMEOUT, ms)
+    vm.put_r(this, R_SINCE, duration)
     return this
 }
 
@@ -1318,12 +1339,14 @@ pub fn method_any(vm: mut Vm, this: Ref, name: Ref, body: Ref) -> Ref ! Thrown {
     return try set_method(mut vm, this, method, body)
 }
 
-fn copy_request(vm: mut Vm, from: Ref, class: i32) -> Ref ! Thrown {
+pub fn copy_request(vm: mut Vm, from: Ref, class: i32) -> Ref ! Thrown {
     let to = vm.new_object(class)
-    for at in [R_URI, R_METHOD, R_BODY] {
+    for at in [R_URI, R_METHOD, R_BODY, R_SINCE] {
         let v = try vm.get_r(from, at)
         vm.put_r(to, at, v)
     }
+    let version = vm.peek_i(from, R_VERSION)
+    vm.put_i(to, R_VERSION, version)
     let given = try vm.items(vm.peek_r(from, R_HEADERS))
     let headers = vm.new_list(given)
     vm.put_r(to, R_HEADERS, headers)
@@ -1355,7 +1378,7 @@ pub fn request_method(vm: Vm, this: Ref) -> Ref ! Thrown {
     return try vm.get_r(this, R_METHOD)
 }
 
-fn new_headers(vm: mut Vm, list: Ref) -> Ref {
+pub fn new_headers(vm: mut Vm, list: Ref) -> Ref {
     let h = vm.new_object(HTTP_HEADERS)
     vm.put_r(h, 0, list)
     return h
@@ -1374,7 +1397,7 @@ pub fn request_text(vm: mut Vm, this: Ref) -> Ref ! Thrown {
     return vm.new_text("{uri} {method}")
 }
 
-fn new_publisher(vm: mut Vm, bytes: List<u8>) -> Ref {
+pub fn new_publisher(vm: mut Vm, bytes: List<u8>) -> Ref {
     let p = vm.new_object(BYTE_ARRAY_PUBLISHER)
     let array = new_byte_array(mut vm, bytes)
     vm.put_r(p, 0, array)
@@ -1404,13 +1427,26 @@ pub fn publish_nothing(vm: mut Vm) -> Ref {
     return new_publisher(mut vm, [])
 }
 
-// What a body handler makes of the body.
+// What a body handler makes of the body. One is its own `BodySubscriber` too: what a plugin's own handler gives back,
+// and what one of the library's gives a plugin that asks it.
 const AS_TEXT: i32 = 0
 const AS_BYTES: i32 = 1
 const AS_STREAM: i32 = 2
 const AS_NOTHING: i32 = 3
+/// Its lines, as a stream.
+pub const AS_LINES: i32 = 4
+/// A file that's written: its path, and how it's opened.
+pub const AS_FILE: i32 = 5
+/// A file in this folder, called what the answer says.
+pub const AS_DOWNLOAD: i32 = 6
+/// Something else, whatever the body is.
+pub const AS_VALUE: i32 = 7
+/// Nothing, once a Consumer has had it.
+pub const AS_GIVEN: i32 = 8
+/// What a Function makes of what another subscriber does.
+pub const AS_MAPPED: i32 = 9
 
-fn new_handler(vm: mut Vm, kind: i32, charset: Ref) -> Ref {
+pub fn new_handler(vm: mut Vm, kind: i32, charset: Ref) -> Ref {
     let h = vm.new_object(BODY_HANDLER_IMPL)
     vm.put_i(h, 0, kind)
     vm.put_r(h, 0, charset)
@@ -1461,15 +1497,84 @@ fn answer_text(vm: mut Vm, a: HttpAnswer, charset: Ref) -> String ! Thrown {
     return decode_as(a.body, Coding.Utf8)
 }
 
+// The name a file is to have by the answer's Content-Disposition, or none.
+fn download_name(headers: List<HttpHeader>) -> String? {
+    let given = last_value(headers, "Content-Disposition") else return none
+    let parts = given.split(";")
+    if parts[0].trim().to_lower_root() != "attachment" {
+        return none
+    }
+    for part in parts[1..] {
+        let (name, value) = part.split_once("=") ?? (String(), String())
+        if name.trim().to_lower_root() == "filename" {
+            let whole = value.trim().trim_prefix("\"").trim_suffix("\"").replace("\\", "/")
+            let last = whole[(whole.find_last("/") ?? 0)..].trim_prefix("/").copy()
+            return if last.is_empty() or last == "." or last == ".." { none } else { some(last) }
+        }
+    }
+    return none
+}
+
+// What a subscriber makes of an answer's body.
+fn made_by(vm: mut Vm, by: Ref, a: HttpAnswer) -> Ref ! Thrown {
+    try vm.not_null(by)
+    if not vm.is_a(by, BODY_HANDLER_IMPL) {
+        fail vm.raise(NO_SUCH_METHOD_ERROR, "a BodySubscriber of the plugin's own")
+    }
+    let first = vm.peek_r(by, 0)
+    let second = vm.peek_r(by, 1)
+    match vm.peek_i(by, 0) {
+        AS_TEXT => {
+            let text = try answer_text(mut vm, a, first)
+            return vm.new_text(text)
+        },
+        AS_BYTES => return new_byte_array(mut vm, a.body),
+        AS_STREAM => return new_input(mut vm, a.body),
+        AS_LINES => {
+            let text = try answer_text(mut vm, a, first)
+            let whole = vm.new_text(text)
+            var lines: List<Ref> = []
+            for line in lines_of(try str_at(vm, whole)) {
+                lines.push(give(mut vm, line.copy()))
+            }
+            return try stream_of_list(mut vm, lines)
+        },
+        AS_FILE => {
+            let bytes = new_byte_array(mut vm, a.body)
+            return try files_write(mut vm, first, bytes, second)
+        },
+        AS_DOWNLOAD => {
+            let name = download_name(a.headers) else fail vm.raise(IOEXCEPTION, "No filename in Content-Disposition")
+            let text = vm.new_text(name)
+            let path = try resolve_text(mut vm, first, text)
+            let bytes = new_byte_array(mut vm, a.body)
+            return try files_write(mut vm, path, bytes, second)
+        },
+        AS_VALUE => return first,
+        AS_GIVEN => {
+            if not a.body.is_empty() {
+                let bytes = new_byte_array(mut vm, a.body)
+                let there = try optional_of(mut vm, bytes)
+                try (vm.hooks.accept)(mut vm, first, there)
+            }
+            let over = empty(mut vm)
+            try (vm.hooks.accept)(mut vm, first, over)
+            return NULL
+        },
+        AS_MAPPED => {
+            let made = try made_by(mut vm, first, a)
+            return try (vm.hooks.apply)(mut vm, second, made)
+        },
+        _ => return NULL,
+    }
+}
+
 //@ java/net/http/HttpClient.send(Ljava/net/http/HttpRequest;Ljava/net/http/HttpResponse$BodyHandler;)Ljava/net/http/HttpResponse;
 //~ pausable
 pub fn send(vm: mut Vm, this: Ref, request: Ref, handler: Ref) -> Ref ! Thrown {
     try vm.not_null(this)
     let uri = try vm.get_r(request, R_URI)
     try vm.not_null(handler)
-    if not vm.is_a(handler, BODY_HANDLER_IMPL) {
-        fail vm.raise(NO_SUCH_METHOD_ERROR, "a BodyHandler of the plugin's own")
-    }
     let url = without_fragment((try field(vm, uri, TEXT)) ?? "")
     let method = (try field(vm, request, R_METHOD)) ?? "GET"
     var headers = try pairs(vm, vm.peek_r(request, R_HEADERS))
@@ -1489,16 +1594,15 @@ pub fn send(vm: mut Vm, this: Ref, request: Ref, handler: Ref) -> Ref ! Thrown {
             set_pairs(mut vm, list, a.headers)
             let shown = new_headers(mut vm, list)
             vm.put_r(r, A_HEADERS, shown)
-            let charset = vm.peek_r(handler, 0)
-            let made = match vm.peek_i(handler, 0) {
-                AS_TEXT => {
-                    let text = try answer_text(mut vm, a, charset)
-                    vm.new_text(text)
-                },
-                AS_BYTES => new_byte_array(mut vm, a.body),
-                AS_STREAM => new_input(mut vm, a.body),
-                _ => NULL,
+            // The plugin's own handler looks at the status and the headers, and says what's to be made of the body.
+            var by = handler
+            if not vm.is_a(handler, BODY_HANDLER_IMPL) {
+                let info = vm.new_object(RESPONSE_INFO_IMPL)
+                vm.put_i(info, 0, a.status)
+                vm.put_r(info, 0, shown)
+                by = try (vm.hooks.handle_body)(mut vm, handler, info)
             }
+            let made = try made_by(mut vm, by, a)
             vm.put_r(r, A_BODY, made)
             return r
         },
@@ -1508,6 +1612,13 @@ pub fn send(vm: mut Vm, this: Ref, request: Ref, handler: Ref) -> Ref ! Thrown {
         },
         Waiting => fail Thrown.Waiting,
     }
+}
+
+//@ java/net/http/HttpClient.sendAsync(Ljava/net/http/HttpRequest;Ljava/net/http/HttpResponse$BodyHandler;Ljava/net/http/HttpResponse$PushPromiseHandler;)Ljava/util/concurrent/CompletableFuture;
+//~ pausable
+pub fn send_async_pushed(vm: mut Vm, this: Ref, request: Ref, handler: Ref, _pushed: Ref) -> Ref ! Thrown {
+    // No answer here ever comes with another that wasn't asked for, so there's nothing to hand it.
+    return try send_async(mut vm, this, request, handler)
 }
 
 /// The answer in a future. Java's own is one that depends on another, so what goes wrong is in a CompletionException,
@@ -1604,5 +1715,5 @@ pub fn all_values(vm: mut Vm, this: Ref, name: Ref) -> Ref ! Thrown {
             values.push(vm.new_text(h.value.copy()))
         }
     }
-    return vm.new_list(values)
+    return try fixed_list(mut vm, values)
 }

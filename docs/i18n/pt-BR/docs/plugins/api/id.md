@@ -101,24 +101,62 @@ int32_t calcite_v1_block_state_name(uint64_t ctx, uint32_t state, uint8_t* out_p
 
 Resultado: `str`. O estado, por exemplo `minecraft:chest[facing=north,type=single,waterlogged=false]`.
 
+## registry_names
+
+Os IDs de um registro, inclusive os de um pacote de dados ou plugin, ou os das tags dele como os pacotes de dados as definem agora. `not_found` se o servidor não tiver esse registro. Para receitas há `recipe_names`.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 324 | 1.21 | region, global, worldgen, net, storage, server | nenhuma | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_registry_names(uint64_t ctx, const uint8_t* registry_ptr, size_t registry_len, uint32_t tags, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `registry` | `str` | O registro, como `minecraft:enchantment` ou `minecraft:worldgen/biome`. |
+| `tags` | `bool` | Se deve dar as tags dele em vez disso, sem o `#`. |
+
+Resultado: `bytes`. Uma lista NBT de strings, na ordem do registro.
+
 ## tag_entries
 
-As entradas de uma tag, como os pacotes de dados a definem agora. `not_found` se essa tag não existir.
+As entradas de uma tag, como os pacotes de dados a definem agora. `not_found` se esse registro ou essa tag não existir.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
 | 339 | 1.21 | region, global, worldgen, net, storage, server | nenhuma | `core` | independente da versão do protocolo |
 
 ```c
-int32_t calcite_v1_tag_entries(uint64_t ctx, uint32_t registry, const uint8_t* tag_ptr, size_t tag_len, uint8_t* out_ptr, size_t out_cap);
+int32_t calcite_v1_tag_entries(uint64_t ctx, const uint8_t* registry_ptr, size_t registry_len, const uint8_t* tag_ptr, size_t tag_len, uint8_t* out_ptr, size_t out_cap);
 ```
 
 | Parâmetro | Tipo | Descrição |
 | --- | --- | --- |
-| `registry` | [`enum:Registry`](types.md#registry) | O registro ao qual a tag pertence. |
+| `registry` | `str` | O registro ao qual a tag pertence, como `minecraft:item`. |
 | `tag` | `str` | A tag, como `minecraft:logs`, sem o `#`. |
 
 Resultado: `bytes`. Uma lista NBT com o ID de cada uma, na ordem da tag.
+
+## registry_read
+
+Uma entrada de um registro que os pacotes de dados definem, como um encantamento, uma música ou uma pintura. Ela não muda até o servidor reiniciar. `not_found` se esse registro ou essa entrada não existir, e `unsupported` para uma da qual o servidor só tem o ID: as que o jogo define em código, como os itens, e quase tudo o que a geração de mundo usa.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 349 | 1.21 | region, global, worldgen, net, storage, server | nenhuma | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_registry_read(uint64_t ctx, const uint8_t* registry_ptr, size_t registry_len, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `registry` | `str` | O registro, como `minecraft:enchantment`. |
+| `name` | `str` | O ID da entrada, como `minecraft:sharpness`. |
+
+Resultado: `bytes`. Um composto NBT com os campos que o arquivo dela em um pacote de dados tem.
 
 ## block_table
 

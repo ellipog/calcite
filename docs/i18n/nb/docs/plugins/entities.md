@@ -226,7 +226,7 @@ Og disse endrer bare hva spillerens klient viser, til serveren neste gang sender
 | `show_block`, `show_blocks` | Andre blokker. | `pos` og `state`, eller `blocks`, en int-array med `x`, `y`, `z` og tilstand for hver. |
 | `show_tile` | Andre data i en blokkentitet. | `pos`, `type` og `data`. |
 | `show_crack` | En blokk som brytes. | `pos`, `id`, et tall for hver blokk som vises, og `stage`, 0 til 9. |
-| `show_level_event` | En nivåhendelse. | `pos`, `event` og `data`. |
+| `show_level_event` | En nivåhendelse. | `pos`, `event` og `data`, eller `record`, platen som gjenstand der en hendelse tar sangen dens. |
 | `show_experience` | En annen erfaringslinje. | `progress`, `level` og `total`. |
 | `show_health` | Andre hjerter og annen mat, eller spillerens egne igjen. | `health`, `food` og `saturation`. |
 | `health_scale` | Full helse som så mange poeng, to per hjerte, til spilleren logger ut. | `scale` og `on`. |

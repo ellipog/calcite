@@ -101,24 +101,62 @@ int32_t calcite_v1_block_state_name(uint64_t ctx, uint32_t state, uint8_t* out_p
 
 結果: `str`. `minecraft:chest[facing=north,type=single,waterlogged=false]` などのブロック状態。
 
+## registry_names
+
+レジストリにあるID。データパックやプラグインのものも含みます。または、データパックが今定義しているタグのID。サーバーにそのレジストリがなければ`not_found`。レシピには`recipe_names`があります。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 324 | 1.21 | region, global, worldgen, net, storage, server | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_registry_names(uint64_t ctx, const uint8_t* registry_ptr, size_t registry_len, uint32_t tags, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `registry` | `str` | `minecraft:enchantment`や`minecraft:worldgen/biome`のようなレジストリ。 |
+| `tags` | `bool` | 代わりにタグを返すかどうか。`#`は付きません。 |
+
+結果: `bytes`. レジストリの順に並んだ文字列のNBTリスト。
+
 ## tag_entries
 
-タグの項目。データパックが今定義しているとおりです。そのタグがなければ`not_found`。
+タグの項目。データパックが今定義しているとおりです。そのレジストリやタグがなければ`not_found`。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
 | 339 | 1.21 | region, global, worldgen, net, storage, server | なし | `core` | プロトコルバージョンに非依存 |
 
 ```c
-int32_t calcite_v1_tag_entries(uint64_t ctx, uint32_t registry, const uint8_t* tag_ptr, size_t tag_len, uint8_t* out_ptr, size_t out_cap);
+int32_t calcite_v1_tag_entries(uint64_t ctx, const uint8_t* registry_ptr, size_t registry_len, const uint8_t* tag_ptr, size_t tag_len, uint8_t* out_ptr, size_t out_cap);
 ```
 
 | 引数 | 型 | 説明 |
 | --- | --- | --- |
-| `registry` | [`enum:Registry`](types.md#registry) | そのタグのレジストリ。 |
+| `registry` | `str` | `minecraft:item`のような、そのタグのレジストリ。 |
 | `tag` | `str` | `minecraft:logs`のようなタグ。`#`は付けません。 |
 
 結果: `bytes`. タグの順に並んだ、それぞれのIDのNBTリスト。
+
+## registry_read
+
+エンチャント、曲、絵画など、データパックが定義するレジストリの項目。サーバーを再起動するまで変わりません。そのレジストリや項目がなければ`not_found`。アイテムのようにゲームがコードで定義するものや、ワールド生成が使うもののほとんどのように、サーバーがIDしか持たないものは`unsupported`。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 349 | 1.21 | region, global, worldgen, net, storage, server | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_registry_read(uint64_t ctx, const uint8_t* registry_ptr, size_t registry_len, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `registry` | `str` | `minecraft:enchantment`のようなレジストリ。 |
+| `name` | `str` | `minecraft:sharpness`のような項目のID。 |
+
+結果: `bytes`. データパックのファイルと同じフィールドを持つNBT複合タグ。
 
 ## block_table
 

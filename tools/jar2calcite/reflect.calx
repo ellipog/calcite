@@ -16,8 +16,9 @@ import tools.jar2calcite.saved.{keep_saved}
 // each: a member by its name, or all of them where the plugin goes over them. A name that isn't known
 // can be any text in the code. Where many classes can get there, such as to a library that looks at
 // anything it's given, a method's code is only kept if it has an annotation, which is what makes a
-// library call a method it wasn't told of, and a constructor's if it has one, has no parameters or is
-// the only one.
+// library call a method it wasn't told of, or if it's a getter or a setter of the plugin's own, which is
+// how one writes and reads an object. A constructor's is kept if it has one, has no parameters or is the
+// only one.
 //
 // A class's members are always written down together, so `getDeclaredMethods` gives all of them, and
 // one without its code says so when it's called. What depends on more than this can tell is in
@@ -44,6 +45,12 @@ pub const CONSTRUCTORS: i32 = 4
 
 /// What an object stream calls on an object, though most of these are private.
 pub const SAVES: [(str, str); 4] = [("writeObject", "(Ljava/io/ObjectOutputStream;)V"), ("readObject", "(Ljava/io/ObjectInputStream;)V"), ("writeReplace", "()Ljava/lang/Object;"), ("readResolve", "()Ljava/lang/Object;")]
+
+/// Which of a class's methods can be called where they're gone over: those of `ACCESSORS` with the ones of `MARKED`,
+/// which have an annotation.
+const ALL: i32 = 0
+const ACCESSORS: i32 = 1
+const MARKED: i32 = 2
 
 /// How many classes can get to a place before it counts as a library's that looks at anything.
 const MANY: usize = 40
@@ -890,7 +897,7 @@ impl Keeper {
         if p.files[k].flags & ACC_ENUM != 0 {
             need_enum(mut p, class)
             self.keep_own_fields(mut p, class, none)
-            self.keep_own_methods(mut p, class, false)
+            self.keep_own_methods(mut p, class, MARKED)
             return out
         }
         let is_record = p.files[k].components != none
@@ -1087,13 +1094,17 @@ impl Keeper {
     fn keep_walked(self, p: mut Program, who: Who, where_at: String) {
         self.keep_sources(mut p, who.others)
         note_walk(mut p, who.others, "methods", where_at)
+        // What writes any object to a file goes by its getters, as Jackson does.
+        let homes = if who.is_many { homes_of_plugins(p) } else { [] }
         for c in who.plugins {
             for up in above(p, c) {
-                self.keep_own_methods(mut p, up, not who.is_many)
+                let name = name_of(p, up)
+                let which = if not who.is_many { ALL } else if homes.any(|h| is_under(h, name)) { ACCESSORS } else { MARKED }
+                self.keep_own_methods(mut p, up, which)
             }
         }
         if who.is_many and self.can_run {
-            note(mut p, "{dotted(where_at)} goes over the methods of any of {who.plugins.len()} classes. Those with an annotation can be called, and the others only seen")
+            note(mut p, "{dotted(where_at)} goes over the methods of any of {who.plugins.len()} classes. Those with an annotation can be called, with the getters and setters of the plugin's own, and the others only seen")
         }
     }
 
@@ -1125,7 +1136,7 @@ impl Keeper {
         }
     }
 
-    fn keep_own_methods(self, p: mut Program, class: i32, all: bool) {
+    fn keep_own_methods(self, p: mut Program, class: i32, which: i32) {
         let k = plugin_file(p, class) else return
         keep_bits(mut p, class, METHODS)
         if not self.can_run {
@@ -1133,7 +1144,11 @@ impl Keeper {
         }
         for m in 0..p.files[k].methods.len() {
             let method = head_of(p, k, m)
-            if method.name.starts_with("<") or method.flags & ACC_SYNTHETIC != 0 or not (all or is_marked(p, k, m)) {
+            if method.name.starts_with("<") or method.flags & ACC_SYNTHETIC != 0 {
+                continue
+            }
+            let is_kept = which == ALL or (which == ACCESSORS and is_property(p, k, method))
+            if not is_kept and not is_marked(p, k, m) {
                 continue
             }
             _ = p.need_callable(class, method.name, method.desc, method.flags & ACC_STATIC != 0)
@@ -1141,12 +1156,14 @@ impl Keeper {
     }
 
     // The methods that read and write the properties of a class, as `getName`, `isOpen` and `setName`.
-    // A library that takes any object asks this of all of them, and then only the classes that the
-    // plugin names or puts annotations on are likely to be a config's.
+    // A library that takes any object asks this of all of them, and then only the plugin's own classes and
+    // those that the code names or that have annotations are likely to be a config's.
     fn keep_properties(self, p: mut Program, who: Who, where_at: String) {
         var left: usize = 0
+        let homes = if who.is_many { homes_of_plugins(p) } else { [] }
         for c in who.plugins {
-            let is_likely = not who.is_many or p.named.contains(c)
+            let name = name_of(p, c)
+            let is_likely = not who.is_many or p.named.contains(c) or homes.any(|h| is_under(h, name))
             if not is_likely {
                 left += 1
             }
@@ -1365,7 +1382,7 @@ fn holds_others(p: Program, class: i32) -> bool {
 }
 
 /// The folders that jars have other people's libraries in.
-const FOR_LIBRARIES: [str; 9] = ["lib", "libs", "library", "libraries", "shade", "shaded", "shadow", "relocated", "dependencies"]
+const FOR_LIBRARIES: [str; 20] = ["lib", "libs", "library", "libraries", "shade", "shaded", "shadow", "shadowed", "relocate", "relocated", "repackaged", "dependency", "dependencies", "deps", "external", "thirdparty", "third_party", "vendor", "vendored", "bundled"]
 
 // Where the code a class belongs to has its packages: `my/plugin/libs/com/mysql` for all of MySQL's in there.
 fn home_of(name: String) -> String {
@@ -1658,6 +1675,19 @@ fn keep_heads(p: mut Program) {
             at = outer
         }
     }
+}
+
+// Whether a method reads or writes a property for anyone: `getName`, a `setName` that can give the object back, and
+// what a record has for its `name`.
+fn is_property(p: Program, file: usize, method: Head) -> bool {
+    if method.flags & ACC_PUBLIC == 0 or method.flags & ACC_STATIC != 0 {
+        return false
+    }
+    if is_accessor(method.name, method.desc) or (method.name.starts_with("set") and takes_one_of(method.desc, some([1]))) {
+        return true
+    }
+    let components = p.files[file].components else return false
+    return components.any(|x| x.name == method.name and method.desc == "(){x.desc}")
 }
 
 fn is_accessor(name: String, desc: String) -> bool {

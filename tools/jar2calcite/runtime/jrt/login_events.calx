@@ -2,13 +2,15 @@ module jrt.login_events
 
 import jrt.addresses.{address_of}
 import jrt.base.{NULL, Ref, Thrown}
-import jrt.classes.{ASYNC_PLAYER_PRE_LOGIN_EVENT, LOGIN_RESULT, PLAYER_LOGIN_EVENT, PRE_LOGIN_RESULT}
+import jrt.classes.{ASYNC_PLAYER_PRE_LOGIN_EVENT, LOGIN_RESULT, PLAYER_CONNECTION_VALIDATE_LOGIN_EVENT, PLAYER_LOGIN_EVENT, PRE_LOGIN_RESULT}
 import jrt.entities.{note_place}
+import jrt.login_connections.{left_with, login_connection}
 import jrt.enums_bukkit.{known}
 import jrt.event_parts.{from_codes}
 import jrt.events.{is_heard, new_event}
 import jrt.game.{component, json_of}
 import jrt.happenings.{Happening, Reply}
+import jrt.outside.{Uuid}
 import jrt.player_events.{tell}
 import jrt.players.{forget, player_ref}
 import jrt.vm.{Vm}
@@ -41,7 +43,9 @@ fn stand_at_spawn(vm: mut Vm, player: Ref) ! Thrown {
     }
 }
 
-//@on player_login org/bukkit/event/player/AsyncPlayerPreLoginEvent org/bukkit/event/player/PlayerLoginEvent
+// Why they may not come in, as JSON, once each of the events has had its say, and nothing where they may.
+// The server's own verdict is where it starts.
+//@on player_login org/bukkit/event/player/AsyncPlayerPreLoginEvent io/papermc/paper/event/connection/PlayerConnectionValidateLoginEvent org/bukkit/event/player/PlayerLoginEvent
 pub fn logging_in(vm: mut Vm, e: Happening, reply: mut Reply) {
     let who = e.player(vm, "player") else return
     vm.host.greet(who, u64.wrap(e.long("player") ?? 0))
@@ -72,9 +76,52 @@ pub fn logging_in(vm: mut Vm, e: Happening, reply: mut Reply) {
             return
         }
     }
-    if not is_heard(mut vm, PLAYER_LOGIN_EVENT) {
-        return
+    let given = if e.is_cancelled { some(e.json("reason") ?? "\"\"") } else { none }
+    var refused = given.copy()
+    if is_heard(mut vm, PLAYER_CONNECTION_VALIDATE_LOGIN_EVENT) {
+        let client = e.text("address") ?? ""
+        let port = vm.host.port_with(u64.wrap(e.long("connection") ?? 0))
+        let connection = login_connection(mut vm, who, name, (client, peer), port, host, e.flag("transferred"))
+        refused = validated(mut vm, connection, refused)
     }
+    let is_old = is_heard(mut vm, PLAYER_LOGIN_EVENT)
+    if is_old {
+        refused = old_login(mut vm, who, name, host, (from, real), refused)
+    }
+    if refused == none and e.is_cancelled {
+        reply.cancelled = some(false)
+    }
+    if refused != none and refused != given {
+        reply.cancel()
+        reply.set_json("reason", refused)
+    }
+    // They never come in, so what the plugin holds is of somebody who's gone, unless they're here
+    // already and tried to come in twice.
+    if is_old and refused != none and not vm.host.is_online(who) {
+        let player = player_ref(mut vm, who)
+        forget(mut vm, player, none, 0)
+    }
+}
+
+// Paper's event for it, which has the connection and no player.
+fn validated(vm: mut Vm, connection: Ref, refused: String?) -> String? {
+    let event = new_event(mut vm, PLAYER_CONNECTION_VALIDATE_LOGIN_EVENT, connection)
+    let message = if refused == none { NULL } else { component(mut vm, refused) }
+    vm.put_r(event, 2, message)
+    _ = tell(mut vm, event)
+    let left = left_with(vm, connection)
+    let now = if left == NULL { vm.peek_r(event, 2) } else { left }
+    if now == message {
+        return refused.copy()
+    }
+    if now == NULL {
+        return none
+    }
+    let json = if let ok(j) = json_of(vm, now) { j } else { none }
+    return some(json ?? "\"\"")
+}
+
+fn old_login(vm: mut Vm, who: Uuid, name: String, host: String, addresses: (Ref, Ref), refused: String?) -> String? {
     let player = player_ref(mut vm, who)
     if vm.peek_r(player, 0) == NULL {
         let named = text_ref(mut vm, name)
@@ -86,10 +133,10 @@ pub fn logging_in(vm: mut Vm, e: Happening, reply: mut Reply) {
     let event = new_event(mut vm, PLAYER_LOGIN_EVENT, player)
     let shown_host = text_ref(mut vm, host)
     vm.put_r(event, 2, shown_host)
-    vm.put_r(event, 3, from)
-    vm.put_r(event, 4, real)
-    let given = e.json("reason") ?? "\"\""
-    let result = if not e.is_cancelled {
+    vm.put_r(event, 3, addresses.0)
+    vm.put_r(event, 4, addresses.1)
+    let given = refused.copy() ?? "\"\""
+    let result = if refused == none {
         "ALLOWED"
     } else if given.contains("multiplayer.disconnect.banned") {
         "KICK_BANNED"
@@ -102,25 +149,12 @@ pub fn logging_in(vm: mut Vm, e: Happening, reply: mut Reply) {
     }
     let was = known(mut vm, LOGIN_RESULT, result)
     vm.put_r(event, 5, was)
-    let message = component(mut vm, some(if e.is_cancelled { given.copy() } else { "\"\"" }))
+    let message = component(mut vm, some(given.copy()))
     vm.put_r(event, 6, message)
     _ = tell(mut vm, event)
     let allowed = known(mut vm, LOGIN_RESULT, "ALLOWED")
-    if let why = refusal(vm, event, 5, 6, allowed) {
-        reply.cancel()
-        if vm.peek_r(event, 6) != message {
-            reply.set_json("reason", some(why))
-        } else if not e.is_cancelled {
-            reply.set_json("reason", some("\"\""))
-        }
-        // They never come in, so what the plugin holds is of somebody who's gone, unless they're here
-        // already and tried to come in twice.
-        if not vm.host.is_online(who) {
-            forget(mut vm, player, none, 0)
-        }
-    } else if e.is_cancelled {
-        reply.cancelled = some(false)
-    }
+    let why = refusal(vm, event, 5, 6, allowed) else return none
+    return some(if vm.peek_r(event, 6) == message { given } else { why })
 }
 
 fn init_pre_login(vm: mut Vm, this: Ref, name: Ref, from: Ref, id: Ref) ! Thrown {

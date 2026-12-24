@@ -2,23 +2,29 @@
 // has done already it looks up in a frame, as `tools/jar2calcite/THREADS.md` has it.
 import code.{start}
 import jrt.base.{NULL, Ref, Thrown}
-import jrt.classes.{ASYNC_TURN, BUFFERED_READER, CRAFT_TASK, DATA_OUTPUT_STREAM, EXCEPTION, FUTURE_TASK, GSON_BUILDER, HASH_MAP, INPUT_STREAM_READER, JAVA_PLUGIN, JSON_ARRAY, JSON_OBJECT, MAP, OBJECT_ARRAY, PACKAGE, POOL_WORKER, STRING_ARRAY, THREAD, URI, URL}
+import jrt.classes.{ASYNC_TURN, BUFFERED_READER, CRAFT_TASK, DATA_OUTPUT_STREAM, EXCEPTION, FUTURE_TASK, GSON_BUILDER, HASH_MAP, INPUT_STREAM_READER, JAVA_PLUGIN, JSON_ARRAY, JSON_OBJECT, MAP, OBJECT_ARRAY, OPEN_OPTION_ARRAY, PACKAGE, POOL_WORKER, STRING_ARRAY, STRING_BUILDER, THREAD, URI, URL, ZOMBIE}
+import jrt.builder.{init_text}
 import jrt.gson
 import jrt.gson_objects
 import jrt.bukkit
 import jrt.connections
+import jrt.files
+import jrt.http_more
 import jrt.net
 import jrt.plugins
 import jrt.jobs
-import jrt.object.{box_bool, box_double, box_int, table_entries}
+import jrt.object.{box_bool, box_double, box_int, table_entries, text_of}
 import jrt.pools
 import jrt.scheduler
+import jrt.streams
 import jrt.streams_io
 import jrt.threads
+import jrt.times
 import jrt.vm.{CAUSE, MESSAGE, SUPPRESSED, Vm}
 import jrt.waits.{HttpAnswer, HttpFailure, HttpHeader, HttpResult}
 import jrt.charsets.{byte_array, new_byte_array}
 import jrt.web_answers
+import jrt.web_names
 
 const API: str = "https://api.modrinth.com/v2/project/GM9AuKjX/version?include_changelog=false&loaders=paper"
 const STATS: str = "https://bStats.org/api/v2/data/bukkit"
@@ -40,6 +46,9 @@ fn main() {
     rest_of_connections()
     requests()
     web_answers_come()
+    bodies()
+    told_of_itself()
+    refused_parts()
     json_reading()
     json_failures()
     json_values()
@@ -700,6 +709,189 @@ fn web_answers_come() {
     is(vm.host.done[0].copy(), "log INFO 201 Created text/plain text/plain [7, 255]", "the answer")
 }
 
+// Asks with the BodyHandler the task has for its message, and keeps the answer as its cause.
+fn ask_with(vm: mut Vm, task: Ref) ! Thrown {
+    let client = net.new_http_client(mut vm)
+    let address = vm.new_text(API)
+    let uri = try net.uri_create(mut vm, address)
+    let builder = try net.new_request_builder_for(mut vm, uri)
+    let request = try net.build_request(mut vm, builder)
+    let handler = vm.peek_r(task, MESSAGE)
+    let response = try net.send(mut vm, client, request, handler)
+    vm.put_r(task, CAUSE, response)
+}
+
+// The body a handler makes, as text, or what it throws.
+fn body_by(vm: mut Vm, handler: Ref) -> String {
+    let task = new_task(mut vm)
+    vm.put_r(task, MESSAGE, handler)
+    assert(not run_waiting(mut vm, task, ask_with)!, "it waits")
+    match run_waiting(mut vm, task, ask_with) {
+        ok(_) => {},
+        err(e) => return told(mut vm, e),
+    }
+    let body = net.response_body(vm, vm.peek_r(task, CAUSE))!
+    return if body == NULL { "null" } else { text_of(mut vm, body)! }
+}
+
+// The plugin's own handler: the body in capitals where the status is 200, and nothing otherwise.
+fn own_handler(vm: mut Vm, _handler: Ref, info: Ref) -> Ref ! Thrown {
+    if (try http_more.info_status(vm, info)) != 200 {
+        return http_more.handle_value(mut vm, NULL)
+    }
+    let headers = try http_more.info_headers(vm, info)
+    let name = vm.new_text("Content-Type")
+    let kind = try http_more.first_value(mut vm, headers, name)
+    assert((try text_of(mut vm, kind)) == "Optional[application/json]", "a handler sees the headers")
+    let upstream = net.handle_text(mut vm)
+    let f = vm.new_object(EXCEPTION)
+    return try http_more.mapping(mut vm, upstream, f)
+}
+
+fn capitals(vm: mut Vm, _f: Ref, x: Ref) -> Ref ! Thrown {
+    let upper = (try vm.text(x)).to_upper_root()
+    return vm.new_text(upper)
+}
+
+fn collected(vm: mut Vm, to: Ref, x: Ref) ! Thrown {
+    let had = vm.peek_r(to, MESSAGE)
+    let more = if (try text_of(mut vm, x)) == "Optional.empty" { "over" } else { "some, " }
+    let all = "{if had == NULL { String() } else { try vm.text(had) }}{more}"
+    let now = vm.new_text(all)
+    vm.put_r(to, MESSAGE, now)
+}
+
+fn bodies() {
+    var vm = start()
+    vm.host.web.insert(API, answer(200, "one\r\ntwo\n"))
+    let lines = http_more.handle_lines(mut vm)
+    let task = new_task(mut vm)
+    vm.put_r(task, MESSAGE, lines)
+    assert(not run_waiting(mut vm, task, ask_with)! and run_waiting(mut vm, task, ask_with)!, "an answer by its lines")
+    let stream = net.response_body(vm, vm.peek_r(task, CAUSE))!
+    let list = streams.to_list(mut vm, stream)!
+    is(text_of(mut vm, list)!, "[one, two]", "BodyHandlers.ofLines")
+
+    vm.host.web.insert(API, answer(200, "hello"))
+    let out = files.new_path(mut vm, "answer.txt")
+    let handler = http_more.handle_file(mut vm, out)!
+    is(body_by(mut vm, handler), "answer.txt", "BodyHandlers.ofFile gives its path")
+    let bytes = files.read_all_bytes(mut vm, out)!
+    assert(vm.array_length(bytes)! == 5, "and writes the body to it")
+    vm.host.web.insert(API, answer(200, "abc"))
+    is(body_by(mut vm, handler), "answer.txt", "again with a shorter one")
+    let longer = files.read_all_bytes(mut vm, out)!
+    assert(vm.array_length(longer)! == 5, "which leaves the end of the longer one, as Java's CREATE and WRITE do")
+
+    let folder = files.new_path(mut vm, ".")
+    let options = vm.new_array_of(OPEN_OPTION_ARRAY, [])
+    let download = http_more.handle_download(mut vm, folder, options)!
+    is(body_by(mut vm, download), "java.io.IOException: No filename in Content-Disposition", "a download without a name")
+    for (said, want) in [("attachment; filename=\"a/b\\\\plugin.jar\"", "./plugin.jar"), ("Attachment;filename=x.jar", "./x.jar")] {
+        vm.host.web.insert(API, HttpResult.Answered(HttpAnswer { status: 200, headers: [HttpHeader { name: "Content-Disposition", value: String(said) }], body: String("jar").to_bytes() }))
+        is(body_by(mut vm, download), String(want), "a download by its name")
+    }
+
+    vm.host.web.insert(API, answer(200, "hello"))
+    vm.hooks.handle_body = own_handler
+    vm.hooks.apply = capitals
+    let own_one = vm.new_object(EXCEPTION)
+    is(body_by(mut vm, own_one), "HELLO", "a handler of the plugin's own")
+    vm.host.web.insert(API, answer(404, "no"))
+    is(body_by(mut vm, own_one), "null", "which sees the status")
+
+    vm.host.web.insert(API, answer(200, "hello"))
+    vm.hooks.accept = collected
+    let sink = new_task(mut vm)
+    let given = http_more.handle_given(mut vm, sink)!
+    is(body_by(mut vm, given), "null", "BodyHandlers.ofByteArrayConsumer gives nothing")
+    is(text(vm, vm.peek_r(sink, MESSAGE)), "some, over", "and the consumer all of it, then that it's over")
+}
+
+// What a request here can't go by is refused as it's asked for.
+fn refused_parts() {
+    var vm = start()
+    let builder = net.new_client_builder(mut vm)
+    let direct = http_more.no_proxy(mut vm)
+    assert(http_more.builder_proxy(mut vm, builder, direct)! == builder, "NO_PROXY is what a client does anyway")
+    let usual = web_names.default_selector(mut vm)
+    assert(http_more.builder_proxy(mut vm, builder, usual)! == builder, "and so is the default one")
+    let address = vm.new_object(EXCEPTION)
+    let proxies = web_names.selector_of(mut vm, address)
+    if let err(e) = http_more.builder_proxy(mut vm, builder, proxies) {
+        is(told(mut vm, e), "java.lang.UnsupportedOperationException: Calcite can't send a request through a proxy yet", "a proxy")
+    } else {
+        panic("a proxy that nothing goes through")
+    }
+    let its_own = vm.new_object(EXCEPTION)
+    if let err(e) = http_more.builder_authenticator(mut vm, builder, its_own) {
+        assert(told(mut vm, e).starts_with("java.lang.UnsupportedOperationException: Calcite can't sign in"), "an Authenticator")
+    } else {
+        panic("an Authenticator that's never asked")
+    }
+    if let err(e) = http_more.builder_priority(mut vm, builder, 257) {
+        is(told(mut vm, e), "java.lang.IllegalArgumentException: invalid priority: 257", "a priority past the highest")
+    } else {
+        panic("a priority there isn't")
+    }
+}
+
+fn told_of_itself() {
+    var vm = start()
+    let builder = net.new_client_builder(mut vm)
+    let plain = net.build_client(mut vm, builder)!
+    let version = http_more.client_version(mut vm, plain)!
+    let follows = http_more.client_follows(mut vm, plain)!
+    let timeout = http_more.client_timeout(mut vm, plain)!
+    is("{text_of(mut vm, version)!} {text_of(mut vm, follows)!} {text_of(mut vm, timeout)!}", "HTTP_2 NEVER Optional.empty", "a client as it comes")
+    let second = times.duration_seconds(mut vm, 1)
+    _ = net.client_connect_timeout(mut vm, builder, second)!
+    let normal = net.redirect(mut vm, "NORMAL")
+    _ = net.client_follow(mut vm, builder, normal)!
+    let old = net.http_version(mut vm, "HTTP_1_1")
+    _ = net.client_wants_version(mut vm, builder, old)!
+    let set = net.build_client(mut vm, builder)!
+    let its_version = http_more.client_version(mut vm, set)!
+    let its_follows = http_more.client_follows(mut vm, set)!
+    let its_timeout = http_more.client_timeout(mut vm, set)!
+    is("{text_of(mut vm, its_version)!} {text_of(mut vm, its_follows)!} {text_of(mut vm, its_timeout)!}", "HTTP_1_1 NORMAL Optional[PT1S]", "and as it was built")
+
+    let address = vm.new_text(API)
+    let uri = net.uri_create(mut vm, address)!
+    let b = net.new_request_builder_for(mut vm, uri)!
+    _ = net.request_timeout(mut vm, b, second)!
+    for (name, value) in [("X-Two", "a"), ("x-two", "7"), ("Accept", "*/*")] {
+        let n = vm.new_text(String(name))
+        let v = vm.new_text(String(value))
+        _ = net.add_header(mut vm, b, n, v)!
+    }
+    let body = vm.new_text("hey")
+    let publisher = net.publish_text(mut vm, body)!
+    assert(http_more.content_length(vm, publisher)! == 3, "BodyPublisher.contentLength")
+    _ = net.method_post(mut vm, b, publisher)!
+    let request = net.build_request(mut vm, b)!
+    let waits = http_more.request_timeout(mut vm, request)!
+    let wants = http_more.request_version(mut vm, request)!
+    is("{text_of(mut vm, waits)!} {text_of(mut vm, wants)!}", "Optional[PT1S] Optional.empty", "a request's timeout and version")
+    let headers = net.request_headers(mut vm, request)!
+    let map = http_more.as_map(mut vm, headers)!
+    is(text_of(mut vm, map)!, "\{Accept=[*/*], X-Two=[a, 7]\}", "HttpHeaders.map")
+    let accept = vm.new_text("ACCEPT")
+    let found = http_more.first_value(mut vm, headers, accept)!
+    is(text_of(mut vm, found)!, "Optional[*/*]", "HttpHeaders.firstValue")
+    let none_there = vm.new_text("Date")
+    let missing = http_more.first_number(mut vm, headers, none_there)!
+    is(text_of(mut vm, missing)!, "OptionalLong.empty", "HttpHeaders.firstValueAsLong of none")
+    let two = vm.new_text("X-Two")
+    if let err(e) = http_more.first_number(mut vm, headers, two) {
+        is(told(mut vm, e), "java.lang.NumberFormatException: For input string: \"a\"", "and of what's no number")
+    } else {
+        panic("a number out of nothing")
+    }
+    let again = net.request_headers(mut vm, request)!
+    assert(http_more.headers_equal(mut vm, headers, again)! and http_more.headers_hash(vm, headers)! == http_more.headers_hash(vm, again)!, "headers that are equal")
+}
+
 /// What JsonParser makes of this, as its toString has it, or what it throws, less Gson's link.
 fn parsed(vm: mut Vm, json: str) -> String {
     let given = vm.new_text(String(json))
@@ -838,6 +1030,18 @@ fn json_writing() {
     let items = vm.new_list([yes, half, NULL])
     let out = gson_objects.to_json(mut vm, plain, items)!
     is(text(vm, out), "[true,0.5,null]", "a list of boxes is an array")
+    // Into whatever text can be appended to.
+    let into = vm.new_object(STRING_BUILDER)
+    let start_of_it = vm.new_text("so: ")
+    init_text(mut vm, into, start_of_it)!
+    gson_objects.to_json_writer(mut vm, plain, items, into)!
+    is(text(vm, into), "so: [true,0.5,null]", "a StringBuilder")
+    let zombie = vm.class_object(ZOMBIE)
+    if let err(x) = gson_objects.from_json_element(mut vm, plain, e, zombie) {
+        assert(told(mut vm, x).starts_with("com.google.gson.JsonIOException: Interfaces can't be instantiated!"), "a class of the server's that nobody can make")
+    } else {
+        panic("an interface was made")
+    }
     let other = vm.new_object(EXCEPTION)
     if let err(x) = gson_objects.to_json(mut vm, plain, other) {
         is(told(mut vm, x), "java.lang.NoSuchMethodError: Gson can't write a java.lang.Exception here", "a plugin's class says so")

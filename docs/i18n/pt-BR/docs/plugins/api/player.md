@@ -1230,6 +1230,46 @@ int32_t calcite_v1_players_known(uint64_t ctx, uint8_t* out_ptr, size_t out_cap)
 
 Resultado: `bytes`. Uma lista NBT de compostos com `uuid` e `seen`, quando foram salvos pela última vez, em milissegundos desde 1970.
 
+## player_advancement_read
+
+Até onde um jogador chegou em um progresso, contando o que esta chamada concedeu e retirou. `not_found` se nenhum tiver este ID.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 320 | 1.21 | server | nenhuma | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_player_advancement_read(uint64_t ctx, uint64_t player, const uint8_t* id_ptr, size_t id_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | O jogador. |
+| `id` | `str` | O ID do progresso. O espaço de nomes padrão é `minecraft`. |
+
+Resultado: `bytes`. Um composto NBT com `done` e `criteria`, um composto com os critérios obtidos, por nome, cada um com o momento em que foi obtido, em milissegundos desde 1970.
+
+## player_advancement_change
+
+Concede a um jogador um critério de um progresso, ou o retira. O último que um progresso exige o conclui, com as recompensas e a mensagem. `not_found` se nenhum progresso tiver este ID.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 321 | 1.21 | server | `world_write` | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_player_advancement_change(uint64_t ctx, uint64_t player, const uint8_t* id_ptr, size_t id_len, const uint8_t* criterion_ptr, size_t criterion_len, uint32_t grant, uint32_t* out);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | O jogador. |
+| `id` | `str` | O ID do progresso. O espaço de nomes padrão é `minecraft`. |
+| `criterion` | `str` | O nome do critério. |
+| `grant` | `bool` | Se deve ser concedido. |
+
+Resultado: `bool`. Se isso muda algo: falso para um critério que o progresso não tem, um que o jogador já tem, ou um que ele não tem ao ser retirado.
+
 ## player_select_slot
 
 Faz um jogador segurar outro espaço da barra rápida.

@@ -1230,6 +1230,46 @@ int32_t calcite_v1_players_known(uint64_t ctx, uint8_t* out_ptr, size_t out_cap)
 
 結果: `bytes`. `uuid` と、最後に保存された時刻を 1970 年からのミリ秒で示す `seen` を持つ compound の NBT リスト。
 
+## player_advancement_read
+
+プレイヤーが進捗をどこまで進めたか。この呼び出しで与えた分と取り消した分も反映されます。この ID の進捗がなければ `not_found` を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 320 | 1.21 | server | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_player_advancement_read(uint64_t ctx, uint64_t player, const uint8_t* id_ptr, size_t id_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | プレイヤー。 |
+| `id` | `str` | 進捗の ID。名前空間の既定値は `minecraft` です。 |
+
+結果: `bytes`. `done` と `criteria` を持つ NBT 複合タグ。`criteria` は満たした条件の名前ごとに、満たした時刻を 1970 年からのミリ秒で持つ複合タグです。
+
+## player_advancement_change
+
+プレイヤーに進捗の条件を 1 つ与えるか、取り消します。最後に必要な条件を与えると進捗が達成され、報酬とメッセージも伴います。この ID の進捗がなければ `not_found` を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 321 | 1.21 | server | `world_write` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_player_advancement_change(uint64_t ctx, uint64_t player, const uint8_t* id_ptr, size_t id_len, const uint8_t* criterion_ptr, size_t criterion_len, uint32_t grant, uint32_t* out);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | プレイヤー。 |
+| `id` | `str` | 進捗の ID。名前空間の既定値は `minecraft` です。 |
+| `criterion` | `str` | 条件の名前。 |
+| `grant` | `bool` | 与えるかどうか。 |
+
+結果: `bool`. 何かが変わるかどうか。進捗にない条件、すでに満たしている条件、取り消すときに満たしていない条件の場合は偽。
+
 ## player_select_slot
 
 プレイヤーにホットバーの別のスロットを持たせます。

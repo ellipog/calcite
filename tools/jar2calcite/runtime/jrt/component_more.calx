@@ -1,0 +1,643 @@
+module jrt.component_more
+
+import jrt.attributes.{attribute_key, attribute_ref, modifier_of, modifier_ref}
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.classes.{CRAFT_DAMAGE_TYPE, HASH_MAP, ILLEGAL_ARGUMENT_EXCEPTION, ITEM_USE_ANIMATION, NULL_POINTER_EXCEPTION, SWING_ANIMATION_ANIMATION, TRI_STATE}
+import jrt.component.{new_key}
+import jrt.component_classes.{builder_of, class_named, fields}
+import jrt.component_values.{add_tags, build, builder_named, field, fields_of, new_value, put_field, three, to_java, to_tag, value_tag}
+import jrt.entity_enums.{item_key}
+import jrt.entries.{entry_key}
+import jrt.enums_bukkit.{constant_name, constant_or_new, find_constant, known, whole_key}
+import jrt.equipment.{slot_group_name, slot_group_ref}
+import jrt.game.{elements, need}
+import jrt.item_types.{item_type}
+import jrt.items.{map_pairs}
+import jrt.lists.{unmodifiable_list}
+import jrt.maps.{unmodifiable_map}
+import jrt.meta_fields.{modifiers_in, modifiers_tag}
+import jrt.object.{new_table, table_put}
+import jrt.potions.{effect_type_key, effect_type_ref}
+import jrt.registry_keys.{set_tag, tag_set}
+import jrt.registry_things.{map_mark_ref, painting_ref, pot_pattern_ref, song_ref}
+import jrt.small_values.{effect_entry, new_filtered}
+import jrt.stack.{same_tag, whole}
+import jrt.variant_data.{variant_id, variant_ref}
+import jrt.vm.{Vm}
+import std.nbt.{Tag}
+
+// The values of Paper's data components that hold more than plain things: sets of a registry, other
+// values, what eating something does, songs, marks on a map, a book's pages. Their fields and the words
+// of their `//@` lines are as in `jrt.component_values`, with more kinds of things: `set:` and the
+// registry it's of, `variant:` and the component it's of, and `@` and the word of a value's class.
+
+/// What a tag of a kind is to a plugin, for all kinds there are.
+pub fn any_java(vm: mut Vm, kind: String, t: Tag) -> Ref ! Thrown {
+    if t == Tag.End {
+        return NULL
+    }
+    if kind.starts_with("@") {
+        return new_value(mut vm, class_named(kind[1..].copy()), t)
+    }
+    let (word, of) = kind.split_once(":") ?? (kind.copy(), String())
+    let id = whole(t.as_str() ?? "")
+    return match word {
+        "set" => try tag_set(mut vm, of, t),
+        "variant" => variant_ref(mut vm, of, id),
+        "song" => song_ref(mut vm, id),
+        "painting" => painting_ref(mut vm, id),
+        "pot_pattern" => pot_pattern_ref(mut vm, id),
+        "mark" => map_mark_ref(mut vm, id),
+        "damage_type" => constant_or_new(mut vm, CRAFT_DAMAGE_TYPE, id),
+        "item_type" => {
+            let held = field_text(t, "id") ?? t.as_str() ?? ""
+            item_type(mut vm, whole(held))
+        },
+        "eating" => find_constant(mut vm, ITEM_USE_ANIMATION, (t.as_str() ?? "").to_upper_root()),
+        "swing" => find_constant(mut vm, SWING_ANIMATION_ANIMATION, (t.as_str() ?? "").to_upper_root()),
+        "consumed" => new_value(mut vm, class_named(field_text(t, "type")?.trim_prefix("minecraft:").copy() ?? String()), t),
+        "stew" => {
+            let effect = effect_type_ref(mut vm, whole(field_text(t, "id") ?? ""))
+            effect_entry(mut vm, effect, i32.wrap(t.get("duration")?.as_int() ?? 160))
+        },
+        "page" => try filtered_ref(mut vm, "text", t),
+        "shown_page" => try filtered_ref(mut vm, "component", t),
+        "keys" => {
+            var keys: List<Ref> = []
+            if let List(all) = t {
+                for one in all {
+                    keys.push(try new_key(mut vm, one.as_str() ?? ""))
+                }
+            }
+            let list = vm.new_list(keys)
+            try unmodifiable_list(mut vm, list)
+        },
+        _ => try to_java(mut vm, kind, t),
+    }
+}
+
+/// What a plugin's object of a kind is to the server, for all kinds there are.
+pub fn any_tag(vm: mut Vm, kind: String, o: Ref) -> Tag ! Thrown {
+    try need(mut vm, o, "value cannot be null")
+    if kind.starts_with("@") {
+        return try value_tag(vm, o)
+    }
+    let (word, of) = kind.split_once(":") ?? (kind.copy(), String())
+    return match word {
+        "set" => try set_tag(mut vm, o),
+        "variant" => Tag.String(try variant_id(vm, of, o)),
+        "song" | "painting" | "pot_pattern" | "mark" => Tag.String(try entry_key(vm, o)),
+        "damage_type" => Tag.String(try item_key(vm, o)),
+        "item_type" => fields([("id", Tag.String(try entry_key(vm, o)))]),
+        "eating" | "swing" => Tag.String((try constant_name(vm, o)).to_lower_root()),
+        "consumed" => try value_tag(vm, o),
+        "stew" => {
+            let effect = try effect_type_key(vm, try vm.get_r(o, 0))
+            fields([("id", Tag.String(effect)), ("duration", Tag.Int(vm.peek_i(o, 0)))])
+        },
+        "page" => try filtered_tag(mut vm, "text", o),
+        "shown_page" => try filtered_tag(mut vm, "component", o),
+        // A page that's the same to everyone.
+        "raw" => fields([("raw", try to_tag(mut vm, "text", o))]),
+        "raw_shown" => fields([("raw", try to_tag(mut vm, "component", o))]),
+        "keys" => {
+            var ids: List<Tag> = []
+            for key in try elements(mut vm, o) {
+                ids.push(Tag.String(try whole_key(vm, key)))
+            }
+            Tag.List(ids)
+        },
+        _ => try to_tag(mut vm, kind, o),
+    }
+}
+
+fn field_text(t: Tag, name: str) -> String? {
+    return t.get(name)?.as_str()?.copy()
+}
+
+// A page or a title, which can have a filtered text beside the one its writer wrote.
+fn filtered_ref(vm: mut Vm, kind: str, t: Tag) -> Ref ! Thrown {
+    let raw = if let there = t.get("raw") { there.copy() } else { t.copy() }
+    let first = try to_java(mut vm, String(kind), raw)
+    let shown = try to_java(mut vm, String(kind), if let there = t.get("filtered") { there.copy() } else { Tag.End })
+    return new_filtered(mut vm, first, shown)
+}
+
+fn filtered_tag(vm: mut Vm, kind: str, o: Ref) -> Tag ! Thrown {
+    let first = try vm.get_r(o, 0)
+    let raw = try to_tag(mut vm, String(kind), first)
+    let shown = vm.peek_r(o, 1)
+    if shown == NULL {
+        return fields([("raw", raw)])
+    }
+    let filtered = try to_tag(mut vm, String(kind), shown)
+    return fields([("raw", raw), ("filtered", filtered)])
+}
+
+// Getters.
+
+//@ io/papermc/paper/datacomponent/item/BlocksAttacks.bypassedBy()Lio/papermc/paper/registry/set/RegistryKeySet; = bypassed_by set:damage_type
+//@ io/papermc/paper/datacomponent/item/blocksattacks/DamageReduction.type()Lio/papermc/paper/registry/set/RegistryKeySet; = type set:damage_type
+//@ io/papermc/paper/datacomponent/item/Consumable.animation()Lio/papermc/paper/datacomponent/item/consumable/ItemUseAnimation; = animation eating eat
+//@ io/papermc/paper/datacomponent/item/consumable/ConsumeEffect$RemoveStatusEffects.removeEffects()Lio/papermc/paper/registry/set/RegistryKeySet; = effects set:mob_effect
+//@ io/papermc/paper/datacomponent/item/DamageResistant.types()Lio/papermc/paper/registry/set/RegistryKeySet; = types set:damage_type
+//@ io/papermc/paper/datacomponent/item/Equippable.allowedEntities()Lio/papermc/paper/registry/set/RegistryKeySet; = allowed_entities set:entity_type
+//@ io/papermc/paper/datacomponent/item/ItemAttributeModifiers$Entry.attribute()Lorg/bukkit/attribute/Attribute; = type attribute
+//@ io/papermc/paper/datacomponent/item/JukeboxPlayable.jukeboxSong()Lorg/bukkit/JukeboxSong; = . song
+//@ io/papermc/paper/datacomponent/item/KineticWeapon.damageConditions()Lio/papermc/paper/datacomponent/item/KineticWeapon$Condition; = damage_conditions @Condition
+//@ io/papermc/paper/datacomponent/item/KineticWeapon.dismountConditions()Lio/papermc/paper/datacomponent/item/KineticWeapon$Condition; = dismount_conditions @Condition
+//@ io/papermc/paper/datacomponent/item/KineticWeapon.knockbackConditions()Lio/papermc/paper/datacomponent/item/KineticWeapon$Condition; = knockback_conditions @Condition
+//@ io/papermc/paper/datacomponent/item/MapDecorations$DecorationEntry.type()Lorg/bukkit/map/MapCursor$Type; = type mark
+//@ io/papermc/paper/datacomponent/item/MobVisibility.targetingEntityTypes()Lio/papermc/paper/registry/set/RegistryKeySet; = targeting_entity_types set:entity_type
+//@ io/papermc/paper/datacomponent/item/PotDecorations.back()Lorg/bukkit/inventory/ItemType; = back item_type
+//@ io/papermc/paper/datacomponent/item/PotDecorations.left()Lorg/bukkit/inventory/ItemType; = left item_type
+//@ io/papermc/paper/datacomponent/item/PotDecorations.right()Lorg/bukkit/inventory/ItemType; = right item_type
+//@ io/papermc/paper/datacomponent/item/PotDecorations.front()Lorg/bukkit/inventory/ItemType; = front item_type
+//@ io/papermc/paper/datacomponent/item/Repairable.types()Lio/papermc/paper/registry/set/RegistryKeySet; = items set:item
+//@ io/papermc/paper/datacomponent/item/SwingAnimation.type()Lio/papermc/paper/datacomponent/item/SwingAnimation$Animation; = type swing whack
+//@ io/papermc/paper/datacomponent/item/Tool$Rule.blocks()Lio/papermc/paper/registry/set/RegistryKeySet; = blocks set:block
+//@ io/papermc/paper/datacomponent/item/WrittenBookContent.title()Lio/papermc/paper/text/Filtered; = title page
+pub fn get_thing(vm: mut Vm, spec: str, this: Ref) -> Ref ! Thrown {
+    let (name, kind, otherwise) = three(spec)
+    let value = field(try fields_of(vm, this), name)
+    if kind == "attribute" {
+        return attribute_ref(mut vm, value.as_str() ?? "")
+    }
+    return try any_java(mut vm, kind, if value == Tag.End and otherwise != "" { Tag.String(otherwise) } else { value })
+}
+
+//@ io/papermc/paper/datacomponent/item/Consumable.consumeEffects()Ljava/util/List; = on_consume_effects consumed
+//@ io/papermc/paper/datacomponent/item/DeathProtection.deathEffects()Ljava/util/List; = death_effects consumed
+//@ io/papermc/paper/datacomponent/item/ItemAttributeModifiers.modifiers()Ljava/util/List; = . @Modifier
+//@ io/papermc/paper/datacomponent/item/SuspiciousStewEffects.effects()Ljava/util/List; = . stew
+//@ io/papermc/paper/datacomponent/item/Tool.rules()Ljava/util/List; = rules @Rule
+//@ io/papermc/paper/datacomponent/item/WritableBookContent.pages()Ljava/util/List; = pages page
+//@ io/papermc/paper/datacomponent/item/WrittenBookContent.pages()Ljava/util/List; = pages shown_page
+pub fn get_things(vm: mut Vm, spec: str, this: Ref) -> Ref ! Thrown {
+    let (name, kind, _) = three(spec)
+    let held = field(try fields_of(vm, this), name)
+    return try list_of(mut vm, kind, held)
+}
+
+fn list_of(vm: mut Vm, kind: String, t: Tag) -> Ref ! Thrown {
+    var out: List<Ref> = []
+    if let List(all) = t {
+        for one in all {
+            out.push(try any_java(mut vm, kind, one))
+        }
+    }
+    let list = vm.new_list(out)
+    return try unmodifiable_list(mut vm, list)
+}
+
+/// One that takes all damage from the front, where nothing's said.
+//@ io/papermc/paper/datacomponent/item/BlocksAttacks.damageReductions()Ljava/util/List;
+pub fn damage_reductions(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let said = field(try fields_of(vm, this), "damage_reductions")
+    return try list_of(mut vm, "@DamageReduction", if said == Tag.End { Tag.List([fields([("base", Tag.Float(0.0)), ("factor", Tag.Float(1.0))])]) } else { said })
+}
+
+/// As much as was blocked where nothing's said, once that's 1 or more.
+//@ io/papermc/paper/datacomponent/item/BlocksAttacks.itemDamage()Lio/papermc/paper/datacomponent/item/blocksattacks/ItemDamageFunction;
+pub fn item_damage(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let said = field(try fields_of(vm, this), "item_damage")
+    return try any_java(mut vm, "@ItemDamageFunction", if said == Tag.End { fields([("threshold", Tag.Float(1.0)), ("base", Tag.Float(0.0)), ("factor", Tag.Float(1.0))]) } else { said })
+}
+
+//@ io/papermc/paper/datacomponent/item/blocksattacks/ItemDamageFunction.damageToApply(F)I
+pub fn damage_to_apply(vm: Vm, this: Ref, dealt: f32) -> i32 ! Thrown {
+    let m = try fields_of(vm, this)
+    if dealt < number_in(m, "threshold") {
+        return 0
+    }
+    return i32.saturate((number_in(m, "base") + number_in(m, "factor") * dealt).floor())
+}
+
+fn number_in(m: LinkedMap<String, Tag>, name: String) -> f32 {
+    return f32.nearest(field(m, name).as_float() ?? 0.0)
+}
+
+//@ io/papermc/paper/datacomponent/item/MapDecorations$DecorationEntry.x()D = x
+//@ io/papermc/paper/datacomponent/item/MapDecorations$DecorationEntry.z()D = z
+pub fn mark_at(vm: Vm, name: str, this: Ref) -> f64 ! Thrown {
+    return field(try fields_of(vm, this), String(name)).as_float() ?? 0.0
+}
+
+/// Whether the rule says so at all is one of the three.
+//@ io/papermc/paper/datacomponent/item/Tool$Rule.correctForDrops()Lnet/kyori/adventure/util/TriState;
+pub fn rule_drops(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let said = field(try fields_of(vm, this), "correct_for_drops").as_bool()
+    return known(mut vm, TRI_STATE, if let yes = said { if yes { "TRUE" } else { "FALSE" } } else { "NOT_SET" })
+}
+
+// Builders.
+
+//@ io/papermc/paper/datacomponent/item/BlocksAttacks$Builder.bypassedBy(Lio/papermc/paper/registry/set/RegistryKeySet;)Lio/papermc/paper/datacomponent/item/BlocksAttacks$Builder; = bypassed_by set
+//@ io/papermc/paper/datacomponent/item/BlocksAttacks$Builder.itemDamage(Lio/papermc/paper/datacomponent/item/blocksattacks/ItemDamageFunction;)Lio/papermc/paper/datacomponent/item/BlocksAttacks$Builder; = item_damage @
+//@ io/papermc/paper/datacomponent/item/blocksattacks/DamageReduction$Builder.type(Lio/papermc/paper/registry/set/RegistryKeySet;)Lio/papermc/paper/datacomponent/item/blocksattacks/DamageReduction$Builder; = type set
+//@ io/papermc/paper/datacomponent/item/Consumable$Builder.animation(Lio/papermc/paper/datacomponent/item/consumable/ItemUseAnimation;)Lio/papermc/paper/datacomponent/item/Consumable$Builder; = animation eating
+//@ io/papermc/paper/datacomponent/item/Equippable$Builder.allowedEntities(Lio/papermc/paper/registry/set/RegistryKeySet;)Lio/papermc/paper/datacomponent/item/Equippable$Builder; = allowed_entities set
+//@ io/papermc/paper/datacomponent/item/JukeboxPlayable$Builder.jukeboxSong(Lorg/bukkit/JukeboxSong;)Lio/papermc/paper/datacomponent/item/JukeboxPlayable$Builder; = . song
+//@ io/papermc/paper/datacomponent/item/KineticWeapon$Builder.damageConditions(Lio/papermc/paper/datacomponent/item/KineticWeapon$Condition;)Lio/papermc/paper/datacomponent/item/KineticWeapon$Builder; = damage_conditions @
+//@ io/papermc/paper/datacomponent/item/KineticWeapon$Builder.dismountConditions(Lio/papermc/paper/datacomponent/item/KineticWeapon$Condition;)Lio/papermc/paper/datacomponent/item/KineticWeapon$Builder; = dismount_conditions @
+//@ io/papermc/paper/datacomponent/item/KineticWeapon$Builder.knockbackConditions(Lio/papermc/paper/datacomponent/item/KineticWeapon$Condition;)Lio/papermc/paper/datacomponent/item/KineticWeapon$Builder; = knockback_conditions @
+//@ io/papermc/paper/datacomponent/item/PotDecorations$Builder.back(Lorg/bukkit/inventory/ItemType;)Lio/papermc/paper/datacomponent/item/PotDecorations$Builder; = back item_type
+//@ io/papermc/paper/datacomponent/item/PotDecorations$Builder.left(Lorg/bukkit/inventory/ItemType;)Lio/papermc/paper/datacomponent/item/PotDecorations$Builder; = left item_type
+//@ io/papermc/paper/datacomponent/item/PotDecorations$Builder.right(Lorg/bukkit/inventory/ItemType;)Lio/papermc/paper/datacomponent/item/PotDecorations$Builder; = right item_type
+//@ io/papermc/paper/datacomponent/item/PotDecorations$Builder.front(Lorg/bukkit/inventory/ItemType;)Lio/papermc/paper/datacomponent/item/PotDecorations$Builder; = front item_type
+//@ io/papermc/paper/datacomponent/item/SwingAnimation$Builder.type(Lio/papermc/paper/datacomponent/item/SwingAnimation$Animation;)Lio/papermc/paper/datacomponent/item/SwingAnimation$Builder; = type swing
+//@ io/papermc/paper/datacomponent/item/TooltipDisplay$Builder.hiddenComponents(Lio/papermc/paper/registry/set/RegistryKeySet;)Lio/papermc/paper/datacomponent/item/TooltipDisplay$Builder; = hidden_components listed
+//@ io/papermc/paper/datacomponent/item/WrittenBookContent$Builder.title(Ljava/lang/String;)Lio/papermc/paper/datacomponent/item/WrittenBookContent$Builder; = title raw
+//@ io/papermc/paper/datacomponent/item/WrittenBookContent$Builder.filteredTitle(Lio/papermc/paper/text/Filtered;)Lio/papermc/paper/datacomponent/item/WrittenBookContent$Builder; = title page
+pub fn set_thing(vm: mut Vm, spec: str, this: Ref, to: Ref) -> Ref ! Thrown {
+    let (name, kind, _) = three(spec)
+    var tag = Tag.End
+    if kind == "listed" {
+        // The server has a list here where others have one by itself or a tag's name.
+        var ids: List<Tag> = []
+        for key in try elements(mut vm, to) {
+            let plain = try vm.get_r(key, 0)
+            ids.push(Tag.String(try whole_key(vm, plain)))
+        }
+        tag = Tag.List(ids)
+    } else if to != NULL {
+        tag = try any_tag(mut vm, kind, to)
+    }
+    try put_field(mut vm, this, name, tag)
+    return this
+}
+
+//@ io/papermc/paper/datacomponent/item/BlocksAttacks$Builder.addDamageReduction(Lio/papermc/paper/datacomponent/item/blocksattacks/DamageReduction;)Lio/papermc/paper/datacomponent/item/BlocksAttacks$Builder; = damage_reductions @
+//@ io/papermc/paper/datacomponent/item/Consumable$Builder.addEffect(Lio/papermc/paper/datacomponent/item/consumable/ConsumeEffect;)Lio/papermc/paper/datacomponent/item/Consumable$Builder; = on_consume_effects @
+//@ io/papermc/paper/datacomponent/item/DeathProtection$Builder.addEffect(Lio/papermc/paper/datacomponent/item/consumable/ConsumeEffect;)Lio/papermc/paper/datacomponent/item/DeathProtection$Builder; = death_effects @
+//@ io/papermc/paper/datacomponent/item/SuspiciousStewEffects$Builder.add(Lio/papermc/paper/potion/SuspiciousEffectEntry;)Lio/papermc/paper/datacomponent/item/SuspiciousStewEffects$Builder; = . stew
+//@ io/papermc/paper/datacomponent/item/Tool$Builder.addRule(Lio/papermc/paper/datacomponent/item/Tool$Rule;)Lio/papermc/paper/datacomponent/item/Tool$Builder; = rules @
+//@ io/papermc/paper/datacomponent/item/WritableBookContent$Builder.addPage(Ljava/lang/String;)Lio/papermc/paper/datacomponent/item/WritableBookContent$Builder; = pages raw
+//@ io/papermc/paper/datacomponent/item/WritableBookContent$Builder.addFilteredPage(Lio/papermc/paper/text/Filtered;)Lio/papermc/paper/datacomponent/item/WritableBookContent$Builder; = pages page
+//@ io/papermc/paper/datacomponent/item/WrittenBookContent$Builder.addPage(Lnet/kyori/adventure/text/ComponentLike;)Lio/papermc/paper/datacomponent/item/WrittenBookContent$Builder; = pages raw_shown
+//@ io/papermc/paper/datacomponent/item/WrittenBookContent$Builder.addFilteredPage(Lio/papermc/paper/text/Filtered;)Lio/papermc/paper/datacomponent/item/WrittenBookContent$Builder; = pages shown_page
+pub fn add_thing(vm: mut Vm, spec: str, this: Ref, one: Ref) -> Ref ! Thrown {
+    let (name, kind, _) = three(spec)
+    let tag = try any_tag(mut vm, kind, one)
+    try add_tags(mut vm, this, name, [tag])
+    return this
+}
+
+//@ io/papermc/paper/datacomponent/item/Consumable$Builder.addEffects(Ljava/util/List;)Lio/papermc/paper/datacomponent/item/Consumable$Builder; = on_consume_effects @
+//@ io/papermc/paper/datacomponent/item/DeathProtection$Builder.addEffects(Ljava/util/List;)Lio/papermc/paper/datacomponent/item/DeathProtection$Builder; = death_effects @
+//@ io/papermc/paper/datacomponent/item/SuspiciousStewEffects$Builder.addAll(Ljava/util/Collection;)Lio/papermc/paper/datacomponent/item/SuspiciousStewEffects$Builder; = . stew
+//@ io/papermc/paper/datacomponent/item/Tool$Builder.addRules(Ljava/util/Collection;)Lio/papermc/paper/datacomponent/item/Tool$Builder; = rules @
+//@ io/papermc/paper/datacomponent/item/WritableBookContent$Builder.addPages(Ljava/util/List;)Lio/papermc/paper/datacomponent/item/WritableBookContent$Builder; = pages raw
+//@ io/papermc/paper/datacomponent/item/WritableBookContent$Builder.addFilteredPages(Ljava/util/List;)Lio/papermc/paper/datacomponent/item/WritableBookContent$Builder; = pages page
+//@ io/papermc/paper/datacomponent/item/WrittenBookContent$Builder.addPages(Ljava/util/List;)Lio/papermc/paper/datacomponent/item/WrittenBookContent$Builder; = pages raw_shown
+//@ io/papermc/paper/datacomponent/item/WrittenBookContent$Builder.addFilteredPages(Ljava/util/List;)Lio/papermc/paper/datacomponent/item/WrittenBookContent$Builder; = pages shown_page
+pub fn add_things(vm: mut Vm, spec: str, this: Ref, more: Ref) -> Ref ! Thrown {
+    let (name, kind, _) = three(spec)
+    try add_each(mut vm, this, name, kind, more)
+    return this
+}
+
+fn add_each(vm: mut Vm, this: Ref, name: String, kind: String, more: Ref) ! Thrown {
+    try need(mut vm, more, "values cannot be null")
+    var tags: List<Tag> = []
+    for one in try elements(mut vm, more) {
+        tags.push(try any_tag(mut vm, kind, one))
+    }
+    try add_tags(mut vm, this, name, tags)
+}
+
+/// All of them at once, in the place of those there were.
+//@ io/papermc/paper/datacomponent/item/BlocksAttacks$Builder.damageReductions(Ljava/util/List;)Lio/papermc/paper/datacomponent/item/BlocksAttacks$Builder; = damage_reductions @
+//@ io/papermc/paper/datacomponent/item/Consumable$Builder.effects(Ljava/util/List;)Lio/papermc/paper/datacomponent/item/Consumable$Builder; = on_consume_effects @
+pub fn set_things(vm: mut Vm, spec: str, this: Ref, all: Ref) -> Ref ! Thrown {
+    let (name, _, _) = three(spec)
+    try put_field(mut vm, this, name, Tag.List([]))
+    return try add_things(mut vm, spec, this, all)
+}
+
+/// A value's builder with all that's in it, to go on from there.
+//@ io/papermc/paper/datacomponent/BuildableDataComponent.toBuilder()Lio/papermc/paper/datacomponent/DataComponentBuilder;
+pub fn to_builder(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let value = try value_tag(vm, this)
+    let class = builder_of(vm.class_at(this)) else fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "nothing builds it")
+    return new_value(mut vm, class, value)
+}
+
+// Values made in one go.
+
+fn made(vm: mut Vm, word: String, all: List<(str, Tag)>) -> Ref {
+    return new_value(mut vm, class_named(word), fields(all))
+}
+
+//@ io/papermc/paper/datacomponent/item/DamageResistant.damageResistant(Lio/papermc/paper/registry/set/RegistryKeySet;)Lio/papermc/paper/datacomponent/item/DamageResistant; = DamageResistant types
+//@ io/papermc/paper/datacomponent/item/Repairable.repairable(Lio/papermc/paper/registry/set/RegistryKeySet;)Lio/papermc/paper/datacomponent/item/Repairable; = Repairable items
+pub fn of_set(vm: mut Vm, spec: str, set: Ref) -> Ref ! Thrown {
+    let (word, name, _) = three(spec)
+    let tag = try set_tag(mut vm, set)
+    var m: LinkedMap<String, Tag> = LinkedMap()
+    m.insert(name, tag)
+    return new_value(mut vm, class_named(word), Tag.Compound(m))
+}
+
+//@ io/papermc/paper/datacomponent/item/DeathProtection.deathProtection(Ljava/util/List;)Lio/papermc/paper/datacomponent/item/DeathProtection; = DeathProtection death_effects @
+//@ io/papermc/paper/datacomponent/item/SuspiciousStewEffects.suspiciousStewEffects(Ljava/util/Collection;)Lio/papermc/paper/datacomponent/item/SuspiciousStewEffects; = SuspiciousStewEffects . stew
+pub fn of_things(vm: mut Vm, spec: str, all: Ref) -> Ref ! Thrown {
+    let (word, name, kind) = three(spec)
+    let builder = builder_named(mut vm, word)
+    try add_each(mut vm, builder, name, kind, all)
+    return try build(mut vm, builder)
+}
+
+//@ io/papermc/paper/datacomponent/item/MobVisibility.mobVisibility(Lio/papermc/paper/registry/set/RegistryKeySet;F)Lio/papermc/paper/datacomponent/item/MobVisibility;
+pub fn of_visibility(vm: mut Vm, set: Ref, visibility: f32) -> Ref ! Thrown {
+    if not (visibility >= 0.0 and visibility <= 10.0) {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "visibility must be between 0 and 10, was {visibility}")
+    }
+    let types = try set_tag(mut vm, set)
+    return made(mut vm, "MobVisibility", [("targeting_entity_types", types), ("visibility", Tag.Float(visibility))])
+}
+
+//@ io/papermc/paper/datacomponent/item/VillagerFood.villagerFood(I)Lio/papermc/paper/datacomponent/item/VillagerFood;
+pub fn of_nutrition(vm: mut Vm, nutrition: i32) -> Ref ! Thrown {
+    if nutrition <= 0 {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "nutrition must be positive, was {nutrition}")
+    }
+    return made(mut vm, "VillagerFood", [("nutrition", Tag.Int(nutrition))])
+}
+
+//@ io/papermc/paper/datacomponent/item/SulfurCubeContent.sulfurCubeContent(Lorg/bukkit/inventory/ItemStack;)Lio/papermc/paper/datacomponent/item/SulfurCubeContent;
+pub fn of_absorbed(vm: mut Vm, item: Ref) -> Ref ! Thrown {
+    let tag = try to_tag(mut vm, "item", item)
+    if tag == Tag.End {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "the item cannot be empty")
+    }
+    return new_value(mut vm, class_named("SulfurCubeContent"), tag)
+}
+
+//@ io/papermc/paper/datacomponent/item/PotDecorations.potDecorations(Lorg/bukkit/inventory/ItemType;Lorg/bukkit/inventory/ItemType;Lorg/bukkit/inventory/ItemType;Lorg/bukkit/inventory/ItemType;)Lio/papermc/paper/datacomponent/item/PotDecorations;
+pub fn of_sides(vm: mut Vm, back: Ref, left: Ref, right: Ref, front: Ref) -> Ref ! Thrown {
+    let builder = builder_named(mut vm, "PotDecorations")
+    _ = try set_thing(mut vm, "back item_type", builder, back)
+    _ = try set_thing(mut vm, "left item_type", builder, left)
+    _ = try set_thing(mut vm, "right item_type", builder, right)
+    _ = try set_thing(mut vm, "front item_type", builder, front)
+    return try build(mut vm, builder)
+}
+
+//@ io/papermc/paper/datacomponent/item/JukeboxPlayable.jukeboxPlayable(Lorg/bukkit/JukeboxSong;)Lio/papermc/paper/datacomponent/item/JukeboxPlayable$Builder;
+pub fn of_song(vm: mut Vm, song: Ref) -> Ref ! Thrown {
+    let builder = builder_named(mut vm, "JukeboxPlayable")
+    return try set_thing(mut vm, ". song", builder, song)
+}
+
+//@ io/papermc/paper/datacomponent/item/KineticWeapon.condition(IFF)Lio/papermc/paper/datacomponent/item/KineticWeapon$Condition;
+pub fn of_condition(vm: mut Vm, ticks: i32, speed: f32, relative: f32) -> Ref {
+    return made(mut vm, "Condition", [("max_duration_ticks", Tag.Int(ticks)), ("min_speed", Tag.Float(speed)), ("min_relative_speed", Tag.Float(relative))])
+}
+
+/// `speed` is null where the rule says nothing of it, and so is one of the three for the drops.
+//@ io/papermc/paper/datacomponent/item/Tool.rule(Lio/papermc/paper/registry/set/RegistryKeySet;Ljava/lang/Float;Lnet/kyori/adventure/util/TriState;)Lio/papermc/paper/datacomponent/item/Tool$Rule;
+pub fn of_rule(vm: mut Vm, blocks: Ref, speed: Ref, drops: Ref) -> Ref ! Thrown {
+    var all: List<(str, Tag)> = [("blocks", try set_tag(mut vm, blocks))]
+    if speed != NULL {
+        all.push(("speed", Tag.Float(vm.peek_f(speed, 0))))
+    }
+    match try constant_name(vm, drops) {
+        "TRUE" => all.push(("correct_for_drops", Tag.Byte(1))),
+        "FALSE" => all.push(("correct_for_drops", Tag.Byte(0))),
+        _ => {},
+    }
+    return made(mut vm, "Rule", all)
+}
+
+// What eating something does.
+
+//@ io/papermc/paper/datacomponent/item/consumable/ConsumeEffect.teleportRandomlyEffect(F)Lio/papermc/paper/datacomponent/item/consumable/ConsumeEffect$TeleportRandomly;
+pub fn of_teleport(vm: mut Vm, diameter: f32) -> Ref {
+    return of_teleport_as(mut vm, diameter, true)
+}
+
+//@ io/papermc/paper/datacomponent/item/consumable/ConsumeEffect.teleportRandomlyEffect(FZ)Lio/papermc/paper/datacomponent/item/consumable/ConsumeEffect$TeleportRandomly;
+pub fn of_teleport_as(vm: mut Vm, diameter: f32, with_direction: bool) -> Ref {
+    return consumed(mut vm, "teleport_randomly", [("diameter", Tag.Float(diameter)), ("directional_particles", Tag.Byte(if with_direction { 1 } else { 0 }))])
+}
+
+fn consumed(vm: mut Vm, kind: str, more: List<(str, Tag)>) -> Ref {
+    var all: List<(str, Tag)> = [("type", Tag.String("minecraft:{kind}"))]
+    for (name, value) in more {
+        all.push((name, value.copy()))
+    }
+    return made(mut vm, String(kind), all)
+}
+
+//@ io/papermc/paper/datacomponent/item/consumable/ConsumeEffect.removeEffects(Lio/papermc/paper/registry/set/RegistryKeySet;)Lio/papermc/paper/datacomponent/item/consumable/ConsumeEffect$RemoveStatusEffects;
+pub fn of_cure(vm: mut Vm, effects: Ref) -> Ref ! Thrown {
+    let set = try set_tag(mut vm, effects)
+    return consumed(mut vm, "remove_effects", [("effects", set)])
+}
+
+//@ io/papermc/paper/datacomponent/item/consumable/ConsumeEffect.playSoundConsumeEffect(Lorg/bukkit/Sound;)Lio/papermc/paper/datacomponent/item/consumable/ConsumeEffect$PlaySound;
+pub fn of_sound(vm: mut Vm, sound: Ref) -> Ref ! Thrown {
+    let id = try to_tag(mut vm, "sound", sound)
+    return consumed(mut vm, "play_sound", [("sound", id)])
+}
+
+//@ io/papermc/paper/datacomponent/item/consumable/ConsumeEffect.clearAllStatusEffects()Lio/papermc/paper/datacomponent/item/consumable/ConsumeEffect$ClearAllStatusEffects;
+pub fn of_clearing(vm: mut Vm) -> Ref {
+    return consumed(mut vm, "clear_all_effects", [])
+}
+
+//@ io/papermc/paper/datacomponent/item/consumable/ConsumeEffect.applyStatusEffects(Ljava/util/List;F)Lio/papermc/paper/datacomponent/item/consumable/ConsumeEffect$ApplyStatusEffects;
+pub fn of_effects(vm: mut Vm, effects: Ref, probability: f32) -> Ref ! Thrown {
+    try need(mut vm, effects, "effects cannot be null")
+    var all: List<Tag> = []
+    for one in try elements(mut vm, effects) {
+        all.push(try to_tag(mut vm, "effect", one))
+    }
+    return consumed(mut vm, "apply_effects", [("effects", Tag.List(all)), ("probability", Tag.Float(probability))])
+}
+
+// Marks on a map, by a name for each.
+
+//@ io/papermc/paper/datacomponent/item/MapDecorations.decorationEntry(Lorg/bukkit/map/MapCursor$Type;DDF)Lio/papermc/paper/datacomponent/item/MapDecorations$DecorationEntry;
+pub fn of_mark(vm: mut Vm, kind: Ref, x: f64, z: f64, rotation: f32) -> Ref ! Thrown {
+    try need(mut vm, kind, "type cannot be null")
+    let id = try entry_key(vm, kind)
+    return made(mut vm, "Mark", [("type", Tag.String(id)), ("x", Tag.Double(x)), ("z", Tag.Double(z)), ("rotation", Tag.Float(rotation))])
+}
+
+//@ io/papermc/paper/datacomponent/item/MapDecorations.decoration(Ljava/lang/String;)Lio/papermc/paper/datacomponent/item/MapDecorations$DecorationEntry;
+pub fn get_mark(vm: mut Vm, this: Ref, name: Ref) -> Ref ! Thrown {
+    let id = try vm.text(name)
+    let mark = field(try fields_of(vm, this), id)
+    return try any_java(mut vm, "@Mark", mark)
+}
+
+//@ io/papermc/paper/datacomponent/item/MapDecorations.decorations()Ljava/util/Map;
+pub fn get_marks(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let map = new_table(mut vm, HASH_MAP, true)
+    for (name, one) in try fields_of(vm, this) {
+        let id = vm.new_text(name.copy())
+        let mark = try any_java(mut vm, "@Mark", one)
+        _ = try table_put(mut vm, map, id, mark)
+    }
+    return try unmodifiable_map(mut vm, map)
+}
+
+//@ io/papermc/paper/datacomponent/item/MapDecorations$Builder.put(Ljava/lang/String;Lio/papermc/paper/datacomponent/item/MapDecorations$DecorationEntry;)Lio/papermc/paper/datacomponent/item/MapDecorations$Builder;
+pub fn put_mark(vm: mut Vm, this: Ref, name: Ref, mark: Ref) -> Ref ! Thrown {
+    let id = try vm.text(name)
+    let tag = try value_tag(vm, mark)
+    try put_field(mut vm, this, id, tag)
+    return this
+}
+
+//@ io/papermc/paper/datacomponent/item/MapDecorations$Builder.putAll(Ljava/util/Map;)Lio/papermc/paper/datacomponent/item/MapDecorations$Builder;
+pub fn put_marks(vm: mut Vm, this: Ref, all: Ref) -> Ref ! Thrown {
+    for (name, mark) in try map_pairs(mut vm, all) {
+        _ = try put_mark(mut vm, this, name, mark)
+    }
+    return this
+}
+
+//@ io/papermc/paper/datacomponent/item/MapDecorations.mapDecorations(Ljava/util/Map;)Lio/papermc/paper/datacomponent/item/MapDecorations;
+pub fn of_marks(vm: mut Vm, all: Ref) -> Ref ! Thrown {
+    let builder = builder_named(mut vm, "MapDecorations")
+    _ = try put_marks(mut vm, builder, all)
+    return try build(mut vm, builder)
+}
+
+// Signs and books.
+
+//@ io/papermc/paper/datacomponent/item/SignText.signText(Ljava/util/List;)Lio/papermc/paper/datacomponent/item/SignText;
+pub fn of_lines(vm: mut Vm, lines: Ref) -> Ref ! Thrown {
+    let builder = builder_named(mut vm, "SignText")
+    _ = try set_lines(mut vm, builder, lines)
+    return try build(mut vm, builder)
+}
+
+/// A sign has four lines, and those that aren't given are empty.
+//@ io/papermc/paper/datacomponent/item/SignText$Builder.lines(Ljava/util/List;)Lio/papermc/paper/datacomponent/item/SignText$Builder;
+pub fn set_lines(vm: mut Vm, this: Ref, lines: Ref) -> Ref ! Thrown {
+    try need(mut vm, lines, "lines cannot be null")
+    var all: List<Tag> = []
+    for line in try elements(mut vm, lines) {
+        all.push(try to_tag(mut vm, "component", line))
+    }
+    if all.len() > 4 {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "a sign has 4 lines, not {all.len()}")
+    }
+    while all.len() < 4 {
+        all.push(Tag.String(""))
+    }
+    try put_field(mut vm, this, "messages", Tag.List(all))
+    return this
+}
+
+//@ io/papermc/paper/datacomponent/item/SignText$Builder.line(ILnet/kyori/adventure/text/ComponentLike;)Lio/papermc/paper/datacomponent/item/SignText$Builder;
+pub fn set_line(vm: mut Vm, this: Ref, at: i32, line: Ref) -> Ref ! Thrown {
+    let List(there) = field(try fields_of(vm, this), "messages") else return this
+    if at < 0 or usize.wrap(at) >= there.len() {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "a sign has the lines 0 to 3, not {at}")
+    }
+    var all = there.copy()
+    all[usize.wrap(at)] = try to_tag(mut vm, "component", line)
+    try put_field(mut vm, this, "messages", Tag.List(all))
+    return this
+}
+
+//@ io/papermc/paper/datacomponent/item/WrittenBookContent.writtenBookContent(Ljava/lang/String;Ljava/lang/String;)Lio/papermc/paper/datacomponent/item/WrittenBookContent$Builder; = raw
+//@ io/papermc/paper/datacomponent/item/WrittenBookContent.writtenBookContent(Lio/papermc/paper/text/Filtered;Ljava/lang/String;)Lio/papermc/paper/datacomponent/item/WrittenBookContent$Builder; = page
+pub fn of_book(vm: mut Vm, kind: str, title: Ref, author: Ref) -> Ref ! Thrown {
+    let builder = builder_named(mut vm, "WrittenBookContent")
+    let shown = try any_tag(mut vm, String(kind), title)
+    let writer = try to_tag(mut vm, "text", author)
+    try put_field(mut vm, builder, "title", shown)
+    try put_field(mut vm, builder, "author", writer)
+    return builder
+}
+
+// Attribute modifiers.
+
+//@ io/papermc/paper/datacomponent/item/attribute/AttributeModifierDisplay.reset()Lio/papermc/paper/datacomponent/item/attribute/AttributeModifierDisplay$Default; = default
+//@ io/papermc/paper/datacomponent/item/attribute/AttributeModifierDisplay.hidden()Lio/papermc/paper/datacomponent/item/attribute/AttributeModifierDisplay$Hidden; = hidden
+pub fn of_display(vm: mut Vm, kind: str) -> Ref {
+    return made(mut vm, String(kind), [("type", Tag.String(String(kind)))])
+}
+
+//@ io/papermc/paper/datacomponent/item/attribute/AttributeModifierDisplay.override(Lnet/kyori/adventure/text/ComponentLike;)Lio/papermc/paper/datacomponent/item/attribute/AttributeModifierDisplay$OverrideText;
+pub fn of_override(vm: mut Vm, text: Ref) -> Ref ! Thrown {
+    let shown = try to_tag(mut vm, "component", text)
+    return made(mut vm, "override", [("type", Tag.String("override")), ("value", shown)])
+}
+
+//@ io/papermc/paper/datacomponent/item/ItemAttributeModifiers$Entry.modifier()Lorg/bukkit/attribute/AttributeModifier;
+pub fn entry_modifier(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let all = modifiers_in(some(Tag.List([try value_tag(vm, this)])))
+    return modifier_ref(mut vm, all[0].1)
+}
+
+//@ io/papermc/paper/datacomponent/item/ItemAttributeModifiers$Entry.getGroup()Lorg/bukkit/inventory/EquipmentSlotGroup;
+pub fn entry_group(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let group = field(try fields_of(vm, this), "slot").as_str() ?? "any"
+    return slot_group_ref(mut vm, group)
+}
+
+//@ io/papermc/paper/datacomponent/item/ItemAttributeModifiers$Entry.display()Lio/papermc/paper/datacomponent/item/attribute/AttributeModifierDisplay;
+pub fn entry_display(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let said = field(try fields_of(vm, this), "display")
+    if said == Tag.End {
+        return of_display(mut vm, "default")
+    }
+    return new_value(mut vm, class_named(field_text(said, "type") ?? String()), said)
+}
+
+fn add_entry(vm: mut Vm, this: Ref, attribute: Ref, modifier: Ref, group: String?, display: Ref) -> Ref ! Thrown {
+    if attribute == NULL or modifier == NULL {
+        fail vm.raise(NULL_POINTER_EXCEPTION, "an attribute and a modifier are needed")
+    }
+    let of = try attribute_key(vm, attribute)
+    var its = try modifier_of(vm, modifier)
+    if let slot = group {
+        its.slot = slot.copy()
+    }
+    let there = try value_tag(vm, this)
+    for (had, one) in modifiers_in(some(there)) {
+        if had == of and one.id == its.id {
+            fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Cannot add 2 modifiers with identical keys on the same attribute (modifier {its.id} for attribute {of})")
+        }
+    }
+    let List(all) = modifiers_tag([(of, its)]) else return this
+    let Compound(m) = all[0] else return this
+    var entry = m.copy()
+    if display != NULL {
+        let shown = try value_tag(vm, display)
+        if not same_tag(shown, fields([("type", Tag.String("default"))])) {
+            entry.insert("display", shown)
+        }
+    }
+    try add_tags(mut vm, this, ".", [Tag.Compound(entry)])
+    return this
+}
+
+//@ io/papermc/paper/datacomponent/item/ItemAttributeModifiers$Builder.addModifier(Lorg/bukkit/attribute/Attribute;Lorg/bukkit/attribute/AttributeModifier;)Lio/papermc/paper/datacomponent/item/ItemAttributeModifiers$Builder;
+pub fn add_modifier(vm: mut Vm, this: Ref, attribute: Ref, modifier: Ref) -> Ref ! Thrown {
+    return try add_entry(mut vm, this, attribute, modifier, none, NULL)
+}
+
+//@ io/papermc/paper/datacomponent/item/ItemAttributeModifiers$Builder.addModifier(Lorg/bukkit/attribute/Attribute;Lorg/bukkit/attribute/AttributeModifier;Lorg/bukkit/inventory/EquipmentSlotGroup;)Lio/papermc/paper/datacomponent/item/ItemAttributeModifiers$Builder;
+pub fn add_modifier_for(vm: mut Vm, this: Ref, attribute: Ref, modifier: Ref, group: Ref) -> Ref ! Thrown {
+    let slot = try slot_group_name(vm, group)
+    return try add_entry(mut vm, this, attribute, modifier, some(slot), NULL)
+}
+
+//@ io/papermc/paper/datacomponent/item/ItemAttributeModifiers$Builder.addModifier(Lorg/bukkit/attribute/Attribute;Lorg/bukkit/attribute/AttributeModifier;Lio/papermc/paper/datacomponent/item/attribute/AttributeModifierDisplay;)Lio/papermc/paper/datacomponent/item/ItemAttributeModifiers$Builder;
+pub fn add_modifier_shown(vm: mut Vm, this: Ref, attribute: Ref, modifier: Ref, display: Ref) -> Ref ! Thrown {
+    return try add_entry(mut vm, this, attribute, modifier, none, display)
+}
+
+//@ io/papermc/paper/datacomponent/item/ItemAttributeModifiers$Builder.addModifier(Lorg/bukkit/attribute/Attribute;Lorg/bukkit/attribute/AttributeModifier;Lorg/bukkit/inventory/EquipmentSlotGroup;Lio/papermc/paper/datacomponent/item/attribute/AttributeModifierDisplay;)Lio/papermc/paper/datacomponent/item/ItemAttributeModifiers$Builder;
+pub fn add_modifier_shown_for(vm: mut Vm, this: Ref, attribute: Ref, modifier: Ref, group: Ref, display: Ref) -> Ref ! Thrown {
+    let slot = try slot_group_name(vm, group)
+    return try add_entry(mut vm, this, attribute, modifier, some(slot), display)
+}
