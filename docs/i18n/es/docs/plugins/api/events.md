@@ -402,6 +402,7 @@ Una entidad está a punto de entrar en su mundo. Cancelar lo impide, y quitarla 
 | `spawner` | `block_pos` | no | El generador o el generador de desafío del que sale, cuando es un bloque. Lo envían los servidores desde la 1.21. Opcional. |
 | `thrower` | [`handle:player`](README.md#handles) | no | El jugador que lo lanza, para lo que se lanza desde un objeto: una bola de nieve, un huevo, una perla de ender, una poción, un frasco con experiencia, una carga de viento, un tridente o un cohete de fuegos artificiales. `hand` y `stack` son entonces los suyos. Lo envían los servidores desde la 1.21. Opcional. |
 | `spends` | `bool` | sí | Si lanzarlo gasta uno de `stack`. Lo envían los servidores desde la 1.21. Opcional. |
+| `gone` | `nbt` | no | Lo que nombra el evento y ya no está, como una bola de nieve que dio en algo o una TNT que estalló. Una lista de compounds: los handles `entity` y `world`, y `body`, sus datos guardados con `id` y `UUID`. Lo envían los servidores desde la 1.21. Opcional. |
 
 ## entity_remove
 
@@ -436,6 +437,7 @@ Un jugador o una criatura está a punto de recibir daño. Si lo cancelas, es com
 | `direct` | [`handle:entity`](README.md#handles) | no | Lo que le dio, si no es `attacker`, como la flecha. Lo envían los servidores desde la 1.21. Opcional. |
 | `amount` | `f32` | sí | El daño antes del escudo y la armadura. Durante el enfriamiento de daño es solo lo que supera al golpe anterior. Finito y como mínimo 0. |
 | `knockback` | `f64` | sí | La intensidad del empujón que acompaña al daño. Finita y como mínimo 0. |
+| `gone` | `nbt` | no | Lo que nombra el evento y ya no está, como una bola de nieve que dio en algo o una TNT que estalló. Una lista de compounds: los handles `entity` y `world`, y `body`, sus datos guardados con `id` y `UUID`. Lo envían los servidores desde la 1.21. Opcional. |
 
 ## entity_death
 
@@ -529,6 +531,8 @@ Una explosión está a punto de romper bloques y dañar entidades. Cancelarla lo
 | `actor` | `nbt` | no | Quien la provocó, como compuesto con el `uuid` en cuatro enteros, si el servidor lo sabe. Lo envían los servidores desde la 1.11. Opcional. |
 | `entity` | [`handle:entity`](README.md#handles) | no | La entidad que explotó, si sigue en el mundo. La dinamita encendida y los cristales del End ya no están entonces. Lo envían los servidores desde la 1.21. Opcional. |
 | `uuid` | `str` | no | El UUID de la entidad que explotó, siga o no, si el servidor lo sabe. Lo envían los servidores desde la 1.21. Opcional. |
+| `fire` | `bool` | sí | Si deja fuego donde rompe bloques. Lo envían los servidores desde la 1.21. Opcional. |
+| `gone` | `nbt` | no | Lo que nombra el evento y ya no está, como una bola de nieve que dio en algo o una TNT que estalló. Una lista de compounds: los handles `entity` y `world`, y `body`, sus datos guardados con `id` y `UUID`. Lo envían los servidores desde la 1.21. Opcional. |
 
 ## entity_target
 
@@ -1310,6 +1314,7 @@ Una explosión ha dañado y empujado lo que alcanzó y está a punto de romper b
 | `entity` | [`handle:entity`](README.md#handles) | no | La entidad que explotó, si sigue en el mundo. Opcional. |
 | `uuid` | `str` | no | El UUID de la entidad que explotó, siga o no, si el servidor lo sabe. Opcional. |
 | `actor` | `nbt` | no | Quien la provocó, como compuesto con el `uuid` en cuatro enteros, si el servidor lo sabe. Opcional. |
+| `gone` | `nbt` | no | Lo que nombra el evento y ya no está, como una bola de nieve que dio en algo o una TNT que estalló. Una lista de compounds: los handles `entity` y `world`, y `body`, sus datos guardados con `id` y `UUID`. Opcional. |
 
 ## entity_change_block
 
@@ -1388,6 +1393,7 @@ Una criatura o un jugador ha empezado a arder, antes de que el fuego haga nada. 
 | `seconds` | `f32` | sí | Durante cuánto tiempo, antes de que su armadura lo acorte. |
 | `by` | [`handle:entity`](README.md#handles) | no | La entidad que lo causó, como un zombi en llamas, una flecha o un rayo. Opcional. |
 | `why` | `str` | no | `entity`, `fire`, `lava` o `sun`. |
+| `gone` | `nbt` | no | Lo que nombra el evento y ya no está, como una bola de nieve que dio en algo o una TNT que estalló. Una lista de compounds: los handles `entity` y `world`, y `body`, sus datos guardados con `id` y `UUID`. Opcional. |
 
 ## player_fish
 
@@ -1497,6 +1503,7 @@ Una barca o una vagoneta está a punto de recibir daño de un ataque, un proyect
 | `direct` | [`handle:entity`](README.md#handles) | no | Lo que le dio, si no es `attacker`, como la flecha. Opcional. |
 | `amount` | `f32` | sí | El daño. Un cambio no cuenta si `breaks` es verdadero. |
 | `breaks` | `bool` | no | Si está a punto de romperse. |
+| `gone` | `nbt` | no | Lo que nombra el evento y ya no está, como una bola de nieve que dio en algo o una TNT que estalló. Una lista de compounds: los handles `entity` y `world`, y `body`, sus datos guardados con `id` y `UUID`. Opcional. |
 
 ## hanging_break
 
@@ -1514,6 +1521,7 @@ Un cuadro, un marco, el nudo de una correa o un cojín está a punto de romperse
 | `direct` | [`handle:entity`](README.md#handles) | no | Lo que le dio, si no es `by`, como la flecha. Opcional. |
 | `source` | [`handle:registry_entry`](README.md#handles) | no | El tipo de daño, si recibe daño. Opcional. |
 | `item` | `bool` | no | Si solo cae el objeto del marco y el marco se queda. |
+| `gone` | `nbt` | no | Lo que nombra el evento y ya no está, como una bola de nieve que dio en algo o una TNT que estalló. Una lista de compounds: los handles `entity` y `world`, y `body`, sus datos guardados con `id` y `UUID`. Opcional. |
 
 ## entity_air
 
@@ -1588,6 +1596,7 @@ Un golpe o una explosión está a punto de empujar a una criatura o a un jugador
 | `why` | `str` | no | `hurt` para el empujón que da cualquier golpe, `attack` para el que añade correr o un encantamiento, `sweep`, `shield`, `projectile` para el propio de una flecha, o `explosion`. |
 | `strength` | `f64` | no | Su fuerza, antes de la resistencia. |
 | `push` | `vec3` | sí | Lo que añade a su movimiento, en bloques por tick. |
+| `gone` | `nbt` | no | Lo que nombra el evento y ya no está, como una bola de nieve que dio en algo o una TNT que estalló. Una lista de compounds: los handles `entity` y `world`, y `body`, sus datos guardados con `id` y `UUID`. Opcional. |
 
 ## client_payload
 
@@ -1782,6 +1791,7 @@ Una poción arrojada se rompió, antes de que le haga nada a nadie. Cancelar evi
 | `put_out` | [`list:handle:entity`](README.md#handles) | sí | Quienes arden y su agua apaga. Opcional. |
 | `refreshed` | [`list:handle:entity`](README.md#handles) | sí | Los ajolotes a los que su agua da aire. Opcional. |
 | `cloud` | [`handle:entity`](README.md#handles) | no | La nube que deja una poción persistente. Aún no está en el mundo, y un manejador puede cambiarla. Opcional. |
+| `gone` | `nbt` | no | Lo que nombra el evento y ya no está, como una bola de nieve que dio en algo o una TNT que estalló. Una lista de compounds: los handles `entity` y `world`, y `body`, sus datos guardados con `id` y `UUID`. Opcional. |
 
 ## entity_breed
 
@@ -2187,6 +2197,7 @@ Un frasco con experiencia se rompió y está a punto de dar su experiencia.
 | `face` | [`enum:Face`](types.md#face) | no | La cara de ese bloque. Opcional. |
 | `xp` | `i32` | sí | La experiencia, 0 si no da nada. |
 | `shows` | `bool` | sí | Si se ve y se oye su salpicadura. |
+| `gone` | `nbt` | no | Lo que nombra el evento y ya no está, como una bola de nieve que dio en algo o una TNT que estalló. Una lista de compounds: los handles `entity` y `world`, y `body`, sus datos guardados con `id` y `UUID`. Opcional. |
 
 ## item_merge
 

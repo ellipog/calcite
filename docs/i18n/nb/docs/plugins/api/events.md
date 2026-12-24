@@ -402,6 +402,7 @@ En entitet er i ferd med å komme inn i verdenen sin. Avbryter du, slipper den i
 | `spawner` | `block_pos` | nei | Spawneren eller prøvespawneren den kommer fra, når det er en blokk. Sendes av verter fra 1.21. Valgfritt. |
 | `thrower` | [`handle:player`](README.md#handles) | nei | Spilleren som kaster den, for det som kastes fra en gjenstand: en snøball, et egg, en enderperle, en eliksir, en erfaringsflaske, en vindladning, en trefork eller en fyrverkerirakett. `hand` og `stack` er da deres. Sendes av verter fra 1.21. Valgfritt. |
 | `spends` | `bool` | ja | Om kastet bruker opp én av `stack`. Sendes av verter fra 1.21. Valgfritt. |
+| `gone` | `nbt` | nei | Det hendelsen nevner som er borte allerede, som en snøball som traff eller TNT som gikk av. En liste med compounds: handlene `entity` og `world`, og `body`, de lagrede dataene med `id` og `UUID`. Sendes av verter fra 1.21. Valgfritt. |
 
 ## entity_remove
 
@@ -436,6 +437,7 @@ En spiller eller en mob er i ferd med å bli skadet. Avbryter du, er det som om 
 | `direct` | [`handle:entity`](README.md#handles) | nei | Det som traff, når det ikke er `attacker`, for eksempel pilen. Sendes av verter fra 1.21. Valgfritt. |
 | `amount` | `f32` | ja | Skaden før skjold og rustning. I ventetiden mellom skader er det bare det som overstiger forrige treff. Et endelig tall på minst 0. |
 | `knockback` | `f64` | ja | Styrken på skyvet som følger med skaden. Et endelig tall på minst 0. |
+| `gone` | `nbt` | nei | Det hendelsen nevner som er borte allerede, som en snøball som traff eller TNT som gikk av. En liste med compounds: handlene `entity` og `world`, og `body`, de lagrede dataene med `id` og `UUID`. Sendes av verter fra 1.21. Valgfritt. |
 
 ## entity_death
 
@@ -529,6 +531,8 @@ En eksplosjon skal ødelegge blokker og skade entiteter. Avbrytes den, stoppes a
 | `actor` | `nbt` | nei | Den som utløste den, som et compound med `uuid` i fire heltall, når serveren vet det. Sendes av verter fra 1.11. Valgfritt. |
 | `entity` | [`handle:entity`](README.md#handles) | nei | Entiteten som eksploderte, hvis den fortsatt er i verdenen. Tent TNT og enderkrystaller er borte da. Sendes av verter fra 1.21. Valgfritt. |
 | `uuid` | `str` | nei | UUID-en til entiteten som eksploderte, borte eller ikke, når serveren vet den. Sendes av verter fra 1.21. Valgfritt. |
+| `fire` | `bool` | ja | Om den etterlater ild der den ødelegger blokker. Sendes av verter fra 1.21. Valgfritt. |
+| `gone` | `nbt` | nei | Det hendelsen nevner som er borte allerede, som en snøball som traff eller TNT som gikk av. En liste med compounds: handlene `entity` og `world`, og `body`, de lagrede dataene med `id` og `UUID`. Sendes av verter fra 1.21. Valgfritt. |
 
 ## entity_target
 
@@ -1310,6 +1314,7 @@ En eksplosjon har skadet og skjøvet det den nådde, og skal til å ødelegge bl
 | `entity` | [`handle:entity`](README.md#handles) | nei | Entiteten som eksploderte, hvis den fortsatt er i verdenen. Valgfritt. |
 | `uuid` | `str` | nei | UUID-en til entiteten som eksploderte, borte eller ikke, når serveren vet den. Valgfritt. |
 | `actor` | `nbt` | nei | Den som utløste den, som et compound med `uuid` i fire heltall, når serveren vet det. Valgfritt. |
+| `gone` | `nbt` | nei | Det hendelsen nevner som er borte allerede, som en snøball som traff eller TNT som gikk av. En liste med compounds: handlene `entity` og `world`, og `body`, de lagrede dataene med `id` og `UUID`. Valgfritt. |
 
 ## entity_change_block
 
@@ -1388,6 +1393,7 @@ En mob eller en spiller har tatt fyr, før det begynner å brenne. Avbryter du, 
 | `seconds` | `f32` | ja | Hvor lenge, før rustningen gjør det kortere. |
 | `by` | [`handle:entity`](README.md#handles) | nei | Entiteten som gjorde det, for eksempel en brennende zombie, en pil eller et lyn. Valgfritt. |
 | `why` | `str` | nei | `entity`, `fire`, `lava` eller `sun`. |
+| `gone` | `nbt` | nei | Det hendelsen nevner som er borte allerede, som en snøball som traff eller TNT som gikk av. En liste med compounds: handlene `entity` og `world`, og `body`, de lagrede dataene med `id` og `UUID`. Valgfritt. |
 
 ## player_fish
 
@@ -1497,6 +1503,7 @@ En båt eller en gruvevogn skal til å bli skadet av et angrep, et prosjektil el
 | `direct` | [`handle:entity`](README.md#handles) | nei | Det som traff, når det ikke er `attacker`, for eksempel pilen. Valgfritt. |
 | `amount` | `f32` | ja | Skaden. Endres den når `breaks` er sant, har det ingen virkning. |
 | `breaks` | `bool` | nei | Om den skal til å gå i stykker. |
+| `gone` | `nbt` | nei | Det hendelsen nevner som er borte allerede, som en snøball som traff eller TNT som gikk av. En liste med compounds: handlene `entity` og `world`, og `body`, de lagrede dataene med `id` og `UUID`. Valgfritt. |
 
 ## hanging_break
 
@@ -1514,6 +1521,7 @@ Et maleri, en ramme, en knute på et bånd eller en pute skal til å gå i stykk
 | `direct` | [`handle:entity`](README.md#handles) | nei | Det som traff, når det ikke er `by`, for eksempel pilen. Valgfritt. |
 | `source` | [`handle:registry_entry`](README.md#handles) | nei | Skadetypen, når det blir skadet. Valgfritt. |
 | `item` | `bool` | nei | Om bare gjenstanden i en ramme slås ut, og rammen blir. |
+| `gone` | `nbt` | nei | Det hendelsen nevner som er borte allerede, som en snøball som traff eller TNT som gikk av. En liste med compounds: handlene `entity` og `world`, og `body`, de lagrede dataene med `id` og `UUID`. Valgfritt. |
 
 ## entity_air
 
@@ -1588,6 +1596,7 @@ Et treff eller en eksplosjon skal til å dytte en mob eller en spiller. Avbryter
 | `why` | `str` | nei | `hurt` for dyttet ethvert treff gir, `attack` for det en spurt eller en fortryllelse legger til, `sweep`, `shield`, `projectile` for en pils eget, eller `explosion`. |
 | `strength` | `f64` | nei | Hvor kraftig det er, før motstanden deres. |
 | `push` | `vec3` | ja | Det som legges til bevegelsen deres, i blokker per tick. |
+| `gone` | `nbt` | nei | Det hendelsen nevner som er borte allerede, som en snøball som traff eller TNT som gikk av. En liste med compounds: handlene `entity` og `world`, og `body`, de lagrede dataene med `id` og `UUID`. Valgfritt. |
 
 ## client_payload
 
@@ -1782,6 +1791,7 @@ En kastet eliksir gikk i stykker, før den gjør noe med noen. Avbryter du, virk
 | `put_out` | [`list:handle:entity`](README.md#handles) | ja | De som brenner og slukkes av vannet. Valgfritt. |
 | `refreshed` | [`list:handle:entity`](README.md#handles) | ja | Aksolotlene som får luft av vannet. Valgfritt. |
 | `cloud` | [`handle:entity`](README.md#handles) | nei | Skyen en dvelende eliksir etterlater. Den er ikke i verdenen ennå, og en håndterer kan endre den. Valgfritt. |
+| `gone` | `nbt` | nei | Det hendelsen nevner som er borte allerede, som en snøball som traff eller TNT som gikk av. En liste med compounds: handlene `entity` og `world`, og `body`, de lagrede dataene med `id` og `UUID`. Valgfritt. |
 
 ## entity_breed
 
@@ -2187,6 +2197,7 @@ En erfaringsflaske gikk i stykker og skal til å gi erfaringen sin.
 | `face` | [`enum:Face`](types.md#face) | nei | Siden av den blokken. Valgfritt. |
 | `xp` | `i32` | ja | Erfaringen, 0 for ingen. |
 | `shows` | `bool` | ja | Om spruten synes og høres. |
+| `gone` | `nbt` | nei | Det hendelsen nevner som er borte allerede, som en snøball som traff eller TNT som gikk av. En liste med compounds: handlene `entity` og `world`, og `body`, de lagrede dataene med `id` og `UUID`. Valgfritt. |
 
 ## item_merge
 

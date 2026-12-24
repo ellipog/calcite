@@ -462,13 +462,13 @@ Un `"block_break"` no se puede cancelar una vez que las recompensas de progresos
 
 | Evento | Cancelable | Campos |
 | --- | --- | --- |
-| `"entity_spawn"` | sí | `entity`, `reason`, `why`?, `kind`?, `world`?, `at`?, `placer`?, `on`?, `face`?, `hand`?, `stack`?, `made_of`?, `dropper`?, `bolt`?, `spawner`?, `thrower`?, `spends`*? |
+| `"entity_spawn"` | sí | `entity`, `reason`, `why`?, `kind`?, `world`?, `at`?, `placer`?, `on`?, `face`?, `hand`?, `stack`?, `made_of`?, `dropper`?, `bolt`?, `spawner`?, `thrower`?, `spends`*?, `gone`? |
 | `"entity_add"` | no | `entity`, `world` |
 | `"entity_shear"` | sí | `player`, `entity`, `item`, `hand` |
 | `"entity_shoot"` | sí | `entity`, `projectile`, `world`, `weapon`, `ammo`, `hand`, `force` |
 | `"entity_change_block"` | sí | `entity`, `world`, `pos`, `from`, `state` |
 | `"entity_remove"` | no | `entity`, `reason`, `why`?, `body`?, `world`?, `at`? |
-| `"entity_damage"` | sí | `entity`, `source`, `attacker`?, `direct`?, `amount`*, `knockback`* |
+| `"entity_damage"` | sí | `entity`, `source`, `attacker`?, `direct`?, `amount`*, `knockback`*, `gone`? |
 | `"entity_death"` | no | `entity`, `killer`?, `weapon`?, `drops`*, `xp`*, `source`?, `attacker`?, `direct`? |
 | `"entity_heal"` | sí | `entity`, `amount`*, `reason` |
 | `"effect_apply"` | sí | `entity`, `effect`, `duration`*, `amplifier`*, `cause`, `instant`, `player`?, `potion`?, `source_uuid`?, `flags`*, `current_duration`?, `current_amplifier`?, `current_flags`?, `cloud_uuid`? |
@@ -479,35 +479,37 @@ Un `"block_break"` no se puede cancelar una vez que las recompensas de progresos
 | `"player_equipment_changed"` | no | `player`, `revision`, `initial`, `before`, `after`, `unavailable`? |
 | `"falling_block_land"` | no | `entity`, `world`, `pos`, `state`, `dropped` |
 | `"projectile_hit"` | sí | `projectile`, `entity`?, `pos`? |
-| `"explosion"` | sí | `world`, `center`, `power`*, `blocks`*, `entities`, `cause`?, `source`?, `actor`?, `entity`?, `uuid`? |
-| `"explosion_blocks"` | sí | `world`, `center`, `power`, `blocks`*, `effect`, `yield`*, `source`, `entity`?, `uuid`?, `actor`? |
+| `"explosion"` | sí | `world`, `center`, `power`*, `blocks`*, `entities`, `cause`?, `source`?, `actor`?, `entity`?, `uuid`?, `fire`*?, `gone`? |
+| `"explosion_blocks"` | sí | `world`, `center`, `power`, `blocks`*, `effect`, `yield`*, `source`, `entity`?, `uuid`?, `actor`?, `gone`? |
 | `"entity_target"` | sí | `entity`, `target`*?, `was`?, `why`? |
-| `"entity_combust"` | sí | `entity`, `seconds`*, `by`?, `why` |
+| `"entity_combust"` | sí | `entity`, `seconds`*, `by`?, `why`, `gone`? |
 | `"entity_interact"` | sí | `entity`, `world`, `pos`, `how` |
 | `"entity_mount"` | sí | `entity`, `vehicle`, `on`, `asked` |
-| `"vehicle_damage"` | sí | `entity`, `source`, `attacker`?, `direct`?, `amount`*, `breaks` |
+| `"vehicle_damage"` | sí | `entity`, `source`, `attacker`?, `direct`?, `amount`*, `breaks`, `gone`? |
 | `"vehicle_move"` | no | `entity`, `world`, `from`, `to`, `from_yaw`, `from_pitch`, `yaw`, `pitch` |
-| `"hanging_break"` | sí | `entity`, `cause`, `by`?, `direct`?, `source`?, `item` |
+| `"hanging_break"` | sí | `entity`, `cause`, `by`?, `direct`?, `source`?, `item`, `gone`? |
 | `"entity_leash"` | sí | `entity`, `holder`?, `player`?, `hand`?, `why` |
 | `"entity_tame"` | sí | `entity`, `owner` |
 | `"creeper_charge"` | sí | `entity`, `bolt`? |
-| `"entity_knockback"` | sí | `entity`, `by`?, `direct`?, `source`?, `why`, `strength`, `push`* |
+| `"entity_knockback"` | sí | `entity`, `by`?, `direct`?, `source`?, `why`, `strength`, `push`*, `gone`? |
 | `"item_despawn"` | sí | `entity`, `at` |
 | `"item_merge"` | sí | `entity`, `target` |
-| `"potion_splash"` | sí | `entity`, `world`, `at`, `hit`?, `pos`?, `face`?, `lingering`, `targets`*, `strengths`*, `hurt`*?, `put_out`*?, `refreshed`*?, `cloud`? |
+| `"potion_splash"` | sí | `entity`, `world`, `at`, `hit`?, `pos`?, `face`?, `lingering`, `targets`*, `strengths`*, `hurt`*?, `put_out`*?, `refreshed`*?, `cloud`?, `gone`? |
 | `"entity_breed"` | sí | `entity`, `mother`, `father`, `breeder`?, `xp`* |
 | `"player_totem"` | no | `player`, `hand`?, `saves`* |
 | `"slime_split"` | sí | `body`, `world`, `count`* |
 | `"stand_swap"` | sí | `player`, `entity`, `hand`, `slot`, `held`?, `has`? |
 | `"entity_air"` | sí | `entity`, `had`, `air`* |
 | `"merchant_offer"` | sí | `entity`, `offer`* |
-| `"xp_bottle"` | no | `entity`, `hit`?, `pos`?, `face`?, `xp`*, `shows`* |
+| `"xp_bottle"` | no | `entity`, `hit`?, `pos`?, `face`?, `xp`*, `shows`*, `gone`? |
 | `"cloud_apply"` | sí | `entity`, `targets`* |
 | `"entity_moved"` | sí | `entity`, `world`, `from`, `to_world`*, `to`* |
 | `"portal_touch"` | sí | `entity`, `world`, `pos`, `kind` |
 | `"portal_use"` | sí | `entity`, `from`, `to`*, `kind`?, `at`*?, `search_radius`*?, `creates`*?, `creation_radius`*? |
 
 `"entity_add"`, `"entity_remove"`, `"vehicle_move"` y `"portal_touch"` se disparan al acabar el tick, por lo que ocurrió en él. La entidad de `"entity_remove"` ya no está entonces, así que lee `body`. A diferencia de `"entity_spawn"`, `"entity_add"` también se dispara para lo que se carga con su chunk o viene de otra dimensión.
+
+Lo que hizo el daño puede no estar ya cuando un evento lo nombra: una bola de nieve que dio en algo, una poción que se rompió, una TNT que estalló. Entonces las llamadas no encuentran nada para su handle, así que lee en `gone` lo que era.
 
 `"entity_air"`, `"vehicle_move"`, `"portal_touch"` y `"player_exhaustion"` pueden dispararse en cada tick por cada entidad a la que afectan. Haz que estos manejadores sean rápidos.
 

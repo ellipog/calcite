@@ -462,13 +462,13 @@ En `"block_break"` kan inte avbrytas när framstegsbelöningarna som den utlöse
 
 | Händelse | Kan avbrytas | Fält |
 | --- | --- | --- |
-| `"entity_spawn"` | ja | `entity`, `reason`, `why`?, `kind`?, `world`?, `at`?, `placer`?, `on`?, `face`?, `hand`?, `stack`?, `made_of`?, `dropper`?, `bolt`?, `spawner`?, `thrower`?, `spends`*? |
+| `"entity_spawn"` | ja | `entity`, `reason`, `why`?, `kind`?, `world`?, `at`?, `placer`?, `on`?, `face`?, `hand`?, `stack`?, `made_of`?, `dropper`?, `bolt`?, `spawner`?, `thrower`?, `spends`*?, `gone`? |
 | `"entity_add"` | nej | `entity`, `world` |
 | `"entity_shear"` | ja | `player`, `entity`, `item`, `hand` |
 | `"entity_shoot"` | ja | `entity`, `projectile`, `world`, `weapon`, `ammo`, `hand`, `force` |
 | `"entity_change_block"` | ja | `entity`, `world`, `pos`, `from`, `state` |
 | `"entity_remove"` | nej | `entity`, `reason`, `why`?, `body`?, `world`?, `at`? |
-| `"entity_damage"` | ja | `entity`, `source`, `attacker`?, `direct`?, `amount`*, `knockback`* |
+| `"entity_damage"` | ja | `entity`, `source`, `attacker`?, `direct`?, `amount`*, `knockback`*, `gone`? |
 | `"entity_death"` | nej | `entity`, `killer`?, `weapon`?, `drops`*, `xp`*, `source`?, `attacker`?, `direct`? |
 | `"entity_heal"` | ja | `entity`, `amount`*, `reason` |
 | `"effect_apply"` | ja | `entity`, `effect`, `duration`*, `amplifier`*, `cause`, `instant`, `player`?, `potion`?, `source_uuid`?, `flags`*, `current_duration`?, `current_amplifier`?, `current_flags`?, `cloud_uuid`? |
@@ -479,35 +479,37 @@ En `"block_break"` kan inte avbrytas när framstegsbelöningarna som den utlöse
 | `"player_equipment_changed"` | nej | `player`, `revision`, `initial`, `before`, `after`, `unavailable`? |
 | `"falling_block_land"` | nej | `entity`, `world`, `pos`, `state`, `dropped` |
 | `"projectile_hit"` | ja | `projectile`, `entity`?, `pos`? |
-| `"explosion"` | ja | `world`, `center`, `power`*, `blocks`*, `entities`, `cause`?, `source`?, `actor`?, `entity`?, `uuid`? |
-| `"explosion_blocks"` | ja | `world`, `center`, `power`, `blocks`*, `effect`, `yield`*, `source`, `entity`?, `uuid`?, `actor`? |
+| `"explosion"` | ja | `world`, `center`, `power`*, `blocks`*, `entities`, `cause`?, `source`?, `actor`?, `entity`?, `uuid`?, `fire`*?, `gone`? |
+| `"explosion_blocks"` | ja | `world`, `center`, `power`, `blocks`*, `effect`, `yield`*, `source`, `entity`?, `uuid`?, `actor`?, `gone`? |
 | `"entity_target"` | ja | `entity`, `target`*?, `was`?, `why`? |
-| `"entity_combust"` | ja | `entity`, `seconds`*, `by`?, `why` |
+| `"entity_combust"` | ja | `entity`, `seconds`*, `by`?, `why`, `gone`? |
 | `"entity_interact"` | ja | `entity`, `world`, `pos`, `how` |
 | `"entity_mount"` | ja | `entity`, `vehicle`, `on`, `asked` |
-| `"vehicle_damage"` | ja | `entity`, `source`, `attacker`?, `direct`?, `amount`*, `breaks` |
+| `"vehicle_damage"` | ja | `entity`, `source`, `attacker`?, `direct`?, `amount`*, `breaks`, `gone`? |
 | `"vehicle_move"` | nej | `entity`, `world`, `from`, `to`, `from_yaw`, `from_pitch`, `yaw`, `pitch` |
-| `"hanging_break"` | ja | `entity`, `cause`, `by`?, `direct`?, `source`?, `item` |
+| `"hanging_break"` | ja | `entity`, `cause`, `by`?, `direct`?, `source`?, `item`, `gone`? |
 | `"entity_leash"` | ja | `entity`, `holder`?, `player`?, `hand`?, `why` |
 | `"entity_tame"` | ja | `entity`, `owner` |
 | `"creeper_charge"` | ja | `entity`, `bolt`? |
-| `"entity_knockback"` | ja | `entity`, `by`?, `direct`?, `source`?, `why`, `strength`, `push`* |
+| `"entity_knockback"` | ja | `entity`, `by`?, `direct`?, `source`?, `why`, `strength`, `push`*, `gone`? |
 | `"item_despawn"` | ja | `entity`, `at` |
 | `"item_merge"` | ja | `entity`, `target` |
-| `"potion_splash"` | ja | `entity`, `world`, `at`, `hit`?, `pos`?, `face`?, `lingering`, `targets`*, `strengths`*, `hurt`*?, `put_out`*?, `refreshed`*?, `cloud`? |
+| `"potion_splash"` | ja | `entity`, `world`, `at`, `hit`?, `pos`?, `face`?, `lingering`, `targets`*, `strengths`*, `hurt`*?, `put_out`*?, `refreshed`*?, `cloud`?, `gone`? |
 | `"entity_breed"` | ja | `entity`, `mother`, `father`, `breeder`?, `xp`* |
 | `"player_totem"` | nej | `player`, `hand`?, `saves`* |
 | `"slime_split"` | ja | `body`, `world`, `count`* |
 | `"stand_swap"` | ja | `player`, `entity`, `hand`, `slot`, `held`?, `has`? |
 | `"entity_air"` | ja | `entity`, `had`, `air`* |
 | `"merchant_offer"` | ja | `entity`, `offer`* |
-| `"xp_bottle"` | nej | `entity`, `hit`?, `pos`?, `face`?, `xp`*, `shows`* |
+| `"xp_bottle"` | nej | `entity`, `hit`?, `pos`?, `face`?, `xp`*, `shows`*, `gone`? |
 | `"cloud_apply"` | ja | `entity`, `targets`* |
 | `"entity_moved"` | ja | `entity`, `world`, `from`, `to_world`*, `to`* |
 | `"portal_touch"` | ja | `entity`, `world`, `pos`, `kind` |
 | `"portal_use"` | ja | `entity`, `from`, `to`*, `kind`?, `at`*?, `search_radius`*?, `creates`*?, `creation_radius`*? |
 
 `"entity_add"`, `"entity_remove"`, `"vehicle_move"` och `"portal_touch"` utlöses när ticken slutar, för det som hände i den. Entiteten i `"entity_remove"` är borta då, så läs `body`. Till skillnad från `"entity_spawn"` utlöses `"entity_add"` även för det som laddas med sin chunk eller kommer från en annan dimension.
+
+Det som gjorde skadan kan vara borta när en händelse nämner det: en snöboll som träffade, en brygd som gick sönder, TNT som small. Då hittar anrop ingenting för handtaget, så läs vad det var i `gone`.
 
 `"entity_air"`, `"vehicle_move"`, `"portal_touch"` och `"player_exhaustion"` kan utlösas varje tick för varje entitet de gäller. Håll de här hanterarna snabba.
 
