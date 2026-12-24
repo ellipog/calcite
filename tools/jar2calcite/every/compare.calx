@@ -5,12 +5,13 @@ module tools.jar2calcite.every.compare
 import std.fs.{read_text, write}
 import std.regex.{Regex}
 
-const KINDS: [(str, str); 7] = [
+const KINDS: [(str, str); 8] = [
     ("throws", "one throws where the other doesn't"),
     ("another", "both throw, but not the same class"),
     ("value", "what came back"),
     ("after", "what the call did to what it's on"),
     ("told", "what the plugin's own functions were given"),
+    ("order", "only the order of what came back"),
     ("class", "only the class of what came back"),
     ("text", "only the text of what was thrown"),
 ]
@@ -46,7 +47,7 @@ struct Tally {
     same: i64
     differ: i64
     expected: i64
-    /// Both couldn't make what the call takes, or Java refused the plugin's own code for it, so there's nothing to
+    /// Paper couldn't make what the call takes, or Java refused the plugin's own code for it, so there's nothing to
     /// compare.
     without: i64
     /// One of them has no answer.
@@ -94,7 +95,7 @@ pub fn compare(plan: String, theirs: String, ours: String, known: String, out: S
             continue
         }
         let (a, b) = (c.plain.line(paper[i]), c.plain.line(calcite[i]))
-        if (a.starts_with("no value: ") and b.starts_with("no value: ")) or is_refused(a) {
+        if a.starts_with("no value: ") {
             groups[at].1.without += 1
         } else if a == b {
             groups[at].1.same += 1
@@ -135,6 +136,7 @@ struct Plain {
     class: Regex
     number: Regex
     quoted: Regex
+    constant: Regex
 }
 
 impl Plain {
@@ -147,6 +149,7 @@ impl Plain {
             class: try Regex.new(#"(?:[a-z]\w*[./])*[A-Z]\w*[a-z]\w*(?:\$\w+)*"#),
             number: try Regex.new(#"-?\d[\d.]*"#),
             quoted: try Regex.new(#""[^"]*"|'[^']*'"#),
+            constant: try Regex.new(#"\b[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+\b|\b[A-Z]{3,}\b"#),
         }
     }
 
@@ -160,8 +163,20 @@ impl Plain {
 
     /// The text of an exception without the values in it.
     fn message(mut self, text: String) -> String {
-        let without = self.quoted.replace_all(text, "'..'")
+        let without = self.constant.replace_all(self.quoted.replace_all(text, "'..'"), "CONSTANT")
         return self.number.replace_all(without, "N")
+    }
+
+    /// Where two texts differ first, but for the order of what's in a map, and how they do.
+    fn apart(mut self, a: String, b: String) -> (String, Apart) {
+        let (x, y) = (arranged(a, false), arranged(b, false))
+        if x == y or arranged(x, true) == arranged(y, true) {
+            // Nobody can tell a list from a set here, so a list that has the order of the alphabet counts as a set.
+            if a == x and a == arranged(a, true) { return (String(), Apart.Not) }
+            return (self.difference(a, b).0, Apart.Order)
+        }
+        let (what, only_classes) = self.difference(x, y)
+        return (what, if only_classes { Apart.Classes } else { Apart.Values })
     }
 
     /// Where two texts differ first, as `KEY: THEIRS, not OURS`, and whether they do in the names of classes only.
@@ -193,19 +208,70 @@ impl Plain {
     }
 }
 
+// How two texts differ.
+enum Apart {
+    /// Only in the order of what has none on Paper, which the plugin tells by the alphabet.
+    Not
+    Order
+    /// Only in the names of classes.
+    Classes
+    Values
+}
+
+// The text with what's in each `map [..]` by the alphabet, and with `lists` what's in any list too.
+fn arranged(text: String, lists: bool) -> String {
+    let b = text.to_bytes()
+    var out = List<u8>()
+    var i: usize = 0
+    while i < b.len() {
+        let is_map = i >= 4 and b[i - 4] == b'm' and b[i - 3] == b'a' and b[i - 2] == b'p' and b[i - 1] == b' '
+        if b[i] == b'[' and (is_map or (lists and (i == 0 or b[i - 1] == b' ' or b[i - 1] == b'=' or b[i - 1] == b'['))) {
+            if let end = closing(b, i) {
+                var held: List<String> = []
+                var from = i + 1
+                var depth = 0
+                for at in i + 1..end + 1 {
+                    if b[at] == b'[' or b[at] == b'{' or b[at] == b'(' { depth += 1 }
+                    if at < end and (b[at] == b']' or b[at] == b'}' or b[at] == b')') { depth -= 1 }
+                    if at == end or (depth == 0 and b[at] == b',' and b[at + 1] == b' ') {
+                        held.push(arranged(String.from_utf8(b[from..at].copy()) ?? "", lists))
+                        from = at + 2
+                    }
+                }
+                held.sort()
+                out.extend("[{held.join(", ")}]".to_bytes())
+                i = end + 1
+                continue
+            }
+        }
+        out.push(b[i])
+        i += 1
+    }
+    return String.from_utf8(out) ?? text.copy()
+}
+
+// Where the bracket at `from` closes.
+fn closing(b: List<u8>, from: usize) -> usize? {
+    var depth = 0
+    for at in from..b.len() {
+        match b[at] {
+            b'[' | b'{' | b'(' => depth += 1,
+            b']' | b'}' | b')' => {
+                depth -= 1
+                if depth == 0 { return if b[at] == b']' { some(at) } else { none } }
+            },
+            _ => {},
+        }
+    }
+    return none
+}
+
 // `ANSWER => WHAT IT'S ON NOW <= [WHAT THE PLUGIN'S FUNCTIONS WERE GIVEN]`.
 fn parts(line: String) -> Answer {
     let cut = line.find_last(" <= [") ?? line.len()
     let (front, told) = (line[..cut].copy(), line[(cut + 4).min(line.len())..].copy())
     let (gave, after) = front.split_once(" => ") ?? (front.copy(), String())
     return Answer { gave: gave.copy(), after: after.copy(), told: told }
-}
-
-// Whether Java refused the code that makes what a call takes: a class of its own isn't public, or a method is gone.
-fn is_refused(gave: String) -> bool {
-    if not gave.starts_with("no value: ") { return false }
-    let class = gave["no value: ".len()..].split(":")[0].copy()
-    return ["java.lang.IllegalAccessError", "java.lang.NoClassDefFoundError", "java.lang.NoSuchMethodError", "java.lang.NoSuchFieldError", "java.lang.InstantiationError"].any(|x| x == class)
 }
 
 // The class and the text of what was thrown.
@@ -261,11 +327,7 @@ impl Comparison {
         let (one, two) = (thrown(a), thrown(b))
         if let theirs = one {
             let message = self.plain.message(theirs.1)
-            // What the call takes is of another class there.
-            if a.starts_with("no value: ") and theirs.0 == "java.lang.ClassCastException" {
-                let (theirs_is, ours_is) = message.split_once(" cannot be cast to ") ?? (message.copy(), String())
-                return self.found(method, "class", "{theirs_is.trim_prefix("class ")}, not {ours_is.trim_prefix("class ")}", a, b)
-            }
+
             let ours = two else return self.found(method, "throws", "Paper throws {theirs.0}: {message}", a, b)
             if theirs.0 != ours.0 { return self.found(method, "another", "{theirs.0}, not {ours.0}", a, b) }
             let its_message = self.plain.message(ours.1)
@@ -275,9 +337,18 @@ impl Comparison {
             let message = self.plain.message(ours.1)
             return self.found(method, "throws", "ours throws {ours.0}: {message}", a, b)
         }
-        let (what, is_class) = self.plain.difference(a, b)
-        if is_class { return self.found(method, "class", what, a, b) }
-        return self.found(method, "value", if what_of.is_empty() { what } else { what_of.copy() }, a, b)
+        return self.differs(method, "value", a, b, what_of)
+    }
+
+    // Two texts that differ, as a `kind`, unless it's only in the order or in the names of classes.
+    fn differs(mut self, method: String, kind: str, a: String, b: String, what_of: String) -> bool {
+        let (what, how) = self.plain.apart(a, b)
+        return match how {
+            Not => false,
+            Order => self.found(method, "order", what, a, b),
+            Classes => self.found(method, "class", what, a, b),
+            Values => self.found(method, kind, if what_of.is_empty() { what } else { what_of.copy() }, a, b),
+        }
     }
 
     // Whether any of a call's differences isn't one of those that are right.
@@ -286,12 +357,10 @@ impl Comparison {
         var was = false
         if paper.gave != ours.gave { was = self.gave(key, paper.gave, ours.gave, "") or was }
         if paper.after != ours.after {
-            let (what, is_class) = self.plain.difference(paper.after, ours.after)
-            was = self.found(key, if is_class { "class" } else { "after" }, what, paper.after, ours.after) or was
+            was = self.differs(key, "after", paper.after, ours.after, "") or was
         }
         if paper.told != ours.told {
-            let what = self.plain.difference(paper.told, ours.told).0
-            was = self.found(key, "told", what, paper.told, ours.told) or was
+            was = self.differs(key, "told", paper.told, ours.told, "") or was
         }
         return was
     }
