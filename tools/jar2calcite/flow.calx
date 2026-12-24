@@ -128,6 +128,23 @@ struct Asker {
     function: usize?
 }
 
+/// The classes in the packages that some code knows of which goes over its jar.
+struct Walked {
+    loader: i32
+    /// The class files with that code, and those that call it.
+    who: Set<usize>
+    packages: Set<String> = Set()
+    classes: List<i32> = []
+}
+
+/// A name that can be that of any class something found in a jar, and where that class goes.
+struct Wanted {
+    who: String
+    name: Value
+    to: usize
+    asker: Asker
+}
+
 enum Piece {
     Fixed(String)
     At(usize)
@@ -311,10 +328,11 @@ pub struct Flow {
     /// known, by the loader that looks.
     named: Map<i32, List<i32>> = Map()
     /// The class files with code that goes over what's in a jar, as a plugin does that finds its own classes that
-    /// way. Then the classes in the packages that such code knows of, by who looks for them, and which classes each
-    /// file names.
+    /// way. Then what each of those that look for such classes finds, what they look for, and which classes each file
+    /// names.
     walkers: Set<usize> = Set()
-    walked: Map<String, List<i32>> = Map()
+    walked: SortedMap<String, Walked> = SortedMap()
+    wanted_from_jars: List<Wanted> = []
     names_of: List<Set<String>> = []
     /// Where that is, and whether that's in a library. Then the names that can't be told to be there or
     /// not, with where they're looked for.
@@ -1966,7 +1984,7 @@ impl Flow {
     }
 
     // Marks the nodes that matter: what gets to where the plugin reflects or finds a class.
-    fn find_needs(mut self) {
+    fn find_needs(mut self, p: Program) {
         var needs: List<u8> = [0; self.set_of.len()]
         // The edges into each node, one after the other.
         var into: List<i32> = [-1; self.set_of.len()]
@@ -2020,6 +2038,17 @@ impl Flow {
         // Finding a class sets it up, whatever's done with it.
         for (n, _) in self.asked_at {
             waiting.push((n, FOR_TEXTS))
+        }
+        // What goes over a jar can be given the package to look for, by code that got it from somewhere else.
+        for (i, f) in p.functions.enumerate() {
+            if not self.walkers.contains(f.class) {
+                continue
+            }
+            for n in 0..f.body.params.len() {
+                if let at = self.param(p, i, n) {
+                    waiting.push((at, FOR_TEXTS))
+                }
+            }
         }
         while let (n, bits) = waiting.pop() {
             let fresh = bits & ~needs[n]
@@ -2207,7 +2236,7 @@ impl Flow {
     }
 
     fn run(mut self, p: mut Program, server: Names) {
-        self.find_needs()
+        self.find_needs(p)
         self.join_nodes()
         loop {
             if let rank = self.waiting.pop() {
@@ -2216,7 +2245,7 @@ impl Flow {
             } else if let s = self.joins_waiting.pop() {
                 self.is_join_waiting.remove(s)
                 self.put_together(s)
-            } else {
+            } else if not self.look_again(mut p) {
                 break
             }
         }
@@ -2623,18 +2652,11 @@ impl Flow {
                     return
                 }
                 // Too many to have them all, so it's those that are in the code by name.
-                for id in self.classes_in_texts(mut p, loader, asker.file) {
-                    let name = shown_class(p.classes[usize.wrap(id)].name)
-                    if name.len() >= a.len() + b.len() and name.starts_with(a) and name.ends_with(b) {
-                        self.found(mut p, id, to, asker)
-                    }
-                }
+                self.find_in_texts(mut p, loader, Value.Between(a, b), to, asker)
             },
             AnyText => {
                 self.by_unknown_name.insert(asker.where_at.copy(), in_library)
-                for id in self.classes_in_texts(mut p, loader, asker.file) {
-                    self.found(mut p, id, to, asker)
-                }
+                self.find_in_texts(mut p, loader, Value.AnyText, to, asker)
                 for id in made_as(p, asker) {
                     p.reflected.written.insert(id, true)
                     self.found(mut p, id, to, asker)
@@ -2645,23 +2667,59 @@ impl Flow {
     }
 
     // A name that isn't known can be any text in the code that's a class of the plugins' or of the
-    // libraries they came with, or one that the code in `file` found in a jar.
-    fn classes_in_texts(mut self, p: mut Program, loader: i32, file: usize) -> List<i32> {
-        var out = self.classes_by_texts(mut p, loader)
+    // libraries they came with, or one that the code asking found in a jar.
+    fn find_in_texts(mut self, p: mut Program, loader: i32, name: Value, to: usize, asker: Asker) {
+        let by_texts = self.classes_by_texts(mut p, loader)
+        self.find_each(mut p, by_texts, name, to, asker)
         if self.walkers.is_empty() {
-            return out
+            return
         }
-        let who = "{loader} {outermost(p.files[file].name)}"
+        let who = "{loader} {outermost(p.files[asker.file].name)}"
         if not self.walked.contains(who) {
-            let found = self.classes_in_packages(mut p, loader, file)
-            self.walked.insert(who.copy(), found)
+            self.walked.insert(who.copy(), Walked { loader: loader, who: self.goes_over_with(p, asker.file) })
+            _ = self.walk(mut p, who)
         }
-        for id in self.walked[who] {
-            if not out.contains(id) {
-                out.push(id)
+        let in_jars = self.walked[who].classes.copy()
+        self.find_each(mut p, in_jars, name, to, asker)
+        self.wanted_from_jars.push(Wanted { who: who, name: name.copy(), to: to, asker: asker.copy() })
+    }
+
+    // Those of `all` that a name can be.
+    fn find_each(mut self, p: mut Program, all: List<i32>, name: Value, to: usize, asker: Asker) {
+        for id in all {
+            if let Between(a, b) = name {
+                let shown = shown_class(p.classes[usize.wrap(id)].name)
+                if shown.len() < a.len() + b.len() or not shown.starts_with(a) or not shown.ends_with(b) {
+                    continue
+                }
+            }
+            self.found(mut p, id, to, asker)
+        }
+    }
+
+    // Once every value is where it goes: whether the code that goes over a jar turned out to know of more packages
+    // than when something first asked, with more classes in them.
+    fn look_again(mut self, p: mut Program) -> bool {
+        var all: List<String> = []
+        for (who, _) in self.walked {
+            all.push(who.copy())
+        }
+        var more = Map<String, List<i32>>()
+        for who in all {
+            let new = self.walk(mut p, who)
+            if not new.is_empty() {
+                more.insert(who.copy(), new)
             }
         }
-        return out
+        if more.is_empty() {
+            return false
+        }
+        for w in self.wanted_from_jars.copy() {
+            if let new = more.find(w.who) {
+                self.find_each(mut p, new.copy(), w.name, w.to, w.asker)
+            }
+        }
+        return true
     }
 
     fn classes_by_texts(mut self, p: mut Program, loader: i32) -> List<i32> {
@@ -2698,14 +2756,20 @@ impl Flow {
     // plugin finds that goes over its jar for the commands or the listeners in one, and then looks for each. That
     // code is what has to know of the package, or what calls it: many plugins have a library in them that goes over
     // some jar, and another that looks for a class by a name of its own.
-    fn classes_in_packages(mut self, p: mut Program, loader: i32, file: usize) -> List<i32> {
+    //
+    // Gives those that `who` didn't have yet.
+    fn walk(mut self, p: mut Program, who: String) -> List<i32> {
+        var out: List<i32> = []
+        let files = self.walked[who].who.copy()
+        if files.is_empty() {
+            return out
+        }
         var packages = Set<String>()
-        let who = self.goes_over_with(p, file)
         for (i, f) in p.functions.enumerate() {
-            if not who.contains(f.class) {
+            if not files.contains(f.class) {
                 continue
             }
-            // Such as that of `getClass().getPackage()`.
+            // Such as that of `getClass().getPackage()`, or one it's given.
             for n in self.base[i]..self.results[i] + 1 {
                 for v in self.at(n) {
                     if let Text(text) = v {
@@ -2716,7 +2780,7 @@ impl Flow {
                 }
             }
         }
-        for k in who {
+        for k in files {
             for c in p.files[k].consts.value {
                 let Text(at) = c else continue
                 let Utf8(text) = p.files[k].consts.value[at] else continue
@@ -2725,17 +2789,18 @@ impl Flow {
                 }
             }
         }
-        var out: List<i32> = []
-        if packages.is_empty() {
+        if packages.len() == self.walked[who].packages.len() {
             return out
         }
         for name in p.world.names_in(packages) {
-            let id = p.class_for(loader, name) else continue
+            let id = p.class_for(self.walked[who].loader, name) else continue
             let Plugin(k) = p.classes[usize.wrap(id)].origin else continue
-            if not p.is_librarys(k) {
+            if not p.is_librarys(k) and not self.walked[who].classes.contains(id) {
                 out.push(id)
             }
         }
+        self.walked[who].packages = packages
+        self.walked[who].classes.extend(out.copy())
         return out
     }
 
