@@ -9334,6 +9334,7 @@ impl ScheduledPacket {
                 Inbound.Play(PlayIn.KeepAlive(_)) => some(c.copy()),
                 Inbound.Play(PlayIn.Pong(_)) => some(c.copy()),
                 Inbound.Play(PlayIn.ChunkBatchReceived(_)) => some(c.copy()),
+                Inbound.About(_) => some(c.copy()),
                 _ => none,
             },
             _ => none,
@@ -9377,6 +9378,8 @@ fn scheduled_packet_audit_buckets() {
 enum Inbound {
     Configuration(ConfigurationIn)
     Play(PlayIn)
+    // What a client says of itself in a custom payload, `about_client`, in either state.
+    About(ServerboundCustomPayload)
 }
 
 fn read_be_u64(b: List<u8>, off: usize) -> u64 {
@@ -36982,10 +36985,10 @@ impl Network {
             // Plugin channels go to the plugins that registered them; pongs and custom click
             // actions are for plugins, so far.
             ConfigurationIn.CustomPayload(c) => {
-                if not self.accept_debug_payload(mut con, c) { return false }
                 if self.net_hooks.active() {
                     self.plugin_payload(mut con, PROTOCOL_STATE_CONFIGURATION, c, millis(now))
                 }
+                self.schedule_about(con, c)
                 return not con.closing
             },
             ConfigurationIn.Pong(_) => return true,
@@ -45382,12 +45385,36 @@ impl Network {
         self.send_bytes_as(mut con, tags, false)
     }
 
-    fn accept_debug_payload(mut self, con: mut Connection, c: ServerboundCustomPayload) -> bool {
-        if c.channel.namespace != "minecraft" or c.channel.path != "mod_list" { return true }
+    // Leaves what `c` says of `con`'s client for the next tick, in turn with what else it sent, as
+    // vanilla's `handleCustomPayload` does since 26.4 (CAL-3047). It drops every other channel, and
+    // plugins have had theirs by now, as it was read.
+    fn schedule_about(mut self, con: Connection, c: ServerboundCustomPayload) {
+        if con.closing or not about_client(c) {
+            return
+        }
+        self.scheduled.push_last(Scheduled { conn: Conn.from_id(con.conn.id()), packet: ScheduledPacket.Other(Box(Inbound.About(c.copy()))) })
+    }
+
+    // `handleCustomPayload` of what `c` says of `con`'s client: its brand, or its mods. A second
+    // brand, or a mod's property given twice, fails and ends the connection. False where it did.
+    fn client_about(mut self, con: mut Connection, c: ServerboundCustomPayload) -> bool {
         var reader = Reader.new(c.payload.copy())
-        let mods = ModListPayload.read(mut reader)!
-        if let err(problem) = con.debug_info.append(mods) {
-            self.packet_failed(mut con, "custom_payload", String("serverbound/minecraft:custom_payload"), "java.lang.IllegalStateException: {escape_log_text(problem)}")
+        var packet = String("serverbound/minecraft:custom_payload")
+        var failed: String? = none
+        if c.channel.path == "brand" {
+            let brand = reader.string(32767)!
+            packet = "ServerboundCustomPayloadPacket[payload=BrandPayload[brand={escape_log_text(brand)}]]"
+            if let err(problem) = con.debug_info.set_brand(brand) {
+                failed = some(problem)
+            }
+        } else {
+            let mods = ModListPayload.read(mut reader)!
+            if let err(problem) = con.debug_info.append(mods) {
+                failed = some(problem)
+            }
+        }
+        if let problem = failed {
+            self.packet_failed(mut con, "custom_payload", packet, "java.lang.IllegalStateException: {escape_log_text(problem)}")
             return false
         }
         return true
@@ -116258,7 +116285,6 @@ impl Network {
             // `calcite:expect/NAME` that a connection for NAME is opening, whose hello the next
             // tick waits for (CAL-1345).
             PlayIn.CustomPayload(c) => {
-                if not self.accept_debug_payload(mut con, c) { return false }
                 if c.channel.namespace == "calcite" and c.channel.path == "local_chat_v1" and con.local_chat_owner != none {
                     return self.local_chat(mut con, c.payload)
                 }
@@ -116273,6 +116299,7 @@ impl Network {
                     self.live_payload(mut con, c.channel, c.payload)
                     if con.closing { return false }
                 }
+                self.schedule_about(con, c)
                 if self.world.settings.rig_gate {
                     if let n = gate_ack(c.channel.namespace.copy(), c.channel.path.copy()) {
                         if n > con.times_read {
@@ -125455,6 +125482,7 @@ impl Network {
                 ScheduledPacket.Other(bx) => match bx.value {
                     Inbound.Play(_) => true,
                     Inbound.Configuration(_) => false,
+                    Inbound.About(_) => false,
                 },
                 _ => true,
             }
@@ -125600,6 +125628,7 @@ impl Network {
                         },
                         ScheduledPacket.Other(bx) => match bx.value {
                             Inbound.Configuration(p) => self.configuration_packet(mut con, p, now),
+                            Inbound.About(c) => self.client_about(mut con, c),
                             Inbound.Play(p) => {
                                 is_play = true
                                 self.client_play_packet(mut con, p, now)
@@ -170511,7 +170540,13 @@ fn answers_task(p: Inbound) -> bool {
             _ => false,
         },
         Inbound.Play(_) => false,
+        Inbound.About(_) => false,
     }
+}
+
+// Whether `c` says something of the client that vanilla's server takes in, its brand or its mods.
+fn about_client(c: ServerboundCustomPayload) -> bool {
+    return c.channel.namespace == "minecraft" and (c.channel.path == "brand" or c.channel.path == "mod_list")
 }
 
 // Whether `p` ends configuration, after which vanilla reads nothing more until it's run, as its
@@ -170553,8 +170588,9 @@ fn chat_only_string(r: mut Reader) ! DecodeError {
 
 // Whether vanilla's game listener hands `p` to the server thread to run as the next tick starts:
 // all but chat and commands, which it checks as they're read and runs as tasks of their own
-// between ticks, chat's acknowledgements, the keep-alive, pongs, plugin channels and cookies
-// (CAL-150).
+// between ticks, chat's acknowledgements, the keep-alive, pongs and cookies (CAL-150). It hands
+// over custom payloads too since 26.4; here only what it takes in of them goes there,
+// `schedule_about`, as plugins get theirs as they're read (CAL-3047).
 fn on_server_thread_play(p: PlayIn) -> bool {
     return match p {
         PlayIn.Chat(_) => false,
