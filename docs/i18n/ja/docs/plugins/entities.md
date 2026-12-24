@@ -229,6 +229,7 @@ pub fn strike(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 | `show_sign` | 実際にはなくてもよい看板の編集画面。書いた内容は `"sign_written"` として届きます。 | `pos`。裏面なら `front` を 0 に。 |
 | `show_crack` | 壊れかけのブロック。 | `pos`、見せるブロックごとの番号 `id`、0 から 9 の `stage`。 |
 | `show_level_event` | レベルイベント。 | `pos`、`event`、`data`。曲を取るイベントでは、`data` の代わりにそのレコードのアイテム `record`。 |
+| `show_map` | 地図の内容。 | `map`、`scale`、`locked`、それぞれ `type`、`x`、`y`、`rotation` と任意の `name` を持つ `icons`、画像の変わる部分を示す `x`、`y`、`width`、`height`、`colors`。 |
 | `show_experience` | 別の経験値バー。 | `progress`、`level`、`total`。 |
 | `show_health` | 別のハートと満腹度、または本来のもの。 | `health`、`food`、`saturation`。 |
 | `health_scale` | 満タンの体力をこのポイント数で見せます。2 ポイントでハート 1 つ分です。退出するまで続きます。 | `scale` と `on`。 |
@@ -263,6 +264,7 @@ pub fn strike(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 | --- | --- | --- |
 | `get_ray` | 線が最初に当たるブロック。`at`、`block`、`face`。 | `from`、`to`、1 なら移動を妨げるものだけの `solid`、1 なら水源など源だけ、2 ならすべての液体の `fluids`。 |
 | `get_near` | 箱の中にあるもののハンドル `entities` と、それぞれ 6 つの double の `boxes`。 | 6 つの double の `box`。 |
+| `get_burn` | アイテムが燃料として燃える `ticks`。燃えないものは 0。溶鉱炉や燻製器ではもっと早く燃え尽きます。 | アイテムの `item`。 |
 | `get_saved` | プレイヤーの保存された `data`、統計の `count`、または最初に来た時刻、最後にログインした時刻、最後に見られた時刻。オンラインでなくてもかまいません。 | `uuid` と、`kind` と `value`、または `times`。 |
 
 ### 状態の語 {#states}

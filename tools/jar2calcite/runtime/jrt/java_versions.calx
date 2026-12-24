@@ -1,0 +1,292 @@
+module jrt.java_versions
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.classes.{ILLEGAL_ARGUMENT_EXCEPTION, NUMBER_FORMAT_EXCEPTION, RUNTIME_VERSION}
+import jrt.charsets.{compare_texts}
+import jrt.data.{Data}
+import jrt.lists.{fixed_list}
+import jrt.object.{box_int}
+import jrt.optionals.{empty, of as some_of}
+import jrt.vm.{Vm}
+
+// `Runtime.Version`. Its payload is its numbers, and refs: what's before its build, the build and what's after that, a
+// String, an Integer and a String, each null where there's none.
+
+const VERSION: [i32; 4] = [25, 0, 5, 1]
+const PRE: usize = 0
+const BUILD: usize = 1
+const EXTRA: usize = 2
+
+//@ java/lang/Runtime.version()Ljava/lang/Runtime$Version;
+pub fn version(vm: mut Vm) -> Ref {
+    let o = vm.single(RUNTIME_VERSION)
+    vm.set_data(o, Data.Ints(VERSION.to_list()))
+    return o
+}
+
+fn is_all(text: String, f: fn(u8) -> bool) -> bool {
+    return not text.is_empty() and text.to_bytes().all(f)
+}
+
+fn is_digit(c: u8) -> bool {
+    return c >= b'0' and c <= b'9'
+}
+
+fn is_plain(c: u8) -> bool {
+    return is_digit(c) or (c >= b'a' and c <= b'z') or (c >= b'A' and c <= b'Z')
+}
+
+fn is_extra(c: u8) -> bool {
+    return is_plain(c) or c == b'-' or c == b'.'
+}
+
+// Digits with no 0 before others.
+fn is_number(text: String) -> bool {
+    return is_all(text, is_digit) and (text == "0" or not text.starts_with("0"))
+}
+
+struct Parts {
+    numbers: List<String>
+    pre: String? = none
+    build: String? = none
+    extra: String? = none
+}
+
+// `NUMBERS(-PRE)?(+BUILD)?(-EXTRA)?`, where an extra without the others stands after `+-`.
+fn parts_of(text: String) -> Parts? {
+    let end = text.to_bytes().position(|c| c == b'-' or c == b'+') ?? text.len()
+    var out = Parts { numbers: text[..end].split(".") }
+    if not out.numbers.all(|n| is_number(n)) or out.numbers[0] == "0" or out.numbers[out.numbers.len() - 1] == "0" {
+        return none
+    }
+    var rest = text[end..].copy()
+    if rest.starts_with("-") {
+        let after = rest[1..].copy()
+        let to = after.to_bytes().position(|c| c == b'-' or c == b'+') ?? after.len()
+        if not is_all(after[..to].copy(), is_plain) {
+            return none
+        }
+        out.pre = some(after[..to].copy())
+        rest = after[to..].copy()
+    }
+    if rest.starts_with("+") {
+        let after = rest[1..].copy()
+        let to = after.find("-") ?? after.len()
+        let build = after[..to].copy()
+        if build.is_empty() {
+            if out.pre != none or to == after.len() {
+                return none
+            }
+        } else if is_number(build) {
+            out.build = some(build)
+        } else {
+            return none
+        }
+        rest = after[to..].copy()
+    }
+    if rest.starts_with("-") {
+        let extra = rest[1..].copy()
+        if not is_all(extra, is_extra) {
+            return none
+        }
+        out.extra = some(extra)
+    }
+    return some(out)
+}
+
+fn counted(vm: mut Vm, digits: String) -> i32 ! Thrown {
+    let n = i32.parse(digits) else fail vm.raise(NUMBER_FORMAT_EXCEPTION, "For input string: \"{digits}\"")
+    return n
+}
+
+//@ java/lang/Runtime$Version.parse(Ljava/lang/String;)Ljava/lang/Runtime$Version;
+pub fn parse(vm: mut Vm, s: Ref) -> Ref ! Thrown {
+    let text = try vm.text(s)
+    let parts = parts_of(text) else fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Invalid version string: '{text}'")
+    var numbers: List<i32> = []
+    for n in parts.numbers {
+        numbers.push(try counted(mut vm, n))
+    }
+    let o = vm.new_with(RUNTIME_VERSION, Data.Ints(numbers))
+    if let pre = parts.pre {
+        let t = vm.new_text(pre.copy())
+        vm.put_r(o, PRE, t)
+    }
+    if let build = parts.build {
+        let n = try counted(mut vm, build)
+        let b = box_int(mut vm, n)
+        vm.put_r(o, BUILD, b)
+    }
+    if let extra = parts.extra {
+        let t = vm.new_text(extra.copy())
+        vm.put_r(o, EXTRA, t)
+    }
+    return o
+}
+
+fn numbers_of(vm: Vm, this: Ref) -> List<i32> ! Thrown {
+    try vm.not_null(this)
+    return if let Ints(xs) = vm.objects[this.page()].value[this.slot()].data { xs.copy() } else { [] }
+}
+
+fn part(vm: Vm, this: Ref, at: usize) -> i32 ! Thrown {
+    let all = try numbers_of(vm, this)
+    return if at < all.len() { all[at] } else { 0 }
+}
+
+//@ java/lang/Runtime$Version.feature()I
+//@ java/lang/Runtime$Version.major()I
+pub fn feature(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return try part(vm, this, 0)
+}
+
+//@ java/lang/Runtime$Version.interim()I
+//@ java/lang/Runtime$Version.minor()I
+pub fn interim(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return try part(vm, this, 1)
+}
+
+//@ java/lang/Runtime$Version.update()I
+//@ java/lang/Runtime$Version.security()I
+pub fn update(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return try part(vm, this, 2)
+}
+
+//@ java/lang/Runtime$Version.patch()I
+pub fn patch(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return try part(vm, this, 3)
+}
+
+//@ java/lang/Runtime$Version.version()Ljava/util/List;
+pub fn number_list(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    var out: List<Ref> = []
+    for n in try numbers_of(vm, this) {
+        out.push(box_int(mut vm, n))
+    }
+    return try fixed_list(mut vm, out)
+}
+
+fn maybe(vm: mut Vm, this: Ref, at: usize) -> Ref ! Thrown {
+    let had = try vm.get_r(this, at)
+    return if had == NULL { empty(mut vm) } else { try some_of(mut vm, had) }
+}
+
+//@ java/lang/Runtime$Version.pre()Ljava/util/Optional;
+pub fn before_build(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    return try maybe(mut vm, this, PRE)
+}
+
+//@ java/lang/Runtime$Version.build()Ljava/util/Optional;
+pub fn build_number(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    return try maybe(mut vm, this, BUILD)
+}
+
+//@ java/lang/Runtime$Version.optional()Ljava/util/Optional;
+pub fn more_words(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    return try maybe(mut vm, this, EXTRA)
+}
+
+fn text_at(vm: Vm, this: Ref, at: usize) -> String? ! Thrown {
+    let had = vm.peek_r(this, at)
+    return if had == NULL { none } else { some(try vm.text(had)) }
+}
+
+fn build_of(vm: Vm, this: Ref) -> i32? {
+    let had = vm.peek_r(this, BUILD)
+    return if had == NULL { none } else { some(vm.peek_i(had, 0)) }
+}
+
+//@ java/lang/Runtime$Version.toString()Ljava/lang/String;
+pub fn describe(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    var out = (try numbers_of(vm, this)).map(|n| "{n}").join(".")
+    let before = try text_at(vm, this, PRE)
+    let after = try text_at(vm, this, EXTRA)
+    if let pre_text = before {
+        out.push_str("-{pre_text}")
+    }
+    if let n = build_of(vm, this) {
+        out.push_str("+{n}")
+    }
+    if let more = after {
+        out.push_str(if before == none and build_of(vm, this) == none { "+-{more}" } else { "-{more}" })
+    }
+    return vm.new_text(out)
+}
+
+fn sign(a: i64, b: i64) -> i32 {
+    return if a < b { -1 } else if a > b { 1 } else { 0 }
+}
+
+fn without_zeros(digits: String) -> String {
+    var at: usize = 0
+    while at < digits.len() and digits.byte_at(at) == b'0' {
+        at += 1
+    }
+    return digits[at..].copy()
+}
+
+// Numbers before words, and one without either after both.
+fn compare_pre(a: String?, b: String?) -> i32 {
+    let first = a else return if b == none { 0 } else { 1 }
+    let second = b else return -1
+    let (one, two) = (is_all(first, is_digit), is_all(second, is_digit))
+    if one and two {
+        let (x, y) = (without_zeros(first), without_zeros(second))
+        return if x.len() != y.len() { sign(i64.wrap(x.len()), i64.wrap(y.len())) } else { compare_texts(x, y) }
+    }
+    return if one { -1 } else if two { 1 } else { compare_texts(first, second) }
+}
+
+fn compared(vm: Vm, this: Ref, other: Ref, with_extra: bool) -> i32 ! Thrown {
+    let mine = try numbers_of(vm, this)
+    let its = try numbers_of(vm, try vm.cast(other, RUNTIME_VERSION))
+    for i in 0..mine.len().min(its.len()) {
+        if mine[i] != its[i] {
+            return sign(i64(mine[i]), i64(its[i]))
+        }
+    }
+    if mine.len() != its.len() {
+        return sign(i64.wrap(mine.len()), i64.wrap(its.len()))
+    }
+    let by_pre = compare_pre(try text_at(vm, this, PRE), try text_at(vm, other, PRE))
+    if by_pre != 0 {
+        return by_pre
+    }
+    let by_build = sign(i64(build_of(vm, this) ?? -1), i64(build_of(vm, other) ?? -1))
+    if by_build != 0 or not with_extra {
+        return by_build
+    }
+    let a = (try text_at(vm, this, EXTRA)) else return if vm.peek_r(other, EXTRA) == NULL { 0 } else { -1 }
+    let b = (try text_at(vm, other, EXTRA)) else return 1
+    return compare_texts(a, b)
+}
+
+//@ java/lang/Runtime$Version.compareTo(Ljava/lang/Object;)I
+//@ java/lang/Runtime$Version.compareTo(Ljava/lang/Runtime$Version;)I
+pub fn compare(vm: Vm, this: Ref, other: Ref) -> i32 ! Thrown {
+    try vm.not_null(other)
+    return try compared(vm, this, other, true)
+}
+
+//@ java/lang/Runtime$Version.compareToIgnoreOptional(Ljava/lang/Runtime$Version;)I
+pub fn compare_without_extra(vm: Vm, this: Ref, other: Ref) -> i32 ! Thrown {
+    try vm.not_null(other)
+    return try compared(vm, this, other, false)
+}
+
+//@ java/lang/Runtime$Version.equals(Ljava/lang/Object;)Z
+pub fn equals(vm: Vm, this: Ref, other: Ref) -> bool ! Thrown {
+    try vm.not_null(this)
+    return vm.is_a(other, RUNTIME_VERSION) and (try compared(vm, this, other, true)) == 0
+}
+
+//@ java/lang/Runtime$Version.equalsIgnoreOptional(Ljava/lang/Object;)Z
+pub fn equals_without_extra(vm: Vm, this: Ref, other: Ref) -> bool ! Thrown {
+    try vm.not_null(this)
+    return vm.is_a(other, RUNTIME_VERSION) and (try compared(vm, this, other, false)) == 0
+}
+
+//@ java/lang/Runtime$Version.hashCode()I
+pub fn hash(vm: mut Vm, this: Ref) -> i32 ! Thrown {
+    return (try vm.text(try describe(mut vm, this))).java_hash()
+}

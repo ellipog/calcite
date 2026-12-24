@@ -372,6 +372,11 @@ Since API 1.21. Each call's reference has what it takes, what it gives and what 
 | [`block_drops(world, pos, state, how)`](api/block.md#block_drops) | What a block would drop if it were broken, without breaking it. |
 | [`block_act(world, pos, act)`](api/block.md#block_act) | Does something to a block as the game does it, when the step that made the call ends, in turn with the blocks the call sets. |
 | [`feature_look(world, pos, feature)`](api/world.md#feature_look) | What a feature, as a tree, would set at a place, without setting it. |
+| [`loot_look(world, roll)`](api/world.md#loot_look) | What a loot table gives, rolled from a random of the plugin's, without putting it anywhere. |
+| [`template_read(name)`](api/world.md#template_read) | Reads a structure template as its file has it: one of the data packs or of the world's `generated` folder. |
+| [`template_look(world, template)`](api/world.md#template_look) | What a structure template would set at a place, without setting it. |
+| [`map_look(map, part)`](api/world.md#map_look) | Reads one part of a map. |
+| [`map_change(act)`](api/world.md#map_change) | Makes a map or changes one, at once. |
 | [`chunk_look(world, chunk_x, chunk_z, part)`](api/world.md#chunk_look) | Reads one part of what a chunk is like as it stands, without loading it. |
 | [`chunk_layer(world, chunk_x, chunk_z, layer)`](api/world.md#chunk_layer) | The blocks, the biomes or the light of a whole loaded chunk in one call. |
 | [`world_look(world, part)`](api/world.md#world_look) | Reads one part of a loaded world, with what this call and those before it did to it counted in. |

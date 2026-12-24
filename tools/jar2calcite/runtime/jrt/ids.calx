@@ -1,7 +1,7 @@
 module jrt.ids
 
 import jrt.base.{Ref, Thrown}
-import jrt.classes.{FIRST_PLUGIN_CLASS, ILLEGAL_ARGUMENT_EXCEPTION, NUMBER_FORMAT_EXCEPTION, RANDOM, SECURE_RANDOM, THREAD_LOCAL_RANDOM, UNSUPPORTED_OPERATION_EXCEPTION, UUID}
+import jrt.classes.{FIRST_PLUGIN_CLASS, ILLEGAL_ARGUMENT_EXCEPTION, NUMBER_FORMAT_EXCEPTION, RANDOM, RANDOM_FROM, SECURE_RANDOM, THREAD_LOCAL_RANDOM, UNSUPPORTED_OPERATION_EXCEPTION, UUID}
 import jrt.lang.{next_down, unit_double}
 import jrt.vm.{Vm}
 import std.java.math as jm
@@ -153,7 +153,8 @@ pub fn uuid_time(vm: mut Vm, this: Ref) -> i64 ! Thrown {
 }
 
 // `Random`, whose numbers follow from its seed as Java's documentation says. The other two take
-// theirs from the host.
+// theirs from the host. A class of a plugin's can have a `next`, a `nextInt()` and the like of its own, and the
+// others go by it then.
 
 const SEED: usize = 0
 const HAS_GAUSSIAN: usize = 1
@@ -162,17 +163,21 @@ const SEED_MASK: i64 = 0xFFFFFFFFFFFF
 
 //@ java/util/Random.<init>()V
 //@ java/security/SecureRandom.<init>()V
-pub fn random_init(vm: mut Vm, this: Ref) {
+pub fn random_init(vm: mut Vm, this: Ref) ! Thrown {
     let seed = i64.wrap(vm.host.random_bits())
-    random_seed(mut vm, this, seed)
+    try random_init_seed(mut vm, this, seed)
 }
 
 //@ java/util/Random.<init>(J)V
-pub fn random_init_seed(vm: mut Vm, this: Ref, seed: i64) {
+pub fn random_init_seed(vm: mut Vm, this: Ref, seed: i64) ! Thrown {
     random_seed(mut vm, this, seed)
+    if try is_own(vm, this) {
+        try (vm.hooks.random_set_seed)(mut vm, this, seed)
+    }
 }
 
-fn random_seed(vm: mut Vm, this: Ref, seed: i64) {
+/// Starts one of the library's own with a seed.
+pub fn random_seed(vm: mut Vm, this: Ref, seed: i64) {
     vm.put_l(this, SEED, (seed ^ 0x5DEECE66D) & SEED_MASK)
     vm.put_l(this, HAS_GAUSSIAN, 0)
 }
@@ -182,7 +187,7 @@ pub fn random_set_seed(vm: mut Vm, this: Ref, seed: i64) ! Thrown {
     if try is_seeded(vm, this) {
         random_seed(mut vm, this, seed)
     } else if vm.is_a(this, THREAD_LOCAL_RANDOM) {
-        fail Thrown.Ex(vm.new_object(UNSUPPORTED_OPERATION_EXCEPTION))
+        fail vm.raise_plain(UNSUPPORTED_OPERATION_EXCEPTION)
     }
     // A `SecureRandom` only adds the seed to what it has.
 }
@@ -193,13 +198,41 @@ pub fn random_current(vm: mut Vm) -> Ref {
     return vm.single(THREAD_LOCAL_RANDOM)
 }
 
-fn is_seeded(vm: Vm, this: Ref) -> bool ! Thrown {
-    let class = try vm.class_of(this)
-    return class == RANDOM or (class >= FIRST_PLUGIN_CLASS and not vm.is_a(this, SECURE_RANDOM))
+/// What the server's random is to begin with to go on as `this` would: a seed that gives the state it's in,
+/// or one by chance for a random whose numbers don't follow from a seed.
+pub fn seed_to_lend(vm: mut Vm, this: Ref) -> i64 ! Thrown {
+    if not try is_seeded(vm, this) { return i64.wrap(vm.host.random_bits()) }
+    return vm.peek_l(this, SEED) ^ 0x5DEECE66D
 }
 
-// The next `bits` bits, as `Random.next` gives them.
+/// Puts a random in the state the server's was left in.
+pub fn state_given_back(vm: mut Vm, this: Ref, state: i64) ! Thrown {
+    if try is_seeded(vm, this) { vm.put_l(this, SEED, state & SEED_MASK) }
+}
+
+fn is_seeded(vm: Vm, this: Ref) -> bool ! Thrown {
+    return (try vm.class_of(this)) == RANDOM or try is_own(vm, this)
+}
+
+// Whether it's of a plugin's class.
+fn is_own(vm: Vm, this: Ref) -> bool ! Thrown {
+    return (try vm.class_of(this)) >= FIRST_PLUGIN_CLASS and not vm.is_a(this, SECURE_RANDOM)
+}
+
+// Whether it's of a class that can have its own `nextInt()` and the like: a plugin's, or `Random.from`'s.
+fn is_other(vm: Vm, this: Ref) -> bool ! Thrown {
+    let class = try vm.class_of(this)
+    return class >= FIRST_PLUGIN_CLASS or class == RANDOM_FROM
+}
+
+// The next `bits` bits, as the object's `next` gives them.
 fn next(vm: mut Vm, this: Ref, bits: i32) -> i32 ! Thrown {
+    return if try is_own(vm, this) { try (vm.hooks.random_next)(mut vm, this, bits) } else { try random_next(mut vm, this, bits) }
+}
+
+//@ java/util/Random.next(I)I
+pub fn random_next(vm: mut Vm, this: Ref, given: i32) -> i32 ! Thrown {
+    let bits = given.max(1).min(32)
     if not try is_seeded(vm, this) {
         // Fewer than 32 bits are never negative.
         return i32.wrap(vm.host.random_bits() >> 32) >>> (32 - bits)
@@ -209,9 +242,22 @@ fn next(vm: mut Vm, this: Ref, bits: i32) -> i32 ! Thrown {
     return i32.wrap(seed >> (48 - bits))
 }
 
-//@ java/util/Random.next(I)I
-pub fn random_next(vm: mut Vm, this: Ref, bits: i32) -> i32 ! Thrown {
-    return try next(mut vm, this, bits.max(1).min(32))
+// What the object's own `nextInt()`, `nextLong()`, `nextFloat()` and `nextDouble()` give.
+
+fn its_int(vm: mut Vm, this: Ref) -> i32 ! Thrown {
+    return if try is_other(vm, this) { try (vm.hooks.random_int)(mut vm, this) } else { try next(mut vm, this, 32) }
+}
+
+fn its_long(vm: mut Vm, this: Ref) -> i64 ! Thrown {
+    return if try is_other(vm, this) { try (vm.hooks.random_long)(mut vm, this) } else { try next_long(mut vm, this) }
+}
+
+fn its_float(vm: mut Vm, this: Ref) -> f32 ! Thrown {
+    return if try is_other(vm, this) { try (vm.hooks.next_float)(mut vm, this) } else { try next_float(mut vm, this) }
+}
+
+fn its_double(vm: mut Vm, this: Ref) -> f64 ! Thrown {
+    return if try is_other(vm, this) { try (vm.hooks.random_double)(mut vm, this) } else { try next_double(mut vm, this) }
 }
 
 //@ java/util/Random.nextInt()I
@@ -242,7 +288,7 @@ pub fn next_int_between(vm: mut Vm, this: Ref, low: i32, high: i32) -> i32 ! Thr
     if low >= high {
         fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "bound must be greater than origin")
     }
-    var r = try next(mut vm, this, 32)
+    var r = try its_int(mut vm, this)
     let n = high - low
     if n > 0 and n & (n - 1) == 0 {
         return (r & (n - 1)) + low
@@ -251,14 +297,14 @@ pub fn next_int_between(vm: mut Vm, this: Ref, low: i32, high: i32) -> i32 ! Thr
         var u = r >>> 1
         r = u % n
         while u + (n - 1) - r < 0 {
-            u = (try next(mut vm, this, 32)) >>> 1
+            u = (try its_int(mut vm, this)) >>> 1
             r = u % n
         }
         return r + low
     }
     // The range is wider than an `int` counts.
     while r < low or r >= high {
-        r = try next(mut vm, this, 32)
+        r = try its_int(mut vm, this)
     }
     return r
 }
@@ -286,7 +332,7 @@ pub fn next_long_between(vm: mut Vm, this: Ref, low: i64, high: i64) -> i64 ! Th
 }
 
 fn long_between(vm: mut Vm, this: Ref, low: i64, high: i64) -> i64 ! Thrown {
-    var r = try next_long(mut vm, this)
+    var r = try its_long(mut vm, this)
     let n = high - low
     if n > 0 and n & (n - 1) == 0 {
         return (r & (n - 1)) + low
@@ -295,13 +341,13 @@ fn long_between(vm: mut Vm, this: Ref, low: i64, high: i64) -> i64 ! Thrown {
         var u = r >>> 1
         r = u % n
         while u + (n - 1) - r < 0 {
-            u = (try next_long(mut vm, this)) >>> 1
+            u = (try its_long(mut vm, this)) >>> 1
             r = u % n
         }
         return r + low
     }
     while r < low or r >= high {
-        r = try next_long(mut vm, this)
+        r = try its_long(mut vm, this)
     }
     return r
 }
@@ -321,7 +367,7 @@ pub fn next_float_below(vm: mut Vm, this: Ref, bound: f32) -> f32 ! Thrown {
     if not (bound > 0.0f32 and bound.is_finite()) {
         fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "bound must be finite and positive")
     }
-    let r = (try next_float(mut vm, this)) * bound
+    let r = (try its_float(mut vm, this)) * bound
     return if r >= bound { float_down(bound) } else { r }
 }
 
@@ -330,12 +376,12 @@ pub fn next_float_between(vm: mut Vm, this: Ref, low: f32, high: f32) -> f32 ! T
     if not (low < high and (high - low).is_finite()) {
         fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "bound must be greater than origin")
     }
-    let r = (try next_float(mut vm, this)) * (high - low) + low
+    let r = (try its_float(mut vm, this)) * (high - low) + low
     return if r >= high { float_down(high) } else { r }
 }
 
 // The next float below one that's finite.
-fn float_down(v: f32) -> f32 {
+pub fn float_down(v: f32) -> f32 {
     if v == 0.0f32 {
         return -f32.from_bits(1)
     }
@@ -356,7 +402,7 @@ pub fn next_double_below(vm: mut Vm, this: Ref, bound: f64) -> f64 ! Thrown {
     if not (bound > 0.0 and bound.is_finite()) {
         fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "bound must be finite and positive")
     }
-    let r = (try next_double(mut vm, this)) * bound
+    let r = (try its_double(mut vm, this)) * bound
     return if r >= bound { next_down(bound) } else { r }
 }
 
@@ -365,7 +411,7 @@ pub fn next_double_between(vm: mut Vm, this: Ref, low: f64, high: f64) -> f64 ! 
     if not (low < high and (high - low).is_finite()) {
         fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "bound must be greater than origin")
     }
-    let r = (try next_double(mut vm, this)) * (high - low) + low
+    let r = (try its_double(mut vm, this)) * (high - low) + low
     return if r >= high { next_down(high) } else { r }
 }
 
@@ -377,8 +423,8 @@ pub fn next_gaussian(vm: mut Vm, this: Ref) -> f64 ! Thrown {
         return vm.peek_d(this, GAUSSIAN)
     }
     loop {
-        let a = (try next_double(mut vm, this)) * 2.0 - 1.0
-        let b = (try next_double(mut vm, this)) * 2.0 - 1.0
+        let a = (try its_double(mut vm, this)) * 2.0 - 1.0
+        let b = (try its_double(mut vm, this)) * 2.0 - 1.0
         let s = a * a + b * b
         if s < 1.0 and s != 0.0 {
             let scale = (jm.log(s) * -2.0 / s).sqrt()
@@ -394,7 +440,7 @@ pub fn next_bytes(vm: mut Vm, this: Ref, out: Ref) ! Thrown {
     let n = try vm.array_length(out)
     var i = 0
     while i < n {
-        var word = try next(mut vm, this, 32)
+        var word = try its_int(mut vm, this)
         for _ in 0..4 {
             if i < n {
                 try vm.store_b(out, i, word)
