@@ -7,7 +7,7 @@ description: calcite_v1 插件 ABI，由唯一定义 plugins/api/v1/calcite_v1.t
 
 由 tools/gen_plugin_abi.calx 根据 plugins/api/v1/calcite_v1.toml 生成。请勿手动编辑。
 
-版本 1.25，来源为 [`plugins/api/v1/calcite_v1.toml`](../../../../../../plugins/api/v1/calcite_v1.toml)。设计见 [`docs/plugins/DESIGN.md`](../../../../../plugins/DESIGN.md)（D2274）。
+版本 1.26，来源为 [`plugins/api/v1/calcite_v1.toml`](../../../../../../plugins/api/v1/calcite_v1.toml)。设计见 [`docs/plugins/DESIGN.md`](../../../../../plugins/DESIGN.md)（D2274）。
 
 Calcite 与插件之间稳定的扁平 ABI。原生插件通过传给 `calcite_v1_bind` 的宿主表调用，WASM 插件从 `calcite_v1` 模块导入相同的函数。参数仅为普通 C 和 WASM 值：整数、浮点数、64 位句柄、上下文令牌，以及指向插件自身内存的指针与长度对。
 
@@ -203,7 +203,7 @@ Calcite 与插件之间稳定的扁平 ABI。原生插件通过传给 `calcite_v
 | `player_admin` | `player_set_game_mode`, `player_kick`, `player_transfer`, `player_set_abilities`, `player_run_command`, `player_set_permissions`, `player_run_command_now`, `permission_answers` |
 | `persistence` | `data_read`, `data_write`, `data_remove`, `player_data_read`, `player_data_write` |
 | `messaging` | `event_define`, `event_fire`, `message_send_plugin`, `service_export`, `service_lookup`, `service_call` |
-| `virtual` | `inventory_open_virtual`, `virtual_create`, `virtual_update`, `virtual_show`, `virtual_hide`, `virtual_destroy`, `player_set_prefix`, `player_set_prefix_layer`, `player_open_book`, `inventory_track_virtual`, `inventory_edit_virtual`, `inventory_close_virtual`, `inventory_set_virtual_title`, `player_set_skin`, `player_reset_skin` |
+| `virtual` | `inventory_open_virtual`, `virtual_create`, `virtual_update`, `virtual_show`, `virtual_hide`, `virtual_destroy`, `player_set_prefix`, `player_set_prefix_layer`, `player_open_book`, `inventory_track_virtual`, `inventory_edit_virtual`, `inventory_close_virtual`, `inventory_set_virtual_title`, `player_set_skin`, `player_reset_skin`, `inventory_set_virtual_interactive` |
 | `files` | `async_file` |
 | `sqlite` | `async_sql` |
 | `registries` | `registry_register`, `block_states_register`, `recipe_register`, `data_pack_file`, `data_pack_read` |

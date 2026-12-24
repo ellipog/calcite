@@ -162,7 +162,7 @@ int32_t calcite_v1_data_folder_rename(uint64_t ctx, const uint8_t* from_ptr, siz
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 611 | 1.25 | region, global, net, server, live | `data_folder` | `data_folder` | プロトコルバージョンに非依存 |
+| 611 | 1.26 | region, global, net, server, live | `data_folder` | `data_folder` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_data_folder_space(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, uint8_t* out_ptr, size_t out_cap);
@@ -180,7 +180,7 @@ int32_t calcite_v1_data_folder_space(uint64_t ctx, const uint8_t* path_ptr, size
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 612 | 1.25 | region, global, net, server, live | `data_folder` | `data_folder` | プロトコルバージョンに非依存 |
+| 612 | 1.26 | region, global, net, server, live | `data_folder` | `data_folder` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_data_folder_set_modified(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, int64_t modified);
@@ -199,7 +199,7 @@ int32_t calcite_v1_data_folder_set_modified(uint64_t ctx, const uint8_t* path_pt
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 680 | 1.25 | region, global, net, server, live | `data_folder` | `data_folder` | プロトコルバージョンに非依存 |
+| 680 | 1.26 | region, global, net, server, live | `data_folder` | `data_folder` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_world_folder_stat(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, uint8_t* out_ptr, size_t out_cap);
@@ -217,7 +217,7 @@ int32_t calcite_v1_world_folder_stat(uint64_t ctx, const uint8_t* path_ptr, size
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 681 | 1.25 | region, global, net, server, live | `data_folder` | `data_folder` | プロトコルバージョンに非依存 |
+| 681 | 1.26 | region, global, net, server, live | `data_folder` | `data_folder` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_world_folder_list(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, uint8_t* out_ptr, size_t out_cap);

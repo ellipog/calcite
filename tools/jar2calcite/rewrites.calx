@@ -16,12 +16,20 @@ import tools.jar2calcite.classfile.{ClassFile, Const}
 //   last two of the steps each of its requests goes through connect to the server and exchange the bytes. Here the
 //   first of them does nothing and the second gives the request to Calcite, as `java.net.http` does. Everything
 //   before them is OkHttp's own: interceptors, redirects, compressed answers, its cache and its threads.
+// - argon2-jvm, which hashes passwords with the C library of Argon2 and calls that through JNA. Its three methods that
+//   do so ask the one in Calx instead, and its list of kinds is made without JNA's numbers. What it has for the C
+//   library's whole context, `hashAdvanced` and the like, stays as it was and throws as it's called.
+// - Bouncy Castle's Argon2, which is Java and works as it is, but a hash with 64 MiB takes longer converted than a plugin
+//   may take for a call. Its method that makes the hash asks the one in Calx too.
 
 // And one that Paper does itself as it loads a plugin: Bukkit had a `Consumer` of its own before Java's took its place,
 // and a call of the API that has the old one in its parameters is the one with Java's.
 
 const CONNECTS: str = "internal/connection/ConnectInterceptor"
 const CALLS: str = "internal/http/CallServerInterceptor"
+const HASHES: str = "argon2/BaseArgon2"
+const KINDS: str = "argon2/Argon2Factory$Argon2Types"
+const GENERATES: str = "crypto/generators/Argon2BytesGenerator"
 
 const NOP: u8 = 0x00
 const ACONST_NULL: u8 = 0x01
@@ -31,6 +39,10 @@ const ICONST_2: u8 = 0x05
 const SIPUSH: u8 = 0x11
 const ILOAD: u8 = 0x15
 const ALOAD: u8 = 0x19
+const ILOAD_1: u8 = 0x1B
+const ILOAD_2: u8 = 0x1C
+const ILOAD_3: u8 = 0x1D
+const ALOAD_0: u8 = 0x2A
 const ALOAD_1: u8 = 0x2B
 const ALOAD_2: u8 = 0x2C
 const ALOAD_3: u8 = 0x2D
@@ -45,8 +57,11 @@ const IMUL: u8 = 0x68
 const IINC: u8 = 0x84
 const IF_ICMPGE: u8 = 0xA2
 const GOTO: u8 = 0xA7
+const IRETURN: u8 = 0xAC
 const ARETURN: u8 = 0xB0
+const RETURN: u8 = 0xB1
 const GETSTATIC: u8 = 0xB2
+const GETFIELD: u8 = 0xB4
 const INVOKESPECIAL: u8 = 0xB7
 const INVOKESTATIC: u8 = 0xB8
 const INVOKEINTERFACE: u8 = 0xB9
@@ -67,6 +82,17 @@ pub fn rewritten(given: own ClassFile) -> ClassFile {
     if c.name.ends_with(CALLS) {
         let okhttp = c.name.trim_suffix(CALLS).copy()
         return over_the_servers_http(c, okhttp)
+    }
+    if c.name.ends_with(HASHES) {
+        let its = c.name.trim_suffix("BaseArgon2").copy()
+        return hashing_here(c, its)
+    }
+    if c.name.ends_with(KINDS) {
+        return without_numbers(c)
+    }
+    if c.name.ends_with(GENERATES) {
+        let its = c.name.trim_suffix("generators/Argon2BytesGenerator").copy()
+        return generating_here(c, its)
     }
     return c
 }
@@ -150,7 +176,7 @@ impl Writer {
         let class = self.class(owner)
         let pair = self.pair(name, desc)
         let at = self.constant(match op {
-            GETSTATIC => Const.Field(class, pair),
+            GETSTATIC | GETFIELD => Const.Field(class, pair),
             INVOKEINTERFACE => Const.InterfaceMethod(class, pair),
             _ => Const.Method(class, pair),
         })
@@ -219,6 +245,77 @@ fn without_rewriting(c: own ClassFile) -> ClassFile {
     }
     w.op(code.bytes[from..])
     return with_code(c, i, w, 0)
+}
+
+// `calcite.Argon2`, which is in the library, has the C library's work. `its` is the package of argon2-jvm.
+fn hashing_here(c: own ClassFile, its: String) -> ClassFile {
+    let made = c.find_method("hashBytes", "(III[B[B)Ljava/lang/String;") else return c
+    let raw = c.find_method("rawHashBytes", "(III[B[BI)[B") else return c
+    let checks = c.find_method("verifyBytes", "(Ljava/lang/String;[B)Z") else return c
+    if c.find_method("getDefaultHashLength", "()I") == none or c.find_method("getType", "()L{its}Argon2Factory$Argon2Types;") == none {
+        return c
+    }
+    let base = c.name.copy()
+    let kinds = "{its}Argon2Factory$Argon2Types"
+    let here = "calcite/Argon2"
+    var w = Writer { consts: c.consts.value.copy() }
+    w.op([ALOAD_0])
+    w.call(INVOKEVIRTUAL, base, "getType", "()L{kinds};")
+    w.call(INVOKEVIRTUAL, kinds, "ordinal", "()I")
+    let kind = w.bytes.copy()
+    w.op([ILOAD_1, ILOAD_2, ILOAD_3, ALOAD, 4, ALOAD, 5, ALOAD_0])
+    w.call(INVOKEVIRTUAL, base, "getDefaultHashLength", "()I")
+    w.call(INVOKESTATIC, here, "text", "(IIII[B[BI)Ljava/lang/String;")
+    w.op([ARETURN])
+    var out = with_code(c, made, w, 6)
+    w.bytes = kind.copy()
+    w.op([ILOAD_1, ILOAD_2, ILOAD_3, ALOAD, 4, ALOAD, 5, ILOAD, 6])
+    w.call(INVOKESTATIC, here, "hash", "(IIII[B[BI)[B")
+    w.op([ARETURN])
+    out = with_code(out, raw, w, 7)
+    w.bytes = kind.copy()
+    w.op([ALOAD_1, ALOAD_2])
+    w.call(INVOKESTATIC, here, "check", "(ILjava/lang/String;[B)Z")
+    w.op([IRETURN])
+    return with_code(out, checks, w, 3)
+}
+
+// The kinds' own numbers for the C library, which are JNA's, aren't needed then.
+fn without_numbers(c: own ClassFile) -> ClassFile {
+    let i = c.find_method("<init>", "(Ljava/lang/String;II)V") else return c
+    var w = Writer { consts: c.consts.value.copy() }
+    w.op([ALOAD_0, ALOAD_1, ILOAD_2])
+    w.call(INVOKESPECIAL, "java/lang/Enum", "<init>", "(Ljava/lang/String;I)V")
+    w.op([RETURN])
+    return with_code(c, i, w, 4)
+}
+
+// `calcite.Argon2` makes the hash, from what the generator was given. `its` is Bouncy Castle's package `crypto`.
+fn generating_here(c: own ClassFile, its: String) -> ClassFile {
+    let i = c.find_method("generateBytes", "([B[BII)I") else return c
+    let costs = "{its}params/Argon2Parameters"
+    if not c.fields.any(|f| f.name == "parameters" and f.desc == "L{costs};") {
+        return c
+    }
+    let base = c.name.copy()
+    var w = Writer { consts: c.consts.value.copy() }
+    for name in ["getType", "getVersion", "getMemory", "getIterations", "getLanes"] {
+        w.op([ALOAD_0])
+        w.call(GETFIELD, base, "parameters", "L{costs};")
+        w.call(INVOKEVIRTUAL, costs, name, "()I")
+    }
+    w.op([ALOAD_1])
+    for name in ["getSalt", "getSecret", "getAdditional"] {
+        w.op([ALOAD_0])
+        w.call(GETFIELD, base, "parameters", "L{costs};")
+        w.call(INVOKEVIRTUAL, costs, name, "()[B")
+    }
+    w.op([ILOAD, 4])
+    w.call(INVOKESTATIC, "calcite/Argon2", "tag", "(IIIII[B[B[B[BI)[B")
+    w.op([ICONST_0, ALOAD_2, ILOAD_3, ILOAD, 4])
+    w.call(INVOKESTATIC, "java/lang/System", "arraycopy", "(Ljava/lang/Object;ILjava/lang/Object;II)V")
+    w.op([ILOAD, 4, IRETURN])
+    return with_code(c, i, w, 5)
 }
 
 // `return chain.proceed(chain.request())`.

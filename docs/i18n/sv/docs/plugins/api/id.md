@@ -107,7 +107,7 @@ ID:na i ett register, även de från datapaket och plugins, eller ID:na för des
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 524 | 1.25 | region, global, worldgen, net, storage, server, live | ingen | `core` | versionstålig |
+| 524 | 1.26 | region, global, worldgen, net, storage, server, live | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_registry_names(uint64_t ctx, const uint8_t* registry_ptr, size_t registry_len, uint32_t tags, uint8_t* out_ptr, size_t out_cap);
@@ -126,7 +126,7 @@ Posterna i en tagg, så som datapaketen definierar den nu. `not_found` om regist
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 539 | 1.25 | region, global, worldgen, net, storage, server, live | ingen | `core` | versionstålig |
+| 539 | 1.26 | region, global, worldgen, net, storage, server, live | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_tag_entries(uint64_t ctx, const uint8_t* registry_ptr, size_t registry_len, const uint8_t* tag_ptr, size_t tag_len, uint8_t* out_ptr, size_t out_cap);
@@ -141,11 +141,11 @@ Resultat: `bytes`. En NBT-lista med ID:t för varje, i taggens ordning.
 
 ## registry_read
 
-En post i ett register som datapaket definierar, till exempel en förtrollning, en låt eller en målning. Den är densamma tills servern startar om. `not_found` om registret eller posten inte finns, och `unsupported` för en som servern bara har ID:t för: de som spelet definierar i kod, som föremål, och de få vars fil inte är ett objekt, som en densitetsfunktion som är ett tal. Effekter finns med: `category`, `color` och `instant`, och `attribute_modifiers` på första nivån, så som ett föremål har dem.
+En post i ett register som datapaket definierar, till exempel en förtrollning, en låt eller en målning. Den är densamma tills servern startar om. `not_found` om registret eller posten inte finns, och `unsupported` för en som servern bara har ID:t för: de som spelet definierar i kod, som föremål, och det mesta som världsgenereringen använder. Effekter finns med: `category`, `color` och `instant`, och `attribute_modifiers` på första nivån, så som ett föremål har dem.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 549 | 1.25 | region, global, worldgen, net, storage, server, live | ingen | `core` | versionstålig |
+| 549 | 1.26 | region, global, worldgen, net, storage, server, live | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_registry_read(uint64_t ctx, const uint8_t* registry_ptr, size_t registry_len, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap);
@@ -164,7 +164,7 @@ Alla block med sina tillstånd och egenskaper, att läsa en gång: med dem kan e
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 580 | 1.25 | region, global, worldgen, net, storage, server, live | ingen | `core` | versionstålig |
+| 580 | 1.26 | region, global, worldgen, net, storage, server, live | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_block_table(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
@@ -178,7 +178,7 @@ Hur varje blocktillstånd är, var det än står, att läsa en gång.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 581 | 1.25 | region, global, worldgen, net, storage, server, live | ingen | `core` | versionstålig |
+| 581 | 1.26 | region, global, worldgen, net, storage, server, live | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_block_facts(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
