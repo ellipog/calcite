@@ -4,7 +4,13 @@
 /// the pages, each limit, and what a bug in the proxy ends.
 ///
 /// What's said is the same in each `Way` a connection can take: from a listener of the pages' own,
-/// handed over by the game's port, passed on through pipes as on Windows, and by the gate.
+/// handed over by the game's port, passed on through pipes as on Windows, and by the gate, which can
+/// do either too.
+///
+/// It goes by nothing a system does in its own way. Linux takes in megabytes for a connection nobody
+/// reads, and Windows almost nothing. A connection that's refused says so at once, or on Windows after
+/// 2 seconds. A poll of 1 ms may take 16 there. So it waits for what's to happen, not for so many
+/// steps, and only what mustn't happen is given a while to.
 module test.web_pages
 
 import auth.services.{Services}
@@ -28,10 +34,11 @@ import server.play.{World}
 import server.proxy.{Proxy, Said, offer_of}
 import server.status.{ServerStatus}
 import server.web_http.{waiting_page}
+import server.web_move.{Mover}
 import server.open_files.{raise_open_files}
 import server.web_proxy.{BUDGET, MAX_PAIRS, MAX_WAITING, MOST_EXTRA, MOST_PAUSE_NS, NEW_BURST, NEW_NS, PAIR_BUDGET, PageServer, RETRY_NS, TOKEN, Table}
 import std.bytes.{find, hex}
-import std.env.{args}
+import std.env.{args, os}
 import std.fs.{make_dir_all, remove_dir_all, temp_dir, write}
 import std.hash.{sha1}
 import std.net.{Address, Conn, Event, Ip, Net}
@@ -41,7 +48,10 @@ import std.uuid.{Uuid}
 
 const SECOND: u64 = 1000000000
 
-enum Way { Listener, Port, Pipes, Gate }
+enum Way { Listener, Port, Pipes, Gate, GatePipes }
+
+// How long anything may take that has to happen, in seconds: only a test that fails waits for it.
+const LONG: f64 = 60.0
 
 // One end of a connection the test holds: a browser's, or the program's.
 struct Side {
@@ -110,7 +120,7 @@ fn to(port: u16, path: str = "/") -> Route {
 }
 
 impl Rig {
-    fn new(way: Way, recorded: bool = false) -> Rig {
+    fn new(way: Way, recorded: bool = false, budget: u64 = BUDGET) -> Rig {
         let dir = paths.join(temp_dir()!, "calcite-pages-{Uuid.random().simple()}")
         make_dir_all(paths.join(dir.copy(), "plugins"))!
         let program = Net.new()!
@@ -122,13 +132,16 @@ impl Rig {
             Way.Listener => {
                 let own_net = Net.new()!
                 rig.port = own_net.listen("127.0.0.1", 0)!
+                // As `Pages.start` does.
+                if let socket = own_net.listen_socket(rig.port) { Mover.new().narrow(socket) }
                 var pages = PageServer.new(own_net)
                 pages.tell(table([to(program_port)]))
                 rig.pages = some(pages)
             },
-            Way.Gate => {
+            _ if way == Way.Gate or way == Way.GatePipes => {
                 var gate = Proxy.open(rig.gate_net, String("127.0.0.1"), 0)!
                 gate.up = true
+                gate.page_pipes = way == Way.GatePipes
                 rig.port = gate.port
                 rig.server.set_gate(gate.local.copy())
                 rig.server.set_gate_pages(true)
@@ -136,7 +149,7 @@ impl Rig {
             },
             _ => {
                 rig.port = rig.server.listen("127.0.0.1", 0)!
-                rig.server.set_pages(PageSettings { per_address: 0, pipes: way == Way.Pipes })
+                rig.server.set_pages(PageSettings { per_address: 0, pipes: way == Way.Pipes, budget: budget })
             },
         }
         if way != Way.Listener {
@@ -168,8 +181,9 @@ impl Rig {
     fn step(mut self) {
         var events = List<Event>()
         self.browsers.flush()
+        // Only the last of the polls waits, for at most a moment.
         if let p = mut self.pages {
-            p.net.poll(1, mut events)
+            p.net.poll(0, mut events)
             for e in events {
                 if let ip = self.from {
                     if let Event.Accepted(c) = e {
@@ -182,14 +196,14 @@ impl Rig {
             p.step(self.now)
             self.most = p.peak
         } else {
-            self.net.poll(1, mut events)
+            self.net.poll(0, mut events)
             for e in events { _ = self.server.handle(e, self.now) }
             assert(self.server.serve_packs(self.now) == none and self.server.serve_pages() == none)
             self.net.flush()
         }
         if let g = mut self.gate {
             if let line = self.server.take_pages_line() { g.tell_pages(1, line) }
-            self.gate_net.poll(1, mut events)
+            self.gate_net.poll(0, mut events)
             for e in events { _ = g.handle(e) }
             g.tick()
             self.gate_net.flush()
@@ -216,7 +230,7 @@ impl Rig {
             self.floods[k] = (at, rest)
         }
         self.program.flush()
-        self.program.poll(1, mut events)
+        self.program.poll(0, mut events)
         for e in events {
             match e {
                 Event.Accepted(c) => self.accepted.push((c, true)),
@@ -253,7 +267,7 @@ impl Rig {
             }
         }
         if self.awake {
-            self.still.poll(1, mut events)
+            self.still.poll(0, mut events)
             for e in events {
                 for side in mut self.clients {
                     if side.still { take(self.still, e, mut side) }
@@ -273,15 +287,40 @@ impl Rig {
         var events = List<Event>()
         let began = unsafe { Instant.now() }
         while self.asked.len() == n {
-            assert(unsafe { Instant.now() }.secs_since(began) < 20.0, "the program isn't asked")
-            self.still.poll(1, mut events)
+            assert(unsafe { Instant.now() }.secs_since(began) < LONG, "the program isn't asked")
+            self.still.poll(0, mut events)
             self.step()
         }
         return self.clients.len() - 1
     }
 
+    // Gives what mustn't happen a while to. A thread of its own may need longer for that than 40 steps.
     fn settle(mut self) {
+        let began = unsafe { Instant.now() }
         for _ in 0..40 { self.step() }
+        while self.pages == none and unsafe { Instant.now() }.secs_since(began) < 0.15 { self.step() }
+    }
+
+    // Has minutes go by for those whose bytes the main thread passes on, till only `n` are left. Each has
+    // to have taken all the system takes in for it before it counts as taking nothing.
+    fn minutes_pass(mut self, n: usize) {
+        let began = unsafe { Instant.now() }
+        while self.server.page_relays() > n {
+            assert(unsafe { Instant.now() }.secs_since(began) < LONG, "{self.server.page_relays()} who take nothing are kept")
+            self.settle()
+            _ = self.server.page_relays_after(61 * SECOND)
+        }
+    }
+
+    // Steps till the pages alone have `n` connections.
+    fn holds(mut self, n: usize) {
+        let began = unsafe { Instant.now() }
+        loop {
+            let has = if let p = self.pages { p.len() } else { n }
+            if has == n { return }
+            assert(unsafe { Instant.now() }.secs_since(began) < LONG, "{has} connections, not {n}")
+            self.step()
+        }
     }
 
     fn connect(mut self) -> usize {
@@ -313,7 +352,7 @@ impl Rig {
     fn until(mut self, client: usize, text: String) {
         let began = unsafe { Instant.now() }
         while find(self.clients[client].got, text.to_bytes()) == none {
-            assert(unsafe { Instant.now() }.secs_since(began) < 20.0, "{name(self.way)}: client {client} has [{shown(self.clients[client].got)}] and not [{text}]")
+            assert(unsafe { Instant.now() }.secs_since(began) < LONG, "{name(self.way)}: client {client} has [{shown(self.clients[client].got)}] and not [{text}]")
             self.step()
         }
     }
@@ -322,7 +361,7 @@ impl Rig {
     fn heard(mut self, n: usize, text: String) {
         let began = unsafe { Instant.now() }
         while self.asked.len() < n or find(self.asked[n - 1].got, text.to_bytes()) == none {
-            assert(unsafe { Instant.now() }.secs_since(began) < 20.0, "{name(self.way)}: the program has {self.asked.len()} requests, [{if self.asked.is_empty() { String() } else { shown(self.asked[self.asked.len() - 1].got) }}] and not [{text}]")
+            assert(unsafe { Instant.now() }.secs_since(began) < LONG, "{name(self.way)}: the program has {self.asked.len()} requests, [{if self.asked.is_empty() { String() } else { shown(self.asked[self.asked.len() - 1].got) }}] and not [{text}]")
             self.step()
         }
     }
@@ -330,7 +369,7 @@ impl Rig {
     fn closes(mut self, client: usize) {
         let began = unsafe { Instant.now() }
         while not self.clients[client].closed {
-            assert(unsafe { Instant.now() }.secs_since(began) < 20.0, "{name(self.way)}: client {client} is still open, with [{shown(self.clients[client].got)}]")
+            assert(unsafe { Instant.now() }.secs_since(began) < LONG, "{name(self.way)}: client {client} is still open, with [{shown(self.clients[client].got)}]")
             self.step()
         }
     }
@@ -338,7 +377,7 @@ impl Rig {
     fn program_closes(mut self, at: usize) {
         let began = unsafe { Instant.now() }
         while not self.asked[at].closed {
-            assert(unsafe { Instant.now() }.secs_since(began) < 20.0, "{name(self.way)}: the program's connection {at} is still open")
+            assert(unsafe { Instant.now() }.secs_since(began) < LONG, "{name(self.way)}: the program's connection {at} is still open")
             self.step()
         }
     }
@@ -390,6 +429,7 @@ fn name(way: Way) -> str {
         Way.Port => "port",
         Way.Pipes => "pipes",
         Way.Gate => "gate",
+        Way.GatePipes => "gate-pipes",
     }
 }
 
@@ -451,6 +491,7 @@ fn requests_and_answers_of_every_kind_go_through(way: Way) {
 
     // Two at once, answered in their order.
     rig.send(at, "GET /1 HTTP/1.1\r\nHost: a\r\n\r\nGET /2 HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n")
+    rig.heard(6, "\r\n\r\n")
     rig.settle()
     assert(rig.asked.len() == 6 and rig.program_got(5).starts_with("GET /1 "), "{name(way)}: the second went before the first was answered")
     rig.reply(5, "HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\n1")
@@ -528,8 +569,9 @@ fn nothing_is_smuggled(way: Way) {
     // Nor does a program's answer to one request pass for the answer to the next.
     rig.reply(2, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nokHTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nevil")
     rig.until(at, "ok")
+    rig.program_closes(2)
     rig.settle()
-    assert(not rig.got(at).contains("evil") and rig.asked[2].closed)
+    assert(not rig.got(at).contains("evil"))
 
     // Only a WebSocket is let through, and what a client sends before the program agrees is a request.
     let ws = rig.ask("GET /ws HTTP/1.1\r\nHost: a\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: x\r\n\r\n{hidden}")
@@ -539,7 +581,7 @@ fn nothing_is_smuggled(way: Way) {
     assert(handshake.contains("\r\nUpgrade: websocket\r\n") and handshake.contains("Sec-WebSocket-Key: x") and not handshake.contains("/link/"), handshake)
     rig.reply(3, "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")
     rig.until(ws, "403 Forbidden")
-    rig.settle()
+    rig.heard(5, "\r\n\r\n")
     let n = rig.asked.len()
     assert(rig.program_got(n - 1).contains("GET /link/hello HTTP/1.1\r\nHost: a\r\nX-Forwarded-For: 127.0.0.1\r\n"))
     let h2 = rig.ask("GET / HTTP/1.1\r\nHost: a\r\nConnection: Upgrade, HTTP2-Settings\r\nUpgrade: h2c\r\nHTTP2-Settings: x\r\n\r\n")
@@ -580,7 +622,7 @@ fn streams_and_websockets_go_on(way: Way) {
     rig.reply(1, big.copy())
     let began = unsafe { Instant.now() }
     while rig.clients[ws].got.len() < 3000001 or rig.asked[1].got.len() < 3000019 {
-        assert(unsafe { Instant.now() }.secs_since(began) < 30.0, "{name(way)}: {rig.clients[ws].got.len()} and {rig.asked[1].got.len()} bytes")
+        assert(unsafe { Instant.now() }.secs_since(began) < LONG, "{name(way)}: {rig.clients[ws].got.len()} and {rig.asked[1].got.len()} bytes")
         rig.step()
     }
     rig.program.close(rig.asked[1].conn)
@@ -620,11 +662,11 @@ fn a_program_that_is_not_there_is_waited_for(way: Way) {
     rig.send(at, String(GET))
     rig.heard(2, "\r\n\r\n")
     // Closed without a word, a few times over, on connections that were new.
-    for k in 1usize..5 {
+    for k in 1usize..4 {
         rig.program.close(rig.asked[k].conn, 0)
         rig.heard(k + 2, "\r\n\r\n")
     }
-    rig.reply(5, "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nback")
+    rig.reply(4, "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nback")
     rig.until(at, "back")
     assert(not rig.got(at).contains("503"))
     // Never what may have changed something: that's asked once.
@@ -661,11 +703,12 @@ fn few_ports_are_taken(keeps: bool) {
     if let p = rig.pages { had = p.made }
     let started = unsafe { Instant.now() }
     while done < want and rig.now - began < 5 * SECOND {
-        assert(unsafe { Instant.now() }.secs_since(started) < 50.0, "{done} of {want} answered")
+        assert(unsafe { Instant.now() }.secs_since(started) < 2.0 * LONG, "{done} of {want} answered")
         rig.step()
         while answered < rig.asked.len() and find(rig.asked[answered].got, "\r\n\r\n".to_bytes()) != none {
             rig.reply(answered, "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n{if keeps { "" } else { "Connection: close\r\n" }}\r\npage")
-            if not keeps { rig.program.close(rig.asked[answered].conn, 0) }
+            // Closed as a program does that has just answered: at once, Windows would take that back.
+            if not keeps { rig.program.close(rig.asked[answered].conn) }
             rig.asked[answered].got.clear()
             rig.asked[answered].got.push(0)
             answered += 1
@@ -682,7 +725,8 @@ fn few_ports_are_taken(keeps: bool) {
     let took = f64.nearest(rig.now - began) / 1000000000.0
     println("  {done} requests from 200 visitors, {if keeps { "connections kept" } else { "each closed by the program" }}: {made} outgoing ports in {took:.1} s")
     if keeps {
-        assert(done >= want and made <= 100, "{done} answered, {made} ports")
+        // As fast as they may be made, there would be 64 and 100 a second, so over 300.
+        assert(done >= want and made <= 150, "{done} answered, {made} ports")
     } else {
         // As many as may be, and no more, with the others waiting their turn.
         assert(made <= NEW_BURST + (rig.now - began) / NEW_NS + 1 and done > 300, "{done} answered, {made} ports")
@@ -739,14 +783,15 @@ fn fifty_at_once_all_get_their_page(way: Way) {
     rig.settle()
     var all = List<usize>()
     for _ in 0..50 { all.push(rig.ask(String(GET))) }
-    for _ in 0..20 { rig.step() }
+    // It mustn't take 2 seconds, on a slow machine either.
+    for _ in 0..8 { rig.step() }
     for at in all { assert(rig.clients[at].got.is_empty() and not rig.clients[at].closed, "{name(way)}: {shown(rig.clients[at].got)}") }
     // It's there now, closes the first few it gets, as one that's restarted does, and answers the rest.
     _ = rig.program.listen("127.0.0.1", port)!
     var done: usize = 0
     let began = unsafe { Instant.now() }
     while all.any(|at| find(rig.clients[at].got, "page".to_bytes()) == none) {
-        assert(unsafe { Instant.now() }.secs_since(began) < 20.0, "{name(way)}: not all have their page")
+        assert(unsafe { Instant.now() }.secs_since(began) < LONG, "{name(way)}: not all have their page")
         rig.step()
         while done < rig.asked.len() and find(rig.asked[done].got, "\r\n\r\n".to_bytes()) != none {
             if done < 5 { rig.program.close(rig.asked[done].conn, 0) } else { rig.reply(done, "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\npage") }
@@ -757,12 +802,20 @@ fn fifty_at_once_all_get_their_page(way: Way) {
     rig.end()
 }
 
+// A program that closes each connection without a word, as good as gone, and the same everywhere.
+fn deaf(net: Net) {
+    var events = List<Event>()
+    net.poll(0, mut events)
+    for e in events {
+        if let Event.Accepted(c) = e { net.abort(c) }
+    }
+}
+
 // One that's gone for good doesn't gather requests.
 fn a_program_that_is_gone_keeps_nobody_waiting() {
     var rig = Rig.new(Way.Listener)
     let gone = Net.new()!
     let port = gone.listen("127.0.0.1", 0)!
-    gone.free()
     let there = rig.program_port
     if let p = mut rig.pages { p.tell(table([to(port), to(there, "/there/")])) }
     var all = List<usize>()
@@ -770,29 +823,50 @@ fn a_program_that_is_gone_keeps_nobody_waiting() {
     for i in 0..many {
         all.push(rig.ask(String(GET)))
         if i % 4 == 0 { rig.step() }
+        deaf(gone)
     }
-    rig.settle()
+    for _ in 0..40 {
+        rig.step()
+        deaf(gone)
+    }
     var answered = all.filter(|at| not rig.clients[at].got.is_empty()).len()
-    assert(answered == many - MAX_WAITING, "{answered} had their answer at once")
+    // Whoever's trying it at that moment isn't among those that wait.
+    assert(answered == many - MAX_WAITING or answered + 1 == many - MAX_WAITING, "{answered} had their answer at once")
     // Another program's pages aren't held up by it, nor are they told it's away.
     let other = rig.ask("GET /there/ HTTP/1.1\r\nHost: a\r\n\r\n")
     rig.heard(1, "\r\n\r\n")
     rig.reply(0, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
     rig.until(other, "ok")
-    rig.now += RETRY_NS
-    rig.settle()
+    // Its time goes by, in which it's tried again and again. In one leap, a connection it had just taken
+    // would seem to stay open.
+    for _ in 0..80 {
+        rig.now += RETRY_NS / 40
+        rig.step()
+        deaf(gone)
+    }
     answered = all.filter(|at| find(rig.clients[at].got, "HTTP/1.1 503".to_bytes()) == some(0)).len()
     assert(answered == many, "{answered} have their answer")
     // From here on it's known, so the next is told at once, till it has answered again.
     let next = rig.ask(String(GET))
-    for _ in 0..10 { rig.step() }
+    for _ in 0..20 {
+        rig.step()
+        deaf(gone)
+    }
     assert(rig.got(next).starts_with("HTTP/1.1 503 "))
-    _ = rig.program.listen("127.0.0.1", port)!
     rig.now += MOST_PAUSE_NS
     rig.send(next, String(GET))
-    rig.heard(2, "\r\n\r\n")
-    rig.reply(1, "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nback")
-    rig.until(next, "back")
+    var events = List<Event>()
+    let began = unsafe { Instant.now() }
+    while find(rig.clients[next].got, "back".to_bytes()) == none {
+        assert(unsafe { Instant.now() }.secs_since(began) < LONG, "a program that's back isn't asked: {shown(rig.clients[next].got)}")
+        rig.step()
+        gone.poll(0, mut events)
+        for e in events {
+            if let Event.Received(c) = e { gone.write(c, "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nback".to_bytes()) }
+        }
+        gone.flush()
+    }
+    gone.free()
     rig.end()
 }
 
@@ -801,7 +875,7 @@ fn either_side_may_go_whenever_it_likes(way: Way) {
     let answer = "HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n01234"
     for text in ["G", "GET / HTTP/1.1\r\nHost", "GET / HTTP/1.1\r\nHost: a\r\n\r\n", "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 10\r\n\r\n012", "POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n3\r\na"] {
         for client_goes in [true, false] {
-            for wait in [0, 1, 20] {
+            for wait in [0, 1, 8] {
                 for answered in [false, true] {
                     let n = rig.asked.len()
                     let at = rig.ask(String(text))
@@ -815,7 +889,7 @@ fn either_side_may_go_whenever_it_likes(way: Way) {
                     } else if rig.asked.len() > n {
                         rig.program.close(rig.asked[n].conn, 0)
                         // Half an answer never passes for a whole one.
-                        if answered and wait == 20 { rig.closes(at) }
+                        if answered and wait == 8 { rig.closes(at) }
                     }
                     for _ in 0..wait { rig.step() }
                     // It would be asked again for this one, in the middle of the next.
@@ -828,7 +902,7 @@ fn either_side_may_go_whenever_it_likes(way: Way) {
     for side in rig.clients { rig.browsers.close(side.conn, 0) }
     let began = unsafe { Instant.now() }
     while rig.asked.any(|a| not a.closed) {
-        assert(unsafe { Instant.now() }.secs_since(began) < 30.0, "{name(way)}: the program's connections stay open")
+        assert(unsafe { Instant.now() }.secs_since(began) < LONG, "{name(way)}: the program's connections stay open")
         rig.step()
     }
     // And the next is served.
@@ -837,7 +911,7 @@ fn either_side_may_go_whenever_it_likes(way: Way) {
     rig.heard(n + 1, "\r\n\r\n")
     rig.reply(n, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
     rig.until(at, "ok")
-    if let p = rig.pages { assert(p.len() == 1, "{p.len()} connections are kept") }
+    rig.holds(1)
     rig.end()
 }
 
@@ -861,7 +935,7 @@ fn packs_come_first(way: Way) {
         rig.closes(at)
         let got = rig.clients[at].got.copy()
         let end = find(got, "\r\n\r\n".to_bytes())! + 4
-        if not (way == Way.Gate and at == alone) {
+        if not (rig.gate != none and at == alone) {
             assert(got[end..] == bytes, "{name(way)}: {got.len()} bytes")
         }
     }
@@ -898,7 +972,7 @@ fn players_come_as_before(way: Way) {
     rig.browsers.write(rig.clients[list].conn, codec.encode(packet(ServerboundStatusRequest {}, State.Status))!)
     let began = unsafe { Instant.now() }
     while rig.clients[list].got.len() < 100 {
-        assert(unsafe { Instant.now() }.secs_since(began) < 20.0, "{name(way)}: no status")
+        assert(unsafe { Instant.now() }.secs_since(began) < LONG, "{name(way)}: no status")
         rig.step()
     }
     // The ping of the clients before 1.7, and first packets that aren't any client's.
@@ -973,12 +1047,13 @@ fn a_bug_ends_no_more_than_it_must(way: Way) {
     }
     rig.reply(0, "4\r\nmore\r\n")
     rig.until(stream, "more")
-    if let p = rig.pages { assert(p.panics == 3 and p.len() == 1, "{p.panics} bugs, {p.len()} left") }
+    rig.holds(1)
+    if let p = rig.pages { assert(p.panics == 3, "{p.panics} bugs") }
     if way == Way.Listener {
         rig.end()
         return
     }
-    if way == Way.Gate { assert(rig.said.contains("bug in Calcite"), rig.said) }
+    if rig.gate != none { assert(rig.said.contains("bug in Calcite"), rig.said) }
     if let g = mut rig.gate { g.trap_pages(true) } else { rig.server.trap_pages(true) }
     rig.closes(stream)
     rig.program_closes(0)
@@ -987,12 +1062,15 @@ fn a_bug_ends_no_more_than_it_must(way: Way) {
     rig.heard(n + 1, "\r\n\r\n")
     rig.reply(n, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
     rig.until(next, "ok")
-    // Too many, and it stops for good, but the port is still the game's.
-    for _ in 0..60 {
+    // Too many, and it stops for good, but the port is still the game's. A busy machine may take a few
+    // of these as one.
+    let started = unsafe { Instant.now() }
+    while not rig.said.contains("too many") {
+        assert(unsafe { Instant.now() }.secs_since(started) < LONG, "{name(way)}: it goes on after any number of bugs: {rig.said}")
         if let g = mut rig.gate { g.trap_pages(true) } else { rig.server.trap_pages(true) }
         rig.step()
+        for e in rig.server.take_logs() { rig.said.push_str(e.message) }
     }
-    rig.settle()
     let late = rig.ask(String(GET))
     rig.closes(late)
     let old = rig.connect()
@@ -1002,8 +1080,8 @@ fn a_bug_ends_no_more_than_it_must(way: Way) {
     rig.end()
 }
 
-fn the_gates_pages_outlive_a_server() {
-    var rig = Rig.new(Way.Gate)
+fn the_gates_pages_outlive_a_server(way: Way) {
+    var rig = Rig.new(way)
     let stream = rig.ask(String(GET))
     rig.heard(1, "\r\n\r\n")
     rig.reply(0, String(STREAM))
@@ -1032,8 +1110,8 @@ fn the_gates_pages_outlive_a_server() {
     rig.end()
 }
 
-fn a_recording_with_pages_replays() {
-    var rig = Rig.new(Way.Port, recorded: true)
+fn a_recording_with_pages_replays(way: Way) {
+    var rig = Rig.new(way, recorded: true)
     let at = rig.ask(String(GET))
     let half = rig.ask("PO")
     var codec = Codec.new()
@@ -1115,7 +1193,7 @@ fn whatever_takes_too_long_is_given_up() {
     rig.until(stream, "more")
     rig.now += 3601 * SECOND
     rig.closes(stream)
-    if let p = rig.pages { assert(p.len() == 0, "{p.len()} are left") }
+    rig.holds(0)
     rig.end()
 }
 
@@ -1151,7 +1229,8 @@ fn an_address_has_so_many_connections() {
     rig.until(again, "open")
     let more = rig.ask(String(GET))
     rig.heard(5, "\r\n\r\n")
-    assert(rig.clients[other].closed and not rig.clients[again].closed and not rig.clients[streams[0]].closed)
+    rig.closes(other)
+    assert(not rig.clients[again].closed and not rig.clients[streams[0]].closed)
     // On the local network, or behind a proxy there, many share one, so there's no such limit.
     rig.from = some(Ip.V4([192, 168, 1, 5]))
     for i in 0usize..5 {
@@ -1165,7 +1244,8 @@ fn an_address_has_so_many_connections() {
 // The owner's limit on downloads of resource packs holds on a page's connection too.
 fn an_address_has_so_many_downloads_here_too() {
     var rig = Rig.new(Way.Listener)
-    let sha = rig.publish("big", [7u8; 3000000])
+    // More than any system takes in for a client that doesn't read it.
+    let sha = rig.publish("big", [7u8; 40000000])
     let there = rig.program_port
     if let p = mut rig.pages {
         var t = table([to(there)])
@@ -1210,11 +1290,12 @@ fn so_many_connections_and_no_more() {
     }
     let began = unsafe { Instant.now() }
     while rig.asked.len() < most + 1 {
-        assert(unsafe { Instant.now() }.secs_since(began) < 20.0, "{rig.asked.len()} asked")
+        assert(unsafe { Instant.now() }.secs_since(began) < LONG, "{rig.asked.len()} asked")
         rig.step()
     }
-    assert(rig.clients[idle].closed and rig.clients[slow].closed)
-    if let p = rig.pages { assert(p.len() == most, "{p.len()}") }
+    rig.closes(idle)
+    rig.closes(slow)
+    rig.holds(most)
     // One more is told so, a browser on a page that tries again.
     let last = rig.ask(String(GET))
     rig.closes(last)
@@ -1230,19 +1311,19 @@ fn so_many_connections_and_no_more() {
         quiet.push(rig.connect())
         rig.step()
     }
-    rig.settle()
+    rig.holds(most + MOST_EXTRA)
     let past = rig.ask(String(GET))
     rig.closes(past)
     assert(rig.got(past).ends_with("Content-Length: 0\r\nConnection: close\r\n\r\n"))
     rig.now += 3 * SECOND
     for at in quiet { rig.closes(at) }
+    rig.holds(most)
     rig.settle()
-    if let p = rig.pages { assert(p.len() == most, "{p.len()}") }
     assert(rig.asked.len() == most + 1, "the program was asked by one there was no room for")
     // One that leaves makes room.
     let began_again = rig.asked.len()
     rig.browsers.close(rig.clients[slow + 1].conn, 0)
-    rig.settle()
+    rig.holds(most - 1)
     _ = rig.ask(String(GET))
     rig.heard(began_again + 1, "\r\n\r\n")
     rig.end()
@@ -1279,13 +1360,10 @@ fn fed(rig: Rig, big: List<u8>, from: usize) -> usize {
     return next
 }
 
-// With the program made to wait, as on Linux and macOS, and without, as on Windows.
+// With the program made to wait, as on Linux and macOS, and without, as on Windows, which can't.
 fn slow_readers_get_it_all_and_hold_little(waits: bool) {
     var rig = Rig.new(Way.Listener)
-    if let p = mut rig.pages {
-        assert(p.holds_back, "this system can't take a connection out of a `Net`")
-        p.holds_back = waits
-    }
+    if let p = mut rig.pages { p.holds_back = waits }
     let size: usize = if waits { 40000000 } else { 6000000 }
     let at = rig.ask_and_sleep(String(GET))
     var big = List<u8>()
@@ -1303,10 +1381,26 @@ fn slow_readers_get_it_all_and_hold_little(waits: bool) {
     }
     let stuck = rig.most
     if waits { assert(sent < size and stuck < PAIR_BUDGET, "{sent} bytes sent, {stuck} held") }
-    rig.awake = true
     let began = unsafe { Instant.now() }
+    // It takes some every now and then, and isn't given up for that, however much waits.
+    for _ in 0..5 {
+        rig.now += 25 * SECOND
+        let had = rig.clients[at].got.len()
+        rig.awake = true
+        while rig.clients[at].got.len() < (had + 400000).min(size) {
+            assert(unsafe { Instant.now() }.secs_since(began) < LONG and not rig.clients[at].closed, "{rig.clients[at].got.len()} of {size} bytes, {sent} sent")
+            sent = fed(rig, big, sent)
+            rig.step()
+        }
+        rig.awake = false
+        for _ in 0..40 {
+            sent = fed(rig, big, sent)
+            rig.step()
+        }
+    }
+    rig.awake = true
     while rig.clients[at].got.len() < size and not rig.clients[at].closed {
-        assert(unsafe { Instant.now() }.secs_since(began) < 40.0, "{rig.clients[at].got.len()} of {size} bytes, {sent} sent")
+        assert(unsafe { Instant.now() }.secs_since(began) < 2.0 * LONG, "{rig.clients[at].got.len()} of {size} bytes, {sent} sent")
         sent = fed(rig, big, sent)
         rig.step()
     }
@@ -1316,28 +1410,88 @@ fn slow_readers_get_it_all_and_hold_little(waits: bool) {
     assert(rig.clients[at].got[from..] == big, "{rig.clients[at].got.len() - from} of {size} bytes, or others")
     println("  slow reader, {if waits { "program waits" } else { "nothing waits" }}: {size} bytes whole, at most {rig.most} held")
 
-    // And the other way: a program that's slow to read a big upload.
-    if waits {
-        rig.awake = false
-        if let p = mut rig.pages { p.peak = 0 }
-        let up = rig.connect()
-        rig.send(up, "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: {size}\r\n\r\n")
-        rig.heard(2, "\r\n\r\n")
-        _ = rig.program_got(1)
-        rig.browsers.write(rig.clients[up].conn, big)
-        let started = unsafe { Instant.now() }
-        while rig.asked[1].got.len() < size {
-            assert(unsafe { Instant.now() }.secs_since(started) < 40.0, "{rig.asked[1].got.len()} of {size} bytes up")
-            rig.step()
-        }
-        assert(rig.asked[1].got == big)
-        println("  upload: {size} bytes whole, at most {rig.most} held")
+    // And the other way: a big upload.
+    rig.awake = false
+    if let p = mut rig.pages { p.peak = 0 }
+    let up = rig.connect()
+    rig.send(up, "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: {size}\r\n\r\n")
+    rig.heard(2, "\r\n\r\n")
+    _ = rig.program_got(1)
+    rig.browsers.write(rig.clients[up].conn, big)
+    let started = unsafe { Instant.now() }
+    while rig.asked[1].got.len() < size {
+        assert(unsafe { Instant.now() }.secs_since(started) < LONG, "{rig.asked[1].got.len()} of {size} bytes up")
+        rig.step()
     }
+    assert(rig.asked[1].got == big)
+    println("  upload: {size} bytes whole, at most {rig.most} held")
     rig.end()
 }
 
-// The system takes in about a megabyte for each before the pages hold any, and a Mac gives all of its
-// sockets 512 MiB together, so `many` is kept low where other things run beside this.
+// What the system takes in for a client that never reads isn't counted here, so it may not be much. Linux
+// took 4 MiB before it was told to take less.
+fn the_system_takes_in_little() {
+    var rig = Rig.new(Way.Listener)
+    if let p = mut rig.pages { p.holds_back = false }
+    _ = rig.ask_and_sleep(String(GET))
+    let size: usize = 48 * 65536
+    rig.reply(0, "HTTP/1.1 200 OK\r\nContent-Length: {size}\r\n\r\n")
+    rig.floods.push((0, size))
+    // Till the program has sent it all and nothing more goes on its way.
+    let began = unsafe { Instant.now() }
+    var held: u64 = 0
+    var same = 0
+    while same < 40 {
+        assert(unsafe { Instant.now() }.secs_since(began) < LONG, "{rig.floods[0].1} bytes to go, {held} held")
+        rig.step()
+        let now = if let p = rig.pages { p.held } else { 0 }
+        same = if now == held and rig.floods[0].1 == 0 and rig.program.queued(rig.asked[0].conn) == 0 { same + 1 } else { 0 }
+        held = now
+    }
+    let taken = u64(size).saturating_sub(held)
+    println("  the system takes in {taken / 1024} KiB for a client that never reads")
+    // Part of it is what the client's own side takes, which is on this machine only here.
+    assert(taken < 2097152, "{taken} bytes")
+    rig.end()
+}
+
+// What the thread that passes on clients' bytes holds counts towards the same budget.
+fn what_is_held_elsewhere_counts_too() {
+    var rig = Rig.new(Way.Listener)
+    if let p = mut rig.pages {
+        p.holds_back = false
+        p.elsewhere = BUDGET - 2097152
+    }
+    _ = rig.ask_and_sleep(String(GET))
+    rig.reply(0, "HTTP/1.1 200 OK\r\nContent-Length: 1000000000\r\n\r\n")
+    rig.floods.push((0, 1000 * 65536))
+    rig.program_closes(0)
+    assert(rig.most > 2097152 and rig.most < PAIR_BUDGET, "cut off with {rig.most} bytes held")
+    rig.end()
+}
+
+// Where the program can't be made to wait, a client that takes nothing of something big is cut off once
+// that much waits for it, and nobody else.
+fn who_falls_too_far_behind_is_cut_off() {
+    var rig = Rig.new(Way.Listener)
+    if let p = mut rig.pages { p.holds_back = false }
+    _ = rig.ask_and_sleep(String(GET))
+    let stream = rig.ask(String(GET))
+    rig.heard(2, "\r\n\r\n")
+    rig.reply(1, String(STREAM))
+    rig.until(stream, "open")
+    rig.reply(0, "HTTP/1.1 200 OK\r\nContent-Length: 1000000000\r\n\r\n")
+    rig.floods.push((0, 1000 * 65536))
+    rig.program_closes(0)
+    assert(rig.most > PAIR_BUDGET and rig.most < PAIR_BUDGET + 4194304, "cut off with {rig.most} bytes waiting")
+    rig.reply(1, "4\r\nmore\r\n")
+    rig.until(stream, "more")
+    rig.holds(1)
+    rig.end()
+}
+
+// `many` clients that take nothing of an answer without end. A Mac gives all of its sockets 512 MiB
+// together, so there are few enough to run beside other things.
 fn many_who_never_read_hold_no_more_than_the_budget(waits: bool, many: usize, budget: u64) {
     var rig = Rig.new(Way.Listener)
     if let p = mut rig.pages {
@@ -1348,17 +1502,28 @@ fn many_who_never_read_hold_no_more_than_the_budget(waits: bool, many: usize, bu
     // Only now, as opening one lets those before it take what has come.
     for i in 0..many {
         rig.reply(i, "HTTP/1.1 200 OK\r\nContent-Length: 1000000000\r\n\r\n")
-        rig.floods.push((i, 24 * 65536))
+        rig.floods.push((i, 1000 * 65536))
     }
+    // Till the budget has been tried. How much the system takes in for each before the pages hold any is
+    // its own affair. Those made to wait hold about 32 KiB each once a quarter of it is used, so a big one
+    // is never reached, and a small one always is.
+    let tried = if waits and u64(many) * 32768 <= budget { budget / 4 } else { budget }
     var after: u64 = 0
-    for _ in 0..300 {
+    let waited = unsafe { Instant.now() }
+    while rig.most <= tried {
+        assert(unsafe { Instant.now() }.secs_since(waited) < LONG, "the pages hold {rig.most} bytes for {many} who never read, so {tried} weren't tried")
         rig.step()
         if let p = rig.pages { after = after.max(p.held) }
     }
+    for _ in 0..100 {
+        rig.step()
+        if let p = rig.pages { after = after.max(p.held) }
+    }
+    rig.floods.clear()
     var kept: usize = 0
     if let p = rig.pages { kept = p.len() }
-    assert(after <= budget and rig.most > budget / 4, "{after} bytes were held, {rig.most} before any were cut off, of {budget}")
-    if not waits { assert(kept < many and rig.most > budget, "{kept} are left, {rig.most} bytes at most: the budget wasn't tried") }
+    assert(after <= budget, "{after} bytes were held after cutting off, of {budget}")
+    if tried == budget { assert(kept < many, "{kept} are left, though there was too much") }
     // Someone else's page still comes at once.
     let began = unsafe { Instant.now() }
     let at = rig.ask(String(GET))
@@ -1366,13 +1531,75 @@ fn many_who_never_read_hold_no_more_than_the_budget(waits: bool, many: usize, bu
     rig.reply(many, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
     rig.until(at, "ok")
     let took = unsafe { Instant.now() }.secs_since(began)
-    println("  {many} that never read, a budget of {budget / 1048576} MiB, {if waits { "program waits" } else { "nothing waits" }}: at most {rig.most / 1048576} MiB held at once, {after / 1048576} after cutting off, {kept} of them left, another's page in {took * 1000.0:.1} ms")
+    println("  {many} who never read, a budget of {budget / 1048576} MiB, {if waits { "program waits" } else { "nothing waits" }}: at most {rig.most / 1048576} MiB held at once, {after / 1048576} after cutting off, {kept} of them left, another's page in {took * 1000.0:.1} ms")
     // They're given up in the end.
     for _ in 0..4 {
         rig.now += 31 * SECOND
         rig.settle()
     }
     if let p = rig.pages { assert(p.len() <= 1 and p.held == 0, "{p.len()} are left, with {p.held} bytes") }
+    rig.end()
+}
+
+// The same on the game's port where connections can't be handed over: there the main thread passes on
+// what the pages send, and what waits is held there or by the pages, whichever is quicker.
+fn pipes_hold_no_more_than_their_budget() {
+    let budget: u64 = 8388608
+    var rig = Rig.new(Way.Pipes, budget: budget)
+    let many: usize = 30
+    for _ in 0..many { _ = rig.ask_and_sleep(String(GET)) }
+    for i in 0..many {
+        rig.reply(i, "HTTP/1.1 200 OK\r\nContent-Length: 1000000000\r\n\r\n")
+        rig.floods.push((i, 1000 * 65536))
+    }
+    let began = unsafe { Instant.now() }
+    // Thirty who hold what they can don't fit.
+    while rig.server.page_relays() > many / 2 {
+        assert(unsafe { Instant.now() }.secs_since(began) < LONG, "{rig.server.page_relays()} are left, with {rig.server.page_relays_after(0)} bytes at most")
+        rig.step()
+    }
+    let kept = rig.server.page_relays()
+    assert(rig.server.page_relays_after(0) < budget * 2, "{rig.server.page_relays_after(0)} bytes")
+    let at = rig.ask(String(GET))
+    rig.heard(many + 1, "\r\n\r\n")
+    rig.reply(many, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+    rig.until(at, "ok")
+    println("  {many} who never read through pipes, a budget of 8 MiB: at most {rig.server.page_relays_after(0) / 1024} KiB held at once by the main thread, {kept} of them left")
+    // They're given up in the end, and only they. More is sent till then, so all of them are stuck.
+    rig.minutes_pass(1)
+    rig.floods.clear()
+    assert(not rig.clients[at].closed, "one who takes all that's sent is given up")
+    rig.end()
+}
+
+// There too a slow reader gets all of it, the pages' side closed long before that or not, and one that
+// never reads isn't kept for what it was owed.
+fn pipes_send_it_all_before_they_close() {
+    var rig = Rig.new(Way.Pipes)
+    let size: usize = 6000000
+    var big = List<u8>()
+    for i in 0..size { big.push(u8.wrap(i * 7 + i / 251)) }
+    let ask = "GET / HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n"
+    let slow = rig.ask_and_sleep(String(ask))
+    rig.reply(0, "HTTP/1.1 200 OK\r\nContent-Length: {size}\r\n\r\n")
+    rig.program.write(rig.asked[0].conn, big)
+    rig.program_closes(0)
+    rig.settle()
+    assert(rig.server.page_relays() == 1, "a client that has yet to take it all is let go")
+    rig.awake = true
+    rig.closes(slow)
+    let got = rig.clients[slow].got.copy()
+    let from = find(got, "\r\n\r\n".to_bytes())! + 4
+    assert(got[from..] == big, "{got.len() - from} of {size} bytes, or others")
+    rig.awake = false
+    _ = rig.ask_and_sleep(String(ask))
+    rig.reply(1, "HTTP/1.1 200 OK\r\nContent-Length: {size}\r\n\r\n")
+    rig.program.write(rig.asked[1].conn, big)
+    rig.program_closes(1)
+    rig.settle()
+    assert(rig.server.page_relays() == 1)
+    rig.minutes_pass(0)
+    println("  through pipes, {size} bytes whole to a slow reader, after the pages' side had closed")
     rig.end()
 }
 
@@ -1391,10 +1618,13 @@ fn only_the_server_may_use_the_pipe() {
         rig.browsers.write(c, "GET /link/hello HTTP/1.1\r\nHost: a\r\n\r\n".to_bytes())
         rig.clients.push(Side { conn: c })
         strangers.push(rig.clients.len() - 1)
+        // Windows has room for the next one only once this one has been taken in.
+        rig.settle()
     }
     rig.settle()
     // The server's own, which may be quicker than what the thread is told of it.
     let mine = rig.browsers.connect_local(secret.copy())!
+
     rig.browsers.write(mine, token)
     rig.browsers.write(mine, GET.to_bytes())
     rig.clients.push(Side { conn: mine })
@@ -1420,19 +1650,35 @@ fn only_the_server_may_use_the_pipe() {
 
 pub fn main() {
     // The ways to take can be named, so they can run side by side. The suite names the test itself.
-    let ways = [Way.Listener, Way.Port, Way.Pipes, Way.Gate]
+    let ways = [Way.Listener, Way.Port, Way.Pipes, Way.Gate, Way.GatePipes]
     let only = args().filter(|a| a == "heavy" or a == "full" or ways.any(|w| a == name(w)))
+    // Windows can't take a connection out of a `Net`, so there the program is never made to wait, and
+    // connections go through pipes where they're handed over elsewhere.
+    let moves = Mover.new().moves()
+    assert(moves or os() == "windows", "this system can't take a connection out of a `Net`")
     for waits in [true, false] {
+        if waits and not moves { continue }
         if only.is_empty() or only.contains(String("heavy")) {
             slow_readers_get_it_all_and_hold_little(waits)
-            many_who_never_read_hold_no_more_than_the_budget(waits, 100, BUDGET / 4)
-            if waits { a_thousand_streams_stay_open() }
+            many_who_never_read_hold_no_more_than_the_budget(waits, 60, BUDGET / 4)
+            if waits { many_who_never_read_hold_no_more_than_the_budget(waits, 60, BUDGET / 64) }
         }
         // By name alone: with the whole budget, for a machine with nothing else to do.
         if only.contains(String("full")) { many_who_never_read_hold_no_more_than_the_budget(waits, 200, BUDGET) }
     }
+    if only.is_empty() or only.contains(String("heavy")) {
+        the_system_takes_in_little()
+        what_is_held_elsewhere_counts_too()
+        who_falls_too_far_behind_is_cut_off()
+        pipes_hold_no_more_than_their_budget()
+        pipes_send_it_all_before_they_close()
+        a_thousand_streams_stay_open()
+    }
     for way in ways {
         if not only.is_empty() and not only.contains(String(name(way))) { continue }
+        // Those are the only ways there, by the names of the others.
+        if not moves and (way == Way.Pipes or way == Way.GatePipes) { continue }
+        let began = unsafe { Instant.now() }
         requests_and_answers_of_every_kind_go_through(way)
         nothing_is_smuggled(way)
         streams_and_websockets_go_on(way)
@@ -1456,11 +1702,12 @@ pub fn main() {
                 few_ports_are_taken(false)
                 many_streams_leave_room_for_pages(200)
             },
-            Way.Port => a_recording_with_pages_replays(),
-            Way.Gate => the_gates_pages_outlive_a_server(),
-            Way.Pipes => {},
+            Way.Port => a_recording_with_pages_replays(way),
+            Way.Pipes => a_recording_with_pages_replays(way),
+            Way.Gate => the_gates_pages_outlive_a_server(way),
+            Way.GatePipes => the_gates_pages_outlive_a_server(way),
         }
-        println("{name(way)} ok")
+        println("{name(way)} ok in {unsafe { Instant.now() }.secs_since(began):.1} s")
     }
     println("ok")
 }

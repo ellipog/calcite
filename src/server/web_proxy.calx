@@ -13,7 +13,8 @@
 /// - **Slow readers.** A client that takes less than its program gives has the program wait: its
 ///   connection is taken out of the `Net` till the client has caught up (`server.web_move`). What's
 ///   on its way is held in memory, and all of it together has a limit, as an address's has and each
-///   connection's. Whoever holds the most is cut off first.
+///   connection's. Whoever holds the most is cut off first. On Windows nothing can be made to wait,
+///   so there a client that falls too far behind is cut off.
 /// - **A program that isn't there** for a moment, as while it starts, is tried again for a while. One
 ///   request at a time tries it, and the others wait for what comes of that, so many and no more.
 ///   Once it has been gone for longer they get their answer at once, till it's back.
@@ -48,8 +49,8 @@ const FEWEST: u64 = 16
 pub const MOST_EXTRA: usize = 32
 const EXTRA_NS: u64 = 2 * SECOND
 /// How many clients may be behind at once, with bytes that have waited for over `BEHIND_NS`. For each of
-/// them the system may hold about 1 MiB of its own on the way, which `BUDGET` knows nothing of. Whoever
-/// has been behind the longest is cut off first.
+/// them the system holds a few MiB of its own, most of it what the program has sent and nobody has read
+/// yet, which `BUDGET` knows nothing of. Whoever has been behind the longest is cut off first.
 pub const MOST_BEHIND: usize = 256
 const BEHIND_NS: u64 = SECOND
 
@@ -63,6 +64,9 @@ const HIGH: u64 = 262144
 const HIGH_FULL: u64 = 32768
 // The most a client may send ahead while an answer is on its way.
 const MAX_AHEAD: usize = 65536
+// The most the `Net` is given at once for one side where nothing can be made to wait. On Windows it sends
+// all it has in one go, and says no sooner than at the end that any of it went.
+const GIVEN: usize = 262144
 
 const SECOND: u64 = 1000000000
 /// How long a request's head may take once it has begun, and a new connection's to begin.
@@ -85,7 +89,7 @@ const IN_HAND_NS: u64 = SECOND
 // How long a request waits its turn for a connection: `MAX_PAIRS` streams that all come back at once
 // have theirs in less.
 const TURN_NS: u64 = 15 * SECOND
-// How many connections that are done are kept for the next request, and how lately one must have been
+// How many connections that are done are kept while nobody waits for one, and how lately one must have been
 // used for a request that can't be sent again: the program may be about to close it.
 const MOST_SPARE: usize = 32
 const SURE_NS: u64 = SECOND
@@ -224,12 +228,18 @@ impl Table {
 
 // --- one side of a connection --------------------------------------------------------------------
 
-// A client's connection, or a program's.
-struct End {
+/// A client's connection, or a program's.
+pub struct End {
     conn: Conn? = none
-    // Its socket while it's out of the `Net`, -1 while it isn't, and what's to go once it's back.
+    // Its socket while it's out of the `Net`, -1 while it isn't.
     socket: i64 = -1
+    // Whether the `Net` is given only so much at once, what's to go after that or once it's back in the
+    // `Net`, and how much of that has gone.
+    piecewise: bool = false
     late: List<u8> = List<u8>()
+    late_at: usize = 0
+    // How long it may linger as it closes, once all that has gone.
+    closes: i64? = none
     // How many bytes went on it, how many of them had left when that last changed, and when it did.
     given: u64 = 0
     gone: u64 = 0
@@ -242,23 +252,59 @@ struct End {
 }
 
 impl End {
-    fn of(c: Conn, now: u64) -> End {
-        return End { conn: some(c), moved: now, judged: now }
+    /// `c`, whose other side is made to wait where it gets ahead of this one, or, with `piecewise`, isn't.
+    pub fn of(c: Conn, now: u64, piecewise: bool) -> End {
+        return End { conn: some(c), piecewise: piecewise, moved: now, judged: now }
+    }
+
+    /// Whether it's `c`.
+    pub fn is(self, c: Conn) -> bool {
+        return self.conn == some(c)
     }
 
     fn there(self) -> bool {
         return self.conn != none or self.socket >= 0
     }
 
-    fn send(mut self, net: Net, bytes: List<u8>) {
+    pub fn send(mut self, net: Net, bytes: List<u8>) {
         if bytes.is_empty() or not self.there() { return }
         self.given += u64(bytes.len())
-        if let c = self.conn { net.write(c, bytes) } else { self.late.extend(bytes) }
+        if not self.piecewise {
+            if let c = self.conn { net.write(c, bytes) } else { self.late.extend(bytes) }
+            return
+        }
+        self.late.extend(bytes)
+        self.feed(net)
     }
 
-    fn waiting(self, net: Net) -> u64 {
+    /// Gives the `Net` more of what waits, once it has sent half of what it had, and closes the connection
+    /// after the last of it where it's to be closed.
+    pub fn feed(mut self, net: Net) {
+        if not self.piecewise { return }
+        let c = self.conn else return
+        if self.late_at < self.late.len() {
+            let has = net.queued(c)
+            if has > GIVEN / 2 { return }
+            let end = (self.late_at + GIVEN - has).min(self.late.len())
+            net.write(c, self.late[self.late_at..end])
+            self.late_at = end
+            if end < self.late.len() {
+                // What has gone is let go of now and then, not each time all the rest would be copied.
+                if self.late_at >= 1048576 {
+                    self.late = self.late[self.late_at..].copy()
+                    self.late_at = 0
+                }
+                return
+            }
+            self.late = List<u8>()
+            self.late_at = 0
+        }
+        if let linger_ms = self.closes.take() { net.close(c, linger_ms) }
+    }
+
+    pub fn waiting(self, net: Net) -> u64 {
         let queued = if let c = self.conn { net.queued(c) } else { 0usize }
-        return u64(queued + self.late.len())
+        return u64(queued + self.late.len() - self.late_at)
     }
 
     // Puts it back in the `Net`. False where its socket is no good any more.
@@ -281,24 +327,28 @@ impl End {
         }
     }
 
-    // Closes it once what's queued has gone.
-    fn close(mut self, net: Net, linger_ms: i64) {
-        if self.back(net) {
-            if let c = self.conn { net.close(c, linger_ms) }
+    /// Closes it once all that waits has gone.
+    pub fn close(mut self, net: Net, linger_ms: i64) {
+        if not self.back(net) { return }
+        if self.late_at < self.late.len() {
+            self.closes = some(linger_ms)
+        } else if let c = self.conn {
+            net.close(c, linger_ms)
         }
     }
 
-    // Closes it at once.
-    fn cut(mut self, net: Net) {
+    /// Closes it at once.
+    pub fn cut(mut self, net: Net) {
         if let c = self.conn { net.abort(c) }
         if self.socket >= 0 { close_socket(self.socket) }
         self.conn = none
         self.socket = -1
         self.late = List<u8>()
+        self.late_at = 0
     }
 
-    // Whether the other side has stopped taking what's sent, or takes it too slowly to wait for.
-    fn stalled(mut self, net: Net, now: u64) -> bool {
+    /// Whether the other side has stopped taking what's sent, or takes it too slowly to wait for.
+    pub fn stalled(mut self, net: Net, now: u64) -> bool {
         // One that's out of the `Net` can take nothing, which isn't its fault.
         if self.socket >= 0 {
             self.moved = now
@@ -371,9 +421,10 @@ struct Pair {
     place: u64 = 0
     wanted_since: u64 = 0
     fresh: bool = false
-    // When it got one, and whether that had had an answer before this one.
+    // When it got one, whether that had had an answer before this one, and whether it has opened.
     asked_at: u64 = 0
     used: bool = false
+    opened: bool = false
     // One that's done, for the next request, whoever's that is.
     spare: Conn? = none
     // The answer's head as it comes, and its body, which is sent on in chunks or not.
@@ -425,6 +476,8 @@ fn run(own_turn: own Turn) -> Pair {
         What.ProgramClosed => p.program_closed(t.net, t.table.value, t.now),
         What.Given(c, used) => p.given(t.net, t.table.value, c, used, t.now),
         What.Refused => {
+            p.asked_at = t.now
+            p.opened = false
             p.no_answer(t.net, t.table.value, t.now)
             p.go(t.net, t.table.value, t.now)
         },
@@ -534,8 +587,9 @@ impl Pair {
     }
 
     fn given(mut self, net: Net, table: Table, c: Conn, used: bool, now: u64) {
-        self.program = End.of(c, now)
+        self.program = End.of(c, now, self.client.piecewise)
         self.used = used
+        self.opened = used
         self.wants = false
         self.asked_at = now
         let r = self.request.copy() else return
@@ -548,7 +602,8 @@ impl Pair {
     // where that can do no harm, or else the client is told.
     fn no_answer(mut self, net: Net, table: Table, now: u64) {
         self.failed = true
-        if self.waits_from == 0 { self.waits_from = now }
+        // Windows tries for up to 2 seconds itself before it says that a connection was refused.
+        if self.waits_from == 0 { self.waits_from = if self.opened { now } else { self.asked_at } }
         if (if let r = self.request { r.repeatable() } else { false }) { self.want(now, true) } else { _ = self.away(net, table, now) }
     }
 
@@ -867,8 +922,8 @@ struct Spare {
 }
 
 // A program that refused a connection or closed one without a word, since `since`: when it may be
-// tried again and the pause after that, and the connection it's being tried on, since when it has been
-// open.
+// tried again and the pause after that, and the connection it's being tried on, since when that is and
+// since when it has been open.
 struct Away {
     host: String
     port: u16
@@ -876,6 +931,7 @@ struct Away {
     next: u64
     pause: u64 = PAUSE_NS
     probe: Conn? = none
+    probed: u64 = 0
     open_since: u64 = 0
 }
 
@@ -918,8 +974,10 @@ pub struct PageServer {
     // The programs that aren't there now.
     away: List<Away> = List<Away>()
     expected: List<(List<u8>, Address, i64, u64)> = List<(List<u8>, Address, i64, u64)>()
-    /// The most bytes held for all of them together.
+    /// The most bytes held for all of them together, and how many of those the thread that passes on
+    /// clients' bytes holds.
     pub budget: u64 = BUDGET
+    pub elsewhere: u64 = 0
     /// How many bytes were held at the last look, and the most there ever were, before anyone was
     /// cut off for it.
     pub held: u64 = 0
@@ -985,6 +1043,7 @@ impl PageServer {
     /// Takes on the client whose connection is `socket`, from `peer`, whose address counts as
     /// `origin`, and who has sent `bytes`.
     pub fn take(mut self, socket: i64, peer: Address, origin: i64, bytes: own List<u8>, now: u64) {
+        self.mover.narrow(socket)
         match self.net.adopt(socket) {
             ok(c) => self.take_conn(c, peer, origin, bytes, now),
             err(_) => close_socket(socket),
@@ -1012,7 +1071,7 @@ impl PageServer {
         }
         if i == self.pairs.len() { self.pairs.push(none) }
         if extra { self.extras += 1 }
-        self.pairs[i] = some(Pair { client: End.of(c, now), address: text, origin: counted, extra: extra, since: now, heard: now, body: Body.new(Length.Nothing), reply: Body.new(Length.Nothing) })
+        self.pairs[i] = some(Pair { client: End.of(c, now, not self.holds_back), address: text, origin: counted, extra: extra, since: now, heard: now, body: Body.new(Length.Nothing), reply: Body.new(Length.Nothing) })
         self.count += 1
         self.name(c, i, true)
         self.touched.push(i)
@@ -1087,11 +1146,11 @@ impl PageServer {
                     }
                 }
                 if let c = after.spare.take() {
-                    if let r = after.route { self.keep_spare(Spare { conn: c, host: r.host.copy(), port: r.port, since: now }) } else { self.net.abort(c) }
+                    if let r = after.route { self.spares.push(Spare { conn: c, host: r.host.copy(), port: r.port, since: now }) } else { self.net.abort(c) }
                 }
                 if let r = after.route {
                     if after.failed {
-                        self.missed(r, now)
+                        self.missed(r, after.waits_from, now)
                     } else if not self.away.is_empty() and (after.stage == Stage.Answering or after.stage == Stage.Tunnel) {
                         self.away.retain(|a| a.host != r.host or a.port != r.port)
                     }
@@ -1132,10 +1191,10 @@ impl PageServer {
         return all < (self.most / 4).max(1) and (origin == 0 or most == 0 or from_it < most)
     }
 
-    // The program of `r` didn't answer: it's tried again after a pause.
-    fn missed(mut self, r: Route, now: u64) {
+    // The program of `r` hasn't answered since `since`: it's tried again after a pause.
+    fn missed(mut self, r: Route, since: u64, now: u64) {
         let at = self.away.position(|a| a.host == r.host and a.port == r.port) else {
-            self.away.push(Away { host: r.host.copy(), port: r.port, since: now, next: now + PAUSE_NS })
+            self.away.push(Away { host: r.host.copy(), port: r.port, since: since, next: now + PAUSE_NS })
             return
         }
         // Others may have been asked before it was known.
@@ -1144,11 +1203,6 @@ impl PageServer {
         self.away[at].next = now + self.away[at].pause
         self.away[at].probe = none
         self.away[at].open_since = 0
-    }
-
-    fn keep_spare(mut self, s: own Spare) {
-        if self.spares.len() >= MOST_SPARE { self.net.abort(self.spares.remove(0).conn) }
-        self.spares.push(s)
     }
 
     // Gives those in line their connections to programs, the first first: one that's done, or a new one
@@ -1198,7 +1252,10 @@ impl PageServer {
                 // One tries it at a time, once the pause is over.
                 if self.away[k].probe != none or now < self.away[k].next {
                     held_up += 1
-                    let gone = self.away[k].probe == none and now - self.away[k].since >= RETRY_NS
+                    // Nobody waits for one that takes long to be refused, as on Windows, where it has been
+                    // gone for so long already.
+                    let known = self.away[k].probe == none or now - self.away[k].probed >= UP_NS
+                    let gone = known and now - self.away[k].since >= RETRY_NS
                     if gone or held_up > MAX_WAITING or now.saturating_sub(from) >= RETRY_NS { self.turn(i, What.GiveUp, now) }
                     continue
                 }
@@ -1222,7 +1279,10 @@ impl PageServer {
                     ok(c) => {
                         self.earned -= NEW_NS
                         self.made += 1
-                        if let k = away { self.away[k].probe = some(c) }
+                        if let k = away {
+                            self.away[k].probe = some(c)
+                            self.away[k].probed = now
+                        }
                         self.name(c, i, false)
                         self.turn(i, What.Given(c, false), now)
                     },
@@ -1292,6 +1352,9 @@ impl PageServer {
                 }
             },
             Event.Connected(c) => {
+                if let (i, false) = self.whose(c) {
+                    if let p = mut self.pairs[i] { p.opened = true }
+                }
                 for a in mut self.away {
                     if a.probe == some(c) { a.open_since = now }
                 }
@@ -1329,6 +1392,8 @@ impl PageServer {
     /// what takes too long or holds too much. Run after each poll's events.
     pub fn step(mut self, now: u64) {
         self.hand_out(now)
+        // Those in line have had theirs. Many answers may end at once, and each would need a new one.
+        while self.spares.len() > MOST_SPARE { self.net.abort(self.spares.remove(0).conn) }
         self.net.flush()
         for i in self.touched.copy() { self.balance(i, now) }
         self.touched.clear()
@@ -1365,6 +1430,8 @@ impl PageServer {
         let net = self.net
         let high = if self.held > self.budget / 4 { HIGH_FULL } else { HIGH }
         var p = self.pairs[i].take() else return
+        p.client.feed(net)
+        p.program.feed(net)
         let down = p.client.waiting(net)
         // A body whose program can't be asked yet waits here.
         let up = p.program.waiting(net) + (if p.wants { u64(p.inbox.len()) } else { 0u64 })
@@ -1443,6 +1510,8 @@ impl PageServer {
             var stuck = false
             if let p = mut self.pairs[i] {
                 let c = p.client.conn else continue
+                // It goes after all that waits.
+                if p.client.late_at < p.client.late.len() { continue }
                 let feed = p.feed.take() else continue
                 var f = feed
                 let room = if self.allowance.left() { share } else { 0u64 }
@@ -1469,7 +1538,8 @@ impl PageServer {
     // behind the longest where too many are.
     fn keep_to_budget(mut self, now: u64) {
         let net = self.net
-        var sizes = List<(u64, i64, usize)>()
+        // Each with whether it can grow no more, as one side of it waits.
+        var sizes = List<(u64, i64, usize, bool)>()
         var behind = List<(u64, usize)>()
         var all: u64 = 0
         var busy = false
@@ -1485,18 +1555,19 @@ impl PageServer {
             if p.client.waiting(net) > 0 or p.program.waiting(net) > 0 { busy = true }
             if n == 0 { continue }
             all += n
-            sizes.push((n, p.origin, i))
+            sizes.push((n, p.origin, i, p.program.socket >= 0 or p.client.socket >= 0))
         }
         self.busy = busy
         self.peak = self.peak.max(all)
         sizes.sort_by(|a, b| b.0.cmp(a.0))
         var by_address = Map<i64, u64>()
-        for (n, origin, _) in sizes {
+        for (n, origin, _, _) in sizes {
             if origin != 0 { by_address.insert(origin, (by_address.get(origin) ?? 0) + n) }
         }
-        for (n, origin, i) in sizes {
+        for (n, origin, i, waits) in sizes {
             let its = if origin == 0 { 0u64 } else { by_address.get(origin) ?? 0 }
-            if n <= PAIR_BUDGET and its <= ADDRESS_BUDGET and all <= self.budget { continue }
+            // A quick program may have sent more than that by the time it's made to wait.
+            if (n <= PAIR_BUDGET or waits) and its <= ADDRESS_BUDGET and all + self.elsewhere <= self.budget { continue }
             self.cut(i)
             all -= n
             if origin != 0 { by_address.insert(origin, its - n) }

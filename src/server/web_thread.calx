@@ -12,7 +12,7 @@
 module server.web_thread
 
 import server.open_files.{raise_open_files}
-import server.web_proxy.{BUDGET, PAIR_BUDGET, PageServer, TOKEN, Table, room_for}
+import server.web_proxy.{BUDGET, End, PAIR_BUDGET, PageServer, TOKEN, Table, room_for}
 import server.web_move.{Mover}
 import std.bytes.{hex}
 import std.crypto.{random_bytes}
@@ -27,10 +27,15 @@ const MOST_PANICS: usize = 50
 
 const LINGER_MS: i64 = 5000
 
+// How often what's passed on is looked at, in ns.
+const SWEEP_NS: u64 = 4000000
+
 enum Say {
     Tell(Table)
     Take { socket: i64, peer: Address, origin: i64, bytes: List<u8> }
     Expect { token: List<u8>, peer: Address, origin: i64 }
+    /// How many bytes the other thread holds of the clients whose bytes it passes on.
+    Held(u64)
     /// For the tests: a request for `/panic` meets a bug, or the loop does.
     Trap(bool)
     Stop
@@ -44,6 +49,23 @@ pub enum Told {
     GaveUp
 }
 
+// A client whose bytes are passed on, and its pipe till that closes.
+struct Relay {
+    client: End
+    pipe: Conn?
+}
+
+impl Relay {
+    fn holds(self, net: Net) -> u64 {
+        return self.client.waiting(net) + (if let p = self.pipe { u64(net.queued(p)) } else { 0u64 })
+    }
+
+    fn cut(mut self, net: Net) {
+        self.client.cut(net)
+        if let p = self.pipe { net.abort(p) }
+    }
+}
+
 /// The thread, for the one that has the clients.
 pub struct Pages {
     to: Sender<Say>
@@ -54,14 +76,26 @@ pub struct Pages {
     mover: Mover
     // Where the pipes lead, empty where connections are handed over, and each client that has one.
     pipe: String
-    relays: List<(Conn, Conn)> = List<(Conn, Conn)>()
+    relays: List<Relay> = List<Relay>()
+    // The clock those go by, and when they were last looked at.
+    began: Instant
+    swept: u64 = 0
+    // The most bytes held for all pages together, here and in the thread, and how many it was last told
+    // are held here.
+    budget: u64
+    said: u64 = 0
+    /// The most that ever were held here.
+    pub peak: u64 = 0
+    /// For the tests: how far ahead that clock is.
+    pub ahead: u64 = 0
     /// The port it listens on itself, 0 where it doesn't.
     pub port: u16
 }
 
 impl Pages {
-    /// Starts it, listening on `bind` where that's given. With `pipes` it works as on Windows.
-    pub fn start(bind: (String, u16)?, pipes: bool = false) -> Pages ! String {
+    /// Starts it, listening on `bind` where that's given. With `pipes` it works as on Windows: clients'
+    /// bytes are passed on, and nothing is made to wait.
+    pub fn start(bind: (String, u16)?, pipes: bool = false, budget: u64 = BUDGET) -> Pages ! String {
         let net = match Net.new() {
             ok(n) => n,
             err(e) => fail "{e}",
@@ -77,6 +111,9 @@ impl Pages {
             }
         }
         let mover = Mover.new()
+        if port != 0 {
+            if let socket = net.listen_socket(port) { mover.narrow(socket) }
+        }
         var pipe = String()
         if pipes or not mover.moves() {
             pipe = "calcite-pages-{hex(random_bytes(16))}"
@@ -94,8 +131,8 @@ impl Pages {
         let told = Receiver<Told>()
         // Windows has no limit on open files, and a system that doesn't say what it is may have a low one.
         let most = room_for(raise_open_files() ?? if os() == "windows" { u64.MAX } else { 0u64 })
-        let thread = unsafe { Thread.spawn(Serving { net: net, inbox: inbox, told: told.sender(), port: port, most: most }) }
-        return Pages { to: to, told: told, waker: waker, thread: thread, mover: mover, pipe: pipe, port: port }
+        let thread = unsafe { Thread.spawn(Serving { net: net, inbox: inbox, told: told.sender(), port: port, most: most, pipes: pipes, budget: budget }) }
+        return Pages { to: to, told: told, waker: waker, thread: thread, mover: mover, pipe: pipe, began: unsafe { Instant.now() }, budget: budget, port: port }
     }
 
     /// Has it serve `table` from now on.
@@ -125,8 +162,12 @@ impl Pages {
         self.waker.wake()
         net.write(pipe, token)
         net.write(pipe, all)
-        self.relays.push((c, pipe))
+        self.relays.push(Relay { client: End.of(c, self.now(), true), pipe: some(pipe) })
         return true
+    }
+
+    fn now(self) -> u64 {
+        return unsafe { Instant.now() }.nanos_since(self.began) + self.ahead
     }
 
     /// Whether `e` is of a connection whose bytes it passes on, done.
@@ -138,45 +179,75 @@ impl Pages {
             Event.Connected(c) => c,
             _ => return false,
         }
-        let at = self.relays.position(|r| r.0 == c or r.1 == c) else return false
-        let (client, pipe) = self.relays[at]
-        let other = if c == client { pipe } else { client }
+        let at = self.relays.position(|r| r.client.is(c) or r.pipe == some(c)) else return false
+        let by_client = self.relays[at].client.is(c)
         match e {
             Event.Received(_) => {
                 var bytes = List<u8>()
                 _ = net.read(c, mut bytes)
-                net.write(other, bytes)
-                self.keep_to_budget(net)
+                if by_client {
+                    if let p = self.relays[at].pipe { net.write(p, bytes) }
+                } else {
+                    self.relays[at].client.send(net, bytes)
+                }
+                if self.relays[at].holds(net) > PAIR_BUDGET {
+                    var r = self.relays.remove(at)
+                    r.cut(net)
+                }
             },
             Event.Closed(_) => {
-                _ = self.relays.remove(at)
-                net.close(other, LINGER_MS)
+                if by_client {
+                    let r = self.relays.remove(at)
+                    if let p = r.pipe { net.close(p, LINGER_MS) }
+                } else {
+                    // The client gets what's still on its way first, and counts till then.
+                    self.relays[at].pipe = none
+                    self.relays[at].client.close(net, LINGER_MS)
+                }
             },
             _ => {},
         }
         return true
     }
 
-    // Cuts off whoever has the most waiting, till it all fits. `Net` reads what comes whatever is
-    // waiting, so nothing gentler works here.
-    fn keep_to_budget(mut self, net: Net) {
-        loop {
-            var all: u64 = 0
-            var most: u64 = 0
-            var at: usize = 0
-            for i in 0..self.relays.len() {
-                let (client, pipe) = self.relays[i]
-                let n = u64(net.queued(client) + net.queued(pipe))
-                all += n
-                if n > most {
-                    most = n
-                    at = i
-                }
+    /// Goes on with the clients whose bytes are passed on, gives up those that take nothing, and cuts
+    /// off whoever has the most waiting till it all fits: `Net` reads what comes whatever is waiting, so
+    /// nothing gentler works here. Run between polls.
+    pub fn step(mut self, net: Net) {
+        if self.relays.is_empty() and self.said == 0 { return }
+        let now = self.now()
+        if now.saturating_sub(self.swept) < SWEEP_NS { return }
+        self.swept = now
+        var sizes = List<(u64, usize)>()
+        var all: u64 = 0
+        var gone = List<usize>()
+        for i in 0..self.relays.len() {
+            self.relays[i].client.feed(net)
+            let n = self.relays[i].holds(net)
+            all += n
+            if self.relays[i].client.stalled(net, now) { gone.push(i) } else if n > 0 { sizes.push((n, i)) }
+        }
+        self.peak = self.peak.max(all)
+        // A quarter is the thread's at least, so those who keep up have room there.
+        let most = self.budget / 4 * 3
+        if all > most {
+            sizes.sort()
+            while all > most {
+                let (n, i) = sizes.pop() else break
+                all -= n
+                gone.push(i)
             }
-            if most <= PAIR_BUDGET and all <= BUDGET { return }
-            let (client, pipe) = self.relays.remove(at)
-            net.abort(client)
-            net.abort(pipe)
+        }
+        // From the last, so the others stay where they are.
+        gone.sort()
+        while let i = gone.pop() {
+            var r = self.relays.remove(i)
+            r.cut(net)
+        }
+        if all > self.said + self.budget / 64 or all + self.budget / 64 < self.said or (all == 0 and self.said > 0) {
+            self.said = all
+            self.to.send(Say.Held(all))
+            self.waker.wake()
         }
     }
 
@@ -203,10 +274,7 @@ impl Pages {
         me.to.send(Say.Stop)
         me.waker.wake()
         if let n = net {
-            for (client, pipe) in me.relays {
-                n.abort(client)
-                n.abort(pipe)
-            }
+            for r in mut me.relays { r.cut(n) }
         }
         if waits { me.thread.join() }
     }
@@ -217,8 +285,20 @@ struct Serving {
     inbox: Receiver<Say>
     told: Sender<Told>
     port: u16
-    // How many connections it may have.
+    // How many connections it may have, whether it does without making any wait, and how many bytes may
+    // be held.
     most: usize
+    pipes: bool
+    budget: u64
+}
+
+impl Serving {
+    fn server(self) -> PageServer {
+        var s = PageServer.new(self.net, self.most)
+        if self.pipes { s.holds_back = false }
+        s.budget = self.budget
+        return s
+    }
 }
 
 // One turn of the loop, which `isolate_owned` runs.
@@ -237,6 +317,7 @@ fn round(own_round: own Round) -> PageServer {
             Say.Tell(table) => server.tell(table.copy()),
             Say.Take { socket: socket, peer: peer, origin: origin, bytes: bytes } => server.take(socket, peer, origin, bytes.copy(), r.now),
             Say.Expect { token: token, peer: peer, origin: origin } => server.expect(token, peer, origin, r.now),
+            Say.Held(n) => server.elsewhere = n,
             Say.Trap(whole) => {
                 if whole { panic("a trap") }
                 server.trap = "/panic"
@@ -255,7 +336,7 @@ impl Task for Serving {
         var me = self
         let net = me.net
         let start = unsafe { Instant.now() }
-        var server = PageServer.new(net, me.most)
+        var server = me.server()
         var table = Shared(Table {})
         var wait: i64 = 2000
         var bugs: usize = 0
@@ -304,7 +385,7 @@ impl Task for Serving {
                     bugs += 1
                     seen = 0
                     me.told.send(if bugs > MOST_PANICS { Told.GaveUp } else { Told.Panicked })
-                    server = PageServer.new(net, me.most)
+                    server = me.server()
                     server.table = table.copy()
                 },
             }
