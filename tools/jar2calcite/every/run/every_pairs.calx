@@ -1,0 +1,771 @@
+import every_calls.{call}
+import every_fork.{Copied, leave, split}
+import every_types.{Case, Got, OBJECT_NAME, Type}
+import every_values.{Given, Names, brief, first, java, prepared, said, told}
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.classes.{COMPONENT, STRING}
+import jrt.component.{as_hover_event, json_of}
+import jrt.every_pool.{Entry}
+import jrt.object.{text_of}
+import jrt.vm.{Vm}
+
+// Whether what was set can be read. Each method that sets something, `setName`, `addFlag` or a builder's `name`, is
+// called on an object of each class that has it, and then what tells of it is asked: `getName`, `hasFlag`, `getFlags`,
+// or `name` of what the builder builds. Then the same is asked of
+//
+// - a clone, and of the first once the clone was given another value,
+// - what comes back from a configuration, if the class can be saved in one,
+// - an item's meta once the item was bytes,
+// - a block's state once it was put in the world and taken from there again.
+//
+// And what was added is taken out again with `removeFlag`, which has to show too. A setter that only tells the server
+// can't be asked about here, where nothing stands behind the server's answers: those are counted by themselves.
+
+/// How many values each is given.
+const TRIES: usize = 6
+/// What doesn't return is said with what each step is called.
+const CLONE: str = "clone()"
+const SAVED: str = "a configuration"
+const BYTES: str = "an item's bytes"
+const PLACED: str = "update()"
+
+/// How a method tells what was set.
+enum How {
+    /// It gives the value.
+    Gives
+    /// It gives many, and the value is one.
+    Holds
+    /// It says yes.
+    Agrees
+}
+
+/// A question that tells whether a value was set.
+struct Ask {
+    get: usize
+    how: How
+    /// The first of what was given goes to the one that asks too: `setFlag(flag, true)` and `getFlag(flag)`.
+    front: usize
+    /// Whether it's asked of what `build()` gives.
+    of_built: bool
+}
+
+/// How one answer was.
+enum Heard {
+    Yes
+    No
+    /// Nobody but the server knows.
+    Unknown
+}
+
+/// One value it was given.
+struct Put {
+    refs: List<Ref>
+    numbers: List<i64>
+    want: Got
+    text: String
+}
+
+struct Index {
+    by_name: Map<String, List<usize>>
+}
+
+/// All pairs of one run, a line for the results for each.
+pub fn all_pairs(vm: mut Vm, cases: List<Case>, only: String) -> List<String> {
+    var index = Index { by_name: Map() }
+    for (i, c) in cases.enumerate() {
+        if c.how != "on" { continue }
+        if not index.by_name.contains(c.name) { index.by_name.insert(c.name.copy(), []) }
+        index.by_name[c.name].push(i)
+    }
+    var out: List<String> = []
+    var seen = Set<i32>()
+    let pool = vm.pool.all.copy()
+    for e in pool {
+        if seen.contains(e.class) { continue }
+        seen.insert(e.class)
+        for (i, c) in cases.enumerate() {
+            if c.how != "on" or c.params.is_empty() or not c.has(e.class) { continue }
+            if not only.is_empty() and not c.key().contains(only) { continue }
+            let asks = asks_of(mut vm, cases, index, c, e.class, false)
+            if asks.is_empty() and not (is_setter(c) and found(cases, index, e.class, "build", []) != none) { continue }
+            out.push("Q\tasked\t{c.key()}\t\t{vm.classes[usize.wrap(e.class)].name}\t{c.module_name}")
+            let copied = split()
+            if copied.pid == 0 {
+                one_setter(mut vm, copied, cases, index, i, e, asks)
+                leave()
+            }
+            let ended = copied.wait()
+            let place = vm.classes[usize.wrap(e.class)].name.copy()
+            var given = String()
+            for line in ended.said.lines() {
+                let p = line.split("\t")
+                if p.len() == 3 and p[0] == "Q" {
+                    out.push("Q\t{p[1]}\t{c.key()}\t{p[2]}\t{place}\t{c.module_name}")
+                } else if p.len() == 4 and p[0] == "A" {
+                    out.push("F\t{p[1]}\t{c.key()}\t{place}\t{p[2]}\t{p[3]}")
+                } else if p.len() == 2 and p[0] == "T" {
+                    given = p[1].copy()
+                }
+            }
+            if ended.signal != 0 or ended.code != 0 {
+                let why = ended.said.lines().filter(|l| l.contains("panic") or l.contains("memory"))
+                out.push("F\t{if ended.signal == 24 or ended.signal == 14 { "4" } else { "1" }}\t{c.key()}\t{place}\t{given}\tended it while its value was read ({ended.signal}/{ended.code}): {if why.is_empty() { String() } else { first(why[0], 300) }}")
+            }
+        }
+    }
+    return out
+}
+
+// Whether a builder's method gives the builder again or nothing.
+fn is_setter(c: Case) -> bool {
+    return c.result == "V" or c.desc.ends_with(")L{c.owner};")
+}
+
+// What tells of what `s` sets, on an object of `class`, or on what a builder built if `of_built`.
+fn asks_of(vm: mut Vm, cases: List<Case>, index: Index, s: Case, class: i32, of_built: bool) -> List<Ask> {
+    var out: List<Ask> = []
+    let n = s.params.len()
+    let front = s.params[..n - 1].copy()
+    let value = s.params[n - 1].copy()
+    let name = s.name.copy()
+    if let base = after(name, "set") {
+        let low = lower(base)
+        var names: List<String> = ["get{base}", "is{base}", "has{base}", "should{base}", "can{base}", low, base.copy()]
+        if base.is_empty() { names = ["get"] }
+        // `hasGlint()` says whether there's a value, not which.
+        if value == "Ljava/lang/Boolean;" { names.retain(|x| not x.starts_with("has")) }
+        for g in names {
+            if let at = found(cases, index, class, g, front) {
+                if fits(mut vm, value, cases[at].result) and holds_alike(mut vm, s.takes[n - 1], cases[at].gives) { out.push(Ask { get: at, how: How.Gives, front: n - 1, of_built: of_built }) }
+            }
+        }
+        return out
+    }
+    // A buffer's `put(x)` is at its next place, and `get()` is what's after that.
+    if name == "get" or (name == "put" and n == 1) { return out }
+    if name == "put" {
+        if let at = found(cases, index, class, "get", front) {
+            if fits(mut vm, value, cases[at].result) { out.push(Ask { get: at, how: How.Gives, front: n - 1, of_built: of_built }) }
+        }
+        return out
+    }
+    if let base = after(name, "add") {
+        let whole = s.params.copy()
+        var names: List<String> = ["has{base}", "contains{base}", "is{base}"]
+        if base.is_empty() { names = ["contains"] }
+        for g in names {
+            for k in [n, 1] {
+                if k > n { continue }
+                if let at = found(cases, index, class, g, whole[..k].copy()) {
+                    if cases[at].result == "Z" {
+                        out.push(Ask { get: at, how: How.Agrees, front: k, of_built: of_built })
+                        break
+                    }
+                }
+            }
+        }
+        if not base.is_empty() and n == 1 {
+            let stem = if base.ends_with("y") { "{base[..base.len() - 1]}ies" } else { "{base}s" }
+            for g in ["get{stem}", "get{base}es", "get{base}", lower(stem)] {
+                if let at = found(cases, index, class, g, []) {
+                    let gives = cases[at].result.copy()
+                    if (gives.starts_with("[") or is_kind(mut vm, gives, "java/util/Collection") or is_kind(mut vm, gives, "java/util/Map")) and holds_some(mut vm, s.takes[0], cases[at].gives) {
+                        out.push(Ask { get: at, how: How.Holds, front: 0, of_built: of_built })
+                    }
+                }
+            }
+        }
+        return out
+    }
+    for start in ["get", "is", "has", "remove", "can"] {
+        if let base = after(name, start) {
+            if not base.is_empty() or start == "remove" { return out }
+        }
+    }
+    if n > 1 or not (of_built or s.result == "V" or gives_itself(mut vm, s, class)) { return out }
+    var names: List<String> = [name.copy()]
+    if of_built { names.extend(["get{upper(name)}", "is{upper(name)}", "has{upper(name)}"]) }
+    for g in names {
+        if let at = found(cases, index, class, g, front) {
+            if fits(mut vm, value, cases[at].result) and holds_alike(mut vm, s.takes[n - 1], cases[at].gives) { out.push(Ask { get: at, how: How.Gives, front: n - 1, of_built: of_built }) }
+        }
+    }
+    return out
+}
+
+// Whether what a method gives is of its object's own type, as a builder's is.
+fn gives_itself(vm: mut Vm, s: Case, class: i32) -> bool {
+    if not s.result.starts_with("L") or s.result == "Ljava/lang/Object;" { return false }
+    let gives = vm.find_class(s.result[1..s.result.len() - 1].copy()) else return false
+    return vm.extends(class, gives)
+}
+
+// Whether a list of one type can be a list of another: the pages of a book are texts for one method and components for
+// the next.
+fn holds_alike(vm: mut Vm, takes: Type, gives: Type?) -> bool {
+    let other = gives else return true
+    if takes.inside.len() != other.inside.len() { return true }
+    for (i, one) in takes.inside.enumerate() {
+        if not is_related(mut vm, one, other.inside[i]) { return false }
+    }
+    return true
+}
+
+// Whether a method's many can hold what another adds: one, or many at once.
+fn holds_some(vm: mut Vm, takes: Type, gives: Type?) -> bool {
+    let all = gives else return true
+    var one = takes.copy()
+    if one.dims > 0 {
+        one.dims -= 1
+    } else if one.inside.len() == 1 {
+        one = one.inside[0].copy()
+    }
+    if all.dims > 0 { return is_related(mut vm, one, Type { name: all.name.copy(), inside: [], dims: all.dims - 1 }) }
+    return all.inside.is_empty() or is_related(mut vm, one, all.inside[0])
+}
+
+fn is_related(vm: mut Vm, a: Type, b: Type) -> bool {
+    if a.name == b.name or a.name == OBJECT_NAME or b.name == OBJECT_NAME { return true }
+    let one = vm.find_class(a.name.copy()) else return true
+    let other = vm.find_class(b.name.copy()) else return true
+    return vm.extends(one, other) or vm.extends(other, one)
+}
+
+fn upper(name: String) -> String {
+    return if name.is_empty() { String() } else { "{name[..1].to_upper_root()}{name[1..]}" }
+}
+
+// What's after a word a name begins with, if it's a word: `setX` but not `settle`.
+fn after(name: String, start: str) -> String? {
+    if not name.starts_with(start) { return none }
+    let rest = name[start.len()..].copy()
+    if rest.is_empty() { return some(rest) }
+    let b = rest.byte_at(0)
+    return if b >= b'A' and b <= b'Z' { some(rest) } else { none }
+}
+
+fn lower(name: String) -> String {
+    return if name.is_empty() { String() } else { "{name[..1].to_lower_root()}{name[1..]}" }
+}
+
+fn found(cases: List<Case>, index: Index, class: i32, name: String, params: List<String>) -> usize? {
+    let all = index.by_name.find(name) else return none
+    for i in all {
+        if cases[i].has(class) and cases[i].params == params { return some(i) }
+    }
+    return none
+}
+
+fn is_kind(vm: mut Vm, desc: String, name: str) -> bool {
+    if not desc.starts_with("L") { return false }
+    let class = vm.find_class(desc[1..desc.len() - 1].copy()) else return false
+    let above = vm.find_class(name) else return false
+    return vm.extends(class, above)
+}
+
+// Whether what a method gives can be what another takes.
+fn fits(vm: mut Vm, takes: String, gives: String) -> bool {
+    if takes == gives { return true }
+    let (a, b) = (plain(takes), plain(gives))
+    if a.len() == 1 or b.len() == 1 {
+        return a.len() == 1 and b.len() == 1 and (a == "Z") == (b == "Z") and a != "V" and b != "V"
+    }
+    if takes.starts_with("[") or gives.starts_with("[") or gives == "Ljava/lang/Object;" { return false }
+    let one = vm.find_class(takes[1..takes.len() - 1].copy()) else return false
+    let other = vm.find_class(gives[1..gives.len() - 1].copy()) else return false
+    return vm.extends(one, other) or vm.extends(other, one)
+}
+
+// A box as what's in it.
+fn plain(desc: String) -> String {
+    return match desc {
+        "Ljava/lang/Integer;" => "I",
+        "Ljava/lang/Long;" => "J",
+        "Ljava/lang/Double;" => "D",
+        "Ljava/lang/Float;" => "F",
+        "Ljava/lang/Boolean;" => "Z",
+        "Ljava/lang/Short;" => "S",
+        "Ljava/lang/Byte;" => "B",
+        "Ljava/lang/Character;" => "C",
+        _ => desc.copy(),
+    }
+}
+
+// The `k`th value for a method, or none if there's nothing for one of what it takes.
+fn value_of(vm: mut Vm, s: Case, on: Entry, k: usize) -> Put? {
+    var names = Names()
+    let Given.All(refs, numbers) = prepared(mut vm, s, on, k, mut names) else return none
+    let last = s.params[s.params.len() - 1].copy()
+    var want = Got.V
+    if last.len() > 1 {
+        want = Got.R(refs[refs.len() - 1])
+    } else {
+        let bits = numbers[numbers.len() - 1]
+        want = match last {
+            "D" => Got.D(f64.from_bits(u64.wrap(bits))),
+            "F" => Got.D(f64(f32.from_bits(u32.wrap(bits)))),
+            _ => Got.I(bits),
+        }
+    }
+    let text = told(vm, s, refs, numbers)
+    return some(Put { refs: refs[1..].copy(), numbers: numbers, want: want, text: text })
+}
+
+// Asks an object, or what it builds, and gives whether it has the value, with what it gave in words.
+fn answer_of(vm: mut Vm, cases: List<Case>, index: Index, ask: Ask, of: Ref, v: Put) -> (bool, String) {
+    var o = of
+    if ask.of_built {
+        match by_name(mut vm, cases, index, of, "build", [], [], []) {
+            ok(made) => o = made ?? NULL,
+            err(e) => {
+                let (class, text) = said(mut vm, e)
+                return (false, "couldn't be asked, as build() threw {class}: {text}")
+            },
+        }
+        if o == NULL { return (false, "couldn't be asked, as build() gave null") }
+    }
+    let g = cases[ask.get].copy()
+    if not g.has(vm.class_at(o)) { return (false, "is a {vm.classes[usize.wrap(vm.class_at(o))].name}, which hasn't got it") }
+    var refs: List<Ref> = [o]
+    var numbers: List<i64> = []
+    var r: usize = 0
+    var n: usize = 0
+    for d in g.params {
+        if d.len() == 1 {
+            numbers.push(v.numbers[n])
+            n += 1
+        } else {
+            refs.push(v.refs[r])
+            r += 1
+        }
+    }
+    let got = match call(mut vm, g.n, g.field, refs, numbers) {
+        ok(x) => x,
+        err(e) => {
+            if e == Thrown.Waiting { return (true, "waits") }
+            let (class, text) = said(mut vm, e)
+            return (false, "threw {class}: {text}")
+        },
+    }
+    let is_so = match ask.how {
+        Gives => is_same(mut vm, cases, index, v.want, got),
+        Agrees => if let I(yes) = got { yes != 0 } else { false },
+        Holds => holds(mut vm, cases, index, got, v.want),
+    }
+    return (is_so, "gave {shown(mut vm, got)}")
+}
+
+fn shown(vm: mut Vm, got: Got) -> String {
+    match got {
+        V => return "nothing",
+        I(n) => return "{n}",
+        D(d) => return "{d}",
+        R(o) => {
+            if o == NULL { return "null" }
+            if vm.is_a(o, COMPONENT) {
+                if let ok(json) = json_of(vm, o) { return "{brief(vm, o)} {first(json, 160)}" }
+            }
+            if let ok(text) = text_of(mut vm, o) { return "{brief(vm, o)} ({first(text, 800)})" }
+            return brief(vm, o)
+        },
+    }
+}
+
+fn number_in(vm: Vm, got: Got) -> f64? {
+    match got {
+        I(n) => return some(f64.nearest(n)),
+        D(d) => return some(d),
+        V => return none,
+        R(o) => {
+            if o == NULL { return none }
+            let name = vm.classes[usize.wrap(vm.class_at(o))].name.copy()
+            match plain("L{name};") {
+                "D" => return some(f64.from_bits(u64.wrap(vm.peek_l(o, 0)))),
+                "F" => return some(f64(f32.from_bits(u32.wrap(vm.peek_l(o, 0))))),
+                "I" | "J" | "Z" | "S" | "B" | "C" => return some(f64.nearest(vm.peek_l(o, 0))),
+                _ => return none,
+            }
+        },
+    }
+}
+
+// What a list or an array has in it.
+fn inside_of(vm: mut Vm, o: Ref) -> List<Ref>? {
+    if o == NULL { return none }
+    if let Refs(xs) = vm.objects[o.page()].value[o.slot()].data { return some(xs.copy()) }
+    if not vm.is_a(o, vm.class_named("java/util/Collection")) { return none }
+    let ok(all) = java(mut vm, "java/util/Collection.toArray()[Ljava/lang/Object;", [o], []) else return none
+    if let Refs(xs) = vm.objects[all.page()].value[all.slot()].data { return some(xs.copy()) }
+    return none
+}
+
+// Null, an empty text or an item of nothing, which many answers are where nothing was set.
+fn is_nothing(vm: mut Vm, o: Ref) -> bool {
+    if o == NULL { return true }
+    if let ok(text) = text_of(mut vm, o) { return text.is_empty() or text == "[]" or text.starts_with("ItemStack\{AIR") }
+    return false
+}
+
+// Whether a class says itself which are equal.
+fn has_equals(cases: List<Case>, index: Index, class: i32) -> bool {
+    let at = found(cases, index, class, "equals", ["Ljava/lang/Object;"]) else return false
+    return cases[at].owner != "java/lang/Object"
+}
+
+// What was given as the component or the event it stands for, if that's what came back.
+fn made_of(vm: mut Vm, x: Ref, y: Ref) -> Ref {
+    if x == NULL or y == NULL { return x }
+    if vm.is_a(y, COMPONENT) and not vm.is_a(x, COMPONENT) and vm.is_a(x, vm.class_named("net/kyori/adventure/text/ComponentLike")) {
+        if let ok(o) = java(mut vm, "net/kyori/adventure/text/ComponentLike.asComponent()Lnet/kyori/adventure/text/Component;", [x], []) { return o }
+    }
+    if vm.is_a(y, vm.class_named("net/kyori/adventure/text/event/HoverEvent")) {
+        if let ok(o) = as_hover_event(mut vm, x) { return o }
+    }
+    return x
+}
+
+fn is_same(vm: mut Vm, cases: List<Case>, index: Index, a: Got, b: Got) -> bool {
+    if let x = number_in(vm, a) {
+        let y = number_in(vm, b) else return false
+        return (x - y).abs() <= x.abs() * 0.000001
+    }
+    let R(given_one) = a else return false
+    let R(y) = b else return false
+    let x = made_of(mut vm, given_one, y)
+    if x == NULL or y == NULL { return x == NULL and is_nothing(mut vm, y) }
+    // An array is like another if what's in them is.
+    let class = vm.class_named("[Ljava/lang/Object;")
+    let (one, other) = (vm.new_array_of(class, [x]), vm.new_array_of(class, [y]))
+    if let ok(is_like) = call_named(mut vm, "java/util/Arrays.deepEquals([Ljava/lang/Object;[Ljava/lang/Object;)Z", [one, other]) {
+        if let I(yes) = is_like {
+            if yes != 0 { return true }
+        }
+    }
+    if vm.class_at(x) == STRING or vm.class_at(y) == STRING { return false }
+    // The slots of a bag, of which only the first were given, and what gives its many in another order.
+    if let xs = inside_of(mut vm, x) {
+        let ys = inside_of(mut vm, y) else return false
+        if vm.is_a(y, vm.class_named("java/util/Set")) {
+            return are_in(mut vm, cases, index, xs, ys)
+        }
+        if ys.len() < xs.len() { return false }
+        for (i, given) in ys.enumerate() {
+            if i < xs.len() {
+                if not is_same(mut vm, cases, index, Got.R(xs[i]), Got.R(given)) { return false }
+            } else if not is_nothing(mut vm, given) {
+                return false
+            }
+        }
+        return true
+    }
+    if vm.is_a(x, vm.class_named("java/util/Map")) and vm.is_a(y, vm.class_named("java/util/Map")) {
+        let ok(keys) = java(mut vm, "java/util/Map.keySet()Ljava/util/Set;", [x], []) else return false
+        let all = inside_of(mut vm, keys) else return false
+        for key in all {
+            let ok(first_one) = java(mut vm, "java/util/Map.get(Ljava/lang/Object;)Ljava/lang/Object;", [x, key], []) else return false
+            let ok(second) = java(mut vm, "java/util/Map.get(Ljava/lang/Object;)Ljava/lang/Object;", [y, key], []) else return false
+            if not is_same(mut vm, cases, index, Got.R(first_one), Got.R(second)) { return false }
+        }
+        return true
+    }
+    // The game keeps an angle in degrees and in fewer digits.
+    if vm.is_a(x, vm.class_named("org/bukkit/util/EulerAngle")) and vm.is_a(y, vm.class_named("org/bukkit/util/EulerAngle")) {
+        for i in 0..3 {
+            if (f64.from_bits(u64.wrap(vm.peek_l(x, usize.wrap(i)))) - f64.from_bits(u64.wrap(vm.peek_l(y, usize.wrap(i))))).abs() > 0.0001 { return false }
+        }
+        return true
+    }
+    // Some have no `equals`, and say what they are, or only what class they're of.
+    let ok(p) = text_of(mut vm, x) else return false
+    let ok(q) = text_of(mut vm, y) else return false
+    if p == q { return true }
+    return not has_equals(cases, index, vm.class_at(x)) and vm.class_at(x) == vm.class_at(y) and p.contains("@")
+}
+
+// Whether each of `xs` is like one of `ys`.
+fn are_in(vm: mut Vm, cases: List<Case>, index: Index, xs: List<Ref>, ys: List<Ref>) -> bool {
+    for x in xs {
+        var is_there = false
+        for y in ys {
+            if is_same(mut vm, cases, index, Got.R(x), Got.R(y)) {
+                is_there = true
+                break
+            }
+        }
+        if not is_there { return false }
+    }
+    return true
+}
+
+fn holds(vm: mut Vm, cases: List<Case>, index: Index, got: Got, want: Got) -> bool {
+    let R(all) = got else return false
+    let R(one) = want else return false
+    if all == NULL { return false }
+    if vm.is_a(all, vm.class_named("java/util/Map")) {
+        if let ok(I(yes)) = call_named(mut vm, "java/util/Map.containsKey(Ljava/lang/Object;)Z", [all, one]) { return yes != 0 }
+        return false
+    }
+    let inside = inside_of(mut vm, all) else return false
+    // `addFlags(flag...)` gives many at once.
+    var wanted: List<Ref> = [one]
+    if let many = inside_of(mut vm, one) { wanted = many }
+    return are_in(mut vm, cases, index, wanted, inside)
+}
+
+fn call_named(vm: mut Vm, key: String, refs: List<Ref>) -> Got ! Thrown {
+    let n = vm.pool.numbers.get(key) else panic("the library has no {key}")
+    return try call(mut vm, n, "", refs, [])
+}
+
+// A clone, if the class has a method for it that isn't only `Object`'s.
+fn twin_of(vm: mut Vm, cases: List<Case>, index: Index, o: Ref) -> Ref? ! Thrown {
+    let at = found(cases, index, vm.class_at(o), "clone", []) else return none
+    if cases[at].owner == "java/lang/Object" { return none }
+    return try by_name(mut vm, cases, index, o, "clone", [], [], [])
+}
+
+// Calls a method an object's class has by its name and what it takes.
+fn by_name(vm: mut Vm, cases: List<Case>, index: Index, o: Ref, name: str, params: List<String>, refs: List<Ref>, numbers: List<i64>) -> Ref? ! Thrown {
+    let at = found(cases, index, vm.class_at(o), String(name), params) else return none
+    var all: List<Ref> = [o]
+    all.extend(refs)
+    let got = try call(mut vm, cases[at].n, cases[at].field, all, numbers)
+    return if let R(x) = got { some(x) } else { some(NULL) }
+}
+
+fn is_null(got: Got) -> bool {
+    return if let R(o) = got { o == NULL } else { false }
+}
+
+// How many things the server was told since `forget`.
+fn told_server(vm: Vm) -> usize {
+    return vm.host.done.len() + vm.host.bags.done.len()
+}
+
+fn forget(vm: mut Vm) {
+    vm.host.done.clear()
+    vm.host.bags.done.clear()
+}
+
+// Asks whether the object has the value now. Null takes away what was given before, whatever is told then.
+fn hear(vm: mut Vm, cases: List<Case>, index: Index, ask: Ask, target: Ref, v: Put, before: Put?) -> (Heard, String) {
+    let is_known = told_server(vm) == 0
+    if let R(o) = v.want {
+        if o == NULL and ask.how == How.Gives {
+            let last = before else return (Heard.Yes, String())
+            let same_place = Put { refs: v.refs.copy(), numbers: v.numbers.copy(), want: last.want, text: String() }
+            let (is_still, gave) = answer_of(mut vm, cases, index, ask, target, same_place)
+            return (if not is_still { Heard.Yes } else if is_known { Heard.No } else { Heard.Unknown }, "{gave} still")
+        }
+    }
+    let (is_so, gave) = answer_of(mut vm, cases, index, ask, target, v)
+    return (if is_so { Heard.Yes } else if is_known { Heard.No } else { Heard.Unknown }, gave)
+}
+
+// In the copy: gives one method its values and asks for each.
+fn one_setter(vm: mut Vm, to: Copied, cases: List<Case>, index: Index, i: usize, e: Entry, own_asks: List<Ask>) {
+    let s = cases[i].copy()
+    _ = vm.pin()
+    var asks = own_asks.copy()
+    if asks.is_empty() {
+        match by_name(mut vm, cases, index, e.o, "build", [], [], []) {
+            ok(some(made)) => {
+                if made != NULL {
+                    let class = vm.class_at(made)
+                    asks = asks_of(mut vm, cases, index, s, class, true)
+                }
+            },
+            ok(none) => {},
+            err(_) => to.say("Q\tunbuilt\t"),
+        }
+    }
+    for ask in asks {
+        let get = "{if ask.of_built { "build()." } else { "" }}{cases[ask.get].name}{cases[ask.get].desc}"
+        var took = 0
+        var kept = 0
+        var changed = 0
+        var unknown = 0
+        // The last that came back, and what it's of then.
+        var good: Put? = none
+        var latest: Put? = none
+        var target = e.o
+        var bad: List<(String, String)> = []
+        for k in 0..TRIES {
+            let v = value_of(mut vm, s, e, k) else break
+            to.say("T\t{v.text}")
+            let (was_so, _) = answer_of(mut vm, cases, index, ask, target, v)
+            var refs: List<Ref> = [target]
+            refs.extend(v.refs)
+            forget(mut vm)
+            let got = match call(mut vm, s.n, s.field, refs, v.numbers) {
+                ok(x) => x,
+                err(_) => continue,
+            }
+            vm.pool.lacks.clear()
+            // One that can't change gives another.
+            if let R(o) = got {
+                if o != NULL and vm.class_at(o) == vm.class_at(target) { target = o }
+            }
+            took += 1
+            let (heard, gave) = hear(mut vm, cases, index, ask, target, v, good)
+            match heard {
+                Yes => {
+                    kept += 1
+                    if not was_so { changed += 1 }
+                    if not is_null(v.want) { latest = some(v.copy()) }
+                    good = if is_null(v.want) or was_so { none } else { some(v) }
+                },
+                No => bad.push((v.text.copy(), "then {get} {gave}")),
+                Unknown => unknown += 1,
+            }
+        }
+        if took == 0 {
+            to.say("Q\trefuses\t{get}")
+            continue
+        }
+        let how = if bad.is_empty() and unknown > 0 { "server" } else if kept == took { if changed > 0 { "kept" } else { "same" } } else if kept > 0 { "some" } else { "never" }
+        to.say("Q\t{how}\t{get}")
+        if not bad.is_empty() {
+            to.say("A\t{if kept == 0 { "a" } else { "b" }}\t{bad[0].0}\t{bad[0].1}")
+        }
+        if let v = latest {
+            // It may have been given others since.
+            var refs: List<Ref> = [target]
+            refs.extend(v.refs)
+            if let err(_) = call(mut vm, s.n, s.field, refs, v.numbers) { continue }
+            if not answer_of(mut vm, cases, index, ask, target, v).0 { continue }
+            if ask.of_built { continue }
+            others(mut vm, to, cases, index, s, e, ask, target, v, get)
+            taken_out(mut vm, to, cases, index, s, ask, target, v, get)
+        }
+    }
+}
+
+// Whether what was added is gone once it's removed.
+fn taken_out(vm: mut Vm, to: Copied, cases: List<Case>, index: Index, s: Case, ask: Ask, target: Ref, v: Put, get: String) {
+    if ask.how == How.Gives { return }
+    let base = after(s.name, "add") else return
+    for k in [s.params.len(), 1] {
+        if k > s.params.len() { continue }
+        let at = found(cases, index, vm.class_at(target), "remove{base}", s.params[..k].copy()) else continue
+        let c = cases[at].copy()
+        var refs: List<Ref> = [target]
+        var numbers: List<i64> = []
+        for d in c.params {
+            if d.len() == 1 { numbers.push(v.numbers[numbers.len()]) } else { refs.push(v.refs[refs.len() - 1]) }
+        }
+        forget(mut vm)
+        // A list has it as often as it was added.
+        for _ in 0..TRIES + 1 {
+            if let err(_) = call(mut vm, c.n, c.field, refs, numbers) { return }
+        }
+        let is_known = told_server(vm) == 0
+        let (is_so, gave) = answer_of(mut vm, cases, index, ask, target, v)
+        if is_so and is_known {
+            to.say("A\tr\t{v.text}\tthen after {c.name}{c.desc} {get} {gave} still")
+        } else if not is_so {
+            to.say("Q\tr\t{get}")
+        }
+        return
+    }
+}
+
+// Asks the same of a clone, and of what comes back from where it was saved.
+fn others(vm: mut Vm, to: Copied, cases: List<Case>, index: Index, s: Case, e: Entry, ask: Ask, target: Ref, v: Put, get: String) {
+    match twin_of(mut vm, cases, index, target) {
+        ok(some(twin)) => {
+            if twin != NULL and twin != target and s.has(vm.class_at(twin)) {
+                told_of(mut vm, to, cases, index, ask, twin, v, get, "c", CLONE)
+                for k in 0..TRIES {
+                    let other = value_of(mut vm, s, e, k) else break
+                    if answer_of(mut vm, cases, index, ask, twin, other).0 { continue }
+                    var refs: List<Ref> = [twin]
+                    refs.extend(other.refs)
+                    if let err(_) = call(mut vm, s.n, s.field, refs, other.numbers) { continue }
+                    if ask.how == How.Gives and answer_of(mut vm, cases, index, ask, twin, other).0 {
+                        let (is_so, gave) = answer_of(mut vm, cases, index, ask, target, v)
+                        if not is_so { to.say("A\td\t{v.text}\tthen its clone was given {other.text}, and {get} of the first {gave}") }
+                        break
+                    }
+                }
+            }
+        },
+        ok(none) => {},
+        err(x) => {
+            let (class, text) = said(mut vm, x)
+            to.say("A\tc\t{v.text}\tthen {CLONE} threw {class}: {text}")
+        },
+    }
+    if vm.is_a(target, vm.class_named("org/bukkit/configuration/serialization/ConfigurationSerializable")) {
+        match saved(mut vm, target) {
+            ok(back) => told_of(mut vm, to, cases, index, ask, back, v, get, "e", SAVED),
+            err(x) => {
+                let (class, text) = said(mut vm, x)
+                to.say("A\te\t{v.text}\tthen saving it in {SAVED} threw {class}: {text}")
+            },
+        }
+    }
+    if let item = vm.pool.items.get(e.o.id) {
+        match as_bytes(mut vm, cases, index, item, target) {
+            ok(back) => told_of(mut vm, to, cases, index, ask, back, v, get, "e", BYTES),
+            err(x) => {
+                let (class, text) = said(mut vm, x)
+                to.say("A\te\t{v.text}\tthen making {BYTES} threw {class}: {text}")
+            },
+        }
+    }
+    if vm.is_a(target, vm.class_named("org/bukkit/block/BlockState")) {
+        match placed(mut vm, cases, index, target) {
+            ok(some(back)) => told_of(mut vm, to, cases, index, ask, back, v, get, "e", PLACED),
+            ok(none) => {},
+            err(x) => {
+                let (class, text) = said(mut vm, x)
+                to.say("A\te\t{v.text}\tthen {PLACED} threw {class}: {text}")
+            },
+        }
+    }
+}
+
+fn told_of(vm: mut Vm, to: Copied, cases: List<Case>, index: Index, ask: Ask, back: Ref, v: Put, get: String, kind: str, where: str) {
+    if back == NULL {
+        to.say("A\t{kind}\t{v.text}\tthen {where} gave null")
+        return
+    }
+    let (is_so, gave) = answer_of(mut vm, cases, index, ask, back, v)
+    if is_so {
+        to.say("Q\t{kind}\t{get}")
+    } else {
+        to.say("A\t{kind}\t{v.text}\tthen after {where} {get} {gave}")
+    }
+}
+
+// The object after a configuration was written with it and read again.
+fn saved(vm: mut Vm, o: Ref) -> Ref ! Thrown {
+    let class = vm.class_named("org/bukkit/configuration/file/YamlConfiguration")
+    let key = vm.new_text("a")
+    let first_one = vm.new_object(class)
+    _ = try java(mut vm, "org/bukkit/configuration/file/YamlConfiguration.<init>()V", [first_one], [])
+    _ = try java(mut vm, "org/bukkit/configuration/ConfigurationSection.set(Ljava/lang/String;Ljava/lang/Object;)V", [first_one, key, o], [])
+    let text = try java(mut vm, "org/bukkit/configuration/file/FileConfiguration.saveToString()Ljava/lang/String;", [first_one], [])
+    let second = vm.new_object(class)
+    _ = try java(mut vm, "org/bukkit/configuration/file/YamlConfiguration.<init>()V", [second], [])
+    _ = try java(mut vm, "org/bukkit/configuration/file/FileConfiguration.loadFromString(Ljava/lang/String;)V", [second, text], [])
+    return try java(mut vm, "org/bukkit/configuration/ConfigurationSection.get(Ljava/lang/String;)Ljava/lang/Object;", [second, key], [])
+}
+
+// An item's meta after the item was bytes and one again.
+fn as_bytes(vm: mut Vm, cases: List<Case>, index: Index, item: Ref, meta: Ref) -> Ref ! Thrown {
+    _ = try by_name(mut vm, cases, index, item, "setItemMeta", ["Lorg/bukkit/inventory/meta/ItemMeta;"], [meta], [])
+    let bytes = try java(mut vm, "org/bukkit/inventory/ItemStack.serializeAsBytes()[B", [item], [])
+    let back = try java(mut vm, "org/bukkit/inventory/ItemStack.deserializeBytes([B)Lorg/bukkit/inventory/ItemStack;", [bytes], [])
+    return (try by_name(mut vm, cases, index, back, "getItemMeta", [], [], [])) ?? NULL
+}
+
+// A block's state after it was put in the world and taken from there.
+fn placed(vm: mut Vm, cases: List<Case>, index: Index, state: Ref) -> Ref? ! Thrown {
+    let was = try by_name(mut vm, cases, index, state, "update", ["Z", "Z"], [], [1, 0])
+    if was == none { return none }
+    let block = (try by_name(mut vm, cases, index, state, "getBlock", [], [], [])) else return none
+    if block == NULL { return none }
+    return try by_name(mut vm, cases, index, block, "getState", [], [], [])
+}

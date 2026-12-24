@@ -1,0 +1,341 @@
+import every_calls.{call}
+import every_fork.{leave, split}
+import every_types.{Case}
+import every_values.{java, quoted}
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.data.{Data}
+import jrt.every_pool.{Entry}
+import jrt.object.{box_int}
+import jrt.plugins
+import jrt.vm.{Vm}
+
+// What there is before the first call: a server with worlds, players, a plugin, some blocks, mobs and items,
+// and an object of each class that only a method with the right constant gives.
+
+const PLUGIN_YML: str = ##"
+    name: Every
+    version: '1.0'
+    main: a.Main
+    description: Calls everything
+    authors: [Ann]
+    permissions:
+      every.use:
+        description: To use it
+        default: true
+    commands:
+      every:
+        description: Calls it
+        usage: /every
+    "##
+
+/// The constants a plugin is likeliest to name, which the calls are given before the others.
+const LIKELY: [(str, str); 40] = [
+    ("org/bukkit/Material", "STONE"), ("org/bukkit/Material", "DIAMOND_SWORD"), ("org/bukkit/Material", "CHEST"), ("org/bukkit/Material", "PLAYER_HEAD"), ("org/bukkit/Material", "OAK_STAIRS"),
+    ("org/bukkit/entity/EntityType", "ZOMBIE"), ("org/bukkit/entity/EntityType", "ARROW"), ("org/bukkit/entity/EntityType", "VILLAGER"),
+    ("org/bukkit/Sound", "BLOCK_STONE_BREAK"), ("org/bukkit/Sound", "ENTITY_PLAYER_LEVELUP"),
+    ("org/bukkit/Particle", "FLAME"), ("org/bukkit/Particle", "HEART"),
+    ("org/bukkit/enchantments/Enchantment", "SHARPNESS"), ("org/bukkit/enchantments/Enchantment", "UNBREAKING"),
+    ("org/bukkit/potion/PotionEffectType", "SPEED"), ("org/bukkit/potion/PotionEffectType", "POISON"),
+    ("org/bukkit/potion/PotionType", "SWIFTNESS"), ("org/bukkit/potion/PotionType", "HEALING"),
+    ("org/bukkit/attribute/Attribute", "MAX_HEALTH"), ("org/bukkit/attribute/Attribute", "ARMOR"),
+    ("org/bukkit/block/BlockFace", "NORTH"), ("org/bukkit/block/BlockFace", "UP"),
+    ("org/bukkit/inventory/EquipmentSlot", "HAND"), ("org/bukkit/inventory/EquipmentSlot", "HEAD"),
+    ("org/bukkit/event/inventory/InventoryType", "CHEST"), ("org/bukkit/event/inventory/InventoryType", "ANVIL"),
+    ("org/bukkit/block/Biome", "PLAINS"), ("org/bukkit/block/Biome", "DESERT"),
+    ("org/bukkit/GameMode", "SURVIVAL"), ("org/bukkit/GameMode", "CREATIVE"),
+    ("org/bukkit/ChatColor", "RED"), ("org/bukkit/ChatColor", "BOLD"),
+    ("org/bukkit/DyeColor", "RED"), ("org/bukkit/DyeColor", "BLUE"),
+    ("org/bukkit/Statistic", "JUMP"), ("org/bukkit/Statistic", "MINE_BLOCK"),
+    ("org/bukkit/damage/DamageType", "GENERIC"), ("org/bukkit/damage/DamageType", "FALL"),
+    ("org/bukkit/event/player/PlayerTeleportEvent$TeleportCause", "PLUGIN"), ("org/bukkit/event/entity/CreatureSpawnEvent$SpawnReason", "CUSTOM"),
+]
+
+fn put(vm: mut Vm, o: Ref, from: str, how: String) {
+    put_kind(mut vm, o, "", from, how)
+}
+
+fn put_kind(vm: mut Vm, o: Ref, kind: str, from: str, how: String) {
+    if o != NULL {
+        vm.keep(o)
+        let class = vm.class_at(o)
+        vm.pool.all.push(Entry { o: o, class: class, kind: String(kind), from: String(from), how: how.copy() })
+    }
+}
+
+// A call as `how_called` in `every_values.calx` writes it, with what goes in it.
+fn did(key: String, on: String, takes: String, numbers: String) -> String {
+    let all = numbers.split(" ").filter(|n| not n.is_empty()).map(|n| "\"{n}\"").join(",")
+    return "[\"do\",{quoted(key)},\"\",{on},[{takes}],[{all}],[]]"
+}
+
+fn item_of(thing: String) -> String {
+    return did("org/bukkit/inventory/ItemStack.<init>(Lorg/bukkit/Material;I)V", "null", thing, "3")
+}
+
+fn data_of(thing: String) -> String {
+    return did("org/bukkit/Material.createBlockData()Lorg/bukkit/block/data/BlockData;", thing, "", "")
+}
+
+fn text_how(t: str) -> String {
+    return "[\"text\",{quoted(String(t))}]"
+}
+
+fn text(vm: mut Vm, t: str) -> Ref {
+    return vm.new_text(String(t))
+}
+
+/// Makes the server and what's on it.
+pub fn seed(vm: mut Vm, cases: List<Case>) {
+    vm.resources.insert("plugin.yml", String(PLUGIN_YML).to_bytes())
+    vm.resources.insert("config.yml", String("a:\n  b: 1\n  c: [x, y]\n").to_bytes())
+    vm.host.add_world("minecraft:overworld", -64, 384)
+    vm.host.add_world("minecraft:the_nether", 0, 256)
+    _ = vm.host.add_player("Ann", 1.5, 64.0, -2.5)
+    _ = vm.host.add_player("Bob", 10.0, 70.0, 10.0)
+    let class = vm.class_named("org/bukkit/plugin/java/JavaPlugin")
+    let made = vm.new_object(class)
+    plugins.init(mut vm, made)!
+    plugins.load(mut vm, made)
+    assert(plugins.enable(mut vm, made), "the plugin is enabled")
+    vm.host.done.clear()
+    // What the server says of its data, as far as a call has to know it.
+    vm.host.bags.tell("enchantment", "minecraft:sharpness", "\{max_level:5,weight:10,anvil_cost:1\}")
+    vm.host.bags.tell("enchantment", "minecraft:unbreaking", "\{max_level:3,weight:5,anvil_cost:2\}")
+    for i in constants(cases, "org/bukkit/tag/DamageTypeTags") {
+        vm.host.bags.tags.insert("damage_type minecraft:{cases[i].field.to_lower_root()}", ["minecraft:in_fire", "minecraft:fall"])
+    }
+
+    let server = java(mut vm, "org/bukkit/Bukkit.getServer()Lorg/bukkit/Server;", [], [])!
+    put(mut vm, server, "the server", did("org/bukkit/Bukkit.getServer()Lorg/bukkit/Server;", "null", "", ""))
+    let world_name = text(mut vm, "world")
+    let world = java(mut vm, "org/bukkit/Server.getWorld(Ljava/lang/String;)Lorg/bukkit/World;", [server, world_name], [])!
+    assert(world != NULL, "there's a world")
+    put(mut vm, world, "a world", "[\"world\"]")
+    for name in ["Ann", "Bob"] {
+        let n = text(mut vm, name)
+        let who = java(mut vm, "org/bukkit/Server.getPlayerExact(Ljava/lang/String;)Lorg/bukkit/entity/Player;", [server, n], [])!
+        assert(who != NULL, "there's a player")
+        put(mut vm, who, "a player", "[\"player\",\"{name}\"]")
+    }
+    put(mut vm, made, "the plugin", "[\"plugin\"]")
+    let block = java(mut vm, "org/bukkit/World.getBlockAt(III)Lorg/bukkit/block/Block;", [world], [3, 64, 3])!
+    put(mut vm, block, "a block", did("org/bukkit/World.getBlockAt(III)Lorg/bukkit/block/Block;", "[\"world\"]", "", "3 64 3"))
+    let class_of_place = vm.class_named("org/bukkit/Location")
+    for (x, y, z) in [(1.0, 64.0, 1.0), (5.0, 66.0, 8.0)] {
+        let place = vm.new_object(class_of_place)
+        _ = java(mut vm, "org/bukkit/Location.<init>(Lorg/bukkit/World;DDD)V", [place, world], [bits(x), bits(y), bits(z)])!
+        put(mut vm, place, "a place", did("org/bukkit/Location.<init>(Lorg/bukkit/World;DDD)V", "null", "[\"world\"]", "{bits(x)} {bits(y)} {bits(z)}"))
+    }
+    for i in 0..3 {
+        let n = box_int(mut vm, i)
+        put(mut vm, n, "a number", "[\"int\",\"{i}\"]")
+    }
+    let words: List<Ref> = [text(mut vm, "one"), text(mut vm, "two"), text(mut vm, "three")]
+    let list = vm.new_list(words.copy())
+    let hows = ["one", "two", "three"].map(|w| text_how(w))
+    put_kind(mut vm, list, "java/util/ArrayList<java/lang/String>", "a list of texts", "[\"list\",{hows.join(",")}]")
+    let map_class = vm.class_named("java/util/HashMap")
+    let map = vm.new_object(map_class)
+    _ = java(mut vm, "java/util/HashMap.<init>()V", [map], [])!
+    for w in words {
+        _ = java(mut vm, "calcite/TableMap.put(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;", [map, w, w], [])!
+    }
+    put_kind(mut vm, map, "java/util/HashMap<java/lang/String,java/lang/String>", "a map of texts", "[\"table\",{hows.map(|w| "{w},{w}").join(",")}]")
+
+    filled(mut vm)
+    for (owner, name) in LIKELY {
+        if let c = constant(cases, owner, name) {
+            if let ok(R(o)) = call(mut vm, cases[c].n, cases[c].field, [], []) {
+                put(mut vm, o, "a likely constant", constant_how(cases[c]))
+            }
+        }
+    }
+    let kinds = constants(cases, "org/bukkit/entity/EntityType")
+    sweep(mut vm, cases, kinds, spawned, "each entity type", |c| "[\"spawned\",{c}]")
+    let things = constants(cases, "org/bukkit/Material")
+    sweep(mut vm, cases, things, held, "each material as an item", item_of)
+    sweep(mut vm, cases, things, described, "the meta of each material", |c| did("org/bukkit/inventory/ItemStack.getItemMeta()Lorg/bukkit/inventory/meta/ItemMeta;", item_of(c), "", ""))
+    sweep(mut vm, cases, things, laid, "the data of each material", data_of)
+    // One that's in no world.
+    sweep(mut vm, cases, things, stood, "the state of each material", |c| did("org/bukkit/block/data/BlockData.createBlockState()Lorg/bukkit/block/BlockState;", data_of(c), "", ""))
+    let menus = constants(cases, "org/bukkit/event/inventory/InventoryType")
+    sweep(mut vm, cases, menus, opened, "each type of inventory", |c| did("org/bukkit/Bukkit.createInventory(Lorg/bukkit/inventory/InventoryHolder;Lorg/bukkit/event/inventory/InventoryType;)Lorg/bukkit/inventory/Inventory;", "null", "null,{c}", ""))
+    vm.host.done.clear()
+}
+
+fn constant_how(c: Case) -> String {
+    return "[\"do\",{quoted("{c.owner}.{c.name}{c.desc}")},{quoted(c.field)},null,[],[],[]]"
+}
+
+// What a call on an empty one, or a zero, says nothing about.
+fn filled(vm: mut Vm) {
+    let of_bytes = vm.class_named("[B")
+    let numbers = vm.new_with(of_bytes, Data.Bytes([72; 64]))
+    let wrapped = java(mut vm, "java/nio/ByteBuffer.wrap([B)Ljava/nio/ByteBuffer;", [numbers], [])!
+    let sixty_four = String("[\"bytes\",64,72]")
+    put(mut vm, wrapped, "a buffer with bytes", did("java/nio/ByteBuffer.wrap([B)Ljava/nio/ByteBuffer;", "null", sixty_four, ""))
+    // One with room for more.
+    let buf = java(mut vm, "io/netty/buffer/Unpooled.buffer(I)Lio/netty/buffer/ByteBuf;", [], [256])!
+    _ = java(mut vm, "io/netty/buffer/ByteBuf.writeBytes([B)Lio/netty/buffer/ByteBuf;", [buf, numbers], [])!
+    let its_how = did("io/netty/buffer/ByteBuf.writeBytes([B)Lio/netty/buffer/ByteBuf;", did("io/netty/buffer/Unpooled.buffer(I)Lio/netty/buffer/ByteBuf;", "null", "", "256"), sixty_four, "")
+    put(mut vm, buf, "a buffer with bytes", its_how.copy())
+    for name in ["slice", "duplicate"] {
+        let key = "io/netty/buffer/ByteBuf.{name}()Lio/netty/buffer/ByteBuf;"
+        let part = java(mut vm, key.copy(), [buf], [])!
+        put(mut vm, part, "a buffer with bytes", did(key, its_how.copy(), "", ""))
+    }
+    for name in ["StringBuilder", "StringBuffer"] {
+        let words = text(mut vm, "seven words are a lot of words")
+        new(mut vm, "java/lang/{name}", "(Ljava/lang/String;)V", [words], "one with a text", text_how("seven words are a lot of words"))
+    }
+    for (class, digits) in [("java/math/BigInteger", "12"), ("java/math/BigInteger", "7"), ("java/math/BigDecimal", "12.5"), ("java/math/BigDecimal", "2")] {
+        let n = text(mut vm, digits)
+        new(mut vm, class, "(Ljava/lang/String;)V", [n], "a number", text_how(digits))
+    }
+    let of_ints = vm.class_named("[I")
+    let ints = vm.new_with(of_ints, Data.Ints([1, 2, 3, 4, 5, 6, 7, 8]))
+    new(mut vm, "java/util/concurrent/atomic/AtomicIntegerArray", "([I)V", [ints], "one with numbers", "[\"numbers\",\"[I\"]")
+    let of_longs = vm.class_named("[J")
+    let longs = vm.new_with(of_longs, Data.Longs([1, 2, 3, 4, 5, 6, 7, 8]))
+    new(mut vm, "java/util/concurrent/atomic/AtomicLongArray", "([J)V", [longs], "one with numbers", "[\"numbers\",\"[J\"]")
+    let (file, how) = (text(mut vm, "/tmp/a.bin"), text(mut vm, "rw"))
+    new(mut vm, "java/io/RandomAccessFile", "(Ljava/lang/String;Ljava/lang/String;)V", [file, how], "an open file", "{text_how("/tmp/a.bin")},{text_how("rw")}")
+    let link = text(mut vm, "http://localhost/a.json")
+    new(mut vm, "java/net/URL", "(Ljava/lang/String;)V", [link], "a link", text_how("http://localhost/a.json"))
+    let image = empty(mut vm, "java/awt/image/BufferedImage")
+    _ = java(mut vm, "java/awt/image/BufferedImage.<init>(III)V", [image], [16, 16, 2])!
+    put(mut vm, image, "an image", did("java/awt/image/BufferedImage.<init>(III)V", "null", "", "16 16 2"))
+    let cipher = text(mut vm, "AES/CBC/PKCS5Padding")
+    let hides = java(mut vm, "javax/crypto/Cipher.getInstance(Ljava/lang/String;)Ljavax/crypto/Cipher;", [cipher], [])!
+    put(mut vm, hides, "a cipher", did("javax/crypto/Cipher.getInstance(Ljava/lang/String;)Ljavax/crypto/Cipher;", "null", text_how("AES/CBC/PKCS5Padding"), ""))
+    // What an `ObjectOutputStream` wrote, to read again.
+    let bytes = empty(mut vm, "java/io/ByteArrayOutputStream")
+    _ = java(mut vm, "java/io/ByteArrayOutputStream.<init>()V", [bytes], [])!
+    let writer = empty(mut vm, "java/io/ObjectOutputStream")
+    _ = java(mut vm, "java/io/ObjectOutputStream.<init>(Ljava/io/OutputStream;)V", [writer, bytes], [])!
+    let word = text(mut vm, "stone")
+    for _ in 0..3 { _ = java(mut vm, "java/io/ObjectOutputStream.writeObject(Ljava/lang/Object;)V", [writer, word], [])! }
+    let written = java(mut vm, "java/io/ByteArrayOutputStream.toByteArray()[B", [bytes], [])!
+    let from = empty(mut vm, "java/io/ByteArrayInputStream")
+    _ = java(mut vm, "java/io/ByteArrayInputStream.<init>([B)V", [from, written], [])!
+    new(mut vm, "java/io/ObjectInputStream", "(Ljava/io/InputStream;)V", [from], "one with three texts", "[\"written\"]")
+}
+
+fn empty(vm: mut Vm, name: str) -> Ref {
+    let class = vm.class_named(String(name))
+    return vm.new_object(class)
+}
+
+fn new(vm: mut Vm, class: String, desc: str, takes: List<Ref>, from: str, hows: String) {
+    let number = vm.class_named(class.copy())
+    let o = vm.new_object(number)
+    var refs: List<Ref> = [o]
+    refs.extend(takes)
+    _ = java(mut vm, "{class}.<init>{desc}", refs, [])!
+    put(mut vm, o, from, did("{class}.<init>{desc}", "null", hows, ""))
+}
+
+fn bits(d: f64) -> i64 {
+    return i64.wrap(d.to_bits())
+}
+
+fn constant(cases: List<Case>, owner: str, name: str) -> usize? {
+    return cases.position(|c| c.how == "any" and c.owner == owner and c.field == name)
+}
+
+fn constants(cases: List<Case>, owner: str) -> List<usize> {
+    var out: List<usize> = []
+    for (i, c) in cases.enumerate() {
+        if c.how == "any" and c.owner == owner and not c.field.is_empty() { out.push(i) }
+    }
+    return out
+}
+
+// Makes an object with each constant in a copy of this process, and here only those of a class there's none of.
+fn sweep(vm: mut Vm, cases: List<Case>, which: List<usize>, make: fn(mut Vm, Ref, usize) -> Ref ! Thrown, from: str, how: fn(String) -> String) {
+    var at: usize = 0
+    var found: List<usize> = []
+    var seen = Set<i32>()
+    for e in vm.pool.all { seen.insert(e.class) }
+    while at < which.len() {
+        let copied = split()
+        if copied.pid == 0 {
+            for i in at..which.len() {
+                copied.say("T\t{i}")
+                if let ok(o) = made_of(mut vm, cases, which[i], make, i) {
+                    if o != NULL { copied.say("G\t{i}\t{vm.class_at(o)}") }
+                }
+            }
+            leave()
+        }
+        let ended = copied.wait()
+        var last = at
+        for line in ended.said.lines() {
+            let p = line.split("\t")
+            if p.len() == 2 and p[0] == "T" { last = usize.parse(p[1]) ?? last }
+            if p.len() == 3 and p[0] == "G" {
+                let class = i32.parse(p[2]) ?? -1
+                if not seen.contains(class) {
+                    seen.insert(class)
+                    found.push(usize.parse(p[1]) ?? 0)
+                }
+            }
+        }
+        if ended.signal == 0 and ended.code == 0 { break }
+        eprintln("{from}: {cases[which[last]].field} ended it: {ended.said[ended.said.find("panic") ?? 0..].lines()[0]}")
+        at = last + 1
+    }
+    for i in found {
+        if let ok(o) = made_of(mut vm, cases, which[i], make, i) { put(mut vm, o, from, how(constant_how(cases[which[i]]))) }
+    }
+}
+
+fn made_of(vm: mut Vm, cases: List<Case>, c: usize, make: fn(mut Vm, Ref, usize) -> Ref ! Thrown, i: usize) -> Ref ! Thrown {
+    if let R(o) = try call(mut vm, cases[c].n, cases[c].field, [], []) {
+        return try make(mut vm, o, i)
+    }
+    return NULL
+}
+
+fn world_of(vm: Vm) -> Ref {
+    return vm.pool.all[1].o
+}
+
+fn spawned(vm: mut Vm, kind: Ref, _i: usize) -> Ref ! Thrown {
+    let world = world_of(vm)
+    let class = vm.class_named("org/bukkit/Location")
+    let place = vm.new_object(class)
+    _ = try java(mut vm, "org/bukkit/Location.<init>(Lorg/bukkit/World;DDD)V", [place, world], [bits(8.5), bits(65.0), bits(8.5)])
+    return try java(mut vm, "org/bukkit/RegionAccessor.spawnEntity(Lorg/bukkit/Location;Lorg/bukkit/entity/EntityType;)Lorg/bukkit/entity/Entity;", [world, place, kind], [])
+}
+
+fn held(vm: mut Vm, thing: Ref, _i: usize) -> Ref ! Thrown {
+    let class = vm.class_named("org/bukkit/inventory/ItemStack")
+    let item = vm.new_object(class)
+    _ = try java(mut vm, "org/bukkit/inventory/ItemStack.<init>(Lorg/bukkit/Material;I)V", [item, thing], [3])
+    return item
+}
+
+fn described(vm: mut Vm, thing: Ref, i: usize) -> Ref ! Thrown {
+    let item = try held(mut vm, thing, i)
+    let meta = try java(mut vm, "org/bukkit/inventory/ItemStack.getItemMeta()Lorg/bukkit/inventory/meta/ItemMeta;", [item], [])
+    vm.keep(item)
+    vm.pool.items.insert(meta.id, item)
+    return meta
+}
+
+fn laid(vm: mut Vm, thing: Ref, _i: usize) -> Ref ! Thrown {
+    return try java(mut vm, "org/bukkit/Material.createBlockData()Lorg/bukkit/block/data/BlockData;", [thing], [])
+}
+
+fn stood(vm: mut Vm, thing: Ref, i: usize) -> Ref ! Thrown {
+    let world = world_of(vm)
+    let n = i64.wrap(i)
+    let block = try java(mut vm, "org/bukkit/World.getBlockAt(III)Lorg/bukkit/block/Block;", [world], [20 + (n % 40) * 2, 70, 20 + (n / 40) * 2])
+    _ = try java(mut vm, "org/bukkit/block/Block.setType(Lorg/bukkit/Material;Z)V", [block, thing], [0])
+    return try java(mut vm, "org/bukkit/block/Block.getState()Lorg/bukkit/block/BlockState;", [block], [])
+}
+
+fn opened(vm: mut Vm, kind: Ref, _i: usize) -> Ref ! Thrown {
+    return try java(mut vm, "org/bukkit/Bukkit.createInventory(Lorg/bukkit/inventory/InventoryHolder;Lorg/bukkit/event/inventory/InventoryType;)Lorg/bukkit/inventory/Inventory;", [NULL, kind], [])
+}
