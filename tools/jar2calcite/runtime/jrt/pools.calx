@@ -2,9 +2,9 @@ module jrt.pools
 
 import jrt.base.{NULL, Ref, Thrown}
 import jrt.blocking.{offer_now, poll_now, size_now, waiting_now}
-import jrt.classes.{CALLABLE_ADAPTER, CANCELLATION_EXCEPTION, DEFAULT_THREAD_FACTORY, DELAYED_WORK_QUEUE, EXECUTION_EXCEPTION, FIRST_PLUGIN_CLASS, FORK_JOIN_POOL, FUTURE_STATE, FUTURE_TASK, ILLEGAL_ARGUMENT_EXCEPTION, ILLEGAL_STATE_EXCEPTION, LINKED_BLOCKING_QUEUE, POOL, POOL_WORKER, REJECTED_EXECUTION_EXCEPTION, SCHEDULED_FUTURE_TASK, SCHEDULED_THREAD_POOL_EXECUTOR, SYNCHRONOUS_QUEUE, THREAD, THREAD_POOL_EXECUTOR, TIMEOUT_EXCEPTION}
+import jrt.classes.{CALLABLE_ADAPTER, CANCELLATION_EXCEPTION, DEFAULT_FORK_FACTORY, DEFAULT_THREAD_FACTORY, DELAYED_WORK_QUEUE, EXECUTION_EXCEPTION, FIRST_PLUGIN_CLASS, FORK_JOIN_POOL, FORK_THREAD, FUTURE_STATE, FUTURE_TASK, ILLEGAL_ARGUMENT_EXCEPTION, ILLEGAL_STATE_EXCEPTION, LINKED_BLOCKING_QUEUE, POOL, POOL_WORKER, REJECTED_EXECUTION_EXCEPTION, SCHEDULED_FUTURE_TASK, SCHEDULED_THREAD_POOL_EXECUTOR, SYNCHRONOUS_QUEUE, THREAD, THREAD_POOL_EXECUTOR, TIMEOUT_EXCEPTION}
 import jrt.data.{Data, Items}
-import jrt.jobs.{IS_DAEMON, IS_INTERRUPTED, IS_VIRTUAL, NEVER, POOL_COUNT, current, next_of, next_turn, pause, set_up_thread, uncaught, until}
+import jrt.jobs.{FORKS_COUNT, FORK_PLACE, FORK_POOL, IS_DAEMON, IS_INTERRUPTED, IS_VIRTUAL, NEVER, POOL_COUNT, current, next_of, next_turn, pause, set_up_thread, uncaught, until, THREAD_HANDLER, THREAD_WORK}
 import jrt.lang.{library_enum}
 import jrt.object.{describe, text_of}
 import jrt.threads.{thread_start}
@@ -21,7 +21,8 @@ import jrt.waits.{INVOKE_ALL_FRAME}
 // waits for the next tick, so work that adds itself again can't hold the server up.
 
 // A pool's references: its ThreadFactory or null for Java's own, an ArrayList of its workers, its
-// queue, and its RejectedExecutionHandler or null for the one that throws.
+// queue, and its RejectedExecutionHandler or null for the one that throws. A ForkJoinPool has none, and its handler for
+// what its threads don't catch in that place.
 const FACTORY: usize = 0
 const WORKERS: usize = 1
 const QUEUE: usize = 2
@@ -74,8 +75,11 @@ fn set_up_pool(vm: mut Vm, pool: Ref, core: i32, most: i32, keep: i64, queue: Re
     vm.put_i(pool, MOST, most)
     vm.put_l(pool, KEEP, keep)
     vm.put_i(pool, KEEPS_DELAYED, 1)
-    // Java numbers its own factories, and a pool with another has none.
-    if factory == NULL {
+    // Java numbers its own factories, and a pool with another has none. It counts ForkJoinPools apart from those.
+    if vm.peek_i(pool, KIND) == FORKS {
+        let number = next_of(mut vm, FORKS_COUNT) + 1
+        vm.put_l(pool, NUMBER, number)
+    } else if factory == NULL {
         let number = next_of(mut vm, POOL_COUNT) + 1
         vm.put_l(pool, NUMBER, number)
     }
@@ -148,6 +152,13 @@ fn is_scheduled(vm: Vm, pool: Ref) -> bool {
 
 // A new thread for a worker, named as Java's own factories do.
 fn own_thread(vm: mut Vm, pool: Ref, worker: Ref) -> Ref {
+    let kind = vm.peek_i(pool, KIND)
+    let t = vm.new_object(if kind == FORKS or kind == COMMON { FORK_THREAD } else { THREAD })
+    set_up_own(mut vm, t, pool, worker)
+    return t
+}
+
+fn set_up_own(vm: mut Vm, t: Ref, pool: Ref, worker: Ref) {
     let count = vm.peek_l(pool, MADE_COUNT) + 1
     vm.put_l(pool, MADE_COUNT, count)
     let number = vm.peek_l(pool, NUMBER)
@@ -159,13 +170,26 @@ fn own_thread(vm: mut Vm, pool: Ref, worker: Ref) -> Ref {
         _ => "pool-{number}-thread-{count}",
     }
     let text = vm.new_text(name)
-    let t = vm.new_object(THREAD)
     set_up_thread(mut vm, t, worker, text)
+    if kind == FORKS or kind == COMMON {
+        let handler = vm.peek_r(pool, REFUSAL)
+        vm.put_r(t, THREAD_HANDLER, handler)
+        vm.put_r(t, FORK_POOL, pool)
+        vm.put_i(t, FORK_PLACE, i32.wrap(count - 1))
+    }
     if kind != PLAIN {
         vm.put_i(t, IS_DAEMON, 1)
     }
     if kind == PER_TASK {
         vm.put_i(t, IS_VIRTUAL, 1)
+    }
+}
+
+// A thread of a ForkJoinPool's own factory, which is given the pool and not what the thread is to do.
+fn forked_thread(vm: mut Vm, pool: Ref, factory: Ref, worker: Ref) -> Ref ! Thrown {
+    let t = try (vm.hooks.new_fork_thread)(mut vm, factory, pool)
+    if t != NULL {
+        vm.put_r(t, THREAD_WORK, worker)
     }
     return t
 }
@@ -178,7 +202,13 @@ fn add_worker(vm: mut Vm, pool: Ref, first: Ref) -> bool ! Thrown {
     vm.put_r(worker, TASK, first)
     vm.put_l(worker, LEFT, -1)
     let factory = vm.peek_r(pool, FACTORY)
-    let thread = if factory == NULL { own_thread(mut vm, pool, worker) } else { try (vm.hooks.new_thread)(mut vm, factory, worker) }
+    let thread = if factory == NULL {
+        own_thread(mut vm, pool, worker)
+    } else if vm.peek_i(pool, KIND) == FORKS {
+        try forked_thread(mut vm, pool, factory, worker)
+    } else {
+        try (vm.hooks.new_thread)(mut vm, factory, worker)
+    }
     if thread == NULL {
         return false
     }
@@ -397,7 +427,7 @@ pub fn discard_oldest(vm: mut Vm, _this: Ref, work: Ref, pool: Ref) ! Thrown {
 }
 
 fn refuse(vm: mut Vm, pool: Ref, work: Ref) ! Thrown {
-    let refusal = vm.peek_r(pool, REFUSAL)
+    let refusal = if vm.peek_i(pool, KIND) == PLAIN { vm.peek_r(pool, REFUSAL) } else { NULL }
     if refusal == NULL {
         try abort(mut vm, NULL, work, pool)
         return
@@ -1011,6 +1041,54 @@ pub fn forks_init(vm: mut Vm, this: Ref) {
 pub fn forks_init_sized(vm: mut Vm, this: Ref, size: i32) ! Thrown {
     try check_size(mut vm, size, 1)
     new_forks(mut vm, this, size, NULL)
+}
+
+/// Work given from outside always runs in the order it came here, as with `in_order` in Java.
+//@ java/util/concurrent/ForkJoinPool.<init>(ILjava/util/concurrent/ForkJoinPool$ForkJoinWorkerThreadFactory;Ljava/lang/Thread$UncaughtExceptionHandler;Z)V
+pub fn forks_init_whole(vm: mut Vm, this: Ref, size: i32, factory: Ref, handler: Ref, _in_order: bool) ! Thrown {
+    try vm.not_null(factory)
+    try check_size(mut vm, size, 1)
+    new_forks(mut vm, this, size, factory)
+    vm.put_r(this, REFUSAL, handler)
+}
+
+//@ java/util/concurrent/ForkJoinPool.defaultForkJoinWorkerThreadFactory:Ljava/util/concurrent/ForkJoinPool$ForkJoinWorkerThreadFactory;
+pub fn usual_fork_factory(vm: mut Vm) -> Ref {
+    return vm.single(DEFAULT_FORK_FACTORY)
+}
+
+//@ java/util/concurrent/ForkJoinPool.getFactory()Ljava/util/concurrent/ForkJoinPool$ForkJoinWorkerThreadFactory;
+pub fn fork_factory(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let given = try vm.get_r(this, FACTORY)
+    return if given == NULL { usual_fork_factory(mut vm) } else { given }
+}
+
+//@ java/util/concurrent/ForkJoinPool.getUncaughtExceptionHandler()Ljava/lang/Thread$UncaughtExceptionHandler;
+pub fn fork_handler(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, REFUSAL)
+}
+
+//@ java/util/concurrent/ForkJoinPool$DefaultForkJoinWorkerThreadFactory.newThread(Ljava/util/concurrent/ForkJoinPool;)Ljava/util/concurrent/ForkJoinWorkerThread;
+pub fn new_fork_thread(vm: mut Vm, _this: Ref, pool: Ref) -> Ref ! Thrown {
+    try check_pool(vm, pool)
+    return own_thread(mut vm, pool, NULL)
+}
+
+/// For a class of the plugin's own.
+//@ java/util/concurrent/ForkJoinWorkerThread.<init>(Ljava/util/concurrent/ForkJoinPool;)V
+pub fn fork_thread_init(vm: mut Vm, this: Ref, pool: Ref) ! Thrown {
+    try check_pool(vm, pool)
+    set_up_own(mut vm, this, pool, NULL)
+}
+
+//@ java/util/concurrent/ForkJoinWorkerThread.getPool()Ljava/util/concurrent/ForkJoinPool;
+pub fn fork_thread_pool(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, FORK_POOL)
+}
+
+//@ java/util/concurrent/ForkJoinWorkerThread.getPoolIndex()I
+pub fn fork_thread_place(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return try vm.get_i(this, FORK_PLACE)
 }
 
 //@ java/util/concurrent/ForkJoinPool.getParallelism()I
