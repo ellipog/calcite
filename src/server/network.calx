@@ -315,7 +315,7 @@ import std.fs.{Kind as FsKind, kind as fs_kind}
 import plugin.abi_v1.{FEATURE_DYNAMIC_WORLDS, STATUS_CONFLICT, STATUS_IO_ERROR, STATUS_UNSUPPORTED}
 import std.fs.{disk_usage, is_dir, is_file, list as list_dir, make_dir, make_dir_all, read_text, remove_dir_all, temp_dir, write as write_bytes}
 import std.zip.{Writer as ZipWriter, Zip}
-import storage.world.{join as join_path, read_compressed, write_compressed}
+import storage.world.{FirstLevel, join as join_path, read_compressed, write_compressed}
 import storage.world_gen.{world_gen_id}
 import storage.world_templates.{stage_new, write_settings}
 import world.dragon.{BODY as DRAGON_BODY, HEAD as DRAGON_HEAD, HOLDING_PATTERN, PARTS as DRAGON_PARTS, part_size}
@@ -10694,6 +10694,8 @@ pub struct Network {
     // The world's saved data, `data`, which command storage is read from as it's first asked
     // for, and which a replay hasn't (CAL-165).
     data_files: SavedFiles? = none
+    // What ends once the start's `level.dat` is written, `save_first`.
+    first_level: Receiver<bool>? = none
     // The world's `generated` folder, where structure blocks' templates are written and read,
     // `LevelResource.GENERATED_DIR` (CAL-415).
     generated_folder: String? = none
@@ -15257,6 +15259,35 @@ impl Network {
             ok(waker) => self.saving = some(Saving.start(players, world, waker, coalesce)),
             err(_) => self.logs.push(Entry.error("Can't save the world: there's nothing to wake the server's poll with")),
         }
+    }
+
+    /// Has the saver write the start's `level.dat` before anything else, so it's handed over as soon as
+    /// `open_saving` has started the saver (CAL-3152).
+    pub fn save_first(mut self, level: own FirstLevel) {
+        if let saving = mut self.saving {
+            self.first_level = some(level.written())
+            saving.first(level)
+        } else {
+            level.write(mut self.logs)
+        }
+    }
+
+    /// Waits till the `level.dat` that `save_first` was given is written, as what this thread writes to
+    /// the world itself comes after it (CAL-3152). There's nothing to wait for from then on.
+    pub fn wait_first_level(mut self) {
+        if let level = mut self.first_level { _ = level.wait() }
+    }
+
+    /// What the saver logged as it wrote the `level.dat` that `save_first` was given, which it waits for:
+    /// for a start that fails, as nothing else takes that in then.
+    pub fn first_level_lines(mut self) -> List<Entry> {
+        var lines = List<Entry>()
+        if self.first_level == none { return lines }
+        if let saving = mut self.saving {
+            saving.wait()
+            for logged in saving.take_done() { lines.extend(logged) }
+        }
+        return lines
     }
 
     pub fn defer_worlds(mut self, reasons: own Map<String, String>) {
@@ -36957,6 +36988,8 @@ impl Network {
         if self.players != none {
             let legacy = self.legacy_stats_path(profile.name)
             self.wait_player_saves(profile.id, legacy)
+            // A file that can't be read is copied.
+            self.wait_first_level()
         }
         let waiting = if let saving = mut self.saving { saving.waiting_player(profile.id) } else { List<u8>() }
         if let files = self.players {
@@ -42053,6 +42086,7 @@ impl Network {
     }
 
     fn start_anvil_worker(mut self) {
+        self.wait_first_level()
         if self.anvil_worker == none {
             let inbox = Receiver<AnvilJob>()
             let replies = Receiver<(u64, u64, PreparedAnvil)>()
@@ -43633,7 +43667,8 @@ impl Network {
         }
         self.logs.extend(lines)
         lines = []
-        dim.guards = read_saved_guards(files, dim.id.to_string(), self.locale, mut self.link, mut lines)
+        var written: FirstLevel? = none
+        dim.guards = read_saved_guards(files, dim.id.to_string(), self.locale, mut self.link, mut lines, mut written)
         self.logs.extend(lines)
         lines = []
         if let data = self.dynamic_saved(files, raids_id(), mut lines) { dim.raids = Raids.load(data, mut lines, mut self.world.raid_seeds) }
@@ -52787,6 +52822,7 @@ impl Network {
         }
         let file = "{folder}/{namespace}/structure/{path}.nbt"
         let parent = file[..file.len() - last_part(file).len() - 1]
+        self.wait_first_level()
         let written = match make_dir_all(parent) {
             ok => match write_compressed(template_tag(f, t.value), file.copy()) {
                 ok => true,
@@ -128724,6 +128760,7 @@ impl Network {
         let pack: List<Member> = [Member { key: String("description"), value: given }, Member { key: String("min_format"), value: lowest }, Member { key: String("max_format"), value: Json.Number("{DATA_PACK_MAJOR}") }]
         let top: List<Member> = [Member { key: String("pack"), value: Json.Object(pack) }]
         let text = pretty_plain(Json.Object(top))
+        self.wait_first_level()
         let made = match make_dir(folder) {
             ok => match make_dir(join_path(folder, String("data"))) {
                 ok => match write_bytes(join_path(folder, String("pack.mcmeta")), text.to_bytes()) {

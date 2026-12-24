@@ -68,7 +68,7 @@ import registry.load.{load_with_plugins}
 import registry.registries.{Registries}
 import registry.streams.{Streams}
 import resources.identifier.{Identifier}
-import server.access.{Access, Converted, Named, OfflineLookup, convert_old_users, old_lists_removed}
+import server.access.{Access, Converted, Named, OfflineLookup, convert_old_users, has_old_players, old_lists_removed}
 import server.users.{UserCache}
 import server.boot.{Boot, baked_stems, cache_key, cache_key_prefix, cache_path, cleanup_stale_boot_parts, load_boot, load_warm, peek_boot_key, publish_boot_for, vanilla_cache_key, world_data as generation_data}
 import server.lifecycle.{has_foreign_entries, world_lifecycle_with}
@@ -152,7 +152,7 @@ import std.thread.{Task, set_name as thread_name, sleep as thread_sleep}
 import server.crash_keeper.{start_keeper}
 import std.time.{Instant, Timestamp}
 import storage.check.{check_world}
-import storage.filefix.{UpgradeNote, fix_world, needs_file_fixing}
+import storage.filefix.{UpgradeNote, fix_world, is_current, needs_file_fixing}
 import storage.level.{DataPacks, LevelData, MINECART_IMPROVEMENTS, Openable, Spawn, VANILLA_FEATURES, feature_ids, openable}
 import storage.pin.{Pin, journal_refusal, pin_read}
 import storage.players.{PlayerFiles}
@@ -161,7 +161,7 @@ import storage.rescue.{JournalSetup, LiveJournal, LiveProviderJournal, PROVIDER_
 import storage.saved.{SavedFiles, dimension_folder, parse_failed}
 import storage.store.{DimensionStores, StoreId, StoreOwners, WorldId}
 import storage.symlinks.{AllowList, read_allow_list}
-import storage.world.{LEVEL_QUOTA, WorldFolder, exception as fs_exception, exists, file_date, join, level_path, read_compressed, read_gzipped}
+import storage.world.{FirstLevel, LEVEL_QUOTA, WorldFolder, exception as fs_exception, exists, file_date, join, level_path, read_compressed, read_gzipped}
 import storage.worldgen_secret.{secret_id, secret_of, secret_tag}
 import worldgen.secret.{SECRET_BYTES, WorldSecret}
 import storage.upgrade.{UpgradeDimension, force_upgrade_told}
@@ -325,6 +325,9 @@ fn tell_restart_asker(out: mut Log, network: mut Network, by: u64) {
 // Anvil's region files are let go as they are (CAL-1867).
 fn failed_to_start(out: mut Log, network: mut Network, exception: String) {
     start_failed(mut out, exception.copy(), String("The server couldn't start"))
+    for e in network.first_level_lines() {
+        out.entry(String("Server thread"), e)
+    }
     for e in network.drain_instances() {
         out.entry(String("Server thread"), e)
     }
@@ -1571,7 +1574,7 @@ fn worldgen_secret(folder: WorldFolder?, link: mut Link, out: mut Log, loc: Loca
 // fight of each dimension whose type has one, `data/minecraft/ender_dragon_fight.dat`, as its
 // level's made (D586). The weather and the clocks are new and to be saved where there's no file
 // or it can't be read, as `computeIfAbsent` makes them (D689).
-fn world_state_of(folder: WorldFolder?, world: World, rules: Rules, props: ServerProperties, level_seed: i64?, link: mut Link, out: mut Log) -> WorldState {
+fn world_state_of(folder: WorldFolder?, world: World, rules: Rules, props: ServerProperties, level_seed: i64?, first_level: mut FirstLevel?, link: mut Link, out: mut Log) -> WorldState {
     var sequences = RandomSequences.fresh()
     if let root = saved_root(folder, none, sequences_id(), mut link, mut out) {
         var lines = List<Entry>()
@@ -1670,7 +1673,7 @@ fn world_state_of(folder: WorldFolder?, world: World, rules: Rules, props: Serve
     for d in world.dims {
         var lines = List<Entry>()
         let files = if let f = folder { some(SavedFiles.dimension(f, d.id.copy(), mut lines)) } else { none }
-        guards.push(read_saved_guards(files, d.id.to_string(), out.locale(), mut link, mut lines))
+        guards.push(read_saved_guards(files, d.id.to_string(), out.locale(), mut link, mut lines, mut first_level))
         for e in lines { main_log(mut out, e) }
     }
     var scoreboard = Scoreboard.fresh()
@@ -2451,6 +2454,8 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, packe
     // saved before it, its level data upgraded and given 26.3's version.
     var level_lines = List<Entry>()
     var found = FileRead.Absent
+    // Whether the world was saved by this version, so that nothing of it is upgraded.
+    var current = false
     // Why the server stops before it reads the world: the line vanilla logs, and its level.
     var stop: (Level, String)? = none
     // A hot restart's program refuses a world it would upgrade on disk, which the old server, as
@@ -2471,6 +2476,7 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, packe
             } else {
                 f.load_level(now.date_time(unsafe { now.local_offset() }), mut level_lines)
             }
+            if let data = loaded { current = is_current(data) }
             found = match loaded {
                 some(data) => match openable(data) {
                     ok(Openable.Yes) => if pinned != none and needs_file_fixing(data) {
@@ -3066,13 +3072,21 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, packe
     // writes it before `MinecraftServer.spin`, so a new world has one even if its start goes no
     // further, and `level.dat_old` is the copy before it (CAL-1211). A hot restart's program
     // leaves it, as the old server, which just saved it, may yet run on.
+    // A world this version saved has nothing to upgrade, so there the saver writes it, and the start goes on
+    // meanwhile. No other file of the world is written before it (CAL-3152, D2670).
+    var first_level: FirstLevel? = none
     if adoption == none {
         if let f = folder {
             if let d = loaded_data {
-                var save_lines = List<Entry>()
-                f.save_level(d.write(unsafe { Timestamp.now() }.unix_ms), mut save_lines)
-                for e in save_lines {
-                    main_log(mut out, e)
+                let level = FirstLevel.new(f.path.copy(), d.write(unsafe { Timestamp.now() }.unix_ms))
+                if current and pinned == none {
+                    first_level = some(level)
+                } else {
+                    var save_lines = List<Entry>()
+                    level.write(mut save_lines)
+                    for e in save_lines {
+                        main_log(mut out, e)
+                    }
                 }
             }
         }
@@ -3084,7 +3098,7 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, packe
     // The pregen tasks the world kept, `data/calcite/pregen.dat`, which carry on (CAL-71).
     let pregen_tasks = pregen_of(folder, mut link, mut out)
     // The weather, the clocks and the borders it saved, and its levels' randoms' seeds (CAL-105).
-    let world_state = world_state_of(folder, world, rules, props, parse_seed(config.level_random_seed), mut link, mut out)
+    let world_state = world_state_of(folder, world, rules, props, parse_seed(config.level_random_seed), mut first_level, mut link, mut out)
     pulse.beat()
 
     // `--port` and `--serverId`, read as the server's made, `MinecraftServer.spin`: a port of 0
@@ -3163,7 +3177,9 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, packe
                 if let issue = why { fail "StorageProviderException: {issue}" }
                 stores.push(opened)
             } else {
-                stores.push(try store_owners.open_anvil(id, f.dimension(d.id), world.settings.sync_chunk_writes))
+                var opened = try store_owners.open_anvil(id, f.dimension(d.id), world.settings.sync_chunk_writes)
+                if let level = first_level { opened.write_after(level) }
+                stores.push(opened)
             }
         }
     }
@@ -3310,6 +3326,7 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, packe
     // nothing.
     if let f = folder {
         network.open_saving(PlayerFiles.open(f), f.path.copy())
+        if let level = first_level.take() { network.save_first(level) }
         if not config.world_templates.is_empty() {
             let path = config.world_templates.copy()
             network.set_world_templates(if is_absolute(path.copy()) { path.copy() } else { join(universe.copy(), path.copy()) })
@@ -3392,6 +3409,7 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, packe
     let converting = replaying == none
     if converting {
         users.writes_back()
+        if has_old_players(world_path) { network.wait_first_level() }
         let now = unsafe { Timestamp.now() }.unix_ms
         var converted = Converted { converted: false, found: List<Named>() }
         if props.online_mode {
