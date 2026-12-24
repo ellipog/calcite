@@ -8,12 +8,13 @@
 ///   it before.
 /// - `chunks` and `entities`: the threads, asked for the journal's prune, sync each region file written,
 ///   one at a time with the reads that wait in between, and only then answer. The crash keeper's
-///   question and a store that syncs each write sync nothing. Closed or sealed before they've answered,
-///   they sync the rest first.
+///   question and a store that syncs each write sync nothing. Closed before they've answered, and the
+///   chunk thread sealed too, they sync the rest first.
 /// - `chunks_lost` and `entities_lost`: a sync that fails has them answer no, then and after a later one
-///   that works, with one line about the journal.
+///   that works, with one line about the journal, whether a prune or `save-all flush` asked for the sync.
 /// - `grows`: the journal of a server that lets go of no chunk for hours doesn't grow with them. It holds
-///   each one's last record, what up to three full saves wrote and what it's being merged into.
+///   each one's last record, what up to three full saves wrote and what it's being merged into. An entity
+///   thread's holds each one's last record and its size limit's worth more.
 /// - `server`: a server's journal lets go of a chunk after the next full save.
 /// - `server_lost`: a server whose disk loses a chunk's save, saying so once, keeps the chunk in the
 ///   journal through the full saves after and the stop, and the next start puts it back.
@@ -311,6 +312,21 @@ fn chunks_lost() {
     check(reply.next() == some(false), String("chunks_lost: the journal may let go of saves that aren't on the disk"))
     let told = c.told()
     check(count(told.copy(), "Failed to synchronize chunks") == 1 and count(told.copy(), STAYS) == 1, "chunks_lost: it logged {told}")
+    let flushed = folder("chunks_flushed")
+    var f = Chunks.new(flushed.copy(), false)
+    f.write(BATCH)
+    f.to.send(Ask.Durable(BATCH))
+    _ = f.run()
+    loses_writes("cal_2864_chunks_flushed/r.0.0.mca")
+    f.to.send(Ask.Sync(reply.sender()))
+    f.to.send(Ask.FlushAt(BATCH, reply.sender()))
+    _ = f.run()
+    check(reply.next() == some(false) and reply.next() == some(false), String("chunks_lost: save-all flush lost a save, and the journal may let go of it"))
+    let of_flush = f.told()
+    check(count(of_flush.copy(), STAYS) == 1, "chunks_lost: after save-all flush lost a save it logged {of_flush}")
+    f.to.send(Ask.Close)
+    _ = f.run()
+    remove_dir_all(flushed)!
 
     // The file written and synced again, which works.
     syncs_again(dir.copy())
@@ -358,9 +374,9 @@ impl Entities {
         return made
     }
 
-    fn write(mut self) {
+    fn write(mut self, batch: u64 = BATCH) {
         for x in 0usize..3 {
-            self.to.send(EntityAsk.WriteGated(in_region(x), some(record(in_region(x))), 10, BATCH))
+            self.to.send(EntityAsk.WriteGated(in_region(x), some(record(in_region(x))), 10, batch))
         }
     }
 
@@ -410,8 +426,13 @@ fn entities() {
     check(e.run() == "sss" and reply.next() == some(true), String("entities: a hot restart didn't sync the files"))
     e.to.send(EntityAsk.FlushAt(BATCH, false, reply.sender()))
     check(e.run() == "" and reply.next() == some(true), String("entities: a file with nothing new was synced"))
+    // Closed while a question waits for the journal's batch: all is written and synced, and the answer's no,
+    // as the journal never said it has it.
+    e.write(BATCH + 1)
+    e.to.send(EntityAsk.FlushAt(BATCH + 1, true, reply.sender()))
+    check(e.run() == "" and reply.next() == none, String("entities: answered before the journal's second batch was on the disk"))
     e.to.send(EntityAsk.Close)
-    _ = e.run()
+    check(e.run() == "sss" and reply.next() == some(false), String("entities: a close didn't sync the files first"))
     let told = e.told()
     check(e.closed == some(true) and told == "", "entities: it closed as {e.closed}: {told}")
 
@@ -441,6 +462,22 @@ fn entities_lost() {
     check(reply.next() == some(false), String("entities_lost: the journal may let go of saves that aren't on the disk"))
     let told = e.told()
     check(count(told.copy(), "Failed to synchronize chunks") == 1 and count(told.copy(), STAYS) == 1, "entities_lost: it logged {told}")
+    let flushed = folder("entities_flushed")
+    var f = Entities.new(flushed.copy(), false)
+    f.write()
+    f.to.send(EntityAsk.Durable(BATCH))
+    f.to.send(EntityAsk.FlushReady(reply.sender()))
+    check(f.run() == "" and reply.next() == some(true), String("entities_lost: the first save before save-all flush failed"))
+    loses_writes("cal_2864_entities_flushed/r.0.0.mca")
+    f.to.send(EntityAsk.Sync(reply.sender()))
+    f.to.send(EntityAsk.FlushAt(BATCH, true, reply.sender()))
+    _ = f.run()
+    check(reply.next() == some(false) and reply.next() == some(false), String("entities_lost: save-all flush lost a save, and the journal may let go of it"))
+    let of_flush = f.told()
+    check(count(of_flush.copy(), STAYS) == 1, "entities_lost: after save-all flush lost a save it logged {of_flush}")
+    f.to.send(EntityAsk.Close)
+    _ = f.run()
+    remove_dir_all(flushed)!
     syncs_again(dir.copy())
     e.write()
     e.to.send(EntityAsk.FlushAt(BATCH, true, reply.sender()))
@@ -484,11 +521,13 @@ const HELD_EACH: u64 = 8300
 const HELD_EACH_SAVE: u64 = 80
 
 // Hours of a journal that lets go of nothing but each full save's files, with `changed` chunks changed again
-// and again, a record of 8 KiB each: the most its files hold at once.
-fn most_held(changed: usize, max_bytes: u64) -> u64 {
+// and again, a record of 8 KiB each: the most its files hold at once. The saver's, or an entity thread's with
+// `of` "entities".
+fn most_held(of: str, changed: usize, max_bytes: u64) -> u64 {
     let dir = folder("grows")
+    let prefix = if of == "entities" { "entities-overworld" } else { "journal" }
     var lines = List<Entry>()
-    var journal = Journal.open(JournalSetup { folder: dir.copy(), level: String("world"), max_bytes: max_bytes, id: String("2864"), started_ms: 1, prefix: String("journal"), merge_from: max_bytes / 4 }, String(), mut lines)
+    var journal = Journal.open(JournalSetup { folder: dir.copy(), level: String("world"), max_bytes: max_bytes, id: String("2864"), started_ms: 1, prefix: String(prefix), merge_from: max_bytes / 4 }, String(), mut lines)
     var data = List<u8>()
     for i in 0..8192 { data.push(u8.wrap(i)) }
     var most: u64 = 0
@@ -498,12 +537,12 @@ fn most_held(changed: usize, max_bytes: u64) -> u64 {
         for _ in 0..10 {
             var entries = List<(String, u64, List<u8>)>()
             for _ in 0..8 {
-                entries.push((spatial_key(String("region"), ChunkPos { x: i32.wrap(next % changed), z: 0 }), save, data.copy()))
+                entries.push((spatial_key(String(of), ChunkPos { x: i32.wrap(next % changed), z: 0 }), save, data.copy()))
                 next += 1
             }
             journal.add(save, entries, mut lines)
             var held: u64 = 0
-            for (_, file) in journal_files(dir.copy(), String("journal")) { held += metadata(file.copy())!.size }
+            for (_, file) in journal_files(dir.copy(), String(prefix)) { held += metadata(file.copy())!.size }
             most = most.max(held)
         }
         journal.base(mut lines, save)
@@ -520,8 +559,13 @@ fn grows() {
         // It's written again whole at the third full save at the latest, and a merge writes the last records
         // beside the files it's made from, however long it takes.
         let bound = 2 * u64(changed) * HELD_EACH + 3 * HELD_EACH_SAVE * HELD_EACH
-        let most = most_held(changed, max_bytes)
+        let most = most_held("region", changed, max_bytes)
         check(most <= bound, "grows: with {changed} chunks, {36 * HELD_EACH_SAVE * HELD_EACH} bytes written and a limit of {max_bytes}, it held {most}, more than {bound}")
+        // An entity thread's has nothing merged, and is written again as soon as it's past its limit, or that
+        // much past what it held when it last was. The batch that takes it there is in it.
+        let entity_bound = u64(changed) * HELD_EACH + max_bytes + 8 * HELD_EACH
+        let entity_most = most_held("entities", changed, max_bytes)
+        check(entity_most <= entity_bound, "grows: with {changed} entity chunks and a limit of {max_bytes}, it held {entity_most}, more than {entity_bound}")
     }
     println("ok grows")
 }
@@ -589,6 +633,9 @@ fn restart_lost(v: Vanilla) {
     check(journal_chunk_holds(rescue.copy(), LAST), "{what}: the journal lost the first block as the server went on")
     check(not settles(mut rig, what), "{what}: a restart after one that lost a save settled")
     rig.server.unseal_world()
+    saves_taken(mut rig)
+    let logs = shown(rig.server.take_logs())
+    check(count(logs.copy(), STAYS) == 1, "{what}: the server logged {logs}")
     stop_server(mut rig)
     let stopped = rig.server.take_logs()
     rig.server.stop_listening_on(rig.port)
