@@ -1,0 +1,668 @@
+/// A new world with nothing saved and no server, vanilla's or with one plugin in it (CAL-2493), and
+/// the making of its chunks into a folder. They're made as a server that pregenerates makes them:
+/// by its chunk jobs, on as many threads, each decorated in the order its place gives it, so that a
+/// chunk is the same whatever else is made and in whatever order. A server with players in it
+/// decorates in the order chunks are asked for, as vanilla does, so where two chunks' features meet
+/// it can differ from this.
+module render.generator
+
+import chat.chat_type.{load_chat_types}
+import nbt.tag.{Tag}
+import pack.repository.{Setup, discover}
+import plugin.abi_v1.{AbiHandle, HANDLE_WORLD}
+import plugin.bundle.{discover as plugins_in}
+import plugin.datapacks.{find_packs}
+import plugin.escape.{escaped, escaped_path}
+import plugin.isolation.{Fault}
+import plugin.loader.{Notice, PluginHost, Settings, unread}
+import plugin.manifest.{Manifest}
+import plugin.pack.{describe, pack_folder}
+import plugin.notices.{entries, fault_line, why as why_not}
+import plugin.service_host.{LiveInputs, Snapshot}
+import registry.load.{load_with_plugins}
+import registry.registry.{Registry}
+import render.cells.{Found, Ground}
+import render.game.{blocks as game_blocks, game_data}
+import render.world.{World as Saved}
+import resources.identifier.{Identifier}
+import server.boot.{baked_stems, world_data}
+import server.chunk_jobs.{ChunkJobs, Done, Loaded, Whole}
+import server.i18n.{Locale, generate_broken_packs, generate_cant_copy, generate_no_dimension, generate_no_generator, generate_no_plugin, generate_not_loaded, generate_progress}
+import server.log.{Entry, Level, Look}
+import server.play.{World}
+import server.properties.{ServerProperties}
+import std.fs.{FsError, copy, copy_dir_all, is_dir, is_file, list, make_dir_all, read_text, real_path, write}
+import std.net.{Event, Net}
+import std.path.{file_name, join, parent_dir}
+import std.signal.{handle, pending}
+import std.time.{Instant}
+import std.zip.{Zip}
+import std.toml
+import pack.data.{Data}
+import storage.level.{DataPacks, VANILLA_FEATURES}
+import storage.symlinks.{AllowList}
+import storage.world_gen.{WorldGenSettings}
+import world.difficulty.{Moon}
+import world.pos.{ChunkPos}
+import worldgen.generator.{GenSetup, GenTime, Terrain}
+import worldgen.density.{Functions}
+
+/// The name of the game's own generator, in place of a plugin's file or folder.
+pub const VANILLA: str = "vanilla"
+
+// How many different lines the making of chunks keeps to say.
+const MOST_LINES: usize = 20
+// How long a run goes on between two lines on how far it's come, in seconds.
+const EVERY: f64 = 10.0
+
+/// A new world, and the plugin in it.
+pub struct Fresh {
+    pub world: World
+    pub host: PluginHost
+    /// The plugin's ID, or none for vanilla.
+    plugin: String?
+    // Whether the plugin has a data pack, which can change what vanilla's generator makes.
+    has_pack: bool
+    locale: Locale
+}
+
+/// The world `seed` gives with the plugin at `name`, or vanilla's where that's what `name` is. The
+/// plugin is copied to `folder`, an empty one, and loaded as `given` says, trusted as one the
+/// operator chose: it's built from its source where it has no WebAssembly. `game` is the game's own
+/// data, or none for what a server here keeps in its cache, which is downloaded first where it isn't
+/// there and eula.txt agrees to that. `lines` gets what loading it said. Fails with why there's no such
+/// world.
+pub fn open(loc: Locale, name: String, seed: i64, folder: String, given: own Settings, game: Zip?, lines: mut List<String>) -> Fresh ! String {
+    var host = PluginHost.empty()
+    var plugin: String? = none
+    if name != VANILLA {
+        var settings = given
+        settings.dir = join(folder.copy(), "plugins")
+        settings.universe = folder.copy()
+        settings.live_terrain = true
+        settings.compile_source = true
+        settings.trusted = []
+        settings.trusted_source = try installed(loc, name, settings.dir)
+        host = PluginHost.before_packs(settings)
+        var faults: usize = 0
+        let said = told(mut host, loc, mut faults)
+        if host.load_order.is_empty() {
+            host.shutdown()
+            fail generate_not_loaded(loc, said.join("\n"))
+        }
+        lines.extend(said)
+        plugin = some(host.load_order[0].copy())
+    }
+    match world_with(loc, mut host, seed, folder, game, mut lines) {
+        ok((world, has_pack)) => return Fresh { world: world, host: host, plugin: plugin, has_pack: has_pack, locale: loc },
+        err(why) => {
+            host.shutdown()
+            fail why
+        },
+    }
+}
+
+// The world `seed` gives with the plugins in `host`, and whether one has a data pack.
+fn world_with(loc: Locale, host: mut PluginHost, seed: i64, folder: String, game: Zip?, lines: mut List<String>) -> (World, bool) ! String {
+    var logs = List<Entry>()
+    let zip = try game_data(loc, game, mut logs)
+    let found = find_packs(host)
+    lines.extend(found.problems)
+    let has_pack = not found.packs.is_empty()
+    let setup = Setup {
+        datapacks: join(folder, "datapacks"), make: false, safe: false, init: false,
+        config: DataPacks { enabled: ["vanilla"], disabled: [] }, features: VANILLA_FEATURES, plugins: found.packs,
+    }
+    var allow = AllowList.nothing()
+    let repository = discover(zip, setup, mut allow, mut logs)
+    let language = try repository.vanilla_language(mut logs)
+    let selection = repository.select(setup, mut logs)
+    var resources = repository.open(selection, mut logs)
+    let custom = host.bindings.custom.copy()
+    let loaded = load_with_plugins(mut resources, some(language.copy()), mut logs, some(custom.copy())) else {
+        fail generate_broken_packs(loc, worth_saying(logs).join("\n"))
+    }
+    lines.extend(worth_saying(logs))
+    let registries = Shared(loaded)
+    host.bind_registries(registries)
+    host.bind_language(language.copy())
+    let chat = try load_chat_types(resources, registries.value)
+    let data = Shared(world_data(resources))
+    let stems = baked_stems(WorldGenSettings.new_world(seed, true, String("minecraft:normal")).dimensions, some(data.copy()))
+    var world = try World.load_with_plugins(ServerProperties.defaults(), seed, registries, chat, stems, some(data.copy()), Shared(language), some(custom))
+    world.set_data(data)
+    var worlds = List<(u64, String)>()
+    for d in 0..world.dims.len() {
+        worlds.push((AbiHandle.make(HANDLE_WORLD, u32.wrap(d), 1).raw, world.dims[d].id.to_string()))
+    }
+    var inputs = LiveInputs {}
+    host.publish_services(Snapshot { worlds: worlds }, mut inputs)
+    return (world, has_pack)
+}
+
+// Copies the plugin at `name` into `plugins`, with the SDK it's built against, and gives the IDs its
+// manifest names, one or none.
+fn installed(loc: Locale, name: String, plugins: String) -> List<String> ! String {
+    let at = match real_path(name) {
+        ok(p) => p,
+        err(_) => fail generate_no_plugin(loc, escaped_path(name)),
+    }
+    let last = file_name(at) else fail generate_no_plugin(loc, escaped_path(name))
+    // A source plugin's data pack is found by its ID, whatever its author calls the folder.
+    let own_name = source_id(at) ?? last
+    match copied(loc, at, plugins, own_name) {
+        ok => {},
+        err(why) => fail generate_cant_copy(loc, escaped_path(name), why),
+    }
+    let (found, unreadable) = plugins_in(plugins.copy())
+    if found.is_empty() {
+        if unreadable.is_empty() {
+            fail generate_no_plugin(loc, escaped_path(name))
+        }
+        fail generate_not_loaded(loc, why_not(unread(unreadable[0]), loc).replace(join(plugins, own_name), at))
+    }
+    var ids = List<String>()
+    for a in found {
+        if let text = a.manifest {
+            if let ok(m) = Manifest.parse(text) {
+                ids.push(m.id.copy())
+            }
+        }
+    }
+    return ids
+}
+
+// The ID of the plugin whose source is in the folder `at`, by its manifest.
+fn source_id(at: String) -> String? {
+    if not is_file(join(at, "calx.toml")) {
+        return none
+    }
+    let ok(names) = list(at) else return none
+    for name in names {
+        if not name.ends_with(".toml") or (name != "plugin.toml" and not is_file(join(at, "{name[..name.len() - 5]}.calx"))) {
+            continue
+        }
+        if let ok(some(text)) = read_text(join(at, name.copy())) {
+            if let ok(m) = Manifest.parse(text) {
+                return some(m.id.copy())
+            }
+        }
+    }
+    return none
+}
+
+// The plugin is whatever its author has: a `.calcite` bundle or a folder `--pack-plugin` makes one of,
+// a library or a WebAssembly file with its manifest beside it, or the folder its source is in.
+fn copied(loc: Locale, at: String, plugins: String, own_name: String) ! String {
+    if let err(e) = make_dir_all(plugins.copy()) {
+        fail "{e}"
+    }
+    let to = join(plugins.copy(), own_name)
+    if is_dir(at.copy()) and is_file(join(at, "plugin.toml")) and not is_file(join(at, "calx.toml")) {
+        let bundle = match pack_folder(at.copy()) {
+            ok(b) => b,
+            err(e) => fail describe(loc, e),
+        }
+        if let err(e) = write("{to}.calcite", bundle.bytes) {
+            fail "{e}"
+        }
+        return
+    }
+    if let err(e) = copied_files(at, plugins, to) {
+        fail "{e}"
+    }
+}
+
+fn copied_files(at: String, plugins: String, to: String) ! FsError {
+    if not is_dir(at.copy()) {
+        try copy(at, to)
+        // A loose library's manifest is beside it.
+        if let dot = at.find_last(".") {
+            let manifest = "{at[..dot]}.toml"
+            if is_file(manifest.copy()) {
+                try copy(manifest, join(plugins.copy(), file_name(manifest) ?? String("plugin.toml")))
+            }
+        }
+        return
+    }
+    try make_dir_all(to.copy())
+    let pictures = "{file_name(at) ?? String()}-"
+    for name in try list(at) {
+        // What its author's tools keep there, such as `.git`, is no part of it, and can be large. Nor
+        // is what running this in it leaves there, which would have it built again each time.
+        if name.starts_with(".") or name == "cache" or name == "crash-reports" or (name.starts_with(pictures) and name.ends_with(".png")) {
+            continue
+        }
+        let from = join(at, name.copy())
+        if is_dir(from.copy()) {
+            try copy_dir_all(from, join(to.copy(), name))
+            continue
+        }
+        try copy(from, join(to.copy(), name.copy()))
+        // A plugin that's built and then installed has its manifest under its own name, beside the
+        // source of that name.
+        if name.ends_with(".toml") and is_file(join(at, "{name[..name.len() - 5]}.calx")) and not is_file(join(at, "plugin.toml")) {
+            try copy(from, join(to.copy(), "plugin.toml"))
+        }
+    }
+    if let sdk = sdk_for(at) {
+        try copy_dir_all(sdk, join(plugins, "sdk"))
+    }
+}
+
+// The SDK the plugin at `at` is built against: where its calx.toml says, else beside the plugin, as
+// in a server's plugins folder, else in the one here.
+fn sdk_for(at: String) -> String? {
+    var places = List<String>()
+    if let ok(some(text)) = read_text(join(at, "calx.toml")) {
+        if let ok(package) = toml.parse(text) {
+            if let dependencies = package.get(String("dependencies")) {
+                if let sdk = dependencies.get(String("calcite")) {
+                    if let path = sdk.get(String("path")) {
+                        places.push(join(at, path.as_str() ?? String()))
+                    }
+                }
+            }
+        }
+    }
+    if let beside = parent_dir(at) {
+        places.push(join(beside, "sdk"))
+    }
+    places.push(String("plugins/sdk"))
+    for p in places {
+        if is_file(join(p, "calx.toml")) {
+            return some(p.copy())
+        }
+    }
+    return none
+}
+
+// What the plugin host has to say that's worth a line here: what went wrong, and what the plugin
+// logged itself. `faults` goes up by one for each call of the plugin's that failed.
+fn told(host: mut PluginHost, loc: Locale, faults: mut usize) -> List<String> {
+    var out = List<String>()
+    let seconds = host.settings.fault_window_seconds
+    var failed = List<Fault>()
+    for n in host.take_notices() {
+        // How long it took to load counts its build, and no server's waiting for it here.
+        if let Notice.Slow(_, _) = n {
+            continue
+        }
+        if let Notice.Faulted(f) = n {
+            failed.push(f.copy())
+            continue
+        }
+        let own_words = if let Notice.Log(_, _, _) = n { true } else { false }
+        for e in entries(n, loc, seconds) {
+            if own_words or e.level != Level.Info {
+                out.push(words(e))
+            }
+        }
+    }
+    // Calls on several threads fail in any order. That it's turned off after the last isn't said as a
+    // server says it, which goes on.
+    failed.sort_by(|a, b| a.count.cmp(b.count))
+    for f in failed {
+        faults += 1
+        out.push(fault_line(f, loc, seconds))
+    }
+    return out
+}
+
+fn worth_saying(logs: List<Entry>) -> List<String> {
+    var out = List<String>()
+    for e in logs {
+        if e.level != Level.Info {
+            out.push(words(e))
+        }
+    }
+    return out
+}
+
+fn words(e: Entry) -> String {
+    return match e.look {
+        Look.Words(w) => w.copy(),
+        _ => e.message.copy(),
+    }
+}
+
+impl Fresh {
+    // Which of the world's dimensions `dimension` is.
+    fn index_of(self, dimension: Identifier) -> usize ! String {
+        for i in 0..self.world.dims.len() {
+            if self.world.dims[i].id == dimension {
+                return i
+            }
+        }
+        fail generate_no_dimension(self.locale, escaped(dimension.to_string()))
+    }
+
+    /// The density functions of `dimension`'s generator, with its seed and its settings' own way to
+    /// draw at random, and the data they're read from, as a plugin's `density_at` samples them.
+    pub fn density(self, dimension: Identifier) -> (Shared<Functions>, Shared<Data>) ! String {
+        let d = try self.index_of(dimension)
+        let setup = self.setup_of(d) else fail generate_no_generator(self.locale, escaped(dimension.to_string()))
+        let data = setup.data.copy() else fail generate_no_generator(self.locale, escaped(dimension.to_string()))
+        let terrain = try Terrain.new(data.value, setup)
+        return (terrain.functions.copy(), data)
+    }
+
+    /// The world's blocks, with their tags.
+    pub fn blocks(self) -> Registry {
+        if let all = self.world.registries {
+            if let i = all.value.find_builtin(String("block")) {
+                return all.value.builtin[i].copy()
+            }
+        }
+        return game_blocks()
+    }
+
+    /// The lowest and highest block of `dimension`.
+    pub fn heights(self, dimension: Identifier) -> (i32, i32) ! String {
+        let d = try self.index_of(dimension)
+        let setup = self.setup_of(d) else fail generate_no_generator(self.locale, escaped(dimension.to_string()))
+        return (setup.min_y, setup.min_y + setup.height - 1)
+    }
+
+    fn setup_of(self, d: usize) -> GenSetup? {
+        if let made_by = self.world.dims[d].gen.copy() {
+            return some(made_by)
+        }
+        // A flat one, which a server makes whole layers at a time where it can.
+        var flat = self.world.dims[d].place_gen.copy() else return none
+        flat.structures = true
+        return some(flat)
+    }
+
+    /// Starts making chunks of `dimension` into `folder`, on `workers` threads, or as many as a
+    /// server here has where that's 0. From here on Ctrl+C doesn't end the program but only this, so
+    /// that what's in the folder can be removed. Fails with why it can't.
+    pub fn start(mut self, dimension: Identifier, folder: String, workers: i32) -> Making ! String {
+        handle()
+        let loc = self.locale
+        let id = dimension.to_string()
+        let d = try self.index_of(dimension)
+        let setup = self.setup_of(d) else fail generate_no_generator(loc, escaped(id))
+        let context = self.world.dims[d].context.copy() else fail generate_no_generator(loc, escaped(id))
+        let hook = self.host.terrain_hook(d, self.world.dims.len(), self.world.dims[d].type_id, setup.seed, setup.min_y, setup.height)
+        if self.plugin != none and hook == none and not self.has_pack {
+            fail generate_no_generator(loc, escaped(id))
+        }
+        if let err(e) = make_dir_all(folder.copy()) {
+            fail "{escaped_path(folder)}: {e}"
+        }
+        let net = match Net.new() {
+            ok(n) => n,
+            err(e) => fail "{e}",
+        }
+        let waker = match net.waker() {
+            ok(w) => w,
+            err(e) => fail "{e}",
+        }
+        var jobs = ChunkJobs.new(folder, context, some(setup), waker, workers, false)
+        if let h = hook {
+            jobs.bind_terrain(h)
+        }
+        jobs.set_pregen_order(true)
+        jobs.set_gen_bulk(true)
+        jobs.set_gen_time(GenTime { base: self.world.settings.difficulty, total: 0, moon: Moon.of(1.0f32) })
+        return Making { jobs: jobs, net: net, told_at: unsafe { Instant.now() } }
+    }
+
+    /// Unloads the plugin, once nothing's being made. A native one's library stays in the process, as
+    /// in a server, so no other run in it can load the same one.
+    pub fn close(mut self) {
+        self.host.shutdown()
+    }
+
+    /// Whether the plugin was turned off, having failed too often, so that what's made since is
+    /// vanilla's.
+    pub fn stopped(self) -> bool {
+        for p in self.host.plugins {
+            if not p.enabled {
+                return true
+            }
+        }
+        return false
+    }
+}
+
+/// Chunks being made into a folder, each saved there as it's finished.
+pub struct Making {
+    jobs: ChunkJobs
+    net: Net
+    events: List<Event> = List<Event>()
+    /// How many are made.
+    pub made: usize = 0
+    /// The chunks that couldn't be made.
+    pub failed: List<ChunkPos> = List<ChunkPos>()
+    /// Whether everything made is in the folder: not where the disk was full, for example. Nothing
+    /// more is made then.
+    pub stored: bool = true
+    /// Whether the program was asked to stop. Nothing more is made then.
+    pub stopped: bool = false
+    /// Whether to keep the chunks' `entities`.
+    pub keeps_entities: bool = false
+    /// The entities of each chunk that was made with any, which a world has in files of their own:
+    /// without their UUIDs, which are drawn anew each time.
+    pub entities: Map<ChunkPos, List<Tag>> = Map<ChunkPos, List<Tag>>()
+    /// What went wrong, each thing once, the first `MOST_LINES`.
+    pub lines: List<String> = List<String>()
+    /// How many calls of the plugin's failed. What a chunk would have had from one is vanilla's.
+    pub faults: usize = 0
+    /// How many chunks there are to make in all, for how far it's come to be said on standard error
+    /// where it takes long, or 0 for never.
+    pub total: usize = 0
+    /// How many of them were made before.
+    pub before: usize = 0
+    told_at: Instant
+}
+
+impl Making {
+    // Whether there's no use in making any more.
+    fn over(self) -> bool {
+        return self.stopped or not self.stored
+    }
+
+    /// Makes the chunks in `wanted`, asked for in that order, and waits until they're in the folder.
+    /// `host` is the plugin host whose generator makes them.
+    pub fn make(mut self, host: mut PluginHost, loc: Locale, wanted: List<ChunkPos>) {
+        if pending() {
+            self.stopped = true
+        }
+        if self.over() {
+            return
+        }
+        for pos in wanted {
+            self.jobs.ask_chunk(pos)
+        }
+        var left = wanted.len()
+        var dropped = false
+        // Those the plugin had no memory for, asked for again once the rest are done, as long as
+        // that gets anywhere.
+        var again = List<ChunkPos>()
+        var before = wanted.len() + 1
+        while left > 0 {
+            if pending() {
+                self.stopped = true
+            }
+            if self.over() and not dropped {
+                dropped = true
+                for pos in wanted {
+                    self.jobs.drop_chunk(pos)
+                }
+            }
+            self.net.poll(100, mut self.events)
+            var done = self.jobs.take_done()
+            while let d = done.pop_first() {
+                match d {
+                    Done.Chunk(pos, _, _, logged, loaded) => {
+                        left -= 1
+                        self.say(worth_saying(logged))
+                        let Loaded.Saved(chunk) = loaded else {
+                            self.failed.push(pos)
+                            continue
+                        }
+                        let rest = chunk.rest.copy() else {
+                            self.failed.push(pos)
+                            continue
+                        }
+                        if self.keeps_entities {
+                            let with_it = rest.entities()
+                            if not with_it.is_empty() {
+                                self.entities.insert(pos, unnamed(with_it))
+                            }
+                        }
+                        self.jobs.save_chunk(pos, Whole { chunk: chunk.chunk, rest: rest, spawn_due: false, upgrade: none }, none)
+                        self.made += 1
+                    },
+                    Done.Unavailable(pos, _, _) => {
+                        left -= 1
+                        again.push(pos)
+                    },
+                    Done.Withdrawn(pos, _, _) => {
+                        left -= 1
+                        self.failed.push(pos)
+                    },
+                    other => self.hear(other),
+                }
+            }
+            host.collect_terrain()
+            let said = told(mut host, loc, mut self.faults)
+            self.say(said)
+            if self.total > 0 {
+                let now = unsafe { Instant.now() }
+                if now.secs_since(self.told_at) >= EVERY {
+                    self.told_at = now
+                    eprintln(generate_progress(loc, self.before + self.made, self.total))
+                }
+            }
+            if left == 0 and not again.is_empty() {
+                if again.len() < before and not self.over() {
+                    before = again.len()
+                    left = again.len()
+                    for pos in again {
+                        self.jobs.ask_chunk(pos)
+                    }
+                } else {
+                    self.failed.extend(again)
+                }
+                again = List<ChunkPos>()
+            }
+        }
+        self.jobs.flush()
+    }
+
+    // What comes back besides the chunks.
+    fn hear(mut self, d: own Done) {
+        match d {
+            Done.LateStarts(pos, pieces) => self.jobs.patch_starts(pos, pieces, 0),
+            Done.NotSaved(pos) => {
+                self.made -= 1
+                self.failed.push(pos)
+            },
+            Done.Logged(e) => self.say(worth_saying([e])),
+            Done.DrainLogs(logged) => self.say(worth_saying(logged)),
+            Done.Wrote(logged) => self.wrote(logged),
+            _ => {},
+        }
+    }
+
+    fn wrote(mut self, logged: List<Entry>) {
+        if logged.any(|e| e.level == Level.Error) {
+            self.stored = false
+        }
+        self.say(worth_saying(logged))
+    }
+
+    fn say(mut self, lines: List<String>) {
+        for line in lines {
+            if self.lines.len() < MOST_LINES and not self.lines.contains(line) {
+                self.lines.push(line.copy())
+            }
+        }
+    }
+
+    /// Lets go of its threads and files, once everything's written.
+    pub fn close(mut self) {
+        self.jobs.close()
+        // Where no chunk was ever asked for, its threads never started, and nothing says it's closed.
+        while self.jobs.closing() > 0 {
+            self.net.poll(100, mut self.events)
+            var done = self.jobs.take_done()
+            while let d = done.pop_first() {
+                match d {
+                    Done.Drained => self.jobs.close_io(),
+                    Done.Closed(logged, all) => {
+                        self.stored = self.stored and all
+                        self.wrote(logged)
+                    },
+                    other => self.hear(other),
+                }
+            }
+        }
+    }
+}
+
+// `entities` without their UUIDs, those of what rides them among them.
+fn unnamed(entities: List<Tag>) -> List<Tag> {
+    var out = List<Tag>()
+    for e in entities {
+        let Tag.Compound(m) = e else {
+            out.push(e.copy())
+            continue
+        }
+        var fields = m.copy()
+        _ = fields.remove("UUID")
+        if let Tag.List(riders) = fields.remove("Passengers") ?? Tag.End {
+            fields.insert("Passengers", Tag.List(unnamed(riders)))
+        }
+        out.push(Tag.Compound(fields))
+    }
+    return out
+}
+
+/// A picture's ground made as it's drawn, a region at a time.
+pub struct Grown {
+    pub fresh: Fresh
+    pub making: Making
+    pub saved: Saved
+}
+
+impl Grown {
+    /// The chunks of `dimension` in the world `fresh`, made into `folder`.
+    pub fn new(fresh: own Fresh, dimension: Identifier, folder: String) -> Grown ! String {
+        var world = fresh
+        match world.start(dimension, folder, 0) {
+            ok(making) => return Grown { fresh: world, making: making, saved: Saved.new(folder, dimension.to_string()) },
+            err(why) => {
+                world.close()
+                fail why
+            },
+        }
+    }
+
+    /// Ends the making, and unloads the plugin. Gives whether that was turned off, having failed too
+    /// often.
+    pub fn close(mut self) -> bool {
+        self.making.close()
+        let stopped = self.fresh.stopped()
+        self.fresh.close()
+        return stopped
+    }
+}
+
+impl Ground for Grown {
+    fn open(mut self, region: ChunkPos, wanted: List<ChunkPos>) {
+        if self.making.total > 0 {
+            // Where a structure starts outside the picture, that chunk is one more.
+            self.making.total = self.making.total.max(self.making.before + self.making.made + wanted.len())
+        }
+        self.making.make(mut self.fresh.host, self.fresh.locale, wanted)
+        self.saved.open(region, wanted)
+    }
+
+    fn chunk(self, pos: ChunkPos) -> Found {
+        return self.saved.chunk(pos)
+    }
+}

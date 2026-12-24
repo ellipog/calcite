@@ -151,7 +151,7 @@ Quando fica pronto, o terminal mostra o cartão do servidor, aqui em um início 
   ›  Jogadores  até 20
 ```
 
-Um arquivo ou um pipe, que é como os painéis rodam um servidor, recebe no lugar as linhas exatas do vanilla ([O console](console.md)). O primeiro início cria o cache de boot, `cache/boot.bin`, o que leva cerca de 50 ms a mais, ou meio segundo com o download. Os inícios seguintes o leem e passam a escutar poucos milissegundos depois de começar.
+Um arquivo ou um pipe, que é como os painéis rodam um servidor, recebe no lugar as linhas exatas do vanilla ([O console](console.md)). O primeiro início cria o cache de boot, `cache/boot.bin`, o que leva cerca de um décimo de segundo a mais, ou meio segundo com o download. Os inícios seguintes o leem e passam a escutar em menos de um décimo de segundo.
 
 ## Deixar os jogadores entrarem {#let-players-in}
 

@@ -7,7 +7,8 @@
 /// A call that returns but took longer than its budget on the clock counts as one that ran out.
 /// The clock is the thread's CPU time, so a call isn't charged for time the host's thread spent
 /// waiting to run; past `backstop_ns` of wall time, a call is over whatever its CPU time
-/// (CAL-1967). Time spent in the calls that read and write its data folder is on neither clock
+/// (CAL-1967), but for the time the machine held its thread back, which `plugin.thread_clock` leaves
+/// out (CAL-3082). Time spent in the calls that read and write its data folder is on neither clock
 /// (CAL-2839).
 ///
 /// - **Budgets.** A tick's calls share the plugin's tick budget, 10 ms by default, which
@@ -34,6 +35,7 @@ import plugin.abi_v1.{FRAME_DIRECTION_ACCEPTED, FRAME_DIRECTION_CLIENTBOUND, FRA
 import plugin.data_folder.{TICK_WAIT_NS}
 import plugin.capabilities.{Budgets}
 import plugin.host.{Effects, LogLine, NativeDeadline, arm_native_deadline, collect_effects, disarm_native_deadline}
+import plugin.thread_clock.{call_begins_ns, call_clock_ns, call_time_since, leave_out_waits, leave_out_waits_at, thread_can_run, thread_waited_ns}
 import protocol.ids.{PROTOCOL_VERSION, packet_names}
 import protocol.state.{Bound, State}
 import server.contain.{panic_exception}
@@ -801,7 +803,7 @@ impl SharedCalls {
             self.open_excluded_cpu += excluded_cpu
             let group = self.open_wall + wall
             if self.closed_ns + group > limit or group >= CPU_READ_NS or clock.due(at) {
-                self.close(clock.read_cpu(at), wall)
+                self.close(clock.read_cpu(at).cpu, wall)
                 return self.spent_ns
             }
             self.open_wall += wall
@@ -1120,9 +1122,9 @@ extern "C" fn cx_clock_ns() -> u64
 extern "C" fn cx_clock_thread_cpu_ns() -> u64
 
 /// The clock plugin calls are timed on, which decides whether each kept to its budget and a
-/// service to its cap: the monotonic clock, or in a test, a set clock, which moves only as the
-/// test says, so a check at a budget's edge answers the same on a machine of any speed or load
-/// (CAL-2049).
+/// service to its cap: the thread's, `plugin.thread_clock`, or in a test, a set clock, which moves
+/// only as the test says, so a check at a budget's edge answers the same on a machine of any speed or
+/// load (CAL-2049).
 ///
 /// No time passes on a set clock while plugin code or the host runs. A call into a plugin takes
 /// `before_ns` as it begins, before any service call it makes, and `after_ns` as it ends. A
@@ -1135,7 +1137,7 @@ extern "C" fn cx_clock_thread_cpu_ns() -> u64
 /// later than its start. A set clock keeps a CPU time beside its time, which `before_ns` and
 /// `after_ns` move as well, and `stall_ns` doesn't: a stall of the host's thread.
 pub struct CallClock {
-    // The address of a set clock's time, in nanoseconds, 0 for the monotonic clock. Its thread CPU
+    // The address of a set clock's time, in nanoseconds, 0 for the thread's clock. Its thread CPU
     // time is the cell after it.
     at: u64 = 0
     // The address of the last reading of the thread CPU clock: `CPU_READ_NS` after the time it was
@@ -1203,9 +1205,21 @@ impl CallClock {
     /// The time now, in nanoseconds, which means something only next to another time of this clock.
     pub fn now(self) -> u64 {
         if self.at == 0 {
-            return unsafe { cx_clock_ns() }
+            return call_clock_ns()
         }
         return clock_ns(self.at)
+    }
+
+    /// `now` for something other than a call into the plugin, which `took` then times: what the machine
+    /// has held the thread back for till now is off it first (CAL-3082).
+    pub fn begins_ns(self) -> u64 {
+        return if self.at == 0 { call_begins_ns() } else { self.now() }
+    }
+
+    /// The nanoseconds from `earlier`, a time of this clock on this thread, to now, once what the
+    /// machine has held the thread back for since is off it (CAL-3082).
+    pub fn took(self, earlier: u64) -> u64 {
+        return if self.at == 0 { call_time_since(earlier) } else { self.since(earlier) }
     }
 
     /// The nanoseconds from `earlier`, a time of this clock, to now, 0 if `earlier` is later.
@@ -1225,14 +1239,20 @@ impl CallClock {
     }
 
     /// Reads the thread CPU clock at `wall`, a time of this clock, and keeps the reading for the
-    /// calls after it.
-    pub fn read_cpu(self, wall: u64) -> u64 {
-        let cpu = self.cpu_now()
+    /// calls after it. Gives it with its time, which is a new one where what the machine held the
+    /// thread back for came off the clock with it.
+    pub fn read_cpu(self, wall: u64) -> Stamp {
+        var at = wall
+        var cpu = self.cpu_now()
+        if self.at == 0 and (if self.wall { leave_out_waits() } else { leave_out_waits_at(cpu) }) {
+            at = self.now()
+            if self.wall { cpu = at }
+        }
         if self.mark != 0 {
-            set_clock(self.mark, wall + CPU_READ_NS)
+            set_clock(self.mark, at + CPU_READ_NS)
             set_clock(self.mark + 8, cpu)
         }
-        return cpu
+        return Stamp { wall: at, cpu: cpu }
     }
 
     /// When the next call reads the CPU clock, `CPU_READ_NS` after the last reading was taken, 0
@@ -1254,17 +1274,16 @@ impl CallClock {
     }
 
     /// Whether a call at `wall` reads the CPU clock: the last reading is `CPU_READ_NS` old, or
-    /// there's none.
+    /// there's none, or it's from before the clock stepped back.
     pub fn due(self, wall: u64) -> bool {
         let next = self.next_read()
-        return next == 0 or wall >= next
+        return next == 0 or wall >= next or wall + CPU_READ_NS < next
     }
 
     /// The time now on both clocks, reading the CPU clock only if it's due.
     pub fn stamp(self) -> Stamp {
         let now = self.now()
-        if not self.due(now) { return Stamp { wall: now, cpu: clock_ns(self.mark + 8) } }
-        return Stamp { wall: now, cpu: self.read_cpu(now) }
+        return if self.due(now) { self.read_cpu(now) } else { Stamp { wall: now, cpu: clock_ns(self.mark + 8) } }
     }
 
     /// The time as a call into the plugin begins, after which a set clock moves on `before_ns`.
@@ -1293,7 +1312,7 @@ impl CallClock {
     pub fn cpu_since(self, floor: u64, read: bool) -> u64 {
         let now = self.now()
         let next = self.next_read()
-        let cpu = if read or next == 0 or now + CPU_READ_NS < next { self.read_cpu(now) } else { clock_ns(self.mark + 8) + (now + CPU_READ_NS - next) }
+        let cpu = if read or next == 0 or now + CPU_READ_NS < next { self.read_cpu(now).cpu } else { clock_ns(self.mark + 8) + (now + CPU_READ_NS - next) }
         return if cpu < floor { u64.MAX } else { cpu - floor }
     }
 
@@ -1715,9 +1734,9 @@ impl Guard {
     /// The wall time a call that began at `start` took, on its clock, up to now, which the call's
     /// charge on a budget reads as when it ended, so the clock is read once as a call ends.
     pub fn took(mut self, start: Stamp) -> u64 {
-        let now = self.call_clock.now()
-        self.ended = now
-        return if now < start.wall { 0 } else { now - start.wall }
+        let ns = self.call_clock.took(start.wall)
+        self.ended = start.wall + ns
+        return ns
     }
 
     // When the call that began at `start` ended, as `took` read it, or now where it didn't.
@@ -1778,7 +1797,7 @@ impl Guard {
             self.client_open_end = now
             let long = ns >= CPU_READ_NS or ns > u64.wrap(ms) * 1000000
             if long or self.call_clock.due(now) or self.uses_up(budget, ns) {
-                let reading = self.call_clock.read_cpu(now)
+                let reading = self.call_clock.read_cpu(now).cpu
                 let used = if reading < s.cpu { u64.MAX } else { (reading - s.cpu).saturating_sub(excluded_cpu) }
                 charge = ns.min(used)
                 cpu = some(reading)
@@ -1824,13 +1843,26 @@ impl Guard {
 
     // The wall time a call given `limit_ns` on `budget` may take: `backstop_of`, or for the calls of a
     // plugin that may hold the tick up, half as long again, as the hang restart comes on the same clock
-    // (CAL-2839). Its frames, loads and world generation have the time any plugin's have.
+    // where the machine holds nothing back (CAL-2839).
     fn wall_ns(self, budget: Budget, limit_ns: u64) -> u64 {
-        let held = match budget {
+        return if self.may_hold(budget) { (limit_ns / 2 * 3).max(BACKSTOP_MIN_NS) } else { backstop_of(budget, limit_ns) }
+    }
+
+    // Whether a call on `budget` may hold the tick up. A plugin's frames, loads and world generation
+    // have the time any plugin's have.
+    fn may_hold(self, budget: Budget) -> bool {
+        return match budget {
             Budget.Tick | Budget.Outbound | Budget.Client | Budget.Packet | Budget.Service => self.budgets.holds,
             _ => false,
         }
-        return if held { (limit_ns / 2 * 3).max(BACKSTOP_MIN_NS) } else { backstop_of(budget, limit_ns) }
+    }
+
+    /// The reading of the real clock at which a call on `budget` that begins now is over whatever held
+    /// it up, the machine too, 0 for none: one that may hold the tick up, which has to end before the
+    /// hang restart comes (CAL-3082).
+    pub fn real_end_ns(self, budget: Budget) -> u64 {
+        if not self.may_hold(budget) or self.forced != none or self.call_clock.is_set() { return 0 }
+        return unsafe { cx_clock_ns() } + u64.wrap(self.budgets.tick_ms.max(self.budgets.hold_ms)) * 1500000
     }
 
     /// The milliseconds a call on `budget` may take now.
@@ -2061,7 +2093,7 @@ impl Guard {
                 }
             }
             let detail = if watch_events.is_empty() { 0u64 } else { unsafe { u64(watch_events.as_mut_ptr().addr()) } }
-            interrupt = unsafe { calcite_deadline_arm(watch, start.wall, start.cpu, limit, self.cpu_left(budget, start, limit), backstop, hard_limit, cutoff, clock, nested, service_clock, wall, timing, detail) }
+            interrupt = unsafe { calcite_deadline_arm(watch, start.wall, start.cpu, limit, self.cpu_left(budget, start, limit), backstop, hard_limit, cutoff, self.real_end_ns(budget), clock, nested, service_clock, wall, timing, detail) }
             arm_native_deadline(state, NativeDeadline { interrupt: interrupt })
         } else if state != 0 {
             var entry = self.native_entry_stop_for_test
@@ -2217,7 +2249,7 @@ impl Guard {
         // A service or layer that ran out of what its caller had left, not its own fuel, isn't
         // at fault (CAL-1760, CAL-1800).
         if capped and stopped_at == -1 and fuel_stop and not late_fuel and not replay_late_fuel {
-            var stopped = self.stopped_outer(budget, ns)
+            var stopped = self.stopped_outer(budget, ns, some(start), clock_ns(cpu_clock).saturating_sub(cpu_before))
             stopped.ran = true
             stopped.wall = wall
             return stopped
@@ -2243,7 +2275,8 @@ impl Guard {
                 if out.fault != none or not t.faulted {
                     let end = unsafe { cx_clock_ns() }
                     let end_cpu = unsafe { cx_clock_thread_cpu_ns() }
-                    let trip = start.wall + trace_watch[2]
+                    // The others are readings of the real clock, which is ahead of the call's.
+                    let trip = start.wall + trace_watch[2] + (end - call_clock_ns().min(end))
                     let observed = interrupt_times[0]
                     let reset = interrupt_times[1]
                     t.post_trip = if trace_watch[2] != 0 and trip <= observed and observed <= reset and reset <= guest_end {
@@ -2268,13 +2301,21 @@ impl Guard {
 
     /// Counts a service call that ran `ns` nanoseconds and stopped on the cap its caller's
     /// time set, below its own budget: no fault, no status (CAL-1760). A `mob_ai` layer's, on
-    /// `budget` `Budget.Tick`, is spent from its tick all the same (CAL-1800).
-    pub fn stopped_outer(mut self, budget: Budget, ns: u64, clocked: Clocked = Clocked()) -> Outcome {
+    /// `budget` `Budget.Tick`, is charged to its tick all the same (CAL-1800), as `settle` charges a
+    /// call that `begin_call` began at `start`.
+    pub fn stopped_outer(mut self, budget: Budget, ns: u64, start: Stamp?, excluded_cpu: u64, clocked: Clocked = Clocked()) -> Outcome {
         self.last_clock = clocked
         self.calls += 1
         self.busy_ns += ns
         self.busy_micros += ns / 1000
-        if budget == Budget.Tick { self.tick.spent_ns += ns }
+        if budget == Budget.Tick {
+            // One held up for all that its tick had left leaves the calls after it none, as a call past
+            // its backstop does, or each could be held up as long.
+            let limit = u64.wrap(self.budgets.tick_ms) * 1000000
+            let held = self.tick.spent_ns + ns >= limit
+            _ = self.charged_ns(budget, 0, ns, start, excluded_cpu)
+            if held { self.tick.spend(limit) }
+        }
         return Outcome { status: none, fault: none, micros: ns / 1000, nanos: ns, outer: true }
     }
 
@@ -2321,6 +2362,7 @@ impl Guard {
             _ => CLOCK_NONE,
         } }
         // A forced verdict stands, except that a call this clock stopped can't be made to finish.
+        let replayed = self.forced != none
         let verdict = match self.forced.take() {
             some(f) => if f.fault != CLOCK_NONE or (natural != CLOCK_FUEL and natural != CLOCK_EPOCH) { f.fault } else { natural },
             none => natural,
@@ -2338,19 +2380,18 @@ impl Guard {
             // A call held up past the backstop says so where the watchdog stopped it too, not that
             // it spent a budget it had most of left.
             let stopped = stopped_at != -1 or (if let Stop.OutOfFuel(_) = stop.copy() { true } else { false })
-            let used = f64.nearest(spent) / 1000000.0
-            let passed = f64.nearest(wall) / 1000000.0
-            let message = if held and spent <= limit_ns { "{passed:.6} ms on the wall clock / {backstop / 1000000} ms, {used:.6} ms on the CPU" } else if stopped { "ran past its {limit} ms budget: {used:.6} ms on the CPU, {passed:.6} ms on the wall clock" } else { "{used:.6} ms / {limit} ms" }
+            let message = if stopped or (held and spent <= limit_ns) { self.stopped_words(spent, limit_ns, wall, backstop) } else { "{f64.nearest(spent) / 1000000.0:.6} ms / {limit} ms" }
             let fault = self.fault(handler, FaultKind.OverBudget, message, micros, none)
             Outcome { status: some(status), fault: some(fault), micros: micros }
         } else if verdict == CLOCK_EPOCH {
-            let detail = match stop {
-                some(Stop.Panicked(p)) => some(p.copy()),
-                _ => none,
+            // A replay's own clock saw none of the time that stopped the call in the recording.
+            let message = if replayed { "ran past its {limit} ms budget" } else { self.stopped_words(spent, limit_ns, wall, backstop) }
+            var detail: Panic? = none
+            if let Stop.Panicked(p) = stop {
+                var told = p.copy()
+                told.message = message.copy()
+                detail = some(told)
             }
-            // A plugin that may hold the tick up is stopped by this clock when it never ends, so its
-            // operator reads what limit that was.
-            let message = if self.budgets.holds { "ran past its {ms} ms budget on the wall clock" } else { String("wasm epoch deadline reached") }
             let fault = self.fault(handler, FaultKind.OverBudget, message, micros, detail)
             Outcome { status: none, fault: some(fault), micros: micros }
         } else if verdict == CLOCK_FUEL {
@@ -2358,7 +2399,7 @@ impl Guard {
                 some(Stop.OutOfFuel(p)) => some(p.copy()),
                 _ => none,
             }
-            let fault = self.fault(handler, FaultKind.OutOfFuel, "ran past its {ms} ms budget", micros, p)
+            let fault = self.fault(handler, FaultKind.OutOfFuel, fuel_words(ms), micros, p)
             Outcome { status: none, fault: some(fault), micros: micros }
         } else {
             match stop {
@@ -2375,7 +2416,7 @@ impl Guard {
                     Outcome { status: none, fault: some(fault), micros: micros }
                 },
                 some(Stop.OutOfFuel(p)) => {
-                    let fault = self.fault(handler, FaultKind.OutOfFuel, "ran past its {ms} ms budget", micros, some(p.copy()))
+                    let fault = self.fault(handler, FaultKind.OutOfFuel, fuel_words(ms), micros, some(p.copy()))
                     Outcome { status: none, fault: some(fault), micros: micros }
                 },
                 some(Stop.Stopped) => Outcome { status: none, fault: none, micros: micros },
@@ -2383,6 +2424,20 @@ impl Guard {
         }
         out.nanos = ns
         return out
+    }
+
+    // What the clock stopped a call for: the `spent` CPU time past its budget of `limit_ns`, or, with
+    // some of that to spare, the `wall` time past `backstop`, which a busy machine can take too.
+    fn stopped_words(self, spent: u64, limit_ns: u64, wall: u64, backstop: u64) -> String {
+        let used = f64.nearest(spent) / 1000000.0
+        let passed = f64.nearest(wall) / 1000000.0
+        let limit = limit_ns / 1000000
+        if spent > limit_ns or wall <= backstop {
+            // One that may hold the tick up was stopped for time the machine took, if it has some left.
+            if self.budgets.holds and spent <= limit_ns { return "ran past its {limit} ms budget on the wall clock: {used:.6} ms on the CPU" }
+            return "ran past its {limit} ms budget: {used:.6} ms on the CPU, {passed:.6} ms on the wall clock"
+        }
+        return "{passed:.6} ms on the wall clock / {backstop / 1000000} ms, {used:.6} ms on the CPU"
     }
 
     /// Counts a call in `handler` that returned an answer its kind doesn't take as failed, as a
@@ -2521,6 +2576,12 @@ impl Guard {
         if deferred { self.deferred_notice = some(fault.copy()) }
         return fault
     }
+}
+
+// Why a call on a budget of `ms` milliseconds that ran out of fuel was stopped, which can be long before
+// its time is up.
+fn fuel_words(ms: i64) -> String {
+    return "ran out of fuel, the instructions its {ms} ms budget allows"
 }
 
 fn count_frame(value: mut u64, trap: bool) -> u64 {
@@ -2922,6 +2983,27 @@ fn a_stopped_call_names_the_limit_it_hit() {
     let slow = g.settle(String("net"), Budget.Packet, true, 10, none, some(Stop.Stopped), 11500000, none, 7)
     let worked = slow.fault!.message.copy()
     assert(worked == "ran past its 10 ms budget: 11.500000 ms on the CPU, 11.500000 ms on the wall clock", "over its budget: {worked}")
+
+    // One that the epoch clock stopped, as it does a WebAssembly plugin's, says the same, and so does
+    // the exception in its crash report (CAL-2801).
+    let trap = Panic { message: "it ran past its 10 ms budget", location: "wasm", thread: "", trace: "", context: [] }
+    let epoch = g.settle(String("net"), Budget.Packet, true, 10, none, some(Stop.Panicked(trap.copy())), 11500000, none, epoch: true)
+    let report = g.take_report()!
+    assert(epoch.fault!.message == worked and report.message == worked and report.panic!.message == worked, "stopped at an epoch: {epoch.fault!.message}")
+    let began = g.begin_call(Budget.Packet)
+    let slept = g.settle(String("net"), Budget.Packet, true, 10, none, some(Stop.Panicked(trap.copy())), 62000000, some(began), epoch: true)
+    let paused = slept.fault!.message.copy()
+    assert(paused.starts_with("62.000000 ms on the wall clock / 50 ms, ") and paused.ends_with(" ms on the CPU"), "held up at an epoch: {paused}")
+    // One stopped short of both, as a service is on what its caller has left, has its times all the same.
+    let short = g.settle(String("net"), Budget.Packet, true, 10, none, some(Stop.Panicked(trap.copy())), 7000000, none, epoch: true)
+    assert(short.fault!.message == "ran past its 10 ms budget: 7.000000 ms on the CPU, 7.000000 ms on the wall clock", "stopped short: {short.fault!.message}")
+    // A replay knows only that the recording's clock stopped it.
+    g.forced = some(Clocked { ms: 10, fault: CLOCK_EPOCH })
+    let again = g.settle(String("net"), Budget.Packet, true, 10, none, some(Stop.OutOfFuel(trap.copy())), 1000)
+    assert(again.fault!.message == "ran past its 10 ms budget", "replayed: {again.fault!.message}")
+    // Running out of fuel isn't running out of time (CAL-2751).
+    let burned = g.settle(String("net"), Budget.Packet, true, 10, none, some(Stop.OutOfFuel(trap)), 1000)
+    assert(burned.fault!.message == "ran out of fuel, the instructions its 10 ms budget allows", "out of fuel: {burned.fault!.message}")
 }
 
 @test
@@ -3008,9 +3090,9 @@ fn shared_client_pool_rotates_after_contention() {
 // ago from `cpu`, a reading of the thread CPU clock.
 fn watchdog_stops(cpu: u64) -> bool {
     return unsafe {
-        let now = cx_clock_ns()
-        let watch = calcite_deadline_watch_new()
-        let call = calcite_deadline_arm(watch, now - 2000000, cpu, 1000000, 1000000, now + 60000000000, 0, 0, 0, 0, 0, 0, 0, 0)
+        let now = call_clock_ns()
+        let watch = calcite_deadline_watch_new(thread_waited_ns, thread_can_run)
+        let call = calcite_deadline_arm(watch, now - 2000000, cpu, 1000000, 1000000, now + 60000000000, 0, 0, 0, 0, 0, 0, 0, 0, 0)
         calcite_deadline_watch_poll(watch, 0)
         let stopped = calcite_deadline_flag(call).read() != 0
         calcite_deadline_disarm(watch, call)
@@ -3063,6 +3145,41 @@ fn the_watchdog_and_the_verdict_count_a_shared_budget_alike() {
         assert(g.settle(String("net"), budget, true, 10, some(0), none, 9500000, some(second)).fault == none)
         assert(g.left_ns(budget) == 600000)
     }
+}
+
+// A layer that stopped on what its caller had left has had its time of the tick, which the calls after
+// it are held to and the tick's total keeps (CAL-2895).
+@test
+fn a_stopped_layers_time_stays_in_its_tick() {
+    var cells: [u64; 2] = [1000000000, 5000000]
+    var last: [u64; 2] = [0, 0]
+    let at = unsafe { u64(cells.as_mut_ptr().addr()) }
+    let mark = unsafe { u64(last.as_mut_ptr().addr()) }
+    var g = Guard.new(String("layered"), Budgets {}, 5, 60, native: false)!
+    g.defer_report = true
+    unsafe { g.use_call_clock(CallClock.set_at(at).marked(mark)) }
+    set_clock(mark, 0)
+    // 4 ms of work in a layer that's stopped after 6, then 5 ms in a call of its own, and 2 in one that's
+    // over.
+    let layer = g.begin_call(Budget.Tick)
+    set_clock(at, clock_ns(at) + 6000000)
+    set_clock(at + 8, clock_ns(at + 8) + 4000000)
+    assert(g.stopped_outer(Budget.Tick, 6000000, some(layer), 0).outer)
+    assert(g.left_ns(Budget.Tick) == 6000000, "{g.left_ns(Budget.Tick)} ns left after the stop")
+    for (ms, left, over) in [(5u64, 1000000u64, false), (2u64, 0u64, true)] {
+        let start = g.begin_call(Budget.Tick)
+        set_clock(at, clock_ns(at) + ms * 1000000)
+        set_clock(at + 8, clock_ns(at + 8) + ms * 1000000)
+        let fault = g.settle(String("task"), Budget.Tick, true, 6, some(0), none, ms * 1000000, some(start)).fault
+        assert((fault != none) == over and g.left_ns(Budget.Tick) == left, "{ms} ms more: {g.left_ns(Budget.Tick)} ns left, {fault}")
+    }
+    // One that hardly worked, but was held up for longer than the budget, has the tick's calls end there.
+    g.new_tick()
+    let slept = g.begin_call(Budget.Tick)
+    set_clock(at, clock_ns(at) + 62000000)
+    set_clock(at + 8, clock_ns(at + 8) + 100000)
+    let outcome = g.stopped_outer(Budget.Tick, 62000000, some(slept), 0)
+    assert(outcome.outer and outcome.fault == none and g.call_ms(Budget.Tick) == 0, "{g.left_ns(Budget.Tick)} ns left after a wait")
 }
 
 @test
@@ -3118,14 +3235,14 @@ pub struct FaultReport {
 
 extern "C" fn calcite_deadline_clock_load(at: u64) -> u64
 extern "C" fn calcite_deadline_clock_store(at: u64, ns: u64)
-extern "C" fn calcite_deadline_watch_new() -> u64
+extern "C" fn calcite_deadline_watch_new(waited: extern "C" fn(i32) -> u64, ready: extern "C" fn(i32) -> i32) -> u64
 extern "C" fn calcite_deadline_watch_enter(watch: u64)
 extern "C" fn calcite_deadline_watch_woke(watch: u64)
 extern "C" fn calcite_deadline_watch_wait(watch: u64) -> i32
 extern "C" fn calcite_deadline_watch_due(watch: u64, interval: u64) -> u64
 extern "C" fn calcite_deadline_watch_poll(watch: u64, due: u64)
 extern "C" fn calcite_deadline_watch_free(watch: u64)
-extern "C" fn calcite_deadline_arm(watch: u64, began: u64, began_cpu: u64, limit: u64, cpu_limit: u64, backstop: u64, hard_limit: u64, tick_cutoff: u64, clock: u64, nested: u64, service_clock: u64, wall: i32, timing: u64, trace: u64) -> u64
+extern "C" fn calcite_deadline_arm(watch: u64, began: u64, began_cpu: u64, limit: u64, cpu_limit: u64, backstop: u64, hard_limit: u64, tick_cutoff: u64, real_end: u64, clock: u64, nested: u64, service_clock: u64, wall: i32, timing: u64, trace: u64) -> u64
 extern "C" fn calcite_deadline_disarm(watch: u64, deadline: u64)
 extern "C" fn calcite_deadline_wall_expired(deadline: u64, wall: u64) -> i32
 extern "C" fn calcite_deadline_tick_cutoff(deadline: u64) -> i32
@@ -3172,7 +3289,7 @@ pub struct DeadlineWatch {
 
 impl DeadlineWatch {
     pub fn start() -> DeadlineWatch {
-        let addr = unsafe { calcite_deadline_watch_new() }
+        let addr = unsafe { calcite_deadline_watch_new(thread_waited_ns, thread_can_run) }
         let done = Receiver<bool>()
         let send = done.sender()
         let ticker = unsafe { Thread.spawn(DeadlineTicker { watch: addr, done: done }) }
