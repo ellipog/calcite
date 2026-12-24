@@ -328,7 +328,7 @@ import world.collision.{Aabb, CollisionBlocks, CollisionStates, EntityCollision,
 import world.push_ups.{lift_by, shape_bounds}
 import world.entities.{AreaEffect, FallShare, AreaPlayer, AreaTargets, NearTnt, Blasted, Blow, BOATS, worn_masks, GhastSync, body_looted, snapshot_looted, stand_asked, CARTS, HANGING, Hit, Impact, Redirect, Related, Entities, EntityMail, ShooterEffect, RideEvent, forced_turn, FreeChicken, Picking, NO_CONTROLS, PearlOwner, PortalDue, Reached, RiderTaken, MobAttack, Stabber, Steered, ThrownPicked, Unseat, mob_asked, tag_change}
 import world.body.{BLOCKS_SOURCE, Body, BodyFacts, EntitySound, HORSE_TYPES, HOSTILE_SOURCE, NEUTRAL_SOURCE, PLAYERS_SOURCE, TAMABLE_TYPES, among, across_enough, angles_set, bool_or, death_loot_table_problem, entity_base_problems, FieldErrors, insecure_uuid, int_or, living_base_problems, load_problems, loaded_angles, loaded_motion, player_problems, uuid_problem, on_pos_of, push_between, rotated_delta, short_or, splash_draws, stood_on_at, support_of}
-import world.uuids.{uuid_of, uuid_tag}
+import world.uuids.{uuid_of, uuid_tag, whole_uuid}
 import world.conduit.{conduit_ambient}
 import world.potent_sulfur.{SULFUR_LAUNCH, geyser_state_passable}
 import world.vault.{VAULT_ACTIVE, VAULT_EJECTING, VAULT_INACTIVE, VAULT_UNLOCKING, VaultConfig, VaultServer, VaultShared}
@@ -358,6 +358,7 @@ import math.joml.{Quatf, Vec3f}
 import world.cloud.{Dose, EffectCloud}
 import world.crystal.{EndCrystal}
 import world.explosion.{Blown, Calculator, Cause, Explosion, Interaction as BlastEffect, Rays, blow_block_state, damage_amount, damages, direction as blast_way, knockback_multiplier, knockback_power, reach_part, none_blown, pop_blown, seen_percent, set_fires, trace_rays}
+import world.exempt.{Exempt}
 import world.eye_of_ender.{EyeOfEnder}
 import world.fireball.{BREEZE_WIND_CHARGE, DRAGON_FIREBALL, Fireball, FIREBALL_SPLASH, FireballHit, Homing, LARGE_FIREBALL, SHULKER_BULLET, SMALL_FIREBALL, WIND_CHARGE, WITHER_SKULL, fireball_class, wind_kind}
 import world.thrown.{Doser, PearlHit, RocketBurst, Splash, Splashed, Stuck, ThrownItem, ice_ball_damage, ice_ball_item, rocket_item, shoot_body, shoot_body_from, snowball_item}
@@ -12699,6 +12700,8 @@ pub struct Network {
     // The level whose players what a chunk's generation made doesn't pair with as it's added, to
     // pair in its sections' order after, `pair_added` (CAL-1392).
     pairs_held: usize? = none
+    // Whom plugins except from who pushes whom, which every level's entities are given (CAL-2835).
+    exempt: Shared<Exempt>? = none
     // Whether a pass that a command or a tick holds is polling its level, `managedBlock`, whose
     // chunks that come to be full are promoted only once the main thread polls again, as
     // `scheduleFullChunkPromotion` queues the promotion when the chunk's full future is done,
@@ -48181,7 +48184,7 @@ impl Network {
                 var all = self.take_entities(d)
                 if let lent = if all.list.is_mob(id) { all.list.lend_mob(id) } else { none } {
                     var mob = lent
-                    _ = mob.tell_memory(text_field(m, "name") ?? String(), if m.contains("value") { some(m["value"].copy()) } else { none })
+                    _ = mob.tell_memory(text_field(m, "name") ?? String(), if m.contains("value") { some(m["value"].copy()) } else { none }, if m.contains("ticks") { i64(int_or(m, "ticks", 0)) } else { i64.MAX })
                     all.list.give_back_mob(mob)
                 }
                 self.put_entities(d, all)
@@ -48944,6 +48947,10 @@ impl Network {
     fn plugin_traits(mut self, who: Picked, d: usize, m: JavaHashMap<String, Tag>) {
         for (word, said) in m {
             if STATE_WORDS.any(|w| word == w) { continue }
+            if word == "exempt" {
+                self.set_exempt(who, d, said)
+                continue
+            }
             match who {
                 Picked.Player(slot) => {
                     var con = self.take_conn(slot) else return
@@ -48978,6 +48985,24 @@ impl Network {
                     self.put_entities(d, all)
                 },
             }
+        }
+    }
+
+    // Has `who` push and be pushed the other way than its rule says by those `to` lists, by their UUIDs.
+    // Whoever's gone since names nobody any more.
+    fn set_exempt(mut self, who: Picked, d: usize, to: Tag) {
+        let me = self.uuid_with(d, self.picked_id(who)) else return
+        let Tag.List(all) = to else return
+        var named = List<(i64, i64)>()
+        for t in all { if let u = whole_uuid(t) { if not named.contains(u) { named.push(u) } } }
+        var now = if let e = self.exempt { e.value.copy() } else { Exempt() }
+        var gone: List<(i64, i64)> = [(me.most, me.least)]
+        for (other, _) in now.of { if self.uuid_picked(Uuid.new(other.0, other.1)) == none { gone.push(other) } }
+        for other in gone { _ = now.of.remove(other) }
+        if not named.is_empty() { now.of.insert((me.most, me.least), named) }
+        self.exempt = if now.of.is_empty() { none } else { some(Shared(now)) }
+        for level in self.all_levels() {
+            if let bx = mut self.entities[level] { if let es = mut bx.value { es.list.exempt = self.exempt.copy() } }
         }
     }
 
@@ -50219,6 +50244,16 @@ impl Network {
         for said in words {
             let Tag.Str(word) = said else continue
             var found: Tag? = none
+            if word == "exempt" {
+                let d = match who {
+                    Picked.Player(slot) => self.connections[slot]!.value!.player.dim,
+                    Picked.Entity(level, _) => level,
+                }
+                var named = List<Tag>()
+                if let e = self.exempt { if let me = self.uuid_with(d, self.picked_id(who)) { if let all = e.value.of.find((me.most, me.least)) { named = all.map(|u| Tag.IntArray(Uuid.new(u.0, u.1).ints())) } } }
+                out.insert(word.copy(), Tag.List(named))
+                continue
+            }
             match who {
                 Picked.Player(slot) => {
                     let bx = self.connections[slot] else return LiveAnswer.Later
@@ -66012,6 +66047,7 @@ impl Network {
             }
             es.list.peaceful = self.difficulty_in(d) == Difficulty.Peaceful
             es.list.cramming = self.world.cramming
+            es.list.exempt = self.exempt.copy()
             es.list.mob_drops = self.world.mob_drops
             es.list.entity_drops = self.world.entity_drops
             es.list.tnt_explodes = self.world.explosions.tnt_explodes
@@ -110561,7 +110597,13 @@ impl Network {
     // what's about them, being no longer alive, `isPushable` (CAL-290).
     fn push_entities(mut self, con: mut Connection) {
         let d = con.player.dim
-        if con.player.no_collide or not self.living_ready(d) {
+        // Who they are and whether they collide, where a plugin excepts anybody (CAL-2835).
+        var excepts: ((i64, i64), bool)? = none
+        if let e = self.exempt {
+            let who = player_id(con)
+            if not con.player.no_collide or e.value.has((who.most, who.least)) { excepts = some(((who.most, who.least), not con.player.no_collide)) }
+        }
+        if (con.player.no_collide and excepts == none) or not self.living_ready(d) {
             return
         }
         let shared = self.levels[d].shared_env() else return
@@ -110685,6 +110727,18 @@ impl Network {
                 others.push(slot)
             }
         }
+        if let e = self.exempt {
+            if let (who, collides) = excepts {
+                var kept = List<usize>()
+                for slot in others {
+                    let bx = self.connections[slot] else continue
+                    let c = bx.value else continue
+                    let id = player_id(c)
+                    if e.value.lets(who, collides, (id.most, id.least)) and e.value.lets((id.most, id.least), true, who) { kept.push(slot) }
+                }
+                others = kept
+            }
+        }
         if others.is_empty() and con.player.vehicle == none {
             var skip_push = false
             if let cx_eb_78105 = self.entities[d] {
@@ -110723,7 +110777,7 @@ impl Network {
             }
             // The mobs, boats and minecarts their team's collision rule lets them push, with theirs
             // (CAL-517).
-            mobs = es.list.pushed_by_player(me, con.player.x, con.player.z, b, pushes, pushed, team_ser, lf, f, self.levels[d], other_ids.copy())
+            mobs = es.list.pushed_by_player(me, con.player.x, con.player.z, b, pushes, pushed, team_ser, lf, f, self.levels[d], other_ids.copy(), excepts)
             turns = es.list.push_turns.copy()
             free_mobs = if mobs > 0 { es.list.pushed_not_riding } else { 0 }
             player_pushes_out = es.list.take_player_pushes()

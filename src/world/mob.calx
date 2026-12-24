@@ -1035,6 +1035,11 @@ pub fn monster_kind(species: i32) -> bool {
     return enemy_kind(species)
 }
 
+/// The keys a piglin saves the items under that a plugin has it barter for or be after too, `Mob.kept`
+/// (CAL-2835).
+const BARTERS_TOO: str = "Bukkit.BarterList"
+const LOVES_TOO: str = "Bukkit.InterestList"
+
 /// What a plugin has a mob leave or keep doing, `Mob.plugin_ways` (CAL-2835): an allay dance with no
 /// jukebox about, a slime stay where it is with no target, a wandering trader leave its potion or its
 /// milk, and any mob use up what it eats or drinks, as only a trader does by itself.
@@ -24598,7 +24603,7 @@ impl Mob {
         if brain.has(MEMORY_ADMIRING_DISABLED) and brain.has(MEMORY_ATTACK_TARGET) {
             return false
         }
-        if item == "minecraft:gold_ingot" {
+        if self.barters_for(item.copy()) {
             return self.not_holding_loved(lf)
         }
         let room = self.has_room_for(f, stack.copy())
@@ -24608,7 +24613,7 @@ impl Mob {
         if lf.piglin_food.contains(item) {
             return not brain.has(MEMORY_ATE_RECENTLY) and room
         }
-        if not lf.piglin_loved.contains(item) {
+        if not self.loves(lf, item) {
             let slot = self.slot_for(items, stack.copy())
             return self.can_replace(lf, items, stack, self.living.equipment[slot].copy(), slot)
         }
@@ -24630,7 +24635,53 @@ impl Mob {
     // `PiglinAi.isNotHoldingLovedItemInOffHand` (CAL-200).
     fn not_holding_loved(self, lf: LivingFacts) -> bool {
         let held = self.living.equipment[1].copy() else return true
-        return not lf.piglin_loved.contains(held_name(some(held)))
+        return not self.loves(lf, held_name(some(held)))
+    }
+
+    /// `PiglinAi.isLovedItem`, with what a plugin has this one be after or barter for too (CAL-2835).
+    pub fn loves(self, lf: LivingFacts, name: String) -> bool {
+        return lf.piglin_loved.contains(name.copy()) or self.keeps_item(LOVES_TOO, name.copy()) or self.keeps_item(BARTERS_TOO, name)
+    }
+
+    // `PiglinAi.isBarterCurrency`, the same way.
+    fn barters_for(self, name: String) -> bool {
+        return name == "minecraft:gold_ingot" or self.keeps_item(BARTERS_TOO, name)
+    }
+
+    fn keeps_item(self, key: str, name: String) -> bool {
+        if self.kept.is_empty() or not self.kept.contains(key) { return false }
+        let Tag.List(all) = self.kept[key] else return false
+        for t in all { if let Tag.Str(one) = t { if one == name { return true } } }
+        return false
+    }
+
+    /// Has a piglin dance where it is for `ticks`, or stop (CAL-2835). Clients see it from its next tick.
+    pub fn dance(mut self, on: bool, ticks: i64) {
+        if self.live_ai.is_empty() { return }
+        let at = BlockPos { x: i32.saturate(self.living.body.x.floor()), y: i32.saturate(self.living.body.y.floor()), z: i32.saturate(self.living.body.z.floor()) }
+        if let brain = mut self.live_ai[0].brain {
+            if on {
+                brain.set_for(MEMORY_DANCING, Memo.Flag(true), ticks)
+                brain.set_for(MEMORY_CELEBRATE_LOCATION, Memo.Block(at), ticks)
+            } else {
+                brain.erase(MEMORY_DANCING)
+                brain.erase(MEMORY_CELEBRATE_LOCATION)
+            }
+        }
+    }
+
+    /// The items a plugin has this piglin barter for or be after too, by their IDs.
+    pub fn own_items(self, barter: bool) -> Tag {
+        let key = if barter { BARTERS_TOO } else { LOVES_TOO }
+        return if self.kept.contains(key) { self.kept[key].copy() } else { Tag.List(List<Tag>()) }
+    }
+
+    pub fn set_own_items(mut self, barter: bool, to: Tag) -> bool {
+        let Tag.List(all) = to else return false
+        for t in all { if let Tag.Str(_) = t { continue } else { return false } }
+        let key = if barter { BARTERS_TOO } else { LOVES_TOO }
+        if all.is_empty() { _ = self.kept.remove(key) } else { self.kept.insert(String(key), to.copy()) }
+        return true
     }
 
     /// `Piglin.pickUpItem` of the item `item`, holding `stack`, `PiglinAi.pickUpItem` (CAL-200): its
@@ -24650,7 +24701,7 @@ impl Mob {
         let count = if name == "minecraft:gold_nugget" { count_of(some(stack.copy())) } else { 1 }
         self.living.show(Shown.Picked((item, count)), sounds.len())
         let taken = stack_of_count(stack, count)
-        if lf.piglin_loved.contains(name) {
+        if self.loves(lf, name) {
             if let held = self.live_ai[0].brain.take() {
                 var brain = held
                 brain.erase(MEMORY_TIME_TRYING_TO_REACH_ADMIRE_ITEM)
@@ -24671,15 +24722,15 @@ impl Mob {
     }
 
     // `PiglinAi.holdInOffhand` of `stack` (CAL-200): what it held there dropped, `spawnAtLocation`,
-    // then `Piglin.holdInOffHand`: held there, sure to drop, and kept, but for a gold ingot.
+    // then `Piglin.holdInOffHand`: held there, sure to drop, and kept, but for what it barters for.
     fn hold_in_off_hand<W: Wearing>(mut self, items: W, stack: Tag, sounds: mut List<EntitySound>) {
         if let old = self.living.equipment[1].copy() {
             self.spill_here(old, sounds.len())
         }
-        let ingot = held_name(some(stack.copy())) == "minecraft:gold_ingot"
+        let currency = self.barters_for(held_name(some(stack.copy())))
         self.equip_in(items, 1, stack, mut sounds)
         self.guarantee_drop(1)
-        if not ingot {
+        if not currency {
             self.persistence_required = true
         }
     }
@@ -24759,8 +24810,7 @@ impl Mob {
         self.equip_heard(items, 1, some(stack.copy()), none, mut sounds)
         let name = held_name(some(stack.copy()))
         if not self.baby() {
-            let currency = name == "minecraft:gold_ingot"
-            if currency {
+            if self.barters_for(name) {
                 return (List<Tag>(), bartering, none)
             }
             if self.equip_if_possible(lf, items, stack.copy(), mut sounds) == none {
@@ -24775,7 +24825,7 @@ impl Mob {
         // (CAL-752).
         var thrown = List<Tag>()
         let main = self.living.equipment[0].copy() ?? empty_stack()
-        if lf.piglin_loved.contains(held_name(some(main.copy()))) {
+        if self.loves(lf, held_name(some(main.copy()))) {
             self.put_in_inventory(f, main)
         } else {
             thrown.push(main)
@@ -24812,7 +24862,7 @@ impl Mob {
     pub fn piglin_interact(mut self, given: Tag?, sounds: mut List<EntitySound>) -> bool {
         self.require_live_ai("piglin_interact")
         let stack = given else return false
-        if held_name(some(stack.copy())) != "minecraft:gold_ingot" or self.baby() or self.brain_has(MEMORY_ADMIRING_DISABLED) or self.brain_has(MEMORY_ADMIRING_ITEM) {
+        if not self.barters_for(held_name(some(stack.copy()))) or self.baby() or self.brain_has(MEMORY_ADMIRING_DISABLED) or self.brain_has(MEMORY_ADMIRING_ITEM) {
             return false
         }
         // The one it takes is the player's own with its components, a name or lore among them,
@@ -26911,9 +26961,9 @@ impl Mob {
         return brain.told(name)
     }
 
-    pub fn tell_memory(mut self, name: String, to: Tag?) -> bool {
+    pub fn tell_memory(mut self, name: String, to: Tag?, ticks: i64 = i64.MAX) -> bool {
         if self.live_ai.is_empty() { return false }
-        if let brain = mut self.live_ai[0].brain { return brain.tell(name, to) }
+        if let brain = mut self.live_ai[0].brain { return brain.tell(name, to, ticks) }
         return false
     }
 
@@ -45655,8 +45705,8 @@ impl Mob {
             }
             let preferred = self.preferred_weapons(lf) ?? List<String>()
             let (new_name, old_name) = (held_name(some(stack.copy())), held_name(some(old.copy())))
-            let wanted = lf.piglin_loved.contains(new_name.copy()) or preferred.contains(new_name)
-            let had_wanted = lf.piglin_loved.contains(old_name.copy()) or preferred.contains(old_name)
+            let wanted = self.loves(lf, new_name.copy()) or preferred.contains(new_name)
+            let had_wanted = self.loves(lf, old_name.copy()) or preferred.contains(old_name)
             if wanted and not had_wanted {
                 return true
             }
@@ -46337,7 +46387,7 @@ impl Mob {
         let species = self.species
         let seed = self.seed
         // What it keeps as it was saved, taken again from the tag (D823).
-        for key in ["drop_chances", "DeathLootTable", "DeathLootTableSeed", "LoveCause", "stew_effects", "Owner", "Items", "angry_at", "RaidId", "Offers", "ConversionPlayer", "Inventory", "Johnny", "carriedBlockState"] {
+        for key in ["drop_chances", "DeathLootTable", "DeathLootTableSeed", "LoveCause", "stew_effects", "Owner", "Items", "angry_at", "RaidId", "Offers", "ConversionPlayer", "Inventory", "Johnny", "carriedBlockState", BARTERS_TOO, LOVES_TOO] {
             _ = self.kept.remove(key)
         }
         self.load_slime_size(reader, tag)
@@ -46672,8 +46722,10 @@ impl Mob {
             self.time_in_overworld = reader.int_or(tag, "TimeInOverworld", 0)
             self.set_piglin_baby(reader.bool_or(tag, "IsBaby"))
             self.cannot_hunt = reader.bool_or(tag, "CannotHunt")
-            if reader.contains(tag, "Inventory") {
-                self.kept.insert(String("Inventory"), reader.value(tag, "Inventory"))
+            for key in ["Inventory", BARTERS_TOO, LOVES_TOO] {
+                if reader.contains(tag, key) {
+                    self.kept.insert(String(key), reader.value(tag, key))
+                }
             }
         } else if species == SHULKER {
             // `Shulker.readAdditionalSaveData` (CAL-200): its face by `Direction.LEGACY_ID_CODEC`'s
@@ -47532,6 +47584,8 @@ impl Mob {
             t.insert(String("IsBaby"), flag_tag(self.baby()))
             t.insert(String("CannotHunt"), flag_tag(self.cannot_hunt))
             t.insert(String("Inventory"), Tag.List(self.stacks()))
+            self.put_kept(mut t, BARTERS_TOO)
+            self.put_kept(mut t, LOVES_TOO)
         } else if self.species == SHULKER {
             t.insert(String("AttachFace"), Tag.Byte(i8.wrap(self.shulker_face())))
             t.insert(String("Peek"), Tag.Byte(self.living.data.byte(MONSTER_OWN + 1)))
