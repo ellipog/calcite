@@ -23,7 +23,7 @@ import math.mth.{floor, wrap_degrees}
 import nbt.tag.{merge_compound, Accounter, MAX_DEPTH, Tag, read_any}
 import world.implicit_components.{op_only}
 import plugin.mining_views.{VisibilitySnapshot, ViewRow, view_page}
-import plugin.abi_v1.{CAP_VIRTUAL, EVENT_VIRTUAL_MENU, VISIBILITY_PROFILE_ORDINARY}
+import plugin.abi_v1.{CAP_VIRTUAL, CAP_WHOLE_WORLD, EVENT_VIRTUAL_MENU, VISIBILITY_PROFILE_ORDINARY}
 import plugin.abi_v1.{CAP_MINE_AS_PLAYER, EVENT_PLAYER_BREAK_CHECK, EVENT_PLAYER_BREAK_RESULT, EVENT_PLAYER_MINED, CAP_PROTECT_MINING}
 import plugin.abi_v1.{ACCESS_LIST_IP_BANS, ACCESS_LIST_OPERATORS, EVENT_PLAYER_JOIN, EVENT_PLAYER_KICK}
 import plugin.abi_v1.{EVENT_FLAG_CANCELLABLE, EVENT_FLAG_CANCELLED, EVENT_FLAG_WRITABLE, EVENT_PLAYER_EQUIPMENT_CHANGED, event_mutable_fields}
@@ -136,6 +136,10 @@ extern "C" fn memcpy(to: *u8, from: *const u8, n: usize) -> *u8
 /// Per invocation, excluding the five-byte framing of each log message.
 pub const LOG_BYTES: usize = 65536
 pub const LOG_LINES: usize = 128
+/// The same for a plugin with `whole_world`, whose one call can be another server's whole start: a
+/// plugin made for Paper writes its banner and every exception's trace as it's enabled (CAL-2835).
+pub const WHOLE_LOG_BYTES: usize = 4194304
+pub const WHOLE_LOG_LINES: usize = 8192
 
 // Charge staged data separately from the guest heap. Even an empty send needs
 // list capacity, an entry and allocator headers.
@@ -2741,6 +2745,9 @@ pub struct CoreState {
     logs: List<u8> = List<u8>()
     log_bytes: usize = 0
     log_lines: usize = 0
+    // What an invocation may log.
+    most_log_bytes: usize = LOG_BYTES
+    most_log_lines: usize = LOG_LINES
     // The block states a load's calls read, with how many custom blocks were numbered when it
     // was made, until the load ends (CAL-2140).
     load_states: (usize, StateCodec)? = none
@@ -11381,7 +11388,7 @@ impl HostV1 for CoreHost {
         let n = bytes.len()
         let lines = log_lines(message)
         var s = unsafe { state_at(self.state) }
-        if lines > LOG_LINES - s.value.log_lines or n > LOG_BYTES - s.value.log_bytes {
+        if lines > s.value.most_log_lines - s.value.log_lines or n > s.value.most_log_bytes - s.value.log_bytes {
             unsafe {
                 _ = s.into_ptr()
             }
@@ -11548,7 +11555,7 @@ impl NativeCtx {
     // Reject excess before dispatch copies the message into the plugin's heap.
     fn over_log_budget(self, len: u64) -> bool {
         let s = unsafe { state_at(self.state) }
-        let over = s.value.log_lines >= LOG_LINES or len > u64(LOG_BYTES - s.value.log_bytes)
+        let over = s.value.log_lines >= s.value.most_log_lines or len > u64(s.value.most_log_bytes - s.value.log_bytes)
         unsafe {
             _ = s.into_ptr()
         }
@@ -11686,7 +11693,12 @@ impl HostBox {
     /// The core host for plugin `id`, granted `granted`, on a host with `features`.
     pub fn new(id: own String, granted: u64, features: u64, limits: PluginLimits = PluginLimits { memory_bytes: 0, stack_bytes: 0 }) -> HostBox {
         unsafe {
-            let sp = Box(CoreState.new(id)).into_ptr()
+            var made = CoreState.new(id)
+            if granted & (1u64 << CAP_WHOLE_WORLD) != 0 {
+                made.most_log_bytes = WHOLE_LOG_BYTES
+                made.most_log_lines = WHOLE_LOG_LINES
+            }
+            let sp = Box(made).into_ptr()
             let state_addr = u64(sp.addr())
             let state = sp.to_box()
             let core = CoreHost { granted: granted, features: features, limits: limits, state: state_addr }
