@@ -1,0 +1,481 @@
+module jrt.xml_write
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.charsets.{Coding, coding, encode_as, for_name}
+import jrt.classes.{DOMRESULT, DOMSOURCE, ILLEGAL_ARGUMENT_EXCEPTION, PROPERTIES, STREAM_RESULT, STREAM_SOURCE, TRANSFORMER_CONFIGURATION_EXCEPTION, TRANSFORMER_EXCEPTION, XML_ATTR, XML_CDATA, XML_COMMENT, XML_DOCTYPE, XML_DOCUMENT, XML_ELEMENT, XML_FRAGMENT, XML_INSTRUCTION, XML_NODE, XML_TEXT, XML_WRITER_FACTORY_IMPL, XML_WRITER_IMPL}
+import jrt.files.{file_path, read_path, write_path}
+import jrt.object.{new_table, table_get, table_put, text_of}
+import jrt.streams_io.{drain, put_bytes, put_units, read_text}
+import jrt.charsets.{units_of}
+import jrt.vm.{Vm}
+import jrt.xml_dom.{AFTER, ALONE, FIRST, HAS, NAME, PARENT, SEEN, VALUE, append_child, attributes_of, import_node, insert_before, new_document, text_below, words_of}
+import jrt.xml_read.{read, text_in}
+
+// `javax.xml.transform` without a stylesheet: a document's tree as text, in a file, a stream or a writer, or as
+// a tree again. What Java writes this way is Xalan's, whose rules these are.
+
+const SECURE: str = "http://javax.xml.XMLConstants/feature/secure-processing"
+
+//@ javax/xml/transform/TransformerFactory.<init>()V
+pub fn factory_init(vm: Vm, this: Ref) ! Thrown {
+    try vm.not_null(this)
+}
+
+//@ javax/xml/transform/TransformerFactory.newInstance()Ljavax/xml/transform/TransformerFactory;
+//@ javax/xml/transform/TransformerFactory.newDefaultInstance()Ljavax/xml/transform/TransformerFactory;
+pub fn new_factory(vm: mut Vm) -> Ref {
+    return vm.new_object(XML_WRITER_FACTORY_IMPL)
+}
+
+/// Without stylesheets there's nothing that isn't secure.
+//@ javax/xml/transform/TransformerFactory.setFeature(Ljava/lang/String;Z)V
+pub fn set_feature(vm: mut Vm, this: Ref, name: Ref, _on: bool) ! Thrown {
+    try vm.not_null(this)
+    try vm.not_null(name)
+    let text = try vm.text(name)
+    if text != SECURE {
+        fail vm.raise(TRANSFORMER_CONFIGURATION_EXCEPTION, "Cannot set the feature '{text}' on this TransformerFactory.")
+    }
+}
+
+/// Which addresses it may read, of which there are none.
+//@ javax/xml/transform/TransformerFactory.setAttribute(Ljava/lang/String;Ljava/lang/Object;)V
+pub fn set_attribute(vm: mut Vm, this: Ref, name: Ref, _value: Ref) ! Thrown {
+    try vm.not_null(this)
+    let text = try words_of(vm, name)
+    if text != "http://javax.xml.XMLConstants/property/accessExternalDTD" and text != "http://javax.xml.XMLConstants/property/accessExternalStylesheet" {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "TransformerFactory doesn't recognize attribute '{text}'.")
+    }
+}
+
+//@ javax/xml/transform/TransformerFactory.newTransformer()Ljavax/xml/transform/Transformer;
+pub fn new_transformer(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    let made = vm.new_object(XML_WRITER_IMPL)
+    let settings = new_table(mut vm, PROPERTIES, false)
+    vm.put_r(made, 0, settings)
+    return made
+}
+
+const INDENT_AMOUNT: str = "indent-amount"
+
+// What's asked of the text, by its name without its namespace.
+fn plain_name(name: String) -> String {
+    if let (_, after) = name.split_once("\}") {
+        return after.copy()
+    }
+    return name.copy()
+}
+
+//@ javax/xml/transform/Transformer.setOutputProperty(Ljava/lang/String;Ljava/lang/String;)V
+pub fn set_property(vm: mut Vm, this: Ref, name: Ref, value: Ref) ! Thrown {
+    try vm.not_null(name)
+    let settings = try vm.get_r(this, 0)
+    let text = try vm.text(name)
+    let known = ["method", "version", "encoding", "omit-xml-declaration", "standalone", "doctype-public", "doctype-system", "cdata-section-elements", "indent", "media-type"]
+    if not text.starts_with("\{") and not known.any(|k| text == k) {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Output property not recognized: {text}")
+    }
+    _ = try table_put(mut vm, settings, name, value)
+}
+
+//@ javax/xml/transform/Transformer.getOutputProperty(Ljava/lang/String;)Ljava/lang/String;
+pub fn get_property(vm: mut Vm, this: Ref, name: Ref) -> Ref ! Thrown {
+    let settings = try vm.get_r(this, 0)
+    let set = try table_get(mut vm, settings, name)
+    if set != NULL {
+        return set
+    }
+    return match try words_of(vm, name) {
+        "method" => vm.new_text("xml"),
+        "version" => vm.new_text("1.0"),
+        "encoding" => vm.new_text("UTF-8"),
+        "omit-xml-declaration" | "indent" | "standalone" => vm.new_text("no"),
+        _ => NULL,
+    }
+}
+
+// How the text is to be.
+struct Style {
+    method: String = "xml"
+    version: String = "1.0"
+    encoding: String = "UTF-8"
+    has_head: bool = true
+    standalone: String? = none
+    public_id: String? = none
+    system_id: String? = none
+    cdata: List<String> = []
+    indent: usize? = none
+}
+
+fn style_of(vm: mut Vm, this: Ref) -> Style ! Thrown {
+    var s = Style()
+    var amount: usize = 4
+    var indents = false
+    let settings = try vm.get_r(this, 0)
+    for name in ["method", "version", "encoding", "omit-xml-declaration", "standalone", "doctype-public", "doctype-system", "cdata-section-elements", "indent", "\{http://xml.apache.org/xslt\}indent-amount", "\{http://xml.apache.org/xalan\}indent-amount"] {
+        let key = vm.new_text(String(name))
+        let held = try table_get(mut vm, settings, key)
+        if held == NULL {
+            continue
+        }
+        let value = try text_of(mut vm, held)
+        match plain_name(name) {
+            "method" => s.method = value,
+            "version" => s.version = value,
+            "encoding" => s.encoding = value,
+            "omit-xml-declaration" => s.has_head = value != "yes",
+            "standalone" => s.standalone = some(value),
+            "doctype-public" => s.public_id = some(value),
+            "doctype-system" => s.system_id = some(value),
+            "cdata-section-elements" => s.cdata = value.split_whitespace().map(|w| w.copy()),
+            "indent" => indents = value == "yes",
+            INDENT_AMOUNT => amount = (usize.parse(value) ?? 0).min(1000),
+            _ => {},
+        }
+    }
+    if indents {
+        s.indent = some(amount)
+    }
+    return s
+}
+
+struct Out {
+    parts: List<String> = []
+    /// The most that a character can be to be written as itself.
+    most: u32
+    /// Whether the last thing written was text, which nothing is put on a new line behind.
+    after_words: bool = false
+    is_empty: bool = true
+    indent: usize? = none
+}
+
+impl Out {
+    fn put(mut self, text: String) {
+        self.parts.push(text.copy())
+        self.is_empty = false
+    }
+
+    fn line(mut self, depth: usize) {
+        if let n = self.indent {
+            if not self.after_words and not self.is_empty {
+                self.parts.push("\n")
+                self.parts.push(" ".repeat(n * depth))
+            }
+        }
+    }
+
+    fn escaped(self, words: String, is_value: bool) -> String {
+        var out: List<String> = []
+        for r in words.runes() {
+            let n = u32(r)
+            out.push(match r {
+                '&' => "&amp;",
+                '<' => "&lt;",
+                '>' => "&gt;",
+                '"' if is_value => "&quot;",
+                '\n' | '\t' if is_value => "&#{n};",
+                '\r' => "&#13;",
+                _ => if n > self.most { "&#{n};" } else { "{r}" },
+            })
+        }
+        return out.join("")
+    }
+}
+
+// A tree as text. No walk calls itself, as in `xml_dom`.
+fn write_tree(vm: mut Vm, node: Ref, s: Style) -> String ! Thrown {
+    let most: u32 = match s.encoding.to_lower_root() {
+        "us-ascii" | "ascii" => 127,
+        "iso-8859-1" | "latin1" => 255,
+        _ => 0x10FFFF,
+    }
+    var out = Out { most: most }
+    if s.method == "text" {
+        return try text_below(vm, node)
+    }
+    if s.method != "xml" {
+        fail vm.raise(TRANSFORMER_EXCEPTION, "Calcite writes XML and plain text, and not \"{s.method}\"")
+    }
+    let is_document = vm.class_at(node) == XML_DOCUMENT
+    if s.has_head {
+        // A tree says of itself whether it stands alone, and only a document can that does.
+        let says = if let set = s.standalone {
+            " standalone=\"{set}\""
+        } else if is_document and vm.peek_i(node, ALONE) != 0 {
+            ""
+        } else {
+            " standalone=\"no\""
+        }
+        out.put("<?xml version=\"{s.version}\" encoding=\"{s.encoding}\"{says}?>")
+        // Java's own puts no line end here unless it's asked for one of these.
+        if s.indent != none and (s.standalone != none or s.system_id != none) {
+            out.put("\n")
+        }
+        out.is_empty = true
+    }
+    out.indent = s.indent
+    var needs_type = s.system_id != none
+    var depth: usize = 0
+    var at = if is_document or vm.class_at(node) == XML_FRAGMENT { vm.peek_r(node, FIRST) } else { node }
+    while at != NULL {
+        let class = vm.class_at(at)
+        let name = try words_of(vm, vm.peek_r(at, NAME))
+        let value = if class == XML_ELEMENT { String() } else { try words_of(vm, vm.peek_r(at, VALUE)) }
+        var goes_down = false
+        match class {
+            XML_ELEMENT => {
+                if needs_type {
+                    needs_type = false
+                    let public_id = if let p = s.public_id { " PUBLIC \"{p}\"" } else { " SYSTEM" }
+                    out.put("<!DOCTYPE {name}{public_id} \"{s.system_id.copy() ?? String()}\">")
+                    if s.indent == none {
+                        out.put("\n")
+                    }
+                }
+                out.line(depth)
+                out.after_words = false
+                out.put("<{name}")
+                for a in attributes_of(vm, at) {
+                    let said = out.escaped(try words_of(vm, vm.peek_r(a, VALUE)), true)
+                    out.put(" {try words_of(vm, vm.peek_r(a, NAME))}=\"{said}\"")
+                }
+                goes_down = vm.peek_r(at, FIRST) != NULL
+                out.put(if goes_down { ">" } else { "/>" })
+            },
+            XML_TEXT => {
+                let parent = vm.peek_r(at, PARENT)
+                let in_cdata = parent != NULL and vm.class_at(parent) == XML_ELEMENT and s.cdata.contains(try words_of(vm, vm.peek_r(parent, NAME)))
+                let said = if in_cdata { cdata(value) } else { out.escaped(value, false) }
+                out.put(said)
+                out.after_words = not value.trim().is_empty()
+            },
+            XML_CDATA => {
+                out.put(cdata(value))
+                out.after_words = true
+            },
+            XML_COMMENT => {
+                out.line(depth)
+                out.put("<!--{value}-->")
+                out.after_words = false
+            },
+            XML_INSTRUCTION => {
+                out.line(depth)
+                out.put(if value.is_empty() { "<?{name}?>" } else { "<?{name} {value}?>" })
+                out.after_words = false
+            },
+            XML_ATTR => {
+                let said = out.escaped(value, false)
+                out.put(said)
+            },
+            // A document's type isn't written unless a setting names one, which is Java's way too.
+            XML_DOCTYPE => {},
+            _ => {},
+        }
+        if goes_down {
+            at = vm.peek_r(at, FIRST)
+            depth += 1
+            continue
+        }
+        while at != node and vm.peek_r(at, AFTER) == NULL {
+            at = vm.peek_r(at, PARENT)
+            if at == NULL or (at == node and vm.class_at(at) != XML_ELEMENT) {
+                break
+            }
+            depth -= 1
+            out.line(depth)
+            out.after_words = false
+            out.put("</{try words_of(vm, vm.peek_r(at, NAME))}>")
+        }
+        at = if at == NULL or at == node { NULL } else { vm.peek_r(at, AFTER) }
+    }
+    if s.indent != none and not out.after_words and not out.is_empty {
+        out.put("\n")
+    }
+    return out.parts.join("")
+}
+
+// A CDATA section can't have its own end in it, so there it's two.
+fn cdata(words: String) -> String {
+    return "<![CDATA[{words.replace("]]>", "]]]]><![CDATA[>")}]]>"
+}
+
+// Sources and results.
+
+const STREAM: usize = 0
+const OTHER: usize = 1
+const SYSTEM: usize = 2
+
+//@ javax/xml/transform/dom/DOMSource.<init>()V
+//@ javax/xml/transform/dom/DOMResult.<init>()V
+//@ javax/xml/transform/stream/StreamSource.<init>()V
+//@ javax/xml/transform/stream/StreamResult.<init>()V
+pub fn part_init(vm: Vm, this: Ref) ! Thrown {
+    try vm.not_null(this)
+}
+
+//@ javax/xml/transform/dom/DOMSource.<init>(Lorg/w3c/dom/Node;)V
+//@ javax/xml/transform/dom/DOMSource.setNode(Lorg/w3c/dom/Node;)V
+//@ javax/xml/transform/dom/DOMResult.<init>(Lorg/w3c/dom/Node;)V
+//@ javax/xml/transform/dom/DOMResult.setNode(Lorg/w3c/dom/Node;)V
+pub fn node_init(vm: mut Vm, this: Ref, node: Ref) ! Thrown {
+    try vm.set_r(this, 0, node)
+}
+
+//@ javax/xml/transform/dom/DOMSource.getNode()Lorg/w3c/dom/Node;
+//@ javax/xml/transform/dom/DOMResult.getNode()Lorg/w3c/dom/Node;
+pub fn node_in(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, 0)
+}
+
+//@ javax/xml/transform/dom/DOMResult.<init>(Lorg/w3c/dom/Node;Lorg/w3c/dom/Node;)V
+pub fn node_before_init(vm: mut Vm, this: Ref, node: Ref, next: Ref) ! Thrown {
+    try vm.set_r(this, 0, node)
+    vm.put_r(this, 2, next)
+}
+
+//@ javax/xml/transform/stream/StreamSource.<init>(Ljava/io/InputStream;)V
+//@ javax/xml/transform/stream/StreamSource.setInputStream(Ljava/io/InputStream;)V
+//@ javax/xml/transform/stream/StreamResult.<init>(Ljava/io/OutputStream;)V
+//@ javax/xml/transform/stream/StreamResult.setOutputStream(Ljava/io/OutputStream;)V
+pub fn stream_init(vm: mut Vm, this: Ref, stream: Ref) ! Thrown {
+    try vm.set_r(this, STREAM, stream)
+}
+
+//@ javax/xml/transform/stream/StreamSource.<init>(Ljava/io/Reader;)V
+//@ javax/xml/transform/stream/StreamSource.setReader(Ljava/io/Reader;)V
+//@ javax/xml/transform/stream/StreamResult.<init>(Ljava/io/Writer;)V
+//@ javax/xml/transform/stream/StreamResult.setWriter(Ljava/io/Writer;)V
+pub fn text_init(vm: mut Vm, this: Ref, text: Ref) ! Thrown {
+    try vm.set_r(this, OTHER, text)
+}
+
+/// The file itself is kept in the place of what says where it is.
+//@ javax/xml/transform/stream/StreamSource.<init>(Ljava/io/File;)V
+//@ javax/xml/transform/stream/StreamResult.<init>(Ljava/io/File;)V
+pub fn file_init(vm: mut Vm, this: Ref, file: Ref) ! Thrown {
+    try vm.not_null(file)
+    try vm.set_r(this, SYSTEM, file)
+}
+
+//@ javax/xml/transform/stream/StreamSource.getInputStream()Ljava/io/InputStream;
+//@ javax/xml/transform/stream/StreamResult.getOutputStream()Ljava/io/OutputStream;
+pub fn stream_in(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, STREAM)
+}
+
+//@ javax/xml/transform/stream/StreamSource.getReader()Ljava/io/Reader;
+//@ javax/xml/transform/stream/StreamResult.getWriter()Ljava/io/Writer;
+pub fn text_in_it(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, OTHER)
+}
+
+fn source_node(vm: mut Vm, source: Ref) -> Ref ! Thrown {
+    try vm.not_null(source)
+    let class = vm.class_at(source)
+    if class == DOMSOURCE {
+        let node = vm.peek_r(source, 0)
+        if node == NULL {
+            return new_document(mut vm)
+        }
+        if not vm.is_a(node, XML_NODE) {
+            fail vm.raise(TRANSFORMER_EXCEPTION, "Calcite writes only its own nodes")
+        }
+        return node
+    }
+    if class != STREAM_SOURCE {
+        fail vm.raise(TRANSFORMER_EXCEPTION, "Calcite can't read a source of this kind")
+    }
+    let reader = vm.peek_r(source, OTHER)
+    let stream = vm.peek_r(source, STREAM)
+    let file = vm.peek_r(source, SYSTEM)
+    var text = String()
+    if reader != NULL {
+        text = try read_text(mut vm, reader)
+    } else if stream != NULL {
+        let bytes = try drain(mut vm, stream)
+        text = try text_in(mut vm, bytes.map(|b| u8.wrap(b)), NULL)
+    } else if file != NULL {
+        let path = try file_path(vm, file)
+        let bytes = try read_path(mut vm, path)
+        text = try text_in(mut vm, bytes, NULL)
+    } else {
+        return new_document(mut vm)
+    }
+    let (document, wrong) = try read(mut vm, text)
+    if let p = wrong {
+        fail vm.raise(TRANSFORMER_EXCEPTION, "org.xml.sax.SAXParseException; lineNumber: {p.line}; columnNumber: {p.column}; {p.words}")
+    }
+    // Text that's passed on says nothing of standing alone.
+    vm.put_i(document, ALONE, 1)
+    return document
+}
+
+//@ javax/xml/transform/Transformer.transform(Ljavax/xml/transform/Source;Ljavax/xml/transform/Result;)V
+pub fn transform(vm: mut Vm, this: Ref, source: Ref, result: Ref) ! Thrown {
+    let s = try style_of(mut vm, this)
+    let node = try source_node(mut vm, source)
+    if result == NULL {
+        fail vm.raise(TRANSFORMER_EXCEPTION, "there's no result to write it to")
+    }
+    let class = vm.class_at(result)
+    if class == DOMRESULT {
+        try copy_into(mut vm, node, result)
+        return
+    }
+    if class != STREAM_RESULT {
+        fail vm.raise(TRANSFORMER_EXCEPTION, "Calcite can't write a result of this kind")
+    }
+    let text = try write_tree(mut vm, node, s)
+    let writer = vm.peek_r(result, OTHER)
+    if writer != NULL {
+        try put_units(mut vm, writer, units_of(text))
+        try (vm.hooks.flush)(mut vm, writer)
+        return
+    }
+    let name = vm.new_text(s.encoding)
+    let how = match for_name(mut vm, name) {
+        ok(c) => try coding(vm, c),
+        // Java warns that there's no such thing, and goes on in UTF-8.
+        err(_) => Coding.Utf8,
+    }
+    let bytes = encode_as(text, how)
+    let stream = vm.peek_r(result, STREAM)
+    let file = vm.peek_r(result, SYSTEM)
+    if stream != NULL {
+        try put_bytes(mut vm, stream, bytes.map(|b| i8.wrap(b)))
+        try (vm.hooks.flush)(mut vm, stream)
+    } else if file != NULL {
+        let path = try file_path(vm, file)
+        try write_path(mut vm, path, bytes, false)
+    } else {
+        fail vm.raise(TRANSFORMER_EXCEPTION, "No output specified")
+    }
+}
+
+// The tree again, in a new document or in the node that was given.
+fn copy_into(vm: mut Vm, node: Ref, result: Ref) ! Thrown {
+    var into = vm.peek_r(result, 0)
+    if into == NULL {
+        into = new_document(mut vm)
+        vm.put_r(result, 0, into)
+        for at in [HAS, SEEN] {
+            if vm.class_at(node) == XML_DOCUMENT {
+                let r = vm.peek_r(node, at)
+                vm.put_r(into, at, r)
+            }
+        }
+    }
+    let document = if vm.class_at(into) == XML_DOCUMENT { into } else { vm.peek_r(into, 0) }
+    let next = vm.peek_r(result, 2)
+    let is_whole = vm.class_at(node) == XML_DOCUMENT or vm.class_at(node) == XML_FRAGMENT
+    var at = if is_whole { vm.peek_r(node, FIRST) } else { node }
+    while at != NULL {
+        let after = if is_whole { vm.peek_r(at, AFTER) } else { NULL }
+        if vm.class_at(at) != XML_DOCTYPE {
+            let made = try import_node(mut vm, document, at, true)
+            _ = if next == NULL { try append_child(mut vm, into, made) } else { try insert_before(mut vm, into, made, next) }
+        }
+        at = after
+    }
+}
