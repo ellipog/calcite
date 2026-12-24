@@ -1,14 +1,16 @@
 module jrt.mysql
 
 import jrt.base.{NULL, Ref, Thrown}
-import jrt.classes.{MYSQL_BLOB, MYSQL_CANCELLED, MYSQL_TIMEOUT, CJ_CLOSED_EXCEPTION, CJ_COMMUNICATIONS_EXCEPTION, MYSQL_COMMUNICATIONS_EXCEPTION, CONNECT_EXCEPTION, EOFEXCEPTION, IOEXCEPTION, MYSQL_CONNECTION, MYSQL_DRIVER, MYSQL_FACTS, MYSQL_SAVEPOINT, MYSQL_STATEMENT, MYSQL_TRUNCATION, MYSQL_PREPARED, PROPERTIES, MYSQL_INTERRUPTED, MYSQL_ROLLED_BACK, SOCKET_EXCEPTION, SOCKET_TIMEOUT_EXCEPTION, SQLEXCEPTION, SQLFEATURE_NOT_SUPPORTED_EXCEPTION, SQLINTEGRITY_CONSTRAINT_VIOLATION_EXCEPTION, SQLNON_TRANSIENT_CONNECTION_EXCEPTION, SQLSYNTAX_ERROR_EXCEPTION, UNKNOWN_HOST_EXCEPTION}
+import jrt.classes.{MYSQL_BLOB, MYSQL_CANCELLED, MYSQL_TIMEOUT, CJ_CLOSED_EXCEPTION, CJ_COMMUNICATIONS_EXCEPTION, MYSQL_COMMUNICATIONS_EXCEPTION, CONNECT_EXCEPTION, EOFEXCEPTION, IOEXCEPTION, MYSQL_CONNECTION, MYSQL_DRIVER, MYSQL_FACTS, MYSQL_SAVEPOINT, MYSQL_STATEMENT, MYSQL_TRUNCATION, PROPERTIES, MYSQL_INTERRUPTED, MYSQL_ROLLED_BACK, SOCKET_EXCEPTION, SOCKET_TIMEOUT_EXCEPTION, SQLEXCEPTION, SQLFEATURE_NOT_SUPPORTED_EXCEPTION, SQLINTEGRITY_CONSTRAINT_VIOLATION_EXCEPTION, SQLNON_TRANSIENT_CONNECTION_EXCEPTION, SQLSYNTAX_ERROR_EXCEPTION, UNKNOWN_HOST_EXCEPTION}
 import jrt.charsets.{new_byte_array}
 import jrt.data.{Data}
 import jrt.game.{plugin_of}
 import jrt.jobs.{NEVER, pause, until}
 import jrt.log_records.{log_as}
 import jrt.logging.{logger_name}
-import jrt.mysql_parts.{Asks, Found, Part, split}
+import jrt.mysql_binary.{Given}
+import jrt.mysql_parts.{Asks, Found, Part, Run}
+
 import jrt.mysql_talk.{AUTO_COMMIT, Answer, Failure, Login, Move, PLAIN_BACKSLASHES, Reach, Rows, Talk, Ways}
 import jrt.mysql_ways.{ALWAYS_COMES_BACK, STAYS_LOST, address_of, comes_back, is_on, makes_database, reach_of, secrecy_in, sent_ahead, set_up_with, setting, settings_of, tries_of, ways_of, zone_named}
 import jrt.properties
@@ -425,6 +427,11 @@ pub fn ask_for(vm: mut Vm, c: Ref, s: Ref, sql: String) -> List<Answer> ! Thrown
 //~ pausable
 pub fn ask_all(vm: mut Vm, c: Ref, s: Ref, all: List<String>) -> (List<i64?>, List<Answer>, Ref) ! Thrown {
     try answer(mut vm, c, s, Question.Several(all.copy()))
+    return asked_all(mut vm, c)
+}
+
+/// What several questions came to.
+pub fn asked_all(vm: mut Vm, c: Ref) -> (List<i64?>, List<Answer>, Ref) {
     var why = NULL
     let (counts, failure) = counted(vm, c)
     if let f = failure {
@@ -443,9 +450,12 @@ fn counted(vm: Vm, c: Ref) -> (List<i64?>, Failure?) {
     return ([], none)
 }
 
-enum Question {
+pub enum Question {
     Statement(String)
     Several(List<String>)
+    /// One that the server is to prepare, and one it has.
+    Prepare(String)
+    Served(Run)
     Ping
     Database(String)
 }
@@ -457,7 +467,7 @@ const HAS_ASKED: i64 = 2
 // Asks, once whoever else asks has their answer: a connection has one thing under way at a time. One that was
 // lost is opened again first, if the settings want that.
 //~ pausable
-fn answer(vm: mut Vm, c: Ref, s: Ref, what: Question) ! Thrown {
+pub fn answer(vm: mut Vm, c: Ref, s: Ref, what: Question) ! Thrown {
     var stage = WAITS_TURN
     if let f = vm.back_to(TALK_FRAME) {
         stage = f.prims[0]
@@ -488,6 +498,11 @@ fn answer(vm: mut Vm, c: Ref, s: Ref, what: Question) ! Thrown {
                 match what {
                     Statement(sql) => t.ask(sql.to_bytes()),
                     Several(all) => t.ask_all(all),
+                    Prepare(sql) => t.prepare(sql),
+                    Served(run) => {
+                        let is_plain = t.status & PLAIN_BACKSLASHES != 0
+                        run.go(mut t, is_plain)
+                    },
                     Ping => t.ping(),
                     Database(name) => t.use_database(name),
                 }
@@ -554,8 +569,8 @@ pub fn stop_asking(vm: mut Vm, c: Ref, s: Ref, why: i32) ! Thrown {
     hang_up(mut vm, other)
 }
 
-// The server's number for it.
-fn number_of(vm: Vm, c: Ref) -> u32 {
+/// The server's number for it.
+pub fn number_of(vm: Vm, c: Ref) -> u32 {
     if let MySql(b) = vm.objects[c.page()].value[c.slot()].data {
         if let Line(t) = b.value {
             return t.id
@@ -636,8 +651,8 @@ fn next_move(vm: mut Vm, c: Ref) -> Move {
     return Move.Done
 }
 
-// What the last question came to.
-fn taken(vm: mut Vm, c: Ref) -> List<Answer> {
+/// What the last question came to.
+pub fn taken(vm: mut Vm, c: Ref) -> List<Answer> {
     if let MySql(b) = mut vm.objects[c.page()].value[c.slot()].data {
         if let Line(t) = mut b.value {
             let all = t.answers.copy()
@@ -913,14 +928,6 @@ pub fn set_kind(vm: mut Vm, s: Ref, kind: i32, changes: i32) {
     vm.put_i(s, CHANGES_ROWS, if changes == UPDATABLE { 1 } else { 0 })
 }
 
-//@ com/mysql/cj/jdbc/ConnectionImpl.prepareStatement(Ljava/lang/String;)Ljava/sql/PreparedStatement;
-pub fn prepare(vm: mut Vm, this: Ref, sql: Ref) -> Ref ! Thrown {
-    try is_open(mut vm, this)
-    let text = try statement_text(mut vm, sql)
-    let pieces = split(text, has_plain_backslashes(vm, this))
-    return prepared(mut vm, MYSQL_PREPARED, this, pieces)
-}
-
 /// The text of a statement that's prepared.
 pub fn statement_text(vm: mut Vm, sql: Ref) -> String ! Thrown {
     if sql == NULL {
@@ -937,37 +944,12 @@ pub fn statement_text(vm: mut Vm, sql: Ref) -> String ! Thrown {
 pub fn prepared(vm: mut Vm, class: i32, c: Ref, pieces: own List<String>) -> Ref {
     let s = vm.new_object(class)
     vm.put_r(s, 0, c)
-    var values: List<String?> = []
+    var values: List<Given?> = []
     for _ in 1..pieces.len() {
         values.push(none)
     }
     vm.set_data(s, Data.MySql(Box(Part.Asks(Asks { pieces: pieces, values: values }))))
     return s
-}
-
-//@ com/mysql/cj/jdbc/ConnectionImpl.prepareStatement(Ljava/lang/String;I)Ljava/sql/PreparedStatement;
-pub fn prepare_for_keys(vm: mut Vm, this: Ref, sql: Ref, keys: i32) -> Ref ! Thrown {
-    let s = try prepare(mut vm, this, sql)
-    vm.put_i(s, WANTS_KEYS, if keys == 1 { 1 } else { 0 })
-    return s
-}
-
-//@ com/mysql/cj/jdbc/ConnectionImpl.prepareStatement(Ljava/lang/String;[I)Ljava/sql/PreparedStatement;
-//@ com/mysql/cj/jdbc/ConnectionImpl.prepareStatement(Ljava/lang/String;[Ljava/lang/String;)Ljava/sql/PreparedStatement;
-pub fn prepare_for_columns(vm: mut Vm, this: Ref, sql: Ref, columns: Ref) -> Ref ! Thrown {
-    return try prepare_for_keys(mut vm, this, sql, if columns == NULL { 2 } else { 1 })
-}
-
-//@ com/mysql/cj/jdbc/ConnectionImpl.prepareStatement(Ljava/lang/String;II)Ljava/sql/PreparedStatement;
-pub fn prepare_of(vm: mut Vm, this: Ref, sql: Ref, kind: i32, changes: i32) -> Ref ! Thrown {
-    let s = try prepare(mut vm, this, sql)
-    set_kind(mut vm, s, kind, changes)
-    return s
-}
-
-//@ com/mysql/cj/jdbc/ConnectionImpl.prepareStatement(Ljava/lang/String;III)Ljava/sql/PreparedStatement;
-pub fn prepare_held(vm: mut Vm, this: Ref, sql: Ref, kind: i32, changes: i32, _holds: i32) -> Ref ! Thrown {
-    return try prepare_of(mut vm, this, sql, kind, changes)
 }
 
 //@ com/mysql/cj/jdbc/ConnectionImpl.nativeSQL(Ljava/lang/String;)Ljava/lang/String;

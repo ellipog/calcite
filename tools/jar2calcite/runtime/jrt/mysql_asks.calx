@@ -7,9 +7,11 @@ import jrt.classes.{BATCH_UPDATE_EXCEPTION, BIG_DECIMAL, BIG_INTEGER, MYSQL_BLOB
 import jrt.data.{Data}
 import jrt.moments.{to_instant}
 import jrt.mysql.{BY_CANCEL, CHANGES_ROWS, KIND, QUERY_LIMIT, RUNS, WANTS_KEYS, ask_all, ask_for, has_plain_backslashes, stop_asking, ways_for}
-import jrt.mysql_parts.{Found, Part, changes_too, first_word, gives_no_rows, gives_rows, joined_rows, keys_given, made, quoted, quoted_bytes}
+import jrt.mysql_binary.{Given, quoted_bytes}
+import jrt.mysql_parts.{Found, Part, Run, changes_too, first_word, gives_no_rows, gives_rows, joined_rows, keys_given, made, written}
 import jrt.mysql_rows.{CAN_CHANGE, close as close_rows, new_rows}
-import jrt.mysql_talk.{Answer, LONG_LONG}
+import jrt.mysql_served.{ask_served, give_back, run_of}
+import jrt.mysql_talk.{Answer, BLOB, DATE as DAY_KIND, DATE_TIME as MOMENT_KIND, DECIMAL as DECIMAL_KIND, DOUBLE as DOUBLE_KIND, FLOAT as FLOAT_KIND, LONG as INT_KIND, LONG_LONG, NULL_KIND, SHORT as SHORT_KIND, TIME as CLOCK_KIND, TINY, VAR_STRING}
 import jrt.object.{text_of}
 import jrt.old_dates.{calendar_millis, default_zone, shown_at, sql_date_text, stamp_from, stamp_init, time_zone_called}
 import jrt.serial_lobs.{bytes_of, units_of_clob}
@@ -20,7 +22,8 @@ import jrt.vm.{Vm}
 import jrt.waits.{STOP_FRAME}
 
 // MySQL's `Statement` and `PreparedStatement`, of `jrt.mysql`. What a prepared one is given is written
-// into its text, as SQL has it, and the server gets the whole statement.
+// into its text, as SQL has it, and the server gets the whole statement, unless the settings have it prepare them
+// itself (`jrt.mysql_served`).
 
 // A statement's references: its connection, the result it's at, and the keys that came with a change.
 const CONNECTION: usize = 0
@@ -277,6 +280,8 @@ pub fn close(vm: mut Vm, this: Ref) ! Thrown {
         try drop_result(mut vm, this)
         vm.put_i(this, IS_CLOSED, 1)
         hold(mut vm, this, [], false)
+        let c = vm.peek_r(this, CONNECTION)
+        give_back(mut vm, this, c)
     }
 }
 
@@ -432,6 +437,7 @@ pub fn clear_batch(vm: mut Vm, this: Ref) ! Thrown {
     if let MySql(b) = mut vm.objects[this.page()].value[this.slot()].data {
         if let Asks(a) = mut b.value {
             a.batch.clear()
+            a.runs.clear()
         }
     }
 }
@@ -456,19 +462,22 @@ pub fn run_batch(vm: mut Vm, this: Ref) -> Ref ! Thrown {
     let c = try is_usable(mut vm, this)
     try drop_result(mut vm, this)
     var all: List<String> = []
+    var runs: List<List<Given>> = []
     if let MySql(b) = vm.objects[this.page()].value[this.slot()].data {
         if let Asks(a) = b.value {
             all = a.batch.copy()
+            runs = a.runs.copy()
         }
     }
-    if all.is_empty() {
+    if all.is_empty() and runs.is_empty() {
         return vm.new_with(INT_ARRAY, Data.Ints([]))
     }
     let rows = rows_together(vm, this, c, all)
     if not rows.is_empty() {
         all = rows.map(|r| r.0.copy())
     }
-    let (each, answers, why) = try ask_all(mut vm, c, this, all)
+    let served: Run? = if runs.is_empty() { none } else { run_of(vm, this, runs) }
+    let (each, answers, why) = if let asks = served { try ask_served(mut vm, c, this, asks) } else { try ask_all(mut vm, c, this, all) }
     var counts = each.copy()
     if not rows.is_empty() {
         counts.clear()
@@ -480,7 +489,7 @@ pub fn run_batch(vm: mut Vm, this: Ref) -> Ref ! Thrown {
             }
         }
     }
-    let changed_too = vm.peek_i(this, WANTS_KEYS) != 0 and all.any(|sql| changes_too(sql))
+    let changed_too = vm.peek_i(this, WANTS_KEYS) != 0 and (all.any(|sql| changes_too(sql)) or changes_too(text_with_marks(vm, this)))
     hold(mut vm, this, answers, changed_too)
     try clear_batch(mut vm, this)
     let list = vm.new_with(INT_ARRAY, Data.Ints(counts.map(|n| i32.wrap(n ?? i64(EXECUTE_FAILED)))))
@@ -497,20 +506,17 @@ pub fn run_batch(vm: mut Vm, this: Ref) -> Ref ! Thrown {
 
 // `PreparedStatement`.
 
-// The statement with its parameters in it.
-fn filled(vm: mut Vm, s: Ref) -> String ! Thrown {
-    var out = String()
+// What its parameters are set to.
+fn values_of(vm: mut Vm, s: Ref) -> List<Given> ! Thrown {
+    var out: List<Given> = []
     var missing: usize? = none
     if let MySql(b) = vm.objects[s.page()].value[s.slot()].data {
         if let Asks(a) = b.value {
-            for (i, piece) in a.pieces.enumerate() {
-                out.push_str(piece)
-                if i < a.values.len() {
-                    if let v = a.values[i] {
-                        out.push_str(v)
-                    } else if missing == none {
-                        missing = some(i + 1)
-                    }
+            for (i, value) in a.values.enumerate() {
+                if let v = value {
+                    out.push(v.copy())
+                } else if missing == none {
+                    missing = some(i + 1)
                 }
             }
         }
@@ -521,21 +527,71 @@ fn filled(vm: mut Vm, s: Ref) -> String ! Thrown {
     return out
 }
 
+// The statement with its parameters in it.
+fn filled(vm: mut Vm, s: Ref) -> String ! Thrown {
+    let values = try values_of(mut vm, s)
+    let plain = has_plain_backslashes(vm, vm.peek_r(s, CONNECTION))
+    if let MySql(b) = vm.objects[s.page()].value[s.slot()].data {
+        if let Asks(a) = b.value {
+            return written(a.pieces, values, plain)
+        }
+    }
+    return String()
+}
+
+// The statement as it was prepared.
+fn text_with_marks(vm: Vm, s: Ref) -> String {
+    if let MySql(b) = vm.objects[s.page()].value[s.slot()].data {
+        if let Asks(a) = b.value {
+            return a.pieces.join("?")
+        }
+    }
+    return String()
+}
+
+fn is_served(vm: Vm, s: Ref) -> bool {
+    if let MySql(b) = vm.objects[s.page()].value[s.slot()].data {
+        if let Asks(a) = b.value {
+            return a.served != none
+        }
+    }
+    return false
+}
+
+// `run` for one that's prepared, here or at the server.
+//~ pausable
+fn run_filled(vm: mut Vm, s: Ref) -> bool ! Thrown {
+    let c = try is_usable(mut vm, s)
+    if not is_served(vm, s) {
+        let sql = try filled(mut vm, s)
+        return try run(mut vm, s, sql)
+    }
+    let values = try values_of(mut vm, s)
+    try drop_result(mut vm, s)
+    let asks = run_of(vm, s, [values]) else return false
+    let (_, answers, why) = try ask_served(mut vm, c, s, asks)
+    if why != NULL {
+        fail Thrown.Ex(why)
+    }
+    let changed_too = vm.peek_i(s, WANTS_KEYS) != 0 and changes_too(text_with_marks(vm, s))
+    hold(mut vm, s, answers, changed_too)
+    return open_result(mut vm, s)
+}
+
 //@ com/mysql/cj/jdbc/ClientPreparedStatement.execute()Z
 //~ pausable
 pub fn run_prepared(vm: mut Vm, this: Ref) -> bool ! Thrown {
-    _ = try is_usable(mut vm, this)
-    let sql = try filled(mut vm, this)
-    return try run(mut vm, this, sql)
+    return try run_filled(mut vm, this)
 }
 
 //@ com/mysql/cj/jdbc/ClientPreparedStatement.executeQuery()Ljava/sql/ResultSet;
 //~ pausable
 pub fn query_prepared(vm: mut Vm, this: Ref) -> Ref ! Thrown {
     _ = try is_usable(mut vm, this)
-    let sql = try filled(mut vm, this)
+    _ = try values_of(mut vm, this)
+    let sql = text_with_marks(vm, this)
     try wants_rows(mut vm, sql)
-    _ = try run(mut vm, this, sql)
+    _ = try run_filled(mut vm, this)
     return try result_of(mut vm, this)
 }
 
@@ -543,9 +599,10 @@ pub fn query_prepared(vm: mut Vm, this: Ref) -> Ref ! Thrown {
 //~ pausable
 pub fn update_prepared_large(vm: mut Vm, this: Ref) -> i64 ! Thrown {
     _ = try is_usable(mut vm, this)
-    let sql = try filled(mut vm, this)
+    _ = try values_of(mut vm, this)
+    let sql = text_with_marks(vm, this)
     try wants_none(mut vm, sql)
-    _ = try run(mut vm, this, sql)
+    _ = try run_filled(mut vm, this)
     return changed(vm, this)
 }
 
@@ -557,9 +614,19 @@ pub fn update_prepared(vm: mut Vm, this: Ref) -> i32 ! Thrown {
 
 //@ com/mysql/cj/jdbc/ClientPreparedStatement.addBatch()V
 pub fn add_prepared(vm: mut Vm, this: Ref) ! Thrown {
-    _ = try is_usable(mut vm, this)
-    let sql = try filled(mut vm, this)
-    add(mut vm, this, sql)
+    let c = try is_usable(mut vm, this)
+    // Rows that go together are written into one text.
+    if not is_served(vm, this) or ways_for(vm, c).joins_rows {
+        let sql = try filled(mut vm, this)
+        add(mut vm, this, sql)
+        return
+    }
+    let values = try values_of(mut vm, this)
+    if let MySql(b) = mut vm.objects[this.page()].value[this.slot()].data {
+        if let Asks(a) = mut b.value {
+            a.runs.push(values)
+        }
+    }
 }
 
 //@ com/mysql/cj/jdbc/ClientPreparedStatement.clearParameters()V
@@ -578,6 +645,7 @@ pub fn clear_values(vm: mut Vm, this: Ref) ! Thrown {
 //@ com/mysql/cj/jdbc/ClientPreparedStatement.toString()Ljava/lang/String;
 pub fn describe(vm: mut Vm, this: Ref) -> Ref ! Thrown {
     try vm.not_null(this)
+    let plain = has_plain_backslashes(vm, vm.peek_r(this, CONNECTION))
     var out = "{vm.class_name(vm.class_at(this))}: "
     if let MySql(b) = vm.objects[this.page()].value[this.slot()].data {
         if let Asks(a) = b.value {
@@ -585,7 +653,7 @@ pub fn describe(vm: mut Vm, this: Ref) -> Ref ! Thrown {
                 out.push_str(piece)
                 if i < a.values.len() {
                     if let v = a.values[i] {
-                        out.push_str(v)
+                        out.push_str(v.sql(plain))
                     } else {
                         out.push_str("** NOT SPECIFIED **")
                     }
@@ -640,8 +708,8 @@ pub fn count_parameters(vm: Vm, this: Ref) -> i32 ! Thrown {
 
 // Setting parameters.
 
-/// Sets a parameter to what stands for it in the text.
-pub fn put(vm: mut Vm, s: Ref, at: i32, sql: own String) ! Thrown {
+/// Sets a parameter to a value of a kind, by its text.
+pub fn put(vm: mut Vm, s: Ref, at: i32, kind: u8, text: own String) ! Thrown {
     _ = try is_usable(mut vm, s)
     let most = parameters(vm, s)
     if at < 1 {
@@ -652,33 +720,35 @@ pub fn put(vm: mut Vm, s: Ref, at: i32, sql: own String) ! Thrown {
     }
     if let MySql(b) = mut vm.objects[s.page()].value[s.slot()].data {
         if let Asks(a) = mut b.value {
-            a.values[usize.wrap(at) - 1] = some(sql)
+            a.values[usize.wrap(at) - 1] = some(Given { kind: kind, text: text })
         }
     }
 }
 
 /// Sets it to a text.
-pub fn put_text(vm: mut Vm, s: Ref, at: i32, text: String) ! Thrown {
-    let c = try is_usable(mut vm, s)
-    let plain = has_plain_backslashes(vm, c)
-    try put(mut vm, s, at, quoted(text, plain))
+pub fn put_text(vm: mut Vm, s: Ref, at: i32, text: own String) ! Thrown {
+    try put(mut vm, s, at, VAR_STRING, text)
+}
+
+pub fn put_null(vm: mut Vm, s: Ref, at: i32) ! Thrown {
+    try put(mut vm, s, at, NULL_KIND, "")
 }
 
 //@ com/mysql/cj/jdbc/ClientPreparedStatement.setNull(II)V
 pub fn set_null(vm: mut Vm, this: Ref, at: i32, _kind: i32) ! Thrown {
-    try put(mut vm, this, at, "NULL")
+    try put_null(mut vm, this, at)
 }
 
 //@ com/mysql/cj/jdbc/ClientPreparedStatement.setNull(IILjava/lang/String;)V
 pub fn set_null_named(vm: mut Vm, this: Ref, at: i32, _kind: i32, _name: Ref) ! Thrown {
-    try put(mut vm, this, at, "NULL")
+    try put_null(mut vm, this, at)
 }
 
 //@ com/mysql/cj/jdbc/ClientPreparedStatement.setString(ILjava/lang/String;)V
 //@ com/mysql/cj/jdbc/ClientPreparedStatement.setNString(ILjava/lang/String;)V
 pub fn set_string(vm: mut Vm, this: Ref, at: i32, v: Ref) ! Thrown {
     if v == NULL {
-        try put(mut vm, this, at, "NULL")
+        try put_null(mut vm, this, at)
         return
     }
     let text = try vm.text(v)
@@ -687,27 +757,27 @@ pub fn set_string(vm: mut Vm, this: Ref, at: i32, v: Ref) ! Thrown {
 
 //@ com/mysql/cj/jdbc/ClientPreparedStatement.setInt(II)V
 pub fn set_int(vm: mut Vm, this: Ref, at: i32, v: i32) ! Thrown {
-    try put(mut vm, this, at, "{v}")
+    try put(mut vm, this, at, INT_KIND, "{v}")
 }
 
 //@ com/mysql/cj/jdbc/ClientPreparedStatement.setLong(IJ)V
 pub fn set_long(vm: mut Vm, this: Ref, at: i32, v: i64) ! Thrown {
-    try put(mut vm, this, at, "{v}")
+    try put(mut vm, this, at, LONG_LONG, "{v}")
 }
 
 //@ com/mysql/cj/jdbc/ClientPreparedStatement.setShort(IS)V
 pub fn set_short(vm: mut Vm, this: Ref, at: i32, v: i16) ! Thrown {
-    try put(mut vm, this, at, "{v}")
+    try put(mut vm, this, at, SHORT_KIND, "{v}")
 }
 
 //@ com/mysql/cj/jdbc/ClientPreparedStatement.setByte(IB)V
 pub fn set_byte(vm: mut Vm, this: Ref, at: i32, v: i8) ! Thrown {
-    try put(mut vm, this, at, "{v}")
+    try put(mut vm, this, at, TINY, "{v}")
 }
 
 //@ com/mysql/cj/jdbc/ClientPreparedStatement.setBoolean(IZ)V
 pub fn set_boolean(vm: mut Vm, this: Ref, at: i32, v: bool) ! Thrown {
-    try put(mut vm, this, at, if v { "1" } else { "0" })
+    try put(mut vm, this, at, TINY, if v { "1" } else { "0" })
 }
 
 //@ com/mysql/cj/jdbc/ClientPreparedStatement.setDouble(ID)V
@@ -716,7 +786,7 @@ pub fn set_double(vm: mut Vm, this: Ref, at: i32, v: f64) ! Thrown {
         let shown = if v.is_nan() { "NaN" } else if v > 0.0 { "Infinity" } else { "-Infinity" }
         fail sql_error(mut vm, SQLEXCEPTION, "'{shown}' is not a valid numeric or approximate numeric value", WRONG_USE)
     }
-    try put(mut vm, this, at, "{v}")
+    try put(mut vm, this, at, DOUBLE_KIND, "{v}")
 }
 
 //@ com/mysql/cj/jdbc/ClientPreparedStatement.setFloat(IF)V
@@ -725,28 +795,28 @@ pub fn set_float(vm: mut Vm, this: Ref, at: i32, v: f32) ! Thrown {
         try set_double(mut vm, this, at, f64(v))
         return
     }
-    try put(mut vm, this, at, "{v}")
+    try put(mut vm, this, at, FLOAT_KIND, "{v}")
 }
 
 //@ com/mysql/cj/jdbc/ClientPreparedStatement.setBigDecimal(ILjava/math/BigDecimal;)V
 pub fn set_decimal(vm: mut Vm, this: Ref, at: i32, v: Ref) ! Thrown {
     if v == NULL {
-        try put(mut vm, this, at, "NULL")
+        try put_null(mut vm, this, at)
         return
     }
     let plain = try big_decimal.to_plain(mut vm, v)
     let text = try vm.text(plain)
-    try put(mut vm, this, at, text)
+    try put(mut vm, this, at, DECIMAL_KIND, text)
 }
 
 //@ com/mysql/cj/jdbc/ClientPreparedStatement.setBytes(I[B)V
 pub fn set_bytes(vm: mut Vm, this: Ref, at: i32, v: Ref) ! Thrown {
     if v == NULL {
-        try put(mut vm, this, at, "NULL")
+        try put_null(mut vm, this, at)
         return
     }
     let bytes = try byte_array(vm, v)
-    try put(mut vm, this, at, quoted_bytes(bytes))
+    try put(mut vm, this, at, BLOB, quoted_bytes(bytes))
 }
 
 // The text of a time without a fraction of nothing, and no finer than MySQL has it.
@@ -769,14 +839,14 @@ pub fn set_stamp(vm: mut Vm, this: Ref, at: i32, v: Ref) ! Thrown {
 /// Sets it to what the clock shows in a zone at a `Timestamp`.
 pub fn put_stamp(vm: mut Vm, this: Ref, at: i32, v: Ref, zone: Ref) ! Thrown {
     if v == NULL {
-        try put(mut vm, this, at, "NULL")
+        try put_null(mut vm, this, at)
         return
     }
     let ways = ways_for(vm, try is_usable(mut vm, this))
     let s = try shown_at(vm, zone, vm.peek_l(v, 0))
     let nanos = vm.peek_l(v, 1)
     let text = trimmed("{s.year:04}-{s.month:02}-{s.day:02} {s.hour:02}:{s.minute:02}:{s.second:02}.{nanos:09}", ways.sends_fractions)
-    try put(mut vm, this, at, "'{text}'")
+    try put(mut vm, this, at, MOMENT_KIND, text)
 }
 
 /// Sets it to the time that the clock shows in a zone at a `Time`.
@@ -784,24 +854,24 @@ pub fn put_clock(vm: mut Vm, this: Ref, at: i32, v: Ref, zone: Ref) ! Thrown {
     let ways = ways_for(vm, try is_usable(mut vm, this))
     let s = try shown_at(vm, zone, vm.peek_l(v, 0))
     let text = trimmed("{s.hour:02}:{s.minute:02}:{s.second:02}.{s.milli:03}", ways.sends_fractions and ways.sends_time_fractions)
-    try put(mut vm, this, at, "'{text}'")
+    try put(mut vm, this, at, CLOCK_KIND, text)
 }
 
 //@ com/mysql/cj/jdbc/ClientPreparedStatement.setDate(ILjava/sql/Date;)V
 pub fn set_date(vm: mut Vm, this: Ref, at: i32, v: Ref) ! Thrown {
     if v == NULL {
-        try put(mut vm, this, at, "NULL")
+        try put_null(mut vm, this, at)
         return
     }
     let shown = try sql_date_text(mut vm, v)
     let text = try vm.text(shown)
-    try put(mut vm, this, at, "'{text}'")
+    try put(mut vm, this, at, DAY_KIND, text)
 }
 
 //@ com/mysql/cj/jdbc/ClientPreparedStatement.setTime(ILjava/sql/Time;)V
 pub fn set_time(vm: mut Vm, this: Ref, at: i32, v: Ref) ! Thrown {
     if v == NULL {
-        try put(mut vm, this, at, "NULL")
+        try put_null(mut vm, this, at)
         return
     }
     let zone = default_zone(mut vm)
@@ -823,31 +893,31 @@ pub fn set_stream_sized(vm: mut Vm, this: Ref, at: i32, from: Ref, len: i32) ! T
 //@ com/mysql/cj/jdbc/ClientPreparedStatement.setBlob(ILjava/io/InputStream;J)V
 pub fn set_stream_part(vm: mut Vm, this: Ref, at: i32, from: Ref, len: i64) ! Thrown {
     if from == NULL {
-        try put(mut vm, this, at, "NULL")
+        try put_null(mut vm, this, at)
         return
     }
     var bytes = try drain(mut vm, from)
     if len >= 0 and len < i64.wrap(bytes.len()) {
         bytes.truncate(usize.wrap(len))
     }
-    try put(mut vm, this, at, quoted_bytes(bytes.map(|b| u8.wrap(b))))
+    try put(mut vm, this, at, BLOB, quoted_bytes(bytes.map(|b| u8.wrap(b))))
 }
 
 //@ com/mysql/cj/jdbc/ClientPreparedStatement.setBlob(ILjava/sql/Blob;)V
 pub fn set_blob(vm: mut Vm, this: Ref, at: i32, v: Ref) ! Thrown {
     if v == NULL {
-        try put(mut vm, this, at, "NULL")
+        try put_null(mut vm, this, at)
         return
     }
     let bytes = try bytes_of(mut vm, v)
-    try put(mut vm, this, at, quoted_bytes(bytes))
+    try put(mut vm, this, at, BLOB, quoted_bytes(bytes))
 }
 
 //@ com/mysql/cj/jdbc/ClientPreparedStatement.setCharacterStream(ILjava/io/Reader;)V
 //@ com/mysql/cj/jdbc/ClientPreparedStatement.setClob(ILjava/io/Reader;)V
 pub fn set_reader(vm: mut Vm, this: Ref, at: i32, from: Ref) ! Thrown {
     if from == NULL {
-        try put(mut vm, this, at, "NULL")
+        try put_null(mut vm, this, at)
         return
     }
     let text = try read_text(mut vm, from)
@@ -868,7 +938,7 @@ pub fn set_scaled(vm: mut Vm, this: Ref, at: i32, v: Ref, _kind: i32, _scale: i3
 //@ com/mysql/cj/jdbc/ClientPreparedStatement.setObject(ILjava/lang/Object;)V
 pub fn set_object(vm: mut Vm, this: Ref, at: i32, v: Ref) ! Thrown {
     if v == NULL {
-        try put(mut vm, this, at, "NULL")
+        try put_null(mut vm, this, at)
         return
     }
     match vm.class_at(v) {
@@ -881,8 +951,15 @@ pub fn set_object(vm: mut Vm, this: Ref, at: i32, v: Ref) ! Thrown {
             try set_boolean(mut vm, this, at, b)
         },
         INTEGER | LONG | SHORT | BYTE | BIG_INTEGER => {
+            let kind = match vm.class_at(v) {
+                INTEGER => INT_KIND,
+                LONG => LONG_LONG,
+                SHORT => SHORT_KIND,
+                BYTE => TINY,
+                _ => DECIMAL_KIND,
+            }
             let text = try text_of(mut vm, v)
-            try put(mut vm, this, at, text)
+            try put(mut vm, this, at, kind, text)
         },
         DOUBLE => {
             let d = vm.peek_d(v, 0)
@@ -911,7 +988,12 @@ pub fn set_object(vm: mut Vm, this: Ref, at: i32, v: Ref) ! Thrown {
             let ways = ways_for(vm, try is_usable(mut vm, this))
             let text = trimmed(shown.replace("T", " "), ways.sends_fractions)
             // Java leaves the seconds out where there are none.
-            try put(mut vm, this, at, "'{text}'")
+            let kind = match vm.class_at(v) {
+                LOCAL_DATE => DAY_KIND,
+                LOCAL_TIME => CLOCK_KIND,
+                _ => MOMENT_KIND,
+            }
+            try put(mut vm, this, at, kind, text)
         },
         MYSQL_BLOB | SERIAL_BLOB => try set_blob(mut vm, this, at, v),
         MYSQL_CLOB | MYSQL_NCLOB | SERIAL_CLOB => {
