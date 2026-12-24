@@ -416,9 +416,12 @@ pub fn temp_path(start: String, end: String) -> String {
 /// Moves `new` over `target`, keeping what was there as `backup`, as vanilla's
 /// `Util.safeReplaceOrMoveFile` does: each step tried 10 times, with its lines, and if `new`
 /// can't be moved, `backup` moved back unless `no_rollback`. Whether it worked.
+///
+/// Vanilla's move works or it doesn't. Ours also syncs the folder, so it can fail once the file is moved. The next
+/// try goes on from there then, and leaves `backup` alone, as it's all there is of the file (CAL-3142).
 pub fn safe_replace(target: String, new: String, backup: String, no_rollback: bool, lines: mut List<Entry>) -> bool {
     if exists(target) {
-        let steps: List<Step> = [Step.Delete(backup.copy()), Step.Rename(target.copy(), backup.copy()), Step.Present(backup.copy())]
+        let steps: List<Step> = [Step.MakeRoom(backup.copy(), target.copy()), Step.Keep(target.copy(), backup.copy()), Step.Present(backup.copy())]
         if not with_retries("create backup {backup}", steps, mut lines) {
             return false
         }
@@ -442,6 +445,10 @@ enum Step {
     Delete(String)
     // `createRenamer`: `Files.move`, which doesn't replace what's there, though synced here (D188).
     Rename(String, String)
+    // `Delete` of the backup, the first, that the second is to become: only while the second is there.
+    MakeRoom(String, String)
+    // `Rename` of the first to its backup, which a try before may have done.
+    Keep(String, String)
     // `createFileCreatedCheck`: `Files.isRegularFile`.
     Present(String)
     // `createFileDeletedCheck`: not `Files.exists`.
@@ -453,6 +460,8 @@ fn describe(step: Step) -> String {
     return match step {
         Step.Delete(p) => "delete old {p}",
         Step.Rename(from, to) => "rename {from} to {to}",
+        Step.MakeRoom(p, _) => "delete old {p}",
+        Step.Keep(from, to) => "rename {from} to {to}",
         Step.Present(p) => "verify that {p} is present",
         Step.Deleted(p) => "verify that {p} is deleted",
     }
@@ -469,12 +478,16 @@ fn run(step: Step, lines: mut List<Entry>) -> bool {
             return true
         },
         Step.Rename(from, to) => {
+            // Where a try before moved it, it's moved to where it is: that only syncs the folder, which is all that's
+            // left to do (CAL-3142).
+            let start = if moved(from, to) { to.copy() } else { from.copy() }
             let refused: String? = match kind(to) {
-                ok(none) => match rename_synced(from, to) {
-                    ok => none,
-                    err(e) => some("{e}"),
+                ok(there) => if there != none and start != to { some("{to} is there") } else {
+                    match rename_synced(start, to) {
+                        ok => none,
+                        err(e) => some("{e}"),
+                    }
                 },
-                ok(_) => some("{to} is there"),
                 err(e) => some("{e}"),
             }
             if let why = refused {
@@ -482,8 +495,29 @@ fn run(step: Step, lines: mut List<Entry>) -> bool {
             }
             return refused == none
         },
+        Step.MakeRoom(p, from) => {
+            match kind(from) {
+                ok(some(_)) => return run(Step.Delete(p.copy()), mut lines),
+                ok(none) => return true,
+                // Where that can't be told, `p` may be all there is.
+                err(_) => {
+                    lines.push(Entry.warn("Failed to delete"))
+                    return false
+                },
+            }
+        },
+        // The next move syncs the folder.
+        Step.Keep(from, to) => return moved(from, to) or run(Step.Rename(from.copy(), to.copy()), mut lines),
         Step.Present(p) => return is_file(p),
         Step.Deleted(p) => return not exists(p),
+    }
+}
+
+// Whether a try before moved `from` to `to`, and failed after that: only the sync of the folder can.
+fn moved(from: String, to: String) -> bool {
+    return match kind(from) {
+        ok(none) => is_file(to),
+        _ => false,
     }
 }
 
