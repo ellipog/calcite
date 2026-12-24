@@ -323,7 +323,7 @@ Retorna 0 se a operação for bem-sucedida.
 
 ## world_snapshot
 
-Descarrega um mundo Anvil dinâmico vazio com uma gravação durável e substitui seu único snapshot fora do tick. Repita a chamada após `pending`. Reabra o mundo pelo nome após a conclusão. Retorna `unsupported` enquanto `rescue-journal` estiver ativado, que é o padrão.
+Descarrega um mundo Anvil dinâmico vazio com uma gravação durável e substitui seu único snapshot fora do tick. Repita a chamada após `pending`. Reabra o mundo pelo nome após a conclusão.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
@@ -341,7 +341,7 @@ Retorna 0 se a operação for bem-sucedida.
 
 ## world_rollback
 
-Descarrega um mundo Anvil dinâmico vazio e restaura seu snapshot fora do tick. Repita a chamada após `pending`. Reabra o mundo pelo nome após a conclusão. Retorna `unsupported` enquanto `rescue-journal` estiver ativado, que é o padrão.
+Descarrega um mundo Anvil dinâmico vazio e restaura seu snapshot fora do tick. Repita a chamada após `pending`. Reabra o mundo pelo nome após a conclusão. Após `io_error`, os arquivos do mundo continuam como estavam.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
@@ -359,7 +359,7 @@ Retorna 0 se a operação for bem-sucedida.
 
 ## world_delete
 
-Descarrega e exclui um mundo Anvil dinâmico vazio e seu snapshot fora do tick. Repita a chamada após `pending`. O modelo não é alterado. Retorna `unsupported` enquanto `rescue-journal` estiver ativado, que é o padrão.
+Descarrega e exclui um mundo Anvil dinâmico vazio e seu snapshot fora do tick. Repita a chamada após `pending`. O modelo não é alterado. Após `io_error`, os arquivos do mundo continuam como estavam.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
