@@ -26,7 +26,7 @@ import server.chunk_jobs.{Ask, ChunkContext, ChunkGate, HandedChunk, Whole}
 import server.entity_io.{Ask as EntityAsk, EntityGate}
 import server.i18n.{Locale, StoreEvent}
 import server.log.{Entry, Look}
-import server.saving.{SETTLE_NANOS, Save, Saving, StoreReaders}
+import server.saving.{SAVER_FLUSH_TRIM_INTERVAL_NANOS, SAVER_IDLE_NANOS, SETTLE_NANOS, Save, Saving, StoreReaders}
 import std.fs.{copy_dir_all, make_dir_all, read, remove_dir_all, remove_file, rename, temp_dir, walk, write}
 import std.net.{Net}
 import std.thread
@@ -102,8 +102,9 @@ struct Disk {
     refuses: List<String> = List<String>()
     // The next saves it takes though it says it doesn't.
     lies: u32 = 0
-    // The call that faults the instance, once.
+    // The call that faults the instance, and how many instances in a row.
     faults: String? = none
+    fault_times: u32 = 1
     // How long each call takes.
     slow_ns: u64 = 0
     // Whether an instance that faults takes with it what no flush had.
@@ -148,11 +149,22 @@ impl Provider {
         return found
     }
 
-    /// Has the next call `what`, as `Disk.refuses` names it, fault the instance.
-    pub fn fault(self, what: str) {
+    /// Has the next call `what`, as `Disk.refuses` names it, fault the instance, and as many in a row as
+    /// `times` says.
+    pub fn fault(self, what: String, times: u32 = 1) {
         var (disk, put) = self.take()
-        disk.faults = some(String(what))
+        disk.faults = some(what.copy())
+        disk.fault_times = times
         put.send(disk)
+    }
+
+    /// Whether the call `fault` was told of came, as many times.
+    pub fn faulted(self) -> bool {
+        let (disk, back) = self.take()
+        var put = back
+        let came = disk.faults == none
+        put.send(disk)
+        return came
     }
 
     /// Has each instance that faults take with it what no flush had, as one that keeps its saves in
@@ -299,7 +311,8 @@ impl MemoryInstance {
         disk.calls.push(whole.copy())
         let refused = disk.refuses.contains(String(what)) or disk.refuses.contains(whole)
         if disk.faults == some(whole.copy()) {
-            disk.faults = none
+            disk.fault_times -= 1
+            if disk.fault_times == 0 { disk.faults = none }
             if disk.forgets {
                 disk.nbt = disk.flushed.copy()
                 disk.sections = disk.flushed_sections.copy()
@@ -1461,9 +1474,11 @@ struct Server {
     stores: DimensionStores
     tick: u64
     net: Net
+    // Told of each trim of the saver's memory.
+    trimmed: Receiver<u32>
 }
 
-fn open_server(dir: String, name: String, limit: u64 = 1 << 20, own_journal: bool = false, by_section: bool = false, retry: u64 = RETRY, dimension: str = DIMENSION, packed: u64 = PACKED_LIMIT) -> Server {
+fn open_server(dir: String, name: String, limit: u64 = 1 << 20, own_journal: bool = false, by_section: bool = false, retry: u64 = RETRY, dimension: str = DIMENSION, packed: u64 = PACKED_LIMIT, idle: u64 = SAVER_IDLE_NANOS) -> Server {
     let case = "{dir}/{name}"
     new_world(case)
     let folder = "{case}/world"
@@ -1484,10 +1499,11 @@ fn open_server(dir: String, name: String, limit: u64 = 1 << 20, own_journal: boo
     }
     check(stores.open_provider(mut lines) == none and lines.is_empty(), "{name}: the provider opens: {lines}")
     let net = Net.new()!
-    var saving = Saving.start(PlayerFiles { folder: "{folder}/players/data" }, folder.copy(), net.waker()!)
+    let trimmed = Receiver<u32>()
+    var saving = Saving.start_with_idle_trim(PlayerFiles { folder: "{folder}/players/data" }, folder.copy(), net.waker()!, true, idle, some(trimmed.sender()), SAVER_FLUSH_TRIM_INTERVAL_NANOS, none)
     saving.open_journal_with(setup_of(case, "journal", false), some(source))
     saving.provider(String(dimension), if own_journal { stores.checkpoint()! } else { stores.shared_checkpoint()! })
-    return Server { case: case, provider: provider, id: id, saving: saving, playback: playback, owners: owners, stores: stores, tick: 0, net: net }
+    return Server { case: case, provider: provider, id: id, saving: saving, playback: playback, owners: owners, stores: stores, tick: 0, net: net, trimmed: trimmed }
 }
 
 impl Server {
@@ -1886,6 +1902,91 @@ fn saver_turns_away_past_that(dir: String) {
     check(s.saving.flush_status() == (true, true) and s.all_written(), "a flush isn't done once each was saved again")
     for x in gone { check(s.has(x, "again"), "{x} isn't the provider's") }
     check(s.stores.drain_rest().is_empty(), "the store didn't close")
+}
+
+// The provider refuses for longer than the saver waits before it lets go of unused memory, and nothing is
+// handed over meanwhile, as while the server is paused. The memory is let go of all the same, and once
+// the provider takes saves again it gets them all.
+fn saver_notices_a_provider_that_is_back(dir: String) {
+    let size = u64(nbt_of(at(1), "first").len())
+    // Longer than it takes to look at the saves that wait.
+    var s = open_server(dir, "saver-back", limit: size * 2, idle: 1200000000)
+    s.provider.refuse(["save"])
+    var lines = List<Entry>()
+    for x in 1i32..14 { lines.extend(s.batch(x, "first")) }
+    // One that came before the last batch doesn't count.
+    while s.trimmed.next() != none {}
+    check(unsafe { s.trimmed.wait_for(60000000000) } != none, "the saver keeps unused memory while saves wait")
+    unsafe { thread.sleep(1500000000) }
+    check(not s.has(13, "first"), "the provider has what it refused")
+    s.provider.refuse([])
+    let began = unsafe { Instant.now() }
+    for x in 1i32..14 {
+        while not s.has(x, "first") {
+            check(unsafe { Instant.now() }.secs_since(began) < 60.0, "nobody notices that the provider is back, which never gets {x}: {lines}")
+            unsafe { thread.sleep(RETRY) }
+        }
+    }
+    s.saving.begin_flush()
+    check(s.saving.flush_status() == (true, true) and s.all_written(), "a flush isn't done once the provider has them all")
+    check(s.stores.drain_rest().is_empty(), "the store didn't close")
+}
+
+// A save waits in memory and a newer one of its record is turned away. Once the provider has the older one,
+// a flush still says no, till the record is saved again.
+fn saver_misses_the_newest(dir: String) {
+    let size = u64(nbt_of(at(1), "one").len())
+    var s = open_server(dir, "saver-newest", limit: size * 2, packed: 0)
+    s.provider.refuse(["save"])
+    var lines = List<Entry>()
+    for (x, name) in [(1i32, "one"), (2, "one"), (1, "two")] { lines.extend(s.batch(x, String(name))) }
+    check(events(lines) == [String("refused"), String("in memory")], "with room left the saver logs {lines}")
+    lines.extend(s.batch(1, "larger than all there's room for, {size} and {size} more: {"x".repeat(usize.wrap(size * 2))}"))
+    check(events(lines) == [String("refused"), String("in memory"), String("no room")], "with no room left the saver logs {lines}")
+    s.provider.refuse([])
+    let began = unsafe { Instant.now() }
+    while not s.has(1, "two") {
+        check(unsafe { Instant.now() }.secs_since(began) < 60.0, "the provider never gets the one that waited: {lines}")
+        unsafe { thread.sleep(RETRY) }
+    }
+    for _ in 0..2 {
+        s.saving.begin_flush()
+        check(s.saving.flush_status() == (true, false) and not s.all_written(), "a flush says it's done though the newest save was turned away")
+    }
+    _ = s.batch(1, "four")
+    s.saving.begin_flush()
+    check(s.saving.flush_status() == (true, true) and s.all_written() and s.has(1, "four"), "a flush isn't done once the record was saved again")
+    check(s.stores.drain_rest().is_empty(), "the store didn't close")
+}
+
+// A save that waited in memory fails as the provider's instance ends while it's asked, and so does the one in
+// its place. It's still in memory for the next, and once that has it, nothing is missing.
+fn saver_tries_one_from_memory_again(dir: String) {
+    var s = open_server(dir, "saver-from-memory")
+    let began = unsafe { Instant.now() }
+    // Once the journal has failed, the next save goes in memory with nothing read of its record, unless the
+    // journal is tried again just then.
+    for x in 2i32..8 {
+        s.saving.fail_journal_syncs(ALWAYS)
+        var lines = s.batch(1, "{x}")
+        lines.extend(s.batch(x, "one"))
+        s.provider.fault("read {x}", 2)
+        s.saving.fail_journal_syncs(0)
+        loop {
+            s.saving.begin_flush()
+            let status = s.saving.flush_status()
+            lines.extend(s.done())
+            if status == (true, true) { break }
+            check(unsafe { Instant.now() }.secs_since(began) < 60.0, "a flush says {status} for good: {lines}")
+            unsafe { thread.sleep(RETRY) }
+        }
+        check(s.all_written() and s.has(x, "one"), "the provider doesn't have what waited: {lines}")
+        if lines.any(|e| e.message.starts_with("Failed to save ")) {
+            check(s.stores.drain_rest().is_empty(), "the store didn't close")
+            return
+        }
+    }
+    panic("storage_refused: no save from memory failed")
 }
 
 // As `stuck_past_the_limit`, in the saver's journal: each batch takes what may go in it.
@@ -2465,6 +2566,39 @@ fn saver_tells_older_half_made_chunks(dir: String) {
     check(s.stores.drain_rest().is_empty(), "the store didn't close")
 }
 
+// The older of two waits in memory, and fails as the provider's instance ends while it's asked, as does the
+// one in its place. Once it's saved from there after all, the chunk still isn't.
+fn saver_tells_older_after_a_fault(dir: String) {
+    let context = chunk_context()
+    let whole = Whole { chunk: Shared(Chunk.new(context.table, -64, 24, context.format.plains)), rest: PackedRest.of(ChunkRest.empty(24)), light_on: false }
+    let half = some(nbt_of(at(2), "half"))
+    // Where the journal is tried again before the fault is set, the record is read before it too.
+    for round in 0..6 {
+        var s = open_server(dir, "saver-half-fault-{round}")
+        var asks = Receiver<Ask>()
+        var saver = s.saving.chunks_of(String(DIMENSION), ChunkGate.of(asks.sender()))
+        s.saving.fail_journal_syncs(ALWAYS)
+        _ = s.batch(1, "beside")
+        saver.take_chunks([half_made(2, 1, "half")], true)
+        check(answered(mut asks, 1, "in memory alone") == [String("2 1 saved")], "one that's in memory alone isn't saved")
+        s.tick += 1
+        s.saving.tick = s.tick
+        s.saving.snapshot(s.tick, [Save.Chunk(String("dimensions/minecraft/overworld/region"), at(2), some(whole.copy()))], batch_seq: s.tick)
+        _ = s.done()
+        s.provider.fault("read 2", 2)
+        s.saving.fail_journal_syncs(0)
+        let began = unsafe { Instant.now() }
+        while s.provider.has(RecordKind.Chunk, 2) != half {
+            check(unsafe { Instant.now() }.secs_since(began) < 60.0, "the provider never gets the older of two")
+            unsafe { thread.sleep(RETRY) }
+        }
+        for _ in 0..2 { check(not s.all_written(), "everything is said to be written though only the older of two is, after a fault") }
+        check(s.stores.drain_rest().is_empty(), "the store didn't close")
+        if s.provider.faulted() { return }
+    }
+    panic("storage_refused: no save from memory failed")
+}
+
 // While the provider refuses for long, half-made chunks take half the room there is, in the journal
 // and in memory, so there's some for what's saved of play: they can be made again.
 fn saver_keeps_room_for_play(dir: String) {
@@ -2550,6 +2684,9 @@ pub fn main() {
     saver_past_the_limit(dir)
     saver_hands_over_what_had_no_room(dir)
     saver_turns_away_past_that(dir)
+    saver_notices_a_provider_that_is_back(dir)
+    saver_misses_the_newest(dir)
+    saver_tries_one_from_memory_again(dir)
     saver_goes_past_the_stuck(dir)
     saver_waits_for_the_journal(dir)
     saver_tells_what_reads(dir)
@@ -2563,6 +2700,7 @@ pub fn main() {
     saver_lets_go_of_a_half_made_chunk(dir)
     saver_keeps_the_finished_chunk(dir)
     saver_tells_older_half_made_chunks(dir)
+    saver_tells_older_after_a_fault(dir)
     saver_keeps_room_for_play(dir)
     remove_dir_all(dir)!
     println("ok")
