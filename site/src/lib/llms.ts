@@ -49,7 +49,7 @@ function text(doc: Doc, links: Record<string, string>): string {
 
 export function llmsFull(): string {
 	const links = routes();
-	return [head(), ...groups().flatMap((g) => g.pages.map((p) => text(p, links)))].join('\n');
+	return [head(), ...[guideIndex(), ...groups().flatMap((g) => g.pages)].map((p) => text(p, links))].join('\n');
 }
 
 /** Plain text that a cache keeps for an hour, as the pages it's made from change with a deploy. */
