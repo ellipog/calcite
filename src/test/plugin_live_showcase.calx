@@ -1,0 +1,147 @@
+/// The live showcase sample (CAL-2676), built from its folder and used by a player: gauges side by
+/// side turn together, a comparator reads them, they count down, and what one shows is kept with
+/// its chunk.
+module test.plugin_live_showcase
+
+import plugin.bundle.{native_ext}
+import plugin.loader.{Notice}
+import plugin.notices.{why}
+import protocol.play.{ServerboundUseItemOn}
+import protocol.state.{State}
+import server.i18n.{Locale}
+import std.env.{variable}
+import std.fs.{copy_dir_all, make_dir_all, read, remove_dir_all, temp_dir, write}
+import std.path.{join}
+import std.process.{Command, which}
+import std.time.{Instant}
+import test.support.hostile.{Rig, answer, packet, stopped}
+import test.support.live_probe.{joined, lines, probe_server}
+import test.support.plugin_fixture.{run_child}
+import world.pos.{BlockPos}
+
+const ID: str = "live_showcase"
+const SAMPLE: str = "plugins/samples/live_showcase"
+
+// A new folder with the sample in its `plugins`, prebuilt or built here. None where it was only to
+// be built for other workers.
+fn fixture() -> String? {
+    let dir = temp_dir()!
+    let plugins = join(dir.copy(), "plugins")
+    if let root = variable("CALCITE_LIVE_INSTANCE_FIXTURES") {
+        copy_dir_all(join(root, String("showcase")), plugins.copy())!
+    } else {
+        let calx = variable("CALX") ?? which("calx") else panic("building the live showcase needs calx")
+        make_dir_all(plugins.copy())!
+        write(join(plugins.copy(), "{ID}.toml"), read("{SAMPLE}/{ID}.toml")!)!
+        copy_dir_all("{SAMPLE}/data", join(plugins.copy(), "{ID}/data"))!
+        let args: List<String> = ["build", "--plugin", "{ID}.calx", "-o", join(plugins.copy(), "{ID}.{native_ext()}")]
+        let built = Command.new(calx).args(args).dir(String(SAMPLE)).env_remove("CALX_CC").env_remove("STACK_REAL_CLANG").env_remove("STACK_HOOK_OBJ").env_remove("STACK_REPORT_DIR").output()!
+        assert(built.status.success(), "{built.text()}{built.error_text()}")
+    }
+    let root = variable("CALCITE_BUILD_LIVE_INSTANCE_FIXTURES") else return some(dir)
+    make_dir_all(root.copy())!
+    copy_dir_all(plugins, join(root, String("showcase")))!
+    remove_dir_all(dir)!
+    return none
+}
+
+fn says(rig: mut Rig, command: str, want: str) {
+    let got = answer(mut rig, String(command))
+    assert(got.contains(want), "{command}: {got}, not {want}; the plugin said [{lines(mut rig).join("; ")}]")
+}
+
+fn uses(rig: mut Rig, client: usize, x: i32, y: i32, z: i32, sequence: i32) {
+    rig.accept_pending(client)
+    rig.send(client, packet(ServerboundUseItemOn { hand: 0, pos: BlockPos { x: x, y: y, z: z }, direction: 1, cursor_x: 0.5f32, cursor_y: 1.0f32, cursor_z: 0.5f32, inside: false, border: false, sequence: sequence }, State.Play))
+    rig.tick_n(1)
+}
+
+// Reloads the plugin, and waits for its new version to be in place.
+fn reloads(rig: mut Rig) {
+    rig.console("plugin reload {ID}")
+    let began = unsafe { Instant.now() }
+    loop {
+        rig.tick_n(1)
+        let d = mut rig.server.driver.value else panic("no plugins")
+        for n in d.host.take_notices() {
+            match n {
+                Notice.Reloaded(_, _, _, _, _) => return,
+                Notice.NotReloaded(_, _, problem) => panic("not reloaded: {why(problem, Locale.En)}"),
+                Notice.Log(_, _, line) => panic("the plugin said {line}"),
+                _ => {},
+            }
+        }
+        assert(unsafe { Instant.now() }.secs_since(began) < 120.0, "the reload took too long")
+    }
+}
+
+pub fn main() {
+    let dir = variable("CALCITE_LIVE_SHOWCASE") else {
+        let built = fixture() else return
+        run_child("plugin_live_showcase", "CALCITE_LIVE_SHOWCASE", built)
+        println("ok")
+        return
+    }
+    var rig = probe_server(dir, ID)
+    let steve = joined(mut rig, "Steve")
+
+    // Two side by side and one on top of them, with a comparator, and one further off.
+    rig.console("setblock 2 -59 0 {ID}:gauge")
+    rig.console("setblock 3 -59 0 {ID}:gauge")
+    rig.console("setblock 3 -58 0 {ID}:gauge")
+    rig.console(String("setblock 4 -60 0 minecraft:stone"))
+    rig.console(String("setblock 4 -59 0 minecraft:comparator[facing=west]"))
+    rig.console("setblock 8 -59 0 {ID}:gauge")
+    for n in 1..5 { uses(mut rig, steve, 2, -59, 0, n) }
+    says(mut rig, "execute if block 3 -58 0 live_showcase:gauge[lit=true]", "passed")
+    says(mut rig, "execute if block 8 -59 0 live_showcase:gauge[lit=false]", "passed")
+    // One tick of the countdown may have come between.
+    let shown = answer(mut rig, String("data get block 3 -58 0 value"))
+    assert(shown.ends_with(": 4") or shown.ends_with(": 3"), "turned four times: {shown}")
+    rig.tick_n(3)
+    let read_by = answer(mut rig, String("data get block 4 -59 0 OutputSignal"))
+    assert(read_by.ends_with(": 4") or read_by.ends_with(": 3"), "the comparator: {read_by}")
+
+    // They count down to nothing, and go out.
+    rig.tick_n(100)
+    says(mut rig, "data get block 3 -59 0 value", ": 0")
+    says(mut rig, "execute if block 2 -59 0 live_showcase:gauge[lit=false]", "passed")
+
+    // What a command puts into one counts, and one that's placed beside it takes it over.
+    rig.console(String("tick freeze"))
+    rig.console(String("data merge block 8 -59 0 \{value: 9\}"))
+    says(mut rig, "execute if block 8 -59 0 live_showcase:gauge[lit=true]", "passed")
+    rig.console("setblock 9 -59 0 {ID}:gauge")
+    says(mut rig, "data get block 9 -59 0 value", ": 9")
+    rig.console(String("tick unfreeze"))
+
+    // A reload keeps what only the instance knew, as it's told to save first; and the new one
+    // counts on from there.
+    rig.console(String("tick freeze"))
+    for n in 5..8 { uses(mut rig, steve, 2, -59, 0, n) }
+    reloads(mut rig)
+    says(mut rig, "data get block 3 -58 0 value", ": 3")
+    uses(mut rig, steve, 2, -59, 0, 8)
+    says(mut rig, "data get block 3 -58 0 value", ": 4")
+    rig.console(String("tick unfreeze"))
+
+    // Broken, it drops itself.
+    rig.console(String("setblock 9 -59 0 minecraft:air destroy"))
+    says(mut rig, "execute as @e[type=item] run data get entity @s Item.id", "live_showcase:gauge")
+
+    // Unloaded and loaded again, it still has its number.
+    rig.console(String("forceload add 200 200"))
+    rig.tick_n(40)
+    rig.console("setblock 200 80 200 {ID}:gauge\{value: 15\}")
+    says(mut rig, "data get block 200 80 200 value", ": 15")
+    rig.console(String("forceload remove 200 200"))
+    rig.tick_n(100)
+    says(mut rig, "data get block 200 80 200 value", "not loaded")
+    rig.console(String("forceload add 200 200"))
+    rig.tick_n(10)
+    let kept = answer(mut rig, String("data get block 200 80 200 value"))
+    assert(not kept.ends_with(": 0") and kept.contains("has the following block data"), "loaded again: {kept}")
+    let said = lines(mut rig)
+    assert(said.is_empty(), "the plugin said [{said.join("; ")}]")
+    stopped(mut rig)
+}

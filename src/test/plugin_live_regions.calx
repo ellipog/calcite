@@ -1,0 +1,189 @@
+/// Checks a live instance on a server that shares a world's work between cores, `parallel-regions`,
+/// with players in two regions (CAL-2676): random ticks of its block, mobs that spawn on its blocks and
+/// not in the boxes it gave some of them, and snow that comes to lie on them, in both regions. One
+/// plugin's block hears of random ticks, which keeps those, rain and snow on the server's thread. The
+/// other's hears of nothing, so the workers have them.
+module test.plugin_live_regions
+
+import std.env.{variable}
+import std.fs.{read_text, remove_dir_all, write_text}
+import std.path.{join}
+import std.pool.{set_workers}
+import test.support.hostile.{stopped}
+import test.support.live_probe.{joined, lines, probe, probe_server, step}
+import test.support.plugin_fixture.{case_workers, live_fixture, run_child_on}
+
+const ID: str = "probe"
+
+const APART: i32 = 1024
+
+const IMPORTS: str = "AbiError, BLOCK_CALLBACK_RANDOM_TICK, BLOCK_UPDATE_NEIGHBORS, BlockTickCall, Entity, LIVE_CALL_ENTITY_LOAD, LIVE_WATCH_COME, LiveEntityCall, REGISTRY_BLOCK, REGISTRY_ENTITY_TYPE"
+
+const CODE: str = #"
+import std.bytes.{put_f32_le}
+
+struct Site {
+    x: i32
+    ticks: i32 = 0
+    // The mobs that came, those of them on a block of its own, and those in the boxes of a tall one.
+    mobs: i32 = 0
+    on: i32 = 0
+    within: i32 = 0
+}
+
+struct Probe {
+    sites: List<Site> = [Site { x: 0 }, Site { x: 1024 }]
+}
+
+fn register(ctx: GlobalCtx) ! AbiError {
+    _ = try ctx.registry_register(REGISTRY_BLOCK, "stand", nbt("\{template:'minecraft:stone',own_shape:1b\}"))
+    _ = try ctx.registry_register(REGISTRY_BLOCK, "grower", nbt("\{template:'minecraft:stone'GROWS\}"))
+}
+
+// Whether the block at `x`, `z` from a site's middle is one of the rows two blocks tall.
+fn tall(x: i32, z: i32) -> bool {
+    return x & 3 == 0 and z >= 26 and z < 64
+}
+
+// The site the place `x` is in.
+fn near(x: f64) -> usize {
+    return if x < 512.0 { 0 } else { 1 }
+}
+
+impl Probe {
+    fn other(mut self, ctx: LiveCtx, what: u32, input: List<u8>) -> bool ! AbiError {
+        if what == 1000 and u32_le(input, 0) == BLOCK_CALLBACK_RANDOM_TICK {
+            let c = BlockTickCall.read(input, 4)
+            self.sites[near(f64(c.x))].ticks += 1
+            let stand = try ctx.block_state_resolve(String("probe:stand"))
+            _ = try ctx.live_block_set(World { raw: c.world }, c.x, c.y, c.z, stand, BLOCK_UPDATE_NEIGHBORS)
+        } else if what == LIVE_CALL_ENTITY_LOAD {
+            let c = LiveEntityCall.read(input, 0)
+            let e = try ctx.live_entity(Entity { raw: c.entity })
+            let k = near(e.x)
+            let (x, z) = (i32.saturate(e.x.floor()), i32.saturate(e.z.floor()))
+            self.sites[k].mobs += 1
+            let under = try ctx.live_block_get(World { raw: c.world }, x, -61, z)
+            if under == try ctx.block_state_resolve(String("probe:stand")) {
+                self.sites[k].on += 1
+                if tall(x, z) and e.y < -59.0 { self.sites[k].within += 1 }
+            }
+        }
+        return false
+    }
+
+    fn step(self, ctx: LiveCtx, n: i32, world: World, _player: Player) ! AbiError {
+        if n == 0 {
+            for kind in ["zombie", "zombie_villager", "skeleton", "stray", "creeper", "spider", "witch", "enderman", "slime"] {
+                try ctx.live_entity_watch(try ctx.id_resolve(REGISTRY_ENTITY_TYPE, String(kind)), LIVE_WATCH_COME)
+            }
+            var boxes = List<u8>()
+            for v in [0.0f32, 0.0f32, 0.0f32, 16.0f32, 32.0f32, 16.0f32] { put_f32_le(mut boxes, v) }
+            var put = 0
+            for site in self.sites {
+                for z in 26..64 {
+                    for x in -64..64 {
+                        if tall(x, z) {
+                            try ctx.live_block_boxes(world, site.x + x, -61, z, boxes, true)
+                            put += 1
+                        }
+                    }
+                }
+            }
+            say(ctx, "{put} tall")
+        } else if n == 1 {
+            let air = try ctx.block_state_resolve(String("minecraft:air"))
+            let stand = try ctx.block_state_resolve(String("probe:stand"))
+            for site in self.sites {
+                var snow = 0
+                var grown = 0
+                for z in -24..64 {
+                    for x in -64..64 {
+                        let over = try ctx.live_block_get(world, site.x + x, -60, z)
+                        if over != air and try ctx.live_block_get(world, site.x + x, -61, z) == stand { snow += 1 }
+                    }
+                }
+                for z in -32..-24 {
+                    for x in -8..8 {
+                        if try ctx.live_block_get(world, site.x + x, -61, z) == stand { grown += 1 }
+                    }
+                }
+                say(ctx, "{site.ticks} {grown} {snow} {site.mobs} {site.on} {site.within}")
+            }
+        }
+    }
+}
+"#
+
+fn scene(dir: String, hears: bool) {
+    let threads = case_workers()
+    set_workers(threads)
+    var rig = probe_server(dir.copy(), ID)
+    assert(rig.server.use_parallel_regions(true), "it's off")
+    let west = joined(mut rig, "West")
+    let east = joined(mut rig, "East")
+    rig.server.seed_entities(26760)
+    rig.server.reseed_levels(0, 2676)
+    rig.console("tp East {APART + 2} -60 3")
+    rig.accept_pending(east)
+    for c in ["gamerule random_tick_speed 0", "gamerule advance_time false", "gamerule advance_weather false", "time set midnight", "weather rain"] { rig.console(String(c)) }
+    rig.tick_n(20)
+    assert(rig.server.chunk_owner_for_test(0, 0, 0) != rig.server.chunk_owner_for_test(0, APART >> 4, 0), "one region")
+    for x in [0, APART] {
+        for c in [
+            "fill {x - 64} -61 -24 {x + 63} -61 63 probe:stand",
+            "fill {x - 8} -61 -32 {x + 7} -61 -25 probe:grower",
+            "fillbiome {x - 32} -64 24 {x + 31} -56 47 minecraft:snowy_plains",
+        ] {
+            rig.server.rcon(c)
+            let said = rig.server.rcon_reply()
+            assert(said.contains("filled") or said.contains("set between"), "{c}: {said}")
+        }
+        // Grass under each player, which they click for the steps.
+        rig.console("fill {x - 4} -61 -4 {x + 8} -61 8 grass_block")
+    }
+    var got = step(mut rig, west, 0)
+    assert(got == ["2432 tall"], got.join("; "))
+    rig.console("gamerule spawn_mobs true")
+    rig.console("gamerule random_tick_speed 300")
+    rig.tick_n(200)
+    let (border, _, _) = rig.server.weather_border_for_test(0)
+    println("{rig.server.spawn_region_count_for_test(0)} regions, workers spawned mobs {rig.server.shares_mob_facts()}, {border} chunks at borders")
+    assert(rig.server.spawn_region_count_for_test(0) > 1 and rig.server.shares_mob_facts(), "no region's mobs spawned on a worker")
+    assert((border > 0) == not hears, "{border} chunks' random ticks and snow went to workers")
+    rig.console("gamerule spawn_mobs false")
+    rig.console("gamerule random_tick_speed 0")
+    rig.tick_n(2)
+    got = lines(mut rig)
+    assert(got.is_empty(), got.join("; "))
+    got = step(mut rig, west, 1)
+    assert(got.len() == 2, got.join("; "))
+    for line in got {
+        let n = line.split(" ").map(|p| i32.parse(p) ?? panic(line.copy()))
+        // All but a few of the 128 ticked, once each, as the first tick makes it another block.
+        let ticked = n[0] == n[1] and (if hears { n[0] > 100 } else { n[0] == 0 })
+        assert(ticked and n[2] > 50 and n[4] > 3 and n[3] > n[4] and n[5] == 0, "{threads} threads, told {hears}: ticks, grown, snow, mobs, on its blocks, in a tall one: {got.join("; ")}")
+    }
+    println("{threads} threads, told {hears}: {got.join("; ")}")
+    write_text(join(dir, "{threads}.txt"), got.join("\n"))!
+    stopped(mut rig)
+}
+
+pub fn main() {
+    for hears in [true, false] {
+        if let dir = variable("CALCITE_LIVE_REGIONS_{hears}") {
+            scene(dir, hears)
+            return
+        }
+    }
+    for hears in [true, false] {
+        let code = probe(IMPORTS, CODE).replace("GROWS", if hears { ",callbacks:['random_tick']" } else { "" })
+        let built = live_fixture(if hears { "regions" } else { "regions_quiet" }, ID, code, "\"live\", \"registries\", \"modded_clients\"") else continue
+        for threads in [1usize, 4] {
+            run_child_on("plugin_live_regions", if hears { "CALCITE_LIVE_REGIONS_true" } else { "CALCITE_LIVE_REGIONS_false" }, built.copy(), threads, true)
+        }
+        assert(read_text(join(built.copy(), "1.txt"))! == read_text(join(built.copy(), "4.txt"))!, "not the same on 1 and 4 threads")
+        remove_dir_all(built)!
+    }
+    println("ok")
+}

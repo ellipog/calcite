@@ -82,4 +82,6 @@ pub fn show(ctx: RegionCtx, m: Tip) ! AbiError {
 
 插件卸载时，其任务以及发往它和来自它的消息都会被丢弃。
 
+在带有 [live 实例](live-instance.md#later)的插件中，任务和消息能看到它的内存，但不能使用 `live_*` 函数。
+
 参考文档（英文）：[task](../../../../../docs/plugins/api/task.md)、[message](../../../../../docs/plugins/api/message.md)。

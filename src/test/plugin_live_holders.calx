@@ -1,0 +1,425 @@
+/// Checks a plugin's blocks as containers for the game's hoppers, hopper minecarts, droppers and
+/// crafters, the calls its live instance gets for data put into its block entities and for payloads,
+/// and that it's told once of each chunk with block entities of its own that comes and goes, also
+/// after a restart, beside another plugin with its own, and where a call sends away what holds the
+/// chunk (CAL-2676).
+module test.plugin_live_holders
+
+import plugin.loader.{PluginHost, Settings}
+import protocol.common.{ServerboundCustomPayload}
+import resources.identifier.{Identifier}
+import protocol.state.{State}
+import std.env.{variable}
+import std.fs.{is_file, write_text}
+import std.path.{join}
+import std.time.{Instant}
+import test.support.hostile.{Rig, load_vanilla_data, packet, stopped}
+import test.support.live_probe.{joined, lines, plugin_server, probe, probe_server, step, went}
+import test.support.plugin_fixture.{live_fixture, run_child}
+
+const ID: str = "probe"
+
+const IMPORTS: str = "AbiError, LIVE_CALL_BLOCK_ENTITY_DATA, LIVE_CALL_BLOCK_ENTITY_READ, LIVE_CALL_CHUNK_LOAD, LIVE_CALL_CHUNK_UNLOAD, LIVE_CALL_CONTAINER_FITS, LIVE_CALL_CONTAINER_MAY, LIVE_CALL_CONTAINER_READ, LIVE_CALL_CONTAINER_SET, LIVE_CALL_PAYLOAD, LIVE_EXPLOSION_NONE, LIVE_PLACE_TELEPORT, Location, REGISTRY_BLOCK, REGISTRY_BLOCK_ENTITY_TYPE, REGISTRY_ITEM, Vec3"
+
+// A vault, whose three slots are the same wherever one stands: dirt doesn't go into the first, the
+// last only gives, and step 1 shuts it. From step 3 on it says for all its slots at once what goes in.
+const CODE: str = #"
+struct Probe {
+    slots: List<List<u8>> = [[], [], []]
+    shut: bool = false
+    fits: bool = false
+    // Leaves out the slots with no room, which is all of them, and says when it's read.
+    room: bool = false
+    reads: i32 = 0
+    // Who's sent home as the next chunk loads, and whether the twin's crate there is taken away.
+    away: Player? = none
+    clears: bool = false
+}
+
+fn register(ctx: GlobalCtx) ! AbiError {
+    _ = try ctx.registry_register(REGISTRY_BLOCK_ENTITY_TYPE, "vault", nbt("\{blocks:['probe:vault']\}"))
+    _ = try ctx.registry_register(REGISTRY_BLOCK, "vault", nbt("\{template:'minecraft:stone',block_entity:'probe:vault',container:1b,collision:[]\}"))
+}
+
+// A blast high over x, z that breaks nothing and reaches chunks that aren't loaded.
+fn blast(ctx: LiveCtx, world: World, x: i32, z: i32) ! AbiError {
+    try ctx.live_explode(world, Vec3 { x: f64(x), y: 220.0, z: f64(z) }, 40.0f32, false, LIVE_EXPLOSION_NONE, none, "")
+    say(ctx, "blast")
+}
+
+fn put_sized(one: List<u8>, out: mut List<u8>) {
+    put_u32_le(mut out, u32.wrap(one.len()))
+    out.extend(one)
+}
+
+impl Probe {
+    fn other(mut self, ctx: LiveCtx, what: u32, input: List<u8>) -> bool ! AbiError {
+        if what == LIVE_CALL_CONTAINER_READ {
+            if self.shut { return false }
+            if self.room { say(ctx, "all read") }
+            var out = List<u8>()
+            out.push(1)
+            for i in 0..3usize {
+                put_u32_le(mut out, u32.wrap(i))
+                put_sized(self.slots[i], mut out)
+            }
+            _ = abi.invocation_output(ctx.token, out)
+        } else if what == LIVE_CALL_CONTAINER_FITS {
+            if not self.fits {
+                say(ctx, "asked for all")
+                return false
+            }
+            let dirt = u32.wrap((try ctx.id_resolve(REGISTRY_ITEM, "dirt")).raw)
+            let slots: List<u32> = if self.room { [] } else if u32_le(input, 28) == dirt { [1] } else { [1, 0] }
+            say(ctx, "fits side {u32_le(input, 24)} {shown(input[28..].copy())}: {slots}")
+            var out = List<u8>()
+            out.push(1)
+            for slot in slots { put_u32_le(mut out, slot) }
+            _ = abi.invocation_output(ctx.token, out)
+        } else if what == LIVE_CALL_CONTAINER_MAY {
+            let slot = u32_le(input, 28)
+            let take = u32_le(input, 32) == 1
+            let dirt = u32.wrap((try ctx.id_resolve(REGISTRY_ITEM, "dirt")).raw)
+            let may = if take { slot == 2 } else { slot != 2 and not (slot == 0 and u32_le(input, 36) == dirt) }
+            say(ctx, "may {if take { "take" } else { "put" }} {slot} side {u32_le(input, 24)} {shown(input[36..].copy())}: {may}")
+            return may
+        } else if what == LIVE_CALL_CONTAINER_SET {
+            let slot = usize(u32_le(input, 28))
+            self.slots[slot] = input[32..].copy()
+            say(ctx, "set {slot} {shown(self.slots[slot])}")
+        } else if what == LIVE_CALL_BLOCK_ENTITY_DATA {
+            say(ctx, "data {i32.wrap(u32_le(input, 8))} {text(input[24..].copy())}")
+        } else if what == LIVE_CALL_BLOCK_ENTITY_READ {
+            self.reads += 1
+            let x = i32.wrap(u32_le(input, 8))
+            say(ctx, "read {x}")
+            try ctx.live_block_entity_write(World { raw: u64(u32_le(input, 0)) | (u64(u32_le(input, 4)) << 32) }, x, i32.wrap(u32_le(input, 12)), i32.wrap(u32_le(input, 16)), nbt("\{reads:{self.reads}\}"), [], false)
+        } else if what == LIVE_CALL_PAYLOAD {
+            let n = usize(u32_le(input, 8))
+            say(ctx, "payload {String.from_utf8(input[12..12 + n].copy())!} {input[12 + n..]}")
+        } else if what == LIVE_CALL_CHUNK_LOAD or what == LIVE_CALL_CHUNK_UNLOAD {
+            let count = (input.len() - 16) / 16
+            say(ctx, "{if what == LIVE_CALL_CHUNK_LOAD { "load" } else { "unload" }} {i32.wrap(u32_le(input, 8))} with {count}")
+            let world = World { raw: u64(u32_le(input, 0)) | (u64(u32_le(input, 4)) << 32) }
+            if self.clears {
+                self.clears = false
+                say(ctx, "takes the crate {try ctx.live_block_set(world, 2001, -60, 2000, try ctx.block_state_resolve("minecraft:air"), 2)}")
+            }
+            if let who = self.away.take() {
+                try ctx.live_entity_place(try ctx.player_entity(who), Location { world: world.raw, x: 0.5, y: -50.0, z: 0.5, yaw: 0.0f32, pitch: 0.0f32 }, LIVE_PLACE_TELEPORT)
+                try blast(ctx, world, i32.wrap(u32_le(input, 16)), i32.wrap(u32_le(input, 24)))
+            }
+        }
+        return false
+    }
+
+    fn step(mut self, ctx: LiveCtx, n: i32, world: World, player: Player) ! AbiError {
+        if n == 0 {
+            self.shut = false
+            let coal = u32.wrap((try ctx.id_resolve(REGISTRY_ITEM, "coal")).raw)
+            self.slots = [[], [], stack(coal, 3, "")]
+            try ctx.player_send(player, nbt("\{text:'filled'\}"), true)
+        } else if n == 1 {
+            self.shut = true
+        } else if n == 2 {
+            say(ctx, "holds {shown(self.slots[0])}, {shown(self.slots[1])}, {shown(self.slots[2])}")
+            self.slots = [[], [], []]
+        } else if n == 3 {
+            self.fits = true
+            self.slots = [[], [], []]
+        } else if n == 7 {
+            let coal = u32.wrap((try ctx.id_resolve(REGISTRY_ITEM, "coal")).raw)
+            self.slots = [stack(coal, 1, ""), stack(coal, 1, ""), []]
+        } else if n == 8 {
+            self.room = not self.room
+        } else if n == 9 {
+            self.away = some(player)
+        } else if n == 10 {
+            self.clears = true
+        } else if n == 11 {
+            say(ctx, "state {try ctx.live_chunk_state(world, 125, 125)}")
+        } else {
+            let (x, y) = if n == 4 { (6i32, -58i32) } else if n == 5 { (6i32, -60i32) } else { (7i32, -59i32) }
+            say(ctx, text(try ctx.live_block_entity_read(world, x, y, 6)))
+        }
+    }
+}
+"#
+
+const TWIN_IMPORTS: str = "AbiError, LIVE_CALL_CHUNK_LOAD, LIVE_CALL_CHUNK_UNLOAD, REGISTRY_BLOCK, REGISTRY_BLOCK_ENTITY_TYPE"
+
+// The other plugin, whose crates count how often their chunk went.
+const TWIN: str = #"
+struct Probe {
+    calls: i32 = 0
+}
+
+fn register(ctx: GlobalCtx) ! AbiError {
+    _ = try ctx.registry_register(REGISTRY_BLOCK_ENTITY_TYPE, "crate", nbt("\{blocks:['twin:crate']\}"))
+    _ = try ctx.registry_register(REGISTRY_BLOCK, "crate", nbt("\{template:'minecraft:stone',block_entity:'twin:crate'\}"))
+}
+
+impl Probe {
+    fn other(mut self, ctx: LiveCtx, what: u32, input: List<u8>) -> bool ! AbiError {
+        if what != LIVE_CALL_CHUNK_LOAD and what != LIVE_CALL_CHUNK_UNLOAD { return false }
+        self.calls += 1
+        let world = World { raw: u64(u32_le(input, 0)) | (u64(u32_le(input, 4)) << 32) }
+        let (x, y, z) = (i32.wrap(u32_le(input, 16)), i32.wrap(u32_le(input, 20)), i32.wrap(u32_le(input, 24)))
+        let block = match ctx.live_block_get(world, x, y, z) { ok(_) => "its block", err(e) => e.name() }
+        let held = text(try ctx.live_block_entity_read(world, x, y, z))
+        say(ctx, "twin {if what == LIVE_CALL_CHUNK_LOAD { "load" } else { "unload" }} {i32.wrap(u32_le(input, 8))} with {(input.len() - 16) / 16}, {block}, {held}")
+        if what == LIVE_CALL_CHUNK_UNLOAD { try ctx.live_block_entity_write(world, x, y, z, nbt("\{went:{self.calls}\}"), [], false) }
+        return false
+    }
+
+    fn step(mut self, _ctx: LiveCtx, _n: i32, _world: World, _player: Player) ! AbiError {
+        self.calls += 1
+    }
+}
+"#
+
+fn run(rig: mut Rig, commands: List<str>, ticks: i32) {
+    for c in commands { rig.console(String(c)) }
+    rig.tick_n(ticks)
+}
+
+pub fn main() {
+    if variable("CALCITE_LIVE_HOLDERS") == none {
+        let caps = "\"live\", \"registries\", \"modded_clients\""
+        let built = live_fixture("holders", ID, probe(IMPORTS, CODE), caps, [("twin", probe(TWIN_IMPORTS, TWIN), caps)], native: true) else return
+        run_child("plugin_live_holders", "CALCITE_LIVE_HOLDERS", built.copy(), true)
+        let again = join(built.copy(), "again")
+        write_text(again, String("yes"))!
+        run_child("plugin_live_holders", "CALCITE_LIVE_HOLDERS", built)
+        println("ok")
+        return
+    }
+    let dir = variable("CALCITE_LIVE_HOLDERS")!
+    if is_file(join(dir.copy(), "again")) { opened_again(dir) } else { opened_first(dir) }
+}
+
+fn opened_first(dir: String) {
+    var rig = probe_server(dir.copy(), ID, beside: ["twin"])
+    var got = List<String>()
+    let alex = joined(mut rig, "Alex")
+
+    // Data put into its block entity, and copied with it.
+    run(mut rig, ["setblock 6 -60 6 probe:vault"], 1)
+    got.push("placed {lines(mut rig)}")
+    run(mut rig, ["data merge block 6 -60 6 \{turns:3\}"], 1)
+    got.push("merged {lines(mut rig)}")
+    run(mut rig, ["setblock 7 -60 6 probe:vault\{turns:4\}"], 1)
+    got.push("set with data {lines(mut rig)}")
+    run(mut rig, ["clone 6 -60 6 6 -60 6 8 -60 6"], 1)
+    got.push("cloned {lines(mut rig)}")
+    run(mut rig, ["execute if data block 6 -60 6 \{reads:3\} run setblock 9 -60 6 probe:vault\{seen:1b\}"], 1)
+    got.push("read {lines(mut rig)}")
+    run(mut rig, ["fill 6 -60 6 9 -60 6 air"], 1)
+
+    // Put there without its block's `place`, and by a structure.
+    run(mut rig, ["setblock 6 -60 12 probe:vault\{turns:5\} strict", "setblock 7 -60 12 probe:vault strict"], 1)
+    got.push("strict {lines(mut rig)}")
+    run(mut rig, ["setblock 5 -60 12 structure_block[mode=save]\{mode:'SAVE',name:'probe:shed',posX:1,posY:0,posZ:0,sizeX:1,sizeY:1,sizeZ:1\}", "setblock 5 -61 12 redstone_block"], 2)
+    got.push("saved {lines(mut rig)}")
+    run(mut rig, ["place template probe:shed 6 -60 14"], 1)
+    got.push("structure {lines(mut rig)}")
+    run(mut rig, ["place template probe:shed 6 -60 15 none none 1.0 0 strict"], 1)
+    got.push("strict structure {lines(mut rig)}")
+    run(mut rig, ["fill 5 -60 12 7 -60 15 air", "setblock 5 -61 12 grass_block"], 1)
+
+    // Payloads on its own channels.
+    rig.send(alex, packet(ServerboundCustomPayload { channel: Identifier.parse("probe:turn")!, payload: [1u8, 2u8, 3u8] }, State.Play))
+    rig.send(alex, packet(ServerboundCustomPayload { channel: Identifier.parse("other:turn")!, payload: [4u8] }, State.Play))
+    rig.tick_n(1)
+    got.push("payload {lines(mut rig)}")
+
+    // A hopper over it and one under it.
+    rig.clients[alex].heard.clear()
+    rig.clients[alex].listening = true
+    _ = step(mut rig, alex, 0)
+    got.push("told {rig.clients[alex].heard.contains("system_chat")}")
+    run(mut rig, ["setblock 6 -59 6 probe:vault", "setblock 6 -58 6 hopper\{Items:[\{Slot:0b,id:'minecraft:dirt',count:1\},\{Slot:1b,id:'minecraft:stick',count:2\}]\}", "setblock 6 -60 6 hopper"], 3)
+    got.push("hoppers {lines(mut rig)}")
+    rig.tick_n(32)
+    got.push("later {lines(mut rig)}")
+    got.push("above {step(mut rig, alex, 4)}")
+    got.push("below {step(mut rig, alex, 5)}")
+    got.push("{step(mut rig, alex, 2)}")
+
+    // While it's no container, the hopper under it takes what lies in its place.
+    run(mut rig, ["setblock 6 -58 6 air", "summon item 6.5 -58.9 6.5 \{NoGravity:1b,Item:\{id:'minecraft:apple',count:2\}\}"], 12)
+    got.push("lies {step(mut rig, alex, 5)}")
+    _ = step(mut rig, alex, 1)
+    rig.tick_n(12)
+    got.push("taken {step(mut rig, alex, 5)}")
+
+    // A dropper into it, and out where it's shut.
+    _ = step(mut rig, alex, 0)
+    run(mut rig, ["setblock 6 -60 6 air", "setblock 7 -59 6 dropper[facing=west]\{Items:[\{Slot:4b,id:'minecraft:stone',count:2\}]\}", "setblock 7 -58 6 redstone_block"], 6)
+    got.push("dropper {lines(mut rig)} {step(mut rig, alex, 6)}")
+    _ = step(mut rig, alex, 1)
+    run(mut rig, ["setblock 7 -58 6 air", "setblock 7 -58 6 redstone_block"], 6)
+    got.push("dropped {lines(mut rig)} {step(mut rig, alex, 6)}")
+    run(mut rig, ["execute if entity @e[type=item,nbt=\{Item:\{id:'minecraft:stone',count:1\}\}] run data merge block 6 -59 6 \{lies:1b\}", "kill @e[type=item]"], 1)
+    got.push("stone {lines(mut rig)}")
+
+    // A crafter's planks into it.
+    _ = step(mut rig, alex, 0)
+    run(mut rig, ["setblock 7 -58 6 air", "setblock 7 -59 6 crafter[orientation=west_up]\{Items:[\{Slot:0b,id:'minecraft:oak_log',count:1\}]\}", "setblock 7 -58 6 redstone_block"], 8)
+    got.push("crafter {lines(mut rig)}")
+
+    // A hopper minecart under it.
+    _ = step(mut rig, alex, 0)
+    run(mut rig, ["fill 6 -60 6 7 -58 6 air", "setblock 6 -60 9 rail", "setblock 6 -59 9 probe:vault", "summon hopper_minecart 6.5 -59.9 9.5"], 20)
+    got.push("cart {lines(mut rig)}")
+    run(mut rig, ["execute as @e[type=hopper_minecart] if items entity @s container.* coal run data merge block 6 -59 9 \{coal:1b\}"], 1)
+    got.push("in it {lines(mut rig)}")
+    run(mut rig, ["kill @e[type=hopper_minecart]", "setblock 6 -59 9 air"], 1)
+    _ = lines(mut rig)
+
+    // Chunks of its block entities, each told once as it comes and goes.
+    run(mut rig, ["forceload add 1600 1600", "setblock 1600 -60 1600 probe:vault"], 40)
+    got.push("far {lines(mut rig)}")
+    run(mut rig, ["setblock 1600 -60 1600 probe:vault", "forceload remove all"], 100)
+    got.push("gone {lines(mut rig)}")
+    run(mut rig, ["forceload add 1600 1600"], 40)
+    got.push("back {lines(mut rig)}")
+
+    // One with block entities of both, loaded by a player whom the first told of it sends away. The
+    // blast that follows in that call would wait for chunks, were there no call.
+    run(mut rig, ["forceload add 2000 2000", "setblock 2000 -60 2000 probe:vault", "setblock 2001 -60 2000 twin:crate"], 40)
+    got.push("both {lines(mut rig)}")
+    run(mut rig, ["forceload remove 2000 2000"], 100)
+    got.push("both gone {lines(mut rig)}")
+    _ = step(mut rig, alex, 9)
+    run(mut rig, ["gamemode spectator Alex", "tp Alex 2000 -50 2000"], 0)
+    rig.accept_pending(alex)
+    rig.tick_n(60)
+    rig.accept_pending(alex)
+    rig.tick_n(100)
+    got.push("sent away {lines(mut rig)}")
+    run(mut rig, ["gamemode creative Alex", "tp Alex 0.5 -60 0.5"], 0)
+    rig.accept_pending(alex)
+    rig.tick_n(100)
+    got.push("stays away {step(mut rig, alex, 11)}")
+
+    // The first takes the other's away before that one is asked, which is then told of neither.
+    _ = step(mut rig, alex, 10)
+    run(mut rig, ["forceload add 2000 2000"], 100)
+    got.push("cleared {lines(mut rig)}")
+    run(mut rig, ["forceload remove 2000 2000"], 100)
+    got.push("cleared, gone {lines(mut rig)}")
+    run(mut rig, ["forceload add 2000 2000", "setblock 2001 -60 2000 twin:crate\{went:9\}"], 100)
+    got.push("put again {lines(mut rig)}")
+    stopped(mut rig)
+    got.push("stop {lines(mut rig)}")
+    went(got, [
+        "placed []",
+        "merged [read 6, data 6 \{id:\"probe:vault\",reads:1,turns:3,x:6,y:-60,z:6\}]",
+        "set with data [data 7 \{id:\"probe:vault\",turns:4,x:7,y:-60,z:6\}]",
+        "cloned [read 6, data 8 \{id:\"probe:vault\",reads:2,x:8,y:-60,z:6\}]",
+        "read [read 6, data 9 \{id:\"probe:vault\",seen:1b,x:9,y:-60,z:6\}]",
+        "strict [data 6 \{id:\"probe:vault\",turns:5,x:6,y:-60,z:12\}, data 7 \{components:\{\},id:\"probe:vault\",x:7,y:-60,z:12\}]",
+        "saved []",
+        "structure [data 6 \{\"calcite:placed\":1b,id:\"probe:vault\",turns:5,x:6,y:-60,z:14\}]",
+        "strict structure [data 6 \{\"calcite:placed\":1b,id:\"probe:vault\",turns:5,x:6,y:-60,z:15\}]",
+        "payload [payload probe:turn [1, 2, 3]]",
+        "told true",
+        "hoppers [asked for all, may put 0 side 1 67 x1: false, may put 1 side 1 67 x1: true, set 1 67 x1, may take 1 side 0 67 x1: false, may take 2 side 0 1033 x3: true, set 2 1033 x2]",
+        "later [may put 0 side 1 1083 x1: true, set 0 1083 x1, may take 0 side 0 1083 x1: false, may take 1 side 0 67 x1: false, may take 2 side 0 1033 x2: true, set 2 1033 x1, may put 0 side 1 1083 x1: true, set 0 1083 x2, may take 0 side 0 1083 x2: false, may take 1 side 0 67 x1: false, may take 2 side 0 1033 x1: true, set 2 empty, may take 0 side 0 1083 x2: false, may take 1 side 0 67 x1: false, may take 0 side 0 1083 x2: false, may take 1 side 0 67 x1: false, may take 0 side 0 1083 x2: false, may take 1 side 0 67 x1: false, may take 0 side 0 1083 x2: false, may take 1 side 0 67 x1: false, may take 0 side 0 1083 x2: false, may take 1 side 0 67 x1: false, may take 0 side 0 1083 x2: false, may take 1 side 0 67 x1: false, may take 0 side 0 1083 x2: false, may take 1 side 0 67 x1: false, may take 0 side 0 1083 x2: false, may take 1 side 0 67 x1: false, may take 0 side 0 1083 x2: false, may take 1 side 0 67 x1: false, may take 0 side 0 1083 x2: false, may take 1 side 0 67 x1: false, may take 0 side 0 1083 x2: false, may take 1 side 0 67 x1: false]",
+        "above [\{Items:[],TransferCooldown:0,components:\{\},id:\"minecraft:hopper\",x:6,y:-58,z:6\}, may take 0 side 0 1083 x2: false, may take 1 side 0 67 x1: false]",
+        "below [\{Items:[\{Slot:0b,count:3,id:\"minecraft:coal\"\}],TransferCooldown:0,components:\{\},id:\"minecraft:hopper\",x:6,y:-60,z:6\}, may take 0 side 0 1083 x2: false, may take 1 side 0 67 x1: false]",
+        "[holds 1083 x2, 67 x1, empty]",
+        "lies [\{Items:[\{Slot:0b,count:3,id:\"minecraft:coal\"\}],TransferCooldown:0,components:\{\},id:\"minecraft:hopper\",x:6,y:-60,z:6\}]",
+        "taken [\{Items:[\{Slot:0b,count:3,id:\"minecraft:coal\"\},\{Slot:1b,count:2,id:\"minecraft:apple\"\}],TransferCooldown:0,components:\{\},id:\"minecraft:hopper\",x:6,y:-60,z:6\}]",
+        "dropper [may put 0 side 5 1 x1: true, set 0 1 x1] [\{Items:[\{Slot:4b,count:1,id:\"minecraft:stone\"\}],components:\{\},id:\"minecraft:dropper\",x:7,y:-59,z:6\}]",
+        "dropped [] [\{Items:[],components:\{\},id:\"minecraft:dropper\",x:7,y:-59,z:6\}]",
+        "stone [read 6, data 6 \{id:\"probe:vault\",lies:1b,reads:4,x:6,y:-59,z:6\}]",
+        "crafter [may put 0 side 5 75 x4: true, set 0 75 x4]",
+        "cart [may take 2 side 0 1033 x3: true, set 2 1033 x2, may take 2 side 0 1033 x2: true, set 2 1033 x1, may take 2 side 0 1033 x1: true, set 2 empty]",
+        "in it [read 6, data 6 \{coal:1b,id:\"probe:vault\",reads:5,x:6,y:-59,z:9\}]",
+        "far [load 100 with 1]",
+        "gone [unload 100 with 1]",
+        "back [load 100 with 1]",
+        "both [load 125 with 1]",
+        "both gone [unload 125 with 1, twin unload 125 with 1, not_found, \{components:\{\},id:\"twin:crate\",x:2001,y:-60,z:2000\}]",
+        "sent away [load 125 with 1, blast, twin load 125 with 1, its block, \{id:\"twin:crate\",went:1,x:2001,y:-60,z:2000\}, unload 125 with 1, twin unload 125 with 1, not_found, \{id:\"twin:crate\",went:1,x:2001,y:-60,z:2000\}]",
+        "stays away [state 0]",
+        "cleared [load 125 with 1, takes the crate true]",
+        "cleared, gone [unload 125 with 1]",
+        "put again [load 125 with 1, twin load 125 with 1, its block, \{id:\"twin:crate\",went:9,x:2001,y:-60,z:2000\}]",
+        "stop []",
+    ])
+}
+
+// The same world opened again, in a process of its own as a native plugin loads once in one.
+fn opened_again(dir: String) {
+    var got = List<String>()
+    var settings = Settings { dir: join(dir.copy(), "plugins"), cache: join(dir.copy(), "cache"), reports: join(dir.copy(), "reports"), universe: dir.copy(), trusted: [String(ID), String("twin")] }
+    settings.budgets.tick_ms = 5000
+    let host = PluginHost.boot(settings, [], some(load_vanilla_data().registries.copy()))
+    var next = plugin_server(host, dir, false)
+    // The test's servers don't read the tickets a world saved. These chunks are full before the first
+    // tick, so before the level knows its blocks, as those a world keeps loaded are.
+    next.console(String("forceload add 1600 1600"))
+    next.console(String("forceload add 2000 2000"))
+    let began = unsafe { Instant.now() }
+    while not (next.server.chunk_full_for_test(0, 100, 100) and next.server.chunk_full_for_test(0, 125, 125)) {
+        assert(unsafe { Instant.now() }.secs_since(began) < 60.0, "the first chunks weren't loaded")
+        next.wait_step()
+    }
+    next.server.server_started()
+    next.tick_n(3)
+    var told = lines(mut next).filter(|l| l != "a notice")
+    told.sort()
+    got.push("again {told}")
+    let steve = joined(mut next, "Steve")
+
+    // A hopper over it that says for all its slots at once what goes in, whose first is filled first.
+    _ = step(mut next, steve, 3)
+    run(mut next, ["setblock 10 -59 6 probe:vault", "setblock 10 -58 6 hopper\{Items:[\{Slot:0b,id:'minecraft:dirt',count:1\},\{Slot:1b,id:'minecraft:stick',count:2\}]\}"], 3)
+    got.push("fits {lines(mut next)}")
+    next.tick_n(17)
+    got.push("then {lines(mut next)}")
+    // Three stacks of dirt, which has room only in the slot it doesn't go into: each tick asks once.
+    _ = step(mut next, steve, 7)
+    run(mut next, ["data merge block 10 -58 6 \{Items:[\{Slot:0b,id:'minecraft:dirt',count:9\},\{Slot:1b,id:'minecraft:dirt',count:9\},\{Slot:4b,id:'minecraft:dirt',count:5\}]\}"], 10)
+    _ = lines(mut next)
+    next.tick_n(2)
+    got.push("blocked {lines(mut next)}")
+    // And isn't read where it says there's no slot with room.
+    _ = step(mut next, steve, 8)
+    _ = lines(mut next)
+    next.tick_n(2)
+    got.push("full {lines(mut next)}")
+    _ = step(mut next, steve, 8)
+    // A crafter's four planks.
+    run(mut next, ["setblock 10 -58 6 air"], 1)
+    _ = step(mut next, steve, 3)
+    run(mut next, ["setblock 11 -59 6 crafter[orientation=west_up]\{Items:[\{Slot:0b,id:'minecraft:oak_log',count:1\}]\}", "setblock 11 -58 6 redstone_block"], 8)
+    got.push("crafted {lines(mut next)}")
+    run(mut next, ["fill 10 -59 6 11 -58 6 air"], 1)
+    _ = lines(mut next)
+    next.console(String("forceload remove all"))
+    next.tick_n(100)
+    var gone = lines(mut next)
+    gone.sort()
+    got.push("gone {gone}")
+    next.console(String("gamemode spectator Steve"))
+    next.console(String("tp Steve 1600 -50 1600"))
+    next.accept_pending(steve)
+    next.tick_n(60)
+    got.push("there {lines(mut next)}")
+
+    stopped(mut next)
+    went(got, [
+        "again [load 100 with 1, load 125 with 1, twin load 125 with 1, its block, \{id:\"twin:crate\",went:9,x:2001,y:-60,z:2000\}]",
+        "fits [fits side 1 67 x1: [1], set 1 67 x1]",
+        "then [fits side 1 1083 x1: [1, 0], set 0 1083 x1, fits side 1 1083 x1: [1, 0], set 0 1083 x2]",
+        "blocked [fits side 1 67 x1: [1], fits side 1 67 x1: [1]]",
+        "full [fits side 1 67 x1: [], fits side 1 67 x1: []]",
+        "crafted [fits side 5 75 x4: [1, 0], set 0 75 x4]",
+        "gone [twin unload 125 with 1, not_found, \{id:\"twin:crate\",went:9,x:2001,y:-60,z:2000\}, unload 100 with 1, unload 125 with 1]",
+        "there [load 100 with 1]",
+    ])
+}
