@@ -1,0 +1,361 @@
+module jrt.borders
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.classes.{CRAFT_WORLD_BORDER, ILLEGAL_ARGUMENT_EXCEPTION, ILLEGAL_STATE_EXCEPTION, UNSUPPORTED_OPERATION_EXCEPTION}
+import jrt.game.{listed, need, set_listed}
+import jrt.locations.{WORLD, block_spot, new_location, spot}
+import jrt.outside.{Border}
+import jrt.players.{get_world, is_here, uuid_of}
+import jrt.times.{unit_nanos}
+import jrt.vm.{Vm}
+import jrt.world_state.{change, says}
+import jrt.worlds.{AT, id_of}
+import std.nbt.{Tag}
+
+// World borders: the one each world has, and those a plugin makes for players to see, which are of no
+// world. Of one of those only the clients it's shown to know, and it's one of the server's virtual ones,
+// there for as long as somebody sees it.
+
+/// What one that a plugin made has: who sees it, a list or null, its center, the size it goes from and to,
+/// since which tick and in how many, and the rest of what a border has.
+const VIEWERS: usize = 1
+const X: usize = 0
+const Z: usize = 1
+const FROM: usize = 2
+const TO: usize = 3
+const DAMAGE: usize = 4
+const BUFFER: usize = 5
+const SINCE: usize = 6
+const TAKES: usize = 7
+const DISTANCE: usize = 8
+const WARNING: usize = 9
+/// Its number, by which the server's virtual one is known.
+const NUMBER: usize = 10
+
+/// The place of the border a player was shown, or null.
+const OWN_BORDER: usize = 5
+
+const LARGEST: f64 = 59999968.0
+const FARTHEST: f64 = 29999984.0
+
+//@ org/bukkit/World.getWorldBorder()Lorg/bukkit/WorldBorder;
+pub fn get_border(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    let o = vm.new_object(CRAFT_WORLD_BORDER)
+    vm.put_r(o, AT, this)
+    return o
+}
+
+//@ org/bukkit/Server.createWorldBorder()Lorg/bukkit/WorldBorder;
+pub fn create_border(vm: mut Vm, _this: Ref) -> Ref {
+    let o = vm.new_object(CRAFT_WORLD_BORDER)
+    let number = i64.wrap(vm.host.random_bits())
+    vm.put_l(o, NUMBER, number)
+    begin(mut vm, o)
+    return o
+}
+
+// Makes one that a plugin made as it was at first.
+fn begin(vm: mut Vm, this: Ref) {
+    for (place, to) in [(X, 0.0), (Z, 0.0), (FROM, LARGEST), (TO, LARGEST), (DAMAGE, 0.2), (BUFFER, 5.0)] {
+        vm.put_d(this, place, to)
+    }
+    vm.put_l(this, TAKES, 0)
+    vm.put_i(this, DISTANCE, 5)
+    vm.put_i(this, WARNING, 300)
+}
+
+// Whether a plugin made it.
+fn is_made(vm: Vm, this: Ref) -> bool ! Thrown {
+    return (try vm.get_r(this, AT)) == NULL
+}
+
+fn border_of(vm: mut Vm, this: Ref) -> Border ! Thrown {
+    let world = try vm.get_r(this, AT)
+    if world == NULL {
+        let gone = vm.host.current_tick() - vm.peek_l(this, SINCE)
+        let takes = vm.peek_l(this, TAKES)
+        let (from, to) = (vm.peek_d(this, FROM), vm.peek_d(this, TO))
+        let is_there = gone >= takes
+        let size = if is_there { to } else { from + (to - from) * f64.nearest(gone) / f64.nearest(takes) }
+        return Border { x: vm.peek_d(this, X), z: vm.peek_d(this, Z), size: size, target: to, remaining_ticks: if is_there { 0 } else { takes - gone } }
+    }
+    let id = try id_of(vm, world)
+    if let b = vm.host.border(id) {
+        return b
+    }
+    fail vm.raise(ILLEGAL_STATE_EXCEPTION, "The world {id} isn't loaded")
+}
+
+//@ org/bukkit/WorldBorder.getSize()D
+pub fn border_size(vm: mut Vm, this: Ref) -> f64 ! Thrown {
+    return (try border_of(mut vm, this)).size
+}
+
+//@ org/bukkit/WorldBorder.getCenter()Lorg/bukkit/Location;
+pub fn border_center(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let b = try border_of(mut vm, this)
+    let world = vm.peek_r(this, AT)
+    return new_location(mut vm, world, (b.x, 0.0, b.z), 0.0, 0.0)
+}
+
+//@ org/bukkit/WorldBorder.isInside(Lorg/bukkit/Location;)Z
+pub fn is_inside(vm: mut Vm, this: Ref, at: Ref) -> bool ! Thrown {
+    try need(mut vm, at, "location cannot be null")
+    let b = try border_of(mut vm, this)
+    let world = try vm.get_r(at, WORLD)
+    let of = vm.peek_r(this, AT)
+    if of != NULL and world != of {
+        return false
+    }
+    // The corner of the block it's in, as vanilla looks at a block's position.
+    let (x, _, z) = try block_spot(vm, at)
+    let half = b.size / 2.0
+    return is_between(f64(x), b.x - half, b.x + half) and is_between(f64(z), b.z - half, b.z + half)
+}
+
+fn is_between(at: f64, low: f64, high: f64) -> bool {
+    return at >= low.max(0.0 - FARTHEST).min(FARTHEST) and at < high.max(0.0 - FARTHEST).min(FARTHEST)
+}
+
+//@ org/bukkit/WorldBorder.setSize(D)V
+pub fn set_border_size(vm: mut Vm, this: Ref, size: f64) ! Thrown {
+    try resize(mut vm, this, size, 0)
+}
+
+//@ org/bukkit/WorldBorder.setSize(DJ)V
+pub fn set_border_size_over(vm: mut Vm, this: Ref, size: f64, seconds: i64) ! Thrown {
+    try change_border_size(mut vm, this, size, seconds.max(-1).min(i64.MAX / 20) * 20)
+}
+
+//@ org/bukkit/WorldBorder.setSize(DLjava/util/concurrent/TimeUnit;J)V
+pub fn set_border_size_in(vm: mut Vm, this: Ref, size: f64, unit: Ref, time: i64) ! Thrown {
+    let ticks = (try unit_nanos(vm, unit, time)) / 50000000
+    try change_border_size(mut vm, this, size, ticks)
+}
+
+//@ org/bukkit/WorldBorder.changeSize(DJ)V
+pub fn change_border_size(vm: mut Vm, this: Ref, size: f64, ticks: i64) ! Thrown {
+    if ticks < 0 or ticks > i64(i32.MAX) {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "ticks must be between 0-{i32.MAX}")
+    }
+    try resize(mut vm, this, size, ticks)
+}
+
+fn resize(vm: mut Vm, this: Ref, size: f64, ticks: i64) ! Thrown {
+    let is_made_one = try is_made(vm, this)
+    if not (size >= 1.0 and size <= LARGEST) {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "newSize must be between 1.0 and {LARGEST}")
+    }
+    if is_made_one {
+        let now = try border_size(mut vm, this)
+        vm.put_d(this, FROM, now)
+        vm.put_d(this, TO, size)
+        let began = vm.host.current_tick()
+        vm.put_l(this, SINCE, began)
+        vm.put_l(this, TAKES, ticks)
+        try draw(mut vm, this)
+        return
+    }
+    let id = try id_of(vm, vm.peek_r(this, AT))
+    vm.host.set_border_size(id, size, ticks)
+}
+
+//@ org/bukkit/WorldBorder.setCenter(DD)V
+pub fn set_border_center(vm: mut Vm, this: Ref, x: f64, z: f64) ! Thrown {
+    let is_made_one = try is_made(vm, this)
+    for (name, at) in [("x", x), ("z", z)] {
+        if not (at.abs() <= FARTHEST) {
+            fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "{name} coordinate cannot be outside +- {FARTHEST}")
+        }
+    }
+    if is_made_one {
+        vm.put_d(this, X, x)
+        vm.put_d(this, Z, z)
+        try draw(mut vm, this)
+        return
+    }
+    let id = try id_of(vm, vm.peek_r(this, AT))
+    vm.host.set_border_center(id, x, z)
+}
+
+//@ org/bukkit/WorldBorder.setCenter(Lorg/bukkit/Location;)V
+pub fn set_border_center_at(vm: mut Vm, this: Ref, at: Ref) ! Thrown {
+    try need(mut vm, at, "location cannot be null")
+    let (x, _, z) = try spot(vm, at)
+    try set_border_center(mut vm, this, x, z)
+}
+
+//@ org/bukkit/WorldBorder.getMaxSize()D
+pub fn border_max_size() -> f64 {
+    return LARGEST
+}
+
+//@ org/bukkit/WorldBorder.getMaxCenterCoordinate()D
+pub fn border_max_center() -> f64 {
+    return FARTHEST
+}
+
+//@ org/bukkit/WorldBorder.reset()V
+pub fn reset_border(vm: mut Vm, this: Ref) ! Thrown {
+    if try is_made(vm, this) {
+        begin(mut vm, this)
+        try draw(mut vm, this)
+        return
+    }
+    try resize(mut vm, this, LARGEST, 0)
+    try set_border_damage(mut vm, "damage", this, 0.2)
+    try set_border_damage(mut vm, "buffer", this, 5.0)
+    try set_border_warning(mut vm, "warning_distance", this, 5)
+    try set_border_warning(mut vm, "warning_time", this, 300)
+    try set_border_center(mut vm, this, 0.0, 0.0)
+}
+
+fn place_of(what: str) -> usize {
+    return match what {
+        "damage" => DAMAGE,
+        "buffer" => BUFFER,
+        "warning_distance" => DISTANCE,
+        _ => WARNING,
+    }
+}
+
+//@ org/bukkit/WorldBorder.getDamageBuffer()D = buffer
+//@ org/bukkit/WorldBorder.getDamageAmount()D = damage
+pub fn border_damage(vm: mut Vm, what: str, this: Ref) -> f64 ! Thrown {
+    if try is_made(vm, this) { return vm.peek_d(this, place_of(what)) }
+    let world = vm.peek_r(this, AT)
+    return (try says(mut vm, world, "border", what)).as_float() ?? 0.0
+}
+
+//@ org/bukkit/WorldBorder.setDamageBuffer(D)V = buffer
+//@ org/bukkit/WorldBorder.setDamageAmount(D)V = damage
+pub fn set_border_damage(vm: mut Vm, what: str, this: Ref, to: f64) ! Thrown {
+    if try is_made(vm, this) {
+        vm.put_d(this, place_of(what), to)
+        return
+    }
+    let world = vm.peek_r(this, AT)
+    _ = try change(mut vm, world, "border", [(what, Tag.Double(to))])
+}
+
+//@ org/bukkit/WorldBorder.getWarningDistance()I = warning_distance
+//@ org/bukkit/WorldBorder.getWarningTimeTicks()I = warning_time
+pub fn border_warning(vm: mut Vm, what: str, this: Ref) -> i32 ! Thrown {
+    if try is_made(vm, this) { return vm.peek_i(this, place_of(what)) }
+    let world = vm.peek_r(this, AT)
+    return i32.wrap((try says(mut vm, world, "border", what)).as_int() ?? 0)
+}
+
+//@ org/bukkit/WorldBorder.setWarningDistance(I)V = warning_distance
+//@ org/bukkit/WorldBorder.setWarningTimeTicks(I)V = warning_time
+pub fn set_border_warning(vm: mut Vm, what: str, this: Ref, to: i32) ! Thrown {
+    if try is_made(vm, this) {
+        vm.put_i(this, place_of(what), to)
+        try draw(mut vm, this)
+        return
+    }
+    let world = vm.peek_r(this, AT)
+    _ = try change(mut vm, world, "border", [(what, Tag.Int(to))])
+}
+
+//@ org/bukkit/WorldBorder.getWarningTime()I
+pub fn border_warning_seconds(vm: mut Vm, this: Ref) -> i32 ! Thrown {
+    return (try border_warning(mut vm, "warning_time", this)) / 20
+}
+
+//@ org/bukkit/WorldBorder.setWarningTime(I)V
+pub fn set_border_warning_seconds(vm: mut Vm, this: Ref, seconds: i32) ! Thrown {
+    if seconds < 0 {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "seconds cannot be lower than 0")
+    }
+    try set_border_warning(mut vm, "warning_time", this, seconds.wrapping_mul(20))
+}
+
+// What players see of one that a plugin made.
+
+fn key_of(vm: Vm, this: Ref) -> String {
+    return "border {vm.peek_l(this, NUMBER)}"
+}
+
+// Those who see it and are still here.
+fn viewers_of(vm: Vm, this: Ref) -> List<Ref> ! Thrown {
+    var here: List<Ref> = []
+    let all = vm.peek_r(this, VIEWERS)
+    if all == NULL { return here }
+    for p in listed(vm, all) {
+        if try is_here(vm, p) { here.push(p) }
+    }
+    return here
+}
+
+fn set_viewers(vm: mut Vm, this: Ref, to: own List<Ref>) {
+    var all = vm.peek_r(this, VIEWERS)
+    if all == NULL {
+        all = vm.new_list([])
+        vm.put_r(this, VIEWERS, all)
+    }
+    set_listed(mut vm, all, to)
+}
+
+// Shows it as it is now to those who see it.
+fn draw(vm: mut Vm, this: Ref) ! Thrown {
+    if (try viewers_of(vm, this)).is_empty() { return }
+    let b = try border_of(mut vm, this)
+    var spec: LinkedMap<String, Tag> = LinkedMap()
+    spec.insert("center", Tag.List([Tag.Double(b.x), Tag.Double(b.z)]))
+    spec.insert("size", Tag.Double(b.size))
+    if b.remaining_ticks > 0 {
+        spec.insert("target", Tag.Double(b.target))
+        spec.insert("ticks", Tag.Int(i32.wrap(b.remaining_ticks.min(i64(i32.MAX)))))
+    }
+    spec.insert("warning_blocks", Tag.Int(vm.peek_i(this, DISTANCE).max(0)))
+    spec.insert("warning_time", Tag.Int(vm.peek_i(this, WARNING).max(0)))
+    let key = key_of(vm, this)
+    vm.host.hud(key, some(Tag.Compound(spec)))
+}
+
+fn hide_from(vm: mut Vm, this: Ref, player: Ref) ! Thrown {
+    var left = try viewers_of(vm, this)
+    let at = left.position(|p| p == player) else return
+    _ = left.remove(at)
+    let is_last = left.is_empty()
+    set_viewers(mut vm, this, left)
+    let key = key_of(vm, this)
+    if is_last {
+        vm.host.hud(key, none)
+    } else {
+        let who = try uuid_of(vm, player)
+        vm.host.hud_show(key, who, false)
+    }
+}
+
+/// Shows a player this border instead of their world's, or that one again for null.
+//@ org/bukkit/entity/Player.setWorldBorder(Lorg/bukkit/WorldBorder;)V
+pub fn show_border(vm: mut Vm, this: Ref, border: Ref) ! Thrown {
+    try vm.not_null(this)
+    let had = vm.peek_r(this, OWN_BORDER)
+    if border != NULL and not (try is_made(vm, border)) {
+        let world = try get_world(mut vm, this)
+        if vm.peek_r(border, AT) != world {
+            fail vm.raise(UNSUPPORTED_OPERATION_EXCEPTION, "Cannot set player world borders to that of another world")
+        }
+    }
+    vm.put_r(this, OWN_BORDER, border)
+    if had != NULL and had != border and try is_made(vm, had) {
+        try hide_from(mut vm, had, this)
+    }
+    if border == NULL or had == border or not (try is_made(vm, border)) or not (try is_here(vm, this)) { return }
+    var all = try viewers_of(vm, border)
+    all.push(this)
+    set_viewers(mut vm, border, all)
+    try draw(mut vm, border)
+    let key = key_of(vm, border)
+    let who = try uuid_of(vm, this)
+    vm.host.hud_show(key, who, true)
+}
+
+//@ org/bukkit/entity/Player.getWorldBorder()Lorg/bukkit/WorldBorder;
+pub fn shown_border(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, OWN_BORDER)
+}

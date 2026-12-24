@@ -1,0 +1,267 @@
+module jrt.small_parts
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.chars.{str_at, units_of}
+import jrt.classes.{ARITHMETIC_EXCEPTION, HASH_MAP, HASH_SET, ILLEGAL_ARGUMENT_EXCEPTION, INDEX_OUT_OF_BOUNDS_EXCEPTION, STRING_ARRAY, WEAK_HASH_MAP}
+import jrt.files.{resolve_path, resolve_text}
+import jrt.hashtables.{weak_init_sized}
+import jrt.ids.{uuid_time}
+import jrt.iterators.{unsupported}
+import jrt.jars.{attributes_init}
+import jrt.maps.{put_all, unmodifiable_map}
+import jrt.money.{codes, get_number, shared}
+import jrt.object.{box_int, new_table, table_put}
+import jrt.old_dates.{time_zone_called, zone_raw}
+import jrt.streams.{double_spliterator_stream, int_spliterator_stream, long_spliterator_stream, spliterator_stream}
+import jrt.vm.{Vm}
+import jrt.zones
+
+// Methods that few plugins call, each a small step from one that's elsewhere.
+
+// `Math`, on whole numbers with no sign. A result that needs more bits than there are is an error.
+
+fn too_big(vm: mut Vm, what: str) -> Thrown {
+    return vm.raise(ARITHMETIC_EXCEPTION, "unsigned {what} overflow")
+}
+
+fn times_long(vm: mut Vm, a: u64, b: u64) -> u64 ! Thrown {
+    let v = a.checked_mul(b) else fail too_big(mut vm, "long")
+    return v
+}
+
+//@ java/lang/Math.unsignedMultiplyExact(II)I
+//@ java/lang/StrictMath.unsignedMultiplyExact(II)I
+pub fn multiply_ints(vm: mut Vm, a: i32, b: i32) -> i32 ! Thrown {
+    let v = u32.wrap(a).checked_mul(u32.wrap(b)) else fail too_big(mut vm, "integer")
+    return i32.wrap(v)
+}
+
+//@ java/lang/Math.unsignedMultiplyExact(JI)J
+//@ java/lang/StrictMath.unsignedMultiplyExact(JI)J
+pub fn multiply_long_int(vm: mut Vm, a: i64, b: i32) -> i64 ! Thrown {
+    return i64.wrap(try times_long(mut vm, u64.wrap(a), u64(u32.wrap(b))))
+}
+
+//@ java/lang/Math.unsignedMultiplyExact(JJ)J
+//@ java/lang/StrictMath.unsignedMultiplyExact(JJ)J
+pub fn multiply_longs(vm: mut Vm, a: i64, b: i64) -> i64 ! Thrown {
+    return i64.wrap(try times_long(mut vm, u64.wrap(a), u64.wrap(b)))
+}
+
+// By squares, so it takes as many steps as the power has bits.
+fn power(vm: mut Vm, base: u64, n: i32, most: u64, what: str) -> u64 ! Thrown {
+    if n < 0 {
+        fail vm.raise(ARITHMETIC_EXCEPTION, "negative exponent")
+    }
+    var out: u64 = 1
+    var square = base
+    var left = n
+    while left > 0 {
+        if left & 1 != 0 {
+            let v = out.checked_mul(square) else fail too_big(mut vm, what)
+            out = v
+        }
+        left >>= 1
+        if left > 0 {
+            let v = square.checked_mul(square) else fail too_big(mut vm, what)
+            square = v
+        }
+    }
+    if out > most {
+        fail too_big(mut vm, what)
+    }
+    return out
+}
+
+//@ java/lang/Math.unsignedPowExact(II)I
+//@ java/lang/StrictMath.unsignedPowExact(II)I
+pub fn power_int(vm: mut Vm, a: i32, n: i32) -> i32 ! Thrown {
+    return i32.wrap(try power(mut vm, u64(u32.wrap(a)), n, 0xFFFFFFFF, "integer"))
+}
+
+//@ java/lang/Math.unsignedPowExact(JI)J
+//@ java/lang/StrictMath.unsignedPowExact(JI)J
+pub fn power_long(vm: mut Vm, a: i64, n: i32) -> i64 ! Thrown {
+    return i64.wrap(try power(mut vm, u64.wrap(a), n, u64.wrap(-1i64), "long"))
+}
+
+/// The lower half of each character, which is all there was to a text once.
+//@ java/lang/String.getBytes(II[BI)V
+pub fn low_bytes(vm: mut Vm, this: Ref, from: i32, to: i32, out: Ref, at: i32) ! Thrown {
+    let units = units_of(try str_at(vm, this))
+    let room = try vm.array_length(out)
+    if from < 0 or to < from or to > i32.wrap(units.len()) or at < 0 or to - from > room - at {
+        fail vm.raise_plain(INDEX_OUT_OF_BOUNDS_EXCEPTION)
+    }
+    for i in from..to {
+        try vm.store_b(out, at + i - from, i32(units[usize.wrap(i)]))
+    }
+}
+
+// A UUID made from a time and a network card.
+
+//@ java/util/UUID.clockSequence()I
+pub fn clock_sequence(vm: mut Vm, this: Ref) -> i32 ! Thrown {
+    _ = try uuid_time(mut vm, this)
+    return i32.wrap((vm.peek_l(this, 1) >>> 48) & 0x3FFF)
+}
+
+//@ java/util/UUID.node()J
+pub fn node(vm: mut Vm, this: Ref) -> i64 ! Thrown {
+    _ = try uuid_time(mut vm, this)
+    return vm.peek_l(this, 1) & 0xFFFFFFFFFFFF
+}
+
+// `Currency`.
+
+//@ java/util/Currency.getAvailableCurrencies()Ljava/util/Set;
+pub fn currencies(vm: mut Vm) -> Ref ! Thrown {
+    let out = new_table(mut vm, HASH_SET, false)
+    for code in codes() {
+        let c = try shared(mut vm, code)
+        _ = try table_put(mut vm, out, c, NULL)
+    }
+    return out
+}
+
+//@ java/util/Currency.getNumericCodeAsString()Ljava/lang/String;
+pub fn currency_number(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let n = try get_number(vm, this)
+    return vm.new_text(if n < 100 { "0{if n < 10 { "0" } else { "" }}{n}" } else { "{n}" })
+}
+
+// `TimeZone` and `Calendar`.
+
+/// Those whose usual time, summer aside, is so many milliseconds past Greenwich's.
+//@ java/util/TimeZone.getAvailableIDs(I)[Ljava/lang/String;
+pub fn zones_at(vm: mut Vm, offset: i32) -> Ref ! Thrown {
+    var all: List<Ref> = []
+    for name in zones.names() {
+        let zone = time_zone_called(mut vm, name.copy())
+        if (try zone_raw(vm, zone)) == offset {
+            all.push(vm.new_text(name.copy()))
+        }
+    }
+    return vm.new_array_of(STRING_ARRAY, all)
+}
+
+//@ java/util/GregorianCalendar.isWeekDateSupported()Z
+pub fn has_week_dates(vm: Vm, this: Ref) -> bool ! Thrown {
+    try vm.not_null(this)
+    return true
+}
+
+//@ java/util/GregorianCalendar.getCalendarType()Ljava/lang/String;
+pub fn calendar_type(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    return vm.new_text("gregory")
+}
+
+// Collections.
+
+//@ java/util/WeakHashMap.newWeakHashMap(I)Ljava/util/WeakHashMap;
+pub fn weak_map_for(vm: mut Vm, count: i32) -> Ref ! Thrown {
+    if count < 0 {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Negative number of mappings: {count}")
+    }
+    let o = vm.new_object(WEAK_HASH_MAP)
+    try weak_init_sized(mut vm, o, i32.saturate((f64(count) / 0.75).ceil()))
+    return o
+}
+
+/// Where it goes is by its order alone.
+//@ java/util/TreeSet.addFirst(Ljava/lang/Object;)V
+//@ java/util/TreeSet.addLast(Ljava/lang/Object;)V
+//@ java/util/concurrent/ConcurrentSkipListSet.addFirst(Ljava/lang/Object;)V
+//@ java/util/concurrent/ConcurrentSkipListSet.addLast(Ljava/lang/Object;)V
+pub fn no_place(vm: mut Vm, _this: Ref, _x: Ref) ! Thrown {
+    fail unsupported(mut vm)
+}
+
+//@ java/util/concurrent/ConcurrentSkipListMap.putFirst(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;
+//@ java/util/concurrent/ConcurrentSkipListMap.putLast(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;
+pub fn no_place_in_map(vm: mut Vm, _this: Ref, _key: Ref, _value: Ref) -> Ref ! Thrown {
+    fail unsupported(mut vm)
+}
+
+//@ java/util/jar/Attributes.<init>(Ljava/util/jar/Attributes;)V
+pub fn attributes_init_from(vm: mut Vm, this: Ref, other: Ref) ! Thrown {
+    try vm.not_null(other)
+    attributes_init(mut vm, this)
+    try put_all(mut vm, this, other)
+}
+
+// Streams on a spliterator that's asked for when they're made.
+
+fn supplied(vm: mut Vm, from: Ref) -> Ref ! Thrown {
+    try vm.not_null(from)
+    return try (vm.hooks.supply)(mut vm, from)
+}
+
+//@ java/util/stream/StreamSupport.stream(Ljava/util/function/Supplier;IZ)Ljava/util/stream/Stream;
+pub fn stream_from(vm: mut Vm, from: Ref, _what: i32, side_by_side: bool) -> Ref ! Thrown {
+    let s = try supplied(mut vm, from)
+    return try spliterator_stream(mut vm, s, side_by_side)
+}
+
+//@ java/util/stream/StreamSupport.intStream(Ljava/util/function/Supplier;IZ)Ljava/util/stream/IntStream;
+pub fn int_stream_from(vm: mut Vm, from: Ref, _what: i32, side_by_side: bool) -> Ref ! Thrown {
+    let s = try supplied(mut vm, from)
+    return try int_spliterator_stream(mut vm, s, side_by_side)
+}
+
+//@ java/util/stream/StreamSupport.longStream(Ljava/util/function/Supplier;IZ)Ljava/util/stream/LongStream;
+pub fn long_stream_from(vm: mut Vm, from: Ref, _what: i32, side_by_side: bool) -> Ref ! Thrown {
+    let s = try supplied(mut vm, from)
+    return try long_spliterator_stream(mut vm, s, side_by_side)
+}
+
+//@ java/util/stream/StreamSupport.doubleStream(Ljava/util/function/Supplier;IZ)Ljava/util/stream/DoubleStream;
+pub fn double_stream_from(vm: mut Vm, from: Ref, _what: i32, side_by_side: bool) -> Ref ! Thrown {
+    let s = try supplied(mut vm, from)
+    return try double_spliterator_stream(mut vm, s, side_by_side)
+}
+
+// Paths of several parts.
+
+//@ java/nio/file/Path.resolve(Ljava/lang/String;[Ljava/lang/String;)Ljava/nio/file/Path;
+pub fn resolve_texts(vm: mut Vm, this: Ref, first: Ref, more: Ref) -> Ref ! Thrown {
+    var at = try resolve_text(mut vm, this, first)
+    for i in 0..try vm.array_length(more) {
+        let next = try vm.load_r(more, i)
+        at = try resolve_text(mut vm, at, next)
+    }
+    return at
+}
+
+//@ java/nio/file/Path.resolve(Ljava/nio/file/Path;[Ljava/nio/file/Path;)Ljava/nio/file/Path;
+pub fn resolve_paths(vm: mut Vm, this: Ref, first: Ref, more: Ref) -> Ref ! Thrown {
+    var at = try resolve_path(mut vm, this, first)
+    for i in 0..try vm.array_length(more) {
+        let next = try vm.load_r(more, i)
+        at = try resolve_path(mut vm, at, next)
+    }
+    return at
+}
+
+// Regular expressions.
+
+/// The number of each group that has a name, by it.
+//@ java/util/regex/Pattern.namedGroups()Ljava/util/Map;
+pub fn named_groups(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    let names = if let Regex(p) = vm.objects[this.page()].value[this.slot()].data { p.value.named_groups() } else { [] }
+    let out = new_table(mut vm, HASH_MAP, false)
+    for (name, k) in names {
+        let key = vm.new_text(name.copy())
+        let number = box_int(mut vm, k)
+        _ = try table_put(mut vm, out, key, number)
+    }
+    return try unmodifiable_map(mut vm, out)
+}
+
+//@ java/util/regex/MatchResult.namedGroups()Ljava/util/Map;
+pub fn match_named_groups(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let pattern = try vm.get_r(this, 0)
+    return try named_groups(mut vm, pattern)
+}

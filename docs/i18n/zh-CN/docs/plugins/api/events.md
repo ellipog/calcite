@@ -402,6 +402,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | `spawner` | `block_pos` | 否 | 如果来自方块，则为生成它的刷怪笼或试炼刷怪笼。1.21 起的宿主会发送。 可选。 |
 | `thrower` | [`handle:player`](README.md#handles) | 否 | 投掷它的玩家，适用于由物品投出的实体：雪球、鸡蛋、末影珍珠、药水、附魔之瓶、风弹、三叉戟或烟花火箭。此时 `hand` 和 `stack` 是该玩家的。1.21 起的宿主会发送。 可选。 |
 | `spends` | `bool` | 是 | 投掷是否消耗一个 `stack`。1.21 起的宿主会发送。 可选。 |
+| `gone` | `nbt` | 否 | 事件提到的、已经不在的东西，例如击中目标的雪球或已爆炸的 TNT。由 compound 组成的列表：句柄 `entity` 和 `world`，以及 `body`，即带有 `id` 和 `UUID` 的保存数据。1.21 起的宿主会发送。 可选。 |
 
 ## entity_remove
 
@@ -436,6 +437,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | `direct` | [`handle:entity`](README.md#handles) | 否 | 命中的实体，仅在与 `attacker` 不同时提供，例如箭。1.21 起的宿主会发送。 可选。 |
 | `amount` | `f32` | 是 | 盾牌和护甲减免前的伤害。在伤害冷却期间，只是超出上次攻击的部分。须为不小于 0 的有限值。 |
 | `knockback` | `f64` | 是 | 伤害自带的推开力度。须为不小于 0 的有限值。 |
+| `gone` | `nbt` | 否 | 事件提到的、已经不在的东西，例如击中目标的雪球或已爆炸的 TNT。由 compound 组成的列表：句柄 `entity` 和 `world`，以及 `body`，即带有 `id` 和 `UUID` 的保存数据。1.21 起的宿主会发送。 可选。 |
 
 ## entity_death
 
@@ -529,6 +531,8 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | `actor` | `nbt` | 否 | 引发爆炸者。服务器知道时，为一个复合标签，其中 `uuid` 为四个整数。1.11 起的宿主会发送。 可选。 |
 | `entity` | [`handle:entity`](README.md#handles) | 否 | 爆炸的实体，前提是它还在世界中。点燃的 TNT 和末地水晶此时已经消失。1.21 起的宿主会发送。 可选。 |
 | `uuid` | `str` | 否 | 爆炸实体的 UUID，无论它是否还在，只要服务器知道。1.21 起的宿主会发送。 可选。 |
+| `fire` | `bool` | 是 | 是否在破坏方块的地方留下火。1.21 起的宿主会发送。 可选。 |
+| `gone` | `nbt` | 否 | 事件提到的、已经不在的东西，例如击中目标的雪球或已爆炸的 TNT。由 compound 组成的列表：句柄 `entity` 和 `world`，以及 `body`，即带有 `id` 和 `UUID` 的保存数据。1.21 起的宿主会发送。 可选。 |
 
 ## entity_target
 
@@ -1310,6 +1314,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | `entity` | [`handle:entity`](README.md#handles) | 否 | 爆炸的实体，前提是它还在世界中。 可选。 |
 | `uuid` | `str` | 否 | 爆炸实体的 UUID，无论它是否还在，只要服务器知道。 可选。 |
 | `actor` | `nbt` | 否 | 引发爆炸者。服务器知道时，为一个复合标签，其中 `uuid` 为四个整数。 可选。 |
+| `gone` | `nbt` | 否 | 事件提到的、已经不在的东西，例如击中目标的雪球或已爆炸的 TNT。由 compound 组成的列表：句柄 `entity` 和 `world`，以及 `body`，即带有 `id` 和 `UUID` 的保存数据。 可选。 |
 
 ## entity_change_block
 
@@ -1388,6 +1393,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | `seconds` | `f32` | 是 | 燃烧的秒数，尚未因盔甲缩短。 |
 | `by` | [`handle:entity`](README.md#handles) | 否 | 点燃它的实体，例如着火的僵尸、箭或闪电。 可选。 |
 | `why` | `str` | 否 | `entity`、`fire`、`lava` 或 `sun`。 |
+| `gone` | `nbt` | 否 | 事件提到的、已经不在的东西，例如击中目标的雪球或已爆炸的 TNT。由 compound 组成的列表：句柄 `entity` 和 `world`，以及 `body`，即带有 `id` 和 `UUID` 的保存数据。 可选。 |
 
 ## player_fish
 
@@ -1497,6 +1503,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | `direct` | [`handle:entity`](README.md#handles) | 否 | 命中的实体，仅在与 `attacker` 不同时提供，例如箭。 可选。 |
 | `amount` | `f32` | 是 | 伤害。`breaks` 为真时更改它没有作用。 |
 | `breaks` | `bool` | 否 | 是否即将损坏。 |
+| `gone` | `nbt` | 否 | 事件提到的、已经不在的东西，例如击中目标的雪球或已爆炸的 TNT。由 compound 组成的列表：句柄 `entity` 和 `world`，以及 `body`，即带有 `id` 和 `UUID` 的保存数据。 可选。 |
 
 ## hanging_break
 
@@ -1514,6 +1521,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | `direct` | [`handle:entity`](README.md#handles) | 否 | 命中的实体，仅在与 `by` 不同时提供，例如箭。 可选。 |
 | `source` | [`handle:registry_entry`](README.md#handles) | 否 | 受到伤害时的伤害类型。 可选。 |
 | `item` | `bool` | 否 | 是否只打落展示框中的物品，展示框本身留下。 |
+| `gone` | `nbt` | 否 | 事件提到的、已经不在的东西，例如击中目标的雪球或已爆炸的 TNT。由 compound 组成的列表：句柄 `entity` 和 `world`，以及 `body`，即带有 `id` 和 `UUID` 的保存数据。 可选。 |
 
 ## entity_air
 
@@ -1588,6 +1596,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | `why` | `str` | 否 | 任何攻击都有的击退为 `hurt`，疾跑或魔咒附加的为 `attack`，此外有 `sweep`、`shield`，箭自身的为 `projectile`，以及 `explosion`。 |
 | `strength` | `f64` | 否 | 强度，尚未计入抗性。 |
 | `push` | `vec3` | 是 | 对其运动的增量，单位为每 tick 方块数。 |
+| `gone` | `nbt` | 否 | 事件提到的、已经不在的东西，例如击中目标的雪球或已爆炸的 TNT。由 compound 组成的列表：句柄 `entity` 和 `world`，以及 `body`，即带有 `id` 和 `UUID` 的保存数据。 可选。 |
 
 ## client_payload
 
@@ -1644,6 +1653,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
 | `commands` | `list:str` | 是 | 命令的名称，不含 `/`。 |
+| `trees` | `list:nbt` | 是 | 客户端为你的命令显示的参数，用来代替注册时的参数：一个最初为空的列表，可向其中添加包含 `commands`（命令的句柄）和 `nodes` 的复合标签。如果没有节点，客户端就不显示这些命令。服务器仍按注册时的方式读取命令。 |
 
 ## client_options
 
@@ -1776,11 +1786,12 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | `face` | [`enum:Face`](types.md#face) | 否 | 该方块的面。 可选。 |
 | `lingering` | `bool` | 否 | 是否为滞留药水。 |
 | `targets` | [`list:handle:entity`](README.md#handles) | 是 | 如果药水有效果，则为受到效果的对象：附近的生物和玩家。处理程序可以加入同一世界的其他对象。滞留药水时为空。 |
-| `strengths` | `nbt` | 是 | 小数列表，与 `targets` 一一对应：效果到达的强度，最大为 1。为 0 的对象不受影响。 |
+| `strengths` | `list:f64` | 是 | 小数列表，与 `targets` 一一对应：效果到达的强度，最大为 1。为 0 的对象不受影响。 |
 | `hurt` | [`list:handle:entity`](README.md#handles) | 是 | 被它的水伤害的对象。处理程序可以去掉一些，也可以加入其他生物。 可选。 |
 | `put_out` | [`list:handle:entity`](README.md#handles) | 是 | 身上着火、会被它的水扑灭的对象。 可选。 |
 | `refreshed` | [`list:handle:entity`](README.md#handles) | 是 | 因它的水获得空气的美西螈。 可选。 |
 | `cloud` | [`handle:entity`](README.md#handles) | 否 | 滞留药水留下的云雾。它还不在世界里，处理程序可以更改它。 可选。 |
+| `gone` | `nbt` | 否 | 事件提到的、已经不在的东西，例如击中目标的雪球或已爆炸的 TNT。由 compound 组成的列表：句柄 `entity` 和 `world`，以及 `body`，即带有 `id` 和 `UUID` 的保存数据。 可选。 |
 
 ## entity_breed
 
@@ -2186,6 +2197,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | `face` | [`enum:Face`](types.md#face) | 否 | 该方块的面。 可选。 |
 | `xp` | `i32` | 是 | 经验值，0 表示没有。 |
 | `shows` | `bool` | 是 | 是否能看到和听到飞溅。 |
+| `gone` | `nbt` | 否 | 事件提到的、已经不在的东西，例如击中目标的雪球或已爆炸的 TNT。由 compound 组成的列表：句柄 `entity` 和 `world`，以及 `body`，即带有 `id` 和 `UUID` 的保存数据。 可选。 |
 
 ## item_merge
 
@@ -2678,6 +2690,129 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | --- | --- | --- | --- |
 | `plugin` | `str` | 否 | 区块所等待的插件的 ID。 |
 
+## map_ready
+
+一张地图被创建，或在服务器启动后第一次被读取。在该刻结束时触发。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 173 | 1.21 | global | 否 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `map` | `i32` | 否 | 地图的编号。 |
+
+## map_wanted
+
+某个玩家的物品栏中或附近的物品展示框中有一张由插件绘制的地图。每刻结束时为每一张触发，展示框中的每十刻触发一次。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 174 | 1.21 | global | 否 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
+| `map` | `i32` | 否 | 地图的编号。 |
+| `whole` | `bool` | 否 | 是否从未向该玩家发送过它。 |
+| `due` | `bool` | 否 | 是否轮到向该玩家发送地图上的内容，每五次一次。 |
+
+## loot_generate
+
+有人打开箱子、其他容器或运输载具，或有东西查看其内容，它的战利品已从战利品表中抽出，即将放入。取消后它是空的。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 175 | 1.21 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 否 | 世界。 |
+| `pos` | `block_pos` | 否 | 该容器，或载具所在的方块。 |
+| `at` | `vec3` | 否 | 战利品所对应的位置：容器的中心，或载具所在之处。 |
+| `table` | `str` | 否 | 战利品表，例如 `minecraft:chests/simple_dungeon`。 |
+| `items` | `list:item` | 是 | 抽出的内容，尚未拆分并分散到各槽位。 |
+| `luck` | `f32` | 否 | 抽取时的幸运值。 |
+| `entity` | [`handle:entity`](README.md#handles) | 否 | 若是载具，则为该载具。 可选。 |
+| `source` | `str` | 否 | 造成变化的实体的类型，例如 `minecraft:player`；没有实体时为空。 |
+| `actor` | `nbt` | 否 | 造成变化者，为一个复合标签，其中 `uuid` 为四个整数。 可选。 |
+
+## crafter_craft
+
+合成器即将合成。取消后其中的物品保留。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 176 | 1.21 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 否 | 世界。 |
+| `pos` | `block_pos` | 否 | 该合成器。 |
+| `recipe` | `str` | 否 | 配方。 |
+| `result` | `item` | 是 | 它合成的物品。 |
+
+## block_cook
+
+食物开始在营火上烹饪或已经烤好，或者酿造台开始酿造。取消后，烤好的食物留在营火上，下一刻会再次询问；对刚开始的不起作用。熔炉使用 `furnace_start` 和 `furnace_smelt`。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 177 | 1.21 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 否 | 世界。 |
+| `pos` | `block_pos` | 否 | 该营火或酿造台。 |
+| `what` | `str` | 否 | `campfire_start`，烤好的食物为 `campfire`，或 `brewing_start`。 |
+| `item` | `item` | 否 | 食物，或酿造所用的材料。 |
+| `result` | `item` | 是 | 烤好的食物会变成什么。 可选。 |
+| `recipe` | `str` | 否 | 配方；酿造台时为空。 |
+| `slot` | `i32` | 否 | 它在营火或酿造台中的槽位。 |
+| `ticks` | `i32` | 是 | 对刚开始的，从现在起需要多少刻。 |
+| `total` | `i32` | 是 | 酿造台的箭头把多少刻当作全部时间。 |
+| `source` | `str` | 否 | 把食物放上营火的实体的类型，例如 `minecraft:player`；没有实体时为空。 |
+| `actor` | `nbt` | 否 | 放上食物者，为一个复合标签，其中 `uuid` 为四个整数。 可选。 |
+
+## block_destroy
+
+一个方块即将在没有人挖掘的情况下损坏，例如失去依附墙面的火把、被水冲到的植物，或被命令破坏的方块。取消后它保持不变。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 178 | 1.21 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 否 | 世界。 |
+| `pos` | `block_pos` | 否 | 该方块。 |
+| `was` | `u32` | 否 | 当前的运行时方块状态 ID。 |
+| `state` | `u32` | 否 | 它留下的运行时方块状态 ID：空气，或它所在的水。 |
+| `effect` | `u32` | 是 | 播放哪个方块的粒子和声音，为运行时方块状态 ID。空气则不播放。 |
+| `drops` | `bool` | 是 | 是否掉落物品。 |
+| `source` | `str` | 否 | 造成变化的实体的类型，例如 `minecraft:player`；没有实体时为空。 |
+| `actor` | `nbt` | 否 | 造成变化者，为一个复合标签，其中 `uuid` 为四个整数。 可选。 |
+
+## block_ring
+
+音符盒即将演奏，或钟即将敲响，或敲响后的钟显示附近的袭击者。取消后前两者不会发声。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 179 | 1.21 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 否 | 世界。 |
+| `pos` | `block_pos` | 否 | 该方块。 |
+| `what` | `str` | 否 | `note`、`bell`，或表示袭击者的 `resonate`。 |
+| `instrument` | `str` | 是 | 音符盒的乐器，与方块状态中的名称相同，例如 `harp`。 可选。 |
+| `note` | `i32` | 是 | 它的音高，0 到 24。 可选。 |
+| `side` | [`enum:Face`](types.md#face) | 否 | 钟被敲击的一面。 可选。 |
+| `entities` | [`list:handle:entity`](README.md#handles) | 否 | 将会发光的袭击者。 可选。 |
+| `source` | `str` | 否 | 敲钟的实体的类型，例如 `minecraft:player`；没有实体时为空。 |
+| `actor` | `nbt` | 否 | 敲钟者，为一个复合标签，其中 `uuid` 为四个整数。 可选。 |
+
 ## lectern_take
 
 玩家正要从讲台上取走书。取消后书会留在原处。
@@ -2954,6 +3089,20 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | `old` | `item` | 否 | 变化前的内容。原本为空时省略。 可选。 |
 | `item` | `item` | 否 | 现在的内容。为空时省略。 可选。 |
 | `triggers` | `bool` | 是 | 检查物品栏的进度是否得知此变化。 |
+
+## container_closing
+
+玩家打开的菜单即将关闭，槽位中和光标上的物品都还在。处理函数从中取走的物品不会还给玩家。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 200 | 1.21 | region | 否 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
+| `info` | `nbt` | 否 | `menu_info` 对该菜单给出的内容。 |
+| `reason` | `str` | 否 | 关闭的原因，与 `container_close` 相同。 |
 
 ## player_join_place
 

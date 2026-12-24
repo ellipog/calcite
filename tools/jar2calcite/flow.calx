@@ -125,7 +125,7 @@ enum Piece {
     At(usize)
 }
 
-enum Does { ToClass, ToName, ToPackage, ToSimple, ObjectClass, Parent, Above, Interfaces, Outer, Inner, Item, Format, Replace, Join }
+enum Does { ToClass, ToName, ToPackage, ToSimple, ObjectClass, Parent, Above, Interfaces, Outer, Inner, Permitted, Item, Format, Replace, Join }
 
 impl Taken {
     // What's taken `next` from what's taken like this.
@@ -981,7 +981,7 @@ impl Flow {
             }
         }
         var out: List<Value> = []
-        for name in self.types_of(p, i, v, 0) {
+        for name in self.types_of(p, i, v) {
             if name.starts_with("[") or holds_class(name) != Holds.Nothing {
                 continue
             }
@@ -1114,7 +1114,7 @@ impl Flow {
             },
             Store(83, a, _, v) => {
                 if let there = self.place(p, i, a) {
-                    let of = self.type_of(p, i, a, 0)
+                    let of = self.type_of(p, i, a)
                     self.goes_as(p, i, v, if of.starts_with("[") { of } else { "Ljava/lang/Object;" }, there)
                 }
             },
@@ -1200,7 +1200,7 @@ impl Flow {
         if let Int(n) = v {
             return Piece.Fixed("{n}")
         }
-        if val_kind(v) == Kind.R and holds_class(self.type_of(p, i, v, 0)) == Holds.Texts {
+        if val_kind(v) == Kind.R and holds_class(self.type_of(p, i, v)) == Holds.Texts {
             if let at = self.place(p, i, v) {
                 return Piece.At(at)
             }
@@ -1623,7 +1623,7 @@ impl Flow {
             },
             _ => {},
         }
-        let name = self.type_of(p, i, v, 0)
+        let name = self.type_of(p, i, v)
         return if name.starts_with("[") { name } else { String() }
     }
 
@@ -1802,6 +1802,10 @@ impl Flow {
         let runs = m.owner == "org/bukkit/plugin/EventExecutor" and m.name == "create"
         if m.owner == "java/lang/Class" or reflects or runs {
             self.calls.insert("{m.owner[(m.owner.find_last("/") ?? 0) + 1..]}.{m.name}")
+        }
+        // Each way to write into a field counts as one.
+        if (m.owner == "java/lang/reflect/Field" and m.name.starts_with("set") and m.name != "setAccessible") or (m.owner == "sun/misc/Unsafe" and ["put", "compareAndSwap", "getAnd"].any(|w| m.name.starts_with(w))) {
+            self.calls.insert("Field.set")
         }
         if (m.owner.starts_with("java/util/zip/") or m.owner.starts_with("java/util/jar/")) and (m.name == "entries" or m.name == "stream" or m.name == "getNextEntry" or m.name == "getNextJarEntry") {
             self.goes_over_jars = true
@@ -1992,6 +1996,7 @@ impl Flow {
             "getGenericSuperclass" | "getGenericInterfaces" => self.step_from(Does.Above, first, to),
             "getEnclosingClass" | "getDeclaringClass" | "getNestHost" => self.step_from(Does.Outer, first, to),
             "getDeclaredClasses" | "getClasses" => self.step_from(Does.Inner, first, to),
+            "getPermittedSubclasses" => self.step_from(Does.Permitted, first, to),
             "getComponentType" | "componentType" => self.step_from(Does.Item, first, to),
             _ => {
                 if holds(result_of(m.desc)) == Holds.Texts {
@@ -2534,6 +2539,11 @@ impl Flow {
                     self.add(to, Value.Class(inner))
                 }
             },
+            Permitted => {
+                for below in p.permitted_classes(c) {
+                    self.add(to, Value.Class(below))
+                }
+            },
             _ => {
                 let name = p.classes[class].name.copy()
                 if name.starts_with("[L") {
@@ -2884,100 +2894,96 @@ impl Flow {
     }
 
     // The class the code of the function being read has for a value, or `Object`.
-    fn type_of(self, p: Program, i: usize, v: Val, depth: i32) -> String {
-        let object = String("java/lang/Object")
-        if depth > 8 {
-            return object
-        }
-        match v {
-            Temp(t, _) => {
-                let op = self.defs[usize.wrap(t)].copy() else return object
-                return match op {
-                    New(name) => name,
-                    Copy(x) => self.type_of(p, i, x, depth + 1),
-                    Cast(name, _) => name,
-                    GetField(m, _) => class_in(m.desc),
-                    GetStatic(m) => class_in(m.desc),
-                    Call(_, m, _) => class_in(result_of(m.desc)),
-                    ClassOf(_) => "java/lang/Class",
-                    NewArray(of, _) => "[{of}",
-                    NewMulti(name, _) => name,
-                    Concat(_, _, _, _) => "java/lang/String",
-                    Load(50, a, _) => {
-                        let of = self.type_of(p, i, a, depth + 1)
-                        if of.starts_with("[") { class_in(of[1..].copy()) } else { object }
-                    },
-                    _ => object,
-                }
-            },
-            Text(_) => return "java/lang/String",
-            Local(n, _) => return self.type_of_local(p, i, n, depth),
-            _ => return object,
-        }
+    fn type_of(self, p: Program, i: usize, v: Val) -> String {
+        let all = self.types_of(p, i, v)
+        return if all.len() == 1 { all[0].copy() } else { "java/lang/Object" }
     }
 
-    // Every type a value can be of, where it's a variable's place that several share.
-    fn types_of(self, p: Program, i: usize, v: Val, depth: i32) -> List<String> {
-        if let Temp(t, _) = v {
-            if let Copy(x) = self.defs[usize.wrap(t)] {
-                if depth <= 8 {
-                    return self.types_of(p, i, x, depth + 1)
-                }
-            }
-        }
-        let Local(n, _) = v else return [self.type_of(p, i, v, depth)]
-        let one = self.type_of_local(p, i, n, depth)
-        if one != "java/lang/Object" or depth > 8 {
-            return [one]
-        }
+    // Every type a value can be of. A variable's place that several share has those of all it's given.
+    fn types_of(self, p: Program, i: usize, v: Val) -> List<String> {
+        var seen: List<(i32, usize)> = []
         var out: List<String> = []
-        for b in p.functions[i].body.blocks {
-            for s in b.stmts {
-                let SetLocal(to, x) = s.op else continue
-                if to != n or x == Val.Null or val_kind(x) != Kind.R {
-                    continue
-                }
-                for name in self.types_of(p, i, x, depth + 1) {
-                    if not out.contains(name) {
-                        out.push(name.copy())
-                    }
-                }
-            }
-        }
+        self.add_types_of(p, i, v, 0, mut seen, mut out)
         return out
     }
 
-    fn type_of_local(self, p: Program, i: usize, n: i32, depth: i32) -> String {
-        let object = String("java/lang/Object")
+    // Adds the types of `v`, or of what's in it as an array, `inside` arrays deep. Each variable is looked at
+    // once: they can be given to each other in more ways than could ever be gone through.
+    fn add_types_of(self, p: Program, i: usize, v: Val, inside: usize, seen: mut List<(i32, usize)>, out: mut List<String>) {
+        let object = "java/lang/Object"
+        var name = String(object)
+        match v {
+            Null => return,
+            Text(_) => name = "java/lang/String",
+            Local(n, _) => {
+                if not seen.contains((n, inside)) {
+                    seen.push((n, inside))
+                    self.add_types_of_local(p, i, n, inside, mut seen, mut out)
+                }
+                return
+            },
+            Temp(t, _) => {
+                if let op = self.defs[usize.wrap(t)].copy() {
+                    match op {
+                        Copy(x) => {
+                            self.add_types_of(p, i, x, inside, mut seen, mut out)
+                            return
+                        },
+                        // Nothing real has arrays in more arrays than this, but a variable can be given what's in itself.
+                        Load(50, a, _) => if inside < 8 {
+                            self.add_types_of(p, i, a, inside + 1, mut seen, mut out)
+                            return
+                        },
+                        New(made) => name = made,
+                        Cast(to, _) => name = to,
+                        GetField(m, _) => name = class_in(m.desc),
+                        GetStatic(m) => name = class_in(m.desc),
+                        Call(_, m, _) => name = class_in(result_of(m.desc)),
+                        ClassOf(_) => name = "java/lang/Class",
+                        NewArray(of, _) => name = "[{of}",
+                        NewMulti(of, _) => name = of,
+                        Concat(_, _, _, _) => name = "java/lang/String",
+                        _ => {},
+                    }
+                }
+            },
+            _ => {},
+        }
+        add_type(name, inside, mut out)
+    }
+
+    fn add_types_of_local(self, p: Program, i: usize, n: i32, inside: usize, seen: mut List<(i32, usize)>, out: mut List<String>) {
         let file = p.functions[i].class
         let method = p.functions[i].method
-        var found = String()
         if let at = p.functions[i].body.params.position(|x| x.0 == n and x.1 == Kind.R) {
             let is_static = p.files[file].methods[method].is_static()
             if at == 0 and not is_static {
-                found = p.files[file].name.copy()
+                add_type(p.files[file].name, inside, mut out)
             } else if let ok(sig) = signature(p.files[file].methods[method].desc) {
-                found = class_in(sig.params[if is_static { at } else { at - 1 }])
+                add_type(class_in(sig.params[if is_static { at } else { at - 1 }]), inside, mut out)
             }
         }
         if p.functions[i].body.locals.contains((n, Kind.R)) {
-            // Every value it's given has to be of one type.
             for b in p.functions[i].body.blocks {
                 for s in b.stmts {
                     let SetLocal(to, x) = s.op else continue
-                    if to != n or x == Val.Null or val_kind(x) != Kind.R {
-                        continue
-                    }
-                    let one = self.type_of(p, i, x, depth + 1)
-                    if found.is_empty() {
-                        found = one
-                    } else if found != one {
-                        return object
+                    if to == n and val_kind(x) == Kind.R {
+                        self.add_types_of(p, i, x, inside, mut seen, mut out)
                     }
                 }
             }
         }
-        return if found.is_empty() { object } else { found }
+    }
+}
+
+// Adds the type of what's in a `name`, `inside` arrays deep.
+fn add_type(name: String, inside: usize, out: mut List<String>) {
+    var one = name.copy()
+    for _ in 0..inside {
+        one = if one.starts_with("[") { class_in(one[1..].copy()) } else { "java/lang/Object" }
+    }
+    if not out.contains(one) {
+        out.push(one)
     }
 }
 

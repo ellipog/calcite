@@ -226,7 +226,7 @@ pub fn faster(ctx: GlobalCtx, e: Event) ! AbiError {
 | `"player_chat"` | 是 | `player`、`message`、`filter_mask`*?、`excluded_recipients`*? |
 | `"command_preprocess"` | 是 | `player`?、`command`*、`rcon`? |
 | `"unknown_command"` | 否 | `player`?, `command`, `message`*?, `rcon`? |
-| `"commands_sent"` | 否 | `player`, `commands`* |
+| `"commands_sent"` | 否 | `player`, `commands`*, `trees`* |
 | `"player_interact_block"` | 是 | `player`、`pos`、`face`、`hand`、`at`、`item`? |
 | `"player_interact_entity"` | 是 | `player`、`entity`、`hand`、`at` |
 | `"player_attack_entity"` | 是 | `player`、`entity` |
@@ -324,6 +324,7 @@ pub fn faster(ctx: GlobalCtx, e: Event) ! AbiError {
 | `"inventory_click"` | 是 | `player`、`inventory`、`slot`、`button`、`action`、`carried`?、`menu`?、`accepts`?、`gives`?、`most`? |
 | `"virtual_menu"` | 否 | `uuid`、`view`、`key`、`phase`、`size`、`player`?、`slot`?、`button`?、`action`?、`carried`?、`inventory`? |
 | `"container_open"` | 是 | `player`、`pos`?、`inventory`、`info`?、`title`*? |
+| `"container_closing"` | 否 | `player`、`info`、`reason` |
 | `"container_close"` | 否 | `player`、`inventory`、`info`?、`reason`? |
 | `"craft_item"` | 是 | `player`、`recipe`、`result`*、`grid`、`width`、`batch`、`action`、`button` |
 | `"player_crafted"` | 否 | `player`、`recipe`、`result`、`grid`、`width`、`batch`、`batches`、`action`、`button` |
@@ -454,17 +455,19 @@ API 1.5 新增 `"world_restore_result"`，即 `world_restore` 调用的结果。
 
 关闭已打开的菜单或切换到其他菜单时，`"container_close"` 触发一次，虚拟菜单也一样。玩家断开连接时，它在 `"player_quit"` 之前触发。只读快照 `inventory` 仅包含关闭时的容器槽位，处理函数返回后即失效。该处理函数不能取消关闭操作，也不能打开虚拟菜单。打开请求遭拒或玩家关闭自己的物品栏时，不会触发此事件。
 
+`"container_closing"` 在此之前触发，此时菜单仍然打开，槽位中和光标上的物品都还在。`menu_info` 和 `inventory_find` 给出它当时的样子，`inventory_set` 可以修改它。处理函数取走的物品不会还给玩家，玩家正在离开服务器时也一样。关闭操作不能取消，处理函数打开的菜单会在关闭之后打开。
+
 ### 实体 {#entities}
 
 | 事件 | 可取消 | 字段 |
 | --- | --- | --- |
-| `"entity_spawn"` | 是 | `entity`, `reason`, `why`?, `kind`?, `world`?, `at`?, `placer`?, `on`?, `face`?, `hand`?, `stack`?, `made_of`?, `dropper`?, `bolt`?, `spawner`?, `thrower`?, `spends`*? |
+| `"entity_spawn"` | 是 | `entity`, `reason`, `why`?, `kind`?, `world`?, `at`?, `placer`?, `on`?, `face`?, `hand`?, `stack`?, `made_of`?, `dropper`?, `bolt`?, `spawner`?, `thrower`?, `spends`*?, `gone`? |
 | `"entity_add"` | 否 | `entity`, `world` |
 | `"entity_shear"` | 是 | `player`, `entity`, `item`, `hand` |
 | `"entity_shoot"` | 是 | `entity`, `projectile`, `world`, `weapon`, `ammo`, `hand`, `force` |
 | `"entity_change_block"` | 是 | `entity`, `world`, `pos`, `from`, `state` |
 | `"entity_remove"` | 否 | `entity`、`reason`、`why`?、`body`?、`world`?、`at`? |
-| `"entity_damage"` | 是 | `entity`、`source`、`attacker`?、`direct`?、`amount`*、`knockback`* |
+| `"entity_damage"` | 是 | `entity`、`source`、`attacker`?、`direct`?、`amount`*、`knockback`*, `gone`? |
 | `"entity_death"` | 否 | `entity`、`killer`?、`weapon`?、`drops`*、`xp`*、`source`?、`attacker`?、`direct`? |
 | `"entity_heal"` | 是 | `entity`、`amount`*、`reason` |
 | `"effect_apply"` | 是 | `entity`、`effect`、`duration`*、`amplifier`*、`cause`、`instant`、`player`?、`potion`?、`source_uuid`?、`flags`*、`current_duration`?、`current_amplifier`?、`current_flags`?、`cloud_uuid`? |
@@ -475,35 +478,37 @@ API 1.5 新增 `"world_restore_result"`，即 `world_restore` 调用的结果。
 | `"player_equipment_changed"` | 否 | `player`, `revision`, `initial`, `before`, `after`, `unavailable`? |
 | `"falling_block_land"` | 否 | `entity`、`world`、`pos`、`state`、`dropped` |
 | `"projectile_hit"` | 是 | `projectile`、`entity`?、`pos`? |
-| `"explosion"` | 是 | `world`, `center`, `power`*, `blocks`*, `entities`, `cause`?, `source`?, `actor`?, `entity`?, `uuid`? |
-| `"explosion_blocks"` | 是 | `world`, `center`, `power`, `blocks`*, `effect`, `yield`*, `source`, `entity`?, `uuid`?, `actor`? |
+| `"explosion"` | 是 | `world`, `center`, `power`*, `blocks`*, `entities`, `cause`?, `source`?, `actor`?, `entity`?, `uuid`?, `fire`*?, `gone`? |
+| `"explosion_blocks"` | 是 | `world`, `center`, `power`, `blocks`*, `effect`, `yield`*, `source`, `entity`?, `uuid`?, `actor`?, `gone`? |
 | `"entity_target"` | 是 | `entity`、`target`*?、`was`?、`why`? |
-| `"entity_combust"` | 是 | `entity`, `seconds`*, `by`?, `why` |
+| `"entity_combust"` | 是 | `entity`, `seconds`*, `by`?, `why`, `gone`? |
 | `"entity_interact"` | 是 | `entity`, `world`, `pos`, `how` |
 | `"entity_mount"` | 是 | `entity`, `vehicle`, `on`, `asked` |
-| `"vehicle_damage"` | 是 | `entity`, `source`, `attacker`?, `direct`?, `amount`*, `breaks` |
+| `"vehicle_damage"` | 是 | `entity`, `source`, `attacker`?, `direct`?, `amount`*, `breaks`, `gone`? |
 | `"vehicle_move"` | 否 | `entity`, `world`, `from`, `to`, `from_yaw`, `from_pitch`, `yaw`, `pitch` |
-| `"hanging_break"` | 是 | `entity`, `cause`, `by`?, `direct`?, `source`?, `item` |
+| `"hanging_break"` | 是 | `entity`, `cause`, `by`?, `direct`?, `source`?, `item`, `gone`? |
 | `"entity_leash"` | 是 | `entity`, `holder`?, `player`?, `hand`?, `why` |
 | `"entity_tame"` | 是 | `entity`, `owner` |
 | `"creeper_charge"` | 是 | `entity`, `bolt`? |
-| `"entity_knockback"` | 是 | `entity`, `by`?, `direct`?, `source`?, `why`, `strength`, `push`* |
+| `"entity_knockback"` | 是 | `entity`, `by`?, `direct`?, `source`?, `why`, `strength`, `push`*, `gone`? |
 | `"item_despawn"` | 是 | `entity`, `at` |
 | `"item_merge"` | 是 | `entity`, `target` |
-| `"potion_splash"` | 是 | `entity`, `world`, `at`, `hit`?, `pos`?, `face`?, `lingering`, `targets`*, `strengths`*, `hurt`*?, `put_out`*?, `refreshed`*?, `cloud`? |
+| `"potion_splash"` | 是 | `entity`, `world`, `at`, `hit`?, `pos`?, `face`?, `lingering`, `targets`*, `strengths`*, `hurt`*?, `put_out`*?, `refreshed`*?, `cloud`?, `gone`? |
 | `"entity_breed"` | 是 | `entity`, `mother`, `father`, `breeder`?, `xp`* |
 | `"player_totem"` | 否 | `player`, `hand`?, `saves`* |
 | `"slime_split"` | 是 | `body`, `world`, `count`* |
 | `"stand_swap"` | 是 | `player`, `entity`, `hand`, `slot`, `held`?, `has`? |
 | `"entity_air"` | 是 | `entity`, `had`, `air`* |
 | `"merchant_offer"` | 是 | `entity`, `offer`* |
-| `"xp_bottle"` | 否 | `entity`, `hit`?, `pos`?, `face`?, `xp`*, `shows`* |
+| `"xp_bottle"` | 否 | `entity`, `hit`?, `pos`?, `face`?, `xp`*, `shows`*, `gone`? |
 | `"cloud_apply"` | 是 | `entity`, `targets`* |
 | `"entity_moved"` | 是 | `entity`, `world`, `from`, `to_world`*, `to`* |
 | `"portal_touch"` | 是 | `entity`, `world`, `pos`, `kind` |
 | `"portal_use"` | 是 | `entity`、`from`、`to`*、`kind`?、`at`*?、`search_radius`*?、`creates`*?、`creation_radius`*? |
 
 `"entity_add"`、`"entity_remove"`、`"vehicle_move"` 和 `"portal_touch"` 在刻结束时触发，针对这一刻里发生的事。`"entity_remove"` 的实体此时已经不在，请读取 `body`。与 `"entity_spawn"` 不同，随区块加载或来自其他维度的实体也会触发 `"entity_add"`。
+
+事件提到造成伤害的东西时，它可能已经不在了：击中目标的雪球、碎掉的药水、已爆炸的 TNT。这时用它的句柄调用什么也找不到，请在 `gone` 中读取它原来是什么。
 
 `"entity_air"`、`"vehicle_move"`、`"portal_touch"` 和 `"player_exhaustion"` 可能每刻都会为每个相关实体触发。请让这些处理程序尽快完成。
 
@@ -608,6 +613,13 @@ API 1.5 新增 `"world_restore_result"`，即 `world_restore` 调用的结果。
 | `"terrain_wanted"` | 否 | `plugin` |
 | `"chunk_entities"` | 否 | `world`, `x`, `z`, `loaded`, `entities` |
 | `"fluid_change"` | 是 | `world`, `pos`, `was`, `state`*, `cause`, `source`, `actor`? |
+| `"map_ready"` | 否 | `map` |
+| `"map_wanted"` | 否 | `player`, `map`, `whole`, `due` |
+| `"loot_generate"` | 是 | `world`, `pos`, `at`, `table`, `items`*, `luck`, `entity`?, `source`, `actor`? |
+| `"crafter_craft"` | 是 | `world`, `pos`, `recipe`, `result`* |
+| `"block_cook"` | 是 | `world`, `pos`, `what`, `item`, `result`*?, `recipe`, `slot`, `ticks`*, `total`*, `source`, `actor`? |
+| `"block_destroy"` | 是 | `world`, `pos`, `was`, `state`, `effect`*, `drops`*, `source`, `actor`? |
+| `"block_ring"` | 是 | `world`, `pos`, `what`, `instrument`*?, `note`*?, `side`?, `entities`?, `source`, `actor`? |
 
 `"brew_start"` 在酿造台消耗燃料开始新一批酿造时触发一次。`ticks` 的初始值考虑了燃料速度。设置 1 到 32767 的整数可同时更新酿造时间和进度条。载入已保存的进度后会继续酿造，无需重新开始。在 `"brew"` 触发前，酿造台会再次检查配方。
 
@@ -644,6 +656,8 @@ API 1.5 新增 `"world_restore_result"`，即 `world_restore` 调用的结果。
 `"weather_change"` 在天气周期、命令、插件世界设置或睡眠改变降雨或雷暴之前触发，使用全局实例和服务器的刻预算。取消会保留原有标志；自然天气周期仍会推进计时器并消耗相同的随机数。可以修改 `raining` 和 `thundering`。仅修改计时器不会触发该事件。
 
 `"rule_change"` 和 `"time_skip"` 在规则或时钟变化之前触发，使用全局实例和服务器的刻预算。插件自己所做的更改在该刻结束后触发。`"game_event"` 和 `"fluid_change"` 在方块所在区域内使用刻预算运行。几乎每一次脚步和每一次方块变化都会触发 `"game_event"`，因此请先检查 `event`。`"chunk_view"` 在刻末为该刻中区块有变化的每位玩家触发。`"chunk_entities"` 在区块已保存的实体进入世界后触发，并在它们被保存并离开世界之前再次触发。
+
+`"loot_generate"`、`"crafter_craft"`、`"block_cook"`、`"block_destroy"` 和 `"block_ring"` 在事情发生之前触发，在方块所在区域内使用刻预算运行。`"block_destroy"` 用于自行损坏或被命令破坏的方块；玩家挖掘方块时触发 `"block_break"`。`"map_ready"` 和 `"map_wanted"` 在刻末于全局实例中运行。只有插件用 `map_change` 声明由自己绘制的地图才会触发 `"map_wanted"`。
 
 `"world_load"` 和 `"world_unload"` 在打开或关闭世界的调用结束后，使用全局实例和服务器的刻预算运行，执行操作的插件自己也会收到。它们针对插件在服务器运行期间打开和关闭的世界触发，服务器启动和停止时处理自己的世界不会触发。触发 `"world_unload"` 时世界已不存在，因此请以 `name` 为准：`world` 只说明它原来的句柄是哪一个。
 
@@ -682,4 +696,4 @@ API 1.5 新增 `"world_restore_result"`，即 `world_restore` 调用的结果。
 
 重新加载成功后，先发送 `reason` 为 `reload` 的 `"plugin_disabled"`，再发送 `"plugin_enabled"`。加载或替换被拒绝时，不会发送启用或重新加载通知。插件因故障停用时，超时或燃料耗尽对应 `budget`，发生 panic 或返回错误状态对应 `faults`。通知会在失败的调用返回后，于下一刻或重新加载、关服之前送达。监听器引发的故障通知会等到当前通知结束。最终关服时按加载的逆序卸载插件，只向仍在运行的监听器发送 `unload`。可撤销的交接不会发送卸载通知。
 
-当前已触发：`"advancement_criterion"`、`"advancement_done"`、`"arrow_pickup"`、`"autosave"`、`"block_break"`、`"block_break_check"`、`"block_break_committed"`、`"block_burn"`、`"block_dispense"`、`"block_fade"`、`"block_form"`、`"block_grow"`、`"block_harvest"`、`"block_ignite"`、`"block_physics"`、`"block_place"`、`"block_placed"`、`"block_spread"`、`"book_edit"`、`"brew"`、`"brew_fuel"`、`"brew_start"`、`"bucket_entity"`、`"bucket_use"`、`"cauldron_change"`、`"chunk_entities"`、`"chunk_load"`、`"chunk_unload"`、`"chunk_view"`、`"client_channels"`、`"client_options"`、`"client_payload"`、`"cloud_apply"`、`"command_preprocess"`、`"commands_sent"`、`"configuration_start"`、`"container_close"`、`"container_open"`、`"craft_item"`、`"creative_slot"`、`"creeper_charge"`、`"datapack_reload"`、`"deep_sleep"`、`"effect_apply"`、`"egg_throw"`、`"elytra_boost"`、`"enchant_item"`、`"enchant_offers"`、`"entity_add"`、`"entity_air"`、`"entity_breed"`、`"entity_change_block"`、`"entity_combust"`、`"entity_damage"`、`"entity_death"`、`"entity_heal"`、`"entity_interact"`、`"entity_knockback"`、`"entity_leash"`、`"entity_mount"`、`"entity_moved"`、`"entity_remove"`、`"entity_shear"`、`"entity_shoot"`、`"entity_spawn"`、`"entity_tame"`、`"entity_target"`、`"explosion"`、`"explosion_blocks"`、`"falling_block_land"`、`"flower_pot"`、`"fluid_change"`、`"fluid_flow"`、`"furnace_burn"`、`"furnace_extract"`、`"furnace_smelt"`、`"furnace_start"`、`"game_event"`、`"hanging_break"`、`"hopper_pickup"`、`"hot_restart_adopt"`、`"inventory_click"`、`"inventory_close"`、`"inventory_slot_change"`、`"item_break"`、`"item_consumed"`、`"item_damage"`、`"item_despawn"`、`"item_drop"`、`"item_mend"`、`"item_merge"`、`"item_move"`、`"item_pickup"`、`"item_pickup_committed"`、`"lectern_take"`、`"login_profile"`、`"menu_drag"`、`"menu_result"`、`"merchant_offer"`、`"move_failed"`、`"orb_pickup"`、`"piston_committed"`、`"piston_move"`、`"player_action"`、`"player_attack_entity"`、`"player_bed"`、`"player_boxes_changed"`、`"player_break_check"`、`"player_break_result"`、`"player_change_world"`、`"player_chat"`、`"player_crafted"`、`"player_death"`、`"player_dig_abort"`、`"player_effect_removed"`、`"player_equipment_changed"`、`"player_exhaustion"`、`"player_experience_gain"`、`"player_fish"`、`"player_food"`、`"player_game_mode"`、`"player_hide"`、`"player_hit_block"`、`"player_interact_block"`、`"player_interact_entity"`、`"player_item_wear"`、`"player_join"`、`"player_join_place"`、`"player_jump"`、`"player_kick"`、`"player_level_change"`、`"player_login"`、`"player_mined"`、`"player_move"`、`"player_move_block"`、`"player_quit"`、`"player_release_item"`、`"player_respawn"`、`"player_riptide"`、`"player_slot_change"`、`"player_step"`、`"player_swing"`、`"player_teleport"`、`"player_toggle"`、`"player_totem"`、`"player_transfer"`、`"player_use_item"`、`"player_velocity"`、`"plugin_disabled"`、`"plugin_enabled"`、`"portal_create"`、`"portal_touch"`、`"portal_use"`、`"potion_splash"`、`"pre_auth"`、`"projectile_hit"`、`"recipe_discover"`、`"redstone_change"`、`"resource_pack_status"`、`"restart_handoff"`、`"rule_change"`、`"server_started"`、`"server_stopping"`、`"sign_change"`、`"sign_open"`、`"slime_split"`、`"sponge_absorb"`、`"stand_swap"`、`"status_ping"`、`"structure_grow"`、`"swap_hands"`、`"tab_complete"`、`"terrain_wanted"`、`"tick_end"`、`"tick_start"`、`"time_skip"`、`"tnt_prime"`、`"trade_select"`、`"unknown_command"`、`"vehicle_damage"`、`"vehicle_move"`、`"virtual_interact"`、`"virtual_menu"`、`"weather_change"`、`"world_load"`、`"world_restore_result"`、`"world_unload"`、`"world_unload"`、`"world_unload"`、`"xp_bottle"`。服务器尚未触发其他事件。
+当前已触发：`"advancement_criterion"`、`"advancement_done"`、`"arrow_pickup"`、`"autosave"`、`"block_break"`、`"block_break_check"`、`"block_break_committed"`、`"block_burn"`、`"block_cook"`、`"block_destroy"`、`"block_dispense"`、`"block_fade"`、`"block_form"`、`"block_grow"`、`"block_harvest"`、`"block_ignite"`、`"block_physics"`、`"block_place"`、`"block_placed"`、`"block_ring"`、`"block_spread"`、`"book_edit"`、`"brew"`、`"brew_fuel"`、`"brew_start"`、`"bucket_entity"`、`"bucket_use"`、`"cauldron_change"`、`"chunk_entities"`、`"chunk_load"`、`"chunk_unload"`、`"chunk_view"`、`"client_channels"`、`"client_options"`、`"client_payload"`、`"cloud_apply"`、`"command_preprocess"`、`"commands_sent"`、`"configuration_start"`、`"container_close"`、`"container_closing"`、`"container_open"`、`"craft_item"`、`"crafter_craft"`、`"creative_slot"`、`"creeper_charge"`、`"datapack_reload"`、`"deep_sleep"`、`"effect_apply"`、`"egg_throw"`、`"elytra_boost"`、`"enchant_item"`、`"enchant_offers"`、`"entity_add"`、`"entity_air"`、`"entity_breed"`、`"entity_change_block"`、`"entity_combust"`、`"entity_damage"`、`"entity_death"`、`"entity_heal"`、`"entity_interact"`、`"entity_knockback"`、`"entity_leash"`、`"entity_mount"`、`"entity_moved"`、`"entity_remove"`、`"entity_shear"`、`"entity_shoot"`、`"entity_spawn"`、`"entity_tame"`、`"entity_target"`、`"explosion"`、`"explosion_blocks"`、`"falling_block_land"`、`"flower_pot"`、`"fluid_change"`、`"fluid_flow"`、`"furnace_burn"`、`"furnace_extract"`、`"furnace_smelt"`、`"furnace_start"`、`"game_event"`、`"hanging_break"`、`"hopper_pickup"`、`"hot_restart_adopt"`、`"inventory_click"`、`"inventory_close"`、`"inventory_slot_change"`、`"item_break"`、`"item_consumed"`、`"item_damage"`、`"item_despawn"`、`"item_drop"`、`"item_mend"`、`"item_merge"`、`"item_move"`、`"item_pickup"`、`"item_pickup_committed"`、`"lectern_take"`、`"login_profile"`、`"loot_generate"`、`"map_ready"`、`"map_wanted"`、`"menu_drag"`、`"menu_result"`、`"merchant_offer"`、`"move_failed"`、`"orb_pickup"`、`"piston_committed"`、`"piston_move"`、`"player_action"`、`"player_attack_entity"`、`"player_bed"`、`"player_boxes_changed"`、`"player_break_check"`、`"player_break_result"`、`"player_change_world"`、`"player_chat"`、`"player_crafted"`、`"player_death"`、`"player_dig_abort"`、`"player_effect_removed"`、`"player_equipment_changed"`、`"player_exhaustion"`、`"player_experience_gain"`、`"player_fish"`、`"player_food"`、`"player_game_mode"`、`"player_hide"`、`"player_hit_block"`、`"player_interact_block"`、`"player_interact_entity"`、`"player_item_wear"`、`"player_join"`、`"player_join_place"`、`"player_jump"`、`"player_kick"`、`"player_level_change"`、`"player_login"`、`"player_mined"`、`"player_move"`、`"player_move_block"`、`"player_quit"`、`"player_release_item"`、`"player_respawn"`、`"player_riptide"`、`"player_slot_change"`、`"player_step"`、`"player_swing"`、`"player_teleport"`、`"player_toggle"`、`"player_totem"`、`"player_transfer"`、`"player_use_item"`、`"player_velocity"`、`"plugin_disabled"`、`"plugin_enabled"`、`"portal_create"`、`"portal_touch"`、`"portal_use"`、`"potion_splash"`、`"pre_auth"`、`"projectile_hit"`、`"recipe_discover"`、`"redstone_change"`、`"resource_pack_status"`、`"restart_handoff"`、`"rule_change"`、`"server_started"`、`"server_stopping"`、`"sign_change"`、`"sign_open"`、`"slime_split"`、`"sponge_absorb"`、`"stand_swap"`、`"status_ping"`、`"structure_grow"`、`"swap_hands"`、`"tab_complete"`、`"terrain_wanted"`、`"tick_end"`、`"tick_start"`、`"time_skip"`、`"tnt_prime"`、`"trade_select"`、`"unknown_command"`、`"vehicle_damage"`、`"vehicle_move"`、`"virtual_interact"`、`"virtual_menu"`、`"weather_change"`、`"world_load"`、`"world_restore_result"`、`"world_unload"`、`"xp_bottle"`。服务器尚未触发其他事件。

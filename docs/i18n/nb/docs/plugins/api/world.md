@@ -855,3 +855,96 @@ int32_t calcite_v1_terrain_make(uint64_t ctx, uint64_t id, const uint8_t* blocks
 | `again` | `bool` | Om pluginen skal bli spurt om dette steget for de andre chunkene i verdenen. Ellers forblir de som de er herfra. |
 
 Returnerer 0 når kallet lykkes.
+
+## loot_look
+
+Hva en loot table gir, trukket fra pluginens egen tilfeldighet, uten å legge det noe sted. Returnerer `not_found` for en tabell som ikke finnes. Bare WebAssembly-plugins kan spørre: en native plugin får `unsupported`.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 395 | 1.21 | server | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_loot_look(uint64_t ctx, uint64_t world, const uint8_t* roll_ptr, size_t roll_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Verdenen den trekkes i. |
+| `roll` | `bytes` | Et NBT-compound med ID-en til `table`, og med `pos`, tre doubles, der den trekkes. Uten `pos` kommer bare tabellens `type` tilbake. `random` er tilstanden til tilfeldigheten den trekker fra, en long, `luck` en float, `this` handlen til entiteten looten gjelder og `killer` den til spilleren som drepte den. `filled` sprer det over plassene i en beholder: en byte for hver, 1 der plassen har noe. |
+
+Resultat: `bytes`. Et NBT-compound: `type`, tabellens, `items`, stablene, `slots`, hvilken plass hver går til der `filled` ble gitt, og `over`, 1 der det var flere enn det er plass til, og `random`, tilstanden til tilfeldigheten etterpå.
+
+## template_read
+
+Leser en strukturmal slik filen har den: en fra datapakkene eller fra verdenens `generated`-mappe. Returnerer `not_found` for en som ikke finnes. Bare WebAssembly-plugins kan spørre: en native plugin får `unsupported`.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 396 | 1.21 | server | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_template_read(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `name` | `str` | Malens ID, som `minecraft:igloo/top`. |
+
+Resultat: `bytes`. Malen, som et NBT-compound.
+
+## template_look
+
+Hva en strukturmal ville satt på et sted, uten å sette det. Chunker som ikke er lastet inn, regnes som luft. Returnerer `bad_argument` for en mal som ikke gir mening. Bare WebAssembly-plugins kan spørre: en native plugin får `unsupported`.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 397 | 1.21 | server | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_template_look(uint64_t ctx, uint64_t world, const uint8_t* template_ptr, size_t template_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Verdenen. |
+| `template` | `bytes` | Et NBT-compound med malen og hvordan den plasseres. `size` har hvor mange blokker den er langs X, Y og Z, høyst 96 hver, og `states` tilstandene deres langs X, så Z, så Y, -1 der den lar blokken være. `data` lister blokkentitetene, hver med `at`, plassen blant `states`, og `data`, og `entities` entitetene, hver med `pos`, tre doubles, `block`, tre heltall, og `data`. `pos` sier hvor det første hjørnet kommer, `rotation` er `none`, `clockwise_90`, `180` eller `counterclockwise_90`, `mirror` er `none`, `left_right` eller `front_back`, `integrity` er delen av blokkene som beholdes, 0 til 1, valgt med long-verdien `seed`, og `with_entities` er 0 for å utelate entitetene. |
+
+Resultat: `bytes`. Et NBT-compound: `placed`, 1 hvis den ville blitt plassert, `from` og `size`, boksen den dekker, `states`, hva hver blokk i boksen ville blitt, i samme rekkefølge, -1 der ingenting endres, `beside`, X, Y, Z og tilstanden til hver blokk rundt som endres med den, `data`, en liste med blokkentiteter, hver med `pos` og `data`, `entities`, entitetenes data med `Pos`, og `random`, tilstanden til tilfeldigheten den ble valgt med, etterpå.
+
+## map_look
+
+Leser én del av et kart. `view` har midten, `x` og `z`, `scale`, 0 til 4, `dimension`, ID-en til verdenen det er av, `tracking` og `unlimited`, om det viser spillere og også dem langt unna, `locked`, og `drawn`, ID-en til pluginen som tegner det, der en gjør det. `picture` har `colors`, en byte for hver av de 128 ganger 128 pikslene, rad for rad, og `icons`, det som er på det, hver med sin `type`, en ID i `minecraft:map_decoration_type`, `x` og `y` fra -128 til 127, `rotation`, 0 til 15, og `name`, der den har et. Returnerer `not_found` for et kart som ikke finnes. Bare WebAssembly-plugins kan spørre: en native plugin får `unsupported`.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 398 | 1.21 | server | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_map_look(uint64_t ctx, int32_t map, const uint8_t* part_ptr, size_t part_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `map` | `i32` | Kartets nummer, slik en gjenstand har det i `minecraft:map_id`. |
+| `part` | `str` | Hvilken del. |
+
+Resultat: `bytes`. Delen, som et NBT-compound.
+
+## map_change
+
+Lager et kart eller endrer et, med en gang. Returnerer `not_found` for et kart som ikke finnes. Bare WebAssembly-plugins kan: en native plugin får `unsupported`.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 399 | 1.21 | server | `world_write` | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_map_change(uint64_t ctx, const uint8_t* act_ptr, size_t act_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `act` | `bytes` | Et NBT-compound der `act` sier hva. `make` lager et kart over `world`, en handle, rundt `x`, `z`, med sin `scale`, `tracking` og `unlimited`, slik `map_look` har dem. `set` gir `map` de av `x`, `z`, `scale`, `world`, `tracking`, `unlimited` og `locked` som er med. `draw` sier om pluginen tegner `map` selv, `drawn`. Serveren sender ingen et slikt kart: `map_wanted` spør pluginen om det, og den viser det med `show_map` i `entity_act`. |
+
+Resultat: `bytes`. Et NBT-compound med nummeret til `map`.

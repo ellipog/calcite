@@ -372,6 +372,11 @@ Desde a API 1.21. A referência de cada chamada diz o que ela recebe, o que devo
 | [`block_drops(world, pos, state, how)`](api/block.md#block_drops) | O que um bloco soltaria se fosse quebrado, sem quebrá-lo. |
 | [`block_act(world, pos, act)`](api/block.md#block_act) | Faz algo com um bloco como o jogo faz, quando termina o passo que fez a chamada, em ordem com os blocos que a chamada coloca. |
 | [`feature_look(world, pos, feature)`](api/world.md#feature_look) | O que uma feature, como uma árvore, colocaria em um lugar, sem colocar. |
+| [`loot_look(world, roll)`](api/world.md#loot_look) | O que uma loot table dá, sorteado com um sorteio do próprio plugin, sem colocar em lugar nenhum. |
+| [`template_read(name)`](api/world.md#template_read) | Lê um modelo de estrutura como o arquivo dele o tem: um dos pacotes de dados ou da pasta `generated` do mundo. |
+| [`template_look(world, template)`](api/world.md#template_look) | O que um modelo de estrutura colocaria em um lugar, sem colocar. |
+| [`map_look(map, part)`](api/world.md#map_look) | Lê uma parte de um mapa. |
+| [`map_change(act)`](api/world.md#map_change) | Faz um mapa ou muda um, na hora. |
 | [`chunk_look(world, chunk_x, chunk_z, part)`](api/world.md#chunk_look) | Lê uma parte de como um chunk está agora, sem carregá-lo. |
 | [`chunk_layer(world, chunk_x, chunk_z, layer)`](api/world.md#chunk_layer) | Os blocos, os biomas ou a luz de um chunk carregado inteiro em uma só chamada. |
 | [`world_look(world, part)`](api/world.md#world_look) | Lê uma parte de um mundo carregado, contando o que esta chamada e as anteriores fizeram com ele. |

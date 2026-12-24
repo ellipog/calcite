@@ -402,6 +402,7 @@ An entity is about to come into its world. Cancelling keeps it out, and so does 
 | `spawner` | `block_pos` | no | The spawner or trial spawner it comes from, where that's a block. Hosts from 1.21 on send it. Optional. |
 | `thrower` | [`handle:player`](README.md#handles) | no | The player who throws it, for what's thrown from an item: a snowball, an egg, an ender pearl, a potion, a bottle o' enchanting, a wind charge, a trident or a firework rocket. `hand` and `stack` are theirs then. Hosts from 1.21 on send it. Optional. |
 | `spends` | `bool` | yes | Whether throwing it uses up one of `stack`. Hosts from 1.21 on send it. Optional. |
+| `gone` | `nbt` | no | What the event names that has gone already, such as a snowball that hit or TNT that went off. A list of compounds: the handles `entity` and `world`, and `body`, its saved data with `id` and `UUID`. Hosts from 1.21 on send it. Optional. |
 
 ## entity_remove
 
@@ -436,6 +437,7 @@ A player or a mob is about to be hurt. Cancelling it undoes the hit as if it nev
 | `direct` | [`handle:entity`](README.md#handles) | no | What hit them, where that isn't `attacker`, such as the arrow. Hosts from 1.21 on send it. Optional. |
 | `amount` | `f32` | yes | The damage before a shield and armor, and during the damage cooldown only what's past the last hit. Finite and at least 0. |
 | `knockback` | `f64` | yes | The strength of the push that comes with the damage. Finite and at least 0. |
+| `gone` | `nbt` | no | What the event names that has gone already, such as a snowball that hit or TNT that went off. A list of compounds: the handles `entity` and `world`, and `body`, its saved data with `id` and `UUID`. Hosts from 1.21 on send it. Optional. |
 
 ## entity_death
 
@@ -529,6 +531,8 @@ An explosion is about to break blocks and hurt entities. Cancelling stops all of
 | `actor` | `nbt` | no | Whoever set it off, as a compound with the `uuid` as four ints, where the server knows. Hosts from 1.11 on send it. Optional. |
 | `entity` | [`handle:entity`](README.md#handles) | no | The entity that exploded, where it's still in the world. Primed TNT and end crystals are gone by then. Hosts from 1.21 on send it. Optional. |
 | `uuid` | `str` | no | The UUID of the entity that exploded, gone or not, where the server knows it. Hosts from 1.21 on send it. Optional. |
+| `fire` | `bool` | yes | Whether it leaves fire where it breaks blocks. Hosts from 1.21 on send it. Optional. |
+| `gone` | `nbt` | no | What the event names that has gone already, such as a snowball that hit or TNT that went off. A list of compounds: the handles `entity` and `world`, and `body`, its saved data with `id` and `UUID`. Hosts from 1.21 on send it. Optional. |
 
 ## entity_target
 
@@ -1310,6 +1314,7 @@ An explosion has hurt and pushed what it reached, and is about to break blocks. 
 | `entity` | [`handle:entity`](README.md#handles) | no | The entity that exploded, where it's still in the world. Optional. |
 | `uuid` | `str` | no | The UUID of the entity that exploded, gone or not, where the server knows it. Optional. |
 | `actor` | `nbt` | no | Whoever set it off, as a compound with the `uuid` as four ints, where the server knows. Optional. |
+| `gone` | `nbt` | no | What the event names that has gone already, such as a snowball that hit or TNT that went off. A list of compounds: the handles `entity` and `world`, and `body`, its saved data with `id` and `UUID`. Optional. |
 
 ## entity_change_block
 
@@ -1388,6 +1393,7 @@ A mob or a player has been set on fire, before it burns. Cancelling gives it bac
 | `seconds` | `f32` | yes | For how long, before their armor makes it shorter. |
 | `by` | [`handle:entity`](README.md#handles) | no | The entity that did it, such as a burning zombie, an arrow or a bolt of lightning. Optional. |
 | `why` | `str` | no | `entity`, `fire`, `lava` or `sun`. |
+| `gone` | `nbt` | no | What the event names that has gone already, such as a snowball that hit or TNT that went off. A list of compounds: the handles `entity` and `world`, and `body`, its saved data with `id` and `UUID`. Optional. |
 
 ## player_fish
 
@@ -1497,6 +1503,7 @@ A boat or a minecart is about to be hurt by an attack, a projectile or an explos
 | `direct` | [`handle:entity`](README.md#handles) | no | What hit it, where that isn't `attacker`, such as the arrow. Optional. |
 | `amount` | `f32` | yes | The damage. One changed where `breaks` is true counts for nothing. |
 | `breaks` | `bool` | no | Whether it's about to break. |
+| `gone` | `nbt` | no | What the event names that has gone already, such as a snowball that hit or TNT that went off. A list of compounds: the handles `entity` and `world`, and `body`, its saved data with `id` and `UUID`. Optional. |
 
 ## hanging_break
 
@@ -1514,6 +1521,7 @@ A painting, an item frame, a leash's knot or a cushion is about to break, or a f
 | `direct` | [`handle:entity`](README.md#handles) | no | What hit it, where that isn't `by`, such as the arrow. Optional. |
 | `source` | [`handle:registry_entry`](README.md#handles) | no | The damage type, where it's hurt. Optional. |
 | `item` | `bool` | no | Whether only a frame's item is knocked out, and the frame stays. |
+| `gone` | `nbt` | no | What the event names that has gone already, such as a snowball that hit or TNT that went off. A list of compounds: the handles `entity` and `world`, and `body`, its saved data with `id` and `UUID`. Optional. |
 
 ## entity_air
 
@@ -1588,6 +1596,7 @@ A hit or an explosion is about to push a mob or a player. Cancelling leaves thei
 | `why` | `str` | no | `hurt` for the push any hit gives, `attack` for the one a sprint or an enchantment adds, `sweep`, `shield`, `projectile` for an arrow's own, or `explosion`. |
 | `strength` | `f64` | no | How strong it is, before their resistance. |
 | `push` | `vec3` | yes | What it adds to their motion, in blocks per tick. |
+| `gone` | `nbt` | no | What the event names that has gone already, such as a snowball that hit or TNT that went off. A list of compounds: the handles `entity` and `world`, and `body`, its saved data with `id` and `UUID`. Optional. |
 
 ## client_payload
 
@@ -1644,6 +1653,7 @@ A player's client is about to be sent the commands it shows and completes. A nam
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | no | The player. |
 | `commands` | `list:str` | yes | The commands' names, without the `/`. |
+| `trees` | `list:nbt` | yes | The arguments the client shows of your commands in place of those they were registered with: a list, empty at first, to add compounds of `commands`, their handles, and `nodes` to. With no nodes, the client is shown none of them. The server still reads a command as it was registered. |
 
 ## client_options
 
@@ -1776,11 +1786,12 @@ A thrown potion broke, before it does anything to anybody. Cancelling keeps its 
 | `face` | [`enum:Face`](types.md#face) | no | The side of that block. Optional. |
 | `lingering` | `bool` | no | Whether it's a lingering potion. |
 | `targets` | [`list:handle:entity`](README.md#handles) | yes | Who gets its effects, if it has any: mobs and players near it. A handler can add others in the same world. Empty for a lingering potion. |
-| `strengths` | `nbt` | yes | A list of doubles, one for each of `targets`: how strongly it reaches them, up to 1. Those at 0 get nothing. |
+| `strengths` | `list:f64` | yes | A list of doubles, one for each of `targets`: how strongly it reaches them, up to 1. Those at 0 get nothing. |
 | `hurt` | [`list:handle:entity`](README.md#handles) | yes | Those its water hurts. A handler can take some out and add other mobs. Optional. |
 | `put_out` | [`list:handle:entity`](README.md#handles) | yes | Those on fire that its water puts out. Optional. |
 | `refreshed` | [`list:handle:entity`](README.md#handles) | yes | The axolotls that its water gives air. Optional. |
 | `cloud` | [`handle:entity`](README.md#handles) | no | The cloud a lingering potion leaves. It isn't in the world yet, and a handler can change it. Optional. |
+| `gone` | `nbt` | no | What the event names that has gone already, such as a snowball that hit or TNT that went off. A list of compounds: the handles `entity` and `world`, and `body`, its saved data with `id` and `UUID`. Optional. |
 
 ## entity_breed
 
@@ -2186,6 +2197,7 @@ A bottle o' enchanting broke and is about to give its experience.
 | `face` | [`enum:Face`](types.md#face) | no | The side of that block. Optional. |
 | `xp` | `i32` | yes | The experience, 0 for none. |
 | `shows` | `bool` | yes | Whether its splash is seen and heard. |
+| `gone` | `nbt` | no | What the event names that has gone already, such as a snowball that hit or TNT that went off. A list of compounds: the handles `entity` and `world`, and `body`, its saved data with `id` and `UUID`. Optional. |
 
 ## item_merge
 
@@ -2678,6 +2690,129 @@ Chunks of worlds that a plugin opened with `made` wait for it. The plugin takes 
 | --- | --- | --- | --- |
 | `plugin` | `str` | no | The ID of the plugin they wait for. |
 
+## map_ready
+
+A map was made, or read for the first time since the server started. It fires at the end of the tick.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 173 | 1.21 | global | no | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `map` | `i32` | no | The map's number. |
+
+## map_wanted
+
+A player has a map that a plugin draws, in their inventory or in an item frame near them. It fires at the end of each tick for each of them, and of every tenth for one in a frame.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 174 | 1.21 | global | no | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player. |
+| `map` | `i32` | no | The map's number. |
+| `whole` | `bool` | no | Whether they were never sent it. |
+| `due` | `bool` | no | Whether it's their turn to be sent what's on it, every fifth time. |
+
+## loot_generate
+
+The loot of a chest, another container or a chest vehicle was drawn from its loot table, as somebody opens it or something looks into it, and is about to be put in. Cancelling leaves it empty.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 175 | 1.21 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | no | The world. |
+| `pos` | `block_pos` | no | The container, or the block a vehicle is in. |
+| `at` | `vec3` | no | Where the loot is made for: the middle of the container, or where the vehicle is. |
+| `table` | `str` | no | The loot table, such as `minecraft:chests/simple_dungeon`. |
+| `items` | `list:item` | yes | What came of it, before it's split up and spread over the slots. |
+| `luck` | `f32` | no | The luck it was drawn with. |
+| `entity` | [`handle:entity`](README.md#handles) | no | The vehicle, where it's one. Optional. |
+| `source` | `str` | no | The type of the entity behind it, such as `minecraft:player`, or empty for none. |
+| `actor` | `nbt` | no | Whoever is behind it, as a compound with the `uuid` as four ints. Optional. |
+
+## crafter_craft
+
+A crafter is about to craft. Cancelling leaves what's in it.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 176 | 1.21 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | no | The world. |
+| `pos` | `block_pos` | no | The crafter. |
+| `recipe` | `str` | no | The recipe. |
+| `result` | `item` | yes | What it makes. |
+
+## block_cook
+
+Food starts to cook on a campfire or is done there, or a brewing stand starts to brew. Cancelling keeps food that's done on the campfire, where it's asked about again the next tick, and does nothing for what starts. Furnaces have `furnace_start` and `furnace_smelt`.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 177 | 1.21 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | no | The world. |
+| `pos` | `block_pos` | no | The campfire or the brewing stand. |
+| `what` | `str` | no | `campfire_start`, `campfire` for food that's done, or `brewing_start`. |
+| `item` | `item` | no | The food, or the ingredient of what's brewed. |
+| `result` | `item` | yes | What becomes of food that's done. Optional. |
+| `recipe` | `str` | no | The recipe, or empty for a brewing stand. |
+| `slot` | `i32` | no | The slot of the campfire or the brewing stand it's in. |
+| `ticks` | `i32` | yes | How many ticks it takes from now, for what starts. |
+| `total` | `i32` | yes | How many ticks the arrow of a brewing stand counts as the whole. |
+| `source` | `str` | no | The type of the entity that put food on a campfire, such as `minecraft:player`, or empty for none. |
+| `actor` | `nbt` | no | Whoever put it there, as a compound with the `uuid` as four ints. Optional. |
+
+## block_destroy
+
+A block is about to break without anybody mining it, such as a torch whose wall is gone, a plant water reaches, or one a command destroys. Cancelling leaves it.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 178 | 1.21 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | no | The world. |
+| `pos` | `block_pos` | no | The block. |
+| `was` | `u32` | no | The runtime block-state ID it has now. |
+| `state` | `u32` | no | The runtime block-state ID it leaves: air, or the water it stood in. |
+| `effect` | `u32` | yes | The runtime block-state ID of the block whose particles and sound are played. Air has none. |
+| `drops` | `bool` | yes | Whether it drops its items. |
+| `source` | `str` | no | The type of the entity behind it, such as `minecraft:player`, or empty for none. |
+| `actor` | `nbt` | no | Whoever is behind it, as a compound with the `uuid` as four ints. Optional. |
+
+## block_ring
+
+A note block is about to play or a bell to ring, or a bell that has rung shows the raiders near it. Cancelling keeps the first two silent.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 179 | 1.21 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | no | The world. |
+| `pos` | `block_pos` | no | The block. |
+| `what` | `str` | no | `note`, `bell`, or `resonate` for the raiders. |
+| `instrument` | `str` | yes | The instrument of a note block, as its block state names it, such as `harp`. Optional. |
+| `note` | `i32` | yes | Its note, from 0 to 24. Optional. |
+| `side` | [`enum:Face`](types.md#face) | no | The side a bell is hit on. Optional. |
+| `entities` | [`list:handle:entity`](README.md#handles) | no | The raiders that will glow. Optional. |
+| `source` | `str` | no | The type of the entity that rings a bell, such as `minecraft:player`, or empty for none. |
+| `actor` | `nbt` | no | Whoever rings it, as a compound with the `uuid` as four ints. Optional. |
+
 ## lectern_take
 
 A player is taking the book out of a lectern. Cancelling leaves it there.
@@ -2954,6 +3089,20 @@ What a slot of a player's own inventory holds changed, whatever changed it. The 
 | `old` | `item` | no | What it held. Left out if it was empty. Optional. |
 | `item` | `item` | no | What it holds now. Left out if it's empty. Optional. |
 | `triggers` | `bool` | yes | Whether advancements that look at the inventory hear of it. |
+
+## container_closing
+
+The menu a player has open is about to close, with everything still in its slots and on the cursor. What a handler takes out of it isn't given back to the player.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 200 | 1.21 | region | no | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player. |
+| `info` | `nbt` | no | What `menu_info` says of the menu. |
+| `reason` | `str` | no | Why it closes, as in `container_close`. |
 
 ## player_join_place
 

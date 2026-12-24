@@ -1,0 +1,385 @@
+module jrt.security_more
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.big_integer.{held, new_big}
+import jrt.buffers.{give_bytes, remaining, take_bytes}
+import jrt.certificates.{public_key as certificate_key, factory as certificates_named, store as store_named}
+import jrt.charsets.{byte_array, new_byte_array}
+import jrt.classes.{BAD_KEY_EXCEPTION, CHAR_ARRAY, ILLEGAL_ARGUMENT_EXCEPTION, ILLEGAL_STATE_EXCEPTION, INVALID_ALGORITHM_PARAMETER_EXCEPTION, INVALID_KEY_SPEC_EXCEPTION, PKCS8_ENCODED_KEY_SPEC, RSAPRIVATE_CRT_KEY_IMPL, RSAPRIVATE_KEY_SPEC, RSAPUBLIC_KEY_IMPL, RSAPUBLIC_KEY_SPEC, SHORT_BUFFER_EXCEPTION, SIGNATURE_EXCEPTION, X509_ENCODED_KEY_SPEC}
+import jrt.data.{Data}
+import jrt.reflection.{is_assignable_from}
+import jrt.security.{cipher_aad, cipher_all, cipher_init, cipher_update, digest_update, factory_named, generator_named, key_encoded, mac_finish, mac_init, mac_update, new_provider, own_provider, signature_init_verify, signature_sign, signature_update, signature_verify}
+import jrt.vm.{Vm}
+import std.bigint.{BigInt}
+
+// What few ask of `java.security` and `javax.crypto`: buffers in place of arrays, a part of an array, who provides an
+// algorithm, and what's in a key.
+
+// Everything that's left in a buffer, as an array, which moves it to its end.
+fn left_in(vm: mut Vm, buffer: Ref) -> Ref ! Thrown {
+    let bytes = try take_bytes(mut vm, buffer, i32.MAX)
+    return new_byte_array(mut vm, bytes)
+}
+
+//@ java/security/MessageDigest.update(Ljava/nio/ByteBuffer;)V
+pub fn digest_buffer(vm: mut Vm, this: Ref, buffer: Ref) ! Thrown {
+    let bytes = try left_in(mut vm, buffer)
+    try digest_update(mut vm, this, bytes)
+}
+
+//@ javax/crypto/Mac.update(Ljava/nio/ByteBuffer;)V
+pub fn mac_buffer(vm: mut Vm, this: Ref, buffer: Ref) ! Thrown {
+    if buffer == NULL {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Buffer must not be null")
+    }
+    let bytes = try left_in(mut vm, buffer)
+    try mac_update(mut vm, this, bytes)
+}
+
+//@ java/security/Signature.update(Ljava/nio/ByteBuffer;)V
+pub fn signature_buffer(vm: mut Vm, this: Ref, buffer: Ref) ! Thrown {
+    let bytes = try left_in(mut vm, buffer)
+    try signature_update(mut vm, this, bytes)
+}
+
+//@ javax/crypto/Cipher.updateAAD(Ljava/nio/ByteBuffer;)V
+pub fn cipher_aad_buffer(vm: mut Vm, this: Ref, buffer: Ref) ! Thrown {
+    if buffer == NULL {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "src ByteBuffer is null")
+    }
+    let bytes = try left_in(mut vm, buffer)
+    try cipher_aad(mut vm, this, bytes)
+}
+
+// A part of an array, as one of its own.
+fn part_of(vm: mut Vm, array: Ref, from: i32, count: i32, message: str) -> Ref ! Thrown {
+    if array == NULL {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, message)
+    }
+    let all = try byte_array(vm, array)
+    if from < 0 or count < 0 or i64(from) + i64(count) > i64.wrap(all.len()) {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, message)
+    }
+    return new_byte_array(mut vm, all[usize.wrap(from)..usize.wrap(from + count)].copy())
+}
+
+//@ javax/crypto/Cipher.updateAAD([BII)V
+pub fn cipher_aad_part(vm: mut Vm, this: Ref, bytes: Ref, from: i32, count: i32) ! Thrown {
+    let part = try part_of(mut vm, bytes, from, count, "Bad arguments")
+    try cipher_aad(mut vm, this, part)
+}
+
+// Puts bytes into a buffer, which has to have room for them all.
+fn put_out(vm: mut Vm, out: Ref, made: Ref) -> i32 ! Thrown {
+    if made == NULL {
+        return 0
+    }
+    let bytes = try byte_array(vm, made)
+    if (try remaining(vm, out)) < i32.wrap(bytes.len()) {
+        fail vm.raise(SHORT_BUFFER_EXCEPTION, "Need at least {bytes.len()} bytes of space in output buffer")
+    }
+    try give_bytes(mut vm, out, bytes)
+    return i32.wrap(bytes.len())
+}
+
+fn check_two(vm: mut Vm, from: Ref, out: Ref) ! Thrown {
+    if from == NULL or out == NULL {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Buffers must not be null")
+    }
+    if from == out {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Input and output buffers must not be the same object, consider using buffer.duplicate()")
+    }
+}
+
+//@ javax/crypto/Cipher.update(Ljava/nio/ByteBuffer;Ljava/nio/ByteBuffer;)I
+pub fn cipher_update_buffers(vm: mut Vm, this: Ref, from: Ref, out: Ref) -> i32 ! Thrown {
+    try check_two(mut vm, from, out)
+    let bytes = try left_in(mut vm, from)
+    let made = try cipher_update(mut vm, this, bytes)
+    return try put_out(mut vm, out, made)
+}
+
+//@ javax/crypto/Cipher.doFinal(Ljava/nio/ByteBuffer;Ljava/nio/ByteBuffer;)I
+pub fn cipher_finish_buffers(vm: mut Vm, this: Ref, from: Ref, out: Ref) -> i32 ! Thrown {
+    try check_two(mut vm, from, out)
+    let bytes = try left_in(mut vm, from)
+    let made = try cipher_all(mut vm, this, bytes)
+    return try put_out(mut vm, out, made)
+}
+
+//@ javax/crypto/Cipher.init(ILjava/security/cert/Certificate;)V
+pub fn cipher_init_certificate(vm: mut Vm, this: Ref, purpose: i32, certificate: Ref) ! Thrown {
+    let key = try certificate_key(mut vm, certificate)
+    try cipher_init(mut vm, this, purpose, key)
+}
+
+//@ javax/crypto/Mac.init(Ljava/security/Key;Ljava/security/spec/AlgorithmParameterSpec;)V
+pub fn mac_init_spec(vm: mut Vm, this: Ref, key: Ref, spec: Ref) ! Thrown {
+    if spec != NULL {
+        fail vm.raise(INVALID_ALGORITHM_PARAMETER_EXCEPTION, "HMAC does not use parameters")
+    }
+    try mac_init(mut vm, this, key)
+}
+
+//@ javax/crypto/Mac.doFinal([BI)V
+pub fn mac_finish_at(vm: mut Vm, this: Ref, out: Ref, at: i32) ! Thrown {
+    let room = try vm.array_length(out)
+    let made = try byte_array(vm, try mac_finish(mut vm, this))
+    if at < 0 or room - at < i32.wrap(made.len()) {
+        fail vm.raise(SHORT_BUFFER_EXCEPTION, "Cannot store MAC in output buffer")
+    }
+    for (i, b) in made.enumerate() {
+        try vm.store_b(out, at + i32.wrap(i), i32(b))
+    }
+}
+
+//@ java/security/Signature.initVerify(Ljava/security/cert/Certificate;)V
+pub fn signature_init_certificate(vm: mut Vm, this: Ref, certificate: Ref) ! Thrown {
+    let key = try certificate_key(mut vm, certificate)
+    try signature_init_verify(mut vm, this, key)
+}
+
+//@ java/security/Signature.sign([BII)I
+pub fn signature_sign_into(vm: mut Vm, this: Ref, out: Ref, at: i32, room: i32) -> i32 ! Thrown {
+    if out == NULL {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "No output buffer given")
+    }
+    if at < 0 or room < 0 {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "offset or len is less than 0")
+    }
+    if (try vm.array_length(out)) - at < room {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Output buffer too small for specified offset and length")
+    }
+    let made = try byte_array(vm, try signature_sign(mut vm, this))
+    if i32.wrap(made.len()) > room {
+        fail vm.raise(SIGNATURE_EXCEPTION, "partial signatures not returned")
+    }
+    for (i, b) in made.enumerate() {
+        try vm.store_b(out, at + i32.wrap(i), i32(b))
+    }
+    return i32.wrap(made.len())
+}
+
+//@ java/security/Signature.verify([BII)Z
+pub fn signature_verify_part(vm: mut Vm, this: Ref, bytes: Ref, from: i32, count: i32) -> bool ! Thrown {
+    let part = try part_of(mut vm, bytes, from, count, "Bad arguments")
+    return try signature_verify(mut vm, this, part)
+}
+
+// Who provides something, and asking one for it by name.
+
+//@ java/security/MessageDigest.getProvider()Ljava/security/Provider;
+//@ java/security/SecureRandom.getProvider()Ljava/security/Provider;
+//@ java/security/KeyStore.getProvider()Ljava/security/Provider;
+//@ java/security/cert/CertificateFactory.getProvider()Ljava/security/Provider;
+pub fn provider_sun(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    return new_provider(mut vm, "SUN")
+}
+
+//@ java/security/Signature.getProvider()Ljava/security/Provider;
+//@ java/security/KeyFactory.getProvider()Ljava/security/Provider;
+//@ java/security/KeyPairGenerator.getProvider()Ljava/security/Provider;
+pub fn provider_rsa(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    return new_provider(mut vm, "SunRsaSign")
+}
+
+//@ javax/crypto/Cipher.getProvider()Ljava/security/Provider;
+//@ javax/crypto/Mac.getProvider()Ljava/security/Provider;
+//@ javax/crypto/KeyGenerator.getProvider()Ljava/security/Provider;
+//@ javax/crypto/SecretKeyFactory.getProvider()Ljava/security/Provider;
+pub fn provider_crypto(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    return new_provider(mut vm, "SunJCE")
+}
+
+//@ javax/crypto/KeyGenerator.getInstance(Ljava/lang/String;Ljava/lang/String;)Ljavax/crypto/KeyGenerator;
+//@ javax/crypto/KeyGenerator.getInstance(Ljava/lang/String;Ljava/security/Provider;)Ljavax/crypto/KeyGenerator;
+pub fn generator_from(vm: mut Vm, name: Ref, provider: Ref) -> Ref ! Thrown {
+    try own_provider(mut vm, provider)
+    return try generator_named(mut vm, name)
+}
+
+//@ javax/crypto/SecretKeyFactory.getInstance(Ljava/lang/String;Ljava/lang/String;)Ljavax/crypto/SecretKeyFactory;
+//@ javax/crypto/SecretKeyFactory.getInstance(Ljava/lang/String;Ljava/security/Provider;)Ljavax/crypto/SecretKeyFactory;
+pub fn factory_from(vm: mut Vm, name: Ref, provider: Ref) -> Ref ! Thrown {
+    try own_provider(mut vm, provider)
+    return try factory_named(mut vm, name)
+}
+
+//@ java/security/KeyStore.getInstance(Ljava/lang/String;Ljava/lang/String;)Ljava/security/KeyStore;
+//@ java/security/KeyStore.getInstance(Ljava/lang/String;Ljava/security/Provider;)Ljava/security/KeyStore;
+pub fn store_from(vm: mut Vm, name: Ref, provider: Ref) -> Ref ! Thrown {
+    try own_provider(mut vm, provider)
+    return try store_named(mut vm, name)
+}
+
+//@ java/security/cert/CertificateFactory.getInstance(Ljava/lang/String;Ljava/lang/String;)Ljava/security/cert/CertificateFactory;
+//@ java/security/cert/CertificateFactory.getInstance(Ljava/lang/String;Ljava/security/Provider;)Ljava/security/cert/CertificateFactory;
+pub fn certificates_from(vm: mut Vm, name: Ref, provider: Ref) -> Ref ! Thrown {
+    try own_provider(mut vm, provider)
+    return try certificates_named(mut vm, name)
+}
+
+// What's in a key, or what one is made of.
+
+//@ java/security/interfaces/RSAKey.getParams()Ljava/security/spec/AlgorithmParameterSpec;
+//@ java/security/spec/RSAPublicKeySpec.getParams()Ljava/security/spec/AlgorithmParameterSpec;
+//@ java/security/spec/RSAPrivateKeySpec.getParams()Ljava/security/spec/AlgorithmParameterSpec;
+//@ java/security/spec/EncodedKeySpec.getAlgorithm()Ljava/lang/String;
+pub fn nothing_more(vm: Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    return NULL
+}
+
+//@ java/security/spec/RSAPublicKeySpec.getModulus()Ljava/math/BigInteger;
+//@ java/security/spec/RSAPrivateKeySpec.getModulus()Ljava/math/BigInteger;
+pub fn spec_modulus(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, 0)
+}
+
+//@ java/security/spec/RSAPublicKeySpec.getPublicExponent()Ljava/math/BigInteger;
+//@ java/security/spec/RSAPrivateKeySpec.getPrivateExponent()Ljava/math/BigInteger;
+pub fn spec_exponent(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, 1)
+}
+
+//@ java/security/spec/X509EncodedKeySpec.getFormat()Ljava/lang/String;
+pub fn format_x509(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    return vm.new_text("X.509")
+}
+
+//@ java/security/spec/PKCS8EncodedKeySpec.getFormat()Ljava/lang/String;
+pub fn format_pkcs8(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    return vm.new_text("PKCS#8")
+}
+
+const MODULUS: usize = 0
+const PUBLIC_EXPONENT: usize = 1
+const EXPONENT: usize = 2
+const P: usize = 3
+const Q: usize = 4
+
+//@ java/security/interfaces/RSAPrivateCrtKey.getPrimeP()Ljava/math/BigInteger;
+pub fn prime_p(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, P)
+}
+
+//@ java/security/interfaces/RSAPrivateCrtKey.getPrimeQ()Ljava/math/BigInteger;
+pub fn prime_q(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, Q)
+}
+
+// The exponent within a prime less one.
+fn exponent_in(vm: mut Vm, this: Ref, prime: usize) -> Ref ! Thrown {
+    let d = try held(vm, try vm.get_r(this, EXPONENT))
+    let p = try held(vm, vm.peek_r(this, prime))
+    if p.is_zero() {
+        return new_big(mut vm, p)
+    }
+    return new_big(mut vm, d % (p - BigInt.from(1)))
+}
+
+//@ java/security/interfaces/RSAPrivateCrtKey.getPrimeExponentP()Ljava/math/BigInteger;
+pub fn exponent_p(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    return try exponent_in(mut vm, this, P)
+}
+
+//@ java/security/interfaces/RSAPrivateCrtKey.getPrimeExponentQ()Ljava/math/BigInteger;
+pub fn exponent_q(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    return try exponent_in(mut vm, this, Q)
+}
+
+/// What the second prime goes into one with, by the first: its power to that less two.
+//@ java/security/interfaces/RSAPrivateCrtKey.getCrtCoefficient()Ljava/math/BigInteger;
+pub fn coefficient(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let p = try held(vm, try vm.get_r(this, P))
+    let q = try held(vm, vm.peek_r(this, Q))
+    if p.is_zero() {
+        return new_big(mut vm, p)
+    }
+    return new_big(mut vm, q.mod_pow(p - BigInt.from(2), p))
+}
+
+//@ java/security/KeyFactory.getKeySpec(Ljava/security/Key;Ljava/lang/Class;)Ljava/security/spec/KeySpec;
+pub fn key_spec(vm: mut Vm, this: Ref, key: Ref, kind: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    try vm.not_null(kind)
+    let is_public = vm.is_a(key, RSAPUBLIC_KEY_IMPL)
+    if is_public or vm.is_a(key, RSAPRIVATE_CRT_KEY_IMPL) {
+        for class in (if is_public { [RSAPUBLIC_KEY_SPEC, X509_ENCODED_KEY_SPEC] } else { [PKCS8_ENCODED_KEY_SPEC, RSAPRIVATE_KEY_SPEC] }) {
+            let its = vm.class_object(class)
+            if try is_assignable_from(vm, kind, its) {
+                return try spec_of(mut vm, key, class)
+            }
+        }
+    }
+    fail vm.raise(INVALID_KEY_SPEC_EXCEPTION, if is_public { "KeySpec must be RSAPublicKeySpec or X509EncodedKeySpec for RSA public keys" } else { "KeySpec must be RSAPrivate(Crt)KeySpec or PKCS8EncodedKeySpec for RSA private keys" })
+}
+
+fn spec_of(vm: mut Vm, key: Ref, class: i32) -> Ref ! Thrown {
+    let o = vm.new_object(class)
+    if class == RSAPUBLIC_KEY_SPEC or class == RSAPRIVATE_KEY_SPEC {
+        let n = vm.peek_r(key, MODULUS)
+        let e = vm.peek_r(key, if class == RSAPUBLIC_KEY_SPEC { PUBLIC_EXPONENT } else { EXPONENT })
+        vm.put_r(o, 0, n)
+        vm.put_r(o, 1, e)
+        return o
+    }
+    let encoded = try key_encoded(mut vm, key)
+    vm.put_r(o, 0, encoded)
+    return o
+}
+
+//@ java/security/KeyFactory.translateKey(Ljava/security/Key;)Ljava/security/Key;
+pub fn translated(vm: mut Vm, this: Ref, key: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    if not vm.is_a(key, RSAPUBLIC_KEY_IMPL) and not vm.is_a(key, RSAPRIVATE_CRT_KEY_IMPL) {
+        fail vm.raise(BAD_KEY_EXCEPTION, if key == NULL { "Key must not be null" } else { "Neither a public nor a private key" })
+    }
+    return key
+}
+
+//@ javax/crypto/SecretKeyFactory.translateKey(Ljavax/crypto/SecretKey;)Ljavax/crypto/SecretKey;
+pub fn translated_secret(vm: mut Vm, this: Ref, key: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    if key == NULL {
+        fail vm.raise(BAD_KEY_EXCEPTION, "Key must not be null")
+    }
+    return key
+}
+
+// `PBEKeySpec`, each a copy.
+
+//@ javax/crypto/spec/PBEKeySpec.getPassword()[C
+pub fn pbe_password(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let had = try vm.get_r(this, 0)
+    let units = if let Chars(cs) = vm.objects[had.page()].value[had.slot()].data { cs.copy() } else { [] }
+    if units.is_empty() {
+        fail vm.raise(ILLEGAL_STATE_EXCEPTION, "password has been cleared")
+    }
+    return vm.new_with(CHAR_ARRAY, Data.Chars(units))
+}
+
+//@ javax/crypto/spec/PBEKeySpec.getSalt()[B
+pub fn pbe_salt(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let had = try vm.get_r(this, 1)
+    if had == NULL {
+        return NULL
+    }
+    let bytes = try byte_array(vm, had)
+    return new_byte_array(mut vm, bytes)
+}
+
+//@ javax/crypto/spec/PBEKeySpec.getIterationCount()I
+pub fn pbe_rounds(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return try vm.get_i(this, 0)
+}
+
+//@ javax/crypto/spec/PBEKeySpec.getKeyLength()I
+pub fn pbe_bits(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return try vm.get_i(this, 1)
+}

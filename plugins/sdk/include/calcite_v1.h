@@ -34,7 +34,7 @@ extern "C" {
 #define CALCITE_V1_ABI_MAJOR 1u
 #define CALCITE_V1_ABI_MINOR 21u
 #define CALCITE_V1_ABI_VERSION 0x10015u
-#define CALCITE_V1_FN_COUNT 423u
+#define CALCITE_V1_FN_COUNT 441u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -629,6 +629,13 @@ extern "C" {
 #define CALCITE_V1_EVENT_WORLD_LOAD 170u
 #define CALCITE_V1_EVENT_WORLD_UNLOAD 171u
 #define CALCITE_V1_EVENT_TERRAIN_WANTED 172u
+#define CALCITE_V1_EVENT_MAP_READY 173u
+#define CALCITE_V1_EVENT_MAP_WANTED 174u
+#define CALCITE_V1_EVENT_LOOT_GENERATE 175u
+#define CALCITE_V1_EVENT_CRAFTER_CRAFT 176u
+#define CALCITE_V1_EVENT_BLOCK_COOK 177u
+#define CALCITE_V1_EVENT_BLOCK_DESTROY 178u
+#define CALCITE_V1_EVENT_BLOCK_RING 179u
 #define CALCITE_V1_EVENT_LECTERN_TAKE 180u
 #define CALCITE_V1_EVENT_BOOK_EDIT 181u
 #define CALCITE_V1_EVENT_PLAYER_GAME_MODE 182u
@@ -647,6 +654,7 @@ extern "C" {
 #define CALCITE_V1_EVENT_BUCKET_ENTITY 195u
 #define CALCITE_V1_EVENT_RECIPE_DISCOVER 196u
 #define CALCITE_V1_EVENT_INVENTORY_SLOT_CHANGE 197u
+#define CALCITE_V1_EVENT_CONTAINER_CLOSING 200u
 #define CALCITE_V1_EVENT_PLAYER_JOIN_PLACE 240u
 #define CALCITE_V1_EVENT_LOGIN_PROFILE 241u
 
@@ -1779,7 +1787,11 @@ typedef struct CalciteHostV1 {
     int32_t (*world_close)(void* host, uint64_t ctx, uint64_t world, uint32_t save);
     int32_t (*terrain_next)(void* host, uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
     int32_t (*terrain_make)(void* host, uint64_t ctx, uint64_t id, const uint8_t* blocks_ptr, size_t blocks_len, const uint8_t* biomes_ptr, size_t biomes_len, uint32_t again);
-    void* reserved_395[5];
+    int32_t (*loot_look)(void* host, uint64_t ctx, uint64_t world, const uint8_t* roll_ptr, size_t roll_len, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*template_read)(void* host, uint64_t ctx, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*template_look)(void* host, uint64_t ctx, uint64_t world, const uint8_t* template_ptr, size_t template_len, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*map_look)(void* host, uint64_t ctx, int32_t map, const uint8_t* part_ptr, size_t part_len, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*map_change)(void* host, uint64_t ctx, const uint8_t* act_ptr, size_t act_len, uint8_t* out_ptr, size_t out_cap);
     int32_t (*database_open)(void* host, uint64_t ctx, const uint8_t* path_ptr, size_t path_len, uint32_t flags, uint8_t* out_ptr, size_t out_cap);
     int32_t (*database_close)(void* host, uint64_t ctx, uint32_t database, uint8_t* out_ptr, size_t out_cap);
     int32_t (*database_run)(void* host, uint64_t ctx, uint32_t database, const uint8_t* sql_ptr, size_t sql_len, uint32_t later, uint8_t* out_ptr, size_t out_cap);
@@ -1797,6 +1809,8 @@ typedef struct CalciteHostV1 {
     int32_t (*item_to_packet)(void* host, uint64_t ctx, const uint8_t* item_ptr, size_t item_len, uint8_t* out_ptr, size_t out_cap);
     int32_t (*item_from_packet)(void* host, uint64_t ctx, const uint8_t* data_ptr, size_t data_len, uint8_t* out_ptr, size_t out_cap);
     int32_t (*menu_leave)(void* host, uint64_t ctx, uint64_t player);
+    void* reserved_423[17];
+    int32_t (*argument_look)(void* host, uint64_t ctx, const uint8_t* ask_ptr, size_t ask_len, uint8_t* out_ptr, size_t out_cap);
 } CalciteHostV1;
 
 /* The host's ABI version. A plugin built against a later minor version checks features before
@@ -3365,9 +3379,9 @@ CALCITE_V1_IMPORT("menu_refresh") int32_t calcite_v1_menu_refresh(uint64_t ctx, 
  * 332)
  */
 CALCITE_V1_IMPORT("menu_property") int32_t calcite_v1_menu_property(uint64_t ctx, uint64_t player, int32_t property, int32_t* out);
-/* Changes one of those numbers. In a menu that keeps it, such as an anvil's cost, a lectern's page
- * or a crafter's slots, it counts. In another only the player sees it, until the server next sends
- * its own. (ID 333)
+/* Changes one of those numbers. In a menu that keeps it, such as an anvil's cost, a lectern's
+ * page, a beacon's effects or a crafter's slots, it counts. In another only the player sees it,
+ * until the server next sends its own. (ID 333)
  */
 CALCITE_V1_IMPORT("menu_set_property") int32_t calcite_v1_menu_set_property(uint64_t ctx, uint64_t player, int32_t property, int32_t value);
 /* Has a player hold another slot of their hotbar. (ID 334) */
@@ -3450,7 +3464,8 @@ CALCITE_V1_IMPORT("world_entities") int32_t calcite_v1_world_entities(uint64_t c
  */
 CALCITE_V1_IMPORT("entity_act") int32_t calcite_v1_entity_act(uint64_t ctx, uint64_t entity, const uint8_t* act_ptr, size_t act_len, const uint8_t* with_ptr, size_t with_len, uint8_t* out_ptr, size_t out_cap);
 /* Does something in a world at once, as `entity_act` does to an entity: `explode`, and `get_ray`,
- * `get_near` and `get_saved`, which only look. The entities guide lists what each needs. (ID 354)
+ * `get_near`, `get_burn` and `get_saved`, which only look. The entities guide lists what each
+ * needs. (ID 354)
  */
 CALCITE_V1_IMPORT("world_act") int32_t calcite_v1_world_act(uint64_t ctx, uint64_t world, const uint8_t* act_ptr, size_t act_len, const uint8_t* with_ptr, size_t with_len, uint8_t* out_ptr, size_t out_cap);
 /* Every block with its states and their properties, to read once: with it a plugin can work with
@@ -3547,6 +3562,34 @@ CALCITE_V1_IMPORT("terrain_next") int32_t calcite_v1_terrain_next(uint64_t ctx, 
  * biomes that aren't a chunk's of this world, which leaves it waiting. (ID 394)
  */
 CALCITE_V1_IMPORT("terrain_make") int32_t calcite_v1_terrain_make(uint64_t ctx, uint64_t id, const uint8_t* blocks_ptr, size_t blocks_len, const uint8_t* biomes_ptr, size_t biomes_len, uint32_t again);
+/* What a loot table gives, rolled from a random of the plugin's, without putting it anywhere.
+ * Returns `not_found` for a table there isn't. Only WebAssembly plugins can ask: a native plugin
+ * gets `unsupported`. (ID 395)
+ */
+CALCITE_V1_IMPORT("loot_look") int32_t calcite_v1_loot_look(uint64_t ctx, uint64_t world, const uint8_t* roll_ptr, size_t roll_len, uint8_t* out_ptr, size_t out_cap);
+/* Reads a structure template as its file has it: one of the data packs or of the world's
+ * `generated` folder. Returns `not_found` for one there isn't. Only WebAssembly plugins can ask: a
+ * native plugin gets `unsupported`. (ID 396)
+ */
+CALCITE_V1_IMPORT("template_read") int32_t calcite_v1_template_read(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap);
+/* What a structure template would set at a place, without setting it. Chunks that aren't loaded
+ * count as air. Returns `bad_argument` for a template that doesn't make sense. Only WebAssembly
+ * plugins can ask: a native plugin gets `unsupported`. (ID 397)
+ */
+CALCITE_V1_IMPORT("template_look") int32_t calcite_v1_template_look(uint64_t ctx, uint64_t world, const uint8_t* template_ptr, size_t template_len, uint8_t* out_ptr, size_t out_cap);
+/* Reads one part of a map. `view` has the middle `x` and `z`, `scale`, 0 to 4, `dimension`, the ID
+ * of the world it's of, `tracking` and `unlimited`, whether it shows players and also those far
+ * off, `locked`, and `drawn`, the ID of the plugin that draws it, where one does. `picture` has
+ * `colors`, a byte for each of its 128 times 128 pixels, row by row, and `icons`, what's on it,
+ * each with its `type`, an ID in `minecraft:map_decoration_type`, `x` and `y` from -128 to 127,
+ * `rotation`, 0 to 15, and `name`, where it has one. Returns `not_found` for a map there isn't.
+ * Only WebAssembly plugins can ask: a native plugin gets `unsupported`. (ID 398)
+ */
+CALCITE_V1_IMPORT("map_look") int32_t calcite_v1_map_look(uint64_t ctx, int32_t map, const uint8_t* part_ptr, size_t part_len, uint8_t* out_ptr, size_t out_cap);
+/* Makes a map or changes one, at once. Returns `not_found` for a map there isn't. Only WebAssembly
+ * plugins can: a native plugin gets `unsupported`. (ID 399)
+ */
+CALCITE_V1_IMPORT("map_change") int32_t calcite_v1_map_change(uint64_t ctx, const uint8_t* act_ptr, size_t act_len, uint8_t* out_ptr, size_t out_cap);
 /* Opens a database, or makes it. The folder it's in must be there. A plugin can have 64 open, and
  * they close with it. (ID 400)
  */
@@ -3609,6 +3652,19 @@ CALCITE_V1_IMPORT("item_from_packet") int32_t calcite_v1_item_from_packet(uint64
  * is, or until `menu_close`. (ID 422)
  */
 CALCITE_V1_IMPORT("menu_leave") int32_t calcite_v1_menu_leave(uint64_t ctx, uint64_t player);
+/* Looks at one argument of a command, for a plugin that reads its commands itself. `read` says how
+ * far Minecraft's reader gets at a place in a text and what it makes of it, or what's wrong and
+ * where. `suggest` says what Minecraft completes there, `find` which entities, profiles or place
+ * it means for whoever asks, and `test` whether a predicate holds for a block or an item. It
+ * changes nothing. Whether selectors may be used is the caller's word, `selectors` under `by`: the
+ * server doesn't check a permission. The commands guide lists what to ask and what comes back.
+ * Returns `bad_argument` for a question or a type there isn't, `stale_handle` for an entity or a
+ * world that's gone, `budget_exceeded` for a text of more than 32,767 UTF-16 units or a selector
+ * that picks more than 65,536 entities, and `wrong_phase` where the server is in the middle of
+ * something and can't look around. A native plugin gets `unsupported` for `find` of a
+ * `game_profile`, which may have to wait for Mojang's answer. (ID 440)
+ */
+CALCITE_V1_IMPORT("argument_look") int32_t calcite_v1_argument_look(uint64_t ctx, const uint8_t* ask_ptr, size_t ask_len, uint8_t* out_ptr, size_t out_cap);
 
 /* Read before anything else. A plugin whose major version differs from the host's is refused with
  * a clear message (D35). Returns The ABI version the plugin was built against, as `major << 16 |

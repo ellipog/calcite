@@ -855,3 +855,96 @@ int32_t calcite_v1_terrain_make(uint64_t ctx, uint64_t id, const uint8_t* blocks
 | `again` | `bool` | Se o plugin deve receber o pedido desta etapa para os outros chunks do mundo. Sem isso, eles ficam como estão daqui em diante. |
 
 Retorna 0 se a operação for bem-sucedida.
+
+## loot_look
+
+O que uma loot table dá, sorteado com um sorteio do próprio plugin, sem colocar em lugar nenhum. Retorna `not_found` para uma tabela que não existe. Só plugins WebAssembly podem perguntar: um plugin nativo recebe `unsupported`.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 395 | 1.21 | server | nenhuma | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_loot_look(uint64_t ctx, uint64_t world, const uint8_t* roll_ptr, size_t roll_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | O mundo em que é sorteada. |
+| `roll` | `bytes` | Um compound NBT com o ID da `table`, e com `pos`, três doubles, o lugar onde é sorteada. Sem `pos` só volta o `type` da tabela. `random` é o estado do sorteio que ela usa, um long, `luck` um float, `this` o handle da entidade de quem é o loot e `killer` o do jogador que a matou. `filled` espalha o loot pelos espaços de um recipiente: um byte para cada um, 1 onde o espaço tem algo. |
+
+Resultado: `bytes`. Um compound NBT: `type`, o da tabela, `items`, os itens, `slots`, para que espaço cada um vai onde `filled` foi dado, e `over`, 1 onde eram mais do que cabem, e `random`, o estado em que fica o sorteio.
+
+## template_read
+
+Lê um modelo de estrutura como o arquivo dele o tem: um dos pacotes de dados ou da pasta `generated` do mundo. Retorna `not_found` para um que não existe. Só plugins WebAssembly podem perguntar: um plugin nativo recebe `unsupported`.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 396 | 1.21 | server | nenhuma | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_template_read(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `name` | `str` | O ID do modelo, como `minecraft:igloo/top`. |
+
+Resultado: `bytes`. O modelo, como um compound NBT.
+
+## template_look
+
+O que um modelo de estrutura colocaria em um lugar, sem colocar. Os chunks que não estão carregados contam como ar. Retorna `bad_argument` para um modelo que não faz sentido. Só plugins WebAssembly podem perguntar: um plugin nativo recebe `unsupported`.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 397 | 1.21 | server | nenhuma | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_template_look(uint64_t ctx, uint64_t world, const uint8_t* template_ptr, size_t template_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | O mundo. |
+| `template` | `bytes` | Um compound NBT com o modelo e como colocá-lo. `size` tem quantos blocos ele ocupa em X, Y e Z, no máximo 96 em cada um, e `states` os estados deles ao longo de X, depois Z, depois Y, -1 onde deixa o bloco como está. `data` lista as entidades de bloco, cada uma com `at`, o lugar dela em `states`, e `data`, e `entities` as entidades, cada uma com `pos`, três doubles, `block`, três inteiros, e `data`. `pos` diz onde fica o primeiro canto, `rotation` é `none`, `clockwise_90`, `180` ou `counterclockwise_90`, `mirror` é `none`, `left_right` ou `front_back`, `integrity` é a parte dos blocos que fica, de 0 a 1, escolhida com o long `seed`, e `with_entities` é 0 para deixar as entidades de fora. |
+
+Resultado: `bytes`. Um compound NBT: `placed`, 1 se ele seria colocado, `from` e `size`, a caixa que ele ocupa, `states`, o que cada bloco da caixa seria, na mesma ordem, -1 onde nada muda, `beside`, o X, o Y, o Z e o estado de cada bloco em volta que muda com ele, `data`, uma lista de entidades de bloco, cada uma com `pos` e `data`, `entities`, os dados das entidades com o `Pos` delas, e `random`, o estado em que fica o sorteio com que foi escolhido.
+
+## map_look
+
+Lê uma parte de um mapa. `view` tem o centro, `x` e `z`, `scale`, de 0 a 4, `dimension`, o ID do mundo de que ele é, `tracking` e `unlimited`, se mostra jogadores e também os que estão longe, `locked`, e `drawn`, o ID do plugin que o desenha, onde há um. `picture` tem `colors`, um byte para cada um dos seus 128 por 128 pixels, linha por linha, e `icons`, o que está nele, cada um com o seu `type`, um ID em `minecraft:map_decoration_type`, `x` e `y` de -128 a 127, `rotation`, de 0 a 15, e `name`, onde tem um. Retorna `not_found` para um mapa que não existe. Só plugins WebAssembly podem perguntar: um plugin nativo recebe `unsupported`.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 398 | 1.21 | server | nenhuma | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_map_look(uint64_t ctx, int32_t map, const uint8_t* part_ptr, size_t part_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `map` | `i32` | O número do mapa, como um item o tem em `minecraft:map_id`. |
+| `part` | `str` | Qual parte. |
+
+Resultado: `bytes`. A parte, como um compound NBT.
+
+## map_change
+
+Faz um mapa ou muda um, na hora. Retorna `not_found` para um mapa que não existe. Só plugins WebAssembly podem: um plugin nativo recebe `unsupported`.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 399 | 1.21 | server | `world_write` | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_map_change(uint64_t ctx, const uint8_t* act_ptr, size_t act_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `act` | `bytes` | Um compound NBT cujo `act` diz o quê. `make` faz um mapa de `world`, um handle, em volta de `x`, `z`, com o seu `scale`, `tracking` e `unlimited`, como `map_look` os tem. `set` dá ao `map` os de `x`, `z`, `scale`, `world`, `tracking`, `unlimited` e `locked` que estiverem lá. `draw` diz se o próprio plugin desenha o `map`, `drawn`. O servidor não envia um mapa assim a ninguém: `map_wanted` o pede ao plugin, que o mostra com `show_map` de `entity_act`. |
+
+Resultado: `bytes`. Um compound NBT com o número do `map`.
