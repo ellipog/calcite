@@ -101,24 +101,62 @@ int32_t calcite_v1_block_state_name(uint64_t ctx, uint32_t state, uint8_t* out_p
 
 Resultat: `str`. Tilstanden, for eksempel `minecraft:chest[facing=north,type=single,waterlogged=false]`.
 
+## registry_names
+
+ID-ene i et register, også dem fra datapakker og plugins, eller ID-ene til taggene slik datapakkene definerer dem nå. `not_found` hvis serveren ikke har registeret. Oppskrifter har `recipe_names`.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 324 | 1.21 | region, global, worldgen, net, storage, server | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_registry_names(uint64_t ctx, const uint8_t* registry_ptr, size_t registry_len, uint32_t tags, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `registry` | `str` | Registeret, for eksempel `minecraft:enchantment` eller `minecraft:worldgen/biome`. |
+| `tags` | `bool` | Om den skal gi taggene i stedet, uten `#`. |
+
+Resultat: `bytes`. En NBT-liste med strenger, i registerets rekkefølge.
+
 ## tag_entries
 
-Oppføringene i en tagg, slik datapakkene definerer den nå. `not_found` hvis taggen ikke finnes.
+Oppføringene i en tagg, slik datapakkene definerer den nå. `not_found` hvis registeret eller taggen ikke finnes.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
 | 339 | 1.21 | region, global, worldgen, net, storage, server | ingen | `core` | versjonsuavhengig |
 
 ```c
-int32_t calcite_v1_tag_entries(uint64_t ctx, uint32_t registry, const uint8_t* tag_ptr, size_t tag_len, uint8_t* out_ptr, size_t out_cap);
+int32_t calcite_v1_tag_entries(uint64_t ctx, const uint8_t* registry_ptr, size_t registry_len, const uint8_t* tag_ptr, size_t tag_len, uint8_t* out_ptr, size_t out_cap);
 ```
 
 | Parameter | Type | Beskrivelse |
 | --- | --- | --- |
-| `registry` | [`enum:Registry`](types.md#registry) | Registeret den er en tagg i. |
+| `registry` | `str` | Registeret den er en tagg i, for eksempel `minecraft:item`. |
 | `tag` | `str` | Taggen, for eksempel `minecraft:logs`, uten `#`. |
 
 Resultat: `bytes`. En NBT-liste med ID-en til hver, i taggens rekkefølge.
+
+## registry_read
+
+En oppføring i et register som datapakker definerer, for eksempel en fortryllelse, en sang eller et maleri. Den er den samme til serveren starter på nytt. `not_found` hvis registeret eller oppføringen ikke finnes, og `unsupported` for en serveren bare har ID-en til: dem spillet definerer i kode, som gjenstander, og det meste verdensgenereringen bruker.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 349 | 1.21 | region, global, worldgen, net, storage, server | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_registry_read(uint64_t ctx, const uint8_t* registry_ptr, size_t registry_len, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `registry` | `str` | Registeret, for eksempel `minecraft:enchantment`. |
+| `name` | `str` | ID-en til oppføringen, for eksempel `minecraft:sharpness`. |
+
+Resultat: `bytes`. En NBT-sammensetning med feltene filen i en datapakke har.
 
 ## block_table
 

@@ -1,0 +1,262 @@
+module jrt.enchanting
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.classes.{ENCHANTMENT_OFFER, ILLEGAL_ARGUMENT_EXCEPTION, RANDOM}
+import jrt.enchants.{conflict, cost, enchantment_ref, max_level, number}
+import jrt.entries.{entry_key}
+import jrt.game.{array_of, need}
+import jrt.ids.{random_init, random_init_seed}
+import jrt.items.{levels_in, put_levels}
+import jrt.registry_data.{entry_field, set_has}
+import jrt.registry_keys.{ids_in}
+import jrt.slots.{new_item, stack_of}
+import jrt.stack.{Stack}
+import jrt.vm.{Vm}
+import std.nbt.{Tag}
+
+// Enchanting an item for levels, as an enchanting table does. What it gives follows from the random
+// numbers alone, so a plugin's `Random` with the same seed gives the same enchantments every time.
+
+const AT_THE_TABLE: str = "minecraft:in_enchanting_table"
+
+struct Pick {
+    enchantment: Ref
+    level: i32
+    weight: i32
+}
+
+// How easily an item is enchanted, or `none` for one that can't be.
+fn ease(vm: mut Vm, s: Stack) -> i32? {
+    if s.parts.contains("!minecraft:enchantable") {
+        return none
+    }
+    let part = s.part("enchantable") ?? vm.host.bags.default(s.id, "minecraft:enchantable") ?? Tag.End
+    let value = part.get("value")?.as_int() else return none
+    return some(i32.wrap(value))
+}
+
+fn next_int(vm: mut Vm, random: Ref, bound: i32) -> i32 ! Thrown {
+    return try (vm.hooks.next_int)(mut vm, random, bound)
+}
+
+fn next_float(vm: mut Vm, random: Ref) -> f32 ! Thrown {
+    return try (vm.hooks.next_float)(mut vm, random)
+}
+
+// All the enchantments an item can get for a cost, each with the highest level it can have.
+fn within(vm: mut Vm, s: Stack, worth: i32, ids: List<String>) -> List<Pick> ! Thrown {
+    var out: List<Pick> = []
+    for id in ids {
+        if s.id != "minecraft:book" {
+            let supported = entry_field(mut vm, "enchantment", id, "supported_items")
+            let primary = entry_field(mut vm, "enchantment", id, "primary_items")
+            if not set_has(mut vm, "item", supported, s.id) or (primary != Tag.End and not set_has(mut vm, "item", primary, s.id)) {
+                continue
+            }
+        }
+        let one = enchantment_ref(mut vm, id)
+        var level = try max_level(mut vm, one)
+        while level >= 1 {
+            if worth >= try cost(mut vm, "min_cost", one, level) and worth <= try cost(mut vm, "max_cost", one, level) {
+                let weight = try number(mut vm, "weight", one)
+                out.push(Pick { enchantment: one, level: level, weight: weight })
+                break
+            }
+            level -= 1
+        }
+    }
+    return out
+}
+
+fn pick(vm: mut Vm, random: Ref, all: List<Pick>) -> Pick? ! Thrown {
+    var total = 0
+    for one in all {
+        total += one.weight
+    }
+    if total <= 0 {
+        return none
+    }
+    var left = try next_int(mut vm, random, total)
+    for one in all {
+        left -= one.weight
+        if left < 0 {
+            return some(one)
+        }
+    }
+    return none
+}
+
+// What an item gets for so many levels.
+fn select(vm: mut Vm, random: Ref, s: Stack, levels: i32, ids: List<String>) -> List<Pick> ! Thrown {
+    var out: List<Pick> = []
+    let easy = ease(mut vm, s) else return out
+    var worth = levels.wrapping_add(1).wrapping_add(try next_int(mut vm, random, easy / 4 + 1))
+    worth = worth.wrapping_add(try next_int(mut vm, random, easy / 4 + 1))
+    let first = try next_float(mut vm, random)
+    let span = (first + try next_float(mut vm, random) - 1.0) * 0.15
+    let whole = f32.nearest(worth)
+    worth = i32.saturate((f64(whole + whole * span) + 0.5).floor()).max(1)
+    var left = try within(mut vm, s, worth, ids)
+    if left.is_empty() {
+        return out
+    }
+    if let one = try pick(mut vm, random, left) {
+        out.push(one)
+    }
+    while (try next_int(mut vm, random, 50)) <= worth {
+        if not out.is_empty() {
+            let last = out[out.len() - 1].enchantment
+            var kept: List<Pick> = []
+            for one in left {
+                if not try conflict(mut vm, last, one.enchantment) {
+                    kept.push(one)
+                }
+            }
+            left = kept
+        }
+        if left.is_empty() {
+            break
+        }
+        if let one = try pick(mut vm, random, left) {
+            out.push(one)
+        }
+        worth /= 2
+    }
+    return out
+}
+
+// The item with what it gets, a book as an enchanted one.
+fn enchanted(vm: mut Vm, random: Ref, from: Stack, levels: i32, ids: List<String>) -> Ref ! Thrown {
+    let all = try select(mut vm, random, from, levels, ids)
+    let is_book = from.id == "minecraft:book"
+    var s = if is_book { Stack.new("minecraft:enchanted_book", 1) } else { from.copy() }
+    let part = if is_book { "stored_enchantments" } else { "enchantments" }
+    var now = levels_in(s, part)
+    for one in all {
+        let key = try entry_key(vm, one.enchantment)
+        let had = now.find(key)?.as_int() ?? 0
+        now.insert(key, Tag.Int(i32.wrap(had.max(i64(one.level)))))
+    }
+    put_levels(mut s, part, now)
+    return new_item(mut vm, s)
+}
+
+fn all_or_table(vm: mut Vm, treasure: bool) -> List<String> {
+    return if treasure { vm.host.bags.registry_names("enchantment", false) } else { vm.host.bags.tagged("enchantment", AT_THE_TABLE) ?? [] }
+}
+
+fn checked(vm: mut Vm, item: Ref, levels: i32, random: Ref) -> Stack ! Thrown {
+    try need(mut vm, item, "Argument 'itemStack' must not be null")
+    var s = try stack_of(vm, item)
+    if s.is_empty() {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Argument 'itemStack' cannot be empty")
+    }
+    if levels < 1 or levels > 30 {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Argument 'levels' must be in range [1, 30] (attempted {levels})")
+    }
+    try need(mut vm, random, "Argument 'random' must not be null")
+    // What it had makes way.
+    s.reset("enchantments")
+    return s
+}
+
+/// A copy of the item, enchanted for so many levels.
+//@ org/bukkit/inventory/ItemStack.enchantWithLevels(IZLjava/util/Random;)Lorg/bukkit/inventory/ItemStack;
+pub fn enchant_with_levels(vm: mut Vm, this: Ref, levels: i32, treasure: bool, random: Ref) -> Ref ! Thrown {
+    let s = try checked(mut vm, this, levels, random)
+    let ids = all_or_table(mut vm, treasure)
+    return try enchanted(mut vm, random, s, levels, ids)
+}
+
+//@ org/bukkit/inventory/ItemFactory.enchantWithLevels(Lorg/bukkit/inventory/ItemStack;IZLjava/util/Random;)Lorg/bukkit/inventory/ItemStack;
+pub fn factory_with_levels(vm: mut Vm, _this: Ref, item: Ref, levels: i32, treasure: bool, random: Ref) -> Ref ! Thrown {
+    return try enchant_with_levels(mut vm, item, levels, treasure, random)
+}
+
+//@ org/bukkit/inventory/ItemStack.enchantWithLevels(ILio/papermc/paper/registry/set/RegistryKeySet;Ljava/util/Random;)Lorg/bukkit/inventory/ItemStack;
+pub fn enchant_from(vm: mut Vm, this: Ref, levels: i32, set: Ref, random: Ref) -> Ref ! Thrown {
+    let s = try checked(mut vm, this, levels, random)
+    try need(mut vm, set, "Argument 'keySet' must not be null")
+    let ids = try ids_in(mut vm, set)
+    return try enchanted(mut vm, random, s, levels, ids)
+}
+
+//@ org/bukkit/inventory/ItemFactory.enchantWithLevels(Lorg/bukkit/inventory/ItemStack;ILio/papermc/paper/registry/set/RegistryKeySet;Ljava/util/Random;)Lorg/bukkit/inventory/ItemStack;
+pub fn factory_from(vm: mut Vm, _this: Ref, item: Ref, levels: i32, set: Ref, random: Ref) -> Ref ! Thrown {
+    return try enchant_from(mut vm, item, levels, set, random)
+}
+
+/// The older one, whose random numbers are the server's own. It leaves the enchantments the item has.
+//@ org/bukkit/inventory/ItemFactory.enchantItem(Lorg/bukkit/inventory/ItemStack;IZ)Lorg/bukkit/inventory/ItemStack;
+pub fn enchant_item(vm: mut Vm, _this: Ref, item: Ref, level: i32, treasure: bool) -> Ref ! Thrown {
+    try need(mut vm, item, "ItemStack must not be null")
+    let s = try stack_of(vm, item)
+    if s.is_empty() {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "ItemStack must not be air")
+    }
+    let random = vm.new_object(RANDOM)
+    random_init(mut vm, random)
+    let ids = all_or_table(mut vm, treasure)
+    return try enchanted(mut vm, random, s, level, ids)
+}
+
+//@ org/bukkit/inventory/ItemFactory.enchantItem(Lorg/bukkit/World;Lorg/bukkit/inventory/ItemStack;IZ)Lorg/bukkit/inventory/ItemStack;
+//@ org/bukkit/inventory/ItemFactory.enchantItem(Lorg/bukkit/entity/Entity;Lorg/bukkit/inventory/ItemStack;IZ)Lorg/bukkit/inventory/ItemStack;
+pub fn enchant_item_by(vm: mut Vm, this: Ref, by: Ref, item: Ref, level: i32, treasure: bool) -> Ref ! Thrown {
+    try need(mut vm, by, "The world must not be null")
+    return try enchant_item(mut vm, this, item, level, treasure)
+}
+
+// What an offer costs, as a table counts it: more of the later ones, and with more bookshelves.
+fn cost_of(vm: mut Vm, random: Ref, at: i32, shelves: i32) -> i32 ! Thrown {
+    let most = shelves.min(15)
+    let some_more = try next_int(mut vm, random, 8)
+    let worth = some_more + 1 + (most >> 1) + try next_int(mut vm, random, most + 1)
+    return match at {
+        0 => (worth / 3).max(1),
+        1 => worth * 2 / 3 + 1,
+        _ => worth.max(most * 2),
+    }
+}
+
+/// What a table with so many bookshelves offers for an item. Null in the place of one it doesn't have.
+//@ org/bukkit/enchantments/EnchantmentOffer.rollEnchantmentOffers(Lorg/bukkit/inventory/ItemStack;III)[Lorg/bukkit/enchantments/EnchantmentOffer;
+pub fn roll_offers(vm: mut Vm, item: Ref, seed: i32, shelves: i32, amount: i32) -> Ref ! Thrown {
+    try need(mut vm, item, "targetStack cannot be null")
+    let s = try stack_of(vm, item)
+    if shelves < 0 or amount < 0 {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "The number of bookshelves and of offers must not be negative")
+    }
+    let can_be = not s.is_empty() and s.part("enchantments") == none and ease(mut vm, s) != none
+    let random = vm.new_object(RANDOM)
+    random_init_seed(mut vm, random, i64(seed))
+    var costs: List<i32> = []
+    for at in 0..amount {
+        let one = if can_be { try cost_of(mut vm, random, at, shelves) } else { 0 }
+        costs.push(if one < at + 1 { 0 } else { one })
+    }
+    let ids = all_or_table(mut vm, false)
+    var offers: List<Ref> = []
+    for (at, worth) in costs.enumerate() {
+        if worth == 0 {
+            offers.push(NULL)
+            continue
+        }
+        random_init_seed(mut vm, random, i64(seed.wrapping_add(i32.wrap(at))))
+        var all = try select(mut vm, random, s, worth, ids)
+        if s.id == "minecraft:book" and all.len() > 1 {
+            _ = all.remove(usize.wrap(try next_int(mut vm, random, i32.wrap(all.len()))))
+        }
+        if all.is_empty() {
+            offers.push(NULL)
+            continue
+        }
+        let shown = usize.wrap(try next_int(mut vm, random, i32.wrap(all.len())))
+        let offer = vm.new_object(ENCHANTMENT_OFFER)
+        vm.put_r(offer, 0, all[shown].enchantment)
+        vm.put_i(offer, 0, all[shown].level)
+        vm.put_i(offer, 1, worth)
+        offers.push(offer)
+    }
+    return array_of(mut vm, "org/bukkit/enchantments/EnchantmentOffer", offers)
+}
