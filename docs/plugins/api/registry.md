@@ -221,7 +221,7 @@ int32_t calcite_v1_brew_mix_add(uint64_t ctx, const uint8_t* name_ptr, size_t na
 | Parameter | Type | Description |
 | --- | --- | --- |
 | `name` | `str` | The mix's ID, in any namespace. |
-| `mix` | `bytes` | An NBT compound with `input`, what goes in the bottle slots, `ingredient`, and `result`, a whole item stack with any components. The first two are an ingredient as `recipe_add` takes one, or `calcite:asks` to be asked about each stack by the `brew_mix` event. |
+| `mix` | `bytes` | An NBT compound with `input`, what goes in the bottle slots, `ingredient`, and `result`, a whole item stack with any components. The first two are an ingredient as `recipe_add` takes one, or `calcite:asks` to be asked about each stack by the `brew_mix` event. The slots let items in and not stacks, so with `calcite:asks` say which in `input_items` and `ingredient_items`, each an ingredient too. Without the second a mix never brews, unless another recipe takes the ingredient's item. |
 
 Returns 0 on success.
 

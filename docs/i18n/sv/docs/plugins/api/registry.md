@@ -221,7 +221,7 @@ int32_t calcite_v1_brew_mix_add(uint64_t ctx, const uint8_t* name_ptr, size_t na
 | Parameter | Typ | Beskrivning |
 | --- | --- | --- |
 | `name` | `str` | Blandningens ID, i valfri namnrymd. |
-| `mix` | `bytes` | En NBT-sammansättning med `input`, det som går i flaskornas platser, `ingredient` och `result`, en hel föremålsstapel med valfria komponenter. De två första är en ingrediens så som `recipe_add` tar den, eller `calcite:asks` för att händelsen `brew_mix` ska fråga om varje stapel. |
+| `mix` | `bytes` | En NBT-sammansättning med `input`, det som går i flaskornas platser, `ingredient` och `result`, en hel föremålsstapel med valfria komponenter. De två första är en ingrediens så som `recipe_add` tar den, eller `calcite:asks` för att händelsen `brew_mix` ska fråga om varje stapel. Platserna släpper in föremål och inte staplar, så med `calcite:asks` säger du vilka i `input_items` och `ingredient_items`, som också är ingredienser. Utan den andra bryggs blandningen aldrig, om inte ett annat recept tar ingrediensens föremål. |
 
 Returnerar 0 vid framgång.
 

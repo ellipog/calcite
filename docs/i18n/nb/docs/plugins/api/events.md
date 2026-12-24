@@ -86,6 +86,7 @@ En spiller forlot spillet.
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
 | `message` | `text` | ja | Meldingen når spilleren forlater spillet. Utelat feltet for å hoppe over meldingen. Valgfritt. |
+| `kicked` | `bool` | nei | Om spilleren forlater spillet fordi noen kastet ut spilleren. Utelates ellers. Siden 1.23. Valgfritt. |
 
 ## player_kick
 
@@ -100,6 +101,8 @@ En spiller er i ferd med å bli kicket. Avbryter du, får spilleren bli.
 | `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
 | `reason` | `text` | ja | Grunnen spilleren får se. |
 | `by_plugin` | `bool` | nei | Om en plugin ba om det med `player_kick`, og ikke `/kick`. Siden 1.23. |
+| `leave_message` | `text` | ja | Det alle andre får beskjed om når spilleren forlater spillet. Mens en plugin med `whole_world` er lastet, er navnet i den uten noe å klikke på, som på Paper. Utelates det, får ingen beskjed. Siden 1.23. Valgfritt. |
+| `cause` | `str` | nei | Hvorfor: `command` for `/kick`, `plugin`, `ban` for `/ban`, `ip_ban` for `/ban-ip`, `whitelist` når de ikke står på en hviteliste som håndheves, `idle` når de ikke har gjort noe på for lenge, eller `flying`, når serveren kaster ut noen som svever for lenge. Alle unntatt de to første kommer bare mens en plugin med `whole_world` er lastet. Siden 1.23. Valgfritt. |
 
 ## player_move_block
 
@@ -131,6 +134,7 @@ En spiller skal teleporteres.
 | `to` | `vec3` | ja | Hvor spilleren skal. |
 | `to_world` | [`handle:world`](README.md#handles) | ja | Verdenen spilleren skal til. |
 | `cause` | [`enum:TeleportCause`](types.md#teleportcause) | nei | Hvorfor spilleren teleporteres. |
+| `gateway` | `block_pos` | nei | Ende-porten som sender dem, i verdenen de er i. Sendes av verter fra 1.23. Valgfritt. |
 
 ## player_change_world
 
@@ -1274,7 +1278,7 @@ En spiller er i ferd med å slå en entitet innen rekkevidde med egen hånd: en 
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
 | `entity` | [`handle:entity`](README.md#handles) | nei | Entiteten, som også kan være en spiller. |
-| `aimed` | `bool` | nei | Om det er selve slaget, og ikke et sveip eller et stikk som også når entiteten. Lagt til i Calcite 1.23. Valgfritt. |
+| `aimed` | `bool` | nei | Om det er selve slaget, og ikke et sveip som også når entiteten. Et støt med spyd er det for hver entitet det treffer, rett før den skades. Lagt til i Calcite 1.23. Valgfritt. |
 
 ## player_boxes_changed
 
@@ -1405,7 +1409,7 @@ Maten til en spiller skal til å endre seg fordi de spiser, blir sultne eller ha
 
 ## entity_combust
 
-En mob eller en spiller har tatt fyr, før det begynner å brenne. Avbryter du, får de tilbake ilden de hadde før, som oftest ingen.
+En mob, en spiller, en gjenstand på bakken eller en erfaringskule har tatt fyr, før det begynner å brenne. Avbryter du, får de tilbake ilden de hadde før, som oftest ingen.
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
@@ -1450,6 +1454,7 @@ En spiller skal til å klippe en mob. Avbryter du, blir moben og saksen som de e
 | `entity` | [`handle:entity`](README.md#handles) | nei | Moben. |
 | `item` | `item` | nei | Saksen. |
 | `hand` | [`enum:Hand`](types.md#hand) | nei | Hånden som holder den. |
+| `items` | `list:item` | ja | Det som klippes av. |
 
 ## player_bed
 
@@ -1655,7 +1660,7 @@ En klient i spill meldte fra om kanaler for egne datapakker den ikke hadde, elle
 
 ## unknown_command
 
-En spiller, konsollen eller RCON ga en kommando ingen kjenner, eller bare starten på en, og er i ferd med å få vite det. Endres meldingen, får de den i stedet for serverens egen, og utelates den, får de ingenting.
+En spiller, konsollen, RCON, en kommandoblokk eller en gruvevogn med en ga en kommando ingen kjenner, eller bare starten på en, og er i ferd med å få vite det. Endres meldingen, får de den i stedet for serverens egen, og utelates den, får de ingenting.
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
@@ -1663,10 +1668,14 @@ En spiller, konsollen eller RCON ga en kommando ingen kjenner, eller bare starte
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
-| `player` | [`handle:player`](README.md#handles) | nei | Spilleren, utelatt for konsollen og RCON. Valgfritt. |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren, utelatt for alle andre. Valgfritt. |
 | `command` | `str` | nei | Kommandoen uten `/`. |
 | `message` | `text` | ja | Det de får vite. Valgfritt. |
 | `rcon` | `bool` | nei | Om den kom over RCON. Utelates ellers. Valgfritt. |
+| `world` | [`handle:world`](README.md#handles) | nei | Verdenen til kommandoblokken eller gruvevognen. Utelates for alle andre. Valgfritt. |
+| `pos` | `block_pos` | nei | Kommandoblokken. Valgfritt. |
+| `minecart` | [`handle:entity`](README.md#handles) | nei | Gruvevognen med en kommandoblokk. Valgfritt. |
+| `name` | `str` | nei | Navnet den går under: navnet den har fått, eller `@`. Valgfritt. |
 
 ## commands_sent
 
@@ -2884,6 +2893,7 @@ Spillmodusen til en spiller er i ferd med å endre seg. Avbrytes hendelsen, blir
 | `from` | [`enum:GameMode`](types.md#gamemode) | nei | Spillmodusen spilleren er i. |
 | `to` | [`enum:GameMode`](types.md#gamemode) | nei | Spillmodusen spilleren er i ferd med å få. |
 | `cause` | `str` | nei | Hvorfor: `command`, `switcher` for klientens egen meny, `default` for en spillmodus serveren setter alle i, `hardcore` for en død i hardcore, eller `plugin`. |
+| `message` | `text` | ja | Det den som ga kommandoen får vite hvis hendelsen avbrytes. Uten den får de ikke vite noe. Valgfritt. |
 
 ## player_jump
 
@@ -3001,7 +3011,7 @@ Serveren er i ferd med å avvise en spillers bevegelse og sende spilleren tilbak
 
 ## player_velocity
 
-Serveren er i ferd med å fortelle spillerens klient hvordan spilleren beveger seg, for eksempel etter et slag, en eksplosjon eller et dytt fra en plugin. Avbrytes hendelsen, får klienten ikke vite det og fortsetter som før.
+Serveren er i ferd med å fortelle spillerens klient hvordan spilleren beveger seg, for eksempel etter et slag, en eksplosjon eller et dytt fra en plugin. Avbrytes hendelsen, får klienten ikke vite det og fortsetter som før. Serveren beholder bevegelsen og spør igjen hver tick med det som er igjen av den, til den ikke avbrytes.
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
@@ -3011,6 +3021,7 @@ Serveren er i ferd med å fortelle spillerens klient hvordan spilleren beveger s
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
 | `velocity` | `vec3` | ja | Bevegelsen, i blokker per tick. |
+| `before` | `vec3` | nei | Hva den var før slaget dette gjelder. Utelates for alt annet. Valgfritt. |
 
 ## player_riptide
 
@@ -3028,7 +3039,7 @@ En spiller slipper en trefork med Strømdrag og er i ferd med å bli kastet av g
 
 ## advancement_done
 
-En spiller har fullført en advancement og fått belønningene. Så får alle beskjed. Advancements som bare gir oppskrifter, kommer også hit.
+En spiller har fullført en advancement. Så får spilleren belønningene, og deretter får alle beskjed. Advancements som bare gir oppskrifter, kommer også hit.
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
@@ -3038,7 +3049,7 @@ En spiller har fullført en advancement og fått belønningene. Så får alle be
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
 | `advancement` | `str` | nei | ID-en til advancementen. |
-| `message` | `text` | ja | Det alle får beskjed om. Utelates hvis ingen får beskjed. Valgfritt. |
+| `message` | `text` | ja | Det alle får beskjed om. Utelates hvis advancementen ikke kunngjøres. Feltet er her også når spillregelen `show_advancement_messages` er av, og da får ingen beskjed. Valgfritt. |
 
 ## advancement_criterion
 
@@ -3286,7 +3297,7 @@ En båt eller en gruvevogn hadde ticken sin, enten den beveget seg eller ikke. D
 
 ## entity_track
 
-En entitet kom så nær at en spiller kan se den, eller forsvant ut av syne for dem. Avbryter du det første, skjules den for dem, og hendelsen utløses på nytt hver tick den er skjult. Det andre kan ikke avbrytes, og utløses ikke for en entitet som er borte fra verdenen.
+En entitet kom så nær at en spiller kan se den, eller forsvant ut av syne for dem. Utløses når ticken er over, og det de får se, vises da. Avbryter du det første, skjules den for dem til de har vært utenfor synsvidde av den. Det andre kan ikke avbrytes. Det utløses også for en som ble skjult slik, og for en som er borte fra verdenen, men ikke når spilleren selv forlater spillet.
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
@@ -3297,6 +3308,7 @@ En entitet kom så nær at en spiller kan se den, eller forsvant ut av syne for 
 | `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
 | `entity` | [`handle:entity`](README.md#handles) | nei | Entiteten, som også kan være en spiller. |
 | `on` | `bool` | nei | True når de skal til å se den, false når de ikke gjør det lenger. |
+| `gone` | `nbt` | nei | Hva entiteten var, hvis den er borte fra verdenen: en liste med ett compound, med `entity`, `world` og `body`, de lagrede dataene. Valgfritt. |
 
 ## equipment_change
 
@@ -3357,7 +3369,7 @@ En mob er i ferd med å dø, med mindre en Totem of Undying redder den. Hendelse
 
 ## object_damage
 
-En entitet som ikke lever, som en gjenstand på bakken, en erfaringskule eller en endekrystall, er i ferd med å bli skadet. Båter og gruvevogner utløser `vehicle_damage`, det som henger utløser `hanging_break`, og mober, rustningsstativer og spillere utløser `entity_damage`. Avbryter du, blir den ikke skadet.
+En entitet som ikke lever, som en gjenstand på bakken, en erfaringskule, en endekrystall eller et shulkerprosjektil, er i ferd med å bli skadet. Båter og gruvevogner utløser `vehicle_damage`, det som henger utløser `hanging_break`, og mober og spillere utløser `entity_damage`. Skade på et rustningsstativ utløser ingen av dem. Avbryter du, blir den ikke skadet.
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
@@ -3369,7 +3381,7 @@ En entitet som ikke lever, som en gjenstand på bakken, en erfaringskule eller e
 | `source` | [`handle:registry_entry`](README.md#handles) | nei | Skadetype. |
 | `attacker` | [`handle:entity`](README.md#handles) | nei | Den som gjorde det. Valgfritt. |
 | `direct` | [`handle:entity`](README.md#handles) | nei | Det som traff, når det ikke er `attacker`, for eksempel pilen. Valgfritt. |
-| `amount` | `f32` | ja | Skaden. En endekrystall forsvinner uansett hvor stor den er. |
+| `amount` | `f32` | ja | Skaden. En endekrystall eller et shulkerprosjektil forsvinner uansett hvor stor den er. |
 | `gone` | `nbt` | nei | Det hendelsen nevner som er borte allerede, som en snøball som traff eller TNT som gikk av. En liste med compounds: handlene `entity` og `world`, og `body`, de lagrede dataene med `id` og `UUID`. Valgfritt. |
 
 ## slime_pieces
@@ -3454,6 +3466,39 @@ En klient sendte det spilleren skrev i redigeringen av et skilt. Den utløses f�
 | `pos` | `block_pos` | nei | Hvor skiltet er, slik klienten sier det. |
 | `front` | `bool` | nei | Om det er forsiden av skiltet. |
 | `lines` | `nbt` | nei | `lines`, de fire linjene ovenfra, hver som en tekstkomponent i NBT. |
+
+## player_entering
+
+Konfigurasjonen til en spiller er ferdig, og de er i ferd med å bli med. Hendelsen starter som avbrutt, med serverens begrunnelse, der serveren avviser dem nå: for en utestengelse som er gitt eller en plass som er tatt etter at de logget inn. Avbryter du, avvises de med begrunnelsen. Opphever du avbrytelsen, slipper de forbi kontrollen som avviste dem, og serverens øvrige kontroller gjelder fortsatt. De avvises også hvis en håndterer ikke fikk kjøre. Den utløses ikke for en spiller en varm omstart tok med seg.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 243 | 1.23 | net | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | nei | Tilkoblingen. |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
+| `address` | `str` | nei | Klientens adresse, eller den videresendte adressen bak en proxy. |
+| `transferred` | `bool` | nei | Om klienten kom via en overføring. |
+| `reason` | `text` | ja | Hvorfor de avvises, hvis hendelsen avbrytes. |
+| `waived` | `text` | nei | Hvorfor serveren ville ha avvist dem hvis ikke en plugin hadde sluppet dem forbi den kontrollen ved `player_login`. Valgfritt. |
+
+## block_command
+
+En kommandoblokk, eller en gruvevogn med en, er i ferd med å kjøre kommandoen sin. Avbryter du, kjøres den ikke, og den får 0 vellykkede kjøringer. Å endre `command` krever `console`, og gir `missing_capability` uten.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 244 | 1.23 | global | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | nei | Verdenen den er i. |
+| `pos` | `block_pos` | nei | Kommandoblokken. Valgfritt. |
+| `minecart` | [`handle:entity`](README.md#handles) | nei | Gruvevognen med en kommandoblokk. Valgfritt. |
+| `name` | `str` | nei | Navnet den går under: navnet den har fått, eller `@`. |
+| `command` | `str` | ja | Kommandoen slik den er skrevet, med eller uten en `/` først. |
 
 ## block_shear
 
@@ -3686,6 +3731,22 @@ Drageegget er i ferd med å dukke opp, idet den første dragen dør.
 | `was` | `u32` | nei | Blokktilstands-ID-en under kjøring den har nå. |
 | `state` | `u32` | ja | Blokktilstands-ID-en under kjøring den får. |
 
+## block_break_block
+
+Vann som renner inn eller et stempel ødelegger en blokk, og det blokken slipper er i ferd med å komme ut.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 294 | 1.23 | region | nei | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | nei | Verdenen. |
+| `pos` | `block_pos` | nei | Blokken som ryker. |
+| `state` | `u32` | nei | Blokktilstands-ID-en dens under kjøring. |
+| `from` | `block_pos` | nei | Vannet eller stempelet som ødelegger den. |
+| `items` | `list:item` | ja | Det den slipper. |
+
 ## brew_mix
 
 Spør om en stabel i et bryggestativ, for en blanding `brew_mix_add` fikk med `calcite:asks`. Et svar gjelder den slags stabel i det stativet i ett sekund.
@@ -3700,7 +3761,7 @@ Spør om en stabel i et bryggestativ, for en blanding `brew_mix_add` fikk med `c
 | `pos` | `block_pos` | nei | Bryggestativet. |
 | `mix` | `str` | nei | ID-en til blandingen. La blandingene til andre plugins være. |
 | `ingredient` | `bool` | nei | Om den er i plassen til ingrediensen, og ikke i en til flasker. |
-| `item` | `item` | nei | Stabelen. |
+| `item` | `item` | nei | Stabelen. Den mangler for en plass uten flaske, som en brygging som er ferdig, også fyller hvis blandingen tar den. Valgfritt. |
 | `takes` | `bool` | ja | Om blandingen tar den. Til å begynne med er det usant. |
 
 ## custom_click
@@ -3935,7 +3996,7 @@ En spiller åpnet eller lukket en oppskriftsbok, eller endret om den bare viser 
 
 ## compost
 
-En gjenstand er i ferd med å havne i en kompostbinge, fra en spiller, en landsbyboer eller en trakt. Avbryting lar gjenstanden og kompostbingen være som de er. Det som kommer fra en trakt, kan ikke avbrytes, for da har gjenstanden alt forlatt den.
+En gjenstand er i ferd med å havne i en kompostbinge, fra en spiller eller en trakt. Avbryting lar gjenstanden og kompostbingen være som de er. Det som kommer fra en trakt, kan ikke avbrytes, for da har gjenstanden alt forlatt den. Det en bonde legger i, meldes ikke.
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
@@ -3947,5 +4008,20 @@ En gjenstand er i ferd med å havne i en kompostbinge, fra en spiller, en landsb
 | `pos` | `block_pos` | nei | Kompostbingen. |
 | `item` | `item` | nei | Gjenstanden. |
 | `player` | [`handle:player`](README.md#handles) | nei | Spilleren den er fra. Valgfritt. |
-| `entity` | [`handle:entity`](README.md#handles) | nei | Landsbyboeren den er fra. Valgfritt. |
 | `levels` | `i32` | ja | Hvor mange lag den legger til. Med 0 forsvinner gjenstanden, og kompostbingen blir som den er. |
+
+## dispenser_shear
+
+En dispenser skal til å klippe en mob foran seg. Avbryter du, blir moben og saksen som de er.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 335 | 1.23 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nei | Moben. |
+| `world` | [`handle:world`](README.md#handles) | nei | Verdenen. |
+| `pos` | `block_pos` | nei | Dispenseren. |
+| `item` | `item` | nei | Saksen. |
+| `items` | `list:item` | ja | Det som klippes av. |

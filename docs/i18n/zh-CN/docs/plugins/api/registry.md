@@ -221,7 +221,7 @@ int32_t calcite_v1_brew_mix_add(uint64_t ctx, const uint8_t* name_ptr, size_t na
 | 参数 | 类型 | 说明 |
 | --- | --- | --- |
 | `name` | `str` | 混合方式的 ID，可使用任意命名空间。 |
-| `mix` | `bytes` | 一个 NBT 复合标签，包含放入瓶子槽位的 `input`、`ingredient`，以及可带任意组件的完整物品堆叠 `result`。前两项是 `recipe_add` 所接受的原料，或者是 `calcite:asks`，此时会通过 `brew_mix` 事件逐个询问物品堆叠。 |
+| `mix` | `bytes` | 一个 NBT 复合标签，包含放入瓶子槽位的 `input`、`ingredient`，以及可带任意组件的完整物品堆叠 `result`。前两项是 `recipe_add` 所接受的原料，或者是 `calcite:asks`，此时会通过 `brew_mix` 事件逐个询问物品堆叠。槽位按物品而不是按堆叠决定能否放入，因此使用 `calcite:asks` 时，请在 `input_items` 和 `ingredient_items` 中写明是哪些物品，两者也都是原料。缺少第二项时，除非有其他配方接受该原料的物品，否则这种混合方式永远不会酿造。 |
 
 成功时返回 0。
 

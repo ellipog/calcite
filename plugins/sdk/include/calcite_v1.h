@@ -864,6 +864,8 @@ extern "C" {
 #define CALCITE_V1_EVENT_PLAYER_JOIN_PLACE 240u
 #define CALCITE_V1_EVENT_LOGIN_PROFILE 241u
 #define CALCITE_V1_EVENT_SIGN_WRITTEN 242u
+#define CALCITE_V1_EVENT_PLAYER_ENTERING 243u
+#define CALCITE_V1_EVENT_BLOCK_COMMAND 244u
 #define CALCITE_V1_EVENT_BLOCK_SHEAR 280u
 #define CALCITE_V1_EVENT_STRUCTURE_LOCATE 281u
 #define CALCITE_V1_EVENT_DIFFICULTY_CHANGE 282u
@@ -878,6 +880,7 @@ extern "C" {
 #define CALCITE_V1_EVENT_BLOCK_HEARS 291u
 #define CALCITE_V1_EVENT_LOCK_CHECK 292u
 #define CALCITE_V1_EVENT_EGG_FORM 293u
+#define CALCITE_V1_EVENT_BLOCK_BREAK_BLOCK 294u
 #define CALCITE_V1_EVENT_BREW_MIX 300u
 #define CALCITE_V1_EVENT_CUSTOM_CLICK 310u
 #define CALCITE_V1_EVENT_BUNDLE_SELECT 320u
@@ -895,6 +898,7 @@ extern "C" {
 #define CALCITE_V1_EVENT_RECIPE_PLACE 332u
 #define CALCITE_V1_EVENT_RECIPE_BOOK_SETTINGS 333u
 #define CALCITE_V1_EVENT_COMPOST 334u
+#define CALCITE_V1_EVENT_DISPENSER_SHEAR 335u
 
 #define CALCITE_V1_PROVIDER_WORLDGEN 0u
 #define CALCITE_V1_PROVIDER_WORLDGEN_OP_STAGE 0u
@@ -2565,7 +2569,10 @@ typedef struct CalciteHostV1 {
     int32_t (*item_to_packet)(void* host, uint64_t ctx, const uint8_t* item_ptr, size_t item_len, uint8_t* out_ptr, size_t out_cap);
     int32_t (*item_from_packet)(void* host, uint64_t ctx, const uint8_t* data_ptr, size_t data_len, uint8_t* out_ptr, size_t out_cap);
     int32_t (*menu_leave)(void* host, uint64_t ctx, uint64_t player);
-    void* reserved_623[17];
+    int32_t (*block_update)(void* host, uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t flags);
+    void* reserved_624[1];
+    int32_t (*data_upgrade)(void* host, uint64_t ctx, const uint8_t* kind_ptr, size_t kind_len, const uint8_t* data_ptr, size_t data_len, int32_t version, uint8_t* out_ptr, size_t out_cap);
+    void* reserved_626[14];
     int32_t (*argument_look)(void* host, uint64_t ctx, const uint8_t* ask_ptr, size_t ask_len, uint8_t* out_ptr, size_t out_cap);
     int32_t (*server_data_packs)(void* host, uint64_t ctx, uint32_t refresh, uint8_t* out_ptr, size_t out_cap);
     void* reserved_642[18];
@@ -2796,10 +2803,10 @@ CALCITE_V1_IMPORT("block_get") int32_t calcite_v1_block_get(uint64_t ctx, uint64
  * neither the call nor the handlers after it in the step read them back. Returns `out_of_region`
  * for another world or a position outside the calling region, `bad_argument` for a position above
  * or below the world, a state that isn't one or an unknown flag, `not_found` where its chunk isn't
- * fully loaded, `budget_exceeded` past 32,768 blocks in one call, its services' included, and
- * `wrong_phase` in a `mob_ai`, `combat` or `block_rules` call or a permission provider's call.
- * Where another plugin's box refuses the change (`world_guards_set`), the block stays as it is.
- * (ID 59)
+ * fully loaded, `budget_exceeded` past 32,768 blocks in one call, its services' included, or past
+ * 262,144 in the `server` scope, and `wrong_phase` in a `mob_ai`, `combat` or `block_rules` call
+ * or a permission provider's call. Where another plugin's box refuses the change
+ * (`world_guards_set`), the block stays as it is. (ID 59)
  */
 CALCITE_V1_IMPORT("block_set") int32_t calcite_v1_block_set(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t state, uint32_t flags);
 /* Every block state in a box, in one call, each block as `block_get` reads it. A box holds at most
@@ -4780,12 +4787,15 @@ CALCITE_V1_IMPORT("block_drops") int32_t calcite_v1_block_drops(uint64_t ctx, ui
  * `spawned`, `pos`, the UUIDs of its `heroes`, the handles of its `raiders` and their `health`
  * together. `battle` has, in a world with a dragon fight, `killed`, `previously_killed`, the UUID
  * of the `dragon`, where its exit `portal` is, the `stage` of its return, 0 to 4, how many
- * `gateways` are still to come, and the UUIDs of the `crystals` that bring it back. `border` has
- * `damage` for each block past `buffer`, `warning_distance` and `warning_time` in ticks. `spawn`
- * has `pos`, `yaw` and `pitch`, or only `height`, the Y its generator would have it at, where the
- * world was given none. `spawn` also says with `first` whether players come to this world first.
- * `chunks` has the chunks that are `loaded` and those that are `forced`, packed as `x & 0xFFFFFFFF
- * | z << 32`. Returns `bad_argument` for another part. (ID 585)
+ * `gateways` are still to come, and the UUIDs of the `crystals` that bring it back. Both have a
+ * `bar`, the boss bar on players' screens: its `title`, its `color` and `style`, each a number,
+ * `flags`, 1 to darken the sky, 2 for music and 4 for fog, added up, `visible`, `progress` and the
+ * UUIDs of the `players` who see it. `border` has `damage` for each block past `buffer`,
+ * `warning_distance` and `warning_time` in ticks. `spawn` has `pos`, `yaw` and `pitch`, or only
+ * `height`, the Y its generator would have it at, where the world was given none. `spawn` also
+ * says with `first` whether players come to this world first. `chunks` has the chunks that are
+ * `loaded` and those that are `forced`, packed as `x & 0xFFFFFFFF | z << 32`. Returns
+ * `bad_argument` for another part. (ID 585)
  */
 CALCITE_V1_IMPORT("world_look") int32_t calcite_v1_world_look(uint64_t ctx, uint64_t world, const uint8_t* part_ptr, size_t part_len, uint8_t* out_ptr, size_t out_cap);
 /* Changes something about a loaded world at the tick barrier after a successful call. `world_look`
@@ -4822,15 +4832,19 @@ CALCITE_V1_IMPORT("chunk_layer") int32_t calcite_v1_chunk_layer(uint64_t ctx, ui
 CALCITE_V1_IMPORT("block_outline") int32_t calcite_v1_block_outline(uint64_t ctx, uint32_t state, int32_t x, int32_t z, uint8_t* out_ptr, size_t out_cap);
 /* Opens a world while the call waits, and makes it where there's none of that name. It's there for
  * the rest of the call. One that was opened before keeps the settings it was made with, whatever
- * is given now. Returns `conflict` where a world of that name is open, `io_error` where it can't
- * be made or read, with the reason in the log, and `wrong_phase` in the middle of other work with
- * the worlds, as in an event about a block that changes by itself. Native plugins, recordings and
- * replays get `unsupported`: `world_create` opens a world for those. (ID 591)
+ * is given now. A new one gets its spawn where vanilla would put a new world's, unless the plugin
+ * makes some of its terrain. Returns `conflict` where a world of that name is open, `io_error`
+ * where it can't be made or read, with the reason in the log, and `wrong_phase` in the middle of
+ * other work with the worlds, as in an event about a block that changes by itself. Native plugins,
+ * recordings and replays get `unsupported`: `world_create` opens a world for those. (ID 591)
  */
 CALCITE_V1_IMPORT("world_open") int32_t calcite_v1_world_open(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* settings_ptr, size_t settings_len, uint64_t* out);
-/* Closes a world that a plugin opened, while the call waits. Its handle is gone after that.
- * Returns `conflict` where a player is in it, `denied` for a world of the server's own, `io_error`
- * where it can't be saved, and otherwise what `world_open` does. (ID 592)
+/* Closes a world that a plugin opened, while the call waits. Its handle is gone after that. What
+ * the call did before it goes first: players it sent to another world are out of it, and with
+ * `save` what it changed in there is saved too. Plugins hear of those players'
+ * `player_change_world` once the call is over. Returns `conflict` where a player is in it,
+ * `denied` for a world of the server's own, `io_error` where it can't be saved, and otherwise what
+ * `world_open` does. (ID 592)
  */
 CALCITE_V1_IMPORT("world_close") int32_t calcite_v1_world_close(uint64_t ctx, uint64_t world, uint32_t save);
 /* The next chunk that waits for this plugin, of a world it opened with `made`. A chunk worker
@@ -4943,6 +4957,22 @@ CALCITE_V1_IMPORT("item_from_packet") int32_t calcite_v1_item_from_packet(uint64
  * is, or until `menu_close`. (ID 622)
  */
 CALCITE_V1_IMPORT("menu_leave") int32_t calcite_v1_menu_leave(uint64_t ctx, uint64_t player);
+/* Does what setting the block that's there with `flags` would do, without setting it, when the
+ * step that made the call ends: the neighbors hear of the change, players who have the chunk are
+ * sent the block, and without `known_shape` the blocks around take their shape anew. Right after
+ * `block_set` set that block, it's that one that takes the flags on, so the block is set once with
+ * all of them, but the block it replaced doesn't do what it does as it goes. Returns what
+ * `block_set` does. (ID 623)
+ */
+CALCITE_V1_IMPORT("block_update") int32_t calcite_v1_block_update(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t flags);
+/* A piece of a world that an older version of Minecraft saved, as this one saves it. `kind` is
+ * `block_state`, `block_entity`, `entity`, `chunk`, `player` or `structure`, or `item_name` or
+ * `biome`, which have their ID in `id`. A chunk can have its `dimension` in `__context`, as
+ * Minecraft puts it there. A piece that's as new comes back as it is. Returns `bad_argument` for a
+ * kind there isn't, and for a piece Minecraft can't upgrade. `item_upgrade` does it for an item
+ * stack. (ID 625)
+ */
+CALCITE_V1_IMPORT("data_upgrade") int32_t calcite_v1_data_upgrade(uint64_t ctx, const uint8_t* kind_ptr, size_t kind_len, const uint8_t* data_ptr, size_t data_len, int32_t version, uint8_t* out_ptr, size_t out_cap);
 /* Looks at one argument of a command, for a plugin that reads its commands itself. `read` says how
  * far Minecraft's reader gets at a place in a text and what it makes of it, or what's wrong and
  * where. `suggest` says what Minecraft completes there, `find` which entities, profiles or place

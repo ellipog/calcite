@@ -1,0 +1,154 @@
+/// What plugins hear of the commands of command blocks, on a live server (CAL-2835): `block_command` before one
+/// runs, which a plugin can stop, and change if it may run commands as the console, and `unknown_command` where
+/// nobody knows it.
+module test.plugin_block_commands
+
+import plugin.abi_v1.{STATUS_MISSING_CAPABILITY}
+import plugin.loader.{Notice}
+import std.env.{variable}
+import std.fs.{remove_dir_all, temp_dir}
+import test.support.hostile.{Rig, answer_fast}
+import test.support.plugin_fixture.{build_plugin, live_server, run_child}
+
+const KEY: str = "CALCITE_BLOCK_COMMANDS_DIR"
+
+// It may run commands as the console, and a second one of the same words may not. Each notes what it hears.
+const WARDEN: str = #"
+import calcite.{AbiError, GlobalCtx, LOG_LEVEL_INFO}
+import calcite.attrs.{on, plugin}
+import calcite.kit.{Event, to_bytes}
+import std.nbt.{Tag}
+
+@plugin(id: "warden")
+pub struct Warden {
+    asked: Asked
+    unknown: Unknown
+}
+
+fn text(e: Event, name: str) -> String {
+    let t = e.fields.find(String(name)) else return String("-")
+    return match t {
+        Tag.String(s) => s.copy(),
+        _ => String("?"),
+    }
+}
+
+fn place(e: Event) -> String {
+    if let t = e.fields.find(String("pos")) {
+        if let Tag.IntArray(at) = t { return "block {at[0]} {at[1]} {at[2]}" }
+    }
+    return String(if e.fields.contains(String("minecart")) { "cart" } else { "nowhere" })
+}
+
+@on("block_command")
+pub fn asked(ctx: GlobalCtx, e: Event) ! AbiError {
+    let line = text(e, "command")
+    try ctx.log(LOG_LEVEL_INFO, "warden asked {place(e)} {text(e, "name")} {line}")
+    if line == "say never" { try Event.cancel(ctx, true) }
+    for (old, new) in [("say warden", "/say new"), ("say warden nothing", "/ ")] {
+        if line != old { continue }
+        let said = match ctx.event_set_field(String("command"), to_bytes(Tag.String(String(new)))) {
+            ok => String("changed"),
+            err(f) => "error {f.code}",
+        }
+        try ctx.log(LOG_LEVEL_INFO, "warden {said}")
+    }
+}
+
+@on("unknown_command")
+pub fn unknown(token: u64, e: Event) ! AbiError {
+    let ctx = GlobalCtx { token: token }
+    try ctx.log(LOG_LEVEL_INFO, "warden unknown {place(e)} {text(e, "name")} {text(e, "command")}")
+    if text(e, "command") == "hush_please" { try ctx.event_set_field(String("message"), to_bytes(Tag.String("hush"))) }
+}
+"#
+
+struct Case {
+    rig: Rig
+    wrong: List<String> = []
+}
+
+impl Case {
+    fn want(mut self, is_so: bool, what: String) {
+        if not is_so { self.wrong.push(what.copy()) }
+    }
+
+    /// What the plugins logged since.
+    fn told(mut self) -> List<String> {
+        var out: List<String> = []
+        if let d = mut self.rig.server.driver.value {
+            for n in d.host.take_notices() {
+                if let Notice.Log(_, _, line) = n { out.push(line.copy()) }
+            }
+        }
+        return out
+    }
+
+    /// Puts an always active command block with `more` in its data at 2 100 0, which runs it once, and gives
+    /// what the plugins logged, how often it worked and its last output.
+    fn runs(mut self, command: str, more: str = "") -> (List<String>, String, String) {
+        _ = answer_fast(mut self.rig, "setblock 2 100 0 air")
+        _ = self.told()
+        _ = answer_fast(mut self.rig, "setblock 2 100 0 command_block\{Command:\"{command}\",auto:1b{more}\}")
+        self.rig.tick_n(3)
+        let heard = self.told()
+        return (heard, answer_fast(mut self.rig, "data get block 2 100 0 SuccessCount"), answer_fast(mut self.rig, "data get block 2 100 0 LastOutput"))
+    }
+}
+
+fn exercise(dir: String) {
+    var t = Case { rig: live_server(dir, []) }
+    _ = t.rig.join(String("Ann"))
+    for line in ["gamemode creative Ann", "fill -3 99 -3 3 99 3 stone", "tp Ann 0.5 100 0.5"] { t.rig.console(String(line)) }
+    t.rig.tick_n(2)
+
+    let (plain, count, _) = t.runs("/say hello")
+    t.want(plain.contains("warden asked block 2 100 0 @ /say hello") and plain.contains("usher asked block 2 100 0 @ /say hello"), "each hears it as it's written: {plain}")
+    t.want(count.contains("1"), "and it ran: {count}")
+    let (named, _, _) = t.runs("execute as Ann run say hello", ",CustomName:\"Bell\"")
+    t.want(named.filter(|l| l.starts_with("warden asked")) == ["warden asked block 2 100 0 Bell execute as Ann run say hello"], "once for the whole line, by the block's name: {named}")
+
+    _ = t.rig.server.take_logs()
+    let (stopped, none_worked, _) = t.runs("say never")
+    let said = t.rig.server.take_logs().map(|e| e.message.copy())
+    t.want(not stopped.is_empty() and none_worked.contains("0") and not said.any(|l| l.contains("never")), "one that's stopped: {stopped} {none_worked} {said}")
+
+    // Only who may run commands as the console can have a block run something else.
+    let (changed, worked, _) = t.runs("say warden")
+    let new = t.rig.server.take_logs().map(|e| e.message.copy())
+    t.want(changed.contains("warden changed") and worked.contains("1") and new.any(|l| l.contains("new")), "one that's changed: {changed} {worked} {new}")
+    let (kept, _, _) = t.runs("say usher")
+    let old = t.rig.server.take_logs().map(|e| e.message.copy())
+    t.want(kept.contains("usher error {STATUS_MISSING_CAPABILITY}") and old.any(|l| l.contains("usher")), "one it may not change: {kept} {old}")
+    let (emptied, nothing, _) = t.runs("say warden nothing")
+    t.want(emptied.contains("warden changed") and nothing.contains("0"), "changed to nothing: {emptied} {nothing}")
+
+    let (unknown, failed, output) = t.runs("nobody_has_this one")
+    t.want(unknown.contains("warden unknown block 2 100 0 @ nobody_has_this one") and failed.contains("0") and output.contains("command.unknown.command"), "a command nobody has: {unknown} {failed} {output}")
+    let (_, _, hushed) = t.runs("hush_please")
+    t.want(hushed.contains("hush") and not hushed.contains("command.unknown.command"), "told something else: {hushed}")
+
+    for line in ["setblock -2 99 0 redstone_block", "setblock -2 100 0 activator_rail[powered=true]", "summon command_block_minecart -1.5 100.1 0.5 \{Command:\"say rolling\"\}"] { _ = answer_fast(mut t.rig, String(line)) }
+    t.rig.tick_n(6)
+    let rolling = t.told()
+    t.want(rolling.any(|l| l.starts_with("warden asked cart") and l.ends_with("say rolling")), "a minecart: {rolling}")
+
+    t.rig.server.halt()
+    assert(t.wrong.is_empty(), t.wrong.join("\n"))
+}
+
+pub fn main() {
+    if let dir = variable(KEY) {
+        exercise(dir)
+        return
+    }
+    let dir = temp_dir()!
+    if not build_plugin(dir.copy(), "warden", String(WARDEN), "\"events\", \"console\"") {
+        remove_dir_all(dir)!
+        println("ok")
+        return
+    }
+    assert(build_plugin(dir.copy(), "usher", WARDEN.replace("warden", "usher").replace("Warden", "Usher"), "\"events\""), "the second plugin is built as well")
+    run_child("plugin_block_commands", KEY, dir)
+    println("ok")
+}
