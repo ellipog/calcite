@@ -5179,9 +5179,17 @@ impl Level {
         if let slot_body = self.columns.slots.find(k) {
             worker.full_chunks.insert(k)
             cf_set(mut worker.columns.chunk_flags, mut worker.columns.grid_flags, worker.columns.cf_origin_x, worker.columns.cf_origin_z, k, CF_FULL)
+            // The worker keeps the bits it worked out for a saved chunk while it's the same one (CAL-3197).
+            var bits: Shared<TickBits>? = none
+            if let Body.Saved(was) = worker.columns.slots.find(k) {
+                if let Body.Saved(now) = slot_body {
+                    if unsafe { addr_of(was.chunk.value) == addr_of(now.chunk.value) } { bits = was.tick_bits.copy() }
+                }
+            }
             worker.columns.slots.insert(k, slot_body.copy())
-            // It scans its chunks without, as they're copied again each time they change.
-            if let Body.Saved(s) = mut worker.columns.slots[k] { s.tick_bits = none }
+            if let Body.Saved(s) = mut worker.columns.slots[k] {
+                if s.tick_bits == none { s.tick_bits = bits }
+            }
         } else {
             worker.remove_weather_loan_column(k)
             return
@@ -5197,7 +5205,9 @@ impl Level {
         }
         if let idx = self.columns.live_idx.get(k) {
             self.columns.live_chunks[idx].share_own()
-            worker.columns.put_live(k, self.columns.live_chunks[idx].copy_to_read())
+            var lent = self.columns.live_chunks[idx].copy_to_read()
+            if let was = worker.columns.live_idx.get(k) { lent.take_tick_bits(mut worker.columns.live_chunks[was]) }
+            worker.columns.put_live(k, lent)
         } else {
             _ = worker.columns.remove_live(k)
         }
@@ -5259,6 +5269,7 @@ impl Level {
     }
 
     fn remove_weather_loan_column(mut self, k: i64) {
+        self.columns.bits_held.remove(k)
         _ = self.columns.remove_live(k)
         _ = self.columns.slots.remove(k)
         _ = self.light_data.remove(k)
@@ -5272,6 +5283,7 @@ impl Level {
     }
 
     pub fn start_weather_loan(self, worker: mut Level, owners: own Shared<Owners>, loan: own TerrainLoan, random: own TapedRandom) {
+        worker.columns.bits_left = if self.by_tick_bits { TICK_BITS_A_TICK } else { 0usize }
         worker.place.darken = self.place.darken
         worker.place.raining = self.place.raining
         worker.place.max_snow = self.place.max_snow
@@ -11459,6 +11471,13 @@ impl Level {
         return self.block_ticking_cache.copy()
     }
 
+    /// Has at most `chunks` more given their `TickBits` this tick, and gives how many could be till now.
+    pub fn allow_tick_bits(mut self, chunks: usize) -> usize {
+        let left = self.columns.bits_left
+        self.columns.bits_left = chunks
+        return left
+    }
+
     /// Has the chunks that tick given their `TickBits`, `on`, or lets go of them all, for a test to tick
     /// the same world both ways (CAL-3062).
     pub fn use_tick_bits_for_test(mut self, on: bool) {
@@ -11491,6 +11510,20 @@ impl Level {
         }
         if let Body.Saved(s) = self.columns.slots.find(k) {
             return if let bits = s.tick_bits { some(bits.value.copy()) } else { none }
+        }
+        return none
+    }
+
+    /// A copy of the chunk at `pos` that holds its `TickBits` as they are here, none where it isn't here.
+    pub fn chunk_with_tick_bits(self, pos: ChunkPos) -> Chunk? {
+        let k = pos.pack()
+        if let idx = self.columns.live_idx.get(k) {
+            return some(self.columns.live_chunks[idx].copy())
+        }
+        if let Body.Saved(s) = self.columns.slots.find(k) {
+            var chunk = s.chunk.value.copy()
+            chunk.hold_tick_bits(if let bits = s.tick_bits { some(bits.value.copy()) } else { none })
+            return some(chunk)
         }
         return none
     }
