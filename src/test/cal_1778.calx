@@ -24,6 +24,8 @@ import std.path.{join}
 import std.thread.{Task}
 import std.time.{Instant}
 import storage.chunk.{ChunkFormat}
+import storage.region.{stored_in, unpack}
+import storage.regions.{read_root}
 import world.pos.{ChunkPos}
 import worldgen.flat_gen.{FlatGen}
 import worldgen.generator.{GenSetup, Worker, start_template_service}
@@ -367,22 +369,59 @@ fn files_in(dir: String) -> List<(String, List<u8>)> {
     return out
 }
 
-// Each chunk the region files in `dir` hold, as saved, by its file and its place among the file's
-// chunks. The files themselves also differ by when each was written and in what order.
+// Each chunk the region files in `dir` hold, its NBT as saved, by its file and its place among the
+// file's chunks. The files themselves also differ by when each was written and in what order.
 fn chunks_in(dir: String) -> List<(String, usize, List<u8>)> {
     var out = List<(String, usize, List<u8>)>()
     for (name, bytes) in files_in(dir) {
         for slot in 0usize..1024 {
-            let first = usize(bytes[slot * 4]) << 16 | usize(bytes[slot * 4 + 1]) << 8 | usize(bytes[slot * 4 + 2])
-            if first == 0 {
-                continue
-            }
-            let at = first * 4096
-            let len = usize(bytes[at]) << 24 | usize(bytes[at + 1]) << 16 | usize(bytes[at + 2]) << 8 | usize(bytes[at + 3])
-            out.push((name.copy(), slot, bytes[at + 4..at + 4 + len].copy()))
+            let stored = stored_in(bytes, slot) else continue
+            var lines = List<Entry>()
+            let nbt = unpack(ChunkPos { x: 0, z: 0 }, stored, mut lines)! ?? panic("cal_1778: chunk {slot} of {name} can't be read: {said(lines)}")
+            out.push((name.copy(), slot, nbt))
         }
     }
     return out
+}
+
+// What's first different in `got`, where `want` is the same field of the chunk it should be, and where
+// that is.
+fn first_difference(got: Tag, want: Tag, at: String) -> String? {
+    if got == want {
+        return none
+    }
+    if let Tag.Compound(fields) = got {
+        if let Tag.Compound(wanted) = want {
+            for (key, tag) in wanted {
+                let field = fields.find(key) else return some("{at}{key} isn't there, want {shown(tag)}")
+                if let found = first_difference(field, tag, "{at}{key}.") {
+                    return some(found)
+                }
+            }
+            for (key, tag) in fields {
+                if not wanted.contains(key) {
+                    return some("{at}{key} is there: {shown(tag)}")
+                }
+            }
+        }
+    }
+    if let Tag.List(items) = got {
+        if let Tag.List(wanted) = want {
+            let both = items.len().min(wanted.len())
+            for i in 0..both {
+                if let found = first_difference(items[i], wanted[i], "{at}{i}.") {
+                    return some(if items.len() == wanted.len() { found } else { "{found}, and there are {items.len()}, want {wanted.len()}" })
+                }
+            }
+            return some(if items.len() > both { "{at}{both} is there: {shown(items[both])}" } else { "{at}{both} isn't there, want {shown(wanted[both])}" })
+        }
+    }
+    return some("{at} is {shown(got)}, want {shown(want)}")
+}
+
+fn shown(tag: Tag) -> String {
+    let text = tag.to_snbt()
+    return if text.len() > 300 { "{text[..300]}... of {text.len()}" } else { text }
 }
 
 fn copied(from: String, to: String) {
@@ -467,7 +506,9 @@ fn play(root: String, name: str, saved: String, w: World, made: bool) -> Outcome
     check(match known.wait() { some(TemplateAnswer.Asked(yes)) => yes, _ => false }, "{name}: the service doesn't know a template a saved structure asked for")
 
     // Quiet: what they were read with is let go of, though the server goes on saving, and made
-    // again for the next.
+    // again for the next. A slow machine may have let go of it already, and the first save changes
+    // the chunk: a structure that isn't in the registries is left out as it's read (CAL-3220).
+    run.save(PEN, pen!)
     var gone = forgot
     let since = unsafe { Instant.now() }
     while unsafe { gone.wait_for(200000000) } == none {
@@ -513,7 +554,12 @@ fn test_world(root: String, w: World) {
     check(want.found != none and got.found == want.found, "the search found {got.found}, want {want.found}")
     check(want.kept.len() > 5 and got.kept.len() == want.kept.len(), "{got.kept.len()} chunks saved, want {want.kept.len()}")
     for i in 0..want.kept.len() {
-        check(got.kept[i] == want.kept[i], "chunk {want.kept[i].1} of {want.kept[i].0} is saved differently")
+        let (file, slot, nbt) = want.kept[i].copy()
+        check(got.kept[i].0 == file and got.kept[i].1 == slot, "chunk {got.kept[i].1} of {got.kept[i].0} saved, want chunk {slot} of {file}")
+        if got.kept[i].2 != nbt {
+            let what = first_difference(read_root(got.kept[i].2)!, read_root(nbt)!, String()) ?? String("the order of its tags")
+            panic("cal_1778: chunk {slot} of {file} is saved differently: {what}")
+        }
     }
     println("ok a saved world: the same chunks, starts, search and {want.kept.len()} saved chunks, and no generator until it's needed")
 }

@@ -2404,7 +2404,9 @@ pub struct Entities {
     warden_ids: List<i32> = List<i32>()
     /// The UUIDs of the entities the scoreboard has scores or a team for, and those of them
     /// destroyed since, with their IDs (CAL-164).
-    pub scored: List<(i64, i64)> = List<(i64, i64)>()
+    pub scored: Set<(i64, i64)> = Set<(i64, i64)>()
+    /// The scoreboard's `uuid_stamp` as `scored` was read of it, none before it's been.
+    pub scored_at: u64? = none
     pub unscored: List<(i32, (i64, i64))> = List<(i32, (i64, i64))>()
     /// Whether the server's plugins may keep something on an entity, and while they may, the UUID
     /// of each taken out since the last barrier and whether it was destroyed (CAL-2714).
@@ -7391,33 +7393,45 @@ impl Entities {
     /// goes through them, `get(EntityTypeTest, consumer)`: none kept as it was read, gone or
     /// lent out (CAL-165).
     pub fn in_arrival_order(self) -> List<i32> {
-        var order = List<(i64, i32)>()
+        var out = List<i32>()
+        // When each of `out` came. They're kept by ID mostly in the order they came, so they're
+        // sorted only where one isn't.
+        var came = List<i64>()
+        var sorted = true
         for (id, when) in self.arrival {
             if id < 0 {
                 continue
             }
             if not self.players_in.contains(id) {
-                if not self.at.contains(id) {
-                    continue
-                }
-                if let s = self.skipped_read(self.at[id]) {
+                let i = self.at.get(id) else continue
+                if let s = self.skipped_read(i) {
                     if s.removed or self.hidden(id) {
                         continue
                     }
-                    order.push((when, id))
-                    continue
-                }
-                let e = self.stores[self.source(self.at[id])].rows[self.offset[self.at[id]]] else continue
-                if removed_of(e.value!) or self.hidden(id) {
-                    continue
+                } else {
+                    let e = self.stores[self.source(i)].rows[self.offset[i]] else continue
+                    if removed_of(e.value!) or self.hidden(id) {
+                        continue
+                    }
                 }
             }
-            order.push((when, id))
+            if sorted and not out.is_empty() {
+                let k = out.len() - 1
+                sorted = came[k] < when or (came[k] == when and out[k] < id)
+            }
+            came.push(when)
+            out.push(id)
+        }
+        if sorted {
+            return out
+        }
+        var order = List<(i64, i32)>()
+        for k in 0..out.len() {
+            order.push((came[k], out[k]))
         }
         order.sort()
-        var out = List<i32>()
-        for (_, id) in order {
-            out.push(id)
+        for k in 0..order.len() {
+            out[k] = order[k].1
         }
         return out
     }
@@ -7505,6 +7519,33 @@ impl Entities {
         return some(self.gone_names[id].copy())
     }
 
+    /// Whether a selector passes over the entity `id` by what's read of it where it is, before
+    /// `picking` copies anything: it isn't of the type `only`, or it lacks a tag of `tags`, or has
+    /// one that comes with `true`, which is one it mustn't have; an empty tag is having none.
+    /// None where no entity's kept as `id`, as a player's isn't, nor a dragon's part.
+    pub fn passed_over(self, id: i32, only: String?, tags: List<(String, bool)>) -> bool? {
+        if id < 0 {
+            return none
+        }
+        let i = self.at.get(id) else return none
+        let e = self.stores[self.source(i)].rows[self.offset[i]] else return some(false)
+        if let kind = only {
+            let same = match e.value! {
+                Entity.Mob(_) => type_of(e.value!) == kind,
+                Entity.Stand(_) => type_of(e.value!) == kind,
+                Entity.Custom(c) => not c.body.without_id and c.name == kind,
+                _ => not read_body(e.value!, |b| b.without_id) and type_of(e.value!) == kind,
+            }
+            if not same {
+                return some(true)
+            }
+        }
+        if tags.is_empty() {
+            return some(false)
+        }
+        return some(read_body(e.value!, |b| tags.any(|t| tagged(b, t.0) == t.1)))
+    }
+
     pub fn picking(self, id: i32) -> Picking? {
         if id < 0 {
             return none
@@ -7527,18 +7568,7 @@ impl Entities {
                 (String("minecraft:armor_stand"), a.living.alive())
             },
             // Its type alone, not the whole of what it keeps with it (CAL-2676).
-            Entity.Custom(c) => (if c.body.without_id { String() } else { c.name.copy() }, true),
-            _ => {
-                var named = String()
-                if let Tag.Compound(t) = self.saved_alone(id) {
-                    if t.contains("id") {
-                        if let Tag.Str(s) = t["id"] {
-                            named = s.copy()
-                        }
-                    }
-                }
-                (named, true)
-            },
+            _ => (if read_body(e.value!, |b| b.without_id) { String() } else { type_name_of(e.value!) }, true),
         }
         return some(read_body(e.value!, |b| Picking { id: id, kind: kind.copy(), uuid: b.uuid, x: b.x, y: b.y, z: b.z, x_rot: b.x_rot, y_rot: b.y_rot, bounds: box_of(e.value!), eyes: b.eyes, alive: alive, tags: tags_in(b), name: if b.extras.contains("CustomName") { some(b.extras["CustomName"].copy()) } else { none } }))
     }
@@ -9521,22 +9551,27 @@ impl Entities {
         }
     }
 
-    /// Puts the hanging entity `h` back where it was lent from (CAL-354).
+    /// Puts the hanging entity `h` back where it was lent from (CAL-354), in the section it's in now,
+    /// as `/data` may have moved it.
     pub fn give_back_hanging(mut self, h: own Hanging) {
-        let i = self.at[h.body.id]
+        let id = h.body.id
+        let i = self.at[id]
+        let key = section_key(h.body.x, h.body.y, h.body.z)
         self.stores[self.home[i]].rows[self.offset[i]] = some(box_entity(Entity.Hanging(h)))
+        self.move_section(id, key)
     }
 
     /// The hanging entities here and not gone whose boxes meet `b`, but `except`, each with its
-    /// type and way, as `hasEntities(HangingEntity, box, …)` finds them (CAL-354); no cushion,
-    /// which isn't one (CAL-469).
+    /// type and way, as `hasEntities(HangingEntity, box, …)` finds them (CAL-354): in the sections
+    /// about the box, so a painting whose middle is in the section above it is passed over; no
+    /// cushion, which isn't one (CAL-469).
     pub fn hanging_in(self, b: Aabb, except: i32) -> List<(i32, i32)> {
         var out = List<(i32, i32)>()
-        for row in 0..self.home.len() {
-            let src = self.scan_source(row) else continue
-            let eb = self.stores[src].rows[self.offset[row]] else continue
+        for id in self.found(b, except, HANGING) {
+            let row = self.at[id]
+            let eb = self.stores[self.source(row)].rows[self.offset[row]] else continue
             if let Entity.Hanging(h) = eb.value {
-                if not h.is_cushion() and h.body.id != except and not h.body.removed and h.body.bounding_box().intersects(b.min_x, b.min_y, b.min_z, b.max_x, b.max_y, b.max_z) {
+                if not h.is_cushion() and not h.body.removed {
                     out.push((h.kind, h.dir))
                 }
             }
@@ -20639,6 +20674,14 @@ impl Entities {
                             } else if cticks and h.fast_not_slow {
                                 found_res = some((cand_id, false, -1, ccx, ccz, ci))
                                 hot_handled = true
+                            } else if cticks and h.entity_id == cand_id and not self.nonlocal(ci) and not self.reads_cut(ci) {
+                                // Its turn is due. Only the slow checks (gear, portals and AI claims)
+                                // still need the live row. Out of range it must check despawn below.
+                                if let row = self.stores[self.home[ci]].rows[self.offset[ci]] {
+                                    let slow = self.is_slow_row(row.value!, cand_id, codecs)
+                                    found_res = some((cand_id, slow, -1, ccx, ccz, ci))
+                                    hot_handled = true
+                                }
                             }
                         } else if h.kind_bit & (PROPS | 512) == 0 {
                             if not cticks {
@@ -21359,6 +21402,9 @@ impl Entities {
         if self.stuck == some(next_id) {
             self.stuck = none
         }
+        // Re-read after any plugin work since the peek. Taking the row invalidates its hot
+        // fields, so keep just this turn's chunk for a local mob with no vehicle or portal change.
+        var mob_chunk: (i32, i32)? = none
         let need_open = if self.reads_hot(i) and self.hot[i].valid {
             let h = self.hot[i]
             if h.kind_bit == 32 {
@@ -21366,7 +21412,11 @@ impl Entities {
             } else if (h.kind_bit & (64 | 2048 | HANGING | 8192 | OMENS)) != 0 {
                 false
             } else {
-                h.portal_open != open or h.end_open != end_open
+                let change = h.portal_open != open or h.end_open != end_open
+                if not change and h.kind_bit == 8 and not h.has_vehicle and h.entity_id == next_id and not self.frozen and not self.debug_eager_cut and not self.nonlocal(i) and not self.reads_cut(i) {
+                    mob_chunk = some((i32.saturate(h.x.floor()) >> 4, i32.saturate(h.z.floor()) >> 4))
+                }
+                change
             }
         } else {
             match self.stores[self.source(i)].rows[self.offset[i]] {
@@ -21383,11 +21433,20 @@ impl Entities {
             var skip_tick = false
             var mark_ticking: i32? = none
             if let ref_e = self.stores[self.home[i]].rows[self.offset[i]] {
-                let (rx, _, rz) = place_of(ref_e.value!)
-                let (rcx, rcz) = (i32.saturate(rx.floor()) >> 4, i32.saturate(rz.floor()) >> 4)
+                let (rcx, rcz) = if let chunk = mob_chunk {
+                    chunk
+                } else {
+                    let (rx, _, rz) = place_of(ref_e.value!)
+                    (i32.saturate(rx.floor()) >> 4, i32.saturate(rz.floor()) >> 4)
+                }
                 let r_listed = blocks.listed(rcx, rcz)
                 let r_ticks = r_listed and blocks.ticks_entities(rcx, rcz)
-                let (r_own_id, r_rides, _) = riding_of(ref_e.value!)
+                let (r_own_id, r_rides): (i32, i32?) = if mob_chunk != none {
+                    (next_id, none)
+                } else {
+                    let (id, vehicle, _) = riding_of(ref_e.value!)
+                    (id, vehicle)
+                }
                 precomputed = true
                 pre_listed = r_listed
                 pre_ticks = r_ticks
@@ -21442,13 +21501,10 @@ impl Entities {
         var own_id = pre_own_id
         var rides = pre_rides
         if not precomputed {
-            if not self.cut_active and i < self.hot.len() and self.hot[i].valid and not self.hot[i].has_vehicle {
-                let h = self.hot[i]
-                let cx = i32.saturate(h.x.floor()) >> 4
-                let cz = i32.saturate(h.z.floor()) >> 4
+            if let (cx, cz) = mob_chunk {
                 listed = blocks.listed(cx, cz)
                 ticks = listed and blocks.ticks_entities(cx, cz)
-                own_id = h.entity_id
+                own_id = next_id
                 rides = none
             } else {
                 let (x, _, z) = place_of(held_bx.value!)
@@ -36379,6 +36435,24 @@ fn tags_in(b: Body) -> List<String> {
         }
     }
     return tags
+}
+
+// Whether `b` has the tag `tag`, or, where that's empty, has none, as `tags_in` reads them.
+fn tagged(b: Body, tag: String) -> bool {
+    var any = false
+    if b.extras.contains("Tags") {
+        if let Tag.List(items) = b.extras["Tags"] {
+            for t in items {
+                if let Tag.Str(s) = t {
+                    if s == tag and not tag.is_empty() {
+                        return true
+                    }
+                    any = true
+                }
+            }
+        }
+    }
+    return tag.is_empty() and not any
 }
 
 fn look_angles(b: Body, px: f64, py: f64, pz: f64, eyes: bool) -> (f32, f32) {
