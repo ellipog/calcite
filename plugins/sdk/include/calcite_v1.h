@@ -2588,7 +2588,9 @@ typedef struct CalciteHostV1 {
     int32_t (*connection_go_on)(void* host, uint64_t ctx, uint64_t connection);
     int32_t (*connection_act)(void* host, uint64_t ctx, uint64_t connection, const uint8_t* act_ptr, size_t act_len, const uint8_t* with_ptr, size_t with_len);
     int32_t (*connection_mods)(void* host, uint64_t ctx, uint64_t connection, uint8_t* out_ptr, size_t out_cap);
-    void* reserved_645[5];
+    int32_t (*advancement_load)(void* host, uint64_t ctx, const uint8_t* id_ptr, size_t id_len, const uint8_t* json_ptr, size_t json_len, uint32_t keep);
+    int32_t (*advancement_remove)(void* host, uint64_t ctx, const uint8_t* id_ptr, size_t id_len, uint32_t* out);
+    void* reserved_647[3];
     int32_t (*permission_answers)(void* host, uint64_t ctx, uint32_t on);
     int32_t (*console_send)(void* host, uint64_t ctx, const uint8_t* message_ptr, size_t message_len);
     int32_t (*permission_nodes)(void* host, uint64_t ctx, uint64_t seen, uint8_t* out_ptr, size_t out_cap);
@@ -5058,6 +5060,17 @@ CALCITE_V1_IMPORT("connection_act") int32_t calcite_v1_connection_act(uint64_t c
  * doesn't mean it has none. (ID 644)
  */
 CALCITE_V1_IMPORT("connection_mods") int32_t calcite_v1_connection_mods(uint64_t ctx, uint64_t connection, uint8_t* out_ptr, size_t out_cap);
+/* Adds an advancement while the server runs. The rest of the call can read it and grant it, and
+ * clients are told as the tick ends, with the toast if it's granted by then. `keep` says whether
+ * the world keeps it, in its data pack `bukkit`, as Paper does. One that isn't kept is there until
+ * `/reload` or a restart. `conflict` if there's one with its ID, and `bad_argument` if it isn't an
+ * advancement or, with `keep`, if its ID can't be a file's name. (ID 645)
+ */
+CALCITE_V1_IMPORT("advancement_load") int32_t calcite_v1_advancement_load(uint64_t ctx, const uint8_t* id_ptr, size_t id_len, const uint8_t* json_ptr, size_t json_len, uint32_t keep);
+/* Takes an advancement out of what the world keeps for `advancement_load`. As in Paper, it stays
+ * until `/reload` or a restart, so a player can still be granted it. (ID 646)
+ */
+CALCITE_V1_IMPORT("advancement_remove") int32_t calcite_v1_advancement_remove(uint64_t ctx, const uint8_t* id_ptr, size_t id_len, uint32_t* out);
 /* Has the server ask the plugin whether a player has a permission node that it said nothing of
  * with `player_set_permissions`, or stop asking. It's asked in a call of the kind `provider` with
  * an empty target: the input is the operation, 0, as a `u32`, the player's handle as a `u64` and

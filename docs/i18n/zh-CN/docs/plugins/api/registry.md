@@ -206,6 +206,44 @@ int32_t calcite_v1_recipe_match(uint64_t ctx, int32_t width, int32_t height, con
 
 结果： `bytes`. 一个 NBT 复合标签：`recipe` 是配方的 ID，`result` 是做出的物品堆，`remaining` 按槽位列出留在网格中的物品堆，例如空桶。
 
+## advancement_load
+
+在服务器运行时添加一项进度。同一次调用中就能读取并授予它，客户端在该刻结束时得知，如果届时已授予，还会弹出提示。`keep` 表示是否由世界保留，与 Paper 一样存放在数据包 `bukkit` 中。不保留的进度到 `/reload` 或重启为止。已有相同 ID 的进度时返回 `conflict`，不是进度，或使用 `keep` 而其 ID 不能作为文件名时返回 `bad_argument`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 645 | 1.23 | server | `world_write` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_advancement_load(uint64_t ctx, const uint8_t* id_ptr, size_t id_len, const uint8_t* json_ptr, size_t json_len, uint32_t keep);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `id` | `str` | 进度 ID。默认命名空间为 `minecraft`。 |
+| `json` | `str` | 进度，与数据包文件中的 JSON 相同。 |
+| `keep` | `bool` | 是否由世界保留。 |
+
+成功时返回 0。
+
+## advancement_remove
+
+从世界为 `advancement_load` 保留的内容中移除一项进度。与 Paper 一样，它在 `/reload` 或重启之前仍然存在，因此还能授予玩家。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 646 | 1.23 | server | `world_write` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_advancement_remove(uint64_t ctx, const uint8_t* id_ptr, size_t id_len, uint32_t* out);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `id` | `str` | 进度 ID。默认命名空间为 `minecraft`。 |
+
+结果： `bool`. 世界是否保留过它。
+
 ## brew_mix_add
 
 在服务器运行时为酿造台添加一种混合方式。它会消耗一个原料，并把它接受的每个瓶子变成结果。混合方式先于配方检查，最后添加的最先检查。它们不在配方列表中，但 `recipe_read` 和 `recipe_remove` 接受它们的 ID。它会一直保留到重启、`brew_mix_remove` 或插件重新加载。已有相同 ID 的混合方式或配方时返回 `conflict`，不是混合方式时返回 `bad_argument`。

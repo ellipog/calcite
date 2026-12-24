@@ -1,0 +1,223 @@
+/// Checks `advancement_load` and `advancement_remove` (CAL-2839) on a live server, natively and on
+/// Wasmtime: a plugin adds an advancement, reads it, grants it and takes it back in one call, as those that
+/// show toasts do, and the client gets just that. One the world doesn't keep is gone after `/reload`, and
+/// one it keeps is there after that and a restart, until it's taken out and the packs are read again.
+module test.plugin_late_advancements
+
+import pack.repository.{Setup as PackSetup}
+import plugin.loader.{Notice, PluginHost, Settings}
+import plugin.notices.{why}
+import plugin.wasm.{WasmConfig}
+import protocol.ids.{packet_names}
+import protocol.state.{Bound, State}
+import server.i18n.{Locale}
+import std.crypto.{RsaKey}
+import std.env.{variable}
+import std.fs.{copy_dir_all, is_dir, is_file, make_dir_all, read_text, remove_dir_all, temp_dir}
+import std.net.{Net}
+import std.path.{join}
+import std.process.{Command, current_exe}
+import std.text.utf8.{decode_lossy}
+import storage.level.{DataPacks, LevelData, VANILLA_FEATURES}
+import storage.symlinks.{AllowList}
+import test.support.hostile.{Rig, answer, load_vanilla_data_for, open_server, stopped}
+import test.support.plugin_fixture.{build_plugin, fixture_runtimes}
+import world.modes.{Difficulty, GameType}
+
+const LATER: str = ##"
+import calcite.{ServerCtx}
+import calcite.attrs.{command, plugin}
+import calcite.kit.{Greedy, Text, from_bytes}
+import std.nbt.{Tag}
+
+const TOAST: str = #"{"display": {"icon": {"id": "minecraft:diamond"}, "title": "Well done", "description": "", "announce_to_chat": false, "hidden": true}, "criteria": {"shown": {"trigger": "minecraft:impossible"}}}"#
+const TICK: str = #"{"display": {"icon": {"id": "minecraft:clock"}, "title": "A tick", "description": "Stay", "announce_to_chat": false}, "criteria": {"t": {"trigger": "minecraft:tick"}}}"#
+
+@plugin(id: "later", api: "1.23")
+pub struct Later {
+    late: Late
+}
+
+fn step(ctx: ServerCtx, how: String, id: String) -> String {
+    return match how {
+        "load" => if let err(e) = ctx.advancement_load(id, String(TOAST), false) { String(e.name()) } else { String("loaded") },
+        "keep" => if let err(e) = ctx.advancement_load(id, String(TOAST), true) { String(e.name()) } else { String("kept") },
+        "tick" => if let err(e) = ctx.advancement_load(id, String(TICK), false) { String(e.name()) } else { String("loaded") },
+        "text" => if let err(e) = ctx.advancement_load(id, String("no JSON"), false) { String(e.name()) } else { String("loaded") },
+        "empty" => if let err(e) = ctx.advancement_load(id, String("\{\}"), false) { String(e.name()) } else { String("loaded") },
+        "remove" => match ctx.advancement_remove(id) { ok(was) => "{was}", err(e) => String(e.name()) },
+        "read" => match ctx.advancement_read(id) {
+            ok(b) => {
+                let ok(tag) = from_bytes(b) else return String("unreadable")
+                if tag.to_snbt().contains("Well done") { String("well") } else { String("other") }
+            },
+            err(e) => String(e.name()),
+        },
+        "listed" => {
+            let ok(b) = ctx.advancement_list() else return String("no list")
+            let ok(tag) = from_bytes(b) else return String("unreadable")
+            "{tag.to_snbt().contains(id)}"
+        },
+        "grant" => {
+            let ok(who) = ctx.player_by_name(String("Steve")) else return String("nobody")
+            match ctx.player_advancement_change(who, id, String("shown"), true) { ok(did) => "{did}", err(e) => String(e.name()) }
+        },
+        "done" => {
+            let ok(who) = ctx.player_by_name(String("Steve")) else return String("nobody")
+            let ok(b) = ctx.player_advancement_read(who, id) else return String("none")
+            let ok(tag) = from_bytes(b) else return String("unreadable")
+            "{tag.get("done") == some(Tag.Byte(1))}"
+        },
+        _ => String("what?"),
+    }
+}
+
+// Each word but the first is something done to the advancement it names, all in one call.
+@command("late")
+pub fn late(ctx: ServerCtx, what: Greedy) -> Text {
+    let words = what.text.split(" ")
+    var out = List<String>()
+    for how in words[1..] { out.push(step(ctx, how, words[0].copy())) }
+    return Text.plain("[{out.join(" ")}]")
+}
+"##
+
+fn check(okay: bool, reason: String) {
+    if not okay { panic(reason) }
+}
+
+fn started(dir: String, wasm: bool) -> Rig {
+    var settings = Settings { dir: join(dir.copy(), "plugins"), cache: join(dir.copy(), "cache"), reports: join(dir.copy(), "reports"), universe: join(dir.copy(), "universe"), trusted: [String("later")], fault_limit: 5 }
+    settings.budgets.tick_ms = 5000
+    if wasm { settings.wasm = some(WasmConfig { allow_download: true }) }
+    var host = PluginHost.start(settings, [])
+    for n in host.take_notices() {
+        if let Notice.Refused(id, problem) = n { panic("{id}: {why(problem, Locale.En)}") }
+    }
+    let net = Net.new()!
+    let (given, ready) = load_vanilla_data_for(host)
+    var v = given
+    let config = DataPacks { enabled: [String("vanilla")], disabled: [] }
+    v.world.packs_setup = some(PackSetup { datapacks: join(dir.copy(), "datapacks"), make: true, safe: false, init: true, features: VANILLA_FEATURES, config: config.copy() })
+    v.world.allow = some(AllowList.nothing())
+    var server = open_server(v, net, RsaKey.generate(1024), join(dir, "world"), true)
+    server.set_level(some(LevelData.new_world(String("world"), GameType.Survival, Difficulty.Normal, false, config, VANILLA_FEATURES)), String("world"), String("calcite"))
+    server.find_packs_at_start()
+    server.install_plugins(ready)
+    let port = server.listen("127.0.0.1", 0)!
+    return Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+}
+
+fn late(rig: mut Rig, line: str, want: str) {
+    let got = answer(mut rig, "late {line}")
+    check(got.contains("[{want}]"), "{line}: {got}, not {want}")
+}
+
+// The updates of advancements that `steve` got since the last time and that name `id`, each with whether it's
+// a whole new one.
+fn updates(rig: mut Rig, steve: usize, id: str) -> List<bool> {
+    rig.tick_n(3)
+    rig.settle()
+    let names = packet_names(State.Play, Bound.Clientbound)
+    var out = List<bool>()
+    let packets = rig.clients[steve].play_bytes.copy() ?? List<(i32, List<u8>)>()
+    for (which, body) in packets {
+        if names[usize.wrap(which)] != "update_advancements" { continue }
+        if decode_lossy(body, 0, body.len()).contains(id) { out.push(body[0] == 1) }
+    }
+    rig.clients[steve].play_bytes = some(List<(i32, List<u8>)>())
+    return out
+}
+
+fn exercise(dir: String, runtime: String) {
+    var rig = started(dir.copy(), runtime == "wasm")
+    let kept = join(dir.copy(), "datapacks/bukkit/data/rig/advancement/made/kept.json")
+    if is_file(kept) {
+        // The second start, with the world of the first.
+        late(mut rig, "rig:made/kept read listed", "well true")
+        late(mut rig, "rig:toast read", "not_found")
+        // It stays till the packs are read again.
+        late(mut rig, "rig:made/kept remove remove read", "true false well")
+        rig.tick_n(2)
+        check(not is_file(kept), "{runtime}: the world still keeps {kept}")
+        late(mut rig, "rig:made/kept read remove", "well false")
+        rig.console("reload")
+        rig.tick_n(5)
+        late(mut rig, "rig:made/kept read load", "not_found loaded")
+        stopped(mut rig)
+        println("{runtime}: advancements from a call, kept and not kept")
+        return
+    }
+    let steve = rig.join(String("Steve"))
+    rig.accept_pending(steve)
+    rig.tick_n(20)
+    rig.clients[steve].play_bytes = some(List<(i32, List<u8>)>())
+
+    // A toast: everything in one call, and the client hears of the one that's done.
+    late(mut rig, "rig:toast load read listed done grant done remove load", "loaded well true false true true false conflict")
+    let toasts = updates(mut rig, steve, "rig:toast")
+    check(toasts.len() == 1 and not toasts[0], "{runtime}: the toast's updates: {toasts}")
+    late(mut rig, "rig:toast done load grant", "true conflict false")
+    // Another one from another call.
+    late(mut rig, "rig:toast2 load", "loaded")
+    check(updates(mut rig, steve, "rig:toast2").is_empty(), "{runtime}: a hidden one was shown")
+    late(mut rig, "rig:toast2 grant", "true")
+    let second = updates(mut rig, steve, "rig:toast2")
+    check(second.len() == 1 and not second[0], "{runtime}: the second toast's updates: {second}")
+    // What the game grants it for happens to one who's here already.
+    late(mut rig, "rig:tick tick done", "loaded false")
+    rig.tick_n(3)
+    late(mut rig, "rig:tick done", "true")
+
+    late(mut rig, "rig:wrong text empty read remove", "bad_argument bad_argument not_found false")
+    late(mut rig, "rig:UPPER load", "bad_argument")
+    late(mut rig, "rig:a/../b keep", "bad_argument")
+    late(mut rig, "rig:con keep", "bad_argument")
+    late(mut rig, "minecraft:story/root load keep remove", "conflict conflict false")
+
+    late(mut rig, "rig:made/kept keep read", "kept well")
+    late(mut rig, "rig:made/not keep remove read", "kept true well")
+    rig.tick_n(2)
+    check(is_file(kept) and read_text(kept)!!.contains("Well done"), "{runtime}: the world doesn't keep {kept}")
+    check(not is_file(join(dir.copy(), "datapacks/bukkit/data/rig/advancement/made/not.json")), "{runtime}: the world keeps the one taken out")
+    check(not is_file(join(dir.copy(), "datapacks/bukkit/data/rig/advancement/toast.json")), "{runtime}: the world keeps the toast")
+    rig.console("reload")
+    rig.tick_n(5)
+    late(mut rig, "rig:toast read done", "not_found none")
+    late(mut rig, "rig:made/not read", "not_found")
+    late(mut rig, "rig:made/kept read grant", "well true")
+    check(is_dir(join(dir, "datapacks/bukkit")), "{runtime}: no pack")
+    stopped(mut rig)
+}
+
+pub fn main() {
+    if let dir = variable("CALCITE_LATE_ADVANCEMENTS_DIR") {
+        exercise(dir, variable("CALCITE_LATE_ADVANCEMENTS_RUNTIME") ?? String("native"))
+        return
+    }
+    let prebuilt = variable("CALCITE_LATE_ADVANCEMENTS_FIXTURES")
+    let publish = "CALCITE_BUILD_LATE_ADVANCEMENTS_FIXTURES"
+    for runtime in fixture_runtimes(prebuilt.copy(), publish, ["later"]) {
+        let dir = temp_dir()!
+        let plugins = join(dir.copy(), "plugins")
+        if let root = prebuilt {
+            copy_dir_all(join(root, String(runtime)), plugins.copy())!
+        } else {
+            check(build_plugin(dir.copy(), "later", String(LATER), "\"commands\", \"world_write\", \"whole_world\"", runtime == "wasm", "1.23"), String("building later needs calx"))
+        }
+        if let root = variable(publish) {
+            make_dir_all(root.copy())!
+            copy_dir_all(plugins, join(root, String(runtime)))!
+        } else {
+            // Twice in the same folder: the second one finds what the first one kept. Native libraries stay
+            // mapped till the process that loaded them exits.
+            for _ in 0..2 {
+                let child = Command.new(current_exe()).arg("plugin_late_advancements").env("CALCITE_LATE_ADVANCEMENTS_DIR", dir.copy()).env("CALCITE_LATE_ADVANCEMENTS_RUNTIME", String(runtime)).output()!
+                check(child.status.success(), "{runtime}: {child.text()}{child.error_text()}")
+                print(child.text())
+            }
+        }
+        remove_dir_all(dir)!
+    }
+    println("ok")
+}
