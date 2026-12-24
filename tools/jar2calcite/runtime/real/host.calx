@@ -31,6 +31,14 @@ pub const SOCKET_CALLBACK: u32 = 2
 /// Every server has this one. A plugin that makes sure of it gets on, and one that writes there is refused.
 const LOGS_FOLDER: str = "logs"
 
+/// Where the plugin's own folder has what it keeps in others beside it, by their names (D2925): `plugins/AxAPI`,
+/// where one author's plugins put the libraries they download, is `plugins/AxTrade/.plugins/AxAPI`.
+const BESIDE: str = ".plugins"
+/// The same place, for a system that takes small letters and capitals for the same.
+const BESIDE_IN_CAPITALS: str = ".PLUGINS"
+/// Where a server looks for new versions of its plugins. One put there would only be a jar for Java.
+const UPDATE_FOLDER: str = "update"
+
 /// The file bStats reads its settings from, in a folder every plugin with bStats shares. The plugin
 /// can't reach that folder, and this answers in its place: bStats is off. Its report describes the
 /// Java server a plugin runs on, and there's none here, so what it would send isn't true.
@@ -585,24 +593,52 @@ impl Host {
     }
 
     // The path as the server has it: in the plugin's folder, empty for the folder itself, or `none` for
-    // one outside.
+    // one outside. Another folder in `plugins/` is one the plugin has for itself.
     fn inside(self, path: String) -> String? {
         let below = path.trim_prefix("plugins/")
         if below.len() == path.len() {
             return none
         }
         let name = below[..below.find("/") ?? below.len()].copy()
-        if not self.folders.contains(name) {
-            return none
+        let folder = self.own_folder(name) else return if name.is_empty() or name.to_lower_root() == UPDATE_FOLDER { none } else { some("{self.beside(BESIDE)}/{below}") }
+        let rest = below[name.len()..]
+        return some(if self.folders.len() > 1 { "{folder}{rest}" } else { rest.trim_prefix("/").copy() })
+    }
+
+    // Which of the plugin's folders goes by a name, with small letters and capitals as the system has them.
+    fn own_folder(self, name: String) -> String? {
+        if self.folders.contains(name) {
+            return some(name.copy())
         }
-        if self.folders.len() > 1 {
-            return some(below.copy())
+        let small = name.to_lower_root()
+        let at = self.folders.position(|f| f.to_lower_root() == small) else return none
+        return if self.takes_capitals_for_small() { some(self.folders[at].copy()) } else { none }
+    }
+
+    // Whether `Homes` and `homes` are one name to the system, as they are to Windows. The folder for the others
+    // tells, by another spelling of it.
+    fn takes_capitals_for_small(self) -> bool {
+        let made = abi.data_folder_make(self.token, self.beside(BESIDE)) == 1
+        let same = if let ok(_) = self.ctx().data_folder_stat(self.beside(BESIDE_IN_CAPITALS)) { true } else { false }
+        if made {
+            _ = abi.data_folder_remove(self.token, self.beside(BESIDE))
         }
-        return some(below[name.len()..].trim_prefix("/").copy())
+        return same
+    }
+
+    // Where the folders beside the plugin's own are, by its name. Several plugins in one share them, as they would
+    // in `plugins/`.
+    fn beside(self, name: str) -> String {
+        return if self.folders.len() > 1 { "{self.folders[0]}/{name}" } else { String(name) }
+    }
+
+    // The same for a file to write. One right in `plugins/` would be a plugin's jar.
+    fn inside_to_write(self, path: String) -> String? {
+        return if path.trim_prefix("plugins/").contains("/") { self.inside(path) } else { none }
     }
 
     fn outside(self) -> FileError {
-        return FileError.Denied("a converted plugin has only {self.folders.map(|f| "plugins/{f}").join(" and ")}")
+        return FileError.Denied("a converted plugin only has folders in plugins/, such as {self.folders.map(|f| "plugins/{f}").join(" and ")}")
     }
 
     fn file_error(self, e: AbiError) -> FileError {
@@ -627,7 +663,7 @@ impl Host {
     }
 
     pub fn write_file(mut self, path: String, bytes: List<u8>, append: bool) ! FileError {
-        let at = self.inside(path) else fail self.outside()
+        let at = self.inside_to_write(path) else fail self.outside()
         if append {
             if let err(e) = self.ctx().data_folder_append(at, bytes) {
                 fail self.file_error(e)
@@ -662,7 +698,8 @@ impl Host {
     /// plugin's folders it can't look at, so for that it's the disk its own folder is on, as is nearly always so
     /// for the server's folder and all in it.
     pub fn disk_space(self, path: String) -> (i64, i64, i64)? {
-        let at = self.inside(path) ?? (if self.folders.len() > 1 { self.folders[0].copy() } else { String() })
+        let its_own = if self.folders.len() > 1 { self.folders[0].copy() } else { String() }
+        let at = if let p = self.inside(path) { if p.starts_with(self.beside(BESIDE)) { its_own } else { p } } else { its_own }
         let ok(s) = self.ctx().data_folder_space(at) else return none
         let most = 9223372036854775807u64
         return some((i64.wrap(s.total.min(most)), i64.wrap(s.free.min(most)), i64.wrap(s.usable.min(most))))
@@ -673,9 +710,19 @@ impl Host {
             return some(["plugins"])
         }
         if path == "plugins" {
-            return some(self.folders.copy())
+            var all = self.folders.copy()
+            if let others = self.names_in(self.beside(BESIDE)) {
+                all.extend(others)
+            }
+            return some(all)
         }
         let at = self.inside(path) else return none
+        let names = self.names_in(at) else return none
+        // The plugin's own folder doesn't have the others in it.
+        return some(if path.trim_prefix("plugins/").contains("/") { names } else { names.filter(|n| n != BESIDE) })
+    }
+
+    fn names_in(self, at: String) -> List<String>? {
         let ok(names) = self.ctx().data_folder_list(at) else return none
         return some(if names.is_empty() { [] } else { names.split("\0").map(|n| n.copy()) })
     }
@@ -705,7 +752,7 @@ impl Host {
 
     pub fn rename_file(mut self, from: String, to: String) -> bool {
         let a = self.inside(from) else return false
-        let b = self.inside(to) else return false
+        let b = self.inside_to_write(to) else return false
         if let err(_) = self.ctx().data_folder_rename(a, b) {
             return false
         }
@@ -717,9 +764,9 @@ impl Host {
     pub fn sql(mut self, ask: SqlAsk) -> List<u8> ! FileError {
         var place: String? = some("")
         match ask {
-            Open(path, _) => if let p = path { place = self.inside(p) },
-            Copy(_, _, path, _) => place = self.inside(path),
-            Attach(_, path, _) => if let p = path { place = self.inside(p) },
+            Open(path, _) => if let p = path { place = self.inside_to_write(p) },
+            Copy(_, _, path, _) => place = self.inside_to_write(path),
+            Attach(_, path, _) => if let p = path { place = self.inside_to_write(p) },
             _ => {},
         }
         let at = place else fail self.outside()
