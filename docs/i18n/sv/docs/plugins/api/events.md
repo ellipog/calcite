@@ -103,7 +103,7 @@ En spelare sparkas ut. Att avbryta behåller spelaren.
 | `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
 | `reason` | `text` | ja | Orsaken som spelaren ser. |
 | `by_plugin` | `bool` | nej | Om en plugin bad om det med `player_kick`, och inte `/kick`. Sedan 1.26. |
-| `leave_message` | `text` | ja | Det alla andra får veta när spelaren lämnar. Medan en plugin med `whole_world` är laddad är namnet i den utan något att klicka på, som på Paper. Utelämnas det får ingen veta något. Sedan 1.26. Valfritt. |
+| `leave_message` | `text` | ja | Det alla andra får veta när spelaren lämnar. Medan en plugin som följer Paper körs är namnet i den utan något att klicka på, som där. Utelämnas det får ingen veta något. Sedan 1.26. Valfritt. |
 | `cause` | `str` | nej | Varför: `command` för `/kick`, `plugin`, `ban` för `/ban`, `ip_ban` för `/ban-ip`, `whitelist` när de inte står på en vitlista som upprätthålls, `idle` när de inte har gjort något på för länge, eller `flying`, när servern sparkar ut någon som svävar för länge. Alla utom de två första kommer bara medan en plugin med `whole_world` är laddad. Sedan 1.26. Valfritt. |
 
 ## player_move_block
@@ -445,13 +445,13 @@ En spelare eller en mobb ska just skadas. Om du avbryter är det som om träffen
 | `entity` | [`handle:entity`](README.md#handles) | nej | Entiteten. |
 | `source` | [`handle:registry_entry`](README.md#handles) | nej | Skadetypen. |
 | `attacker` | [`handle:entity`](README.md#handles) | nej | Den anfallande entiteten, om någon. Valfritt. |
-| `direct` | [`handle:entity`](README.md#handles) | nej | Det som träffade, när det inte är `attacker`, till exempel pilen. Skickas av värdar från 1.26. Valfritt. |
 | `amount` | `f32` | ja | Skadan före sköld och rustning, och under skadenedkylningen bara det som går utöver den förra träffen. Ett ändligt tal, minst 0. |
 | `knockback` | `f64` | ja | Styrkan hos knuffen som följer med skadan. Ett ändligt tal, minst 0. |
 | `gone` | `nbt` | nej | Det händelsen nämner som redan är borta, till exempel en snöboll som träffade eller TNT som small. En lista med compounds: handtagen `entity` och `world`, och `body`, dess sparade data med `id` och `UUID`. Skickas av värdar från 1.26. Valfritt. |
 | `guards` | `nbt` | nej | Det som skyddar den, varje del en double som saknas när den inte gör något. Det som ännu ska dras från `amount`, i den här ordningen: `shield`, delen en höjd sköld tar, `armor` och `toughness`, poängen, `resistance` och `enchantments`, delen var och en tar, och `absorption`, poängen. Det som redan ingår i `amount`: `last`, det som den förra träffen täcker, `cold`, hur mycket mer kyla skadar den, och `hat`, delen hjälmen tar. Tillagt i Calcite 1.26. Valfritt. |
 | `final` | `f32` | ja | Skickas aldrig. Sätt det för att få exakt så mycket avdraget, vad som än skyddar, men absorption tar fortfarande sin del först. Ett ändligt tal, minst 0. Tillagt i Calcite 1.26. Valfritt. |
 | `critical` | `bool` | nej | Om det är en kritisk träff från en spelare. Tillagt i Calcite 1.26. Valfritt. |
+| `direct` | [`handle:entity`](README.md#handles) | nej | Det som träffade, när det inte är `attacker`, till exempel pilen. Skickas av värdar från 1.26. Valfritt. |
 
 ## entity_death
 
@@ -1364,6 +1364,7 @@ En spelregel har fått ett nytt värde. Levereras vid nästa pluginbarriär, i o
 | `cause` | [`enum:StateCause`](types.md#statecause) | nej | Vad som ändrade den, det sista där det var flera. |
 | `before` | `str` | nej | Värdet före: `true`, `false` eller ett heltal. |
 | `after` | `str` | nej | Värdet nu. |
+| `world` | [`handle:world`](README.md#handles) | nej | Världen som har regeln för sig själv, en som en plugin har skapat. Utelämnas för en av serverns regler, som de andra världarna delar. Skickas av värdar från 1.26. Valfritt. |
 
 ## explosion_blocks
 
@@ -2674,7 +2675,7 @@ Ett kommando, en spelare eller ett plugin är på väg att ändra en spelregel. 
 
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |
-| `world` | [`handle:world`](README.md#handles) | nej | Världen för den som ändrar den. Regeln ändras i alla världar. |
+| `world` | [`handle:world`](README.md#handles) | nej | Världen för den som ändrar den. Regeln ändras i alla världar, men `pvp` och `spawn_mobs` bara i den om en plugin har skapat den. |
 | `rule` | `str` | nej | Regeln, till exempel `keep_inventory`. |
 | `was` | `i32` | nej | Vad den är nu. En av/på-regel är 1 eller 0. |
 | `value` | `i32` | ja | Vad den ska bli. Ett värde som regeln inte kan ha blir det närmaste den kan ha. |

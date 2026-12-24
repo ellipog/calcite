@@ -103,7 +103,7 @@ En spiller er i ferd med å bli kicket. Avbryter du, får spilleren bli.
 | `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
 | `reason` | `text` | ja | Grunnen spilleren får se. |
 | `by_plugin` | `bool` | nei | Om en plugin ba om det med `player_kick`, og ikke `/kick`. Siden 1.26. |
-| `leave_message` | `text` | ja | Det alle andre får beskjed om når spilleren forlater spillet. Mens en plugin med `whole_world` er lastet, er navnet i den uten noe å klikke på, som på Paper. Utelates det, får ingen beskjed. Siden 1.26. Valgfritt. |
+| `leave_message` | `text` | ja | Det alle andre får beskjed om når spilleren forlater spillet. Mens en plugin som følger Paper kjører, er navnet i den uten noe å klikke på, som der. Utelates det, får ingen beskjed. Siden 1.26. Valgfritt. |
 | `cause` | `str` | nei | Hvorfor: `command` for `/kick`, `plugin`, `ban` for `/ban`, `ip_ban` for `/ban-ip`, `whitelist` når de ikke står på en hviteliste som håndheves, `idle` når de ikke har gjort noe på for lenge, eller `flying`, når serveren kaster ut noen som svever for lenge. Alle unntatt de to første kommer bare mens en plugin med `whole_world` er lastet. Siden 1.26. Valgfritt. |
 
 ## player_move_block
@@ -445,13 +445,13 @@ En spiller eller en mob er i ferd med å bli skadet. Avbryter du, er det som om 
 | `entity` | [`handle:entity`](README.md#handles) | nei | Entiteten. |
 | `source` | [`handle:registry_entry`](README.md#handles) | nei | Skadetype. |
 | `attacker` | [`handle:entity`](README.md#handles) | nei | Entiteten som angriper, hvis det er en. Valgfritt. |
-| `direct` | [`handle:entity`](README.md#handles) | nei | Det som traff, når det ikke er `attacker`, for eksempel pilen. Sendes av verter fra 1.26. Valgfritt. |
 | `amount` | `f32` | ja | Skaden før skjold og rustning. I ventetiden mellom skader er det bare det som overstiger forrige treff. Et endelig tall på minst 0. |
 | `knockback` | `f64` | ja | Styrken på skyvet som følger med skaden. Et endelig tall på minst 0. |
 | `gone` | `nbt` | nei | Det hendelsen nevner som er borte allerede, som en snøball som traff eller TNT som gikk av. En liste med compounds: handlene `entity` og `world`, og `body`, de lagrede dataene med `id` og `UUID`. Sendes av verter fra 1.26. Valgfritt. |
 | `guards` | `nbt` | nei | Det som beskytter den, hver del en double som mangler når den ikke gjør noe. Det som fortsatt skal trekkes fra `amount`, i denne rekkefølgen: `shield`, delen et hevet skjold tar, `armor` og `toughness`, poengene, `resistance` og `enchantments`, delen hver av dem tar, og `absorption`, poengene. Det som allerede er med i `amount`: `last`, det forrige treff dekker, `cold`, hvor mye mer kulde skader den, og `hat`, delen hjelmen tar. Lagt til i Calcite 1.26. Valgfritt. |
 | `final` | `f32` | ja | Sendes aldri. Sett det for å få trukket fra akkurat så mye, uansett beskyttelse, men absorpsjon tar fortsatt sin del først. Et endelig tall på minst 0. Lagt til i Calcite 1.26. Valgfritt. |
 | `critical` | `bool` | nei | Om det er et kritisk treff fra en spiller. Lagt til i Calcite 1.26. Valgfritt. |
+| `direct` | [`handle:entity`](README.md#handles) | nei | Det som traff, når det ikke er `attacker`, for eksempel pilen. Sendes av verter fra 1.26. Valgfritt. |
 
 ## entity_death
 
@@ -1364,6 +1364,7 @@ En spillregel har fått en ny verdi. Leveres ved neste plugin-barriere, i rekkef
 | `cause` | [`enum:StateCause`](types.md#statecause) | nei | Hva som endret den, det siste der det var flere. |
 | `before` | `str` | nei | Verdien før: `true`, `false` eller et heltall. |
 | `after` | `str` | nei | Verdien nå. |
+| `world` | [`handle:world`](README.md#handles) | nei | Verdenen som har regelen for seg selv, en som en plugin har laget. Utelatt for en av serverens regler, som de andre verdenene deler. Sendes av verter fra 1.26. Valgfritt. |
 
 ## explosion_blocks
 
@@ -2674,7 +2675,7 @@ En kommando, en spiller eller en plugin er i ferd med å endre en spillregel. Av
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
-| `world` | [`handle:world`](README.md#handles) | nei | Verdenen til den som endrer den. Regelen endres i alle verdener. |
+| `world` | [`handle:world`](README.md#handles) | nei | Verdenen til den som endrer den. Regelen endres i alle verdener, men `pvp` og `spawn_mobs` bare i den hvis en plugin har laget den. |
 | `rule` | `str` | nei | Regelen, for eksempel `keep_inventory`. |
 | `was` | `i32` | nei | Hva den er nå. En av/på-regel er 1 eller 0. |
 | `value` | `i32` | ja | Hva den skal bli. En verdi regelen ikke kan ha, blir den nærmeste den kan ha. |

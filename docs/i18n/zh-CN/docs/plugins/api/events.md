@@ -103,7 +103,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
 | `reason` | `text` | 是 | 向玩家显示的原因。 |
 | `by_plugin` | `bool` | 否 | 是否由插件通过 `player_kick` 发起，而不是 `/kick`。自 1.26 起。 |
-| `leave_message` | `text` | 是 | 该玩家离开时告知其他人的内容。当加载了带有 `whole_world` 的插件时，其中的名称没有可点击的内容，与 Paper 一样。省略则不告知任何人。自 1.26 起。 可选。 |
+| `leave_message` | `text` | 是 | 该玩家离开时告知其他人的内容。当有遵循 Paper 的插件在运行时，其中的名称没有可点击的内容，与 Paper 一样。省略则不告知任何人。自 1.26 起。 可选。 |
 | `cause` | `str` | 否 | 原因：`/kick` 为 `command`，插件为 `plugin`，`/ban` 为 `ban`，`/ban-ip` 为 `ip_ban`，不在强制执行的白名单上为 `whitelist`，长时间无操作为 `idle`，服务器踢出悬浮过久的玩家为 `flying`。除前两种外，仅在加载了带有 `whole_world` 的插件时出现。自 1.26 起。 可选。 |
 
 ## player_move_block
@@ -445,13 +445,13 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | `entity` | [`handle:entity`](README.md#handles) | 否 | 实体。 |
 | `source` | [`handle:registry_entry`](README.md#handles) | 否 | 伤害类型。 |
 | `attacker` | [`handle:entity`](README.md#handles) | 否 | 攻击实体（如有）。 可选。 |
-| `direct` | [`handle:entity`](README.md#handles) | 否 | 命中的实体，仅在与 `attacker` 不同时提供，例如箭。1.26 起的宿主会发送。 可选。 |
 | `amount` | `f32` | 是 | 盾牌和护甲减免前的伤害。在伤害冷却期间，只是超出上次攻击的部分。须为不小于 0 的有限值。 |
 | `knockback` | `f64` | 是 | 伤害自带的推开力度。须为不小于 0 的有限值。 |
 | `gone` | `nbt` | 否 | 事件提到的、已经不在的东西，例如击中目标的雪球或已爆炸的 TNT。由 compound 组成的列表：句柄 `entity` 和 `world`，以及 `body`，即带有 `id` 和 `UUID` 的保存数据。1.26 起的宿主会发送。 可选。 |
 | `guards` | `nbt` | 否 | 保护它的东西，每项都是 double，不起作用时省略。还要从 `amount` 中扣除的，依次为：`shield`，举起的盾牌挡下的比例；`armor` 和 `toughness`，护甲值与韧性；`resistance` 和 `enchantments`，各自减去的比例；`absorption`，伤害吸收的点数。`amount` 中已经算入的：`last`，上次攻击覆盖的部分；`cold`，寒冷对它多造成的倍数；`hat`，头盔减去的比例。在 Calcite 1.26 中添加。 可选。 |
 | `final` | `f32` | 是 | 从不发送。设置后，无论有何防护，都正好扣除这么多，但伤害吸收仍会先抵掉它的部分。须为不小于 0 的有限值。在 Calcite 1.26 中添加。 可选。 |
 | `critical` | `bool` | 否 | 是否为玩家的暴击。在 Calcite 1.26 中添加。 可选。 |
+| `direct` | [`handle:entity`](README.md#handles) | 否 | 命中的实体，仅在与 `attacker` 不同时提供，例如箭。1.26 起的宿主会发送。 可选。 |
 
 ## entity_death
 
@@ -1364,6 +1364,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | `cause` | [`enum:StateCause`](types.md#statecause) | 否 | 改变它的原因，有多个时为最后一个。 |
 | `before` | `str` | 否 | 之前的值：`true`、`false` 或整数。 |
 | `after` | `str` | 否 | 现在的值。 |
+| `world` | [`handle:world`](README.md#handles) | 否 | 独自拥有该规则的世界，由插件创建。若为其他世界共用的服务器规则则省略。1.26 起的宿主会发送。 可选。 |
 
 ## explosion_blocks
 
@@ -2674,7 +2675,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 
 | 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
-| `world` | [`handle:world`](README.md#handles) | 否 | 更改者所在的世界。规则在所有世界中都会改变。 |
+| `world` | [`handle:world`](README.md#handles) | 否 | 更改者所在的世界。规则在所有世界中都会改变，但若该世界由插件创建，`pvp` 和 `spawn_mobs` 只在该世界中改变。 |
 | `rule` | `str` | 否 | 规则，例如 `keep_inventory`。 |
 | `was` | `i32` | 否 | 当前值。开关类规则为 1 或 0。 |
 | `value` | `i32` | 是 | 将变为的值。规则不允许的值会变为最接近的允许值。 |

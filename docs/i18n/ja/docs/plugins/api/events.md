@@ -103,7 +103,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `player` | [`handle:player`](README.md#handles) | いいえ | プレイヤー。 |
 | `reason` | `text` | はい | プレイヤーに表示する理由。 |
 | `by_plugin` | `bool` | いいえ | `/kick` ではなく、プラグインが `player_kick` で求めたかどうか。1.26 以降。 |
-| `leave_message` | `text` | はい | 退出時にほかの全員に知らせる内容。`whole_world` を持つプラグインが読み込まれている間は、Paper と同じく、名前にクリックできるものが付きません。省略すると誰にも知らせません。1.26 以降。 省略できます。 |
+| `leave_message` | `text` | はい | 退出時にほかの全員に知らせる内容。Paper に合わせるプラグインが動いている間は、Paper と同じく、名前にクリックできるものが付きません。省略すると誰にも知らせません。1.26 以降。 省略できます。 |
 | `cause` | `str` | いいえ | 理由。`/kick` なら `command`、プラグインなら `plugin`、`/ban` なら `ban`、`/ban-ip` なら `ip_ban`、強制されたホワイトリストに載っていなければ `whitelist`、長く何もしなければ `idle`、長く浮きすぎた人をサーバーがキックする場合は `flying`。最初の 2 つ以外は、`whole_world` を持つプラグインが読み込まれている間だけ届きます。1.26 以降。 省略できます。 |
 
 ## player_move_block
@@ -445,13 +445,13 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `entity` | [`handle:entity`](README.md#handles) | いいえ | エンティティ。 |
 | `source` | [`handle:registry_entry`](README.md#handles) | いいえ | ダメージタイプ。 |
 | `attacker` | [`handle:entity`](README.md#handles) | いいえ | 攻撃元のエンティティ（存在する場合）。 省略できます。 |
-| `direct` | [`handle:entity`](README.md#handles) | いいえ | `attacker` でない場合の、当たったもの。矢など。1.26 以降のホストが送ります。 省略できます。 |
 | `amount` | `f32` | はい | 盾と防具で軽減される前のダメージ。ダメージクールダウン中は、前回の攻撃を超えた分だけです。0 以上の有限の値。 |
 | `knockback` | `f64` | はい | ダメージに伴う押し出しの強さ。0 以上の有限の値。 |
 | `gone` | `nbt` | いいえ | イベントが指すもののうち、すでにいないもの。当たった雪玉や爆発した TNT など。compound のリストで、ハンドルの `entity` と `world`、そして `id` と `UUID` を含む保存データの `body` を持ちます。1.26 以降のホストが送ります。 省略できます。 |
 | `guards` | `nbt` | いいえ | それを守るもの。それぞれ double で、何もしないものは含まれません。これから `amount` から引かれるもの（この順）：構えた盾が防ぐ割合の `shield`、防具の値の `armor` と `toughness`、それぞれが引く割合の `resistance` と `enchantments`、衝撃吸収の値の `absorption`。`amount` にすでに含まれるもの：前回の攻撃が覆う分の `last`、寒さで増える倍率の `cold`、ヘルメットが引く割合の `hat`。Calcite 1.26 で追加。 省略できます。 |
 | `final` | `f32` | はい | 送られることはありません。設定すると、何に守られていてもちょうどその量が減ります。ただし、衝撃吸収は先にその分を引きます。0 以上の有限の値。Calcite 1.26 で追加。 省略できます。 |
 | `critical` | `bool` | いいえ | プレイヤーのクリティカルヒットかどうか。Calcite 1.26 で追加。 省略できます。 |
+| `direct` | [`handle:entity`](README.md#handles) | いいえ | `attacker` でない場合の、当たったもの。矢など。1.26 以降のホストが送ります。 省略できます。 |
 
 ## entity_death
 
@@ -1364,6 +1364,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `cause` | [`enum:StateCause`](types.md#statecause) | いいえ | 変えた原因。複数あれば最後のもの。 |
 | `before` | `str` | いいえ | 変更前の値。`true`、`false`、または整数。 |
 | `after` | `str` | いいえ | 現在の値。 |
+| `world` | [`handle:world`](README.md#handles) | いいえ | そのルールを独自に持つ、プラグインが作ったワールド。ほかのワールドが共有するサーバーのルールでは省かれます。1.26 以降のホストが送ります。 省略できます。 |
 
 ## explosion_blocks
 
@@ -2674,7 +2675,7 @@ TNT ブロックに着火しようとしています。キャンセルすると�
 
 | フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
-| `world` | [`handle:world`](README.md#handles) | いいえ | 変更する者がいるワールド。ルールはすべてのワールドで変わります。 |
+| `world` | [`handle:world`](README.md#handles) | いいえ | 変更する者がいるワールド。ルールはすべてのワールドで変わりますが、プラグインが作ったワールドでは `pvp` と `spawn_mobs` はそのワールドだけで変わります。 |
 | `rule` | `str` | いいえ | ルール（`keep_inventory` など）。 |
 | `was` | `i32` | いいえ | 現在の値。オンとオフのルールは1か0です。 |
 | `value` | `i32` | はい | 新しい値。ルールが取れない値は、取れる最も近い値になります。 |

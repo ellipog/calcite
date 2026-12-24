@@ -103,7 +103,7 @@ Se está expulsando a un jugador. Cancelar hace que se quede.
 | `player` | [`handle:player`](README.md#handles) | no | El jugador. |
 | `reason` | `text` | sí | El motivo que verá el jugador. |
 | `by_plugin` | `bool` | no | Si lo pidió un plugin con `player_kick`, y no `/kick`. Desde 1.26. |
-| `leave_message` | `text` | sí | Lo que se dice a los demás cuando se va. Mientras hay cargado un plugin con `whole_world`, el nombre no lleva nada en lo que hacer clic, como en Paper. Si se omite, no se avisa a nadie. Desde 1.26. Opcional. |
+| `leave_message` | `text` | sí | Lo que se dice a los demás cuando se va. Mientras hay en marcha un plugin que sigue a Paper, el nombre no lleva nada en lo que hacer clic, como allí. Si se omite, no se avisa a nadie. Desde 1.26. Opcional. |
 | `cause` | `str` | no | Por qué: `command` por `/kick`, `plugin`, `ban` por `/ban`, `ip_ban` por `/ban-ip`, `whitelist` cuando no está en una lista blanca que se aplica, `idle` cuando lleva demasiado tiempo sin hacer nada, o `flying`, cuando el servidor expulsa a quien flota demasiado tiempo. Todos menos los dos primeros solo llegan mientras hay cargado un plugin con `whole_world`. Desde 1.26. Opcional. |
 
 ## player_move_block
@@ -445,13 +445,13 @@ Un jugador o una criatura está a punto de recibir daño. Si lo cancelas, es com
 | `entity` | [`handle:entity`](README.md#handles) | no | La entidad. |
 | `source` | [`handle:registry_entry`](README.md#handles) | no | El tipo de daño. |
 | `attacker` | [`handle:entity`](README.md#handles) | no | La entidad atacante, si la hay. Opcional. |
-| `direct` | [`handle:entity`](README.md#handles) | no | Lo que le dio, si no es `attacker`, como la flecha. Lo envían los servidores desde la 1.26. Opcional. |
 | `amount` | `f32` | sí | El daño antes del escudo y la armadura. Durante el enfriamiento de daño es solo lo que supera al golpe anterior. Finito y como mínimo 0. |
 | `knockback` | `f64` | sí | La intensidad del empujón que acompaña al daño. Finita y como mínimo 0. |
 | `gone` | `nbt` | no | Lo que nombra el evento y ya no está, como una bola de nieve que dio en algo o una TNT que estalló. Una lista de compounds: los handles `entity` y `world`, y `body`, sus datos guardados con `id` y `UUID`. Lo envían los servidores desde la 1.26. Opcional. |
 | `guards` | `nbt` | no | Lo que lo protege, cada parte un double, que falta si no hace nada. Lo que aún se quitará de `amount`, en este orden: `shield`, la parte que para un escudo levantado; `armor` y `toughness`, sus puntos; `resistance` y `enchantments`, la parte que quita cada uno; y `absorption`, sus puntos. Lo que `amount` ya incluye: `last`, lo que cubre el golpe anterior; `cold`, cuánto más daño le hace el frío; y `hat`, la parte que quita su casco. Añadido en Calcite 1.26. Opcional. |
 | `final` | `f32` | sí | No se envía nunca. Indícalo para que se quite exactamente esa cantidad, lo proteja lo que lo proteja, aunque la absorción toma antes su parte. Finito y como mínimo 0. Añadido en Calcite 1.26. Opcional. |
 | `critical` | `bool` | no | Si es el golpe crítico de un jugador. Añadido en Calcite 1.26. Opcional. |
+| `direct` | [`handle:entity`](README.md#handles) | no | Lo que le dio, si no es `attacker`, como la flecha. Lo envían los servidores desde la 1.26. Opcional. |
 
 ## entity_death
 
@@ -1364,6 +1364,7 @@ Una regla de juego tiene un valor nuevo. Se entrega en la siguiente barrera de p
 | `cause` | [`enum:StateCause`](types.md#statecause) | no | Qué la cambió, lo último si fueron varias cosas. |
 | `before` | `str` | no | El valor anterior: `true`, `false` o un número entero. |
 | `after` | `str` | no | El valor actual. |
+| `world` | [`handle:world`](README.md#handles) | no | El mundo del que es la regla, uno creado por un plugin. Falta si es una regla del servidor, que comparten los demás mundos. Los servidores lo envían desde la versión 1.26. Opcional. |
 
 ## explosion_blocks
 
@@ -2674,7 +2675,7 @@ Un comando, un jugador o un plugin está a punto de cambiar una regla de juego. 
 
 | Campo | Tipo | Mutable | Descripción |
 | --- | --- | --- | --- |
-| `world` | [`handle:world`](README.md#handles) | no | El mundo de quien la cambia. La regla cambia en todos los mundos. |
+| `world` | [`handle:world`](README.md#handles) | no | El mundo de quien la cambia. La regla cambia en todos los mundos, pero `pvp` y `spawn_mobs` solo en ese si lo creó un plugin. |
 | `rule` | `str` | no | La regla, como `keep_inventory`. |
 | `was` | `i32` | no | Lo que vale ahora. Una regla de sí o no es 1 o 0. |
 | `value` | `i32` | sí | Lo que va a valer. Un valor que la regla no admite pasa a ser el más cercano que admite. |
