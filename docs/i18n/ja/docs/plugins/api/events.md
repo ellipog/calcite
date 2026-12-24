@@ -391,6 +391,13 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `kind` | `str` | いいえ | その種類（`minecraft:zombie` など）。1.21 以降のホストが送ります。 省略できます。 |
 | `world` | [`handle:world`](README.md#handles) | いいえ | そのワールド。1.21 以降のホストが送ります。 省略できます。 |
 | `at` | `vec3` | いいえ | 出現する位置。1.21 以降のホストが送ります。 省略できます。 |
+| `placer` | [`handle:player`](README.md#handles) | いいえ | アイテムから置かれるもの（絵画、額縁、ボート、トロッコ、防具立て、エンドクリスタル、クッション）の場合、それを置くプレイヤー。1.21 以降のホストが送ります。 省略できます。 |
+| `on` | `block_pos` | いいえ | `placer` が置く先のブロック。1.21 以降のホストが送ります。 省略できます。 |
+| `face` | [`enum:Face`](types.md#face) | いいえ | そのブロックの面。1.21 以降のホストが送ります。 省略できます。 |
+| `hand` | [`enum:Hand`](types.md#hand) | いいえ | `placer` が使う手。1.21 以降のホストが送ります。 省略できます。 |
+| `stack` | `item` | いいえ | `placer` が持つアイテム。1.21 以降のホストが送ります。 省略できます。 |
+| `made_of` | [`handle:entity`](README.md#handles) | いいえ | これに変わる元のエンティティ。どう変わるかは `why` が示します：`infection`、`cured`、`drowned`、`frozen`、`piglin_zombified`、`lightning`、`metamorphosis`、`sheared`。まだそこにいて、キャンセルするとそのまま残ります。1.21 以降のホストが送ります。 省略できます。 |
+| `dropper` | [`handle:entity`](README.md#handles) | いいえ | アイテムの場合、それを落とすエンティティ。1.21 以降のホストが送ります。 省略できます。 |
 
 ## entity_remove
 
@@ -516,7 +523,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 
 ## entity_target
 
-モブが新しいターゲットを選んでいます。サーバーはまだこのイベントを発火しません。
+モブがターゲットを決める直前か、今のターゲットをあきらめるときです。キャンセルすると元のままで、ハンドラーが別のターゲットを与えることもできます。ピグリンや村人のように記憶で動くモブは通知されません。
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
@@ -526,6 +533,8 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | --- | --- | --- | --- |
 | `entity` | [`handle:entity`](README.md#handles) | いいえ | モブ。 |
 | `target` | [`handle:entity`](README.md#handles) | はい | 新しいターゲット。ない場合は省略されます。 省略できます。 |
+| `was` | [`handle:entity`](README.md#handles) | いいえ | 今のターゲット。ない場合は省略されます。1.21 以降のホストが送ります。 省略できます。 |
+| `why` | `str` | いいえ | 理由：`closest_player`、`closest_entity`、`target_attacked_entity`、`target_attacked_nearby_entity`、`target_attacked_owner`、`owner_attacked_target`、`defend_village`、`collision`、`reinforcement_target`。あきらめるときは `forgot_target` か `target_died`。1.21 以降のホストが送ります。 省略できます。 |
 
 ## portal_use
 
@@ -1356,6 +1365,21 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `item` | `item` | いいえ | 食べるもの。 省略できます。 |
 | `why` | `str` | いいえ | `eat`、`hunger`、`effect` のどれか。 |
 
+## entity_combust
+
+モブかプレイヤーに火がつき、まだ燃えていないときです。キャンセルすると前の火の状態に戻ります。たいていは火のない状態です。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 85 | 1.21 | region | はい | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | いいえ | 燃えるもの。 |
+| `seconds` | `f32` | はい | 燃える秒数。防具で短くなる前の値です。 |
+| `by` | [`handle:entity`](README.md#handles) | いいえ | 火をつけたエンティティ。燃えているゾンビ、矢、雷など。 省略できます。 |
+| `why` | `str` | いいえ | `entity`、`fire`、`lava`、`sun` のいずれか。 |
+
 ## player_fish
 
 プレイヤーが釣り竿を投げるか、引き上げます。投げるのをキャンセルすると浮きはワールドに入らず、それ以外をキャンセルすると浮きはその場に残ります。
@@ -1417,6 +1441,128 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `player` | [`handle:player`](README.md#handles) | いいえ | 隠される相手のプレイヤー。 |
 | `uuid` | `str` | いいえ | 隠されるもののUUID。小文字でハイフン付き。 |
 | `hidden` | `bool` | いいえ | もう見えないかどうか。 |
+
+## entity_interact
+
+プレイヤー以外のエンティティが、上に乗る、中に入る、触れるなどしてブロックを動かす直前です。キャンセルするとブロックはそのままです。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 90 | 1.21 | region | はい | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | いいえ | エンティティ。 |
+| `world` | [`handle:world`](README.md#handles) | いいえ | ワールド。 |
+| `pos` | `block_pos` | いいえ | ブロック。 |
+| `how` | `str` | いいえ | すること：感圧板を踏む `plate`、木のボタンを押す `button`、トリップワイヤーを引く `tripwire`、ドリップリーフを傾ける `dripleaf`、鉱石を光らせる `ore`、ドアを開ける `door`、耕地を踏み荒らす `trample`、卵を踏む `egg`。 |
+
+## entity_mount
+
+エンティティかプレイヤーが、ほかのエンティティに乗るか、降りるときです。`asked` が真ならキャンセルで止められます。そうでなければ、キャンセルしても起こるか、もう起こっています。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 91 | 1.21 | region | はい | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | いいえ | 乗るもの。 |
+| `vehicle` | [`handle:entity`](README.md#handles) | いいえ | 乗られるもの。 |
+| `on` | `bool` | いいえ | 乗るときかどうか。 |
+| `asked` | `bool` | いいえ | キャンセルで止められるかどうか。 |
+
+## vehicle_damage
+
+ボートかトロッコが、攻撃、飛び道具、爆発でダメージを受ける直前です。それで壊れる場合は `breaks` を付けてもう一度発火し、そちらをキャンセルすると壊れません。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 92 | 1.21 | region | はい | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | いいえ | ボートかトロッコ。 |
+| `source` | [`handle:registry_entry`](README.md#handles) | いいえ | ダメージタイプ。 |
+| `attacker` | [`handle:entity`](README.md#handles) | いいえ | ダメージを与えたもの。 省略できます。 |
+| `amount` | `f32` | はい | ダメージ。`breaks` が真のときは、変えても効果はありません。 |
+| `breaks` | `bool` | いいえ | 壊れる直前かどうか。 |
+
+## hanging_break
+
+絵画、額縁、リードの結び目、クッションが壊れる直前か、額縁のアイテムが落とされる直前です。キャンセルするとそのままです。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 94 | 1.21 | region | はい | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | いいえ | 掛かっているもの。 |
+| `cause` | `str` | いいえ | 支えがなくなった `physics`、その場所に何かがある `obstruction`、`entity`、`explosion`、`default` のいずれか。 |
+| `by` | [`handle:entity`](README.md#handles) | いいえ | 壊すもの。 省略できます。 |
+| `source` | [`handle:registry_entry`](README.md#handles) | いいえ | ダメージを受ける場合の、ダメージタイプ。 省略できます。 |
+| `item` | `bool` | いいえ | 額縁のアイテムだけが落とされ、額縁は残るかどうか。 |
+
+## entity_leash
+
+エンティティのリードが何かに結ばれる直前か、外れるときです。プレイヤーがする場合はキャンセルで止められます。そうでなければ、もう起こっています。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 96 | 1.21 | region | はい | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | いいえ | リードにつながれたエンティティ。 |
+| `holder` | [`handle:entity`](README.md#handles) | いいえ | 結ばれる先。プレイヤーか、フェンスの結び目です。リードが外れるときは省略されます。 省略できます。 |
+| `player` | [`handle:player`](README.md#handles) | いいえ | それをするプレイヤー。 省略できます。 |
+| `hand` | [`enum:Hand`](types.md#hand) | いいえ | 使う手。 省略できます。 |
+| `why` | `str` | いいえ | `tie`。外れるときは `player`、`distance`、`holder_gone` のいずれか。 |
+
+## entity_tame
+
+プレイヤーがモブを手なずけました。キャンセルすると、失敗したときのように野生のままです。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 97 | 1.21 | region | はい | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | いいえ | モブ。 |
+| `owner` | [`handle:player`](README.md#handles) | いいえ | プレイヤー。 |
+
+## creeper_charge
+
+雷がクリーパーを帯電させる直前です。キャンセルするとそのままですが、ダメージは受けます。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 98 | 1.21 | region | はい | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | いいえ | クリーパー。 |
+| `bolt` | [`handle:entity`](README.md#handles) | いいえ | 雷。 省略できます。 |
+
+## entity_knockback
+
+攻撃か爆発が、モブかプレイヤーを押し飛ばす直前です。キャンセルすると動きは変わりません。耐性で防がれたときなど何も変わらない場合と、防具立ての場合は発火しません。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 99 | 1.21 | region | はい | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | いいえ | 押されるもの。 |
+| `by` | [`handle:entity`](README.md#handles) | いいえ | 原因となったもの。攻撃したものか、当たったものを撃ったもの。 省略できます。 |
+| `direct` | [`handle:entity`](README.md#handles) | いいえ | `by` でない場合の、当たったもの。矢など。 省略できます。 |
+| `source` | [`handle:registry_entry`](README.md#handles) | いいえ | もとになった攻撃のダメージタイプ。 省略できます。 |
+| `why` | `str` | いいえ | どの攻撃でも起こる `hurt`、ダッシュやエンチャントで加わる `attack`、`sweep`、`shield`、矢そのものによる `projectile`、`explosion` のいずれか。 |
+| `strength` | `f64` | いいえ | 強さ。耐性で弱まる前の値です。 |
+| `push` | `vec3` | はい | 動きに加わる速度。1 tick あたりのブロック数です。 |
 
 ## client_payload
 
