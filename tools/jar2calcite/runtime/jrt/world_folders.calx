@@ -1,0 +1,234 @@
+module jrt.world_folders
+
+import jrt.jobs.{is_server_thread}
+import jrt.outside.{FileInfo}
+import jrt.vm.{Vm}
+import jrt.world_notes.{WorldCopy, unfinished}
+
+// The folders of the server's worlds, for plugins that delete and copy them file by file, as Paper lets them.
+// Here the server deletes a closed world, and copies one, as a whole. So a file that's deleted or copied is
+// only noted, and looks as it would on Paper, and once a plugin has deleted the folder itself, or copied the
+// last file, the server does it. A plugin that never gets that far has changed nothing.
+
+pub const HALF: str = "a converted plugin can only delete or copy a world's folder as a whole"
+
+/// Whether a path, as the host has it, is in the folder that has the worlds'.
+pub fn is_in_worlds(vm: Vm, at: String) -> bool {
+    return at.contains("/dimensions/") and at.starts_with("{vm.host.level_name()}/dimensions/")
+}
+
+fn counts(vm: Vm) -> bool {
+    return vm.world_notes.any() and vm.world_notes.counts(vm.host.current_tick(), not vm.stopped.is_empty())
+}
+
+pub fn world_file_info(vm: Vm, at: String) -> FileInfo? {
+    if counts(vm) {
+        if vm.world_notes.gone.contains(at) { return none }
+        if let size = vm.world_notes.made.get(at) {
+            return some(FileInfo { is_folder: size < 0, size: size.max(0), modified: vm.host.now_millis() })
+        }
+    }
+    return vm.host.file_info(at)
+}
+
+pub fn world_names(vm: Vm, at: String) -> List<String>? {
+    if not counts(vm) { return vm.host.list_folder(at) }
+    if vm.world_notes.gone.contains(at) { return none }
+    var names: List<String> = []
+    if let there = vm.host.list_folder(at) {
+        for n in there { if not vm.world_notes.gone.contains("{at}/{n}") { names.push(n.copy()) } }
+    } else if vm.world_notes.made.get(at) != some(-1) {
+        return none
+    }
+    let inside = "{at}/"
+    for (path, _) in vm.world_notes.made {
+        if not path.starts_with(inside) { continue }
+        let name = path[inside.len()..].copy()
+        if not name.contains("/") and not names.contains(name) { names.push(name) }
+    }
+    names.sort()
+    return some(names)
+}
+
+fn above(at: String) -> String {
+    return at[..at.find_last("/") ?? 0].copy()
+}
+
+// The ID of the world whose folder this is, or would be, and `none` for one that's too high up.
+fn id_of_folder(vm: Vm, root: String) -> String? {
+    let rest = root.trim_prefix("{vm.host.level_name()}/dimensions/")
+    let cut = rest.find("/") else return none
+    return some("{rest[..cut]}:{rest[cut + 1..]}")
+}
+
+fn is_loaded(vm: Vm, id: String) -> bool {
+    return vm.host.loaded_worlds().any(|w| w.id == id)
+}
+
+// The folder of the world that a path is in, or is. A world can be in a folder of its namespace.
+fn root_of(vm: Vm, at: String) -> String? {
+    let start = "{vm.host.level_name()}/dimensions/".len()
+    let parts = at[start..].split("/")
+    var root = at[..start].copy()
+    for (i, part) in parts.enumerate() {
+        root = if i == 0 { "{root}{part}" } else { "{root}/{part}" }
+        if i == 0 { continue }
+        if let id = id_of_folder(vm, root) { if is_loaded(vm, id) { return some(root) } }
+        if let names = vm.host.list_folder(root) { if names.contains("region") { return some(root) } }
+    }
+    return none
+}
+
+// Before anything's noted: what an earlier job left undone is over.
+fn begin(vm: mut Vm) {
+    settle(mut vm)
+    vm.world_notes.why = ""
+    let tick = vm.host.current_tick()
+    let is_main = is_server_thread(mut vm)
+    vm.world_notes.touch(tick, is_main)
+}
+
+fn settle(vm: mut Vm) {
+    if not vm.world_notes.any() or counts(vm) { return }
+    let folders = vm.world_notes.drop_all()
+    vm.host.log("WARN", unfinished(folders))
+}
+
+fn refuse(vm: mut Vm, why: own String) -> bool {
+    vm.world_notes.why = why
+    return false
+}
+
+/// Deletes a file or an empty folder of a world's folder. The world goes with the folder itself.
+pub fn world_delete(vm: mut Vm, at: String) -> bool {
+    begin(mut vm)
+    let there = world_file_info(vm, at) else return false
+    if there.is_folder {
+        let inside = world_names(vm, at) ?? List<String>()
+        if not inside.is_empty() { return false }
+    }
+    if vm.world_notes.made.contains(at) {
+        _ = vm.world_notes.made.remove(at)
+        return true
+    }
+    let root = root_of(vm, at) else return refuse(mut vm, HALF)
+    let id = id_of_folder(vm, root) else return false
+    if is_loaded(vm, id) { return refuse(mut vm, "the world is loaded") }
+    if at != root {
+        vm.world_notes.gone.insert(at.copy())
+        return true
+    }
+    let done = vm.host.remove_world(id)
+    vm.world_notes.forget(root)
+    return match done {
+        Done => true,
+        NotNow => refuse(mut vm, "the server can't delete a world in the middle of other work with them"),
+        Refused(why) => refuse(mut vm, why),
+    }
+}
+
+/// Makes a folder that a world is to be copied to, or one of that.
+pub fn world_make_folder(vm: mut Vm, at: String) -> bool {
+    begin(mut vm)
+    if vm.host.file_info(at) != none or vm.world_notes.made.contains(at) { return false }
+    let over = world_file_info(vm, above(at)) else return false
+    if not over.is_folder { return false }
+    if root_of(vm, at) != none { return refuse(mut vm, HALF) }
+    vm.world_notes.made.insert(at.copy(), -1)
+    return true
+}
+
+/// Copies a file or a folder without what's in it to a folder for a new world. The world's copied with the
+/// last of its files.
+pub fn world_copy(vm: mut Vm, from: String, to: String) -> bool {
+    begin(mut vm)
+    let there = world_file_info(vm, from) else return false
+    if not is_in_worlds(vm, from) { return refuse(mut vm, HALF) }
+    let source = root_of(vm, from) else return refuse(mut vm, HALF)
+    let rest = from[source.len()..].copy()
+    if not to.ends_with(rest) { return refuse(mut vm, HALF) }
+    let target = to[..to.len() - rest.len()].copy()
+    let source_id = id_of_folder(vm, source) else return false
+    let id = id_of_folder(vm, target) else return refuse(mut vm, HALF)
+    if vm.host.file_info(target) != none or is_loaded(vm, id) { return refuse(mut vm, "there's a world in {target}") }
+    let over = world_file_info(vm, above(to)) else return refuse(mut vm, "there's no folder {above(to)}")
+    if not over.is_folder { return refuse(mut vm, "{above(to)} is a file") }
+    if not vm.world_notes.copies.any(|c| c.to == target) {
+        let left = files_of(vm, source)
+        vm.world_notes.copies.push(WorldCopy { from: source.copy(), to: target.copy(), left: left })
+    }
+    let n = vm.world_notes.copies.position(|c| c.to == target) else return false
+    if vm.world_notes.copies[n].from != source { return refuse(mut vm, HALF) }
+    vm.world_notes.made.insert(to.copy(), if there.is_folder { -1 } else { there.size })
+    if there.is_folder { return true }
+    vm.world_notes.copies[n].left.remove(rest)
+    if not vm.world_notes.copies[n].left.is_empty() { return true }
+    return clone(mut vm, source_id, id, target)
+}
+
+fn clone(vm: mut Vm, from: String, to: String, target: String) -> bool {
+    let done = vm.host.clone_world(from, to)
+    vm.world_notes.forget(target)
+    return match done {
+        Done => true,
+        NotNow => refuse(mut vm, "the server can't copy a world in the middle of other work with them"),
+        Refused(why) => refuse(mut vm, why),
+    }
+}
+
+/// A plugin goes over the files in a folder.
+pub fn world_walked(vm: mut Vm, at: String) {
+    if root_of(vm, at) == some(at.copy()) { vm.world_notes.walked = at.copy() }
+}
+
+// The folder of the world that one with only folders is a copy of: of an open world that has saved nothing
+// yet, there's no file to copy.
+fn copied_folders(vm: Vm, root: String) -> String? {
+    let source = vm.world_notes.walked.copy()
+    if source.is_empty() or source == root or vm.world_notes.copies.any(|c| c.to == root) or not files_of(vm, source).is_empty() { return none }
+    let folders = vm.host.list_folder(source) else return none
+    for n in folders { if vm.world_notes.made.get("{root}/{n}") != some(-1) { return none } }
+    return if folders.is_empty() { none } else { some(source) }
+}
+
+// Every file in a world's folder that goes with a copy: not whose it is, nor that it's in use, which a plugin
+// leaves out so that the server takes the copy for another world.
+fn files_of(vm: Vm, root: String) -> Set<String> {
+    var files: Set<String> = Set()
+    var waiting: List<String> = [root.copy()]
+    while let at = waiting.pop() {
+        for n in vm.host.list_folder(at) ?? List<String>() {
+            let path = "{at}/{n}"
+            let i = vm.host.file_info(path) else continue
+            if i.is_folder {
+                waiting.push(path)
+            } else if path != "{root}/uid.dat" and path != "{root}/session.lock" {
+                files.insert(path[root.len()..].copy())
+            }
+        }
+    }
+    return files
+}
+
+/// The world `id` is about to be opened, so what's noted of its folder comes to nothing, unless it's all the
+/// folders of a world that has no files.
+pub fn world_opens(vm: mut Vm, id: String) {
+    settle(mut vm)
+    if not vm.world_notes.any() { return }
+    let cut = id.find(":") else return
+    let root = "{vm.host.level_name()}/dimensions/{id[..cut]}/{id[cut + 1..]}"
+    if not vm.world_notes.is_of(root) { return }
+    let empty = copied_folders(vm, root)
+    var is_half = vm.world_notes.copies.any(|c| c.to == root and not c.left.is_empty())
+    for path in vm.world_notes.gone { if path.starts_with("{root}/") { is_half = true } }
+    if let source = empty {
+        if let from = id_of_folder(vm, source) {
+            if clone(mut vm, from, id, root) { return }
+            let why = vm.world_notes.why.copy()
+            vm.host.log("WARN", "The world {from} wasn't copied to {id}: {why}")
+        }
+        return
+    }
+    vm.world_notes.forget(root)
+    if is_half { vm.host.log("WARN", unfinished([root])) }
+}
