@@ -11,7 +11,8 @@
 ///
 /// Then a client that has the plugin's mod and one that hasn't, taken over by the next process. In
 /// the same build both stay in play: the mod's client gets a block by the ID its mod has for it and
-/// the plugin's payload, and the other the block's stand-in. The plugin's entity they stand by comes
+/// the plugin's payload, and the other the block's stand-in. Of the plugin's two interceptions of
+/// that packet, each has the one it had (CAL-2759). The plugin's entity they stand by comes
 /// to the first with the plugin's own packet, once the new instance knows the entity and the player,
 /// and to the other as its stand-in. Where another block is registered
 /// before, so that the IDs shift, and where a registry the packs gave the client changed, both are
@@ -26,7 +27,7 @@ import protocol.codec.{Codec}
 import pack.resources.{KnownPack}
 import protocol.common.{ClientInformation, ServerboundClientInformation, ServerboundCustomPayload}
 import protocol.configuration.{ServerboundSelectKnownPacks}
-import protocol.ids.{packet_names}
+import protocol.ids.{PROTOCOL_VERSION, packet_names}
 import protocol.play.{ClientboundAddEntity}
 import protocol.state.{Bound, State}
 import protocol.wire.{Reader}
@@ -36,7 +37,7 @@ import server.handoff.{HandedServer, Received, contract_changes, from_blob, need
 import server.i18n.{Locale}
 import server.restart.{plugins_carried}
 import std.env.{os, variable}
-import std.fs.{copy_dir_all, make_dir_all, read, remove_dir_all, temp_dir, write, write_text}
+import std.fs.{append_text, copy_dir_all, make_dir_all, read, remove_dir_all, temp_dir, write, write_text}
 import std.path.{join}
 import std.process.{Command, current_exe, exit}
 import std.time.{Instant}
@@ -50,7 +51,7 @@ const ID: str = "keeper"
 const CLIENT_CART: i32 = 500
 
 const KEEPER: str = #"
-import calcite.{AbiError, BLOCK_CALLBACK_PLACE, BLOCK_CALLBACK_TICK, BlockPlaceCall, CALL_KIND_CALLBACK, CALL_KIND_COMMAND, CALL_KIND_CONFIG_TASK, CALL_KIND_LIVE, CALL_KIND_MESSAGE, ConfigTask, Connection, DATA_OWNER_WORLD, Entity, GlobalCtx, LIFETIME_SAVED, LIVE_CALL_CHUNK_LOAD, LIVE_CALL_ENTITY_LOAD, LIVE_CALL_ENTITY_SAVE, LIVE_CALL_ENTITY_SEEN, LIVE_CALL_LEVEL_TICK, LIVE_CALL_PLAYER_JOIN, LIVE_CALL_SAVE, LIVE_CALL_START, LIVE_CALL_STOP, LIVE_PLACE_SET, LOG_LEVEL_INFO, LiveCtx, LiveEntityCall, Location, NetCtx, PROTOCOL_STATE_PLAY, Player, REGISTRY_BLOCK, REGISTRY_BLOCK_ENTITY_TYPE, REGISTRY_ENTITY_TYPE, World}
+import calcite.{AbiError, BLOCK_CALLBACK_PLACE, BLOCK_CALLBACK_TICK, BlockPlaceCall, CALL_KIND_CALLBACK, CALL_KIND_COMMAND, CALL_KIND_CONFIG_TASK, CALL_KIND_LIVE, CALL_KIND_MESSAGE, CALL_KIND_PACKET, ConfigTask, Connection, DATA_OWNER_WORLD, DIRECTION_CLIENTBOUND, Entity, GlobalCtx, LIFETIME_SAVED, LIVE_CALL_CHUNK_LOAD, LIVE_CALL_ENTITY_LOAD, LIVE_CALL_ENTITY_SAVE, LIVE_CALL_ENTITY_SEEN, LIVE_CALL_LEVEL_TICK, LIVE_CALL_PLAYER_JOIN, LIVE_CALL_SAVE, LIVE_CALL_START, LIVE_CALL_STOP, LIVE_PLACE_SET, LOG_LEVEL_INFO, LiveCtx, LiveEntityCall, Location, NetCtx, PRIORITY_OBSERVE, PROTOCOL_STATE_PLAY, Player, REGISTRY_BLOCK, REGISTRY_BLOCK_ENTITY_TYPE, REGISTRY_ENTITY_TYPE, Subscription, World}
 import calcite.abi
 import std.bytes.{put_u32_le, u32_le, u64_le}
 import std.env.{variable}
@@ -68,6 +69,18 @@ fn text(bytes: List<u8>) -> String {
     return decode_any(bytes, mut at)!.to_snbt()
 }
 
+// Play's clientbound packet in protocol 779.
+const BLOCK_UPDATE: u32 = 9
+
+// The interceptions of it, the first subscriptions made: one on for every client from the start, and
+// one off.
+const COMMON: u64 = 0
+const MODDED: u64 = 1
+
+fn sub(index: u64) -> Subscription {
+    return Subscription { raw: (14u64 << 56) | (1u64 << 32) | index }
+}
+
 @export_c("calcite_v1_on_load")
 fn load(token: u64) -> i32 {
     return match register(GlobalCtx { token: token }) {
@@ -77,6 +90,11 @@ fn load(token: u64) -> i32 {
 }
 
 fn register(ctx: GlobalCtx) ! AbiError {
+    for index in [COMMON, MODDED] {
+        let made = try ctx.packet_intercept(PROTOCOL_STATE_PLAY, DIRECTION_CLIENTBOUND, BLOCK_UPDATE, PRIORITY_OBSERVE)
+        if made.raw != sub(index).raw { fail AbiError { code: -1 } }
+    }
+    try ctx.packet_intercept_for(sub(MODDED), 0, false)
     // Another build's, whose block comes before the others.
     if variable("KEEPER_SHIFT") == some(String("1")) { _ = try ctx.registry_register(REGISTRY_BLOCK, "a_first", nbt("\{template:'minecraft:dirt',properties:\{lit:['false','true']\}\}")) }
     _ = try ctx.registry_register(REGISTRY_BLOCK_ENTITY_TYPE, "crank", nbt("\{blocks:['keeper:crank']\}"))
@@ -98,20 +116,22 @@ fn call(token: u64, kind: u32, target: u64, input_len: u32) -> i32 {
             err(e) => e.code,
         }
     }
-    // What a client sends on the plugin's channel.
-    if kind == CALL_KIND_MESSAGE {
+    // What a client sends on the plugin's channel, and a block update on its way to one.
+    if kind == CALL_KIND_MESSAGE or kind == CALL_KIND_PACKET {
         let ctx = NetCtx { token: token }
         let known = match ctx.connection_state_read(Connection { raw: 0x0900000000000000 }) {
             ok(bytes) => String.from_utf8(bytes) ?? String("odd"),
             err(e) => String(e.name()),
         }
-        ctx.log(LOG_LEVEL_INFO, "asked by [{known}]")!
+        let what = if kind == CALL_KIND_MESSAGE { "asked by" } else if target == sub(MODDED).raw { "modded update to" } else { "update to" }
+        ctx.log(LOG_LEVEL_INFO, "{what} [{known}]")!
         return 0
     }
     return abi.live_call(token, kind, target, input_len, create)
 }
 
-// A client that says it has the mod numbers its two plain blocks the other way round.
+// A client that says it has the mod numbers its two plain blocks the other way round, and has its
+// block updates seen by the interception that's off for everyone else.
 fn number(ctx: NetCtx, task: ConfigTask) ! AbiError {
     let current = Connection { raw: 0x0900000000000000 }
     if try ctx.invocation_input() == "keeper:turns".to_bytes() {
@@ -126,6 +146,8 @@ fn number(ctx: NetCtx, task: ConfigTask) ! AbiError {
         try ctx.registry_remap(current, REGISTRY_ENTITY_TYPE, types)
         try ctx.pack_registry_send(current, "keeper:fruit", "keeper/fruit")
         try ctx.connection_state_write(current, "has the mod".to_bytes())
+        try ctx.packet_intercept_for(sub(COMMON), current.raw, false)
+        try ctx.packet_intercept_for(sub(MODDED), current.raw, true)
     }
     try ctx.config_task_finish(current, task, true, [])
 }
@@ -244,7 +266,7 @@ impl Keeper {
 }
 "#
 
-const CAPABILITIES: str = "\"live\", \"registries\", \"commands\", \"persistence\", \"modded_clients\""
+const CAPABILITIES: str = "\"live\", \"registries\", \"commands\", \"persistence\", \"modded_clients\", \"raw_packets\""
 
 // How the cases that keep all of it end, whatever ended the old server.
 const TAKEN_UP: [str; 4] = [
@@ -426,6 +448,9 @@ fn looks(rig: mut Rig, shifted: bool) {
     let theirs = first_state(rig, "keeper:dark")
     assert(rig.clients[0].block_updates == [theirs], "shifted {shifted}: the mod's client was told of {rig.clients[0].block_updates}, not {theirs}")
     assert(rig.clients[1].block_updates == [stone], "shifted {shifted}: the client without it was told of {rig.clients[1].block_updates}")
+    var updates = lines(mut rig)
+    updates.sort()
+    assert(updates == ["modded update to [has the mod]", "update to []"], "shifted {shifted}: the interceptions were called for {updates}")
     rig.console(String("turn"))
     rig.tick_n(2)
     went(lines(mut rig), ["sent", "sent"])
@@ -529,6 +554,8 @@ pub fn main() {
         return
     }
     let built = live_fixture("handover", ID, String(KEEPER), CAPABILITIES) else return
+    // Raw packets are only for a plugin made for this protocol.
+    append_text(join(built.copy(), "plugins/{ID}.toml"), "protocol = [{PROTOCOL_VERSION}]\n")!
     for how in ["stop", "freeze", "ahead", "failed"] {
         let dir = temp_dir()!
         copy_dir_all(built.copy(), dir.copy())!
