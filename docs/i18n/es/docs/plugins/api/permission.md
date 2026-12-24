@@ -140,3 +140,22 @@ int32_t calcite_v1_permission_nodes(uint64_t ctx, uint64_t seen, uint8_t* out_pt
 | `seen` | `u64` | La versión que el plugin ya tiene, o 0. |
 
 Resultado: `bytes`. Los nodos, un compuesto NBT.
+
+## permission_set_default
+
+Registra un nodo de permiso cuando el plugin ya se ha cargado, o cambia el valor predeterminado de uno que registró. Cuenta de inmediato, también para los comandos que ven los jugadores, y se deshace si la llamada falla.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 656 | 1.27 | region, global, net, server, live | ninguna | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_permission_set_default(uint64_t ctx, const uint8_t* node_ptr, size_t node_len, uint32_t granted_to);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `node` | `str` | El nodo de permiso, por ejemplo `homes.use`. |
+| `granted_to` | [`enum:PermissionDefault`](types.md#permissiondefault) | Quién tiene el permiso de forma predeterminada. |
+
+Devuelve 0 si la operación se completa correctamente.
