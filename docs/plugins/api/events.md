@@ -1644,6 +1644,7 @@ A player's client is about to be sent the commands it shows and completes. A nam
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | no | The player. |
 | `commands` | `list:str` | yes | The commands' names, without the `/`. |
+| `trees` | `list:nbt` | yes | The arguments the client shows of your commands in place of those they were registered with: a list, empty at first, to add compounds of `commands`, their handles, and `nodes` to. With no nodes, the client is shown none of them. The server still reads a command as it was registered. |
 
 ## client_options
 
@@ -1776,7 +1777,7 @@ A thrown potion broke, before it does anything to anybody. Cancelling keeps its 
 | `face` | [`enum:Face`](types.md#face) | no | The side of that block. Optional. |
 | `lingering` | `bool` | no | Whether it's a lingering potion. |
 | `targets` | [`list:handle:entity`](README.md#handles) | yes | Who gets its effects, if it has any: mobs and players near it. A handler can add others in the same world. Empty for a lingering potion. |
-| `strengths` | `nbt` | yes | A list of doubles, one for each of `targets`: how strongly it reaches them, up to 1. Those at 0 get nothing. |
+| `strengths` | `list:f64` | yes | A list of doubles, one for each of `targets`: how strongly it reaches them, up to 1. Those at 0 get nothing. |
 | `hurt` | [`list:handle:entity`](README.md#handles) | yes | Those its water hurts. A handler can take some out and add other mobs. Optional. |
 | `put_out` | [`list:handle:entity`](README.md#handles) | yes | Those on fire that its water puts out. Optional. |
 | `refreshed` | [`list:handle:entity`](README.md#handles) | yes | The axolotls that its water gives air. Optional. |

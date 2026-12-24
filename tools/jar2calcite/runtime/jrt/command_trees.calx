@@ -1,0 +1,206 @@
+module jrt.command_trees
+
+import jrt.argument_kinds.{KIND, KINDS, props_of}
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.brigadier.{new_source, node_of}
+import jrt.classes.{COMMAND_CHECK, CUSTOM_ARGUMENT_TYPE, ILLEGAL_ARGUMENT_EXCEPTION, VANILLA_ARGUMENT}
+import jrt.command_map.{wanted}
+import jrt.game.{elements, log_thrown}
+import jrt.happenings.{Happening, Reply}
+import jrt.players.{player_ref}
+import jrt.vm.{Vm}
+import std.nbt.{Tag}
+
+// What a player's client is shown of a plugin's Brigadier commands, so it checks and completes them by
+// itself: each command's own nodes, those that player may use. The server reads the line as one argument
+// all the same, which Brigadier in the plugin takes apart. So this is for the client alone.
+
+/// Whether a `CommandCheck` has the client ask before it runs a command.
+const ASKS: usize = 0
+
+// Whether a node has nodes under it as the root of all commands does.
+const ROOT: str = "com/mojang/brigadier/tree/RootCommandNode"
+const ARGUMENT: str = "com/mojang/brigadier/tree/ArgumentCommandNode"
+
+fn yes() -> Tag {
+    return Tag.Byte(1)
+}
+
+// The nodes a tree has so far, each once, and the place of each by its object.
+struct Walk {
+    nodes: List<Ref> = []
+    places: Map<u32, i32> = Map()
+}
+
+impl Walk {
+    fn place(mut self, node: Ref) -> i32 {
+        if let had = self.places.get(node.id) {
+            return had
+        }
+        let at = i32.wrap(self.nodes.len())
+        self.places.insert(node.id, at)
+        self.nodes.push(node)
+        return at
+    }
+}
+
+fn is_of(vm: mut Vm, o: Ref, name: str) -> bool {
+    return if let class = vm.find_class(name) { vm.is_a(o, class) } else { false }
+}
+
+// The bounds that aren't as far as they go.
+fn bounds<T: Equal>(min: T, max: T, least: T, most: T, tag: fn(T) -> Tag) -> List<(str, Tag)> {
+    var out: List<(str, Tag)> = []
+    if min != least { out.push(("min", tag(min))) }
+    if max != most { out.push(("max", tag(max))) }
+    return out
+}
+
+// The parser a type of argument is to a client, its properties, and whether the server completes it.
+fn parser_of(vm: mut Vm, kind: Ref) -> (String, List<(str, Tag)>, bool) ! Thrown {
+    if vm.is_a(kind, VANILLA_ARGUMENT) {
+        return (String(KINDS[usize.wrap(vm.peek_i(kind, KIND))].0), try props_of(vm, kind), false)
+    }
+    if vm.is_a(kind, CUSTOM_ARGUMENT_TYPE) {
+        let native = try (vm.hooks.native_argument)(mut vm, kind)
+        let (parser, props, _) = try parser_of(mut vm, native)
+        return (parser, props, true)
+    }
+    let class = vm.class_name(try vm.class_of(kind))
+    return match class.trim_prefix("com.mojang.brigadier.arguments.") {
+        "BoolArgumentType" => ("bool", [], false),
+        "IntegerArgumentType" => {
+            let min = try (vm.hooks.integer_min)(mut vm, kind)
+            let max = try (vm.hooks.integer_max)(mut vm, kind)
+            ("integer", bounds(min, max, i32.MIN, i32.MAX, |n| Tag.Int(n)), false)
+        },
+        "LongArgumentType" => {
+            let min = try (vm.hooks.long_min)(mut vm, kind)
+            let max = try (vm.hooks.long_max)(mut vm, kind)
+            ("long", bounds(min, max, i64.MIN, i64.MAX, |n| Tag.Long(n)), false)
+        },
+        "FloatArgumentType" => {
+            let min = try (vm.hooks.float_min)(mut vm, kind)
+            let max = try (vm.hooks.float_max)(mut vm, kind)
+            ("float", bounds(min, max, -f32.MAX, f32.MAX, |n| Tag.Float(n)), false)
+        },
+        "DoubleArgumentType" => {
+            let min = try (vm.hooks.double_min)(mut vm, kind)
+            let max = try (vm.hooks.double_max)(mut vm, kind)
+            ("double", bounds(min, max, -f64.MAX, f64.MAX, |n| Tag.Double(n)), false)
+        },
+        "StringArgumentType" => {
+            let word = try (vm.hooks.string_type)(mut vm, kind)
+            let parser = match try vm.text(try vm.get_r(word, 0)) {
+                "SINGLE_WORD" => "word",
+                "QUOTABLE_PHRASE" => "quoted_string",
+                _ => "greedy_string",
+            }
+            (String(parser), [], false)
+        },
+        _ => fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "A client knows no argument of {class}"),
+    }
+}
+
+// One node as the server takes it. Those it leads to that the player may use get their places in `walk`.
+fn node_tag(vm: mut Vm, node: Ref, source: Ref, walk: mut Walk) -> Tag ! Thrown {
+    var out = LinkedMap<String, Tag>()
+    let name = try (vm.hooks.node_name)(mut vm, node)
+    out.insert("name", Tag.String(try vm.text(name)))
+    if is_of(mut vm, node, ARGUMENT) {
+        let kind = try (vm.hooks.node_type)(mut vm, node)
+        let (parser, props, asks) = try parser_of(mut vm, kind)
+        out.insert("parser", Tag.String(parser))
+        if not props.is_empty() {
+            var all = LinkedMap<String, Tag>()
+            for (key, value) in props { all.insert(String(key), value.copy()) }
+            out.insert("props", Tag.Compound(all))
+        }
+        if asks or (try (vm.hooks.node_suggestions)(mut vm, node)) != NULL {
+            out.insert("suggest", Tag.String("ask_server"))
+        }
+    }
+    if (try (vm.hooks.node_command)(mut vm, node)) != NULL {
+        out.insert("runs", yes())
+    }
+    let check = try (vm.hooks.node_requirement)(mut vm, node)
+    if vm.is_a(check, COMMAND_CHECK) and vm.peek_i(check, ASKS) != 0 {
+        out.insert("restricted", yes())
+    }
+    let under = try (vm.hooks.node_children)(mut vm, node)
+    var children: List<i32> = []
+    for c in try elements(mut vm, under) {
+        if (try (vm.hooks.node_can_use)(mut vm, c, source)) != 0 {
+            children.push(walk.place(c))
+        }
+    }
+    if not children.is_empty() {
+        out.insert("children", Tag.IntArray(children))
+    }
+    let to = try (vm.hooks.node_redirect)(mut vm, node)
+    if is_of(mut vm, to, ROOT) {
+        out.insert("redirect", Tag.Int(-1))
+    } else if to != NULL and (try (vm.hooks.node_can_use)(mut vm, to, source)) != 0 {
+        out.insert("redirect", Tag.Int(walk.place(to)))
+    }
+    return Tag.Compound(out)
+}
+
+// The nodes of a command that whoever `source` is may use, or none if it isn't for them.
+fn tree_of(vm: mut Vm, node: Ref, source: Ref) -> List<Tag> ! Thrown {
+    var out: List<Tag> = []
+    if (try (vm.hooks.node_can_use)(mut vm, node, source)) == 0 {
+        return out
+    }
+    var walk = Walk {}
+    _ = walk.place(node)
+    while out.len() < walk.nodes.len() {
+        let next = walk.nodes[out.len()]
+        out.push(try node_tag(mut vm, next, source, mut walk))
+    }
+    return out
+}
+
+//@on commands_sent +registrar
+pub fn show_trees(vm: mut Vm, e: Happening, reply: mut Reply) {
+    let who = e.player(vm, "player") else return
+    // A command under two plugins' names is there twice.
+    var commands: List<(Ref, String, List<i64>)> = []
+    for (spec, command) in wanted(mut vm) {
+        let node = node_of(vm, command)
+        if node == NULL {
+            continue
+        }
+        let handles = vm.host.handles_of(spec).map(|h| i64.wrap(h))
+        if let at = commands.position(|c| c.0 == node) {
+            commands[at].2.extend(handles)
+        } else {
+            commands.push((node, spec.name.copy(), handles))
+        }
+    }
+    if commands.is_empty() {
+        return
+    }
+    let player = player_ref(mut vm, who)
+    let source = match new_source(mut vm, player) {
+        ok(s) => s,
+        err(why) => {
+            log_thrown(mut vm, "ERROR", "Could not show a player the plugin's commands", why)
+            return
+        },
+    }
+    var trees: List<Tag> = if let List(had) = e.tag("trees") ?? Tag.End { had } else { [] }
+    for (node, name, handles) in commands {
+        match tree_of(mut vm, node, source) {
+            ok(nodes) => {
+                var one = LinkedMap<String, Tag>()
+                one.insert("commands", Tag.LongArray(handles.copy()))
+                one.insert("nodes", Tag.List(nodes))
+                trees.push(Tag.Compound(one))
+            },
+            // It has the one argument it's registered with then.
+            err(why) => log_thrown(mut vm, "ERROR", "Could not show a player the arguments of /{name}", why),
+        }
+    }
+    reply.set("trees", Tag.List(trees))
+}

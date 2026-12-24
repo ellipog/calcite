@@ -1644,6 +1644,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | いいえ | プレイヤー。 |
 | `commands` | `list:str` | はい | `/` を除いたコマンド名。 |
+| `trees` | `list:nbt` | はい | プラグイン自身のコマンドについて、登録時の引数の代わりにクライアントが表示する引数です。最初は空のリストで、ハンドルの `commands` と `nodes` を持つコンパウンドを追加します。ノードがなければ、クライアントにはそのコマンドが表示されません。サーバーは引き続き登録されたとおりにコマンドを読み取ります。 |
 
 ## client_options
 
@@ -1776,7 +1777,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `face` | [`enum:Face`](types.md#face) | いいえ | そのブロックの面。 省略できます。 |
 | `lingering` | `bool` | いいえ | 残留ポーションかどうか。 |
 | `targets` | [`list:handle:entity`](README.md#handles) | はい | 効果があれば、それを受けるもの。近くのモブとプレイヤーです。同じワールドのほかのものをハンドラーで加えられます。残留ポーションでは空です。 |
-| `strengths` | `nbt` | はい | `targets` のそれぞれに 1 つずつ対応する小数のリスト。どれだけ強く届くかを 1 までで表します。0 のものには何も起こりません。 |
+| `strengths` | `list:f64` | はい | `targets` のそれぞれに 1 つずつ対応する小数のリスト。どれだけ強く届くかを 1 までで表します。0 のものには何も起こりません。 |
 | `hurt` | [`list:handle:entity`](README.md#handles) | はい | 水でダメージを受けるもの。ハンドラーで外したり、ほかのモブを加えたりできます。 省略できます。 |
 | `put_out` | [`list:handle:entity`](README.md#handles) | はい | 燃えていて、水で火が消えるもの。 省略できます。 |
 | `refreshed` | [`list:handle:entity`](README.md#handles) | はい | 水で空気が回復するウーパールーパー。 省略できます。 |

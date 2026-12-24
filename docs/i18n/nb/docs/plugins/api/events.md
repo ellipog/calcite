@@ -1644,6 +1644,7 @@ Klienten til en spiller er i ferd med å få sendt kommandoene den viser og full
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
 | `commands` | `list:str` | ja | Navnene på kommandoene, uten `/`. |
+| `trees` | `list:nbt` | ja | Argumentene klienten viser for kommandoene dine i stedet for dem de ble registrert med: en liste, tom til å begynne med, der du legger til compounds med `commands`, handlene deres, og `nodes`. Uten noder viser klienten ingen av dem. Serveren leser fortsatt en kommando slik den ble registrert. |
 
 ## client_options
 
@@ -1776,7 +1777,7 @@ En kastet eliksir gikk i stykker, før den gjør noe med noen. Avbryter du, virk
 | `face` | [`enum:Face`](types.md#face) | nei | Siden av den blokken. Valgfritt. |
 | `lingering` | `bool` | nei | Om det er en dvelende eliksir. |
 | `targets` | [`list:handle:entity`](README.md#handles) | ja | De som får effektene, hvis den har noen: mober og spillere i nærheten. En håndterer kan legge til andre i samme verden. Tom for en dvelende eliksir. |
-| `strengths` | `nbt` | ja | En liste med desimaltall, ett for hver av `targets`: hvor sterkt den når dem, opptil 1. De med 0 får ingenting. |
+| `strengths` | `list:f64` | ja | En liste med desimaltall, ett for hver av `targets`: hvor sterkt den når dem, opptil 1. De med 0 får ingenting. |
 | `hurt` | [`list:handle:entity`](README.md#handles) | ja | De som vannet skader. En håndterer kan ta ut noen og legge til andre mober. Valgfritt. |
 | `put_out` | [`list:handle:entity`](README.md#handles) | ja | De som brenner og slukkes av vannet. Valgfritt. |
 | `refreshed` | [`list:handle:entity`](README.md#handles) | ja | Aksolotlene som får luft av vannet. Valgfritt. |

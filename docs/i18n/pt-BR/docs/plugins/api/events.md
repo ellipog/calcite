@@ -1644,6 +1644,7 @@ O cliente de um jogador está prestes a receber os comandos que mostra e complet
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | não | O jogador. |
 | `commands` | `list:str` | sim | Os nomes dos comandos, sem a `/`. |
+| `trees` | `list:nbt` | sim | Os argumentos que o cliente mostra dos seus comandos no lugar daqueles com que foram registrados: uma lista, vazia no início, à qual se adicionam compostos de `commands`, os handles deles, e `nodes`. Sem nós, o cliente não mostra nenhum deles. O servidor continua lendo cada comando como foi registrado. |
 
 ## client_options
 
@@ -1776,7 +1777,7 @@ Uma poção arremessada quebrou, antes de fazer algo a alguém. Cancelar evita o
 | `face` | [`enum:Face`](types.md#face) | não | A face desse bloco. Opcional. |
 | `lingering` | `bool` | não | Se é uma poção prolongada. |
 | `targets` | [`list:handle:entity`](README.md#handles) | sim | Quem recebe os efeitos, se ela tiver algum: criaturas e jogadores por perto. Um manipulador pode acrescentar outros do mesmo mundo. Vazia para uma poção prolongada. |
-| `strengths` | `nbt` | sim | Uma lista de números decimais, um para cada um de `targets`: com que força ela os alcança, até 1. Quem tem 0 não recebe nada. |
+| `strengths` | `list:f64` | sim | Uma lista de números decimais, um para cada um de `targets`: com que força ela os alcança, até 1. Quem tem 0 não recebe nada. |
 | `hurt` | [`list:handle:entity`](README.md#handles) | sim | Quem a água fere. Um manipulador pode tirar alguns e acrescentar outras criaturas. Opcional. |
 | `put_out` | [`list:handle:entity`](README.md#handles) | sim | Quem está em chamas e a água apaga. Opcional. |
 | `refreshed` | [`list:handle:entity`](README.md#handles) | sim | Os axolotes a quem a água dá ar. Opcional. |

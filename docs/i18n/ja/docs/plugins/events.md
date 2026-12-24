@@ -226,7 +226,7 @@ pub fn faster(ctx: GlobalCtx, e: Event) ! AbiError {
 | `"player_chat"` | はい | `player`, `message`, `filter_mask`*?, `excluded_recipients`*? |
 | `"command_preprocess"` | はい | `player`?, `command`*, `rcon`? |
 | `"unknown_command"` | いいえ | `player`?, `command`, `message`*?, `rcon`? |
-| `"commands_sent"` | いいえ | `player`, `commands`* |
+| `"commands_sent"` | いいえ | `player`, `commands`*, `trees`* |
 | `"player_interact_block"` | はい | `player`, `pos`, `face`, `hand`, `at`, `item`? |
 | `"player_interact_entity"` | はい | `player`, `entity`, `hand`, `at` |
 | `"player_attack_entity"` | はい | `player`, `entity` |
