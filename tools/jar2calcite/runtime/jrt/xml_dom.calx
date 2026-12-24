@@ -1,0 +1,1404 @@
+module jrt.xml_dom
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.charsets.{text_of_units, units_of}
+import jrt.classes.{DOMEXCEPTION, XML_ATTR, XML_ATTRIBUTES, XML_CDATA, XML_COMMENT, XML_DOCTYPE, XML_DOCUMENT, XML_ELEMENT, XML_FRAGMENT, XML_IMPLEMENTATION, XML_INSTRUCTION, XML_LIST, XML_NODE, XML_TEXT}
+import jrt.data.{Data}
+import jrt.throwable.{init_message}
+import jrt.vm.{Vm}
+import jrt.xml_text.{is_name}
+
+// `org.w3c.dom`: a document as a tree of nodes. No walk through one calls itself, so a document that's
+// many thousands of elements deep is only slow.
+
+// A node's references. An attribute's parent is the element it's on.
+pub const OWNER: usize = 0
+pub const PARENT: usize = 1
+pub const FIRST: usize = 2
+const LAST: usize = 3
+const BEFORE: usize = 4
+pub const AFTER: usize = 5
+pub const NAME: usize = 6
+pub const VALUE: usize = 7
+/// Its namespace, or null.
+pub const SPACE: usize = 8
+/// An element's attributes. Of a document the version, and of its type the public ID.
+pub const HAS: usize = 9
+/// The child that was looked up last, by its place. Of a document the encoding, and of its type the system ID.
+pub const SEEN: usize = 10
+/// And what's between the brackets of a document's type.
+pub const INSIDE: usize = 2
+
+// Its numbers: how many children it has, the place of the one looked up last, whether namespaces count, how
+// often anything in the document changed, and whether the document says that it stands alone.
+const COUNT: usize = 0
+const SEEN_AT: usize = 1
+pub const AWARE: usize = 2
+const CHANGES: usize = 3
+pub const ALONE: usize = 4
+
+const ELEMENT: i32 = 1
+const ATTRIBUTE: i32 = 2
+const TEXT: i32 = 3
+const CDATA: i32 = 4
+const INSTRUCTION: i32 = 7
+const COMMENT: i32 = 8
+const DOCUMENT: i32 = 9
+const DOCTYPE: i32 = 10
+const FRAGMENT: i32 = 11
+
+const BAD_INDEX: i32 = 1
+const BAD_PLACE: i32 = 3
+const OTHER_DOCUMENT: i32 = 4
+const BAD_NAME: i32 = 5
+const NOT_FOUND: i32 = 8
+const NOT_SUPPORTED: i32 = 9
+const IN_USE: i32 = 10
+const BAD_SPACE: i32 = 14
+
+/// The namespace of the attributes that name one.
+pub const XMLNS: str = "http://www.w3.org/2000/xmlns/"
+pub const XML_SPACE: str = "http://www.w3.org/XML/1998/namespace"
+
+fn refused(vm: mut Vm, code: i32) -> Thrown {
+    let words = match code {
+        BAD_INDEX => "INDEX_SIZE_ERR: The index or size is negative, or greater than the allowed value.",
+        BAD_PLACE => "HIERARCHY_REQUEST_ERR: An attempt was made to insert a node where it is not permitted. ",
+        OTHER_DOCUMENT => "WRONG_DOCUMENT_ERR: A node is used in a different document than the one that created it.",
+        BAD_NAME => "INVALID_CHARACTER_ERR: An invalid or illegal XML character is specified. ",
+        NOT_FOUND => "NOT_FOUND_ERR: An attempt is made to reference a node in a context where it does not exist.",
+        NOT_SUPPORTED => "NOT_SUPPORTED_ERR: The implementation does not support the requested type of object or operation. ",
+        IN_USE => "INUSE_ATTRIBUTE_ERR: An attempt is made to add an attribute that is already in use elsewhere.",
+        _ => "NAMESPACE_ERR: An attempt is made to create or change an object in a way which is incorrect with regard to namespaces.",
+    }
+    let e = vm.new_throwable(DOMEXCEPTION, words)
+    vm.put_i(e, 1, code)
+    return Thrown.Ex(e)
+}
+
+//@ org/w3c/dom/DOMException.<init>(SLjava/lang/String;)V
+pub fn exception_init(vm: mut Vm, this: Ref, code: i16, message: Ref) {
+    init_message(mut vm, this, message)
+    vm.put_i(this, 1, i32(code))
+}
+
+//@ org/w3c/dom/DOMException.code:S
+pub fn exception_code(vm: Vm, this: Ref) -> i16 ! Thrown {
+    return i16.wrap(try vm.get_i(this, 1))
+}
+
+// Nodes.
+
+/// Which kind of node an object is, by its number in `org.w3c.dom.Node`, or 0.
+fn kind(vm: Vm, o: Ref) -> i32 {
+    return match vm.class_at(o) {
+        XML_ELEMENT => ELEMENT,
+        XML_ATTR => ATTRIBUTE,
+        XML_TEXT => TEXT,
+        XML_CDATA => CDATA,
+        XML_INSTRUCTION => INSTRUCTION,
+        XML_COMMENT => COMMENT,
+        XML_DOCUMENT => DOCUMENT,
+        XML_DOCTYPE => DOCTYPE,
+        XML_FRAGMENT => FRAGMENT,
+        _ => 0,
+    }
+}
+
+fn document_of(vm: Vm, node: Ref) -> Ref {
+    return if kind(vm, node) == DOCUMENT { node } else { vm.peek_r(node, OWNER) }
+}
+
+fn changed(vm: mut Vm, node: Ref) {
+    let document = document_of(vm, node)
+    if document != NULL {
+        let n = vm.peek_i(document, CHANGES)
+        vm.put_i(document, CHANGES, i32.wrap(i64(n) + 1))
+    }
+}
+
+/// Text of a node's, which is empty for null.
+pub fn words_of(vm: Vm, text: Ref) -> String ! Thrown {
+    return if text == NULL { String() } else { try vm.text(text) }
+}
+
+/// A node of a document, which isn't in it yet.
+pub fn new_node(vm: mut Vm, class: i32, owner: Ref, name: Ref, value: Ref) -> Ref {
+    let o = vm.new_object(class)
+    vm.put_r(o, OWNER, owner)
+    vm.put_r(o, NAME, name)
+    vm.put_r(o, VALUE, value)
+    return o
+}
+
+pub fn new_document(vm: mut Vm) -> Ref {
+    let name = vm.new_text("#document")
+    return new_node(mut vm, XML_DOCUMENT, NULL, name, NULL)
+}
+
+/// Text, a CDATA section or a comment.
+pub fn new_words(vm: mut Vm, class: i32, owner: Ref, words: Ref) -> Ref {
+    let name = vm.new_text(match class {
+        XML_TEXT => "#text",
+        XML_CDATA => "#cdata-section",
+        _ => "#comment",
+    })
+    return new_node(mut vm, class, owner, name, words)
+}
+
+/// Puts a node before another child of `parent`, or behind all of them if that's null. Nothing is checked.
+pub fn link(vm: mut Vm, parent: Ref, child: Ref, next: Ref) {
+    let before = vm.peek_r(if next == NULL { parent } else { next }, if next == NULL { LAST } else { BEFORE })
+    vm.put_r(child, PARENT, parent)
+    vm.put_r(child, BEFORE, before)
+    vm.put_r(child, AFTER, next)
+    if before == NULL {
+        vm.put_r(parent, FIRST, child)
+    } else {
+        vm.put_r(before, AFTER, child)
+    }
+    if next == NULL {
+        vm.put_r(parent, LAST, child)
+    } else {
+        vm.put_r(next, BEFORE, child)
+        forget_seen(mut vm, parent)
+    }
+    let n = vm.peek_i(parent, COUNT)
+    vm.put_i(parent, COUNT, n + 1)
+    changed(mut vm, parent)
+}
+
+// A document has something else in that place.
+fn forget_seen(vm: mut Vm, parent: Ref) {
+    if kind(vm, parent) != DOCUMENT {
+        vm.put_r(parent, SEEN, NULL)
+    }
+}
+
+fn unlink(vm: mut Vm, child: Ref) {
+    let parent = vm.peek_r(child, PARENT)
+    if parent == NULL {
+        return
+    }
+    changed(mut vm, child)
+    let before = vm.peek_r(child, BEFORE)
+    let after = vm.peek_r(child, AFTER)
+    if before == NULL {
+        vm.put_r(parent, FIRST, after)
+    } else {
+        vm.put_r(before, AFTER, after)
+    }
+    if after == NULL {
+        vm.put_r(parent, LAST, before)
+    } else {
+        vm.put_r(after, BEFORE, before)
+    }
+    let n = vm.peek_i(parent, COUNT)
+    vm.put_i(parent, COUNT, n - 1)
+    forget_seen(mut vm, parent)
+    for at in [PARENT, BEFORE, AFTER] {
+        vm.put_r(child, at, NULL)
+    }
+}
+
+/// The last child, for what adds text to text.
+pub fn last_child_of(vm: Vm, node: Ref) -> Ref {
+    return vm.peek_r(node, LAST)
+}
+
+/// The node after this one in the order they're written in, below `root`, or null after the last.
+pub fn next_below(vm: Vm, root: Ref, node: Ref) -> Ref {
+    if kind(vm, node) != DOCTYPE and vm.peek_r(node, FIRST) != NULL {
+        return vm.peek_r(node, FIRST)
+    }
+    var at = node
+    while at != root and at != NULL {
+        let after = vm.peek_r(at, AFTER)
+        if after != NULL {
+            return after
+        }
+        at = vm.peek_r(at, PARENT)
+    }
+    return NULL
+}
+
+fn children(vm: Vm, node: Ref) -> List<Ref> {
+    var out: List<Ref> = []
+    if kind(vm, node) != DOCTYPE {
+        var at = vm.peek_r(node, FIRST)
+        while at != NULL {
+            out.push(at)
+            at = vm.peek_r(at, AFTER)
+        }
+    }
+    return out
+}
+
+// Whether `child` can be in `parent`, but for whether the document has one of its kind already.
+fn fits(vm: Vm, parent: Ref, child: Ref) -> bool {
+    let into = kind(vm, parent)
+    let what = kind(vm, child)
+    if into == DOCUMENT {
+        return [ELEMENT, INSTRUCTION, COMMENT, DOCTYPE].contains(what)
+    }
+    return (into == ELEMENT or into == FRAGMENT) and [ELEMENT, TEXT, CDATA, INSTRUCTION, COMMENT].contains(what)
+}
+
+fn check_child(vm: mut Vm, parent: Ref, child: Ref, instead: Ref) ! Thrown {
+    if document_of(vm, child) != document_of(vm, parent) and kind(vm, child) != DOCTYPE {
+        fail refused(mut vm, OTHER_DOCUMENT)
+    }
+    var above = parent
+    while above != NULL {
+        if above == child {
+            fail refused(mut vm, BAD_PLACE)
+        }
+        above = vm.peek_r(above, PARENT)
+    }
+    if not fits(vm, parent, child) {
+        fail refused(mut vm, BAD_PLACE)
+    }
+    let what = kind(vm, child)
+    if kind(vm, parent) == DOCUMENT and (what == ELEMENT or what == DOCTYPE) {
+        if children(vm, parent).any(|c| kind(vm, c) == what and c != instead and c != child) {
+            fail refused(mut vm, BAD_PLACE)
+        }
+    }
+}
+
+fn put_before(vm: mut Vm, this: Ref, child: Ref, next: Ref, instead: Ref) ! Thrown {
+    try vm.not_null(child)
+    if not vm.is_a(child, XML_NODE) {
+        fail refused(mut vm, OTHER_DOCUMENT)
+    }
+    if next != NULL and (not vm.is_a(next, XML_NODE) or vm.peek_r(next, PARENT) != this) {
+        fail refused(mut vm, NOT_FOUND)
+    }
+    let all = if kind(vm, child) == FRAGMENT { children(vm, child) } else { [child].to_list() }
+    for c in all {
+        try check_child(mut vm, this, c, instead)
+    }
+    if kind(vm, this) == DOCUMENT and all.count(|c| kind(vm, c) == ELEMENT) > 1 {
+        fail refused(mut vm, BAD_PLACE)
+    }
+    for c in all {
+        if c == next {
+            continue
+        }
+        unlink(mut vm, c)
+        if kind(vm, c) == DOCTYPE {
+            let document = document_of(vm, this)
+            vm.put_r(c, OWNER, document)
+        }
+        link(mut vm, this, c, next)
+    }
+}
+
+//@ com/sun/org/apache/xerces/internal/dom/NodeImpl.getNodeType()S
+pub fn node_type(vm: Vm, this: Ref) -> i16 ! Thrown {
+    try vm.not_null(this)
+    return i16.wrap(kind(vm, this))
+}
+
+//@ com/sun/org/apache/xerces/internal/dom/NodeImpl.getNodeName()Ljava/lang/String;
+//@ com/sun/org/apache/xerces/internal/dom/ElementImpl.getTagName()Ljava/lang/String;
+//@ com/sun/org/apache/xerces/internal/dom/AttrImpl.getName()Ljava/lang/String;
+//@ com/sun/org/apache/xerces/internal/dom/DocumentTypeImpl.getName()Ljava/lang/String;
+//@ com/sun/org/apache/xerces/internal/dom/ProcessingInstructionImpl.getTarget()Ljava/lang/String;
+pub fn node_name(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, NAME)
+}
+
+//@ com/sun/org/apache/xerces/internal/dom/NodeImpl.getNodeValue()Ljava/lang/String;
+//@ com/sun/org/apache/xerces/internal/dom/AttrImpl.getValue()Ljava/lang/String;
+//@ com/sun/org/apache/xerces/internal/dom/CharacterDataImpl.getData()Ljava/lang/String;
+//@ com/sun/org/apache/xerces/internal/dom/ProcessingInstructionImpl.getData()Ljava/lang/String;
+pub fn node_value(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, VALUE)
+}
+
+/// An element and a document have none, and setting it does nothing, as the DOM says.
+//@ com/sun/org/apache/xerces/internal/dom/NodeImpl.setNodeValue(Ljava/lang/String;)V
+//@ com/sun/org/apache/xerces/internal/dom/AttrImpl.setValue(Ljava/lang/String;)V
+//@ com/sun/org/apache/xerces/internal/dom/CharacterDataImpl.setData(Ljava/lang/String;)V
+//@ com/sun/org/apache/xerces/internal/dom/ProcessingInstructionImpl.setData(Ljava/lang/String;)V
+pub fn set_node_value(vm: mut Vm, this: Ref, value: Ref) ! Thrown {
+    try vm.not_null(this)
+    if [ATTRIBUTE, TEXT, CDATA, COMMENT, INSTRUCTION].contains(kind(vm, this)) {
+        let empty = if value == NULL { vm.new_text("") } else { value }
+        vm.put_r(this, VALUE, empty)
+    }
+}
+
+/// An attribute isn't a child of its element.
+//@ com/sun/org/apache/xerces/internal/dom/NodeImpl.getParentNode()Lorg/w3c/dom/Node;
+pub fn parent_node(vm: Vm, this: Ref) -> Ref ! Thrown {
+    let parent = try vm.get_r(this, PARENT)
+    return if kind(vm, this) == ATTRIBUTE { NULL } else { parent }
+}
+
+//@ com/sun/org/apache/xerces/internal/dom/AttrImpl.getOwnerElement()Lorg/w3c/dom/Element;
+pub fn owner_element(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, PARENT)
+}
+
+fn has_children(vm: Vm, this: Ref) -> bool {
+    return [ELEMENT, DOCUMENT, FRAGMENT].contains(kind(vm, this))
+}
+
+//@ com/sun/org/apache/xerces/internal/dom/NodeImpl.getChildNodes()Lorg/w3c/dom/NodeList;
+pub fn child_nodes(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    return if has_children(vm, this) { this } else { vm.new_with(XML_LIST, Data.Refs([])) }
+}
+
+//@ com/sun/org/apache/xerces/internal/dom/NodeImpl.hasChildNodes()Z
+pub fn has_child_nodes(vm: Vm, this: Ref) -> bool ! Thrown {
+    return (try vm.get_i(this, COUNT)) != 0
+}
+
+//@ com/sun/org/apache/xerces/internal/dom/NodeImpl.getFirstChild()Lorg/w3c/dom/Node;
+pub fn first_child(vm: Vm, this: Ref) -> Ref ! Thrown {
+    let first = try vm.get_r(this, FIRST)
+    return if has_children(vm, this) { first } else { NULL }
+}
+
+//@ com/sun/org/apache/xerces/internal/dom/NodeImpl.getLastChild()Lorg/w3c/dom/Node;
+pub fn last_child(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, LAST)
+}
+
+//@ com/sun/org/apache/xerces/internal/dom/NodeImpl.getPreviousSibling()Lorg/w3c/dom/Node;
+pub fn previous(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, BEFORE)
+}
+
+//@ com/sun/org/apache/xerces/internal/dom/NodeImpl.getNextSibling()Lorg/w3c/dom/Node;
+pub fn next_sibling(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, AFTER)
+}
+
+/// How many children there are. As a list, a node is that of its children.
+//@ com/sun/org/apache/xerces/internal/dom/NodeImpl.getLength()I
+pub fn length(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return try vm.get_i(this, COUNT)
+}
+
+/// The child at a place, or null. It goes on from the last one that was asked for, as loops ask for one after the other.
+//@ com/sun/org/apache/xerces/internal/dom/NodeImpl.item(I)Lorg/w3c/dom/Node;
+pub fn item(vm: mut Vm, this: Ref, index: i32) -> Ref ! Thrown {
+    if index < 0 or index >= try vm.get_i(this, COUNT) {
+        return NULL
+    }
+    let keeps = kind(vm, this) != DOCUMENT
+    var node = if keeps { vm.peek_r(this, SEEN) } else { NULL }
+    var at = vm.peek_i(this, SEEN_AT)
+    if node == NULL or index < at / 2 {
+        node = vm.peek_r(this, FIRST)
+        at = 0
+    }
+    while at < index {
+        node = vm.peek_r(node, AFTER)
+        at += 1
+    }
+    while at > index {
+        node = vm.peek_r(node, BEFORE)
+        at -= 1
+    }
+    if keeps {
+        vm.put_r(this, SEEN, node)
+        vm.put_i(this, SEEN_AT, at)
+    }
+    return node
+}
+
+//@ com/sun/org/apache/xerces/internal/dom/NodeImpl.getOwnerDocument()Lorg/w3c/dom/Document;
+pub fn owner_document(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, OWNER)
+}
+
+//@ com/sun/org/apache/xerces/internal/dom/NodeImpl.appendChild(Lorg/w3c/dom/Node;)Lorg/w3c/dom/Node;
+pub fn append_child(vm: mut Vm, this: Ref, child: Ref) -> Ref ! Thrown {
+    return try insert_before(mut vm, this, child, NULL)
+}
+
+//@ com/sun/org/apache/xerces/internal/dom/NodeImpl.insertBefore(Lorg/w3c/dom/Node;Lorg/w3c/dom/Node;)Lorg/w3c/dom/Node;
+pub fn insert_before(vm: mut Vm, this: Ref, child: Ref, next: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    try put_before(mut vm, this, child, next, NULL)
+    return child
+}
+
+//@ com/sun/org/apache/xerces/internal/dom/NodeImpl.replaceChild(Lorg/w3c/dom/Node;Lorg/w3c/dom/Node;)Lorg/w3c/dom/Node;
+pub fn replace_child(vm: mut Vm, this: Ref, child: Ref, old: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    if old == NULL or not vm.is_a(old, XML_NODE) or kind(vm, old) == ATTRIBUTE or vm.peek_r(old, PARENT) != this {
+        fail refused(mut vm, NOT_FOUND)
+    }
+    try put_before(mut vm, this, child, old, old)
+    if child != old {
+        unlink(mut vm, old)
+    }
+    return old
+}
+
+//@ com/sun/org/apache/xerces/internal/dom/NodeImpl.removeChild(Lorg/w3c/dom/Node;)Lorg/w3c/dom/Node;
+pub fn remove_child(vm: mut Vm, this: Ref, child: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    if child == NULL or not vm.is_a(child, XML_NODE) or kind(vm, child) == ATTRIBUTE or vm.peek_r(child, PARENT) != this {
+        fail refused(mut vm, NOT_FOUND)
+    }
+    unlink(mut vm, child)
+    return child
+}
+
+//@ com/sun/org/apache/xerces/internal/dom/NodeImpl.getNamespaceURI()Ljava/lang/String;
+pub fn namespace(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, SPACE)
+}
+
+//@ com/sun/org/apache/xerces/internal/dom/NodeImpl.getLocalName()Ljava/lang/String;
+pub fn local_name(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    if (try vm.get_i(this, AWARE)) == 0 {
+        return NULL
+    }
+    let name = try words_of(vm, vm.peek_r(this, NAME))
+    return vm.new_text(local_part(name))
+}
+
+//@ com/sun/org/apache/xerces/internal/dom/NodeImpl.getPrefix()Ljava/lang/String;
+pub fn prefix(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    if (try vm.get_i(this, AWARE)) == 0 {
+        return NULL
+    }
+    let name = try words_of(vm, vm.peek_r(this, NAME))
+    if let (before, _) = name.split_once(":") {
+        return vm.new_text(before.copy())
+    }
+    return NULL
+}
+
+fn local_part(name: String) -> String {
+    if let (_, after) = name.split_once(":") {
+        return after.copy()
+    }
+    return name.copy()
+}
+
+/// What a prefix stands for where a node is, or for null what a name without one is in.
+//@ com/sun/org/apache/xerces/internal/dom/NodeImpl.lookupNamespaceURI(Ljava/lang/String;)Ljava/lang/String;
+pub fn lookup_namespace(vm: Vm, this: Ref, named: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    let wanted = try words_of(vm, named)
+    let says = if wanted.is_empty() { String("xmlns") } else { "xmlns:{wanted}" }
+    var at = this
+    while at != NULL {
+        if kind(vm, at) == DOCUMENT {
+            at = root_of(vm, at)
+            if at == NULL or this != document_of(vm, at) {
+                return NULL
+            }
+        }
+        if kind(vm, at) == ELEMENT {
+            let name = try words_of(vm, vm.peek_r(at, NAME))
+            let full = if let (before, _) = name.split_once(":") { before.copy() } else { String() }
+            if vm.peek_r(at, SPACE) != NULL and full == wanted {
+                return vm.peek_r(at, SPACE)
+            }
+            for a in attributes_of(vm, at) {
+                if (try words_of(vm, vm.peek_r(a, NAME))) == says {
+                    let space = vm.peek_r(a, VALUE)
+                    return if (try words_of(vm, space)).is_empty() { NULL } else { space }
+                }
+            }
+        }
+        at = vm.peek_r(at, PARENT)
+    }
+    return NULL
+}
+
+//@ com/sun/org/apache/xerces/internal/dom/NodeImpl.getTextContent()Ljava/lang/String;
+pub fn text_content(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    let what = kind(vm, this)
+    if what == DOCUMENT or what == DOCTYPE {
+        return NULL
+    }
+    if not has_children(vm, this) {
+        return vm.peek_r(this, VALUE)
+    }
+    let all = try text_below(vm, this)
+    return vm.new_text(all)
+}
+
+/// All the text below a node, without what comments and instructions say.
+pub fn text_below(vm: Vm, node: Ref) -> String ! Thrown {
+    var parts: List<String> = []
+    var at = next_below(vm, node, node)
+    while at != NULL {
+        let what = kind(vm, at)
+        if what == TEXT or what == CDATA {
+            parts.push(try words_of(vm, vm.peek_r(at, VALUE)))
+        }
+        at = next_below(vm, node, at)
+    }
+    return parts.join("")
+}
+
+//@ com/sun/org/apache/xerces/internal/dom/NodeImpl.setTextContent(Ljava/lang/String;)V
+pub fn set_text_content(vm: mut Vm, this: Ref, text: Ref) ! Thrown {
+    try vm.not_null(this)
+    let what = kind(vm, this)
+    if what == DOCUMENT or what == DOCTYPE {
+        return
+    }
+    if not has_children(vm, this) {
+        try set_node_value(mut vm, this, text)
+        return
+    }
+    for c in children(vm, this) {
+        unlink(mut vm, c)
+    }
+    if not (try words_of(vm, text)).is_empty() {
+        let owner = document_of(vm, this)
+        let made = new_words(mut vm, XML_TEXT, owner, text)
+        link(mut vm, this, made, NULL)
+    }
+}
+
+//@ com/sun/org/apache/xerces/internal/dom/NodeImpl.isSameNode(Lorg/w3c/dom/Node;)Z
+pub fn is_same(vm: Vm, this: Ref, other: Ref) -> bool ! Thrown {
+    try vm.not_null(this)
+    return this == other
+}
+
+// Whether two nodes say the same, but for their children.
+fn alike(vm: Vm, a: Ref, b: Ref) -> bool ! Thrown {
+    if kind(vm, a) != kind(vm, b) or vm.peek_i(a, COUNT) != vm.peek_i(b, COUNT) {
+        return false
+    }
+    for at in [NAME, VALUE, SPACE] {
+        let x = vm.peek_r(a, at)
+        let y = vm.peek_r(b, at)
+        if (x == NULL) != (y == NULL) or (try words_of(vm, x)) != try words_of(vm, y) {
+            return false
+        }
+    }
+    let ours = attributes_of(vm, a)
+    let theirs = attributes_of(vm, b)
+    if ours.len() != theirs.len() {
+        return false
+    }
+    for (x, y) in ours.zip(theirs) {
+        if (try words_of(vm, vm.peek_r(x, NAME))) != try words_of(vm, vm.peek_r(y, NAME)) or (try words_of(vm, vm.peek_r(x, VALUE))) != try words_of(vm, vm.peek_r(y, VALUE)) {
+            return false
+        }
+    }
+    return true
+}
+
+//@ com/sun/org/apache/xerces/internal/dom/NodeImpl.isEqualNode(Lorg/w3c/dom/Node;)Z
+pub fn is_equal(vm: Vm, this: Ref, other: Ref) -> bool ! Thrown {
+    try vm.not_null(this)
+    if other == NULL or not vm.is_a(other, XML_NODE) {
+        return false
+    }
+    var a = this
+    var b = other
+    while a != NULL and b != NULL {
+        if not try alike(vm, a, b) {
+            return false
+        }
+        a = next_below(vm, this, a)
+        b = next_below(vm, other, b)
+    }
+    return a == b
+}
+
+/// Puts text that's next to other text together, and takes out what's empty.
+//@ com/sun/org/apache/xerces/internal/dom/NodeImpl.normalize()V
+pub fn normalize(vm: mut Vm, this: Ref) ! Thrown {
+    try vm.not_null(this)
+    var at = next_below(vm, this, this)
+    while at != NULL {
+        let after = next_below(vm, this, at)
+        if kind(vm, at) == TEXT {
+            let before = vm.peek_r(at, BEFORE)
+            if vm.peek_r(at, VALUE) == NULL or (try words_of(vm, vm.peek_r(at, VALUE))).is_empty() {
+                unlink(mut vm, at)
+            } else if before != NULL and kind(vm, before) == TEXT {
+                // The whole run at once, since one after the other would copy the first ever again.
+                var parts = [try words_of(vm, vm.peek_r(before, VALUE))].to_list()
+                var one = at
+                while one != NULL and kind(vm, one) == TEXT {
+                    let following = vm.peek_r(one, AFTER)
+                    parts.push(try words_of(vm, vm.peek_r(one, VALUE)))
+                    unlink(mut vm, one)
+                    one = following
+                }
+                let all = vm.new_text(parts.join(""))
+                vm.put_r(before, VALUE, all)
+                at = next_below(vm, this, before)
+                continue
+            }
+        }
+        at = after
+    }
+}
+
+//@ com/sun/org/apache/xerces/internal/dom/NodeImpl.toString()Ljava/lang/String;
+pub fn node_text(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let name = try words_of(vm, try vm.get_r(this, NAME))
+    let value = vm.peek_r(this, VALUE)
+    let said = if value == NULL { String("null") } else { try vm.text(value) }
+    return vm.new_text("[{name}: {said}]")
+}
+
+// Copies.
+
+// A node alone, with an element's attributes, as one of `owner`'s.
+fn copy_alone(vm: mut Vm, node: Ref, owner: Ref) -> Ref {
+    let class = vm.class_at(node)
+    let made = vm.new_object(class)
+    vm.put_r(made, OWNER, owner)
+    for at in [NAME, VALUE, SPACE] {
+        let r = vm.peek_r(node, at)
+        vm.put_r(made, at, r)
+    }
+    let aware = vm.peek_i(node, AWARE)
+    vm.put_i(made, AWARE, aware)
+    let what = kind(vm, node)
+    if what == DOCUMENT or what == DOCTYPE {
+        for at in [HAS, SEEN] {
+            let r = vm.peek_r(node, at)
+            vm.put_r(made, at, r)
+        }
+        let alone = vm.peek_i(node, ALONE)
+        vm.put_i(made, ALONE, alone)
+    }
+    if what == DOCTYPE {
+        let inside = vm.peek_r(node, INSIDE)
+        vm.put_r(made, INSIDE, inside)
+    }
+    if what == ELEMENT and not attributes_of(vm, node).is_empty() {
+        var all: List<Ref> = []
+        for a in attributes_of(vm, node) {
+            let c = copy_alone(mut vm, a, owner)
+            vm.put_r(c, PARENT, made)
+            all.push(c)
+        }
+        let held = vm.new_with(XML_ATTRIBUTES, Data.Refs(all))
+        vm.put_r(held, 0, made)
+        vm.put_r(made, HAS, held)
+    }
+    return made
+}
+
+fn copy_of(vm: mut Vm, node: Ref, owner: Ref, deep: bool) -> Ref {
+    let made = copy_alone(mut vm, node, owner)
+    if not deep or not has_children(vm, node) {
+        return made
+    }
+    // What's copied belongs to a document's copy, if it's one that's copied.
+    let whose = if kind(vm, node) == DOCUMENT { made } else { owner }
+    var at = vm.peek_r(node, FIRST)
+    var into = made
+    while at != NULL {
+        let c = copy_alone(mut vm, at, whose)
+        link(mut vm, into, c, NULL)
+        if has_children(vm, at) and vm.peek_r(at, FIRST) != NULL {
+            at = vm.peek_r(at, FIRST)
+            into = c
+            continue
+        }
+        while at != node and vm.peek_r(at, AFTER) == NULL {
+            at = vm.peek_r(at, PARENT)
+            if at != node {
+                into = vm.peek_r(into, PARENT)
+            }
+        }
+        if at == node {
+            break
+        }
+        at = vm.peek_r(at, AFTER)
+    }
+    return made
+}
+
+//@ com/sun/org/apache/xerces/internal/dom/NodeImpl.cloneNode(Z)Lorg/w3c/dom/Node;
+pub fn clone_node(vm: mut Vm, this: Ref, deep: bool) -> Ref ! Thrown {
+    let owner = try vm.get_r(this, OWNER)
+    // An attribute's value is what a deep copy would be, and it has it always.
+    return copy_of(mut vm, this, owner, deep)
+}
+
+// Attributes.
+
+/// An element's attributes, by name.
+pub fn attributes_of(vm: Vm, element: Ref) -> List<Ref> {
+    if kind(vm, element) != ELEMENT or vm.peek_r(element, HAS) == NULL {
+        return []
+    }
+    return listed(vm, vm.peek_r(element, HAS))
+}
+
+fn listed(vm: Vm, o: Ref) -> List<Ref> {
+    if let Refs(all) = vm.objects[o.page()].value[o.slot()].data {
+        return all.copy()
+    }
+    return []
+}
+
+fn map_of(vm: mut Vm, element: Ref) -> Ref {
+    let had = vm.peek_r(element, HAS)
+    if had != NULL {
+        return had
+    }
+    let made = vm.new_with(XML_ATTRIBUTES, Data.Refs([]))
+    vm.put_r(made, 0, element)
+    vm.put_r(element, HAS, made)
+    return made
+}
+
+// The attribute with a name, or null.
+fn attribute_named(vm: Vm, map: Ref, name: String) -> Ref ! Thrown {
+    for a in listed(vm, map) {
+        if (try words_of(vm, vm.peek_r(a, NAME))) == name {
+            return a
+        }
+    }
+    return NULL
+}
+
+// The attribute with a name in a namespace, or null. One that was made without them has no such name.
+fn attribute_in(vm: Vm, map: Ref, space: Ref, name: String) -> Ref ! Thrown {
+    let wanted = try words_of(vm, space)
+    for a in listed(vm, map) {
+        let full = try words_of(vm, vm.peek_r(a, NAME))
+        let named = if vm.peek_i(a, AWARE) != 0 { local_part(full) == name } else { space == NULL and full == name }
+        if named and (try words_of(vm, vm.peek_r(a, SPACE))) == wanted {
+            return a
+        }
+    }
+    return NULL
+}
+
+/// Puts attributes on an element that has none, which no two have the same name of.
+pub fn put_attributes(vm: mut Vm, element: Ref, all: own List<(String, Ref)>) {
+    var sorted = all
+    sorted.sort_by(|a, b| a.0.cmp(b.0))
+    let held = vm.new_with(XML_ATTRIBUTES, Data.Refs(sorted.map(|a| a.1)))
+    vm.put_r(held, 0, element)
+    vm.put_r(element, HAS, held)
+    for (_, a) in sorted {
+        vm.put_r(a, PARENT, element)
+    }
+}
+
+// Puts one in its place, by name, instead of `old` if that isn't null.
+fn put_attribute(vm: mut Vm, element: Ref, a: Ref, old: Ref) ! Thrown {
+    let map = map_of(mut vm, element)
+    var all = listed(vm, map)
+    if old != NULL {
+        all.retain(|o| o != old)
+        vm.put_r(old, PARENT, NULL)
+    }
+    let name = try words_of(vm, vm.peek_r(a, NAME))
+    var at: usize = 0
+    while at < all.len() and (try words_of(vm, vm.peek_r(all[at], NAME))) < name {
+        at += 1
+    }
+    all.insert(at, a)
+    try vm.need(1, 16)
+    vm.set_data(map, Data.Refs(all))
+    vm.put_r(a, PARENT, element)
+    changed(mut vm, element)
+}
+
+fn take_attribute(vm: mut Vm, element: Ref, a: Ref) {
+    let map = map_of(mut vm, element)
+    var all = listed(vm, map)
+    all.retain(|o| o != a)
+    vm.set_data(map, Data.Refs(all))
+    vm.put_r(a, PARENT, NULL)
+    changed(mut vm, element)
+}
+
+//@ com/sun/org/apache/xerces/internal/dom/NodeImpl.getAttributes()Lorg/w3c/dom/NamedNodeMap;
+pub fn attributes(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    return if kind(vm, this) == ELEMENT { map_of(mut vm, this) } else { NULL }
+}
+
+//@ com/sun/org/apache/xerces/internal/dom/NodeImpl.hasAttributes()Z
+pub fn has_attributes(vm: Vm, this: Ref) -> bool ! Thrown {
+    try vm.not_null(this)
+    return not attributes_of(vm, this).is_empty()
+}
+
+fn found(vm: Vm, this: Ref, name: Ref) -> Ref ! Thrown {
+    let map = try vm.get_r(this, HAS)
+    return if map == NULL or name == NULL { NULL } else { try attribute_named(vm, map, try vm.text(name)) }
+}
+
+fn found_in(vm: Vm, this: Ref, space: Ref, name: Ref) -> Ref ! Thrown {
+    let map = try vm.get_r(this, HAS)
+    return if map == NULL or name == NULL { NULL } else { try attribute_in(vm, map, space, try vm.text(name)) }
+}
+
+fn value_or_empty(vm: mut Vm, a: Ref) -> Ref {
+    return if a == NULL { vm.new_text("") } else { vm.peek_r(a, VALUE) }
+}
+
+//@ com/sun/org/apache/xerces/internal/dom/ElementImpl.getAttribute(Ljava/lang/String;)Ljava/lang/String;
+pub fn get_attribute(vm: mut Vm, this: Ref, name: Ref) -> Ref ! Thrown {
+    let a = try found(vm, this, name)
+    return value_or_empty(mut vm, a)
+}
+
+//@ com/sun/org/apache/xerces/internal/dom/ElementImpl.getAttributeNS(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;
+pub fn get_attribute_in(vm: mut Vm, this: Ref, space: Ref, name: Ref) -> Ref ! Thrown {
+    let a = try found_in(vm, this, space, name)
+    return value_or_empty(mut vm, a)
+}
+
+//@ com/sun/org/apache/xerces/internal/dom/ElementImpl.getAttributeNode(Ljava/lang/String;)Lorg/w3c/dom/Attr;
+pub fn attribute_node(vm: Vm, this: Ref, name: Ref) -> Ref ! Thrown {
+    return try found(vm, this, name)
+}
+
+//@ com/sun/org/apache/xerces/internal/dom/ElementImpl.getAttributeNodeNS(Ljava/lang/String;Ljava/lang/String;)Lorg/w3c/dom/Attr;
+pub fn attribute_node_in(vm: Vm, this: Ref, space: Ref, name: Ref) -> Ref ! Thrown {
+    return try found_in(vm, this, space, name)
+}
+
+//@ com/sun/org/apache/xerces/internal/dom/ElementImpl.hasAttribute(Ljava/lang/String;)Z
+pub fn has_attribute(vm: Vm, this: Ref, name: Ref) -> bool ! Thrown {
+    return (try found(vm, this, name)) != NULL
+}
+
+//@ com/sun/org/apache/xerces/internal/dom/ElementImpl.hasAttributeNS(Ljava/lang/String;Ljava/lang/String;)Z
+pub fn has_attribute_in(vm: Vm, this: Ref, space: Ref, name: Ref) -> bool ! Thrown {
+    return (try found_in(vm, this, space, name)) != NULL
+}
+
+//@ com/sun/org/apache/xerces/internal/dom/ElementImpl.setAttribute(Ljava/lang/String;Ljava/lang/String;)V
+pub fn set_attribute(vm: mut Vm, this: Ref, name: Ref, value: Ref) ! Thrown {
+    var a = try found(vm, this, name)
+    if a == NULL {
+        let owner = vm.peek_r(this, OWNER)
+        a = try create_attribute(mut vm, owner, name)
+        try put_attribute(mut vm, this, a, NULL)
+    }
+    try set_node_value(mut vm, a, value)
+}
+
+//@ com/sun/org/apache/xerces/internal/dom/ElementImpl.setAttributeNS(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)V
+pub fn set_attribute_in(vm: mut Vm, this: Ref, space: Ref, name: Ref, value: Ref) ! Thrown {
+    try vm.not_null(name)
+    let local = local_part(try vm.text(name))
+    let part = vm.new_text(local)
+    let old = try found_in(vm, this, space, part)
+    let owner = vm.peek_r(this, OWNER)
+    let a = try create_attribute_in(mut vm, owner, space, name)
+    try put_attribute(mut vm, this, a, old)
+    try set_node_value(mut vm, a, value)
+}
+
+//@ com/sun/org/apache/xerces/internal/dom/ElementImpl.removeAttribute(Ljava/lang/String;)V
+pub fn remove_attribute(vm: mut Vm, this: Ref, name: Ref) ! Thrown {
+    let a = try found(vm, this, name)
+    if a != NULL {
+        take_attribute(mut vm, this, a)
+    }
+}
+
+//@ com/sun/org/apache/xerces/internal/dom/ElementImpl.removeAttributeNS(Ljava/lang/String;Ljava/lang/String;)V
+pub fn remove_attribute_in(vm: mut Vm, this: Ref, space: Ref, name: Ref) ! Thrown {
+    let a = try found_in(vm, this, space, name)
+    if a != NULL {
+        take_attribute(mut vm, this, a)
+    }
+}
+
+fn check_attribute(vm: mut Vm, element: Ref, a: Ref) ! Thrown {
+    try vm.not_null(a)
+    if kind(vm, a) != ATTRIBUTE {
+        fail refused(mut vm, BAD_PLACE)
+    }
+    if vm.peek_r(a, OWNER) != vm.peek_r(element, OWNER) {
+        fail refused(mut vm, OTHER_DOCUMENT)
+    }
+    if vm.peek_r(a, PARENT) != NULL and vm.peek_r(a, PARENT) != element {
+        fail refused(mut vm, IN_USE)
+    }
+}
+
+/// Gives the one that had its name, or null.
+//@ com/sun/org/apache/xerces/internal/dom/ElementImpl.setAttributeNode(Lorg/w3c/dom/Attr;)Lorg/w3c/dom/Attr;
+pub fn set_attribute_node(vm: mut Vm, this: Ref, a: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    try check_attribute(mut vm, this, a)
+    let name = vm.peek_r(a, NAME)
+    let old = try found(vm, this, name)
+    if old != a {
+        try put_attribute(mut vm, this, a, old)
+    }
+    return if old == a { NULL } else { old }
+}
+
+//@ com/sun/org/apache/xerces/internal/dom/ElementImpl.setAttributeNodeNS(Lorg/w3c/dom/Attr;)Lorg/w3c/dom/Attr;
+pub fn set_attribute_node_in(vm: mut Vm, this: Ref, a: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    try check_attribute(mut vm, this, a)
+    let local = local_part(try words_of(vm, vm.peek_r(a, NAME)))
+    let map = map_of(mut vm, this)
+    let old = try attribute_in(vm, map, vm.peek_r(a, SPACE), local)
+    if old != a {
+        try put_attribute(mut vm, this, a, old)
+    }
+    return if old == a { NULL } else { old }
+}
+
+//@ com/sun/org/apache/xerces/internal/dom/ElementImpl.removeAttributeNode(Lorg/w3c/dom/Attr;)Lorg/w3c/dom/Attr;
+pub fn remove_attribute_node(vm: mut Vm, this: Ref, a: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    if a == NULL or kind(vm, a) != ATTRIBUTE or vm.peek_r(a, PARENT) != this {
+        fail refused(mut vm, NOT_FOUND)
+    }
+    take_attribute(mut vm, this, a)
+    return a
+}
+
+/// Whether the document says it, and not only its type. That's never read, so it's always so.
+//@ com/sun/org/apache/xerces/internal/dom/AttrImpl.getSpecified()Z
+pub fn is_specified(vm: Vm, this: Ref) -> bool ! Thrown {
+    try vm.not_null(this)
+    return true
+}
+
+//@ com/sun/org/apache/xerces/internal/dom/AttributeMap.getLength()I
+pub fn map_length(vm: Vm, this: Ref) -> i32 ! Thrown {
+    try vm.not_null(this)
+    return i32.wrap(listed(vm, this).len())
+}
+
+//@ com/sun/org/apache/xerces/internal/dom/AttributeMap.item(I)Lorg/w3c/dom/Node;
+pub fn map_item(vm: Vm, this: Ref, index: i32) -> Ref ! Thrown {
+    try vm.not_null(this)
+    let all = listed(vm, this)
+    return if index >= 0 and usize.wrap(index) < all.len() { all[usize.wrap(index)] } else { NULL }
+}
+
+//@ com/sun/org/apache/xerces/internal/dom/AttributeMap.getNamedItem(Ljava/lang/String;)Lorg/w3c/dom/Node;
+pub fn map_named(vm: Vm, this: Ref, name: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    return if name == NULL { NULL } else { try attribute_named(vm, this, try vm.text(name)) }
+}
+
+//@ com/sun/org/apache/xerces/internal/dom/AttributeMap.getNamedItemNS(Ljava/lang/String;Ljava/lang/String;)Lorg/w3c/dom/Node;
+pub fn map_named_in(vm: Vm, this: Ref, space: Ref, name: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    return if name == NULL { NULL } else { try attribute_in(vm, this, space, try vm.text(name)) }
+}
+
+//@ com/sun/org/apache/xerces/internal/dom/AttributeMap.setNamedItem(Lorg/w3c/dom/Node;)Lorg/w3c/dom/Node;
+pub fn map_put(vm: mut Vm, this: Ref, a: Ref) -> Ref ! Thrown {
+    let element = try vm.get_r(this, 0)
+    return try set_attribute_node(mut vm, element, a)
+}
+
+//@ com/sun/org/apache/xerces/internal/dom/AttributeMap.removeNamedItem(Ljava/lang/String;)Lorg/w3c/dom/Node;
+pub fn map_remove(vm: mut Vm, this: Ref, name: Ref) -> Ref ! Thrown {
+    let element = try vm.get_r(this, 0)
+    let a = try map_named(vm, this, name)
+    return try remove_attribute_node(mut vm, element, a)
+}
+
+// Lists of elements by name.
+
+// The elements in a list now, which are looked up again once the document has changed.
+fn elements(vm: mut Vm, list: Ref) -> List<Ref> ! Thrown {
+    let root = try vm.get_r(list, 0)
+    if root == NULL {
+        return []
+    }
+    let now = vm.peek_i(document_of(vm, root), CHANGES)
+    if vm.peek_i(list, 1) == now {
+        return listed(vm, list)
+    }
+    let name = try words_of(vm, vm.peek_r(list, 1))
+    let space = try words_of(vm, vm.peek_r(list, 2))
+    let by_space = vm.peek_i(list, 0) != 0
+    var out: List<Ref> = []
+    var at = next_below(vm, root, root)
+    while at != NULL {
+        if kind(vm, at) == ELEMENT {
+            let full = try words_of(vm, vm.peek_r(at, NAME))
+            let fits_name = name == "*" or (if by_space { vm.peek_i(at, AWARE) != 0 and local_part(full) == name } else { full == name })
+            if fits_name and (not by_space or space == "*" or (try words_of(vm, vm.peek_r(at, SPACE))) == space) {
+                out.push(at)
+            }
+        }
+        at = next_below(vm, root, at)
+    }
+    try vm.need(out.len(), 8)
+    vm.set_data(list, Data.Refs(out.copy()))
+    vm.put_i(list, 1, now)
+    return out
+}
+
+fn new_list(vm: mut Vm, root: Ref, space: Ref, name: Ref, by_space: bool) -> Ref ! Thrown {
+    try vm.not_null(root)
+    let list = vm.new_with(XML_LIST, Data.Refs([]))
+    vm.put_r(list, 0, root)
+    vm.put_r(list, 1, name)
+    vm.put_r(list, 2, space)
+    vm.put_i(list, 0, if by_space { 1 } else { 0 })
+    let now = vm.peek_i(document_of(vm, root), CHANGES)
+    vm.put_i(list, 1, i32.wrap(i64(now) - 1))
+    return list
+}
+
+//@ com/sun/org/apache/xerces/internal/dom/ElementImpl.getElementsByTagName(Ljava/lang/String;)Lorg/w3c/dom/NodeList;
+//@ com/sun/org/apache/xerces/internal/dom/DocumentImpl.getElementsByTagName(Ljava/lang/String;)Lorg/w3c/dom/NodeList;
+pub fn by_tag(vm: mut Vm, this: Ref, name: Ref) -> Ref ! Thrown {
+    return try new_list(mut vm, this, NULL, name, false)
+}
+
+//@ com/sun/org/apache/xerces/internal/dom/ElementImpl.getElementsByTagNameNS(Ljava/lang/String;Ljava/lang/String;)Lorg/w3c/dom/NodeList;
+//@ com/sun/org/apache/xerces/internal/dom/DocumentImpl.getElementsByTagNameNS(Ljava/lang/String;Ljava/lang/String;)Lorg/w3c/dom/NodeList;
+pub fn by_tag_in(vm: mut Vm, this: Ref, space: Ref, name: Ref) -> Ref ! Thrown {
+    return try new_list(mut vm, this, space, name, true)
+}
+
+//@ com/sun/org/apache/xerces/internal/dom/DeepNodeListImpl.getLength()I
+pub fn list_length(vm: mut Vm, this: Ref) -> i32 ! Thrown {
+    return i32.wrap((try elements(mut vm, this)).len())
+}
+
+//@ com/sun/org/apache/xerces/internal/dom/DeepNodeListImpl.item(I)Lorg/w3c/dom/Node;
+pub fn list_item(vm: mut Vm, this: Ref, index: i32) -> Ref ! Thrown {
+    let all = try elements(mut vm, this)
+    return if index >= 0 and usize.wrap(index) < all.len() { all[usize.wrap(index)] } else { NULL }
+}
+
+// Text.
+
+//@ com/sun/org/apache/xerces/internal/dom/CharacterDataImpl.getLength()I
+pub fn characters(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return i32.wrap(units_of(try words_of(vm, try vm.get_r(this, VALUE))).len())
+}
+
+//@ com/sun/org/apache/xerces/internal/dom/CharacterDataImpl.appendData(Ljava/lang/String;)V
+pub fn append_data(vm: mut Vm, this: Ref, more: Ref) ! Thrown {
+    let had = try words_of(vm, try vm.get_r(this, VALUE))
+    let added = try words_of(vm, more)
+    let all = vm.new_text("{had}{added}")
+    vm.put_r(this, VALUE, all)
+}
+
+// What's before a part of a text, the part, and what's behind it.
+fn cut(vm: mut Vm, this: Ref, off: i32, count: i32) -> (String, String, String) ! Thrown {
+    let all = units_of(try words_of(vm, try vm.get_r(this, VALUE)))
+    if off < 0 or count < 0 or usize.wrap(off) > all.len() {
+        fail refused(mut vm, BAD_INDEX)
+    }
+    let from = usize.wrap(off)
+    let to = from + usize.wrap(count).min(all.len() - from)
+    return (text_of_units(all[..from].copy()), text_of_units(all[from..to].copy()), text_of_units(all[to..].copy()))
+}
+
+//@ com/sun/org/apache/xerces/internal/dom/CharacterDataImpl.substringData(II)Ljava/lang/String;
+pub fn substring_data(vm: mut Vm, this: Ref, off: i32, count: i32) -> Ref ! Thrown {
+    let (_, part, _) = try cut(mut vm, this, off, count)
+    return vm.new_text(part)
+}
+
+//@ com/sun/org/apache/xerces/internal/dom/CharacterDataImpl.insertData(ILjava/lang/String;)V
+pub fn insert_data(vm: mut Vm, this: Ref, off: i32, more: Ref) ! Thrown {
+    try replace_data(mut vm, this, off, 0, more)
+}
+
+//@ com/sun/org/apache/xerces/internal/dom/CharacterDataImpl.deleteData(II)V
+pub fn delete_data(vm: mut Vm, this: Ref, off: i32, count: i32) ! Thrown {
+    try replace_data(mut vm, this, off, count, NULL)
+}
+
+//@ com/sun/org/apache/xerces/internal/dom/CharacterDataImpl.replaceData(IILjava/lang/String;)V
+pub fn replace_data(vm: mut Vm, this: Ref, off: i32, count: i32, more: Ref) ! Thrown {
+    let (before, _, after) = try cut(mut vm, this, off, count)
+    let added = try words_of(vm, more)
+    let all = vm.new_text("{before}{added}{after}")
+    vm.put_r(this, VALUE, all)
+}
+
+/// Cuts a text in two. The second part follows this one, which keeps the first.
+//@ com/sun/org/apache/xerces/internal/dom/TextImpl.splitText(I)Lorg/w3c/dom/Text;
+pub fn split_text(vm: mut Vm, this: Ref, off: i32) -> Ref ! Thrown {
+    let (before, _, after) = try cut(mut vm, this, off, 0)
+    let first = vm.new_text(before)
+    let second = vm.new_text(after)
+    vm.put_r(this, VALUE, first)
+    let owner = vm.peek_r(this, OWNER)
+    let class = vm.class_at(this)
+    let made = new_words(mut vm, class, owner, second)
+    let parent = vm.peek_r(this, PARENT)
+    if parent != NULL {
+        let following = vm.peek_r(this, AFTER)
+        link(mut vm, parent, made, following)
+    }
+    return made
+}
+
+/// With the text right before and after it, which is as one with this.
+//@ com/sun/org/apache/xerces/internal/dom/TextImpl.getWholeText()Ljava/lang/String;
+pub fn whole_text(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    var at = this
+    while vm.peek_r(at, BEFORE) != NULL and [TEXT, CDATA].contains(kind(vm, vm.peek_r(at, BEFORE))) {
+        at = vm.peek_r(at, BEFORE)
+    }
+    var parts: List<String> = []
+    while at != NULL and [TEXT, CDATA].contains(kind(vm, at)) {
+        parts.push(try words_of(vm, vm.peek_r(at, VALUE)))
+        at = vm.peek_r(at, AFTER)
+    }
+    return vm.new_text(parts.join(""))
+}
+
+// Documents.
+
+fn root_of(vm: Vm, document: Ref) -> Ref {
+    for c in children(vm, document) {
+        if kind(vm, c) == ELEMENT {
+            return c
+        }
+    }
+    return NULL
+}
+
+//@ com/sun/org/apache/xerces/internal/dom/DocumentImpl.getDocumentElement()Lorg/w3c/dom/Element;
+pub fn document_element(vm: Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    return root_of(vm, this)
+}
+
+//@ com/sun/org/apache/xerces/internal/dom/DocumentImpl.getDoctype()Lorg/w3c/dom/DocumentType;
+pub fn document_type(vm: Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    for c in children(vm, this) {
+        if kind(vm, c) == DOCTYPE {
+            return c
+        }
+    }
+    return NULL
+}
+
+fn check_name(vm: mut Vm, name: Ref) ! Thrown {
+    try vm.not_null(name)
+    if not is_name(try vm.text(name)) {
+        fail refused(mut vm, BAD_NAME)
+    }
+}
+
+// A name with a namespace: what's before its colon needs one, and `xmlns` and `xml` have theirs.
+fn check_name_in(vm: mut Vm, space: Ref, name: Ref) ! Thrown {
+    try check_name(mut vm, name)
+    let text = try vm.text(name)
+    let uri = try words_of(vm, space)
+    let before = if let (first, rest) = text.split_once(":") {
+        if first.is_empty() or not is_name(rest) or rest.contains(":") {
+            fail refused(mut vm, BAD_SPACE)
+        }
+        first.copy()
+    } else {
+        String()
+    }
+    let is_xmlns = before == "xmlns" or text == "xmlns"
+    if (not before.is_empty() and uri.is_empty()) or (before == "xml" and uri != XML_SPACE) or is_xmlns != (uri == XMLNS) {
+        fail refused(mut vm, BAD_SPACE)
+    }
+}
+
+fn new_named(vm: mut Vm, class: i32, owner: Ref, space: Ref, name: Ref, value: Ref) -> Ref ! Thrown {
+    let o = new_node(mut vm, class, owner, name, value)
+    let has_space = not (try words_of(vm, space)).is_empty()
+    vm.put_r(o, SPACE, if has_space { space } else { NULL })
+    vm.put_i(o, AWARE, 1)
+    return o
+}
+
+//@ com/sun/org/apache/xerces/internal/dom/DocumentImpl.createElement(Ljava/lang/String;)Lorg/w3c/dom/Element;
+pub fn create_element(vm: mut Vm, this: Ref, name: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    try check_name(mut vm, name)
+    return new_node(mut vm, XML_ELEMENT, this, name, NULL)
+}
+
+//@ com/sun/org/apache/xerces/internal/dom/DocumentImpl.createElementNS(Ljava/lang/String;Ljava/lang/String;)Lorg/w3c/dom/Element;
+pub fn create_element_in(vm: mut Vm, this: Ref, space: Ref, name: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    try check_name_in(mut vm, space, name)
+    return try new_named(mut vm, XML_ELEMENT, this, space, name, NULL)
+}
+
+//@ com/sun/org/apache/xerces/internal/dom/DocumentImpl.createAttribute(Ljava/lang/String;)Lorg/w3c/dom/Attr;
+pub fn create_attribute(vm: mut Vm, this: Ref, name: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    try check_name(mut vm, name)
+    let empty = vm.new_text("")
+    return new_node(mut vm, XML_ATTR, this, name, empty)
+}
+
+//@ com/sun/org/apache/xerces/internal/dom/DocumentImpl.createAttributeNS(Ljava/lang/String;Ljava/lang/String;)Lorg/w3c/dom/Attr;
+pub fn create_attribute_in(vm: mut Vm, this: Ref, space: Ref, name: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    try check_name_in(mut vm, space, name)
+    let empty = vm.new_text("")
+    return try new_named(mut vm, XML_ATTR, this, space, name, empty)
+}
+
+//@ com/sun/org/apache/xerces/internal/dom/DocumentImpl.createTextNode(Ljava/lang/String;)Lorg/w3c/dom/Text;
+pub fn create_text(vm: mut Vm, this: Ref, words: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    return new_words(mut vm, XML_TEXT, this, words)
+}
+
+//@ com/sun/org/apache/xerces/internal/dom/DocumentImpl.createCDATASection(Ljava/lang/String;)Lorg/w3c/dom/CDATASection;
+pub fn create_cdata(vm: mut Vm, this: Ref, words: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    return new_words(mut vm, XML_CDATA, this, words)
+}
+
+//@ com/sun/org/apache/xerces/internal/dom/DocumentImpl.createComment(Ljava/lang/String;)Lorg/w3c/dom/Comment;
+pub fn create_comment(vm: mut Vm, this: Ref, words: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    return new_words(mut vm, XML_COMMENT, this, words)
+}
+
+//@ com/sun/org/apache/xerces/internal/dom/DocumentImpl.createProcessingInstruction(Ljava/lang/String;Ljava/lang/String;)Lorg/w3c/dom/ProcessingInstruction;
+pub fn create_instruction(vm: mut Vm, this: Ref, target: Ref, words: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    try check_name(mut vm, target)
+    return new_node(mut vm, XML_INSTRUCTION, this, target, words)
+}
+
+//@ com/sun/org/apache/xerces/internal/dom/DocumentImpl.createDocumentFragment()Lorg/w3c/dom/DocumentFragment;
+pub fn create_fragment(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    let name = vm.new_text("#document-fragment")
+    return new_node(mut vm, XML_FRAGMENT, this, name, NULL)
+}
+
+/// A copy of another document's node, for this one.
+//@ com/sun/org/apache/xerces/internal/dom/DocumentImpl.importNode(Lorg/w3c/dom/Node;Z)Lorg/w3c/dom/Node;
+pub fn import_node(vm: mut Vm, this: Ref, node: Ref, deep: bool) -> Ref ! Thrown {
+    try vm.not_null(this)
+    try vm.not_null(node)
+    let what = kind(vm, node)
+    if what == 0 or what == DOCUMENT or what == DOCTYPE {
+        fail refused(mut vm, NOT_SUPPORTED)
+    }
+    return copy_of(mut vm, node, this, deep)
+}
+
+/// Another document's node itself, taken out of that one.
+//@ com/sun/org/apache/xerces/internal/dom/DocumentImpl.adoptNode(Lorg/w3c/dom/Node;)Lorg/w3c/dom/Node;
+pub fn adopt_node(vm: mut Vm, this: Ref, node: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    try vm.not_null(node)
+    let what = kind(vm, node)
+    if what == 0 or what == DOCUMENT or what == DOCTYPE {
+        fail refused(mut vm, NOT_SUPPORTED)
+    }
+    let parent = vm.peek_r(node, PARENT)
+    if what == ATTRIBUTE and parent != NULL {
+        take_attribute(mut vm, parent, node)
+    } else {
+        unlink(mut vm, node)
+    }
+    var at = node
+    while at != NULL {
+        vm.put_r(at, OWNER, this)
+        for a in attributes_of(vm, at) {
+            vm.put_r(a, OWNER, this)
+        }
+        at = next_below(vm, node, at)
+    }
+    return node
+}
+
+/// Only a document's type can say which attribute is an ID, and what it says isn't read. Without one nothing is found,
+/// in Java neither.
+//@ com/sun/org/apache/xerces/internal/dom/DocumentImpl.getElementById(Ljava/lang/String;)Lorg/w3c/dom/Element;
+pub fn by_id(vm: Vm, this: Ref, _id: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    return NULL
+}
+
+//@ com/sun/org/apache/xerces/internal/dom/DocumentImpl.getXmlVersion()Ljava/lang/String;
+pub fn xml_version(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let version = try vm.get_r(this, HAS)
+    return if version == NULL { vm.new_text("1.0") } else { version }
+}
+
+//@ com/sun/org/apache/xerces/internal/dom/DocumentImpl.getXmlEncoding()Ljava/lang/String;
+pub fn xml_encoding(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, SEEN)
+}
+
+//@ com/sun/org/apache/xerces/internal/dom/DocumentImpl.getXmlStandalone()Z
+pub fn xml_alone(vm: Vm, this: Ref) -> bool ! Thrown {
+    return (try vm.get_i(this, ALONE)) != 0
+}
+
+//@ com/sun/org/apache/xerces/internal/dom/DocumentImpl.setXmlStandalone(Z)V
+pub fn set_xml_alone(vm: mut Vm, this: Ref, on: bool) ! Thrown {
+    try vm.set_i(this, ALONE, if on { 1 } else { 0 })
+}
+
+//@ com/sun/org/apache/xerces/internal/dom/DocumentTypeImpl.getPublicId()Ljava/lang/String;
+pub fn type_public(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, HAS)
+}
+
+//@ com/sun/org/apache/xerces/internal/dom/DocumentTypeImpl.getSystemId()Ljava/lang/String;
+pub fn type_system(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, SEEN)
+}
+
+//@ com/sun/org/apache/xerces/internal/dom/DocumentTypeImpl.getInternalSubset()Ljava/lang/String;
+pub fn type_inside(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, INSIDE)
+}
+
+//@ com/sun/org/apache/xerces/internal/dom/DocumentImpl.getImplementation()Lorg/w3c/dom/DOMImplementation;
+pub fn implementation(vm: mut Vm, _this: Ref) -> Ref {
+    return vm.single(XML_IMPLEMENTATION)
+}
+
+//@ com/sun/org/apache/xerces/internal/dom/DOMImplementationImpl.createDocumentType(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)Lorg/w3c/dom/DocumentType;
+pub fn create_type(vm: mut Vm, _this: Ref, name: Ref, public_id: Ref, system_id: Ref) -> Ref ! Thrown {
+    try check_name(mut vm, name)
+    let made = new_node(mut vm, XML_DOCTYPE, NULL, name, NULL)
+    vm.put_r(made, HAS, public_id)
+    vm.put_r(made, SEEN, system_id)
+    return made
+}
+
+//@ com/sun/org/apache/xerces/internal/dom/DOMImplementationImpl.createDocument(Ljava/lang/String;Ljava/lang/String;Lorg/w3c/dom/DocumentType;)Lorg/w3c/dom/Document;
+pub fn create_document(vm: mut Vm, _this: Ref, space: Ref, name: Ref, of: Ref) -> Ref ! Thrown {
+    let made = new_document(mut vm)
+    if of != NULL {
+        if kind(vm, of) != DOCTYPE or vm.peek_r(of, OWNER) != NULL {
+            fail refused(mut vm, OTHER_DOCUMENT)
+        }
+        _ = try append_child(mut vm, made, of)
+    }
+    if name != NULL {
+        let root = try create_element_in(mut vm, made, space, name)
+        _ = try append_child(mut vm, made, root)
+    }
+    return made
+}

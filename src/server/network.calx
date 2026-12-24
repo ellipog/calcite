@@ -36,7 +36,7 @@ import nbt.path.{NbtPath, PathFailure, compare_nbt, parse as parse_path, too_dee
 import nbt.pretty.{pretty, pretty_plain as pretty_plain_nbt}
 import nbt.tag.{Accounter, Tag, flight_duration, merge_compound, read_any}
 import server.game_tests.{GameTests, NONE, TestBatch, TestBlock, TestDef, TestGrid, TestRun, environment_name, rotated, start_corner, structure_box, structure_pos, test_def, turned_about}
-import protocol.chat.{ChatSession, ChatTypeBound, ClientboundDisguisedChat, ClientboundPlayerChat, FilterMask, MessageSignature, PackedSignature, ServerboundChat, ServerboundChatCommandSigned, SignedBody}
+import protocol.chat.{ChatSession, ChatTypeBound, ClientboundDeleteChat, ClientboundDisguisedChat, ClientboundPlayerChat, FilterMask, MessageSignature, PackedSignature, SIGNATURE_BYTES, ServerboundChat, ServerboundChatCommandSigned, SignedBody}
 import protocol.codec.{Decoder, Encoder, frame_packet_for, preframe_body, preframe_compressed, preframe_plain, preframe_plain_into}
 import protocol.compression.{DeflatedTail, compress_spliced, deflate_tail}
 import protocol.frame.{MAX_FRAME}
@@ -17434,6 +17434,10 @@ impl Network {
         } else {
             self.read_before_pause()
         }
+        // The saver takes it all at once, so that it finds the base after the files and writes them while
+        // the journal goes on (CAL-3049).
+        let held = not flush and self.journal_every > 0 and not (if let s = self.saving { s.is_held() } else { true })
+        if held { self.hold_saves() }
         self.save_players()
         self.rpc_notify("server/saving", none)
         var complete = true
@@ -17464,6 +17468,7 @@ impl Network {
             self.journal_now()
         }
         self.journal_base(complete)
+        if held { self.release_saves() }
         // A replay, which writes nothing, gives the answer the recording had (CAL-3007).
         let worked = if flush { self.saved_synced() } else { self.journal_takes(force) }
         let saved = self.link.flushed(worked)
@@ -45244,6 +45249,9 @@ impl Network {
         if self.living_facts == none { return LiveAnswer.Later }
         self.give_back_draws(draws)
         self.loading_for_plugin = true
+        if not act.earlier.is_empty() {
+            if let owner = self.plugin_at(act.plugin) { for change in act.earlier { self.player_change(owner, change) } }
+        }
         for order in orders {
             let d = self.plugin_world_slot(order.world) else continue
             self.plugin_entity_order(d, order)
@@ -45920,6 +45928,28 @@ impl Network {
                 }
             },
             "remove_pack" => self.send(mut con, ClientboundResourcePackPop { pack: uuid_field(m, "id") }, State.Play),
+            // A message as a player's own, which says who it's from, and to whom, as its type has it.
+            "show_chat" => {
+                let kind = text_field(m, "type") ?? String("chat")
+                if let id = self.chat_type_id(kind.trim_prefix("minecraft:")) {
+                    let to = if m.contains("target") { some(component_field(m, "target")) } else { none }
+                    let bound = ChatTypeBound { chat_type: id, name: component_field(m, "name"), target_name: to }
+                    self.send(mut con, ClientboundDisguisedChat { message: component_field(m, "text"), chat_type: bound }, State.Play)
+                } else { answer = LiveAnswer.Refused(STATUS_BAD_ARGUMENT, "no chat type {kind}") }
+            },
+            "delete_chat" => {
+                let bytes = if m.contains("signature") { if let Tag.ByteArray(b) = m["signature"] { b.map(|v| u8.wrap(v)) } else { List<u8>() } } else { List<u8>() }
+                if bytes.len() != SIGNATURE_BYTES { answer = LiveAnswer.Refused(STATUS_BAD_ARGUMENT, "a signature is of {SIGNATURE_BYTES} bytes") }
+                else { self.send(mut con, ClientboundDeleteChat { signature: PackedSignature { id: -1, full: some(MessageSignature { bytes: bytes }) } }, State.Play) }
+            },
+            // A dialog by its ID or whole, or with neither, the one they have open is closed.
+            "show_dialog" => {
+                con.virtual_dialog = none
+                if m.contains("dialog") {
+                    let holder = dialog_holder(m["dialog"], self.world.registries)
+                    self.send(mut con, ClientboundShowDialog { dialog: holder }, State.Play)
+                } else { self.send(mut con, ClientboundClearDialog {}, State.Play) }
+            },
             _ => answer = LiveAnswer.Refused(STATUS_BAD_ARGUMENT, "no act {what}"),
         }
         self.put_conn(slot, con)
@@ -46132,6 +46162,7 @@ impl Network {
                     con.hiding = some(h)
                 }
             }
+            self.sync_fast_send_slot(slot)
         }
         if on { self.kept_away.unseen.remove(who) } else { self.kept_away.unseen.insert(who) }
         for n in 0..slots.len() {
@@ -46318,6 +46349,8 @@ impl Network {
                     other.hiding = some(o)
                 }
             }
+            // The tab list's news of them goes to everyone next, past what's hidden where this isn't told.
+            self.sync_fast_send_slot(slot)
         }
         con.hiding = some(h)
         self.hiding_due = true
@@ -46430,6 +46463,13 @@ impl Network {
             // Whether plugins listen to what an explosion does, so one of a plugin's waits.
             let is_heard = self.hooks.has(EVENT_EXPLOSION) or self.hooks.has(EVENT_EXPLOSION_BLOCKS) or self.hooks.has(EVENT_ENTITY_DAMAGE)
             return LiveAnswer.Done(Tag.Byte(if is_heard { 1 } else { 0 }))
+        }
+        if what == "get_ready" {
+            // Whether what a call did to players can be done in the middle of it: not where a plugin
+            // would hear of it, and not outside the tick and commands, where it needs a frame of its own.
+            let is_heard = self.hooks.has(EVENT_PLAYER_TELEPORT) or self.hooks.has(EVENT_PLAYER_CHANGE_WORLD) or self.hooks.has(EVENT_CONTAINER_CLOSE)
+            let is_ready = not is_heard and not self.loading_for_plugin and self.dry == none and self.pass_allowed() and (self.in_tick_now() or self.in_task_now())
+            return LiveAnswer.Done(Tag.Byte(if is_ready { 1 } else { 0 }))
         }
         if what == "get_saved" {
             let Tag.Compound(m) = with else return LiveAnswer.Refused(STATUS_BAD_ARGUMENT, "not a compound")
@@ -46917,6 +46957,11 @@ impl Network {
         if self.connections[slot]!.value!.player.waiting_for_respawn { return }
         let d = self.plugin_world_slot(to.world) else return
         if let err(_) = self.perform_teleport(slot, d, to.x, to.y, to.z, 0, to.yaw, to.pitch, none, false, true, cause: TELEPORT_CAUSE_PLUGIN, charge: charge, plugin: plugin) { return }
+    }
+
+    fn plugin_at(self, id: String) -> usize? {
+        let driver = self.driver.value else return none
+        return driver.host.plugins.position(|p| p.manifest.id == id)
     }
 
     fn plugin_named(self, owner: usize) -> String {
@@ -128821,6 +128866,7 @@ impl Network {
     // waited 100 ticks, as for chunks a narrower view doesn't load here, reads anyway, which is
     // logged, well before the 15 seconds a client's keep-alive has.
     fn release_carried(mut self, now: u64) {
+        var is_released = false
         for slot in 0..self.connections.len() {
             // Most connections carry nothing: look before taking one out, which copies it.
             var waiting = false
@@ -128853,6 +128899,7 @@ impl Network {
                     }
                     con.carried.loading = false
                     con.held = false
+                    is_released = true
                     if not self.decode(mut con, now) {
                         self.close(mut con)
                     }
@@ -128863,6 +128910,9 @@ impl Network {
             }
             self.put_conn(slot, con)
         }
+        // Their commands and what they said run before the tick, as they do wherever a player's
+        // packets are read, not once somebody's next packet comes (CAL-2835).
+        if is_released { self.run_queued() }
     }
 
     // `processQueuedPackets`, as `processPacketsAndTick` starts each tick with it: the
@@ -132444,9 +132494,9 @@ impl Network {
     }
 
     // The ID of the chat type `name` in the `chat_type` registry, where the world has it.
-    fn chat_type_id(self, name: str) -> i32? {
+    fn chat_type_id(self, name: String) -> i32? {
         if let shared = self.world.registries {
-            match synced_id(shared.value, String("chat_type"), String(name)) {
+            match synced_id(shared.value, String("chat_type"), name) {
                 ok(id) => return some(id),
                 err(_) => return none,
             }
@@ -132633,7 +132683,7 @@ impl Network {
     // source's, to every player, as `broadcastChatMessage` sends it with the chat type `kind`, and
     // logged, giving 1 (CAL-165).
     fn broadcast_command(mut self, source: Source, kind: str, argument: str, m: Message, signed: List<(String, ChatMessage)>) -> i32 ! Failure {
-        let chat_type = self.chat_type_id(kind) else return 1
+        let chat_type = self.chat_type_id(String(kind)) else return 1
         let out = try self.resolved(source, argument, m, signed)
         let bound = ChatTypeBound { chat_type: chat_type, name: self.chat_sender(source), target_name: none }
         let said = Said.All(bound)
