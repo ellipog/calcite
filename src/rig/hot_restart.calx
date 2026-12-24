@@ -51,6 +51,12 @@ import auth.profile.{GameProfile}
 import plugin.wasm_sidecar.{locate}
 import java.uuid.{Uuid}
 import nbt.tag.{Accounter, Tag}
+import protocol.ids.{DATA_VERSION}
+import server.i18n.{Locale, log_rescue_progress, log_rescue_putting_back}
+import server.log.{Entry}
+import storage.region.{Compression}
+import storage.regions.{RegionStorage, encode_tag}
+import storage.rescue.{Journal, JournalSetup, rescue_folder, spatial_key}
 import pack.resources.{KnownPack}
 import protocol.chat.{ChatSession, ClientboundPlayerChat, LastSeenUpdate, MessageSignature, ServerboundChat, ServerboundChatCommand, ServerboundChatSessionUpdate}
 import protocol.codec.{Codec}
@@ -72,7 +78,7 @@ import std.bytes.{base64, hex}
 import std.cli.{cli}
 import std.crypto.{RsaKey, X25519Key, random_bytes}
 import std.env.{os, variable}
-import std.fs.{Kind, absolute, append_text, copy, exists, make_dir_all, metadata, read, read_text, remove_dir_all, rename, set_mode, walk, write, write_text}
+import std.fs.{Kind, absolute, append_text, copy, copy_dir_all, exists, make_dir_all, metadata, read, read_text, remove_dir_all, rename, set_mode, walk, write, write_text}
 import std.hash.{Algorithm, sha256}
 import std.http.server.{Response, Server}
 import std.net.{Conn, Event, Net}
@@ -90,7 +96,7 @@ import storage.world.{read_gzipped}
 import storage.check.{check_world}
 import test.support.plugin_fixture.{build_plugin}
 import world.digging.{START_DESTROY_BLOCK, STOP_DESTROY_BLOCK}
-import world.pos.{BlockPos}
+import world.pos.{BlockPos, ChunkPos}
 import std.process.{exit}
 
 // The check's ports, from `HOT_RESTART_PORT`, 25645 where it isn't set, so two checks on one
@@ -4750,6 +4756,9 @@ fn stop_hang_server(program: String, discovery: String, dir: String, older: Stri
     // Slow as it starts but going on, with a stop typed: it finishes starting and runs the stop.
     slow_start_stops(program.copy(), discovery.copy(), dir.copy())
 
+    // The same while a large rescue journal is put back.
+    slow_recovery_stops(program.copy(), discovery.copy(), dir.copy())
+
     // A `stop` typed as a restart's new process warms, at one tick a second so it waits for the
     // next tick as the new process says it's warm: the stop runs, and the restart doesn't.
     var w = Check { net: Net.new()!, slow_net: Net.new()!, port: crash_port(), server: start_crash_hot_server(program.copy(), world.copy(), discovery.copy()), start: unsafe { Instant.now() } }
@@ -4908,6 +4917,188 @@ fn slow_start_stops(program: String, discovery: String, dir: String) {
         s.abort("the start was done {after} ms after `stop` was typed, not slow enough to pass the hang guard's 4 seconds")
     }
     println("stop during a hang: a start still going on {after} ms after `stop` was typed finished, ran the stop and the supervisor ended with status 0")
+}
+
+// The chunks, and as many entity chunks, in the journal `slow_recovery_stops` writes, and where they
+// are: far from any the server has open.
+const JOURNALED: i32 = 12000
+
+// Whether the chunk `i` has entities in that journal. The rest have none left, and each of those is
+// synced by itself, which is what takes long.
+fn journaled_entities(i: i32) -> bool { return i % 4 == 0 }
+
+fn journaled_at(i: i32) -> ChunkPos { return ChunkPos { x: 3200 + i % 160, z: 3200 + i / 160 } }
+
+// A compound with `i` in it, and 4 KB that don't compress, for the chunk `i`, or its entities.
+fn journaled(i: i32, entities: bool, seed: mut u64) -> List<u8> {
+    let pos = journaled_at(i)
+    var m = JavaHashMap<String, Tag>()
+    m.insert(String("DataVersion"), Tag.Int(DATA_VERSION))
+    m.insert(String("n"), Tag.Int(i))
+    if entities {
+        let spot: List<i32> = [pos.x, pos.z]
+        m.insert(String("Position"), Tag.IntArray(spot))
+        m.insert(String("Entities"), Tag.List([]))
+    } else {
+        m.insert(String("xPos"), Tag.Int(pos.x))
+        m.insert(String("zPos"), Tag.Int(pos.z))
+        m.insert(String("LastUpdate"), Tag.Long(200))
+    }
+    var noise = List<i64>()
+    for _ in 0..512 {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+        noise.push(i64.wrap(seed ^ (seed >> 29)))
+    }
+    m.insert(String("noise"), Tag.LongArray(noise))
+    return encode_tag(Tag.Compound(m), Compression.Deflate)
+}
+
+// Starts the server `program` in `world` as `start_crash_server` does, on one CPU.
+fn start_on_one_cpu(program: String, world: String, discovery: String) -> Child {
+    return match Command.new(String("taskset")).args(["-c", "0", program.copy(), "-Dminecraft.api.discovery.host={discovery}", "--crash-test", "files"]).dir(world.copy()).stdin(Stdio.Pipe).stdout(Stdio.Pipe).stderr(Stdio.Stdout).own_group().spawn() {
+        ok(c) => c,
+        err(why) => die("hot_restart: starting the crash guard's server on one CPU: {why}"),
+    }
+}
+
+// What a server says and does while it puts a large rescue journal back (CAL-3290):
+//
+// - Crashed with Gina in play and 1024 changed chunks not saved yet: the new server says how many it puts back, on the
+//   console the supervisor started with, and Gina's back in play.
+// - A journal that takes longer than the hang guard's 4 seconds, on one CPU, with a stop typed as it's put back: it
+//   says how far it is, finishes, runs the stop and ends with status 0, and every chunk is in the world.
+// - The same journal, with another after it that's a pipe no one writes, and a stop typed: the hang guard ends it.
+fn slow_recovery_stops(program: String, discovery: String, dir: String) {
+    if os() != "linux" {
+        println("stop during a hang: a slow recovery with a stop typed is checked on Linux only")
+        return
+    }
+    let world = path.join(dir.copy(), "world-slow-recovery")
+    prepare(world.copy(), Props { port: crash_port() })
+    crash_settings(world.copy(), "crash-loop-limit=10\ncrash-hang-seconds=4\n")
+    var k = Check { net: Net.new()!, slow_net: Net.new()!, port: crash_port(), server: start_crash_server(program.copy(), world.copy(), discovery.copy()), start: unsafe { Instant.now() } }
+    k.expect("Done (")
+    let gina = k.connect("Gina", false)
+    k.expect("Gina joined the game")
+    for x in [1600, 1856] {
+        for z in [1600, 1856] {
+            k.enter("forceload add {x} {z} {x + 255} {z + 255}")
+        }
+    }
+    let asked = k.now()
+    while k.count("to be force loaded") < 4 {
+        if k.now() - asked >= WAIT_MS { k.abort(String("the 4 forceload commands weren't all run")) }
+        k.pump(20)
+    }
+    // A layer of each chunk changed, as the journal has only what's changed, 32768 blocks at most each time.
+    for x in [1600, 1856] {
+        for z in [1600, 1728, 1856, 1984] {
+            k.enter("fill {x} -50 {z} {x + 255} -50 {z + 127} minecraft:stone")
+        }
+    }
+    let filling = k.now()
+    while k.count("Successfully filled 32768 block") < 8 {
+        if k.now() - filling >= WAIT_MS {
+            k.abort(String("the 8 fill commands weren't all run"))
+        }
+        k.pump(20)
+    }
+    // The journal is written each 5 ticks.
+    k.pump(3000)
+    let logins = k.players[gina].logins.len()
+    let from = k.lines.len()
+    put(path.join(world.copy(), "crash-test-now.txt"), String("abort\n"))
+    k.expect_since(from, "Starting the server again")
+    k.expect_since(from, "Putting the world back from the rescue journal: chunks: ")
+    k.expect_since(from, "Done (")
+    let began = k.now()
+    while k.players[gina].logins.len() <= logins or not k.players[gina].placed {
+        if k.now() - began >= WAIT_MS { k.abort(String("Gina wasn't back in play after the recovery")) }
+        k.pump(20)
+    }
+    k.pump(1500)
+    k.all_in("after the recovery")
+    k.enter(String("stop"))
+    let first = k.server.wait_timeout(WAIT_MS) ?? k.abort("the server didn't stop after a recovery")
+    if not first.success() { k.abort("the server ended with {first} after a recovery") }
+
+    let level = path.join(world.copy(), "world")
+    let rescue = rescue_folder(world.copy(), String("world"))
+    var said = List<Entry>()
+    var journal = Journal.open(JournalSetup { folder: rescue.copy(), level: String("world"), max_bytes: 4000000000, id: String("0011"), started_ms: 5, prefix: String("journal"), merge_from: 0 }, level.copy(), mut said)
+    let folders = ["dimensions/minecraft/overworld/region", "dimensions/minecraft/overworld/entities"]
+    var seed: u64 = 1
+    for i in 0..JOURNALED {
+        let tick = u64.wrap(i) + 1
+        journal.add(tick, [(spatial_key(String(folders[0]), journaled_at(i)), tick, journaled(i, false, mut seed)), (spatial_key(String(folders[1]), journaled_at(i)), tick, if journaled_entities(i) { journaled(i, true, mut seed) } else { List<u8>() })], mut said)
+    }
+    journal.close()
+    if not said.is_empty() { die("hot_restart: writing a large journal: {said}") }
+    let stuck = path.join(dir.copy(), "world-stuck-recovery")
+    if exists(stuck.copy()) {
+        if let err(why) = remove_dir_all(stuck.copy()) { die("hot_restart: removing {stuck}: {why}") }
+    }
+    if let err(why) = copy_dir_all(world.copy(), stuck.copy()) { die("hot_restart: copying {world}: {why}") }
+
+    var s = Check { net: Net.new()!, slow_net: Net.new()!, port: crash_port(), server: start_on_one_cpu(program.copy(), world.copy(), discovery.copy()), start: unsafe { Instant.now() } }
+    // Typed as soon as the supervisor runs, so most of the recovery comes after it.
+    s.pump(500)
+    s.enter(String("stop"))
+    let typed = s.now()
+    var done_after: u64? = none
+    while not s.server.ended() {
+        if done_after == none and s.count("Done (") > 0 { done_after = some(s.now() - typed) }
+        if s.now() - typed >= WAIT_MS * 3 { s.abort(String("a slow recovery didn't end after `stop` was typed during it")) }
+        s.pump(20)
+    }
+    s.pump(200)
+    let status = s.server.wait_timeout(5000) ?? s.abort("the supervisor's status after `stop` was typed during a slow recovery")
+    if s.count("and `stop` was typed, so it's killed") > 0 { s.abort(String("the hang guard killed a recovery that was going on")) }
+    if not status.success() { s.abort("the supervisor ended with {status} after `stop` was typed during a slow recovery, not status 0") }
+    let after = done_after ?? s.abort("the slow recovery never came to an end before it stopped")
+    if after < 8000 { s.abort("the recovery was done {after} ms after `stop` was typed, not slow enough to pass the hang guard's 4 seconds") }
+    let how_many = log_rescue_putting_back(Locale.En, usize.wrap(JOURNALED), usize.wrap(JOURNALED))
+    if s.lines.count(|l| l.contains(how_many)) != 1 { s.abort(String("the slow recovery didn't say once how many chunks it puts back")) }
+    var far: usize = 0
+    for step in 1usize..5 {
+        for percent in 0usize..101 {
+            let line = log_rescue_progress(Locale.En, step, percent)
+            far += s.lines.count(|l| l.contains(line))
+        }
+    }
+    if far == 0 { s.abort(String("the slow recovery never said how far it was")) }
+    for folder in folders {
+        var store = RegionStorage.new("{level}/{folder}", false)
+        for i in 0..JOURNALED {
+            if folder == folders[1] and not journaled_entities(i) {
+                if store.read(journaled_at(i), mut said)! != none {
+                    die("hot_restart: {folder}: the chunk {i} still has entities")
+                }
+                continue
+            }
+            let Tag.Compound(m) = store.read(journaled_at(i), mut said)!! else die("hot_restart: {folder}: the chunk {i} isn't a compound")
+            if m["n"] != Tag.Int(i) { die("hot_restart: {folder}: the chunk {i} is {m["n"]}") }
+        }
+        store.close()!
+    }
+    println("stop during a hang: a recovery still going on {after} ms after `stop` was typed said {far} times how far it was, put {JOURNALED * 2} records back, ran the stop and the supervisor ended with status 0")
+
+    let pipe = path.join(rescue_folder(stuck.copy(), String("world")), "entities-stuck-99999.bin")
+    let made = match Command.new(String("mkfifo")).args([pipe.copy()]).spawn() {
+        ok(p) => {
+            var running = p
+            running.wait()
+        },
+        err(why) => die("hot_restart: making a journal a pipe: {why}"),
+    }
+    if not made.status.success() { die("hot_restart: making a journal a pipe: {made.status}") }
+    var h = Check { net: Net.new()!, slow_net: Net.new()!, port: crash_port(), server: start_crash_server(program, stuck.copy(), discovery), start: unsafe { Instant.now() } }
+    h.pump(2000)
+    typed_stop_ends(mut h, stuck.copy(), 0, reports(stuck.copy()), "while its recovery was stuck")
+    if h.count("Done (") > 0 { h.abort(String("the server started with a journal that's a pipe no one writes")) }
+    for gone in [world, stuck] {
+        if let err(why) = remove_dir_all(gone.copy()) { die("hot_restart: removing {gone}: {why}") }
+    }
 }
 
 // `start_crash_server`'s server with the hot restart check's directives on too.
