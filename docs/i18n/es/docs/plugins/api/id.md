@@ -107,7 +107,7 @@ Los ID de un registro, también los de un paquete de datos o un plugin, o los de
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 524 | 1.24 | region, global, worldgen, net, storage, server, live | ninguna | `core` | independiente de la versión del protocolo |
+| 524 | 1.25 | region, global, worldgen, net, storage, server, live | ninguna | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_registry_names(uint64_t ctx, const uint8_t* registry_ptr, size_t registry_len, uint32_t tags, uint8_t* out_ptr, size_t out_cap);
@@ -126,7 +126,7 @@ Las entradas de una etiqueta, tal como la definen ahora los paquetes de datos. `
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 539 | 1.24 | region, global, worldgen, net, storage, server, live | ninguna | `core` | independiente de la versión del protocolo |
+| 539 | 1.25 | region, global, worldgen, net, storage, server, live | ninguna | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_tag_entries(uint64_t ctx, const uint8_t* registry_ptr, size_t registry_len, const uint8_t* tag_ptr, size_t tag_len, uint8_t* out_ptr, size_t out_cap);
@@ -145,7 +145,7 @@ Una entrada de un registro que definen los paquetes de datos, como un encantamie
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 549 | 1.24 | region, global, worldgen, net, storage, server, live | ninguna | `core` | independiente de la versión del protocolo |
+| 549 | 1.25 | region, global, worldgen, net, storage, server, live | ninguna | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_registry_read(uint64_t ctx, const uint8_t* registry_ptr, size_t registry_len, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap);
@@ -164,7 +164,7 @@ Todos los bloques con sus estados y las propiedades de estos, para leerlos una v
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 580 | 1.24 | region, global, worldgen, net, storage, server, live | ninguna | `core` | independiente de la versión del protocolo |
+| 580 | 1.25 | region, global, worldgen, net, storage, server, live | ninguna | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_block_table(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
@@ -178,7 +178,7 @@ Cómo es cada estado de bloque, esté donde esté, para leerlo una vez.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 581 | 1.24 | region, global, worldgen, net, storage, server, live | ninguna | `core` | independiente de la versión del protocolo |
+| 581 | 1.25 | region, global, worldgen, net, storage, server, live | ninguna | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_block_facts(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);

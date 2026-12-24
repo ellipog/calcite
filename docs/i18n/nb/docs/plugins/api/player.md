@@ -1222,7 +1222,7 @@ Alle med lagrede data på denne serveren, pålogget eller ikke. Kallet leser nav
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 514 | 1.24 | server | ingen | `core` | versjonsuavhengig |
+| 514 | 1.25 | server | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_players_known(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
@@ -1236,7 +1236,7 @@ Hvor langt en spiller har kommet med en advancement, etter det dette kallet har 
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 520 | 1.24 | server | ingen | `core` | versjonsuavhengig |
+| 520 | 1.25 | server | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_player_advancement_read(uint64_t ctx, uint64_t player, const uint8_t* id_ptr, size_t id_len, uint8_t* out_ptr, size_t out_cap);
@@ -1255,7 +1255,7 @@ Gir en spiller ett kriterium i en advancement, eller tar det tilbake. Det siste 
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 521 | 1.24 | server | `world_write` | `core` | versjonsuavhengig |
+| 521 | 1.25 | server | `world_write` | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_player_advancement_change(uint64_t ctx, uint64_t player, const uint8_t* id_ptr, size_t id_len, const uint8_t* criterion_ptr, size_t criterion_len, uint32_t grant, uint32_t* out);
@@ -1276,7 +1276,7 @@ Får en spiller til å holde en annen plass på hurtiglinjen.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 534 | 1.24 | server | `world_write` | `core` | versjonsuavhengig |
+| 534 | 1.25 | server | `world_write` | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_player_select_slot(uint64_t ctx, uint64_t player, int32_t slot);
@@ -1295,7 +1295,7 @@ Hvor lenge en spiller må vente før en gruppe gjenstander kan brukes igjen.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 535 | 1.24 | server | ingen | `core` | versjonsuavhengig |
+| 535 | 1.25 | server | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_player_cooldown(uint64_t ctx, uint64_t player, const uint8_t* group_ptr, size_t group_len);
@@ -1314,7 +1314,7 @@ Setter hvor lenge en spiller må vente før en gruppe gjenstander kan brukes igj
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 536 | 1.24 | server | `world_write` | `core` | versjonsuavhengig |
+| 536 | 1.25 | server | `world_write` | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_player_set_cooldown(uint64_t ctx, uint64_t player, const uint8_t* group_ptr, size_t group_len, int32_t ticks);
@@ -1334,7 +1334,7 @@ Oppskriftene i oppskriftsboka til en spiller.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 546 | 1.24 | server | ingen | `core` | versjonsuavhengig |
+| 546 | 1.25 | server | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_recipe_book_read(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
@@ -1352,7 +1352,7 @@ Legger oppskrifter i oppskriftsboka til en spiller, eller tar dem ut av den. ID-
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 547 | 1.24 | server | `world_write` | `core` | versjonsuavhengig |
+| 547 | 1.25 | server | `world_write` | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_recipe_book_change(uint64_t ctx, uint64_t player, const uint8_t* recipes_ptr, size_t recipes_len, uint32_t learn, int32_t* out);

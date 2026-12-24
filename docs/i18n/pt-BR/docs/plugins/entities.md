@@ -124,7 +124,7 @@ import calcite.attrs.{command, plugin}
 import calcite.kit.{Source, Text, from_bytes, to_bytes}
 import std.nbt.{Tag}
 
-@plugin(id: "strike", name: "Strike", version: "0.1.0", api: "1.24")
+@plugin(id: "strike", name: "Strike", version: "0.1.0", api: "1.25")
 pub struct StrikePlugin {
     strike: Strike
 }

@@ -162,7 +162,7 @@ Says how big the disk is that a file or folder is on, and how much of it is free
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 611 | 1.24 | region, global, net, server, live | `data_folder` | `data_folder` | version-resilient |
+| 611 | 1.25 | region, global, net, server, live | `data_folder` | `data_folder` | version-resilient |
 
 ```c
 int32_t calcite_v1_data_folder_space(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, uint8_t* out_ptr, size_t out_cap);
@@ -180,7 +180,7 @@ Sets when a file or folder was last changed, without changing what it holds. The
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 612 | 1.24 | region, global, net, server, live | `data_folder` | `data_folder` | version-resilient |
+| 612 | 1.25 | region, global, net, server, live | `data_folder` | `data_folder` | version-resilient |
 
 ```c
 int32_t calcite_v1_data_folder_set_modified(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, int64_t modified);
@@ -199,7 +199,7 @@ Says whether a path in the server's world folder is a file or a folder, its size
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 680 | 1.24 | region, global, net, server, live | `data_folder` | `data_folder` | version-resilient |
+| 680 | 1.25 | region, global, net, server, live | `data_folder` | `data_folder` | version-resilient |
 
 ```c
 int32_t calcite_v1_world_folder_stat(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, uint8_t* out_ptr, size_t out_cap);
@@ -217,7 +217,7 @@ Lists the names in a folder of the server's world folder, sorted by their bytes,
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 681 | 1.24 | region, global, net, server, live | `data_folder` | `data_folder` | version-resilient |
+| 681 | 1.25 | region, global, net, server, live | `data_folder` | `data_folder` | version-resilient |
 
 ```c
 int32_t calcite_v1_world_folder_list(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, uint8_t* out_ptr, size_t out_cap);

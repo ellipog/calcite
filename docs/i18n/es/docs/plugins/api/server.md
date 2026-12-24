@@ -192,7 +192,7 @@ El marcador del mundo tal como está ahora, sin lo que esta llamada ha pedido ca
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 508 | 1.24 | server | ninguna | `core` | independiente de la versión del protocolo |
+| 508 | 1.25 | server | ninguna | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_scoreboard_read(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
@@ -206,7 +206,7 @@ Cambia el marcador del mundo al terminar la llamada, en el orden dado, como hace
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 509 | 1.24 | global, server, live | `world_write` | `core` | independiente de la versión del protocolo |
+| 509 | 1.25 | global, server, live | `world_write` | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_scoreboard_change(uint64_t ctx, const uint8_t* changes_ptr, size_t changes_len);
@@ -224,7 +224,7 @@ Una de las listas que dicen quién puede entrar y qué puede hacer, sin lo que e
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 510 | 1.24 | region, global, net, server, live | `moderation` | `core` | independiente de la versión del protocolo |
+| 510 | 1.25 | region, global, net, server, live | `moderation` | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_access_read(uint64_t ctx, uint32_t list, uint8_t* out_ptr, size_t out_cap);
@@ -242,7 +242,7 @@ Cambia una de esas listas al terminar la llamada y la guarda. No se avisa a nadi
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 511 | 1.24 | global, server, live | `moderation` | `core` | independiente de la versión del protocolo |
+| 511 | 1.25 | global, server, live | `moderation` | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_access_change(uint64_t ctx, uint32_t list, const uint8_t* entry_ptr, size_t entry_len, uint32_t add);
@@ -262,7 +262,7 @@ Los ajustes con los que funciona el servidor ahora, por sus nombres en `server.p
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 512 | 1.24 | region, global, net, server, live | ninguna | `core` | independiente de la versión del protocolo |
+| 512 | 1.25 | region, global, net, server, live | ninguna | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_server_settings(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
@@ -276,7 +276,7 @@ Cambia un ajuste y lo que hace al terminar la llamada, y lo escribe en `server.p
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 513 | 1.24 | global, server, live | `console` | `core` | independiente de la versión del protocolo |
+| 513 | 1.25 | global, server, live | `console` | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_server_set_setting(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* value_ptr, size_t value_len);
@@ -295,7 +295,7 @@ El número que el juego da al formato de sus datos guardados, que sube con cada 
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 515 | 1.24 | region, global, worldgen, net, storage, server, live | ninguna | `core` | independiente de la versión del protocolo |
+| 515 | 1.25 | region, global, worldgen, net, storage, server, live | ninguna | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_server_data_version(uint64_t ctx, int32_t* out);
@@ -309,7 +309,7 @@ Los paquetes de datos que ha encontrado el servidor y cuáles están activados, 
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 641 | 1.24 | region, global, net, server, live | ninguna | `core` | independiente de la versión del protocolo |
+| 641 | 1.25 | region, global, net, server, live | ninguna | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_server_data_packs(uint64_t ctx, uint32_t refresh, uint8_t* out_ptr, size_t out_cap);
@@ -327,7 +327,7 @@ El nombre de la zona horaria de la máquina del servidor en la base de datos tz,
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 670 | 1.24 | region, global, worldgen, net, storage, server, live | ninguna | `core` | independiente de la versión del protocolo |
+| 670 | 1.25 | region, global, worldgen, net, storage, server, live | ninguna | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_server_time_zone(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
