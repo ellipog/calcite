@@ -67,6 +67,38 @@ int32_t calcite_v1_recipe_register(uint64_t ctx, const uint8_t* name_ptr, size_t
 
 成功時は 0 を返します。
 
+## advancement_list
+
+存在するすべての進捗。レシピを与えるだけのものも含みます。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 318 | 1.21 | server | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_advancement_list(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+結果: `bytes`. それぞれの ID の NBT リスト。サーバーが持つ順です。
+
+## advancement_read
+
+進捗の内容。表示のしかた、ツリーでの位置、必要な条件がわかります。この ID の進捗がなければ `not_found` を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 319 | 1.21 | server | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_advancement_read(uint64_t ctx, const uint8_t* id_ptr, size_t id_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `id` | `str` | 進捗の ID。名前空間の既定値は `minecraft` です。 |
+
+結果: `bytes`. NBT 複合タグ。`id`、チャットに表示される `name`、条件の名前のリスト `criteria`、条件のリストのリスト `requirements`（それぞれから 1 つ満たせば十分）、親があれば `parent`、`root` と `children`（いずれも ID）を持ちます。表示される進捗には `display` もあり、`title`、`description`、`icon`、`frame`（`task`、`goal`、`challenge`）、あれば `background`、`toast`、`announce`、`hidden`、`x`、`y` を持ちます。
+
 ## recipe_add
 
 サーバーの実行中にレシピを追加します。`/reload`、再起動、または`recipe_remove`まで残ります。同じIDのものがあれば`conflict`、レシピでなければ`bad_argument`。

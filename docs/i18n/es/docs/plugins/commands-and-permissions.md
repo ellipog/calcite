@@ -113,6 +113,7 @@ Una especificación da a los comandos más de lo que permite `@command`, como un
 | `permission` | El nodo que necesita, o una cadena vacía. |
 | `scope` | `"region"` solo para jugadores, en su región, o `"global"` para la instancia global, también desde la consola y RCON. |
 | `replace` | Un bool para un plugin con `whole_world`: toma `/<name>` aunque lo tenga vanilla, como hace el comando de un plugin de Bukkit. El de vanilla pasa a ser `/minecraft:<name>`, y las funciones lo conservan como estaba. Los nombres propios de Calcite no se pueden tomar. |
+| `blocks` | Un bool: los bloques de comandos y las vagonetas con uno también ejecutan el comando, con el ámbito `"global"`. `CommandInput.block` dice cuál fue, y `sender` es `Source.Console`. Los comandos del propio juego conservan ahí sus nombres. |
 | `namespace` | Una de las [carpetas de datos](data-and-config.md) del plugin en minúsculas, como `shop`: el comando es entonces `/shop:<name>` en lugar de `/<plugin>:<name>`. Los comandos con el mismo `path` y distinto `namespace` son comandos distintos, y el primero tiene el nombre corto. Requiere la capacidad `data_folder`. |
 
 Una llamada de comando que devuelve `COMMAND_ANSWER_UNKNOWN` indica que ese comando no existe para quien lo envió, que recibe la respuesta del propio servidor a un comando desconocido.

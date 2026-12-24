@@ -67,6 +67,38 @@ int32_t calcite_v1_recipe_register(uint64_t ctx, const uint8_t* name_ptr, size_t
 
 Retorna 0 se a operação for bem-sucedida.
 
+## advancement_list
+
+Todos os progressos que existem, inclusive os que só dão receitas.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 318 | 1.21 | server | nenhuma | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_advancement_list(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+Resultado: `bytes`. Uma lista NBT com o ID de cada um, na ordem em que o servidor os mantém.
+
+## advancement_read
+
+O que é um progresso: como aparece, onde fica na árvore e o que exige. `not_found` se nenhum tiver este ID.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 319 | 1.21 | server | nenhuma | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_advancement_read(uint64_t ctx, const uint8_t* id_ptr, size_t id_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `id` | `str` | O ID dele. O espaço de nomes padrão é `minecraft`. |
+
+Resultado: `bytes`. Um composto NBT: `id`, `name` como aparece no chat, `criteria`, uma lista com os nomes dos critérios, `requirements`, uma lista de listas deles em que basta um de cada, `parent` se tiver, `root` e `children`, por ID. Um que é exibido também tem `display` com `title`, `description`, `icon`, `frame` (`task`, `goal` ou `challenge`), `background` se tiver, `toast`, `announce`, `hidden`, `x` e `y`.
+
 ## recipe_add
 
 Adiciona uma receita com o servidor em execução. Ela fica até `/reload`, uma reinicialização ou `recipe_remove`. `conflict` se já houver uma com esse ID e `bad_argument` se não for uma receita.

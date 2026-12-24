@@ -70,6 +70,8 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 | `player_abilities(player)` | `Abilities`：`flags`（1 無敵、2 飛行中、4 飛行可能、8 クリエイティブ：ブロックを即座に壊し、アイテムを消費しない）、`fly_speed`、`walk_speed`。 | `out_of_region`、`stale_handle`。 |
 | `player_experience(player)` | コールバック開始時に確定していたレベル `level`、経験値バーの割合 `progress`、保存済みの合計値 `total`（`XpTotal`）を含む `ExperienceStatus`。`player_give_experience` による保留中の変更は含みません。 | スナップショットがない場合は `wrong_phase`。`out_of_region`、`stale_handle`。 |
 | `player_advancement_done(player, id)` | `minecraft:story/root` などの進捗をプレイヤーが達成したかどうか。存在する進捗が未達成の場合のみ `false` を返します。 | ID の形式が不正なら `bad_argument`、進捗が存在しない場合は `not_found`。スナップショットがない場合は `wrong_phase`。`out_of_region`、`stale_handle`。 |
+| `advancement_list()`、`advancement_read(id)` | すべての進捗の ID と、その 1 つの内容（名前、条件と達成要件、ツリーでの位置、表示のしかた）。`whole_world` を持つサーバースコープで使えます。 | 進捗が存在しない場合は `not_found`、ほかのスコープでは `wrong_phase`。 |
+| `player_advancement_read(player, id)`、`player_advancement_change(player, id, criterion, grant)` | プレイヤーが進捗をどこまで進めたかと、各条件を満たした時刻。条件を与えたり取り消したりもできます。`whole_world` を持つサーバースコープで使えます。 | 進捗が存在しない場合は `not_found`。`stale_handle`。ほかのスコープでは `wrong_phase`。 |
 | `player_entity(player)` | プレイヤーの `Entity`。`entity_snapshot` に使います。リスポーン、ワールドの移動、退出で失効します。 | プレイヤーのエンティティが存在する前は `unsupported`。`out_of_region`、`stale_handle`。 |
 | `player_inventory(player)` | この呼び出しで使うプレイヤーのインベントリ。[インベントリ](inventories.md)を参照してください。 | `out_of_region`、`stale_handle`。 |
 | `player_selected_slot(player)` | プレイヤーが現在選択しているホットバーのスロット番号（`0`〜`8`、`player_inventory` のホットバーと同じ番号）。 | `out_of_region`、`stale_handle`。 |

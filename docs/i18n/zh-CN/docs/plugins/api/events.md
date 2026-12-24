@@ -550,7 +550,12 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | --- | --- | --- | --- |
 | `entity` | [`handle:entity`](README.md#handles) | 否 | 实体。 |
 | `from` | [`handle:world`](README.md#handles) | 否 | 实体离开的世界。 |
-| `to` | [`handle:world`](README.md#handles) | 否 | 实体前往的世界。 |
+| `to` | [`handle:world`](README.md#handles) | 是 | 实体前往的世界。 |
+| `kind` | `str` | 否 | 类型：`nether`、`end` 或 `gateway`。仅用于玩家，自 1.21 起。 可选。 |
+| `at` | `vec3` | 是 | 在那里寻找出口之前的目的地。下界传送门可以修改。仅用于玩家，自 1.21 起。 可选。 |
+| `search_radius` | `i32` | 是 | 在那里寻找传送门的范围，以方块计，最大 256。仅用于下界传送门，自 1.21 起。 可选。 |
+| `creates` | `bool` | 是 | 找不到传送门时是否建造一个。不建造则玩家哪里也不去。仅用于下界传送门，自 1.21 起。 可选。 |
+| `creation_radius` | `i32` | 是 | 寻找建造位置的范围，最大 64。仅用于下界传送门，自 1.21 起。 可选。 |
 
 ## chunk_load
 
@@ -2509,3 +2514,250 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | `before` | `item` | 否 | 书现在的样子。 |
 | `after` | `item` | 是 | 书将变成的样子。 |
 | `signing` | `bool` | 否 | 是否署名。署名后会变成成书。 |
+
+## player_game_mode
+
+玩家的游戏模式即将改变。取消后玩家会保持当前模式。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 182 | 1.21 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
+| `from` | [`enum:GameMode`](types.md#gamemode) | 否 | 玩家当前的游戏模式。 |
+| `to` | [`enum:GameMode`](types.md#gamemode) | 否 | 玩家即将进入的游戏模式。 |
+| `cause` | `str` | 否 | 原因：`command`、客户端自带菜单为 `switcher`、服务器为所有人设置的模式为 `default`、极限模式中死亡为 `hardcore`，或 `plugin`。 |
+
+## player_jump
+
+玩家跳了起来，在同一次移动的 `player_move` 之前触发。取消后玩家会被送回原处，朝向也恢复原样。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 183 | 1.21 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
+| `from` | `vec3` | 否 | 玩家之前的位置。 |
+| `to` | `vec3` | 否 | 玩家要前往的位置。 |
+| `from_yaw` | `f32` | 否 | 变化前的偏航角。 |
+| `from_pitch` | `f32` | 否 | 变化前的俯仰角。 |
+| `to_yaw` | `f32` | 否 | 变化后的偏航角。 |
+| `to_pitch` | `f32` | 否 | 变化后的俯仰角。 |
+
+## elytra_boost
+
+正在滑翔的玩家即将使用烟花火箭加速。取消后玩家保持原状，火箭仍留在手中。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 184 | 1.21 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
+| `item` | `item` | 否 | 火箭所在的物品堆。 |
+| `hand` | [`enum:Hand`](types.md#hand) | 否 | 拿着它的那只手。 |
+| `uuid` | `str` | 否 | 火箭作为实体将拥有的 UUID。它尚未出现在世界中。 |
+| `nbt` | `nbt` | 否 | 火箭将保存的内容。 |
+| `spends` | `bool` | 是 | 是否从物品堆中消耗这枚火箭。 |
+
+## egg_throw
+
+玩家扔出的蛋击中了某物，无论是否会孵化。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 185 | 1.21 | region | 否 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 否 | 扔出它的玩家。 |
+| `uuid` | `str` | 否 | 蛋作为实体的 UUID。 |
+| `nbt` | `nbt` | 否 | 蛋保存的内容。 |
+| `hatches` | `bool` | 是 | 是否会孵化出东西。 |
+| `count` | `i32` | 是 | 孵化出的数量，最多 127。 |
+
+## sign_open
+
+玩家即将编辑告示牌，其客户端即将打开编辑界面。取消后不会打开。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 186 | 1.21 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
+| `pos` | `block_pos` | 否 | 告示牌。 |
+| `front` | `bool` | 否 | 书写的是否为正面。 |
+| `cause` | `str` | 否 | 原因：刚放置的告示牌为 `place`，点击已有的告示牌为 `use`。 |
+
+## deep_sleep
+
+玩家已睡得足够久，可计入跳过夜晚所需的人数。取消后，玩家需起床并重新上床才会计入。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 187 | 1.21 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
+
+## flower_pot
+
+玩家即将把植物放入花盆或取出。取消后，花盆和玩家手中的物品保持不变。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 188 | 1.21 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
+| `pos` | `block_pos` | 否 | 花盆。 |
+| `item` | `item` | 否 | 植物。 |
+| `places` | `bool` | 否 | 是否为放入，而不是取出。 |
+
+## move_failed
+
+服务器即将拒绝玩家的移动，并将其送回原处。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 189 | 1.21 | region | 否 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
+| `from` | `vec3` | 否 | 玩家之前的位置。 |
+| `to` | `vec3` | 否 | 玩家要前往的位置。 |
+| `from_yaw` | `f32` | 否 | 变化前的偏航角。 |
+| `from_pitch` | `f32` | 否 | 变化前的俯仰角。 |
+| `to_yaw` | `f32` | 否 | 变化后的偏航角。 |
+| `to_pitch` | `f32` | 否 | 变化后的俯仰角。 |
+| `reason` | `str` | 否 | 原因：`too_quickly`、服务器得出的位置与客户端不同时为 `wrongly`，或 `into_block`。 |
+| `allowed` | `bool` | 是 | 设为 true 则仍然接受这次移动。 |
+| `logged` | `bool` | 是 | 服务器是否记录警告。`into_block` 没有警告。 |
+
+## player_velocity
+
+服务器即将告知玩家的客户端其运动状态，例如在受击、爆炸或被插件推动之后。取消后客户端不会收到通知，会保持原来的运动。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 190 | 1.21 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
+| `velocity` | `vec3` | 是 | 玩家的运动，单位为每 tick 方块数。 |
+
+## player_riptide
+
+玩家松开了带有激流附魔的三叉戟，即将被抛出。其客户端已经自行开始，因此取消只会阻止服务器端的动作。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 191 | 1.21 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
+| `item` | `item` | 否 | 三叉戟。 |
+| `velocity` | `vec3` | 否 | 加到其运动上的量，单位为每 tick 方块数。 |
+
+## advancement_done
+
+玩家已完成一项进度并获得奖励，接下来会通知所有人。只给予配方的进度也会触发此事件。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 192 | 1.21 | region | 否 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
+| `advancement` | `str` | 否 | 进度 ID。 |
+| `message` | `text` | 是 | 通知所有人的内容。不通知任何人时省略。 可选。 |
+
+## advancement_criterion
+
+玩家达成了某项进度的一个条件，或该条件被撤销。取消会使其复原，且发生在该条件所完成的进度完成之前。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 193 | 1.21 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
+| `advancement` | `str` | 否 | 进度 ID。 |
+| `criterion` | `str` | 否 | 条件的名称。 |
+| `granted` | `bool` | 否 | 是否为达成。被撤销时为假。 |
+
+## block_harvest
+
+玩家即将采摘甜浆果丛或洞穴藤蔓上的浆果，植物本身会保留。取消后浆果仍留在上面。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 194 | 1.21 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
+| `pos` | `block_pos` | 否 | 浆果丛或藤蔓的位置。 |
+| `hand` | [`enum:Hand`](types.md#hand) | 否 | 所用的手。 |
+| `items` | `list:item` | 是 | 采摘下来的物品。 |
+
+## bucket_entity
+
+玩家即将用桶装起鱼、美西螈、蝌蚪或硫磺立方体。取消后生物留在原处，桶也保持不变。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 195 | 1.21 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
+| `entity` | [`handle:entity`](README.md#handles) | 否 | 生物。 |
+| `item` | `item` | 否 | 玩家手中的桶。 |
+| `result` | `item` | 否 | 装有生物的桶。 |
+| `hand` | [`enum:Hand`](types.md#hand) | 否 | 持桶的手。 |
+
+## recipe_discover
+
+玩家即将在配方书中获得一个此前没有的配方。取消后不会加入。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 196 | 1.21 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
+| `recipe` | `str` | 否 | 配方 ID。 |
+| `notify` | `bool` | 是 | 客户端是否向玩家显示提示。 |
+
+## inventory_slot_change
+
+玩家物品栏某个槽位的内容发生了变化，无论原因为何。服务器在更新玩家客户端时才会发现，因此在此之前变化两次的槽位只触发一次。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 197 | 1.21 | region | 否 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
+| `slot` | `i32` | 否 | 槽位，编号与物品栏调用相同。 |
+| `raw_slot` | `i32` | 否 | 在玩家打开的菜单中的槽位，或在其自身物品栏菜单中的槽位。 |
+| `old` | `item` | 否 | 变化前的内容。原本为空时省略。 可选。 |
+| `item` | `item` | 否 | 现在的内容。为空时省略。 可选。 |
+| `triggers` | `bool` | 是 | 检查物品栏的进度是否得知此变化。 |

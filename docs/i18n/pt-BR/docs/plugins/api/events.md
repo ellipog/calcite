@@ -550,7 +550,12 @@ Um jogador ou outra entidade vai atravessar um portal, antes de a saída ser con
 | --- | --- | --- | --- |
 | `entity` | [`handle:entity`](README.md#handles) | não | A entidade. |
 | `from` | [`handle:world`](README.md#handles) | não | O mundo de onde a entidade sai. |
-| `to` | [`handle:world`](README.md#handles) | não | O mundo para o qual ele vai. |
+| `to` | [`handle:world`](README.md#handles) | sim | O mundo para o qual ele vai. |
+| `kind` | `str` | não | De que tipo: `nether`, `end` ou `gateway`. Só para um jogador, desde a 1.21. Opcional. |
+| `at` | `vec3` | sim | Para onde o leva, antes de procurar uma saída lá. Pode ser mudado em um portal do Nether. Só para um jogador, desde a 1.21. Opcional. |
+| `search_radius` | `i32` | sim | A que distância procura um portal lá, em blocos, no máximo 256. Só para um portal do Nether, desde a 1.21. Opcional. |
+| `creates` | `bool` | sim | Se um portal é construído quando não há nenhum. Sem ele, não vai a lugar nenhum. Só para um portal do Nether, desde a 1.21. Opcional. |
+| `creation_radius` | `i32` | sim | A que distância procura espaço para construir um, no máximo 64. Só para um portal do Nether, desde a 1.21. Opcional. |
 
 ## chunk_load
 
@@ -2509,3 +2514,250 @@ Um jogador escreveu em um livro ou o assinou, e o servidor está prestes a guard
 | `before` | `item` | não | O livro como está. |
 | `after` | `item` | sim | O livro como ficará. |
 | `signing` | `bool` | não | Se o assinou, o que o torna um livro escrito. |
+
+## player_game_mode
+
+O modo de jogo de um jogador está prestes a mudar. Cancelar o deixa no modo em que está.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 182 | 1.21 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador. |
+| `from` | [`enum:GameMode`](types.md#gamemode) | não | O modo de jogo em que está. |
+| `to` | [`enum:GameMode`](types.md#gamemode) | não | O modo de jogo em que vai ficar. |
+| `cause` | `str` | não | O motivo: `command`, `switcher` para o menu do próprio cliente, `default` para um modo de jogo em que o servidor coloca todos, `hardcore` para uma morte no modo hardcore, ou `plugin`. |
+
+## player_jump
+
+Um jogador pulou, antes do `player_move` do mesmo movimento. Cancelar o manda de volta, olhando para onde olhava.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 183 | 1.21 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador. |
+| `from` | `vec3` | não | A posição anterior do jogador. |
+| `to` | `vec3` | não | A posição para a qual o jogador vai. |
+| `from_yaw` | `f32` | não | O ângulo horizontal antes da mudança. |
+| `from_pitch` | `f32` | não | O ângulo vertical antes da mudança. |
+| `to_yaw` | `f32` | não | O ângulo horizontal após a mudança. |
+| `to_pitch` | `f32` | não | O ângulo vertical após a mudança. |
+
+## elytra_boost
+
+Um jogador que está planando está prestes a usar um foguete para ir mais rápido. Cancelar o deixa como estava, com o foguete ainda na mão.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 184 | 1.21 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador. |
+| `item` | `item` | não | A pilha de onde vem o foguete. |
+| `hand` | [`enum:Hand`](types.md#hand) | não | A mão que a segura. |
+| `uuid` | `str` | não | O UUID que o foguete terá como entidade. Ele ainda não está no mundo. |
+| `nbt` | `nbt` | não | O que o foguete vai salvar. |
+| `spends` | `bool` | sim | Se o foguete é tirado da pilha. |
+
+## egg_throw
+
+Um ovo que um jogador jogou acertou alguma coisa, choque ou não.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 185 | 1.21 | region | não | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | não | Quem o jogou. |
+| `uuid` | `str` | não | O UUID do ovo como entidade. |
+| `nbt` | `nbt` | não | O que o ovo salva. |
+| `hatches` | `bool` | sim | Se alguma coisa choca. |
+| `count` | `i32` | sim | Quantos chocam, no máximo 127. |
+
+## sign_open
+
+Um jogador está prestes a editar uma placa, e o cliente dele a abrir o editor. Cancelar o mantém fechado.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 186 | 1.21 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador. |
+| `pos` | `block_pos` | não | A placa. |
+| `front` | `bool` | não | Se é a frente que será escrita. |
+| `cause` | `str` | não | Por quê: `place` para uma placa que ele acabou de colocar, ou `use` para uma em que clicou. |
+
+## deep_sleep
+
+Um jogador dormiu o bastante para ajudar a noite a passar. Cancelar faz com que ele não conte até se levantar e se deitar de novo.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 187 | 1.21 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador. |
+
+## flower_pot
+
+Um jogador está prestes a colocar uma planta em um vaso ou a tirá-la. Cancelar deixa o vaso e o que ele segura como estão.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 188 | 1.21 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador. |
+| `pos` | `block_pos` | não | O vaso. |
+| `item` | `item` | não | A planta. |
+| `places` | `bool` | não | Se ela é colocada, e não tirada. |
+
+## move_failed
+
+O servidor está prestes a recusar o movimento de um jogador e mandá-lo de volta.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 189 | 1.21 | region | não | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador. |
+| `from` | `vec3` | não | A posição anterior do jogador. |
+| `to` | `vec3` | não | A posição para a qual o jogador vai. |
+| `from_yaw` | `f32` | não | O ângulo horizontal antes da mudança. |
+| `from_pitch` | `f32` | não | O ângulo vertical antes da mudança. |
+| `to_yaw` | `f32` | não | O ângulo horizontal após a mudança. |
+| `to_pitch` | `f32` | não | O ângulo vertical após a mudança. |
+| `reason` | `str` | não | Por quê: `too_quickly`, `wrongly` quando o servidor chega a um lugar diferente do cliente, ou `into_block`. |
+| `allowed` | `bool` | sim | Defina como true para aceitar o movimento mesmo assim. |
+| `logged` | `bool` | sim | Se o servidor registra o aviso no log. Ele não tem nenhum para `into_block`. |
+
+## player_velocity
+
+O servidor está prestes a dizer ao cliente de um jogador como ele se move, como depois de um golpe, uma explosão ou um empurrão de um plugin. Cancelar não avisa o cliente, que continua como estava.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 190 | 1.21 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador. |
+| `velocity` | `vec3` | sim | O movimento dele, em blocos por tick. |
+
+## player_riptide
+
+Um jogador solta um tridente com Correnteza e está prestes a ser lançado. O cliente dele já começou por conta própria, então cancelar só impede isso no servidor.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 191 | 1.21 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador. |
+| `item` | `item` | não | O tridente. |
+| `velocity` | `vec3` | não | O que é somado ao movimento dele, em blocos por tick. |
+
+## advancement_done
+
+Um jogador concluiu um progresso e já recebeu as recompensas. Em seguida, todos são avisados. Progressos que só dão receitas também chegam aqui.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 192 | 1.21 | region | não | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador. |
+| `advancement` | `str` | não | O ID do progresso. |
+| `message` | `text` | sim | O que é dito a todos. Omitido se ninguém for avisado. Opcional. |
+
+## advancement_criterion
+
+Um jogador obteve um dos critérios de um progresso, ou o perdeu. Cancelar desfaz isso antes que o progresso que o critério concluiria seja concluído.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 193 | 1.21 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador. |
+| `advancement` | `str` | não | O ID do progresso. |
+| `criterion` | `str` | não | O nome do critério. |
+| `granted` | `bool` | não | Se o jogador o obteve. Falso quando é retirado. |
+
+## block_harvest
+
+Um jogador está prestes a colher as bagas de um arbusto de bagas doces ou de trepadeiras de caverna, que continuam no lugar. Cancelar deixa as bagas nelas.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 194 | 1.21 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador. |
+| `pos` | `block_pos` | não | O arbusto ou a trepadeira. |
+| `hand` | [`enum:Hand`](types.md#hand) | não | A mão que o jogador usa. |
+| `items` | `list:item` | sim | O que é colhido. |
+
+## bucket_entity
+
+Um jogador está prestes a colocar um peixe, um axolote, um girino ou um cubo de enxofre em um balde. Cancelar o deixa onde está, e o balde não muda.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 195 | 1.21 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador. |
+| `entity` | [`handle:entity`](README.md#handles) | não | O mob. |
+| `item` | `item` | não | O balde que o jogador segura. |
+| `result` | `item` | não | O balde com o mob dentro. |
+| `hand` | [`enum:Hand`](types.md#hand) | não | A mão que segura o balde. |
+
+## recipe_discover
+
+Um jogador está prestes a receber no livro de receitas uma receita que não tinha. Cancelar impede que ela entre.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 196 | 1.21 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador. |
+| `recipe` | `str` | não | O ID da receita. |
+| `notify` | `bool` | sim | Se o cliente mostra isso ao jogador. |
+
+## inventory_slot_change
+
+Mudou o que um espaço do inventário de um jogador contém, seja qual for a causa. O servidor percebe ao atualizar o cliente do jogador, então um espaço que muda duas vezes antes disso chega uma só vez.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 197 | 1.21 | region | não | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador. |
+| `slot` | `i32` | não | O espaço, como as chamadas de inventário os contam. |
+| `raw_slot` | `i32` | não | O espaço no menu que o jogador tem aberto, ou no do próprio inventário. |
+| `old` | `item` | não | O que continha. Omitido se estava vazio. Opcional. |
+| `item` | `item` | não | O que contém agora. Omitido se está vazio. Opcional. |
+| `triggers` | `bool` | sim | Se os progressos que olham o inventário ficam sabendo. |
