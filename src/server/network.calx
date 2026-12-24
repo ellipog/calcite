@@ -184,7 +184,7 @@ import server.users.{Profiles, UserCache}
 import server.build_info.{BUILD_COMMIT, BUILD_TAG, current_target, short_commit}
 import server.console.{is_stop}
 import server.chat.{Chain, ChatMessage, LastSeenValidator, MOST_PENDING, MessageBody, SignatureCache, Throttler, is_illegal, signed_by_services}
-import server.chunk_jobs.{ChunkContext, ChunkJobs, Done, GenDiag, Loaded, Proto, SavedChunk, Whole as ChunkWhole}
+import server.chunk_jobs.{ChunkContext, ChunkJobs, Done, GenDiag, IoDiag, Loaded, Proto, SavedChunk, Whole as ChunkWhole}
 import server.contain.{Budget, CODEC_MARKER, PACKET_MARKER, PARSE_MARKER, Site, contained_report}
 import server.chunks.{ChunkSender, Spiral, VANILLA_VIEW, chunks_held, column, in_view}
 import server.commands.{RestartAsk, UpdateAsk, UpgradeAsk, ProfileAction, ComputeFrom, TestAction, TestNear, TestPick, DebugAction, ProfileAsk, TickAction, WhitelistAction, SOUND_SOURCES, PostEffectAction, CLONE_MOVE, CLONE_NORMAL, CloneFilter, ADVANCEMENT_EVERYTHING, ADVANCEMENT_FROM, ADVANCEMENT_THROUGH, ADVANCEMENT_UNTIL, BossBarAction, Condition, DamageFrom, DataAction, ForceLoadAction, DataPackAction, PackPlace, ItemAction, ItemFrom, ItemTarget, SlotsGiven, DataHow, DataSource, DataTarget, Destination, ExecuteEnd, ExecuteStep, Facing, Failure, FunctionArgs, ScheduleAction, TimeAction, GAMEMASTERS, NumberFormatGiven, OWNERS, Parsed, PregenCommand, ScoreboardAction, StoreTarget, TeamAction, TeamChange, TitleAction, WaypointAction, BorderAction, LootSource, LootTarget, LootTool, DialogAction, ParticleGiven, StopwatchAction, SAVE_ALL, SAVE_FLUSH, SAVE_OFF, TriggerChange, WeatherKind, failure_context, full_tree_for, registry_resource_names, help_node, parse_in, signable_in, tree, usage}
@@ -205,7 +205,7 @@ import server.layout.{Layout, Placed, TicketAnchor}
 import server.counters.{Drawn, IdBlock, Seeds}
 import server.lent.{Common, Sequences}
 import server.level.{ChunkPacket, DeferredWeatherHit, Dropped, EMPTY_TICKS, EdgeStats, ExpPending, FillRow, FullChange, Heard, Level, LevelEvent, LevelRegistryFence, LightChanges, LevelParticles, MinedSearch, MobTerrain, PORTAL_RADIUS, Push, SPAWN_RADIUS, SectionChanges, Shot, TickStop, VERSION_SHIFT, Vehicle, WeatherReadiness, collect_ticket_anchors, promotion_order, region_about, section_key}
-import server.link.{AUTH_PROVIDER_DISABLED, AdoptionStep, FileRead, InPass, Input, Link, LocateAnswer, LocateRequest, ReplayPlugin, Report, StreamOutcome, WorldOpen, WorldOpenOutcome, pack_publication}
+import server.link.{AUTH_PROVIDER_DISABLED, AdoptionStep, FileRead, InPass, Input, Link, LocateAnswer, LocateCame, LocateRequest, LocateStage, ReplayPlugin, Report, StreamOutcome, WorldOpen, WorldOpenOutcome, pack_publication}
 import server.play.{Dimension, DynamicDimensions, MobTypeSettings}
 import server.world_opens.{OpenRequest, OpenedWorld, PinnedOpens, WorldOpens}
 import server.functions.{Function, FunctionFiles, Unmade, exception_message, instantiate, needs_stamp, read_function, stamped}
@@ -254,7 +254,7 @@ import server.crash_keeper.{Flush, Keep, ServerLoad}
 import server.light_service.{LightProbe}
 import server.quarantine.{Held as QuarantineHeld, QUARANTINE_FILE, Quarantine, describe as describe_held, describe_in as describe_held_in, entity_file}
 import server.player_save.{PlayerSaveSnap}
-import server.saving.{SETTLE_NANOS, Save, Saving, StoreReaders, WRITERS as SAVE_WRITERS}
+import server.saving.{Kept, SETTLE_NANOS, Save, Saving, StoreReaders, WRITERS as SAVE_WRITERS}
 import storage.pin.{pin_read}
 import storage.world_templates.{is_managed as managed_anvil, lifecycle as world_folder_lifecycle, mark_managed, publish as publish_template, recover_world, stage_template}
 import storage.rescue.{JournalSetup, LiveJournal, remove_journals}
@@ -931,6 +931,9 @@ struct Connection {
     // them out before it disconnects them: they're out of the world, and wait only to be told
     // they're gone (CAL-509).
     listed_out: bool = false
+    // Whether it's logged and the others are told that its player left already, as `stop` does while
+    // the others are still connected (CAL-3107).
+    left_said: bool = false
     phase: Phase
     // Whether the client closed it, which the tick's connections find, as vanilla's
     // `ServerConnectionListener.tick` finds a connection that isn't connected and hands it to its
@@ -1251,12 +1254,6 @@ struct OpenContainer {
     // A loom's menu's patterns to pick from, by their names; the one picked is `selected`, its
     // sound's last game time `sounded` (CAL-338).
     patterns: List<String> = List<String>()
-    // A furnace's menu's result slot's `removeCount` between clicks, which a take that threw left
-    // as it was, `checkTakeAchievements` never getting to set it none; and whether that take
-    // threw in this click, `awardUsedRecipesAndPopExperience` casting a recipe that isn't cooking
-    // (CAL-1141).
-    removes: i32 = 0
-    threw: bool = false
 }
 
 // The 100 window IDs are shared by physical and virtual menus. A virtual
@@ -10595,9 +10592,10 @@ pub struct Network {
     // once the player's connection is back among the others, `kill_deferred` (CAL-412).
     heart_kills: List<(usize, (i64, i64), i32)> = List<(usize, (i64, i64), i32)>()
     // The creakings of hearts broken in an owner's turn that another owner held, by level, UUID
-    // and what killed them, none where they tear down, in the order broken, done once no owner's
-    // turn runs, `split_creakings_done` (CAL-2624).
-    split_creakings: List<(usize, (i64, i64), Damage?)> = List<(usize, (i64, i64), Damage?)>()
+    // and what killed them, none where they tear down, with what caused that and what dealt it as
+    // the heart broke, `blamed_in`, in the order broken, done once no owner's turn runs,
+    // `split_creakings_done` (CAL-2624).
+    split_creakings: List<(usize, (i64, i64), Damage?, (LootEntity?, LootEntity?))> = List<(usize, (i64, i64), Damage?, (LootEntity?, LootEntity?))>()
     // The end crystals broken in an owner's turn while another owner held their level's dragon, by
     // level, the dragon's UUID, whether the dragon was healed by the crystal and the player to
     // blame as it broke, and the crystal, in the order broken, heard once no owner's turn runs,
@@ -11176,6 +11174,11 @@ pub struct Network {
     // The `locate structure` searches answered whose worker hands back the chunks vanilla's search
     // reads after, each with its dimension (CAL-831).
     locate_reads: List<(usize, Receiver<Nearest>)> = List<(usize, Receiver<Nearest>)>()
+    // How long a `locate` search is waited for as its command runs, in nanoseconds, and whether what
+    // they come to is left where it is, for tests.
+    locate_wait: u64 = LOCATE_WAIT_NANOS
+    locates_held: bool = false
+    locates_let_in: (usize?, usize?) = (none, none)
     // The UUID and entity ID of the player throwing what's being added, out of the connections
     // as they throw it, its owner as those who see it are told (D579).
     thrower: ((i64, i64), i32)? = none
@@ -12081,6 +12084,7 @@ impl Network {
         // What its handshake said, which the server that crashed had read (CAL-2805).
         let said = ClientIntention { protocol_version: resume.protocol, host_name: resume.host.copy(), port: resume.port, intention: if resume.transferred { ClientIntent.Transfer } else { ClientIntent.Login } }
         con.hooks.handshake = some(HandshakeInfo.of(said))
+        con.hooks.client_protocol = resume.protocol
         con.rejoin.host = ConnectionDetails.from_intent(resume.host.copy(), i32(resume.port)).host
         con.rejoin.port = resume.port
         // Back where they were, as a hot restart's players come back, with no word to anyone.
@@ -12219,9 +12223,15 @@ impl Network {
         }
     }
 
-    /// The restart asked for, taken.
+    /// Whether a restart that was asked for may begin. While players configure again for a plugin's new
+    /// registry entries it waits for them, as no other process can take them over partway.
+    pub fn restart_due(self) -> bool {
+        return self.hot.asked != none and not self.registry_join_gate
+    }
+
+    /// The restart asked for, taken, once it's `restart_due`.
     pub fn take_restart(mut self) -> RestartAsk? {
-        if self.registry_join_gate { return none }
+        if not self.restart_due() { return none }
         return self.hot.asked.take()
     }
 
@@ -13256,7 +13266,8 @@ impl Network {
     /// what they were asked since `seal_world` first, each file's header read again as the new
     /// process may have written it (CAL-1054). Its rescue journal starts again, as the server
     /// started it, what the new process journaled removed first: it ran on from the freeze, which
-    /// this one's world goes on from instead.
+    /// this one's world goes on from instead. It has an ID of its own, as the world may be marked as
+    /// written past the one before (CAL-2891).
     pub fn unseal_world(mut self) {
         if let d = mut self.driver.value { d.host.resume_services() }
         for d in self.all_levels() {
@@ -13276,7 +13287,9 @@ impl Network {
             self.journal_sealed = 0
             if let setup = self.journal_setup.copy() {
                 remove_journals(setup.folder.copy(), setup.locale, mut self.logs)
-                self.open_journal(setup, every)
+                var again = setup
+                again.id = hashed(again.id.to_bytes())
+                self.open_journal(again, every)
             }
         }
     }
@@ -13633,10 +13646,9 @@ impl Network {
         var lines = List<Entry>()
         var path = String()
         var file_json: Json? = none
-        if let files = self.progress_files {
-            path = files.file(id.to_string())
-            file_json = files.load(path, mut lines)
-        }
+        if let files = self.progress_files { path = files.file(id.to_string()) }
+        let waiting = if let saving = mut self.saving { saving.waiting_progress(path) } else { List<u8>() }
+        if let files = self.progress_files { file_json = files.load(path, mut lines, waiting) }
         let (read_path, json) = self.link.json_file(path, file_json, mut lines)
         return (read_path, json, lines)
     }
@@ -16472,7 +16484,10 @@ impl Network {
         // Tell every playing client the server closed and close their connections first (while
         // translator plugins are still enabled so farewell disconnects translate to the client's
         // protocol and `close` delivers `FRAME_DIRECTION_CLOSED`), then shut down plugins before
-        // `PlayerList.removeAll()`'s disconnect/removal cleanup and world save (CAL-1416).
+        // `PlayerList.removeAll()`'s disconnect/removal cleanup and world save (CAL-1416). Each is
+        // said to have left before the next is told, as `removeAllForShutdown` has
+        // `disconnectForShutdown` do all of it for one player at a time, so those who joined after
+        // them hear it (CAL-3107).
         for i in self.by_joining() {
             if not self.playing(i) {
                 continue
@@ -16482,6 +16497,12 @@ impl Network {
                 let farewell = self.farewell_for(con)
                 self.tell(mut con, farewell)
                 self.close(mut con)
+            }
+            if let p = con.profile.copy() {
+                self.lost_said(con)
+                let message = self.left_message(p)
+                self.broadcast_system(message, Look.Quiet)
+                con.left_said = true
             }
             self.put_conn(i, con)
         }
@@ -16702,13 +16723,21 @@ impl Network {
             self.journal_now()
         }
         self.journal_base(complete)
-        let synced = flush and self.saved_synced()
-        let saved = not flush or self.link.flushed(synced)
+        // A replay, which writes nothing, gives the answer the recording had (CAL-3007).
+        let worked = if flush { self.saved_synced() } else { self.journal_takes(force) }
+        let saved = self.link.flushed(worked)
         if saved {
             self.rpc_notify("server/saved", none)
         }
         self.warn_low_disk()
         return saved
+    }
+
+    // Whether the chunks a save hands over can go to the world: they're held back while the rescue
+    // journal can't be written, which a save someone `asked` for has tried once more first (CAL-2891).
+    fn journal_takes(mut self, asked: bool) -> bool {
+        let saving = mut self.saving else return true
+        return not saving.behind() or (asked and saving.catch_up())
     }
 
     // What a flush saved on the disk before it's done (CAL-1130), as `saveAllChunks(true)` ends
@@ -17382,11 +17411,19 @@ impl Network {
     }
 
     // A stopping server's last journal batch, before its stores are closed, with the saves a store
-    // kept in memory alone while its provider refused them (CAL-2828).
+    // kept in memory alone while its provider refused them (CAL-2828). Where the journal can't be
+    // written, the world is saved without it from here on (CAL-2891).
     fn journal_last(mut self) {
-        if self.journal_every <= 0 { return }
+        if self.journal_every <= 0 {
+            // With no journal to keep a file that couldn't be written, it's tried once more.
+            if let s = mut self.saving { _ = s.catch_up() }
+            return
+        }
         self.journal_now()
-        if let s = mut self.saving { s.settle_providers(SETTLE_NANOS) }
+        if let s = mut self.saving {
+            s.settle_providers(SETTLE_NANOS)
+            s.pass_journal()
+        }
         self.wait_saves()
         self.prune_journal_unloaded()
     }
@@ -17394,7 +17431,9 @@ impl Network {
     // What the level `d` hands over to be saved as it closes, and every entity chunk, in a batch of
     // its own, while its store is still open. Only in a world that a plugin made in a storage
     // provider, where nothing else takes it there: `journal_last` was before it (CAL-2917). What
-    // the provider refuses stays in the journal, and its store asks again till it has closed.
+    // the provider refuses stays in the journal, and its store asks again till it has closed. The
+    // levels after it are saved without the journal where this batch is the first that isn't written
+    // (CAL-2891).
     fn journal_closing(mut self, d: usize) {
         if self.journal_every <= 0 or not self.shared_provider_dimensions.contains(d) { return }
         let batch_seq = self.journal_batches + 1
@@ -17412,7 +17451,10 @@ impl Network {
         self.levels[d].batched(batch_seq)
         self.journal_batches = batch_seq
         if not self.hand_batch(saves, [], batch_seq) { return }
-        if let s = mut self.saving { s.settle_providers(0) }
+        if let s = mut self.saving {
+            s.settle_providers(0)
+            s.pass_journal()
+        }
         self.wait_saves()
         self.prune_journal_unloaded()
     }
@@ -18276,15 +18318,12 @@ impl Network {
     // a warning naming it, for the next start to recover (CAL-1882).
     fn journal_clean(mut self) -> Entry? {
         self.journal_prune_logs = none
-        if not self.journal_unflushed.is_empty() {
-            let en = restart_stores(Locale.En, self.journal_unflushed.copy())
-            let words = journal_kept_unflushed(self.locale, restart_stores(self.locale, self.journal_unflushed.copy()))
-            return some(Entry.warn("The rescue journal is kept, as these stores couldn't make the world's last saves durable; the next start recovers them from it: {en}").calcite(Look.Words(words)))
-        }
-        var saving = self.saving.take() else return none
-        saving.clean()
-        self.saving = some(saving)
-        return none
+        let keep = not self.journal_unflushed.is_empty()
+        if let saving = mut self.saving { saving.clean(keep) }
+        if not keep { return none }
+        let en = restart_stores(Locale.En, self.journal_unflushed.copy())
+        let words = journal_kept_unflushed(self.locale, restart_stores(self.locale, self.journal_unflushed.copy()))
+        return some(Entry.warn("The rescue journal is kept, as these stores couldn't make the world's last saves durable; the next start recovers them from it: {en}").calcite(Look.Words(words)))
     }
 
     // That the store of `kind`, `region`, `poi` or `entities`, in dimension `d` failed its last
@@ -18541,6 +18580,27 @@ impl Network {
         return self.levels[d].asked_read(ChunkPos { x: x, z: z })
     }
 
+    /// For a test: a `locate` search is waited for as its command runs till it's answered, or, where
+    /// `held`, not at all, and no tick takes in what one comes to (CAL-3075).
+    pub fn hold_locates_for_test(mut self, held: bool) {
+        self.locate_wait = 60000000000
+        self.locates_held = held
+        self.locates_let_in = (none, none)
+    }
+
+    /// For a test: with the searches held, all but the one at `answer` of those to be answered, and all
+    /// but the one at `reads` of those whose chunks are to be read (CAL-3075).
+    pub fn let_locates_in_for_test(mut self, answer: usize?, reads: usize?) {
+        self.locates_held = true
+        self.locates_let_in = (answer, reads)
+    }
+
+    /// For a test: how many `locate` searches are to be answered, and how many are whose chunks are
+    /// still to be read (CAL-3075).
+    pub fn locates_waiting_for_test(self) -> (usize, usize) {
+        return (self.locating.len(), self.locate_reads.len())
+    }
+
     pub fn registry_state_count_for_test(self, d: usize) -> u32 {
         return self.levels[d].chunks_saved_with()!.table.len()
     }
@@ -18549,6 +18609,21 @@ impl Network {
         var saving = self.saving.take() else return
         saving.save(save)
         self.saving = some(saving)
+    }
+
+    /// For a test: what the chunk IO thread of the level `d` holds, if it's started (CAL-2891).
+    pub fn chunk_io_for_test(mut self, d: usize) -> IoDiag? {
+        return self.levels[d].chunk_io_for_test()
+    }
+
+    /// For a test: the rescue journal's next `count` batches can't be synced (CAL-2891).
+    pub fn fail_journal_syncs_for_test(mut self, count: u32, most: u64? = none) {
+        if let saving = mut self.saving { saving.fail_journal_syncs(count, most: most) }
+    }
+
+    /// For a test: what the saver keeps of what the disk refused (CAL-2891).
+    pub fn saver_kept_for_test(mut self) -> Kept? {
+        return if let saving = mut self.saving { some(saving.kept_for_test()) } else { none }
     }
 
     pub fn hold_saves(mut self) {
@@ -19453,7 +19528,8 @@ impl Network {
     // come; its login waits for the client's hello, key, forwarded data, restart cookie or
     // acknowledgement of its profile; or its configuration's task waits for the client, every one
     // but the spawn's, and the answer isn't scheduled for the next tick's start, the known packs,
-    // the end of configuration or a resource pack's last word. Not one the ticks let off it.
+    // the code of conduct, the end of configuration or a resource pack's last word. Not one the
+    // ticks let off it.
     fn owes_answer(self, c: Connection) -> bool {
         if c.closing or c.gone or c.handled or c.gate_forgiven {
             return false
@@ -28640,6 +28716,11 @@ impl Network {
             if has_lights {
                 _ = self.broadcast_light(d, OpenHashSet<i64>())
             }
+            // Dropped too, so they don't wait for the first player to come (CAL-3029). First, as the
+            // marks of a section's hidden blocks go with the last of its changes.
+            if has_held {
+                _ = self.levels[d].take_held_changes(OpenHashSet<i64>())
+            }
             if self.levels[d].has_broadcast_chunks() {
                 _ = self.levels[d].take_watched_changes(OpenHashSet<i64>())
             }
@@ -36369,9 +36450,10 @@ impl Network {
             let legacy = self.legacy_stats_path(profile.name)
             self.wait_player_saves(profile.id, legacy)
         }
+        let waiting = if let saving = mut self.saving { saving.waiting_player(profile.id) } else { List<u8>() }
         if let files = self.players {
             let now = self.clock.date_time(unsafe { self.clock.local_offset() })
-            found = match files.load(profile.id, profile.name, now, mut lines) {
+            found = match files.load(profile.id, profile.name, now, mut lines, waiting) {
                 ok(some(data)) => FileRead.Read(data),
                 ok(none) => FileRead.Absent,
                 err(e) => FileRead.Threw(e),
@@ -36436,8 +36518,8 @@ impl Network {
 
     // A configuration packet, at `now`, as the configuration listener's handlers and those it
     // shares with play. False when the connection is to close. Vanilla handles the packets
-    // that change what the server holds on its own thread, where an exception is logged and
-    // the connection goes on, and the rest as they're read, where an exception ends it.
+    // that change what the server holds on its own thread, and the rest as they're read. An
+    // exception ends the connection either way, told apart by what the client's told.
     fn configuration_packet(mut self, con: mut Connection, p: ConfigurationIn, now: u64) -> bool {
         match p {
             ConfigurationIn.ClientInformation(c) => {
@@ -36464,8 +36546,7 @@ impl Network {
             ConfigurationIn.KeepAlive(k) => return self.answer_keep_alive(mut con, k, now),
             ConfigurationIn.AcceptCodeOfConduct(_) => {
                 if let problem = self.finish_task(mut con, Task.CodeOfConduct) {
-                    self.fault(mut con, problem)
-                    return false
+                    return self.out_of_turn(mut con, "accept_code_of_conduct", "ServerboundAcceptCodeOfConductPacket[]", problem)
                 }
                 return true
             },
@@ -36482,7 +36563,7 @@ impl Network {
                         }
                         packs.push_str("{k.namespace}:{k.id}:{k.version}")
                     }
-                    self.suppress("select_known_packs", "ServerboundSelectKnownPacks[knownPacks=[{packs}]]", problem)
+                    return self.out_of_turn(mut con, "select_known_packs", "ServerboundSelectKnownPacks[knownPacks=[{packs}]]", problem)
                 }
                 return true
             },
@@ -36508,7 +36589,7 @@ impl Network {
                 }
                 if r.action.is_terminal() {
                     if let problem = self.finish_task(mut con, Task.ResourcePack) {
-                        self.suppress("resource_pack", "ServerboundResourcePackPacket[id={r.pack.to_string()}, action={action_name(r.action)}]", problem)
+                        return self.out_of_turn(mut con, "resource_pack", "ServerboundResourcePackPacket[id={r.pack.to_string()}, action={action_name(r.action)}]", problem)
                     }
                 }
                 return true
@@ -36522,8 +36603,7 @@ impl Network {
                 if let problem = self.finish_task(mut con, Task.JoinWorld) {
                     // Vanilla's packet has no `toString` of its own, so it names its class and
                     // the instance's hash code, which changes from run to run and is left out.
-                    self.suppress("finish_configuration", "net.minecraft.network.protocol.configuration.ServerboundFinishConfigurationPacket", problem)
-                    return true
+                    return self.out_of_turn(mut con, "finish_configuration", "net.minecraft.network.protocol.configuration.ServerboundFinishConfigurationPacket", problem)
                 }
                 // Vanilla sets up play's protocol to send in, then checks again, as
                 // `handleConfigurationFinished` does, so the reason goes in play's disconnect
@@ -41298,11 +41378,6 @@ impl Network {
         self.share_provider(d, key, context, provider)
     }
 
-    /// For a test: the rescue journal's next batch can't be written, so the journal fails (CAL-3017).
-    pub fn fail_journal_for_test(mut self) {
-        if let saving = mut self.saving { saving.fail_next_journal_sync() }
-    }
-
     /// For a test: a restart hands this server's own stores over in place though they're an
     /// instance's, as it does those of a world that a plugin made (D2645).
     pub fn restarts_in_place_for_test(mut self) {
@@ -44385,8 +44460,7 @@ impl Network {
         var reader = Reader.new(c.payload.copy())
         let mods = ModListPayload.read(mut reader)!
         if let err(problem) = con.debug_info.append(mods) {
-            self.suppress("custom_payload", String("serverbound/minecraft:custom_payload"), "java.lang.IllegalStateException: {escape_log_text(problem)}")
-            self.disconnect(mut con, Component.translatable("disconnect.packetError", []))
+            self.packet_failed(mut con, "custom_payload", String("serverbound/minecraft:custom_payload"), "java.lang.IllegalStateException: {escape_log_text(problem)}")
             return false
         }
         return true
@@ -44552,15 +44626,40 @@ impl Network {
         }
     }
 
-    // What vanilla's `ServerPacketListener.onPacketError` logs of an exception handling a packet
-    // on its own thread, before it goes on: the packet as its `toString` writes it, then the
-    // exception's first line, which its stack trace would follow. Then it's kept for a crash
-    // report by the packet's type, serverbound `kind`, as `reportPacketHandlingException` keeps
-    // it (CAL-1131).
-    fn suppress(mut self, kind: str, packet: String, exception: String) {
+    // What vanilla's `ServerCommonPacketListenerImpl.onPacketError` does with an exception
+    // handling a packet of `con`'s on its own thread: it's logged, `packet_error`, and since 26.4
+    // the client's told and the connection closed (CAL-3028). Only for what fails in vanilla: a
+    // packet Calcite alone couldn't handle is logged, and the player goes on. One already
+    // disconnected as the packet was handled keeps the reason they were given.
+    fn packet_failed(mut self, con: mut Connection, kind: str, packet: String, exception: String) {
+        self.packet_error(kind, packet, exception)
+        if con.closing or con.gone {
+            return
+        }
+        self.disconnect(mut con, Component.translatable("disconnect.packetError", []))
+        self.close(mut con)
+    }
+
+    // `onPacketError`'s log: the packet as its `toString` writes it, then the exception's first
+    // line, which its stack trace would follow. Then it's kept for a crash report by the packet's
+    // type, serverbound `kind`, as `reportPacketHandlingException` keeps it (CAL-1131).
+    fn packet_error(mut self, kind: str, packet: String, exception: String) {
         self.logs.push(Entry.error("Failed to handle packet {packet}, suppressing error\n{exception}"))
         let first = exception.split("\n")[0].copy()
         self.caught("packet/serverbound/minecraft:{kind}", first)
+    }
+
+    // A configuration packet of `con`'s that came out of turn, as `finish_task` had `problem` of
+    // it, and whether the connection goes on. It fails as in vanilla, `packet_failed`, but where
+    // it may answer what vanilla never sends: a plugin's own packets, or a player back from play to
+    // get the registries again. Then it's only logged (CAL-3028).
+    fn out_of_turn(mut self, con: mut Connection, kind: str, packet: String, problem: String) -> bool {
+        if con.registry_configuring or self.driver.value != none {
+            self.packet_error(kind, packet, problem)
+            return true
+        }
+        self.packet_failed(mut con, kind, packet, problem)
+        return false
     }
 
     // The client has finished configuring, so the player joins the world, as vanilla's
@@ -44685,10 +44784,9 @@ impl Network {
         var stats_json: Json? = none
         let legacy_stats = self.legacy_stats_path(profile.name)
         self.wait_player_saves(profile.id, legacy_stats)
-        if let files = self.stats_files {
-            stats_path = files.locate(profile.id.to_string(), profile.name.copy(), mut stats_lines)
-            stats_json = files.load(stats_path, mut stats_lines)
-        }
+        if let files = self.stats_files { stats_path = files.locate(profile.id.to_string(), profile.name.copy(), mut stats_lines) }
+        let waiting = if let saving = mut self.saving { saving.waiting_progress(stats_path) } else { List<u8>() }
+        if let files = self.stats_files { stats_json = files.load(stats_path, mut stats_lines, waiting) }
         let (stats_read, stats_found) = self.link.json_file(stats_path, stats_json, mut stats_lines)
         if let codecs = self.items {
             con.player.stats = PlayerStats.loaded(codecs, stats_found, stats_read, mut stats_lines)
@@ -49361,13 +49459,7 @@ impl Network {
                 Effect.Made(item, count) => con.player.stats.award(String("minecraft:crafted"), item, count),
                 // Carried out by the click, with what it saves (CAL-336).
                 Effect.Input(_, _) => {},
-                Effect.Cooked(removes) => {
-                    self.furnace_taken(mut con, removes)
-                    // The take threw: nothing after it in the click happens (CAL-1141).
-                    if threw_in_click(con) {
-                        return
-                    }
-                },
+                Effect.Cooked => self.furnace_taken(mut con),
                 Effect.Brewed(stack) => self.brewed_potion(mut con, stack),
                 Effect.Cut => self.cut_sound(mut con, "ui.stonecutter.take_result"),
                 Effect.Ground(amount) => self.ground(mut con, amount),
@@ -49392,7 +49484,7 @@ impl Network {
     // container's bundle given its selection, which it keeps on its stack (CAL-819); a block
     // entity's without its chunk marked unsaved, `container_kept` (CAL-900). Each of its contents
     // made strictly, one that isn't valid warned of, `asMutable`, and then `toImmutable` throws,
-    // so the packet fails and nothing's changed (CAL-1243).
+    // so the packet fails, `packet_failed`, and nothing's changed (CAL-1243).
     fn select_bundle_item(mut self, con: mut Connection, b: ServerboundSelectBundleItem) {
         if let open = con.player.container {
             if open.virtual_slots != none { return }
@@ -49431,7 +49523,7 @@ impl Network {
             self.logs.push(Entry.warn(w.copy()))
         }
         if let e = thrown {
-            self.suppress("bundle_item_selected", "ServerboundSelectBundleItemPacket[slotId={b.slot_id}, selectedItemIndex={b.selected_item_index}]", e)
+            self.packet_failed(mut con, "bundle_item_selected", "ServerboundSelectBundleItemPacket[slotId={b.slot_id}, selectedItemIndex={b.selected_item_index}]", e)
         }
     }
 
@@ -49491,14 +49583,11 @@ impl Network {
     }
 
     // `awardUsedRecipesAndPopExperience` of the furnace whose menu the player has open, as its
-    // result's taken (CAL-336): of each recipe it's used, `RecipesUsed`, that the world has as a
-    // cooking recipe, its experience, `createExperience`, where the player is; then those recipes
-    // given them, `awardRecipes`; then each set off `RECIPE_CRAFTED` with what the furnace holds;
-    // then forgotten, which marks nothing to save. A recipe it's used that the world has but isn't
-    // a cooking recipe throws `ClassCastException` as `getRecipesToAwardAndPopExperience` casts it,
-    // after the experience of those before it, so nothing's given or forgotten, and the result
-    // slot's `removeCount`, `removes`, is left as it was, the click failing (CAL-1141).
-    fn furnace_taken(mut self, con: mut Connection, removes: i32) {
+    // result's taken (CAL-336): of each recipe it's used, `RecipesUsed`, that the world has, its
+    // experience, `createExperience`, where the player is, a recipe that isn't a cooking one's
+    // none since 26.4 (CAL-3028); then those recipes given them, `awardRecipes`; then each set off
+    // `RECIPE_CRAFTED` with what the furnace holds; then forgotten, which marks nothing to save.
+    fn furnace_taken(mut self, con: mut Connection) {
         let at = match con.player.container {
             some(open) => open.opening.at,
             none => none,
@@ -49513,29 +49602,17 @@ impl Network {
         let Tag.Compound(used) = tags["RecipesUsed"] else return
         let book = self.world.recipes.copy() else return
         var award = List<usize>()
-        var threw = false
         for (id, times) in used {
             let i = book.value.find(id.copy()) else continue
-            let value = book.value.cooking_experience(id.copy()) else {
-                threw = true
-                break
-            }
             award.push(i)
-            self.levels[d].pop_cooking_experience(con.player.x, con.player.y, con.player.z, times.number_int() ?? 0, value)
+            if let value = book.value.cooking_experience(id.copy()) {
+                self.levels[d].pop_cooking_experience(con.player.x, con.player.y, con.player.z, times.number_int() ?? 0, value)
+            }
         }
         // The orbs made there and then, each seen as it's added, `ChunkMap.addEntity`, before the
         // recipes are given and before the click's `broadcastChanges` sends the slots it changed
         // (CAL-835).
         self.make_drops_for(mut con)
-        if threw {
-            if let o = con.player.container.take() {
-                var open = o
-                open.threw = true
-                open.removes = removes
-                con.player.container = some(open)
-            }
-            return
-        }
         _ = self.add_recipes(mut con, award.copy())
         let held = furnace_slots(tags)
         for i in award {
@@ -49695,8 +49772,8 @@ impl Network {
     // whole menu again. A slot that isn't one is let be. Otherwise the click runs with remote
     // updates held, the client's word is taken for the slots it says changed and for its
     // cursor, and then what it hasn't got is sent, or all of it where its state wasn't the
-    // menu's. A click vanilla throws on is logged as `onPacketError` logs it, and leaves remote
-    // updates held, as vanilla leaves them, until the next click.
+    // menu's. A click vanilla throws on is logged and disconnects the player, `packet_failed`
+    // (CAL-3028).
     fn container_click(mut self, con: mut Connection, c: ServerboundContainerClick) -> bool {
         var click = match self.click_of(c) {
             ClickRead.Unready => return true,
@@ -49799,8 +49876,8 @@ impl Network {
         con.player.menu = menu
         self.menu_effects(mut con, fx)
         if not done {
-            self.suppress("container_click", click_text(c, click, input), String("net.minecraft.ReportedException: Container click"))
-            return true
+            self.packet_failed(mut con, "container_click", click_text(c, click, input), String("net.minecraft.ReportedException: Container click"))
+            return false
         }
         for i in 0..click.slots.len() {
             con.player.menu.receive(click.slots[i], click.stacks[i])
@@ -50509,7 +50586,7 @@ impl Network {
                 let shown = RecipeShown { bytes: r.value.display_bytes(usize.wrap(p.recipe)) }
                 self.send(mut con, ClientboundPlaceGhostRecipe { container_id: id, display: shown }, State.Play)
             },
-            BookPlaced.Threw => self.suppress("place_recipe", "ServerboundPlaceRecipePacket[containerId={p.container_id}, recipe=RecipeDisplayId[index={p.recipe}], useMaxItems={p.use_max}]", String("net.minecraft.ReportedException: Main thread packet handler")),
+            BookPlaced.Threw => self.packet_failed(mut con, "place_recipe", "ServerboundPlaceRecipePacket[containerId={p.container_id}, recipe=RecipeDisplayId[index={p.recipe}], useMaxItems={p.use_max}]", String("net.minecraft.ReportedException: Main thread packet handler")),
             BookPlaced.Nothing => {},
         }
     }
@@ -51960,9 +52037,6 @@ impl Network {
         open.menu.suppress()
         var fx = List<Effect>()
         slots.used = open.menu.used.copy()
-        // A furnace result slot's `removeCount` left by a take that threw (CAL-1141).
-        slots.removes = open.removes
-        open.threw = false
         let slot_was = if slot >= 0 { stack_in(slots, usize.wrap(slot)) } else { none }
         let carried_was = open.menu.carried.copy()
         let dragged = open.menu.dragged()
@@ -52022,7 +52096,6 @@ impl Network {
         open.cut = slots.cut.copy()
         open.anvil = slots.anvil.copy()
         open.patterns = slots.patterns.copy()
-        open.removes = slots.removes
         var changed = false
         var inputs = List<(Tag?, Tag?)>()
         for e in fx {
@@ -52108,11 +52181,9 @@ impl Network {
             con.player.container = some(now)
         }
         let told = broadcast or listened
-        // A furnace's result taken whose recipes used throw as they're awarded fails the click
-        // there, as `clicked` wraps the `ClassCastException` (CAL-1141).
-        if not done or threw_in_click(con) {
-            self.suppress("container_click", click_text(c, click, input), String("net.minecraft.ReportedException: Container click"))
-            return true
+        if not done {
+            self.packet_failed(mut con, "container_click", click_text(c, click, input), String("net.minecraft.ReportedException: Container click"))
+            return false
         }
         if let after = con.player.container.take() {
             var now = after
@@ -53428,7 +53499,7 @@ impl Network {
             },
             Dropped.HeartBlown(u, source) => {
                 // A heart's creaking dead of the explosion that hit it (CAL-412).
-                self.kill_creaking(d, u, source)
+                self.kill_creaking(d, u, source, (none, none))
                 return none
             },
             Dropped.HeartGone(u) => {
@@ -60947,10 +61018,13 @@ impl Network {
     fn shown_exploded(mut self, es: own LevelEntities, d: usize, id: i32, c: Creep) -> LevelEntities {
         // A creeper's explosion, `explodeCreeper` (CAL-182), with the entities given back;
         // then it's gone, `discard`, its removal sent those who saw it at once, its tick
-        // going on after, its place among the entities left it till its tick's end.
+        // going on after, its place among the entities left it till its tick's end. Till then it's
+        // here, so a player its explosion kills is credited to it (CAL-3039).
         self.send_level_events(d)
         self.put_entities(d, es)
+        self.going_off(d, id, true)
         self.creeper_explodes(d, id, c)
+        self.going_off(d, id, false)
         var all = self.take_entities(d)
         _ = all.track_remove(id)
         let seen = match all.trackers.remove(id) {
@@ -60960,6 +61034,19 @@ impl Network {
         self.send_level_events(d)
         self.send_to_seen(seen, encode_play(ClientboundRemoveEntities { entity_ids: [id] }))
         return all
+    }
+
+    // The mob `id` of the level `d` as it goes off, its explosion `now` being made: still here, but
+    // `dead`, as vanilla sets first, so nothing hurts it; and gone once it's done (CAL-3039).
+    fn going_off(mut self, d: usize, id: i32, now: bool) {
+        var es = self.take_entities(d)
+        if let lent = es.list.lend_mob(id) {
+            var mob = lent
+            mob.living.dead = now
+            mob.living.body.removed = not now
+            es.list.give_back_mob(mob)
+        }
+        self.put_entities(d, es)
     }
 
     // `show_one`'s `Shown.BarProgress`, in a function of its own, so its locals aren't in a debug
@@ -69750,7 +69837,7 @@ impl Network {
         }
         if let source = dealt {
             self.death_event_client = client
-            self.kill_creaking(d, u, source)
+            self.kill_creaking(d, u, source, (none, none))
             self.death_event_client = previous
         }
     }
@@ -69769,7 +69856,9 @@ impl Network {
 
     // Whether the creaking `id` of the level `d` is another owner's while an owner's turn runs,
     // which only its owner changes, so its heart's `removeProtector` of `source`, or its tear down
-    // where that's none, waits for no owner's turn to run, `split_creakings` (CAL-2624).
+    // where that's none, waits for no owner's turn to run, `split_creakings` (CAL-2624). What the
+    // source blames is kept as it's now: a blast's TNT is gone by then, and a player who lit it may
+    // have left the level (CAL-3116).
     fn split_creaking(mut self, d: usize, id: i32, source: Damage?) -> bool {
         var remote = false
         var u: (i64, i64)? = none
@@ -69781,9 +69870,23 @@ impl Network {
             }
         }
         if let uuid = u {
-            self.split_creakings.push((d, uuid, source))
+            var seen: (LootEntity?, LootEntity?) = (none, none)
+            if let s = source {
+                let es = self.take_entities(d)
+                seen = self.blamed_in(es, d, s)
+                self.put_entities(d, es)
+            }
+            self.split_creakings.push((d, uuid, source, seen))
         }
         return remote
+    }
+
+    // What caused `source` and what dealt it, as loot conditions see them now, the level `d`'s
+    // entities `es` in hand: a blast's TNT, gone by now, among them, and what dealt it none where
+    // that's what caused it (CAL-2644).
+    fn blamed_in(mut self, es: LevelEntities, d: usize, source: Damage) -> (LootEntity?, LootEntity?) {
+        let cause = self.looted_in(es, d, source.cause)
+        return (cause, if source.direct != source.cause { self.looted_in(es, d, source.direct) } else { none })
     }
 
     // The creakings of hearts broken in an owner's turn that another owner held, `split_creakings`,
@@ -69799,9 +69902,9 @@ impl Network {
         let waiting = self.split_creakings.copy()
         self.split_creakings.clear()
         var levels = List<usize>()
-        for (d, u, source) in waiting {
+        for (d, u, source, seen) in waiting {
             if let s = source {
-                self.kill_creaking(d, u, s)
+                self.kill_creaking(d, u, s, seen.copy())
             } else if let id = self.creaking_of(d, u) {
                 self.tear_down_creaking(d, id)
             }
@@ -69818,17 +69921,19 @@ impl Network {
     // (CAL-412): what it blames, its death, `die`, its slots' chances by the player who broke its
     // heart (CAL-883), and its twitch heard, `creakingDeathEffects`; tearing down, `setTearingDown`, and none of its health left. Its
     // death goes to its level first, as `die` sends its event before the twitch's heard. Another
-    // owner's creaking waits for no owner's turn to run (CAL-2624).
-    fn kill_creaking(mut self, d: usize, u: (i64, i64), source: Damage) {
+    // owner's creaking waits for no owner's turn to run (CAL-2624), with what the source blames as
+    // it was then in `seen`, each looked for again where it wasn't found then (CAL-3116).
+    fn kill_creaking(mut self, d: usize, u: (i64, i64), source: Damage, seen: own (LootEntity?, LootEntity?)) {
         let id = self.creaking_of(d, u) else return
         if self.split_creaking(d, id, some(source)) {
             return
         }
         var es = self.take_entities(d)
-        // What caused it and what dealt it, a blast's TNT gone by now among them, as `die(source)`
-        // has them for its loot and its killer's `killing_blow` (CAL-2644).
-        let attacker = self.looted_in(es, d, source.cause)
-        let dealt_by = if source.direct != source.cause { self.looted_in(es, d, source.direct) } else { none }
+        // What caused it and what dealt it, as `die(source)` has them for its loot and its killer's
+        // `killing_blow` (CAL-2644).
+        let (caused, dealt) = self.blamed_in(es, d, source)
+        let (caused_then, dealt_then) = seen
+        let (attacker, dealt_by) = (caused_then ?? caused, dealt_then ?? dealt)
         let lf = self.living_facts.take() else {
             self.put_entities(d, es)
             return
@@ -69937,7 +70042,7 @@ impl Network {
             if let lf = self.living_facts {
                 source = some(Damage.of(lf.damage, "explosion"))
             }
-            self.kill_creaking(d, u, source ?? panic("no living facts"))
+            self.kill_creaking(d, u, source ?? panic("no living facts"), (none, none))
         } else if let torn = self.creaking_of(d, u) {
             self.tear_down_creaking(d, torn)
         }
@@ -104463,8 +104568,8 @@ impl Network {
 
     // `handleUseItemOn` (CAL-139): the player using what one hand holds on the block they clicked.
     // The sequence number's acked as the connection next ticks, the most of those asked, one below
-    // 0 throwing before anything's done, which is logged; a hand past the last is the main one, and
-    // a face past the last wraps. Out of reach nothing's done, and a hit more than a block's
+    // 0 throwing before anything's done, which disconnects them (CAL-3028); a hand past the last is
+    // the main one, and a face past the last wraps. Out of reach nothing's done, and a hit more than a block's
     // middle from the block is warned of. Above or below the world the player's told so. Under
     // spawn protection they're told that; otherwise, unless a teleport's waiting or the block's
     // outside the border, the game mode uses it, what that's heard to do sent at once (CAL-142),
@@ -104480,8 +104585,8 @@ impl Network {
     // world's features keep off does nothing (26.4).
     fn use_item_on(mut self, con: mut Connection, u: ServerboundUseItemOn) -> bool {
         if u.sequence < 0 {
-            self.suppress("use_item_on", "net.minecraft.network.protocol.game.ServerboundUseItemOnPacket", "java.lang.IllegalArgumentException: Expected packet sequence nr >= 0")
-            return true
+            self.packet_failed(mut con, "use_item_on", "net.minecraft.network.protocol.game.ServerboundUseItemOnPacket", "java.lang.IllegalArgumentException: Expected packet sequence nr >= 0")
+            return false
         }
         if u.sequence > con.player.ack {
             con.player.ack = u.sequence
@@ -109851,12 +109956,16 @@ impl Network {
     }
 
     // `JigsawBlockEntity.generate` (CAL-501), the jigsaw block's Generate button: from the block in
-    // front of it, by its `orientation`, `JigsawPlacement.generateJigsaw` of its pool, which must
-    // be one, `getOrThrow`, from its target, to the depth asked, the pieces' jigsaws kept if asked:
-    // the pieces made as `place jigsaw` makes them, then placed in the level as it places them,
-    // `place_jigsaw_pieces`, each's chunks read full before it. A pool that isn't throws, which
-    // vanilla logs and goes on, `onPacketError`. The player who pressed it is back among the
-    // connections meanwhile, so the mobs the pieces add are tracked by them as by everyone.
+    // front of it, by its `orientation`, `JigsawPlacement.generateJigsaw` of its pool, from its
+    // target, to the depth asked, the pieces' jigsaws kept if asked: the pieces made as `place
+    // jigsaw` makes them, then placed in the level as it places them, `place_jigsaw_pieces`, each's
+    // chunks read full before it. A pool that isn't one is logged and places nothing, since 26.4
+    // (CAL-3028). The player who pressed it is back among the connections meanwhile, so the mobs
+    // the pieces add are tracked by them as by everyone.
+    //
+    // What a piece throws stops the pieces and the packet's handling, which vanilla's never does, so
+    // it's what Calcite doesn't run: it's logged as what a handler throws is, as `place jigsaw`
+    // fails with it (CAL-1332), and the player goes on.
     fn jigsaw_generate(mut self, con: mut Connection, j: ServerboundJigsawGenerate) {
         let slot = con.conn.slot()
         var lent = false
@@ -109864,20 +109973,23 @@ impl Network {
             self.put_conn(slot, con.copy())
             lent = true
         }
-        self.generate_jigsaw(con.player.dim, j)
+        let threw = self.generate_jigsaw(con.player.dim, j)
         if lent {
             if let back = self.take_conn(slot) {
                 con = back
             }
         }
+        if let problem = threw {
+            self.packet_error("jigsaw_generate", String("net.minecraft.network.protocol.game.ServerboundJigsawGeneratePacket"), problem)
+        }
     }
 
-    // `jigsaw_generate` in the level `d`.
-    fn generate_jigsaw(mut self, d: usize, j: ServerboundJigsawGenerate) {
-        let Tag.Compound(m) = self.levels[d].block_entity_tag(j.pos.x, j.pos.y, j.pos.z) ?? Tag.End else return
+    // `jigsaw_generate` in the level `d`, and what a piece threw.
+    fn generate_jigsaw(mut self, d: usize, j: ServerboundJigsawGenerate) -> String? {
+        let Tag.Compound(m) = self.levels[d].block_entity_tag(j.pos.x, j.pos.y, j.pos.z) ?? Tag.End else return none
         let pool = jigsaw_identifier(m, "pool")
         let target = jigsaw_identifier(m, "target")
-        let shared = self.levels[d].shared_env() else return
+        let shared = self.levels[d].shared_env() else return none
         let Env { facts: f, .. } = shared.value
         let state = self.block_at(d, f, j.pos.x, j.pos.y, j.pos.z) ?? f.ids.air_state
         let orientation = f.get_name(state, String("orientation")) ?? String("north_up")
@@ -109894,28 +110006,26 @@ impl Network {
             self.logs.push(e.copy())
         }
         lines.clear()
-        let back = made else return
+        let back = made else return none
         if back.unread != none {
-            self.suppress("jigsaw_generate", "net.minecraft.network.protocol.game.ServerboundJigsawGeneratePacket", "java.lang.IllegalStateException: Missing element ResourceKey[minecraft:worldgen/template_pool / {pool}]")
-            return
+            self.logs.push(Entry.error("Unable to generate jigsaw with missing target pool {pool}"))
+            return none
         }
-        let start = back.start else return
+        let start = back.start else return none
         if back.bounds == none {
-            return
+            return none
         }
         jp.start = some(start.copy())
-        // What a piece throws stops the pieces and the packet's handling, which vanilla's never
-        // does, so it's what Calcite doesn't run: logged as `onPacketError` logs what a handler
-        // throws, as `place jigsaw` fails with it (CAL-1332).
+        var threw: String? = none
         match self.place_jigsaw_pieces(d, jp, back.piece_chunks, start, x, y, z) {
             ok(_) => {},
             err(t) => {
                 let class = java_class_name(t.exception)
-                let message = if t.message.is_empty() { class } else { "{class}: {t.message}" }
-                self.suppress("jigsaw_generate", String("net.minecraft.network.protocol.game.ServerboundJigsawGeneratePacket"), message)
+                threw = some(if t.message.is_empty() { class } else { "{class}: {t.message}" })
             },
         }
         self.heard_now(d)
+        return threw
     }
 
     // `handleTeleportToEntityPacket` (CAL-446): for a spectator, the first level, in the server's
@@ -110823,8 +110933,8 @@ impl Network {
     // letting go of what they use stops their using it (D519); a stab is their piercing weapon's,
     // charged; swapping their hands stops their use too. The four of
     // digging go to `block_break_action`, then the sequence number's acked as the connection next
-    // ticks, the most of those asked; one below 0 throws, which is logged, after the action's
-    // done. What it set off is sent at once.
+    // ticks, the most of those asked; one below 0 throws after the action's done, which
+    // disconnects them (CAL-3028). What it set off is sent at once.
     fn player_action(mut self, con: mut Connection, a: ServerboundPlayerAction) -> bool {
         if a.action < 0 or a.action >= ACTIONS {
             self.fault(mut con, decode_exception("Failed to decode packet 'serverbound/minecraft:player_action': Index {a.action} out of bounds for length {ACTIONS}"))
@@ -110872,9 +110982,7 @@ impl Network {
         }
         let direction = i32(a.direction) % 6
         self.block_break_action(mut con, a.pos.x, a.pos.y, a.pos.z, a.action, direction)
-        if a.sequence < 0 {
-            self.suppress("player_action", "net.minecraft.network.protocol.game.ServerboundPlayerActionPacket", "java.lang.IllegalArgumentException: Expected packet sequence nr >= 0")
-        } else if a.sequence > con.player.ack {
+        if a.sequence > con.player.ack {
             con.player.ack = a.sequence
         }
         // What the break dropped made among what was heard, each after what was heard before it,
@@ -110882,6 +110990,11 @@ impl Network {
         // (CAL-197).
         self.make_drops_for(mut con)
         self.send_level_events_with(d, mut con)
+        // `ackBlockChangesUpTo`, once the break's done.
+        if a.sequence < 0 {
+            self.packet_failed(mut con, "player_action", "net.minecraft.network.protocol.game.ServerboundPlayerActionPacket", "java.lang.IllegalArgumentException: Expected packet sequence nr >= 0")
+            return false
+        }
         return true
     }
 
@@ -140854,9 +140967,10 @@ impl Network {
 
     // Searches for what `ask` is for in its dimension, and on in the next where none's placed
     // there (D600): on the generator's thread, waited for `LOCATE_WAIT_NANOS`, then kept for
-    // `locates_in`, the tick let go on, and 0 given. A result an `execute store` or a function
-    // takes, and a replay's, which has no such thread, are waited for. What's found is shown,
-    // and how far it is given.
+    // `locates_in`, the tick let go on, and 0 given. A replay takes what the recording got at each
+    // place (CAL-3075). A result an `execute store` or a function takes is waited for, and searched
+    // for here in a replay, which has no such thread, as is any in a log from before those answers
+    // were kept. What's found is shown, and how far it is given.
     fn search_locating(mut self, ask: own Locating) -> i32 ! Failure {
         var a = ask
         loop {
@@ -140884,36 +140998,39 @@ impl Network {
                     continue
                 }
             }
-            var got: Nearest? = none
+            var came: LocateCame? = none
             if a.source.callback == 0 {
                 let sought = self.sought(a)
+                var live: LocateCame? = none
                 if let reply = self.levels[a.dim].locate_later(sought, a.x, a.y, a.z, Reach.Anywhere) {
-                    var r = reply
-                    match unsafe { r.wait_for(LOCATE_WAIT_NANOS) } {
-                        some(found) => {
-                            self.reads_later(a.dim, a.source.dim, a.biome, r)
-                            // What it looked at of chunks' saved starts (CAL-1190).
-                            self.levels[a.dim].took_scans(found.scans.copy())
-                            got = some(found)
-                        },
-                        none => {
-                            a.reply = r
-                            self.locating.push(a)
-                            return 0
-                        },
+                    a.reply = reply
+                    live = some(LocateCame.Late)
+                    if not self.locates_held {
+                        if let found = unsafe { a.reply.wait_for(self.locate_wait) } { live = some(LocateCame.Found(found)) }
                     }
                 }
+                came = self.link.locate_came(LocateStage.Asked(a.dim), live)
             }
-            var found = Nearest.nothing()
-            if let quick = got {
-                found = quick
-            } else {
-                var lines = List<Entry>()
-                let sought = self.sought(a)
-                found = self.levels[a.dim].locate(sought, a.x, a.y, a.z, Reach.Anywhere, mut lines)
-                for e in lines {
-                    self.logs.push(e.copy())
-                }
+            let found = match came {
+                some(LocateCame.Late) => {
+                    self.locating.push(a)
+                    return 0
+                },
+                some(LocateCame.Found(answer)) => {
+                    self.reads_later(a.dim, a.source.dim, a.biome, a.reply.share())
+                    // What it looked at of chunks' saved starts (CAL-1190).
+                    self.levels[a.dim].took_located(answer.scans)
+                    answer
+                },
+                none => {
+                    var lines = List<Entry>()
+                    let sought = self.sought(a)
+                    let here = self.levels[a.dim].locate(sought, a.x, a.y, a.z, Reach.Anywhere, mut lines)
+                    for e in lines {
+                        self.logs.push(e.copy())
+                    }
+                    here
+                },
             }
             if let distance = try self.located(mut a, found) {
                 return distance
@@ -140937,17 +141054,22 @@ impl Network {
     // dimension, `located`. First, the chunks vanilla's searches read, for those whose reads
     // have come, read on the server's thread in their order, `getStructureGeneratingAt`'s
     // `getChunk` at `STRUCTURE_STARTS`, as an eye's are (CAL-831). Vanilla reads them as its
-    // command runs, which waits for the search; Calcite's answer doesn't wait for them.
+    // command runs, which waits for the search; Calcite's answer doesn't wait for them. A replay
+    // takes each in on the tick the recording did (CAL-3075).
     fn locates_in(mut self) {
         var r = 0usize
         while r < self.locate_reads.len() {
-            match self.locate_reads[r].1.next() {
-                some(after) => {
+            var live: LocateCame? = none
+            if not self.locates_held or self.locates_let_in.1 == some(r) {
+                if let after = self.locate_reads[r].1.next() { live = some(LocateCame.Found(after)) }
+            }
+            match self.link.locate_came(LocateStage.Reads(r), live) {
+                some(LocateCame.Found(after)) => {
                     let (d, _) = self.locate_reads.remove(r)
-                    self.levels[d].took_scans(after.scans.copy())
+                    self.levels[d].took_located(after.scans)
                     self.starts_read(d, after.reads)
                 },
-                none => r += 1,
+                _ => r += 1,
             }
         }
         var i = 0usize
@@ -140963,16 +141085,20 @@ impl Network {
                 }
                 got = self.poi_found(d, x, y, z, wanted)
             } else {
-                match self.locating[i].reply.next() {
-                    some(found) => {
+                var live: LocateCame? = none
+                if not self.locates_held or self.locates_let_in.0 == some(i) {
+                    if let found = self.locating[i].reply.next() { live = some(LocateCame.Found(found)) }
+                }
+                match self.link.locate_came(LocateStage.Answered(i), live) {
+                    some(LocateCame.Found(found)) => {
                         let back = self.locating[i].reply.share()
                         let (d, from, biome) = (self.locating[i].dim, self.locating[i].source.dim, self.locating[i].biome)
                         self.reads_later(d, from, biome, back)
                         // What it looked at of chunks' saved starts (CAL-1190).
-                        self.levels[d].took_scans(found.scans.copy())
+                        self.levels[d].took_located(found.scans)
                         got = found
                     },
-                    none => {
+                    _ => {
                         i += 1
                         continue
                     },
@@ -151897,8 +152023,8 @@ impl Network {
 
     // `handleUseItem` (D519): the player using what one hand holds, not on a block nor an entity,
     // once their client's loaded. The sequence number's acked as the connection next ticks, the
-    // most of those asked, one below 0 throwing before anything's done, which is logged; a hand
-    // past the last is the main one. With something in that hand, their yaw and pitch are the
+    // most of those asked, one below 0 throwing before anything's done, which disconnects them
+    // (CAL-3028); a hand past the last is the main one. With something in that hand, their yaw and pitch are the
     // packet's, wrapped, where they differ, `absSnapRotationTo`, the pitch within 90 either way;
     // then their game mode uses it, `use_held`, what it set off sent at once. Their idle time's from now,
     // `resetLastActionTime` (CAL-356), and an item a feature keeps off waits for features.
@@ -151908,8 +152034,8 @@ impl Network {
     // as `use_item_on`'s is.
     fn use_item(mut self, con: mut Connection, u: ServerboundUseItem) -> bool {
         if u.sequence < 0 {
-            self.suppress("use_item", "net.minecraft.network.protocol.game.ServerboundUseItemPacket", "java.lang.IllegalArgumentException: Expected packet sequence nr >= 0")
-            return true
+            self.packet_failed(mut con, "use_item", "net.minecraft.network.protocol.game.ServerboundUseItemPacket", "java.lang.IllegalArgumentException: Expected packet sequence nr >= 0")
+            return false
         }
         if u.sequence > con.player.ack {
             con.player.ack = u.sequence
@@ -162940,6 +163066,19 @@ impl Network {
             return journal_fresh
         }
         self.drop_deferred_auth(mut con)
+        if not con.left_said {
+            self.lost_said(con)
+        }
+        // One a hot restart asked back to configuration never joined this process: their data
+        // stays as the old server saved it (CAL-909).
+        if con.registry_configuring or (con.phase == Phase.Play and not con.carried.reconfiguring) {
+            return self.leave_with(mut con, journal_fresh)
+        }
+        return journal_fresh
+    }
+
+    // What `onDisconnect` logs first of a connection that's gone: whose it was and why.
+    fn lost_said(mut self, con: Connection) {
         let reason = match con.reason {
             some(r) => r.value.get_string(self.lang),
             none => Component.translatable("multiplayer.disconnect.generic", []).get_string(self.lang),
@@ -162970,12 +163109,11 @@ impl Network {
                 self.logs.push(Entry.info("{who_closed(con)} closed the connection after the server sent it {last_packet(last_out, Bound.Clientbound)} and it sent {last_packet(con.last_received, Bound.Serverbound)}"))
             }
         }
-        // One a hot restart asked back to configuration never joined this process: their data
-        // stays as the old server saved it (CAL-909).
-        if con.registry_configuring or (con.phase == Phase.Play and not con.carried.reconfiguring) {
-            return self.leave_with(mut con, journal_fresh)
-        }
-        return journal_fresh
+    }
+
+    // What everyone's told as the player `p` leaves, `removePlayerFromWorld`.
+    fn left_message(self, p: GameProfile) -> Component {
+        return Component.translatable("multiplayer.player.left", [self.player_name(p)]).colored("yellow")
     }
 
     // Takes a player who left out of the world, as `removePlayerFromWorld` and `PlayerList.remove`
@@ -163042,8 +163180,10 @@ impl Network {
         // Everyone told they left, then a sleeper woken, `ServerPlayer.disconnect`, before
         // `PlayerList.remove` (CAL-1354).
         if goodbye {
-            let message = Component.translatable("multiplayer.player.left", [self.player_name(p)]).colored("yellow")
-            if let said = self.quit_message(mut con, message, mut fresh) { self.broadcast_system(said, Look.Quiet) }
+            if not con.left_said {
+                let message = self.left_message(p)
+                if let said = self.quit_message(mut con, message, mut fresh) { self.broadcast_system(said, Look.Quiet) }
+            }
         } else if let contents = self.closing_slots(con) {
             // A management kick removes the menu here. The later quit has no screen left.
             _ = self.closing_message(mut con, EVENT_CONTAINER_CLOSE, none, some(contents))
@@ -163241,7 +163381,7 @@ impl Network {
         var fresh = journal_fresh
         let p = con.profile.copy() else return fresh
         let board_before = self.world.scoreboard.stamp()
-        let message = Component.translatable("multiplayer.player.left", [self.player_name(p)]).colored("yellow")
+        let message = self.left_message(p)
         if let said = self.quit_message(mut con, message, mut fresh) { self.broadcast_system(said, Look.Quiet) }
         con.player.stats.award_custom("leave_game", 1)
         let scored = con.player.stats.take_scored()
@@ -166757,15 +166897,6 @@ fn read_click(rd: mut Reader, items: usize, types: usize) -> Click ! DecodeError
     return click
 }
 
-// Whether a furnace's result taken in the click under way threw as its recipes used were
-// awarded, `furnace_taken` (CAL-1141).
-fn threw_in_click(con: Connection) -> bool {
-    return match con.player.container {
-        some(open) => open.threw,
-        none => false,
-    }
-}
-
 // The click packet as its record's `toString` writes it, as `onPacketError` logs it, with each
 // hashed stack by its item's and types' network IDs.
 fn click_text(c: ServerboundContainerClick, click: Click, input: i32) -> String {
@@ -168485,10 +168616,11 @@ fn user(con: Connection) -> String {
 // `toString` writes it, from the reader's message, which is vanilla's own.
 // Whether vanilla's configuration listener hands `p` to the server thread to run as the next tick
 // starts, `ensureRunningOnSameThread`: the known packs, the end of configuration, a resource
-// pack's answer and a custom click action. The client's information, the code of conduct, the
-// keep-alive, pongs, plugin channels and cookies it handles as they're read (CAL-150).
+// pack's answer, a custom click action and, since 26.4, the code of conduct (CAL-3028). The
+// client's information, the keep-alive, pongs and cookies it handles as they're read (CAL-150).
 fn on_server_thread_configuration(p: ConfigurationIn) -> bool {
     return match p {
+        ConfigurationIn.AcceptCodeOfConduct(_) => true,
         ConfigurationIn.SelectKnownPacks(_) => true,
         ConfigurationIn.FinishConfiguration(_) => true,
         ConfigurationIn.ResourcePack(_) => true,
@@ -168498,11 +168630,12 @@ fn on_server_thread_configuration(p: ConfigurationIn) -> bool {
 }
 
 // Whether `p`, scheduled for the next tick's start, answers a configuration task: the known
-// packs, the end of configuration, or a resource pack's last word, `isTerminal`, which the rig's
-// gate stops waiting for once it's read (CAL-1268).
+// packs, the code of conduct, the end of configuration, or a resource pack's last word,
+// `isTerminal`, which the rig's gate stops waiting for once it's read (CAL-1268).
 fn answers_task(p: Inbound) -> bool {
     return match p {
         Inbound.Configuration(c) => match c {
+            ConfigurationIn.AcceptCodeOfConduct(_) => true,
             ConfigurationIn.SelectKnownPacks(_) => true,
             ConfigurationIn.FinishConfiguration(_) => true,
             ConfigurationIn.ResourcePack(r) => r.action.is_terminal(),
@@ -173959,7 +174092,7 @@ fn an_address_has_so_many_connections_before_its_players_join() {
 }
 
 @test
-fn a_client_held_through_a_crash_no_longer_counts() {
+fn a_client_held_through_a_crash_is_carried_on() {
     let net = Net.new()!
     var server = network_for_test(Link.live(net))
     let port = net.listen("127.0.0.1", 0)!
@@ -173969,6 +174102,14 @@ fn a_client_held_through_a_crash_no_longer_counts() {
     GameProfile.offline("Alice").write(mut profile)
     let held = Resume { decoder: Decoder.new().handed(), encoder: Encoder.new().handed(), profile: profile.into_bytes(), information: List<u8>(), protocol: PROTOCOL_VERSION, host: String("play.example"), port: 25565, transferred: false, peer: String("203.0.113.7 4000") }
     assert(server.resume_held(c, held, 0) and server.open() == 1 and server.unjoined_for_test() == 0)
+    // Plugins read what they did of the connection before the crash, and a hot restart hands the
+    // protocol on (CAL-3099).
+    let con = server.take_conn(c.slot())!
+    let seen = server.conn_snapshot(con)
+    let handed = con.hooks.client_protocol
+    assert(seen.protocol == PROTOCOL_VERSION and handed == PROTOCOL_VERSION, "protocol {seen.protocol}, handed on as {handed}")
+    assert(seen.host == "play.example" and seen.typed_host == "play.example" and seen.port == 25565, "{seen.host} {seen.typed_host} {seen.port}")
+    server.put_conn(c.slot(), con)
     net.free()
 }
 
@@ -176979,6 +177120,65 @@ fn replay_keeps_block_updates_from_an_empty_dimension() {
         server.levels[1].block_updated_from_air(32, 38, -31)
         assert(server.levels[1].has_held_changes() == retained, "recording and replay must both retain unwatched block updates")
     }
+}
+
+// CAL-3029: a block set where no one's in the level, in a chunk that doesn't tick, is dropped as
+// the level's changes are sent, as vanilla never marks it, not held for the first player to come.
+@test
+fn blocks_set_with_no_one_there_are_dropped() {
+    let net = Net.new()!
+    let (joined, _, _) = connected_server(net)
+    var server = joined
+    server.levels[1].track_broadcasts = true
+    assert(not server.levels[1].sendable(ChunkPos { x: 2, z: -2 }))
+    server.levels[1].block_updated_from_air(32, 38, -31)
+    assert(server.levels[1].has_held_changes())
+    server.broadcast_changes(1)
+    assert(not server.levels[1].has_held_changes(), "a block set with no one there waits for the first to come")
+}
+
+// CAL-3028: a click or a selection vanilla would fail, but which the server can't go through at all,
+// as it has no registries or items to read it with, is its own fault, so the player goes on.
+@test
+fn packets_we_cant_handle_keep_the_player() {
+    let net = Net.new()!
+    let (network, slot) = ticking_server(net)
+    var server = network
+    server.world.registries = none
+    var con = server.take_conn(slot)!
+    let logged = server.logs.len()
+    assert(server.container_click(mut con, ServerboundContainerClick { container_id: 0, state_id: 0, slot: -1i16, button: 0i8, input: SWAP, rest: [0u8, 0u8] }), "a click we can't read ends the connection")
+    server.items = none
+    server.packet_items = none
+    server.select_bundle_item(mut con, ServerboundSelectBundleItem { slot_id: 0, selected_item_index: 0 })
+    assert(not con.closing and not con.gone and server.logs.len() == logged)
+    server.put_conn(slot, con)
+}
+
+// CAL-3028: a player back from play to get the registries again, which vanilla's never are, may
+// still answer for a pack they were offered in play. It's logged, and they go on; one who joins
+// for the first time and answers for a pack out of turn is disconnected, as on vanilla.
+@test
+fn a_pack_answered_out_of_turn_keeps_who_came_back() {
+    let net = Net.new()!
+    let (network, slot) = ticking_server(net)
+    var server = network
+    var con = server.take_conn(slot)!
+    con.phase = Phase.Configuration
+    con.outbound = State.Configuration
+    con.registry_configuring = true
+    con.task = some(Task.SynchronizeRegistries)
+    con.tasks = [Task.ResumePlay]
+    let answer = ServerboundResourcePack { pack: Uuid.new(1, 2), action: ResourcePackAction.SuccessfullyLoaded }
+    let logged = server.logs.len()
+    assert(server.configuration_packet(mut con, ConfigurationIn.ResourcePack(answer), 0), "a late answer ends the connection")
+    assert(not con.closing and not con.gone and is(con.task, Task.SynchronizeRegistries) and con.tasks.len() == 1)
+    assert(server.logs.len() == logged + 1 and server.logs[logged].message.starts_with("Failed to handle packet ServerboundResourcePackPacket[id="))
+
+    con.registry_configuring = false
+    con.tasks = [Task.JoinWorld]
+    assert(not server.configuration_packet(mut con, ConfigurationIn.ResourcePack(answer), 0) and con.closing, "an answer out of turn lets the connection go on")
+    server.put_conn(slot, con)
 }
 
 @test

@@ -726,7 +726,8 @@ const TERRAIN_BATCH: usize = 4
 // 16 × 16 chunks within `REACH` of it, as far as the jobs it needs reach through their ranks
 // (D214), while it's one of the last `RECENT` chunks wanted and was wanted in the last
 // `RECENT_NANOS`. Every `CHECK_EVERY` wanted, if more than `MOST_FAR` chunks' terrain is kept
-// outside the marked cells, the scheduler starts again.
+// outside the marked cells, what nothing needs of it is let go. The scheduler starts again only
+// if that leaves more than twice as much outside `needed_cells`.
 const CELL_SHIFT: i32 = 4
 const REACH: i32 = 10
 const RECENT: usize = 512
@@ -1849,7 +1850,9 @@ fn nibbles(layer: List<i8>) -> List<u8> {
 /// A chunk's root as `ChunkMap.upgradeChunkTag` gives it: as it is if it was saved by 26.3, else
 /// upgraded by vanilla's fixes from its `DataVersion`, -1 without one, with the dimension and the
 /// generator. `none` where the fixes throw, which vanilla reports as the chunk failing to load,
-/// with what they threw, as Java's `toString` writes it, put in `thrown` (CAL-1131).
+/// with what they threw, as Java's `toString` writes it, put in `thrown` (CAL-1131), or where the
+/// chunk has more in it than the game ever saved, with what that is
+/// ([D2646](../../docs/decisions/D2646.md)).
 pub fn upgrade(fields: own JavaHashMap<String, Tag>, context: ChunkContext, lines: mut List<Entry>, thrown: mut String?) -> JavaHashMap<String, Tag>? {
     var version = -1
     if fields.contains("DataVersion") {
@@ -1864,17 +1867,18 @@ pub fn upgrade(fields: own JavaHashMap<String, Tag>, context: ChunkContext, line
     var fixed: JavaHashMap<String, Tag>? = none
     var said: String? = none
     match upgrade_chunk(fields, version, FixContext { dimension: context.dimension.copy() ?? String("minecraft:overworld"), generator: context.generator.copy() }, mut warned) {
-        Fixed.Fixed(m) => fixed = some(m),
-        Fixed.Threw(first, exception) => {
+        ok(Fixed.Fixed(m)) => fixed = some(m),
+        ok(Fixed.Threw(first, exception)) => {
             said = first
             thrown = some(exception)
         },
         // What `DataFixerUpper.update` logged at ERROR, the chunk as it was (CAL-836).
-        Fixed.Logged(error, Tag.Compound(m)) => {
+        ok(Fixed.Logged(error, Tag.Compound(m))) => {
             said = some(error)
             fixed = some(m)
         },
-        _ => {},
+        ok(_) => {},
+        err(why) => thrown = some(why),
     }
     for w in warned {
         lines.push(Entry.warn(w.copy()))
@@ -2132,7 +2136,7 @@ pub enum Ask {
     Batched(u64)
     /// The store has those of the batches up to the one numbered so, but for those of the chunks given.
     Stored(u64, List<ChunkPos>)
-    /// The journal has failed, so nothing takes them to the store any more.
+    /// A store has ended, so nothing takes them to the store any more.
     StoreLost
     // A save encoded, with the place it was asked in among saves, its save generation, and its
     // bytes (none if encoding failed).
@@ -3273,10 +3277,11 @@ pub fn step_io(s: mut IoState, asks: mut Receiver<Ask>, wait_for_ask: bool) -> b
             s.gate_failed_from = 0
         },
         // What waited for the journal may go, written with the rest that may by the
-        // IO thread's loop (CAL-1750, CAL-1796).
+        // IO thread's loop (CAL-1750, CAL-1796). Batches that failed before are in it too
+        // (CAL-2891).
         Ask.Durable(t) => {
-            let allowed = if s.gate_failed_from > 0 and t >= s.gate_failed_from { s.gate_failed_from - 1 } else { t }
-            s.writes.advance(allowed, s.now_ns())
+            s.gate_failed_from = 0
+            s.writes.advance(t, s.now_ns())
             if s.encoding.is_empty() and not s.waiting_flushes.is_empty() {
                 s.drain_waiting_flushes()
             }
@@ -3600,6 +3605,7 @@ impl IoState {
             encoding: self.encoding.len(),
             oldest_write_ms: (self.writes.waited(self.now_ns()) ?? 0) / 1000000,
             sealed: self.sealed,
+            unstored: self.unstored.saves.len(),
         })
     }
 
@@ -8414,7 +8420,9 @@ impl GenOut {
             } else {
                 s.evict_stalls += 1
                 if sched.evict_queue_empty() or s.evict_stalls >= 64usize {
-                    if sched.proto_count() > most_far * 2 and sched.kept_outside(s.hot, CELL_SHIFT) > most_far * 2 {
+                    // One started again makes what's still needed again, so it's worth it only for
+                    // what isn't.
+                    if sched.proto_count() > most_far * 2 and sched.kept_outside(needed_cells(s), CELL_SHIFT) > most_far * 2 {
                         s.renew_due = true
                     } else {
                         s.evict_active = false
@@ -10406,6 +10414,27 @@ fn wanted(s: mut GenState, x: i32, z: i32) {
     s.wants += 1
 }
 
+// The cells whose terrain a scheduler started again would make again: those marked by the chunks
+// wanted lately, and those about each chunk still asked for or held decorated, however long ago it
+// was wanted. Many held chunks far from each other keep more than `MOST_FAR` between them, and
+// starting again for those would go on for good (CAL-2692).
+fn needed_cells(s: GenState) -> Map<i64, u32> {
+    var about = OpenHashSet<i64>()
+    for (k, _) in s.asked {
+        about.insert(chunk_key(i32.wrap(k) >> CELL_SHIFT, i32.wrap(k >> 32) >> CELL_SHIFT))
+    }
+    for (k, _) in s.init_held {
+        about.insert(chunk_key(i32.wrap(k) >> CELL_SHIFT, i32.wrap(k >> 32) >> CELL_SHIFT))
+    }
+    var cells = s.hot.copy()
+    for c in about {
+        // `REACH` is less than a cell, so what's within it is in the cell or one beside it.
+        let (cx, cz) = (i32.wrap(c), i32.wrap(c >> 32))
+        mark_bounds(mut cells, cx - 1, cx + 1, cz - 1, cz + 1, true)
+    }
+    return cells
+}
+
 // Marks the cells within `[cx0..=cx1] x [cz0..=cz1]` once more, or once fewer.
 fn mark_bounds(hot: mut Map<i64, u32>, cx0: i32, cx1: i32, cz0: i32, cz1: i32, more: bool) {
     for cz in cz0..cz1 + 1 {
@@ -10463,6 +10492,8 @@ pub struct IoDiag {
     pub encoding: usize = 0
     pub oldest_write_ms: u64 = 0
     pub sealed: bool = false
+    // How many saves are kept till the store has them (CAL-3017).
+    pub unstored: usize = 0
 }
 
 fn gen_seq_diag(s: GenState) -> GenSeqDiag {
@@ -10594,12 +10625,14 @@ impl ChunkGate {
         return ChunkGate { to: to }
     }
 
-    /// The journal's batches up to the game time `tick` are on the disk.
+    /// The journal's batches up to the game time `tick` are on the disk, those that failed before
+    /// among them.
     pub fn durable(mut self, tick: u64) {
         self.to.send(Ask.Durable(tick))
     }
 
-    /// A journal batch at or before `tick` failed to persist; latches gate failure.
+    /// A journal batch at or before `tick` failed to persist: nothing newer is written until
+    /// `durable` says it's on the disk after all.
     pub fn failed(mut self, tick: u64) {
         self.to.send(Ask.Failed(tick))
     }
@@ -10610,7 +10643,7 @@ impl ChunkGate {
         self.to.send(Ask.Stored(batch, refused))
     }
 
-    /// The journal has failed, so no batch takes anything to the store from here.
+    /// Nothing is saved to the store any more, as one that shares the journal has ended.
     pub fn store_lost(mut self) {
         self.to.send(Ask.StoreLost)
     }
@@ -12013,6 +12046,14 @@ impl ChunkJobs {
         let release = held.sender()
         self.to_asks.send(Ask.Stall(held))
         return some(release)
+    }
+
+    /// For a test: what the IO thread holds, if it's started (CAL-2891).
+    pub fn io_for_test(mut self) -> IoDiag? {
+        if self.storage != none { return none }
+        var reply = Receiver<IoDiag>()
+        self.to_asks.send(Ask.Diag(reply.sender()))
+        return reply.wait()
     }
 
     /// What the chunks are saved with, for the rescue journal (CAL-1040).

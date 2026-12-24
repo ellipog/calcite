@@ -1,14 +1,15 @@
 module test.render_maps
 
-// Maps of a saved world, `calcite --render` (CAL-2496): what each pixel is, for a world this test
-// writes, and what the command says and leaves on the disk.
+// Maps of a saved world, `calcite --render` (CAL-2496), and slices of it (CAL-2497): what each pixel
+// is, for a world this test writes, and what the command says and leaves on the disk.
 
 import nbt.tag.{Tag}
 import protocol.ids.{DATA_VERSION}
 import render.cells.{Cells, Found, Grid, Ground, Kind, Layer, Look, clear}
-import render.colors.{BIOMES, BLOCKS, height, named, sloped, sunk}
-import render.command.{Job, Outcome, free_name, read_job, run}
+import render.colors.{BIOMES, BLOCKS, between, height, named, sloped, sunk}
+import render.command.{Job, Outcome, free_name, read_job, run, word_of}
 import render.map.{Area, View, draw}
+import render.slice.{Cut, Line, draw as draw_slice, heights as heights_along}
 import render.world.{Palette, World, chunk_cells}
 import server.i18n.{Locale}
 import server.log.{Entry}
@@ -338,6 +339,18 @@ fn packed(pos: ChunkPos, longs: usize, sections: i32) -> JavaHashMap<String, Tag
     return out
 }
 
+// A chunk from before chunks said what version they're of, with one more bed than a chunk has blocks.
+// Each gets a block entity as it's upgraded.
+fn beds(pos: ChunkPos) -> JavaHashMap<String, Tag> {
+    var part = JavaHashMap<String, Tag>()
+    part.insert("Y", Tag.Byte(4))
+    part.insert("Blocks", Tag.ByteArray([26; 65537]))
+    part.insert("Data", Tag.ByteArray([0; 2048]))
+    var out = with(numbered_slope(pos), "Sections", some(Tag.List([Tag.Compound(part)])))
+    _ = out.remove("DataVersion")
+    return out
+}
+
 // The chunk without the field `name` of its `Level`, or with it as `value`.
 fn with(given: own JavaHashMap<String, Tag>, name: str, value: Tag?) -> JavaHashMap<String, Tag> {
     var out = given
@@ -388,9 +401,9 @@ fn old_world(dir: String) {
     bed.insert("z", Tag.Int(9))
     bed.insert("color", Tag.Int(11))
     chunks.push(with(numbered(at(5), |_x, y, _z| if y == 0 { 26 } else { 0 }, |_x, _y, _z| 0), "TileEntities", some(Tag.List([Tag.Compound(bed)]))))
-    // Sections larger than any there are, and more of them than there's room for.
+    // One that's as it should be, and two with more in them than there's room for.
     chunks.push(packed(at(6), 256, 1))
-    chunks.push(packed(at(7), 1920, 1))
+    chunks.push(beds(at(7)))
     chunks.push(packed(at(8), 256, 257))
     var stored = List<(ChunkPos, List<u8>?)>()
     for (i, c) in chunks.enumerate() {
@@ -403,6 +416,23 @@ fn old_world(dir: String) {
     // Names that aren't a region's file.
     make_dir_all("{world}/region/r.1.0.mca")!
     write("{world}/region/r.00.0.mca", List<u8>())!
+
+    // A chunk's light goes on under the Nether and over it, but its blocks don't.
+    var lit = List<Tag>()
+    for y in [-1i8, 3, 16] {
+        var part = JavaHashMap<String, Tag>()
+        part.insert("Y", Tag.Byte(y))
+        part.insert("BlockLight", Tag.ByteArray([0; 2048]))
+        if y == 3 {
+            part.insert("Palette", Tag.List([older_block("netherrack")]))
+            part.insert("BlockStates", Tag.LongArray([0; 256]))
+        }
+        lit.push(Tag.Compound(part))
+    }
+    match chunk_cells(at(0), with(packed(at(0), 256, 1), "Sections", some(Tag.List(lit))), "minecraft:the_nether", Palette.new()) {
+        Found.Chunk(cells) => check(cells.min_y() == 0 and cells.max_y() == 255 and cells.look(0, 63, 0).kind == Kind.Solid, "the old Nether goes from {cells.min_y()} to {cells.max_y()}"),
+        _ => panic("the old Nether's chunk isn't drawn"),
+    }
 
     let out = "{dir}/old.png"
     let blocks = old_view(world, "blocks", out)
@@ -576,20 +606,113 @@ fn pixels(world: String) {
     println("ok pixels")
 }
 
+// Each block of a line: from one end to the other, never past a neighbor and never farther from the
+// line than half a block each way. A slanted one has some columns twice.
+fn straight() {
+    let cases: List<(Line, i64)> = [
+        (Line { x1: 3, z1: 4, x2: 3, z2: 4 }, 1),
+        (Line { x1: -5, z1: 7, x2: 20, z2: 7 }, 26),
+        (Line { x1: 2, z1: 9, x2: 2, z2: -9 }, 19),
+        (Line { x1: 0, z1: 0, x2: 30, z2: 40 }, 51),
+        (Line { x1: 100, z1: -100, x2: -100, z2: 100 }, 284),
+        (Line { x1: -7, z1: 3, x2: 90, z2: -1 }, 98),
+        (Line { x1: -30000000, z1: -30000000, x2: 30000000, z2: 30000000 }, 84852815),
+    ]
+    for (line, blocks) in cases {
+        check(line.blocks() == blocks, "{line.x1}, {line.z1} to {line.x2}, {line.z2} is {line.blocks()} blocks")
+        check(line.at(0) == (line.x1, line.z1) and line.at(blocks - 1) == (line.x2, line.z2), "it goes from one end to the other")
+        let steps = (blocks - 1).max(1)
+        var last = line.at(0)
+        for i in 1i64..blocks.min(5000) {
+            let (x, z) = line.at(i)
+            let away = (2 * (i64(x) - i64(line.x1)) * steps - 2 * i * (i64(line.x2) - i64(line.x1))).abs().max((2 * (i64(z) - i64(line.z1)) * steps - 2 * i * (i64(line.z2) - i64(line.z1))).abs())
+            check(away <= steps, "block {i} is {x}, {z}, off the line")
+            check((x - last.0).abs() <= 1 and (z - last.1).abs() <= 1, "block {i} is {x}, {z}, after {last.0}, {last.1}")
+            last = (x, z)
+        }
+    }
+    println("ok lines")
+}
+
+// What the hills have at a place, and the biome it's in, or none above and below their layer.
+fn hill(x: i32, y: i32, z: i32) -> (u32?, u32?) {
+    if y < 64 or y > 79 {
+        return (none, none)
+    }
+    let top = land(x, z)
+    let biome: u32 = if (x & 15) < 8 { 0x90B65A } else { 0x2F7A35 }
+    if y > top {
+        return (none, some(between(biome, 0xFFFFFF, 60, 100)))
+    }
+    return (some(BLOCKS[if y == top { 1 } else { 10 }]), some(biome))
+}
+
+fn slices(world: String) {
+    var ground = World.new("{world}/{INSIDE}", "minecraft:overworld")
+    let regions = ground.regions()!
+    for line in [Line { x1: -32, z1: 5, x2: 31, z2: 5 }, Line { x1: -3, z1: 31, x2: -3, z2: -32 }, Line { x1: 31, z1: -32, x2: -32, z2: 20 }, Line { x1: 7, z1: -9, x2: 7, z2: -9 }] {
+        for scale in [1, 2, 5, 16] {
+            let cut = Cut { line: line, low: 61, high: 84 }
+            let blocks = draw_slice(mut ground, some(regions.copy()), View.Blocks, cut, scale)
+            let biomes = draw_slice(mut ground, some(regions.copy()), View.Biomes, cut, scale)
+            let width = usize.wrap((line.blocks() - 1) / i64(scale) + 1)
+            let rows = usize.wrap(23 / scale + 1)
+            check(blocks.image.width() == width and blocks.image.height() == rows and biomes.image.width() == width, "{blocks.image} at {scale}")
+            check(blocks.unreadable == 0 and blocks.newer == 0 and blocks.chunks > 0, "{blocks.chunks} chunks")
+            for px in 0..width {
+                let (x, z) = line.at(i64.wrap(px) * i64(scale))
+                for up in 0..rows {
+                    let y = 61 + i32.wrap(up) * scale
+                    let (block_there, biome_there) = hill(x, y, z)
+                    let what = "{x}, {y}, {z} at {scale}"
+                    check(pixel(blocks.image, px, rows - 1 - up) == block_there, "the block at {what}: {blocks.image.get(px, rows - 1 - up)}")
+                    check(pixel(biomes.image, px, rows - 1 - up) == biome_there, "the biome at {what}: {biomes.image.get(px, rows - 1 - up)}")
+                }
+            }
+        }
+    }
+
+    // Through one chunk of each other kind, which come to what they do in a map.
+    let line = Line { x1: 191, z1: 8, x2: 32, z2: 8 }
+    let cut = Cut { line: line, low: 48, high: 79 }
+    let map = draw(mut ground, regions, View.Biomes, Area { x1: 32, z1: 8, x2: 191, z2: 8 }, 1)
+    let slice = draw_slice(mut ground, some(regions.copy()), View.Blocks, cut, 1)
+    check(slice.chunks == map.chunks and slice.unreadable == map.unreadable and slice.newer == map.newer and slice.unreadable == 3, "{slice.chunks} drawn, {slice.unreadable} unreadable, {slice.newer} of a newer version")
+    // The chunk at 2, 0 is at the right end: sand up to y 58, water up to 63, and nothing over it.
+    let sea = 159usize - 5
+    check(pixel(slice.image, sea, 31 - 10) == some(BLOCKS[2]) and pixel(slice.image, sea, 31 - 11) == some(BLOCKS[12]) and pixel(slice.image, sea, 31 - 15) == some(BLOCKS[12]), "the sea's bottom and top")
+    check(pixel(slice.image, sea, 31 - 16) == none, "nothing over the sea")
+    check(pixel(slice.image, 159 - 20, 0) == some(named("create:cogwheel")), "a plugin's block")
+    for cx in [4usize, 5, 6, 8, 11] {
+        for y in 0usize..32 {
+            check(pixel(slice.image, 191 - cx * 16 - 5, y) == none, "chunk {cx} is left clear")
+        }
+    }
+    check(heights_along(mut ground, some(regions.copy()), line, 1) == some((64, 79)), "as high as the first chunk that's drawn")
+    check(heights_along(mut ground, some(regions.copy()), Line { x1: 64, z1: 8, x2: 111, z2: 8 }, 1) == none, "no chunk along it is drawn")
+    println("ok slices")
+}
+
 // Chunks of stone, each a flat one 16 blocks higher the farther south it is, wherever `there` has it.
 struct Steps {
     there: List<ChunkPos>
-    // The row of the region opened last.
+    // The row of the region opened last, and the chunks it was asked to get ready.
     row: i32 = -100
+    wanted: List<ChunkPos> = List<ChunkPos>()
 }
 
 impl Ground for Steps {
-    fn open(mut self, region: ChunkPos) {
+    fn open(mut self, region: ChunkPos, wanted: List<ChunkPos>) {
         check(region.z >= self.row, "the regions come a row at a time from the north")
+        for pos in wanted {
+            check(pos.x >> 5 == region.x and pos.z >> 5 == region.z, "{pos.x}, {pos.z} is asked for with another region")
+        }
+        self.wanted = wanted.copy()
         self.row = region.z
     }
 
     fn chunk(self, pos: ChunkPos) -> Found {
+        check(self.wanted.contains(pos), "{pos.x}, {pos.z} is read without having been asked for")
         if not self.there.contains(pos) {
             return Found.Missing
         }
@@ -616,6 +739,10 @@ fn gaps() {
     println("ok gaps")
 }
 
+fn name_of(folder: String, of: Job) -> String {
+    return free_name(folder, "world", of.dimension, word_of(of.view))
+}
+
 fn job(args: List<String>) -> Job ! String {
     let parts = try split(args)
     return try read_job(Locale.En, parts.calcite, parts.vanilla)
@@ -640,6 +767,38 @@ fn refused(option: str, value: str, want: str) {
         err(e) => e,
     }
     check(why.contains(want), "{option} {value}: {why}")
+}
+
+// Slices by the command.
+fn slice_command(dir: String, world: String) {
+    refused("--slice", "1,2,3", "X1,Z1,X2,Z2, such as -256,0,255,0, not 1,2,3")
+    refused("--y", "low", "--y takes the height of a block")
+    refused("--y", "-64,319", "--y only goes with --slice")
+    for (more, want) in [(["--area", "0,0,9,9"], "--area can't be used with --slice"), (["--view", "heights"], "--view heights can't be used with --slice")] {
+        var args: List<String> = ["--render", "world", "--slice", "0,0,9,9"]
+        for word in more {
+            args.push(String(word))
+        }
+        let why = match job(args) {
+            ok(_) => String("nothing"),
+            err(e) => e,
+        }
+        check(why == want, why.copy())
+    }
+    let out = "{dir}/slice.png"
+    let full = ran(["--render", world.copy(), "--slice", "-32,-32,31,31", "--out", out.copy()])
+    check(full.failed == none and full.lines == ["Drew a slice through 4 chunks of minecraft:overworld, from -32, -32 to 31, 31 and height 64 to 79, into {out} (90 × 16 pixels)"], "{full.lines} {full.failed}")
+    let part = ran(["--render", world.copy(), "--slice", "31,0,-32,0", "--y", "90,60", "--scale", "4", "--view", "biomes", "--out", out.copy()])
+    check(part.failed == none and part.lines == ["Drew a slice through 4 chunks of minecraft:overworld, from 31, 0 to -32, 0 and height 60 to 90, into {out} (16 × 8 pixels)"], "{part.lines} {part.failed}")
+    let image = Image.decode(read(out)!)!
+    check(image.width() == 16 and pixel(image, 0, 6) == some(0x2F7A35) and pixel(image, 0, 7) == none, "the picture's the new one")
+    failed(ran(["--render", world.copy(), "--slice", "64,8,111,8", "--out", out.copy()]), "no finished chunk")
+    failed(ran(["--render", world.copy(), "--slice", "-9000000,0,9000000,0", "--y", "0,99", "--out", out.copy()]), "the picture would be 18000001 × 100 pixels, and the most is 67108864. Use --scale 6 or a smaller --slice")
+    failed(ran(["--render", world.copy(), "--slice", "-32,0,31,0", "--y", "80,90", "--out", out.copy()]), "minecraft:overworld has nothing at the heights --y gives: it goes from 64 to 79")
+    remove_file(out)!
+    let named_one = job(["--render", world.copy(), "--slice", "0,0,9,9", "--view", "biomes"])!
+    check(free_name(dir, "world", named_one.dimension, named_one.called(word_of(named_one.view))) == "world-biomes-slice.png", "its name")
+    println("ok slice command")
 }
 
 fn command(dir: String, world: String) {
@@ -669,11 +828,11 @@ fn command(dir: String, world: String) {
     // Without `--out`, a name nothing in the folder has.
     let blocks = job(["--render", world.copy()])!
     let nether = job(["--render", world.copy(), "--view", "biomes", "--dimension", "the_nether"])!
-    check(blocks.out == none and free_name(dir, "world", blocks) == "world-blocks.png", free_name(dir, "world", blocks))
-    check(free_name(dir, "world", nether) == "world-the_nether-biomes.png", free_name(dir, "world", nether))
+    check(blocks.out == none and name_of(dir, blocks) == "world-blocks.png", name_of(dir, blocks))
+    check(name_of(dir, nether) == "world-the_nether-biomes.png", name_of(dir, nether))
     write("{dir}/world-blocks.png", List<u8>())!
     write("{dir}/world-blocks-2.png", List<u8>())!
-    check(free_name(dir, "world", blocks) == "world-blocks-3.png", free_name(dir, "world", blocks))
+    check(name_of(dir, blocks) == "world-blocks-3.png", name_of(dir, blocks))
     remove_file("{dir}/world-blocks.png")!
     remove_file("{dir}/world-blocks-2.png")!
 
@@ -752,6 +911,7 @@ fn record(key: String) -> Record {
 
 pub fn main() {
     colors()
+    straight()
     surfaces()
     gaps()
     damaged_heights()
@@ -761,8 +921,10 @@ pub fn main() {
     let before = files(world)
     check(before.len() == 5, "4 region files and the large chunk's: {before.len()}")
     pixels(world)
+    slices(world)
     old_world(dir)
     command(dir, world)
+    slice_command(dir, world)
     journal(dir, world)
     // Its older chunks were upgraded for the pictures alone.
     check(files(world) == before, "every file of the world is as it was, and there's no other")
