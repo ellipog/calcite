@@ -1,12 +1,13 @@
 module tools.jar2calcite.reflect
 
-import tools.jar2calcite.classfile.{ACC_ABSTRACT, ACC_ENUM, ACC_INTERFACE, ACC_PUBLIC, ACC_STATIC, Annotation, Element, names_in, signature}
+import tools.jar2calcite.classfile.{ACC_ABSTRACT, ACC_ENUM, ACC_INTERFACE, ACC_PRIVATE, ACC_PUBLIC, ACC_STATIC, Annotation, Element, names_in, signature}
 import tools.jar2calcite.flow.{Asks, Flow, GSON, Names, Site, Value, follow, has_variable, is_token}
 import tools.jar2calcite.library.{Lib}
 import tools.jar2calcite.loaders.{World, shown_class, shown_text}
-import tools.jar2calcite.program.{Program, Reflected, begin}
+import tools.jar2calcite.program.{Program, Reflected, begin, is_library}
 import tools.jar2calcite.saved.{keep_saved}
 import tools.jar2calcite.versions.{sort_out}
+import tools.jar2calcite.waiting.{is_name_byte}
 
 // What a plugin reaches by name as it runs, and so has to be kept: `Class.forName`, the fields a
 // config is read into, the methods a command framework finds by their annotations, the constructors a
@@ -31,6 +32,8 @@ const ACC_TRANSIENT: u16 = 0x80
 
 /// Where Gson's annotations are.
 pub const GSON_NOTES: str = "Lcom/google/gson/annotations/"
+/// And those that say what Byte Buddy gives a parameter.
+pub const BUDDY_NOTES: str = "Lnet/bytebuddy/implementation/bind/annotation/"
 
 /// The library's classes `jrt.gson_objects` can read and write, with those that are one of them.
 const GSON_KNOWS: [str; 17] = ["java/lang/String", "java/lang/Number", "java/lang/Boolean", "java/lang/Character", "java/lang/Enum", "java/lang/Class", "java/lang/StringBuilder", "java/lang/StringBuffer", "java/lang/Iterable", "java/util/Map", "java/util/UUID", "java/util/concurrent/atomic/AtomicInteger", "java/util/concurrent/atomic/AtomicLong", "java/util/concurrent/atomic/AtomicBoolean", "java/net/URI", "java/net/URL", "com/google/gson/JsonElement"]
@@ -43,6 +46,8 @@ const READ: i32 = 2
 pub const FIELDS: i32 = 1
 pub const METHODS: i32 = 2
 pub const CONSTRUCTORS: i32 = 4
+/// And whether a class made as the plugin runs can extend or implement it.
+const EXTENDED: i32 = 8
 
 /// What an object stream calls on an object, though most of these are private.
 pub const SAVES: [(str, str); 4] = [("writeObject", "(Ljava/io/ObjectOutputStream;)V"), ("readObject", "(Ljava/io/ObjectInputStream;)V"), ("writeReplace", "()Ljava/lang/Object;"), ("readResolve", "()Ljava/lang/Object;")]
@@ -72,7 +77,7 @@ const MAKES: [str; 4] = ["Constructor.newInstance", "Class.newInstance", "Method
 const SETS: [str; 8] = ["Field.set", "MethodHandles$Lookup.unreflectSetter", "MethodHandles$Lookup.findSetter", "MethodHandles$Lookup.findStaticSetter", "MethodHandles$Lookup.findVarHandle", "MethodHandles$Lookup.unreflectVarHandle", "ConstantBootstraps.fieldVarHandle", "ConstantBootstraps.staticFieldVarHandle"]
 
 /// The calls that ask for what `jrt.meta` has on a class's own line.
-const ASKS_OF_CLASS: [str; 33] = ["Class.getModifiers", "Class.isSealed", "Class.getPermittedSubclasses", "Class.getInterfaces", "Class.getGenericInterfaces", "Class.getGenericSuperclass", "Class.getAnnotatedSuperclass", "Class.getAnnotatedInterfaces", "Class.getEnclosingClass", "Class.getEnclosingMethod", "Class.getDeclaringClass", "Class.getDeclaredClasses", "Class.getClasses", "Class.getNestHost", "Class.isAnonymousClass", "Class.isMemberClass", "Class.isLocalClass", "Class.isAnnotation", "Class.isSynthetic", "Class.getTypeParameters", "Class.getCanonicalName", "Class.getAnnotation", "Class.getAnnotations", "Class.getDeclaredAnnotation", "Class.getDeclaredAnnotations", "Class.getAnnotationsByType", "Class.getDeclaredAnnotationsByType", "Class.isAnnotationPresent", "Class.toGenericString", "Class.getRecordComponents", "AnnotatedElement.getAnnotation", "AnnotatedElement.isAnnotationPresent", "AnnotatedElement.getAnnotations"]
+const ASKS_OF_CLASS: [str; 34] = ["Class.getModifiers", "Class.isSealed", "Class.getPermittedSubclasses", "Class.getInterfaces", "Class.getGenericInterfaces", "Class.getGenericSuperclass", "Class.getAnnotatedSuperclass", "Class.getAnnotatedInterfaces", "Class.getEnclosingClass", "Class.getEnclosingMethod", "Class.getDeclaringClass", "Class.getDeclaredClasses", "Class.getClasses", "Class.getNestHost", "Class.getNestMembers", "Class.isAnonymousClass", "Class.isMemberClass", "Class.isLocalClass", "Class.isAnnotation", "Class.isSynthetic", "Class.getTypeParameters", "Class.getCanonicalName", "Class.getAnnotation", "Class.getAnnotations", "Class.getDeclaredAnnotation", "Class.getDeclaredAnnotations", "Class.getAnnotationsByType", "Class.getDeclaredAnnotationsByType", "Class.isAnnotationPresent", "Class.toGenericString", "Class.getRecordComponents", "AnnotatedElement.getAnnotation", "AnnotatedElement.isAnnotationPresent", "AnnotatedElement.getAnnotations"]
 
 /// The program that starts at `mains`, the main class of each plugin in `world` by the names it has for
 /// them, with everything it can reach.
@@ -570,6 +575,30 @@ impl Keeper {
             Writes => self.keep_bound(mut p, who, WRITTEN, s.where_at),
             Mapped => self.keep_mapped(mut p, who, s.where_at),
             Saves => self.keep_saved(mut p, who, s.where_at),
+            Extends => self.keep_extended(mut p, who, s.where_at),
+            Implements => {
+                self.keep_proxied(mut p, who)
+                for c in who.plugins {
+                    keep_bits(mut p, c, EXTENDED)
+                }
+                for c in who.others {
+                    keep_bits(mut p, c, EXTENDED)
+                }
+            },
+            Delegates => {
+                for c in who.plugins {
+                    for up in above(p, c) {
+                        let k = plugin_file(p, up) else continue
+                        keep_bits(mut p, up, METHODS)
+                        for m in 0..p.files[k].methods.len() {
+                            let method = head_of(p, k, m)
+                            if not method.name.starts_with("<") and method.flags & (ACC_PRIVATE | ACC_SYNTHETIC | ACC_ABSTRACT) == 0 {
+                                _ = p.need_callable(up, method.name, method.desc, method.flags & ACC_STATIC != 0)
+                            }
+                        }
+                    }
+                }
+            },
             Constants => keep_constants(mut p, who, "values", s.where_at),
             Constant => keep_constants(mut p, who, "valueOf", s.where_at),
             Hears => {
@@ -1138,12 +1167,19 @@ impl Keeper {
                     constants.push(name.copy())
                 }
             }
+            if kind == ":" and not is_there and who.others.len() <= FEW {
+                is_there = keep_value(mut p, who.others, name)
+            }
             // One of the plugin's own classes can have it instead.
             for c in who.plugins {
                 for up in above(p, c) {
                     let k = plugin_file(p, up) else continue
                     is_there = is_there or p.files[k].methods.any(|m| m.name == name) or p.files[k].fields.any(|x| x.name == name)
                 }
+            }
+            // A text that got near the call, such as an address, isn't a name that's missing.
+            if not is_there and not can_be_a_name(name) {
+                continue
             }
             if not is_there and missing.len() < MOST_MISSING {
                 missing.push(name.copy())
@@ -1238,6 +1274,11 @@ impl Keeper {
             let takes = p.lib.functions["{named}.{name}{desc}"].takes
             let is_static = if let ok(sig) = signature(desc) { takes == sig.params.len() } else { false }
             _ = p.need_callable(c, name, desc, is_static)
+        }
+        if kind == ":" {
+            for (name, desc) in p.lib.values_of(named) {
+                _ = p.need_callable(c, name, desc, true)
+            }
         }
     }
 
@@ -1393,6 +1434,63 @@ impl Keeper {
         }
     }
 
+    // What Byte Buddy extends as the plugin runs. The code that calls its methods asks first whether the object is
+    // of a class that's made here, and that one starts with its constructors and has its fields and methods.
+    fn keep_extended(self, p: mut Program, who: Who, where_at: String) {
+        if who.is_many {
+            note(mut p, "{dotted(where_at)} extends a class with Byte Buddy that can be any of {who.plugins.len()}. Only those that the code names are extended here")
+        }
+        for c in who.plugins {
+            if who.is_many and not p.named.contains(c) {
+                continue
+            }
+            for up in above(p, c) {
+                if plugin_file(p, up) != none {
+                    keep_bits(mut p, up, FIELDS | METHODS | CONSTRUCTORS)
+                }
+            }
+            let k = plugin_file(p, c) else continue
+            keep_bits(mut p, c, EXTENDED)
+            p.reflected.proxied.insert(c, true)
+            p.reflected.extended.insert(c, true)
+            if p.classes[usize.wrap(c)].is_interface {
+                let object = p.object_class()
+                self.keep_makers(mut p, object)
+                continue
+            }
+            for m in 0..p.files[k].methods.len() {
+                let method = head_of(p, k, m)
+                if method.name == "<init>" and method.flags & ACC_PRIVATE == 0 {
+                    _ = p.need_callable(c, "<init>", method.desc, false)
+                }
+            }
+            set_up(mut p, c)
+            p.make(c)
+        }
+        for c in who.given {
+            if plugin_file(p, c) == none and is_library(p.classes[usize.wrap(c)].origin) {
+                keep_bits(mut p, c, EXTENDED)
+                p.reflected.proxied.insert(c, true)
+                p.reflected.extended.insert(c, true)
+                let up = if p.classes[usize.wrap(c)].is_interface { p.object_class() } else { c }
+                self.keep_makers(mut p, up)
+            }
+        }
+    }
+
+    // The constructors that one of the library's classes has itself.
+    fn keep_makers(self, p: mut Program, class: i32) {
+        let named = name_of(p, class)
+        let all = self.library.find("<init>") else return
+        for (owner, desc) in all.copy() {
+            if owner == named {
+                keep_bits(mut p, class, CONSTRUCTORS)
+                _ = p.need_callable(class, "<init>", desc, false)
+            }
+        }
+        p.make(class)
+    }
+
     // What a proxy is given, and what its handler sees of it: the interface's methods, of which those
     // that something calls can be called on what's behind the proxy.
     fn keep_proxied(self, p: mut Program, who: Who) {
@@ -1412,7 +1510,16 @@ impl Keeper {
                 }
             }
             for up in above(p, c) {
-                let k = plugin_file(p, up) else continue
+                let k = plugin_file(p, up) else {
+                    // The library's don't say what they have, so it's only those that are called.
+                    if self.can_run {
+                        for (name, desc) in p.calls_as(name_of(p, up)) {
+                            keep_bits(mut p, up, METHODS)
+                            _ = p.need_callable(up, name, desc, false)
+                        }
+                    }
+                    continue
+                }
                 keep_bits(mut p, up, METHODS)
                 let owner = p.files[k].name.copy()
                 for m in 0..p.files[k].methods.len() {
@@ -1644,6 +1751,23 @@ fn keep_constant(p: mut Program, classes: List<i32>, name: String) -> bool {
     return found
 }
 
+// One of Java's constants whose value `constants.txt` has.
+fn keep_value(p: mut Program, classes: List<i32>, name: String) -> bool {
+    var found = false
+    for c in classes {
+        for up in above(p, c) {
+            for (called, desc) in p.lib.values_of(name_of(p, up)) {
+                if called == name {
+                    found = true
+                    keep_bits(mut p, up, FIELDS)
+                    _ = p.need_callable(up, name, desc, true)
+                }
+            }
+        }
+    }
+    return found
+}
+
 fn is_an_enum(p: Program, class: i32) -> bool {
     let java_enum = p.class_ids.get("java/lang/Enum") ?? -1
     return p.classes[usize.wrap(class)].parent == java_enum
@@ -1660,6 +1784,10 @@ fn keep_named_constants(p: mut Program, class: i32) {
         keep_bits(mut p, class, FIELDS)
         _ = p.need_callable(class, name, its.0, true)
     }
+    for (name, desc) in p.lib.values_of(owner) {
+        keep_bits(mut p, class, FIELDS)
+        _ = p.need_callable(class, name, desc, true)
+    }
 }
 
 // The constants of enums that are asked for by their class. The library's makes them as they're used,
@@ -1668,21 +1796,21 @@ fn keep_constants(p: mut Program, who: Who, name: str, where_at: String) {
     for c in who.plugins {
         need_enum(mut p, c)
     }
-    // The class of any enum there is.
+    // The class of any enum there is: of the library's it's those the code names, as in `keep_the_rest`. A plugin
+    // hands them to a helper of its own that takes any, such as for what a command completes.
     if not who.kin.is_empty() {
+        for c in named_enums(p) {
+            _ = keep_librarys_enum(mut p, c, name)
+        }
         return
     }
     let java_enum = p.class_ids.get("java/lang/Enum") ?? -1
     let all = who.others.filter(|c| p.classes[usize.wrap(c)].parent == java_enum)
     for c in all {
-        let owner = name_of(p, c)
-        let desc = if name == "values" { "()[L{owner};" } else { "(Ljava/lang/String;)L{owner};" }
-        if p.lib.functions.contains("{owner}.{name}{desc}") {
-            keep_bits(mut p, c, METHODS)
-            _ = p.need_callable(c, String(name), desc, true)
-        } else if all.len() <= 3 {
+        if not keep_librarys_enum(mut p, c, name) and all.len() <= 3 {
             let in_library = p.reflected.in_library
-            p.miss_by_name("{owner}.{name}{desc}, by the enum's class", where_at, in_library)
+            let owner = name_of(p, c)
+            p.miss_by_name("{owner}.{name}{enum_method_type(owner, name)}, by the enum's class", where_at, in_library)
         }
     }
     if all.len() > 3 {
@@ -1690,18 +1818,43 @@ fn keep_constants(p: mut Program, who: Who, name: str, where_at: String) {
     }
 }
 
-// `EnumSet.complementOf` and `range` want the other constants of an enum they have some of. For one of
-// the library's that's any whose class or constants the code names.
-fn keep_the_rest(p: mut Program) {
+fn enum_method_type(owner: String, name: str) -> String {
+    return if name == "values" { "()[L{owner};" } else { "(Ljava/lang/String;)L{owner};" }
+}
+
+// Has the library's enum `c` keep its `values` or `valueOf`, for a call that has its class only. Whether it has that.
+fn keep_librarys_enum(p: mut Program, c: i32, name: str) -> bool {
+    let owner = name_of(p, c)
+    let desc = enum_method_type(owner, name)
+    if not p.lib.functions.contains("{owner}.{name}{desc}") {
+        return false
+    }
+    keep_bits(mut p, c, METHODS)
+    _ = p.need_callable(c, String(name), desc, true)
+    return true
+}
+
+// The library's enums whose class or constants the code names, with their `values`.
+fn named_enums(p: Program) -> List<i32> {
     let java_enum = p.class_ids.get("java/lang/Enum") ?? -1
+    var out: List<i32> = []
     for c in 0..i32.wrap(p.classes.len()) {
         if not (p.named.contains(c) or p.read_from.contains(c)) or p.classes[usize.wrap(c)].parent != java_enum {
             continue
         }
         let owner = name_of(p, c)
         if p.lib.functions.contains("{owner}.values()[L{owner};") {
-            keep_constants(mut p, Who { others: [c] }, "values", "java/util/EnumSet.complementOf")
+            out.push(c)
         }
+    }
+    return out
+}
+
+// `EnumSet.complementOf` and `range` want the other constants of an enum they have some of. For one of
+// the library's that's any whose class or constants the code names.
+fn keep_the_rest(p: mut Program) {
+    for c in named_enums(p) {
+        keep_constants(mut p, Who { others: [c] }, "values", "java/util/EnumSet.complementOf")
     }
 }
 
@@ -1902,6 +2055,12 @@ fn is_property(p: Program, file: usize, method: Head) -> bool {
 
 fn is_accessor(name: String, desc: String) -> bool {
     return ((name.starts_with("get") or name.starts_with("is")) and desc.starts_with("()")) or (name.starts_with("set") and desc.ends_with(")V") and takes_one_of(desc, some([1])))
+}
+
+// Whether Java's own code can have a member called this. Letters beyond ASCII can be in one too.
+fn can_be_a_name(text: String) -> bool {
+    let starts_well = not text.is_empty() and not (text.byte_at(0) >= b'0' and text.byte_at(0) <= b'9')
+    return starts_well and text.to_bytes().all(|b| is_name_byte(b) or b == b'$' or b >= 128)
 }
 
 fn takes_one_of(desc: String, counts: List<i32>?) -> bool {

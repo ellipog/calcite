@@ -24,7 +24,7 @@ import nbt.tag.{merge_compound, Accounter, MAX_DEPTH, Tag, read_any}
 import world.implicit_components.{op_only}
 import plugin.mining_views.{VisibilitySnapshot, ViewRow, view_page}
 import plugin.abi_v1.{CAP_VIRTUAL, CAP_WHOLE_WORLD, EVENT_VIRTUAL_MENU, VISIBILITY_PROFILE_ORDINARY}
-import plugin.abi_v1.{CAP_MINE_AS_PLAYER, EVENT_PLAYER_BREAK_CHECK, EVENT_PLAYER_BREAK_RESULT, EVENT_PLAYER_MINED, CAP_PROTECT_MINING}
+import plugin.abi_v1.{CAP_MINE_AS_PLAYER, CAP_PLAYER_ADMIN, EVENT_PLAYER_BREAK_CHECK, EVENT_PLAYER_BREAK_RESULT, EVENT_PLAYER_MINED, CAP_PROTECT_MINING}
 import plugin.abi_v1.{ACCESS_LIST_IP_BANS, ACCESS_LIST_OPERATORS, EVENT_PLAYER_JOIN, EVENT_PLAYER_KICK, EVENT_TICK_END, EVENT_TICK_START}
 import plugin.abi_v1.{EVENT_FLAG_CANCELLABLE, EVENT_FLAG_CANCELLED, EVENT_FLAG_WRITABLE, EVENT_PLAYER_EQUIPMENT_CHANGED, event_mutable_fields}
 import plugin.abi_v1.{EVENT_BLOCK_BREAK, EVENT_BREW, EVENT_BREW_START, EVENT_ENTITY_DAMAGE, EVENT_ENTITY_DEATH, EVENT_ITEM_SPILL, EVENT_PLAYER_DEATH, EVENT_CRAFT_ITEM, EVENT_EFFECT_APPLY, EVENT_ENTITY_HEAL, EVENT_EXPLOSION_BLOCKS, EVENT_ITEM_DROP, EVENT_PLAYER_RESPAWN, EVENT_PLAYER_TRANSFER, EVENT_PLAYER_USE_ITEM, event_field}
@@ -40,6 +40,7 @@ import plugin.block_tables.{OwnFacts, block_table, state_table}
 import plugin.item_stacks.{checked_stack}
 import plugin.particles.{read_particle}
 import datafix.fixes.{fix_item}
+import datafix.pieces.{upgrade_piece}
 import plugin.menus.{BagKey, LentMenus, MenuOp, MenuOpening, MenuSource, MenuView, StationRules, after_ops, bag_named, sized, slots_after, slots_tag, slots_of, view_tag, works_alone}
 import plugin.loot.{LOOT_OPS, LootFallback, loot_answer, loot_target}
 import plugin.trades.{TRADE_OPS, TRADE_TARGETS, trade_answer}
@@ -63,14 +64,14 @@ import plugin.abi_v1.{FEATURE_LIVE, FEATURE_PLUGIN_EVENTS, FN_LIVE_EVENT, FN_HAS
 import plugin.abi_v1.{DATA_OWNER_ENTITY, DATA_OWNER_PLAYER, MESSAGE_TARGET_ENTITY, MESSAGE_TARGET_PLAYER, TASK_OWNER_ENTITY, TASK_OWNER_PLAYER}
 import plugin.abi_v1.{REGISTRY_BIOME, REGISTRY_DAMAGE_TYPE, REGISTRY_DATA_COMPONENT_TYPE, REGISTRY_ENTITY_TYPE, REGISTRY_ITEM, REGISTRY_MOB_EFFECT}
 import plugin.abi_v1.{EVENT_CONTAINER_CLOSE, EVENT_CONTAINER_CLOSING, EVENT_CONTAINER_OPEN, EVENT_PLAYER_EXPERIENCE_GAIN, REGISTRY_MENU, REGISTRY_PARTICLE_TYPE, REGISTRY_SOUND_EVENT}
-import protocol.common.{ChatVisibility, ClientInformation, HumanoidArm, ParticleStatus}
+import protocol.common.{ChatVisibility, ClientInformation, HumanoidArm, ModListPayload, ParticleStatus}
 import plugin.net_hooks.{Declarations, FRAME_DIRECTION_CLOSED, FrameOp, MAX_CONN_STATE, MAX_FRAME_BODY, MAX_PAYLOAD, NetActions, NetHooks, OutSetting, packet_bytes, sendable, valid_folder}
 import plugin.abi_v1.{PROTOCOL_STATE_PLAY}
 import plugin.abi_v1.{PATH_TYPE_AVOID_IN_AIR, PATH_TYPE_BIG_MOBS_CLOSE_TO_DANGER, PATH_TYPE_BLOCKED, PATH_TYPE_DAMAGE_CAUTIOUS, PATH_TYPE_DAMAGING, PATH_TYPE_DOOR_IRON_CLOSED, PATH_TYPE_DOOR_OPEN, PATH_TYPE_DOOR_WOOD_CLOSED, PATH_TYPE_DROP_DOWN, PATH_TYPE_FENCE, PATH_TYPE_FIRE, PATH_TYPE_LAVA, PATH_TYPE_LEAVES, PATH_TYPE_OPEN, PATH_TYPE_POWDER_SNOW, PATH_TYPE_RAIL, PATH_TYPE_STICKY, PATH_TYPE_WATER}
 import plugin.permissions.{Answer, PermissionProvider, valid_node}
 import plugin.abi_v1.{SCOPE_STORAGE}
 import plugin.abi_v1.{DataFolderSpace, DataFolderStat, PERMISSION_DEFAULT_NOT_OP, SOUND_CATEGORY_MASTER, SOUND_CATEGORY_UI}
-import plugin.data_folder.{Answer as FolderAnswer, Ask as FolderAsk, off_budget, space_of}
+import plugin.data_folder.{Answer as FolderAnswer, Ask as FolderAsk, off_budget, off_so_far, space_of}
 import plugin.sql_engine.{SqlAsk}
 import plugin.thread_clock.{call_begins_ns, call_time_since}
 import plugin.storage_files.{StorageFiles}
@@ -86,6 +87,7 @@ import plugin.abi_v1.{CHUNK_SECTION_SIZE, ChunkSection, FEATURE_WORLDGEN, PROVID
 import plugin.asked_terrain.{ASKED_STAGES, TerrainDesk, WITHOUT_ANY, chunk_of}
 import plugin.worldgen.{Generation, SectionEdits}
 import plugin.restore.{RestoreRequest, creates_items, read_plan}
+import world.boss_bars.{BarWish}
 import world.edits.{Copying, EditJob, JOB_BYTES, MAX_COPY, MAX_EDIT_RATE, count_rows}
 import world.change_log.{MISSED_UNKNOWN}
 import world.game_rule_map.{rule_is_number, rule_range}
@@ -124,6 +126,7 @@ import world.menu.{Clicker, add_item, count_of, same_held_components}
 import world.blocks.{STATE_COUNT}
 import world.entity_facts.{PEACEFUL, SUMMON, types as type_facts}
 import world.item.{ItemStack, SentStack}
+import world.level_writer.{UPDATE_CLIENTS, UPDATE_KNOWN_SHAPE, UPDATE_NEIGHBORS, UPDATE_SKIP_REMOVAL}
 import world.crafting.{Input, find as find_recipe, made_by, remaining_by}
 import world.recipes.{Recipes}
 import world.strict_stack.{strict_error}
@@ -396,6 +399,10 @@ pub struct ConnSnapshot {
     pub channels: List<String> = List<String>()
     /// Its options, what the server assumes until it says.
     pub information: ClientInformation? = none
+    /// Whether another server sent it here, what it calls itself, and the mods it says it has.
+    pub transferred: bool = false
+    pub brand: String? = none
+    pub mods: List<Shared<ModListPayload>> = List<Shared<ModListPayload>>()
 }
 
 /// A client's options as plugins read them.
@@ -434,8 +441,33 @@ impl ConnSnapshot {
         fields.insert(String("peer_port"), Tag.Int(i32(self.peer_port)))
         fields.insert(String("channels"), Tag.List(self.channels.map(|c| Tag.Str(c.copy()))))
         if let i = self.information { fields.insert(String("options"), options_tag(i)) }
+        fields.insert(String("transferred"), Tag.Byte(if self.transferred { 1i8 } else { 0i8 }))
+        if let b = self.brand { fields.insert(String("brand"), Tag.Str(b.copy())) }
         var out = List<u8>()
         if let err(_) = Tag.Compound(fields).write_any(mut out) { fail STATUS_INTERNAL }
+        return out
+    }
+
+    /// The client's mods as `connection_mods` gives them, each once, with all it said of them.
+    pub fn mods_nbt_bytes(self) -> List<u8> ! i32 {
+        var all = LinkedMap<String, JavaHashMap<String, Tag>>()
+        for part in self.mods {
+            for m in part.value.entries {
+                let id = m.id.to_string()
+                var known = if let had = all.find(id) { had.copy() } else { JavaHashMap<String, Tag>() }
+                for p in m.properties { known.insert(p.key.to_string(), Tag.Str(p.value.copy())) }
+                all.insert(id, known)
+            }
+        }
+        var list = List<Tag>()
+        for (id, properties) in all {
+            var one = JavaHashMap<String, Tag>()
+            one.insert(String("id"), Tag.Str(id.copy()))
+            one.insert(String("properties"), Tag.Compound(properties.copy()))
+            list.push(Tag.Compound(one))
+        }
+        var out = List<u8>()
+        if let err(_) = Tag.List(list).write_any(mut out) { fail STATUS_INTERNAL }
         return out
     }
 }
@@ -625,7 +657,8 @@ impl MobCall {
 pub const MAX_BLOCKS_READ: i64 = 4096
 
 /// The most blocks one call sets, `block_set`'s and `blocks_write`'s together, its services'
-/// included: vanilla's `max_block_modifications` default, which caps a `/fill` (CAL-2200).
+/// included: vanilla's `max_block_modifications` default, which caps a `/fill` (CAL-2200). A call
+/// with the whole world sets as many as its effects hold (CAL-2839).
 pub const MAX_BLOCK_WRITES: usize = 32768
 
 /// A deferred mining request. Never carries a borrowed world, player or tool across ticks.
@@ -702,6 +735,20 @@ pub struct BlockWrite {
     pub plugin: String = ""
 }
 
+impl BlockWrite {
+    // Whether it sets the block and does nothing else.
+    fn is_plain(self) -> bool {
+        return self.deed == none and self.nbt == none and self.loot == none and self.biomes == none and not self.decay_leaves
+    }
+
+    // Whether the block is in `state` after it.
+    fn sets(self) -> bool {
+        if self.nbt != none or self.loot != none or self.biomes != none { return false }
+        let deed = self.deed else return true
+        return if let BlockDeed.Break(_, _, _, _) = deed { true } else { false }
+    }
+}
+
 /// What a plugin does to a block besides setting it, as the server does it itself (CAL-2839).
 pub enum BlockDeed {
     /// Breaks it as someone with this item would, with what it drops, its effects and its experience.
@@ -719,6 +766,12 @@ pub enum BlockDeed {
     Biome(u32)
     /// Holds its lid open, or lets it go.
     Lid(bool)
+    /// Brings about what setting the block it is with these flags would, without setting it.
+    Update(i32)
+    /// Has it hear that the block next to it that was in this state has changed.
+    Neighbor(u32)
+    /// Has it do what it does as it's put in place of this state.
+    Place(u32)
     /// Has it do what it's for.
     Work(BlockWork)
 }
@@ -768,12 +821,7 @@ impl Placed {
             self.data.insert(key, each)
             return
         }
-        var sets = w.loot == none and w.biomes == none
-        if let deed = w.deed {
-            sets = false
-            if let BlockDeed.Break(_, _, _, _) = deed { sets = true }
-        }
-        if not sets { return }
+        if not w.sets() { return }
         self.states.insert(key, w.state)
         if let had = self.data.remove(key) {
             var each = had
@@ -970,14 +1018,27 @@ pub interface LentChunks {
         return none
     }
     /// Opens the world `name` as `world_open` says, for the plugin `by`, and lends it to the call whose
-    /// bindings are `b`.
-    fn open_world(self, name: Identifier, settings: List<u8>, by: String, b: mut Bindings) -> AbiHandle ! i32 {
+    /// bindings are `b`. `why` gets the reason where it can't, for `last_error`.
+    fn open_world(self, name: Identifier, settings: List<u8>, by: String, b: mut Bindings, why: mut String) -> AbiHandle ! i32 {
         fail STATUS_UNSUPPORTED
     }
     /// Closes `world` as `world_close` says, for the plugin `by`, and takes it from the bindings `b`.
-    fn close_world(self, world: AbiHandle, save: bool, by: String, b: mut Bindings) -> i32 {
+    /// What the call did `before` it goes first.
+    fn close_world(self, world: AbiHandle, save: bool, by: String, b: mut Bindings, before: mut BeforeClosing) -> i32 {
         return STATUS_UNSUPPORTED
     }
+}
+
+/// What a call did before it closes a world that the server would only do as the call ends, though it has
+/// to go before that (CAL-2839): whom it sent elsewhere, what it asked of entities, and where the world is
+/// saved, what it set in there.
+pub struct BeforeClosing {
+    pub players: List<PlayerChange> = []
+    pub orders: List<EntityOrder> = []
+    pub blocks: List<BlockWrite> = []
+    pub worlds: List<WorldChange> = []
+    /// Whether the server did it, so nothing of it waits any more.
+    pub done: bool = false
 }
 
 /// What came of something a call in the server scope asked of the world as it is (CAL-2835).
@@ -1375,8 +1436,8 @@ fn given_tag(bytes: List<u8>) -> Tag ! i32 {
 
 /// The settings a plugin can change while the server runs, by their names in server.properties, each
 /// with the least and the most it can be: 0 and 1 for one that's on or off, and 0 and 0 for text.
-const SETTINGS: [(str, i32, i32); 18] = [
-    ("accepts-transfers", 0, 1), ("allow-flight", 0, 1), ("difficulty", 0, 0), ("enable-status", 0, 1), ("enforce-whitelist", 0, 1),
+const SETTINGS: [(str, i32, i32); 19] = [
+    ("accepts-transfers", 0, 1), ("allow-flight", 0, 1), ("difficulty", 0, 0), ("enable-status", 0, 1), ("enforce-secure-profile", 0, 1), ("enforce-whitelist", 0, 1),
     ("entity-broadcast-range-percentage", 10, 1000), ("force-gamemode", 0, 1), ("gamemode", 0, 0), ("hide-online-players", 0, 1),
     ("max-players", 0, i32.MAX), ("motd", 0, 0), ("op-permission-level", 0, 4), ("pause-when-empty-seconds", -1, i32.MAX),
     ("player-idle-timeout", 0, i32.MAX), ("simulation-distance", 3, 32), ("spawn-protection", 0, i32.MAX), ("view-distance", 3, 32), ("white-list", 0, 1),
@@ -1619,6 +1680,19 @@ pub enum Post {
     Channel(u32, String, bool)
     // `player_send_payload`: the plugin, the player, the channel and the payload.
     Message(u32, u64, String, List<u8>)
+    // `connection_go_on` and `connection_act`: the plugin, the connection, the act and what it takes.
+    GoOn(u32, u64)
+    Act(u32, u64, String, Shared<Tag>)
+}
+
+// Whether `act` is one of `connection_act`'s, and the capability it needs beyond the function's own, if any.
+fn connection_act_needs(act: String) -> (bool, u32?) {
+    return match act {
+        "show_dialog" | "store_cookie" | "ask_cookie" | "show_links" | "report_details" | "reset_chat" | "add_pack" | "remove_pack" => (true, none),
+        "transfer" | "disconnect" => (true, some(CAP_PLAYER_ADMIN)),
+        "payload" => (true, some(CAP_MODDED_CLIENTS)),
+        _ => (false, none),
+    }
 }
 
 /// The entity IDs and random seeds a call that may spawn entities draws from (CAL-1592): its
@@ -1861,6 +1935,8 @@ pub enum WorldChange {
     Raid(i32, i32?, i32?)
     /// Its dragon fight.
     Battle(BattleWish)
+    /// The bar of a raid by its number or, with none, of its dragon fight (CAL-2835).
+    Bar(i32?, BarWish)
     /// Makes a game event there, by the entity with this handle or, at 0, by none.
     Event(String, (f64, f64, f64), u64)
 }
@@ -1914,6 +1990,15 @@ pub struct Sky {
     pub clear: i32? = none
     pub rain: i32? = none
     pub thunder: i32? = none
+}
+
+// What's read of a bar until the change to it is made.
+fn tell_bar(fields: mut JavaHashMap<String, Tag>, wish: BarWish) {
+    var bar: JavaHashMap<String, Tag>? = none
+    if let Tag.Compound(had) = fields.find("bar") { bar = some(had.copy()) }
+    var now = bar else return
+    wish.tell(mut now)
+    fields.insert(String("bar"), Tag.Compound(now))
 }
 
 fn put_flag(fields: mut JavaHashMap<String, Tag>, name: str, on: bool?) {
@@ -1998,6 +2083,25 @@ impl WorldChange {
             WorldChange.Spawns(wish) => if part == "spawning" { wish.tell(mut fields) },
             WorldChange.Ticks(wish) => if part == "ticks" { wish.tell(mut fields) },
             WorldChange.Battle(wish) => if part == "battle" { put_flag(mut fields, "previously_killed", wish.previously) },
+            WorldChange.Bar(raid, wish) => {
+                if raid == none and part == "battle" { tell_bar(mut fields, wish) }
+                if let id = raid {
+                    if part == "raids" {
+                        var all = List<Tag>()
+                        if let Tag.List(had) = fields.find("raids") { all = had.copy() }
+                        for i in 0..all.len() {
+                            if let Tag.Compound(one) = all[i].copy() {
+                                if told_number(one, "raid") == some(id) {
+                                    var now = one
+                                    tell_bar(mut now, wish)
+                                    all[i] = Tag.Compound(now)
+                                }
+                            }
+                        }
+                        fields.insert(String("raids"), Tag.List(all))
+                    }
+                }
+            },
             _ => {},
         }
     }
@@ -2684,6 +2788,8 @@ pub struct Bindings {
     pub world_weather: Shared<Map<u64, bool>>? = none
     pub world_borders_read_only: bool = false
     pub world_opens: Shared<WorldOpens>? = none
+    /// The name of the time zone the server's machine is in, UTC where none's told.
+    pub time_zone: Shared<String>? = none
     /// The chunks that wait for the plugin that makes their terrain (CAL-2839).
     pub terrain: TerrainDesk? = none
     pub world_unloads: Shared<Map<u64, i32>>? = none
@@ -3238,6 +3344,19 @@ pub struct CoreState {
     load_states: (usize, StateCodec)? = none
     // Whether a call running ahead on a worker asked for what only its turn has (CAL-1801).
     reached: bool = false
+    // Whether the call under way loaded a chunk last that didn't come, as one that waits for this plugin
+    // doesn't, and the one of those it's making (CAL-2839).
+    lacks_chunk: bool = false
+    making: Making? = none
+}
+
+// A chunk that waits for a plugin whose call itself waits for it: its ID, the time and the thread's CPU time
+// as the plugin was given it, and what the call's clock held then of what's off its budget.
+struct Making {
+    id: u64
+    wall: u64
+    cpu: u64
+    off: (u64, u64)
 }
 
 pub struct NativeDeadline {
@@ -3358,6 +3477,8 @@ impl CoreState {
         self.log_bytes = 0
         self.log_lines = 0
         self.reached = false
+        self.lacks_chunk = false
+        self.making = none
         // A `mob_ai` call draws from its own stream, apart from every vanilla one (CAL-1568).
         var seed: u64? = none
         if let b = self.bindings {
@@ -3435,6 +3556,12 @@ impl CoreState {
         if bytes > self.effect_left { return false }
         self.effect_left -= bytes
         return true
+    }
+
+    // The most blocks the call may set, all together.
+    fn most_blocks(self) -> usize {
+        let b = self.bindings else return MAX_BLOCK_WRITES
+        return if b.whole { EFFECT_BYTES / BLOCK_WRITE_BYTES } else { MAX_BLOCK_WRITES }
     }
 
     fn event(self) -> EventCall? {
@@ -3840,6 +3967,9 @@ fn weigh(r: Routed) -> usize {
             Post.LoginComplete(_, _, profile) => profile.len(),
             Post.Channel(_, channel, _) => channel.len(),
             Post.Message(_, _, channel, payload) => channel.len() + payload.len(),
+            Post.GoOn(_, _) => 0,
+            // What it took is in what the call reserved.
+            Post.Act(_, _, act, _) => act.len(),
         }
     }
     if r.effects.invalidate { bytes += EFFECT_OVERHEAD }
@@ -4112,6 +4242,26 @@ impl CoreHost {
         return (lent, frame, by)
     }
 
+    // Why this server opens no worlds for this plugin's calls.
+    fn why_no_worlds(self) -> String {
+        let s = unsafe { state_at(self.state) }
+        let native = s.value.native
+        let provided = if let b = s.value.bindings { b.world_opens != none } else { false }
+        unsafe { _ = s.into_ptr() }
+        if native { return String("a native plugin opens worlds with world_create") }
+        return String(if provided { "a storage provider keeps this server's worlds" } else { "this server has no world folder" })
+    }
+
+    // Gives `last_error` the reason `why` for the status this call returns, where there's one.
+    fn say_why(self, why: String) {
+        if why.is_empty() { return }
+        var s = unsafe { state_at(self.state) }
+        s.value.error.clear()
+        s.value.error.extend(why.to_bytes())
+        s.value.said = true
+        unsafe { _ = s.into_ptr() }
+    }
+
     // Gives the call the bindings `b`, which the server changed while it waited, and takes the wait,
     // from `wall` and `cpu` on, off its budgets.
     fn world_changed(self, b: Bindings, wall: u64, cpu: u64) {
@@ -4124,6 +4274,40 @@ impl CoreHost {
         }
         unsafe { _ = s.into_ptr() }
         self.kept_off(wall, cpu)
+    }
+
+    // What the call did that goes before it closes `world`. What it did to players only goes where nothing of
+    // it has to wait, as before an act.
+    fn before_closing(self, world: AbiHandle, save: bool, waits: bool) -> BeforeClosing {
+        var before = BeforeClosing {}
+        var s = unsafe { state_at(self.state) }
+        if s.value.effects != 0 {
+            let e = s.value.changes()
+            if not waits and e.value.service_players.is_empty() and e.value.players.all(|c| c.goes_early()) { before.players = e.value.players.copy() }
+            before.orders = e.value.entity_orders.filter(|o| not o.after)
+            if save {
+                before.blocks = e.value.blocks.filter(|w| w.world == world.raw)
+                for (raw, change) in e.value.world_changes { if raw == world.raw { before.worlds.push(change.copy()) } }
+            }
+            unsafe { _ = e.into_ptr() }
+        }
+        unsafe { _ = s.into_ptr() }
+        return before
+    }
+
+    // The server did what's in `before`, so it isn't done once more as the call ends.
+    fn went_before_closing(self, world: AbiHandle, before: BeforeClosing, online: Shared<List<OnlinePlayer>>?) {
+        var s = unsafe { state_at(self.state) }
+        if s.value.effects != 0 {
+            var e = s.value.changes()
+            if not before.players.is_empty() { e.value.players.clear() }
+            e.value.entity_orders.retain(|o| o.after)
+            e.value.blocks.retain(|w| w.world != world.raw)
+            e.value.world_changes.retain(|c| c.0 != world.raw)
+            if online != none { e.value.players_now = online.copy() }
+            unsafe { _ = e.into_ptr() }
+        }
+        unsafe { _ = s.into_ptr() }
     }
 
     fn world_lifecycle_call(self, ctx: CtxToken, world: AbiHandle, op: u8) -> i32 {
@@ -5244,17 +5428,20 @@ impl CoreHost {
     }
 
     fn live_read(self, entity: u64, what: String, with: Tag, out: mut List<u8>) -> i32 {
-        let live = self.live() else return live_answer(self.look_mid_step(entity, what, with), mut out)
+        let seen = self.look_mid_step(entity, what, with)
+        if let LiveAnswer.Later = seen {} else { return live_answer(seen, mut out) }
+        let live = self.live() else return STATUS_WRONG_PHASE
         return live_answer(live.read(entity, what, with), mut out)
     }
 
-    // What `live_read` reads in a handler that a mob's turn or a hit asks, from the entities lent to it.
+    // What `live_read` reads in a handler that a mob's turn or a hit asks, from the entities lent to it: the
+    // world as it is has neither the mob nor its level's others then. `Later` in any other call.
     fn look_mid_step(self, entity: u64, what: String, with: Tag) -> LiveAnswer {
         let s = unsafe { state_at(self.state) }
         var lent: dyn LentRegionEntities? = none
         if not s.value.native {
             if let b = s.value.bindings {
-                if b.whole and b.subject == none and not b.serving and b.mob == none { lent = b.region_entities.copy() }
+                if b.in_level and b.whole and b.subject == none and not b.serving and b.mob == none { lent = b.region_entities.copy() }
             }
         }
         unsafe { _ = s.into_ptr() }
@@ -5273,13 +5460,12 @@ impl CoreHost {
             let native = unsafe { state_at(self.state) }
             let is_let = if let b = native.value.bindings { native.value.native and b.now != none and b.whole and b.subject == none and not b.serving and b.mob == none } else { false }
             unsafe { _ = native.into_ptr() }
-            if act.starts_with("get_") { return live_answer(self.look_mid_step(if entity.raw == 0 { u64(dim) } else { entity.raw }, act, with), mut out) }
-            if not is_let { return STATUS_WRONG_PHASE }
+            if not is_let or act.starts_with("get_") { return STATUS_WRONG_PHASE }
             var asks_later = act == "explode"
             if let Tag.Compound(m) = with { if m.contains("after") { asks_later = true } }
             return self.act_waits(entity, dim, act, with, size, asks_later, mut out)
         }
-        if act.starts_with("get_") { return live_answer(live.read(if entity.raw == 0 { u64(dim) } else { entity.raw }, act, with), mut out) }
+        if act.starts_with("get_") { return self.live_read(if entity.raw == 0 { u64(dim) } else { entity.raw }, act, with, mut out) }
         var s = unsafe { state_at(self.state) }
         var draws: EntityDraws? = none
         var is_free = false
@@ -5395,6 +5581,42 @@ impl CoreHost {
         }
         unsafe { _ = s.into_ptr() }
         if not clocks.is_empty() { off_budget(clocks, call_time_since(wall), unsafe { cx_clock_thread_cpu_ns() }.saturating_sub(cpu)) }
+    }
+
+    // The plugin was given the chunk `id` to make, at `wall` and `cpu`. Where its call waits for that chunk
+    // itself, the time it takes is part of the wait, `made_own`.
+    fn makes_own(self, id: u64, wall: u64, cpu: u64) {
+        var s = unsafe { state_at(self.state) }
+        let clock = if let b = s.value.bindings { b.folder_clock } else { 0u64 }
+        s.value.making = if s.value.lacks_chunk and clock != 0 { some(Making { id: id, wall: wall, cpu: cpu, off: off_so_far(clock) }) } else { none }
+        unsafe { _ = s.into_ptr() }
+    }
+
+    // The plugin made the chunk `id`. What that took is kept off its call's budget and counts as time the
+    // tick waited, as if the server had made the chunk, as long as the tick may wait at all. Until it's made
+    // it's the call's own time, so one chunk can take no longer than a call.
+    fn made_own(self, id: u64) {
+        var s = unsafe { state_at(self.state) }
+        let making = s.value.making.take()
+        let clock = if let b = s.value.bindings { b.folder_clock } else { 0u64 }
+        unsafe { _ = s.into_ptr() }
+        let one = making else return
+        if one.id != id or clock == 0 { return }
+        let (at, _) = self.services() else return
+        // What it waited for meanwhile is off already.
+        let (wall_off, cpu_off) = off_so_far(clock)
+        let took = call_time_since(one.wall).saturating_sub(wall_off - one.off.0)
+        let worked = unsafe { cx_clock_thread_cpu_ns() }.saturating_sub(one.cpu).saturating_sub(cpu_off - one.off.1)
+        var h = unsafe { services_at(at) }
+        let given = took.min(h.value.folders.chunk_wait_ns())
+        h.value.folders.waited_for_chunk(given)
+        unsafe { _ = h.into_ptr() }
+        if given == 0 { return }
+        var clocks: List<u64> = [clock]
+        let t = unsafe { state_at(self.state) }
+        if let b = t.value.bindings { if b.service_clock != 0 { clocks.push(b.service_clock) } }
+        unsafe { _ = t.into_ptr() }
+        off_budget(clocks, given, worked.min(given))
     }
 
     // Has `ask` run as a player, with what the plugin says of their permissions by now.
@@ -5912,8 +6134,9 @@ impl CoreHost {
             unsafe { _ = s.into_ptr() }
             return status
         }
+        let most = s.value.most_blocks()
         var e = s.value.changes()
-        if e.value.blocks.len() + states.len() + (if biomes.is_empty() { 0 } else { 1 }) > MAX_BLOCK_WRITES {
+        if e.value.blocks.len() + states.len() + (if biomes.is_empty() { 0 } else { 1 }) > most {
             return leave(s, e, STATUS_BUDGET_EXCEEDED)
         }
         let bytes = states.len() * BLOCK_WRITE_BYTES + (if biomes.is_empty() { 0 } else { BLOCK_WRITE_BYTES + 256 })
@@ -6648,6 +6871,10 @@ fn world_change_in(given: JavaHashMap<String, Tag>, owner: String) -> WorldChang
             let id = told_number(given, "raid") else fail STATUS_BAD_ARGUMENT
             return WorldChange.Raid(id, told_number(given, "omen"), told_number(given, "waves"))
         },
+        "bar" => {
+            let wish = BarWish.read(given) else fail STATUS_BAD_ARGUMENT
+            return WorldChange.Bar(told_number(given, "raid"), wish)
+        },
         "battle" => {
             var wish = BattleWish { previously: told_flag(given, "previously_killed"), respawn: told_flag(given, "respawn") ?? false, stage: told_number(given, "stage"), reset: told_flag(given, "reset") ?? false, gateway: told_flag(given, "gateway") ?? false, portal: told_flag(given, "portal") }
             if let n = wish.stage { if n < -1 or n > 4 { fail STATUS_BAD_ARGUMENT } }
@@ -6765,8 +6992,9 @@ fn scratch_slice(data: List<u8>, offset: u64, len: u32, out: mut List<u8>) {
 // `MAX_BLOCK_WRITES` (CAL-2200).
 fn too_many_blocks(st: mut Box<CoreState>, routed: Routed) -> bool {
     if routed.effects.blocks.is_empty() { return false }
+    let most = st.value.most_blocks()
     let e = st.value.changes()
-    let over = e.value.blocks.len() + routed.effects.blocks.len() > MAX_BLOCK_WRITES
+    let over = e.value.blocks.len() + routed.effects.blocks.len() > most
     unsafe { _ = e.into_ptr() }
     return over
 }
@@ -6972,7 +7200,12 @@ impl HostV1 for CoreHost {
     // off the plugin's budgets, as a data folder call's is.
     fn chunk_load(mut self, ctx: CtxToken, world: AbiHandle, chunk_x: i32, chunk_z: i32) -> i32 {
         let there = self.chunk_loaded(ctx, world, chunk_x, chunk_z)
-        if there != 0 { return there }
+        if there != 0 {
+            var came = unsafe { state_at(self.state) }
+            came.value.lacks_chunk = false
+            unsafe { _ = came.into_ptr() }
+            return there
+        }
         // The world ends 30,000,000 blocks out, as for `terrain_request`.
         if chunk_x < -1875000 or chunk_x >= 1875000 or chunk_z < -1875000 or chunk_z >= 1875000 { return STATUS_BAD_ARGUMENT }
         let s = unsafe { state_at(self.state) }
@@ -6999,6 +7232,7 @@ impl HostV1 for CoreHost {
             if e.value.draws != none { e.value.draws = draws }
             unsafe { _ = e.into_ptr() }
         }
+        drawn.value.lacks_chunk = not full
         unsafe { _ = drawn.into_ptr() }
         self.kept_off(wall, cpu)
         return if full { 1 } else { 0 }
@@ -7016,6 +7250,13 @@ impl HostV1 for CoreHost {
 
     fn server_game_version(mut self, ctx: CtxToken, out: mut String) -> i32 {
         out = game_version()
+        return STATUS_OK
+    }
+
+    fn server_time_zone(mut self, ctx: CtxToken, out: mut String) -> i32 {
+        let s = unsafe { state_at(self.state) }
+        out = if let b = s.value.bindings { if let zone = b.time_zone { zone.value.copy() } else { "UTC" } } else { "UTC" }
+        unsafe { _ = s.into_ptr() }
         return STATUS_OK
     }
 
@@ -7683,6 +7924,15 @@ impl HostV1 for CoreHost {
         let now = fix_item(old, version) else return STATUS_BAD_ARGUMENT
         out.clear()
         return if let err(_) = now.write_any(mut out) { STATUS_INTERNAL } else { STATUS_OK }
+    }
+
+    // A piece of a world from a file of the plugin's (CAL-2839). It may hold what any data a plugin hands
+    // over may, which is less than the server takes from its worlds' files, and its time is the call's.
+    fn data_upgrade(mut self, ctx: CtxToken, kind: String, data: List<u8>, version: i32, out: mut List<u8>) -> i32 {
+        if data.len() > MAX_PAYLOAD { return STATUS_BUDGET_EXCEEDED }
+        let given = match generation_nbt(data) { ok(v) => v, err(e) => return e }
+        let ok(made) = upgrade_piece(kind, given, version) else return STATUS_BAD_ARGUMENT
+        return written_nbt(made, mut out)
     }
 
     fn item_to_packet(mut self, ctx: CtxToken, item: List<u8>, out: mut List<u8>) -> i32 {
@@ -9577,6 +9827,12 @@ impl HostV1 for CoreHost {
                 "random_tick" => deed = some(BlockDeed.RandomTick),
                 "lid" => deed = some(BlockDeed.Lid(number_in(given, "open") != 0)),
                 "fluid_tick" => deed = some(BlockDeed.FluidTick),
+                "neighbor" | "place" => {
+                    let from = number_in(given, "state")
+                    if from >= 0 and u32.wrap(from) < b.levels!.states(dim) {
+                        deed = some(if name == "place" { BlockDeed.Place(u32.wrap(from)) } else { BlockDeed.Neighbor(u32.wrap(from)) })
+                    }
+                },
                 "work" => deed = work_in(given, pos),
                 "event" => {
                     var record: Tag? = none
@@ -9607,8 +9863,9 @@ impl HostV1 for CoreHost {
             let id = kind else { unsafe { _ = s.into_ptr() }; return STATUS_NOT_FOUND }
             if op_only(id) and (self.granted & (1u64 << u64(CAP_CONSOLE))) == 0 { unsafe { _ = s.into_ptr() }; return STATUS_DENIED }
         }
+        let most = s.value.most_blocks()
         var e = s.value.changes()
-        if e.value.blocks.len() >= MAX_BLOCK_WRITES { return leave(s, e, STATUS_BUDGET_EXCEEDED) }
+        if e.value.blocks.len() >= most { return leave(s, e, STATUS_BUDGET_EXCEEDED) }
         let bytes = BLOCK_WRITE_BYTES + act.len()
         let reserved = if e.value.blocks.is_empty() { s.value.reserve(bytes) } else { s.value.reserve_more(bytes) }
         if not reserved { return leave(s, e, STATUS_BUDGET_EXCEEDED) }
@@ -9622,6 +9879,36 @@ impl HostV1 for CoreHost {
 
     fn block_set(mut self, ctx: CtxToken, world: AbiHandle, pos: BlockPos, state: u32, flags: u32) -> i32 {
         return self.keep_writes(world, BlockBox { min_x: pos.x, min_y: pos.y, min_z: pos.z, max_x: pos.x, max_y: pos.y, max_z: pos.z }, [state], flags)
+    }
+
+    // The block the call set last takes these flags on where it's this one, so it's set once with all
+    // of them: a plugin that puts a block in its chunk and then tells those around it, as Minecraft's
+    // own classes let it, does what `setBlock` does.
+    fn block_update(mut self, ctx: CtxToken, world: AbiHandle, pos: BlockPos, flags: u32) -> i32 {
+        var s = unsafe { state_at(self.state) }
+        let status = if let b = s.value.bindings { write_status(b, world, one_block(pos), []) } else { STATUS_UNSUPPORTED }
+        if status != STATUS_OK { unsafe { _ = s.into_ptr() }; return status }
+        let most = s.value.most_blocks()
+        let wanted = i32.wrap(flags)
+        var e = s.value.changes()
+        let count = e.value.blocks.len()
+        if count > 0 {
+            let i = count - 1
+            if e.value.blocks[i].world == world.raw and e.value.blocks[i].x == pos.x and e.value.blocks[i].y == pos.y and e.value.blocks[i].z == pos.z and e.value.blocks[i].is_plain() {
+                let had = e.value.blocks[i].flags
+                var now = had | (wanted & (UPDATE_NEIGHBORS | UPDATE_CLIENTS))
+                // It was put there without what the block it replaced does as it goes.
+                if had & UPDATE_NEIGHBORS == 0 and wanted & UPDATE_NEIGHBORS != 0 { now |= UPDATE_SKIP_REMOVAL }
+                if wanted & UPDATE_KNOWN_SHAPE == 0 { now &= ~UPDATE_KNOWN_SHAPE }
+                e.value.blocks[i].flags = now
+                return leave(s, e, STATUS_OK)
+            }
+        }
+        if count >= most { return leave(s, e, STATUS_BUDGET_EXCEEDED) }
+        let reserved = if count == 0 { s.value.reserve(BLOCK_WRITE_BYTES) } else { s.value.reserve_more(BLOCK_WRITE_BYTES) }
+        if not reserved { return leave(s, e, STATUS_BUDGET_EXCEEDED) }
+        e.value.blocks.push(BlockWrite { world: world.raw, x: pos.x, y: pos.y, z: pos.z, state: 0, flags: 0, deed: some(BlockDeed.Update(wanted)) })
+        return leave(s, e, STATUS_OK)
     }
 
     fn block_entity_nbt_read(mut self, ctx: CtxToken, world: AbiHandle, pos: BlockPos, out: mut List<u8>) -> i32 {
@@ -9646,13 +9933,14 @@ impl HostV1 for CoreHost {
         let there = write_status(b, world, one_block(pos), [])
         if there != STATUS_OK { unsafe { _ = s.into_ptr() }; return there }
         let data = self.block_data(b, world, pos) else { unsafe { _ = s.into_ptr() }; return STATUS_NOT_FOUND }
+        let most = s.value.most_blocks()
         var e = s.value.changes()
         let Tag.Compound(fields) = data else return leave(s, e, STATUS_INTERNAL)
         let Tag.Str(kind) = fields.find("id") else return leave(s, e, STATUS_NOT_FOUND)
         if op_only(kind) and (self.granted & (1u64 << u64(CAP_CONSOLE))) == 0 {
             return leave(s, e, STATUS_DENIED)
         }
-        if e.value.blocks.len() >= MAX_BLOCK_WRITES { return leave(s, e, STATUS_BUDGET_EXCEEDED) }
+        if e.value.blocks.len() >= most { return leave(s, e, STATUS_BUDGET_EXCEEDED) }
         let bytes = BLOCK_WRITE_BYTES + nbt.len()
         let reserved = if e.value.blocks.is_empty() { s.value.reserve(bytes) } else { s.value.reserve_more(bytes) }
         if not reserved { return leave(s, e, STATUS_BUDGET_EXCEEDED) }
@@ -9678,18 +9966,19 @@ impl HostV1 for CoreHost {
         let levels = b.levels!
         let dim = world_slot(b.worlds!.value, world)!
         var state = levels.state(dim, pos.x, pos.y, pos.z)
+        let most = s.value.most_blocks()
         var e = s.value.changes()
         var i = e.value.blocks.len()
         while i > 0 {
             i -= 1
-            if e.value.blocks[i].loot == none and e.value.blocks[i].nbt == none and e.value.blocks[i].biomes == none and e.value.blocks[i].world == world.raw and e.value.blocks[i].x == pos.x and e.value.blocks[i].y == pos.y and e.value.blocks[i].z == pos.z {
+            if e.value.blocks[i].sets() and e.value.blocks[i].world == world.raw and e.value.blocks[i].x == pos.x and e.value.blocks[i].y == pos.y and e.value.blocks[i].z == pos.z {
                 state = some(e.value.blocks[i].state)
                 break
             }
         }
         let found = state else return leave(s, e, STATUS_NOT_FOUND)
         if not levels.loot_container(dim, found) { return leave(s, e, STATUS_BAD_ARGUMENT) }
-        if e.value.blocks.len() >= MAX_BLOCK_WRITES { return leave(s, e, STATUS_BUDGET_EXCEEDED) }
+        if e.value.blocks.len() >= most { return leave(s, e, STATUS_BUDGET_EXCEEDED) }
         let bytes = BLOCK_WRITE_BYTES + name.len()
         let reserved = if e.value.blocks.is_empty() { s.value.reserve(bytes) } else { s.value.reserve_more(bytes) }
         if not reserved { return leave(s, e, STATUS_BUDGET_EXCEEDED) }
@@ -10350,6 +10639,11 @@ impl HostV1 for CoreHost {
             let Tag.Str(generator) = fields.find(String("generator")) else return STATUS_BAD_ARGUMENT
             let Tag.Long(_) = fields.find(String("seed")) else return STATUS_BAD_ARGUMENT
             if fields.contains("flat") != (generator == "minecraft:flat") { return STATUS_BAD_ARGUMENT }
+            if fields.contains("biome") and (generator == "minecraft:flat" or generator == "minecraft:debug") { return STATUS_BAD_ARGUMENT }
+        }
+        if let given = fields.find(String("biome")) {
+            let Tag.Str(_) = given else return STATUS_BAD_ARGUMENT
+            if fields.contains("like") { return STATUS_BAD_ARGUMENT }
         }
         if let given = fields.find(String("flat")) { let Tag.Compound(_) = given else return STATUS_BAD_ARGUMENT }
         if let given = fields.find(String("structures")) { let Tag.Byte(_) = given else return STATUS_BAD_ARGUMENT }
@@ -10360,16 +10654,24 @@ impl HostV1 for CoreHost {
                 if u32.wrap(mask) & ~all != 0 { return STATUS_BAD_ARGUMENT }
             }
         }
-        let (lent, frame, by) = match self.world_lent() { ok(l) => l, err(e) => return e }
+        let (lent, frame, by) = match self.world_lent() {
+            ok(l) => l,
+            err(e) => {
+                if e == STATUS_UNSUPPORTED { self.say_why(self.why_no_worlds()) }
+                return e
+            },
+        }
         var held = frame
         let wall = call_begins_ns()
         let cpu = unsafe { cx_clock_thread_cpu_ns() }
         var status = STATUS_OK
-        match lent.open_world(id, settings, by, mut held) {
+        var why = String()
+        match lent.open_world(id, settings, by, mut held, mut why) {
             ok(world) => out = world,
-            err(why) => status = why,
+            err(code) => status = code,
         }
         self.world_changed(held, wall, cpu)
+        if status != STATUS_OK { self.say_why(why) }
         return status
     }
 
@@ -10382,19 +10684,26 @@ impl HostV1 for CoreHost {
             return if world_slot(worlds.value, world) != none { STATUS_DENIED } else { status }
         }
         let (lent, frame, by) = match self.world_lent() { ok(l) => l, err(e) => return e }
+        var before = self.before_closing(world, save, frame.waiting_players != none)
         var held = frame
         let wall = call_begins_ns()
         let cpu = unsafe { cx_clock_thread_cpu_ns() }
-        let closed = lent.close_world(world, save, by, mut held)
+        let closed = lent.close_world(world, save, by, mut held, mut before)
+        let moved = before.done and not before.players.is_empty()
+        if moved { if let live = held.now.copy() { held.online = some(live.players()) } }
         self.world_changed(held, wall, cpu)
+        if before.done { self.went_before_closing(world, before, if moved { held.online.copy() } else { none }) }
         return closed
     }
 
     fn terrain_next(mut self, ctx: CtxToken, out: mut List<u8>) -> i32 {
         if ctx.in_load() { return STATUS_WRONG_PHASE }
+        let wall = call_begins_ns()
+        let cpu = unsafe { cx_clock_thread_cpu_ns() }
         let (desk, by) = match self.terrain_desk() { ok(d) => d, err(e) => return e }
         let (id, ask) = desk.next(by) else return STATUS_NOT_FOUND
         out = ask.written(id)
+        self.makes_own(id, wall, cpu)
         return STATUS_OK
     }
 
@@ -10407,7 +10716,9 @@ impl HostV1 for CoreHost {
             made = chunk_of(ask, blocks, biomes)
             if made == none { return STATUS_BAD_ARGUMENT }
         }
-        return if desk.answer(id, made, again) { STATUS_OK } else { STATUS_NOT_FOUND }
+        if not desk.answer(id, made, again) { return STATUS_NOT_FOUND }
+        self.made_own(id)
+        return STATUS_OK
     }
 
     fn world_open_state(mut self, ctx: CtxToken, world: AbiHandle, out: mut u32) -> i32 {
@@ -11270,6 +11581,43 @@ impl HostV1 for CoreHost {
             e.value.posts.push(Post.Message(plugin, player.raw, name, payload.copy()))
         }
         return leave(s, e, STATUS_OK)
+    }
+
+    fn connection_go_on(mut self, ctx: CtxToken, connection: AbiHandle) -> i32 {
+        let (status, _, live) = self.resolve_conn_snapshot(ctx, connection, false)
+        if status != STATUS_OK { return status }
+        var s = unsafe { state_at(self.state) }
+        if not s.value.reserve(0) { return exhausted(s) }
+        var e = s.value.changes()
+        e.value.posts.push(Post.GoOn(s.value.bindings!.plugin, live))
+        return leave(s, e, STATUS_OK)
+    }
+
+    fn connection_act(mut self, ctx: CtxToken, connection: AbiHandle, act: String, with: List<u8>) -> i32 {
+        if with.len() > MAX_PAYLOAD { return STATUS_BUDGET_EXCEEDED }
+        let (is_act, needs) = connection_act_needs(act)
+        if not is_act { return STATUS_BAD_ARGUMENT }
+        if let cap = needs { if (self.granted >> u64(cap)) & 1 == 0 { return STATUS_DENIED } }
+        let given = match generation_nbt(with) { ok(v) => v, err(e) => return e }
+        let (status, _, live) = self.resolve_conn_snapshot(ctx, connection, false)
+        if status != STATUS_OK { return status }
+        var s = unsafe { state_at(self.state) }
+        if not s.value.reserve(act.len() + with.len()) { return exhausted(s) }
+        var e = s.value.changes()
+        e.value.posts.push(Post.Act(s.value.bindings!.plugin, live, act.copy(), Shared(Tag.Compound(given))))
+        return leave(s, e, STATUS_OK)
+    }
+
+    fn connection_mods(mut self, ctx: CtxToken, connection: AbiHandle, out: mut List<u8>) -> i32 {
+        let (status, snap, _) = self.resolve_conn_snapshot(ctx, connection, true)
+        if status != STATUS_OK { return status }
+        return match snap!.mods_nbt_bytes() {
+            ok(bytes) => {
+                out = bytes
+                STATUS_OK
+            },
+            err(e) => e,
+        }
     }
 
     // A player's connection handle has the slot and generation of their player handle, as both

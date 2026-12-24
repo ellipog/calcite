@@ -132,6 +132,7 @@ pub fn write(given: own Program, mains: List<String>, resources: List<(String, L
     }
     w.handler_lists()
     w.handler_functions()
+    w.waiting_handlers()
     for n in 0..w.records.len() {
         try w.record_function(n)
     }
@@ -268,6 +269,16 @@ fn double_text(v: f64) -> String {
         return if plain_text.starts_with("-") { "({plain_text})" } else { plain_text }
     }
     return "f64.from_bits({v.to_bits()})"
+}
+
+// A number of `constants.txt`.
+fn java_real(shown: String) -> f64 {
+    return match shown {
+        "nan" => f64.from_bits(0x7FF8000000000000),
+        "inf" => 1.0 / 0.0,
+        "-inf" => -1.0 / 0.0,
+        _ => f64.parse(shown) ?? 0.0,
+    }
 }
 
 fn float_text(v: f32) -> String {
@@ -1134,6 +1145,11 @@ impl Writer {
                     self.run(c, s.landing)
                 }
             },
+            GetStatic(m) if self.p.java_value(m) != none => {
+                let shown = self.p.java_value(m) ?? ""
+                let text = self.java_constant(m.desc, shown)
+                self.give(s, plain_call(text))
+            },
             GetStatic(m) => {
                 let has_it = self.p.field_class(m)
                 self.class_ready(has_it, s.landing)
@@ -1661,13 +1677,17 @@ impl Writer {
         if call.owner == "java/lang/Object" and not ["hashCode", "equals", "toString"].any(|n| call.name == n) {
             return
         }
-        self.modules.insert("dynamic", true)
-        self.modules.insert("proxies", true)
         let owner = self.p.class_ids.get(call.owner) ?? 0
-        self.line("if _vm.is_dynamic(_o) and (try dynamic.answers(_vm, _o, {quoted(call.name)})) \{")
+        // Which method it is matters only where Byte Buddy makes classes too.
+        let answers = if self.p.reflected.extended.is_empty() { "dynamic" } else { "written" }
+        let calls = if self.p.reflected.extended.is_empty() { "proxies" } else { "written" }
+        self.modules.insert(String(answers), true)
+        self.modules.insert(String(calls), true)
+        let which = "{owner}, {quoted(call.name)}, {quoted(call.desc)}"
+        self.line("if _vm.is_dynamic(_o) and (try {answers}.answers({if answers == "written" { "mut _vm, _o, {which}" } else { "_vm, _o, {quoted(call.name)}" }})) \{")
         self.indent = "        "
         let given = try self.boxed(args[1..].copy(), sig.params)
-        let c = may_fail("proxies.called(mut _vm, _o, {owner}, {quoted(call.name)}, {quoted(call.desc)}, [{given.join(", ")}])")
+        let c = may_fail("{calls}.called(mut _vm, _o, {which}, [{given.join(", ")}])")
         if sig.result == "V" {
             self.line("_ = try {c.text}")
             self.line("return")
@@ -1766,6 +1786,16 @@ impl Writer {
         self.out.push_str("\}\n")
     }
 
+    // The number of the class whose code an object has, for the call `v`: that's another where Byte Buddy made
+    // its class.
+    fn code_class(mut self, v: usize) -> String {
+        if self.p.reflected.extended.is_empty() or not self.can_be_dynamic(v) {
+            return "try _vm.class_of(_o)"
+        }
+        self.modules.insert("written", true)
+        return "try written.class_behind(_vm, _o)"
+    }
+
     // A hook that asks whether an object has such a method of the plugin's own.
     fn asking_hook(mut self, v: usize) ! String {
         let call = self.p.virtuals[v].copy()
@@ -1783,7 +1813,8 @@ impl Writer {
             self.line("_ = try _vm.class_of(_o)")
             self.line("return 0")
         } else {
-            self.line("let _class = try _vm.class_of(_o)")
+            let class = self.code_class(v)
+            self.line("let _class = {class}")
             self.line("return if {theirs.map(|c| "_class == {c}").join(" or ")} \{ 1 \} else \{ 0 \}")
         }
         self.out.push_str("\}\n")
@@ -1814,7 +1845,8 @@ impl Writer {
             self.extra = 0
             try self.dynamic_call(v, sig, names)
         }
-        self.line("match try _vm.class_of(_o) \{")
+        let class = self.code_class(v)
+        self.line("match {class} \{")
         self.indent = "        "
         var inside = names.copy()
         inside[0] = "_in"
@@ -2205,6 +2237,25 @@ impl Writer {
         }
     }
 
+    // What calls a listener's method that a wait may stop, by its number among the handlers.
+    fn waiting_handlers(mut self) {
+        if not self.p.handlers_wait {
+            return
+        }
+        _ = self.from_vm("Ref")
+        self.out.push_str("\n// Runs a listener's method that can go on after a wait, and says whether that's one\nfn call_handler(_vm: mut Vm, _n: i32, _o: Ref, _a0: Ref) -> bool ! Thrown \{\n    _vm.touch()\n    match _n \{\n")
+        for (n, h) in self.p.handlers.copy().enumerate() {
+            let f = self.p.functions[h.function].copy()
+            if not f.waits or not self.p.can_wait_in(h.event) {
+                continue
+            }
+            let m = self.p.files[f.class].methods[f.method].copy()
+            let gives = if m.desc.ends_with(")V") { "" } else { "_ = " }
+            self.out.push_str("        {n} => {gives}try {f.name}(mut _vm{if m.is_static() { "" } else { ", _o" }}, _a0),\n")
+        }
+        self.out.push_str("        _ => return false,\n    \}\n    return true\n\}\n")
+    }
+
     // The classes something may set up by their number: an enum the library needs the constants of, such
     // as for `getEnumConstants` on a class the plugin only names, and what it reflects on. Using one is
     // up to the code written here.
@@ -2272,6 +2323,17 @@ impl Writer {
         }
     }
 
+    // One of the values of `constants.txt` in the code, as a `desc`.
+    fn java_constant(mut self, desc: String, shown: String) -> String {
+        return match desc {
+            "Ljava/lang/String;" => "_vm.texts[{self.text_id(shown)}]",
+            "J" => self.val(Val.Long(i64.parse(shown) ?? 0)),
+            "F" => float_text(f32.nearest(java_real(shown))),
+            "D" => double_text(java_real(shown)),
+            _ => self.val(Val.Int(i32.parse(shown) ?? 0)),
+        }
+    }
+
     fn member(mut self, n: usize) ! String {
         let c = self.p.reflected.callables[n].copy()
         let owner = self.p.classes[usize.wrap(c.class)].name.copy()
@@ -2282,6 +2344,14 @@ impl Writer {
         let what = "{owner}.{c.name}{c.desc}"
         if not c.desc.starts_with("(") {
             let m = Member { owner: owner, name: c.name.copy(), desc: c.desc.copy(), on_interface: false }
+            if let shown = self.p.java_value(m) {
+                let v = self.name()
+                let text = self.java_constant(c.desc, shown)
+                self.line("let {v} = {text}")
+                let boxed = try self.adapt(v, c.desc, "Ljava/lang/Object;")
+                self.line("return {boxed}")
+                return
+            }
             let (f, by_name) = self.p.library_static(m) else fail "the library has no {what}"
             if c.name.ends_with("=") {
                 let value = member_value(c.desc, 0)
@@ -2385,6 +2455,9 @@ impl Writer {
         }
         if not self.p.reflected.callables.is_empty() {
             rows.push_str("    vm.call_member = {if self.p.members_wait { "pinned_member" } else { "call_member" }}\n    vm.pausable_member = call_member\n")
+        }
+        if self.p.handlers_wait {
+            rows.push_str("    vm.pausable_handler = call_handler\n")
         }
         if not mirrored(self.p).is_empty() {
             rows.push_str("    for (class, text) in MIRRORS \{\n        vm.meta.add(class, text)\n    \}\n")

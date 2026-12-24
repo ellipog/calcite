@@ -59,6 +59,7 @@ import world.rails.{CartOutput, detector_box}
 import world.cloud.{Breather, Dose, EffectCloud}
 import world.crystal.{EndCrystal}
 import world.dragon.{BODY, HEAD, NECK, PARTS, part_size}
+import world.exempt.{Exempt}
 import world.eye_of_ender.{EYE_GONE, EyeOfEnder}
 import world.fireball.{Fireball, FireballHit, Homing, SHULKER_BULLET, WIND_CHARGE, wind_kind, fireball_class}
 import world.falling_block.{FallingBlock}
@@ -88,7 +89,7 @@ import world.goals.{GoalTable, KIN_CUBS, KIN_PARENT, KIN_PARTNER, Kin, TEMPT_PAN
 import world.inside.{Acted, PortalProcess, Rain, box_clip, Gateways}
 import world.item_entity.{ItemEntity, LIFETIME}
 import world.item_tracker.{Sent, Tracker as ItemTracker}
-import world.living.{BODY_SLOT, ArmorStand, Beat, Blast, DragonStrike, Fanged, Fell, LivingFacts, Shown, Spilled, Spread, Stab, StabDue, any_worn_enchanted, same_worn, stabbed_lately_in}
+import world.living.{BODY_SLOT, BURNS_FIRE, ArmorStand, Beat, Blast, DragonStrike, Fanged, Fell, LivingFacts, Shown, Spilled, Spread, Stab, StabDue, any_worn_enchanted, same_worn, stabbed_lately_in}
 import world.hopper.{container_block}
 import world.menu.{Mount, count_of, same_components, same_held_components, same_stack, with_count}
 import world.living.{CombatAsks, Living, RiderTold, WORKER_COMBAT_OPS, Warding, aim_of, climbable_read}
@@ -919,6 +920,7 @@ fn gone_why(e: Entity, below: bool) -> str {
     let dead = match e {
         Entity.Mob(bx) => bx.value!.living.health() <= 0.0f32,
         Entity.Stand(bx) => bx.value!.living.health() <= 0.0f32,
+        Entity.Orb(p) => p.health <= 0,
         _ => false,
     }
     if dead { return "death" }
@@ -929,9 +931,9 @@ fn gone_why(e: Entity, below: bool) -> str {
         Entity.Arrow(p) => if p.in_ground() { "despawn" } else { "hit" },
         Entity.Thrown(p) => if p.rocket { "explode" } else if p.bobber { "discard" } else { "hit" },
         Entity.Fireball(_) => "hit",
-        Entity.Tnt(_) => "explode",
+        Entity.Tnt(_) | Entity.Crystal(_) => "explode",
         Entity.Hanging(_) | Entity.Knot(_) => "drop",
-        Entity.Stand(_) | Entity.Boat(_) | Entity.Cart(_) | Entity.Crystal(_) => "death",
+        Entity.Stand(_) | Entity.Boat(_) | Entity.Cart(_) => "death",
         _ => "despawn",
     }
 }
@@ -2863,6 +2865,8 @@ pub struct Entities {
     /// rule `max_entity_cramming`, how many pushing a mob at once it may take (CAL-156).
     pub peaceful: bool = false
     pub cramming: i32 = 24
+    /// Whom plugins except from who pushes whom (CAL-2835).
+    pub exempt: Shared<Exempt>? = none
     /// How many of the mobs a player's push last found don't ride anything (CAL-189).
     pub pushed_not_riding: usize = 0
     /// The turns of a player's push last run, in the order vanilla takes them: each mob that
@@ -3010,8 +3014,10 @@ pub struct Entities {
     /// Whether plugins are to be asked before a mob takes a target, `entity_target`, as its level sets
     /// it each tick (CAL-2835).
     pub asks_targets: bool = false
-    /// Whether plugins are to be asked as the sun or a block sets a mob alight, `entity_combust`.
+    /// Whether plugins are to be asked as the sun or a block sets a mob, an item or an orb alight,
+    /// `entity_combust`, and before a block or its fire hurts an item, `object_damage`.
     pub asks_burns: bool = false
+    pub asks_hurts: bool = false
     /// Whether plugins are to be asked before an item goes for its age, `item_despawn`, and before a leash
     /// knot whose fence is gone does, `hanging_break`.
     pub asks_ends: bool = false
@@ -13780,6 +13786,13 @@ impl Entities {
         self.put_body(id, b)
     }
 
+    /// Has what `id` is burn for `fire` ticks, or not at all (CAL-2835).
+    pub fn set_fire(mut self, id: i32, fire: i32) {
+        var b = self.body_at(id) else return
+        b.fire = fire
+        self.put_body(id, b)
+    }
+
     // The body of the entity `id` as riding reads it, `body_at`, or an ender dragon's part's, which
     // `ride` puts on something or puts something on (CAL-896).
     fn riding_body(self, id: i32) -> Body? {
@@ -18142,7 +18155,7 @@ impl Entities {
     }
 
     /// Whether damage of the kind `kind`, a player in creative mode's where `creative`, would hurt the item,
-    /// the orb or the end crystal `id` (CAL-2835); false for anything else.
+    /// the orb, the end crystal or the shulker's bullet `id` (CAL-2835); false for anything else.
     pub fn object_hurts<W: Wearing>(self, id: i32, types: DamageTypes, items: W, kind: i32, creative: bool) -> bool {
         let i = self.at.get(id) else return false
         let row = self.stores[self.source(i)].rows[self.offset[i]] else return false
@@ -18150,6 +18163,7 @@ impl Entities {
             Entity.Item(e) => e.takes_hurt(types, items, kind, creative),
             Entity.Orb(e) => e.takes_hurt(types, kind, creative),
             Entity.Crystal(e) => e.takes_hurt(types, kind, creative),
+            Entity.Fireball(e) => e.kind == SHULKER_BULLET,
             _ => false,
         }
     }
@@ -27145,13 +27159,13 @@ impl Entities {
             match slot.value! {
                 Entity.Stand(__sb319) => {
                     let s = __sb319.value else panic("empty stand")
-                    if not s.living.body.removed and s.living.alive() and not s.marker() {
+                    if not s.living.body.removed and s.living.alive() and not s.marker() and not s.living.no_collide {
                         out.push(Target { id: found, bounds: s.living.body.bounding_box(), x: s.living.body.x, y: s.living.body.y, z: s.living.body.z, player: false })
                     }
                 },
                 Entity.Mob(__mb320) => {
                     let o = __mb320.value else panic("empty mob")
-                    if not o.living.body.removed and o.living.alive() and o.pickable() {
+                    if not o.living.body.removed and o.living.alive() and o.pickable() and not o.living.no_collide {
                         out.push(Target { id: found, bounds: o.living.body.bounding_box(), x: o.living.body.x, y: o.living.body.y, z: o.living.body.z, player: false })
                     }
                 },
@@ -27202,7 +27216,7 @@ impl Entities {
             }
         }
         for pl in players {
-            if pl.spectator or pl.dead or (own_root != none and some(self.root_of(pl.id)) == own_root) {
+            if pl.spectator or pl.dead or pl.slips or (own_root != none and some(self.root_of(pl.id)) == own_root) {
                 continue
             }
             let b = pl.bounds else continue
@@ -27876,13 +27890,13 @@ impl Entities {
             match slot.value! {
                 Entity.Stand(__sb332) => {
                     let s = __sb332.value else panic("empty stand")
-                    if not s.living.body.removed and s.living.alive() and not s.marker() and a.may_hit(id, false, owner, self.pvp) {
+                    if not s.living.body.removed and s.living.alive() and not s.marker() and not s.living.no_collide and a.may_hit(id, false, owner, self.pvp) {
                         out.push(Target { id: id, bounds: s.living.body.bounding_box(), x: s.living.body.x, y: s.living.body.y, z: s.living.body.z, player: false })
                     }
                 },
                 Entity.Mob(__mb333) => {
                     let o = __mb333.value else panic("empty mob")
-                    if not o.living.body.removed and o.living.alive() and o.pickable() and a.may_hit(id, false, owner, self.pvp) {
+                    if not o.living.body.removed and o.living.alive() and o.pickable() and not o.living.no_collide and a.may_hit(id, false, owner, self.pvp) {
                         out.push(Target { id: id, bounds: o.living.body.bounding_box(), x: o.living.body.x, y: o.living.body.y, z: o.living.body.z, player: false })
                     }
                 },
@@ -27930,7 +27944,7 @@ impl Entities {
             }
         }
         for p in players {
-            if p.spectator or p.dead or (own_root != none and some(self.root_of(p.id)) == own_root) {
+            if p.spectator or p.dead or p.slips or (own_root != none and some(self.root_of(p.id)) == own_root) {
                 continue
             }
             let b = p.bounds else continue
@@ -30833,7 +30847,7 @@ impl Entities {
                 // piglins love it, which a piglin admires (CAL-200).
                 n.wanted = if carries { a.villager_wants(lf, f, items, e.stack) } else { a.wants_to_pick_up(lf, f, items, e.stack) }
                 if piglin {
-                    n.loved = lf.piglin_loved.contains(tag_item_name(e.stack))
+                    n.loved = a.loves(lf, tag_item_name(e.stack))
                 }
                 out.push(n)
             }
@@ -30855,7 +30869,7 @@ impl Entities {
                     if let Entity.Item(e) = slot.value {
                         var n = item_near(w, e)
                         if piglin {
-                            n.loved = lf.piglin_loved.contains(tag_item_name(e.stack))
+                            n.loved = a.loves(lf, tag_item_name(e.stack))
                         }
                         out.push(n)
                     }
@@ -32716,12 +32730,18 @@ impl Entities {
         var mine: i32? = none
         var b = Aabb { min_x: 0.0, min_y: 0.0, min_z: 0.0, max_x: 0.0, max_y: 0.0, max_z: 0.0 }
         var has_push_box = false
+        // Who it is and whether it collides, where a plugin excepts anybody (CAL-2835).
+        var excepts: ((i64, i64), bool)? = none
         if let slot = self.stores[self.source(idx)].rows[self.offset[idx]] {
             if let Entity.Mob(__mb400) = slot.value {
                 let me = __mb400.value else panic("empty mob")
                 is_mob = true
                 species = me.species
                 pushes = not me.living.no_collide
+                if let e = self.exempt {
+                    excepts = some((me.living.body.uuid, pushes))
+                    pushes = pushes or e.value.has(me.living.body.uuid)
+                }
                 let pos = me.living.body.block()
                 nearby.cx = pos.0 >> 4
                 nearby.cz = pos.2 >> 4
@@ -32788,6 +32808,9 @@ impl Entities {
         let root = self.root_vehicle(id)
         let has_players = not self.players_in.is_empty()
         for other in candidates {
+            if let (who, collides) = excepts {
+                if not self.push_each_other(who, collides, other, players) { continue }
+            }
             if has_players and self.players_in.contains(other) {
                 if let pi = self.places[0].player_idx_by_id.get(other) {
                     if self.team_lets_push(mine, players[pi].side.team) {
@@ -32889,6 +32912,18 @@ impl Entities {
             return
         }
         self.apply_pushes(id, species, order, unpushed, lf, f, m, blocks, players, mut sounds)
+    }
+
+    // Whether nobody a plugin excepts keeps `who`, which `collides` with others or not, and the entity
+    // `other` from pushing each other (CAL-2835). What it's asked of may be pushed by others.
+    fn push_each_other(self, who: (i64, i64), collides: bool, other: i32, players: List<Follower>) -> bool {
+        let e = self.exempt else return collides
+        var theirs = self.uuid_of(other)
+        if theirs == none {
+            if let pi = self.places[0].player_idx_by_id.get(other) { theirs = players[pi].uuid }
+        }
+        let them = theirs else return collides
+        return e.value.lets(who, collides, them) and e.value.lets(them, true, who)
     }
 
     fn apply_pushes<B: CollisionBlocks + EntityTicking>(mut self, id: i32, species: i32, order: List<(i32, PushTarget)>, unpushed: List<i32>, lf: LivingFacts, f: Facts, m: MovementStates, blocks: B, players: List<Follower>, sounds: mut List<EntitySound>) {
@@ -33535,7 +33570,8 @@ impl Entities {
     /// it (CAL-315). A mob riding with the player, down to what they all ride, neither pushes them
     /// nor is pushed, `isPassengerOfSameVehicle` (CAL-1403). Only what the player's team, `team`
     /// by its serial, may push as their teams' collision rules have it, `pushableBy` (CAL-517).
-    pub fn pushed_by_player<B: CollisionBlocks + EntityTicking>(mut self, me: i32, x: f64, z: f64, b: Aabb, pushes: bool, pushed: bool, team: i32?, lf: LivingFacts, f: Facts, blocks: B, others: List<i32>) -> usize {
+    /// `excepts` is who they are and whether they collide, where a plugin excepts anybody (CAL-2835).
+    pub fn pushed_by_player<B: CollisionBlocks + EntityTicking>(mut self, me: i32, x: f64, z: f64, b: Aabb, pushes: bool, pushed: bool, team: i32?, lf: LivingFacts, f: Facts, blocks: B, others: List<i32>, excepts: ((i64, i64), bool)? = none) -> usize {
         self.push_turns.clear()
         var mobs = List<i32>()
         var boats = 0usize
@@ -33546,7 +33582,12 @@ impl Entities {
                 if others.contains(other) {
                     order.push((other, true))
                 }
-            } else if self.is_boat(other) or self.is_cart(other) {
+                continue
+            }
+            if let (who, collides) = excepts {
+                if not self.push_each_other(who, collides, other, List<Follower>()) { continue }
+            }
+            if self.is_boat(other) or self.is_cart(other) {
                 if self.team_lets_push(team, self.thing_team(other)) {
                     boats += 1
                     if self.vehicle_of(other) == none {
@@ -34057,6 +34098,8 @@ impl Entities {
                 Acted.Met(met) => Shown.Intersected(met.copy()),
                 Acted.Lit(at) => Shown.Lit(at),
                 Acted.Ended => Shown.Ended,
+                Acted.Burns(had) => Shown.Burns((had, 160, BURNS_FIRE)),
+                Acted.Hurts(hurt) => Shown.Hurts(hurt),
                 Acted.SensorStep(stepped) => Shown.SensorStep(stepped),
                 Acted.Shrieked(stepped) => Shown.Shrieked(stepped),
                 Acted.Pressed(at) => Shown.Pressed(at),
@@ -34322,6 +34365,8 @@ impl Entities {
                 if self.any_boats {
                     e.body.others = self.boat_boxes_near(e.body)
                 }
+                e.asks_burn = self.asks_burns
+                e.asks_hurt = self.asks_hurts
                 e.tick_moving(f, m, t, types, codecs, blocks, min_y, fast_lava, mut sounds)
                 if not e.body.others.is_empty() {
                     e.body.others.clear()
@@ -35904,6 +35949,7 @@ impl Entities {
         // it moves against, `noCollision` and `move(MoverType.SELF)`'s `getEntityCollisions`
         // (CAL-1137).
         o.body.others = self.boat_boxes_near(o.body)
+        o.asks_burn = self.asks_burns
         o.tick_start(f, m, t, types, blocks, min_y, fast_lava, self.game_time)
         let id = o.body.id
         let due = o.merge_due

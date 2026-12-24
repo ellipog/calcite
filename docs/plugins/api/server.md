@@ -320,3 +320,17 @@ int32_t calcite_v1_server_data_packs(uint64_t ctx, uint32_t refresh, uint8_t* ou
 | `refresh` | `bool` | Whether to look for packs again first, as `/datapack list` does, which only the server scope can: elsewhere it's `wrong_scope`. A pack that's gone is off then, and nothing else changes until the next reload. |
 
 Result: `bytes`. The packs, an NBT compound.
+
+## server_time_zone
+
+The name of the time zone the server's machine is in, as the tz database has it, such as `Europe/Oslo`. It's for a plugin that shows a time of day or waits for one. How far the zone is ahead of UTC changes over the year, so look that up for the moment it's about. The name is `UTC` where the machine doesn't say. It's read as the server starts and recorded in the input log, so `--replay` gives the same one.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 670 | 1.23 | region, global, worldgen, net, storage, server, live | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_server_time_zone(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+Result: `str`. The name, such as `Europe/Oslo`.

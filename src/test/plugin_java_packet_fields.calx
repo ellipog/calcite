@@ -1,0 +1,231 @@
+/// The packets whose fields a converted plugin can have by reflection, as ProtocolLib does (CAL-2839), are
+/// held against the server's own codecs: each packet is written as the server writes it and read by what
+/// `tools/jar2calcite/runtime/jrt/packet_fields.calx` says of its class, which has to come to the same values
+/// with nothing left over. So a version of Minecraft that moves a field, or adds one, is found here.
+module test.plugin_java_packet_fields
+
+import chat.component.{Component}
+import java.uuid.{Uuid}
+import nbt.snbt.{parse}
+import protocol.common.{ChatVisibility, ClientInformation, HumanoidArm, ParticleStatus, ServerboundClientInformation, ServerboundKeepAlive}
+import protocol.play.{Abilities, ClientboundAddEntity, ClientboundContainerSetContent, ClientboundContainerSetSlot, ClientboundMerchantOffers, ClientboundMoveEntityPos, ClientboundMoveEntityPosRot, ClientboundMoveEntityRot, ClientboundMoveEntitySteps, ClientboundMoveEntityStepsRot, ClientboundPlayerAbilities, ClientboundSetEntityData, ClientboundSystemChat, ClientboundTeleportEntity, HORIZONTAL_COLLISION, ON_GROUND, ServerboundCommandSuggestion, ServerboundMovePlayerPos, ServerboundMovePlayerPosRot, ServerboundMovePlayerRot, ServerboundMovePlayerStatusOnly, ServerboundPlayerAbilities, ServerboundPlayerAction, ServerboundSetCarriedItem, ServerboundSetCreativeModeSlot, ServerboundTeleportToEntity}
+import protocol.wire.{DecodeError, Reader, Wire, Writer}
+import std.fs.{read_text}
+import world.item.{SentOffers, SentStack}
+import world.item_entity.{ItemEntity}
+import world.item_tracker.{DeltaStep, Tracker, delta_bytes, delta_rot_bytes, lp_vec3_bytes, pack_degrees, steps_properties}
+import world.pos.{BlockPos}
+
+const TABLE: str = "tools/jar2calcite/runtime/jrt/packet_fields.calx"
+
+/// What the library says of a packet: its class, its fields with their types, and how they're written.
+struct Row {
+    class: String
+    fields: List<(String, String)>
+    wire: List<(String, String)>
+}
+
+fn pairs(text: String) -> List<(String, String)> {
+    return text.split_whitespace().map(|word| {
+        let (a, b) = word.split_once(":")!
+        (a.copy(), b.copy())
+    })
+}
+
+fn rows() -> List<Row> {
+    var out: List<Row> = []
+    for line in (read_text(TABLE)! ?? "").lines() {
+        if not line.starts_with("    (\"game/") and not line.starts_with("    (\"common/") {
+            continue
+        }
+        let parts = line.split("\"").map(|p| p.copy())
+        out.push(Row { class: parts[1].copy(), fields: pairs(parts[3]), wire: pairs(parts[5]) })
+    }
+    return out
+}
+
+fn bytes_of<T: Wire>(p: T) -> List<u8> {
+    var w = Writer.new()
+    p.write(mut w)
+    let problem = w.problem()
+    assert(problem == none, "a packet can't be written: {problem}")
+    return w.into_bytes()
+}
+
+/// A field of the server's that's more than a number, in the bytes it takes.
+fn raw(bytes: List<u8>) -> String {
+    return "[{bytes.map(|b| "{b}").join(" ")}]"
+}
+
+/// The value at `r` that's written as `how`, for a field of the type `desc`. What the library makes an object of,
+/// or will, is given by its bytes, once the server's own codec has read it.
+fn value(r: mut Reader, how: String, desc: String) -> String ! DecodeError {
+    let from = r.position()
+    match how {
+        "varint" => return "{try r.varint()}",
+        "byte" => return "{try r.i8()}",
+        "short" => return "{try r.i16()}",
+        "long" => return "{try r.i64()}",
+        "float" => return "{try r.f32()}",
+        "double" => return "{try r.f64()}",
+        "bool" => return "{try r.bool()}",
+        "text" => return try r.string(32767),
+        "uuid" => return "{try r.uuid()}",
+        "true" | "false" => return how.copy(),
+        "0" => return if desc == "B" { "0" } else { "0.0" },
+        "no_steps" => return "none",
+        "pos" | "change" | "relatives" | "direction" | "action" | "entity_type" => {
+            match how {
+                "pos" => _ = try r.bytes(8),
+                "change" => _ = try r.bytes(56),
+                "relatives" => _ = try r.bytes(4),
+                "direction" => _ = try r.bytes(1),
+                _ => _ = try r.varint(),
+            }
+        },
+        "motion" => {
+            let first = try r.u8()
+            if first != 0 {
+                _ = try r.bytes(5)
+                if first & 4 != 0 {
+                    _ = try r.varint()
+                }
+            }
+        },
+        "component" => _ = try Component.read(mut r),
+        "information" => _ = try ClientInformation.read(mut r),
+        "offers" => _ = try SentOffers.read(mut r),
+        "item" => assert(try r.varint() == 0, "only an empty stack is read here"),
+        "sized_item" => assert(try r.varint() == 0, "only an empty stack is read here"),
+        "items" => {
+            for _ in 0..try r.varint() {
+                assert(try r.varint() == 0, "only empty stacks are read here")
+            }
+        },
+        "data" => {
+            // Each value's place and its type, and 255 behind the last. A byte's is type 0.
+            while try r.u8() != 255 {
+                assert(try r.varint() == 0, "only bytes are read here")
+                _ = try r.u8()
+            }
+        },
+        _ => panic("nothing here reads what's written as {how}"),
+    }
+    let to = r.position()
+    r.rewind(from)
+    return raw(try r.bytes(to - from))
+}
+
+/// The packet's fields in their order, as the library's table finds them in `bytes`.
+fn read(row: Row, all: List<Row>, bytes: List<u8>) -> String ! DecodeError {
+    let whose = if let dollar = row.class.find("$") { row.class[..dollar].copy() } else { row.class.copy() }
+    let owner = all.find(|x| x.class == whose)!
+    var found: List<String?> = []
+    for _ in owner.fields {
+        found.push(none)
+    }
+    var r = Reader.new(bytes.copy())
+    for (names, how) in row.wire {
+        // Whether it's on the ground, and above that bit how many steps its move has.
+        if how == "steps" {
+            let from = r.position()
+            let properties = try r.varint()
+            let count = properties >> 1
+            if count == 0 {
+                _ = try r.bytes(6)
+            } else {
+                _ = try r.bool()
+                for _ in 0..count {
+                    _ = try r.varint()
+                    _ = try r.bytes(6)
+                }
+            }
+            let to = r.position()
+            r.rewind(from)
+            _ = try r.varint()
+            let skipped = r.position() - from
+            let (ground, delta) = names.split_once("+")!
+            found[owner.fields.position(|f| f.0 == ground)!] = some("{properties & 1 != 0}")
+            found[owner.fields.position(|f| f.0 == delta)!] = some(raw(try r.bytes(to - from - skipped)))
+            continue
+        }
+        if how == "bits" {
+            let bits = i32(try r.u8())
+            for (n, name) in names.split("+").enumerate() {
+                if name != "_" {
+                    found[owner.fields.position(|f| f.0 == name)!] = some("{(bits >> u32.wrap(n)) & 1 != 0}")
+                }
+            }
+            continue
+        }
+        let at = owner.fields.position(|f| f.0 == names) ?? panic("{row.class} has no field {names}")
+        assert(found[at] == none, "{row.class} has {names} twice")
+        found[at] = some(try value(mut r, how, owner.fields[at].1))
+    }
+    assert(r.left() == 0, "{row.class}: {r.left()} bytes are left over")
+    var out: List<String> = []
+    for (n, (name, _)) in owner.fields.enumerate() {
+        let text = found[n].copy() ?? panic("{row.class}: nothing says what {name} is")
+        out.push("{name}={text}")
+    }
+    return out.join(" ")
+}
+
+pub fn main() {
+    let all = rows()
+    assert(all.len() == 25, "{TABLE} has {all.len()} packets")
+    let hello = Component.literal("hello")
+    let who = Uuid.parse("01234567-89ab-4def-8123-456789abcdef")!
+    let stone = parse("\{id:\"minecraft:stone\",count:1\}")!
+    // It has no motion, and one of a player's has some.
+    let entity = ItemEntity.moving(2, 7, 1.5, 64.0, -2.5, stone, 0.0, 0.25, 0.0)
+    let added = Tracker.add_entity_at_with(entity.body, 71, 1.5, 64.0, -2.5, 300)
+    let (most, least) = entity.body.uuid
+    let its_id = Uuid { most: most, least: least }
+    let steps: List<DeltaStep> = [DeltaStep { ticks: 2, xa: 1, ya: -2, za: 300 }, DeltaStep { ticks: 200, xa: 4, ya: 5, za: 6 }]
+    var nothing = Reader.new([0])
+    let offers = SentOffers.read(mut nothing)!
+    let information = ClientInformation { language: "nb_no", view_distance: 12, chat_visibility: ChatVisibility.System, chat_colors: true, model_customisation: 127, main_hand: HumanoidArm.Right, text_filtering_enabled: false, allows_listing: true, particle_status: ParticleStatus.Minimal }
+    let data: List<u8> = [0, 0, 32, 17, 0, 1, 255]
+    let turn = "yRot=-3 xRot=4"
+    let cases: List<(str, List<u8>, String)> = [
+        ("game/ClientboundContainerSetContentPacket", bytes_of(ClientboundContainerSetContent { container_id: 300, state_id: 5, items: [SentStack.empty(), SentStack.empty()], carried: SentStack.empty() }), "containerId=300 stateId=5 items=[2 0 0] carriedItem=[0]"),
+        ("game/ClientboundContainerSetSlotPacket", bytes_of(ClientboundContainerSetSlot { container_id: 3, state_id: 400, slot: -2, stack: SentStack.empty() }), "containerId=3 stateId=400 slot=-2 itemStack=[0]"),
+        ("game/ClientboundMerchantOffersPacket", bytes_of(ClientboundMerchantOffers { container_id: 6, offers: offers, level: 2, xp: 300, show_progress: true, can_restock: false }), "containerId=6 offers=[0] villagerLevel=2 villagerXp=300 showProgress=true canRestock=false"),
+        ("game/ClientboundAddEntityPacket", bytes_of(ClientboundAddEntity { entity_id: 700, body: added }), "id=700 uuid={its_id} type=[71] x=1.5 y=64.0 z=-2.5 movement={raw(lp_vec3_bytes(0.0, 0.25, 0.0))} xRot={pack_degrees(entity.body.x_rot)} yRot={pack_degrees(entity.body.y_rot)} yHeadRot=0 data=300"),
+        ("game/ClientboundMoveEntityPacket$Pos", bytes_of(ClientboundMoveEntityPos { entity_id: 9, properties: 1, dx: 1, dy: -1, dz: 256 }), "entityId=9 delta=[0 1 255 255 1 0] yRot=0 xRot=0 onGround=true hasRot=false hasPos=true"),
+        ("game/ClientboundMoveEntityPacket$Pos", bytes_of(ClientboundMoveEntitySteps { entity_id: 9, properties: steps_properties(2, false), steps: delta_bytes(steps, true) }), "entityId=9 delta={raw(delta_bytes(steps, true))} yRot=0 xRot=0 onGround=false hasRot=false hasPos=true"),
+        ("game/ClientboundMoveEntityPacket$PosRot", bytes_of(ClientboundMoveEntityPosRot { entity_id: 9, properties: 0, dx: 1, dy: 2, dz: 3, y_rot: -3, x_rot: 4 }), "entityId=9 delta=[0 1 0 2 0 3] {turn} onGround=false hasRot=true hasPos=true"),
+        ("game/ClientboundMoveEntityPacket$PosRot", bytes_of(ClientboundMoveEntityStepsRot { entity_id: 9, properties: steps_properties(2, true), body: delta_rot_bytes(steps, false, -3, 4) }), "entityId=9 delta={raw(delta_bytes(steps, false))} {turn} onGround=true hasRot=true hasPos=true"),
+        ("game/ClientboundMoveEntityPacket$Rot", bytes_of(ClientboundMoveEntityRot { entity_id: 9, on_ground: true, y_rot: -3, x_rot: 4 }), "entityId=9 delta=none {turn} onGround=true hasRot=true hasPos=false"),
+        ("game/ClientboundTeleportEntityPacket", bytes_of(ClientboundTeleportEntity { entity_id: 8, x: 0.0, y: 0.0, z: 0.0, delta_x: 0.0, delta_y: 0.0, delta_z: 0.0, y_rot: 0.0, x_rot: 0.0, relatives: 258, on_ground: true }), "id=8 change={raw([0; 56])} relatives=[0 0 1 2] onGround=true"),
+        ("game/ClientboundSetEntityDataPacket", bytes_of(ClientboundSetEntityData { entity_id: 5, items: data.copy() }), "id=5 packedItems={raw(data)}"),
+        ("game/ClientboundPlayerAbilitiesPacket", bytes_of(ClientboundPlayerAbilities { abilities: Abilities { invulnerable: true, flying: false, may_fly: true, instabuild: false, flying_speed: 0.25, walking_speed: 0.5 } }), "invulnerable=true isFlying=false canFly=true instabuild=false flyingSpeed=0.25 walkingSpeed=0.5"),
+        ("game/ClientboundSystemChatPacket", bytes_of(ClientboundSystemChat { content: hello.copy(), overlay: true }), "content={raw(bytes_of(hello))} overlay=true"),
+        ("common/ServerboundClientInformationPacket", bytes_of(ServerboundClientInformation { information: information.copy() }), "information={raw(bytes_of(information))}"),
+        ("common/ServerboundKeepAlivePacket", bytes_of(ServerboundKeepAlive { challenge: -77 }), "id=-77"),
+        ("game/ServerboundCommandSuggestionPacket", bytes_of(ServerboundCommandSuggestion { request: 300, command: "/tp" }), "id=300 command=/tp"),
+        ("game/ServerboundTeleportToEntityPacket", bytes_of(ServerboundTeleportToEntity { uuid: who }), "uuid={who}"),
+        ("game/ServerboundSetCreativeModeSlotPacket", bytes_of(ServerboundSetCreativeModeSlot { slot: 36, stack: [0] }), "slotNum=36 itemStack=[0]"),
+        ("game/ServerboundMovePlayerPacket$Pos", bytes_of(ServerboundMovePlayerPos { x: 1.5, y: 64.0, z: -2.5, flags: ON_GROUND }), "x=1.5 y=64.0 z=-2.5 yRot=0.0 xRot=0.0 onGround=true horizontalCollision=false hasPos=true hasRot=false"),
+        ("game/ServerboundMovePlayerPacket$PosRot", bytes_of(ServerboundMovePlayerPosRot { x: 1.5, y: 64.0, z: -2.5, y_rot: 90.0, x_rot: -45.0, flags: HORIZONTAL_COLLISION }), "x=1.5 y=64.0 z=-2.5 yRot=90.0 xRot=-45.0 onGround=false horizontalCollision=true hasPos=true hasRot=true"),
+        ("game/ServerboundMovePlayerPacket$Rot", bytes_of(ServerboundMovePlayerRot { y_rot: 90.0, x_rot: -45.0, flags: ON_GROUND }), "x=0.0 y=0.0 z=0.0 yRot=90.0 xRot=-45.0 onGround=true horizontalCollision=false hasPos=false hasRot=true"),
+        ("game/ServerboundMovePlayerPacket$StatusOnly", bytes_of(ServerboundMovePlayerStatusOnly { flags: HORIZONTAL_COLLISION }), "x=0.0 y=0.0 z=0.0 yRot=0.0 xRot=0.0 onGround=false horizontalCollision=true hasPos=false hasRot=false"),
+        ("game/ServerboundPlayerAbilitiesPacket", bytes_of(ServerboundPlayerAbilities { flags: 2 }), "isFlying=true"),
+        ("game/ServerboundPlayerActionPacket", bytes_of(ServerboundPlayerAction { action: 2, pos: BlockPos { x: 0, y: 1, z: 0 }, direction: 5, sequence: 300 }), "pos=[0 0 0 0 0 0 0 1] direction=[5] action=[2] sequence=300"),
+        ("game/ServerboundSetCarriedItemPacket", bytes_of(ServerboundSetCarriedItem { slot: 7 }), "slot=7"),
+    ]
+    for (class, bytes, wanted) in cases {
+        let row = all.find(|x| x.class == class) ?? panic("{TABLE} has no {class}")
+        match read(row, all, bytes) {
+            ok(got) => assert(got == wanted, "{class} is\n{got}\nand should be\n{wanted}"),
+            err(e) => panic("{class} {bytes}: {e.message}"),
+        }
+    }
+    // What has no way over the network of its own is what those with a `$` extend.
+    for row in all {
+        let is_tried = cases.any(|c| c.0 == row.class)
+        assert(is_tried or (row.wire.is_empty() and all.any(|x| x.class.starts_with("{row.class}$"))), "nothing tries {row.class}")
+    }
+    println("ok")
+}

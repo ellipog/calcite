@@ -1,0 +1,354 @@
+module jrt.minecraft_edits
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.block_data.{block_table, new_data}
+import jrt.bukkit.{get_server}
+import jrt.chunks.{load_level}
+import jrt.classes.{CHUNK_SECTION, LEVEL_CHUNK_SECTION_ARRAY, MINECRAFT_FULL_CHUNK_STATUS, SERVER_CHUNK_CACHE, THREADED_LEVEL_LIGHT_ENGINE}
+import jrt.enums_bukkit.{constant_at, constant_name}
+import jrt.minecraft_blocks.{NUMBER, state_ref}
+import jrt.minecraft_levels.{ASKED, CHUNK_SOURCE, FULL_STATUS, OF, SECTIONS, SET_AT, SET_IN, TOLD, chunk_if_loaded, level_of}
+import jrt.minecraft_places.{pos_of}
+import jrt.vm.{Vm, absent}
+import jrt.worlds.{AT, CHUNK_X, CHUNK_Z, get_max_height, get_min_height, id_of}
+import std.nbt.{Tag}
+
+// Putting blocks in a chunk by itself, and then doing one by one what `setBlock` does after that: telling
+// the clients, the neighbours and the shapes around. Libraries that set very many blocks do it this way to
+// leave some of it out. The server has it all in one, so what a plugin asks for after it set a block goes
+// to that block's flags, and the block is set once with all of them.
+
+// The flags of what's around a block, as `setBlock` has them, and the one that leaves its neighbours'
+// shapes as they are.
+const NEIGHBORS: i32 = 1
+const CLIENTS: i32 = 2
+const KEEP_SHAPES: i32 = 16
+
+type Spot = (i32, i32, i32)
+
+// The world and the place of a block in a chunk. Only its place in the chunk counts, as Minecraft has it.
+fn spot_in(vm: Vm, chunk: Ref, at: Ref) -> (Ref, Spot) ! Thrown {
+    let craft = try vm.get_r(chunk, OF)
+    try vm.not_null(at)
+    let (x, y, z) = pos_of(vm, at)
+    return (vm.peek_r(craft, AT), (vm.peek_i(craft, CHUNK_X) * 16 + (x & 15), y, vm.peek_i(craft, CHUNK_Z) * 16 + (z & 15)))
+}
+
+//@ net/minecraft/world/level/chunk/LevelChunk.getBlockState(Lnet/minecraft/core/BlockPos;)Lnet/minecraft/world/level/block/state/BlockState;
+pub fn state_in_chunk(vm: mut Vm, this: Ref, at: Ref) -> Ref ! Thrown {
+    let (world, (x, y, z)) = try spot_in(vm, this, at)
+    let id = try id_of(vm, world)
+    let state = vm.host.state_at(id, x, y, z) ?? 0
+    return state_ref(mut vm, state)
+}
+
+/// Puts a block in the chunk and tells nobody. Gives the state that was there, or null for the same one.
+//@ net/minecraft/world/level/chunk/LevelChunk.setBlockState(Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/state/BlockState;I)Lnet/minecraft/world/level/block/state/BlockState;
+pub fn set_in_chunk(vm: mut Vm, this: Ref, at: Ref, state: Ref, flags: i32) -> Ref ! Thrown {
+    let (world, spot) = try spot_in(vm, this, at)
+    let number = try vm.get_i(state, NUMBER)
+    let id = try id_of(vm, world)
+    let old = vm.host.state_at(id, spot.0, spot.1, spot.2) else return NULL
+    if old == number or not vm.host.lay(id, spot.0, spot.1, spot.2, number, (flags & ~(NEIGHBORS | CLIENTS)) | KEEP_SHAPES) {
+        return NULL
+    }
+    let level = try level_of(mut vm, world)
+    vm.put_i(level, SET_AT, spot.0)
+    vm.put_i(level, SET_AT + 1, spot.1)
+    vm.put_i(level, SET_AT + 2, spot.2)
+    vm.put_i(level, TOLD, 0)
+    let now = vm.host.call_number()
+    vm.put_l(level, SET_IN, now + 1)
+    return state_ref(mut vm, old)
+}
+
+// The block that this call set last in a level.
+fn last_set(vm: Vm, level: Ref) -> Spot? {
+    if vm.peek_l(level, SET_IN) != vm.host.call_number() + 1 {
+        return none
+    }
+    return some((vm.peek_i(level, SET_AT), vm.peek_i(level, SET_AT + 1), vm.peek_i(level, SET_AT + 2)))
+}
+
+// Has the server do a part of what setting a block does around it, once for the block that was set last.
+// The part is `NEIGHBORS`, `CLIENTS` or, for the shapes, `KEEP_SHAPES`.
+fn have_done(vm: mut Vm, level: Ref, spot: Spot, what: i32) ! Thrown {
+    let is_last = last_set(vm, level) == some(spot)
+    if is_last and vm.peek_i(level, TOLD) & what != 0 {
+        return
+    }
+    let id = try id_of(vm, try vm.get_r(level, OF))
+    _ = vm.host.update_block(id, spot.0, spot.1, spot.2, if what == KEEP_SHAPES { 0 } else { what | KEEP_SHAPES })
+    if is_last {
+        let told = vm.peek_i(level, TOLD) | what
+        vm.put_i(level, TOLD, told)
+    }
+}
+
+fn have_done_at(vm: mut Vm, level: Ref, at: Ref, what: i32) ! Thrown {
+    try vm.not_null(level)
+    try vm.not_null(at)
+    let spot = pos_of(vm, at)
+    try have_done(mut vm, level, spot, what)
+}
+
+//@ net/minecraft/server/level/ServerLevel.getChunkSource()Lnet/minecraft/server/level/ServerChunkCache;
+pub fn chunk_source(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let had = try vm.get_r(this, CHUNK_SOURCE)
+    if had != NULL {
+        return had
+    }
+    let made = vm.new_object(SERVER_CHUNK_CACHE)
+    vm.put_r(made, 0, this)
+    vm.put_r(this, CHUNK_SOURCE, made)
+    return made
+}
+
+/// The chunk, or null if it isn't loaded.
+//@ net/minecraft/server/level/ServerChunkCache.getChunkNow(II)Lnet/minecraft/world/level/chunk/LevelChunk;
+pub fn chunk_now(vm: mut Vm, this: Ref, x: i32, z: i32) -> Ref ! Thrown {
+    let level = try vm.get_r(this, 0)
+    return try chunk_if_loaded(mut vm, level, x, z)
+}
+
+/// Has the clients told of a block.
+//@ net/minecraft/server/level/ServerChunkCache.blockChanged(Lnet/minecraft/core/BlockPos;)V
+pub fn block_changed(vm: mut Vm, this: Ref, at: Ref) ! Thrown {
+    let level = try vm.get_r(this, 0)
+    try have_done_at(mut vm, level, at, CLIENTS)
+}
+
+//@ net/minecraft/server/level/ServerLevel.sendBlockUpdated(Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/state/BlockState;Lnet/minecraft/world/level/block/state/BlockState;I)V
+pub fn send_updated(vm: mut Vm, this: Ref, at: Ref, _old: Ref, _state: Ref, _flags: i32) ! Thrown {
+    try have_done_at(mut vm, this, at, CLIENTS)
+}
+
+/// Has the blocks around one hear that it changed, and the comparators that read it.
+//@ net/minecraft/server/level/ServerLevel.updateNeighborsAt(Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/Block;)V
+//@ net/minecraft/server/level/ServerLevel.updateNeighbourForOutputSignal(Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/Block;)V
+pub fn tell_neighbors(vm: mut Vm, this: Ref, at: Ref, _block: Ref) ! Thrown {
+    try have_done_at(mut vm, this, at, NEIGHBORS)
+}
+
+/// Has one block hear that the one beside it changed. A plugin that set a block goes round its neighbours
+/// with this, and the first one it comes to has all of them told, as the block is set.
+//@ net/minecraft/world/level/block/state/BlockState.handleNeighborChanged(Lnet/minecraft/world/level/Level;Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/Block;Lnet/minecraft/world/level/redstone/Orientation;Z)V
+pub fn hear_of_neighbor(vm: mut Vm, this: Ref, level: Ref, at: Ref, block: Ref, _way: Ref, _moved: bool) ! Thrown {
+    try vm.not_null(this)
+    try vm.not_null(level)
+    try vm.not_null(at)
+    let spot = pos_of(vm, at)
+    if let last = last_set(vm, level) {
+        if (last.0 - spot.0).abs() + (last.1 - spot.1).abs() + (last.2 - spot.2).abs() == 1 {
+            try have_done(mut vm, level, last, NEIGHBORS)
+            return
+        }
+    }
+    let of = usize.wrap(try vm.get_i(block, NUMBER))
+    let from = block_table(mut vm).value.default[of]
+    try act_there(mut vm, level, spot, "neighbor", from)
+}
+
+fn act_there(vm: mut Vm, level: Ref, spot: Spot, act: str, state: i32) ! Thrown {
+    let id = try id_of(vm, try vm.get_r(level, OF))
+    var said: LinkedMap<String, Tag> = LinkedMap()
+    said.insert("act", Tag.String(String(act)))
+    said.insert("state", Tag.Int(state))
+    _ = vm.host.act(id, spot.0, spot.1, spot.2, Tag.Compound(said))
+}
+
+/// Has the blocks around one take the shapes they have beside it, those that touch it only at an edge too.
+//@ net/minecraft/world/level/block/state/BlockState.updateNeighbourShapes(Lnet/minecraft/world/level/LevelAccessor;Lnet/minecraft/core/BlockPos;II)V
+//@ net/minecraft/world/level/block/state/BlockState.updateIndirectNeighbourShapes(Lnet/minecraft/world/level/LevelAccessor;Lnet/minecraft/core/BlockPos;II)V
+pub fn shape_neighbors(vm: mut Vm, this: Ref, level: Ref, at: Ref, _flags: i32, _limit: i32) ! Thrown {
+    try vm.not_null(this)
+    try have_done_at(mut vm, level, at, KEEP_SHAPES)
+}
+
+/// Has a block do what it does as it's put in place of `old`.
+//@ net/minecraft/world/level/block/state/BlockState.onPlace(Lnet/minecraft/world/level/Level;Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/state/BlockState;Z)V
+pub fn on_place(vm: mut Vm, this: Ref, level: Ref, at: Ref, old: Ref, _moved: bool) ! Thrown {
+    try vm.not_null(this)
+    try vm.not_null(level)
+    try vm.not_null(at)
+    let spot = pos_of(vm, at)
+    let from = try vm.get_i(old, NUMBER)
+    try act_there(mut vm, level, spot, "place", from)
+}
+
+/// Whether a block could stay there, as a torch on a wall.
+//@ net/minecraft/world/level/block/state/BlockState.canSurvive(Lnet/minecraft/world/level/LevelReader;Lnet/minecraft/core/BlockPos;)Z
+pub fn can_survive(vm: mut Vm, this: Ref, level: Ref, at: Ref) -> bool ! Thrown {
+    let state = try vm.get_i(this, NUMBER)
+    let id = try id_of(vm, try vm.get_r(level, OF))
+    try vm.not_null(at)
+    let (x, y, z) = pos_of(vm, at)
+    return vm.host.can_stand(id, x, y, z, state)
+}
+
+/// The state that a block would take beside its neighbours, which the server only works out as it sets it.
+//@ net/minecraft/world/level/block/Block.updateFromNeighbourShapes(Lnet/minecraft/world/level/block/state/BlockState;Lnet/minecraft/world/level/LevelAccessor;Lnet/minecraft/core/BlockPos;)Lnet/minecraft/world/level/block/state/BlockState;
+pub fn shaped(vm: mut Vm, _state: Ref, _level: Ref, _at: Ref) -> Ref ! Thrown {
+    return try absent(mut vm, "net.minecraft.world.level.block.Block.updateFromNeighbourShapes: Calcite doesn't tell a plugin which shape a block would take before it's set")
+}
+
+//@ net/minecraft/world/level/block/state/BlockState.asBlockData()Lorg/bukkit/craftbukkit/block/data/CraftBlockData;
+pub fn as_block_data(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let number = try vm.get_i(this, NUMBER)
+    return new_data(mut vm, number)
+}
+
+// What a plugin finds by name to make a world's chunks anew by itself, which it can't here.
+
+//@ net/minecraft/server/level/ServerChunkCache.getChunkFutureMainThread(IILnet/minecraft/world/level/chunk/status/ChunkStatus;Z)Ljava/util/concurrent/CompletableFuture;
+pub fn chunk_future(vm: mut Vm, _this: Ref, _x: i32, _z: i32, _status: Ref, _makes: bool) -> Ref ! Thrown {
+    return try absent(mut vm, "net.minecraft.server.level.ServerChunkCache.getChunkFutureMainThread: Calcite doesn't make a chunk step by step for a plugin")
+}
+
+//@ net/minecraft/server/level/ServerChunkCache.mainThreadProcessor:Lnet/minecraft/server/level/ServerChunkCache$MainThreadExecutor;
+pub fn chunk_executor(vm: mut Vm, _this: Ref) -> Ref ! Thrown {
+    return try absent(mut vm, "net.minecraft.server.level.ServerChunkCache.mainThreadProcessor: Calcite doesn't make a chunk step by step for a plugin")
+}
+
+//@ org/bukkit/craftbukkit/CraftServer.worlds:Ljava/util/Map;
+pub fn worlds_by_name(vm: mut Vm, _this: Ref) -> Ref ! Thrown {
+    return try absent(mut vm, "org.bukkit.craftbukkit.CraftServer.worlds: Calcite keeps its worlds itself, and Bukkit.unloadWorld takes one away")
+}
+
+// The light and the places that villagers and others know of are the server's to keep, and it brings both up
+// to date for each block that's set. There's nothing left to do for what a plugin asks for after it.
+
+//@ net/minecraft/server/level/ServerChunkCache.getLightEngine()Lnet/minecraft/server/level/ThreadedLevelLightEngine;
+pub fn light_engine(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    return vm.single(THREADED_LEVEL_LIGHT_ENGINE)
+}
+
+//@ net/minecraft/server/level/ThreadedLevelLightEngine.checkBlock(Lnet/minecraft/core/BlockPos;)V
+pub fn check_light(vm: Vm, this: Ref, at: Ref) ! Thrown {
+    try vm.not_null(this)
+    try vm.not_null(at)
+}
+
+//@ net/minecraft/server/level/ServerLevel.updatePOIOnBlockStateChange(Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/state/BlockState;Lnet/minecraft/world/level/block/state/BlockState;)V
+pub fn update_known_places(vm: Vm, this: Ref, at: Ref, _old: Ref, _state: Ref) ! Thrown {
+    try vm.not_null(this)
+    try vm.not_null(at)
+}
+
+/// Which way a redstone change goes, which the server draws by itself.
+//@ net/minecraft/world/level/redstone/ExperimentalRedstoneUtils.initialOrientation(Lnet/minecraft/world/level/Level;Lnet/minecraft/core/Direction;Lnet/minecraft/core/Direction;)Lnet/minecraft/world/level/redstone/Orientation;
+pub fn first_way(vm: Vm, level: Ref, _front: Ref, _up: Ref) -> Ref ! Thrown {
+    try vm.not_null(level)
+    return NULL
+}
+
+// A level and its chunks.
+
+//@ net/minecraft/server/level/ServerLevel.getCraftServer()Lorg/bukkit/craftbukkit/CraftServer;
+pub fn craft_server(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    return get_server(mut vm)
+}
+
+/// A section's place in its chunk, counted from the lowest, for a block at a height.
+//@ net/minecraft/server/level/ServerLevel.getSectionIndex(I)I
+pub fn section_index(vm: mut Vm, this: Ref, y: i32) -> i32 ! Thrown {
+    let world = try vm.get_r(this, OF)
+    return (y >> 4) - ((try get_min_height(mut vm, world)) >> 4)
+}
+
+//@ net/minecraft/server/level/FullChunkStatus.isOrAfter(Lnet/minecraft/server/level/FullChunkStatus;)Z
+pub fn is_or_after(vm: Vm, this: Ref, other: Ref) -> bool ! Thrown {
+    return (try vm.get_i(this, 0)) >= (try vm.get_i(other, 0))
+}
+
+/// How much goes on in a chunk, asked for once in a call from the server.
+//@ net/minecraft/world/level/chunk/LevelChunk.getFullStatus()Lnet/minecraft/server/level/FullChunkStatus;
+pub fn full_status(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let craft = try vm.get_r(this, OF)
+    let now = vm.host.call_number()
+    if vm.peek_i(this, FULL_STATUS) == 0 or vm.peek_l(this, ASKED) != now {
+        let level = try load_level(mut vm, craft)
+        let status = match try constant_name(vm, level) {
+            "ENTITY_TICKING" => 3,
+            "TICKING" => 2,
+            "BORDER" => 1,
+            _ => 0,
+        }
+        vm.put_i(this, FULL_STATUS, status + 1)
+        vm.put_l(this, ASKED, now)
+    }
+    let place = vm.peek_i(this, FULL_STATUS) - 1
+    return constant_at(mut vm, MINECRAFT_FULL_CHUNK_STATUS, place)
+}
+
+/// A chunk's sections from the lowest, which show the blocks as they are at the time.
+//@ net/minecraft/world/level/chunk/LevelChunk.getSections()[Lnet/minecraft/world/level/chunk/LevelChunkSection;
+pub fn sections(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let had = try vm.get_r(this, SECTIONS)
+    if had != NULL {
+        return had
+    }
+    let world = vm.peek_r(vm.peek_r(this, OF), AT)
+    let low = (try get_min_height(mut vm, world)) >> 4
+    let high = (try get_max_height(mut vm, world)) >> 4
+    var all: List<Ref> = []
+    for y in low..high {
+        let made = vm.new_object(CHUNK_SECTION)
+        vm.put_r(made, IN_CHUNK, this)
+        vm.put_i(made, HEIGHT, y)
+        all.push(made)
+    }
+    let array = vm.new_array_of(LEVEL_CHUNK_SECTION_ARRAY, all)
+    vm.put_r(this, SECTIONS, array)
+    return array
+}
+
+// A section of a loaded chunk, after the places of one by itself: its chunk, and which one it is.
+pub const IN_CHUNK: usize = 1
+pub const HEIGHT: usize = 3
+
+// The number of the state at a place in a section.
+fn state_inside(vm: mut Vm, section: Ref, x: i32, y: i32, z: i32) -> i32 ! Thrown {
+    let craft = vm.peek_r(try vm.get_r(section, IN_CHUNK), OF)
+    let id = try id_of(vm, vm.peek_r(craft, AT))
+    let height = vm.peek_i(section, HEIGHT) * 16
+    return vm.host.state_at(id, vm.peek_i(craft, CHUNK_X) * 16 + (x & 15), height + (y & 15), vm.peek_i(craft, CHUNK_Z) * 16 + (z & 15)) ?? 0
+}
+
+//@ calcite/ChunkSection.getBlockState(III)Lnet/minecraft/world/level/block/state/BlockState;
+pub fn state_in_section(vm: mut Vm, this: Ref, x: i32, y: i32, z: i32) -> Ref ! Thrown {
+    let state = try state_inside(mut vm, this, x, y, z)
+    return state_ref(mut vm, state)
+}
+
+//@ calcite/ChunkSection.hasOnlyAir()Z
+pub fn section_is_air(vm: mut Vm, this: Ref) -> bool ! Thrown {
+    for at in 0..4096 {
+        let state = try state_inside(mut vm, this, at & 15, at >> 8, (at >> 4) & 15)
+        if not block_table(mut vm).value.name_of(state).ends_with("air") {
+            return false
+        }
+    }
+    return true
+}
+
+// What there isn't of a section that's in a chunk: it can't be written past the chunk, since the server
+// would neither light nor show it.
+//@ calcite/ChunkSection.setBlockState(IIILnet/minecraft/world/level/block/state/BlockState;Z)Lnet/minecraft/world/level/block/state/BlockState;
+pub fn set_in_section(vm: mut Vm, _this: Ref, _x: i32, _y: i32, _z: i32, _state: Ref, _locks: bool) -> Ref ! Thrown {
+    return try absent(mut vm, "net.minecraft.world.level.chunk.LevelChunkSection.setBlockState on a section of a loaded chunk")
+}
+
+//@ calcite/ChunkSection.maybeHas(Ljava/util/function/Predicate;)Z
+pub fn section_may_have(vm: mut Vm, _this: Ref, _test: Ref) -> bool ! Thrown {
+    return try absent(mut vm, "net.minecraft.world.level.chunk.LevelChunkSection.maybeHas on a section of a loaded chunk")
+}
+
+//@ calcite/ChunkSection.read(Lnet/minecraft/network/FriendlyByteBuf;)V = read
+//@ calcite/ChunkSection.write(Lnet/minecraft/network/FriendlyByteBuf;)V = write
+pub fn no_section_bytes(vm: mut Vm, what: str, _this: Ref, _buffer: Ref) ! Thrown {
+    let name = if what == "read" { "net.minecraft.world.level.chunk.LevelChunkSection.read on a section of a loaded chunk" } else { "net.minecraft.world.level.chunk.LevelChunkSection.write on a section of a loaded chunk" }
+    try absent<()>(mut vm, name)
+}

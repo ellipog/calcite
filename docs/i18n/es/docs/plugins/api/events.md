@@ -32,6 +32,7 @@ Un cliente consultó el estado del servidor desde la lista. Cambiar los campos c
 | `sample` | `list:str` | sí | Los nombres que un cliente muestra al pasar el puntero sobre el número de jugadores. Se envían los primeros 100, de hasta 256 bytes cada uno. |
 | `hide_players` | `bool` | sí | Si se omiten los números y los nombres, de modo que los clientes muestran `???`. |
 | `icon` | `str` | sí | Un icono que se muestra en lugar del del servidor: un PNG de 64 por 64 en base64. Se omite hasta que un manejador da uno. Uno vacío no muestra ninguno, y uno que no sea base64 o supere 64 KiB no cambia nada. Opcional. |
+| `contact` | `str` | sí | Cómo contactar con quien lleva el servidor, `status-contact-details` en `server.properties`. Vacío si no hay, y uno de más de 1 KiB no cambia nada. Añadido en Calcite 1.23. |
 
 ## pre_auth
 
@@ -699,6 +700,8 @@ Terminó la fase de procesamiento del mundo de un tick, en cada región y en la 
 | Campo | Tipo | Mutable | Descripción |
 | --- | --- | --- | --- |
 | `tick` | `i64` | no | El tiempo de juego. |
+| `took` | `i64` | no | Cuánto ha durado el tick hasta ahora, en nanosegundos. Añadido en Calcite 1.23. |
+| `left` | `i64` | no | Cuánto falta para el siguiente tick, en nanosegundos. Menos de 0 si ya va con retraso. Añadido en Calcite 1.23. |
 
 ## datapack_reload
 
@@ -838,6 +841,9 @@ Un jugador solicitó sugerencias para un comando. El host envía las primeras 10
 | `player` | [`handle:player`](README.md#handles) | no | El jugador. |
 | `command` | `str` | no | Lo que escribió el jugador, sin la barra inicial. |
 | `suggestions` | `list:str` | sí | Las sugerencias, cada una para reemplazar el mismo tramo del comando. |
+| `from` | `i32` | sí | Dónde empieza esa parte en `command`, en unidades UTF-16. Se mantiene dentro del comando. Añadido en Calcite 1.23. |
+| `length` | `i32` | sí | La longitud de esa parte, en unidades UTF-16. Añadido en Calcite 1.23. |
+| `tooltips` | `list:nbt` | sí | Lo que el cliente muestra sobre la sugerencia bajo el puntero: una lista de compounds, cada uno con la sugerencia en `text` y un componente de texto en `tooltip`. Las que no tienen descripción no aparecen. Añadido en Calcite 1.23. |
 
 ## virtual_interact
 
@@ -1409,7 +1415,7 @@ La comida de un jugador está a punto de cambiar porque come, le entra hambre o 
 
 ## entity_combust
 
-Una criatura o un jugador ha empezado a arder, antes de que el fuego haga nada. Cancelar le devuelve el fuego que tenía antes, que casi siempre es ninguno.
+Una criatura, un jugador, un objeto en el suelo o un orbe de experiencia ha empezado a arder, antes de que el fuego haga nada. Cancelar le devuelve el fuego que tenía antes, que casi siempre es ninguno.
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
@@ -1454,6 +1460,7 @@ Un jugador está a punto de esquilar a una criatura. Cancelar deja a la criatura
 | `entity` | [`handle:entity`](README.md#handles) | no | La criatura. |
 | `item` | `item` | no | Las tijeras. |
 | `hand` | [`enum:Hand`](types.md#hand) | no | La mano que las sostiene. |
+| `items` | `list:item` | sí | Lo que se le quita. |
 
 ## player_bed
 
@@ -1688,7 +1695,7 @@ El cliente de un jugador está a punto de recibir los comandos que muestra y com
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | no | El jugador. |
 | `commands` | `list:str` | sí | Los nombres de los comandos, sin la `/`. |
-| `trees` | `list:nbt` | sí | Los argumentos que el cliente muestra de tus comandos en lugar de aquellos con los que se registraron: una lista, vacía al principio, a la que se añaden compuestos de `commands`, sus identificadores, y `nodes`. Sin nodos, el cliente no muestra ninguno de ellos. El servidor sigue leyendo cada comando como se registró. |
+| `trees` | `list:nbt` | sí | Los argumentos que el cliente muestra de tus comandos en lugar de aquellos con los que se registraron: una lista, vacía al principio, a la que se añaden compuestos de `commands`, sus identificadores, y `nodes`. Sin nodos, el cliente no muestra ninguno de ellos. Un nodo con `names` se muestra como los comandos de esos nombres, sean de quien sean y existan o no. El servidor sigue leyendo cada comando como se registró. |
 
 ## client_options
 
@@ -3368,7 +3375,7 @@ Una criatura está a punto de morir, salvo que la salve un tótem de la inmortal
 
 ## object_damage
 
-Una entidad que no está viva, como un objeto en el suelo, un orbe de experiencia o un cristal del End, está a punto de recibir daño. Las barcas y vagonetas disparan `vehicle_damage`, lo que cuelga dispara `hanging_break`, y los mobs, soportes para armaduras y jugadores disparan `entity_damage`. Cancelar la deja sin daño.
+Una entidad que no está viva, como un objeto en el suelo, un orbe de experiencia, un cristal del End o un proyectil de shulker, está a punto de recibir daño. Las barcas y vagonetas disparan `vehicle_damage`, lo que cuelga dispara `hanging_break`, y los mobs y jugadores disparan `entity_damage`. El daño a un soporte para armaduras no dispara ninguno. Cancelar la deja sin daño.
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
@@ -3380,7 +3387,7 @@ Una entidad que no está viva, como un objeto en el suelo, un orbe de experienci
 | `source` | [`handle:registry_entry`](README.md#handles) | no | El tipo de daño. |
 | `attacker` | [`handle:entity`](README.md#handles) | no | Quien lo causó. Opcional. |
 | `direct` | [`handle:entity`](README.md#handles) | no | Lo que le dio, si no es `attacker`, como la flecha. Opcional. |
-| `amount` | `f32` | sí | El daño. Un cristal del End desaparece sea cual sea. |
+| `amount` | `f32` | sí | El daño. Un cristal del End o un proyectil de shulker desaparece sea cual sea. |
 | `gone` | `nbt` | no | Lo que nombra el evento y ya no está, como una bola de nieve que dio en algo o una TNT que estalló. Una lista de compounds: los handles `entity` y `world`, y `body`, sus datos guardados con `id` y `UUID`. Opcional. |
 
 ## slime_pieces
@@ -3730,6 +3737,22 @@ El huevo de dragón está a punto de aparecer, al morir el primer dragón.
 | `was` | `u32` | no | El ID de estado de bloque en tiempo de ejecución que tiene ahora. |
 | `state` | `u32` | sí | El ID de estado de bloque en tiempo de ejecución que tendrá. |
 
+## block_break_block
+
+El agua que entra o un pistón rompe un bloque, y lo que suelta está a punto de salir.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 294 | 1.23 | region | no | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | no | El mundo. |
+| `pos` | `block_pos` | no | El bloque que se rompe. |
+| `state` | `u32` | no | Su ID de estado de bloque en tiempo de ejecución. |
+| `from` | `block_pos` | no | El agua o el pistón que lo rompe. |
+| `items` | `list:item` | sí | Lo que suelta. |
+
 ## brew_mix
 
 Pregunta por una pila en un soporte para pociones, para una mezcla que `brew_mix_add` recibió con `calcite:asks`. Una respuesta vale un segundo para ese tipo de pila en ese soporte.
@@ -3744,7 +3767,7 @@ Pregunta por una pila en un soporte para pociones, para una mezcla que `brew_mix
 | `pos` | `block_pos` | no | El soporte para pociones. |
 | `mix` | `str` | no | El ID de la mezcla. Deja sin tocar las de otros plugins. |
 | `ingredient` | `bool` | no | Si está en la casilla del ingrediente y no en una de las botellas. |
-| `item` | `item` | no | La pila. |
+| `item` | `item` | no | La pila. Falta para un sitio sin botella, que una preparación que termina también llena si la mezcla lo acepta. Opcional. |
 | `takes` | `bool` | sí | Si la mezcla la acepta. Al principio es falso. |
 
 ## custom_click
@@ -3760,6 +3783,113 @@ Un cliente en juego hizo clic en un texto o en un botón de un diálogo cuyo cli
 | `player` | [`handle:player`](README.md#handles) | no | El jugador. |
 | `id` | `str` | no | El ID del clic. |
 | `payload` | `nbt` | no | Lo que lleva el clic, una etiqueta de cualquier tipo. Los campos de un diálogo llegan como un compuesto. Opcional. |
+
+## whitelist_toggled
+
+La lista blanca está a punto de activarse o desactivarse, con `/whitelist`, desde el servidor de administración o por un plugin.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 311 | 1.23 | global | no | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `on` | `bool` | no | Si después está activada. |
+
+## whitelist_change
+
+Un jugador está a punto de entrar en la lista blanca o de salir de ella, con `/whitelist`, desde el servidor de administración o por un plugin. Si se cancela, la lista queda como está. No se dispara al volver a leer el archivo ni al vaciar toda la lista.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 312 | 1.23 | global | sí | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `name` | `str` | no | Su nombre, vacío si no se conoce. |
+| `uuid` | `str` | no | Su UUID, en minúsculas y con guiones. |
+| `add` | `bool` | no | True si entra en ella, false si sale. |
+
+## query
+
+Un programa pidió el estado del servidor por la consulta GameSpy4, que se activa con `enable-query`. Cambiar los campos cambia la respuesta. Un tick dispara 16 como mucho, y una petición de más recibe la respuesta del propio servidor. El estado completo se guarda 5 segundos, como hace Minecraft, y se vuelve a enviar sin preguntar.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 313 | 1.23 | global | no | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `address` | `str` | no | La dirección de la que vino. |
+| `full` | `bool` | no | Si pidió el estado completo. El básico no incluye `game_version`, `server_version`, `players` ni `plugins`. |
+| `motd` | `str` | sí | El mensaje del día. |
+| `game_version` | `str` | sí | La versión de Minecraft. |
+| `map` | `str` | sí | El nombre del mundo. |
+| `online` | `i32` | sí | El número de jugadores. |
+| `max_players` | `i32` | sí | Cuántos jugadores caben. |
+| `port` | `i32` | sí | El puerto del servidor. |
+| `host` | `str` | sí | La dirección del servidor. |
+| `server_version` | `str` | sí | El programa del servidor y su versión. Vacío si `query-plugins` está desactivado o no hay plugins. |
+| `players` | `list:str` | sí | Los nombres de los jugadores. |
+| `plugins` | `list:str` | sí | Los plugins, cada uno con su nombre, un espacio y su versión. |
+
+## connection_configured
+
+Un cliente ha terminado la configuración, salvo el lugar del jugador en el mundo, que se prepara a continuación. Un plugin que activa `hold` retiene aquí al cliente hasta que llama a `connection_go_on`. Si lo retienen varios plugins, sigue cuando todos lo han soltado. Un plugin que se desactiva o se recarga suelta todas las conexiones que retenía. El servidor sigue enviando keep-alives y desconecta al cliente que no responde. Un cliente retenido no está en línea ni cuenta para `max-players`, que se comprueba al iniciar sesión y otra vez cuando entra el jugador. Si se retiene a un cliente durante 5 minutos, el registro lo dice una vez.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 314 | 1.23 | net | no | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | no | La conexión, en configuración. |
+| `player` | [`handle:player`](README.md#handles) | no | El jugador que inicia sesión. Aún no está en línea. |
+| `hold` | `bool` | sí | Si este plugin retiene la conexión. Cada plugin recibe false al principio. |
+
+## configuration_click
+
+Un cliente en configuración hizo clic en un botón de un diálogo cuyo clic es de tipo `custom`. En juego es `custom_click`. El propio cliente envía el ID y los datos, así que ninguno prueba lo que se le mostró al jugador.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 315 | 1.23 | net | no | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | no | La conexión, en configuración. |
+| `player` | [`handle:player`](README.md#handles) | no | El jugador que inicia sesión. Aún no está en línea. |
+| `id` | `str` | no | El ID del clic. |
+| `payload` | `nbt` | no | Lo que lleva el clic, una etiqueta de cualquier tipo. Los campos de un diálogo llegan como un compuesto. Opcional. |
+
+## cookie_answer
+
+Un cliente respondió por una cookie que este plugin pidió con `connection_act`. Ningún otro plugin lo oye.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 316 | 1.23 | net | no | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | no | La conexión, en configuración o en juego. |
+| `player` | [`handle:player`](README.md#handles) | no | El jugador de la conexión. En configuración aún no está en línea. |
+| `key` | `str` | no | La clave de la cookie. |
+| `value` | `nbt` | no | Lo que contiene la cookie, una matriz de bytes. Falta si el cliente no la tiene. Opcional. |
+
+## code_of_conduct
+
+Un cliente en configuración está a punto de recibir el código de conducta, que el jugador debe aceptar para entrar. También se dispara si el servidor no tiene ninguno, para que un manejador pueda dar uno.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 317 | 1.23 | net | no | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | no | La conexión, en configuración. |
+| `player` | [`handle:player`](README.md#handles) | no | El jugador que inicia sesión. Aún no está en línea. |
+| `text` | `str` | sí | El texto, en el idioma del cliente si el servidor lo tiene. Falta si el servidor no tiene ninguno. Uno vacío no pide nada, y uno de más de 32767 caracteres no cambia nada. Opcional. |
 
 ## bundle_select
 
@@ -3979,7 +4109,7 @@ Un jugador abrió o cerró un libro de recetas, o cambió si muestra solo lo que
 
 ## compost
 
-Un objeto está a punto de entrar en un compostador, de un jugador, un aldeano o una tolva. Si se cancela, el objeto y el compostador se quedan como están. El de una tolva no se puede cancelar, porque el objeto ya ha salido de ella.
+Un objeto está a punto de entrar en un compostador, de un jugador o una tolva. Si se cancela, el objeto y el compostador se quedan como están. El de una tolva no se puede cancelar, porque el objeto ya ha salido de ella. Lo que echa un granjero no se avisa.
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
@@ -3991,5 +4121,20 @@ Un objeto está a punto de entrar en un compostador, de un jugador, un aldeano o
 | `pos` | `block_pos` | no | El compostador. |
 | `item` | `item` | no | El objeto. |
 | `player` | [`handle:player`](README.md#handles) | no | El jugador del que viene. Opcional. |
-| `entity` | [`handle:entity`](README.md#handles) | no | El aldeano del que viene. Opcional. |
 | `levels` | `i32` | sí | Cuántas capas añade. Con 0 el objeto desaparece y el compostador se queda como está. |
+
+## dispenser_shear
+
+Un dispensador está a punto de esquilar a una criatura que tiene delante. Cancelar deja a la criatura y las tijeras como están.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 335 | 1.23 | region | sí | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | no | La criatura. |
+| `world` | [`handle:world`](README.md#handles) | no | El mundo. |
+| `pos` | `block_pos` | no | El dispensador. |
+| `item` | `item` | no | Las tijeras. |
+| `items` | `list:item` | sí | Lo que se le quita. |

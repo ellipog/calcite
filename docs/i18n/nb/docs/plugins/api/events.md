@@ -32,6 +32,7 @@ En klient pinget serveren fra serverlisten. Endrer du feltene, endres svaret, og
 | `sample` | `list:str` | ja | Navnene en klient viser under pekeren på spillertallet. De første 100 sendes, på opptil 256 byte hver. |
 | `hide_players` | `bool` | ja | Om tallene og navnene skal utelates, slik at klientene viser `???`. |
 | `icon` | `str` | ja | Et ikon som vises i stedet for serverens eget: en PNG på 64 × 64 i base64. Det utelates til en behandler gir et. Et tomt viser ingen, og et som ikke er base64 eller er over 64 KiB, endrer ingenting. Valgfritt. |
+| `contact` | `str` | ja | Hvordan man når dem som driver serveren, `status-contact-details` i `server.properties`. Tom for ingen, og en på over 1 KiB endrer ingenting. Lagt til i Calcite 1.23. |
 
 ## pre_auth
 
@@ -699,6 +700,8 @@ Verdensfasen i en tick er ferdig i hver region og i den globale fasen.
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
 | `tick` | `i64` | nei | Spilltiden. |
+| `took` | `i64` | nei | Hvor lenge ticken har vart til nå, i nanosekunder. Lagt til i Calcite 1.23. |
+| `left` | `i64` | nei | Hvor lenge det er til neste tick skal starte, i nanosekunder. Under 0 hvis den er forsinket. Lagt til i Calcite 1.23. |
 
 ## datapack_reload
 
@@ -838,6 +841,9 @@ En spiller ba om forslag til en kommando. Hosten sender de første 1 000 som gj
 | `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
 | `command` | `str` | nei | Teksten spilleren skrev, uten skråstreken. |
 | `suggestions` | `list:str` | ja | Forslagene, som alle erstatter samme del av kommandoen. |
+| `from` | `i32` | ja | Hvor den delen begynner i `command`, talt i UTF-16-enheter. Den holdes innenfor kommandoen. Lagt til i Calcite 1.23. |
+| `length` | `i32` | ja | Hvor lang den delen er, i UTF-16-enheter. Lagt til i Calcite 1.23. |
+| `tooltips` | `list:nbt` | ja | Det klienten viser om et forslag under pekeren: en liste med compounds, hver med forslaget som `text` og en tekstkomponent som `tooltip`. Forslag uten slik tekst er ikke med. Lagt til i Calcite 1.23. |
 
 ## virtual_interact
 
@@ -1409,7 +1415,7 @@ Maten til en spiller skal til å endre seg fordi de spiser, blir sultne eller ha
 
 ## entity_combust
 
-En mob eller en spiller har tatt fyr, før det begynner å brenne. Avbryter du, får de tilbake ilden de hadde før, som oftest ingen.
+En mob, en spiller, en gjenstand på bakken eller en erfaringskule har tatt fyr, før det begynner å brenne. Avbryter du, får de tilbake ilden de hadde før, som oftest ingen.
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
@@ -1454,6 +1460,7 @@ En spiller skal til å klippe en mob. Avbryter du, blir moben og saksen som de e
 | `entity` | [`handle:entity`](README.md#handles) | nei | Moben. |
 | `item` | `item` | nei | Saksen. |
 | `hand` | [`enum:Hand`](types.md#hand) | nei | Hånden som holder den. |
+| `items` | `list:item` | ja | Det som klippes av. |
 
 ## player_bed
 
@@ -1688,7 +1695,7 @@ Klienten til en spiller er i ferd med å få sendt kommandoene den viser og full
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
 | `commands` | `list:str` | ja | Navnene på kommandoene, uten `/`. |
-| `trees` | `list:nbt` | ja | Argumentene klienten viser for kommandoene dine i stedet for dem de ble registrert med: en liste, tom til å begynne med, der du legger til compounds med `commands`, handlene deres, og `nodes`. Uten noder viser klienten ingen av dem. Serveren leser fortsatt en kommando slik den ble registrert. |
+| `trees` | `list:nbt` | ja | Argumentene klienten viser for kommandoene dine i stedet for dem de ble registrert med: en liste, tom til å begynne med, der du legger til compounds med `commands`, handlene deres, og `nodes`. Uten noder viser klienten ingen av dem. En node med `names` vises som kommandoene med de navnene, uansett hvem de tilhører og om de finnes eller ikke. Serveren leser fortsatt en kommando slik den ble registrert. |
 
 ## client_options
 
@@ -3368,7 +3375,7 @@ En mob er i ferd med å dø, med mindre en Totem of Undying redder den. Hendelse
 
 ## object_damage
 
-En entitet som ikke lever, som en gjenstand på bakken, en erfaringskule eller en endekrystall, er i ferd med å bli skadet. Båter og gruvevogner utløser `vehicle_damage`, det som henger utløser `hanging_break`, og mober, rustningsstativer og spillere utløser `entity_damage`. Avbryter du, blir den ikke skadet.
+En entitet som ikke lever, som en gjenstand på bakken, en erfaringskule, en endekrystall eller et shulkerprosjektil, er i ferd med å bli skadet. Båter og gruvevogner utløser `vehicle_damage`, det som henger utløser `hanging_break`, og mober og spillere utløser `entity_damage`. Skade på et rustningsstativ utløser ingen av dem. Avbryter du, blir den ikke skadet.
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
@@ -3380,7 +3387,7 @@ En entitet som ikke lever, som en gjenstand på bakken, en erfaringskule eller e
 | `source` | [`handle:registry_entry`](README.md#handles) | nei | Skadetype. |
 | `attacker` | [`handle:entity`](README.md#handles) | nei | Den som gjorde det. Valgfritt. |
 | `direct` | [`handle:entity`](README.md#handles) | nei | Det som traff, når det ikke er `attacker`, for eksempel pilen. Valgfritt. |
-| `amount` | `f32` | ja | Skaden. En endekrystall forsvinner uansett hvor stor den er. |
+| `amount` | `f32` | ja | Skaden. En endekrystall eller et shulkerprosjektil forsvinner uansett hvor stor den er. |
 | `gone` | `nbt` | nei | Det hendelsen nevner som er borte allerede, som en snøball som traff eller TNT som gikk av. En liste med compounds: handlene `entity` og `world`, og `body`, de lagrede dataene med `id` og `UUID`. Valgfritt. |
 
 ## slime_pieces
@@ -3730,6 +3737,22 @@ Drageegget er i ferd med å dukke opp, idet den første dragen dør.
 | `was` | `u32` | nei | Blokktilstands-ID-en under kjøring den har nå. |
 | `state` | `u32` | ja | Blokktilstands-ID-en under kjøring den får. |
 
+## block_break_block
+
+Vann som renner inn eller et stempel ødelegger en blokk, og det blokken slipper er i ferd med å komme ut.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 294 | 1.23 | region | nei | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | nei | Verdenen. |
+| `pos` | `block_pos` | nei | Blokken som ryker. |
+| `state` | `u32` | nei | Blokktilstands-ID-en dens under kjøring. |
+| `from` | `block_pos` | nei | Vannet eller stempelet som ødelegger den. |
+| `items` | `list:item` | ja | Det den slipper. |
+
 ## brew_mix
 
 Spør om en stabel i et bryggestativ, for en blanding `brew_mix_add` fikk med `calcite:asks`. Et svar gjelder den slags stabel i det stativet i ett sekund.
@@ -3744,7 +3767,7 @@ Spør om en stabel i et bryggestativ, for en blanding `brew_mix_add` fikk med `c
 | `pos` | `block_pos` | nei | Bryggestativet. |
 | `mix` | `str` | nei | ID-en til blandingen. La blandingene til andre plugins være. |
 | `ingredient` | `bool` | nei | Om den er i plassen til ingrediensen, og ikke i en til flasker. |
-| `item` | `item` | nei | Stabelen. |
+| `item` | `item` | nei | Stabelen. Den mangler for en plass uten flaske, som en brygging som er ferdig, også fyller hvis blandingen tar den. Valgfritt. |
 | `takes` | `bool` | ja | Om blandingen tar den. Til å begynne med er det usant. |
 
 ## custom_click
@@ -3760,6 +3783,113 @@ En klient i spill klikket på en tekst eller en knapp i en dialog med et klikk a
 | `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
 | `id` | `str` | nei | ID-en til klikket. |
 | `payload` | `nbt` | nei | Det klikket har med seg, en tag av en hvilken som helst type. Det som er fylt ut i en dialog, kommer som en compound. Valgfritt. |
+
+## whitelist_toggled
+
+Hvitelisten er i ferd med å bli slått på eller av, med `/whitelist`, fra administrasjonsserveren eller av en plugin.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 311 | 1.23 | global | nei | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `on` | `bool` | nei | Om den er på etterpå. |
+
+## whitelist_change
+
+En spiller er i ferd med å bli satt på hvitelisten eller tatt av den, med `/whitelist`, fra administrasjonsserveren eller av en plugin. Avbryter du, blir hvitelisten som den er. Den utløses ikke når filen leses på nytt eller hele listen tømmes.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 312 | 1.23 | global | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `name` | `str` | nei | Navnet deres, tomt hvis det ikke er kjent. |
+| `uuid` | `str` | nei | UUID-en deres, med små bokstaver og bindestreker. |
+| `add` | `bool` | nei | True hvis de blir satt på den, false hvis de blir tatt av. |
+
+## query
+
+Et program ba om statusen til serveren over GameSpy4-query, som slås på med `enable-query`. Endrer du feltene, endres svaret. En tick utløser høyst 16, og en forespørsel utover det får serverens eget svar. Den fulle statusen beholdes i 5 sekunder, slik Minecraft gjør, og sendes på nytt uten å spørre.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 313 | 1.23 | global | nei | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `address` | `str` | nei | Adressen den kom fra. |
+| `full` | `bool` | nei | Om den ba om den fulle statusen. Den enkle har ikke med `game_version`, `server_version`, `players` og `plugins`. |
+| `motd` | `str` | ja | Dagens melding. |
+| `game_version` | `str` | ja | Minecraft-versjonen. |
+| `map` | `str` | ja | Navnet på verdenen. |
+| `online` | `i32` | ja | Antall spillere. |
+| `max_players` | `i32` | ja | Hvor mange spillere det er plass til. |
+| `port` | `i32` | ja | Porten til serveren. |
+| `host` | `str` | ja | Adressen til serveren. |
+| `server_version` | `str` | ja | Serverprogrammet og versjonen av det. Tom hvis `query-plugins` er av eller det ikke er noen plugins. |
+| `players` | `list:str` | ja | Navnene på spillerne. |
+| `plugins` | `list:str` | ja | Pluginene, hver med navn, et mellomrom og versjonen. |
+
+## connection_configured
+
+En klient er ferdig med konfigurasjonen, bortsett fra plassen spilleren får i verdenen, som gjøres klar etterpå. En plugin som setter `hold`, holder klienten her til den kaller `connection_go_on`. Holder flere plugins den, går den videre når alle har sluppet den. En plugin som slås av eller lastes på nytt, slipper alle tilkoblingene den holdt. Serveren sender fortsatt keep-alive og kobler fra en klient som ikke svarer. En klient som holdes, er ikke pålogget og regnes ikke med i `max-players`, som sjekkes ved innlogging og igjen når spilleren kommer inn. Holdes en klient i 5 minutter, står det én gang i loggen.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 314 | 1.23 | net | nei | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | nei | Tilkoblingen, under konfigurasjon. |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren som logger inn. De er ikke pålogget ennå. |
+| `hold` | `bool` | ja | Om denne pluginen holder tilkoblingen. Hver plugin får false til å begynne med. |
+
+## configuration_click
+
+En klient under konfigurasjon klikket på en knapp i en dialog med et klikk av typen `custom`. I spill er det `custom_click`. Klienten sender ID-en og innholdet selv, så ingen av dem beviser hva spilleren ble vist.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 315 | 1.23 | net | nei | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | nei | Tilkoblingen, under konfigurasjon. |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren som logger inn. De er ikke pålogget ennå. |
+| `id` | `str` | nei | ID-en til klikket. |
+| `payload` | `nbt` | nei | Det klikket har med seg, en tag av en hvilken som helst type. Det som er fylt ut i en dialog, kommer som en compound. Valgfritt. |
+
+## cookie_answer
+
+En klient svarte på en informasjonskapsel denne pluginen spurte etter med `connection_act`. Ingen andre plugins hører det.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 316 | 1.23 | net | nei | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | nei | Tilkoblingen, under konfigurasjon eller i spill. |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren til tilkoblingen. Under konfigurasjon er de ikke pålogget ennå. |
+| `key` | `str` | nei | Nøkkelen til informasjonskapselen. |
+| `value` | `nbt` | nei | Innholdet i informasjonskapselen, en rekke byte. Mangler hvis klienten ikke har den. Valgfritt. |
+
+## code_of_conduct
+
+En klient under konfigurasjon er i ferd med å få reglene for oppførsel, som spilleren må godta for å komme inn. Den utløses også når serveren ikke har noen, så en håndterer kan gi noen.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 317 | 1.23 | net | nei | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | nei | Tilkoblingen, under konfigurasjon. |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren som logger inn. De er ikke pålogget ennå. |
+| `text` | `str` | ja | Teksten, på språket til klienten hvis serveren har den. Mangler hvis serveren ikke har noen. En tom ber ikke om noe, og en på over 32767 tegn endrer ingenting. Valgfritt. |
 
 ## bundle_select
 
@@ -3979,7 +4109,7 @@ En spiller åpnet eller lukket en oppskriftsbok, eller endret om den bare viser 
 
 ## compost
 
-En gjenstand er i ferd med å havne i en kompostbinge, fra en spiller, en landsbyboer eller en trakt. Avbryting lar gjenstanden og kompostbingen være som de er. Det som kommer fra en trakt, kan ikke avbrytes, for da har gjenstanden alt forlatt den.
+En gjenstand er i ferd med å havne i en kompostbinge, fra en spiller eller en trakt. Avbryting lar gjenstanden og kompostbingen være som de er. Det som kommer fra en trakt, kan ikke avbrytes, for da har gjenstanden alt forlatt den. Det en bonde legger i, meldes ikke.
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
@@ -3991,5 +4121,20 @@ En gjenstand er i ferd med å havne i en kompostbinge, fra en spiller, en landsb
 | `pos` | `block_pos` | nei | Kompostbingen. |
 | `item` | `item` | nei | Gjenstanden. |
 | `player` | [`handle:player`](README.md#handles) | nei | Spilleren den er fra. Valgfritt. |
-| `entity` | [`handle:entity`](README.md#handles) | nei | Landsbyboeren den er fra. Valgfritt. |
 | `levels` | `i32` | ja | Hvor mange lag den legger til. Med 0 forsvinner gjenstanden, og kompostbingen blir som den er. |
+
+## dispenser_shear
+
+En dispenser skal til å klippe en mob foran seg. Avbryter du, blir moben og saksen som de er.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 335 | 1.23 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nei | Moben. |
+| `world` | [`handle:world`](README.md#handles) | nei | Verdenen. |
+| `pos` | `block_pos` | nei | Dispenseren. |
+| `item` | `item` | nei | Saksen. |
+| `items` | `list:item` | ja | Det som klippes av. |

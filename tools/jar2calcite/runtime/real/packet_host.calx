@@ -1,14 +1,19 @@
 module jrt.packet_host
 
-import calcite.{AbiError, DIRECTION_CLIENTBOUND, DIRECTION_SERVERBOUND, LOG_LEVEL_WARN, PRIORITY_NORMAL, PRIORITY_OBSERVE, PROTOCOL_STATE_PLAY, Player, REGISTRY_BIOME, REGISTRY_ENTITY_TYPE, REGISTRY_MENU, STATUS_NOT_FOUND, STATUS_STALE_HANDLE, ServerCtx, Uuid as ServerUuid}
+import calcite.{AbiError, DIRECTION_CLIENTBOUND, DIRECTION_SERVERBOUND, LOG_LEVEL_WARN, PRIORITY_NORMAL, PRIORITY_OBSERVE, PROTOCOL_STATE_CONFIGURATION, PROTOCOL_STATE_HANDSHAKE, PROTOCOL_STATE_PLAY, PROTOCOL_STATE_STATUS, Player, REGISTRY_BIOME, REGISTRY_ENTITY_TYPE, REGISTRY_MENU, STATUS_NOT_FOUND, STATUS_STALE_HANDLE, ServerCtx, Uuid as ServerUuid}
 import calcite.abi
-import jrt.outside.{Uuid}
+import calcite.kit.{from_bytes}
+import jrt.outside.{LineFacts, Passing, Uuid}
+import jrt.wire.{component_bytes}
+import std.nbt.{Tag}
 
 // Packets on Calcite's plugin SDK, with the same functions as the stand-in in `jrt/packet_host.calx`,
 // which says what each is for. The server sends what a call sends in the order it asked (D2930).
 
-/// The connection that a packet call is about, in that call.
+/// The connection that a packet call is about, in that call, and what each one's number starts with.
 const THIS_ONE: u64 = 0x0900000000000000
+/// The rest of a connection's number, which is the same as of the handle of whoever plays through it.
+const SAME: u64 = 0x00ffffffffffffff
 /// More than the game has of packets in either direction. The server says which there are.
 const MOST_PACKETS: u32 = 256
 
@@ -19,13 +24,19 @@ pub struct PacketHost {
     /// The numbers of the entries asked about, which last as long as the plugin does.
     entries: Map<String, i32> = Map()
     /// The packets the server has the plugin look at: each interception's number, whether it's of what
-    /// players send, and the packet's ID.
-    looks: Map<u64, (bool, i32)> = Map()
-    /// Whose packet it is that the call is about.
+    /// players send, what a connection is at then, the packet's ID, and whether the server only shows it.
+    looks: Map<u64, (bool, u32, i32, bool)> = Map()
+    /// Whether the packet that's on its way is one of those, which stays as it is whatever's asked.
+    is_only_shown: bool = false
+    /// The connection that the call's packet goes through, or 0 in another call, whose it is, and what it's at.
+    line: u64 = 0
     whose: Uuid? = none
-    /// What such a call has for another player, whom the server only lets the next call reach.
-    later: List<(Uuid, i32, List<u8>)> = []
-    watches: List<(Uuid, bool)> = []
+    state: u32 = PROTOCOL_STATE_PLAY
+    /// What such a call has for others, whom the server only lets the next call reach: a player, or a
+    /// connection by its number.
+    later: List<(Uuid?, u64, i32, List<u8>)> = []
+    watches: List<(u64, bool)> = []
+    ends: List<(u64, String)> = []
     /// How those are done in the next call, once there have been any. The frame that every plugin has goes by this
     /// alone: naming what sends a packet there would have each of them ask for the right to.
     pub hands_on: (fn(mut PacketHost))? = none
@@ -46,11 +57,26 @@ fn hand_on(p: mut PacketHost) {
     p.hand_on()
 }
 
+fn member(tag: Tag, name: str) -> Tag {
+    if let Compound(m) = tag {
+        if let t = m.find(name) {
+            return t.copy()
+        }
+    }
+    return Tag.End
+}
+
+fn number(tag: Tag, name: str) -> i32 {
+    return i32.wrap(member(tag, name).as_int() ?? 0)
+}
+
 impl PacketHost {
     /// Starts a call from the server, whose token is `token`.
     pub fn begin(mut self, token: u64) {
         self.token = token
+        self.line = 0
         self.whose = none
+        self.state = PROTOCOL_STATE_PLAY
     }
 
     fn ctx(self) -> ServerCtx {
@@ -86,25 +112,77 @@ impl PacketHost {
             self.watch(who, on)
         }
         while not self.later.is_empty() {
-            let (who, id, body) = self.later.remove(0)
-            self.send(who, id, body)
+            let (who, line, id, body) = self.later.remove(0)
+            if let player = who {
+                self.send(player, id, body)
+            } else {
+                self.send_on(line, id, body)
+            }
+        }
+        while not self.ends.is_empty() {
+            let (line, json) = self.ends.remove(0)
+            self.end(line, json)
         }
     }
 
     pub fn send(mut self, who: Uuid, id: i32, body: List<u8>) {
-        var connection = THIS_ONE
-        if self.whose != some(who) {
-            if self.whose != none {
-                self.later.push((who, id, body.copy()))
-                self.hands_on = some(hand_on)
-                return
-            }
-            let p = self.player(who) else return
-            let ok(theirs) = self.ctx().player_connection(p) else return
-            connection = theirs.raw
+        if self.line != 0 and self.whose != some(who) {
+            self.later.push((some(who), 0, id, body.copy()))
+            self.hands_on = some(hand_on)
+            return
         }
-        let code = abi.packet_send(self.token, connection, PROTOCOL_STATE_PLAY, u32.wrap(id), body)
+        let line = self.line_of(who)
+        self.send_on(line, id, body)
+    }
+
+    pub fn send_on(mut self, line: u64, id: i32, body: List<u8>) {
+        if line == 0 {
+            return
+        }
+        if self.line != 0 and self.line != line {
+            self.later.push((none, line, id, body.copy()))
+            self.hands_on = some(hand_on)
+            return
+        }
+        let connection = if self.line == line { THIS_ONE } else { line }
+        let code = abi.packet_send(self.token, connection, self.state, u32.wrap(id), body)
         _ = self.did("the packet {id}", code)
+    }
+
+    pub fn line_of(self, who: Uuid) -> u64 {
+        if self.line != 0 and self.whose == some(who) {
+            return self.line
+        }
+        let p = self.player(who) else return 0
+        return (p.raw & SAME) | THIS_ONE
+    }
+
+    pub fn facts(self, line: u64) -> LineFacts? {
+        var bytes: List<u8> = []
+        if abi.connection_info(self.token, if self.line == line { THIS_ONE } else { line }, mut bytes) < 0 {
+            return none
+        }
+        let ok(tag) = from_bytes(bytes) else return none
+        return some(LineFacts {
+            protocol: number(tag, "protocol"),
+            host: member(tag, "host").as_str() ?? "",
+            port: number(tag, "port"),
+            peer: member(tag, "peer_ip").as_str() ?? "",
+            peer_port: number(tag, "peer_port"),
+            is_encrypted: number(tag, "encrypted") != 0,
+            authenticates: number(tag, "online_mode") != 0,
+            threshold: number(tag, "compression_threshold"),
+        })
+    }
+
+    pub fn end(mut self, line: u64, json: String) {
+        if self.line != 0 and self.line != line {
+            self.ends.push((line, json.copy()))
+            self.hands_on = some(hand_on)
+            return
+        }
+        let code = abi.connection_disconnect(self.token, if self.line == line { THIS_ONE } else { line }, component_bytes(json))
+        _ = self.did("to end a connection", code)
     }
 
     pub fn entry(mut self, registry: str, name: String) -> i32? {
@@ -119,42 +197,46 @@ impl PacketHost {
     }
 
     /// Has the server show the plugin packets, while it loads: those it sends players, for nobody yet, and
-    /// those players send. The server keeps a few to itself, and some it only shows.
-    pub fn intercept(mut self, sent: bool, received: bool) {
-        for (is_wanted, direction) in [(sent, DIRECTION_CLIENTBOUND), (received, DIRECTION_SERVERBOUND)] {
-            if not is_wanted {
+    /// those players send. With `early`, also what goes to and comes from those who aren't players yet, from the
+    /// handshake on. The server keeps a few to itself, everything of the login among them, and some it only shows.
+    pub fn intercept(mut self, sent: bool, received: bool, early: bool) {
+        for state in [PROTOCOL_STATE_HANDSHAKE, PROTOCOL_STATE_STATUS, PROTOCOL_STATE_CONFIGURATION, PROTOCOL_STATE_PLAY] {
+            if state != PROTOCOL_STATE_PLAY and not early {
                 continue
             }
-            for id in 0..MOST_PACKETS {
-                for priority in [PRIORITY_NORMAL, PRIORITY_OBSERVE] {
-                    var handle: u64 = 0
-                    if abi.packet_intercept(self.token, PROTOCOL_STATE_PLAY, direction, id, priority, mut handle) < 0 {
-                        continue
+            for (is_wanted, direction) in [(sent, DIRECTION_CLIENTBOUND), (received or (early and state == PROTOCOL_STATE_HANDSHAKE), DIRECTION_SERVERBOUND)] {
+                if not is_wanted {
+                    continue
+                }
+                for id in 0..MOST_PACKETS {
+                    for priority in [PRIORITY_NORMAL, PRIORITY_OBSERVE] {
+                        var handle: u64 = 0
+                        if abi.packet_intercept(self.token, state, direction, id, priority, mut handle) < 0 {
+                            continue
+                        }
+                        self.looks.insert(handle, (direction == DIRECTION_SERVERBOUND, state, i32.wrap(id), priority == PRIORITY_OBSERVE))
+                        if direction == DIRECTION_CLIENTBOUND {
+                            _ = abi.packet_intercept_for(self.token, handle, 0, false)
+                        }
+                        break
                     }
-                    self.looks.insert(handle, (direction == DIRECTION_SERVERBOUND, i32.wrap(id)))
-                    if direction == DIRECTION_CLIENTBOUND {
-                        _ = abi.packet_intercept_for(self.token, handle, 0, false)
-                    }
-                    break
                 }
             }
         }
     }
 
-    pub fn watch(mut self, who: Uuid, on: bool) {
-        var connection = THIS_ONE
-        if self.whose != some(who) {
-            if self.whose != none {
-                self.watches.push((who, on))
-                self.hands_on = some(hand_on)
-                return
-            }
-            let p = self.player(who) else return
-            let ok(theirs) = self.ctx().player_connection(p) else return
-            connection = theirs.raw
+    pub fn watch(mut self, line: u64, on: bool) {
+        if line == 0 {
+            return
         }
+        if self.line != 0 and self.line != line {
+            self.watches.push((line, on))
+            self.hands_on = some(hand_on)
+            return
+        }
+        let connection = if self.line == line { THIS_ONE } else { line }
         var worst = 0
-        for (handle, (is_theirs, _)) in self.looks {
+        for (handle, (is_theirs, _, _, _)) in self.looks {
             if not is_theirs {
                 worst = worst.min(abi.packet_intercept_for(self.token, handle, connection, on))
             }
@@ -162,29 +244,42 @@ impl PacketHost {
         _ = self.did("to show the plugin a player's packets", worst)
     }
 
-    /// The packet that the call `target` is about: whose, whether they sent it, its ID and what's in it.
-    pub fn caught(mut self, target: u64) -> (Uuid, bool, i32, List<u8>)? {
-        let (is_theirs, id) = self.looks.get(target) else return none
+    /// The packet that the call `target` is about.
+    pub fn caught(mut self, target: u64) -> Passing? {
+        let (is_theirs, state, id, is_only_shown) = self.looks.get(target) else return none
+        self.is_only_shown = is_only_shown
         var raw: u64 = 0
-        if abi.connection_player(self.token, THIS_ONE, mut raw) < 0 {
-            return none
+        if state == PROTOCOL_STATE_PLAY {
+            if abi.connection_player(self.token, THIS_ONE, mut raw) < 0 {
+                return none
+            }
+            if let ok(u) = self.ctx().player_uuid(Player { raw: raw }) {
+                self.whose = some(Uuid { most: i64.wrap(u.most), least: i64.wrap(u.least) })
+            }
+        } else {
+            // Nobody plays through it yet, so the connection itself says which it is.
+            var about: List<u8> = []
+            if abi.connection_info(self.token, THIS_ONE, mut about) < 0 {
+                return none
+            }
+            let ok(tag) = from_bytes(about) else return none
+            raw = u64.wrap(member(tag, "handle").as_int() ?? 0)
         }
-        let ok(u) = self.ctx().player_uuid(Player { raw: raw }) else return none
-        let who = Uuid { most: i64.wrap(u.most), least: i64.wrap(u.least) }
         var body: List<u8> = []
         if abi.packet_read(self.token, mut body) < 0 {
             return none
         }
-        self.whose = some(who)
-        return some((who, is_theirs, id, body))
+        self.line = (raw & SAME) | THIS_ONE
+        self.state = state
+        return some(Passing { line: self.line, who: self.whose, state: i32.wrap(state), is_theirs: is_theirs, id: id, body: body })
     }
 
     pub fn replace(self, body: List<u8>) -> bool {
-        return abi.packet_replace(self.token, body) >= 0
+        return not self.is_only_shown and abi.packet_replace(self.token, body) >= 0
     }
 
     pub fn cancel(self) -> bool {
-        return abi.packet_cancel(self.token) >= 0
+        return not self.is_only_shown and abi.packet_cancel(self.token) >= 0
     }
 
     pub fn cannot(mut self, what: String) {

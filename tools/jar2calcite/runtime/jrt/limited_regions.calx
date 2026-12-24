@@ -2,24 +2,25 @@ module jrt.limited_regions
 
 import jrt.base.{NULL, Ref, Thrown}
 import jrt.block_data.{new_data, state_material, state_of}
-import jrt.block_states.{coming_state, copy_to, get_state, number_of, update_with}
+import jrt.block_states.{coming_state, copy_to, get_state, new_state, number_of, tile_parts, update_with}
 import jrt.blocks as block_deeds
 import jrt.chunk_data.{data_state, get_height, put_data_state, state_for, top_of}
 import jrt.chunks.{tile_states_as}
-import jrt.classes.{CRAFT_LIMITED_REGION, HASH_MAP, ILLEGAL_ARGUMENT_EXCEPTION, INT_ARRAY, OWN_CHUNK, OWN_CHUNKS}
-import jrt.game.{add_to, listed, name_in, named_in, set_listed}
+import jrt.classes.{CRAFT_LIMITED_REGION, ILLEGAL_ARGUMENT_EXCEPTION, OWN_CHUNK, OWN_CHUNKS}
+import jrt.coming_chunks.{blocks_for, keep, keep_tile, save, take}
+import jrt.game.{listed, set_listed}
 import jrt.generators.{is_new, made_alone}
 import jrt.iterators.{array_items}
 import jrt.locations.{block_spot, new_location}
-import jrt.object.{new_table}
+import jrt.natural_biomes.{new_point}
 import jrt.vm.{Vm}
-import jrt.world_deeds.{asked_of, highest_y_of, in_fours, tree_blocks}
+import jrt.world_deeds.{asked_of, highest_y_of, tree_blocks}
 import jrt.worlds.{PROVIDER, get_max_height, get_min_height, id_of, loaded, new_block, new_chunk, put_there, state_in, top_block, STOPS}
 
 // `LimitedRegion`: what a populator may touch, the new chunk and those around it. The server hands over a
 // chunk that's whole, so the new one is the world's own, and so are those around it that were made before.
-// Of one that isn't made yet the plugin sees what its generator would make, and what it sets there is kept
-// until the chunk is. That's lost when the server stops first.
+// Of one that isn't made yet the plugin sees what its generator would make, and `jrt.coming_chunks` keeps
+// what it sets there until the chunk is.
 
 // What a region has, after what a `CraftWorld` has.
 const WORLD: usize = 2
@@ -33,12 +34,11 @@ const LAST_NEW: usize = 6
 /// How far a region reaches past its chunk.
 const BUFFER: i32 = 16
 
-// What the one `OwnChunks` has, and one of its chunks.
-const KEPT: usize = 0
-const SEEN: usize = 1
+// What the one `OwnChunks` has, how many populators are at work among it, and what one of its chunks has.
+const SEEN: usize = 0
+const BUSY: usize = 2
 const CHUNK_WORLD: usize = 0
 const CHUNK_BLOCKS: usize = 1
-const CHUNK_STATES: usize = 2
 
 /// How many chunks that aren't made yet are remembered as their generator would make them.
 const REMEMBERED: usize = 16
@@ -60,19 +60,6 @@ pub fn region_around(vm: mut Vm, world: Ref, x: i32, z: i32) -> Ref {
 
 // Chunks that aren't made yet.
 
-fn key_of(id: String, x: i32, z: i32) -> String {
-    return "{x} {z} {id}"
-}
-
-fn table_of_kept(vm: mut Vm) -> Ref {
-    let one = vm.single(OWN_CHUNKS)
-    let had = vm.peek_r(one, KEPT)
-    if had != NULL { return had }
-    let made = new_table(mut vm, HASH_MAP, true)
-    vm.put_r(one, KEPT, made)
-    return made
-}
-
 fn new_own_chunk(vm: mut Vm, world: Ref, x: i32, z: i32) -> Ref {
     let o = vm.new_object(OWN_CHUNK)
     vm.put_r(o, CHUNK_WORLD, world)
@@ -81,34 +68,11 @@ fn new_own_chunk(vm: mut Vm, world: Ref, x: i32, z: i32) -> Ref {
     return o
 }
 
-// What's kept for a chunk, which begins with nothing.
-fn kept_for(vm: mut Vm, world: Ref, x: i32, z: i32) -> Ref ! Thrown {
-    let table = table_of_kept(mut vm)
-    let key = key_of(try id_of(vm, world), x, z)
-    let had = named_in(vm, table, key)
-    if had != NULL { return had }
-    let made = new_own_chunk(mut vm, world, x, z)
-    let blocks = try vm.new_ints(INT_ARRAY, 0)
-    vm.put_r(made, CHUNK_BLOCKS, blocks)
-    let states = vm.new_list([])
-    vm.put_r(made, CHUNK_STATES, states)
-    name_in(mut vm, table, key, made)
-    return made
-}
-
-// The X, Y, Z and state of each block kept.
-fn blocks_in(vm: Vm, kept: Ref) -> List<i32> {
-    let blocks = vm.peek_r(kept, CHUNK_BLOCKS)
-    if let Ints(xs) = vm.objects[blocks.page()].value[blocks.slot()].data { return xs.copy() }
-    return []
-}
-
-fn keep(vm: mut Vm, world: Ref, at: (i32, i32, i32), state: i32) ! Thrown {
-    let kept = try kept_for(mut vm, world, at.0 >> 4, at.2 >> 4)
-    let blocks = vm.peek_r(kept, CHUNK_BLOCKS)
-    if let Ints(xs) = mut vm.objects[blocks.page()].value[blocks.slot()].data {
-        xs.extend([at.0, at.1, at.2, state])
-    }
+// What's kept is written down once the populators are done, and at once for a plugin that sets blocks in a
+// region after that.
+fn write_if_idle(vm: mut Vm) {
+    let one = vm.single(OWN_CHUNKS)
+    if vm.peek_i(one, BUSY) == 0 { save(mut vm) }
 }
 
 fn list_of_seen(vm: mut Vm) -> Ref {
@@ -138,13 +102,11 @@ fn look(vm: mut Vm, world: Ref, x: i32, z: i32) -> Ref ! Thrown {
     let had = seen(mut vm, world, x, z)
     if had != NULL { return had }
     let data = try made_alone(mut vm, world, x, z)
-    let table = table_of_kept(mut vm)
-    let kept = named_in(vm, table, key_of(try id_of(vm, world), x, z))
-    if kept != NULL {
-        for (bx, by, bz, state) in in_fours(blocks_in(vm, kept)) {
-            try put_data_state(mut vm, data, bx & 15, by, bz & 15, state)
-        }
+    let id = try id_of(vm, world)
+    for (bx, by, bz, state) in blocks_for(mut vm, id, x, z) {
+        try put_data_state(mut vm, data, bx & 15, by, bz & 15, state)
     }
+    write_if_idle(mut vm)
     let made = new_own_chunk(mut vm, world, x, z)
     vm.put_r(made, CHUNK_BLOCKS, data)
     let list = list_of_seen(mut vm)
@@ -161,35 +123,18 @@ pub fn put_kept(vm: mut Vm, world: Ref, x: i32, z: i32) ! Thrown {
     let all = listed(vm, list)
     let others = all.filter(|one| not is_chunk(vm, one, world, x, z))
     if others.len() != all.len() { set_listed(mut vm, list, others) }
-    let table = table_of_kept(mut vm)
-    let key = key_of(try id_of(vm, world), x, z)
-    let kept = named_in(vm, table, key)
-    if kept == NULL { return }
-    forget(mut vm, table, key)
-    for (bx, by, bz, state) in in_fours(blocks_in(vm, kept)) {
+    let id = try id_of(vm, world)
+    let (blocks, tiles) = take(mut vm, id, x, z)
+    for (bx, by, bz, state) in blocks {
         let block = new_block(mut vm, world, bx, by, bz)
         try put_there(mut vm, block, state, false)
     }
-    for state in listed(vm, vm.peek_r(kept, CHUNK_STATES)) {
-        _ = try update_with(mut vm, state, true, false)
+    for ((bx, by, bz, state), data) in tiles {
+        let of_none = new_state(mut vm, state, data)
+        let at = new_location(mut vm, world, (f64(bx), f64(by), f64(bz)), 0.0, 0.0)
+        let there = try copy_to(mut vm, of_none, at)
+        _ = try update_with(mut vm, there, true, false)
     }
-}
-
-fn forget(vm: mut Vm, table: Ref, name: String) {
-    let hash = name.java_hash()
-    var gone = -1
-    if let Table(t) = vm.objects[table.page()].value[table.slot()].data {
-        var node = t.first(hash)
-        while node >= 0 {
-            let held = t.key(node)
-            if let Text(s) = vm.objects[held.page()].value[held.slot()].data {
-                if s.text == name { gone = node }
-            }
-            node = t.next_same(node)
-        }
-    }
-    if gone < 0 { return }
-    if let Table(t) = mut vm.objects[table.page()].value[table.slot()].data { t.remove(gone) }
 }
 
 // What's in the region.
@@ -253,7 +198,9 @@ pub fn put_region_state(vm: mut Vm, region: Ref, at: (i32, i32, i32), state: i32
         try put_there(mut vm, block, state, false)
         return
     }
-    try keep(mut vm, world, at, state)
+    let id = try id_of(vm, world)
+    keep(mut vm, id, at, state)
+    write_if_idle(mut vm)
     let data = seen(mut vm, world, x, z)
     if data != NULL { try put_data_state(mut vm, data, at.0 & 15, at.1, at.2 & 15, state) }
 }
@@ -326,9 +273,11 @@ pub fn set_state(vm: mut Vm, this: Ref, x: i32, y: i32, z: i32, state: Ref) ! Th
     let at = new_location(mut vm, world, (f64(x), f64(y), f64(z)), 0.0, 0.0)
     let there = try copy_to(mut vm, state, at)
     if try is_to_come(mut vm, this, x >> 4, z >> 4) {
-        let kept = try kept_for(mut vm, world, x >> 4, z >> 4)
-        let list = vm.peek_r(kept, CHUNK_STATES)
-        add_to(mut vm, list, there)
+        if let data = try tile_parts(mut vm, there) {
+            let id = try id_of(vm, world)
+            keep_tile(mut vm, id, (x, y, z), data)
+            write_if_idle(mut vm)
+        }
     } else {
         _ = try update_with(mut vm, there, true, false)
     }
@@ -437,7 +386,8 @@ pub fn biome_at(vm: mut Vm, this: Ref, x: i32, y: i32, z: i32) -> Ref ! Thrown {
     if try is_to_come(mut vm, this, x >> 4, z >> 4) {
         let provider = vm.peek_r(world, PROVIDER)
         if provider != NULL {
-            return try (vm.hooks.biome_at_point)(mut vm, provider, world, x & ~3, y & ~3, z & ~3, NULL)
+            let point = new_point(mut vm, world, x & ~3, y & ~3, z & ~3)
+            return try (vm.hooks.biome_at_point)(mut vm, provider, world, x & ~3, y & ~3, z & ~3, point)
         }
         let (west, north) = (vm.peek_i(this, X) * 16, vm.peek_i(this, Z) * 16)
         bx = x.max(west).min(west + 15)

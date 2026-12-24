@@ -1,10 +1,11 @@
 module jrt.http_server
 
-import jrt.addresses.{new_socket}
+import jrt.addresses.{address_of, ip_text, new_socket}
 import jrt.base.{NULL, Ref, Thrown}
-import jrt.classes.{AUTH_FAILURE, AUTH_RETRY, AUTH_SUCCESS, BIND_EXCEPTION, ERROR, HASH_MAP, FILTER_CHAIN, HTTP_CONNECTION, HTTP_CONTEXT_IMPL, HTTP_DISPATCHER, HTTP_SERVER_IMPL, HTTP_TASK, ILLEGAL_ARGUMENT_EXCEPTION, ILLEGAL_STATE_EXCEPTION, NULL_POINTER_EXCEPTION, SERVER_SOCKET, THREAD}
+import jrt.classes.{AUTH_FAILURE, AUTH_RETRY, AUTH_SUCCESS, BIND_EXCEPTION, BYTE_ARRAY, COPY_ON_WRITE_ARRAY_LIST, ERROR, HASH_MAP, FILTER_CHAIN, HTTP_CONNECTION, HTTP_CONTEXT_IMPL, HTTP_DISPATCHER, HTTP_SERVER_IMPL, HTTP_TASK, ILLEGAL_ARGUMENT_EXCEPTION, ILLEGAL_STATE_EXCEPTION, NULL_POINTER_EXCEPTION, SERVER_SOCKET, THREAD}
+import jrt.copied.{init as new_copied}
 import jrt.data.{Data}
-import jrt.http_exchange.{ACTIVE, CHAIN, CONTEXT, DRAINS, HERE, IS_OVER, NOW, NUMBER, PEER, PRINCIPAL, SEEN, SERVER, SINCE, abort, drain, hang_up, has, new_exchange, pull, reason, send_headers, skip_bytes, waiting_bytes}
+import jrt.http_exchange.{ACTIVE, CHAIN, CONTEXT, DRAINS, HERE, IS_OVER, NOW, NUMBER, OUT, PEER, PRINCIPAL, SEEN, SERVER, SINCE, abort, drain, hang_up, has, new_exchange, pull, reason, send_headers, skip_bytes, waiting_bytes}
 import jrt.http_filters.{chain_init, chain_next}
 import jrt.http_head.{Head, read_head}
 import jrt.http_headers.{add as add_header, fix, get as get_header, header, new_headers, says}
@@ -140,7 +141,17 @@ pub fn bind(vm: mut Vm, this: Ref, address: Ref, backlog: i32) ! Thrown {
 //@ sun/net/httpserver/HttpServerImpl.getAddress()Ljava/net/InetSocketAddress;
 pub fn get_address(vm: mut Vm, this: Ref) -> Ref ! Thrown {
     let socket = try vm.get_r(this, SOCKET)
-    return try ports.bound_to(mut vm, socket)
+    let at = try ports.bound_to(mut vm, socket)
+    if at == NULL {
+        return NULL
+    }
+    // Every address there is, which a ServerSocket has in IPv4's words and this in IPv6's.
+    let address = vm.peek_r(at, 1)
+    if (try ip_text(vm, address)) == some(String("0.0.0.0")) {
+        let every = address_of(mut vm, "::")
+        vm.put_r(at, 1, every)
+    }
+    return at
 }
 
 //@ sun/net/httpserver/HttpServerImpl.setExecutor(Ljava/util/concurrent/Executor;)V
@@ -234,7 +245,8 @@ fn new_context(vm: mut Vm, this: Ref, path: Ref, handler: Ref) -> Ref ! Thrown {
     vm.put_r(made, OF, this)
     let attributes = vm.new_with(HASH_MAP, Data.Table(Table.new(false, -1)))
     vm.put_r(made, ATTRIBUTES, attributes)
-    let filters = vm.new_list([])
+    let filters = vm.new_object(COPY_ON_WRITE_ARRAY_LIST)
+    new_copied(mut vm, filters)
     vm.put_r(made, FILTERS, filters)
     _ = try (vm.hooks.add)(mut vm, all, made)
     return made
@@ -273,7 +285,7 @@ pub fn remove_given(vm: mut Vm, this: Ref, context: Ref) ! Thrown {
 fn remove_context(vm: mut Vm, this: Ref, context: Ref) ! Thrown {
     let all = vm.peek_r(this, CONTEXTS)
     if context == NULL or (try (vm.hooks.remove)(mut vm, all, context)) == 0 {
-        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "element not in list")
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "cannot remove element from list")
     }
 }
 
@@ -458,6 +470,8 @@ fn next_task(vm: mut Vm, server: Ref) -> Ref {
             let socket = vm.peek_r(server, SOCKET)
             let here = ports.local_for(mut vm, socket, caller.address)
             vm.put_r(made, HERE, here)
+            let out = vm.new_with(BYTE_ARRAY, Data.Bytes([]))
+            vm.put_r(made, OUT, out)
             vm.put_l(made, NUMBER, caller.number)
             let now = vm.now_nanos()
             vm.put_l(made, SINCE, now)
@@ -555,6 +569,10 @@ fn request_of(vm: mut Vm, server: Ref, connection: Ref, head: Head) -> Ref ! Thr
         try add_header(mut vm, headers, name, value)
     }
     try fix(mut vm, headers)
+    if head.protocol != "HTTP/1.0" and (try header(mut vm, headers, "Host")) == none {
+        refuse(mut vm, connection, 400, "Missing Host header")
+        return NULL
+    }
     // How long the body is. Two answers to that would let somebody hide a request in another one's body.
     let coding = try header(mut vm, headers, "Transfer-encoding")
     let length = try header(mut vm, headers, "Content-length")
@@ -569,12 +587,17 @@ fn request_of(vm: mut Vm, server: Ref, connection: Ref, head: Head) -> Ref ! Thr
             return NULL
         }
     } else if let text = length {
-        size = if text.to_bytes().all(|b| b >= b'0' and b <= b'9') { i64.parse(text) ?? -1 } else { -1 }
         let key = vm.new_text("Content-length")
         let there = try get_header(mut vm, headers, key)
-        let given = try elements(mut vm, there)
-        if size < 0 or given.len() > 1 {
-            refuse(mut vm, connection, 400, "Bad Content-length")
+        if (try elements(mut vm, there)).len() > 1 {
+            refuse(mut vm, connection, 400, "Conflicting or malformed headers detected")
+            return NULL
+        }
+        let digits = text.trim_prefix("-")
+        let given = if not digits.is_empty() and digits.to_bytes().all(|b| b >= b'0' and b <= b'9') { i64.parse(text) } else { none }
+        size = given ?? -1
+        if size < 0 {
+            refuse(mut vm, connection, 400, if given == none { "NumberFormatException thrown" } else { "Illegal Content-Length value" })
             return NULL
         }
     }
@@ -583,7 +606,7 @@ fn request_of(vm: mut Vm, server: Ref, connection: Ref, head: Head) -> Ref ! Thr
         ok(made) => address = made,
         err(e) => {
             _ = vm.caught(e)
-            refuse(mut vm, connection, 400, "URISyntaxException thrown")
+            refuse(mut vm, connection, 400, "Bad request URI")
             return NULL
         },
     }
@@ -610,7 +633,7 @@ fn request_of(vm: mut Vm, server: Ref, connection: Ref, head: Head) -> Ref ! Thr
     vm.put_i(server, ACTIVE, active + 1)
     if try says(mut vm, headers, "Expect", "100-continue") {
         let number = vm.peek_l(connection, NUMBER)
-        _ = vm.host.socket_send(number, "HTTP/1.1 100 Continue\r\n\r\n".to_bytes())
+        _ = vm.host.socket_send(number, "HTTP/1.1 100 Continue\r\nContent-Length: 0\r\n\r\n".to_bytes())
     }
     let task = vm.new_object(HTTP_TASK)
     vm.put_r(task, 0, ex)

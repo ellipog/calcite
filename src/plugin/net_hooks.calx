@@ -18,6 +18,7 @@ import plugin.abi_v1.{AbiHandle, CALL_KIND_CONFIG_TASK, CALL_KIND_FRAME, CALL_KI
 import plugin.abi_v1.{REGISTRY_BLOCK, REGISTRY_BLOCK_ENTITY_TYPE}
 import plugin.block_views.{BlockView}
 import plugin.registries.{RemapTable, decode_fallback}
+import protocol.chat.{SIGNATURE_BYTES}
 import protocol.configuration.{ClientboundFinishConfiguration, ConfigurationIn}
 import protocol.handshake.{ClientIntent, ClientIntention, ConnectionDetails}
 import protocol.ids.{packet_names}
@@ -269,15 +270,25 @@ const OBSERVED_CONFIGURATION: [str; 5] = ["keep_alive", "ping", "registry_data",
 // The packets the server sends in play that only an observer may intercept (CAL-2072): timing;
 // what Calcite keeps a copy of for the connection, or waits on the client to answer, that
 // neither a cancel nor a change could leave in step: the level, the player's place, view, held
-// slot, abilities and camera, block acknowledgements, the command tree, its own screens, the
-// vehicle; and signed chat, whose chain a change breaks.
-const OBSERVED_PLAY: [str; 22] = [
-    "keep_alive", "ping", "pong_response", "login", "respawn", "player_position",
+// slot, abilities and camera, block acknowledgements, the command tree, its own screens and the
+// vehicle.
+const OBSERVED_PLAY: [str; 20] = [
+    "keep_alive", "ping", "pong_response", "respawn", "player_position",
     "set_chunk_cache_center", "set_chunk_cache_radius", "forget_level_chunk", "block_changed_ack",
     "set_held_slot", "player_abilities", "set_camera", "commands", "update_tags", "game_event",
-    "player_chat", "mount_screen_open", "container_close", "open_sign_editor", "set_passengers",
-    "move_vehicle",
+    "mount_screen_open", "container_close", "open_sign_editor", "set_passengers", "move_vehicle",
 ]
+
+// What a replaced login keeps (D2934): the player's entity ID, the worlds, and the world they're in with
+// their game mode now and before. Whether it's hardcore, how many players there's room for, how far they
+// see and what they're told of debugging, death and crafting may change, and so may all that comes after.
+const LOGIN_KEEPS: str = "i~bl~v~v~v~b~b~bvsbb"
+
+// What a replaced chat message keeps (D2934), which is what's signed and what both ends count or keep: its
+// place among all, its sender, its place among theirs, its signature, the words, when it was said, its salt
+// and what its sender had seen. What's shown in the words' place may change, with the filter's mask and
+// the kind of chat it is.
+const CHAT_KEEPS: str = "vuvgsiiiin"
 
 /// Whether a plugin may intercept the packet `name` the server sends in `state` only at
 /// `PRIORITY_OBSERVE` (CAL-2072): keep-alives and pings, which the server times the connection by
@@ -318,6 +329,8 @@ pub fn out_rule(state: u32, name: String) -> OutRule {
     }
     return match name {
         "set_cursor_item" | "player_info_update" | "set_time" | "map_item_data" | "set_health" | "set_experience" | "container_set_data" | "player_rotation" | "player_look_at" => no_cancel,
+        "login" => OutRule { no_cancel: true, keep: LOGIN_KEEPS },
+        "player_chat" => OutRule { keep: CHAT_KEEPS },
         "level_chunk_with_light" => OutRule { no_cancel: true, keep: "ii" },
         "open_screen" | "container_set_content" => OutRule { no_cancel: true, keep: "vv" },
         "container_set_slot" => OutRule { no_cancel: true, keep: "vvh" },
@@ -331,28 +344,33 @@ pub fn out_rule(state: u32, name: String) -> OutRule {
 }
 
 /// Whether `replaced` starts with the fields `keep` names as `data` has them (CAL-2072): a
-/// letter each, `v` a VarInt, `u` a UUID, `s` a string, `i` four bytes, `h` two and `b` one. A
-/// `data` too short for them keeps nothing.
+/// letter each, `v` a VarInt, `u` a UUID, `s` a string, `i` four bytes, `h` two and `b` one, `l` a
+/// list of strings, `g` a message's signature where it has one and `n` those its sender had seen.
+/// One after a `~` has to be there, and may be another (D2934). A `data` too short for them keeps
+/// nothing.
 pub fn keeps(keep: str, data: List<u8>, replaced: List<u8>) -> bool {
     if keep.is_empty() {
         return true
     }
-    var r = Reader.new(data.copy())
+    var was = Reader.new(data.copy())
+    var now = Reader.new(replaced.copy())
+    var may_change = false
+    var same = true
     for field in keep.chars() {
-        if not read_field(mut r, field) {
+        if field == '~' {
+            may_change = true
+            continue
+        }
+        let from = data.len() - was.left()
+        if not read_field(mut was, field) {
             return true
         }
+        let at = replaced.len() - now.left()
+        same = same and read_field(mut now, field)
+        same = same and (may_change or data[from..data.len() - was.left()] == replaced[at..replaced.len() - now.left()])
+        may_change = false
     }
-    let n = data.len() - r.left()
-    if replaced.len() < n {
-        return false
-    }
-    for i in 0..n {
-        if replaced[i] != data[i] {
-            return false
-        }
-    }
-    return true
+    return same
 }
 
 // Reads past one of `keeps`'s fields, if `r` has it.
@@ -369,7 +387,31 @@ fn read_field(r: mut Reader, field: char) -> bool {
             err(_) => false,
         }
     }
-    let n: usize = if field == 'u' { 16 } else if field == 'i' { 4 } else if field == 'h' { 2 } else { 1 }
+    if field == 'l' or field == 'n' {
+        let ok(count) = r.varint() else return false
+        for _ in 0..count {
+            if field == 'l' {
+                if not read_field(mut r, 's') {
+                    return false
+                }
+                continue
+            }
+            // The place in the client's cache and 1, or 0 and the signature itself.
+            let ok(place) = r.varint() else return false
+            if place == 0 and not skips(mut r, SIGNATURE_BYTES) {
+                return false
+            }
+        }
+        return true
+    }
+    if field == 'g' {
+        let ok(has) = r.bytes(1) else return false
+        return has[0] == 0 or skips(mut r, SIGNATURE_BYTES)
+    }
+    return skips(mut r, if field == 'u' { 16 } else if field == 'i' { 4 } else if field == 'h' { 2 } else { 1 })
+}
+
+fn skips(r: mut Reader, n: usize) -> bool {
     return match r.bytes(n) {
         ok(_) => true,
         err(_) => false,

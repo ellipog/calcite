@@ -320,3 +320,17 @@ int32_t calcite_v1_server_data_packs(uint64_t ctx, uint32_t refresh, uint8_t* ou
 | `refresh` | `bool` | Om den ska leta efter paket igen först, som `/datapack list` gör. Det går bara i server-scopet, annars blir det `wrong_scope`. Ett paket som är borta är av efteråt, och inget annat ändras förrän nästa omladdning. |
 
 Resultat: `bytes`. Paketen, en NBT-compound.
+
+## server_time_zone
+
+Namnet på tidszonen som serverns maskin är i, så som tz-databasen har det, till exempel `Europe/Oslo`. Det är för en plugin som visar ett klockslag eller väntar på ett. Hur långt före UTC zonen ligger ändras under året, så slå upp det för tidpunkten det gäller. Namnet är `UTC` när maskinen inte säger något. Det läses när servern startar och spelas in i indataloggen, så att `--replay` ger samma namn.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 670 | 1.23 | region, global, worldgen, net, storage, server, live | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_server_time_zone(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+Resultat: `str`. Namnet, till exempel `Europe/Oslo`.
