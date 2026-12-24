@@ -3405,3 +3405,236 @@ A client in play clicked a text or a dialog's button whose click is of the type 
 | `player` | [`handle:player`](README.md#handles) | no | The player. |
 | `id` | `str` | no | The click's ID. |
 | `payload` | `nbt` | no | What the click carries, a tag of any type. A dialog's inputs come as a compound. Optional. |
+
+## bundle_select
+
+A player turned to another item in a bundle in the menu they have open or in their inventory. That one comes out first.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 320 | 1.21 | region | no | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player. |
+| `info` | `nbt` | no | What `menu_info` says of the menu. |
+| `slot` | `i32` | no | The bundle's slot in the menu. |
+| `item` | `item` | no | The bundle. |
+| `from` | `i32` | no | The place of the item picked before, from 0, or -1 for none. |
+| `to` | `i32` | no | The place of the one picked now, likewise. |
+
+## trade_result
+
+What a merchant gives for the payments in its menu was worked out again, as a payment or the picked offer changed.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 321 | 1.21 | region | no | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player who trades. |
+| `info` | `nbt` | no | What `menu_info` says of the menu. |
+| `index` | `i32` | no | The place of the offer the payments buy, from 0, or -1 for none. |
+| `result` | `item` | no | What it gives. It's left out where the payments buy nothing. Optional. |
+
+## hopper_transfer
+
+A hopper or a hopper minecart is about to look through a container for an item to move. It comes before `item_move`, once for all of the container's slots.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 322 | 1.21 | region | no | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | no | The world. |
+| `pos` | `block_pos` | no | The hopper, or the block the minecart is in. |
+| `from` | `nbt` | no | The container it looks through, as in `item_move`. |
+| `to` | `nbt` | no | The container the item would go into, likewise. |
+| `pushes` | `bool` | no | Whether the first container moves it, and not the second. |
+| `blocked` | `nbt` | yes | The slots of the first container that nothing may leave, as an int array. It's empty to begin with. |
+
+## hopper_search
+
+A hopper or a hopper minecart looks for a container to take from or to put into. It comes on every try, so do little here.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 323 | 1.21 | region | no | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | no | The world. |
+| `pos` | `block_pos` | no | The hopper, or the block the minecart is in. |
+| `pushes` | `bool` | no | Whether it looks for one to put into, and not for one to take from. |
+| `search` | `block_pos` | no | Where it looks. |
+| `found` | `nbt` | yes | The container there, as in `item_move`, or an empty compound for none. A block of this world put here is used instead. |
+
+## item_cooldown
+
+Items of a player's are about to cool down. Cancelling leaves them ready for use.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 324 | 1.21 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player. |
+| `group` | `str` | no | The group of items that cools down: the ID the items name, or an item's own. |
+| `item` | `str` | no | The item that was used. It's left out where only a group was named. Optional. |
+| `ticks` | `i32` | yes | For how many ticks. |
+
+## loom_select
+
+A player is picking a pattern in a loom. Cancelling leaves the one picked before.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 325 | 1.21 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player. |
+| `info` | `nbt` | no | What `menu_info` says of the menu. |
+| `pattern` | `str` | yes | The pattern's ID. Another one put here is woven instead. |
+
+## stonecutter_select
+
+A player is picking a recipe in a stonecutter. Cancelling leaves the one picked before.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 326 | 1.21 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player. |
+| `info` | `nbt` | no | What `menu_info` says of the menu. |
+| `recipe` | `str` | yes | The recipe's ID. Another one for the same input put here is picked instead. |
+
+## lectern_page
+
+A player is turning the page of a book on a lectern. Cancelling leaves the page.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 327 | 1.21 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player. |
+| `pos` | `block_pos` | no | The lectern. |
+| `item` | `item` | no | The book. |
+| `from` | `i32` | no | The page it's open at, from 0. |
+| `to` | `i32` | yes | The page it will be open at. |
+| `jump` | `bool` | no | Whether the player picked the page, and didn't turn to the next or the one before. |
+
+## lectern_insert
+
+A player is putting a book on a lectern. Cancelling leaves it in their hand.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 328 | 1.21 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player. |
+| `pos` | `block_pos` | no | The lectern. |
+| `item` | `item` | yes | The book. Another one put here goes on the lectern instead. |
+
+## map_fill
+
+A player used an empty map, and a new map was made for them.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 329 | 1.21 | region | no | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player. |
+| `item` | `item` | no | The empty map, as it was. |
+| `map` | `item` | yes | The new map. Another item put here is given to the player instead. |
+
+## item_pick
+
+A player is picking a block or an entity with the middle mouse button, for its item. Cancelling leaves the inventory.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 330 | 1.21 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player. |
+| `pos` | `block_pos` | no | The block. Optional. |
+| `entity` | [`handle:entity`](README.md#handles) | no | The entity. Optional. |
+| `item` | `item` | no | The item it's picked as. |
+| `data` | `bool` | no | Whether the player asked for what the block holds too. |
+| `to` | `i32` | yes | The slot of the hotbar it goes into, from 0 to 8. |
+| `from` | `i32` | yes | The inventory's slot it comes from, or -1 where the player doesn't have it. |
+
+## equipment_swap
+
+A player is putting on what they hold by using it. Cancelling leaves it in their hand.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 331 | 1.21 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player. |
+| `item` | `item` | no | What they hold. |
+| `slot` | `str` | no | Where it goes: `head`, `chest`, `legs`, `feet`, `body`, `saddle` or `offhand`. |
+| `worn` | `item` | no | What they wear there. Optional. |
+
+## recipe_place
+
+A player clicked a recipe in the recipe book, which puts its ingredients into the grid. Cancelling leaves the grid.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 332 | 1.21 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player. |
+| `info` | `nbt` | no | What `menu_info` says of the menu. |
+| `recipe` | `str` | yes | The recipe's ID. Another one put here is used instead. |
+| `all` | `bool` | yes | Whether as many as fit go in, and not one more of each. |
+
+## recipe_book_settings
+
+A player opened or closed a recipe book, or changed whether it shows only what they can craft.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 333 | 1.21 | region | no | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player. |
+| `book` | `str` | no | Which one: `crafting`, `furnace`, `blast_furnace` or `smoker`. |
+| `open` | `bool` | no | Whether it's open. |
+| `filtering` | `bool` | no | Whether it shows only what they can craft. |
+
+## compost
+
+An item is about to go into a composter, from a player, a villager or a hopper. Cancelling leaves the item and the composter as they are. A hopper's can't be cancelled, as the item is gone from it by then.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 334 | 1.21 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | no | The world. |
+| `pos` | `block_pos` | no | The composter. |
+| `item` | `item` | no | The item. |
+| `player` | [`handle:player`](README.md#handles) | no | The player it's from. Optional. |
+| `entity` | [`handle:entity`](README.md#handles) | no | The villager it's from. Optional. |
+| `levels` | `i32` | yes | How many layers it adds. With 0 the item is gone, and the composter stays as it is. |

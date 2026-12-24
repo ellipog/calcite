@@ -3405,3 +3405,236 @@ En klient i spill klikket på en tekst eller en knapp i en dialog med et klikk a
 | `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
 | `id` | `str` | nei | ID-en til klikket. |
 | `payload` | `nbt` | nei | Det klikket har med seg, en tag av en hvilken som helst type. Det som er fylt ut i en dialog, kommer som en compound. Valgfritt. |
+
+## bundle_select
+
+En spiller gikk til en annen gjenstand i en bunt i menyen som er åpen, eller i inventaret. Den kommer ut først.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 320 | 1.21 | region | nei | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
+| `info` | `nbt` | nei | Det `menu_info` sier om menyen. |
+| `slot` | `i32` | nei | Plassen til bunten i menyen. |
+| `item` | `item` | nei | Bunten. |
+| `from` | `i32` | nei | Plassen til gjenstanden som var valgt før, fra 0, eller -1 for ingen. |
+| `to` | `i32` | nei | Plassen til den som er valgt nå, på samme måte. |
+
+## trade_result
+
+Det en handelsmann gir for betalingen i menyen ble funnet på nytt, fordi en betaling eller det valgte tilbudet endret seg.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 321 | 1.21 | region | nei | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren som handler. |
+| `info` | `nbt` | nei | Det `menu_info` sier om menyen. |
+| `index` | `i32` | nei | Plassen til tilbudet betalingen kjøper, fra 0, eller -1 for ingen. |
+| `result` | `item` | nei | Det den gir. Det mangler når betalingen ikke kjøper noe. Valgfritt. |
+
+## hopper_transfer
+
+En trakt eller en gruvevogn med trakt er i ferd med å lete gjennom en beholder etter en gjenstand å flytte. Den kommer før `item_move`, én gang for alle plassene i beholderen.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 322 | 1.21 | region | nei | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | nei | Verdenen. |
+| `pos` | `block_pos` | nei | Trakten, eller blokken gruvevognen er i. |
+| `from` | `nbt` | nei | Beholderen den leter gjennom, som i `item_move`. |
+| `to` | `nbt` | nei | Beholderen gjenstanden ville gått inn i, på samme måte. |
+| `pushes` | `bool` | nei | Om det er den første beholderen som flytter den, og ikke den andre. |
+| `blocked` | `nbt` | ja | Plassene i den første beholderen som ingenting får forlate, som en liste med heltall. Til å begynne med er den tom. |
+
+## hopper_search
+
+En trakt eller en gruvevogn med trakt ser etter en beholder å ta fra eller legge i. Den kommer ved hvert forsøk, så gjør lite her.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 323 | 1.21 | region | nei | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | nei | Verdenen. |
+| `pos` | `block_pos` | nei | Trakten, eller blokken gruvevognen er i. |
+| `pushes` | `bool` | nei | Om den ser etter en å legge i, og ikke en å ta fra. |
+| `search` | `block_pos` | nei | Der den ser. |
+| `found` | `nbt` | ja | Beholderen som er der, som i `item_move`, eller en tom compound for ingen. En blokk i denne verdenen som settes her, brukes i stedet. |
+
+## item_cooldown
+
+Gjenstander hos en spiller er i ferd med å kjøles ned. Avbryting lar dem være klare til bruk.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 324 | 1.21 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
+| `group` | `str` | nei | Gruppen av gjenstander som kjøles ned: ID-en gjenstandene oppgir, eller gjenstandens egen. |
+| `item` | `str` | nei | Gjenstanden som ble brukt. Den mangler når bare en gruppe ble oppgitt. Valgfritt. |
+| `ticks` | `i32` | ja | I hvor mange ticks. |
+
+## loom_select
+
+En spiller velger et mønster i en vevstol. Avbryting lar det som var valgt før, stå.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 325 | 1.21 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
+| `info` | `nbt` | nei | Det `menu_info` sier om menyen. |
+| `pattern` | `str` | ja | ID-en til mønsteret. Et annet som settes her, veves i stedet. |
+
+## stonecutter_select
+
+En spiller velger en oppskrift i en steinsag. Avbryting lar den som var valgt før, stå.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 326 | 1.21 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
+| `info` | `nbt` | nei | Det `menu_info` sier om menyen. |
+| `recipe` | `str` | ja | ID-en til oppskriften. En annen for den samme gjenstanden som settes her, velges i stedet. |
+
+## lectern_page
+
+En spiller blar i en bok på en lesepult. Avbryting lar siden stå.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 327 | 1.21 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
+| `pos` | `block_pos` | nei | Lesepulten. |
+| `item` | `item` | nei | Boken. |
+| `from` | `i32` | nei | Siden den er åpen på, fra 0. |
+| `to` | `i32` | ja | Siden den blir åpen på. |
+| `jump` | `bool` | nei | Om spilleren valgte siden, og ikke bladde til den neste eller den forrige. |
+
+## lectern_insert
+
+En spiller legger en bok på en lesepult. Avbryting lar den bli i hånden.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 328 | 1.21 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
+| `pos` | `block_pos` | nei | Lesepulten. |
+| `item` | `item` | ja | Boken. En annen som settes her, legges på lesepulten i stedet. |
+
+## map_fill
+
+En spiller brukte et tomt kart, og et nytt kart ble laget.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 329 | 1.21 | region | nei | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
+| `item` | `item` | nei | Det tomme kartet, slik det var. |
+| `map` | `item` | ja | Det nye kartet. En annen gjenstand som settes her, får spilleren i stedet. |
+
+## item_pick
+
+En spiller plukker en blokk eller en enhet med den midterste museknappen, for å få gjenstanden. Avbryting lar inventaret være som det er.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 330 | 1.21 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
+| `pos` | `block_pos` | nei | Blokken. Valgfritt. |
+| `entity` | [`handle:entity`](README.md#handles) | nei | Enheten. Valgfritt. |
+| `item` | `item` | nei | Gjenstanden den plukkes som. |
+| `data` | `bool` | nei | Om spilleren også ba om det blokken inneholder. |
+| `to` | `i32` | ja | Plassen på hurtiglinjen den havner på, fra 0 til 8. |
+| `from` | `i32` | ja | Plassen i inventaret den kommer fra, eller -1 når spilleren ikke har den. |
+
+## equipment_swap
+
+En spiller tar på seg det som er i hånden, ved å bruke det. Avbryting lar det bli i hånden.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 331 | 1.21 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
+| `item` | `item` | nei | Det som er i hånden. |
+| `slot` | `str` | nei | Der det havner: `head`, `chest`, `legs`, `feet`, `body`, `saddle` eller `offhand`. |
+| `worn` | `item` | nei | Det spilleren har på seg der. Valgfritt. |
+
+## recipe_place
+
+En spiller klikket på en oppskrift i oppskriftsboken, som legger ingrediensene i rutenettet. Avbryting lar rutenettet være som det er.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 332 | 1.21 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
+| `info` | `nbt` | nei | Det `menu_info` sier om menyen. |
+| `recipe` | `str` | ja | ID-en til oppskriften. En annen som settes her, brukes i stedet. |
+| `all` | `bool` | ja | Om så mange som det er plass til, går inn, og ikke én til av hver. |
+
+## recipe_book_settings
+
+En spiller åpnet eller lukket en oppskriftsbok, eller endret om den bare viser det spilleren kan lage.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 333 | 1.21 | region | nei | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
+| `book` | `str` | nei | Hvilken: `crafting`, `furnace`, `blast_furnace` eller `smoker`. |
+| `open` | `bool` | nei | Om den er åpen. |
+| `filtering` | `bool` | nei | Om den bare viser det spilleren kan lage. |
+
+## compost
+
+En gjenstand er i ferd med å havne i en kompostbinge, fra en spiller, en landsbyboer eller en trakt. Avbryting lar gjenstanden og kompostbingen være som de er. Det som kommer fra en trakt, kan ikke avbrytes, for da har gjenstanden alt forlatt den.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 334 | 1.21 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | nei | Verdenen. |
+| `pos` | `block_pos` | nei | Kompostbingen. |
+| `item` | `item` | nei | Gjenstanden. |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren den er fra. Valgfritt. |
+| `entity` | [`handle:entity`](README.md#handles) | nei | Landsbyboeren den er fra. Valgfritt. |
+| `levels` | `i32` | ja | Hvor mange lag den legger til. Med 0 forsvinner gjenstanden, og kompostbingen blir som den er. |
