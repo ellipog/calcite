@@ -140,3 +140,22 @@ int32_t calcite_v1_permission_nodes(uint64_t ctx, uint64_t seen, uint8_t* out_pt
 | `seen` | `u64` | The version the plugin already has, or 0. |
 
 Result: `bytes`. The nodes, an NBT compound.
+
+## permission_set_default
+
+Registers a permission node once the plugin has loaded, or changes the default of one it registered. It counts at once, also for the commands players see, and is taken back if the call fails.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 656 | 1.27 | region, global, net, server, live | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_permission_set_default(uint64_t ctx, const uint8_t* node_ptr, size_t node_len, uint32_t granted_to);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `node` | `str` | The node, such as `homes.use`. |
+| `granted_to` | [`enum:PermissionDefault`](types.md#permissiondefault) | Who has it by default. |
+
+Returns 0 on success.
