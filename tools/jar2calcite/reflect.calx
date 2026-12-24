@@ -22,6 +22,9 @@ import tools.jar2calcite.waiting.{is_name_byte}
 // how one writes and reads an object. A constructor's is kept if it has one, has no parameters or is the
 // only one, and the report says how many classes lost others by that. A class that's named or found there
 // by its name, or whose objects can be followed there, is meant for sure, so it keeps all that can be asked for.
+// Where any class there is can get, those of a library's that nothing in the code speaks of are `Who.left`: all of
+// their members are seen, as whoever goes over what it's given looks at each, and the code of one is only kept for a
+// name that few of them have.
 //
 // A class's members are always written down together, so `getDeclaredMethods` gives all of them, and
 // one without its code says so when it's called. What depends on more than this can tell is in
@@ -344,6 +347,21 @@ fn above(p: Program, class: i32) -> List<i32> {
     return p.classes[usize.wrap(class)].above.copy()
 }
 
+// These classes and all that's above them, each once.
+fn with_above(p: Program, classes: List<i32>) -> List<i32> {
+    var known = Set<i32>()
+    var out: List<i32> = []
+    for c in classes {
+        for up in p.classes[usize.wrap(c)].above {
+            if not known.contains(up) {
+                known.insert(up)
+                out.push(up)
+            }
+        }
+    }
+    return out
+}
+
 // Has members of a class written down, with the classes their types name.
 fn keep_bits(p: mut Program, class: i32, bits: i32) {
     let had = p.reflected.kept.get(class) ?? 0
@@ -651,7 +669,7 @@ impl Keeper {
             }
         }
         if not who.left.is_empty() {
-            note(mut p, "{dotted(s.where_at)} can be given any class there is. Of the libraries' it only sees those that are named somewhere or have annotations, without {who.left.len()} others")
+            self.list_left(mut p, who.left, s)
         }
         match s.asks {
             Fields => self.keep_fields(mut p, who, none, s.where_at),
@@ -1492,26 +1510,82 @@ impl Keeper {
         }
     }
 
-    // Of the classes that could be meant and that nothing says are: the fields that are called what's wanted,
-    // and the methods that are in the program anyway, as `toString` is.
+    // Of the classes that could be meant and that nothing says are: the fields and the methods that are called what's
+    // wanted. The code goes to the names that the fewest have, as long as that's not too many together. Of the others it's
+    // only what is in the program anyway, as `toString` is.
     fn keep_left(self, p: mut Program, who: Who, wanted: Called, s: Site) {
         let counts = self.counts(s.takes)
         let only = some(wanted.copy())
-        for c in who.left {
-            for up in above(p, c) {
-                let k = plugin_file(p, up) else continue
-                if s.asks == Asks.Field {
-                    self.keep_own_fields(mut p, up, only)
-                    continue
-                }
-                for m in 0..p.files[k].methods.len() {
-                    let method = head_of(p, k, m)
-                    if wanted.known.contains(method.name) and takes_one_of(method.desc, counts) and p.has_function(k, m) {
-                        keep_bits(mut p, up, METHODS)
-                        _ = p.need_callable(up, method.name, method.desc, method.flags & ACC_STATIC != 0)
-                    }
+        var found: Map<String, List<(i32, usize, usize)>> = Map()
+        for up in with_above(p, who.left) {
+            let k = plugin_file(p, up) else continue
+            if s.asks == Asks.Field {
+                self.keep_own_fields(mut p, up, only)
+                continue
+            }
+            for m in 0..p.files[k].methods.len() {
+                let name = p.files[k].methods[m].name.copy()
+                if wanted.known.contains(name) and takes_one_of(p.files[k].methods[m].desc, counts) {
+                    if not found.contains(name) { found.insert(name.copy(), []) }
+                    found[name].push((up, k, m))
                 }
             }
+        }
+        var names: List<(usize, String)> = []
+        for (name, all) in found {
+            names.push((all.len(), name.copy()))
+        }
+        names.sort()
+        var together: usize = 0
+        var short: List<String> = []
+        for (count, name) in names {
+            together += count
+            var is_short = false
+            for (class, k, m) in found[name].copy() {
+                keep_bits(mut p, class, METHODS)
+                if not self.can_run {
+                    continue
+                }
+                if together <= MANY or p.has_function(k, m) {
+                    let method = head_of(p, k, m)
+                    _ = p.need_callable(class, method.name, method.desc, method.flags & ACC_STATIC != 0)
+                } else {
+                    is_short = true
+                }
+            }
+            if is_short { short.push("{name}, which {count} have") }
+        }
+        if not short.is_empty() {
+            let more = if short.len() > 3 { " and {short.len() - 3} more" } else { String() }
+            note(mut p, "{dotted(s.where_at)} looks for a method by its name in any class there is. Of the libraries' that nothing in the code names, more than {MANY} have one: {short[..short.len().min(3)].join("; ")}{more}. Those are seen, and calling one that nothing else needs fails with a NoSuchMethodError that names it")
+        }
+    }
+
+    // All that such classes have of what's gone over, or asked for by a name that isn't known, without its code. What a
+    // library runs of a class it wasn't told of has an annotation, and then the class isn't one of these.
+    fn list_left(self, p: mut Program, left: List<i32>, s: Site) {
+        let bits = match s.asks {
+            Fields | Field => FIELDS,
+            Methods | Method | Beans => METHODS,
+            Constructors | Constructor | New => CONSTRUCTORS,
+            _ => 0,
+        }
+        if bits == 0 {
+            note(mut p, "{dotted(s.where_at)} can be given any class there is. Of the libraries' it only sees those that are named somewhere or have annotations, without {left.len()} others")
+            return
+        }
+        for c in if bits == CONSTRUCTORS { left.copy() } else { with_above(p, left) } {
+            let k = plugin_file(p, c) else continue
+            keep_bits(mut p, c, bits)
+            // A field is read where it is, and a static one has what the class put there as it was set up.
+            if bits == FIELDS and p.files[k].fields.any(|x| x.flags & ACC_STATIC != 0) {
+                set_up(mut p, c)
+            }
+        }
+        if bits == METHODS and self.can_run {
+            note(mut p, "{dotted(s.where_at)} can be given any class there is. It sees the methods of {left.len()} of the libraries' that nothing in the code names, and calling one of those that nothing asks for by its name fails with a NoSuchMethodError that names it")
+        } else if bits == CONSTRUCTORS and self.can_make {
+            note(mut p, "{dotted(s.where_at)} can be given any class there is. It sees the constructors of {left.len()} of the libraries' that nothing in the code names, and making one with them fails with a NoSuchMethodError that names it")
         }
     }
 
