@@ -220,6 +220,7 @@ Estas são para jogadores:
 | `active` | Conta como algo que ele fez, para `player-idle-timeout`. | |
 | `break_block` | Quebra um bloco com o que ele segura, como se o tivesse minerado. Responde `broke`. | `pos`. |
 | `view_distance` | Define a quantos chunks de distância ele os recebe, até o que o servidor envia. | `chunks`, ou 0 para tantos quanto o servidor. |
+| `simulation_distance` | Define a quantos chunks do jogador o mundo avança, seja qual for a distância do servidor. | `chunks`, de 2 a 32, ou 0 para tantos quanto o servidor. |
 | `save` | Salva o jogador agora. | |
 | `commands` | Envia os comandos a ele de novo. | |
 | `hide` | Esconde dele um jogador ou uma entidade, ou mostra de novo. | `uuid` e `on`. |
@@ -294,7 +295,7 @@ Sim ou não é 1 ou 0. Outra entidade é o seu handle na ação, ou 0 para nenhu
 
 | Para | Palavras |
 | --- | --- |
-| Jogadores | `ticks`, há quanto tempo estão aqui. `exp_ticks`, quanto falta para poderem pegar experiência de novo. `affects_spawning`, 0 para que nada surja por causa deles. `flying_fall_damage`, 1 para que quedas os machuquem mesmo que possam voar, -1 até um plugin definir. `floating_ticks`, há quanto tempo estão suspensos no ar, o que os desconecta. Só para ler: `view_chunks`, o que `view_distance` definiu. |
+| Jogadores | `ticks`, há quanto tempo estão aqui. `exp_ticks`, quanto falta para poderem pegar experiência de novo. `affects_spawning`, 0 para que nada surja por causa deles. `flying_fall_damage`, 1 para que quedas os machuquem mesmo que possam voar, -1 até um plugin definir. `floating_ticks`, há quanto tempo estão suspensos no ar, o que os desconecta. Só para ler: `view_chunks`, o que `view_distance` definiu, e `simulation_chunks`, o que `simulation_distance` definiu. |
 | Jogadores, mobs, suportes de armaduras | `collides`, 0 para que outros não a empurrem. `most_no_damage_ticks`, em quanto `no_damage_ticks` começa depois de um golpe, normalmente 20. `pose_locked` e `freeze_locked`, 1 para manter a pose, ou o quanto está congelada, como está. Só para mudar: `stance`, o número da pose. Só para ler: `slots`, quais espaços de equipamento pode usar agora mesmo, somados: mão principal 1, mão secundária 2, pés 4, pernas 8, peito 16, cabeça 32, corpo 64, sela 128. |
 | Todas menos jogadores | `ticks`, há quanto tempo ela vive. `saved`, 0 para deixá-la fora do salvamento do mundo. `no_physics`, 1 para que atravesse blocos. `incendiary`, se a explosão deixa fogo, ausente até um plugin definir. `shot_from`, o ejetor de onde ela saiu, um int array de três. |
 | Mobs, suportes de armaduras | `most_air`, por quantos ticks prende a respiração. `arrow_ticks` e `stinger_ticks`, quanto falta para a próxima cair. `body_yaw`, para onde o corpo está virado. `uses_portals`, 0 para mantê-la fora de portais. `riptiding`, se ela gira como a Correnteza faz, a de um jogador também. Só para ler: `forwards`, `sideways` e `upwards`, como ela se dirige. |

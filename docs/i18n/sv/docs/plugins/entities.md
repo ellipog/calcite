@@ -220,6 +220,7 @@ De här är för spelare:
 | `active` | Räknas som något spelaren gjorde, för `player-idle-timeout`. | |
 | `break_block` | Har sönder ett block med det spelaren håller i, som om de hade brutit det. Svarar `broke`. | `pos`. |
 | `view_distance` | Anger hur många chunkar bort spelaren får skickade, upp till vad servern skickar. | `chunks`, eller 0 för lika många som servern har. |
+| `simulation_distance` | Anger hur många chunkar bort från spelaren världen tickar, oavsett serverns eget avstånd. | `chunks`, från 2 till 32, eller 0 för lika många som servern har. |
 | `save` | Sparar spelaren nu. | |
 | `commands` | Skickar spelaren kommandona igen. | |
 | `hide` | Döljer en spelare eller en entitet för spelaren, eller visar den. | `uuid` och `on`. |
@@ -294,7 +295,7 @@ Ja eller nej är 1 eller 0. En annan entitet är sitt handtag i handlingen, elle
 
 | För | Ord |
 | --- | --- |
-| Spelare | `ticks`, hur länge de har varit här. `exp_ticks`, hur länge tills de kan plocka upp erfarenhet igen. `affects_spawning`, 0 för att inget ska dyka upp för deras skull. `flying_fall_damage`, 1 för att fall ska skada dem även om de får flyga, -1 tills en plugin ställer in det. `floating_ticks`, hur länge de har hängt i luften, vilket de kopplas från för. Bara för läsning: `view_chunks`, det `view_distance` satte. |
+| Spelare | `ticks`, hur länge de har varit här. `exp_ticks`, hur länge tills de kan plocka upp erfarenhet igen. `affects_spawning`, 0 för att inget ska dyka upp för deras skull. `flying_fall_damage`, 1 för att fall ska skada dem även om de får flyga, -1 tills en plugin ställer in det. `floating_ticks`, hur länge de har hängt i luften, vilket de kopplas från för. Bara för läsning: `view_chunks`, det `view_distance` satte, och `simulation_chunks`, det `simulation_distance` satte. |
 | Spelare, mobbar, rustningsställ | `collides`, 0 för att andra inte ska knuffa den. `most_no_damage_ticks`, det som `no_damage_ticks` börjar på efter ett slag, vanligen 20. `pose_locked` och `freeze_locked`, 1 för att hålla ställningen, eller hur frusen den är, som den är. Bara för ändring: `stance`, ställningens nummer. Bara för läsning: `slots`, vilka utrustningsplatser den kan använda just nu, hopräknade: huvudhand 1, andra handen 2, fötter 4, ben 8, bröst 16, huvud 32, kropp 64, sadel 128. |
 | Alla utom spelare | `ticks`, hur länge den har levt. `saved`, 0 för att hålla den utanför världens sparning. `no_physics`, 1 för att släppa den genom block. `incendiary`, om explosionen lämnar eld, utelämnat tills en plugin sätter det. `shot_from`, dispensern den kom ut ur, en int array på tre. |
 | Mobbar, rustningsställ | `most_air`, hur många tickar den kan hålla andan. `arrow_ticks` och `stinger_ticks`, hur länge tills nästa faller ut. `body_yaw`, vart kroppen är vänd. `uses_portals`, 0 för att hålla den borta från portaler. `riptiding`, om den snurrar som med vattenström, även en spelares. Bara för läsning: `forwards`, `sideways` och `upwards`, hur den styr. |

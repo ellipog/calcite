@@ -220,6 +220,7 @@ These are for players:
 | `active` | Counts as something they did, against `player-idle-timeout`. | |
 | `break_block` | Breaks a block with what they hold, as if they had mined it. Answers `broke`. | `pos`. |
 | `view_distance` | Sets how many chunks away they're sent, up to what the server sends. | `chunks`, or 0 for as many as the server has it. |
+| `simulation_distance` | Sets how many chunks away from them the world ticks, whatever the server's own distance is. | `chunks`, from 2 to 32, or 0 for as many as the server has it. |
 | `save` | Saves them now. | |
 | `commands` | Sends them their commands again. | |
 | `hide` | Hides a player or an entity from them, or shows it. | `uuid` and `on`. |
@@ -294,7 +295,7 @@ Yes or no is 1 or 0. Another entity is its handle in the act, or 0 for none, and
 
 | For | Words |
 | --- | --- |
-| Players | `ticks`, how long they've been here. `exp_ticks`, how long until they can pick up experience again. `affects_spawning`, 0 to have nothing spawn for them. `flying_fall_damage`, 1 to have falls hurt them even if they may fly, -1 until a plugin sets it. `floating_ticks`, how long they've hung in the air, for which they're disconnected. Only to look at: `view_chunks`, what `view_distance` set. |
+| Players | `ticks`, how long they've been here. `exp_ticks`, how long until they can pick up experience again. `affects_spawning`, 0 to have nothing spawn for them. `flying_fall_damage`, 1 to have falls hurt them even if they may fly, -1 until a plugin sets it. `floating_ticks`, how long they've hung in the air, for which they're disconnected. Only to look at: `view_chunks`, what `view_distance` set, and `simulation_chunks`, what `simulation_distance` set. |
 | Players, mobs, armor stands | `collides`, 0 so that others don't push it. `most_no_damage_ticks`, what `no_damage_ticks` starts at after a blow, usually 20. `pose_locked` and `freeze_locked`, 1 to keep its pose, or how frozen it is, as it is. Only to change: `stance`, the number of its pose. Only to look at: `slots`, which slots of equipment it can use right now, added up: main hand 1, off hand 2, feet 4, legs 8, chest 16, head 32, body 64, saddle 128. |
 | All but players | `ticks`, how long it has lived. `saved`, 0 to keep it out of the world's save. `no_physics`, 1 to let it through blocks. `incendiary`, whether its explosion leaves fire, left out until a plugin sets it. `shot_from`, the dispenser it came out of, an int array of three. |
 | Mobs, armor stands | `most_air`, how many ticks it can hold its breath. `arrow_ticks` and `stinger_ticks`, how long until the next one falls out. `body_yaw`, where its body faces. `uses_portals`, 0 to keep it out of portals. `riptiding`, whether it spins as riptide has somebody do, a player's too. Only to look at: `forwards`, `sideways` and `upwards`, how it steers. |

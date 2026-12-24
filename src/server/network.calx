@@ -5849,10 +5849,12 @@ struct Player {
     // mode changes and before their next tick goes as their mode was (CAL-804).
     no_physics: bool = false
     /// What plugins hold as it is (CAL-2835): how frozen they are, and their pose; and how many
-    /// chunks off they're sent at most, 0 for as many as the server has it.
+    /// chunks off they're sent at most, and how far from them the world ticks, 0 for as many as the
+    /// server has it.
     freeze_held: bool = false
     pose_held: bool = false
     view_limit: i32 = 0
+    simulation_chosen: i32 = 0
     /// Whether a plugin has nothing spawn for them, and whether falls hurt them where they may fly, -1
     /// where no plugin has said (CAL-2835).
     no_spawning: bool = false
@@ -35537,7 +35539,9 @@ impl Network {
     }
 
     fn placed(self, c: Connection, slot: usize) -> Placed {
-        let sim = if c.player.dim < self.levels.len() {
+        let sim = if c.player.simulation_chosen > 0 {
+            c.player.simulation_chosen
+        } else if c.player.dim < self.levels.len() {
             self.levels[c.player.dim].dm.simulation_distance()
         } else {
             self.world.settings.simulation_distance
@@ -46639,11 +46643,12 @@ impl Network {
     // the world they're in, and again once they're in one that goes by the server's settings (CAL-2839).
     fn tell_distances(mut self, con: mut Connection) {
         let d = con.player.dim
-        let is_tuned = self.world.dims[d].tuning.view != none or self.world.dims[d].tuning.simulation != none
+        let own_one = con.player.simulation_chosen
+        let is_tuned = self.world.dims[d].tuning.view != none or self.world.dims[d].tuning.simulation != none or own_one > 0
         if not is_tuned and con.player.told_distances == none { return }
         let most = self.world.dims[d].tuning.view ?? self.world.settings.chunk_radius()
         let radius = if con.player.view_limit > 0 { con.player.view_limit.min(most) } else { most }
-        let now = (radius, self.simulation_in(d))
+        let now = (radius, if own_one > 0 { own_one } else { self.simulation_in(d) })
         if con.player.told_distances == some(now) { return }
         con.player.told_distances = some(now)
         self.send(mut con, ClientboundSetChunkCacheRadius { radius: now.0 }, State.Play)
@@ -49042,6 +49047,17 @@ impl Network {
                 self.send(mut con, ClientboundSetChunkCacheRadius { radius: radius }, State.Play)
                 self.track(mut con, false)
             },
+            // How far from them the world ticks, whatever the server's own distance is, which 0 goes back to.
+            "simulation_distance" => {
+                let n = int_or(m, "chunks", 0)
+                let d = con.player.dim
+                con.player.simulation_chosen = if n <= 0 { 0 } else { clamp(n, 2, 32) }
+                if not con.player.removed {
+                    self.levels[d].dm.set_own_range(con.player.entity_id, con.player.simulation_chosen)
+                    self.levels[d].bump_ticking_gen()
+                }
+                self.tell_distances(mut con)
+            },
             "respawn_point" => {
                 con.player.respawn = none
                 if m.contains("pos") {
@@ -50264,6 +50280,7 @@ impl Network {
                         "freeze_locked" => some(Tag.Byte(if c.player.freeze_held { 1 } else { 0 })),
                         "pose_locked" => some(Tag.Byte(if c.player.pose_held { 1 } else { 0 })),
                         "view_chunks" => some(Tag.Int(c.player.view_limit)),
+                        "simulation_chunks" => some(Tag.Int(c.player.simulation_chosen)),
                         "affects_spawning" => some(Tag.Byte(if c.player.no_spawning { 0 } else { 1 })),
                         "flying_fall_damage" => some(Tag.Int(c.player.flying_falls)),
                         "floating_ticks" => some(Tag.Int(c.player.floating_ticks.max(c.player.vehicle_floating_ticks))),
@@ -53664,6 +53681,7 @@ impl Network {
         // Their tickets, but a spectator's where the rule says they generate none, `skipPlayer`
         // (CAL-510).
         con.player.ticketless = self.skips_player(con)
+        if con.player.simulation_chosen > 0 { self.levels[d].dm.set_own_range(con.player.entity_id, con.player.simulation_chosen) }
         if not con.player.ticketless {
             self.levels[d].add_player(chunk, con.player.entity_id)
         }
