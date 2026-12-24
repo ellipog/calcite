@@ -166,7 +166,7 @@ En plugin ber om rettigheter i `plugin.toml`. Som standard får den alle, unntat
 | `files` | 7 | ja | Lese og skrive filer i pluginens egen mappe. |
 | `sqlite` | 8 | ja | Bruke pluginens egen SQLite-database. |
 | `registries` | 9 | nei | Registrere eget innhold som endrer lagrede verdener og hva klientene må kjenne til. |
-| `providers` | 10 | nei | Pakke inn eller erstatte et spillsystem. |
+| `providers` | 10 | nei | Pakke inn eller erstatte et spillsystem. Med `require-trusted-plugins=true` gjelder et ja fra en tillatelsesleverandør til en av Minecrafts kommandoer bare hvis pluginen også har `session_op`, mens et nei alltid gjelder. |
 | `dynamic_worlds` | 11 | nei | Opprette og laste ut verdener. |
 | `console` | 12 | nei | Kjøre kommandoer som konsollen. |
 | `net_http` | 13 | nei | Sende HTTP- og HTTPS-forespørsler til andre hoster. |
@@ -174,7 +174,7 @@ En plugin ber om rettigheter i `plugin.toml`. Som standard får den alle, unntat
 | `raw_packets` | 15 | nei | Lese, endre og avbryte råpakker til og fra klienter, sende råpakker og endre håndtrykk. |
 | `auth` | 16 | nei | Avgjøre hvem som får logge inn, i rollen som autentiseringsleverandør. |
 | `modded_clients` | 17 | nei | Registrere egendefinerte datakanaler og konfigurasjonsoppgaver, sende egendefinerte nyttelaster og omtilordne register-ID-er per tilkobling. Registrere items uten `base` som bare moddede klienter viser, blokker som en vanilla-klient ville vist annerledes enn de er på serveren, og entiteter med andre mål enn i vanillas `template`. |
-| `session_op` | 18 | nei | Overstyre op-nivået til påloggede spillere til de kobler fra. Med `require-trusted-plugins=true` må rettigheten gis eksplisitt, også til klarerte plugins. |
+| `session_op` | 18 | nei | Overstyre op-nivået til påloggede spillere til de kobler fra. Med `require-trusted-plugins=true` må rettigheten gis eksplisitt, også til klarerte plugins. Der må også en tillatelsesleverandør ha den for at et ja til en av Minecrafts kommandoer skal gjelde. |
 | `management_rpc` | 19 | nei | Registrere metoder i administrasjonsserverens JSON-RPC-API, som klientene kaller med den delte administrasjonshemmeligheten. |
 | `moderation` | 20 | nei | Lese, opprette og på visse vilkår oppheve en ban. |
 | `mine_as_player` | 21 | nei | Be om mer gruvedrift i survival etter at en spiller har utvunnet en blokk. Med `require-trusted-plugins=true` må rettigheten gis eksplisitt, også til klarerte plugins. |

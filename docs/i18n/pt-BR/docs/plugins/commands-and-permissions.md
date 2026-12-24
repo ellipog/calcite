@@ -163,7 +163,7 @@ Quem tem um nó por padrão é um `PermissionDefault`:
 | `default: Access.Op, level: n` | `op_level_1` a `op_level_4` | Operadores de nível `n` ou mais. `level` é 1 se não for dado. |
 | `default: Access.Nobody` | `nobody` | Ninguém, até que um provedor de permissões o conceda. |
 
-Um plugin que reivindica o provedor de permissões pode conceder ou negar qualquer nó a qualquer jogador. Onde ele não tem opinião, vale o padrão. Veja [Provedores](providers.md). Um nó que nenhum plugin registrou só pertence a operadores de nível 4.
+Um plugin que reivindica o provedor de permissões pode conceder ou negar qualquer nó a qualquer jogador. Com `require-trusted-plugins=true`, o sim de um provedor de permissões a um comando do Minecraft só conta se o plugin também tiver `session_op`, e o não sempre conta. Onde ele não tem opinião, vale o padrão. Veja [Provedores](providers.md). Um nó que nenhum plugin registrou só pertence a operadores de nível 4. Um provedor que permita os comandos do Minecraft deve pedir `session_op` em seu `plugin.toml`.
 
 Um comando com `requires` fica de fora da árvore enviada a cada jogador que não tem o nó, e esse jogador não pode executá-lo. Quando muda o que um jogador pode usar, porque um nó foi registrado, um plugin carregou ou foi descarregado, um provedor de permissões avisou com `permission_invalidate` ou o nível de operador dele mudou, o servidor envia a ele uma árvore nova. O console e o RCON podem executar todo comando global, qualquer que seja seu nó, e nenhum comando de região.
 

@@ -166,7 +166,7 @@ El plugin solicita capacidades en `plugin.toml`. Por defecto las recibe todas, s
 | `files` | 7 | sí | Lee y escribe archivos en la carpeta del plugin. |
 | `sqlite` | 8 | sí | Usa la base de datos SQLite del propio plugin. |
 | `registries` | 9 | no | Registra contenido personalizado, lo que modifica los mundos guardados y lo que deben conocer los clientes. |
-| `providers` | 10 | no | Envuelve o reemplaza un sistema de juego. |
+| `providers` | 10 | no | Envuelve o reemplaza un sistema de juego. Con `require-trusted-plugins=true`, el sí de un proveedor de permisos a un comando de Minecraft solo cuenta si el plugin también tiene `session_op`, y su no cuenta siempre. |
 | `dynamic_worlds` | 11 | no | Crea y descarga mundos. |
 | `console` | 12 | no | Ejecuta comandos como la consola. |
 | `net_http` | 13 | no | Envía solicitudes HTTP y HTTPS a otros hosts. |
@@ -174,7 +174,7 @@ El plugin solicita capacidades en `plugin.toml`. Por defecto las recibe todas, s
 | `raw_packets` | 15 | no | Lee, cambia y cancela los paquetes sin procesar que envían y reciben los clientes, envía esos paquetes y cambia los saludos de conexión. |
 | `auth` | 16 | no | Decide el acceso como proveedor de autenticación. |
 | `modded_clients` | 17 | no | Registra canales de cargas personalizadas y tareas de configuración, envía cargas personalizadas, reasigna IDs de registro por conexión, registra objetos sin `base` que solo muestra un cliente con mods, registra bloques que se muestran de forma distinta en un cliente vanilla que en el servidor y registra entidades cuyas dimensiones difieren de su `template` vanilla. |
-| `session_op` | 18 | no | Anula los niveles de operador de los jugadores conectados hasta la desconexión. Con `require-trusted-plugins=true` requiere una concesión explícita, incluso para los plugins de confianza. |
+| `session_op` | 18 | no | Anula los niveles de operador de los jugadores conectados hasta la desconexión. Con `require-trusted-plugins=true` requiere una concesión explícita, incluso para los plugins de confianza. En ese caso, un proveedor de permisos también la necesita para que cuente su sí a un comando de Minecraft. |
 | `management_rpc` | 19 | no | Registra métodos en la API JSON-RPC del servidor de administración. Sus clientes los llaman con el secreto de administración. |
 | `moderation` | 20 | no | Lee, crea y elimina condicionalmente vetos de jugadores. |
 | `mine_as_player` | 21 | no | Solicita más acciones de minería en supervivencia después de que un jugador mine un bloque. Con `require-trusted-plugins=true` requiere una concesión explícita, incluso para los plugins de confianza. |

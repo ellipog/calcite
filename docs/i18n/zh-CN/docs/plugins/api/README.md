@@ -166,7 +166,7 @@ Calcite 与插件之间稳定的扁平 ABI。原生插件通过传给 `calcite_v
 | `files` | 7 | 是 | 读写插件自身目录内的文件。 |
 | `sqlite` | 8 | 是 | 使用插件自身的 SQLite 数据库。 |
 | `registries` | 9 | 否 | 注册自定义内容，这会更改保存的世界及客户端需要掌握的信息。 |
-| `providers` | 10 | 否 | 包装或替换游戏系统。 |
+| `providers` | 10 | 否 | 包装或替换游戏系统。设为 `require-trusted-plugins=true` 时，权限提供者对 Minecraft 命令的授予只有在插件同时拥有 `session_op` 时才有效，拒绝则始终有效。 |
 | `dynamic_worlds` | 11 | 否 | 创建和卸载世界。 |
 | `console` | 12 | 否 | 以控制台身份执行命令。 |
 | `net_http` | 13 | 否 | 向其他主机发出 HTTP 和 HTTPS 请求。 |
@@ -174,7 +174,7 @@ Calcite 与插件之间稳定的扁平 ABI。原生插件通过传给 `calcite_v
 | `raw_packets` | 15 | 否 | 读取、修改和取消客户端收发的原始数据包，发送原始数据包并更改握手。 |
 | `auth` | 16 | 否 | 作为身份验证提供器决定是否允许登录。 |
 | `modded_clients` | 17 | 否 | 注册自定义载荷通道和配置任务、发送自定义载荷、按连接重新映射注册表 ID、注册只有模组客户端才能显示的无 `base` 物品、注册原版客户端看到的外观与服务端不同的方块，以及注册尺寸与原版 `template` 不同的实体。 |
-| `session_op` | 18 | 否 | 覆盖在线玩家的管理员等级，直至断开连接。设为 `require-trusted-plugins=true` 时，即使是受信任的插件也需要显式授权。 |
+| `session_op` | 18 | 否 | 覆盖在线玩家的管理员等级，直至断开连接。设为 `require-trusted-plugins=true` 时，即使是受信任的插件也需要显式授权。此时，权限提供者对 Minecraft 命令的授予也需要它才有效。 |
 | `management_rpc` | 19 | 否 | 在管理服务器的 JSON-RPC API 中注册方法；客户端使用管理密钥调用它们。 |
 | `moderation` | 20 | 否 | 读取、创建和有条件地解除玩家封禁。 |
 | `mine_as_player` | 21 | 否 | 玩家挖掘方块后，请求以该玩家的身份在生存模式下继续挖掘。设为 `require-trusted-plugins=true` 时，即使是受信任的插件也需要显式授权。 |
