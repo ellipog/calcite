@@ -5,7 +5,7 @@ description: Läsa och ändra spelares inventarier, skapa egna föremål och bes
 
 # Inventarier
 
-En plugin hämtar en spelares inventarium med `player_inventory` och läser och skriver det en plats i taget. Föremålsstackar går över ABI:t som NBT, så som vanilla sparar dem: ett compound med `id`, `count` och valfria `components`. En tom plats är tomma bytes.
+En plugin hämtar en spelares inventarium med `player_inventory` och läser och skriver det en plats i taget. Föremålsstackar går över ABI:t som NBT, så som vanilla sparar dem: ett compound med `id`, `count` och valfria `components`. En tom plats är tomma bytes. En [liveinstans](live-instance.md#menus) kan öppna menyer vars platser den själv håller reda på, även för klienter med en modd.
 
 ```calx
 import calcite.{AbiError, RegionCtx}

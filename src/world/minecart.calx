@@ -29,6 +29,7 @@ import std.java.math.{atan2 as java_atan2}
 import world.analog_output.{slots_signal}
 import world.boat.{chest_read, slotted}
 import world.body.{BLOCKS_SOURCE, Body, BodyFacts, EntitySound, VEHICLE_PORTAL_DELAY, bool_or, int_or, short_or}
+import world.callbacks.{BLOCK_MINECART}
 import world.collision.{Aabb, CollisionBlocks}
 import world.damage.{BYPASSES_INVULNERABILITY, DamageTypes, IS_EXPLOSION, IS_FIRE}
 import world.living.{Blast}
@@ -38,7 +39,7 @@ import world.item_tracker.{CartStep}
 import world.inside.{Acted, BlockEffect, CLEAR_FREEZE, Collector, EXTINGUISH, FIRE_IGNITE, FREEZE, Gateways, LAVA_IGNITE, Movement, Rain, Touched, bubble_open_above, fluid_effects, inside_told, touch_block_with}
 import world.pos.{BlockPos}
 import world.event_source.{EventSource}
-import world.movement.{MovementStates}
+import world.movement.{MovementStates, WHO_MINECART}
 import world.rails.{CartLoot, CartOutput, is_rail, rail_shape}
 import worldgen.block_entities.{kept_next_spawn, spawner_fields, wide_spawner_counts}
 import worldgen.facts.{Facts}
@@ -271,6 +272,7 @@ impl Minecart {
         body.emits_events = true
         // A rail where it is leaves its speed, `getBlockSpeedFactor` (CAL-1137).
         body.cart = true
+        body.who = WHO_MINECART
         // Its drag through the air, `AbstractMinecart.getAirDrag`, which a bounce is slowed by
         // (CAL-1409).
         body.air_drag = 0.95f32
@@ -403,7 +405,8 @@ impl Minecart {
                             if let state = self.body.hit_ground.take() {
                                 let by = EventSource { id: self.body.id, uuid: some(self.body.uuid), dampens: self.body.dampens }
                                 let at = (self.body.x, self.body.y, self.body.z)
-                                self.act(Acted.GameEventBy((String("minecraft:hit_ground"), at, some(state), by)), sounds.len())
+                                self.body.ask_event(blocks, "minecraft:hit_ground")
+                                self.act(Acted.GameEventBy((String("minecraft:hit_ground"), at, some(state), by, true)), sounds.len())
                             }
                             self.body.stepped.clear()
                             return
@@ -416,6 +419,9 @@ impl Minecart {
         if let (fell, on) = self.body.fell_on {
             if not self.body.removed and not self.body.passengers.is_empty() {
                 passed = fall_taken(f, m, fell, on)
+                // The riders' share waits for the plugin's answer where the block's its own
+                // (CAL-2676).
+                if passed != none and self.body.hold_fall(fell) { passed = none }
             }
         }
         if let (distance, _, _) = passed {
@@ -424,7 +430,7 @@ impl Minecart {
             }
         }
         for (a, heard) in self.body.moved_acts(f, t, blocks, true, mut sounds) {
-            if let Acted.GameEventBy((name, _, _, _)) = a {
+            if let Acted.GameEventBy((name, _, _, _, _)) = a {
                 if name == "minecraft:hit_ground" {
                     if let p = passed.take() {
                         self.act(Acted.PassedFall(p), heard)
@@ -854,7 +860,7 @@ impl Minecart {
         // Its splash's `SPLASH`, made by it (CAL-275).
         for (event, at) in self.body.take_posted() {
             let made_by = EventSource { id: self.body.id, uuid: some(self.body.uuid) }
-            self.act(Acted.GameEventBy((event.copy(), at, none, made_by)), sounds.len())
+            self.act(Acted.GameEventBy((event.copy(), at, none, made_by, true)), sounds.len())
         }
         if self.body.in_lava() {
             // `lavaIgnite`'s `igniteForSeconds(15)`, its freezing let go, `clearFreeze` (CAL-1106).
@@ -1012,6 +1018,7 @@ impl Minecart {
         if not self.body.removed {
             self.tell_met(told.rest(), sounds.len())
         }
+        self.body.ask_inside(f, mut c)
         for e in c.finish() {
             if self.body.removed {
                 break
@@ -1353,6 +1360,8 @@ impl Minecart {
             self.body.vx = other * f64(xn - rx)
             self.body.vz = other * f64(zn - rz)
         }
+        // As mod loaders have `onMinecartPass` after the cart went along the rail (CAL-2676).
+        self.body.ask_block(f, BLOCK_MINECART, (rx, ry, rz), state)
         if power {
             let speed = (self.body.vx * self.body.vx + self.body.vz * self.body.vz).sqrt()
             if speed > 0.01 {
@@ -1438,7 +1447,7 @@ impl Minecart {
         let damage = self.data.float(VEHICLE_DAMAGE) + amount * 10.0f32
         self.data.set(VEHICLE_DAMAGE, Value.Float(damage))
         let at = (self.body.x, self.body.y, self.body.z)
-        self.act(Acted.GameEventBy((String("minecraft:entity_damage"), at, none, made_by)), heard)
+        self.act(Acted.GameEventBy((String("minecraft:entity_damage"), at, none, made_by, false)), heard)
         // A TNT minecart's broken by fire and explosions whatever its damage,
         // `shouldSourceDestroy`, and primed, not broken, where that or its speed would set it off,
         // `MinecartTNT.destroy`, burning 0 to 38 ticks. Dealt by a projectile, only one on fire
@@ -1476,7 +1485,7 @@ impl Minecart {
             self.removed_at = some((self.acted.len(), heard))
             self.removed_pos = some((self.body.x, self.body.y, self.body.z, self.body.y_rot, self.flipped))
             let itself = EventSource { id: self.body.id, uuid: some(self.body.uuid) }
-            self.act(Acted.GameEventBy((String("minecraft:entity_die"), at, none, itself)), heard)
+            self.act(Acted.GameEventBy((String("minecraft:entity_die"), at, none, itself, false)), heard)
             if drops {
                 var stack = JavaHashMap<String, Tag>()
                 // A command block minecart drops a minecart, `getDropItem` (CAL-388).
@@ -1738,7 +1747,7 @@ pub fn fall_taken(f: Facts, m: MovementStates, fell: f64, on: u32) -> (f64, f32,
             return some((fell + 2.5, 2.0f32, true))
         }
     }
-    return some((fell * f64(1.0f32 - m.fall_reduction(block)), 1.0f32, false))
+    return some((fell * f64(m.fall_left(f, on)), 1.0f32, false))
 }
 
 // `Mth.SQRT_OF_TWO`, a float.
@@ -1992,6 +2001,7 @@ impl Minecart {
         self.body.vx = nx
         self.body.vy = ny
         self.body.vz = nz
+        if it.first { self.body.ask_block(f, BLOCK_MINECART, (rx, ry, rz), state) }
         it.left = self.step_along(f, m, t, blocks, rx, ry, rz, shape, it.left, mut sounds)
         // `MinecartHopper.makeStepAlongTrack`: a hopper minecart, alive and enabled, tries to take
         // in from where the step left it, `tryConsumeItems`, its level's to do (CAL-700).

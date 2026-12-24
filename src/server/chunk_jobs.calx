@@ -80,6 +80,7 @@ import worldgen.jigsaw.{ElementChecks}
 import worldgen.pieces.{LateStarts, Start, StartPatch, read_structures, starts_twice, with_late_pieces}
 import worldgen.generator.{BLOCK_SHIFT, DecorateJob, GenSetup, GenTime, Job, JobKind, Made, Parked, PlaceBack, PlaceJob, RegistryGenTables, Worker, biomes_data, decorated_chunk, decorated_chunk_with_lut, late_data, named_entities, parked_data, setup_shared_data, started_data}
 import worldgen.density.{DensitySource}
+import worldgen.custom_features.{FeatureHook}
 import worldgen.generator.{StartOutput, TerrainHook, TerrainProvider, TerrainRegistries, TerrainResult}
 import plugin.abi_v1.{WORLDGEN_STAGE_BIOMES}
 import worldgen.worker_cache as terrain_cache
@@ -2735,6 +2736,10 @@ pub struct IoState {
     ready_syncs: List<Sender<bool>> = List<Sender<bool>>()
     waiting_flushes: List<(u64, Sender<bool>)> = List<(u64, Sender<bool>)>()
     up_to_flushes: List<(u64, Sender<bool>)> = List<(u64, Sender<bool>)>()
+    // The probes of the rescue journal's whose chunks are written, waiting for their region files to be
+    // on the disk, and how many steps were taken since the last was synced for them (CAL-2864).
+    syncing_for: List<Sender<bool>> = List<Sender<bool>>()
+    past_sync: usize = 0
     gate_failed_from: u64 = 0
     // Monotonic write generation across `Ask.Write` and encoded saves, the generation of each
     // currently held write, the generation and journal tick of each in-flight encode `n`, and the highest
@@ -2821,6 +2826,10 @@ impl Task for IoThread {
 
 const SAVE_POINT_WAIT_NS: u64 = 2000000000
 
+// How many steps go between two region files synced for the rescue journal while more is asked of the
+// IO thread, so a slow disk doesn't hold up reads (CAL-2864).
+const STEPS_BETWEEN_SYNCS: usize = 8
+
 // A save point admits completions for work already accepted, not the next point's requests.
 fn next_save_done(queue: mut Deque<Ask>) -> Ask? {
     var found: Ask? = none
@@ -2866,9 +2875,21 @@ pub fn step_io(s: mut IoState, asks: mut Receiver<Ask>, wait_for_ask: bool) -> b
                 return true
             }
         }
+        let syncing = got == none and not s.syncing_for.is_empty()
+        if syncing {
+            if s.past_sync >= STEPS_BETWEEN_SYNCS {
+                s.sync_step()
+                return true
+            }
+            s.past_sync += 1
+        }
         // Drain pending writes proactively once `writes_first_due` (CAL-1750, CAL-1796).
         if got == none and s.writes_first() {
             s.write_ready()
+            return true
+        }
+        if syncing and s.saved_done.is_empty() and s.deferred.is_empty() and s.inbox.is_empty() {
+            s.sync_step()
             return true
         }
     }
@@ -3370,13 +3391,12 @@ pub fn step_io(s: mut IoState, asks: mut Receiver<Ask>, wait_for_ask: bool) -> b
             if s.writes.gated() and s.gate_failed_from > 0 and (need >= s.gate_failed_from or need > s.writes.durable_tick()) {
                 var reply = to
                 reply.send(false)
-            } else if not s.writes.gated() or s.writes.durable_tick() >= need {
-                s.ready_flushes.push(to)
-                if s.all_saved() {
-                    s.flush_ready()
-                }
             } else {
+                let due = not s.writes.gated() or s.writes.durable_tick() >= need
                 s.waiting_flushes.push((need, to))
+                if due and s.all_saved() {
+                    s.drain_waiting_flushes()
+                }
             }
         },
         Ask.FlushUpTo(limit, to) => {
@@ -4134,6 +4154,8 @@ impl IoState {
             var logged = self.storage.untold()
             logged.push(Entry.warn("Failed to synchronize chunks\njava.io.IOException: {e}"))
             self.tell(logged)
+            // The probes after this are answered no without a look at the files, so it's told here.
+            _ = self.all_kept()
         }
     }
 
@@ -4173,10 +4195,9 @@ impl IoState {
         let good = self.failed_writes.is_empty() and not self.sync_failed
         var still = List<(u64, Sender<bool>)>()
         while let (need, to) = self.waiting_flushes.pop() {
-            if not gated or need <= dur {
-                var reply = to
-                reply.send(good)
-            } else if self.gate_failed_from > 0 {
+            if good and (not gated or need <= dur) {
+                self.answer_synced(to)
+            } else if not gated or need <= dur or self.gate_failed_from > 0 {
                 var reply = to
                 reply.send(false)
             } else {
@@ -4205,10 +4226,59 @@ impl IoState {
                 self.flush_batch(taken, gens)
             }
             self.sync_instance()
-            let good = self.failed_writes.is_empty() and not self.sync_failed
+            if self.failed_writes.is_empty() and not self.sync_failed {
+                self.answer_synced(to)
+            } else {
+                var reply = to
+                reply.send(false)
+            }
+        }
+    }
+
+    // Answers `to`, a probe the rescue journal lets go of saves by, whose chunks are written: once the
+    // region files they're in are on the disk, which with `sync-chunk-writes` off takes a sync of each,
+    // one a step (CAL-2864). The crash keeper's needs none, as the journal stays after a crash.
+    fn answer_synced(mut self, to: own Sender<bool>) {
+        self.syncing_for.push(to)
+        // Those left of a probe before it are among those found now.
+        if not self.storage.sync_begin() { self.answer_syncing() }
+    }
+
+    // Syncs the next region file the probes wait for, and answers them after the last.
+    fn sync_step(mut self) {
+        self.past_sync = 0
+        var logged = List<Entry>()
+        let synced = self.storage.sync_next(mut logged)
+        self.tell(logged)
+        if not synced { self.answer_syncing() }
+    }
+
+    fn answer_syncing(mut self) {
+        let good = self.all_kept() and self.failed_writes.is_empty() and not self.sync_failed
+        while let to = self.syncing_for.pop() {
             var reply = to
             reply.send(good)
         }
+    }
+
+    // Whether nothing written may be missing on the disk for good, telling the server where it is.
+    fn all_kept(mut self) -> bool {
+        var logged = List<Entry>()
+        let kept = self.storage.all_kept(mut logged)
+        self.tell(logged)
+        return kept
+    }
+
+    // Before the files are closed, all that the probes of the rescue journal's wait for synced: whether
+    // they may be told it's kept.
+    fn finish_syncing(mut self) -> bool {
+        if self.waiting_flushes.is_empty() and self.syncing_for.is_empty() { return true }
+        _ = self.storage.sync_begin()
+        var logged = List<Entry>()
+        while self.storage.sync_next(mut logged) {}
+        self.tell(logged)
+        self.answer_syncing()
+        return self.all_kept()
     }
 
     // Writes only ready chunks permitted by `ChunkGate`, syncs region files, and replies `true`
@@ -4843,20 +4913,16 @@ impl IoState {
         }
     }
 
-    // Writes what's held and closes the files, then reads and writes nothing till `Unseal`, and
-    // says so: a hot restart's new process has the files from here (CAL-1054). Saves being
-    // encoded come back to wait with the rest, so their reads are still held for them.
-    fn seal(mut self, to: own Sender<bool>) {
-        if not self.writes.is_empty() {
-            self.write_out()
-        }
+    // Answers what waits for the writes, all of them written, before the files are closed.
+    fn answer_before_close(mut self) {
+        let synced = self.finish_syncing()
         let base_good = self.failed_writes.is_empty() and not self.sync_failed
         let dur = self.writes.durable_tick()
         let gated = self.writes.gated()
         while let (need, wto) = self.waiting_flushes.pop() {
             var wreply = wto
             let allowed = not gated or (need <= dur and (self.gate_failed_from == 0 or need < self.gate_failed_from))
-            wreply.send(base_good and allowed)
+            wreply.send(base_good and synced and allowed)
         }
         while let rto = self.ready_flushes.pop() {
             var rreply = rto
@@ -4866,6 +4932,16 @@ impl IoState {
             var sreply = sto
             sreply.send(base_good and (not gated or (self.gate_failed_from == 0 and self.writes.is_empty())))
         }
+    }
+
+    // Writes what's held and closes the files, then reads and writes nothing till `Unseal`, and
+    // says so: a hot restart's new process has the files from here (CAL-1054). Saves being
+    // encoded come back to wait with the rest, so their reads are still held for them.
+    fn seal(mut self, to: own Sender<bool>) {
+        if not self.writes.is_empty() {
+            self.write_out()
+        }
+        self.answer_before_close()
         var logged = List<Entry>()
         // Whether its store let go: an instance's whose drain failed may still be writing, as a
         // call it gave up on may still run, so the world isn't handed on (CAL-1886).
@@ -4911,13 +4987,13 @@ impl IoState {
                 reply.send(good)
             },
             Ask.FlushAt(need, to) => {
-                let base_good = self.failed_writes.is_empty() and not self.sync_failed
+                let base_good = self.failed_writes.is_empty() and not self.sync_failed and self.storage.is_whole()
                 let allowed = not self.writes.gated() or (need <= self.writes.durable_tick() and (self.gate_failed_from == 0 or need < self.gate_failed_from))
                 var reply = to
                 reply.send(base_good and allowed)
             },
             Ask.FlushUpTo(limit, to) => {
-                let base_good = self.failed_writes.is_empty() and not self.sync_failed
+                let base_good = self.failed_writes.is_empty() and not self.sync_failed and self.storage.is_whole()
                 let allowed = not self.writes.gated() or self.gate_failed_from == 0 or limit < self.gate_failed_from
                 var reply = to
                 reply.send(base_good and allowed)
@@ -4960,29 +5036,14 @@ impl IoState {
         if not self.writes.is_empty() {
             self.write_out()
         }
-        let base_good = self.failed_writes.is_empty() and not self.sync_failed
-        let dur = self.writes.durable_tick()
-        let gated = self.writes.gated()
-        while let (need, wto) = self.waiting_flushes.pop() {
-            var wreply = wto
-            let allowed = not gated or (need <= dur and (self.gate_failed_from == 0 or need < self.gate_failed_from))
-            wreply.send(base_good and allowed)
-        }
-        while let rto = self.ready_flushes.pop() {
-            var rreply = rto
-            rreply.send(base_good)
-        }
-        while let sto = self.ready_syncs.pop() {
-            var sreply = sto
-            sreply.send(base_good and (not gated or (self.gate_failed_from == 0 and self.writes.is_empty())))
-        }
+        self.answer_before_close()
         var logged = List<Entry>()
         // A save that failed, with no later one of its chunk that worked, is only in the journal
         // (CAL-2827), and so is what an instance's last flush or a sync of Anvil's couldn't keep
         // (CAL-1882). An instance's flush that works covers the ones before it, but a close of Anvil's
         // that works says nothing of a sync that failed before. What a failed journal held back is
         // written above.
-        var flushed = self.failed_writes.is_empty() and not (self.storage.is_anvil() and self.sync_failed)
+        var flushed = self.failed_writes.is_empty() and not (self.storage.is_anvil() and self.sync_failed) and self.storage.is_whole()
         let why = if self.release_on_close { self.storage.close() } else { self.storage.drain() }
         if let e = why {
             logged.extend(self.storage.untold())
@@ -11257,6 +11318,15 @@ impl ChunkJobs {
             self.gen = some(Shared(setup))
         }
         self.terrain = some(bound)
+    }
+
+    /// Has the generator place the feature types plugins add, before it's started (CAL-2676).
+    pub fn bind_features(mut self, hook: Shared<FeatureHook>) {
+        if let held = self.gen.take() {
+            var setup = held.value.copy()
+            setup.features = some(hook.copy())
+            self.gen = some(Shared(setup))
+        }
     }
 
     fn begin_wave(mut self) {

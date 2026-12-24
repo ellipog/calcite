@@ -27,7 +27,7 @@ import world.body.{Body, BodyFacts, EntitySound, PORTAL_DELAY, bool_or, int_or}
 import world.clip.{clip_collider_sources}
 import world.collision.{CollisionBlocks}
 import world.entity_data.{AIR_SUPPLY, CUSTOM_NAME, CUSTOM_NAME_VISIBLE, EntityData, GLOWING_FLAG, NO_GRAVITY, SHARED_FLAGS, SILENT, TICKS_FROZEN, Value, falling_block_data, falling_block_data_at}
-import world.inside.{Acted, BlockEffect, CLEAR_FREEZE, Collector, EXTINGUISH, FIRE_IGNITE, FREEZE, Gateways, LAVA_IGNITE, Movement, Rain, Touched, bubble_open_above, fluid_effects, inside_told, touch_block_with}
+import world.inside.{Acted, BlockEffect, CLEAR_FREEZE, Collector, EXTINGUISH, FIRE_IGNITE, FREEZE, Gateways, LAVA_IGNITE, Movement, Rain, Touched, bubble_open_above, fluid_effects, inside_told, risen, touch_block_with}
 import world.pos.{BlockPos}
 import world.living.{FallingHurt, Fell}
 import world.movement.{MovementStates}
@@ -60,11 +60,11 @@ pub struct FallingBlock {
     pub acted_after: List<usize> = List<usize>()
     pub fell: Fell? = none
     /// What it hurt as it landed this tick, which its level hurts, `causeFallDamage`, after so
-    /// many of the tick's sounds.
+    /// many of the tick's sounds and of what else it did, `acted`: a honey block's event 54 is
+    /// before it (CAL-1421), its `HIT_GROUND` after.
     pub hurt: FallingHurt? = none
     pub hurt_heard: usize = 0
-    /// `HoneyBlock.fallOn`'s entity event 54, emitted before `causeFallDamage` (CAL-1421).
-    pub honey_heard: usize? = none
+    pub hurt_at: usize = 0
     /// The block it was as its last tick began, `tick`'s `block`, which its landing breaks and
     /// drops as, though an anvil's chipped by what it hurt since (CAL-1137).
     pub tick_state: u32? = none
@@ -131,7 +131,7 @@ impl FallingBlock {
     /// Fast path for straight vertical free-fall through plain air (`state == 0`), matching
     /// `FallingBlock.tick` + `Body.move_by` + `moved_acts` + `blocks_act` + `handlePortal` bit-for-bit.
     /// Returns `true` if handled, or `false` to fall back to general `tick`.
-    pub fn tick_air_fast<B: CollisionBlocks + Gateways>(mut self, f: Facts, blocks: B, air: bool, concrete: bool, min_y: i32, max_y: i32) -> bool {
+    pub fn tick_air_fast<B: CollisionBlocks + Rain + Gateways>(mut self, f: Facts, blocks: B, air: bool, concrete: bool, min_y: i32, max_y: i32) -> bool {
         let (kind, _, _) = self.tick_air_or_land_fast(f, blocks, air, concrete, false, min_y, max_y)
         return kind == 1u8
     }
@@ -140,7 +140,7 @@ impl FallingBlock {
     /// full block (`2u8`, returning `(2u8, land_y, hit_state)` without mutating `self` yet so the
     /// caller can verify floor/placement and fall back losslessly to `tick` if needed).
     /// Returns `(0u8, 0, 0u32)` to fall back to general `tick`.
-    pub fn tick_air_or_land_fast<B: CollisionBlocks + Gateways>(mut self, f: Facts, blocks: B, air: bool, concrete: bool, can_land: bool, min_y: i32, max_y: i32) -> (u8, i32, u32) {
+    pub fn tick_air_or_land_fast<B: CollisionBlocks + Rain + Gateways>(mut self, f: Facts, blocks: B, air: bool, concrete: bool, can_land: bool, min_y: i32, max_y: i32) -> (u8, i32, u32) {
         if air or concrete or self.body.removed or self.body.no_physics or self.body.no_gravity or self.body.slow_falling {
             return (0u8, 0, 0u32)
         }
@@ -235,6 +235,7 @@ impl FallingBlock {
         self.body.bounced_on = none
         self.body.honey_fell = false
         self.body.fall = self.body.fall - (y1 - y0)
+        self.body.ask_rain(blocks)
         let by = i32.saturate(y1.floor())
         if (self.time > 100 and (by <= min_y or by > max_y)) or self.time > 600 {
             self.fell = some(Fell { at: (bx, by, bz), stuck: false, expired: true })
@@ -261,20 +262,12 @@ impl FallingBlock {
         self.time += 1
         self.body.vy = self.body.vy - self.body.gravity_now()
         let (vx, vy, vz) = (self.body.vx, self.body.vy, self.body.vz)
-        self.body.move_by(f, m, t, blocks, vx, vy, vz)
-        if let (_, heard) = self.body.honey_fall_act(mut sounds) {
-            self.honey_heard = some(heard)
-        }
-        if let landed = self.body.fell_on.take() {
-            let (fell, on) = landed
-            self.fall_on(f, m, on, fell)
-            self.hurt_heard = sounds.len()
-        }
+        self.body.move_by_no_fall(f, m, t, blocks, vx, vy, vz)
         for (a, heard) in self.body.moved_acts(f, t, blocks, true, mut sounds) {
             self.act(a.copy(), heard)
         }
         let moves = self.body.final_moves()
-        self.blocks_act(f, t, blocks, moves, mut sounds)
+        self.blocks_act(f, m, t, blocks, moves, mut sounds)
         // `handlePortal`: its cooldown, then its way through the portal it's in, its cooldown
         // then 300, what it saves then its level's to take on (D578).
         if self.body.portal_cooldown > 0 {
@@ -335,13 +328,13 @@ impl FallingBlock {
     // The block `on`'s `fallOn` of it, landed from `fell` up: powder snow's nothing to what isn't
     // alive; hay's, honey's and slime's the whole fall, as nothing that isn't alive keeps off a
     // bounce; a pointed dripstone's tip pointing up 2.5 more; any other block's the fall less its
-    // `fallDistanceReduction`, `Block.fallOn`. Farmland's draw is its level's, `farmland_fall`.
+    // `fallDistanceReduction`, `Block.fallOn`. Farmland's draw is its level's, `FarmlandFall`.
     pub fn fall_on(mut self, f: Facts, m: MovementStates, on: u32, fell: f64) {
         let block = f.block(on)
         if f.is_a(block, String("PowderSnowBlock")) {
             return
         }
-        var distance = fell * f64(1.0f32 - m.fall_reduction(block))
+        var distance = fell * f64(m.fall_left(f, on))
         if f.is_a(block, String("HayBlock")) or f.is_a(block, String("HoneyBlock")) or f.is_a(block, String("SlimeBlock")) {
             distance = fell
         } else if f.is_a(block, String("PointedDripstoneBlock")) or f.is_a(block, String("IcicleBlock")) {
@@ -400,9 +393,9 @@ impl FallingBlock {
 
     /// What blocks do to it as a piston pushes it from `from`, `moveEntityByPiston` (CAL-1108),
     /// along the push alone, then the push's move forgotten, as an item's.
-    pub fn piston_effects<B: CollisionBlocks + Rain + Gateways>(mut self, f: Facts, t: BodyFacts, blocks: B, from: (f64, f64, f64), sounds: mut List<EntitySound>) {
+    pub fn piston_effects<B: CollisionBlocks + Rain + Gateways>(mut self, f: Facts, m: MovementStates, t: BodyFacts, blocks: B, from: (f64, f64, f64), sounds: mut List<EntitySound>) {
         let moves: List<Movement> = [Movement { from: from, to: (self.body.x, self.body.y, self.body.z) }]
-        self.blocks_act(f, t, blocks, moves, mut sounds)
+        self.blocks_act(f, m, t, blocks, moves, mut sounds)
         self.body.forget_move()
     }
 
@@ -412,7 +405,7 @@ impl FallingBlock {
     // which only sends its motion again, `hurt_marked`; what burns it puts out a water
     // cauldron's or melts powder snow (CAL-1137). Then the rain, and the hiss of its fire or
     // freezing gone, as for any entity.
-    fn blocks_act<B: CollisionBlocks + Rain + Gateways>(mut self, f: Facts, t: BodyFacts, blocks: B, moves: List<Movement>, sounds: mut List<EntitySound>) {
+    fn blocks_act<B: CollisionBlocks + Rain + Gateways>(mut self, f: Facts, m: MovementStates, t: BodyFacts, blocks: B, moves: List<Movement>, sounds: mut List<EntitySound>) {
         if self.body.removed or self.body.no_physics {
             return
         }
@@ -495,6 +488,7 @@ impl FallingBlock {
         if not self.body.removed {
             self.tell_met(told.rest(), sounds.len())
         }
+        self.body.ask_inside(f, mut c)
         for e in c.finish() {
             if self.body.removed {
                 break
@@ -537,6 +531,18 @@ impl FallingBlock {
                     }
                 },
             }
+        }
+        self.body.fell_on = none
+        for (a, heard) in self.body.land(f, t, blocks, risen(moves), none, mut sounds) {
+            // What it hurts comes in the block's `fallOn`, before the `HIT_GROUND` posted after it.
+            if let Acted.GameEventBy(_) = a {
+                if let (fell, on) = self.body.fell_on.take() {
+                    self.fall_on(f, m, on, fell)
+                    self.hurt_heard = sounds.len()
+                    self.hurt_at = self.acted.len()
+                }
+            }
+            self.act(a.copy(), heard)
         }
         let rained = self.body.in_rain(blocks)
         let freezing = self.body.extras.contains("TicksFrozen")

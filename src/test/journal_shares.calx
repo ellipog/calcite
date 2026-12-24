@@ -20,6 +20,7 @@ import nbt.tag.{Accounter, Tag}
 import protocol.ids.{DATA_VERSION}
 import protocol.state.{State}
 import protocol.play.{PERFORM_RESPAWN, ServerboundClientCommand}
+import resources.identifier.{Identifier}
 import server.crash_keeper.{Flush, Keep}
 import server.entity_io.{EntityJobs}
 import server.log.{Entry}
@@ -2707,7 +2708,7 @@ fn saver_live_write_failure_suppresses_prune() {
     let alice_id = alice_uuid.to_string()
     let level_tag = nbt_compound([("LevelName", Tag.Str(String("world"))), ("DataVersion", Tag.Int(DATA_VERSION)), ("Time", Tag.Long(100))])
     let player_tag = nbt_compound([("UUID", Tag.IntArray(alice_uuid.ints())), ("DataVersion", Tag.Int(DATA_VERSION)), ("XpLevel", Tag.Int(42))])
-    saving.snapshot(100u64, [Save.Level(level_tag)], [Save.Player(alice_uuid, String("Alice"), player_tag)], 1u64)
+    saving.snapshot(100u64, [Save.Level(level_tag)], [Save.Player(alice_uuid, String("Alice"), Shared(player_tag))], 1u64)
     var sf1 = saving.flusher()
     var sb1 = sf1.ask()
     assert(not (sb1.wait() ?? true), "r6-b4 expected Saver barrier to fail on live player write error")
@@ -2809,7 +2810,7 @@ fn entity_gate_preserves_wait_player_sequence() {
     let id = Uuid.name_based("OfflinePlayer:Dan".to_bytes())
     let dat = "{players}/{id.to_string()}.dat"
     saving.hold()
-    saving.snapshot(10u64, [], [Save.Player(id, String("Dan"), nbt_compound([("x", Tag.Int(1))]))], 1u64)
+    saving.snapshot(10u64, [], [Save.Player(id, String("Dan"), Shared(nbt_compound([("x", Tag.Int(1))])))], 1u64)
     assert(saving.has_pending_player_save(id), "EntityGate replies shifted completed past issued so has_pending_player_save returned false")
     saving.wait_player(id)
     assert(is_file(dat.copy()), "wait_player returned before disconnect snapshot wrote Dan.dat")
@@ -2991,6 +2992,60 @@ fn journal_batches_on_time(v: Vanilla, rsa: RsaKey) {
     println("ok journal_batches_on_time")
 }
 
+// Saved data of two dimensions of a plugin's, `n` in it, and `level.dat`.
+fn moon_and_sun(n: i32) -> List<Save> {
+    var out: List<Save> = [Save.Level(nbt_compound([("Time", Tag.Long(100 + i64(n)))]))]
+    for name in ["moon", "sun"] { out.push(Save.DimensionData(Identifier.parse("ridge:{name}")!, Identifier.parse("minecraft:raids")!, nbt_compound([("x", Tag.Int(n))]))) }
+    return out
+}
+
+// Letting go of a closed world takes in what was handed over before: a batch with the world's records
+// that still waits is written first, not after, which would put them back. Nor is the world let go of
+// while the disk refuses that batch, as it's written once it doesn't.
+fn saver_writes_what_waits_before_it_forgets_a_world() {
+    let base = "{WORLDS}/saver-forgets-world"
+    let world = "{base}/world"
+    let players = "{world}/players/data"
+    let rescue = "{base}/rescue"
+    fresh(base.copy())
+    make_dir_all(players.copy())!
+    make_dir_all(rescue.copy())!
+    write("{world}/level.dat", [1u8, 2u8, 3u8])!
+    let net = Net.new()!
+    var saving = Saving.start(PlayerFiles { folder: players }, world.copy(), net.waker()!, false)
+    saving.open_journal(JournalSetup { folder: rescue.copy(), level: String("world"), max_bytes: 1 << 20, id: String("sfw"), started_ms: 1, prefix: String("journal") })
+    saving.wait()
+    _ = saving.take_done()
+    saving.hold()
+    saving.snapshot(100u64, moon_and_sun(1), [], 1u64)
+    var flusher = saving.flusher()
+    flusher.forget_world(String("dimensions/ridge/moon"))!
+    saving.wait()
+    var keys = List<String>()
+    for (_, file) in journal_files(rescue.copy(), String("journal")) {
+        for b in read_journal(read(file.copy())!).batches { for r in b.records { keys.push(r.key.copy()) } }
+    }
+    assert(keys.contains(String("level.dat")) and keys.any(|k| k.starts_with("dimensions/ridge/sun/")), "the rest of the batch isn't in the journal: {keys}")
+    assert(not keys.any(|k| k.starts_with("dimensions/ridge/moon/")), "the world is in the journal again: {keys}")
+    // The batch fails, and so does the next try, which letting go of the world brings.
+    saving.fail_journal_syncs(2)
+    saving.snapshot(101u64, moon_and_sun(2), [], 2u64)
+    match flusher.forget_world(String("dimensions/ridge/moon")) {
+        ok => panic("let go of a world the disk refused records of"),
+        err(why) => assert(why == "what was saved before isn't on the disk", why),
+    }
+    flusher.forget_world(String("dimensions/ridge/moon"))!
+    saving.wait()
+    keys = []
+    for (_, file) in journal_files(rescue.copy(), String("journal")) {
+        for b in read_journal(read(file.copy())!).batches { for r in b.records { if b.tick >= 101 { keys.push(r.key.copy()) } } }
+    }
+    assert(keys.any(|k| k.starts_with("dimensions/ridge/sun/")), "what the disk refused isn't in the journal: {keys}")
+    assert(not keys.any(|k| k.starts_with("dimensions/ridge/moon/")), "the world is in the journal again after the disk refused it: {keys}")
+    remove_dir_all(base)!
+    println("ok saver_writes_what_waits_before_it_forgets_a_world")
+}
+
 pub fn main() {
     shares_cover_and_spread()
     progress_shares_cover_and_spread()
@@ -3005,6 +3060,7 @@ pub fn main() {
     entity_flush_and_seal_respect_gate_failure_semantics()
     entity_gate_preserves_wait_player_sequence()
     custom_prefix_journal_files_increment_without_collision()
+    saver_writes_what_waits_before_it_forgets_a_world()
     let v = load_vanilla_data()
     let rsa = RsaKey.generate(1024)
     journal_hopper_transfers(v, rsa)

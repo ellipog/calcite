@@ -230,6 +230,13 @@ impl BlockStates {
         }
     }
 
+    /// The vanilla state the custom state `state` takes after, none for one of vanilla's.
+    pub fn template_state(self, state: u32) -> u32? {
+        let first = self.data.value.entries.len() - self.data.value.extra.len()
+        if usize(state) < first { return none }
+        return some(self.data.value.extra[usize(state) - first].template)
+    }
+
     pub fn extend_light(self, faces: mut List<u8>) {
         for row in self.data.value.extra {
             faces.push(faces[usize(row.template)])
@@ -238,7 +245,7 @@ impl BlockStates {
 
     pub fn extend_colors(self, colors: mut List<u32>) {
         for row in self.data.value.extra {
-            colors.push(colors[usize(row.template)])
+            colors.push(row.map_color ?? colors[usize(row.template)])
         }
     }
 
@@ -596,7 +603,8 @@ impl Section {
     // Its `CellGroups`, `states` room to read its blocks into, and the words of its groups that are
     // `mixed` at the end of `words`.
     fn cell_groups(self, table: BlockStates, states: mut List<u32>, words: mut List<u64>) -> CellGroups {
-        if self.only_air() {
+        // Custom states can count as air and still need random ticks.
+        if self.only_uniform_air() {
             return CellGroups()
         }
         if self.block_container.bits() == 0 {
@@ -1143,6 +1151,12 @@ impl TickBits {
 
     fn has(self, i: usize) -> bool {
         return self.of >> u64(i) & 1u64 != 0u64
+    }
+
+    // Adds the words of the section `i`, which has its bits, to `words`.
+    fn add_section(self, i: usize, words: mut List<u64>) {
+        let from = self.at(i)
+        for word in self.words[from..from + 64usize] { words.push(word) }
     }
 
     /// The bit of the block at `x`, `y`, `z`, each from 0 to 15, of the section `i`, none where the
@@ -2427,8 +2441,8 @@ impl Chunk {
         }
     }
 
-    /// The `TickBits` of its sections that tick, worked out from their blocks, or none where none do
-    /// or it has more sections than a mask holds.
+    /// The `TickBits` of its sections that tick, worked out from their blocks where it doesn't hold a
+    /// section's already, or none where none tick or it has more sections than a mask holds.
     pub fn tick_bits_now(self, table: BlockStates) -> TickBits? {
         if self.tick_mask == 0u64 or self.place.len() > 64usize {
             return none
@@ -2437,16 +2451,22 @@ impl Chunk {
         bits.words.reserve(usize.wrap(self.tick_mask.count_ones()) * 64usize)
         var states = List<u32>()
         for i in 0..self.place.len() {
-            if bits.has(i) {
-                self.section_tick_bits(table, i, mut states, mut bits.words)
+            if not bits.has(i) { continue }
+            if let held = self.tick_bits {
+                if held.has(i) {
+                    held.add_section(i, mut bits.words)
+                    continue
+                }
             }
+            self.section_tick_bits(table, i, mut states, mut bits.words)
         }
         return some(bits)
     }
 
-    /// Whether it ticks and has yet to work out its `TickBits`.
+    /// Whether it has a section that ticks and has yet to work out its `TickBits`.
     pub fn wants_tick_bits(self) -> bool {
-        return self.tick_bits == none and self.tick_mask != 0u64
+        let held = if let bits = self.tick_bits { bits.of } else { 0u64 }
+        return self.tick_mask & ~held != 0u64
     }
 
     /// Has it hold `bits`, its own as it is now, or let go of those it holds.
@@ -2470,6 +2490,39 @@ impl Chunk {
         let out = self.copy()
         self.tick_bits = bits
         return out
+    }
+
+    /// Takes the `TickBits` of `was`, an earlier copy of this chunk, for each section both of them share,
+    /// as nothing changes a shared section. It has yet to work out those of the others. Gives whether
+    /// they share each of its sections that tick (CAL-3197).
+    ///
+    /// A section is known by its address. Both chunks hold theirs while they're compared, and a chunk
+    /// holds its bits beside the sections they're of, so no section made since can have the address of
+    /// one that `was` has bits for.
+    pub fn take_tick_bits(mut self, was: mut Chunk) -> bool {
+        let bits = was.tick_bits.take() ?? TickBits()
+        let of = bits.of | self.tick_mask
+        var same = 0u64
+        for i in 0..self.place.len().min(was.place.len()).min(64usize) {
+            if of >> u64(i) & 1u64 == 0u64 or self.place[i] != SHARED or was.place[i] != SHARED { continue }
+            if let mine = self.kept[i] {
+                if let its = was.kept[i] {
+                    if unsafe { addr_of(mine.value) == addr_of(its.value) } { same |= 1u64 << u64(i) }
+                }
+            }
+        }
+        let kept = bits.of & same
+        if kept != 0u64 and kept == bits.of {
+            self.tick_bits = some(bits)
+        } else if kept != 0u64 {
+            var left = TickBits { of: kept }
+            left.words.reserve(usize.wrap(kept.count_ones()) * 64usize)
+            for i in 0..64usize {
+                if left.has(i) { bits.add_section(i, mut left.words) }
+            }
+            self.tick_bits = some(left)
+        }
+        return self.tick_mask & ~same == 0u64
     }
 
     // Keeps the `TickBits` of the section `i` true of the state just set at `x`, `y`, `z` of it.

@@ -22,7 +22,7 @@ Ways to start one:
 
 SIGTERM, SIGINT and SIGHUP still stop the server.
 
-Hot restarts need Linux or macOS, and are tested on Linux. On Windows, and when the server records its inputs (`record-inputs`), `restart` restarts by transfer instead (below). A player connected through a plugin that translates their protocol version stays connected too if the plugin can take the connection up again. Otherwise they're told to join again.
+Hot restarts need Linux or macOS, and are tested on Linux. On Windows, and when the server records its inputs (`record-inputs`), `restart` stops the server and then starts it again ([Restarts that stop first](#restarts-that-stop-first)). A player connected through a plugin that translates their protocol version stays connected too if the plugin can take the connection up again. Otherwise they're told to join again.
 
 ### What happens
 
@@ -122,6 +122,7 @@ A setting changed before the restart, or a new build, can mean the new process w
 | `max-world-size`, the world border | The world border |
 | `hide-ores`, `hide-ores-decoys`, `hide-ores-raycast`, `hide-ores-extra-blocks` | Their chunks again, nearest first, as much data as when they join. With `hide-ores-decoys` on every hot restart does this, as each process places its own decoys |
 | Tags, recipes and advancements, from data packs or a new build | The tags, the recipes, the recipe book and the advancements |
+| The channels plugins register | The new list |
 | Anything else in game | The tab list, time, weather, spawn point, tick rate, health, experience, effects, attributes, boss bars, commands and inventory are sent again |
 
 These tell clients nothing and apply from the new process's start: `allow-flight`, `allowed-connection-ids`, `broadcast-console-to-ops`, `broadcast-rcon-to-ops`, `chat-spam-threshold-seconds`, `command-spam-threshold-seconds`, `enable-legacy-status`, `enable-status`, `entity-broadcast-range-percentage`, `function-permission-level`, `hide-online-players`, `key-rotation-period-seconds`, `log-ips`, `max-chained-neighbor-updates`, `max-tick-time`, `pause-when-empty-seconds`, `player-idle-timeout`, `rate-limit`, `region-file-compression`, `spawn-protection`, `status-contact-details`, `sync-chunk-writes`, `text-filtering-config`, `text-filtering-version`; the listeners, `enable-query`, `query.port`, `enable-rcon`, `rcon.port`, `rcon.password`, `management-server-*`, `status-heartbeat-interval`; and every setting in calcite.properties that this section's other tables don't name. `crash-guard` and `crash-keep-players` are read only when the process you started starts, so a restart doesn't change them.
@@ -149,12 +150,29 @@ These tell clients nothing and apply from the new process's start: `allow-flight
 | The dimensions, as a data pack that adds or removes one |
 | The registries, as a data pack that changes a painting variant, a biome or a dimension type, or a new build with other registries |
 | The enabled features, as a feature pack |
+| The blocks, items, entities and so on that plugins register, as with a plugin added, removed or updated |
+| A data pack's registry that a plugin sends to clients with its mod |
 | `level-name`, another world |
 | Something the old build told clients that this build doesn't know of |
 
 `level-seed`, `level-type`, `generator-settings`, `generate-structures`, `initial-enabled-packs` and `initial-disabled-packs` are used only when a world is made, so they change nothing for a world that exists. `use-native-transport` and `enable-jmx-monitoring` do nothing in Calcite.
 
 Players are sent away only when the new process can't carry their connections at all: the clients speak a protocol it doesn't (a new game version), it can't read the handoff's format, `restart transfer` asked for it, a world kept by a storage plugin still has a recovery waiting, the server runs on Windows, or it records its inputs (`record-inputs`). The console says which on the restart's lines, and the players are sent back by transfer, or told to join again where `accepts-transfers` is off (below). An older build often can't read what a newer one hands over, so a restart back into one usually sends the players away.
+
+### Restarts that stop first
+
+Sometimes no new process can take over from a server that still runs. `restart` then stops the server as `stop` does, and starts it again once it has let go of its world. An update does the same. This applies:
+
+- on Windows;
+- while the server records its inputs (`record-inputs`);
+- when a storage plugin keeps the server's own world;
+- while the recovery of a world that a plugin made still waits.
+
+Players are sent back by transfer or told to join again, as in [Restarting by transfer](#restarting-by-transfer).
+
+The process you start stays until the last server has stopped, so a container, a service, a hosting panel or a terminal sees no end and starts no second server. If the server is asked to stop meanwhile, by `stop`, Ctrl+C or a signal, it stays stopped. On Linux and macOS the supervisor starts the server again, and with `crash-guard=false` the new program takes the old one's place under the same process ID.
+
+On Windows, the process you start runs the server as a second `calcite.exe` and waits for it, so Task Manager shows two. The first one uses about 5 MB, leaves the console to the server and ends with the server's status, and `--pidFile` gets its process ID. Ending either of them in Task Manager ends the server without saving. With `crash-guard=false` there's only one process. `restart` then stops the server without starting it again, and an update starts the new server as a process of its own.
 
 ### The holder
 
@@ -205,7 +223,7 @@ What happens:
 What it needs:
 
 - `accepts-transfers=true` in server.properties. With it off, the server would refuse players who come back by transfer, so each player is told to join again instead, with `restart-rejoin-message`'s text.
-- Something must already be accepting connections at that address when the transfer goes out. A vanilla client connects once, straight away, and shows "Failed to connect to the server" if nothing answers. A hot restart's new process already holds the listening socket by then. A restart with no new process, such as one where the new process couldn't be started, only transfers players when `restart-transfer-address` names a server that answers. Otherwise it stops the server with the message above, and whatever runs Calcite starts it again: Docker's `restart: unless-stopped`, or a systemd unit with `Restart=always`.
+- Something must already be accepting connections at that address when the transfer goes out. A vanilla client connects once, straight away, and shows "Failed to connect to the server" if nothing answers. A hot restart's new process already holds the listening socket by then. A restart that [stops the server first](#restarts-that-stop-first) only transfers players when `restart-transfer-address` names a server that answers. Otherwise they get the message above.
 
 Who gets the message instead of a transfer:
 
@@ -217,7 +235,7 @@ Who gets the message instead of a transfer:
 
 ### restart-transfer-address
 
-`restart-transfer-address` in calcite.properties is where players are sent instead of the address they connected to, as `host` or `host:port`. The port defaults to 25565, and an IPv6 address goes in brackets: `[2001:db8::1]:25565`. Set it when the server comes back somewhere else, or when the address players type isn't one the server can send them back to. Before sending anyone there, a restart with no new process stops listening and then checks that the address accepts a connection, so an address that points back at this server fails the check instead of answering for a server that's stopping.
+`restart-transfer-address` in calcite.properties is where players are sent instead of the address they connected to, as `host` or `host:port`. The port defaults to 25565, and an IPv6 address goes in brackets: `[2001:db8::1]:25565`. Set it when players should go to another server while this one restarts, such as a lobby, or when the address players type isn't one the server can send them back to. Before sending anyone there, a restart that [stops the server first](#restarts-that-stop-first) stops listening and then checks that the address accepts a connection, so an address that points back at this server fails the check instead of answering for a server that's stopping. The server starts again here whether or not the players went there. To move a server for good, use `stop`.
 
 The server at that address needs the same `calcite-restart.secret` to let players in quietly. Without it they join as anyone does. Keep the two machines' clocks within a few seconds of each other.
 
@@ -322,7 +340,7 @@ Every quarter second, at the end of a tick, the server writes what changed to `r
 - every chunk changed in play: blocks placed or broken, chests and other block entities changed;
 - the entities around each player, those that moved from one chunk to another, and every loaded entity every 10 seconds.
 
-Each write is one batch with a checksum, synced to the disk. Because a player and the chest or the dropped items they handed items to are in the same batch, a crash brings them back together. On a busy server or a slow disk a write can come a few seconds later, as it waits until everything it needs can go in one batch. Every normal save of a player or the world's data goes into the journal before it reaches its file, and each dimension's entity saves are logged to a journal of their own first, so the journal is never older than the world. The world folder itself is written exactly as vanilla writes it. A clean stop removes the journal, and so does a hot restart once its save is on the disk. If anything couldn't be saved, the stop keeps the journal and says so in the log, and the next start recovers from it.
+Each write is one batch with a checksum, synced to the disk. Because a player and the chest or the dropped items they handed items to are in the same batch, a crash brings them back together. On a busy server or a slow disk a write can come a few seconds later, as it waits until everything it needs can go in one batch. Every normal save of a player or the world's data goes into the journal before it reaches its file, and each dimension's entity saves are logged to a journal of their own first, so the journal is never older than the world. The world folder itself is written exactly as vanilla writes it. A clean stop removes the journal, and so does a hot restart once its save is on the disk. If anything couldn't be saved, the stop keeps the journal and says so in the log, and the next start recovers from it. With `sync-chunk-writes=false`, a chunk stays in the journal until the region file it was saved to is on the disk. If the disk can't take that file, the log says so, the journal stays and hot restarts fail until you stop the server and start it again. Check the disk before you do.
 
 The next start, before the world is read, puts the journal back into the world if every batch in it reads back cleanly: the checksums, every file and chunk parsing, each player's file being theirs, each chunk being where it says, this server's data version, and the world's `level.dat` being one the journal saw, so a world restored from a backup isn't written over. A last batch that the crash cut off is left out. If a file can't be read or written, as when the disk is full, another program has the file open on Windows or the server has no permission, the server puts back what it had changed and tries again for five seconds. If another program has the file open on Windows, it tries for a minute, and the log says at once which file it waits for: closing that program is enough. Then it stops, and the journal stays. The log names the file and the reason, and on a full disk says about how many MB are missing. There are two ways to go on. Free some room, or fix what's in the way, and start the server again: everything comes back. Or, if the log says that the world is as it was last saved, move `rescue/<level-name>/` somewhere else and start without the journal: what happened since the last full save is then lost. A file whose name is too long for the disk could never be saved in the world either, so it's left out and named in the log, and everything else comes back. If `level.dat` can never be read again, put an older copy in its place, such as one from a backup. The journal is usually newer than that one, so it is then moved away as below, and what happened since the last save is lost. If anything is wrong with the journal itself, or something doesn't read back as it was written, and no earlier start had begun applying the journal (below), the whole journal is moved to `rescue/<level-name>/refused-<time>/`, an error is logged, and the server starts from the world as it was last saved. Anything it had already changed is put back first. If something can't be put back, as on a full disk, or the start is cut off part way, as by another crash, the journal stays and the next start goes on with it. The server doesn't start until all of it is applied, so if the disk is full, make room on it and start the server again. Leave the rescue folder where it is then: without it the world may be incomplete. Files and region files the journal replaces are copied first to `replaced/` in `rescue/<level-name>/recovering-<id>/`, which becomes `rescue/<level-name>/applied-<time>/` once the recovery is done, and the last 3 applied journals are kept. Chunks come back without their light, which is worked out again as they load. The log says what came back:
 
@@ -418,6 +436,8 @@ It changes nothing and doesn't lock the world. Run it with the server stopped: a
 
 Vanilla ends when it crashes, and whatever started it has to start it again. Calcite starts itself again. With `crash-guard=true`, the default on Linux and macOS, the process you start is a supervisor: it runs the server as a process of its own and starts it again after a crash. It keeps its process ID the whole time, so PID 1 in a container, a systemd service or a terminal goes on waiting on it, and it is the [holder](#the-holder) for hot restarts.
 
+On Windows there's no supervisor. A crash ends the process you started, and whatever started it has to start it again. `crash-guard=true` only has the server start again [after a restart](#restarts-that-stop-first) there.
+
 - **Signals** go through it: SIGTERM, SIGINT and SIGHUP stop the server, SIGUSR2 restarts it, and the supervisor ends with the status the server stopped with.
 - **The console** is the server's, as before. The supervisor writes the server's standard error on to its own, and keeps the last 256 KB of it.
 - **`--pidFile`** gets the supervisor's process ID, since that's the one that stays.
@@ -448,6 +468,7 @@ Some panics fail only the one thing they were in, and the server goes on. That's
 | Encoding packets for a player | That player's connection is closed |
 | Parsing a command | The sender gets "An unexpected error occurred while trying to execute that command" |
 | Lighting chunks | The dimension's light starts again and lights every loaded chunk anew; until then chunks keep the light they had. Chunks saved in between are saved unlit, and are lit again when they next load. |
+| Asking plugins about a hit or a heal during a plugin's [live call](plugins/live-instance.md) | The hit or the heal goes on as if no plugin had been asked |
 
 Each writes a report to `crash-reports/contained-<time>-<where>.txt`, or for a chunk to `debug/`, and logs where it is. More than 20 of them in a minute in one place is a crash, or more than 3 in light. A panic anywhere else is a crash.
 
@@ -517,7 +538,7 @@ In calcite.properties, read when the server starts and again before each start a
 
 | Setting | Default | What it does |
 | --- | --- | --- |
-| `crash-guard` | `true` | `false` runs the server in the process you start, as vanilla does, with no restart after a crash. Read only when the process starts |
+| `crash-guard` | `true` | `false` runs the server in the process you start, as vanilla does, with no restart after a crash. On Windows, `restart` then stops the server without starting it again. Read only when the process starts |
 | `crash-loop-limit` | 3 | How many crashes within `crash-loop-minutes` stop the server being started again, from 1 to 100 |
 | `crash-loop-minutes` | 10 | The minutes those crashes are counted over, from 1 to 1440 |
 | `crash-hang-seconds` | 25 | How long the server may go without a tick while players play before it's killed and started again, from 3 to 600. 0 is off |

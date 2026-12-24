@@ -220,4 +220,6 @@ A conta não muda, e uma camada é removida quando o jogador se desconecta ou o 
 
 `kit.player_head(ctx, player)` retorna uma cabeça de jogador com a skin que os outros veem, como o NBT de uma pilha de itens.
 
+Em uma [instância live](live-instance.md#players) essas chamadas funcionam para todos os jogadores, e `live_player` e outras agem na hora.
+
 Referência (em inglês): [player](../../../../../docs/plugins/api/player.md).

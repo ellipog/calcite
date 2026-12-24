@@ -1,0 +1,416 @@
+/// Checks a live instance's own menus and the calls it gets about players, its entities, what mobs
+/// drop and reloads, and that a call in the middle of a tick sees where players are by then, as the
+/// rest of the tick sees what the call did to them (CAL-2676).
+module test.plugin_live_calls
+
+import protocol.ids.{packet_names}
+import protocol.play.{ON_GROUND, ServerboundAttack, ServerboundClientTickEnd, ServerboundContainerButtonClick, ServerboundContainerClick, ServerboundContainerClose, ServerboundMovePlayerPos, ServerboundPickItemFromEntity, ServerboundPlayerAction, ServerboundPlayerInput}
+import protocol.state.{Bound, State}
+import std.env.{variable}
+import test.support.hostile.{Rig, answer, hex, leave_heard, packet, stopped}
+import test.support.live_probe.{hears, joined, lines, probe, probe_server, step, went}
+import test.support.plugin_fixture.{live_fixture, run_child}
+import world.digging.{ABORT_DESTROY_BLOCK, START_DESTROY_BLOCK, STOP_DESTROY_BLOCK}
+import world.pos.{BlockPos}
+
+const ID: str = "probe"
+
+const IMPORTS: str = "Aabb, AbiError, BlockBox, Entity, EntityInteractCall, LIVE_CALL_ATTACK_BLOCK, LIVE_CALL_BLOCK_MINED, LIVE_CALL_ENTITY_HIT, LIVE_CALL_ENTITY_LOAD, LIVE_CALL_ENTITY_TICK, LIVE_CALL_ENTITY_UNLOAD, LIVE_CALL_LIVING_DROPS, LIVE_CALL_MENU_BUTTON, LIVE_CALL_MENU_CLICK, LIVE_CALL_MENU_CLOSE, LIVE_CALL_PLAYER_JOIN, LIVE_CALL_PLAYER_LEAVE, LIVE_CALL_RELOAD, LIVE_CALL_TICK_END, LIVE_ENTITIES_ITEMS, LIVE_ENTITIES_PLAYERS, LIVE_FIELD_SNEAKING, LIVE_PLACE_SET, LIVE_REMOVE_DISCARD, LIVE_SLOT_ITEM, LIVE_WATCH_TICK, LiveEntityCall, LiveMenuCall, Location, REGISTRY_BLOCK, REGISTRY_ENTITY_TYPE, REGISTRY_ITEM, REGISTRY_MENU"
+
+const CODE: str = #"
+import std.bytes.{u64_le}
+
+
+struct Probe {
+    crate_: u64 = 0
+    pig: u64 = 0
+    // Whom the calls in the middle of a tick are about, and what the next landing on the pad does.
+    mover: u64 = 0
+    pad: i32 = 0
+    // How many more ticks a cow puts them somewhere else in.
+    herds: i32 = 0
+}
+
+fn register(ctx: GlobalCtx) ! AbiError {
+    _ = try ctx.registry_register(REGISTRY_ENTITY_TYPE, "crate", nbt("\{template:'minecraft:interaction',width:1f,height:1f,pick_item:'minecraft:stick'\}"))
+    _ = try ctx.registry_register(REGISTRY_BLOCK, "pad", nbt("\{template:'minecraft:stone',callbacks:['fall_on']\}"))
+}
+
+// Where the player is, whether they're found there, and whether they sneak.
+fn seen(ctx: LiveCtx, who: Player) -> String ! AbiError {
+    let me = try ctx.live_entity(try ctx.player_entity(who))
+    var found = false
+    for e in try ctx.live_entities(World { raw: me.world }, Aabb { min_x: me.x - 0.1, min_y: me.y, min_z: me.z - 0.1, max_x: me.x + 0.1, max_y: me.y + 1.0, max_z: me.z + 0.1 }, LIVE_ENTITIES_PLAYERS) {
+        if e.entity == me.entity { found = true }
+    }
+    return "at {me.x} found {found} sneaks {(try ctx.live_player(who)).flags & 1 != 0}"
+}
+
+fn put(ctx: LiveCtx, who: Player, x: f64) ! AbiError {
+    try ctx.live_entity_place(try ctx.player_entity(who), Location { world: 0, x: x, y: -60.0, z: 8.5, yaw: 0.0f32, pitch: 0.0f32 }, LIVE_PLACE_SET)
+}
+
+// A stack with its length before it.
+fn sized(one: List<u8>) -> List<u8> {
+    var out = List<u8>()
+    put_u32_le(mut out, u32.wrap(one.len()))
+    out.extend(one)
+    return out
+}
+
+impl Probe {
+    fn other(mut self, ctx: LiveCtx, what: u32, input: List<u8>) -> bool ! AbiError {
+        let who = Player { raw: self.mover }
+        if what == LIVE_CALL_MENU_CLICK or what == LIVE_CALL_MENU_BUTTON or what == LIVE_CALL_MENU_CLOSE {
+            let c = LiveMenuCall.read(input, 0)
+            let name = if what == LIVE_CALL_MENU_CLICK { "click" } else if what == LIVE_CALL_MENU_BUTTON { "button" } else { "close" }
+            say(ctx, "{name} window {c.window} slot {c.slot} button {c.button} input {c.input} mode {(try ctx.live_player(Player { raw: c.player })).game_mode}")
+        } else if what == LIVE_CALL_ENTITY_LOAD or what == LIVE_CALL_ENTITY_UNLOAD {
+            let c = LiveEntityCall.read(input, 0)
+            let kind = try ctx.id_resolve(REGISTRY_ENTITY_TYPE, "probe:crate")
+            let there = match ctx.live_entity(Entity { raw: c.entity }) {
+                ok(now) => "at {now.x} keeps {text(try ctx.live_entity_kept(Entity { raw: c.entity }))}",
+                err(_) => String("gone"),
+            }
+            let end = if what == LIVE_CALL_ENTITY_UNLOAD { " for good {u32_le(input, 32)}" } else { "" }
+            say(ctx, "{if what == LIVE_CALL_ENTITY_LOAD { "load" } else { "unload" }} mine {c.entity == self.crate_} kind {c.kind == kind.raw} {there}{end}")
+        } else if what == LIVE_CALL_LIVING_DROPS {
+            let c = LiveEntityCall.read(input, 0)
+            let n = usize(u32_le(input, 32))
+            let damage = String.from_utf8(input[36..36 + n].copy())!
+            var at = 36 + n
+            var stacks = 0
+            while at < input.len() {
+                at += 4 + usize(u32_le(input, at))
+                stacks += 1
+            }
+            say(ctx, "drops of the pig {c.entity == self.pig} by {damage} from {if c.source == 0 { "nobody" } else { "someone" }}, {stacks > 0}")
+            if c.entity == self.pig {
+                var out = List<u8>()
+                out.push(1)
+                out.extend(sized(stack(u32.wrap((try ctx.id_resolve(REGISTRY_ITEM, "stick")).raw), 3, "")))
+                _ = abi.invocation_output(ctx.token, out)
+            }
+        } else if what == LIVE_CALL_BLOCK_MINED {
+            let there = try ctx.block_state_name(u32_le(try ctx.live_blocks_read(World { raw: u64_le(input, 8) }, BlockBox { min_x: 4, min_y: -60, min_z: 3, max_x: 4, max_y: -60, max_z: 3 }), 0))
+            say(ctx, "mined {try ctx.block_state_name(u32_le(input, 28))} at {i32.wrap(u32_le(input, 16))} {i32.wrap(u32_le(input, 20))} {i32.wrap(u32_le(input, 24))} now {there} worn {u32_le(input, 32)} with {shown(input[36..].copy())}")
+        } else if what == LIVE_CALL_ENTITY_HIT {
+            let c = EntityInteractCall.read(input, 0)
+            say(ctx, "hit hand {c.hand} health {(try ctx.live_entity(Entity { raw: c.entity })).health} with {shown(try ctx.live_player_stack(Player { raw: c.player }, 0))}")
+        } else if what == LIVE_CALL_ATTACK_BLOCK {
+            // It keeps a block from one who sneaks.
+            let c = BlockUseCall.read(input, 0)
+            if c.flags & 1 == 0 { return false }
+            say(ctx, "keeps {c.x} {c.y} {c.z}")
+            return true
+        } else if what == LIVE_CALL_RELOAD {
+            say(ctx, "reload")
+        } else if what == 1000 and self.pad != 0 {
+            let n = self.pad
+            self.pad = 0
+            let before = try seen(ctx, who)
+            let me = try ctx.player_entity(who)
+            if n == 7 {
+                try put(ctx, who, 60.5)
+            } else if n <= 9 {
+                try ctx.live_entity_set(me, LIVE_FIELD_SNEAKING, if n == 8 { 1.0 } else { 0.0 })
+            } else {
+                // An invisible one isn't on the others' locator bars.
+                say(ctx, "invisible {n == 12} {try ctx.live_entity_effect(me, "invisibility", if n == 12 { 200 } else { 0 }, 0, 0)}")
+            }
+            say(ctx, "{before}, then {try seen(ctx, who)}")
+        } else if what == LIVE_CALL_ENTITY_TICK and self.herds > 0 {
+            try put(ctx, who, 30.5)
+        } else if what == LIVE_CALL_TICK_END and self.herds > 0 {
+            self.herds -= 1
+            try put(ctx, who, 10.5)
+        } else if what == LIVE_CALL_PLAYER_JOIN or what == LIVE_CALL_PLAYER_LEAVE {
+            let p = try ctx.live_player(Player { raw: u64_le(input, 0) })
+            say(ctx, "{if what == LIVE_CALL_PLAYER_JOIN { "join" } else { "leave" }} mode {p.game_mode}")
+        }
+        return false
+    }
+
+    fn step(mut self, ctx: LiveCtx, n: i32, world: World, player: Player) ! AbiError {
+        let chest = try ctx.id_resolve(REGISTRY_MENU, "generic_9x1")
+        let stick = u32.wrap((try ctx.id_resolve(REGISTRY_ITEM, "stick")).raw)
+        if n == 0 {
+            say(ctx, "window {try ctx.live_menu_open(player, chest, nbt("\{text:'Crate'\}"))}")
+            var stacks = List<u8>()
+            for i in 0..45 { stacks.extend(sized(if i == 3 { stack(stick, 5, "") } else { [] })) }
+            try ctx.live_menu_slots(player, stacks, [])
+            try ctx.live_menu_slot(player, 4, stack(stick, 1, ""))
+            try ctx.live_menu_slot(player, -1, stack(stick, 2, ""))
+            try ctx.live_menu_number(player, 0, 7)
+            if let err(e) = ctx.live_menu_number(player, 0, 40000) { say(ctx, "number: {e.name()}") }
+        } else if n == 1 {
+            say(ctx, "window {try ctx.live_menu_open(player, chest, [])}")
+        } else if n == 2 {
+            try ctx.live_menu_close(player)
+            if let err(e) = ctx.live_menu_close(player) { say(ctx, "again: {e.name()}") }
+        } else if n == 3 {
+            let kind = try ctx.id_resolve(REGISTRY_ENTITY_TYPE, "probe:crate")
+            self.crate_ = (try ctx.live_entity_spawn(world, kind, Location { x: 6.5, y: -60.0, z: 6.5, yaw: 0.0f32, pitch: 0.0f32 }, [])).raw
+            self.pig = (try ctx.live_entity_spawn(world, try ctx.id_resolve(REGISTRY_ENTITY_TYPE, "pig"), Location { x: 30.5, y: -60.0, z: 6.5, yaw: 0.0f32, pitch: 0.0f32 }, nbt("\{NoAI:1b,Silent:1b\}"))).raw
+        } else if n == 4 {
+            say(ctx, "hurt {try ctx.live_entity_hurt(Entity { raw: self.pig }, "generic", 100.0f32, some(Entity { raw: (try ctx.live_player(player)).entity }), none)}")
+        } else if n == 5 {
+            try ctx.live_entity_remove(Entity { raw: self.crate_ }, LIVE_REMOVE_DISCARD)
+        } else if (n >= 7 and n <= 9) or n >= 12 {
+            self.pad = n
+        } else if n == 10 {
+            self.mover = player.raw
+        } else if n == 11 {
+            try ctx.live_entity_watch(try ctx.id_resolve(REGISTRY_ENTITY_TYPE, "cow"), LIVE_WATCH_TICK)
+            self.herds = 10
+        } else if n == 6 {
+            for e in try ctx.live_entities(world, Aabb { min_x: 25.0, min_y: -64.0, min_z: 0.0, max_x: 35.0, max_y: -50.0, max_z: 12.0 }, LIVE_ENTITIES_ITEMS) {
+                say(ctx, "item {(try ctx.live_entity_stack(Entity { raw: e.entity }, LIVE_SLOT_ITEM))[..4] == sized(stack(stick, 1, ""))[4..8]} {shown(try ctx.live_entity_stack(Entity { raw: e.entity }, LIVE_SLOT_ITEM))}")
+            }
+        }
+    }
+}
+"#
+
+// The player `client` starts to break the block at 4 -60 3.
+fn dug(rig: mut Rig, client: usize) -> List<String> {
+    rig.send(client, packet(ServerboundPlayerAction { action: 0, pos: BlockPos { x: 4, y: -60, z: 3 }, direction: 1u8, sequence: 90 }, State.Play))
+    rig.tick_n(1)
+    return lines(mut rig)
+}
+
+// The player `client` begins, gives up or ends a dig of the block at 4 -60 3.
+fn digs(rig: mut Rig, client: usize, action: i32) {
+    rig.send(client, packet(ServerboundPlayerAction { action: action, pos: BlockPos { x: 4, y: -60, z: 3 }, direction: 1u8, sequence: 91 }, State.Play))
+}
+
+fn sneaks(rig: mut Rig, client: usize, on: bool) {
+    rig.send(client, packet(ServerboundPlayerInput { flags: if on { 32u8 } else { 0u8 } }, State.Play))
+}
+
+// What came of a dig the plugin handled: what it said, whether the sign is still there, and whether
+// the client, which may have broken it, was sent it and what it says.
+fn kept(rig: mut Rig, client: usize) -> String {
+    let there = answer(mut rig, "execute if block 4 -60 3 oak_sign").contains("passed")
+    let heard = hears(mut rig, client)
+    return "{lines(mut rig)} there {there} sent {heard.contains("block_update")} {heard.contains("block_entity_data")}"
+}
+
+fn clicked(rig: mut Rig, client: usize, window: i32) {
+    rig.send(client, packet(ServerboundContainerClick { container_id: window, state_id: 0, slot: 3, button: 1, input: 0, rest: [0u8, 0u8] }, State.Play))
+    rig.send(client, packet(ServerboundContainerButtonClick { container_id: window, button_id: 12 }, State.Play))
+    rig.tick_n(1)
+}
+
+fn placed(rig: mut Rig, client: usize, x: f64, z: f64) {
+    let name = rig.clients[client].name.copy()
+    rig.console("tp {name} {x} -60 {z}")
+    rig.accept_pending(client)
+}
+
+fn move_to(rig: mut Rig, client: usize, x: f64, up: f64, z: f64) {
+    rig.send(client, packet(ServerboundMovePlayerPos { x: x, y: -60.0 + up, z: z, flags: if up == 0.0 { ON_GROUND } else { 0 } }, State.Play))
+    rig.send(client, packet(ServerboundClientTickEnd {}, State.Play))
+}
+
+// Steve moves, Ann lands on the pad, whose call does something to Steve, and Bob moves, one right
+// after another in a tick, for each thing the pad does: what the calls said, and what each heard of
+// where the others are. With `quick`, by the server's quick ways, which keep things from one move to
+// the next.
+fn walks(rig: mut Rig, who: List<usize>, quick: bool) -> (List<String>, List<String>) {
+    rig.server.waypoint_fast_enabled = quick
+    let names = packet_names(State.Play, Bound.Clientbound)
+    placed(mut rig, who[0], 10.5, 8.5)
+    placed(mut rig, who[1], 4.5, 3.5)
+    placed(mut rig, who[2], 12.5, 12.5)
+    rig.tick_n(20)
+    var said = List<String>()
+    var told = List<String>()
+    for c in who { rig.clients[c].play_bytes = some(List<(i32, List<u8>)>()) }
+    var x = 10.5
+    var i = 0
+    for n in [7, 8, 9, 12, 13] {
+        _ = step(mut rig, who[1], n)
+        for up in [0.4, 0.2] {
+            move_to(mut rig, who[1], 4.5, up, 3.5)
+            rig.tick_n(1)
+        }
+        move_to(mut rig, who[0], x + 1.0, 0.0, 8.5)
+        move_to(mut rig, who[1], 4.5, 0.0, 3.5)
+        move_to(mut rig, who[2], 13.5 + f64(i), 0.0, 12.5)
+        rig.tick_n(1)
+        said.extend(lines(mut rig))
+        x = if n == 7 { 60.5 } else { x + 1.0 }
+        i += 1
+        rig.tick_n(3)
+    }
+    for c in who {
+        for (id, body) in rig.clients[c].play_bytes.replace(List<(i32, List<u8>)>()) ?? List<(i32, List<u8>)>() {
+            if names[usize.wrap(id)] == "waypoint" { told.push("{rig.clients[c].name} {hex(body)}") }
+        }
+        rig.clients[c].play_bytes = none
+    }
+    return (said, told)
+}
+
+pub fn main() {
+    if variable("CALCITE_LIVE_CALLS") == none {
+        let built = live_fixture("calls", ID, probe(IMPORTS, CODE), "\"live\", \"registries\", \"modded_clients\"") else return
+        run_child("plugin_live_calls", "CALCITE_LIVE_CALLS", built)
+        println("ok")
+        return
+    }
+    var rig = probe_server(variable("CALCITE_LIVE_CALLS")!, ID)
+    var got = List<String>()
+    got.push("start {lines(mut rig)}")
+    let steve = rig.join(String("Steve"))
+    got.push("join {lines(mut rig)}")
+    let alex = joined(mut rig, "Alex")
+    rig.clients[alex].listening = true
+    got.push("open {step(mut rig, alex, 0)} {hears(mut rig, alex)}")
+    clicked(mut rig, alex, 1)
+    got.push("click {lines(mut rig)}")
+    clicked(mut rig, alex, 2)
+    got.push("another window {lines(mut rig)}")
+    got.push("untitled {step(mut rig, alex, 1)} {hears(mut rig, alex)}")
+    rig.send(alex, packet(ServerboundContainerClose { container_id: 2 }, State.Play))
+    rig.tick_n(1)
+    got.push("close {lines(mut rig)} {hears(mut rig, alex)}")
+    got.push("open {step(mut rig, alex, 0)}")
+    got.push("shut {step(mut rig, alex, 2)} {hears(mut rig, alex)}")
+    got.push("spawn {step(mut rig, alex, 3)}")
+    // The pig comes before it.
+    let box_id = rig.clients[alex].seen[rig.clients[alex].seen.len() - 1]
+    _ = hears(mut rig, alex)
+    rig.send(alex, packet(ServerboundPickItemFromEntity { entity_id: box_id, include_data: false }, State.Play))
+    rig.tick_n(1)
+    got.push("picked {hears(mut rig, alex)}")
+    got.push("kill {step(mut rig, alex, 4)}")
+    got.push("dropped {step(mut rig, alex, 6)}")
+    got.push("remove {step(mut rig, alex, 5)}")
+    rig.console(String("summon probe:crate 20 -60 20 \{Box:\{a:1\},NoGravity:1b\}"))
+    rig.tick_n(1)
+    got.push("summon {lines(mut rig)}")
+    rig.console(String("summon cow 20 -60 24 \{NoAI:1b,Silent:1b\}"))
+    rig.console(String("kill @e[type=cow]"))
+    rig.tick_n(1)
+    got.push("cow {lines(mut rig)}")
+    rig.console(String("reload"))
+    rig.tick_n(3)
+    got.push("reload {lines(mut rig)}")
+    // A block broken in creative and then with a shovel, and a hit with that.
+    rig.console(String("setblock 4 -60 3 dirt"))
+    got.push("creative {dug(mut rig, alex)}")
+    rig.console(String("setblock 4 -60 3 dirt"))
+    rig.console(String("item replace entity Alex hotbar.0 with diamond_shovel[enchantments=\{efficiency:5\}]"))
+    rig.console(String("summon pig 3 -60 4 \{NoAI:1b,Silent:1b,Health:5f\}"))
+    rig.console(String("gamemode survival Alex"))
+    rig.tick_n(3)
+    let pig = rig.clients[alex].seen[rig.clients[alex].seen.len() - 1]
+    got.push("survival {dug(mut rig, alex)}")
+    rig.tick_n(20)
+    rig.send(alex, packet(ServerboundAttack { entity_id: pig }, State.Play))
+    rig.tick_n(1)
+    got.push("attack {lines(mut rig)}")
+    // A dig given up and begun again, which the plugin handles only now, isn't over with the time of
+    // the one before it, and one still to end by itself doesn't.
+    rig.console(String("setblock 4 -60 3 oak_sign\{front_text:\{messages:['a','','','']\}\}"))
+    rig.tick_n(1)
+    for late in [false, true] {
+        _ = hears(mut rig, alex)
+        digs(mut rig, alex, START_DESTROY_BLOCK)
+        digs(mut rig, alex, if late { STOP_DESTROY_BLOCK } else { ABORT_DESTROY_BLOCK })
+        rig.tick_n(if late { 2 } else { 25 })
+        sneaks(mut rig, alex, true)
+        digs(mut rig, alex, START_DESTROY_BLOCK)
+        if not late { digs(mut rig, alex, STOP_DESTROY_BLOCK) }
+        rig.tick_n(40)
+        got.push("{if late { "late" } else { "again" }} {kept(mut rig, alex)}")
+        sneaks(mut rig, alex, false)
+        rig.tick_n(1)
+    }
+    rig.console(String("gamemode creative Alex"))
+    sneaks(mut rig, alex, true)
+    rig.tick_n(1)
+    _ = hears(mut rig, alex)
+    digs(mut rig, alex, START_DESTROY_BLOCK)
+    rig.tick_n(2)
+    got.push("at once {kept(mut rig, alex)}")
+    sneaks(mut rig, alex, false)
+    // A restart that keeps them connected closes a menu of the plugin's on their screen too.
+    got.push("open {step(mut rig, alex, 1)}")
+    _ = hears(mut rig, alex)
+    rig.server.close_screens_for_restart()
+    rig.tick_n(1)
+    got.push("restart {lines(mut rig)} closed {hears(mut rig, alex).contains("container_close")}")
+    got.push("open {step(mut rig, alex, 0)}")
+    rig.console(String("kill Alex"))
+    rig.tick_n(2)
+    let heard = hears(mut rig, alex)
+    got.push("die {lines(mut rig)} closed {heard.contains("player_combat_kill") and heard.contains("container_close")}")
+    _ = leave_heard(mut rig, steve, alex)
+    got.push("leave {lines(mut rig)}")
+
+    // Calls in the middle of a tick's moves, by the quick ways and with every pair looked at.
+    let ann = joined(mut rig, "Ann")
+    let bob = joined(mut rig, "Bob")
+    rig.console("op Steve")
+    for name in ["Steve", "Ann", "Bob"] { rig.console("gamemode creative {name}") }
+    rig.console("setblock 4 -61 3 probe:pad")
+    placed(mut rig, steve, 2.5, 3.5)
+    _ = step(mut rig, steve, 10)
+    let (said, told) = walks(mut rig, [steve, ann, bob], true)
+    got.push("walks {said}")
+    let (again, every) = walks(mut rig, [steve, ann, bob], false)
+    got.push("the same {again == said} {told == every} {told.len()}")
+
+    // A cow's tick that puts him by an orb, whose turn comes later in the tick and which goes to a
+    // player near it. The tick's end puts him back.
+    placed(mut rig, steve, 10.5, 8.5)
+    placed(mut rig, ann, 2.5, 3.5)
+    placed(mut rig, bob, 2.5, 5.5)
+    rig.console("summon cow 5 -60 20 \{NoAI:1b,Silent:1b\}")
+    rig.console("summon experience_orb 34.5 -60 8.5 \{Value:1s,Tags:['one']\}")
+    rig.tick_n(10)
+    let at = "data get entity @e[tag=one,limit=1] Pos[0]"
+    got.push("orb stays {answer(mut rig, at).contains(": 34.5d")}")
+    got.push("herded {step(mut rig, ann, 11)}")
+    rig.tick_n(15)
+    got.push("orb goes to him {answer(mut rig, at).contains(": 33.")} {lines(mut rig)}")
+    stopped(mut rig)
+    went(got, [
+        "start []",
+        "join [join mode 0]",
+        "open [window 1, number: bad_argument] [open_screen, container_set_content, container_set_slot, set_cursor_item, container_set_data, block_update, block_update]",
+        "click [click window 1 slot 3 button 1 input 0 mode 1, button window 1 slot 12 button 0 input 0 mode 1]",
+        "another window []",
+        "untitled [window 2, close window 1 slot 0 button 0 input 0 mode 1] [container_close, block_update, block_update]",
+        "close [close window 2 slot 0 button 0 input 0 mode 1] []",
+        "open [window 3, number: bad_argument]",
+        "shut [again: not_found] [open_screen, container_set_content, container_set_slot, set_cursor_item, container_set_data, block_update, block_update, container_close, container_set_content, block_update, block_update]",
+        "spawn [load mine true kind true at 6.5 keeps nothing]",
+        "picked [set_held_slot, recipe_book_add, recipe_book_add, recipe_book_add, recipe_book_add, recipe_book_add, recipe_book_add, recipe_book_add, recipe_book_add, container_set_slot, update_advancements]",
+        "kill [hurt true, drops of the pig true by minecraft:generic from someone, true]",
+        "dropped [item true 1083 x3]",
+        "remove [unload mine true kind true gone for good 1]",
+        "summon [load mine false kind true at 20.5 keeps \{Box:\{a:1\}\}]",
+        "cow [drops of the pig false by minecraft:generic_kill from nobody, true]",
+        "reload [reload]",
+        "creative [mined minecraft:dirt at 4 -60 3 now minecraft:air worn 0 with 1083 x1]",
+        "survival [mined minecraft:dirt at 4 -60 3 now minecraft:air worn 1 with 1074 x1 \{\"minecraft:damage\":1,\"minecraft:enchantments\":\{\"minecraft:efficiency\":5\}\}]",
+        "attack [drops of the pig false by minecraft:player_attack from someone, true, hit hand 0 health 0.0 with 1074 x1 \{\"minecraft:damage\":1,\"minecraft:enchantments\":\{\"minecraft:efficiency\":5\}\}]",
+        "again [keeps 4 -60 3] there true sent true true",
+        "late [keeps 4 -60 3] there true sent true true",
+        "at once [keeps 4 -60 3] there true sent true true",
+        "open [window 4]",
+        "restart [close window 4 slot 0 button 0 input 0 mode 1] closed true",
+        "open [window 5, number: bad_argument]",
+        "die [close window 5 slot 0 button 0 input 0 mode 1] closed true",
+        "leave [leave mode 1]",
+        "walks [at 11.5 found true sneaks false, then at 60.5 found true sneaks false, at 61.5 found true sneaks false, then at 61.5 found true sneaks true, at 62.5 found true sneaks true, then at 62.5 found true sneaks false, invisible true true, at 63.5 found true sneaks false, then at 63.5 found true sneaks false, invisible false true, at 64.5 found true sneaks false, then at 64.5 found true sneaks false]",
+        "the same true true 22",
+        "orb stays true",
+        "herded []",
+        "orb goes to him true []",
+    ])
+}

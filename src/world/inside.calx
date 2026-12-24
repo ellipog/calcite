@@ -11,13 +11,14 @@ module world.inside
 
 import java.long_set.{LongOpenHashSet}
 import nbt.tag.{Tag}
+import world.callbacks.{BLOCK_INSIDE}
 import world.event_source.{EventSource}
 import world.collision.{Aabb, CollisionBlocks}
 import world.currents.{height}
 import world.flowing.{liquid_of}
 import world.pos.{BlockPos}
 import world.sources.{arrows_press}
-import worldgen.facts.{EMPTY_FLUID, Facts, LAVA_FLUID}
+import worldgen.facts.{EMPTY_FLUID, Facts, LAVA_FLUID, WATER_FLUID}
 
 /// A move an entity made in its tick, `Entity.Movement`: from where to where, and the move it was
 /// asked to make, which says the order the axes are gone along in, where there was one.
@@ -25,6 +26,16 @@ pub struct Movement {
     pub from: (f64, f64, f64)
     pub to: (f64, f64, f64)
     pub asked: (f64, f64, f64)? = none
+}
+
+/// How far `moves` took it up, less how far down, added move by move as 26.4's
+/// `applyEffectsFromBlocks` adds them for its fall (CAL-3046).
+pub fn risen(moves: List<Movement>) -> f64 {
+    var y = 0.0
+    for mv in moves {
+        y = y + (mv.to.1 - mv.from.1)
+    }
+    return y
 }
 
 /// A block a move went into: where it is, its state, the step of the move it was met at, whether
@@ -146,7 +157,7 @@ impl InsideFacts {
         for s in 0u32..f.codec.total() {
             let b = usize(f.block(s))
             let none_kind = b >= kinds.len() or kinds[b] == KIND_NONE
-            plain.push(f.is_air(s) or (none_kind and f.fluid(s) == EMPTY_FLUID))
+            plain.push(f.is_air(s) or (none_kind and f.fluid(s) == EMPTY_FLUID and not f.calls_back(s, BLOCK_INSIDE)))
         }
         return InsideFacts { kinds: Shared(kinds), plain: Shared(plain) }
     }
@@ -1248,6 +1259,8 @@ pub struct Collector {
     around: List<(i32, bool, BlockEffect)> = List<(i32, bool, BlockEffect)>()
     pub effects: List<BlockEffect> = List<BlockEffect>()
     last_step: i32 = -1
+    /// The plugins' blocks it went into that handle `entityInside`, in order (CAL-2676).
+    pub asks: List<Inside> = List<Inside>()
 }
 
 impl Collector {
@@ -1307,6 +1320,18 @@ impl Collector {
 pub interface Rain {
     /// `isRainingAt`: raining, the block open to the sky, and its biome rainy there.
     fn rains_on(self, x: i32, y: i32, z: i32) -> bool
+    /// Whether it's raining in the level at all, `isRaining`. Where it isn't, `rains_on` is false
+    /// everywhere and asks the chunk cache for nothing. True where a level can't tell.
+    fn rains_at_all(self) -> bool {
+        return true
+    }
+    /// Asks the chunk cache for what `isInRain` reads of something at the block x, y, z with its box's
+    /// top in the block `top`, for something the rain changes nothing of (CAL-3053).
+    fn ask_rain(self, x: i32, y: i32, z: i32, top: i32) {
+        if not self.rains_on(x, y, z) {
+            _ = self.rains_on(x, top, z)
+        }
+    }
     /// `precipitationAt` not `NONE` (CAL-488): raining, the block open to the sky, and its biome
     /// with precipitation, rain or snow, there.
     fn precipitates_on(self, x: i32, y: i32, z: i32) -> bool
@@ -1537,8 +1562,9 @@ pub enum Acted {
     Event(i8)
     /// Its game event, at where it was, of the block state where it's a block's, made by the
     /// source it gives, `level.gameEvent`, as a projectile lent out of its level's entities gives
-    /// itself or its owner (CAL-275, CAL-710).
-    GameEventBy((String, (f64, f64, f64), u32?, EventSource))
+    /// itself or its owner (CAL-275, CAL-710); and whether it asked for the chunks it reaches as it
+    /// was made, `Body.ask_event`, so posting it asks for none (CAL-3053).
+    GameEventBy((String, (f64, f64, f64), u32?, EventSource, bool))
     /// Its game event made by what steers it, `getControllingPassenger`, as a boat's splash over a
     /// bubble column is (CAL-424).
     GameEventByRider((String, (f64, f64, f64)))
@@ -1609,6 +1635,9 @@ pub enum Acted {
     /// Powder snow it moved in, at its place across and the snow's top, where a snowflake may
     /// come, drawn from its level's random (D698).
     Snow((f64, f64, f64))
+    /// Farmland it landed on from so far up, `FarmlandBlock.fallOn`, which draws from its level's
+    /// random and does nothing more to it, as only what's alive tramples it (CAL-3046).
+    FarmlandFall(f64)
     /// Powder snow at a place it burnt in, which its level melts where it may (D698).
     Melted((i32, i32, i32))
     /// Blocks its walk met, as its level sends the debug view `entity_block_intersections` them,
@@ -1663,6 +1692,7 @@ pub enum Acted {
 /// frogspawn a falling block breaks, `Frogspawn`, and eyeblossoms that poison bees, `Eyeblossom`,
 /// are their callers' to do as their kinds have it (CAL-503).
 pub fn touch_block(f: Facts, i: Inside, c: mut Collector, alive: bool, item: bool, on_ground: bool, y: f64) -> Touched {
+    if f.calls_back(i.state, BLOCK_INSIDE) { c.asks.push(i) }
     let block = f.block(i.state)
     let name = f.codec.blocks.name(block)
     if f.is_a_str(block, "BaseFireBlock") {
@@ -1767,6 +1797,7 @@ pub fn touch_block(f: Facts, i: Inside, c: mut Collector, alive: bool, item: boo
 }
 
 pub fn touch_block_with(f: Facts, facts: InsideFacts, i: Inside, c: mut Collector, alive: bool, item: bool, on_ground: bool, y: f64) -> Touched {
+    if f.calls_back(i.state, BLOCK_INSIDE) { c.asks.push(i) }
     let kind = facts.kind(f.block(i.state))
     if kind == KIND_NONE {
         return Touched.Nothing
@@ -1880,12 +1911,13 @@ pub fn bubble_open_above<B: CollisionBlocks>(f: Facts, blocks: B, x: i32, y: i32
 }
 
 /// What the fluid of the block `i` an entity went into does to it, `FluidState.entityInside`,
-/// gathered in `c` (D434): water puts it out, lava as `lava_effects` has it.
+/// gathered in `c` (D434): water puts it out, lava as `lava_effects` has it, and a plugin's fluid
+/// does nothing.
 pub fn fluid_effects(f: Facts, i: Inside, c: mut Collector) {
     let l = liquid_of(f, i.state)
     if l.fluid == LAVA_FLUID {
         lava_effects(mut c)
-    } else if l.fluid != EMPTY_FLUID {
+    } else if l.fluid == WATER_FLUID {
         c.apply(EXTINGUISH)
     }
 }

@@ -5,7 +5,7 @@ description: Hitta och skapa världar, ändra deras gränser och regler, läsa o
 
 # Världar och block
 
-En plugin namnger en värld med ett `World`-handtag, ett per inläst dimension. Blockanrop tar en värld och en `BlockPos` i den anropande regionen, och block är blocktillstånds-id:n vid körning, som i [Världsgenerering](worldgen.md).
+En plugin namnger en värld med ett `World`-handtag, ett per inläst dimension. Blockanrop tar en värld och en `BlockPos` i den anropande regionen, och block är blocktillstånds-id:n vid körning, som i [Världsgenerering](worldgen.md). För maskiner vars ändringar beror på varandra inom en tick kan en native plugin ha en [liveinstans](live-instance.md), som ändrar block i vilken värld som helst direkt.
 
 ```calx
 import calcite.{AbiError, RegionCtx}
@@ -48,7 +48,7 @@ Varje anrop ställer bara arbetet i kö, och det görs utanför ticken. Behåll 
 
 | Anrop | Gör | Misslyckas med |
 | --- | --- | --- |
-| `world_create(name, settings)` | Skapar en värld i pluginens namnrymd, eller öppnar den som redan är sparad under det namnet. Returnerar ett handtag som börjar som väntande. | `denied` för en annan plugins namnrymd. `bad_argument` för ett namn över 255 byte eller ett som inte kan vara en mapp, eller inställningar där en nyckel saknas eller har fel typ. `conflict` för en värld som är inläst eller på väg. `unsupported` för en `source` med en annan `storage`. `wrong_phase` under laddningen eller i ett tjänsteanrop. |
+| `world_create(name, settings)` | Skapar en värld i pluginens namnrymd, eller öppnar den som redan är sparad under det namnet. Returnerar ett handtag som börjar som väntande. | `denied` för en annan plugins namnrymd. `bad_argument` för ett namn över 255 byte eller ett som inte kan vara en mapp, eller inställningar där en nyckel saknas eller har fel typ. `conflict` för en värld som är inläst eller på väg. `unsupported` för en `source` med en annan `storage`. `wrong_phase` under laddningen, i ett tjänsteanrop eller i en händelsehanterare som körs under ett [liveanrop](live-instance.md). |
 | `world_open_state(world)` | `WORLD_OPEN_STATE_PENDING`, `WORLD_OPEN_STATE_READY` eller `WORLD_OPEN_STATE_FAILED`, som det var vid den senaste tickgränsen. Orsaken till ett misslyckande står i serverloggen. En värld som inte är klar går inte att hitta via namn. | `stale_handle` för ett handtag som inte är ett av de här eller en värld som är borta. |
 | `world_unload(world, save)` | Sparar och laddar ur en värld som pluginen har skapat. `save` måste vara true. Det misslyckas med `pending` tills det är klart: anropa det igen i senare tickar. | `conflict` medan en spelare är i världen eller den fortfarande läser in eller sparar chunkar. Ingen flyttas, så teleportera ut dem och anropa det igen. `bad_argument` när `save` är false. `denied` för en annan plugins värld. `io_error` när den inte kunde sparas. |
 | `world_snapshot(world)` | Sparar och laddar ur världen, och behåller sedan en kopia av den i stället för den förra. | Som `world_unload`, och se nedan. |
@@ -130,9 +130,17 @@ För att klona en mall, sätt `world-templates` i `calcite.properties` till en k
 
 ### Ögonblicksbilder, återställning och borttagning {#snapshots-rollback-and-deletion}
 
-`world_snapshot`, `world_rollback` och `world_delete` fungerar bara med `rescue-journal=false` i `calcite.properties`. Standardvärdet är `true`, och då misslyckas de med `unsupported`, som de gör för en värld i en plugins lagring. Världen måste vara en som servern har skapat, ny eller från en mall: en mapp som fanns där innan misslyckas med `conflict`. Detsamma gäller en bebodd eller upptagen värld, eller en där en annan av de här åtgärderna eller en urladdning väntar.
+`world_snapshot`, `world_rollback` och `world_delete` misslyckas med `unsupported` för en värld i en plugins lagring. Världen måste vara en som servern har skapat, ny eller från en mall: en mapp som fanns där innan misslyckas med `conflict`. Detsamma gäller en bebodd eller upptagen värld, eller en där en annan av de här åtgärderna eller en urladdning väntar.
 
 Vart och ett misslyckas med `pending` tills det är klart, så gör samma anrop igen i senare tickar. Efteråt går handtaget inte att använda längre. Öppna världen igen via namn med `world_create` för att få ett nytt.
+
+Vid `io_error` går inget förlorat. En värld som inte kunde sparas är fortfarande öppen. En värld vars filer inte kunde ändras är som den var, men stängd, så öppna den via namn för att fortsätta använda den. Orsaken står i serverloggen. Så länge servern inte kan skriva något den har sparat tidigare, till exempel när disken är full, ger de här anropen `io_error`, tills den kan det. Det gör de också så länge en [lagringsplugin](../../../../../docs/plugins/STORAGE.md) nekar en sparning, tills den tar emot den.
+
+De är säkra att använda med `rescue-journal=true`, som är standard. Innan en värld tas bort eller återställs rensas det journalen har om den, så en senare krasch kan inte få tillbaka världen eller lägga in nyare chunkar i den. En krasch innan världens filer har ändrats lämnar världen som den var när den stängdes. Om servern inte har kunnat ta bort en äldre journalfil misslyckas `world_delete` och `world_rollback` med `conflict` och lämnar världen öppen. Vid nästa fullständiga sparning försöker servern ta bort filen igen.
+
+För att göra det skriver servern om journalen utan den världen, utanför ticken. På maskinen där det mättes tog det upp till en kvarts sekund för en journal på 32 MiB, ungefär en sekund för 256 MiB, storleken då dess filer slås ihop som standard, och två till tre sekunder för 500 MiB, ungefär det mesta den innehåller. När processorn och disken är upptagna kan det ta flera gånger så lång tid. Tills det är klart får ticken vänta om en annan värld laddas ur eller om något av de här anropen görs för den. Om du ska rensa flera världar, vänta tills en är klar innan du börjar med nästa.
+
+En plugins egna [sparade poster](data-and-config.md) tas varken bort eller återställs med världen. Posterna för världen och dess chunkar behålls under världens namn, så en ny värld med samma namn får dem. Ta bort dem du inte vill ha innan du tar bort världen, eller när den nya är öppen.
 
 ### Lagring {#storage}
 

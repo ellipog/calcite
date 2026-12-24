@@ -1,0 +1,165 @@
+/// Checks what a plugin's feature type is given to place with (CAL-2676): its draws are the placer's
+/// own, it reads heights and states where a feature may write and nowhere else, it puts whole boxes
+/// down or none of them, and vanilla's types never ask for it.
+module test.custom_features
+
+import random.any.{AnyRandom}
+import random.legacy.{LegacyRandom}
+
+import random.worldgen.{WorldgenRandom}
+import random.xoroshiro.{XoroshiroRandom}
+import std.bytes.{put_u32_le, u32_le}
+import test.support.hostile.{load_vanilla_data}
+import world.chunk.{BlockStates, OCEAN_FLOOR, WORLD_SURFACE}
+import worldgen.biome_manager.{Zoom}
+import worldgen.custom_features.{FeatureHook, FeatureProvider, NOT_THERE, site_at}
+import worldgen.facts.{Facts}
+import worldgen.features.{is_feature_type}
+import worldgen.region.{Region, RegionChunk}
+import worldgen.terrain.{Filled}
+
+const HEIGHT: i32 = 64
+const SEED: i64 = 77
+const PILLAR: str = "\{\"type\":\"probe:pillar\",\"height\":3\}"
+
+fn facts_of_vanilla() -> Facts {
+    let v = load_vanilla_data()
+    let r = v.registries.copy()
+    let bi = r.value.find_builtin(String("block"))!
+    let fi = r.value.find_builtin(String("fluid"))!
+    return Facts.new(r.value.builtin[bi].copy(), r.value.builtin[fi].copy(), BlockStates.new([1], [1], 1))!
+}
+
+fn stone_of(f: Facts) -> u32 {
+    return f.default_state(f.named_block(String("stone"))!)
+}
+
+// Nine chunks from chunk -1 to 1 on each axis, a stone at 4, 10, 4 of each.
+fn region(f: Facts) -> Region {
+    var chunks = List<RegionChunk>()
+    var biomes = List<Shared<List<i32>>>()
+    for _ in 0..9 {
+        var marked = List<List<u16>>()
+        for _ in 0..HEIGHT / 16 { marked.push(List<u16>()) }
+        var filled = Filled { min_y: 0, height: HEIGHT, states: [u16.wrap(f.ids.air_state); usize.wrap(HEIGHT * 256)], ocean_floor: [0; 256], world_surface: [0; 256], marked: marked }
+        filled.set_state(10 << 8 | 4 << 4 | 4, stone_of(f))
+        chunks.push(RegionChunk.of(f, filled))
+        biomes.push(Shared([0; usize.wrap(HEIGHT * 4)]))
+    }
+    let zoom = Zoom { chunk_x: 0, chunk_z: 0, min_y: 0, height: HEIGHT, seed: 1, chunks: biomes }
+    return Region.around(0, 0, chunks, zoom, 1, 63, AnyRandom.Legacy(LegacyRandom.new(1)))
+}
+
+fn rows(all: List<(i32, i32, i32, u32)>) -> List<u8> {
+    var out = List<u8>()
+    for (x, y, z, state) in all {
+        for n in [x, y, z] { put_u32_le(mut out, u32.wrap(n)) }
+        put_u32_le(mut out, state)
+    }
+    return out
+}
+
+// What a plugin would be, its answers checked where it's called.
+struct Probe {
+    stone: u32
+    states: u32
+}
+
+impl FeatureProvider for Probe {
+    fn has(self, kind: String) -> bool {
+        return kind == "probe:pillar"
+    }
+
+    fn place(self, kind: String, input: List<u8>, site: u64) -> bool {
+        let s = unsafe { site_at(site) }
+        if kind == "probe:draws" {
+            var twin = LegacyRandom.new(SEED)
+            for bits in [1u32, 5, 24, 31, 32] {
+                let (drew, meant) = (s.next(bits), twin.next(i32.wrap(bits)))
+                assert(drew == meant, "{bits} bits: {drew}, not {meant}")
+            }
+            return false
+        }
+        if kind == "probe:worldgen_draws" {
+            var twin = WorldgenRandom.new(XoroshiroRandom.new(SEED))
+            for bits in [1u32, 5, 24, 31, 32] {
+                let (drew, meant) = (s.next(bits), twin.next(i32.wrap(bits)))
+                assert(drew == meant, "{bits} bits of a worldgen random: {drew}, not {meant}")
+            }
+            return false
+        }
+        var numbers = List<i32>()
+        for i in 0usize..6 { numbers.push(i32.wrap(u32_le(input, i * 4))) }
+        assert(numbers == [0, 4, 11, 4, 0, HEIGHT], "the input is {numbers}")
+        let json = String.from_utf8(input[24..].copy())!
+        assert(json == PILLAR, "the JSON is {json}")
+
+        // Heights where a feature writes, none past the chunks round it or of a kind there isn't.
+        assert(s.height(u32.wrap(WORLD_SURFACE), 4, 4) == some(11), "the surface")
+        assert(s.height(u32.wrap(OCEAN_FLOOR), 5, 4) == some(0), "beside it")
+        assert(s.height(u32.wrap(OCEAN_FLOOR), -12, 20) == some(11), "the chunks round it")
+        assert(s.height(u32.wrap(OCEAN_FLOOR), 64, 4) == none, "too far")
+        assert(s.height(6, 4, 4) == none, "no such heightmap")
+
+        // Boxes by Y, then Z, then X.
+        let box = s.states(3, 9, 4, 5, 10, 4)!
+        assert(box.len() == 24, "{box.len()} bytes")
+        for i in 0usize..6 {
+            let state = u32_le(box, i * 4)
+            assert((state == self.stone) == (i == 4), "state {i} is {state}")
+        }
+        assert(u32_le(s.states(4, -1, 4, 4, -1, 4)!, 0) == NOT_THERE, "below the world")
+        assert(u32_le(s.states(40, 5, 4, 40, 5, 4)!, 0) == NOT_THERE, "past where it writes")
+        assert(s.states(5, 5, 5, 4, 5, 5) == none, "a box inside out")
+        assert(s.states(0, 0, 0, 33, 0, 0) == none, "a box 34 across")
+        assert(s.states(0, 0, 0, 32, 0, 0) != none, "a box 33 across")
+
+        // One that can't be put keeps the rest from being put.
+        assert(s.put(rows([(4, 11, 4, self.stone), (40, 11, 4, self.stone)])) == 2, "too far to write")
+        assert(s.put(rows([(4, 11, 4, self.stone), (4, HEIGHT, 4, self.stone)])) == 2, "above the world")
+        assert(s.put(rows([(4, 11, 4, self.stone), (4, 12, 4, self.states)])) == 1, "no such state")
+        assert(s.put([1, 2, 3]) == 1, "not whole rows")
+        assert(u32_le(s.states(4, 11, 4, 4, 11, 4)!, 0) != self.stone, "one of a refused lot was put")
+        assert(s.put([]) == 0, "none at all")
+        assert(s.put(rows([(4, 11, 4, self.stone), (-16, 0, 31, self.stone)])) == 0, "two of them")
+        assert(u32_le(s.states(-16, 0, 31, -16, 0, 31)!, 0) == self.stone, "what it put, read again")
+        return true
+    }
+}
+
+fn draws_are_the_placers() {
+    let f = facts_of_vanilla()
+    var r = region(f)
+    let hook = FeatureHook.new(Probe { stone: stone_of(f), states: f.table.len() })
+    var rand = LegacyRandom.new(SEED)
+    assert(not hook.value.place(f, mut r, mut rand, String("probe:draws"), String("\{\}"), 4, 11, 4), "it placed something")
+    var twin = LegacyRandom.new(SEED)
+    for _ in 0..5 { _ = twin.next_int() }
+    assert(rand.next_int() == twin.next_int(), "what draws next isn't where vanilla's would be")
+    var modern = WorldgenRandom.new(XoroshiroRandom.new(SEED))
+    _ = hook.value.place(f, mut r, mut modern, String("probe:worldgen_draws"), String("\{\}"), 4, 11, 4)
+}
+
+fn reads_and_writes_where_a_feature_may() {
+    let f = facts_of_vanilla()
+    var r = region(f)
+    let stone = stone_of(f)
+    let hook = FeatureHook.new(Probe { stone: stone, states: f.table.len() })
+    var rand = LegacyRandom.new(SEED)
+    assert(hook.value.place(f, mut r, mut rand, String("probe:pillar"), String(PILLAR), 4, 11, 4), "it placed nothing")
+    assert(r.section_state(f, 4, 11, 4)! == stone, "the region has no stone")
+    var twin = LegacyRandom.new(SEED)
+    assert(rand.next_int() == twin.next_int(), "it drew")
+}
+
+fn vanillas_types_are_its_own() {
+    for kind in ["minecraft:ore", "minecraft:tree", "minecraft:end_spike"] { assert(is_feature_type(String(kind)), kind) }
+    for kind in ["probe:pillar", "probe:ore"] { assert(not is_feature_type(String(kind)), kind) }
+}
+
+pub fn main() {
+    draws_are_the_placers()
+    reads_and_writes_where_a_feature_may()
+    vanillas_types_are_its_own()
+    println("ok")
+}
