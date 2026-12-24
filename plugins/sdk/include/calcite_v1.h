@@ -34,7 +34,7 @@ extern "C" {
 #define CALCITE_V1_ABI_MAJOR 1u
 #define CALCITE_V1_ABI_MINOR 21u
 #define CALCITE_V1_ABI_VERSION 0x10015u
-#define CALCITE_V1_FN_COUNT 441u
+#define CALCITE_V1_FN_COUNT 503u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -240,6 +240,7 @@ extern "C" {
 #define CALCITE_V1_PRIORITY_OBSERVE 3u
 #define CALCITE_V1_COMMAND_ANSWER_DONE 0u
 #define CALCITE_V1_COMMAND_ANSWER_UNKNOWN 1313820229u
+#define CALCITE_V1_COMMAND_ANSWER_THREW 1414025815u
 #define CALCITE_V1_PERMISSION_DEFAULT_EVERYONE 0u
 #define CALCITE_V1_PERMISSION_DEFAULT_OP_LEVEL_1 1u
 #define CALCITE_V1_PERMISSION_DEFAULT_OP_LEVEL_2 2u
@@ -655,8 +656,24 @@ extern "C" {
 #define CALCITE_V1_EVENT_RECIPE_DISCOVER 196u
 #define CALCITE_V1_EVENT_INVENTORY_SLOT_CHANGE 197u
 #define CALCITE_V1_EVENT_CONTAINER_CLOSING 200u
+#define CALCITE_V1_EVENT_ENTITY_ACT 220u
+#define CALCITE_V1_EVENT_ENTITY_GO 221u
+#define CALCITE_V1_EVENT_PLAYER_STATISTIC 222u
+#define CALCITE_V1_EVENT_PIGLIN_BARTER 223u
+#define CALCITE_V1_EVENT_PLAYER_TRADE 224u
+#define CALCITE_V1_EVENT_PLAYER_SPAWN_SET 225u
+#define CALCITE_V1_EVENT_VEHICLE_MEET 226u
+#define CALCITE_V1_EVENT_MOB_MOVE 227u
+#define CALCITE_V1_EVENT_VEHICLE_TICK 228u
+#define CALCITE_V1_EVENT_ENTITY_TRACK 229u
+#define CALCITE_V1_EVENT_EQUIPMENT_CHANGE 230u
+#define CALCITE_V1_EVENT_PLAYER_INPUT 231u
+#define CALCITE_V1_EVENT_PLAYER_USE_UNKNOWN 232u
 #define CALCITE_V1_EVENT_PLAYER_JOIN_PLACE 240u
 #define CALCITE_V1_EVENT_LOGIN_PROFILE 241u
+#define CALCITE_V1_EVENT_SIGN_WRITTEN 242u
+#define CALCITE_V1_EVENT_BREW_MIX 300u
+#define CALCITE_V1_EVENT_CUSTOM_CLICK 310u
 
 #define CALCITE_V1_PROVIDER_WORLDGEN 0u
 #define CALCITE_V1_PROVIDER_WORLDGEN_OP_STAGE 0u
@@ -1739,7 +1756,8 @@ typedef struct CalciteHostV1 {
     int32_t (*advancement_read)(void* host, uint64_t ctx, const uint8_t* id_ptr, size_t id_len, uint8_t* out_ptr, size_t out_cap);
     int32_t (*player_advancement_read)(void* host, uint64_t ctx, uint64_t player, const uint8_t* id_ptr, size_t id_len, uint8_t* out_ptr, size_t out_cap);
     int32_t (*player_advancement_change)(void* host, uint64_t ctx, uint64_t player, const uint8_t* id_ptr, size_t id_len, const uint8_t* criterion_ptr, size_t criterion_len, uint32_t grant, uint32_t* out);
-    void* reserved_322[2];
+    int32_t (*command_run_now)(void* host, uint64_t ctx, const uint8_t* from_ptr, size_t from_len, const uint8_t* line_ptr, size_t line_len, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*player_run_command_now)(void* host, uint64_t ctx, uint64_t player, const uint8_t* line_ptr, size_t line_len, uint8_t* out_ptr, size_t out_cap);
     int32_t (*registry_names)(void* host, uint64_t ctx, const uint8_t* registry_ptr, size_t registry_len, uint32_t tags, uint8_t* out_ptr, size_t out_cap);
     int32_t (*menu_info)(void* host, uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
     int32_t (*inventory_find)(void* host, uint64_t ctx, const uint8_t* holder_ptr, size_t holder_len, uint64_t* out);
@@ -1814,6 +1832,14 @@ typedef struct CalciteHostV1 {
     int32_t (*data_upgrade)(void* host, uint64_t ctx, const uint8_t* kind_ptr, size_t kind_len, const uint8_t* data_ptr, size_t data_len, int32_t version, uint8_t* out_ptr, size_t out_cap);
     void* reserved_426[14];
     int32_t (*argument_look)(void* host, uint64_t ctx, const uint8_t* ask_ptr, size_t ask_len, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*server_data_packs)(void* host, uint64_t ctx, uint32_t refresh, uint8_t* out_ptr, size_t out_cap);
+    void* reserved_442[18];
+    int32_t (*command_turn)(void* host, uint64_t ctx, int64_t number, uint32_t* out);
+    int32_t (*command_check)(void* host, uint64_t ctx, const uint8_t* from_ptr, size_t from_len, const uint8_t* line_ptr, size_t line_len, uint8_t* out_ptr, size_t out_cap);
+    void* reserved_462[38];
+    int32_t (*brew_mix_add)(void* host, uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* mix_ptr, size_t mix_len);
+    int32_t (*brew_mix_remove)(void* host, uint64_t ctx, const uint8_t* name_ptr, size_t name_len);
+    int32_t (*brew_mix_reset)(void* host, uint64_t ctx);
 } CalciteHostV1;
 
 /* The host's ABI version. A plugin built against a later minor version checks features before
@@ -3352,6 +3378,25 @@ CALCITE_V1_IMPORT("player_advancement_read") int32_t calcite_v1_player_advanceme
  * this ID. (ID 321)
  */
 CALCITE_V1_IMPORT("player_advancement_change") int32_t calcite_v1_player_advancement_change(uint64_t ctx, uint64_t player, const uint8_t* id_ptr, size_t id_len, const uint8_t* criterion_ptr, size_t criterion_len, uint32_t grant, uint32_t* out);
+/* Runs a command as the console, an entity or a command block before it returns, after everything
+ * the call has done so far, so the next call reads what came of it. It stays done if the call then
+ * fails. `command_preprocess` isn't fired. While a command runs, as within a plugin's own or an
+ * event it set off, this one goes into that one's queue, as in the game: it runs once the call and
+ * what was given before it are over, `later` is `command`, and `known` says whether it's a command
+ * they have. With `hears` it doesn't wait for that. If it can't run yet for another reason, it's
+ * queued as `command_run_console` queues it, and `later` says why: `heard`, a plugin listens to
+ * something the command can set off, and the server calls no plugin while another's call is under
+ * way; `before`, a command given before it still waits; `packets`, a plugin intercepts what
+ * clients are sent; `busy`, the server is in the middle of something; `plugin`, it's another
+ * plugin's command; or `native`, the caller is a native plugin. A line that can't be read isn't
+ * run, nobody is told, and `fault` says what's wrong with it. (ID 322)
+ */
+CALCITE_V1_IMPORT("command_run_now") int32_t calcite_v1_command_run_now(uint64_t ctx, const uint8_t* from_ptr, size_t from_len, const uint8_t* line_ptr, size_t line_len, uint8_t* out_ptr, size_t out_cap);
+/* Runs a command as a player, with what they may do, before it returns, as `command_run_now` does
+ * for the console. If it can't run yet, it's queued as `player_run_command` queues it, and `later`
+ * says why. (ID 323)
+ */
+CALCITE_V1_IMPORT("player_run_command_now") int32_t calcite_v1_player_run_command_now(uint64_t ctx, uint64_t player, const uint8_t* line_ptr, size_t line_len, uint8_t* out_ptr, size_t out_cap);
 /* The IDs in a registry, a data pack's and a plugin's too, or those of its tags as data packs
  * define them now. `not_found` if the server has no such registry. Recipes have `recipe_names`.
  * (ID 324)
@@ -3684,6 +3729,36 @@ CALCITE_V1_IMPORT("data_upgrade") int32_t calcite_v1_data_upgrade(uint64_t ctx, 
  * `game_profile`, which may have to wait for Mojang's answer. (ID 440)
  */
 CALCITE_V1_IMPORT("argument_look") int32_t calcite_v1_argument_look(uint64_t ctx, const uint8_t* ask_ptr, size_t ask_len, uint8_t* out_ptr, size_t out_cap);
+/* The data packs the server has found and which of them are on, as `/datapack list` has them. An
+ * NBT compound with two lists. `packs` has a compound for each pack in the order of their IDs:
+ * `id`, `title` and `description` as text components, `shown`, the text that command shows of it,
+ * `source` (`built_in`, `feature`, `world` or `plugin`), `compatibility` (`compatible`, `too_old`,
+ * `too_new` or `unknown`) and `features`, the feature flags it needs. `enabled` has the IDs of
+ * those that are on, in the order they load. To turn one on or off, run `datapack` with
+ * `command_run_console`. (ID 441)
+ */
+CALCITE_V1_IMPORT("server_data_packs") int32_t calcite_v1_server_data_packs(uint64_t ctx, uint32_t refresh, uint8_t* out_ptr, size_t out_cap);
+/* While a command runs, has its queue call the plugin back once it comes to that, after what was
+ * given before: a call for a command whose input has `turn`, the number, and an empty `command`.
+ * So a plugin that runs a command of its own keeps to the game's order. False if no command runs,
+ * and nothing's done then. (ID 460)
+ */
+CALCITE_V1_IMPORT("command_turn") int32_t calcite_v1_command_turn(uint64_t ctx, int64_t number, uint32_t* out);
+/* Whether a line could be run: whether whoever would run it has the command its first word names,
+ * and what's wrong with the rest, as `command_run_now` would see it. Nothing's run and nobody's
+ * told. (ID 461)
+ */
+CALCITE_V1_IMPORT("command_check") int32_t calcite_v1_command_check(uint64_t ctx, const uint8_t* from_ptr, size_t from_len, const uint8_t* line_ptr, size_t line_len, uint8_t* out_ptr, size_t out_cap);
+/* Adds a mix for brewing stands while the server runs. It uses one of the ingredient and turns
+ * each bottle it takes into the result. Mixes come before recipes, in the order they were added,
+ * and aren't in the list of recipes. It's there until a restart, `brew_mix_remove` or a reload of
+ * plugins. `conflict` if there's a mix with its ID, and `bad_argument` if it isn't a mix. (ID 500)
+ */
+CALCITE_V1_IMPORT("brew_mix_add") int32_t calcite_v1_brew_mix_add(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* mix_ptr, size_t mix_len);
+/* Takes a mix away again. `not_found` if there's no such mix. (ID 501) */
+CALCITE_V1_IMPORT("brew_mix_remove") int32_t calcite_v1_brew_mix_remove(uint64_t ctx, const uint8_t* name_ptr, size_t name_len);
+/* Takes away every mix plugins added. (ID 502) */
+CALCITE_V1_IMPORT("brew_mix_reset") int32_t calcite_v1_brew_mix_reset(uint64_t ctx);
 
 /* Read before anything else. A plugin whose major version differs from the host's is refused with
  * a clear message (D35). Returns The ABI version the plugin was built against, as `major << 16 |

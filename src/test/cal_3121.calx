@@ -17,22 +17,21 @@
 /// - `unread_by_journal`: a journal that can't read `level.dat`, from its first file on or later, is put
 ///   back whatever it has been through since, and never over a backup.
 /// - `fails_halfway`: a recovery that has replaced a `level.dat` known by its time and size, and then fails,
-///   is one the next start can do again, wherever it's cut off.
+///   is one the next start can do again, wherever it's cut off. While the copy it kept can't be read, a start
+///   waits for that too (CAL-3141).
 module test.cal_3121
 
 import java.uuid.{Uuid}
 import nbt.tag.{Tag}
 import protocol.ids.{DATA_VERSION}
-import server.i18n.{Locale, log_rescue_level_unread}
+import server.i18n.{Locale, log_rescue_level_unread, log_rescue_unfinished}
 import server.log.{Entry}
-import std.c.{CLibrary}
-import std.env.{os}
-import std.fs.{copy_dir_all, exists, list, make_dir_all, metadata, read, remove_dir_all, remove_file, rename, set_mode, set_modified, temp_dir, write}
-import std.thread.{Task, sleep}
+import std.fs.{copy_dir_all, exists, list, make_dir_all, metadata, read, remove_dir_all, remove_file, rename, set_modified, temp_dir, write}
 import std.time.{Timestamp}
 import storage.store.{RecordKind}
 import storage.rescue.{Journal, JournalSetup, Recovery, RecoveryStores, StoreFor, journal_files, mark_past, preview_pinned_recovery, read_journal, recover, recover_through}
 import storage.world.{gzipped, join}
+import test.support.kept_file.{Kept, Later, can_be_kept, keep, let_go}
 
 const LEVEL: str = "level.dat"
 const OLD_LEVEL: str = "level.dat_old"
@@ -59,60 +58,6 @@ fn player(n: i32) -> List<u8> {
 
 fn scores(n: i32) -> List<u8> {
     return gzipped(compound([("data", compound([("score", Tag.Int(n))])), ("DataVersion", Tag.Int(DATA_VERSION))]))
-}
-
-// A file no other program can read, as Windows lets one that makes a backup keep it, till it's let go of. A
-// user who may read anything, such as root, still can.
-struct Kept {
-    path: String
-    handle: usize
-}
-
-fn keep(path: String) -> Kept {
-    if os() != "windows" {
-        set_mode(path, 0o000u32)!
-        return Kept { path: path.copy(), handle: 0 }
-    }
-    var wide = List<u16>()
-    for ch in path.replace("/", "\\").chars() { wide.push(u16.wrap(u32(ch))) }
-    wide.push(0)
-    let lib = unsafe { CLibrary.open("kernel32.dll") }!
-    // To read, shared with nobody, one that's there.
-    let handle = unsafe {
-        let create = lib.symbol("CreateFileW").to_fn<extern "C" fn(*const u16, u32, u32, usize, u32, u32, usize) -> usize>()
-        create(wide.as_ptr(), 0x80000000, 0, 0, 3, 0x80, 0)
-    }
-    unsafe { lib.close() }
-    assert(handle != ~0usize, "cal_3121: {path} couldn't be opened for this test alone")
-    return Kept { path: path.copy(), handle: handle }
-}
-
-fn let_go(kept: own Kept) {
-    if os() != "windows" {
-        set_mode(kept.path, 0o644u32)!
-        return
-    }
-    let lib = unsafe { CLibrary.open("kernel32.dll") }!
-    let closed = unsafe {
-        let close = lib.symbol("CloseHandle").to_fn<extern "C" fn(usize) -> i32>()
-        close(kept.handle)
-    }
-    unsafe { lib.close() }
-    assert(closed != 0, "cal_3121: {kept.path} couldn't be let go of")
-}
-
-// Whether this user can be kept from reading a file, as root can't.
-fn can_be_kept(dir: String) -> bool {
-    make_dir_all(dir)!
-    let probe = "{dir}/probe"
-    write(probe, [1u8])!
-    let kept = keep(probe)
-    let read_it = match read(probe) {
-        ok(_) => true,
-        err(_) => false,
-    }
-    let_go(kept)
-    return not read_it
 }
 
 struct Server {
@@ -271,7 +216,7 @@ fn past_the_journal(dir: String) {
         }
         // A server with a plugin's store reads what's in the journal first, and a file it leaves in the world.
         var lines = List<Entry>()
-        let seen = preview_pinned_recovery("{case}/rescue", "{case}/world", String("world"), String("world"), Locale.En, mut lines)!
+        let seen = preview_pinned_recovery("{case}/rescue", "{case}/world", String("world"), String("world"), Locale.En, mut lines, none)!
         assert(seen.level == (if newer { none } else { some(level(1)) }), "cal_3121: {what}: the level.dat seen beforehand is another")
         let r = next_start(case)
         if newer {
@@ -312,18 +257,6 @@ fn damaged(dir: String) {
         is_at(s.world(PLAYER), player(s.n), what)
         is_at(s.world(LEVEL), if in_journal { level(2) } else { bytes[..12].copy() }, what)
         is_at(s.world(OLD_LEVEL), level(0), what)
-    }
-}
-
-// Lets go of the file it keeps after a second.
-struct Later {
-    kept: Kept
-}
-
-impl Task for Later {
-    fn run(own self) {
-        unsafe { sleep(1000000000) }
-        let_go(self.kept)
     }
 }
 
@@ -493,11 +426,11 @@ fn unread_by_journal(dir: String, from_start: bool, apart: bool) {
     s.journal.clean()
 }
 
-// Copies the folder `from` into `to` before each change that a recovery makes, by the change's number, with
-// the time that `level.dat` has.
+// Copies the folder `from` into `to`, if there's one, before each change that a recovery makes, by the
+// change's number, with the time that `level.dat` has. It's tried once.
 struct Cuts {
     from: String
-    to: String
+    to: String? = none
     steps: i32 = 0
 }
 
@@ -506,10 +439,13 @@ impl RecoveryStores for Cuts {
 
     fn before_change(mut self) {
         self.steps += 1
-        let case = "{self.to}/{self.steps}"
+        let to = self.to.copy() else return
+        let case = "{to}/{self.steps}"
         copy_dir_all(self.from.copy(), case.copy())!
         set_modified("{case}/world/{LEVEL}", metadata("{self.from}/world/{LEVEL}")!.modified)!
     }
+
+    fn patience(self, held: bool) -> u64 { return 0 }
 
     fn tell(mut self, line: Entry) {}
 
@@ -536,35 +472,46 @@ fn fails_halfway(dir: String) {
     remove_file(s.world(SCORES))!
     make_dir_all("{s.world(SCORES)}/in-the-way")!
     var lines = List<Entry>()
-    var stores = Cuts { from: first.copy(), to: "{dir}/cut" }
-    let r = recover_through("{first}/rescue", "{first}/world", String("world"), String("world"), String(STAMP), none, Locale.En, mut stores, mut lines)
-    refused(r, SCORES, first.copy())
+    var stores = Cuts { from: first.copy(), to: some("{dir}/cut") }
+    let Recovery.Retry(_) = start_through(first, mut stores, mut lines) else panic("cal_3121: {first}: a start that can't write the scoreboard goes on: {lines}")
     is_at(file, level(0), first.copy())
     assert(metadata(file)!.modified.unix_ms == at.unix_ms, "cal_3121: {first}: the level.dat put back has another time")
-    var again = 0
+    var waited = 0
     for n in 1..=stores.steps {
         let what = "a recovery that fails, cut off before change {n} of {stores.steps}"
         let case = "{dir}/cut/{n}"
         remove_dir_all("{case}/world/{SCORES}")!
-        match next_start(case) {
-            Recovery.Refused(why) => panic("cal_3121: {what}: refused: {why}"),
-            Recovery.Retry(why) => panic("cal_3121: {what}: the server doesn't start: {why}"),
-            // It was cut off as it set the journal aside, with the world as it was.
-            Recovery.Nothing => {
-                is_at("{case}/world/{LEVEL}", level(0), what)
-                is_at("{case}/world/{PLAYER}", player(0), what)
-                assert(exists("{case}/rescue/refused-{STAMP}/journal-1.bin"), "cal_3121: {what}: the journal is gone")
-            },
-            _ => {
-                again += 1
-                is_at("{case}/world/{LEVEL}", level(1), what)
-                is_at("{case}/world/{PLAYER}", player(1), what)
-                is_at("{case}/world/{SCORES}", scores(1), what)
-            },
+        // Put back, and its time not yet: only the copy says whose it is.
+        let now = "{case}/world/{LEVEL}"
+        if read(now)! == level(0) and metadata(now)!.modified.unix_ms != at.unix_ms {
+            waited += 1
+            let kept_copy = keep(copy_kept(case) ?? panic("cal_3121: {what}: no copy of level.dat"))
+            var said = List<Entry>()
+            var once = Cuts { from: case.copy() }
+            let r = start_through(case, mut once, mut said)
+            let_go(kept_copy)
+            let Recovery.Retry(why) = r else panic("cal_3121: {what}, and its copy of level.dat can't be read: the start goes on: {said}")
+            assert(why.contains("can't be read") and said.len() == 1 and said[0].message == log_rescue_unfinished(Locale.En, "{case}/rescue", why), "cal_3121: {what}, and its copy of level.dat can't be read: {said}")
         }
+        put_back(next_start(case), what)
+        is_at("{case}/world/{LEVEL}", level(1), what)
+        is_at("{case}/world/{PLAYER}", player(1), what)
+        is_at("{case}/world/{SCORES}", scores(1), what)
     }
-    println("cal_3121: {again} of {stores.steps} put back by the next start")
-    assert(again > 8, "cal_3121: only {again} cuts of {stores.steps} left the journal to the next start")
+    assert(waited > 0, "cal_3121: no cut of {stores.steps} left a level.dat known only by the copy of it")
+}
+
+fn start_through(case: String, stores: mut Cuts, lines: mut List<Entry>) -> Recovery {
+    return recover_through("{case}/rescue", "{case}/world", String("world"), String("world"), String(STAMP), none, Locale.En, mut stores, mut lines)
+}
+
+// The copy of `level.dat` that a recovery cut off in `case` kept, if it got that far.
+fn copy_kept(case: String) -> String? {
+    for name in list("{case}/rescue")! {
+        let copy = "{case}/rescue/{name}/replaced/{LEVEL}"
+        if name.starts_with("recovering-") and exists(copy.copy()) { return some(copy) }
+    }
+    return none
 }
 
 pub fn main() {

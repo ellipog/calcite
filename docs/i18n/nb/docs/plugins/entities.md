@@ -171,7 +171,7 @@ pub fn strike(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 
 En handling er et ord og en sammensatt NBT-tagg med det den trenger. Nøklene kan utelates der ikke noe annet står. En entitet i den er handlet som en long, `at` og `to` er lister med tre doubler, `pos` er en int-array med tre tall, og en tekst er NBT-en til en komponent.
 
-En handling utføres med en gang, etter det kallet allerede har lagt i kø for entiteter, så det neste kallet leser, har med resultatet. Den blir stående hvis kallet feiler senere, og pluginer får ingen hendelser om den. Med `after` i taggen utføres den når kallet er ferdig, og da får pluginer hendelser.
+En handling utføres med en gang, etter det kallet allerede har lagt i kø for entiteter, så det neste kallet leser, har med resultatet. Den blir stående hvis kallet feiler senere, og pluginer får ingen hendelser om den, bortsett fra at det den satte ut, utløser `"entity_spawn"` når kallet er ferdig. Håndterer en annen plugin `"entity_damage"`, venter `hurt` også til da, så den kan stoppe det. Med `after` i taggen utføres den når kallet er ferdig, og da får pluginer hendelser.
 
 I en håndterer for en hendelse er serveren midt i et steg. Der utføres en handling når steget er ferdig, og svaret er `{later:1b}`. `"server_started"`, `"server_stopping"`, `"restart_handoff"` og `"player_join"` er unntak: Der utføres handlinger med en gang. Handlingene til en native plugin venter alltid til kallet er ferdig.
 
@@ -181,7 +181,7 @@ Disse er for alle entiteter:
 | --- | --- | --- |
 | `set` | Endrer de lagrede dataene. | `patch`, en sammensatt tagg som flettes inn, og `remove`, en liste over nøkler som fjernes først, så en nøkkel i begge blir erstattet. For en spiller bare det spillet lagrer utenom items, steder og evner, for eksempel `Health`, `Fire`, `Air`, `Tags` og `data`. |
 | `attribute` | Endrer et attributt. | `attribute` og en av `base`, en double, `reset`, `add`, ID-en til en modifikator med `amount` og `operation`, eller `remove`, ID-en til en modifikator. En modifikator som legges til med `keep` 0, lagres ikke. |
-| `hurt` | Gir skade. Svarer med `hurt` og `dead`. | `amount`, `type`, en skadetype, `by`, angriperen, `direct`, det som traff, for eksempel en pil, og `at`, hvor det kom fra. `final` er det som trekkes fra til slutt, uansett beskyttelse. |
+| `hurt` | Gir skade. Svarer med `hurt` og `dead`. | `amount`, `type`, en skadetype, `by`, angriperen, `direct`, det som traff, for eksempel en pil, og `at`, hvor det kom fra. `final` er det som trekkes fra til slutt, uansett beskyttelse. Med `told` kjører ikke pluginens egne behandlere av `"entity_damage"`. |
 | `kill` | Dreper den. | `type`. |
 | `effect`, `remove_effect` | Gir en mob-effekt eller fjerner en. Svarer med `changed`. | `id`, `duration` i tick, `amplifier` og `flags`, som i `entity_add_effect`. `remove_effect` uten `id` fjerner alle. |
 | `ride` | Setter den på noe eller får den av. Gir `conflict` der det ikke går. | `on`, eller ingenting for å gå av. |
@@ -212,6 +212,7 @@ Disse er for spillere:
 | `respawn_point` | Setter hvor spilleren respawner, eller glemmer det. | `pos`, `dimension`, `yaw`, `pitch` og `forced`. |
 | `sleep`, `wake` | Legger spilleren til sengs eller vekker spilleren. `sleep` svarer med `slept`. | `pos`, og `forced` for å sove uansett når på døgnet det er. |
 | `sleep_ignored` | Lar natten gå uten spilleren. | `on`. |
+| `open_sign` | Åpner redigeringen av et skilt i spillerens verden, når kallet er ferdig. | `pos`, og `front`, 0 for baksiden. |
 | `camera` | Får en tilskuer til å se ut fra noe. | `to`, eller ingenting for egne øyne. |
 | `stat` | Setter en statistikk. | `kind`, `value` og `count`. |
 | `cooldown` | Setter hvor lenge et item ikke kan brukes. | `group` og `ticks`. |
@@ -236,6 +237,7 @@ Og disse endrer bare hva spillerens klient viser, til serveren neste gang sender
 | --- | --- | --- |
 | `show_block`, `show_blocks` | Andre blokker. | `pos` og `state`, eller `blocks`, en int-array med `x`, `y`, `z` og tilstand for hver. |
 | `show_tile` | Andre data i en blokkentitet. | `pos`, `type` og `data`. |
+| `show_sign` | Redigeringen av et skilt som ikke trenger å være der. Det spilleren skriver, kommer tilbake som `"sign_written"`. | `pos`, og `front`, 0 for baksiden. |
 | `show_crack` | En blokk som brytes. | `pos`, `id`, et tall for hver blokk som vises, og `stage`, 0 til 9. |
 | `show_level_event` | En nivåhendelse. | `pos`, `event` og `data`, eller `record`, platen som gjenstand der en hendelse tar sangen dens. |
 | `show_map` | Det som er på et kart. | `map`, `scale`, `locked`, `icons`, hver med `type`, `x`, `y`, `rotation` og kanskje `name`, og `x`, `y`, `width`, `height` og `colors`, den delen av bildet som endres. |

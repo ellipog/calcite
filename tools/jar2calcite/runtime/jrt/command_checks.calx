@@ -1,0 +1,136 @@
+module jrt.command_checks
+
+import jrt.argument_kinds.{COMPLETER}
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.classes.{BRIGADIER_COMMAND, CUSTOM_ARGUMENT_TYPE, ILLEGAL_ARGUMENT_EXCEPTION, UNSUPPORTED_OPERATION_EXCEPTION, VANILLA_ARGUMENT, WATCHED_CHECK}
+import jrt.command_map.{wanted}
+import jrt.events.{full_name}
+import jrt.game.{elements, log_thrown}
+import jrt.vm.{Vm}
+
+// What's done to a plugin's Brigadier command as it's registered, before the server or a client sees it.
+//
+// Paper refuses some there, and so does this. The rest get two things put in their nodes. Who may use a
+// node is asked through a `WatchedCheck`, since a plugin's own check can throw: that ends Paper, and here
+// nobody may use the node then. And what Minecraft's own arguments complete is a `ServerSuggestions` of
+// the node, since a plugin that asks one of them itself is refused, as on Paper.
+
+const ARGUMENT: str = "com/mojang/brigadier/tree/ArgumentCommandNode"
+const ROOT: str = "com/mojang/brigadier/tree/RootCommandNode"
+
+/// The place of a `BrigadierCommand`'s node.
+pub const NODE: usize = 10
+
+/// What Brigadier has of a command, and nothing for one that's a `BasicCommand`.
+pub fn node_of(vm: Vm, command: Ref) -> Ref {
+    return if vm.is_a(command, BRIGADIER_COMMAND) { vm.peek_r(command, NODE) } else { NULL }
+}
+
+/// Whether an object is of a class in a jar, which a plugin that has none of them needn't have.
+pub fn is_of(vm: mut Vm, o: Ref, name: str) -> bool {
+    return if let class = vm.find_class(name) { vm.is_a(o, class) } else { false }
+}
+
+/// A node and all under it, each once.
+pub fn all_under(vm: mut Vm, node: Ref) -> List<Ref> ! Thrown {
+    var out: List<Ref> = [node]
+    var seen: Set<u32> = Set()
+    seen.insert(node.id)
+    var at: usize = 0
+    while at < out.len() {
+        let next = out[at]
+        at += 1
+        let children = try (vm.hooks.node_children)(mut vm, next)
+        for c in try elements(mut vm, children) {
+            if not seen.contains(c.id) {
+                seen.insert(c.id)
+                out.push(c)
+            }
+        }
+    }
+    return out
+}
+
+/// Refuses a command that Paper refuses, and readies the others.
+pub fn check_command(vm: mut Vm, plugin: Ref, command: Ref) ! Thrown {
+    let nodes = try all_under(mut vm, command)
+    for node in nodes {
+        if is_of(mut vm, node, ARGUMENT) {
+            let kind = try (vm.hooks.node_type)(mut vm, node)
+            if vm.is_a(kind, CUSTOM_ARGUMENT_TYPE) {
+                let native = try (vm.hooks.native_argument)(mut vm, kind)
+                if vm.is_a(native, CUSTOM_ARGUMENT_TYPE) {
+                    fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Custom argument type was passed, this was not a recognized type to send to the client! You must only pass vanilla arguments or primitive brig args in the wrapper!")
+                }
+            }
+        }
+        let to = try (vm.hooks.node_redirect)(mut vm, node)
+        if to != NULL and not is_of(mut vm, to, ROOT) and not nodes.contains(to) and not try is_known(mut vm, to) {
+            fail vm.raise(UNSUPPORTED_OPERATION_EXCEPTION, "Double redirect or hidden subtree detected")
+        }
+    }
+    let name = try (vm.hooks.node_name)(mut vm, command)
+    for node in nodes {
+        try ready(mut vm, plugin, name, node)
+    }
+}
+
+// Whether a node is in a command that's registered.
+fn is_known(vm: mut Vm, node: Ref) -> bool ! Thrown {
+    for (_, command) in wanted(mut vm) {
+        let top = node_of(vm, command)
+        if top != NULL and (try all_under(mut vm, top)).contains(node) {
+            return true
+        }
+    }
+    return false
+}
+
+/// Puts into a node what's said above, once.
+pub fn ready(vm: mut Vm, plugin: Ref, name: Ref, node: Ref) ! Thrown {
+    let check = try (vm.hooks.node_requirement)(mut vm, node)
+    if check != NULL and not vm.is_a(check, WATCHED_CHECK) {
+        let o = vm.new_object(WATCHED_CHECK)
+        vm.put_r(o, CHECK, check)
+        vm.put_r(o, NAME, name)
+        vm.put_r(o, PLUGIN, plugin)
+        try (vm.hooks.set_node_requirement)(mut vm, node, o)
+    }
+    if not is_of(mut vm, node, ARGUMENT) or (try (vm.hooks.node_suggestions)(mut vm, node)) != NULL {
+        return
+    }
+    var kind = try (vm.hooks.node_type)(mut vm, node)
+    if vm.is_a(kind, CUSTOM_ARGUMENT_TYPE) and (try (vm.hooks.suggests_itself)(mut vm, kind)) == 0 {
+        kind = try (vm.hooks.native_argument)(mut vm, kind)
+    }
+    if vm.is_a(kind, VANILLA_ARGUMENT) {
+        let completer = vm.peek_r(kind, COMPLETER)
+        try (vm.hooks.set_node_suggestions)(mut vm, node, completer)
+    }
+}
+
+/// The places of a `WatchedCheck`'s check, its command and the plugin, and whether it threw before.
+const CHECK: usize = 0
+const NAME: usize = 1
+const PLUGIN: usize = 2
+const THREW: usize = 0
+
+//@ calcite/WatchedCheck.test(Ljava/lang/Object;)Z
+pub fn holds(vm: mut Vm, this: Ref, source: Ref) -> bool ! Thrown {
+    let check = try vm.get_r(this, CHECK)
+    match (vm.hooks.test_one)(mut vm, check, source) {
+        ok(yes) => return yes != 0,
+        err(e) => {
+            if e.passes() {
+                fail e
+            }
+            if vm.peek_i(this, THREW) == 0 {
+                vm.put_i(this, THREW, 1)
+                let name = try vm.text(vm.peek_r(this, NAME))
+                let plugin = full_name(vm, vm.peek_r(this, PLUGIN))
+                log_thrown(mut vm, "ERROR", "Could not ask {plugin} who may use a part of /{name}, so nobody may", e)
+            }
+            return false
+        },
+    }
+}

@@ -67,6 +67,7 @@ pub fn count(ctx: GlobalCtx) ! AbiError {
 | `server_protocol` | The protocol version the server speaks. | |
 | `server_game_version` | The Minecraft version, such as `26.4.1`. | |
 | `server_data_version` | The number the game gives the format of its saved data, which goes up with each version: 5141 for 26.4.1. | |
+| `server_data_packs` | The data packs the server has found and which of them are on, as NBT. With `refresh` it looks for them again first, which only the server scope can do. | `wrong_scope` for `refresh` in another scope, `wrong_phase` while the server isn't ready for it. |
 | `random_u64` | 64 bits from the plugin's own stream in this region, the global instance or this chunk stage. Not in the net scope. | |
 | `random_bytes` | `len` bytes from the same stream. Not in the net scope. | `bad_argument` above 65,536 bytes. |
 

@@ -16,13 +16,16 @@ import nbt.tag.{Accounter, Tag, read_unnamed}
 import protocol.ids.{DATA_VERSION}
 import registry.codecs.{builtin_registry}
 import render.cells.{Cells, Found, Grid, Ground, Kind, Layer, Look, clear}
-import render.colors.{BIOMES, BLOCKS, WATER, named}
+import render.colors.{BIOMES, BLOCKS, WATER, left_out, named, see_through}
+import render.filter.{Filter}
+import render.shapes.{NONE, THIN, WHOLE, is_thin, shapes_of_states}
 import server.log.{Entry}
 import std.fs.{FsError, Kind as FileKind, list, metadata, read, read_part}
 import std.palette.{BitStorage}
+import storage.chunk.{HeldStart, StructureIndex}
 import storage.region.{External, file_name, index_of, stored_in, unpack_cut}
 import storage.regions.{RegionStorage}
-import world.block_facts.{state_map_colors}
+import world.block_facts.{state_fluids, state_map_colors}
 import world.pos.{ChunkPos}
 import world.states.{StateCodec}
 
@@ -34,6 +37,8 @@ const MOST_REGION: u64 = 2147483648
 const MOST_CHUNK: u64 = 33554432
 // The most a chunk's NBT may take, as vanilla counts it, 256 MiB.
 const MOST_NBT: i64 = 268435456
+// The farthest a structure reaches from the chunk it starts in, in chunks, as the game has it.
+const REACH: i32 = 8
 
 /// What the blocks and biomes a saved chunk names look like.
 pub struct Palette {
@@ -42,6 +47,15 @@ pub struct Palette {
     colors: List<u32>
     // Each biome's color, by its full name.
     biomes: Map<String, u32>
+    // Each block state's fluid, as `world.block_facts.state_fluids` has it, and its shape.
+    fluids: List<u32>
+    shapes: List<u16>
+    /// Which blocks there are, or none for all.
+    pub filter: Filter? = none
+}
+
+fn water() -> Look {
+    return Look { kind: Kind.Water, color: BLOCKS[usize(WATER)], through: true }
 }
 
 impl Palette {
@@ -51,7 +65,11 @@ impl Palette {
             biomes.insert("minecraft:{name}", color)
         }
         let blocks = builtin_registry(String("block")) else panic("there's no block registry")
-        return Palette { states: StateCodec.new(blocks), colors: state_map_colors(), biomes: biomes }
+        return Palette { states: StateCodec.new(blocks), colors: state_map_colors(), biomes: biomes, fluids: state_fluids(), shapes: shapes_of_states() }
+    }
+
+    fn shows(self, name: String) -> bool {
+        return if let f = self.filter { f.shows(name) } else { true }
     }
 
     /// How the block a chunk's palette names looks.
@@ -61,17 +79,38 @@ impl Palette {
             Tag.Compound(fields) => text(fields, "id"),
             _ => none,
         }
-        let name = named_by else return clear()
+        let given = named_by else return clear()
+        let name = namespaced(given)
+        let shown = self.shows(name)
         let state = match self.states.decode(entry) {
-            ok(s) => s,
-            err(_) => return Look { kind: Kind.Solid, color: named(name) },
+            ok(s) => usize(s),
+            err(_) => return if shown { Look { kind: Kind.Solid, color: named(given) } } else { clear() },
         }
-        let number = self.colors[usize(state)]
+        let number = self.colors[state]
+        let wet = (self.fluids[state] >> 4) & 7 == 1 and self.shows(String("minecraft:water"))
+        if number == WATER {
+            // Kelp, seagrass and bubbles are drawn as the water they're in, so they go with it.
+            let dry = if let f = self.filter { f.leaves_out(String("minecraft:water")) } else { false }
+            return if not dry and (shown or wet) { water() } else { clear() }
+        }
+        if not shown {
+            return if wet { water() } else { clear() }
+        }
+        let short = name["minecraft:".len()..]
+        var look = Look { kind: if short == "bedrock" { Kind.Roof } else { Kind.Solid }, color: BLOCKS[usize(number)], shape: u32(self.shapes[state]), through: see_through(short), wet: wet }
+        if look.shape == NONE and self.fluids[state] != 0 {
+            // Lava, which the game has no outline for.
+            look.shape = WHOLE
+        } else if is_thin(short) {
+            look.shape += THIN
+        }
         if number == 0 {
-            return clear()
+            let color = left_out(short) else return clear()
+            let picked = if let f = self.filter { f.picks(name) } else { false }
+            look.kind = if picked { Kind.Solid } else { Kind.Clear }
+            look.color = color
         }
-        let kind = if name == "minecraft:bedrock" or name == "bedrock" { Kind.Roof } else if number == WATER { Kind.Water } else { Kind.Solid }
-        return Look { kind: kind, color: BLOCKS[usize(number)] }
+        return look
     }
 
     /// The color of the biome `name`.
@@ -87,7 +126,9 @@ pub struct World {
     folder: String
     // Its ID.
     dimension: String
-    palette: Palette
+    pub palette: Palette
+    /// Whether the structures of its chunks are read too.
+    pub structures: bool = false
     // The region file opened last, whole, and whether it could be read.
     bytes: List<u8> = List<u8>()
     readable: bool = true
@@ -204,7 +245,7 @@ impl Ground for World {
             ok(Tag.Compound(m)) => m,
             _ => return Found.Unreadable,
         }
-        return chunk_cells(pos, root, self.dimension, self.palette)
+        return chunk_cells(pos, root, self.dimension, self.palette, self.structures)
     }
 }
 
@@ -217,8 +258,9 @@ fn whole(path: String, most: u64) -> List<u8> ! FsError {
     return try read(path)
 }
 
-/// The chunk of `dimension` at `pos` from its NBT, `root`, as it's saved.
-pub fn chunk_cells(pos: ChunkPos, root: own JavaHashMap<String, Tag>, dimension: String, palette: Palette) -> Found {
+/// The chunk of `dimension` at `pos` from its NBT, `root`, as it's saved, and with `structures` those
+/// in it.
+pub fn chunk_cells(pos: ChunkPos, root: own JavaHashMap<String, Tag>, dimension: String, palette: Palette, structures: bool = false) -> Found {
     let version = int(root, "DataVersion") ?? -1
     if version > DATA_VERSION {
         return Found.Newer
@@ -228,7 +270,7 @@ pub fn chunk_cells(pos: ChunkPos, root: own JavaHashMap<String, Tag>, dimension:
         var warned = List<String>()
         // The generator's name decides only what a server makes anew once it has the chunk.
         let context = ChunkContext { dimension: dimension.copy(), generator: none }
-        let upgraded = fix_chunk(trimmed(fields, version), version, context, mut warned) else return Found.Unreadable
+        let upgraded = fix_chunk(trimmed(fields, version, structures), version, context, mut warned) else return Found.Unreadable
         fields = upgraded
     }
     // One read while a server moves its chunks can be another's.
@@ -236,6 +278,12 @@ pub fn chunk_cells(pos: ChunkPos, root: own JavaHashMap<String, Tag>, dimension:
         return Found.Unreadable
     }
     if not finished(fields, version) {
+        if structures {
+            if let saved = fields.remove("structures") {
+                let (starts, _) = structures_of(saved, pos)
+                return Found.Unfinished(starts)
+            }
+        }
         return Found.Missing
     }
     var sections = match fields.remove("sections") {
@@ -281,15 +329,56 @@ pub fn chunk_cells(pos: ChunkPos, root: own JavaHashMap<String, Tag>, dimension:
     while let (y, layer) = made.pop() {
         layers[usize.wrap(y - bottom)] = some(layer)
     }
-    return Found.Chunk(Cells { bottom: bottom, layers: layers })
+    var out = Cells { bottom: bottom, layers: layers }
+    if structures {
+        if let saved = fields.remove("structures") {
+            let (starts, started_in) = structures_of(saved, pos)
+            out.starts = starts
+            out.started_in = started_in
+        }
+    }
+    return Found.Chunk(out)
 }
 
-// A chunk of an older `version` with only what a map is made from, so that nothing else in it costs
-// an upgrade.
-fn trimmed(root: own JavaHashMap<String, Tag>, version: i32) -> JavaHashMap<String, Tag> {
-    var out = only(root, ["DataVersion", "Level", "xPos", "zPos", "Status", "status", "sections", "below_zero_retrogen", "retrogen"])
+// The structures that start in the chunk at `pos`, from its `structures`, and those that reach into it,
+// each with the other chunk where it starts. A start with no pieces is what's kept of one that wasn't
+// made.
+fn structures_of(saved: Tag, pos: ChunkPos) -> (List<HeldStart>, List<(String, ChunkPos)>) {
+    let index = StructureIndex.of(saved)
+    var starts = List<HeldStart>()
+    for s in index.starts {
+        if s.whole != none {
+            starts.push(s.copy())
+        }
+    }
+    var others = List<(String, ChunkPos)>()
+    for (id, chunks) in index.references {
+        for key in chunks {
+            let at = ChunkPos { x: i32.wrap(key), z: i32.wrap(key >> 32) }
+            if reaches(at.x, pos.x) and reaches(at.z, pos.z) and at != pos {
+                others.push((id.copy(), at))
+            }
+        }
+    }
+    return (starts, others)
+}
+
+fn reaches(from: i32, to: i32) -> bool {
+    return (i64(from) - i64(to)).abs() <= i64(REACH)
+}
+
+// A chunk of an older `version` with only what a picture is made from, so that nothing else in it
+// costs an upgrade: its structures only where they're asked for.
+fn trimmed(root: own JavaHashMap<String, Tag>, version: i32, structures: bool) -> JavaHashMap<String, Tag> {
+    var kept: List<str> = ["DataVersion", "Level", "xPos", "zPos", "Status", "status", "sections", "below_zero_retrogen", "retrogen"]
+    var kept_level: List<str> = ["xPos", "zPos", "Status", "Sections", "Biomes", "TerrainPopulated", "LightPopulated", "convertedFromAlphaFormat", "TileEntities"]
+    if structures {
+        kept.push("structures")
+        kept_level.push("Structures")
+    }
+    var out = only(root, kept)
     if let whole_level = take_compound(mut out, "Level") {
-        var level = only(whole_level, ["xPos", "zPos", "Status", "Sections", "Biomes", "TerrainPopulated", "LightPopulated", "convertedFromAlphaFormat", "TileEntities"])
+        var level = only(whole_level, kept_level)
         // Up to 1451 a block's kind can be in its block entity: a bed's color, a pot's flower.
         let entities = level.remove("TileEntities")
         if version <= 1451 {

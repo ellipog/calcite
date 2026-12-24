@@ -1,0 +1,1074 @@
+module jrt.drawing
+
+import jrt.awt_color.{new_color}
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.classes.{ALPHA_COMPOSITE, AWT_COLOR, AWT_RECTANGLE, BASIC_STROKE, BUFFERED_IMAGE, BYTE_ARRAY, FLOAT_ARRAY, GRAPHICS_IMPL, HINT_VALUE, ILLEGAL_ARGUMENT_EXCEPTION, RENDERING_HINTS, RENDERING_KEY}
+import jrt.data.{Data}
+import jrt.images
+import jrt.images.{HEIGHT, TYPE, WIDTH, as_colors, cannot, gray, init as init_image, is_gray, is_solid, put_back, taken}
+import jrt.lang.{library_enum}
+import jrt.maps.{init as init_map, put as map_put, put_all}
+import jrt.painting
+import jrt.painting.{Cover, Limits, OVER, Pen, combined, covered, faded, sampled, stroked, thin_line}
+import jrt.geometry
+import jrt.geometry.{Matrix, Path, SAME, after, matrix, moved, new_transform, oval_path, path_of, polygon_path, rectangle_path, round_path, undone}
+import jrt.vm.{Vm}
+
+// `Graphics2D` on a `BufferedImage`: what a plugin sets on one, and shapes and pictures drawn with it. `jrt.painting`
+// works out which pixels that is, and `jrt.fonts` has the text.
+
+// refs of a Graphics: its image, or null once it's disposed of, the color, the font, the composite, the hints, the part
+// it's limited to where that's no rectangle, a byte[] as big as the image, the background and the stroke. prims: the
+// transform's six numbers, the rectangle it's limited to, and whether it is.
+const IMAGE: usize = 0
+const COLOR: usize = 1
+pub const FONT: usize = 2
+const COMPOSITE: usize = 3
+const HINTS: usize = 4
+const MASK: usize = 5
+const BACKGROUND: usize = 6
+const STROKE: usize = 7
+const CLIP: usize = 6
+const IS_CLIPPED: usize = 10
+
+fn at_of(vm: Vm, g: Ref) -> Matrix {
+    var m = SAME
+    for i in 0..6usize { m[i] = vm.peek_d(g, i) }
+    return m
+}
+
+fn put_at(vm: mut Vm, g: Ref, m: Matrix) {
+    for i in 0..6usize { vm.put_d(g, i, m[i]) }
+}
+
+/// The image drawn on, or null once the plugin has disposed of the Graphics.
+fn image_of(vm: Vm, g: Ref) -> Ref ! Thrown {
+    return try vm.get_r(g, IMAGE)
+}
+
+/// Another Graphics for the same image, with what's set on this one.
+//@ java/awt/Graphics.create()Ljava/awt/Graphics;
+pub fn create(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    return vm.new_like(GRAPHICS_IMPL, this)
+}
+
+//@ java/awt/Graphics.create(IIII)Ljava/awt/Graphics;
+pub fn create_part(vm: mut Vm, this: Ref, x: i32, y: i32, w: i32, h: i32) -> Ref ! Thrown {
+    let made = try create(mut vm, this)
+    translate(mut vm, made, f64(x), f64(y))
+    try clip_rect(mut vm, made, 0, 0, w, h)
+    return made
+}
+
+// The transform.
+
+fn translate(vm: mut Vm, g: Ref, x: f64, y: f64) {
+    let had = at_of(vm, g)
+    put_at(mut vm, g, after(had, [1.0, 0.0, 0.0, 1.0, x, y]))
+}
+
+//@ java/awt/Graphics.translate(II)V
+pub fn translate_whole(vm: mut Vm, this: Ref, x: i32, y: i32) ! Thrown {
+    try vm.not_null(this)
+    translate(mut vm, this, f64(x), f64(y))
+}
+
+//@ java/awt/Graphics2D.translate(DD)V
+pub fn translate_by(vm: mut Vm, this: Ref, x: f64, y: f64) ! Thrown {
+    try vm.not_null(this)
+    translate(mut vm, this, x, y)
+}
+
+fn first_do(vm: mut Vm, g: Ref, by: Ref) ! Thrown {
+    try vm.not_null(g)
+    let had = at_of(vm, g)
+    let m = try matrix(vm, by)
+    put_at(mut vm, g, after(had, m))
+}
+
+//@ java/awt/Graphics2D.transform(Ljava/awt/geom/AffineTransform;)V
+pub fn transform(vm: mut Vm, this: Ref, by: Ref) ! Thrown {
+    try first_do(mut vm, this, by)
+}
+
+//@ java/awt/Graphics2D.scale(DD)V
+pub fn scale(vm: mut Vm, this: Ref, x: f64, y: f64) ! Thrown {
+    let by = geometry.new_scale(mut vm, x, y)
+    try first_do(mut vm, this, by)
+}
+
+//@ java/awt/Graphics2D.shear(DD)V
+pub fn shear(vm: mut Vm, this: Ref, x: f64, y: f64) ! Thrown {
+    let by = geometry.new_shear(mut vm, x, y)
+    try first_do(mut vm, this, by)
+}
+
+//@ java/awt/Graphics2D.rotate(D)V
+pub fn rotate(vm: mut Vm, this: Ref, angle: f64) ! Thrown {
+    let by = geometry.new_rotate(mut vm, angle)
+    try first_do(mut vm, this, by)
+}
+
+//@ java/awt/Graphics2D.rotate(DDD)V
+pub fn rotate_at(vm: mut Vm, this: Ref, angle: f64, x: f64, y: f64) ! Thrown {
+    let by = geometry.new_rotate_at(mut vm, angle, x, y)
+    try first_do(mut vm, this, by)
+}
+
+//@ java/awt/Graphics2D.getTransform()Ljava/awt/geom/AffineTransform;
+pub fn get_transform(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    let m = at_of(vm, this)
+    return new_transform(mut vm, m)
+}
+
+//@ java/awt/Graphics2D.setTransform(Ljava/awt/geom/AffineTransform;)V
+pub fn set_transform(vm: mut Vm, this: Ref, to: Ref) ! Thrown {
+    try vm.not_null(this)
+    let m = try matrix(vm, to)
+    put_at(mut vm, this, m)
+}
+
+// Colors, hints and the like.
+
+//@ java/awt/Graphics.getColor()Ljava/awt/Color;
+//@ java/awt/Graphics2D.getPaint()Ljava/awt/Paint;
+pub fn get_color(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let had = try vm.get_r(this, COLOR)
+    return if had != NULL { had } else { new_color(mut vm, -1) }
+}
+
+/// Null changes nothing.
+//@ java/awt/Graphics.setColor(Ljava/awt/Color;)V
+pub fn set_color(vm: mut Vm, this: Ref, color: Ref) ! Thrown {
+    try vm.not_null(this)
+    if color != NULL {
+        vm.put_r(this, COLOR, color)
+    }
+}
+
+//@ java/awt/Graphics2D.setPaint(Ljava/awt/Paint;)V
+pub fn set_paint(vm: mut Vm, this: Ref, paint: Ref) ! Thrown {
+    if paint != NULL and not vm.is_a(paint, AWT_COLOR) {
+        let what = vm.class_name(vm.class_at(paint))
+        fail cannot(mut vm, "java/awt/Graphics2D.setPaint of a {what}")
+    }
+    try set_color(mut vm, this, paint)
+}
+
+//@ java/awt/Graphics2D.getBackground()Ljava/awt/Color;
+pub fn get_background(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let had = try vm.get_r(this, BACKGROUND)
+    return if had != NULL { had } else { new_color(mut vm, i32.wrap(0xff000000u32)) }
+}
+
+//@ java/awt/Graphics2D.setBackground(Ljava/awt/Color;)V
+pub fn set_background(vm: mut Vm, this: Ref, color: Ref) ! Thrown {
+    try vm.set_r(this, BACKGROUND, color)
+}
+
+//@ java/awt/Graphics.setPaintMode()V
+pub fn set_paint_mode(vm: mut Vm, this: Ref) ! Thrown {
+    try vm.set_r(this, COMPOSITE, NULL)
+}
+
+//@ java/awt/Graphics2D.getComposite()Ljava/awt/Composite;
+pub fn get_composite(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let had = try vm.get_r(this, COMPOSITE)
+    return if had != NULL { had } else { composite(mut vm, OVER, 1.0) }
+}
+
+//@ java/awt/Graphics2D.setComposite(Ljava/awt/Composite;)V
+pub fn set_composite(vm: mut Vm, this: Ref, to: Ref) ! Thrown {
+    if to == NULL {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "null Composite")
+    }
+    if not vm.is_a(to, ALPHA_COMPOSITE) {
+        let what = vm.class_name(vm.class_at(to))
+        fail cannot(mut vm, "java/awt/Graphics2D.setComposite of a {what}")
+    }
+    try vm.set_r(this, COMPOSITE, to)
+}
+
+//@ java/awt/Graphics2D.getStroke()Ljava/awt/Stroke;
+pub fn get_stroke(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let had = try vm.get_r(this, STROKE)
+    if had != NULL {
+        return had
+    }
+    let made = vm.new_object(BASIC_STROKE)
+    try stroke_init(mut vm, made, 1.0)
+    return made
+}
+
+//@ java/awt/Graphics2D.setStroke(Ljava/awt/Stroke;)V
+pub fn set_stroke(vm: mut Vm, this: Ref, to: Ref) ! Thrown {
+    if to == NULL {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "null Stroke")
+    }
+    if not vm.is_a(to, BASIC_STROKE) {
+        let what = vm.class_name(vm.class_at(to))
+        fail cannot(mut vm, "java/awt/Graphics2D.setStroke of a {what}")
+    }
+    try vm.set_r(this, STROKE, to)
+}
+
+// `AlphaComposite`. prims: its rule, and how solid it leaves things, a float.
+
+const RULES: [str; 12] = ["Clear", "Src", "SrcOver", "DstOver", "SrcIn", "DstIn", "SrcOut", "DstOut", "Dst", "SrcAtop", "DstAtop", "Xor"]
+
+fn composite(vm: mut Vm, rule: i32, solid: f32) -> Ref {
+    let made = vm.new_object(ALPHA_COMPOSITE)
+    vm.put_i(made, 0, rule)
+    vm.put_f(made, 1, solid)
+    return made
+}
+
+//@ java/awt/AlphaComposite.*:Ljava/awt/AlphaComposite;
+pub fn composite_named(vm: mut Vm, name: String) -> Ref {
+    let at = RULES.position(|r| name == r) ?? 2
+    return composite(mut vm, i32.wrap(at) + 1, 1.0)
+}
+
+//@ java/awt/AlphaComposite.getInstance(I)Ljava/awt/AlphaComposite;
+pub fn composite_rule(vm: mut Vm, rule: i32) -> Ref ! Thrown {
+    return try composite_of(mut vm, rule, 1.0)
+}
+
+//@ java/awt/AlphaComposite.getInstance(IF)Ljava/awt/AlphaComposite;
+pub fn composite_of(vm: mut Vm, rule: i32, solid: f32) -> Ref ! Thrown {
+    if rule < 1 or rule > 12 {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "unknown composite rule")
+    }
+    if not (solid >= 0.0 and solid <= 1.0) {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "alpha value out of range")
+    }
+    return composite(mut vm, rule, solid)
+}
+
+//@ java/awt/AlphaComposite.derive(I)Ljava/awt/AlphaComposite;
+pub fn composite_derive_rule(vm: mut Vm, this: Ref, rule: i32) -> Ref ! Thrown {
+    let solid = try vm.get_f(this, 1)
+    return try composite_of(mut vm, rule, solid)
+}
+
+//@ java/awt/AlphaComposite.derive(F)Ljava/awt/AlphaComposite;
+pub fn composite_derive(vm: mut Vm, this: Ref, solid: f32) -> Ref ! Thrown {
+    let rule = try vm.get_i(this, 0)
+    return try composite_of(mut vm, rule, solid)
+}
+
+//@ java/awt/AlphaComposite.getRule()I
+pub fn composite_get_rule(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return try vm.get_i(this, 0)
+}
+
+//@ java/awt/AlphaComposite.getAlpha()F
+pub fn composite_get_alpha(vm: Vm, this: Ref) -> f32 ! Thrown {
+    return try vm.get_f(this, 1)
+}
+
+//@ java/awt/AlphaComposite.equals(Ljava/lang/Object;)Z
+pub fn composite_equals(vm: Vm, this: Ref, other: Ref) -> bool ! Thrown {
+    let rule = try vm.get_i(this, 0)
+    return vm.is_a(other, ALPHA_COMPOSITE) and rule == vm.peek_i(other, 0) and vm.peek_f(this, 1) == vm.peek_f(other, 1)
+}
+
+//@ java/awt/AlphaComposite.hashCode()I
+pub fn composite_hash(vm: Vm, this: Ref) -> i32 ! Thrown {
+    let rule = try vm.get_i(this, 0)
+    return i32.wrap(vm.peek_f(this, 1).to_bits()) * 31 + rule
+}
+
+// `BasicStroke`. refs: its dashes, a float[], or null. prims: how wide it is, its end, its join, how far a pointed one
+// goes and where the dashes begin.
+
+//@ java/awt/BasicStroke.<init>()V
+pub fn stroke_init_thin(vm: mut Vm, this: Ref) ! Thrown {
+    try stroke_init(mut vm, this, 1.0)
+}
+
+//@ java/awt/BasicStroke.<init>(F)V
+pub fn stroke_init(vm: mut Vm, this: Ref, wide: f32) ! Thrown {
+    try stroke_init_all(mut vm, this, wide, 2, 0, 10.0, NULL, 0.0)
+}
+
+//@ java/awt/BasicStroke.<init>(FII)V
+pub fn stroke_init_ends(vm: mut Vm, this: Ref, wide: f32, end: i32, join: i32) ! Thrown {
+    try stroke_init_all(mut vm, this, wide, end, join, 10.0, NULL, 0.0)
+}
+
+//@ java/awt/BasicStroke.<init>(FIIF)V
+pub fn stroke_init_most(vm: mut Vm, this: Ref, wide: f32, end: i32, join: i32, most: f32) ! Thrown {
+    try stroke_init_all(mut vm, this, wide, end, join, most, NULL, 0.0)
+}
+
+//@ java/awt/BasicStroke.<init>(FIIF[FF)V
+pub fn stroke_init_all(vm: mut Vm, this: Ref, wide: f32, end: i32, join: i32, most: f32, dashes: Ref, phase: f32) ! Thrown {
+    if wide < 0.0 {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "negative width")
+    }
+    if end < 0 or end > 2 {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "illegal end cap value")
+    }
+    if join < 0 or join > 2 {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "illegal line join value")
+    }
+    if join == 0 and most < 1.0 {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "miter limit < 1")
+    }
+    if dashes != NULL {
+        if phase < 0.0 {
+            fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "negative dash phase")
+        }
+        let all = try floats(vm, dashes)
+        if all.is_empty() {
+            fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "dash array length zero")
+        }
+        if all.any(|d| d < 0.0) {
+            fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "negative dash length")
+        }
+        if not all.any(|d| d > 0.0) {
+            fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "dash lengths all zero")
+        }
+        let kept = vm.new_with(FLOAT_ARRAY, Data.Floats(all))
+        vm.put_r(this, 0, kept)
+    }
+    vm.put_f(this, 0, wide)
+    vm.put_i(this, 1, end)
+    vm.put_i(this, 2, join)
+    vm.put_f(this, 3, most)
+    vm.put_f(this, 4, phase)
+}
+
+fn floats(vm: Vm, array: Ref) -> List<f32> ! Thrown {
+    var out: List<f32> = []
+    for i in 0..try vm.array_length(array) { out.push(try vm.load_f(array, i)) }
+    return out
+}
+
+//@ java/awt/BasicStroke.getLineWidth()F
+pub fn stroke_wide(vm: Vm, this: Ref) -> f32 ! Thrown {
+    return try vm.get_f(this, 0)
+}
+
+//@ java/awt/BasicStroke.getEndCap()I
+pub fn stroke_end(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return try vm.get_i(this, 1)
+}
+
+//@ java/awt/BasicStroke.getLineJoin()I
+pub fn stroke_join(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return try vm.get_i(this, 2)
+}
+
+//@ java/awt/BasicStroke.getMiterLimit()F
+pub fn stroke_most(vm: Vm, this: Ref) -> f32 ! Thrown {
+    return try vm.get_f(this, 3)
+}
+
+//@ java/awt/BasicStroke.getDashPhase()F
+pub fn stroke_phase(vm: Vm, this: Ref) -> f32 ! Thrown {
+    return try vm.get_f(this, 4)
+}
+
+//@ java/awt/BasicStroke.getDashArray()[F
+pub fn stroke_dashes(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let had = try vm.get_r(this, 0)
+    if had == NULL {
+        return NULL
+    }
+    let all = try floats(vm, had)
+    return vm.new_with(FLOAT_ARRAY, Data.Floats(all))
+}
+
+fn pen_of(vm: Vm, g: Ref) -> Pen ! Thrown {
+    let stroke = vm.peek_r(g, STROKE)
+    if stroke == NULL {
+        return Pen { wide: 1.0 }
+    }
+    let dashes = vm.peek_r(stroke, 0)
+    let all = if dashes == NULL { List<f32>() } else { try floats(vm, dashes) }
+    return Pen { wide: f64(vm.peek_f(stroke, 0)), end: vm.peek_i(stroke, 1), join: vm.peek_i(stroke, 2), most: f64(vm.peek_f(stroke, 3)), dashes: all.map(|d| f64(d)), phase: f64(vm.peek_f(stroke, 4)) }
+}
+
+// `RenderingHints`: a map whose keys and values are objects of their own.
+
+const KEYS: [str; 10] = ["KEY_ANTIALIASING", "KEY_RENDERING", "KEY_DITHERING", "KEY_TEXT_ANTIALIASING", "KEY_TEXT_LCD_CONTRAST", "KEY_FRACTIONALMETRICS", "KEY_INTERPOLATION", "KEY_ALPHA_INTERPOLATION", "KEY_COLOR_RENDERING", "KEY_STROKE_CONTROL"]
+const VALUES: [str; 32] = [
+    "VALUE_ANTIALIAS_ON", "VALUE_ANTIALIAS_OFF", "VALUE_ANTIALIAS_DEFAULT", "VALUE_RENDER_SPEED", "VALUE_RENDER_QUALITY", "VALUE_RENDER_DEFAULT",
+    "VALUE_DITHER_DISABLE", "VALUE_DITHER_ENABLE", "VALUE_DITHER_DEFAULT", "VALUE_TEXT_ANTIALIAS_ON", "VALUE_TEXT_ANTIALIAS_OFF",
+    "VALUE_TEXT_ANTIALIAS_DEFAULT", "VALUE_TEXT_ANTIALIAS_GASP", "VALUE_TEXT_ANTIALIAS_LCD_HRGB", "VALUE_TEXT_ANTIALIAS_LCD_HBGR",
+    "VALUE_TEXT_ANTIALIAS_LCD_VRGB", "VALUE_TEXT_ANTIALIAS_LCD_VBGR", "VALUE_FRACTIONALMETRICS_OFF", "VALUE_FRACTIONALMETRICS_ON",
+    "VALUE_FRACTIONALMETRICS_DEFAULT", "VALUE_INTERPOLATION_NEAREST_NEIGHBOR", "VALUE_INTERPOLATION_BILINEAR", "VALUE_INTERPOLATION_BICUBIC",
+    "VALUE_ALPHA_INTERPOLATION_SPEED", "VALUE_ALPHA_INTERPOLATION_QUALITY", "VALUE_ALPHA_INTERPOLATION_DEFAULT", "VALUE_COLOR_RENDER_SPEED",
+    "VALUE_COLOR_RENDER_QUALITY", "VALUE_COLOR_RENDER_DEFAULT", "VALUE_STROKE_DEFAULT", "VALUE_STROKE_NORMALIZE", "VALUE_STROKE_PURE",
+]
+
+//@ java/awt/RenderingHints.*:Ljava/awt/RenderingHints$Key;
+pub fn hint_key(vm: mut Vm, name: String) -> Ref {
+    let at = KEYS.position(|k| name == k) ?? KEYS.len()
+    return library_enum(mut vm, RENDERING_KEY, i32.wrap(at), name)
+}
+
+//@ java/awt/RenderingHints.*:Ljava/lang/Object;
+pub fn hint_value(vm: mut Vm, name: String) -> Ref {
+    let at = VALUES.position(|v| name == v) ?? VALUES.len()
+    return library_enum(mut vm, HINT_VALUE, i32.wrap(at), name)
+}
+
+fn new_hints(vm: mut Vm) -> Ref {
+    let made = vm.new_object(RENDERING_HINTS)
+    init_map(mut vm, made)
+    return made
+}
+
+//@ java/awt/RenderingHints.<init>(Ljava/util/Map;)V
+pub fn hints_init(vm: mut Vm, this: Ref, from: Ref) ! Thrown {
+    init_map(mut vm, this)
+    if from != NULL {
+        try put_all(mut vm, this, from)
+    }
+}
+
+//@ java/awt/RenderingHints.<init>(Ljava/awt/RenderingHints$Key;Ljava/lang/Object;)V
+pub fn hints_init_one(vm: mut Vm, this: Ref, key: Ref, value: Ref) ! Thrown {
+    init_map(mut vm, this)
+    try vm.not_null(key)
+    _ = try map_put(mut vm, this, key, value)
+}
+
+//@ java/awt/RenderingHints.add(Ljava/awt/RenderingHints;)V
+pub fn hints_add(vm: mut Vm, this: Ref, more: Ref) ! Thrown {
+    try vm.not_null(more)
+    try put_all(mut vm, this, more)
+}
+
+fn own_hints(vm: mut Vm, g: Ref) -> Ref ! Thrown {
+    let had = try vm.get_r(g, HINTS)
+    if had != NULL {
+        return had
+    }
+    let made = new_hints(mut vm)
+    vm.put_r(g, HINTS, made)
+    return made
+}
+
+//@ java/awt/Graphics2D.setRenderingHint(Ljava/awt/RenderingHints$Key;Ljava/lang/Object;)V
+pub fn set_hint(vm: mut Vm, this: Ref, key: Ref, value: Ref) ! Thrown {
+    try vm.not_null(key)
+    // A Graphics made from another starts with its hints, but has its own.
+    let had = try own_hints(mut vm, this)
+    let hints = new_hints(mut vm)
+    try put_all(mut vm, hints, had)
+    _ = try map_put(mut vm, hints, key, value)
+    vm.put_r(this, HINTS, hints)
+}
+
+//@ java/awt/Graphics2D.getRenderingHint(Ljava/awt/RenderingHints$Key;)Ljava/lang/Object;
+pub fn get_hint(vm: mut Vm, this: Ref, key: Ref) -> Ref ! Thrown {
+    let hints = try own_hints(mut vm, this)
+    return try (vm.hooks.map_get)(mut vm, hints, key)
+}
+
+//@ java/awt/Graphics2D.setRenderingHints(Ljava/util/Map;)V
+pub fn set_hints(vm: mut Vm, this: Ref, to: Ref) ! Thrown {
+    try vm.not_null(this)
+    try vm.not_null(to)
+    let hints = new_hints(mut vm)
+    try put_all(mut vm, hints, to)
+    vm.put_r(this, HINTS, hints)
+}
+
+//@ java/awt/Graphics2D.addRenderingHints(Ljava/util/Map;)V
+pub fn add_hints(vm: mut Vm, this: Ref, more: Ref) ! Thrown {
+    try vm.not_null(more)
+    let had = try own_hints(mut vm, this)
+    let hints = new_hints(mut vm)
+    try put_all(mut vm, hints, had)
+    try put_all(mut vm, hints, more)
+    vm.put_r(this, HINTS, hints)
+}
+
+//@ java/awt/Graphics2D.getRenderingHints()Ljava/awt/RenderingHints;
+pub fn get_hints(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let had = try own_hints(mut vm, this)
+    let hints = new_hints(mut vm)
+    try put_all(mut vm, hints, had)
+    return hints
+}
+
+/// The name of what's set for a key, such as `VALUE_ANTIALIAS_ON`, or nothing.
+pub fn hint(vm: mut Vm, g: Ref, key: str) -> String ! Thrown {
+    let hints = vm.peek_r(g, HINTS)
+    if hints == NULL {
+        return ""
+    }
+    let its_key = hint_key(mut vm, String(key))
+    let value = try (vm.hooks.map_get)(mut vm, hints, its_key)
+    return if value == NULL or vm.class_at(value) != HINT_VALUE { "" } else { try vm.text(library_name(vm, value)) }
+}
+
+fn library_name(vm: Vm, o: Ref) -> Ref {
+    return vm.peek_r(o, 0)
+}
+
+fn is_smooth(vm: mut Vm, g: Ref) -> bool ! Thrown {
+    return (try hint(mut vm, g, "KEY_ANTIALIASING")) == "VALUE_ANTIALIAS_ON"
+}
+
+// What it's limited to.
+
+fn whole(vm: Vm, image: Ref) -> Limits {
+    return Limits { left: 0, top: 0, right: vm.peek_i(image, WIDTH), bottom: vm.peek_i(image, HEIGHT) }
+}
+
+fn limits_of(vm: Vm, g: Ref, image: Ref) -> Limits {
+    let all = whole(vm, image)
+    if vm.peek_i(g, IS_CLIPPED) == 0 {
+        return all
+    }
+    return all.within(Limits { left: vm.peek_i(g, CLIP), top: vm.peek_i(g, CLIP + 1), right: vm.peek_i(g, CLIP + 2), bottom: vm.peek_i(g, CLIP + 3) })
+}
+
+fn put_limits(vm: mut Vm, g: Ref, to: Limits) {
+    vm.put_i(g, CLIP, to.left)
+    vm.put_i(g, CLIP + 1, to.top)
+    vm.put_i(g, CLIP + 2, to.right)
+    vm.put_i(g, CLIP + 3, to.bottom)
+    vm.put_i(g, IS_CLIPPED, 1)
+}
+
+// Limits it to a path that's on the image's own pixels, within what it's limited to already.
+fn clip_path(vm: mut Vm, g: Ref, p: Path, is_box: bool) ! Thrown {
+    let image = try image_of(vm, g)
+    if image == NULL {
+        return
+    }
+    let limits = limits_of(vm, g, image)
+    let cover = covered(p, limits, false) else {
+        put_limits(mut vm, g, Limits { left: 0, top: 0, right: 0, bottom: 0 })
+        return
+    }
+    let had = vm.peek_r(g, MASK)
+    let (w, h) = (vm.peek_i(image, WIDTH), vm.peek_i(image, HEIGHT))
+    put_limits(mut vm, g, Limits { left: cover.x, top: cover.y, right: cover.x + cover.w, bottom: cover.y + cover.h })
+    if is_box and had == NULL {
+        return
+    }
+    let mask = try vm.new_bytes(BYTE_ARRAY, w * h)
+    for row in 0..cover.h {
+        for column in 0..cover.w {
+            let at = (cover.y + row) * w + cover.x + column
+            let is_in = cover.much[usize.wrap(row * cover.w + column)] != 0 and (had == NULL or (try vm.load_b(had, at)) != 0)
+            if is_in { try vm.store_b(mask, at, 1) }
+        }
+    }
+    vm.put_r(g, MASK, mask)
+}
+
+//@ java/awt/Graphics.clipRect(IIII)V
+pub fn clip_rect(vm: mut Vm, this: Ref, x: i32, y: i32, w: i32, h: i32) ! Thrown {
+    try vm.not_null(this)
+    let m = at_of(vm, this)
+    try clip_path(mut vm, this, rectangle_path(f64(x), f64(y), f64(w.max(0)), f64(h.max(0))).turned(m), is_upright(m))
+}
+
+fn is_upright(m: Matrix) -> bool {
+    return (m[1] == 0.0 and m[2] == 0.0) or (m[0] == 0.0 and m[3] == 0.0)
+}
+
+fn unclip(vm: mut Vm, g: Ref) {
+    vm.put_i(g, IS_CLIPPED, 0)
+    vm.put_r(g, MASK, NULL)
+}
+
+//@ java/awt/Graphics.setClip(IIII)V
+pub fn set_clip_rect(vm: mut Vm, this: Ref, x: i32, y: i32, w: i32, h: i32) ! Thrown {
+    try vm.not_null(this)
+    unclip(mut vm, this)
+    try clip_rect(mut vm, this, x, y, w, h)
+}
+
+//@ java/awt/Graphics2D.clip(Ljava/awt/Shape;)V
+pub fn clip(vm: mut Vm, this: Ref, shape: Ref) ! Thrown {
+    try vm.not_null(this)
+    let m = at_of(vm, this)
+    let p = (try path_of(mut vm, shape)).turned(m)
+    let a1 = vm.class_at(shape) == AWT_RECTANGLE and is_upright(m)
+    try clip_path(mut vm, this, p, a1)
+}
+
+//@ java/awt/Graphics.setClip(Ljava/awt/Shape;)V
+pub fn set_clip(vm: mut Vm, this: Ref, shape: Ref) ! Thrown {
+    try vm.not_null(this)
+    unclip(mut vm, this)
+    if shape != NULL {
+        try clip(mut vm, this, shape)
+    }
+}
+
+/// The rectangle around it, in the numbers a plugin draws with.
+//@ java/awt/Graphics.getClipBounds()Ljava/awt/Rectangle;
+//@ java/awt/Graphics.getClipRect()Ljava/awt/Rectangle;
+//@ java/awt/Graphics.getClip()Ljava/awt/Shape;
+pub fn clip_bounds(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let image = try image_of(vm, this)
+    if image == NULL or vm.peek_i(this, IS_CLIPPED) == 0 {
+        return NULL
+    }
+    if vm.peek_r(this, MASK) != NULL {
+        fail cannot(mut vm, "java/awt/Graphics.getClip of a part that's no rectangle")
+    }
+    let l = limits_of(vm, this, image)
+    let back = undone(at_of(vm, this)) ?? SAME
+    let p = rectangle_path(f64(l.left), f64(l.top), f64(l.right - l.left), f64(l.bottom - l.top)).turned(back)
+    let made = vm.new_object(AWT_RECTANGLE)
+    let (a, b) = (p.steps[0].at, p.steps[2].at)
+    try geometry.set_frame(mut vm, made, a[0].min(b[0]), a[1].min(b[1]), (b[0] - a[0]).abs(), (b[1] - a[1]).abs())
+    return made
+}
+
+// Putting it on the image.
+
+// The rule colors go on by, and how solid they're left, of 255.
+fn rule_of(vm: Vm, g: Ref) -> (i32, i32) {
+    let its = vm.peek_r(g, COMPOSITE)
+    return if its == NULL { (OVER, 255) } else { (vm.peek_i(its, 0), i32.saturate(f64(vm.peek_f(its, 1)) * 255.0 + 0.5)) }
+}
+
+fn color_of(vm: Vm, g: Ref) -> i32 {
+    let color = vm.peek_r(g, COLOR)
+    return if color == NULL { -1 } else { vm.peek_i(color, 0) }
+}
+
+fn check_colors(vm: mut Vm, image: Ref) ! Thrown {
+    if is_gray(vm.peek_i(image, TYPE)) {
+        fail cannot(mut vm, "drawing a color onto a gray java/awt/image/BufferedImage")
+    }
+}
+
+// Colors each pixel by how much of it is covered.
+fn paint_cover(vm: mut Vm, g: Ref, image: Ref, cover: Cover, color: i32) ! Thrown {
+    try check_colors(mut vm, image)
+    let (rule, solid) = rule_of(vm, g)
+    let over = if solid == 255 { color } else { faded(color, solid) }
+    let mask = vm.peek_r(g, MASK)
+    let across = vm.peek_i(image, WIDTH)
+    let opaque = is_solid(vm.peek_i(image, TYPE))
+    var pixels = taken(vm, image, cover.x, cover.y, cover.w, cover.h)
+    for i in 0..pixels.len() {
+        let much = i32(cover.much[i])
+        if much == 0 {
+            continue
+        }
+        if mask != NULL {
+            let at = i32.wrap(i)
+            if (try vm.load_b(mask, (cover.y + at / cover.w) * across + cover.x + at % cover.w)) == 0 {
+                continue
+            }
+        }
+        let v = combined(rule, over, pixels[i], much)
+        pixels[i] = if opaque { v | i32.wrap(0xff000000u32) } else { v }
+    }
+    put_colors(mut vm, image, cover.x, cover.y, cover.w, cover.h, pixels)
+}
+
+// Colors back into an image, whose palette may only have some near them.
+fn put_colors(vm: mut Vm, image: Ref, x: i32, y: i32, w: i32, h: i32, colors: List<i32>) {
+    let model = vm.peek_r(image, 1)
+    if model == NULL {
+        put_back(mut vm, image, x, y, w, h, colors)
+        return
+    }
+    let places = colors.map(|v| images.nearest_in(vm, model, v))
+    put_back(mut vm, image, x, y, w, h, places)
+}
+
+fn fill_path(vm: mut Vm, g: Ref, p: Path) ! Thrown {
+    let image = try image_of(vm, g)
+    if image == NULL {
+        return
+    }
+    let smooth = try is_smooth(mut vm, g)
+    let cover = covered(p.turned(at_of(vm, g)), limits_of(vm, g, image), smooth) else return
+    let a1 = color_of(vm, g)
+    try paint_cover(mut vm, g, image, cover, a1)
+}
+
+/// Fills a path that's on the image's own pixels, smoothly or not: text.
+pub fn fill_ready(vm: mut Vm, g: Ref, p: Path, smooth: bool) ! Thrown {
+    let image = try image_of(vm, g)
+    if image == NULL {
+        return
+    }
+    let cover = covered(p, limits_of(vm, g, image), smooth) else return
+    let a2 = color_of(vm, g)
+    try paint_cover(mut vm, g, image, cover, a2)
+}
+
+/// Where a Graphics puts what's drawn at a place.
+pub fn place_of(vm: Vm, g: Ref) -> Matrix {
+    return at_of(vm, g)
+}
+
+//@ java/awt/Graphics2D.fill(Ljava/awt/Shape;)V
+pub fn fill(vm: mut Vm, this: Ref, shape: Ref) ! Thrown {
+    let p = try path_of(mut vm, shape)
+    try fill_path(mut vm, this, p)
+}
+
+//@ java/awt/Graphics.fillRect(IIII)V
+pub fn fill_rect(vm: mut Vm, this: Ref, x: i32, y: i32, w: i32, h: i32) ! Thrown {
+    if w > 0 and h > 0 {
+        try fill_path(mut vm, this, rectangle_path(f64(x), f64(y), f64(w), f64(h)))
+    }
+}
+
+/// What was there is replaced by the background, however clear that is.
+//@ java/awt/Graphics.clearRect(IIII)V
+pub fn clear_rect(vm: mut Vm, this: Ref, x: i32, y: i32, w: i32, h: i32) ! Thrown {
+    let image = try image_of(vm, this)
+    if image == NULL or w <= 0 or h <= 0 {
+        return
+    }
+    let with = try create(mut vm, this)
+    let how = composite(mut vm, 2, 1.0)
+    let color = try get_background(mut vm, this)
+    vm.put_r(with, COMPOSITE, how)
+    vm.put_r(with, COLOR, color)
+    try fill_rect(mut vm, with, x, y, w, h)
+}
+
+//@ java/awt/Graphics.fillOval(IIII)V
+pub fn fill_oval(vm: mut Vm, this: Ref, x: i32, y: i32, w: i32, h: i32) ! Thrown {
+    if w > 0 and h > 0 {
+        try fill_path(mut vm, this, oval_path(f64(x), f64(y), f64(w), f64(h)))
+    }
+}
+
+//@ java/awt/Graphics.fillRoundRect(IIIIII)V
+pub fn fill_round_rect(vm: mut Vm, this: Ref, x: i32, y: i32, w: i32, h: i32, wide: i32, high: i32) ! Thrown {
+    if w > 0 and h > 0 {
+        try fill_path(mut vm, this, round_path(f64(x), f64(y), f64(w), f64(h), f64(wide), f64(high)))
+    }
+}
+
+//@ java/awt/Graphics.fillPolygon([I[II)V
+pub fn fill_polygon(vm: mut Vm, this: Ref, xs: Ref, ys: Ref, count: i32) ! Thrown {
+    let a3 = try polygon_path(vm, xs, ys, count, true)
+    try fill_path(mut vm, this, a3)
+}
+
+//@ java/awt/Graphics.fillPolygon(Ljava/awt/Polygon;)V
+pub fn fill_a_polygon(vm: mut Vm, this: Ref, polygon: Ref) ! Thrown {
+    try fill(mut vm, this, polygon)
+}
+
+// Lines.
+
+// Draws along a path with the pen that's set: a thin one goes from pixel to pixel, and any other is a shape.
+fn draw_path(vm: mut Vm, g: Ref, p: Path) ! Thrown {
+    let image = try image_of(vm, g)
+    if image == NULL {
+        return
+    }
+    let pen = try pen_of(vm, g)
+    let m = at_of(vm, g)
+    let smooth = try is_smooth(mut vm, g)
+    let grown_by = (m[0] * m[3] - m[1] * m[2]).abs().sqrt()
+    let limits = limits_of(vm, g, image)
+    if not smooth and pen.dashes.is_empty() and pen.wide * grown_by <= 1.0 {
+        try check_colors(mut vm, image)
+        var at: List<(i32, i32)> = []
+        for (part, closed) in painting.corners(p.turned(m)) {
+            for i in 0..part.len() {
+                if i + 1 == part.len() and not closed {
+                    break
+                }
+                let (a, b) = (part[i], part[(i + 1) % part.len()])
+                thin_line(i32.saturate(a.0.floor()), i32.saturate(a.1.floor()), i32.saturate(b.0.floor()), i32.saturate(b.1.floor()), limits, mut at)
+            }
+        }
+        // Each pixel once, however many lines go through it.
+        at.sort_by(|a, b| if a.1 != b.1 { a.1.cmp(b.1) } else { a.0.cmp(b.0) })
+        var last: (i32, i32) = (-1, -1)
+        for one in at {
+            let a1 = color_of(vm, g)
+            if one != last { try paint_cover(mut vm, g, image, Cover { x: one.0, y: one.1, w: 1, h: 1, much: [255] }, a1) }
+            last = one
+        }
+        return
+    }
+    // Unless it's told to be exact, Java draws along the middles of the pixels.
+    let exact = (try hint(mut vm, g, "KEY_STROKE_CONTROL")) == "VALUE_STROKE_PURE"
+    let line = if exact { p.turned(SAME) } else { p.turned([1.0, 0.0, 0.0, 1.0, 0.5, 0.5]) }
+    let cover = covered(stroked(line, pen).turned(m), limits, smooth) else return
+    let a2 = color_of(vm, g)
+    try paint_cover(mut vm, g, image, cover, a2)
+}
+
+//@ java/awt/Graphics2D.draw(Ljava/awt/Shape;)V
+pub fn draw(vm: mut Vm, this: Ref, shape: Ref) ! Thrown {
+    let p = try path_of(mut vm, shape)
+    try draw_path(mut vm, this, p)
+}
+
+//@ java/awt/Graphics.drawLine(IIII)V
+pub fn draw_line(vm: mut Vm, this: Ref, x: i32, y: i32, to_x: i32, to_y: i32) ! Thrown {
+    var p = Path()
+    p.go(f64(x), f64(y))
+    p.line(f64(to_x), f64(to_y))
+    try draw_path(mut vm, this, p)
+}
+
+/// It's a pixel wider and higher than what `fillRect` fills with the same numbers.
+//@ java/awt/Graphics.drawRect(IIII)V
+pub fn draw_rect(vm: mut Vm, this: Ref, x: i32, y: i32, w: i32, h: i32) ! Thrown {
+    if w >= 0 and h >= 0 {
+        try draw_path(mut vm, this, rectangle_path(f64(x), f64(y), f64(w), f64(h)))
+    }
+}
+
+//@ java/awt/Graphics.drawOval(IIII)V
+pub fn draw_oval(vm: mut Vm, this: Ref, x: i32, y: i32, w: i32, h: i32) ! Thrown {
+    if w >= 0 and h >= 0 {
+        try draw_path(mut vm, this, oval_path(f64(x), f64(y), f64(w), f64(h)))
+    }
+}
+
+//@ java/awt/Graphics.drawRoundRect(IIIIII)V
+pub fn draw_round_rect(vm: mut Vm, this: Ref, x: i32, y: i32, w: i32, h: i32, wide: i32, high: i32) ! Thrown {
+    if w >= 0 and h >= 0 {
+        try draw_path(mut vm, this, round_path(f64(x), f64(y), f64(w), f64(h), f64(wide), f64(high)))
+    }
+}
+
+//@ java/awt/Graphics.drawPolygon([I[II)V
+pub fn draw_polygon(vm: mut Vm, this: Ref, xs: Ref, ys: Ref, count: i32) ! Thrown {
+    let a3 = try polygon_path(vm, xs, ys, count, true)
+    try draw_path(mut vm, this, a3)
+}
+
+//@ java/awt/Graphics.drawPolygon(Ljava/awt/Polygon;)V
+pub fn draw_a_polygon(vm: mut Vm, this: Ref, polygon: Ref) ! Thrown {
+    try draw(mut vm, this, polygon)
+}
+
+//@ java/awt/Graphics.drawPolyline([I[II)V
+pub fn draw_polyline(vm: mut Vm, this: Ref, xs: Ref, ys: Ref, count: i32) ! Thrown {
+    let a4 = try polygon_path(vm, xs, ys, count, false)
+    try draw_path(mut vm, this, a4)
+}
+
+// Pictures.
+
+// How a picture's pixels are taken between each other: 0, 1 or 2 as `sampled` has it.
+fn between(vm: mut Vm, g: Ref) -> i32 ! Thrown {
+    let name = try hint(mut vm, g, "KEY_INTERPOLATION")
+    return if name == "VALUE_INTERPOLATION_BILINEAR" { 1 } else if name == "VALUE_INTERPOLATION_BICUBIC" { 2 } else { 0 }
+}
+
+// Draws the part of a picture from `left` and `top` up to `right` and `bottom`, by where its pixels go to.
+fn draw_part(vm: mut Vm, g: Ref, from: Ref, part: Limits, m: Matrix, under: Ref) ! Thrown {
+    let to = try image_of(vm, g)
+    if from == NULL or to == NULL {
+        return
+    }
+    if not vm.is_a(from, BUFFERED_IMAGE) {
+        let what = vm.class_name(vm.class_at(from))
+        fail cannot(mut vm, "java/awt/Graphics.drawImage of a {what}")
+    }
+    let (w, h) = (vm.peek_i(from, WIDTH), vm.peek_i(from, HEIGHT))
+    let its = part.within(Limits { left: 0, top: 0, right: w, bottom: h })
+    let all = after(at_of(vm, g), m)
+    let back = undone(all) else return
+    if its.is_empty() {
+        return
+    }
+    let gray_from = is_gray(vm.peek_i(from, TYPE))
+    let gray_to = is_gray(vm.peek_i(to, TYPE))
+    if gray_to and not gray_from {
+        fail cannot(mut vm, "java/awt/Graphics.drawImage of a color image onto a gray one")
+    }
+    // The rectangle around where its corners go.
+    var (left, top, right, bottom) = (f64.INFINITY, f64.INFINITY, -f64.INFINITY, -f64.INFINITY)
+    for (x, y) in [(its.left, its.top), (its.right, its.top), (its.right, its.bottom), (its.left, its.bottom)] {
+        let (at_x, at_y) = moved(all, f64(x), f64(y))
+        left = left.min(at_x)
+        right = right.max(at_x)
+        top = top.min(at_y)
+        bottom = bottom.max(at_y)
+    }
+    let area = limits_of(vm, g, to).within(Limits { left: i32.saturate(left.floor()), top: i32.saturate(top.floor()), right: i32.saturate(right.ceil()), bottom: i32.saturate(bottom.ceil()) })
+    if area.is_empty() {
+        return
+    }
+    let how = if gray_to { 0 } else { try between(mut vm, g) }
+    let (rule, solid) = rule_of(vm, g)
+    let mask = vm.peek_r(g, MASK)
+    let across = vm.peek_i(to, WIDTH)
+    let opaque = is_solid(vm.peek_i(to, TYPE))
+    let below = if under == NULL { 0 } else { vm.peek_i(under, 0) }
+    var source = as_colors(vm, from, taken(vm, from, 0, 0, w, h))
+    if gray_from and not gray_to {
+        // Drawn onto colors, a gray stays the number it is.
+        source = source.map(|v| gray(v))
+    }
+    let (wide, high) = (area.right - area.left, area.bottom - area.top)
+    var pixels = taken(vm, to, area.left, area.top, wide, high)
+    var at: usize = 0
+    for row in area.top..area.bottom {
+        for column in area.left..area.right {
+            at += 1
+            let (x, y) = moved(back, f64(column) + 0.5, f64(row) + 0.5)
+            // A place that's worked out a hair before a pixel's edge is on it.
+            let (its_x, its_y) = (x + 1e-9, y + 1e-9)
+            if its_x < f64(its.left) or its_y < f64(its.top) or its_x >= f64(its.right) or its_y >= f64(its.bottom) {
+                continue
+            }
+            if mask != NULL and (try vm.load_b(mask, row * across + column)) == 0 {
+                continue
+            }
+            var v = sampled(source, w, h, its_x, its_y, how)
+            if gray_to {
+                pixels[at - 1] = v
+                continue
+            }
+            if under != NULL { v = combined(OVER, v, below, 255) }
+            let made = combined(rule, if solid == 255 { v } else { faded(v, solid) }, pixels[at - 1], 255)
+            pixels[at - 1] = if opaque { made | i32.wrap(0xff000000u32) } else { made }
+        }
+    }
+    put_colors(mut vm, to, area.left, area.top, wide, high, pixels)
+}
+
+fn size_of(vm: Vm, image: Ref) -> (i32, i32) {
+    return if image == NULL or not vm.is_a(image, BUFFERED_IMAGE) { (0, 0) } else { (vm.peek_i(image, WIDTH), vm.peek_i(image, HEIGHT)) }
+}
+
+fn draw_at(vm: mut Vm, g: Ref, from: Ref, x: i32, y: i32, w: i32, h: i32, under: Ref) -> bool ! Thrown {
+    try vm.not_null(g)
+    let (wide, high) = size_of(vm, from)
+    if from != NULL and w != 0 and h != 0 {
+        // One turned around has its other side where it begins.
+        let m = [f64(w) / f64(wide.max(1)), 0.0, 0.0, f64(h) / f64(high.max(1)), f64(x), f64(y)]
+        try draw_part(mut vm, g, from, Limits { left: 0, top: 0, right: wide, bottom: high }, m, under)
+    }
+    return true
+}
+
+//@ java/awt/Graphics.drawImage(Ljava/awt/Image;IILjava/awt/image/ImageObserver;)Z
+pub fn draw_image(vm: mut Vm, this: Ref, from: Ref, x: i32, y: i32, _observer: Ref) -> bool ! Thrown {
+    let (w, h) = size_of(vm, from)
+    return try draw_at(mut vm, this, from, x, y, w.max(1), h.max(1), NULL)
+}
+
+/// Each pixel is that of the other image its middle falls on, unless a hint asks for a better way.
+//@ java/awt/Graphics.drawImage(Ljava/awt/Image;IIIILjava/awt/image/ImageObserver;)Z
+pub fn draw_image_sized(vm: mut Vm, this: Ref, from: Ref, x: i32, y: i32, w: i32, h: i32, _observer: Ref) -> bool ! Thrown {
+    return try draw_at(mut vm, this, from, x, y, w, h, NULL)
+}
+
+//@ java/awt/Graphics.drawImage(Ljava/awt/Image;IILjava/awt/Color;Ljava/awt/image/ImageObserver;)Z
+pub fn draw_image_over(vm: mut Vm, this: Ref, from: Ref, x: i32, y: i32, under: Ref, _observer: Ref) -> bool ! Thrown {
+    let (w, h) = size_of(vm, from)
+    return try draw_at(mut vm, this, from, x, y, w.max(1), h.max(1), under)
+}
+
+//@ java/awt/Graphics.drawImage(Ljava/awt/Image;IIIILjava/awt/Color;Ljava/awt/image/ImageObserver;)Z
+pub fn draw_image_sized_over(vm: mut Vm, this: Ref, from: Ref, x: i32, y: i32, w: i32, h: i32, under: Ref, _observer: Ref) -> bool ! Thrown {
+    return try draw_at(mut vm, this, from, x, y, w, h, under)
+}
+
+/// One rectangle of a picture into another. Corners the other way around turn it.
+//@ java/awt/Graphics.drawImage(Ljava/awt/Image;IIIIIIIILjava/awt/image/ImageObserver;)Z
+pub fn draw_image_part(vm: mut Vm, this: Ref, from: Ref, x: i32, y: i32, to_x: i32, to_y: i32, its_x: i32, its_y: i32, its_to_x: i32, its_to_y: i32, observer: Ref) -> bool ! Thrown {
+    return try draw_image_part_over(mut vm, this, from, x, y, to_x, to_y, its_x, its_y, its_to_x, its_to_y, NULL, observer)
+}
+
+//@ java/awt/Graphics.drawImage(Ljava/awt/Image;IIIIIIIILjava/awt/Color;Ljava/awt/image/ImageObserver;)Z
+pub fn draw_image_part_over(vm: mut Vm, this: Ref, from: Ref, x: i32, y: i32, to_x: i32, to_y: i32, its_x: i32, its_y: i32, its_to_x: i32, its_to_y: i32, under: Ref, _observer: Ref) -> bool ! Thrown {
+    try vm.not_null(this)
+    if from == NULL or x == to_x or y == to_y or its_x == its_to_x or its_y == its_to_y {
+        return true
+    }
+    let across = (f64(to_x) - f64(x)) / (f64(its_to_x) - f64(its_x))
+    let down = (f64(to_y) - f64(y)) / (f64(its_to_y) - f64(its_y))
+    let part = Limits { left: its_x.min(its_to_x), top: its_y.min(its_to_y), right: its_x.max(its_to_x), bottom: its_y.max(its_to_y) }
+    try draw_part(mut vm, this, from, part, [across, 0.0, 0.0, down, f64(x) - f64(its_x) * across, f64(y) - f64(its_y) * down], under)
+    return true
+}
+
+//@ java/awt/Graphics2D.drawImage(Ljava/awt/Image;Ljava/awt/geom/AffineTransform;Ljava/awt/image/ImageObserver;)Z
+pub fn draw_image_turned(vm: mut Vm, this: Ref, from: Ref, by: Ref, _observer: Ref) -> bool ! Thrown {
+    try vm.not_null(this)
+    if from == NULL {
+        return true
+    }
+    let m = if by == NULL { SAME } else { try matrix(vm, by) }
+    let (w, h) = size_of(vm, from)
+    try draw_part(mut vm, this, from, Limits { left: 0, top: 0, right: w, bottom: h }, m, NULL)
+    return true
+}
+
+//@ java/awt/Graphics2D.drawRenderedImage(Ljava/awt/image/RenderedImage;Ljava/awt/geom/AffineTransform;)V
+pub fn draw_rendered(vm: mut Vm, this: Ref, from: Ref, by: Ref) ! Thrown {
+    _ = try draw_image_turned(mut vm, this, from, by, NULL)
+}
+
+/// A copy in another size. A size below 0 is whatever keeps its shape. `SCALE_SMOOTH` and `SCALE_AREA_AVERAGING` give
+/// each pixel the mean of those it's made of, and the others the nearest.
+//@ java/awt/Image.getScaledInstance(III)Ljava/awt/Image;
+pub fn scaled(vm: mut Vm, this: Ref, w: i32, h: i32, how: i32) -> Ref ! Thrown {
+    if w == 0 or h == 0 {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Width ({w}) and height ({h}) must be non-zero")
+    }
+    try vm.not_null(this)
+    let (across, down) = size_of(vm, this)
+    let wide = if w > 0 { w } else if h > 0 { i32.saturate(f64(across) * f64(h) / f64(down)).max(1) } else { across }
+    let high = if h > 0 { h } else if w > 0 { i32.saturate(f64(down) * f64(w) / f64(across)).max(1) } else { down }
+    let made = vm.new_object(BUFFERED_IMAGE)
+    try init_image(mut vm, made, wide, high, 2)
+    var source = as_colors(vm, this, taken(vm, this, 0, 0, across, down))
+    if is_gray(vm.peek_i(this, TYPE)) { source = source.map(|v| gray(v)) }
+    let mean = how & 4 != 0 or how & 16 != 0
+    var out = List<i32>()
+    for row in 0..high {
+        for column in 0..wide {
+            if mean {
+                out.push(mean_of(source, across, f64(column) * f64(across) / f64(wide), f64(row) * f64(down) / f64(high), f64(column + 1) * f64(across) / f64(wide), f64(row + 1) * f64(down) / f64(high)))
+            } else {
+                let x = i64(column) * i64(across) / i64(wide)
+                let y = i64(row) * i64(down) / i64(high)
+                out.push(source[usize.wrap(y * i64(across) + x)])
+            }
+        }
+    }
+    put_back(mut vm, made, 0, 0, wide, high, out)
+    return made
+}
+
+fn mean_of(pixels: List<i32>, across: i32, left: f64, top: f64, right: f64, bottom: f64) -> i32 {
+    var (solid, red, green, blue, area) = (0.0, 0.0, 0.0, 0.0, 0.0)
+    for y in i32.saturate(top.floor())..i32.saturate((bottom - 1e-9).ceil()) {
+        let part_y = bottom.min(f64(y) + 1.0) - top.max(f64(y))
+        for x in i32.saturate(left.floor())..i32.saturate((right - 1e-9).ceil()) {
+            let part = part_y * (right.min(f64(x) + 1.0) - left.max(f64(x)))
+            let v = pixels[usize.wrap(y) * usize.wrap(across) + usize.wrap(x)]
+            let a = f64((v >> 24) & 0xff) * part
+            area += part
+            solid += a
+            red += a * f64((v >> 16) & 0xff)
+            green += a * f64((v >> 8) & 0xff)
+            blue += a * f64(v & 0xff)
+        }
+    }
+    if solid <= 0.0 or area <= 0.0 {
+        return 0
+    }
+    var out = i32.saturate(solid / area + 0.5).min(255)
+    for v in [red, green, blue] { out = (out << 8) | i32.saturate(v / solid + 0.5).min(255) }
+    return out
+}
