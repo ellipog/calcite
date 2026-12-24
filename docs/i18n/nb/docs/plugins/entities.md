@@ -5,7 +5,7 @@ description: Les posisjon, bevegelse og tilstand, og spawn, flytt, skad eller en
 
 # Entiteter
 
-En plugin bruker et handle av typen `Entity` for å vise til en entitet og leser den som et `EntitySnapshot`. Entitetskall kjøres i en region og gjelder entitetene der.
+En plugin bruker et handle av typen `Entity` for å vise til en entitet og leser den som et `EntitySnapshot`. Entitetskall kjøres i en region og gjelder entitetene der. En [live-instans](live-instance.md#entities) har egne kall for alle entiteter på serveren.
 
 ```calx
 import calcite.{AbiError, RegionCtx}
@@ -124,7 +124,7 @@ import calcite.attrs.{command, plugin}
 import calcite.kit.{Source, Text, from_bytes, to_bytes}
 import std.nbt.{Tag}
 
-@plugin(id: "strike", name: "Strike", version: "0.1.0", api: "1.21")
+@plugin(id: "strike", name: "Strike", version: "0.1.0", api: "1.23")
 pub struct StrikePlugin {
     strike: Strike
 }

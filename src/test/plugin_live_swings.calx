@@ -1,0 +1,136 @@
+/// Checks a live instance swings a player's arm for those who see them, and for themselves where it
+/// asks, and a mob's and an armor stand's (CAL-2676).
+module test.plugin_live_swings
+
+import protocol.ids.{packet_names}
+import protocol.play.{ServerboundMovePlayerPos}
+import protocol.state.{Bound, State}
+import protocol.wire.{Reader}
+import std.env.{variable}
+import test.support.hostile.{Rig, chunks_received, packet, stopped}
+import test.support.live_probe.{joined, lines, probe, probe_server, step, went}
+import test.support.plugin_fixture.{live_fixture, run_child}
+
+const ID: str = "probe"
+
+const IMPORTS: str = "AbiError, Entity, LIVE_REMOVE_DISCARD, Location, REGISTRY_ENTITY_TYPE, REGISTRY_ITEM"
+
+const CODE: str = #"
+struct Probe {
+    pig: u64 = 0
+}
+
+fn register(ctx: GlobalCtx) ! AbiError {
+    _ = try ctx.registry_register(REGISTRY_ITEM, "cannon", nbt("\{base:'minecraft:stick',swings:0b\}"))
+}
+
+fn swing(ctx: LiveCtx, who: str, e: Entity, hand: u32, to_self: bool) {
+    if let err(x) = ctx.live_entity_swing(e, hand, to_self) { say(ctx, "{who}: {x.name()}") }
+}
+
+impl Probe {
+    fn other(self, _ctx: LiveCtx, _what: u32, _input: List<u8>) -> bool ! AbiError {
+        return self.pig == 1
+    }
+
+    fn step(mut self, ctx: LiveCtx, n: i32, world: World, player: Player) ! AbiError {
+        let me = Entity { raw: (try ctx.live_player(player)).entity }
+        if n == 1 {
+            swing(ctx, "me", me, 0, true)
+        } else if n == 2 {
+            swing(ctx, "me", me, 1, false)
+        } else if n == 3 {
+            swing(ctx, "me", me, 0, true)
+            swing(ctx, "me again", me, 1, true)
+        } else if n == 4 {
+            swing(ctx, "a third hand", me, 2, true)
+        } else if n == 5 {
+            let at = Location { x: 5.5, y: -60.0, z: 5.5, yaw: 0.0f32, pitch: 0.0f32 }
+            let pig = try ctx.live_entity_spawn(world, try ctx.id_resolve(REGISTRY_ENTITY_TYPE, "pig"), at, nbt("\{NoAI:1b,Silent:1b\}"))
+            let stand = try ctx.live_entity_spawn(world, try ctx.id_resolve(REGISTRY_ENTITY_TYPE, "armor_stand"), at, [])
+            let boat = try ctx.live_entity_spawn(world, try ctx.id_resolve(REGISTRY_ENTITY_TYPE, "oak_boat"), at, [])
+            self.pig = pig.raw
+            swing(ctx, "a stand", stand, 1, true)
+            swing(ctx, "a boat", boat, 0, false)
+        } else if n == 6 {
+            swing(ctx, "a pig", Entity { raw: self.pig }, 0, false)
+        } else if n == 7 {
+            try ctx.live_entity_remove(Entity { raw: self.pig }, LIVE_REMOVE_DISCARD)
+            swing(ctx, "no pig", Entity { raw: self.pig }, 0, false)
+        }
+    }
+}
+"#
+
+// The swings the player `client` was sent since it was last asked: whose, the hand, the animation's
+// kind and its ticks.
+fn swings(rig: mut Rig, client: usize, me: i32) -> String {
+    let names = packet_names(State.Play, Bound.Clientbound)
+    let raw = rig.clients[client].play_bytes.copy() ?? List<(i32, List<u8>)>()
+    rig.clients[client].play_bytes = some(List<(i32, List<u8>)>())
+    var out = List<String>()
+    for (at, body) in raw {
+        if names[usize.wrap(at)] != "swing_animation" { continue }
+        var r = Reader.new(body.copy())
+        let who = if r.varint()! == me { "steve" } else { "another" }
+        out.push("{who} {r.rest()}")
+    }
+    return if out.is_empty() { String("none") } else { out.join(", ") }
+}
+
+// Step `n`, and the swings Steve and Alex were sent of it, once an earlier swing is over.
+fn swung(rig: mut Rig, steve: usize, alex: usize, n: i32) -> String {
+    rig.tick_n(8)
+    let me = rig.clients[steve].id
+    _ = swings(mut rig, steve, me)
+    _ = swings(mut rig, alex, me)
+    let said = step(mut rig, steve, n)
+    let mine = swings(mut rig, steve, me)
+    return "{said}, steve sent {mine}, alex sent {swings(mut rig, alex, me)}"
+}
+
+pub fn main() {
+    if variable("CALCITE_LIVE_SWINGS") == none {
+        let built = live_fixture("swings", ID, probe(IMPORTS, CODE), "\"live\", \"registries\"") else return
+        run_child("plugin_live_swings", "CALCITE_LIVE_SWINGS", built)
+        println("ok")
+        return
+    }
+    var rig = probe_server(variable("CALCITE_LIVE_SWINGS")!, ID)
+    _ = lines(mut rig)
+    let steve = joined(mut rig, "Steve")
+    let alex = joined(mut rig, "Alex")
+    for client in [steve, alex] {
+        for _ in 0..6 {
+            rig.tick_n(1)
+            rig.send(client, chunks_received())
+        }
+        rig.send(client, packet(ServerboundMovePlayerPos { x: 2.0, y: -60.0, z: 3.125, flags: 1u8 }, State.Play))
+        rig.tick_n(2)
+    }
+    var got = List<String>()
+    got.push("by itself {swung(mut rig, steve, alex, 0)}")
+    got.push("to all {swung(mut rig, steve, alex, 1)}")
+    got.push("to others, off hand {swung(mut rig, steve, alex, 2)}")
+    got.push("twice {swung(mut rig, steve, alex, 3)}")
+    got.push("a wrong hand {swung(mut rig, steve, alex, 4)}")
+    rig.console(String("item replace entity Steve weapon.mainhand with probe:cannon"))
+    got.push("held still {swung(mut rig, steve, alex, 1)}")
+    got.push("the other hand {swung(mut rig, steve, alex, 2)}")
+    got.push("others {swung(mut rig, steve, alex, 5)}")
+    got.push("seen {swung(mut rig, steve, alex, 6)}")
+    got.push("gone {swung(mut rig, steve, alex, 7)}")
+    stopped(mut rig)
+    went(got, [
+        "by itself [], steve sent none, alex sent steve [0, 1, 6], steve [0, 1, 6]",
+        "to all [], steve sent steve [0, 1, 6], alex sent steve [0, 1, 6], steve [0, 1, 6], steve [0, 1, 6]",
+        "to others, off hand [], steve sent none, alex sent steve [1, 1, 6], steve [0, 1, 6], steve [0, 1, 6]",
+        "twice [], steve sent steve [0, 1, 6], steve [1, 1, 6], alex sent steve [0, 1, 6], steve [1, 1, 6], steve [0, 1, 6], steve [0, 1, 6]",
+        "a wrong hand [a third hand: bad_argument], steve sent none, alex sent steve [0, 1, 6], steve [0, 1, 6]",
+        "held still [], steve sent none, alex sent none",
+        "the other hand [], steve sent none, alex sent steve [1, 1, 6]",
+        "others [a boat: bad_argument], steve sent another [1, 1, 6], alex sent another [1, 1, 6]",
+        "seen [], steve sent another [0, 1, 6], alex sent another [0, 1, 6]",
+        "gone [no pig: stale_handle], steve sent none, alex sent none",
+    ])
+}

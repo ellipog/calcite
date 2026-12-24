@@ -82,4 +82,6 @@ Mottakerpluginen får dataene på kanalen i den globale instansen på samme måt
 
 Når en plugin lastes ut, forkastes oppgavene og alle meldinger til og fra pluginen.
 
+I en plugin med en [live-instans](live-instance.md#later) ser oppgaver og meldinger minnet til instansen, men de kan ikke bruke `live_*`-funksjonene.
+
 Se [oppgaver](../../../../../docs/plugins/api/task.md) og [meldinger](../../../../../docs/plugins/api/message.md).

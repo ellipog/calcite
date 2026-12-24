@@ -5,7 +5,7 @@ description: Läsa entiteters position, rörelse och tillstånd, samt spawna, fl
 
 # Entiteter
 
-En plugin namnger en entitet med ett `Entity`-handtag och läser den som en `EntitySnapshot`. Entitetsanrop körs i en region och arbetar med entiteter i den regionen.
+En plugin namnger en entitet med ett `Entity`-handtag och läser den som en `EntitySnapshot`. Entitetsanrop körs i en region och arbetar med entiteter i den regionen. En [liveinstans](live-instance.md#entities) har egna anrop, för varje entitet på servern.
 
 ```calx
 import calcite.{AbiError, RegionCtx}
@@ -124,7 +124,7 @@ import calcite.attrs.{command, plugin}
 import calcite.kit.{Source, Text, from_bytes, to_bytes}
 import std.nbt.{Tag}
 
-@plugin(id: "strike", name: "Strike", version: "0.1.0", api: "1.21")
+@plugin(id: "strike", name: "Strike", version: "0.1.0", api: "1.23")
 pub struct StrikePlugin {
     strike: Strike
 }

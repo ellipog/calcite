@@ -5,7 +5,7 @@ description: Keeping records per player, entity, chunk, world or the plugin with
 
 # Data and config
 
-The host keeps a plugin's data for it: NBT records that belong to a player, an entity, a chunk, a world or the plugin's global instance. A record moves with its owner from region to region, and saved records are written beside the world with its saves. A native plugin keeps no state of its own between calls, so anything it must remember goes here. Its settings go in `plugins/<id>/config.toml`, which the host reads and the plugin fills with its defaults.
+The host keeps a plugin's data for it: NBT records that belong to a player, an entity, a chunk, a world or the plugin's global instance. A record moves with its owner from region to region, and saved records are written beside the world with its saves. A native plugin keeps no state of its own between calls, except in a [live instance](live-instance.md), so anything it must remember goes here. Its settings go in `plugins/<id>/config.toml`, which the host reads and the plugin fills with its defaults.
 
 ## Example
 
