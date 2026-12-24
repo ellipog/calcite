@@ -785,7 +785,7 @@ Resultat: `bytes`. Seksjonene i chunken fra den laveste. Hver begynner med en by
 
 ## world_open
 
-Åpner en verden mens kallet venter, og lager den hvis det ikke finnes noen med det navnet. Den er der resten av kallet. En verden som har vært åpnet før, beholder innstillingene den ble laget med, uansett hva som gis nå. Returnerer `conflict` når en verden med det navnet er åpen, `io_error` når den ikke kan lages eller leses, med årsaken i loggen, og `wrong_phase` midt i annet arbeid med verdenene, som i en hendelse om en blokk som endrer seg av seg selv. Native plugins, opptak og avspillinger får `unsupported`: for dem åpner `world_create` en verden.
+Åpner en verden mens kallet venter, og lager den hvis det ikke finnes noen med det navnet. Den er der resten av kallet. En verden som har vært åpnet før, beholder innstillingene den ble laget med, uansett hva som gis nå. En ny får spawnen sin der vanilla ville lagt en ny verdens, med mindre pluginen lager noe av terrenget. Returnerer `conflict` når en verden med det navnet er åpen, `io_error` når den ikke kan lages eller leses, med årsaken i loggen, og `wrong_phase` midt i annet arbeid med verdenene, som i en hendelse om en blokk som endrer seg av seg selv. Native plugins, opptak og avspillinger får `unsupported`: for dem åpner `world_create` en verden.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
@@ -798,13 +798,13 @@ int32_t calcite_v1_world_open(uint64_t ctx, const uint8_t* name_ptr, size_t name
 | Parameter | Type | Beskrivelse |
 | --- | --- | --- |
 | `name` | `str` | Verdenens ID, i et hvilket som helst navnerom. |
-| `settings` | `bytes` | En NBT-compound med strengen `dimension_type`, strengen `generator` (en ID for støyinnstillinger eller `minecraft:flat`), `seed` som long, compounden `flat` med innstillingene til en flat verden, slik `generator_settings` har dem i `server.properties`, og eventuelt byten `structures`, som er 0 for en verden uten strukturer. Strengen `like` kan navngi en lastet verden i stedet for `dimension_type`, `generator`, `seed` og `flat`. Inten `made` er det pluginen lager av verdenen selv, `1 << stage` for stegene `biomes`, `terrain` og `surface_and_carvers` i `WorldgenStage`: `terrain_wanted` sier fra om chunker som venter på den. Inten `without` er det vanilla ikke lager: 1 for støyen, 2 for overflaten, 4 for huler, 8 for features og det strukturer bygges av, og 16 for mobbene en chunk kommer med. Ingen av dem lagres med verdenen, som er vanilla sin når den åpnes uten dem. |
+| `settings` | `bytes` | En NBT-compound med strengen `dimension_type`, strengen `generator` (en ID for støyinnstillinger, `minecraft:flat` eller `minecraft:debug`, verdenen med alle blokktilstander), `seed` som long, compounden `flat` med innstillingene til en flat verden, slik `generator_settings` har dem i `server.properties`, eventuelt strengen `biome`, det eneste biomet i en verden med støyinnstillinger, og eventuelt byten `structures`, som er 0 for en verden uten strukturer. Strengen `like` kan navngi en lastet verden i stedet for `dimension_type`, `generator`, `seed` og `flat`. Inten `made` er det pluginen lager av verdenen selv, `1 << stage` for stegene `biomes`, `terrain` og `surface_and_carvers` i `WorldgenStage`: `terrain_wanted` sier fra om chunker som venter på den. Inten `without` er det vanilla ikke lager: 1 for støyen, 2 for overflaten, 4 for huler, 8 for features og det strukturer bygges av, og 16 for mobbene en chunk kommer med. Ingen av dem lagres med verdenen, som er vanilla sin når den åpnes uten dem. |
 
 Resultat: [`handle:world`](README.md#handles). Verdenen.
 
 ## world_close
 
-Lukker en verden som en plugin har åpnet, mens kallet venter. Etterpå er handlet borte. Returnerer `conflict` når en spiller er i den, `denied` for en av serverens egne verdener, `io_error` når den ikke kan lagres, og ellers det samme som `world_open`.
+Lukker en verden som en plugin har åpnet, mens kallet venter. Etterpå er handlet borte. Det kallet gjorde før det, gjøres først: Spillere det sendte til en annen verden, er ute av den, og med `save` lagres også det som kallet endret i den. Plugins får høre om `player_change_world` for disse spillerne når kallet er over. Returnerer `conflict` når en spiller er i den, `denied` for en av serverens egne verdener, `io_error` når den ikke kan lagres, og ellers det samme som `world_open`.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |

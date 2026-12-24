@@ -1409,7 +1409,7 @@ A comida de um jogador está prestes a mudar porque ele come, fica com fome ou t
 
 ## entity_combust
 
-Uma criatura ou um jogador pegou fogo, antes de o fogo fazer efeito. Cancelar devolve o fogo que tinha antes, que quase sempre é nenhum.
+Uma criatura, um jogador, um item no chão ou um orbe de experiência pegou fogo, antes de o fogo fazer efeito. Cancelar devolve o fogo que tinha antes, que quase sempre é nenhum.
 
 | ID | Desde | Escopos | Cancelável | Recurso |
 | --- | --- | --- | --- | --- |
@@ -3369,7 +3369,7 @@ Uma criatura está prestes a morrer, a menos que um totem da imortalidade a salv
 
 ## object_damage
 
-Uma entidade que não está viva, como um item no chão, um orbe de experiência ou um cristal do End, está prestes a sofrer dano. Barcos e carrinhos de mina disparam `vehicle_damage`, o que fica pendurado dispara `hanging_break`, e mobs, suportes de armadura e jogadores disparam `entity_damage`. Cancelar a deixa sem dano.
+Uma entidade que não está viva, como um item no chão, um orbe de experiência, um cristal do End ou um projétil de shulker, está prestes a sofrer dano. Barcos e carrinhos de mina disparam `vehicle_damage`, o que fica pendurado dispara `hanging_break`, e mobs e jogadores disparam `entity_damage`. O dano a um suporte de armadura não dispara nenhum deles. Cancelar a deixa sem dano.
 
 | ID | Desde | Escopos | Cancelável | Recurso |
 | --- | --- | --- | --- | --- |
@@ -3381,7 +3381,7 @@ Uma entidade que não está viva, como um item no chão, um orbe de experiência
 | `source` | [`handle:registry_entry`](README.md#handles) | não | O tipo de dano. |
 | `attacker` | [`handle:entity`](README.md#handles) | não | Quem causou o dano. Opcional. |
 | `direct` | [`handle:entity`](README.md#handles) | não | O que acertou, quando não é `attacker`, como a flecha. Opcional. |
-| `amount` | `f32` | sim | O dano. Um cristal do End some seja qual for. |
+| `amount` | `f32` | sim | O dano. Um cristal do End ou um projétil de shulker some seja qual for. |
 | `gone` | `nbt` | não | O que o evento cita e já não está lá, como uma bola de neve que acertou ou uma TNT que explodiu. Uma lista de compounds: os handles `entity` e `world`, e `body`, os dados salvos com `id` e `UUID`. Opcional. |
 
 ## slime_pieces
@@ -3730,6 +3730,22 @@ O ovo de dragão está prestes a aparecer, quando o primeiro dragão morre.
 | `pos` | `block_pos` | não | O lugar. |
 | `was` | `u32` | não | O ID de estado de bloco em tempo de execução que tem agora. |
 | `state` | `u32` | sim | O ID de estado de bloco em tempo de execução que terá. |
+
+## block_break_block
+
+A água que entra ou um pistão quebra um bloco, e o que ele solta está prestes a sair.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 294 | 1.23 | region | não | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | não | O mundo. |
+| `pos` | `block_pos` | não | O bloco que quebra. |
+| `state` | `u32` | não | O ID de estado de bloco em tempo de execução dele. |
+| `from` | `block_pos` | não | A água ou o pistão que o quebra. |
+| `items` | `list:item` | sim | O que ele solta. |
 
 ## brew_mix
 

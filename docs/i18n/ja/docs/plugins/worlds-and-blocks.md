@@ -55,7 +55,7 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 | `world_rollback(world)` | ワールドをアンロードし、スナップショットに戻します。 | 同上。 |
 | `world_delete(world)` | ワールドをアンロードし、ワールドとそのスナップショットを削除します。テンプレートは残ります。 | 同上。 |
 | `world_open(name, settings)` | 呼び出しの間に、任意の名前空間のワールドを開きます。なければ作成します。ハンドルはすぐに使えます。 | 開いている、または開く途中のワールドでは `conflict`。`bad_argument` は `world_create` と同じ。作成も読み込みもできなければ `io_error`。ロード中、サービス呼び出しの中、およびひとりでに変化するブロックのイベントのようなワールドに関する別の処理の途中では `wrong_phase`。ネイティブプラグインと、入力の記録中や再生中は `unsupported`。 |
-| `world_close(world, save)` | プラグインが開いたワールドを、呼び出しの間に閉じます。`save` がなければ、最後の保存以降の変更は捨てられます。 | ワールドにプレイヤーがいる間は `conflict`。サーバー自身のワールドでは `denied`。保存できなければ `io_error`。それ以外は `world_open` と同じ。 |
+| `world_close(world, save)` | プラグインが開いたワールドを、呼び出しの間に閉じます。`save` がなければ、最後の保存以降の変更は捨てられます。同じ呼び出しで別のワールドへ送ったプレイヤーは、先にそこから出ます。 | ワールドにプレイヤーがいる間は `conflict`。サーバー自身のワールドでは `denied`。保存できなければ `io_error`。それ以外は `world_open` と同じ。 |
 
 `settings` は NBT コンパウンドです：
 
@@ -68,7 +68,7 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 | `storage` | 任意。既定値の `anvil`、またはプラグインの[ストレージの取得](../../../../../docs/plugins/STORAGE.md)の名前。 |
 | `source` | 任意。`anvil` でのみ使えます。ワールドがまだないときにコピーするテンプレートの名前。 |
 
-`world_open` は、Java から変換したプラグインのように、同じ呼び出しの中でワールドが必要なコードのためのもので、その間ティックを止めます。`storage` と `source` は受け取りません。保存済みのワールドは、渡された設定に関係なく元の設定を保ちます。さらに4つのキーを使えます。`generator` が `minecraft:flat` のとき、コンパウンド `flat` は `server.properties` の `generator_settings` と同じ内容です。`structures` は byte で、0 なら構造物のないワールドになります。`made` と `without` は、プラグインが[地形を自分で生成する](worldgen.md#in-the-running-plugin)ワールドのためのものです。
+`world_open` は、Java から変換したプラグインのように、同じ呼び出しの中でワールドが必要なコードのためのもので、その間ティックを止めます。`storage` と `source` は受け取りません。保存済みのワールドは、渡された設定に関係なく元の設定を保ちます。さらに5つのキーを使えます。`generator` が `minecraft:flat` のとき、コンパウンド `flat` は `server.properties` の `generator_settings` と同じ内容です。`minecraft:debug` なら、すべてのブロック状態が並ぶワールドになります。`biome` は、ノイズ設定を使うワールド全体に使う1つのバイオームの ID です。`structures` は byte で、0 なら構造物のないワールドになります。`made` と `without` は、プラグインが[地形を自分で生成する](worldgen.md#in-the-running-plugin)ワールドのためのものです。新しいワールドのスポーン地点は、プラグインが地形の一部を生成する場合を除き、バニラが新しいワールドに選ぶ場所になり、`world_look` の `spawn` で分かります。
 
 すでに保存されているワールドは、作成時と同じ `dimension_type`、`generator`、`seed`、`storage` でのみ開けます。作成したワールドのプレイヤーと地形は、ほかのワールドと同じように動作します。再起動するとワールドは一覧から消えますが、プラグインがもう一度作成すると、保存済みのチャンクとともに戻ります。
 
