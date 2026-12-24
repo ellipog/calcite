@@ -15,6 +15,11 @@
 // hook comes after the function's prologue. A function's frame is its line's bytes less the
 // line before's. This file is built without the instrumentation, so it never calls itself.
 //
+// A function a caught panic jumps out of never says it ended. So each function is kept with its
+// frame's address, and as the next one starts or ends, those above its caller's frame are dropped:
+// they're gone, and would count as if they were still running (CAL-3158). tools/stack_cc.calx has
+// each function keep a frame pointer for this.
+//
 // A signal handler that runs on a stack of its own, as the one that reads another thread's calls
 // does, isn't counted: how far that stack is from the thread's says nothing of either's depth.
 #define _GNU_SOURCE
@@ -32,29 +37,78 @@
 #define MAX_DEPTH 16384
 
 typedef struct {
+    void* fn;
+    void* site;
+    // Its frame pointer, lower the deeper it is.
+    char* frame;
+    size_t used;
+} Entry;
+
+typedef struct {
     char* base;
+    // The thread's stack, from its lowest address to its highest.
+    char* low;
+    char* high;
     int depth;
-    void* fns[MAX_DEPTH];
-    size_t used[MAX_DEPTH];
+    Entry on[MAX_DEPTH];
 } Track;
 
 static __thread Track* track;
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 static volatile size_t best_used;
 static int best_depth;
-static void* best_fns[MAX_DEPTH];
-static size_t best_at[MAX_DEPTH];
+static Entry best_on[MAX_DEPTH];
 
 static int on_signal_stack(void) {
     stack_t now;
     return sigaltstack(NULL, &now) == 0 && (now.ss_flags & SS_ONSTACK) != 0;
 }
 
+static void find_stack(Track* t) {
+    pthread_attr_t attr;
+    void* low = NULL;
+    size_t size = 0;
+    t->high = (char*)UINTPTR_MAX;
+    if (pthread_getattr_np(pthread_self(), &attr) == 0) {
+        if (pthread_attr_getstack(&attr, &low, &size) == 0) {
+            t->low = (char*)low;
+            t->high = (char*)low + size;
+        }
+        pthread_attr_destroy(&attr);
+    }
+}
+
+// Drops the functions that have ended without saying so, as `fn` starts in `frame`, called from the
+// function whose frame is `caller`.
+static __attribute__((noinline)) void drop_ended(Track* t, void* fn, void* site, char* frame, char* caller, size_t used) {
+    if (t->depth == 0) {
+        return;
+    }
+    Entry* top = &t->on[t->depth - 1];
+    // One the compiler put inside the function above it shares its frame.
+    if (top->frame == frame && top->site == site && top->used == used && top->fn != fn) {
+        return;
+    }
+    while (t->depth > 0 && t->on[t->depth - 1].frame <= frame) {
+        t->depth--;
+    }
+    // Its caller isn't among them where it was called from a library built without the hooks.
+    int at = t->depth - 1;
+    while (at >= 0 && t->on[at].frame < caller) {
+        at--;
+    }
+    if (at >= 0 && t->on[at].frame == caller) {
+        t->depth = at + 1;
+    }
+}
+
 void __cyg_profile_func_enter(void* fn, void* site) {
-    (void)site;
     char* sp = (char*)__builtin_frame_address(0);
+    // The function's own frame, whose first word is its caller's.
+    char* frame = *(char**)sp;
+    char* caller = *(char**)frame;
     Track* t = track;
-    if (!t) {
+    if (__builtin_expect(!t, 0)) {
         if (on_signal_stack()) {
             return;
         }
@@ -63,34 +117,50 @@ void __cyg_profile_func_enter(void* fn, void* site) {
             return;
         }
         t->base = sp;
+        find_stack(t);
         track = t;
     }
-    size_t used = sp > t->base ? 0 : (size_t)(t->base - sp);
-    // Taken before it's filled in, so a signal in between uses the places after it.
-    int at = t->depth++;
-    atomic_signal_fence(memory_order_seq_cst);
-    if (at < MAX_DEPTH) {
-        t->fns[at] = fn;
-        t->used[at] = used;
+    if (sp < t->low || sp >= t->high) {
+        return;
     }
-    if (used > best_used && !on_signal_stack()) {
+    size_t used = sp > t->base ? 0 : (size_t)(t->base - sp);
+    if (__builtin_expect(t->depth == 0 || t->on[t->depth - 1].frame != caller, 0)) {
+        drop_ended(t, fn, site, frame, caller, used);
+    }
+    if (t->depth < MAX_DEPTH) {
+        // Taken before it's filled in, so a signal in between uses the places after it.
+        Entry* at = &t->on[t->depth++];
+        atomic_signal_fence(memory_order_seq_cst);
+        *at = (Entry){fn, site, frame, used};
+    }
+    if (__builtin_expect(used > best_used, 0) && !on_signal_stack()) {
         pthread_mutex_lock(&lock);
         if (used > best_used) {
             best_used = used;
-            best_depth = t->depth < MAX_DEPTH ? t->depth : MAX_DEPTH;
-            memcpy(best_fns, t->fns, (size_t)best_depth * sizeof(void*));
-            memcpy(best_at, t->used, (size_t)best_depth * sizeof(size_t));
+            best_depth = t->depth;
+            memcpy(best_on, t->on, (size_t)best_depth * sizeof(Entry));
         }
         pthread_mutex_unlock(&lock);
     }
 }
 
 void __cyg_profile_func_exit(void* fn, void* site) {
-    (void)fn;
     (void)site;
+    char* sp = (char*)__builtin_frame_address(0);
+    char* frame = *(char**)sp;
     Track* t = track;
-    if (t && t->depth > 0) {
+    if (!t || sp < t->low || sp >= t->high) {
+        return;
+    }
+    while (t->depth > 0) {
+        Entry top = t->on[t->depth - 1];
+        if (top.frame > frame) {
+            return;
+        }
         t->depth--;
+        if (top.frame == frame && top.fn == fn) {
+            return;
+        }
     }
 }
 
@@ -140,11 +210,11 @@ __attribute__((destructor)) static void stack_hook_report(void) {
         fprintf(f, "used %zu depth %d\n", (size_t)best_used, best_depth);
         for (int i = 0; i < best_depth; i++) {
             Dl_info info;
-            uintptr_t at = (uintptr_t)best_fns[i];
-            if (dladdr(best_fns[i], &info) && info.dli_fbase) {
+            uintptr_t at = (uintptr_t)best_on[i].fn;
+            if (dladdr(best_on[i].fn, &info) && info.dli_fbase) {
                 at -= (uintptr_t)info.dli_fbase;
             }
-            fprintf(f, "0x%lx %zu\n", (unsigned long)at, best_at[i]);
+            fprintf(f, "0x%lx %zu\n", (unsigned long)at, best_on[i].used);
         }
         fclose(f);
     }
