@@ -301,6 +301,7 @@ Ele solicita `commands`, `world_write` e `whole_world`. O que está nele some qu
 | Chamada | O que faz |
 | --- | --- |
 | `menu_open`, `menu_close` | Abre um menu quando a chamada termina, e fecha o que o jogador tiver. Uma bigorna, uma bancada de trabalho e outros menus que funcionam sozinhos não precisam estar sobre nada, e o de um comerciante recebe `offers`. |
+| `menu_leave` | Fecha um menu sem avisar o cliente, que o mostra até o próximo abrir. O ponteiro do mouse fica onde está. |
 | `menu_info` | O menu que um jogador tem aberto. |
 | `menu_set_title`, `menu_refresh` | Muda o título, e envia de novo ao jogador tudo o que há nele. |
 | `menu_property`, `menu_set_property` | Um número que ele mostra, como o custo de uma bigorna. |
