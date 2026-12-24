@@ -210,6 +210,10 @@ pub struct Settings {
     /// Whether the server records or replays an input log: terrain providers' calls then settle
     /// at ticks and managed waits, where the log keeps the result (CAL-1689).
     pub terrain_inputs: bool = false
+    /// Whether every WebAssembly plugin counts its fuel, also one that may hold the tick: a log is
+    /// to replay its calls, and one its clock stopped stops there by the fuel it had burned (D2992).
+    /// The host turns it on where it records or replays.
+    pub counts_fuel: bool = false
     pub wasm: WasmConfig? = none
     pub locale: Locale = Locale.En
     /// Plugins `/quarantine` holds, which don't load.
@@ -244,6 +248,13 @@ pub struct ReadsPacks {
 impl Settings {
     pub fn configure_dynamic_worlds(mut self) {
         self.features |= 1u64 << FEATURE_DYNAMIC_WORLDS
+    }
+
+    // Whether a WebAssembly plugin with `budgets` counts fuel. Counting takes from a third to half
+    // of its time, and one that may hold the tick has so much that its time runs out first, so it
+    // goes without, unless a replay is to stop its calls where the recording did (D2992).
+    fn meters(self, budgets: Budgets) -> bool {
+        return not budgets.holds or self.counts_fuel or self.replays or self.terrain_inputs
     }
 }
 
@@ -608,7 +619,8 @@ impl Plugin {
     // trusted, whether it's on the trusted list or a prebuilt one the settings let load, runs
     // outside the sandbox, so it has none, nor has a plugin where one can't be made. A WASM plugin
     // with no usable store of its own faults each call in its turn, so it has none either, and its
-    // lanes give their stores back till it has one again (CAL-2555).
+    // lanes give their stores back till it has one again (CAL-2555). Nor has one that counts no
+    // fuel, which is what stops a call on a lane (D2992).
     fn ready_ahead(mut self, n: usize) -> bool {
         let unusable = if let Backend.Wasm(wasm, _) = self.backend { not wasm.healthy() } else { false }
         if unusable {
@@ -622,7 +634,10 @@ impl Plugin {
                 if setter == 0 { return false }
                 (true, setter, lib.call_entry(), lib.features, lib.load_targets())
             },
-            Backend.Wasm(_, host) => (false, 0u64, 0u64, host.features(), host.load_targets()),
+            Backend.Wasm(wasm, host) => {
+                if not wasm.limits.counts_fuel { return false }
+                (false, 0u64, 0u64, host.features(), host.load_targets())
+            },
             _ => return false,
         }
         var scope: WorkerScope? = none
@@ -4446,7 +4461,8 @@ impl PluginHost {
                 }
                 let compiled = if let runtime = warm.wasm {
                     if let ok(bytes) = wasm_bytes(c.artifact) {
-                        if let ok(code) = runtime.compiler().compile(bytes) { some(code) } else { none }
+                        let counts_fuel = settings.meters(policy.budgets_with(c.manifest.id.copy(), c.granted, settings.hold_ms))
+                        if let ok(code) = runtime.compiler().compile(bytes, counts_fuel) { some(code) } else { none }
                     } else { none }
                 } else { none }
                 if let code = compiled {
@@ -4521,6 +4537,7 @@ impl PluginHost {
         var ready = warm
         var host = PluginHost { settings: settings, plugins: [], runtimes: runtimes, bindings: Bindings.empty(vanilla) }
         host.settings.replays = host.settings.replays or tape.tape_replays()
+        if tape.records_load_clocks() { host.settings.counts_fuel = true }
         host.settings.features |= (1u64 << FEATURE_CORE) | (1u64 << FEATURE_CUSTOM_REGISTRIES) | (1u64 << FEATURE_RAW_PACKETS) | (1u64 << FEATURE_MODDED_CLIENTS) | (1u64 << FEATURE_PROVIDERS) | (1u64 << FEATURE_ASYNC_IO) | (1u64 << FEATURE_SERVICES) | (1u64 << FEATURE_PLUGIN_EVENTS) | (1u64 << FEATURE_VIRTUAL) | (1u64 << FEATURE_MANAGEMENT_RPC) | (1u64 << FEATURE_RESOURCE_PACKS) | (1u64 << FEATURE_LIVE) | (1u64 << FEATURE_DATA_FOLDER)
         let (found, unreadable) = discover(host.settings.dir.copy())
         if before_packs and not found.is_empty() {
@@ -5078,8 +5095,11 @@ impl PluginHost {
     }
 
     // Opens plugin `id` from the module compiled while it was
-    // made ready where there's one, so only the linking is left for the tick.
+    // made ready where there's one, so only the linking is left for the tick. One compiled to count
+    // fuel where it's not to, or the other way, is compiled again.
     fn open_compiled_or_wasm(mut self, a: Artifact, id: String, precompiled: own WasmModule?, granted: u64, budgets: Budgets) -> WasmPlugin ! String {
+        let fits = if let m = precompiled { m.counts_fuel == self.settings.meters(budgets) } else { false }
+        if not fits { return try self.open_wasm(a, id, granted, budgets) }
         match precompiled {
             some(compiled) => {
                 let limits = self.wasm_limits(budgets)
@@ -5099,9 +5119,9 @@ impl PluginHost {
     fn wasm_limits(self, budgets: Budgets) -> WasmLimits {
         var rate = if let c = self.settings.wasm { c.limits.fuel_per_ms } else { WasmLimits {}.fuel_per_ms }
         // A fast machine burns several times the usual fuel in a millisecond, so a plugin that may be
-        // slow has enough for its time to run out first (CAL-2839).
+        // slow has enough for its time to run out first, where it counts any (CAL-2839).
         if budgets.holds { rate = rate.saturating_mul(HOLD_FUEL) }
-        return WasmLimits { tick_ms: u32.wrap(budgets.tick_ms), worldgen_ms: u32.wrap(budgets.worldgen_ms), load_ms: u32.wrap(LOAD_BUDGET_MS), memory_bytes: u64.wrap(budgets.heap_mb) * 1048576, fuel_per_ms: rate, cpu_floor: wall_floor(self.settings.wall_clock), renews: not self.settings.stay_broken and not budgets.keeps_state }
+        return WasmLimits { tick_ms: u32.wrap(budgets.tick_ms), worldgen_ms: u32.wrap(budgets.worldgen_ms), load_ms: u32.wrap(LOAD_BUDGET_MS), memory_bytes: u64.wrap(budgets.heap_mb) * 1048576, fuel_per_ms: rate, counts_fuel: self.settings.meters(budgets), cpu_floor: wall_floor(self.settings.wall_clock), renews: not self.settings.stay_broken and not budgets.keeps_state }
     }
 
     /// The plugin with ID `id`, by its place, or none.
@@ -5728,7 +5748,7 @@ impl PluginHost {
     }
 
     /// The fuel plugin `i`'s WebAssembly global instance burned on its last call, 0 for any other
-    /// plugin.
+    /// plugin and one that counts none.
     pub fn wasm_fuel(self, i: usize) -> u64 {
         if let Backend.Wasm(w, _) = self.plugins[i].backend { return w.global_fuel() }
         return 0
@@ -5775,6 +5795,7 @@ impl PluginHost {
     /// each permission provider has time left to be asked, for `take_clocks` to give a recording;
     /// every plugin counts its faults at the tick's recorded time.
     pub fn record_clocks(mut self) {
+        self.settings.counts_fuel = true
         self.clock_tape()
         // Its tape is marked as charging CPU time, so its replay does too. With no plugin, there's
         // nothing to charge, and as before it keeps no tape.
@@ -10013,7 +10034,9 @@ fn invoke_backend(p: mut Plugin, runtimes: mut List<dyn Runtime>, bindings: Bind
             // time, a layer's own budget's its own fault; the route gives it a fresh instance
             // after, as a trap poisons this one (CAL-1760, CAL-1800).
             let serving = bindings.lent
-            let cap_fuel = if not serving or bindings.service_fuel < 0 { 0u64 } else if u64.wrap(bindings.service_fuel) > u64.MAX / wasm.limits.fuel_per_ms { u64.MAX } else { u64.wrap(bindings.service_fuel) * wasm.limits.fuel_per_ms / u64.wrap(FUEL_PER_MS) }
+            // One that counts no fuel has its cap in time alone (D2992).
+            let counts_fuel = wasm.limits.counts_fuel
+            let cap_fuel = if not counts_fuel or not serving or bindings.service_fuel < 0 { 0u64 } else if u64.wrap(bindings.service_fuel) > u64.MAX / wasm.limits.fuel_per_ms { u64.MAX } else { u64.wrap(bindings.service_fuel) * wasm.limits.fuel_per_ms / u64.wrap(FUEL_PER_MS) }
             let cap_ns = if serving { bindings.service_cap_ns } else { 0u64 }
             let capped = not bindings.service_own and ((cap_fuel > 0 and bindings.service_fuel < ms * FUEL_PER_MS) or (cap_ns > 0 and cap_ns < u64.wrap(ms) * 1000000))
             let state = host.attach(bindings, p.reload_epoch)
@@ -10045,7 +10068,8 @@ fn invoke_backend(p: mut Plugin, runtimes: mut List<dyn Runtime>, bindings: Bind
             let forced_cutoff = if let f = forced { f.fault == CLOCK_CUTOFF } else { false }
             wasm.limits.replay_cutoff = forced_cutoff
             wasm.limits.replay_import = if let f = forced { if (f.fault == CLOCK_EPOCH or forced_cutoff) and f.fuel < -1 { f.fuel } else { -1 } } else { -1 }
-            wasm.limits.untimed = forced != none or p.guard.call_clock_is_set()
+            // Without fuel its own clock always stops it.
+            wasm.limits.untimed = counts_fuel and (forced != none or p.guard.call_clock_is_set())
             wasm.limits.fuel = match forced {
                 some(f) => if f.fault == CLOCK_FUEL or ((f.fault == CLOCK_EPOCH or forced_cutoff) and f.fuel >= 0) { f.fuel } else { -1 },
                 none => -1,
@@ -10097,7 +10121,7 @@ fn invoke_backend(p: mut Plugin, runtimes: mut List<dyn Runtime>, bindings: Bind
                 if import_stop < -1 {
                     p.guard.stopped_at_import(import_stop)
                 } else if epoch or fuel_stop {
-                    p.guard.stopped_at(wasm.global_fuel())
+                    if counts_fuel { p.guard.stopped_at(wasm.global_fuel()) }
                 }
                 stopped.ran = true
                 stopped.wall = wall
@@ -10108,7 +10132,7 @@ fn invoke_backend(p: mut Plugin, runtimes: mut List<dyn Runtime>, bindings: Bind
             if import_stop < -1 {
                 p.guard.stopped_at_import(import_stop)
             } else if epoch or fuel_stop {
-                p.guard.stopped_at(wasm.global_fuel())
+                if counts_fuel { p.guard.stopped_at(wasm.global_fuel()) }
             }
             if let timing = wasm.global_timing() {
                 if not (if let prior = p.guard.wasm_timing { prior.faulted } else { false }) {
@@ -10434,6 +10458,9 @@ fn ready_one(s: Settings, id: String, found: List<Artifact>, policy: Policy, run
     if builds(mut c, s) and calx_text == none {
         calx_text = some(calx_version(s.calx.copy()) ?? String())
     }
+    let d = policy.decide(id.copy(), c.manifest.capabilities.copy())
+    var budgets = policy.budgets_with(id.copy(), d.granted, s.hold_ms)
+    budgets.keeps_state = c.manifest.capabilities.contains("hold_tick")
     var input: NativeInput? = none
     if c.problem == none {
         input = ready_input(mut c, s, calx_text.copy() ?? String())
@@ -10457,7 +10484,7 @@ fn ready_one(s: Settings, id: String, found: List<Artifact>, policy: Policy, run
     } else if c.problem == none and c.foreign {
         if let w = compiler {
             match wasm_bytes(c.artifact) {
-                ok(bytes) => match w.compile(bytes) {
+                ok(bytes) => match w.compile(bytes, s.meters(budgets)) {
                     ok(m) => r.precompiled = some(m),
                     err(why) => c.problem = some(Problem.LoadFailed(WasmError.Invalid(id.copy(), why).message(s.locale))),
                 },
@@ -10471,14 +10498,12 @@ fn ready_one(s: Settings, id: String, found: List<Artifact>, policy: Policy, run
             err(e) => c.problem = some(Problem.LoadFailed("resource pack assets: {e}")),
         }
     }
-    let d = policy.decide(id.copy(), c.manifest.capabilities.copy())
     r.granted = d.granted
     r.mining_radius = policy.mining_radius(id.copy())
     r.bad_mining_radius = policy.bad_mining_radius(id.copy())
     r.listen = policy.listen(id.copy())
     r.trusted = c.trusted
-    r.budgets = policy.budgets_with(id.copy(), d.granted, s.hold_ms)
-    r.budgets.keeps_state = c.manifest.capabilities.contains("hold_tick")
+    r.budgets = budgets
     r.faults = policy.fault_limit(id.copy(), s.fault_limit)
     r.foreign = c.foreign
     r.cache_entry = c.cache_entry.copy()

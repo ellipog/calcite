@@ -39,6 +39,11 @@ pub const ACC_INTERFACE: u16 = 0x0200
 pub const ACC_ABSTRACT: u16 = 0x0400
 pub const ACC_ENUM: u16 = 0x4000
 
+/// Half a surrogate pair by itself, which Java's text can have and a `String` here can't, is in a text as the letter
+/// as far after this one as the half is after U+D800. A text that has those letters itself has both halves of each
+/// like that, so none is taken for another. `jrt.chars` puts them together again.
+const FIRST_HALF: u32 = 0x10F800
+
 pub enum Const {
     Unused
     Utf8(String)
@@ -355,6 +360,60 @@ pub fn read_class(bytes: own List<u8>) -> ClassFile ! String {
     return c
 }
 
+// Whether a text has surrogates, which are three bytes each here.
+fn has_rare(bytes: List<u8>, from: usize, to: usize) -> bool {
+    for i in from + 1..to {
+        if bytes[i - 1] == 0xED and bytes[i] >= 0xA0 {
+            return true
+        }
+    }
+    return false
+}
+
+// A text that has been decoded without an error, with each half of a pair that's there by itself.
+fn with_halves(bytes: List<u8>, from: usize, to: usize) -> String {
+    var units: List<u32> = []
+    var at = from
+    while at < to {
+        let b = u32(bytes[at])
+        if b < 0x80 {
+            units.push(b)
+            at += 1
+        } else if b < 0xE0 {
+            units.push(((b & 0x1F) << 6) | (u32(bytes[at + 1]) & 0x3F))
+            at += 2
+        } else {
+            units.push(((b & 0x0F) << 12) | ((u32(bytes[at + 1]) & 0x3F) << 6) | (u32(bytes[at + 2]) & 0x3F))
+            at += 3
+        }
+    }
+    var out = String()
+    var i: usize = 0
+    while i < units.len() {
+        let unit = units[i]
+        i += 1
+        if unit < 0xD800 or unit > 0xDFFF {
+            out.push(rune.try_from(unit) ?? '?')
+            continue
+        }
+        if unit < 0xDC00 and i < units.len() and units[i] >= 0xDC00 and units[i] <= 0xDFFF {
+            let whole = 0x10000 + ((unit - 0xD800) << 10) + (units[i] - 0xDC00)
+            if whole < FIRST_HALF {
+                out.push(rune.try_from(whole) ?? '?')
+                i += 1
+                continue
+            }
+        }
+        out.push(rune.try_from(FIRST_HALF + unit - 0xD800) ?? '?')
+    }
+    return out
+}
+
+/// Whether half a pair is there for `r`.
+pub fn is_half(r: rune) -> bool {
+    return u32(r) >= FIRST_HALF
+}
+
 fn read_consts(r: mut Reader) -> List<Const> ! String {
     let count = try r.index()
     var out: List<Const> = [Const.Unused]
@@ -366,7 +425,7 @@ fn read_consts(r: mut Reader) -> List<Const> ! String {
                 try r.need(n)
                 match mutf8.decode(r.bytes, r.at, r.at + n) {
                     // A short one is then shared by everything that names it.
-                    ok(s) => out.push(Const.Utf8(s.interned())),
+                    ok(s) => out.push(Const.Utf8(if has_rare(r.bytes, r.at, r.at + n) { with_halves(r.bytes, r.at, r.at + n) } else { s }.interned())),
                     err(e) => fail "a broken string at byte {r.at}: {e}",
                 }
                 r.at += n
