@@ -102253,9 +102253,11 @@ impl Network {
     }
 
     // Asks plugins, as the levels' ticks are over, of what came into each player's sight, and tells them of what's
-    // out of it, `entity_track` (CAL-2835). What they let through is shown at once, as it is by now, so nothing of
-    // the tick is missed. What went meanwhile is never told of. As recorded on Paper 26.4.1, one a plugin keeps from
-    // a player isn't asked of again until they've been out of its sight, and what's gone from the world is told of too.
+    // out of it, `entity_track` (CAL-2835). What they let through is shown once all have been asked of and what the
+    // plugins did to them meanwhile is done: as it is by then, so nothing of the tick is missed, and with nothing said
+    // of one that's kept from the player. What went meanwhile is never told of. As recorded on Paper 26.4.1, one a
+    // plugin keeps from a player isn't asked of again until they've been out of its sight, and what's gone from the
+    // world is told of too.
     fn tell_sights(mut self) {
         let asks = self.dry == none and self.hooks.has(EVENT_ENTITY_TRACK)
         if not asks and not self.asks_sights { return }
@@ -102263,6 +102265,7 @@ impl Network {
             for d in 0..self.entities.len() { self.ensure_falling_materialized(d, true) }
         }
         self.asks_sights = asks
+        var let_in = List<(usize, List<i32>)>()
         for slot in self.by_joining() {
             var con = self.take_conn(slot) else continue
             if let held = con.sight.take() {
@@ -102291,11 +102294,21 @@ impl Network {
                 }
                 con.sight = some(s)
                 for id in ended { self.untrack_told(mut con, id) }
-                for id in waits { self.track_asked(mut con, id) }
+                var open = List<i32>()
+                for id in waits { if self.track_asked(mut con, id) { open.push(id) } }
+                if not open.is_empty() { let_in.push((slot, open)) }
             }
             self.put_conn(slot, con)
         }
+        if let_in.is_empty() { return }
+        self.settle_calls()
+        for (slot, open) in let_in {
+            var con = self.take_conn(slot) else continue
+            for id in open { self.track_shown(mut con, id) }
+            self.put_conn(slot, con)
+        }
     }
+
     // Whether the client of the player `con` is shown the entity `id`, in their level.
     fn shown_to(self, con: Connection, id: i32) -> bool {
         let held = self.entities[con.player.dim] else return false
@@ -102323,9 +102336,22 @@ impl Network {
         self.look_again(mut con, id, slot)
     }
 
-    fn track_asked(mut self, con: mut Connection, id: i32) {
-        if not self.near_to(con, id) { return }
-        let target = self.entity_interact_handle(id) else return
+    // Shows the player `con` the entity `id`, which plugins let them see just now.
+    fn track_shown(mut self, con: mut Connection, id: i32) {
+        // It can have come into sight anew by what a plugin did to it, which isn't asked of again.
+        if let s = mut con.sight { s.value.waits.retain(|w| w != id) }
+        if con.closing or con.gone or not in_world(con) or not self.near_to(con, id) { return }
+        var s = con.sight.take() ?? Box(Sight())
+        s.value.shown.insert(id)
+        con.sight = some(s)
+        self.sight_open(mut con, id)
+    }
+
+    // Whether plugins let the player `con` see the entity `id`, which came into their sight. One they keep from them
+    // is noted as that.
+    fn track_asked(mut self, con: mut Connection, id: i32) -> bool {
+        if not self.near_to(con, id) { return false }
+        let target = self.entity_interact_handle(id) else return false
         let d = con.player.dim
         var lets = true
         if self.asks_sights {
@@ -102334,20 +102360,18 @@ impl Network {
             fields.insert(String("on"), Tag.Byte(1))
             lets = not self.client_player_event(mut con, EVENT_ENTITY_TRACK, fields).cancelled
         }
-        if con.closing or con.gone or not in_world(con) or con.player.dim != d or not self.near_to(con, id) { return }
+        if con.closing or con.gone or not in_world(con) or con.player.dim != d or not self.near_to(con, id) { return false }
+        if lets { return true }
         var s = con.sight.take() ?? Box(Sight())
-        if lets { s.value.shown.insert(id) } else { s.value.refused.insert(id) }
+        s.value.refused.insert(id)
         con.sight = some(s)
-        if lets {
-            self.sight_open(mut con, id)
-            return
-        }
         // Packets that name it, such as what rides it, are gone through as for what's hidden.
         let me = player_id(con)
         var h = con.hiding.take() ?? Box(Hiding.new((me.most, me.least)))
         h.value.note(id)
         con.hiding = some(h)
         self.sync_fast_send_slot(con.conn.slot())
+        return false
     }
 
     // Tells plugins that the player `con` isn't shown the entity `id` any more, with what it was where it's gone.
@@ -102369,6 +102393,7 @@ impl Network {
         fields.insert(String("on"), Tag.Byte(0))
         _ = self.client_player_event(mut con, EVENT_ENTITY_TRACK, fields)
     }
+
     // `equipment_change` of each living entity whose equipment isn't what it was in the last tick, or that
     // has just come with some (CAL-2835).
     fn tell_gear(mut self) {
