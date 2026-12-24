@@ -11519,6 +11519,9 @@ pub struct Network {
     // Whether a player may see a time or a weather of their own.
     own_skies: bool = false
     applying_menus: bool = false
+    // The block a player is placing while its `block_place` is told, and what plugins open of it meanwhile.
+    being_placed: (usize, i32, i32, i32)? = none
+    opens_placed: List<MenuOpening> = []
     // The player whose menu is closing, while plugins hear of it: one who's leaving still has it (D2933).
     closing_menu: u64 = 0
     // Whether a plugin is being asked what a menu makes, so what it does meanwhile doesn't ask again.
@@ -42749,9 +42752,11 @@ impl Network {
                 d.host.player_changes.clear()
             }
         }
-        // Set as the packet or command it came in ends (CAL-2200, D2372).
+        // Set as the packet or command it came in ends (CAL-2200, D2372), or before the game goes on with
+        // the block the event's about (D2974).
         self.give_back_draws(drawn)
         self.queue_plugin_writes()
+        if about_a_block(event) { self.settle_blocks(player_dim) }
         if defers_writes(event) {
             self.deferred_effect_writes.players.extend(effect_players)
             self.deferred_effect_writes.menus.extend(effect_menus)
@@ -42996,10 +43001,12 @@ impl Network {
             take_players(mut d.host)
         }
         // Queued before the break it fired for goes on, set as the packet ends (CAL-2200, D2372). What's in
-        // the block drops with it, so what was put in or taken out is so already (D2972).
+        // the block drops with it, so what was put in or taken out is so already (D2972), and the block they
+        // left there is the one that breaks (D2974).
         self.give_back_draws(drawn)
         self.apply_block_puts(none)
         self.queue_plugin_writes()
+        if event == EVENT_BLOCK_BREAK and cancellable { self.settle_blocks(con.player.dim) }
         self.take_lent(mut con, lent)
         return outcome
     }
@@ -44080,6 +44087,19 @@ impl Network {
                 self.intercept_for(plugin, subscription, connection, on)
                 return
             },
+        }
+        if let MenuOp.Open(o) = op {
+            if let MenuSource.Bag(BagKey.Block(world, x, y, z)) = o.source {
+                if let d = self.plugin_world_slot(world) {
+                    // One a player is only just placing opens once it's there, and one the same call placed
+                    // is there first (D2974).
+                    if self.being_placed == some((d, x, y, z)) {
+                        self.opens_placed.push(o.copy())
+                        return
+                    }
+                    self.settle_blocks(d)
+                }
+            }
         }
         let slot = self.plugin_slot(raw) else return
         var con = self.take_conn(slot) else return
@@ -47992,6 +48012,32 @@ impl Network {
                 _ => self.levels[d].queue.hold(q),
             }
         }
+    }
+
+    // Does what's queued for the level `d`'s blocks, as the event it was asked for in goes on, so the game
+    // does with the block what it would with one that always stood there (CAL-2839, D2974).
+    fn settle_blocks(mut self, d: usize) {
+        if self.dry != none or not self.levels[d].queue.waiting() { return }
+        var later = List<LateOrder>()
+        // What blocks' callbacks read is as it is now.
+        let frame = self.tick_callbacks.take()
+        while let q = self.levels[d].queue.pop() {
+            // Leaves asked to decay wait for the random ticks' tables.
+            let now = match q.entry {
+                LevelEntry.Set(asked) => not asked.decay_leaves or self.world.random_ticks != none,
+                _ => false,
+            }
+            if not now {
+                later.push(q)
+                continue
+            }
+            let LevelEntry.Set(s) = q.entry else continue
+            let was = self.levels[d].begin_cause(ChangeCause { kind: CAUSE_PLUGIN, plugin: s.plugin.copy() })
+            self.plugin_set(d, s, q.generation)
+            self.levels[d].end_cause(was)
+        }
+        self.levels[d].queue.put_back(mut later)
+        self.tick_callbacks = frame
     }
 
     fn any_heard(self, events: List<u32>) -> bool {
@@ -87217,6 +87263,7 @@ impl Network {
         fields.insert(String("yield"), Tag.Float(part))
         let outcome = self.located_region_event(d, EVENT_EXPLOSION_BLOCKS, fields, mth_floor(e.x), mth_floor(e.z), none, 0)
         self.apply_block_puts(none)
+        self.settle_blocks(d)
         if outcome.cancelled { return false }
         if let Tag.Float(now) = outcome.field("yield") {
             if now != part { e.kept = some(now) }
@@ -121764,7 +121811,11 @@ impl Network {
             if not path_lifts and not scaffolding and self.obstructed(con, d, f, state, c.x, c.y, c.z) { return none }
             let against = clicked ?? BlockPos { x: given.clicked_x, y: given.clicked_y, z: given.clicked_z }
             let coming = self.data_to_place(f, d, c, state, held, con.player.abilities.instabuild and con.player.level >= GAMEMASTERS)
-            let (next, data) = self.block_place_state(mut con, hand, held.copy(), d, c, against, state, coming) else return some(false)
+            self.being_placed = some((d, c.x, c.y, c.z))
+            self.opens_placed.clear()
+            let said = self.block_place_state(mut con, hand, held.copy(), d, c, against, state, coming)
+            self.being_placed = none
+            let (next, data) = said else return some(false)
             given_data = data
             if next != state and next < f.codec.total() and not f.is_air(next) {
                 let next_kind = p.placed_by_class(f.block(next))
@@ -121910,6 +121961,10 @@ impl Network {
                 }
             }
         }
+        // A menu of it that a handler of `block_place` opened.
+        let opens = self.opens_placed.copy()
+        self.opens_placed.clear()
+        for o in opens { self.open_for_plugin(mut con, o) }
         return some(true)
     }
 
@@ -122736,7 +122791,8 @@ impl Network {
             return
         }
         let key = if s.slot == 1 { "front_text" } else { "back_text" }
-        let Tag.Compound(side) = m[key].copy() else return
+        let Tag.Compound(written) = m[key].copy() else return
+        var side = written
         let filtering = con.information.text_filtering_enabled
         let original = sign_lines_of(side, filtering)
         var messages = List<Tag>()
@@ -122749,9 +122805,11 @@ impl Network {
         }
         if self.plugins_listen(EVENT_SIGN_CHANGE) {
             let (let_write, changed) = self.sign_event(mut con, d, s, messages)
-            // It may be another block by now, or gone.
-            let there = if let Tag.Compound(b) = self.levels[d].block_entity_tag(x, y, z) ?? Tag.End { b.contains(key) } else { false }
-            if not let_write or not there {
+            // It may be another block by now, or gone, or have another colour (D2974).
+            let there = if let Tag.Compound(b) = self.levels[d].block_entity_tag(x, y, z) ?? Tag.End { b.find(key)?.copy() } else { none }
+            let stands = there != none
+            if let Tag.Compound(left) = there ?? Tag.End { side = left }
+            if not let_write or not stands {
                 _ = self.levels[d].sign_editors.remove(k)
                 self.levels[d].block_updated(x, y, z)
                 return
@@ -125616,7 +125674,7 @@ impl Network {
                 epoch = con.player.inventory.watch_hand(selected)
             }
         }
-        let target = BreakTarget {
+        var target = BreakTarget {
             pos: BlockPos { x: x, y: y, z: z }, state: state, correct: correct, held: held,
             operation: if receipts { attempt.op } else { 0 }, origin: attempt.origin,
         }
@@ -125626,6 +125684,7 @@ impl Network {
         var edits: BreakEdits? = none
         var late = false
         var checked = false
+        var replaced = false
         if listens or checks {
             let Projected { rewards: projected, searches: searches, staged: staged, refused: refused, .. } = self.dry_run(con, x, z, DryTask.Break(target.copy(), shared.copy()))
             if refused {
@@ -125643,10 +125702,18 @@ impl Network {
                         return false
                     }
                     edits = self.break_edits(d, result, rewards)
+                    // The block a handler set there is what breaks, and nothing does where it took it away (D2974).
+                    let now = self.block_at(d, f, x, y, z) ?? f.ids.air_state
+                    if now != state {
+                        replaced = true
+                        target.state = now
+                        if let items = self.items { target.correct = has_correct_tool(target.held, i32.wrap(f.template(f.block(now))), items) }
+                    }
                 }
-                checked = true
-                self.end_mined(d, staged, true)
-                self.levels[d].commit_mined(searches)
+                checked = not replaced
+                self.end_mined(d, staged, checked)
+                if replaced and f.is_air(target.state) { return false }
+                if checked { self.levels[d].commit_mined(searches) }
             } else {
                 // Not projected, as where its dry run stopped: nothing its searches staged stays,
                 // the break searches again as it goes, and its event comes as it drops.
@@ -125665,7 +125732,7 @@ impl Network {
             dispatched = true
             let who = plugin_player(con)
             let amount = self.levels[d].pending_mining_xp(attempt.op)
-            let result = self.break_event(EVENT_PLAYER_MINED, mut con, x, y, z, state, BreakRewards { xp: amount }, false, op: attempt.op, origin: attempt.origin)
+            let result = self.break_event(EVENT_PLAYER_MINED, mut con, x, y, z, target.state, BreakRewards { xp: amount }, false, op: attempt.op, origin: attempt.origin)
             if amount > 0 and con.player.dim == d and plugin_player(con) == who {
                 _ = self.give_mining_xp(mut con, attempt, amount, result, target.held, selected, epoch, teleport)
             }
@@ -180136,6 +180203,11 @@ fn ran_command(known: bool, came_to: (bool, i32)?, heard: List<Component>) -> Ta
     }
     if not heard.is_empty() { said.insert(String("said"), Tag.List(heard.map(|c| c.to_nbt()))) }
     return Tag.Compound(said)
+}
+
+// Whether the game goes on with a block once `event` is over, as it's then.
+fn about_a_block(event: u32) -> bool {
+    return event == EVENT_SIGN_CHANGE or event == EVENT_PLAYER_INTERACT_BLOCK or event == EVENT_PLAYER_HIT_BLOCK or event == EVENT_BUCKET_USE or event == EVENT_BLOCK_HARVEST
 }
 
 fn defers_writes(event: u32) -> bool {

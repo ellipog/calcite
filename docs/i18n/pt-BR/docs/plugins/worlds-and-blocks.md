@@ -203,6 +203,8 @@ Os blocos são definidos quando termina o passo que fez a chamada. Um passo é u
 
 Os handlers de `tick_end` formam um passo separado após o processamento dos mundos e das conexões. As escritas na fila são aplicadas juntas quando o handler global termina.
 
+O que os handlers de um evento sobre um bloco fazem com os blocos já está feito quando o servidor continua com o evento. São eles `block_break`, `explosion_blocks`, `sign_change`, `player_interact_block`, `player_hit_block`, `bucket_use` e `block_harvest`. Se um handler de `block_break` coloca outro bloco no lugar do que está sendo quebrado, é esse que quebra e solta itens. Se coloca ar, nada cai.
+
 Então nem a chamada nem os handlers depois dela no mesmo passo leem as escritas dela: `block_get` logo depois de `block_set` dá o estado antigo. O host não consegue mostrar uma escrita antes de defini-la, porque o que o `setBlock` deixa pode ser diferente do estado pedido. Areia definida no ar cai, uma tocha sem nada embaixo se solta, e o `onPlace` de um bloco pode mudá-lo. Definir os blocos só depois que a chamada dá certo também faz uma chamada que falha no meio deixar o mundo como estava.
 
 ## Restaurar mudanças {#restoring-changes}

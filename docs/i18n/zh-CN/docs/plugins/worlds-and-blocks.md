@@ -203,6 +203,8 @@ pub fn watch(ctx: GlobalCtx) ! AbiError {
 
 世界和连接处理完毕后，`tick_end` 的处理函数构成单独的步骤。全局处理函数结束后，排队的写入会一起生效。
 
+对于与方块有关的事件，处理函数对方块所做的更改会在服务器继续处理该事件之前生效。这些事件是 `block_break`、`explosion_blocks`、`sign_change`、`player_interact_block`、`player_hit_block`、`bucket_use` 和 `block_harvest`。如果 `block_break` 的处理函数在被破坏的方块处放置了另一个方块，被破坏并掉落物品的就是这个新方块。如果放置的是空气，则不会掉落任何物品。
+
 因此，调用本身和同一步骤中在它之后运行的处理函数都读不到它的写入：紧接在 `block_set` 之后的 `block_get` 返回旧状态。宿主无法在写入设置之前展示它，因为 `setBlock` 留下的结果可能与请求的状态不同。在空中设置的沙子会落下，下方没有东西的火把会掉落，方块的 `onPlace` 也可能改变它。只在调用成功之后才设置方块，也意味着中途失败的调用会让世界保持原样。
 
 ## 恢复更改 {#restoring-changes}
