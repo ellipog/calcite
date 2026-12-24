@@ -1,7 +1,7 @@
 module jrt.plugins
 
 import jrt.base.{NULL, Ref, Thrown}
-import jrt.classes.{ACTION, ASYNC_PLAYER_CHAT_EVENT, BLOCK_FACE, CLASS_CAST_EXCEPTION, CRAFT_SERVER, DUMMY_BUKKIT_PLUGIN_LOADER, EQUIPMENT_SLOT, EVENT_RESULT, FILE, HASH_SET, ILLEGAL_ARGUMENT_EXCEPTION, ILLEGAL_STATE_EXCEPTION, INVALID_PLUGIN_EXCEPTION, INVOCATION_TARGET_EXCEPTION, JAVA_PLUGIN, LINKED_HASH_MAP, PERMISSION_DEFAULT, PLAYER_COMMAND_PREPROCESS_EVENT, PLAYER_INTERACT_EVENT, PLAYER_JOIN_EVENT, PLAYER_MOVE_EVENT, PLAYER_POST_RESPAWN_EVENT, PLAYER_QUIT_EVENT, PLAYER_RESPAWN_EVENT, PLAYER_RESPAWN_EVENT_RESPAWN_REASON, PLAYER_TELEPORT_END_GATEWAY_EVENT, PLAYER_TELEPORT_EVENT, PLUGIN_DESCRIPTION_FILE, PLUGIN_DISABLE_EVENT, PLUGIN_ENABLE_EVENT, QUIT_REASON, SIMPLE_PLUGIN_MANAGER, TELEPORT_CAUSE, WORLD_INIT_EVENT, WORLD_LOAD_EVENT}
+import jrt.classes.{ENTITY_ADD_TO_WORLD_EVENT, ENTITY_REMOVE_FROM_WORLD_EVENT, ACTION, ASYNC_PLAYER_CHAT_EVENT, BLOCK_FACE, CLASS_CAST_EXCEPTION, CRAFT_SERVER, DUMMY_BUKKIT_PLUGIN_LOADER, EQUIPMENT_SLOT, EVENT_RESULT, FILE, HASH_SET, ILLEGAL_ARGUMENT_EXCEPTION, ILLEGAL_STATE_EXCEPTION, INVALID_PLUGIN_EXCEPTION, INVOCATION_TARGET_EXCEPTION, JAVA_PLUGIN, LINKED_HASH_MAP, PERMISSION_DEFAULT, PLAYER_COMMAND_PREPROCESS_EVENT, PLAYER_INTERACT_EVENT, PLAYER_JOIN_EVENT, PLAYER_MOVE_EVENT, PLAYER_POST_RESPAWN_EVENT, PLAYER_QUIT_EVENT, PLAYER_RESPAWN_EVENT, PLAYER_RESPAWN_EVENT_RESPAWN_REASON, PLAYER_TELEPORT_END_GATEWAY_EVENT, PLAYER_TELEPORT_EVENT, PLUGIN_DESCRIPTION_FILE, PLUGIN_DISABLE_EVENT, PLUGIN_ENABLE_EVENT, QUIT_REASON, SIMPLE_PLUGIN_MANAGER, TELEPORT_CAUSE, WORLD_INIT_EVENT, WORLD_LOAD_EVENT}
 import jrt.closed_connections.{quit}
 import jrt.command_map.{sync_commands}
 import jrt.commands.{CommandPlan, add_command, complete_line, find_command, new_command, owner_of as command_owner, run_line, say_waits}
@@ -1077,6 +1077,9 @@ pub fn complete_command(vm: mut Vm, who: Who, line: String) -> List<String> {
 pub fn tick(vm: mut Vm) {
     let now = vm.host.now_millis()
     vm.ticks += 1
+    if not vm.dying.is_empty() {
+        take_dead(mut vm)
+    }
     if not vm.came_back.is_empty() {
         tell_back(mut vm)
     }
@@ -1117,9 +1120,58 @@ fn place_in(vm: mut Vm, event: Ref, at: usize) -> Place? {
     return if let ok(p) = place_at(mut vm, there) { some(p) } else { none }
 }
 
+// One of Paper's two events of what goes out of a world or comes into one, for a player.
+fn passes(vm: mut Vm, class: i32, who: Uuid, id: String) {
+    if not is_heard(mut vm, class) {
+        return
+    }
+    let player = player_ref(mut vm, who)
+    let event = new_event(mut vm, class, player)
+    let world = world_ref(mut vm, id)
+    vm.put_r(event, 2, world)
+    give(mut vm, event)
+}
+
+/// A player is in the world `id` from now on.
+pub fn arrives(vm: mut Vm, who: Uuid, id: String) {
+    vm.out_of_world.retain(|w| w != who)
+    passes(mut vm, ENTITY_ADD_TO_WORLD_EVENT, who, id)
+}
+
+/// A player is out of the world `id`, unless that's been told.
+pub fn leaves(vm: mut Vm, who: Uuid, id: String) {
+    vm.dying.retain(|d| d.0 != who)
+    if vm.out_of_world.contains(who) {
+        return
+    }
+    vm.out_of_world.push(who)
+    vm.going = some(who)
+    passes(mut vm, ENTITY_REMOVE_FROM_WORLD_EVENT, who, id)
+    vm.going = none
+}
+
+// Those who died 20 ticks ago go out of their world, unless they have respawned or a plugin has kept them.
+fn take_dead(vm: mut Vm) {
+    let now = vm.host.current_tick()
+    for (who, due) in vm.dying.copy() {
+        if now < due {
+            continue
+        }
+        vm.dying.retain(|d| d.0 != who)
+        let e = vm.host.entity(who) else continue
+        let at = vm.host.place_of(who) else continue
+        if e.health <= 0.0 {
+            leaves(mut vm, who, at.world)
+        }
+    }
+}
+
 /// A player joined. Takes the message everyone sees, a component as JSON, and gives what the plugin
 /// made of it, and whether it set it, even to the same.
 pub fn player_join(vm: mut Vm, who: Uuid, message: String?) -> (String?, bool) {
+    if let at = vm.host.place_of(who) {
+        arrives(mut vm, who, at.world)
+    }
     let player = player_ref(mut vm, who)
     let event = new_event(mut vm, PLAYER_JOIN_EVENT, player)
     let text = component(mut vm, message.copy())
@@ -1144,6 +1196,10 @@ pub fn player_quit(vm: mut Vm, who: Uuid, message: String?, reason: str) -> Stri
     let why = known(mut vm, QUIT_REASON, reason)
     vm.put_r(event, 3, why)
     give(mut vm, event)
+    if let last = vm.host.place_of(who) {
+        leaves(mut vm, who, last.world)
+        vm.out_of_world.retain(|w| w != who)
+    }
     quit(mut vm, player, who)
     let mode = vm.host.game_mode(who)
     let at = vm.host.place_of(who)
@@ -1214,6 +1270,10 @@ pub fn tell_back(vm: mut Vm) {
     vm.came_back.clear()
     for (who, how) in all {
         let here = vm.host.place_of(who) else continue
+        // In another world they were told of already.
+        if vm.out_of_world.contains(who) {
+            arrives(mut vm, who, here.world)
+        }
         let player = player_ref(mut vm, who)
         let event = new_event(mut vm, PLAYER_POST_RESPAWN_EVENT, player)
         let at = location_at(mut vm, here)
@@ -1236,7 +1296,10 @@ pub fn player_respawn(vm: mut Vm, who: Uuid, at: Place, how: Comeback) -> Place 
     vm.respawning = some(who)
     give(mut vm, event)
     vm.respawning = none
-    if is_heard(mut vm, PLAYER_POST_RESPAWN_EVENT) {
+    if let last = vm.host.place_of(who) {
+        leaves(mut vm, who, last.world)
+    }
+    if is_heard(mut vm, PLAYER_POST_RESPAWN_EVENT) or is_heard(mut vm, ENTITY_ADD_TO_WORLD_EVENT) {
         vm.came_back.push((who, full))
     }
     let now = place_in(mut vm, event, 2)

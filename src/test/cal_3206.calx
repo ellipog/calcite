@@ -1,0 +1,337 @@
+/// Checks a rescue journal that's written again a piece at a time (CAL-3206). That a crash at each step
+/// of it loses nothing is `cal_3004`'s, and what a storage provider's needs `provider_journal`'s.
+///
+/// - `same_records`: with pieces of any size it has the records that one read whole into memory would: of the
+///   saver's the last of each key, with a storage provider's in it each of those in the batch it had, and of
+///   a provider's own every one.
+/// - `damaged`: where a record that's kept can't be read as it was written, or the new file can't be
+///   written, the files there are stay and the journal goes on in them. One that's not kept doesn't matter.
+/// - `gone`: where something else removed its file, the batch after one that couldn't be written again
+///   starts another.
+/// - `gone_unneeded`: one it has no record in that's kept may be gone.
+/// - `takes_little`: it takes hardly more memory than a piece.
+module test.cal_3206
+
+import server.log.{Entry}
+import std.env.{os}
+import std.fs.{list, make_dir_all, read, read_text, remove_dir, remove_dir_all, remove_file, temp_dir, write_parts, write_text}
+import std.memory.{trim}
+import storage.rescue.{Batch, Journal, JournalSetup, ProviderMutation, Record, journal_files, provider_record, read_journal, read_provider_journal, shared_provider_record, spatial_key}
+import storage.store.{JournalRevision}
+import world.pos.{ChunkPos}
+
+const WORLD_ID: str = "00112233445566778899aabbccddeeff"
+const OWN: str = "entities-provider-minecraft_overworld"
+const PLAYER: str = "players/data/069a79f4-44e9-4726-a5be-fca90e38aaf5.dat"
+
+fn check(holds: bool, what: String) {
+    if not holds { panic("cal_3206: {what}") }
+}
+
+// Whose journal it is.
+enum Kind {
+    Saver
+    Shared
+    Own
+}
+
+struct Random {
+    state: u64
+}
+
+impl Random {
+    // From 0 up to just before `n`.
+    fn below(mut self, n: u64) -> u64 {
+        self.state = self.state * 6364136223846793005 + 1442695040888963407
+        return (self.state >> 33) % n
+    }
+}
+
+fn setup_in(folder: String, prefix: str, piece: u64, max_bytes: u64 = 1 << 40) -> JournalSetup {
+    return JournalSetup { folder: folder.copy(), level: String("world"), max_bytes: max_bytes, id: String("3206"), started_ms: 5, prefix: String(prefix), provider_records: prefix == OWN, piece: piece }
+}
+
+fn chunk(x: u64) -> String { return spatial_key(String("dimensions/test/made/entities"), ChunkPos { x: i32.wrap(x), z: 3 }) }
+
+// The batches of the only file there is of the journal `prefix`.
+fn batches_in(folder: String, prefix: str) -> List<Batch> {
+    let files = journal_files(folder, String(prefix))
+    check(files.len() == 1, "the journal is in {files.len()} files")
+    let bytes = read(files[0].1.copy())!
+    let read_back = if prefix == OWN { read_provider_journal(bytes) } else { read_journal(bytes) }
+    check(read_back.problem == none and read_back.torn == 0 and read_back.header != none, "the journal doesn't read: {read_back.problem}, {read_back.torn} bytes too many")
+    return read_back.batches
+}
+
+fn words(r: Record) -> String { return "{r.kind} {r.tick} {r.key} {r.payload}" }
+
+// What a journal of `batches` written again for the keys `kept` has, a line for each batch, or for each record
+// where they needn't be in the batches they had.
+fn expected(kind: Kind, batches: List<Batch>, kept: Set<String>) -> List<String> {
+    var out = List<String>()
+    var last = Map<String, (usize, usize)>()
+    var provided = false
+    for i in 0..batches.len() {
+        for j in 0..batches[i].records.len() {
+            let r = batches[i].records[j].copy()
+            if not kept.contains(r.key) { continue }
+            if r.kind == 1 { last.insert(r.key.copy(), (i, j)) } else { provided = true }
+        }
+    }
+    for i in 0..batches.len() {
+        let with_provider = batches[i].records.any(|r| r.kind != 1 and kept.contains(r.key))
+        var line = List<String>()
+        for j in 0..batches[i].records.len() {
+            let r = batches[i].records[j].copy()
+            if not kept.contains(r.key) { continue }
+            // Of two in one batch, one written again with a provider's records beside it has both.
+            if r.kind != 1 or last[r.key] == (i, j) or (provided and last[r.key].0 == i) or (with_provider and r.key == PLAYER) { line.push(words(r)) }
+        }
+        if line.is_empty() { continue }
+        if provided and kind == Kind.Shared { out.push("{batches[i].tick}: {line}") } else { out.extend(line) }
+    }
+    return out
+}
+
+fn same_records(dir: String, kind: Kind, seed: u64) {
+    var r = Random { state: seed }
+    let sizes: List<u64> = [1, 90, 700, 5000]
+    let piece = sizes[usize.wrap(r.below(4))]
+    let folder = "{dir}/same-{seed}"
+    let prefix: str = if kind == Kind.Own { OWN } else { "journal" }
+    var lines = List<Entry>()
+    var journal = Journal.open(setup_in(folder.copy(), prefix, piece), String(), mut lines)
+    var tick = 0u64
+    var revision = 0u8
+    for round in 1u64..6 {
+        for _ in 0..r.below(12) + 1 {
+            tick += 1
+            var entries = List<(String, u64, List<u8>)>()
+            var records = List<Record>()
+            for _ in 0..r.below(5) + 1 {
+                revision = u8.wrap(u32(revision) + 1)
+                // Some are empty, as one that clears an entity chunk.
+                var payload = List<u8>()
+                for _ in 0..r.below(4) * r.below(400) { payload.push(revision) }
+                let change = ProviderMutation { base: none, next: [revision; 16], payload: payload.copy() }
+                match kind {
+                    Kind.Own => {
+                        let key = chunk(r.below(8))
+                        entries.push((key.copy(), tick, provider_record(key, tick, change)!.payload))
+                    },
+                    _ => {
+                        if kind == Kind.Shared and r.below(2) == 0 {
+                            records.push(shared_provider_record(chunk(r.below(4) + 100), tick, String(WORLD_ID), change)!)
+                        } else if r.below(3) == 0 {
+                            entries.push((String(PLAYER), tick, payload))
+                        } else {
+                            entries.push((chunk(r.below(8)), tick, payload))
+                        }
+                    },
+                }
+            }
+            if records.is_empty() {
+                journal.add(tick, entries, mut lines, if kind == Kind.Own { [true; entries.len()] } else { [] })
+            } else {
+                var orders = List<JournalRevision>()
+                journal.add_shared(tick, entries, records, mut lines, mut orders)
+            }
+            check(journal.took() and lines.is_empty(), "a batch of seed {seed}: {lines}")
+        }
+        let before = batches_in(folder.copy(), prefix)
+        // A full save lets go of the chunks but those held. A file's record stays till a base.
+        var held = List<String>()
+        for x in 0u64..104 {
+            if r.below(3) != 0 { held.push(chunk(x)) }
+        }
+        var kept = Set<String>()
+        for key in held { kept.insert(key.copy()) }
+        kept.insert(String(PLAYER))
+        let number = journal_files(folder.copy(), String(prefix))[0].0
+        journal.since_base(round)
+        journal.prune(round, mut lines, held)
+        check(lines.is_empty() and journal.active(), "a prune of seed {seed}: {lines}")
+        check(journal_files(folder.copy(), String(prefix))[0].0 == number + 1, "a prune of seed {seed} didn't write the journal again")
+        let want = expected(kind, before, kept)
+        let after = batches_in(folder.copy(), prefix)
+        var found = List<String>()
+        for i in 0..after.len() {
+            check(after[i].seq == u64(i) + 1, "a batch's number of seed {seed}")
+            let line = after[i].records.map(|one| words(one))
+            if want.len() > 0 and want[0].contains(": [") { found.push("{after[i].tick}: {line}") } else { found.extend(line) }
+        }
+        // The saver's last records come in the order they're in the files, and so do these.
+        check(found == want, "seed {seed}, pieces of {piece}, round {round}: written again it has\n{found}\nnot\n{want}")
+    }
+    journal.close()
+}
+
+// Where the only file of the journal in `folder` has `bytes` first.
+fn find(folder: String, bytes: List<u8>) -> (String, u64) {
+    let file = journal_files(folder.copy(), String("journal"))[0].1.copy()
+    let all = read(file.copy())!
+    for i in 0..all.len() - bytes.len() {
+        if all[i..i + bytes.len()].copy() == bytes { return (file, u64(i)) }
+    }
+    panic("cal_3206: {folder} doesn't have what was written")
+}
+
+fn damaged(dir: String, shared: bool) {
+    let folder = "{dir}/damaged-{shared}"
+    var lines = List<Entry>()
+    var journal = Journal.open(setup_in(folder.copy(), "journal", 100), String(), mut lines)
+    let first: List<u8> = [1u8; 300]
+    let second: List<u8> = [2u8; 300]
+    let other: List<u8> = [3u8; 300]
+    journal.add(1, [(chunk(1), 1u64, first.copy())], mut lines)
+    journal.add(2, [(chunk(1), 2u64, second.copy()), (chunk(2), 2u64, other.copy())], mut lines)
+    if shared {
+        var orders = List<JournalRevision>()
+        let change = ProviderMutation { base: none, next: [1u8; 16], payload: [4u8; 300] }
+        journal.add_shared(3, [], [shared_provider_record(chunk(100), 3, String(WORLD_ID), change)!], mut lines, mut orders)
+    }
+    let held: List<String> = [chunk(1), chunk(2), chunk(100)]
+    check(journal.took() and lines.is_empty(), "the batches: {lines}")
+    let (file, at) = find(folder.copy(), second)
+    write_parts(file.copy(), [(at + 299, [9u8])], true)!
+    let before = read(file.copy())!
+    journal.since_base(1)
+    journal.prune(1, mut lines, held)
+    check(lines.len() == 1 and not journal.active(), "a journal with a damaged record was written again: {lines}")
+    check(list(folder.copy())!.len() == 1 and read(file.copy())! == before, "a journal that can't be written again isn't as it was: {list(folder.copy())!}")
+    lines.clear()
+    // What's added goes on in it.
+    write_parts(file.copy(), [(at + 299, [2u8])], true)!
+    journal.add(4, [(chunk(2), 4u64, first.copy())], mut lines)
+    check(journal.took() and lines.is_empty(), "a batch after it: {lines}")
+    // A folder in the new file's place.
+    let place = "{folder}/journal-2.bin.tmp"
+    make_dir_all(place)!
+    journal.prune(1, mut lines, held)
+    check(lines.len() == 1 and journal_files(folder.copy(), String("journal")).len() == 1, "a journal with no room for a new file: {lines}")
+    lines.clear()
+    remove_dir(place)!
+    // One that a newer record took the place of, which only matters where the whole journal's read.
+    if not shared {
+        let (_, old) = find(folder.copy(), first)
+        write_parts(file.copy(), [(old, [9u8])], true)!
+    }
+    journal.prune(1, mut lines, held)
+    check(lines.is_empty() and journal.active(), "a journal that can be written again: {lines}")
+    var found = Map<String, List<u8>>()
+    for b in batches_in(folder.copy(), "journal") {
+        for r in b.records { found.insert(r.key.copy(), r.payload.copy()) }
+    }
+    check(found[chunk(1)] == second and found[chunk(2)] == first and found.len() == (if shared { 3 } else { 2 }), "it has the wrong records: {found}")
+    journal.close()
+}
+
+fn gone(dir: String) {
+    let folder = "{dir}/gone"
+    var lines = List<Entry>()
+    var journal = Journal.open(setup_in(folder.copy(), "journal", 100), String(), mut lines)
+    journal.add(1, [(chunk(1), 1u64, [1u8; 300]), (String(PLAYER), 1u64, [2u8; 300])], mut lines)
+    check(journal.took() and lines.is_empty(), "the first batch: {lines}")
+    remove_file("{folder}/journal-1.bin")!
+    journal.since_base(1)
+    journal.prune(1, mut lines, [chunk(1)])
+    check(lines.len() == 1 and not journal.active(), "a journal whose file is gone was written again: {lines}")
+    lines.clear()
+    journal.add(2, [(chunk(2), 2u64, [3u8; 300])], mut lines)
+    check(journal.took() and journal.active(), "the batch after its file was gone: {lines}")
+    var found = List<String>()
+    for b in batches_in(folder.copy(), "journal") {
+        for r in b.records { found.push(r.key.copy()) }
+    }
+    check(found == [chunk(2)], "it has {found} after its file was gone")
+    journal.close()
+}
+
+fn gone_unneeded(dir: String) {
+    let folder = "{dir}/gone-unneeded"
+    let world = "dimensions/test/other"
+    var lines = List<Entry>()
+    var setup = setup_in(folder.copy(), "journal", 100)
+    setup.merge_from = 0
+    var journal = Journal.open(setup, String(), mut lines)
+    let its = spatial_key("{world}/entities", ChunkPos { x: 1, z: 3 })
+    journal.add(1, [(its.copy(), 1u64, [1u8; 300])], mut lines)
+    // A full save starts another file.
+    journal.base(mut lines, 1)
+    journal.add(2, [(chunk(2), 2u64, [2u8; 300])], mut lines)
+    check(journal.took() and lines.is_empty(), "the batches in two files: {lines}")
+    let files = journal_files(folder.copy(), String("journal"))
+    check(files.len() == 2, "the journal is in {files.len()} files, not two")
+    remove_file(files[0].1.copy())!
+    if let err(why) = journal.forget_world(String(world)) { panic("cal_3206: a world whose file is gone: {why}") }
+    var found = List<String>()
+    for b in batches_in(folder.copy(), "journal") {
+        for r in b.records { found.push(r.key.copy()) }
+    }
+    check(found == [chunk(2)], "it has {found} without the world")
+    journal.close()
+}
+
+fn status_of(name: str) -> i64 {
+    let status = read_text("/proc/self/status")! ?? String()
+    for l in status.split("\n") {
+        if l.starts_with(name) { return (i64.parse(l.split_whitespace()[1].copy()) ?? 0) * 1024 }
+    }
+    panic("no {name} in /proc/self/status")
+}
+
+fn takes_little(dir: String) {
+    let folder = "{dir}/large"
+    let piece = 1048576u64
+    let most = 40 * piece
+    var lines = List<Entry>()
+    // An entity thread's is always written again whole.
+    var journal = Journal.open(setup_in(folder.copy(), "entities-large", piece, max_bytes: most), String(), mut lines)
+    var x = 0u64
+    var before = 0i64
+    while journal_files(folder.copy(), String("entities-large"))[0].0 == 1 {
+        // The most it has had is counted from before the batch that has it written again.
+        trim()
+        if os() == "linux" {
+            write_text("/proc/self/clear_refs", "5")!
+            before = status_of("VmRSS:")
+        }
+        var entries = List<(String, u64, List<u8>)>()
+        for _ in 0..128 {
+            x += 1
+            entries.push((chunk(x), x, [u8.wrap(x); 8192]))
+        }
+        journal.add(x, entries, mut lines)
+        check(journal.took() and lines.is_empty() and x < 10000, "a batch of a large journal: {lines}")
+    }
+    if os() == "linux" {
+        let more = status_of("VmHWM:") - before
+        println("a journal of {x * 8192 / 1048576} MiB written again took {more / 1024} KiB more")
+        check(more < i64.wrap(16 * piece), "writing a journal of {x * 8192} bytes again took {more} bytes more")
+    }
+    var next = 0u64
+    for b in batches_in(folder.copy(), "entities-large") {
+        for r in b.records {
+            next += 1
+            check(r.key == chunk(next) and r.payload == [u8.wrap(next); 8192], "the record {next} of a large journal written again")
+        }
+    }
+    check(next == x, "a large journal written again has {next} records, not {x}")
+    journal.close()
+}
+
+pub fn main() {
+    let dir = temp_dir()!
+    for seed in 1u64..16 {
+        same_records(dir, Kind.Saver, seed)
+        same_records(dir, Kind.Shared, seed + 100)
+        same_records(dir, Kind.Own, seed + 200)
+    }
+    damaged(dir, false)
+    damaged(dir, true)
+    gone(dir)
+    gone_unneeded(dir)
+    takes_little(dir)
+    remove_dir_all(dir)!
+    println("ok")
+}

@@ -92,7 +92,7 @@ export const SERVER_JA: ServerDict = {
 		start: 'インストール手順',
 		warning: '現在は開発版のみです。開く前にワールドをバックアップしてください。',
 		worlds: { title: 'バニラからの移行', text: 'ワールドフォルダーのコピーを使ってください。データパック、ホワイトリスト、server.properties は変換不要です。' },
-		cores: { title: 'マルチスレッド処理', text: '地形生成、照明計算、保存は並列処理します。ゲームのシミュレーションはまだ単一スレッドで動作します。' },
+		cores: { title: 'マルチスレッド処理', text: '地形生成、照明計算、保存は並列処理します。プレイヤー同士が離れていれば、スポーン、作物の成長、天候も並列処理します。エンティティは単一スレッドで動作します。' },
 		plugins: { title: 'プラグイン', text: 'Calcite は Calx ネイティブプラグインと WebAssembly プラグインを読み込みます。Bukkit には非対応です。権限チェック付きのプレイヤーコマンドを試せます。' },
 		uptime: {
 			lead: 'Linux と macOS では再起動やクラッシュ時も接続を維持します。Windows では再起動後に自動で再接続しますが、クラッシュするとサーバーは停止します。',
@@ -280,7 +280,7 @@ export const SERVER_JA: ServerDict = {
 		coversTitle: 'API がカバーする範囲',
 		coversLead: 'API の各部分にガイドページがあります。ネイティブプラグインと WASM プラグインは同じ関数を呼び出します。',
 		whereTitle: 'コードが実行される場所',
-		whereLead: 'API はリージョン内の処理とサーバー全体の処理を分けています。シミュレーションは現在も単一スレッドで動作します。',
+		whereLead: 'API はリージョン内の処理とサーバー全体の処理を分けています。エンティティは現在も単一スレッドで動作します。',
 		samplesTitle: '5 つのサンプル',
 		samplesLead: 'Calx や API ができる前に、両方に何が必要かを見極める目的で下書きしたサンプルです。現在は 5 つとも SDK でネイティブライブラリにも WebAssembly にもビルドでき、Calcite は両方のビルドをテストサーバーでテストしています。',
 		samplesTabLabel: 'サンプルプラグイン',

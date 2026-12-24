@@ -1,0 +1,152 @@
+/// What a plugin hears of a hit on a player who blocks it with a shield that lets half through, with Minecraft's own,
+/// and with none (CAL-2835), as a running Paper 26.4.1 had it.
+module test.plugin_java_shields
+
+import protocol.play.{ON_GROUND, ServerboundAttack, ServerboundClientTickEnd, ServerboundMovePlayerRot}
+import protocol.state.{State}
+import std.fs.{make_dir_all, remove_dir_all, temp_dir, write}
+import std.path.{join}
+import test.support.hostile.{packet, use_item}
+import test.support.java_lines.{plugin_jar}
+import test.support.java_server.{Server, convert}
+import test.support.plugin_compiler.{has_wasm_ld, test_calx}
+
+const PLUGIN: str = #"
+on EntityDamageByEntityEvent
+  if Player.class.isInstance(e.getEntity())
+    log "hit", e.getDamage(), e.getDamage(DamageModifier.BLOCKING), e.getFinalDamage()
+  end
+on EntityKnockbackByEntityEvent
+  log "pushed", e.getCause(), e.getForce(), e.getFinalKnockback().getX(), e.getFinalKnockback().getY()
+on PlayerShieldDisableEvent
+  log "disabled", e.getPlayer().getName(), e.getCooldown()
+on PlayerVelocityEvent
+  log "flies", e.getPlayer().getName()
+"#
+
+const HALF: str = "shield[blocks_attacks=\{damage_reductions:[\{base:0.0f,factor:0.5f,horizontal_blocking_angle:90.0f\}]\}]"
+
+const BACK: str = "pushed SHIELD_BLOCK 0.5 0.5 0.4"
+const AWAY: str = "pushed ENTITY_ATTACK 0.4000000059604645 -0.15000000596046448 0.4"
+const FREE: str = "pushed ENTITY_ATTACK 0.4000000059604645 -0.4000000059604645 0.36080000519752503"
+
+struct Scene {
+    s: Server
+    ann: usize
+    bob: usize
+    // What Bob knows Ann by.
+    target: i32
+    sequence: i32 = 0
+}
+
+impl Scene {
+    fn said(mut self) -> List<String> {
+        self.s.listen()
+        let out = self.s.log.filter(|l| l.starts_with("[shields] ")).map(|l| l.trim_prefix("[shields] ").copy())
+        self.s.log.clear()
+        return out
+    }
+
+    // Ann holds up `shield`, where it isn't empty, and Bob has `weapon`, ready for a full blow.
+    fn ready(mut self, shield: str, weapon: str) {
+        let holds = if shield.is_empty() { "air" } else { shield }
+        let lines: List<String> = ["effect give Ann instant_health 1 3", "tp Ann 0.5 100 0.5 -90 0", "tp Bob 2.8 100 0.5 90 0", "item replace entity Bob weapon.mainhand with {weapon}", "item replace entity Ann weapon.mainhand with {holds}"]
+        for line in lines {
+            self.s.rig.console(line)
+        }
+        self.s.rig.tick_n(2)
+        self.s.rig.accept_pending(self.ann)
+        self.s.rig.accept_pending(self.bob)
+        // Who takes a teleport says that they face south, and an enchantment's push goes the way Bob faces.
+        self.s.rig.send(self.bob, packet(ServerboundMovePlayerRot { y_rot: 90.0f32, x_rot: 0.0f32, flags: ON_GROUND }, State.Play))
+        // An axe's blow keeps a shield down for 100 ticks.
+        self.s.rig.tick_n(115)
+        if not shield.is_empty() {
+            self.sequence += 1
+            self.s.rig.send(self.ann, use_item(self.sequence, -90.0, 0.0))
+        }
+        self.s.rig.tick_n(10)
+        _ = self.said()
+    }
+
+    fn hits(mut self, shield: str, weapon: str, wanted: List<String>) {
+        self.ready(shield, weapon)
+        self.s.rig.send(self.bob, packet(ServerboundAttack { entity_id: self.target }, State.Play))
+        self.s.rig.send(self.bob, packet(ServerboundClientTickEnd {}, State.Play))
+        self.s.rig.tick_n(3)
+        let all = self.said()
+        self.s.want(all == wanted, "{weapon} against {if shield.is_empty() { "nothing" } else { shield }}: {all}, and not {wanted}")
+    }
+}
+
+pub fn main() {
+    let calx = test_calx() ?? String()
+    if calx.is_empty() or not has_wasm_ld() {
+        println("ok")
+        return
+    }
+    let dir = temp_dir()!
+    let plugins = join(dir.copy(), "plugins")
+    make_dir_all(plugins)!
+    let jar = join(dir.copy(), "Shields.jar")
+    write(jar, plugin_jar("Shields", PLUGIN))!
+    let told = convert(calx, [jar], join(plugins, "shields.calcite"))
+    assert(not told.contains("aren't there") and not told.contains("never tells it"), told)
+    var s = Server.start(dir.copy(), 1)
+    // Nothing can be filled before the chunks are there, which takes some ticks.
+    s.rig.console("forceload add -16 -16 16 16")
+    s.rig.tick_n(20)
+    for line in ["gamerule spawn_mobs false", "difficulty normal", "defaultgamemode survival", "gamerule fall_damage false", "fill -8 99 -8 12 99 12 stone", "fill -8 100 -8 12 106 12 air"] {
+        s.rig.console(line)
+    }
+    let ann = s.join("Ann")
+    s.rig.console("tp Ann 0.5 100 0.5 -90 0")
+    s.rig.tick_n(2)
+    s.rig.accept_pending(ann)
+    let bob = s.join("Bob")
+    s.rig.console("tp Bob 2.8 100 0.5 90 0")
+    s.rig.tick_n(2)
+    s.rig.accept_pending(bob)
+    s.rig.tick_n(5)
+    let seen = s.rig.clients[bob].seen.copy()
+    assert(seen.len() == 1, "Bob sees Ann alone: {seen}")
+    var h = Scene { s: s, ann: ann, bob: bob, target: seen[0] }
+
+    h.hits("", "iron_sword", ["hit 6.0 0.0 6.0", String(FREE), "flies Ann"])
+    h.hits("", "iron_sword[enchantments=\{knockback:2\}]", ["hit 6.0 0.0 6.0", String(FREE), "pushed ENTITY_ATTACK 1.0 -1.2000000029802322 0.4", "flies Ann"])
+    h.hits("shield", "iron_sword", ["hit 6.0 -6.0 0.0"])
+    h.hits("shield", "iron_axe", ["hit 9.0 -9.0 0.0", "disabled Ann 100"])
+    // One that lets half through: thrown at who hit them, then away from them. As in Minecraft it's a hit, so they fly
+    // and are thrown back once more for the enchantment. On Paper neither comes.
+    h.hits(HALF, "iron_sword", ["hit 6.0 -3.0 3.0", String(BACK), String(AWAY), "flies Ann"])
+    h.hits(HALF, "iron_axe", ["hit 9.0 -4.5 4.5", String(BACK), "disabled Ann 100", String(AWAY), "flies Ann"])
+    h.hits(HALF, "iron_sword[enchantments=\{knockback:2\}]", ["hit 6.0 -3.0 3.0", String(BACK), String(AWAY), "pushed ENTITY_ATTACK 1.0 -1.0750000029802322 0.4", "flies Ann"])
+
+    // An arrow throws them back only once.
+    h.ready(HALF, "air")
+    h.s.rig.console("tp Bob 2.8 100 8.5")
+    h.s.rig.console("summon arrow 2.5 101 0.5 \{Motion:[-1.5d,0.0d,0.0d]\}")
+    h.s.rig.tick_n(6)
+    let shot = h.said()
+    h.s.want(shot.len() == 3 and shot[0].starts_with("hit ") and shot[1].starts_with("pushed ENTITY_ATTACK 0.4000000059604645 -") and shot[2] == "flies Ann", "an arrow: {shot}")
+
+    // A mob's hit goes as a player's does. One that comes before they can be hurt again in full only throws them at it.
+    h.ready(HALF, "air")
+    h.s.rig.console("tp Bob 2.8 100 8.5")
+    h.s.rig.console("summon husk 2.5 100 0.5 \{NoAI:1b,Silent:1b\}")
+    h.s.rig.tick_n(1)
+    _ = h.said()
+    h.s.rig.console("damage Ann 3 minecraft:mob_attack by @e[type=husk,limit=1]")
+    h.s.rig.tick_n(2)
+    let first = h.said()
+    h.s.want(first == [String("hit 3.0 -1.5 1.5"), String(BACK), String(AWAY), "flies Ann"], "a mob: {first}")
+    h.s.rig.tick_n(6)
+    h.s.rig.console("damage Ann 5 minecraft:mob_attack by @e[type=husk,limit=1]")
+    h.s.rig.tick_n(2)
+    let second = h.said()
+    h.s.want(second.len() == 2 and second[0].starts_with("hit 5.0 -") and second[1].starts_with("pushed SHIELD_BLOCK 0.5 "), "a mob, too soon after: {second}")
+    h.s.stop()
+    h.s.all_well()
+    remove_dir_all(dir)!
+    println("ok")
+}

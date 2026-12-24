@@ -210,7 +210,7 @@ int32_t calcite_v1_plugin_limits(uint64_t ctx, uint8_t* out_ptr, size_t out_cap)
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 651 | 1.24 | region, global, net, server, live | なし | `core` | プロトコルバージョンに非依存 |
+| 651 | 1.25 | region, global, net, server, live | なし | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_console_send(uint64_t ctx, const uint8_t* message_ptr, size_t message_len);
@@ -228,7 +228,7 @@ int32_t calcite_v1_console_send(uint64_t ctx, const uint8_t* message_ptr, size_t
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 653 | 1.24 | region, global, net, server, live | なし | `core` | プロトコルバージョンに非依存 |
+| 653 | 1.25 | region, global, net, server, live | なし | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_part_running(uint64_t ctx, const uint8_t* name_ptr, size_t name_len);

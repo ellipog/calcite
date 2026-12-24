@@ -169,7 +169,7 @@ int32_t calcite_v1_async_udp_listen(uint64_t ctx, const uint8_t* address_ptr, si
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 610 | 1.24 | global, server, live | `hold_tick` | `async_io` | プロトコルバージョンに非依存 |
+| 610 | 1.25 | global, server, live | `hold_tick` | `async_io` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_async_wait(uint64_t ctx, uint32_t timeout_ms, uint8_t* out_ptr, size_t out_cap);
@@ -187,7 +187,7 @@ TCP 接続を待ち受けます。最初の結果は、ポートが開いたこ�
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 614 | 1.24 | global, server, live | `tcp_listen` | `async_io` | プロトコルバージョンに非依存 |
+| 614 | 1.25 | global, server, live | `tcp_listen` | `async_io` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_async_tcp_listen(uint64_t ctx, const uint8_t* address_ptr, size_t address_len, uint32_t callback, uint64_t* out);
@@ -206,7 +206,7 @@ int32_t calcite_v1_async_tcp_listen(uint64_t ctx, const uint8_t* address_ptr, si
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 630 | 1.24 | global, server, live | なし | `async_io` | プロトコルバージョンに非依存 |
+| 630 | 1.25 | global, server, live | なし | `async_io` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_between_ask(uint64_t ctx);
@@ -220,7 +220,7 @@ int32_t calcite_v1_between_ask(uint64_t ctx);
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 631 | 1.24 | global, server, live | なし | `async_io` | プロトコルバージョンに非依存 |
+| 631 | 1.25 | global, server, live | なし | `async_io` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_between_left(uint64_t ctx);

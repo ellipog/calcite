@@ -20,7 +20,8 @@ import tools.jar2calcite.waiting.{is_name_byte}
 // anything it's given, a method's code is only kept if it has an annotation, which is what makes a
 // library call a method it wasn't told of, or if it's a getter or a setter of the plugin's own, which is
 // how one writes and reads an object. A constructor's is kept if it has one, has no parameters or is the
-// only one.
+// only one, and the report says how many classes lost others by that. A class that's named or found there
+// by its name, or whose objects can be followed there, is meant for sure, so it keeps all that can be asked for.
 //
 // A class's members are always written down together, so `getDeclaredMethods` gives all of them, and
 // one without its code says so when it's called. What depends on more than this can tell is in
@@ -258,6 +259,9 @@ struct Who {
     by_name: List<i32> = []
     /// Those of the library's that got here themselves, by name or as `Enchantment.class`.
     given: List<i32> = []
+    /// The plugin's that did, or that an object which gets here is of exactly, however many others may, as all that's
+    /// known of theirs is a type above them.
+    sure: Set<i32> = Set()
 }
 
 /// The names at a place.
@@ -386,7 +390,7 @@ impl Keeper {
         if p.asks_rest {
             keep_the_rest(mut p)
         }
-        for text in self.flow.full.said() {
+        if let text = self.flow.full.said() {
             p.reflected.in_library = false
             note(mut p, text)
         }
@@ -531,7 +535,9 @@ impl Keeper {
                     if self.flow.is_looked_for(p, c) and not out.by_name.contains(c) {
                         out.by_name.push(c)
                     }
-                    if plugin_file(p, c) == none and not seen.contains(c) {
+                    if plugin_file(p, c) != none {
+                        out.sure.insert(c)
+                    } else if not seen.contains(c) {
                         out.given.push(c)
                     }
                 },
@@ -575,7 +581,7 @@ impl Keeper {
             let made = made_by_calx(p)
             out.plugins = []
             for c in all {
-                if self.is_meant(p, c, made) {
+                if out.sure.contains(c) or self.is_meant(p, c, made) {
                     out.plugins.push(c)
                 } else {
                     out.left.push(c)
@@ -659,12 +665,12 @@ impl Keeper {
                 let counts = self.counts(s.takes)
                 self.keep_named(mut p, who, wanted, counts, s.where_at)
             },
-            Constructors => self.keep_constructors(mut p, who, none),
+            Constructors => self.keep_constructors(mut p, who, none, s.where_at),
             Constructor => {
                 let counts = self.counts(s.takes)
-                self.keep_constructors(mut p, who, counts)
+                self.keep_constructors(mut p, who, counts, s.where_at)
             },
-            New => self.keep_constructors(mut p, who, some([0])),
+            New => self.keep_constructors(mut p, who, some([0]), s.where_at),
             Components => self.keep_components(mut p, who),
             Proxy => self.keep_proxied(mut p, who),
             Allocate => {
@@ -1119,7 +1125,7 @@ impl Keeper {
         if is_record {
             self.keep_components(mut p, Who { plugins: [class] })
         }
-        self.keep_own_constructors(mut p, class, none, is_record)
+        _ = self.keep_own_constructors(mut p, class, none, is_record)
         for up in above(p, class) {
             let file = plugin_file(p, up) else continue
             self.keep_own_fields(mut p, up, none)
@@ -1526,9 +1532,13 @@ impl Keeper {
 
     // Constructors.
 
-    fn keep_constructors(self, p: mut Program, who: Who, counts: List<i32>?) {
+    fn keep_constructors(self, p: mut Program, who: Who, counts: List<i32>?, where_at: String) {
+        var short = 0
         for c in who.plugins {
-            self.keep_own_constructors(mut p, c, counts, not who.is_many)
+            if self.keep_own_constructors(mut p, c, counts, not who.is_many or who.sure.contains(c)) { short += 1 }
+        }
+        if short > 0 {
+            note(mut p, "{dotted(where_at)} can make an object of any of {who.plugins.len()} classes, which is more than {MANY}. Of {short} of them constructors were left out, all but the one that takes nothing, unless a class has just one: making one with another fails with a NoSuchMethodError that names it")
         }
         let all = self.library.value.find("<init>") else return
         for (owner, desc) in all.copy() {
@@ -1544,12 +1554,14 @@ impl Keeper {
         }
     }
 
-    fn keep_own_constructors(self, p: mut Program, class: i32, counts: List<i32>?, all: bool) {
-        let k = plugin_file(p, class) else return
+    // Keeps those that can be asked for, or with `all` off just the likely ones, and says whether that left any out.
+    fn keep_own_constructors(self, p: mut Program, class: i32, counts: List<i32>?, all: bool) -> bool {
+        let k = plugin_file(p, class) else return false
         keep_bits(mut p, class, CONSTRUCTORS)
         if not self.can_make or not can_be_made(p, class) or p.files[k].flags & ACC_ENUM != 0 {
-            return
+            return false
         }
+        var is_short = false
         var count = 0
         for m in p.files[k].methods {
             count += if m.name == "<init>" { 1 } else { 0 }
@@ -1563,8 +1575,11 @@ impl Keeper {
                 _ = p.need_callable(class, "<init>", method.desc, false)
                 set_up(mut p, class)
                 p.make(class)
+            } else {
+                is_short = true
             }
         }
+        return is_short
     }
 
     // The rest.
@@ -1698,7 +1713,7 @@ impl Keeper {
                 if library >= 0 {
                     p.world.libraries[usize.wrap(library)].gives_services = true
                 }
-                self.keep_own_constructors(mut p, c, some([0]), true)
+                _ = self.keep_own_constructors(mut p, c, some([0]), true)
                 if plugin_file(p, c) == none {
                     // One that's in Calx.
                     keep_bits(mut p, c, CONSTRUCTORS)
@@ -1739,7 +1754,7 @@ impl Keeper {
         for name in names {
             let c = p.class_for(loader, name) else continue
             if p.is_a(c, p.class_ids.get("java/util/ResourceBundle") ?? -1) {
-                self.keep_own_constructors(mut p, c, some([0]), true)
+                _ = self.keep_own_constructors(mut p, c, some([0]), true)
             }
         }
         self.can_make = could

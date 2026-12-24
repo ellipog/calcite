@@ -169,7 +169,7 @@ Holder serveren igjen til en av pluginens operasjoner har et resultat eller en a
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 610 | 1.24 | global, server, live | `hold_tick` | `async_io` | versjonsuavhengig |
+| 610 | 1.25 | global, server, live | `hold_tick` | `async_io` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_async_wait(uint64_t ctx, uint32_t timeout_ms, uint8_t* out_ptr, size_t out_cap);
@@ -187,7 +187,7 @@ Lytter etter TCP-tilkoblinger. Det første resultatet sier at porten er åpen, m
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 614 | 1.24 | global, server, live | `tcp_listen` | `async_io` | versjonsuavhengig |
+| 614 | 1.25 | global, server, live | `tcp_listen` | `async_io` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_async_tcp_listen(uint64_t ctx, const uint8_t* address_ptr, size_t address_len, uint32_t callback, uint64_t* out);
@@ -206,7 +206,7 @@ Ber om et `between`-kall så snart serveren har tid mellom to tick. Å be igjen 
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 630 | 1.24 | global, server, live | ingen | `async_io` | versjonsuavhengig |
+| 630 | 1.25 | global, server, live | ingen | `async_io` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_between_ask(uint64_t ctx);
@@ -220,7 +220,7 @@ Hvor mye lenger `between`-kallet kan vare, slik det står i inndataloggen. En pl
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 631 | 1.24 | global, server, live | ingen | `async_io` | versjonsuavhengig |
+| 631 | 1.25 | global, server, live | ingen | `async_io` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_between_left(uint64_t ctx);
