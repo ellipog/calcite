@@ -839,7 +839,7 @@ En spiller ba om forslag til en kommando. Hosten sender de første 1 000 som gj
 | `suggestions` | `list:str` | ja | Forslagene, som alle erstatter samme del av kommandoen. |
 | `from` | `i32` | ja | Hvor den delen begynner i `command`, talt i UTF-16-enheter. Den holdes innenfor kommandoen. Lagt til i Calcite 1.23. |
 | `length` | `i32` | ja | Hvor lang den delen er, i UTF-16-enheter. Lagt til i Calcite 1.23. |
-| `tooltips` | `nbt` | ja | Det klienten viser om et forslag under pekeren: en liste med compounds, hver med forslaget som `text` og en tekstkomponent som `tooltip`. Forslag uten slik tekst er ikke med. Lagt til i Calcite 1.23. |
+| `tooltips` | `list:nbt` | ja | Det klienten viser om et forslag under pekeren: en liste med compounds, hver med forslaget som `text` og en tekstkomponent som `tooltip`. Forslag uten slik tekst er ikke med. Lagt til i Calcite 1.23. |
 
 ## virtual_interact
 

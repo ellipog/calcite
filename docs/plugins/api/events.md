@@ -839,7 +839,7 @@ A player asked for a command's suggestions. The host sends the first 1000 left a
 | `suggestions` | `list:str` | yes | The suggestions, each replacing the same range of the command. |
 | `from` | `i32` | yes | Where that range begins in `command`, in UTF-16 units. It's kept within the command. Added in Calcite 1.23. |
 | `length` | `i32` | yes | How long that range is, in UTF-16 units. Added in Calcite 1.23. |
-| `tooltips` | `nbt` | yes | What the client shows about a suggestion under the pointer: a list of compounds, each with a suggestion as `text` and a text component as `tooltip`. Suggestions without one aren't in it. Added in Calcite 1.23. |
+| `tooltips` | `list:nbt` | yes | What the client shows about a suggestion under the pointer: a list of compounds, each with a suggestion as `text` and a text component as `tooltip`. Suggestions without one aren't in it. Added in Calcite 1.23. |
 
 ## virtual_interact
 

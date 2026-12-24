@@ -839,7 +839,7 @@ Um jogador pediu sugestões de um comando. O host envia as primeiras 1000 que re
 | `suggestions` | `list:str` | sim | As sugestões. Cada uma substitui o mesmo trecho do comando. |
 | `from` | `i32` | sim | Onde essa parte começa em `command`, em unidades UTF-16. Ela fica sempre dentro do comando. Adicionado no Calcite 1.23. |
 | `length` | `i32` | sim | O comprimento dessa parte, em unidades UTF-16. Adicionado no Calcite 1.23. |
-| `tooltips` | `nbt` | sim | O que o cliente mostra sobre a sugestão sob o ponteiro: uma lista de compounds, cada um com a sugestão em `text` e um componente de texto em `tooltip`. As que não têm dica não aparecem. Adicionado no Calcite 1.23. |
+| `tooltips` | `list:nbt` | sim | O que o cliente mostra sobre a sugestão sob o ponteiro: uma lista de compounds, cada um com a sugestão em `text` e um componente de texto em `tooltip`. As que não têm dica não aparecem. Adicionado no Calcite 1.23. |
 
 ## virtual_interact
 
