@@ -162,7 +162,7 @@ Diz o tamanho do disco em que um arquivo ou uma pasta está e quanto dele está 
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 611 | 1.25 | region, global, net, server, live | `data_folder` | `data_folder` | independente da versão do protocolo |
+| 611 | 1.26 | region, global, net, server, live | `data_folder` | `data_folder` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_data_folder_space(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, uint8_t* out_ptr, size_t out_cap);
@@ -180,7 +180,7 @@ Define quando um arquivo ou uma pasta foi alterado pela última vez, sem mudar o
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 612 | 1.25 | region, global, net, server, live | `data_folder` | `data_folder` | independente da versão do protocolo |
+| 612 | 1.26 | region, global, net, server, live | `data_folder` | `data_folder` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_data_folder_set_modified(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, int64_t modified);
@@ -199,7 +199,7 @@ Diz se um caminho na pasta do mundo do servidor é um arquivo ou uma pasta, o ta
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 680 | 1.25 | region, global, net, server, live | `data_folder` | `data_folder` | independente da versão do protocolo |
+| 680 | 1.26 | region, global, net, server, live | `data_folder` | `data_folder` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_world_folder_stat(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, uint8_t* out_ptr, size_t out_cap);
@@ -217,7 +217,7 @@ Lista os nomes em uma pasta dentro da pasta do mundo do servidor, ordenados pelo
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 681 | 1.25 | region, global, net, server, live | `data_folder` | `data_folder` | independente da versão do protocolo |
+| 681 | 1.26 | region, global, net, server, live | `data_folder` | `data_folder` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_world_folder_list(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, uint8_t* out_ptr, size_t out_cap);

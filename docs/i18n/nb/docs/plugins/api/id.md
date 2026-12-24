@@ -107,7 +107,7 @@ ID-ene i et register, også dem fra datapakker og plugins, eller ID-ene til tagg
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 524 | 1.25 | region, global, worldgen, net, storage, server, live | ingen | `core` | versjonsuavhengig |
+| 524 | 1.26 | region, global, worldgen, net, storage, server, live | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_registry_names(uint64_t ctx, const uint8_t* registry_ptr, size_t registry_len, uint32_t tags, uint8_t* out_ptr, size_t out_cap);
@@ -126,7 +126,7 @@ Oppføringene i en tagg, slik datapakkene definerer den nå. `not_found` hvis re
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 539 | 1.25 | region, global, worldgen, net, storage, server, live | ingen | `core` | versjonsuavhengig |
+| 539 | 1.26 | region, global, worldgen, net, storage, server, live | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_tag_entries(uint64_t ctx, const uint8_t* registry_ptr, size_t registry_len, const uint8_t* tag_ptr, size_t tag_len, uint8_t* out_ptr, size_t out_cap);
@@ -141,11 +141,11 @@ Resultat: `bytes`. En NBT-liste med ID-en til hver, i taggens rekkefølge.
 
 ## registry_read
 
-En oppføring i et register som datapakker definerer, for eksempel en fortryllelse, en sang eller et maleri. Den er den samme til serveren starter på nytt. `not_found` hvis registeret eller oppføringen ikke finnes, og `unsupported` for en serveren bare har ID-en til: dem spillet definerer i kode, som gjenstander, og de få der filen ikke er et objekt, som en tetthetsfunksjon som er et tall. Effekter er med: `category`, `color` og `instant`, og `attribute_modifiers` på første nivå, slik en gjenstand har dem.
+En oppføring i et register som datapakker definerer, for eksempel en fortryllelse, en sang eller et maleri. Den er den samme til serveren starter på nytt. `not_found` hvis registeret eller oppføringen ikke finnes, og `unsupported` for en serveren bare har ID-en til: dem spillet definerer i kode, som gjenstander, og det meste verdensgenereringen bruker. Effekter er med: `category`, `color` og `instant`, og `attribute_modifiers` på første nivå, slik en gjenstand har dem.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 549 | 1.25 | region, global, worldgen, net, storage, server, live | ingen | `core` | versjonsuavhengig |
+| 549 | 1.26 | region, global, worldgen, net, storage, server, live | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_registry_read(uint64_t ctx, const uint8_t* registry_ptr, size_t registry_len, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap);
@@ -164,7 +164,7 @@ Alle blokker med tilstandene og egenskapene deres, til å lese én gang: med dem
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 580 | 1.25 | region, global, worldgen, net, storage, server, live | ingen | `core` | versjonsuavhengig |
+| 580 | 1.26 | region, global, worldgen, net, storage, server, live | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_block_table(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
@@ -178,7 +178,7 @@ Hvordan hver blokktilstand er, uansett hvor den står, til å lese én gang.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 581 | 1.25 | region, global, worldgen, net, storage, server, live | ingen | `core` | versjonsuavhengig |
+| 581 | 1.26 | region, global, worldgen, net, storage, server, live | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_block_facts(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);

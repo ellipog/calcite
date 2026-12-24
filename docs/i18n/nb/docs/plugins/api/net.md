@@ -385,7 +385,7 @@ Returnerer 0 når kallet lykkes.
 
 ## connection_info
 
-Returnerer metadata for `connection` som en navnløs binær NBT-compound med `handle` (Long), `protocol` (Int), `server_protocol` (Int), `server_version` (String), `state` (Int, `ProtocolState`), `online_mode` (Byte), `velocity_forwarding` (Byte), `compression_threshold` (Int, serverens konfigurerte terskel, -1 hvis avslått), `encrypted` (Byte), `compressed` (Byte), `translated` (Byte), `host` (String, der klienten koblet seg til), `typed_host` (String, det spilleren skrev inn, som er noe annet enn `host` når en SRV-oppføring sendte dem videre; bare klienter fra og med 26.4 oppgir det, og ellers er det `host`), `port` (Int), `peer_ip` (String), `peer_port` (Int) og, siden 1.25, `transferred` (Byte), om en annen server sendte klienten hit, `brand` (String), hva klienten kaller seg, utelatt til den sier det, `channels` (List av String), kanalene for egne datapakker klienten har meldt fra om, og `options` (Compound), klientens egne innstillinger: `locale` (String), `view_distance` (Int), `chat_visibility` (String: `full`, `system`, `hidden`), `chat_colors` (Byte), `skin_parts` (Int), `main_hand` (String: `left`, `right`), `text_filtering` (Byte), `server_listing` (Byte), `particles` (String: `all`, `decreased`, `minimal`).
+Returnerer metadata for `connection` som en navnløs binær NBT-compound med `handle` (Long), `protocol` (Int), `server_protocol` (Int), `server_version` (String), `state` (Int, `ProtocolState`), `online_mode` (Byte), `velocity_forwarding` (Byte), `compression_threshold` (Int, serverens konfigurerte terskel, -1 hvis avslått), `encrypted` (Byte), `compressed` (Byte), `translated` (Byte), `host` (String, der klienten koblet seg til), `typed_host` (String, det spilleren skrev inn, som er noe annet enn `host` når en SRV-oppføring sendte dem videre; bare klienter fra og med 26.4 oppgir det, og ellers er det `host`), `port` (Int), `peer_ip` (String), `peer_port` (Int) og, siden 1.26, `transferred` (Byte), om en annen server sendte klienten hit, `brand` (String), hva klienten kaller seg, utelatt til den sier det, `channels` (List av String), kanalene for egne datapakker klienten har meldt fra om, og `options` (Compound), klientens egne innstillinger: `locale` (String), `view_distance` (Int), `chat_visibility` (String: `full`, `system`, `hidden`), `chat_colors` (Byte), `skin_parts` (Int), `main_hand` (String: `left`, `right`), `text_filtering` (Byte), `server_listing` (Byte), `particles` (String: `all`, `decreased`, `minimal`).
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
@@ -612,7 +612,7 @@ Returnerer 0 når kallet lykkes.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 504 | 1.25 | global, server, live | `modded_clients` | `core` | versjonsuavhengig |
+| 504 | 1.26 | global, server, live | `modded_clients` | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_channel_open(uint64_t ctx, const uint8_t* channel_ptr, size_t channel_len);
@@ -630,7 +630,7 @@ Gir slipp på en kanal pluginen åpnet med `channel_open`. Klientene får vite o
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 505 | 1.25 | global, server, live | `modded_clients` | `core` | versjonsuavhengig |
+| 505 | 1.26 | global, server, live | `modded_clients` | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_channel_close(uint64_t ctx, const uint8_t* channel_ptr, size_t channel_len);
@@ -648,7 +648,7 @@ Sender en spiller en egen datapakke på en kanal pluginen åpnet med `channel_op
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 506 | 1.25 | region, global, server, live | `modded_clients` | `core` | versjonsuavhengig |
+| 506 | 1.26 | region, global, server, live | `modded_clients` | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_player_send_payload(uint64_t ctx, uint64_t player, const uint8_t* channel_ptr, size_t channel_len, const uint8_t* payload_ptr, size_t payload_len);
@@ -668,7 +668,7 @@ Slipper en tilkobling som denne pluginen holder siden `connection_configured`, n
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 642 | 1.25 | region, global, net, server, live | `world_write` | `core` | versjonsuavhengig |
+| 642 | 1.26 | region, global, net, server, live | `world_write` | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_connection_go_on(uint64_t ctx, uint64_t connection);
@@ -686,7 +686,7 @@ Gjør noe med en tilkobling under konfigurasjon eller i spill når neste tick st
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 643 | 1.25 | region, global, net, server, live | `world_write` | `core` | versjonsuavhengig |
+| 643 | 1.26 | region, global, net, server, live | `world_write` | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_connection_act(uint64_t ctx, uint64_t connection, const uint8_t* act_ptr, size_t act_len, const uint8_t* with_ptr, size_t with_len);
@@ -706,7 +706,7 @@ Gir moddene klienten på `connection` sier den har, som en navnløs binær NBT-l
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 644 | 1.25 | net, region, global, server, live | ingen | `core` | versjonsuavhengig |
+| 644 | 1.26 | net, region, global, server, live | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_connection_mods(uint64_t ctx, uint64_t connection, uint8_t* out_ptr, size_t out_cap);
