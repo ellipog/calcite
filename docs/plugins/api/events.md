@@ -3006,3 +3006,20 @@ It's settled who a client is, by the session server, the authentication provider
 | `uuid` | `str` | yes | The UUID as text. Only a plugin with `auth` can change it. |
 | `properties` | `list:nbt` | yes | What the session server says of them, a list of compounds with `name`, `value` and, if it's signed, `signature`. The skin is in the one named `textures`. |
 | `reason` | `text` | yes | Why it's turned away, if cancelled. |
+
+## player_entering
+
+A player's configuration is done, and they're about to join. It starts cancelled, with the server's reason, where the server refuses them now: for a ban made or a place taken since they logged in. Cancelling turns them away with the reason; uncancelling lets them past the check that refused them, and the server's other checks still apply. They're also turned away if a handler didn't get to run. It isn't fired for a player a hot restart carried over.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 243 | 1.21 | net | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | no | The connection. |
+| `player` | [`handle:player`](README.md#handles) | no | The player. |
+| `address` | `str` | no | The client's address, or the forwarded one behind a proxy. |
+| `transferred` | `bool` | no | Whether it came by a transfer. |
+| `reason` | `text` | yes | Why they're turned away, if cancelled. |
+| `waived` | `text` | no | Why the server would have refused them, if a plugin hadn't let them past that check at `player_login`. Optional. |

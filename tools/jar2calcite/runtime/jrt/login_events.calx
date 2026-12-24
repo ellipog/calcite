@@ -2,8 +2,8 @@ module jrt.login_events
 
 import jrt.addresses.{address_of}
 import jrt.base.{NULL, Ref, Thrown}
-import jrt.classes.{ASYNC_PLAYER_PRE_LOGIN_EVENT, LOGIN_RESULT, PLAYER_CONNECTION_VALIDATE_LOGIN_EVENT, PLAYER_LOGIN_EVENT, PLAYER_SPAWN_LOCATION_EVENT, PRE_LOGIN_RESULT}
-import jrt.login_connections.{left_with, login_connection}
+import jrt.classes.{ASYNC_PLAYER_PRE_LOGIN_EVENT, LOGIN_RESULT, PLAYER_CONNECTION_VALIDATE_LOGIN_EVENT, PAPER_PLAYER_CONFIGURATION_CONNECTION, PLAYER_LOGIN_EVENT, PLAYER_SPAWN_LOCATION_EVENT, PRE_LOGIN_RESULT}
+import jrt.login_connections.{connection_as, left_with, let_leave, login_connection}
 import jrt.enums_bukkit.{known}
 import jrt.event_parts.{from_codes}
 import jrt.events.{is_heard, new_event}
@@ -20,6 +20,9 @@ import std.nbt.{Tag}
 
 // A player who's logging in, before they're in the world: whether they may. Bukkit asks twice, first when
 // it only knows who they are, and then once it has checked the bans, the whitelist and the room.
+
+/// How many it remembers it let past, as not all of them get as far as joining.
+const MOST_LET_PAST: usize = 256
 
 // What an event's result and message come to: `none` to let them in, or the message as JSON.
 fn refusal(vm: Vm, event: Ref, result: usize, message: usize, allowed: Ref) -> String? {
@@ -129,6 +132,13 @@ pub fn logging_in(vm: mut Vm, e: Happening, reply: mut Reply) {
         refused = validated(mut vm, connection, refused)
     }
     let is_old = is_heard(mut vm, PLAYER_LOGIN_EVENT)
+    _ = was_let_past(mut vm, who)
+    if given != none and refused == none and not is_old {
+        if vm.let_past.len() == MOST_LET_PAST {
+            _ = vm.let_past.remove(0)
+        }
+        vm.let_past.push(who)
+    }
     if is_old {
         // Recorded on Paper 26.4.1: where somebody listens to the old event, it begins with the server's own
         // verdict, and a plugin's refusal in Paper's is only the text it has.
@@ -147,6 +157,48 @@ pub fn logging_in(vm: mut Vm, e: Happening, reply: mut Reply) {
     if is_old and refused != none and not vm.host.is_online(who) {
         let player = player_ref(mut vm, who)
         forget(mut vm, player, none, 0)
+    }
+}
+
+// Whether the plugin let `who` past as they logged in, which it's asked once.
+fn was_let_past(vm: mut Vm, who: Uuid) -> bool {
+    let at = vm.let_past.position(|t| t == who) else return false
+    _ = vm.let_past.remove(at)
+    return true
+}
+
+/// Paper asks again once their configuration is done, right before they join. Recorded on Paper 26.4.1: a ban,
+/// the whitelist or a full server refuses them again there, whoever let them past before, so a plugin that
+/// does must do it twice. Where one listens to Bukkit's old event too, only a refusal of a plugin's own
+/// counts here.
+//@on player_entering io/papermc/paper/event/connection/PlayerConnectionValidateLoginEvent
+pub fn entering(vm: mut Vm, e: Happening, reply: mut Reply) {
+    let who = e.player(vm, "player") else return
+    let is_mine = was_let_past(mut vm, who)
+    if not is_heard(mut vm, PLAYER_CONNECTION_VALIDATE_LOGIN_EVENT) {
+        return
+    }
+    let raw = u64.wrap(e.long("player") ?? 0)
+    vm.host.greet(who, raw)
+    let name = vm.host.name_with(raw) ?? ""
+    let theirs = u64.wrap(e.long("connection") ?? 0)
+    let (host, peer) = vm.host.connection_with(theirs)
+    let port = vm.host.port_with(theirs)
+    let connection = connection_as(mut vm, PAPER_PLAYER_CONFIGURATION_CONNECTION, who, name, (e.text("address") ?? "", peer), port, host, e.flag("transferred"))
+    let_leave(mut vm, connection)
+    let given = if e.is_cancelled { some(e.json("reason") ?? "\"\"") } else { e.json("waived") }
+    let now = validated(mut vm, connection, given)
+    if now == none {
+        if e.is_cancelled {
+            reply.cancelled = some(false)
+        }
+        return
+    }
+    // The server doesn't refuse them again for what a plugin let them past, so one that did and says
+    // nothing this time refuses them itself. For anybody else's it's no reason.
+    if now != given or (is_mine and not e.is_cancelled) {
+        reply.cancel()
+        reply.set_json("reason", now)
     }
 }
 

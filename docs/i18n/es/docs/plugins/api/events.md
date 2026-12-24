@@ -3006,3 +3006,20 @@ Ya se sabe quién es un cliente, por el servidor de sesiones, el proveedor de au
 | `uuid` | `str` | sí | El UUID como texto. Solo un plugin con `auth` puede cambiarlo. |
 | `properties` | `list:nbt` | sí | Lo que dice de él el servidor de sesiones, una lista de compuestos con `name`, `value` y, si está firmada, `signature`. La skin está en la llamada `textures`. |
 | `reason` | `text` | sí | Por qué se rechaza, si se cancela. |
+
+## player_entering
+
+La configuración de un jugador ha terminado y está a punto de entrar. El evento empieza cancelado, con el motivo del servidor, si el servidor lo rechaza ahora: por un baneo o una plaza ocupada desde que inició sesión. Cancelar lo rechaza con el motivo; quitar la cancelación le deja pasar la comprobación que lo rechazó, y las demás comprobaciones del servidor siguen valiendo. También se le rechaza si un manejador no llegó a ejecutarse. No se dispara para un jugador que conservó un reinicio en caliente.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 243 | 1.21 | net | sí | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | no | La conexión. |
+| `player` | [`handle:player`](README.md#handles) | no | El jugador. |
+| `address` | `str` | no | La dirección del cliente, o la que reenvió el proxy. |
+| `transferred` | `bool` | no | Si la conexión se inició por una transferencia. |
+| `reason` | `text` | sí | Por qué se le rechaza, si se cancela. |
+| `waived` | `text` | no | Por qué lo habría rechazado el servidor si un plugin no le hubiera dejado pasar esa comprobación en `player_login`. Opcional. |

@@ -94,7 +94,7 @@ import plugin.packs.{Pack as PublishedPack}
 import plugin.resource_assets.{Assets, Pack as PluginPackZip, merge as merge_plugin_assets}
 import plugin.hooks.{ActiveHooks}
 import plugin.abi_v1.{EVENT_AUTOSAVE, EVENT_DATAPACK_RELOAD, EVENT_RESTART_HANDOFF}
-import plugin.abi_v1.{CALL_KIND_EVENT, EVENT_CONFIGURATION_START, EVENT_LOGIN_PROFILE, EVENT_PLAYER_LOGIN, EVENT_PRE_AUTH, EVENT_STATUS_PING, PROTOCOL_STATE_STATUS, SCOPE_NET}
+import plugin.abi_v1.{CALL_KIND_EVENT, EVENT_CONFIGURATION_START, EVENT_LOGIN_PROFILE, EVENT_PLAYER_ENTERING, EVENT_PLAYER_LOGIN, EVENT_PRE_AUTH, EVENT_STATUS_PING, PROTOCOL_STATE_STATUS, SCOPE_NET}
 import plugin.abi_v1.{EVENT_TERRAIN_WANTED}
 import plugin.asked_terrain.{TerrainDesk, TerrainPlan, asked_terrain, plan_of}
 import plugin.host.{ConnSnapshot, NetCall, NetSubject, Post, generation_nbt, options_tag, parse_login_profile}
@@ -38035,8 +38035,10 @@ impl Network {
                 // `handleConfigurationFinished` does, so the reason goes in play's disconnect
                 // packet (CAL-705).
                 con.outbound = State.Play
-                if let refused = self.refused_on_joining(con) {
-                    self.disconnect(mut con, refused)
+                let refused = self.refused_on_joining(mut con)
+                if con.closing { return false }
+                if let reason = refused {
+                    self.disconnect(mut con, reason)
                     return false
                 }
                 if self.plugins_listen(EVENT_PLAYER_QUIT) {
@@ -41746,7 +41748,7 @@ impl Network {
     // Whether net calls run: a plugin hooks the network or handles a net event. They read the
     // tick's directory then.
     fn net_callbacks(self) -> bool {
-        return self.net_hooks.active() or self.plugins_listen(EVENT_STATUS_PING) or self.plugins_listen(EVENT_PRE_AUTH) or self.plugins_listen(EVENT_CONFIGURATION_START) or self.plugins_listen(EVENT_PLAYER_LOGIN) or self.plugins_listen(EVENT_LOGIN_PROFILE)
+        return self.net_hooks.active() or self.plugins_listen(EVENT_STATUS_PING) or self.plugins_listen(EVENT_PRE_AUTH) or self.plugins_listen(EVENT_CONFIGURATION_START) or self.plugins_listen(EVENT_PLAYER_LOGIN) or self.plugins_listen(EVENT_LOGIN_PROFILE) or self.plugins_listen(EVENT_PLAYER_ENTERING)
     }
 
     // A scoreboard send can close a connection without aborting placement.
@@ -50045,8 +50047,8 @@ impl Network {
     // `multiplayer.disconnect.duplicate_login`, as two clients with one UUID may both have been
     // configuring, then `canPlayerLogin`'s ban, whitelist, address ban and full server, any of
     // which may have changed since they logged in (CAL-705).
-    fn refused_on_joining(mut self, con: Connection) -> Component? {
-        let profile = con.profile else return none
+    fn refused_on_joining(mut self, con: mut Connection) -> Component? {
+        let profile = con.profile.copy() else return none
         if not self.in_world_with(profile.id).is_empty() {
             return some(Component.translatable("multiplayer.disconnect.duplicate_login", []))
         }
@@ -50054,11 +50056,57 @@ impl Network {
         // them out as they logged in, and one made since, `/ban`'s, doesn't expire, so here it
         // only ever tells them why. The check the plugins let them past at login isn't asked
         // (D2336).
-        return match self.access.refusal_of(profile.id, con.ban_ip, self.players_online(), self.world.settings.max_players, self.clock, con.waived) {
-            some((Refusal.Told(reason), _)) => some(reason),
-            some((Refusal.Thrown(_), _)) => none,
-            none => none,
+        let (told, check) = self.refused_past(profile.id, con.ban_ip, con.waived)
+        if not self.plugins_listen(EVENT_PLAYER_ENTERING) { return told }
+        let is_told = told != none
+        let turned = self.player_entering(mut con, profile, told)
+        // Let past the check that refused them, they still have to pass the others.
+        return if turned == none and is_told and not con.closing { self.refused_past(profile.id, con.ban_ip, con.waived | check).0 } else { turned }
+    }
+
+    // Why the server refuses the player `id` as they join, past the checks `skip` names, and which check
+    // that was.
+    fn refused_past(mut self, id: Uuid, ip: String, skip: u8) -> (Component?, u8) {
+        return match self.access.refusal_of(id, ip, self.players_online(), self.world.settings.max_players, self.clock, skip) {
+            some((Refusal.Told(reason), check)) => (some(reason), check),
+            some((Refusal.Thrown(_), _)) => (none, 0),
+            none => (none, 0),
         }
+    }
+
+    // `player_entering` (CAL-2835): why the plugins turn `con` away now that its configuration is done, right
+    // before it joins, if they do. It starts cancelled with `told` where the server refuses them. Its client
+    // is between two protocols, so nothing a handler sends it goes out. The login can't wait any longer
+    // here, so one whose handler didn't run, its plugin's budget for clients spent (CAL-2019), is turned
+    // away: nobody comes in unasked.
+    fn player_entering(mut self, con: mut Connection, profile: GameProfile, told: Component?) -> Component? {
+        let loc = self.locale
+        let given = told.copy() ?? Component.literal(login_refused(loc))
+        let player = plugin_player(con)
+        var fields = JavaHashMap<String, Tag>()
+        fields.insert(String("connection"), Tag.Long(i64.wrap(connection_handle(con.conn.slot(), con.accepted).raw)))
+        fields.insert(String("player"), Tag.Long(i64.wrap(player)))
+        fields.insert(String("address"), Tag.Str(con.ip.copy()))
+        fields.insert(String("transferred"), Tag.Byte(if con.transferred { 1i8 } else { 0i8 }))
+        fields.insert(String("reason"), given.to_nbt())
+        if con.waived != 0 {
+            if let why = self.refused_past(profile.id, con.ban_ip, ~con.waived).0 { fields.insert(String("waived"), why.to_nbt()) }
+        }
+        // Whether they're an operator may have changed since plugins were last told.
+        self.publish_facts()
+        // They aren't online yet, but their handle gives their name and UUID meanwhile.
+        if let d = mut self.driver.value {
+            let uuid = PluginUuid { most: u64.wrap(profile.id.most), least: u64.wrap(profile.id.least) }
+            d.host.bindings.net_subject = some(NetSubject { player: player, name: profile.name.copy(), uuid: uuid })
+        }
+        let outcome = self.net_event(mut con, PROTOCOL_STATE_CONFIGURATION, EVENT_PLAYER_ENTERING, fields, told != none)
+        if let d = mut self.driver.value { d.host.bindings.net_subject = none }
+        if outcome.skipped { return some(Component.literal(login_throttled(loc))) }
+        if not outcome.cancelled { return none }
+        if let tag = outcome.field("reason") {
+            if let ok(c) = Component.from_nbt(tag) { return some(c) }
+        }
+        return some(given)
     }
 
     // Sends the registries, as `SynchronizeRegistriesTask.handleResponse`: the entries of the

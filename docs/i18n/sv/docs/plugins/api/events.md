@@ -3006,3 +3006,20 @@ Det är avgjort vem en klient är, av sessionsservern, autentiseringsleverantör
 | `uuid` | `str` | ja | UUID som text. Bara ett plugin med `auth` kan ändra det. |
 | `properties` | `list:nbt` | ja | Det sessionsservern säger om dem, en lista med compounds med `name`, `value` och, om den är signerad, `signature`. Skinnet finns i den som heter `textures`. |
 | `reason` | `text` | ja | Varför den avvisas, om händelsen avbryts. |
+
+## player_entering
+
+En spelares konfiguration är klar och hen är på väg att gå med. Händelsen börjar avbruten, med serverns orsak, där servern avvisar hen nu: för en bannlysning som gjorts eller en plats som tagits sedan hen loggade in. Att avbryta avvisar hen med orsaken; att häva avbrottet släpper hen förbi kontrollen som avvisade hen, och serverns andra kontroller gäller fortfarande. Hen avvisas också om en hanterare inte hann köras. Den utlöses inte för en spelare som en varm omstart tog med sig.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 243 | 1.21 | net | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | nej | Anslutningen. |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
+| `address` | `str` | nej | Klientens adress, eller den vidarebefordrade bakom en proxy. |
+| `transferred` | `bool` | nej | Om den kom genom en överföring. |
+| `reason` | `text` | ja | Varför hen avvisas, om den är avbruten. |
+| `waived` | `text` | nej | Varför servern skulle ha avvisat hen om inte ett plugin hade släppt hen förbi den kontrollen vid `player_login`. Valfritt. |
