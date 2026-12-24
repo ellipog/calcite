@@ -41,6 +41,12 @@ What a converted plugin gets that a running Paper 26.4.1 was recorded to do othe
 | Every setting in the address of a MySQL database does what the driver's documentation says. | Those for accounts, timeouts, connecting again, several servers, time zones, session variables, batches, statements the server prepares and how values are read do that. The others do nothing. | Each of them written from the documentation, as the driver itself is under the GPL. |
 | A plugin that asks for MariaDB's driver in its `libraries` gets that driver. | It gets Calcite's own, by the same names. It's the one for MySQL with this one's settings, words and types. A copy in the plugin's own jar is converted with the rest of it instead. | Nothing: MariaDB's is under the LGPL, so it can't be in a converted plugin that somebody passes on. |
 
+## Threads
+
+| On Paper | In a converted plugin | What the same would take |
+| --- | --- | --- |
+| A thread that was started has begun by the time its starter has done some milliseconds of work, and waits where it waits. | It hasn't begun until its starter waits or is done. If the starter closes what the thread is to wait for in the same call, the thread finds it closed. WorldEdit does that as it starts, with the `WatchService` for its schematics, and a `ClosedWatchServiceException` is logged once. | Knowing how much time has passed in the middle of a call, which a plugin can't, since a recording has to replay the same (D2961). |
+
 ## Files
 
 | On Paper | In a converted plugin | What the same would take |
