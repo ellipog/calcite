@@ -301,6 +301,7 @@ Den ber om `commands`, `world_write` og `whole_world`. Det som ligger i den, er 
 | Kall | Hva det gjør |
 | --- | --- |
 | `menu_open`, `menu_close` | Åpner en meny når kallet er ferdig, og lukker den spilleren har. En ambolt, et arbeidsbord og andre menyer som virker av seg selv, trenger ikke være over noe, og menyen til en handelsmann tar `offers`. |
+| `menu_leave` | Lukker en meny uten å si fra til klienten, som viser den til den neste åpnes. Musepekeren blir der den er. |
 | `menu_info` | Menyen en spiller har åpen. |
 | `menu_set_title`, `menu_refresh` | Endrer tittelen, og sender spilleren alt i menyen på nytt. |
 | `menu_property`, `menu_set_property` | Et tall den viser, for eksempel hva en ambolt koster. |
@@ -310,6 +311,7 @@ Den ber om `commands`, `world_write` og `whole_world`. Det som ligger i den, er 
 | `player_select_slot` | Får en spiller til å holde en annen plass på hurtiglinjen. |
 | `player_cooldown`, `player_set_cooldown` | Hvor lenge en spiller må vente før et item kan brukes igjen. |
 | `item_upgrade` | Et item lagret av en eldre versjon av spillet, slik denne lagrer det. |
+| `item_to_packet`, `item_from_packet` | Et item slik en pakke til en klient har det, for plugins som selv skriver eller leser pakker. |
 | `tag_entries` | Hva som er i en tagg, for eksempel alle stokker. |
 
 Disse hendelsene kommer før noe skjer i en meny eller med et item, og en behandler kan stoppe det eller endre det:

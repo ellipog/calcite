@@ -99,6 +99,8 @@ pub enum Target {
     Library(LibFn)
     /// The lambda's own code.
     Lambda(usize)
+    /// The same method of the object in this place of the one it's called on.
+    Around(i32)
     Nothing
 }
 
@@ -109,6 +111,8 @@ pub struct Virtual {
     pub desc: String
     /// Whether it's a constructor, which makes the object too, or a static method. Only a hook can be.
     pub is_exact: bool = false
+    /// Whether it only asks if an object has such a method of the plugin's own, which only a hook does.
+    pub asks: bool = false
     /// The functions and the lambdas it can end up at.
     pub functions: List<usize> = []
     pub lambdas: List<usize> = []
@@ -147,6 +151,8 @@ pub struct Reflected {
     /// What's looked for by its name and isn't there, with where that is and whether that's in a library.
     /// Like the notes it's from the last time everything was looked at, as less was known before.
     pub missed: SortedMap<String, (String, bool)> = SortedMap()
+    /// Every place where each of them is.
+    pub missed_at: Map<String, Set<String>> = Map()
     /// Whether what's being decided now is for a library's code.
     pub in_library: bool = false
 }
@@ -215,6 +221,14 @@ pub struct Program {
     pub missing: SortedMap<String, String> = SortedMap()
     /// Which of them only a library's code needs, and none of a plugin's.
     pub only_libraries: Set<String> = Set()
+    /// All the methods that need each of them.
+    pub places: Map<String, Set<String>> = Map()
+    /// Which of them this version of Minecraft hasn't got either, and which only the plugin's helpers for
+    /// older versions need: see `versions.calx`.
+    pub gone: Set<String> = Set()
+    pub for_older: Set<String> = Set()
+    /// Whether the vanilla server's jar could tell more of that, but isn't on this machine.
+    pub game_absent: bool = false
     /// What some of the library's objects have nothing for, though others do, with the classes of those
     /// that don't. Whether one of them is ever behind such a call can't be told before it runs.
     pub partly: SortedMap<String, String> = SortedMap()
@@ -223,7 +237,7 @@ pub struct Program {
     pub nowhere: SortedMap<String, String> = SortedMap()
     /// Whether every exception is to say which methods it came through.
     pub has_traces: bool = false
-    /// The names of Bukkit's methods it calls.
+    /// The names of Bukkit's methods it calls, alone and after their class, as `update` and `Sign.update`.
     pub calls: Set<String> = Set()
     /// Whether it registers a listener by an event's class as it runs, so what it listens to can't be
     /// told from its handlers.
@@ -242,6 +256,8 @@ pub struct Program {
     pub waiting_entries: Set<String> = Set()
     /// Whether each of the library's hooks is one that something calls. The rest of `virtuals` always are.
     pub live: List<bool> = []
+    /// Those that something calls on a class nothing has named yet, so there's nothing of it to call.
+    unnamed: List<usize> = []
     /// The library's functions it gets to, by their nodes in `Lib.reach`, and those that bring it events.
     used: List<bool> = []
     brought: Set<String> = Set()
@@ -306,10 +322,10 @@ pub fn begin(lib: own Lib, world: own World, mains: List<String>) -> Program ! S
     }
     for k in 0..p.lib.hooks.len() {
         let h = p.lib.hooks[k].copy()
-        if not h.is_exact {
+        if not h.is_exact and not h.asks {
             p.virtual_ids.insert("{h.owner}.{h.name}{h.desc}", p.virtuals.len())
         }
-        p.virtuals.push(Virtual { owner: h.owner.copy(), name: h.name.copy(), desc: h.desc.copy(), is_exact: h.is_exact })
+        p.virtuals.push(Virtual { owner: h.owner.copy(), name: h.name.copy(), desc: h.desc.copy(), is_exact: h.is_exact, asks: h.asks })
         p.live.push(false)
     }
     // The library on its own, for its tests, has all of it.
@@ -421,6 +437,7 @@ impl Program {
             } else if let next = self.queue.pop() {
                 try self.follow(next)
             } else {
+                self.wake_named()
                 // A new listener hears of more, and what brings that can call more of the plugin.
                 self.use_bringers()
                 if self.queue.is_empty() and self.lambda_queue.is_empty() {
@@ -444,6 +461,11 @@ impl Program {
             self.in_library = in_library
             self.miss(what, where_at)
         }
+        for (what, places) in self.reflected.missed_at.copy() {
+            for place in places {
+                add_place(mut self.places, shown(what), shown(place))
+            }
+        }
         for (v, where_at, in_library) in self.unsure.copy() {
             if self.is_missing(v, below) {
                 self.in_library = in_library
@@ -453,7 +475,7 @@ impl Program {
         }
         for (v, call) in self.virtuals.enumerate() {
             let owner = self.class_ids.get(call.owner) else continue
-            if (v < self.live.len() and not self.live[v]) or call.is_exact or self.is_declared(owner, call.name, call.desc) {
+            if (v < self.live.len() and not self.live[v]) or call.is_exact or call.asks or self.is_declared(owner, call.name, call.desc) {
                 continue
             }
             let without = self.those_without(v, below)
@@ -471,14 +493,21 @@ impl Program {
         }
         var shown_missing = SortedMap<String, String>()
         var only = Set<String>()
+        var places = Map<String, Set<String>>()
         for (what, where_at) in self.missing {
             shown_missing.insert(shown_text(what), shown_text(where_at))
+            if let had = self.places.find(what) {
+                for place in had {
+                    add_place(mut places, shown_text(what), shown_text(place))
+                }
+            }
             if self.only_libraries.contains(what) {
                 only.insert(shown_text(what))
             }
         }
         self.missing = shown_missing
         self.only_libraries = only
+        self.places = places
     }
 
     /// The classes the code names that aren't in a jar, in the library or in one Paper has.
@@ -993,9 +1022,10 @@ impl Program {
         }
     }
 
-    /// Whether the plugin gets to the library's `module.function`.
+    /// Whether the plugin gets to the library's `module.function`. A name the library doesn't have is a mistake in
+    /// the converter, and an answer to it would hide that.
     pub fn uses(self, name: String) -> bool {
-        let node = self.lib.reach.place(name) else return false
+        let node = self.lib.reach.place(name) else panic("the library has no function {name}")
         return node < self.used.len() and self.used[node]
     }
 
@@ -1023,11 +1053,28 @@ impl Program {
         if self.live[v] {
             return
         }
-        self.live[v] = true
         if self.virtuals[v].is_exact {
+            self.live[v] = true
             self.reach_exact(v)
-        } else {
+        } else if self.virtuals[v].asks {
+            // It calls nothing, so nothing is there for its sake.
+            self.live[v] = true
+        } else if self.class_ids.contains(self.virtuals[v].owner) {
+            self.live[v] = true
             self.reach_all(v)
+        } else if not self.unnamed.contains(v) {
+            // Looking for it would bring the whole library it's from along, for no object there can be.
+            self.unnamed.push(v)
+        }
+    }
+
+    // Wakes the hooks whose classes something has named since.
+    fn wake_named(mut self) {
+        for v in self.unnamed.copy() {
+            if self.class_ids.contains(self.virtuals[v].owner) {
+                self.unnamed.retain(|u| u != v)
+                self.wake(v)
+            }
         }
     }
 
@@ -1239,8 +1286,8 @@ impl Program {
                 }
             },
             Library(k) => {
-                if let f = self.lib.functions.find("{self.lib.classes[k].name}.{name}{desc}") {
-                    return Target.Library(f.copy())
+                if let f = self.lib.of_class(self.lib.classes[k].name, name, desc) {
+                    return Target.Library(f)
                 }
             },
             Lambda(k) => {
@@ -1287,7 +1334,25 @@ impl Program {
                 return t
             }
         }
+        if let Library(k) = self.classes[usize.wrap(class)].origin {
+            let around = self.lib.classes[k].around
+            if around >= 0 and self.is_in_jar(class, name, desc) {
+                return Target.Around(around)
+            }
+        }
         return self.default_of(class, name, desc)
+    }
+
+    // Whether one of the interfaces a class has from a jar has the method.
+    fn is_in_jar(self, class: i32, name: String, desc: String) -> bool {
+        return self.classes[usize.wrap(class)].above.any(|up| match self.classes[usize.wrap(up)].origin {
+            Plugin(k) => if let m = self.files[k].find_method(name, desc) {
+                self.files[k].methods[m].flags & (ACC_PRIVATE | ACC_STATIC) == 0
+            } else {
+                false
+            },
+            _ => false,
+        })
     }
 
     // The default method a `class` gets from its interfaces: the one of those with it that no other
@@ -1729,6 +1794,7 @@ impl Program {
 
     /// Notes something that code finds by its name as it runs and that isn't there.
     pub fn miss_by_name(mut self, what: String, where_at: String, in_library: bool) {
+        add_place(mut self.reflected.missed_at, what.copy(), where_at.copy())
         // A plugin's own need comes first.
         if let had = self.reflected.missed.find(what) {
             if in_library or not had.1 {
@@ -1741,6 +1807,7 @@ impl Program {
     // Notes something the plugin needs that isn't there, and the method that needs it.
     fn miss(mut self, what: String, where_at: String) {
         let shown_what = shown(what)
+        add_place(mut self.places, shown_what.copy(), shown(where_at))
         // A plugin's own need comes first, whichever was found first.
         if self.missing.contains(shown_what) and (self.in_library or not self.only_libraries.contains(shown_what)) {
             return
@@ -1775,6 +1842,21 @@ impl Program {
         return self.lib.classes[k].comes_with.is_empty() or self.lib.classes[k].comes_with.any(|w| self.came_up.contains(w))
     }
 
+    /// Whether nothing the plugin calls has to do with the class `name`. For one that isn't the library's,
+    /// that goes by the longest name after `with` in the class lists that it starts with.
+    pub fn is_left_out(self, name: String) -> bool {
+        if self.lib.by_name.contains(name) {
+            return not self.has_come_up(name)
+        }
+        var longest = String()
+        for w in self.to_come_up {
+            if name.starts_with(w) and w.len() > longest.len() {
+                longest = w.copy()
+            }
+        }
+        return not longest.is_empty() and not self.came_up.contains(longest)
+    }
+
     // Keeps which of the names in `LibClass.comes_with` a call has.
     fn note_types(mut self, owner: String, desc: String) {
         for w in self.to_come_up {
@@ -1796,6 +1878,14 @@ impl Program {
 
         if m.owner.starts_with("org/bukkit/") {
             self.calls.insert(m.name.copy())
+            self.calls.insert("{m.owner[(m.owner.find_last("/") ?? 0) + 1..]}.{m.name}")
+        }
+        if m.owner == "com/destroystokyo/paper/profile/PlayerProfile" {
+            self.calls.insert("PlayerProfile.{m.name}")
+        }
+        // Making something of Minecraft's is known by its class too, as `AnvilMenu.<init>`.
+        if m.name == "<init>" and m.owner.starts_with("net/minecraft/") {
+            self.calls.insert("{simple_name(m.owner)}.<init>")
         }
         if m.owner == "org/bukkit/plugin/PluginManager" and m.name == "registerEvent" {
             self.registers_by_class = true
@@ -1865,7 +1955,8 @@ impl Program {
     }
 
     // The library's classes that can be behind the call `v` and have nothing for it. One with others of the
-    // library's below it is most often abstract, and those have what it has, so only they're looked at.
+    // library's below it that can be there is most often abstract, and those have what it has, so only they're
+    // looked at.
     fn those_without(self, v: usize, below: List<List<i32>>) -> List<String> {
         let call = self.virtuals[v].copy()
         var out: List<String> = []
@@ -1874,7 +1965,7 @@ impl Program {
             if c.is_interface or not is_library(c.origin) or not self.is_there(id) {
                 continue
             }
-            if below[usize.wrap(id)].any(|k| k != id and is_library(self.classes[usize.wrap(k)].origin)) {
+            if below[usize.wrap(id)].any(|k| k != id and is_library(self.classes[usize.wrap(k)].origin) and self.can_be(k)) {
                 continue
             }
             if is_nothing(self.resolve(id, call.name, call.desc)) {
@@ -2236,6 +2327,7 @@ pub fn same(a: Target, b: Target) -> bool {
         (Function(x), Function(y)) => x == y,
         (Library(x), Library(y)) => x.name == y.name and x.module_name == y.module_name and x.word == y.word,
         (Lambda(x), Lambda(y)) => x == y,
+        (Around(x), Around(y)) => x == y,
         _ => false,
     }
 }
@@ -2254,6 +2346,13 @@ pub fn is_nothing(t: Target) -> bool {
     }
 }
 
+pub fn is_around(t: Target) -> bool {
+    return match t {
+        Around(_) => true,
+        _ => false,
+    }
+}
+
 /// A class's name without its package.
 pub fn simple_name(name: String) -> String {
     return name[(name.find_last("/") ?? 0)..].trim_prefix("/").copy()
@@ -2265,7 +2364,13 @@ pub fn is_unseen(r: rune) -> bool {
     return r < ' ' or (r >= '\u{7F}' and r <= '\u{9F}') or r == '\u{61C}' or (r >= '\u{200E}' and r <= '\u{200F}') or (r >= '\u{2028}' and r <= '\u{202E}') or (r >= '\u{2066}' and r <= '\u{2069}') or r == '\u{FEFF}'
 }
 
-/// `text` on one line, with what can't be seen written out.
+fn add_place(all: mut Map<String, Set<String>>, what: String, where_at: String) {
+    if not all.contains(what) {
+        all.insert(what.copy(), Set())
+    }
+    all[what].insert(where_at.copy())
+}
+
 /// The class of `CLASS.NAME(...)...` or `CLASS.NAME:TYPE`, or nothing.
 pub fn owner_of(member: String) -> String {
     let end = member.find("(") ?? (member.find(":") ?? (member.find(",") ?? member.len()))
@@ -2273,6 +2378,7 @@ pub fn owner_of(member: String) -> String {
     return member[..dot].copy()
 }
 
+/// `text` on one line, with what can't be seen written out.
 pub fn shown(text: String) -> String {
     var out = String()
     for r in text.runes() {

@@ -3112,4 +3112,44 @@ int32_t calcite_v1_async_wait(uint64_t ctx, uint32_t timeout_ms, uint8_t* out_pt
     return t->async_wait(t->host, ctx, timeout_ms, out_ptr, out_cap);
 }
 
+int32_t calcite_v1_data_folder_space(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, uint8_t* out_ptr, size_t out_cap) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 411u || (size_t)t->struct_size < offsetof(CalciteHostV1, data_folder_space) + sizeof(t->data_folder_space) || t->data_folder_space == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->data_folder_space(t->host, ctx, path_ptr, path_len, out_ptr, out_cap);
+}
+
+int32_t calcite_v1_data_folder_set_modified(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, int64_t modified) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 412u || (size_t)t->struct_size < offsetof(CalciteHostV1, data_folder_set_modified) + sizeof(t->data_folder_set_modified) || t->data_folder_set_modified == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->data_folder_set_modified(t->host, ctx, path_ptr, path_len, modified);
+}
+
+int32_t calcite_v1_item_to_packet(uint64_t ctx, const uint8_t* item_ptr, size_t item_len, uint8_t* out_ptr, size_t out_cap) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 420u || (size_t)t->struct_size < offsetof(CalciteHostV1, item_to_packet) + sizeof(t->item_to_packet) || t->item_to_packet == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->item_to_packet(t->host, ctx, item_ptr, item_len, out_ptr, out_cap);
+}
+
+int32_t calcite_v1_item_from_packet(uint64_t ctx, const uint8_t* data_ptr, size_t data_len, uint8_t* out_ptr, size_t out_cap) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 421u || (size_t)t->struct_size < offsetof(CalciteHostV1, item_from_packet) + sizeof(t->item_from_packet) || t->item_from_packet == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->item_from_packet(t->host, ctx, data_ptr, data_len, out_ptr, out_cap);
+}
+
+int32_t calcite_v1_menu_leave(uint64_t ctx, uint64_t player) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 422u || (size_t)t->struct_size < offsetof(CalciteHostV1, menu_leave) + sizeof(t->menu_leave) || t->menu_leave == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->menu_leave(t->host, ctx, player);
+}
+
 #endif

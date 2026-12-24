@@ -301,6 +301,7 @@ pub fn open_bin(ctx: ServerCtx, src: Source) ! Text {
 | 呼び出し | 内容 |
 | --- | --- |
 | `menu_open`、`menu_close` | 呼び出しが終わるとメニューを開きます。また、プレイヤーが開いているものを閉じます。金床や作業台のようにそれだけで動くメニューには、開く対象は要りません。商人のメニューには `offers` を渡します。 |
+| `menu_leave` | クライアントに知らせずにメニューを閉じます。次のメニューが開くまで表示されたままで、マウスポインターの位置も変わりません。 |
 | `menu_info` | プレイヤーが開いているメニュー。 |
 | `menu_set_title`、`menu_refresh` | タイトルを変えます。また、中身をすべてプレイヤーに送り直します。 |
 | `menu_property`、`menu_set_property` | 金床のコストなど、メニューが表示する数値。 |
@@ -310,6 +311,7 @@ pub fn open_bin(ctx: ServerCtx, src: Source) ! Text {
 | `player_select_slot` | プレイヤーにホットバーの別のスロットを持たせます。 |
 | `player_cooldown`、`player_set_cooldown` | プレイヤーがアイテムをまた使えるようになるまでの時間。 |
 | `item_upgrade` | 古いバージョンのゲームが保存したアイテムを、このバージョンの形にしたもの。 |
+| `item_to_packet`、`item_from_packet` | クライアントへのパケットの中での形のアイテム。自分でパケットを読み書きするプラグインのためのもの。 |
 | `tag_entries` | すべての原木など、タグの中身。 |
 
 次のイベントは、メニューやアイテムに何かが起こる前に届き、ハンドラーで止めたり変えたりできます。

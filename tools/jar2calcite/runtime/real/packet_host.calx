@@ -1,11 +1,16 @@
 module jrt.packet_host
 
-import calcite.{AbiError, LOG_LEVEL_WARN, PROTOCOL_STATE_PLAY, Player, REGISTRY_MENU, STATUS_NOT_FOUND, STATUS_STALE_HANDLE, ServerCtx, Uuid as ServerUuid}
+import calcite.{AbiError, DIRECTION_CLIENTBOUND, DIRECTION_SERVERBOUND, LOG_LEVEL_WARN, PRIORITY_NORMAL, PRIORITY_OBSERVE, PROTOCOL_STATE_PLAY, Player, REGISTRY_BIOME, REGISTRY_ENTITY_TYPE, REGISTRY_MENU, STATUS_NOT_FOUND, STATUS_STALE_HANDLE, ServerCtx, Uuid as ServerUuid}
 import calcite.abi
 import jrt.outside.{Uuid}
 
 // Packets on Calcite's plugin SDK, with the same functions as the stand-in in `jrt/packet_host.calx`,
 // which says what each is for. The server sends what a call sends in the order it asked (D2930).
+
+/// The connection that a packet call is about, in that call.
+const THIS_ONE: u64 = 0x0900000000000000
+/// More than the game has of packets in either direction. The server says which there are.
+const MOST_PACKETS: u32 = 256
 
 pub struct PacketHost {
     token: u64 = 0
@@ -13,19 +18,39 @@ pub struct PacketHost {
     refused: Set<String> = Set()
     /// The numbers of the entries asked about, which last as long as the plugin does.
     entries: Map<String, i32> = Map()
+    /// The packets the server has the plugin look at: each interception's number, whether it's of what
+    /// players send, and the packet's ID.
+    looks: Map<u64, (bool, i32)> = Map()
+    /// Whose packet it is that the call is about.
+    whose: Uuid? = none
+    /// What such a call has for another player, whom the server only lets the next call reach.
+    later: List<(Uuid, i32, List<u8>)> = []
+    watches: List<(Uuid, bool)> = []
+    /// How those are done in the next call, once there have been any. The frame that every plugin has goes by this
+    /// alone: naming what sends a packet there would have each of them ask for the right to.
+    pub hands_on: (fn(mut PacketHost))? = none
 }
 
 fn registry_number(registry: str) -> u32 {
     return match registry {
+        "biome" => REGISTRY_BIOME,
+        "entity_type" => REGISTRY_ENTITY_TYPE,
         "menu" => REGISTRY_MENU,
         _ => panic("no registry {registry}"),
     }
+}
+
+// What a packet call had for others, in the next call that isn't about a packet.
+fn hand_on(p: mut PacketHost) {
+    p.hands_on = none
+    p.hand_on()
 }
 
 impl PacketHost {
     /// Starts a call from the server, whose token is `token`.
     pub fn begin(mut self, token: u64) {
         self.token = token
+        self.whose = none
     }
 
     fn ctx(self) -> ServerCtx {
@@ -37,22 +62,49 @@ impl PacketHost {
         return if let ok(p) = self.ctx().player_by_uuid(id) { some(p) } else { none }
     }
 
+    // Says something once.
+    fn say(mut self, what: String) {
+        if not self.refused.contains(what) {
+            _ = abi.log(self.token, LOG_LEVEL_WARN, what)
+            self.refused.insert(what.copy())
+        }
+    }
+
     // Says once that the server refused something. What's for a player who's gone does nothing on Paper
     // either, without a word.
-    fn did(mut self, what: String, code: i32) {
-        if code >= 0 or code == STATUS_STALE_HANDLE or code == STATUS_NOT_FOUND or self.refused.contains(what) {
-            return
+    fn did(mut self, what: String, code: i32) -> bool {
+        if code < 0 and code != STATUS_STALE_HANDLE and code != STATUS_NOT_FOUND {
+            self.say("The server refused {what}: {AbiError { code: code }.name()}")
         }
-        _ = abi.log(self.token, LOG_LEVEL_WARN, "The server refused {what}: {AbiError { code: code }.name()}")
-        self.refused.insert(what.copy())
+        return code >= 0
+    }
+
+    // Does what a packet call had for others.
+    fn hand_on(mut self) {
+        while not self.watches.is_empty() {
+            let (who, on) = self.watches.remove(0)
+            self.watch(who, on)
+        }
+        while not self.later.is_empty() {
+            let (who, id, body) = self.later.remove(0)
+            self.send(who, id, body)
+        }
     }
 
     pub fn send(mut self, who: Uuid, id: i32, body: List<u8>) {
-        let p = self.player(who) else return
-        let ok(connection) = self.ctx().player_connection(p) else return
-        if let err(e) = self.ctx().packet_send(connection, PROTOCOL_STATE_PLAY, u32.wrap(id), body) {
-            self.did("the packet {id}", e.code)
+        var connection = THIS_ONE
+        if self.whose != some(who) {
+            if self.whose != none {
+                self.later.push((who, id, body.copy()))
+                self.hands_on = some(hand_on)
+                return
+            }
+            let p = self.player(who) else return
+            let ok(theirs) = self.ctx().player_connection(p) else return
+            connection = theirs.raw
         }
+        let code = abi.packet_send(self.token, connection, PROTOCOL_STATE_PLAY, u32.wrap(id), body)
+        _ = self.did("the packet {id}", code)
     }
 
     pub fn entry(mut self, registry: str, name: String) -> i32? {
@@ -64,5 +116,78 @@ impl PacketHost {
         let id = i32.wrap(found.raw)
         self.entries.insert(key, id)
         return some(id)
+    }
+
+    /// Has the server show the plugin packets, while it loads: those it sends players, for nobody yet, and
+    /// those players send. The server keeps a few to itself, and some it only shows.
+    pub fn intercept(mut self, sent: bool, received: bool) {
+        for (is_wanted, direction) in [(sent, DIRECTION_CLIENTBOUND), (received, DIRECTION_SERVERBOUND)] {
+            if not is_wanted {
+                continue
+            }
+            for id in 0..MOST_PACKETS {
+                for priority in [PRIORITY_NORMAL, PRIORITY_OBSERVE] {
+                    var handle: u64 = 0
+                    if abi.packet_intercept(self.token, PROTOCOL_STATE_PLAY, direction, id, priority, mut handle) < 0 {
+                        continue
+                    }
+                    self.looks.insert(handle, (direction == DIRECTION_SERVERBOUND, i32.wrap(id)))
+                    if direction == DIRECTION_CLIENTBOUND {
+                        _ = abi.packet_intercept_for(self.token, handle, 0, false)
+                    }
+                    break
+                }
+            }
+        }
+    }
+
+    pub fn watch(mut self, who: Uuid, on: bool) {
+        var connection = THIS_ONE
+        if self.whose != some(who) {
+            if self.whose != none {
+                self.watches.push((who, on))
+                self.hands_on = some(hand_on)
+                return
+            }
+            let p = self.player(who) else return
+            let ok(theirs) = self.ctx().player_connection(p) else return
+            connection = theirs.raw
+        }
+        var worst = 0
+        for (handle, (is_theirs, _)) in self.looks {
+            if not is_theirs {
+                worst = worst.min(abi.packet_intercept_for(self.token, handle, connection, on))
+            }
+        }
+        _ = self.did("to show the plugin a player's packets", worst)
+    }
+
+    /// The packet that the call `target` is about: whose, whether they sent it, its ID and what's in it.
+    pub fn caught(mut self, target: u64) -> (Uuid, bool, i32, List<u8>)? {
+        let (is_theirs, id) = self.looks.get(target) else return none
+        var raw: u64 = 0
+        if abi.connection_player(self.token, THIS_ONE, mut raw) < 0 {
+            return none
+        }
+        let ok(u) = self.ctx().player_uuid(Player { raw: raw }) else return none
+        let who = Uuid { most: i64.wrap(u.most), least: i64.wrap(u.least) }
+        var body: List<u8> = []
+        if abi.packet_read(self.token, mut body) < 0 {
+            return none
+        }
+        self.whose = some(who)
+        return some((who, is_theirs, id, body))
+    }
+
+    pub fn replace(self, body: List<u8>) -> bool {
+        return abi.packet_replace(self.token, body) >= 0
+    }
+
+    pub fn cancel(self) -> bool {
+        return abi.packet_cancel(self.token) >= 0
+    }
+
+    pub fn cannot(mut self, what: String) {
+        self.say(what)
     }
 }

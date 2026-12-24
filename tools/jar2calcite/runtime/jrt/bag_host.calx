@@ -3,7 +3,7 @@ module jrt.bag_host
 import jrt.bags.{Bag, Keeper, Made, MenuInfo, Station}
 import jrt.outside.{Uuid}
 import jrt.stack.{Stack}
-import std.nbt.{Tag, parse_snbt}
+import std.nbt.{Tag, decode_any, encode_any, parse_snbt}
 
 // The part of the host that has inventories, menus and items: the stand-in for tests, which keeps
 // them in memory. `real/bag_host.calx` has the same functions on Calcite's plugin SDK.
@@ -52,6 +52,10 @@ pub struct BagHost {
     /// the criteria they have, by the player's UUID as text, the advancement and the criterion.
     pub advancements: LinkedMap<String, Tag> = LinkedMap()
     pub obtained: Map<(String, String, String), i64> = Map()
+    /// The last number a client's menu had, and what the menus were that events say closed, by the
+    /// inventory's number there.
+    pub last_ids: Map<String, i32> = Map()
+    pub shut: Map<u64, List<Stack?>> = Map()
     // The halves of double chests, by what either goes by: the one whose slots come first and the other.
     pairs: Map<String, (String, String)> = Map()
 
@@ -254,17 +258,33 @@ impl BagHost {
 
     /// The menu a player has open, or `none` for someone who isn't there.
     pub fn menu(self, who: Uuid) -> MenuInfo? {
+        let last = self.last_ids.get(who.text()) ?? 0
         if let m = self.menus.find(who.text()) {
-            return some(m.copy())
+            var there = m.copy()
+            there.last_id = last
+            return some(there)
         }
-        return some(MenuInfo { number: 0, menu: "inventory", size: 5 })
+        return some(MenuInfo { number: 0, menu: "inventory", size: 5, last_id: last })
+    }
+
+    // The number a player's client gets for the next menu.
+    fn next_id(mut self, who: Uuid) -> i32 {
+        let next = (self.last_ids.get(who.text()) ?? 0) % 100 + 1
+        self.last_ids.insert(who.text(), next)
+        return next
+    }
+
+    /// What was in a menu as it closed, by the number its event has for it.
+    pub fn closed_with(self, inventory: u64) -> List<Stack?> {
+        return if let all = self.shut.find(inventory) { all.copy() } else { [] }
     }
 
     /// Opens a menu of the type `menu` over the slots of `bag`, and gives its number, or 0 if it can't.
     /// A plugin's own container starts with `slots`, unless someone has it open already.
     pub fn open(mut self, who: Uuid, bag: Bag, menu: String, title: String, slots: List<Stack?>) -> i64 {
         self.menus_opened += 1
-        var info = MenuInfo { number: self.menus_opened, id: i32.wrap(self.menus_opened), menu: menu.copy(), title: title.copy(), size: i32.wrap(slots.len()) }
+        let id = self.next_id(who)
+        var info = MenuInfo { number: self.menus_opened, id, menu: menu.copy(), title: title.copy(), size: i32.wrap(slots.len()) }
         if let Container(number) = bag {
             info.container = number
             if not self.held.contains(key_of(bag)) {
@@ -280,12 +300,16 @@ impl BagHost {
     pub fn open_station(mut self, who: Uuid, station: Station) -> i64 {
         self.menus_opened += 1
         let size = i32.wrap(station.slots.len().max(1))
-        self.menus.insert(who.text(), MenuInfo { number: self.menus_opened, id: i32.wrap(self.menus_opened), menu: station.menu.copy(), title: station.title.copy() ?? "\"\"", size, block: station.block.copy(), entity: station.entity, offers: station.offers.copy() ?? [] })
+        if station.id != 0 {
+            self.last_ids.insert(who.text(), station.id - 1)
+        }
+        let id = self.next_id(who)
+        self.menus.insert(who.text(), MenuInfo { number: self.menus_opened, id, menu: station.menu.copy(), title: station.title.copy() ?? "\"\"", size, block: station.block.copy(), entity: station.entity, offers: station.offers.copy() ?? [] })
         var slots = station.slots.copy()
         slots.extend(empty(37))
         self.held.insert("menu {who.text()}", slots)
         let at = if let (_, x, y, z) = station.block.copy() { " at {x} {y} {z}" } else { String() }
-        self.done.push("station {who.text()} {station.menu}{at}{if station.strict { " near" } else { "" }}{if station.title == none { "" } else { " titled" }}")
+        self.done.push("station {who.text()} {station.menu}{at}{if station.strict { " near" } else { "" }}{if station.title == none { "" } else { " titled" }}{if station.keep { " kept" } else { "" }}")
         return self.menus_opened
     }
 
@@ -321,6 +345,13 @@ impl BagHost {
     pub fn close(mut self, who: Uuid) {
         if self.menus.remove(who.text()) != none {
             self.done.push("close {who.text()}")
+        }
+    }
+
+    /// Closes it too, but their client isn't told, and shows it until another opens or `close`.
+    pub fn leave(mut self, who: Uuid) {
+        if self.menus.remove(who.text()) != none {
+            self.done.push("leave {who.text()}")
         }
     }
 
@@ -394,6 +425,30 @@ impl BagHost {
             _ = self.skins.remove(who.text())
             self.done.push("skin {who.text()} none")
         }
+    }
+
+    /// A stack as a packet to a client has it, or `none` where the server can't write it. The stand-in has
+    /// a stack's count and then its NBT, not what the protocol says.
+    pub fn packed(_self: BagHost, stack: Stack) -> List<u8>? {
+        var out: List<u8> = []
+        let Compound(m) = stack.to_nbt() ?? Tag.End else return some([0])
+        out.push(u8.wrap(stack.count))
+        encode_any(Tag.Compound(m.copy()), mut out)
+        return some(out)
+    }
+
+    /// The stack that a packet has where the bytes begin, `none` for no item, and how many of them it took.
+    /// `none` for both where there's none to be read.
+    pub fn unpacked(_self: BagHost, bytes: List<u8>) -> (Stack?, usize)? {
+        if bytes.is_empty() {
+            return none
+        }
+        if bytes[0] == 0 {
+            return some((none, 1))
+        }
+        var at: usize = 1
+        let ok(tag) = decode_any(bytes, mut at) else return none
+        return some((some(Stack.from_nbt(tag)), at))
     }
 
     /// An item as an older version of Minecraft wrote it, as this one has it, or `none` where the

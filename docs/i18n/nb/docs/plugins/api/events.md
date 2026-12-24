@@ -399,10 +399,13 @@ En entitet er i ferd med å komme inn i verdenen sin. Avbryter du, slipper den i
 | `made_of` | [`handle:entity`](README.md#handles) | nei | Entiteten som blir til denne. `why` sier hvordan: `infection`, `cured`, `drowned`, `frozen`, `piglin_zombified`, `lightning`, `metamorphosis` eller `sheared`. Den er der fortsatt, og blir hvis dette avbrytes. Sendes av verter fra 1.21. Valgfritt. |
 | `dropper` | [`handle:entity`](README.md#handles) | nei | Entiteten som slipper den, for en gjenstand. Sendes av verter fra 1.21. Valgfritt. |
 | `bolt` | [`handle:entity`](README.md#handles) | nei | Lynet som gjør `made_of` til denne. Sendes av verter fra 1.21. Valgfritt. |
+| `spawner` | `block_pos` | nei | Spawneren eller prøvespawneren den kommer fra, når det er en blokk. Sendes av verter fra 1.21. Valgfritt. |
+| `thrower` | [`handle:player`](README.md#handles) | nei | Spilleren som kaster den, for det som kastes fra en gjenstand: en snøball, et egg, en enderperle, en eliksir, en erfaringsflaske, en vindladning, en trefork eller en fyrverkerirakett. `hand` og `stack` er da deres. Sendes av verter fra 1.21. Valgfritt. |
+| `spends` | `bool` | ja | Om kastet bruker opp én av `stack`. Sendes av verter fra 1.21. Valgfritt. |
 
 ## entity_remove
 
-En entitet ble fjernet fordi den ble drept, forkastet eller despawnet. Serveren utløser ikke denne hendelsen ennå.
+En entitet gikk ut av verdenen: drept, forkastet, despawnet, lastet ut eller på vei til en annen verden. Utløses når ticken slutter.
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
@@ -410,8 +413,12 @@ En entitet ble fjernet fordi den ble drept, forkastet eller despawnet. Serveren 
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
-| `entity` | [`handle:entity`](README.md#handles) | nei | Entiteten. |
-| `reason` | `str` | nei | Vanillas grunn til fjerning, for eksempel `killed` eller `discarded`. |
+| `entity` | [`handle:entity`](README.md#handles) | nei | Entiteten. Den er borte, så bare `body` sier hva den var. |
+| `reason` | `str` | nei | Vanillas grunn til fjerning: `killed`, `discarded`, `unloaded_to_chunk` eller `changed_dimension`. |
+| `why` | `str` | nei | Hvorfor den ble borte, mer nøyaktig enn `reason`: `death`, `despawn`, `drop`, `explode`, `hit`, `merge`, `out_of_world`, `pickup`, `plugin`, `transformation`, `unload`, `world` eller `discard`. Sendes av verter fra 1.21. Valgfritt. |
+| `body` | `nbt` | nei | Hva den var: de lagrede dataene med `id` og `UUID`. Sendes av verter fra 1.21. Valgfritt. |
+| `world` | [`handle:world`](README.md#handles) | nei | Verdenen den var i. Sendes av verter fra 1.21. Valgfritt. |
+| `at` | `vec3` | nei | Hvor den var. Sendes av verter fra 1.21. Valgfritt. |
 
 ## entity_damage
 
@@ -550,9 +557,9 @@ En spiller eller en annen entitet er på vei gjennom en portal, før utgangen by
 | --- | --- | --- | --- |
 | `entity` | [`handle:entity`](README.md#handles) | nei | Entiteten. |
 | `from` | [`handle:world`](README.md#handles) | nei | Verdenen den forlater. |
-| `to` | [`handle:world`](README.md#handles) | ja | Verdenen den skal til. |
-| `kind` | `str` | nei | Hva slags: `nether`, `end` eller `gateway`. Bare for en spiller, siden 1.21. Valgfritt. |
-| `at` | `vec3` | ja | Hvor den sender dem, før en utgang er funnet der. Kan endres for en Nether-portal. Bare for en spiller, siden 1.21. Valgfritt. |
+| `to` | [`handle:world`](README.md#handles) | ja | Verdenen den skal til. Den kan endres for en Nether-portal, og når en spiller går gjennom en Ende-portal. Ellers svarer endringen `denied`. Bare en spiller kan ledes innenfor verdenen de er i: en annen entitet blir der den er. |
+| `kind` | `str` | nei | Hva slags: `nether`, `end` eller `gateway`. Sendes av verter fra 1.21. Valgfritt. |
+| `at` | `vec3` | ja | Hvor den sender dem, før en utgang er funnet der. Kan endres for en Nether-portal, og når en spiller går gjennom en Ende-portal, som da sender dem til akkurat det stedet. Sendes av verter fra 1.21. Valgfritt. |
 | `search_radius` | `i32` | ja | Hvor langt unna den leter etter en portal der, i blokker, høyst 256. Bare for en Nether-portal, siden 1.21. Valgfritt. |
 | `creates` | `bool` | ja | Om det bygges en portal når ingen finnes. Uten en går de ingen steder. Bare for en Nether-portal, siden 1.21. Valgfritt. |
 | `creation_radius` | `i32` | ja | Hvor langt unna den leter etter plass til å bygge en, høyst 64. Bare for en Nether-portal, siden 1.21. Valgfritt. |
@@ -1508,6 +1515,20 @@ Et maleri, en ramme, en knute på et bånd eller en pute skal til å gå i stykk
 | `source` | [`handle:registry_entry`](README.md#handles) | nei | Skadetypen, når det blir skadet. Valgfritt. |
 | `item` | `bool` | nei | Om bare gjenstanden i en ramme slås ut, og rammen blir. |
 
+## entity_air
+
+Luften til en spiller eller en mob skal til å endre seg: mindre under vann, mer over vann. Avbryter du, blir den som den er.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 95 | 1.21 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nei | Spilleren eller moben. |
+| `had` | `i32` | nei | Hvor mye den har nå, i ticks. |
+| `air` | `i32` | ja | Hvor mye den får. Ved -20 blir den skadet og har 0 igjen. |
+
 ## entity_leash
 
 Båndet til en entitet skal til å festes til noe, eller løsner. Gjør en spiller det, hindres det ved å avbryte. Ellers har det allerede skjedd.
@@ -1822,6 +1843,25 @@ En spiller skal til å gi et rustningsstativ noe, ta noe fra det, eller begge de
 | `held` | `item` | nei | Det de holder. Valgfritt. |
 | `has` | `item` | nei | Det stativet har der. Valgfritt. |
 
+## vehicle_move
+
+En båt eller en gruvevogn flyttet eller snudde seg. Utløses én gang når ticken slutter.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 119 | 1.21 | region | nei | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nei | Båten eller gruvevognen. |
+| `world` | [`handle:world`](README.md#handles) | nei | Verdenen den er i. |
+| `from` | `vec3` | nei | Hvor den var. |
+| `to` | `vec3` | nei | Hvor den er. |
+| `from_yaw` | `f32` | nei | Hvor den vendte. |
+| `from_pitch` | `f32` | nei | Hvor langt opp eller ned den pekte. |
+| `yaw` | `f32` | nei | Hvor den vender. |
+| `pitch` | `f32` | nei | Hvor langt opp eller ned den peker. |
+
 ## menu_drag
 
 En spiller slapp etter å ha dratt en stabel over plassene i en meny, før den legges i dem. Én plass teller også.
@@ -2103,6 +2143,147 @@ En spiller velger et tilbud i menyen til en handelsmann, som flytter betalingen 
 | `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
 | `info` | `nbt` | nei | Det `menu_info` sier om menyen. |
 | `index` | `i32` | nei | Plassen til tilbudet, fra 0. Det kan være et som ikke finnes. |
+
+## entity_add
+
+En entitet kom inn i verdenen: den spawnet, ble lastet inn med chunken sin eller kom fra en annen verden. Utløses når ticken slutter, for de som fortsatt er der.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 140 | 1.21 | region | nei | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nei | Entiteten. |
+| `world` | [`handle:world`](README.md#handles) | nei | Verdenen den er i. |
+
+## merchant_offer
+
+En landsbyboer eller en omreisende handelsmann skal til å få en ting til å handle med. Avbryter du, blir den utelatt.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 141 | 1.21 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nei | Landsbyboeren eller handelsmannen. |
+| `offer` | `nbt` | ja | Tilbudet slik spillet lagrer det: `buy`, `buyB`, `sell` og resten. |
+
+## xp_bottle
+
+En erfaringsflaske gikk i stykker og skal til å gi erfaringen sin.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 142 | 1.21 | region | nei | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nei | Flasken. |
+| `hit` | [`handle:entity`](README.md#handles) | nei | Entiteten den traff. Valgfritt. |
+| `pos` | `block_pos` | nei | Blokken den traff. Valgfritt. |
+| `face` | [`enum:Face`](types.md#face) | nei | Siden av den blokken. Valgfritt. |
+| `xp` | `i32` | ja | Erfaringen, 0 for ingen. |
+| `shows` | `bool` | ja | Om spruten synes og høres. |
+
+## item_merge
+
+En gjenstand som ligger der, skal til å slå seg sammen med en annen av samme slag. Avbryter du, holdes de fra hverandre, og det spørres igjen så lenge de ligger nær hverandre.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 143 | 1.21 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nei | Gjenstanden som går inn i den andre. |
+| `target` | [`handle:entity`](README.md#handles) | nei | Den andre gjenstanden. |
+
+## cloud_apply
+
+En sky av effekter, for eksempel fra en dvelende eliksir, skal til å gi dem til de som er i den.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 144 | 1.21 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nei | Skyen. |
+| `targets` | [`list:handle:entity`](README.md#handles) | ja | De som får effektene. En håndterer kan ta bort noen og legge til andre i samme verden. |
+
+## entity_moved
+
+En entitet som ikke er en spiller, skal til å være et annet sted med én gang: med `/teleport`, eller fordi en endermann, en shulker eller et kjæledyr gjør det selv. Utløses ikke for portaler og for det plugins teleporterer.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 145 | 1.21 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nei | Entiteten. |
+| `world` | [`handle:world`](README.md#handles) | nei | Verdenen den er i. |
+| `from` | `vec3` | nei | Hvor den er. |
+| `to_world` | [`handle:world`](README.md#handles) | ja | Verdenen den skal til. |
+| `to` | `vec3` | ja | Hvor i den. |
+
+## portal_touch
+
+En spiller eller en annen entitet er i en portal. Utløses når hver tick slutter så lenge de er der, med en av blokkene i den. Avbryter du, teller ikke den tiden med mot å gå gjennom.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 146 | 1.21 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nei | Spilleren eller entiteten. |
+| `world` | [`handle:world`](README.md#handles) | nei | Verdenen den er i. |
+| `pos` | `block_pos` | nei | Blokken i portalen. |
+| `kind` | `str` | nei | `nether`, `end` eller `gateway`. |
+
+## arrow_pickup
+
+En spiller skal til å plukke opp en pil eller en trefork. Avbryter du, blir den liggende.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 147 | 1.21 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
+| `entity` | [`handle:entity`](README.md#handles) | nei | Pilen eller treforken. |
+| `item` | `item` | nei | Det de får. |
+
+## player_exhaustion
+
+Noe en spiller gjorde, eller som skjedde med dem, skal til å gjøre dem mer sultne.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 148 | 1.21 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
+| `why` | `str` | nei | `mined`, `hunger`, `hurt`, `attack`, `jump`, `sprint_jump`, `swim`, `under_water`, `on_water`, `sprint`, `sneak`, `walk`, `healing`, `enchantment` eller `unknown`. |
+| `amount` | `f32` | ja | Hvor mye. Ved 4 mister de et poeng metthet eller mat. |
+
+## orb_pickup
+
+En spiller skal til å ta en erfaringskule. Avbryter du, blir den der den er.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 149 | 1.21 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
+| `entity` | [`handle:entity`](README.md#handles) | nei | Kulen. |
 
 ## block_ignite
 
@@ -2896,3 +3077,40 @@ Det en plass i inventaret til en spiller holder, har endret seg, uansett hva som
 | `old` | `item` | nei | Det plassen holdt. Utelates hvis den var tom. Valgfritt. |
 | `item` | `item` | nei | Det plassen holder nå. Utelates hvis den er tom. Valgfritt. |
 | `triggers` | `bool` | ja | Om advancements som ser på inventaret, får vite om det. |
+
+## player_join_place
+
+Hvor en spiller som er på vei inn, kommer inn i spillet, før chunkene der er lastet. De er ikke pålogget ennå, men håndtaket gir navnet og UUID-en deres så lenge. Den utløses ikke for en spiller som en varm omstart tok med seg.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 240 | 1.21 | global | nei | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | nei | Tilkoblingen deres. |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
+| `world` | [`handle:world`](README.md#handles) | ja | Verdenen de kommer inn i. |
+| `at` | `vec3` | ja | Hvor i den. Et sted utenfor verdenens grenser endrer ingenting. |
+| `yaw` | `f32` | ja | Hvilken vei de kommer til å se. |
+| `pitch` | `f32` | ja | Hvor langt opp eller ned. |
+| `first` | `bool` | nei | Om de ikke har lagrede data her, så det er et sted ved verdenens startpunkt. |
+
+## login_profile
+
+Det er avgjort hvem en klient er, av øktserveren, autentiseringsleverandøren, en proxy eller, i offline-modus, klientens eget navn, og ingenting annet er sjekket. Avbrytes hendelsen, avvises klienten med begrunnelsen. Profilen kan endres, og da går utestengelsene, hvitelisten, plassen, operatørlisten, spillerfilen og `player_login` etter den nye. En klient avvises også hvis en behandler feiler, eller etterlater et navn eller en UUID ingen spiller kan ha.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 241 | 1.21 | net | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | nei | Tilkoblingen. |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren. Håndtaket gir navnet og UUID-en de kom med. |
+| `address` | `str` | nei | Klientens adresse, eller den videresendte bak en proxy. |
+| `transferred` | `bool` | nei | Om den kom ved en overføring. |
+| `name` | `str` | ja | Navnet, 1 til 16 skrivbare ASCII-tegn uten mellomrom. Bare en plugin med `auth` kan endre det. |
+| `uuid` | `str` | ja | UUID-en som tekst. Bare en plugin med `auth` kan endre den. |
+| `properties` | `list:nbt` | ja | Det øktserveren sier om dem, en liste over compounder med `name`, `value` og, hvis den er signert, `signature`. Skinnet er i den som heter `textures`. |
+| `reason` | `text` | ja | Hvorfor den avvises, hvis hendelsen avbrytes. |

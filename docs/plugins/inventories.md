@@ -301,6 +301,7 @@ It requests `commands`, `world_write` and `whole_world`. What's in it is gone on
 | Call | Does |
 | --- | --- |
 | `menu_open`, `menu_close` | Opens a menu when the call returns, and closes the one a player has. An anvil, a workbench and other menus that work by themselves need nothing to be over, and a merchant's takes `offers`. |
+| `menu_leave` | Closes a menu without telling the client, which shows it until the next one opens. The mouse pointer stays where it is. |
 | `menu_info` | The menu a player has open. |
 | `menu_set_title`, `menu_refresh` | Changes its title, and sends the player everything in it again. |
 | `menu_property`, `menu_set_property` | A number it shows, such as an anvil's cost. |
@@ -310,6 +311,7 @@ It requests `commands`, `world_write` and `whole_world`. What's in it is gone on
 | `player_select_slot` | Has a player hold another hotbar slot. |
 | `player_cooldown`, `player_set_cooldown` | How long a player can't use an item again. |
 | `item_upgrade` | An item saved by an older version of the game, as this one saves it. |
+| `item_to_packet`, `item_from_packet` | An item as a packet to a client has it, for plugins that write or read packets themselves. |
 | `tag_entries` | What's in a tag, such as every log. |
 
 These events come before something happens in a menu or to an item, and a handler can stop it or change it:

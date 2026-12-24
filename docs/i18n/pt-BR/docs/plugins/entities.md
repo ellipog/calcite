@@ -179,13 +179,13 @@ Estas são para qualquer entidade:
 
 | Ação | O que faz | O que aceita |
 | --- | --- | --- |
-| `set` | Muda os dados salvos. | `patch`, um composto que é mesclado neles, e `remove`, uma lista de chaves que saem. Para um jogador, só o que o jogo salva além de itens, lugares e habilidades, como `Health`, `Fire`, `Air`, `Tags` e `data`. |
+| `set` | Muda os dados salvos. | `patch`, um composto que é mesclado neles, e `remove`, uma lista de chaves que saem primeiro, então uma chave que está nos dois é substituída. Para um jogador, só o que o jogo salva além de itens, lugares e habilidades, como `Health`, `Fire`, `Air`, `Tags` e `data`. |
 | `attribute` | Muda um atributo. | `attribute` e um de `base`, um double, `reset`, `add`, o ID de um modificador com `amount` e `operation`, ou `remove`, o ID de um modificador. Um modificador adicionado com `keep` 0 não é salvo. |
 | `hurt` | Causa dano. Responde `hurt` e `dead`. | `amount`, `type`, um tipo de dano, `by`, o atacante, `direct`, o que acertou, como uma flecha, e `at`, de onde veio. `final` é o que é tirado no fim, seja qual for a proteção. |
 | `kill` | Mata a entidade. | `type`. |
 | `effect`, `remove_effect` | Aplica um efeito ou remove um. Responde `changed`. | `id`, `duration` em ticks, `amplifier` e `flags`, como em `entity_add_effect`. `remove_effect` sem `id` remove todos. |
 | `ride` | Monta a entidade em algo ou a desmonta. Retorna `conflict` onde não dá. | `on`, ou nada para desmontar. |
-| `state` | Muda o que ela está fazendo. | `sneaking`, `sprinting`, `gliding`, `swimming`, `jumping`, `glowing`, `invisible` e `visual_only` de um raio, 0 ou 1, e `no_damage_ticks`, `last_damage`, `attack_ticks`, `arrows` e `stingers`. |
+| `state` | Muda o que ela está fazendo. | `sneaking`, `sprinting`, `gliding`, `swimming`, `jumping`, `glowing`, `invisible` e `visual_only` de um raio, 0 ou 1, `no_physics` para atravessar blocos, um jogador até o seu próximo tick, `no_damage_ticks`, `last_damage`, `attack_ticks`, `arrows` e `stingers`, e as palavras em [Estados](#states). |
 | `swing` | Balança uma mão. | `hand`. |
 | `event`, `animate`, `hurt_look` | Mostra a quem a vê um evento de entidade, uma animação ou o tranco vermelho do dano. | `event`, `action` ou `yaw`. |
 | `by_default` | Se ela é vista pelos jogadores a quem nenhum plugin a mostrou nem escondeu. | `on`, 0 ou 1. |
@@ -247,6 +247,8 @@ Uma ação cujo nome começa com `get_` só olha e responde com o que encontrou,
 | Consulta | O que responde | O que aceita |
 | --- | --- | --- |
 | `get_data` | Os dados salvos da entidade. | `keys`, uma lista, para receber só essas. |
+| `get_state` | As palavras em [Estados](#states) que ela tem. | `of`, uma lista de palavras. |
+| `get_synced` | `values`, um array de bytes para cada valor que os clientes têm dela: o ID, 1 se não for o valor padrão ou 0, e depois o ID do serializador e o valor como vão em `set_entity_data`. | |
 | `get_viewers` | `viewers`, os UUIDs dos jogadores cujos clientes a têm, e `by_default`. | |
 | `get_guards` | `guards`, o que cada tipo de proteção tiraria de um dano. | `type` e `amount`. |
 | `get_sees` | 1, ou 0 onde um plugin esconde algo do jogador. | `uuid`. |
@@ -261,6 +263,61 @@ E de um mundo, com `world_act`:
 | `get_ray` | O primeiro bloco que uma linha encontra: `at`, `block` e `face`. | `from`, `to`, `solid`, 1 para só o que impede a passagem, e `fluids`, 1 para fontes e 2 para qualquer um. |
 | `get_near` | `entities`, os handles do que está em uma caixa, e `boxes`, seis double para cada um. | `box`, seis double. |
 | `get_saved` | Os `data` salvos de um jogador, o `count` de uma estatística, ou quando ele chegou pela primeira vez, entrou pela última vez e foi visto pela última vez. Ele não precisa estar conectado. | `uuid`, e `kind` e `value`, ou `times`. |
+
+### Estados {#states}
+
+A ação `state` muda estas palavras e a consulta `get_state` as lê. Elas não são salvas. Uma palavra que a entidade não tem é ignorada, e a consulta a deixa de fora.
+
+Sim ou não é 1 ou 0. Outra entidade é o seu handle na ação, ou 0 para nenhuma, e o seu UUID na consulta, que deixa a palavra de fora quando não há nenhuma.
+
+| Para | Palavras |
+| --- | --- |
+| Jogadores | `ticks`, há quanto tempo estão aqui. `exp_ticks`, quanto falta para poderem pegar experiência de novo. |
+| Jogadores, mobs, suportes de armaduras | `collides`, 0 para que outros não a empurrem. `most_no_damage_ticks`, em quanto `no_damage_ticks` começa depois de um golpe, normalmente 20. |
+| Todas menos jogadores | `ticks`, há quanto tempo ela vive. `saved`, 0 para deixá-la fora do salvamento do mundo. `no_physics`, 1 para que atravesse blocos. |
+| Mobs, suportes de armaduras | `most_air`, por quantos ticks prende a respiração. `arrow_ticks` e `stinger_ticks`, quanto falta para a próxima cair. `body_yaw`, para onde o corpo está virado. `uses_portals`, 0 para mantê-la fora de portais. Só para ler: `forwards`, `sideways` e `upwards`, como ela se dirige. |
+| Mobs | `aware`, 0 para que não faça nada por conta própria, embora ainda caia e possa ser empurrado. `aggressive`, se parece pronto para atacar. `idle_ticks`, há quanto tempo está sem um jogador por perto, depois do que pode desaparecer. `burns_in_day`, se a luz do dia o queima. `raid_ticks_outside`, há quanto tempo está longe da sua invasão. Só para ler: `stays_in_peaceful`. |
+| Cavalos e parecidos | `rearing`. |
+| Lhamas | `caravan_head` e `caravan_tail`, quem ela segue e quem a segue. |
+| Porcos, lavagantes | `boost_ticks`, quanto dura a arrancada, e `boosted_ticks`, quanto dela já passou. Um lavagante tem `shivering` também. |
+| Lobos | `interested`, se inclina a cabeça. Só para ler: `wet`. |
+| Raposas | `interested`, `pouncing`, `faceplanted` e `defending`. |
+| Gatos | `lying` e `head_up`. |
+| Pandas | `sitting`, `on_back`, `rolling` e `sneezing`. `unhappy`, `sneeze` e `eating`, em ticks. Só para ler: `thunder`, se tem medo de uma tempestade. |
+| Aldeões, vendedores ambulantes | `unhappy`, por quantos ticks balança a cabeça. |
+| Allays | `dancing` e `can_duplicate`. |
+| Tatus | `pose`: 0 parado, 1 se enrolando, 2 assustado, 3 se desenrolando. |
+| Farejadores | `pose`: 0 parado, 1 feliz, 2 sentindo o cheiro, 3 farejando, 4 procurando, 5 cavando, 6 se levantando. |
+| Golens de cobre | `pose`: 0 parado, 1 pegando um item, 2 sem achar nenhum, 3 deixando um item, 4 sem deixar nenhum. |
+| Axolotes | `playing_dead`. |
+| Morcegos | `flies_to`, um array de int de três. |
+| Abelhas | `rolling`, e `sting_ticks`, há quanto tempo picou. |
+| Camelos | `dashing`. |
+| Golfinhos | `treasure`, um array de int de três. |
+| Sapos | `tongue_target`, quem a língua está buscando. |
+| Papagaios | Só para ler: `ride_ticks`, há quanto tempo está fora de um ombro. |
+| Ursos polares | `standing`. |
+| Tartarugas | `laying`. Só para ler: `going_home`. |
+| Creakings | `active`. |
+| Creepers | `swell`, quão perto está de explodir: 0 nada, 30 no ponto. |
+| Endermans | `screaming` e `stared_at`. |
+| Ghasts, vexes | `charging`. |
+| Guardiões | `moving`, e `beam_target`, em quem está o raio. |
+| Piglins | `charging_crossbow` e `dancing`. |
+| Zumbis | `drowning`, se treme enquanto vira um afogado. |
+| Invasores | `celebrating`. |
+| Invocadores, ilusionistas | `spell`: 0 nenhum, 1 vexes, 2 presas, 3 wololo, 4 desaparecer, 5 cegueira. Um invocador tem `wololo` também, a ovelha que quer deixar vermelha. |
+| Bruxas | `drinking`, e `using_ticks`, quanto falta para a poção acabar. |
+| Withers | `head_0`, `head_1` e `head_2`, quem cada cabeça persegue, primeiro a do meio. |
+| Suportes de armaduras | `moves`, 0 para mantê-lo onde está. `ticks_itself`, 0 para que nada aconteça com ele. |
+| Itens | `mob_pickup`, 0 para que mobs não o peguem. |
+| Carrinhos de mina | `damage`, quão perto está de quebrar. `max_speed`, em blocos por tick. `slows_empty`, se freia quando não leva ninguém. `in_air` e `derailed`, três double pelos quais a velocidade é multiplicada a cada tick no ar e fora dos trilhos. |
+| Barcos | Só para ler: `status`: 0 na água, 1 debaixo dela, 2 debaixo de água corrente, 3 em terra, 4 no ar. |
+| Anzóis | `hooked`, quem ele fisgou. `wait_ticks`, quanto falta para vir um peixe, e `bite_ticks`, para ele morder. `least_wait`, `most_wait`, `least_bite` e `most_bite`, de onde esses são sorteados. `least_angle` e `most_angle`, de onde o peixe vem. `lures`, `sky` e `rain`, 0 para não contar o que Isca, um céu coberto e a chuva fazem com a espera. Só para ler: `hook_state`, 0 voando, 1 fisgado, 2 boiando, e `bites` e `open_water`. |
+| Foguetes de fogos de artifício | `attached`, quem ele puxa junto. |
+| Raios | `visual_only`, `flashes`, quantos restam, `bolt_ticks`, quanto este dura, e `cause`, o jogador que o invocou. |
+| Olhos de ender | `eye_ticks`, há quanto tempo voa. `drops_item`, se cai como item. `target_at`, três double, para onde voa. |
+| Tridentes | `loyalty` e `glint`. |
 
 ## Tipos de entidade personalizados {#custom-entity-types}
 

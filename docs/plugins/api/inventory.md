@@ -292,7 +292,7 @@ int32_t calcite_v1_menu_info(uint64_t ctx, uint64_t player, uint8_t* out_ptr, si
 | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | The player. |
 
-Result: `bytes`. An NBT compound: `number`, another for each opening, `id`, the container ID that packets have, 0 for their own, `menu`, the menu type's ID, `inventory` for their own or `mount` for an animal's, `size`, the slots above their own, `slots`, all of them, and `title`. Those it has: `container`, the plugin's own, `world` and `pos` of its block, `entity`, `of`, the block's or entity type's ID, `name`, what's typed in an anvil, and `offers`, what a merchant sells.
+Result: `bytes`. An NBT compound: `number`, another for each opening, `id`, the container ID that packets have, 0 for their own, `last_id`, the last one a menu of theirs had, which the next follows, from 1 to 100, `menu`, the menu type's ID, `inventory` for their own or `mount` for an animal's, `size`, the slots above their own, `slots`, all of them, and `title`. Those it has: `container`, the plugin's own, `world` and `pos` of its block, `entity`, `of`, the block's or entity type's ID, `name`, what's typed in an anvil, and `offers`, what a merchant sells.
 
 ## inventory_find
 
@@ -347,7 +347,7 @@ int32_t calcite_v1_menu_open(uint64_t ctx, uint64_t player, const uint8_t* menu_
 | `player` | [`handle:player`](README.md#handles) | The player. |
 | `menu` | `str` | The menu type's ID, or empty to go by the block or entity. |
 | `title` | `bytes` | The title as an NBT text component, or empty for its own. |
-| `over` | `bytes` | What it shows, as for `inventory_find`: `player`, `ender_chest`, `entity`, `block` or `container`, with any number of the plugin's choice for a new one. Empty for a menu that works by itself, such as an anvil. `station`, a position in the player's world, is the same at that block, and it closes away from there unless `stay` is 1. `offers`, a list as `menu_set_offers` takes, is a merchant's menu that sells them. |
+| `over` | `bytes` | What it shows, as for `inventory_find`: `player`, `ender_chest`, `entity`, `block` or `container`, with any number of the plugin's choice for a new one. Empty for a menu that works by itself, such as an anvil. `station`, a position in the player's world, is the same at that block, and it closes away from there unless `stay` is 1. With `keep` 1 what's in its own slots stays the plugin's, and the player doesn't get it back as it closes. `id`, from 1 to 100, is the container ID it gets instead of the next. `offers`, a list as `menu_set_offers` takes, is a merchant's menu that sells them. |
 | `items` | `bytes` | What a new container or a menu that works by itself starts with, as `inventory_read` gives it, or empty for nothing. |
 
 Result: `i64`. The menu's number, which `menu_info` has once it's open.
@@ -500,5 +500,59 @@ int32_t calcite_v1_menu_set_offers(uint64_t ctx, uint64_t player, const uint8_t*
 | `player` | [`handle:player`](README.md#handles) | The player. |
 | `offers` | `bytes` | An NBT list of offers, each as a villager's are saved. |
 | `show` | `bool` | Whether the player sees them now. What they pay is checked against them either way. |
+
+Returns 0 on success.
+
+## item_to_packet
+
+An item stack as a packet to a client has it, for one that a plugin writes: how many, and unless that's 0 the item's number and what it has besides. `bad_argument` for one that can't be read.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 420 | 1.21 | region, global, worldgen, net, storage, server | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_item_to_packet(uint64_t ctx, const uint8_t* item_ptr, size_t item_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `item` | `bytes` | The item stack as NBT, or no bytes for none. |
+
+Result: `bytes`. Its bytes in the packet.
+
+## item_from_packet
+
+The item stack that a packet to a client has at a place. `bad_argument` where there's none.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 421 | 1.21 | region, global, worldgen, net, storage, server | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_item_from_packet(uint64_t ctx, const uint8_t* data_ptr, size_t data_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `data` | `bytes` | The packet's bytes from the item stack on. There can be more after it. |
+
+Result: `bytes`. An NBT compound: `item`, the item stack as NBT, left out for none, and `size`, how many of the bytes it took.
+
+## menu_leave
+
+Closes the menu a player has open when the call returns, without telling their client. It goes on showing the menu until another one opens in its place, so the mouse pointer stays where it is, or until `menu_close`.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 422 | 1.21 | server | `world_write` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_menu_leave(uint64_t ctx, uint64_t player);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | The player. |
 
 Returns 0 on success.

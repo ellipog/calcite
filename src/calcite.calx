@@ -74,12 +74,11 @@ import plugin.bundle.{may_have_plugins}
 import plugin.capabilities.{Budgets, parse_trusted}
 import plugin.clocks.{CPU_MARK, FRESH_MARK}
 import plugin.isolation.{hang_limit, hold_start_ns, hold_tick_ms, tick_wait_ns}
-import plugin.loader.{Notice, PluginHost, ReloadAsked, Settings, WarmPlugins}
+import plugin.loader.{PluginHost, ReloadAsked, Settings, WarmPlugins}
 import plugin.storage_instance.{PinnedRecovery, StorageFactory}
 import plugin.wasm.{PinnedSidecar, WasmConfig}
 import plugin.wasm_sidecar.{beside_server}
 import plugin.escape.{escaped_path}
-import plugin.notices.{entries, ops_chat}
 import plugin.pack.{describe, pack_plugin, warning}
 import server.config.{CalciteConfig, default_text}
 import server.heartbeat.{DEFAULT_URL as HEARTBEAT_URL, Heartbeat, ID_FILE as HEARTBEAT_ID_FILE, INITIAL_DELAY_MS as HEARTBEAT_INITIAL_DELAY_MS, INTERVAL_MS as HEARTBEAT_INTERVAL_MS, send_once as heartbeat_send_once, suppressed_by_env as heartbeat_suppressed_by_env}
@@ -95,9 +94,9 @@ import std.build_info.{build_info}
 import server.updater.{RestartWay, StagedUpdate, UpdateEvent, UpdateMsg, Updater, http_get_bytes as updater_http_get_bytes, is_hot, matches_running_build, restart_after_wait, restart_way, rollback_binary, run_wasm_upgrade_probe, settle_update}
 import server.i18n.{log_restart_start_failed, log_restart_starts_again, updater_restart_busy}
 import server.i18n.{log_anti_seed_cracker, log_open_files_few, log_seed_key_made, log_seed_key_no_random, log_seed_key_not_saved, log_seed_key_unreadable, log_seed_key_unusable}
-import server.plugin_set.{BACKUPS, PluginPaths, RestoreProblem, restore_at_boot, restore_pending, rollback_point}
-import plugin.manifest.{id_problem}
-import server.plugin_store.{StoreLine, changed_since, installed_plugins, reload_lines, rollback_hint}
+import server.plugin_log.{plugin_notices}
+import server.plugin_set.{BACKUPS, PluginPaths, RestoreProblem, restore_at_boot, restore_pending}
+import server.plugin_store.{StoreLine, reload_lines}
 import server.configuration.{CodeOfConduct, Configuration, ResourcePack, read_codes, resource_pack, server_links}
 import server.plugin_resource_pack.{settings as plugin_resource_pack_settings}
 import server.i18n.{log_plugin_resource_pack}
@@ -2474,11 +2473,21 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, packe
                 for e in recovered { main_log(mut out, e) }
                 return
             }
-            let recovery = if let pin = pinned {
-                recovery_preview = some(try preview_pinned_recovery(rescue, f.path.copy(), rescue_level.copy(), pin.world.to_string(), server_locale, mut recovered))
-                Recovery.Nothing
+            var previewed: String? = none
+            if let pin = pinned {
+                previewed = some(pin.world.to_string())
             } else if has_shared_recovery(rescue, rescue_level) {
-                recovery_preview = some(try preview_pinned_recovery(rescue, f.path.copy(), rescue_level.copy(), rescue_level.copy(), server_locale, mut recovered))
+                previewed = some(rescue_level.copy())
+            }
+            let recovery = if let world_id = previewed {
+                match preview_pinned_recovery(rescue, f.path.copy(), rescue_level.copy(), world_id, server_locale, mut recovered) {
+                    ok(preview) => recovery_preview = some(preview),
+                    err(why) => {
+                        // What the lines say to do about it, before the server stops for `why`.
+                        for e in recovered { main_log(mut out, e) }
+                        fail why
+                    },
+                }
                 Recovery.Nothing
             } else {
                 recover_in(rescue, f.path.copy(), rescue_level.copy(), stamp, flag(arguments, "--after-crash"), server_locale, mut recovered)
@@ -3765,7 +3774,8 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, packe
     let updater_test_port = if flag(arguments, "--hot-test") != none {
         u16.parse(variable(String("CALCITE_UPDATER_TEST_PORT")) ?? String())
     } else { none }
-    var updater: Updater? = some(Updater.start_in(update_exe.copy(), world_path.copy(), auto_update_mode, server_locale, config.plugin_directory(), upgrade_settings, restarting: handoff_flag != none, test_port: updater_test_port))
+    let wakes_loop: Waker? = if let ok(w) = net!.waker() { some(w) } else { none }
+    var updater: Updater? = some(Updater.start_in(update_exe.copy(), world_path.copy(), auto_update_mode, server_locale, config.plugin_directory(), upgrade_settings, restarting: handoff_flag != none, test_port: updater_test_port, waker: wakes_loop))
     var cold_exec = false
     run(net!, mut network, start, typed, jobs, mut recorder, mut rcon, mut query, bar, flag(arguments, "--tick-times"), rng_tape, entity_trace, watching, hang_diag, hang_diag_waker_rx, responder, mut restarter, mut updater, update_exe.copy(), config.auto_update_when.copy(), mut cold_exec, mut out)
     if packet_dump != none {
@@ -4311,6 +4321,7 @@ fn run(net: Net, network: mut Network, start: Instant, typed: own Receiver<Conso
                         },
                     }
                 }
+                while let ask = up.next_copy() { network.copy_plugin_database(ask) }
                 while let ev = up.next_event() {
                     match ev {
                         UpdateEvent.Log(level, msg) => say(mut out, level, msg, Look.Plain),
@@ -4912,48 +4923,4 @@ fn updater_locale(updater: mut Updater?, loc: Locale) {
     if let u = mut updater {
         u.send(UpdateMsg.SetLocale(loc))
     }
-}
-
-// Logs what the plugin host has to say, and tells the operators in play, each in their own
-// language, of a plugin disabled for its faults (CAL-1563).
-pub fn plugin_notices(network: mut Network, out: mut Log, backups_dir: String? = none) {
-    network.flush_plugin_posts()
-    let (window, dir, notices) = if let d = mut network.driver.value {
-        if not d.host.has_notices() { return }
-        (d.host.settings.fault_window_seconds, d.host.settings.dir.copy(), d.host.take_notices())
-    } else { return }
-    var refused = List<String>()
-    for n in notices {
-        // Some are about a file or the whole folder.
-        if let Notice.Refused(id, _) = n {
-            if id != dir and id_problem(id.copy()) == none { refused.push(id.copy()) }
-        }
-        if let Notice.Faulted(f) = n {
-            if f.disabled {
-                network.disable_plugin_pack(f.plugin)
-            }
-        }
-        for e in entries(n.copy(), out.locale(), window) {
-            out.entry(String("Server thread"), e)
-        }
-        if ops_chat(n.copy(), Locale.En, window) != none {
-            var texts = List<String>()
-            for loc in Locale.all() {
-                texts.push(ops_chat(n.copy(), loc, window) ?? String())
-            }
-            network.tell_ops(texts)
-        }
-    }
-    // Plugins are refused only as the server starts. Where the last plugin change put in the file
-    // of one, that could be why (D2520).
-    if refused.is_empty() { return }
-    let backups = backups_dir.copy() ?? String(BACKUPS)
-    if let point = rollback_point(backups.copy()) {
-        let last = changed_since(point, installed_plugins(dir).0)
-        if refused.any(|id| last.contains(id.copy())) and not restore_pending(backups) {
-            let hint = rollback_hint(out.locale())
-            say(mut out, hint.level, hint.plain, Look.Plain)
-        }
-    }
-    network.plugins_refused.extend(refused)
 }

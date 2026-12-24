@@ -155,3 +155,40 @@ int32_t calcite_v1_data_folder_rename(uint64_t ctx, const uint8_t* from_ptr, siz
 | `to` | `str` | Den nye stien. |
 
 Returnerer 0 når kallet lykkes.
+
+## data_folder_space
+
+Sier hvor stor disken en fil eller mappe ligger på, er, og hvor mye av den som er ledig. Selve datamappen har et svar før den finnes, og enhver annen sti gir `not_found` når det ikke er noe der.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 411 | 1.21 | region, global, net, server | `data_folder` | `data_folder` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_data_folder_space(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `path` | `str` | Stien, eller tom for selve datamappen. |
+
+Resultat: [`layout:DataFolderSpace`](types.md#datafolderspace). Plassen på disken.
+
+## data_folder_set_modified
+
+Setter når en fil eller mappe sist ble endret, uten å endre innholdet. Stiene er de samme som `data_folder_write` tar. Gir `not_found` når det ikke er noe der, og `denied` for en skrivebeskyttet fil.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 412 | 1.21 | region, global, net, server | `data_folder` | `data_folder` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_data_folder_set_modified(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, int64_t modified);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `path` | `str` | Filen eller mappen. |
+| `modified` | `i64` | Tidspunktet, i millisekunder siden 1970. |
+
+Returnerer 0 når kallet lykkes.

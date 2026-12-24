@@ -20,10 +20,15 @@ import tools.repo.{root}
 // plugin's class that extends the library's can reach, and `//@ OWNER.NAME=:TYPE` sets one. A `//@` line
 // in `struct Hooks` names a method of the plugin's that the runtime calls.
 //
+// A plugin that goes over the fields of a class sees those the library has one by one. For the ones a
+// function answers by name, `//@ OWNER.*:TYPE in WORDS` says what they are: `WORDS` is a `const` text
+// with each one's name up to a `:`, and the function's module has it or another one's `pub const` is it.
+//
 // A hook is only there in a plugin that gets to a function of the library's that calls it. So the library
 // can use Java code that's in a library's jar, as `jrt.brigadier` does, and only a plugin that needs it
 // has it. A hook can also make an object, with `OWNER.<init>(...)V`, or call a static method, with
-// `static` before its name.
+// `static` before its name. One with `own` before it calls nothing: it says whether the object's class has a
+// method of the plugin's in place of the library's.
 //
 // One function can answer for many methods that only differ in a word. It takes that word as a `str`
 // before the object, and each line says its own after ` = `:
@@ -97,6 +102,11 @@ pub struct LibClass {
     pub interfaces: List<String>
     /// The interfaces it has that are in a jar and not in the library: see `Program.join`.
     pub from_jars: List<String> = []
+    /// The place of the object it's around, which gets the calls of those interfaces that the class has
+    /// no function for, or -1.
+    pub around: i32 = -1
+    /// Whether code that goes over its methods or its fields finds all that the library has of it.
+    pub is_open: bool = false
     pub is_interface: bool
     /// How many references and numbers the runtime keeps in each of its objects.
     pub refs: i32
@@ -134,6 +144,8 @@ pub struct Hook {
     pub desc: String
     /// Whether it's a constructor, which makes the object too, or a static method.
     pub is_exact: bool = false
+    /// Whether it only asks if an object has such a method of the plugin's own.
+    pub asks: bool = false
 }
 
 pub struct Lib {
@@ -146,6 +158,8 @@ pub struct Lib {
     parts: List<(String, String, String, String)> = []
     // The line of each function that a `//@` line names, by its module and name.
     fn_lines: Map<String, String> = Map()
+    // What `CLASS.name(parameters)` gives, for each function that gives an object, without its `L` and `;`.
+    results: Map<String, List<String>> = Map()
     /// The runtime's own files, by their path in it, with their text.
     pub files: List<(String, String)>
     /// What functions that can wait wait for, and the place of each by `module.function`, also of those
@@ -154,6 +168,10 @@ pub struct Lib {
     pub waits_by_name: Map<String, i32> = Map()
     /// What each function leads to.
     pub reach: Reach = Reach()
+    /// The names of the constants a function answers for, with their type, by their class.
+    pub constants: Map<String, (String, List<String>)> = Map()
+    // The same before the texts are looked up: the class, the type, the module and the text's name.
+    constants_in: List<(String, String, String, String)> = []
 }
 
 /// The runtime in the folder `dir`.
@@ -171,7 +189,9 @@ pub fn read_library(dir: String) -> Lib ! Error {
         lib.files.push(("jrt/{name}", text))
     }
     try lib.add_parts()
+    try lib.add_constants()
     lib.add_statics()
+    lib.add_results()
     try lib.read_waits()
     try lib.read_uses()
     // The list grows as each file adds what it imports.
@@ -277,8 +297,8 @@ impl Lib {
         self.reach = read_reach(texts, constants, names)
     }
 
-    // `class NAME [as CONSTANT] [: SUPER] [< INTERFACES] [list] [refs N] [prims N] [words ...]`, or
-    // `interface` or `array`.
+    // `class NAME [as CONSTANT] [: SUPER] [< INTERFACES] [open] [list] [refs N] [prims N] [words ...]`,
+    // or `interface` or `array`.
     fn read_classes(mut self, file: String, text: String) ! Error {
         var last = String()
         var comes_with: List<String> = []
@@ -318,8 +338,13 @@ impl Lib {
                     c.refs = i32.parse(next) ?? 0
                 } else if word == "prims" {
                     c.prims = i32.parse(next) ?? 0
+                } else if word == "around" {
+                    c.around = i32.parse(next) ?? 0
                 } else if word == "list" {
                     c.has_list = true
+                    at -= 1
+                } else if word == "open" {
+                    c.is_open = true
                     at -= 1
                 } else if word == "words" {
                     c.words = words[at + 1..].copy()
@@ -364,6 +389,9 @@ impl Lib {
                     fail "{c.name} has {up} from a jar, but the library has that itself, so it goes after `<`"
                 }
             }
+            if c.around >= 0 and (c.from_jars.is_empty() or c.around >= c.refs) {
+                fail "{c.name} is around the object in place {c.around}, so it needs that place in `refs` and an interface after `<<`"
+            }
             if not c.super_name.is_empty() and not self.by_name.contains(c.super_name) {
                 fail "{c.name} extends the unknown {c.super_name}"
             }
@@ -385,6 +413,31 @@ impl Lib {
             }
             let one = try read_function("event_parts", lines[line]).context("{where_at}")
             self.functions.insert(key.copy(), with_word(one, word))
+        }
+    }
+
+    // The names of the constants that a function answers for by them, from the text that has them.
+    fn add_constants(mut self) ! Error {
+        for c in self.classes {
+            if not c.words.is_empty() {
+                self.constants.insert(c.name.copy(), ("L{c.name};", c.words.copy()))
+            }
+        }
+        for (owner, desc, module_name, words) in self.constants_in.copy() {
+            let its_file = "jrt/{module_name}.calx"
+            var found: String? = none
+            for (name, text) in self.files {
+                if found == none or name == its_file {
+                    if let these = words_in(text, if name == its_file { "const {words}: str = " } else { "pub const {words}: str = " }) {
+                        found = some(these)
+                    }
+                }
+            }
+            let of_words = found else {
+                fail "{its_file}: there's no text {words} with the constants of {owner}"
+            }
+            let names = of_words.split_whitespace().map(|w| w[..w.find(":") ?? w.len()].to_upper_root())
+            self.constants.insert(owner.copy(), (desc.copy(), names))
         }
     }
 
@@ -533,7 +586,15 @@ impl Lib {
             if line.starts_with("pub fn ") {
                 let f = try read_function(module_name, line).context("line {i + 1}")
                 self.fn_lines.insert("{module_name}.{f.name}", line.copy())
-                for given in waiting {
+                for with_names in waiting {
+                    var given = with_names.copy()
+                    if let (all, words) = with_names.split_once(" in ") {
+                        let (owner, desc) = all.split_once(".*:") else {
+                            fail "line {i + 1}: only `OWNER.*:TYPE` can have the names it answers"
+                        }
+                        self.constants_in.push((owner.copy(), desc.trim().copy(), module_name.copy(), words.trim().copy()))
+                        given = all.trim().copy()
+                    }
                     var key = given.copy()
                     var one = f.copy()
                     if let (name, word) = given.split_once(" = ") {
@@ -552,10 +613,10 @@ impl Lib {
                     self.functions.insert(key, one)
                 }
             } else if line.starts_with("pub ") and line.contains(": fn(") {
-                let key = waiting[0].trim_prefix("static ").copy()
+                let key = waiting[0].trim_prefix("static ").trim_prefix("own ").copy()
                 let (owner, name, desc) = try split_key(key).context("line {i + 1}")
-                let is_exact = key != waiting[0] or name == "<init>"
-                self.hooks.push(Hook { field: line[4..line.find(":") ?? 4].copy(), owner: owner, name: name, desc: desc, is_exact: is_exact })
+                let is_exact = waiting[0].starts_with("static ") or name == "<init>"
+                self.hooks.push(Hook { field: line[4..line.find(":") ?? 4].copy(), owner: owner, name: name, desc: desc, is_exact: is_exact, asks: waiting[0].starts_with("own ") })
             } else if not line.starts_with("//") and not line.starts_with("@") {
                 fail "line {i + 1}: a `//@` line must be right above a `pub fn` or a hook"
             } else {
@@ -565,6 +626,44 @@ impl Lib {
         }
     }
 
+    fn add_results(mut self) {
+        for (key, _) in self.functions {
+            let (method, result) = key.split_once(")L") else continue
+            let place = "{method})"
+            if not self.results.contains(place) {
+                self.results.insert(place.copy(), [])
+            }
+            self.results[place].push(result.trim_suffix(";").copy())
+        }
+        for all in mut self.results.values() {
+            all.sort()
+        }
+    }
+
+    /// The function `class` itself has for `name` and `desc`. One that gives something nearer will do:
+    /// `TreeSet.reversed()` gives a `NavigableSet`, and who has the set as a `SequencedSet` calls it by that
+    /// type. For each of those types javac writes a method into the class, which the library doesn't have.
+    pub fn of_class(self, class: String, name: String, desc: String) -> LibFn? {
+        if let f = self.functions.find("{class}.{name}{desc}") {
+            return some(f.copy())
+        }
+        let (takes, wanted) = desc.split_once(")L") else return none
+        let method = "{class}.{name}{takes})"
+        let results = self.results.find(method) else return none
+        let nearer = results.find(|r| self.is_below(r, wanted.trim_suffix(";"))) else return none
+        return some(self.functions["{method}L{nearer};"].copy())
+    }
+
+    // Whether `class` is the class or interface `up`, or has it anywhere above.
+    fn is_below(self, class: String, up: String) -> bool {
+        if class == up {
+            return true
+        }
+        let i = self.by_name.get(class) else return false
+        let c = self.classes[i].copy()
+        return (not c.super_name.is_empty() and self.is_below(c.super_name, up)) or c.interfaces.any(|x| self.is_below(x, up))
+    }
+
     /// The function for `name` and `desc` in `owner` or what it extends, in Java's order.
     pub fn find(self, owner: String, name: String, desc: String) -> LibFn? {
         var queue: List<String> = [owner.copy()]
@@ -572,8 +671,8 @@ impl Lib {
         while at < queue.len() {
             let class = queue[at].copy()
             at += 1
-            if let f = self.functions.find("{class}.{name}{desc}") {
-                return some(f.copy())
+            if let f = self.of_class(class, name, desc) {
+                return some(f)
             }
             if let i = self.by_name.get(class) {
                 let c = self.classes[i].copy()
@@ -621,6 +720,16 @@ impl Lib {
         }
         return none
     }
+}
+
+// The words of a text a module has, by what's before it there.
+fn words_in(module_text: String, before: String) -> String? {
+    let at = module_text.find(before) else return none
+    let rest = module_text[at + before.len()..]
+    let from = rest.find("\"") else return none
+    let inside = rest[from + 1..]
+    let end = inside.find("\"") else return none
+    return some(inside[..end].copy())
 }
 
 /// The class and the text in what a `//@` line has after ` = `.

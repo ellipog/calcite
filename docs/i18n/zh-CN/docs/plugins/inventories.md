@@ -301,6 +301,7 @@ pub fn open_bin(ctx: ServerCtx, src: Source) ! Text {
 | 调用 | 作用 |
 | --- | --- |
 | `menu_open`、`menu_close` | 在调用返回时打开菜单，以及关闭玩家打开着的菜单。铁砧、工作台等自行工作的菜单不需要对应任何对象，商人的菜单则使用 `offers`。 |
+| `menu_leave` | 关闭菜单但不通知客户端，客户端会一直显示到下一个菜单打开。鼠标指针保持原位。 |
 | `menu_info` | 玩家打开着的菜单。 |
 | `menu_set_title`、`menu_refresh` | 更改标题，以及将菜单内容重新发送给玩家。 |
 | `menu_property`、`menu_set_property` | 菜单显示的数值，例如铁砧的花费。 |
@@ -310,6 +311,7 @@ pub fn open_bin(ctx: ServerCtx, src: Source) ! Text {
 | `player_select_slot` | 让玩家手持快捷栏的另一个槽位。 |
 | `player_cooldown`、`player_set_cooldown` | 玩家还要多久才能再次使用某物品。 |
 | `item_upgrade` | 将旧版本游戏保存的物品转换为当前版本的格式。 |
+| `item_to_packet`、`item_from_packet` | 物品在发给客户端的数据包中的形式，供自己读写数据包的插件使用。 |
 | `tag_entries` | 标签中的内容，例如所有原木。 |
 
 以下事件在菜单或物品发生变化之前触发，处理函数可以阻止或更改它：

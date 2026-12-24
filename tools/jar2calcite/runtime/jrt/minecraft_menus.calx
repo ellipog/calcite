@@ -1,12 +1,14 @@
 module jrt.minecraft_menus
 
 import jrt.base.{NULL, Ref, Thrown}
-import jrt.classes.{ABSTRACT_CONTAINER_MENU, ILLEGAL_ARGUMENT_EXCEPTION, MINECRAFT_MENU_TYPE}
+import jrt.classes.{ABSTRACT_CONTAINER_MENU, INVENTORY_MENU, MINECRAFT_MENU_TYPE, NO_SUCH_FIELD_ERROR, PLAYER_ITEMS, UNSUPPORTED_OPERATION_EXCEPTION}
 import jrt.entries.{entry_key, find_entry}
+import jrt.enums_bukkit.{constant_name}
 import jrt.inventories.{menu_for}
-import jrt.menus.{type_of}
+import jrt.menus.{MADE, known_view, leave, tell_closed, type_of, view_now, view_of}
 import jrt.minecraft_handles.{OF, OPEN_MENU}
-import jrt.minecraft_packets.{Body, CLIENTBOUND_OPEN_SCREEN, fill}
+import jrt.minecraft_packets.{Body, fill}
+import jrt.packet_ids.{CLIENTBOUND_OPEN_SCREEN}
 import jrt.minecraft_text.{text_tag}
 import jrt.players.{uuid_of}
 import jrt.registries.{MENU_TYPES}
@@ -15,8 +17,22 @@ import jrt.vm.{Vm}
 
 // Minecraft's side of the menus players have open, and the packet that opens one on the client.
 
-const CLIENT_ID: usize = 0
-const SERVER_NUMBER: usize = 1
+/// The place of the view of a menu, or null until something needs it.
+pub const VIEW: usize = 1
+/// The places of its numbers: the client's for it, the server's, and whether it's let go of with nothing
+/// told to it.
+pub const CLIENT_ID: usize = 0
+pub const SERVER_NUMBER: usize = 1
+pub const SILENT: usize = 2
+
+/// What a menu that hasn't been open has for the server's number.
+pub const NEVER_OPEN: i64 = -1
+
+/// The place of a `ServerPlayer`'s own menu, their inventory's, or null until it's asked for.
+const OWN_MENU: usize = 5
+/// The last number they were given for a menu, and what the server's was then.
+const ASKED: usize = 0
+const SINCE: usize = 1
 
 /// The menu a player has open, the same object for as long as they do, or their own inventory's.
 //@ net/minecraft/server/level/ServerPlayer.containerMenu:Lnet/minecraft/world/inventory/AbstractContainerMenu;
@@ -30,11 +46,104 @@ pub fn container_menu(vm: mut Vm, this: Ref) -> Ref ! Thrown {
     if had != NULL and (open == none or vm.peek_l(had, SERVER_NUMBER) == number) {
         return had
     }
-    let made = vm.new_object(ABSTRACT_CONTAINER_MENU)
-    vm.put_r(made, OF, player)
-    vm.put_i(made, CLIENT_ID, id)
-    vm.put_l(made, SERVER_NUMBER, number)
+    if number == 0 {
+        let theirs = try inventory_menu(mut vm, this)
+        vm.put_r(this, OPEN_MENU, theirs)
+        return theirs
+    }
+    let view = known_view(mut vm, player, number)
+    var made = if view == NULL { NULL } else { vm.peek_r(view, MADE) }
+    if made == NULL {
+        made = vm.new_object(ABSTRACT_CONTAINER_MENU)
+        vm.put_r(made, OF, player)
+        vm.put_i(made, CLIENT_ID, id)
+        vm.put_l(made, SERVER_NUMBER, number)
+    }
     vm.put_r(this, OPEN_MENU, made)
+    return made
+}
+
+/// Their own inventory's, which they have open whenever nothing else is.
+//@ net/minecraft/server/level/ServerPlayer.inventoryMenu:Lnet/minecraft/world/inventory/InventoryMenu;
+pub fn inventory_menu(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let had = try vm.get_r(this, OWN_MENU)
+    if had != NULL {
+        return had
+    }
+    let player = vm.peek_r(this, OF)
+    let made = vm.new_object(INVENTORY_MENU)
+    vm.put_r(made, OF, player)
+    vm.put_r(this, OWN_MENU, made)
+    return made
+}
+
+/// Says which menu a player has open, which tells neither them nor the one they had. A menu a plugin made
+/// opens, unless its packet did that.
+//@ net/minecraft/server/level/ServerPlayer.containerMenu=:Lnet/minecraft/world/inventory/AbstractContainerMenu;
+pub fn set_container_menu(vm: mut Vm, this: Ref, menu: Ref) ! Thrown {
+    let player = try vm.get_r(this, OF)
+    let who = try uuid_of(vm, player)
+    let number = try vm.get_l(menu, SERVER_NUMBER)
+    let open = vm.host.bags.menu(who) else return
+    if number == open.number {
+        return
+    }
+    if number == 0 {
+        let view = view_now(mut vm, player, open)
+        let made = vm.peek_r(view, MADE)
+        if made != NULL {
+            vm.put_i(made, SILENT, 1)
+        }
+        leave(mut vm, view, who, open.number, false)
+        return
+    }
+    if let sets = vm.sets_menu {
+        if number == NEVER_OPEN and try sets(mut vm, menu) {
+            return
+        }
+    }
+    fail vm.raise(UNSUPPORTED_OPERATION_EXCEPTION, "Calcite can't have a player go back to a menu of Minecraft's that was open before")
+}
+
+/// Closes what a player has open, with no word to their client and no event for plugins.
+//@ net/minecraft/server/level/ServerPlayer.doCloseContainer()V
+pub fn close_quietly(vm: mut Vm, this: Ref) ! Thrown {
+    let player = try vm.get_r(this, OF)
+    let who = try uuid_of(vm, player)
+    let open = vm.host.bags.menu(who) else return
+    if open.number != 0 {
+        let view = view_now(mut vm, player, open)
+        leave(mut vm, view, who, open.number, false)
+    }
+}
+
+/// What a menu needs as it opens, its first items to the client among it, the server does by itself.
+//@ net/minecraft/server/level/ServerPlayer.initMenu(Lnet/minecraft/world/inventory/AbstractContainerMenu;)V
+pub fn init_menu(vm: Vm, this: Ref, menu: Ref) ! Thrown {
+    try vm.not_null(this)
+    try vm.not_null(menu)
+}
+
+/// The number for the next menu: 1 to 100, over and over. The server counts as it opens one, so a plugin
+/// that asks again before that has the one after.
+//@ net/minecraft/server/level/ServerPlayer.nextContainerCounter()I
+pub fn next_counter(vm: mut Vm, this: Ref) -> i32 ! Thrown {
+    let who = try uuid_of(vm, try vm.get_r(this, OF))
+    let asked = vm.peek_i(this, ASKED)
+    let since = vm.peek_i(this, SINCE)
+    let last = if let now = vm.host.bags.menu(who) { now.last_id } else { since }
+    let next = (if asked != 0 and since == last { asked } else { last }) % 100 + 1
+    vm.put_i(this, ASKED, next)
+    vm.put_i(this, SINCE, last)
+    return next
+}
+
+/// What a player carries.
+//@ net/minecraft/server/level/ServerPlayer.getInventory()Lnet/minecraft/world/entity/player/Inventory;
+pub fn items_of(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let player = try vm.get_r(this, OF)
+    let made = vm.new_object(PLAYER_ITEMS)
+    vm.put_r(made, OF, player)
     return made
 }
 
@@ -55,16 +164,43 @@ pub fn send_all(vm: mut Vm, this: Ref) ! Thrown {
     }
 }
 
-/// The type of menu that shows an inventory.
+// Plugins' events about them.
+
+/// Tells plugins that a player closes what they have open now, and leaves closing it to the caller.
+//@ org/bukkit/craftbukkit/event/CraftEventFactory.handleInventoryCloseEvent(Lnet/minecraft/world/entity/player/Player;)V
+pub fn tell_closing(vm: mut Vm, player: Ref) ! Thrown {
+    let craft = try vm.get_r(player, OF)
+    let view = try view_of(mut vm, craft)
+    tell_closed(mut vm, view, "UNKNOWN")
+}
+
+//@ org/bukkit/craftbukkit/event/CraftEventFactory.handleInventoryCloseEvent(Lnet/minecraft/world/entity/player/Player;Lorg/bukkit/event/inventory/InventoryCloseEvent$Reason;)V
+pub fn tell_closing_for(vm: mut Vm, player: Ref, reason: Ref) ! Thrown {
+    let name = try constant_name(vm, reason)
+    let craft = try vm.get_r(player, OF)
+    let view = try view_of(mut vm, craft)
+    tell_closed(mut vm, view, name)
+}
+
+// The types of menus.
+
+//@ net/minecraft/world/inventory/MenuType.*:Lnet/minecraft/world/inventory/MenuType;
+pub fn menu_type(vm: mut Vm, field: String) -> Ref ! Thrown {
+    let found = find_entry(mut vm, MINECRAFT_MENU_TYPE, MENU_TYPES, field.to_lower_root())
+    if found == NULL {
+        fail vm.raise(NO_SUCH_FIELD_ERROR, field)
+    }
+    return found
+}
+
+/// The type of menu that shows an inventory. A player's own shows as four rows, and one that no menu
+/// shows, as the crafting grid in a player's own, as three.
 //@ org/bukkit/craftbukkit/inventory/CraftContainer.getNotchInventoryType(Lorg/bukkit/inventory/Inventory;)Lnet/minecraft/world/inventory/MenuType;
 pub fn type_for_inventory(vm: mut Vm, inventory: Ref) -> Ref ! Thrown {
     try vm.not_null(inventory)
     let name = type_of(vm, inventory)
-    let id = menu_for(name, vm.peek_i(inventory, SIZE))
-    if id == "" {
-        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Can't open a {name} inventory!")
-    }
-    return find_entry(mut vm, MINECRAFT_MENU_TYPE, MENU_TYPES, String(id))
+    let id = if name == "PLAYER" { "minecraft:generic_9x4" } else { menu_for(name, vm.peek_i(inventory, SIZE)) }
+    return find_entry(mut vm, MINECRAFT_MENU_TYPE, MENU_TYPES, String(if id == "" { "minecraft:generic_9x3" } else { id }))
 }
 
 //@ net/minecraft/network/protocol/game/ClientboundOpenScreenPacket.<init>(ILnet/minecraft/world/inventory/MenuType;Lnet/minecraft/network/chat/Component;)V

@@ -1,0 +1,182 @@
+module jrt.disk_facts
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.classes.{FILE_TIME, ILLEGAL_ARGUMENT_EXCEPTION, LINUX_FILE_STORE, UNSUPPORTED_OPERATION_EXCEPTION}
+import jrt.disk.{is_in_zip}
+import jrt.file_trees.{time_to_millis, without_view}
+import jrt.files.{at_path, failed, file_path, host_path, path_text}
+import jrt.lists.{fixed_list}
+import jrt.outside.{FileError}
+import jrt.vm.{Vm}
+
+// What `File`, `Files` and `FileStore` say of the disk itself, setting when a file was changed, and what a plugin here
+// can't do with a file: give it away, and make links.
+
+// The room on a file's disk.
+
+const TOTAL: usize = 0
+const FREE: usize = 1
+const USABLE: usize = 2
+
+// One of the three for what's at a path, or 0 if nothing is, as `File` has it.
+fn room(vm: Vm, path: String, which: usize) -> i64 {
+    let its = vm.host.disk_space(host_path(vm, path)) else return 0
+    return match which {
+        TOTAL => its.0,
+        FREE => its.1,
+        _ => its.2,
+    }
+}
+
+//@ java/io/File.getTotalSpace()J
+pub fn file_total(vm: Vm, this: Ref) -> i64 ! Thrown {
+    return room(vm, try file_path(vm, this), TOTAL)
+}
+
+//@ java/io/File.getFreeSpace()J
+pub fn file_free(vm: Vm, this: Ref) -> i64 ! Thrown {
+    return room(vm, try file_path(vm, this), FREE)
+}
+
+//@ java/io/File.getUsableSpace()J
+pub fn file_usable(vm: Vm, this: Ref) -> i64 ! Thrown {
+    return room(vm, try file_path(vm, this), USABLE)
+}
+
+// `FileStore`. refs: a path on it, a String.
+
+fn new_store(vm: mut Vm, path: String) -> Ref {
+    let o = vm.new_object(LINUX_FILE_STORE)
+    let text = vm.new_text(path.copy())
+    vm.put_r(o, 0, text)
+    return o
+}
+
+//@ java/nio/file/Files.getFileStore(Ljava/nio/file/Path;)Ljava/nio/file/FileStore;
+pub fn store_of(vm: mut Vm, path: Ref) -> Ref ! Thrown {
+    let text = try path_text(vm, path)
+    if at_path(vm, text) == none {
+        fail failed(mut vm, text, FileError.Missing)
+    }
+    return new_store(mut vm, text)
+}
+
+//@ java/nio/file/FileSystem.getFileStores()Ljava/lang/Iterable;
+pub fn stores(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    let own_store = new_store(mut vm, "")
+    return try fixed_list(mut vm, [own_store])
+}
+
+//@ java/nio/file/FileStore.getTotalSpace()J
+pub fn store_total(vm: Vm, this: Ref) -> i64 ! Thrown {
+    return room(vm, try vm.text(try vm.get_r(this, 0)), TOTAL)
+}
+
+//@ java/nio/file/FileStore.getUnallocatedSpace()J
+pub fn store_free(vm: Vm, this: Ref) -> i64 ! Thrown {
+    return room(vm, try vm.text(try vm.get_r(this, 0)), FREE)
+}
+
+//@ java/nio/file/FileStore.getUsableSpace()J
+pub fn store_usable(vm: Vm, this: Ref) -> i64 ! Thrown {
+    return room(vm, try vm.text(try vm.get_r(this, 0)), USABLE)
+}
+
+//@ java/nio/file/FileStore.isReadOnly()Z
+pub fn store_read_only(vm: Vm, this: Ref) -> bool ! Thrown {
+    try vm.not_null(this)
+    return false
+}
+
+// When a file was changed.
+
+fn change_time(vm: mut Vm, path: String, millis: i64) ! FileError {
+    if is_in_zip(path) {
+        fail FileError.Denied("a file in a zip")
+    }
+    let at = host_path(vm, path)
+    try vm.host.set_modified(at, millis)
+}
+
+//@ java/io/File.setLastModified(J)Z
+pub fn set_last_modified(vm: mut Vm, this: Ref, time: i64) -> bool ! Thrown {
+    let path = try file_path(vm, this)
+    if time < 0 {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Negative time")
+    }
+    if let err(_) = change_time(mut vm, path, time) {
+        return false
+    }
+    return true
+}
+
+fn change_path_time(vm: mut Vm, path: Ref, time: Ref) ! Thrown {
+    let text = try path_text(vm, path)
+    let millis = try time_to_millis(vm, time)
+    if let err(e) = change_time(mut vm, text, millis) {
+        fail failed(mut vm, text, e)
+    }
+}
+
+//@ java/nio/file/Files.setLastModifiedTime(Ljava/nio/file/Path;Ljava/nio/file/attribute/FileTime;)Ljava/nio/file/Path;
+pub fn set_modified_time(vm: mut Vm, path: Ref, time: Ref) -> Ref ! Thrown {
+    try vm.not_null(time)
+    try change_path_time(mut vm, path, time)
+    return path
+}
+
+// Each time can be null, which leaves it as it is. A server's files keep no time of making or of reading.
+//@ java/nio/file/attribute/BasicFileAttributeView.setTimes(Ljava/nio/file/attribute/FileTime;Ljava/nio/file/attribute/FileTime;Ljava/nio/file/attribute/FileTime;)V
+pub fn set_times(vm: mut Vm, this: Ref, modified: Ref, _read: Ref, _made: Ref) ! Thrown {
+    let path = try vm.get_r(this, 0)
+    if modified != NULL {
+        try change_path_time(mut vm, path, modified)
+    }
+}
+
+//@ java/nio/file/Files.setAttribute(Ljava/nio/file/Path;Ljava/lang/String;Ljava/lang/Object;[Ljava/nio/file/LinkOption;)Ljava/nio/file/Path;
+pub fn set_attribute(vm: mut Vm, path: Ref, name: Ref, value: Ref, _options: Ref) -> Ref ! Thrown {
+    let asked = try vm.text(name)
+    let given = try without_view(mut vm, asked)
+    match given {
+        "lastModifiedTime" => {
+            try vm.not_null(value)
+            _ = try vm.cast(value, FILE_TIME)
+            try change_path_time(mut vm, path, value)
+        },
+        "lastAccessTime" | "creationTime" => fail cant(mut vm, "set when a file was made or read"),
+        _ => fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "'{given}' not recognized"),
+    }
+    return path
+}
+
+// What a plugin here can't do with a file. Its files are the server's, and a link could lead out of its folder.
+
+fn cant(vm: mut Vm, what: str) -> Thrown {
+    return vm.raise(UNSUPPORTED_OPERATION_EXCEPTION, "Calcite can't {what}")
+}
+
+//@ java/nio/file/Files.getOwner(Ljava/nio/file/Path;[Ljava/nio/file/LinkOption;)Ljava/nio/file/attribute/UserPrincipal;
+pub fn get_owner(vm: mut Vm, path: Ref, _options: Ref) -> Ref ! Thrown {
+    try vm.not_null(path)
+    fail cant(mut vm, "tell a plugin who owns a file")
+}
+
+//@ java/nio/file/Files.setOwner(Ljava/nio/file/Path;Ljava/nio/file/attribute/UserPrincipal;)Ljava/nio/file/Path;
+pub fn set_owner(vm: mut Vm, path: Ref, _owner: Ref) -> Ref ! Thrown {
+    try vm.not_null(path)
+    fail cant(mut vm, "let a plugin give a file to somebody else")
+}
+
+//@ java/nio/file/Files.createSymbolicLink(Ljava/nio/file/Path;Ljava/nio/file/Path;[Ljava/nio/file/attribute/FileAttribute;)Ljava/nio/file/Path;
+pub fn make_soft_link(vm: mut Vm, link: Ref, _to: Ref, _attributes: Ref) -> Ref ! Thrown {
+    try vm.not_null(link)
+    fail cant(mut vm, "let a plugin make links")
+}
+
+//@ java/nio/file/Files.createLink(Ljava/nio/file/Path;Ljava/nio/file/Path;)Ljava/nio/file/Path;
+pub fn make_hard_link(vm: mut Vm, link: Ref, _to: Ref) -> Ref ! Thrown {
+    try vm.not_null(link)
+    fail cant(mut vm, "let a plugin make links")
+}
