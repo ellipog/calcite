@@ -3009,7 +3009,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 
 ## advancement_done
 
-玩家已完成一项进度并获得奖励，接下来会通知所有人。只给予配方的进度也会触发此事件。
+玩家已完成一项进度，接下来会获得奖励，然后通知所有人。只给予配方的进度也会触发此事件。
 
 | ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
@@ -3019,7 +3019,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
 | `advancement` | `str` | 否 | 进度 ID。 |
-| `message` | `text` | 是 | 通知所有人的内容。不通知任何人时省略。 可选。 |
+| `message` | `text` | 是 | 通知所有人的内容。不公布该进度时省略。游戏规则 `show_advancement_messages` 关闭时也会提供，但不会通知任何人。 可选。 |
 
 ## advancement_criterion
 
