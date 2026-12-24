@@ -4242,13 +4242,14 @@ CALCITE_V1_IMPORT("inventory_set_virtual_interactive") int32_t calcite_v1_invent
  * the room the chunks the client's still to get leave, as soon as light has been through what
  * changed before the call, most often within a few ticks. It's a `level_chunk_with_light` with
  * what the chunk holds when it's sent, and reaches the plugin as a frame like any other. The
- * client keeps the chunk meanwhile, so what changes and moves in it is sent as before. A chunk
- * that's already waiting goes once. With 1,024 of them waiting, one more has every chunk the
- * client has sent, as `connection_resend` does. Nothing is sent for one the client doesn't have,
- * or one more than 33 from the player on either axis. Returns `bad_argument` for a chunk outside
- * the world, `denied` in `PRIORITY_OBSERVE` or if this plugin didn't claim the connection with
- * `connection_translate`, `wrong_phase` outside play and on `closed`, `accepted` and auth-provider
- * calls, and `stale_handle` for another connection. (ID 426)
+ * client keeps the chunk meanwhile, so what changes and moves in it is sent as before. Asked for
+ * again while it waits, a chunk goes at most twice, the last time with everything from before the
+ * last call. With 1,024 of them waiting, one more has every chunk the client has sent, as
+ * `connection_resend` does. Nothing is sent for one the client doesn't have, or one more than 33
+ * from the player on either axis. Returns `bad_argument` for a chunk outside the world, `denied`
+ * in `PRIORITY_OBSERVE` or if this plugin didn't claim the connection with `connection_translate`,
+ * `wrong_phase` outside play and on `closed`, `accepted` and auth-provider calls, and
+ * `stale_handle` for another connection. (ID 426)
  */
 CALCITE_V1_IMPORT("connection_resend_chunk") int32_t calcite_v1_connection_resend_chunk(uint64_t ctx, uint64_t connection, int32_t chunk_x, int32_t chunk_z);
 
