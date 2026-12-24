@@ -3393,9 +3393,9 @@ CALCITE_V1_IMPORT("menu_refresh") int32_t calcite_v1_menu_refresh(uint64_t ctx, 
  * 332)
  */
 CALCITE_V1_IMPORT("menu_property") int32_t calcite_v1_menu_property(uint64_t ctx, uint64_t player, int32_t property, int32_t* out);
-/* Changes one of those numbers. In a menu that keeps it, such as an anvil's cost, a lectern's page
- * or a crafter's slots, it counts. In another only the player sees it, until the server next sends
- * its own. (ID 333)
+/* Changes one of those numbers. In a menu that keeps it, such as an anvil's cost, a lectern's
+ * page, a beacon's effects or a crafter's slots, it counts. In another only the player sees it,
+ * until the server next sends its own. (ID 333)
  */
 CALCITE_V1_IMPORT("menu_set_property") int32_t calcite_v1_menu_set_property(uint64_t ctx, uint64_t player, int32_t property, int32_t value);
 /* Has a player hold another slot of their hotbar. (ID 334) */
@@ -3478,7 +3478,8 @@ CALCITE_V1_IMPORT("world_entities") int32_t calcite_v1_world_entities(uint64_t c
  */
 CALCITE_V1_IMPORT("entity_act") int32_t calcite_v1_entity_act(uint64_t ctx, uint64_t entity, const uint8_t* act_ptr, size_t act_len, const uint8_t* with_ptr, size_t with_len, uint8_t* out_ptr, size_t out_cap);
 /* Does something in a world at once, as `entity_act` does to an entity: `explode`, and `get_ray`,
- * `get_near` and `get_saved`, which only look. The entities guide lists what each needs. (ID 354)
+ * `get_near`, `get_burn` and `get_saved`, which only look. The entities guide lists what each
+ * needs. (ID 354)
  */
 CALCITE_V1_IMPORT("world_act") int32_t calcite_v1_world_act(uint64_t ctx, uint64_t world, const uint8_t* act_ptr, size_t act_len, const uint8_t* with_ptr, size_t with_len, uint8_t* out_ptr, size_t out_cap);
 /* Every block with its states and their properties, to read once: with it a plugin can work with
