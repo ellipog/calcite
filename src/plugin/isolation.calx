@@ -2249,7 +2249,7 @@ impl Guard {
         // A service or layer that ran out of what its caller had left, not its own fuel, isn't
         // at fault (CAL-1760, CAL-1800).
         if capped and stopped_at == -1 and fuel_stop and not late_fuel and not replay_late_fuel {
-            var stopped = self.stopped_outer(budget, ns)
+            var stopped = self.stopped_outer(budget, ns, some(start), clock_ns(cpu_clock).saturating_sub(cpu_before))
             stopped.ran = true
             stopped.wall = wall
             return stopped
@@ -2301,13 +2301,19 @@ impl Guard {
 
     /// Counts a service call that ran `ns` nanoseconds and stopped on the cap its caller's
     /// time set, below its own budget: no fault, no status (CAL-1760). A `mob_ai` layer's, on
-    /// `budget` `Budget.Tick`, is spent from its tick all the same (CAL-1800).
-    pub fn stopped_outer(mut self, budget: Budget, ns: u64, clocked: Clocked = Clocked()) -> Outcome {
+    /// `budget` `Budget.Tick`, is charged to its tick all the same (CAL-1800), as `settle` charges a
+    /// call that `begin_call` began at `start`, but not what held it up, which would make its next call
+    /// the one at fault.
+    pub fn stopped_outer(mut self, budget: Budget, ns: u64, start: Stamp?, excluded_cpu: u64, clocked: Clocked = Clocked()) -> Outcome {
         self.last_clock = clocked
         self.calls += 1
         self.busy_ns += ns
         self.busy_micros += ns / 1000
-        if budget == Budget.Tick { self.tick.spent_ns += ns }
+        if budget == Budget.Tick {
+            let wall = self.tick.wall_ns
+            _ = self.charged_ns(budget, 0, ns, start, excluded_cpu)
+            self.tick.wall_ns = wall
+        }
         return Outcome { status: none, fault: none, micros: ns / 1000, nanos: ns, outer: true }
     }
 
@@ -3132,6 +3138,34 @@ fn the_watchdog_and_the_verdict_count_a_shared_budget_alike() {
         assert(clock_ns(at + 8) - second.cpu < room)
         assert(g.settle(String("net"), budget, true, 10, some(0), none, 9500000, some(second)).fault == none)
         assert(g.left_ns(budget) == 600000)
+    }
+}
+
+// A layer that stopped on what its caller had left has had its time of the tick, which the calls after
+// it are held to and the tick's total keeps (CAL-2895).
+@test
+fn a_stopped_layers_time_stays_in_its_tick() {
+    var cells: [u64; 2] = [1000000000, 5000000]
+    var last: [u64; 2] = [0, 0]
+    let at = unsafe { u64(cells.as_mut_ptr().addr()) }
+    let mark = unsafe { u64(last.as_mut_ptr().addr()) }
+    var g = Guard.new(String("layered"), Budgets {}, 5, 60, native: false)!
+    g.defer_report = true
+    unsafe { g.use_call_clock(CallClock.set_at(at).marked(mark)) }
+    set_clock(mark, 0)
+    // 4 ms of work in a layer that's stopped, which the machine held up for longer than a call may be.
+    let layer = g.begin_call(Budget.Tick)
+    set_clock(at, clock_ns(at) + 62000000)
+    set_clock(at + 8, clock_ns(at + 8) + 4000000)
+    assert(g.stopped_outer(Budget.Tick, 62000000, some(layer), 0).outer)
+    assert(g.left_ns(Budget.Tick) == 6000000, "{g.left_ns(Budget.Tick)} ns left after the stop")
+    // Then 5 ms in a call of its own, which isn't at fault for that, and 2 in one that's over.
+    for (ms, left, over) in [(5u64, 1000000u64, false), (2u64, 0u64, true)] {
+        let start = g.begin_call(Budget.Tick)
+        set_clock(at, clock_ns(at) + ms * 1000000)
+        set_clock(at + 8, clock_ns(at + 8) + ms * 1000000)
+        let fault = g.settle(String("task"), Budget.Tick, true, 6, some(0), none, ms * 1000000, some(start)).fault
+        assert((fault != none) == over and g.left_ns(Budget.Tick) == left, "{ms} ms more: {g.left_ns(Budget.Tick)} ns left, {fault}")
     }
 }
 
