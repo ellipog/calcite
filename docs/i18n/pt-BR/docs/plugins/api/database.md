@@ -62,7 +62,7 @@ int32_t calcite_v1_database_run(uint64_t ctx, uint32_t database, const uint8_t* 
 | --- | --- | --- |
 | `database` | `u32` | O banco de dados. |
 | `sql` | `bytes` | As instruções, em UTF-8. |
-| `later` | `bool` | Se pode continuar fora do tick quando demora, como um commit que espera pelo disco. A resposta então tem o indicador 4 e um número (`u32`) para `database_result`, e as outras chamadas ao banco esperam por ela. |
+| `later` | `bool` | Se pode continuar fora do tick quando demora, como um commit que espera pelo disco. A resposta então tem o indicador 4 e um número (`u32`) para `database_result`, e as outras chamadas ao banco esperam por ela. A chamada de um plugin nativo nunca faz isso. |
 
 Resultado: `bytes`. Uma resposta com quantos bytes do texto estão prontos (`u32`), até a instrução que falhou, se alguma falhou.
 
@@ -103,7 +103,7 @@ int32_t calcite_v1_database_step(uint64_t ctx, uint32_t statement, uint32_t star
 | `start` | `bool` | Se ela começa de novo, com os valores de `values`. Senão, continua de onde parou. |
 | `values` | `bytes` | Um valor para cada parâmetro: um byte que diz o que é e depois o valor. 0 é null, 1 um inteiro (`i64`), 2 um número com decimais (`f64`), e 3 um texto e 4 um blob, cada um com o tamanho (`u32`) antes. |
 | `most` | `u32` | Ela para depois da linha que faz passar desta quantidade de bytes, então 0 é uma linha. |
-| `later` | `bool` | Se pode continuar fora do tick quando demora, como um commit que espera pelo disco. A resposta então tem o indicador 4 e um número (`u32`) para `database_result`, e as outras chamadas ao banco esperam por ela. |
+| `later` | `bool` | Se pode continuar fora do tick quando demora, como um commit que espera pelo disco. A resposta então tem o indicador 4 e um número (`u32`) para `database_result`, e as outras chamadas ao banco esperam por ela. A chamada de um plugin nativo nunca faz isso. |
 
 Resultado: `bytes`. Uma resposta com quantas colunas as linhas têm e quantas linhas há (`u32` cada), depois os valores de cada linha, como em `values`. Um número com decimais tem depois dele o texto que o SQLite lhe dá, com o tamanho (`u32`) antes.
 
