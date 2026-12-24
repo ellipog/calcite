@@ -184,6 +184,7 @@ En plugin ber om rettigheter i `plugin.toml`. Som standard får den alle, unntat
 | `whole_world` | 28 | nei | Nå alle spillere, blokker og entiteter på serveren fra alle kall. Hendelsene, kommandoene, oppgavene, meldingene og de asynkrone resultatene til pluginen kjører i `server`-konteksten, på én tråd mens ingen region ticker. |
 | `hold_tick` | 30 | nei | Bruke opptil 5 sekunder på en tick, slik kode skrevet for Paper kan, der en annen plugin ville blitt stoppet ved tickbudsjettet sitt. Serveren venter på den, og loggen sier fra når det skjedde. Med `require-trusted-plugins=true` må driftsansvarlig gi rettigheten, eller pluginen må være klarert. |
 | `data_folder` | 29 | nei | Lese og skrive mappen `data_folder` navngir i `plugin.toml`, `plugins/<data_folder>/`, med kall som svarer med én gang. Med `require-trusted-plugins=true` må driftsansvarlig gi rettigheten, eller pluginen må være klarert. |
+| `tcp_listen` | 31 | nei | Åpne TCP-porter og ta imot tilkoblingene som kommer, på det `listen` i `plugins/capabilities.toml` tillater. Med `require-trusted-plugins=true` må rettigheten gis eksplisitt, også til klarerte plugins. |
 
 ### Importer etter rettighet {#imports-by-capability}
 
@@ -220,6 +221,7 @@ Hvis `plugin.wasm` importerer en av disse `calcite_v1`-funksjonene, må pluginen
 | `whole_world` | `argument_look` |
 | `hold_tick` | `async_wait` |
 | `data_folder` | `data_folder_read`, `data_folder_write`, `data_folder_append`, `data_folder_stat`, `data_folder_list`, `data_folder_make`, `data_folder_remove`, `data_folder_rename`, `database_open`, `database_close`, `database_run`, `database_prepare`, `database_step`, `database_reset`, `database_set`, `database_columns`, `database_copy`, `database_result`, `data_folder_space`, `data_folder_set_modified` |
+| `tcp_listen` | `async_tcp_listen` |
 
 ## Eksporter {#exports}
 

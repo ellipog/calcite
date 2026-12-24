@@ -20,7 +20,7 @@ capabilities = ["files", "net_http"]
 
 Por padrão (`require-trusted-plugins=false`), qualquer capacidade conhecida listada em `plugin.toml` é concedida, a menos que esteja em `deny` em `plugins/capabilities.toml`. Quando um plugin recebe automaticamente capacidades elevadas (fora das 9 básicas e sem concessão explícita), o Calcite registra essas capacidades na inicialização.
 
-Defina `require-trusted-plugins=true` em `calcite.properties` para o modo estrito. No modo estrito, 9 das 31 capacidades são concedidas só por pedir e as outras 22 exigem que o operador as conceda em `plugins/capabilities.toml`, onde `deny` revoga uma capacidade:
+Defina `require-trusted-plugins=true` em `calcite.properties` para o modo estrito. No modo estrito, 9 das 32 capacidades são concedidas só por pedir e as outras 23 exigem que o operador as conceda em `plugins/capabilities.toml`, onde `deny` revoga uma capacidade:
 
 ```toml
 [plugins.notes]
@@ -28,9 +28,23 @@ grant = ["net_http"]
 deny = ["files"]
 ```
 
-No modo estrito, um plugin cujo ID está em `trusted-plugins` recebe todas as capacidades que pede, exceto `session_op`, `action_audit`, `udp_listen`, `mine_from_origin`, `mining_observer`, `visibility_control`, `mine_as_player` e `protect_mining`, que continuam exigindo `grant`. Essas concessões não isolam o código nativo. A [referência](../../../../../docs/plugins/api/README.md#capabilities) indica quais capacidades são concedidas por pedir.
+No modo estrito, um plugin cujo ID está em `trusted-plugins` recebe todas as capacidades que pede, exceto `session_op`, `action_audit`, `udp_listen`, `tcp_listen`, `mine_from_origin`, `mining_observer`, `visibility_control`, `mine_as_player` e `protect_mining`, que continuam exigindo `grant`. Essas concessões não isolam o código nativo. A [referência](../../../../../docs/plugins/api/README.md#capabilities) indica quais capacidades são concedidas por pedir.
 
 Um plugin que pede uma capacidade que não recebe carrega mesmo assim. O console cita o que não foi concedido, `has_capability` retorna false para isso, e cada função que precisa disso retorna `missing_capability`. Uma [recarga](reloading.md) cuja nova versão receberia outras capacidades é recusada, então a mudança exige reiniciar.
+
+### Quais portas um plugin pode abrir {#which-ports-a-plugin-may-open}
+
+Um plugin com `tcp_listen` pode abrir portas TCP a partir da 1024, para uma página web ou uma API própria. O console cita cada porta que ele abre, em qual endereço, e se outras máquinas conseguem acessá-la. `listen` em `plugins/capabilities.toml` limita o plugin às portas que você indicar:
+
+```toml
+[plugins.map]
+grant = ["tcp_listen"]
+listen = ["127.0.0.1:8100"]
+```
+
+Cada entrada é um endereço e uma porta. `127.0.0.1:8100` só deixa programas da mesma máquina se conectarem. `*:8100` abre a porta em todos os endereços, e então outras máquinas podem acessá-la, a menos que um firewall impeça. `listen = []` não permite nenhuma porta. Uma porta abaixo de 1024 sempre precisa estar na lista.
+
+`listen` não concede a capacidade: com `require-trusted-plugins=true` o plugin também precisa de `tcp_listen` em `grant`. Quando um plugin pede uma porta que não pode abrir, a chamada falha com `denied`, e o console diz o que adicionar para permitir.
 
 ## Orçamentos {#budgets}
 

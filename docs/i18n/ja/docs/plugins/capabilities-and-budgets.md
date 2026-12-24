@@ -20,7 +20,7 @@ capabilities = ["files", "net_http"]
 
 デフォルト（`require-trusted-plugins=false`）では、`plugin.toml` に記載された既知の権限は `plugins/capabilities.toml` の `deny` に含まれない限り付与されます。基本 9 権限以外の昇格権限が自動で付与された場合、Calcite は起動時のログにそれらを記録します。
 
-厳格モードにするには `calcite.properties` で `require-trusted-plugins=true` を設定します。厳格モードでは 31 個の権限のうち 9 個が要求で付与され、残り 22 個は `plugins/capabilities.toml` で管理者が付与する必要があります。`deny` で権限を取り消せます。
+厳格モードにするには `calcite.properties` で `require-trusted-plugins=true` を設定します。厳格モードでは 32 個の権限のうち 9 個が要求で付与され、残り 23 個は `plugins/capabilities.toml` で管理者が付与する必要があります。`deny` で権限を取り消せます。
 
 ```toml
 [plugins.notes]
@@ -28,9 +28,23 @@ grant = ["net_http"]
 deny = ["files"]
 ```
 
-厳格モードでは、ID が `trusted-plugins` にあるプラグインに、要求した権限のうち `session_op`、`action_audit`、`udp_listen`、`mine_from_origin`、`mining_observer`、`visibility_control`、`mine_as_player` と `protect_mining` 以外がすべて付与されます。これら 8 つは引き続き `grant` が必要です。権限の付与はネイティブコードをサンドボックスに隔離するものではありません。どの権限が要求すれば付与されるかは[リファレンス](../../../../../docs/plugins/api/README.md#capabilities)に載っています。
+厳格モードでは、ID が `trusted-plugins` にあるプラグインに、要求した権限のうち `session_op`、`action_audit`、`udp_listen`、`tcp_listen`、`mine_from_origin`、`mining_observer`、`visibility_control`、`mine_as_player` と `protect_mining` 以外がすべて付与されます。これら 9 つは引き続き `grant` が必要です。権限の付与はネイティブコードをサンドボックスに隔離するものではありません。どの権限が要求すれば付与されるかは[リファレンス](../../../../../docs/plugins/api/README.md#capabilities)に載っています。
 
 付与されない権限を要求したプラグインも読み込まれます。付与されなかった権限はコンソールに表示され、`has_capability` はそれに対して false を返し、それを必要とする関数はどれも `missing_capability` を返します。新しいバージョンに別の権限が付与されることになる[リロード](reloading.md)は拒否されるので、その変更には再起動が必要です。
+
+### プラグインが開けるポート {#which-ports-a-plugin-may-open}
+
+`tcp_listen` を持つプラグインは、独自のウェブページや API のために 1024 以上の TCP ポートを開けます。コンソールには、開いたポート、そのアドレス、ほかのマシンから接続できるかどうかが表示されます。`plugins/capabilities.toml` の `listen` で、プラグインが開けるポートを指定したものに限れます。
+
+```toml
+[plugins.map]
+grant = ["tcp_listen"]
+listen = ["127.0.0.1:8100"]
+```
+
+各項目はアドレスとポートです。`127.0.0.1:8100` に接続できるのは同じマシンのプログラムだけです。`*:8100` はすべてのアドレスでポートを開き、ファイアウォールで止めないかぎり、ほかのマシンからも接続できます。`listen = []` はどのポートも許可しません。1024 未満のポートは必ず一覧に書く必要があります。
+
+`listen` は権限を付与しません。`require-trusted-plugins=true` の場合は、`grant` にも `tcp_listen` が必要です。許可されていないポートをプラグインが要求すると、呼び出しは `denied` で失敗し、許可するために何を追加すればよいかがコンソールに表示されます。
 
 ## 予算 {#budgets}
 
