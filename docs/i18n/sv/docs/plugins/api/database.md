@@ -62,7 +62,7 @@ int32_t calcite_v1_database_run(uint64_t ctx, uint32_t database, const uint8_t* 
 | --- | --- | --- |
 | `database` | `u32` | Databasen. |
 | `sql` | `bytes` | Satserna, i UTF-8. |
-| `later` | `bool` | Om det får fortsätta utanför ticken där det tar lång tid, så som en commit som väntar på disken gör. Svaret har då flagga 4 och ett nummer (`u32`) till `database_result`, och andra anrop på databasen väntar på det. |
+| `later` | `bool` | Om det får fortsätta utanför ticken där det tar lång tid, så som en commit som väntar på disken gör. Svaret har då flagga 4 och ett nummer (`u32`) till `database_result`, och andra anrop på databasen väntar på det. Ett anrop från en native plugin gör det aldrig. |
 
 Resultat: `bytes`. Ett svar med hur många byte av texten som är klara (`u32`), fram till satsen som misslyckades om någon gjorde det.
 
@@ -103,7 +103,7 @@ int32_t calcite_v1_database_step(uint64_t ctx, uint32_t statement, uint32_t star
 | `start` | `bool` | Om den börjar om, med värdena i `values`. Annars fortsätter den där den stannade. |
 | `values` | `bytes` | Ett värde för varje parameter: en byte för vad det är, och sedan värdet. 0 är null, 1 ett heltal (`i64`), 2 ett decimaltal (`f64`), och 3 en text och 4 en blob, var och en med längden (`u32`) först. |
 | `most` | `u32` | Den stannar efter raden som tar dem över så många byte, så 0 är en rad. |
-| `later` | `bool` | Om det får fortsätta utanför ticken där det tar lång tid, så som en commit som väntar på disken gör. Svaret har då flagga 4 och ett nummer (`u32`) till `database_result`, och andra anrop på databasen väntar på det. |
+| `later` | `bool` | Om det får fortsätta utanför ticken där det tar lång tid, så som en commit som väntar på disken gör. Svaret har då flagga 4 och ett nummer (`u32`) till `database_result`, och andra anrop på databasen väntar på det. Ett anrop från en native plugin gör det aldrig. |
 
 Resultat: `bytes`. Ett svar med hur många kolumner raderna har och hur många rader det är (`u32` var), och sedan värdena i varje rad, som i `values`. Ett decimaltal har SQLites text för det efter sig, med längden (`u32`) först.
 
