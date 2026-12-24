@@ -1,0 +1,161 @@
+/// A plugin is asked at each pass of an area effect cloud whom it doses, and the cloud is only the less for those
+/// it leaves in the list (CAL-2835), as a running Paper 26.4.1 had it.
+module test.plugin_java_clouds
+
+import std.fs.{make_dir_all, remove_dir_all, temp_dir, write}
+import std.path.{join}
+import test.support.java_lines.{plugin_jar}
+import test.support.java_server.{Server, convert}
+import test.support.plugin_compiler.{has_wasm_ld, test_calx}
+
+const PLUGIN: str = #"
+field String cloudy
+on AreaEffectCloudApplyEvent
+  AreaEffectCloud c = e.getEntity()
+  List names = new ArrayList()
+  for LivingEntity x : e.getAffectedEntities()
+    names.add(x.getName())
+  end
+  log "applies", c.getTicksLived(), names, c.getRadius(), c.getDuration()
+  if cloudy.equals("cancel")
+    e.setCancelled(true)
+  end
+  if cloudy.equals("empty")
+    e.getAffectedEntities().clear()
+  end
+  if cloudy.equals("less")
+    e.getAffectedEntities().remove(0)
+  end
+  if cloudy.equals("more")
+    Entity far = Bukkit.getEntity(UUID.fromString("00000000-0000-0000-0000-00000000000f"))
+    e.getAffectedEntities().add(far as LivingEntity)
+  end
+command plain
+  cloudy = "plain"
+command cancel
+  cloudy = "cancel"
+command empty
+  cloudy = "empty"
+command less
+  cloudy = "less"
+command more
+  cloudy = "more"
+command look
+  for Entity x : (Bukkit.getWorlds().get(0) as World).getEntities()
+    if AreaEffectCloud.class.isInstance(x)
+      AreaEffectCloud c = x as AreaEffectCloud
+      log "cloud", c.getRadius(), c.getDuration()
+    end
+    if Cow.class.isInstance(x)
+      Cow l = x as Cow
+      log l.getName(), l.hasPotionEffect(PotionEffectType.SPEED)
+    end
+  end
+command clean
+  for Entity x : (Bukkit.getWorlds().get(0) as World).getEntities()
+    if Player.class.isInstance(x)
+      x.getName()
+    else
+      x.remove()
+    end
+  end
+"#
+
+const COWS: str = "near 8.5 8.5 1;next 9.5 8.5 2;corner 11.0 11.0 3;far 12.5 2.5 15"
+const SPEED: str = "potion_contents:\{potion:'minecraft:swiftness'\}"
+const USES: str = "RadiusOnUse:-0.25f,DurationOnUse:-4,ReapplicationDelay:12"
+
+// What's logged over 27 ticks of a cloud with `data` among the cows `cows`, as the plugin is told to do `what`, and
+// how all of them are then.
+fn passes(s: mut Server, what: str, cows: str, data: String) -> List<String> {
+    s.rig.console(String(what))
+    for cow in cows.split(";") {
+        let p = cow.split(" ")
+        if p.len() < 4 { continue }
+        s.rig.console("summon cow {p[1]} 100 {p[2]} \{NoAI:1b,CustomName:'{p[0]}',UUID:[I;0,0,0,{p[3]}]\}")
+    }
+    s.listen()
+    s.log.clear()
+    s.rig.console("summon area_effect_cloud 8.5 100 8.5 \{Radius:3f,Duration:60,WaitTime:0,{data}\}")
+    s.rig.tick_n(27)
+    s.listen()
+    var out = said(s)
+    s.log.clear()
+    s.rig.console("look")
+    s.rig.tick_n(1)
+    s.listen()
+    var those = said(s)
+    those.sort()
+    out.extend(those)
+    s.rig.console("clean")
+    s.rig.tick_n(2)
+    return out
+}
+
+fn said(s: Server) -> List<String> {
+    return s.log.filter(|l| l.starts_with("[clouds] ")).map(|l| l.trim_prefix("[clouds] ").copy())
+}
+
+pub fn main() {
+    let calx = test_calx() ?? String()
+    if calx.is_empty() or not has_wasm_ld() {
+        println("ok")
+        return
+    }
+    let dir = temp_dir()!
+    let plugins = join(dir.copy(), "plugins")
+    make_dir_all(plugins)!
+    let jar = join(dir.copy(), "Clouds.jar")
+    write(jar, plugin_jar("Clouds", PLUGIN))!
+    let told = convert(calx, [jar], join(plugins, "clouds.calcite"))
+    assert(not told.contains("aren't there") and not told.contains("never tells it"), told)
+    var s = Server.start(dir.copy(), 1)
+    let ann = s.join("Ann")
+    let ready: List<str> = ["gamerule spawn_mobs false", "gamemode creative Ann", "tp Ann 24 100 24", "fill 0 99 0 26 99 26 stone", "fill 0 100 0 26 106 26 air"]
+    for line in ready { s.rig.console(line) }
+    s.rig.tick_n(2)
+    s.rig.accept_pending(ann)
+    s.rig.tick_n(2)
+
+    let uses = "{USES},{SPEED}"
+    let plain = passes(mut s, "plain", COWS, uses.copy())
+    let was: List<String> = ["applies 5 [near, next] 3.0 60", "applies 10 [] 2.5 52", "applies 15 [] 2.5 52", "applies 20 [near, next] 2.5 52", "applies 25 [] 2.0 44", "cloud 2.0 44", "corner false", "far false", "near true", "next true"]
+    s.want(plain == was, "a plain cloud: {plain}")
+
+    let spared: List<String> = ["applies 5 [near, next] 3.0 60", "applies 10 [near, next] 3.0 60", "applies 15 [near, next] 3.0 60", "applies 20 [near, next] 3.0 60", "applies 25 [near, next] 3.0 60", "cloud 3.0 60", "corner false", "far false", "near false", "next false"]
+    for what in ["cancel", "empty"] {
+        let none_dosed = passes(mut s, what, COWS, uses.copy())
+        s.want(none_dosed == spared, "with the word {what}: {none_dosed}")
+    }
+
+    let less = passes(mut s, "less", COWS, uses.copy())
+    let one: List<String> = ["applies 5 [near, next] 3.0 60", "applies 10 [near] 2.75 56", "applies 15 [near] 2.75 56", "applies 20 [near, next] 2.75 56", "applies 25 [near] 2.5 52", "cloud 2.5 52", "corner false", "far false", "near false", "next true"]
+    s.want(less == one, "with one taken out: {less}")
+
+    let more = passes(mut s, "more", COWS, uses.copy())
+    let three: List<String> = ["applies 5 [near, next] 3.0 60", "applies 10 [] 2.25 48", "applies 15 [] 2.0 44", "applies 20 [near, next] 1.75 40", "applies 25 [] 1.0 28", "cloud 0.75 24", "corner false", "far true", "near true", "next true"]
+    s.want(more == three, "with one put in: {more}")
+
+    let alone = passes(mut s, "plain", "", uses.copy())
+    s.want(alone == [String("cloud 3.0 60")], "with nobody near: {alone}")
+    let corner = passes(mut s, "plain", "corner 11.0 11.0 3", uses.copy())
+    let nobody: List<String> = ["applies 5 [] 3.0 60", "applies 10 [] 3.0 60", "applies 15 [] 3.0 60", "applies 20 [] 3.0 60", "applies 25 [] 3.0 60", "cloud 3.0 60"]
+    var in_corner = nobody.copy()
+    in_corner.push(String("corner false"))
+    s.want(corner == in_corner, "with one in its corner: {corner}")
+    s.rig.console("summon armor_stand 8.5 100 8.5")
+    let stand = passes(mut s, "plain", "", uses.copy())
+    s.want(stand == nobody, "with an armor stand: {stand}")
+
+    let used_up = passes(mut s, "plain", COWS, "RadiusOnUse:-2.8f,ReapplicationDelay:12,{SPEED}")
+    let gone: List<String> = ["applies 5 [near] 3.0 60", "corner false", "far false", "near true", "next false"]
+    s.want(used_up == gone, "one that's used up at once: {used_up}")
+    let kept = passes(mut s, "cancel", COWS, "RadiusOnUse:-2.8f,ReapplicationDelay:12,{SPEED}")
+    s.want(kept.len() == 10 and kept[4] == "applies 25 [near] 3.0 60" and kept[5] == "cloud 3.0 60", "one that's kept by a cancel: {kept}")
+    let bare = passes(mut s, "plain", COWS, String("RadiusOnUse:-0.25f,ReapplicationDelay:12"))
+    s.want(bare.len() == 5 and bare[0] == "cloud 3.0 60", "one without effects: {bare}")
+    s.stop()
+    s.all_well()
+    remove_dir_all(dir)!
+    println("ok")
+}

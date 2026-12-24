@@ -2302,7 +2302,7 @@ Ett moln av effekter, till exempel från en dröjande brygd, ska just ge dem til
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |
 | `entity` | [`handle:entity`](README.md#handles) | nej | Molnet. |
-| `targets` | [`list:handle:entity`](README.md#handles) | ja | De som får effekterna. En hanterare kan ta bort några och lägga till andra i samma värld. |
+| `targets` | [`list:handle:entity`](README.md#handles) | ja | De som får effekterna. En hanterare kan ta bort några och lägga till andra i samma värld. Tom när ingen av dem som är i den får dem. |
 
 ## entity_moved
 

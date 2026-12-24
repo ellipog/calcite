@@ -2302,7 +2302,7 @@ Una nube de efectos, como la de una poción persistente, está a punto de dárse
 | Campo | Tipo | Mutable | Descripción |
 | --- | --- | --- | --- |
 | `entity` | [`handle:entity`](README.md#handles) | no | La nube. |
-| `targets` | [`list:handle:entity`](README.md#handles) | sí | Quienes reciben sus efectos. Un manejador puede quitar algunos y añadir otros del mismo mundo. |
+| `targets` | [`list:handle:entity`](README.md#handles) | sí | Quienes reciben sus efectos. Un manejador puede quitar algunos y añadir otros del mismo mundo. Vacía si ninguno de los que están dentro los recibe. |
 
 ## entity_moved
 

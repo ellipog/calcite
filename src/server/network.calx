@@ -354,7 +354,7 @@ import world.brain.{BrainTable, MEMORY_ATTACK_TARGET, MEMORY_BREEZE_JUMP_TARGET,
 import world.collision.{Aabb, CollisionBlocks, CollisionStates, EntityCollision, counted_ground, eyes_at, scaled_eye_height, scaled_pose_size}
 import world.push_ups.{lift_by, shape_bounds}
 import world.entities.{AreaEffect, FallShare, AreaPlayer, AreaTargets, NearTnt, Blasted, Blow, BOATS, PROPS, worn_masks, GhastSync, body_looted, snapshot_looted, stand_asked, CARTS, HANGING, Hit, Impact, Redirect, Related, Entities, EntityMail, ShooterEffect, RideEvent, forced_turn, FreeChicken, Picking, NO_CONTROLS, PearlOwner, PortalDue, Reached, RiderTaken, MobAttack, Stabber, Steered, ThrownPicked, Unseat, mob_asked, tag_change}
-import world.body.{BLOCKS_SOURCE, Body, BodyFacts, EntitySound, HORSE_TYPES, HOSTILE_SOURCE, NEUTRAL_SOURCE, PLAYERS_SOURCE, TAMABLE_TYPES, UNSEEN, among, across_enough, angles_set, bool_or, death_loot_table_problem, entity_base_problems, FieldErrors, insecure_uuid, int_or, living_base_problems, load_problems, loaded_angles, loaded_motion, player_problems, uuid_problem, on_pos_of, push_between, rotated_delta, saved_unseen, short_or, splash_draws, stood_on_at, support_of, BarLook}
+import world.body.{BLOCKS_SOURCE, FIRE_SHOWS, FREEZE_LOCK, MOST_AIR, fire_hidden, player_said, save_player_said, Body, BodyFacts, EntitySound, HORSE_TYPES, HOSTILE_SOURCE, NEUTRAL_SOURCE, PLAYERS_SOURCE, TAMABLE_TYPES, UNSEEN, among, across_enough, angles_set, bool_or, death_loot_table_problem, entity_base_problems, FieldErrors, insecure_uuid, int_or, living_base_problems, load_problems, loaded_angles, loaded_motion, player_problems, uuid_problem, on_pos_of, push_between, rotated_delta, saved_unseen, short_or, splash_draws, stood_on_at, support_of, BarLook}
 import world.uuids.{uuid_of, uuid_tag, whole_uuid}
 import world.conduit.{conduit_ambient}
 import world.potent_sulfur.{SULFUR_LAUNCH, geyser_state_passable}
@@ -6322,10 +6322,11 @@ struct Player {
     // their last own tick began, `Player.tick`, so a move their client makes after their game
     // mode changes and before their next tick goes as their mode was (CAL-804).
     no_physics: bool = false
-    /// What plugins hold as it is (CAL-2835): how frozen they are, and their pose; and how many
+    /// What plugins hold as it is (CAL-2835): how frozen they are, how much air they have at most, and their pose; and how many
     /// chunks off they're sent at most, and how far from them the world ticks, 0 for as many as the
     /// server has it.
     freeze_held: bool = false
+    most_air: i32 = 300
     pose_held: bool = false
     view_limit: i32 = 0
     simulation_chosen: i32 = 0
@@ -10625,7 +10626,7 @@ fn player_worn(con: Connection) -> Worn {
 }
 
 // What a plugin may change of a player's data that's kept as they were saved with it (CAL-2835).
-const PLAYER_KEPT: [str; 6] = ["CustomName", "CustomNameVisible", "Glowing", "HasVisualFire", "Tags", "data"]
+const PLAYER_KEPT: [str; 7] = ["CustomName", "CustomNameVisible", "Glowing", "HasVisualFire", "Paper.FireOverride", "Tags", "data"]
 
 // What the player `con`'s file had, for something that's kept in it to be changed, or what a file has for certain
 // where they have none yet.
@@ -10637,6 +10638,15 @@ fn kept_file(con: Connection) -> JavaHashMap<String, Tag> {
         kept.insert(String("UUID"), Tag.IntArray(p.id.ints()))
     }
     return kept
+}
+
+// Has the player of `con` saved with `value` as `key`, or without one.
+fn keep_word(con: mut Connection, key: str, value: Tag?) {
+    let had = if let data = con.player.data { data.contains(key) } else { false }
+    if value == none and not had { return }
+    var kept = kept_file(con)
+    if let said = value { kept.insert(String(key), said.copy()) } else { _ = kept.remove(key) }
+    con.player.data = some(kept)
 }
 
 // The player whose sound or level event `h` is, by their entity, -1 for none.
@@ -51358,6 +51368,19 @@ impl Network {
         return LiveAnswer.Done(Tag.Compound(out))
     }
 
+    // Where the boat `id` is, also before its first tick; none where it's no boat or the level is in its turn.
+    fn boat_status_now(mut self, d: usize, id: i32) -> i32? {
+        if d >= self.entities.len() or self.entities[d] == none { return none }
+        let f = self.block_facts(d) else return none
+        self.prepare_moving(f)
+        let m = self.movement.take() else return none
+        var all = self.take_entities(d)
+        let status = all.list.boat_status(id, f, m, self.levels[d])
+        self.put_entities(d, all)
+        self.movement = some(m)
+        return status
+    }
+
     // `get_dig`: whether a sniffer may dig where it is, or with `finds` somewhere it could.
     fn plugin_dig(mut self, d: usize, id: i32, finds: bool) -> LiveAnswer {
         if d >= self.entities.len() or self.entities[d] == none { return LiveAnswer.Later }
@@ -52051,7 +52074,14 @@ impl Network {
                         "most_no_damage_ticks" => con.player.most_unhurt = n,
                         "exp_ticks" => con.player.take_xp_delay = n.max(0),
                         "ticks" => con.player.own_ticks = n,
-                        "freeze_locked" => con.player.freeze_held = n != 0,
+                        "freeze_locked" => {
+                            con.player.freeze_held = n != 0
+                            keep_word(mut con, FREEZE_LOCK, if n != 0 { some(Tag.Byte(1i8)) } else { none })
+                        },
+                        "most_air" => {
+                            con.player.most_air = n
+                            keep_word(mut con, MOST_AIR, if n != 300 { some(Tag.Int(n)) } else { none })
+                        },
                         "pose_locked" => con.player.pose_held = n != 0,
                         "affects_spawning" => con.player.no_spawning = n == 0,
                         "flying_fall_damage" => con.player.flying_falls = clamp(n, -1, 1),
@@ -52975,7 +53005,13 @@ impl Network {
         let me = (id.most, id.least)
         let waits = con.player.adoption == none and self.plugins_listen(EVENT_PLAYER_JOIN) and (not self.hiders.is_empty() or self.plugins_listen(EVENT_PLAYER_HIDE))
         if waits { self.kept_away.joining.insert(me) }
-        if let data = con.player.data { if saved_unseen(data) { self.kept_away.unseen.insert(me) } }
+        var said = (300, false)
+        if let data = con.player.data {
+            if saved_unseen(data) { self.kept_away.unseen.insert(me) }
+            said = player_said(data)
+        }
+        con.player.most_air = said.0
+        con.player.freeze_held = said.1
         if self.hiders.is_empty() and self.kept_away.is_empty() { return }
         if self.hiders.is_empty() { self.hides_from_now(String(), true) }
         // Who comes back is as anybody again, but for a restart they were carried over.
@@ -53649,7 +53685,7 @@ impl Network {
 
     // Those of the words in `of` that it has, `world.traits`, each with its value. One that names an
     // entity is there only where there's one.
-    fn plugin_traits_look(self, who: Picked, m: JavaHashMap<String, Tag>) -> LiveAnswer {
+    fn plugin_traits_look(mut self, who: Picked, m: JavaHashMap<String, Tag>) -> LiveAnswer {
         if not m.contains("of") { return LiveAnswer.Refused(STATUS_BAD_ARGUMENT, "no words") }
         let Tag.List(words) = m["of"] else return LiveAnswer.Refused(STATUS_BAD_ARGUMENT, "no words")
         var out = JavaHashMap<String, Tag>()
@@ -53679,6 +53715,7 @@ impl Network {
                         "slots" => some(Tag.Int(255)),
                         "no_physics" => some(Tag.Byte(if c.player.no_physics { 1 } else { 0 })),
                         "freeze_locked" => some(Tag.Byte(if c.player.freeze_held { 1 } else { 0 })),
+                        "most_air" => some(Tag.Int(c.player.most_air)),
                         "pose_locked" => some(Tag.Byte(if c.player.pose_held { 1 } else { 0 })),
                         "view_chunks" => some(Tag.Int(c.player.view_limit)),
                         "simulation_chunks" => some(Tag.Int(c.player.simulation_chosen)),
@@ -53709,6 +53746,9 @@ impl Network {
                         found = es.value.list.trait_of(id, word)
                     }
                     unsafe { _ = es.into_ptr() }
+                    if word == "status" {
+                        if let now = self.boat_status_now(d, id) { found = some(Tag.Int(now)) }
+                    }
                     if trait_is_entity(word) {
                         let named = if let value = found { value.number_int() ?? 0 } else { 0 }
                         found = if let u = self.uuid_with(d, named) { some(Tag.IntArray(u.ints())) } else { none }
@@ -70209,6 +70249,7 @@ impl Network {
             es.list.notes_passed = self.dry == none and TELLS_PASSED.any(|event| self.plugins_listen(event))
             if not es.list.passed.is_empty() { es.list.passed.clear() }
             es.list.asks_hits = self.dry == none and self.plugins_listen(EVENT_PROJECTILE_HIT)
+            es.list.asks_clouds = self.dry == none and self.plugins_listen(EVENT_CLOUD_APPLY)
             es.list.asks_trips = self.dry == none and self.plugins_listen(EVENT_PORTAL_USE)
             es.list.asks_targets = self.dry == none and self.plugins_listen(EVENT_ENTITY_TARGET)
             es.list.asks_burns = self.dry == none and self.plugins_listen(EVENT_ENTITY_COMBUST)
@@ -90509,10 +90550,23 @@ impl Network {
     fn cloud_doses(mut self, es: own LevelEntities, d: usize, dose: Dose) -> LevelEntities {
         var all = es
         var targets = dose.targets.copy()
-        if self.dry == none and self.plugins_listen(EVENT_CLOUD_APPLY) {
+        if dose.asks {
             self.put_entities(d, all)
-            targets = self.cloud_let(d, dose)
+            if self.plugins_listen(EVENT_CLOUD_APPLY) { targets = self.cloud_let(d, dose) }
             all = self.take_entities(d)
+            // It's less by those it doses, and doses no more once it's gone.
+            if let lent = all.list.lend_cloud(dose.by.id) {
+                var cloud = lent
+                var used = 0usize
+                for (id, _) in targets {
+                    used += 1
+                    if not cloud.use_on(id) { break }
+                }
+                targets.truncate(used)
+                let is_gone = cloud.body.removed
+                all.list.give_back_cloud(cloud)
+                if is_gone { all = self.gone_now(all, d, dose.by.id) }
+            }
         }
         for (target, player) in targets {
             let remote = if player {
@@ -106659,7 +106713,6 @@ impl Network {
         for (target, player) in dose.targets {
             if let who = self.entity_interact_handle(target) { targets.push(Tag.Long(i64.wrap(who))) } else { hidden.push((target, player)) }
         }
-        if targets.is_empty() { return hidden }
         let (cx, cz) = (mth_floor(dose.by.x), mth_floor(dose.by.z))
         var fields = JavaHashMap<String, Tag>()
         fields.insert(String("entity"), Tag.Long(i64.wrap(mob_handle(dose.by.id))))
@@ -120183,10 +120236,12 @@ impl Network {
         // `setSharedFlagOnFire`, with their visual fire, `HasVisualFire`, as they were saved with
         // it (D434).
         var visual = false
+        var hidden = false
         if let kept = con.player.data {
             visual = kept.contains("HasVisualFire") and (kept["HasVisualFire"].number_int() ?? 0) != 0
+            hidden = fire_hidden(kept)
         }
-        con.player.entity_data.set_flag(SHARED_FLAGS, ON_FIRE_FLAG, con.player.fire > 0 or visual)
+        con.player.entity_data.set_flag(SHARED_FLAGS, ON_FIRE_FLAG, (con.player.fire > 0 or visual) and not hidden)
         if not con.player.removed and con.player.entity_data.float(HEALTH) > 0.0f32 {
             let (width, _) = size_of_player(con.player)
             let eyes = f32.nearest(eyes_of(con.player))
@@ -120239,8 +120294,8 @@ impl Network {
                         self.send_seen_and_self(mut con, encode_play(ClientboundEntityEvent { entity_id: me, event: 67i8 }))
                         _ = self.hurt_player(mut con, lf, Damage.of(lf.damage, "drown"), 2.0f32)
                     }
-                } else if air < 300 and (not nautilus or breathes) {
-                    var more = (air + 4).min(300)
+                } else if air < con.player.most_air and (not nautilus or breathes) {
+                    var more = (air + 4).min(con.player.most_air)
                     if asks_air { more = self.breath_let(mut con, air, more) }
                     con.player.entity_data.set(AIR_SUPPLY, Value.Number(more))
                 }
@@ -120253,8 +120308,8 @@ impl Network {
                         self.stop_riding_now(d, mut con)
                     }
                 }
-            } else if air < 300 {
-                var more = (air + 4).min(300)
+            } else if air < con.player.most_air {
+                var more = (air + 4).min(con.player.most_air)
                 if asks_air { more = self.breath_let(mut con, air, more) }
                 con.player.entity_data.set(AIR_SUPPLY, Value.Number(more))
             }
@@ -184472,6 +184527,8 @@ fn player_tag(player: Player, id: Uuid, dimension: own String, ridden: (f64, f64
     put_part(mut data, mut parts, "TicksFrozen")
     if let kept = player.data {
         if saved_unseen(kept) { data.insert(String(UNSEEN), Tag.Byte(0i8)) }
+        if fire_hidden(kept) { data.insert(String(FIRE_SHOWS), Tag.Str(String("FALSE"))) }
+        save_player_said(mut data, kept)
         put_flag(mut data, bool_or(kept, "HasVisualFire"), "HasVisualFire")
         let tags = saved_tags(kept)
         if not tags.is_empty() {
