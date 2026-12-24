@@ -2795,5 +2795,5 @@ Det är avgjort vem en klient är, av sessionsservern, autentiseringsleverantör
 | `transferred` | `bool` | nej | Om den kom genom en överföring. |
 | `name` | `str` | ja | Namnet, 1 till 16 utskrivbara ASCII-tecken utan blanksteg. Bara ett plugin med `auth` kan ändra det. |
 | `uuid` | `str` | ja | UUID som text. Bara ett plugin med `auth` kan ändra det. |
-| `properties` | `nbt` | ja | Det sessionsservern säger om dem, en lista med compounds med `name`, `value` och, om den är signerad, `signature`. Skinnet finns i den som heter `textures`. |
+| `properties` | `list:nbt` | ja | Det sessionsservern säger om dem, en lista med compounds med `name`, `value` och, om den är signerad, `signature`. Skinnet finns i den som heter `textures`. |
 | `reason` | `text` | ja | Varför den avvisas, om händelsen avbryts. |

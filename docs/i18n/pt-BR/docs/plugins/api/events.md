@@ -2795,5 +2795,5 @@ Já se sabe quem é um cliente, pelo servidor de sessões, pelo provedor de aute
 | `transferred` | `bool` | não | Se veio por uma transferência. |
 | `name` | `str` | sim | O nome, de 1 a 16 caracteres ASCII imprimíveis sem espaços. Só um plugin com `auth` pode alterá-lo. |
 | `uuid` | `str` | sim | O UUID como texto. Só um plugin com `auth` pode alterá-lo. |
-| `properties` | `nbt` | sim | O que o servidor de sessões diz dele, uma lista de compostos com `name`, `value` e, se assinada, `signature`. A skin está na chamada `textures`. |
+| `properties` | `list:nbt` | sim | O que o servidor de sessões diz dele, uma lista de compostos com `name`, `value` e, se assinada, `signature`. A skin está na chamada `textures`. |
 | `reason` | `text` | sim | Por que é recusado, se cancelado. |

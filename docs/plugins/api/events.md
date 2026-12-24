@@ -2795,5 +2795,5 @@ It's settled who a client is, by the session server, the authentication provider
 | `transferred` | `bool` | no | Whether it came by a transfer. |
 | `name` | `str` | yes | The name, 1 to 16 printable ASCII characters without a space. Only a plugin with `auth` can change it. |
 | `uuid` | `str` | yes | The UUID as text. Only a plugin with `auth` can change it. |
-| `properties` | `nbt` | yes | What the session server says of them, a list of compounds with `name`, `value` and, if it's signed, `signature`. The skin is in the one named `textures`. |
+| `properties` | `list:nbt` | yes | What the session server says of them, a list of compounds with `name`, `value` and, if it's signed, `signature`. The skin is in the one named `textures`. |
 | `reason` | `text` | yes | Why it's turned away, if cancelled. |

@@ -2795,5 +2795,5 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | `transferred` | `bool` | 否 | 是否通过转移而来。 |
 | `name` | `str` | 是 | 名称，1 到 16 个不含空格的可打印 ASCII 字符。只有拥有 `auth` 的插件才能更改。 |
 | `uuid` | `str` | 是 | 文本形式的 UUID。只有拥有 `auth` 的插件才能更改。 |
-| `properties` | `nbt` | 是 | 会话服务器提供的玩家信息，是由含 `name`、`value` 以及（已签名时）`signature` 的复合标签组成的列表。皮肤位于名为 `textures` 的一项中。 |
+| `properties` | `list:nbt` | 是 | 会话服务器提供的玩家信息，是由含 `name`、`value` 以及（已签名时）`signature` 的复合标签组成的列表。皮肤位于名为 `textures` 的一项中。 |
 | `reason` | `text` | 是 | 取消时的拒绝原因。 |
