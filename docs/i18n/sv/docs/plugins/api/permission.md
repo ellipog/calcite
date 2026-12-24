@@ -140,3 +140,22 @@ int32_t calcite_v1_permission_nodes(uint64_t ctx, uint64_t seen, uint8_t* out_pt
 | `seen` | `u64` | Versionen som pluginen redan har, eller 0. |
 
 Resultat: `bytes`. Noderna, en NBT-samling.
+
+## permission_set_default
+
+Registrerar en behörighetsnod efter att pluginen har lästs in, eller ändrar standardvärdet för en som den har registrerat. Det gäller direkt, även för kommandona som spelarna ser, och tas tillbaka om anropet misslyckas.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 656 | 1.27 | region, global, net, server, live | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_permission_set_default(uint64_t ctx, const uint8_t* node_ptr, size_t node_len, uint32_t granted_to);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `node` | `str` | Noden, som `homes.use`. |
+| `granted_to` | [`enum:PermissionDefault`](types.md#permissiondefault) | Vem som har den som standard. |
+
+Returnerar 0 vid framgång.

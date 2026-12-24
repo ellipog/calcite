@@ -279,6 +279,8 @@ En plugin laget av en Java-plugin for Paper har `follows = "paper"` i sin `plugi
 
 Alt annet er som i spillet, og på en server uten en slik plugin er dette det også. Sett `follow-paper=false` i `calcite.properties` for å beholde også dette som i spillet. Standard er `true`. En konvertert plugin som regner med noe av dette, kan da oppføre seg annerledes enn på Paper.
 
+Konverter flere plugins med `--each`, for eksempel `calx tools/jar2calcite.calx MAPPE --each plugins`. Plugins som trenger hverandre, havner da i samme pakke, og hver av de andre får sin egen. I én pakke bruker plugins som ikke trenger hverandre, mer minne og lengre tid på å laste.
+
 Sier loggen at en plugin ble konvertert med en eldre konverterer, må du konvertere jar-filen på nytt.
 
 ### Pluginkatalogen {#the-plugin-directory}
