@@ -1442,6 +1442,7 @@ En spiller skal til å klippe en mob. Avbryter du, blir moben og saksen som de e
 | `entity` | [`handle:entity`](README.md#handles) | nei | Moben. |
 | `item` | `item` | nei | Saksen. |
 | `hand` | [`enum:Hand`](types.md#hand) | nei | Hånden som holder den. |
+| `items` | `list:item` | ja | Det som klippes av. |
 
 ## player_bed
 
@@ -3880,7 +3881,7 @@ En spiller åpnet eller lukket en oppskriftsbok, eller endret om den bare viser 
 
 ## compost
 
-En gjenstand er i ferd med å havne i en kompostbinge, fra en spiller, en landsbyboer eller en trakt. Avbryting lar gjenstanden og kompostbingen være som de er. Det som kommer fra en trakt, kan ikke avbrytes, for da har gjenstanden alt forlatt den.
+En gjenstand er i ferd med å havne i en kompostbinge, fra en spiller eller en trakt. Avbryting lar gjenstanden og kompostbingen være som de er. Det som kommer fra en trakt, kan ikke avbrytes, for da har gjenstanden alt forlatt den. Det en bonde legger i, meldes ikke.
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
@@ -3892,5 +3893,20 @@ En gjenstand er i ferd med å havne i en kompostbinge, fra en spiller, en landsb
 | `pos` | `block_pos` | nei | Kompostbingen. |
 | `item` | `item` | nei | Gjenstanden. |
 | `player` | [`handle:player`](README.md#handles) | nei | Spilleren den er fra. Valgfritt. |
-| `entity` | [`handle:entity`](README.md#handles) | nei | Landsbyboeren den er fra. Valgfritt. |
 | `levels` | `i32` | ja | Hvor mange lag den legger til. Med 0 forsvinner gjenstanden, og kompostbingen blir som den er. |
+
+## dispenser_shear
+
+En dispenser skal til å klippe en mob foran seg. Avbryter du, blir moben og saksen som de er.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 335 | 1.21 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nei | Moben. |
+| `world` | [`handle:world`](README.md#handles) | nei | Verdenen. |
+| `pos` | `block_pos` | nei | Dispenseren. |
+| `item` | `item` | nei | Saksen. |
+| `items` | `list:item` | ja | Det som klippes av. |

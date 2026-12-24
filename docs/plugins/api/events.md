@@ -1442,6 +1442,7 @@ A player is about to shear a mob. Cancelling leaves the mob and the shears as th
 | `entity` | [`handle:entity`](README.md#handles) | no | The mob. |
 | `item` | `item` | no | The shears. |
 | `hand` | [`enum:Hand`](types.md#hand) | no | The hand that holds them. |
+| `items` | `list:item` | yes | What comes off it. |
 
 ## player_bed
 
@@ -3880,7 +3881,7 @@ A player opened or closed a recipe book, or changed whether it shows only what t
 
 ## compost
 
-An item is about to go into a composter, from a player, a villager or a hopper. Cancelling leaves the item and the composter as they are. A hopper's can't be cancelled, as the item is gone from it by then.
+An item is about to go into a composter, from a player or a hopper. Cancelling leaves the item and the composter as they are. A hopper's can't be cancelled, as the item is gone from it by then. What a farmer puts in doesn't come.
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
@@ -3892,5 +3893,20 @@ An item is about to go into a composter, from a player, a villager or a hopper. 
 | `pos` | `block_pos` | no | The composter. |
 | `item` | `item` | no | The item. |
 | `player` | [`handle:player`](README.md#handles) | no | The player it's from. Optional. |
-| `entity` | [`handle:entity`](README.md#handles) | no | The villager it's from. Optional. |
 | `levels` | `i32` | yes | How many layers it adds. With 0 the item is gone, and the composter stays as it is. |
+
+## dispenser_shear
+
+A dispenser is about to shear a mob in front of it. Cancelling leaves the mob and the shears as they are.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 335 | 1.21 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | no | The mob. |
+| `world` | [`handle:world`](README.md#handles) | no | The world. |
+| `pos` | `block_pos` | no | The dispenser. |
+| `item` | `item` | no | The shears. |
+| `items` | `list:item` | yes | What comes off it. |

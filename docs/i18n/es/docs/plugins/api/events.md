@@ -1442,6 +1442,7 @@ Un jugador está a punto de esquilar a una criatura. Cancelar deja a la criatura
 | `entity` | [`handle:entity`](README.md#handles) | no | La criatura. |
 | `item` | `item` | no | Las tijeras. |
 | `hand` | [`enum:Hand`](types.md#hand) | no | La mano que las sostiene. |
+| `items` | `list:item` | sí | Lo que se le quita. |
 
 ## player_bed
 
@@ -3880,7 +3881,7 @@ Un jugador abrió o cerró un libro de recetas, o cambió si muestra solo lo que
 
 ## compost
 
-Un objeto está a punto de entrar en un compostador, de un jugador, un aldeano o una tolva. Si se cancela, el objeto y el compostador se quedan como están. El de una tolva no se puede cancelar, porque el objeto ya ha salido de ella.
+Un objeto está a punto de entrar en un compostador, de un jugador o una tolva. Si se cancela, el objeto y el compostador se quedan como están. El de una tolva no se puede cancelar, porque el objeto ya ha salido de ella. Lo que echa un granjero no se avisa.
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
@@ -3892,5 +3893,20 @@ Un objeto está a punto de entrar en un compostador, de un jugador, un aldeano o
 | `pos` | `block_pos` | no | El compostador. |
 | `item` | `item` | no | El objeto. |
 | `player` | [`handle:player`](README.md#handles) | no | El jugador del que viene. Opcional. |
-| `entity` | [`handle:entity`](README.md#handles) | no | El aldeano del que viene. Opcional. |
 | `levels` | `i32` | sí | Cuántas capas añade. Con 0 el objeto desaparece y el compostador se queda como está. |
+
+## dispenser_shear
+
+Un dispensador está a punto de esquilar a una criatura que tiene delante. Cancelar deja a la criatura y las tijeras como están.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 335 | 1.21 | region | sí | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | no | La criatura. |
+| `world` | [`handle:world`](README.md#handles) | no | El mundo. |
+| `pos` | `block_pos` | no | El dispensador. |
+| `item` | `item` | no | Las tijeras. |
+| `items` | `list:item` | sí | Lo que se le quita. |

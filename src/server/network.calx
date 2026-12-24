@@ -481,7 +481,7 @@ import world.edits.{COPY_BIOMES, COPY_ENTITIES, Copying, EDIT_ANY, EDIT_DONE, ED
 import world.guards.{Guards, guards_id}
 import world.world_causes.{ACT_ARRIVE, ACT_BREAK, ACT_BUILD, ACT_DROP, ACT_ENTER, ACT_FALL_HURT, ACT_HEAL, ACT_HUNGER, ACT_HURT_ANIMAL, ACT_HURT_MONSTER, ACT_LEAVE, ACT_MOB_HURT, ACT_MOB_SPAWN, ACT_MONSTER_SPAWN, ACT_OPEN, ACT_PICK_UP, ACT_PLACED_HURT, ACT_PLAYER_HURT, ACT_PVP, ACT_STEP, ACT_TRAMPLE, ACT_USE, ACT_USE_ENTITY, ACT_WARP, CAUSE_COMMAND, CAUSE_CREEPER, CAUSE_EXPLOSION, CAUSE_FALLING, CAUSE_FIREBALL, CAUSE_GROWTH, CAUSE_HOPPER, CAUSE_LIGHTNING, CAUSE_MOB, CAUSE_OTHER, CAUSE_PLAYER, CAUSE_PLUGIN, CAUSE_PORTAL, CAUSE_REDSTONE, CAUSE_TNT, CAUSE_WITHER}
 import plugin.abi_v1.{EVENT_CREEPER_CHARGE, EVENT_CUSTOM_CLICK, EVENT_ENTITY_CHANGE_BLOCK, EVENT_ENTITY_COMBUST, EVENT_ENTITY_INTERACT, EVENT_ENTITY_KNOCKBACK, EVENT_ENTITY_LEASH, EVENT_ENTITY_MOUNT}
-import plugin.abi_v1.{EVENT_ENTITY_SHEAR, EVENT_ENTITY_SHOOT, EVENT_ENTITY_SPAWN, EVENT_ENTITY_TAME, EVENT_ENTITY_TARGET, EVENT_EXPLOSION, EVENT_EXPLOSION_BLOCKS}
+import plugin.abi_v1.{EVENT_DISPENSER_SHEAR, EVENT_ENTITY_SHEAR, EVENT_ENTITY_SHOOT, EVENT_ENTITY_SPAWN, EVENT_ENTITY_TAME, EVENT_ENTITY_TARGET, EVENT_EXPLOSION, EVENT_EXPLOSION_BLOCKS}
 import plugin.abi_v1.{EVENT_ENTITY_BREED, EVENT_HANGING_BREAK, EVENT_ITEM_DESPAWN, EVENT_PLAYER_TOTEM, EVENT_POTION_SPLASH, EVENT_SLIME_SPLIT, EVENT_STAND_SWAP, EVENT_VEHICLE_DAMAGE}
 import plugin.abi_v1.{EVENT_PLAYER_BED, EVENT_PLAYER_FISH, EVENT_PLAYER_FOOD, EVENT_PLAYER_HIDE, EVENT_PLAYER_TOGGLE}
 import plugin.abi_v1.{EVENT_ARROW_PICKUP, EVENT_CLOUD_APPLY, EVENT_ENTITY_ADD, EVENT_ENTITY_AIR, EVENT_ENTITY_MOVED, EVENT_ENTITY_REMOVE, EVENT_ITEM_MERGE, EVENT_MERCHANT_OFFER, EVENT_ORB_PICKUP}
@@ -61824,7 +61824,7 @@ impl Network {
             },
             Dropped.DispensedTool(id, pending) => {
                 let env = self.levels[d].shared_env() else return none
-                let success = if pending.brush { self.dispensed_brush(d, id, pending.tool) } else { self.dispensed_shear(d, id, pending.tool, BLOCKS_SOURCE) }
+                let success = if pending.brush { self.dispensed_brush(d, id, pending.tool) } else { self.dispensed_shear(d, id, pending.tool, BLOCKS_SOURCE, some((pending.pos.x, pending.pos.y, pending.pos.z))) }
                 if let err(thrown) = finish_tool(env.value.facts, mut self.levels[d], pending, success) {
                     self.levels[d].unimplemented(thrown.message)
                 }
@@ -62762,7 +62762,8 @@ impl Network {
     // drops rolled, `shearing/snow_golem`, to be made at its eyes. The sound goes first, then
     // each item, picked up after 10 ticks. A copper golem's antenna item comes off (CAL-653). A
     // plugin's shearing is this one too, heard from the source `heard` (CAL-2835).
-    fn dispensed_shear(mut self, d: usize, id: i32, tool: Tag, heard: i32) -> bool {
+    // Shears of a dispenser at `from` ask plugins first, with what comes off.
+    fn dispensed_shear(mut self, d: usize, id: i32, tool: Tag, heard: i32, from: (i32, i32, i32)? = none) -> bool {
         var es = self.take_entities(d)
         var mob = es.list.lend_mob(id) else {
             self.put_entities(d, es)
@@ -62780,7 +62781,22 @@ impl Network {
             }
             batch = rolled
         } else {
+            batch = mob.shears_off()
             self.put_entities(d, es)
+        }
+        if let at = from {
+            if self.dry == none and self.plugins_listen(EVENT_DISPENSER_SHEAR) {
+                var lent = self.take_entities(d)
+                lent.list.give_back_mob(mob)
+                self.put_entities(d, lent)
+                let told = self.let_dispensed_shear(d, id, tool, at, batch) else return false
+                batch = told
+                var again = self.take_entities(d)
+                let left = again.list.lend_mob(id)
+                self.put_entities(d, again)
+                let back = left else return false
+                mob = back
+            }
         }
         let (mx, my, mz) = (mob.living.body.x, mob.living.body.y, mob.living.body.z)
         var drops = List<(Tag, f64, (f64, f64, f64)?)>()
@@ -62788,8 +62804,8 @@ impl Network {
         // then its eject heard where it is, its pickup timer 100.
         var ejected = false
         if mob.is_sulfur_cube() {
-            if let held = mob.living.equipment[BODY_SLOT].take() {
-                drops.push((held, my + f64(mob.living.body.height), none))
+            if mob.living.equipment[BODY_SLOT].take() != none {
+                for s in batch { if let stack = s { drops.push((stack.copy(), my + f64(mob.living.body.height), none)) } }
                 mob.sulfur.pickup_timer = 100
                 ejected = true
             }
@@ -62825,12 +62841,12 @@ impl Network {
             // A copper golem's, `CopperGolem.shear` (CAL-653): its shear heard, what its antenna
             // held taken off and dropped 1.5 up, `spawnAtLocation`.
             self.levels[d].play_from_entity(String("entity.copper_golem.shear"), id, mx, my, mz, heard, 1.0f32, 1.0f32, -1)
-            if let held = mob.living.equipment[7].take() {
+            if mob.living.equipment[7].take() != none {
                 // Its antenna emptied, `setItemSlot`, whose `onEquipItem` posts `UNEQUIP`, before
                 // the dispenser's `SHEAR` (CAL-1207).
                 mob.living.post(String("minecraft:unequip"), none, 0)
                 self.post_shown(d, mob.living.take_game_events())
-                drops.push((held, my + 1.5, none))
+                for s in batch { if let stack = s { drops.push((stack.copy(), my + 1.5, none)) } }
             }
         } else if mob.species == SNOW_GOLEM {
             self.levels[d].play_from_entity(String("entity.snow_golem.shear"), id, mx, my, mz, heard, 1.0f32, 1.0f32, -1)
@@ -102982,21 +102998,32 @@ impl Network {
         return (false, bursts)
     }
 
-    // Plugins' `entity_shear` for `con`, about to use shears in `hand` on the mob `id` of the level `d`,
-    // where it can be shorn: whether they do.
-    fn shear_let(mut self, con: mut Connection, d: usize, id: i32, hand: i32) -> bool {
-        if not self.plugins_listen(EVENT_ENTITY_SHEAR) { return true }
-        let held = held_marked(con, hand) else return true
-        if stack_item(some(held.copy())) != "minecraft:shears" { return true }
-        let ready = if let bx = self.entities[d] { if let es = bx.value { es.list.is_mob(id) and es.list.mob(id).ready_for_shearing() } else { false } } else { false }
-        if not ready { return true }
+    // Plugins' `entity_shear` for `con`, whose shears `held` in `hand` take `batch` off the mob `id`:
+    // what's to come off as they have it, none where they keep it on (CAL-2835).
+    fn let_shorn(mut self, con: mut Connection, id: i32, held: Tag?, hand: i32, batch: List<Tag?>) -> List<Tag?>? {
         var fields = JavaHashMap<String, Tag>()
         fields.insert(String("entity"), Tag.Long(i64.wrap(mob_handle(id))))
-        fields.insert(String("item"), bundle_unmarked(held).0)
+        fields.insert(String("item"), bundle_unmarked(held?.copy() ?? empty_stack()).0)
         fields.insert(String("hand"), Tag.Int(hand))
-        return not self.client_player_event(mut con, EVENT_ENTITY_SHEAR, fields).cancelled
+        fields.insert(String("items"), Tag.List(stacks_only(batch)))
+        let outcome = self.client_player_event(mut con, EVENT_ENTITY_SHEAR, fields)
+        if outcome.cancelled { return none }
+        return some(stacks_left(outcome, batch))
     }
 
+    // The same for the shears `tool` of the dispenser at `at` in the level `d`, `dispenser_shear`.
+    fn let_dispensed_shear(mut self, d: usize, id: i32, tool: Tag, at: (i32, i32, i32), batch: List<Tag?>) -> List<Tag?>? {
+        let (x, y, z) = at
+        var fields = JavaHashMap<String, Tag>()
+        fields.insert(String("entity"), Tag.Long(i64.wrap(mob_handle(id))))
+        fields.insert(String("world"), Tag.Long(i64.wrap(self.plugin_world_handle(d))))
+        fields.insert(String("pos"), Tag.IntArray([x, y, z]))
+        fields.insert(String("item"), bundle_unmarked(tool).0)
+        fields.insert(String("items"), Tag.List(stacks_only(batch)))
+        let outcome = self.located_region_event(d, EVENT_DISPENSER_SHEAR, fields, x, z, none, 0, [(x >> 4, z >> 4)])
+        if outcome.cancelled { return none }
+        return some(stacks_left(outcome, batch))
+    }
     // Plugins' `bucket_entity` for `con`, about to use the bucket in `hand` on the mob `id` of the level `d`,
     // where it goes into one: whether they do (CAL-2835).
     fn bucket_let(mut self, con: mut Connection, d: usize, id: i32, hand: i32) -> bool {
@@ -133840,7 +133867,7 @@ impl Network {
                 return true
             }
         }
-        if not self.shear_let(mut con, d, p.entity_id, hand) or con.player.dim != d or not self.bucket_let(mut con, d, p.entity_id, hand) or con.player.dim != d or not self.name_let(mut con, d, p.entity_id, hand) or con.player.dim != d or not self.treat_let(mut con, d, p.entity_id, hand) or con.player.dim != d {
+        if not self.bucket_let(mut con, d, p.entity_id, hand) or con.player.dim != d or not self.name_let(mut con, d, p.entity_id, hand) or con.player.dim != d or not self.treat_let(mut con, d, p.entity_id, hand) or con.player.dim != d {
             self.send_inventory(mut con)
             return true
         }
@@ -134259,6 +134286,10 @@ impl Network {
             }
         }
         let shown_before = mob.living.shown.len()
+        // What a copper golem or a sulfur cube loses to shears, which it hands over as it's used.
+        let worn_off = if item == "minecraft:shears" { mob.shears_off() } else { List<Tag?>() }
+        let shears_cube = not worn_off.is_empty() and mob.is_sulfur_cube()
+        let cube_before = mob.sulfur.copy()
         var done = if let name = tag_name { mob.named_by(lf, name) } else if hatched != none { Interaction { result: INTERACT_SERVER, used: true } } else if hatch_missing != none { Interaction { result: INTERACT_PASS, used: false } } else if let l = leash_done.take() { l } else if sheared_off != none { Interaction { result: INTERACT_SUCCESS, used: false, wear: 1 } } else if let e = camel_equipped.take() { e } else if let c = copper_done.take() { c } else { mob.interact(lf, item.copy(), held.copy(), food, (who.most, who.least), (con.player.x, con.player.y, con.player.z), 0, hand == 0, secondary, dandelion) }
         if tag_name != none and not stays { mob.persistence_required = persisted }
         self.living_facts = some(lf)
@@ -134303,6 +134334,46 @@ impl Network {
                     return true
                 }
                 batch = rolled
+            }
+        }
+        // Plugins hear of the shears before anything comes of them, and may change what comes off
+        // (CAL-2835).
+        if done.shorn and shearing_table(mob.species) == none { batch = worn_off.copy() }
+        if done.shorn and self.dry == none and self.plugins_listen(EVENT_ENTITY_SHEAR) {
+            // What its use shows waits for them, and what a sulfur cube has handed over is its own
+            // while they're asked.
+            var waiting = List<(Shown, usize)>()
+            while mob.living.shown.len() > shown_before {
+                let after = mob.living.shown_after.pop() ?? 0
+                if let s = mob.living.shown.pop() { waiting.push((s, after)) }
+            }
+            let cube_after = mob.sulfur.copy()
+            if shears_cube {
+                mob.sulfur = cube_before
+                mob.living.equipment[BODY_SLOT] = worn_off[0].copy()
+            }
+            es.list.give_back_mob(mob)
+            self.put_entities(d, es)
+            self.holding_drops = false
+            let told = self.let_shorn(mut con, p.entity_id, held, hand, batch)
+            es = self.take_entities(d)
+            let left = es.list.lend_mob(p.entity_id)
+            if told == none or left == none or con.closing or con.gone or con.player.removed or con.player.dim != d {
+                if let kept = left { es.list.give_back_mob(kept) }
+                self.put_entities(d, es)
+                self.send_inventory(mut con)
+                return true
+            }
+            self.holding_drops = true
+            mob = left!
+            batch = told!
+            while let (s, after) = waiting.pop() {
+                mob.living.shown.push(s)
+                mob.living.shown_after.push(after)
+            }
+            if shears_cube {
+                mob.sulfur = cube_after
+                mob.living.equipment[BODY_SLOT] = none
             }
         }
         // A copper golem's waxing's level event, before its sound (CAL-317).
@@ -134511,11 +134582,11 @@ impl Network {
         // its antenna held taken off and dropped 1.5 up from its feet, `spawnAtLocation`.
         if done.shorn and mob.species == COPPER_GOLEM {
             self.levels[d].play_from_entity(String("entity.copper_golem.shear"), mob.living.body.id, mx, my, mz, PLAYERS, 1.0f32, 1.0f32, -1)
-            if let worn = mob.living.equipment[7].take() {
+            if mob.living.equipment[7].take() != none {
                 // Its antenna emptied, `setItemSlot`, whose `onEquipItem` posts `UNEQUIP` before
                 // the player's `SHEAR` (CAL-1207).
                 mob.living.post(String("minecraft:unequip"), none, 0)
-                mushrooms.push(worn)
+                for s in batch { if let stack = s { mushrooms.push(stack.copy()) } }
             }
             top = my + 1.5
         }
@@ -135097,8 +135168,13 @@ impl Network {
                 shorn = some(stack.copy())
             }
             let me = con.player.entity_id
-            if let made = self.make_drop(d, Dropped.Item(ex, ey, ez, stack), some(me)) {
-                self.item_sees(d, made, mut con)
+            // What shears took off it as plugins left it.
+            let comes = if done.shorn { batch.copy() } else { [some(stack)] }
+            for s in comes {
+                let one = s else continue
+                if let made = self.make_drop(d, Dropped.Item(ex, ey, ez, one.copy()), some(me)) {
+                    self.item_sees(d, made, mut con)
+                }
             }
         }
         if let laid = done.dropped.take() {
@@ -179958,6 +180034,21 @@ fn lent_chunks(owners: own Shared<Owners>?, d: usize, chunks: List<(i32, i32)>) 
     let region = with.of(d, chunks[0].0, chunks[0].1)
     for (cx, cz) in chunks { with.lend_to(d, cx, cz, region) }
     return some(Shared(with))
+}
+
+// The stacks of `batch` that are any, as an event's list of items has them.
+fn stacks_only(batch: List<Tag?>) -> List<Tag> {
+    var out = List<Tag>()
+    for stack in batch { if let s = stack { if not is_empty_stack(s) { out.push(s.copy()) } } }
+    return out
+}
+
+// What plugins left of `batch` in an event's `items`.
+fn stacks_left(outcome: EventOutcome, batch: List<Tag?>) -> List<Tag?> {
+    if not outcome.changed("items") { return batch.copy() }
+    var left = List<Tag?>()
+    if let Tag.List(now) = outcome.field("items") ?? Tag.End { for s in now { if not is_empty_stack(s) { left.push(some(s.copy())) } } }
+    return left
 }
 
 fn missed_player_event(event: u32) -> EventOutcome {
