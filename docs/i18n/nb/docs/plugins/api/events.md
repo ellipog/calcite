@@ -1364,6 +1364,7 @@ En spillregel har fått en ny verdi. Leveres ved neste plugin-barriere, i rekkef
 | `cause` | [`enum:StateCause`](types.md#statecause) | nei | Hva som endret den, det siste der det var flere. |
 | `before` | `str` | nei | Verdien før: `true`, `false` eller et heltall. |
 | `after` | `str` | nei | Verdien nå. |
+| `world` | [`handle:world`](README.md#handles) | nei | Verdenen som har regelen for seg selv, en som en plugin har laget. Utelatt for en av serverens regler, som de andre verdenene deler. Sendes av verter fra 1.26. Valgfritt. |
 
 ## explosion_blocks
 
@@ -2674,7 +2675,7 @@ En kommando, en spiller eller en plugin er i ferd med å endre en spillregel. Av
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
-| `world` | [`handle:world`](README.md#handles) | nei | Verdenen til den som endrer den. Regelen endres i alle verdener. |
+| `world` | [`handle:world`](README.md#handles) | nei | Verdenen til den som endrer den. Regelen endres i alle verdener, men `pvp` og `spawn_mobs` bare i den hvis en plugin har laget den. |
 | `rule` | `str` | nei | Regelen, for eksempel `keep_inventory`. |
 | `was` | `i32` | nei | Hva den er nå. En av/på-regel er 1 eller 0. |
 | `value` | `i32` | ja | Hva den skal bli. En verdi regelen ikke kan ha, blir den nærmeste den kan ha. |

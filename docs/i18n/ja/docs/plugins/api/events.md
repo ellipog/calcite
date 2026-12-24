@@ -1364,6 +1364,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `cause` | [`enum:StateCause`](types.md#statecause) | いいえ | 変えた原因。複数あれば最後のもの。 |
 | `before` | `str` | いいえ | 変更前の値。`true`、`false`、または整数。 |
 | `after` | `str` | いいえ | 現在の値。 |
+| `world` | [`handle:world`](README.md#handles) | いいえ | そのルールを独自に持つ、プラグインが作ったワールド。ほかのワールドが共有するサーバーのルールでは省かれます。1.26 以降のホストが送ります。 省略できます。 |
 
 ## explosion_blocks
 
@@ -2674,7 +2675,7 @@ TNT ブロックに着火しようとしています。キャンセルすると�
 
 | フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
-| `world` | [`handle:world`](README.md#handles) | いいえ | 変更する者がいるワールド。ルールはすべてのワールドで変わります。 |
+| `world` | [`handle:world`](README.md#handles) | いいえ | 変更する者がいるワールド。ルールはすべてのワールドで変わりますが、プラグインが作ったワールドでは `pvp` と `spawn_mobs` はそのワールドだけで変わります。 |
 | `rule` | `str` | いいえ | ルール（`keep_inventory` など）。 |
 | `was` | `i32` | いいえ | 現在の値。オンとオフのルールは1か0です。 |
 | `value` | `i32` | はい | 新しい値。ルールが取れない値は、取れる最も近い値になります。 |

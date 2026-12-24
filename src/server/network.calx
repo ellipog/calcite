@@ -344,7 +344,7 @@ import std.fs.{disk_usage, is_dir, is_file, list as list_dir, make_dir, make_dir
 import std.zip.{Writer as ZipWriter, Zip}
 import storage.world.{FirstLevel, join as join_path, read_compressed, write_compressed}
 import storage.world_gen.{WorldGenSettings, stem_type, world_gen_id}
-import server.i18n.{log_older_world_brought, log_older_world_brings, log_older_world_fallback, log_older_world_kind, log_older_world_no_level, log_older_world_rules, log_older_world_unused, log_world_folder_slow}
+import server.i18n.{log_older_world_brought, log_older_world_brings, log_older_world_fallback, log_older_world_kind, log_older_world_no_level, log_older_world_rules, log_older_world_unused, log_world_folder_slow, rule_everywhere}
 import server.watchdog.{Watch as WatchdogNote}
 import storage.older_worlds.{clear_older, OlderKind, bring_in, is_noted, look_beside, note_older, older_beside, rules_kept, stage_older}
 import storage.world_templates.{FolderProblem, clone_world as clone_world_folder, look_to_clone, look_to_remove, remove_world as remove_world_folder, replace_settings, stage_new, write_settings}
@@ -538,7 +538,7 @@ import world.lodestone.{TrackerTick, lodestone_tick, with_component}
 import world.maps.{Carrier, Carriers, DECORATION_TYPES, MapData, MapLoan, MapSent, collect_map_ids, decoration_type, tracks as decoration_counts, decoration_name, filled_map, index_id, is_filled_map, map_id, map_of, next_map_id}
 import world.boss_bars.{BossBar, BossSent, Viewer as BarViewer, color_named, overlay_named, same_text, saved_id as boss_bars_id, BarWish}
 import world.scheduled.{ScheduledEvents, Scheduled as ScheduledRun, saved_id as scheduled_id}
-import world.game_rule_map.{RULES, game_rules_id, rule_enabled, rule_is_number, rule_range}
+import world.game_rule_map.{RULES, game_rules_id, rule_enabled, rule_is_number, rule_of_world, rule_range}
 import world.raids.{RaidNews, RaidView, raid_at, LOSS, MAX_OMEN, ONGOING, PRE_RAID_TICKS, Raid, Raids, STOPPED, VICTORY, dist_sqr as raid_dist, raider_types, raid_name, raid_name_remaining, raid_over_name, raids_id, ravager_rider, status_name as raid_status_word}
 import world.stopwatches.{Watch, stopwatches_id}
 import world.scoreboard.{ALLY_TAME, Allegiance, Change, Objective, Scoreboard, RULE_ALWAYS, RULE_OTHER_TEAMS, RULE_OWN_TEAM, ScoreSent, Team, collision_name, color_name, color_rgb, format_on_wire, read_only, saved_id as scoreboard_id, slot_name, slot_of, team_pushes, visibility_name, criteria_named}
@@ -2889,7 +2889,8 @@ struct StateNotice {
 // What of a world's state, by its handle and field, or which rule.
 enum StateNoted {
     Field(u64, u32)
-    Rule(String)
+    // With the world that has its own, by its handle, or 0 for the server's.
+    Rule(String, u64)
 }
 
 // A plugin whose tick budget was spent before it could be told a change: its load, and the
@@ -40887,6 +40888,8 @@ impl Network {
         let temporary = Network.asks_temporary(settings)
         let finds_spawn = not temporary and self.kept_settings(name) == none and not (comes_back and self.has_folder(name)) and if let p = plan { p.made == 0 } else { true }
         let asked = if let given = plan { some((given.made, given.without)) } else { none }
+        // One that was there before keeps the rules it has.
+        let is_new = temporary or (self.kept_settings(name) == none and not (comes_back and self.has_folder(name)))
         let (dim, stores, id) = match self.world_made_now(sequence, name, settings) {
             ok(made) => made,
             err(problem) => {
@@ -40899,6 +40902,11 @@ impl Network {
         self.close_rules()
         let d = self.publish_world(sequence, dim, some(stores), true, plan)
         if temporary { self.temporary_worlds.insert(d) }
+        if is_new {
+            if let Tag.Compound(own_rules) = wanted.find(String("rules")) {
+                for (rule, value) in own_rules { self.give_own_rule(d, rule, value.number_bool() ?? false) }
+            }
+        }
         if let parts = asked { self.worlds_made.insert(d, parts) }
         var state = current.value.copy()
         state.opened(name, d, id)
@@ -40968,7 +40976,7 @@ impl Network {
             given.insert(String("dimension_type"), Tag.Str(String(world.kind.dimension_type())))
             given.insert(String("generator"), Tag.Str(String(world.kind.generator())))
         }
-        for part in ["older", "made", "without"] { _ = given.remove(String(part)) }
+        for part in ["older", "rules", "made", "without"] { _ = given.remove(String(part)) }
         self.say_now(Entry.info(log_older_world_brings(loc, by.copy(), world.folder.copy(), (world.bytes >> 20) + 1)))
         let began = unsafe { Instant.now() }
         // Players' clients give up on a server that says nothing for 30 seconds, and the hang guard before
@@ -48632,7 +48640,47 @@ impl Network {
         self.bind_world_rows()
         let why = cause else return
         if not self.hooks.has(EVENT_GAME_RULE_CHANGE) { return }
-        self.note_state(StateNotice { what: StateNoted.Rule(name.copy()), cause: why, before: Tag.Str(before), after: Tag.Str(after) })
+        self.note_state(StateNotice { what: StateNoted.Rule(name.copy(), 0), cause: why, before: Tag.Str(before), after: Tag.Str(after) })
+    }
+
+    // Whether a plugin made the level `d`, rather than opened one of the server's own again.
+    fn plugin_made(self, d: usize) -> bool {
+        return self.dynamic_handles.contains(d) and self.own_closed_at(self.world.dims[d].id) == none
+    }
+
+    // Whether the level `d` has its own value of the rule `name`, as the worlds plugins make can have
+    // of some (CAL-3260).
+    fn has_own_rule(self, d: usize, name: String) -> bool {
+        return rule_of_world(name) and self.plugin_made(d)
+    }
+
+    // The rule `name` as `/gamerule` in the level `d` tells it; none where there's no such rule.
+    fn rule_in(self, d: usize, name: String) -> i32? {
+        if not self.has_own_rule(d, name) { return self.world.game_rules.value_of(name.copy()) }
+        return some(if if name == "pvp" { self.pvp_in(d) } else { self.spawn_mobs_in(d) } { 1 } else { 0 })
+    }
+
+    // Gives the level `d` its own value of the rule `name`, one of `rule_of_world`, saved with it.
+    fn give_own_rule(mut self, d: usize, name: String, on: bool) {
+        if name == "pvp" { self.world.dims[d].pvp_override = some(on) } else { self.world.dims[d].spawn_mobs_override = some(on) }
+        self.world.dims[d].border.dirty = true
+    }
+
+    // The rule `name` set to `value` in the level `d`: its own where it has one, saved with it, else the
+    // server's, which every other world goes by.
+    fn set_rule_in(mut self, d: usize, name: String, value: i32, cause: u32) {
+        if not self.has_own_rule(d, name) {
+            self.world.game_rules.set(name.copy(), value)
+            self.rule_changed(name.copy(), value, some(cause))
+            return
+        }
+        let (was, on) = ((self.rule_in(d, name) ?? 0) != 0, value != 0)
+        self.give_own_rule(d, name, on)
+        if was != on and self.hooks.has(EVENT_GAME_RULE_CHANGE) {
+            let world = self.plugin_world_handle(d)
+            self.note_state(StateNotice { what: StateNoted.Rule(name.copy(), world), cause: cause, before: Tag.Str("{was}"), after: Tag.Str("{on}") })
+        }
+        self.world_state_changed(some(cause))
     }
 
     // Tells plugins what changed since the last barrier. Not where it's changed, as some of those
@@ -48654,7 +48702,12 @@ impl Network {
                     fields.insert(String("what"), Tag.Int(i32.wrap(what)))
                     EVENT_WORLD_STATE_CHANGE
                 },
-                StateNoted.Rule(rule) => {
+                StateNoted.Rule(rule, world) => {
+                    if world != 0 {
+                        // Unloaded since.
+                        if self.plugin_world_slot(world) == none { continue }
+                        fields.insert(String("world"), Tag.Long(i64.wrap(world)))
+                    }
                     fields.insert(String("rule"), Tag.Str("minecraft:{rule}"))
                     EVENT_GAME_RULE_CHANGE
                 },
@@ -49558,11 +49611,14 @@ impl Network {
                     }
                 },
                 WorldChange.Rule(name, value) => {
-                    let was = self.world.game_rules.value_of(name.copy()) ?? 0
-                    if was == value { continue }
+                    let was = self.rule_in(d, name) ?? 0
+                    if was == value {
+                        // Its own from now on, whatever the server's becomes.
+                        if self.has_own_rule(d, name) { self.set_rule_in(d, name, value, STATE_CAUSE_PLUGIN) }
+                        continue
+                    }
                     let chosen = self.choose_rule(d, name, was, value, "plugin", none) else continue
-                    self.world.game_rules.set(name.copy(), chosen)
-                    self.rule_changed(name.copy(), chosen, some(STATE_CAUSE_PLUGIN))
+                    self.set_rule_in(d, name, chosen, STATE_CAUSE_PLUGIN)
                 },
                 WorldChange.Spawn(at, yaw, pitch, first) => {
                     let spawn = Spawn { dimension: self.world.dims[d].id.copy(), pos: BlockPos { x: at.0, y: at.1, z: at.2 }, yaw: wrap_degrees(yaw), pitch: clamp_f32(pitch, -90.0, 90.0) }
@@ -128178,12 +128234,15 @@ impl Network {
             let shown = rule_shown(number ?? false, v)
             if rule_enabled(name.copy(), self.world_features() & MINECART_IMPROVEMENTS != 0) {
                 let id = player_id(con)
-                let was = self.world.game_rules.value_of(name.copy()) ?? v
+                let was = self.rule_in(con.player.dim, name) ?? v
                 let asked = if v == was { some(v) } else { self.choose_rule(con.player.dim, name, was, v, "screen", some((id.most, id.least))) }
                 let chosen = asked else continue
-                self.world.game_rules.set(name.copy(), chosen)
-                self.rule_changed(name.copy(), chosen, some(STATE_CAUSE_CLIENT))
+                self.set_rule_in(con.player.dim, name, chosen, STATE_CAUSE_CLIENT)
                 self.rule_told(mut con, name.copy(), chosen != 0)
+                if self.plugin_made(con.player.dim) and not self.has_own_rule(con.player.dim, name) {
+                    let note = Component.literal(rule_everywhere(self.player_locale(con), name))
+                    self.system_message(mut con, note)
+                }
             } else {
                 self.logs.push(Entry.warn("Tried to set invalid game rule 'minecraft:{name}' to value '{shown}'"))
             }
@@ -133145,7 +133204,8 @@ impl Network {
                     // `sendGameRuleValues` (CAL-505).
                     var values = List<GameRuleValue>()
                     for (id, value) in self.world.game_rules.shown() {
-                        values.push(GameRuleValue { id: id.copy(), value: value.copy() })
+                        let here = if self.has_own_rule(con.player.dim, id.path) { rule_shown(false, self.rule_in(con.player.dim, id.path) ?? 0) } else { value.copy() }
+                        values.push(GameRuleValue { id: id.copy(), value: here })
                     }
                     self.send(mut con, ClientboundGameRuleValues { values: values }, State.Play)
                 }
@@ -158245,9 +158305,10 @@ impl Network {
     // `commands.gamerule.not_set`, else set, `GameRules.set`, what vanilla's server does as it
     // changes, `onGameRuleChanged`, then the source and the operators told,
     // `commands.gamerule.set`. Either gives its value, true as 1 and false as 0,
-    // `getCommandResult`.
+    // `getCommandResult`. In a world that a plugin made it's that world's own rule where it can have
+    // one; the source is told that any other changes every world's (CAL-3260).
     fn gamerule_command(mut self, source: Source, name: own String, value: i32?) -> i32 ! Failure {
-        let current = self.world.game_rules.value_of(name.copy()) ?? 0
+        let current = self.rule_in(source.dim, name) ?? 0
         let number = rule_is_number(name.copy()) ?? false
         let given = value else {
             let shown = rule_shown(number, current)
@@ -158260,10 +158321,15 @@ impl Network {
         }
         let who = self.source_who(source)
         if let chosen = self.choose_rule(source.dim, name, current, given, "command", who) {
-            self.world.game_rules.set(name.copy(), chosen)
-            self.rule_changed(name.copy(), chosen, some(STATE_CAUSE_COMMAND))
+            self.set_rule_in(source.dim, name, chosen, STATE_CAUSE_COMMAND)
         }
         self.success(source, Component.translatable_args("commands.gamerule.set", [named_text(name.copy()), named_text(shown)]), true)
+        if self.plugin_made(source.dim) and not self.has_own_rule(source.dim, name) {
+            // RCON has all it's told in one line otherwise.
+            let gap = if source.output == Output.Rcon { "\n" } else { "" }
+            let note = Component.literal("{gap}{rule_everywhere(self.source_locale(source), name)}")
+            self.success(source, note, false)
+        }
         return given
     }
 

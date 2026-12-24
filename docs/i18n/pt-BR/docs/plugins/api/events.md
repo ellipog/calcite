@@ -1364,6 +1364,7 @@ Uma regra do jogo tem um novo valor. Entregue na próxima barreira de plugins, e
 | `cause` | [`enum:StateCause`](types.md#statecause) | não | O que a mudou, o último caso tenham sido vários. |
 | `before` | `str` | não | O valor anterior: `true`, `false` ou um número inteiro. |
 | `after` | `str` | não | O valor atual. |
+| `world` | [`handle:world`](README.md#handles) | não | O mundo que tem a regra só para si, um criado por um plugin. Omitido para uma regra do servidor, que os outros mundos compartilham. Enviado por hosts a partir da 1.26. Opcional. |
 
 ## explosion_blocks
 
@@ -2674,7 +2675,7 @@ Um comando, um jogador ou um plugin está prestes a mudar uma regra de jogo. Can
 
 | Campo | Tipo | Mutável | Descrição |
 | --- | --- | --- | --- |
-| `world` | [`handle:world`](README.md#handles) | não | O mundo de quem a muda. A regra muda em todos os mundos. |
+| `world` | [`handle:world`](README.md#handles) | não | O mundo de quem a muda. A regra muda em todos os mundos, mas `pvp` e `spawn_mobs` só nesse se um plugin o criou. |
 | `rule` | `str` | não | A regra, como `keep_inventory`. |
 | `was` | `i32` | não | O que vale agora. Uma regra de sim ou não é 1 ou 0. |
 | `value` | `i32` | sim | O que vai valer. Um valor que a regra não aceita vira o mais próximo que ela aceita. |

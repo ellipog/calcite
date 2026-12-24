@@ -1364,6 +1364,7 @@ A game rule has a new value. Delivered at the next plugin barrier, in order with
 | `cause` | [`enum:StateCause`](types.md#statecause) | no | What changed it, the last where several did. |
 | `before` | `str` | no | The value before: `true`, `false` or a whole number. |
 | `after` | `str` | no | The value now. |
+| `world` | [`handle:world`](README.md#handles) | no | The world whose own rule it is, one that a plugin made. Left out for a rule of the server, which the other worlds share. Hosts from 1.26 on send it. Optional. |
 
 ## explosion_blocks
 
@@ -2674,7 +2675,7 @@ A command, a player or a plugin is about to change a game rule. Cancelling leave
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
-| `world` | [`handle:world`](README.md#handles) | no | The world of whoever changes it. The rule changes in every world. |
+| `world` | [`handle:world`](README.md#handles) | no | The world of whoever changes it. The rule changes in every world, but `pvp` and `spawn_mobs` only in that one if a plugin made it. |
 | `rule` | `str` | no | The rule, such as `keep_inventory`. |
 | `was` | `i32` | no | What it is now. A rule that's on or off is 1 or 0. |
 | `value` | `i32` | yes | What it's to be. A value the rule can't have becomes the closest one it can. |

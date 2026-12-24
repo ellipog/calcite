@@ -70,7 +70,7 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 | `storage` | 任意。既定値の `anvil`、またはプラグインの[ストレージの取得](../../../../../docs/plugins/STORAGE.md)の名前。 |
 | `source` | 任意。`anvil` でのみ使えます。ワールドがまだないときにコピーするテンプレートの名前。 |
 
-`world_open` は、Java から変換したプラグインのように、同じ呼び出しの中でワールドが必要なコードのためのもので、その間ティックを止めます。`storage` と `source` は受け取りません。保存済みのワールドは、渡された設定に関係なく元の設定を保ちます。その設定はワールドの `data/minecraft/world_gen_settings.dat` にあり、ワールドを閉じている間にプラグインがそこで変更した内容は反映されます。さらに7つのキーを使えます。`generator` が `minecraft:flat` のとき、コンパウンド `flat` は `server.properties` の `generator_settings` と同じ内容です。`minecraft:debug` なら、すべてのブロック状態が並ぶワールドになります。`biome` は、ノイズ設定を使うワールド全体に使う1つのバイオームの ID です。`stem` は、データパックのディメンションと同じ形でワールドの `type` と `generator` を持つコンパウンドで、`dimension_type`、`generator`、`flat` の代わりに使います。`structures` は byte で、0 なら構造物のないワールドになります。`temporary` は byte で、1 なら閉じたとき、またはクラッシュ後の次回の起動時に削除されるワールドになり、`world_load` と `world_unload` はこのワールドについては発火しません。`made` と `without` は、プラグインが[地形を自分で生成する](worldgen.md#in-the-running-plugin)ワールドのためのものです。`older` は、26.1 より前の Bukkit サーバーでプラグインが作り、サーバーのワールドの隣にフォルダーがあるワールドの名前です。`name` のフォルダーがまだなければ、サーバーが先にそのフォルダーをコピーします。元のフォルダーは変更されません。`whole_world` が必要です。新しいワールドのスポーン地点は、プラグインが地形の一部を生成する場合を除き、バニラが新しいワールドに選ぶ場所になり、`world_look` の `spawn` で分かります。
+`world_open` は、Java から変換したプラグインのように、同じ呼び出しの中でワールドが必要なコードのためのもので、その間ティックを止めます。`storage` と `source` は受け取りません。保存済みのワールドは、渡された設定に関係なく元の設定を保ちます。その設定はワールドの `data/minecraft/world_gen_settings.dat` にあり、ワールドを閉じている間にプラグインがそこで変更した内容は反映されます。さらに8つのキーを使えます。`generator` が `minecraft:flat` のとき、コンパウンド `flat` は `server.properties` の `generator_settings` と同じ内容です。`minecraft:debug` なら、すべてのブロック状態が並ぶワールドになります。`biome` は、ノイズ設定を使うワールド全体に使う1つのバイオームの ID です。`stem` は、データパックのディメンションと同じ形でワールドの `type` と `generator` を持つコンパウンドで、`dimension_type`、`generator`、`flat` の代わりに使います。`structures` は byte で、0 なら構造物のないワールドになります。`temporary` は byte で、1 なら閉じたとき、またはクラッシュ後の次回の起動時に削除されるワールドになり、`world_load` と `world_unload` はこのワールドについては発火しません。`made` と `without` は、プラグインが[地形を自分で生成する](worldgen.md#in-the-running-plugin)ワールドのためのものです。`rules` は `pvp` と `spawn_mobs` の一方または両方に 1 か 0 のバイトを持つコンパウンドで、新しいワールドはその値を独自に持ちます。すでにあるワールドや、以前のものからコピーしたワールドは、元の値を保ちます。`older` は、26.1 より前の Bukkit サーバーでプラグインが作り、サーバーのワールドの隣にフォルダーがあるワールドの名前です。`name` のフォルダーがまだなければ、サーバーが先にそのフォルダーをコピーします。元のフォルダーは変更されません。`whole_world` が必要です。新しいワールドのスポーン地点は、プラグインが地形の一部を生成する場合を除き、バニラが新しいワールドに選ぶ場所になり、`world_look` の `spawn` で分かります。
 
 すでに保存されているワールドは、作成時と同じ `dimension_type`、`generator`、`seed`、`storage` でのみ開けます。作成したワールドのプレイヤーと地形は、ほかのワールドと同じように動作します。再起動するとワールドは一覧から消えますが、プラグインがもう一度作成すると、保存済みのチャンクとともに戻ります。
 
@@ -173,7 +173,7 @@ pub fn watch(ctx: GlobalCtx) ! AbiError {
 | 呼び出し | 動作 | 失敗するステータス |
 | --- | --- | --- |
 | `world_state(world)` | `WorldState`。時計の `time`、何日目かを示す `day`、1 日の長さ `day_length`、月相 `moon_phase`、難易度 `difficulty`、そして雨、雷、PvP、モブのスポーンなどの `WORLD_FLAG_` ビットです。 | 読み込まれていないワールドは `stale_handle`、まだ開いている途中のワールドは `pending`、開けなかったワールドは `io_error`。ワールドのものではないハンドルは `bad_handle`。プラグインの読み込み中は `wrong_phase`。 |
-| `world_game_rule(world, rule)` | `/gamerule` の表示と同じルールの値。`true`、`false`、または数値です。`pvp` と `spawn_mobs` は、プラグインが設定したワールドではそのワールド独自の値になります。 | 上と同じものに加え、サーバーにないルールは `not_found`。 |
+| `world_game_rule(world, rule)` | `/gamerule` の表示と同じルールの値。`true`、`false`、または数値です。`pvp` と `spawn_mobs` は、プラグインが設定したワールドや、プラグインが作ったワールドで `/gamerule` により設定した場合は、そのワールド独自の値になります。 | 上と同じものに加え、サーバーにないルールは `not_found`。 |
 
 どちらも、同じ呼び出しの中で下の呼び出しにより変えた内容をすでに反映します。ただし月は、新しい時刻が適用されてから追従します。`WORLD_FLAG_TIME_RUNNING` は `/tick freeze` の間も立ったままです。よくある問いには `calcite.worlds` がこれらを使って答えます：
 
