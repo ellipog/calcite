@@ -1,0 +1,146 @@
+/// What comes into a player's sight and goes out of it, for a converted plugin on a live server (CAL-2835), as recorded
+/// on Paper 26.4.1: `PlayerTrackEntityEvent` once for each, before the client hears of it, and `PlayerUntrackEntityEvent`.
+/// A refused one isn't asked of again until the player has been away. One that goes as it's asked of is never shown, and
+/// what rides a refused vehicle is shown without it.
+module test.plugin_java_sights
+
+import protocol.play.{ClientboundSetPassengers}
+import protocol.wire.{Reader}
+import std.fs.{make_dir_all, remove_dir_all, temp_dir, write}
+import std.path.{join}
+import test.support.java_lines.{plugin_jar}
+import test.support.java_server.{Server, convert}
+import test.support.plugin_compiler.{has_wasm_ld, test_calx}
+
+const PLUGIN: str = #"
+on PlayerTrackEntityEvent
+  log "sees", e.getPlayer().getName(), e.getEntity().getType(), e.getEntity().isValid()
+  if e.getEntity().getScoreboardTags().contains("blind")
+    e.setCancelled(true)
+  end
+  if e.getEntity().getScoreboardTags().contains("going")
+    e.getEntity().remove()
+  end
+on PlayerUntrackEntityEvent
+  log "loses", e.getPlayer().getName(), e.getEntity().getType(), e.getEntity().isValid()
+"#
+
+/// The plugin logged exactly these lines since, in any order.
+fn heard(s: mut Server, want: List<str>, what: str) {
+    s.rig.tick_n(3)
+    s.listen()
+    let fine = s.faults.is_empty()
+    let faults: String = "{what}: faults: {s.faults}"
+    s.want(fine, faults)
+    var got = s.log.map(|l| l.trim_prefix("[sights] ").copy())
+    var wanted = want.map(|w| String(w))
+    got.sort()
+    wanted.sort()
+    s.want(got == wanted, "{what}: {got}, not {wanted}")
+    s.log.clear()
+}
+
+/// Runs the lines, and gives how many entities Ann's client was shown since.
+fn shown(s: mut Server, ann: usize, lines: List<str>) -> usize {
+    s.rig.clients[ann].seen.clear()
+    for line in lines { s.rig.console(line) }
+    s.rig.tick_n(3)
+    return s.rig.clients[ann].seen.len()
+}
+
+fn goes(s: mut Server, ann: usize, x: str) {
+    s.rig.console("tp Ann {x} 100 0.5")
+    s.rig.tick()
+    s.rig.accept_pending(ann)
+    s.rig.tick_n(30)
+}
+
+pub fn main() {
+    let calx = test_calx() ?? String()
+    if calx.is_empty() or not has_wasm_ld() {
+        println("ok")
+        return
+    }
+    let dir = temp_dir()!
+    let plugins = join(dir.copy(), "plugins")
+    make_dir_all(plugins)!
+    let jar = join(dir.copy(), "Sights.jar")
+    write(jar, plugin_jar("Sights", PLUGIN))!
+    let told = convert(calx, [jar], join(plugins, "sights.calcite"))
+    assert(not told.contains("aren't there") and not told.contains("never tells it"), told)
+    var s = Server.start(dir.copy())
+    s.rig.tick_n(2)
+    let ann = s.join("Ann")
+    for line in ["gamerule spawn_mobs false", "gamemode creative Ann", "fill -3 99 -3 8 99 3 stone"] { s.rig.console(line) }
+    goes(mut s, ann, "0.5")
+    s.listen()
+    s.log.clear()
+
+    let pig = shown(mut s, ann, ["summon pig 4 100 0 \{NoAI:1b,Tags:[one]\}"])
+    s.want(pig == 1, "Ann's client is shown the pig once: {pig}")
+    heard(mut s, ["sees Ann PIG true"], "a pig")
+
+    // Refused, and not asked of again, tag or no tag, until she's been away.
+    let sheep = shown(mut s, ann, ["summon sheep 5 100 0 \{NoAI:1b,Tags:[one,blind]\}"])
+    s.want(sheep == 0, "a refused one isn't shown: {sheep}")
+    heard(mut s, ["sees Ann SHEEP true"], "a refused one")
+    s.rig.console("tag @e[type=sheep] remove blind")
+    s.rig.tick_n(20)
+    heard(mut s, [], "it isn't asked of again")
+    goes(mut s, ann, "400.5")
+    heard(mut s, ["loses Ann PIG true", "loses Ann SHEEP true"], "she's far away")
+    s.rig.clients[ann].seen.clear()
+    goes(mut s, ann, "0.5")
+    let both = s.rig.clients[ann].seen.len()
+    s.want(both == 2, "both are shown as she comes back: {both}")
+    heard(mut s, ["sees Ann PIG true", "sees Ann SHEEP true"], "she's back")
+
+    // One that goes as it's asked of is never shown, and one that goes before that is never heard of.
+    let going = shown(mut s, ann, ["summon cow 4 100 1 \{NoAI:1b,Tags:[going]\}"])
+    s.want(going == 0, "one that goes as it's asked of isn't shown: {going}")
+    heard(mut s, ["sees Ann COW true"], "one that goes as it's asked of")
+    let gone = shown(mut s, ann, ["summon cow 4 100 1 \{NoAI:1b,Tags:[brief]\}", "tp @e[tag=brief] 4 -500 1", "kill @e[tag=brief]"])
+    s.listen()
+    let about = s.log.copy()
+    s.log.clear()
+    s.want(gone == about.filter(|l| l.contains("sees Ann COW")).len(), "one that's killed at once: {gone} shown, {about}")
+    s.rig.tick_n(25)
+    s.listen()
+    s.log.clear()
+
+    // What rides a refused vehicle is shown, and the client hears nothing of the vehicle.
+    _ = s.sent(ann)
+    let rider = shown(mut s, ann, ["summon minecart 6 100 0 \{Tags:[one,blind],Passengers:[\{id:\"minecraft:pig\",NoAI:1b,Tags:[one]\}]\}"])
+    s.want(rider == 1, "only the rider is shown: {rider}")
+    var riding = List<String>()
+    for (name, body) in s.sent(ann) {
+        if name != "set_passengers" { continue }
+        var r = Reader.new(body.copy())
+        let p = ClientboundSetPassengers.read(mut r)!
+        if not p.passengers.is_empty() { riding.push("{p.vehicle} {p.passengers}") }
+    }
+    s.want(riding.is_empty(), "nothing's said of what it rides: {riding}")
+    heard(mut s, ["sees Ann MINECART true", "sees Ann PIG true"], "a rider and its vehicle")
+
+    // Killed, they're out of sight once their bodies go.
+    s.rig.console("kill @e[tag=one]")
+    s.rig.tick_n(25)
+    heard(mut s, ["loses Ann PIG false", "loses Ann PIG false", "loses Ann SHEEP false", "loses Ann MINECART false"], "all of them killed")
+
+    // Players see each other.
+    let bob = s.join("Bob")
+    s.rig.tick_n(5)
+    s.rig.console("tp Bob 2.5 100 0.5")
+    s.rig.tick()
+    s.rig.accept_pending(bob)
+    s.rig.tick_n(10)
+    s.listen()
+    let met = s.log.any(|l| l.contains("sees Ann PLAYER true")) and s.log.any(|l| l.contains("sees Bob PLAYER true"))
+    let meeting: String = "they see each other: {s.log}"
+    s.want(met, meeting)
+
+    s.stop()
+    s.all_well()
+    remove_dir_all(dir)!
+    println("ok")
+}

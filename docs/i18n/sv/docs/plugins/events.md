@@ -526,7 +526,7 @@ En `"block_break"` kan inte avbrytas när framstegsbelöningarna som den utlöse
 | `"vehicle_meet"` | ja | `entity`, `world`, `other`?, `pos`?, `motion`?, `boards` |
 | `"mob_move"` | ja | `entity`, `world`, `from`, `to`*, `from_yaw`, `from_pitch`, `yaw`*, `pitch`* |
 | `"vehicle_tick"` | nej | `entity`, `world` |
-| `"entity_track"` | ja | `player`, `entity`, `on` |
+| `"entity_track"` | ja | `player`, `entity`, `on`, `gone`? |
 | `"equipment_change"` | nej | `entity`, `world`, `changes` |
 
 `"entity_add"`, `"entity_remove"`, `"vehicle_move"` och `"portal_touch"` utlöses när ticken slutar, för det som hände i den. Entiteten i `"entity_remove"` är borta då, så läs `body`. Till skillnad från `"entity_spawn"` utlöses `"entity_add"` även för det som laddas med sin chunk eller kommer från en annan dimension.

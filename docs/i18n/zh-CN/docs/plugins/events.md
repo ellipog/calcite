@@ -526,7 +526,7 @@ API 1.5 新增 `"world_restore_result"`，即 `world_restore` 调用的结果。
 | `"vehicle_meet"` | 是 | `entity`, `world`, `other`?, `pos`?, `motion`?, `boards` |
 | `"mob_move"` | 是 | `entity`, `world`, `from`, `to`*, `from_yaw`, `from_pitch`, `yaw`*, `pitch`* |
 | `"vehicle_tick"` | 否 | `entity`, `world` |
-| `"entity_track"` | 是 | `player`, `entity`, `on` |
+| `"entity_track"` | 是 | `player`, `entity`, `on`, `gone`? |
 | `"equipment_change"` | 否 | `entity`, `world`, `changes` |
 
 `"entity_add"`、`"entity_remove"`、`"vehicle_move"` 和 `"portal_touch"` 在刻结束时触发，针对这一刻里发生的事。`"entity_remove"` 的实体此时已经不在，请读取 `body`。与 `"entity_spawn"` 不同，随区块加载或来自其他维度的实体也会触发 `"entity_add"`。

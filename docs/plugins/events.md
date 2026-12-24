@@ -526,7 +526,7 @@ A `"block_break"` can't be cancelled once the advancement rewards it sets off ru
 | `"vehicle_meet"` | yes | `entity`, `world`, `other`?, `pos`?, `motion`?, `boards` |
 | `"mob_move"` | yes | `entity`, `world`, `from`, `to`*, `from_yaw`, `from_pitch`, `yaw`*, `pitch`* |
 | `"vehicle_tick"` | no | `entity`, `world` |
-| `"entity_track"` | yes | `player`, `entity`, `on` |
+| `"entity_track"` | yes | `player`, `entity`, `on`, `gone`? |
 | `"equipment_change"` | no | `entity`, `world`, `changes` |
 
 `"entity_add"`, `"entity_remove"`, `"vehicle_move"` and `"portal_touch"` fire as the tick ends, for what happened in it. The entity of `"entity_remove"` is gone by then, so read `body`. Unlike `"entity_spawn"`, `"entity_add"` also fires for what loads with its chunk or comes from another dimension.

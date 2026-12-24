@@ -3276,7 +3276,7 @@ Um barco ou um carrinho de mina teve seu tick, tenha se movido ou não. Dispara 
 
 ## entity_track
 
-Uma entidade chegou perto o bastante para um jogador vê-la, ou saiu da vista dele. Cancelar o primeiro a esconde dele, e o evento dispara de novo a cada tick em que ela está escondida. O segundo não pode ser cancelado e não dispara para uma entidade que não está mais no mundo.
+Uma entidade chegou perto o bastante para um jogador vê-la, ou saiu da vista dele. Dispara ao fim do tick, e é então que ela é mostrada. Cancelar o primeiro a esconde dele até que ele tenha ficado fora do alcance dela. O segundo não pode ser cancelado. Ele também dispara para a que foi escondida assim e para a que não está mais no mundo, mas não quando o próprio jogador sai.
 
 | ID | Desde | Escopos | Cancelável | Recurso |
 | --- | --- | --- | --- | --- |
@@ -3287,6 +3287,7 @@ Uma entidade chegou perto o bastante para um jogador vê-la, ou saiu da vista de
 | `player` | [`handle:player`](README.md#handles) | não | O jogador. |
 | `entity` | [`handle:entity`](README.md#handles) | não | A entidade, que pode ser um jogador. |
 | `on` | `bool` | não | True quando ele está prestes a vê-la, false quando deixa de vê-la. |
+| `gone` | `nbt` | não | O que a entidade era, se ela não está mais no mundo: uma lista com um compound, com `entity`, `world` e `body`, seus dados salvos. Opcional. |
 
 ## equipment_change
 

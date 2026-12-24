@@ -526,7 +526,7 @@ Um `"block_break"` não pode ser cancelado quando as recompensas de conquistas q
 | `"vehicle_meet"` | sim | `entity`, `world`, `other`?, `pos`?, `motion`?, `boards` |
 | `"mob_move"` | sim | `entity`, `world`, `from`, `to`*, `from_yaw`, `from_pitch`, `yaw`*, `pitch`* |
 | `"vehicle_tick"` | não | `entity`, `world` |
-| `"entity_track"` | sim | `player`, `entity`, `on` |
+| `"entity_track"` | sim | `player`, `entity`, `on`, `gone`? |
 | `"equipment_change"` | não | `entity`, `world`, `changes` |
 
 `"entity_add"`, `"entity_remove"`, `"vehicle_move"` e `"portal_touch"` disparam quando o tick termina, pelo que aconteceu nele. A entidade de `"entity_remove"` já não está lá, então leia `body`. Ao contrário de `"entity_spawn"`, `"entity_add"` também dispara para o que é carregado com o chunk ou vem de outra dimensão.

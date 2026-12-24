@@ -3276,7 +3276,7 @@ En båt eller en gruvevogn hadde ticken sin, enten den beveget seg eller ikke. D
 
 ## entity_track
 
-En entitet kom så nær at en spiller kan se den, eller forsvant ut av syne for dem. Avbryter du det første, skjules den for dem, og hendelsen utløses på nytt hver tick den er skjult. Det andre kan ikke avbrytes, og utløses ikke for en entitet som er borte fra verdenen.
+En entitet kom så nær at en spiller kan se den, eller forsvant ut av syne for dem. Utløses når ticken er over, og det de får se, vises da. Avbryter du det første, skjules den for dem til de har vært utenfor synsvidde av den. Det andre kan ikke avbrytes. Det utløses også for en som ble skjult slik, og for en som er borte fra verdenen, men ikke når spilleren selv forlater spillet.
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
@@ -3287,6 +3287,7 @@ En entitet kom så nær at en spiller kan se den, eller forsvant ut av syne for 
 | `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
 | `entity` | [`handle:entity`](README.md#handles) | nei | Entiteten, som også kan være en spiller. |
 | `on` | `bool` | nei | True når de skal til å se den, false når de ikke gjør det lenger. |
+| `gone` | `nbt` | nei | Hva entiteten var, hvis den er borte fra verdenen: en liste med ett compound, med `entity`, `world` og `body`, de lagrede dataene. Valgfritt. |
 
 ## equipment_change
 

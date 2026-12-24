@@ -3276,7 +3276,7 @@ Un bote o una vagoneta tuvo su tick, se moviera o no. Se dispara en cada tick po
 
 ## entity_track
 
-Una entidad se acercó lo bastante para que un jugador la vea, o salió de su vista. Cancelar lo primero se la oculta, y el evento se dispara de nuevo en cada tick en que está oculta. Lo segundo no se puede cancelar, y no se dispara por una entidad que ya no está en el mundo.
+Una entidad se acercó lo bastante para que un jugador la vea, o salió de su vista. Se dispara al terminar el tick, y es entonces cuando se le muestra. Cancelar lo primero se la oculta hasta que haya estado fuera de su alcance. Lo segundo no se puede cancelar. También se dispara por la que se ocultó así y por la que ya no está en el mundo, pero no cuando es el propio jugador quien se va.
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
@@ -3287,6 +3287,7 @@ Una entidad se acercó lo bastante para que un jugador la vea, o salió de su vi
 | `player` | [`handle:player`](README.md#handles) | no | El jugador. |
 | `entity` | [`handle:entity`](README.md#handles) | no | La entidad, que puede ser un jugador. |
 | `on` | `bool` | no | True cuando está a punto de verla, false cuando deja de verla. |
+| `gone` | `nbt` | no | Lo que era la entidad, si ya no está en el mundo: una lista con un compound, con `entity`, `world` y `body`, sus datos guardados. Opcional. |
 
 ## equipment_change
 

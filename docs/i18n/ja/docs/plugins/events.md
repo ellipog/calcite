@@ -526,7 +526,7 @@ API 1.4 では画面を開き直さずにボタンを更新できます。`event
 | `"vehicle_meet"` | はい | `entity`, `world`, `other`?, `pos`?, `motion`?, `boards` |
 | `"mob_move"` | はい | `entity`, `world`, `from`, `to`*, `from_yaw`, `from_pitch`, `yaw`*, `pitch`* |
 | `"vehicle_tick"` | いいえ | `entity`, `world` |
-| `"entity_track"` | はい | `player`, `entity`, `on` |
+| `"entity_track"` | はい | `player`, `entity`, `on`, `gone`? |
 | `"equipment_change"` | いいえ | `entity`, `world`, `changes` |
 
 `"entity_add"`、`"entity_remove"`、`"vehicle_move"`、`"portal_touch"` は、ティックの終わりに、そのティックで起きたことについて発火します。`"entity_remove"` のエンティティはそのときもういないため、`body` を読んでください。`"entity_spawn"` と違い、`"entity_add"` はチャンクと一緒に読み込まれたものや、ほかのディメンションから来たものでも発火します。

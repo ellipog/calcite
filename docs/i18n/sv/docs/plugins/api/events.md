@@ -3276,7 +3276,7 @@ En båt eller en gruvvagn hade sin tick, vare sig den rörde sig eller inte. Den
 
 ## entity_track
 
-En entitet kom så nära att en spelare kan se den, eller försvann ur deras synhåll. Avbryter du det första döljs den för dem, och händelsen utlöses igen varje tick den är dold. Det andra kan inte avbrytas och utlöses inte för en entitet som är borta från världen.
+En entitet kom så nära att en spelare kan se den, eller försvann ur deras synhåll. Utlöses när ticken är över, och det de får se visas då. Avbryter du det första döljs den för dem tills de har varit utom synhåll för den. Det andra kan inte avbrytas. Det utlöses också för en som doldes så och för en som är borta från världen, men inte när spelaren själv lämnar.
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
@@ -3287,6 +3287,7 @@ En entitet kom så nära att en spelare kan se den, eller försvann ur deras syn
 | `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
 | `entity` | [`handle:entity`](README.md#handles) | nej | Entiteten, som också kan vara en spelare. |
 | `on` | `bool` | nej | True när de just ska få se den, false när de inte längre gör det. |
+| `gone` | `nbt` | nej | Vad entiteten var, om den är borta från världen: en lista med ett compound, med `entity`, `world` och `body`, dess sparade data. Valfritt. |
 
 ## equipment_change
 

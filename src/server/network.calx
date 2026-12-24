@@ -128,7 +128,7 @@ import plugin.virtual_hud.{HudView}
 import protocol.play.{ClientboundCommands, ClientboundTabList, NodeKind}
 import protocol.play.{ADD_PLAYER, UPDATE_LISTED, UPDATE_LIST_ORDER}
 import server.fake_entities.{FakeEntities, ShownEntity}
-import server.hiding.{Everyone, Hiding, Sifted, names_someone}
+import server.hiding.{Everyone, Hiding, Sifted, Sight, names_someone}
 import server.type_displays.{Anchor as DisplayAnchor, AnchorKey as DisplayKey, Models as DisplayModels, TypeDisplays}
 import std.nbt.{Tag as PluginTag, encode_any as encode_plugin_tag}
 import world.entities.{CompactFalling, Enchanted, same_places, IsoMobLane, MobClaims, MobSight, run_iso_mob_lane, sight_of, Entity, DeferredEntityItem, FALLING}
@@ -1190,6 +1190,8 @@ struct Connection {
     virtual_hud: SortedMap<u64, HudView> = SortedMap<u64, HudView>()
     // What plugins hide from the player, none while they hide nothing from anyone (CAL-2835).
     hiding: Box<Hiding>? = none
+    // Which entities their client is shown, where a plugin listens to that (CAL-2835).
+    sight: Box<Sight>? = none
     // What a plugin has their hearts scaled to, so their client shows that many however much health
     // they may have, what that was where it's turned off, and what it has their compass point at
     // (CAL-2835).
@@ -5887,9 +5889,6 @@ struct Player {
     trade_told: (bool, bool, Tag?)? = none
     // The entities they'd come to see, where plugins are asked of it first, `tell_sights`, those they lost
     // sight of, and the one that plugins let them see now (CAL-2835).
-    wants_see: List<i32> = List<i32>()
-    lost_sight: List<i32> = List<i32>()
-    sight_let: i32? = none
     respawn: RespawnConfig? = none
     // What sits on their shoulders, a parrot as it's saved with its type, `shoulderEntityLeft`
     // and `shoulderEntityRight`, saved as `ShoulderEntityLeft` and `ShoulderEntityRight`; and the
@@ -95211,9 +95210,11 @@ impl Network {
         if visible {
             if not has {
                 // Plugins are asked at the tick's end, and it's looked at again then (CAL-2835).
-                if self.asks_sights and con.player.sight_let != some(b.id) {
-                    if not con.player.wants_see.contains(b.id) { con.player.wants_see.push(b.id) }
-                    return false
+                if self.asks_sights {
+                    var s = con.sight.take() ?? Box(Sight())
+                    let lets = s.value.lets(b.id)
+                    con.sight = some(s)
+                    if not lets { return false }
                 }
                 tr.add_viewer(pid, con.conn.slot())
                 self.seen_gen += 1
@@ -95222,7 +95223,6 @@ impl Network {
         } else if has {
             tr.remove_viewer(pid, false)
             self.seen_gen += 1
-            if self.asks_sights { con.player.lost_sight.push(b.id) }
             // Seen by none, its debug views' sources go, `dropEntity` (CAL-505).
             if tr.seen_by.is_empty() {
                 let (most, least) = b.uuid
@@ -96906,7 +96906,7 @@ impl Network {
     }
 
     fn can_compact_falling_online(self, d: usize) -> bool {
-        if not self.compact_falling_online_enabled or not self.hiders.is_empty() or self.dry != none or self.link.recording() or self.link.replaying() or self.world.settings.rig_gate or self.net_hooks.active() or not self.given_seeds.is_empty() or not self.group_ranges.is_empty() or self.pairs_held == some(d) or self.connections.len() > 64usize or self.levels[d].has_xray() or self.levels[d].debug_views.awake {
+        if not self.compact_falling_online_enabled or not self.hiders.is_empty() or self.asks_sights or self.dry != none or self.link.recording() or self.link.replaying() or self.world.settings.rig_gate or self.net_hooks.active() or not self.given_seeds.is_empty() or not self.group_ranges.is_empty() or self.pairs_held == some(d) or self.connections.len() > 64usize or self.levels[d].has_xray() or self.levels[d].debug_views.awake {
             return false
         }
         for slot in 0..self.connections.len() {
@@ -101203,7 +101203,7 @@ impl Network {
     fn tell_ways(mut self) {
         let moves = self.dry == none and self.plugins_listen(EVENT_VEHICLE_MOVE)
         let touches = self.dry == none and self.plugins_listen(EVENT_PORTAL_TOUCH)
-        let ways = self.dry == none and (self.plugins_listen(EVENT_ENTITY_ADD) or self.plugins_listen(EVENT_ENTITY_REMOVE))
+        let ways = self.dry == none and (self.plugins_listen(EVENT_ENTITY_ADD) or self.plugins_listen(EVENT_ENTITY_REMOVE) or self.plugins_listen(EVENT_ENTITY_TRACK))
         let ticks = self.dry == none and self.plugins_listen(EVENT_VEHICLE_TICK)
         let runs_in = self.dry == none and self.plugins_listen(EVENT_VEHICLE_MEET)
         let walks = self.dry == none and self.plugins_listen(EVENT_MOB_MOVE)
@@ -101212,55 +101212,132 @@ impl Network {
         self.telling_meets = runs_in
         if walks { self.tell_mob_moves() } else if not self.mobs_at.is_empty() { self.mobs_at = Map<i32, (usize, (f64, f64, f64, f32, f32))>() }
         if touches { self.tell_portals() }
+        self.tell_sights()
         if ways or self.telling_ways { self.tell_comings(ways) }
         self.telling_ways = ways
         self.tell_late_acts()
-        if self.asks_sights { self.tell_sights() }
-        self.asks_sights = self.dry == none and self.plugins_listen(EVENT_ENTITY_TRACK)
         let wears = self.dry == none and self.plugins_listen(EVENT_EQUIPMENT_CHANGE)
         if wears { self.tell_gear() } else if self.telling_gear { self.gear_at = Map<i32, List<Tag?>>() }
         self.telling_gear = wears
     }
 
-    // `entity_track` of what each player came to see in this tick or lost sight of (CAL-2835).
+    // Asks plugins, as the levels' ticks are over, of what came into each player's sight, and tells them of what's
+    // out of it, `entity_track` (CAL-2835). What they let through is shown at once, as it is by now, so nothing of
+    // the tick is missed. What went meanwhile is never told of. As recorded on Paper 26.4.1, one a plugin keeps from
+    // a player isn't asked of again until they've been out of its sight, and what's gone from the world is told of too.
     fn tell_sights(mut self) {
-        for slot in 0..self.connections.len() {
-            var wants = List<i32>()
-            var lost = List<i32>()
-            if let held = mut self.connections[slot] {
-                if let c = mut held.value {
-                    if c.player.wants_see.is_empty() and c.player.lost_sight.is_empty() { continue }
-                    wants = c.player.wants_see.copy()
-                    lost = c.player.lost_sight.copy()
-                    c.player.wants_see.clear()
-                    c.player.lost_sight.clear()
-                }
-            }
-            if wants.is_empty() and lost.is_empty() { continue }
+        let asks = self.dry == none and self.hooks.has(EVENT_ENTITY_TRACK)
+        if not asks and not self.asks_sights { return }
+        if asks and not self.asks_sights {
+            for d in 0..self.entities.len() { self.ensure_falling_materialized(d, true) }
+        }
+        self.asks_sights = asks
+        for slot in self.by_joining() {
             var con = self.take_conn(slot) else continue
-            for id in lost { _ = self.track_let(mut con, id, false) }
-            for id in wants {
-                if self.track_let(mut con, id, true) != some(true) { continue }
-                con.player.sight_let = some(id)
-                let target = self.slot_of_entity(id)
-                self.look_again(mut con, id, target)
-                con.player.sight_let = none
+            if let held = con.sight.take() {
+                var s = held
+                let waits = s.value.waits.copy()
+                s.value.waits.clear()
+                if con.closing or con.gone or not in_world(con) or not asks {
+                    // Nobody listens any more, so what was kept from them is shown.
+                    var kept = waits
+                    for id in s.value.refused { kept.push(id) }
+                    if con.closing or con.gone or not in_world(con) { kept.clear() }
+                    for id in kept { self.sight_open(mut con, id) }
+                    self.put_conn(slot, con)
+                    continue
+                }
+                var ended = List<i32>()
+                for id in s.value.shown { if not self.shown_to(con, id) { ended.push(id) } }
+                for id in s.value.refused { if not self.near_to(con, id) { ended.push(id) } }
+                ended.sort()
+                for id in ended {
+                    s.value.shown.remove(id)
+                    if s.value.refused.contains(id) {
+                        s.value.refused.remove(id)
+                        if let h = mut con.hiding { h.value.forget(id) }
+                    }
+                }
+                con.sight = some(s)
+                for id in ended { self.untrack_told(mut con, id) }
+                for id in waits { self.track_asked(mut con, id) }
             }
             self.put_conn(slot, con)
         }
     }
-
-    // Whether plugins have the player see the entity `id`, or hear that they no longer do, or `none` where
-    // it's gone.
-    fn track_let(mut self, con: mut Connection, id: i32, on: bool) -> bool? {
-        if self.entity_column(con.player.dim, id) == none and self.slot_of_entity(id) == none { return none }
-        let handle = self.entity_interact_handle(id) else return none
-        var fields = JavaHashMap<String, Tag>()
-        fields.insert(String("entity"), Tag.Long(i64.wrap(handle)))
-        fields.insert(String("on"), Tag.Byte(if on { 1i8 } else { 0i8 }))
-        return some(not self.client_player_event(mut con, EVENT_ENTITY_TRACK, fields).cancelled)
+    // Whether the client of the player `con` is shown the entity `id`, in their level.
+    fn shown_to(self, con: Connection, id: i32) -> bool {
+        let held = self.entities[con.player.dim] else return false
+        let es = held.value else return false
+        return if let tr = es.trackers.find(id) { tr.seen_set.contains(con.player.entity_id) } else { false }
     }
 
+    // Whether the entity `id` is in the sight of the player `con`, shown or not.
+    fn near_to(self, con: Connection, id: i32) -> bool {
+        var spot: (f64, f64)? = none
+        if let slot = self.slot_of_entity(id) {
+            if let held = self.connections[slot] { if let c = held.value { if c.player.dim == con.player.dim { spot = some((c.player.x, c.player.z)) } } }
+        }
+        let held = self.entities[con.player.dim] else return false
+        let es = held.value else return false
+        if spot == none { if let (body, _, _, _, _) = es.list.interaction_entity(id) { spot = some((body.x, body.z)) } }
+        let (x, z) = spot else return false
+        return if let tr = es.trackers.find(id) { self.in_sight(tr, x, z, con) } else { false }
+    }
+
+    // Shows the player `con` the entity `id`, where it's still there and in their sight.
+    fn sight_open(mut self, con: mut Connection, id: i32) {
+        if let h = mut con.hiding { h.value.forget(id) }
+        let slot = self.slot_of_entity(id)
+        self.look_again(mut con, id, slot)
+    }
+
+    fn track_asked(mut self, con: mut Connection, id: i32) {
+        if not self.near_to(con, id) { return }
+        let target = self.entity_interact_handle(id) else return
+        let d = con.player.dim
+        var lets = true
+        if self.asks_sights {
+            var fields = JavaHashMap<String, Tag>()
+            fields.insert(String("entity"), Tag.Long(i64.wrap(target)))
+            fields.insert(String("on"), Tag.Byte(1))
+            lets = not self.client_player_event(mut con, EVENT_ENTITY_TRACK, fields).cancelled
+        }
+        if con.closing or con.gone or not in_world(con) or con.player.dim != d or not self.near_to(con, id) { return }
+        var s = con.sight.take() ?? Box(Sight())
+        if lets { s.value.shown.insert(id) } else { s.value.refused.insert(id) }
+        con.sight = some(s)
+        if lets {
+            self.sight_open(mut con, id)
+            return
+        }
+        // Packets that name it, such as what rides it, are gone through as for what's hidden.
+        let me = player_id(con)
+        var h = con.hiding.take() ?? Box(Hiding.new((me.most, me.least)))
+        h.value.note(id)
+        con.hiding = some(h)
+        self.sync_fast_send_slot(con.conn.slot())
+    }
+
+    // Tells plugins that the player `con` isn't shown the entity `id` any more, with what it was where it's gone.
+    fn untrack_told(mut self, con: mut Connection, id: i32) {
+        var fields = JavaHashMap<String, Tag>()
+        fields.insert(String("entity"), Tag.Long(i64.wrap(self.entity_interact_handle(id) ?? mob_handle(id))))
+        for d in 0..self.entities.len() {
+            let held = self.entities[d] else continue
+            let es = held.value else continue
+            for one in es.list.departed {
+                if one.id != id or es.list.present(id) { continue }
+                var gone = JavaHashMap<String, Tag>()
+                gone.insert(String("entity"), Tag.Long(i64.wrap(mob_handle(id))))
+                gone.insert(String("world"), Tag.Long(i64.wrap(self.plugin_world_handle(d))))
+                gone.insert(String("body"), one.saved.copy())
+                fields.insert(String("gone"), Tag.List([Tag.Compound(gone)]))
+            }
+        }
+        fields.insert(String("on"), Tag.Byte(0))
+        _ = self.client_player_event(mut con, EVENT_ENTITY_TRACK, fields)
+    }
     // `equipment_change` of each living entity whose equipment isn't what it was in the last tick, or that
     // has just come with some (CAL-2835).
     fn tell_gear(mut self) {

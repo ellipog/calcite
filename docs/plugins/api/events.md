@@ -3276,7 +3276,7 @@ A boat or a minecart had its tick, whether it moved or not. It fires in every ti
 
 ## entity_track
 
-An entity came near enough for a player to see it, or went out of their sight. Cancelling the first hides it from them, and it fires again in every tick it's hidden. The second can't be cancelled, and doesn't fire for an entity that's gone from the world.
+An entity came near enough for a player to see it, or went out of their sight. Fired as the tick ends, and what they come to see is shown then. Cancelling the first hides it from them until they've been out of its sight. The second can't be cancelled. It comes for one that was hidden so and for one that's gone from the world too, but not as the player themselves leaves.
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
@@ -3287,6 +3287,7 @@ An entity came near enough for a player to see it, or went out of their sight. C
 | `player` | [`handle:player`](README.md#handles) | no | The player. |
 | `entity` | [`handle:entity`](README.md#handles) | no | The entity, a player too. |
 | `on` | `bool` | no | True where they're about to see it, false where they no longer do. |
+| `gone` | `nbt` | no | What the entity was, if it's gone from the world: a list of one compound, with `entity`, `world` and `body`, its saved data. Optional. |
 
 ## equipment_change
 

@@ -526,7 +526,7 @@ En `"block_break"` kan ikke avbrytes etter at en belønning for et advancement h
 | `"vehicle_meet"` | ja | `entity`, `world`, `other`?, `pos`?, `motion`?, `boards` |
 | `"mob_move"` | ja | `entity`, `world`, `from`, `to`*, `from_yaw`, `from_pitch`, `yaw`*, `pitch`* |
 | `"vehicle_tick"` | nei | `entity`, `world` |
-| `"entity_track"` | ja | `player`, `entity`, `on` |
+| `"entity_track"` | ja | `player`, `entity`, `on`, `gone`? |
 | `"equipment_change"` | nei | `entity`, `world`, `changes` |
 
 `"entity_add"`, `"entity_remove"`, `"vehicle_move"` og `"portal_touch"` utløses når ticken slutter, for det som skjedde i den. Entiteten i `"entity_remove"` er borte da, så les `body`. I motsetning til `"entity_spawn"` utløses `"entity_add"` også for det som lastes inn med chunken sin eller kommer fra en annen dimensjon.
