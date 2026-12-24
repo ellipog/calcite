@@ -9,8 +9,10 @@
 module test.pack
 
 import json.tree.{Json}
+import pack.data.{Data}
 import pack.meta.{read_filter}
 import pack.resources.{Pack, Resources}
+import pack.stretch.{stretch_files, stretch_zip}
 import plugin.abi_v1.{REGISTRY_DATA_COMPONENT_TYPE, REGISTRY_ENCHANTMENT, REGISTRY_ITEM}
 import plugin.registries.{PluginRegistries}
 import protocol.configuration.{ClientboundRegistryData}
@@ -26,7 +28,8 @@ import registry.tags.{TagFiles, read_tag_files, tag_entries_present}
 import resources.identifier.{Identifier}
 import server.configuration.{Configuration}
 import server.log.{Entry, Level}
-import std.fs.{list as list_dir, make_dir_all, make_link, remove_dir_all, separator, set_mode, temp_dir, write}
+import std.fs.{list as list_dir, make_dir_all, make_link, remove_dir_all, remove_file, separator, set_mode, temp_dir, write}
+import std.uuid.{Uuid}
 import std.zlib.{Format, compress, crc32}
 import nbt.snbt.{parse}
 import nbt.tag.{Accounter, Tag, read_any}
@@ -49,6 +52,10 @@ struct File {
     deflate: bool
     /// Its bytes where they aren't `text`'s, as a file's that aren't UTF-8.
     bytes: List<u8>? = none
+    /// Them deflated, where not as `compress` does it.
+    stored: List<u8>? = none
+    /// What its header has after its name.
+    extra: List<u8> = List<u8>()
 }
 
 fn file(name: str, contents: str) -> File {
@@ -143,7 +150,7 @@ fn stretch(files: List<File>, signature: bool) -> List<u8> {
     var out = List<u8>()
     for f in files {
         let data = f.bytes.copy() ?? f.text.to_bytes()
-        let stored = if f.deflate { compress(data, Format.Raw, 6) } else { data.copy() }
+        let stored = f.stored.copy() ?? if f.deflate { compress(data, Format.Raw, 6) } else { data.copy() }
         let name = f.name.to_bytes()
         push32(mut out, 0x04034b50)
         push16(mut out, 20)
@@ -155,10 +162,11 @@ fn stretch(files: List<File>, signature: bool) -> List<u8> {
             push32(mut out, if f.deflate { 0 } else { v })
         }
         push16(mut out, name.len())
-        push16(mut out, 0)
+        push16(mut out, f.extra.len())
         for b in name {
             out.push(b)
         }
+        out.extend(f.extra)
         for b in stored {
             out.push(b)
         }
@@ -245,6 +253,76 @@ fn walks() {
         ok(_) => panic("a stray byte after the last file read"),
         err(message) => check(message, "invalid LOC header (bad signature) at {stray}"),
     }
+}
+
+// What an archive says of its files, and what each holds.
+fn zip_files(z: Zip) -> String {
+    var out = String()
+    let entries = z.entries()
+    for i in 0..z.len() {
+        let e = entries[i].copy()
+        let holds = match z.read(i) {
+            ok(b) => "{crc32(b)}",
+            err(message) => message,
+        }
+        out.push_str("{e.name} {e.size} {e.compressed} {e.method} {e.crc} {e.offset} {e.mode} {holds}\n")
+    }
+    return out
+}
+
+// A stretch's files found by the records behind them are the ones `Zip.walk` finds by inflating them.
+fn stretches() {
+    var stored = file("dir/", "")
+    stored.deflate = false
+    var plain = file("dir/plain.txt", "stored text")
+    plain.deflate = false
+    plain.extra = [1, 0, 2, 0, 7, 7]
+    var timed = file("dir/b.txt", "more deflated text, more deflated text")
+    timed.extra = [0x55, 0x54, 5, 0, 1, 0, 0, 0, 0]
+    let files: List<File> = [file("a.txt", "deflated text"), stored, plain, file("empty", ""), timed]
+    let bytes = stretch(files, true)
+    let found = stretch_files(bytes) else panic("the stretch's files weren't found")
+    check(zip_files(stretch_zip(bytes.copy(), stretch_files(bytes))!), zip_files(Zip.walk(bytes.copy())!))
+    // From the disk, sorted, without the folder.
+    let path = "{temp_dir()!}/calcite-stretch-{Uuid.random().simple()}.data"
+    write(path.copy(), bytes)!
+    let data = Data.of_stretch(path, found)
+    check("{data.len()} {data.name(0)} {data.name(1)} {data.name(2)} {data.name(3)}", "4 a.txt dir/b.txt dir/plain.txt empty")
+    for (i, f) in [0usize, 4, 2, 3].enumerate() {
+        check(text(data.read(i)!), files[f].text)
+        check("{data.find(files[f].name) == some(i)}", "true")
+    }
+    remove_file(path)!
+
+    // Data that looks like such a record itself: one with another size, though a file's header seems to
+    // come after it, and one with the right size but no file after it. Both are passed over.
+    var inside: List<u8> = [1, 2, 3]
+    for size in [77u64, 28] {
+        push32(mut inside, 0x08074b50)
+        push32(mut inside, 0)
+        push32(mut inside, size)
+        push32(mut inside, 5)
+        if size == 77 { push32(mut inside, 0x04034b50) }
+    }
+    // Stored, in the one block of a deflated file: 5 bytes, then what it holds.
+    var block: List<u8> = [1]
+    push16(mut block, inside.len())
+    push16(mut block, 65535 - inside.len())
+    block.extend(inside)
+    let looks = stretch([File { name: "looks.bin", text: String(), deflate: true, bytes: some(inside.copy()), stored: some(block) }, file("z", "after it")], true)
+    let seen = stretch_files(looks) else panic("the file that looks like records wasn't found")
+    check("{seen.len()} {seen[0].compressed} {seen[0].size}", "2 {inside.len() + 5} {inside.len()}")
+    check(zip_files(stretch_zip(looks.copy(), stretch_files(looks))!), zip_files(Zip.walk(looks)!))
+
+    // Where an end isn't plain to see, it says so, and the walk takes over.
+    let without = stretch(files, false)
+    check("{stretch_files(without) == none}", "true")
+    check(zip_files(stretch_zip(without.copy(), none)!), zip_files(Zip.walk(without)!))
+    var trailing = bytes.copy()
+    trailing.push(0)
+    check("{stretch_files(trailing) == none}", "true")
+    for cut in [1usize, 12, 17, 40] { check("{stretch_files(bytes[..bytes.len() - cut].copy()) == none}", "true") }
+    check("{stretch_files(List<u8>())!.len()}", "0")
 }
 
 // What's in a pack to be: its files, the layers they're under, top first, and its pack.mcmeta.
@@ -984,6 +1062,17 @@ fn reload_components(base: Registries) {
     check_label(cold)
     let loaded = reload_registries(valid, cold, none, mut logs) else panic("reload failed: {logs[0].message}")
     check_label(loaded)
+    // An item gets the dispenser's default behavior where the packs have it, and loads without it
+    // where they don't.
+    for has in [false, true] {
+        var files = variants()
+        if has { files.push(file("data/minecraft/dispense_behavior/default.json", "[\{\"type\":\"minecraft:drop_item\"\}]")) }
+        var set = opened([made("dispensing", files)])
+        let r = load_with_plugins(mut set, none, mut logs, custom) else panic("no items with a default behavior {has}: {logs[0].message}")
+        let Tag.Compound(defaults) = r.item_extensions!.value.defaults["rig:gear"].copy() else panic("the gear has no defaults")
+        check("{defaults.contains("minecraft:dispense_behavior")}", "{has}")
+        check("{defaults.contains("minecraft:enchantments")}", "true")
+    }
     for (label, count, score) in [("42", "42", "42"), ("\"hello\"", "1.5", "42"), ("\"hello\"", "2147483648", "42"), ("\"hello\"", "42", "-2147483649"), ("\"hello\"", "42", "42.000000000000001")] {
         var invalid = opened([made("invalid", plus(variants(), [entry("recipe", labelled_recipe(label, count, score))]))])
         check("{load_with_plugins(mut invalid, none, mut logs, custom) == none}", "true")
@@ -1211,6 +1300,7 @@ fn identifiers() {
 pub fn main() {
     zips()
     walks()
+    stretches()
     listing()
     overlays()
     duplicates()

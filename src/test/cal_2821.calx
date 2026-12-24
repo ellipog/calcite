@@ -1,0 +1,291 @@
+/// CAL-2821: a player whom a hot restart keeps is still one who connected where they did. A plugin
+/// reads the same host, typed host, port and protocol version of their connection as before it, and a
+/// later restart that sends players back by transfer sends them there. So it is on a server that runs on
+/// as the restart fails, too. A build from before hands over no such thing, so a player it had is one of
+/// whom nothing is known, and those who join after are as any other. The new server knows where a kept
+/// player finds the plugins' resource pack, but they have it, so it isn't sent again.
+module test.cal_2821
+
+import plugin.bundle.{native_ext, target}
+import plugin.loader.{Notice, PluginHost, Settings}
+import protocol.codec.{Codec}
+import protocol.common.{ClientboundResourcePackPush, ClientboundTransfer}
+import protocol.chat.{ServerboundChatCommand}
+import protocol.state.{State}
+import protocol.wire.{Reader}
+import resources.identifier.{Identifier}
+import server.handoff.{HandedServer, Received, from_blob}
+import std.bytes.{hex}
+import std.crypto.{RsaKey, random_bytes}
+import std.env.{os}
+import std.fs.{make_dir_all, read, remove_dir_all, temp_dir, write}
+import std.net.{Net}
+import std.path.{join}
+import std.time.{Instant}
+import std.zip.{Writer as ZipWriter}
+import storage.level.{Spawn}
+import storage.players.{PlayerFiles}
+import test.support.hostile.{Client, Rig, answer, load_vanilla_data, open_server, packet, stopped}
+import test.support.plugin_fixture.{build_plugin}
+import world.pos.{BlockPos}
+
+const ASKER: str = #"
+import calcite.{LOG_LEVEL_INFO, RegionCtx}
+import calcite.attrs.{command, plugin}
+import calcite.kit.{Source, Text, from_bytes}
+import std.nbt.{Tag}
+
+@plugin(id: "asker", api: "1.20")
+pub struct Asker {
+    hosts: Hosts
+}
+
+@command("hosts")
+pub fn hosts(ctx: RegionCtx, src: Source) -> Text ! Text {
+    let me = src.player() else fail Text.plain("players only")
+    let ok(Tag.Compound(m)) = from_bytes(try ctx.connection_info(try ctx.player_connection(me))) else fail Text.plain("no compound")
+    var said = List<String>()
+    for key in ["host", "typed_host", "port", "protocol"] {
+        let tag = if let v = m.find(String(key)) { v.copy() } else { Tag.String("missing") }
+        said.push(match tag {
+            Tag.String(s) => s.copy(),
+            Tag.Int(n) => "{n}",
+            _ => String("another kind"),
+        })
+    }
+    try ctx.log(LOG_LEVEL_INFO, said.join(" "))
+    return Text.plain("done")
+}
+"#
+
+// The plugin with an asset in it, which the server makes a resource pack of.
+fn bundled(dir: String) {
+    assert(build_plugin(dir.copy(), "asker", String(ASKER), "\"commands\", \"events\"", false, "1.20"), "building the plugin needs calx")
+    let built = join(dir.copy(), "plugins")
+    var zip = ZipWriter.new()
+    zip.add("plugin.toml", read(join(built.copy(), "asker.toml"))!)
+    zip.add("native/{target()}.{native_ext()}", read(join(built, "asker.{native_ext()}"))!)
+    zip.add("assets/asker/items/ruby.json", "\{\}".to_bytes())
+    let bundles = join(dir, "bundles")
+    make_dir_all(bundles.copy())!
+    write(join(bundles, "asker.calcite"), zip.finish())!
+}
+
+// A server on the world in `dir`, made anew where `wipe`, that saves its players. Each takes the plugin's
+// library out into a folder of its own, as a process loads one only once.
+fn served(dir: String, now: u64, wipe: bool) -> Rig {
+    var settings = Settings { dir: join(dir.copy(), "bundles"), cache: join(dir.copy(), "cache-{hex(random_bytes(4))}"), reports: join(dir.copy(), "reports"), universe: dir.copy(), trusted: ["asker"], resource_assets: true }
+    settings.budgets.tick_ms = 5000
+    var host = PluginHost.start(settings, [])
+    let told = host.take_notices()
+    assert(host.load_order == [String("asker")], "{told}")
+    let net = Net.new()!
+    let world = join(dir.copy(), "world")
+    var server = open_server(load_vanilla_data(), net, RsaKey.generate(1024), world.copy(), wipe)
+    let files = PlayerFiles { folder: join(world.copy(), "players/data") }
+    make_dir_all(files.folder.copy())!
+    server.set_spawn(Spawn { dimension: Identifier { namespace: "minecraft", path: "overworld" }, pos: BlockPos { x: 0, y: -60, z: 0 }, yaw: 0.0f32, pitch: 0.0f32 }, 0, some(files.copy()))
+    server.open_saving(files, world)
+    server.set_restart_secret_path(join(dir, "restart.secret"))
+    server.install_plugins(host)
+    let port = server.listen("127.0.0.1", 0)!
+    if wipe { server.offer_plugin_assets() }
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: now, loud: false }
+    rig.console("gamerule spawn_mobs false")
+    return rig
+}
+
+fn ended(rig: mut Rig) {
+    stopped(mut rig)
+    if let d = mut rig.server.driver.value { d.host.shutdown() }
+}
+
+fn joined(rig: mut Rig, name: str, host: str) -> usize {
+    let at = rig.configure(name, host: host)
+    rig.clients[at].play_bytes = some([])
+    rig.finish_join(at)
+    rig.tick_n(3)
+    return at
+}
+
+// What the plugin reads of the connection of the client at `at`.
+fn hosts(rig: mut Rig, at: usize) -> List<String> {
+    rig.send(at, packet(ServerboundChatCommand { command: "asker:hosts" }, State.Play))
+    rig.tick_n(3)
+    var out = List<String>()
+    let d = mut rig.server.driver.value else panic("no plugins")
+    for n in d.host.take_notices() {
+        if let Notice.Log(_, _, text) = n { out.push(text.copy()) }
+        if let Notice.Faulted(f) = n { panic("a plugin fault in {f.handler}: {f.message}") }
+    }
+    return out
+}
+
+fn holds(rig: mut Rig, name: str) -> String {
+    return answer(mut rig, "data get entity {name} Inventory[0].id")
+}
+
+// The bodies of the packets `kind` sent to the client at `at` since it was last asked for any.
+fn sent_to(rig: mut Rig, at: usize, kind: i32) -> List<List<u8>> {
+    rig.settle()
+    var out = List<List<u8>>()
+    for (id, body) in rig.clients[at].play_bytes.take() ?? List<(i32, List<u8>)>() {
+        if id == kind { out.push(body.copy()) }
+    }
+    rig.clients[at].play_bytes = some([])
+    return out
+}
+
+// Where the client at `at` was told to get the plugins' resource pack.
+fn packs(rig: mut Rig, at: usize) -> List<String> {
+    var out = List<String>()
+    for body in sent_to(mut rig, at, ClientboundResourcePackPush.id(State.Play)) {
+        var r = Reader.new(body.copy())
+        let p = ClientboundResourcePackPush.read(mut r)!
+        out.push(p.url.replace(p.hash, "HASH"))
+    }
+    return out
+}
+
+// Everything the server hands over, once it's ready to.
+fn handed_over(rig: mut Rig) -> HandedServer {
+    rig.server.freeze_for_restart(rig.now)
+    let start = unsafe { Instant.now() }
+    while not rig.server.restart_settled() {
+        assert(not rig.server.restart_failed() and unsafe { Instant.now() }.secs_since(start) < 60.0, "the restart's saves didn't settle")
+        rig.wait_step()
+    }
+    rig.settle()
+    return rig.server.handed(rig.net, -1, rig.port, none, 0, rig.now)
+}
+
+// A restart whose new process fails once it has the players: the server runs on with them.
+fn failed_restart(rig: mut Rig) {
+    let players = handed_over(mut rig).players.len()
+    rig.server.unseal_world()
+    rig.server.requeue_unsent(rig.net)
+    rig.tick_n(3)
+    assert(players == rig.clients.len() and rig.clients.all(|c| not c.closed), "{players} players handed over, and someone was cut off")
+}
+
+// The format `blob` is written in, after its name.
+fn format_of(blob: List<u8>) -> u8 {
+    return blob[1 + 15 + 3]
+}
+
+// `old` stopped, and a server on its world that has its players, whose clients go on as they were. An
+// `older` build hands over nothing of where they connected, nor of the pack they have.
+fn restarted(dir: String, old: own Rig, older: bool = false) -> Rig {
+    var before = old
+    var said = handed_over(mut before)
+    if older {
+        for p in mut said.players {
+            p.handshake = none
+            p.pack = none
+            p.pack_known = false
+        }
+    }
+    let blob = said.to_blob()
+    assert(format_of(blob) == if older { 7 } else { 14 }, "format {format_of(blob)}")
+    let Received.Handed(parsed) = from_blob(blob) else panic("the handoff doesn't read")
+    var handed = parsed
+    ended(mut before)
+    var rig = served(dir, before.now, false)
+    rig.server.continue_counts(handed)
+    for p in mut handed.players {
+        let (conn, socket) = rig.net.pair()!
+        p.socket = socket
+        rig.clients.push(Client { conn: conn, codec: Codec.new(), closed: false, state: State.Play, name: p.profile.name.copy(), play_bytes: some([]) })
+    }
+    rig.server.stage_handed(handed.players, rig.now)
+    let start = unsafe { Instant.now() }
+    while not rig.server.staged_ready() {
+        assert(unsafe { Instant.now() }.secs_since(start) < 60.0, "the players weren't staged")
+        rig.wait_step()
+    }
+    assert(rig.server.adopt_handed(rig.net, handed.players, [], rig.now) == handed.players.len(), "the players weren't taken over")
+    rig.server.offer_plugin_assets()
+    rig.settle()
+    rig.tick_n(5)
+    for at in 0..rig.clients.len() {
+        let again = packs(mut rig, at)
+        assert(again.is_empty(), "{rig.clients[at].name} was sent the pack they have again: {again}")
+    }
+    return rig
+}
+
+// How many players of `rig` a restart by transfer sends back, and where each client is sent. Then they
+// leave.
+fn sent_back(rig: mut Rig) -> (usize, List<String>) {
+    rig.server.set_restart_transfer_address(" ")
+    let sent = rig.server.send_restart_transfers("a test")
+    var to = List<String>()
+    for at in 0..rig.clients.len() {
+        for body in sent_to(mut rig, at, ClientboundTransfer.id(State.Play)) {
+            var r = Reader.new(body.copy())
+            let t = ClientboundTransfer.read(mut r)!
+            to.push("{rig.clients[at].name} to {t.host}:{t.port}")
+        }
+        rig.net.close(rig.clients[at].conn)
+    }
+    return (sent, to)
+}
+
+// Steve joined on a build from before, and Alex, whose client is modded, after the restart into this one.
+fn from_older(dir: String) {
+    var rig = served(dir.copy(), 0, true)
+    _ = joined(mut rig, "Steve", "node1.example.com")
+    rig.console("item replace entity Steve hotbar.0 with minecraft:diamond 5")
+    rig = restarted(dir.copy(), rig, older: true)
+    let alex = joined(mut rig, "Alex", "node2.example.com\u{0}FML3\u{0}")
+    let offered = packs(mut rig, alex)
+    assert(offered == ["http://node2.example.com:25565/HASH.zip"], "Alex was offered the pack at {offered}")
+    for round in 1..3 {
+        let kept = holds(mut rig, "Steve")
+        assert(kept.contains("minecraft:diamond"), "Steve, round {round}: {kept}")
+        let (steve, other) = (hosts(mut rig, 0), hosts(mut rig, alex))
+        assert(steve.len() == 1 and steve[0].starts_with("  0 "), "Steve, round {round}: {steve}")
+        assert(other == ["node2.example.com node2.example.com 25565 779"], "Alex, round {round}: {other}")
+        if round == 1 { rig = restarted(dir.copy(), rig) }
+    }
+    let (sent, to) = sent_back(mut rig)
+    assert(sent == 1 and to == ["Alex to node2.example.com:25565"], "{sent} sent back, {to}")
+    ended(mut rig)
+}
+
+pub fn main() {
+    if os() == "windows" {
+        println("skipped: Net.pair is Unix-only, and so is a hot restart")
+        println("ok")
+        return
+    }
+    let dir = temp_dir()!
+    bundled(dir.copy())
+    var rig = served(dir.copy(), 0, true)
+    // Steve typed play.example.com, whose SRV record sent them to node1.
+    let steve = joined(mut rig, "Steve", "node1.example.com?_o=play.example.com%3A25565")
+    rig.console("item replace entity Steve hotbar.0 with minecraft:diamond 5")
+    let said: List<String> = ["node1.example.com play.example.com 25565 779"]
+    let first = hosts(mut rig, steve)
+    assert(first == said, "as they joined: {first}")
+
+    // Twice, as the second restart hands on what the first did. On each server one fails first.
+    for round in 1..4 {
+        failed_restart(mut rig)
+        let on = hosts(mut rig, 0)
+        assert(on == said, "on server {round}, which runs on: {on}")
+        let kept = holds(mut rig, "Steve")
+        assert(kept.contains("minecraft:diamond"), "on server {round}, which runs on: {kept}")
+        if round == 3 { break }
+        rig = restarted(dir.copy(), rig)
+        let after = hosts(mut rig, 0)
+        assert(after == said, "after hot restart {round}: {after}")
+    }
+    let (sent, back) = sent_back(mut rig)
+    assert(sent == 1 and back == ["Steve to node1.example.com:25565"], "{sent} sent back, {back}")
+    ended(mut rig)
+
+    from_older(dir.copy())
+    remove_dir_all(dir)!
+    println("ok")
+}

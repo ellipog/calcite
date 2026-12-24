@@ -4,8 +4,8 @@
 /// signature cache, and the chunks a client has, through and back; the contract's parts that
 /// differ; a player's item cooldowns, the block they're breaking and their address, through and back,
 /// and blobs of the formats before read without the latter (CAL-1056); what the handshake said of a
-/// player whose connection a plugin translates, through and back; and the signals a holder
-/// passes on.
+/// player whose connection a plugin translates, through and back; where each client connected, through
+/// and back (CAL-2821); and the signals a holder passes on.
 module test.handoff
 
 import auth.profile.{GameProfile, ProfileProperty}
@@ -15,10 +15,11 @@ import protocol.codec.{Decoder, Encoder}
 import protocol.common.{ChatVisibility, ClientInformation, HumanoidArm, ParticleStatus}
 import protocol.handshake.{ClientIntent, ClientIntention}
 import nbt.tag.{Tag}
+import plugin.net_hooks.{HandshakeInfo}
 import resources.identifier.{Identifier}
 import server.chat.{Chain, LastSeenValidator, SignatureCache}
 import server.chunks.{ChunkSender, Chunks, Next, Spiral}
-import server.handoff.{FORMAT, HandedClaim, HandedPlayer, OLDEST_FORMAT, HandedServer, Received, Tier, change_tier, contract_changes, contract_detail, contract_differs, exit_line, from_blob, holder_signals, needs_configuring, signal_line}
+import server.handoff.{FORMAT, HandedClaim, HandedPack, HandedPlayer, OLDEST_FORMAT, HandedServer, Received, Tier, change_tier, contract_changes, contract_detail, contract_differs, exit_line, from_blob, holder_signals, needs_configuring, signal_line}
 import server.link.{AdoptionStep, Input, Link}
 import server.restart.{Restarter, holds_all, snapshot_files, unchanged}
 import server.saving.{Save, Saving}
@@ -200,6 +201,104 @@ fn claims() {
         Input.Adoption(AdoptionStep.Stage(_, players)) => check("{players[0].claim == none} {players[1].claim == some(claim)}", "true true", "the claims in the record"),
         _ => panic("the record holds something else"),
     }
+}
+
+// Where each player's client connected goes with them in the blob, and so in the record a child makes
+// of taking them over. One nothing is known of has none, and beside them a translated player keeps
+// their claim.
+fn hosts() {
+    let said = HandshakeInfo { protocol: 779, host: "play.example.org", typed_host: "example.org", port: 25570, intention: ClientIntent.Transfer, markers: ["FML3", ""], replaced: true }
+    var modded = player(12, 2)
+    modded.handshake = some(said.copy())
+    modded.client_protocol = 763
+    var plain = player(13, 3)
+    plain.transferred = false
+    plain.handshake = some(HandshakeInfo { protocol: 778, host: "192.0.2.7", typed_host: "192.0.2.7", port: 25565, intention: ClientIntent.Login, markers: [] })
+    let claim = HandedClaim { handshake: ClientIntention { protocol_version: 763, host_name: "old.example.org", port: 25571, intention: ClientIntent.Login }, plugin: "refract", state: [2, 251, 0] }
+    plain.claim = some(claim.copy())
+    let s = HandedServer { protocol: 778, contract: "protocol=ab\n".to_bytes(), frozen_ms: 1700000000000, entity_ids: 345, joins: 6, accepts: 9, listener: 5, port: 25565, players: [player(11, 1), modded, plain], used_nonces: [] }
+    let want = "none | 779 play.example.org example.org 25570 true [FML3, ] true 763 | 778 192.0.2.7 192.0.2.7 25565 false [] false 0"
+    let thirteen = s.to_blob()
+    check("{thirteen[1 + 15 + 3]}", "13", "a handoff that says where players connected")
+    match from_blob(thirteen.copy()) {
+        Received.Handed(back) => {
+            check(hosts_of(back.players), want, "where they connected")
+            check("{back.players[1].claim == none} {back.players[2].claim == some(claim.copy())}", "true true", "the claims beside them")
+            check(hex(back.to_blob()), hex(thirteen), "written again")
+        },
+        Received.Refused(r) => panic("format 13 refused: {r.reason}"),
+    }
+    let net = Net.new()!
+    var log = Link.record(net)
+    log.adoption(AdoptionStep.Stage(1000, s.players.copy()))
+    var replay = Link.replay(log.take_log())!
+    match replay.next_input()! {
+        Input.Adoption(AdoptionStep.Stage(_, players)) => {
+            check(hosts_of(players), want, "where they connected, in the record")
+            check("{players[1].claim == none} {players[2].claim == some(claim)}", "true true", "the claims beside them, in the record")
+        },
+        _ => panic("the record holds something else"),
+    }
+}
+
+// The pack of the plugins' assets each player's client has goes with them too, where nothing else is known
+// of one as well. A handoff from before says nothing of it, which isn't that they have none.
+fn packs() {
+    var loaded = player(12, 2)
+    loaded.pack = some(HandedPack { id: Uuid.new(5, 6), hash: "0123456789abcdef0123456789abcdef01234567", loaded: true })
+    var asked = player(13, 3)
+    asked.pack = some(HandedPack { id: Uuid.new(7, 8), hash: "89abcdef0123456789abcdef0123456789abcdef", loaded: false })
+    var players: List<HandedPlayer> = [player(11, 1), loaded, asked]
+    for p in mut players { p.pack_known = true }
+    let s = HandedServer { protocol: 778, contract: "protocol=ab\n".to_bytes(), frozen_ms: 1700000000000, entity_ids: 345, joins: 6, accepts: 9, listener: 5, port: 25565, players: players, used_nonces: [] }
+    let want = "true none | true 00000000-0000-0005-0000-000000000006 0123456789abcdef0123456789abcdef01234567 true | true 00000000-0000-0007-0000-000000000008 89abcdef0123456789abcdef0123456789abcdef false"
+    let fourteen = s.to_blob()
+    check("{fourteen[1 + 15 + 3]}", "14", "a handoff that says which pack each client has")
+    match from_blob(fourteen.copy()) {
+        Received.Handed(back) => {
+            check(packs_of(back.players), want, "the packs")
+            check("{back.players[1].handshake == none} {back.players[1].claim == none} {back.players[2].locale_override}", "true true ja", "the rest of them")
+            check(hex(back.to_blob()), hex(fourteen), "written again")
+        },
+        Received.Refused(r) => panic("format 14 refused: {r.reason}"),
+    }
+    let net = Net.new()!
+    var log = Link.record(net)
+    log.adoption(AdoptionStep.Stage(1000, s.players.copy()))
+    var replay = Link.replay(log.take_log())!
+    match replay.next_input()! {
+        Input.Adoption(AdoptionStep.Stage(_, kept)) => check(packs_of(kept), want, "the packs, in the record"),
+        _ => panic("the record holds something else"),
+    }
+    var before = s.copy()
+    for p in mut before.players {
+        p.pack = none
+        p.pack_known = false
+    }
+    let Received.Handed(old) = from_blob(before.to_blob()) else panic("a handoff from before is refused")
+    check(packs_of(old.players), "false none | false none | false none", "a handoff from before")
+}
+
+fn packs_of(players: List<HandedPlayer>) -> String {
+    var out = List<String>()
+    for p in players {
+        out.push(match p.pack {
+            some(k) => "{p.pack_known} {k.id.to_string()} {k.hash} {k.loaded}",
+            none => "{p.pack_known} none",
+        })
+    }
+    return out.join(" | ")
+}
+
+fn hosts_of(players: List<HandedPlayer>) -> String {
+    var out = List<String>()
+    for p in players {
+        match p.handshake {
+            some(h) => out.push("{h.protocol} {h.host} {h.typed_host} {h.port} {h.intention == ClientIntent.Transfer} {h.markers} {h.replaced} {p.client_protocol}"),
+            none => out.push(String("none")),
+        }
+    }
+    return out.join(" | ")
 }
 
 // What a client encodes, as it'd go on the wire, decoded by `d` as it arrives.
@@ -502,6 +601,8 @@ fn saving_hold_barrier() {
 pub fn main() {
     blob()
     claims()
+    hosts()
+    packs()
     streams()
     chat()
     chunks()

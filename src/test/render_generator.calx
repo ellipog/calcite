@@ -1,0 +1,571 @@
+module test.render_generator
+
+// `calcite --render-generator` and `calcite --check-generator` (CAL-2493): what they take, and what
+// they say and draw of vanilla's generator, of a plugin's built from its source and of the same one as
+// WebAssembly, and of plugins whose chunks aren't the same twice or aren't made at all.
+
+import nbt.tag.{Tag}
+
+import pack.vanilla.{vanilla_jar}
+import plugin.loader.{Settings}
+import plugin.wasm.{WasmConfig}
+import render.colors.{BLOCKS, height}
+import render.command.{Outcome}
+import render.compare.{Difference, difference}
+import render.generate.{read_check, read_drawing, run_check, run_drawing}
+import render.generator.{open}
+import server.i18n.{Locale}
+import server.options.{command_of, split}
+import std.env.{variable}
+import std.fs.{absolute, copy, copy_dir_all, is_file, make_dir_all, read, remove_dir_all, temp_dir, write_text}
+import std.image.{Color, Image}
+import std.palette.{BitStorage}
+import std.process.{Command, current_exe, exit}
+import std.signal.{Signal, handle, raise, take}
+import std.zip.{Zip}
+import test.support.plugin_compiler.{has_wasm_ld, test_calx}
+import world.pos.{ChunkPos}
+import worldgen.density.{DensitySource}
+
+// Set when this test starts itself for one command with a plugin, as a process loads a native plugin's
+// library once: the test's folder, the compiler, then the command's words, each on a line.
+const COMMAND: str = "CALCITE_RENDER_GENERATOR"
+
+// Stone up to a height that goes by the chunk: 4 blocks for each chunk east of the last multiple of 8.
+const STEPS: str = #"
+import calcite.{AbiError, WorldgenCtx}
+import calcite.attrs.{override, plugin}
+
+@plugin(id: "steps")
+pub struct Steps {
+    terrain: Terrain
+}
+
+@override("worldgen", target: "minecraft:overworld", replace: true)
+pub fn terrain(ctx: WorldgenCtx, _op: u32, _input: List<u8>) -> List<u8> ! AbiError {
+    let stage = try ctx.worldgen_stage()
+    var section = try ctx.worldgen_section_read(0)
+    let height = usize.wrap(stage.chunk_x & 7) + 1
+    for i in 0usize..height * 256 { section.states[i] = 1 }
+    try ctx.worldgen_section_write(0, section)
+    return []
+}
+"#
+
+// Puts more stone in each chunk it makes than in the one before, by a count in its own memory, which
+// only a WebAssembly plugin keeps between calls.
+const RESTLESS: str = #"
+import calcite.{AbiError, WorldgenCtx}
+import calcite.attrs.{override, plugin}
+import std.memory.{Global}
+
+@plugin(id: "restless")
+pub struct Restless {
+    terrain: Terrain
+}
+
+struct Made {
+    chunks: usize
+}
+
+@override("worldgen", target: "minecraft:overworld", replace: true)
+pub fn terrain(ctx: WorldgenCtx, _op: u32, _input: List<u8>) -> List<u8> ! AbiError {
+    var made = unsafe { Global<Made>.take() } ?? Made { chunks: 0 }
+    made.chunks += 1
+    let stones = made.chunks.min(4096)
+    unsafe { Global.put(made) }
+    var section = try ctx.worldgen_section_read(0)
+    for i in 0usize..stones { section.states[i] = 1 }
+    try ctx.worldgen_section_write(0, section)
+    return []
+}
+"#
+
+// The same stone in each chunk, and in each an armor stand somewhere else than in the one before.
+const CROWD: str = #"
+import calcite.{AbiError, REGISTRY_ENTITY_TYPE, Vec3, WorldgenCtx}
+import calcite.attrs.{override, plugin}
+import std.memory.{Global}
+
+@plugin(id: "crowd")
+pub struct Crowd {
+    terrain: Terrain
+}
+
+struct Made {
+    chunks: usize
+}
+
+@override("worldgen", target: "minecraft:overworld", replace: true)
+pub fn terrain(ctx: WorldgenCtx, _op: u32, _input: List<u8>) -> List<u8> ! AbiError {
+    var made = unsafe { Global<Made>.take() } ?? Made { chunks: 0 }
+    made.chunks += 1
+    let along = f64(u32.wrap(made.chunks % 4096)) / 256.0
+    unsafe { Global.put(made) }
+    let stage = try ctx.worldgen_stage()
+    let kind = try ctx.id_resolve(REGISTRY_ENTITY_TYPE, "minecraft:armor_stand")
+    try ctx.worldgen_add_entity(kind, Vec3 { x: f64(stage.chunk_x * 16) + along, y: 100.0, z: f64(stage.chunk_z * 16 + 8) }, [])
+    return []
+}
+"#
+
+// Fails at one chunk.
+const BROKEN: str = #"
+import calcite.{AbiError, WorldgenCtx}
+import calcite.attrs.{override, plugin}
+
+@plugin(id: "broken")
+pub struct Broken {
+    terrain: Terrain
+}
+
+@override("worldgen", target: "minecraft:overworld", replace: true)
+pub fn terrain(ctx: WorldgenCtx, _op: u32, _input: List<u8>) -> List<u8> ! AbiError {
+    let stage = try ctx.worldgen_stage()
+    if stage.chunk_x == 1 and stage.chunk_z == 0 { panic("no ground here") }
+    return []
+}
+"#
+
+fn check(good: bool, what: String) {
+    if not good {
+        panic(what)
+    }
+}
+
+// That the run failed, for the reason `want`.
+fn failed(o: Outcome, want: str) {
+    let why = o.failed.copy() ?? String("it didn't fail")
+    check(why.contains(want), "{want}: {why}")
+}
+
+// The plugin `id` in a folder of its own in `dir`, as its author has it.
+fn source(dir: String, id: str, code: String) -> String {
+    let at = "{dir}/{id}"
+    make_dir_all(at.copy())!
+    let sdk = absolute("plugins/sdk")!.replace("\\", "/")
+    write_text("{at}/calx.toml", "[package]\nname = \"{id}\"\nversion = \"1.0.0\"\nallow_unsafe_modules = [\"calcite.abi\", \"{id}\"]\n[dependencies]\ncalcite = \{ path = '{sdk}' \}\n")!
+    write_text("{at}/{id}.calx", code)!
+    write_text("{at}/{id}.toml", "id = \"{id}\"\nversion = \"1.0.0\"\napi_version = \"1.0\"\ncapabilities = [\"providers\"]\n")!
+    return at
+}
+
+fn settings(dir: String, calx: String?) -> Settings {
+    var s = Settings { cache: "{dir}/cache", reports: "{dir}/reports" }
+    s.wasm = some(WasmConfig { allow_download: variable("CI") != none })
+    if let path = calx {
+        s.calx = path.copy()
+    }
+    return s
+}
+
+struct Rig {
+    dir: String
+    calx: String?
+    game: Zip
+}
+
+impl Rig {
+    // What the command `line` comes to, run here for vanilla's generator and in a process of its own
+    // for a plugin's.
+    fn run(self, line: List<String>) -> Outcome {
+        return if line[1] == "vanilla" { self.here(line) } else { self.apart(line) }
+    }
+
+    fn here(self, line: List<String>) -> Outcome {
+        let parts = split(line)!
+        let given = settings(self.dir, self.calx.copy())
+        if line[0] == "--check-generator" {
+            return match read_check(Locale.En, parts.calcite, parts.vanilla) {
+                ok(job) => run_check(Locale.En, job, given, some(self.game.copy())),
+                err(why) => panic(why),
+            }
+        }
+        return match read_drawing(Locale.En, parts.calcite, parts.vanilla) {
+            ok(job) => run_drawing(Locale.En, job, given, some(self.game.copy())),
+            err(why) => panic(why),
+        }
+    }
+
+    fn apart(self, line: List<String>) -> Outcome {
+        let given = "{self.dir}\n{self.calx.copy() ?? String()}\n{line.join("\n")}"
+        let done = Command.new(current_exe()).arg("render_generator").env(COMMAND, given).output()!
+        var out = Outcome {}
+        for said in done.text().lines() {
+            out.lines.push(said.copy())
+        }
+        if not done.status.success() {
+            check(done.status.code == some(1), "{line}: {done.status}: {done.text()}{done.error_text()}")
+            out.failed = some(done.error_text())
+        }
+        return out
+    }
+
+    // The picture `line` gives, which has to be drawn.
+    fn picture(self, name: str, line: List<String>) -> (Image, List<String>) {
+        let file = "{self.dir}/{name}.png"
+        var all = line.copy()
+        all.push("--out")
+        all.push(file.copy())
+        let done = self.run(all)
+        check(done.failed == none, done.failed.copy() ?? String())
+        return (Image.decode(read(file)!)!, done.lines)
+    }
+}
+
+// Runs one command as `calcite` does: its lines on standard output, or why it failed on standard
+// error.
+fn be(given: String) {
+    var words: List<String> = []
+    for word in given.split("\n") {
+        words.push(word.copy())
+    }
+    let rig = Rig { dir: words[0].copy(), calx: if words[1].is_empty() { none } else { some(words[1].copy()) }, game: game() }
+    let done = rig.here(words[2..].copy())
+    for line in done.lines {
+        println(line)
+    }
+    if let why = done.failed {
+        eprintln(why)
+        exit(1)
+    }
+}
+
+fn game() -> Zip {
+    return vanilla_jar(String("oracle/jars/server-26.4.1.jar"))!
+}
+
+fn refused(line: List<String>, want: str) {
+    let parts = split(line)!
+    let why = if line[0] == "--check-generator" {
+        match read_check(Locale.En, parts.calcite, parts.vanilla) {
+            ok(_) => String("nothing"),
+            err(e) => e,
+        }
+    } else {
+        match read_drawing(Locale.En, parts.calcite, parts.vanilla) {
+            ok(_) => String("nothing"),
+            err(e) => e,
+        }
+    }
+    check(why.contains(want), "{line}: {why}")
+}
+
+fn options() {
+    let parts = split(["--check-generator", "vanilla", "--workers", "2,3"])!
+    check(command_of(parts.calcite) == some("--check-generator"), "the command")
+    let plain = read_check(Locale.En, parts.calcite, parts.vanilla)!
+    check(plain.workers == [2, 3] and plain.seed == 0 and plain.area.x1 == -256 and plain.area.z2 == 255, "what's left out")
+    let words = split(["--render-generator", "vanilla", "--seed", "Glacier", "--view", "density", "--function", "overworld/depth", "--y", "-12"])!
+    let drawing = read_drawing(Locale.En, words.calcite, words.vanilla)!
+    check(drawing.seed == 1772835215 and drawing.density and drawing.picture.heights == some((-12, -12)) and drawing.function!.to_string() == "minecraft:overworld/depth", "a density function's: {drawing.seed}")
+    refused(["--check-generator", "vanilla", "--workers", "0"], "--workers takes up to 8 numbers from 1 to 256")
+    refused(["--check-generator", "vanilla", "--workers", "1,2,3,4,5,6,7,8,9"], "--workers takes up to 8")
+    refused(["--check-generator", "vanilla", "--workers", "1,,2"], "--workers takes up to 8")
+    refused(["--check-generator", "vanilla", "--scale", "2"], "--check-generator has no option --scale")
+    refused(["--check-generator", "vanilla", "nogui"], "--check-generator has no option nogui")
+    refused(["--render-generator", "vanilla", "--workers", "1"], "--render-generator has no option --workers")
+    refused(["--render-generator", "vanilla", "--view", "caves"], "blocks, biomes, heights or density, not caves")
+    refused(["--render-generator", "vanilla", "--view", "density"], "needs --function")
+    refused(["--render-generator", "vanilla", "--y", "3"], "--y only goes with --view density or --slice or --look")
+    refused(["--render-generator", "vanilla", "--view", "density", "--function", "a", "--y", "9,3"], "--y takes the height of a block, such as 64, or for --slice and --look the lowest and the highest, such as -64,319, not 9,3")
+    let deep = split(["--render-generator", "vanilla", "--view", "density", "--function", "a", "--y", "-2000000000"])!
+    check(read_drawing(Locale.En, deep.calcite, deep.vanilla)!.picture.heights == some((-2000000000, -2000000000)), "a function goes on past the world")
+    refused(["--render-generator", "vanilla", "--function", "a"], "--function only goes with --view density")
+    refused(["--render-generator", "vanilla", "--view", "heights", "--slice", "0,0,9,9"], "--view heights can't be used with --slice")
+    refused(["--check-generator", "vanilla", "--slice", "0,0,9,9"], "--check-generator has no option --slice")
+    refused(["--check-generator", "vanilla", "--look", "0,0"], "--check-generator has no option --look")
+    refused(["--render-generator", "vanilla", "--view", "density", "--function", "a", "--look", "0,0"], "--view density can't be used with --look")
+    refused(["--render-generator", "vanilla", "--view", "density", "--function", "a", "--without", "water"], "--view density can't be used with --without")
+    refused(["--render-generator", "vanilla", "--size", "9,9"], "--size only goes with --look")
+    let look = split(["--render-generator", "vanilla", "--structures", "--look", "10,-20.5", "--y", "9,-3", "--only", "#logs, stone"])!
+    let seen = read_drawing(Locale.En, look.calcite, look.vanilla)!.picture
+    check(seen.sight.boxes and seen.sight.look == some((10.0, -20.5)) and seen.heights == some((-3, 9)) and seen.only!.tags.len() == 1 and seen.only!.blocks.len() == 1, "a 3D picture's")
+    let slice = split(["--render-generator", "vanilla", "--view", "heights", "--view", "density", "--function", "a", "--slice", "0,0,9,9", "--y", "9,-3"])!
+    check(read_drawing(Locale.En, slice.calcite, slice.vanilla)!.picture.heights == some((-3, 9)), "a slice's lowest and highest")
+    refused(["--render-generator", "vanilla", "--view", "density", "--function", "A b"], "--function takes an ID")
+    refused(["--render-generator", "vanilla", "--view", "density", "--function", "a", "--y", "up"], "--y takes the height")
+    refused(["--render-generator", "vanilla", "--seed"], "--seed needs a value")
+    println("ok options")
+}
+
+// A section at `y` of `palette`, the block at `i` the palette's `which(i)`th.
+fn section<F: Fn(usize) -> u32>(y: i32, palette: List<str>, which: F) -> Tag {
+    var names = List<Tag>()
+    for name in palette {
+        names.push(Tag.Str(String(name)))
+    }
+    var blocks = JavaHashMap<String, Tag>()
+    if palette.len() > 1 {
+        var bits = BitStorage.new(4, 4096)
+        for i in 0usize..4096 {
+            bits.set(i, which(i))
+        }
+        blocks.insert("data", Tag.LongArray(bits.into_longs()))
+    }
+    blocks.insert("palette", Tag.List(names))
+    var biomes = JavaHashMap<String, Tag>()
+    biomes.insert("palette", Tag.List([Tag.Str(String("minecraft:plains"))]))
+    var out = JavaHashMap<String, Tag>()
+    out.insert("Y", Tag.Byte(i8.wrap(y)))
+    out.insert("block_states", Tag.Compound(blocks))
+    out.insert("biomes", Tag.Compound(biomes))
+    return Tag.Compound(out)
+}
+
+fn chunk(sections: own List<Tag>, more: str) -> List<u8> {
+    var out = JavaHashMap<String, Tag>()
+    out.insert("sections", Tag.List(sections))
+    out.insert("Heightmaps", Tag.Str(String(more)))
+    var bytes = List<u8>()
+    Tag.Compound(out).write_unnamed(mut bytes)
+    return bytes
+}
+
+fn compared() {
+    let low = section(-4, ["stone"], |_: usize| 0u32)
+    let first = chunk([section(2, ["air", "dirt"], |i: usize| if i == 700 { 1u32 } else { 0u32 }), low.copy()], "a")
+    check(difference(first, first) == none, "the same chunk")
+    // The palette the other way round, and the sections in another order.
+    check(difference(first, chunk([low.copy(), section(2, ["dirt", "air"], |i: usize| if i == 700 { 0u32 } else { 1u32 })], "a")) == none, "the same blocks saved another way")
+    match difference(first, chunk([section(2, ["air", "dirt"], |i: usize| if i == 700 or i == 4000 { 1u32 } else { 0u32 }), low.copy()], "b")) {
+        // 4,000 is 15 up, 10 south and none east.
+        some(Difference.Block(x, y, z, a, b)) => check(x == 0 and y == 47 and z == 10 and a == "air" and b == "dirt", "{x}, {y}, {z}: {a}, {b}"),
+        _ => panic("another block"),
+    }
+    match difference(first, chunk([section(2, ["air", "dirt"], |i: usize| if i == 700 { 1u32 } else { 0u32 }), low.copy()], "b")) {
+        some(Difference.Parts(keys)) => check(keys == [String("Heightmaps")], "{keys}"),
+        _ => panic("another part"),
+    }
+    println("ok compared")
+}
+
+fn vanilla(rig: Rig) {
+    let same = rig.run(["--check-generator", "vanilla", "--seed", "5", "--area", "-20,0,10,10", "--workers", "1,3"])
+    check(same.failed == none, same.failed.copy() ?? String())
+    check(same.lines == [String("The same with --workers 1,3, and with --workers 3 in reverse order. Chunks: 3 of minecraft:overworld, from -32, 0 to 15, 15")], "{same.lines}")
+    let (map, lines) = rig.picture("vanilla", ["--render-generator", "vanilla", "--seed", "5", "--area", "0,0,31,15", "--view", "heights"])
+    check(map.width() == 32 and map.height() == 16 and map.get(0, 0).a == 255 and map.get(31, 15).a == 255, "vanilla's heights")
+    check(lines.len() == 1 and lines[0].starts_with("Drew 2 chunks of minecraft:overworld, from 0, 0 to 31, 15, into "), "{lines}")
+    // The End's crystals have a new UUID each time they're made, which is no difference.
+    let crystals = rig.run(["--check-generator", "vanilla", "--seed", "5", "--dimension", "the_end", "--area", "-48,-48,47,47", "--workers", "1,4"])
+    check(crystals.failed == none, crystals.failed.copy() ?? String())
+    let nowhere = rig.run(["--render-generator", "vanilla", "--dimension", "minecraft:nowhere"])
+    failed(nowhere, "there's no dimension minecraft:nowhere")
+    let far = rig.run(["--render-generator", "vanilla", "--area", "0,0,900000,900000", "--scale", "1024", "--view", "heights"])
+    failed(far, "that takes 772641 chunks, and the most is 262144")
+    println("ok vanilla")
+}
+
+fn density(rig: Rig) {
+    let (map, lines) = rig.picture("density", ["--render-generator", "vanilla", "--seed", "5", "--view", "density", "--function", "minecraft:overworld/ridges", "--area", "-900,-900,899,899", "--scale", "60"])
+    check(map.width() == 30 and map.height() == 30, "its size")
+    check(lines[0].starts_with("Drew minecraft:overworld/ridges at height 64, from -900, -900 to 899, 899, into "), "{lines}")
+    let folder = "{rig.dir}/density"
+    make_dir_all(folder.copy())!
+    var said = List<String>()
+    let fresh = open(Locale.En, "vanilla", 5, folder, settings(rig.dir, none), some(rig.game.copy()), mut said)!
+    let (functions, data) = fresh.density(read_check(Locale.En, ["--check-generator", "vanilla"], [])!.dimension)!
+    let functions_here = DensitySource { functions: functions, data: data }
+    var least = 1000.0
+    var most = -1000.0
+    for z in 0..30 {
+        for x in 0..30 {
+            let v = functions_here.at("minecraft:overworld/ridges", x * 60 - 900, 64, z * 60 - 900)!
+            least = least.min(v)
+            most = most.max(v)
+            let c = map.get(usize.wrap(x), usize.wrap(z))
+            check(if v < 0.0 { c.b >= c.r } else { c.r >= c.b }, "the color of {v} at {x}, {z}")
+        }
+    }
+    check(lines[0].contains("Its values go from {f32.nearest(least)} to {f32.nearest(most)}: "), "from {least} to {most}: {lines}")
+    let none_there = rig.run(["--render-generator", "vanilla", "--view", "density", "--function", "minecraft:nothing"])
+    failed(none_there, "there's no density function minecraft:nothing")
+    println("ok density")
+}
+
+// Chunks that can't be written, and a run that's asked to stop, end with an error and never with an
+// answer about the generator.
+fn cut_short(rig: Rig) {
+    let folder = "{rig.dir}/full"
+    let into = "{folder}/region"
+    // There's a folder where the chunks' file goes, so none of them can be written.
+    make_dir_all("{into}/r.0.0.mca")!
+    var said = List<String>()
+    var fresh = open(Locale.En, "vanilla", 5, folder, settings(rig.dir, none), some(rig.game.copy()), mut said)!
+    check(said.is_empty(), "vanilla says nothing: {said}")
+    var making = fresh.start(read_check(Locale.En, ["--check-generator", "vanilla"], [])!.dimension, into, 1)!
+    making.make(mut fresh.host, Locale.En, [ChunkPos { x: 0, z: 0 }, ChunkPos { x: 1, z: 0 }])
+    making.close()
+    check(not making.stored and not making.stopped, "it knows that they aren't written")
+    check(making.lines.any(|line| line.contains("Failed to store chunk")), "and says why: {making.lines}")
+
+    // Not Ctrl+C's: a program that a shell started in the background ignores that.
+    handle()
+    check(raise(Signal.Terminate), "a request to stop")
+    let asked = rig.run(["--check-generator", "vanilla", "--seed", "5", "--area", "0,0,255,255", "--workers", "2"])
+    failed(asked, "Can't check vanilla: it was stopped before it was done")
+    let drawing = rig.run(["--render-generator", "vanilla", "--seed", "5", "--out", "{rig.dir}/stopped.png"])
+    failed(drawing, "Can't draw vanilla: it was stopped before it was done")
+    check(not is_file("{rig.dir}/stopped.png"), "no picture of a part")
+    check(take() == some(Signal.Terminate), "it's left for the program to take")
+    println("ok cut short")
+}
+
+// The plugin `id`, its source in the folder `at`, built as WebAssembly with its manifest beside it.
+fn web_assembly(dir: String, calx: String, id: str, at: String) -> String {
+    let guest = "{dir}/guest-{id}"
+    make_dir_all(guest.copy())!
+    let file = "{guest}/{id}.wasm"
+    let done = Command.new(calx).args(["build", "--release", "--target", "wasm32", "{id}.calx", "-o", file.copy()]).dir(at.copy()).env_remove("CALX_CC").env_remove("STACK_REAL_CLANG").env_remove("STACK_HOOK_OBJ").env_remove("STACK_REPORT_DIR").output()!
+    check(done.status.success(), "{done.text()}{done.error_text()}")
+    copy("{at}/{id}.toml", "{guest}/{id}.toml")!
+    return file
+}
+
+// A slice of vanilla's ground against a map of it, and one of a density function against the function.
+fn sliced(rig: Rig) {
+    let (slice, lines) = rig.picture("slice", ["--render-generator", "vanilla", "--seed", "5", "--slice", "3,2,40,2"])
+    check(slice.width() == 38 and slice.height() == 384, "as high as the world: {slice}")
+    check(lines.len() == 1 and lines[0].starts_with("Drew a slice through 3 chunks of minecraft:overworld, from 3, 2 to 40, 2 and height -64 to 319, into "), "{lines}")
+    let (map, _) = rig.picture("over-slice", ["--render-generator", "vanilla", "--seed", "5", "--area", "3,2,40,2", "--view", "heights"])
+    for x in 0usize..38 {
+        var top: usize = 0
+        while slice.get(x, top).a == 0 {
+            top += 1
+        }
+        let color = height(319 - i32.wrap(top))
+        check(map.get(x, 0) == Color.rgb(u8.wrap(color >> 16), u8.wrap(color >> 8), u8.wrap(color)), "the ground's top at {x} is {319 - i32.wrap(top)} high in the slice")
+        check(slice.get(x, 383).a == 255, "the world's lowest layer is all bedrock")
+    }
+    let (picture, said) = rig.picture("density-slice", ["--render-generator", "vanilla", "--seed", "5", "--view", "density", "--function", "minecraft:overworld/depth", "--slice", "-90,40,90,-40", "--y", "-40,200", "--scale", "10"])
+    check(picture.width() == 20 and picture.height() == 25, "its size: {picture}")
+    check(said[0].starts_with("Drew a slice of minecraft:overworld/depth, from -90, 40 to 90, -40 and height -40 to 200, into "), "{said}")
+    // It falls evenly with the height, from above 0 deep down to below 0 high up.
+    check(picture.get(0, 24).r > picture.get(0, 24).b and picture.get(0, 0).b > picture.get(0, 0).r, "brown at the bottom and blue at the top")
+    // One block high it's a map one block deep, from the same end.
+    let (row, _) = rig.picture("density-row", ["--render-generator", "vanilla", "--seed", "5", "--view", "density", "--function", "minecraft:overworld/depth", "--slice", "-900,40,899,40", "--y", "64", "--scale", "10"])
+    let (above, _) = rig.picture("density-map", ["--render-generator", "vanilla", "--seed", "5", "--view", "density", "--function", "minecraft:overworld/depth", "--area", "-900,40,899,40", "--y", "64", "--scale", "10"])
+    check(row == above and row.width() == 180 and row.get(0, 0) != row.get(179, 0), "a slice of one block's height is as a map there")
+    // All of a world that's not as high as the Overworld.
+    let (tall, _) = rig.picture("tall-slice", ["--render-generator", "vanilla", "--seed", "5", "--view", "density", "--function", "minecraft:overworld/depth", "--slice", "0,0,0,0", "--y", "-2000000000,2000000000", "--scale", "1024"])
+    check(tall.width() == 1 and tall.height() == 3906251 and tall.get(0, 0) != tall.get(0, 3906250), "heights further apart than the largest number there is")
+    let (nether, of_it) = rig.picture("nether-slice", ["--render-generator", "vanilla", "--seed", "5", "--dimension", "the_nether", "--slice", "0,0,15,0"])
+    check(nether.height() == 256 and of_it[0].contains(" and height 0 to 255, into "), "{of_it}")
+    failed(rig.run(["--render-generator", "vanilla", "--dimension", "the_nether", "--slice", "0,0,15,0", "--y", "-9,-1"]), "minecraft:the_nether has nothing at the heights --y gives: it goes from 0 to 255")
+    failed(rig.run(["--render-generator", "{rig.dir}/not-here", "--slice", "-30000000,0,30000000,0", "--y", "64"]), "that takes 3750001 chunks, and the most is 262144. Use a smaller --slice")
+    failed(rig.run(["--render-generator", "{rig.dir}/not-here", "--slice", "-9000,0,9000,0", "--y", "0,9999"]), "Use --scale 2 or a smaller --slice")
+    println("ok slices")
+}
+
+// How many of the picture's pixels have anything in them.
+fn filled(image: Image) -> i32 {
+    var n = 0
+    for y in 0..image.height() {
+        for x in 0..image.width() {
+            if image.get(x, y).a != 0 {
+                n += 1
+            }
+        }
+    }
+    return n
+}
+
+fn looked(rig: Rig) {
+    let line: List<String> = ["--render-generator", "vanilla", "--seed", "5", "--area", "0,0,47,47", "--look", "45,30", "--size", "240,320"]
+    let (ground, lines) = rig.picture("3d", line)
+    check(ground.width() == 240 and ground.height() == 320, "{ground}")
+    check(lines.len() == 1 and lines[0].starts_with("Drew 9 chunks of minecraft:overworld, from 0, 0 to 47, 47, into "), "{lines}")
+    let (again, _) = rig.picture("3d-again", line)
+    check(ground == again, "the same each time")
+    // Straight from above and only of the ground it's what a map shows, whichever block a pixel's of.
+    var above = line.copy()
+    above.extend(["--look", "180,90", "--only", "#minecraft:logs"])
+    let (logs, _) = rig.picture("3d-logs", above)
+    check(filled(logs) > 0 and filled(logs) < filled(ground) / 4, "{filled(logs)} pixels of logs, of {filled(ground)}")
+    failed(rig.run(["--render-generator", "vanilla", "--look", "0,0", "--without", "#minecraft:none"]), "there's no block tag #minecraft:none")
+    failed(rig.run(["--render-generator", "{rig.dir}/not-here", "--look", "0,0", "--area", "0,0,1024,1023"]), "that takes 4160 chunks, and the most is 4096. Use a smaller --area")
+    failed(rig.run(["--render-generator", "{rig.dir}/not-here", "--look", "0,0", "--size", "9000,9000"]), "Use a smaller --size")
+    println("ok 3D")
+}
+
+fn plugins(rig: Rig, calx: String) {
+    let steps = source(rig.dir, "steps", STEPS)
+    let same = rig.run(["--check-generator", steps.copy(), "--area", "0,0,47,47", "--workers", "1,3"])
+    check(same.failed == none and same.lines.len() == 1, "{same.failed ?? String()}{same.lines}")
+    let (native, _) = rig.picture("steps", ["--render-generator", steps.copy(), "--area", "0,0,127,15"])
+    // Vanilla's features and its deepslate are in it too.
+    let stone = Color.rgb(u8.wrap(BLOCKS[11] >> 16), u8.wrap(BLOCKS[11] >> 8), u8.wrap(BLOCKS[11]))
+    var stones = 0
+    for z in 0usize..16 {
+        for x in 0usize..128 {
+            if native.get(x, z) == stone {
+                stones += 1
+            }
+        }
+    }
+    check(stones > 200, "the steps' stone: {stones} blocks of it")
+    let (heights, _) = rig.picture("steps-heights", ["--render-generator", steps.copy(), "--area", "0,0,127,15", "--view", "heights"])
+    check(heights.get(0, 0) != heights.get(16, 0) and heights.get(16, 0) == heights.get(31, 15), "the steps' heights")
+
+    let elsewhere = rig.run(["--check-generator", steps.copy(), "--dimension", "minecraft:the_nether"])
+    failed(elsewhere, "it has no generator for minecraft:the_nether")
+
+    let broken = rig.run(["--check-generator", source(rig.dir, "broken", BROKEN), "--area", "0,0,31,15", "--workers", "1"])
+    failed(broken, "the plugin failed while it made the chunks\n")
+    failed(broken, "no ground here")
+
+    // Its data pack is read whatever its folder's called, and what's wrong with that is said.
+    let renamed = "{rig.dir}/my-steps"
+    copy_dir_all(steps.copy(), renamed.copy())!
+    make_dir_all("{renamed}/data/steps/tags/block")!
+    write_text("{renamed}/data/steps/tags/block/odd.json", "\{\"values\": [\"steps:nothing\"]\}")!
+    let warned = rig.run(["--check-generator", renamed, "--area", "0,0,15,15", "--workers", "1"])
+    check(warned.failed == none and warned.lines.any(|line| line.contains("steps:odd")), "{warned.failed ?? String()}{warned.lines}")
+    println("ok native")
+
+    if not has_wasm_ld() {
+        return
+    }
+    let guest = web_assembly(rig.dir, calx, "steps", steps)
+    let wasm = rig.run(["--check-generator", guest.copy(), "--area", "0,0,47,47", "--workers", "1,3"])
+    check(wasm.failed == none, wasm.failed.copy() ?? String())
+    let (map, _) = rig.picture("steps-wasm", ["--render-generator", guest, "--area", "0,0,127,15"])
+    check(map == native, "the same plugin as WebAssembly draws the same")
+    let restless = rig.run(["--check-generator", web_assembly(rig.dir, calx, "restless", source(rig.dir, "restless", RESTLESS)), "--area", "0,0,15,15", "--workers", "1,2"])
+    failed(restless, "Chunk 0, 0 isn't the same with --workers 2 ")
+    failed(restless, "\nThe block at ")
+    let crowd = rig.run(["--check-generator", web_assembly(rig.dir, calx, "crowd", source(rig.dir, "crowd", CROWD)), "--area", "0,0,15,15", "--workers", "1,2"])
+    failed(crowd, "Chunk 0, 0 isn't the same with --workers 2 ")
+    failed(crowd, "in the saved chunk: entities")
+    println("ok wasm")
+}
+
+pub fn main() {
+    if let given = variable(COMMAND) {
+        be(given)
+        return
+    }
+    options()
+    compared()
+    let dir = temp_dir()!
+    let calx = test_calx()
+    let rig = Rig { dir: dir.copy(), calx: calx.copy(), game: game() }
+    vanilla(rig)
+    density(rig)
+    cut_short(rig)
+    sliced(rig)
+    looked(rig)
+    let missing = rig.run(["--check-generator", "{dir}/not-here"])
+    failed(missing, "there's no plugin at ")
+    write_text("{dir}/damaged.calcite", "half a file")!
+    let damaged = rig.run(["--check-generator", "{dir}/damaged.calcite"])
+    failed(damaged, "the plugin wasn't loaded\n")
+    failed(damaged, "damaged.calcite")
+    check(not damaged.failed!.contains("plugins"), "not where it was copied to: {damaged.failed!}")
+    if let path = calx {
+        plugins(rig, path)
+    }
+    remove_dir_all(dir)!
+    println("ok")
+}

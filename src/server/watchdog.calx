@@ -1,8 +1,9 @@
 /// The server's watchdog, vanilla's `ServerWatchdog`, which `max-tick-time` turns on: a thread of
-/// its own that watches when the next tick is due, and once a tick has run `max-tick-time`
-/// milliseconds past that, says so, writes a crash report to `crash-reports/`, prints it, and
-/// ends the server with status 1. The report says which calls the server thread was in, what every
-/// other thread was doing and what the server had to do (`server.stuck`, CAL-2903).
+/// its own that's told of each tick as it starts, and once one has run `max-tick-time` milliseconds
+/// too long, says so, writes a crash report to `crash-reports/`, prints it, and ends the server
+/// with status 1. A server that's behind but still ticks goes on (CAL-2875). The report says which
+/// calls the server thread was in, what every other thread was doing and what the server had to do
+/// (`server.stuck`, CAL-2903).
 module server.watchdog
 
 import java.text.{format_fixed}
@@ -39,8 +40,8 @@ const PROBE_AGAIN_MS: u64 = 100
 
 /// What the server's thread tells the watchdog.
 pub enum Watch {
-    /// When the next tick is due, in nanoseconds since the server's start, and how long a tick
-    /// is, in milliseconds, `millisecondsPerTick`.
+    /// What `max-tick-time` counts from, in nanoseconds since the server's start, and how long a
+    /// tick is, in milliseconds, `millisecondsPerTick`. A tick's is `Watch.tick`.
     Next(u64, f32)
     /// What the crash report says of the server now (CAL-958, CAL-1131).
     Details(ServerNow)
@@ -51,6 +52,18 @@ pub enum Watch {
     Pause
     /// The server's stopping, so the watchdog ends, as vanilla's does once it isn't running.
     Stop
+}
+
+impl Watch {
+    /// For a tick that starts at `now`, with the next due at `next` and `tick_nanos` a tick.
+    ///
+    /// `max-tick-time` counts from when the next tick is due, as in vanilla, but never from before
+    /// this one started. Where every tick takes too long, `next` falls further behind with each, so
+    /// vanilla's watchdog stops a server that's 60 seconds behind even if no tick took a second.
+    /// Here only "Can't keep up!" tells of that (CAL-2875).
+    pub fn tick(now: u64, next: u64, tick_nanos: u64) -> Watch {
+        return Watch.Next(if next > now { next } else { now }, f32.nearest(tick_nanos) / 1000000.0f32)
+    }
 }
 
 /// How long the watchdog and the hang guard's responder wait for all generator and IO replies.
@@ -340,7 +353,8 @@ impl Task for Watchdog {
         var out = self.out
         // At most about 292 years, past which the nanoseconds wouldn't fit.
         let max: u64 = if self.max_ms >= 9000000000000 { 9000000000000000000 } else { u64.wrap(self.max_ms) * 1000000 }
-        var next = unsafe { Instant.now() }.nanos_since(self.start)
+        // What the time of the tick that runs counts from.
+        var from = unsafe { Instant.now() }.nanos_since(self.start)
         var ms_per_tick = 50.0f32
         var server = ServerNow()
         var probes = List<(String, GenDiag)>()
@@ -349,7 +363,7 @@ impl Task for Watchdog {
             while let m = watch.next() {
                 match m {
                     Watch.Next(n, ms) => {
-                        next = n
+                        from = n
                         ms_per_tick = ms
                         paused = false
                     },
@@ -363,7 +377,7 @@ impl Task for Watchdog {
                 match watch.wait() {
                     some(m) => match m {
                         Watch.Next(n, ms) => {
-                            next = n
+                            from = n
                             ms_per_tick = ms
                             paused = false
                         },
@@ -377,20 +391,20 @@ impl Task for Watchdog {
                 continue
             }
             let now = unsafe { Instant.now() }.nanos_since(self.start)
-            if now > next and now - next > max {
+            if now > from and now - from > max {
                 // Before anything else: the stuck thread may hold the lock on memory, which what is
                 // copied for the report takes.
                 if self.server != 0 {
                     unsafe { exit_in(self.report_ms, 1) }
                 }
-                crash(mut out, StuckTick { late: now - next, ms_per_tick: ms_per_tick, server: server.copy(), probes: probes.copy(), before_players: self.before_players.copy(), after_players: self.after_players.copy(), processors: self.processors, thread: self.server, notes: self.notes.copy() })
+                crash(mut out, StuckTick { late: now - from, ms_per_tick: ms_per_tick, server: server.copy(), probes: probes.copy(), before_players: self.before_players.copy(), after_players: self.after_players.copy(), processors: self.processors, thread: self.server, notes: self.notes.copy() })
             }
-            let wait = if next + max > now { next + max - now } else { 1000000 }
+            let wait = if from + max > now { from + max - now } else { 1000000 }
             let started = unsafe { Instant.now() }
             match unsafe { watch.wait_for(wait) } {
                 some(m) => match m {
                     Watch.Next(n, ms) => {
-                        next = n
+                        from = n
                         ms_per_tick = ms
                         paused = false
                     },
@@ -412,7 +426,8 @@ impl Task for Watchdog {
 
 // A tick that's run too long, and what the watchdog knows of the server then.
 struct StuckTick {
-    // How far past when it was due it is, in nanoseconds, and how long it should have taken.
+    // How far past what its time counts from it is, in nanoseconds, and how long it should have
+    // taken.
     late: u64
     ms_per_tick: f32
     server: ServerNow

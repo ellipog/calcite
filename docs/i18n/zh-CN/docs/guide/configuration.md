@@ -46,7 +46,7 @@ Calcite 服务端目录结构与原版服务端一致，且按原版方式解析
 | `bug-report-link` | 游戏暂停菜单中“报告漏洞”按钮指向的链接 |
 | `region-file-compression`, `sync-chunk-writes` | 区域文件的压缩与写入同步方式 |
 | `entity-broadcast-range-percentage` | 玩家可见实体的距离百分比（相对于各类实体的默认广播距离） |
-| `max-tick-time` | 单个游戏刻延迟达到该毫秒数时停止服务端并向 `crash-reports/` 写入崩溃报告。默认 60000，设为 `-1` 可关闭 |
+| `max-tick-time` | 单个游戏刻超时达到该毫秒数时停止服务端并向 `crash-reports/` 写入崩溃报告。只是落后的服务端会继续运行。默认 60000，设为 `-1` 可关闭 |
 | `enable-rcon`, `rcon.port`, `rcon.password` | 远程控制台。默认关闭，密码为空时也保持关闭。端口为 25575 |
 | `enable-query`, `query.port` | 通过 UDP 响应 GameSpy 4 查询。默认关闭。端口为 25565。是否列出插件由 `calcite.properties` 中的 `query-plugins` 决定 |
 | `management-server-enabled`, `management-server-host`, `management-server-port`, `management-server-secret`, `management-server-allowed-origins`, `status-heartbeat-interval` | 管理服务器：监听地址（默认 `localhost`）、端口（0 表示自动选择空闲端口）、客户端登录用的 40 位字母和数字（首次写入该文件时生成）、允许的 Web 来源，以及发送状态通知的间隔秒数（0 表示不发送）。默认关闭 |
@@ -218,7 +218,7 @@ Wasmtime 是共享库，与插件清单无关。加载首个 WASM 插件时，�
 
 服务端启动时会并行读取插件，并按依赖关系所需的顺序加载，控制台会显示每个插件的耗时。插件的某次调用发生 panic 或超出 `plugin-tick-budget-ms` 时，只会停止这次调用，不会停止服务端，并在 `crash-reports/plugin-<time>-<id>.txt` 中留下报告。在 `plugin-fault-window-seconds` 内出现 `plugin-fault-limit` 次此类故障后，插件会被停用，并在聊天中通知管理员。设为 `plugin-fault-limit=0` 时不会停用任何插件，`plugins/capabilities.toml` 中的 `fault-limit` 则为单个插件设置上限（[故障](../plugins/capabilities-and-budgets.md#faults)）。如果被停用的是负责权限的插件，则在服务端重启前，只有 4 级管理员拥有插件权限。设为 `plugin-permission-fallback=true` 可改用每项权限的默认值，这可能会让玩家获得原本被拒绝的权限。
 
-预算计算的是插件的调用在其线程上占用的 CPU 时间，因此机器忙于其他工作的时间（例如过载或使用交换空间时）不算在插件头上。实际耗时超过预算的四倍（且不少于 50 ms）时，无论 CPU 时间多少，插件都算超出预算，这样休眠或等待锁、I/O 的插件也会被发现。如果服务端为守住自身的 tick 截止时间而中止某次调用，而插件的预算尚未用完，该调用的效果会被丢弃，但不计为故障。`plugin-worldgen-budget-ms`（默认 500）是插件生成的区块在每个阶段的预算。
+预算计算的是插件的调用在其线程上占用的 CPU 时间，因此机器忙于其他工作的时间（例如过载或使用交换空间时）不算在插件头上。实际耗时超过预算的四倍（且不少于 50 ms）时，无论 CPU 时间多少，插件都算超出预算，这样休眠或等待锁、I/O 的插件也会被发现。在 Linux 上，实际耗时不包括机器让线程等待的时间，例如所有处理器都在忙或容器的 CPU 限额已用完时。Windows 和 macOS 不提供这段时间的长短，因此在那里会计入。如果服务端为守住自身的 tick 截止时间而中止某次调用，而插件的预算尚未用完，该调用的效果会被丢弃，但不计为故障。`plugin-worldgen-budget-ms`（默认 500）是插件生成的区块在每个阶段的预算。
 
 `plugin-terrain-tickets` 限制所有插件共享的待处理和生效中的[地形请求](../plugins/api/world.md#terrain_request)总数，默认值为 16，最小值为 1。每张票据最多等待 100 刻让目标区块完全加载。区块完全加载后，`plugin-terrain-ready-ticks`（默认 100，最小 1）控制票据的保留时长：设为 100 或更小时，会缩短剩余时间但不会延长；设为大于 100 时，会将已加载的区块保持对应刻数。较短的保留时间适合后台生成，但也可能导致插件尚未读取区块，区块就已卸载。调高这两项设置会允许同时生成或保留更多区块，也可能增加内存占用和世界存档大小。
 
@@ -246,7 +246,7 @@ heap-mb = 512
 
 插件可以通过两种方式向玩家提供资源包。玩家都从游戏端口下载，因此无需任何设置。
 
-**由插件的 `assets/` 目录生成的资源包**会提供给每位加入的玩家，与服务端的 `resource-pack` 分开。玩家可以拒绝。Calcite 会合并已启用插件的包或源码目录中的 `assets/`。如果两个插件提供相同路径，最后加载的插件优先，冲突会记入日志。插件重载后，如果内容有变化，资源包会被替换。原版 `/reload` 不会重新生成它。如果不需要这个资源包，请将 `plugin-resource-pack-assets` 设为 `false`。
+**由插件的 `assets/` 目录生成的资源包**会提供给每位加入的玩家，与服务端的 `resource-pack` 分开。玩家可以拒绝。Calcite 会合并已启用插件的包或源码目录中的 `assets/`。如果两个插件提供相同路径，最后加载的插件优先，冲突会记入日志。插件重载或热重启后，只有内容有变化时，在线玩家才会收到新的资源包。原版 `/reload` 不会重新生成它。如果不需要这个资源包，请将 `plugin-resource-pack-assets` 设为 `false`。
 
 **插件发布的资源包**在服务端运行期间提供给插件告知了地址的玩家。插件作者请参阅[资源包](../plugins/resource-packs.md)。
 

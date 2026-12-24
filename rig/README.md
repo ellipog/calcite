@@ -235,6 +235,8 @@ calx rig/runner/sessions.calx --compare-only --show 0
 
 `--config-file FILE` names the configurations in a file, one a line, and `--jobs N` runs N at once. `--server-bin` and `--bot-bin` use a Calcite and a bot already built. `--per-config-dir DIR` writes each configuration's output to a file of its own there as it finishes, and `--done-file FILE` adds a line to FILE for each (CAL-1429).
 
+`--setting NAME=VALUE`, given once for each, puts that line at the end of Calcite's `calcite.properties`, so any session can run with a setting that's off by default, such as `--setting parallel-regions=true` (CAL-2988). Vanilla's side is the same with it as without, so its cached recordings still count.
+
 #### What both servers are given
 
 Both servers get the same `server.properties`: offline, a flat world named by its seed with no structures, peaceful, a view of 4 chunks, a pause once they've been empty 2 seconds, and `white-list=true`, with a `whitelist.json` that lists the bot. The bot runs only once each server has paused, so it joins both at the same game time ([D315](../docs/decisions.md)).
@@ -1348,6 +1350,18 @@ calx rig/lockstep.calx --mob-ai        # with plugins that wrap mob AI loaded
 
 One flag at a time runs it with a plugin loaded, or a scene set up, that a replay has to repeat: `--terrain`, `--mob-ai`, `--hooks`, `--virtual`, `--combat`, `--block-rules`, `--redstone-power`, `--physics`, `--pathfinding`, `--fluid-rules`, `--spawning`, `--raids`, `--trades` and `--portal-riders`. The script's header says what each loads.
 
+## Regions, where vanilla can't be compared
+
+With players far apart and `parallel-regions` on, each region draws from random streams of its own, so mobs spawn and crops grow on other spots than vanilla's ([D2616](../docs/decisions/D2616.md)). Two tools check what the sessions then can't (CAL-2804).
+
+```sh
+calx run --release src/rig/region_rates.calx -- --mode off --seed 1 --out DIR   # and with --mode on
+calx run --release src/rig/region_rates.calx -- --report DIR
+calx run --release src/rig/long_run.calx -- --server PATH --dir DIR --minutes 240
+```
+
+[`region_rates.calx`](../src/rig/region_rates.calx) counts how often each kind of mob spawns, how many are alive and how many blocks change, with the setting off and on, and compares them seed by seed. [`long_run.calx`](../src/rig/long_run.calx) runs the server for hours with bots that join, leave, die and cross regions. It restarts the server in place and then stops and starts it, and fails on a crash, a stall, memory that keeps growing or a world that doesn't load again.
+
 ## Tests and CI
 ```sh
 calx test rig/runner/tests/test_runner.calx       # the runner
@@ -1383,7 +1397,7 @@ calx test oracle/datagen/tests/test_convert.calx
 calx test oracle/datagen/tests/test_calx_tables.calx
 ```
 
-CI ([`.github/workflows/rig.yml`](../.github/workflows/rig.yml)) runs what [`tools/ci_plan.calx`](../tools/ci_plan.calx) picks for the files a change touches, and reports as `Rig gate`. A pull request runs on Linux only, unless it has the `windows-ci` label, which adds Windows, or `full-ci`, which runs everything on both. Pushes to `main` run on both. The jobs run:
+CI ([`.github/workflows/rig.yml`](../.github/workflows/rig.yml)) runs what [`tools/ci_plan.calx`](../tools/ci_plan.calx) picks for the files a change touches, and reports as `Rig gate`. A pull request runs on Linux only, unless it has the `windows-ci` label, which adds Windows, or `full-ci`, which runs everything on both. A draft without either label leaves out the server tests and checks, and `Rig gate` fails if the plan had any, until the pull request is marked ready and they run. Pushes to `main` run on both. The jobs run:
 
 - Calcite's tests (`calx src/test/run.calx`), the tests inside source files and the docs' examples;
 - the rig's own tests, above, the data converter's and the CI planner's, with `tools/run_rig_tests.calx`;

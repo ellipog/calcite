@@ -33,6 +33,8 @@ Mens profileringen kjører, måler Calcite alle fasene i en tick per dimensjon (
 
 Calcite måler også stegene som fyller resten av en tick, for eksempel pluginenes tur og sjekkene mot Mojangs tjenester, og de lengste stegene inne i fasene, for eksempel lagring og sending av chunker. På Linux viser rapporten også hvor lenge tick-tråden kjørte og hvor lenge den ventet på en prosessor i hver tick, og hvor ofte serveren brukte opp CPU-kvoten sin, hvis den har en. Hvis en treg tick for det meste ventet, hadde maskinen for lite CPU, eller serveren hadde brukt opp kvoten sin. Hvis den verken kjørte eller ventet, var det en disk eller en annen tråd som holdt den igjen, eller verten til en virtuell server som tok tiden. Rapporten har det meste verten kan ha tatt av en slik tick. Visningen sier hva det var for hver treg tick der målingene avgjør det, og viser de lengste stegene i ticken. Alt dette legger til omtrent 0,01 ms per tick mens en profilering kjører, eller 0,03 ms med en CPU-kvote.
 
+Rapporten viser også hva de andre trådene i serveren gjorde. For hver gruppe tråder, for eksempel de som genererer chunker eller skriver regionfiler, viser den hvor mange tråder det var, og for noen hvor mye arbeid gruppen hadde på slutten av hver tick. På Linux viser den også hvor stor del av tiden de var opptatt, og hvor stor del de ventet på en prosessor. Den viser hvor mange chunker serveren hadde bedt om som ikke var klare ennå. Den viser dessuten hva tick-tråden selv ventet på, for eksempel en chunk den trengte med en gang eller filer som ble skrevet til disken, hvor ofte og hvor lenge. Visningen tar med en slik ventetid på en treg tick når den var minst en tidel av ticken. På Linux leses trådene av hvert 10. sekund, og det tar omtrent 0,5 ms med 60 tråder. Ingen tick i rapporten blir lengre av det.
+
 Når du stopper den:
 
 - Hele rapporten blir lagret lokalt i `debug/profiling/calcite-<timestamp>.calcite-profile.json`.
@@ -71,9 +73,9 @@ Filen inneholder:
 
 Kjører det allerede en annen profilering, blir filen skrevet med en gang, uten profilering.
 
-Navnene, UUID-ene og adressene til spillerne er ikke med, og heller ikke chat, kommandoer, seeden til verdenen eller stier utenfor serverens mappe. Fra loggen vises bare de linjene Calcite vet at det går fint å dele. Andre advarsler, for eksempel fra en plugin, står der med klokkeslettet og `[left out]` i stedet for teksten, så du finner dem igjen i serverens egen logg. Der en linje gjentar en innstilling som ikke deles, for eksempel et passord, står det `[setting]`. Les filen før du deler den.
+Navnene, UUID-ene og adressene til spillerne er ikke med, og heller ikke chat, kommandoer, seedet til verdenen eller stier utenfor serverens mappe. Fra loggen vises bare de linjene Calcite vet at det går fint å dele. Andre advarsler, for eksempel fra en plugin, står der med klokkeslettet og `[left out]` i stedet for teksten, så du finner dem igjen i serverens egen logg. Der en linje gjentar en innstilling som ikke deles, for eksempel et passord, står det `[setting]`. Les filen før du deler den.
 
-`/diag full` beholder alle linjene i loggen, med navnene, adressene, chatten, kommandoene og stiene i dem. Seeden og det innstillingene inneholder, er fortsatt ikke med.
+`/diag full` beholder alle linjene i loggen, med navnene, adressene, chatten, kommandoene og stiene i dem. Seedet og det innstillingene inneholder, er fortsatt ikke med.
 
 ## Plugins {#plugins}
 

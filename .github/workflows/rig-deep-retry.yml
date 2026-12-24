@@ -1,3 +1,5 @@
+# Repeats main's deep run once if it fails, and starts one that was put off (CAL-3080) if no merge
+# since then has.
 name: Retry main Rig-deep
 
 on:
@@ -5,6 +7,9 @@ on:
     workflows: [rig-deep]
     types: [completed]
     branches: [main]
+  # GitHub leaves most of these out: one for every 15 minutes starts about four times a day.
+  schedule:
+    - cron: "7,27,47 * * * *"
 
 permissions: {}
 
@@ -48,7 +53,8 @@ jobs:
 
           conclusion=$(jq -er '.conclusion' <<< "$run")
           # A run that a newer main deep run replaced while it waited isn't retried, as the newer one
-          # tests what it would have. That one tests something only if its Rig run was a passing push.
+          # tests what it would have, now or once it's no longer put off. It does only if its Rig run
+          # was a passing push.
           if [ "$conclusion" = "cancelled" ]; then
             newer=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/rig-deep.yml/runs?event=workflow_run&per_page=100" \
               | jq -r --argjson cur "$RUN_ID" '
@@ -101,3 +107,38 @@ jobs:
           gh api -X POST "repos/$GITHUB_REPOSITORY/actions/workflows/nightly.yml/dispatches" \
             -f ref="main" -f "inputs[branch]=main" -f "inputs[auto]=true"
           echo "Started main's nightly, as none has run since $since." | tee -a "$GITHUB_STEP_SUMMARY"
+
+  later:
+    name: Start main's put-off deep run
+    # Also when a repeat ends, as nothing waits after one that failed.
+    if: >-
+      github.event_name == 'schedule' ||
+      (github.event.workflow_run.head_repository.full_name == github.repository &&
+       github.event.workflow_run.event == 'workflow_run' && github.event.workflow_run.run_attempt != 1)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: .github/actions
+          persist-credentials: false
+
+      - name: Start the newest deep run that was put off
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          last=$(bash .github/actions/deep-pause.sh)
+          run=$(sed -n 's/^put_off=//p' <<< "$last")
+          wait=$(sed -n 's/^wait=//p' <<< "$last")
+          if [ -z "$run" ]; then
+            echo "Main has no deep run that was put off."
+          elif [ -n "$wait" ]; then
+            echo "$wait"
+          else
+            gh api -X POST "repos/$GITHUB_REPOSITORY/actions/runs/$run/rerun"
+            echo "Started deep run $run of main, which was put off." | tee -a "$GITHUB_STEP_SUMMARY"
+          fi

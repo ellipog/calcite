@@ -28,6 +28,23 @@ const EN = {
 	packets: 'Encoding packets',
 	rays: 'Finding hidden ores in sight',
 	save_writers: 'Writing player data and other files',
+	region_files: 'Reading and writing region files',
+	light: 'Light',
+	generator_lead: 'Handing out world generation',
+	other: 'Everything else',
+	busy: 'Busy',
+	inLine: 'Waiting for a processor',
+	queue: 'Work in hand, mean / most',
+	chunksAway: 'Chunks asked for and not ready, mean / most',
+	waits: 'What the tick thread waited for',
+	waitedFor: 'Waited for: {what}',
+	times: 'Times',
+	wait_chunk: 'A chunk it needed at once',
+	wait_light: 'Light',
+	wait_generator: 'A structure or biome to be found or placed',
+	wait_region_read: 'Something read from a region file',
+	wait_region_sync: 'Region files written to the disk',
+	wait_save_writers: 'Player data and other files written',
 };
 
 export type RunText = Record<keyof typeof EN, string>;
@@ -59,6 +76,23 @@ const NB: RunText = {
 	packets: 'Koding av pakker',
 	rays: 'Leting etter skjult malm i synsfeltet',
 	save_writers: 'Skriving av spillerdata og andre filer',
+	region_files: 'Lesing og skriving av regionfiler',
+	light: 'Lys',
+	generator_lead: 'Fordeling av verdensgenerering',
+	other: 'Alt annet',
+	busy: 'Opptatt',
+	inLine: 'Venter på en prosessor',
+	queue: 'Pågående arbeid, snitt / mest',
+	chunksAway: 'Chunker bedt om og ikke klare, snitt / mest',
+	waits: 'Hva tick-tråden ventet på',
+	waitedFor: 'Ventet på: {what}',
+	times: 'Ganger',
+	wait_chunk: 'En chunk den trengte med en gang',
+	wait_light: 'Lys',
+	wait_generator: 'En struktur eller et biom som skulle finnes eller plasseres',
+	wait_region_read: 'Noe som ble lest fra en regionfil',
+	wait_region_sync: 'Regionfiler som ble skrevet til disken',
+	wait_save_writers: 'Spillerdata og andre filer som ble skrevet',
 };
 
 const SV: RunText = {
@@ -88,6 +122,23 @@ const SV: RunText = {
 	packets: 'Kodning av paket',
 	rays: 'Sökning efter dold malm i synfältet',
 	save_writers: 'Skrivning av spelardata och andra filer',
+	region_files: 'Läsning och skrivning av regionfiler',
+	light: 'Ljus',
+	generator_lead: 'Fördelning av världsgenerering',
+	other: 'Allt annat',
+	busy: 'Upptagen',
+	inLine: 'Väntar på en processor',
+	queue: 'Pågående arbete, snitt / mest',
+	chunksAway: 'Chunkar som begärts och inte är klara, snitt / mest',
+	waits: 'Vad ticktråden väntade på',
+	waitedFor: 'Väntade på: {what}',
+	times: 'Gånger',
+	wait_chunk: 'En chunk den behövde direkt',
+	wait_light: 'Ljus',
+	wait_generator: 'En struktur eller ett biom som skulle hittas eller placeras',
+	wait_region_read: 'Något som lästes från en regionfil',
+	wait_region_sync: 'Regionfiler som skrevs till disken',
+	wait_save_writers: 'Spelardata och andra filer som skrevs',
 };
 
 const ES: RunText = {
@@ -117,6 +168,23 @@ const ES: RunText = {
 	packets: 'Codificación de paquetes',
 	rays: 'Búsqueda de minerales ocultos que quedan a la vista',
 	save_writers: 'Escritura de datos de jugadores y otros archivos',
+	region_files: 'Lectura y escritura de archivos de región',
+	light: 'Luz',
+	generator_lead: 'Reparto de la generación del mundo',
+	other: 'Todo lo demás',
+	busy: 'Ocupados',
+	inLine: 'Esperando un procesador',
+	queue: 'Trabajo en curso, media / máximo',
+	chunksAway: 'Chunks pedidos que no están listos, media / máximo',
+	waits: 'Qué esperó el hilo del tick',
+	waitedFor: 'Esperó: {what}',
+	times: 'Veces',
+	wait_chunk: 'Un chunk que necesitaba al momento',
+	wait_light: 'La luz',
+	wait_generator: 'Encontrar o colocar una estructura o un bioma',
+	wait_region_read: 'La lectura de un archivo de región',
+	wait_region_sync: 'La escritura de archivos de región en el disco',
+	wait_save_writers: 'La escritura de datos de jugadores y otros archivos',
 };
 
 const PT: RunText = {
@@ -146,6 +214,23 @@ const PT: RunText = {
 	packets: 'Codificação de pacotes',
 	rays: 'Busca de minérios ocultos que estão à vista',
 	save_writers: 'Gravação de dados de jogadores e outros arquivos',
+	region_files: 'Leitura e gravação de arquivos de região',
+	light: 'Luz',
+	generator_lead: 'Distribuição da geração do mundo',
+	other: 'Todo o resto',
+	busy: 'Ocupadas',
+	inLine: 'Esperando um processador',
+	queue: 'Trabalho em andamento, média / máximo',
+	chunksAway: 'Chunks pedidos que não estão prontos, média / máximo',
+	waits: 'O que a thread do tick esperou',
+	waitedFor: 'Esperou: {what}',
+	times: 'Vezes',
+	wait_chunk: 'Um chunk de que precisava na hora',
+	wait_light: 'A luz',
+	wait_generator: 'Encontrar ou colocar uma estrutura ou um bioma',
+	wait_region_read: 'A leitura de um arquivo de região',
+	wait_region_sync: 'A gravação de arquivos de região no disco',
+	wait_save_writers: 'A gravação de dados de jogadores e outros arquivos',
 };
 
 const JA: RunText = {
@@ -175,6 +260,23 @@ const JA: RunText = {
 	packets: 'パケットのエンコード',
 	rays: '視界内の隠された鉱石の検出',
 	save_writers: 'プレイヤーデータなどのファイルの書き込み',
+	region_files: 'リージョンファイルの読み書き',
+	light: '明るさ',
+	generator_lead: 'ワールド生成の割り振り',
+	other: 'その他すべて',
+	busy: '稼働',
+	inLine: 'プロセッサー待ち',
+	queue: '処理中の作業（平均 / 最大）',
+	chunksAway: '要求済みで準備中のチャンク（平均 / 最大）',
+	waits: 'ティックスレッドが待ったもの',
+	waitedFor: '待ったもの: {what}',
+	times: '回数',
+	wait_chunk: 'すぐに必要なチャンク',
+	wait_light: '明るさ',
+	wait_generator: '構造物やバイオームの検索または配置',
+	wait_region_read: 'リージョンファイルの読み込み',
+	wait_region_sync: 'リージョンファイルのディスクへの書き込み',
+	wait_save_writers: 'プレイヤーデータなどのファイルの書き込み',
 };
 
 const ZH: RunText = {
@@ -204,12 +306,35 @@ const ZH: RunText = {
 	packets: '编码网络数据包',
 	rays: '查找视线内的隐藏矿石',
 	save_writers: '写入玩家数据等文件',
+	region_files: '读写区域文件',
+	light: '光照',
+	generator_lead: '分派世界生成任务',
+	other: '其他所有线程',
+	busy: '忙碌',
+	inLine: '等待处理器',
+	queue: '手头的工作（平均 / 最多）',
+	chunksAway: '已请求但未就绪的区块（平均 / 最多）',
+	waits: '游戏刻线程等待的内容',
+	waitedFor: '等待：{what}',
+	times: '次数',
+	wait_chunk: '立刻需要的区块',
+	wait_light: '光照',
+	wait_generator: '查找或放置结构或生物群系',
+	wait_region_read: '读取区域文件',
+	wait_region_sync: '将区域文件写入磁盘',
+	wait_save_writers: '写入玩家数据等文件',
 };
 
 const TEXT: Record<Locale, RunText> = { en: EN, zh: ZH, ja: JA, es: ES, pt: PT, nb: NB, sv: SV };
 
 export function runText(locale: Locale): RunText {
 	return TEXT[locale];
+}
+
+/** What the tick thread waited for, or its ID where this viewer is older than the server. */
+export function waitLabel(locale: Locale, id: string): string {
+	const key = `wait_${id}`;
+	return Object.hasOwn(EN, key) ? TEXT[locale][key as keyof RunText] : id;
 }
 
 /** A pool's name, or its ID where this viewer is older than the server. */

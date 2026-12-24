@@ -1,0 +1,362 @@
+/// A map: the ground seen from above, north at the top (CAL-2496). Each pixel is one column of
+/// blocks, or, at a scale of n, the first of n × n, so a smaller map is the same map with pixels left
+/// out. What isn't there is transparent.
+///
+/// It goes through the ground a region at a time and keeps only the heights of the last row of
+/// blocks of the regions north of the one it's in, so what it takes is the picture's own size and
+/// one region's chunks.
+module render.map
+
+import render.cells.{Cells, Found, Ground, Kind}
+import render.colors.{height as height_color, sloped, sunk}
+import std.image.{Color, Image, Kind as Pixels}
+import std.panic.{isolate}
+import world.pos.{ChunkPos}
+
+/// The most pixels a map has, 8,192 × 8,192.
+pub const MOST_PIXELS: i64 = 67108864
+
+/// The most blocks a pixel stands for, across.
+pub const MOST_SCALE: i32 = 1024
+
+/// How many chunks a region has.
+const REGION: usize = 1024
+
+// The height of a column that isn't there.
+const NOTHING: i32 = i32.MIN
+
+/// Whether a picture of `w` × `h` pixels is one that's drawn.
+pub fn fits(w: i64, h: i64) -> bool {
+    return w <= MOST_PIXELS and h <= MOST_PIXELS and w * h <= MOST_PIXELS
+}
+
+/// What a map shows of each column.
+pub enum View {
+    /// Its highest block, lighter where the land goes up from the north and darker where it goes
+    /// down, and water darker the deeper it is.
+    Blocks
+    /// The biome its highest block is in.
+    Biomes
+    /// How high that block is.
+    Heights
+}
+
+/// The blocks a map covers, from the north-west one to the south-east one.
+pub struct Area {
+    pub x1: i32
+    pub z1: i32
+    pub x2: i32
+    pub z2: i32
+}
+
+impl Area {
+    /// How many pixels wide and high a map of it is at `scale`.
+    pub fn pixels(self, scale: i32) -> (i64, i64) {
+        return ((i64(self.x2) - i64(self.x1)) / i64(scale) + 1, (i64(self.z2) - i64(self.z1)) / i64(scale) + 1)
+    }
+
+    /// Whether a map of it at `scale` is one that's drawn.
+    pub fn fits(self, scale: i32) -> bool {
+        let (w, h) = self.pixels(scale)
+        return fits(w, h)
+    }
+
+    /// The least scale a map of it is drawn at, or none where there's none.
+    pub fn least_scale(self) -> i32? {
+        for scale in 1..MOST_SCALE + 1 {
+            if self.fits(scale) {
+                return some(scale)
+            }
+        }
+        return none
+    }
+}
+
+/// A map drawn, and what became of the chunks in its area.
+pub struct Drawn {
+    pub image: Image
+    pub chunks: usize
+    pub unreadable: usize
+    pub newer: usize
+}
+
+// A column as it's drawn, before what's beside it is known.
+struct Top {
+    // Its highest block, or `NOTHING`.
+    y: i32
+    depth: i32
+    color: u32
+    there: bool
+}
+
+fn empty() -> Top {
+    return Top { y: NOTHING, depth: 0, color: 0, there: false }
+}
+
+// A chunk's columns by `x + z * 16`, those that are drawn, and those north of one that is.
+struct Tile {
+    found: Outcome
+    tops: List<Top>
+}
+
+enum Outcome {
+    Skipped
+    Missing
+    Unreadable
+    Newer
+    Drawn
+}
+
+/// Draws the `view` of `area` at `scale`, from the chunks of `regions`, which are those the ground
+/// has any in. The picture must fit, `Area.fits`.
+@track_caller
+pub fn draw<G: Ground>(ground: mut G, regions: List<ChunkPos>, view: View, area: Area, scale: i32) -> Drawn {
+    if not area.fits(scale) {
+        panic("a map of {area.x1}, {area.z1} to {area.x2}, {area.z2} at scale {scale} is too large")
+    }
+    let (w, h) = area.pixels(scale)
+    let plan = Plan { view: view, area: area, scale: scale, width: i32.wrap(w), height: i32.wrap(h) }
+    var out = Drawn { image: Image.new(usize.wrap(w), usize.wrap(h), Pixels.Rgba, Color.rgba(0, 0, 0, 0)), chunks: 0, unreadable: 0, newer: 0 }
+    var order = List<ChunkPos>()
+    for r in regions {
+        if plan.uses(r) {
+            order.push(r)
+        }
+    }
+    order.sort_by(|a, b| if a.z != b.z { a.z.cmp(b.z) } else { a.x.cmp(b.x) })
+    // The heights along the south edge of the regions just drawn, and of the row north of them, by
+    // pixel.
+    var south: List<i32> = [NOTHING; usize.wrap(w)]
+    var north: List<i32> = [NOTHING; usize.wrap(w)]
+    var row: i32? = none
+    for region in order {
+        if row != some(region.z) {
+            let follows = if let last = row { last + 1 == region.z } else { false }
+            for i in 0..north.len() {
+                north[i] = if follows { south[i] } else { NOTHING }
+                south[i] = NOTHING
+            }
+            row = some(region.z)
+        }
+        ground.open(region, plan.wanted(region))
+        let tiles = plan.tiles(ground, region)
+        for i in 0..REGION {
+            let pos = chunk_in(region, i)
+            if plan.shows(pos) {
+                match tiles[i].found {
+                    Outcome.Drawn => {
+                        out.chunks += 1
+                        plan.paint(pos, tiles, i, north, mut out.image)
+                    },
+                    Outcome.Unreadable => out.unreadable += 1,
+                    Outcome.Newer => out.newer += 1,
+                    Outcome.Missing => {},
+                    Outcome.Skipped => {},
+                }
+            }
+            if i >= REGION - 32 and tiles[i].found == Outcome.Drawn {
+                let (from, to) = plan.columns(pos.x)
+                for px in from..to {
+                    south[usize.wrap(px)] = tiles[i].tops[usize.wrap((plan.x(px) & 15) + 240)].y
+                }
+            }
+        }
+    }
+    return out
+}
+
+/// How many chunks of `regions` a map of the `view` of `area` at `scale` is made from.
+pub fn chunks_read(regions: List<ChunkPos>, view: View, area: Area, scale: i32) -> usize {
+    let (w, h) = area.pixels(scale)
+    let plan = Plan { view: view, area: area, scale: scale, width: i32.wrap(w), height: i32.wrap(h) }
+    var n: usize = 0
+    for r in regions {
+        if plan.uses(r) {
+            n += plan.wanted(r).len()
+        }
+    }
+    return n
+}
+
+// The chunk at `i` of `region`, a row at a time from the north.
+fn chunk_in(region: ChunkPos, i: usize) -> ChunkPos {
+    return ChunkPos { x: region.x * 32 + i32.wrap(i % 32), z: region.z * 32 + i32.wrap(i / 32) }
+}
+
+// What's drawn, and which columns that takes.
+struct Plan {
+    view: View
+    area: Area
+    scale: i32
+    width: i32
+    height: i32
+}
+
+impl Plan {
+    fn x(self, px: i32) -> i32 {
+        return self.area.x1 + px * self.scale
+    }
+
+    fn z(self, pz: i32) -> i32 {
+        return self.area.z1 + pz * self.scale
+    }
+
+    // The pixels whose columns are in the 16 columns of the chunk at `cx`, from and up to.
+    fn columns(self, cx: i32) -> (i32, i32) {
+        return span(cx * 16, 16, self.area.x1, self.scale, self.width)
+    }
+
+    // As `columns`, of the rows of the chunk at `cz`.
+    fn rows(self, cz: i32) -> (i32, i32) {
+        return span(cz * 16, 16, self.area.z1, self.scale, self.height)
+    }
+
+    // Whether a pixel is one of the chunk's columns.
+    fn shows(self, pos: ChunkPos) -> bool {
+        let (x0, x1) = self.columns(pos.x)
+        let (z0, z1) = self.rows(pos.z)
+        return x0 < x1 and z0 < z1
+    }
+
+    // Whether the chunk is read: for its own pixels, or for the one row north of another's, which
+    // the slope is taken from.
+    fn reads(self, pos: ChunkPos) -> bool {
+        if self.shows(pos) {
+            return true
+        }
+        if self.view != View.Blocks {
+            return false
+        }
+        let (x0, x1) = self.columns(pos.x)
+        let (z0, z1) = span(pos.z * 16 + 16, 1, self.area.z1, self.scale, self.height)
+        return x0 < x1 and z0 < z1
+    }
+
+    // The chunks of `region` that are read.
+    fn wanted(self, region: ChunkPos) -> List<ChunkPos> {
+        var out = List<ChunkPos>()
+        for i in 0..REGION {
+            let pos = chunk_in(region, i)
+            if self.reads(pos) {
+                out.push(pos)
+            }
+        }
+        return out
+    }
+
+    // Whether any chunk of `region` is read.
+    fn uses(self, region: ChunkPos) -> bool {
+        let (x0, x1) = span(region.x * 512, 512, self.area.x1, self.scale, self.width)
+        let (z0, z1) = span(region.z * 512, 513, self.area.z1, self.scale, self.height)
+        return x0 < x1 and z0 < z1
+    }
+
+    // The region's chunks, a row at a time from the north, each read on whichever thread is free. A
+    // chunk damaged in a way nothing foresaw can panic as it's read or upgraded, which only makes it
+    // one that can't be read. The memory it had taken by then stays taken until the program ends.
+    fn tiles<G: Ground>(self, ground: G, region: ChunkPos) -> List<Tile> {
+        var tiles = List<Tile>()
+        for _ in 0..REGION {
+            tiles.push(Tile { found: Outcome.Skipped, tops: List<Top>() })
+        }
+        parallel for i in 0usize..REGION {
+            let pos = chunk_in(region, i)
+            if self.reads(pos) {
+                tiles[i] = match isolate(|| self.tile(ground, pos)) {
+                    ok(tile) => tile,
+                    err(_) => Tile { found: Outcome.Unreadable, tops: List<Top>() },
+                }
+            }
+        }
+        return tiles
+    }
+
+    fn tile<G: Ground>(self, ground: G, pos: ChunkPos) -> Tile {
+        return match ground.chunk(pos) {
+            Found.Chunk(cells) => Tile { found: Outcome.Drawn, tops: self.tops(pos, cells) },
+            Found.Missing => Tile { found: Outcome.Missing, tops: List<Top>() },
+            Found.Unfinished(_) => Tile { found: Outcome.Missing, tops: List<Top>() },
+            Found.Unreadable => Tile { found: Outcome.Unreadable, tops: List<Top>() },
+            Found.Newer => Tile { found: Outcome.Newer, tops: List<Top>() },
+        }
+    }
+
+    // The columns of the chunk that are drawn, and those north of one that is.
+    fn tops(self, pos: ChunkPos, cells: Cells) -> List<Top> {
+        var out: List<Top> = [empty(); 256]
+        let (x0, x1) = self.columns(pos.x)
+        for z in 0..16 {
+            let (z0, z1) = span(pos.z * 16 + z, if self.view == View.Blocks { 2 } else { 1 }, self.area.z1, self.scale, self.height)
+            if z0 >= z1 {
+                continue
+            }
+            for px in x0..x1 {
+                let x = self.x(px) & 15
+                out[usize.wrap(x + z * 16)] = self.top(cells, x, z)
+            }
+        }
+        return out
+    }
+
+    fn top(self, cells: Cells, x: i32, z: i32) -> Top {
+        let seen = cells.surface(x, z)
+        if self.view == View.Biomes {
+            // A column with nothing in it is in a biome too: the one at the top of the world.
+            let y = if let s = seen { s.y } else { cells.max_y() }
+            let color = cells.biome(x, y, z) else return empty()
+            return Top { y: y, depth: 0, color: color, there: true }
+        }
+        let s = seen else return empty()
+        let color = if self.view == View.Heights { height_color(s.y) } else { s.look.color }
+        return Top { y: s.y, depth: if s.look.kind == Kind.Water { s.depth } else { 0 }, color: color, there: true }
+    }
+
+    // Draws the pixels of the chunk at `pos`, the region's `tiles[i]`. `north` is the heights along
+    // the regions north of this one.
+    fn paint(self, pos: ChunkPos, tiles: List<Tile>, i: usize, north: List<i32>, image: mut Image) {
+        let (x0, x1) = self.columns(pos.x)
+        let (z0, z1) = self.rows(pos.z)
+        for pz in z0..z1 {
+            let z = self.z(pz) & 15
+            for px in x0..x1 {
+                let x = self.x(px) & 15
+                let top = tiles[i].tops[usize.wrap(x + z * 16)]
+                if not top.there {
+                    continue
+                }
+                var color = top.color
+                if self.view == View.Blocks {
+                    if top.depth > 0 {
+                        color = sunk(color, top.depth)
+                    } else {
+                        var from = NOTHING
+                        if z > 0 {
+                            from = tiles[i].tops[usize.wrap(x + z * 16 - 16)].y
+                        } else if i < 32 {
+                            from = north[usize.wrap(px)]
+                        } else if tiles[i - 32].found == Outcome.Drawn {
+                            from = tiles[i - 32].tops[usize.wrap(x + 240)].y
+                        }
+                        if from != NOTHING {
+                            color = sloped(color, top.y - from)
+                        }
+                    }
+                }
+                image.set(usize.wrap(px), usize.wrap(pz), Color.rgb(u8.wrap(color >> 16), u8.wrap(color >> 8), u8.wrap(color)))
+            }
+        }
+    }
+}
+
+// The pixels, from and up to, whose places are among the `count` from `from`: pixel i's place is
+// `start + i * scale`, and there are `pixels` of them.
+fn span(from: i32, count: i32, start: i32, scale: i32, pixels: i32) -> (i32, i32) {
+    let first = up(from - start, scale).max(0)
+    let past = up(from + count - start, scale).min(pixels)
+    return (first, past)
+}
+
+// `a / b`, rounded up, for a `b` above 0.
+fn up(a: i32, b: i32) -> i32 {
+    return if a > 0 { (a - 1) / b + 1 } else { -(-a / b) }
+}

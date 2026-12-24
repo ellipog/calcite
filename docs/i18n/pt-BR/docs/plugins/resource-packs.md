@@ -58,7 +58,7 @@ O trabalho é feito fora do tick, e o callback de [`@io`](async-io.md) roda quan
 
 - O nome é do próprio plugin: de 1 a 64 caracteres entre `a` e `z`, `0` e `9`, `_`, `-` e `.`. Dois plugins podem usar o mesmo nome.
 - Publicar um nome de novo substitui o pacote quando o novo está pronto. Se o novo falhar, o antigo continua no ar.
-- Um pacote pode ter 64 MiB. Um plugin pode ter 128 pacotes, 512 MiB no total.
+- Um pacote pode ter 250 MiB. Um plugin pode ter 128 pacotes, 1 GiB no total.
 - O navegador salva o pacote como `<name>.zip`. Informe `file_name` para escolher outro nome.
 - Os pacotes continuam no ar ao recarregar o plugin e em um reinício sem queda. Depois de uma inicialização comum, publique-os de novo.
 

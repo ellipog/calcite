@@ -6,7 +6,7 @@ fn fixture(first: String, second: String, second_code: i32) -> (Output, String, 
     return shard_fixture(first, second, second_code, "pull_request", "main", "2")
 }
 
-fn shard_fixture(first: String, second: String, second_code: i32, event: String, branch: String, attempt: String) -> (Output, String, bool) {
+fn shard_fixture(first: String, second: String, second_code: i32, event: String, branch: String, attempt: String, put_off: String = "") -> (Output, String, bool) {
     let dir = temp_dir()!
     let script = "{dir}/fixture.sh"
     let summary = "{dir}/summary"
@@ -26,7 +26,7 @@ case "$FIRST" in *FAIL*) exit 1;; esac
     command = command.env("RUNNER_TEMP", dir.copy()).env("GITHUB_STEP_SUMMARY", summary.copy())
     command = command.env("GITHUB_SERVER_URL", "https://github.com").env("GITHUB_REPOSITORY", "example/calcite")
     command = command.env("GITHUB_RUN_ID", "123").env("GITHUB_RUN_ATTEMPT", attempt)
-    command = command.env("GITHUB_EVENT_NAME", event).env("RIG_DEEP_TARGET_BRANCH", branch)
+    command = command.env("GITHUB_EVENT_NAME", event).env("RIG_DEEP_TARGET_BRANCH", branch).env("RIG_DEEP_WAS_PUT_OFF", put_off)
     let out = command.env("FIRST", first).env("SECOND", second).env("SECOND_CODE", "{second_code}").output()!
     let reported = read_text(summary)!!
     let retried = exists("{dir}/retried")
@@ -59,6 +59,29 @@ fn success_on_retry_reports_each_flake() {
     assert(out.status.success() and retried)
     assert(summary == "### Flakes on shard retry\n- `src/test/once.calx` ([run](https://github.com/example/calcite/actions/runs/123/attempts/2))\n- `src/server/level.calx` ([run](https://github.com/example/calcite/actions/runs/123/attempts/2))\n")
     assert(picked_by_nightly(out))
+}
+
+@test
+fn everything_that_passes_only_on_retry_is_named_in_the_summary_and_a_warning() {
+    let run = "([run](https://github.com/example/calcite/actions/runs/123/attempts/2))"
+    let named = [
+        ("FAIL src/test/once.calx (debug): status 101", "ok   src/test/once.calx (debug) [1.0s]", "src/test/once.calx"),
+        ("FAIL src/rig/session.calx builds (debug): status 1", "ok   src/rig/session.calx builds (debug) [9.1s]", "src/rig/session.calx builds"),
+        ("FAIL docs/plugins/guide.md block 3 (release): timed out", "", "docs/plugins/guide.md block 3"),
+    ]
+    for (first, second, name) in named {
+        let (out, summary, retried) = fixture(String(first), String(second), 0)
+        assert(out.status.success() and retried)
+        assert(summary == "### Flakes on shard retry\n- `{name}` {run}\n", summary)
+        assert(out.text().contains("\n::warning title=Flaky test::{name} failed, then passed when it ran again.\n"), out.text())
+    }
+    // A try that crashed names nothing, and still doesn't go unseen.
+    let (crashed, summary, _) = shard_fixture("a FAIL without a name", "", 0, "workflow_run", "main", "2", "true")
+    assert(crashed.status.success() and summary == "### Flakes on shard retry\n- A failure that names no test {run}\n", summary)
+    assert(crashed.text().contains("\n::warning title=Flaky test::This job failed without naming a test, then passed when it ran again.\n"), crashed.text())
+    // Of a job that stays red, only what did pass the second time.
+    let (red, left, _) = fixture("FAIL src/test/once.calx (debug): status 1\nFAIL src/rig/session.calx builds (debug): status 1", "ok   src/test/once.calx (debug)\nFAIL src/rig/session.calx builds (debug): status 1", 1)
+    assert(not red.status.success() and left == "### Flakes on shard retry\n- `src/test/once.calx` {run}\n", left)
 }
 
 @test
@@ -348,6 +371,17 @@ fn main_deep_second_failure_stays_red() {
 }
 
 @test
+fn main_deep_run_that_was_put_off_repeats_its_failed_tests_itself() {
+    // Its first attempt with tests is its second, which rig-deep-retry.yml doesn't repeat (CAL-3080).
+    let (flaked, _, retried) = shard_fixture("FAIL src/test/once.calx (debug)", "ok   src/test/once.calx (debug)", 0, "workflow_run", "main", "2", "true")
+    assert(flaked.status.success() and retried)
+    let (failed, _, _) = shard_fixture("FAIL src/test/twice.calx (debug)", "FAIL src/test/twice.calx (debug)", 1, "workflow_run", "main", "2", "true")
+    assert(failed.status.code == some(1))
+    let deep = read_text(".github/workflows/rig-deep.yml")!!
+    assert(deep.split("RIG_DEEP_TARGET_BRANCH: $\{\{ needs.plan.outputs.target_branch \}\}\n          RIG_DEEP_WAS_PUT_OFF: $\{\{ needs.plan.outputs.was_put_off \}\}\n").len() == 3, "both kinds of test job are told")
+}
+
+@test
 fn main_deep_interruption_uses_the_same_retry_record() {
     let (cancelled, cancel_note) = main_retry("cancelled", "1", "accepted")
     assert(cancelled == "failed-jobs\n")
@@ -363,6 +397,59 @@ fn main_deep_interruption_uses_the_same_retry_record() {
     let idle = #"[{"id":125,"display_title":"rig-deep 0000000000000000000000000000000000000000 (main) rig:101"},{"id":122,"display_title":"rig-deep 0000000000000000000000000000000000000000 (main) rig:102"}]"#
     let (interrupted, _) = main_retry("cancelled", "1", "accepted", idle)
     assert(interrupted == "failed-jobs\n", "a newer run that skips its checks must not stop the retry")
+}
+
+// What a stack depth shard is repeated with after `first`, which fails, and the list of tests it's
+// given, if any.
+fn stack_retry(first: String) -> (String, String) {
+    let dir = temp_dir()!
+    let tool = "{dir}/ci-stack-depth"
+    write_text(tool.copy(), ##"
+#!/usr/bin/env bash
+set -eu
+if [ -f "$RUNNER_TEMP/attempted" ]; then
+    printf '%s\n' "$@" > "$RUNNER_TEMP/retry_args"
+    while [ $# -gt 0 ]; do
+        if [ "$1" = --only-file ] && [ -f "$2" ]; then cat "$2" > "$RUNNER_TEMP/retry_list"; fi
+        shift
+    done
+    echo "ok   src/test/flaky.calx (debug)"
+    exit 0
+fi
+touch "$RUNNER_TEMP/attempted"
+printf '%s\n' "$FIRST"
+exit 1
+"##)!
+    _ = Command.new("chmod").args(["+x", tool.copy()]).output()!
+    write_text("{dir}/retry_list", "")!
+    let deep: List<String> = ["--jobs", "4", "--shard", "2/4", "--reuse-c", "--prebuilt-suite", "/tmp/suite", "--plugin-fixtures-dir", "build/stack-bin/plugin-fixtures", "--only-file", "/tmp/original.txt"]
+    var cmd = Command.new("bash").args([".github/actions/retry-test-shard.sh", tool]).args(deep)
+    cmd = cmd.env("RUNNER_TEMP", dir.copy()).env("GITHUB_STEP_SUMMARY", "{dir}/summary").env("FIRST", first)
+    cmd = cmd.env("GITHUB_SERVER_URL", "https://github.com").env("GITHUB_REPOSITORY", "example/calcite").env("GITHUB_RUN_ID", "123").env("GITHUB_RUN_ATTEMPT", "1")
+    let out = cmd.output()!
+    assert(out.status.success(), "{out.text()}{out.error_text()}")
+    let given = (read_text("{dir}/retry_args")!!, read_text("{dir}/retry_list")!!)
+    remove_dir_all(dir)!
+    return given
+}
+
+@test
+fn stack_depth_shard_retries_only_failed_tests() {
+    let tests = "stack_depth: running the debug suite with the hooks\nok   src/test/stable.calx (debug)\nFAIL src/test/flaky.calx (debug): status 101\n1 passed, 1 failed, in 1583.6s"
+    let measured = "stable: linux 0.50 MiB, windows 5.53 MiB, room 2.47 MiB\ndeepest: stable, windows 5.53 MiB of the limit's 6.00 MiB\nstack_depth: some tests failed with the hooks; their stacks may be cut short"
+
+    let (given, list) = stack_retry("{tests}\n{measured}")
+    assert(list == "src/test/flaky.calx\n", "only the test that failed: {list}")
+    assert(given.contains("--shard\n1/1\n") and not given.contains("2/4") and not given.contains("/tmp/original.txt"), "unexpected retry args:\n{given}")
+    assert(given.contains("--reuse-c\n--prebuilt-suite\n/tmp/suite\n--plugin-fixtures-dir\nbuild/stack-bin/plugin-fixtures\n") and given.contains("--jobs\n4\n"), "what it works with stays:\n{given}")
+    assert(not given.contains("--no-"), "the tool has no such flags:\n{given}")
+
+    // A shard with a test over the limit fails again on all of it, as does one that never got as far
+    // as measuring the others.
+    for first in ["{tests}\n{measured}\nstack_depth: 1 over 6.00 MiB on Windows: split the biggest frames on their paths (CAL-1366)", String(tests)] {
+        let (all, _) = stack_retry(first)
+        assert(all.contains("--shard\n2/4\n") and all.contains("/tmp/original.txt"), "the whole shard again:\n{all}")
+    }
 }
 
 @test
