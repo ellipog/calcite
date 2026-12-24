@@ -3699,3 +3699,236 @@ En klient i spel klickade på en text eller en knapp i en dialog med ett klick a
 | `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
 | `id` | `str` | nej | Klickets ID. |
 | `payload` | `nbt` | nej | Det klicket har med sig, en tagg av vilken typ som helst. Det som fyllts i i en dialog kommer som en compound. Valfritt. |
+
+## bundle_select
+
+En spelare gick till ett annat föremål i en bunt i menyn som är öppen eller i sitt inventarium. Det kommer ut först.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 320 | 1.21 | region | nej | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
+| `info` | `nbt` | nej | Vad `menu_info` säger om menyn. |
+| `slot` | `i32` | nej | Buntens plats i menyn. |
+| `item` | `item` | nej | Bunten. |
+| `from` | `i32` | nej | Platsen för föremålet som var valt innan, från 0, eller -1 för inget. |
+| `to` | `i32` | nej | Platsen för det som är valt nu, på samma sätt. |
+
+## trade_result
+
+Det en handelsman ger för betalningen i sin meny räknades ut på nytt, eftersom en betalning eller det valda erbjudandet ändrades.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 321 | 1.21 | region | nej | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren som handlar. |
+| `info` | `nbt` | nej | Vad `menu_info` säger om menyn. |
+| `index` | `i32` | nej | Platsen för erbjudandet som betalningen köper, från 0, eller -1 för inget. |
+| `result` | `item` | nej | Det den ger. Det saknas när betalningen inte köper något. Valfritt. |
+
+## hopper_transfer
+
+En tratt eller en gruvvagn med tratt är på väg att leta igenom en behållare efter ett föremål att flytta. Den kommer före `item_move`, en gång för alla behållarens platser.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 322 | 1.21 | region | nej | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | nej | Världen. |
+| `pos` | `block_pos` | nej | Tratten, eller blocket gruvvagnen är i. |
+| `from` | `nbt` | nej | Behållaren den letar igenom, som i `item_move`. |
+| `to` | `nbt` | nej | Behållaren föremålet skulle gå in i, på samma sätt. |
+| `pushes` | `bool` | nej | Om det är den första behållaren som flyttar det, och inte den andra. |
+| `blocked` | `list:i32` | ja | Platserna i den första behållaren som inget får lämna. Till att börja med är den tom. |
+
+## hopper_search
+
+En tratt eller en gruvvagn med tratt letar efter en behållare att ta ur eller lägga i. Den kommer vid varje försök, så gör lite här.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 323 | 1.21 | region | nej | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | nej | Världen. |
+| `pos` | `block_pos` | nej | Tratten, eller blocket gruvvagnen är i. |
+| `pushes` | `bool` | nej | Om den letar efter en att lägga i, och inte en att ta ur. |
+| `search` | `block_pos` | nej | Var den letar. |
+| `found` | `nbt` | ja | Behållaren som finns där, som i `item_move`, eller en tom compound för ingen. Ett block i den här världen som sätts här används i stället. |
+
+## item_cooldown
+
+Föremål hos en spelare är på väg att kylas ner. Att avbryta låter dem vara redo att användas.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 324 | 1.21 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
+| `group` | `str` | nej | Gruppen av föremål som kyls ner: det id föremålen anger, eller föremålets eget. |
+| `item` | `str` | nej | Föremålet som användes. Det saknas när bara en grupp angavs. Valfritt. |
+| `ticks` | `i32` | ja | I hur många ticks. |
+
+## loom_select
+
+En spelare väljer ett mönster i en vävstol. Att avbryta låter det som var valt innan stå kvar.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 325 | 1.21 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
+| `info` | `nbt` | nej | Vad `menu_info` säger om menyn. |
+| `pattern` | `str` | ja | Mönstrets id. Ett annat som sätts här vävs i stället. |
+
+## stonecutter_select
+
+En spelare väljer ett recept i en stensåg. Att avbryta låter det som var valt innan stå kvar.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 326 | 1.21 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
+| `info` | `nbt` | nej | Vad `menu_info` säger om menyn. |
+| `recipe` | `str` | ja | Receptets id. Ett annat för samma föremål som sätts här väljs i stället. |
+
+## lectern_page
+
+En spelare bläddrar i en bok på en läspulpet. Att avbryta låter sidan vara.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 327 | 1.21 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
+| `pos` | `block_pos` | nej | Läspulpeten. |
+| `item` | `item` | nej | Boken. |
+| `from` | `i32` | nej | Sidan den är öppen på, från 0. |
+| `to` | `i32` | ja | Sidan den blir öppen på. |
+| `jump` | `bool` | nej | Om spelaren valde sidan, och inte bläddrade till nästa eller föregående. |
+
+## lectern_insert
+
+En spelare lägger en bok på en läspulpet. Att avbryta låter den vara kvar i handen.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 328 | 1.21 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
+| `pos` | `block_pos` | nej | Läspulpeten. |
+| `item` | `item` | ja | Boken. En annan som sätts här läggs på läspulpeten i stället. |
+
+## map_fill
+
+En spelare använde en tom karta, och en ny karta gjordes.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 329 | 1.21 | region | nej | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
+| `item` | `item` | nej | Den tomma kartan, som den var. |
+| `map` | `item` | ja | Den nya kartan. Ett annat föremål som sätts här får spelaren i stället. |
+
+## item_pick
+
+En spelare plockar ett block eller en varelse med mittenknappen på musen, för att få föremålet. Att avbryta låter inventariet vara.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 330 | 1.21 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
+| `pos` | `block_pos` | nej | Blocket. Valfritt. |
+| `entity` | [`handle:entity`](README.md#handles) | nej | Varelsen. Valfritt. |
+| `item` | `item` | nej | Föremålet det plockas som. |
+| `data` | `bool` | nej | Om spelaren också bad om det blocket innehåller. |
+| `to` | `i32` | ja | Platsen i snabbfältet det hamnar på, från 0 till 8. |
+| `from` | `i32` | ja | Platsen i inventariet det kommer från, eller -1 när spelaren inte har det. |
+
+## equipment_swap
+
+En spelare tar på sig det som är i handen genom att använda det. Att avbryta låter det vara kvar i handen.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 331 | 1.21 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
+| `item` | `item` | nej | Det som är i handen. |
+| `slot` | `str` | nej | Var det hamnar: `head`, `chest`, `legs`, `feet`, `body`, `saddle` eller `offhand`. |
+| `worn` | `item` | nej | Det spelaren har på sig där. Valfritt. |
+
+## recipe_place
+
+En spelare klickade på ett recept i receptboken, som lägger ingredienserna i rutnätet. Att avbryta låter rutnätet vara.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 332 | 1.21 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
+| `info` | `nbt` | nej | Vad `menu_info` säger om menyn. |
+| `recipe` | `str` | ja | Receptets id. Ett annat som sätts här används i stället. |
+| `all` | `bool` | ja | Om så många som får plats går in, och inte en till av varje. |
+
+## recipe_book_settings
+
+En spelare öppnade eller stängde en receptbok, eller ändrade om den bara visar det spelaren kan tillverka.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 333 | 1.21 | region | nej | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
+| `book` | `str` | nej | Vilken: `crafting`, `furnace`, `blast_furnace` eller `smoker`. |
+| `open` | `bool` | nej | Om den är öppen. |
+| `filtering` | `bool` | nej | Om den bara visar det spelaren kan tillverka. |
+
+## compost
+
+Ett föremål är på väg in i en kompost, från en spelare, en bybo eller en tratt. Att avbryta låter föremålet och komposten vara. Det som kommer från en tratt kan inte avbrytas, för då har föremålet redan lämnat den.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 334 | 1.21 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | nej | Världen. |
+| `pos` | `block_pos` | nej | Komposten. |
+| `item` | `item` | nej | Föremålet. |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren det kommer från. Valfritt. |
+| `entity` | [`handle:entity`](README.md#handles) | nej | Bybon det kommer från. Valfritt. |
+| `levels` | `i32` | ja | Hur många lager det lägger till. Med 0 försvinner föremålet, och komposten förblir som den är. |

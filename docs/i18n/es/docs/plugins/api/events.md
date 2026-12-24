@@ -3699,3 +3699,236 @@ Un cliente en juego hizo clic en un texto o en un botón de un diálogo cuyo cli
 | `player` | [`handle:player`](README.md#handles) | no | El jugador. |
 | `id` | `str` | no | El ID del clic. |
 | `payload` | `nbt` | no | Lo que lleva el clic, una etiqueta de cualquier tipo. Los campos de un diálogo llegan como un compuesto. Opcional. |
+
+## bundle_select
+
+Un jugador pasó a otro objeto de un saco en el menú que tiene abierto o en su inventario. Ese sale primero.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 320 | 1.21 | region | no | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | El jugador. |
+| `info` | `nbt` | no | Lo que `menu_info` dice del menú. |
+| `slot` | `i32` | no | La casilla del saco en el menú. |
+| `item` | `item` | no | El saco. |
+| `from` | `i32` | no | El lugar del objeto elegido antes, desde 0, o -1 si no había ninguno. |
+| `to` | `i32` | no | El lugar del elegido ahora, de la misma forma. |
+
+## trade_result
+
+Se calculó de nuevo lo que un mercader da por los pagos de su menú, porque cambió un pago o la oferta elegida.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 321 | 1.21 | region | no | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | El jugador que comercia. |
+| `info` | `nbt` | no | Lo que `menu_info` dice del menú. |
+| `index` | `i32` | no | El lugar de la oferta que compran los pagos, desde 0, o -1 si no compran ninguna. |
+| `result` | `item` | no | Lo que da. Falta si los pagos no compran nada. Opcional. |
+
+## hopper_transfer
+
+Una tolva o una vagoneta con tolva está a punto de buscar en un contenedor un objeto que mover. Llega antes que `item_move`, una vez para todas las casillas del contenedor.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 322 | 1.21 | region | no | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | no | El mundo. |
+| `pos` | `block_pos` | no | La tolva, o el bloque en el que está la vagoneta. |
+| `from` | `nbt` | no | El contenedor en el que busca, como en `item_move`. |
+| `to` | `nbt` | no | El contenedor al que iría el objeto, de la misma forma. |
+| `pushes` | `bool` | no | Si lo mueve el primer contenedor, y no el segundo. |
+| `blocked` | `list:i32` | sí | Las casillas del primer contenedor de las que nada puede salir. Al principio está vacío. |
+
+## hopper_search
+
+Una tolva o una vagoneta con tolva busca un contenedor del que sacar o en el que meter. Llega en cada intento, así que haz poco aquí.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 323 | 1.21 | region | no | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | no | El mundo. |
+| `pos` | `block_pos` | no | La tolva, o el bloque en el que está la vagoneta. |
+| `pushes` | `bool` | no | Si busca uno en el que meter, y no uno del que sacar. |
+| `search` | `block_pos` | no | Dónde busca. |
+| `found` | `nbt` | sí | El contenedor que hay ahí, como en `item_move`, o un compuesto vacío si no hay ninguno. Si se pone aquí un bloque de este mundo, se usa ese. |
+
+## item_cooldown
+
+Unos objetos de un jugador están a punto de enfriarse. Si se cancela, siguen listos para usarse.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 324 | 1.21 | region | sí | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | El jugador. |
+| `group` | `str` | no | El grupo de objetos que se enfría: el ID que nombran los objetos, o el del propio objeto. |
+| `item` | `str` | no | El objeto que se usó. Falta si solo se nombró un grupo. Opcional. |
+| `ticks` | `i32` | sí | Durante cuántos ticks. |
+
+## loom_select
+
+Un jugador está eligiendo un patrón en un telar. Si se cancela, queda el que estaba elegido.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 325 | 1.21 | region | sí | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | El jugador. |
+| `info` | `nbt` | no | Lo que `menu_info` dice del menú. |
+| `pattern` | `str` | sí | El ID del patrón. Si se pone otro aquí, se teje ese. |
+
+## stonecutter_select
+
+Un jugador está eligiendo una receta en un cortapiedras. Si se cancela, queda la que estaba elegida.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 326 | 1.21 | region | sí | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | El jugador. |
+| `info` | `nbt` | no | Lo que `menu_info` dice del menú. |
+| `recipe` | `str` | sí | El ID de la receta. Si se pone aquí otra para la misma entrada, se elige esa. |
+
+## lectern_page
+
+Un jugador está pasando la página de un libro en un atril. Si se cancela, la página se queda.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 327 | 1.21 | region | sí | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | El jugador. |
+| `pos` | `block_pos` | no | El atril. |
+| `item` | `item` | no | El libro. |
+| `from` | `i32` | no | La página por la que está abierto, desde 0. |
+| `to` | `i32` | sí | La página por la que quedará abierto. |
+| `jump` | `bool` | no | Si el jugador eligió la página, y no pasó a la siguiente o a la anterior. |
+
+## lectern_insert
+
+Un jugador está poniendo un libro en un atril. Si se cancela, se queda en su mano.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 328 | 1.21 | region | sí | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | El jugador. |
+| `pos` | `block_pos` | no | El atril. |
+| `item` | `item` | sí | El libro. Si se pone otro aquí, va ese al atril. |
+
+## map_fill
+
+Un jugador usó un mapa vacío, y se le hizo un mapa nuevo.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 329 | 1.21 | region | no | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | El jugador. |
+| `item` | `item` | no | El mapa vacío, como estaba. |
+| `map` | `item` | sí | El mapa nuevo. Si se pone otro objeto aquí, el jugador recibe ese. |
+
+## item_pick
+
+Un jugador está escogiendo un bloque o una entidad con el botón central del ratón, para tener su objeto. Si se cancela, el inventario se queda como está.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 330 | 1.21 | region | sí | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | El jugador. |
+| `pos` | `block_pos` | no | El bloque. Opcional. |
+| `entity` | [`handle:entity`](README.md#handles) | no | La entidad. Opcional. |
+| `item` | `item` | no | El objeto con el que se escoge. |
+| `data` | `bool` | no | Si el jugador pidió también lo que guarda el bloque. |
+| `to` | `i32` | sí | La casilla de la barra rápida a la que va, de 0 a 8. |
+| `from` | `i32` | sí | La casilla del inventario de la que viene, o -1 si el jugador no lo tiene. |
+
+## equipment_swap
+
+Un jugador se está poniendo lo que tiene en la mano al usarlo. Si se cancela, se queda en su mano.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 331 | 1.21 | region | sí | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | El jugador. |
+| `item` | `item` | no | Lo que tiene en la mano. |
+| `slot` | `str` | no | Dónde va: `head`, `chest`, `legs`, `feet`, `body`, `saddle` u `offhand`. |
+| `worn` | `item` | no | Lo que lleva puesto ahí. Opcional. |
+
+## recipe_place
+
+Un jugador hizo clic en una receta del libro de recetas, lo que pone sus ingredientes en la cuadrícula. Si se cancela, la cuadrícula se queda como está.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 332 | 1.21 | region | sí | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | El jugador. |
+| `info` | `nbt` | no | Lo que `menu_info` dice del menú. |
+| `recipe` | `str` | sí | El ID de la receta. Si se pone otra aquí, se usa esa. |
+| `all` | `bool` | sí | Si entran todos los que caben, y no uno más de cada uno. |
+
+## recipe_book_settings
+
+Un jugador abrió o cerró un libro de recetas, o cambió si muestra solo lo que puede fabricar.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 333 | 1.21 | region | no | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | El jugador. |
+| `book` | `str` | no | Cuál: `crafting`, `furnace`, `blast_furnace` o `smoker`. |
+| `open` | `bool` | no | Si está abierto. |
+| `filtering` | `bool` | no | Si muestra solo lo que puede fabricar. |
+
+## compost
+
+Un objeto está a punto de entrar en un compostador, de un jugador, un aldeano o una tolva. Si se cancela, el objeto y el compostador se quedan como están. El de una tolva no se puede cancelar, porque el objeto ya ha salido de ella.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 334 | 1.21 | region | sí | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | no | El mundo. |
+| `pos` | `block_pos` | no | El compostador. |
+| `item` | `item` | no | El objeto. |
+| `player` | [`handle:player`](README.md#handles) | no | El jugador del que viene. Opcional. |
+| `entity` | [`handle:entity`](README.md#handles) | no | El aldeano del que viene. Opcional. |
+| `levels` | `i32` | sí | Cuántas capas añade. Con 0 el objeto desaparece y el compostador se queda como está. |
