@@ -3428,7 +3428,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | --- | --- | --- | --- |
 | `world` | [`handle:world`](README.md#handles) | 否 | 世界。 |
 | `from` | `block_pos` | 否 | 从哪里开始寻找。 |
-| `structures` | `nbt` | 是 | 要寻找的结构，为 ID 列表。 |
+| `structures` | `list:str` | 是 | 要寻找的结构，为 ID 列表。 |
 | `radius` | `i32` | 是 | 向外寻找的距离，以结构放置的单元格计，每格宽度为其 `spacing`。如果不更改，命令会继续寻找更远处。 |
 | `found` | `nbt` | 是 | 不经寻找直接采用的答案：`structure`，以及为三个整数的 `pos`。 可选。 |
 
@@ -3613,7 +3613,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
 | `item` | `item` | 是 | 有锁时，作为钥匙尝试的物品。 可选。 |
 | `result` | `i32` | 是 | 是否打开：0 由锁和钥匙决定，1 无论如何都打开，2 完全不打开。 |
-| `message` | `nbt` | 是 | 未打开时玩家收到的文本，可以没有。 可选。 |
+| `message` | `text` | 是 | 未打开时玩家收到的文本，可以没有。 可选。 |
 | `sound` | `str` | 是 | 此时玩家听到的声音，没有则为空。 |
 
 ## egg_form

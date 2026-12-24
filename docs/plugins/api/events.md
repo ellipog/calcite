@@ -3428,7 +3428,7 @@ The server is about to look for the nearest structure, for a command, a dolphin 
 | --- | --- | --- | --- |
 | `world` | [`handle:world`](README.md#handles) | no | The world. |
 | `from` | `block_pos` | no | Where it looks from. |
-| `structures` | `nbt` | yes | The structures it looks for, as a list of IDs. |
+| `structures` | `list:str` | yes | The structures it looks for, as a list of IDs. |
 | `radius` | `i32` | yes | How far out it looks, in cells of the structures' placement, each as wide as their `spacing`. A command goes on past it unless it's changed. |
 | `found` | `nbt` | yes | An answer that's taken without looking: `structure`, and `pos` as three ints. Optional. |
 
@@ -3613,7 +3613,7 @@ A player is about to open a block that can have a lock, such as a chest, a furna
 | `player` | [`handle:player`](README.md#handles) | no | The player. |
 | `item` | `item` | yes | What's tried as the key, where it has a lock. Optional. |
 | `result` | `i32` | yes | Whether it opens: 0 by its lock and the key, 1 in any case, 2 not at all. |
-| `message` | `nbt` | yes | The text they get where it stays shut, or none. Optional. |
+| `message` | `text` | yes | The text they get where it stays shut, or none. Optional. |
 | `sound` | `str` | yes | The sound they hear then, or empty for none. |
 
 ## egg_form

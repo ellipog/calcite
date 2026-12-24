@@ -3428,7 +3428,7 @@ El servidor está a punto de buscar la estructura más cercana, por un comando, 
 | --- | --- | --- | --- |
 | `world` | [`handle:world`](README.md#handles) | no | El mundo. |
 | `from` | `block_pos` | no | Desde dónde busca. |
-| `structures` | `nbt` | sí | Las estructuras que busca, como lista de ID. |
+| `structures` | `list:str` | sí | Las estructuras que busca, como lista de ID. |
 | `radius` | `i32` | sí | Hasta dónde busca, en celdas de la colocación de las estructuras, cada una tan ancha como su `spacing`. Un comando sigue más allá si no se cambia. |
 | `found` | `nbt` | sí | Una respuesta que se acepta sin buscar: `structure`, y `pos` como tres enteros. Opcional. |
 
@@ -3613,7 +3613,7 @@ Un jugador está a punto de abrir un bloque que puede tener cerradura, como un c
 | `player` | [`handle:player`](README.md#handles) | no | El jugador. |
 | `item` | `item` | sí | Lo que se prueba como llave, si tiene cerradura. Opcional. |
 | `result` | `i32` | sí | Si se abre: 0 según su cerradura y la llave, 1 en cualquier caso, 2 de ninguna manera. |
-| `message` | `nbt` | sí | El texto que reciben si sigue cerrado, o nada. Opcional. |
+| `message` | `text` | sí | El texto que reciben si sigue cerrado, o nada. Opcional. |
 | `sound` | `str` | sí | El sonido que oyen entonces, o vacío si no hay. |
 
 ## egg_form

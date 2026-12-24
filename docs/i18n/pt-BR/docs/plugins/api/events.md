@@ -3428,7 +3428,7 @@ O servidor está prestes a procurar a estrutura mais próxima, para um comando, 
 | --- | --- | --- | --- |
 | `world` | [`handle:world`](README.md#handles) | não | O mundo. |
 | `from` | `block_pos` | não | De onde procura. |
-| `structures` | `nbt` | sim | As estruturas que procura, como lista de IDs. |
+| `structures` | `list:str` | sim | As estruturas que procura, como lista de IDs. |
 | `radius` | `i32` | sim | Até onde procura, em células do posicionamento das estruturas, cada uma com a largura do seu `spacing`. Um comando segue além se não for mudado. |
 | `found` | `nbt` | sim | Uma resposta aceita sem procurar: `structure`, e `pos` como três inteiros. Opcional. |
 
@@ -3613,7 +3613,7 @@ Um jogador está prestes a abrir um bloco que pode ter tranca, como um baú, uma
 | `player` | [`handle:player`](README.md#handles) | não | O jogador. |
 | `item` | `item` | sim | O que é testado como chave, se houver tranca. Opcional. |
 | `result` | `i32` | sim | Se abre: 0 conforme a tranca e a chave, 1 em qualquer caso, 2 de jeito nenhum. |
-| `message` | `nbt` | sim | O texto que recebem se ficar fechado, ou nenhum. Opcional. |
+| `message` | `text` | sim | O texto que recebem se ficar fechado, ou nenhum. Opcional. |
 | `sound` | `str` | sim | O som que ouvem nesse caso, ou vazio para nenhum. |
 
 ## egg_form

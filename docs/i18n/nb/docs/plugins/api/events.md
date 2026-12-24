@@ -3428,7 +3428,7 @@ Serveren er i ferd med å lete etter den nærmeste strukturen, for en kommando, 
 | --- | --- | --- | --- |
 | `world` | [`handle:world`](README.md#handles) | nei | Verdenen. |
 | `from` | `block_pos` | nei | Hvor den leter fra. |
-| `structures` | `nbt` | ja | Strukturene den leter etter, som en liste av ID-er. |
+| `structures` | `list:str` | ja | Strukturene den leter etter, som en liste av ID-er. |
 | `radius` | `i32` | ja | Hvor langt ut den leter, i celler av strukturenes plassering, hver så bred som `spacing`. En kommando går videre forbi den hvis den ikke endres. |
 | `found` | `nbt` | ja | Et svar som tas uten å lete: `structure`, og `pos` som tre heltall. Valgfritt. |
 
@@ -3613,7 +3613,7 @@ En spiller er i ferd med å åpne en blokk som kan ha lås, for eksempel en kist
 | `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
 | `item` | `item` | ja | Det som prøves som nøkkel, der den har lås. Valgfritt. |
 | `result` | `i32` | ja | Om den åpnes: 0 etter låsen og nøkkelen, 1 uansett, 2 ikke i det hele tatt. |
-| `message` | `nbt` | ja | Teksten de får der den forblir lukket, eller ingen. Valgfritt. |
+| `message` | `text` | ja | Teksten de får der den forblir lukket, eller ingen. Valgfritt. |
 | `sound` | `str` | ja | Lyden de hører da, eller tom for ingen. |
 
 ## egg_form
