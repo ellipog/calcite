@@ -171,6 +171,24 @@ int32_t calcite_v1_player_run_command_now(uint64_t ctx, uint64_t player, const u
 
 Resultat: `bytes`. Som för `command_run_now`, utan `said`.
 
+## argument_look
+
+Tittar på ett argument i ett kommando, för en plugin som läser sina kommandon själv. `read` säger hur långt Minecrafts läsare kommer från en plats i en text och vad den får ut av det, eller vad som är fel och var. `suggest` säger vad Minecraft fyller i där, `find` vilka entiteter, profiler eller vilken plats det betyder för den som frågar, och `test` om ett predikat stämmer för ett block eller ett föremål. Den ändrar ingenting. Om selektorer får användas säger den som anropar, med `selectors` under `by`: servern kontrollerar ingen behörighet. Guiden om kommandon säger vad du kan fråga om och vad du får. Returnerar `bad_argument` för en fråga eller en typ som inte finns, `stale_handle` för en entitet eller en värld som är borta, `budget_exceeded` för en text på mer än 32 767 UTF-16-enheter eller en selektor som väljer mer än 65 536 entiteter, och `wrong_phase` där servern är mitt i något och inte kan se sig om. En native plugin får `unsupported` för `find` av en `game_profile`, som kan behöva vänta på svar från Mojang.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 440 | 1.21 | server | `whole_world` | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_argument_look(uint64_t ctx, const uint8_t* ask_ptr, size_t ask_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `ask` | `bytes` | Vad den ska titta på, en NBT-compound. |
+
+Resultat: `bytes`. Vad det är, en NBT-compound.
+
 ## command_turn
 
 Medan ett kommando körs, låter dess kö anropa pluginen tillbaka när den kommer dit, efter det som gavs före: ett anrop för ett kommando vars input har `turn`, talet, och en tom `command`. Så håller en plugin som kör ett eget kommando spelets ordning. Falskt om inget kommando körs, och då händer inget.

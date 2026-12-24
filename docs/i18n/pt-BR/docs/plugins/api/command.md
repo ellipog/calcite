@@ -171,6 +171,24 @@ int32_t calcite_v1_player_run_command_now(uint64_t ctx, uint64_t player, const u
 
 Resultado: `bytes`. Como em `command_run_now`, sem `said`.
 
+## argument_look
+
+Olha um só argumento de um comando, para um plugin que lê os próprios comandos. `read` diz até onde o leitor do Minecraft chega a partir de um ponto de um texto e o que ele entende, ou o que está errado e onde. `suggest` diz o que o Minecraft completa ali, `find` a quais entidades, perfis ou lugar ele se refere para quem pergunta, e `test` se um predicado vale para um bloco ou um item. Não muda nada. Se seletores podem ser usados quem diz é quem chama, com `selectors` dentro de `by`: o servidor não verifica nenhuma permissão. O guia de comandos diz o que perguntar e o que volta. Retorna `bad_argument` para uma pergunta ou um tipo que não existe, `stale_handle` para uma entidade ou um mundo que não está mais lá, `budget_exceeded` para um texto de mais de 32.767 unidades UTF-16 ou um seletor que escolhe mais de 65.536 entidades, e `wrong_phase` quando o servidor está no meio de algo e não pode olhar em volta. Um plugin nativo recebe `unsupported` para `find` de um `game_profile`, que pode ter de esperar a resposta da Mojang.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 440 | 1.21 | server | `whole_world` | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_argument_look(uint64_t ctx, const uint8_t* ask_ptr, size_t ask_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `ask` | `bytes` | O que olhar, um compound NBT. |
+
+Resultado: `bytes`. O que é, um compound NBT.
+
 ## command_turn
 
 Enquanto um comando roda, faz a fila dele chamar o plugin de volta quando chegar a vez, depois do que foi dado antes: uma chamada de comando cuja entrada tem `turn`, o número, e um `command` vazio. Assim, um plugin que executa um comando próprio mantém a ordem do jogo. Falso se nenhum comando roda, e então nada acontece.

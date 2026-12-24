@@ -226,7 +226,7 @@ En tick utlöser högst 16 `"status_ping"`- och 16 `"pre_auth"`-händelser, så 
 | `"player_chat"` | ja | `player`, `message`, `filter_mask`*?, `excluded_recipients`*? |
 | `"command_preprocess"` | ja | `player`?, `command`*, `rcon`? |
 | `"unknown_command"` | nej | `player`?, `command`, `message`*?, `rcon`? |
-| `"commands_sent"` | nej | `player`, `commands`* |
+| `"commands_sent"` | nej | `player`, `commands`*, `trees`* |
 | `"player_interact_block"` | ja | `player`, `pos`, `face`, `hand`, `at`, `item`? |
 | `"player_interact_entity"` | ja | `player`, `entity`, `hand`, `at` |
 | `"player_attack_entity"` | ja | `player`, `entity` |

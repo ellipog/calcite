@@ -1811,7 +1811,9 @@ typedef struct CalciteHostV1 {
     int32_t (*item_to_packet)(void* host, uint64_t ctx, const uint8_t* item_ptr, size_t item_len, uint8_t* out_ptr, size_t out_cap);
     int32_t (*item_from_packet)(void* host, uint64_t ctx, const uint8_t* data_ptr, size_t data_len, uint8_t* out_ptr, size_t out_cap);
     int32_t (*menu_leave)(void* host, uint64_t ctx, uint64_t player);
-    void* reserved_423[37];
+    void* reserved_423[17];
+    int32_t (*argument_look)(void* host, uint64_t ctx, const uint8_t* ask_ptr, size_t ask_len, uint8_t* out_ptr, size_t out_cap);
+    void* reserved_441[19];
     int32_t (*command_turn)(void* host, uint64_t ctx, int64_t number, uint32_t* out);
     int32_t (*command_check)(void* host, uint64_t ctx, const uint8_t* from_ptr, size_t from_len, const uint8_t* line_ptr, size_t line_len, uint8_t* out_ptr, size_t out_cap);
 } CalciteHostV1;
@@ -3674,6 +3676,19 @@ CALCITE_V1_IMPORT("item_from_packet") int32_t calcite_v1_item_from_packet(uint64
  * is, or until `menu_close`. (ID 422)
  */
 CALCITE_V1_IMPORT("menu_leave") int32_t calcite_v1_menu_leave(uint64_t ctx, uint64_t player);
+/* Looks at one argument of a command, for a plugin that reads its commands itself. `read` says how
+ * far Minecraft's reader gets at a place in a text and what it makes of it, or what's wrong and
+ * where. `suggest` says what Minecraft completes there, `find` which entities, profiles or place
+ * it means for whoever asks, and `test` whether a predicate holds for a block or an item. It
+ * changes nothing. Whether selectors may be used is the caller's word, `selectors` under `by`: the
+ * server doesn't check a permission. The commands guide lists what to ask and what comes back.
+ * Returns `bad_argument` for a question or a type there isn't, `stale_handle` for an entity or a
+ * world that's gone, `budget_exceeded` for a text of more than 32,767 UTF-16 units or a selector
+ * that picks more than 65,536 entities, and `wrong_phase` where the server is in the middle of
+ * something and can't look around. A native plugin gets `unsupported` for `find` of a
+ * `game_profile`, which may have to wait for Mojang's answer. (ID 440)
+ */
+CALCITE_V1_IMPORT("argument_look") int32_t calcite_v1_argument_look(uint64_t ctx, const uint8_t* ask_ptr, size_t ask_len, uint8_t* out_ptr, size_t out_cap);
 /* While a command runs, has its queue call the plugin back once it comes to that, after what was
  * given before: a call for a command whose input has `turn`, the number, and an empty `command`.
  * So a plugin that runs a command of its own keeps to the game's order. False if no command runs,

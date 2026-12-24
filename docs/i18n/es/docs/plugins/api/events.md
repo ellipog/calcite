@@ -1653,6 +1653,7 @@ El cliente de un jugador está a punto de recibir los comandos que muestra y com
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | no | El jugador. |
 | `commands` | `list:str` | sí | Los nombres de los comandos, sin la `/`. |
+| `trees` | `list:nbt` | sí | Los argumentos que el cliente muestra de tus comandos en lugar de aquellos con los que se registraron: una lista, vacía al principio, a la que se añaden compuestos de `commands`, sus identificadores, y `nodes`. Sin nodos, el cliente no muestra ninguno de ellos. El servidor sigue leyendo cada comando como se registró. |
 
 ## client_options
 
@@ -1785,7 +1786,7 @@ Una poción arrojada se rompió, antes de que le haga nada a nadie. Cancelar evi
 | `face` | [`enum:Face`](types.md#face) | no | La cara de ese bloque. Opcional. |
 | `lingering` | `bool` | no | Si es una poción persistente. |
 | `targets` | [`list:handle:entity`](README.md#handles) | sí | Quienes reciben sus efectos, si los tiene: criaturas y jugadores cercanos. Un manejador puede añadir otros del mismo mundo. Vacía para una poción persistente. |
-| `strengths` | `nbt` | sí | Una lista de números decimales, uno por cada uno de `targets`: con qué fuerza les llega, hasta 1. Los que tienen 0 no reciben nada. |
+| `strengths` | `list:f64` | sí | Una lista de números decimales, uno por cada uno de `targets`: con qué fuerza les llega, hasta 1. Los que tienen 0 no reciben nada. |
 | `hurt` | [`list:handle:entity`](README.md#handles) | sí | A quienes daña su agua. Un manejador puede quitar algunos y añadir otras criaturas. Opcional. |
 | `put_out` | [`list:handle:entity`](README.md#handles) | sí | Quienes arden y su agua apaga. Opcional. |
 | `refreshed` | [`list:handle:entity`](README.md#handles) | sí | Los ajolotes a los que su agua da aire. Opcional. |

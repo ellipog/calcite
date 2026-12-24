@@ -226,7 +226,7 @@ Un tick dispara como mucho 16 eventos `"status_ping"` y 16 `"pre_auth"`, así qu
 | `"player_chat"` | sí | `player`, `message`, `filter_mask`*?, `excluded_recipients`*? |
 | `"command_preprocess"` | sí | `player`?, `command`*, `rcon`? |
 | `"unknown_command"` | no | `player`?, `command`, `message`*?, `rcon`? |
-| `"commands_sent"` | no | `player`, `commands`* |
+| `"commands_sent"` | no | `player`, `commands`*, `trees`* |
 | `"player_interact_block"` | sí | `player`, `pos`, `face`, `hand`, `at`, `item`? |
 | `"player_interact_entity"` | sí | `player`, `entity`, `hand`, `at` |
 | `"player_attack_entity"` | sí | `player`, `entity` |

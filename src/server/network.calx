@@ -13,8 +13,9 @@ import auth.services.{Asked, JoinCheck, KeySet, Looked, Services, named_answer, 
 import auth.session.{Joined, SessionKeys, iv_pair, server_hash, x25519_public_der}
 import auth.velocity.{channel, request, read}
 import chat.component.{Argument, ClickEvent, Component, Contents, DataSource as TextSource, HoverEvent, NbtText, ObjectInfo, ObjectText, Score as ScoreText, Style, TextColor, Translation, java_string, template_string}
+import command.argument_look.{Around, Ask, BadAsk, MOST_FOUND, Read, found_place, read_ask, read_at, said_of, said_wrong, suggested}
 import command.coordinates.{Coordinates, Origin, block_pos}
-import command.dispatcher.{BlockInput, BlockNames, BlockTag, BlockTest, Builder, Holder, ItemInput, Known, Message, ResourceNames, Suggestions, Tree, Value as ArgValue, Context as ParseContext, create, merge, entity_type_names, entity_types, parse_from, suggest_entities, suggest_node, suggestion_context}
+import command.dispatcher.{BlockInput, BlockNames, BlockTag, BlockTest, Builder, Holder, ItemInput, Known, Message, NOWHERE, ResourceNames, Suggestions, Tree, Value as ArgValue, Context as ParseContext, create, merge, entity_type_names, entity_types, parse_from, suggest_entities, suggest_node, suggestion_context}
 import command.item_test.{ItemTest}
 import command.reader.{Reader as CommandReader}
 import command.selector.{Advancement as Wanted, Ints, Progress as Wanting, Score, Selector, Sorting, Test, read_selector}
@@ -102,7 +103,7 @@ import plugin.host.{BanAction, BanFrame, WorldChange}
 import plugin.abi_v1.{WorldBorderState}
 import plugin.host.{LentLive, LiveAct, LiveAnswer, LiveCommand, LiveRun}
 import server.command_events.{Causes, STACKS, anything, caused_by}
-import plugin.abi_v1.{STATUS_BAD_ARGUMENT, STATUS_DENIED, STATUS_NOT_FOUND}
+import plugin.abi_v1.{STATUS_BAD_ARGUMENT, STATUS_DENIED, STATUS_INTERNAL, STATUS_NOT_FOUND}
 import plugin.host.{Fare, PacketFx}
 import plugin.live_recipes.{LiveRecipes, RecipeOp}
 import world.plugin_asks.{BLOCK_ASKS, ItemMove, MovePlace, MoveSaid, WorkAsk, WorkSaid, ask_bit, who_tag}
@@ -121,7 +122,7 @@ import plugin.services.{mix as seed_mix}
 import plugin.virtual.{Spec, VirtualOp, is_fake_id, object_handle}
 import plugin.virtual_dialog.{Dialog, action_path, answer_bytes, read_answer, wire_dialog}
 import plugin.abi_v1.{CALL_KIND_DIALOG}
-import protocol.common.{ModListPayload, ServerboundCustomClickAction}
+import protocol.common.{ClientboundServerLinks, LinkKind, ModListPayload, ServerLink, ServerboundCustomClickAction}
 import plugin.virtual_hud.{HudView}
 import protocol.play.{ClientboundCommands, ClientboundTabList, NodeKind}
 import protocol.play.{ADD_PLAYER, UPDATE_LISTED, UPDATE_LIST_ORDER}
@@ -167,6 +168,7 @@ import world.living.{use_duration, BURNS_FIRE, BURNS_LAVA, COMBAT_COOLDOWN, COMB
 import world.effects.{INVISIBILITY}
 import world.entity_data.{BOOLEAN, GLOWING_FLAG, INT, OPTIONAL_UNSIGNED_INT, SyncedValue}
 import plugin.text.{markup as rank_text}
+import plugin.command_trees.{with_trees}
 import plugin.commands.{Call as PluginCall, Merged, PlayerFinder, Resync, Source as CommandSender, read_suggestions, turn_call}
 import plugin.abi_v1.{CALL_KIND_COMMAND, CALL_KIND_RPC, COMMAND_ANSWER_THREW, COMMAND_ANSWER_UNKNOWN}
 import plugin.isolation.{Budget as PluginBudget, CLIENT_ADDRESS}
@@ -1180,7 +1182,7 @@ struct Connection {
     type_displays: TypeDisplays = TypeDisplays {}
     virtual_camera: i32? = none
     virtual_dialog: Box<(u64, u64, Dialog)>? = none
-    virtual_borders: SortedMap<u64, ClientboundInitializeBorder> = SortedMap<u64, ClientboundInitializeBorder>()
+    virtual_borders: SortedMap<u64, ShownBorder> = SortedMap<u64, ShownBorder>()
     virtual_hud: SortedMap<u64, HudView> = SortedMap<u64, HudView>()
     // What plugins hide from the player, none while they hide nothing from anyone (CAL-2835).
     hiding: Box<Hiding>? = none
@@ -9958,6 +9960,10 @@ fn point_field(m: JavaHashMap<String, Tag>, key: str) -> (f64, f64, f64)? {
     return if x.is_finite() and y.is_finite() and z.is_finite() { some((x, y, z)) } else { none }
 }
 
+fn argument_failed(f: Failure) -> LiveAnswer {
+    return LiveAnswer.Done(said_wrong(f.message, if f.cursor < 0 { NOWHERE } else { usize.wrap(f.cursor) }))
+}
+
 // The block's place under `key` in `m`.
 fn block_field(m: JavaHashMap<String, Tag>, key: str) -> (i32, i32, i32) {
     if not m.contains(key) { return (0, 0, 0) }
@@ -11426,6 +11432,9 @@ pub struct Network {
     plugin_commands: Merged? = none
     commands_cache: List<(i32, u32, Shared<List<u8>>)> = []
     command_fanout_cache: List<(i32, u32, i32, Shared<List<u8>>, List<u8>)> = []
+    // What was wrong with the arguments plugins show last time, so each player who joins isn't
+    // another warning of it (CAL-2839).
+    bad_trees: List<String> = []
     command_version: u64 = 0
     permission_cursor: usize = 0
     permission_restore: usize = 0
@@ -11897,6 +11906,8 @@ pub struct Network {
     push_grid_slot_cell: List<i64> = List<i64>()
     push_grid_slot_in: List<bool> = List<bool>()
     level_name: String = "world"
+    // What plugins are told of the settings that stay as they were at the start.
+    start_settings: List<(str, Tag)> = List<(str, Tag)>()
     dynamic_root: String? = none
     world_templates: String? = none
     deferred_worlds: Map<String, String> = Map<String, String>()
@@ -15702,6 +15713,11 @@ impl Network {
             data.modded = true
             self.level_data = some(data)
         }
+    }
+
+    /// Sets what `server_settings` tells plugins besides the settings the server keeps itself.
+    pub fn set_start_settings(mut self, settings: own List<(str, Tag)>) {
+        self.start_settings = settings
     }
 
     /// Sets what the world saved of its weather, clocks and borders, and what else the tick reads
@@ -38889,7 +38905,8 @@ impl Network {
     }
 
     // The commands `con` is about to be sent, without those a `commands_sent` handler took off the
-    // list. They only aren't shown: whoever types one still runs it, if they may.
+    // list, and with the arguments it gave others. They only aren't shown: whoever types one still
+    // runs it, if they may.
     fn commands_told(mut self, con: mut Connection, packet: own ClientboundCommands) -> ClientboundCommands {
         if self.dry != none or not self.plugins_listen(EVENT_COMMANDS_SENT) { return packet }
         let first = usize.wrap(packet.root)
@@ -38899,12 +38916,27 @@ impl Network {
         }
         var fields = JavaHashMap<String, Tag>()
         fields.insert(String("commands"), Tag.List(names.map(|n| Tag.Str(n.copy()))))
+        fields.insert(String("trees"), Tag.List([]))
         let outcome = self.client_player_event(mut con, EVENT_COMMANDS_SENT, fields)
-        if not outcome.changed("commands") { return packet }
-        let Tag.List(kept) = outcome.field("commands") ?? Tag.End else return packet
+        var out = packet
+        if outcome.changed("trees") {
+            var wrong = List<String>()
+            if let merged = self.plugin_commands {
+                let (shown, left_out) = with_trees(out, outcome.field("trees") ?? Tag.End, merged)
+                out = shown
+                wrong = left_out
+            }
+            if wrong != self.bad_trees {
+                for why in wrong {
+                    self.logs.push(Entry.warn("The arguments a plugin shows players of a command are left out: {why}"))
+                }
+                self.bad_trees = wrong
+            }
+        }
+        if not outcome.changed("commands") { return out }
+        let Tag.List(kept) = outcome.field("commands") ?? Tag.End else return out
         var left = Set<String>()
         for t in kept { if let Tag.Str(name) = t { left.insert(name.copy()) } }
-        var out = packet
         var children = List<i32>()
         for child in out.nodes[first].children {
             let shows = if let NodeKind.Literal(name) = out.nodes[usize.wrap(child)].kind { left.contains(name) } else { true }
@@ -39497,6 +39529,8 @@ impl Network {
         out.insert(String("level-name"), Tag.Str(self.level_name.copy()))
         out.insert(String("server-port"), Tag.Int(i32(self.hot.port)))
         out.insert(String("velocity"), Tag.Byte(if self.settings.velocity_secret != none { 1 } else { 0 }))
+        out.insert(String("login-throttle"), Tag.Int(self.settings.login_throttle))
+        for (name, value) in self.start_settings { out.insert(String(name), value.copy()) }
         return Tag.Compound(out)
     }
 
@@ -48255,16 +48289,38 @@ impl Network {
             },
             // A dialog by its ID or whole, or with neither, the one they have open is closed.
             "show_dialog" => {
-                con.virtual_dialog = none
-                if m.contains("dialog") {
-                    let holder = dialog_holder(m["dialog"], self.world.registries)
-                    self.send(mut con, ClientboundShowDialog { dialog: holder }, State.Play)
-                } else { self.send(mut con, ClientboundClearDialog {}, State.Play) }
+                if let unknown = self.unknown_dialog(m) {
+                    answer = LiveAnswer.Refused(STATUS_BAD_ARGUMENT, "no dialog {unknown}")
+                } else {
+                    con.virtual_dialog = none
+                    if m.contains("dialog") {
+                        let holder = dialog_holder(m["dialog"], self.world.registries)
+                        self.send(mut con, ClientboundShowDialog { dialog: holder }, State.Play)
+                    } else { self.send(mut con, ClientboundClearDialog {}, State.Play) }
+                }
+            },
+            // The links in the pause menu, in place of those they had: each a `type`, the number of one the
+            // game knows, or a `name`, and its `url`.
+            "show_links" => {
+                if let links = shown_links(m) {
+                    self.send(mut con, ClientboundServerLinks { links: links }, State.Play)
+                } else { answer = LiveAnswer.Refused(STATUS_BAD_ARGUMENT, "a link is a type from 0 to 9 or a name, and a url") }
             },
             _ => answer = LiveAnswer.Refused(STATUS_BAD_ARGUMENT, "no act {what}"),
         }
         self.put_conn(slot, con)
         return answer
+    }
+
+    // What `m` calls a `dialog` that is neither given whole nor one there is, whose ID would show the
+    // first there is. None for one that can be shown, or for none.
+    fn unknown_dialog(self, m: JavaHashMap<String, Tag>) -> String? {
+        if not m.contains("dialog") { return none }
+        if let Tag.Compound(_) = m["dialog"] { return none }
+        let id = text_field(m, "dialog") else return some(String("without an ID"))
+        let shared = self.world.registries.copy() else return some(id)
+        let at = shared.value.find("dialog") else return some(id)
+        return if shared.value.synced[at].id_named(id) == none { some(id) } else { none }
     }
 
     // The blocks of `m` shown a player who sees others there, each as its x, y, z and state's ID in
@@ -48773,6 +48829,201 @@ impl Network {
         }
     }
 
+    // Whether everything's in its place, so a plugin's call may look anywhere: no level, entities or
+    // connection taken out by the code the call came from.
+    fn all_home(self) -> bool {
+        if not self.pass_allowed() or self.dry != none { return false }
+        for held in self.entities { if let bx = held { if bx.value == none { return false } } }
+        for held in self.connections { if let bx = held { if bx.value == none { return false } } }
+        return true
+    }
+
+    // Who asks an `argument_look`, as `m` has them under `by`: an entity, or the console, where they
+    // are or somewhere else.
+    fn argument_source(mut self, m: JavaHashMap<String, Tag>, selectors: bool) -> Source ! LiveAnswer {
+        var s = self.console_source()
+        s.level = if selectors { GAMEMASTERS } else { 0 }
+        s.silent = true
+        if not m.contains("by") { return s }
+        let Tag.Compound(by) = m["by"] else return s
+        if by.contains("entity") {
+            let who = self.handled_in(by, "entity") else fail LiveAnswer.Refused(STATUS_STALE_HANDLE, "no such entity")
+            let at = self.picked_pose(who) else fail LiveAnswer.Refused(STATUS_STALE_HANDLE, "no such entity")
+            match who {
+                Picked.Player(slot) => s.entity = some(slot),
+                Picked.Entity(d, id) => s.other = some((d, id)),
+            }
+            s.dim = at.dim
+            s.x = at.x
+            s.y = at.y
+            s.z = at.z
+            s.x_rot = at.x_rot
+            s.y_rot = at.y_rot
+        }
+        if by.contains("world") { s.dim = try self.world_in(by) }
+        if by.contains("pos") {
+            let (x, y, z) = point_field(by, "pos") else fail LiveAnswer.Refused(STATUS_BAD_ARGUMENT, "`pos` has to be three numbers")
+            s.x = x
+            s.y = y
+            s.z = z
+        }
+        if by.contains("turn") {
+            let Tag.List(turn) = by["turn"] else fail LiveAnswer.Refused(STATUS_BAD_ARGUMENT, "`turn` has to be the yaw and the pitch")
+            if turn.len() != 2 { fail LiveAnswer.Refused(STATUS_BAD_ARGUMENT, "`turn` has to be the yaw and the pitch") }
+            s.y_rot = f32.nearest(turn[0].number_double() ?? 0.0)
+            s.x_rot = f32.nearest(turn[1].number_double() ?? 0.0)
+        }
+        return s
+    }
+
+    // The level under `world` in `m`.
+    fn world_in(self, m: JavaHashMap<String, Tag>) -> usize ! LiveAnswer {
+        var raw: i64 = 0
+        if m.contains("world") { if let Tag.Long(n) = m["world"] { raw = n } }
+        let d = self.plugin_world_slot(u64.wrap(raw)) else fail LiveAnswer.Refused(STATUS_STALE_HANDLE, "no such world")
+        return d
+    }
+
+    // `argument_look` (CAL-2839): one argument of a command by itself, read and completed as those of
+    // the server's own commands are, and what it names looked up as theirs is.
+    fn plugin_argument(mut self, with: Tag) -> LiveAnswer {
+        let Tag.Compound(m) = with else return LiveAnswer.Refused(STATUS_BAD_ARGUMENT, "not a compound")
+        let ask = match read_ask(m) {
+            ok(a) => a,
+            err(BadAsk.Long) => return LiveAnswer.Refused(STATUS_BUDGET_EXCEEDED, "the text is too long"),
+            err(BadAsk.Wrong(why)) => return LiveAnswer.Refused(STATUS_BAD_ARGUMENT, why),
+        }
+        if not self.all_home() { return LiveAnswer.Later }
+        let source = match self.argument_source(m, ask.selectors) {
+            ok(s) => s,
+            err(why) => return why,
+        }
+        self.ensure_advancements()
+        self.ensure_recipes()
+        self.build_commands()
+        let set = self.commands.take() else return LiveAnswer.Later
+        if ask.what == "suggest" {
+            let known = self.known_names(set.types, source.level)
+            var levels = List<Identifier>()
+            for d in self.all_levels() { levels.push(self.world.dims[d].id.copy()) }
+            var teams = List<String>()
+            for (name, _) in self.world.scoreboard.teams { teams.push(name.copy()) }
+            let around = Around { levels: levels, teams: teams }
+            // A panic is contained here as in a command's own parse (CAL-1046).
+            let said = match isolate(|| suggested(set.tree, ask, known, around)) {
+                ok(tag) => LiveAnswer.Done(tag),
+                err(p) => self.argument_panic(ask, p),
+            }
+            self.commands = some(set)
+            return said
+        }
+        let came = match isolate(|| read_at(set.tree, ask, source.level, set.types)) {
+            ok(r) => r,
+            err(p) => {
+                self.commands = some(set)
+                return self.argument_panic(ask, p)
+            },
+        }
+        self.commands = some(set)
+        match came {
+            Read.Wrong(e) => {
+                if let line = e.logged { self.logs.push(Entry.warn(line.copy())) }
+                return LiveAnswer.Done(said_wrong(e.message, e.cursor))
+            },
+            Read.Whole(value, end) => {
+                if ask.what == "read" { return LiveAnswer.Done(said_of(ask.reads, value, end)) }
+                if ask.what == "test" { return match self.argument_holds(m, value) { ok(answer) => answer, err(f) => argument_failed(f) } }
+                return match self.argument_found(ask, value, source) { ok(answer) => answer, err(f) => argument_failed(f) }
+            },
+        }
+    }
+
+    fn argument_panic(mut self, ask: Ask, p: Panic) -> LiveAnswer {
+        self.parse_panics.spend(p)
+        for line in contained_report(Site.CommandParse, p, [(String("Argument"), ask.text.copy())], String("Server thread")) {
+            self.logs.push(line.copy())
+        }
+        return LiveAnswer.Refused(STATUS_INTERNAL, "it couldn't be read")
+    }
+
+    // What `value` names for `source`, `find`: the entities a selector picks, in its order, the
+    // profiles, the place or the message with its selectors' names in it. One entity has to be there,
+    // `findSingleEntity`; several may be none, `getOptionalEntities`.
+    fn argument_found(mut self, ask: Ask, value: ArgValue, source: Source) -> LiveAnswer ! Failure {
+        var out = JavaHashMap<String, Tag>()
+        match value {
+            ArgValue.Entities(s) => {
+                var single = false
+                var players = false
+                if let ArgType.Entity(one, only) = ask.reads {
+                    single = one
+                    players = only
+                }
+                var handles = List<i64>()
+                for p in try self.entities_picked(source, s) {
+                    let raw = match p {
+                        Picked.Player(slot) => self.connections[slot]!.value!.player.plugin_entity,
+                        Picked.Entity(_, id) => mob_handle(id),
+                    }
+                    if raw != 0 { handles.push(i64.wrap(raw)) }
+                }
+                if single and handles.is_empty() {
+                    fail Failure.alone(Component.translatable(if players { "argument.entity.notfound.player" } else { "argument.entity.notfound.entity" }, []))
+                }
+                if handles.len() > MOST_FOUND { return LiveAnswer.Refused(STATUS_BUDGET_EXCEEDED, "it picks more than {MOST_FOUND} entities") }
+                out.insert(String("found"), Tag.LongArray(handles))
+            },
+            ArgValue.Holder(h) => {
+                var all = List<Tag>()
+                for p in try self.profiles_of(source, h.copy()) {
+                    var one = JavaHashMap<String, Tag>()
+                    one.insert(String("uuid"), Tag.IntArray(p.id.ints()))
+                    one.insert(String("name"), Tag.Str(p.name.copy()))
+                    all.push(Tag.Compound(one))
+                }
+                out.insert(String("found"), Tag.List(all))
+            },
+            ArgValue.Message(said) => {
+                let whole = try self.message_component(source, said)
+                out.insert(String("found"), whole.to_nbt())
+            },
+            _ => {
+                let place = found_place(ask.reads, value, self.command_origin(source)) else return LiveAnswer.Refused(STATUS_BAD_ARGUMENT, "{ask.name} names nothing to find")
+                return LiveAnswer.Done(place)
+            },
+        }
+        return LiveAnswer.Done(Tag.Compound(out))
+    }
+
+    // Whether a predicate holds, `test`: a block's for the block at `pos` in `world`, `passed` -1
+    // where its chunk isn't loaded; an item's for the stack `item` as it's saved.
+    fn argument_holds(mut self, m: JavaHashMap<String, Tag>, value: ArgValue) -> LiveAnswer ! Failure {
+        var passed: i8 = 0
+        match value {
+            ArgValue.BlockTest(test) => {
+                let d = match self.world_in(m) {
+                    ok(d) => d,
+                    err(why) => return why,
+                }
+                let (x, y, z) = point_field(m, "pos") else return LiveAnswer.Refused(STATUS_BAD_ARGUMENT, "`pos` has to be three numbers")
+                let (bx, by, bz) = (mth_floor(x), mth_floor(y), mth_floor(z))
+                passed = if not self.levels[d].chunk_loaded(ChunkPos { x: bx >> 4, z: bz >> 4 }) { -1 } else if try self.block_matches(d, test, bx, by, bz) { 1 } else { 0 }
+            },
+            ArgValue.ItemTest(test) => {
+                if not m.contains("item") { return LiveAnswer.Refused(STATUS_BAD_ARGUMENT, "no `item`") }
+                let d = self.find_respawn_dimension()
+                let shared = self.levels[d].world_loot() else return LiveAnswer.Later
+                var missing = List<String>()
+                if item_test_holds(shared.value, test, m["item"].copy(), mut missing) { passed = 1 }
+                for one in missing { self.levels[d].unimplemented(one) }
+            },
+            _ => return LiveAnswer.Refused(STATUS_BAD_ARGUMENT, "it tests nothing"),
+        }
+        var out = JavaHashMap<String, Tag>()
+        out.insert(String("passed"), Tag.Byte(passed))
+        return LiveAnswer.Done(Tag.Compound(out))
+    }
+
     // The saved data of the entity `raw` while its level's entities are out of the network, as they are
     // while one of them ticks, where the level says where they are, `Level.entities_out`: what a plugin
     // asked of one that's going into a hopper or onto a plate reads (CAL-2835).
@@ -48802,6 +49053,7 @@ impl Network {
 
     // What a plugin's call reads of the world as it is.
     fn plugin_look(mut self, entity: u64, what: String, with: Tag) -> LiveAnswer {
+        if what == "argument" { return self.plugin_argument(with) }
         if what == "get_heard" {
             // Whether plugins listen to what an explosion does, so one of a plugin's waits.
             let is_heard = self.hooks.has(EVENT_EXPLOSION) or self.hooks.has(EVENT_EXPLOSION_BLOCKS) or self.hooks.has(EVENT_ENTITY_DAMAGE)
@@ -52039,7 +52291,7 @@ impl Network {
     // `updateJoiningPlayer` sends it.
     fn level_info(mut self, con: mut Connection) {
         let d = con.player.dim
-        let border = visible_border(con.virtual_borders) ?? self.world.dims[d].border.packet()
+        let border = visible_border(con.virtual_borders, self.world.game_time) ?? self.world.dims[d].border.packet()
         self.send(mut con, border, State.Play, virtual_view: true)
         let time = ClientboundSetTime { game_time: self.world.game_time, clocks: self.clocks_seen(con) }
         self.send(mut con, time, State.Play)
@@ -134178,15 +134430,7 @@ impl Network {
         }
         let (parent, from) = suggestion_context(p, units.len())
         let start = if from < units.len() { from } else { units.len() }
-        // The entity types with the world's tags of them, which a selector's `type` suggests
-        // after `#` (CAL-165).
-        var types = set.types.copy()
-        if let r = self.world.registries {
-            if let e = r.value.find_builtin(String("entity_type")) {
-                types.tags = r.value.builtin[e].tags.copy()
-            }
-        }
-        let known = Known { players: self.player_names(), level: level, selectors: level >= GAMEMASTERS, objectives: self.world.scoreboard.objective_names(), types: types }
+        let known = self.known_names(set.types, level)
         // Each child's own, `builder.build()`, `Suggestions.create`, then all of them as one,
         // `Suggestions.merge`, each through a `HashSet`, whose order those that tie without
         // regard to case keep (CAL-1281).
@@ -134221,8 +134465,12 @@ impl Network {
             // One that completes a later word of the argument says where that starts (CAL-2839).
             let (skip, texts) = read_suggestions(reply.output)
             var b = Builder.new(command.copy(), (start + skip).min(units.len()))
-            for text in texts {
-                b.suggest(text.copy(), none)
+            for s in texts {
+                b.suggest(s.text.copy(), s.tooltip.copy())
+                // A number, unless it's what's typed already, which isn't suggested.
+                if s.number != none and not b.list.is_empty() and b.list[b.list.len() - 1].text == s.text {
+                    b.list[b.list.len() - 1].number = s.number
+                }
             }
             if not b.list.is_empty() and not contributors.contains(ask.plugin) { contributors.push(ask.plugin.copy()) }
             parts.push(create(command.copy(), b.list.copy()))
@@ -134811,6 +135059,20 @@ impl Network {
             }
         }
         return false
+    }
+
+    // What a completion draws on for someone at the permission level `level`, with the entity types
+    // `named`.
+    fn known_names(self, named: Registry, level: i32) -> Known {
+        // The entity types with the world's tags of them, which a selector's `type` suggests
+        // after `#` (CAL-165).
+        var types = named.copy()
+        if let r = self.world.registries {
+            if let e = r.value.find_builtin(String("entity_type")) {
+                types.tags = r.value.builtin[e].tags.copy()
+            }
+        }
+        return Known { players: self.player_names(), level: level, selectors: level >= GAMEMASTERS, objectives: self.world.scoreboard.objective_names(), types: types }
     }
 
     /// The players' names, in the order they joined, `getPlayerNames`, the one in `asking`, out
@@ -135835,6 +136097,12 @@ impl Network {
         self.ensure_advancements()
         self.ensure_recipes()
         self.sync_command_registry()
+        self.build_commands()
+    }
+
+    // `ready_commands` of the plugins' commands as they were last merged, which is all there is while
+    // a plugin's call has the host.
+    fn build_commands(mut self) {
         let missing = match self.commands {
             some(_) => false,
             none => true,
@@ -174359,13 +174627,13 @@ impl Network {
             } else { false }
             if not sees { continue }
             var con = self.take_conn(slot) else continue
-            let was = visible_border(con.virtual_borders)
+            let was = visible_border(con.virtual_borders, self.world.game_time)
             if let b = border {
-                con.virtual_borders.insert(id, b)
+                con.virtual_borders.insert(id, ShownBorder { border: b, since: self.world.game_time })
             } else {
                 _ = con.virtual_borders.remove(id)
             }
-            let next = visible_border(con.virtual_borders)
+            let next = visible_border(con.virtual_borders, self.world.game_time)
             if was != next and con.outbound == State.Play {
                 let shown = next ?? self.world.dims[con.player.dim].border.packet()
                 self.send(mut con, shown, State.Play, virtual_view: true)
@@ -174654,7 +174922,7 @@ impl Network {
             if spec.hud != none {
                 continue
             } else if let b = spec.border {
-                con.virtual_borders.insert(id, b)
+                con.virtual_borders.insert(id, ShownBorder { border: b, since: self.world.game_time })
             } else if spec.entity != none {
                 let shown = self.fake_entity_shown(spec) else continue
                 con.fake_entities.put(id, shown)
@@ -174675,7 +174943,7 @@ impl Network {
             }
         }
         if restore_border {
-            let border = visible_border(con.virtual_borders) ?? self.world.dims[con.player.dim].border.packet()
+            let border = visible_border(con.virtual_borders, self.world.game_time) ?? self.world.dims[con.player.dim].border.packet()
             self.send(mut con, border, State.Play, virtual_view: true)
         }
         var touched = List<FakeSpot>()
@@ -183864,10 +184132,39 @@ fn type_block_changes(pid: i32, packet: List<u8>) -> List<(i32, i32, i32)> {
     return []
 }
 
-fn visible_border(borders: SortedMap<u64, ClientboundInitializeBorder>) -> ClientboundInitializeBorder? {
-    var last: ClientboundInitializeBorder? = none
-    for (_, border) in borders { last = some(border) }
-    return last
+// The `links` of `m`, or none where one isn't whole.
+fn shown_links(m: JavaHashMap<String, Tag>) -> List<ServerLink>? {
+    if not m.contains("links") { return none }
+    let Tag.List(all) = m["links"].copy() else return none
+    var out = List<ServerLink>()
+    for one in all {
+        let Tag.Compound(link) = one else return none
+        let url = text_field(link, "url") else return none
+        let known = int_or(link, "type", -1)
+        if url.utf16_len() > 32767 or known > 9 or (known < 0 and not link.contains("name")) { return none }
+        out.push(ServerLink { kind: if known >= 0 { LinkKind.Known(known) } else { LinkKind.Named(component_field(link, "name")) }, link: url })
+    }
+    return some(out)
+}
+
+// A plugin's border a player sees, and the game time it was shown at, from which one that moves does.
+struct ShownBorder {
+    border: ClientboundInitializeBorder
+    since: i64
+}
+
+// The one that counts, from where it is at `now` for one that's moving.
+fn visible_border(borders: SortedMap<u64, ShownBorder>, now: i64) -> ClientboundInitializeBorder? {
+    var last: ShownBorder? = none
+    for (_, shown) in borders { last = some(shown) }
+    let shown = last else return none
+    var b = shown.border
+    let gone = (now - shown.since).max(0)
+    if gone > 0 and b.lerp_time > 0 {
+        b.old_size = if gone >= b.lerp_time { b.new_size } else { b.old_size + (b.new_size - b.old_size) * f64.nearest(gone) / f64.nearest(b.lerp_time) }
+        b.lerp_time = (b.lerp_time - gone).max(0)
+    }
+    return some(b)
 }
 
 fn border_update(pid: i32) -> bool {

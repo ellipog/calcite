@@ -226,7 +226,7 @@ A tick fires at most 16 `"status_ping"` and 16 `"pre_auth"` events, so a peer th
 | `"player_chat"` | yes | `player`, `message`, `filter_mask`*?, `excluded_recipients`*? |
 | `"command_preprocess"` | yes | `player`?, `command`*, `rcon`? |
 | `"unknown_command"` | no | `player`?, `command`, `message`*?, `rcon`? |
-| `"commands_sent"` | no | `player`, `commands`* |
+| `"commands_sent"` | no | `player`, `commands`*, `trees`* |
 | `"player_interact_block"` | yes | `player`, `pos`, `face`, `hand`, `at`, `item`? |
 | `"player_interact_entity"` | yes | `player`, `entity`, `hand`, `at` |
 | `"player_attack_entity"` | yes | `player`, `entity` |

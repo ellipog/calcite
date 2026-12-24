@@ -171,6 +171,24 @@ int32_t calcite_v1_player_run_command_now(uint64_t ctx, uint64_t player, const u
 
 結果: `bytes`. `command_run_now` と同じですが、`said` はありません。
 
+## argument_look
+
+コマンドの引数を 1 つだけ調べます。コマンドを自分で読み取るプラグイン用です。`read` は、テキストのある位置から Minecraft の読み取りがどこまで進み、何と解釈するか、または何がどこで間違っているかを返します。`suggest` はそこで Minecraft が出す補完、`find` は尋ねる側から見てどのエンティティ、プロフィール、場所を指すか、`test` は述語がブロックやアイテムに当てはまるかを返します。何も変更しません。セレクターを使えるかどうかは、`by` の `selectors` で呼び出し側が決めます。サーバーは権限を確認しません。尋ね方と返る内容はコマンドのガイドにあります。存在しない質問や型には `bad_argument`、もういないエンティティやないワールドには `stale_handle`、UTF-16 で 32,767 単位を超えるテキストや 65,536 を超えるエンティティを選ぶセレクターには `budget_exceeded`、サーバーが処理の途中で周りを見られないときは `wrong_phase` を返します。`game_profile` の `find` は Mojang の応答を待つことがあるため、ネイティブプラグインは `unsupported` を受け取ります。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 440 | 1.21 | server | `whole_world` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_argument_look(uint64_t ctx, const uint8_t* ask_ptr, size_t ask_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `ask` | `bytes` | 調べる内容。NBT compound。 |
+
+結果: `bytes`. 調べた結果。NBT compound。
+
 ## command_turn
 
 コマンドの実行中に、順番が来たらプラグインを呼び返すよう、そのキューに頼みます。先に頼まれたもののあとになります。入力に番号の `turn` と空の `command` があるコマンド呼び出しです。自身のコマンドを実行するプラグインが、ゲームの順序を守れます。実行中のコマンドがなければ false を返し、何も起こりません。

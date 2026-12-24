@@ -96,7 +96,7 @@ En egendefinert type implementerer `Argument`. Den angir `READS` (`"word"`, `"ph
 | `arg_parsed<T>(cmd, name)` | Et egendefinert argument lest med `T.parse_arg`. |
 | `need(value, name)` | Verdien eller feilen «missing argument» hvis et obligatorisk argument mangler. |
 | `reply(ctx, text, failure)` | Sender `text` til avsenderen, i rødt når `failure` er true. |
-| `suggest(ctx, options)` | Svarer på en forespørsel om fullføring. De første 1000 forslagene sendes og erstatter hele argumentet. For å fullføre et senere ord i et `greedy`-argument setter du resultatet til en compound med `options` og `from`, antallet UTF-16-enheter før det ordet. |
+| `suggest(ctx, options)` | Svarer på en forespørsel om fullføring. De første 1000 forslagene sendes og erstatter hele argumentet. For å fullføre et senere ord i et `greedy`-argument setter du resultatet til en compound med `options` og `from`, antallet UTF-16-enheter før det ordet. Et forslag der kan selv være en compound med sin `text`, et `tooltip`, som er en tekstkomponent, og et `number` det sorteres etter. |
 | `command_spec(path, args, optional_from, permission, scope)` | Bygger spesifikasjonen som `command_register` tar imot. `arg_spec` bygger hvert argument. |
 
 Hjelpefunksjonene med prefikset `arg_` gir `none` for et utelatt argument og en feil av typen `Text` hvis argumentet ikke kan leses som den angitte typen.
@@ -153,6 +153,83 @@ impl Part for KitCommand {
 
 En kommando som er registrert med stien `["/set"]`, eller med `@command("/set")`, er `//set` i chatten og `/<plugin>:/set` med pluginens ID. Konsollen og RCON fjerner én `/` fra starten av en linje, så der er den også `//set`. En linje i en funksjonsfil kan ikke begynne med `/`, så skriv `<plugin>:/set` der. `command_run_console` bruker linjen som den er, så der er den `/set`. En eldre server avviser et slikt navn med `bad_layout`.
 
+### Ett argument for seg selv {#one-argument-by-itself}
+
+En plugin med `whole_world` som leser kommandoene sine med egen kode, kan be serveren se på ett argument. Den registrerer kommandoen med en `greedy_string` og spør `argument_look` om hver del av linjen. Serveren svarer med leserne og forslagene til sine egne kommandoer, så en velger, en blokk eller en gjenstand leses som i vanilla, med de samme feilene. Dette finner spillerne en velger peker ut:
+
+```calx
+import calcite.{AbiError, Entity, ServerCtx}
+import calcite.kit.{to_bytes}
+import std.nbt.{Tag, decode_any}
+
+pub fn players_at(ctx: ServerCtx, who: Entity, line: String, at: i32) -> List<Entity> ! AbiError {
+    var props = LinkedMap<String, Tag>()
+    props.insert(String("players"), Tag.Byte(1))
+    var by = LinkedMap<String, Tag>()
+    by.insert(String("entity"), Tag.Long(i64.wrap(who.raw)))
+    by.insert(String("selectors"), Tag.Byte(1))
+    var ask = LinkedMap<String, Tag>()
+    ask.insert(String("do"), Tag.String(String("find")))
+    ask.insert(String("type"), Tag.String(String("entity")))
+    ask.insert(String("props"), Tag.Compound(props))
+    ask.insert(String("text"), Tag.String(line.copy()))
+    ask.insert(String("at"), Tag.Int(at))
+    ask.insert(String("by"), Tag.Compound(by))
+    let bytes = try ctx.argument_look(to_bytes(Tag.Compound(ask)))
+    var start: usize = 0
+    let ok(said) = decode_any(bytes, mut start) else return []
+    let Tag.LongArray(found) = said.get("found") ?? Tag.End else return []
+    return found.map(|raw| Entity { raw: u64.wrap(raw) })
+}
+```
+
+Spørsmålet er en sammensatt NBT-tagg:
+
+| Nøkkel | Innhold |
+| --- | --- |
+| `do` | `read`, `suggest`, `find` eller `test`. |
+| `type` | Typen argument: alle vanilla har, unntatt `score_holder`, for eksempel `entity` eller `block_predicate`. Tekstene til Brigadier heter `word`, `quoted_string` og `greedy_string`. |
+| `props` | Det typen tar, som i en spesifikasjon. `vec3` og `vec2` tar også byten `center`, 0 for å la hele tall være som de er og ikke flytte dem til midten av blokken. `time` tar `min`. |
+| `text` | Linjen, opptil 32 767 UTF-16-enheter. |
+| `at` | Hvor i `text` argumentet begynner, 0 hvis den utelates. |
+| `by` | En sammensatt tagg med hvem som spør: `entity`, handlet til en entitet; `world`, `pos` og `turn` (yaw og pitch) hvis det ikke er der entiteten er; og byten `selectors`, 1 hvis de får bruke velgere som `@a`. Serveren sjekker ingen tillatelse for det, så sjekk den først. Uten `by` er det konsollen, uten velgere. |
+| `world`, `pos` | Blokken et `block_predicate` prøves på. |
+| `item` | Stabelen et `item_predicate` prøves på. |
+
+Svaret er også en sammensatt tagg:
+
+| `do` | Svar |
+| --- | --- |
+| `read` | `end`, hvor i `text` argumentet slutter, og `value`, det som står der. Et argument som peker ut noe som må finnes, har ingen `value`. |
+| `suggest` | `options`, hver med sin `text`, et `tooltip` hvis den har et og et `number` hvis den er et tall, og `start` og `end`, den delen av `text` de erstatter. De første 16 384 er med. Er det flere, sier `total` hvor mange. |
+| `find` | `found`: handlene til entitetene en velger plukker ut, `uuid` og `name` til hver spiller i en `game_profile`, stedet koordinater peker på, yaw og pitch til en `rotation`, tallet til en `angle`, eller teksten til en `message` med navnene velgerne i den plukker ut. |
+| `test` | `passed`: 1, 0, eller -1 for en blokk i en chunk som ikke er lastet inn. |
+
+Kan ikke argumentet leses, eller finnes ikke den ene entiteten det skal peke ut, har svaret bare `error`, meldingen fra vanilla som en tekstkomponent, og `cursor`, stedet i `text`, eller -1 for ingen. Steder telles i UTF-16-enheter, som i Brigadier.
+
+### Det en spiller får se {#what-a-player-is-shown}
+
+En klient fullfører og sjekker en kommando ut fra kommandotreet serveren sender den. En plugin som tar en `greedy_string` og leser linjen selv, kan likevel vise klienten de egentlige argumentene til kommandoen. Hver gang klienten til en spiller skal få kommandoene, utløses `"commands_sent"` med `trees`, en liste som er tom til å begynne med. Legg til en compound for hver kommando som skal vises annerledes, og behold det andre plugins har lagt til:
+
+| Nøkkel | Inneholder |
+| --- | --- |
+| `commands` | En liste over håndtakene `command_register` returnerte for kommandoene. |
+| `nodes` | En liste over nodene i treet, med selve kommandoen først. Er den tom, får ikke spilleren se kommandoen. |
+
+En node er en compound:
+
+| Nøkkel | Inneholder |
+| --- | --- |
+| `name` | Ordet, eller navnet på argumentet. |
+| `parser`, `props` | Typen til et argument og det den tar, som i `argument_look`. `pattern`, `score_holder` og typene for bytte, plasskilder og tallkilder kan ikke vises. En node uten `parser` er et ord. |
+| `suggest` | `ask_server` for at pluginen skal fullføre argumentet, som i en spesifikasjon. |
+| `runs` | Byten 1 hvis kommandoen kan slutte her. |
+| `restricted` | Byten 1 hvis noen spillere ikke kan bruke den. Klienten spør da før et klikk i chatten kjører den. |
+| `children` | Indeksene i `nodes` til nodene som kan følge etter. |
+| `redirect` | Indeksen til noden med de barna som følger etter denne, eller -1 for alle kommandoene som finnes, som etter `execute run`. |
+
+Serveren leser fortsatt kommandoen slik den ble registrert, så dette avgjør ikke hvem som kan kjøre den. Et tre ingen klient kan bruke, for eksempel et som går i ring eller har en parser som ikke finnes, utelates med en advarsel i loggen. Spilleren ser da argumentene kommandoen ble registrert med. Alle trærne til én spiller kan ha 8192 noder til sammen.
+
 ## Tillatelsesnoder {#permission-nodes}
 
 Sett `@permission("node")` på en tom struktur for å registrere noden ved innlasting. Strukturen får `node()` og `check(ctx, player)`, som kaller `permission_check`. En node er på 1 til 128 byte og består av små bokstaver, tall, `_` og `-` i deler skilt med punktum, for eksempel `homes.use` eller `homes.admin.reload`.
@@ -180,6 +257,7 @@ Svarene mellomlagres i hver region ut ticken, så det koster lite å sjekke samm
 | `command_run_console(line)` | Legger en kommando uten `/` i kø. Den kjøres som konsollen ved barrieren. Kommandoer fra en callback som gir feil, forkastes. Bes det om den i `"player_quit"`, kjøres den mens spilleren fortsatt er der, og det den gjør med spilleren, lagres. Global instans. Krever `console`, som lar pluginen kjøre alle kommandoer som finnes. Med `require-trusted-plugins=true` må derfor en operatør [gi rettigheten](capabilities-and-budgets.md#capabilities) eller klarere pluginen. | `bad_argument` for tom linje eller linjeskift i kommandoen. `budget_exceeded` når kallet har brukt opp bytebudsjettet for effekter. |
 | `command_add(spec)` | Registrerer en kommando etter at pluginen er lastet inn, med spesifikasjonen `command_register` tar imot. Spillerne har den innen neste tick. En callback som gir feil, registrerer ingen. Global instans. | Som `command_register`, og `budget_exceeded` ved mer enn 4096 kommandoer. |
 | `command_remove(command)` | Tar tilbake en kommando pluginen har registrert. Global instans. | `stale_handle` for en den ikke har. |
+| `argument_look(ask)` | Leser, foreslår, finner eller prøver [ett argument for seg selv](#one-argument-by-itself), slik serverens egne kommandoer gjør. Det endrer ingenting. Bare i serverkonteksten. | `bad_argument` for et spørsmål eller en type som ikke finnes, eller en `at` som ikke er i teksten. `stale_handle` for en entitet eller en verden som er borte. `budget_exceeded` for en tekst på over 32 767 UTF-16-enheter, eller en velger som plukker ut mer enn 65 536 entiteter. `wrong_phase` når serveren er midt i noe og ikke kan se seg rundt. `unsupported` for en native plugin som ber om `find` av en `game_profile`, siden Mojang kanskje må spørres. |
 | `command_names()` | Navnene på alle kommandoer, serverens egne og pluginenes, som en NBT-liste med strenger. En plugins kommando er også med etter navnerommet sitt, `<navnerom>:<navn>`. Region, global instans og nettverk. | `wrong_phase` under innlasting. |
 | `player_run_command(player, line)` | Legger en kommando uten `/` i kø. Den kjøres som spilleren ved barrieren, som om spilleren hadde skrevet den, men uten `"command_preprocess"`. Spilleren har tillatelsene fra da kommandoen ble bedt om, også om det samme kallet tar dem tilbake. Region eller global instans. Krever `player_admin`. | `bad_argument` for en tom linje eller en med linjeskift. `stale_handle` for en spiller som er borte. |
 | `command_run_now(from, line)` | Kjører en kommando før den returnerer, som konsollen, en entitet eller en kommandoblokk, og gir tilbake det som kom av den. Mens en kommando kjører, som i en håndterer for `@command` eller for en hendelse kommandoen utløste, går den i stedet inn i køen til den kommandoen, som i spillet, og kjører når kallet er over: Svaret har da `later` med `command`. Der det ikke går, for eksempel når en plugin lytter til noe kommandoen utløser, legges den i kø som over, og svaret har `later` med grunnen. En linje som ikke kan leses, kjøres ikke, og svaret har `fault` med hva som er galt med den. Bare i serverskopet. | Som `command_run_console`, og `stale_handle` når den som kjører den, er borte. |

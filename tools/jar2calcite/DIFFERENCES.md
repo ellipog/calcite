@@ -57,6 +57,14 @@ What a converted plugin gets that a running Paper 26.4.1 was recorded to do othe
 | `HttpClient.Builder` takes a proxy, an `Authenticator`, a `CookieHandler`, an `SSLContext`, `SSLParameters` and an address of its own to send from. | Each throws an `UnsupportedOperationException` that says what isn't done yet, and what works instead. `ProxySelector.getDefault()`, `NO_PROXY` and `SSLContext.getDefault()` are taken, as they ask for what a client does anyway. | The server's own client taking them, which sends every plugin's requests. |
 | `BodyPublishers.ofFile` and `ofInputStream` are read as the request is sent. | They're read as the publisher is made. | A request that waits for its body as well as for its answer. |
 
+## Arguments of commands
+
+From Paper's documentation, not recorded.
+
+| On Paper | In a converted plugin | What the same would take |
+| --- | --- | --- |
+| The message of `ArgumentTypes.signedMessage()` has the signature of the player's client, where it signs them. | It's always a message without one, as Paper gives for the console. | The argument shown to the client as Minecraft's `message`, so it signs it, and the signature handed on to the plugin. |
+
 ## Statistics for plugins' authors
 
 | On Paper | In a converted plugin | What the same would take |
