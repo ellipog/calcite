@@ -3204,6 +3204,18 @@ El nivel de operador de un jugador conectado es otro, sea cual sea la causa. El 
 | `old_level` | `i32` | no | El nivel que tenía, 0 si no tenía ninguno. |
 | `new_level` | `i32` | no | El nivel que tiene ahora, 0 si no tiene ninguno. |
 
+## player_arriving
+
+Un jugador que está entrando está a punto de recibir su primera lista de comandos. Ya está en línea, pero nadie más sabe todavía de él, y `player_join` llega después. Lo que un controlador diga con `player_set_permissions` cuenta para esa lista, que se envía una sola vez. También se dispara para un jugador que se conservó en un reinicio en caliente.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 216 | 1.26 | region | no | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | El jugador. |
+
 ## entity_act
 
 Una criatura, un jugador u otra entidad está a punto de hacer algo o acaba de empezar. `act` dice qué, y la guía de eventos los enumera todos con lo que significan los demás campos. Cancelar evita que ocurra.

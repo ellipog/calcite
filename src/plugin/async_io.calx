@@ -5,8 +5,8 @@
 /// whose certificate is always checked.
 ///
 /// - **Off the tick.** A driver started on first use waits on requests and sockets. File and SQL
-///   work, making resource packs (`plugin.packs`), TCP hostname lookups and WebSocket close
-///   handshakes run on separate threads, which wake it.
+///   work, making resource packs (`plugin.packs`), password hashes (`plugin.hashing`), TCP hostname
+///   lookups and WebSocket close handshakes run on separate threads, which wake it.
 /// - **Starting.** The global phase starts an operation at once. A region's tick queues it in its
 ///   `IoQueue`, with a handle the queue makes from the region's ID, and the barrier starts each
 ///   region's in ascending region order, so handles and order don't depend on threads.
@@ -41,6 +41,7 @@ import plugin.abi_v1.{
 }
 import plugin.bundle.{device_name}
 import plugin.db_copy.{Copier, CopyAsk, CopyEnd, DATABASE, Wanted}
+import plugin.hashing.{HashAsk, HashQueue, read_ask}
 import plugin.local_sql.{Database, MAX_PARAMS, MAX_STATEMENT, asks_wal, use_wal}
 import plugin.manifest.{id_problem}
 import plugin.packs.{MAX_PACK, Pack, PackTable, make_pack, named, plain_file_name, published, read_published, valid_pack_name}
@@ -656,6 +657,7 @@ enum Command {
     Work(u64, Job)
     // To make a pack, on a thread of its own, with where its copy goes.
     MakePack(u64, Job, String)
+    Hash(u64, HashAsk)
     Discard(List<String>)
     PauseWorkerForTest(Receiver<bool>)
     FenceWorkerForTest(Sender<bool>)
@@ -898,6 +900,23 @@ impl Task for Lookup {
     }
 }
 
+// The thread of one password hash.
+struct HashWorker {
+    handle: u64
+    ask: HashAsk
+    stops: Receiver<bool>
+    back: Line<(u64, List<u8>)>
+}
+
+impl Task for HashWorker {
+    fn run(own self) {
+        thread_name("Plugin hash")
+        var me = self
+        let bytes = me.ask.work(mut me.stops)
+        me.back.send((me.handle, bytes))
+    }
+}
+
 // The driver's state.
 struct DriverState {
     live: SortedMap<u64, Live>
@@ -928,6 +947,9 @@ struct DriverState {
     pack_files: Map<u64, String> = Map<u64, String>()
     job_results: Receiver<(u64, List<u8>)>
     jobs_out: usize
+    hashes: HashQueue = HashQueue {}
+    hash_threads: Map<u64, Thread> = Map<u64, Thread>()
+    hash_results: Receiver<(u64, List<u8>)>
     wanted: Set<u64> = Set<u64>()
     // The operations whose plugins are called between two ticks (D2960), what tells the server's loop that
     // something came of one, and whether that's been told since the results were last handed over.
@@ -942,7 +964,7 @@ impl Task for Driver {
     fn run(own self) {
         thread_name("Plugin IO")
         var me = self
-        var s = DriverState { live: SortedMap<u64, Live>(), resolved: Receiver<(u64, Ip?)>(), closing: Map<u64, Thread>(), closed: Receiver<u64>(), net: me.net, waker: me.waker, conns: Map<u32, u64>(), done: [], jobs: none, job_results: Receiver<(u64, List<u8>)>(), jobs_out: 0, trust: me.trust.copy() }
+        var s = DriverState { live: SortedMap<u64, Live>(), resolved: Receiver<(u64, Ip?)>(), closing: Map<u64, Thread>(), closed: Receiver<u64>(), net: me.net, waker: me.waker, conns: Map<u32, u64>(), done: [], jobs: none, job_results: Receiver<(u64, List<u8>)>(), jobs_out: 0, hash_results: Receiver<(u64, List<u8>)>(), trust: me.trust.copy() }
         loop {
             var next = me.commands.next()
             // How long to wait for the sockets, or a wake: not at all, some milliseconds, or -1 for
@@ -997,7 +1019,7 @@ impl Task for Driver {
 impl DriverState {
     // Whether nothing can come but a command.
     fn is_idle(self) -> bool {
-        return self.waiting == none and self.live.is_empty() and self.jobs_out == 0 and self.closing.is_empty() and self.lookups.is_empty() and not self.ports.is_busy()
+        return self.waiting == none and self.live.is_empty() and self.jobs_out == 0 and self.hashes.is_empty() and self.closing.is_empty() and self.lookups.is_empty() and not self.ports.is_busy()
     }
 
     // Whether something may come to the plugins' ports that it has to look for: each has sockets of its
@@ -1073,6 +1095,19 @@ impl DriverState {
         }
     }
 
+    // Starts the hashes that there's room for.
+    fn begin_hashes(mut self) {
+        while let (h, ask, stops) = self.hashes.next() {
+            let task = HashWorker { handle: h, ask: ask, stops: stops, back: Line { to: self.hash_results.sender(), waker: self.waker } }
+            self.hash_threads.insert(h, unsafe { Thread.spawn(task) })
+        }
+    }
+
+    fn end_hash(mut self, h: u64) {
+        self.hashes.finished(h)
+        if let thread = self.hash_threads.remove(h) { thread.join() }
+    }
+
     // Removes the copy of a pack nobody waits for any more, once it's made.
     fn drop_pack(mut self, h: u64) {
         if let file = self.pack_files.remove(h) { self.pack_job(Job.Discard([file]), false) }
@@ -1099,6 +1134,11 @@ impl DriverState {
                 self.wanted.insert(h)
                 self.pack_files.insert(h, file)
                 self.pack_job(job, true)
+            },
+            Command.Hash(h, ask) => {
+                self.wanted.insert(h)
+                self.hashes.add(h, ask)
+                self.begin_hashes()
             },
             Command.Discard(files) => self.pack_job(Job.Discard(files), false),
             Command.PauseWorkerForTest(resume) => self.job(Job.PauseForTest(resume), reports: false),
@@ -1127,6 +1167,7 @@ impl DriverState {
                 self.done.retain(|item| item.0 != h)
                 self.wanted.remove(h)
                 self.watched.remove(h)
+                self.hashes.cancel(h)
                 if not waiting { self.drop_pack(h) }
                 self.close(h)
             },
@@ -1347,6 +1388,11 @@ impl DriverState {
                 thread.join()
             }
         }
+        self.hashes.stop()
+        while not self.hash_threads.is_empty() {
+            let (h, _) = self.hash_results.wait() else break
+            self.end_hash(h)
+        }
         if let to = mut self.jobs { to.send(Job.StopCopies) }
         self.jobs = none
         self.pack_jobs = none
@@ -1391,6 +1437,12 @@ impl DriverState {
             }
             self.wanted.remove(h)
             self.jobs_out -= 1
+        }
+        while let (h, bytes) = self.hash_results.next() {
+            self.end_hash(h)
+            if self.wanted.contains(h) and not bytes.is_empty() { self.done.push((h, success(some(bytes)), true)) }
+            self.wanted.remove(h)
+            self.begin_hashes()
         }
         var came = List<Came>()
         self.ports.poll(mut came)
@@ -1788,6 +1840,7 @@ enum Ask {
     Http(u64, String, u32, HttpAsk)
     File(u64, String, u32, u32, String, List<u8>)
     Sql(u64, String, u32, String, List<Value>)
+    Hash(u64, String, u32, HashAsk)
     Socket(u64, String, u32, u32, String)
     Send(String, u64, List<u8>)
     Cancel(String, u64)
@@ -1803,6 +1856,7 @@ enum Submission {
     Http(HttpAsk)
     File(u32, String, List<u8>)
     Sql(String, List<Value>)
+    Hash(HashAsk)
     Socket(u32, String)
     // A port, and the operation of the version before that has it open, or 0.
     Port(ListenOn, u64)
@@ -1951,6 +2005,7 @@ impl IoQueue {
             Ask.Http(_, p, _, _) => p != plugin,
             Ask.File(_, p, _, _, _, _) => p != plugin,
             Ask.Sql(_, p, _, _, _) => p != plugin,
+            Ask.Hash(_, p, _, _) => p != plugin,
             Ask.Socket(_, p, _, _, _) => p != plugin,
             Ask.Send(p, _, _) => p != plugin,
             Ask.Cancel(p, _) => p != plugin,
@@ -2171,6 +2226,7 @@ impl AsyncIo {
                 self.ops[h].pack_file = file.copy()
                 self.tell(Command.MakePack(h, Job.Pack(h, source, root, data, file.copy(), cancel), file))
             },
+            Submission.Hash(ask) => self.tell(Command.Hash(h, ask)),
             Submission.Withdraw(_, _) => {},
         }
     }
@@ -2428,6 +2484,25 @@ impl AsyncIo {
         }
         let h = self.mint() else return (STATUS_DENIED, 0)
         self.start_sql(h, plugin, callback, statement, values)
+        return (STATUS_OK, h)
+    }
+
+    /// `async_hash`: as `http`, for a password's hash.
+    pub fn hash(mut self, queue: mut IoQueue?, plugin: String, nbt: List<u8>, callback: u32) -> (i32, u64) {
+        let ask = read_ask(nbt) else return (STATUS_BAD_ARGUMENT, 0)
+        let queued = match queue {
+            some(q) => q.queued_of(plugin),
+            none => 0,
+        }
+        if self.count_of(plugin) + queued >= MAX_IN_FLIGHT { return (STATUS_DENIED, 0) }
+        if let q = mut queue {
+            let h = self.reserve_handle(mut q) else return (STATUS_DENIED, 0)
+            q.note(plugin, h)
+            q.asks.push(Ask.Hash(h, plugin.copy(), callback, ask))
+            return (STATUS_OK, h)
+        }
+        let h = self.mint() else return (STATUS_DENIED, 0)
+        self.start_hash(h, plugin, callback, ask)
         return (STATUS_OK, h)
     }
 
@@ -2959,6 +3034,14 @@ impl AsyncIo {
                         self.start_sql(h, plugin, cb, sql, values)
                     }
                 },
+                Ask.Hash(h, plugin, cb, ask) => {
+                    if self.ops.contains(h) { continue }
+                    if self.count_of(plugin) >= MAX_IN_FLIGHT {
+                        self.fail_start(h, plugin, cb, false, String("too many operations in flight"))
+                    } else {
+                        self.start_hash(h, plugin, cb, ask)
+                    }
+                },
                 Ask.Socket(h, plugin, cb, k, address) => {
                     if self.ops.contains(h) {
                         continue
@@ -3023,6 +3106,11 @@ impl AsyncIo {
     fn start_sql(mut self, h: u64, plugin: String, callback: u32, statement: String, values: List<Value>) {
         self.add(h, plugin, callback, false)
         self.submit(h, Submission.Sql(statement.copy(), values.copy()))
+    }
+
+    fn start_hash(mut self, h: u64, plugin: String, callback: u32, ask: HashAsk) {
+        self.add(h, plugin, callback, false)
+        self.submit(h, Submission.Hash(ask.copy()))
     }
 
     fn start_pack(mut self, h: u64, plugin: String, callback: u32, name: String, file_name: String, source: u32, data: List<u8>) {

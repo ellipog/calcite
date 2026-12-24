@@ -239,3 +239,22 @@ int32_t calcite_v1_part_running(uint64_t ctx, const uint8_t* name_ptr, size_t na
 | `name` | `str` | 该部分的名称，最多 256 字节。一次调用最多可以命名 256 个部分。 |
 
 成功时返回 0。
+
+## guards_logins
+
+说明本插件会检查谁可以进入游戏（例如要求玩家输入密码的插件），或者不再检查。声明过这一点的插件因故障或自己声明而停止时，日志和管理员会得知登录不再受检查，或者还有哪个插件仍在检查。新版本在加载时会再次声明。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 655 | 1.26 | global, net, server, live | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_guards_logins(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, uint32_t on);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `name` | `str` | 由多个插件组成的插件在这些行中使用的名称，最多 256 字节。留空则使用插件的 ID。 |
+| `on` | `bool` | 是否检查。 |
+
+成功时返回 0。

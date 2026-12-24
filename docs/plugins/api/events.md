@@ -3204,6 +3204,18 @@ The operator level of a player who's online is another one, whatever changed it.
 | `old_level` | `i32` | no | The level they had, 0 for none. |
 | `new_level` | `i32` | no | The level they have now, 0 for none. |
 
+## player_arriving
+
+A joining player is about to be sent their first list of commands. They're online by now, but nobody else has heard of them yet, and `player_join` comes later. What a handler says with `player_set_permissions` counts for that list, which is sent once. It also comes for a player a hot restart kept.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 216 | 1.26 | region | no | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player. |
+
 ## entity_act
 
 A mob, a player or another entity is about to do something, or has just begun. `act` says what, and the events guide lists every act with what the other fields mean. Cancelling keeps it from happening.
