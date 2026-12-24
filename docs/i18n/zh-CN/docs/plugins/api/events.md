@@ -2540,3 +2540,32 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
 | `item` | `item` | 否 | 三叉戟。 |
 | `velocity` | `vec3` | 否 | 加到其运动上的量，单位为每 tick 方块数。 |
+
+## advancement_done
+
+玩家已完成一项进度并获得奖励，接下来会通知所有人。只给予配方的进度也会触发此事件。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 192 | 1.21 | region | 否 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
+| `advancement` | `str` | 否 | 进度 ID。 |
+| `message` | `text` | 是 | 通知所有人的内容。不通知任何人时省略。 可选。 |
+
+## advancement_criterion
+
+玩家达成了某项进度的一个条件，或该条件被撤销。取消会使其复原，且发生在该条件所完成的进度完成之前。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 193 | 1.21 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
+| `advancement` | `str` | 否 | 进度 ID。 |
+| `criterion` | `str` | 否 | 条件的名称。 |
+| `granted` | `bool` | 否 | 是否为达成。被撤销时为假。 |

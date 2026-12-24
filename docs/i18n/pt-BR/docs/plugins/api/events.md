@@ -2540,3 +2540,32 @@ Um jogador solta um tridente com Correnteza e está prestes a ser lançado. O cl
 | `player` | [`handle:player`](README.md#handles) | não | O jogador. |
 | `item` | `item` | não | O tridente. |
 | `velocity` | `vec3` | não | O que é somado ao movimento dele, em blocos por tick. |
+
+## advancement_done
+
+Um jogador concluiu um progresso e já recebeu as recompensas. Em seguida, todos são avisados. Progressos que só dão receitas também chegam aqui.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 192 | 1.21 | region | não | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador. |
+| `advancement` | `str` | não | O ID do progresso. |
+| `message` | `text` | sim | O que é dito a todos. Omitido se ninguém for avisado. Opcional. |
+
+## advancement_criterion
+
+Um jogador obteve um dos critérios de um progresso, ou o perdeu. Cancelar desfaz isso antes que o progresso que o critério concluiria seja concluído.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 193 | 1.21 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador. |
+| `advancement` | `str` | não | O ID do progresso. |
+| `criterion` | `str` | não | O nome do critério. |
+| `granted` | `bool` | não | Se o jogador o obteve. Falso quando é retirado. |

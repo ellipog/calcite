@@ -2540,3 +2540,32 @@ A player lets go of a trident with Riptide and is about to be thrown along. Thei
 | `player` | [`handle:player`](README.md#handles) | no | The player. |
 | `item` | `item` | no | The trident. |
 | `velocity` | `vec3` | no | What's added to their motion, in blocks a tick. |
+
+## advancement_done
+
+A player completed an advancement and has its rewards. Next, everyone is told. Advancements that only give recipes come here too.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 192 | 1.21 | region | no | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player. |
+| `advancement` | `str` | no | The advancement's ID. |
+| `message` | `text` | yes | What everyone is told. Left out if nobody is. Optional. |
+
+## advancement_criterion
+
+A player got one of the criteria of an advancement, or had it taken back. Cancelling undoes that, before the advancement it would complete is completed.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 193 | 1.21 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player. |
+| `advancement` | `str` | no | The advancement's ID. |
+| `criterion` | `str` | no | The criterion's name. |
+| `granted` | `bool` | no | Whether they got it. False when it's taken back. |

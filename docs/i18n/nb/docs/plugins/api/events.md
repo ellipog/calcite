@@ -2540,3 +2540,32 @@ En spiller slipper en trefork med Strømdrag og er i ferd med å bli kastet av g
 | `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
 | `item` | `item` | nei | Treforken. |
 | `velocity` | `vec3` | nei | Det som legges til bevegelsen, i blokker per tick. |
+
+## advancement_done
+
+En spiller har fullført en advancement og fått belønningene. Så får alle beskjed. Advancements som bare gir oppskrifter, kommer også hit.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 192 | 1.21 | region | nei | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
+| `advancement` | `str` | nei | ID-en til advancementen. |
+| `message` | `text` | ja | Det alle får beskjed om. Utelates hvis ingen får beskjed. Valgfritt. |
+
+## advancement_criterion
+
+En spiller fikk et av kriteriene i en advancement, eller mistet det igjen. Avbrytes hendelsen, gjøres det om, før advancementen kriteriet ville ha fullført, blir fullført.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 193 | 1.21 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
+| `advancement` | `str` | nei | ID-en til advancementen. |
+| `criterion` | `str` | nei | Navnet på kriteriet. |
+| `granted` | `bool` | nei | Om spilleren fikk det. Usann når det tas tilbake. |

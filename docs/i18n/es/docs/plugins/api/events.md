@@ -2540,3 +2540,32 @@ Un jugador suelta un tridente con Propulsión acuática y está a punto de salir
 | `player` | [`handle:player`](README.md#handles) | no | El jugador. |
 | `item` | `item` | no | El tridente. |
 | `velocity` | `vec3` | no | Lo que se suma a su movimiento, en bloques por tick. |
+
+## advancement_done
+
+Un jugador ha completado un progreso y ya tiene sus recompensas. A continuación se avisa a todos. Los progresos que solo dan recetas también llegan aquí.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 192 | 1.21 | region | no | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | El jugador. |
+| `advancement` | `str` | no | El ID del progreso. |
+| `message` | `text` | sí | Lo que se dice a todos. Se omite si no se avisa a nadie. Opcional. |
+
+## advancement_criterion
+
+Un jugador ha obtenido uno de los criterios de un progreso, o lo ha perdido. Si se cancela, se deshace antes de que se complete el progreso que ese criterio completaría.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 193 | 1.21 | region | sí | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | El jugador. |
+| `advancement` | `str` | no | El ID del progreso. |
+| `criterion` | `str` | no | El nombre del criterio. |
+| `granted` | `bool` | no | Si lo ha obtenido. Falso cuando se le quita. |

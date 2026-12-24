@@ -620,6 +620,8 @@ extern "C" {
 #define CALCITE_V1_EVENT_MOVE_FAILED 189u
 #define CALCITE_V1_EVENT_PLAYER_VELOCITY 190u
 #define CALCITE_V1_EVENT_PLAYER_RIPTIDE 191u
+#define CALCITE_V1_EVENT_ADVANCEMENT_DONE 192u
+#define CALCITE_V1_EVENT_ADVANCEMENT_CRITERION 193u
 
 #define CALCITE_V1_PROVIDER_WORLDGEN 0u
 #define CALCITE_V1_PROVIDER_WORLDGEN_OP_STAGE 0u
@@ -1687,7 +1689,11 @@ typedef struct CalciteHostV1 {
     int32_t (*server_data_version)(void* host, uint64_t ctx, int32_t* out);
     int32_t (*item_parse)(void* host, uint64_t ctx, const uint8_t* text_ptr, size_t text_len, uint8_t* out_ptr, size_t out_cap);
     int32_t (*command_names)(void* host, uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
-    void* reserved_318[7];
+    int32_t (*advancement_list)(void* host, uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*advancement_read)(void* host, uint64_t ctx, const uint8_t* id_ptr, size_t id_len, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*player_advancement_read)(void* host, uint64_t ctx, uint64_t player, const uint8_t* id_ptr, size_t id_len, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*player_advancement_change)(void* host, uint64_t ctx, uint64_t player, const uint8_t* id_ptr, size_t id_len, const uint8_t* criterion_ptr, size_t criterion_len, uint32_t grant, uint32_t* out);
+    void* reserved_322[3];
     int32_t (*menu_info)(void* host, uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
     int32_t (*inventory_find)(void* host, uint64_t ctx, const uint8_t* holder_ptr, size_t holder_len, uint64_t* out);
     int32_t (*inventory_read)(void* host, uint64_t ctx, uint64_t inventory, uint8_t* out_ptr, size_t out_cap);
@@ -3265,6 +3271,21 @@ CALCITE_V1_IMPORT("item_parse") int32_t calcite_v1_item_parse(uint64_t ctx, cons
  * after its namespace, as `shop:balance`. A command this call has added is among them. (ID 317)
  */
 CALCITE_V1_IMPORT("command_names") int32_t calcite_v1_command_names(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+/* Every advancement there is, those that only give recipes too. (ID 318) */
+CALCITE_V1_IMPORT("advancement_list") int32_t calcite_v1_advancement_list(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+/* What an advancement is: how it's shown, where it's in its tree and what it takes. `not_found` if
+ * there's none with this ID. (ID 319)
+ */
+CALCITE_V1_IMPORT("advancement_read") int32_t calcite_v1_advancement_read(uint64_t ctx, const uint8_t* id_ptr, size_t id_len, uint8_t* out_ptr, size_t out_cap);
+/* How far a player is with an advancement, after what this call has granted and revoked.
+ * `not_found` if there's none with this ID. (ID 320)
+ */
+CALCITE_V1_IMPORT("player_advancement_read") int32_t calcite_v1_player_advancement_read(uint64_t ctx, uint64_t player, const uint8_t* id_ptr, size_t id_len, uint8_t* out_ptr, size_t out_cap);
+/* Grants a player one criterion of an advancement, or takes it back. The last one an advancement
+ * needs completes it, with its rewards and message. `not_found` if there's no advancement with
+ * this ID. (ID 321)
+ */
+CALCITE_V1_IMPORT("player_advancement_change") int32_t calcite_v1_player_advancement_change(uint64_t ctx, uint64_t player, const uint8_t* id_ptr, size_t id_len, const uint8_t* criterion_ptr, size_t criterion_len, uint32_t grant, uint32_t* out);
 /* The menu a player has open, with what this call changed of it. Their own inventory is one too,
  * with the number 0. (ID 325)
  */

@@ -86,7 +86,7 @@ import plugin.abi_v1.{EVENT_PLAYER_ACTION, EVENT_PLAYER_CHANGE_WORLD, EVENT_PLAY
 import plugin.abi_v1.{EVENT_WEATHER_CHANGE}
 import plugin.abi_v1.{EVENT_COMMAND_PREPROCESS, EVENT_PLAYER_TELEPORT, TELEPORT_CAUSE_CHORUS_FRUIT, TELEPORT_CAUSE_COMMAND, TELEPORT_CAUSE_ENDER_PEARL, TELEPORT_CAUSE_PLUGIN, TELEPORT_CAUSE_PORTAL}
 import plugin.abi_v1.{EVENT_VIRTUAL_INTERACT, VIRTUAL_INTERACT_ACTION_ATTACK, VIRTUAL_INTERACT_ACTION_INTERACT}
-import plugin.abi_v1.{EVENT_BOOK_EDIT, EVENT_DEEP_SLEEP, EVENT_EGG_THROW, EVENT_ELYTRA_BOOST, EVENT_FALLING_BLOCK_LAND, EVENT_FLOWER_POT, EVENT_LECTERN_TAKE, EVENT_MOVE_FAILED, EVENT_PLAYER_GAME_MODE, EVENT_PLAYER_DIG_ABORT, EVENT_PLAYER_JUMP, EVENT_PLAYER_RIPTIDE, EVENT_PLAYER_VELOCITY, EVENT_SIGN_OPEN, EVENT_PLAYER_HIT_BLOCK, EVENT_PLAYER_RELEASE_ITEM, EVENT_PLAYER_STEP, EVENT_PLAYER_ITEM_WEAR, EVENT_PLAYER_SLOT_CHANGE, EVENT_PLAYER_SWING, EVENT_RESOURCE_PACK_STATUS, HAND_MAIN, RESOURCE_PACK_ACTION_ACCEPTED, RESOURCE_PACK_ACTION_DECLINED, RESOURCE_PACK_ACTION_DISCARDED, RESOURCE_PACK_ACTION_DOWNLOADED, RESOURCE_PACK_ACTION_FAILED_DOWNLOAD, RESOURCE_PACK_ACTION_FAILED_RELOAD, RESOURCE_PACK_ACTION_INVALID_URL, RESOURCE_PACK_ACTION_SUCCESSFULLY_LOADED}
+import plugin.abi_v1.{EVENT_ADVANCEMENT_CRITERION, EVENT_ADVANCEMENT_DONE, EVENT_BOOK_EDIT, EVENT_DEEP_SLEEP, EVENT_EGG_THROW, EVENT_ELYTRA_BOOST, EVENT_FALLING_BLOCK_LAND, EVENT_FLOWER_POT, EVENT_LECTERN_TAKE, EVENT_MOVE_FAILED, EVENT_PLAYER_GAME_MODE, EVENT_PLAYER_DIG_ABORT, EVENT_PLAYER_JUMP, EVENT_PLAYER_RIPTIDE, EVENT_PLAYER_VELOCITY, EVENT_SIGN_OPEN, EVENT_PLAYER_HIT_BLOCK, EVENT_PLAYER_RELEASE_ITEM, EVENT_PLAYER_STEP, EVENT_PLAYER_ITEM_WEAR, EVENT_PLAYER_SLOT_CHANGE, EVENT_PLAYER_SWING, EVENT_RESOURCE_PACK_STATUS, HAND_MAIN, RESOURCE_PACK_ACTION_ACCEPTED, RESOURCE_PACK_ACTION_DECLINED, RESOURCE_PACK_ACTION_DISCARDED, RESOURCE_PACK_ACTION_DOWNLOADED, RESOURCE_PACK_ACTION_FAILED_DOWNLOAD, RESOURCE_PACK_ACTION_FAILED_RELOAD, RESOURCE_PACK_ACTION_INVALID_URL, RESOURCE_PACK_ACTION_SUCCESSFULLY_LOADED}
 import plugin.loader.{AheadAsk, EventOutcome}
 import plugin.escape.{escaped as escape_log_text}
 import plugin.packs.{Pack as PublishedPack}
@@ -492,7 +492,7 @@ import world.raids.{RaidView, raid_at, LOSS, MAX_OMEN, ONGOING, PRE_RAID_TICKS, 
 import world.stopwatches.{Watch, stopwatches_id}
 import world.scoreboard.{ALLY_TAME, Allegiance, Change, Objective, Scoreboard, RULE_ALWAYS, RULE_OTHER_TEAMS, RULE_OWN_TEAM, ScoreSent, Team, collision_name, color_name, color_rgb, format_on_wire, read_only, saved_id as scoreboard_id, slot_name, slot_of, team_pushes, visibility_name}
 import world.random_ticks.{TickPlace, Viewer}
-import world.advancements.{Advancements, DisplayInfo, Listener, PlayerAdvancements, TimeOffsets, decode_conditions_nbt}
+import world.advancements.{Advancements, DisplayInfo, Listener, PlayerAdvancements, Progress, TimeOffsets, decode_conditions_nbt}
 import world.recipes.{RecipeBook, Recipes, Stonecutting, registered_stations}
 import world.sources.{hook_placed, lectern_page, plate_signal, take_lectern_book, turn_lectern_page}
 import world.spawners.{SpawnerPlayer, SpawnerView, Spawners, patrol_offset, trader_id}
@@ -2019,6 +2019,10 @@ struct HeldGrant {
     player: i32
     advancements: Shared<Advancements>
     at: usize
+    // The criterion plugins are to hear of first, where they do (CAL-2835), and whether it did finish the
+    // advancement.
+    criterion: String? = none
+    finished: bool = true
 }
 
 // Only Dropped.Item filters broken stacks, not spills or other item variants.
@@ -3736,6 +3740,31 @@ impl LentMenus for MenuReads {
         var network = unsafe { cell.as_ptr().cast<*Network>().read().to_box() }
         network.value.ensure_recipes()
         let seen = network.value.plugin_recipe_book(player)
+        unsafe { _ = network.into_ptr() }
+        return seen
+    }
+
+    fn advancements(self) -> Shared<Advancements>? {
+        let cell: [u64; 1] = [self.at]
+        var network = unsafe { cell.as_ptr().cast<*Network>().read().to_box() }
+        network.value.ensure_advancements()
+        let seen = network.value.world.advancements.copy()
+        unsafe { _ = network.into_ptr() }
+        return seen
+    }
+
+    fn advancement(self, at: usize) -> Tag? {
+        let cell: [u64; 1] = [self.at]
+        let network = unsafe { cell.as_ptr().cast<*Network>().read().to_box() }
+        let seen = if let a = network.value.world.advancements { some(advancement_tag(a.value, at, network.value.world.registries)) } else { none }
+        unsafe { _ = network.into_ptr() }
+        return seen
+    }
+
+    fn progress(self, player: u64, at: usize) -> Progress? {
+        let cell: [u64; 1] = [self.at]
+        let network = unsafe { cell.as_ptr().cast<*Network>().read().to_box() }
+        let seen = network.value.plugin_progress(player, at)
         unsafe { _ = network.into_ptr() }
         return seen
     }
@@ -42212,6 +42241,15 @@ impl Network {
         return some(con.player.recipe_book.ids(recipes.value))
     }
 
+    // How far the player `raw` is with the advancement `at` (CAL-2835), none for one who isn't here.
+    fn plugin_progress(self, raw: u64, at: usize) -> Progress? {
+        let slot = self.plugin_slot(raw) else return none
+        let a = self.world.advancements else return none
+        let held = self.connections[slot] else return none
+        let con = held.value else return none
+        return some(con.player.advancements.progress_now(a.value, at))
+    }
+
     // The menu the player `raw` has open, as plugins see it (CAL-2835), none for one who isn't here.
     fn plugin_menu(mut self, raw: u64) -> MenuView? {
         let slot = self.plugin_slot(raw) else return none
@@ -42569,6 +42607,7 @@ impl Network {
             MenuOp.Hold(who, _) => who,
             MenuOp.Cooldown(who, _, _) => who,
             MenuOp.Book(who, _, _) => who,
+            MenuOp.Advancement(who, _, _, _, _) => who,
             MenuOp.Sell(who, _, _) => who,
             MenuOp.Put(bag, at, stack) => {
                 self.put_in_bag(bag, usize.wrap(at), stack)
@@ -42632,6 +42671,13 @@ impl Network {
                     }
                 }
                 _ = if learn { self.add_recipes(mut con, which) } else { self.remove_recipes(mut con, which) }
+            },
+            MenuOp.Advancement(_, id, criterion, grant, _) => {
+                if let shared = self.world.advancements.copy() {
+                    if let at = shared.value.find(id) {
+                        _ = if grant { self.award(mut con, at, criterion) } else { self.revoke_criterion(mut con, shared.value, at, criterion) }
+                    }
+                }
             },
             MenuOp.Sell(_, offers, show) => {
                 if trades_with_plugin(con) {
@@ -52244,19 +52290,60 @@ impl Network {
         let a = self.world.advancements.copy() else return false
         let now = self.obtained_ms()
         let done = con.player.advancements.award(a.value, at, criterion, now)
-        if not done.finished {
+        let told = done.granted and self.dry == none and self.plugins_listen(EVENT_ADVANCEMENT_CRITERION)
+        if not told and not done.finished {
             return done.granted
         }
-        if self.grant_waits(con.player.dim, a.value, at) {
-            self.held_grants.push(HeldGrant { player: con.player.entity_id, advancements: a, at: at })
+        let held = HeldGrant { player: con.player.entity_id, advancements: a.copy(), at: at, criterion: if told { some(criterion.copy()) } else { none }, finished: done.finished }
+        if self.grant_waits(con.player.dim, a.value, at, told) {
+            self.held_grants.push(held)
             return true
         }
-        self.grant(mut con, a.value, at)
+        return self.grant_held(mut con, held)
+    }
+
+    // What a grant does, `grant`, once plugins have heard of the criterion that did it, where they do, and
+    // none of them undid that (CAL-2835). Whether it stands.
+    fn grant_held(mut self, con: mut Connection, g: HeldGrant) -> bool {
+        if let criterion = g.criterion {
+            if not self.criterion_stays(mut con, g.advancements.value, g.at, criterion, true, 0) { return false }
+        }
+        if g.finished { self.grant(mut con, g.advancements.value, g.at) }
         return true
     }
 
-    fn grant_waits(mut self, d: usize, a: Advancements, at: usize) -> bool {
-        let function = a.all[at].rewards.function != none
+    // Tells plugins the player got the criterion `criterion` of the advancement `at`, or had it taken back,
+    // `advancement_criterion` (CAL-2835). False where one undid that, and it's as it was, obtained at `was`.
+    fn criterion_stays(mut self, con: mut Connection, a: Advancements, at: usize, criterion: String, granted: bool, was: i64) -> bool {
+        var fields = JavaHashMap<String, Tag>()
+        fields.insert(String("advancement"), Tag.Str(a.all[at].id.copy()))
+        fields.insert(String("criterion"), Tag.Str(criterion.copy()))
+        fields.insert(String("granted"), Tag.Byte(if granted { 1 } else { 0 }))
+        let outcome = self.client_player_event(mut con, EVENT_ADVANCEMENT_CRITERION, fields)
+        if not outcome.cancelled { return true }
+        // The data packs may have been reloaded since, and the player's progress with them.
+        let shared = self.world.advancements.copy() else return true
+        let i = shared.value.find(a.all[at].id) else return true
+        if granted {
+            _ = con.player.advancements.revoke(shared.value, i, criterion)
+        } else {
+            _ = con.player.advancements.award(shared.value, i, criterion, was)
+        }
+        return false
+    }
+
+    // `PlayerAdvancements.revoke`, which plugins hear of and can undo (CAL-2835).
+    fn revoke_criterion(mut self, con: mut Connection, a: Advancements, at: usize, criterion: String) -> bool {
+        let was = if let when = con.player.advancements.progress_now(a, at).criteria.get(criterion) { when ?? 0 } else { 0i64 }
+        if not con.player.advancements.revoke(a, at, criterion) { return false }
+        if self.dry != none or not self.plugins_listen(EVENT_ADVANCEMENT_CRITERION) { return true }
+        return self.criterion_stays(mut con, a, at, criterion, false, was)
+    }
+
+    // `told` is whether plugins hear of the criterion first. They read the world, so it has to be whole for
+    // them as it does for a function (CAL-2835).
+    fn grant_waits(mut self, d: usize, a: Advancements, at: usize, told: bool) -> bool {
+        let function = a.all[at].rewards.function != none or told or (self.dry == none and self.plugins_listen(EVENT_ADVANCEMENT_DONE))
         if self.holding_grants or (self.catching_grant_chat and function) {
             return true
         }
@@ -52408,7 +52495,7 @@ impl Network {
         }
         self.held_grants = rest
         for g in mine {
-            self.grant(mut con, g.advancements.value, g.at)
+            _ = self.grant_held(mut con, g)
         }
     }
 
@@ -52427,17 +52514,19 @@ impl Network {
                 self.held_grants.push(g.copy())
                 continue
             }
-            self.grant(mut con, g.advancements.value, g.at)
+            _ = self.grant_held(mut con, g)
             self.put_conn(slot, con)
         }
     }
 
     // `PlayerAdvancements.award` of the advancement `at` the player's just done: its rewards,
     // `AdvancementRewards.grant`, then its announcement in chat, where it's announced and the game
-    // rule `show_advancement_messages` is on, `createAnnouncement` (CAL-164).
+    // rule `show_advancement_messages` is on, `createAnnouncement` (CAL-164), as plugins leave it,
+    // `advancement_done` (CAL-2835).
     fn grant(mut self, con: mut Connection, a: Advancements, at: usize) {
         self.clear_tick_followers()
         self.reward(mut con, a, at)
+        var said: Component? = none
         if let shown = a.all[at].display.copy() {
             if shown.announce and self.world.show_advancement_messages {
                 let frame = if shown.frame == 1 {
@@ -52449,17 +52538,25 @@ impl Network {
                 }
                 let name = advancement_name(shown, self.world.registries)
                 if let profile = con.profile.copy() {
-                    // Everyone's told, the player too, who's among them.
-                    let message = Component.translatable("chat.type.advancement.{frame}", [self.player_name(profile), name])
-                    self.broadcast_system(message.copy(), Look.Quiet)
-                    if self.catching_grant_chat {
-                        self.pending_grant_chat.push(message.copy())
-                    }
-                    if con.information.chat_visibility != ChatVisibility.Hidden {
-                        self.send(mut con, ClientboundSystemChat { content: message, overlay: false }, State.Play)
-                    }
+                    said = some(Component.translatable("chat.type.advancement.{frame}", [self.player_name(profile), name]))
                 }
             }
+        }
+        if self.dry == none and self.plugins_listen(EVENT_ADVANCEMENT_DONE) {
+            var fields = JavaHashMap<String, Tag>()
+            fields.insert(String("advancement"), Tag.Str(a.all[at].id.copy()))
+            if let m = said { fields.insert(String("message"), m.to_nbt()) }
+            let outcome = self.client_player_event(mut con, EVENT_ADVANCEMENT_DONE, fields)
+            said = event_message(outcome, said)
+        }
+        // Everyone's told, the player too, who's among them.
+        let message = said else return
+        self.broadcast_system(message.copy(), Look.Quiet)
+        if self.catching_grant_chat {
+            self.pending_grant_chat.push(message.copy())
+        }
+        if con.information.chat_visibility != ChatVisibility.Hidden {
+            self.send(mut con, ClientboundSystemChat { content: message, overlay: false }, State.Play)
         }
     }
 
@@ -143692,7 +143789,7 @@ impl Network {
                     continue
                 }
                 var con = self.take_conn(slot) else continue
-                let changed = if grant { self.award(mut con, at, c.copy()) } else { con.player.advancements.revoke(shared.value, at, c.copy()) }
+                let changed = if grant { self.award(mut con, at, c.copy()) } else { self.revoke_criterion(mut con, shared.value, at, c) }
                 self.put_conn(slot, con)
                 found.push((self.name_of(slot), if changed { 1 } else { 0 }))
             }
@@ -143733,7 +143830,7 @@ impl Network {
                     }
                 } else if con.player.advancements.started_any(shared.value, at) {
                     for c in con.player.advancements.criteria_where(shared.value, at, true) {
-                        _ = con.player.advancements.revoke(shared.value, at, c)
+                        _ = self.revoke_criterion(mut con, shared.value, at, c)
                     }
                     changed = true
                 }
@@ -173869,6 +173966,34 @@ fn advancement_holder_name(a: Advancements, i: usize, registries: Shared<Registr
         return advancement_name(shown, registries)
     }
     return Component.literal(a.all[i].id.copy())
+}
+
+// The advancement `i` as plugins read it, `advancement_read` (CAL-2835).
+fn advancement_tag(a: Advancements, i: usize, registries: Shared<Registries>?) -> Tag {
+    let one = a.all[i].copy()
+    var out = JavaHashMap<String, Tag>()
+    out.insert(String("id"), Tag.Str(one.id.copy()))
+    out.insert(String("name"), advancement_holder_name(a, i, registries).to_nbt())
+    out.insert(String("criteria"), Tag.List(one.criteria.map(|c| Tag.Str(c.name.copy()))))
+    out.insert(String("requirements"), Tag.List(one.requirements.map(|set| Tag.List(set.map(|n| Tag.Str(n.copy()))))))
+    if let p = one.parent { out.insert(String("parent"), Tag.Str(p.copy())) }
+    out.insert(String("root"), Tag.Str(a.all[a.root(i)].id.copy()))
+    out.insert(String("children"), Tag.List(a.children[i].map(|c| Tag.Str(a.all[c].id.copy()))))
+    if let shown = one.display {
+        var d = JavaHashMap<String, Tag>()
+        d.insert(String("title"), shown.title.copy())
+        d.insert(String("description"), shown.description.copy())
+        d.insert(String("icon"), shown.icon.copy())
+        d.insert(String("frame"), Tag.Str(String(if shown.frame == 1 { "challenge" } else if shown.frame == 2 { "goal" } else { "task" })))
+        if let b = shown.background { d.insert(String("background"), Tag.Str(b.copy())) }
+        d.insert(String("toast"), Tag.Byte(if shown.show_toast { 1 } else { 0 }))
+        d.insert(String("announce"), Tag.Byte(if shown.announce { 1 } else { 0 }))
+        d.insert(String("hidden"), Tag.Byte(if shown.hidden { 1 } else { 0 }))
+        d.insert(String("x"), Tag.Float(a.x[i]))
+        d.insert(String("y"), Tag.Float(a.y[i]))
+        out.insert(String("display"), Tag.Compound(d))
+    }
+    return Tag.Compound(out)
 }
 
 // The children of the advancement `i` added to `out`, each before its own, `addChildren`.

@@ -2540,3 +2540,32 @@ En spelare släpper en treudd med Strömdrag och är på väg att kastas iväg. 
 | `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
 | `item` | `item` | nej | Treudden. |
 | `velocity` | `vec3` | nej | Det som läggs till rörelsen, i block per tick. |
+
+## advancement_done
+
+En spelare har slutfört ett framsteg och fått belöningarna. Sedan får alla veta det. Framsteg som bara ger recept kommer också hit.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 192 | 1.21 | region | nej | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
+| `advancement` | `str` | nej | Framstegets id. |
+| `message` | `text` | ja | Det alla får veta. Utelämnas om ingen får veta något. Valfritt. |
+
+## advancement_criterion
+
+En spelare fick ett av kriterierna i ett framsteg, eller blev av med det. Avbryts händelsen görs det ogjort, innan framsteget som kriteriet skulle ha slutfört slutförs.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 193 | 1.21 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
+| `advancement` | `str` | nej | Framstegets id. |
+| `criterion` | `str` | nej | Kriteriets namn. |
+| `granted` | `bool` | nej | Om spelaren fick det. Falskt när det tas tillbaka. |
