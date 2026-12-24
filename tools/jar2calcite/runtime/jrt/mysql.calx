@@ -1,7 +1,7 @@
 module jrt.mysql
 
 import jrt.base.{NULL, Ref, Thrown}
-import jrt.classes.{MYSQL_BLOB, CJ_COMMUNICATIONS_EXCEPTION, MYSQL_COMMUNICATIONS_EXCEPTION, CONNECT_EXCEPTION, EOFEXCEPTION, IOEXCEPTION, MYSQL_CONNECTION, MYSQL_DRIVER, MYSQL_FACTS, MYSQL_SAVEPOINT, MYSQL_STATEMENT, MYSQL_TRUNCATION, MYSQL_PREPARED, PROPERTIES, MYSQL_INTERRUPTED, MYSQL_ROLLED_BACK, SOCKET_EXCEPTION, SOCKET_TIMEOUT_EXCEPTION, SQLEXCEPTION, SQLFEATURE_NOT_SUPPORTED_EXCEPTION, SQLINTEGRITY_CONSTRAINT_VIOLATION_EXCEPTION, SQLNON_TRANSIENT_CONNECTION_EXCEPTION, SQLSYNTAX_ERROR_EXCEPTION, UNKNOWN_HOST_EXCEPTION}
+import jrt.classes.{MYSQL_BLOB, MYSQL_CANCELLED, MYSQL_TIMEOUT, CJ_COMMUNICATIONS_EXCEPTION, MYSQL_COMMUNICATIONS_EXCEPTION, CONNECT_EXCEPTION, EOFEXCEPTION, IOEXCEPTION, MYSQL_CONNECTION, MYSQL_DRIVER, MYSQL_FACTS, MYSQL_SAVEPOINT, MYSQL_STATEMENT, MYSQL_TRUNCATION, MYSQL_PREPARED, PROPERTIES, MYSQL_INTERRUPTED, MYSQL_ROLLED_BACK, SOCKET_EXCEPTION, SOCKET_TIMEOUT_EXCEPTION, SQLEXCEPTION, SQLFEATURE_NOT_SUPPORTED_EXCEPTION, SQLINTEGRITY_CONSTRAINT_VIOLATION_EXCEPTION, SQLNON_TRANSIENT_CONNECTION_EXCEPTION, SQLSYNTAX_ERROR_EXCEPTION, UNKNOWN_HOST_EXCEPTION}
 import jrt.charsets.{new_byte_array}
 import jrt.data.{Data}
 import jrt.game.{plugin_of}
@@ -15,7 +15,7 @@ import jrt.properties
 import jrt.sql.{init_code_cause, sql_error}
 import jrt.throwable.{get_cause, init_both}
 import jrt.vm.{PLUGIN_LOGGER, Vm, Want}
-import jrt.waits.{OPEN_FRAME, TALK_FRAME, WAIT_FRAME}
+import jrt.waits.{OPEN_FRAME, STOP_FRAME, TALK_FRAME, WAIT_FRAME}
 
 // MySQL's driver, by the names of the one Paper has. That one is under the GPL, so it can't be translated
 // into a plugin, and this isn't made from it: it's written from MySQL's documentation of the protocol and
@@ -35,6 +35,8 @@ const WHY: usize = 3
 /// What the client says of itself and its types, or null, for `jrt.mysql_rest`.
 pub const CLIENT: usize = 4
 pub const TYPES: usize = 5
+/// The statement whose question the server answers now, or null.
+pub const RUNS: usize = 6
 // Its numbers: the socket's at the host, whether it's closed, whether each statement is a transaction of its
 // own, whether it only reads, how long it waits for an answer, how many savepoints it has made, when
 // something last went out and came in, whether something came that nobody has looked at yet, how long it waits
@@ -58,6 +60,13 @@ const SETS_UP: usize = 13
 const COMES_BACK: usize = 14
 const LEVEL: usize = 15
 const SERVER: usize = 16
+// When the time of the question it answers is up, or 0, and why the server was told to stop with it.
+const RUNS_UNTIL: usize = 17
+const STOPPED: usize = 18
+
+/// By the statement's own limit, or by `cancel`.
+const BY_LIMIT: i32 = 1
+pub const BY_CANCEL: i32 = 2
 
 /// What the server takes of a write at once.
 const MOST: usize = 1048576
@@ -385,7 +394,13 @@ fn take_zone(vm: mut Vm, c: Ref, r: Rows) ! Thrown {
 /// Asks the server `sql`, and gives its answers. The first that failed is thrown as an exception.
 //~ pausable
 pub fn ask(vm: mut Vm, c: Ref, sql: String) -> List<Answer> ! Thrown {
-    try answer(mut vm, c, Question.Statement(sql.copy()))
+    return try ask_for(mut vm, c, NULL, sql)
+}
+
+/// `ask` for a statement of the plugin's, which can have a limit and can be cancelled.
+//~ pausable
+pub fn ask_for(vm: mut Vm, c: Ref, s: Ref, sql: String) -> List<Answer> ! Thrown {
+    try answer(mut vm, c, s, Question.Statement(sql.copy()))
     let all = taken(mut vm, c)
     for a in all {
         if let Failed(f) = a {
@@ -398,8 +413,8 @@ pub fn ask(vm: mut Vm, c: Ref, sql: String) -> List<Answer> ! Thrown {
 /// Asks several statements at once, and gives how many rows each changed, or none where it failed, and
 /// the exception for the first that did.
 //~ pausable
-pub fn ask_all(vm: mut Vm, c: Ref, all: List<String>) -> (List<i64?>, List<Answer>, Ref) ! Thrown {
-    try answer(mut vm, c, Question.Several(all.copy()))
+pub fn ask_all(vm: mut Vm, c: Ref, s: Ref, all: List<String>) -> (List<i64?>, List<Answer>, Ref) ! Thrown {
+    try answer(mut vm, c, s, Question.Several(all.copy()))
     var why = NULL
     let (counts, failure) = counted(vm, c)
     if let f = failure {
@@ -432,7 +447,7 @@ const HAS_ASKED: i64 = 2
 // Asks, once whoever else asks has their answer: a connection has one thing under way at a time. One that was
 // lost is opened again first, if the settings want that.
 //~ pausable
-fn answer(vm: mut Vm, c: Ref, what: Question) ! Thrown {
+fn answer(vm: mut Vm, c: Ref, s: Ref, what: Question) ! Thrown {
     var stage = WAITS_TURN
     if let f = vm.back_to(TALK_FRAME) {
         stage = f.prims[0]
@@ -465,10 +480,75 @@ fn answer(vm: mut Vm, c: Ref, what: Question) ! Thrown {
                 }
             }
         }
+        let limit: i64 = if s == NULL { 0 } else { i64(vm.peek_i(s, QUERY_LIMIT)) }
+        let ends = if limit > 0 { vm.now_nanos() + limit * 1000000000 } else { 0 }
+        vm.put_r(c, RUNS, s)
+        vm.put_l(c, RUNS_UNTIL, ends)
     }
     if let err(e) = converse(mut vm, c) {
+        if e != Thrown.Waiting {
+            _ = is_over(mut vm, c)
+        }
         fail vm.leave(e, TALK_FRAME, [], [HAS_ASKED])
     }
+    let stopped = is_over(mut vm, c)
+    if stopped != 0 {
+        _ = taken(mut vm, c)
+        let words = vm.new_text(if stopped == BY_LIMIT { "Statement cancelled due to timeout or client request" } else { "Statement cancelled due to client request" })
+        let e = vm.new_object(if stopped == BY_LIMIT { MYSQL_TIMEOUT } else { MYSQL_CANCELLED })
+        init_code_cause(mut vm, e, words, NULL, 0, NULL)
+        fail Thrown.Ex(e)
+    }
+}
+
+// Nothing is under way any more. Gives why the server was told to stop with what was.
+fn is_over(vm: mut Vm, c: Ref) -> i32 {
+    let stopped = vm.peek_i(c, STOPPED)
+    vm.put_i(c, STOPPED, 0)
+    vm.put_l(c, RUNS_UNTIL, 0)
+    vm.put_r(c, RUNS, NULL)
+    return stopped
+}
+
+/// Has the server stop with a statement's question, which takes a connection of its own. Each statement of a batch
+/// has been sent by then, and only the one it's at ends.
+//~ pausable
+pub fn stop_asking(vm: mut Vm, c: Ref, s: Ref, why: i32) ! Thrown {
+    var other = NULL
+    if let f = vm.back_to(STOP_FRAME) {
+        other = f.refs[0]
+    }
+    if other == NULL {
+        let (url, info) = (vm.peek_r(c, ADDRESS), vm.peek_r(c, INFO))
+        match connect(mut vm, NULL, url, info) {
+            ok(made) => other = made,
+            err(e) => fail vm.leave(e, STOP_FRAME, [NULL], []),
+        }
+        // Meanwhile it may have ended on its own, and another one be under way.
+        if vm.peek_r(c, RUNS) != s {
+            hang_up(mut vm, other)
+            return
+        }
+        vm.put_i(c, STOPPED, why)
+    }
+    let sql = "KILL QUERY {number_of(vm, c)}"
+    if let err(e) = ask(mut vm, other, sql) {
+        if e != Thrown.Waiting {
+            hang_up(mut vm, other)
+        }
+        fail vm.leave(e, STOP_FRAME, [other], [])
+    }
+    hang_up(mut vm, other)
+}
+
+// The server's number for it.
+fn number_of(vm: Vm, c: Ref) -> u32 {
+    if let MySql(b) = vm.objects[c.page()].value[c.slot()].data {
+        if let Line(t) = b.value {
+            return t.id
+        }
+    }
+    return 0
 }
 
 fn is_idle(vm: mut Vm, c: Ref, _n: i64) -> bool {
@@ -562,6 +642,9 @@ fn converse(vm: mut Vm, c: Ref) ! Thrown {
     // What came during a wait is in the `Talk` by now and may be all there was to wait for, so a
     // thread that goes on ends its wait before it looks at that.
     var goes_on = vm.goes_into(WAIT_FRAME)
+    if vm.goes_into(STOP_FRAME) {
+        try stop_in_time(mut vm, c)
+    }
     loop {
         if not goes_on {
             // One that was cut off here said goodbye to the server instead of what it was at.
@@ -583,8 +666,14 @@ fn converse(vm: mut Vm, c: Ref) ! Thrown {
         goes_on = false
         let is_there = vm.peek_i(c, IS_THERE) != 0
         let limit = vm.peek_l(c, if is_there { LIMIT } else { OPEN_LIMIT })
-        let ends = until(mut vm, if limit > 0 { limit * 1000000 } else { NEVER })
+        let runs_until = vm.peek_l(c, RUNS_UNTIL)
+        let left = if runs_until != 0 { (runs_until - vm.now_nanos()).max(0) } else { NEVER }
+        let ends = until(mut vm, left.min(if limit > 0 { limit * 1000000 } else { NEVER }))
         if not try pause(mut vm, Want { what: "a database's answer", check: has_news, on: c, until: ends, outside: true, breaks: false }) {
+            if runs_until != 0 and runs_until <= vm.now_nanos() {
+                try stop_in_time(mut vm, c)
+                continue
+            }
             if ends > vm.now_nanos() {
                 fail lost(mut vm, c, IOEXCEPTION, "Calcite can't wait any longer for the database here, since the whole server stands still meanwhile. A scheduled task or another thread can")
             }
@@ -597,6 +686,16 @@ fn converse(vm: mut Vm, c: Ref) ! Thrown {
         gone(mut vm, c)
         fail sql_error(mut vm, SQLNON_TRANSIENT_CONNECTION_EXCEPTION, why, NOT_MADE)
     }
+}
+
+// The time of what it's asked is up. If the server can't be told, it's waited for all the same.
+//~ pausable
+fn stop_in_time(vm: mut Vm, c: Ref) ! Thrown {
+    let s = vm.peek_r(c, RUNS)
+    if let err(e) = stop_asking(mut vm, c, s, BY_LIMIT) {
+        _ = try vm.landed(e)
+    }
+    vm.put_l(c, RUNS_UNTIL, 0)
 }
 
 fn trouble(vm: Vm, c: Ref) -> String {
@@ -761,6 +860,8 @@ pub fn statement_held(vm: mut Vm, this: Ref, kind: i32, changes: i32, _holds: i3
     return try statement_of(mut vm, this, kind, changes)
 }
 
+/// `Statement`'s number for how many seconds a question of its may take, or 0.
+pub const QUERY_LIMIT: usize = 2
 /// `Statement`'s number for whether its results go back too, which `jrt.mysql_results` reads.
 pub const KIND: usize = 5
 const FORWARD_ONLY: i32 = 1003
@@ -923,7 +1024,7 @@ pub fn is_valid(vm: mut Vm, this: Ref, seconds: i32) -> bool ! Thrown {
         vm.put_l(this, LIMIT, i64(seconds) * 1000)
     }
     var why: Thrown? = none
-    if let err(e) = answer(mut vm, this, Question.Ping) {
+    if let err(e) = answer(mut vm, this, NULL, Question.Ping) {
         why = some(e)
     }
     vm.put_l(this, LIMIT, limit)
@@ -973,7 +1074,7 @@ pub fn set_catalog(vm: mut Vm, this: Ref, name: Ref) ! Thrown {
         fail sql_error(mut vm, SQLEXCEPTION, "Catalog can not be null", WRONG_USE)
     }
     let text = try vm.text(name)
-    try answer(mut vm, this, Question.Database(text))
+    try answer(mut vm, this, NULL, Question.Database(text))
     for a in taken(mut vm, this) {
         if let Failed(f) = a {
             fail refused(mut vm, f)

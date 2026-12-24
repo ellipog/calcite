@@ -6,7 +6,7 @@ import jrt.charsets.{byte_array, text_of_units}
 import jrt.classes.{BATCH_UPDATE_EXCEPTION, BIG_DECIMAL, BIG_INTEGER, MYSQL_BLOB, BOOLEAN, BYTE, BYTE_ARRAY, CALENDAR, CHARACTER, DATE as UTIL_DATE, DOUBLE, FLOAT, INSTANT, INTEGER, INT_ARRAY, LOCAL_DATE, LOCAL_DATE_TIME, LOCAL_TIME, LONG, MYSQL_CLOB, MYSQL_COLUMNS, MYSQL_NCLOB, MYSQL_PARAMETERS, MYSQL_ROWS, OFFSET_DATE_TIME, SERIAL_BLOB, SERIAL_CLOB, SHORT, SQLEXCEPTION, SQL_DATE, STRING, TIME, TIMESTAMP, ZONED_DATE_TIME}
 import jrt.data.{Data}
 import jrt.moments.{to_instant}
-import jrt.mysql.{CHANGES_ROWS, KIND, WANTS_KEYS, ask, ask_all, has_plain_backslashes, ways_for}
+import jrt.mysql.{BY_CANCEL, CHANGES_ROWS, KIND, QUERY_LIMIT, RUNS, WANTS_KEYS, ask_all, ask_for, has_plain_backslashes, stop_asking, ways_for}
 import jrt.mysql_parts.{Found, Part, changes_too, first_word, gives_no_rows, gives_rows, joined_rows, keys_given, made, quoted, quoted_bytes}
 import jrt.mysql_rows.{CAN_CHANGE, close as close_rows, new_rows}
 import jrt.mysql_talk.{Answer, LONG_LONG}
@@ -17,6 +17,7 @@ import jrt.sql.{batch_init_code_cause, get_code, get_state, sql_error}
 import jrt.streams_io.{drain, read_text}
 import jrt.throwable.{get_message}
 import jrt.vm.{Vm}
+import jrt.waits.{STOP_FRAME}
 
 // MySQL's `Statement` and `PreparedStatement`, of `jrt.mysql`. What a prepared one is given is written
 // into its text, as SQL has it, and the server gets the whole statement.
@@ -28,7 +29,7 @@ const RESULT: usize = 1
 // with its result, then `KIND` and `WANTS_KEYS`, whether it was asked anything, and how many IDs came.
 const IS_CLOSED: usize = 0
 const MOST_ROWS: usize = 1
-const QUERY_LIMIT: usize = 2
+
 const FETCH_SIZE: usize = 3
 const CLOSES: usize = 4
 const IS_POOLED: usize = 7
@@ -72,7 +73,7 @@ fn current(vm: Vm, s: Ref) -> Answer? {
 fn run(vm: mut Vm, s: Ref, sql: String) -> bool ! Thrown {
     let c = try is_usable(mut vm, s)
     try drop_result(mut vm, s)
-    let answers = try ask(mut vm, c, sql)
+    let answers = try ask_for(mut vm, c, s, sql)
     let changed_too = vm.peek_i(s, WANTS_KEYS) != 0 and changes_too(sql)
     hold(mut vm, s, answers, changed_too)
     return open_result(mut vm, s)
@@ -304,7 +305,17 @@ pub fn get_most(vm: Vm, this: Ref) -> i32 ! Thrown {
     return try vm.get_i(this, MOST_ROWS)
 }
 
-/// The server's own limits hold for how long a statement takes: this is only kept.
+/// Has the server stop with what the statement asks on another thread. One that asks nothing stays as it is.
+//@ com/mysql/cj/jdbc/StatementImpl.cancel()V
+//~ pausable
+pub fn cancel(vm: mut Vm, this: Ref) ! Thrown {
+    try vm.not_null(this)
+    let c = vm.peek_r(this, CONNECTION)
+    if vm.goes_into(STOP_FRAME) or (vm.peek_i(this, IS_CLOSED) == 0 and vm.peek_r(c, RUNS) == this) {
+        try stop_asking(mut vm, c, this, BY_CANCEL)
+    }
+}
+
 //@ com/mysql/cj/jdbc/StatementImpl.setQueryTimeout(I)V
 pub fn set_query_limit(vm: mut Vm, this: Ref, seconds: i32) ! Thrown {
     try set_number(mut vm, this, QUERY_LIMIT, seconds, "setQueryTimeout")
@@ -453,7 +464,7 @@ pub fn run_batch(vm: mut Vm, this: Ref) -> Ref ! Thrown {
     if not rows.is_empty() {
         all = rows.map(|r| r.0.copy())
     }
-    let (each, answers, why) = try ask_all(mut vm, c, all)
+    let (each, answers, why) = try ask_all(mut vm, c, this, all)
     var counts = each.copy()
     if not rows.is_empty() {
         counts.clear()
