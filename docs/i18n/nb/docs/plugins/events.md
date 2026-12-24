@@ -584,6 +584,7 @@ Sett `duration` etter spillets skalering til et positivt antall tick eller `-1` 
 | `"furnace_smelt"` | ja | `world`, `pos`, `item`, `result`*, `recipe` |
 | `"furnace_extract"` | nei | `player`, `world`, `pos`, `recipe`, `item`, `amount`, `xp`* |
 | `"brew_fuel"` | ja | `world`, `pos`, `item`, `power`*, `consume`* |
+| `"brew_mix"` | nei | `world`, `pos`, `mix`, `ingredient`, `item`, `takes`* |
 | `"block_physics"` | ja | `world`, `pos`, `state`, `source` |
 | `"block_ignite"` | ja | `world`, `pos`, `state`*, `was`, `cause`, `source`, `actor`?, `from`? |
 | `"block_burn"` | ja | `world`, `pos`, `was`, `cause`, `source`, `actor`?, `from`? |

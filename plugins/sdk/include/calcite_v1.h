@@ -34,7 +34,7 @@ extern "C" {
 #define CALCITE_V1_ABI_MAJOR 1u
 #define CALCITE_V1_ABI_MINOR 21u
 #define CALCITE_V1_ABI_VERSION 0x10015u
-#define CALCITE_V1_FN_COUNT 423u
+#define CALCITE_V1_FN_COUNT 503u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -657,6 +657,7 @@ extern "C" {
 #define CALCITE_V1_EVENT_CONTAINER_CLOSING 200u
 #define CALCITE_V1_EVENT_PLAYER_JOIN_PLACE 240u
 #define CALCITE_V1_EVENT_LOGIN_PROFILE 241u
+#define CALCITE_V1_EVENT_BREW_MIX 300u
 
 #define CALCITE_V1_PROVIDER_WORLDGEN 0u
 #define CALCITE_V1_PROVIDER_WORLDGEN_OP_STAGE 0u
@@ -1809,6 +1810,10 @@ typedef struct CalciteHostV1 {
     int32_t (*item_to_packet)(void* host, uint64_t ctx, const uint8_t* item_ptr, size_t item_len, uint8_t* out_ptr, size_t out_cap);
     int32_t (*item_from_packet)(void* host, uint64_t ctx, const uint8_t* data_ptr, size_t data_len, uint8_t* out_ptr, size_t out_cap);
     int32_t (*menu_leave)(void* host, uint64_t ctx, uint64_t player);
+    void* reserved_423[77];
+    int32_t (*brew_mix_add)(void* host, uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* mix_ptr, size_t mix_len);
+    int32_t (*brew_mix_remove)(void* host, uint64_t ctx, const uint8_t* name_ptr, size_t name_len);
+    int32_t (*brew_mix_reset)(void* host, uint64_t ctx);
 } CalciteHostV1;
 
 /* The host's ABI version. A plugin built against a later minor version checks features before
@@ -3650,6 +3655,16 @@ CALCITE_V1_IMPORT("item_from_packet") int32_t calcite_v1_item_from_packet(uint64
  * is, or until `menu_close`. (ID 422)
  */
 CALCITE_V1_IMPORT("menu_leave") int32_t calcite_v1_menu_leave(uint64_t ctx, uint64_t player);
+/* Adds a mix for brewing stands while the server runs. It uses one of the ingredient and turns
+ * each bottle it takes into the result. Mixes come before recipes, in the order they were added,
+ * and aren't in the list of recipes. It's there until a restart, `brew_mix_remove` or a reload of
+ * plugins. `conflict` if there's a mix with its ID, and `bad_argument` if it isn't a mix. (ID 500)
+ */
+CALCITE_V1_IMPORT("brew_mix_add") int32_t calcite_v1_brew_mix_add(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* mix_ptr, size_t mix_len);
+/* Takes a mix away again. `not_found` if there's no such mix. (ID 501) */
+CALCITE_V1_IMPORT("brew_mix_remove") int32_t calcite_v1_brew_mix_remove(uint64_t ctx, const uint8_t* name_ptr, size_t name_len);
+/* Takes away every mix plugins added. (ID 502) */
+CALCITE_V1_IMPORT("brew_mix_reset") int32_t calcite_v1_brew_mix_reset(uint64_t ctx);
 
 /* Read before anything else. A plugin whose major version differs from the host's is refused with
  * a clear message (D35). Returns The ABI version the plugin was built against, as `major << 16 |

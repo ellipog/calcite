@@ -11,7 +11,7 @@ import registry.components.{ItemCodecs}
 import registry.codecs.{field}
 import registry.registries.{Registries, builtin_registries}
 import resources.identifier.{Identifier}
-import world.recipes.{EXACT, Recipes}
+import world.recipes.{EXACT, GivenMix, Recipes}
 import world.strict_stack.{strict_error}
 
 /// What a call did to the recipes, for the server to do after it.
@@ -22,6 +22,10 @@ pub enum RecipeOp {
     Clear
     /// As the packs have them again.
     Reset
+    /// A mix for brewing stands, the mix of this whole ID taken away, and all of them.
+    AddMix(GivenMix)
+    RemoveMix(String)
+    ResetMixes
 }
 
 /// What plugins changed of the recipes since the packs were last read.
@@ -30,9 +34,12 @@ pub struct LiveRecipes {
     pub added: List<(Identifier, List<u8>)> = []
     /// The packs' and declared ones they took away, by their whole IDs.
     pub gone: Set<String> = Set<String>()
+    /// Their mixes for brewing stands, in the order they came.
+    pub mixes: List<GivenMix> = []
 }
 
 impl LiveRecipes {
+    /// Whether the recipes are the packs' and the declared ones, whatever mixes there are.
     pub fn is_empty(self) -> bool {
         return self.added.is_empty() and self.gone.is_empty()
     }
@@ -69,8 +76,25 @@ impl LiveRecipes {
                 self.added.clear()
                 self.gone.clear()
             },
+            RecipeOp.AddMix(mix) => {
+                if self.mix_place(mix.id.to_string()) != none { return false }
+                self.mixes.push(mix.copy())
+            },
+            RecipeOp.RemoveMix(name) => {
+                let at = self.mix_place(name) else return false
+                _ = self.mixes.remove(at)
+            },
+            RecipeOp.ResetMixes => {
+                if self.mixes.is_empty() { return false }
+                self.mixes.clear()
+            },
         }
         return true
+    }
+
+    /// Where the mix `name` is among them.
+    pub fn mix_place(self, name: String) -> usize? {
+        return self.mixes.position(|m| m.id.to_string() == name)
     }
 }
 
@@ -85,6 +109,24 @@ pub fn names_after(now: Recipes, ops: List<RecipeOp>) -> List<String> {
     }
     for (id, _) in changed.added { out.push(id.to_string()) }
     return out
+}
+
+/// Whether there's a mix `name`, as the calls `ops` left those of `now`.
+pub fn has_mix(now: Recipes, ops: List<RecipeOp>, name: String) -> bool {
+    var there = now.mixes.any(|m| m.recipe.id == name)
+    for op in ops {
+        match op {
+            RecipeOp.AddMix(mix) => {
+                if mix.id.to_string() == name { there = true }
+            },
+            RecipeOp.RemoveMix(gone) => {
+                if gone == name { there = false }
+            },
+            RecipeOp.ResetMixes => there = false,
+            _ => {},
+        }
+    }
+    return there
 }
 
 /// What `ops` changed of the table `now`.
@@ -117,6 +159,29 @@ pub fn read_live(reader: RecipeReader, recipe: Tag, items: ItemCodecs) -> List<u
     var bytes = List<u8>()
     if let err(_) = read.write_any(mut bytes) { return none }
     return some(bytes)
+}
+
+/// What a mix's `input` or `ingredient` is where its plugin says of each stack whether it takes it.
+pub const ASKS: str = "calcite:asks"
+
+/// A mix for brewing stands as a plugin gives it: an `input` for the bottles and an `ingredient`,
+/// each as `read_live` takes an ingredient or `ASKS`, and the whole stack each bottle becomes,
+/// `result`. None where it's no mix.
+pub fn read_mix(reader: RecipeReader, id: Identifier, mix: Tag, items: ItemCodecs) -> GivenMix? {
+    let (input, ingredient) = (field(mix, "input"), field(mix, "ingredient"))
+    let asks = Tag.Str(String(ASKS))
+    // The items don't matter where the plugin is asked.
+    let any = Tag.Str(String("minecraft:potion"))
+    var recipe = JavaHashMap<String, Tag>()
+    recipe.insert(String("type"), Tag.Str(String("minecraft:brewing")))
+    for (name, given) in [("input", input.copy()), ("reagent", ingredient.copy())] {
+        var place = JavaHashMap<String, Tag>()
+        place.insert(String("item"), if given == asks { any.copy() } else { given.copy() })
+        recipe.insert(String(name), Tag.Compound(place))
+    }
+    recipe.insert(String("output"), field(mix, "result"))
+    let data = read_live(reader, Tag.Compound(recipe), items) else return none
+    return some(GivenMix { id: id.copy(), data: data, asks_input: input == asks, asks_reagent: ingredient == asks })
 }
 
 // What stands for `value` in the JSON the codec reads. What it can't read as it is, whole stacks,

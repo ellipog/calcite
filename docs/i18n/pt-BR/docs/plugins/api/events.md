@@ -3128,3 +3128,20 @@ Já se sabe quem é um cliente, pelo servidor de sessões, pelo provedor de aute
 | `uuid` | `str` | sim | O UUID como texto. Só um plugin com `auth` pode alterá-lo. |
 | `properties` | `list:nbt` | sim | O que o servidor de sessões diz dele, uma lista de compostos com `name`, `value` e, se assinada, `signature`. A skin está na chamada `textures`. |
 | `reason` | `text` | sim | Por que é recusado, se cancelado. |
+
+## brew_mix
+
+Pergunta sobre uma pilha em um suporte de poções, para uma mistura que `brew_mix_add` recebeu com `calcite:asks`. Uma resposta vale por um segundo para esse tipo de pilha nesse suporte.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 300 | 1.21 | region | não | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | não | O mundo. |
+| `pos` | `block_pos` | não | O suporte de poções. |
+| `mix` | `str` | não | O ID da mistura. Não responda pelas de outros plugins. |
+| `ingredient` | `bool` | não | Se está no espaço do ingrediente, e não em um das garrafas. |
+| `item` | `item` | não | A pilha. |
+| `takes` | `bool` | sim | Se a mistura a aceita. Começa como falso. |

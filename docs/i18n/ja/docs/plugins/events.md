@@ -584,6 +584,7 @@ API 1.4 では画面を開き直さずにボタンを更新できます。`event
 | `"furnace_smelt"` | はい | `world`, `pos`, `item`, `result`*, `recipe` |
 | `"furnace_extract"` | いいえ | `player`, `world`, `pos`, `recipe`, `item`, `amount`, `xp`* |
 | `"brew_fuel"` | はい | `world`, `pos`, `item`, `power`*, `consume`* |
+| `"brew_mix"` | いいえ | `world`, `pos`, `mix`, `ingredient`, `item`, `takes`* |
 | `"block_physics"` | はい | `world`, `pos`, `state`, `source` |
 | `"block_ignite"` | はい | `world`, `pos`, `state`*, `was`, `cause`, `source`, `actor`?, `from`? |
 | `"block_burn"` | はい | `world`, `pos`, `was`, `cause`, `source`, `actor`?, `from`? |
