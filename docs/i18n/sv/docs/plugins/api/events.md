@@ -172,6 +172,7 @@ En spelare återuppstår.
 | `kind` | `str` | nej | Vad de kommer tillbaka vid: `bed`, `anchor`, `forced` för en plats som ett kommando eller en plugin gav dem, eller `world`. Sedan 1.25. |
 | `missing` | `bool` | nej | Om deras säng eller ankare är borta. Sedan 1.25. |
 | `ends` | `bool` | nej | Om de kommer från eftertexterna i End och inte från döden. Sedan 1.25. |
+| `asked` | `bool` | nej | Om det är ett plugin som låter spelaren återuppstå, och inte klienten. Sedan 1.25. |
 
 ## player_chat
 
