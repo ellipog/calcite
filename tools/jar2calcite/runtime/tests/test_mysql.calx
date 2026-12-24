@@ -11,15 +11,15 @@ import jrt.jobs.{run_due}
 import jrt.mysql
 import jrt.mysql_asks as asks
 import jrt.mysql_facts as facts
-import jrt.mysql_parts.{first_word, quoted, split}
+import jrt.mysql_parts.{changes_too, first_word, keys_given, quoted, split}
 import jrt.mysql_rows as rows
-import jrt.mysql_talk.{BLOB, DATE, DATE_TIME, DECIMAL, DOUBLE, LONG, LONG_LONG, TIME, TIMESTAMP as STAMP, TINY, VAR_STRING, YEAR}
+import jrt.mysql_talk.{BLOB, DATE, DATE_TIME, DECIMAL, DOUBLE, LONG, LONG_LONG, Outcome, TIME, TIMESTAMP as STAMP, TINY, VAR_STRING, YEAR}
 import jrt.object.{box_int, text_of}
 import jrt.old_dates.{stamp_of_text}
 import jrt.outside.{SocketNews}
 import jrt.properties
 import jrt.sql.{get_code, get_counts, get_state}
-import jrt.threads.{thread_init_both, thread_run, thread_start}
+import jrt.threads.{thread_init_both, thread_run, thread_sleep, thread_start}
 import jrt.throwable.{get_cause}
 import jrt.vm.{MESSAGE, Vm}
 import std.bytes.{put_u32_le, u32_le}
@@ -32,7 +32,7 @@ fn main() {
     vm.hooks.run = job
     vm.pausable = vm.hooks
     let world = vm.new_object(PACKAGE)
-    unsafe { Global.put(Told { world: world, lines: [] }) }
+    unsafe { Global.put(Told { world: world, lines: [], owes: 0 }) }
     vm.host.other_end = some(server)
     let name = t(mut vm, "asks")
     let thread = vm.new_object(THREAD)
@@ -42,16 +42,78 @@ fn main() {
         vm.host.clock += 50
         let now = vm.host.now_millis()
         run_due(mut vm, now)
+        if owed() {
+            vm.host.sockets[vm.host.sockets.len() - 1].news.push(SocketNews.Came(done(1, 3, 0, 2)))
+        }
     }
     let told = unsafe { Global<Told>.take() }!
     is(told.lines.join("\n"), WANTED, "all of it")
+    on_the_servers_thread(mut vm)
     println("mysql: all passed")
+}
+
+// What a plugin asks as it's enabled or in a command. The server stands still until the answer is there, for
+// as long as it may.
+fn on_the_servers_thread(vm: mut Vm) {
+    unsafe { Global.put(Told { world: NULL, lines: [], owes: 0 }) }
+    let w = vm.new_object(PACKAGE)
+    let driver = vm.new_object(MYSQL_DRIVER)
+    vm.put_r(w, DRIVER, driver)
+    vm.host.held_most = 1000
+    let from = vm.host.clock
+    let c = connect(mut vm, w, "jdbc:mysql://native/homes", "me", "secret")!
+    let s = mysql.statement(mut vm, c)!
+    let sql = t(mut vm, "update homes set x = 1")
+    is("{asks.update(mut vm, s, sql)!}", "3", "a question on the server's thread")
+    let took = vm.host.clock - from
+    assert(took > 0 and took < 1000, "it took {took} ms")
+
+    // The settings say how long it waits, or the server does.
+    vm.host.held_most = 60000
+    for (address, takes, inner) in [
+        ("jdbc:mysql://nobody/homes", 0i64, "java.net.ConnectException: Connection refused"),
+        ("jdbc:mysql://nowhere/homes", 0, "java.net.UnknownHostException: nowhere"),
+        ("jdbc:mysql://silent/homes?connectTimeout=3000&socketTimeout=5000", 3000, "java.net.SocketTimeoutException: Connect timed out"),
+        ("jdbc:mysql://mute/homes?connectTimeout=3000&socketTimeout=5000", 5000, "java.net.SocketTimeoutException: Read timed out"),
+    ] {
+        fails_to_connect(mut vm, w, address, takes, inner)
+    }
+    vm.host.held_most = 4000
+    let words = "java.io.IOException: Calcite can't wait any longer for the database here, since the whole server stands still meanwhile. A scheduled task or another thread can"
+    fails_to_connect(mut vm, w, "jdbc:mysql://silent/homes", 4000, words)
+    _ = unsafe { Global<Told>.take() }
+}
+
+fn fails_to_connect(vm: mut Vm, w: Ref, address: str, takes: i64, inner: str) {
+    let from = vm.host.clock
+    match connect(mut vm, w, address, "me", "secret") {
+        ok(_) => panic("connected to {address}"),
+        err(e) => {
+            let thrown = vm.caught(e)
+            assert(shown_error(vm, thrown).starts_with("CommunicationsException: Communications link failure//"), address)
+            let its_cause = get_cause(vm, get_cause(vm, thrown)!)!
+            is("{vm.class_name(vm.class_at(its_cause))}: {vm.text(vm.peek_r(its_cause, MESSAGE))!}", inner, address)
+        },
+    }
+    let took = vm.host.clock - from
+    // A wait for something that comes at once takes a moment too.
+    assert(took >= takes and took < takes + 100, "{address} took {took} ms, not {takes}")
 }
 
 // What came of each step, for the end.
 struct Told {
     world: Ref
     lines: List<String>
+    /// After how many more ticks the server gives its late answer.
+    owes: i32
+}
+
+fn owed() -> bool {
+    var told = unsafe { Global<Told>.take() }!
+    told.owes -= 1
+    let is_time = told.owes == 0
+    unsafe { Global.put(told) }
+    return is_time
 }
 
 fn tell(line: String) {
@@ -88,12 +150,25 @@ fn texts() {
     is(quoted("it's \\ a\nline\u{0}", false), "'it''s \\\\ a\\nline\\0'", "a text")
     is(quoted("it's \\", true), "'it''s \\'", "a text where a backslash is only itself")
     is(first_word("  /* hi */ -- there\n (select 1)"), "SELECT", "the first word")
+    let several = String("&Records: 3  Duplicates: 0  Warnings: 0")
+    is("{keys_given(Outcome { count: 1, id: 7 }, false)}", "1", "one row's ID")
+    is("{keys_given(Outcome { count: 3, id: 7, info: several.copy() }, false)}", "3", "the IDs of several rows")
+    is("{keys_given(Outcome { count: 2, id: 7, info: several.copy() }, false)}", "2", "the IDs with a row left out")
+    is("{keys_given(Outcome { count: 5, id: 7, info: several.copy() }, false)}", "3", "the IDs with rows replaced")
+    is("{keys_given(Outcome { count: 2, id: 7 }, false)}", "1", "the ID of a row that's replaced")
+    is("{keys_given(Outcome { count: 3, id: 7, info: several.copy() }, true)}", "1", "the ID of rows that may be changed")
+    is("{keys_given(Outcome { count: 3, id: 0, info: several.copy() }, false)}", "0", "no IDs")
+    is("{changes_too("insert into a values (1) ON DUPLICATE KEY UPDATE b = 1")} {changes_too("select 'on duplicate key'")}", "true false", "what changes rows that are there")
 }
 
 // The plugin's thread. Each step has at most one question to the server, and is done again after a wait.
 fn job(vm: mut Vm, o: Ref) ! Thrown {
     if vm.is_a(o, THREAD) {
         try thread_run(mut vm, o)
+        return
+    }
+    if vm.peek_r(o, ENDS) != NULL {
+        try end_it(mut vm, o)
         return
     }
     var at: i64 = 0
@@ -109,8 +184,43 @@ fn job(vm: mut Vm, o: Ref) ! Thrown {
             let line = shown_error(vm, thrown)
             tell(line)
         }
+        // What waits next, a method of the plugin's too, would take it for its own.
+        assert(not vm.goes_on(), "step {at} left its wait behind")
         at += 1
     }
+}
+
+// Another thread of the plugin's, that ends the connection while the first asks something on it.
+fn end_it(vm: mut Vm, o: Ref) ! Thrown {
+    let how = try vm.text(vm.peek_r(o, ENDS))
+    let c = vm.peek_r(o, MAIN)
+    var has_slept = false
+    if let f = vm.back_to(3) {
+        has_slept = f.prims[0] != 0
+    }
+    if not has_slept {
+        if let err(e) = thread_sleep(mut vm, 50) {
+            fail vm.leave(e, 3, [], [0])
+        }
+        tell("  another thread {how} it")
+    }
+    if how == "aborts" {
+        try mysql.abort(mut vm, c, NULL)
+    } else if let err(e) = mysql.close(mut vm, c) {
+        fail vm.leave(e, 3, [], [1])
+    }
+    assert(not vm.goes_on(), "{how} left a wait behind")
+    tell("  and it's done")
+}
+
+fn ends_soon(vm: mut Vm, c: Ref, how: str) ! Thrown {
+    let o = vm.new_object(PACKAGE)
+    let name = t(mut vm, how)
+    vm.put_r(o, MAIN, c)
+    vm.put_r(o, ENDS, name)
+    let thread = vm.new_object(THREAD)
+    try thread_init_both(mut vm, thread, o, name)
+    try thread_start(mut vm, thread)
 }
 
 fn shown_error(vm: Vm, e: Ref) -> String {
@@ -133,6 +243,8 @@ const RESULT: usize = 3
 const PREPARED: usize = 4
 const POINT: usize = 5
 const DRIVER: usize = 6
+// How another thread ends the connection.
+const ENDS: usize = 11
 
 fn info(vm: mut Vm, user: str, password: str) -> Ref {
     let all = vm.new_object(PROPERTIES)
@@ -412,6 +524,29 @@ fn step(vm: mut Vm, w: Ref, at: i64) ! Thrown {
             let url = try mysql.facts_address(vm, try mysql.facts(mut vm, made))
             tell("connected to {vm.text(url)!}")
         },
+        46 => _ = try connect(mut vm, w, "jdbc:mysql://stranger/homes", "me", "secret"),
+        47 => _ = try connect(mut vm, w, "jdbc:mysql://offers/homes", "me", "secret"),
+        48 => _ = try connect(mut vm, w, "jdbc:mysql://offers/homes?sslMode=DISABLED", "me", "secret"),
+        49 => _ = try connect(mut vm, w, "jdbc:mysql://plain/homes?allowPublicKeyRetrieval=true", "me", "secret"),
+        42 | 44 => {
+            let made = try connect(mut vm, w, "jdbc:mysql://native/homes?useSSL=false", "me", "secret")
+            vm.put_r(w, MAIN, made)
+            let st = try mysql.statement(mut vm, made)
+            vm.put_r(w, STATEMENT, st)
+            try ends_soon(mut vm, made, if at == 42 { "aborts" } else { "closes" })
+        },
+        43 => {
+            let sql = t(mut vm, "say nothing")
+            _ = try asks.execute(mut vm, s, sql)
+        },
+        45 => {
+            let sql = t(mut vm, "take a while")
+            tell("changed {try asks.update(mut vm, s, sql)}, closed: {try mysql.is_closed(vm, c)}")
+        },
+        50 => {
+            let sql = t(mut vm, "select 1")
+            _ = try asks.query(mut vm, s, sql)
+        },
         _ => {
             try mysql.close(mut vm, c)
             tell("closed: {try mysql.is_closed(vm, c)}")
@@ -419,7 +554,7 @@ fn step(vm: mut Vm, w: Ref, at: i64) ! Thrown {
     }
 }
 
-const STEPS: i64 = 42
+const STEPS: i64 = 51
 
 const WANTED: str = #"
 another's address: true
@@ -475,6 +610,18 @@ connected to jdbc:mysql://native:3306/homes
 closed: true
 SQLNonTransientConnectionException: Calcite can't encrypt a connection to a database yet, and the settings ask for it with sslMode or requireSSL 08S01 0
 SQLNonTransientConnectionException: Public Key Retrieval is not allowed 08001 0
+  another thread aborts it
+  and it's done
+CommunicationsException: Communications link failure//The last packet successfully received from the server was 50 milliseconds ago. The last packet sent successfully to the server was 50 milliseconds ago. 08S01 0
+  another thread closes it
+changed 3, closed: false
+  and it's done
+SQLNonTransientConnectionException: Public Key Retrieval is not allowed 08001 0
+  the server is asked for its key
+SQLNonTransientConnectionException: the server's public key can't be read 08001 0
+SQLNonTransientConnectionException: Public Key Retrieval is not allowed 08001 0
+SQLNonTransientConnectionException: Unable to load authentication plugin 'mysql_clear_password'. 08001 0
+SQLNonTransientConnectionException: No operations allowed after connection closed. 08003 0
 "#
 
 fn numbers(vm: Vm, a: Ref) -> String {
@@ -506,15 +653,15 @@ fn sized(text: String) -> List<u8> {
 
 const CHALLENGE: str = "abcdefghijklmnopqrst"
 
-fn greeting(plugin: str, version: str) -> List<u8> {
+fn greeting(plugin: str, version: str, has_tls: bool) -> List<u8> {
     let challenge = CHALLENGE.to_bytes()
     var out: List<u8> = [10]
     out.extend(ended(String(version)))
     out.extend([42, 0, 0, 0])
     out.extend(challenge[..8])
     out.push(0)
-    // Everything it can but TLS, with the state after the first half.
-    out.extend([0xFF, 0xF7, 45, 2, 0, 0xFF, 0x81, 21])
+    // Everything it can, with the state after the first half.
+    out.extend([0xFF, if has_tls { 0xFF } else { 0xF7 }, 45, 2, 0, 0xFF, 0x81, 21])
     for _ in 0..10 {
         out.push(0)
     }
@@ -593,12 +740,24 @@ fn proves(plugin: str, said: List<u8>, password: str) -> bool {
 fn server(l: mut FakeSocket) {
     let host = l.address[..l.address.find(":") ?? 0].copy()
     if host == "nobody" {
-        l.news.push(SocketNews.Ended("Connection refused"))
+        l.news.push(SocketNews.Ended("closed"))
+        return
+    }
+    if host == "nowhere" {
+        l.news.push(SocketNews.Ended("could not resolve TCP address"))
+        return
+    }
+    if host == "silent" {
+        return
+    }
+    if host == "mute" {
+        l.news.push(SocketNews.Opened)
         return
     }
     if l.sent.is_empty() {
         l.news.push(SocketNews.Opened)
-        l.news.push(SocketNews.Came(greeting(if host == "native" { "mysql_native_password" } else { "caching_sha2_password" }, "8.0.36")))
+        let plugin = if host == "native" { "mysql_native_password" } else if host == "plain" { "mysql_clear_password" } else { "caching_sha2_password" }
+        l.news.push(SocketNews.Came(greeting(plugin, "8.0.36", host == "offers")))
         return
     }
     while l.sent.len() >= 4 {
@@ -608,6 +767,20 @@ fn server(l: mut FakeSocket) {
         l.sent = l.sent[4 + len..].copy()
         if count == 0 {
             asked(mut l, body)
+            continue
+        }
+        for i in 6..body.len() + 1 {
+            assert(body[i - 6..i] != "secret".to_bytes(), "the password goes in the clear")
+        }
+        if host == "offers" and body == [2] {
+            tell("  the server is asked for its key")
+            l.news.push(SocketNews.Came(packet(count + 1, [1, 0])))
+            continue
+        }
+        if host == "plain" {
+            var other: List<u8> = [0xFE]
+            other.extend(ended("mysql_clear_password"))
+            l.news.push(SocketNews.Came(packet(count + 1, other)))
             continue
         }
         // Logging in: past the numbers there are the user, the proof, the database and the plugin's name.
@@ -624,10 +797,10 @@ fn server(l: mut FakeSocket) {
             l.news.push(SocketNews.Came(packet(2, other)))
             continue
         }
-        let plugin = if host == "caching" or host == "stranger" { "caching_sha2_password" } else { "mysql_native_password" }
+        let plugin = if host == "caching" or host == "stranger" or host == "offers" { "caching_sha2_password" } else { "mysql_native_password" }
         if not proves(plugin, proof, "secret") {
             l.news.push(SocketNews.Came(failed(count + 1, 1045, "28000", "Access denied for user 'me'@'localhost' (using password: YES)")))
-        } else if host == "stranger" {
+        } else if host == "stranger" or host == "offers" {
             l.news.push(SocketNews.Came(packet(2, [1, 4])))
         } else if host == "caching" {
             l.news.push(SocketNews.Came(packet(2, [1, 3])))
@@ -659,6 +832,13 @@ fn asked(l: mut FakeSocket, body: List<u8>) {
                 // The first says that another follows.
                 out = result([("1", LONG_LONG, 1, 1, 63)], [[some("1")]], 10)
                 out.extend(result([("2", LONG_LONG, 1, 1, 63)], [[some("2")]], 2))
+            },
+            "say nothing" => return,
+            "take a while" => {
+                var told = unsafe { Global<Told>.take() }!
+                told.owes = 4
+                unsafe { Global.put(told) }
+                return
             },
             "hang up" => {
                 l.news.push(SocketNews.Ended("the other end closed it"))

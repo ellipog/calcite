@@ -7,7 +7,7 @@ description: Funksjonene i gruppen database i calcite_v1.
 
 Generert av tools/gen_plugin_abi.calx fra plugins/api/v1/calcite_v1.toml. Ikke rediger filen for hånd.
 
-SQLite-databaser i pluginens datamappe, styrt ett kall om gangen slik SQLites eget grensesnitt er. Det er for kode som har med sin egen databasedriver, som en plugin konvertert fra Java. `async_sql` er enklere, og holder ikke ticken igjen. SQL når ingen filer utenfor mappen: en `ATTACH` som `database_run` får alene, tar en sti i den, og enhver annen, som `VACUUM INTO`, bare en database i minnet. Hvert kall gir et svar som begynner med 33 byte, little-endian: resultatkoden fra SQLite (`i32`), flagg (`u8`: 1 for en åpen transaksjon, 2 der kallet mislyktes fordi SQLite ville ha ventet på en lås, som en annen av pluginens tilkoblinger kan ha), `changes()`, `total_changes()` og ID-en til raden som sist ble satt inn (`i64` hver), og lengden på det SQLite sier om en feil (`u32`), som står på slutten av svaret. En feil i SQLite er også et slikt svar. Et kall som mislykkes, gir `bad_handle` for en database eller en setning som ikke finnes, `denied` for en sti utenfor mappen, og `budget_exceeded` over datamappens grenser. Tiden disse kallene bruker, teller ikke mot pluginens budsjetter.
+SQLite-databaser i pluginens datamappe, styrt ett kall om gangen slik SQLites eget grensesnitt er. Det er for kode som har med sin egen databasedriver, som en plugin konvertert fra Java. `async_sql` er enklere, og holder ikke ticken igjen. SQL når ingen filer utenfor mappen: en `ATTACH` som `database_run` får alene, tar en sti i den, og enhver annen, som `VACUUM INTO`, bare en database i minnet. Hvert kall gir et svar som begynner med 33 byte, little-endian: resultatkoden fra SQLite (`i32`), flagg (`u8`: 1 for en åpen transaksjon, 2 der kallet mislyktes fordi SQLite ville ha ventet på en lås, som en annen av pluginens tilkoblinger kan ha, 4 for et kall som fortsetter utenfor ticken), `changes()`, `total_changes()` og ID-en til raden som sist ble satt inn (`i64` hver), og lengden på det SQLite sier om en feil (`u32`), som står på slutten av svaret. En feil i SQLite er også et slikt svar. Et kall som mislykkes, gir `bad_handle` for en database eller en setning som ikke finnes, `denied` for en sti utenfor mappen, og `budget_exceeded` over datamappens grenser. Tiden disse kallene bruker, teller ikke mot pluginens budsjetter.
 
 ## database_open
 
@@ -55,13 +55,14 @@ Kjører alle setningene i en tekst, uten å gi radene deres.
 | 402 | 1.21 | region, global, net, server | `data_folder` | `data_folder` | versjonsuavhengig |
 
 ```c
-int32_t calcite_v1_database_run(uint64_t ctx, uint32_t database, const uint8_t* sql_ptr, size_t sql_len, uint8_t* out_ptr, size_t out_cap);
+int32_t calcite_v1_database_run(uint64_t ctx, uint32_t database, const uint8_t* sql_ptr, size_t sql_len, uint32_t later, uint8_t* out_ptr, size_t out_cap);
 ```
 
 | Parameter | Type | Beskrivelse |
 | --- | --- | --- |
 | `database` | `u32` | Databasen. |
 | `sql` | `bytes` | Setningene, i UTF-8. |
+| `later` | `bool` | Om den kan fortsette utenfor ticken der den tar lang tid, slik en commit som venter på disken gjør. Svaret har da flagg 4 og et nummer (`u32`) til `database_result`, og andre kall på databasen venter på den. |
 
 Resultat: `bytes`. Et svar med hvor mange byte av teksten som er ferdige (`u32`), fram til setningen som mislyktes, hvis en gjorde det.
 
@@ -93,7 +94,7 @@ Kjører en setning til den er ferdig eller har gitt nok rader. Koden i svaret er
 | 404 | 1.21 | region, global, net, server | `data_folder` | `data_folder` | versjonsuavhengig |
 
 ```c
-int32_t calcite_v1_database_step(uint64_t ctx, uint32_t statement, uint32_t start, const uint8_t* values_ptr, size_t values_len, uint32_t most, uint8_t* out_ptr, size_t out_cap);
+int32_t calcite_v1_database_step(uint64_t ctx, uint32_t statement, uint32_t start, const uint8_t* values_ptr, size_t values_len, uint32_t most, uint32_t later, uint8_t* out_ptr, size_t out_cap);
 ```
 
 | Parameter | Type | Beskrivelse |
@@ -102,6 +103,7 @@ int32_t calcite_v1_database_step(uint64_t ctx, uint32_t statement, uint32_t star
 | `start` | `bool` | Om den begynner på nytt, med verdiene i `values`. Ellers fortsetter den der den stoppet. |
 | `values` | `bytes` | En verdi for hver parameter: en byte for hva den er, og så verdien. 0 er null, 1 et heltall (`i64`), 2 et desimaltall (`f64`), og 3 en tekst og 4 en blob, hver med lengden (`u32`) først. |
 | `most` | `u32` | Den stopper etter raden som får dem over så mange byte, så 0 er én rad. |
+| `later` | `bool` | Om den kan fortsette utenfor ticken der den tar lang tid, slik en commit som venter på disken gjør. Svaret har da flagg 4 og et nummer (`u32`) til `database_result`, og andre kall på databasen venter på den. |
 
 Resultat: `bytes`. Et svar med hvor mange kolonner radene har og hvor mange rader det er (`u32` hver), og så verdiene i hver rad, som i `values`. Et desimaltall har teksten SQLite har for det, etter seg, med lengden (`u32`) først.
 
@@ -182,3 +184,22 @@ int32_t calcite_v1_database_copy(uint64_t ctx, uint32_t database, const uint8_t*
 | `restore` | `bool` | Om det går fra filen til databasen. |
 
 Resultat: `bytes`. Et svar med hvor mange sider som ble kopiert (`u32`).
+
+## database_result
+
+Gir svaret på et kall som fortsatte utenfor ticken, én gang.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 409 | 1.21 | region, global, net, server | `data_folder` | `data_folder` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_database_result(uint64_t ctx, uint32_t call, uint32_t wait, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `call` | `u32` | Nummeret til kallet. |
+| `wait` | `bool` | Om det skal ventes på det, noe som holder ticken igjen. |
+
+Resultat: `bytes`. Svaret på kallet, eller et nytt med flagg 4 mens det er i gang.

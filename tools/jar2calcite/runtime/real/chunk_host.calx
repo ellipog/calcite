@@ -1,0 +1,137 @@
+module jrt.chunk_host
+
+import calcite.{CHUNK_LAYER_BIOMES, CHUNK_LAYER_BLOCKS, CHUNK_LAYER_BLOCK_LIGHT, CHUNK_LAYER_SKY_LIGHT, Player, REGISTRY_BIOME}
+import calcite.kit.{from_bytes}
+import jrt.block_table.{BlockTable, StateFacts}
+import jrt.host.{Host, ours}
+import jrt.outside.{Uuid}
+import std.bytes.{u32_le, u64_le}
+import std.nbt.{Tag}
+
+// The part of the host about whole chunks, on Calcite's plugin SDK. `jrt/chunk_host.calx` says what each
+// function is for.
+
+pub fn chunk_field(h: Host, world: String, x: i32, z: i32, part: str, field: str) -> Tag {
+    let w = h.world(world) else return Tag.End
+    let ok(bytes) = h.ctx().chunk_look(w, x, z, String(part)) else return Tag.End
+    let ok(Compound(all)) = from_bytes(bytes) else return Tag.End
+    return if let v = all.find(field) { v.copy() } else { Tag.End }
+}
+
+pub fn chunk_viewers(h: Host, world: String, x: i32, z: i32) -> List<Uuid> {
+    let LongArray(all) = chunk_field(h, world, x, z, "viewers", "players") else return []
+    var out: List<Uuid> = []
+    for one in all {
+        if let ok(id) = h.ctx().player_uuid(Player { raw: u64.wrap(one) }) {
+            out.push(ours(id))
+        }
+    }
+    return out
+}
+
+// The sections of a layer whose values are `wide` bytes, each with one value or 4096.
+fn sections<T>(bytes: List<u8>, wide: usize, read: fn(List<u8>, usize) -> T) -> List<List<T>> {
+    var out: List<List<T>> = []
+    var i: usize = 0
+    while i < bytes.len() {
+        let count: usize = if bytes[i] == 1 { 1 } else { 4096 }
+        i += 1
+        if i + count * wide > bytes.len() {
+            break
+        }
+        var values: List<T> = []
+        values.reserve(count)
+        for k in 0..count {
+            values.push(read(bytes, i + k * wide))
+        }
+        out.push(values)
+        i += count * wide
+    }
+    return out
+}
+
+fn short_at(bytes: List<u8>, i: usize) -> i16 {
+    return i16.wrap(i32(bytes[i]) | (i32(bytes[i + 1]) << 8))
+}
+
+fn byte_at(bytes: List<u8>, i: usize) -> i8 {
+    return i8.wrap(bytes[i])
+}
+
+fn number_at(bytes: List<u8>, i: usize) -> u32 {
+    return u32_le(bytes, i)
+}
+
+pub fn chunk_blocks(h: Host, _table: BlockTable, world: String, x: i32, z: i32) -> List<List<i16>>? {
+    let w = h.world(world) else return none
+    let ok(bytes) = h.ctx().chunk_layer(w, x, z, CHUNK_LAYER_BLOCKS) else return none
+    return some(sections(bytes, 4, short_at))
+}
+
+pub fn chunk_biomes(h: mut Host, world: String, x: i32, z: i32) -> (List<List<i16>>, List<String>)? {
+    let w = h.world(world) else return none
+    let ok(bytes) = h.ctx().chunk_layer(w, x, z, CHUNK_LAYER_BIOMES) else return none
+    // A biome's handle has its number in the lower half, and the same upper half as any other's.
+    let ok(any) = h.ctx().id_resolve(REGISTRY_BIOME, "minecraft:plains") else return none
+    let upper = any.raw & ~0xFFFFFFFFu64
+    var numbers: List<u32> = []
+    var names: List<String> = []
+    var out: List<List<i16>> = []
+    for section in sections(bytes, 4, number_at) {
+        var places: List<i16> = []
+        places.reserve(section.len())
+        var last: u32 = 0
+        var place: i16 = -1
+        for n in section {
+            if place < 0 or n != last {
+                let at = numbers.position(|k| k == n) ?? numbers.len()
+                if at == numbers.len() {
+                    numbers.push(n)
+                    names.push(h.blocks.entry_name(upper | u64(n)))
+                }
+                last = n
+                place = i16.wrap(at)
+            }
+            places.push(place)
+        }
+        out.push(places)
+    }
+    let changed = h.blocks.painted_in(world, x, z)
+    if changed.is_empty() {
+        return some((out, names))
+    }
+    let all = h.loaded_worlds()
+    let min_y = if let at = all.position(|known| known.id == world) { all[at].min_y } else { return some((out, names)) }
+    for (k, name) in changed {
+        let up = k.1 - min_y
+        if up < 0 or usize.wrap(up >> 4) >= out.len() {
+            continue
+        }
+        let at = names.position(|n| n == name) ?? names.len()
+        if at == names.len() {
+            names.push(name.copy())
+        }
+        let section = usize.wrap(up >> 4)
+        while out[section].len() < 4096 {
+            let same = out[section][0]
+            out[section].push(same)
+        }
+        out[section][usize.wrap(((up & 15) * 16 + (k.2 & 15)) * 16 + (k.0 & 15))] = i16.wrap(at)
+    }
+    return some((out, names))
+}
+
+pub fn chunk_light(h: Host, world: String, x: i32, z: i32, sky: bool) -> List<List<i8>>? {
+    let w = h.world(world) else return none
+    let ok(bytes) = h.ctx().chunk_layer(w, x, z, if sky { CHUNK_LAYER_SKY_LIGHT } else { CHUNK_LAYER_BLOCK_LIGHT }) else return none
+    return some(sections(bytes, 1, byte_at))
+}
+
+pub fn state_outline(h: Host, _facts: StateFacts, state: i32, x: i32, z: i32) -> List<f64> {
+    let ok(bytes) = h.ctx().block_outline(u32.wrap(state), x, z) else return []
+    var out: List<f64> = []
+    for i in 0..bytes.len() / 8 {
+        out.push(f64.from_bits(u64_le(bytes, i * 8)))
+    }
+    return out
+}

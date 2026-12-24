@@ -43,7 +43,7 @@ En plugin som ber om en behörighet den inte får laddas ändå. Konsolen namnge
 | En rå nätverkskroks anrop för ett paket som servern skickar | Tickbudgeten, delad av pluginens anrop för paket som servern skickar i ticken, skild från dess andra anrop ([råa paket](raw-packets.md#budget)) |
 | En annan plugins anrop av en av dess [tjänster](services.md#time) | Tickbudgeten för varje anrop, skild från dess egna anrop i ticken, och inte mer än vad dess anropare har kvar minus 1 ms |
 | Ett `"mob_ai"`-[lager](providers.md#wraps) som lagret före det skickar ett anrop vidare till | Det som återstår av pluginens tickbudget, som för dess andra anrop i ticken, och inte mer än vad dess anropare har kvar minus 1 ms. Dess tid debiteras inte anroparen. |
-| `on_load`, `on_unload`, `on_reload` och hanterarna för `"server_started"` och `"server_stopping"` | 5 s |
+| `on_load`, `on_unload`, `on_reload` och hanterarna för `"server_started"`, `"server_stopping"` och `"restart_handoff"` | 5 s |
 
 När en plugins anrop i en tick har förbrukat dess tickbudget hoppas dess senare anrop i den ticken över, utan krasch. Meddelanden och uppgifter som körs en gång går inte förlorade: de [väntar till nästa tick](tasks-and-messages.md#messages).
 
@@ -66,11 +66,13 @@ Kod skriven för Paper håller upp servern medan den arbetar, och inget stoppar 
 
 När ett sådant plugin håller upp servern i 50 ms eller mer under en tick säger loggen hur länge och i vilken hanterare, högst en gång per 10 sekunder. Ett anrop som aldrig blir klart stoppas efter de 5 sekunderna, långt innan `crash-hang-seconds` startar om servern. När dessa plugins har hållit upp en tick i sammanlagt en sekund hoppas deras senare anrop i den ticken över, som när en budget är slut.
 
+Ett sådant plugin kan också vänta på webben, en databas eller en annan server mitt i ett anrop, med [`async_wait`](async-io.md#the-calls), som Papers huvudtråd gör. Hela servern står stilla under tiden. Den tiden dras inte från pluginets budget. Under en tick kan varje plugin vänta så länge som dess anrop får ta, 5 sekunder, och alla plugins tillsammans 15 sekunder med filerna och chunkarna de väntar på, mindre när `crash-hang-seconds` eller `max-tick-time` är under 25 sekunder. Medan servern startar, före den första ticken, har varje plugin en minut.
+
 Med `require-trusted-plugins=true` krävs att du beviljar `hold_tick`, eller att pluginet är betrott. Utan den läses pluginet ändå in, med de vanliga 10 ms, och konsolen varnar för att det kan sluta fungera.
 
 ### Vad en budget mäter {#what-a-budget-measures}
 
-En budget räknar processortiden som pluginens tråd lägger på anropet, värdfunktionerna den anropar inräknade. Tid som tråden väntar på att få köra, som när maskinen är överbelastad eller swappar, räknas inte. Ett anrop som tar mer än fyra gånger sin budget i verklig tid, och minst 50 ms, är över budget oavsett processortid, så ett anrop som sover eller väntar på ett lås eller I/O kan ändå inte hålla upp ticken. En översättarram har minst 1 sekund i verklig tid, eftersom varje ram över budget kopplar från en spelare. Tid i [datamappens](data-and-config.md#the-data-folder) anrop räknas inte mot någon av gränserna.
+En budget räknar processortiden som pluginens tråd lägger på anropet, värdfunktionerna den anropar inräknade. Tid som tråden väntar på att få köra, som när maskinen är överbelastad eller swappar, räknas inte. Ett anrop som tar mer än fyra gånger sin budget i verklig tid, och minst 50 ms, är över budget oavsett processortid, så ett anrop som sover eller väntar på ett lås eller I/O kan ändå inte hålla upp ticken. På Linux räknas inte den tid som maskinen höll tillbaka tråden in i den verkliga tiden, som när alla processorer är upptagna eller en containers CPU-gräns är förbrukad. Windows och macOS säger inte hur länge det var, så där räknas den in. En översättarram har minst 1 sekund i verklig tid, eftersom varje ram över budget kopplar från en spelare. Tid i [datamappens](data-and-config.md#the-data-folder) anrop räknas inte mot någon av gränserna.
 
 ### Hur ett anrop stoppas {#how-a-call-is-stopped}
 

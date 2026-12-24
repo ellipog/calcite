@@ -34,7 +34,7 @@ extern "C" {
 #define CALCITE_V1_ABI_MAJOR 1u
 #define CALCITE_V1_ABI_MINOR 21u
 #define CALCITE_V1_ABI_VERSION 0x10015u
-#define CALCITE_V1_FN_COUNT 409u
+#define CALCITE_V1_FN_COUNT 411u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -213,6 +213,10 @@ extern "C" {
 #define CALCITE_V1_HEIGHTMAP_OCEAN_FLOOR 3u
 #define CALCITE_V1_HEIGHTMAP_MOTION_BLOCKING 4u
 #define CALCITE_V1_HEIGHTMAP_MOTION_BLOCKING_NO_LEAVES 5u
+#define CALCITE_V1_CHUNK_LAYER_BIOMES 0u
+#define CALCITE_V1_CHUNK_LAYER_SKY_LIGHT 1u
+#define CALCITE_V1_CHUNK_LAYER_BLOCK_LIGHT 2u
+#define CALCITE_V1_CHUNK_LAYER_BLOCKS 3u
 #define CALCITE_V1_BLOCK_MIRROR_NONE 0u
 #define CALCITE_V1_BLOCK_MIRROR_LEFT_RIGHT 1u
 #define CALCITE_V1_BLOCK_MIRROR_FRONT_BACK 2u
@@ -452,6 +456,10 @@ extern "C" {
 #define CALCITE_V1_SOUND_CATEGORY_AMBIENT 8u
 #define CALCITE_V1_SOUND_CATEGORY_VOICE 9u
 #define CALCITE_V1_SOUND_CATEGORY_UI 10u
+#define CALCITE_V1_ASYNC_WAIT_END_RESULT 0u
+#define CALCITE_V1_ASYNC_WAIT_END_TIME_UP 1u
+#define CALCITE_V1_ASYNC_WAIT_END_LIMIT 2u
+#define CALCITE_V1_ASYNC_WAIT_END_NOTHING 3u
 
 #define CALCITE_V1_EVENT_STATUS_PING 0u
 #define CALCITE_V1_EVENT_PRE_AUTH 1u
@@ -533,6 +541,15 @@ extern "C" {
 #define CALCITE_V1_EVENT_PLAYER_BOXES_CHANGED 77u
 #define CALCITE_V1_EVENT_PLAYER_EXPERIENCE_GAIN 78u
 #define CALCITE_V1_EVENT_PLAYER_LEVEL_CHANGE 79u
+#define CALCITE_V1_EVENT_EXPLOSION_BLOCKS 80u
+#define CALCITE_V1_EVENT_ENTITY_CHANGE_BLOCK 81u
+#define CALCITE_V1_EVENT_ENTITY_SHOOT 82u
+#define CALCITE_V1_EVENT_PLAYER_TOGGLE 83u
+#define CALCITE_V1_EVENT_PLAYER_FOOD 84u
+#define CALCITE_V1_EVENT_PLAYER_FISH 86u
+#define CALCITE_V1_EVENT_ENTITY_SHEAR 87u
+#define CALCITE_V1_EVENT_PLAYER_BED 88u
+#define CALCITE_V1_EVENT_PLAYER_HIDE 89u
 #define CALCITE_V1_EVENT_CLIENT_PAYLOAD 100u
 #define CALCITE_V1_EVENT_CLIENT_CHANNELS 101u
 #define CALCITE_V1_EVENT_UNKNOWN_COMMAND 102u
@@ -540,6 +557,10 @@ extern "C" {
 #define CALCITE_V1_EVENT_CLIENT_OPTIONS 104u
 #define CALCITE_V1_EVENT_BUCKET_USE 105u
 #define CALCITE_V1_EVENT_PLAYER_HIT_BLOCK 106u
+#define CALCITE_V1_EVENT_PLAYER_DIG_ABORT 107u
+#define CALCITE_V1_EVENT_PLAYER_RELEASE_ITEM 108u
+#define CALCITE_V1_EVENT_PLAYER_STEP 109u
+#define CALCITE_V1_EVENT_RESTART_HANDOFF 112u
 #define CALCITE_V1_EVENT_MENU_DRAG 120u
 #define CALCITE_V1_EVENT_CREATIVE_SLOT 121u
 #define CALCITE_V1_EVENT_INVENTORY_CLOSE 122u
@@ -558,6 +579,15 @@ extern "C" {
 #define CALCITE_V1_EVENT_ENCHANT_OFFERS 135u
 #define CALCITE_V1_EVENT_ENCHANT_ITEM 136u
 #define CALCITE_V1_EVENT_TRADE_SELECT 137u
+#define CALCITE_V1_EVENT_BLOCK_IGNITE 150u
+#define CALCITE_V1_EVENT_BLOCK_BURN 151u
+#define CALCITE_V1_EVENT_BLOCK_SPREAD 152u
+#define CALCITE_V1_EVENT_BLOCK_FORM 153u
+#define CALCITE_V1_EVENT_BLOCK_FADE 154u
+#define CALCITE_V1_EVENT_BLOCK_GROW 155u
+#define CALCITE_V1_EVENT_FLUID_FLOW 156u
+#define CALCITE_V1_EVENT_LECTERN_TAKE 180u
+#define CALCITE_V1_EVENT_BOOK_EDIT 181u
 
 #define CALCITE_V1_PROVIDER_WORLDGEN 0u
 #define CALCITE_V1_PROVIDER_WORLDGEN_OP_STAGE 0u
@@ -756,6 +786,33 @@ CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1ChunkSection, states) == 0, "CalciteV
 CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1ChunkSection, biomes) == 16384, "CalciteV1ChunkSection.biomes is at 16384");
 CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1ChunkSection, non_air) == 16640, "CalciteV1ChunkSection.non_air is at 16640");
 CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1ChunkSection, reserved) == 16644, "CalciteV1ChunkSection.reserved is at 16644");
+
+/* What a block is like where it is, besides its state. */
+typedef struct CalciteV1BlockLook {
+    uint64_t biome;
+    int32_t light;
+    int32_t sky_light;
+    int32_t block_light;
+    uint32_t power;
+    uint32_t around;
+    int32_t direct_power;
+    float temperature;
+    float downfall;
+    uint32_t stands;
+    uint32_t working;
+} CalciteV1BlockLook;
+CALCITE_V1_STATIC_ASSERT(sizeof(CalciteV1BlockLook) == 48, "CalciteV1BlockLook is 48 bytes");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1BlockLook, biome) == 0, "CalciteV1BlockLook.biome is at 0");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1BlockLook, light) == 8, "CalciteV1BlockLook.light is at 8");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1BlockLook, sky_light) == 12, "CalciteV1BlockLook.sky_light is at 12");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1BlockLook, block_light) == 16, "CalciteV1BlockLook.block_light is at 16");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1BlockLook, power) == 20, "CalciteV1BlockLook.power is at 20");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1BlockLook, around) == 24, "CalciteV1BlockLook.around is at 24");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1BlockLook, direct_power) == 28, "CalciteV1BlockLook.direct_power is at 28");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1BlockLook, temperature) == 32, "CalciteV1BlockLook.temperature is at 32");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1BlockLook, downfall) == 36, "CalciteV1BlockLook.downfall is at 36");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1BlockLook, stands) == 40, "CalciteV1BlockLook.stands is at 40");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1BlockLook, working) == 44, "CalciteV1BlockLook.working is at 44");
 
 /* The chunk stage a worldgen invocation works on. */
 typedef struct CalciteV1StageInfo {
@@ -1258,6 +1315,17 @@ CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1DataFolderStat, modified) == 8, "Calc
 CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1DataFolderStat, kind) == 16, "CalciteV1DataFolderStat.kind is at 16");
 CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1DataFolderStat, reserved) == 20, "CalciteV1DataFolderStat.reserved is at 20");
 
+/* What `async_wait` came to. */
+typedef struct CalciteV1AsyncWait {
+    uint64_t op;
+    uint32_t waited_ms;
+    uint32_t end;
+} CalciteV1AsyncWait;
+CALCITE_V1_STATIC_ASSERT(sizeof(CalciteV1AsyncWait) == 16, "CalciteV1AsyncWait is 16 bytes");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1AsyncWait, op) == 0, "CalciteV1AsyncWait.op is at 0");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1AsyncWait, waited_ms) == 8, "CalciteV1AsyncWait.waited_ms is at 8");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1AsyncWait, end) == 12, "CalciteV1AsyncWait.end is at 12");
+
 /* The table a native plugin is handed at `calcite_v1_bind`. Its slots are in function ID order,
  * and each takes `host` first. A minor version only appends slots, so a plugin checks `fn_count`,
  * `struct_size` and non-NULL slots before calling through the table, as the SDK's shim does.
@@ -1584,7 +1652,9 @@ typedef struct CalciteHostV1 {
     int32_t (*server_settings)(void* host, uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
     int32_t (*server_set_setting)(void* host, uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* value_ptr, size_t value_len);
     int32_t (*players_known)(void* host, uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
-    void* reserved_315[10];
+    int32_t (*server_data_version)(void* host, uint64_t ctx, int32_t* out);
+    int32_t (*item_parse)(void* host, uint64_t ctx, const uint8_t* text_ptr, size_t text_len, uint8_t* out_ptr, size_t out_cap);
+    void* reserved_317[8];
     int32_t (*menu_info)(void* host, uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
     int32_t (*inventory_find)(void* host, uint64_t ctx, const uint8_t* holder_ptr, size_t holder_len, uint64_t* out);
     int32_t (*inventory_read)(void* host, uint64_t ctx, uint64_t inventory, uint8_t* out_ptr, size_t out_cap);
@@ -1615,16 +1685,30 @@ typedef struct CalciteHostV1 {
     int32_t (*world_entities)(void* host, uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
     int32_t (*entity_act)(void* host, uint64_t ctx, uint64_t entity, const uint8_t* act_ptr, size_t act_len, const uint8_t* with_ptr, size_t with_len, uint8_t* out_ptr, size_t out_cap);
     int32_t (*world_act)(void* host, uint64_t ctx, uint64_t world, const uint8_t* act_ptr, size_t act_len, const uint8_t* with_ptr, size_t with_len, uint8_t* out_ptr, size_t out_cap);
-    void* reserved_355[45];
+    void* reserved_355[25];
+    int32_t (*block_table)(void* host, uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*block_facts)(void* host, uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*block_look)(void* host, uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t state, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*block_act)(void* host, uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, const uint8_t* act_ptr, size_t act_len);
+    int32_t (*block_drops)(void* host, uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t state, const uint8_t* how_ptr, size_t how_len, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*world_look)(void* host, uint64_t ctx, uint64_t world, const uint8_t* part_ptr, size_t part_len, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*world_change)(void* host, uint64_t ctx, uint64_t world, const uint8_t* act_ptr, size_t act_len);
+    int32_t (*feature_look)(void* host, uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, const uint8_t* feature_ptr, size_t feature_len, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*chunk_look)(void* host, uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z, const uint8_t* part_ptr, size_t part_len, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*chunk_layer)(void* host, uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z, uint32_t layer, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*block_outline)(void* host, uint64_t ctx, uint32_t state, int32_t x, int32_t z, uint8_t* out_ptr, size_t out_cap);
+    void* reserved_391[9];
     int32_t (*database_open)(void* host, uint64_t ctx, const uint8_t* path_ptr, size_t path_len, uint32_t flags, uint8_t* out_ptr, size_t out_cap);
     int32_t (*database_close)(void* host, uint64_t ctx, uint32_t database, uint8_t* out_ptr, size_t out_cap);
-    int32_t (*database_run)(void* host, uint64_t ctx, uint32_t database, const uint8_t* sql_ptr, size_t sql_len, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*database_run)(void* host, uint64_t ctx, uint32_t database, const uint8_t* sql_ptr, size_t sql_len, uint32_t later, uint8_t* out_ptr, size_t out_cap);
     int32_t (*database_prepare)(void* host, uint64_t ctx, uint32_t database, const uint8_t* sql_ptr, size_t sql_len, uint8_t* out_ptr, size_t out_cap);
-    int32_t (*database_step)(void* host, uint64_t ctx, uint32_t statement, uint32_t start, const uint8_t* values_ptr, size_t values_len, uint32_t most, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*database_step)(void* host, uint64_t ctx, uint32_t statement, uint32_t start, const uint8_t* values_ptr, size_t values_len, uint32_t most, uint32_t later, uint8_t* out_ptr, size_t out_cap);
     int32_t (*database_reset)(void* host, uint64_t ctx, uint32_t statement, uint32_t drop, uint8_t* out_ptr, size_t out_cap);
     int32_t (*database_set)(void* host, uint64_t ctx, uint32_t database, uint32_t setting, int64_t value, uint8_t* out_ptr, size_t out_cap);
     int32_t (*database_columns)(void* host, uint64_t ctx, uint32_t statement, uint8_t* out_ptr, size_t out_cap);
     int32_t (*database_copy)(void* host, uint64_t ctx, uint32_t database, const uint8_t* name_ptr, size_t name_len, const uint8_t* path_ptr, size_t path_len, uint32_t restore, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*database_result)(void* host, uint64_t ctx, uint32_t call, uint32_t wait, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*async_wait)(void* host, uint64_t ctx, uint32_t timeout_ms, uint8_t* out_ptr, size_t out_cap);
 } CalciteHostV1;
 
 /* The host's ABI version. A plugin built against a later minor version checks features before
@@ -2094,7 +2178,10 @@ CALCITE_V1_IMPORT("packet_replace") int32_t calcite_v1_packet_replace(uint64_t c
  * sends whose content Calcite keeps for the connection or waits on the client to answer. (ID 125)
  */
 CALCITE_V1_IMPORT("packet_cancel") int32_t calcite_v1_packet_cancel(uint64_t ctx);
-/* Sends a packet the plugin built to a connection. (ID 126) */
+/* Sends a packet the plugin built to a connection. In the server scope it goes out in order with
+ * the messages, titles and menus of the same call, and from a region or the global instance as the
+ * next tick starts. (ID 126)
+ */
 CALCITE_V1_IMPORT("packet_send") int32_t calcite_v1_packet_send(uint64_t ctx, uint64_t connection, uint32_t state, uint32_t packet, const uint8_t* data_ptr, size_t data_len);
 /* The current connection's handshake, as the client sent it. (ID 127) */
 CALCITE_V1_IMPORT("handshake_read") int32_t calcite_v1_handshake_read(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
@@ -2299,9 +2386,10 @@ CALCITE_V1_IMPORT("path_block_type_set") int32_t calcite_v1_path_block_type_set(
  * connection, those that connect later too, which also clears what was set for single connections.
  * A clientbound interception starts on for every connection. Called while loading, only for every
  * connection, it sets how the interception starts. In a net call it applies to the packets sent
- * after the call returns, and elsewhere from the start of the next tick. Returns `bad_handle` for
- * a subscription that isn't one of the plugin's clientbound interceptions or a key that isn't a
- * connection handle, and `stale_handle` for a connection that has gone. (ID 160)
+ * after the call returns, in the server scope to what's sent after it in the call's order, and
+ * elsewhere from the start of the next tick. Returns `bad_handle` for a subscription that isn't
+ * one of the plugin's clientbound interceptions or a key that isn't a connection handle, and
+ * `stale_handle` for a connection that has gone. (ID 160)
  */
 CALCITE_V1_IMPORT("packet_intercept_for") int32_t calcite_v1_packet_intercept_for(uint64_t ctx, uint64_t subscription, uint64_t connection, uint32_t on);
 /* Limits a supported claim to the named ops. Unclaimed ops run the rest of the chain. A worldgen
@@ -2754,9 +2842,9 @@ CALCITE_V1_IMPORT("storage_current_handle") int32_t calcite_v1_storage_current_h
  * callback runs, and stays up until it is withdrawn, replaced or the plugin unloads. A live reload
  * and a hot restart keep it; publish it again after an ordinary start. Publishing the same name
  * again replaces the pack once the new one is ready, and leaves the old one up if it fails. No
- * player is offered the pack: give them the address from `resource_pack_url`. A pack can be 64
- * MiB, and a plugin can have 128 packs of 512 MiB together. Returns `denied` for a path outside
- * the folder or with 256 operations in flight. (ID 249)
+ * player is offered the pack: give them the address from `resource_pack_url`. A pack can be 250
+ * MiB, the most a client downloads, and a plugin can have 128 packs of 1 GiB together. Returns
+ * `denied` for a path outside the folder or with 256 operations in flight. (ID 249)
  */
 CALCITE_V1_IMPORT("resource_pack_publish") int32_t calcite_v1_resource_pack_publish(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, uint32_t source, const uint8_t* data_ptr, size_t data_len, const uint8_t* file_name_ptr, size_t file_name_len, uint32_t callback, uint64_t* out);
 /* Takes back one of this plugin's published packs, or all of them. From the region scope it takes
@@ -3132,6 +3220,14 @@ CALCITE_V1_IMPORT("server_set_setting") int32_t calcite_v1_server_set_setting(ui
  * time isn't in it until they're saved. (ID 314)
  */
 CALCITE_V1_IMPORT("players_known") int32_t calcite_v1_players_known(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+/* The number the game gives the format of its saved data, which goes up with each version: 5141
+ * for 26.4.1. (ID 315)
+ */
+CALCITE_V1_IMPORT("server_data_version") int32_t calcite_v1_server_data_version(uint64_t ctx, int32_t* out);
+/* Reads an item written as in a command, such as `minecraft:stick[max_stack_size=5]`. What comes
+ * after it isn't read. (ID 316)
+ */
+CALCITE_V1_IMPORT("item_parse") int32_t calcite_v1_item_parse(uint64_t ctx, const uint8_t* text_ptr, size_t text_len, uint8_t* out_ptr, size_t out_cap);
 /* The menu a player has open, with what this call changed of it. Their own inventory is one too,
  * with the number 0. (ID 325)
  */
@@ -3228,14 +3324,82 @@ CALCITE_V1_IMPORT("world_entities") int32_t calcite_v1_world_entities(uint64_t c
  * the call staged for entities before it is done first. It stays done if the call then fails, and
  * sets off no plugin's events: the caller knows what it did. In an event's handler the server is
  * in the middle of a step, so there it's done as the step ends, and the answer is `{later: 1b}`.
- * An act whose name starts with `get_` only looks, so it answers there too. The acts are listed in
- * the entities guide. (ID 353)
+ * What a native plugin asks for always waits like that. An act whose name starts with `get_` only
+ * looks, so it answers there too. The acts are listed in the entities guide. (ID 353)
  */
 CALCITE_V1_IMPORT("entity_act") int32_t calcite_v1_entity_act(uint64_t ctx, uint64_t entity, const uint8_t* act_ptr, size_t act_len, const uint8_t* with_ptr, size_t with_len, uint8_t* out_ptr, size_t out_cap);
 /* Does something in a world at once, as `entity_act` does to an entity: `explode`, and `get_ray`,
  * which only looks. The entities guide lists what each needs. (ID 354)
  */
 CALCITE_V1_IMPORT("world_act") int32_t calcite_v1_world_act(uint64_t ctx, uint64_t world, const uint8_t* act_ptr, size_t act_len, const uint8_t* with_ptr, size_t with_len, uint8_t* out_ptr, size_t out_cap);
+/* Every block with its states and their properties, to read once: with it a plugin can work with
+ * state numbers itself. A state's number is its block's first one plus, for each property, its
+ * value's place times the number of states the properties after it make. (ID 380)
+ */
+CALCITE_V1_IMPORT("block_table") int32_t calcite_v1_block_table(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+/* What every block state is like, wherever it is, to read once. (ID 381) */
+CALCITE_V1_IMPORT("block_facts") int32_t calcite_v1_block_facts(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+/* The biome, the light, the redstone signals and the climate of a block, and whether a state could
+ * stay there. It's as the world is while the call runs, so what the call did to blocks isn't in
+ * it. Returns what `block_get` does where it can't read the block, and above and below the world
+ * too. (ID 382)
+ */
+CALCITE_V1_IMPORT("block_look") int32_t calcite_v1_block_look(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t state, uint8_t* out_ptr, size_t out_cap);
+/* Does something to a block as the game does it, when the step that made the call ends, in turn
+ * with the blocks the call sets. Returns what `block_set` does, and `bad_argument` for something
+ * else than what's here. (ID 383)
+ */
+CALCITE_V1_IMPORT("block_act") int32_t calcite_v1_block_act(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, const uint8_t* act_ptr, size_t act_len);
+/* What a block would drop if it were broken, without breaking it. What's left to chance is drawn
+ * anew each time. Returns what `block_get` does where it can't read the block, `budget_exceeded`
+ * for more than fits, and `bad_argument` for a state that isn't one. (ID 384)
+ */
+CALCITE_V1_IMPORT("block_drops") int32_t calcite_v1_block_drops(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t state, const uint8_t* how_ptr, size_t how_len, uint8_t* out_ptr, size_t out_cap);
+/* Reads one part of a loaded world, with what this call and those before it did to it counted in.
+ * `time` has `time`, its clock's ticks, or 0 without one, `game_time`, `fixed` where the day
+ * stands still, and `bright` where the sky is light enough that nobody can sleep. `weather` has
+ * `raining`, `thundering` and how many ticks the `clear` weather, the `rain` and the `thunder`
+ * still last. `rules` has the server's game rules, a flag as a byte. `settings` has `seed`,
+ * `difficulty`, `hardcore`, `pvp`, `spawning`, `sea_level`, `logical_height`, `scale`,
+ * `ambient_light`, `sky_light`, `ceiling`, `flat` and `weather`, which is 1 where it can rain.
+ * `border` has `damage` for each block past `buffer`, `warning_distance` and `warning_time` in
+ * ticks. `spawn` has `pos`, `yaw` and `pitch`, or only `height`, the Y its generator would have it
+ * at, where the world was given none. `chunks` has the chunks that are `loaded` and those that are
+ * `forced`, packed as `x & 0xFFFFFFFF | z << 32`. Returns `bad_argument` for another part. (ID
+ * 385)
+ */
+CALCITE_V1_IMPORT("world_look") int32_t calcite_v1_world_look(uint64_t ctx, uint64_t world, const uint8_t* part_ptr, size_t part_len, uint8_t* out_ptr, size_t out_cap);
+/* Changes something about a loaded world at the tick barrier after a successful call. `world_look`
+ * has it at once. Returns `not_found` for a game rule there isn't, `unsupported` for a clock or
+ * weather the world hasn't, and `bad_argument` for anything else that can't be. (ID 386)
+ */
+CALCITE_V1_IMPORT("world_change") int32_t calcite_v1_world_change(uint64_t ctx, uint64_t world, const uint8_t* act_ptr, size_t act_len);
+/* What a feature, as a tree, would set at a place, without setting it. It comes out another way
+ * each time. Chunks around it that aren't loaded count as air. Returns what `block_get` does where
+ * it can't read the block, `not_found` for a feature there isn't, and `budget_exceeded` for one
+ * with more blocks than fit. Only WebAssembly plugins can ask: a native plugin gets `unsupported`.
+ * (ID 387)
+ */
+CALCITE_V1_IMPORT("feature_look") int32_t calcite_v1_feature_look(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, const uint8_t* feature_ptr, size_t feature_len, uint8_t* out_ptr, size_t out_cap);
+/* Reads one part of what a chunk is like as it stands, without loading it. `state` has `loaded`,
+ * `generated`, `forced`, `inhabited`, the ticks players have been near it, `ticking`, how much of
+ * it ticks: 0 nothing, 1 its blocks, 2 its entities too, and `tickets`, the IDs of the plugins
+ * that keep it loaded. `contents` has `block_entities`, X, Y and Z of each block entity in turn.
+ * `viewers` has `players`, the handles of the players whose clients have it. `structures` has
+ * `structures`, a list of the structures that reach into it, each with its `id`, the chunk `x`,
+ * `z` it starts in, and `pieces`, the lowest and highest corner of each piece, six numbers each.
+ * Returns `bad_argument` for another part. A native plugin gets `unsupported` for the `state` of a
+ * chunk that isn't loaded. (ID 388)
+ */
+CALCITE_V1_IMPORT("chunk_look") int32_t calcite_v1_chunk_look(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z, const uint8_t* part_ptr, size_t part_len, uint8_t* out_ptr, size_t out_cap);
+/* The blocks, the biomes or the light of a whole loaded chunk in one call. Returns `not_found`
+ * where the chunk isn't loaded. (ID 389)
+ */
+CALCITE_V1_IMPORT("chunk_layer") int32_t calcite_v1_chunk_layer(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z, uint32_t layer, uint8_t* out_ptr, size_t out_cap);
+/* The outline of a block state, as a player who looks at it sees it. `block_facts` has what there
+ * is to bump into. (ID 390)
+ */
+CALCITE_V1_IMPORT("block_outline") int32_t calcite_v1_block_outline(uint64_t ctx, uint32_t state, int32_t x, int32_t z, uint8_t* out_ptr, size_t out_cap);
 /* Opens a database, or makes it. The folder it's in must be there. A plugin can have 64 open, and
  * they close with it. (ID 400)
  */
@@ -3243,13 +3407,13 @@ CALCITE_V1_IMPORT("database_open") int32_t calcite_v1_database_open(uint64_t ctx
 /* Closes a database and drops its statements. A transaction left open is rolled back. (ID 401) */
 CALCITE_V1_IMPORT("database_close") int32_t calcite_v1_database_close(uint64_t ctx, uint32_t database, uint8_t* out_ptr, size_t out_cap);
 /* Runs every statement in a text, without giving their rows. (ID 402) */
-CALCITE_V1_IMPORT("database_run") int32_t calcite_v1_database_run(uint64_t ctx, uint32_t database, const uint8_t* sql_ptr, size_t sql_len, uint8_t* out_ptr, size_t out_cap);
+CALCITE_V1_IMPORT("database_run") int32_t calcite_v1_database_run(uint64_t ctx, uint32_t database, const uint8_t* sql_ptr, size_t sql_len, uint32_t later, uint8_t* out_ptr, size_t out_cap);
 /* Compiles the first statement in a text. (ID 403) */
 CALCITE_V1_IMPORT("database_prepare") int32_t calcite_v1_database_prepare(uint64_t ctx, uint32_t database, const uint8_t* sql_ptr, size_t sql_len, uint8_t* out_ptr, size_t out_cap);
 /* Runs a statement until it ends or has given enough rows. The reply's code is SQLite's 100 where
  * there may be more, and 101 at the end. (ID 404)
  */
-CALCITE_V1_IMPORT("database_step") int32_t calcite_v1_database_step(uint64_t ctx, uint32_t statement, uint32_t start, const uint8_t* values_ptr, size_t values_len, uint32_t most, uint8_t* out_ptr, size_t out_cap);
+CALCITE_V1_IMPORT("database_step") int32_t calcite_v1_database_step(uint64_t ctx, uint32_t statement, uint32_t start, const uint8_t* values_ptr, size_t values_len, uint32_t most, uint32_t later, uint8_t* out_ptr, size_t out_cap);
 /* Has a statement go back to its start and give up its locks, or drops it. The reply's code is
  * what its last step failed with, or 0. (ID 405)
  */
@@ -3262,6 +3426,18 @@ CALCITE_V1_IMPORT("database_columns") int32_t calcite_v1_database_columns(uint64
  * backup does. (ID 408)
  */
 CALCITE_V1_IMPORT("database_copy") int32_t calcite_v1_database_copy(uint64_t ctx, uint32_t database, const uint8_t* name_ptr, size_t name_len, const uint8_t* path_ptr, size_t path_len, uint32_t restore, uint8_t* out_ptr, size_t out_cap);
+/* Gives the reply of a call that went on off the tick, once. (ID 409) */
+CALCITE_V1_IMPORT("database_result") int32_t calcite_v1_database_result(uint64_t ctx, uint32_t call, uint32_t wait, uint8_t* out_ptr, size_t out_cap);
+/* Holds the server up until one of the plugin's operations has a result or one of its sockets a
+ * message, or `timeout_ms` is over. Code written for Paper does this when it asks the web or a
+ * database on the main thread. `async_result` then gives the result, and the callback isn't called
+ * for it. The next call gives the next one. The time doesn't count toward the plugin's budgets. In
+ * a tick, a plugin can wait as long as `hold_tick` lets it take over one, 5 seconds, and all
+ * plugins together 15 with their files and chunks, less where `crash-hang-seconds` or
+ * `max-tick-time` comes to under 25 seconds. While the server starts, before the first tick, a
+ * plugin has a minute. A native plugin gets `unsupported`. (ID 410)
+ */
+CALCITE_V1_IMPORT("async_wait") int32_t calcite_v1_async_wait(uint64_t ctx, uint32_t timeout_ms, uint8_t* out_ptr, size_t out_cap);
 
 /* Read before anything else. A plugin whose major version differs from the host's is refused with
  * a clear message (D35). Returns The ABI version the plugin was built against, as `major << 16 |

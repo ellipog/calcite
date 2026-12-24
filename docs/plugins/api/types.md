@@ -79,6 +79,17 @@ Vanilla's heightmap types.
 | `motion_blocking` | 4 | The highest block that blocks motion or holds a fluid. |
 | `motion_blocking_no_leaves` | 5 | As `motion_blocking`, leaving out leaves. |
 
+### ChunkLayer
+
+What `chunk_layer` reads of a chunk.
+
+| Value | Number | Means |
+| --- | --- | --- |
+| `biomes` | 0 | Its biomes. |
+| `sky_light` | 1 | Its light from the sky. |
+| `block_light` | 2 | Its light from blocks. |
+| `blocks` | 3 | Its blocks. |
+
 ### BlockMirror
 
 Which way to reflect a block selection before turning it.
@@ -640,6 +651,17 @@ The volume slider a client plays a sound under.
 | `voice` | 9 | Voice and speech. |
 | `ui` | 10 | The interface. |
 
+### AsyncWaitEnd
+
+What ended an `async_wait`.
+
+| Value | Number | Means |
+| --- | --- | --- |
+| `result` | 0 | One of the plugin's operations has a result, or a socket a message. |
+| `time_up` | 1 | Nothing came in the time asked for. |
+| `limit` | 2 | Nothing came in the time the server has for it. |
+| `nothing` | 3 | No operation of the plugin's is under way, so nothing can come. |
+
 ## Layouts
 
 Layouts are fixed little-endian records, the same in C, Calx and WASM. Offsets and sizes are in bytes.
@@ -749,6 +771,24 @@ A 16x16x16 chunk section in bulk: runtime block-state IDs and biome indexes, as 
 | `biomes` | `u32[64]` | 16384 | Biome runtime IDs per 4x4x4 cell, at index `(y * 4 + z) * 4 + x`. |
 | `non_air` | `u32` | 16640 | How many states aren't air. The host recounts it on write. |
 | `reserved` | `u32` | 16644 | Zero. |
+
+### BlockLook
+
+What a block is like where it is, besides its state. 48 bytes, aligned to 8.
+
+| Field | Type | Offset | Means |
+| --- | --- | --- | --- |
+| `biome` | `u64` | 0 | Its biome, a registry entry. |
+| `light` | `i32` | 8 | The brighter of its light from the sky and from blocks, 0 to 15, by night as by day. |
+| `sky_light` | `i32` | 12 | Its light from the sky. |
+| `block_light` | `i32` | 16 | Its light from blocks. |
+| `power` | `u32` | 20 | The redstone signal the block has toward each side, four bits each: down, up, north, south, west and east. |
+| `around` | `u32` | 24 | The signal the block next to each side has toward this one, in the same way. |
+| `direct_power` | `i32` | 28 | The strongest signal the blocks around power it with directly. |
+| `temperature` | `f32` | 32 | How warm it is there, which falls with height. |
+| `downfall` | `f32` | 36 | How wet the biome is. |
+| `stands` | `u32` | 40 | 1 if the state asked about can stay there, or else 0. |
+| `working` | `u32` | 44 | For a container with a lid, how many players have it open, and 65536 more while a plugin holds it open. For a conduit, 1 while it's active. 0 for any other block. |
 
 ### StageInfo
 
@@ -1124,3 +1164,13 @@ What `data_folder_stat` found. 24 bytes, aligned to 8.
 | `modified` | `i64` | 8 | When it was last changed, in milliseconds since 1970. |
 | `kind` | `u32` | 16 | A `DataFolderKind`. |
 | `reserved` | `u32` | 20 | Zero. |
+
+### AsyncWait
+
+What `async_wait` came to. 16 bytes, aligned to 8.
+
+| Field | Type | Offset | Means |
+| --- | --- | --- | --- |
+| `op` | `u64` | 0 | The operation, for `async_result`, or 0 where nothing came. |
+| `waited_ms` | `u32` | 8 | How long the server was held up, in milliseconds, as recorded in the input log. `server_now_millis` stays what it was. |
+| `end` | `u32` | 12 | An `AsyncWaitEnd`. |

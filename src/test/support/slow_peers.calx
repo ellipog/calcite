@@ -1,0 +1,83 @@
+/// Somebody for a plugin to ask, on a thread of its own: a web server that takes its time, and one for connections.
+module test.support.slow_peers
+
+import std.http.server.{Request, Response, Server}
+import std.net.{Conn, Event, Net}
+import std.thread.{Task}
+import std.time.{Instant}
+
+const MS: u64 = 1000000
+
+/// Answers a request for `/150` with `150`, that many milliseconds later, until it's told to stop. A connection gets
+/// the line `one`, 60 ms later `two`, and 60 ms later its end.
+pub struct SlowPeers {
+    pub places: Sender<(String, u16)>
+    pub stop: Receiver<bool>
+}
+
+impl Task for SlowPeers {
+    fn run(own self) {
+        var me = self
+        var web = Server.listen(0)!
+        web.log = false
+        let net = Net.new()!
+        let port = net.listen("127.0.0.1", 0)!
+        me.places.send((web.url(), port))
+        let began = unsafe { Instant.now() }
+        var owed: List<(Request, u64)> = []
+        var said: List<(Conn, u64)> = []
+        var events = List<Event>()
+        while me.stop.next() == none {
+            if let asked = web.next(1) {
+                let after = u64.wrap(i64.parse(asked.path.trim_prefix("/"))!)
+                owed.push((asked, unsafe { Instant.now() }.nanos_since(began) / MS + after))
+            }
+            let now = unsafe { Instant.now() }.nanos_since(began) / MS
+            while let i = owed.position(|o| o.1 <= now) {
+                let (asked, _) = owed.remove(i)
+                web.respond(asked, Response.new(200, "text/plain", asked.path.trim_prefix("/").to_bytes()))
+            }
+            events.clear()
+            net.poll(0, mut events)
+            for e in events {
+                if let Event.Accepted(c) = e {
+                    net.write(c, "one\n".to_bytes())
+                    said.push((c, now + 60))
+                    said.push((c, now + 120))
+                }
+            }
+            while let i = said.position(|s| s.1 <= now) {
+                let (c, _) = said.remove(i)
+                if said.any(|s| s.0.id() == c.id()) { net.write(c, "two\n".to_bytes()) } else { net.close(c, 0) }
+            }
+            net.flush()
+        }
+        web.shutdown(100)
+    }
+}
+
+/// Peers that run until the second of these is told to stop: the web's address, with a `/` at its end, and the port
+/// for connections.
+pub struct Running {
+    pub url: String
+    pub port: u16
+    stop: Sender<bool>
+    thread: Thread
+}
+
+pub fn start() -> Running {
+    var places = Receiver<(String, u16)>()
+    let stop = Receiver<bool>()
+    let end = stop.sender()
+    let thread = unsafe { Thread.spawn(SlowPeers { places: places.sender(), stop: stop }) }
+    let (url, port) = places.wait()!
+    return Running { url: url, port: port, stop: end, thread: thread }
+}
+
+impl Running {
+    pub fn end(own self) {
+        var me = self
+        me.stop.send(true)
+        me.thread.join()
+    }
+}

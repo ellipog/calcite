@@ -1,0 +1,435 @@
+module jrt.player_client
+
+import jrt.addresses.{new_socket}
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.bodies.{tag_of, tag_uuid, uuid_tag}
+import jrt.bukkit_text.{coded}
+import jrt.charsets.{byte_array}
+import jrt.classes.{CRAFT_INPUT, ILLEGAL_ARGUMENT_EXCEPTION, ILLEGAL_STATE_EXCEPTION}
+import jrt.commands.{perform_command}
+import jrt.entities.{body_of, here}
+import jrt.entity_host.{act_on, change_client, client, set_camera}
+import jrt.enums_bukkit.{game_mode, game_mode_number, whole_key}
+import jrt.game.{component, json_of, need, texts_in}
+import jrt.hiding.{can_see}
+import jrt.legacy.{text_json}
+import jrt.locations.{block_spot, new_location}
+import jrt.outside.{Uuid}
+import jrt.permissions
+import jrt.players.{entity_ref, get_game_mode, get_name, get_unique_id, get_world, is_here, name_component, uuid_of}
+import jrt.potions.{effect_of, effect_type_key}
+import jrt.shown.{tell}
+import jrt.text_tags.{json_tag, tag_json}
+import jrt.times.{new_duration}
+import jrt.vm.{Vm}
+import jrt.worlds.{id_of, world_ref}
+import std.nbt.{Tag}
+
+// What the server knows of a player's client, and what a plugin has it show: the list of players, hearts,
+// the compass, what chat completes, and where the client is.
+
+fn flag(on: bool) -> Tag {
+    return Tag.Byte(if on { 1 } else { 0 })
+}
+
+// One thing the server knows of their client, or `End` where it doesn't or they've left.
+fn known_of(vm: Vm, this: Ref, key: str) -> Tag ! Thrown {
+    if not (try is_here(vm, this)) {
+        return Tag.End
+    }
+    let said = client(vm.host, try uuid_of(vm, this)) else return Tag.End
+    return said.get(key) ?? Tag.End
+}
+
+fn change(vm: mut Vm, this: Ref, what: str, fields: List<(str, Tag)>, now: Tag) ! Thrown {
+    if try is_here(vm, this) {
+        let who = try uuid_of(vm, this)
+        _ = change_client(mut vm.host, who, what, fields, now)
+    }
+}
+
+// The list of players.
+
+//@ org/bukkit/entity/Player.playerListName()Lnet/kyori/adventure/text/Component;
+pub fn list_name(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    if let json = tag_json(try known_of(vm, this, "tab_name")) {
+        return component(mut vm, some(json))
+    }
+    return try name_component(mut vm, this)
+}
+
+//@ org/bukkit/entity/Player.playerListName(Lnet/kyori/adventure/text/Component;)V
+pub fn set_list_name(vm: mut Vm, this: Ref, to: Ref) ! Thrown {
+    let json = try json_of(vm, to)
+    try put_list_name(mut vm, this, json)
+}
+
+// Their own for `none`.
+fn put_list_name(vm: mut Vm, this: Ref, json: String?) ! Thrown {
+    let name = if let text = json { json_tag(text) } else { Tag.End }
+    let fields: List<(str, Tag)> = if name == Tag.End { [] } else { [("name", name.copy())] }
+    try change(mut vm, this, "tab_name", fields, tag_of("tab_name", name))
+}
+
+//@ org/bukkit/entity/Player.getPlayerListName()Ljava/lang/String;
+pub fn list_name_text(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    if let json = tag_json(try known_of(vm, this, "tab_name")) {
+        return vm.new_text(coded(json))
+    }
+    return try get_name(mut vm, this)
+}
+
+//@ org/bukkit/entity/Player.setPlayerListName(Ljava/lang/String;)V
+pub fn set_list_name_text(vm: mut Vm, this: Ref, to: Ref) ! Thrown {
+    if to == NULL {
+        try put_list_name(mut vm, this, none)
+        return
+    }
+    let text = try vm.text(to)
+    let json = try text_json(mut vm, text)
+    try put_list_name(mut vm, this, some(json))
+}
+
+//@ org/bukkit/entity/Player.getPlayerListOrder()I
+pub fn list_order(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return i32.wrap((try known_of(vm, this, "tab_order")).as_int() ?? 0)
+}
+
+//@ org/bukkit/entity/Player.setPlayerListOrder(I)V
+pub fn set_list_order(vm: mut Vm, this: Ref, to: i32) ! Thrown {
+    if to < 0 {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "order cannot be negative")
+    }
+    try change(mut vm, this, "tab_order", [("order", Tag.Int(to))], tag_of("tab_order", Tag.Int(to)))
+}
+
+fn unlisted(vm: Vm, this: Ref) -> List<Uuid> ! Thrown {
+    var out: List<Uuid> = []
+    if let List(all) = try known_of(vm, this, "unlisted") {
+        for t in all {
+            if let id = tag_uuid(t) {
+                out.push(id)
+            }
+        }
+    }
+    return out
+}
+
+//@ org/bukkit/entity/Player.isListed(Lorg/bukkit/entity/Player;)Z
+pub fn is_listed(vm: Vm, this: Ref, other: Ref) -> bool ! Thrown {
+    let id = try uuid_of(vm, other)
+    return not (try unlisted(vm, this)).contains(id)
+}
+
+// Says whether that changed anything.
+fn list_them(vm: mut Vm, this: Ref, other: Ref, on: bool) -> bool ! Thrown {
+    let id = try uuid_of(vm, other)
+    let had = try unlisted(vm, this)
+    if had.contains(id) != on {
+        return false
+    }
+    var now = had.filter(|o| o != id)
+    if not on {
+        now.push(id)
+    }
+    try change(mut vm, this, "list", [("uuid", uuid_tag(id)), ("on", flag(on))], tag_of("unlisted", Tag.List(now.map(|o| uuid_tag(o)))))
+    return true
+}
+
+//@ org/bukkit/entity/Player.listPlayer(Lorg/bukkit/entity/Player;)Z
+pub fn list_player(vm: mut Vm, this: Ref, other: Ref) -> bool ! Thrown {
+    try need(mut vm, other, "other cannot be null")
+    if not (try can_see(mut vm, this, other)) {
+        fail vm.raise(ILLEGAL_STATE_EXCEPTION, "Player cannot see other player")
+    }
+    return try list_them(mut vm, this, other, true)
+}
+
+//@ org/bukkit/entity/Player.unlistPlayer(Lorg/bukkit/entity/Player;)Z
+pub fn unlist_player(vm: mut Vm, this: Ref, other: Ref) -> bool ! Thrown {
+    try need(mut vm, other, "other cannot be null")
+    return try list_them(mut vm, this, other, false)
+}
+
+// Hearts.
+
+//@ org/bukkit/entity/Player.getHealthScale()D
+pub fn health_scale(vm: Vm, this: Ref) -> f64 ! Thrown {
+    return (try known_of(vm, this, "health_scale")).as_float() ?? 20.0
+}
+
+//@ org/bukkit/entity/Player.isHealthScaled()Z
+pub fn is_health_scaled(vm: Vm, this: Ref) -> bool ! Thrown {
+    return (try known_of(vm, this, "health_scaled")).as_int() == some(1)
+}
+
+//@ org/bukkit/entity/Player.setHealthScale(D)V
+pub fn set_health_scale(vm: mut Vm, this: Ref, to: f64) ! Thrown {
+    if not (to > 0.0) {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Must be greater than 0")
+    }
+    if to > f64(f32.MAX) {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Number must be less than {f32.MAX}")
+    }
+    let scale = Tag.Float(f32.nearest(to))
+    var now = LinkedMap<String, Tag>()
+    now.insert("health_scale", scale.copy())
+    now.insert("health_scaled", flag(true))
+    try change(mut vm, this, "health_scale", [("scale", scale), ("on", flag(true))], Tag.Compound(now))
+}
+
+//@ org/bukkit/entity/Player.setHealthScaled(Z)V
+pub fn set_health_scaled(vm: mut Vm, this: Ref, to: bool) ! Thrown {
+    try change(mut vm, this, "health_scale", [("on", flag(to))], tag_of("health_scaled", flag(to)))
+}
+
+// The compass.
+
+//@ org/bukkit/entity/Player.getCompassTarget()Lorg/bukkit/Location;
+pub fn compass_target(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let id = (try known_of(vm, this, "compass_dimension")).as_str() else return NULL
+    let at = if let IntArray(p) = try known_of(vm, this, "compass") { p } else { return NULL }
+    if at.len() != 3 {
+        return NULL
+    }
+    let world = world_ref(mut vm, id)
+    return new_location(mut vm, world, (f64(at[0]), f64(at[1]), f64(at[2])), 0.0, 0.0)
+}
+
+//@ org/bukkit/entity/Player.setCompassTarget(Lorg/bukkit/Location;)V
+pub fn set_compass_target(vm: mut Vm, this: Ref, to: Ref) ! Thrown {
+    try need(mut vm, to, "Location cannot be null")
+    let (x, y, z) = try block_spot(vm, to)
+    let world = try vm.get_r(to, 0)
+    let id = if world == NULL { try id_of(vm, try get_world(mut vm, this)) } else { try id_of(vm, world) }
+    let at = Tag.IntArray([x, y, z])
+    var now = LinkedMap<String, Tag>()
+    now.insert("compass_dimension", Tag.String(id.copy()))
+    now.insert("compass", at.copy())
+    try change(mut vm, this, "compass", [("dimension", Tag.String(id)), ("pos", at)], Tag.Compound(now))
+}
+
+// Where the client is and what it is.
+
+fn socket(vm: mut Vm, this: Ref, key: str) -> Ref ! Thrown {
+    let text = (try known_of(vm, this, key)).as_str() else return NULL
+    let port = i32.wrap((try known_of(vm, this, "port")).as_int() ?? 0)
+    return new_socket(mut vm, text, port)
+}
+
+//@ org/bukkit/entity/Player.getAddress()Ljava/net/InetSocketAddress;
+//@ org/bukkit/entity/Player.getSocketAddress()Ljava/net/SocketAddress;
+pub fn address(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    return try socket(mut vm, this, "address")
+}
+
+/// The address their connection comes from, a proxy's for one who came through it.
+//@ org/bukkit/entity/Player$Spigot.getRawAddress()Ljava/net/InetSocketAddress;
+pub fn raw_address(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let player = try vm.get_r(this, 0)
+    return try socket(mut vm, player, "raw_address")
+}
+
+/// Calcite doesn't read HAProxy's own protocol, so nobody comes through it.
+//@ org/bukkit/entity/Player.getHAProxyAddress()Ljava/net/InetSocketAddress;
+pub fn haproxy_address(vm: Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    return NULL
+}
+
+//@ org/bukkit/entity/Player.getClientBrandName()Ljava/lang/String;
+pub fn brand(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let name = (try known_of(vm, this, "brand")).as_str() else return NULL
+    return vm.new_text(name)
+}
+
+//@ org/bukkit/entity/Player.getPreviousGameMode()Lorg/bukkit/GameMode;
+pub fn previous_mode(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let name = (try known_of(vm, this, "previous_mode")).as_str() else return NULL
+    let n = ["survival", "creative", "adventure", "spectator"].position(|m| name == m) else return NULL
+    return game_mode(mut vm, i32.wrap(n))
+}
+
+//@ org/bukkit/entity/Player.getIdleDuration()Ljava/time/Duration;
+pub fn idle_for(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let millis = (try known_of(vm, this, "idle_ms")).as_int() ?? 0
+    return new_duration(mut vm, millis / 1000, millis % 1000 * 1000000)
+}
+
+//@ org/bukkit/entity/Player.resetIdleDuration()V
+pub fn reset_idle(vm: mut Vm, this: Ref) ! Thrown {
+    try change(mut vm, this, "active", [], tag_of("idle_ms", Tag.Long(0)))
+}
+
+//@ org/bukkit/entity/Player.transfer(Ljava/lang/String;I)V
+pub fn transfer(vm: mut Vm, this: Ref, to: Ref, port: i32) ! Thrown {
+    try need(mut vm, to, "Host cannot be null")
+    let host = try vm.text(to)
+    try tell(mut vm, this, "transfer", [("host", Tag.String(host)), ("port", Tag.Int(port))])
+}
+
+//@ org/bukkit/entity/Player.storeCookie(Lorg/bukkit/NamespacedKey;[B)V
+pub fn store_cookie(vm: mut Vm, this: Ref, key: Ref, value: Ref) ! Thrown {
+    try need(mut vm, key, "Cookie key cannot be null")
+    try need(mut vm, value, "Cookie value cannot be null")
+    let bytes = try byte_array(vm, value)
+    if bytes.len() > 5120 {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Cookie value too large, must be smaller than 5120 bytes")
+    }
+    let name = try whole_key(vm, key)
+    try tell(mut vm, this, "store_cookie", [("key", Tag.String(name)), ("value", Tag.ByteArray(bytes.map(|b| i8.wrap(b))))])
+}
+
+// What they press.
+
+//@ org/bukkit/entity/Player.getCurrentInput()Lorg/bukkit/Input;
+pub fn current_input(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let keys = i32.wrap((try known_of(vm, this, "input")).as_int() ?? 0)
+    let o = vm.new_object(CRAFT_INPUT)
+    vm.put_i(o, 0, keys)
+    return o
+}
+
+//@ org/bukkit/Input.isForward()Z = 0
+//@ org/bukkit/Input.isBackward()Z = 1
+//@ org/bukkit/Input.isLeft()Z = 2
+//@ org/bukkit/Input.isRight()Z = 3
+//@ org/bukkit/Input.isJump()Z = 4
+//@ org/bukkit/Input.isSneak()Z = 5
+//@ org/bukkit/Input.isSprint()Z = 6
+pub fn is_pressed(vm: Vm, which: str, this: Ref) -> bool ! Thrown {
+    let keys = try vm.get_i(this, 0)
+    return keys >> (u32.parse(which) ?? 0) & 1 != 0
+}
+
+// Chat.
+
+/// Says something in chat as they would, or runs a command for what starts with a slash.
+//@ org/bukkit/entity/Player.chat(Ljava/lang/String;)V
+pub fn chat(vm: mut Vm, this: Ref, message: Ref) ! Thrown {
+    try need(mut vm, message, "msg cannot be null")
+    let text = try vm.text(message)
+    if text.starts_with("/") {
+        _ = try perform_command(mut vm, this, message)
+        return
+    }
+    try tell(mut vm, this, "say", [("text", Tag.String(text))])
+}
+
+//@ org/bukkit/entity/Player.addCustomChatCompletions(Ljava/util/Collection;)V = 0
+//@ org/bukkit/entity/Player.addAdditionalChatCompletions(Ljava/util/Collection;)V = 0
+//@ org/bukkit/entity/Player.removeCustomChatCompletions(Ljava/util/Collection;)V = 1
+//@ org/bukkit/entity/Player.removeAdditionalChatCompletions(Ljava/util/Collection;)V = 1
+//@ org/bukkit/entity/Player.setCustomChatCompletions(Ljava/util/Collection;)V = 2
+pub fn completions(vm: mut Vm, which: str, this: Ref, words: Ref) ! Thrown {
+    try vm.not_null(words)
+    let all = try texts_in(mut vm, words)
+    try tell(mut vm, this, "completions", [("action", Tag.Int(i32.parse(which) ?? 0)), ("words", Tag.List(all.map(|w| Tag.String(w.copy()))))])
+}
+
+/// Sends their client the commands they may use again. A permission plugin calls this once that has changed, so
+/// the server hears of it first.
+//@ org/bukkit/entity/Player.updateCommands()V
+pub fn update_commands(vm: mut Vm, this: Ref) ! Thrown {
+    try permissions.tell_answers(mut vm, this)
+    try tell(mut vm, this, "commands", [])
+}
+
+//@ org/bukkit/entity/Player.saveData()V
+pub fn save_data(vm: mut Vm, this: Ref) ! Thrown {
+    try tell(mut vm, this, "save", [])
+}
+
+// What only their own screen shows.
+
+fn effect_shown(vm: mut Vm, this: Ref, on: Ref, fields: List<(str, Tag)>) ! Thrown {
+    if not (try is_here(vm, this)) {
+        return
+    }
+    let other = (try here(mut vm, on)) else return
+    let who = try uuid_of(vm, this)
+    _ = act_on(mut vm.host, who, "show_effect", other, fields)
+}
+
+//@ org/bukkit/entity/Player.sendPotionEffectChange(Lorg/bukkit/entity/LivingEntity;Lorg/bukkit/potion/PotionEffect;)V
+pub fn show_effect(vm: mut Vm, this: Ref, on: Ref, effect: Ref) ! Thrown {
+    try need(mut vm, on, "Entity cannot be null")
+    try need(mut vm, effect, "Effect cannot be null")
+    let e = try effect_of(vm, effect)
+    let flags = (if e.ambient { 1 } else { 0 }) | (if e.particles { 2 } else { 0 }) | (if e.icon { 4 } else { 0 })
+    try effect_shown(mut vm, this, on, [("id", Tag.String(e.key.copy())), ("amplifier", Tag.Int(e.amplifier)), ("duration", Tag.Int(e.duration)), ("flags", Tag.Int(flags))])
+}
+
+//@ org/bukkit/entity/Player.sendPotionEffectChangeRemove(Lorg/bukkit/entity/LivingEntity;Lorg/bukkit/potion/PotionEffectType;)V
+pub fn show_no_effect(vm: mut Vm, this: Ref, on: Ref, kind: Ref) ! Thrown {
+    try need(mut vm, on, "Entity cannot be null")
+    try need(mut vm, kind, "Type cannot be null")
+    let key = try effect_type_key(vm, kind)
+    try effect_shown(mut vm, this, on, [("id", Tag.String(key)), ("gone", flag(true))])
+}
+
+//@ org/bukkit/entity/Player.sendOpLevel(B)V
+pub fn show_op_level(vm: mut Vm, this: Ref, level: i8) ! Thrown {
+    if level < 0 or level > 4 {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Level must be within [0, 4]")
+    }
+    try tell(mut vm, this, "show_event", [("event", Tag.Int(24 + i32(level)))])
+}
+
+fn game_event(vm: mut Vm, this: Ref, event: i32, param: f32) ! Thrown {
+    try tell(mut vm, this, "game_event", [("event", Tag.Int(event)), ("param", Tag.Float(param))])
+}
+
+//@ org/bukkit/entity/Player.showElderGuardian()V
+pub fn show_guardian(vm: mut Vm, this: Ref) ! Thrown {
+    try game_event(mut vm, this, 10, 1.0)
+}
+
+//@ org/bukkit/entity/Player.showElderGuardian(Z)V
+pub fn show_guardian_quietly(vm: mut Vm, this: Ref, silent: bool) ! Thrown {
+    try game_event(mut vm, this, 10, if silent { 0.0 } else { 1.0 })
+}
+
+//@ org/bukkit/entity/Player.showDemoScreen()V
+pub fn show_demo(vm: mut Vm, this: Ref) ! Thrown {
+    try game_event(mut vm, this, 5, 0.0)
+}
+
+//@ org/bukkit/entity/Player.showWinScreen()V
+pub fn show_win(vm: mut Vm, this: Ref) ! Thrown {
+    try game_event(mut vm, this, 4, 1.0)
+}
+
+// Whom a spectator looks through.
+
+fn is_spectating(vm: mut Vm, this: Ref) -> bool ! Thrown {
+    let mode = try get_game_mode(mut vm, this)
+    return (try game_mode_number(vm, mode)) == 3
+}
+
+//@ org/bukkit/entity/Player.getSpectatorTarget()Lorg/bukkit/entity/Entity;
+pub fn spectator_target(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let b = (try body_of(mut vm, this)) else return NULL
+    let through = b.camera else return NULL
+    return entity_ref(mut vm, through)
+}
+
+//@ org/bukkit/entity/Player.setSpectatorTarget(Lorg/bukkit/entity/Entity;)V
+pub fn set_spectator_target(vm: mut Vm, this: Ref, to: Ref) ! Thrown {
+    if not (try is_spectating(mut vm, this)) {
+        fail vm.raise(ILLEGAL_STATE_EXCEPTION, "Player must be in spectator mode")
+    }
+    let who = (try here(mut vm, this)) else return
+    if to == NULL {
+        _ = set_camera(mut vm.host, who, none)
+        return
+    }
+    let through = (try here(mut vm, to)) else return
+    _ = set_camera(mut vm.host, who, if through == who { none } else { some(through) })
+}
+
+//@ org/bukkit/entity/Player.identity()Lnet/kyori/adventure/identity/Identity;
+pub fn identity(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let id = try get_unique_id(mut vm, this)
+    return try (vm.hooks.identity_of)(mut vm, id)
+}

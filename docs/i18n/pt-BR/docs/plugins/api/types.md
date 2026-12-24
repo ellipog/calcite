@@ -79,6 +79,17 @@ Os tipos de mapas de altura do vanilla.
 | `motion_blocking` | 4 | O bloco mais alto que impede o movimento ou contém um fluido. |
 | `motion_blocking_no_leaves` | 5 | Como `motion_blocking`, sem contar as folhas. |
 
+### ChunkLayer
+
+O que `chunk_layer` lê de um chunk.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `biomes` | 0 | Os biomas dele. |
+| `sky_light` | 1 | A luz do céu nele. |
+| `block_light` | 2 | A luz dos blocos nele. |
+| `blocks` | 3 | Os blocos dele. |
+
 ### BlockMirror
 
 A direção em que a seleção de blocos será espelhada antes da rotação.
@@ -640,6 +651,17 @@ O controle de volume com que o cliente toca um som.
 | `voice` | 9 | Voz e fala. |
 | `ui` | 10 | A interface. |
 
+### AsyncWaitEnd
+
+O que encerrou um `async_wait`.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `result` | 0 | Uma das operações do plugin tem um resultado, ou um socket uma mensagem. |
+| `time_up` | 1 | Nada chegou no tempo pedido. |
+| `limit` | 2 | Nada chegou no tempo que o servidor tem para isso. |
+| `nothing` | 3 | O plugin não tem nenhuma operação em andamento, então nada pode chegar. |
+
 ## Layouts {#layouts}
 
 Layouts são registros fixos little-endian, iguais em C, Calx e WASM. Deslocamentos e tamanhos são em bytes.
@@ -749,6 +771,24 @@ Uma seção de chunk de 16×16×16 transferida em lote: os IDs de estado de bloc
 | `biomes` | `u32[64]` | 16384 | IDs de bioma em tempo de execução por célula de 4×4×4, no índice `(y * 4 + z) * 4 + x`. |
 | `non_air` | `u32` | 16640 | Quantos estados não são ar. O host reconta na gravação. |
 | `reserved` | `u32` | 16644 | Zero. |
+
+### BlockLook
+
+Como é um bloco onde ele está, além do estado. 48 bytes, com alinhamento de 8.
+
+| Campo | Tipo | Deslocamento | Significado |
+| --- | --- | --- | --- |
+| `biome` | `u64` | 0 | O bioma dele, uma entrada de registro. |
+| `light` | `i32` | 8 | A mais forte entre a luz do céu e a dos blocos, de 0 a 15, de noite como de dia. |
+| `sky_light` | `i32` | 12 | A luz que vem do céu. |
+| `block_light` | `i32` | 16 | A luz que vem dos blocos. |
+| `power` | `u32` | 20 | O sinal de redstone que o bloco dá para cada lado, quatro bits cada: baixo, cima, norte, sul, oeste e leste. |
+| `around` | `u32` | 24 | O sinal que o bloco ao lado de cada face dá para este, do mesmo jeito. |
+| `direct_power` | `i32` | 28 | O sinal mais forte que os blocos em volta dão a ele diretamente. |
+| `temperature` | `f32` | 32 | A temperatura ali, que cai com a altura. |
+| `downfall` | `f32` | 36 | O quanto o bioma é úmido. |
+| `stands` | `u32` | 40 | 1 se o estado perguntado pode ficar ali; senão, 0. |
+| `working` | `u32` | 44 | Para um recipiente com tampa, quantos jogadores estão com ele aberto, e mais 65536 enquanto um plugin o mantém aberto. Para um canalizador, 1 enquanto está ativo. 0 para qualquer outro bloco. |
 
 ### StageInfo
 
@@ -1124,3 +1164,13 @@ O que `data_folder_stat` encontrou. 24 bytes, com alinhamento de 8.
 | `modified` | `i64` | 8 | Quando foi alterado pela última vez, em milissegundos desde 1970. |
 | `kind` | `u32` | 16 | Um `DataFolderKind`. |
 | `reserved` | `u32` | 20 | Zero. |
+
+### AsyncWait
+
+No que deu o `async_wait`. 16 bytes, com alinhamento de 8.
+
+| Campo | Tipo | Deslocamento | Significado |
+| --- | --- | --- | --- |
+| `op` | `u64` | 0 | A operação, para `async_result`, ou 0 se nada chegou. |
+| `waited_ms` | `u32` | 8 | Por quanto tempo o servidor foi segurado, em milissegundos, como consta no log de entrada. `server_now_millis` continua sendo o que era. |
+| `end` | `u32` | 12 | Um `AsyncWaitEnd`. |

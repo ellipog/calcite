@@ -204,6 +204,7 @@ En spelare använde ett föremål på ett block, eller klickade på det med tom 
 | `face` | [`enum:Face`](types.md#face) | nej | Sidan som klickades. |
 | `hand` | [`enum:Hand`](types.md#hand) | nej | Handen som användes. |
 | `item` | `item` | nej | Föremålet i den handen, utelämnat om den är tom. Valfritt. |
+| `at` | `vec3` | nej | Var på blocket spelaren klickade, som en plats i världen. Sedan 1.21. |
 
 ## player_interact_entity
 
@@ -218,6 +219,7 @@ En spelare använde ett föremål på en entitet, eller klickade på den med tom
 | `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
 | `entity` | [`handle:entity`](README.md#handles) | nej | Entiteten. |
 | `hand` | [`enum:Hand`](types.md#hand) | nej | Handen som användes. |
+| `at` | `vec3` | nej | Var på entiteten spelaren klickade, räknat från dess fötter. Sedan 1.21. |
 
 ## block_break
 
@@ -250,6 +252,7 @@ En spelare håller på att placera ett block. Händelsen utlöses innan servern 
 | `pos` | `block_pos` | nej | Var det placerades. |
 | `state` | `u32` | ja | Dess blocktillstånds-id vid körning. |
 | `against` | `block_pos` | nej | Blocket det placerades mot. |
+| `hand` | [`enum:Hand`](types.md#hand) | nej | Handen som håller blocket. Sedan 1.21. |
 
 ## item_drop
 
@@ -369,7 +372,7 @@ En spelare tar ett tillverkningsresultat.
 
 ## entity_spawn
 
-En entitet ska just spawna. Att avbryta stoppar den. Servern utlöser inte den här händelsen ännu.
+En entitet ska just komma in i sin värld. Att avbryta håller den utanför, och det gör det också att ta bort den. En hanterare kan läsa och ändra den genom handtaget som vilken annan entitet som helst, och ingen ser den förrän alla har kört. Utlöses inte för det som är sparat eller genererat med en chunk eller en spelare, för det som kommer från en annan dimension eller för det ett plugin spawnar mitt i sitt eget anrop.
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
@@ -379,6 +382,10 @@ En entitet ska just spawna. Att avbryta stoppar den. Servern utlöser inte den h
 | --- | --- | --- | --- |
 | `entity` | [`handle:entity`](README.md#handles) | nej | Entiteten. |
 | `reason` | [`enum:SpawnReason`](types.md#spawnreason) | nej | Varför den spawnar. |
+| `why` | `str` | nej | Varför den spawnar, noggrannare än `reason`: ett ord som `natural`, `spawner`, `trial_spawner`, `spawner_egg`, `breeding`, `raid`, `slime_split`, `reinforcements`, `build_wither`, `lightning`, `command`, `custom` för ett plugins, eller `default` när inget av dem passar. Fler kan tillkomma. Skickas av värdar från 1.21. Valfritt. |
+| `kind` | `str` | nej | Dess typ, till exempel `minecraft:zombie`. Skickas av värdar från 1.21. Valfritt. |
+| `world` | [`handle:world`](README.md#handles) | nej | Dess värld. Skickas av värdar från 1.21. Valfritt. |
+| `at` | `vec3` | nej | Var den kommer. Skickas av värdar från 1.21. Valfritt. |
 
 ## entity_remove
 
@@ -483,7 +490,7 @@ En projektil är på väg att träffa en entitet eller ett block. Om du avbryter
 
 ## explosion
 
-En explosion ska just bryta block och skada entiteter. Avbryts den stoppas allt, även ljudet. En hanterare kan ta bort block ur `blocks`; de den lägger till ignoreras. Ändras `power` räknas blocken ut på nytt, och `blocks` ignoreras. `world_guards_set` håller explosioner borta från en plats utan ett anrop.
+En explosion ska just bryta block och skada entiteter. Avbryts den stoppas allt, även ljudet. En creeper vars explosion avbryts blir kvar och är inte längre tänd. En hanterare kan ta bort block ur `blocks`; de den lägger till ignoreras. Ändras `power` räknas blocken ut på nytt, och `blocks` ignoreras. `world_guards_set` håller explosioner borta från en plats utan ett anrop.
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
@@ -499,6 +506,8 @@ En explosion ska just bryta block och skada entiteter. Avbryts den stoppas allt,
 | `cause` | `i32` | nej | Vilken sorts explosion det är, med orsaksnumren i `world_guards_set`: 4 för TNT, 5 för creeper, 6 för eldklot, 7 för wither och 8 för alla andra. Skickas av värdar från 1.11. Valfritt. |
 | `source` | `str` | nej | Typen på entiteten som exploderade, till exempel `minecraft:tnt`, eller tom utan någon, som med en säng. Skickas av värdar från 1.11. Valfritt. |
 | `actor` | `nbt` | nej | Den som utlöste den, som en compound med `uuid` i fyra heltal, när servern vet det. Skickas av värdar från 1.11. Valfritt. |
+| `entity` | [`handle:entity`](README.md#handles) | nej | Entiteten som exploderade, om den fortfarande är i världen. Tänd TNT och enderkristaller är borta då. Skickas av värdar från 1.21. Valfritt. |
+| `uuid` | `str` | nej | UUID:t för entiteten som exploderade, borta eller inte, när servern vet det. Skickas av värdar från 1.21. Valfritt. |
 
 ## entity_target
 
@@ -540,6 +549,8 @@ En chunk lästes in i regionen.
 | `world` | [`handle:world`](README.md#handles) | nej | Världen. |
 | `chunk` | [`handle:chunk`](README.md#handles) | nej | Chunken. |
 | `generated` | `bool` | nej | Om den genererades just nu. |
+| `x` | `i32` | nej | Dess X, i chunkar. Skickas av värdar från 1.21. Valfritt. |
+| `z` | `i32` | nej | Dess Z, i chunkar. Skickas av värdar från 1.21. Valfritt. |
 
 ## chunk_unload
 
@@ -553,6 +564,8 @@ En chunk ska just laddas ur.
 | --- | --- | --- | --- |
 | `world` | [`handle:world`](README.md#handles) | nej | Världen. |
 | `chunk` | [`handle:chunk`](README.md#handles) | nej | Chunken. |
+| `x` | `i32` | nej | Dess X, i chunkar. Skickas av värdar från 1.21. Valfritt. |
+| `z` | `i32` | nej | Dess Z, i chunkar. Skickas av värdar från 1.21. Valfritt. |
 
 ## block_physics
 
@@ -614,6 +627,9 @@ En världs väder ändras.
 | `world` | [`handle:world`](README.md#handles) | nej | Världen. |
 | `raining` | `bool` | ja | Om det regnar. |
 | `thundering` | `bool` | ja | Om det åskar. |
+| `was_raining` | `bool` | nej | Om det regnade innan. Skickas av värdar från 1.21. Valfritt. |
+| `was_thundering` | `bool` | nej | Om det åskade innan. Skickas av värdar från 1.21. Valfritt. |
+| `cause` | `i32` | nej | Vad som ändrar det: 0 för vädret självt, 1 för en natt som sovits igenom, 2 för ett plugin och 3 för ett kommando. Skickas av värdar från 1.21. Valfritt. |
 
 ## tick_start
 
@@ -742,6 +758,9 @@ En hot restart förde över en spelare till den här processen. Den kommer i st�
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
 | `how` | [`enum:Adoption`](types.md#adoption) | nej | Hur spelaren kom över. |
+| `connection` | [`handle:connection`](README.md#handles) | nej | Anslutningen. |
+| `address` | `str` | nej | Klientens adress, eller den vidarebefordrade bakom en proxy. |
+| `transferred` | `bool` | nej | Om den kom genom en överföring. |
 
 ## player_move
 
@@ -826,8 +845,9 @@ En klient begärde ett svep, innan servern hanterar det. Paketet anger ingen han
 | `hand` | [`enum:Hand`](types.md#hand) | nej | Huvudhanden. |
 | `item` | `item` | nej | Stacken i huvudhanden, utelämnad när den är tom. Valfritt. |
 | `sneaking` | `bool` | nej | Om servern ser spelaren smyga. |
-| `block` | `block_pos` | nej | Blocket som spelaren tittar på, om ett är inom räckhåll. Valfritt. |
-| `face` | [`enum:Face`](types.md#face) | nej | Sidan av det som spelaren tittar på. Valfritt. |
+| `block` | `block_pos` | nej | Blocket som spelaren tittar på, om ett är inom räckhåll och ingen entitet är framför det. Sedan 1.21. Valfritt. |
+| `face` | [`enum:Face`](types.md#face) | nej | Sidan av det som spelaren tittar på. Sedan 1.21. Valfritt. |
+| `entity` | [`handle:entity`](README.md#handles) | nej | Entiteten spelaren tittar på, om en finns inom räckhåll och inget block är framför den. Sedan 1.21. Valfritt. |
 
 ## player_slot_change
 
@@ -1058,6 +1078,9 @@ Innan en spelare använder en hållen stack utan en riktad block- eller entitets
 | `sneaking` | `bool` | nej | Om servern ser spelaren som smygande. |
 | `handled` | `bool` | ja | Sätt true för att ersätta normal användning. Servern behåller föremålet och tillämpar bara den begärda nedkylningen. |
 | `cooldown_ticks` | `i32` | ja | För en hanterad användning: 0 för ingen nedkylning eller 1 till 72000 tickar för stackens vanliga nedkylningsgrupp. |
+| `block` | `block_pos` | nej | Blocket inom räckhåll som spelaren tittar på, bakom en eventuell entitet. Sedan 1.21. Valfritt. |
+| `face` | [`enum:Face`](types.md#face) | nej | Sidan av det som spelaren tittar på. Sedan 1.21. Valfritt. |
+| `at` | `vec3` | nej | Var på det spelaren tittar, som en plats i världen. Sedan 1.21. Valfritt. |
 
 ## player_crafted
 
@@ -1239,6 +1262,152 @@ En spelares nivå är inte längre den som plugins senast kände till, oavsett o
 | `old_level` | `i32` | nej | Nivån innan. |
 | `new_level` | `i32` | nej | Nivån nu. |
 
+## explosion_blocks
+
+En explosion har skadat och knuffat det den nådde och ska just bryta block. Att avbryta låter dem vara, och explosionen varken syns eller hörs. För att stoppa hela, avbryt `explosion`, som kommer innan någon skadas.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 80 | 1.21 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | nej | Världen. |
+| `center` | `vec3` | nej | Dess mittpunkt. |
+| `power` | `f32` | nej | Dess styrka. |
+| `blocks` | `list:block_pos` | ja | Blocken den bryter, utan luft. En hanterare kan ta bort några och lägga till andra. |
+| `effect` | `str` | nej | Vad den gör med dem: `destroy`, `destroy_with_decay`, där en del av det de släpper går förlorat, eller `trigger`, så som en vindladdning öppnar dörrar. |
+| `yield` | `f32` | ja | Hur mycket av det blocken släpper som blir kvar, från 0 för inget till 1 för allt. Med `destroy_with_decay` är det 1 delat med styrkan. Ett ändligt tal, minst 0. |
+| `source` | `str` | nej | Typen på entiteten som exploderade, eller tom utan någon. |
+| `entity` | [`handle:entity`](README.md#handles) | nej | Entiteten som exploderade, om den fortfarande är i världen. Valfritt. |
+| `uuid` | `str` | nej | UUID:t för entiteten som exploderade, borta eller inte, när servern vet det. Valfritt. |
+| `actor` | `nbt` | nej | Den som utlöste den, som en compound med `uuid` i fyra heltal, när servern vet det. Valfritt. |
+
+## entity_change_block
+
+En entitet som inte är en spelare ska just ändra ett block: en enderman tar eller ställer ner ett, ett fallande block landar, ett får betar, en zombie slår sönder en dörr, en mobb trampar ner åkerjord, en ravager eller en wither krossar det som står i vägen, eller en båt ett näckrosblad. Att avbryta låter blocket vara. Ett fallande block som nekas försvinner och släpper inget.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 81 | 1.21 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nej | Entiteten. |
+| `world` | [`handle:world`](README.md#handles) | nej | Världen. |
+| `pos` | `block_pos` | nej | Blocket. |
+| `from` | `u32` | nej | Tillståndet det har nu. |
+| `state` | `u32` | nej | Tillståndet det får. |
+
+## entity_shoot
+
+En spelare eller en mobb ska just skjuta med en pilbåge eller ett armborst. Utlöses före `entity_spawn` för det som skjuts. Att avbryta håller projektilen utanför världen. Ammunitionen går åt ändå.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 82 | 1.21 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nej | Den som skjuter. |
+| `projectile` | [`handle:entity`](README.md#handles) | nej | Det som skjuts. Det kan läsas och ändras som vilken annan entitet som helst. |
+| `world` | [`handle:world`](README.md#handles) | nej | Världen. |
+| `weapon` | `item` | nej | Pilbågen eller armborstet. |
+| `ammo` | `item` | nej | Det den skjuter med. |
+| `hand` | [`enum:Hand`](types.md#hand) | nej | Handen som håller vapnet. |
+| `force` | `f32` | nej | Hur långt bågen spändes, från 0 till 1, eller en tredjedel av farten ett armborst eller en mobb skjuter med. |
+
+## player_toggle
+
+En spelare ska just börja eller sluta smyga, springa, flyga, glidflyga eller simma, så som klienten eller rörelsen säger. Att avbryta låter spelaren vara som förut, och klienten får veta det.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 83 | 1.21 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
+| `what` | `str` | nej | `sneak`, `sprint`, `fly`, `glide` eller `swim`. |
+| `on` | `bool` | nej | Om spelaren börjar. |
+
+## player_food
+
+En spelares mat ska just ändras för att spelaren äter, blir hungrig eller har en mättnadseffekt. Att avbryta låter mat och mättnad vara som de är.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 84 | 1.21 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
+| `food` | `i32` | ja | Maten efteråt. Ett ändrat värde hålls mellan 0 och 20. |
+| `item` | `item` | nej | Det spelaren äter. Valfritt. |
+| `why` | `str` | nej | `eat`, `hunger` eller `effect`. |
+
+## player_fish
+
+En spelare kastar ut ett fiskespö eller drar in det. Att avbryta ett kast håller kroken utanför världen, och att avbryta resten låter kroken vara där den är.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 86 | 1.21 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
+| `hook` | [`handle:entity`](README.md#handles) | nej | Kroken. |
+| `state` | `str` | nej | `fishing` vid kastet, `caught_fish`, `caught_entity`, `in_ground` eller `reel_in`. |
+| `caught` | [`handle:entity`](README.md#handles) | nej | Entiteten som dras in, eller föremålet som fångades, som inte är i världen än och kan ändras. Valfritt. |
+| `xp` | `i32` | ja | Erfarenheten en fångst ger. Inte under 0. |
+| `hand` | [`enum:Hand`](types.md#hand) | nej | Handen som håller spöet. |
+
+## entity_shear
+
+En spelare ska just klippa en mobb. Att avbryta låter mobben och saxen vara som de är.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 87 | 1.21 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
+| `entity` | [`handle:entity`](README.md#handles) | nej | Mobben. |
+| `item` | `item` | nej | Saxen. |
+| `hand` | [`enum:Hand`](types.md#hand) | nej | Handen som håller den. |
+
+## player_bed
+
+En spelare ska just lägga sig i en säng, eller går ur en. Avbryts det första blir spelaren uppe. Det andra kan inte avbrytas.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 88 | 1.21 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
+| `world` | [`handle:world`](README.md#handles) | nej | Världen. |
+| `pos` | `block_pos` | nej | Sängen. |
+| `what` | `str` | nej | `enter` eller `leave`. |
+| `result` | `str` | nej | Om spelaren får sova: `ok`, `not_possible_now`, `not_safe`, `too_far_away` eller `obstructed`. Bara `ok` frågar: de andra har redan nekats. |
+
+## player_hide
+
+En plugin dolde en spelare eller entitet för en spelare, eller visar den för dem igen. Det berättas i slutet av samma tick. Så länge en plugin lyssnar på detta visas en spelare som ansluter inte för någon, och ingen för dem, förrän pluginerna har hört `player_join`. Den som döljs där har alltså aldrig synts.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 89 | 1.21 | region | nej | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren den döljs för. |
+| `uuid` | `str` | nej | UUID för den eller det som döljs, med små bokstäver och bindestreck. |
+| `hidden` | `bool` | nej | Om de inte längre kan se den. |
+
 ## client_payload
 
 En klient i spel skickade ett eget datapaket på en kanal som plugins har öppnat med `channel_open`. Alla plugins hör det, vem som än öppnade kanalen.
@@ -1344,6 +1513,56 @@ En spelare klickade på ett block för att gräva det. Sker en gång per klick, 
 | `face` | [`enum:Face`](types.md#face) | nej | Sidan som klickades. |
 | `item` | `item` | nej | Föremålet i huvudhanden, utelämnat om den är tom. Valfritt. |
 | `instant` | `bool` | ja | Om blocket går sönder direkt, som gräs gör, och alla block i kreativt läge. Sätt den till true för att ha sönder ett som annars inte skulle gå sönder. False har ingen effekt. |
+
+## player_dig_abort
+
+En spelare släppte ett block inom räckhåll innan det gick sönder, även ett som spelaren inte fick gräva i.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 107 | 1.21 | region | nej | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
+| `pos` | `block_pos` | nej | Blocket. |
+| `item` | `item` | nej | Föremålet i huvudhanden, utelämnas om den är tom. Valfritt. |
+
+## player_release_item
+
+En spelare släppte ett föremål som användes, som en båge eller en sköld, innan det gör det som sker då. Ett föremål som förbrukas, som mat, släpps inte.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 108 | 1.21 | region | nej | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
+| `hand` | [`enum:Hand`](types.md#hand) | nej | Handen det är i. |
+| `item` | `item` | nej | Föremålet. |
+| `ticks` | `i32` | nej | Hur många tick det användes. |
+
+## player_step
+
+En spelares steg är på väg att trycka ner en tryckplatta, trampa ner åkermark eller krossa ett sköldpaddsägg. Avbryts händelsen förblir blocket som det är, och för en platta som spelaren står kvar på kommer frågan igen varje tick. Ett steg på en snubbeltråd meddelas inte.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 109 | 1.21 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
+| `pos` | `block_pos` | nej | Blocket. |
+
+## restart_handoff
+
+En hot restart är på väg att spara världen och lämna över spelarna till den nya processen. `on_unload` kommer efter att den sista pluginens hanterare är klar. Det en hanterare ändrar sparas och följer med. Hanterarna körs från den senast laddade pluginen till den första. Om omstarten misslyckas fortsätter den här processen, och en plugin som har fått `whole_world` får `on_reload` med sin egen version.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 112 | 1.21 | global | nej | `core` |
 
 ## menu_drag
 
@@ -1626,3 +1845,164 @@ En spelare väljer ett erbjudande i en köpmans meny, vilket flyttar in betalnin
 | `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
 | `info` | `nbt` | nej | Vad `menu_info` säger om menyn. |
 | `index` | `i32` | nej | Erbjudandets plats, från 0. Det kan vara ett som inte finns. |
+
+## block_ignite
+
+Eld är på väg att tändas där det inte fanns någon. Det ett plugin eller ett kommando sätter dit utlöser den inte.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 150 | 1.21 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | nej | Världen. |
+| `pos` | `block_pos` | nej | Blocket som ändras. |
+| `state` | `u32` | ja | Det körande blocktillståndets ID som det får. |
+| `was` | `u32` | nej | Det körande blocktillståndets ID som det har nu. |
+| `cause` | `i32` | nej | Vad som gör det, med orsaksnumren i `world_guards_set`. |
+| `source` | `str` | nej | Typen på entiteten bakom det, till exempel `minecraft:player`, eller tom utan någon. |
+| `actor` | `nbt` | nej | Den som ligger bakom, som en compound med `uuid` i fyra heltal. Valfritt. |
+| `from` | `block_pos` | nej | Blocket det kommer från, om det finns något. Valfritt. |
+
+## block_burn
+
+Eld är på väg att bränna upp ett block.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 151 | 1.21 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | nej | Världen. |
+| `pos` | `block_pos` | nej | Blocket som ändras. |
+| `was` | `u32` | nej | Det körande blocktillståndets ID som det har nu. |
+| `cause` | `i32` | nej | Vad som gör det, med orsaksnumren i `world_guards_set`. |
+| `source` | `str` | nej | Typen på entiteten bakom det, till exempel `minecraft:player`, eller tom utan någon. |
+| `actor` | `nbt` | nej | Den som ligger bakom, som en compound med `uuid` i fyra heltal. Valfritt. |
+| `from` | `block_pos` | nej | Blocket det kommer från, om det finns något. Valfritt. |
+
+## block_spread
+
+Ett block är på väg att sprida sig till en annan plats, som eld, gräs och svampar gör.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 152 | 1.21 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | nej | Världen. |
+| `pos` | `block_pos` | nej | Blocket som ändras. |
+| `state` | `u32` | ja | Det körande blocktillståndets ID som det får. |
+| `was` | `u32` | nej | Det körande blocktillståndets ID som det har nu. |
+| `cause` | `i32` | nej | Vad som gör det, med orsaksnumren i `world_guards_set`. |
+| `source` | `str` | nej | Typen på entiteten bakom det, till exempel `minecraft:player`, eller tom utan någon. |
+| `actor` | `nbt` | nej | Den som ligger bakom, som en compound med `uuid` i fyra heltal. Valfritt. |
+| `from` | `block_pos` | nej | Blocket det kommer från, om det finns något. Valfritt. |
+
+## block_form
+
+Ett block är på väg att bildas: snö och is i kylan, sten där lava och vatten möts, betong, äldre koppar, och det en snögolem eller frostvandrare lämnar.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 153 | 1.21 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | nej | Världen. |
+| `pos` | `block_pos` | nej | Blocket som ändras. |
+| `state` | `u32` | ja | Det körande blocktillståndets ID som det får. |
+| `was` | `u32` | nej | Det körande blocktillståndets ID som det har nu. |
+| `cause` | `i32` | nej | Vad som gör det, med orsaksnumren i `world_guards_set`. |
+| `source` | `str` | nej | Typen på entiteten bakom det, till exempel `minecraft:player`, eller tom utan någon. |
+| `actor` | `nbt` | nej | Den som ligger bakom, som en compound med `uuid` i fyra heltal. Valfritt. |
+| `from` | `block_pos` | nej | Blocket det kommer från, om det finns något. Valfritt. |
+
+## block_fade
+
+Ett block är på väg att smälta, dö, torka ut eller slockna: is och snö, gräs, koraller, åkerjord, löv och eld.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 154 | 1.21 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | nej | Världen. |
+| `pos` | `block_pos` | nej | Blocket som ändras. |
+| `state` | `u32` | ja | Det körande blocktillståndets ID som det får. |
+| `was` | `u32` | nej | Det körande blocktillståndets ID som det har nu. |
+| `cause` | `i32` | nej | Vad som gör det, med orsaksnumren i `world_guards_set`. |
+| `source` | `str` | nej | Typen på entiteten bakom det, till exempel `minecraft:player`, eller tom utan någon. |
+| `actor` | `nbt` | nej | Den som ligger bakom, som en compound med `uuid` i fyra heltal. Valfritt. |
+| `from` | `block_pos` | nej | Blocket det kommer från, om det finns något. Valfritt. |
+
+## block_grow
+
+En växt är på väg att växa ett steg eller ett block. Träd och annat som växer många block på en gång utlöser den inte.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 155 | 1.21 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | nej | Världen. |
+| `pos` | `block_pos` | nej | Blocket som ändras. |
+| `state` | `u32` | ja | Det körande blocktillståndets ID som det får. |
+| `was` | `u32` | nej | Det körande blocktillståndets ID som det har nu. |
+| `cause` | `i32` | nej | Vad som gör det, med orsaksnumren i `world_guards_set`. |
+| `source` | `str` | nej | Typen på entiteten bakom det, till exempel `minecraft:player`, eller tom utan någon. |
+| `actor` | `nbt` | nej | Den som ligger bakom, som en compound med `uuid` i fyra heltal. Valfritt. |
+| `from` | `block_pos` | nej | Blocket det kommer från, om det finns något. Valfritt. |
+
+## fluid_flow
+
+Vatten eller lava är på väg att flöda från ett block till nästa.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 156 | 1.21 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | nej | Världen. |
+| `pos` | `block_pos` | nej | Blocket som ändras. |
+| `was` | `u32` | nej | Det körande blocktillståndets ID som det har nu. |
+| `cause` | `i32` | nej | Vad som gör det, med orsaksnumren i `world_guards_set`. |
+| `source` | `str` | nej | Typen på entiteten bakom det, till exempel `minecraft:player`, eller tom utan någon. |
+| `actor` | `nbt` | nej | Den som ligger bakom, som en compound med `uuid` i fyra heltal. Valfritt. |
+| `from` | `block_pos` | nej | Blocket det kommer från, om det finns något. Valfritt. |
+
+## lectern_take
+
+En spelare är på väg att ta boken ur en läspulpet. Avbryts händelsen ligger den kvar.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 180 | 1.21 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
+| `pos` | `block_pos` | nej | Läspulpeten. |
+| `item` | `item` | nej | Boken. |
+
+## book_edit
+
+En spelare har skrivit i en bok eller signerat den, och servern är på väg att spara det. Avbryts händelsen blir boken som den var.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 181 | 1.21 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
+| `slot` | `i32` | nej | Platsen i snabbfältet där boken ligger, från 0, eller 40 för den andra handen. |
+| `before` | `item` | nej | Boken som den är. |
+| `after` | `item` | ja | Boken som den blir. |
+| `signing` | `bool` | nej | Om spelaren signerade den, vilket gör den till en skriven bok. |

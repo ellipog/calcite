@@ -79,6 +79,17 @@ Vanillas høydekarttyper.
 | `motion_blocking` | 4 | Høyeste blokk som hindrer bevegelse eller inneholder væske. |
 | `motion_blocking_no_leaves` | 5 | Som `motion_blocking`, men uten løv. |
 
+### ChunkLayer
+
+Hva `chunk_layer` leser av en chunk.
+
+| Virkning | Verdi | Betydning |
+| --- | --- | --- |
+| `biomes` | 0 | Biomene. |
+| `sky_light` | 1 | Lyset fra himmelen. |
+| `block_light` | 2 | Lyset fra blokker. |
+| `blocks` | 3 | Blokkene. |
+
 ### BlockMirror
 
 Retningen et utvalg blokker speilvendes i før det roteres.
@@ -640,6 +651,17 @@ Volumglidebryteren en klient spiller en lyd under.
 | `voice` | 9 | Stemmer og tale. |
 | `ui` | 10 | Brukergrensesnittet. |
 
+### AsyncWaitEnd
+
+Hva som avsluttet en `async_wait`.
+
+| Virkning | Verdi | Betydning |
+| --- | --- | --- |
+| `result` | 0 | En av pluginens operasjoner har et resultat, eller en socket en melding. |
+| `time_up` | 1 | Ingenting kom i løpet av tiden det ble bedt om. |
+| `limit` | 2 | Ingenting kom i løpet av tiden serveren har til det. |
+| `nothing` | 3 | Ingen av pluginens operasjoner pågår, så ingenting kan komme. |
+
 ## Minneoppsett {#layouts}
 
 Minneoppsettene bruker faste poster i little-endian-format, likt i C, Calx og WASM. Forskyvninger og størrelser angis i byte.
@@ -749,6 +771,24 @@ En hel chunkseksjon på 16 × 16 × 16 med kjøretids-ID-er for blokktilstander 
 | `biomes` | `u32[64]` | 16384 | Kjøretids-ID-er for biomer per celle på 4 × 4 × 4, på indeks `(y * 4 + z) * 4 + x`. |
 | `non_air` | `u32` | 16640 | Antall tilstander som ikke er luft. Ved skriving teller hosten på nytt. |
 | `reserved` | `u32` | 16644 | Null. |
+
+### BlockLook
+
+Hvordan en blokk er der den står, utenom tilstanden. 48 byte, justert til 8 byte.
+
+| Felt | Type | Forskyvning | Betydning |
+| --- | --- | --- | --- |
+| `biome` | `u64` | 0 | Biomet dens, en registeroppføring. |
+| `light` | `i32` | 8 | Det sterkeste av lyset fra himmelen og fra blokker, 0 til 15, om natten som om dagen. |
+| `sky_light` | `i32` | 12 | Lyset fra himmelen. |
+| `block_light` | `i32` | 16 | Lyset fra blokker. |
+| `power` | `u32` | 20 | Redstone-signalet blokken gir mot hver side, fire bit hver: ned, opp, nord, sør, vest og øst. |
+| `around` | `u32` | 24 | Signalet blokken ved hver side gir mot denne, på samme måte. |
+| `direct_power` | `i32` | 28 | Det sterkeste signalet blokkene rundt gir den direkte. |
+| `temperature` | `f32` | 32 | Hvor varmt det er der. Det blir kaldere med høyden. |
+| `downfall` | `f32` | 36 | Hvor vått biomet er. |
+| `stands` | `u32` | 40 | 1 hvis tilstanden det ble spurt om kan stå der, ellers 0. |
+| `working` | `u32` | 44 | For en beholder med lokk, hvor mange spillere som har den åpen, og 65536 i tillegg så lenge en plugin holder den åpen. For en kanaliserer, 1 så lenge den er aktiv. 0 for alle andre blokker. |
 
 ### StageInfo
 
@@ -1124,3 +1164,13 @@ Det `data_folder_stat` fant. 24 byte, justert til 8 byte.
 | `modified` | `i64` | 8 | Når den sist ble endret, i millisekunder siden 1970. |
 | `kind` | `u32` | 16 | En `DataFolderKind`. |
 | `reserved` | `u32` | 20 | Null. |
+
+### AsyncWait
+
+Hva `async_wait` førte til. 16 byte, justert til 8 byte.
+
+| Felt | Type | Forskyvning | Betydning |
+| --- | --- | --- | --- |
+| `op` | `u64` | 0 | Operasjonen, for `async_result`, eller 0 når ingenting kom. |
+| `waited_ms` | `u32` | 8 | Hvor lenge serveren ble holdt igjen, i millisekunder, slik det er registrert i inndataloggen. `server_now_millis` forblir det den var. |
+| `end` | `u32` | 12 | En `AsyncWaitEnd`. |

@@ -43,7 +43,7 @@ En plugin lastes inn selv om den ikke får alle rettighetene den ber om. Konsoll
 | En nettverkskrok for en råpakke serveren sender | Pluginens kall for utgående pakker i samme tick deler et eget tick-budsjett uavhengig av andre kall (se [råpakker](raw-packets.md#budget)). |
 | En annen plugin kaller en av [tjenestene](services.md#time) | Hvert kall får et eget tick-budsjett uavhengig av pluginens egne kall i ticken, men høyst tiden som gjenstår for den som kaller, minus 1 ms. |
 | Et `"mob_ai"`-[lag](providers.md#wraps) som får et kall videresendt fra forrige lag | Det som er igjen av pluginens tick-budsjett som for andre kall i ticken, men høyst tiden som gjenstår for den som kaller, minus 1 ms. Tiden belastes ikke den som kaller. |
-| `on_load`, `on_unload`, `on_reload` og håndtererne for `"server_started"` og `"server_stopping"` | 5 s |
+| `on_load`, `on_unload`, `on_reload` og håndtererne for `"server_started"`, `"server_stopping"` og `"restart_handoff"` | 5 s |
 
 Når en plugin har brukt opp tick-budsjettet, hoppes resten av kallene i samme tick over uten at det teller som en feil. Meldinger og oppgaver som bare kjører én gang, går ikke tapt. De [venter til neste tick](tasks-and-messages.md#messages).
 
@@ -66,11 +66,13 @@ Kode skrevet for Paper holder serveren igjen mens den jobber, og ingenting stopp
 
 Når en slik plugin holder serveren igjen i 50 ms eller mer i én tick, sier loggen hvor lenge og i hvilken håndterer, høyst én gang per 10 sekunder. Et kall som aldri blir ferdig, stoppes etter de 5 sekundene, lenge før `crash-hang-seconds` starter serveren på nytt. Når disse pluginene har holdt en tick igjen i ett sekund til sammen, hoppes de senere kallene deres i den ticken over, som når et budsjett er brukt opp.
 
+En slik plugin kan også vente på nettet, en database eller en annen server midt i et kall, med [`async_wait`](async-io.md#the-calls), slik hovedtråden til Paper gjør. Hele serveren står stille imens. Den tiden går ikke av pluginens budsjett. I en tick kan hver plugin vente like lenge som kallene dens kan ta, 5 sekunder, og alle plugins til sammen 15 sekunder med filene og chunkene de venter på, mindre når `crash-hang-seconds` eller `max-tick-time` er under 25 sekunder. Mens serveren starter, før den første ticken, har hver av dem ett minutt.
+
 Med `require-trusted-plugins=true` må du gi `hold_tick`, eller pluginen må være klarert. Uten den lastes pluginen likevel inn, med de vanlige 10 ms, og konsollen advarer om at den kan slutte å virke.
 
 ### Hva budsjettet måler {#what-a-budget-measures}
 
-Budsjettet teller CPU-tiden plugintråden bruker på kallet, inkludert funksjoner den kaller hos hosten. Ventetid før tråden får kjøre, for eksempel ved overbelastning eller veksling til disk, teller ikke. Tar kallet mer enn fire ganger budsjettet i faktisk tid og minst 50 ms, regnes det likevel som en overskridelse uansett CPU-tid. Slik kan heller ikke kall som sover eller venter på en lås eller I/O, holde igjen ticken. En ramme i en protokolloversetter har minst 1 sekund i faktisk tid, fordi hver ramme over budsjettet kobler fra en spiller. Tid brukt i kallene til [datamappen](data-and-config.md#the-data-folder) teller ikke mot noen av grensene.
+Budsjettet teller CPU-tiden plugintråden bruker på kallet, inkludert funksjoner den kaller hos hosten. Ventetid før tråden får kjøre, for eksempel ved overbelastning eller veksling til disk, teller ikke. Tar kallet mer enn fire ganger budsjettet i faktisk tid og minst 50 ms, regnes det likevel som en overskridelse uansett CPU-tid. Slik kan heller ikke kall som sover eller venter på en lås eller I/O, holde igjen ticken. På Linux regnes ikke tiden maskinen holder tråden igjen, med i den faktiske tiden, for eksempel når alle prosessorene er opptatt eller CPU-grensen til en container er brukt opp. Windows og macOS oppgir ikke hvor lenge det varte, så der regnes den med. En ramme i en protokolloversetter har minst 1 sekund i faktisk tid, fordi hver ramme over budsjettet kobler fra en spiller. Tid brukt i kallene til [datamappen](data-and-config.md#the-data-folder) teller ikke mot noen av grensene.
 
 ### Slik stoppes et kall {#how-a-call-is-stopped}
 

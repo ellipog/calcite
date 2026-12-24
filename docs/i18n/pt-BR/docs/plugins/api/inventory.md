@@ -258,6 +258,24 @@ int32_t calcite_v1_player_item_lore(uint64_t ctx, uint64_t player, const uint8_t
 
 Retorna 0 se a operação for bem-sucedida.
 
+## item_parse
+
+Lê um item escrito como em um comando, por exemplo `minecraft:stick[max_stack_size=5]`. O que vem depois não é lido.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 316 | 1.21 | region, global, server | nenhuma | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_item_parse(uint64_t ctx, const uint8_t* text_ptr, size_t text_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `text` | `str` | O texto. |
+
+Resultado: `bytes`. Um composto NBT: `item`, uma pilha de um, e `read`, quantas unidades UTF-16 do texto ele ocupa, ou então `error`, o que há de errado com ele, em inglês, como um comando diz.
+
 ## menu_info
 
 O menu que um jogador tem aberto, com o que esta chamada mudou nele. O próprio inventário também é um, com o número 0.
@@ -274,7 +292,7 @@ int32_t calcite_v1_menu_info(uint64_t ctx, uint64_t player, uint8_t* out_ptr, si
 | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | O jogador. |
 
-Resultado: `bytes`. Um composto NBT: `number`, outro a cada abertura, `menu`, o ID do tipo de menu, `inventory` para o próprio ou `mount` para o de um animal, `size`, os espaços acima dos do jogador, `slots`, todos eles, e `title`. Os que ele tiver: `container`, o do próprio plugin, `world` e `pos` do bloco, `entity`, `of`, o ID do bloco ou do tipo de entidade, `name`, o que está escrito em uma bigorna, e `offers`, o que um comerciante vende.
+Resultado: `bytes`. Um composto NBT: `number`, outro a cada abertura, `id`, o ID de contêiner que os pacotes trazem, 0 para o próprio, `menu`, o ID do tipo de menu, `inventory` para o próprio ou `mount` para o de um animal, `size`, os espaços acima dos do jogador, `slots`, todos eles, e `title`. Os que ele tiver: `container`, o do próprio plugin, `world` e `pos` do bloco, `entity`, `of`, o ID do bloco ou do tipo de entidade, `name`, o que está escrito em uma bigorna, e `offers`, o que um comerciante vende.
 
 ## inventory_find
 

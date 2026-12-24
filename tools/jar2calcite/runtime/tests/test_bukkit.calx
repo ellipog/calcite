@@ -5,7 +5,7 @@ import jrt.base.{NULL, Ref, Thrown}
 import jrt.build_info
 import jrt.bukkit
 import jrt.bukkit_text.{coded, plain}
-import jrt.classes.{ASYNC_PLAYER_CHAT_EVENT, ASYNC_TURN, BUILD_AS_TEXT, BUKKIT_RUNNABLE, CRAFT_TASK, ENTITY_DAMAGE_BY_ENTITY_EVENT, ENTITY_DAMAGE_EVENT, HASH_SET, ILLEGAL_ARGUMENT_EXCEPTION, ILLEGAL_PLUGIN_ACCESS_EXCEPTION, ILLEGAL_STATE_EXCEPTION, INTEGER, JAVA_PLUGIN, LONG, NAMESPACED_KEY, NO_SUCH_FIELD_ERROR, NULL_POINTER_EXCEPTION, OBJECT, PLAYER_MOVE_EVENT, PLAYER_QUIT_EVENT, PLAYER_TELEPORT_EVENT, RUNTIME_EXCEPTION, TITLE_IMPL, TIMES_IMPL, UNSUPPORTED_OPERATION_EXCEPTION}
+import jrt.classes.{ASYNC_PLAYER_CHAT_EVENT, ASYNC_TURN, BUILD_AS_TEXT, BUKKIT_RUNNABLE, CRAFT_TASK, ENTITY_DAMAGE_BY_ENTITY_EVENT, ENTITY_DAMAGE_EVENT, HASH_SET, ILLEGAL_ARGUMENT_EXCEPTION, ILLEGAL_PLUGIN_ACCESS_EXCEPTION, ILLEGAL_STATE_EXCEPTION, INTEGER, JAVA_PLUGIN, LONG, NAMESPACED_KEY, NO_SUCH_FIELD_ERROR, NULL_POINTER_EXCEPTION, OBJECT, PLAYER_MOVE_EVENT, PLAYER_QUIT_EVENT, PLAYER_TELEPORT_EVENT, RUNTIME_EXCEPTION, THREAD, TITLE_IMPL, TIMES_IMPL, UNSUPPORTED_OPERATION_EXCEPTION}
 import jrt.commands
 import jrt.entities
 import jrt.damage_numbers.{final_damage, put_damage, set_damage}
@@ -123,6 +123,7 @@ fn main() {
     listening()
     game_events()
     tasks()
+    stopping()
     failing_plugins()
     printing()
     garbage()
@@ -317,7 +318,7 @@ fn worlds_and_blocks() {
     assert(worlds.is_liquid(mut vm, again)!, "a block can be set")
     let diamond = enums.material_constant(mut vm, "DIAMOND")!
     if let err(e) = worlds.set_type(mut vm, above, diamond) {
-        throws(mut vm, e, ILLEGAL_ARGUMENT_EXCEPTION, "Cannot set a block to DIAMOND, which isn't a block")
+        throws(mut vm, e, ILLEGAL_ARGUMENT_EXCEPTION, "Provided material must be a block")
     }
     let deep = worlds.block_at(mut vm, world, 0, -100, 0)!
     assert(worlds.is_empty(mut vm, deep)!, "below the world is air")
@@ -900,6 +901,80 @@ fn on_disable(vm: mut Vm, plugin: Ref) ! Thrown {
     let s = bukkit.get_scheduler(mut vm)
     let one = job(mut vm, 1)
     _ = try scheduler.run_task(mut vm, s, plugin, one)
+}
+
+// Where `run_slowly` was. The plugin's own methods have numbers from 0.
+const TEST_FRAME: i32 = 1
+
+// Says when it starts and wakes, for a thread that has something left to do as the server stops. The job's
+// number is how many times it sleeps, a second each.
+fn run_slowly(vm: mut Vm, o: Ref) ! Thrown {
+    if vm.is_a(o, THREAD) {
+        try threads.thread_run(mut vm, o)
+        return
+    }
+    if vm.is_a(o, CRAFT_TASK) {
+        try scheduler.take_turn(mut vm, o)
+        return
+    }
+    if vm.is_a(o, ASYNC_TURN) {
+        try scheduler.take_async_turn(mut vm, o)
+        return
+    }
+    let n = vm.peek_i(o, 0)
+    var i = 0i64
+    if let f = vm.back_to(TEST_FRAME) {
+        i = f.prims[0]
+    } else {
+        vm.host.done.push("{n} starts")
+    }
+    while i64(n) > i {
+        if let err(e) = threads.thread_sleep(mut vm, 1000) {
+            fail vm.leave(e, TEST_FRAME, [], [i])
+        }
+        i += 1
+        vm.host.done.push("{n} woke")
+    }
+}
+
+// What asynchronous tasks and threads of the plugin's own still do once the server stops.
+fn stopping() {
+    var vm = server()
+    vm.hooks.run = run_slowly
+    vm.pausable.run = run_slowly
+    vm.hooks.on_disable = starts_a_thread
+    let plugin = plugin_of(mut vm)
+    let s = bukkit.get_scheduler(mut vm)
+    let three = job(mut vm, 3)
+    _ = scheduler.run_task_async(mut vm, s, plugin, three)!
+    same_lines(ticks(mut vm, 2), ["3 starts", "- 1", "- 2"], "a task that takes a while")
+    // It gets done, and so does what a thread does without a wait. Another's sleep isn't seen through for
+    // long once no task is left.
+    plugins.shut_down(mut vm)
+    same_lines(done(mut vm), ["log INFO [SetHome] Disabling SetHome v6.3", "0 starts", "30 starts", "3 woke", "30 woke", "3 woke", "30 woke", "3 woke", "30 woke"], "and is done as the server stops")
+    // No task holds the stop up for longer than five seconds.
+    var other = server()
+    other.hooks.run = run_slowly
+    other.pausable.run = run_slowly
+    let p = plugin_of(mut other)
+    let its = bukkit.get_scheduler(mut other)
+    let nine = job(mut other, 9)
+    _ = scheduler.run_task_async(mut other, its, p, nine)!
+    _ = ticks(mut other, 2)
+    plugins.shut_down(mut other)
+    let had = done(mut other)
+    assert(had.filter(|l| l == "9 woke").len() == 5, "five seconds of it: {had}")
+    // Recorded from Paper 26.4.1.
+    assert(had[had.len() - 1] == "log ERROR Nag author(s): '[Wilmer, Ann]' of 'SetHome v6.3' about the following: This plugin is not properly shutting down its async tasks when it is being shut down. This task may throw errors during the final shutdown logs and might not complete before process dies.", "and that's said: {had}")
+}
+
+fn starts_a_thread(vm: mut Vm, _plugin: Ref) ! Thrown {
+    for n in [0, 30] {
+        let thread = vm.new_object(THREAD)
+        let work = job(mut vm, n)
+        threads.thread_init_work(mut vm, thread, work)
+        try threads.thread_start(mut vm, thread)
+    }
 }
 
 fn failing_plugins() {

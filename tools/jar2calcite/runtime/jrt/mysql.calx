@@ -1,7 +1,7 @@
 module jrt.mysql
 
 import jrt.base.{NULL, Ref, Thrown}
-import jrt.classes.{MYSQL_BLOB, CJ_COMMUNICATIONS_EXCEPTION, MYSQL_COMMUNICATIONS_EXCEPTION, CONNECT_EXCEPTION, MYSQL_CONNECTION, MYSQL_FACTS, MYSQL_SAVEPOINT, MYSQL_STATEMENT, MYSQL_TRUNCATION, MYSQL_PREPARED, PROPERTIES, MYSQL_INTERRUPTED, MYSQL_ROLLED_BACK, SQLEXCEPTION, SQLFEATURE_NOT_SUPPORTED_EXCEPTION, SQLINTEGRITY_CONSTRAINT_VIOLATION_EXCEPTION, SQLNON_TRANSIENT_CONNECTION_EXCEPTION, SQLSYNTAX_ERROR_EXCEPTION}
+import jrt.classes.{MYSQL_BLOB, CJ_COMMUNICATIONS_EXCEPTION, MYSQL_COMMUNICATIONS_EXCEPTION, CONNECT_EXCEPTION, EOFEXCEPTION, IOEXCEPTION, MYSQL_CONNECTION, MYSQL_FACTS, MYSQL_SAVEPOINT, MYSQL_STATEMENT, MYSQL_TRUNCATION, MYSQL_PREPARED, PROPERTIES, MYSQL_INTERRUPTED, MYSQL_ROLLED_BACK, SOCKET_EXCEPTION, SOCKET_TIMEOUT_EXCEPTION, SQLEXCEPTION, SQLFEATURE_NOT_SUPPORTED_EXCEPTION, SQLINTEGRITY_CONSTRAINT_VIOLATION_EXCEPTION, SQLNON_TRANSIENT_CONNECTION_EXCEPTION, SQLSYNTAX_ERROR_EXCEPTION, UNKNOWN_HOST_EXCEPTION}
 import jrt.charsets.{new_byte_array}
 import jrt.data.{Data}
 import jrt.jobs.{NEVER, pause, until}
@@ -11,7 +11,7 @@ import jrt.properties
 import jrt.sql.{init_code_cause, sql_error}
 import jrt.throwable.{init_both}
 import jrt.vm.{Vm, Want}
-import jrt.waits.{TALK_FRAME}
+import jrt.waits.{TALK_FRAME, WAIT_FRAME}
 import std.url.{decode}
 
 // MySQL's driver, by the names of the one Paper has. That one is under the GPL, so it can't be translated
@@ -30,7 +30,8 @@ const CATALOG: usize = 2
 const WHY: usize = 3
 // Its numbers: the socket's at the host, whether it's closed, whether each statement is a transaction of its
 // own, whether it only reads, how long it waits for an answer, how many savepoints it has made, when
-// something last went out and came in, and whether something came that nobody has looked at yet.
+// something last went out and came in, whether something came that nobody has looked at yet, how long it waits
+// for the server to take it, and whether that has.
 const SOCKET: usize = 0
 const IS_CLOSED: usize = 1
 const COMMITS: usize = 2
@@ -40,9 +41,16 @@ const SAVES: usize = 5
 const SENT: usize = 6
 const HEARD: usize = 7
 const HAS_NEWS: usize = 8
+const OPEN_LIMIT: usize = 9
+const IS_THERE: usize = 10
 
 /// What the server takes of a write at once.
 const MOST: usize = 1048576
+
+/// What a thread waits for that can't ask yet.
+const BUSY: str = "a database's connection that another thread uses"
+/// Why a connection is over that another thread cut off.
+const CUT_OFF: str = "Socket closed"
 
 const LINK_FAILED: str = "08S01"
 const NOT_MADE: str = "08001"
@@ -214,6 +222,8 @@ pub fn connect(vm: mut Vm, _this: Ref, url: Ref, info: Ref) -> Ref ! Thrown {
     vm.put_i(c, COMMITS, 1)
     let limit = i64.parse(try setting(mut vm, settings, "socketTimeout")) ?? 0
     vm.put_l(c, LIMIT, limit)
+    let open_limit = i64.parse(try setting(mut vm, settings, "connectTimeout")) ?? 0
+    vm.put_l(c, OPEN_LIMIT, open_limit)
     var seed: List<u8> = []
     while seed.len() < 20 {
         seed.push(u8.wrap(vm.host.random_bits() >> 24))
@@ -224,9 +234,8 @@ pub fn connect(vm: mut Vm, _this: Ref, url: Ref, info: Ref) -> Ref ! Thrown {
         database: address.database.copy(),
         counts_changed: is_on(try setting(mut vm, settings, "useAffectedRows"), false),
         many_statements: is_on(try setting(mut vm, settings, "allowMultiQueries"), false),
-        // Without TLS switched off, the driver on Paper would send the password through that, to a server
-        // whose certificate it doesn't check either.
-        takes_key: is_on(try setting(mut vm, settings, "allowPublicKeyRetrieval"), false) or not has_no_tls,
+        takes_key: is_on(try setting(mut vm, settings, "allowPublicKeyRetrieval"), false),
+        would_encrypt: not has_no_tls,
         seed: seed,
     }
     vm.set_data(c, Data.MySql(Box(Part.Line(Talk.new(login)))))
@@ -304,9 +313,12 @@ fn answer(vm: mut Vm, c: Ref, what: Question) ! Thrown {
         has_asked = f.prims[0] != 0
     }
     if not has_asked {
-        try is_open(mut vm, c)
+        // One that waited for its turn asks once it has that.
+        if not vm.goes_into(WAIT_FRAME) {
+            try is_open(mut vm, c)
+        }
         let ends = until(mut vm, NEVER)
-        match pause(mut vm, Want { what: "a database's connection that another thread uses", check: is_idle, on: c, until: ends, breaks: false }) {
+        match pause(mut vm, Want { what: BUSY, check: is_idle, on: c, until: ends, breaks: false }) {
             ok(_) => try is_open(mut vm, c),
             err(e) => fail vm.leave(e, TALK_FRAME, [], [0]),
         }
@@ -336,12 +348,13 @@ fn is_idle(vm: mut Vm, c: Ref, _n: i64) -> bool {
     return true
 }
 
-// Takes over what the host has for it, and says whether there's something new since the last look.
+// Takes over what the host has for it, and says whether there's something new since the last look. One
+// that another thread has cut off has nothing more to come.
 fn has_news(vm: mut Vm, c: Ref, _n: i64) -> bool {
     for news in vm.host.socket_news(vm.peek_l(c, SOCKET)) {
         vm.put_i(c, HAS_NEWS, 1)
         match news {
-            Opened => {},
+            Opened => vm.put_i(c, IS_THERE, 1),
             Came(bytes) => {
                 let now = vm.now_millis()
                 vm.put_l(c, HEARD, now)
@@ -352,9 +365,7 @@ fn has_news(vm: mut Vm, c: Ref, _n: i64) -> bool {
                 }
             },
             Ended(why) => {
-                // Of one that never opened, that's all the server says.
-                let words: String = if why == "closed" and vm.peek_l(c, HEARD) == 0 { "Connection refused" } else { why.copy() }
-                let text = vm.new_text(words)
+                let text = vm.new_text(why.copy())
                 vm.put_r(c, WHY, text)
             },
         }
@@ -368,7 +379,7 @@ fn send(vm: mut Vm, c: Ref, bytes: List<u8>) ! Thrown {
     while from < bytes.len() {
         let end = bytes.len().min(from + MOST)
         if not vm.host.socket_send(socket, bytes[from..end].copy()) {
-            fail lost(mut vm, c, "the server refused to send")
+            fail over(mut vm, c)
         }
         from = end
     }
@@ -401,27 +412,38 @@ fn taken(vm: mut Vm, c: Ref) -> List<Answer> {
 /// connection's `Talk`.
 //~ pausable
 fn converse(vm: mut Vm, c: Ref) ! Thrown {
-    let limit = vm.peek_l(c, LIMIT)
+    // What came during a wait is in the `Talk` by now and may be all there was to wait for, so a
+    // thread that goes on ends its wait before it looks at that.
+    var goes_on = vm.goes_into(WAIT_FRAME)
     loop {
-        match next_move(mut vm, c) {
-            Done => break,
-            Send(bytes) => try send(mut vm, c, bytes),
-            More => {
-                let over = vm.peek_r(c, WHY)
-                if over != NULL {
-                    let text = try vm.text(over)
-                    fail lost(mut vm, c, text)
-                }
-                if not has_news(mut vm, c, 0) and vm.waits.pins > 0 {
-                    fail lost(mut vm, c, "Calcite can't wait for the database here, since the whole server would stop. A scheduled task or another thread can")
-                }
-                let ends = until(mut vm, if limit > 0 { limit * 1000000 } else { NEVER })
-                if not try pause(mut vm, Want { what: "a database's answer", check: has_news, on: c, until: ends, outside: true, breaks: false }) {
-                    fail lost(mut vm, c, "Read timed out")
-                }
-                vm.put_i(c, HAS_NEWS, 0)
-            },
+        if not goes_on {
+            // One that was cut off here said goodbye to the server instead of what it was at.
+            if text_or_none(vm, vm.peek_r(c, WHY)) == CUT_OFF {
+                fail over(mut vm, c)
+            }
+            match next_move(mut vm, c) {
+                Done => break,
+                Send(bytes) => {
+                    try send(mut vm, c, bytes)
+                    continue
+                },
+                More => {},
+            }
+            if vm.peek_r(c, WHY) != NULL {
+                fail over(mut vm, c)
+            }
         }
+        goes_on = false
+        let is_there = vm.peek_i(c, IS_THERE) != 0
+        let limit = vm.peek_l(c, if is_there { LIMIT } else { OPEN_LIMIT })
+        let ends = until(mut vm, if limit > 0 { limit * 1000000 } else { NEVER })
+        if not try pause(mut vm, Want { what: "a database's answer", check: has_news, on: c, until: ends, outside: true, breaks: false }) {
+            if ends > vm.now_nanos() {
+                fail lost(mut vm, c, IOEXCEPTION, "Calcite can't wait any longer for the database here, since the whole server stands still meanwhile. A scheduled task or another thread can")
+            }
+            fail lost(mut vm, c, SOCKET_TIMEOUT_EXCEPTION, if is_there { "Read timed out" } else { "Connect timed out" })
+        }
+        vm.put_i(c, HAS_NEWS, 0)
     }
     let why = trouble(vm, c)
     if not why.is_empty() {
@@ -440,8 +462,29 @@ fn trouble(vm: Vm, c: Ref) -> String {
     return String()
 }
 
+fn text_or_none(vm: Vm, o: Ref) -> String {
+    return if let ok(text) = vm.text(o) { text } else { String() }
+}
+
+// The connection has ended, by the server's side or another thread's.
+fn over(vm: mut Vm, c: Ref) -> Thrown {
+    let why = text_or_none(vm, vm.peek_r(c, WHY))
+    if why == CUT_OFF {
+        return lost(mut vm, c, SOCKET_EXCEPTION, why)
+    }
+    if vm.peek_i(c, IS_THERE) != 0 {
+        return lost(mut vm, c, EOFEXCEPTION, "Can not read response from server. Expected to read 4 bytes, read 0 bytes before connection was unexpectedly lost.")
+    }
+    if why.contains("resolve") {
+        let to = text_or_none(vm, vm.peek_r(c, ADDRESS))
+        return lost(mut vm, c, UNKNOWN_HOST_EXCEPTION, if let a = address_of(to) { a.host.copy() } else { why })
+    }
+    // Of one that never opened, that's all the server says.
+    return lost(mut vm, c, CONNECT_EXCEPTION, if why == "closed" { "Connection refused" } else { why })
+}
+
 // The connection is gone, with what it says of when it last did anything.
-fn lost(vm: mut Vm, c: Ref, why: String) -> Thrown {
+fn lost(vm: mut Vm, c: Ref, class: i32, why: String) -> Thrown {
     vm.host.socket_close(vm.peek_l(c, SOCKET))
     vm.put_i(c, IS_CLOSED, 1)
     let heard = vm.peek_l(c, HEARD)
@@ -452,7 +495,7 @@ fn lost(vm: mut Vm, c: Ref, why: String) -> Thrown {
         "The last packet successfully received from the server was {vm.now_millis() - heard} milliseconds ago. The last packet sent successfully to the server was {since} milliseconds ago."
     }
     let message = vm.new_text("Communications link failure\n\n{words}")
-    let raised = vm.raise(CONNECT_EXCEPTION, why)
+    let raised = vm.raise(class, why)
     let socket_error = vm.caught(raised)
     let inner = vm.new_object(CJ_COMMUNICATIONS_EXCEPTION)
     init_both(mut vm, inner, message, socket_error)
@@ -489,9 +532,11 @@ fn refused(vm: mut Vm, f: Failure) -> Thrown {
 
 // The connection.
 
+/// Fails for a connection that's closed. A thread that goes on after a wait hears that from where it
+/// waited, which has to end first.
 pub fn is_open(vm: mut Vm, c: Ref) ! Thrown {
     try vm.not_null(c)
-    if vm.peek_i(c, IS_CLOSED) != 0 {
+    if vm.peek_i(c, IS_CLOSED) != 0 and not vm.goes_on() {
         fail sql_error(mut vm, SQLNON_TRANSIENT_CONNECTION_EXCEPTION, "No operations allowed after connection closed.", NOT_OPEN)
     }
 }
@@ -642,10 +687,35 @@ pub fn rollback(vm: mut Vm, this: Ref) ! Thrown {
     _ = try ask(mut vm, this, "ROLLBACK")
 }
 
+/// Waits for what another thread asks on it. Where nothing would end that, it closes at once.
 //@ com/mysql/cj/jdbc/ConnectionImpl.close()V
-//@ com/mysql/cj/jdbc/ConnectionImpl.abort(Ljava/util/concurrent/Executor;)V
+//~ pausable
 pub fn close(vm: mut Vm, this: Ref) ! Thrown {
     try vm.not_null(this)
+    if not vm.goes_into(WAIT_FRAME) and vm.peek_i(this, IS_CLOSED) != 0 {
+        return
+    }
+    let ends = until(mut vm, NEVER)
+    if let err(e) = pause(mut vm, Want { what: BUSY, check: is_idle, on: this, until: ends, breaks: false }) {
+        _ = try vm.landed(e)
+    }
+    hang_up(mut vm, this)
+}
+
+/// Closes it whoever uses it, and a thread that waits for an answer hears so.
+//@ com/mysql/cj/jdbc/ConnectionImpl.abort(Ljava/util/concurrent/Executor;)V
+pub fn abort(vm: mut Vm, this: Ref, _executor: Ref) ! Thrown {
+    try vm.not_null(this)
+    if vm.peek_i(this, IS_CLOSED) != 0 {
+        return
+    }
+    let words = vm.new_text(CUT_OFF)
+    vm.put_r(this, WHY, words)
+    vm.put_i(this, HAS_NEWS, 1)
+    hang_up(mut vm, this)
+}
+
+fn hang_up(vm: mut Vm, this: Ref) {
     if vm.peek_i(this, IS_CLOSED) != 0 {
         return
     }
@@ -670,7 +740,7 @@ pub fn is_closed(vm: Vm, this: Ref) -> bool ! Thrown {
 //~ pausable
 pub fn is_valid(vm: mut Vm, this: Ref, seconds: i32) -> bool ! Thrown {
     try vm.not_null(this)
-    if vm.peek_i(this, IS_CLOSED) != 0 {
+    if not vm.goes_on() and vm.peek_i(this, IS_CLOSED) != 0 {
         return false
     }
     let limit = vm.peek_l(this, LIMIT)

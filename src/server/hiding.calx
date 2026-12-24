@@ -1,0 +1,247 @@
+/// What plugins hide from one player's client (CAL-2835, D2585): other players and entities, which
+/// it's told nothing of. `ChunkMap.TrackedEntity.updatePlayer`'s place in the server asks `keeps`
+/// before it pairs an entity with a player, and that's the only one that does. The packets that
+/// name a hidden one though they're of something else, or go to everyone, are gone through on
+/// their way to the client, `sift`: a tab list entry, which may also be of one who's only kept off the
+/// list, a waypoint, a vehicle's riders, who picked
+/// an item up, who did a damage, whose crack in a block it is, who holds a lead and a sound that
+/// goes with an entity.
+///
+/// A player who joins while a plugin that hides players has yet to hear of it is kept from everyone,
+/// and everyone from them, so one the plugin hides then was never seen.
+///
+/// A connection has a `Hiding` only while something may be hidden from its player, so where no
+/// plugin hides anything it costs nothing.
+module server.hiding
+
+import protocol.play.{ClientboundBlockDestruction, ClientboundDamageEvent, ClientboundPlayerInfoRemove, ClientboundPlayerInfoUpdate, ClientboundSetEntityLink, ClientboundSetPassengers, ClientboundSoundEntity, ClientboundTakeItemEntity, ClientboundWaypoint, UPDATE_LISTED}
+import protocol.state.{State}
+import protocol.wire.{Packet, Reader, Wire}
+
+// How many entity IDs are kept before those of entities that are gone are taken out.
+const MANY_IDS: usize = 256
+
+/// A plugin that turned what a player sees of one entity, and the version of it that did, none
+/// until the end of the tick it did it in.
+pub struct Keeper {
+    pub plugin: String
+    pub epoch: u64? = none
+}
+
+/// What a packet comes to for the player.
+pub enum Sifted {
+    Same
+    Nothing
+    Info(ClientboundPlayerInfoUpdate)
+    Gone(ClientboundPlayerInfoRemove)
+    Riders(ClientboundSetPassengers)
+    Damage(ClientboundDamageEvent)
+}
+
+/// Who and what everyone's kept from.
+pub struct Everyone {
+    /// Those plugins hide from all who aren't shown them.
+    pub unseen: Set<(i64, i64)> = Set<(i64, i64)>()
+    /// The players who joined and plugins have yet to hear of.
+    pub joining: Set<(i64, i64)> = Set<(i64, i64)>()
+}
+
+impl Everyone {
+    pub fn is_empty(self) -> bool {
+        return self.unseen.is_empty() and self.joining.is_empty()
+    }
+}
+
+/// What one player's client isn't told of.
+pub struct Hiding {
+    /// The player themselves, whom nothing hides from them.
+    me: (i64, i64)
+    /// What plugins turned for the player, by UUID: hidden, where everyone sees it, and shown,
+    /// where nobody does, `unseen`.
+    turned: Map<(i64, i64), List<Keeper>> = Map<(i64, i64), List<Keeper>>()
+    /// The players who were there as they joined, till plugins hear of it.
+    pub unmet: Set<(i64, i64)> = Set<(i64, i64)>()
+    /// The players a plugin keeps off the player's tab list, though their client has them.
+    unlist: Set<(i64, i64)> = Set<(i64, i64)>()
+    /// The entity IDs of what's hidden, as far as it's been near the player.
+    ids: Set<i32> = Set<i32>()
+    /// How many of `ids` there may be before they're gone through.
+    most: usize = MANY_IDS
+}
+
+impl Hiding {
+    pub fn new(me: (i64, i64)) -> Hiding {
+        return Hiding { me: me }
+    }
+
+    /// Whether what has the UUID `who` is hidden from the player, where everyone's kept from `all`.
+    pub fn keeps(self, who: (i64, i64), all: Everyone) -> bool {
+        if who == self.me { return false }
+        return self.turned.contains(who) != all.unseen.contains(who) or self.unmet.contains(who) or all.joining.contains(who)
+    }
+
+    /// Whether nothing is hidden from the player that others see.
+    pub fn is_idle(self) -> bool {
+        return self.turned.is_empty() and self.unmet.is_empty() and self.unlist.is_empty()
+    }
+
+    /// Keeps the player `who` off the tab list, or on it where that's `on`.
+    pub fn list(mut self, who: (i64, i64), on: bool) {
+        if on { self.unlist.remove(who) } else { self.unlist.insert(who) }
+    }
+
+    /// The players kept off the tab list.
+    pub fn unlisted(self) -> List<(i64, i64)> {
+        var all = List<(i64, i64)>()
+        for who in self.unlist { all.push(who) }
+        return all
+    }
+
+    /// Whether the entity ID `id` is of one that's hidden.
+    pub fn hides_id(self, id: i32) -> bool {
+        return self.ids.contains(id)
+    }
+
+    pub fn note(mut self, id: i32) {
+        self.ids.insert(id)
+    }
+
+    pub fn forget(mut self, id: i32) {
+        self.ids.remove(id)
+    }
+
+    /// `plugin` hides `who`, or shows it where that isn't `hide`. It's `turned` for the player as
+    /// long as one plugin has it turned from what everyone gets.
+    pub fn turn(mut self, who: (i64, i64), plugin: String, hide: bool, all: Everyone) {
+        let turns = hide != all.unseen.contains(who)
+        var by = self.turned.remove(who) ?? List<Keeper>()
+        by.retain(|k| k.plugin != plugin)
+        if turns { by.push(Keeper { plugin: plugin.copy() }) }
+        if not by.is_empty() { self.turned.insert(who, by) }
+    }
+
+    /// Forgets what plugins turned of `who`, as what everyone sees of it changes.
+    pub fn reset(mut self, who: (i64, i64)) {
+        _ = self.turned.remove(who)
+    }
+
+    /// Takes out what plugins turned that are gone, `epoch_of` none, or are another version now,
+    /// and gives whose UUIDs that changed.
+    pub fn expire<F: Fn(String) -> u64?>(mut self, epoch_of: F) -> List<(i64, i64)> {
+        var changed = List<(i64, i64)>()
+        var all = List<(i64, i64)>()
+        for (who, _) in self.turned { all.push(who) }
+        for who in all {
+            var kept = List<Keeper>()
+            for k in self.turned.remove(who) ?? List<Keeper>() {
+                let now = epoch_of(k.plugin) else continue
+                if let was = k.epoch { if was != now { continue } }
+                kept.push(Keeper { plugin: k.plugin.copy(), epoch: some(now) })
+            }
+            if kept.is_empty() { changed.push(who) } else { self.turned.insert(who, kept) }
+        }
+        return changed
+    }
+
+    /// Whether so many IDs are kept that those of what's gone should be taken out.
+    pub fn is_full(self) -> bool {
+        return self.ids.len() > self.most
+    }
+
+    /// Keeps only the IDs of what `is_here`.
+    pub fn prune<F: Fn(i32) -> bool>(mut self, is_here: F) {
+        var left = Set<i32>()
+        for id in self.ids { if is_here(id) { left.insert(id) } }
+        self.most = MANY_IDS.max(left.len() * 2)
+        self.ids = left
+    }
+
+    /// What `packet`, a play packet of an ID `names_someone` is true for, comes to for the player.
+    /// One that can't be read goes as it is.
+    pub fn sift(self, pid: i32, packet: List<u8>, all: Everyone) -> Sifted {
+        let play = State.Play
+        if pid == ClientboundPlayerInfoUpdate.id(play) {
+            let p = read_as<ClientboundPlayerInfoUpdate>(packet) else return Sifted.Same
+            var left = p.copy()
+            left.info.entries.retain(|e| not self.keeps((e.id.most, e.id.least), all))
+            var is_same = left.info.entries.len() == p.info.entries.len()
+            if not self.unlist.is_empty() and left.info.actions & UPDATE_LISTED != 0 {
+                for e in mut left.info.entries {
+                    if e.listed and self.unlist.contains((e.id.most, e.id.least)) {
+                        e.listed = false
+                        is_same = false
+                    }
+                }
+            }
+            if is_same { return Sifted.Same }
+            return if left.info.entries.is_empty() { Sifted.Nothing } else { Sifted.Info(left) }
+        }
+        if pid == ClientboundPlayerInfoRemove.id(play) {
+            let p = read_as<ClientboundPlayerInfoRemove>(packet) else return Sifted.Same
+            var left = p.copy()
+            left.profile_ids.retain(|id| not self.keeps((id.most, id.least), all))
+            if left.profile_ids.len() == p.profile_ids.len() { return Sifted.Same }
+            return if left.profile_ids.is_empty() { Sifted.Nothing } else { Sifted.Gone(left) }
+        }
+        if pid == ClientboundWaypoint.id(play) {
+            let p = read_as<ClientboundWaypoint>(packet) else return Sifted.Same
+            // Its body starts with what it's of: a UUID, `Either.left`, or a name.
+            var r = Reader.new(p.body.copy())
+            if let ok(is_uuid) = r.bool() {
+                if is_uuid {
+                    if let ok(who) = r.uuid() {
+                        if self.keeps((who.most, who.least), all) { return Sifted.Nothing }
+                    }
+                }
+            }
+            return Sifted.Same
+        }
+        if self.ids.is_empty() { return Sifted.Same }
+        if pid == ClientboundSetPassengers.id(play) {
+            let p = read_as<ClientboundSetPassengers>(packet) else return Sifted.Same
+            var left = p.copy()
+            left.passengers.retain(|id| not self.ids.contains(id))
+            return if left.passengers.len() == p.passengers.len() { Sifted.Same } else { Sifted.Riders(left) }
+        }
+        if pid == ClientboundDamageEvent.id(play) {
+            let p = read_as<ClientboundDamageEvent>(packet) else return Sifted.Same
+            // Each is the entity's ID and one, with 0 for none.
+            let hides_cause = self.ids.contains(p.source_cause - 1)
+            let hides_direct = self.ids.contains(p.source_direct - 1)
+            if not hides_cause and not hides_direct { return Sifted.Same }
+            var left = p
+            if hides_cause { left.source_cause = 0 }
+            if hides_direct { left.source_direct = 0 }
+            return Sifted.Damage(left)
+        }
+        let named = if pid == ClientboundTakeItemEntity.id(play) {
+            if let p = read_as<ClientboundTakeItemEntity>(packet) { p.collector_id } else { return Sifted.Same }
+        } else if pid == ClientboundBlockDestruction.id(play) {
+            if let p = read_as<ClientboundBlockDestruction>(packet) { p.entity_id } else { return Sifted.Same }
+        } else if pid == ClientboundSetEntityLink.id(play) {
+            if let p = read_as<ClientboundSetEntityLink>(packet) { p.dest } else { return Sifted.Same }
+        } else if pid == ClientboundSoundEntity.id(play) {
+            if let p = read_as<ClientboundSoundEntity>(packet) { p.entity } else { return Sifted.Same }
+        } else {
+            return Sifted.Same
+        }
+        return if self.ids.contains(named) { Sifted.Nothing } else { Sifted.Same }
+    }
+}
+
+/// Whether a play packet of the ID `pid` may name an entity or player it isn't of, or goes to
+/// everyone, so `sift` has to look at it.
+pub fn names_someone(pid: i32) -> bool {
+    let play = State.Play
+    return pid == ClientboundPlayerInfoUpdate.id(play) or pid == ClientboundPlayerInfoRemove.id(play) or pid == ClientboundWaypoint.id(play) or pid == ClientboundSetPassengers.id(play) or
+        pid == ClientboundTakeItemEntity.id(play) or pid == ClientboundDamageEvent.id(play) or pid == ClientboundBlockDestruction.id(play) or pid == ClientboundSetEntityLink.id(play) or
+        pid == ClientboundSoundEntity.id(play)
+}
+
+// The packet in `bytes`, after its ID.
+fn read_as<T: Wire + Packet>(bytes: List<u8>) -> T? {
+    var r = Reader.new(bytes.copy())
+    if let err(_) = r.varint() { return none }
+    if let ok(p) = T.read(mut r) { return some(p) }
+    return none
+}

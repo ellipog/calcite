@@ -9,16 +9,19 @@ import jrt.jobs.{run_due}
 import jrt.outside.{FileError, SqlAsk}
 import jrt.sql.{get_code, init_code}
 import jrt.sqlite
-import jrt.threads.{thread_init_both, thread_run, thread_sleep, thread_start}
+import jrt.threads.{thread_init_both, thread_join, thread_run, thread_sleep, thread_start}
 import jrt.vm.{MESSAGE, Vm}
 import plugin.sql_engine.{Engine, SqlAsk as ServerAsk}
 import std.fs.{exists, remove_dir_all, temp_dir}
 import std.memory.{Global}
 import std.path.{join}
+import std.thread.{sleep}
 
 struct Server {
     engine: Engine = Engine {}
     folder: String
+    // After how many nanoseconds a call goes on off the tick, or none where it never does.
+    holds: u64? = none
 }
 
 // As `runtime/real/host.calx` and `src/plugin/data_folder.calx` do between them.
@@ -27,17 +30,18 @@ fn answers(ask: SqlAsk) -> List<u8> ! FileError {
     let there = match ask {
         Open(path, flags) => ServerAsk.Open(path.copy() ?? "", flags),
         Close(id) => ServerAsk.Close(id),
-        Run(id, text) => ServerAsk.Run(id, text.copy()),
+        Run(id, text, later) => ServerAsk.Run(id, text.copy(), later),
         Prepare(id, text) => ServerAsk.Prepare(id, text.copy()),
-        Step(id, values, most) => ServerAsk.Step(id, values.copy(), most),
+        Step(id, values, most, later) => ServerAsk.Step(id, values.copy(), most, later),
+        Result(call, wait) => ServerAsk.Result(call, wait),
         Reset(id, finish) => ServerAsk.Reset(id, finish),
         Set(id, what, value) => ServerAsk.Set(id, what, value),
         Columns(id) => ServerAsk.Columns(id),
         Copy(id, name, path, restore) => ServerAsk.Copy(id, name.copy(), path.copy(), restore),
-        Attach(id, path, name) => ServerAsk.Run(id, "ATTACH DATABASE '{path.copy() ?? ":memory:"}' AS '{name}'".to_bytes()),
+        Attach(id, path, name) => ServerAsk.Run(id, "ATTACH DATABASE '{(path.copy() ?? ":memory:").replace("'", "''")}' AS '{name}'".to_bytes(), false),
     }
     let file = if let path = there.path() { some(join(s.folder, path.trim_prefix("plugins/Homes/"))) } else { none }
-    let out = match s.engine.answer(there, file, true, 0) {
+    let out = match s.engine.answer(there, file, true, 0, s.holds) {
         ok(bytes) => some(bytes),
         err(_) => none,
     }
@@ -66,6 +70,7 @@ fn main() {
     attaches(mut vm)
     addresses(mut vm)
     locks(mut vm)
+    off_the_tick(mut vm)
     assert(exists(join(folder, "homes.db")))
     var server = unsafe { Global<Server>.take() }!
     server.engine.close_all()
@@ -73,12 +78,22 @@ fn main() {
     println("sqlite: all passed")
 }
 
-// A thread of the plugin's, by its name: `holds` has the database for 100 ms, and `asks` runs into that.
 fn job(vm: mut Vm, o: Ref) ! Thrown {
     if vm.is_a(o, THREAD) {
         try thread_run(mut vm, o)
         return
     }
+    try work(mut vm, o)
+    has_come_back(vm)
+}
+
+// A plugin's method may wait again after what it just did.
+fn has_come_back(vm: Vm) {
+    assert(not vm.goes_on(), "it left a wait behind, after `{vm.host.done.join(" ")}`")
+}
+
+// A thread of the plugin's, by its name: `holds` has the database for 100 ms, and `asks` runs into that.
+fn work(vm: mut Vm, o: Ref) ! Thrown {
     let db = vm.peek_r(o, 1)
     if vm.text(vm.peek_r(o, 0))! == "asks" {
         let text = sql(mut vm, "select v from l; insert into l values ('asked')")
@@ -86,18 +101,45 @@ fn job(vm: mut Vm, o: Ref) ! Thrown {
         vm.host.done.push("asked")
         return
     }
-    if vm.back_to(1) == none {
-        exec(mut vm, db, "begin immediate; insert into l values ('held')")
+    if vm.text(vm.peek_r(o, 0))! == "steps" {
+        var write: i64 = 0
+        if let f = vm.back_to(2) {
+            write = f.prims[0]
+        } else {
+            write = prepare(mut vm, db, "insert into l values ('stepped')")
+            has_come_back(vm)
+        }
+        match sqlite.step(mut vm, db, write) {
+            ok(code) => assert(code == 101),
+            err(e) => fail vm.leave(e, 2, [], [write]),
+        }
+        vm.host.done.push("stepped")
+        return
+    }
+    var at = if let f = vm.back_to(1) { f.prims[0] } else { 0i64 }
+    if at == 0 {
+        let text = sql(mut vm, "begin immediate; insert into l values ('held')")
+        if let err(e) = sqlite.exec(mut vm, db, text) {
+            fail vm.leave(e, 1, [], [0])
+        }
+        has_come_back(vm)
         vm.host.done.push("held")
+        at = 1
     }
-    if let err(e) = thread_sleep(mut vm, 100) {
-        fail vm.leave(e, 1, [], [])
+    if at == 1 {
+        if let err(e) = thread_sleep(mut vm, 100) {
+            fail vm.leave(e, 1, [], [1])
+        }
+        has_come_back(vm)
     }
-    exec(mut vm, db, "commit")
+    let text = sql(mut vm, "commit")
+    if let err(e) = sqlite.exec(mut vm, db, text) {
+        fail vm.leave(e, 1, [], [2])
+    }
     vm.host.done.push("given back")
 }
 
-fn begin(vm: mut Vm, what: str, db: Ref) {
+fn begin(vm: mut Vm, what: str, db: Ref) -> Ref {
     let o = vm.new_object(PACKAGE)
     let name = t(mut vm, what)
     vm.put_r(o, 0, name)
@@ -105,6 +147,7 @@ fn begin(vm: mut Vm, what: str, db: Ref) {
     let thread = vm.new_object(THREAD)
     thread_init_both(mut vm, thread, o, name)!
     thread_start(mut vm, thread)!
+    return thread
 }
 
 // Two connections to one file: SQLite waits for a lock as long as the busy timeout says, and the thread
@@ -117,12 +160,10 @@ fn locks(vm: mut Vm) {
     let b = open(mut vm, "locks.db")!
     exec(mut vm, a, "create table l (v text)")
     sqlite.busy_timeout(mut vm, b, 3000)!
-    begin(mut vm, "holds", a)
-    begin(mut vm, "asks", b)
+    _ = begin(mut vm, "holds", a)
+    _ = begin(mut vm, "asks", b)
     for _ in 0..5 {
-        vm.host.clock += 50
-        let now = vm.host.now_millis()
-        run_due(mut vm, now)
+        tick(mut vm)
         vm.host.done.push("-")
     }
     is(vm.host.done.join(" "), "held - given back asked - - - -", "one waits for the other")
@@ -130,10 +171,8 @@ fn locks(vm: mut Vm) {
 
     // The server's own thread waits too, with the others getting on, and the tick isn't held up.
     let write = prepare(mut vm, b, "insert into l values ('stepped')")
-    begin(mut vm, "holds", a)
-    vm.host.clock += 50
-    let now = vm.host.now_millis()
-    run_due(mut vm, now)
+    _ = begin(mut vm, "holds", a)
+    tick(mut vm)
     assert(sqlite.step(mut vm, b, write)! == 101)
     is(vm.host.done.join(" "), "held given back", "and here it's stepped")
     vm.host.done.clear()
@@ -152,6 +191,78 @@ fn locks(vm: mut Vm) {
     let all = prepare(mut vm, a, "select group_concat(v) from l")
     assert(sqlite.step(mut vm, a, all)! == 100)
     is(words(mut vm, a, all, 0), "held,asked,held,stepped", "all the rows")
+    sqlite.close(mut vm, a)!
+    sqlite.close(mut vm, b)!
+}
+
+fn tick(vm: mut Vm) {
+    vm.host.clock += 50
+    let now = vm.host.now_millis()
+    run_due(mut vm, now)
+}
+
+// Ticks until the plugin's threads have done so much, as what's off the tick takes what it takes.
+fn ticks_for(vm: mut Vm, count: usize) {
+    for _ in 0..2000 {
+        if vm.host.done.len() >= count {
+            return
+        }
+        tick(mut vm)
+        unsafe { sleep(5000000) }
+    }
+    panic("only `{vm.host.done.join(" ")}` was done")
+}
+
+fn goes_off(after: u64?) {
+    var s = unsafe { Global<Server>.take() }!
+    s.holds = after
+    unsafe { Global.put(s) }
+}
+
+// What a thread asks of a database goes on off the tick, and the thread after it in a later one.
+fn off_the_tick(vm: mut Vm) {
+    let a = open(mut vm, "off.db")!
+    let b = open(mut vm, "off.db")!
+    exec(mut vm, a, "create table l (v text)")
+    goes_off(some(0))
+    _ = begin(mut vm, "asks", a)
+    tick(mut vm)
+    is(vm.host.done.join(" "), "", "it isn't there in the same tick")
+    ticks_for(mut vm, 1)
+    _ = begin(mut vm, "steps", a)
+    ticks_for(mut vm, 2)
+    is(vm.host.done.join(" "), "asked stepped", "each in its time")
+    vm.host.done.clear()
+
+    // The server's thread waits for such a thread, and for both where one has what the other needs.
+    for what in ["asks", "steps"] {
+        let thread = begin(mut vm, what, a)
+        thread_join(mut vm, thread)!
+    }
+    is(vm.host.done.join(" "), "asked stepped", "it's waited for")
+    vm.host.done.clear()
+    // Both wait: a query on one has the file for a moment, in which the other can't commit.
+    for db in [a, b] {
+        sqlite.busy_timeout(mut vm, db, 60000)!
+    }
+    _ = begin(mut vm, "holds", a)
+    ticks_for(mut vm, 1)
+    let waits = begin(mut vm, "asks", b)
+    tick(mut vm)
+    thread_join(mut vm, waits)!
+    is(vm.host.done.join(" "), "held given back asked", "one waits for the other")
+    vm.host.done.clear()
+    _ = begin(mut vm, "holds", a)
+    _ = begin(mut vm, "asks", b)
+    ticks_for(mut vm, 3)
+    assert(vm.host.done.contains("asked") and vm.host.done.contains("given back"))
+    vm.host.done.clear()
+
+    // What the server's own thread asks for is done where it stands.
+    exec(mut vm, a, "insert into l values ('here')")
+    goes_off(none)
+    let all = prepare(mut vm, b, "select count(*) from l where v = 'asked' or v = 'here'")
+    assert(sqlite.step(mut vm, b, all)! == 100 and sqlite.column_int(mut vm, b, all, 0)! == 5)
     sqlite.close(mut vm, a)!
     sqlite.close(mut vm, b)!
 }

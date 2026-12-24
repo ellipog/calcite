@@ -43,7 +43,7 @@ Un plugin que pide una capacidad que no se le concede se carga igualmente. La co
 | La llamada de un hook de red en bruto por un paquete que envía el servidor | El presupuesto de tick, compartido por las llamadas del plugin por paquetes que envía el servidor en el tick, aparte de sus demás llamadas ([paquetes sin procesar](raw-packets.md#budget)) |
 | La llamada de otro plugin a uno de sus [servicios](services.md#time) | El presupuesto de tick para cada llamada, aparte de sus propias llamadas en el tick, y nunca más de lo que le queda a quien llama menos 1 ms |
 | Una [capa](providers.md#wraps) de `"mob_ai"` a la que la capa anterior le pasa una llamada | Lo que le queda al presupuesto de tick del plugin, como en sus otras llamadas del tick, y nunca más de lo que le queda a quien llama menos 1 ms. Su tiempo no se cobra a quien llama. |
-| `on_load`, `on_unload`, `on_reload` y los manejadores de `"server_started"` y `"server_stopping"` | 5 s |
+| `on_load`, `on_unload`, `on_reload` y los manejadores de `"server_started"`, `"server_stopping"` y `"restart_handoff"` | 5 s |
 
 Cuando las llamadas de un plugin en un tick han gastado su presupuesto de tick, sus llamadas siguientes en ese tick se omiten, sin fallo. Los mensajes y las tareas que se ejecutan una vez no se pierden: [esperan al tick siguiente](tasks-and-messages.md#messages).
 
@@ -66,11 +66,13 @@ El código escrito para Paper detiene el servidor mientras trabaja, y nada lo in
 
 Cuando un plugin así detiene el servidor 50 ms o más en un tick, el registro dice cuánto y en qué manejador, como mucho una vez cada 10 segundos. Una llamada que no termina nunca se detiene tras esos 5 segundos, mucho antes de que `crash-hang-seconds` reinicie el servidor. Cuando estos plugins han detenido un tick un segundo en total, sus llamadas posteriores en él se omiten, como al agotar un presupuesto.
 
+Un plugin así también puede esperar a la web, a una base de datos o a otro servidor en medio de una llamada, con [`async_wait`](async-io.md#the-calls), como hace el hilo principal de Paper. Mientras tanto, todo el servidor está parado. Ese tiempo no sale del presupuesto del plugin. En un tick, cada plugin puede esperar tanto como pueden durar sus llamadas, 5 segundos, y todos los plugins juntos 15 segundos con los archivos y chunks que esperan, menos si `crash-hang-seconds` o `max-tick-time` equivale a menos de 25 segundos. Mientras el servidor arranca, antes del primer tick, cada uno tiene un minuto.
+
 Con `require-trusted-plugins=true`, `hold_tick` necesita tu concesión o un plugin de confianza. Sin él, el plugin se carga igualmente, con los 10 ms de siempre, y la consola avisa de que puede dejar de funcionar.
 
 ### Qué mide un presupuesto {#what-a-budget-measures}
 
-Un presupuesto cuenta el tiempo de CPU que el hilo del plugin dedica a la llamada, incluidas las funciones del host a las que llama. El tiempo que el hilo pasa esperando para ejecutarse, como cuando la máquina está sobrecargada o usando swap, no cuenta. Una llamada que tarda más del cuádruple de su presupuesto en tiempo real, y al menos 50 ms, supera su presupuesto sea cual sea su tiempo de CPU, así que una que duerme o espera un bloqueo o E/S tampoco puede retener el tick. Una trama de un traductor tiene al menos 1 segundo de tiempo real, porque cada una que supera su presupuesto desconecta a un jugador. El tiempo de las llamadas de la [carpeta de datos](data-and-config.md#the-data-folder) no cuenta para ninguno de los dos límites.
+Un presupuesto cuenta el tiempo de CPU que el hilo del plugin dedica a la llamada, incluidas las funciones del host a las que llama. El tiempo que el hilo pasa esperando para ejecutarse, como cuando la máquina está sobrecargada o usando swap, no cuenta. Una llamada que tarda más del cuádruple de su presupuesto en tiempo real, y al menos 50 ms, supera su presupuesto sea cual sea su tiempo de CPU, así que una que duerme o espera un bloqueo o E/S tampoco puede retener el tick. En Linux, ese tiempo real no incluye el tiempo que la máquina retuvo el hilo, como cuando todos los procesadores están ocupados o se ha agotado el límite de CPU de un contenedor. Windows y macOS no dicen cuánto fue, así que ahí sí cuenta. Una trama de un traductor tiene al menos 1 segundo de tiempo real, porque cada una que supera su presupuesto desconecta a un jugador. El tiempo de las llamadas de la [carpeta de datos](data-and-config.md#the-data-folder) no cuenta para ninguno de los dos límites.
 
 ### Cómo se detiene una llamada {#how-a-call-is-stopped}
 

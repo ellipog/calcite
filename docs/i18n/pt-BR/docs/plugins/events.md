@@ -208,7 +208,7 @@ Um tick dispara no máximo 16 eventos `"status_ping"` e 16 `"pre_auth"`, então 
 | Evento | Cancelável | Campos |
 | --- | --- | --- |
 | `"player_join"` | não | `player`, `message`*? |
-| `"hot_restart_adopt"` | não | `player`, `how` |
+| `"hot_restart_adopt"` | não | `player`, `how`, `connection`, `address`, `transferred` |
 | `"player_quit"` | não | `player`, `message`*? |
 | `"player_kick"` | sim | `player`, `reason`*, `by_plugin` |
 | `"player_transfer"` | sim | `player`, `host`*, `port`* |
@@ -223,16 +223,26 @@ Um tick dispara no máximo 16 eventos `"status_ping"` e 16 `"pre_auth"`, então 
 | `"command_preprocess"` | sim | `player`?, `command`*, `rcon`? |
 | `"unknown_command"` | não | `player`?, `command`, `message`*?, `rcon`? |
 | `"commands_sent"` | não | `player`, `commands`* |
-| `"player_interact_block"` | sim | `player`, `pos`, `face`, `hand`, `item`? |
-| `"player_interact_entity"` | sim | `player`, `entity`, `hand` |
+| `"player_interact_block"` | sim | `player`, `pos`, `face`, `hand`, `at`, `item`? |
+| `"player_interact_entity"` | sim | `player`, `entity`, `hand`, `at` |
 | `"player_attack_entity"` | sim | `player`, `entity` |
 | `"player_boxes_changed"` | não | `player`, `world`, `change` |
 | `"player_experience_gain"` | sim | `player`, `amount`*, `reason` |
 | `"player_level_change"` | não | `player`, `old_level`, `new_level` |
-| `"player_use_item"` | sim | `player`, `hand`, `item`, `sneaking`, `handled`*, `cooldown_ticks`* |
+| `"player_use_item"` | sim | `player`, `hand`, `item`, `sneaking`, `handled`*, `cooldown_ticks`*, `block`?, `face`?, `at`? |
 | `"bucket_use"` | sim | `player`, `world`, `pos`, `clicked`, `face`, `hand`, `fills`, `item`, `result`* |
-| `"player_swing"` | não | `player`, `hand`, `item`?, `sneaking`, `block`?, `face`? |
+| `"player_swing"` | não | `player`, `hand`, `item`?, `sneaking`, `block`?, `face`?, `entity`? |
 | `"player_hit_block"` | sim | `player`, `pos`, `face`, `item`?, `instant`* |
+| `"player_dig_abort"` | não | `player`, `pos`, `item`? |
+| `"player_release_item"` | não | `player`, `hand`, `item`, `ticks` |
+| `"player_step"` | sim | `player`, `pos` |
+| `"lectern_take"` | sim | `player`, `pos`, `item` |
+| `"book_edit"` | sim | `player`, `slot`, `before`, `after`*, `signing` |
+| `"player_hide"` | não | `player`, `uuid`, `hidden` |
+| `"player_bed"` | sim | `player`, `world`, `pos`, `what`, `result` |
+| `"player_fish"` | sim | `player`, `hook`, `state`, `caught`?, `xp`*, `hand` |
+| `"player_food"` | sim | `player`, `food`*, `item`?, `why` |
+| `"player_toggle"` | sim | `player`, `what`, `on` |
 | `"client_payload"` | não | `player`, `channel`, `payload` |
 | `"client_channels"` | não | `player`, `channels`, `added` |
 | `"client_options"` | não | `player`, `options`, `before` |
@@ -280,7 +290,7 @@ O evento dispara depois que os itens com Maldição do Desaparecimento somem e a
 | `"player_break_check"` | sim | `player`, `world`, `pos`, `state`, `op`, `origin`, `secondary`, `input_flags`? |
 | `"block_break"` | sim | `player`, `pos`, `state`, `drops`*, `xp`*, `input_flags`? |
 | `"player_mined"` | não | `player`, `world`, `pos`, `state`, `op`, `origin`, `secondary`, `xp`, `instant_xp`*, `input_flags`? |
-| `"block_place"` | sim | `player`, `pos`, `state`*, `against` |
+| `"block_place"` | sim | `player`, `pos`, `state`*, `against`, `hand` |
 | `"item_drop"` | sim | `player`, `item`*, `uuid`?, `nbt`*?, `spawns`*? |
 | `"item_pickup"` | sim | `player`, `entity`, `item` |
 | `"block_break_check"` | sim | `player`, `record` |
@@ -425,7 +435,10 @@ Um `"block_break"` não pode ser cancelado quando as recompensas de conquistas q
 
 | Evento | Cancelável | Campos |
 | --- | --- | --- |
-| `"entity_spawn"` | sim | `entity`, `reason` |
+| `"entity_spawn"` | sim | `entity`, `reason`, `why`?, `kind`?, `world`?, `at`? |
+| `"entity_shear"` | sim | `player`, `entity`, `item`, `hand` |
+| `"entity_shoot"` | sim | `entity`, `projectile`, `world`, `weapon`, `ammo`, `hand`, `force` |
+| `"entity_change_block"` | sim | `entity`, `world`, `pos`, `from`, `state` |
 | `"entity_remove"` | não | `entity`, `reason` |
 | `"entity_damage"` | sim | `entity`, `source`, `attacker`?, `amount`*, `knockback`* |
 | `"entity_death"` | não | `entity`, `killer`?, `weapon`?, `drops`*, `xp`*, `source`?, `attacker`?, `direct`? |
@@ -438,7 +451,8 @@ Um `"block_break"` não pode ser cancelado quando as recompensas de conquistas q
 | `"player_equipment_changed"` | não | `player`, `revision`, `initial`, `before`, `after`, `unavailable`? |
 | `"falling_block_land"` | não | `entity`, `world`, `pos`, `state`, `dropped` |
 | `"projectile_hit"` | sim | `projectile`, `entity`?, `pos`? |
-| `"explosion"` | sim | `world`, `center`, `power`*, `blocks`*, `entities`, `cause`?, `source`?, `actor`? |
+| `"explosion"` | sim | `world`, `center`, `power`*, `blocks`*, `entities`, `cause`?, `source`?, `actor`?, `entity`?, `uuid`? |
+| `"explosion_blocks"` | sim | `world`, `center`, `power`, `blocks`*, `effect`, `yield`*, `source`, `entity`?, `uuid`?, `actor`? |
 | `"entity_target"` | sim | `entity`, `target`*? |
 | `"portal_use"` | sim | `entity`, `from`, `to` |
 
@@ -497,8 +511,8 @@ Defina `duration` após o ajuste do jogo como um número positivo de ticks ou `-
 
 | Evento | Cancelável | Campos |
 | --- | --- | --- |
-| `"chunk_load"` | não | `world`, `chunk`, `generated` |
-| `"chunk_unload"` | não | `world`, `chunk` |
+| `"chunk_load"` | não | `world`, `chunk`, `generated`, `x`?, `z`? |
+| `"chunk_unload"` | não | `world`, `chunk`, `x`?, `z`? |
 | `"brew_start"` | não | `world`, `pos`, `ingredient`, `bottles`, `recipes`, `ticks`* |
 | `"brew"` | sim | `world`, `pos`, `ingredient`, `bottles`, `recipes`, `results`*, `ticks`, `fuel` |
 | `"item_move"` | sim | `world`, `from`, `to`, `item`*, `pushes` |
@@ -509,9 +523,16 @@ Defina `duration` após o ajuste do jogo como um número positivo de ticks ou `-
 | `"furnace_extract"` | não | `player`, `world`, `pos`, `recipe`, `item`, `amount`, `xp`* |
 | `"brew_fuel"` | sim | `world`, `pos`, `item`, `power`*, `consume`* |
 | `"block_physics"` | sim | `world`, `pos`, `state`, `source` |
+| `"block_ignite"` | sim | `world`, `pos`, `state`*, `was`, `cause`, `source`, `actor`?, `from`? |
+| `"block_burn"` | sim | `world`, `pos`, `was`, `cause`, `source`, `actor`?, `from`? |
+| `"block_spread"` | sim | `world`, `pos`, `state`*, `was`, `cause`, `source`, `actor`?, `from`? |
+| `"block_form"` | sim | `world`, `pos`, `state`*, `was`, `cause`, `source`, `actor`?, `from`? |
+| `"block_fade"` | sim | `world`, `pos`, `state`*, `was`, `cause`, `source`, `actor`?, `from`? |
+| `"block_grow"` | sim | `world`, `pos`, `state`*, `was`, `cause`, `source`, `actor`?, `from`? |
+| `"fluid_flow"` | sim | `world`, `pos`, `was`, `cause`, `source`, `actor`?, `from`? |
 | `"redstone_change"` | não | `world`, `pos`, `old_power`, `new_power`* |
 | `"piston_move"` | sim | `world`, `pos`, `extending`, `blocks`, `destroyed`, `affected` |
-| `"weather_change"` | sim | `world`, `raining`*, `thundering`* |
+| `"weather_change"` | sim | `world`, `raining`*, `thundering`*, `was_raining`?, `was_thundering`?, `cause`? |
 
 `"brew_start"` é chamado uma vez quando o suporte usa combustível para começar um novo preparo. O valor inicial de `ticks` reflete a velocidade do combustível. Use um inteiro de 1 a 32767 para atualizar ao mesmo tempo o preparo e a barra de progresso. Um preparo salvo continua sem reiniciar. O suporte verifica as receitas novamente antes de `"brew"`.
 
@@ -537,6 +558,8 @@ Execute `/reload` depois de editar o arquivo. Se a recarga for bem-sucedida, um 
 
 `"block_physics"` usa o orçamento do tick na região do bloco que reage, antes do manipulador de mudanças nos vizinhos. `source` é a posição que originou a notificação, mesmo quando ela é retransmitida. O cancelamento pula essa reação, sem desfazer a mudança na origem nem impedir atualizações de forma separadas.
 
+`"block_ignite"`, `"block_burn"`, `"block_spread"`, `"block_form"`, `"block_fade"`, `"block_grow"` e `"fluid_flow"` usam o orçamento do tick na região do bloco, antes de ele mudar por conta própria. Cancelar deixa o bloco como está, e ele não solta nada. Se você mudar `state`, ele passa a ser esse estado. `cause` usa os números de [`world_guards_set`](api/world.md#world_guards_set). O fogo que se espalha dispara `"block_ignite"` e depois `"block_spread"`. Uma mudança feita por um plugin ou um comando não dispara nenhum deles, nem o que decorre de uma mudança ao lado. Enquanto um plugin escuta algum deles, os ticks aleatórios rodam em uma só thread.
+
 `"redstone_change"` usa o orçamento do tick na região do pó de redstone, antes que qualquer um dos dois avaliadores aplique uma mudança de potência. As alterações em `new_power` são limitadas ao intervalo de 0 a 15 e afetam o pó que recebe o sinal. Outros componentes de redstone não disparam esse evento.
 
 Um plugin com `whole_world` alcança nos dois os blocos e entidades de todos os mundos, e o NBT e os inventários dos jogadores. Quando uma entidade provoca um deles de outra forma que não com uma placa de pressão ou um fio de armadilha, como uma flecha em um botão de madeira ou uma ovelha que come grama, pode ser que os jogadores sejam as únicas entidades que ele pode ler. Nesse caso `entities_in_box` devolve `wrong_phase` e a leitura pelo identificador, `stale_handle`, e o NBT dos jogadores não inclui o que eles montam nem as pérolas de ender deles.
@@ -557,6 +580,7 @@ O evento `"piston_move"` roda na região do pistão antes de ele estender ou ret
 | `"datapack_reload"` | não | |
 | `"server_started"` | não | `game_port`? |
 | `"server_stopping"` | não | |
+| `"restart_handoff"` | não | |
 | `"autosave"` | não | |
 | `"plugin_enabled"` | não | `plugin` |
 | `"plugin_disabled"` | não | `plugin`, `reason` |
@@ -565,7 +589,7 @@ Estes rodam na instância global. `"tick_end"` também roda em cada região: um 
 
 Depois da fase dos mundos e antes da barreira, `"tick_end"` roda uma vez por região ativa, na ordem das dimensões e depois por ID de região. Por último, roda uma vez na instância global. Tickets de simulação podem manter uma região ativa sem jogadores. Sem regiões, só ocorre a chamada global. Com a simulação congelada, o mesmo horário do jogo pode se repetir. O evento não dispara durante a preparação dos mundos nem quando o servidor vazio está em pausa. As chamadas compartilham o orçamento restante do tick. Um handler não pode alterar `tick`, cancelar esse evento ou dispará-lo de forma recursiva.
 
-`"server_started"` dispara uma vez ao concluir a inicialização. `"server_stopping"` dispara antes de descarregar os plugins e antes do salvamento final, tanto na parada normal quanto no encerramento com transferência de jogadores. A pausa reversível da reinicialização a quente não dispara `"server_stopping"`. `"player_quit"` não dispara para os jogadores conectados quando o servidor para, com ou sem transferência, então salve também em `"server_stopping"` ou em `on_unload` o que você guarda deles. Os dois eventos usam a instância global, e cada manipulador tem os mesmos 5 segundos que `on_load`. `game_port` é a porta em que os clientes Java se conectam, e só está presente quando o servidor usa o provedor de identidade local dele e conhece a porta.
+`"server_started"` dispara uma vez ao concluir a inicialização. `"server_stopping"` dispara antes de descarregar os plugins e antes do salvamento final, tanto na parada normal quanto no encerramento com transferência de jogadores. Uma reinicialização a quente dispara `"restart_handoff"` no lugar dele, quando o servidor já não executa ticks e antes de salvar, então o que um manipulador muda em mundos e inventários é salvo e passa para o processo novo. Se a reinicialização falhar depois disso, o servidor continua rodando, e um plugin com `whole_world` tem a função `@on_reload` chamada com a própria versão. Os manipuladores desses dois eventos rodam do último plugin carregado para o primeiro. `"player_quit"` não dispara para os jogadores conectados quando o servidor para, com ou sem transferência, então salve também em `"server_stopping"` ou em `on_unload` o que você guarda deles. Os três eventos usam a instância global, e cada manipulador tem os mesmos 5 segundos que `on_load`. `game_port` é a porta em que os clientes Java se conectam, e só está presente quando o servidor usa o provedor de identidade local dele e conhece a porta.
 
 `"chunk_load"` dispara quando um chunk com região proprietária fica completo pela primeira vez. `generated` é verdadeiro para terreno recém-gerado e falso para um chunk lido do disco. `"chunk_unload"` dispara antes de descartar um chunk que já esteve completo durante o jogo, não ao apenas perder esse estado nem no desligamento. Os dois handlers recebem `world` e `chunk`, podem consultar o chunk durante a chamada e usam o orçamento de tick da região proprietária. Chunks sem região (`GLOBAL`) não disparam nenhum dos dois eventos. Sem assinantes, o processamento não muda; a reprodução mantém a ordem das chamadas.
 
@@ -577,4 +601,4 @@ Um plugin recebe `"plugin_enabled"` quando outro termina de carregar depois dele
 
 Uma recarga confirmada envia `"plugin_disabled"` com `reload` em `reason` e depois `"plugin_enabled"`. Se o carregamento ou a substituição for recusado, não haverá aviso de ativação nem de recarga. Quando uma falha desativa um plugin, `budget` indica que o tempo ou o combustível acabou e `faults` indica um pânico ou um retorno de erro. O aviso chega fora da chamada que falhou, no próximo tick ou antes de recarregar ou encerrar. Falhas nos ouvintes aguardam o fim do aviso atual. O encerramento definitivo segue a ordem inversa e só envia `unload` a ouvintes ainda ativos. Uma transferência reversível não envia avisos de descarregamento.
 
-Disparados hoje: `"autosave"`, `"block_break"`, `"block_break_check"`, `"block_break_committed"`, `"block_physics"`, `"block_place"`, `"block_placed"`, `"brew"`, `"brew_fuel"`, `"brew_start"`, `"bucket_use"`, `"chunk_load"`, `"chunk_unload"`, `"client_channels"`, `"client_options"`, `"client_payload"`, `"command_preprocess"`, `"commands_sent"`, `"configuration_start"`, `"container_close"`, `"container_open"`, `"craft_item"`, `"creative_slot"`, `"datapack_reload"`, `"effect_apply"`, `"enchant_item"`, `"enchant_offers"`, `"entity_damage"`, `"entity_death"`, `"entity_heal"`, `"explosion"`, `"falling_block_land"`, `"furnace_burn"`, `"furnace_extract"`, `"furnace_smelt"`, `"furnace_start"`, `"hopper_pickup"`, `"hot_restart_adopt"`, `"inventory_click"`, `"inventory_close"`, `"item_break"`, `"item_consumed"`, `"item_damage"`, `"item_drop"`, `"item_mend"`, `"item_move"`, `"item_pickup"`, `"item_pickup_committed"`, `"menu_drag"`, `"menu_result"`, `"piston_committed"`, `"piston_move"`, `"player_action"`, `"player_attack_entity"`, `"player_boxes_changed"`, `"player_break_check"`, `"player_break_result"`, `"player_change_world"`, `"player_chat"`, `"player_crafted"`, `"player_death"`, `"player_effect_removed"`, `"player_equipment_changed"`, `"player_experience_gain"`, `"player_hit_block"`, `"player_interact_block"`, `"player_interact_entity"`, `"player_item_wear"`, `"player_join"`, `"player_kick"`, `"player_level_change"`, `"player_login"`, `"player_mined"`, `"player_move"`, `"player_move_block"`, `"player_quit"`, `"player_respawn"`, `"player_slot_change"`, `"player_swing"`, `"player_teleport"`, `"player_transfer"`, `"player_use_item"`, `"plugin_disabled"`, `"plugin_enabled"`, `"portal_use"`, `"pre_auth"`, `"projectile_hit"`, `"redstone_change"`, `"resource_pack_status"`, `"server_started"`, `"server_stopping"`, `"status_ping"`, `"swap_hands"`, `"tab_complete"`, `"tick_end"`, `"tick_start"`, `"trade_select"`, `"unknown_command"`, `"virtual_interact"`, `"virtual_menu"`, `"weather_change"`, `"world_restore_result"`. O servidor ainda não dispara os outros eventos.
+Disparados hoje: `"autosave"`, `"block_break"`, `"block_break_check"`, `"block_break_committed"`, `"block_burn"`, `"block_fade"`, `"block_form"`, `"block_grow"`, `"block_ignite"`, `"block_physics"`, `"block_place"`, `"block_placed"`, `"block_spread"`, `"book_edit"`, `"brew"`, `"brew_fuel"`, `"brew_start"`, `"bucket_use"`, `"chunk_load"`, `"chunk_unload"`, `"client_channels"`, `"client_options"`, `"client_payload"`, `"command_preprocess"`, `"commands_sent"`, `"configuration_start"`, `"container_close"`, `"container_open"`, `"craft_item"`, `"creative_slot"`, `"datapack_reload"`, `"effect_apply"`, `"enchant_item"`, `"enchant_offers"`, `"entity_change_block"`, `"entity_damage"`, `"entity_death"`, `"entity_heal"`, `"entity_shear"`, `"entity_shoot"`, `"entity_spawn"`, `"explosion"`, `"explosion_blocks"`, `"falling_block_land"`, `"fluid_flow"`, `"furnace_burn"`, `"furnace_extract"`, `"furnace_smelt"`, `"furnace_start"`, `"hopper_pickup"`, `"hot_restart_adopt"`, `"inventory_click"`, `"inventory_close"`, `"item_break"`, `"item_consumed"`, `"item_damage"`, `"item_drop"`, `"item_mend"`, `"item_move"`, `"item_pickup"`, `"item_pickup_committed"`, `"lectern_take"`, `"menu_drag"`, `"menu_result"`, `"piston_committed"`, `"piston_move"`, `"player_action"`, `"player_attack_entity"`, `"player_bed"`, `"player_boxes_changed"`, `"player_break_check"`, `"player_break_result"`, `"player_change_world"`, `"player_chat"`, `"player_crafted"`, `"player_death"`, `"player_dig_abort"`, `"player_effect_removed"`, `"player_equipment_changed"`, `"player_experience_gain"`, `"player_fish"`, `"player_food"`, `"player_hide"`, `"player_hit_block"`, `"player_interact_block"`, `"player_interact_entity"`, `"player_item_wear"`, `"player_join"`, `"player_kick"`, `"player_level_change"`, `"player_login"`, `"player_mined"`, `"player_move"`, `"player_move_block"`, `"player_quit"`, `"player_release_item"`, `"player_respawn"`, `"player_slot_change"`, `"player_step"`, `"player_swing"`, `"player_teleport"`, `"player_toggle"`, `"player_transfer"`, `"player_use_item"`, `"plugin_disabled"`, `"plugin_enabled"`, `"portal_use"`, `"pre_auth"`, `"projectile_hit"`, `"redstone_change"`, `"resource_pack_status"`, `"restart_handoff"`, `"server_started"`, `"server_stopping"`, `"status_ping"`, `"swap_hands"`, `"tab_complete"`, `"tick_end"`, `"tick_start"`, `"trade_select"`, `"unknown_command"`, `"virtual_interact"`, `"virtual_menu"`, `"weather_change"`, `"world_restore_result"`. O servidor ainda não dispara os outros eventos.

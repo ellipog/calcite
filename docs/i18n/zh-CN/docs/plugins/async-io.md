@@ -64,6 +64,7 @@ pub fn loaded(ctx: GlobalCtx, r: IoResult) ! AbiError {
 | `async_send(op, data)` | 在已打开的套接字上发送字节。`kit.send_bytes` 对其进行了封装。 | 操作不是已打开的套接字时返回 `bad_handle`。操作已不存在时返回 `stale_handle`。操作属于其他插件时返回 `not_found`。对于 UDP 监听器，数据不是 `kit.udp_reply` 能写出的回复时返回 `bad_argument`。 |
 | `async_result(op)` | 输入日志录制的结果。`@io` 会替你读取。一次性操作的结果保留到下次收集，套接字的结果保留到其下一条消息。`kit.result` 对其进行了封装。 | 完成之前返回 `pending`。操作已不存在时返回 `stale_handle`。操作属于其他插件时返回 `not_found`。 |
 | `async_cancel(op)` | 取消一个操作或关闭一个套接字。之后到达的结果会被丢弃。`kit.cancel_io` 对其进行了封装。 | 操作已不存在时返回 `stale_handle`。操作属于其他插件时返回 `not_found`。 |
+| `async_wait(timeout_ms)` | 让服务器停下等待，直到插件的某个操作有了结果、某个套接字收到消息，或时间已到，并说明是哪一种。之后可用 `async_result` 读取，直到插件再次等待或下一次收集。不会为它调用 `@io`。其他插件的结果留到收集时。只有 WebAssembly 插件的全局实例或可触及整个服务器的调用才能等待。需要 [`hold_tick`](capabilities-and-budgets.md#plugins-that-may-be-slow)，它也限制等待多久。 | 原生插件中返回 `unsupported`。时间用尽不算失败：`end` 会说明。 |
 
 插件的数据库被限制在它自己的文件内，因此 `ATTACH`、`VACUUM` 和各种 pragma 都会失败。只有单独发送且不带参数的 `PRAGMA journal_mode = WAL` 会被放行。它为数据库启用预写日志（WAL），让小规模写入快得多，并返回一行 `wal`。此后文件会一直使用该日志，因此请求一次即可。再次请求没有害处，而插件无法将其关闭。代价是断电时可能丢失最后的写入，但不会损坏数据库。在事务中，或其他程序正在使用该文件时，这条语句会失败，数据库则保持原样。旧版服务器始终会拒绝它。
 

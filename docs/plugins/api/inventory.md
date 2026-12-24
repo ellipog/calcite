@@ -258,6 +258,24 @@ int32_t calcite_v1_player_item_lore(uint64_t ctx, uint64_t player, const uint8_t
 
 Returns 0 on success.
 
+## item_parse
+
+Reads an item written as in a command, such as `minecraft:stick[max_stack_size=5]`. What comes after it isn't read.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 316 | 1.21 | region, global, server | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_item_parse(uint64_t ctx, const uint8_t* text_ptr, size_t text_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `text` | `str` | The text. |
+
+Result: `bytes`. An NBT compound: `item`, a stack of one, and `read`, how many UTF-16 units of the text it takes up, or else `error`, what's wrong with it in English, as a command says it.
+
 ## menu_info
 
 The menu a player has open, with what this call changed of it. Their own inventory is one too, with the number 0.
@@ -274,7 +292,7 @@ int32_t calcite_v1_menu_info(uint64_t ctx, uint64_t player, uint8_t* out_ptr, si
 | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | The player. |
 
-Result: `bytes`. An NBT compound: `number`, another for each opening, `menu`, the menu type's ID, `inventory` for their own or `mount` for an animal's, `size`, the slots above their own, `slots`, all of them, and `title`. Those it has: `container`, the plugin's own, `world` and `pos` of its block, `entity`, `of`, the block's or entity type's ID, `name`, what's typed in an anvil, and `offers`, what a merchant sells.
+Result: `bytes`. An NBT compound: `number`, another for each opening, `id`, the container ID that packets have, 0 for their own, `menu`, the menu type's ID, `inventory` for their own or `mount` for an animal's, `size`, the slots above their own, `slots`, all of them, and `title`. Those it has: `container`, the plugin's own, `world` and `pos` of its block, `entity`, `of`, the block's or entity type's ID, `name`, what's typed in an anvil, and `offers`, what a merchant sells.
 
 ## inventory_find
 

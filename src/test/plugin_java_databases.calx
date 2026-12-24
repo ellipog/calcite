@@ -3,7 +3,9 @@
 /// address alone. One plugin has a copy of the driver under a package of its own, whose native methods
 /// Java wouldn't find. Each keeps its rows in a file of its own data folder over a restart.
 ///
-/// A third plugin has its rows on another machine, which this plays: a MySQL server that knows one query.
+/// What another plugin's threads still have to write as the server stops is in its file at the next start.
+///
+/// The last has its rows on another machine, which this plays: a MySQL server that knows one query.
 /// The driver for that is one in Calx, which only a plugin that names MySQL gets.
 module test.plugin_java_databases
 
@@ -234,6 +236,94 @@ fn plugin(name: str, moved: str = "") -> List<u8> {
     return jar_of(text.replace("own/Main", "{name.to_lower_root()}/Main").replace("own.Main", "{name.to_lower_root()}.Main"))
 }
 
+/// Has two threads left as the server stops, which each add a row first: one that `onDisable` starts, and
+/// an asynchronous task that takes a second more. It says which rows there are as it starts.
+const LATE: str = #"
+file plugin.yml
+name: Late
+version: 1
+main: late.Main
+api-version: '1.21'
+endfile
+class late/Main extends org/bukkit/plugin/java/JavaPlugin implements java/lang/Runnable
+field db Ljava/sql/Connection;
+field ends Z
+method <init> ()V public
+aload_0
+invokespecial org/bukkit/plugin/java/JavaPlugin.<init> ()V
+return
+end
+method onEnable ()V public
+aload_0
+invokevirtual late/Main.getDataFolder ()Ljava/io/File;
+invokevirtual java/io/File.mkdirs ()Z
+pop
+aload_0
+ldc text "jdbc:sqlite:plugins/Late/rows.db
+invokestatic java/sql/DriverManager.getConnection (Ljava/lang/String;)Ljava/sql/Connection;
+putfield late/Main.db Ljava/sql/Connection;
+aload_0
+ldc text "create table if not exists t (v)
+invokevirtual late/Main.sql (Ljava/lang/String;)Ljava/lang/String;
+pop
+aload_0
+invokevirtual late/Main.getLogger ()Ljava/util/logging/Logger;
+aload_0
+ldc text "select 'rows: ' || coalesce(group_concat(v, ', '), 'none') from t
+invokevirtual late/Main.sql (Ljava/lang/String;)Ljava/lang/String;
+invokevirtual java/util/logging/Logger.info (Ljava/lang/String;)V
+invokestatic org/bukkit/Bukkit.getScheduler ()Lorg/bukkit/scheduler/BukkitScheduler;
+aload_0
+aload_0
+invokeinterface org/bukkit/scheduler/BukkitScheduler.runTaskAsynchronously (Lorg/bukkit/plugin/Plugin;Ljava/lang/Runnable;)Lorg/bukkit/scheduler/BukkitTask;
+pop
+return
+end
+method onDisable ()V public
+aload_0
+iconst_1
+putfield late/Main.ends Z
+new java/lang/Thread
+dup
+aload_0
+invokespecial java/lang/Thread.<init> (Ljava/lang/Runnable;)V
+invokevirtual java/lang/Thread.start ()V
+return
+end
+method run ()V public
+aload_0
+getfield late/Main.ends Z
+ifne thread
+label waits
+ldc2_w long 50
+invokestatic java/lang/Thread.sleep (J)V
+aload_0
+getfield late/Main.ends Z
+ifeq waits
+ldc2_w long 1000
+invokestatic java/lang/Thread.sleep (J)V
+aload_0
+ldc text "insert into t values ('a task')
+invokevirtual late/Main.sql (Ljava/lang/String;)Ljava/lang/String;
+pop
+return
+label thread
+aload_0
+ldc text "insert into t values ('a thread')
+invokevirtual late/Main.sql (Ljava/lang/String;)Ljava/lang/String;
+pop
+return
+end
+method sql (Ljava/lang/String;)Ljava/lang/String;
+aload_0
+getfield late/Main.db Ljava/sql/Connection;
+aload_1
+invokeinterface java/sql/Connection.nativeSQL (Ljava/lang/String;)Ljava/lang/String;
+areturn
+end
+endclass
+"#
+
 /// Asks a server for the names in `homes` from a thread of its own, and another that isn't there.
 const REMOTE: str = #"
 file plugin.yml
@@ -387,7 +477,7 @@ pub fn main() {
     let dir = temp_dir()!
     let w = World { dir: dir.copy(), converter: build_converter(calx, dir) }
     let driver = library(dir, "org.paper:sqlite:1", String(DRIVER), licence: "Apache-2.0", files: "file META-INF/services/java.sql.Driver\norg.sqlite.JDBC\nendfile\n")
-    write_text(w.at("libraries.txt"), "library org.paper:sqlite:1 central Apache-2.0 {driver} org/sqlite/\noffers java.sql.Driver org/sqlite/JDBC\n")!
+    write_text(w.at("libraries.txt"), "library org.paper:sqlite:1 central Apache-2.0 {driver} org/sqlite/\noffers java.sql.Driver com/mysql/cj/jdbc/Driver mysql\noffers java.sql.Driver org/sqlite/JDBC\n")!
 
     let plugins = w.at("plugins")
     make_dir_all(plugins)!
@@ -397,6 +487,8 @@ pub fn main() {
         assert(out.status.success() and not said(out).contains("aren't there"), said(out))
         assert(not said(out).contains("sockets"), "a plugin that doesn't name MySQL opens no sockets: {said(out)}")
     }
+    let late = w.run([w.jar("Late", jar_of(LATE)), join(plugins.copy(), "late.calcite")]).output()!
+    assert(late.status.success() and not said(late).contains("aren't there"), said(late))
     let net = Net.new()!
     let port = net.listen("127.0.0.1", 0)!
     let far = unsafe { Thread.spawn(Far { net: net, visits: 2 }) }
@@ -404,12 +496,13 @@ pub fn main() {
     let made = w.run([remote, join(plugins.copy(), "remote.calcite")]).output()!
     assert(made.status.success() and said(made).contains("sockets"), said(made))
     for turn in 0..2 {
-        var s = Server.start(dir.copy(), plugins: 3)
+        var s = Server.start(dir.copy(), plugins: 4)
         for id in ["homes", "warps"] {
             s.logged("[{id}] org.sqlite.Conn")
             s.logged("[{id}] rows: home 0{if turn == 0 { "" } else { ", home 1" }}")
             s.logged("[{id}] no such table: nowhere 1")
         }
+        s.logged("[late] rows: {if turn == 0 { "none" } else { "a thread, a task" }}")
         // Another machine answers in its own time, and each answer comes with a tick.
         for _ in 0..1500 {
             s.listen()
@@ -422,7 +515,7 @@ pub fn main() {
         s.stop()
     }
     far.join()
-    assert(is_file(join(plugins.copy(), "homes/homes.db")) and is_file(join(plugins, "warps/homes.db")), "each has a file of its own")
+    assert(is_file(join(plugins.copy(), "Homes/homes.db")) and is_file(join(plugins, "Warps/homes.db")), "each has a file of its own")
     remove_dir_all(dir)!
     println("ok")
 }
