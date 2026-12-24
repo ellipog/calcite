@@ -1,0 +1,326 @@
+/// Checks what a live instance's functions refuse: boxes, lines, places and NBT that are too much,
+/// what another plugin guards, and clicks in a window that isn't its own. Also that a player who
+/// leaves is still found, that an instance failing as it starts is started again, and that a
+/// block's `drops` comes before its `remove`, with the tool it was broken with (CAL-2676).
+module test.plugin_live_limits
+
+import protocol.play.{ServerboundContainerClick}
+import protocol.state.{State}
+import std.env.{variable}
+import test.support.hostile.{Rig, leave_heard, packet, stopped}
+import test.support.live_probe.{guard, hears, joined, lines, probe, probe_server, step, went}
+import test.support.plugin_fixture.{live_fixture, run_child}
+import world.guards.{GuardBox}
+import world.world_causes.{ACT_ENTER, CAUSE_PLUGIN, cause_bit}
+
+const ID: str = "probe"
+
+const IMPORTS: str = "Aabb, AbiError, BLOCK_CALLBACK_DROPS, BLOCK_CALLBACK_PLACE, BLOCK_CALLBACK_REMOVE, BlockBox, BlockEntityCall, BlockPlaceCall, Entity, LIVE_ACT_KIND_BREAK_BLOCK, LIVE_CALL_CHUNK_LOAD, LIVE_CALL_MENU_CLICK, LIVE_CALL_MENU_CLOSE, LIVE_CALL_PLAYER_LEAVE, LIVE_CALL_START, LIVE_ENTITIES_LIVING, LIVE_EXPLOSION_BLOCK, LIVE_FIELD_SILENT, LIVE_PLACE_TELEPORT, LIVE_REMOVE_DISCARD, LIVE_SIGNAL_BEST, LiveAct, LiveMenuCall, Location, REGISTRY_BLOCK, REGISTRY_BLOCK_ENTITY_TYPE, REGISTRY_ENTITY_TYPE, REGISTRY_ITEM, REGISTRY_MENU, RegistryEntry, Uuid, Vec3"
+
+const CODE: str = #"
+import std.bytes.{u64_le}
+
+struct Probe {
+    started: bool = false
+    chunks: i32 = 0
+    window: i32 = 0
+    /// What the vaults hold, by their x.
+    held: Map<i32, i32> = Map<i32, i32>()
+}
+
+fn register(ctx: GlobalCtx) ! AbiError {
+    _ = try ctx.registry_register(REGISTRY_ENTITY_TYPE, "crate", nbt("\{template:'minecraft:interaction',width:1f,height:1f\}"))
+    _ = try ctx.registry_register(REGISTRY_BLOCK_ENTITY_TYPE, "lamp", nbt("\{blocks:['probe:lamp']\}"))
+    _ = try ctx.registry_register(REGISTRY_BLOCK, "lamp", nbt("\{template:'minecraft:stone',block_entity:'probe:lamp'\}"))
+    _ = try ctx.registry_register(REGISTRY_BLOCK_ENTITY_TYPE, "vault", nbt("\{blocks:['probe:vault']\}"))
+    _ = try ctx.registry_register(REGISTRY_BLOCK, "vault", nbt("\{template:'minecraft:stone',block_entity:'probe:vault',tool:false,callbacks:['place','drops','remove']\}"))
+}
+
+fn sized(one: List<u8>) -> List<u8> {
+    var out = List<u8>()
+    put_u32_le(mut out, u32.wrap(one.len()))
+    out.extend(one)
+    return out
+}
+
+// A compound with lists `deep` levels deep in it.
+fn nested(deep: usize) -> List<u8> {
+    var out: List<u8> = [10, 9, 0, 1, 120]
+    for _ in 1..deep {
+        out.push(9)
+        for b in [0u8, 0u8, 0u8, 1u8] { out.push(b) }
+    }
+    for b in [1u8, 0u8, 0u8, 0u8, 0u8, 0u8] { out.push(b) }
+    return out
+}
+
+fn block(ctx: LiveCtx, world: World, x: i32, y: i32, z: i32) -> String ! AbiError {
+    return try ctx.block_state_name(u32_le(try ctx.live_blocks_read(world, BlockBox { min_x: x, min_y: y, min_z: z, max_x: x, max_y: y, max_z: z }), 0))
+}
+
+fn state(ctx: LiveCtx, name: str) -> u32 ! AbiError {
+    return try ctx.block_state_resolve(String(name))
+}
+
+// A stack as `shown` has it, with its item's name.
+fn named(ctx: LiveCtx, one: List<u8>) -> String {
+    if one.is_empty() { return String("empty") }
+    let items = ctx.id_resolve(REGISTRY_ITEM, "stone")!.raw >> 32 << 32
+    return "{ctx.id_name(RegistryEntry { raw: items | u64(u32_le(one, 0)) })!} {shown(one).split(" ")[1..].join(" ")}"
+}
+
+impl Probe {
+    fn other(mut self, ctx: LiveCtx, what: u32, input: List<u8>) -> bool ! AbiError {
+        if what == LIVE_CALL_START {
+            self.started = true
+            say(ctx, "start")
+        } else if what == LIVE_CALL_CHUNK_LOAD {
+            self.chunks += 1
+            if self.chunks > 1 { return false }
+            say(ctx, "first chunk, started {self.started}")
+            let world = World { raw: u64_le(input, 0) }
+            if self.started and (try block(ctx, world, 8, -40, 8)) == "minecraft:gold_block" {
+                _ = try ctx.live_block_set(world, 8, -40, 8, try state(ctx, "minecraft:air"), 2)
+                say(ctx, "{input[input.len()]}")
+            }
+        } else if what == LIVE_CALL_PLAYER_LEAVE {
+            found(ctx, "leave", Player { raw: u64_le(input, 0) })
+        } else if what == LIVE_CALL_MENU_CLOSE {
+            found(ctx, "close", Player { raw: LiveMenuCall.read(input, 0).player })
+        } else if what == LIVE_CALL_MENU_CLICK {
+            say(ctx, "click in {LiveMenuCall.read(input, 0).window}")
+        } else if what == 1000 {
+            self.vault(ctx, input)
+        }
+        return false
+    }
+
+    // Takes what its changes set off for the vaults.
+    fn events(mut self, ctx: LiveCtx) ! AbiError {
+        loop {
+            let e = try ctx.live_event()
+            if e.is_empty() { return }
+            self.vault(ctx, e[8..].copy())
+        }
+    }
+
+    // A vault's callback, which says how much it held.
+    fn vault(mut self, ctx: LiveCtx, e: List<u8>) {
+        let bit = u32_le(e, 0)
+        if bit == BLOCK_CALLBACK_DROPS {
+            let c = BlockEntityCall.read(e, 4)
+            let there = match ctx.live_block_entity_read(World { raw: c.world }, c.x, c.y, c.z) { ok(_) => "there", err(x) => x.name() }
+            say(ctx, "drops {c.x} holding {self.held.get(c.x) ?? 0}, by someone {c.entity != 0}, blast {c.amount}, the server's {there}, tool {named(ctx, e[84..].copy())}")
+        } else {
+            let c = BlockPlaceCall.read(e, 4)
+            if bit == BLOCK_CALLBACK_PLACE { self.held.insert(c.x, c.x * 10) }
+            if bit == BLOCK_CALLBACK_REMOVE { say(ctx, "remove {c.x} holding {self.held.remove(c.x) ?? 0}") }
+        }
+    }
+
+    fn step(mut self, ctx: LiveCtx, n: i32, world: World, player: Player) ! AbiError {
+        let stick = stack(u32.wrap((try ctx.id_resolve(REGISTRY_ITEM, "stick")).raw), 1, "")
+        let still = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+        if n == 0 {
+            say(ctx, "world {world.raw}")
+        } else if n == 1 {
+            // All there is, however large the box.
+            let all = Aabb { min_x: -1.0e300, min_y: -1.0e300, min_z: -1.0e300, max_x: 1.0e300, max_y: 1.0e300, max_z: 1.0e300 }
+            let near = Aabb { min_x: 20.0, min_y: -64.0, min_z: -10.0, max_x: 60.0, max_y: -50.0, max_z: 10.0 }
+            say(ctx, "all {(try ctx.live_entities(world, all, LIVE_ENTITIES_LIVING)).len()} near {(try ctx.live_entities(world, near, LIVE_ENTITIES_LIVING)).len()}")
+            say(ctx, "collide {match ctx.live_collide(world, all, still, none) { ok(_) => "ok", err(e) => e.name() }} far {match ctx.live_collide(world, near, Vec3 { x: 1.0e9, y: 1.0, z: 1.0e9 }, none) { ok(_) => "ok", err(e) => e.name() }} fits {match ctx.live_collide(world, near, still, none) { ok(_) => "ok", err(e) => e.name() }}")
+            say(ctx, "clip {match ctx.live_clip(world, Vec3 { x: 0.0, y: 0.0, z: 0.0 }, Vec3 { x: 4097.0, y: 0.0, z: 0.0 }, 0, 0) { ok(_) => "ok", err(e) => e.name() }} {match ctx.live_clip(world, Vec3 { x: 0.0, y: 0.0, z: 0.0 }, Vec3 { x: 4096.0, y: 0.0, z: 0.0 }, 0, 0) { ok(_) => "ok", err(e) => e.name() }}")
+        } else if n == 2 {
+            let stone = try state(ctx, "minecraft:stone")
+            var said = List<str>()
+            for (x, y, z) in [(i32.MAX, 0, 0), (0, i32.MAX, 0), (0, 0, i32.MIN), (i32.MIN, i32.MIN, i32.MIN)] {
+                said.push(match ctx.live_block_set(world, x, y, z, stone, 3) { ok(_) => "ok", err(e) => e.name() })
+                said.push(match ctx.live_signal(world, x, y, z, LIVE_SIGNAL_BEST, 0) { ok(_) => "ok", err(e) => e.name() })
+                said.push(match ctx.live_survives(world, x, y, z, stone) { ok(_) => "ok", err(e) => e.name() })
+                said.push(match ctx.live_light(world, x, y, z, 0) { ok(_) => "ok", err(e) => e.name() })
+                said.push(match ctx.live_container(world, x, y, z) { ok(_) => "ok", err(e) => e.name() })
+                said.push(match ctx.live_block_entity_read(world, x, y, z) { ok(_) => "ok", err(e) => e.name() })
+                said.push(match ctx.live_destroy_progress(world, 1, x, y, z, 1) { ok => "ok", err(e) => e.name() })
+            }
+            say(ctx, "out {said.all(|s| s == "bad_argument")} {said.len()}")
+            say(ctx, "item {match ctx.live_item_spawn(world, Vec3 { x: 1.0e30, y: 0.0, z: 0.0 }, still, stick.copy(), 0) { ok(_) => "ok", err(e) => e.name() }}")
+            say(ctx, "watchers {(try ctx.live_chunk_watchers(world, i32.MAX, i32.MIN)).len()}")
+            say(ctx, "no block of its own {match ctx.live_signal_set(world, 0, -61, 0, 15, 0, 0) { ok => "ok", err(e) => e.name() }}")
+        } else if n == 3 {
+            let crate_ = try ctx.live_entity_spawn(world, try ctx.id_resolve(REGISTRY_ENTITY_TYPE, "probe:crate"), Location { x: 6.5, y: -60.0, z: 6.5, yaw: 0.0f32, pitch: 0.0f32 }, [])
+            say(ctx, "keep {match ctx.live_entity_keep(crate_, nested(480)) { ok => "ok", err(e) => e.name() }} {match ctx.live_entity_keep(crate_, nested(500)) { ok => "ok", err(e) => e.name() }}")
+            try ctx.live_entity_remove(crate_, LIVE_REMOVE_DISCARD)
+        } else if n == 4 {
+            // Another plugin's guard from x 20 on.
+            let at = Location { x: 30.5, y: -60.0, z: 4.5, yaw: 0.0f32, pitch: 0.0f32 }
+            let out = Location { x: 10.5, y: -60.0, z: 9.5, yaw: 0.0f32, pitch: 0.0f32 }
+            let pig = Entity { raw: (try ctx.live_entities(world, Aabb { min_x: 20.0, min_y: -64.0, min_z: -10.0, max_x: 60.0, max_y: -50.0, max_z: 10.0 }, LIVE_ENTITIES_LIVING))[0].entity }
+            let kind = try ctx.id_resolve(REGISTRY_ENTITY_TYPE, "probe:crate")
+            // Beside it, in it, and the half of a chest that's outside.
+            say(ctx, "asked {try ctx.live_guarded(world, 18, -60, 0)} {try ctx.live_guarded(world, 20, -60, 0)} {try ctx.live_guarded(world, 19, -60, 8)}, both halves {match ctx.live_container_set(world, 19, -60, 8, 0, stick.copy()) { ok => "ok", err(e) => e.name() }} {match ctx.live_container_set(world, 19, -60, 8, 53, stick.copy()) { ok => "ok", err(e) => e.name() }}")
+            let cart = try ctx.live_entity_spawn(world, kind, out, [])
+            let east = try state(ctx, "minecraft:dispenser[facing=east]")
+            say(ctx, "dispense {match ctx.live_dispense(world, 19, -60, 12, east, stick.copy()) { ok(_) => "ok", err(e) => e.name() }} placed {match ctx.live_block_placed(world, 30, -61, 4, []) { ok => "ok", err(e) => e.name() }} ride {try ctx.live_entity_ride(pig, some(cart), true)} off {try ctx.live_entity_ride(pig, none, true)}")
+            try ctx.live_entity_remove(cart, LIVE_REMOVE_DISCARD)
+            say(ctx, "tick {match ctx.live_tick_schedule(world, 30, -61, 4, 1, 0) { ok => "ok", err(e) => e.name() }} fluid {match ctx.live_fluid_tick(world, 30, -61, 4, 1) { ok => "ok", err(e) => e.name() }}")
+            say(ctx, "block {try ctx.live_block_set(world, 30, -60, 4, try state(ctx, "minecraft:stone"), 3)} item {match ctx.live_item_spawn(world, Vec3 { x: 30.5, y: -60.0, z: 4.5 }, still, stick.copy(), 0) { ok(_) => "ok", err(e) => e.name() }} chest {match ctx.live_container_set(world, 26, -60, 0, 0, stick.copy()) { ok => "ok", err(e) => e.name() }}")
+            say(ctx, "pig motion {match ctx.live_entity_motion(pig, still, true) { ok => "ok", err(e) => e.name() }} set {match ctx.live_entity_set(pig, LIVE_FIELD_SILENT, 0.0) { ok => "ok", err(e) => e.name() }} place {match ctx.live_entity_place(pig, out, 0) { ok => "ok", err(e) => e.name() }} write {match ctx.live_entity_write(pig, nbt("\{Silent:0b\}")) { ok => "ok", err(e) => e.name() }} hurt {match ctx.live_entity_hurt(pig, "generic", 1.0f32, none, none) { ok(_) => "ok", err(e) => e.name() }} remove {match ctx.live_entity_remove(pig, LIVE_REMOVE_DISCARD) { ok => "ok", err(e) => e.name() }}")
+            say(ctx, "spawn {match ctx.live_entity_spawn(world, kind, at, []) { ok(_) => "ok", err(e) => e.name() }}")
+            let crate_ = try ctx.live_entity_spawn(world, kind, out, [])
+            say(ctx, "own in {match ctx.live_entity_place(crate_, at, 0) { ok => "ok", err(e) => e.name() }} motion {match ctx.live_entity_motion(crate_, still, true) { ok => "ok", err(e) => e.name() }} remove {match ctx.live_entity_remove(crate_, LIVE_REMOVE_DISCARD) { ok => "ok", err(e) => e.name() }}")
+            say(ctx, "me {match ctx.live_entity_place(Entity { raw: (try ctx.live_player(player)).entity }, at, LIVE_PLACE_TELEPORT) { ok => "ok", err(e) => e.name() }}")
+        } else if n == 9 {
+            say(ctx, "asked {try ctx.live_guarded(world, 30, -60, 4)}")
+        } else if n == 5 {
+            let menu = try ctx.id_resolve(REGISTRY_MENU, "generic_9x1")
+            self.window = try ctx.live_menu_open(player, menu, nbt("\{text:'Crate'\}"))
+            say(ctx, "window {self.window}")
+            try shows(ctx, player, stick)
+        } else if n == 6 {
+            try shows(ctx, player, stick)
+        } else if n == 8 {
+            // Two vaults, one broken and one blown up by a player.
+            for x in [5, 12] { _ = try ctx.live_block_set(world, x, -50, 5, try state(ctx, "probe:vault"), 3) }
+            try self.events(ctx)
+            _ = try ctx.live_block_break(world, 5, -50, 5, true)
+            try self.events(ctx)
+            let me = Entity { raw: (try ctx.live_player(player)).entity }
+            try ctx.live_explode(world, Vec3 { x: 12.5, y: -48.8, z: 5.5 }, 3.0f32, false, LIVE_EXPLOSION_BLOCK, some(me), "")
+            try self.events(ctx)
+        } else if n == 10 {
+            // Vaults broken with a tool that's worn and enchanted and with a bare hand. What the last
+            // one's owed isn't taken, and comes as calls of its own.
+            let pickaxe = stack(u32.wrap((try ctx.id_resolve(REGISTRY_ITEM, "diamond_pickaxe")).raw), 1, "\{'minecraft:damage':5,'minecraft:enchantments':\{'minecraft:fortune':3\}\}")
+            for (x, tool) in [(6, pickaxe.copy()), (7, List<u8>()), (9, pickaxe)] {
+                _ = try ctx.live_block_set(world, x, -50, 5, try state(ctx, "probe:vault"), 3)
+                try self.events(ctx)
+                let at = f64(x) + 0.5
+                let act = LiveAct { kind: LIVE_ACT_KIND_BREAK_BLOCK, side: 1, block_x: x, block_y: -50, block_z: 5, x: at, y: -49.0, z: 7.5, hit_x: at, hit_y: -49.0, hit_z: 5.5, yaw: 180.0f32, pitch: 45.0f32 }
+                let did = try ctx.live_act(world, act, tool)
+                say(ctx, "broke {x} {u32_le(did, 0)} leaves {named(ctx, did[8..8 + usize(u32_le(did, 4))].copy())}")
+                if x != 9 { try self.events(ctx) }
+            }
+        } else if n == 7 {
+            for x in [8, 24, 40] { _ = try ctx.live_block_set(world, x, -41, 8, try state(ctx, "probe:lamp"), 2) }
+            say(ctx, "its own block {match ctx.live_signal_set(world, 8, -41, 8, 15, 0, 0) { ok => "ok", err(e) => e.name() }}")
+            _ = try ctx.live_block_set(world, 8, -40, 8, try state(ctx, "minecraft:gold_block"), 2)
+            say(ctx, "{stick[stick.len()]}")
+        }
+    }
+}
+
+// Whether `player` is found each way there is.
+fn found(ctx: LiveCtx, name: str, player: Player) {
+    let now = match ctx.live_player(player) {
+        ok(p) => p,
+        err(e) => {
+            say(ctx, "{name}: {e.name()}")
+            return
+        },
+    }
+    let me = Entity { raw: now.entity }
+    let there = match ctx.live_entity(me) {
+        ok(e) => {
+            let by_uuid = match ctx.live_entity_by_uuid(Uuid { most: e.uuid_most, least: e.uuid_least }) {
+                ok(it) => "{it.raw == me.raw}",
+                err(x) => String(x.name()),
+            }
+            "at {e.x} by UUID {by_uuid}"
+        },
+        err(e) => String(e.name()),
+    }
+    say(ctx, "{name}: {there}, field {match ctx.live_entity_set(me, LIVE_FIELD_SILENT, 0.0) { ok => "ok", err(e) => e.name() }}")
+}
+
+// Sends the menu's slots, always the same.
+fn shows(ctx: LiveCtx, player: Player, stick: List<u8>) ! AbiError {
+    var stacks = List<u8>()
+    for i in 0..45 { stacks.extend(sized(if i == 3 { stick.copy() } else { [] })) }
+    try ctx.live_menu_slots(player, stacks, [])
+}
+"#
+
+// Has the level `world` guarded by `owner` from x 20 on, against plugins and players coming in.
+fn guarded(rig: mut Rig, world: u64, owner: str) {
+    guard(mut rig, world, owner, GuardBox { min_x: 20, min_y: -64, min_z: -64, max_x: 60, max_y: 100, max_z: 64, deny: cause_bit(CAUSE_PLUGIN) | cause_bit(ACT_ENTER) })
+}
+
+// Puts Alex back by the ground's first blocks.
+fn back(rig: mut Rig, alex: usize) {
+    rig.accept_pending(alex)
+    rig.console(String("tp Alex 2 -60 3"))
+    rig.accept_pending(alex)
+    rig.tick_n(3)
+}
+
+// The player `client` says a click in `window` changed the slots 3 and 500, and its slots are sent
+// again: what of them comes.
+fn clicked(rig: mut Rig, client: usize, window: i32) -> List<String> {
+    rig.send(client, packet(ServerboundContainerClick { container_id: window, state_id: 0, slot: 3, button: 0, input: 0, rest: [2u8, 0u8, 3u8, 0u8, 1u8, 244u8, 0u8, 0u8] }, State.Play))
+    rig.tick_n(1)
+    var said = lines(mut rig)
+    _ = hears(mut rig, client)
+    said.extend(step(mut rig, client, 6))
+    said.extend(hears(mut rig, client).filter(|name| name != "block_update"))
+    return said
+}
+
+pub fn main() {
+    if variable("CALCITE_LIVE_LIMITS") == none {
+        let built = live_fixture("limits", ID, probe(IMPORTS, CODE), "\"live\", \"registries\", \"modded_clients\"") else return
+        run_child("plugin_live_limits", "CALCITE_LIVE_LIMITS", built)
+        println("ok")
+        return
+    }
+    var rig = probe_server(variable("CALCITE_LIVE_LIMITS")!, ID)
+    var got = List<String>()
+    _ = lines(mut rig)
+    let steve = rig.join(String("Steve"))
+    let alex = joined(mut rig, "Alex")
+    rig.clients[alex].listening = true
+    for command in ["gamerule random_tick_speed 0", "setblock 26 -60 0 chest", "setblock 19 -60 8 chest[facing=south]", "setblock 20 -60 8 chest[facing=south,type=left]", "summon pig 30.5 -60 0.5 \{NoAI:1b,Silent:1b\}"] {
+        rig.console(String(command))
+    }
+    rig.tick_n(2)
+    let said = step(mut rig, alex, 0)[0].split(" ")
+    let world = u64.parse(said[1])!
+    for n in 1..4 {
+        got.push("{n}: {step(mut rig, alex, n)}")
+    }
+    got.push("unguarded {step(mut rig, alex, 9)}")
+    guarded(mut rig, world, "wards")
+    got.push("guarded {step(mut rig, alex, 4)}")
+    back(mut rig, alex)
+    guarded(mut rig, world, ID)
+    got.push("its own guard {step(mut rig, alex, 4)}")
+    back(mut rig, alex)
+    got.push("broken {step(mut rig, alex, 8)}, left over {lines(mut rig)}")
+    got.push("open {step(mut rig, alex, 5)}")
+    got.push("another window {clicked(mut rig, alex, 7)}")
+    got.push("its window {clicked(mut rig, alex, 1)}")
+    got.push("fault {step(mut rig, alex, 7)}")
+    rig.tick_n(3)
+    got.push("started again {lines(mut rig)}")
+    got.push("with a tool {step(mut rig, alex, 10)}, left over {lines(mut rig)}")
+    got.push("open {step(mut rig, alex, 5)}")
+    _ = leave_heard(mut rig, steve, alex)
+    got.push("leave {lines(mut rig)}")
+    stopped(mut rig)
+    went(got, [
+        "1: [all 1 near 1, collide bad_argument far bad_argument fits ok, clip bad_argument ok]",
+        "2: [out true 28, item bad_argument, watchers 0, no block of its own bad_argument]",
+        "3: [keep ok bad_argument]",
+        "unguarded [asked 0]",
+        "guarded [asked 1 2 2, both halves conflict conflict, dispense conflict placed conflict ride false off false, tick conflict fluid conflict, block false item conflict chest conflict, pig motion conflict set conflict place conflict write conflict hurt conflict remove conflict, spawn conflict, own in ok motion ok remove ok, me conflict]",
+        "its own guard [asked 0 0 0, both halves ok ok, dispense ok placed ok ride true off true, tick ok fluid ok, block true item ok chest ok, pig motion ok set ok place ok write ok hurt ok remove ok, spawn ok, own in ok motion ok remove ok, me ok]",
+        "broken [drops 5 holding 50, by someone false, blast 0.0, the server's not_found, tool empty, remove 5 holding 50, drops 12 holding 120, by someone true, blast 3.0, the server's not_found, tool empty, remove 12 holding 120], left over []",
+        "open [window 1]",
+        "another window []",
+        "its window [click in 1, container_set_slot, set_cursor_item]",
+        "fault [its own block ok, fault in live: index 8 is out of bounds for length 8, start, first chunk, started true, fault in live: index 32 is out of bounds for length 32, start, first chunk, started true]",
+        "started again []",
+        "with a tool [broke 6 1 leaves minecraft:diamond_pickaxe x1 \{\"minecraft:damage\":6,\"minecraft:enchantments\":\{\"minecraft:fortune\":3\}\}, drops 6 holding 60, by someone false, blast 0.0, the server's not_found, tool minecraft:diamond_pickaxe x1 \{\"minecraft:damage\":5,\"minecraft:enchantments\":\{\"minecraft:fortune\":3\}\}, remove 6 holding 60, broke 7 1 leaves empty, drops 7 holding 70, by someone false, blast 0.0, the server's not_found, tool empty, remove 7 holding 70, broke 9 1 leaves minecraft:diamond_pickaxe x1 \{\"minecraft:damage\":6,\"minecraft:enchantments\":\{\"minecraft:fortune\":3\}\}, drops 9 holding 90, by someone false, blast 0.0, the server's not_found, tool minecraft:diamond_pickaxe x1 \{\"minecraft:damage\":5,\"minecraft:enchantments\":\{\"minecraft:fortune\":3\}\}, remove 9 holding 90], left over []",
+        "open [window 2]",
+        "leave [close: at 2.5 by UUID true, field ok, leave: at 2.5 by UUID true, field ok]",
+    ])
+}

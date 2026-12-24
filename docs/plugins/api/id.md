@@ -15,7 +15,7 @@ Resolves a namespaced ID in a registry, vanilla's or a plugin's.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 18 | 1.0 | region, global, worldgen, net, storage, server | none | `core` | version-resilient |
+| 18 | 1.0 | region, global, worldgen, net, storage, server, live | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_id_resolve(uint64_t ctx, uint32_t registry, const uint8_t* name_ptr, size_t name_len, uint64_t* out);
@@ -34,7 +34,7 @@ The namespaced ID of a registry entry.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 19 | 1.0 | region, global, worldgen, net, storage, server | none | `core` | version-resilient |
+| 19 | 1.0 | region, global, worldgen, net, storage, server, live | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_id_name(uint64_t ctx, uint64_t entry, uint8_t* out_ptr, size_t out_cap);
@@ -48,11 +48,11 @@ Result: `str`. The ID.
 
 ## id_in_tag
 
-Whether a registry entry is in a tag, as data packs define it now. No entry is in a tag that isn't there.
+Whether a registry entry is in a tag, as data packs define it now. No entry is in a tag that isn't there. In a live call, `live_tag` has what's in a tag.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 20 | 1.0 | region, global, worldgen, net, storage, server | none | `core` | version-resilient |
+| 20 | 1.0 | region, global, worldgen, net, storage, server, live | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_id_in_tag(uint64_t ctx, uint64_t entry, const uint8_t* tag_ptr, size_t tag_len);
@@ -71,7 +71,7 @@ Resolves a block state written as commands write one.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 21 | 1.0 | region, global, worldgen, net, storage, server | none | `core` | version-resilient |
+| 21 | 1.0 | region, global, worldgen, net, storage, server, live | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_block_state_resolve(uint64_t ctx, const uint8_t* state_ptr, size_t state_len, uint32_t* out);
@@ -89,7 +89,7 @@ A block state written out with its block and every property.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 22 | 1.0 | region, global, worldgen, net, storage, server | none | `core` | version-resilient |
+| 22 | 1.0 | region, global, worldgen, net, storage, server, live | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_block_state_name(uint64_t ctx, uint32_t state, uint8_t* out_ptr, size_t out_cap);
@@ -107,7 +107,7 @@ The IDs in a registry, a data pack's and a plugin's too, or those of its tags as
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 324 | 1.21 | region, global, worldgen, net, storage, server | none | `core` | version-resilient |
+| 524 | 1.23 | region, global, worldgen, net, storage, server, live | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_registry_names(uint64_t ctx, const uint8_t* registry_ptr, size_t registry_len, uint32_t tags, uint8_t* out_ptr, size_t out_cap);
@@ -126,7 +126,7 @@ The entries of a tag, as data packs define it now. `not_found` if there's no suc
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 339 | 1.21 | region, global, worldgen, net, storage, server | none | `core` | version-resilient |
+| 539 | 1.23 | region, global, worldgen, net, storage, server, live | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_tag_entries(uint64_t ctx, const uint8_t* registry_ptr, size_t registry_len, const uint8_t* tag_ptr, size_t tag_len, uint8_t* out_ptr, size_t out_cap);
@@ -145,7 +145,7 @@ An entry of a registry that data packs define, such as an enchantment, a song or
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 349 | 1.21 | region, global, worldgen, net, storage, server | none | `core` | version-resilient |
+| 549 | 1.23 | region, global, worldgen, net, storage, server, live | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_registry_read(uint64_t ctx, const uint8_t* registry_ptr, size_t registry_len, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap);
@@ -164,7 +164,7 @@ Every block with its states and their properties, to read once: with it a plugin
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 380 | 1.21 | region, global, worldgen, net, storage, server | none | `core` | version-resilient |
+| 580 | 1.23 | region, global, worldgen, net, storage, server, live | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_block_table(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
@@ -178,7 +178,7 @@ What every block state is like, wherever it is, to read once.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 381 | 1.21 | region, global, worldgen, net, storage, server | none | `core` | version-resilient |
+| 581 | 1.23 | region, global, worldgen, net, storage, server, live | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_block_facts(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);

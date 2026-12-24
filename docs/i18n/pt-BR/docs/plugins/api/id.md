@@ -15,7 +15,7 @@ Resolve um ID com namespace em um registro do jogo vanilla ou de um plugin.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 18 | 1.0 | region, global, worldgen, net, storage, server | nenhuma | `core` | independente da versão do protocolo |
+| 18 | 1.0 | region, global, worldgen, net, storage, server, live | nenhuma | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_id_resolve(uint64_t ctx, uint32_t registry, const uint8_t* name_ptr, size_t name_len, uint64_t* out);
@@ -34,7 +34,7 @@ Obtém o ID com namespace de uma entrada do registro.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 19 | 1.0 | region, global, worldgen, net, storage, server | nenhuma | `core` | independente da versão do protocolo |
+| 19 | 1.0 | region, global, worldgen, net, storage, server, live | nenhuma | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_id_name(uint64_t ctx, uint64_t entry, uint8_t* out_ptr, size_t out_cap);
@@ -48,11 +48,11 @@ Resultado: `str`. O ID com namespace.
 
 ## id_in_tag
 
-Se uma entrada de um registro está em uma tag, como os pacotes de dados a definem agora. Nenhuma entrada está em uma tag que não existe.
+Se uma entrada de um registro está em uma tag, como os pacotes de dados a definem agora. Nenhuma entrada está em uma tag que não existe. Em uma chamada live, `live_tag` tem o que há em uma tag.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 20 | 1.0 | region, global, worldgen, net, storage, server | nenhuma | `core` | independente da versão do protocolo |
+| 20 | 1.0 | region, global, worldgen, net, storage, server, live | nenhuma | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_id_in_tag(uint64_t ctx, uint64_t entry, const uint8_t* tag_ptr, size_t tag_len);
@@ -71,7 +71,7 @@ Resolve um estado de bloco escrito com a sintaxe dos comandos.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 21 | 1.0 | region, global, worldgen, net, storage, server | nenhuma | `core` | independente da versão do protocolo |
+| 21 | 1.0 | region, global, worldgen, net, storage, server, live | nenhuma | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_block_state_resolve(uint64_t ctx, const uint8_t* state_ptr, size_t state_len, uint32_t* out);
@@ -89,7 +89,7 @@ Retorna o estado de bloco em texto, com o bloco e todas as suas propriedades.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 22 | 1.0 | region, global, worldgen, net, storage, server | nenhuma | `core` | independente da versão do protocolo |
+| 22 | 1.0 | region, global, worldgen, net, storage, server, live | nenhuma | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_block_state_name(uint64_t ctx, uint32_t state, uint8_t* out_ptr, size_t out_cap);
@@ -107,7 +107,7 @@ Os IDs de um registro, inclusive os de um pacote de dados ou plugin, ou os das t
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 324 | 1.21 | region, global, worldgen, net, storage, server | nenhuma | `core` | independente da versão do protocolo |
+| 524 | 1.23 | region, global, worldgen, net, storage, server, live | nenhuma | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_registry_names(uint64_t ctx, const uint8_t* registry_ptr, size_t registry_len, uint32_t tags, uint8_t* out_ptr, size_t out_cap);
@@ -126,7 +126,7 @@ As entradas de uma tag, como os pacotes de dados a definem agora. `not_found` se
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 339 | 1.21 | region, global, worldgen, net, storage, server | nenhuma | `core` | independente da versão do protocolo |
+| 539 | 1.23 | region, global, worldgen, net, storage, server, live | nenhuma | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_tag_entries(uint64_t ctx, const uint8_t* registry_ptr, size_t registry_len, const uint8_t* tag_ptr, size_t tag_len, uint8_t* out_ptr, size_t out_cap);
@@ -145,7 +145,7 @@ Uma entrada de um registro que os pacotes de dados definem, como um encantamento
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 349 | 1.21 | region, global, worldgen, net, storage, server | nenhuma | `core` | independente da versão do protocolo |
+| 549 | 1.23 | region, global, worldgen, net, storage, server, live | nenhuma | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_registry_read(uint64_t ctx, const uint8_t* registry_ptr, size_t registry_len, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap);
@@ -164,7 +164,7 @@ Todos os blocos com seus estados e as propriedades deles, para ler uma vez: com 
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 380 | 1.21 | region, global, worldgen, net, storage, server | nenhuma | `core` | independente da versão do protocolo |
+| 580 | 1.23 | region, global, worldgen, net, storage, server, live | nenhuma | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_block_table(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
@@ -178,7 +178,7 @@ Como é cada estado de bloco, onde quer que esteja, para ler uma vez.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 381 | 1.21 | region, global, worldgen, net, storage, server | nenhuma | `core` | independente da versão do protocolo |
+| 581 | 1.23 | region, global, worldgen, net, storage, server, live | nenhuma | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_block_facts(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);

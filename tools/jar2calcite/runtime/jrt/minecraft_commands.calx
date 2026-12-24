@@ -1,11 +1,11 @@
 module jrt.minecraft_commands
 
 import jrt.base.{NULL, Ref, Thrown}
-import jrt.brigadier.{EXECUTOR, SENDER, WHERE, add_node}
-import jrt.classes.{BRIGADIER_COMMAND, BUILD_CONTEXT, LINKED_HASH_MAP, MINECRAFT_COMMANDS, MINECRAFT_FEATURE_FLAGS, MINECRAFT_VEC2, SERVER_WORLD_DATA}
+import jrt.brigadier.{EXECUTOR, SENDER, WHERE, add_node, dispatcher, own_nodes, put_node}
+import jrt.classes.{BRIGADIER_COMMAND, BUILD_CONTEXT, LINKED_HASH_MAP, MINECRAFT_COMMANDS, MINECRAFT_FEATURE_FLAGS, MINECRAFT_VEC2, PAPER_COMMANDS, SERVER_WORLD_DATA}
 import jrt.command_checks.{NODE}
 import jrt.command_map.{known_commands}
-import jrt.game.{all_plugins, elements, log_thrown, plugin_of}
+import jrt.game.{add_to, all_plugins, listed, log_thrown, plugin_of}
 import jrt.iterators.{changes_of}
 import jrt.locations.{PITCH, YAW, spot}
 import jrt.minecraft_handles.{handle_of}
@@ -66,14 +66,13 @@ pub fn vec2_part(vm: Vm, which: str, this: Ref) -> f32 ! Thrown {
     return vm.peek_f(this, usize.parse(which) ?? 0)
 }
 
-// The tree. It has the commands of this plugin that are Brigadier's, under every name the server's command
-// map has for them. Plugins put commands into its root and take them out, by its own maps too, so the two
-// are made alike again whenever somebody asks for it and before the server's told of the commands, which is
-// at least once a tick.
+// The tree, which is the one Paper's own `Commands` has. It has the commands of this plugin that are
+// Brigadier's, under every name the server's command map has for them. Plugins put commands into its root and
+// take them out, by its own maps too, so the two are made alike again whenever somebody asks for it and before
+// the server's told of the commands, which is at least once a tick.
 
-/// The places of its dispatcher and of a map from each name in its root to the command that's there for.
-const TREE: usize = 0
-const SHOWN: usize = 1
+/// The place of a map from each name in its root to the command that's there for.
+const SHOWN: usize = 0
 /// The places of how often the root's names and the command map had changed when they were last alike.
 const NODE_CHANGES: usize = 0
 const MAP_CHANGES: usize = 1
@@ -85,15 +84,18 @@ pub fn commands_of_server(vm: mut Vm, _this: Ref) -> Ref {
 
 //@ net/minecraft/commands/Commands.getDispatcher()Lcom/mojang/brigadier/CommandDispatcher;
 pub fn server_dispatcher(vm: mut Vm, this: Ref) -> Ref ! Thrown {
-    if (try vm.get_r(this, TREE)) == NULL {
-        let made = try (vm.hooks.new_dispatcher)(mut vm)
-        vm.put_r(this, TREE, made)
+    if (try vm.get_r(this, SHOWN)) == NULL {
         let shown = new_table(mut vm, LINKED_HASH_MAP, true)
         vm.put_r(this, SHOWN, shown)
         vm.tends_commands = some(look_after)
     }
     try settle(mut vm, this)
-    return vm.peek_r(this, TREE)
+    return try tree(mut vm)
+}
+
+fn tree(vm: mut Vm) -> Ref ! Thrown {
+    let commands = vm.single(PAPER_COMMANDS)
+    return try dispatcher(mut vm, commands)
 }
 
 fn look_after(vm: mut Vm) {
@@ -104,28 +106,24 @@ fn look_after(vm: mut Vm) {
 }
 
 fn settle_if_changed(vm: mut Vm, this: Ref) ! Thrown {
-    let names = try names_in_root(mut vm, this)
+    let root = try root_of(mut vm)
+    let names = try (vm.hooks.nodes_by_name)(mut vm, root)
     let known = known_commands(mut vm)
     if vm.peek_i(this, NODE_CHANGES) != changes_of(vm, names) or vm.peek_i(this, MAP_CHANGES) != changes_of(vm, known) {
         try settle(mut vm, this)
     }
 }
 
-fn root_of(vm: mut Vm, this: Ref) -> Ref ! Thrown {
-    let tree = vm.peek_r(this, TREE)
-    return try (vm.hooks.dispatcher_root)(mut vm, tree)
-}
-
-fn names_in_root(vm: mut Vm, this: Ref) -> Ref ! Thrown {
-    let root = try root_of(mut vm, this)
-    return try (vm.hooks.node_names)(mut vm, root)
+fn root_of(vm: mut Vm) -> Ref ! Thrown {
+    let there = try tree(mut vm)
+    return try (vm.hooks.dispatcher_root)(mut vm, there)
 }
 
 // Takes over what was done to the tree since the last time, and then puts into it what the command map has.
 fn settle(vm: mut Vm, this: Ref) ! Thrown {
-    let root = try root_of(mut vm, this)
-    let nodes = try (vm.hooks.node_names)(mut vm, root)
-    let literals = try (vm.hooks.node_literals)(mut vm, root)
+    let root = try root_of(mut vm)
+    let nodes = try (vm.hooks.nodes_by_name)(mut vm, root)
+    let literals = try (vm.hooks.literals_by_name)(mut vm, root)
     let known = known_commands(mut vm)
     let shown = vm.peek_r(this, SHOWN)
     for (name, command) in try table_entries(vm, shown) {
@@ -136,21 +134,22 @@ fn settle(vm: mut Vm, this: Ref) ! Thrown {
             }
         }
     }
-    for (name, node) in try table_entries(vm, nodes) {
-        if (try table_get(mut vm, shown, name)) == NULL {
+    let papers = vm.single(PAPER_COMMANDS)
+    let own_ones = own_nodes(mut vm, papers)
+    for (_, node) in try table_entries(vm, nodes) {
+        if not listed(vm, own_ones).contains(node) {
             // Whose it is can't be told where nobody asks just now. One that needs others comes last.
             let caller = plugin_of(mut vm)
             let all = all_plugins(mut vm)
             let plugin = if caller != NULL { caller } else { all[all.len() - 1] }
-            let tree = vm.peek_r(this, TREE)
-            _ = try add_node(mut vm, plugin, tree, node, NULL, [])
+            add_to(mut vm, own_ones, node)
+            _ = try add_node(mut vm, plugin, node, NULL, [])
         }
     }
     for (name, _) in try table_entries(vm, nodes) {
+        // One of Bukkit's has the name now.
         let command = try table_get(mut vm, known, name)
-        let had = try table_get(mut vm, shown, name)
-        // Another has the name now, or always had, so that one of the tree's own only goes by its plugin's.
-        if not is_brigadiers(vm, command) or (had != NULL and had != command) or (had == NULL and vm.peek_r(command, NODE) != try table_get(mut vm, nodes, name)) {
+        if not is_brigadiers(vm, command) {
             for of in [nodes, literals, shown] {
                 _ = try table_remove(mut vm, of, name)
             }
@@ -161,8 +160,9 @@ fn settle(vm: mut Vm, this: Ref) ! Thrown {
             continue
         }
         if (try table_get(mut vm, nodes, name)) == NULL {
-            let node = try node_named(mut vm, command, name)
-            try (vm.hooks.node_add)(mut vm, root, node)
+            let node = vm.peek_r(command, NODE)
+            let text = try vm.text(name)
+            try put_node(mut vm, node, text)
         }
         _ = try table_put(mut vm, shown, name, command)
     }
@@ -173,24 +173,6 @@ fn settle(vm: mut Vm, this: Ref) ! Thrown {
 
 fn is_brigadiers(vm: Vm, command: Ref) -> bool {
     return command != NULL and vm.class_at(command) == BRIGADIER_COMMAND
-}
-
-// A command's node, or one like it where the name isn't the node's own.
-fn node_named(vm: mut Vm, command: Ref, name: Ref) -> Ref ! Thrown {
-    let node = vm.peek_r(command, NODE)
-    let own_name = try (vm.hooks.node_name)(mut vm, node)
-    if (try vm.text(own_name)) == try vm.text(name) {
-        return node
-    }
-    let run = try (vm.hooks.node_command)(mut vm, node)
-    let check = try (vm.hooks.node_requirement)(mut vm, node)
-    let to = try (vm.hooks.node_redirect)(mut vm, node)
-    let made = try (vm.hooks.new_literal_node)(mut vm, name, run, check, to, NULL, 0)
-    let children = try (vm.hooks.node_children)(mut vm, node)
-    for child in try elements(mut vm, children) {
-        try (vm.hooks.node_add)(mut vm, made, child)
-    }
-    return made
 }
 
 // What arguments are made with: the server's registries, and what its data packs turn on. A plugin only

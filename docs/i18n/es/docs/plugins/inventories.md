@@ -5,7 +5,7 @@ description: Cómo leer y cambiar los inventarios de los jugadores, crear objeto
 
 # Inventarios
 
-Un plugin obtiene el inventario de un jugador con `player_inventory` y lo lee y escribe de ranura en ranura. Los stacks de objetos cruzan la ABI como NBT, tal como los guarda vanilla: un compuesto con `id`, `count` y `components` opcional. Una ranura vacía son bytes vacíos.
+Un plugin obtiene el inventario de un jugador con `player_inventory` y lo lee y escribe de ranura en ranura. Los stacks de objetos cruzan la ABI como NBT, tal como los guarda vanilla: un compuesto con `id`, `count` y `components` opcional. Una ranura vacía son bytes vacíos. Una [instancia live](live-instance.md#menus) puede abrir menús cuyas ranuras lleva por su cuenta, también para clientes con un mod.
 
 ```calx
 import calcite.{AbiError, RegionCtx}
