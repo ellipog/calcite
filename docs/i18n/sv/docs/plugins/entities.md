@@ -246,6 +246,7 @@ En handling vars namn börjar med `get_` bara tittar och svarar med det den fann
 | Uppslag | Svarar | Tar |
 | --- | --- | --- |
 | `get_data` | Entitetens sparade data. | `keys`, en lista, för bara dem. |
+| `get_synced` | `values`, en byte-array för varje värde klienterna har av den: dess ID, 1 om det inte är standardvärdet eller 0, och sedan serialiserarens ID och värdet så som `set_entity_data` har dem. | |
 | `get_viewers` | `viewers`, UUID:n för spelarna vars klienter har den, och `by_default`. | |
 | `get_guards` | `guards`, vad varje sorts skydd skulle dra av från en skada. | `type` och `amount`. |
 | `get_sees` | 1, eller 0 där en plugin döljer något för spelaren. | `uuid`. |

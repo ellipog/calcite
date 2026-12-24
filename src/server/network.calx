@@ -161,7 +161,7 @@ import plugin.abi_v1.{FluidSpreadCall, FluidTickAnswer, FluidTickCall, PROVIDER_
 import plugin.fluid_rules.{fluid_answer_valid, fluid_handler, fluid_input}
 import world.living.{BURNS_FIRE, BURNS_LAVA, COMBAT_COOLDOWN, COMBAT_DAMAGE, COMBAT_KNOCKBACK, CombatAsks, CombatCalls, HEARS_DAMAGE, HEARS_HEAL, HEARS_KNOCKBACK, HIT_FULL, HIT_IGNORE, HURT_PUSH, KNOCK_ATTACK, KNOCK_EXPLOSION, KNOCK_HURT, KNOCK_PROJECTILE, KNOCK_SHIELD, KNOCK_SWEEP, Knock, Reductions, Victim, armor_step, cooldown_rule, draws_protection, forgets_fall, knock_motion, protection_step, resistance_step}
 import world.effects.{INVISIBILITY}
-import world.entity_data.{GLOWING_FLAG}
+import world.entity_data.{BOOLEAN, GLOWING_FLAG, INT, OPTIONAL_UNSIGNED_INT, SyncedValue}
 import plugin.text.{markup as rank_text}
 import plugin.commands.{Call as PluginCall, Merged, PlayerFinder, Resync, Source as CommandSender, read_suggestions}
 import plugin.abi_v1.{CALL_KIND_COMMAND, CALL_KIND_RPC, COMMAND_ANSWER_UNKNOWN}
@@ -473,7 +473,7 @@ import plugin.abi_v1.{EVENT_ENTITY_SHEAR, EVENT_ENTITY_SHOOT, EVENT_ENTITY_SPAWN
 import plugin.abi_v1.{EVENT_HANGING_BREAK, EVENT_VEHICLE_DAMAGE}
 import plugin.abi_v1.{EVENT_PLAYER_BED, EVENT_PLAYER_FISH, EVENT_PLAYER_FOOD, EVENT_PLAYER_HIDE, EVENT_PLAYER_TOGGLE}
 import plugin.abi_v1.{SPAWN_REASON_BREEDING, SPAWN_REASON_COMMAND, SPAWN_REASON_CONVERSION, SPAWN_REASON_NATURAL, SPAWN_REASON_OTHER, SPAWN_REASON_PLUGIN, SPAWN_REASON_SPAWNER, SPAWN_REASON_SPAWN_EGG}
-import world.entities.{entity_mob, entity_spot, entity_stand, mob_entity, stand_entity}
+import world.entities.{Synced, entity_mob, entity_spot, entity_stand, mob_entity, stand_entity}
 import plugin.abi_v1.{EVENT_CHUNK_ENTITIES, EVENT_CHUNK_VIEW, EVENT_FLUID_CHANGE, EVENT_GAME_EVENT, EVENT_RULE_CHANGE, EVENT_TIME_SKIP}
 import plugin.abi_v1.{EVENT_BLOCK_DISPENSE, EVENT_CAULDRON_CHANGE, EVENT_PORTAL_CREATE, EVENT_SIGN_CHANGE, EVENT_SPONGE_ABSORB, EVENT_STRUCTURE_GROW, EVENT_TNT_PRIME, EVENT_BLOCK_BURN, EVENT_BLOCK_FADE, EVENT_BLOCK_FORM, EVENT_BLOCK_GROW, EVENT_BLOCK_IGNITE, EVENT_BLOCK_SPREAD, EVENT_FLUID_FLOW}
 import world.ticks.{ScheduledTick}
@@ -46746,6 +46746,14 @@ impl Network {
                 }
                 return LiveAnswer.Done(Tag.Compound(out))
             },
+            // What clients have of it, `SynchedEntityData`, each value as its ID, whether it's another
+            // than it was defined as, its serializer's ID and what the packet writes of it (CAL-2839).
+            "get_synced" => {
+                let values = self.plugin_synced(who) else return LiveAnswer.Later
+                var out = JavaHashMap<String, Tag>()
+                out.insert(String("values"), Tag.List(values))
+                return LiveAnswer.Done(Tag.Compound(out))
+            },
             "get_client" | "get_respawn" => {
                 let Picked.Player(slot) = who else return LiveAnswer.Refused(STATUS_BAD_ARGUMENT, "not a player")
                 return if what == "get_client" { self.plugin_client_look(slot) } else { self.plugin_respawn_look(slot) }
@@ -46793,6 +46801,50 @@ impl Network {
             },
             _ => return LiveAnswer.Refused(STATUS_BAD_ARGUMENT, "nothing called {what}"),
         }
+    }
+
+    // The values clients have of an entity or a player, for `get_synced`.
+    fn plugin_synced(mut self, who: Picked) -> List<Tag>? {
+        var found: Synced? = none
+        match who {
+            Picked.Player(slot) => {
+                let bx = self.connections[slot] else return none
+                let c = bx.value else return none
+                found = some(Synced { data: c.player.entity_data.copy() })
+            },
+            Picked.Entity(d, id) => {
+                if d >= self.entities.len() or self.entities[d] == none { return none }
+                let es = self.take_entities(d)
+                found = es.list.client_data(id)
+                self.put_entities(d, es)
+            },
+        }
+        let all = found else return none
+        var values = all.data.each_value()
+        let next = i32.wrap(values.len())
+        if let after = all.after {
+            if let Tag.Int(n) = after {
+                var w = Writer.new()
+                w.varint(n)
+                values.push(SyncedValue { id: next, serializer: INT, is_changed: n != 0, bytes: w.into_bytes() })
+            } else {
+                values.push(SyncedValue { id: next, serializer: ITEM_STACK, is_changed: true, bytes: self.stack_sent(some(after.copy())) })
+            }
+        }
+        if let (stuck, at_angle) = all.rocket {
+            var w = Writer.new()
+            w.varint(if let id = stuck { id + 1 } else { 0 })
+            values.push(SyncedValue { id: next + 1, serializer: OPTIONAL_UNSIGNED_INT, is_changed: stuck != none, bytes: w.into_bytes() })
+            values.push(SyncedValue { id: next + 2, serializer: BOOLEAN, is_changed: at_angle, bytes: [if at_angle { 1u8 } else { 0u8 }] })
+        }
+        return some(values.map(|v| {
+            var w = Writer.new()
+            w.u8(u8.wrap(v.id))
+            w.u8(if v.is_changed { 1u8 } else { 0u8 })
+            w.varint(v.serializer)
+            w.raw(v.bytes)
+            Tag.ByteArray(w.into_bytes().map(|b| i8.wrap(b)))
+        }))
     }
 
     // What an entity or player is that it doesn't save.

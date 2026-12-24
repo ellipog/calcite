@@ -246,6 +246,7 @@ pub fn strike(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 | 查询 | 返回 | 接受 |
 | --- | --- | --- |
 | `get_data` | 实体保存的数据。 | `keys`，一个列表，只要其中的键。 |
+| `get_synced` | `values`，客户端拥有的每个值各一个字节数组：值的 ID，不是默认值时为 1，否则为 0，然后是序列化器的 ID 和值，与 `set_entity_data` 中的写法相同。 | |
 | `get_viewers` | `viewers`，客户端中有它的玩家的 UUID，以及 `by_default`。 | |
 | `get_guards` | `guards`，各种防护会从某次伤害中减去多少。 | `type` 和 `amount`。 |
 | `get_sees` | 1；插件对玩家隐藏了它时为 0。 | `uuid`。 |

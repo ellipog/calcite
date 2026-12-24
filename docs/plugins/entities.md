@@ -246,6 +246,7 @@ An act whose name starts with `get_` only looks and answers with what it found, 
 | Look | Answers | Takes |
 | --- | --- | --- |
 | `get_data` | The entity's saved data. | `keys`, a list, for only those. |
+| `get_synced` | `values`, a byte array for each value clients have of it: its ID, 1 if it isn't the default or 0, then its serializer's ID and the value as `set_entity_data` has them. | |
 | `get_viewers` | `viewers`, the UUIDs of the players whose clients have it, and `by_default`. | |
 | `get_guards` | `guards`, what each kind of protection would take off some damage. | `type` and `amount`. |
 | `get_sees` | 1, or 0 where a plugin hides something from the player. | `uuid`. |

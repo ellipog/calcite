@@ -246,6 +246,7 @@ Uma ação cujo nome começa com `get_` só olha e responde com o que encontrou,
 | Consulta | O que responde | O que aceita |
 | --- | --- | --- |
 | `get_data` | Os dados salvos da entidade. | `keys`, uma lista, para receber só essas. |
+| `get_synced` | `values`, um array de bytes para cada valor que os clientes têm dela: o ID, 1 se não for o valor padrão ou 0, e depois o ID do serializador e o valor como vão em `set_entity_data`. | |
 | `get_viewers` | `viewers`, os UUIDs dos jogadores cujos clientes a têm, e `by_default`. | |
 | `get_guards` | `guards`, o que cada tipo de proteção tiraria de um dano. | `type` e `amount`. |
 | `get_sees` | 1, ou 0 onde um plugin esconde algo do jogador. | `uuid`. |
