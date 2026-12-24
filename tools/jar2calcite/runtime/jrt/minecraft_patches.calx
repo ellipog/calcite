@@ -1,0 +1,122 @@
+module jrt.minecraft_patches
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.classes.{DATA_COMPONENT_PATCH, PATCH_CODEC, WORLD_FIXER}
+import jrt.data.{Data}
+import jrt.minecraft_codecs.{fault, is_for_nbt}
+import jrt.object.{text_of}
+import jrt.slots.{stack_of}
+import jrt.stack.{Stack}
+import jrt.text_tags.{json_tag, tag_json}
+import jrt.vm.{Vm, absent}
+import std.nbt.{Tag}
+
+// What a stack has that its item hasn't, by itself, and the codec that saves it.
+
+/// None of anything.
+//@ net/minecraft/core/component/DataComponentPatch.EMPTY:Lnet/minecraft/core/component/DataComponentPatch;
+pub fn no_patch(vm: mut Vm) -> Ref {
+    return vm.single(DATA_COMPONENT_PATCH)
+}
+
+//@ net/minecraft/core/component/DataComponentPatch.CODEC:Lcom/mojang/serialization/Codec;
+pub fn patch_codec(vm: mut Vm) -> Ref {
+    return vm.single(PATCH_CODEC)
+}
+
+/// One with components as saved items have them, those taken away with a `!` before their names.
+pub fn new_patch(vm: mut Vm, parts: LinkedMap<String, Tag>) -> Ref {
+    return vm.new_with(DATA_COMPONENT_PATCH, Data.Item(Box(Stack { id: String(), parts: parts.copy() })))
+}
+
+//@ net/minecraft/core/component/DataComponentPatch.equals(Ljava/lang/Object;)Z
+pub fn patch_equals(vm: Vm, this: Ref, other: Ref) -> bool ! Thrown {
+    if other == NULL or vm.class_at(other) != DATA_COMPONENT_PATCH {
+        return false
+    }
+    return (try stack_of(vm, this)).parts == (try stack_of(vm, other)).parts
+}
+
+//@ net/minecraft/core/component/DataComponentPatch.hashCode()I
+pub fn patch_hash(vm: Vm, this: Ref) -> i32 ! Thrown {
+    // The same whichever order they're in.
+    var sum = 0
+    for (name, value) in (try stack_of(vm, this)).parts {
+        sum = sum.wrapping_add(name.java_hash() ^ value.to_snbt().java_hash())
+    }
+    return sum
+}
+
+//@ calcite/PatchCodec.decode(Lcom/mojang/serialization/DynamicOps;Ljava/lang/Object;)Lcom/mojang/serialization/DataResult;
+pub fn decode_patch(vm: mut Vm, _this: Ref, ops: Ref, input: Ref) -> Ref ! Thrown {
+    let nbt = try is_for_nbt(mut vm, ops)
+    var tag = Tag.End
+    if let (read, _) = vm.nbt_and_back {
+        if nbt {
+            tag = try read(vm, input)
+        }
+    }
+    if not nbt {
+        tag = json_tag(try text_of(mut vm, input))
+    }
+    let Compound(all) = tag else return try fault(mut vm, "Not a map: {tag.to_snbt()}")
+    let known = vm.host.bags.registry_names("data_component_type", false)
+    var parts: LinkedMap<String, Tag> = LinkedMap()
+    for (key, value) in all {
+        let is_gone = key.starts_with("!")
+        let name = key.trim_prefix("!")
+        let whole = if name.contains(":") { name.copy() } else { "minecraft:{name}" }
+        if not known.contains(whole) {
+            // ASSUMED: the words for a component that isn't there.
+            return try fault(mut vm, "No component with type: '{key}'")
+        }
+        parts.insert(if is_gone { "!{whole}" } else { whole }, value.copy())
+    }
+    let made = new_patch(mut vm, parts)
+    let rest = try tree_with(mut vm, nbt, Tag.End)
+    let pair = try (vm.hooks.new_pair)(mut vm, made, rest)
+    return try (vm.hooks.data_success)(mut vm, pair)
+}
+
+// A tag as Gson's or Minecraft's trees have it.
+fn tree_with(vm: mut Vm, nbt: bool, tag: Tag) -> Ref ! Thrown {
+    if let (_, make) = vm.nbt_and_back {
+        if nbt {
+            return try make(mut vm, tag)
+        }
+    }
+    let json = vm.new_text(tag_json(tag) ?? "null")
+    return try (vm.hooks.parse_json)(mut vm, json)
+}
+
+//@ calcite/PatchCodec.encode(Ljava/lang/Object;Lcom/mojang/serialization/DynamicOps;Ljava/lang/Object;)Lcom/mojang/serialization/DataResult;
+pub fn encode_patch(vm: mut Vm, _this: Ref, patch: Ref, ops: Ref, _before: Ref) -> Ref ! Thrown {
+    let nbt = try is_for_nbt(mut vm, ops)
+    let parts = (try stack_of(vm, patch)).parts
+    let tree = try tree_with(mut vm, nbt, Tag.Compound(parts))
+    return try (vm.hooks.data_success)(mut vm, tree)
+}
+
+/// The clock that only goes forward, in thousandths of a second.
+//@ net/minecraft/util/Util.getMillis()J
+pub fn millis(vm: Vm) -> i64 {
+    return vm.now_nanos() / 1000000
+}
+
+// What brings the data of an older version up to this one. The server has none a plugin can ask, so a
+// plugin gets something that says so once it's asked.
+
+//@ net/minecraft/util/datafix/DataFixers.getDataFixer()Lcom/mojang/datafixers/DataFixer;
+pub fn data_fixer(vm: mut Vm) -> Ref {
+    return vm.single(WORLD_FIXER)
+}
+
+//@ calcite/WorldFixer.update(Lcom/mojang/datafixers/DSL$TypeReference;Lcom/mojang/serialization/Dynamic;II)Lcom/mojang/serialization/Dynamic;
+pub fn fix(vm: mut Vm, _this: Ref, _kind: Ref, _data: Ref, _from: i32, _to: i32) -> Ref ! Thrown {
+    return try absent(mut vm, "com.mojang.datafixers.DataFixer.update: Calcite can't bring data of an older version up to date for a plugin")
+}
+
+//@ calcite/WorldFixer.getSchema(I)Lcom/mojang/datafixers/schemas/Schema;
+pub fn schema(vm: mut Vm, _this: Ref, _version: i32) -> Ref ! Thrown {
+    return try absent(mut vm, "com.mojang.datafixers.DataFixer.getSchema: Calcite has no data of older versions")
+}
