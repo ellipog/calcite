@@ -59,18 +59,20 @@ Hver oppføring er en adresse og en port. `127.0.0.1:8100` lar bare programmer p
 | En annen plugin kaller en av [tjenestene](services.md#time), eller pluginen håndterer en [hendelse fra en annen plugin](events.md#a-plugins-own-events) | Hvert kall får et eget tick-budsjett uavhengig av pluginens egne kall i ticken, men høyst tiden som gjenstår for den som kaller, minus 1 ms. |
 | Et `"mob_ai"`-[lag](providers.md#wraps) som får et kall videresendt fra forrige lag | Det som er igjen av pluginens tick-budsjett som for andre kall i ticken, men høyst tiden som gjenstår for den som kaller, minus 1 ms. Tiden belastes ikke den som kaller. |
 | Alle kall til en plugin med en [live-instans](live-instance.md#limits), unntatt kallene i de to radene over, verdensgenerering, rå pakkerammer, `on_load` og `on_unload` | 60 s for hvert kall, utenom tick-budsjettet |
-| `on_load`, `on_unload`, `on_reload` og håndtererne for `"server_started"`, `"server_stopping"` og `"restart_handoff"` | 5 s |
+| `on_load`, `on_unload`, `on_reload` og håndtererne for `"server_started"`, `"server_stopping"` og `"restart_handoff"` | 5 s, eller pluginens `load-budget-ms` |
+| De samme kallene for en plugin med [`hold_tick`](#plugins-that-may-be-slow) | 60 s når serveren starter og stopper, for hver Java-plugin i filen, og høyst 5 minutter. Ved omlasting deler de 15 s, eller mindre, mens spillere er på. |
 
 Når en plugin har brukt opp tick-budsjettet, hoppes resten av kallene i samme tick over uten at det teller som en feil. Meldinger og oppgaver som bare kjører én gang, går ikke tapt. De [venter til neste tick](tasks-and-messages.md#messages).
 
 Serverens tick-frist er uavhengig av pluginens budsjett. Den gjelder ikke for en kommando gitt i konsollen eller over RCON, som kjører selv i en forsinket tick. Hvis fristen stanser et kall før pluginen har brukt opp budsjettet, forkaster verten virkningene som kallet ennå ikke har tatt i bruk. Stansen teller ikke som en feil og deaktiverer ikke pluginen. Ved avspilling stoppes kallet på det registrerte stedet.
 
-Operatøren setter standardverdiene med `plugin-tick-budget-ms` (1 til 1 000) og `plugin-worldgen-budget-ms` (1 til 60 000) i `calcite.properties`. For hver plugin kan du overstyre dem i `plugins/capabilities.toml`, der `tick-budget-ms` kan være opptil 60 000 og `worldgen-budget-ms` opptil 600 000.
+Operatøren setter standardverdiene med `plugin-tick-budget-ms` (1 til 1 000) og `plugin-worldgen-budget-ms` (1 til 60 000) i `calcite.properties`. For hver plugin kan du overstyre dem i `plugins/capabilities.toml`, der `tick-budget-ms` kan være opptil 60 000, og `worldgen-budget-ms` og `load-budget-ms` opptil 600 000.
 
 ```toml
 [plugins.notes]
 tick-budget-ms = 20
 worldgen-budget-ms = 1000
+load-budget-ms = 20000
 heap-mb = 512
 ```
 
@@ -81,6 +83,10 @@ For en protokolloversetter setter `frame-budget-ms` en egen grense for hver innk
 Kode skrevet for Paper holder serveren igjen mens den jobber, og ingenting stopper den. En plugin som er konvertert fra Java, ber derfor om `hold_tick`. Serveren venter da opptil 5 sekunder på kallene dens i en tick, i stedet for å stoppe et kall etter 10 ms, og tickfristen stopper dem heller ikke. En `tick-budget-ms` du gir pluginen ved navn, gjelder i stedet for de 5 sekundene. Alle andre plugins beholder budsjettet de hadde.
 
 Når en slik plugin holder serveren igjen i 50 ms eller mer i én tick, sier loggen hvor lenge og i hvilken håndterer, høyst én gang per 10 sekunder. Et kall som aldri blir ferdig, stoppes etter de 5 sekundene, lenge før `crash-hang-seconds` starter serveren på nytt. Når disse pluginene har holdt en tick igjen i ett sekund til sammen, hoppes de senere kallene deres i den ticken over, som når et budsjett er brukt opp.
+
+En slik plugin har ett minutt på å lastes inn når serveren starter, og ett minutt på å lagre når den stopper. En fil med flere Java-plugins har ett minutt for hver av dem, men høyst 5 minutter. Etter 5 sekunder sier loggen hvilken plugin serveren venter på, og så hvert 15. sekund. Laster du en på nytt mens spillere er på, står alle stille. Derfor deler `on_unload`, `on_load` og `on_reload` 15 sekunder, eller tre femdeler av `crash-hang-seconds` eller `max-tick-time` hvis det er mindre. Er ingen på, deler de ett minutt, eller tre femdeler av `max-tick-time`. En `load-budget-ms` du gir pluginen, gjelder i stedet for minuttet, men gir ikke en omlasting mer enn tiden den deler.
+
+Plugins stopper før verdenene lagres. Hvis containeren eller panelet ditt dreper serveren en stund etter at den ble bedt om å stoppe, slik Docker gjør etter `--stop-timeout`, må du sette den tiden høyere enn det den tregeste pluginen trenger. Ved en [hot restart](../hosting.md) må pluginene i den nye prosessen lastes inn innen `restart-timeout`, ellers fortsetter den gamle serveren.
 
 En slik plugin kan også vente på nettet, en database eller en annen server midt i et kall, med [`async_wait`](async-io.md#the-calls), slik hovedtråden til Paper gjør. Hele serveren står stille imens. Den tiden går ikke av pluginens budsjett. I en tick kan hver plugin vente like lenge som kallene dens kan ta, 5 sekunder, og alle plugins til sammen 15 sekunder med filene og chunkene de venter på, mindre når `crash-hang-seconds` eller `max-tick-time` er under 25 sekunder. Mens serveren starter, før den første ticken, har hver av dem ett minutt.
 
