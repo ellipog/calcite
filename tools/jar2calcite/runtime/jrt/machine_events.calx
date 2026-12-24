@@ -1,0 +1,460 @@
+module jrt.machine_events
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.block_data.{block_table, state_of}
+import jrt.block_events.{SIDES, actor, block_in, forms_as}
+import jrt.block_states.{get_state}
+import jrt.classes.{ANVIL_DAMAGED_EVENT, ANVIL_DAMAGE_STATE, BEACON_EFFECT_EVENT, BLOCK_DISPENSE_LOOT_EVENT, BLOCK_FACE, BLOCK_LOCK_CHECK_EVENT, BLOCK_RECEIVE_GAME_EVENT, CRAFT_GAME_EVENT, DRAGON_EGG_FORM_EVENT, EQUIPMENT_SLOT, EVENT_RESULT, ILLEGAL_ARGUMENT_EXCEPTION, ILLEGAL_STATE_EXCEPTION, LOCKABLE_TILE_STATE, MATERIAL, PLAYER_CHANGE_BEACON_EFFECT_EVENT, PLAYER_SHEAR_BLOCK_EVENT, TARGET_HIT_EVENT, VAULT_CHANGE_STATE_EVENT, VAULT_DISPLAY_ITEM_EVENT, VAULT_STATE_OF_DATA}
+import jrt.component.{new_key}
+import jrt.dragon_battles.{battle_of}
+import jrt.entries.{entry_or_new}
+import jrt.enums_bukkit.{constant_name, find_constant, known}
+import jrt.events.{CANCELLED, SUBJECT, new_event}
+import jrt.game.{component, json_of, need}
+import jrt.game_events.{EVENTS}
+import jrt.happenings.{Happening, Reply}
+import jrt.inventories.{get_main_hand}
+import jrt.loot.{items_of, new_loot, say_loot}
+import jrt.menus.{view_of}
+import jrt.player_events.{about, tell}
+import jrt.player_items.{get_inventory}
+import jrt.players.{entity_ref, get_world, player_ref}
+import jrt.potions.{effect_of, effect_ref, effect_tag, effect_type_key, effect_type_ref, tag_effect}
+import jrt.shown.{theirs}
+import jrt.vm.{Vm, int}
+import jrt.work_events.{item_in, say_flag, say_int, say_item}
+import jrt.worlds.{new_block, world_ref}
+import std.nbt.{Tag}
+
+// What beacons, anvils, targets, vaults, trial spawners and sculk do, and what players do to locks and with
+// shears, which plugins can stop or change.
+
+/// The first place of an event's own. What it's about is before it.
+const FIRST: usize = 2
+
+// Beacons.
+
+//@on beacon_effect com/destroystokyo/paper/event/block/BeaconEffectEvent
+pub fn beacon_gives(vm: mut Vm, e: Happening, reply: mut Reply) {
+    let block = block_in(mut vm, e, "pos") else return
+    let who = e.player(vm, "player") else return
+    let was = tag_effect(e.tag("effect") ?? Tag.End)
+    let event = new_event(mut vm, BEACON_EFFECT_EVENT, block)
+    let effect = effect_ref(mut vm, was.copy())
+    vm.put_r(event, FIRST, effect)
+    let player = player_ref(mut vm, who)
+    vm.put_r(event, FIRST + 1, player)
+    vm.put_i(event, FIRST, int(e.flag("primary")))
+    if tell(mut vm, event) {
+        reply.cancel()
+        return
+    }
+    if let ok(now) = effect_of(vm, vm.peek_r(event, FIRST)) {
+        if effect_tag(now) != effect_tag(was) {
+            reply.set("effect", effect_tag(now))
+        }
+    }
+}
+
+/// The types a player pays for, each null for none.
+//@on beacon_change io/papermc/paper/event/player/PlayerChangeBeaconEffectEvent
+pub fn beacon_changes(vm: mut Vm, e: Happening, reply: mut Reply) {
+    let event = about(mut vm, e, PLAYER_CHANGE_BEACON_EFFECT_EVENT) else return
+    let player = vm.peek_r(event, SUBJECT)
+    let ok(world) = get_world(mut vm, player) else return
+    let (x, y, z) = e.block("pos") else return
+    for (i, name) in ["primary", "secondary"].enumerate() {
+        let key = e.text(name) ?? ""
+        let kind = if key.is_empty() { NULL } else { effect_type_ref(mut vm, key) }
+        vm.put_r(event, FIRST + i, kind)
+    }
+    let block = new_block(mut vm, world, x, y, z)
+    vm.put_r(event, FIRST + 2, block)
+    vm.put_i(event, FIRST, int(e.flag("consume")))
+    if tell(mut vm, event) {
+        reply.cancel()
+        return
+    }
+    for (i, name) in ["primary", "secondary"].enumerate() {
+        let kind = vm.peek_r(event, FIRST + i)
+        let now = if kind == NULL { String() } else if let ok(key) = effect_type_key(vm, kind) { key } else { continue }
+        if (e.text(name) ?? "") != now {
+            reply.set(name, Tag.String(now))
+        }
+    }
+    say_flag(vm, e, mut reply, "consume", event, FIRST)
+}
+
+//@ io/papermc/paper/event/player/PlayerChangeBeaconEffectEvent.<init>(Lorg/bukkit/entity/Player;Lorg/bukkit/potion/PotionEffectType;Lorg/bukkit/potion/PotionEffectType;Lorg/bukkit/block/Block;)V
+pub fn init_beacon_change(vm: mut Vm, this: Ref, player: Ref, primary: Ref, secondary: Ref, block: Ref) ! Thrown {
+    try vm.set_r(this, SUBJECT, player)
+    vm.put_r(this, FIRST, primary)
+    vm.put_r(this, FIRST + 1, secondary)
+    vm.put_r(this, FIRST + 2, block)
+    vm.put_i(this, FIRST, 1)
+}
+
+// Anvils, whose event is about the menu that's open.
+
+/// The blocks of the states that aren't broken, in their order.
+const ANVILS: [str; 3] = ["minecraft:anvil", "minecraft:chipped_anvil", "minecraft:damaged_anvil"]
+const BROKEN: usize = 3
+const STATES: [str; 4] = ["FULL", "CHIPPED", "DAMAGED", "BROKEN"]
+
+// How worn a block is, or `none` where it's no anvil.
+fn wear_of(name: String) -> usize? {
+    if name == "minecraft:air" { return some(BROKEN) }
+    return ANVILS.position(|a| name == a)
+}
+
+fn wear(vm: mut Vm, name: String) -> Ref ! Thrown {
+    let at = wear_of(name) else fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Material is not an anvil state")
+    return known(mut vm, ANVIL_DAMAGE_STATE, STATES[at])
+}
+
+//@on anvil_damage com/destroystokyo/paper/event/block/AnvilDamagedEvent
+pub fn anvil_wears(vm: mut Vm, e: Happening, reply: mut Reply) {
+    let who = e.player(vm, "player") else return
+    let (was, becomes) = (e.int("was") ?? 0, e.int("state") ?? 0)
+    let table = block_table(mut vm)
+    let ok(state) = wear(mut vm, table.value.name_of(becomes)) else return
+    let player = player_ref(mut vm, who)
+    let ok(view) = view_of(mut vm, player) else return
+    let event = new_event(mut vm, ANVIL_DAMAGED_EVENT, view)
+    vm.put_r(event, FIRST, state)
+    if tell(mut vm, event) {
+        reply.cancel()
+        return
+    }
+    let now = vm.peek_r(event, FIRST)
+    if now == state or now == NULL {
+        return
+    }
+    // As it stands, but for how worn it is.
+    let at = usize.wrap(vm.peek_i(now, 0))
+    let text = table.value.text(was)
+    let turned = text[text.find("[") ?? text.len()..].copy()
+    if let number = table.value.parse(if at >= BROKEN { "minecraft:air" } else { "{ANVILS[at]}{turned}" }) {
+        reply.set("state", Tag.Int(number))
+    }
+}
+
+//@ com/destroystokyo/paper/event/block/AnvilDamagedEvent.<init>(Lorg/bukkit/inventory/InventoryView;Lorg/bukkit/block/data/BlockData;)V
+pub fn init_wear(vm: mut Vm, this: Ref, view: Ref, data: Ref) ! Thrown {
+    try vm.set_r(this, SUBJECT, view)
+    let state = try state_of_data(mut vm, data)
+    vm.put_r(this, FIRST, state)
+}
+
+//@ com/destroystokyo/paper/event/block/AnvilDamagedEvent$DamageState.getState(Lorg/bukkit/block/data/BlockData;)Lcom/destroystokyo/paper/event/block/AnvilDamagedEvent$DamageState;
+pub fn state_of_data(vm: mut Vm, data: Ref) -> Ref ! Thrown {
+    if data == NULL {
+        return known(mut vm, ANVIL_DAMAGE_STATE, "BROKEN")
+    }
+    let number = try state_of(vm, data)
+    let table = block_table(mut vm)
+    return try wear(mut vm, table.value.name_of(number))
+}
+
+//@ com/destroystokyo/paper/event/block/AnvilDamagedEvent$DamageState.getState(Lorg/bukkit/Material;)Lcom/destroystokyo/paper/event/block/AnvilDamagedEvent$DamageState;
+pub fn state_of_material(vm: mut Vm, material: Ref) -> Ref ! Thrown {
+    if material == NULL {
+        return known(mut vm, ANVIL_DAMAGE_STATE, "BROKEN")
+    }
+    let name = (try constant_name(vm, material)).to_lower_root()
+    return try wear(mut vm, "minecraft:{name}")
+}
+
+//@ com/destroystokyo/paper/event/block/AnvilDamagedEvent$DamageState.getMaterial()Lorg/bukkit/Material;
+pub fn state_material(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    let at = usize.wrap(vm.peek_i(this, 0))
+    return find_constant(mut vm, MATERIAL, if at >= BROKEN { "AIR" } else { ANVILS[at][10..].to_upper_root() })
+}
+
+//@ com/destroystokyo/paper/event/block/AnvilDamagedEvent.isBreaking()Z
+pub fn is_breaking(vm: mut Vm, this: Ref) -> bool ! Thrown {
+    let state = try vm.get_r(this, FIRST)
+    return state == known(mut vm, ANVIL_DAMAGE_STATE, "BROKEN")
+}
+
+/// One that isn't to break any longer is as worn as can be.
+//@ com/destroystokyo/paper/event/block/AnvilDamagedEvent.setBreaking(Z)V
+pub fn set_breaking(vm: mut Vm, this: Ref, breaks: bool) ! Thrown {
+    if (try is_breaking(mut vm, this)) != breaks {
+        let state = known(mut vm, ANVIL_DAMAGE_STATE, if breaks { "BROKEN" } else { "DAMAGED" })
+        vm.put_r(this, FIRST, state)
+    }
+}
+
+// Targets.
+
+//@on target_hit io/papermc/paper/event/block/TargetHitEvent
+pub fn target_is_hit(vm: mut Vm, e: Happening, reply: mut Reply) {
+    let who = e.entity(vm, "entity") else return
+    let entity = entity_ref(mut vm, who)
+    if entity == NULL {
+        return
+    }
+    let event = new_event(mut vm, TARGET_HIT_EVENT, entity)
+    let block = block_in(mut vm, e, "pos") else return
+    vm.put_r(event, FIRST + 1, block)
+    let (_, _, _, side) = SIDES[usize.wrap((e.int("side") ?? 1).max(0).min(5))]
+    let face = known(mut vm, BLOCK_FACE, side)
+    vm.put_r(event, FIRST + 2, face)
+    vm.put_i(event, FIRST, e.int("signal") ?? 0)
+    if tell(mut vm, event) {
+        reply.cancel()
+        return
+    }
+    say_int(vm, e, mut reply, "signal", event, FIRST)
+}
+
+//@ io/papermc/paper/event/block/TargetHitEvent.setSignalStrength(I)V
+pub fn set_signal(vm: mut Vm, this: Ref, to: i32) ! Thrown {
+    if to < 0 or to > 15 {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Signal strength out of range ({to}), must be in range [0,15]")
+    }
+    try vm.set_i(this, FIRST, to)
+}
+
+// Vaults and trial spawners.
+
+fn vault_state(vm: mut Vm, e: Happening, name: str) -> Ref {
+    return find_constant(mut vm, VAULT_STATE_OF_DATA, (e.text(name) ?? "").to_upper_root())
+}
+
+//@on vault_change io/papermc/paper/event/block/VaultChangeStateEvent org/bukkit/event/block/VaultDisplayItemEvent
+pub fn vault_changes(vm: mut Vm, e: Happening, reply: mut Reply) {
+    let block = block_in(mut vm, e, "pos") else return
+    if e.text("what") == some("display") {
+        let event = new_event(mut vm, VAULT_DISPLAY_ITEM_EVENT, block)
+        let item = item_in(mut vm, e, "item")
+        vm.put_r(event, FIRST, item)
+        if tell(mut vm, event) {
+            reply.cancel()
+            return
+        }
+        let shown = vm.peek_r(event, FIRST)
+        say_item(mut vm, e, mut reply, "item", shown)
+        return
+    }
+    let event = new_event(mut vm, VAULT_CHANGE_STATE_EVENT, block)
+    let who = actor(mut vm, e)
+    vm.put_r(event, FIRST, who)
+    let was = vault_state(mut vm, e, "was")
+    vm.put_r(event, FIRST + 1, was)
+    let state = vault_state(mut vm, e, "state")
+    vm.put_r(event, FIRST + 2, state)
+    if tell(mut vm, event) {
+        reply.cancel()
+    }
+}
+
+//@on block_loot org/bukkit/event/block/BlockDispenseLootEvent
+pub fn block_gives(vm: mut Vm, e: Happening, reply: mut Reply) {
+    let block = block_in(mut vm, e, "pos") else return
+    let event = new_event(mut vm, BLOCK_DISPENSE_LOOT_EVENT, block)
+    let who = actor(mut vm, e)
+    vm.put_r(event, FIRST, who)
+    let had: List<Tag> = if let List(all) = e.tag("items") ?? Tag.End { all } else { [] }
+    let items = items_of(mut vm, had)
+    vm.put_r(event, FIRST + 1, items)
+    let table = new_loot(mut vm, e.text("table") ?? "")
+    vm.put_r(event, FIRST + 2, table)
+    if tell(mut vm, event) {
+        reply.cancel()
+        return
+    }
+    let left = vm.peek_r(event, FIRST + 1)
+    say_loot(mut vm, mut reply, left, had)
+}
+
+/// Null is none.
+//@ org/bukkit/event/block/BlockDispenseLootEvent.setDispensedLoot(Ljava/util/List;)V
+pub fn set_dispensed(vm: mut Vm, this: Ref, to: Ref) ! Thrown {
+    let list = if to == NULL { vm.new_list([]) } else { to }
+    try vm.set_r(this, FIRST + 1, list)
+}
+
+// Sculk.
+
+/// One that isn't going to hear it is cancelled from the first, and a plugin can have it hear it after all.
+//@on block_hears org/bukkit/event/block/BlockReceiveGameEvent
+pub fn block_hears(vm: mut Vm, e: Happening, reply: mut Reply) {
+    let block = block_in(mut vm, e, "pos") else return
+    let hears = e.flag("hears")
+    let event = new_event(mut vm, BLOCK_RECEIVE_GAME_EVENT, block)
+    let what = entry_or_new(mut vm, CRAFT_GAME_EVENT, EVENTS, e.text("event") ?? "")
+    vm.put_r(event, FIRST, what)
+    let who = actor(mut vm, e)
+    vm.put_r(event, FIRST + 1, who)
+    vm.put_i(event, CANCELLED, int(not hears))
+    let is_off = tell(mut vm, event)
+    if is_off == hears {
+        reply.set("hears", Tag.Byte(if hears { 0i8 } else { 1i8 }))
+    }
+}
+
+// The dragon egg.
+
+//@on egg_form io/papermc/paper/event/block/DragonEggFormEvent
+pub fn egg_forms(vm: mut Vm, e: Happening, reply: mut Reply) {
+    let id = e.world(vm, "world") else return
+    let world = world_ref(mut vm, id)
+    let battle = if let ok(found) = battle_of(mut vm, world) { found } else { NULL }
+    forms_as(mut vm, e, mut reply, DRAGON_EGG_FORM_EVENT, battle)
+}
+
+// Shears.
+
+//@on block_shear io/papermc/paper/event/block/PlayerShearBlockEvent
+pub fn block_is_shorn(vm: mut Vm, e: Happening, reply: mut Reply) {
+    let event = about(mut vm, e, PLAYER_SHEAR_BLOCK_EVENT) else return
+    let player = vm.peek_r(event, SUBJECT)
+    let ok(world) = get_world(mut vm, player) else return
+    let (x, y, z) = e.block("pos") else return
+    let block = new_block(mut vm, world, x, y, z)
+    vm.put_r(event, FIRST, block)
+    let item = item_in(mut vm, e, "item")
+    vm.put_r(event, FIRST + 1, item)
+    let hand = known(mut vm, EQUIPMENT_SLOT, if e.int("hand") == some(1) { "OFF_HAND" } else { "HAND" })
+    vm.put_r(event, FIRST + 2, hand)
+    let had: List<Tag> = if let List(all) = e.tag("items") ?? Tag.End { all } else { [] }
+    let drops = items_of(mut vm, had)
+    vm.put_r(event, FIRST + 3, drops)
+    if tell(mut vm, event) {
+        reply.cancel()
+        return
+    }
+    say_loot(mut vm, mut reply, drops, had)
+}
+
+// Locks.
+
+const MESSAGE: usize = 3
+const SOUND: usize = 4
+const KEY: usize = 5
+const RESULT: usize = 6
+const SOUND_NAME: usize = 7
+const HAS_KEY: usize = 2
+
+//@on lock_check io/papermc/paper/event/block/BlockLockCheckEvent
+pub fn lock_is_tried(vm: mut Vm, e: Happening, reply: mut Reply) {
+    let block = block_in(mut vm, e, "pos") else return
+    let who = e.player(vm, "player") else return
+    let event = new_event(mut vm, BLOCK_LOCK_CHECK_EVENT, block)
+    let player = player_ref(mut vm, who)
+    vm.put_r(event, FIRST, player)
+    let json = e.json("message")
+    let message = component(mut vm, json.copy())
+    vm.put_r(event, MESSAGE, message)
+    let sound = vm.new_text(e.text("sound") ?? "")
+    vm.put_r(event, SOUND_NAME, sound)
+    let usual = known(mut vm, EVENT_RESULT, "DEFAULT")
+    vm.put_r(event, RESULT, usual)
+    _ = tell(mut vm, event)
+    let said = if let ok(name) = constant_name(vm, vm.peek_r(event, RESULT)) { name } else { "DEFAULT" }
+    let result = match said {
+        "ALLOW" => 1,
+        "DENY" => 2,
+        _ => 0,
+    }
+    if result != 0 {
+        reply.set("result", Tag.Int(result))
+    }
+    if vm.peek_i(event, HAS_KEY) != 0 {
+        let key = vm.peek_r(event, KEY)
+        say_item(mut vm, e, mut reply, "item", key)
+    }
+    if vm.peek_r(event, MESSAGE) != message {
+        if let ok(now) = json_of(vm, vm.peek_r(event, MESSAGE)) {
+            reply.set_json("message", now)
+        }
+    }
+    if vm.peek_r(event, SOUND_NAME) != sound {
+        let name = if let ok(now) = vm.text(vm.peek_r(event, SOUND_NAME)) { now } else { String() }
+        reply.set("sound", Tag.String(name))
+    }
+}
+
+//@ io/papermc/paper/event/block/BlockLockCheckEvent.<init>(Lorg/bukkit/block/Block;Lorg/bukkit/entity/Player;Lnet/kyori/adventure/text/Component;Lnet/kyori/adventure/sound/Sound;)V
+pub fn init_lock(vm: mut Vm, this: Ref, block: Ref, player: Ref, message: Ref, sound: Ref) ! Thrown {
+    try vm.set_r(this, SUBJECT, block)
+    vm.put_r(this, FIRST, player)
+    vm.put_r(this, MESSAGE, message)
+    vm.put_r(this, SOUND, sound)
+    let usual = known(mut vm, EVENT_RESULT, "DEFAULT")
+    vm.put_r(this, RESULT, usual)
+}
+
+//@ io/papermc/paper/event/block/BlockLockCheckEvent.getBlockState()Lio/papermc/paper/block/LockableTileState;
+pub fn locked_state(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let block = try vm.get_r(this, SUBJECT)
+    let state = try get_state(mut vm, block)
+    if not vm.is_a(state, LOCKABLE_TILE_STATE) {
+        fail vm.raise(ILLEGAL_STATE_EXCEPTION, "Block state of lock-checked block is no longer a lockable tile state!")
+    }
+    return state
+}
+
+/// What the player holds, unless a plugin said what's to be tried.
+//@ io/papermc/paper/event/block/BlockLockCheckEvent.getKeyItem()Lorg/bukkit/inventory/ItemStack;
+pub fn get_key(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    if (try vm.get_i(this, HAS_KEY)) != 0 {
+        return vm.peek_r(this, KEY)
+    }
+    let player = vm.peek_r(this, FIRST)
+    let bag = try get_inventory(mut vm, player)
+    return try get_main_hand(mut vm, bag)
+}
+
+//@ io/papermc/paper/event/block/BlockLockCheckEvent.setKeyItem(Lorg/bukkit/inventory/ItemStack;)V
+pub fn set_key(vm: mut Vm, this: Ref, item: Ref) ! Thrown {
+    try need(mut vm, item, "stack cannot be null")
+    try vm.set_r(this, KEY, item)
+    vm.put_i(this, HAS_KEY, 1)
+}
+
+//@ io/papermc/paper/event/block/BlockLockCheckEvent.resetKeyItem()V
+pub fn reset_key(vm: mut Vm, this: Ref) ! Thrown {
+    try vm.set_r(this, KEY, NULL)
+    vm.put_i(this, HAS_KEY, 0)
+}
+
+//@ io/papermc/paper/event/block/BlockLockCheckEvent.denyWithMessageAndSound(Lnet/kyori/adventure/text/Component;Lnet/kyori/adventure/sound/Sound;)V
+pub fn deny_with(vm: mut Vm, this: Ref, message: Ref, sound: Ref) ! Thrown {
+    try vm.not_null(this)
+    let no = known(mut vm, EVENT_RESULT, "DENY")
+    vm.put_r(this, RESULT, no)
+    vm.put_r(this, MESSAGE, message)
+    try set_locked_sound(mut vm, this, sound)
+}
+
+/// Adventure's sound is only made where a plugin asks for it.
+//@ io/papermc/paper/event/block/BlockLockCheckEvent.getLockedSound()Lnet/kyori/adventure/sound/Sound;
+pub fn locked_sound(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let held = try vm.get_r(this, SOUND)
+    let name = vm.peek_r(this, SOUND_NAME)
+    if held != NULL or name == NULL {
+        return held
+    }
+    let text = try vm.text(name)
+    if text.is_empty() {
+        return NULL
+    }
+    let key = try new_key(mut vm, text)
+    let word = vm.new_text("BLOCK")
+    let source = try (vm.hooks.source_named)(mut vm, word)
+    let made = try (vm.hooks.make_sound)(mut vm, key, source, 1.0f32, 1.0f32)
+    vm.put_r(this, SOUND, made)
+    return made
+}
+
+//@ io/papermc/paper/event/block/BlockLockCheckEvent.setLockedSound(Lnet/kyori/adventure/sound/Sound;)V
+pub fn set_locked_sound(vm: mut Vm, this: Ref, sound: Ref) ! Thrown {
+    try vm.set_r(this, SOUND, sound)
+    let name = if sound == NULL { String() } else { (try theirs(mut vm, sound)).0 }
+    let held = vm.new_text(name)
+    vm.put_r(this, SOUND_NAME, held)
+}

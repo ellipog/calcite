@@ -448,11 +448,11 @@ En spiller eller en mob er i ferd med å bli skadet. Avbryter du, er det som om 
 
 ## entity_death
 
-En mob døde.
+En mob er i ferd med å dø. Hvis hendelsen avbrytes, lever den videre med `revive` i helse, og ingenting slippes (lagt til i Calcite 1.21). Da har den som drepte moben alt fått æren, og en raider har forlatt raidet sitt.
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 26 | 1.0 | region | nei | `core` |
+| 26 | 1.0 | region | ja | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
@@ -464,6 +464,7 @@ En mob døde.
 | `source` | [`handle:registry_entry`](README.md#handles) | nei | Skadetypen som tok livet av offeret, hvis den er kjent. Valgfritt. |
 | `attacker` | [`handle:player`](README.md#handles) | nei | Tilkoblet spiller som forårsaket den dødelige skaden, hvis kjent. En annen kan få æren for drapet. Valgfritt. |
 | `direct` | `bool` | nei | Om entiteten som forårsaket skaden selv påførte den, når begge entitetene er kjent. Valgfritt. |
+| `revive` | `f32` | ja | Helsen den sitter igjen med hvis døden avbrytes, mer enn 0 og høyst det meste den kan ha. Mangler feltet, får den full helse. Lagt til i Calcite 1.21. Valgfritt. |
 
 ## entity_heal
 
@@ -853,11 +854,11 @@ En spiller angrep eller brukte en falsk entitet som hadde spawnet. Bare pluginen
 
 ## player_death
 
-En spiller døde. Hendelsen skjer etter at items med Curse of Vanishing er borte, men før noe slippes. Når `keepInventory` er på eller spilleren er i spectator, er `drops` tom og `xp` lik 0. Egne loot tables er ikke med i `drops`.
+En spiller er i ferd med å dø. Hendelsen kommer før noen får vite det og før noe slippes. Hvis den avbrytes, lever spilleren videre med `revive` i helse, og resten av døden skjer ikke (lagt til i Calcite 1.21). Når `keepInventory` er på eller spilleren er i spectator, er `drops` tom og `xp` lik 0. Items med Curse of Vanishing og egne loot tables er ikke med i `drops`.
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 53 | 1.0 | region | nei | `core` |
+| 53 | 1.0 | region | ja | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
@@ -870,6 +871,16 @@ En spiller døde. Hendelsen skjer etter at items med Curse of Vanishing er borte
 | `direct` | `bool` | nei | Om entiteten som forårsaket skaden selv påførte den, når begge entitetene er kjent. Valgfritt. |
 | `killer` | [`handle:player`](README.md#handles) | nei | Tilkoblet spiller som får æren for drapet, hvis det finnes en. Valgfritt. |
 | `weapon` | `item` | nei | Øyeblikksbilde av våpenet til spilleren som får æren for drapet, da offeret døde. Valgfritt. |
+| `message` | `text` | ja | Det alle får vite, og som dødsskjermen viser. Mangler feltet, får ingen vite noe, og skjermen gir ingen grunn. Lagt til i Calcite 1.21. Valgfritt. |
+| `screen_message` | `text` | ja | Det dødsskjermen viser i stedet for `message`. Lagt til i Calcite 1.21. Valgfritt. |
+| `show_messages` | `bool` | ja | Om `message` vises i det hele tatt, slik `showDeathMessages` sier hvis ingen håndterer endrer det. Lagt til i Calcite 1.21. Valgfritt. |
+| `keep_inventory` | `bool` | ja | Om spilleren beholder det de bærer, slik `keepInventory` sier hvis ingen håndterer endrer det. `drops` slippes uansett. Lagt til i Calcite 1.21. Valgfritt. |
+| `keep_level` | `bool` | ja | Om spilleren beholder erfaringen sin, slik `keepInventory` sier hvis ingen håndterer endrer det. `xp` slippes uansett. Lagt til i Calcite 1.21. Valgfritt. |
+| `keep_items` | `list:item` | ja | Items spilleren sitter igjen med når de mister resten. Ta dem ut av `drops`, ellers blir det to av hver. Lagt til i Calcite 1.21. Valgfritt. |
+| `respawn_xp` | `i32` | ja | Erfaringspoeng spilleren får når de respawner, med mindre `keep_level` er på. Lagt til i Calcite 1.21. Valgfritt. |
+| `respawn_level` | `i32` | ja | Nivået spilleren respawner med, før `respawn_xp` legges til, med mindre `keep_level` er på. Lagt til i Calcite 1.21. Valgfritt. |
+| `respawn_total_xp` | `i32` | ja | Den samlede erfaringen spilleren respawner med, før `respawn_xp` legges til, med mindre `keep_level` er på. Lagt til i Calcite 1.21. Valgfritt. |
+| `revive` | `f32` | ja | Helsen spilleren sitter igjen med hvis døden avbrytes, mer enn 0 og høyst det meste de kan ha. Mangler feltet, får de full helse. Lagt til i Calcite 1.21. Valgfritt. |
 
 ## player_swing
 
@@ -3332,6 +3343,20 @@ En spiller klikket på en entitet serveren ikke har, for eksempel en som en plug
 | `hand` | [`enum:Hand`](types.md#hand) | nei | Hånden de brukte. Mangler for et slag. Valgfritt. |
 | `at` | `vec3` | nei | Hvor de klikket, sett fra entiteten. Mangler for et slag. Valgfritt. |
 
+## mob_totem
+
+En mob er i ferd med å dø, med mindre en Totem of Undying redder den. Hendelsen kommer enten den holder en eller ikke, men ikke for det en totem aldri redder fra, som tomrommet og `/kill`.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 233 | 1.21 | region | nei | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nei | Moben. |
+| `hand` | [`enum:Hand`](types.md#hand) | nei | Hånden som holder totemet. Mangler hvis ingen av dem gjør det. Valgfritt. |
+| `saves` | `bool` | ja | Om den overlever, noe som bruker opp totemet. En håndterer kan også redde den uten et totem. |
+
 ## player_join_place
 
 Hvor en spiller som er på vei inn, kommer inn i spillet, før chunkene der er lastet. De er ikke pålogget ennå, men håndtaket gir navnet og UUID-en deres så lenge. Den utløses ikke for en spiller som en varm omstart tok med seg.
@@ -3417,6 +3442,237 @@ En kommandoblokk, eller en gruvevogn med en, er i ferd med å kjøre kommandoen 
 | `minecart` | [`handle:entity`](README.md#handles) | nei | Gruvevognen med en kommandoblokk. Valgfritt. |
 | `name` | `str` | nei | Navnet den går under: navnet den har fått, eller `@`. |
 | `command` | `str` | ja | Kommandoen slik den er skrevet, med eller uten en `/` først. |
+
+## block_shear
+
+En spiller er i ferd med å bruke saks på en blokk: for å skjære ut et gresskar, ta voksplater fra en bikube eller hindre en plante i å vokse.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 280 | 1.21 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
+| `pos` | `block_pos` | nei | Blokken. |
+| `item` | `item` | nei | Saksen. |
+| `hand` | [`enum:Hand`](types.md#hand) | nei | Hånden som holder den. |
+| `items` | `list:item` | ja | Det som faller. |
+
+## structure_locate
+
+Serveren er i ferd med å lete etter den nærmeste strukturen, for en kommando, en delfin eller et enderøye. Avbryting finner ingenting.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 281 | 1.21 | global | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | nei | Verdenen. |
+| `from` | `block_pos` | nei | Hvor den leter fra. |
+| `structures` | `list:str` | ja | Strukturene den leter etter, som en liste av ID-er. |
+| `radius` | `i32` | ja | Hvor langt ut den leter, i celler av strukturenes plassering, hver så bred som `spacing`. En kommando går videre forbi den hvis den ikke endres. |
+| `found` | `nbt` | ja | Et svar som tas uten å lete: `structure`, og `pos` som tre heltall. Valgfritt. |
+
+## difficulty_change
+
+Vanskelighetsgraden ble endret. Den kommer for hver verden.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 282 | 1.21 | global | nei | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | nei | Verdenen. |
+| `difficulty` | `i32` | nei | Vanskelighetsgraden: 0 fredelig, 1 lett, 2 normal, 3 vanskelig. |
+| `reason` | `str` | nei | `command`, `player` for en operatørs egen meny, eller `plugin`. |
+| `actor` | `nbt` | nei | Den som endret den, som et compound med `uuid` i fire heltall. Valgfritt. |
+
+## beacon_change
+
+En spiller er i ferd med å betale et fyrlys for effektene det gir. Avbryting lar fyrlyset og betalingen være som de er.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 283 | 1.21 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
+| `pos` | `block_pos` | nei | Fyrlyset. |
+| `primary` | `str` | ja | Den første effekten, for eksempel `minecraft:speed`, eller tom for ingen. |
+| `secondary` | `str` | ja | Den andre effekten, eller tom for ingen. |
+| `consume` | `bool` | ja | Om betalingen brukes opp. |
+
+## raid_change
+
+Et raid er i ferd med å starte eller bli verre, sendte en bølge eller tok slutt. Avbryting gjør bare noe for det første, og spilleren mister raidvarselet.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 284 | 1.21 | global | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | nei | Verdenen. |
+| `what` | `str` | nei | `trigger` for en spillers raidvarsel, `wave`, `finish` for et som er vunnet eller tapt, eller `stop` for et som er over og forsvinner. |
+| `raid` | `nbt` | nei | Raidet, slik `raids` i `world_look` har det. |
+| `reason` | `str` | nei | Hvorfor det stopper: `peace`, `timeout`, `finished`, `unspawnable`, `not_in_village` eller `rule` for spillregelen. Tom for de andre. |
+| `actor` | `nbt` | nei | Spilleren med varselet, som et compound med `uuid` i fire heltall. Valgfritt. |
+| `raiders` | [`list:handle:entity`](README.md#handles) | nei | Raiderne i bølgen. Valgfritt. |
+| `leader` | [`handle:entity`](README.md#handles) | nei | Hvem av dem som bærer banneret. Valgfritt. |
+| `winners` | `nbt` | nei | Spillerne som vant det, som en liste av UUID-er, hver i fire heltall. Tom for et tapt raid. Valgfritt. |
+
+## border_change
+
+En kommando eller en plugin er i ferd med å endre en verdens grense, eller grensen er ferdig med å vokse eller krympe. Avbryting av de to første lar den være som den er.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 285 | 1.21 | global | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | nei | Verdenen. |
+| `what` | `str` | nei | `size`, `center`, eller `finish` når det er ferdig. |
+| `was` | `f64` | nei | Hvor bred den er nå, eller var før den flyttet seg. |
+| `size` | `f64` | ja | Hvor bred den blir. Holdes mellom 1 og 59999968. |
+| `ticks` | `i64` | ja | Over hvor mange tick, eller 0 med en gang. |
+| `from` | `vec3` | nei | Midten nå, med `y` lik 0. |
+| `to` | `vec3` | ja | Midten den får. |
+
+## beacon_effect
+
+Et fyrlys er i ferd med å gi en spiller en effekt, slik det gjør hvert fjerde sekund.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 286 | 1.21 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | nei | Verdenen. |
+| `pos` | `block_pos` | nei | Fyrlyset. |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
+| `effect` | `nbt` | ja | Effekten, slik en entitets lagrede data har den: `id`, `amplifier`, `duration`, `ambient`, `show_particles` og `show_icon`. |
+| `primary` | `bool` | nei | Om det er fyrlysets første effekt og ikke den andre. |
+
+## anvil_damage
+
+En ambolt er i ferd med å bli slitt av det en spiller gjorde på den. Avbryting lar den være som den er.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 287 | 1.21 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | nei | Verdenen. |
+| `pos` | `block_pos` | nei | Ambolten. |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
+| `was` | `u32` | nei | Blokktilstands-ID-en under kjøring den har nå. |
+| `state` | `u32` | ja | Blokktilstands-ID-en under kjøring den får. Luft der den går i stykker. |
+
+## target_hit
+
+Noe som ble kastet eller skutt traff en blink, som er i ferd med å gi signalet sitt. Avbryting holder den stille.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 288 | 1.21 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | nei | Verdenen. |
+| `pos` | `block_pos` | nei | Blinken. |
+| `entity` | [`handle:entity`](README.md#handles) | nei | Det som traff den. |
+| `side` | [`enum:Face`](types.md#face) | nei | Siden det traff. |
+| `signal` | `i32` | ja | Hvor sterkt signalet er, fra 0 til 15. |
+
+## vault_change
+
+Et hvelv er i ferd med å skifte tilstand eller vise en annen gjenstand. Avbryting lar det være som det er.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 289 | 1.21 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | nei | Verdenen. |
+| `pos` | `block_pos` | nei | Hvelvet. |
+| `what` | `str` | nei | `state` eller `display`. |
+| `was` | `str` | nei | Tilstanden nå, for eksempel `inactive`. |
+| `state` | `str` | nei | Tilstanden det får. |
+| `item` | `item` | ja | Gjenstanden det er i ferd med å vise. Valgfritt. |
+| `actor` | `nbt` | nei | Spilleren som satte inn nøkkelen sin, som et compound med `uuid` i fire heltall. Valgfritt. |
+
+## block_loot
+
+Byttet som et hvelv eller en prøvelsesspawner gir, er trukket og er i ferd med å komme ut. Avbryting lar ingenting være igjen av det.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 290 | 1.21 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | nei | Verdenen. |
+| `pos` | `block_pos` | nei | Blokken. |
+| `table` | `str` | nei | Byttetabellen, for eksempel `minecraft:chests/trial_chambers/reward`. |
+| `items` | `list:item` | ja | Det som kom av den. |
+| `actor` | `nbt` | nei | Spilleren som åpnet et hvelv, som et compound med `uuid` i fire heltall. Valgfritt. |
+
+## block_hears
+
+En spillhendelse når en skulksensor, en skulkskriker, en warden eller en allay som ikke er opptatt med en annen. Den kommer før det sjekkes om det er en vegg mellom dem.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 291 | 1.21 | region | nei | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | nei | Verdenen. |
+| `pos` | `block_pos` | nei | Sensoren eller skrikeren, eller blokken øynene til en warden eller en allay er i. |
+| `event` | `str` | nei | Spillhendelsen, for eksempel `minecraft:step`. |
+| `hears` | `bool` | ja | Om den hører det. |
+| `actor` | `nbt` | nei | Den som lagde det, som et compound med `uuid` i fire heltall. Valgfritt. |
+
+## lock_check
+
+En spiller er i ferd med å åpne en blokk som kan ha lås, for eksempel en kiste, en ovn eller et fyrlys. Den kommer før låsen og gjenstanden de holder blir sett på, én gang for hver halvdel av en stor kiste.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 292 | 1.21 | region | nei | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | nei | Verdenen. |
+| `pos` | `block_pos` | nei | Beholderen. |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
+| `item` | `item` | ja | Det som prøves som nøkkel, der den har lås. Valgfritt. |
+| `result` | `i32` | ja | Om den åpnes: 0 etter låsen og nøkkelen, 1 uansett, 2 ikke i det hele tatt. |
+| `message` | `text` | ja | Teksten de får der den forblir lukket, eller ingen. Valgfritt. |
+| `sound` | `str` | ja | Lyden de hører da, eller tom for ingen. |
+
+## egg_form
+
+Drageegget er i ferd med å dukke opp, idet den første dragen dør.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 293 | 1.21 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | nei | Verdenen. |
+| `pos` | `block_pos` | nei | Stedet. |
+| `was` | `u32` | nei | Blokktilstands-ID-en under kjøring den har nå. |
+| `state` | `u32` | ja | Blokktilstands-ID-en under kjøring den får. |
 
 ## brew_mix
 

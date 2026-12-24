@@ -114,7 +114,7 @@ int32_t calcite_v1_recipe_add(uint64_t ctx, const uint8_t* name_ptr, size_t name
 | Parámetro | Tipo | Descripción |
 | --- | --- | --- |
 | `name` | `str` | El ID de la receta, en cualquier espacio de nombres. |
-| `recipe` | `bytes` | Un compuesto NBT con los campos que tiene una receta de un paquete de datos. El resultado es una pila de objetos completa con cualquier componente. Un ingrediente puede ser un compuesto con `calcite:exact`, una lista de pilas de objetos, para aceptar solo esas. |
+| `recipe` | `bytes` | Un compuesto NBT con los campos que tiene una receta de un paquete de datos. El resultado es una pila de objetos completa con cualquier componente. Un ingrediente puede ser un compuesto con `calcite:exact`, una lista de pilas de objetos, para aceptar solo esas. El resultado de una receta de herrería tiene también los componentes de su base, salvo que `calcite:copies` sea falso. |
 
 Devuelve 0 si la operación se completa correctamente.
 
@@ -208,7 +208,7 @@ Resultado: `bytes`. Un compuesto NBT con `recipe`, su ID, `result`, la pila que 
 
 ## brew_mix_add
 
-Añade una mezcla para los soportes para pociones mientras el servidor funciona. Usa una unidad del ingrediente y convierte cada botella que acepta en el resultado. Las mezclas van antes que las recetas, en el orden en que se añadieron, y no están en la lista de recetas. Permanece hasta un reinicio, `brew_mix_remove` o una recarga de los plugins. `conflict` si ya hay una mezcla con su ID y `bad_argument` si no es una mezcla.
+Añade una mezcla para los soportes para pociones mientras el servidor funciona. Usa una unidad del ingrediente y convierte cada botella que acepta en el resultado. Las mezclas van antes que las recetas, primero la última añadida. No están en la lista de recetas, pero `recipe_read` y `recipe_remove` aceptan sus ID. Permanece hasta un reinicio, `brew_mix_remove` o una recarga de los plugins. `conflict` si ya hay una mezcla o una receta con su ID y `bad_argument` si no es una mezcla.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
