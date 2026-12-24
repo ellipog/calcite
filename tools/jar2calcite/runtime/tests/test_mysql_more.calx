@@ -5,7 +5,7 @@ import jrt.base.{NULL, Ref, Thrown}
 import jrt.big_decimal
 import jrt.charsets.{new_byte_array}
 import jrt.chars.{char_array}
-import jrt.classes.{DATE as UTIL_DATE, GREGORIAN_CALENDAR, INSTANT, MARIA_CONNECTION, MARIA_FACTS, MARIA_ROWS, MYSQL_BLOB, MYSQL_CLOB, MYSQL_CONNECTION, MYSQL_FACTS, MYSQL_ROWS, OFFSET_DATE_TIME, PROPERTIES, SERIAL_BLOB, SERIAL_CLOB, SQL_DATE, TIME as TIME_CLASS, TIMESTAMP, URL}
+import jrt.classes.{DATE as UTIL_DATE, GREGORIAN_CALENDAR, INSTANT, MARIA_CONNECTION, MARIA_FACTS, MARIA_ROWS, MYSQL_BLOB, MYSQL_CLOB, MYSQL_CONNECTION, MYSQL_FACTS, MYSQL_ROWS, OFFSET_DATE_TIME, PROPERTIES, SERIAL_BLOB, SERIAL_CLOB, SQLEXCEPTION, SQL_DATE, TIME as TIME_CLASS, TIMESTAMP, URL}
 import jrt.mysql
 import jrt.mysql_asks as asks
 import jrt.mysql_clobs as clobs
@@ -19,13 +19,14 @@ import jrt.mysql_rest as rest
 import jrt.mysql_rows as rows
 import jrt.mysql_served as served
 import jrt.mysql_traits as of_driver
-import jrt.mysql_talk.{DATE, DATE_TIME, DECIMAL, Login, Secrecy, TIMESTAMP as STAMP_KIND, TINY, Talk, VAR_STRING, Ways, YEAR}
+import jrt.mysql_talk.{DATE, DATE_TIME, DECIMAL, DOUBLE, LONG, LONG_LONG, Login, Secrecy, TIMESTAMP as STAMP_KIND, TINY, Talk, VAR_STRING, Ways, YEAR, ZEROS_ARE_NULL}
 import jrt.mysql_ways.{ways_of}
 import jrt.net.{address_text, url_init}
 import jrt.object.{text_of as shown_of}
 import jrt.old_dates
 import jrt.properties
 import jrt.serial_lobs
+import jrt.sql.{get_state}
 import jrt.streams_io as io
 import jrt.vm.{MESSAGE, Vm}
 
@@ -34,6 +35,7 @@ const NOON: i64 = 1719849600500
 fn main() {
     var vm = start()
     results(mut vm)
+    read_values(mut vm)
     clob(mut vm)
     blob(mut vm)
     parameters(mut vm)
@@ -163,11 +165,11 @@ fn results(vm: mut Vm) {
     is(vm.text(address_text(vm, url)!)!, "https://example.com/a?b=1", "an address")
     match more.get_url(mut vm, r, 1) {
         ok(_) => panic("not an address"),
-        err(e) => is(told(mut vm, e), "java.sql.SQLException: Malformed URL 'Grüße 😀'.", "no address"),
+        err(e) => is(told(mut vm, e), "java.sql.SQLException: Malformed URL 'Grüße 😀'", "no address"),
     }
-    match more.no_such_value(mut vm, r, 1) {
+    match more.get_array(mut vm, r, 1) {
         ok(_) => panic("an array"),
-        err(e) => is(told(mut vm, e), "java.sql.SQLFeatureNotSupportedException: ", "no arrays"),
+        err(e) => is(told(mut vm, e), "java.sql.SQLFeatureNotSupportedException", "no arrays"),
     }
 
     // A NULL is null as any of them, and `wasNull` says so.
@@ -188,6 +190,105 @@ fn results(vm: mut Vm) {
     assert(not more.is_money(mut vm, facts, 3)! and more.can_be_sought(mut vm, facts, 1)!)
     // Its columns have names, as those of a table do.
     assert(not more.only_reads(mut vm, facts, 1)! and more.can_be_written(mut vm, facts, 1)!)
+}
+
+// What Paper's drivers read of the same values, MySQL's and then MariaDB's: a value or an error with its state.
+fn read_values(vm: mut Vm) {
+    let data = "java.sql.SQLDataException"
+    let cases: List<(u8, str, str, String, String)> = [
+        (VAR_STRING, "12.7", "getInt", "12", "12"),
+        (VAR_STRING, "12.7", "getLong", "12", "{data}: value '12.7' cannot be decoded as Long null"),
+        (VAR_STRING, "12.7", "getByte", "{data}: Value '12.7' is outside of valid range for type java.lang.Byte 22003", "12"),
+        (VAR_STRING, "abc", "getInt", "{data}: Cannot determine value type from string 'abc' 22018", "{data}: value 'abc' cannot be decoded as Integer null"),
+        (VAR_STRING, "yes", "getDouble", "java.lang.NumberFormatException: For input string: \"yes\"", "{data}: value 'yes' cannot be decoded as Double null"),
+        (VAR_STRING, "abc", "getBoolean", "{data}: Cannot determine value type from string 'abc' 22018", "true"),
+        (VAR_STRING, "yes", "getBoolean", "true", "true"),
+        (VAR_STRING, "", "getInt", "0", "{data}: value '' cannot be decoded as Integer null"),
+        (VAR_STRING, "", "getBoolean", "false", "true"),
+        (VAR_STRING, "", "getDate", "{data}: Unsupported conversion from LONG to java.sql.Date 22018", "{data}: value '' (VARSTRING) cannot be decoded as Date null"),
+        (VAR_STRING, "2024-02-29", "getDate", "2024-02-29", "2024-02-29"),
+        (VAR_STRING, "2024-02-29", "getTime", "00:00:00", "{data}: VARSTRING value '2024-02-29' cannot be decoded as Time null"),
+        (LONG, "300", "getByte", "{data}: Value '300' is outside of valid range for type java.lang.Byte 22003", "{data}: byte overflow null"),
+        (LONG, "300", "getDate", "{data}: Unsupported conversion from LONG to java.sql.Date 22018", "{data}: Data type INTEGER cannot be decoded as Date null"),
+        (LONG_LONG, "18446744073709551615", "getInt", "{data}: Value '18,446,744,073,709,551,615' is outside of valid range for type java.lang.Integer 22003", "{data}: integer overflow null"),
+        (LONG_LONG, "18446744073709551615", "getDouble", "1.8446744073709552E19", "1.8446744073709552E19"),
+        (DOUBLE, "15000000000", "getString", "1.5E10", "15000000000"),
+        (DOUBLE, "15000000000", "getBigDecimal", "1.5E+10", "15000000000"),
+        (DOUBLE, "15000000000", "getInt", "{data}: Value '15,000,000,000' is outside of valid range for type java.lang.Integer 22003", "{data}: integer overflow null"),
+        (DECIMAL, "12.7", "getLong", "12", "12"),
+        (DATE, "2024-02-29", "getInt", "{data}: Unsupported conversion from DATE to java.lang.Integer 22018", "{data}: Data type DATE cannot be decoded as Integer null"),
+        (DATE_TIME, "0000-00-00 00:00:00", "getDate", "java.sql.SQLException: Zero date value prohibited S1009", "null"),
+        (DATE_TIME, "0000-00-00 00:00:00", "getTime", "00:00:00", "null"),
+        (DATE_TIME, "0000-00-00 00:00:00", "getString", "0000-00-00 00:00:00", "0000-00-00 00:00:00"),
+        (DATE_TIME, "2024-02-29 12:30:00.25", "getString", "2024-02-29 12:30:00.25", "2024-02-29 12:30:00.250000"),
+        (LONG, "12", "getURL", "java.sql.SQLException: Malformed URL '12' S1009", "java.sql.SQLSyntaxErrorException: (conn=0) Could not parse '12' as URL 42000"),
+        (LONG, "12", "getArray", "java.sql.SQLFeatureNotSupportedException null", "{data}: Data type INTEGER cannot be decoded as float[] null"),
+        (LONG, "12", "getClob", "text", "{data}: Data type INTEGER cannot be decoded as Clob null"),
+        (LONG, "12", "getBytes", "text", "{data}: Data type INTEGER cannot be decoded as byte[] null"),
+        (LONG, "12", "getNString", "java.sql.SQLException: Can not call getNString() when field's charset isn't UTF-8 null", "12"),
+        (LONG, "12", "second", "java.sql.SQLException: Column Index out of range, 2 > 1.  S1009", "java.sql.SQLException: Wrong index position. Is 2 but must be in 1-1 range null"),
+        (LONG, "12", "nowhere", "java.sql.SQLSyntaxErrorException: Column 'nowhere' not found. 42S22", "java.sql.SQLException: Unknown label 'nowhere'. Possible value [it, .it] null"),
+        (LONG, "12", "past", "java.sql.SQLException: After end of result set S1000", "java.sql.SQLDataException: wrong row position 22023"),
+    ]
+    for (class, is_maria) in [(MYSQL_CONNECTION, false), (MARIA_CONNECTION, true)] {
+        let c = vm.new_object(class)
+        for (kind, value, getter, mysql_says, maria_says) in cases {
+            var found = made([("it", kind)], [[some(String(value))]])
+            found.ways.zeros = if is_maria { ZEROS_ARE_NULL } else { 0 }
+            let r = rows.new_rows(mut vm, c, found, NULL, true)
+            assert(rows.next(mut vm, r)!)
+            let got = match read_one(mut vm, r, getter) {
+                ok(s) => s,
+                err(e) => with_state(mut vm, e),
+            }
+            is(got, if is_maria { maria_says.copy() } else { mysql_says.copy() }, "{getter} of {value}, MariaDB's: {is_maria}")
+        }
+    }
+}
+
+fn with_state(vm: mut Vm, e: Thrown) -> String {
+    let o = vm.caught(e)
+    let words = told(mut vm, Thrown.Ex(o))
+    if not vm.is_a(o, SQLEXCEPTION) {
+        return words
+    }
+    let state = get_state(vm, o)!
+    return "{words} {if state == NULL { String("null") } else { vm.text(state)! }}"
+}
+
+fn read_one(vm: mut Vm, r: Ref, getter: str) -> String ! Thrown {
+    let o = match getter {
+        "getInt" => return "{try rows.get_int(mut vm, r, 1)}",
+        "getLong" => return "{try rows.get_long(mut vm, r, 1)}",
+        "getByte" => return "{try rows.get_byte(mut vm, r, 1)}",
+        "getDouble" => return "{try rows.get_double(mut vm, r, 1)}",
+        "getBoolean" => return "{try rows.get_boolean(mut vm, r, 1)}",
+        "getString" => try rows.get_string(mut vm, r, 1),
+        "getNString" => try more.get_national(mut vm, r, 1),
+        "getBigDecimal" => try rows.get_decimal(mut vm, r, 1),
+        "getDate" => try rows.get_date(mut vm, r, 1),
+        "getTime" => try rows.get_time(mut vm, r, 1),
+        "getURL" => try more.get_url(mut vm, r, 1),
+        "getArray" => try more.get_array(mut vm, r, 1),
+        "getClob" => {
+            _ = try more.get_clob(mut vm, r, 1)
+            return "text"
+        },
+        "getBytes" => {
+            _ = try rows.get_bytes(mut vm, r, 1)
+            return "text"
+        },
+        "second" => try rows.get_string(mut vm, r, 2),
+        "past" => {
+            assert(not try rows.next(mut vm, r))
+            try rows.get_string(mut vm, r, 1)
+        },
+        _ => {
+            let name = t(mut vm, String(getter))
+            try rows.get_string_of(mut vm, r, name)
+        },
+    }
+    return if o == NULL { "null" } else { try shown_of(mut vm, o) }
 }
 
 fn text_of(vm: mut Vm, held: Ref) -> String {
@@ -358,7 +459,7 @@ fn settings(vm: mut Vm) {
     }
     is(object_at(mut vm, r, 1), "java.time.LocalDateTime 2024-07-01T16:00:00.500", "a clock's time")
     is(object_at(mut vm, r, 2), "java.sql.Timestamp 2024-07-01 20:00:00.5", "a moment")
-    for (class, want) in [(INSTANT, "2024-07-01T20:00:00.500Z"), (OFFSET_DATE_TIME, "2024-07-01T20:00:00.500Z"), (UTIL_DATE, "Mon Jul 01 20:00:00 UTC 2024")] {
+    for (class, want) in [(OFFSET_DATE_TIME, "2024-07-01T20:00:00.500Z"), (UTIL_DATE, "Mon Jul 01 20:00:00 UTC 2024")] {
         let its_class = vm.class_object(class)
         let o = rows.get_as(mut vm, r, 1, its_class)!
         let text = shown_of(mut vm, o)!
@@ -366,7 +467,7 @@ fn settings(vm: mut Vm) {
     }
     match rows.get_stamp(mut vm, r, 5) {
         ok(_) => panic("a date of zeros"),
-        err(e) => is(told(mut vm, e), "java.sql.SQLDataException: Zero date value prohibited", "a date of zeros"),
+        err(e) => is(told(mut vm, e), "java.sql.SQLException: Zero date value prohibited", "a date of zeros"),
     }
     is(object_at(mut vm, r, 6), "java.lang.Boolean true", "a bit")
     is(object_at(mut vm, r, 7), "java.sql.Date 2024-01-01", "a year")
@@ -375,8 +476,13 @@ fn settings(vm: mut Vm) {
     let q = read_with(mut vm, kinds)
     assert(rows.get_stamp(mut vm, q, 5)! == NULL and rows.was_null(vm, q)!, "a date of zeros as null")
     assert(rows.get_object(mut vm, q, 5)! == NULL and rows.was_null(vm, q)!, "and as an object")
-    let its_class = vm.class_object(INSTANT)
+    let its_class = vm.class_object(OFFSET_DATE_TIME)
     assert(rows.get_as(mut vm, q, 5, its_class)! == NULL)
+    let no_class = vm.class_object(INSTANT)
+    match rows.get_as(mut vm, q, 5, no_class) {
+        ok(_) => panic("an Instant"),
+        err(e) => is(told(mut vm, e), "java.sql.SQLException: Conversion not supported for type java.time.Instant", "a class it doesn't give, for a NULL"),
+    }
     is(object_at(mut vm, q, 1), "java.sql.Timestamp 2024-07-01 16:00:00.5", "a DATETIME as a moment")
     is(object_at(mut vm, q, 6), "java.lang.Integer 1", "a small number")
     is(object_at(mut vm, q, 7), "java.lang.Short 2024", "a year as a number")
@@ -514,6 +620,6 @@ fn parameters(vm: mut Vm) {
     )
     match more.no_such_parameter(mut vm, s, 1, NULL) {
         ok => panic("an array"),
-        err(e) => is(told(mut vm, e), "java.sql.SQLFeatureNotSupportedException: ", "no arrays"),
+        err(e) => is(told(mut vm, e), "java.sql.SQLFeatureNotSupportedException", "no arrays"),
     }
 }
