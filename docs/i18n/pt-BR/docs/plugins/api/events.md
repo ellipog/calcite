@@ -2787,7 +2787,7 @@ Um jogador está prestes a editar uma placa, e o cliente dele a abrir o editor. 
 | `player` | [`handle:player`](README.md#handles) | não | O jogador. |
 | `pos` | `block_pos` | não | A placa. |
 | `front` | `bool` | não | Se é a frente que será escrita. |
-| `cause` | `str` | não | Por quê: `place` para uma placa que ele acabou de colocar, ou `use` para uma em que clicou. |
+| `cause` | `str` | não | Por quê: `place` para uma placa que ele acabou de colocar, `use` para uma em que clicou, ou `plugin` para uma que um plugin abriu. |
 
 ## deep_sleep
 
@@ -2991,3 +2991,19 @@ Já se sabe quem é um cliente, pelo servidor de sessões, pelo provedor de aute
 | `uuid` | `str` | sim | O UUID como texto. Só um plugin com `auth` pode alterá-lo. |
 | `properties` | `list:nbt` | sim | O que o servidor de sessões diz dele, uma lista de compostos com `name`, `value` e, se assinada, `signature`. A skin está na chamada `textures`. |
 | `reason` | `text` | sim | Por que é recusado, se cancelado. |
+
+## sign_written
+
+Um cliente enviou o que seu jogador escreveu no editor de uma placa. É disparado antes de qualquer verificação, então pode não haver placa ali, como quando ela só foi mostrada ao cliente. Se for cancelado, nada mais é feito com o texto e `sign_change` não é disparado.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 242 | 1.21 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador. |
+| `world` | [`handle:world`](README.md#handles) | não | O mundo em que ele está. |
+| `pos` | `block_pos` | não | Onde a placa está, segundo o cliente dele. |
+| `front` | `bool` | não | Se é a frente da placa. |
+| `lines` | `nbt` | não | `lines`, as quatro linhas de cima para baixo, cada uma um componente de texto em NBT. |

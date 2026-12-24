@@ -476,7 +476,7 @@ import plugin.abi_v1.{EVENT_ENTITY_SHEAR, EVENT_ENTITY_SHOOT, EVENT_ENTITY_SPAWN
 import plugin.abi_v1.{EVENT_ENTITY_BREED, EVENT_HANGING_BREAK, EVENT_ITEM_DESPAWN, EVENT_PLAYER_TOTEM, EVENT_POTION_SPLASH, EVENT_SLIME_SPLIT, EVENT_STAND_SWAP, EVENT_VEHICLE_DAMAGE}
 import plugin.abi_v1.{EVENT_PLAYER_BED, EVENT_PLAYER_FISH, EVENT_PLAYER_FOOD, EVENT_PLAYER_HIDE, EVENT_PLAYER_TOGGLE}
 import plugin.abi_v1.{EVENT_ARROW_PICKUP, EVENT_CLOUD_APPLY, EVENT_ENTITY_ADD, EVENT_ENTITY_AIR, EVENT_ENTITY_MOVED, EVENT_ENTITY_REMOVE, EVENT_ITEM_MERGE, EVENT_MERCHANT_OFFER, EVENT_ORB_PICKUP}
-import plugin.abi_v1.{EVENT_PLAYER_EXHAUSTION, EVENT_PORTAL_TOUCH, EVENT_VEHICLE_MOVE, EVENT_XP_BOTTLE}
+import plugin.abi_v1.{EVENT_PLAYER_EXHAUSTION, EVENT_PORTAL_TOUCH, EVENT_SIGN_WRITTEN, EVENT_VEHICLE_MOVE, EVENT_XP_BOTTLE}
 import plugin.abi_v1.{SPAWN_REASON_BREEDING, SPAWN_REASON_COMMAND, SPAWN_REASON_CONVERSION, SPAWN_REASON_NATURAL, SPAWN_REASON_OTHER, SPAWN_REASON_PLUGIN, SPAWN_REASON_SPAWNER, SPAWN_REASON_SPAWN_EGG}
 import world.entities.{Departed, Synced, entity_mob, entity_spot, entity_stand, mob_entity, stand_entity}
 import plugin.abi_v1.{EVENT_CHUNK_ENTITIES, EVENT_CHUNK_VIEW, EVENT_FLUID_CHANGE, EVENT_GAME_EVENT, EVENT_RULE_CHANGE, EVENT_TIME_SKIP, EVENT_WORLD_LOAD, EVENT_WORLD_UNLOAD}
@@ -10306,6 +10306,8 @@ enum PlayerTask {
     Commands
     /// To be saved.
     Save
+    /// To write on the sign at x, y and z of their world, its front or its back.
+    Sign(i32, i32, i32, bool)
 }
 
 struct CommandPlayers {
@@ -46771,6 +46773,11 @@ impl Network {
                     }
                 }
             },
+            // What they write comes as `sign_written`, and nothing more comes of it where there's no sign.
+            "show_sign" => {
+                let (x, y, z) = block_field(m, "pos")
+                self.send(mut con, ClientboundOpenSignEditor { pos: BlockPos { x: x, y: y, z: z }, slot: if int_or(m, "front", 1) != 0 { 1 } else { 0 } }, State.Play)
+            },
             "show_crack" => {
                 let (x, y, z) = block_field(m, "pos")
                 self.send(mut con, ClientboundBlockDestruction { entity_id: int_or(m, "id", 0), pos: BlockPos { x: x, y: y, z: z }, progress: u8.wrap(int_or(m, "stage", 255)) }, State.Play)
@@ -46804,6 +46811,11 @@ impl Network {
                 answer = LiveAnswer.Done(Tag.Compound(out))
             },
             "save" => self.queued.push_last(Queued.ForPlugin(con.conn, PlayerTask.Save)),
+            // After the call, since plugins hear of it, and the sign may be one the call puts there.
+            "open_sign" => {
+                let (x, y, z) = block_field(m, "pos")
+                self.queued.push_last(Queued.ForPlugin(con.conn, PlayerTask.Sign(x, y, z, int_or(m, "front", 1) != 0)))
+            },
             "active" => con.player.last_action = millis(self.now),
             "sleep_ignored" => {
                 con.sleep_ignored = int_or(m, "on", 1) != 0
@@ -118487,8 +118499,10 @@ impl Network {
     // each; else each as it was written, and what the filter left as the filtered line, saved
     // where it's different (CAL-506); nobody left who may edit it, and the sign sent again; else
     // the warning vanilla logs.
+    // Plugins hear of the lines before any of it (`sign_written`, CAL-2835).
     fn update_sign_text(mut self, con: mut Connection, s: ServerboundSignUpdate, lines: List<FilteredText>) {
         con.player.last_action = millis(self.now)
+        if self.plugins_listen(EVENT_SIGN_WRITTEN) and not self.sign_heard(mut con, s, lines) { return }
         let d = con.player.dim
         let (x, y, z) = (s.pos.x, s.pos.y, s.pos.z)
         if not self.levels[d].full(ChunkPos { x: x >> 4, z: z >> 4 }) {
@@ -118556,6 +118570,26 @@ impl Network {
         self.make_drops_for(mut con)
         _ = self.levels[d].sign_editors.remove(k)
         self.levels[d].block_updated(x, y, z)
+    }
+
+    // Tells plugins what a player wrote in a sign's editor, whether or not there's a sign: whether it
+    // goes on to the sign.
+    fn sign_heard(mut self, con: mut Connection, s: ServerboundSignUpdate, written: List<FilteredText>) -> bool {
+        let d = con.player.dim
+        let filtering = con.information.text_filtering_enabled
+        var all = List<Tag>()
+        for i in 0usize..4 {
+            all.push(Tag.Str(if i >= written.len() { String() } else if filtering { written[i].filtered_or_empty() } else { written[i].raw.copy() }))
+        }
+        var lines = JavaHashMap<String, Tag>()
+        lines.insert(String("lines"), Tag.List(all))
+        var fields = JavaHashMap<String, Tag>()
+        fields.insert(String("world"), Tag.Long(i64.wrap(self.plugin_world_handle(d))))
+        fields.insert(String("pos"), Tag.IntArray([s.pos.x, s.pos.y, s.pos.z]))
+        fields.insert(String("front"), Tag.Byte(if s.slot == 1 { 1i8 } else { 0i8 }))
+        fields.insert(String("lines"), Tag.Compound(lines))
+        let outcome = self.client_player_event(mut con, EVENT_SIGN_WRITTEN, fields)
+        return not outcome.cancelled and not con.closing and not con.gone and not con.player.removed and con.player.dim == d
     }
 
     // Asks plugins of the lines `messages` a player gives a sign: whether they let it, and the four
@@ -132424,6 +132458,14 @@ impl Network {
                 },
                 PlayerTask.Commands => self.send_commands(mut con),
                 PlayerTask.Save => self.save_player_as(con, con.player.stats),
+                PlayerTask.Sign(x, y, z, front) => {
+                    let d = con.player.dim
+                    if self.levels[d].full(ChunkPos { x: x >> 4, z: z >> 4 }) {
+                        if let Tag.Compound(sign) = self.levels[d].block_entity_tag(x, y, z) ?? Tag.End {
+                            if sign.contains("front_text") { self.open_sign_editor(mut con, x, y, z, front, "plugin") }
+                        }
+                    }
+                },
             }
             self.playing_slot = none
         }

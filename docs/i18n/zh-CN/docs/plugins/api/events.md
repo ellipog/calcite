@@ -2787,7 +2787,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
 | `pos` | `block_pos` | 否 | 告示牌。 |
 | `front` | `bool` | 否 | 书写的是否为正面。 |
-| `cause` | `str` | 否 | 原因：刚放置的告示牌为 `place`，点击已有的告示牌为 `use`。 |
+| `cause` | `str` | 否 | 原因：刚放置的告示牌为 `place`，点击已有的告示牌为 `use`，由插件打开的为 `plugin`。 |
 
 ## deep_sleep
 
@@ -2991,3 +2991,19 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | `uuid` | `str` | 是 | 文本形式的 UUID。只有拥有 `auth` 的插件才能更改。 |
 | `properties` | `list:nbt` | 是 | 会话服务器提供的玩家信息，是由含 `name`、`value` 以及（已签名时）`signature` 的复合标签组成的列表。皮肤位于名为 `textures` 的一项中。 |
 | `reason` | `text` | 是 | 取消时的拒绝原因。 |
+
+## sign_written
+
+客户端发来了玩家在告示牌编辑界面中写下的内容。此事件在任何检查之前触发，因此那里可能没有告示牌，例如只向客户端显示的告示牌。取消后不再处理这些文字，也不会触发 `sign_change`。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 242 | 1.21 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
+| `world` | [`handle:world`](README.md#handles) | 否 | 玩家所在的世界。 |
+| `pos` | `block_pos` | 否 | 客户端所说的告示牌位置。 |
+| `front` | `bool` | 否 | 是否为告示牌的正面。 |
+| `lines` | `nbt` | 否 | `lines`，自上而下的四行，每行为一个 NBT 形式的文本组件。 |

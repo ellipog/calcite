@@ -203,6 +203,7 @@ De här är för spelare:
 | `respawn_point` | Sätter var spelaren återuppstår, eller glömmer det. | `pos`, `dimension`, `yaw`, `pitch` och `forced`. |
 | `sleep`, `wake` | Lägger spelaren i en säng eller väcker spelaren. `sleep` svarar med `slept`. | `pos`, och `forced` för att sova vad klockan än är. |
 | `sleep_ignored` | Låter natten gå utan spelaren. | `on`. |
+| `open_sign` | Öppnar redigeraren för en skylt i spelarens värld, när anropet är klart. | `pos`, och `front`, 0 för baksidan. |
 | `camera` | Får en åskådare att se ut från något. | `to`, eller inget för de egna ögonen. |
 | `stat` | Sätter en statistik. | `kind`, `value` och `count`. |
 | `cooldown` | Sätter hur länge ett föremål inte kan användas. | `group` och `ticks`. |
@@ -225,6 +226,7 @@ Och de här ändrar bara vad spelarens klient visar, tills servern nästa gång 
 | --- | --- | --- |
 | `show_block`, `show_blocks` | Andra block. | `pos` och `state`, eller `blocks`, en int-array med `x`, `y`, `z` och tillstånd för vart och ett. |
 | `show_tile` | Andra data i en blockentitet. | `pos`, `type` och `data`. |
+| `show_sign` | Redigeraren för en skylt som inte behöver finnas. Det spelaren skriver kommer tillbaka som `"sign_written"`. | `pos`, och `front`, 0 för baksidan. |
 | `show_crack` | Ett block som bryts. | `pos`, `id`, ett tal för varje block som visas, och `stage`, 0 till 9. |
 | `show_level_event` | En nivåhändelse. | `pos`, `event` och `data`, eller `record`, skivan som föremål där en händelse tar dess låt. |
 | `show_experience` | En annan erfarenhetsmätare. | `progress`, `level` och `total`. |

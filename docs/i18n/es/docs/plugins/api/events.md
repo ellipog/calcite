@@ -2787,7 +2787,7 @@ Un jugador está a punto de editar un cartel, y su cliente de abrir el editor. S
 | `player` | [`handle:player`](README.md#handles) | no | El jugador. |
 | `pos` | `block_pos` | no | El cartel. |
 | `front` | `bool` | no | Si se escribe en la parte delantera. |
-| `cause` | `str` | no | Por qué: `place` para un cartel que acaba de colocar, o `use` para uno en el que hizo clic. |
+| `cause` | `str` | no | Por qué: `place` para un cartel que acaba de colocar, `use` para uno en el que hizo clic, o `plugin` para uno que abrió un plugin. |
 
 ## deep_sleep
 
@@ -2991,3 +2991,19 @@ Ya se sabe quién es un cliente, por el servidor de sesiones, el proveedor de au
 | `uuid` | `str` | sí | El UUID como texto. Solo un plugin con `auth` puede cambiarlo. |
 | `properties` | `list:nbt` | sí | Lo que dice de él el servidor de sesiones, una lista de compuestos con `name`, `value` y, si está firmada, `signature`. La skin está en la llamada `textures`. |
 | `reason` | `text` | sí | Por qué se rechaza, si se cancela. |
+
+## sign_written
+
+Un cliente envió lo que su jugador escribió en el editor de un cartel. Se dispara antes de comprobar nada, así que puede que allí no haya ningún cartel, como cuando solo se le mostró al cliente. Si se cancela, no se hace nada más con el texto y `sign_change` no se dispara.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 242 | 1.21 | region | sí | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | El jugador. |
+| `world` | [`handle:world`](README.md#handles) | no | El mundo en el que está. |
+| `pos` | `block_pos` | no | Dónde está el cartel, según su cliente. |
+| `front` | `bool` | no | Si es la cara delantera del cartel. |
+| `lines` | `nbt` | no | `lines`, las cuatro líneas desde arriba, cada una un componente de texto en NBT. |
