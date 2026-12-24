@@ -185,7 +185,7 @@ Estas son para cualquier entidad:
 | `kill` | La mata. | `type`. |
 | `effect`, `remove_effect` | Da un efecto o quita uno. Responde `changed`. | `id`, `duration` en ticks, `amplifier` y `flags`, como en `entity_add_effect`. `remove_effect` sin `id` los quita todos. |
 | `ride` | La monta en algo o la baja. Devuelve `conflict` donde no puede. | `on`, o nada para bajar. |
-| `state` | Cambia lo que está haciendo. | `sneaking`, `sprinting`, `gliding`, `swimming`, `jumping`, `glowing`, `invisible` y `visual_only` de un rayo, 0 o 1, `no_physics` para atravesar bloques, un jugador hasta su siguiente tick, `no_damage_ticks`, `last_damage`, `attack_ticks`, `arrows` y `stingers`, y las palabras de [Estados](#states). |
+| `state` | Cambia lo que está haciendo. | `sneaking`, `sprinting`, `gliding`, `swimming`, `jumping`, `glowing`, `invisible` y `visual_only` de un rayo, 0 o 1, `no_physics` para atravesar bloques, un jugador hasta su siguiente tick, `no_damage_ticks`, `last_damage`, `attack_ticks`, `arrows` y `stingers`, `velocity`, su movimiento como lista de tres números, al que un golpe suma su empujón si se cambia en el evento del golpe, y las palabras de [Estados](#states). |
 | `swing` | Mueve una mano. | `hand`. |
 | `event`, `animate`, `hurt_look` | Muestra a quienes la ven un evento de entidad, una animación o la sacudida roja del daño. | `event`, `action` o `yaw`. |
 | `by_default` | Si la ven los jugadores a los que ningún plugin se la ha mostrado ni ocultado. | `on`, 0 o 1. |

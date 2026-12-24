@@ -168,7 +168,7 @@ import plugin.abi_v1.{PROVIDER_TRADES, PROVIDER_TRADES_OP_OFFERS}
 import plugin.trades.{TRADE_TARGETS, trade_answer, trade_input}
 import plugin.abi_v1.{FluidSpreadCall, FluidTickAnswer, FluidTickCall, PROVIDER_FLUID_RULES, PROVIDER_FLUID_RULES_OP_SCHEDULED_TICK, PROVIDER_FLUID_RULES_OP_SPREAD}
 import plugin.fluid_rules.{fluid_answer_valid, fluid_handler, fluid_input}
-import world.living.{BURNS_FIRE, BURNS_LAVA, COMBAT_COOLDOWN, COMBAT_DAMAGE, COMBAT_KNOCKBACK, CombatAsks, CombatCalls, HEARS_DAMAGE, HEARS_DEATH, HEARS_HEAL, HEARS_KNOCKBACK, HEARS_TOTEM, HIT_FULL, HIT_IGNORE, HURT_PUSH, HitLeft, KNOCK_ATTACK, KNOCK_EXPLOSION, KNOCK_HURT, KNOCK_PROJECTILE, KNOCK_SHIELD, KNOCK_SWEEP, Knock, Reductions, Victim, armor_step, cooldown_rule, draws_protection, forgets_fall, held_totem, knock_motion, protection_step, resistance_step, use_duration}
+import world.living.{BURNS_FIRE, BURNS_LAVA, COMBAT_COOLDOWN, COMBAT_DAMAGE, COMBAT_KNOCKBACK, CombatAsks, CombatCalls, HEARS_DAMAGE, HEARS_DEATH, HEARS_HEAL, HEARS_KNOCKBACK, HEARS_TOTEM, HIT_FULL, HIT_IGNORE, HURT_PUSH, HitLeft, KNOCK_ATTACK, KNOCK_EXPLOSION, KNOCK_HURT, KNOCK_PROJECTILE, KNOCK_SHIELD, KNOCK_SWEEP, Knock, Reductions, Victim, armor_step, cooldown_rule, draws_protection, forgets_fall, held_totem, knock_motion, loads_alone, protection_step, resistance_step, use_duration}
 import world.effects.{INVISIBILITY}
 import world.entity_data.{BOOLEAN, GLOWING_FLAG, INT, OPTIONAL_UNSIGNED_INT, SyncedValue}
 import plugin.text.{markup as rank_text}
@@ -443,7 +443,7 @@ import world.beds.{BedRule, NEVER}
 import world.dismount.{anchor_stand_up_position, stand_up_position}
 import world.end_portal.{fill_frame}
 import world.golem_building.{COPPER_GOLEM_BUILT, IRON_GOLEM_BUILT, check_wither_spawn}
-import world.traits.{trait_is_entity}
+import world.traits.{doubles_said, set_body_trait, set_mob_trait, trait_is_entity}
 import world.trees.{growth_fields}
 import world.block_updates.{portal_fields, let_ring, after_removal, chain_next, command_block_automatic, command_block_begins, command_block_ends, command_block_mode_switched, command_block_placed, comparator_turns_on, diode_input, falling_free, fire_state, tilt_leaf}
 import world.states.{Prop, StateCodec}
@@ -2180,10 +2180,156 @@ fn orders_at_once(host: mut PluginHost, raw: u64) -> List<EntityOrder> {
     return mine
 }
 
+// Whether an order of a plugin's with `whole_world` takes its target away.
+fn takes_away(o: EntityOrder) -> bool {
+    if let EntityAction.Remove = o.action { return o.whole }
+    return false
+}
+
 fn is_at_once(o: EntityOrder) -> bool {
     if o.after or not o.whole { return false }
     if let EntityAction.Act(act, _) = o.action { return act == "set" or act == "attribute" or act == "state" }
     return false
+}
+
+// Takes what plugins did to the entity `raw` itself, the mob `mob`, from what waits in `host`, but for what can't be
+// done in the middle of a hit on it, and what came after that and changes the same of it (CAL-2835).
+fn orders_alone(host: mut PluginHost, raw: u64, mob: Mob) -> List<EntityOrder> {
+    var mine = List<EntityOrder>()
+    var rest = List<EntityOrder>()
+    var held = List<String>()
+    for o in host.entity_orders {
+        if o.target == raw {
+            var words = List<String>()
+            var is_alone = false
+            if let EntityAction.Act(act, with) = o.action {
+                if let Tag.Compound(m) = with {
+                    words = words_of(act, m)
+                    is_alone = is_at_once(o) and acts_alone(mob, act, m)
+                }
+            }
+            if is_alone and not words.any(|w| held.contains(w)) {
+                mine.push(o.copy())
+                continue
+            }
+            held.extend(words)
+        }
+        rest.push(o.copy())
+    }
+    if not mine.is_empty() { host.entity_orders = rest }
+    return mine
+}
+
+// What a plugin's act `act`, of `m`, changes of an entity, each by a word of its own.
+fn words_of(act: String, m: JavaHashMap<String, Tag>) -> List<String> {
+    var words = List<String>()
+    match act {
+        "set" => {
+            words = names_in(m, "remove")
+            for (key, _) in compound_in(m, "patch") { words.push(key.copy()) }
+        },
+        "state" => {
+            for (word, _) in m { words.push("state {word}") }
+        },
+        "attribute" => words.push("attribute {text_field(m, "attribute") ?? String()}"),
+        _ => {},
+    }
+    return words
+}
+
+fn names_in(m: JavaHashMap<String, Tag>, key: str) -> List<String> {
+    var names = List<String>()
+    if m.contains(key) {
+        if let Tag.List(all) = m[key] {
+            for one in all { if let Tag.Str(name) = one { names.push(name.copy()) } }
+        }
+    }
+    return names
+}
+
+fn compound_in(m: JavaHashMap<String, Tag>, key: str) -> JavaHashMap<String, Tag> {
+    if m.contains(key) { if let Tag.Compound(c) = m[key] { return c.copy() } }
+    return JavaHashMap<String, Tag>()
+}
+
+// Whether a plugin's act on `mob` can be done at any moment: saved values that can be set by themselves, its
+// state and its attributes, but not where one of it is another entity, which isn't at hand (CAL-2835).
+fn acts_alone(mob: Mob, act: String, m: JavaHashMap<String, Tag>) -> bool {
+    return match act {
+        "set" => sets_alone(mob, m),
+        "state" => {
+            var is_alone = true
+            for (word, _) in m { if trait_is_entity(word) { is_alone = false } }
+            is_alone
+        },
+        "attribute" => true,
+        _ => false,
+    }
+}
+
+fn sets_alone(mob: Mob, m: JavaHashMap<String, Tag>) -> bool {
+    let patch = compound_in(m, "patch")
+    for key in names_in(m, "remove") { if not patch.contains(key) and not loads_alone(key) { return false } }
+    for (key, _) in patch { if not mob.loads_alone(key) { return false } }
+    return true
+}
+
+// Does to `mob`, which may be out of its level's list, what `acts_alone` lets a plugin's act do.
+fn act_on_mob(mob: mut Mob, lf: LivingFacts, act: String, m: JavaHashMap<String, Tag>) {
+    match act {
+        "set" => set_on_mob(mut mob, lf, m),
+        "state" => {
+            state_on_mob(mut mob, m)
+            for (word, said) in m {
+                if not STATE_WORDS.any(|w| word == w) { _ = set_mob_trait(mut mob, word, said) or set_body_trait(mut mob.living.body, word, said) }
+            }
+        },
+        "attribute" => if let a = attribute_id(text_field(m, "attribute") ?? String()) { _ = attribute_act(mut mob.living.attributes, a, m) },
+        _ => {},
+    }
+}
+
+// `set` of a mob where all of it can be set by itself, `sets_alone`: nothing else of it is read again, so it goes
+// on with what it's doing. A part of a compound goes into the one that's there, as `data merge` has it.
+fn set_on_mob(mob: mut Mob, lf: LivingFacts, m: JavaHashMap<String, Tag>) {
+    let patch = compound_in(m, "patch")
+    let gone = names_in(m, "remove")
+    for key in gone { if not patch.contains(key) { mob.load_one(lf, key, patch) } }
+    for (key, value) in patch {
+        var held = JavaHashMap<String, Tag>()
+        if not gone.contains(key) and mob.living.body.extras.contains(key) { held.insert(key.copy(), mob.living.body.extras[key].copy()) }
+        var given = JavaHashMap<String, Tag>()
+        given.insert(key.copy(), value.copy())
+        if let Tag.Compound(whole) = merged_tag(Tag.Compound(held), Tag.Compound(given)) { mob.load_one(lf, key, whole) }
+    }
+}
+
+// The motion `state` gives an entity, where it does.
+fn motion_said(m: JavaHashMap<String, Tag>) -> (f64, f64, f64)? {
+    return if m.contains("velocity") { doubles_said(m["velocity"]) } else { none }
+}
+
+// What `state` says to a mob, but for the words of `world.traits`.
+fn state_on_mob(mob: mut Mob, m: JavaHashMap<String, Tag>) {
+    if let (x, y, z) = motion_said(m) {
+        mob.living.body.vx = x
+        mob.living.body.vy = y
+        mob.living.body.vz = z
+        mob.living.body.sync_velocity = true
+    }
+    if m.contains("jumping") { mob.living.jumping = int_or(m, "jumping", 0) != 0 }
+    if m.contains("no_damage_ticks") { mob.living.damage_cooldown = int_or(m, "no_damage_ticks", 0).max(0) }
+    if m.contains("last_damage") { mob.living.last_hurt = float_field(m, "last_damage", 0.0f32) }
+    if m.contains("arrows") { mob.living.data.set(ARROW_COUNT, Value.Number(int_or(m, "arrows", 0).max(0))) }
+    if m.contains("stingers") { mob.living.data.set(STINGER_COUNT, Value.Number(int_or(m, "stingers", 0).max(0))) }
+    for (key, flag) in STATE_FLAGS {
+        if m.contains(key) { mob.living.data.set_flag(SHARED_FLAGS, flag, int_or(m, key, 0) != 0) }
+    }
+    if m.contains("gliding") { mob.living.gliding = int_or(m, "gliding", 0) != 0 }
+    if m.contains("sneaking") {
+        mob.living.crouching = int_or(m, "sneaking", 0) != 0
+        mob.living.data.set_flag(SHARED_FLAGS, CROUCHING_FLAG, mob.living.crouching)
+    }
 }
 
 // The message an event's `message` field ends as: `given` where no handler changed it, none
@@ -3686,9 +3832,16 @@ impl TurnEntities {
         let me = self.subject
         if (region == none or some(me.region) == region) and in_entity_box(box, me.snapshot.x, me.snapshot.y, me.snapshot.z) { out.push(me.snapshot) }
         if self.at == 0 { return }
+        let start = out.len()
         let es = unsafe { level_entities_at(self.at) }
         event_entities_in(es.value, self.d, region, me.world, box, self.owners, self.items, self.custom_entities, mut out)
         unsafe { _ = es.into_ptr() }
+        // The copy of itself that a Java plugin's looks may have put there, `turn_seat`.
+        var n = out.len()
+        while n > start {
+            n -= 1
+            if out[n].entity == me.snapshot.entity { _ = out.remove(n) }
+        }
     }
 }
 
@@ -4308,6 +4461,30 @@ impl CombatCalls for CombatCaller {
         unsafe { _ = turn.into_ptr() }
         return left
     }
+
+    fn settle(self, here: u64, mob: u64, id: i32, lf: LivingFacts) -> bool {
+        let raw = mob_handle(id)
+        var turn = unsafe { turn_at(self.at) }
+        var is_gone = false
+        if mob != 0 and turn.value.driver.host.entity_orders.any(|o| o.target == raw) {
+            // Where a plugin guards what others change, they're asked once the hit is over.
+            let level = unsafe { level_at(here) }
+            let is_open = level.value.guards_idle(CAUSE_PLUGIN)
+            unsafe { _ = level.into_ptr() }
+            if is_open {
+                var whole = unsafe { mob_at(mob) }
+                for o in orders_alone(mut turn.value.driver.host, raw, whole.value) {
+                    if let EntityAction.Act(act, with) = o.action {
+                        if let Tag.Compound(m) = with { act_on_mob(mut whole.value, lf, act, m) }
+                    }
+                }
+                unsafe { _ = whole.into_ptr() }
+                is_gone = turn.value.driver.host.entity_orders.any(|o| o.target == raw and takes_away(o))
+            }
+        }
+        unsafe { _ = turn.into_ptr() }
+        return is_gone
+    }
 }
 
 // Where the push `k` of what moved as `was`, `on_ground` or not, leaves its motion, with what plugins'
@@ -4478,6 +4655,11 @@ fn turn_event(turn: mut GoalTurn, frame: CombatFrame, d: usize, here: u64, mob: 
     turn.driver.host.client = 0
     let outcome = turn.driver.host.dispatch_fields(event, SCOPE_REGION, input, some(subject))
     turn.driver.host.client = client
+    if turn.network != 0 {
+        var network = unsafe { network_at(turn.network) }
+        network.value.end_looks()
+        unsafe { _ = network.into_ptr() }
+    }
     take_players(mut turn.driver.host)
     turn.driver.host.bindings.region_entities = none
     turn.draws = turn.driver.host.bindings.draws.take()
@@ -10141,7 +10323,7 @@ const PLAYER_KEPT: [str; 6] = ["CustomName", "CustomNameVisible", "Glowing", "Ha
 const STATE_FLAGS: [(str, i32); 4] = [("gliding", FALL_FLYING_FLAG), ("swimming", SWIMMING_FLAG), ("invisible", INVISIBLE_FLAG), ("glowing", GLOWING_FLAG)]
 
 // The words of the act `state` that aren't in `world.traits`.
-const STATE_WORDS: [str; 14] = ["gliding", "swimming", "invisible", "glowing", "sneaking", "sprinting", "jumping", "no_damage_ticks", "last_damage", "arrows", "stingers", "attack_ticks", "visual_only", "after"]
+const STATE_WORDS: [str; 15] = ["gliding", "swimming", "invisible", "glowing", "sneaking", "sprinting", "jumping", "no_damage_ticks", "last_damage", "arrows", "stingers", "attack_ticks", "visual_only", "velocity", "after"]
 
 // `EquipmentSlot`'s names, by ID.
 const EQUIPMENT_WORDS: [str; 8] = ["mainhand", "offhand", "feet", "legs", "chest", "head", "body", "saddle"]
@@ -12097,6 +12279,9 @@ pub struct Network {
     // The level whose entities a turn that asks plugins has out, and where they are, while such a
     // plugin's look is answered, for `entities_from` (CAL-2835).
     turn_looks: (usize, u64)? = none
+    // Where a copy of the mob is that plugins are asked about in the middle of its turn, by the address of the
+    // entities it's put among and its ID, for them to read it there (CAL-2835).
+    turn_seat: (u64, i32)? = none
     pub goal_turns_left: u64 = 0
     // What plugins change of pathfinding (CAL-2138): the table as it was read from the plugin
     // host, the edits' version and the host it was read at.
@@ -48200,6 +48385,7 @@ impl Network {
             "state" => {
                 self.plugin_state(picked, d, m)
                 self.plugin_traits(picked, d, m)
+                if m.contains("velocity") { self.show_outside_tick(d) }
                 return done
             },
             "by_default" => {
@@ -48621,6 +48807,25 @@ impl Network {
     // `patch` merged into the rest, then all of it read again, as `data merge` does. A key in both is
     // replaced as a whole, in one step: an item that lost its stack first would be gone (CAL-2839).
     fn plugin_entity_set(mut self, d: usize, id: i32, m: JavaHashMap<String, Tag>) {
+        // What can be set by itself is, and a mob then keeps its mind.
+        var all = self.take_entities(d)
+        var is_done = false
+        if let lent = if all.list.is_mob(id) { all.list.lend_mob(id) } else { none } {
+            var mob = lent
+            if sets_alone(mob, m) {
+                if let lf = self.living_facts.take() {
+                    set_on_mob(mut mob, lf, m)
+                    self.living_facts = some(lf)
+                    is_done = true
+                }
+            }
+            all.list.give_back_mob(mob)
+        }
+        self.put_entities(d, all)
+        if is_done {
+            self.show_outside_tick(d)
+            return
+        }
         let before = self.data_read(Accessor.Entity(d, id))
         var after = before.java_copy()
         if m.contains("remove") {
@@ -48865,6 +49070,14 @@ impl Network {
                 if m.contains("attack_ticks") { con.player.attack_ticker = int_or(m, "attack_ticks", 0).max(0) }
                 // Until their next tick, which takes it from their game mode.
                 if m.contains("no_physics") { con.player.no_physics = int_or(m, "no_physics", 0) != 0 }
+                // Their client is told in the tracker's turn, or with what else pushes them before that.
+                if let (x, y, z) = motion_said(m) {
+                    con.player.vx = x
+                    con.player.vy = y
+                    con.player.vz = z
+                    con.player.impulse_grace = con.player.impulse_grace.max(10)
+                    con.player.sync_velocity = true
+                }
                 for (key, flag) in STATE_FLAGS {
                     if m.contains(key) { con.player.entity_data.set_flag(SHARED_FLAGS, flag, int_or(m, key, 0) != 0) }
                 }
@@ -48874,20 +49087,10 @@ impl Network {
                 var all = self.take_entities(d)
                 if let lent = if all.list.is_mob(id) { all.list.lend_mob(id) } else { none } {
                     var mob = lent
-                    if m.contains("jumping") { mob.living.jumping = int_or(m, "jumping", 0) != 0 }
-                    if m.contains("no_damage_ticks") { mob.living.damage_cooldown = int_or(m, "no_damage_ticks", 0).max(0) }
-                    if m.contains("last_damage") { mob.living.last_hurt = float_field(m, "last_damage", 0.0f32) }
-                    if m.contains("arrows") { mob.living.data.set(ARROW_COUNT, Value.Number(int_or(m, "arrows", 0).max(0))) }
-                    if m.contains("stingers") { mob.living.data.set(STINGER_COUNT, Value.Number(int_or(m, "stingers", 0).max(0))) }
-                    for (key, flag) in STATE_FLAGS {
-                        if m.contains(key) { mob.living.data.set_flag(SHARED_FLAGS, flag, int_or(m, key, 0) != 0) }
-                    }
-                    if m.contains("gliding") { mob.living.gliding = int_or(m, "gliding", 0) != 0 }
-                    if m.contains("sneaking") {
-                        mob.living.crouching = int_or(m, "sneaking", 0) != 0
-                        mob.living.data.set_flag(SHARED_FLAGS, CROUCHING_FLAG, mob.living.crouching)
-                    }
+                    state_on_mob(mut mob, m)
                     all.list.give_back_mob(mob)
+                } else if let (x, y, z) = motion_said(m) {
+                    all.list.plugin_velocity(id, x, y, z)
                 }
                 if m.contains("visual_only") {
                     if let lent = all.list.lend_bolt(id) {
@@ -50011,7 +50214,7 @@ impl Network {
 
     // `plugin_look` for a plugin asked in the middle of a mob's turn or of a hit on one, `t` (CAL-2835). The
     // mob is out of its level's list then, so its values come from where it is, and for what needs the list a
-    // copy of it goes there meanwhile.
+    // copy of it goes there, `turn_seat`, till the event is over, `end_looks`. Nothing changes it till then.
     fn look_in_turn(mut self, t: TurnEntities, raw: u64, what: String, with: Tag) -> LiveAnswer {
         let is_plain = what == "attribute" or what == "body" or what == "get_data" or what == "get_near" or what == "get_state"
         if not is_plain or self.turn_looks != none { return LiveAnswer.Later }
@@ -50020,26 +50223,29 @@ impl Network {
             return if let EntityNbtRead.Value(tag) = nbt_of_mob_at(t.mob) { data_asked(tag, with) } else { LiveAnswer.Later }
         }
         if t.at != 0 { self.turn_looks = some((t.d, t.at)) }
-        var seated: i32? = none
-        if t.mob != 0 and (is_subject or what == "get_near") {
+        if self.turn_seat == none and t.mob != 0 and (is_subject or what == "get_near") {
             let from = self.entities_from(t.d)
             if from != 0 {
                 let mob = unsafe { mob_at(t.mob) }
                 let id = mob.value.living.body.id
                 var es = unsafe { level_entities_at(from) }
-                if es.value.list.seat(mob.value.copy()) { seated = some(id) }
+                if es.value.list.seat(mob.value.copy()) { self.turn_seat = some((from, id)) }
                 unsafe { _ = es.into_ptr() }
                 unsafe { _ = mob.into_ptr() }
             }
         }
         let answer = self.plugin_look(raw, what, with)
-        if let id = seated {
-            var es = unsafe { level_entities_at(self.entities_from(t.d)) }
-            es.value.list.unseat(id)
-            unsafe { _ = es.into_ptr() }
-        }
         self.turn_looks = none
         return answer
+    }
+
+    // Takes the copy of a mob away that `look_in_turn` put among the others.
+    fn end_looks(mut self) {
+        let (from, id) = self.turn_seat else return
+        self.turn_seat = none
+        var es = unsafe { level_entities_at(from) }
+        es.value.list.unseat(id)
+        unsafe { _ = es.into_ptr() }
     }
 
     // Puts a copy of the player whose handle as an entity is `raw` among the others, where their connection is
@@ -50094,6 +50300,10 @@ impl Network {
                 "get_near" => self.plugin_near(d, m),
                 _ => self.plugin_seek(d, what, m),
             }
+        }
+        if what == "get_attributes" {
+            let Tag.Compound(m) = with else return LiveAnswer.Refused(STATUS_BAD_ARGUMENT, "not a compound")
+            return self.plugin_attributes_look(m)
         }
         if what == "get_burn" {
             let Tag.Compound(m) = with else return LiveAnswer.Refused(STATUS_BAD_ARGUMENT, "not a compound")
@@ -50301,10 +50511,6 @@ impl Network {
                 let c = bx.value else return none
                 found = some(Synced { data: c.player.entity_data.copy() })
             },
-        if what == "get_attributes" {
-            let Tag.Compound(m) = with else return LiveAnswer.Refused(STATUS_BAD_ARGUMENT, "not a compound")
-            return self.plugin_attributes_look(m)
-        }
             Picked.Entity(d, id) => {
                 if d >= self.entities.len() or self.entities[d] == none { return none }
                 let es = self.take_entities(d)
@@ -50614,6 +50820,23 @@ impl Network {
         return LiveAnswer.Done(Tag.Compound(out))
     }
 
+    // `get_attributes`: the attributes entities of the type `of` start with, each with its base. None for a
+    // type that has none.
+    fn plugin_attributes_look(self, m: JavaHashMap<String, Tag>) -> LiveAnswer {
+        let codecs = self.items else return LiveAnswer.Later
+        let kind = codecs.builtin_id("entity_type", text_field(m, "of") ?? String()) else return LiveAnswer.Refused(STATUS_BAD_ARGUMENT, "no such type")
+        var found = JavaHashMap<String, Tag>()
+        if let at = living_types().position(|k| k == u32.wrap(kind)) {
+            let starts = living_attribute_starts()
+            let all = living_attributes()
+            let bases = living_attribute_bases()
+            for i in usize(starts[at])..usize(starts[at + 1]) { found.insert(attribute_name(all[i]), Tag.Double(bases[i])) }
+        }
+        var out = JavaHashMap<String, Tag>()
+        out.insert(String("attributes"), Tag.Compound(found))
+        return LiveAnswer.Done(Tag.Compound(out))
+    }
+
     // `get_burn`: how many ticks the stack `item` burns as a fuel, as its `cooking_fuel` says outside of any
     // furnace, so not what one that's fast makes of it.
     fn plugin_burn_look(mut self, d: usize, m: JavaHashMap<String, Tag>) -> LiveAnswer {
@@ -50820,23 +51043,6 @@ impl Network {
                 _ = self.levels[d].dm.add_ticket(pos.pack(), Ticket.new(TicketType.Unknown, FULL_STATUS_LEVEL))
             }
         }
-    // `get_attributes`: the attributes entities of the type `of` start with, each with its base. None for a
-    // type that has none.
-    fn plugin_attributes_look(self, m: JavaHashMap<String, Tag>) -> LiveAnswer {
-        let codecs = self.items else return LiveAnswer.Later
-        let kind = codecs.builtin_id("entity_type", text_field(m, "of") ?? String()) else return LiveAnswer.Refused(STATUS_BAD_ARGUMENT, "no such type")
-        var found = JavaHashMap<String, Tag>()
-        if let at = living_types().position(|k| k == u32.wrap(kind)) {
-            let starts = living_attribute_starts()
-            let all = living_attributes()
-            let bases = living_attribute_bases()
-            for i in usize(starts[at])..usize(starts[at + 1]) { found.insert(attribute_name(all[i]), Tag.Double(bases[i])) }
-        }
-        var out = JavaHashMap<String, Tag>()
-        out.insert(String("attributes"), Tag.Compound(found))
-        return LiveAnswer.Done(Tag.Compound(out))
-    }
-
         if not self.read_area_now(d, x0, z0, x1, z1) or not self.area_full(d, x0, z0, x1, z1) { return }
         // The main-thread pass can process a disconnect, so resolve the slot again.
         self.plugin_teleport(raw, to, charge, plugin)
@@ -66074,6 +66280,7 @@ impl Network {
             es.list.asks_trips = self.dry == none and self.plugins_listen(EVENT_PORTAL_USE)
             es.list.asks_targets = self.dry == none and self.plugins_listen(EVENT_ENTITY_TARGET)
             es.list.asks_burns = self.dry == none and self.plugins_listen(EVENT_ENTITY_COMBUST)
+            es.list.asks_hurts = self.dry == none and self.plugins_listen(EVENT_OBJECT_DAMAGE)
             es.list.asks_ends = self.dry == none and self.plugins_listen(EVENT_ITEM_DESPAWN)
             es.list.asks_breaks = self.dry == none and self.plugins_listen(EVENT_HANGING_BREAK)
             es.list.asks_merges = self.dry == none and self.plugins_listen(EVENT_ITEM_MERGE)
@@ -66301,7 +66508,6 @@ impl Network {
             var ready = List<usize>()
             var coordinator: usize? = none
             var active_owners: usize = 0
-            es.list.asks_hurts = self.dry == none and self.plugins_listen(EVENT_OBJECT_DAMAGE)
             var only_k: usize = 0
             if let cx_eb_41974 = mut self.entities[d] {
                 if let es = mut cx_eb_41974.value {
@@ -68913,6 +69119,10 @@ impl Network {
             Shown.Knotted(at) => return self.shown_knotted(es, d, id, at),
             Shown.Tamed(owner) => return self.shown_tamed(es, d, id, owner),
             Shown.Burns(shown) => return self.shown_burns(es, d, id, shown),
+            Shown.Hurts((kind, amount, lava)) => {
+                let (after, _) = self.hurt_item(es, d, id, Damage { kind: kind }, amount, lava)
+                return after
+            },
             Shown.Targets => return self.shown_targets(es, d, id),
             Shown.Acts => return self.shown_acts(es, d, id),
             Shown.Shouldered(shown) => return self.shown_shouldered(es, d, id, shown),
@@ -69140,10 +69350,6 @@ impl Network {
             Shown.Bed(shown) => return self.shown_bed(es, d, shown),
             Shown.Composted(shown) => return self.shown_composted(es, d, shown),
             Shown.Picked(shown) => return self.shown_picked(es, d, id, shown),
-            Shown.Hurts((kind, amount, lava)) => {
-                let (after, _) = self.hurt_item(es, d, id, Damage { kind: kind }, amount, lava)
-                return after
-            },
             Shown.Laid(laid) => return self.shown_laid(es, d, id, laid),
             Shown.Travel(way) => return self.shown_travel(es, d, id, way),
             // An end gateway it went into, whose cooldown begins (D594).
@@ -102971,6 +103177,9 @@ impl Network {
                 var mob = lent
                 if mob.living.body.fire > lit.was { mob.living.body.fire = if burns <= 0 { lit.was } else { mob.living.burning(burns).max(lit.was) } }
                 es.list.give_back_mob(mob)
+            } else if let b = es.list.body_at(lit.id) {
+                // An item or an orb.
+                if b.fire > lit.was { es.list.set_fire(lit.id, burns.max(lit.was)) }
             }
             self.put_entities(d, es)
         }
@@ -103198,9 +103407,6 @@ impl Network {
     // Why a mob takes or lets go of a target, as `entity_target` says it.
     fn target_word(self, d: usize, ask: TargetAsk) -> str {
         if let to = ask.to {
-            } else if let b = es.list.body_at(lit.id) {
-                // An item or an orb.
-                if b.fire > lit.was { es.list.set_fire(lit.id, burns.max(lit.was)) }
             match ask.why {
                 TARGET_ATTACKED_IT => return "target_attacked_entity",
                 TARGET_ATTACKED_KIN => return "target_attacked_nearby_entity",
@@ -152683,6 +152889,38 @@ impl Network {
         return hurt
     }
 
+    // The item `id` of the level `d` hurt by `amount` of `source` as plugins leave it, `ItemEntity.hurtServer`,
+    // `lava` where it's the lava it lies in, `lavaHurt`; and whether it took it.
+    fn hurt_item(mut self, es: own LevelEntities, d: usize, id: i32, source: Damage, amount: f32, lava: bool) -> (LevelEntities, bool) {
+        let (asked, left) = self.object_let(es, d, id, source, amount)
+        var all = asked
+        let dealt = left else return (all, false)
+        let by = self.cause_source(d, all.list, source)
+        var item = all.list.lend(id) else return (all, false)
+        var hurt = false
+        if let lf = self.living_facts {
+            if let items = self.items {
+                hurt = item.hurt(lf.damage, items, source.kind, dealt, source.creative, by, 0)
+            }
+        }
+        let gone = item.body.removed
+        // Its `ENTITY_DAMAGE` as it's hurt, `hurtServer` (CAL-1137), and any destroyed
+        // shulker box or bundle contents spilled before discard, `onDestroyed` (CAL-1470).
+        let events = item.take_damage_events()
+        let spills = item.take_emptied()
+        var heard = List<EntitySound>()
+        if lava and hurt { item.lava_heard(mut heard) }
+        all.list.give_back(item)
+        for (at, made) in events {
+            self.post_by_entity(d, "minecraft:entity_damage", at, made)
+        }
+        for spilled in spills {
+            all = self.shown_emptied(all, d, spilled)
+        }
+        _ = self.play_until(d, heard, 0, heard.len())
+        return (if gone { self.gone_now(all, d, id) } else { all }, hurt)
+    }
+
     // `hurtServer` of the entity `id` of the level `d` that isn't living, an armor stand or an end
     // crystal, by `amount` of `source`, as `damage` deals it (CAL-611), and whether it took it:
     // - An item, not where a mob caused it without `mob_griefing`, `ItemEntity.hurtServer`, or an
@@ -152887,38 +153125,6 @@ impl Network {
                     if denied {
                         all.list.give_back_hanging(h)
                         return (all, false)
-    // The item `id` of the level `d` hurt by `amount` of `source` as plugins leave it, `ItemEntity.hurtServer`,
-    // `lava` where it's the lava it lies in, `lavaHurt`; and whether it took it.
-    fn hurt_item(mut self, es: own LevelEntities, d: usize, id: i32, source: Damage, amount: f32, lava: bool) -> (LevelEntities, bool) {
-        let (asked, left) = self.object_let(es, d, id, source, amount)
-        var all = asked
-        let dealt = left else return (all, false)
-        let by = self.cause_source(d, all.list, source)
-        var item = all.list.lend(id) else return (all, false)
-        var hurt = false
-        if let lf = self.living_facts {
-            if let items = self.items {
-                hurt = item.hurt(lf.damage, items, source.kind, dealt, source.creative, by, 0)
-            }
-        }
-        let gone = item.body.removed
-        // Its `ENTITY_DAMAGE` as it's hurt, `hurtServer` (CAL-1137), and any destroyed
-        // shulker box or bundle contents spilled before discard, `onDestroyed` (CAL-1470).
-        let events = item.take_damage_events()
-        let spills = item.take_emptied()
-        var heard = List<EntitySound>()
-        if lava and hurt { item.lava_heard(mut heard) }
-        all.list.give_back(item)
-        for (at, made) in events {
-            self.post_by_entity(d, "minecraft:entity_damage", at, made)
-        }
-        for spilled in spills {
-            all = self.shown_emptied(all, d, spilled)
-        }
-        _ = self.play_until(d, heard, 0, heard.len())
-        return (if gone { self.gone_now(all, d, id) } else { all }, hurt)
-    }
-
                     }
                 }
             }
@@ -164327,6 +164533,10 @@ impl Network {
         // (CAL-2822).
         var pushed: f64? = none
         var fixed = source.fixed
+        // The hit before it and its cooldown as they were asked, which one of them may change meanwhile, for
+        // the hits after this one (CAL-2835).
+        let last = con.player.last_hurt
+        let cooldown = con.player.damage_cooldown
         if asks {
             let (left, push, taken) = self.player_hurt_left(mut con, lf, source, damage, striker) else {
                 self.hit_cancelled = true
@@ -164381,13 +164591,13 @@ impl Network {
         }
         // Vanilla's cooldown rule, or plugins' `combat` `invulnerability` op's answer where a claim
         // on players asks it (CAL-2186).
-        var cooled = cooldown_rule(came, con.player.last_hurt, con.player.damage_cooldown, lf.damage.is(kind, BYPASSES_COOLDOWN), con.player.most_unhurt)
+        var cooled = cooldown_rule(came, last, cooldown, lf.damage.is(kind, BYPASSES_COOLDOWN), con.player.most_unhurt)
         if let (frame, chain) = self.player_chain(con.player.dim, COMBAT_COOLDOWN) {
             let snapshot = self.player_victim(mut con)
             if snapshot.entity != 0 {
-                let input = cooldown_input(snapshot, hit_source(frame, source, lf.damage), came, con.player.last_hurt, con.player.damage_cooldown)
+                let input = cooldown_input(snapshot, hit_source(frame, source, lf.damage), came, last, cooldown)
                 if let out = self.player_combat_call(con, frame, chain, COMBAT_COOLDOWN, snapshot.entity, input) {
-                    if let answer = cooldown_answer(out, came, con.player.last_hurt) { cooled = answer }
+                    if let answer = cooldown_answer(out, came, last) { cooled = answer }
                 }
             }
         }
@@ -164395,7 +164605,7 @@ impl Network {
             if cooled.0 == HIT_IGNORE {
                 return false
             }
-            let more = damage - con.player.last_hurt
+            let more = damage - last
             self.actually_hurt(mut con, lf.damage, source, if left == dealt { more } else { more.max(0.0f32) }, fixed, blame)
             con.player.last_hurt = came
             whole = false
