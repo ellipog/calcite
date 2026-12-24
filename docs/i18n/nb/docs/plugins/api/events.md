@@ -1620,7 +1620,7 @@ En klient i spill meldte fra om kanaler for egne datapakker den ikke hadde, elle
 
 ## unknown_command
 
-En spiller, konsollen eller RCON ga en kommando ingen kjenner, eller bare starten på en, og er i ferd med å få vite det. Endres meldingen, får de den i stedet for serverens egen, og utelates den, får de ingenting.
+En spiller, konsollen, RCON, en kommandoblokk eller en gruvevogn med en ga en kommando ingen kjenner, eller bare starten på en, og er i ferd med å få vite det. Endres meldingen, får de den i stedet for serverens egen, og utelates den, får de ingenting.
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
@@ -1628,10 +1628,14 @@ En spiller, konsollen eller RCON ga en kommando ingen kjenner, eller bare starte
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
-| `player` | [`handle:player`](README.md#handles) | nei | Spilleren, utelatt for konsollen og RCON. Valgfritt. |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren, utelatt for alle andre. Valgfritt. |
 | `command` | `str` | nei | Kommandoen uten `/`. |
 | `message` | `text` | ja | Det de får vite. Valgfritt. |
 | `rcon` | `bool` | nei | Om den kom over RCON. Utelates ellers. Valgfritt. |
+| `world` | [`handle:world`](README.md#handles) | nei | Verdenen til kommandoblokken eller gruvevognen. Utelates for alle andre. Valgfritt. |
+| `pos` | `block_pos` | nei | Kommandoblokken. Valgfritt. |
+| `minecart` | [`handle:entity`](README.md#handles) | nei | Gruvevognen med en kommandoblokk. Valgfritt. |
+| `name` | `str` | nei | Navnet den går under: navnet den har fått, eller `@`. Valgfritt. |
 
 ## commands_sent
 
@@ -3023,3 +3027,19 @@ Konfigurasjonen til en spiller er ferdig, og de er i ferd med å bli med. Hendel
 | `transferred` | `bool` | nei | Om klienten kom via en overføring. |
 | `reason` | `text` | ja | Hvorfor de avvises, hvis hendelsen avbrytes. |
 | `waived` | `text` | nei | Hvorfor serveren ville ha avvist dem hvis ikke en plugin hadde sluppet dem forbi den kontrollen ved `player_login`. Valgfritt. |
+
+## block_command
+
+En kommandoblokk, eller en gruvevogn med en, er i ferd med å kjøre kommandoen sin. Avbryter du, kjøres den ikke, og den får 0 vellykkede kjøringer. Å endre `command` krever `console`, og gir `missing_capability` uten.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 244 | 1.21 | global | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | nei | Verdenen den er i. |
+| `pos` | `block_pos` | nei | Kommandoblokken. Valgfritt. |
+| `minecart` | [`handle:entity`](README.md#handles) | nei | Gruvevognen med en kommandoblokk. Valgfritt. |
+| `name` | `str` | nei | Navnet den går under: navnet den har fått, eller `@`. |
+| `command` | `str` | ja | Kommandoen slik den er skrevet, med eller uten en `/` først. |

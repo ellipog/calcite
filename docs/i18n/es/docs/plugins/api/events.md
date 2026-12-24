@@ -1620,7 +1620,7 @@ Un cliente en juego anunció canales de datos personalizados que no tenía, o re
 
 ## unknown_command
 
-Un jugador, la consola o RCON dio un comando que nadie conoce, o solo el principio de uno, y está a punto de saberlo. Si se cambia el mensaje, recibe ese en lugar del propio del servidor, y si se omite, no recibe nada.
+Un jugador, la consola, RCON, un bloque de comandos o una vagoneta con uno dio un comando que nadie conoce, o solo el principio de uno, y está a punto de saberlo. Si se cambia el mensaje, recibe ese en lugar del propio del servidor, y si se omite, no recibe nada.
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
@@ -1628,10 +1628,14 @@ Un jugador, la consola o RCON dio un comando que nadie conoce, o solo el princip
 
 | Campo | Tipo | Mutable | Descripción |
 | --- | --- | --- | --- |
-| `player` | [`handle:player`](README.md#handles) | no | El jugador, omitido para la consola y RCON. Opcional. |
+| `player` | [`handle:player`](README.md#handles) | no | El jugador, omitido para todos los demás. Opcional. |
 | `command` | `str` | no | El comando, sin la `/`. |
 | `message` | `text` | sí | Lo que se le dice. Opcional. |
 | `rcon` | `bool` | no | Si llegó por RCON. Se omite en otro caso. Opcional. |
+| `world` | [`handle:world`](README.md#handles) | no | El mundo del bloque de comandos o de la vagoneta. Se omite para todos los demás. Opcional. |
+| `pos` | `block_pos` | no | El bloque de comandos. Opcional. |
+| `minecart` | [`handle:entity`](README.md#handles) | no | La vagoneta con bloque de comandos. Opcional. |
+| `name` | `str` | no | El nombre con el que se le conoce: el que se le ha puesto, o `@`. Opcional. |
 
 ## commands_sent
 
@@ -3023,3 +3027,19 @@ La configuración de un jugador ha terminado y está a punto de entrar. El event
 | `transferred` | `bool` | no | Si la conexión se inició por una transferencia. |
 | `reason` | `text` | sí | Por qué se le rechaza, si se cancela. |
 | `waived` | `text` | no | Por qué lo habría rechazado el servidor si un plugin no le hubiera dejado pasar esa comprobación en `player_login`. Opcional. |
+
+## block_command
+
+Un bloque de comandos, o una vagoneta con uno, está a punto de ejecutar su comando. Cancelar impide que se ejecute, con 0 éxitos. Cambiar `command` requiere `console`, y sin él devuelve `missing_capability`.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 244 | 1.21 | global | sí | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | no | El mundo en el que está. |
+| `pos` | `block_pos` | no | El bloque de comandos. Opcional. |
+| `minecart` | [`handle:entity`](README.md#handles) | no | La vagoneta con bloque de comandos. Opcional. |
+| `name` | `str` | no | El nombre con el que se le conoce: el que se le ha puesto, o `@`. |
+| `command` | `str` | sí | El comando tal como está escrito, con o sin una `/` delante. |

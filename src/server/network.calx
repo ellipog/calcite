@@ -85,7 +85,7 @@ import plugin.abi_v1.{EVENT_PLAYER_BOXES_CHANGED}
 import plugin.abi_v1.{EVENT_BLOCK_PLACED, EVENT_BLOCK_PLACE, EVENT_CRAFT_ITEM, EVENT_INVENTORY_CLICK, EVENT_ITEM_DROP, EVENT_PLAYER_ATTACK_ENTITY, EVENT_PLAYER_CRAFTED, EVENT_PLAYER_EFFECT_REMOVED, EVENT_PLAYER_INTERACT_BLOCK, EVENT_PLAYER_INTERACT_ENTITY, EVENT_PLAYER_USE_ITEM}
 import plugin.abi_v1.{EVENT_PLAYER_ACTION, EVENT_PLAYER_CHANGE_WORLD, EVENT_PLAYER_EQUIPMENT_CHANGED, EVENT_PLAYER_RESPAWN}
 import plugin.abi_v1.{EVENT_WEATHER_CHANGE}
-import plugin.abi_v1.{EVENT_COMMAND_PREPROCESS, EVENT_PLAYER_TELEPORT, TELEPORT_CAUSE_CHORUS_FRUIT, TELEPORT_CAUSE_COMMAND, TELEPORT_CAUSE_ENDER_PEARL, TELEPORT_CAUSE_PLUGIN, TELEPORT_CAUSE_PORTAL}
+import plugin.abi_v1.{EVENT_BLOCK_COMMAND, EVENT_COMMAND_PREPROCESS, EVENT_PLAYER_TELEPORT, TELEPORT_CAUSE_CHORUS_FRUIT, TELEPORT_CAUSE_COMMAND, TELEPORT_CAUSE_ENDER_PEARL, TELEPORT_CAUSE_PLUGIN, TELEPORT_CAUSE_PORTAL}
 import plugin.abi_v1.{EVENT_VIRTUAL_INTERACT, VIRTUAL_INTERACT_ACTION_ATTACK, VIRTUAL_INTERACT_ACTION_INTERACT}
 import plugin.abi_v1.{EVENT_ADVANCEMENT_CRITERION, EVENT_ADVANCEMENT_DONE, EVENT_BLOCK_HARVEST, EVENT_BOOK_EDIT, EVENT_BUCKET_ENTITY, EVENT_DEEP_SLEEP, EVENT_EGG_THROW, EVENT_ELYTRA_BOOST, EVENT_FALLING_BLOCK_LAND, EVENT_FLOWER_POT, EVENT_INVENTORY_SLOT_CHANGE, EVENT_LECTERN_TAKE, EVENT_MOVE_FAILED, EVENT_PLAYER_GAME_MODE, EVENT_PLAYER_DIG_ABORT, EVENT_PLAYER_JOIN_PLACE, EVENT_PLAYER_JUMP, EVENT_PLAYER_RIPTIDE, EVENT_PLAYER_VELOCITY, EVENT_RECIPE_DISCOVER, EVENT_SIGN_OPEN, EVENT_PLAYER_HIT_BLOCK, EVENT_PLAYER_RELEASE_ITEM, EVENT_PLAYER_STEP, EVENT_PLAYER_ITEM_WEAR, EVENT_PLAYER_SLOT_CHANGE, EVENT_PLAYER_SWING, EVENT_RESOURCE_PACK_STATUS, HAND_MAIN, RESOURCE_PACK_ACTION_ACCEPTED, RESOURCE_PACK_ACTION_DECLINED, RESOURCE_PACK_ACTION_DISCARDED, RESOURCE_PACK_ACTION_DOWNLOADED, RESOURCE_PACK_ACTION_FAILED_DOWNLOAD, RESOURCE_PACK_ACTION_FAILED_RELOAD, RESOURCE_PACK_ACTION_INVALID_URL, RESOURCE_PACK_ACTION_SUCCESSFULLY_LOADED}
 import plugin.loader.{AheadAsk, EventOutcome}
@@ -41440,7 +41440,7 @@ impl Network {
                 if self.plugin_slot(plugin_player(c)) != some(slot) { return none }
                 CommandSender.Player(plugin_player(c), c.command_grants.copy())
             },
-            Output.Block(d, x, y, z) => CommandSender.Block(self.plugin_world_handle(d), (x, y, z)),
+            Output.Block(d, x, y, z) => CommandSender.Block(self.plugin_world_handle(d), (x, y, z), self.source_name(source).get_string(self.lang)),
             Output.Cart(d, id) => CommandSender.Cart(self.plugin_world_handle(d), mob_handle(id)),
             Output.Trace => return none,
         }
@@ -76932,13 +76932,16 @@ impl Network {
         if self.world.game_rules.flag("command_blocks_work") and not command.is_empty() {
             self.held_field(o, "LastOutput", none)
             self.untracked_output(o, none)
-            var source = base
-            self.command_successes = 0
-            source.callback = self.add_callback(Callback.Count)
-            let input = if command.starts_with("/") { command[1..command.len()] } else { command.copy() }
-            self.run_command(source, input, List<(String, ChatMessage)>())
-            count = self.command_successes
-            self.command_successes = 0
+            let line = if self.plugins_listen(EVENT_BLOCK_COMMAND) { self.block_command(base, command) } else { some(command) }
+            if let l = line {
+                var source = base
+                self.command_successes = 0
+                source.callback = self.add_callback(Callback.Count)
+                let input = if l.starts_with("/") { l[1..l.len()] } else { l.copy() }
+                self.run_command(source, input, List<(String, ChatMessage)>())
+                count = self.command_successes
+                self.command_successes = 0
+            }
         }
         self.held_block = was_held
         // Its count and the time it ran kept on the block entity it was, which another the
@@ -76952,6 +76955,39 @@ impl Network {
             self.held_keep(o, "LastExecution", if updates { some(Tag.Long(now)) } else { none })
         }
         return true
+    }
+
+    // Says in `fields` which command block or command block minecart `source` is, where it's one: its `world`,
+    // its `pos` or itself as the `minecart`, and the `name` it goes by.
+    fn say_block(mut self, fields: mut JavaHashMap<String, Tag>, source: Source) {
+        let world = match source.output {
+            Output.Block(d, x, y, z) => {
+                fields.insert(String("pos"), Tag.IntArray([x, y, z]))
+                d
+            },
+            Output.Cart(d, id) => {
+                fields.insert(String("minecart"), Tag.Long(i64.wrap(mob_handle(id))))
+                d
+            },
+            _ => return,
+        }
+        fields.insert(String("world"), Tag.Long(i64.wrap(self.plugin_world_handle(world))))
+        fields.insert(String("name"), Tag.Str(self.source_name(source).get_string(self.lang)))
+    }
+
+    // `block_command` (CAL-2835): what the command block or command block minecart `source` runs in place of
+    // its `command`, as it's written, or none where a plugin keeps it from running.
+    fn block_command(mut self, source: Source, command: String) -> String? {
+        var fields = JavaHashMap<String, Tag>()
+        self.say_block(mut fields, source)
+        fields.insert(String("command"), Tag.Str(command.copy()))
+        let outcome = self.global_event(EVENT_BLOCK_COMMAND, fields)
+        self.sync_command_registry()
+        if outcome.cancelled { return none }
+        if not outcome.changed("command") { return some(command.copy()) }
+        let Tag.Str(line) = outcome.field("command") ?? Tag.End else return none
+        if line.trim_prefix("/").trim().is_empty() or is_illegal(line) or line.utf16_len() > 32767 { return none }
+        return some(line)
     }
 
     // `CloseableCommandBlockSource.sendSystemMessage` (CAL-410): where the command block at x, y,
@@ -134038,13 +134074,17 @@ impl Network {
         }
     }
 
-    // A command nobody knows, or half of one, from a player, the console or RCON: `unknown_command`,
-    // whose handlers can change what they're told or leave it out.
+    // A command nobody knows, or half of one, from a player, the console, RCON, a command block or a minecart
+    // with one: `unknown_command`, whose handlers can change what they're told or leave it out.
     fn unknown_command(mut self, source: Source, input: String, f: own Failure) {
         let slot: usize? = if let Output.Player(at) = source.output { some(at) } else { none }
         let from_rcon = if let Output.Rcon = source.output { true } else { false }
         let from_console = if let Output.Console = source.output { true } else { false }
-        if source.silent or (slot == none and not from_rcon and not from_console) {
+        let from_block = match source.output {
+            Output.Block(_, _, _, _) | Output.Cart(_, _) => true,
+            _ => false,
+        }
+        if source.silent or (slot == none and not from_rcon and not from_console and not from_block) {
             self.command_failed(source, f)
             return
         }
@@ -134058,6 +134098,7 @@ impl Network {
         fields.insert(String("command"), Tag.Str(input.copy()))
         fields.insert(String("message"), said.to_nbt())
         if from_rcon { fields.insert(String("rcon"), Tag.Byte(1)) }
+        if from_block { self.say_block(mut fields, source) }
         let outcome = if let at = slot {
             let raw = self.plugin_argument_handle(some(at)) else {
                 self.command_failed(source, f)
@@ -134075,6 +134116,7 @@ impl Network {
         match source.output {
             Output.Console => self.tell_server(told, true),
             Output.Rcon => self.rcon_hears(told),
+            Output.Block(_, _, _, _) | Output.Cart(_, _) => self.held_output(source.output, told),
             _ => if let at = slot {
                 var con = self.take_conn(at) else return
                 self.send(mut con, ClientboundSystemChat { content: told, overlay: false }, State.Play)

@@ -1620,7 +1620,7 @@ En klient i spel anmälde kanaler för egna datapaket som den inte hade, eller t
 
 ## unknown_command
 
-En spelare, konsolen eller RCON gav ett kommando som ingen känner till, eller bara början på ett, och är på väg att få veta det. Ändras meddelandet får de det i stället för serverns eget, och utelämnas det får de inget.
+En spelare, konsolen, RCON, ett kommandoblock eller en gruvvagn med ett gav ett kommando som ingen känner till, eller bara början på ett, och är på väg att få veta det. Ändras meddelandet får de det i stället för serverns eget, och utelämnas det får de inget.
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
@@ -1628,10 +1628,14 @@ En spelare, konsolen eller RCON gav ett kommando som ingen känner till, eller b
 
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |
-| `player` | [`handle:player`](README.md#handles) | nej | Spelaren, utelämnad för konsolen och RCON. Valfritt. |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren, utelämnad för alla andra. Valfritt. |
 | `command` | `str` | nej | Kommandot utan `/`. |
 | `message` | `text` | ja | Det de får veta. Valfritt. |
 | `rcon` | `bool` | nej | Om det kom över RCON. Utelämnas annars. Valfritt. |
+| `world` | [`handle:world`](README.md#handles) | nej | Kommandoblockets eller gruvvagnens värld. Utelämnas för alla andra. Valfritt. |
+| `pos` | `block_pos` | nej | Kommandoblocket. Valfritt. |
+| `minecart` | [`handle:entity`](README.md#handles) | nej | Gruvvagnen med ett kommandoblock. Valfritt. |
+| `name` | `str` | nej | Namnet det går under: namnet det har fått, eller `@`. Valfritt. |
 
 ## commands_sent
 
@@ -3023,3 +3027,19 @@ En spelares konfiguration är klar och hen är på väg att gå med. Händelsen 
 | `transferred` | `bool` | nej | Om den kom genom en överföring. |
 | `reason` | `text` | ja | Varför hen avvisas, om den är avbruten. |
 | `waived` | `text` | nej | Varför servern skulle ha avvisat hen om inte ett plugin hade släppt hen förbi den kontrollen vid `player_login`. Valfritt. |
+
+## block_command
+
+Ett kommandoblock, eller en gruvvagn med ett, är på väg att köra sitt kommando. Att avbryta gör att det inte körs, med 0 lyckade körningar. Att ändra `command` kräver `console` och ger `missing_capability` utan det.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 244 | 1.21 | global | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | nej | Världen det är i. |
+| `pos` | `block_pos` | nej | Kommandoblocket. Valfritt. |
+| `minecart` | [`handle:entity`](README.md#handles) | nej | Gruvvagnen med ett kommandoblock. Valfritt. |
+| `name` | `str` | nej | Namnet det går under: namnet det har fått, eller `@`. |
+| `command` | `str` | ja | Kommandot som det är skrivet, med eller utan ett `/` först. |
