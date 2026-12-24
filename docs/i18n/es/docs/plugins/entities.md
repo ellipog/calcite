@@ -171,7 +171,7 @@ pub fn strike(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 
 Una acción es una palabra y un compuesto NBT con lo que necesita, cuyas claves se pueden omitir donde no se diga otra cosa. En él, una entidad es su handle como long, `at` y `to` son listas de tres double, `pos` es un array de tres int y un texto es el NBT de un componente.
 
-Una acción se hace en el momento, después de lo que la llamada ya había puesto en cola para entidades, así que lo siguiente que lea la llamada incluye el resultado. Se queda hecha aunque la llamada falle después, y los plugins no reciben eventos de ella. Con `after` en el compuesto se hace cuando la llamada ha terminado, y entonces los plugins sí los reciben.
+Una acción se hace en el momento, después de lo que la llamada ya había puesto en cola para entidades, así que lo siguiente que lea la llamada incluye el resultado. Se queda hecha aunque la llamada falle después, y los plugins no reciben eventos de ella, salvo que lo que generó dispara `"entity_spawn"` cuando la llamada ha terminado. Si otro plugin maneja `"entity_damage"`, `hurt` también espera a ese momento, para que pueda impedirlo. Con `after` en el compuesto se hace cuando la llamada ha terminado, y entonces los plugins sí los reciben.
 
 En el manejador de un evento, el servidor está en mitad de un paso, así que ahí una acción se hace al terminar el paso y la respuesta es `{later:1b}`. `"server_started"`, `"server_stopping"`, `"restart_handoff"` y `"player_join"` son distintos: ahí las acciones se hacen en el momento. Las acciones de un plugin nativo siempre esperan a que termine su llamada.
 
@@ -181,7 +181,7 @@ Estas son para cualquier entidad:
 | --- | --- | --- |
 | `set` | Cambia sus datos guardados. | `patch`, un compuesto que se combina con ellos, y `remove`, una lista de claves que se quitan antes, así que una clave que está en ambos se reemplaza. Para un jugador, solo lo que el juego guarda aparte de objetos, lugares y habilidades, como `Health`, `Fire`, `Air`, `Tags` y `data`. |
 | `attribute` | Cambia un atributo. | `attribute` y uno de `base`, un double, `reset`, `add`, el ID de un modificador con su `amount` y `operation`, o `remove`, el ID de un modificador. Un modificador añadido con `keep` 0 no se guarda. |
-| `hurt` | Causa daño. Responde `hurt` y `dead`. | `amount`, `type`, un tipo de daño, `by`, el atacante, `direct`, lo que golpeó, como una flecha, y `at`, de dónde vino. `final` es lo que se quita al final, lo proteja lo que lo proteja. |
+| `hurt` | Causa daño. Responde `hurt` y `dead`. | `amount`, `type`, un tipo de daño, `by`, el atacante, `direct`, lo que golpeó, como una flecha, y `at`, de dónde vino. `final` es lo que se quita al final, lo proteja lo que lo proteja. Con `told`, los manejadores de `"entity_damage"` del propio plugin no se ejecutan. |
 | `kill` | La mata. | `type`. |
 | `effect`, `remove_effect` | Da un efecto o quita uno. Responde `changed`. | `id`, `duration` en ticks, `amplifier` y `flags`, como en `entity_add_effect`. `remove_effect` sin `id` los quita todos. |
 | `ride` | La monta en algo o la baja. Devuelve `conflict` donde no puede. | `on`, o nada para bajar. |

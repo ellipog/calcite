@@ -582,7 +582,7 @@ Det som gjorde skadan kan vara borta när en händelse nämner det: en snöboll 
 
 En del av detta frågar mobbar om gång på gång, som en blick, en besvärjelse eller ett slems väg. Då gäller svaret från deras nästa tick.
 
-`"entity_spawn"` utlöses när en entitet kommer in i en värld, innan någon spelare ser den och i tid för att ändra den genom dess handtag. Avbryter du kommer den inte in. En mob som skulle bli en annan förblir då som den är, och föremålet som användes för att placera eller kasta entiteten förbrukas inte. Sätt `spends` till false för att låta spelaren behålla det de kastar. Det som sparats eller genererats med sin chunk eller kommer från en annan dimension utlöser den inte.
+`"entity_spawn"` utlöses när en entitet kommer in i en värld, innan någon spelare ser den och i tid för att ändra den genom dess handtag. Avbryter du kommer den inte in. En mob som skulle bli en annan förblir då som den är, och föremålet som användes för att placera eller kasta entiteten förbrukas inte. Sätt `spends` till false för att låta spelaren behålla det de kastar. Det som sparats eller genererats med sin chunk eller kommer från en annan dimension utlöser den inte. Det som en plugins anrop skapar direkt utlöser den när anropet är slut. Då finns det redan i världen, och avbryter du tas det bort igen.
 
 `"entity_target"`, `"entity_combust"`, `"entity_interact"`, `"entity_tame"`, `"creeper_charge"`, `"vehicle_damage"` och `"hanging_break"` utlöses innan det sker, så allt förblir som det är när du avbryter. Samma sak kan komma igen direkt: en mob som står i eld brinner längre för varje tick, och en som inte får ha ett mål letar efter ett igen. Se till att de här hanterarna är snabba.
 

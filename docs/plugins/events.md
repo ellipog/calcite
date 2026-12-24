@@ -582,7 +582,7 @@ What did the harm may be gone by the time an event names it: a snowball that hit
 
 Mobs ask some of these over and over, such as a stare, a spell or a slime's way. The answer then holds from their next tick on.
 
-`"entity_spawn"` fires as an entity comes into a world, before any player sees it and in time to change it through its handle. Cancelling keeps it out. A mob that was to turn into another stays as it is then, and an item used to place or throw the entity isn't used up. Set `spends` to false to let the player keep what they throw. What's saved or generated with its chunk or comes from another dimension doesn't fire it.
+`"entity_spawn"` fires as an entity comes into a world, before any player sees it and in time to change it through its handle. Cancelling keeps it out. A mob that was to turn into another stays as it is then, and an item used to place or throw the entity isn't used up. Set `spends` to false to let the player keep what they throw. What's saved or generated with its chunk or comes from another dimension doesn't fire it. What a plugin's call spawns at once fires it when the call has ended. It's in the world by then, and cancelling takes it out.
 
 `"entity_target"`, `"entity_combust"`, `"entity_interact"`, `"entity_tame"`, `"creeper_charge"`, `"vehicle_damage"` and `"hanging_break"` fire before the thing happens, so cancelling leaves everything as it is. The same thing can come again right away: a mob standing in fire burns for longer every tick, and one that may not have a target looks for one again. Keep these handlers quick.
 

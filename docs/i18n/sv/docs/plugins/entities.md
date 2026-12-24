@@ -171,7 +171,7 @@ pub fn strike(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 
 En handling är ett ord och ett NBT-compound med det den behöver, vars nycklar kan utelämnas där inget annat sägs. En entitet i det är dess handtag som en long, `at` och `to` är listor med tre double-värden, `pos` är en int-array med tre tal och en text är en komponents NBT.
 
-En handling görs direkt, efter det som anropet redan har köat för entiteter, så att det anropet läser härnäst har med resultatet. Den står kvar om anropet misslyckas senare, och plugins får inga händelser om den. Med `after` i compoundet görs den när anropet är slut, och då får plugins händelser.
+En handling görs direkt, efter det som anropet redan har köat för entiteter, så att det anropet läser härnäst har med resultatet. Den står kvar om anropet misslyckas senare, och plugins får inga händelser om den, förutom att det den skapade utlöser `"entity_spawn"` när anropet är slut. Hanterar en annan plugin `"entity_damage"` väntar även `hurt` till dess, så att den kan stoppa det. Med `after` i compoundet görs den när anropet är slut, och då får plugins händelser.
 
 I en händelses hanterare är servern mitt i ett steg, så där görs en handling när steget är slut och svaret är `{later:1b}`. `"server_started"`, `"server_stopping"`, `"restart_handoff"` och `"player_join"` är undantag: där görs handlingar direkt. En native-plugins handlingar väntar alltid tills dess anrop är slut.
 
@@ -181,7 +181,7 @@ De här är för alla entiteter:
 | --- | --- | --- |
 | `set` | Ändrar dess sparade data. | `patch`, ett compound som slås ihop med dem, och `remove`, en lista över nycklar som tas bort först, så en nyckel i båda byts ut. För en spelare bara det spelet sparar utöver föremål, platser och förmågor, som `Health`, `Fire`, `Air`, `Tags` och `data`. |
 | `attribute` | Ändrar ett attribut. | `attribute` och en av `base`, ett double-värde, `reset`, `add`, en modifierares id med `amount` och `operation`, eller `remove`, en modifierares id. En modifierare som läggs till med `keep` 0 sparas inte. |
-| `hurt` | Tilldelar skada. Svarar med `hurt` och `dead`. | `amount`, `type`, en skadetyp, `by`, angriparen, `direct`, det som träffade, som en pil, och `at`, var det kom ifrån. `final` är det som dras av till slut, vad som än skyddar. |
+| `hurt` | Tilldelar skada. Svarar med `hurt` och `dead`. | `amount`, `type`, en skadetyp, `by`, angriparen, `direct`, det som träffade, som en pil, och `at`, var det kom ifrån. `final` är det som dras av till slut, vad som än skyddar. Med `told` körs inte pluginens egna hanterare av `"entity_damage"`. |
 | `kill` | Dödar den. | `type`. |
 | `effect`, `remove_effect` | Ger en mobbeffekt eller tar bort en. Svarar med `changed`. | `id`, `duration` i tickar, `amplifier` och `flags`, som i `entity_add_effect`. `remove_effect` utan `id` tar bort alla. |
 | `ride` | Sätter den på något eller får av den. Returnerar `conflict` där det inte går. | `on`, eller inget för att kliva av. |

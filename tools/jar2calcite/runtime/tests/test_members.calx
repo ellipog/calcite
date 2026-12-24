@@ -1,15 +1,17 @@
 // What few plugins ask of an entity: which way a painting faces, where somebody came from, whom a warden
 // is angry at, leads, stews, what's in the way and how far a client is with a resource pack.
 import code.{start}
+import jrt.arrivals
 import jrt.base.{NULL, Ref, Thrown}
 import jrt.bodies.{uuid_tag}
 import jrt.bounds.{new_box}
 import jrt.chat.{Hover}
-import jrt.classes.{BLOCK_FACE, COLOR, CRAFT_ART, ILLEGAL_ARGUMENT_EXCEPTION, PARTICLE}
+import jrt.classes.{BLOCK_FACE, COLOR, CRAFT_ART, FIREWORK, ILLEGAL_ARGUMENT_EXCEPTION, LARGE_FIREBALL, PARTICLE, TNTPRIMED, ZOMBIE}
 import jrt.colors.{dye_ref, new_color, rgb_of}
 import jrt.component.{new_key, style_of}
+import jrt.entities
 import jrt.entities.{get_entity_id, uuid_of, value}
-import jrt.entity_host.{put_entity}
+import jrt.entity_host.{put_entity, saved}
 import jrt.hovers
 import jrt.entity_parts
 import jrt.entries.{entry_key, entry_or_new}
@@ -23,9 +25,8 @@ import jrt.kind_facts
 import jrt.kind_more
 import jrt.leads
 import jrt.living
-import jrt.locations.{new_location}
+import jrt.locations.{new_location, spot}
 import jrt.object.{text_of}
-import jrt.origins
 import jrt.outside.{Place}
 import jrt.player_items
 import jrt.player_more
@@ -38,12 +39,16 @@ import jrt.stews
 import jrt.vm.{MESSAGE, Vm}
 import jrt.wardens
 import jrt.waypoints
+import jrt.world_entities
 import jrt.worlds.{location_block, world_ref}
 import std.nbt.{Tag, parse_snbt}
 
 fn main() {
     hangings()
     came_from()
+    made_here()
+    on_its_way()
+    flying()
     angry()
     led()
     kinds()
@@ -137,26 +142,79 @@ fn hangings() {
 fn came(vm: mut Vm, this: Ref, why: str) {
     let number = get_entity_id(mut vm, this)!
     let Tag.Compound(fields) = parse_snbt("\{entity:{number},why:\"{why}\",world:1,at:[1.5d,70.0d,-3.0d]\}")! else panic("no fields")
-    origins.came(mut vm, Happening { fields: fields })
+    arrivals.came(mut vm, Happening { fields: fields })
 }
 
 fn came_from() {
     var vm = server()
     let zombie = put(mut vm, "zombie", "\{\}")
-    let before = origins.origin(mut vm, zombie)!
-    let usual = origins.spawn_reason(mut vm, zombie)!
+    let before = arrivals.origin(mut vm, zombie)!
+    let usual = arrivals.spawn_reason(mut vm, zombie)!
     same("{named(vm, usual)} {before == NULL}", "NATURAL true")
     came(mut vm, zombie, "spawner")
-    let reason = origins.spawn_reason(mut vm, zombie)!
-    let at = origins.origin(mut vm, zombie)!
-    same("{named(vm, reason)} {origins.is_from_spawner(mut vm, zombie)!} {vm.peek_d(at, 0)} {vm.peek_d(at, 1)} {vm.peek_d(at, 2)}", "SPAWNER true 1.5 70.0 -3.0")
+    let reason = arrivals.spawn_reason(mut vm, zombie)!
+    let at = arrivals.origin(mut vm, zombie)!
+    same("{named(vm, reason)} {arrivals.is_from_spawner(mut vm, zombie)!} {vm.peek_d(at, 0)} {vm.peek_d(at, 1)} {vm.peek_d(at, 2)}", "SPAWNER true 1.5 70.0 -3.0")
     // It turns into another, and is still where it first was.
     came(mut vm, zombie, "drowned")
-    let still = origins.spawn_reason(mut vm, zombie)!
+    let still = arrivals.spawn_reason(mut vm, zombie)!
     same(named(vm, still), "SPAWNER")
     let item = put(mut vm, "item", "\{\}")
-    let other = origins.spawn_reason(mut vm, item)!
+    let other = arrivals.spawn_reason(mut vm, item)!
     same(named(vm, other), "DEFAULT")
+}
+
+// One the plugin made itself, before the server tells of it and after.
+fn made_here() {
+    var vm = server()
+    let world = world_ref(mut vm, "minecraft:overworld")
+    let at = new_location(mut vm, world, (3.5, 70.0, 4.5), 0.0, 0.0)
+    let class = vm.class_object(ZOMBIE)
+    let zombie = world_entities.spawn_class(mut vm, world, at, class)!
+    for is_told in [false, true] {
+        if is_told {
+            came(mut vm, zombie, "custom")
+            let who = uuid_of(vm, zombie)!
+            assert(world_entities.told_already(mut vm, who) and not world_entities.told_already(mut vm, who), "once")
+        }
+        let reason = arrivals.spawn_reason(mut vm, zombie)!
+        let from = arrivals.origin(mut vm, zombie)!
+        same("{named(vm, reason)} {vm.peek_d(from, 0)} {vm.peek_d(from, 1)} {vm.peek_d(from, 2)}", "CUSTOM 3.5 70.0 4.5")
+        assert(entities.is_valid(mut vm, zombie)!, "it's there")
+    }
+}
+
+// What's told of as it comes isn't in the world yet.
+fn on_its_way() {
+    var vm = server()
+    let cow = put(mut vm, "cow", "\{\}")
+    came(mut vm, cow, "breeding")
+    vm.host.coming = some(uuid_of(vm, cow)!)
+    let reason = arrivals.spawn_reason(mut vm, cow)!
+    same("{named(vm, reason)} {arrivals.origin(mut vm, cow)! == NULL} {entities.is_valid(mut vm, cow)!} {entities.is_in_world(mut vm, cow)!}", "BREEDING true false false")
+    vm.host.coming = none
+    assert(arrivals.origin(mut vm, cow)! != NULL and entities.is_valid(mut vm, cow)!, "it came")
+}
+
+// What flies begins with a way to go.
+fn flying() {
+    var vm = server()
+    let world = world_ref(mut vm, "minecraft:overworld")
+    let at = new_location(mut vm, world, (3.5, 70.0, 4.5), 90.0, 0.0)
+    for (class, up) in [(LARGE_FIREBALL, 0.0), (TNTPRIMED, 0.2), (FIREWORK, 0.05)] {
+        let named_class = vm.class_object(class)
+        let one = world_entities.spawn_class(mut vm, world, at, named_class)!
+        let (x, y, z) = spot(vm, entities.get_velocity(mut vm, one)!)!
+        assert((y - up).abs() < 1.0e-6, "{class}: {x} {y} {z}")
+        if class == LARGE_FIREBALL { assert((x + 1.0).abs() < 1.0e-6 and z.abs() < 1.0e-6, "along: {x} {z}") }
+        if class == TNTPRIMED { assert(((x * x + z * z).sqrt() - 0.02).abs() < 1.0e-6, "a little aside: {x} {z}") }
+        if class == FIREWORK { assert(int_in(vm, one, "LifeTime") >= 20, "it flies for a while") }
+    }
+}
+
+fn int_in(vm: Vm, this: Ref, key: str) -> i64 {
+    let who = uuid_of(vm, this)!
+    return (saved(vm.host, who, String(key)) ?? Tag.End).as_int() ?? 0
 }
 
 fn level(vm: mut Vm, warden: Ref, cow: Ref) -> String {

@@ -12153,7 +12153,6 @@ pub struct Network {
     // The players that plugins heard get off what they rode before they did, `entity_mount`, each with it.
     left_told: List<(i32, i32)> = List<(i32, i32)>()
     // Whether a plugin that deals the hurt that's going on told its listeners of it itself (CAL-2835).
-    hurt_told: bool = false
     // Whether a plugin called off the explosion that was made last, `explosion` (CAL-2835).
     blast_off: bool = false
     // How long the pass such a call makes may wait, and whose call it is.
@@ -41870,9 +41869,32 @@ impl Network {
     // that's one test of a bit; the host is asked only where one did, as it may be disabled now.
     fn plugins_listen(self, event: u32) -> bool {
         // The host is in the middle of a call (CAL-2839).
-        if self.loading_for_plugin or not self.hooks.has(event) { return false }
+        return not self.loading_for_plugin and self.subscribed(event)
+    }
+
+    // The same in the middle of a call too.
+    fn subscribed(self, event: u32) -> bool {
+        if not self.hooks.has(event) { return false }
         let d = self.driver.value else return false
         return d.host.listens(event)
+    }
+
+    // Whether a plugin besides `owner` subscribes to `event`, in the middle of its call too.
+    fn others_listen(self, event: u32, owner: String) -> bool {
+        if not self.hooks.has(event) { return false }
+        let d = self.driver.value else return false
+        return d.host.others_listen(event, owner)
+    }
+
+    // The next `event` is for the plugins besides `owner`, which has told its own listeners of it.
+    fn unheard_by(mut self, event: u32, owner: String) {
+        let at = self.plugin_at(owner) else return
+        if let d = mut self.driver.value { d.host.unheard = some((event, at)) }
+    }
+
+    // The next event is for all of them again, where what was to come of `unheard_by` didn't.
+    fn heard_by_all(mut self) {
+        if let d = mut self.driver.value { d.host.unheard = none }
     }
 
     fn chunk_event_frame(mut self, dim: usize) -> ChunkEventFrame {
@@ -46341,6 +46363,13 @@ impl Network {
             self.spawned([spawn.copy()])
             self.plugin_spawns = false
             self.levels[d].end_cause(was)
+            // In the middle of a call nobody can hear of it. They do once that's over.
+            if self.loading_for_plugin and self.subscribed(EVENT_ENTITY_SPAWN) {
+                var told = order.copy()
+                told.target = mob_handle(spawn.id)
+                told.action = EntityAction.Spawned
+                self.levels[d].queue.push(LevelEntry.Entity(told))
+            }
             return
         }
         if order.player != 0 {
@@ -46432,15 +46461,9 @@ impl Network {
                 }
                 self.levels[dest].end_cause(was)
             },
-            EntityAction.Remove => {
-                let was = self.levels[d].begin_cause(ChangeCause { kind: CAUSE_PLUGIN, plugin: order.plugin.copy() })
-                self.leaves_as(d, "plugin")
-                let held = self.take_entities(d)
-                let all = self.gone_now(held, d, id)
-                self.put_entities(d, all)
-                self.leaves_as(d, "")
-                self.levels[d].end_cause(was)
-                self.show_outside_tick(d)
+            EntityAction.Remove => self.plugin_removes(d, id, order.plugin),
+            EntityAction.Spawned => {
+                if not self.spawn_told(d, id) { self.plugin_removes(d, id, order.plugin) }
             },
             EntityAction.Modify(MobOrder.Velocity(x, y, z)) => {
                 if let cx_eb = mut self.entities[d] {
@@ -46710,12 +46733,16 @@ impl Network {
                 let dealer = self.handled_in(m, "direct") ?? causer
                 var dmg = Damage { kind: kind }
                 if m.contains("final") { dmg.fixed = some(float_field(m, "final", 0.0f32).max(0.0f32)) }
-                // Its plugin told its listeners of the hurt itself, but not of what comes of it.
+                // Its plugin told its own listeners of the hurt itself, but not of what comes of it, and
+                // in the middle of its call nobody else can hear.
                 let was_heard = self.levels[d].hears
-                self.hurt_told = m.contains("told")
-                if self.hurt_told { self.levels[d].hears = was_heard & ~HEARS_DAMAGE }
+                if self.loading_for_plugin {
+                    self.levels[d].hears = was_heard & ~HEARS_DAMAGE
+                } else if m.contains("told") {
+                    self.unheard_by(EVENT_ENTITY_DAMAGE, plugin)
+                }
                 let hurt = self.damage_dealt(d, picked, float_field(m, "amount", 0.0f32), dmg, dealer, causer ?? dealer, point_field(m, "at"))
-                self.hurt_told = false
+                self.heard_by_all()
                 self.levels[d].hears = was_heard
                 var out = JavaHashMap<String, Tag>()
                 out.insert(String("hurt"), Tag.Byte(if hurt { 1 } else { 0 }))
@@ -48298,6 +48325,10 @@ impl Network {
     // What a plugin's call reads of the world as it is.
     fn plugin_look(mut self, entity: u64, what: String, with: Tag) -> LiveAnswer {
         if what == "get_heard" {
+            if let Tag.Str(owner) = with {
+                // Whether any but the plugin `owner` listens to hurts, so one of its own waits.
+                return LiveAnswer.Done(Tag.Byte(if self.others_listen(EVENT_ENTITY_DAMAGE, owner) { 1 } else { 0 }))
+            }
             // Whether plugins listen to what an explosion does, so one of a plugin's waits.
             let is_heard = self.hooks.has(EVENT_EXPLOSION) or self.hooks.has(EVENT_EXPLOSION_BLOCKS) or self.hooks.has(EVENT_ENTITY_DAMAGE)
             return LiveAnswer.Done(Tag.Byte(if is_heard { 1 } else { 0 }))
@@ -99513,7 +99544,7 @@ impl Network {
 
     // Whether plugins are asked before what's added now comes into its level (CAL-2835, D2585): not of
     // what was saved or generated with its chunk or its player, nor of what comes from another
-    // dimension, and not in the middle of a plugin's call.
+    // dimension, and not in the middle of a plugin's call, whose own `spawn_told` tells once it ended.
     fn asks_of_spawn(self) -> bool {
         if self.arriving or self.spawns_hushed or self.dry != none { return false }
         return self.plugins_listen(EVENT_ENTITY_SPAWN) or self.shot_asked != none or self.cast_asked != none
@@ -99591,6 +99622,42 @@ impl Network {
         }
         self.put_entities(d, es)
         return left
+    }
+
+    // What the entity `id` of the level `d` is and where, or none where it has gone.
+    fn kind_at(self, d: usize, id: i32) -> (String, f64, f64, f64)? {
+        let held = self.entities[d] else return none
+        let es = held.value else return none
+        let p = es.list.picking(id) else return none
+        let (x, y, z) = es.list.place(id) else return none
+        return some((p.kind.copy(), x, y, z))
+    }
+
+    // `entity_spawn` of the entity `id`, which a plugin's call that's over now spawned: it's there
+    // already, as the call went on with it. Whether the plugins let it be (CAL-2835).
+    fn spawn_told(mut self, d: usize, id: i32) -> bool {
+        let (kind, x, y, z) = self.kind_at(d, id) else return true
+        var fields = JavaHashMap<String, Tag>()
+        fields.insert(String("entity"), Tag.Long(i64.wrap(mob_handle(id))))
+        fields.insert(String("reason"), Tag.Int(i32.wrap(spawn_reason("custom"))))
+        fields.insert(String("why"), Tag.Str(String("custom")))
+        fields.insert(String("kind"), Tag.Str(kind))
+        fields.insert(String("world"), Tag.Long(i64.wrap(self.plugin_world_handle(d))))
+        fields.insert(String("at"), Tag.List([Tag.Double(x), Tag.Double(y), Tag.Double(z)]))
+        let (cx, cz) = (mth_floor(x), mth_floor(z))
+        return not self.located_region_event(d, EVENT_ENTITY_SPAWN, fields, cx, cz, none, 0, [(cx >> 4, cz >> 4)]).cancelled
+    }
+
+    // Takes the entity `id` out as the plugin `owner` asks.
+    fn plugin_removes(mut self, d: usize, id: i32, owner: String) {
+        let was = self.levels[d].begin_cause(ChangeCause { kind: CAUSE_PLUGIN, plugin: owner.copy() })
+        self.leaves_as(d, "plugin")
+        let held = self.take_entities(d)
+        let all = self.gone_now(held, d, id)
+        self.put_entities(d, all)
+        self.leaves_as(d, "")
+        self.levels[d].end_cause(was)
+        self.show_outside_tick(d)
     }
 
     // The player `con` is about to put `held` down as an entity, from the hand `hand` on the block at `at`,
@@ -161720,7 +161787,7 @@ impl Network {
         // `Player.hurtServer`: what's on their shoulders let off (CAL-201), made again with the
         // living facts this hurt has lent (CAL-745); where plugins hear of the hit only once they
         // have, as one they cancel never came (CAL-2822).
-        let asks = self.dry == none and not self.hurt_told and self.plugins_listen(EVENT_ENTITY_DAMAGE)
+        let asks = self.dry == none and self.plugins_listen(EVENT_ENTITY_DAMAGE)
         if not asks {
             self.shoulders_off_lent(mut con, lf)
         }

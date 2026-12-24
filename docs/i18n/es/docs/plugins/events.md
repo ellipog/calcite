@@ -582,7 +582,7 @@ Lo que hizo el daño puede no estar ya cuando un evento lo nombra: una bola de n
 
 Las criaturas preguntan algunas de estas cosas una y otra vez, como una mirada, un hechizo o el camino de un slime. Entonces la respuesta cuenta a partir de su tick siguiente.
 
-`"entity_spawn"` se dispara cuando una entidad llega a un mundo, antes de que la vea ningún jugador y a tiempo de cambiarla mediante su identificador. Cancelarlo la deja fuera. En ese caso, una criatura que iba a convertirse en otra se queda como está, y el objeto usado para colocar o lanzar la entidad no se gasta. Pon `spends` en false para que el jugador conserve lo que lanza. Lo que se guarda o se genera con su chunk o viene de otra dimensión no lo dispara.
+`"entity_spawn"` se dispara cuando una entidad llega a un mundo, antes de que la vea ningún jugador y a tiempo de cambiarla mediante su identificador. Cancelarlo la deja fuera. En ese caso, una criatura que iba a convertirse en otra se queda como está, y el objeto usado para colocar o lanzar la entidad no se gasta. Pon `spends` en false para que el jugador conserve lo que lanza. Lo que se guarda o se genera con su chunk o viene de otra dimensión no lo dispara. Lo que la llamada de un plugin genera en el momento lo dispara cuando la llamada ha terminado. Entonces ya está en el mundo, y cancelarlo lo saca de él.
 
 `"entity_target"`, `"entity_combust"`, `"entity_interact"`, `"entity_tame"`, `"creeper_charge"`, `"vehicle_damage"` y `"hanging_break"` se disparan antes de que ocurra, así que cancelarlos lo deja todo como está. Lo mismo puede volver enseguida: una criatura que está en el fuego arde más tiempo en cada tick, y una que no puede tener un objetivo vuelve a buscar otro. Haz que estos manejadores sean rápidos.
 
