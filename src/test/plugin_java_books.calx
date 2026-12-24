@@ -1,0 +1,112 @@
+/// Books for a converted plugin on a live server (CAL-2835): one a player writes in, one they sign, and one
+/// they take from a lectern. The plugin sees each before it happens, changes one and refuses others.
+module test.plugin_java_books
+
+import protocol.play.{ServerboundContainerButtonClick, ServerboundContainerClose, ServerboundEditBook, ServerboundUseItemOn}
+import protocol.state.{State}
+import std.fs.{make_dir_all, remove_dir_all, temp_dir, write}
+import std.path.{join}
+import test.support.hostile.{answer_fast, packet}
+import test.support.java_lines.{plugin_jar}
+import test.support.java_server.{Server, convert}
+import test.support.plugin_compiler.{has_wasm_ld, test_calx}
+import world.pos.{BlockPos}
+
+const PLUGIN: str = #"
+on PlayerEditBookEvent
+  BookMeta meta = e.getNewBookMeta()
+  log "edits", e.getSlot(), e.isSigning(), e.getPreviousBookMeta().getPageCount(), meta.getPage(1)
+  if meta.getPage(1).equals("secret")
+    e.setCancelled(true)
+  end
+  if meta.getPage(1).equals("change")
+    meta.setPage(1, "changed")
+    e.setNewBookMeta(meta)
+  end
+on PlayerTakeLecternBookEvent
+  log "takes", e.getPlayer().getName(), e.getBook().getType(), e.getLectern().getType()
+  if e.getBook().getType().equals(Material.WRITABLE_BOOK)
+    e.setCancelled(true)
+  end
+"#
+
+/// The plugin logged exactly these lines since.
+fn logged(s: mut Server, want: List<str>, what: str) {
+    s.rig.tick_n(3)
+    s.listen()
+    assert(s.faults.is_empty(), "{what}: faults: {s.faults}")
+    let got = s.log.map(|l| l.trim_prefix("[books] ").copy())
+    assert(got == want.map(|w| String(w)), "{what}: {got}")
+    s.log.clear()
+}
+
+/// Ann's client says what's in the book in her hand now, and what she calls it if she signs it.
+fn writes(s: mut Server, at: usize, page: str, title: String? = none) {
+    s.rig.send(at, packet(ServerboundEditBook { slot: 0, pages: [String(page)], title: title.copy() }, State.Play))
+}
+
+/// What she holds, as the game shows it.
+fn held(s: mut Server) -> String {
+    return answer_fast(mut s.rig, "data get entity Ann SelectedItem")
+}
+
+pub fn main() {
+    let calx = test_calx() ?? String()
+    if calx.is_empty() or not has_wasm_ld() {
+        println("ok")
+        return
+    }
+    let dir = temp_dir()!
+    let plugins = join(dir.copy(), "plugins")
+    make_dir_all(plugins)!
+    let jar = join(dir.copy(), "Books.jar")
+    write(jar, plugin_jar("Books", PLUGIN))!
+    let told = convert(calx, [jar], join(plugins, "books.calcite"))
+    assert(not told.contains("aren't there") and not told.contains("never tells it"), told)
+    var s = Server.start(dir.copy())
+    let ann = s.join("Ann")
+    for line in ["gamemode survival Ann", "fill -3 99 -3 3 99 3 stone", "fill -3 100 -3 3 104 3 air", "tp Ann 0.5 100 0.5 -90 0", "item replace entity Ann hotbar.0 with writable_book"] {
+        s.rig.console(line)
+    }
+    s.rig.tick_n(2)
+    s.rig.accept_pending(ann)
+    s.rig.tick_n(2)
+    s.listen()
+    s.log.clear()
+
+    writes(mut s, ann, "hello")
+    logged(mut s, ["edits 0 false 0 hello"], "a page")
+    assert(held(mut s).contains("hello"), "it's in the book: {held(mut s)}")
+    writes(mut s, ann, "secret")
+    logged(mut s, ["edits 0 false 1 secret"], "one it refuses")
+    assert(held(mut s).contains("hello") and not held(mut s).contains("secret"), "the book is as it was: {held(mut s)}")
+    writes(mut s, ann, "change")
+    logged(mut s, ["edits 0 false 1 change"], "one it changes")
+    assert(held(mut s).contains("changed"), "what the plugin made of it: {held(mut s)}")
+    writes(mut s, ann, "the end", title: some("Tale"))
+    logged(mut s, ["edits 0 true 1 the end"], "signing it")
+    assert(held(mut s).contains("minecraft:written_book") and held(mut s).contains("Tale") and held(mut s).contains("the end"), "it's signed: {held(mut s)}")
+
+    for (book, stays) in [("written_book", false), ("writable_book", true)] {
+        _ = answer_fast(mut s.rig, "clear Ann")
+        _ = answer_fast(mut s.rig, "setblock 2 101 0 air")
+        _ = answer_fast(mut s.rig, "setblock 2 101 0 lectern[facing=west,has_book=true]\{Book:\{id:\"minecraft:{book}\",count:1\}\}")
+        s.rig.tick_n(2)
+        s.rig.send(ann, packet(ServerboundUseItemOn { hand: 0, pos: BlockPos { x: 2, y: 101, z: 0 }, direction: 4, cursor_x: 0.0f32, cursor_y: 0.5f32, cursor_z: 0.5f32, inside: false, border: false, sequence: 1 }, State.Play))
+        s.rig.tick_n(2)
+        s.listen()
+        s.log.clear()
+        let window = s.rig.clients[ann].container
+        s.rig.send(ann, packet(ServerboundContainerButtonClick { container_id: window, button_id: 3 }, State.Play))
+        logged(mut s, [if stays { "takes Ann WRITABLE_BOOK LECTERN" } else { "takes Ann WRITTEN_BOOK LECTERN" }], book)
+        let there = answer_fast(mut s.rig, "execute if block 2 101 0 lectern[has_book=true]")
+        let hers = answer_fast(mut s.rig, "clear Ann {book} 0")
+        assert(there.contains("passed") == stays and hers.contains("Found 1 matching") != stays, "{book}: {there} {hers}")
+        s.rig.send(ann, packet(ServerboundContainerClose { container_id: window }, State.Play))
+        s.rig.tick_n(2)
+    }
+    s.stop()
+    assert(s.faults.is_empty(), "faults: {s.faults}")
+    remove_dir_all(dir)!
+    println("ok")
+}

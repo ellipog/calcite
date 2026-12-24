@@ -374,7 +374,7 @@ Resultat: [`handle:entity`](README.md#handles). Entiteten.
 
 ## entity_body
 
-Vad en entitet är just nu som inte står i dess sparade data, även en spelare, som en NBT-compound: `number`, ID:t i paketen; `box`, kollisionsboxen som sex decimaltal; `eyes`, hur högt ögonen sitter; `pose`; `vehicle` och `passengers`, med UUID; `flags`, en lista över det som stämmer av `water`, `lava`, `rain`, `snow`, `bubbles`, `gliding`, `swimming`, `sneaking`, `sprinting`, `glowing`, `invisible`, `climbing` och `blocking`; `ticks`, hur länge den har levt; och, när den har dem, `target`, `killer`, `hand` och `using` för föremålet den använder, `ready`, hur laddat nästa slag är, och `last_damage`.
+Vad en entitet är just nu som inte står i dess sparade data, även en spelare, som en NBT-compound: `number`, ID:t i paketen; `box`, kollisionsboxen som sex decimaltal; `eyes`, hur högt ögonen sitter; `pose`; `vehicle` och `passengers`, med UUID; `flags`, en lista över det som stämmer av `water`, `lava`, `rain`, `snow`, `bubbles`, `gliding`, `swimming`, `sneaking`, `sprinting`, `glowing`, `invisible`, `climbing` och `blocking`; `ticks`, hur länge den har levt; och, när den har dem, `target`, `killer`, `hand` och `using` för föremålet den använder, och `last_damage`. Guiden om entiteter har alla nycklar.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -429,7 +429,7 @@ Resultat: [`layouts:EntitySnapshot`](types.md#entitysnapshot). En ögonblicksbil
 
 ## entity_act
 
-Gör något med en entitet, även en spelare, direkt, så att nästa anrop läser vad som kom av det. Det anropet har köat för entiteter före detta görs först. Det står kvar även om anropet misslyckas efteråt och utlöser inga händelser hos plugins: den som anropar vet vad den gjorde. När en händelse hanteras är servern mitt i ett steg, så där görs det när steget är klart, och svaret är `{later: 1b}`. En handling vars namn börjar på `get_` tittar bara, så den svarar där också. Guiden om entiteter listar vad som kan göras.
+Gör något med en entitet, även en spelare, direkt, så att nästa anrop läser vad som kom av det. Det anropet har köat för entiteter före detta görs först. Det står kvar även om anropet misslyckas efteråt och utlöser inga händelser hos plugins: den som anropar vet vad den gjorde. När en händelse hanteras är servern mitt i ett steg, så där görs det när steget är klart, och svaret är `{later: 1b}`. Det en native plugin ber om väntar alltid så. En handling vars namn börjar på `get_` tittar bara, så den svarar i en hanterare också, men ger en native plugin `wrong_phase`. Guiden om entiteter listar vad som kan göras.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -449,7 +449,7 @@ Resultat: `bytes`. Vad som kom av det, som en NBT-compound, eller ingenting.
 
 ## world_act
 
-Gör något i en värld direkt, som `entity_act` gör med en entitet: `explode`, och `get_ray`, som bara tittar. Guiden om entiteter säger vad var och en behöver.
+Gör något i en värld direkt, som `entity_act` gör med en entitet: `explode`, och `get_ray`, `get_near` och `get_saved`, som bara tittar. Guiden om entiteter säger vad var och en behöver.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |

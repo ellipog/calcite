@@ -374,7 +374,7 @@ int32_t calcite_v1_entity_by_uuid(uint64_t ctx, const uint8_t* uuid_ptr, size_t 
 
 ## entity_body
 
-以 NBT compound 返回实体当前的状态中没有写在存档数据里的部分，玩家也可以。`number` 是数据包里的 ID；`box` 是碰撞箱，六个小数；`eyes` 是眼睛的高度；`pose` 是姿势；`vehicle` 和 `passengers` 是 UUID；`flags` 列出 `water`、`lava`、`rain`、`snow`、`bubbles`、`gliding`、`swimming`、`sneaking`、`sprinting`、`glowing`、`invisible`、`climbing` 和 `blocking` 中成立的几项；`ticks` 是已经存活多久。如果有，还包括 `target`、`killer`、正在使用的物品的 `hand` 和 `using`、下一次攻击蓄力多少的 `ready`，以及 `last_damage`。
+以 NBT compound 返回实体当前的状态中没有写在存档数据里的部分，玩家也可以。`number` 是数据包里的 ID；`box` 是碰撞箱，六个小数；`eyes` 是眼睛的高度；`pose` 是姿势；`vehicle` 和 `passengers` 是 UUID；`flags` 列出 `water`、`lava`、`rain`、`snow`、`bubbles`、`gliding`、`swimming`、`sneaking`、`sprinting`、`glowing`、`invisible`、`climbing` 和 `blocking` 中成立的几项；`ticks` 是已经存活多久。如果有，还包括 `target`、`killer`、正在使用的物品的 `hand` 和 `using`，以及 `last_damage`。所有键见实体指南。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -429,7 +429,7 @@ int32_t calcite_v1_world_entities(uint64_t ctx, uint64_t world, uint8_t* out_ptr
 
 ## entity_act
 
-立即对实体做某件事，玩家也可以，这样下一次调用就能读到结果。本次调用之前为实体排队的更改会先完成。即使调用随后失败，结果也会保留，而且不会触发插件的事件：调用者知道自己做了什么。处理事件时服务器正处在某个步骤中间，所以会等该步骤结束后再做，返回值为 `{later: 1b}`。名称以 `get_` 开头的操作只查看，因此在那里也会给出结果。能做的事列在实体指南中。
+立即对实体做某件事，玩家也可以，这样下一次调用就能读到结果。本次调用之前为实体排队的更改会先完成。即使调用随后失败，结果也会保留，而且不会触发插件的事件：调用者知道自己做了什么。处理事件时服务器正处在某个步骤中间，所以会等该步骤结束后再做，返回值为 `{later: 1b}`。原生插件的操作总是这样等待。名称以 `get_` 开头的操作只查看，因此在处理函数中也会给出结果，但对原生插件返回 `wrong_phase`。能做的事列在实体指南中。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -449,7 +449,7 @@ int32_t calcite_v1_entity_act(uint64_t ctx, uint64_t entity, const uint8_t* act_
 
 ## world_act
 
-立即在世界中做某件事，就像 `entity_act` 对实体那样：`explode`，以及只查看的 `get_ray`。各自需要什么见实体指南。
+立即在世界中做某件事，就像 `entity_act` 对实体那样：`explode`，以及只查看的 `get_ray`、`get_near` 和 `get_saved`。各自需要什么见实体指南。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |

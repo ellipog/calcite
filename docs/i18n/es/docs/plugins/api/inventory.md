@@ -292,7 +292,7 @@ int32_t calcite_v1_menu_info(uint64_t ctx, uint64_t player, uint8_t* out_ptr, si
 | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | El jugador. |
 
-Resultado: `bytes`. Un compuesto NBT: `number`, otro en cada apertura, `menu`, el ID del tipo de menú, `inventory` para el suyo propio o `mount` para el de un animal, `size`, las ranuras por encima de las suyas, `slots`, todas, y `title`. Las que tenga: `container`, el del propio plugin, `world` y `pos` de su bloque, `entity`, `of`, el ID del bloque o del tipo de entidad, `name`, lo escrito en un yunque, y `offers`, lo que vende un comerciante.
+Resultado: `bytes`. Un compuesto NBT: `number`, otro en cada apertura, `id`, el ID de contenedor que llevan los paquetes, 0 para el suyo propio, `menu`, el ID del tipo de menú, `inventory` para el suyo propio o `mount` para el de un animal, `size`, las ranuras por encima de las suyas, `slots`, todas, y `title`. Las que tenga: `container`, el del propio plugin, `world` y `pos` de su bloque, `entity`, `of`, el ID del bloque o del tipo de entidad, `name`, lo escrito en un yunque, y `offers`, lo que vende un comerciante.
 
 ## inventory_find
 

@@ -758,6 +758,9 @@ Un reinicio en caliente traspasó un jugador a este proceso. Este evento sustitu
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | no | El jugador. |
 | `how` | [`enum:Adoption`](types.md#adoption) | no | Cómo se realizó el traspaso. |
+| `connection` | [`handle:connection`](README.md#handles) | no | La conexión. |
+| `address` | `str` | no | La dirección del cliente, o la que reenvió el proxy. |
+| `transferred` | `bool` | no | Si la conexión se inició por una transferencia. |
 
 ## player_move
 
@@ -1553,6 +1556,14 @@ El paso de un jugador está a punto de hundir una placa de presión, pisotear ti
 | `player` | [`handle:player`](README.md#handles) | no | El jugador. |
 | `pos` | `block_pos` | no | El bloque. |
 
+## restart_handoff
+
+Un reinicio en caliente está a punto de guardar el mundo y entregar sus jugadores al proceso nuevo. `on_unload` llega después del manejador del último plugin. Lo que cambia un manejador se guarda y pasa al proceso nuevo. Los manejadores se ejecutan desde el último plugin cargado hasta el primero. Si el reinicio falla, este proceso continúa y un plugin que tiene `whole_world` recibe `on_reload` con su propia versión.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 112 | 1.21 | global | no | `core` |
+
 ## menu_drag
 
 Un jugador soltó tras arrastrar una pila por las ranuras de un menú, antes de que se ponga en ellas. También cuenta con una sola ranura.
@@ -1965,3 +1976,153 @@ El agua o la lava está a punto de fluir de un bloque al siguiente.
 | `source` | `str` | no | El tipo de la entidad que lo causa, como `minecraft:player`, o vacío si no la hay. |
 | `actor` | `nbt` | no | Quien lo causa, como compuesto con el `uuid` en cuatro enteros. Opcional. |
 | `from` | `block_pos` | no | El bloque del que viene, si lo hay. Opcional. |
+
+## structure_grow
+
+Algo está a punto de crecer en muchos bloques a la vez: un árbol, una seta o un hongo gigante, o lo que hace la harina de hueso. Ninguno está ahí todavía.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 157 | 1.21 | region | sí | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | no | El mundo. |
+| `pos` | `block_pos` | no | El bloque que crece. |
+| `feature` | `str` | no | La feature que es, como `minecraft:fancy_oak`, o vacío si no es ninguna. |
+| `meal` | `bool` | no | Si lo hace la harina de hueso. |
+| `states` | `nbt` | sí | `blocks`, cuatro enteros por cada bloque que cambia: su x, y y z y el ID de estado de bloque en ejecución que pasa a tener. Lo que un manejador quita se queda como está. |
+| `source` | `str` | no | El tipo de la entidad que lo causa, como `minecraft:player`, o vacío si no la hay. |
+| `actor` | `nbt` | no | Quien lo causa, como compuesto con el `uuid` en cuatro enteros. Opcional. |
+
+## block_dispense
+
+Un dispensador o un soltador está a punto de hacer algo con un objeto. Cancelarlo deja el objeto dentro. Lo que un soltador mueve a un contenedor dispara `item_move` en su lugar.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 158 | 1.21 | region | sí | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | no | El mundo. |
+| `pos` | `block_pos` | no | El dispensador o soltador. |
+| `item` | `item` | sí | Uno del objeto que sacó. Si se pone otro, se dispensa ese en su lugar y se gasta uno del que sacó. |
+| `slot` | `i32` | no | La ranura en la que está, de 0 a 8. |
+| `dropper` | `bool` | no | Si es un soltador. |
+| `velocity` | `vec3` | sí | A qué velocidad sale el objeto, solo cuando se suelta. Opcional. |
+| `wearer` | `nbt` | no | Quien se lo pondría, solo si hay alguien, como compuesto con el `uuid` en cuatro enteros. Opcional. |
+
+## sign_change
+
+Un jugador está a punto de escribir en un cartel. Cancelarlo deja el texto que tenía.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 159 | 1.21 | region | sí | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | El jugador. |
+| `world` | [`handle:world`](README.md#handles) | no | El mundo. |
+| `pos` | `block_pos` | no | El cartel. |
+| `front` | `bool` | no | Si es la cara delantera del cartel. |
+| `lines` | `nbt` | sí | `lines`, sus cuatro líneas desde arriba, cada una un componente de texto en NBT. |
+
+## portal_create
+
+Un portal está a punto de formarse: encendido en su marco, construido donde lleva otro, o la plataforma del End. Quien habría cruzado uno que no se construye se queda donde está.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 160 | 1.21 | region | sí | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | no | El mundo. |
+| `pos` | `block_pos` | no | La esquina más baja del interior de un portal del Nether, o el centro de la plataforma. |
+| `reason` | `str` | no | `fire`, `nether_pair` o `end_platform`. |
+| `states` | `nbt` | sí | `blocks`, cuatro enteros por cada bloque que cambia: su x, y y z y el ID de estado de bloque en ejecución que pasa a tener. Lo que un manejador quita se queda como está. |
+| `source` | `str` | no | El tipo de la entidad que lo causa, como `minecraft:player`, o vacío si no la hay. |
+| `actor` | `nbt` | no | Quien lo causa, como compuesto con el `uuid` en cuatro enteros. Opcional. |
+
+## sponge_absorb
+
+Una esponja está a punto de absorber el agua que la rodea. Cancelarlo deja el agua, y la esponja seca.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 161 | 1.21 | region | sí | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | no | El mundo. |
+| `pos` | `block_pos` | no | La esponja. |
+| `states` | `nbt` | sí | `blocks`, cuatro enteros por cada bloque que cambia: su x, y y z y el ID de estado de bloque en ejecución que pasa a tener. Lo que un manejador quita se queda como está. |
+| `source` | `str` | no | El tipo de la entidad que lo causa, como `minecraft:player`, o vacío si no la hay. |
+| `actor` | `nbt` | no | Quien lo causa, como compuesto con el `uuid` en cuatro enteros. Opcional. |
+
+## cauldron_change
+
+Un caldero está a punto de llenarse o vaciarse. Cancelarlo lo deja como está, y también el objeto usado en él.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 162 | 1.21 | region | sí | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | no | El mundo. |
+| `pos` | `block_pos` | no | El caldero. |
+| `was` | `u32` | no | El ID de estado de bloque en ejecución que tiene ahora. |
+| `state` | `u32` | sí | El ID de estado de bloque en ejecución que pasa a tener. |
+| `reason` | `str` | no | `bucket_fill`, `bucket_empty`, `bottle_fill`, `bottle_empty`, `banner_wash`, `armor_wash`, `shulker_wash`, `extinguish` por quien ardía en él, o `natural_fill`. Lo que se llena o se vacía es el cubo o la botella, no el caldero. |
+| `source` | `str` | no | El tipo de la entidad que lo causa, como `minecraft:player`, o vacío si no la hay. |
+| `actor` | `nbt` | no | Quien lo causa, como compuesto con el `uuid` en cuatro enteros. Opcional. |
+
+## tnt_prime
+
+Un bloque de TNT está a punto de encenderse. Cancelarlo deja el bloque, o solo el TNT sin encender si el bloque desaparece de todos modos.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 163 | 1.21 | region | sí | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | no | El mundo. |
+| `pos` | `block_pos` | no | El TNT. |
+| `reason` | `str` | no | `fire`, `redstone`, `player`, `explosion`, `projectile`, `block_break` o `dispenser`. |
+| `source` | `str` | no | El tipo de la entidad que lo causa, como `minecraft:player`, o vacío si no la hay. |
+| `actor` | `nbt` | no | Quien lo causa, como compuesto con el `uuid` en cuatro enteros. Opcional. |
+| `from` | `block_pos` | no | El dispensador que lo encendió, si fue uno. Opcional. |
+
+## lectern_take
+
+Un jugador está sacando el libro de un atril. Si se cancela, se queda ahí.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 180 | 1.21 | region | sí | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | El jugador. |
+| `pos` | `block_pos` | no | El atril. |
+| `item` | `item` | no | El libro. |
+
+## book_edit
+
+Un jugador ha escrito en un libro o lo ha firmado, y el servidor está a punto de guardarlo. Si se cancela, el libro queda como estaba.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 181 | 1.21 | region | sí | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | El jugador. |
+| `slot` | `i32` | no | La ranura de la barra rápida donde está el libro, desde 0, o 40 para la mano secundaria. |
+| `before` | `item` | no | El libro tal como está. |
+| `after` | `item` | sí | El libro tal como quedará. |
+| `signing` | `bool` | no | Si lo firmó, lo que lo convierte en un libro escrito. |

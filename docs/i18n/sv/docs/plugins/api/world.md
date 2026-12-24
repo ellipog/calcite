@@ -723,7 +723,7 @@ Returnerar 0 vid framgång.
 
 ## feature_look
 
-Vad en feature, som ett träd, skulle sätta på en plats, utan att sätta det. Det blir olika varje gång. Chunkar runt om som inte är inlästa räknas som luft. Returnerar det `block_get` gör där blocket inte kan läsas, `not_found` för en feature som inte finns, och `budget_exceeded` för en med fler block än vad som får plats.
+Vad en feature, som ett träd, skulle sätta på en plats, utan att sätta det. Det blir olika varje gång. Chunkar runt om som inte är inlästa räknas som luft. Returnerar det `block_get` gör där blocket inte kan läsas, `not_found` för en feature som inte finns, och `budget_exceeded` för en med fler block än vad som får plats. Bara WebAssembly-plugins kan fråga: en native plugin får `unsupported`.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -743,7 +743,7 @@ Resultat: `bytes`. En NBT-compound: `placed`, 1 om den skulle placeras där, och
 
 ## chunk_look
 
-Läser en del av hur en chunk är just nu, utan att läsa in den. `state` har `loaded`, `generated`, `forced`, `inhabited`, de tick spelare har varit i närheten, `ticking`, hur mycket av den som tickar: 0 inget, 1 blocken, 2 även entiteterna, och `tickets`, ID:n för de plugin som håller den inläst. `contents` har `block_entities`, X, Y och Z för varje blockentitet i tur och ordning. `viewers` har `players`, handtagen för de spelare vars klienter har den. `structures` har `structures`, en lista över strukturerna som når in i den, var och en med sitt `id`, chunken `x`, `z` den börjar i, och `pieces`, det lägsta och det högsta hörnet av varje del, sex tal vardera. Returnerar `bad_argument` för en annan del.
+Läser en del av hur en chunk är just nu, utan att läsa in den. `state` har `loaded`, `generated`, `forced`, `inhabited`, de tick spelare har varit i närheten, `ticking`, hur mycket av den som tickar: 0 inget, 1 blocken, 2 även entiteterna, och `tickets`, ID:n för de plugin som håller den inläst. `contents` har `block_entities`, X, Y och Z för varje blockentitet i tur och ordning. `viewers` har `players`, handtagen för de spelare vars klienter har den. `structures` har `structures`, en lista över strukturerna som når in i den, var och en med sitt `id`, chunken `x`, `z` den börjar i, och `pieces`, det lägsta och det högsta hörnet av varje del, sex tal vardera. Returnerar `bad_argument` för en annan del. En native plugin får `unsupported` för `state` hos en chunk som inte är inläst.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |

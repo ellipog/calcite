@@ -135,7 +135,7 @@ The plugins' fake blocks are laid over a packet first, then the interceptions ru
 
 Three exceptions are already in the client's ID space when the interception runs: the particles and sound in `explode`, the block state in a falling block's `add_entity`, and the enchantment and beacon effect IDs in `container_set_data`. Use the client's IDs when replacing those fields.
 
-Every interception of a packet the server sends starts on for every connection. `packet_intercept_for` turns it off or on for every connection or for one, so a plugin can intercept only the connections it needs. From a net call the change applies to the packets sent after the call returns, and from a region or the global instance from the start of the next tick. A reload starts each interception again as the new version's load sets it, for every connection.
+Every interception of a packet the server sends starts on for every connection. `packet_intercept_for` turns it off or on for every connection or for one, so a plugin can intercept only the connections it needs. From a net call the change applies to the packets sent after the call returns, from the [server scope](calling-the-host.md) to what's sent after it in the call's order, and from a region or the global instance from the start of the next tick. A reload starts each interception again as the new version's load sets it, for every connection.
 
 Calcite prepares chunks on other threads ahead of time, but a connection with an interception of `level_chunk_with_light` on gets its chunks prepared on the network thread as they're sent, so they cost more to send.
 
@@ -168,7 +168,7 @@ A plugin's calls for packets the server sends share a budget of their own in eac
 
 `packet_send(connection, state, packet, data)` sends the client a packet the plugin built. `packet` is its ID in `state` in this protocol version, and `data` is its body, without its length and ID. Calcite doesn't read the body, so a body the client can't read disconnects that client, as any bad packet does. It goes out the way Calcite's own packets do, compressed and encrypted with them, and a connection's registry remapping applies to it too. Three parts reach the client as written: the particles and sound in `explode`, the block state in a falling block's `add_entity`, and `container_set_data` values.
 
-From a net call, it goes to the call's own connection, in the connection's current state, once the call returns, in order with the call's custom payloads. From a region or the global instance, it goes to a connection in play, through the live handle that `player_connection` gives. Success means it's queued: the network sends it as the next tick starts, or drops it if by then the connection is gone or has left play.
+From a net call, it goes to the call's own connection, in the connection's current state, once the call returns, in order with the call's custom payloads. From a region or the global instance, it goes to a connection in play, through the live handle that `player_connection` gives. Success means it's queued: the network sends it as the next tick starts, or drops it if by then the connection is gone or has left play. From the [server scope](calling-the-host.md) it doesn't wait for the next tick. What such a call sends a player, its messages, titles, menus, packets and payloads, goes out as the call ends, in the order it asked for them.
 
 | Fails with | When |
 | --- | --- |

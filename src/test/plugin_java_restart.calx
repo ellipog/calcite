@@ -1,0 +1,196 @@
+/// A hot restart is a stop and a start to a converted plugin (CAL-2835, D2584): it's disabled while the
+/// server still has its players and worlds, so what it saves then isn't lost, and in the new process its
+/// players log in and join before anything else of theirs reaches it, without a message to anybody. If
+/// the restart fails, the plugin starts again and the players come to it the same way.
+module test.plugin_java_restart
+
+import protocol.chat.{ServerboundChatCommand}
+import protocol.state.{State}
+import std.env.{os}
+import std.fs.{make_dir_all, read_text, remove_dir_all, temp_dir, write}
+import std.path.{join}
+import test.support.hostile.{answer, packet}
+import test.support.java_lines.{plugin_jar}
+import test.support.java_server.{Server, convert}
+import test.support.plugin_compiler.{has_wasm_ld, test_calx}
+
+/// It loads its players as they log in, needs that as they join, and saves how many came as it's
+/// disabled.
+const PLUGIN: str = #"
+field HashMap known
+field AtomicInteger joins
+enable
+  known = new HashMap()
+  joins = new AtomicInteger(getConfig().getInt("joins"))
+  log "on", joins.get()
+disable
+  log "off", joins.get(), getServer().getOnlinePlayers().size(), getServer().isStopping()
+  getConfig().set("joins", Integer.valueOf(joins.get()))
+  saveConfig()
+  for Player p : getServer().getOnlinePlayers()
+    p.getInventory().setItem(4, new ItemStack(Material.DIAMOND, 7))
+    p.giveExpLevels(3)
+  end
+  getServer().getWorld("world").getBlockAt(3, 100, 3).setType(Material.GOLD_BLOCK)
+on AsyncPlayerPreLoginEvent
+  known.put(e.getUniqueId(), e.getName())
+  log "pre", e.getName(), e.getAddress().getHostAddress()
+on PlayerLoginEvent
+  log "login", known.get(e.getPlayer().getUniqueId()), e.getHostname(), e.getAddress().getHostAddress()
+on PlayerJoinEvent
+  log "join", known.get(e.getPlayer().getUniqueId()), joins.incrementAndGet(), e.getPlayer().hasPlayedBefore()
+  e.setJoinMessage("Look who is here")
+on PlayerQuitEvent
+  log "quit", e.getPlayer().getName()
+command known
+  Player p = sender as Player
+  log "known", known.get(p.getUniqueId()), joins.get(), p.getInventory().getItem(4), p.getLevel()
+"#
+
+/// It needs the other one, so it goes first.
+const LATER: str = #"
+enable
+  log "later on"
+disable
+  log "later off"
+"#
+
+const LOGIN: str = "login Ada localhost:25565 127.0.0.1"
+
+/// What the plugins logged since, without their names and without what a server's log says as well.
+fn said(s: mut Server) -> List<String> {
+    s.listen()
+    var out: List<String> = []
+    for line in s.log {
+        let text = line.split("] ")
+        let words = text[text.len() - 1].copy()
+        if not words.contains("abling ") and not words.starts_with("Loading server plugin") { out.push(words) }
+    }
+    s.log.clear()
+    return out
+}
+
+/// The plugins logged `wanted` since, line for line.
+fn logged(s: mut Server, what: str, wanted: List<String>) {
+    let got = said(mut s)
+    var fine = got.len() == wanted.len()
+    if fine {
+        for i in 0..got.len() {
+            if got[i] != wanted[i] { fine = false }
+        }
+    }
+    s.want(fine, "{what}: {got}, not {wanted}")
+}
+
+/// Has Ada ask what the plugin knows, and waits for it: what somebody carried over sends isn't read
+/// before the chunks around them are there, in 100 ticks at the most.
+fn asked(s: mut Server, ada: usize) {
+    s.rig.send(ada, packet(ServerboundChatCommand { command: "known" }, State.Play))
+    for _ in 0..150 {
+        s.rig.tick()
+        s.listen()
+        if s.log.any(|l| l.contains("known ")) { return }
+    }
+    let logged_there = s.rig.server.take_logs().map(|e| e.message.copy())
+    s.want(false, "Ada has no answer in 150 ticks, the server says: {logged_there}")
+}
+
+/// The player `at` was told of somebody coming `times` times since.
+fn announced(s: mut Server, what: str, at: usize, times: usize) {
+    let told = s.told(at)
+    let heard = told.filter(|l| l.contains("Look who is here") or l.contains("joined")).len()
+    s.want(heard == times, "{what}: told {heard} times that somebody came, not {times}: {told}")
+}
+
+/// What the plugin did as it was disabled is there, once each, `times` after the server began.
+fn kept(s: mut Server, what: str, ada: usize, dir: String, times: i32) {
+    let level = 3 * times
+    let item = answer(mut s.rig, "data get entity Ada Inventory")
+    s.want(item.split("minecraft:diamond").len() == 2 and item.contains("count: 7"), "{what}: the item: {item}")
+    let experience = answer(mut s.rig, "experience query Ada levels")
+    s.want(experience.contains(" {level} "), "{what}: the levels: {experience}")
+    let block = answer(mut s.rig, "execute if block 3 100 3 minecraft:gold_block")
+    s.want(block.contains("passed"), "{what}: the block: {block}")
+    let config = (read_text(join(dir.copy(), "plugins/Counts/config.yml"))!)!
+    s.want(config.contains("joins: {times}"), "{what}: the file: {config}")
+    _ = s.told(ada)
+}
+
+/// A hot restart, and one that fails, with Ada here.
+fn restarts(before: own Server, ada: usize, dir: String) -> Server {
+    // The plugin is put away with Ada here, and its second beginning has what it saved then.
+    var s = before.restarted(dir.copy())
+    logged(mut s, "restarted", ["later off", "off 1 1 true", "on 1", "later on"])
+    // What they send first waits until they've come.
+    asked(mut s, ada)
+    logged(mut s, "carried over", ["pre Ada 127.0.0.1", String(LOGIN), "join Ada 2 true", "known Ada 2 ItemStack\{DIAMOND x 7\} 3"])
+    announced(mut s, "carried over", ada, 0)
+    kept(mut s, "after the restart", ada, dir, 1)
+
+    // This one fails, so the server runs on, and the plugin with it.
+    s.rig.console("setblock 3 100 3 air")
+    s.rig.tick()
+    _ = s.hand_over()
+    logged(mut s, "handed over", ["later off", "off 2 1 true"])
+    s.rig.server.unseal_world()
+    asked(mut s, ada)
+    logged(mut s, "failed", ["on 2", "later on", "pre Ada 127.0.0.1", String(LOGIN), "join Ada 3 true", "known Ada 3 ItemStack\{DIAMOND x 7\} 6"])
+    announced(mut s, "failed", ada, 0)
+    kept(mut s, "after the failed restart", ada, dir, 2)
+    return s
+}
+
+pub fn main() {
+    let calx = test_calx() ?? String()
+    if calx.is_empty() or not has_wasm_ld() {
+        println("ok")
+        return
+    }
+    let dir = temp_dir()!
+    let plugins = join(dir.copy(), "plugins")
+    make_dir_all(plugins)!
+    let first = join(dir.copy(), "Counts.jar")
+    write(first, plugin_jar("Counts", PLUGIN))!
+    let second = join(dir.copy(), "Later.jar")
+    write(second, plugin_jar("Later", LATER, "depend: [Counts]\n"))!
+    let report = convert(calx, [second, first], join(plugins, "counts.calcite"))
+    assert(not report.contains("aren't there") and not report.contains("never tells it"), report)
+
+    var s = Server.start(dir.copy())
+    s.keep_players(dir.copy())
+    logged(mut s, "started", ["on 0", "later on"])
+    let ada = s.join("Ada")
+    for line in ["gamemode survival @a", "forceload add 0 0 15 15", "tp Ada 0.5 100 0.5 0 0", "fill 0 99 0 5 99 5 stone"] { s.rig.console(line) }
+    s.rig.tick_n(2)
+    s.rig.accept_pending(ada)
+    s.rig.tick_n(3)
+    logged(mut s, "joined", ["pre Ada 127.0.0.1", String(LOGIN), "join Ada 1 false"])
+    var joins = 1
+    if os() == "windows" {
+        println("the hot restarts were left out: on Windows the server hands nobody over")
+        _ = s.told(ada)
+    } else {
+        s = restarts(s, ada, dir)
+        joins = 3
+    }
+
+    // Somebody new is announced as ever.
+    let bob = s.join("Bob")
+    s.rig.tick_n(3)
+    logged(mut s, "a newcomer", ["pre Bob 127.0.0.1", "login Bob localhost:25565 127.0.0.1", "join Bob {joins + 1} false"])
+    announced(mut s, "a newcomer", ada, 1)
+
+    // The new process never disables what the old one did already.
+    for (at, name) in [(ada, "Ada"), (bob, "Bob")] {
+        s.rig.net.close(s.rig.clients[at].conn)
+        s.rig.clients[at].closed = true
+        s.rig.settle()
+        s.rig.tick_n(3)
+        logged(mut s, "left", ["quit {name}"])
+    }
+    s.stop()
+    logged(mut s, "stopped", ["later off", "off {joins + 1} 0 true"])
+    s.all_well()
+    remove_dir_all(dir)!
+    println("ok")
+}

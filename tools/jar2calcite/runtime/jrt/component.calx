@@ -1,9 +1,11 @@
 module jrt.component
 
 import jrt.base.{NULL, Ref, Thrown}
-import jrt.chat.{Click, Contents, Hover, HoverEntity, HoverItem, MARKS, COLOR_NAMES, COLOR_VALUES, Node, Style, Translation, color_name, hex_color, named_color}
-import jrt.chat.{from_json as node_from_json}
-import jrt.classes.{ADVENTURE_CONSTANTS, CLICK_EVENT, CLICK_EVENT_ACTION, COMPONENT, COMPONENT_BUILDER, COMPONENT_LIKE, EMPTY_AUDIENCE, HOVER_EVENT, HOVER_EVENT_ACTION, ILLEGAL_ARGUMENT_EXCEPTION, ILLEGAL_STATE_EXCEPTION, INDEX, INVALID_KEY_EXCEPTION, JOIN_CONFIGURATION_IMPL, JOIN_CONFIGURATION_IMPL_BUILDER_IMPL, KEYBIND_COMPONENT_IMPL, KEYBIND_COMPONENT_IMPL_BUILDER_IMPL, KEY_IMPL, LINKED_HASH_MAP, LINKED_HASH_SET, NAMED_TEXT_COLOR, NBTCOMPONENT_IMPL, OBJECT_COMPONENT_IMPL, SCORE_COMPONENT_IMPL, SELECTOR_COMPONENT_IMPL, SHADOW_COLOR, SHADOW_COLOR_IMPL, STRING, STYLE, STYLE_BUILDER, STYLE_IMPL, STYLE_IMPL_BUILDER_IMPL, STYLE_MERGE_STRATEGY, TEXT_COLOR, TEXT_COLOR_IMPL, TEXT_COMPONENT_IMPL, TEXT_COMPONENT_IMPL_BUILDER_IMPL, TEXT_DECORATION, TEXT_DECORATION_AND_STATE, TEXT_DECORATION_AND_STATE_IMPL, TEXT_DECORATION_STATE, TEXT_REPLACEMENT_CONFIG_IMPL, TEXT_REPLACEMENT_CONFIG_IMPL_BUILDER_IMPL, TRANSLATABLE_COMPONENT_IMPL, TRANSLATABLE_COMPONENT_IMPL_BUILDER_IMPL, VIRTUAL_COMPONENT_IMPL}
+import jrt.chat.{Click, Contents, Hover, HoverEntity, HoverItem, MARKS, COLOR_NAMES, COLOR_VALUES, Node, Style, Translation, color_name, hex_color, nearest_color}
+import jrt.chat_read.{from_json as node_from_json}
+import jrt.charsets.{compare_texts}
+import jrt.classes.{ADVENTURE_CONSTANTS, ADVENTURE_KEY, CLICK_EVENT, CLICK_EVENT_ACTION, COMPONENT, COMPONENT_BUILDER, COMPONENT_LIKE, EMPTY_AUDIENCE, HOVER_EVENT, HOVER_EVENT_ACTION, ILLEGAL_ARGUMENT_EXCEPTION, ILLEGAL_STATE_EXCEPTION, INVALID_KEY_EXCEPTION, JOIN_CONFIGURATION_IMPL, JOIN_CONFIGURATION_IMPL_BUILDER_IMPL, KEYBIND_COMPONENT_IMPL, KEYBIND_COMPONENT_IMPL_BUILDER_IMPL, KEY_IMPL, LINKED_HASH_MAP, NAMED_TEXT_COLOR, OBJECT_COMPONENT_IMPL, OBJECT_COMPONENT_IMPL_BUILDER_IMPL, SCORE_COMPONENT_IMPL, SCORE_COMPONENT_IMPL_BUILDER_IMPL, SELECTOR_COMPONENT_IMPL_BUILDER_IMPL, SELECTOR_COMPONENT_IMPL, SHADOW_COLOR, SHADOW_COLOR_IMPL, STRING, STYLE, STYLE_BUILDER, STYLE_IMPL, STYLE_IMPL_BUILDER_IMPL, STYLE_MERGE_STRATEGY, TEXT_COLOR, TEXT_COLOR_IMPL, TEXT_COMPONENT_IMPL, TEXT_COMPONENT_IMPL_BUILDER_IMPL, TEXT_DECORATION, TEXT_DECORATION_AND_STATE, TEXT_DECORATION_AND_STATE_IMPL, TEXT_DECORATION_STATE, TEXT_REPLACEMENT_CONFIG_IMPL, TEXT_REPLACEMENT_CONFIG_IMPL_BUILDER_IMPL, TRANSLATABLE_COMPONENT_IMPL, TRANSLATABLE_COMPONENT_IMPL_BUILDER_IMPL, VIRTUAL_COMPONENT_IMPL}
+import jrt.classes.{BLOCK_NBTCOMPONENT_IMPL, BLOCK_NBTCOMPONENT_IMPL_BUILDER_IMPL, ENTITY_NBTCOMPONENT_IMPL, ENTITY_NBTCOMPONENT_IMPL_BUILDER_IMPL, STORAGE_NBTCOMPONENT_IMPL, STORAGE_NBTCOMPONENT_IMPL_BUILDER_IMPL}
 import jrt.data.{Data}
 import jrt.object.{new_table, table_entries, table_put, text_of}
 import jrt.vm.{Vm, char_text}
@@ -61,13 +63,19 @@ pub fn component_from_json(vm: mut Vm, json: String) -> Ref ! Thrown {
 pub fn new_component(vm: mut Vm, n: own Node) -> Ref {
     let class = match n.contents {
         Text(_) => TEXT_COMPONENT_IMPL,
-        Virtual(_) => VIRTUAL_COMPONENT_IMPL,
+        Virtual(_) | Rendered(_) => VIRTUAL_COMPONENT_IMPL,
         Translatable(_) => TRANSLATABLE_COMPONENT_IMPL,
         Keybind(_) => KEYBIND_COMPONENT_IMPL,
-        Score(_, _) => SCORE_COMPONENT_IMPL,
+        Score(_, _, _) => SCORE_COMPONENT_IMPL,
         Selector(_, _) => SELECTOR_COMPONENT_IMPL,
-        Nbt(_) => NBTCOMPONENT_IMPL,
-        Sprite(_, _) | Head(_) => OBJECT_COMPONENT_IMPL,
+        Nbt(t) => match t.source {
+            "block" => BLOCK_NBTCOMPONENT_IMPL,
+            "entity" => ENTITY_NBTCOMPONENT_IMPL,
+            _ => STORAGE_NBTCOMPONENT_IMPL,
+        },
+        Object(_) => OBJECT_COMPONENT_IMPL,
+        // An argument of a translation is a text wherever it's asked for as a component.
+        Literal(v) => return new_component(mut vm, Node { contents: Contents.Text("{v}"), style: n.style.copy(), extra: n.extra.copy() }),
     }
     return vm.new_with(class, Data.Chat(Box(n)))
 }
@@ -81,13 +89,38 @@ fn is_builder(vm: Vm, o: Ref) -> bool {
 }
 
 // What a method that sets something gives back: the builder itself, or a new object.
-fn change(vm: mut Vm, this: Ref, n: own Node) -> Ref ! Thrown {
+pub fn change(vm: mut Vm, this: Ref, n: own Node) -> Ref ! Thrown {
     if is_builder(vm, this) {
         vm.set_data(this, Data.Chat(Box(n)))
         return this
     }
     let class = try vm.class_of(this)
     return vm.new_with(class, Data.Chat(Box(n)))
+}
+
+// The parts a builder must be given before it builds, and what it says without one.
+fn needs(contents: Contents) -> List<str> {
+    return match contents {
+        Translatable(_) => ["key must be set"],
+        Keybind(_) => ["keybind must be set"],
+        Score(_, _, _) => ["name must be set", "objective must be set"],
+        Selector(_, _) => ["pattern must be set"],
+        Nbt(t) => match t.source {
+            "block" => ["nbt path must be set", "pos must be set"],
+            "entity" => ["nbt path must be set", "selector must be set"],
+            _ => ["nbt path must be set", "storage must be set"],
+        },
+        Object(_) => ["contents must be set"],
+        _ => [],
+    }
+}
+
+/// Notes in a builder that it was given the part at place `at` of `needs`.
+pub fn given_part(vm: mut Vm, this: Ref, at: i32) {
+    if is_builder(vm, this) {
+        let had = vm.peek_i(this, 0)
+        vm.put_i(this, 0, had | 1 << at)
+    }
 }
 
 fn restyled(vm: mut Vm, this: Ref, style: own Style) -> Ref ! Thrown {
@@ -120,7 +153,7 @@ fn maybe_node(vm: Vm, o: Ref) -> Node? ! Thrown {
     return if o == NULL { none } else { some(try node_of(vm, o)) }
 }
 
-fn new_maybe_text(vm: mut Vm, text: String?) -> Ref {
+pub fn new_maybe_text(vm: mut Vm, text: String?) -> Ref {
     return if let t = text { vm.new_text(t.copy()) } else { NULL }
 }
 
@@ -131,10 +164,10 @@ const STATES: usize = 21
 const STRATEGIES: usize = 24
 const CLICK_ACTIONS: usize = 27
 const HOVER_ACTIONS: usize = 35
-const SHARED: usize = 38
 pub const TITLE_PARTS: usize = 40
 pub const CHAT_COLORS: usize = 43
 pub const BUNGEE_COLORS: usize = 65
+pub const INDEXES: usize = 88
 
 /// The constant at place `at`, made with its name first and its number if it's the first use.
 pub fn constant(vm: mut Vm, class: i32, at: usize, name: String, number: i32) -> Ref {
@@ -194,8 +227,8 @@ fn strategy_names() -> List<String> {
     return ["ALWAYS", "NEVER", "IF_ABSENT_ON_TARGET"]
 }
 
-const CLICK_NAMES: [str; 8] = ["open_url", "open_file", "run_command", "suggest_command", "change_page", "copy_to_clipboard", "show_dialog", "custom"]
-const HOVER_NAMES: [str; 3] = ["show_text", "show_item", "show_entity"]
+pub const CLICK_NAMES: [str; 8] = ["open_url", "open_file", "run_command", "suggest_command", "change_page", "copy_to_clipboard", "show_dialog", "custom"]
+pub const HOVER_NAMES: [str; 4] = ["show_text", "show_item", "show_entity", "show_achievement"]
 
 //@ net/kyori/adventure/text/format/NamedTextColor.*:Lnet/kyori/adventure/text/format/NamedTextColor;
 pub fn named_text_color(vm: mut Vm, name: String) -> Ref {
@@ -284,71 +317,6 @@ pub fn constant_ordinal(vm: Vm, this: Ref) -> i32 ! Thrown {
     return try vm.get_i(this, 0)
 }
 
-// `NamedTextColor.NAMES` and `TextDecoration.NAMES`.
-
-//@ net/kyori/adventure/text/format/NamedTextColor.NAMES:Lnet/kyori/adventure/util/Index;
-pub fn color_index(vm: mut Vm) -> Ref {
-    return shared_index(mut vm, 0)
-}
-
-//@ net/kyori/adventure/text/format/TextDecoration.NAMES:Lnet/kyori/adventure/util/Index;
-pub fn decoration_index(vm: mut Vm) -> Ref {
-    return shared_index(mut vm, 1)
-}
-
-fn shared_index(vm: mut Vm, which: i32) -> Ref {
-    let all = vm.single(ADVENTURE_CONSTANTS)
-    let at = SHARED + usize.wrap(which)
-    if vm.peek_r(all, at) == NULL {
-        let made = vm.new_object(INDEX)
-        vm.put_i(made, 0, which)
-        vm.put_r(all, at, made)
-    }
-    return vm.peek_r(all, at)
-}
-
-//@ net/kyori/adventure/util/Index.value(Ljava/lang/Object;)Ljava/lang/Object;
-pub fn index_value(vm: mut Vm, this: Ref, key: Ref) -> Ref ! Thrown {
-    let name = try vm.text(key)
-    if (try vm.get_i(this, 0)) == 0 {
-        return if named_color(name) == none { NULL } else { named_text_color(mut vm, name) }
-    }
-    return if MARKS.any(|m| m == name) { text_decoration(mut vm, name.to_upper_root()) } else { NULL }
-}
-
-//@ net/kyori/adventure/util/Index.valueOr(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;
-pub fn index_value_or(vm: mut Vm, this: Ref, key: Ref, other: Ref) -> Ref ! Thrown {
-    let found = try index_value(mut vm, this, key)
-    return if found == NULL { other } else { found }
-}
-
-//@ net/kyori/adventure/util/Index.key(Ljava/lang/Object;)Ljava/lang/Object;
-pub fn index_key(vm: mut Vm, this: Ref, value: Ref) -> Ref ! Thrown {
-    try vm.not_null(this)
-    let shown = try text_of(mut vm, value)
-    return vm.new_text(shown)
-}
-
-//@ net/kyori/adventure/util/Index.keys()Ljava/util/Set;
-pub fn index_keys(vm: mut Vm, this: Ref) -> Ref ! Thrown {
-    var names: List<String> = []
-    if (try vm.get_i(this, 0)) == 0 {
-        for n in COLOR_NAMES {
-            names.push(String(n))
-        }
-    } else {
-        for n in MARKS {
-            names.push(String(n))
-        }
-    }
-    let out = new_table(mut vm, LINKED_HASH_SET, true)
-    for n in names {
-        let name = vm.new_text(n.copy())
-        _ = try table_put(mut vm, out, name, NULL)
-    }
-    return out
-}
-
 // Colors.
 
 fn color_of(vm: Vm, o: Ref) -> i32? ! Thrown {
@@ -435,47 +403,6 @@ pub fn nearest_named(vm: mut Vm, color: Ref) -> Ref ! Thrown {
     try vm.not_null(color)
     let nearest = nearest_color(vm.peek_i(color, 0))
     return color_object(mut vm, nearest)
-}
-
-/// The value of the named color that looks most like this one, by hue first.
-pub fn nearest_color(rgb: i32) -> i32 {
-    if color_name(rgb) != none {
-        return rgb
-    }
-    let (h, s, v) = hsv(rgb)
-    var best = COLOR_VALUES[0]
-    var least = f32.MAX
-    for c in COLOR_VALUES {
-        let (h2, s2, v2) = hsv(c)
-        let apart = (h - h2).abs()
-        let hue = 3.0f32 * apart.min(1.0f32 - apart)
-        let far = hue * hue + (s - s2) * (s - s2) + (v - v2) * (v - v2)
-        if far < least {
-            best = c
-            least = far
-        }
-    }
-    return best
-}
-
-// Hue, saturation and value, each from 0 to 1.
-fn hsv(rgb: i32) -> (f32, f32, f32) {
-    let r = f32.nearest(rgb >> 16 & 255) / 255.0
-    let g = f32.nearest(rgb >> 8 & 255) / 255.0
-    let b = f32.nearest(rgb & 255) / 255.0
-    let most = r.max(g.max(b))
-    let least = r.min(g.min(b))
-    let spread = most - least
-    let s = if most == 0.0 { 0.0f32 } else { spread / most }
-    if s == 0.0 {
-        return (0.0f32, s, most)
-    }
-    var h = if r == most { (g - b) / spread } else if g == most { 2.0f32 + (b - r) / spread } else { 4.0f32 + (r - g) / spread }
-    h *= 60.0
-    if h < 0.0 {
-        h += 360.0
-    }
-    return (h / 360.0, s, most)
 }
 
 //@ net/kyori/adventure/text/format/TextColor.value()I
@@ -800,19 +727,8 @@ pub fn keybind_key(vm: mut Vm, this: Ref) -> Ref ! Thrown {
 pub fn set_keybind_key(vm: mut Vm, this: Ref, key: Ref) -> Ref ! Thrown {
     var n = try node_of(vm, this)
     n.contents = Contents.Keybind(try vm.text(key))
+    given_part(mut vm, this, 0)
     return try change(mut vm, this, n)
-}
-
-//@ net/kyori/adventure/text/Component.score(Ljava/lang/String;Ljava/lang/String;)Lnet/kyori/adventure/text/ScoreComponent;
-pub fn score(vm: mut Vm, name: Ref, objective: Ref) -> Ref ! Thrown {
-    let contents = Contents.Score(try vm.text(name), try vm.text(objective))
-    return new_component(mut vm, Node { contents: contents })
-}
-
-//@ net/kyori/adventure/text/Component.selector(Ljava/lang/String;)Lnet/kyori/adventure/text/SelectorComponent;
-pub fn selector(vm: mut Vm, pattern: Ref) -> Ref ! Thrown {
-    let s = try vm.text(pattern)
-    return new_component(mut vm, Node { contents: Contents.Selector(s, none) })
 }
 
 // Translations.
@@ -919,6 +835,7 @@ pub fn translation_args(vm: mut Vm, this: Ref) -> Ref ! Thrown {
 pub fn set_translation_key(vm: mut Vm, this: Ref, key: Ref) -> Ref ! Thrown {
     var t = try translation_of(vm, this)
     t.key = try vm.text(key)
+    given_part(mut vm, this, 0)
     return try set_translation(mut vm, this, t)
 }
 
@@ -1054,21 +971,48 @@ pub fn build(vm: mut Vm, this: Ref) -> Ref ! Thrown {
         return try like(mut vm, this)
     }
     let n = try node_of(vm, this)
+    for (i, problem) in needs(n.contents).enumerate() {
+        if vm.peek_i(this, 0) >> i32.wrap(i) & 1 == 0 {
+            fail vm.raise(ILLEGAL_STATE_EXCEPTION, String(problem))
+        }
+    }
     return new_component(mut vm, n)
 }
 
+//@ net/kyori/adventure/util/Buildable.toBuilder()Ljava/lang/Object;
 //@ net/kyori/adventure/text/Component.toBuilder()Lnet/kyori/adventure/text/ComponentBuilder;
 //@ net/kyori/adventure/text/TextComponent.toBuilder()Lnet/kyori/adventure/text/TextComponent$Builder;
 //@ net/kyori/adventure/text/TranslatableComponent.toBuilder()Lnet/kyori/adventure/text/TranslatableComponent$Builder;
 //@ net/kyori/adventure/text/KeybindComponent.toBuilder()Lnet/kyori/adventure/text/KeybindComponent$Builder;
+//@ net/kyori/adventure/text/ScoreComponent.toBuilder()Lnet/kyori/adventure/text/ScoreComponent$Builder;
+//@ net/kyori/adventure/text/SelectorComponent.toBuilder()Lnet/kyori/adventure/text/SelectorComponent$Builder;
+//@ net/kyori/adventure/text/NBTComponent.toBuilder()Lnet/kyori/adventure/text/NBTComponentBuilder;
+//@ net/kyori/adventure/text/BlockNBTComponent.toBuilder()Lnet/kyori/adventure/text/BlockNBTComponent$Builder;
+//@ net/kyori/adventure/text/EntityNBTComponent.toBuilder()Lnet/kyori/adventure/text/EntityNBTComponent$Builder;
+//@ net/kyori/adventure/text/StorageNBTComponent.toBuilder()Lnet/kyori/adventure/text/StorageNBTComponent$Builder;
+//@ net/kyori/adventure/text/ObjectComponent.toBuilder()Lnet/kyori/adventure/text/ObjectComponent$Builder;
 pub fn to_builder(vm: mut Vm, this: Ref) -> Ref ! Thrown {
     let n = try node_of(vm, this)
     let class = match n.contents {
         Translatable(_) => TRANSLATABLE_COMPONENT_IMPL_BUILDER_IMPL,
         Keybind(_) => KEYBIND_COMPONENT_IMPL_BUILDER_IMPL,
+        Score(_, _, _) => SCORE_COMPONENT_IMPL_BUILDER_IMPL,
+        Selector(_, _) => SELECTOR_COMPONENT_IMPL_BUILDER_IMPL,
+        Nbt(t) => match t.source {
+            "block" => BLOCK_NBTCOMPONENT_IMPL_BUILDER_IMPL,
+            "entity" => ENTITY_NBTCOMPONENT_IMPL_BUILDER_IMPL,
+            _ => STORAGE_NBTCOMPONENT_IMPL_BUILDER_IMPL,
+        },
+        Object(_) => OBJECT_COMPONENT_IMPL_BUILDER_IMPL,
         _ => TEXT_COMPONENT_IMPL_BUILDER_IMPL,
     }
-    return vm.new_with(class, Data.Chat(Box(n)))
+    let is_whole = not needs(n.contents).is_empty()
+    let made = vm.new_with(class, Data.Chat(Box(n)))
+    if is_whole {
+        // It was made from one that has all of its parts.
+        vm.put_i(made, 0, 3)
+    }
+    return made
 }
 
 //@ net/kyori/adventure/text/ComponentBuilder.apply(Ljava/util/function/Consumer;)Lnet/kyori/adventure/text/ComponentBuilder;
@@ -1086,7 +1030,9 @@ pub fn builder_apply(vm: mut Vm, this: Ref, consumer: Ref) -> Ref ! Thrown {
 //@ net/kyori/adventure/text/KeybindComponentImpl.equals(Ljava/lang/Object;)Z
 //@ net/kyori/adventure/text/ScoreComponentImpl.equals(Ljava/lang/Object;)Z
 //@ net/kyori/adventure/text/SelectorComponentImpl.equals(Ljava/lang/Object;)Z
-//@ net/kyori/adventure/text/NBTComponentImpl.equals(Ljava/lang/Object;)Z
+//@ net/kyori/adventure/text/BlockNBTComponentImpl.equals(Ljava/lang/Object;)Z
+//@ net/kyori/adventure/text/EntityNBTComponentImpl.equals(Ljava/lang/Object;)Z
+//@ net/kyori/adventure/text/StorageNBTComponentImpl.equals(Ljava/lang/Object;)Z
 //@ net/kyori/adventure/text/ObjectComponentImpl.equals(Ljava/lang/Object;)Z
 //@ net/kyori/adventure/text/format/StyleImpl.equals(Ljava/lang/Object;)Z
 //@ net/kyori/adventure/text/event/ClickEvent.equals(Ljava/lang/Object;)Z
@@ -1105,7 +1051,9 @@ pub fn chat_equals(vm: Vm, this: Ref, other: Ref) -> bool ! Thrown {
 //@ net/kyori/adventure/text/KeybindComponentImpl.hashCode()I
 //@ net/kyori/adventure/text/ScoreComponentImpl.hashCode()I
 //@ net/kyori/adventure/text/SelectorComponentImpl.hashCode()I
-//@ net/kyori/adventure/text/NBTComponentImpl.hashCode()I
+//@ net/kyori/adventure/text/BlockNBTComponentImpl.hashCode()I
+//@ net/kyori/adventure/text/EntityNBTComponentImpl.hashCode()I
+//@ net/kyori/adventure/text/StorageNBTComponentImpl.hashCode()I
 //@ net/kyori/adventure/text/ObjectComponentImpl.hashCode()I
 //@ net/kyori/adventure/text/format/StyleImpl.hashCode()I
 //@ net/kyori/adventure/text/event/ClickEvent.hashCode()I
@@ -1240,6 +1188,7 @@ pub fn style_of_parts(vm: mut Vm, parts: Ref) -> Ref ! Thrown {
 }
 
 //@ net/kyori/adventure/text/format/Style.toBuilder()Lnet/kyori/adventure/text/format/Style$Builder;
+//@ net/kyori/adventure/text/format/Style.toBuilder()Ljava/lang/Object;
 pub fn style_to_builder(vm: mut Vm, this: Ref) -> Ref ! Thrown {
     let s = try style_of(vm, this)
     return new_styled(mut vm, STYLE_IMPL_BUILDER_IMPL, s)
@@ -1653,12 +1602,7 @@ pub fn uuid_text(high: i64, low: i64) -> String {
 pub fn hover_get_action(vm: mut Vm, this: Ref) -> Ref ! Thrown {
     let s = try style_of(vm, this)
     let h = s.hover else return NULL
-    let name = match h {
-        Text(_) => "show_text",
-        Item(_) => "show_item",
-        Entity(_) => "show_entity",
-    }
-    return hover_action(mut vm, name)
+    return hover_action(mut vm, h.action())
 }
 
 //@ net/kyori/adventure/text/event/HoverEventSource.asHoverEvent()Lnet/kyori/adventure/text/event/HoverEvent;
@@ -1742,9 +1686,35 @@ pub fn key_string(vm: mut Vm, this: Ref) -> Ref ! Thrown {
     return vm.new_text(s)
 }
 
-//@ net/kyori/adventure/key/KeyImpl.key()Lnet/kyori/adventure/key/Key;
-pub fn key_itself(this: Ref) -> Ref {
+/// A key has itself for a key, a `NamespacedKey` too.
+//@ net/kyori/adventure/key/Key.key()Lnet/kyori/adventure/key/Key;
+pub fn key_itself(vm: Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
     return this
+}
+
+// A key's namespace and its value, whatever class it is.
+fn key_halves(vm: mut Vm, key: Ref) -> (String, String) ! Thrown {
+    try vm.not_null(key)
+    let whole = try (vm.hooks.key_string)(mut vm, key)
+    let text = try vm.text(whole)
+    let at = text.find(":") ?? 0
+    return (text[..at], text[at + 1..])
+}
+
+/// By the value first and then by the namespace.
+//@ net/kyori/adventure/key/Key.compareTo(Lnet/kyori/adventure/key/Key;)I
+pub fn key_compare(vm: mut Vm, this: Ref, other: Ref) -> i32 ! Thrown {
+    let (its_namespace, its_value) = try key_halves(mut vm, this)
+    let (namespace, value) = try key_halves(mut vm, other)
+    let first = compare_texts(its_value, value)
+    return if first != 0 { first } else { compare_texts(its_namespace, namespace) }
+}
+
+//@ net/kyori/adventure/key/Key.compareTo(Ljava/lang/Object;)I
+pub fn key_compare_any(vm: mut Vm, this: Ref, other: Ref) -> i32 ! Thrown {
+    let key = try vm.cast(other, ADVENTURE_KEY)
+    return try key_compare(mut vm, this, key)
 }
 
 //@ net/kyori/adventure/key/KeyImpl.equals(Ljava/lang/Object;)Z
@@ -2177,12 +2147,4 @@ impl Replacing {
 //@ net/kyori/adventure/audience/Audience.empty()Lnet/kyori/adventure/audience/Audience;
 pub fn empty_audience(vm: mut Vm) -> Ref {
     return vm.single(EMPTY_AUDIENCE)
-}
-
-//@ net/kyori/adventure/audience/EmptyAudience.sendMessage(Lnet/kyori/adventure/text/Component;)V
-//@ net/kyori/adventure/audience/EmptyAudience.sendMessage(Lnet/kyori/adventure/text/ComponentLike;)V
-//@ net/kyori/adventure/audience/EmptyAudience.sendActionBar(Lnet/kyori/adventure/text/Component;)V
-//@ net/kyori/adventure/audience/EmptyAudience.sendActionBar(Lnet/kyori/adventure/text/ComponentLike;)V
-//@ net/kyori/adventure/audience/EmptyAudience.showTitle(Lnet/kyori/adventure/title/Title;)V
-pub fn nobody_gets(_this: Ref, _what: Ref) {
 }

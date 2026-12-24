@@ -723,7 +723,7 @@ int32_t calcite_v1_world_change(uint64_t ctx, uint64_t world, const uint8_t* act
 
 ## feature_look
 
-某个 feature（例如一棵树）在某处会放置什么，但不实际放置。每次的结果都不同。周围未加载的区块视为空气。无法读取方块时返回值与 `block_get` 相同，对不存在的 feature 返回 `not_found`，方块多到放不下时返回 `budget_exceeded`。
+某个 feature（例如一棵树）在某处会放置什么，但不实际放置。每次的结果都不同。周围未加载的区块视为空气。无法读取方块时返回值与 `block_get` 相同，对不存在的 feature 返回 `not_found`，方块多到放不下时返回 `budget_exceeded`。只有 WebAssembly 插件可以查询：原生插件会得到 `unsupported`。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -743,7 +743,7 @@ int32_t calcite_v1_feature_look(uint64_t ctx, uint64_t world, const uint8_t* pos
 
 ## chunk_look
 
-在不加载区块的情况下读取它当前状况的一部分。`state` 有 `loaded`、`generated`、`forced`、玩家在附近停留的刻数 `inhabited`，表示哪些部分会运行游戏刻的 `ticking`（0 为无，1 为方块，2 为实体也运行），以及让它保持加载的插件的 ID `tickets`。`contents` 有 `block_entities`，依次为每个方块实体的 X、Y 和 Z。`viewers` 有 `players`，即客户端拥有该区块的玩家的句柄。`structures` 有 `structures`，即延伸到其中的结构的列表，每个都有其 `id`、起始区块的 `x` 和 `z`，以及 `pieces`，即每个部件的最低角和最高角，每个六个数。对其他部分返回 `bad_argument`。
+在不加载区块的情况下读取它当前状况的一部分。`state` 有 `loaded`、`generated`、`forced`、玩家在附近停留的刻数 `inhabited`，表示哪些部分会运行游戏刻的 `ticking`（0 为无，1 为方块，2 为实体也运行），以及让它保持加载的插件的 ID `tickets`。`contents` 有 `block_entities`，依次为每个方块实体的 X、Y 和 Z。`viewers` 有 `players`，即客户端拥有该区块的玩家的句柄。`structures` 有 `structures`，即延伸到其中的结构的列表，每个都有其 `id`、起始区块的 `x` 和 `z`，以及 `pieces`，即每个部件的最低角和最高角，每个六个数。对其他部分返回 `bad_argument`。原生插件查询未加载区块的 `state` 时会得到 `unsupported`。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |

@@ -30,8 +30,8 @@ import plugin.abi_v1.{EVENT_FLAG_CANCELLABLE, EVENT_FLAG_CANCELLED, EVENT_FLAG_W
 import plugin.abi_v1.{EVENT_BLOCK_BREAK, EVENT_BREW, EVENT_BREW_START, EVENT_ENTITY_DAMAGE, EVENT_ENTITY_DEATH, EVENT_CRAFT_ITEM, EVENT_EFFECT_APPLY, EVENT_ENTITY_HEAL, EVENT_EXPLOSION_BLOCKS, EVENT_ITEM_DROP, EVENT_PLAYER_RESPAWN, EVENT_PLAYER_TRANSFER, EVENT_PLAYER_USE_ITEM, event_field}
 import world.effects.{effect_id as gear_effect_id}
 import plugin.abi_v1.{CAP_ACTION_AUDIT, EVENT_BLOCK_BREAK_CHECK, EVENT_BLOCK_BREAK_COMMITTED, EVENT_ITEM_PICKUP_COMMITTED, EVENT_WORLD_RESTORE_RESULT}
-import plugin.abi_v1.{CAP_CONSOLE, EVENT_COMMAND_PREPROCESS, EVENT_PLAYER_TELEPORT, EVENT_SERVER_STARTED, EVENT_SERVER_STOPPING, STATUS_MISSING_CAPABILITY}
-import plugin.abi_v1.{Abilities, EntitySnapshot, ExperienceStatus, FoodStatus, HANDLE_PLAYER, Merchant, SCOPE_REGION, STATUS_BAD_LAYOUT, STATUS_OUT_OF_REGION, valid_game_mode}
+import plugin.abi_v1.{CAP_CONSOLE, EVENT_COMMAND_PREPROCESS, EVENT_PLAYER_TELEPORT, EVENT_RESTART_HANDOFF, EVENT_SERVER_STARTED, EVENT_SERVER_STOPPING, STATUS_MISSING_CAPABILITY}
+import plugin.abi_v1.{Abilities, AsyncWait, EntitySnapshot, ExperienceStatus, FoodStatus, HANDLE_PLAYER, Merchant, SCOPE_REGION, STATUS_BAD_LAYOUT, STATUS_OUT_OF_REGION, valid_game_mode}
 import plugin.abi_v1.{ABI_VERSION, AbiHandle, CALL_KIND_CONFIG_TASK, CALL_KIND_FRAME, CALL_KIND_MESSAGE, CALL_KIND_PACKET, CALL_KIND_PROVIDER, CtxToken, DIRECTION_CLIENTBOUND, DIRECTION_SERVERBOUND, FN_LOG, FRAME_DIRECTION_ACCEPTED, HANDLE_CONNECTION, HANDLE_SUBSCRIPTION, HostV1, Invocation, Memory, PARTICLE_FLAG_FORCE, PRIORITY_OBSERVE, PROTOCOL_STATE_HANDSHAKE, PROTOCOL_STATE_LOGIN, REGISTRY_BLOCK, SCOPE_GLOBAL, SCOPE_NET, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_BUDGET_EXCEEDED, STATUS_CONFLICT, STATUS_DENIED, STATUS_NOT_FOUND, STATUS_OK, STATUS_STALE_CONTEXT, STATUS_STALE_HANDLE, STATUS_UNSUPPORTED, STATUS_WRONG_PHASE, TRANSLATE_FLAG_CONNECTION_HEAP, TRANSLATE_FLAG_LEGACY_LOGIN, TRANSLATE_FLAG_NOTIFY_ACCEPTED, TRANSLATE_FLAG_OWN_LOGIN, TRANSLATE_FLAG_RESUME, check_call, dispatch, event_info, fn_info, status_name}
 import plugin.abi_v1.{CAP_AUTH, CAP_MODDED_CLIENTS, HANDLE_INVENTORY, PROVIDER_AUTH, STATUS_INTERNAL, STATUS_SERVICE_FAILED, WORLD_OPEN_STATE_PENDING, WORLD_OPEN_STATE_FAILED, STATUS_PENDING, STATUS_IO_ERROR}
 import plugin.abi_v1.{WorldBorderState, WorldInfo}
@@ -930,6 +930,8 @@ pub struct LiveAct {
     pub what: String
     pub with: Tag
     pub plugin: String
+    /// What the call did to players before it and hasn't been done, `PlayerChange.goes_early` of each.
+    pub earlier: List<PlayerChange> = []
 }
 
 /// The world as it is while a call in the server scope runs (CAL-2835), for what Bukkit's code does at
@@ -1126,6 +1128,32 @@ pub enum PlayerChange {
     Fx(u64?, u64, Vec3, PacketFx)
     // New offers for the villager whose trading menu the player has open.
     MerchantReset(u64)
+    // The place among these of a packet or a payload a call in the server scope sent, an interception or
+    // a channel it switched, or what it did to a menu, which is one of `Effects.menus`: how many of
+    // those come up to it and with it (D2930).
+    Sent(u64)
+    // Such a packet or payload for a player on their way to another world.
+    Late(u64, MenuOp)
+}
+
+impl PlayerChange {
+    /// Whether it can be done in the middle of the call that made it, for what the call does next to
+    /// come after it (CAL-2835): it's about one player and nothing after it needs the server to have
+    /// ended a step.
+    pub fn goes_early(self) -> bool {
+        return match self {
+            PlayerChange.Teleport(_, _) => true,
+            PlayerChange.Mode(_, _) => true,
+            PlayerChange.Abilities(_, _) => true,
+            PlayerChange.Food(_, _) => true,
+            PlayerChange.Heal(_, _) => true,
+            PlayerChange.Experience(_, _) => true,
+            PlayerChange.ExperienceLevels(_, _) => true,
+            PlayerChange.SetExperience(_, _) => true,
+            PlayerChange.ShowExperience(_, _) => true,
+            _ => false,
+        }
+    }
 }
 
 /// What a paid teleport takes: whole levels, whatever they're worth, or points.
@@ -1787,6 +1815,9 @@ pub struct Effects {
     pub world_lifecycle: List<(u64, u8, bool)> = []
     pub sections: SectionEdits = SectionEdits()
     pub players: List<PlayerChange> = []
+    /// The players as they were after the last of what the call did there and then, without the changes
+    /// among `players`, or none where it did nothing of the kind (CAL-2835).
+    pub players_now: Shared<List<OnlinePlayer>>? = none
     /// The player changes the services this call called made, each owned by the plugin whose
     /// service made it: where among `players` it came, its plugin's load-order slot, the change.
     pub service_players: List<(usize, usize, PlayerChange)> = []
@@ -2361,6 +2392,8 @@ pub struct Bindings {
     /// made yet, which its reads see too.
     pub placed: Shared<Placed>? = none
     pub ordered: Shared<List<EntityOrder>>? = none
+    /// What those calls did to players that the server hasn't done yet, none where that's nothing.
+    pub waiting_players: Shared<List<PlayerChange>>? = none
     /// And what those calls did to the worlds.
     pub world_changes: Shared<List<(u64, WorldChange)>>? = none
     /// What loads a chunk for such a call while the server waits.
@@ -2577,7 +2610,11 @@ impl Bindings {
             return changes.actions.send_on(self.hooks.value, self.net.state, channel, payload)
         }
         if connection.generation() == 0 { return STATUS_STALE_HANDLE }
-        changes.posts.push(Post.Payload(connection.raw, c.name.copy(), payload.copy()))
+        if sends_in_order(self) {
+            queue_sent(mut changes, MenuOp.Payload(connection.raw, c.name.copy(), Shared(payload.copy())))
+        } else {
+            changes.posts.push(Post.Payload(connection.raw, c.name.copy(), payload.copy()))
+        }
         return STATUS_OK
     }
 
@@ -3177,6 +3214,19 @@ fn leave_registration(s: own Box<CoreState>, e: own Box<Effects>, status: i32) -
     var changes = e
     if status != STATUS_OK and s.value.bindings!.check_reload { changes.value.reload_registration_rejected = true }
     return leave(s, changes, status)
+}
+
+// Whether what a call sends goes in order with what else it does, and not as the next tick starts:
+// one in the server scope that isn't another plugin's service or a check (D2930).
+fn sends_in_order(b: Bindings) -> bool {
+    return b.whole and not b.serving and b.subject == none and b.mob == none
+}
+
+// Queues a packet, an interception's switch or a menu's change in its place among the call's changes to
+// players.
+fn queue_sent(e: mut Effects, op: own MenuOp) {
+    e.menus.push(op)
+    e.players.push(PlayerChange.Sent(u64(e.menus.len())))
 }
 
 // What a service's effects cost the call that takes them on, in effect bytes: what the service
@@ -3840,7 +3890,8 @@ impl CoreHost {
         var s = unsafe { state_at(self.state) }
         if not s.value.reserve(name.len()) { return exhausted(s) }
         var e = s.value.changes()
-        e.value.posts.push(Post.Channel(plugin, name, on))
+        let in_order = if let b = s.value.bindings { sends_in_order(b) } else { false }
+        if in_order { queue_sent(mut e.value, MenuOp.Channel(plugin, name, on)) } else { e.value.posts.push(Post.Channel(plugin, name, on)) }
         return leave(s, e, STATUS_OK)
     }
 
@@ -4011,7 +4062,10 @@ impl CoreHost {
         var s = unsafe { state_at(self.state) }
         if not s.value.reserve(bytes) { return exhausted(s) }
         var e = s.value.changes()
-        e.value.menus.push(op)
+        // What's in a slot is only sent later, or with the menu, so it needs no place.
+        let shows = if let MenuOp.Put(_, _, _) = op { false } else { true }
+        let in_order = if let b = s.value.bindings { sends_in_order(b) } else { false }
+        if shows and in_order { queue_sent(mut e.value, op) } else { e.value.menus.push(op) }
         return leave(s, e, STATUS_OK)
     }
 
@@ -4488,7 +4542,18 @@ impl CoreHost {
     // has both. In a handler of an event the server's in the middle of a step, so there it's staged as
     // an order, which is done as the step ends.
     fn live_act(self, entity: AbiHandle, dim: usize, act: String, with: Tag, size: usize, out: mut List<u8>) -> i32 {
-        let live = self.live() else return STATUS_WRONG_PHASE
+        let live = self.live() else {
+            // A native plugin isn't lent the world as it is, and Calx ends its call the moment the host
+            // uses a queue made outside it, as loot with an explorer map in it does (CLX-896). So all
+            // it asks for waits for its call to end.
+            let native = unsafe { state_at(self.state) }
+            let is_let = if let b = native.value.bindings { native.value.native and b.live != none and b.whole and b.subject == none and not b.serving and b.mob == none } else { false }
+            unsafe { _ = native.into_ptr() }
+            if not is_let or act.starts_with("get_") { return STATUS_WRONG_PHASE }
+            var asks_later = act == "explode"
+            if let Tag.Compound(m) = with { if m.contains("after") { asks_later = true } }
+            return self.act_waits(entity, dim, act, with, size, asks_later, mut out)
+        }
         if act.starts_with("get_") { return live_answer(live.read(if entity.raw == 0 { u64(dim) } else { entity.raw }, act, with), mut out) }
         var s = unsafe { state_at(self.state) }
         var draws: EntityDraws? = none
@@ -4497,7 +4562,7 @@ impl CoreHost {
         if let b = s.value.bindings {
             draws = b.draws
             // Those run in the plugins' own turn, as commands and tasks do.
-            is_free = match b.event { some(e) => e.event == EVENT_SERVER_STARTED or e.event == EVENT_SERVER_STOPPING or e.event == EVENT_PLAYER_JOIN, none => true }
+            is_free = match b.event { some(e) => e.event == EVENT_SERVER_STARTED or e.event == EVENT_SERVER_STOPPING or e.event == EVENT_RESTART_HANDOFF or e.event == EVENT_PLAYER_JOIN, none => true }
         }
         var orders = List<EntityOrder>()
         // One that's to wait, for plugins to hear of what comes of it, which can't be in this call.
@@ -4508,39 +4573,64 @@ impl CoreHost {
             if let LiveAnswer.Done(said) = live.read(u64(dim), "get_heard", Tag.End) { waits = waits or said == Tag.Byte(1) }
         }
         if waits { is_free = false }
+        var earlier = List<PlayerChange>()
         if is_free and s.value.effects != 0 {
             var e = s.value.changes()
             for o in e.value.entity_orders { if not o.after { orders.push(o.copy()) } }
             e.value.entity_orders.retain(|o| o.after)
+            // A teleport and then a push, or a game mode and then a blow: what it did to players goes
+            // first, unless something of it has to wait, or what calls before it did waits still.
+            let waits_for = if let b = s.value.bindings { b.waiting_players != none } else { true }
+            if not waits_for and e.value.service_players.is_empty() and not e.value.players.is_empty() and e.value.players.all(|c| c.goes_early()) {
+                if let LiveAnswer.Done(said) = live.read(u64(dim), "get_ready", Tag.End) {
+                    if said == Tag.Byte(1) {
+                        earlier = e.value.players.copy()
+                        e.value.players.clear()
+                    }
+                }
+            }
             unsafe { _ = e.into_ptr() }
         }
         unsafe { _ = s.into_ptr() }
         if is_free {
-            let answer = live.act(LiveAct { entity: entity.raw, dim: dim, what: act.copy(), with: with.copy(), plugin: plugin }, orders, mut draws)
+            let answer = live.act(LiveAct { entity: entity.raw, dim: dim, what: act.copy(), with: with.copy(), plugin: plugin, earlier: earlier.copy() }, orders, mut draws)
             let is_done = if let LiveAnswer.Later = answer { false } else { true }
             // What it may have done to players.
-            let touches = (entity.generation() != MOB_HANDLE_GENERATION and entity.raw != 0) or act == "explode" or act == "ride" or act == "hurt" or orders.any(|o| o.player != 0)
+            let touches = not earlier.is_empty() or (entity.generation() != MOB_HANDLE_GENERATION and entity.raw != 0) or act == "explode" or act == "ride" or act == "hurt" or orders.any(|o| o.player != 0)
             var after = unsafe { state_at(self.state) }
             if let current = mut after.value.bindings {
                 current.draws = draws
-                if is_done and touches {
-                    // What they carry is read as it is whenever the call asks.
-                    current.online = some(live.players())
-                }
             }
-            if after.value.effects != 0 {
+            if after.value.effects != 0 or (is_done and touches) {
                 var e = after.value.changes()
                 if e.value.draws != none { e.value.draws = draws }
-                if let LiveAnswer.Later = answer {
+                if not is_done {
                     // Nothing was done, so they wait as before.
                     orders.extend(e.value.entity_orders)
                     e.value.entity_orders = orders
+                    earlier.extend(e.value.players)
+                    e.value.players = earlier
+                } else if touches {
+                    if let current = mut after.value.bindings {
+                        // What they carry is read as it is whenever the call asks. The changes that wait
+                        // still are laid over the rest.
+                        current.online = some(live.players())
+                        e.value.players_now = current.online.copy()
+                        if let before = current.waiting_players.copy() { for c in before.value { current.project_player(c) } }
+                        for c in e.value.players { current.project_player(c) }
+                    }
                 }
                 unsafe { _ = e.into_ptr() }
             }
             unsafe { _ = after.into_ptr() }
             if let LiveAnswer.Later = answer {} else { return live_answer(answer, mut out) }
         }
+        return self.act_waits(entity, dim, act, with, size, waits, mut out)
+    }
+
+    // Stages an act for the step to end, `waits` where plugins are to hear of what comes of it, and says
+    // that it's done later.
+    fn act_waits(self, entity: AbiHandle, dim: usize, act: String, with: Tag, size: usize, waits: bool, out: mut List<u8>) -> i32 {
         var said = JavaHashMap<String, Tag>()
         said.insert(String("later"), Tag.Byte(1))
         let status = live_answer(LiveAnswer.Done(Tag.Compound(said)), mut out)
@@ -8936,10 +9026,13 @@ impl HostV1 for CoreHost {
     fn feature_look(mut self, ctx: CtxToken, world: AbiHandle, pos: BlockPos, feature: String, out: mut List<u8>) -> i32 {
         let s = unsafe { state_at(self.state) }
         let b = s.value.bindings.copy()
+        let native = s.value.native
         unsafe { _ = s.into_ptr() }
         let bound = b else return STATUS_UNSUPPORTED
         let status = write_status(bound, world, one_block(pos), [], writing: false)
         if status != STATUS_OK { return status }
+        // The generator is asked over a queue, which ends a native plugin's call, as in `chunk_load`.
+        if native { return STATUS_UNSUPPORTED }
         let (lent, dim) = match self.lent_world(world) {
             ok(found) => found,
             err(why) => return why,
@@ -8958,6 +9051,15 @@ impl HostV1 for CoreHost {
         let (lent, dim) = match self.lent_world(world) {
             ok(found) => found,
             err(why) => return why,
+        }
+        let s = unsafe { state_at(self.state) }
+        let native = s.value.native
+        unsafe { _ = s.into_ptr() }
+        if native and part == "state" {
+            // Whether one that isn't loaded is saved is asked over a queue, as in `chunk_load`.
+            let there = self.chunk_loaded(ctx, world, chunk_x, chunk_z)
+            if there == 0 { return STATUS_UNSUPPORTED }
+            if there < 0 { return there }
         }
         var fields = lent.chunk_part(dim, chunk_x, chunk_z, part) else return STATUS_BAD_ARGUMENT
         if part == "state" {
@@ -9640,8 +9742,10 @@ impl HostV1 for CoreHost {
         var e = s.value.changes()
         var status = STATUS_WRONG_PHASE
         var plugin = 0u32
+        var in_order = false
         if let b = s.value.bindings {
             plugin = b.plugin
+            in_order = sends_in_order(b)
             status = if b.hooks.value.out_hook(b.plugin, subscription) == none or (connection != 0 and target.kind() != HANDLE_CONNECTION) {
                 STATUS_BAD_HANDLE
             } else if net and connection != 0 {
@@ -9655,6 +9759,8 @@ impl HostV1 for CoreHost {
                 status = STATUS_BUDGET_EXCEEDED
             } else if net {
                 e.value.actions.settings.push(OutSetting { subscription: subscription.raw, all: connection == 0, on: on })
+            } else if in_order {
+                queue_sent(mut e.value, MenuOp.Catch(plugin, subscription.raw, connection, on))
             } else {
                 e.value.posts.push(Post.Intercept(plugin, subscription.raw, connection, on))
             }
@@ -9776,7 +9882,12 @@ impl HostV1 for CoreHost {
         var s = unsafe { state_at(self.state) }
         if not s.value.reserve(name.len() + payload.len()) { return exhausted(s) }
         var e = s.value.changes()
-        e.value.posts.push(Post.Message(plugin, player.raw, name, payload.copy()))
+        let in_order = if let b = s.value.bindings { sends_in_order(b) } else { false }
+        if in_order {
+            queue_sent(mut e.value, MenuOp.Message(plugin, player.raw, name, Shared(payload.copy())))
+        } else {
+            e.value.posts.push(Post.Message(plugin, player.raw, name, payload.copy()))
+        }
         return leave(s, e, STATUS_OK)
     }
 
@@ -9813,7 +9924,8 @@ impl HostV1 for CoreHost {
     // From a net call, to its own connection in its state, sent once the call returns with its
     // custom payloads. From a region or the global instance, to an online player's connection in
     // play, which the network sends as the next tick starts, or drops if the connection has gone
-    // or left play by then, as it does a queued custom payload (CAL-2069).
+    // or left play by then, as it does a queued custom payload (CAL-2069). From a call in the server
+    // scope, in order with what else it does to players and menus (D2930).
     fn packet_send(mut self, ctx: CtxToken, connection: AbiHandle, state: u32, packet: u32, data: List<u8>) -> i32 {
         let allowed = sendable(state, packet, data.len())
         if allowed != STATUS_OK { return allowed }
@@ -9836,8 +9948,14 @@ impl HostV1 for CoreHost {
         }
         if status == STATUS_OK and not s.value.reserve(data.len()) { status = STATUS_BUDGET_EXCEEDED }
         if status == STATUS_OK {
+            var by: u32? = none
+            if let b = s.value.bindings {
+                if sends_in_order(b) { by = some(b.plugin) }
+            }
             if net {
                 status = e.value.actions.send_packet(state, packet, data)
+            } else if let plugin = by {
+                queue_sent(mut e.value, MenuOp.Packet(plugin, connection.raw, Shared(packet_bytes(packet, data))))
             } else {
                 e.value.posts.push(Post.Packet(connection.raw, packet_bytes(packet, data)))
             }
@@ -11137,6 +11255,31 @@ impl HostV1 for CoreHost {
         var h = unsafe { services_at(at) }
         let status = h.value.async_result(token, op, mut out)
         unsafe { _ = h.into_ptr() }
+        return status
+    }
+
+    // Holds the server up, as Paper's main thread does for what it asked outside (CAL-2839). What that
+    // takes is kept off the plugin's budgets, as a data folder call's is, and limited on its own.
+    fn async_wait(mut self, ctx: CtxToken, timeout_ms: u32, out: mut AsyncWait) -> i32 {
+        if self.sensing() { return STATUS_WRONG_PHASE }
+        let (at, token) = self.services() else return STATUS_UNSUPPORTED
+        let s = unsafe { state_at(self.state) }
+        let native = s.value.native
+        let clocks = if let b = s.value.bindings { (b.folder_clock, b.service_clock) } else { (0u64, 0u64) }
+        unsafe { _ = s.into_ptr() }
+        // As for `chunk_load`: the driver is asked over a queue from outside a native plugin's heap.
+        if native { return STATUS_UNSUPPORTED }
+        let wall = call_begins_ns()
+        let cpu = unsafe { cx_clock_thread_cpu_ns() }
+        var h = unsafe { services_at(at) }
+        let status = h.value.async_wait(token, timeout_ms, mut out)
+        unsafe { _ = h.into_ptr() }
+        // On a set clock no time passes in the host, so there's none to give back.
+        if clocks.0 != 0 {
+            var cells: List<u64> = [clocks.0]
+            if clocks.1 != 0 { cells.push(clocks.1) }
+            off_budget(cells, call_time_since(wall), unsafe { cx_clock_thread_cpu_ns() }.saturating_sub(cpu))
+        }
         return status
     }
 

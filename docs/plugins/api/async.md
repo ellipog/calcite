@@ -162,3 +162,21 @@ int32_t calcite_v1_async_udp_listen(uint64_t ctx, const uint8_t* address_ptr, si
 | `callback` | `u32` | The callback number. |
 
 Result: [`handle:async_op`](README.md#handles). The listener. Use kit.udp_reply to send and async_cancel to close it.
+
+## async_wait
+
+Holds the server up until one of the plugin's operations has a result or one of its sockets a message, or `timeout_ms` is over. Code written for Paper does this when it asks the web or a database on the main thread. `async_result` then gives the result, and the callback isn't called for it. The next call gives the next one. The time doesn't count toward the plugin's budgets. In a tick, a plugin can wait as long as `hold_tick` lets it take over one, 5 seconds, and all plugins together 15 with their files and chunks, less where `crash-hang-seconds` or `max-tick-time` comes to under 25 seconds. While the server starts, before the first tick, a plugin has a minute. A native plugin gets `unsupported`.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 410 | 1.21 | global, server | `hold_tick` | `async_io` | version-resilient |
+
+```c
+int32_t calcite_v1_async_wait(uint64_t ctx, uint32_t timeout_ms, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `timeout_ms` | `u32` | The longest to wait, in milliseconds. |
+
+Result: [`layout:AsyncWait`](types.md#asyncwait). What came, and how long it took.

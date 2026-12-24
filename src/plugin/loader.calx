@@ -38,7 +38,7 @@ import plugin.abi_v1.{EVENT_BLOCK_PHYSICS, EVENT_BLOCK_PLACE, EVENT_BREW, EVENT_
 import plugin.abi_v1.{EVENT_CHUNK_LOAD, EVENT_CHUNK_UNLOAD}
 import plugin.abi_v1.{EVENT_PLUGIN_DISABLED, EVENT_PLUGIN_ENABLED}
 import plugin.abi_v1.{EVENT_AUTOSAVE, EVENT_COMMAND_PREPROCESS, EVENT_CONFIGURATION_START, EVENT_CRAFT_ITEM, EVENT_DATAPACK_RELOAD, EVENT_INVENTORY_CLICK, EVENT_PLAYER_CHAT, EVENT_PLAYER_INTERACT_BLOCK, EVENT_PLAYER_INTERACT_ENTITY, EVENT_PLAYER_LOGIN, EVENT_PLAYER_SLOT_CHANGE, EVENT_PLAYER_SWING}
-import plugin.abi_v1.{EVENT_PRE_AUTH, EVENT_RESOURCE_PACK_STATUS, EVENT_SERVER_STARTED, EVENT_SERVER_STOPPING, EVENT_STATUS_PING, EVENT_TICK_END, EVENT_TICK_START, EVENT_VIRTUAL_INTERACT, EVENT_WEATHER_CHANGE}
+import plugin.abi_v1.{EVENT_PRE_AUTH, EVENT_RESOURCE_PACK_STATUS, EVENT_RESTART_HANDOFF, EVENT_SERVER_STARTED, EVENT_SERVER_STOPPING, EVENT_STATUS_PING, EVENT_TICK_END, EVENT_TICK_START, EVENT_VIRTUAL_INTERACT, EVENT_WEATHER_CHANGE}
 import plugin.async_io.{Completion, IoTape, MemoryTape}
 import plugin.carry.{Carried, rebase}
 import plugin.virtual.{Spec, VirtualOp}
@@ -3834,6 +3834,8 @@ pub struct PluginHost {
     /// What calls did to menus and to inventories other than players' own, for the server to do in
     /// this order (CAL-2835).
     pub menu_ops: List<MenuOp> = []
+    // How many of them the server has taken so far, which `PlayerChange.Sent` counts from (D2930).
+    menus_taken: u64 = 0
     /// What the calls so far did to the recipes, for the server to do (CAL-2835).
     pub recipe_ops: List<RecipeOp> = []
     pub permission_tick: u64 = 0
@@ -4066,7 +4068,7 @@ fn seal_safe_event(event: u32) -> bool {
         EVENT_INVENTORY_CLICK | EVENT_CRAFT_ITEM => true,
         EVENT_CHUNK_LOAD | EVENT_CHUNK_UNLOAD => true,
         EVENT_TICK_START | EVENT_TICK_END => true,
-        EVENT_WEATHER_CHANGE | EVENT_DATAPACK_RELOAD | EVENT_SERVER_STARTED | EVENT_SERVER_STOPPING | EVENT_AUTOSAVE | EVENT_PLUGIN_ENABLED | EVENT_PLUGIN_DISABLED | EVENT_WORLD_RESTORE_RESULT => true,
+        EVENT_WEATHER_CHANGE | EVENT_DATAPACK_RELOAD | EVENT_SERVER_STARTED | EVENT_SERVER_STOPPING | EVENT_RESTART_HANDOFF | EVENT_AUTOSAVE | EVENT_PLUGIN_ENABLED | EVENT_PLUGIN_DISABLED | EVENT_WORLD_RESTORE_RESULT => true,
         _ => false,
     }
 }
@@ -4578,6 +4580,7 @@ impl PluginHost {
                     self.notices.push(Notice.Log(id.copy(), LOG_LEVEL_WARN, problem))
                 }
                 if not c.manifest.data_folders.is_empty() { s.value.folders.open(id, c.manifest.data_folders, c.manifest.names_folders) }
+                if p.guard.budgets.holds { s.value.may_hold(id, p.guard.budgets.tick_ms) }
             }
         }
         let token = self.begin_service_call(id, SCOPE_GLOBAL, true, [])
@@ -6055,6 +6058,7 @@ impl PluginHost {
             if gate(self.bindings.clocks, self.plugins[i].guard.client_over(self.client)) { self.waiting_clients.push(self.client) }
         }
         self.end_service_call(token, mut out)
+        let menus_before = self.menus_taken + u64(self.menu_ops.len())
         if out.fault == none and out.status != none and out.code() >= 0 {
             for change in out.effects.virtual_inventories {
                 if change.failed or change.op == VirtualMenuOp.Open { continue }
@@ -6133,11 +6137,23 @@ impl PluginHost {
                 self.bindings.world_opens = some(Shared(opens))
             }
         }
-        if whole { self.bindings.online = directory }
+        if whole {
+            self.bindings.online = directory
+            if let now = out.effects.players_now.copy() {
+                // The calls after it see what it did there and then, and still what those before it did.
+                self.bindings.online = some(now)
+                for (_, change) in self.player_changes { self.bindings.project_player(change) }
+            }
+        }
         // A change a service made stays its plugin's, so it can undo it and loses it on a disable.
         for (owner, change) in ordered_players(out.effects, i) {
             // A command can reply with a failure even when its ABI call succeeded.
             if paid_travel(change) and (out.fault != none or out.status == none or out.code() < 0 or out.effects.replies.position(|r| r.1) != none) { continue }
+            // What it sent went the way of its menus above, which only a call that succeeded has.
+            if let PlayerChange.Sent(upto) = change {
+                if out.fault == none and out.status != none and out.code() >= 0 { self.player_changes.push((owner, PlayerChange.Sent(menus_before + upto))) }
+                continue
+            }
             // The barrier makes it, and only calls in the server scope see it till then.
             let moves = if let PlayerChange.Handoff(_, _) = change { whole } else { false }
             if moves { self.waiting_moves.push(change.copy()) } else { self.bindings.project_player(change) }
@@ -6232,6 +6248,7 @@ impl PluginHost {
         for change in self.waiting_moves { self.bindings.project_player(change) }
         self.bindings.placed = none
         self.bindings.ordered = if self.entity_orders.is_empty() { none } else { some(Shared(self.entity_orders.copy())) }
+        self.bindings.waiting_players = if self.player_changes.is_empty() { none } else { some(Shared(self.player_changes.map(|c| c.1.copy()))) }
         self.bindings.world_changes = if self.world_changes.is_empty() { none } else { some(Shared(self.world_changes.copy())) }
         self.bindings.menu_ops = if self.menu_ops.is_empty() { none } else { some(Shared(self.menu_ops.copy())) }
         self.bindings.recipe_ops = if self.recipe_ops.is_empty() { none } else { some(Shared(self.recipe_ops.copy())) }
@@ -6723,7 +6740,8 @@ impl PluginHost {
         let lifecycle = event == EVENT_PLAYER_JOIN or event == EVENT_PLAYER_KICK or event == EVENT_PLAYER_QUIT or event == EVENT_PLAYER_TRANSFER or event == EVENT_HOT_RESTART_ADOPT
         // A plugin sets itself up in `server_started`, before any player can join, and puts itself
         // away in `server_stopping`, each once in a run, so they have the time a load has (CAL-2839).
-        let once = event == EVENT_SERVER_STARTED or event == EVENT_SERVER_STOPPING
+        let leaves = event == EVENT_SERVER_STOPPING or event == EVENT_RESTART_HANDOFF
+        let once = event == EVENT_SERVER_STARTED or leaves
         let load_call = once or (if let n = notice { n.loading } else { false })
         let budget = if load_call { Budget.Load } else if self.client == 0 { Budget.Tick } else if lifecycle { Budget.Packet } else { Budget.Client }
         let tick_limited = not load_call and event != EVENT_PLAYER_JOIN and event != EVENT_HOT_RESTART_ADOPT
@@ -6731,7 +6749,11 @@ impl PluginHost {
         for priority in 0..=PRIORITY_OBSERVE {
             let bit = 1u32 << priority
             if let r = retry { if r & bit == 0 { continue } }
-            for i in 0..self.events[at].len() {
+            let hearing = self.events[at].len()
+            for heard in 0..hearing {
+                // They put themselves away from the last to the first, as one may need what an earlier
+                // one gives it (CAL-2835).
+                let i = if leaves { hearing - 1 - heard } else { heard }
                 let (plugin, mask) = self.events[at][i]
                 if let wanted = only { if wanted != plugin { continue } }
                 if mask & bit == 0 { continue }
@@ -8011,6 +8033,19 @@ impl PluginHost {
     pub fn give_permissions(mut self, plugin: String, player: u64, nodes: own Map<String, bool>) -> Map<String, bool> {
         let s = mut self.services else return Map<String, bool>()
         return s.value.permissions.give(plugin, player, nodes)
+    }
+
+    /// Takes the first `n` of what calls did to menus out, for the server to do.
+    pub fn take_menus(mut self, n: usize) -> List<MenuOp> {
+        let now = self.menu_ops[..n].copy()
+        self.menu_ops = self.menu_ops[n..].copy()
+        self.menus_taken += u64(n)
+        return now
+    }
+
+    /// How many of those waiting come up to the number `upto` of all there were (D2930).
+    pub fn menus_up_to(self, upto: u64) -> usize {
+        return usize.wrap(upto.saturating_sub(self.menus_taken)).min(self.menu_ops.len())
     }
 
     pub fn authority_changed(mut self) {
@@ -10128,6 +10163,17 @@ impl PluginHost {
     /// Whether a plugin granted `whole_world` was put in place and hasn't had its `on_reload`.
     pub fn has_entering(self) -> bool {
         return not self.entering.is_empty()
+    }
+
+    /// Has every plugin granted `whole_world` called by `enter_reloaded` with its own version, as the
+    /// restart it was put away for failed and it goes on (CAL-2835).
+    pub fn enter_again(mut self) {
+        for id in self.load_order {
+            let i = self.find(id.copy()) else continue
+            if self.plugins[i].enabled and self.plugins[i].whole() {
+                self.entering.push((id.copy(), "{self.plugins[i].manifest.version}"))
+            }
+        }
     }
 
     /// Calls `on_reload` of the plugins granted `whole_world` that a reload put in place, with the

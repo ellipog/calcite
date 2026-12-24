@@ -758,6 +758,9 @@ Uma reinicialização a quente transferiu um jogador para este processo. Este ev
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | não | O jogador. |
 | `how` | [`enum:Adoption`](types.md#adoption) | não | Como ocorreu a transferência. |
+| `connection` | [`handle:connection`](README.md#handles) | não | A conexão. |
+| `address` | `str` | não | O endereço do cliente, ou o encaminhado pelo proxy. |
+| `transferred` | `bool` | não | Se a conexão veio de uma transferência. |
 
 ## player_move
 
@@ -1553,6 +1556,14 @@ O passo de um jogador está prestes a afundar uma placa de pressão, pisotear te
 | `player` | [`handle:player`](README.md#handles) | não | O jogador. |
 | `pos` | `block_pos` | não | O bloco. |
 
+## restart_handoff
+
+Um hot restart está prestes a salvar o mundo e entregar os jogadores ao novo processo. `on_unload` vem depois do handler do último plugin. O que um handler altera é salvo e levado para o novo processo. Os handlers rodam do último plugin carregado ao primeiro. Se o restart falhar, este processo continua, e um plugin que tem `whole_world` recebe `on_reload` com a própria versão.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 112 | 1.21 | global | não | `core` |
+
 ## menu_drag
 
 Um jogador soltou depois de arrastar uma pilha pelos espaços de um menu, antes de ela ser posta neles. Um só espaço também conta.
@@ -1965,3 +1976,153 @@ A água ou a lava está prestes a fluir de um bloco para o próximo.
 | `source` | `str` | não | O tipo da entidade por trás disso, como `minecraft:player`, ou vazio se não houver. |
 | `actor` | `nbt` | não | Quem está por trás disso, como um composto com o `uuid` em quatro inteiros. Opcional. |
 | `from` | `block_pos` | não | O bloco de onde vem, se houver. Opcional. |
+
+## structure_grow
+
+Algo está prestes a crescer em muitos blocos de uma vez: uma árvore, um cogumelo ou fungo gigante, ou o que a farinha de osso faz. Nenhum deles está lá ainda.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 157 | 1.21 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | não | O mundo. |
+| `pos` | `block_pos` | não | O bloco que cresce. |
+| `feature` | `str` | não | A feature que é, como `minecraft:fancy_oak`, ou vazio se não for nenhuma. |
+| `meal` | `bool` | não | Se é a farinha de osso que faz isso. |
+| `states` | `nbt` | sim | `blocks`, quatro inteiros para cada bloco que muda: seu x, y e z e o ID de estado de bloco em execução que ele passa a ter. O que um handler tira fica como está. |
+| `source` | `str` | não | O tipo da entidade por trás disso, como `minecraft:player`, ou vazio se não houver. |
+| `actor` | `nbt` | não | Quem está por trás disso, como um composto com o `uuid` em quatro inteiros. Opcional. |
+
+## block_dispense
+
+Um ejetor ou liberador está prestes a fazer algo com um item. Cancelar deixa o item dentro dele. O que um liberador move para um contêiner dispara `item_move` em vez disso.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 158 | 1.21 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | não | O mundo. |
+| `pos` | `block_pos` | não | O ejetor ou liberador. |
+| `item` | `item` | sim | Um do item que ele sorteou. Se outro for colocado, ele é usado no lugar, e um do que foi sorteado é gasto. |
+| `slot` | `i32` | não | O espaço em que está, de 0 a 8. |
+| `dropper` | `bool` | não | Se é um liberador. |
+| `velocity` | `vec3` | sim | A velocidade com que o item sai, só quando ele é solto. Opcional. |
+| `wearer` | `nbt` | não | Quem o vestiria, só quando há alguém, como um composto com o `uuid` em quatro inteiros. Opcional. |
+
+## sign_change
+
+Um jogador está prestes a escrever em uma placa. Cancelar deixa o texto que ela tinha.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 159 | 1.21 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador. |
+| `world` | [`handle:world`](README.md#handles) | não | O mundo. |
+| `pos` | `block_pos` | não | A placa. |
+| `front` | `bool` | não | Se é a frente da placa. |
+| `lines` | `nbt` | sim | `lines`, suas quatro linhas de cima para baixo, cada uma um componente de texto em NBT. |
+
+## portal_create
+
+Um portal está prestes a se formar: aceso em sua moldura, construído onde outro leva, ou a plataforma do End. Quem passaria por um que não é construído fica onde está.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 160 | 1.21 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | não | O mundo. |
+| `pos` | `block_pos` | não | O canto mais baixo do interior de um portal do Nether, ou o meio da plataforma. |
+| `reason` | `str` | não | `fire`, `nether_pair` ou `end_platform`. |
+| `states` | `nbt` | sim | `blocks`, quatro inteiros para cada bloco que muda: seu x, y e z e o ID de estado de bloco em execução que ele passa a ter. O que um handler tira fica como está. |
+| `source` | `str` | não | O tipo da entidade por trás disso, como `minecraft:player`, ou vazio se não houver. |
+| `actor` | `nbt` | não | Quem está por trás disso, como um composto com o `uuid` em quatro inteiros. Opcional. |
+
+## sponge_absorb
+
+Uma esponja está prestes a absorver a água ao redor. Cancelar deixa a água, e a esponja seca.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 161 | 1.21 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | não | O mundo. |
+| `pos` | `block_pos` | não | A esponja. |
+| `states` | `nbt` | sim | `blocks`, quatro inteiros para cada bloco que muda: seu x, y e z e o ID de estado de bloco em execução que ele passa a ter. O que um handler tira fica como está. |
+| `source` | `str` | não | O tipo da entidade por trás disso, como `minecraft:player`, ou vazio se não houver. |
+| `actor` | `nbt` | não | Quem está por trás disso, como um composto com o `uuid` em quatro inteiros. Opcional. |
+
+## cauldron_change
+
+Um caldeirão está prestes a encher ou esvaziar. Cancelar o deixa como está, e também o item usado nele.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 162 | 1.21 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | não | O mundo. |
+| `pos` | `block_pos` | não | O caldeirão. |
+| `was` | `u32` | não | O ID de estado de bloco em execução que ele tem agora. |
+| `state` | `u32` | sim | O ID de estado de bloco em execução que ele passa a ter. |
+| `reason` | `str` | não | `bucket_fill`, `bucket_empty`, `bottle_fill`, `bottle_empty`, `banner_wash`, `armor_wash`, `shulker_wash`, `extinguish` por quem queimava nele, ou `natural_fill`. O que se enche ou se esvazia é o balde ou a garrafa, não o caldeirão. |
+| `source` | `str` | não | O tipo da entidade por trás disso, como `minecraft:player`, ou vazio se não houver. |
+| `actor` | `nbt` | não | Quem está por trás disso, como um composto com o `uuid` em quatro inteiros. Opcional. |
+
+## tnt_prime
+
+Um bloco de TNT está prestes a ser aceso. Cancelar deixa o bloco, ou só o TNT sem acender quando o bloco some de qualquer forma.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 163 | 1.21 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | não | O mundo. |
+| `pos` | `block_pos` | não | O TNT. |
+| `reason` | `str` | não | `fire`, `redstone`, `player`, `explosion`, `projectile`, `block_break` ou `dispenser`. |
+| `source` | `str` | não | O tipo da entidade por trás disso, como `minecraft:player`, ou vazio se não houver. |
+| `actor` | `nbt` | não | Quem está por trás disso, como um composto com o `uuid` em quatro inteiros. Opcional. |
+| `from` | `block_pos` | não | O ejetor que o acendeu, se foi um. Opcional. |
+
+## lectern_take
+
+Um jogador está tirando o livro de um atril. Cancelar o deixa lá.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 180 | 1.21 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador. |
+| `pos` | `block_pos` | não | O atril. |
+| `item` | `item` | não | O livro. |
+
+## book_edit
+
+Um jogador escreveu em um livro ou o assinou, e o servidor está prestes a guardar isso. Cancelar deixa o livro como estava.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 181 | 1.21 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador. |
+| `slot` | `i32` | não | O espaço da barra rápida onde o livro está, a partir de 0, ou 40 para a mão secundária. |
+| `before` | `item` | não | O livro como está. |
+| `after` | `item` | sim | O livro como ficará. |
+| `signing` | `bool` | não | Se o assinou, o que o torna um livro escrito. |

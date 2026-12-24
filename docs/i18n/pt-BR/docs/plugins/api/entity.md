@@ -374,7 +374,7 @@ Resultado: [`handle:entity`](README.md#handles). A entidade.
 
 ## entity_body
 
-O que uma entidade é agora e os dados salvos dela não dizem, inclusive um jogador, como um compound NBT: `number`, o ID que vai nos pacotes; `box`, a caixa de colisão em seis números decimais; `eyes`, a que altura ficam os olhos; `pose`; `vehicle` e `passengers`, por UUID; `flags`, uma lista do que vale entre `water`, `lava`, `rain`, `snow`, `bubbles`, `gliding`, `swimming`, `sneaking`, `sprinting`, `glowing`, `invisible`, `climbing` e `blocking`; `ticks`, há quanto tempo ela vive; e, quando houver, `target`, `killer`, `hand` e `using` do item em uso, `ready`, o quanto o próximo golpe já carregou, e `last_damage`.
+O que uma entidade é agora e os dados salvos dela não dizem, inclusive um jogador, como um compound NBT: `number`, o ID que vai nos pacotes; `box`, a caixa de colisão em seis números decimais; `eyes`, a que altura ficam os olhos; `pose`; `vehicle` e `passengers`, por UUID; `flags`, uma lista do que vale entre `water`, `lava`, `rain`, `snow`, `bubbles`, `gliding`, `swimming`, `sneaking`, `sprinting`, `glowing`, `invisible`, `climbing` e `blocking`; `ticks`, há quanto tempo ela vive; e, quando houver, `target`, `killer`, `hand` e `using` do item em uso, e `last_damage`. O guia de entidades lista todas as chaves.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
@@ -429,7 +429,7 @@ Resultado: [`layouts:EntitySnapshot`](types.md#entitysnapshot). Um retrato por e
 
 ## entity_act
 
-Faz algo com uma entidade, inclusive um jogador, na hora, para que a próxima chamada leia o que resultou disso. O que a chamada tinha deixado na fila para entidades é feito antes. Continua feito mesmo que a chamada falhe depois e não dispara eventos nos plugins: quem chama sabe o que fez. Durante o tratamento de um evento, o servidor está no meio de um passo, então ali a ação é feita quando o passo termina e a resposta é `{later: 1b}`. Uma ação cujo nome começa com `get_` só olha, então também responde ali. O guia de entidades lista o que pode ser feito.
+Faz algo com uma entidade, inclusive um jogador, na hora, para que a próxima chamada leia o que resultou disso. O que a chamada tinha deixado na fila para entidades é feito antes. Continua feito mesmo que a chamada falhe depois e não dispara eventos nos plugins: quem chama sabe o que fez. Durante o tratamento de um evento, o servidor está no meio de um passo, então ali a ação é feita quando o passo termina e a resposta é `{later: 1b}`. O que um plugin nativo pede sempre espera assim. Uma ação cujo nome começa com `get_` só olha, então também responde em um handler, mas retorna `wrong_phase` a um plugin nativo. O guia de entidades lista o que pode ser feito.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
@@ -449,7 +449,7 @@ Resultado: `bytes`. O que resultou, como um compound NBT, ou nada.
 
 ## world_act
 
-Faz algo em um mundo na hora, como `entity_act` faz com uma entidade: `explode`, e `get_ray`, que só olha. O guia de entidades diz o que cada uma precisa.
+Faz algo em um mundo na hora, como `entity_act` faz com uma entidade: `explode`, e `get_ray`, `get_near` e `get_saved`, que só olham. O guia de entidades diz o que cada uma precisa.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
