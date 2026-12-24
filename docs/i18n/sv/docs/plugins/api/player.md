@@ -1241,7 +1241,7 @@ Alla med sparade data på den här servern, inloggade eller inte. Anropet läser
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 514 | 1.26 | server | ingen | `core` | versionstålig |
+| 514 | 1.27 | server | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_players_known(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
@@ -1255,7 +1255,7 @@ Hur långt en spelare har kommit med ett framsteg, efter det som detta anrop har
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 520 | 1.26 | server | ingen | `core` | versionstålig |
+| 520 | 1.27 | server | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_player_advancement_read(uint64_t ctx, uint64_t player, const uint8_t* id_ptr, size_t id_len, uint8_t* out_ptr, size_t out_cap);
@@ -1274,7 +1274,7 @@ Ger en spelare ett kriterium i ett framsteg, eller tar tillbaka det. Det sista e
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 521 | 1.26 | server | `world_write` | `core` | versionstålig |
+| 521 | 1.27 | server | `world_write` | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_player_advancement_change(uint64_t ctx, uint64_t player, const uint8_t* id_ptr, size_t id_len, const uint8_t* criterion_ptr, size_t criterion_len, uint32_t grant, uint32_t* out);
@@ -1295,7 +1295,7 @@ Får en spelare att hålla en annan plats i snabbfältet.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 534 | 1.26 | server | `world_write` | `core` | versionstålig |
+| 534 | 1.27 | server | `world_write` | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_player_select_slot(uint64_t ctx, uint64_t player, int32_t slot);
@@ -1314,7 +1314,7 @@ Hur länge en spelare måste vänta innan en grupp föremål kan användas igen.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 535 | 1.26 | server | ingen | `core` | versionstålig |
+| 535 | 1.27 | server | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_player_cooldown(uint64_t ctx, uint64_t player, const uint8_t* group_ptr, size_t group_len);
@@ -1333,7 +1333,7 @@ Sätter hur länge en spelare måste vänta innan en grupp föremål kan använd
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 536 | 1.26 | server | `world_write` | `core` | versionstålig |
+| 536 | 1.27 | server | `world_write` | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_player_set_cooldown(uint64_t ctx, uint64_t player, const uint8_t* group_ptr, size_t group_len, int32_t ticks);
@@ -1353,7 +1353,7 @@ Recepten i en spelares receptbok.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 546 | 1.26 | server | ingen | `core` | versionstålig |
+| 546 | 1.27 | server | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_recipe_book_read(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
@@ -1371,7 +1371,7 @@ Lägger recept i en spelares receptbok, eller tar ut dem ur den. ID:n som inte h
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 547 | 1.26 | server | `world_write` | `core` | versionstålig |
+| 547 | 1.27 | server | `world_write` | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_recipe_book_change(uint64_t ctx, uint64_t player, const uint8_t* recipes_ptr, size_t recipes_len, uint32_t learn, int32_t* out);

@@ -32,8 +32,8 @@ extern "C" {
 #endif
 
 #define CALCITE_V1_ABI_MAJOR 1u
-#define CALCITE_V1_ABI_MINOR 26u
-#define CALCITE_V1_ABI_VERSION 0x1001au
+#define CALCITE_V1_ABI_MINOR 27u
+#define CALCITE_V1_ABI_VERSION 0x1001bu
 #define CALCITE_V1_FN_COUNT 705u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
@@ -2546,7 +2546,8 @@ typedef struct CalciteHostV1 {
     int32_t (*world_game_rule)(void* host, uint64_t ctx, uint64_t world, const uint8_t* rule_ptr, size_t rule_len, uint8_t* out_ptr, size_t out_cap);
     int32_t (*player_move_by)(void* host, uint64_t ctx, uint64_t player, const uint8_t* by_ptr, size_t by_len);
     int32_t (*inventory_set_virtual_interactive)(void* host, uint64_t ctx, uint64_t inventory, uint64_t put, uint64_t take);
-    void* reserved_426[75];
+    int32_t (*connection_resend_chunk)(void* host, uint64_t ctx, uint64_t connection, int32_t chunk_x, int32_t chunk_z);
+    void* reserved_427[74];
     int32_t (*command_add)(void* host, uint64_t ctx, const uint8_t* spec_ptr, size_t spec_len, uint64_t* out);
     int32_t (*command_remove)(void* host, uint64_t ctx, uint64_t command);
     int32_t (*player_run_command)(void* host, uint64_t ctx, uint64_t player, const uint8_t* line_ptr, size_t line_len);
@@ -3598,7 +3599,7 @@ CALCITE_V1_IMPORT("connection_protocol_set") int32_t calcite_v1_connection_proto
  * disabled), `encrypted` (Byte), `compressed` (Byte), `translated` (Byte), `host` (String, where
  * the client connected), `typed_host` (String, what the player typed, which differs from `host`
  * when an SRV record sent them on; only clients since 26.4 say so, and otherwise it's `host`),
- * `port` (Int), `peer_ip` (String), `peer_port` (Int) and, since 1.26, `transferred` (Byte),
+ * `port` (Int), `peer_ip` (String), `peer_port` (Int) and, since 1.27, `transferred` (Byte),
  * whether another server sent the client here, `brand` (String), what the client calls itself,
  * missing until it says so, `channels` (List of String), the custom payload channels the client
  * announced, and `options` (Compound), the client's own: `locale` (String), `view_distance` (Int),
@@ -4636,6 +4637,23 @@ CALCITE_V1_IMPORT("player_move_by") int32_t calcite_v1_player_move_by(uint64_t c
  * last slot, and `denied` for another plugin's menu or one that's already open. (ID 425)
  */
 CALCITE_V1_IMPORT("inventory_set_virtual_interactive") int32_t calcite_v1_inventory_set_virtual_interactive(uint64_t ctx, uint64_t inventory, uint64_t put, uint64_t take);
+/* Sends a translated client one chunk it has once more, for one that's better off with the chunk
+ * than with what changed in it. A game up to 1.13.2 works out the light for each block of a
+ * `section_blocks_update` by itself, for example, and stands still for a large floor high above
+ * the ground. After a successful call the chunk goes before those `connection_resend` queued, in
+ * the room the chunks the client's still to get leave, as soon as light has been through what
+ * changed before the call, most often within a few ticks. It's a `level_chunk_with_light` with
+ * what the chunk holds when it's sent, and reaches the plugin as a frame like any other. The
+ * client keeps the chunk meanwhile, so what changes and moves in it is sent as before. Asked for
+ * again while it waits, a chunk goes at most twice, the last time with everything from before the
+ * last call. With 1,024 of them waiting, one more has every chunk the client has sent, as
+ * `connection_resend` does. Nothing is sent for one the client doesn't have, or one more than 33
+ * from the player on either axis. Returns `bad_argument` for a chunk outside the world, `denied`
+ * in `PRIORITY_OBSERVE` or if this plugin didn't claim the connection with `connection_translate`,
+ * `wrong_phase` outside play and on `closed`, `accepted` and auth-provider calls, and
+ * `stale_handle` for another connection. (ID 426)
+ */
+CALCITE_V1_IMPORT("connection_resend_chunk") int32_t calcite_v1_connection_resend_chunk(uint64_t ctx, uint64_t connection, int32_t chunk_x, int32_t chunk_z);
 /* Registers a command, as `command_register` does, once the plugin has loaded. Players have it in
  * the commands they're sent next, by the next tick. If the call faults, it isn't registered. A
  * plugin can have 4096 commands. (ID 501)

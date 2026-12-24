@@ -210,7 +210,7 @@ int32_t calcite_v1_plugin_limits(uint64_t ctx, uint8_t* out_ptr, size_t out_cap)
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 651 | 1.26 | region, global, net, server, live | 无 | `core` | 不绑定协议版本 |
+| 651 | 1.27 | region, global, net, server, live | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_console_send(uint64_t ctx, const uint8_t* message_ptr, size_t message_len);
@@ -228,7 +228,7 @@ int32_t calcite_v1_console_send(uint64_t ctx, const uint8_t* message_ptr, size_t
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 653 | 1.26 | region, global, net, server, live | 无 | `core` | 不绑定协议版本 |
+| 653 | 1.27 | region, global, net, server, live | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_part_running(uint64_t ctx, const uint8_t* name_ptr, size_t name_len);
@@ -246,7 +246,7 @@ int32_t calcite_v1_part_running(uint64_t ctx, const uint8_t* name_ptr, size_t na
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 655 | 1.26 | global, net, server, live | 无 | `core` | 不绑定协议版本 |
+| 655 | 1.27 | global, net, server, live | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_guards_logins(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, uint32_t on);
