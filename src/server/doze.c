@@ -47,8 +47,8 @@ extern char **environ;
 enum {
     // The connections it has at once. One more takes the place of the oldest.
     MOST = 48,
-    // As long as a connection that hasn't come to play may take, in seconds: the gate's `STRAY_MS`.
-    STRAY_S = 30,
+    // As long as a connection that hasn't come to play may take, as the gate's `STRAY_MS`.
+    STRAY_MS = 30000,
     // The most it looks at of what a client sent: more than the longest handshake there is.
     LOOK = 4096,
     PAGE_AT_LEAST = 4096,
@@ -126,9 +126,10 @@ DOZE long call(long n, long a, long b, long c, long d, long e, long f) {
 #endif
 }
 
-DOZE uint32_t now_s(Doze *d) {
+// In ms, which begins again after 49 days, so only how long it is between two of them says something.
+DOZE uint32_t now_ms(Doze *d) {
     call(SYS_clock_gettime, CLOCK_MONOTONIC, (long)&d->u.time, 0, 0, 0, 0);
-    return (uint32_t)d->u.time.tv_sec;
+    return (uint32_t)((uint64_t)d->u.time.tv_sec * 1000 + (uint64_t)d->u.time.tv_nsec / 1000000);
 }
 
 DOZE void rest_ms(Doze *d, long ms) {
@@ -332,13 +333,13 @@ DOZE int take(Doze *d, uint32_t *at) {
         if (fd == -EMFILE || fd == -ENFILE || fd == -ENOBUFS || fd == -ENOMEM) rest_ms(d, 100);
         return 1;
     }
-    uint32_t slot = MOST, oldest = 0;
+    uint32_t slot = MOST, oldest = 0, now = now_ms(d);
     for (uint32_t i = 0; i < MOST; i++) {
         if (d->passed.client[i].fd < 0) {
             slot = i;
             break;
         }
-        if (d->passed.client[i].since < d->passed.client[oldest].since) oldest = i;
+        if (now - d->passed.client[i].since > now - d->passed.client[oldest].since) oldest = i;
     }
     if (slot == MOST) {
         slot = oldest;
@@ -348,7 +349,7 @@ DOZE int take(Doze *d, uint32_t *at) {
     c->fd = (int32_t)fd;
     c->stage = NEW;
     c->sent = 0;
-    c->since = now_s(d);
+    c->since = now;
     d->passed.clients += 1;
     d->u.n = 1;
     call(SYS_setsockopt, fd, IPPROTO_TCP, TCP_NODELAY, (long)&d->u.n, 4, 0);
@@ -370,16 +371,16 @@ DOZE int wait_for_it(Doze *d) {
     for (;;) {
         long most = -1;
         if (d->passed.clients > 0) {
-            uint32_t now = now_s(d);
+            uint32_t now = now_ms(d);
             for (uint32_t i = 0; i < MOST; i++) {
                 Client *c = &d->passed.client[i];
                 if (c->fd < 0) continue;
                 uint32_t had = now - c->since;
-                if (had >= STRAY_S) {
+                if (had >= STRAY_MS) {
                     drop(d, c);
                     continue;
                 }
-                long left = (long)(STRAY_S - had) * 1000;
+                long left = (long)(STRAY_MS - had);
                 if (most < 0 || left < most) most = left;
             }
         }
@@ -565,7 +566,17 @@ static int passed_from(char stage, Passed *p, char **letter) {
     return (int)fd;
 }
 
-// Where this start of the program is the one that waits, waits, and never returns.
+// Where it can't wait, and has all its memory still: this start of the program goes on as the one after.
+static void go_on(Doze *d) {
+    d->passed.why = WOKE_LOST;
+    if (pwrite(d->state, &d->passed, sizeof d->passed, 0) == (ssize_t)sizeof d->passed) *d->letter = 'w';
+    if (d->exe >= 0) close(d->exe);
+    if (d->signals >= 0) close(d->signals);
+    if (d->poll >= 0) close(d->poll);
+    munmap(d, sizeof *d);
+}
+
+// Where this start of the program is the one that waits, waits, and returns only if it can't.
 void calcite_doze_stage(void) {
     Doze *d = doze_new();
     if (!d) return;
@@ -583,6 +594,14 @@ void calcite_doze_stage(void) {
     d->input = 0;
     d->exe = open_own();
     fcntl(d->passed.listener, F_SETFL, fcntl(d->passed.listener, F_GETFL) | O_NONBLOCK);
+    sigset_t set;
+    quiet_signals(&set);
+    sigprocmask(SIG_BLOCK, &set, NULL);
+    d->signals = signalfd(-1, &set, SFD_NONBLOCK | SFD_CLOEXEC);
+    if (d->exe < 0 || d->signals < 0 || !doze_watch(d)) {
+        go_on(d);
+        return;
+    }
     // The runtime's handlers go with the rest of the program, so none may be called from here on.
     signal(SIGPIPE, SIG_IGN);
     for (int s = 1; s < NSIG; s++) {
@@ -595,12 +614,8 @@ void calcite_doze_stage(void) {
     }
     stack_t none = {.ss_flags = SS_DISABLE};
     sigaltstack(&none, NULL);
-    sigset_t set;
-    quiet_signals(&set);
-    sigprocmask(SIG_BLOCK, &set, NULL);
     // Those that ended while the program was being put in place, which nothing says again.
     while (waitpid(-1, NULL, WNOHANG) > 0) {}
-    d->signals = signalfd(-1, &set, SFD_NONBLOCK | SFD_CLOEXEC);
     long page = sysconf(_SC_PAGESIZE);
     d->page = (uintptr_t)page;
     d->code = (uintptr_t)__start_calcite_doze & ~((uintptr_t)page - 1);
@@ -608,7 +623,6 @@ void calcite_doze_stage(void) {
     // Another thread would lose its memory too. None has been started, or it keeps all it has.
     struct stat tasks;
     if (stat("/proc/self/task", &tasks) == 0 && tasks.st_nlink == 3) d->maps = open("/proc/self/maps", O_RDONLY | O_CLOEXEC);
-    if (d->signals < 0 || !doze_watch(d)) wake(d, WOKE_LOST);
     doze(d);
 }
 

@@ -447,6 +447,8 @@ struct Supervisor {
     // When it said it's stopping to sleep, and, once it has, what it left to answer with.
     dozing: Instant? = none
     asleep: Slept? = none
+    // SIGUSR2 came on the way there, which its server had no more time for.
+    wake_asked: bool = false
     limits: SleepLimits = SleepLimits {}
     details: List<(String, String)> = List<(String, String)>()
     reported: String? = none
@@ -667,6 +669,7 @@ impl Supervisor {
         self.stopping = false
         self.dozing = none
         self.asleep = none
+        self.wake_asked = false
         self.exit_code = none
         self.details.clear()
         self.reported = none
@@ -722,7 +725,11 @@ impl Supervisor {
         }
         // Behind the gate, it listens on no port, and connects to the gate for each client.
         if let p = self.proxy {
-            command = command.args([String("--gate-socket"), p.local.copy(), String("--gate-port"), "{p.port}", String(GATE_SENDS), String(GATE_PARTS), String(SUPERVISOR_SLEEP)])
+            command = command.args([String("--gate-socket"), p.local.copy(), String("--gate-port"), "{p.port}", String(GATE_SENDS), String(GATE_PARTS)])
+            // Without these it can't tell that a server is gone, nor that something's typed.
+            if self.libc != none {
+                command = command.arg(SUPERVISOR_SLEEP)
+            }
         }
         if let report = after {
             command = command.args([String("--after-crash"), report.copy()])
@@ -1069,6 +1076,8 @@ impl Supervisor {
         while let s = take() {
             if s == Signal.Terminate or s == Signal.Interrupt or s == Signal.Hangup {
                 self.stop_asked = true
+            } else if s == Signal.User2 and self.dozing != none {
+                self.wake_asked = true
             }
             if let c = self.control {
                 self.net.write(c, signal_line(s))
@@ -1782,6 +1791,11 @@ impl Supervisor {
         }
         self.say(Level.Info, log_supervisor_asleep(loc))
         unsafe { cx_alloc_idle() }
+        self.sleep_on()
+    }
+
+    // Waits, as `sleep` does, till the server's to be started again.
+    fn sleep_on(mut self) {
         var events = List<Event>()
         var dozes = self.limits.dozes and can_doze()
         // Looks before it waits: somebody may have come while the server saved.
@@ -1822,6 +1836,11 @@ impl Supervisor {
                 continue
             }
             self.woken_by(Why.Signal(signal_number(s)))
+            return true
+        }
+        if self.wake_asked {
+            self.wake_asked = false
+            self.woken_by(Why.Signal(signal_number(Signal.User2)))
             return true
         }
         var joining = false
@@ -1867,27 +1886,35 @@ impl Supervisor {
         self.out.flush()
         let p = self.proxy else return
         let listener = self.net.listen_socket(p.port) else return
-        doze(listener, p.status_frame(), Kept { program: self.program.copy(), host: self.host.copy(), crashes: self.crashes.copy() })
+        doze(listener, p.status_frame(), Kept { program: self.program.copy(), host: self.host.copy(), local: p.local.copy(), crashes: self.crashes.copy() })
     }
 
     // This process again after it waited in `server.doze`: it takes back what it kept, the port and the
     // clients that came.
     fn wake(mut self, w: own Woken) {
+        var local = String()
         match Kept.from_bytes(w.kept) {
             ok(kept) => {
                 self.program = kept.program
                 self.host = kept.host
                 self.crashes = kept.crashes
+                local = kept.local
             },
             err(_) => {},
         }
-        match Proxy.woken(self.net, w.listener, w.status) {
+        match Proxy.woken(self.net, w.listener, w.status, local) {
             ok(gate) => {
                 var p = gate
                 for (socket, listing, listed) in w.clients {
                     p.take_on(socket, listing, listed)
                 }
                 self.proxy = some(p)
+                if w.why == Why.Lost {
+                    // It couldn't wait there, so it goes on here.
+                    self.limits.dozes = false
+                    self.sleep_on()
+                    return
+                }
             },
             err(_) => {
                 // The port's lost: it's opened again, or the server listens itself.
