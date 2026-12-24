@@ -20,11 +20,11 @@ import plugin.isolation.{Budget}
 import plugin.loader.{Notice, PluginHost, Settings}
 import plugin.abi_v1.{AbiHandle, CALL_KIND_CONFIG_TASK, CALL_KIND_MESSAGE, CALL_KIND_PACKET, CALL_KIND_TASK, DIRECTION_CLIENTBOUND, DIRECTION_SERVERBOUND, HANDLE_CONNECTION, HANDLE_SUBSCRIPTION, PRIORITY_EARLY, PRIORITY_NORMAL, PRIORITY_OBSERVE, PROTOCOL_STATE_CONFIGURATION, PROTOCOL_STATE_HANDSHAKE, PROTOCOL_STATE_LOGIN, PROTOCOL_STATE_PLAY, PROTOCOL_STATE_STATUS, REGISTRY_BLOCK, REGISTRY_ITEM, SCOPE_NET, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_CONFLICT, STATUS_DENIED, STATUS_NOT_FOUND, STATUS_OK, STATUS_STALE_HANDLE, STATUS_UNSUPPORTED, STATUS_WRONG_PHASE}
 import plugin.net_hooks.{CLIENTBOUND_CONFIGURATION_PACKETS, CLIENTBOUND_PLAY_PACKETS, ConnHooks, Finish, MAX_CHANNEL_NAME, MAX_CLIENT_CHANNELS, MAX_PAYLOAD, NetActions, NetHooks, NetPlugins, OutCall, OutSetting, Outgoing, PLUGIN_TASK_TIMEOUT_MS, TaskStep, body, connection_handle, interceptable, keeps, out_packet_name, out_rule, packet_bytes, packet_name, sendable, split_channels, split_host}
-import protocol.chat.{ServerboundChatCommand}
+import protocol.chat.{ChatTypeBound, ClientboundPlayerChat, FilterMask, MessageSignature, PackedSignature, ServerboundChatCommand, SignedBody}
 import protocol.codec.{Codec}
 import protocol.common.{ClientboundCustomPayload, ClientboundDisconnect, ServerboundCustomPayload, ServerboundKeepAlive}
 import protocol.configuration.{ClientboundFinishConfiguration, ClientboundRegistryData, ServerboundFinishConfiguration, ServerboundSelectKnownPacks}
-import protocol.play.{Abilities, ClientboundEntityEvent, ClientboundLogin, ClientboundPlayerAbilities, ClientboundPlayerInfoUpdate, ClientboundSetPlayerTeam, ClientboundSystemChat, ServerboundContainerClick, UPDATE_DISPLAY_NAME}
+import protocol.play.{Abilities, ClientboundEntityEvent, ClientboundLogin, ClientboundPlayerAbilities, ClientboundPlayerInfoUpdate, ClientboundSetPlayerTeam, ClientboundSystemChat, ServerboundContainerClick, SpawnInfo, UPDATE_DISPLAY_NAME}
 import protocol.handshake.{ClientIntent, ClientIntention}
 import protocol.ids.{game_version, packet_names}
 import protocol.login.{ClientboundCustomQuery, ServerboundCustomQueryAnswer, ServerboundHello, ServerboundLoginAcknowledged}
@@ -47,6 +47,7 @@ import std.time.{Timestamp}
 import test.login.{forwarded}
 import test.support.loopback
 import test.support.loopback.{Peer}
+import world.modes.{GameType, PreviousGameType}
 
 fn check(got: String, want: String, what: String) {
     if got != want {
@@ -1424,7 +1425,7 @@ fn outbound_rules() {
     for name in ["keep_alive", "ping", "registry_data", "update_tags", "update_enabled_features"] {
         observed.push((config, State.Configuration, name))
     }
-    for name in ["keep_alive", "ping", "pong_response", "login", "respawn", "player_position", "set_chunk_cache_center", "set_chunk_cache_radius", "forget_level_chunk", "block_changed_ack", "set_held_slot", "player_abilities", "set_camera", "commands", "update_tags", "game_event", "player_chat", "mount_screen_open", "container_close", "open_sign_editor", "set_passengers", "move_vehicle"] {
+    for name in ["keep_alive", "ping", "pong_response", "respawn", "player_position", "set_chunk_cache_center", "set_chunk_cache_radius", "forget_level_chunk", "block_changed_ack", "set_held_slot", "player_abilities", "set_camera", "commands", "update_tags", "game_event", "mount_screen_open", "container_close", "open_sign_editor", "set_passengers", "move_vehicle"] {
         observed.push((play, State.Play, name))
     }
     for (state, at, name) in observed {
@@ -1437,6 +1438,7 @@ fn outbound_rules() {
     let rules: List<(u32, State, str, str)> = [
         (config, State.Configuration, "select_known_packs", "c-"), (config, State.Configuration, "code_of_conduct", "c-"),
         (config, State.Configuration, "resource_pack_push", "c-u"), (config, State.Configuration, "custom_payload", "--"),
+        (play, State.Play, "login", "c-i~bl~v~v~v~b~b~bvsbb"), (play, State.Play, "player_chat", "--vuvgsiiiin"),
         (play, State.Play, "level_chunk_with_light", "c-ii"), (play, State.Play, "set_cursor_item", "c-"),
         (play, State.Play, "player_info_update", "c-"), (play, State.Play, "set_time", "c-"),
         (play, State.Play, "map_item_data", "c-"), (play, State.Play, "set_health", "c-"),
@@ -1460,6 +1462,58 @@ fn outbound_rules() {
     // A replacement keeps the fields it must as they were, and can change the rest.
     let kept = [keeps("vv", [0x85u8, 0x01, 3, 9], [0x85u8, 0x01, 3, 7]), keeps("vv", [0x85u8, 0x01, 3, 9], [0x85u8, 0x01, 4, 9]), keeps("vvh", [1u8, 2, 0, 5, 9], [1u8, 2, 0, 5]), keeps("vvh", [1u8, 2, 0, 5, 9], [1u8, 2, 0]), keeps("sb", [2u8, 97, 98, 3, 1], [2u8, 97, 98, 3, 0]), keeps("sb", [2u8, 97, 98, 3], [2u8, 97, 99, 3]), keeps("uv", [1u8], [2u8]), keeps("", [1u8], [2u8]), keeps("ii", [0u8, 0, 0, 1, 255, 255, 255, 254, 7], [0u8, 0, 0, 1, 255, 255, 255, 254, 8]), keeps("ii", [0u8, 0, 0, 1, 255, 255, 255, 254, 7], [0u8, 0, 0, 1, 255, 255, 255, 253, 7])]
     check("{kept}", "[true, false, true, false, true, false, true, true, true, false]", "the kept fields")
+}
+
+// What of a login and of a chat message may be another, and what not (D2934).
+fn kept_of_login_and_chat() {
+    let at = PROTOCOL_STATE_PLAY
+    let spawn = SpawnInfo { dimension_type: 2, dimension: id("overworld"), game_type: GameType.Survival, previous_game_type: PreviousGameType { mode: none }, is_flat: false, last_death_location: none, portal_cooldown: 300, sea_level: 63 }
+    let login = ClientboundLogin { player_id: 7, hardcore: false, levels: [id("overworld"), id("the_nether")], max_players: 200, chunk_radius: 10, simulation_distance: 8, reduced_debug_info: false, show_death_screen: true, do_limited_crafting: false, spawn: spawn, online_mode: true, enforces_secure_chat: false }
+    let rule = out_rule(at, "login").keep
+    let was = written(login)
+    var other = login.copy()
+    other.hardcore = true
+    other.max_players = 5
+    other.chunk_radius = 300
+    other.reduced_debug_info = true
+    other.spawn.is_flat = true
+    other.enforces_secure_chat = true
+    yes(keeps(rule, was, was) and keeps(rule, was, written(other)), "what a login may say otherwise")
+    var changed: List<ClientboundLogin> = []
+    for _ in 0..5 { changed.push(login.copy()) }
+    changed[0].player_id = 8
+    changed[1].levels = [id("overworld")]
+    changed[2].spawn.dimension = id("the_nether")
+    changed[3].spawn.game_type = GameType.Creative
+    changed[4].spawn.dimension_type = 1
+    check("{changed.map(|l| keeps(rule, was, written(l)))}", "[false, false, false, false, false]", "what it has to say")
+    yes(not keeps(rule, was, was[..20].copy()), "a login cut short")
+
+    let signature = MessageSignature { bytes: "b".repeat(256).to_bytes() }
+    let seen: List<PackedSignature> = [PackedSignature { id: 3, full: none }, PackedSignature { id: -1, full: some(signature.copy()) }]
+    let said = SignedBody { content: "hello", time_stamp: 1234, salt: 918, last_seen: seen }
+    let chat = ClientboundPlayerChat { global_index: 200, sender: Uuid.new(1, 2), index: 4, signature: some(signature.copy()), body: said, unsigned_content: none, filter_mask: FilterMask.PassThrough, chat_type: ChatTypeBound { chat_type: 0, name: Component.literal("Steve"), target_name: none } }
+    let chat_rule = out_rule(at, "player_chat").keep
+    let sent = written(chat)
+    var shown_otherwise = chat.copy()
+    shown_otherwise.unsigned_content = some(Component.literal("HELLO"))
+    shown_otherwise.chat_type.name = Component.literal("[Admin] Steve")
+    yes(keeps(chat_rule, sent, sent) and keeps(chat_rule, sent, written(shown_otherwise)), "what a message may show")
+    var others: List<ClientboundPlayerChat> = []
+    for _ in 0..5 { others.push(chat.copy()) }
+    others[0].global_index = 201
+    others[1].signature = none
+    others[2].body.content = "hullo"
+    others[3].body.last_seen = [PackedSignature { id: 3, full: none }]
+    others[4].index = 5
+    check("{others.map(|c| keeps(chat_rule, sent, written(c)))}", "[false, false, false, false, false]", "what's signed, counted and kept")
+}
+
+// What's in a packet, without its ID.
+fn written<T: Wire>(p: T) -> List<u8> {
+    var w = Writer.new()
+    p.write(mut w)
+    return w.into_bytes()
 }
 
 // Declaring clientbound interceptions, and `packet_intercept_for` while loading (CAL-2072).
@@ -1678,6 +1732,7 @@ pub fn main() {
     intercepted_status_tcp(false)
     intercepted_status_tcp(true)
     outbound_rules()
+    kept_of_login_and_chat()
     outbound_declared()
     outbound_calls()
     outbound_settings()

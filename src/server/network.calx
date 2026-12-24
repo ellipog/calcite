@@ -64,7 +64,7 @@ import pack.resources.{folder_ids, templates_now}
 import plugin.abi_v1.{EVENT_PLAYER_EXPERIENCE_GAIN, EVENT_PLAYER_LEVEL_CHANGE}
 import plugin.abi_v1.{AbiHandle, DIRECTION_CLIENTBOUND, DIRECTION_SERVERBOUND, HANDLE_CONNECTION, PROTOCOL_STATE_CONFIGURATION, PROTOCOL_STATE_HANDSHAKE, PROTOCOL_STATE_LOGIN, PROTOCOL_STATE_PLAY, STATUS_BAD_HANDLE, STATUS_OK, STATUS_STALE_HANDLE, STATUS_WRONG_PHASE}
 import plugin.abi_v1.{FRAME_DIRECTION_ACCEPTED, TRANSLATE_FLAG_NOTIFY_ACCEPTED, TRANSLATE_FLAG_OWN_LOGIN}
-import plugin.net_hooks.{ConnHooks, FrameOp, FrameResult, HandshakeInfo, InterceptStep, NetActions, NetHooks, PLUGIN_TASK_TIMEOUT_MS, TaskStep, connection_handle, packet_bytes}
+import plugin.net_hooks.{ConnHooks, FrameOp, FrameResult, HandshakeInfo, InterceptStep, NetActions, NetHooks, NetPlugins, PLUGIN_TASK_TIMEOUT_MS, TaskStep, connection_handle, packet_bytes}
 import plugin.loader.{Driver, Entry as PluginEntry, PluginHost, Problem as PluginProblem, ReloadAsked, ReloadRegistries, Runtime, Settings as PluginSettings}
 import plugin.bundle.{Artifact}
 import plugin.block_views.{BlockView}
@@ -146,7 +146,7 @@ import plugin.combat.{sweep_answer, sweep_input}
 import plugin.combat.{shield_answer, shield_input}
 import plugin.abi_v1.{PROVIDER_COMBAT_OP_SHIELD}
 import plugin.abi_v1.{DamageSource, PROVIDER_BLOCK_RULES, PROVIDER_BLOCK_RULES_OP_NEIGHBOR_CHANGED, PROVIDER_BLOCK_RULES_OP_RANDOM_TICK, PROVIDER_COMBAT, REGISTRY_DAMAGE_TYPE}
-import plugin.abi_v1.{BlockPowerCall, PROVIDER_BLOCK_RULES_OP_REDSTONE_POWER}
+import plugin.abi_v1.{BlockPowerCall, HANDLE_SUBSCRIPTION, PRIORITY_NORMAL, PROVIDER_BLOCK_RULES_OP_REDSTONE_POWER}
 import plugin.block_rules.{neighbor_input, power_answer, power_input, random_tick_input, rule_answer, rule_handler}
 import plugin.abi_v1.{PROVIDER_SPAWNING, PROVIDER_SPAWNING_OP_CAPS, PROVIDER_SPAWNING_OP_NATURAL, PROVIDER_SPAWNING_OP_RAID_WAVE, PROVIDER_SPAWNING_OP_SPAWNER_BLOCK, PROVIDER_SPAWNING_OP_SPECIAL, PROVIDER_SPAWNING_OP_TRIAL_SPAWNER}
 import plugin.spawning.{CAPS_CHAIN, NATURAL_TARGETS, RAID_CHAIN, RaidWaveAnswer, RaidWaveLimits, SPAWNER_CHAIN, SPECIAL_TARGETS, TRIAL_CHAIN, SpawnCaps, SpawnChoice, SpawnerAnswer, caps_answer, raid_wave_answer, spawn_choices, spawner_answer, spawning_handler, spawning_input}
@@ -12948,6 +12948,8 @@ struct Carried {
     // In the old process, whether the connection was handed over, which closes if the new process
     // fails after it took the players, whose streams went on there.
     handed: bool = false
+    // Whether a plugin had the chat message that was just on its way dropped, so nothing's to be kept of it.
+    chat_dropped: bool = false
     // Whether secure chat was said to be enforced as the client logged in, which a carried
     // connection keeps, `secure`, whatever this process would say now.
     told_secure: bool = false
@@ -157942,7 +157944,10 @@ impl Network {
         }
         let body = SignedBody { content: message.body.content.copy(), time_stamp: message.body.time_stamp, salt: message.body.salt, last_seen: seen }
         let packet = ClientboundPlayerChat { global_index: index, sender: message.sender, index: message.index, signature: message.signature.copy(), body: body, unsigned_content: shown.copy(), filter_mask: mask, chat_type: chat.copy() }
+        con.carried.chat_dropped = false
         self.send(mut con, packet, State.Play)
+        // One a plugin dropped isn't in the client's cache, nor will the client say it saw it.
+        if con.carried.chat_dropped { return }
         let signature = message.signature else return
         con.player.signatures.push(message.body.last_seen, some(signature.copy()))
         con.player.last_seen.add_pending(signature)
@@ -175471,6 +175476,11 @@ impl Network {
             match self.intercept_out(mut con, sent_now.1, shown, client_ids) {
                 some(kept) => kept,
                 none => {
+                    // The client counts the messages it gets, so the next takes this one's place (D2934).
+                    if sent_now == (State.Play, ClientboundPlayerChat.id(State.Play)) {
+                        con.player.next_chat_index -= 1
+                        con.carried.chat_dropped = true
+                    }
                     // What the plugins sent goes in its place, after any frame ops.
                     if not con.hooks.frame_ops.is_empty() {
                         let now = self.handed_at
@@ -189045,6 +189055,47 @@ fn plugin_chat_exclusions_preserve_signed_bytes() {
         assert(chat.signature == some(signature.copy()) and chat.unsigned_content == none)
         assert(chat.body.last_seen == [PackedSignature { id: 0, full: none }] and chat.filter_mask == FilterMask.PartiallyFiltered([15]))
     }
+}
+
+// Plugins that drop whatever they're asked about.
+struct DropsAll {}
+
+impl NetPlugins for DropsAll {
+    fn call(mut self, plugin: u32, kind: u32, target: u64, connection: u64, input: List<u8>) -> NetActions {
+        var out = NetActions()
+        _ = out.cancel()
+        return out
+    }
+}
+
+// The client counts the messages it gets and keeps their signatures, so one a plugin dropped isn't in either
+// (D2934).
+@test
+fn dropped_chat_counts_for_nothing() {
+    let net = Net.new()!
+    let (network, slot) = ticking_server(net)
+    var server = network
+    var viewer = server.take_conn(slot)!
+    viewer.profile = some(GameProfile { id: Uuid.new(1, 2), name: "Alex", properties: [] })
+    viewer.player.next_chat_index = 5
+    let signature = MessageSignature { bytes: String("b").repeat(256).to_bytes() }
+    var message = ChatMessage.unsigned(Uuid.new(3, 4), "original", 1234)
+    message.signature = some(signature.copy())
+    let chat = ChatTypeBound { chat_type: server.world.chat, name: Component.literal("Steve"), target_name: none }
+    let pending = viewer.player.last_seen.tracked_count()
+    let packet = u32.wrap(ClientboundPlayerChat.id(State.Play))
+    var hooks = NetHooks()
+    assert(hooks.register_intercept(1, AbiHandle.make(HANDLE_SUBSCRIPTION, 0, 1), PROTOCOL_STATE_PLAY, DIRECTION_CLIENTBOUND, packet, PRIORITY_NORMAL) == STATUS_OK)
+    hooks.plugins = DropsAll {}
+    hooks.freeze()
+    server.net_hooks = hooks
+    server.player_chat(mut viewer, message, chat)
+    assert(viewer.player.next_chat_index == 5 and viewer.player.last_seen.tracked_count() == pending)
+    assert(viewer.player.signatures.find(signature) == -1)
+    server.net_hooks = NetHooks()
+    server.player_chat(mut viewer, message, chat)
+    assert(viewer.player.next_chat_index == 6 and viewer.player.last_seen.tracked_count() == pending + 1)
+    assert(viewer.player.signatures.find(signature) == 0)
 }
 
 @test
