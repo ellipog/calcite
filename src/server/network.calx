@@ -2225,6 +2225,29 @@ fn observe_equipment(host: mut PluginHost, player: OnlinePlayer, c: mut Connecti
     host.clear_region()
 }
 
+// Puts what `player_kick` says of a kick among its fields: the reason, what the others are to be told, and its cause.
+fn kick_fields(fields: mut JavaHashMap<String, Tag>, reason: Component, line: Component, cause: str) {
+    fields.insert(String("reason"), reason.to_nbt())
+    fields.insert(String("by_plugin"), Tag.Byte(if cause == "plugin" { 1 } else { 0 }))
+    fields.insert(String("cause"), Tag.Str(String(cause)))
+    fields.insert(String("leave_message"), line.to_nbt())
+}
+
+// What its handlers made of the reason and of what the others are told, an empty text where that's nothing.
+fn kick_outcome(outcome: EventOutcome, reason: own Component, line: own Component?) -> (Component, Component?) {
+    var (shown, left) = (reason, line)
+    if let tag = outcome.field("reason") {
+        if let ok(replacement) = Component.from_nbt(tag) { shown = replacement }
+    }
+    if outcome.changed("leave_message") {
+        left = some(Component.literal(""))
+        if let tag = outcome.field("leave_message") {
+            if let ok(replacement) = Component.from_nbt(tag) { left = some(replacement) }
+        }
+    }
+    return (shown, left)
+}
+
 fn player_message(host: mut PluginHost, event: u32, player: OnlinePlayer, message: own Component?, kicked: bool = false) -> Component? {
     var fields = JavaHashMap<String, Tag>()
     fields.insert(String("player"), Tag.Long(i64.wrap(player.info.player)))
@@ -50316,7 +50339,7 @@ impl Network {
                 let slot = self.plugin_slot(raw) else return
                 var reader = Reader.new(text.copy())
                 let ok(reason) = Component.read(mut reader) else return
-                _ = self.kick_player(slot, reason, true)
+                _ = self.kick_player(slot, reason, "plugin")
             },
             PlayerChange.Fx(target, world, at, effect) => self.plugin_fx(target, world, at, effect),
             PlayerChange.Level(raw, level) => {
@@ -145325,31 +145348,22 @@ impl Network {
     // The player in `slot` disconnected with `reason`, by `/kick` or by a plugin's `player_kick`,
     // unless the plugins' `player_kick` event cancels it. What they were shown, or `none` where
     // they stay.
-    fn kick_player(mut self, slot: usize, reason: Component, by_plugin: bool) -> Component? {
+    fn kick_player(mut self, slot: usize, reason: Component, cause: str) -> Component? {
         var shown = reason.copy()
-        // Where a plugin kicks somebody the others are told by the bare name, as recorded on Paper 26.4.1.
-        let bare = Component.translatable("multiplayer.player.left", [Component.literal(self.plain_name(slot))]).colored("yellow")
-        var left: Component? = if by_plugin { some(bare.copy()) } else { none }
+        let line = if let held = self.connections[slot] { if let c = held.value { self.kick_line(c) } else { return none } } else { return none }
+        var left: Component? = if self.whole_world() { some(line.copy()) } else { none }
         // Only these can be cancelled. Never put this hook on disconnect, which
         // also handles bans and protocol errors. A prior kick can still be draining.
         if self.dry == none and self.plugins_listen(EVENT_PLAYER_KICK) {
             let raw = self.plugin_argument_handle(some(slot)) else return none
             var fields = JavaHashMap<String, Tag>()
             fields.insert(String("player"), Tag.Long(i64.wrap(raw)))
-            fields.insert(String("reason"), shown.to_nbt())
-            fields.insert(String("by_plugin"), Tag.Byte(if by_plugin { 1 } else { 0 }))
-            fields.insert(String("leave_message"), bare.to_nbt())
+            kick_fields(mut fields, shown, line, cause)
             let outcome = self.slot_event(slot, EVENT_PLAYER_KICK, fields, client: raw)
             if outcome.cancelled or self.plugin_slot(raw) != some(slot) { return none }
-            if let tag = outcome.field("reason") {
-                if let ok(replacement) = Component.from_nbt(tag) { shown = replacement }
-            }
-            if outcome.changed("leave_message") {
-                left = some(Component.literal(""))
-                if let tag = outcome.field("leave_message") {
-                    if let ok(replacement) = Component.from_nbt(tag) { left = some(replacement) }
-                }
-            }
+            let (why, told) = kick_outcome(outcome, shown, left)
+            shown = why
+            left = told
         }
         var con = self.take_conn(slot) else return none
         con.kick_left = left
@@ -145357,6 +145371,36 @@ impl Network {
         self.disconnect(mut con, shown.copy())
         self.close(mut con)
         self.put_conn(slot, con)
+        return some(shown)
+    }
+
+    // What the others are told as the player `con` is kicked. While a converted plugin is loaded it's by the bare
+    // name for every kick, as recorded on Paper 26.4.1 (CAL-2835), and else vanilla's.
+    fn kick_line(self, con: Connection) -> Component {
+        if self.whole_world() or con.profile == none {
+            return Component.translatable("multiplayer.player.left", [Component.literal(con.name.copy() ?? String())]).colored("yellow")
+        }
+        return self.left_message(con.profile!)
+    }
+
+    // `kick_player` for one the server itself kicks where only Paper has an event of that, `con` out of the others.
+    fn kick_let(mut self, con: mut Connection, reason: own Component, cause: str) -> Component? {
+        var shown = reason
+        if self.whole_world() {
+            let line = self.kick_line(con)
+            var left: Component? = some(line.copy())
+            if self.dry == none and self.plugins_listen(EVENT_PLAYER_KICK) {
+                var fields = JavaHashMap<String, Tag>()
+                kick_fields(mut fields, shown, line, cause)
+                let outcome = self.client_player_event(mut con, EVENT_PLAYER_KICK, fields)
+                if outcome.cancelled or con.closing or con.gone { return none }
+                let (why, told) = kick_outcome(outcome, shown, left)
+                shown = why
+                left = told
+            }
+            con.kick_left = left
+        }
+        con.was_kicked = true
         return some(shown)
     }
 
@@ -145371,7 +145415,7 @@ impl Network {
         }
         var count = 0
         for slot in who {
-            let shown = self.kick_player(slot, said, false) else continue
+            let shown = self.kick_player(slot, said, "command") else continue
             let name = self.name_of(slot)
             self.success(source, Component.translatable_args(String("commands.kick.success"), [Argument.Text(name), Argument.Text(shown)]), true)
             count += 1
@@ -145725,7 +145769,9 @@ impl Network {
             count += 1
             self.success(source, Component.translatable("commands.ban.success", [Component.literal(p.name), said]), true)
             if let slot = self.player_with(p.id) {
-                self.kick_slot(slot, Component.translatable("multiplayer.disconnect.banned", []))
+                let banned = Component.translatable("multiplayer.disconnect.banned", [])
+                // Paper tells plugins of it, and one can keep them (CAL-2835).
+                if self.whole_world() { _ = self.kick_player(slot, banned, "ban") } else { self.kick_slot(slot, banned) }
             }
         }
         self.list_warnings()
@@ -146247,6 +146293,8 @@ impl Network {
     // connection closed (CAL-361).
     fn kick_slot(mut self, slot: usize, reason: own Component) {
         var con = self.take_conn(slot) else return
+        if self.whole_world() { con.kick_left = some(self.kick_line(con)) }
+        con.was_kicked = true
         self.disconnect(mut con, reason)
         self.close(mut con)
         self.put_conn(slot, con)
@@ -158644,9 +158692,11 @@ impl Network {
         if con.player.floating and con.player.sleeping == none and con.player.vehicle == none and con.player.entity_data.float(HEALTH) > 0.0f32 {
             con.player.floating_ticks += 1
             if con.player.floating_ticks > most_floating(con) {
+                // A plugin that keeps them is asked again in the next tick, as on Paper.
+                let why = self.kick_let(mut con, Component.translatable("multiplayer.disconnect.flying", []), "flying") else return false
                 let name = con.name.copy() ?? String()
                 self.logs.push(Entry.warn("{name} was kicked for floating too long!"))
-                self.disconnect(mut con, Component.translatable("multiplayer.disconnect.flying", []))
+                self.disconnect(mut con, why)
                 self.close(mut con)
                 return true
             }
@@ -175117,14 +175167,6 @@ impl Network {
                 self.logs.push(Entry.info("{who_closed(con)} closed the connection after the server sent it {last_packet(last_out, Bound.Clientbound)} and it sent {last_packet(con.last_received, Bound.Serverbound)}"))
             }
         }
-    }
-
-    // The name of the player in `slot`, without anything a client can click.
-    fn plain_name(self, slot: usize) -> String {
-        if slot < self.connections.len() {
-            if let held = self.connections[slot] { if let c = held.value { return c.name.copy() ?? String() } }
-        }
-        return String()
     }
 
     // What everyone's told as the player `p` leaves, `removePlayerFromWorld`.
