@@ -4344,6 +4344,14 @@ int32_t calcite_v1_permission_set_default(uint64_t ctx, const uint8_t* node_ptr,
     return t->permission_set_default(t->host, ctx, node_ptr, node_len, granted_to);
 }
 
+int32_t calcite_v1_event_levels(uint64_t ctx, uint32_t event, uint32_t levels) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 657u || (size_t)t->struct_size < offsetof(CalciteHostV1, event_levels) + sizeof(t->event_levels) || t->event_levels == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->event_levels(t->host, ctx, event, levels);
+}
+
 int32_t calcite_v1_command_turn(uint64_t ctx, int64_t number, uint32_t* out) {
     const CalciteHostV1* t = calcite_v1_table;
     if (t == NULL || t->fn_count <= 660u || (size_t)t->struct_size < offsetof(CalciteHostV1, command_turn) + sizeof(t->command_turn) || t->command_turn == NULL) {

@@ -10,7 +10,8 @@ import jrt.event_lists.{WITH_LISTS}
 import jrt.game.{ALL_HANDLER_LISTS, HANDLER_LISTS, add_to, array_of, elements, list_in, listed, log_thrown, need, set_listed, table_in}
 import jrt.legacy.{section_component, section_text}
 import jrt.object.{new_table, same, table_put, text_of}
-import jrt.vm.{Handler, PLUGIN_DESCRIPTION, Vm, int}
+import jrt.rounds.{given, take_back}
+import jrt.vm.{ALL_LEVELS, Handler, PLUGIN_DESCRIPTION, Vm, int}
 
 // Events and who listens to them. The generated code puts the plugin's `@EventHandler` methods in
 // `vm.handlers` with `add_handler`. `registerEvents` puts a `RegisteredListener` for each of a
@@ -136,6 +137,7 @@ fn drop_from(vm: mut Vm, list: Ref, at: usize, o: Ref) ! Thrown {
         }
     }
     set_listed(mut vm, list, kept)
+    vm.listeners_changed = true
 }
 
 //@ org/bukkit/event/HandlerList.unregister(Lorg/bukkit/plugin/Plugin;)V
@@ -155,6 +157,7 @@ pub fn unregister_one(vm: mut Vm, this: Ref, one: Ref) ! Thrown {
     try vm.not_null(this)
     let kept = listed(vm, this).filter(|r| r != one)
     set_listed(mut vm, this, kept)
+    vm.listeners_changed = true
 }
 
 //@ org/bukkit/event/HandlerList.unregisterAll()V
@@ -163,6 +166,7 @@ pub fn unregister_everything(vm: mut Vm) {
     for list in listed(vm, every) {
         set_listed(mut vm, list, [])
     }
+    vm.listeners_changed = true
 }
 
 //@ org/bukkit/event/HandlerList.unregisterAll(Lorg/bukkit/plugin/Plugin;)V
@@ -223,6 +227,21 @@ pub fn ignores_cancelled(vm: Vm, this: Ref) -> bool ! Thrown {
 fn register(vm: mut Vm, list: Ref, listener: Ref, plugin: Ref, executor: Ref, numbers: (i32, bool, i32)) {
     let r = new_listener(mut vm, listener, plugin, executor, numbers)
     add_to(mut vm, list, r)
+    vm.listeners_changed = true
+}
+
+/// The levels at which somebody listens to an event of `class`, one of Bukkit's own, as `event_levels` has them.
+pub fn levels_of(vm: mut Vm, class: i32) -> u32 {
+    var out = 0u32
+    for event in WITH_LISTS {
+        if not vm.extends(class, event) { continue }
+        let list = list_of(mut vm, event)
+        for r in listed(vm, list) {
+            let at = vm.peek_i(r, PRIORITY)
+            if at >= 0 { out = out | (1u32 << u32.wrap(at)) }
+        }
+    }
+    return out
 }
 
 /// What the methods for events that `listener` has make, each with its event's class. None is registered by this.
@@ -279,6 +298,7 @@ pub fn register_one(vm: mut Vm, this: Ref, one: Ref) ! Thrown {
         fail vm.raise(ILLEGAL_STATE_EXCEPTION, "This listener is already registered to priority {shown}")
     }
     add_to(mut vm, this, one)
+    vm.listeners_changed = true
 }
 
 //@ org/bukkit/event/HandlerList.registerAll(Ljava/util/Collection;)V
@@ -388,11 +408,28 @@ pub fn fire(vm: mut Vm, event: Ref) ! Thrown {
     try fire_to(mut vm, list, event)
 }
 
-/// The same for those in `list`, which needn't be the event's own.
+/// The same for those in `list`, which needn't be the event's own. Where the server has the bundle called more than once
+/// for its event, these are those at the levels it's called for now.
 pub fn fire_to(vm: mut Vm, list: Ref, event: Ref) ! Thrown {
+    let only = vm.only
+    if only == ALL_LEVELS {
+        try fire_at(mut vm, list, event, only)
+        return
+    }
+    let kept = given(mut vm, event)
+    // What a listener does itself is told to all.
+    vm.only = ALL_LEVELS
+    var thrown: Thrown? = none
+    if let err(e) = fire_at(mut vm, list, kept, only) { thrown = some(e) }
+    vm.only = only
+    take_back(mut vm, kept, event)
+    if let e = thrown { fail e }
+}
+
+fn fire_at(vm: mut Vm, list: Ref, event: Ref, only: u32) ! Thrown {
     let was = vm.is_aside
     vm.is_aside = was or vm.peek_i(event, ASYNC) != 0
-    match pass_to(mut vm, list, event) {
+    match pass_to(mut vm, list, event, only) {
         ok => { vm.is_aside = was },
         err(e) => {
             vm.is_aside = was
@@ -401,9 +438,12 @@ pub fn fire_to(vm: mut Vm, list: Ref, event: Ref) ! Thrown {
     }
 }
 
-fn pass_to(vm: mut Vm, list: Ref, event: Ref) ! Thrown {
+fn pass_to(vm: mut Vm, list: Ref, event: Ref, only: u32) ! Thrown {
     let was = vm.now_running()
     for r in in_order(vm, list) {
+        if only >> u32.wrap(vm.peek_i(r, PRIORITY)) & 1 == 0 {
+            continue
+        }
         let plugin = vm.peek_r(r, OWNER)
         if not is_enabled(vm, plugin) {
             continue

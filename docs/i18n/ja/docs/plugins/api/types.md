@@ -437,6 +437,19 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `writable` | 2 | ハンドラーがフィールドを少なくとも一つ変更できる。すでにドロップを生成した `block_break` の `drops` など、ほかのフィールドは `event_set_field` が拒否することもある。 |
 | `cancelled` | 4 | 今の時点でキャンセルされている。`event_cancelled` と同じ。 |
 
+### EventLevel
+
+プラグインがほかのプラグインの中でいつイベントを受け取るか。`event_levels` で使います。6 つとも結果の変更とキャンセルができます。 ビット集合です。
+
+| 値 | 数値 | 意味 |
+| --- | --- | --- |
+| `first` | 1 | ほかのどれよりも先。 |
+| `early` | 2 | `Priority` の `early` と同じ時点。 |
+| `normal` | 4 | `Priority` の `normal` と同じ時点。 |
+| `late` | 8 | `Priority` の `late` と同じ時点。 |
+| `last` | 16 | `late` の後。 |
+| `monitor` | 32 | ほかのすべての後、`Priority` の `observe` の前。 |
+
 ### ParticleFlag
 
 `particle_show` がパーティクルを表示する方法。 ビット集合です。

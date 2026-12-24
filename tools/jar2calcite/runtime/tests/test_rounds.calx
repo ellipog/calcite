@@ -1,0 +1,294 @@
+// An event the server calls a bundle for more than once, as another bundle's listeners come in between: the listeners at
+// each level get the same object, with what the plugin set on it itself and what others changed since.
+import code.{start}
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.block_events
+import jrt.chat_events
+import jrt.classes.{ASYNC_CHAT_EVENT, BLOCK_BURN_EVENT, EVENT_PRIORITY, EVENT_RESULT, FOOD_LEVEL_CHANGE_EVENT, JAVA_PLUGIN, OBJECT, PLAYER_COMMAND_PREPROCESS_EVENT, PLAYER_INTERACT_EVENT, PLAYER_ITEM_HELD_EVENT}
+import jrt.deeds
+import jrt.enums_bukkit.{known}
+import jrt.events
+import jrt.game.{component}
+import jrt.happenings.{Happening, Reply}
+import jrt.hits
+import jrt.item_events
+import jrt.player_events.{pass_on}
+import jrt.plugins
+import jrt.rounds
+import jrt.server_events
+import jrt.vm.{ALL_LEVELS, Vm}
+import std.nbt.{Tag}
+
+const LOWEST: u32 = 1
+const NORMAL: u32 = 4
+const MONITOR: u32 = 32
+
+fn main() {
+    levels()
+    same_object()
+    changed_between()
+    cancelled_between()
+    own_state()
+    once()
+    inside()
+    println("rounds: all passed")
+}
+
+// A machine with a plugin that's enabled and Ann.
+fn server() -> Vm {
+    var vm = start()
+    vm.resources.insert("plugin.yml", String("name: Server\nversion: '1.0'\nmain: a.Main\n").to_bytes())
+    vm.host.add_world("minecraft:overworld", -64, 384)
+    _ = vm.host.add_player("Ann", 1.5, 64.0, -2.5)
+    let made = vm.new_object(JAVA_PLUGIN)
+    plugins.init(mut vm, made)!
+    plugins.load(mut vm, made)
+    assert(plugins.enable(mut vm, made), "the plugin is enabled")
+    vm.host.done.clear()
+    return vm
+}
+
+// A listener for each of these, by the name of its priority, that notes `NAME` and what `sees` has to say.
+fn listen(vm: mut Vm, class: i32, names: List<str>) -> List<Ref> {
+    let kind = vm.class_object(class)
+    let name = vm.new_text("Server")
+    let plugin = plugins.plugin_named(mut vm, NULL, name)!
+    var all: List<Ref> = []
+    for at in names {
+        let listener = vm.new_text(String(at))
+        let executor = vm.new_object(OBJECT)
+        let priority = known(mut vm, EVENT_PRIORITY, at)
+        events.register_event(mut vm, NULL, kind, listener, priority, executor, plugin)!
+        all.push(listener)
+    }
+    return all
+}
+
+fn what(fields: List<(str, Tag)>, is_cancelled: bool) -> Happening {
+    var all = LinkedMap<String, Tag>()
+    all.insert("player", Tag.Long(1))
+    for (name, to) in fields {
+        all.insert(String(name), to.copy())
+    }
+    return Happening { fields: all, is_cancelled: is_cancelled }
+}
+
+type Asks = fn(mut Vm, Happening, mut Reply)
+
+// One call of the server's, as `jrt.server` has it.
+fn call(vm: mut Vm, run: Asks, e: Happening, now: u32, mask: u32) -> Reply {
+    var reply = Reply()
+    rounds.begin(mut vm, 7, now, mask, e.fields, e.is_cancelled)
+    pass_on(mut vm, run, e, mut reply, 0)
+    rounds.end(mut vm, reply.changes, reply.cancelled ?? e.is_cancelled)
+    assert(vm.only == ALL_LEVELS and vm.is_first and vm.is_last, "nothing's left of the call")
+    return reply
+}
+
+fn heard(vm: mut Vm) -> String {
+    let all = vm.host.done.join(", ")
+    vm.host.done.clear()
+    return all
+}
+
+fn is(got: String, want: str, about: str) {
+    assert(got == want, "{about}: {got}")
+}
+
+fn block(x: i32, y: i32, z: i32) -> Tag {
+    return Tag.IntArray([x, y, z])
+}
+
+fn text(s: str) -> Tag {
+    return Tag.String(String(s))
+}
+
+// Notes who's asked, whether it's cancelled, and which object it is.
+fn notes(vm: mut Vm, _executor: Ref, listener: Ref, event: Ref) ! Thrown {
+    let who = try vm.text(listener)
+    let off = try events.is_cancelled(vm, event)
+    vm.host.done.push("{who} {off} #{event.id}")
+}
+
+// What `notes` did since, with each object's number in the order they came in.
+fn heard_of(vm: mut Vm, objects: mut List<String>) -> String {
+    var out = List<String>()
+    for line in vm.host.done {
+        let at = line.find("#")!
+        let id = line[at + 1..].copy()
+        if not objects.contains(id) { objects.push(id.copy()) }
+        out.push("{line[..at]}{objects.position(|o| o == id)!}")
+    }
+    vm.host.done.clear()
+    return out.join(", ")
+}
+
+fn levels() {
+    var vm = server()
+    _ = listen(mut vm, BLOCK_BURN_EVENT, ["MONITOR", "LOWEST", "HIGH"])
+    vm.hooks.execute_event = notes
+    assert(events.levels_of(mut vm, BLOCK_BURN_EVENT) == LOWEST | 8 | MONITOR, "where they listen")
+    assert(events.levels_of(mut vm, PLAYER_INTERACT_EVENT) == 0, "nobody there")
+    assert(vm.listeners_changed, "the server isn't told yet")
+}
+
+fn same_object() {
+    var vm = server()
+    _ = listen(mut vm, BLOCK_BURN_EVENT, ["LOWEST", "NORMAL", "MONITOR"])
+    vm.hooks.execute_event = notes
+    let world = i64.wrap(vm.host.handle_of("minecraft:overworld")!)
+    let burning: List<(str, Tag)> = [("world", Tag.Long(world)), ("pos", block(1, 2, 3)), ("cause", Tag.Int(10))]
+    let mask = LOWEST | NORMAL | MONITOR
+    var objects = List<String>()
+    // All at once is as it always was, whether the server says so or not.
+    _ = call(mut vm, block_events.burns, what(burning, false), mask, mask)
+    is(heard_of(mut vm, mut objects), "LOWEST false 0, NORMAL false 0, MONITOR false 0", "one call")
+    _ = call(mut vm, block_events.burns, what(burning, false), 0, 0)
+    is(heard_of(mut vm, mut objects), "LOWEST false 1, NORMAL false 1, MONITOR false 1", "one without levels")
+    // In three, each hears its own, and of one object.
+    for at in [LOWEST, NORMAL, MONITOR] {
+        _ = call(mut vm, block_events.burns, what(burning, false), at, mask)
+        assert(vm.rounds.is_empty() == (at == MONITOR), "it's kept till the last")
+    }
+    is(heard_of(mut vm, mut objects), "LOWEST false 2, NORMAL false 2, MONITOR false 2", "three calls")
+    // The next one is another.
+    _ = call(mut vm, block_events.burns, what(burning, false), LOWEST, mask)
+    _ = call(mut vm, block_events.burns, what(burning, true), NORMAL | MONITOR, mask)
+    is(heard_of(mut vm, mut objects), "LOWEST false 3, NORMAL true 3, MONITOR true 3", "refused in between")
+}
+
+// Adds one to the food, and notes how much there was.
+fn feeds(vm: mut Vm, _executor: Ref, listener: Ref, event: Ref) ! Thrown {
+    let who = try vm.text(listener)
+    let had = vm.peek_i(event, 2)
+    vm.host.done.push("{who} {had}")
+    vm.put_i(event, 2, had + 1)
+}
+
+fn changed_between() {
+    var vm = server()
+    _ = listen(mut vm, FOOD_LEVEL_CHANGE_EVENT, ["LOWEST", "MONITOR"])
+    vm.hooks.execute_event = feeds
+    let mask = LOWEST | MONITOR
+    let first = call(mut vm, deeds.fed, what([("food", Tag.Int(5)), ("saturation", Tag.Float(1.0))], false), LOWEST, mask)
+    assert(first.changes.any(|c| c.0 == "food" and c.1 == Tag.Int(6)), "what the first made of it: {first.changes.map(|c| c.0.copy())}")
+    // Nobody in between changed it.
+    _ = call(mut vm, deeds.fed, what([("food", Tag.Int(6)), ("saturation", Tag.Float(1.0))], false), MONITOR, mask)
+    is(heard(mut vm), "LOWEST 5, MONITOR 6", "its own change")
+    _ = call(mut vm, deeds.fed, what([("food", Tag.Int(5)), ("saturation", Tag.Float(1.0))], false), LOWEST, mask)
+    _ = call(mut vm, deeds.fed, what([("food", Tag.Int(12)), ("saturation", Tag.Float(1.0))], false), MONITOR, mask)
+    is(heard(mut vm), "LOWEST 5, MONITOR 12", "another's change")
+    // Put back as it was before either.
+    _ = call(mut vm, deeds.fed, what([("food", Tag.Int(5)), ("saturation", Tag.Float(1.0))], false), LOWEST, mask)
+    _ = call(mut vm, deeds.fed, what([("food", Tag.Int(5)), ("saturation", Tag.Float(1.0))], false), MONITOR, mask)
+    is(heard(mut vm), "LOWEST 5, MONITOR 5", "put back")
+}
+
+// `LOWEST` refuses, and the others note it.
+fn first_refuses(vm: mut Vm, _executor: Ref, listener: Ref, event: Ref) ! Thrown {
+    let who = try vm.text(listener)
+    let off = try events.is_cancelled(vm, event)
+    vm.host.done.push("{who} {off}")
+    if who == "LOWEST" { try events.set_cancelled(mut vm, event, true) }
+}
+
+fn cancelled_between() {
+    var vm = server()
+    _ = listen(mut vm, PLAYER_ITEM_HELD_EVENT, ["LOWEST", "MONITOR"])
+    vm.hooks.execute_event = first_refuses
+    let mask = LOWEST | MONITOR
+    let turns: List<(str, Tag)> = [("old_slot", Tag.Int(1)), ("new_slot", Tag.Int(2))]
+    assert(call(mut vm, item_events.held, what(turns, false), LOWEST, mask).cancelled == some(true), "refused")
+    assert(call(mut vm, item_events.held, what(turns, true), MONITOR, mask).cancelled != some(false), "it stays so")
+    is(heard(mut vm), "LOWEST false, MONITOR true", "its own refusal")
+    _ = call(mut vm, item_events.held, what(turns, false), LOWEST, mask)
+    assert(call(mut vm, item_events.held, what(turns, false), MONITOR, mask).cancelled == none, "somebody let it be")
+    is(heard(mut vm), "LOWEST false, MONITOR false", "taken back in between")
+}
+
+// Keeps the item from use, which the server isn't told of a click on a block.
+fn denies_item(vm: mut Vm, _executor: Ref, listener: Ref, event: Ref) ! Thrown {
+    let who = try vm.text(listener)
+    let item = vm.peek_r(event, 7)
+    let word = try vm.text(vm.peek_r(item, 0))
+    let off = try events.is_click_cancelled(mut vm, event)
+    vm.host.done.push("{who} {word} {off}")
+    if who == "LOWEST" {
+        let deny = known(mut vm, EVENT_RESULT, "DENY")
+        vm.put_r(event, 7, deny)
+    }
+}
+
+fn own_state() {
+    var vm = server()
+    _ = listen(mut vm, PLAYER_INTERACT_EVENT, ["LOWEST", "MONITOR"])
+    vm.hooks.execute_event = denies_item
+    let mask = LOWEST | MONITOR
+    let click: List<(str, Tag)> = [("pos", block(1, 2, 3)), ("face", Tag.Int(2)), ("hand", Tag.Int(0))]
+    _ = call(mut vm, hits.used_block, what(click, false), LOWEST, mask)
+    _ = call(mut vm, hits.used_block, what(click, false), MONITOR, mask)
+    is(heard(mut vm), "LOWEST DEFAULT false, MONITOR DENY false", "what it set itself")
+    _ = call(mut vm, hits.used_block, what(click, false), LOWEST, mask)
+    _ = call(mut vm, hits.used_block, what(click, true), MONITOR, mask)
+    is(heard(mut vm), "LOWEST DEFAULT false, MONITOR DENY true", "refused in between")
+}
+
+// Gives a line of chat another look.
+fn rewords(vm: mut Vm, _executor: Ref, listener: Ref, event: Ref) ! Thrown {
+    let who = try vm.text(listener)
+    vm.host.done.push("{who} {try events.is_cancelled(vm, event)}")
+    if who == "LOWEST" {
+        let words = component(mut vm, some("\"bye\""))
+        vm.put_r(event, 5, words)
+    }
+}
+
+// What the library does itself comes with the last call: a line that looks otherwise is shown once everybody has had
+// their say, and not at all where somebody refused it.
+fn once() {
+    var vm = server()
+    _ = listen(mut vm, ASYNC_CHAT_EVENT, ["LOWEST"])
+    vm.hooks.execute_event = rewords
+    let mask = LOWEST | MONITOR
+    let hi: List<(str, Tag)> = [("message", text("hi"))]
+    let first = call(mut vm, chat_events.chatted, what(hi, false), LOWEST, mask)
+    assert(first.cancelled == none and first.changes.is_empty(), "nothing's shown yet")
+    let last = call(mut vm, chat_events.chatted, what(hi, false), MONITOR, mask)
+    assert(last.cancelled == some(true) and last.changes.any(|c| c.0 == "excluded_recipients"), "shown in its own way")
+    assert(heard(mut vm).starts_with("LOWEST false"), "one was asked")
+    _ = call(mut vm, chat_events.chatted, what(hi, false), LOWEST, mask)
+    let refused = call(mut vm, chat_events.chatted, what(hi, true), MONITOR, mask)
+    assert(refused.cancelled == some(true) and refused.changes.is_empty(), "refused before it's shown")
+}
+
+// A listener that runs a command has all of that one's listeners hear of it, and then goes on with its own event.
+fn types(vm: mut Vm, _executor: Ref, listener: Ref, event: Ref) ! Thrown {
+    let who = try vm.text(listener)
+    let name = vm.class_name(vm.class_at(event))
+    vm.host.done.push("{who} {name[(name.find_last(".") ?? 0) + 1..]}")
+    if vm.is_a(event, BLOCK_BURN_EVENT) and who == "LOWEST" {
+        let ann = vm.host.online_players()[0]
+        _ = plugins.command_preprocess(mut vm, ann, "/home")
+    }
+}
+
+fn inside() {
+    var vm = server()
+    _ = listen(mut vm, BLOCK_BURN_EVENT, ["LOWEST", "MONITOR"])
+    _ = listen(mut vm, PLAYER_COMMAND_PREPROCESS_EVENT, ["LOWEST", "MONITOR"])
+    vm.hooks.execute_event = types
+    let world = i64.wrap(vm.host.handle_of("minecraft:overworld")!)
+    let burning: List<(str, Tag)> = [("world", Tag.Long(world)), ("pos", block(1, 2, 3)), ("cause", Tag.Int(10))]
+    let mask = LOWEST | MONITOR
+    _ = call(mut vm, block_events.burns, what(burning, false), LOWEST, mask)
+    _ = call(mut vm, block_events.burns, what(burning, false), MONITOR, mask)
+    is(heard(mut vm), "LOWEST BlockBurnEvent, LOWEST PlayerCommandPreprocessEvent, MONITOR PlayerCommandPreprocessEvent, MONITOR BlockBurnEvent", "one inside the other")
+    // One the server never called to an end is let go of.
+    _ = call(mut vm, block_events.burns, what(burning, false), LOWEST, mask)
+    _ = call(mut vm, server_events.command, what([("command", text("home"))], false), LOWEST, mask)
+    _ = call(mut vm, server_events.command, what([("command", text("home"))], false), MONITOR, mask)
+    assert(vm.rounds.len() == 1, "the first is still there")
+    let other: List<(str, Tag)> = [("world", Tag.Long(world)), ("pos", block(9, 9, 9)), ("cause", Tag.Int(10))]
+    _ = call(mut vm, block_events.burns, what(other, false), MONITOR, mask)
+    assert(vm.rounds.is_empty(), "and isn't taken for another")
+}
