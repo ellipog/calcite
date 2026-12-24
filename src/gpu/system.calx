@@ -4,8 +4,11 @@ module gpu.system
 
 import std.c.{CLibrary}
 import std.env.{os}
-import std.io.{flush, write}
+import std.io.{flush}
+import std.process.{exit}
 
+// A call a signal cut short, on Linux and macOS.
+const INTERRUPTED: i32 = 4
 // Windows' numbers for standard output and standard error.
 const WINDOWS_OUT: u32 = 0xFFFFFFF5
 const WINDOWS_ERRORS: u32 = 0xFFFFFFF4
@@ -15,25 +18,23 @@ const WINDOWS_ERRORS: u32 = 0xFFFFFFF4
 /// would be read as a chunk's numbers. So from `take` on what's printed goes where errors do, and
 /// only what's sent here gets to the server.
 pub struct Answers {
-    // The library that writes to it, and the system's handle to it. None where the system wouldn't
-    // give one, and it's standard output as it was.
-    kept: (CLibrary, usize)?
+    // The library that writes to it, and the system's handle to it.
+    lib: CLibrary
+    to: usize
 }
 
 impl Answers {
-    /// Takes it, before a driver's loaded.
-    pub fn take() -> Answers {
+    /// Takes it, before a driver's loaded, or gives none where the system won't have it. Then
+    /// there's no way to answer that's safe, and the server does without the card.
+    pub fn take() -> Answers? {
         flush()
-        return Answers { kept: if os() == "windows" { kept_on_windows() } else { kept_elsewhere() } }
+        let (lib, to) = (if os() == "windows" { kept_on_windows() } else { kept_elsewhere() }) ?? { return none }
+        return some(Answers { lib: lib, to: to })
     }
 
-    /// Sends `bytes`, or as many as there's a reader for.
+    /// Sends all of `bytes`. Where that can't be done this process ends, as whatever it sent next
+    /// would be read as the rest of these. The server then does without what it asked for.
     pub fn send(self, bytes: List<u8>) {
-        let (lib, to) = self.kept else {
-            write(bytes)
-            flush()
-            return
-        }
         var at: usize = 0
         while at < bytes.len() {
             let left = (bytes.len() - at).min(1073741824)
@@ -41,15 +42,23 @@ impl Answers {
                 let from = bytes.as_ptr().add(at)
                 if os() == "windows" {
                     var n: List<u32> = [0u32]
-                    let f = lib.symbol("WriteFile").to_fn<extern "C" fn(usize, *const u8, u32, *u32, usize) -> i32>()
-                    if f(to, from, u32.wrap(left), n.as_mut_ptr(), 0) == 0 { 0i64 } else { i64(n[0]) }
+                    let f = self.lib.symbol("WriteFile").to_fn<extern "C" fn(usize, *const u8, u32, *u32, usize) -> i32>()
+                    if f(self.to, from, u32.wrap(left), n.as_mut_ptr(), 0) == 0 { 0i64 } else { i64(n[0]) }
                 } else {
-                    let f = lib.symbol("write").to_fn<extern "C" fn(i32, *const u8, usize) -> i64>()
-                    f(i32.wrap(to), from, left)
+                    // Found before the write, as finding it could change what it says.
+                    let why = self.lib.symbol(if os() == "macos" { "__error" } else { "__errno_location" }).to_fn<extern "C" fn() -> *const i32>()
+                    let f = self.lib.symbol("write").to_fn<extern "C" fn(i32, *const u8, usize) -> i64>()
+                    let n = f(i32.wrap(self.to), from, left)
+                    // Calx has the system go on with a write that a signal comes in the middle of
+                    // (SA_RESTART), but a driver may handle signals of its own in another way.
+                    if n < 0 and why().read() == INTERRUPTED {
+                        continue
+                    }
+                    n
                 }
             }
             if sent <= 0 {
-                return
+                exit(1)
             }
             at += usize.wrap(sent)
         }
@@ -62,8 +71,10 @@ fn kept_elsewhere() -> (CLibrary, usize)? {
         ok(l) => l,
         err(_) => return none,
     }
-    if not lib.has("dup") or not lib.has("dup2") or not lib.has("write") {
-        return none
+    for f in ["dup", "dup2", "write", if os() == "macos" { "__error" } else { "__errno_location" }] {
+        if not lib.has(f) {
+            return none
+        }
     }
     return unsafe {
         let to = (lib.symbol("dup").to_fn<extern "C" fn(i32) -> i32>())(1)

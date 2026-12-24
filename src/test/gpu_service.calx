@@ -3,7 +3,8 @@
 /// the service up, one that refuses turns the card off with its reason, one of another build isn't
 /// spoken to, one that sends nonsense is given up on, and one that's started again after it ended
 /// has its first chunks checked anew, however many the one before had right. One whose driver prints
-/// in the middle of its answers is understood all the same. A card that's wrong in
+/// in the middle of its answers is understood all the same, one that's signalled while it waits to be
+/// read sends all of them whole, and one that can't send all of an answer ends. A card that's wrong in
 /// one dimension is off in every other, its process there ended and what it gave last not used. One
 /// that gives two answers for a chunk is off everywhere too, but what it gave before is right
 /// (D2619).
@@ -17,12 +18,15 @@ import server.i18n.{CardFault, Locale}
 import std.c.{CLibrary}
 import std.env.{args, os}
 import std.io.{flush, read_exact, write}
-import std.process.{current_exe}
+import std.process.{Command, Stdio, current_exe, exit}
+import std.signal.{handle}
 import std.thread.{sleep}
 import std.time.{Instant}
 
 // How many chunks the stand-in works out before it ends.
 const LIFE: usize = 24
+// How many numbers one that floods the pipe sends, 50,000 at a time: 30 times what a pipe holds.
+const FLOOD: usize = 500000
 
 // Prints as a driver may: through Calx, through the system's C library, and past both of them.
 fn chatter() {
@@ -80,12 +84,55 @@ fn next(n: usize) -> List<u8>? {
     return some(out)
 }
 
+// Sends more than a pipe holds, a piece at a time, to whoever isn't reading yet. A signal cuts its
+// writes short, as one a driver handles its own way does.
+fn floods() {
+    let to = Answers.take()!
+    if os() != "windows" {
+        handle()
+        unsafe {
+            let c = CLibrary.open(if os() == "macos" { "libSystem.dylib" } else { "libc.so.6" })!
+            assert((c.symbol("siginterrupt").to_fn<extern "C" fn(i32, i32) -> i32>())(15, 1) == 0, "signals won't cut a write short")
+        }
+    }
+    var at: usize = 0
+    while at < FLOOD {
+        var piece = List<u8>()
+        for i in at..at + 50000 {
+            put_u32(mut piece, u32.wrap(i))
+        }
+        to.send(piece)
+        at += 50000
+    }
+}
+
+// Answers a pipe that nobody reads any more, which has to end it. Not on Windows.
+fn unheard() {
+    unsafe {
+        let c = CLibrary.open(if os() == "macos" { "libSystem.dylib" } else { "libc.so.6" })!
+        var ends: List<i32> = [0i32, 0i32]
+        assert((c.symbol("pipe").to_fn<extern "C" fn(*i32) -> i32>())(ends.as_mut_ptr()) == 0, "no pipe")
+        assert((c.symbol("dup2").to_fn<extern "C" fn(i32, i32) -> i32>())(ends[1], 1) == 1, "the pipe isn't standard output")
+        let to = Answers.take()!
+        _ = (c.symbol("close").to_fn<extern "C" fn(i32) -> i32>())(ends[0])
+        to.send(text("an answer"))
+    }
+    exit(7)
+}
+
 /// The stand-in: `how` is the card asked for.
 pub fn stand_in(how: String) {
     if how == "deaf" {
         loop { unsafe { sleep(100000000) } }
     }
-    let to = if how == "chatters" { some(Answers.take()) } else { none }
+    if how == "floods" {
+        floods()
+        return
+    }
+    if how == "unheard" {
+        unheard()
+    }
+    let to = if how == "chatters" { some(Answers.take()!) } else { none }
     var build = List<u8>()
     put_text(mut build, if how == "older" { String("another build") } else { this_build() })
     say(to, SAY_HERE, build)
@@ -225,6 +272,37 @@ fn chatters() {
     card.close()
 }
 
+fn floods_whole() {
+    var child = Command.new(current_exe()).args([String("--internal-gpu"), String("floods")]).stdout(Stdio.Pipe).stderr(Stdio.Inherit).spawn()!
+    // It's stuck by then, with the pipe full, and each of these comes while it is.
+    unsafe { sleep(1000000000) }
+    if os() != "windows" {
+        for _ in 0..10 {
+            child.signal(15)!
+            unsafe { sleep(20000000) }
+        }
+    }
+    var got = List<u8>()
+    let from = unsafe { Instant.now() }
+    while got.len() < FLOOD * 4 {
+        assert(unsafe { Instant.now() }.nanos_since(from) < 30000000000, "{got.len()} bytes came of {FLOOD * 4}")
+        got.extend(child.read(1000))
+    }
+    for i in 0..FLOOD {
+        assert(u32_of(got, i * 4) == u32.wrap(i), "number {i} is {u32_of(got, i * 4)}")
+    }
+    let done = child.wait()
+    assert(done.status.success() and done.stdout.is_empty(), "{done.stdout.len()} bytes more, and {done.status}")
+}
+
+fn unheard_ends() {
+    if os() == "windows" {
+        return
+    }
+    let done = Command.new(current_exe()).args([String("--internal-gpu"), String("unheard")]).timeout(30000).output()!
+    assert(done.status.code == some(1), "one that couldn't send its answer went on: {done.status}")
+}
+
 fn wrong_in_one() {
     let verdict = Shared(Verdict.new())
     var here = start_in("stays", verdict.copy())
@@ -347,6 +425,8 @@ pub fn main() {
         of_another_build()
         babbles()
         chatters()
+        floods_whole()
+        unheard_ends()
         wrong_in_one()
         two_answers_in_one()
         started_again()
