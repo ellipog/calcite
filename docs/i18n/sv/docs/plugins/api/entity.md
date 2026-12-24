@@ -449,7 +449,7 @@ Resultat: `bytes`. Vad som kom av det, som en NBT-compound, eller ingenting.
 
 ## world_act
 
-Gör något i en värld direkt, som `entity_act` gör med en entitet: `explode`, och `get_ray`, `get_structure`, `get_biome`, `get_poi`, `get_near`, `get_burn` och `get_saved`, som bara tittar. Guiden om entiteter säger vad var och en behöver.
+Gör något i en värld direkt, som `entity_act` gör med en entitet: `explode` och `save`, och `get_ray`, `get_structure`, `get_biome`, `get_poi`, `get_near`, `get_burn` och `get_saved`, som bara tittar. Guiden om entiteter säger vad var och en behöver.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |

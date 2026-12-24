@@ -247,7 +247,7 @@ import server.plugin_blocks.{block_items, block_look, break_naturally, hold_lid,
 import server.plugin_templates.{placing_tried, template_asked, template_tried}
 import server.plugin_worlds.{chunk_layer, chunk_part, world_part}
 import server.link.{AUTH_PROVIDER_DISABLED, AdoptionStep, FileRead, InPass, Input, Link, LocateAnswer, LocateCame, LocateRequest, LocateStage, ReplayPlugin, Report, StreamOutcome, WorldOpen, WorldOpenOutcome, pack_publication}
-import server.play.{Dimension, DynamicDimensions, MobTypeSettings, WorldTuning}
+import server.play.{Dimension, asked_stem, DynamicDimensions, MobTypeSettings, WorldTuning}
 import server.world_opens.{OpenRequest, OpenedWorld, PinnedOpens, WorldOpens}
 import server.functions.{Function, FunctionFiles, Unmade, exception_message, instantiate, needs_stamp, read_function, stamped}
 import server.gate.{GATE_GIVE_UP_NS, GATE_SYNC_ROUNDS, OBTAINED_EPOCH_MS, WorkGate, gate_ack, gate_expect, gated, is_marker, sync_marker, tick_marker}
@@ -330,15 +330,15 @@ import storage.regions.{ChunkRead, StartsScan}
 import storage.players.{PlayerFiles, SavedPosition, saved_position}
 import storage.progress.{ProgressFiles}
 import storage.poi.{PoiFormat}
-import storage.saved.{SavedFiles}
+import storage.saved.{SavedFiles, parse_failed}
 import storage.store.{DimensionStores, ProviderCheckpoint, RecordKind, RecordStore, StoreId, StoreOwners, WorldId, store_error, store_line}
 import std.fs.{Kind as FsKind, kind as fs_kind}
 import plugin.abi_v1.{FEATURE_DYNAMIC_WORLDS, STATUS_BUDGET_EXCEEDED, STATUS_CONFLICT, STATUS_IO_ERROR, STATUS_UNSUPPORTED}
 import std.fs.{disk_usage, is_dir, is_file, list as list_dir, make_dir, make_dir_all, read_text, remove_dir_all, temp_dir, write as write_bytes}
 import std.zip.{Writer as ZipWriter, Zip}
 import storage.world.{join as join_path, read_compressed, write_compressed}
-import storage.world_gen.{world_gen_id}
-import storage.world_templates.{stage_new, write_settings}
+import storage.world_gen.{WorldGenSettings, stem_type, world_gen_id}
+import storage.world_templates.{replace_settings, stage_new, write_settings}
 import world.dragon.{BODY as DRAGON_BODY, HEAD as DRAGON_HEAD, HOLDING_PATTERN, PARTS as DRAGON_PARTS, part_size}
 import world.dragon_fight.{ARENA_REACH, BEAMS_Y, CRYSTAL_SCANS, DragonFight, GATEWAY_Y as FIGHT_GATEWAY_Y, HIGHEST, LOWEST, PILLAR_BLAST, PILLAR_CLEARED, PILLAR_TICKS, PLAYER_SCANS, DRAGON_TICKS, PREPARING_PILLARS, PREPARING_TICKS, RESPAWN_START, SUMMONING_DRAGON, SUMMONING_PILLARS, SUMMON_ROAR, UNSEEN_TICKS, saved_id as fight_id}
 import world.border.{Border, BorderSettings, max_size, saved_id as border_id}
@@ -39864,7 +39864,8 @@ impl Network {
     // has already where it was opened before.
     fn world_made_now(mut self, sequence: u64, name: Identifier, settings: List<u8>) -> (Dimension, DimensionStores, WorldId) ! String {
         let root = self.dynamic_root.copy() else fail String("the server has no world folder")
-        let kept = join_path(root, "dimensions/{name.namespace}/{name.path}/calcite-world.dat")
+        let place = join_path(root, "dimensions/{name.namespace}/{name.path}")
+        let kept = join_path(place, "calcite-world.dat")
         var asked = settings.copy()
         if let ok(some(FsKind.File)) = fs_kind(kept.copy()) {
             var limit = Accounter.new(65536, 16)
@@ -39875,10 +39876,20 @@ impl Network {
             } else if Network.asks_temporary(settings) {
                 fail String("there's a world of that name that stays")
             } else {
+                let now = try self.settings_there(place, given)
+                if not now.java_equals(given) { try replace_settings(kept, now) }
                 asked = List<u8>()
-                given.write_any(mut asked)!
+                now.write_any(mut asked)!
+            }
+        } else if not Network.asks_temporary(settings) {
+            var limit = Accounter.new(2097152, 510)
+            var at: usize = 0
+            if let ok(given) = read_any(settings, mut at, mut limit) {
+                asked = List<u8>()
+                (try self.settings_there(place, given)).write_any(mut asked)!
             }
         }
+        let stays = not Network.asks_temporary(asked)
         let open = OpenRequest { sequence: sequence, handle: WorldOpens.handle(sequence), name: name.copy(), settings: asked }
         let source = try self.world.dynamic_dimensions()
         let deferred = if let why = self.deferred_worlds.find(name.to_string()) { some(why.copy()) } else { none }
@@ -39887,6 +39898,7 @@ impl Network {
             gate: none, copy_gate: none, registry: self.anvil_registry }
         let (dim, folder, storage) = try Network.prepare_anvil_world(job, source, none)
         if storage != none { fail String("a storage provider keeps it, which only world_create can open") }
+        if stays { try self.write_settings_there(folder, dim) }
         if let cached = source.mob_type(dim) { self.world.cache_mob_type(dim.type_id, cached) }
         let (stores, id) = try self.open_dynamic_stores(dim.id, folder, none)
         return (dim, stores, id)
@@ -47179,6 +47191,10 @@ impl Network {
             return some(out)
         }
         var found = world_part(self.world, self.respawn, d, self.levels[d], part) else return none
+        if part == "generator" {
+            let opened = if let driver = self.driver.value { if let opens = driver.host.bindings.world_opens { opens.value.contains(self.world.dims[d].id) } else { false } } else { false }
+            found.insert(String("server"), Tag.Byte(if opened { 0 } else { 1 }))
+        }
         if part == "settings" {
             let (made, without) = self.worlds_made.get(d) ?? (0u32, 0u32)
             found.insert(String("made"), Tag.Int(i32.wrap(made)))
@@ -47600,11 +47616,8 @@ impl Network {
         var at: usize = 0
         var limit = Accounter.new(2097152, 510)
         let ok(Tag.Compound(fields)) = read_any(open.settings, mut at, mut limit) else fail String("missing world settings")
-        let Tag.Str(dimension_type) = fields.find(String("dimension_type")) else fail String("missing dimension type")
-        let Tag.Str(generator) = fields.find(String("generator")) else fail String("missing generator")
         let Tag.Long(seed) = fields.find(String("seed")) else fail String("missing seed")
-        let flat = if let given = fields.find(String("flat")) { some(given.copy()) } else { none }
-        var dim = try source.build(open.name, dimension_type, generator, seed, flat)
+        var dim = try source.build_stem(open.name, try Network.stem_asked(fields), seed)
         if let Tag.Byte(structures) = fields.find(String("structures")) {
             var gen = dim.gen.take()!
             gen.structures = structures != 0
@@ -47614,6 +47627,59 @@ impl Network {
         context.light = some(LightStates.with_table(some(context.table.copy())))
         dim.context = some(context)
         return dim
+    }
+
+    // The type and generator of a world with the settings `fields`, which aren't `like` another's.
+    fn stem_asked(fields: JavaHashMap<String, Tag>) -> Tag ! String {
+        if let given = fields.find(String("stem")) { return given.copy() }
+        let Tag.Str(dimension_type) = fields.find(String("dimension_type")) else fail String("missing dimension type")
+        let Tag.Str(generator) = fields.find(String("generator")) else fail String("missing generator")
+        let flat = if let given = fields.find(String("flat")) { some(given.copy()) } else { none }
+        return try asked_stem(dimension_type, generator, flat)
+    }
+
+    // The settings `asked` for the world in `folder`, but for what its own `world_gen_settings.dat` says
+    // of its seed, its structures and its generator. A plugin that makes a world again with another seed
+    // writes that there, and a world from another server has it.
+    fn settings_there(mut self, folder: String, asked: Tag) -> Tag ! String {
+        let Tag.Compound(fields) = asked else return asked.copy()
+        if fields.contains("like") { return asked.copy() }
+        var lines = List<Entry>()
+        let loaded = SavedFiles.at(join_path(folder, "data")).load(world_gen_id(), mut lines)
+        for line in lines { self.logs.push(line.copy()) }
+        let found = loaded else return asked.copy()
+        let Tag.Compound(data) = found.find(String("data")) else return asked.copy()
+        let there = match WorldGenSettings.parse(data) {
+            ok(settings) => settings,
+            err(e) => {
+                self.logs.push(parse_failed(world_gen_id(), e))
+                return asked.copy()
+            },
+        }
+        let stem = try Network.stem_asked(fields)
+        let own_stem = there.stem_for(stem_type(stem) ?? String()) ?? stem.copy()
+        let structures = if let Tag.Byte(b) = fields.find(String("structures")) { b != 0 } else { true }
+        let seed = if let Tag.Long(n) = fields.find(String("seed")) { some(n) } else { none }
+        if own_stem.java_equals(stem) and structures == there.structures and seed == some(there.seed) { return asked.copy() }
+        var out = fields.copy()
+        for part in ["dimension_type", "generator", "flat"] { _ = out.remove(String(part)) }
+        out.insert(String("stem"), own_stem)
+        out.insert(String("seed"), Tag.Long(there.seed))
+        out.insert(String("structures"), Tag.Byte(if there.structures { 1 } else { 0 }))
+        return Tag.Compound(out)
+    }
+
+    // Writes the `world_gen_settings.dat` of the world `dim` in `folder` where it has none, as vanilla
+    // has one for each world.
+    fn write_settings_there(mut self, folder: String, dim: Dimension) ! String {
+        let stem = dim.stem.copy() else return
+        let gen = dim.gen.copy() else return
+        let files = SavedFiles.at(join_path(folder, "data"))
+        if let ok(none) = fs_kind(try files.file(world_gen_id())) {
+            var lines = List<Entry>()
+            try files.save(world_gen_id(), WorldGenSettings.of_stem(gen.seed, gen.structures, stem).write(), mut lines)
+            for line in lines { self.logs.push(line.copy()) }
+        }
     }
 
     fn finish_anvil_template(self, dim: mut Dimension) {
@@ -47651,6 +47717,10 @@ impl Network {
         var settings = JavaHashMap<String, Tag>()
         if let like = fields.find(String("like")) {
             settings.insert("like", like.copy())
+        } else if let stem = fields.find(String("stem")) {
+            settings.insert("stem", stem.copy())
+            settings.insert("seed", Tag.Long(gen.seed))
+            if let given = fields.find(String("structures")) { settings.insert("structures", given.copy()) }
         } else {
             let Tag.Str(dimension_type) = fields.find(String("dimension_type")) else fail String("missing dimension type")
             let Tag.Str(generator) = fields.find(String("generator")) else fail String("missing generator")
@@ -50607,6 +50677,13 @@ impl Network {
                 let blast = Explosion { x: x, y: y, z: z, radius: power, fire: int_or(m, "fire", 0) != 0, interaction: does, calculator: Calculator.Plain, source: if let by = source { some(self.picked_id(by)) } else { none } }
                 self.explode(d, blast, dmg, plain_look(), false)
                 return LiveAnswer.Done(Tag.End)
+            },
+            // All worlds, as `save-all flush` does, and on the disk before it's done: a plugin that copies a
+            // world's folder reads it right after (CAL-2839).
+            "save" => {
+                if not self.all_home() { return LiveAnswer.Refused(STATUS_WRONG_PHASE, "in the middle of something") }
+                if not self.save_all(true, true) { return LiveAnswer.Refused(STATUS_IO_ERROR, "the save failed") }
+                return LiveAnswer.Done(Tag.Byte(1))
             },
             _ => return LiveAnswer.Refused(STATUS_BAD_ARGUMENT, "no act {what}"),
         }

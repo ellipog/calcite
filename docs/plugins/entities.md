@@ -253,7 +253,7 @@ And these only change what a player's client shows, until the server next sends 
 | `stop_sound` | Stops sounds. | `sound` and `category`. |
 | `game_event` | A game event, such as rain. | `event` and `param`. |
 
-`world_act` has one that does something: `explode`, with `at`, `power`, up to 128, `fire`, `breaks`, 0 to leave blocks alone, and `source`.
+`world_act` has two that do something: `explode`, with `at`, `power`, up to 128, `fire`, `breaks`, 0 to leave blocks alone, and `source`, and `save`, which saves every world as `save-all flush` does. The files are complete when the call returns.
 
 ### Looks
 

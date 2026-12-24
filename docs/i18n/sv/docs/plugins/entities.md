@@ -253,7 +253,7 @@ Och de här ändrar bara vad spelarens klient visar, tills servern nästa gång 
 | `stop_sound` | Stoppar ljud. | `sound` och `category`. |
 | `game_event` | En spelhändelse, som regn. | `event` och `param`. |
 
-`world_act` har en som gör något: `explode`, med `at`, `power`, upp till 128, `fire`, `breaks`, 0 för att lämna blocken i fred, och `source`.
+`world_act` har två som gör något: `explode`, med `at`, `power`, upp till 128, `fire`, `breaks`, 0 för att lämna blocken i fred, och `source`, och `save`, som sparar alla världar som `save-all flush` gör. Filerna är färdigskrivna när anropet är klart.
 
 ### Uppslag {#looks}
 

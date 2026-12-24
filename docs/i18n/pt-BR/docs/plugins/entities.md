@@ -253,7 +253,7 @@ E estas só mudam o que o cliente de um jogador mostra, até o servidor enviar d
 | `stop_sound` | Para sons. | `sound` e `category`. |
 | `game_event` | Um evento de jogo, como a chuva. | `event` e `param`. |
 
-`world_act` tem uma que faz algo: `explode`, com `at`, `power`, até 128, `fire`, `breaks`, 0 para não mexer nos blocos, e `source`.
+`world_act` tem duas que fazem algo: `explode`, com `at`, `power`, até 128, `fire`, `breaks`, 0 para não mexer nos blocos, e `source`, e `save`, que salva todos os mundos como `save-all flush`. Os arquivos estão completos quando a chamada termina.
 
 ### Consultas {#looks}
 

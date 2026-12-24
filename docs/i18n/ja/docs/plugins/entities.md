@@ -253,7 +253,7 @@ pub fn strike(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 | `stop_sound` | 音を止めます。 | `sound` と `category`。 |
 | `game_event` | 雨などのゲームイベント。 | `event` と `param`。 |
 
-`world_act` で何かを行うものは `explode` だけです。`at`、128 までの `power`、`fire`、0 ならブロックを壊さない `breaks`、`source` を受け取ります。
+`world_act` で何かを行うものは `explode` と `save` の2つです。`explode` は `at`、128 までの `power`、`fire`、0 ならブロックを壊さない `breaks`、`source` を受け取ります。`save` は `save-all flush` と同じくすべてのワールドを保存し、呼び出しが終わった時点でファイルは書き終わっています。
 
 ### 参照 {#looks}
 
