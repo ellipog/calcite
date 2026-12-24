@@ -3,14 +3,14 @@ module jrt.access
 import jrt.access_lists.{BANS, IP_BANS, OPERATORS, WHITELIST, field, whose}
 import jrt.addresses.{address_of, host_address}
 import jrt.base.{NULL, Ref, Thrown}
-import jrt.classes.{BAN_LIST_TYPE_IMPL, CRAFT_BAN_ENTRY, CRAFT_IP_BAN_LIST, CRAFT_OFFLINE_PLAYER, CRAFT_PLAYER, CRAFT_PROFILE_BAN_LIST, DATE, INET_ADDRESS, IP_BAN_LIST, LINKED_HASH_SET, PLAYER_PROFILE, PROFILE_BAN_LIST}
+import jrt.classes.{BAN_LIST_TYPE_IMPL, CRAFT_IP_BAN_ENTRY, CRAFT_IP_BAN_LIST, CRAFT_OFFLINE_PLAYER, CRAFT_PLAYER, CRAFT_PROFILE_BAN_ENTRY, CRAFT_PROFILE_BAN_LIST, DATE, HASH_SET, INET_ADDRESS, IP_BAN_LIST, LINKED_HASH_SET, PLAYER_PROFILE, PROFILE_BAN_LIST}
 import jrt.game.{need}
 import jrt.ids.{uuid_from_text}
 import jrt.object.{new_table, table_put}
 import jrt.outside.{Uuid}
 import jrt.player_admin.{kick_text}
 import jrt.players.{get_name as name_of, offline_named, offline_ref, uuid_of}
-import jrt.profiles.{get_id, get_name, profile_of}
+import jrt.profiles.{get_id, get_name, new_profile}
 import jrt.times.{millis_of}
 import jrt.vm.{Vm}
 import std.nbt.{Tag}
@@ -26,6 +26,9 @@ const SOURCE: usize = 3
 const EXPIRES: usize = 4
 const REASON: usize = 5
 
+/// Who made a ban that doesn't say.
+const NOBODY: str = "(Unknown)"
+
 fn date(vm: mut Vm, millis: i64) -> Ref {
     let o = vm.new_object(DATE)
     vm.put_l(o, 0, millis)
@@ -37,7 +40,7 @@ fn text_or_null(vm: mut Vm, t: Tag) -> Ref {
 }
 
 fn entry_ref(vm: mut Vm, list: u32, e: Tag) -> Ref {
-    let o = vm.new_object(CRAFT_BAN_ENTRY)
+    let o = vm.new_object(if list == IP_BANS { CRAFT_IP_BAN_ENTRY } else { CRAFT_PROFILE_BAN_ENTRY })
     let key = vm.new_text(whose(e))
     vm.put_r(o, KEY, key)
     let name = if list == IP_BANS { key } else { text_or_null(mut vm, field(e, "name")) }
@@ -65,6 +68,17 @@ fn find(vm: Vm, list: u32, key: String) -> Tag? {
     return none
 }
 
+// The same without one that has ended, which isn't a ban any more.
+fn find_ban(vm: Vm, list: u32, key: String) -> Tag? {
+    let e = find(vm, list, key) else return none
+    return if has_ended(vm, e) { none } else { some(e) }
+}
+
+fn has_ended(vm: Vm, e: Tag) -> bool {
+    let ends = field(e, "expires").as_int() else return false
+    return ends <= vm.host.now_millis()
+}
+
 fn add_ban(vm: mut Vm, list: u32, key: String, name: String, reason: Ref, expires: i64?, source: Ref) -> Ref ! Thrown {
     var m = LinkedMap<String, Tag>()
     if list == IP_BANS {
@@ -74,7 +88,7 @@ fn add_ban(vm: mut Vm, list: u32, key: String, name: String, reason: Ref, expire
         m.insert("name", Tag.String(name.copy()))
     }
     m.insert("created", Tag.Long(vm.host.now_millis()))
-    m.insert("source", Tag.String(if source == NULL { "(Unknown)" } else { try vm.text(source) }))
+    m.insert("source", Tag.String(if source == NULL { String(NOBODY) } else { try vm.text(source) }))
     if let at = expires {
         m.insert("expires", Tag.Long(at))
     }
@@ -180,7 +194,7 @@ fn uuid_text_of(vm: mut Vm, name: String) -> String ! Thrown {
 pub fn ban_entry(vm: mut Vm, this: Ref, given: Ref) -> Ref ! Thrown {
     let list = try list_of(vm, this)
     let (key, _) = try target(mut vm, list, given)
-    let e = find(vm, list, key) else return NULL
+    let e = find_ban(vm, list, key) else return NULL
     return entry_ref(mut vm, list, e)
 }
 
@@ -193,11 +207,15 @@ pub fn is_banned_in(vm: mut Vm, this: Ref, given: Ref) -> bool ! Thrown {
     return has_ban(vm, list, key)
 }
 
-// One that has ended isn't one any more.
 fn has_ban(vm: Vm, list: u32, key: String) -> bool {
-    let e = find(vm, list, key) else return false
-    let ends = field(e, "expires").as_int() else return true
-    return ends > vm.host.now_millis()
+    return find_ban(vm, list, key) != none
+}
+
+// A profile goes on the list by its UUID, so it needs one.
+fn need_id(vm: mut Vm, given: Ref) ! Thrown {
+    if given == NULL or not vm.is_a(given, PLAYER_PROFILE) { return }
+    let id = try get_id(vm, given)
+    try need(mut vm, id, "The PlayerProfile UUID cannot be null")
 }
 
 //@ org/bukkit/BanList.addBan(Ljava/lang/String;Ljava/lang/String;Ljava/util/Date;Ljava/lang/String;)Lorg/bukkit/BanEntry;
@@ -209,6 +227,7 @@ fn has_ban(vm: Vm, list: u32, key: String) -> bool {
 //@ org/bukkit/ban/IpBanList.addBan(Ljava/net/InetAddress;Ljava/lang/String;Ljava/util/Date;Ljava/lang/String;)Lorg/bukkit/BanEntry;
 pub fn add_to_list(vm: mut Vm, this: Ref, given: Ref, reason: Ref, expires: Ref, source: Ref) -> Ref ! Thrown {
     let list = try list_of(vm, this)
+    try need_id(mut vm, given)
     let (key, name) = try target(mut vm, list, given)
     let ends = try millis_or_none(mut vm, expires, false)
     return try add_ban(mut vm, list, key, name, reason, ends, source)
@@ -218,6 +237,7 @@ pub fn add_to_list(vm: mut Vm, this: Ref, given: Ref, reason: Ref, expires: Ref,
 //@ org/bukkit/ban/ProfileBanList.addBan(Lorg/bukkit/profile/PlayerProfile;Ljava/lang/String;Ljava/time/Duration;Ljava/lang/String;)Lorg/bukkit/BanEntry;
 pub fn add_to_list_for(vm: mut Vm, this: Ref, given: Ref, reason: Ref, how_long: Ref, source: Ref) -> Ref ! Thrown {
     let list = try list_of(vm, this)
+    try need_id(mut vm, given)
     let (key, name) = try target(mut vm, list, given)
     let ends = try millis_or_none(mut vm, how_long, true)
     return try add_ban(mut vm, list, key, name, reason, ends, source)
@@ -244,6 +264,7 @@ pub fn ban_entries(vm: mut Vm, this: Ref) -> Ref ! Thrown {
     let list = try list_of(vm, this)
     let out = new_table(mut vm, LINKED_HASH_SET, true)
     for e in vm.host.access_list(list) {
+        if has_ended(vm, e) { continue }
         let entry = entry_ref(mut vm, list, e)
         _ = try table_put(mut vm, out, entry, NULL)
     }
@@ -265,8 +286,25 @@ pub fn entry_ban_target(vm: mut Vm, this: Ref) -> Ref ! Thrown {
     }
     let text = vm.peek_r(this, KEY)
     let id = try uuid_from_text(mut vm, text)
-    let who = Uuid { most: vm.peek_l(id, 0), least: vm.peek_l(id, 1) }
-    return profile_of(mut vm, who)
+    let name = vm.peek_r(this, NAME)
+    return new_profile(mut vm, id, name)
+}
+
+//@ org/bukkit/BanEntry.getCreated()Ljava/util/Date; = 2
+//@ org/bukkit/BanEntry.getSource()Ljava/lang/String; = 3
+//@ org/bukkit/BanEntry.getExpiration()Ljava/util/Date; = 4
+//@ org/bukkit/BanEntry.getReason()Ljava/lang/String; = 5
+pub fn entry_part(vm: Vm, at: str, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, usize(at.byte_at(0)) - 48)
+}
+
+/// Any of them can be null. Who made it is unknown then, and it's as old as it is saved.
+//@ org/bukkit/BanEntry.setCreated(Ljava/util/Date;)V = 2
+//@ org/bukkit/BanEntry.setSource(Ljava/lang/String;)V = 3
+//@ org/bukkit/BanEntry.setExpiration(Ljava/util/Date;)V = 4
+//@ org/bukkit/BanEntry.setReason(Ljava/lang/String;)V = 5
+pub fn set_entry_part(vm: mut Vm, at: str, this: Ref, to: Ref) ! Thrown {
+    try vm.set_r(this, usize(at.byte_at(0)) - 48, to)
 }
 
 /// Puts what the entry says now on the list.
@@ -288,8 +326,11 @@ pub fn save_entry(vm: mut Vm, this: Ref) ! Thrown {
         let text = vm.peek_r(this, at)
         if text != NULL {
             m.insert(String(name), Tag.String(try vm.text(text)))
+        } else if at == SOURCE {
+            m.insert(String(name), Tag.String(NOBODY))
         }
     }
+    if not m.contains("created") { m.insert("created", Tag.Long(vm.host.now_millis())) }
     vm.host.access_change(list, Tag.Compound(m), true)
 }
 
@@ -304,8 +345,9 @@ pub fn remove_entry(vm: mut Vm, this: Ref) ! Thrown {
 
 //@ org/bukkit/Server.getIPBans()Ljava/util/Set;
 pub fn ip_bans(vm: mut Vm, _this: Ref) -> Ref ! Thrown {
-    let out = new_table(mut vm, LINKED_HASH_SET, true)
+    let out = new_table(mut vm, HASH_SET, false)
     for e in vm.host.access_list(IP_BANS) {
+        if has_ended(vm, e) { continue }
         let ip = vm.new_text(whose(e))
         _ = try table_put(mut vm, out, ip, NULL)
     }
