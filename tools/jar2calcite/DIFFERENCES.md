@@ -195,6 +195,7 @@ What a converted plugin gets that a running Paper 26.4.1 was recorded to do othe
 | On Paper | In a converted plugin | What the same would take |
 | --- | --- | --- |
 | The numbers in the payload of a custom click keep their kinds, so `5b` is still a byte when the click comes back. | They do in a dialog that's shown with `showDialog`. In a text a byte becomes true or false, and any other whole number an int if it fits one. | The library keeping its texts as NBT and not as JSON. |
+| A text of a class the plugin has put under BungeeCord's `BaseComponent` goes through the chat library's `Gson`. Without an adapter there it's the JSON of its fields, which isn't a text. | Without an adapter, what its `toLegacyText()` gives is sent, without clicks and hover texts, and the log says once which class it is. One with an adapter, as Adventure's has, is sent whole. | Nothing: more of the plugin's texts arrive this way. |
 
 ## Minecraft's own classes
 
