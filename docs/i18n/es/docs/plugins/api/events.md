@@ -399,10 +399,13 @@ Una entidad está a punto de entrar en su mundo. Cancelar lo impide, y quitarla 
 | `made_of` | [`handle:entity`](README.md#handles) | no | La entidad que se convierte en esta. `why` dice cómo: `infection`, `cured`, `drowned`, `frozen`, `piglin_zombified`, `lightning`, `metamorphosis` o `sheared`. Sigue ahí, y se queda si se cancela. Lo envían los servidores desde la 1.21. Opcional. |
 | `dropper` | [`handle:entity`](README.md#handles) | no | La entidad que lo suelta, si es un objeto. Lo envían los servidores desde la 1.21. Opcional. |
 | `bolt` | [`handle:entity`](README.md#handles) | no | El rayo que hace que `made_of` se convierta en esta. Lo envían los servidores desde la 1.21. Opcional. |
+| `spawner` | `block_pos` | no | El generador o el generador de desafío del que sale, cuando es un bloque. Lo envían los servidores desde la 1.21. Opcional. |
+| `thrower` | [`handle:player`](README.md#handles) | no | El jugador que lo lanza, para lo que se lanza desde un objeto: una bola de nieve, un huevo, una perla de ender, una poción, un frasco con experiencia, una carga de viento, un tridente o un cohete de fuegos artificiales. `hand` y `stack` son entonces los suyos. Lo envían los servidores desde la 1.21. Opcional. |
+| `spends` | `bool` | sí | Si lanzarlo gasta uno de `stack`. Lo envían los servidores desde la 1.21. Opcional. |
 
 ## entity_remove
 
-Se eliminó una entidad por muerte, descarte o desaparición. El servidor aún no dispara este evento.
+Una entidad salió de su mundo: murió, se descartó, desapareció, se descargó o se fue a otro mundo. Se dispara al acabar el tick.
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
@@ -410,8 +413,12 @@ Se eliminó una entidad por muerte, descarte o desaparición. El servidor aún n
 
 | Campo | Tipo | Mutable | Descripción |
 | --- | --- | --- | --- |
-| `entity` | [`handle:entity`](README.md#handles) | no | La entidad. |
-| `reason` | `str` | no | El motivo de eliminación de vanilla, como `killed` o `discarded`. |
+| `entity` | [`handle:entity`](README.md#handles) | no | La entidad. Ya no está, así que solo `body` dice lo que era. |
+| `reason` | `str` | no | El motivo de eliminación de vanilla: `killed`, `discarded`, `unloaded_to_chunk` o `changed_dimension`. |
+| `why` | `str` | no | Por qué se fue, con más detalle que `reason`: `death`, `despawn`, `drop`, `explode`, `hit`, `merge`, `out_of_world`, `pickup`, `plugin`, `transformation`, `unload`, `world` o `discard`. Lo envían los servidores desde la 1.21. Opcional. |
+| `body` | `nbt` | no | Lo que era: sus datos guardados con `id` y `UUID`. Lo envían los servidores desde la 1.21. Opcional. |
+| `world` | [`handle:world`](README.md#handles) | no | El mundo en el que estaba. Lo envían los servidores desde la 1.21. Opcional. |
+| `at` | `vec3` | no | Dónde estaba. Lo envían los servidores desde la 1.21. Opcional. |
 
 ## entity_damage
 
@@ -1486,6 +1493,24 @@ Una barca o una vagoneta está a punto de recibir daño de un ataque, un proyect
 | `amount` | `f32` | sí | El daño. Un cambio no cuenta si `breaks` es verdadero. |
 | `breaks` | `bool` | no | Si está a punto de romperse. |
 
+## player_join_place
+
+El servidor sabe dónde estará un jugador que está entrando. Todavía no está en el mundo. Un manejador puede elegir otro lugar, cuyos chunks se cargan antes de que entre. No se dispara para quienes mantiene un reinicio en caliente.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 93 | 1.21 | net | no | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | no | Su conexión. |
+| `player` | [`handle:player`](README.md#handles) | no | El jugador. |
+| `world` | [`handle:world`](README.md#handles) | sí | El mundo. |
+| `at` | `vec3` | sí | En qué lugar de él. |
+| `yaw` | `f32` | sí | Hacia dónde mira. |
+| `pitch` | `f32` | sí | Cuánto mira hacia arriba o hacia abajo. |
+| `newcomer` | `bool` | no | Si nunca ha estado aquí. |
+
 ## hanging_break
 
 Un cuadro, un marco, el nudo de una correa o un cojín está a punto de romperse, o el objeto de un marco a punto de caer. Cancelar lo deja como está.
@@ -1502,6 +1527,20 @@ Un cuadro, un marco, el nudo de una correa o un cojín está a punto de romperse
 | `direct` | [`handle:entity`](README.md#handles) | no | Lo que le dio, si no es `by`, como la flecha. Opcional. |
 | `source` | [`handle:registry_entry`](README.md#handles) | no | El tipo de daño, si recibe daño. Opcional. |
 | `item` | `bool` | no | Si solo cae el objeto del marco y el marco se queda. |
+
+## entity_air
+
+El aire de un jugador o de una criatura está a punto de cambiar: menos bajo el agua, más fuera de ella. Cancelar lo deja como está.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 95 | 1.21 | region | sí | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | no | El jugador o la criatura. |
+| `had` | `i32` | no | Lo que tiene ahora, en ticks. |
+| `air` | `i32` | sí | Lo que está a punto de tener. A -20 recibe daño y vuelve a tener 0. |
 
 ## entity_leash
 
@@ -1817,6 +1856,25 @@ Un jugador está a punto de darle algo a un soporte para armaduras, quitarle alg
 | `held` | `item` | no | Lo que sostiene el jugador. Opcional. |
 | `has` | `item` | no | Lo que el soporte tiene ahí. Opcional. |
 
+## vehicle_move
+
+Una barca o una vagoneta se movió o giró. Se dispara una vez al acabar el tick.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 119 | 1.21 | region | no | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | no | La barca o la vagoneta. |
+| `world` | [`handle:world`](README.md#handles) | no | Su mundo. |
+| `from` | `vec3` | no | Dónde estaba. |
+| `to` | `vec3` | no | Dónde está. |
+| `from_yaw` | `f32` | no | Hacia dónde miraba. |
+| `from_pitch` | `f32` | no | Cuánto apuntaba hacia arriba o hacia abajo. |
+| `yaw` | `f32` | no | Hacia dónde mira. |
+| `pitch` | `f32` | no | Cuánto apunta hacia arriba o hacia abajo. |
+
 ## menu_drag
 
 Un jugador soltó tras arrastrar una pila por las ranuras de un menú, antes de que se ponga en ellas. También cuenta con una sola ranura.
@@ -2098,6 +2156,147 @@ Un jugador está eligiendo una oferta en el menú de un comerciante, lo que muev
 | `player` | [`handle:player`](README.md#handles) | no | El jugador. |
 | `info` | `nbt` | no | Lo que `menu_info` dice del menú. |
 | `index` | `i32` | no | El lugar de la oferta, desde 0. Puede ser una que no existe. |
+
+## entity_add
+
+Una entidad entró en su mundo: apareció, se cargó con su chunk o vino de otro mundo. Se dispara al acabar el tick, para las que siguen ahí.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 140 | 1.21 | region | no | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | no | La entidad. |
+| `world` | [`handle:world`](README.md#handles) | no | Su mundo. |
+
+## merchant_offer
+
+Un aldeano o un vendedor ambulante está a punto de tener una cosa más con la que comerciar. Cancelar la deja fuera.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 141 | 1.21 | region | sí | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | no | El aldeano o el vendedor. |
+| `offer` | `nbt` | sí | La oferta, tal como la guarda el juego: `buy`, `buyB`, `sell` y lo demás. |
+
+## xp_bottle
+
+Un frasco con experiencia se rompió y está a punto de dar su experiencia.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 142 | 1.21 | region | no | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | no | El frasco. |
+| `hit` | [`handle:entity`](README.md#handles) | no | La entidad a la que alcanzó. Opcional. |
+| `pos` | `block_pos` | no | El bloque al que alcanzó. Opcional. |
+| `face` | [`enum:Face`](types.md#face) | no | La cara de ese bloque. Opcional. |
+| `xp` | `i32` | sí | La experiencia, 0 si no da nada. |
+| `shows` | `bool` | sí | Si se ve y se oye su salpicadura. |
+
+## item_merge
+
+Un objeto que está en el suelo está a punto de unirse a otro igual. Cancelar los mantiene separados, y se vuelve a preguntar mientras estén cerca uno del otro.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 143 | 1.21 | region | sí | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | no | El objeto que se une al otro. |
+| `target` | [`handle:entity`](README.md#handles) | no | El otro objeto. |
+
+## cloud_apply
+
+Una nube de efectos, como la de una poción persistente, está a punto de dárselos a quienes están en ella.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 144 | 1.21 | region | sí | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | no | La nube. |
+| `targets` | [`list:handle:entity`](README.md#handles) | sí | Quienes reciben sus efectos. Un manejador puede quitar algunos y añadir otros del mismo mundo. |
+
+## entity_moved
+
+Una entidad que no es un jugador está a punto de estar en otro sitio de golpe: con `/teleport`, o porque un enderman, un shulker o una mascota lo hace por su cuenta. No se dispara con portales ni con lo que teletransportan los plugins.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 145 | 1.21 | region | sí | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | no | La entidad. |
+| `world` | [`handle:world`](README.md#handles) | no | El mundo en el que está. |
+| `from` | `vec3` | no | Dónde está. |
+| `to_world` | [`handle:world`](README.md#handles) | sí | El mundo al que va. |
+| `to` | `vec3` | sí | En qué lugar de él. |
+
+## portal_touch
+
+Un jugador u otra entidad está en un portal. Se dispara al acabar cada tick mientras siga ahí, con uno de sus bloques. Cancelar evita que ese tiempo cuente para atravesarlo.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 146 | 1.21 | region | sí | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | no | El jugador o la entidad. |
+| `world` | [`handle:world`](README.md#handles) | no | Su mundo. |
+| `pos` | `block_pos` | no | El bloque del portal. |
+| `kind` | `str` | no | `nether`, `end` o `gateway`. |
+
+## arrow_pickup
+
+Un jugador está a punto de recoger una flecha o un tridente. Cancelar lo deja donde está.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 147 | 1.21 | region | sí | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | El jugador. |
+| `entity` | [`handle:entity`](README.md#handles) | no | La flecha o el tridente. |
+| `item` | `item` | no | Lo que recibe. |
+
+## player_exhaustion
+
+Algo que hizo un jugador, o que le ocurrió, está a punto de darle más hambre.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 148 | 1.21 | region | sí | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | El jugador. |
+| `why` | `str` | no | `mined`, `hunger`, `hurt`, `attack`, `jump`, `sprint_jump`, `swim`, `under_water`, `on_water`, `sprint`, `sneak`, `walk`, `healing`, `enchantment` o `unknown`. |
+| `amount` | `f32` | sí | Cuánto. Al llegar a 4 pierde un punto de saturación o de comida. |
+
+## orb_pickup
+
+Un jugador está a punto de tomar un orbe de experiencia. Cancelar lo deja donde está.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 149 | 1.21 | region | sí | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | El jugador. |
+| `entity` | [`handle:entity`](README.md#handles) | no | El orbe. |
 
 ## block_ignite
 

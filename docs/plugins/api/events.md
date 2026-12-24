@@ -399,10 +399,13 @@ An entity is about to come into its world. Cancelling keeps it out, and so does 
 | `made_of` | [`handle:entity`](README.md#handles) | no | The entity that turns into it, which `why` says how: `infection`, `cured`, `drowned`, `frozen`, `piglin_zombified`, `lightning`, `metamorphosis` or `sheared`. It's still there, and stays if this is cancelled. Hosts from 1.21 on send it. Optional. |
 | `dropper` | [`handle:entity`](README.md#handles) | no | The entity that drops it, for an item. Hosts from 1.21 on send it. Optional. |
 | `bolt` | [`handle:entity`](README.md#handles) | no | The lightning that makes `made_of` turn into it. Hosts from 1.21 on send it. Optional. |
+| `spawner` | `block_pos` | no | The spawner or trial spawner it comes from, where that's a block. Hosts from 1.21 on send it. Optional. |
+| `thrower` | [`handle:player`](README.md#handles) | no | The player who throws it, for what's thrown from an item: a snowball, an egg, an ender pearl, a potion, a bottle o' enchanting, a wind charge, a trident or a firework rocket. `hand` and `stack` are theirs then. Hosts from 1.21 on send it. Optional. |
+| `spends` | `bool` | yes | Whether throwing it uses up one of `stack`. Hosts from 1.21 on send it. Optional. |
 
 ## entity_remove
 
-An entity was removed: killed, discarded or despawned. The server doesn't fire this event yet.
+An entity went out of its world: killed, discarded, despawned, unloaded or off to another world. Fired as the tick ends.
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
@@ -410,8 +413,12 @@ An entity was removed: killed, discarded or despawned. The server doesn't fire t
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
-| `entity` | [`handle:entity`](README.md#handles) | no | The entity. |
-| `reason` | `str` | no | Vanilla's removal reason, such as `killed` or `discarded`. |
+| `entity` | [`handle:entity`](README.md#handles) | no | The entity. It's gone, so only `body` says what it was. |
+| `reason` | `str` | no | Vanilla's removal reason: `killed`, `discarded`, `unloaded_to_chunk` or `changed_dimension`. |
+| `why` | `str` | no | Why it went, in more detail than `reason`: `death`, `despawn`, `drop`, `explode`, `hit`, `merge`, `out_of_world`, `pickup`, `plugin`, `transformation`, `unload`, `world` or `discard`. Hosts from 1.21 on send it. Optional. |
+| `body` | `nbt` | no | What it was: its saved data with `id` and `UUID`. Hosts from 1.21 on send it. Optional. |
+| `world` | [`handle:world`](README.md#handles) | no | The world it was in. Hosts from 1.21 on send it. Optional. |
+| `at` | `vec3` | no | Where it was. Hosts from 1.21 on send it. Optional. |
 
 ## entity_damage
 
@@ -1486,6 +1493,24 @@ A boat or a minecart is about to be hurt by an attack, a projectile or an explos
 | `amount` | `f32` | yes | The damage. One changed where `breaks` is true counts for nothing. |
 | `breaks` | `bool` | no | Whether it's about to break. |
 
+## player_join_place
+
+The server knows where a player who's coming in will be. They aren't in the world yet. A handler can choose another place, whose chunks load before they come in. Not fired for those a hot restart carries over.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 93 | 1.21 | net | no | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | no | Their connection. |
+| `player` | [`handle:player`](README.md#handles) | no | The player. |
+| `world` | [`handle:world`](README.md#handles) | yes | The world. |
+| `at` | `vec3` | yes | Where in it. |
+| `yaw` | `f32` | yes | Where they face. |
+| `pitch` | `f32` | yes | How far up or down they look. |
+| `newcomer` | `bool` | no | Whether they've never been here before. |
+
 ## hanging_break
 
 A painting, an item frame, a leash's knot or a cushion is about to break, or a frame's item to be knocked out of it. Cancelling leaves it as it is.
@@ -1502,6 +1527,20 @@ A painting, an item frame, a leash's knot or a cushion is about to break, or a f
 | `direct` | [`handle:entity`](README.md#handles) | no | What hit it, where that isn't `by`, such as the arrow. Optional. |
 | `source` | [`handle:registry_entry`](README.md#handles) | no | The damage type, where it's hurt. Optional. |
 | `item` | `bool` | no | Whether only a frame's item is knocked out, and the frame stays. |
+
+## entity_air
+
+The air of a player or a mob is about to change: less under water, more out of it. Cancelling leaves it as it is.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 95 | 1.21 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | no | The player or mob. |
+| `had` | `i32` | no | What it has now, in ticks. |
+| `air` | `i32` | yes | What it's about to have. At -20 it's hurt and has 0 again. |
 
 ## entity_leash
 
@@ -1817,6 +1856,25 @@ A player is about to give an armor stand something, take something from it, or b
 | `held` | `item` | no | What they hold. Optional. |
 | `has` | `item` | no | What the stand has there. Optional. |
 
+## vehicle_move
+
+A boat or a minecart moved or turned, fired once as the tick ends.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 119 | 1.21 | region | no | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | no | The boat or minecart. |
+| `world` | [`handle:world`](README.md#handles) | no | Its world. |
+| `from` | `vec3` | no | Where it was. |
+| `to` | `vec3` | no | Where it is. |
+| `from_yaw` | `f32` | no | Where it faced. |
+| `from_pitch` | `f32` | no | How far up or down it pointed. |
+| `yaw` | `f32` | no | Where it faces. |
+| `pitch` | `f32` | no | How far up or down it points. |
+
 ## menu_drag
 
 A player let go after dragging a stack over the slots of a menu, before it's put in them. One slot counts too.
@@ -2098,6 +2156,147 @@ A player is picking an offer in a merchant's menu, which moves the payment in fr
 | `player` | [`handle:player`](README.md#handles) | no | The player. |
 | `info` | `nbt` | no | What `menu_info` says of the menu. |
 | `index` | `i32` | no | The offer's place, from 0. It can be one there isn't. |
+
+## entity_add
+
+An entity came into its world: spawned, loaded with its chunk or from another world. Fired as the tick ends, for those still there.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 140 | 1.21 | region | no | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | no | The entity. |
+| `world` | [`handle:world`](README.md#handles) | no | Its world. |
+
+## merchant_offer
+
+A villager or a wandering trader is about to have one more thing to trade. Cancelling leaves it out.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 141 | 1.21 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | no | The villager or trader. |
+| `offer` | `nbt` | yes | The offer, as the game saves it: `buy`, `buyB`, `sell` and the rest. |
+
+## xp_bottle
+
+A bottle o' enchanting broke and is about to give its experience.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 142 | 1.21 | region | no | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | no | The bottle. |
+| `hit` | [`handle:entity`](README.md#handles) | no | The entity it hit. Optional. |
+| `pos` | `block_pos` | no | The block it hit. Optional. |
+| `face` | [`enum:Face`](types.md#face) | no | The side of that block. Optional. |
+| `xp` | `i32` | yes | The experience, 0 for none. |
+| `shows` | `bool` | yes | Whether its splash is seen and heard. |
+
+## item_merge
+
+An item that lies there is about to join another of its kind. Cancelling keeps them apart, and it's asked again as long as they lie near each other.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 143 | 1.21 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | no | The item that joins the other. |
+| `target` | [`handle:entity`](README.md#handles) | no | The other item. |
+
+## cloud_apply
+
+A cloud of effects, such as a lingering potion's, is about to give them to those in it.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 144 | 1.21 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | no | The cloud. |
+| `targets` | [`list:handle:entity`](README.md#handles) | yes | Those who get its effects. A handler can take some out and add others in the same world. |
+
+## entity_moved
+
+An entity that isn't a player is about to be somewhere else at once: by `/teleport`, or as an enderman, a shulker or a pet does it by itself. Not fired for portals and for what plugins teleport.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 145 | 1.21 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | no | The entity. |
+| `world` | [`handle:world`](README.md#handles) | no | The world it's in. |
+| `from` | `vec3` | no | Where it is. |
+| `to_world` | [`handle:world`](README.md#handles) | yes | The world it goes to. |
+| `to` | `vec3` | yes | Where in it. |
+
+## portal_touch
+
+A player or another entity is in a portal, fired as each tick ends while they are, with one of its blocks. Cancelling keeps that time from counting towards going through.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 146 | 1.21 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | no | The player or entity. |
+| `world` | [`handle:world`](README.md#handles) | no | Its world. |
+| `pos` | `block_pos` | no | The portal's block. |
+| `kind` | `str` | no | `nether`, `end` or `gateway`. |
+
+## arrow_pickup
+
+A player is about to pick up an arrow or a trident. Cancelling leaves it where it is.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 147 | 1.21 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player. |
+| `entity` | [`handle:entity`](README.md#handles) | no | The arrow or trident. |
+| `item` | `item` | no | What they get. |
+
+## player_exhaustion
+
+What a player did or what happened to them is about to make them hungrier.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 148 | 1.21 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player. |
+| `why` | `str` | no | `mined`, `hunger`, `hurt`, `attack`, `jump`, `sprint_jump`, `swim`, `under_water`, `on_water`, `sprint`, `sneak`, `walk`, `healing`, `enchantment` or `unknown`. |
+| `amount` | `f32` | yes | How much. At 4 they lose a point of saturation or food. |
+
+## orb_pickup
+
+A player is about to take an experience orb. Cancelling leaves it where it is.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 149 | 1.21 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player. |
+| `entity` | [`handle:entity`](README.md#handles) | no | The orb. |
 
 ## block_ignite
 
