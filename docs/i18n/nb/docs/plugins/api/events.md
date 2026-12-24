@@ -2017,8 +2017,11 @@ En dispenser eller dropper er i ferd med å gjøre noe med en gjenstand. Avbryte
 | --- | --- | --- | --- |
 | `world` | [`handle:world`](README.md#handles) | nei | Verdenen. |
 | `pos` | `block_pos` | nei | Dispenseren eller dropperen. |
-| `item` | `item` | ja | Én av gjenstanden den trakk. Settes en annen, brukes den i stedet, og én av det som ble trukket, brukes opp. |
+| `item` | `item` | ja | Én av gjenstanden den trakk. En annen som gjør det samme, brukes i stedet, for én av det som ble trukket. En som gjør noe annet, brukes for seg selv: Hendelsen utløses på nytt for den, og ingenting brukes opp. |
 | `slot` | `i32` | nei | Plassen den ligger i, 0 til 8. |
+| `count` | `i32` | nei | Hvor mange av den det er i plassen. |
+| `behavior` | `str` | nei | Hva som gjøres med den, for eksempel `minecraft:shoot_projectile` eller `minecraft:drop_item`. |
+| `to` | `block_pos` | nei | Blokken foran den. |
 | `dropper` | `bool` | nei | Om det er en dropper. |
 | `velocity` | `vec3` | ja | Hvor fort gjenstanden går, bare når den slippes. Valgfritt. |
 | `wearer` | `nbt` | nei | Den som ville tatt den på, bare når noen gjør det, som et compound med `uuid` i fire heltall. Valgfritt. |
@@ -2106,6 +2109,105 @@ En TNT-blokk er i ferd med å tennes. Avbrytes den, blir blokken stående, eller
 | `source` | `str` | nei | Typen til entiteten som står bak, for eksempel `minecraft:player`, eller tom uten noen. |
 | `actor` | `nbt` | nei | Den som står bak, som et compound med `uuid` i fire heltall. Valgfritt. |
 | `from` | `block_pos` | nei | Dispenseren som tente den, hvis en gjorde det. Valgfritt. |
+
+## chunk_view
+
+En spiller fikk sendt chunker, eller gikk fra noen som klienten glemmer. Den kommer på slutten av ticken, så det en plugin da sender selv, kommer etter dem.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 164 | 1.21 | region | nei | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
+| `world` | [`handle:world`](README.md#handles) | nei | Verdenen chunkene er i. |
+| `sent` | `bool` | nei | Om de ble sendt, og ikke forlatt. |
+| `chunks` | `nbt` | nei | `chunks`, to heltall for hver: X-en og Z-en dens, i chunker. |
+
+## game_event
+
+Noe skjedde som sculk-sensorer, wardener og allayer kan høre, for eksempel et skritt eller en blokk som settes ut. Avbrytes det, hører ingen av dem det, og det som skjedde, blir som det er. Det kommer svært ofte, så gjør lite i den.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 165 | 1.21 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | nei | Verdenen. |
+| `pos` | `block_pos` | nei | Blokken det er i. |
+| `at` | `vec3` | nei | Hvor nøyaktig. |
+| `event` | `str` | nei | Spillhendelsen, for eksempel `minecraft:step`. |
+| `radius` | `i32` | ja | Hvor langt det høres, i blokker. Høyst 128. |
+| `actor` | `nbt` | nei | Den som står bak, som et compound med `uuid` i fire heltall. Valgfritt. |
+
+## rule_change
+
+En kommando, en spiller eller en plugin er i ferd med å endre en spillregel. Avbrytes det, blir den som den er. Det plugins endrer, utløses når ticken er over.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 166 | 1.21 | global | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | nei | Verdenen til den som endrer den. Regelen endres i alle verdener. |
+| `rule` | `str` | nei | Regelen, for eksempel `keep_inventory`. |
+| `was` | `i32` | nei | Hva den er nå. En av/på-regel er 1 eller 0. |
+| `value` | `i32` | ja | Hva den skal bli. En verdi regelen ikke kan ha, blir den nærmeste den kan ha. |
+| `reason` | `str` | nei | `command`, `screen` for regelskjermen i en klient, eller `plugin`. |
+| `actor` | `nbt` | nei | Spilleren eller entiteten som endrer den, som et compound med `uuid` i fire heltall. Valgfritt. |
+
+## time_skip
+
+Klokken til en verden er i ferd med å hoppe, på grunn av en kommando, en plugin eller at alle sov. Avbrytes det, blir klokken som den er. Det plugins endrer, utløses når ticken er over.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 167 | 1.21 | global | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | nei | Verdenen der spillerne sov eller som en plugin endrer, eller verdenen til den som kjørte kommandoen. |
+| `clock` | `str` | nei | Klokken, for eksempel `minecraft:overworld`. |
+| `reason` | `str` | nei | `command`, `sleep` eller `plugin`. |
+| `time` | `i64` | nei | Tikkene klokken har nå. |
+| `amount` | `i64` | ja | Hvor mange tikk den hopper, bakover når det er under 0. |
+
+## chunk_entities
+
+Entitetene i en chunk kom inn i verdenen, eller er i ferd med å lagres og forlate den sammen med chunken. De kan komme noen tikk etter `chunk_load`, og den utløses også for en chunk uten noen.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 168 | 1.21 | global | nei | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | nei | Verdenen. |
+| `x` | `i32` | nei | X-en til chunken, i chunker. |
+| `z` | `i32` | nei | Z-en til chunken, i chunker. |
+| `loaded` | `bool` | nei | Om de kom, og ikke forsvinner. |
+| `entities` | [`list:handle:entity`](README.md#handles) | nei | Entitetene i den. |
+
+## fluid_change
+
+Vann eller lava som ikke får mer tilsig, er i ferd med å synke eller tørke opp. Avbrytes det, blir den så høy som den er.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 169 | 1.21 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | nei | Verdenen. |
+| `pos` | `block_pos` | nei | Væsken. |
+| `was` | `u32` | nei | ID-en til blokktilstanden dens, under kjøring. |
+| `state` | `u32` | ja | ID-en til blokktilstanden den får, under kjøring. |
+| `cause` | `i32` | nei | Hva som gjør det, med årsaksnumrene til `world_guards_set`. |
+| `source` | `str` | nei | Typen til entiteten som står bak, for eksempel `minecraft:player`, eller tom uten noen. |
+| `actor` | `nbt` | nei | Den som står bak, som et compound med `uuid` i fire heltall. Valgfritt. |
 
 ## lectern_take
 

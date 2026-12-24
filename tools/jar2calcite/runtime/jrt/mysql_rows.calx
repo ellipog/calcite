@@ -19,12 +19,16 @@ import jrt.vm.{Vm}
 // What a query of `jrt.mysql` gave: MySQL's `ResultSet` and `ResultSetMetaData`. All the rows are here
 // once the query is over, and each value is the text the server sent, or its bytes.
 
-// A result's references and numbers: its statement, and whether the last value was NULL, whether it's
-// closed, and whether it goes back too.
-const STATEMENT: usize = 0
+/// A result's references: its statement, and the one that keeps what the row is set to (`jrt.mysql_updates`).
+pub const STATEMENT: usize = 0
+pub const CHANGES: usize = 1
+// Its numbers: whether the last value was NULL, whether it's closed, and whether it goes back too.
 const WAS_NULL: usize = 0
 const IS_CLOSED: usize = 1
 const GOES_BACK: usize = 2
+/// Then whether its rows can be changed, and whether it's at one that isn't there yet.
+pub const CAN_CHANGE: usize = 3
+pub const ON_NEW: usize = 4
 
 const FORWARD_ONLY: i32 = 1003
 const WRONG_USE: str = "S1009"
@@ -39,7 +43,7 @@ pub fn new_rows(vm: mut Vm, class: i32, found: own Found, statement: Ref, goes_b
     return r
 }
 
-fn is_open(vm: mut Vm, this: Ref) ! Thrown {
+pub fn is_open(vm: mut Vm, this: Ref) ! Thrown {
     try vm.not_null(this)
     if vm.peek_i(this, IS_CLOSED) != 0 {
         fail sql_error(mut vm, SQLEXCEPTION, "Operation not allowed after ResultSet closed", GENERAL)
@@ -67,6 +71,9 @@ fn count(vm: Vm, this: Ref) -> i64 {
 }
 
 fn go_to(vm: mut Vm, this: Ref, row: i64) -> bool {
+    // What a row was set to is forgotten unless `updateRow` came first.
+    vm.put_r(this, CHANGES, NULL)
+    vm.put_i(this, ON_NEW, 0)
     if let MySql(b) = mut vm.objects[this.page()].value[this.slot()].data {
         if let Found(f) = mut b.value {
             return f.go_to(row)
@@ -195,10 +202,10 @@ pub fn get_type(vm: mut Vm, this: Ref) -> i32 ! Thrown {
     return FORWARD_ONLY + vm.peek_i(this, GOES_BACK)
 }
 
-/// It's only for reading.
+/// `CONCUR_READ_ONLY`, or `CONCUR_UPDATABLE`.
 //@ com/mysql/cj/jdbc/result/ResultSetImpl.getConcurrency()I
-pub fn get_changes(_this: Ref) -> i32 {
-    return 1007
+pub fn get_changes(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return 1007 + try vm.get_i(this, CAN_CHANGE)
 }
 
 //@ com/mysql/cj/jdbc/result/ResultSetImpl.getFetchDirection()I
@@ -254,7 +261,7 @@ pub fn find(vm: mut Vm, this: Ref, name: Ref) -> i32 ! Thrown {
 }
 
 // A column's kind, where it can be read now.
-fn look(vm: mut Vm, this: Ref, column: i32) -> (u8, bool) ! Thrown {
+pub fn look(vm: mut Vm, this: Ref, column: i32) -> (u8, bool) ! Thrown {
     try is_open(mut vm, this)
     var most: usize = 0
     var kind: u8 = 0
@@ -275,6 +282,9 @@ fn look(vm: mut Vm, this: Ref, column: i32) -> (u8, bool) ! Thrown {
     }
     if usize.wrap(column) > most {
         fail sql_error(mut vm, SQLEXCEPTION, "Column Index out of range, {column} > {most}.", WRONG_USE)
+    }
+    if vm.peek_i(this, ON_NEW) != 0 {
+        fail sql_error(mut vm, SQLEXCEPTION, "Calcite can't read a new row before insertRow and moveToCurrentRow", GENERAL)
     }
     if not has_row {
         let words = if count(vm, this) == 0 {
@@ -309,7 +319,7 @@ fn bits_text(bytes: List<u8>) -> String {
     return "{n}"
 }
 
-fn text_in(vm: mut Vm, this: Ref, column: i32) -> String? ! Thrown {
+pub fn text_in(vm: mut Vm, this: Ref, column: i32) -> String? ! Thrown {
     let (kind, _) = try look(mut vm, this, column)
     if kind == BIT {
         let bytes = bytes_in(mut vm, this, column) else return none
@@ -341,7 +351,7 @@ pub fn get_string_of(vm: mut Vm, this: Ref, name: Ref) -> Ref ! Thrown {
     return try get_string(mut vm, this, column)
 }
 
-fn is_number(kind: u8) -> bool {
+pub fn is_number(kind: u8) -> bool {
     return match kind {
         TINY | SHORT | MEDIUM | LONG | LONG_LONG | FLOAT | DOUBLE | DECIMAL | OLD_DECIMAL | BIT | YEAR => true,
         _ => false,
@@ -628,8 +638,8 @@ pub fn get_time_of(vm: mut Vm, this: Ref, name: Ref) -> Ref ! Thrown {
     return try get_time(mut vm, this, column)
 }
 
-// Its parts as numbers: a LocalDateTime, or the LocalDate or LocalTime in it.
-fn local(vm: mut Vm, this: Ref, column: i32, class: i32, name: str) -> Ref ! Thrown {
+/// Its parts as numbers: a LocalDateTime, or the LocalDate or LocalTime in it.
+pub fn local(vm: mut Vm, this: Ref, column: i32, class: i32, name: str) -> Ref ! Thrown {
     let (date, time) = try moment(mut vm, this, column, name) else return NULL
     var numbers = [1970, 1, 1, 0, 0, 0, 0]
     if not date.is_empty() {
@@ -795,7 +805,8 @@ pub fn get_facts(vm: mut Vm, this: Ref) -> Ref ! Thrown {
     return m
 }
 
-fn column_at(vm: mut Vm, this: Ref, at: i32) -> Column ! Thrown {
+/// A column of what a result's metadata tells of.
+pub fn column_at(vm: mut Vm, this: Ref, at: i32) -> Column ! Thrown {
     try vm.not_null(this)
     if let MySql(b) = vm.objects[this.page()].value[this.slot()].data {
         if let Found(f) = b.value {
@@ -911,7 +922,7 @@ pub fn display_size(vm: mut Vm, this: Ref, at: i32) -> i32 ! Thrown {
 
 // A Blob's reference is its bytes, or null once it's freed.
 
-fn blob_bytes(vm: mut Vm, this: Ref) -> List<u8> ! Thrown {
+pub fn blob_bytes(vm: mut Vm, this: Ref) -> List<u8> ! Thrown {
     let held = try vm.get_r(this, 0)
     if held == NULL {
         fail sql_error(mut vm, SQLEXCEPTION, "Invalid operation on closed BLOB", WRONG_USE)

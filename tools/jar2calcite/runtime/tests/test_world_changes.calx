@@ -1,0 +1,313 @@
+// What happens to a whole world and around its players, brought with the fields the server gives it: game
+// rules and clocks that change, game events, chunks sent to a player, and a chunk's entities.
+import code.{start}
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.block_data.{block_table}
+import jrt.block_events
+import jrt.classes.{CRAFT_PLAYER, ENTITIES_LOAD_EVENT, ENTITIES_UNLOAD_EVENT, EVENT_PRIORITY, FLUID_LEVEL_CHANGE_EVENT, GENERIC_GAME_EVENT, JAVA_PLUGIN, OBJECT, PLAYER_CHUNK_LOAD_EVENT, PLAYER_CHUNK_UNLOAD_EVENT, TIME_SKIP_EVENT, WORLD_GAME_RULE_CHANGE_EVENT}
+import jrt.clocks
+import jrt.enums_bukkit.{known, new_key}
+import jrt.events
+import jrt.game.{elements}
+import jrt.game_events
+import jrt.happenings.{Happening, Reply}
+import jrt.object.{text_of}
+import jrt.plugins
+import jrt.vm.{Vm}
+import jrt.world_changes
+import jrt.world_events
+import jrt.worlds.{world_ref}
+import std.nbt.{Tag}
+
+const PLUGIN_YML: str = ##"
+    name: Events
+    version: '1.0'
+    main: a.Main
+    "##
+
+fn main() {
+    rules()
+    times()
+    clock_objects()
+    heard()
+    game_event_objects()
+    chunks_seen()
+    entities_of_chunks()
+    fluids()
+    println("world changes: all passed")
+}
+
+fn server() -> Vm {
+    var vm = start()
+    vm.resources.insert("plugin.yml", String(PLUGIN_YML).to_bytes())
+    vm.host.add_world("minecraft:overworld", -64, 384)
+    _ = vm.host.add_player("Ann", 1.5, 64.0, -2.5)
+    let made = vm.new_object(JAVA_PLUGIN)
+    plugins.init(mut vm, made)!
+    plugins.load(mut vm, made)
+    assert(plugins.enable(mut vm, made), "the plugin is enabled")
+    vm.host.done.clear()
+    return vm
+}
+
+/// Registers one listener for each class, which `run` stands in for.
+fn listen(vm: mut Vm, classes: List<i32>, run: fn(mut Vm, Ref, Ref, Ref) ! Thrown) {
+    vm.hooks.execute_event = run
+    let name = vm.new_text("Events")
+    let plugin = plugins.plugin_named(mut vm, NULL, name)!
+    let priority = known(mut vm, EVENT_PRIORITY, "NORMAL")
+    for class in classes {
+        let kind = vm.class_object(class)
+        let listener = vm.new_object(OBJECT)
+        let executor = vm.new_object(OBJECT)
+        events.register_event(mut vm, NULL, kind, listener, priority, executor, plugin)!
+    }
+}
+
+fn done(vm: mut Vm) -> List<String> {
+    let all = vm.host.done.copy()
+    vm.host.done.clear()
+    return all
+}
+
+fn what(fields: List<(str, Tag)>) -> Happening {
+    var all = LinkedMap<String, Tag>()
+    all.insert("world", Tag.Long(1))
+    for (name, to) in fields {
+        all.insert(String(name), to.copy())
+    }
+    return Happening { fields: all }
+}
+
+fn ask(vm: mut Vm, run: fn(mut Vm, Happening, mut Reply), fields: List<(str, Tag)>) -> Reply {
+    var reply = Reply()
+    run(mut vm, what(fields), mut reply)
+    return reply
+}
+
+fn ann(vm: Vm) -> Tag {
+    let id = vm.host.players[0].id
+    var who = LinkedMap<String, Tag>()
+    who.insert("uuid", Tag.IntArray([i32.wrap(id.most >> 32), i32.wrap(id.most), i32.wrap(id.least >> 32), i32.wrap(id.least)]))
+    return Tag.Compound(who)
+}
+
+fn text(s: str) -> Tag {
+    return Tag.String(String(s))
+}
+
+/// The texts of an event's own references, each `nothing` where it's null.
+fn parts(vm: mut Vm, event: Ref, from: usize, to: usize) -> String ! Thrown {
+    var out: List<String> = []
+    for i in from..to {
+        let o = vm.peek_r(event, i)
+        out.push(if o == NULL { String("nothing") } else { try text_of(mut vm, o) })
+    }
+    return out.join(" ")
+}
+
+fn on_rule(vm: mut Vm, _executor: Ref, _listener: Ref, event: Ref) ! Thrown {
+    let line = try parts(mut vm, event, 2, 5)
+    vm.host.done.push(line)
+    let value = try vm.text(vm.peek_r(event, 4))
+    if value == "7" {
+        let other = vm.new_text("9")
+        vm.put_r(event, 4, other)
+    } else if value == "false" {
+        let other = vm.new_text("true")
+        vm.put_r(event, 4, other)
+    } else if value == "8" {
+        let other = vm.new_text("many")
+        vm.put_r(event, 4, other)
+    } else {
+        try events.set_cancelled(mut vm, event, value == "0")
+    }
+}
+
+fn rules() {
+    var vm = server()
+    listen(mut vm, [WORLD_GAME_RULE_CHANGE_EVENT], on_rule)
+    let who = ann(vm)
+    let numbers: List<(str, Tag)> = [("rule", text("random_tick_speed")), ("was", Tag.Int(3)), ("reason", text("command"))]
+    var by_ann = numbers.copy()
+    by_ann.push(("value", Tag.Int(7)))
+    by_ann.push(("actor", who))
+    assert(ask(mut vm, world_changes.rule_changes, by_ann).changes == [("value", Tag.Int(9))], "another number")
+    var by_console = numbers.copy()
+    by_console.push(("value", Tag.Int(0)))
+    assert(ask(mut vm, world_changes.rule_changes, by_console).cancelled == some(true), "a rule that stays")
+    var no_number = numbers.copy()
+    no_number.push(("value", Tag.Int(8)))
+    assert(ask(mut vm, world_changes.rule_changes, no_number).changes.is_empty(), "what's no number is left alone")
+    let flag: List<(str, Tag)> = [("rule", text("keep_inventory")), ("was", Tag.Int(1)), ("value", Tag.Int(0)), ("reason", text("plugin"))]
+    assert(ask(mut vm, world_changes.rule_changes, flag).changes == [("value", Tag.Int(1))], "a flag put back")
+    _ = ask(mut vm, world_changes.rule_changes, [("rule", text("nothing_like_it")), ("value", Tag.Int(1))])
+    let got = done(mut vm)
+    assert(got.len() == 4, "{got}")
+    for (i, front, end) in [(0usize, "CraftPlayer", " 7"), (1usize, "", " 0"), (2usize, "", " 8"), (3usize, "nothing ", " false")] {
+        assert(got[i].starts_with(front) and got[i].ends_with(end), "line {i} is {got[i]}")
+    }
+    assert(got[0].contains("random_tick_speed") and got[3].contains("keep_inventory"), "{got}")
+}
+
+fn on_skip(vm: mut Vm, _executor: Ref, _listener: Ref, event: Ref) ! Thrown {
+    let amount = vm.peek_l(event, 2)
+    let line = "{try parts(mut vm, event, 1, 4)} {amount}"
+    vm.host.done.push(line)
+    if amount == 100 {
+        vm.put_l(event, 2, -5)
+    }
+    try events.set_cancelled(mut vm, event, amount == 0)
+}
+
+fn times() {
+    var vm = server()
+    listen(mut vm, [TIME_SKIP_EVENT], on_skip)
+    let clock = text("minecraft:overworld")
+    for (reason, amount) in [("command", 100i64), ("sleep", 12000i64), ("plugin", 0i64)] {
+        let left = ask(mut vm, world_changes.time_skips, [("clock", clock.copy()), ("reason", text(reason)), ("time", Tag.Long(1)), ("amount", Tag.Long(amount))])
+        assert(left.cancelled == (if amount == 0 { some(true) } else { none }), "{reason}: whether it's stopped")
+        assert(left.changes == (if amount == 100 { [("amount", Tag.Long(-5))] } else { [] }), "{reason}: {left.changes}")
+    }
+    let got = done(mut vm)
+    assert(got.len() == 3, "{got}")
+    for (i, end) in [(0usize, " COMMAND CraftWorld\{key=minecraft:overworld\} 100"), (1usize, " NIGHT_SKIP CraftWorld\{key=minecraft:overworld\} 12000"), (2usize, " CUSTOM CraftWorld\{key=minecraft:overworld\} 0")] {
+        assert(got[i].starts_with("PaperWorldClock\{") and got[i].ends_with(end), "line {i} is {got[i]}")
+    }
+}
+
+fn clock_objects() {
+    var vm = server()
+    let world = world_ref(mut vm, "minecraft:overworld")
+    vm.host.worlds[0].parts.insert("time clock", text("minecraft:overworld"))
+    vm.host.worlds[0].parts.insert("time time", Tag.Long(500))
+    let clock = clocks.clock_constant(mut vm, "OVERWORLD")!
+    assert(clocks.default_clock(mut vm, world)! == clock, "a clock is one object")
+    assert(clocks.time_by(mut vm, world, clock)! == 500, "the time by a clock")
+    let end = clocks.clock_constant(mut vm, "THE_END")!
+    assert(clocks.time_by(mut vm, world, end)! == 0, "a clock no world goes by")
+    if let ok(_) = clocks.time_by(mut vm, world, NULL) { panic("no clock at all") }
+    if let ok(_) = clocks.clock_constant(mut vm, "NETHER") { panic("a clock there isn't") }
+}
+
+fn on_game_event(vm: mut Vm, _executor: Ref, _listener: Ref, event: Ref) ! Thrown {
+    let line = "{try parts(mut vm, event, 3, 4)} {vm.peek_i(event, 2)} {vm.peek_r(event, 4) != NULL}"
+    let kind = vm.peek_r(event, 2)
+    let key = game_events.event_key(vm, kind)!
+    let named = "{try text_of(mut vm, key)} {line}"
+    vm.host.done.push(named)
+    if vm.peek_i(event, 2) == 10 {
+        vm.put_i(event, 2, 3)
+    }
+    let is_far = vm.peek_i(event, 2) == 32
+    try events.set_cancelled(mut vm, event, is_far)
+}
+
+fn heard() {
+    var vm = server()
+    listen(mut vm, [GENERIC_GAME_EVENT], on_game_event)
+    let who = ann(vm)
+    let at = Tag.List([Tag.Double(1.5), Tag.Double(64.0), Tag.Double(-2.5)])
+    let step: List<(str, Tag)> = [("at", at.copy()), ("event", text("minecraft:step")), ("radius", Tag.Int(16)), ("actor", who)]
+    let left = ask(mut vm, game_events.happens, step)
+    assert(left.cancelled == none and left.changes.is_empty(), "a step left alone")
+    assert(ask(mut vm, game_events.happens, [("at", at.copy()), ("event", text("minecraft:jukebox_play")), ("radius", Tag.Int(10))]).changes == [("radius", Tag.Int(3))], "heard less far")
+    assert(ask(mut vm, game_events.happens, [("at", at), ("event", text("some:pack/howl")), ("radius", Tag.Int(32))]).cancelled == some(true), "heard by nobody")
+    same(done(mut vm), [
+        "minecraft:step Location\{world=CraftWorld\{key=minecraft:overworld\},x=1.5,y=64.0,z=-2.5,pitch=0.0,yaw=0.0\} 16 true",
+        "minecraft:jukebox_play Location\{world=CraftWorld\{key=minecraft:overworld\},x=1.5,y=64.0,z=-2.5,pitch=0.0,yaw=0.0\} 10 false",
+        "some:pack/howl Location\{world=CraftWorld\{key=minecraft:overworld\},x=1.5,y=64.0,z=-2.5,pitch=0.0,yaw=0.0\} 32 false",
+    ])
+}
+
+fn game_event_objects() {
+    var vm = server()
+    let all = game_events.event_values(mut vm)
+    let each = elements(mut vm, all)!
+    assert(each.len() == 61, "{each.len()} game events")
+    let step = game_events.event_constant(mut vm, "STEP")!
+    let shriek = game_events.event_constant(mut vm, "SHRIEK")!
+    assert(each.contains(step), "each is one object")
+    assert((game_events.event_range(vm, step)!, game_events.vibration_level(vm, step)!) == (16, 1), "a step")
+    assert((game_events.event_range(vm, shriek)!, game_events.vibration_level(vm, shriek)!) == (32, 0), "a shriek")
+    let key = new_key(mut vm, "minecraft", "step")
+    assert(game_events.event_by_key(mut vm, key)! == step, "by its key")
+    let other = new_key(mut vm, "some", "step")
+    assert(game_events.event_by_key(mut vm, other)! == NULL, "one there isn't")
+    if let ok(_) = game_events.event_by_key(mut vm, NULL) { panic("no key at all") }
+    if let ok(_) = game_events.event_constant(mut vm, "YODEL") { panic("a constant there isn't") }
+}
+
+fn on_seen(vm: mut Vm, _executor: Ref, _listener: Ref, event: Ref) ! Thrown {
+    let chunk = vm.peek_r(event, 2)
+    let player = vm.peek_r(event, 3)
+    let line = "{vm.is_a(event, PLAYER_CHUNK_LOAD_EVENT)} {try text_of(mut vm, chunk)} {vm.is_a(player, CRAFT_PLAYER)}"
+    vm.host.done.push(line)
+}
+
+fn chunks_seen() {
+    var vm = server()
+    listen(mut vm, [PLAYER_CHUNK_LOAD_EVENT], on_seen)
+    var places = LinkedMap<String, Tag>()
+    places.insert("chunks", Tag.IntArray([1, 2, -3, 4]))
+    let base: List<(str, Tag)> = [("player", Tag.Long(1)), ("chunks", Tag.Compound(places))]
+    var sent = base.copy()
+    sent.push(("sent", Tag.Byte(1)))
+    world_events.chunks_seen(mut vm, what(sent))
+    // Nobody listens for those.
+    world_events.chunks_seen(mut vm, what(base))
+    same(done(mut vm), ["true CraftChunk\{x=1, z=2\} true", "true CraftChunk\{x=-3, z=4\} true"])
+    listen(mut vm, [PLAYER_CHUNK_UNLOAD_EVENT], on_seen)
+    world_events.chunks_seen(mut vm, what(base))
+    assert(done(mut vm).len() == 2, "chunks left behind")
+}
+
+fn on_entities(vm: mut Vm, _executor: Ref, _listener: Ref, event: Ref) ! Thrown {
+    let chunk = vm.peek_r(event, 2)
+    let list = vm.peek_r(event, 3)
+    let line = "{vm.is_a(event, ENTITIES_LOAD_EVENT)} {try text_of(mut vm, chunk)} {(try elements(mut vm, list)).len()}"
+    vm.host.done.push(line)
+}
+
+fn entities_of_chunks() {
+    var vm = server()
+    listen(mut vm, [ENTITIES_LOAD_EVENT, ENTITIES_UNLOAD_EVENT], on_entities)
+    let base: List<(str, Tag)> = [("x", Tag.Int(5)), ("z", Tag.Int(-6))]
+    var came = base.copy()
+    came.push(("loaded", Tag.Byte(1)))
+    // One of them is gone by now.
+    came.push(("entities", Tag.List([Tag.Long(1), Tag.Long(987654)])))
+    world_events.entities_come_or_go(mut vm, what(came))
+    world_events.entities_come_or_go(mut vm, what(base))
+    same(done(mut vm), ["true CraftChunk\{x=5, z=-6\} 1", "false CraftChunk\{x=5, z=-6\} 0"])
+}
+
+fn on_sink(vm: mut Vm, _executor: Ref, _listener: Ref, event: Ref) ! Thrown {
+    let line = try parts(mut vm, event, 2, 3)
+    let is_gone = line.contains("air")
+    vm.host.done.push(line)
+    try events.set_cancelled(mut vm, event, is_gone)
+}
+
+fn fluids() {
+    var vm = server()
+    listen(mut vm, [FLUID_LEVEL_CHANGE_EVENT], on_sink)
+    let (lower, air) = (block_table(mut vm).value.parse("minecraft:water[level=5]") ?? -1, block_table(mut vm).value.parse("minecraft:air") ?? -1)
+    let base: List<(str, Tag)> = [("pos", Tag.IntArray([1, 64, 1])), ("was", Tag.Int(lower - 1))]
+    for (to, stops) in [(lower, false), (air, true)] {
+        var fields = base.copy()
+        fields.push(("state", Tag.Int(to)))
+        let left = ask(mut vm, block_events.sinks, fields)
+        assert((left.cancelled == some(true)) == stops and left.changes.is_empty(), "to {to}: {left.changes}")
+    }
+    let got = done(mut vm)
+    assert(got.len() == 2 and got[0].contains("water") and got[0].contains("level=5"), "{got}")
+}
+
+fn same(got: List<String>, want: List<str>) {
+    for i in 0..got.len().max(want.len()) {
+        let a = if i < got.len() { got[i].copy() } else { "nothing" }
+        let b = if i < want.len() { want[i] } else { "nothing" }
+        assert(a == b, "line {i} is {a} and not {b}")
+    }
+}
