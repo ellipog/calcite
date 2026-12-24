@@ -1,15 +1,15 @@
 module jrt.argon2
 
-import jrt.base.{Ref, Thrown}
+import jrt.base.{NULL, Ref, Thrown}
 import jrt.charsets.{byte_array, new_byte_array}
-import jrt.classes.{ILLEGAL_STATE_EXCEPTION}
+import jrt.classes.{ILLEGAL_STATE_EXCEPTION, OUT_OF_MEMORY_ERROR}
 import jrt.vm.{Vm}
 import std.bytes.{base64, from_base64}
 import std.hash.{Blake2b, blake2b}
 
 // Argon2, which stores passwords, by RFC 9106: `std.crypto` has it too, but not for WebAssembly. A plugin gets to it
-// by argon2-jvm, which calls the C library through JNA. `rewrites.calx` has that ask for a `calcite.Argon2` here
-// instead, so what the C library refuses is refused here, with its words.
+// by argon2-jvm, which calls the C library through JNA, or by Bouncy Castle, whose own would take seconds. `rewrites.calx`
+// has both ask for a `calcite.Argon2` here instead. What the C library refuses is refused here, with its words.
 
 // The kinds by the C library's numbers, which the hash has in it.
 const D: u32 = 0
@@ -35,6 +35,14 @@ struct Cost {
     memory: u32
     passes: u32
     lanes: u32
+}
+
+impl Cost {
+    // The blocks it's worked out in: a lane has eight or more. The C library refuses to take less for them, and Bouncy
+    // Castle takes what's missing.
+    fn blocks(self) -> u32 {
+        return self.memory.max(8 * self.lanes)
+    }
 }
 
 type Block = [u64; 128]
@@ -156,7 +164,7 @@ pub fn tag_of(kind: u32, version: u32, memory: u32, passes: u32, lanes: u32, pas
 
 fn tagged(cost: Cost, password: List<u8>, salt: List<u8>, secret: List<u8>, more: List<u8>, len: usize) -> List<u8> {
     let lanes = usize(cost.lanes)
-    let segment = usize(cost.memory) / (SLICES * lanes)
+    let segment = usize(cost.blocks()) / (SLICES * lanes)
     let length = segment * SLICES
     var start = Blake2b.new()
     for n in [cost.lanes, u32.wrap(len), cost.memory, cost.passes, cost.version, cost.kind] {
@@ -265,10 +273,10 @@ fn refused(cost: Cost, salt: usize, len: i32) -> (str, i32)? {
 }
 
 fn is_too_much(vm: mut Vm, cost: Cost) -> bool {
-    if cost.memory <= MOST {
+    if cost.blocks() <= MOST {
         return false
     }
-    vm.host.log("WARN", "A plugin hashes a password with {cost.memory / 1024} MiB of memory, and a converted plugin can have {MOST / 1024} for that.")
+    vm.host.log("WARN", "A plugin hashes a password with {cost.blocks() / 1024} MiB of memory, and a converted plugin can have {MOST / 1024} for that.")
     return true
 }
 
@@ -306,6 +314,25 @@ pub fn hash(vm: mut Vm, kind: i32, passes: i32, memory: i32, lanes: i32, passwor
     let cost = Cost { kind: kind_of(kind), memory: u32.wrap(memory), passes: u32.wrap(passes), lanes: u32.wrap(lanes) }
     let tag = try made(mut vm, cost, password, salt, len)
     return new_byte_array(mut vm, tag)
+}
+
+/// What Bouncy Castle's generator puts out, which has checked the rest as it was made ready. Its kinds have the C
+/// library's numbers, and it takes a salt of any length and nothing for any of the texts.
+//@ calcite/Argon2.tag(IIIII[B[B[B[BI)[B
+pub fn generated(vm: mut Vm, kind: i32, version: i32, memory: i32, passes: i32, lanes: i32, password: Ref, salt: Ref, secret: Ref, more: Ref, len: i32) -> Ref ! Thrown {
+    if len < 4 {
+        fail vm.raise(ILLEGAL_STATE_EXCEPTION, "output length less than 4")
+    }
+    let cost = Cost { kind: u32.wrap(kind), version: u32.wrap(version), memory: u32.wrap(memory), passes: u32.wrap(passes), lanes: u32.wrap(lanes) }
+    if is_too_much(mut vm, cost) {
+        fail vm.raise(OUT_OF_MEMORY_ERROR, "Java heap space")
+    }
+    let made_of = [try given(vm, password), try given(vm, salt), try given(vm, secret), try given(vm, more)]
+    return new_byte_array(mut vm, tagged(cost, made_of[0], made_of[1], made_of[2], made_of[3], usize.wrap(len)))
+}
+
+fn given(vm: Vm, bytes: Ref) -> List<u8> ! Thrown {
+    return if bytes == NULL { [] } else { try byte_array(vm, bytes) }
 }
 
 /// The hash as it's saved, with all it takes to check a password by it.

@@ -19,6 +19,8 @@ import tools.jar2calcite.classfile.{ClassFile, Const}
 // - argon2-jvm, which hashes passwords with the C library of Argon2 and calls that through JNA. Its three methods that
 //   do so ask the one in Calx instead, and its list of kinds is made without JNA's numbers. What it has for the C
 //   library's whole context, `hashAdvanced` and the like, stays as it was and throws as it's called.
+// - Bouncy Castle's Argon2, which is Java and works as it is, but a hash with 64 MiB takes longer converted than a plugin
+//   may take for a call. Its method that makes the hash asks the one in Calx too.
 
 // And one that Paper does itself as it loads a plugin: Bukkit had a `Consumer` of its own before Java's took its place,
 // and a call of the API that has the old one in its parameters is the one with Java's.
@@ -27,6 +29,7 @@ const CONNECTS: str = "internal/connection/ConnectInterceptor"
 const CALLS: str = "internal/http/CallServerInterceptor"
 const HASHES: str = "argon2/BaseArgon2"
 const KINDS: str = "argon2/Argon2Factory$Argon2Types"
+const GENERATES: str = "crypto/generators/Argon2BytesGenerator"
 
 const NOP: u8 = 0x00
 const ACONST_NULL: u8 = 0x01
@@ -58,6 +61,7 @@ const IRETURN: u8 = 0xAC
 const ARETURN: u8 = 0xB0
 const RETURN: u8 = 0xB1
 const GETSTATIC: u8 = 0xB2
+const GETFIELD: u8 = 0xB4
 const INVOKESPECIAL: u8 = 0xB7
 const INVOKESTATIC: u8 = 0xB8
 const INVOKEINTERFACE: u8 = 0xB9
@@ -85,6 +89,10 @@ pub fn rewritten(given: own ClassFile) -> ClassFile {
     }
     if c.name.ends_with(KINDS) {
         return without_numbers(c)
+    }
+    if c.name.ends_with(GENERATES) {
+        let its = c.name.trim_suffix("generators/Argon2BytesGenerator").copy()
+        return generating_here(c, its)
     }
     return c
 }
@@ -168,7 +176,7 @@ impl Writer {
         let class = self.class(owner)
         let pair = self.pair(name, desc)
         let at = self.constant(match op {
-            GETSTATIC => Const.Field(class, pair),
+            GETSTATIC | GETFIELD => Const.Field(class, pair),
             INVOKEINTERFACE => Const.InterfaceMethod(class, pair),
             _ => Const.Method(class, pair),
         })
@@ -280,6 +288,34 @@ fn without_numbers(c: own ClassFile) -> ClassFile {
     w.call(INVOKESPECIAL, "java/lang/Enum", "<init>", "(Ljava/lang/String;I)V")
     w.op([RETURN])
     return with_code(c, i, w, 4)
+}
+
+// `calcite.Argon2` makes the hash, from what the generator was given. `its` is Bouncy Castle's package `crypto`.
+fn generating_here(c: own ClassFile, its: String) -> ClassFile {
+    let i = c.find_method("generateBytes", "([B[BII)I") else return c
+    let costs = "{its}params/Argon2Parameters"
+    if not c.fields.any(|f| f.name == "parameters" and f.desc == "L{costs};") {
+        return c
+    }
+    let base = c.name.copy()
+    var w = Writer { consts: c.consts.value.copy() }
+    for name in ["getType", "getVersion", "getMemory", "getIterations", "getLanes"] {
+        w.op([ALOAD_0])
+        w.call(GETFIELD, base, "parameters", "L{costs};")
+        w.call(INVOKEVIRTUAL, costs, name, "()I")
+    }
+    w.op([ALOAD_1])
+    for name in ["getSalt", "getSecret", "getAdditional"] {
+        w.op([ALOAD_0])
+        w.call(GETFIELD, base, "parameters", "L{costs};")
+        w.call(INVOKEVIRTUAL, costs, name, "()[B")
+    }
+    w.op([ILOAD, 4])
+    w.call(INVOKESTATIC, "calcite/Argon2", "tag", "(IIIII[B[B[B[BI)[B")
+    w.op([ICONST_0, ALOAD_2, ILOAD_3, ILOAD, 4])
+    w.call(INVOKESTATIC, "java/lang/System", "arraycopy", "(Ljava/lang/Object;ILjava/lang/Object;II)V")
+    w.op([ILOAD, 4, IRETURN])
+    return with_code(c, i, w, 5)
 }
 
 // `return chain.proceed(chain.request())`.
