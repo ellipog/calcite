@@ -61,7 +61,7 @@ På testmaskinen vår, med 32 tråder, forhåndsgenereres Oververdenen i en ny v
 
 ## Med et skjermkort {#with-a-graphics-card}
 
-Et skjermkort kan regne ut det meste av terrenget i hver nye chunk: steinen, hulene og vannet og lavaen i dem. Prosessoren tar seg fortsatt av biomer, overflaten, malm, strukturer, planter og lys. På testmaskinen vår tok et RTX 5070 omtrent en femtedel av arbeidet fra prosessoren, og den samme forhåndsgenereringen tok omtrent en femtedel kortere tid. Den lille grafikken som er innebygd i en prosessor, rakk for få chunker til at det hadde noe å si.
+Et skjermkort kan regne ut det meste av terrenget i hver nye chunk: steinen, hulene og vannet og lavaen i dem. Prosessoren tar seg fortsatt av biomer, overflaten, malm, strukturer, planter og lys. Med serveren på fire kjerner av en Core i9-13900K tok et RTX 4090 over 5 til 10 % av prosessorens arbeid med å forhåndsgenerere Oververdenen. Det tar over mer der terrenget er en større del av arbeidet. Den lille grafikken som er innebygd i en prosessor, kan være for treg til å hjelpe.
 
 Dette er av til `gpu-worldgen` i calcite.properties sier noe annet:
 
@@ -75,7 +75,7 @@ Vil du generere en verden før du åpner serveren, setter du `gpu-worldgen=prege
 
 Chunkene er de samme med og uten skjermkort. Før Calcite bruker et kort, får det noen tusen regnestykker, og blir et av svarene et annet enn prosessorens, brukes det ikke. Deretter regner kortet ut hver chunk to ganger, og prosessoren regner også ut de første 16 og deretter én av 16. Hvis to svar for samme chunk er forskjellige, brukes ikke kortet igjen før serveren er startet på nytt, og det står i loggen. Slik oppdages et kort som gjør feil av og til, før en feil chunk havner i verdenen. Et kort som gjør samme feil begge gangene, oppdages først når prosessoren også regner ut den chunken, så det kan rekke å bli noen feil chunker før det. Loggen sier da hvilke regionfiler som har chunker kortet har laget, så du kan generere dem på nytt. Ikke bruk et kort som er ustabilt eller overklokket for hardt.
 
-Kortet må ha en driver med OpenCL, som følger med den vanlige skjermkortdriveren på Windows og kan være en egen pakke på Linux, og dobbel presisjon, som Apples ikke har. Vi har prøvd det med ett NVIDIA-kort og ett AMD-kort. Har maskinen flere, velger `gpu-worldgen-device` et av dem etter en del av navnet, for eksempel `nvidia`. Første gang bruker driveren noen sekunder på å kompilere det den skal kjøre, og imens genererer prosessoren chunkene.
+Kortet må ha en driver med OpenCL, som følger med den vanlige skjermkortdriveren på Windows og kan være en egen pakke på Linux, og dobbel presisjon, som Apples ikke har. Det er prøvd med ett NVIDIA-kort og ett AMD-kort. Har maskinen flere, velger `gpu-worldgen-device` et av dem etter en del av navnet, for eksempel `nvidia`. Første gang bruker driveren noen sekunder på å kompilere det den skal kjøre, og imens genererer prosessoren chunkene.
 
 Ingenting venter på skjermkortet. En chunk det ikke rekker, genereres på prosessoren. Finnes det ikke noe skjermkort eller noen driver, sier serveren hvorfor og genererer alt på prosessoren. Driveren kjører i en egen prosess, så serveren fortsetter selv om den krasjer eller henger: Den prøver kortet igjen etter noen sekunder og lar det være etter tre feil på rad.
 
