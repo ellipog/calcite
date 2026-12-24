@@ -3,7 +3,7 @@ module jrt.field_places
 import jrt.base.{NULL, Ref, Thrown}
 import jrt.classes.{ILLEGAL_ARGUMENT_EXCEPTION, INSTANTIATION_EXCEPTION, SECURITY_EXCEPTION, UNSAFE}
 import jrt.members.{field_info, left_out}
-import jrt.mirrors.{ABSTRACT, INTERFACE, class_flags, is_reference, member_class, number_of, slashed}
+import jrt.mirrors.{ABSTRACT, INTERFACE, class_flags, is_reference, kind_in_box, member_class, number_of, slashed}
 import jrt.vm.{Vm}
 
 // A field by its place: `sun.misc.Unsafe` as libraries use it, to change fields and array elements and
@@ -13,9 +13,14 @@ import jrt.vm.{Vm}
 // `Unsafe`. An offset says where among an object's references or numbers something is, past Java's
 // 16 bytes in front: 8 bytes for each, and 4 more for a number. In an array it's the element's place
 // as Java has it, 4 bytes for each reference and its own size for each number. A static field's is
-// among all of them, on the null object `staticFieldBase` gives.
+// among all of them, on the null object `staticFieldBase` gives. One of the library's own fields isn't in
+// its object: its offset has the numbers of what reads and what sets it.
 
 const FIRST: i64 = 16
+
+/// What an offset has with the numbers of a reader and a setter: the one, then the other or none.
+const BY_CALL: i64 = 1 << 56
+const NO_SETTER: i64 = 0xFFFFFF
 
 /// Java gives it only to its own classes, and a library reads the field instead.
 //@ sun/misc/Unsafe.getUnsafe()Lsun/misc/Unsafe;
@@ -32,7 +37,7 @@ fn offset(vm: mut Vm, field: Ref) -> i64 ! Thrown {
     try vm.not_null(field)
     let info = try field_info(mut vm, field)
     if info.at < 0 {
-        return try left_out<i64>(mut vm, "the place of {info.name}")
+        return BY_CALL | i64(-1 - info.at) << 24 | (if let setter = i64.parse(info.setter) { setter } else { NO_SETTER })
     }
     return FIRST + i64(info.at) * 8 + (if is_reference(info.desc) { 0 } else { 4 })
 }
@@ -92,12 +97,18 @@ enum Spot {
     Element(i32)
     Field(usize)
     Static(usize)
+    /// What reads one of the library's, and what sets it, or none.
+    Called(i32, i32?)
 }
 
 fn spot(vm: mut Vm, on: Ref, at: i64) -> Spot ! Thrown {
     // Java would read or write there whatever it is, and the server with it.
     if on == NULL or at < FIRST {
         return try left_out<Spot>(mut vm, "reading or writing memory outside of any object")
+    }
+    if at & BY_CALL != 0 {
+        let setter = at & NO_SETTER
+        return Spot.Called(i32.wrap(at >> 24), if setter == NO_SETTER { none } else { some(i32.wrap(setter)) })
     }
     let class = vm.class_at(on)
     let name = slashed(vm, class)
@@ -116,11 +127,24 @@ fn spot(vm: mut Vm, on: Ref, at: i64) -> Spot ! Thrown {
     return Spot.Field(among)
 }
 
+// The value of one of the library's fields, in its box if it's a number.
+fn read_called(vm: mut Vm, on: Ref, reader: i32) -> Ref ! Thrown {
+    let call = vm.call_member
+    return try call(mut vm, reader, on, [], [])
+}
+
+fn write_called(vm: mut Vm, on: Ref, setter: i32?, given: List<Ref>, numbers: List<i64>) ! Thrown {
+    let set = setter else return try left_out<()>(mut vm, "setting a field of the library's that nothing sets")
+    let call = vm.call_member
+    _ = try call(mut vm, set, on, given, numbers)
+}
+
 fn read_reference(vm: mut Vm, on: Ref, at: i64) -> Ref ! Thrown {
     return match try spot(mut vm, on, at) {
         Element(i) => try vm.load_r(on, i),
         Field(p) => vm.peek_r(on, p),
         Static(p) => vm.static_r(p),
+        Called(reader, _) => try read_called(mut vm, on, reader),
     }
 }
 
@@ -129,6 +153,7 @@ fn write_reference(vm: mut Vm, on: Ref, at: i64, v: Ref) ! Thrown {
         Element(i) => try vm.store_r(on, i, v),
         Field(p) => vm.put_r(on, p, v),
         Static(p) => vm.set_static_r(p, v),
+        Called(_, setter) => try write_called(mut vm, on, setter, [v], []),
     }
 }
 
@@ -146,6 +171,13 @@ fn read_number(vm: mut Vm, on: Ref, at: i64) -> i64 ! Thrown {
         },
         Field(p) => return vm.peek_l(on, p),
         Static(p) => return vm.static_l(p),
+        Called(reader, _) => {
+            let boxed = try read_called(mut vm, on, reader)
+            if kind_in_box(vm, boxed) == 0 {
+                return try left_out<i64>(mut vm, "reading a number where an object is")
+            }
+            return vm.peek_l(boxed, 0)
+        },
     }
 }
 
@@ -162,6 +194,7 @@ fn write_number(vm: mut Vm, on: Ref, at: i64, v: i64) ! Thrown {
         },
         Field(p) => vm.put_l(on, p, v),
         Static(p) => vm.set_static_l(p, v),
+        Called(_, setter) => try write_called(mut vm, on, setter, [], [v]),
     }
 }
 
@@ -274,6 +307,36 @@ pub fn get_boolean(vm: mut Vm, _this: Ref, on: Ref, at: i64) -> bool ! Thrown {
 //@ sun/misc/Unsafe.putBoolean(Ljava/lang/Object;JZ)V
 pub fn put_boolean(vm: mut Vm, _this: Ref, on: Ref, at: i64, v: bool) ! Thrown {
     try write_number(mut vm, on, at, if v { 1 } else { 0 })
+}
+
+//@ sun/misc/Unsafe.getByte(Ljava/lang/Object;J)B
+pub fn get_byte(vm: mut Vm, _this: Ref, on: Ref, at: i64) -> i8 ! Thrown {
+    return i8.wrap(try read_number(mut vm, on, at))
+}
+
+//@ sun/misc/Unsafe.putByte(Ljava/lang/Object;JB)V
+pub fn put_byte(vm: mut Vm, _this: Ref, on: Ref, at: i64, v: i8) ! Thrown {
+    try write_number(mut vm, on, at, i64(v))
+}
+
+//@ sun/misc/Unsafe.getShort(Ljava/lang/Object;J)S
+pub fn get_short(vm: mut Vm, _this: Ref, on: Ref, at: i64) -> i16 ! Thrown {
+    return i16.wrap(try read_number(mut vm, on, at))
+}
+
+//@ sun/misc/Unsafe.putShort(Ljava/lang/Object;JS)V
+pub fn put_short(vm: mut Vm, _this: Ref, on: Ref, at: i64, v: i16) ! Thrown {
+    try write_number(mut vm, on, at, i64(v))
+}
+
+//@ sun/misc/Unsafe.getChar(Ljava/lang/Object;J)C
+pub fn get_char(vm: mut Vm, _this: Ref, on: Ref, at: i64) -> u16 ! Thrown {
+    return u16.wrap(try read_number(mut vm, on, at))
+}
+
+//@ sun/misc/Unsafe.putChar(Ljava/lang/Object;JC)V
+pub fn put_char(vm: mut Vm, _this: Ref, on: Ref, at: i64, v: u16) ! Thrown {
+    try write_number(mut vm, on, at, i64(v))
 }
 
 //@ sun/misc/Unsafe.getFloat(Ljava/lang/Object;J)F
