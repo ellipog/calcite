@@ -758,6 +758,9 @@ Un reinicio en caliente traspasó un jugador a este proceso. Este evento sustitu
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | no | El jugador. |
 | `how` | [`enum:Adoption`](types.md#adoption) | no | Cómo se realizó el traspaso. |
+| `connection` | [`handle:connection`](README.md#handles) | no | La conexión. |
+| `address` | `str` | no | La dirección del cliente, o la que reenvió el proxy. |
+| `transferred` | `bool` | no | Si la conexión se inició por una transferencia. |
 
 ## player_move
 
@@ -1553,6 +1556,14 @@ El paso de un jugador está a punto de hundir una placa de presión, pisotear ti
 | `player` | [`handle:player`](README.md#handles) | no | El jugador. |
 | `pos` | `block_pos` | no | El bloque. |
 
+## restart_handoff
+
+Un reinicio en caliente está a punto de guardar el mundo y entregar sus jugadores al proceso nuevo. `on_unload` llega después del manejador del último plugin. Lo que cambia un manejador se guarda y pasa al proceso nuevo. Los manejadores se ejecutan desde el último plugin cargado hasta el primero. Si el reinicio falla, este proceso continúa y un plugin que tiene `whole_world` recibe `on_reload` con su propia versión.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 112 | 1.21 | global | no | `core` |
+
 ## menu_drag
 
 Un jugador soltó tras arrastrar una pila por las ranuras de un menú, antes de que se ponga en ellas. También cuenta con una sola ranura.
@@ -1965,3 +1976,33 @@ El agua o la lava está a punto de fluir de un bloque al siguiente.
 | `source` | `str` | no | El tipo de la entidad que lo causa, como `minecraft:player`, o vacío si no la hay. |
 | `actor` | `nbt` | no | Quien lo causa, como compuesto con el `uuid` en cuatro enteros. Opcional. |
 | `from` | `block_pos` | no | El bloque del que viene, si lo hay. Opcional. |
+
+## lectern_take
+
+Un jugador está sacando el libro de un atril. Si se cancela, se queda ahí.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 180 | 1.21 | region | sí | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | El jugador. |
+| `pos` | `block_pos` | no | El atril. |
+| `item` | `item` | no | El libro. |
+
+## book_edit
+
+Un jugador ha escrito en un libro o lo ha firmado, y el servidor está a punto de guardarlo. Si se cancela, el libro queda como estaba.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 181 | 1.21 | region | sí | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | El jugador. |
+| `slot` | `i32` | no | La ranura de la barra rápida donde está el libro, desde 0, o 40 para la mano secundaria. |
+| `before` | `item` | no | El libro tal como está. |
+| `after` | `item` | sí | El libro tal como quedará. |
+| `signing` | `bool` | no | Si lo firmó, lo que lo convierte en un libro escrito. |
