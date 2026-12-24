@@ -136,6 +136,14 @@ X-ray クライアントは石を抜いて世界を描くので、サーバー�
 
 既定ではオフです。サーバーが入力を記録している間は働きません。
 
+## マルチスレッド {#multithreading}
+
+チャンクの生成、光源計算、読み込み、保存と、パケットのエンコード、圧縮は、それぞれ専用のスレッドで行います。プロセッサーが 3 つ以上あれば、プレイヤー同士が約 30 チャンク以上離れているディメンションで、各 tick の処理の一部も複数のスレッドに分けます。対象は自然スポーン、作物の成長などのランダムティック、雨と雪です。エンティティの tick は常に 1 つのスレッドで処理するため、全員が同じ場所にいる間は何も変わりません。
+
+このとき、モブのスポーンや作物の成長はバニラと同じルールと頻度に従いますが、場所はバニラが選ぶものと完全には一致しません。
+
+オフにするには、`calcite.properties` で `parallel-regions=false` と設定し、サーバーを再起動します。既定の `auto` はサーバーが使えるプロセッサーの数で決まり、`true` にすると 1 つか 2 つの場合でもオンになります。サーバーは起動時に `parallel-regions（リージョンの並列処理）：オン` または `parallel-regions（リージョンの並列処理）：オフ` とログに出します。
+
 ## 言語 {#language}
 
 Calcite 独自のコマンド、ゲーム内通知（再起動・クラッシュ時のホットバー表示、再接続・アップグレード案内、事前生成の進捗）、および Calcite スタイルのコンソール UI・サーバーログは、英語（`en`）、簡体字中国語（`zh`）、日本語（`ja`）、スペイン語（`es`）、ブラジルポルトガル語（`pt`）、ノルウェー語のブークモール（`nb`）、スウェーデン語（`sv`）に対応しています。
@@ -164,7 +172,8 @@ OS やハードウェア情報、プレイヤー数・名前、ワールド名�
 
 Calcite では同一 Minecraft バージョン内の更新と、新しい Minecraft バージョンへのアップグレードを明確に分けています。
 
-- `update` は現在の Minecraft バージョン向け最新ビルドを取得し、`https://github.com/ellipog/calcite/releases/download/<tag>/SHA256SUMS` で SHA-256 チェックサムを直接検証したうえで、現行バイナリとその隣の Wasmtime ライブラリを `calcite.prev` と `libwasmtime.so.prev`（Windows では `wasmtime.dll.prev` と `calcite.pdb.prev`、macOS では `libwasmtime.dylib.prev`）として退避し、新しいものへ一緒に差し替えてプレイヤーを切断せずにホットリスタートします（Linux / macOS 対応。Windows は実行中の `.exe` をリネームしてクリーン再起動します）。26.3 のビルドのように Wasmtime ライブラリを含まないビルドでは、サーバーの隣のライブラリはそのままです。確認のみは `update check`、タグ指定は `update <tag>`、以前のバイナリとライブラリに戻すには `update rollback` を使います。更新が途中で中断されて取り消された場合、実行中のバイナリとライブラリはすでに更新前のものなので、`update rollback` はロールバックする更新がないと表示し、そのままにします。直前の変更にプラグインが含まれていた場合、`update rollback` は再起動時に `plugins/` と `plugins-data/` も元に戻します。変更したのがプラグインだけなら、本体はそのままです（[アップグレードとロールバックでのプラグイン](../hosting.md#plugins-across-upgrades-and-rollbacks) を参照）。`update --plugins` はインストール済みのプラグインも更新します。まず `calcite.properties` で選んだプラグインディレクトリを確認し（[プラグインディレクトリ](#the-plugin-directory)を参照）、確認に失敗すると更新を中止します。
+- `update` は現在の Minecraft バージョン向けの最新のナイトリー（サーバーが安定版に従っている場合は最新の安定版）を取得し、`https://github.com/ellipog/calcite/releases/download/<tag>/SHA256SUMS` で SHA-256 チェックサムを直接検証したうえで、現行バイナリとその隣の Wasmtime ライブラリを `calcite.prev` と `libwasmtime.so.prev`（Windows では `wasmtime.dll.prev` と `calcite.pdb.prev`、macOS では `libwasmtime.dylib.prev`）として退避し、新しいものへ一緒に差し替えてプレイヤーを切断せずにホットリスタートします（Linux / macOS 対応。Windows は実行中の `.exe` をリネームしてクリーン再起動します）。26.3 のビルドのように Wasmtime ライブラリを含まないビルドでは、サーバーの隣のライブラリはそのままです。確認のみは `update check`、タグ指定は `update <tag>`（例: `update 1.0.0`）、以前のバイナリとライブラリに戻すには `update rollback` を使います。更新が途中で中断されて取り消された場合、実行中のバイナリとライブラリはすでに更新前のものなので、`update rollback` はロールバックする更新がないと表示し、そのままにします。直前の変更にプラグインが含まれていた場合、`update rollback` は再起動時に `plugins/` と `plugins-data/` も元に戻します。変更したのがプラグインだけなら、本体はそのままです（[アップグレードとロールバックでのプラグイン](../hosting.md#plugins-across-upgrades-and-rollbacks) を参照）。`update --plugins` はインストール済みのプラグインも更新します。まず `calcite.properties` で選んだプラグインディレクトリを確認し（[プラグインディレクトリ](#the-plugin-directory)を参照）、確認に失敗すると更新を中止します。
+- `update channel` は、サーバーがナイトリーと安定版のどちらに従っているかを表示します。`update channel release` と `update channel nightly` で切り替えます。これらが変えるのは `calcite.properties` の `update-channel` です。既定の `auto` では、ナイトリーはナイトリーに、安定版は安定版に従います。切り替えだけでは何もインストールされません。サーバーのナイトリーに最新の安定版にはない変更が入っている場合、`--force` を付けない限り、`update` はそのことを表示して何もインストールしません（[ナイトリーと安定版](start.md#nightlies-and-stable-releases)）。
 - `upgrade`（または `upgrade <version>`）はより新しい Minecraft バージョンへアップグレードします（ダウングレードは拒否されます）。バックアップやダウンロードの前に、`plugins/` 内の各プラグインを対象バージョンと照合します。照合するのは `api_version` のプラグイン API メジャーバージョン、固定された `mc_version`、固定された `protocol` 番号です。対応しないプラグインとその理由を一覧し、対象のプラグイン API バージョンやプロトコルが不明で確認できないプラグインは別の行に出して、中止します。`releases.json` がプロトコルを提供する前のリリースにはプロトコルがないため、そのようなリリースへは `protocol` を固定したプラグインがあると必ず中止されます。`upgrade <version> --force` で強制的に続行できます。`--no-plugins` では確認は省略されません。WASM で動くプラグインがある場合は、続いてリリースをダウンロードし、それぞれがそのリリースの Wasmtime ライブラリでもコンパイルできるかを確認します。できないものが 1 つでもあるとアップグレードは中止され、`--force` でもこの確認は省略されません。その後、既定でワールドフォルダを `backups/pre-upgrade-<from>-<timestamp>/` へ、プラグインがある場合は `plugins/` と `plugins-data/` を `backups/pre-upgrade-<from>-<timestamp>-plugins/` へバックアップし（`--no-backup` で両方を省略）、プレイヤーに新バージョン案内を出して切断したあと、新バイナリを起動します。プラグインの更新はまだアップグレードに含まれません。利用可能な新バージョン一覧は `upgrade check` で確認できます。
 
 Legacy x86-64-v2 ビルド（[ナイトリービルドをダウンロード](start.md#download-a-nightly)を参照）は Legacy ビルドにのみ更新・アップグレードします。インストールするリリースに Legacy アーカイブがない場合、`update` と `upgrade` はバックアップやダウンロードの前にメッセージを出して中止し、AVX2 が必要な Standard x86-64-v3 ビルドをインストールすることはありません。
@@ -176,7 +185,7 @@ Legacy x86-64-v2 ビルド（[ナイトリービルドをダウンロード](sta
 - `auto-update` の既定値は `check` で、新しいビルドが出るとコンソールに表示します。`apply` はそれをインストールし、`off` はどちらも行いません。確認するのは起動の 15 秒後と、その後 6 時間ごとです。環境変数 `CI` または `GITHUB_ACTIONS` が設定されている場合はオフになります。
 - `auto-update-when` の既定値は `anytime` です。`empty` にすると、`apply` は誰もオンラインでなくなるまで待ちます。
 
-RCON から `update` と `upgrade` を実行するには `restart-into-from-rcon=true` が必要です。`update check` と `upgrade check` には必要ありません。
+RCON から `update` と `upgrade` を実行するには `restart-into-from-rcon=true` が必要です。`update check`、`upgrade check`、引数なしの `update channel` には必要ありません。
 
 ## プラグイン {#plugins}
 

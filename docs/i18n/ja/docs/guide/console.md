@@ -62,6 +62,7 @@ Calcite 独自のコマンドはバニラのコマンドの後に並びます。
 | `pregen ...` | 指定範囲のチャンクを事前に生成します（[チャンクの事前生成](../pregen.md)） |
 | `restart`, `restart transfer`, `restart into <path>` | サーバーを再起動します。可能な場合はプレイヤーの接続を維持します。`restart into` を使えるのはコンソールと、`restart-into-from-rcon=true` の場合の RCON だけです（[ホットリスタート](../hosting.md#hot-restarts)） |
 | `update [check\|rollback\|<tag>] [--plugins] [--force]` | 同じ Minecraft バージョンの最新ビルドをインストールする、新しいビルドがあるかどうかを表示する、または 1 つ前のビルドに戻します（[アップデートとアップグレード](configuration.md#updates-and-upgrades)） |
+| `update channel [release\|nightly]` | サーバーがナイトリーと安定版のどちらに従っているかを表示する、または切り替えます |
 | `upgrade [check\|<version>] [--no-backup] [--no-plugins] [--force]` | 新しい Minecraft バージョンに移るか、利用できる新しいバージョンを一覧表示します（[アップデートとアップグレード](configuration.md#updates-and-upgrades)） |
 | `quarantine list`, `quarantine release <id>` | サーバーをクラッシュさせてワールドから隔離されているものを一覧表示するか、そのうち 1 つの隔離を解除します（[隔離](../hosting.md#the-crash-report-and-the-quarantine)） |
 | `plugin ...` | プラグインの検索、インストール、更新、削除、リロードを行います（[プラグインのインストール](installing-plugins.md)） |

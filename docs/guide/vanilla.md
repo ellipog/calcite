@@ -21,9 +21,34 @@ How the rig works, and how to run it, is in [its README](../../rig/README.md).
 
 ## Moving a world
 
-Worlds round-trip: Calcite reads and writes vanilla's format, its region files, `level.dat`, player data and the rest, so a world can move from vanilla to Calcite and back. Keep a backup anyway: Calcite is pre-release.
+Calcite reads and writes vanilla's format, its region files, `level.dat`, player data and the rest, so a world can move from vanilla or Paper to Calcite and back.
 
-Calcite upgrades a world from an older version as vanilla upgrades it, with vanilla's fixes from 1.9 on; like vanilla, it reads anything older as 1.9's. A world still in the McRegion format, from before 1.2, isn't opened.
+### To Calcite
+
+1. Stop the old server and copy its whole folder somewhere safe.
+2. [Install Calcite](start.md) in a new folder, start it once, and stop it.
+3. Delete the new world, `world` in Calcite's folder, and copy the old one there in its place. If it has another name, set `level-name` in `server.properties` to that name.
+4. To keep the settings and player lists, copy `server.properties`, `ops.json`, `whitelist.json`, `banned-players.json` and `banned-ips.json` too.
+5. Start Calcite.
+
+If you installed as root on Linux, or use Docker, the copied files have to belong to the user the server runs as: `calcite` with the installer, uid 1000 in the [Docker image](docker.md#data).
+
+From Paper:
+
+- Paper's plugins, their data and Paper's own settings don't work in Calcite.
+- Paper before 26.1 keeps the Nether and the End outside the world's folder. Before Calcite opens the world for the first time, copy `world_nether/DIM-1` and `world_the_end/DIM1` into the world's folder, as `DIM-1` and `DIM1`. Without them Calcite makes a new Nether and End.
+
+### Back to vanilla or Paper
+
+1. Stop Calcite with `stop`. If it crashed, start it again and then stop it, as it puts the last moments before the crash back into the world when it starts.
+2. Copy its whole folder somewhere safe.
+3. Copy the world's folder into the other server, in place of the world there. That server has to run the same Minecraft version as Calcite or a newer one.
+
+Blocks that Calcite's plugins added are gone there.
+
+### Older worlds
+
+Calcite upgrades a world from an older version as vanilla upgrades it, with vanilla's fixes from 1.9 on; like vanilla, it reads anything older as 1.9's. A world still in the McRegion format, from before 1.2, isn't opened. Once upgraded, a world doesn't open in the older version any more.
 
 ## Data packs
 
