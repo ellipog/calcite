@@ -148,8 +148,10 @@ O nome tem de 1 a 64 letras, dígitos, `_`, `-` e `.`, escrito como a pasta. Um 
 | `data_folder_make(path)` | Cria uma pasta e as que faltam no caminho. 1 se criou, 0 se já existia. |
 | `data_folder_remove(path)` | Remove um arquivo ou uma pasta vazia. |
 | `data_folder_rename(from, to)` | Move um arquivo ou uma pasta. Um arquivo substitui outro arquivo. |
+| `data_folder_space(path)` | Um `DataFolderSpace`: o tamanho do disco, quanto está livre e quanto o servidor pode ocupar. |
+| `data_folder_set_modified(path, modified)` | Define quando um arquivo ou uma pasta foi alterado pela última vez, em milissegundos desde 1970. |
 
-Elas funcionam em uma região, na instância global e em `NetCtx`. Um caminho é relativo à pasta, tem `/` entre os nomes e no máximo 512 bytes. Um caminho vazio é a própria pasta, para `stat`, `list` e `make`. `write`, `append` e `rename` não criam a pasta onde o arquivo vai ficar. Quando uma chamada falha, `last_error` diz o motivo, por exemplo `plugins/SetHome/homes.yml: not found`:
+Elas funcionam em uma região, na instância global e em `NetCtx`. Um caminho é relativo à pasta, tem `/` entre os nomes e no máximo 512 bytes. Um caminho vazio é a própria pasta, para `stat`, `list`, `make` e `space`. `write`, `append` e `rename` não criam a pasta onde o arquivo vai ficar. Quando uma chamada falha, `last_error` diz o motivo, por exemplo `plugins/SetHome/homes.yml: not found`:
 
 | Status | Quando |
 | --- | --- |

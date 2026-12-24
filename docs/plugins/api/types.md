@@ -1174,3 +1174,13 @@ What `async_wait` came to. 16 bytes, aligned to 8.
 | `op` | `u64` | 0 | The operation, for `async_result`, or 0 where nothing came. |
 | `waited_ms` | `u32` | 8 | How long the server was held up, in milliseconds, as recorded in the input log. `server_now_millis` stays what it was. |
 | `end` | `u32` | 12 | An `AsyncWaitEnd`. |
+
+### DataFolderSpace
+
+What `data_folder_space` found, each in bytes. 24 bytes, aligned to 8.
+
+| Field | Type | Offset | Means |
+| --- | --- | --- | --- |
+| `total` | `u64` | 0 | How big the disk is. |
+| `free` | `u64` | 8 | How much of it is free, with what the system keeps back for itself. |
+| `usable` | `u64` | 16 | How much of it the server can fill. |

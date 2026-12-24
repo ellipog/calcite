@@ -148,8 +148,10 @@ data_folder = "SetHome"
 | `data_folder_make(path)` | 创建文件夹以及途经的缺失文件夹。新建返回 1，已存在返回 0。 |
 | `data_folder_remove(path)` | 删除文件或空文件夹。 |
 | `data_folder_rename(from, to)` | 移动文件或文件夹。文件会替换目标处的文件。 |
+| `data_folder_space(path)` | 一个 `DataFolderSpace`：磁盘的大小、空闲空间，以及服务器可以使用的空间。 |
+| `data_folder_set_modified(path, modified)` | 设置文件或文件夹的最后修改时间，自 1970 年起的毫秒数。 |
 
-这些调用可在区域、全局实例和 `NetCtx` 中使用。路径相对于该文件夹，名称之间用 `/` 分隔，最长 512 字节。对 `stat`、`list` 和 `make` 来说，空路径表示文件夹本身。`write`、`append` 和 `rename` 不会创建文件所在的文件夹。调用失败时，`last_error` 会说明原因，例如 `plugins/SetHome/homes.yml: not found`：
+这些调用可在区域、全局实例和 `NetCtx` 中使用。路径相对于该文件夹，名称之间用 `/` 分隔，最长 512 字节。对 `stat`、`list`、`make` 和 `space` 来说，空路径表示文件夹本身。`write`、`append` 和 `rename` 不会创建文件所在的文件夹。调用失败时，`last_error` 会说明原因，例如 `plugins/SetHome/homes.yml: not found`：
 
 | 状态 | 情形 |
 | --- | --- |
