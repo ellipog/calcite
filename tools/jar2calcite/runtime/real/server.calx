@@ -10,7 +10,7 @@ import jrt.happenings.{Happening, Reply}
 import jrt.host.{HTTP_CALLBACK, SOCKET_CALLBACK}
 import jrt.outside.{Place, Uuid}
 import jrt.players.{Who, forget, player_ref}
-import jrt.plugins.{Moved, Spot, enable_all, shut_down}
+import jrt.plugins.{Moved, enable_all, shut_down}
 import jrt.plugins
 import jrt.vm.{SPARE_BYTES, Vm}
 import jrt.wire.{component_bytes, component_json}
@@ -38,6 +38,9 @@ struct Machine {
     put_away: bool = false
     /// Whether that was a hot restart.
     handed: bool = false
+    /// Whether the players who are here come in, as on Paper after a stop and a start: a hot restart
+    /// carried them over before the server had started here, or failed.
+    welcomes: bool = false
     stopping: bool = false
     /// How many ticks it has had.
     ticks: i64 = 0
@@ -119,12 +122,16 @@ fn put(m: own Machine) {
 }
 
 fn begin_plugin(m: mut Machine) {
-    let was_handed = m.handed
     m.begun = true
     m.put_away = false
     m.handed = false
     enable_all(mut m.vm)
-    if was_handed {
+}
+
+// Whoever a hot restart carried over comes in.
+fn welcome(m: mut Machine) {
+    if m.welcomes {
+        m.welcomes = false
         all_back(mut m.vm)
     }
 }
@@ -134,11 +141,14 @@ pub fn lifecycle(token: u64, event: u32) -> i32 {
     var m = take(token) else return STATUS_OK
     if event == EVENT_SERVER_STARTED and not m.begun {
         begin_plugin(mut m)
+        // The server takes those a hot restart carries over in first, and nobody else is here yet.
+        m.welcomes = true
     }
     // To the plugins a hot restart is a stop. Should it fail, they begin again.
     if event == EVENT_RESTART_HANDOFF and m.begun and not m.stopping and not m.put_away {
         m.put_away = true
         m.handed = true
+        m.welcomes = true
         m.vm.host.stopping = true
         shut_down(mut m.vm)
         m.vm.host.stopping = false
@@ -167,7 +177,7 @@ pub fn call(token: u64, kind: u32, target: u64, input_len: u32) -> i32 {
 
 fn reloaded(token: u64) -> i32 {
     var m = take(token) else return STATUS_OK
-    if not m.begun or m.handed {
+    if not m.begun or m.put_away {
         begin_plugin(mut m)
     }
     put(m)
@@ -185,6 +195,7 @@ fn tick(token: u64) -> i32 {
     if m.put_away or (not m.begun and m.ticks > 1) {
         begin_plugin(mut m)
     }
+    welcome(mut m)
     if m.begun {
         plugins.tick(mut m.vm)
     }
@@ -211,6 +222,11 @@ fn command(token: u64) -> i32 {
     let ok(data) = input_of(token) else return STATUS_BAD_LAYOUT
     let ok(cmd) = CommandInput.read(data) else return STATUS_BAD_LAYOUT
     var m = take(token) else return STATUS_OK
+    if m.handed {
+        // A hot restart failed, and this comes before the first tick after it.
+        begin_plugin(mut m)
+        welcome(mut m)
+    }
     var who = Who.Console
     if let p = cmd.sender.player() {
         if let id = m.vm.host.uuid_of(p) {
@@ -316,16 +332,6 @@ fn numbers(tag: Tag) -> (f64, f64, f64)? {
     if let List(all) = tag {
         if all.len() == 3 {
             return some((all[0].as_float() ?? 0.0, all[1].as_float() ?? 0.0, all[2].as_float() ?? 0.0))
-        }
-    }
-    return none
-}
-
-fn spot_in(e: Event, name: str) -> (i32, i32, i32)? {
-    let tag = e.fields.find(name) else return none
-    if let IntArray(p) = tag {
-        if p.len() == 3 {
-            return some((p[0], p[1], p[2]))
         }
     }
     return none
@@ -462,55 +468,6 @@ pub fn player_respawn(token: u64, id: u32) -> i32 {
         // Calcite doesn't say whether it's a bed or an anchor.
         let now = plugins.player_respawn(mut m.vm, who, to, false, false)
         status = moved(token, m, Moved { is_cancelled: false, to: now }, to, "at", "world")
-    }
-    put(m)
-    return status
-}
-
-pub fn block_break(token: u64, id: u32) -> i32 {
-    let (kept, e) = heard(token, id) else return STATUS_OK
-    var m = kept
-    var status = STATUS_OK
-    if let who = player_in(m, e, "player") {
-        if let (x, y, z) = spot_in(e, "pos") {
-            if let here = m.vm.host.place_of(who) {
-                let had = e.get<i32>("xp") ?? 0
-                let now = plugins.block_break(mut m.vm, who, Spot { world: here.world, x: x, y: y, z: z }, had)
-                if now.is_cancelled {
-                    status = cancel(token)
-                } else {
-                    if now.experience != had {
-                        status = change(token, "xp", Tag.Int(now.experience.max(0)))
-                    }
-                    if not now.drops_items and status >= 0 {
-                        status = change(token, "drops", Tag.List([]))
-                    }
-                }
-            }
-        }
-    }
-    put(m)
-    return status
-}
-
-/// A player is placing a block. Bukkit tells of it once it's there, so the plugin sees it there.
-pub fn block_place(token: u64, id: u32) -> i32 {
-    let (kept, e) = heard(token, id) else return STATUS_OK
-    var m = kept
-    var status = STATUS_OK
-    if let who = player_in(m, e, "player") {
-        if let (x, y, z) = spot_in(e, "pos") {
-            if let here = m.vm.host.place_of(who) {
-                let (ax, ay, az) = spot_in(e, "against") ?? (x, y, z)
-                let state = m.vm.host.state_name(e.get<u32>("state") ?? 0)
-                m.vm.host.show_block(here.world, (x, y, z), state)
-                let hand = if (e.get<i32>("hand") ?? 0) == 1 { "OFF_HAND" } else { "HAND" }
-                let stays = plugins.block_place(mut m.vm, who, Spot { world: here.world.copy(), x: x, y: y, z: z }, Spot { world: here.world, x: ax, y: ay, z: az }, hand)
-                if not stays {
-                    status = cancel(token)
-                }
-            }
-        }
     }
     put(m)
     return status

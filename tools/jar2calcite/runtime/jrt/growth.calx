@@ -1,0 +1,187 @@
+module jrt.growth
+
+import jrt.base.{NULL, Ref}
+import jrt.block_events.{actor, block_in}
+import jrt.block_states.{coming_state, get_x, get_y, get_z, number_of}
+import jrt.classes.{BLOCK_FERTILIZE_EVENT, CRAFT_BLOCK_STATE, CRAFT_PLAYER, PORTAL_CREATE_EVENT, PORTAL_CREATE_EVENT_CREATE_REASON, SPONGE_ABSORB_EVENT, STRUCTURE_GROW_EVENT, TREE_TYPE}
+import jrt.enums_bukkit.{constant_at, find_constant}
+import jrt.events.{new_event}
+import jrt.game.{listed}
+import jrt.happenings.{Happening, Reply}
+import jrt.locations.{WORLD, new_location}
+import jrt.player_events.{tell}
+import jrt.vm.{Vm, int}
+import jrt.world_deeds.{FEATURES}
+import jrt.worlds.{new_block, position, state_there, world_ref}
+import std.nbt.{Tag}
+
+// Many blocks that change at once: a tree that grows, whatever bone meal makes, a portal, and the water a
+// sponge soaks up. The server has the changes held back, and Bukkit's events list what each of the
+// blocks is to be. What a plugin takes out of the list stays as it is, and what it adds is set too.
+
+fn numbers(e: Happening) -> List<i32> {
+    if let Compound(all) = e.tag("states") ?? Tag.End {
+        if let IntArray(each) = all.find("blocks") {
+            return each.copy()
+        }
+    }
+    return []
+}
+
+// What each of the blocks is to be, in Bukkit's list.
+fn coming(vm: mut Vm, world: Ref, all: List<i32>) -> Ref {
+    var out: List<Ref> = []
+    var i: usize = 0
+    while i + 3 < all.len() {
+        let block = new_block(mut vm, world, all[i], all[i + 1], all[i + 2])
+        if let ok(state) = coming_state(mut vm, block, all[i + 3]) {
+            out.push(state)
+        }
+        i += 4
+    }
+    return vm.new_list(out)
+}
+
+// Has the server do what plugins left of the list.
+fn answer(vm: Vm, had: List<i32>, list: Ref, reply: mut Reply) {
+    var left: List<i32> = []
+    for state in listed(vm, list) {
+        if not vm.is_a(state, CRAFT_BLOCK_STATE) {
+            continue
+        }
+        let ok(x) = get_x(vm, state) else continue
+        let ok(y) = get_y(vm, state) else continue
+        let ok(z) = get_z(vm, state) else continue
+        let ok(n) = number_of(vm, state) else continue
+        left.push(x)
+        left.push(y)
+        left.push(z)
+        left.push(n)
+    }
+    if left != had {
+        var blocks = LinkedMap<String, Tag>()
+        blocks.insert("blocks", Tag.IntArray(left))
+        reply.set("states", Tag.Compound(blocks))
+    }
+}
+
+/// Bukkit's name for a tree, a huge mushroom or a huge fungus, by its feature, or null for anything
+/// else that grows. One with bees, or grown by bone meal, is the same tree.
+fn tree_kind(vm: mut Vm, feature: String) -> Ref {
+    let name = feature.trim_prefix("minecraft:")
+    for one in [name.trim_suffix("_bees_005"), name.trim_suffix("_bonemeal"), name] {
+        for i in 0usize..FEATURES.len() {
+            if one == FEATURES[i] {
+                return constant_at(mut vm, TREE_TYPE, i32.wrap(i))
+            }
+        }
+    }
+    return NULL
+}
+
+//@on structure_grow org/bukkit/event/world/StructureGrowEvent org/bukkit/event/block/BlockFertilizeEvent
+pub fn grows_many(vm: mut Vm, e: Happening, reply: mut Reply) {
+    let block = block_in(mut vm, e, "pos") else return
+    let ok(at) = position(vm, block) else return
+    let world = vm.peek_r(block, WORLD)
+    let had = numbers(e)
+    let list = coming(mut vm, world, had)
+    let who = actor(mut vm, e)
+    let player = if vm.is_a(who, CRAFT_PLAYER) { who } else { NULL }
+    let meal = e.flag("meal")
+    var is_off = false
+    let kind = tree_kind(mut vm, e.text("feature") ?? "")
+    if kind != NULL {
+        let event = new_event(mut vm, STRUCTURE_GROW_EVENT, world)
+        let from = new_location(mut vm, world, (f64(at.0), f64(at.1), f64(at.2)), 0.0, 0.0)
+        for (place, o) in [(2usize, from), (3usize, kind), (4usize, player), (5usize, list)] {
+            vm.put_r(event, place, o)
+        }
+        vm.put_i(event, 2, int(meal))
+        is_off = tell(mut vm, event)
+    }
+    if meal {
+        // It hears of a tree that's stopped too, as one that's cancelled already.
+        let event = new_event(mut vm, BLOCK_FERTILIZE_EVENT, block)
+        vm.put_i(event, 1, int(is_off))
+        vm.put_r(event, 2, player)
+        vm.put_r(event, 3, list)
+        is_off = tell(mut vm, event)
+    }
+    if is_off {
+        reply.cancel()
+    } else {
+        answer(vm, had, list, mut reply)
+    }
+}
+
+// The frame around the inside of a portal that's lit, but for its corners, as numbers like the inside's.
+// Bukkit's list has it, though nothing of it changes.
+fn frame(vm: mut Vm, world: Ref, inside: List<i32>) -> List<i32> {
+    var seen: Set<(i32, i32, i32)> = Set()
+    var wide = false
+    var i: usize = 0
+    while i + 3 < inside.len() {
+        seen.insert((inside[i], inside[i + 1], inside[i + 2]))
+        wide = wide or inside[i] != inside[0]
+        i += 4
+    }
+    let (sx, sz) = if wide { (1, 0) } else { (0, 1) }
+    var out: List<i32> = []
+
+    i = 0
+    while i + 3 < inside.len() {
+        let (x, y, z) = (inside[i], inside[i + 1], inside[i + 2])
+        for (dx, dy, dz) in [(0, -1, 0), (-sx, 0, -sz), (sx, 0, sz), (0, 1, 0)] {
+            let at = (x + dx, y + dy, z + dz)
+            if seen.contains(at) {
+                continue
+            }
+            seen.insert(at)
+            let block = new_block(mut vm, world, at.0, at.1, at.2)
+            if let ok(state) = state_there(mut vm, block) {
+                out.extend([at.0, at.1, at.2, state])
+            }
+        }
+        i += 4
+    }
+    return out
+}
+
+//@on portal_create org/bukkit/event/world/PortalCreateEvent
+pub fn portal_forms(vm: mut Vm, e: Happening, reply: mut Reply) {
+    let id = e.world(vm, "world") else return
+    let world = world_ref(mut vm, id)
+    if world == NULL {
+        return
+    }
+    var had = if e.text("reason") == some("fire") { frame(mut vm, world, numbers(e)) } else { [] }
+    had.extend(numbers(e))
+    let list = coming(mut vm, world, had)
+    let event = new_event(mut vm, PORTAL_CREATE_EVENT, world)
+    let who = actor(mut vm, e)
+    let reason = find_constant(mut vm, PORTAL_CREATE_EVENT_CREATE_REASON, (e.text("reason") ?? "").to_upper_root())
+    vm.put_r(event, 2, list)
+    vm.put_r(event, 3, who)
+    vm.put_r(event, 4, reason)
+    if tell(mut vm, event) {
+        reply.cancel()
+    } else {
+        answer(vm, had, list, mut reply)
+    }
+}
+
+//@on sponge_absorb org/bukkit/event/block/SpongeAbsorbEvent
+pub fn soaks(vm: mut Vm, e: Happening, reply: mut Reply) {
+    let block = block_in(mut vm, e, "pos") else return
+    let had = numbers(e)
+    let world = vm.peek_r(block, WORLD)
+    let list = coming(mut vm, world, had)
+    let event = new_event(mut vm, SPONGE_ABSORB_EVENT, block)
+    vm.put_r(event, 2, list)
+    if tell(mut vm, event) {
+        reply.cancel()
+    } else {
+        answer(vm, had, list, mut reply)
+    }
+}

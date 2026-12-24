@@ -1977,6 +1977,126 @@ Vatten eller lava är på väg att flöda från ett block till nästa.
 | `actor` | `nbt` | nej | Den som ligger bakom, som en compound med `uuid` i fyra heltal. Valfritt. |
 | `from` | `block_pos` | nej | Blocket det kommer från, om det finns något. Valfritt. |
 
+## structure_grow
+
+Något är på väg att växa många block på en gång: ett träd, en jättesvamp, eller det benmjöl ger. Inget av dem är där än.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 157 | 1.21 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | nej | Världen. |
+| `pos` | `block_pos` | nej | Blocket som växer. |
+| `feature` | `str` | nej | Den feature det är, till exempel `minecraft:fancy_oak`, eller tom utan någon. |
+| `meal` | `bool` | nej | Om benmjöl gör det. |
+| `states` | `nbt` | ja | `blocks`, fyra heltal för varje block som ändras: dess x, y och z och det körande blocktillståndets ID som det får. Det en hanterare tar bort blir som det är. |
+| `source` | `str` | nej | Typen på entiteten bakom det, till exempel `minecraft:player`, eller tom utan någon. |
+| `actor` | `nbt` | nej | Den som ligger bakom, som en compound med `uuid` i fyra heltal. Valfritt. |
+
+## block_dispense
+
+En dispenser eller dropper är på väg att göra något med ett föremål. Avbryts den blir föremålet kvar. Det en dropper flyttar till en behållare utlöser `item_move` i stället.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 158 | 1.21 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | nej | Världen. |
+| `pos` | `block_pos` | nej | Dispensern eller droppern. |
+| `item` | `item` | ja | En av föremålet den drog. Sätts ett annat används det i stället, och en av det som drogs går åt. |
+| `slot` | `i32` | nej | Platsen det ligger på, 0 till 8. |
+| `dropper` | `bool` | nej | Om det är en dropper. |
+| `velocity` | `vec3` | ja | Hur fort föremålet far, bara när det släpps. Valfritt. |
+| `wearer` | `nbt` | nej | Den som skulle ta på sig det, bara när någon gör det, som en compound med `uuid` i fyra heltal. Valfritt. |
+
+## sign_change
+
+En spelare är på väg att skriva på en skylt. Avbryts den blir texten som den var.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 159 | 1.21 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
+| `world` | [`handle:world`](README.md#handles) | nej | Världen. |
+| `pos` | `block_pos` | nej | Skylten. |
+| `front` | `bool` | nej | Om det är skyltens framsida. |
+| `lines` | `nbt` | ja | `lines`, dess fyra rader uppifrån, var och en en textkomponent som NBT. |
+
+## portal_create
+
+En portal är på väg att bildas: tänd i sin ram, byggd dit en annan leder, eller plattformen i End. Den som skulle ha gått genom en som inte byggs stannar där den är.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 160 | 1.21 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | nej | Världen. |
+| `pos` | `block_pos` | nej | Det lägsta hörnet inuti en netherportal, eller mitten av plattformen. |
+| `reason` | `str` | nej | `fire`, `nether_pair` eller `end_platform`. |
+| `states` | `nbt` | ja | `blocks`, fyra heltal för varje block som ändras: dess x, y och z och det körande blocktillståndets ID som det får. Det en hanterare tar bort blir som det är. |
+| `source` | `str` | nej | Typen på entiteten bakom det, till exempel `minecraft:player`, eller tom utan någon. |
+| `actor` | `nbt` | nej | Den som ligger bakom, som en compound med `uuid` i fyra heltal. Valfritt. |
+
+## sponge_absorb
+
+En tvättsvamp är på väg att suga upp vattnet runt sig. Avbryts den blir vattnet kvar och svampen torr.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 161 | 1.21 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | nej | Världen. |
+| `pos` | `block_pos` | nej | Tvättsvampen. |
+| `states` | `nbt` | ja | `blocks`, fyra heltal för varje block som ändras: dess x, y och z och det körande blocktillståndets ID som det får. Det en hanterare tar bort blir som det är. |
+| `source` | `str` | nej | Typen på entiteten bakom det, till exempel `minecraft:player`, eller tom utan någon. |
+| `actor` | `nbt` | nej | Den som ligger bakom, som en compound med `uuid` i fyra heltal. Valfritt. |
+
+## cauldron_change
+
+En kittel är på väg att fyllas eller tömmas. Avbryts den blir den som den är, och även föremålet som användes på den.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 162 | 1.21 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | nej | Världen. |
+| `pos` | `block_pos` | nej | Kitteln. |
+| `was` | `u32` | nej | Det körande blocktillståndets ID som den har nu. |
+| `state` | `u32` | ja | Det körande blocktillståndets ID som den får. |
+| `reason` | `str` | nej | `bucket_fill`, `bucket_empty`, `bottle_fill`, `bottle_empty`, `banner_wash`, `armor_wash`, `shulker_wash`, `extinguish` för den som brann i den, eller `natural_fill`. Det är hinken eller flaskan som fylls eller töms, inte kitteln. |
+| `source` | `str` | nej | Typen på entiteten bakom det, till exempel `minecraft:player`, eller tom utan någon. |
+| `actor` | `nbt` | nej | Den som ligger bakom, som en compound med `uuid` i fyra heltal. Valfritt. |
+
+## tnt_prime
+
+Ett TNT-block är på väg att tändas. Avbryts den blir blocket kvar, eller bara TNT:n otänd där blocket ändå är borta.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 163 | 1.21 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | nej | Världen. |
+| `pos` | `block_pos` | nej | TNT:n. |
+| `reason` | `str` | nej | `fire`, `redstone`, `player`, `explosion`, `projectile`, `block_break` eller `dispenser`. |
+| `source` | `str` | nej | Typen på entiteten bakom det, till exempel `minecraft:player`, eller tom utan någon. |
+| `actor` | `nbt` | nej | Den som ligger bakom, som en compound med `uuid` i fyra heltal. Valfritt. |
+| `from` | `block_pos` | nej | Dispensern som tände den, om en gjorde det. Valfritt. |
+
 ## lectern_take
 
 En spelare är på väg att ta boken ur en läspulpet. Avbryts händelsen ligger den kvar.
