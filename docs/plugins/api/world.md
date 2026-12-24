@@ -798,7 +798,7 @@ int32_t calcite_v1_world_open(uint64_t ctx, const uint8_t* name_ptr, size_t name
 | Parameter | Type | Description |
 | --- | --- | --- |
 | `name` | `str` | The world's ID, in any namespace. |
-| `settings` | `bytes` | An NBT compound: string `dimension_type`, string `generator`, a noise settings ID or `minecraft:flat`, long `seed`, compound `flat` with a flat world's settings, as `generator_settings` has them in `server.properties`, and byte `structures`, 0 for a world without any, which can be left out. String `like` may name a loaded world in place of `dimension_type`, `generator`, `seed` and `flat`. |
+| `settings` | `bytes` | An NBT compound: string `dimension_type`, string `generator`, a noise settings ID or `minecraft:flat`, long `seed`, compound `flat` with a flat world's settings, as `generator_settings` has them in `server.properties`, and byte `structures`, 0 for a world without any, which can be left out. String `like` may name a loaded world in place of `dimension_type`, `generator`, `seed` and `flat`. Int `made` is what the plugin makes of it itself, `1 << stage` for the stages `biomes`, `terrain` and `surface_and_carvers` of `WorldgenStage`: a chunk that waits for it is told with `terrain_wanted`. Int `without` is what vanilla doesn't make: 1 for the noise, 2 for the surface, 4 for caves, 8 for features and what structures are built of, and 16 for the mobs a chunk comes with. Neither is kept with the world, which is vanilla's wherever it's opened without them. |
 
 Result: [`handle:world`](README.md#handles). The world.
 
@@ -818,5 +818,40 @@ int32_t calcite_v1_world_close(uint64_t ctx, uint64_t world, uint32_t save);
 | --- | --- | --- |
 | `world` | [`handle:world`](README.md#handles) | The world. |
 | `save` | `bool` | Whether to save what changed in it. Without that it's as it was last saved when it's opened again, and the server saves a world by itself every few minutes. |
+
+Returns 0 on success.
+
+## terrain_next
+
+The next chunk that waits for this plugin, of a world it opened with `made`. A chunk worker waits with it until `terrain_make` gives its answer. Returns `not_found` where none waits. The event `terrain_wanted` says when one does. `chunk_load` can't wait for such a chunk and returns 0: the plugin makes what waits then, and loads it again. Native plugins get `unsupported`: a `worldgen` provider makes terrain for those.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 393 | 1.21 | region, global, server | `dynamic_worlds` | `dynamic_worlds` | version-resilient |
+
+```c
+int32_t calcite_v1_terrain_next(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+Result: `bytes`. An NBT compound: long `id`, string `name`, the world's ID, ints `x` and `z`, int `stage`, a `WorldgenStage`, ints `min_y` and `height`, byte array `biomes` and, where vanilla has made something of it already, byte array `blocks`, both as `terrain_make` takes them.
+
+## terrain_make
+
+Gives a chunk that `terrain_next` gave its blocks and biomes, and lets its generation go on. Returns `not_found` where the chunk doesn't wait any more, and `bad_argument` for blocks or biomes that aren't a chunk's of this world, which leaves it waiting.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 394 | 1.21 | region, global, server | `dynamic_worlds` | `dynamic_worlds` | version-resilient |
+
+```c
+int32_t calcite_v1_terrain_make(uint64_t ctx, uint64_t id, const uint8_t* blocks_ptr, size_t blocks_len, const uint8_t* biomes_ptr, size_t biomes_len, uint32_t again);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `id` | `u64` | The chunk's `id`. |
+| `blocks` | `bytes` | The chunk's blocks, a section after the other from the lowest, or nothing to leave them. Each starts with a byte: 1 where one state for the whole section follows, 0 where one for each block does, at index `(y * 16 + z) * 16 + x`. A state is a little-endian `u32`. |
+| `biomes` | `bytes` | Its biomes in the same form, with 64 of them for a section, one for each 4 blocks in each direction, at index `(y * 4 + z) * 4 + x`, or nothing to leave them. |
+| `again` | `bool` | Whether the plugin is to be asked for this stage of the world's other chunks. Without that they stay as they are from here on. |
 
 Returns 0 on success.

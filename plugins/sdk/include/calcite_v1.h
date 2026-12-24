@@ -616,6 +616,7 @@ extern "C" {
 #define CALCITE_V1_EVENT_FLUID_CHANGE 169u
 #define CALCITE_V1_EVENT_WORLD_LOAD 170u
 #define CALCITE_V1_EVENT_WORLD_UNLOAD 171u
+#define CALCITE_V1_EVENT_TERRAIN_WANTED 172u
 #define CALCITE_V1_EVENT_LECTERN_TAKE 180u
 #define CALCITE_V1_EVENT_BOOK_EDIT 181u
 #define CALCITE_V1_EVENT_PLAYER_GAME_MODE 182u
@@ -1762,7 +1763,9 @@ typedef struct CalciteHostV1 {
     int32_t (*block_outline)(void* host, uint64_t ctx, uint32_t state, int32_t x, int32_t z, uint8_t* out_ptr, size_t out_cap);
     int32_t (*world_open)(void* host, uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* settings_ptr, size_t settings_len, uint64_t* out);
     int32_t (*world_close)(void* host, uint64_t ctx, uint64_t world, uint32_t save);
-    void* reserved_393[7];
+    int32_t (*terrain_next)(void* host, uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*terrain_make)(void* host, uint64_t ctx, uint64_t id, const uint8_t* blocks_ptr, size_t blocks_len, const uint8_t* biomes_ptr, size_t biomes_len, uint32_t again);
+    void* reserved_395[5];
     int32_t (*database_open)(void* host, uint64_t ctx, const uint8_t* path_ptr, size_t path_len, uint32_t flags, uint8_t* out_ptr, size_t out_cap);
     int32_t (*database_close)(void* host, uint64_t ctx, uint32_t database, uint8_t* out_ptr, size_t out_cap);
     int32_t (*database_run)(void* host, uint64_t ctx, uint32_t database, const uint8_t* sql_ptr, size_t sql_len, uint32_t later, uint8_t* out_ptr, size_t out_cap);
@@ -3517,6 +3520,18 @@ CALCITE_V1_IMPORT("world_open") int32_t calcite_v1_world_open(uint64_t ctx, cons
  * where it can't be saved, and otherwise what `world_open` does. (ID 392)
  */
 CALCITE_V1_IMPORT("world_close") int32_t calcite_v1_world_close(uint64_t ctx, uint64_t world, uint32_t save);
+/* The next chunk that waits for this plugin, of a world it opened with `made`. A chunk worker
+ * waits with it until `terrain_make` gives its answer. Returns `not_found` where none waits. The
+ * event `terrain_wanted` says when one does. `chunk_load` can't wait for such a chunk and returns
+ * 0: the plugin makes what waits then, and loads it again. Native plugins get `unsupported`: a
+ * `worldgen` provider makes terrain for those. (ID 393)
+ */
+CALCITE_V1_IMPORT("terrain_next") int32_t calcite_v1_terrain_next(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+/* Gives a chunk that `terrain_next` gave its blocks and biomes, and lets its generation go on.
+ * Returns `not_found` where the chunk doesn't wait any more, and `bad_argument` for blocks or
+ * biomes that aren't a chunk's of this world, which leaves it waiting. (ID 394)
+ */
+CALCITE_V1_IMPORT("terrain_make") int32_t calcite_v1_terrain_make(uint64_t ctx, uint64_t id, const uint8_t* blocks_ptr, size_t blocks_len, const uint8_t* biomes_ptr, size_t biomes_len, uint32_t again);
 /* Opens a database, or makes it. The folder it's in must be there. A plugin can have 64 open, and
  * they close with it. (ID 400)
  */

@@ -2485,6 +2485,18 @@ En verden ble lukket mens serveren kjører, og er borte. Hendelsen utløses når
 | `name` | `str` | nei | ID-en dens. |
 | `plugin` | `str` | nei | ID-en til pluginen som lukket den. |
 
+## terrain_wanted
+
+Chunker i verdener som en plugin åpnet med `made`, venter på den. Pluginen henter dem med `terrain_next` og svarer på hver med `terrain_make`. Hendelsen kommer mellom tickene, og midt i en når serveren ikke kommer videre uten chunken. En plugin som lar chunker vente, blir spurt om dem igjen et sekund senere.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 172 | 1.21 | global | nei | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `plugin` | `str` | nei | ID-en til pluginen de venter på. |
+
 ## lectern_take
 
 En spiller er i ferd med å ta boken ut av en lesepult. Avbrytes hendelsen, blir den liggende.
