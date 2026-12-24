@@ -3129,3 +3129,17 @@ Det er avgjort hvem en klient er, av øktserveren, autentiseringsleverandøren, 
 | `uuid` | `str` | ja | UUID-en som tekst. Bare en plugin med `auth` kan endre den. |
 | `properties` | `list:nbt` | ja | Det øktserveren sier om dem, en liste over compounder med `name`, `value` og, hvis den er signert, `signature`. Skinnet er i den som heter `textures`. |
 | `reason` | `text` | ja | Hvorfor den avvises, hvis hendelsen avbrytes. |
+
+## custom_click
+
+En klient i spill klikket på en tekst eller en knapp i en dialog med et klikk av typen `custom`. Klienten sender ID-en og innholdet selv, så ingen av dem beviser hva spilleren ble vist. Klikk i virtuelle dialoger meldes ikke, og heller ikke dem en klient sender mens den konfigureres, før spilleren kommer inn.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 310 | 1.21 | region | nei | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
+| `id` | `str` | nei | ID-en til klikket. |
+| `payload` | `nbt` | nei | Det klikket har med seg, en tag av en hvilken som helst type. Det som er fylt ut i en dialog, kommer som en compound. Valgfritt. |
