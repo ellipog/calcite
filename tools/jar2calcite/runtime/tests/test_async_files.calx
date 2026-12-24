@@ -1,0 +1,153 @@
+// `AsynchronousFileChannel`: what's read and written on another thread, and who hears of it.
+import code.{start}
+import jrt.async_files.{async_lock, async_lock_later, async_open, async_read, async_read_later, async_try_lock, async_write, async_write_later}
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.buffers.{allocate, flip, position, as_read_only, take_bytes, wrap_bytes}
+import jrt.classes.{OPEN_OPTION_ARRAY}
+import jrt.files.{new_path, open_option, read_path}
+import jrt.futures.{future_get, future_is_done}
+import jrt.jobs
+import jrt.object.{text_of}
+import jrt.open_files.{channel_close, channel_force, channel_is_open, channel_size, channel_truncate, lock_channel, lock_file_channel, lock_release, lock_valid}
+import jrt.threads.{current_thread, thread_name}
+import jrt.vm.{MESSAGE, Vm}
+
+fn main() {
+    var vm = start()
+    vm.pausable.file_completed = completed
+    vm.pausable.file_failed = failed
+    writing(mut vm)
+    reading(mut vm)
+    wrong(mut vm)
+    locks(mut vm)
+    println("async files: all passed")
+}
+
+fn is(got: String, want: str, why: str) {
+    assert(got == want, "{why}: `{got}`, not `{want}`")
+}
+
+fn text(vm: mut Vm, o: Ref) -> String {
+    return if o == NULL { String("null") } else { text_of(mut vm, o)! }
+}
+
+fn note(vm: mut Vm, what: String) {
+    let thread = current_thread(mut vm)
+    let name = thread_name(vm, thread)!
+    let on = if vm.text(name)! == "Server thread" { "the server's thread" } else { "another" }
+    vm.host.done.push("{what} on {on}")
+}
+
+fn completed(vm: mut Vm, handler: Ref, result: Ref, attachment: Ref) ! Thrown {
+    let said = "{text(mut vm, handler)} {text(mut vm, result)} {text(mut vm, attachment)}"
+    note(mut vm, said)
+}
+
+fn failed(vm: mut Vm, handler: Ref, error: Ref, attachment: Ref) ! Thrown {
+    let said = "{text(mut vm, handler)} {text(mut vm, error)} {text(mut vm, attachment)}"
+    note(mut vm, said)
+}
+
+// All that's due, and what the handlers were told.
+fn done(vm: mut Vm) -> String {
+    for _ in 0..4 {
+        vm.host.clock += 50
+        let now = vm.host.now_millis()
+        jobs.run_due(mut vm, now)
+    }
+    let all = vm.host.done.join("|")
+    vm.host.done.clear()
+    return all
+}
+
+fn told(vm: mut Vm, e: Thrown) -> String {
+    let o = vm.caught(e)
+    let class = vm.class_of(o)!
+    let name = vm.class_name(class)
+    let message = vm.peek_r(o, MESSAGE)
+    return if message == NULL { name } else { "{name}: {vm.text(message)!}" }
+}
+
+fn open(vm: mut Vm, name: str, how: List<str>) -> Ref ! Thrown {
+    let path = new_path(mut vm, name)
+    var all: List<Ref> = []
+    for n in how { all.push(open_option(mut vm, n)) }
+    let options = vm.new_array_of(OPEN_OPTION_ARRAY, all)
+    return try async_open(mut vm, path, options)
+}
+
+fn writing(vm: mut Vm) {
+    let c = open(mut vm, "later.bin", ["CREATE", "WRITE"])!
+    let (h, with) = (vm.new_text("wrote"), vm.new_text("first"))
+    let bytes = wrap_bytes(mut vm, [1, 2, 3, 4, 5])
+    async_write(mut vm, c, bytes, 2, with, h)!
+    // Nothing has happened by the time the call is over, so a plugin can still ask the buffer how much is left.
+    assert(position(vm, bytes)! == 0 and vm.host.done.is_empty(), "it's for another thread")
+    is(done(mut vm), "wrote 5 first on another", "a write")
+    assert(position(vm, bytes)! == 5 and read_path(mut vm, "later.bin")! == [0, 0, 1, 2, 3, 4, 5], "what's in the file")
+    let more = wrap_bytes(mut vm, [9, 9])
+    let future = async_write_later(mut vm, c, more, 0)!
+    assert(not future_is_done(vm, future)!, "a future that isn't there yet")
+    let n = future_get(mut vm, future)!
+    is(text(mut vm, n), "2", "what a future of a write gives")
+    assert(channel_size(mut vm, c)! == 7 and channel_truncate(mut vm, c, 3)! == c and read_path(mut vm, "later.bin")! == [9, 9, 1], "truncate")
+    channel_force(mut vm, c, true)!
+    channel_close(mut vm, c)!
+    channel_close(mut vm, c)!
+    assert(not channel_is_open(vm, c)!, "it's closed")
+}
+
+fn reading(vm: mut Vm) {
+    let c = open(mut vm, "later.bin", [])!
+    let h = vm.new_text("read")
+    let into = allocate(mut vm, 8)!
+    async_read(mut vm, c, into, 1, NULL, h)!
+    is(done(mut vm), "read 2 null on another", "a read, and an attachment of null")
+    _ = flip(mut vm, into)!
+    assert(take_bytes(mut vm, into, 9)! == [9, 1], "what was read")
+    let rest = allocate(mut vm, 8)!
+    async_read(mut vm, c, rest, 3, into, h)!
+    is(done(mut vm), "read -1 java.nio.HeapByteBuffer[pos=2 lim=2 cap=8] on another", "the end of the file")
+    let whole = allocate(mut vm, 2)!
+    let future = async_read_later(mut vm, c, whole, 0)!
+    let n = future_get(mut vm, future)!
+    is(text(mut vm, n), "2", "what a future of a read gives")
+    channel_close(mut vm, c)!
+}
+
+fn wrong(vm: mut Vm) {
+    if let err(e) = open(mut vm, "nothing.bin", ["READ"]) { is(told(mut vm, e), "java.nio.file.NoSuchFileException: nothing.bin", "no file") } else { panic("a file that isn't there") }
+    if let err(e) = open(mut vm, "later.bin", ["APPEND"]) { is(told(mut vm, e), "java.lang.UnsupportedOperationException", "only at the end") } else { panic("only at the end") }
+    let c = open(mut vm, "later.bin", ["READ"])!
+    let h = vm.new_text("heard")
+    let b = allocate(mut vm, 2)!
+    if let err(e) = async_write(mut vm, c, b, 0, NULL, h) { is(told(mut vm, e), "java.nio.channels.NonWritableChannelException", "a write to what's read") } else { panic("a write to what's read") }
+    if let err(e) = async_read(mut vm, c, b, -1, NULL, h) { is(told(mut vm, e), "java.lang.IllegalArgumentException: Negative position", "before the file") } else { panic("before the file") }
+    let fixed = as_read_only(mut vm, b)!
+    if let err(e) = async_read(mut vm, c, fixed, 0, NULL, h) { is(told(mut vm, e), "java.lang.IllegalArgumentException: Read-only buffer", "into what's only read") } else { panic("into what's only read") }
+    if let err(Thrown.NullPointer) = async_read(mut vm, c, b, 0, NULL, NULL) {} else { panic("no handler") }
+    // One that's closed isn't thrown, but told.
+    channel_close(mut vm, c)!
+    async_read(mut vm, c, b, 0, h, h)!
+    is(done(mut vm), "heard java.nio.channels.ClosedChannelException heard on another", "a closed one")
+    let future = async_read_later(mut vm, c, b, 0)!
+    if let err(e) = future_get(mut vm, future) { is(told(mut vm, e), "java.util.concurrent.ExecutionException: java.nio.channels.ClosedChannelException", "a future of a closed one") } else { panic("a future of a closed one") }
+    if let err(e) = channel_size(mut vm, c) { is(told(mut vm, e), "java.nio.channels.ClosedChannelException", "the size of a closed one") } else { panic("the size of a closed one") }
+}
+
+fn locks(vm: mut Vm) {
+    let c = open(mut vm, "later.bin", ["READ", "WRITE"])!
+    let l = async_try_lock(mut vm, c)!
+    assert(lock_valid(vm, l)! and lock_channel(vm, l)! == c and lock_file_channel(vm, l)! == NULL, "whose lock it is")
+    if let err(e) = async_lock_later(mut vm, c) { is(told(mut vm, e), "java.nio.channels.OverlappingFileLockException", "a second lock") } else { panic("a second lock") }
+    lock_release(mut vm, l)!
+    let future = async_lock_later(mut vm, c)!
+    let had = future_get(mut vm, future)!
+    assert(lock_valid(vm, had)!, "a lock by a future")
+    lock_release(mut vm, had)!
+    let h = vm.new_text("locked")
+    async_lock(mut vm, c, h, h)!
+    let said = done(mut vm)
+    assert(said.starts_with("locked sun.nio.ch.FileLockImpl") and said.ends_with(" locked on another"), said)
+    channel_close(mut vm, c)!
+}
