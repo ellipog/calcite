@@ -172,6 +172,7 @@ En spiller respawner.
 | `kind` | `str` | nei | Hva de kommer tilbake ved: `bed`, `anchor`, `forced` for et sted en kommando eller en plugin ga dem, eller `world`. Siden 1.25. |
 | `missing` | `bool` | nei | Om sengen eller ankeret deres er borte. Siden 1.25. |
 | `ends` | `bool` | nei | Om de kommer fra rulleteksten i Enden og ikke fra døden. Siden 1.25. |
+| `asked` | `bool` | nei | Om det er en plugin som får spilleren til å gjenoppstå, og ikke klienten. Siden 1.25. |
 
 ## player_chat
 

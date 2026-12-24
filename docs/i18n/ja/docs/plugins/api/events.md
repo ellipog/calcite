@@ -172,6 +172,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `kind` | `str` | いいえ | どこにリスポーンするか。`bed`、`anchor`、コマンドやプラグインが決めた場所の `forced`、または `world`。1.25 から。 |
 | `missing` | `bool` | いいえ | ベッドやリスポーンアンカーがなくなっているかどうか。1.25 から。 |
 | `ends` | `bool` | いいえ | 死んだのではなく、エンドのエンドロールから来たかどうか。1.25 から。 |
+| `asked` | `bool` | いいえ | クライアントではなくプラグインがリスポーンさせるかどうか。1.25 から。 |
 
 ## player_chat
 

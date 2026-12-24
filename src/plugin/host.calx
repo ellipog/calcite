@@ -79,6 +79,7 @@ import plugin.storage_files.{StorageFiles}
 import plugin.service_host.{EventField, MAX_RANDOM_BYTES, PluginEvent, ServerFacts, ServiceHost, field_fits, valid_console_line}
 import plugin.crafting.{RecipeReader}
 import plugin.live_recipes.{RecipeOp, changed_by, has_mix, mix_read, names_after, read_live, read_mix}
+import plugin.station_results.{result_slot, station_result}
 import plugin.registries.{Def, PluginRegistries, decode_fallback, entry_handle, entry_of, registry_name, registry_number}
 import plugin.text.{checked_message, checked_wire, component_tag}
 import protocol.ids.{DATA_VERSION, PROTOCOL_VERSION, game_version}
@@ -101,6 +102,7 @@ import plugin.abi_v1.{FEATURE_FEATURE_TYPES, PROVIDER_FEATURE}
 import worldgen.custom_features.{Site, site_at}
 import worldgen.features.{is_feature_type}
 import plugin.worldgen_selection.{Claim, StageClaim, WORLDGEN_CHUNK_STAGES, WORLDGEN_INIT, WORLDGEN_SHUTDOWN, WORLDGEN_STAGE_OPS, WORLDGEN_TARGETS, valid_target}
+import pack.data.{Data}
 import registry.components.{CONTAINER_STACK_DEPTH, ENTITY_ITEM_DEPTH, ItemCodecs}
 import registry.item_views.{CUSTOM_DATA, has_marker}
 import registry.registries.{Registries, builtin_registries}
@@ -3158,6 +3160,9 @@ pub struct Bindings {
     pub check_reload: bool = false
     pub append_reload: bool = false
     pub vanilla: Shared<Registries>?
+    /// The files the world generates from, its packs' or vanilla's, which say what's in an entry of a
+    /// registry that `vanilla` only has the names of, such as a placed feature (CAL-2839).
+    pub world_files: Shared<Data>? = none
     text_codecs: Shared<ItemCodecs>? = none
     /// Vanilla's block states and the custom blocks', which `block_state_resolve` and
     /// `block_state_name` read once loading is over (CAL-2140).
@@ -3961,6 +3966,9 @@ impl CoreState {
             let id = v.value.world[i].id_named(name)
             if let n = id {
                 if let data = v.value.world[i].server_tag(usize.wrap(n)) { return (STATUS_OK, some(data)) }
+                if let files = b.world_files {
+                    if let data = files.value.entry(registry, name) { return (STATUS_OK, some(data)) }
+                }
             }
             id
         } else {
@@ -5362,7 +5370,35 @@ impl CoreHost {
         let found = s.value.bags[at].copy()
         unsafe { _ = s.into_ptr() }
         if found.placed { return found.slots.copy() }
-        return slots_after(some(found.slots.copy()), found.bag, self.menu_ops()) ?? List<Tag?>()
+        var slots = slots_after(some(found.slots.copy()), found.bag, self.menu_ops()) ?? List<Tag?>()
+        if let BagKey.Menu(player) = found.bag {
+            if let (n, made) = self.made_in_menu(player, slots) { if n < slots.len() { slots[n] = made } }
+        }
+        return slots
+    }
+
+    // What the station a player has open makes of what calls put in it, where the server hasn't made it yet,
+    // and the slot that's in (CAL-2839).
+    fn made_in_menu(self, player: u64, slots: List<Tag?>) -> (usize, Tag?)? {
+        let ok((lent, before)) = self.lent_menus() else return none
+        var ops = before
+        ops.extend(self.menu_ops())
+        if ops.is_empty() { return none }
+        let view = after_ops(lent.menu(player), player, ops) else return none
+        let codecs = self.item_codecs() else return none
+        let ok((tables, gone)) = self.recipes_here(codecs.value) else return none
+        return station_result(view, player, ops, slots, tables, gone, codecs.value)
+    }
+
+    // The server's recipes, and after them those that calls added since, by themselves, with the whole IDs of
+    // the server's that they took away.
+    fn recipes_here(self, codecs: ItemCodecs) -> (List<Shared<Recipes>>, Set<String>) ! i32 {
+        let (now, ops) = try self.lent_recipes()
+        var tables: List<Shared<Recipes>> = [now.copy()]
+        if ops.is_empty() { return (tables, Set<String>()) }
+        let changed = changed_by(now.value, ops)
+        if not changed.added.is_empty() { tables.push(Shared(Recipes.of_plugins(codecs.item_registries().value, changed.added))) }
+        return (tables, changed.gone.copy())
     }
 
     fn bag_slot(self, at: usize, slot: u32) -> (i32, Tag?) {
@@ -5382,7 +5418,15 @@ impl CoreHost {
                 unsafe { _ = e.into_ptr() }
             }
         }
+        let bag = s.value.bags[at].bag
         unsafe { _ = s.into_ptr() }
+        if status == STATUS_OK {
+            if let BagKey.Menu(player) = bag {
+                if let ok(view) = self.menu_of(AbiHandle { raw: player }) {
+                    if result_slot(view) == some(usize(slot)) { held = self.bag_slots(at)[usize(slot)].copy() }
+                }
+            }
+        }
         return (status, held)
     }
 
@@ -11612,7 +11656,7 @@ impl HostV1 for CoreHost {
         let ok(given) = component_tag(items) else return STATUS_BAD_LAYOUT
         let Tag.Compound(put) = given else return STATUS_BAD_ARGUMENT
         let codecs = self.item_codecs() else return STATUS_WRONG_PHASE
-        let (now, _) = match self.lent_recipes() { ok(v) => v, err(e) => return e }
+        let (tables, gone) = match self.recipes_here(codecs.value) { ok(v) => v, err(e) => return e }
         var grid = List<Tag?>()
         for n in 0..width * height {
             var stack: Tag? = none
@@ -11624,7 +11668,15 @@ impl HostV1 for CoreHost {
         }
         let input = Input.of(usize.wrap(width), usize.wrap(height), grid)
         var warned = List<String>()
-        let at = find_recipe(now.value, input, codecs.value, mut warned) else return STATUS_NOT_FOUND
+        // One of the server's, or else one that was added since.
+        var found: (Shared<Recipes>, usize)? = none
+        for n in 0..tables.len() {
+            if found != none { break }
+            let place = find_recipe(tables[n].value, input, codecs.value, mut warned) else continue
+            if n == 0 and gone.contains(tables[n].value.all[tables[n].value.crafting[place].at].id.to_string()) { continue }
+            found = some((tables[n].copy(), place))
+        }
+        let (now, at) = found else return STATUS_NOT_FOUND
         let made = made_by(now.value, at, input, codecs.value, mut warned) else return STATUS_NOT_FOUND
         var said = JavaHashMap<String, Tag>()
         said.insert(String("recipe"), Tag.Str(now.value.all[now.value.crafting[at].at].id.to_string()))

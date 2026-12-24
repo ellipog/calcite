@@ -59,18 +59,20 @@ Cada entrada es una dirección y un puerto. `127.0.0.1:8100` solo deja conectars
 | La llamada de otro plugin a uno de sus [servicios](services.md#time), o su manejador de un [evento de otro plugin](events.md#a-plugins-own-events) | El presupuesto de tick para cada llamada, aparte de sus propias llamadas en el tick, y nunca más de lo que le queda a quien llama menos 1 ms |
 | Una [capa](providers.md#wraps) de `"mob_ai"` a la que la capa anterior le pasa una llamada | Lo que le queda al presupuesto de tick del plugin, como en sus otras llamadas del tick, y nunca más de lo que le queda a quien llama menos 1 ms. Su tiempo no se cobra a quien llama. |
 | Cada llamada de un plugin con una [instancia live](live-instance.md#limits), salvo las de las dos filas anteriores, las de generación de mundos, las tramas de paquetes sin procesar, `on_load` y `on_unload` | 60 s para cada llamada, aparte del presupuesto de tick |
-| `on_load`, `on_unload`, `on_reload` y los manejadores de `"server_started"`, `"server_stopping"` y `"restart_handoff"` | 5 s |
+| `on_load`, `on_unload`, `on_reload` y los manejadores de `"server_started"`, `"server_stopping"` y `"restart_handoff"` | 5 s, o el `load-budget-ms` del plugin |
+| Las mismas llamadas de un plugin con [`hold_tick`](#plugins-that-may-be-slow) | 60 s al arrancar y al detener el servidor, por cada plugin de Java del archivo, y 5 minutos como máximo. En una recarga comparten 15 s, o menos, mientras haya jugadores conectados. |
 
 Cuando las llamadas de un plugin en un tick han gastado su presupuesto de tick, sus llamadas siguientes en ese tick se omiten, sin fallo. Los mensajes y las tareas que se ejecutan una vez no se pierden: [esperan al tick siguiente](tasks-and-messages.md#messages).
 
 El plazo del tick del servidor es independiente del presupuesto del plugin. No se aplica a un comando dado en la consola o por RCON, que se ejecuta incluso en un tick retrasado. Si el plazo interrumpe una llamada antes de que el plugin agote su presupuesto, el servidor descarta los efectos pendientes de la llamada. La interrupción no cuenta como fallo ni desactiva el plugin, y la reproducción detiene la llamada en el punto registrado.
 
-El operador fija los valores por defecto con `plugin-tick-budget-ms` (de 1 a 1000) y `plugin-worldgen-budget-ms` (de 1 a 60000) en `calcite.properties`, y los de un plugin en `plugins/capabilities.toml`, donde `tick-budget-ms` llega hasta 60000 y `worldgen-budget-ms` hasta 600000:
+El operador fija los valores por defecto con `plugin-tick-budget-ms` (de 1 a 1000) y `plugin-worldgen-budget-ms` (de 1 a 60000) en `calcite.properties`, y los de un plugin en `plugins/capabilities.toml`, donde `tick-budget-ms` llega hasta 60000, y `worldgen-budget-ms` y `load-budget-ms` hasta 600000:
 
 ```toml
 [plugins.notes]
 tick-budget-ms = 20
 worldgen-budget-ms = 1000
+load-budget-ms = 20000
 heap-mb = 512
 ```
 
@@ -81,6 +83,10 @@ En un traductor de protocolos, `frame-budget-ms` limita cada trama entrante o sa
 El código escrito para Paper detiene el servidor mientras trabaja, y nada lo interrumpe. Por eso un plugin convertido de Java pide `hold_tick`. El servidor espera entonces hasta 5 segundos a sus llamadas de un tick, en vez de detener una a los 10 ms, y el límite del tick tampoco las detiene. Un `tick-budget-ms` que le des al plugin por su nombre cuenta en lugar de los 5 segundos. Los demás plugins conservan el presupuesto que tenían.
 
 Cuando un plugin así detiene el servidor 50 ms o más en un tick, el registro dice cuánto y en qué manejador, como mucho una vez cada 10 segundos. Una llamada que no termina nunca se detiene tras esos 5 segundos, mucho antes de que `crash-hang-seconds` reinicie el servidor. Cuando estos plugins han detenido un tick un segundo en total, sus llamadas posteriores en él se omiten, como al agotar un presupuesto.
+
+Un plugin así tiene un minuto para cargar cuando arranca el servidor y un minuto para guardar cuando se detiene. Un archivo con varios plugins de Java tiene un minuto por cada uno, y 5 minutos como máximo. A los 5 segundos el registro dice a qué plugin espera el servidor, y lo repite cada 15 segundos. Si recargas uno con jugadores conectados, todos se quedan parados, así que sus `on_unload`, `on_load` y `on_reload` comparten 15 segundos, o tres quintas partes de `crash-hang-seconds` o de `max-tick-time` si es menos. Sin nadie conectado comparten un minuto, o tres quintas partes de `max-tick-time`. El `load-budget-ms` que le des al plugin cuenta en lugar del minuto, pero no da a una recarga más que el tiempo que comparte.
+
+Los plugins se detienen antes de que se guarden los mundos. Si tu contenedor o panel mata el servidor un rato después de pedirle que se detenga, como hace Docker tras `--stop-timeout`, pon ese tiempo por encima de lo que necesite tu plugin más lento. En un [reinicio en caliente](../hosting.md), los plugins del proceso nuevo tienen que cargar dentro de `restart-timeout`; si no, sigue el servidor antiguo.
 
 Un plugin así también puede esperar a la web, a una base de datos o a otro servidor en medio de una llamada, con [`async_wait`](async-io.md#the-calls), como hace el hilo principal de Paper. Mientras tanto, todo el servidor está parado. Ese tiempo no sale del presupuesto del plugin. En un tick, cada plugin puede esperar tanto como pueden durar sus llamadas, 5 segundos, y todos los plugins juntos 15 segundos con los archivos y chunks que esperan, menos si `crash-hang-seconds` o `max-tick-time` equivale a menos de 25 segundos. Mientras el servidor arranca, antes del primer tick, cada uno tiene un minuto.
 

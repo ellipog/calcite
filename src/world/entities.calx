@@ -53,7 +53,7 @@ import world.uuids.{uuid_of}
 import world.event_source.{EventSource, Landing}
 import world.brain.{Behavior, Deed, GlobalPos, activity_name, ITEM, MEMORY_HUNTED_RECENTLY, MEMORY_HURT_BY, MEMORY_HURT_BY_ENTITY, MEMORY_INTERACTION_TARGET, MEMORY_LOOK_TARGET, MEMORY_NEAREST_LIVING_ENTITIES, MEMORY_NEAREST_VISIBLE_PLAYER, MEMORY_WALK_TARGET, Told, Near, OTHER, PLAYER, Tracker}
 import world.clip.{BlockHit, border_collides, box_within_border, clip_collider, clip_including_border, widest_border}
-import world.collision.{Aabb, CollisionBlocks}
+import world.collision.{Aabb, CollisionBlocks, swept_rows}
 import world.push_ups.{lift_by, shape_bounds}
 import world.rails.{CartOutput, detector_box}
 import world.cloud.{Breather, Dose, EffectCloud}
@@ -98,7 +98,7 @@ import world.gossip.{Gossips}
 import world.mob.{ALLAY, COW, FrozenMobSink, MobOrder, OMINOUS_LAYERS, OWN, SLIME, box_follower, horse_coat, TRADER_LLAMA, WANDERING_TRADER, illager_kind, squid_kind, SHULKER, ENDERMAN, ENDERMITE, GOAT, FROG, charge_speed_modifier, ILLUSIONER, MANNEQUIN, RAVAGER, TADPOLE, WARDEN, CREAKING, COPPER_GOLEM, BREEZE, CAMEL, camel_kind, SNIFFER, STRIDER, HAPPY_GHAST, GHAST, nautilus_kind, happy_ghast_seat, llama_kind, is_ominous_banner, MULE, ARMADILLO, MONSTER_OWN, WITHER_BOSS, SULFUR_CUBE, enemy_kind, raider_kind, raiders_tagged, iron_golem_gift_acceptor, schooling_kind, PUFFERFISH, DOLPHIN, ELDER_GUARDIAN, COD, SALMON, TROPICAL_FISH, SQUID, GLOW_SQUID, parrot_mimic_of, CAT, POLAR_BEAR, FOX, PANDA, PARROT, RABBIT, TURTLE, BAT, WOLF, VILLAGER, CREEPER, IRON_GOLEM, held_name, tag_item_name, cube_kind, CHICKEN, DROWNED, HOGLIN, PIGLIN, EVOKER, DONKEY, ENDER_DRAGON, HORSE, Mob, MobLight, PIG, PILLAGER, SPIDER, Steering, VEX, ZOMBIE, ZOGLIN, ZOMBIE_HORSE, ZOMBIFIED_PIGLIN, type_name, unpack_tropical, tropical_pattern_name, Passer, Sought}
 import world.mob.{SPECIES_TOP, SavedMob, WakeBedWriter, WakeCtx, despawn_distance}
 import world.crafting.{dye_name}
-import world.movement.{MovementStates, Mover, meets}
+import world.movement.{MovementStates, Mover, meets, swept}
 import world.navigation.{MoveControl, NavLevel, SentBlock}
 import world.path_ahead.{PathAhead, PathAsk}
 import world.paths.{PathTable, PathTypeCache, state_at}
@@ -2097,6 +2097,57 @@ impl Span {
         }
         return o.min_x - self.max_x >= gap or self.min_x - o.max_x >= gap or o.min_z - self.max_z >= gap or self.min_z - o.max_z >= gap
     }
+}
+
+// Asks the chunk cache for what the whole tick of a slime on flat ground does, in its order, but for the
+// rain (CAL-3225): `body` as its quick tick left it, `from` its box and `at` its place as it began, and
+// `went` how far it was to move. All it reads is air or the ground, so only the chunks matter, and of reads
+// in a row of one block's chunk the first.
+fn ask_slime_tick<B: CollisionBlocks>(blocks: B, body: Body, from: Aabb, at: (f64, f64, f64), went: (f64, f64, f64)) {
+    let block = |v: f64| i32.saturate(v.floor())
+    // Its fluids, `fluids_seen_in`: each chunk within a block of it.
+    let inner = from.deflate(0.001)
+    for cz in ((block(inner.min_z) - 1) >> 4)..=(i32.saturate(inner.max_z.ceil()) >> 4) {
+        for cx in ((block(inner.min_x) - 1) >> 4)..=(i32.saturate(inner.max_x.ceil()) >> 4) {
+            _ = blocks.ask_sweep(cx * 16, block(at.1), cz * 16, cx * 16, block(at.1), cz * 16)
+        }
+    }
+    // The blocks at its eyes, `in_wall_at`, two rows of them where the eyes are at a block's edge.
+    let half = f64(body.width * 0.8f32) / 2.0
+    let eye = at.1 + f64(body.eyes)
+    for y in block(eye - 1.0e-6 / 2.0)..=block(eye + 1.0e-6 / 2.0) {
+        for z in block(at.2 - half)..=block(at.2 + half) {
+            for x in block(at.0 - half)..=block(at.0 + half) {
+                _ = blocks.collision_state(x, y, z)
+            }
+        }
+    }
+    // The block it's in, which it may climb, and the one under it.
+    _ = blocks.collision_state(block(at.0), block(at.1), block(at.2))
+    // Its move, `collide_move_direct_support`, and on the ground what it stands on, `support_of`.
+    // A slime that doesn't move meets nothing.
+    if went.0 != 0.0 or went.1 != 0.0 or went.2 != 0.0 {
+        ask_box(blocks, swept(from, went.0, went.1, went.2))
+    }
+    let to = body.bounding_box()
+    if body.on_ground {
+        ask_box(blocks, Aabb { min_x: to.min_x, min_y: to.min_y - 1.0e-6, min_z: to.min_z, max_x: to.max_x, max_y: to.min_y, max_z: to.max_z })
+    }
+    // Its steps and what slows it, then what it's inside along its move, `inside_walk`, then its fall.
+    let (x, y, z) = (block(body.x), block(body.y), block(body.z))
+    _ = blocks.collision_state(x, y, z)
+    _ = blocks.read_air(block(from.min_x.min(to.min_x)), block(from.min_y.min(to.min_y)), block(from.min_z.min(to.min_z)), block(from.max_x.max(to.max_x)), block(from.max_y.max(to.max_y)), block(from.max_z.max(to.max_z)))
+    _ = blocks.collision_state(x, y, z)
+}
+
+// Asks the chunk cache for the blocks a move through `area` may meet, as `BlockCollisions` goes over them.
+fn ask_box<B: CollisionBlocks>(blocks: B, area: Aabb) {
+    let (y0, y1) = swept_rows(area.min_y, area.max_y)
+    let x0 = i32.saturate((area.min_x - 1.0e-7).floor()) - 1
+    let x1 = i32.saturate((area.max_x + 1.0e-7).floor()) + 1
+    let z0 = i32.saturate((area.min_z - 1.0e-7).floor()) - 1
+    let z1 = i32.saturate((area.max_z + 1.0e-7).floor()) + 1
+    _ = blocks.ask_sweep(x0, y0, z0, x1, y1, z1)
 }
 
 // All those the mob `a`'s goals may look among, and whether the level has mobs of the species `s`
@@ -29071,7 +29122,7 @@ impl Entities {
 
     // Stage 1: `checkDespawn`, environment/sensor setup, and `tick_start` in place on `a: mut Mob`.
     fn tick_mob_start_in<B: CollisionBlocks + EntityTicking + MobLight + NavLevel + Rain + Warding + Gateways, W: Wearing>(mut self, a: mut Mob, ticks: bool, after_despawn: bool, lf: LivingFacts, f: Facts, m: MovementStates, t: BodyFacts, blocks: mut B, items: W, min_y: i32, fast_lava: bool, players: List<Follower>, sounds: mut List<EntitySound>, leave_bed: WakeBedWriter<B, Entities>?) -> MobPause {
-        if self.fast_slime_enabled and a.species == SLIME and ticks and not after_despawn and not self.any_boats and not self.tracing and not self.cut_active and self.mob_claims.is_empty() and not blocks.claims_travel(a.living.kind) {
+        if self.fast_slime_enabled and a.species == SLIME and ticks and not after_despawn and not self.any_boats and not self.tracing and not self.cut_active and self.mob_claims.is_empty() and not blocks.claims_travel(a.living.kind) and not blocks.intersections_asked() {
             var is_taping = false
             if let r = self.level_random {
                 is_taping = r.taping()
@@ -29104,10 +29155,16 @@ impl Entities {
                     let h = f64(a.living.body.height)
                     // A block about it and where it may move to, which a move's collisions look at.
                     let speed = a.living.cached_movement_speed_val(lf)
-                    let (rx, rz) = (hw + a.living.body.vx.abs() + speed + 1.0, hw + a.living.body.vz.abs() + speed + 1.0)
+                    // They look 1.0E-7 past it too.
+                    let (rx, rz) = (hw + a.living.body.vx.abs() + speed + 1.000001, hw + a.living.body.vz.abs() + speed + 1.000001)
                     let (x0, x1) = (i32.saturate((ax - rx).floor()), i32.saturate((ax + rx).floor()))
                     let (z0, z1) = (i32.saturate((az - rz).floor()), i32.saturate((az + rz).floor()))
-                    if blocks.flat_about(x0, z0, x1, z1) {
+                    // Where that asks for more than one look, near the edge of a chunk, it's asked for once
+                    // the tick is made (CAL-3225).
+                    let asked = blocks.flat_about(x0, z0, x1, z1)
+                    // As far up as it may get, a jump's strength being 32 at most.
+                    let top = i32.saturate((ay + h + a.living.body.vy.abs() + 33.0).ceil())
+                    if asked or blocks.flat_to_ask(x0, z0, x1, z1, top) {
                         let fy = i32.saturate(ay.floor())
                         var surf_y = fy
                         var found_surf = false
@@ -29127,10 +29184,12 @@ impl Entities {
                             }
                         }
                         if found_surf {
-                            let top_y = i32.saturate((ay + h + 0.6).ceil())
-                            var air_above = true
+                            // No block may stop it on its way up.
+                            let rise = a.living.body.vy.max(a.living.cached_jump_strength_val(lf)).max(0.5) + 0.1
+                            let top_y = i32.saturate((ay + h + rise).ceil())
+                            var air_above = rise < 64.0
                             var cy = surf_y
-                            while cy <= top_y {
+                            while air_above and cy <= top_y {
                                 if blocks.flat_layer_state(cy) != 0u32 {
                                     air_above = false
                                     break
@@ -29139,8 +29198,12 @@ impl Entities {
                             }
                             if air_above and self.is_plain_flat_cached(lf, f, m, t, blocks.flat_layer_state(surf_y - 1)) {
                                 a.border = self.border
-                                if a.try_fast_flat_slime_tick(lf, surf_y, min_y, mut sounds) {
+                                let from = a.living.body.bounding_box()
+                                if let went = a.try_fast_flat_slime_tick(lf, surf_y, min_y, mut sounds) {
                                     self.fast_slime_hits += 1u64
+                                    if not asked {
+                                        ask_slime_tick(blocks, a.living.body, from, (ax, ay, az), went)
+                                    }
                                     a.living.body.ask_rain(blocks)
                                     if not a.living.shown.is_empty() {
                                         _ = self.keep_shown(id, mut a)
