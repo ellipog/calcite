@@ -210,7 +210,7 @@ Sends the console a message: a line in the server's log without the plugin's nam
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 651 | 1.26 | region, global, net, server, live | none | `core` | version-resilient |
+| 651 | 1.27 | region, global, net, server, live | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_console_send(uint64_t ctx, const uint8_t* message_ptr, size_t message_len);
@@ -228,7 +228,7 @@ Says which part of the plugin runs from here on in this call, for a plugin made 
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 653 | 1.26 | region, global, net, server, live | none | `core` | version-resilient |
+| 653 | 1.27 | region, global, net, server, live | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_part_running(uint64_t ctx, const uint8_t* name_ptr, size_t name_len);
@@ -237,5 +237,24 @@ int32_t calcite_v1_part_running(uint64_t ctx, const uint8_t* name_ptr, size_t na
 | Parameter | Type | Description |
 | --- | --- | --- |
 | `name` | `str` | The part's name, at most 256 bytes. A call can name 256 parts. |
+
+Returns 0 on success.
+
+## guards_logins
+
+Says that the plugin checks who may play, as one does that asks players for a password, or that it doesn't any more. When a plugin that said so goes off, for its faults or by saying so itself, the log and the operators are told that logins aren't checked, or which other plugin still does. A new version says it again as it loads.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 655 | 1.27 | global, net, server, live | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_guards_logins(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, uint32_t on);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `name` | `str` | What the lines call it, for a plugin made of several, at most 256 bytes. Empty for the plugin's ID. |
+| `on` | `bool` | Whether it checks them. |
 
 Returns 0 on success.

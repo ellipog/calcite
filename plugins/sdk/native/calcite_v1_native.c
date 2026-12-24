@@ -3448,6 +3448,14 @@ int32_t calcite_v1_inventory_set_virtual_interactive(uint64_t ctx, uint64_t inve
     return t->inventory_set_virtual_interactive(t->host, ctx, inventory, put, take);
 }
 
+int32_t calcite_v1_connection_resend_chunk(uint64_t ctx, uint64_t connection, int32_t chunk_x, int32_t chunk_z) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 426u || (size_t)t->struct_size < offsetof(CalciteHostV1, connection_resend_chunk) + sizeof(t->connection_resend_chunk) || t->connection_resend_chunk == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->connection_resend_chunk(t->host, ctx, connection, chunk_x, chunk_z);
+}
+
 int32_t calcite_v1_command_add(uint64_t ctx, const uint8_t* spec_ptr, size_t spec_len, uint64_t* out) {
     const CalciteHostV1* t = calcite_v1_table;
     if (t == NULL || t->fn_count <= 501u || (size_t)t->struct_size < offsetof(CalciteHostV1, command_add) + sizeof(t->command_add) || t->command_add == NULL) {
@@ -4310,6 +4318,22 @@ int32_t calcite_v1_part_running(uint64_t ctx, const uint8_t* name_ptr, size_t na
         return CALCITE_V1_STATUS_UNSUPPORTED;
     }
     return t->part_running(t->host, ctx, name_ptr, name_len);
+}
+
+int32_t calcite_v1_async_hash(uint64_t ctx, const uint8_t* request_ptr, size_t request_len, uint32_t callback, uint64_t* out) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 654u || (size_t)t->struct_size < offsetof(CalciteHostV1, async_hash) + sizeof(t->async_hash) || t->async_hash == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->async_hash(t->host, ctx, request_ptr, request_len, callback, out);
+}
+
+int32_t calcite_v1_guards_logins(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, uint32_t on) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 655u || (size_t)t->struct_size < offsetof(CalciteHostV1, guards_logins) + sizeof(t->guards_logins) || t->guards_logins == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->guards_logins(t->host, ctx, name_ptr, name_len, on);
 }
 
 int32_t calcite_v1_command_turn(uint64_t ctx, int64_t number, uint32_t* out) {

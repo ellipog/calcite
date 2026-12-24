@@ -192,7 +192,7 @@ Verdenens resultattavle slik den er nå, uten det dette kallet har bedt om å en
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 508 | 1.26 | server | ingen | `core` | versjonsuavhengig |
+| 508 | 1.27 | server | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_scoreboard_read(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
@@ -206,7 +206,7 @@ Endrer verdenens resultattavle når kallet er over, i den oppgitte rekkefølgen,
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 509 | 1.26 | global, server, live | `world_write` | `core` | versjonsuavhengig |
+| 509 | 1.27 | global, server, live | `world_write` | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_scoreboard_change(uint64_t ctx, const uint8_t* changes_ptr, size_t changes_len);
@@ -224,7 +224,7 @@ En av listene som sier hvem som får bli med, og hva de får gjøre, uten det de
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 510 | 1.26 | region, global, net, server, live | `moderation` | `core` | versjonsuavhengig |
+| 510 | 1.27 | region, global, net, server, live | `moderation` | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_access_read(uint64_t ctx, uint32_t list, uint8_t* out_ptr, size_t out_cap);
@@ -242,7 +242,7 @@ Endrer en av disse listene når kallet er over, og lagrer den. Ingen får beskje
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 511 | 1.26 | global, server, live | `moderation` | `core` | versjonsuavhengig |
+| 511 | 1.27 | global, server, live | `moderation` | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_access_change(uint64_t ctx, uint32_t list, const uint8_t* entry_ptr, size_t entry_len, uint32_t add);
@@ -262,7 +262,7 @@ Innstillingene serveren kjører med nå, etter navnene i `server.properties`. En
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 512 | 1.26 | region, global, net, server, live | ingen | `core` | versjonsuavhengig |
+| 512 | 1.27 | region, global, net, server, live | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_server_settings(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
@@ -276,7 +276,7 @@ Endrer en innstilling og det den gjør når kallet er over, og skriver den til `
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 513 | 1.26 | global, server, live | `console` | `core` | versjonsuavhengig |
+| 513 | 1.27 | global, server, live | `console` | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_server_set_setting(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* value_ptr, size_t value_len);
@@ -295,7 +295,7 @@ Nummeret spillet gir formatet på de lagrede dataene sine, som øker med hver ve
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 515 | 1.26 | region, global, worldgen, net, storage, server, live | ingen | `core` | versjonsuavhengig |
+| 515 | 1.27 | region, global, worldgen, net, storage, server, live | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_server_data_version(uint64_t ctx, int32_t* out);
@@ -309,7 +309,7 @@ Datapakkene serveren har funnet, og hvilke av dem som er på, slik `/datapack li
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 641 | 1.26 | region, global, net, server, live | ingen | `core` | versjonsuavhengig |
+| 641 | 1.27 | region, global, net, server, live | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_server_data_packs(uint64_t ctx, uint32_t refresh, uint8_t* out_ptr, size_t out_cap);
@@ -327,7 +327,7 @@ Navnet på tidssonen serverens maskin er i, slik tz-databasen har det, for eksem
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 670 | 1.26 | region, global, worldgen, net, storage, server, live | ingen | `core` | versjonsuavhengig |
+| 670 | 1.27 | region, global, worldgen, net, storage, server, live | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_server_time_zone(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
