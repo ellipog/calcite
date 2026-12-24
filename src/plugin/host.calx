@@ -3066,6 +3066,8 @@ pub struct Bindings {
     pub online: Shared<List<OnlinePlayer>>? = none
     pub profiles: Shared<Profiles>? = none
     pub worlds: Shared<List<(u64, String)>>? = none
+    /// Those closed whose `world_unload` plugins haven't had yet, which still answer with their name.
+    pub closed_worlds: List<(u64, String)> = []
     pub owners: Shared<Owners>? = none
     // Net callbacks keep the tick's view even while a join sees the newly placed player.
     pub net_players: Shared<List<OnlinePlayer>>? = none
@@ -4477,6 +4479,17 @@ impl CoreHost {
             unsafe { _ = s.into_ptr() }
         }
         return status
+    }
+
+    // The name of a world that's closed, where its `world_unload` is still to come.
+    fn closed_world(self, world: AbiHandle) -> String? {
+        let s = unsafe { state_at(self.state) }
+        var name: String? = none
+        if let b = s.value.bindings {
+            for (raw, called) in b.closed_worlds { if raw == world.raw { name = some(called.copy()) } }
+        }
+        unsafe { _ = s.into_ptr() }
+        return name
     }
 
     fn world_open_status(self, world: AbiHandle) -> i32 {
@@ -7414,6 +7427,11 @@ fn work_in(given: JavaHashMap<String, Tag>, pos: BlockPos) -> BlockDeed? {
 
 fn number_in(fields: JavaHashMap<String, Tag>, key: str) -> i32 {
     return if let n = fields.find(key) { i32.wrap(n.number_long() ?? 0) } else { 0 }
+}
+
+// Why the data of a block entity of the type `kind` was refused.
+fn needs_console(kind: String) -> String {
+    return "only a plugin with `console` can write the data of {kind}, which vanilla lets only operators set"
 }
 
 fn one_block(pos: BlockPos) -> BlockBox {
@@ -10360,7 +10378,11 @@ impl HostV1 for CoreHost {
             var kind: String? = none
             if let Tag.Compound(fields) = had { if let Tag.Str(id) = fields.find("id") { kind = some(id.copy()) } }
             let id = kind else { unsafe { _ = s.into_ptr() }; return STATUS_NOT_FOUND }
-            if op_only(id) and (self.granted & (1u64 << u64(CAP_CONSOLE))) == 0 { unsafe { _ = s.into_ptr() }; return STATUS_DENIED }
+            if op_only(id) and (self.granted & (1u64 << u64(CAP_CONSOLE))) == 0 {
+                unsafe { _ = s.into_ptr() }
+                self.say_why(needs_console(id))
+                return STATUS_DENIED
+            }
         }
         let most = s.value.most_blocks()
         var e = s.value.changes()
@@ -10437,7 +10459,9 @@ impl HostV1 for CoreHost {
         let Tag.Compound(fields) = data else return leave(s, e, STATUS_INTERNAL)
         let Tag.Str(kind) = fields.find("id") else return leave(s, e, STATUS_NOT_FOUND)
         if op_only(kind) and (self.granted & (1u64 << u64(CAP_CONSOLE))) == 0 {
-            return leave(s, e, STATUS_DENIED)
+            let refused = leave(s, e, STATUS_DENIED)
+            self.say_why(needs_console(kind))
+            return refused
         }
         if e.value.blocks.len() >= most { return leave(s, e, STATUS_BUDGET_EXCEEDED) }
         let bytes = BLOCK_WRITE_BYTES + nbt.len()
@@ -11234,9 +11258,11 @@ impl HostV1 for CoreHost {
         if ctx.in_load() { return STATUS_WRONG_PHASE }
         let status = self.world_open_status(world)
         if status != STATUS_OK {
-            // The server's own worlds stay open as long as it runs.
             let worlds = self.worlds() else return STATUS_WRONG_PHASE
-            return if world_slot(worlds.value, world) != none { STATUS_DENIED } else { status }
+            let slot = world_slot(worlds.value, world) else return status
+            // The Overworld stays open as long as the server runs.
+            let closes = worlds.value[slot].1 == "minecraft:the_nether" or worlds.value[slot].1 == "minecraft:the_end"
+            if not closes or self.has_capability(ctx, CAP_WHOLE_WORLD) != 1 { return STATUS_DENIED }
         }
         let (lent, frame, by) = match self.world_lent() { ok(l) => l, err(e) => return e }
         var before = self.before_closing(world, save, frame.waiting_players != none)
@@ -11350,6 +11376,10 @@ impl HostV1 for CoreHost {
         if let p = self.permission_subject() {
             if p.location.world != world.raw { return STATUS_STALE_HANDLE }
             out = p.dimension
+            return STATUS_OK
+        }
+        if let name = self.closed_world(world) {
+            out = name
             return STATUS_OK
         }
         if world.generation() == 2 {

@@ -337,7 +337,7 @@ O servidor guarda cada resposta e só pergunta de novo para outra grade, depois 
 
 Blocos e entidades que guardam o estado na memória e agem a cada tick estão em [Instâncias live](live-instance.md).
 
-## Um datapack próprio {#data-pack}
+## Um datapack próprio {#a-data-pack-of-its-own}
 
 Um plugin também pode criar um datapack enquanto carrega, com tudo o que um datapack pode ter: encantamentos, tipos de dano, tags, receitas, tabelas de loot e o resto, em qualquer namespace. Ele é lido depois dos datapacks do mundo e da pasta `data` do plugin. `/datapack list` o mostra como `plugin/<id>/made`. Ele é criado de novo a cada vez que o plugin carrega, então pode seguir as configurações do plugin.
 

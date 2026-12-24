@@ -337,7 +337,7 @@ impl Part for Recipes {
 
 在内存中保存状态并每刻运行的方块和实体，见 [live 实例](live-instance.md)。
 
-## 插件自己的数据包 {#data-pack}
+## 插件自己的数据包 {#a-data-pack-of-its-own}
 
 插件还可以在加载时创建数据包，其中可以包含数据包能有的任何内容：魔咒、伤害类型、标签、配方、战利品表等，命名空间不限。它在世界的数据包和插件的 `data` 文件夹之后读取。`/datapack list` 将其显示为 `plugin/<id>/made`。每次加载插件时都会重新创建，因此它可以随插件的设置而变化。
 

@@ -376,7 +376,7 @@ Result: [`layout:BlockLook`](types.md#blocklook). What it's like.
 
 ## block_act
 
-Does something to a block as the game does it, when the step that made the call ends, in turn with the blocks the call sets. Returns what `block_set` does, and `bad_argument` for something else than what's here.
+Does something to a block as the game does it, when the step that made the call ends, in turn with the blocks the call sets. Returns what `block_set` does, and `bad_argument` for something else than what's here. Without `console`, `data` returns `denied` for the blocks `block_entity_nbt_merge` does.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |

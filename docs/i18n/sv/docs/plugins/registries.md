@@ -337,7 +337,7 @@ Servern behåller varje svar och frågar bara igen för ett annat rutnät, efter
 
 Block och entiteter som håller sitt tillstånd i minnet och gör något varje tick finns i [Liveinstanser](live-instance.md).
 
-## Ett eget datapaket {#data-pack}
+## Ett eget datapaket {#a-data-pack-of-its-own}
 
 En plugin kan också göra ett datapaket medan den laddas, med allt som ett datapaket kan ha: förtrollningar, skadetyper, taggar, recept, bytestabeller och resten, i alla namnrymder. Det läses efter världens paket och pluginens mapp `data`. `/datapack list` visar det som `plugin/<id>/made`. Det görs på nytt varje gång pluginen laddas, så det kan följa pluginens inställningar.
 

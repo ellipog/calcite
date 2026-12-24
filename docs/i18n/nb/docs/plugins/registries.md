@@ -337,7 +337,7 @@ Serveren beholder hvert svar og spør bare på nytt for et annet rutenett, etter
 
 Blokker og entiteter som holder tilstand i minnet og gjør noe hver tick, er beskrevet i [Live-instanser](live-instance.md).
 
-## En egen datapakke {#data-pack}
+## En egen datapakke {#a-data-pack-of-its-own}
 
 En plugin kan også lage en datapakke mens den lastes inn, med alt en datapakke kan ha: fortryllelser, skadetyper, tagger, oppskrifter, byttetabeller og resten, i alle navnerom. Den leses etter verdenens pakker og pluginens `data`-mappe. `/datapack list` viser den som `plugin/<id>/made`. Den lages på nytt hver gang pluginen lastes inn, så den kan følge pluginens innstillinger.
 

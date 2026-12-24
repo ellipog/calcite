@@ -337,7 +337,7 @@ El servidor guarda cada respuesta y solo vuelve a preguntar por otra cuadrícula
 
 Los bloques y entidades que guardan su estado en memoria y actúan en cada tick están en [Instancias live](live-instance.md).
 
-## Un paquete de datos propio {#data-pack}
+## Un paquete de datos propio {#a-data-pack-of-its-own}
 
 Un plugin también puede crear un paquete de datos mientras se carga, con todo lo que puede tener uno: encantamientos, tipos de daño, etiquetas, recetas, tablas de botín y lo demás, en cualquier espacio de nombres. Se lee después de los paquetes del mundo y de la carpeta `data` del plugin. `/datapack list` lo muestra como `plugin/<id>/made`. Se crea de nuevo cada vez que se carga el plugin, así que puede seguir los ajustes del plugin.
 

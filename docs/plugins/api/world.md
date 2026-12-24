@@ -29,7 +29,7 @@ Result: [`handle:world`](README.md#handles). The world.
 
 ## world_name
 
-A world's dimension ID.
+A world's dimension ID. A closed one still has it in its `world_unload` and in the `player_change_world` of players who had to leave it.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -842,7 +842,7 @@ Result: [`handle:world`](README.md#handles). The world.
 
 ## world_close
 
-Closes a world that a plugin opened, while the call waits. Its handle is gone after that. What the call did before it goes first: players it sent to another world are out of it, and with `save` what it changed in there is saved too. Plugins hear of those players' `player_change_world` once the call is over. Returns `conflict` where a player is in it, `denied` for a world of the server's own, `io_error` where it can't be saved, and otherwise what `world_open` does.
+Closes a world that a plugin opened, while the call waits. With `whole_world` it closes the server's own Nether or End too, which open again as they were with `world_open` or the next start. Its handle is gone after that. What the call did before it goes first: players it sent to another world are out of it, and with `save` what it changed in there is saved too. Plugins hear of those players' `player_change_world` once the call is over. Returns `conflict` where a player is in it, `denied` for the Overworld, and for the Nether or the End without that capability, `io_error` where it can't be saved, and otherwise what `world_open` does.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -1050,7 +1050,7 @@ Result: `u32`. How many of them are loaded now. Fewer than asked for where the s
 
 ## world_remove
 
-Deletes the folder of a world that isn't open, while the call waits. The name can be used again for a new world. It's moved aside in one step first, so a server that stops meanwhile leaves the world whole or gone. For a folder the server didn't make, such as one copied in by hand, the plugin needs `whole_world` too. Returns `not_found` where there's no such folder, `denied` without that capability or for a world of the server's own, `conflict` where the world is open or on its way, a storage provider keeps it, or another world or a link is in its folder, `io_error` where the disk fails, and otherwise what `world_open` does. `last_error` has the reason.
+Deletes the folder of a world that isn't open, while the call waits. The name can be used again for a new world. It's moved aside in one step first, so a server that stops meanwhile leaves the world whole or gone. For a folder the server didn't make, such as one copied in by hand, the plugin needs `whole_world` too. Returns `not_found` where there's no such folder, `denied` without that capability or for the Overworld, `conflict` where the world is open or on its way, a storage provider keeps it, or another world or a link is in its folder, `io_error` where the disk fails, and otherwise what `world_open` does. `last_error` has the reason.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |

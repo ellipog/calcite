@@ -94,6 +94,8 @@ Un presupuesto cuenta el tiempo de CPU que el hilo del plugin dedica a la llamad
 - **Nativo.** El código compilado con `--plugin` cuenta combustible en los saltos hacia atrás de los bucles y en la entrada de cada función, 1.000.000 por cada milisegundo de presupuesto, y una llamada que se queda sin él se detiene donde está. Una llamada que supera su presupuesto sin quedarse sin combustible, como una que pasa su tiempo en el host o durmiendo, se detiene en la siguiente función del host a la que llama, o se ejecuta hasta el final si no llama a ninguna, y en ambos casos cuenta como fallo.
 - **WebAssembly.** El combustible cuenta instrucciones, 2.000.000 por cada milisegundo de presupuesto, así que un bucle sin fin se detiene en la misma instrucción en cualquier máquina. El motor también comprueba el tiempo cada milisegundo y detiene una llamada aproximadamente 1 ms después de que supere todo su presupuesto o su límite en tiempo real (16 ms en Windows). Una llamada que termina por encima de lo que le quedaba a su tick falla al volver.
 
+Un plugin formado por varios, como un paquete de plugins convertidos, puede indicar con `part_running(name)` cuál de ellos se ejecuta a partir de ese punto de la llamada. Si la llamada se detiene o falla, el registro y el informe nombran esa parte, y también la que ocupó la mayor parte del tiempo de la llamada si es otra.
+
 ## Memoria {#memory}
 
 `plugin-heap-mb` en `calcite.properties` (256 MiB por defecto, de 1 a 1024) o el `heap-mb` propio de un plugin limita su memoria. Mientras `plugin-heap-mb` sea 256, un plugin con `hold_tick` y sin `heap-mb` propio tiene 512.

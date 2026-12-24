@@ -2844,7 +2844,9 @@ CALCITE_V1_IMPORT("entity_nbt_merge") int32_t calcite_v1_entity_nbt_merge(uint64
 CALCITE_V1_IMPORT("entities_in_box") int32_t calcite_v1_entities_in_box(uint64_t ctx, uint64_t world, const uint8_t* box_ptr, size_t box_len, uint8_t* out_ptr, size_t out_cap);
 /* A loaded world by its dimension's ID. (ID 51) */
 CALCITE_V1_IMPORT("world_by_name") int32_t calcite_v1_world_by_name(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, uint64_t* out);
-/* A world's dimension ID. (ID 52) */
+/* A world's dimension ID. A closed one still has it in its `world_unload` and in the
+ * `player_change_world` of players who had to leave it. (ID 52)
+ */
 CALCITE_V1_IMPORT("world_name") int32_t calcite_v1_world_name(uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
 /* Creates or loads a world at run time. The returned handle starts pending. Query it with
  * `world_open_state`; the world is published at the first tick barrier after a successful open. If
@@ -4866,7 +4868,8 @@ CALCITE_V1_IMPORT("block_facts") int32_t calcite_v1_block_facts(uint64_t ctx, ui
 CALCITE_V1_IMPORT("block_look") int32_t calcite_v1_block_look(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t state, uint8_t* out_ptr, size_t out_cap);
 /* Does something to a block as the game does it, when the step that made the call ends, in turn
  * with the blocks the call sets. Returns what `block_set` does, and `bad_argument` for something
- * else than what's here. (ID 583)
+ * else than what's here. Without `console`, `data` returns `denied` for the blocks
+ * `block_entity_nbt_merge` does. (ID 583)
  */
 CALCITE_V1_IMPORT("block_act") int32_t calcite_v1_block_act(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, const uint8_t* act_ptr, size_t act_len);
 /* What a block would drop if it were broken, without breaking it. What's left to chance is drawn
@@ -4946,12 +4949,13 @@ CALCITE_V1_IMPORT("block_outline") int32_t calcite_v1_block_outline(uint64_t ctx
  * recordings and replays get `unsupported`: `world_create` opens a world for those. (ID 591)
  */
 CALCITE_V1_IMPORT("world_open") int32_t calcite_v1_world_open(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* settings_ptr, size_t settings_len, uint64_t* out);
-/* Closes a world that a plugin opened, while the call waits. Its handle is gone after that. What
- * the call did before it goes first: players it sent to another world are out of it, and with
- * `save` what it changed in there is saved too. Plugins hear of those players'
- * `player_change_world` once the call is over. Returns `conflict` where a player is in it,
- * `denied` for a world of the server's own, `io_error` where it can't be saved, and otherwise what
- * `world_open` does. (ID 592)
+/* Closes a world that a plugin opened, while the call waits. With `whole_world` it closes the
+ * server's own Nether or End too, which open again as they were with `world_open` or the next
+ * start. Its handle is gone after that. What the call did before it goes first: players it sent to
+ * another world are out of it, and with `save` what it changed in there is saved too. Plugins hear
+ * of those players' `player_change_world` once the call is over. Returns `conflict` where a player
+ * is in it, `denied` for the Overworld, and for the Nether or the End without that capability,
+ * `io_error` where it can't be saved, and otherwise what `world_open` does. (ID 592)
  */
 CALCITE_V1_IMPORT("world_close") int32_t calcite_v1_world_close(uint64_t ctx, uint64_t world, uint32_t save);
 /* The next chunk that waits for this plugin, of a world it opened with `made`. A chunk worker
@@ -5225,10 +5229,9 @@ CALCITE_V1_IMPORT("world_folder_list") int32_t calcite_v1_world_folder_list(uint
  * for a new world. It's moved aside in one step first, so a server that stops meanwhile leaves the
  * world whole or gone. For a folder the server didn't make, such as one copied in by hand, the
  * plugin needs `whole_world` too. Returns `not_found` where there's no such folder, `denied`
- * without that capability or for a world of the server's own, `conflict` where the world is open
- * or on its way, a storage provider keeps it, or another world or a link is in its folder,
- * `io_error` where the disk fails, and otherwise what `world_open` does. `last_error` has the
- * reason. (ID 682)
+ * without that capability or for the Overworld, `conflict` where the world is open or on its way,
+ * a storage provider keeps it, or another world or a link is in its folder, `io_error` where the
+ * disk fails, and otherwise what `world_open` does. `last_error` has the reason. (ID 682)
  */
 CALCITE_V1_IMPORT("world_remove") int32_t calcite_v1_world_remove(uint64_t ctx, const uint8_t* name_ptr, size_t name_len);
 /* Copies a world's folder to a new name, while the call waits. Its chunks, mobs, points of

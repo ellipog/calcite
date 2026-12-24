@@ -94,6 +94,8 @@ A budget counts the CPU time the plugin's thread spends on the call, the host fu
 - **Native.** Code built with `--plugin` counts fuel at loop back-edges and function entries, 1,000,000 for each millisecond of budget, and a call that runs out stops where it is. A call that runs past its budget without running out, such as one that spends its time in the host or sleeping, stops at the next host function it calls, or runs to its end if it calls none, and is a fault either way.
 - **WebAssembly.** Fuel counts instructions, 2,000,000 for each millisecond of budget, so a runaway loop stops at the same instruction on every machine. The engine also checks the time each millisecond and stops a call about 1 ms after it passes its whole budget or its real-time limit (16 ms on Windows). A call that ends over what its tick had left faults as it returns.
 
+A plugin made of several, such as a bundle of converted ones, can say with `part_running(name)` which of them runs from there on in the call. If the call is stopped or fails, the log and the report name that part, and the one that took the most of the call's time if that's another.
+
 ## Memory
 
 `plugin-heap-mb` in `calcite.properties` (256 MiB by default, 1 to 1024) or a plugin's own `heap-mb` caps its memory. While `plugin-heap-mb` is 256, a plugin with [`hold_tick`](#plugins-that-may-be-slow) and no `heap-mb` of its own has 512.

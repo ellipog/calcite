@@ -94,6 +94,8 @@ En budget räknar processortiden som pluginens tråd lägger på anropet, värdf
 - **Native.** Kod som byggts med `--plugin` räknar bränsle vid loopars bakåthopp och funktioners ingångar, 1 000 000 för varje millisekund budget, och ett anrop som får slut stoppas där det är. Ett anrop som överskrider sin budget utan att få slut, som ett som lägger sin tid i värden eller sover, stoppas vid nästa värdfunktion det anropar, eller körs till sitt slut om det inte anropar någon, och räknas som ett fel i båda fallen.
 - **WebAssembly.** Bränslet räknar instruktioner, 2 000 000 för varje millisekund budget, så en skenande loop stoppas vid samma instruktion på varje maskin. Motorn kontrollerar också tiden varje millisekund och stoppar ett anrop ungefär 1 ms efter att det passerat hela sin budget eller sin gräns i verklig tid (16 ms på Windows). Ett anrop som slutar över det som dess tick hade kvar kraschar när det returnerar.
 
+En plugin som består av flera, till exempel ett paket med konverterade plugins, kan med `part_running(name)` säga vilken av dem som körs från den punkten i anropet. Om anropet stoppas eller misslyckas anger loggen och rapporten den delen, och den som tog mest av anropets tid om det är en annan.
+
 ## Minne {#memory}
 
 `plugin-heap-mb` i `calcite.properties` (256 MiB som standard, 1 till 1024) eller en plugins egen `heap-mb` begränsar dess minne. Så länge `plugin-heap-mb` är 256 har en plugin med `hold_tick` och utan egen `heap-mb` 512.

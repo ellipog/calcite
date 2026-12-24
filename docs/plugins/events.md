@@ -799,7 +799,7 @@ A plugin granted `whole_world` reaches every world's blocks and entities, and pl
 
 `"block_act"` and `"block_crack"` run on the tick budget in the block's region. `"block_can_build"` fires each time somebody tries to place a block, before `"block_place"`, and with `allowed` a handler can let it go where the server says it doesn't fit, or the other way round. `"block_crack"` comes several times while a block is mined, so do little in it. `"spawn_change"` runs in the global instance once the point has moved.
 
-`"world_load"` and `"world_unload"` run in the global instance on the server's tick budget, once the call that opened or closed the world is over, also for the plugin that did it. They fire for worlds that plugins open and close while the server runs, not for the server's own as it starts and stops. For a world that's closed again before `"world_load"` could fire, neither fires. In `"world_unload"` the world is gone, so go by `name`: `world` only tells which handle it had.
+`"world_load"` and `"world_unload"` run in the global instance on the server's tick budget, once the call that opened or closed the world is over, also for the plugin that did it. They fire for worlds that plugins open and close while the server runs, not for the server's own as it starts and stops. For a world that's closed again before `"world_load"` could fire, neither fires. In `"world_unload"` the world is gone, so go by `name`: `world_name` still answers for `world`, and nothing else does.
 
 `/weather` changes shared weather and reports the Overworld. Cancelling it fails the command without a success message, and `execute store success` stores `0`. If a handler changes a timed clear to rain or thunder, the new weather uses the requested duration.
 
