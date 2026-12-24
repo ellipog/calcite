@@ -11,7 +11,7 @@ import jrt.jobs.{run_due}
 import jrt.mysql
 import jrt.mysql_asks as asks
 import jrt.mysql_facts as facts
-import jrt.mysql_parts.{changes_too, first_word, keys_given, quoted, split}
+import jrt.mysql_parts.{changes_too, first_word, joined_rows, keys_given, quoted, split}
 import jrt.mysql_rows as rows
 import jrt.mysql_updates as updates
 import jrt.mysql_talk.{BLOB, DATE, DATE_TIME, DECIMAL, DOUBLE, LONG, LONG_LONG, Outcome, TIME, TIMESTAMP as STAMP, TINY, VAR_STRING, YEAR}
@@ -153,6 +153,7 @@ fn coming_back(vm: mut Vm, w: Ref) {
 
 // What the settings have the server told before the plugin's first question.
 fn setting_up(vm: mut Vm, w: Ref) {
+    rows_as_one(mut vm, w)
     let mode = "SET sql_mode=IF(FIND_IN_SET('STRICT_TRANS_TABLES', @@sql_mode), @@sql_mode, CONCAT_WS(',', NULLIF(@@sql_mode, ''), 'STRICT_TRANS_TABLES'))"
     let asks_zone = "SELECT @@system_time_zone, @@time_zone"
     let bad_zone = "SQLNonTransientConnectionException: The server time zone value 'CEST' is unrecognized or represents more than one time zone. You must configure either the server or JDBC driver (via the 'connectionTimeZone' configuration property) to use a more specific time zone value if you want to utilize time zone support. 01S00 0"
@@ -193,6 +194,29 @@ fn setting_up(vm: mut Vm, w: Ref) {
             is(text_of(mut vm, p)!, "com.mysql.cj.jdbc.ClientPreparedStatement: '1970-01-01 09:00:00'", "in the server's zone")
         }
     }
+}
+
+// A batch of rows with `rewriteBatchedStatements`.
+fn rows_as_one(vm: mut Vm, w: Ref) {
+    let c = connect(mut vm, w, "jdbc:mysql://loud/homes?rewriteBatchedStatements=true&jdbcCompliantTruncation=false", "me", "secret")!
+    let from = heard()
+    for (sql, wanted) in [("insert into batch values (?)", "[-2, -2, -2]"), ("insert into batch (n) values (?) on duplicate key update n = values(n)", "[-3, -3, -3]"), ("insert into batch select ?", "[1, 1, 1]")] {
+        let text = t(mut vm, sql)
+        let p = mysql.prepare(mut vm, c, text)!
+        for i in 0..3 {
+            asks.set_int(mut vm, p, 1, i)!
+            asks.add_prepared(mut vm, p)!
+        }
+        let counts = match asks.run_batch(mut vm, p) {
+            ok(all) => all,
+            err(e) => {
+                let thrown = vm.caught(e)
+                get_counts(mut vm, thrown)!
+            },
+        }
+        is(numbers(vm, counts), wanted, sql)
+    }
+    is(heard_since(from), "  hears insert into batch values (0), (1), (2)\n  hears insert into batch (n) values (0), (1), (2) on duplicate key update n = values(n)\n  hears insert into batch select 0\n  hears insert into batch select 1\n  hears insert into batch select 2", "rows in one statement")
 }
 
 fn heard() -> usize {
@@ -431,6 +455,7 @@ fn texts() {
     is(quoted("it's \\ a\nline\u{0}", false), "'it''s \\\\ a\\nline\\0'", "a text")
     is(quoted("it's \\", true), "'it''s \\'", "a text where a backslash is only itself")
     is(first_word("  /* hi */ -- there\n (select 1)"), "SELECT", "the first word")
+    joining()
     let several = String("&Records: 3  Duplicates: 0  Warnings: 0")
     is("{keys_given(Outcome { count: 1, id: 7 }, false)}", "1", "one row's ID")
     is("{keys_given(Outcome { count: 3, id: 7, info: several.copy() }, false)}", "3", "the IDs of several rows")
@@ -440,6 +465,36 @@ fn texts() {
     is("{keys_given(Outcome { count: 3, id: 7, info: several.copy() }, true)}", "1", "the ID of rows that may be changed")
     is("{keys_given(Outcome { count: 3, id: 0, info: several.copy() }, false)}", "0", "no IDs")
     is("{changes_too("insert into a values (1) ON DUPLICATE KEY UPDATE b = 1")} {changes_too("select 'on duplicate key'")}", "true false", "what changes rows that are there")
+}
+
+fn joining() {
+    for (sql, want) in [
+        ("INSERT INTO `values` (a, value) VALUES (?, 'x), (');", "INSERT INTO `values` (a, value) VALUES (1, 'x), ('), (2, 'x), (')"),
+        ("replace into a.b value (?, now()) , (3, ?)", "replace into a.b value (1, now()) , (3, 1), (2, now()) , (3, 2)"),
+        ("replace into a.b value (?, now()) , (3, 4)", "replace into a.b value (1, now()) , (3, 4), (2, now()) , (3, 4)"),
+        ("insert into a values (?) as new on duplicate key update b = new.b", "insert into a values (1), (2) as new on duplicate key update b = new.b"),
+        ("insert into a values (?) on duplicate key update id = last_insert_id(id)", ""),
+        ("insert into a values (?) on duplicate key update b = ?", ""),
+        ("insert into a values (?) returning id", ""),
+        ("insert into value (?) values (1)", ""),
+        ("insert into a set b = ?", ""),
+        ("update a set b = ? where c in (values (1))", ""),
+    ] {
+        let pieces = split(String(sql), false)
+        let all: List<String> = ["1", "2"].to_list().map(|n| pieces.join(n))
+        let got = match joined_rows(pieces, all, false) {
+            some(joined) => joined[0].0.copy(),
+            none => String(),
+        }
+        is(got, want, sql)
+    }
+    // No statement gets much longer than a server takes.
+    let long = "x".repeat(400000)
+    let pieces = split("insert into a values (?)", false)
+    let all: List<String> = ["1", "2", "3", "4", "5"].to_list().map(|n| pieces.join("'{long}{n}'"))
+    let joined = joined_rows(pieces, all, false)!
+    is("{joined.map(|r| r.1)}", "[2, 2, 1]", "how many rows each has")
+    assert(joined[2].0.ends_with("5')"))
 }
 
 // The plugin's thread. Each step has at most one question to the server, and is done again after a wait.
@@ -1199,6 +1254,8 @@ fn asked(l: mut FakeSocket, body: List<u8>) {
                 } else if text.starts_with("insert into homes (") {
                     tell("  the server hears {text}")
                     out = done(1, 1, 9, 2)
+                } else if text.contains("on duplicate key update n") {
+                    out = failed(1, 1062, "23000", "Duplicate entry")
                 } else if text.starts_with("insert into batch") {
                     out = done(1, 1, 0, 2)
                 } else if text.contains("INFORMATION_SCHEMA.TABLES") {
