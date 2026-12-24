@@ -261,6 +261,7 @@ Og for en verden, med `world_act`:
 | `get_ray` | Den første blokken en linje treffer: `at`, `block` og `face`. | `from`, `to`, `solid`, 1 for bare det som hindrer bevegelse, og `fluids`, 1 for kilder og 2 for alle. |
 | `get_near` | `entities`, handlene til det som er i en boks, og `boxes`, seks doubler for hver. | `box`, seks doubler. |
 | `get_loot` | Typen til en loot table, `type`, og med `roll` 1 gjenstandene den gir, `items`. Ingenting legges noe sted. Med `filled`, en byte for hver plass i en beholder og 1 for en full, også plassene gjenstandene skal i, `slots`. | `table`. For et kast også `at`, tre doubler, og det tabellen trenger av `luck`, `tool`, `damage`, en skadetype, `block`, en blokktilstand, `block_data`, `explosion_radius` og handlene `this`, `attacker`, `direct`, `player`, `interacting` og `target`. `random` er tilstanden til en `java.util.Random` å trekke fra, og kommer tilbake slik kastet etterlot den. |
+| `get_burn` | Hvor mange `ticks` en gjenstand brenner som brensel, 0 for en som ikke brenner. En masovn eller en røykovn bruker den opp raskere. | `item`, gjenstanden. |
 | `get_saved` | De lagrede dataene til en spiller, `data`, tallet i en statistikk, `count`, eller når spilleren først kom, sist logget inn og sist ble sett. Spilleren trenger ikke å være logget inn. | `uuid`, og `kind` og `value`, eller `times`. |
 
 ## Egendefinerte entitetstyper {#custom-entity-types}

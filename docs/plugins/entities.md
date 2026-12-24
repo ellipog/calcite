@@ -261,6 +261,7 @@ And of a world, with `world_act`:
 | `get_ray` | The block a line meets first: `at`, `block` and `face`. | `from`, `to`, `solid`, 1 for only what's in the way of moving, and `fluids`, 1 for sources and 2 for any. |
 | `get_near` | `entities`, the handles of what's in a box, and `boxes`, six doubles for each. | `box`, six doubles. |
 | `get_loot` | The `type` of a loot table, and with `roll` 1 the `items` it gives. Nothing is put anywhere. With `filled`, a byte for each slot of a container and 1 for a full one, also the `slots` the items go in. | `table`. For a roll also `at`, three doubles, and what the table needs of `luck`, `tool`, `damage`, a damage type, `block`, a block state, `block_data`, `explosion_radius`, and the handles `this`, `attacker`, `direct`, `player`, `interacting` and `target`. `random` is a `java.util.Random`'s state to draw from, and comes back as the roll left it. |
+| `get_burn` | How many `ticks` an item burns as a fuel, 0 for one that doesn't. A blast furnace or a smoker uses it up faster. | `item`, the item stack. |
 | `get_saved` | A player's saved `data`, a statistic's `count`, or when they first came, last logged in and were last seen. They needn't be online. | `uuid`, and `kind` and `value`, or `times`. |
 
 ## Custom entity types

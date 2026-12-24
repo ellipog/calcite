@@ -449,7 +449,7 @@ int32_t calcite_v1_entity_act(uint64_t ctx, uint64_t entity, const uint8_t* act_
 
 ## world_act
 
-立即在世界中做某件事，就像 `entity_act` 对实体那样：`explode`，以及只查看的 `get_ray`、`get_near`、`get_loot` 和 `get_saved`。各自需要什么见实体指南。
+立即在世界中做某件事，就像 `entity_act` 对实体那样：`explode`，以及只查看的 `get_ray`、`get_near`、`get_loot`、`get_burn` 和 `get_saved`。各自需要什么见实体指南。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |

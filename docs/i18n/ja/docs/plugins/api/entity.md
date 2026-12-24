@@ -449,7 +449,7 @@ int32_t calcite_v1_entity_act(uint64_t ctx, uint64_t entity, const uint8_t* act_
 
 ## world_act
 
-`entity_act` がエンティティに対して行うように、ワールドでの操作をその場で行います。`explode` と、見るだけの `get_ray`、`get_near`、`get_loot`、`get_saved` があります。それぞれに必要なものはエンティティのガイドにあります。
+`entity_act` がエンティティに対して行うように、ワールドでの操作をその場で行います。`explode` と、見るだけの `get_ray`、`get_near`、`get_loot`、`get_burn`、`get_saved` があります。それぞれに必要なものはエンティティのガイドにあります。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
