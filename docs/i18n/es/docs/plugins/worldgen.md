@@ -65,7 +65,7 @@ Un proveedor se ejecuta en copias del plugin, que no saben nada de lo que el plu
 
 `"terrain_wanted"` avisa de que hay chunks esperando. Se ejecuta en el hilo del servidor y detiene el tick, así que genera unos pocos y vuelve: el servidor pregunta de nuevo enseguida mientras esperen más. `without` indica lo que vanilla deja de generar: 1 para el ruido, 2 para la superficie, 4 para las cuevas, 8 para las features y aquello de lo que se construyen las estructuras, y 16 para los mobs con los que viene un chunk.
 
-`chunk_load` no puede esperar un chunk que espera al mismo plugin, y devuelve 0. Genera lo que espera y vuelve a cargarlo.
+`chunk_load` no puede esperar un chunk que espera al mismo plugin, y devuelve 0. Genera lo que espera y vuelve a cargarlo. Generarlo también cuenta como espera, sin contar para los presupuestos del plugin, aunque un solo chunk no puede tardar más de lo que puede tardar una llamada. Un tick espera 15 segundos en total. Antes del primer tick del servidor ese límite no se aplica.
 
 Solo los plugins WASM pueden hacerlo, y los nativos reciben `unsupported`. Ni `made` ni `without` se guardan, así que dalos cada vez que se abra el mundo.
 
