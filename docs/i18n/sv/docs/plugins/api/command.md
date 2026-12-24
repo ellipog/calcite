@@ -132,3 +132,41 @@ int32_t calcite_v1_command_names(uint64_t ctx, uint8_t* out_ptr, size_t out_cap)
 ```
 
 Resultat: `bytes`. En NBT-lista med strängar, utan `/`.
+
+## command_run_now
+
+Kör ett kommando som konsolen, en entitet eller ett kommandoblock innan funktionen returnerar, efter allt anropet har gjort hittills, så att nästa anrop läser vad som kom av det. Det står kvar även om anropet misslyckas efteråt. `command_preprocess` utlöses inte. Kan det inte köras än läggs det i kö som `command_run_console` gör, och `later` säger varför: `heard`, en plugin lyssnar på något som kommandot kan utlösa, och servern anropar ingen plugin medan en annans anrop pågår; `packets`, en plugin fångar upp det klienterna skickas; `busy`, servern är mitt i något; `plugin`, kommandot är en annan plugins; eller `native`, den som anropar är en native plugin.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 322 | 1.21 | server | `console` | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_command_run_now(uint64_t ctx, const uint8_t* from_ptr, size_t from_len, const uint8_t* line_ptr, size_t line_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `from` | `bytes` | Vem som kör det, en NBT-compound. Tom är konsolen. `entity`, ett handtag, är en entitet, och en gruvvagn med kommandoblock kör det som en sådan. `block`, en position, och `world`, ett handtag, är ett kommandoblock. `at`, tre doubler, `yaw`, `pitch`, `world` och `level`, 0 till 4, ändrar var konsolen eller en entitet kör det och vad den får göra. Med `hears` 1 kommer det kommandot säger tillbaka i `said`, och ingen annan får det. |
+| `line` | `str` | Kommandot, utan `/`. |
+
+Resultat: `bytes`. En NBT-compound. `later` om det ligger i kö. Annars `known`, om det är ett kommando de har, `success` och `result`, vad som kom av det, och med `hears` även `said`, en lista med textkomponenter.
+
+## player_run_command_now
+
+Kör ett kommando som en spelare, med det spelaren får göra, innan funktionen returnerar, som `command_run_now` gör för konsolen. Kan det inte köras än läggs det i kö som `player_run_command` gör, och `later` säger varför.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 323 | 1.21 | server | `player_admin` | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_player_run_command_now(uint64_t ctx, uint64_t player, const uint8_t* line_ptr, size_t line_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spelaren. |
+| `line` | `str` | Kommandot, utan `/`. |
+
+Resultat: `bytes`. Som för `command_run_now`, utan `said`.

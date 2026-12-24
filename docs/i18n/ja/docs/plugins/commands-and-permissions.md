@@ -182,6 +182,8 @@ impl Part for KitCommand {
 | `command_remove(command)` | プラグインが登録したコマンドを取り消します。グローバルインスタンス。 | 持っていないコマンドなら `stale_handle`。 |
 | `command_names()` | サーバー自身のものとプラグインのもの、すべてのコマンドの名前を文字列の NBT リストで返します。プラグインのコマンドは `<名前空間>:<名前>` の形でも含まれます。リージョン、グローバルインスタンス、net。 | ロード中は `wrong_phase`。 |
 | `player_run_command(player, line)` | `/` なしのコマンドをキューに入れ、バリアでプレイヤーとして実行します。本人が入力したのと同じですが、`"command_preprocess"` は発生しません。同じ呼び出しで取り消しても、求めた時点の権限で実行されます。リージョンまたはグローバルインスタンス。`player_admin` が必要です。 | 空の行や改行を含む行は `bad_argument`。いなくなったプレイヤーは `stale_handle`。 |
+| `command_run_now(from, line)` | コンソール、エンティティ、またはコマンドブロックとしてコマンドを実行し、終わってから結果を返します。コマンドが起こすことをプラグインが待ち受けているときなど、できない場合は上と同じようにキューに入り、答えの `later` に理由が入ります。サーバースコープでのみ使えます。 |
+| `player_run_command_now(player, line)` | プレイヤーとして同じことをします。 |
 | `permission_register(node, granted_to)` | ノードをその `PermissionDefault` とともに登録します。再度登録すると既定値が変わります。`@permission` がこれを呼び出します。グローバルインスタンスで、読み込みフェーズのみ。 | 無効なノード、または 5 を超える既定値は `bad_argument`。ほかのプラグインが登録したノードは `conflict`。読み込み後は `wrong_phase`。 |
 | `permission_register_namespace(prefix, granted_to)` | `prefix` の配下にあるすべてのノードの既定値を設定します。`homes.warp` の配下の `homes.warp.spawn` のように、後で初めて使われるノードも含みます。接頭辞そのものは対象になりません。プラグインがアンロードされるまで有効です。グローバルインスタンスで、読み込みフェーズのみ。 | プラグイン ID でもその配下でもない接頭辞、126 バイトを超える接頭辞、または 5 を超える既定値は `bad_argument`。読み込み後は `wrong_phase`。 |
 | `permission_check(player, node)` | プレイヤーがノードを持つかどうか：持つなら 1、持たないなら 0。パーミッションプロバイダーが取得されていればそれに問い合わせ、なければ既定値とプレイヤーの OP レベルで判断します。リージョン、グローバルインスタンス、net。 | プレイヤーのものでないハンドルは `bad_handle`。サーバーが知らないプレイヤーは `stale_handle`。パーミッションプロバイダー自身のチェック内では `denied`。 |

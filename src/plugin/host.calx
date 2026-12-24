@@ -949,6 +949,43 @@ pub struct LiveAct {
     pub earlier: List<PlayerChange> = []
 }
 
+/// What a call in the server scope did that the server does as it ends, for a command it runs before that,
+/// which goes after it (D2905): each change to a player with the slot of the plugin whose it is.
+pub struct Staged {
+    pub players: List<(usize, PlayerChange)> = []
+    pub inventory: List<InventoryChange> = []
+    pub menus: List<MenuOp> = []
+    pub recipes: List<RecipeOp> = []
+    pub blocks: List<BlockWrite> = []
+    pub entity_orders: List<EntityOrder> = []
+}
+
+/// A command a plugin's call runs before the call goes on (D2905).
+pub struct LiveCommand {
+    pub plugin: String
+    /// Its slot in the load order.
+    pub owner: usize
+    /// The player who runs it, by their handle, 0 for whoever `from` says, as `command_run_now` has it.
+    pub player: u64 = 0
+    pub from: JavaHashMap<String, Tag> = JavaHashMap<String, Tag>()
+    pub line: String
+    /// What the plugin says of the player's permissions now, and whether it made them an operator.
+    pub given: Map<String, bool> = Map<String, bool>()
+    pub as_operator: bool = false
+    /// The event the call is for, if it's for one.
+    pub event: u32? = none
+    pub staged: Staged = Staged()
+}
+
+/// What became of it.
+pub enum LiveRun {
+    /// It has run, with what there's to say of it.
+    Ran(Tag)
+    /// Nothing's done, and it has to wait: why, as `command_run_now` says it.
+    Waits(String)
+    Refused(i32)
+}
+
 /// The world as it is while a call in the server scope runs (CAL-2835), for what Bukkit's code does at
 /// once and reads back in the next line. `read` changes nothing and works whenever what it's about is in
 /// its place. `act` changes things there and then, where no step of the server's is half done, after
@@ -959,6 +996,12 @@ pub interface LentLive {
     fn act(self, act: LiveAct, orders: List<EntityOrder>, draws: mut EntityDraws?) -> LiveAnswer
     fn everyone(self, dim: usize) -> List<u64>
     fn players(self) -> Shared<List<OnlinePlayer>>
+    /// Runs a command, after all that its call and the ones before it did, or says why it has to wait (D2905).
+    fn command(self, ask: LiveCommand, draws: mut EntityDraws?) -> LiveRun {
+        _ = ask
+        _ = draws
+        return LiveRun.Waits("busy")
+    }
 }
 
 pub enum EntityNbtRead {
@@ -1894,6 +1937,31 @@ pub struct Effects {
     pub edits_ended: List<(u64, i64)> = []
 }
 
+impl Effects {
+    // What of it goes before a command the call runs now, none where something else waits that can't.
+    fn before_command(self, slot: usize) -> Staged? {
+        let held = not self.world_changes.is_empty() or not self.ban_changes.is_empty() or not self.world_opens.is_empty() or
+            not self.world_unloads.is_empty() or not self.world_lifecycle.is_empty() or self.grant != none or not self.container_slots.is_empty() or
+            not self.virtual_inventories.is_empty() or not self.posts.is_empty() or not self.mines.is_empty() or not self.batch_mines.is_empty() or
+            not self.restores.is_empty() or not self.edits.is_empty() or not self.edits_ended.is_empty() or self.load != none
+        if held { return none }
+        return some(Staged { players: ordered_players(self, slot), inventory: self.inventory.copy(), menus: self.menus.copy(), recipes: self.recipes.copy(), blocks: self.blocks.copy(), entity_orders: self.entity_orders.copy() })
+    }
+
+    // The command has run, and those before it.
+    fn went_before(mut self) {
+        self.players.clear()
+        self.service_players.clear()
+        self.inventory.clear()
+        self.menus.clear()
+        self.recipes.clear()
+        self.blocks.clear()
+        self.placed = Placed {}
+        self.placed_to = 0
+        self.entity_orders.clear()
+    }
+}
+
 fn checked_drops(tag: Tag, bindings: Bindings, event: u32) -> Tag ! i32 {
     let Tag.List(items) = tag else fail STATUS_BAD_ARGUMENT
     if items.is_empty() { return Tag.List([]) }
@@ -2442,6 +2510,9 @@ pub struct Bindings {
     pub in_level: bool = false
     /// The world as it is, for a call in the server scope (CAL-2835).
     pub live: dyn LentLive? = none
+    /// Whether the server makes the call where it can run a command before the call goes on: with every
+    /// player in place, and where it does what the call did to them as soon as it's over (D2905).
+    pub open: bool = false
     /// The address of the loader's own service clock, 0 for none, as on a set clock: what the time
     /// of data folder calls is kept off, for a call no other service clock times and for the end of
     /// the tick (CAL-2839).
@@ -4790,6 +4861,92 @@ impl CoreHost {
         if status != STATUS_OK or act == "settle" { return status }
         if entity.raw == 0 { return self.queue_world_act(dim, act, with, size, waits) }
         return self.queue_entity(entity, EntityAction.Act(act.copy(), with.copy()), true, size, waits)
+    }
+
+    // Runs `line` before the call goes on, as the player `player` or as `from` says (D2905), after what the
+    // call did so far. Where it can't, it's queued as the two above queue one, and the answer says why.
+    fn run_now(mut self, ctx: CtxToken, player: AbiHandle?, from: JavaHashMap<String, Tag>, line: String, out: mut List<u8>) -> i32 {
+        out.clear()
+        let (at, token) = self.services() else return STATUS_UNSUPPORTED
+        if not valid_console_line(line) { return STATUS_BAD_ARGUMENT }
+        var why = String("native")
+        if let live = self.live() {
+            var s = unsafe { state_at(self.state) }
+            if not s.value.reserve(line.len()) { return exhausted(s) }
+            var ask = LiveCommand { plugin: s.value.id.copy(), owner: 0, line: line.copy(), from: from.copy() }
+            var draws: EntityDraws? = none
+            if let b = s.value.bindings {
+                ask.owner = usize(b.plugin)
+                draws = b.draws
+                ask.event = if let e = b.event { some(e.event) } else { none }
+            }
+            var goes = true
+            if s.value.effects != 0 {
+                let e = s.value.changes()
+                match e.value.before_command(ask.owner) {
+                    some(staged) => ask.staged = staged,
+                    none => goes = false,
+                }
+                unsafe { _ = e.into_ptr() }
+            }
+            unsafe { _ = s.into_ptr() }
+            if let p = player {
+                ask.player = p.raw
+                let h = unsafe { services_at(at) }
+                ask.given = h.value.given_now(token, p)
+                unsafe { _ = h.into_ptr() }
+                if let seen = self.lookup(p) { ask.as_operator = made_operator(ask.staged.players.map(|c| c.1.copy()), Uuid { most: seen.info.uuid_most, least: seen.info.uuid_least }) }
+            }
+            let answer = if goes { live.command(ask, mut draws) } else { LiveRun.Waits("busy") }
+            match answer {
+                LiveRun.Ran(said) => {
+                    // The call goes on with everything as it is now, and none of it waits any more.
+                    let now = live.players()
+                    var after = unsafe { state_at(self.state) }
+                    if let current = mut after.value.bindings {
+                        current.draws = draws
+                        current.online = some(now.copy())
+                        current.waiting_players = none
+                        current.ordered = none
+                        current.placed = none
+                        current.menu_ops = none
+                        current.recipe_ops = none
+                    }
+                    after.value.bags.clear()
+                    var e = after.value.changes()
+                    e.value.went_before()
+                    if e.value.draws != none { e.value.draws = draws }
+                    e.value.players_now = some(now)
+                    unsafe {
+                        _ = e.into_ptr()
+                        _ = after.into_ptr()
+                    }
+                    return live_answer(LiveAnswer.Done(said), mut out)
+                },
+                LiveRun.Refused(status) => return status,
+                LiveRun.Waits(reason) => why = reason,
+            }
+        } else {
+            // A native plugin's waits always, as its acts do.
+            let s = unsafe { state_at(self.state) }
+            let is_let = if let b = s.value.bindings { s.value.native and b.whole and b.subject == none and not b.serving and b.mob == none } else { false }
+            unsafe { _ = s.into_ptr() }
+            if not is_let { return STATUS_WRONG_PHASE }
+        }
+        var status = STATUS_OK
+        if let p = player {
+            status = self.player_run_command(ctx, p, line)
+        } else if from.is_empty() {
+            status = self.command_run_console(ctx, line)
+        } else {
+            var h = unsafe { services_at(at) }
+            status = h.value.run_as_asked(token, from, line)
+            unsafe { _ = h.into_ptr() }
+        }
+        if status != STATUS_OK { return status }
+        var said = JavaHashMap<String, Tag>()
+        said.insert(String("later"), Tag.Str(why))
+        return live_answer(LiveAnswer.Done(Tag.Compound(said)), mut out)
     }
 
     // The same for something that's about a world and no entity.
@@ -10998,6 +11155,18 @@ impl HostV1 for CoreHost {
         let status = h.value.player_set_permissions(token, player, nodes)
         unsafe { _ = h.into_ptr() }
         return status
+    }
+
+    fn command_run_now(mut self, ctx: CtxToken, from: List<u8>, line: String, out: mut List<u8>) -> i32 {
+        if from.len() > MAX_PAYLOAD { return STATUS_BUDGET_EXCEEDED }
+        let given = if from.is_empty() { JavaHashMap<String, Tag>() } else { match generation_nbt(from) { ok(v) => v, err(e) => return e } }
+        return self.run_now(ctx, none, given, line, mut out)
+    }
+
+    fn player_run_command_now(mut self, ctx: CtxToken, player: AbiHandle, line: String, out: mut List<u8>) -> i32 {
+        if not player.is(HANDLE_PLAYER) { return STATUS_BAD_HANDLE }
+        if self.lookup(player) == none { return STATUS_STALE_HANDLE }
+        return self.run_now(ctx, some(player), JavaHashMap<String, Tag>(), line, mut out)
     }
 
     fn command_run_console(mut self, ctx: CtxToken, line: String) -> i32 {

@@ -44,7 +44,7 @@ import plugin.carry.{Carried, rebase}
 import plugin.virtual.{Spec, VirtualOp}
 import plugin.abi_v1.{STATUS_PENDING}
 import plugin.abi_v1.{EVENT_HOT_RESTART_ADOPT, EVENT_PLAYER_JOIN, EVENT_PLAYER_KICK, EVENT_PLAYER_QUIT, EVENT_PLAYER_TRANSFER, EVENT_TAB_COMPLETE}
-import plugin.service_host.{Broadcast, Departures, LiveInputs, ServerFacts, ServiceHost, ServiceUndo, Snapshot, TypedLine}
+import plugin.service_host.{AskedLine, Broadcast, Departures, LiveInputs, ServerFacts, ServiceHost, ServiceUndo, Snapshot, TypedLine}
 import plugin.services.{Delivery, Finder, Firing, Follows, MAX_RETAINED, MAX_RETAINED_BYTES, Message, Place, PostSnapshot, Scheduled, Scheduler, SchedulerSnapshot, Target, loading_chunk}
 import plugin.callbacks.{answer_ok}
 import plugin.stats.{FAULT_BUDGET, FAULT_NONE, FAULT_OTHER, PluginRow, PluginStats, PluginTick, SLOT_BY_KIND, SLOT_CALLBACK, SLOT_COMMAND, SLOT_LOAD, SLOT_MOB_ACT, SLOT_MOB_SENSE, SLOT_PERMISSIONS, SLOT_POST_LISTEN, SLOT_SERVICE, SLOT_UNLOAD, SLOT_WORLDGEN, slot_of}
@@ -55,7 +55,7 @@ import server.saving.{Save, Saving}
 import java.uuid.{Uuid}
 import plugin.bundle.{Artifact, ExtractError, Kind, ReadError, discover, extract_entry, extract_tree, id_from_file, native_ext, target as native_target, wasm_bytes}
 import plugin.resource_assets.{Assets, Pack as AssetPack, snapshot as snapshot_assets}
-import plugin.host.{AuthCompletion, PermissionSubject, StorageClaim, VirtualInventoryOpen, VirtualMenuOp, services_at}
+import plugin.host.{AuthCompletion, PermissionSubject, Staged, StorageClaim, VirtualInventoryOpen, VirtualMenuOp, services_at}
 import plugin.host.{AheadCall, AheadRun, BlockWrite, Effects, EntityOrder, MAX_SERVICE_BYTES, MobCall, Post, Routed, ServiceRouter, TerrainRequest, TerrainTicket, WorldgenCall, WorldgenContinuation}
 import plugin.abi_v1.{CALL_KIND_SERVICE, CAP_MESSAGING, FEATURE_SERVICES, FEATURE_VIRTUAL, STATUS_DENIED, STATUS_SERVICE_FAILED, STATUS_STALE_CONTEXT}
 import plugin.abi_v1.{CALL_KIND_SERVICE_UNDO, CAP_MODERATION, PROVIDER_MOB_AI}
@@ -3901,6 +3901,10 @@ pub struct PluginHost {
     plugin_subs: Shared<Map<u32, List<(usize, u32)>>> = Shared(Map<u32, List<(usize, u32)>>())
     /// The built-in events an enabled plugin subscribes to (D2315).
     pub hooks: ActiveHooks = ActiveHooks()
+    /// Whether a call waits for a command it runs, and the events that would have been told meanwhile, which
+    /// is a mistake of the server's: a command that sets off one a plugin listens to waits (D2905).
+    pub runs_command: bool = false
+    pub unheard: List<u32> = []
     pub bindings: Bindings
     // The server's language, for the services' `text_plain`, once it's read.
     language: Language? = none
@@ -5940,6 +5944,8 @@ impl PluginHost {
         // While one plugin's call loads a chunk, what the chunk sets off calls none: what they'd do
         // would be made under that call's hands, and it's vanilla's rules till it returns (CAL-2839).
         if self.calling or i >= self.plugins.len() or not self.calls_run(i) {
+            // An event a command would have told it of, which was to wait then (D2905).
+            if self.calling and self.runs_command and kind == CALL_KIND_EVENT and i < self.plugins.len() { self.unheard.push(u32.wrap(subject)) }
             return Outcome { status: none, fault: none, micros: 0 }
         }
         // A plugin granted `whole_world` has these calls in the server scope, whichever region or
@@ -8758,7 +8764,34 @@ impl PluginHost {
     /// Whether plugins asked for commands that haven't run yet.
     pub fn commands_waiting(self) -> bool {
         let s = self.services else return false
-        return not s.value.console.is_empty() or not s.value.typed.is_empty()
+        return not s.value.console.is_empty() or not s.value.typed.is_empty() or not s.value.asked.is_empty()
+    }
+
+    /// The commands plugins asked to run as entities and command blocks since.
+    pub fn take_asked_commands(mut self) -> List<AskedLine> {
+        let s = mut self.services else return []
+        if s.value.asked.is_empty() { return [] }
+        let commands = s.value.asked.copy()
+        s.value.asked.clear()
+        return commands
+    }
+
+    /// Takes on what a call did before a command it runs now, behind what the calls before it did, for the
+    /// server to do first (D2905), as `call` does with all of a call as it ends.
+    pub fn stage(mut self, plugin: String, before: Staged) {
+        let menus_before = self.menus_taken + u64(self.menu_ops.len())
+        self.menu_ops.extend(before.menus)
+        self.recipe_ops.extend(before.recipes)
+        for placed in before.blocks {
+            var owned = placed.copy()
+            owned.plugin = plugin.copy()
+            self.block_writes.push(owned)
+        }
+        for (of, change) in before.players {
+            self.player_changes.push((of, if let PlayerChange.Sent(upto) = change { PlayerChange.Sent(menus_before + upto) } else { change.copy() }))
+        }
+        if not before.inventory.is_empty() { self.take_inventory(before.inventory) }
+        self.entity_orders.extend(before.entity_orders)
     }
 
     /// The commands plugins asked to run as players since.

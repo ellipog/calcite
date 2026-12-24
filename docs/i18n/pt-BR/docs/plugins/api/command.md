@@ -132,3 +132,41 @@ int32_t calcite_v1_command_names(uint64_t ctx, uint8_t* out_ptr, size_t out_cap)
 ```
 
 Resultado: `bytes`. Uma lista NBT de strings, sem `/`.
+
+## command_run_now
+
+Executa um comando como o console, uma entidade ou um bloco de comando antes de retornar, depois de tudo o que a chamada fez até então, para que a próxima chamada leia o que resultou. Continua feito mesmo que a chamada falhe depois. `command_preprocess` não é disparado. Se ainda não puder ser executado, fica na fila como com `command_run_console`, e `later` diz por quê: `heard`, um plugin escuta algo que o comando pode provocar, e o servidor não chama nenhum plugin enquanto a chamada de outro está em andamento; `packets`, um plugin intercepta o que é enviado aos clientes; `busy`, o servidor está no meio de algo; `plugin`, é o comando de outro plugin; ou `native`, quem chama é um plugin nativo.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 322 | 1.21 | server | `console` | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_command_run_now(uint64_t ctx, const uint8_t* from_ptr, size_t from_len, const uint8_t* line_ptr, size_t line_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `from` | `bytes` | Quem o executa, um compound NBT. Vazio é o console. `entity`, um identificador, é uma entidade, e um carrinho com bloco de comando o executa como tal. `block`, uma posição, e `world`, um identificador, são um bloco de comando. `at`, três doubles, `yaw`, `pitch`, `world` e `level`, de 0 a 4, mudam onde o console ou uma entidade o executa e o que pode fazer. Com `hears` 1, o que ele diz volta em `said` e ninguém mais recebe. |
+| `line` | `str` | O comando, sem a `/`. |
+
+Resultado: `bytes`. Um compound NBT. `later` se ficou na fila. Senão, `known`, se é um comando que ele tem, `success` e `result`, o que resultou, e com `hears` também `said`, uma lista de componentes de texto.
+
+## player_run_command_now
+
+Executa um comando como um jogador, com as permissões dele, antes de retornar, como `command_run_now` faz para o console. Se ainda não puder ser executado, fica na fila como com `player_run_command`, e `later` diz por quê.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 323 | 1.21 | server | `player_admin` | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_player_run_command_now(uint64_t ctx, uint64_t player, const uint8_t* line_ptr, size_t line_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | O jogador. |
+| `line` | `str` | O comando, sem a `/`. |
+
+Resultado: `bytes`. Como em `command_run_now`, sem `said`.
