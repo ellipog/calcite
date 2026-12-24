@@ -81,6 +81,22 @@ What a converted plugin gets that a running Paper 26.4.1 was recorded to do othe
 | `HttpClient.Builder` takes a proxy, an `Authenticator`, a `CookieHandler`, an `SSLContext`, `SSLParameters` and an address of its own to send from. | Each throws an `UnsupportedOperationException` that says what isn't done yet, and what works instead. `ProxySelector.getDefault()`, `NO_PROXY` and `SSLContext.getDefault()` are taken, as they ask for what a client does anyway. | The server's own client taking them, which sends every plugin's requests. |
 | `BodyPublishers.ofFile` and `ofInputStream` are read as the request is sent. | They're read as the publisher is made. | A request that waits for its body as well as for its answer. |
 
+## Ports that plugins open
+
+`docs/decisions/D2950.md` says why these are as they are.
+
+| On Paper | In a converted plugin | What the same would take |
+| --- | --- | --- |
+| A plugin listens on any port the system gives it. | So it does from port 1024 up, unless `listen` in `plugins/capabilities.toml` says which ones it may. A port below 1024 always has to be in that list. One it may not have throws a `BindException`, "Permission denied", and the server's log says what to write to allow it. | Nothing, it's meant. |
+| A plugin can open as many ports and connections as the system allows. | Four ports, and 128 open connections that came to them. More wait until one closes. | Higher limits in the server. |
+| What a client sends waits in the system until the plugin reads it. | It comes to the plugin at once. A connection that has sent 16 MiB the plugin hasn't read is closed, with a line in the log. | Pausing a single connection, which Calx's `std.net` can't do yet. |
+| A thread that waits for a connection, a request or more of its body goes on at once. | It goes on in the next tick, so an answer takes up to 50 ms longer. | Threads that go on between two ticks. |
+| A write waits until a slow client has taken most of what came before. | The same in a thread that writes straight to the socket or the response's stream, or copies a file or a stream to it. Through a `BufferedOutputStream` or another wrapper it doesn't wait, and the rest is kept in the plugin's memory. | Wrappers whose writes can wait. |
+| A client that has closed its half of a connection still gets its answer. | It doesn't: the connection counts as closed. Browsers, game clients and `curl` don't do that. | A half-closed connection in Calx's `std.net`. |
+| `ServerSocket` throws as soon as a port is taken. | The same, but while a plugin is reloaded or after a hot restart the server only opens the port once the new version has taken over. Then the first `accept` throws, and an `HttpServer` says so in the log. | Knowing sooner whether the port will be free. |
+| `HttpsServer` serves HTTPS. | `HttpsServer.create` throws an `IOException` that says so. A plain `HttpServer` works, and a proxy in front of it can have the certificate. | A plugin's certificate handed to the server, whose TLS then has it. |
+| The attributes of an `HttpExchange`, the exact texts of an `HttpServer`'s refusals and the order of its headers are Java's own. | They're as its documentation says, or as clients see them. Where that says nothing they haven't been held against Java. | A recording of Java's answers. |
+
 ## Arguments of commands
 
 | On Paper | In a converted plugin | What the same would take |

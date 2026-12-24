@@ -20,7 +20,7 @@ capabilities = ["files", "net_http"]
 
 Som standard (`require-trusted-plugins=false`) gis alle kjente rettigheter som står i `plugin.toml`, med mindre de står under `deny` i `plugins/capabilities.toml`. Når en plugin automatisk får utvidede rettigheter (utenfor de 9 grunnleggende, og uten eksplisitt godkjenning), skriver Calcite dem til oppstartsloggen.
 
-Sett `require-trusted-plugins=true` i `calcite.properties` for streng modus. I streng modus gis 9 av 31 rettigheter på forespørsel, mens de andre 22 må gis av operatøren i `plugins/capabilities.toml`. Der kan `deny` ta bort en rettighet.
+Sett `require-trusted-plugins=true` i `calcite.properties` for streng modus. I streng modus gis 9 av 32 rettigheter på forespørsel, mens de andre 23 må gis av operatøren i `plugins/capabilities.toml`. Der kan `deny` ta bort en rettighet.
 
 ```toml
 [plugins.notes]
@@ -28,9 +28,23 @@ grant = ["net_http"]
 deny = ["files"]
 ```
 
-I streng modus får en plugin med ID i `trusted-plugins` alle rettighetene den ber om, unntatt `session_op`, `action_audit`, `udp_listen`, `mine_from_origin`, `mining_observer`, `visibility_control`, `mine_as_player` og `protect_mining`, som fortsatt krever `grant`. Rettigheter fungerer ikke som en sandbox for native kode. [Referansen](../../../../../docs/plugins/api/README.md#capabilities) viser hvilke rettigheter som gis på forespørsel.
+I streng modus får en plugin med ID i `trusted-plugins` alle rettighetene den ber om, unntatt `session_op`, `action_audit`, `udp_listen`, `tcp_listen`, `mine_from_origin`, `mining_observer`, `visibility_control`, `mine_as_player` og `protect_mining`, som fortsatt krever `grant`. Rettigheter fungerer ikke som en sandbox for native kode. [Referansen](../../../../../docs/plugins/api/README.md#capabilities) viser hvilke rettigheter som gis på forespørsel.
 
 En plugin lastes inn selv om den ikke får alle rettighetene den ber om. Konsollen viser hvilke som mangler. `has_capability` returnerer false for dem, og funksjoner som trenger dem, returnerer `missing_capability`. Ved [omlasting](reloading.md) avvises en ny versjon hvis den ville fått andre rettigheter. Slike endringer krever omstart.
+
+### Hvilke porter en plugin kan åpne {#which-ports-a-plugin-may-open}
+
+En plugin med `tcp_listen` kan åpne TCP-porter fra 1024 og oppover, til en egen nettside eller et eget API. Konsollen viser hver port den åpner, på hvilken adresse, og om andre maskiner kan nå den. Med `listen` i `plugins/capabilities.toml` får pluginen bare åpne portene du oppgir:
+
+```toml
+[plugins.map]
+grant = ["tcp_listen"]
+listen = ["127.0.0.1:8100"]
+```
+
+Hver oppføring er en adresse og en port. `127.0.0.1:8100` lar bare programmer på samme maskin koble til. `*:8100` åpner porten på alle adresser, og da kan andre maskiner nå den hvis ikke en brannmur stopper dem. `listen = []` tillater ingen porter. En port under 1024 må alltid stå i listen.
+
+`listen` gir ikke selve rettigheten: Med `require-trusted-plugins=true` trenger pluginen også `tcp_listen` under `grant`. Ber en plugin om en port den ikke får åpne, feiler kallet med `denied`, og konsollen sier hva du må legge til for å tillate den.
 
 ## Budsjetter {#budgets}
 

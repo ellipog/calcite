@@ -4,7 +4,7 @@
 module test.plugin_sql_engine
 
 import plugin.sql_engine.{
-    Engine, IN_TRANSACTION, OWN_LOCK, SET_BUSY_TIMEOUT, SET_INTERRUPT, SET_LIMIT, SQLITE_BUSY, SQLITE_DONE, SQLITE_ERROR, SQLITE_OK, SQLITE_ROW, SqlAsk,
+    Copied, CopyPace, CopyTurn, Engine, IN_TRANSACTION, OWN_LOCK, SET_BUSY_TIMEOUT, SET_INTERRUPT, SET_LIMIT, SQLITE_BUSY, SQLITE_DONE, SQLITE_ERROR, SQLITE_LOCKED, SQLITE_OK, SQLITE_ROW, SqlAsk,
     Trouble, UNDER_WAY, VALUE_BLOB, VALUE_INTEGER, VALUE_NULL, VALUE_REAL, VALUE_TEXT, attached, left_open, sqlite_version,
 }
 import std.bytes.{f64_le, i32_le, i64_le, put_f64_le, put_i64_le, put_u32_le, u32_le}
@@ -533,11 +533,12 @@ impl Worker {
         var kept: u32 = 0
         for _ in 0..self.pick(12) {
             let db = dbs[usize(self.pick(3))]
-            let what = self.pick(5)
+            let what = self.pick(6)
             if what == 0 { _ = asked(mut e, SqlAsk.Set(db, SET_INTERRUPT, 0)) }
             if what == 1 { _ = asked(mut e, later(db, "select count(*) from t, t, t"), some(0)) }
             if what == 2 { _ = asked(mut e, SqlAsk.Prepare(db, "select v from t".to_bytes())) }
             if what == 3 { unsafe { sleep(u64(self.pick(300)) * 1000) } }
+            if what == 5 { _ = e.copy_on(self.file, "{self.file} copy", pace()) }
             if what == 4 {
                 let r = asked(mut e, later(db, "insert into t values (1)"), some(0))
                 if self.pick(2) == 0 and asked(mut e, SqlAsk.Result(u32_le(r.body, 0), true)).code == SQLITE_OK { kept += 1 }
@@ -708,6 +709,189 @@ fn test_copies(folder: String) {
     println("copies: ok")
 }
 
+// How a backup goes on with a copy.
+fn pace() -> CopyPace { return CopyPace { turn_ns: 20000000, pages: 16, most_restarts: 3 } }
+
+fn filled(e: mut Engine, file: String, journal: str) -> u32 {
+    let db = open(mut e, some(file.copy()))
+    let sql = "pragma journal_mode = {journal}; create table t (id integer primary key, n, pad); insert into t with recursive s(i) as (select 1 union all select i + 1 from s where i < 20000) select i, 0, zeroblob(300) from s"
+    let r = asked(mut e, SqlAsk.Run(db, sql.to_bytes(), false))
+    assert(r.code == SQLITE_OK, r.words)
+    return db
+}
+
+// Gives rows all over the table the number `n`, and adds one.
+fn counts(e: mut Engine, db: u32, n: i64) {
+    for sql in ["update t set n = {n} where id % 3000 = 1 and id <= 20000", "insert into t (pad) values (zeroblob(300))"] {
+        let r = asked(mut e, SqlAsk.Run(db, sql.to_bytes(), false))
+        assert(r.code == SQLITE_OK, "{sql}: {r.code} {r.words}")
+    }
+}
+
+// The number in the copy at `to`, which must be whole, and of one moment.
+fn number_in(to: String) -> i64 {
+    var e = Engine {}
+    let db = open(mut e, some(to.copy()))
+    assert(all(mut e, db, "pragma integrity_check") == [["t ok"]], to)
+    let found = all(mut e, db, "select min(n), max(n), (select count(*) from t) - 20000 from t where id % 3000 = 1 and id <= 20000")
+    let numbers = found[0].map(|v| i64.parse(v[2..])!)
+    assert(numbers[0] == numbers[1] and (numbers[2] == numbers[0] or numbers[2] + 1 == numbers[0]), "{to}: {found}")
+    e.close_all()
+    return numbers[0]
+}
+
+// Goes on with a copy to its end, where nothing else goes on.
+fn copied_to(e: Engine, file: String, to: String) -> Copied {
+    let from = unsafe { Instant.now() }
+    loop {
+        match e.copy_on(file, to, pace()) {
+            CopyTurn.Stopped(c) => return c.copy(),
+            CopyTurn.UnderWay(_) => {},
+            CopyTurn.NotOpen => panic("not open"),
+            CopyTurn.Waits => panic("it waits"),
+        }
+        assert(since(from) < 60000)
+        unsafe { sleep(200000) }
+    }
+}
+
+// Begins one, and no more: there's a lot left of it.
+fn begin_copy(e: Engine, file: String, to: String) {
+    match e.copy_on(file, to, CopyPace { turn_ns: 0, pages: 16, most_restarts: 3 }) {
+        CopyTurn.UnderWay(false) => {},
+        _ => panic("not begun"),
+    }
+}
+
+// A database copied for a backup while the plugin writes to it, through one connection or two, neither of
+// which waits for a lock.
+fn test_backups(folder: String) {
+    for journal in ["delete", "wal"] {
+        for writers in [1, 2] {
+            let file = join(folder, "{journal} {writers}.db")
+            let to = "{file} copy"
+            var e = Engine {}
+            var dbs = [filled(mut e, file, journal)].to_list()
+            if writers == 2 { dbs.push(open(mut e, some(file.copy()))) }
+            var n: i64 = 0
+            for db in dbs {
+                n += 1
+                counts(mut e, db, n)
+            }
+            let before = n
+            var turns = 0
+            var longest: u64 = 0
+            loop {
+                match e.copy_on(file, to, pace()) {
+                    CopyTurn.Stopped(c) => {
+                        assert(c.code == SQLITE_DONE, "{journal}, {writers}: {c.code} {c.words}")
+                        break
+                    },
+                    CopyTurn.UnderWay(_) => turns += 1,
+                    CopyTurn.NotOpen => panic("not open"),
+                    CopyTurn.Waits => panic("it waits"),
+                }
+                n += 1
+                let from = unsafe { cx_clock_ns() }
+                counts(mut e, dbs[usize.wrap(n) % dbs.len()], n)
+                longest = longest.max(unsafe { cx_clock_ns() } - from)
+                assert(turns < 10000)
+            }
+            let kept = number_in(to)
+            assert(kept >= before and kept <= n, "{journal}, {writers}: {kept}, not {before} to {n}")
+            assert(not exists("{to}-journal") and not exists("{to}-wal"))
+            println("backup, {journal}, {writers}: ok, {turns} turns, {n - before} writes meanwhile, {longest / 1000} us at most")
+            // The plugin's own goes on as if there had been none.
+            n += 1
+            counts(mut e, dbs[0], n)
+            assert(all(mut e, dbs[0], "select max(n) from t") == [["i {n}"]])
+            e.close_all()
+        }
+    }
+    println("backups: ok")
+}
+
+// What can happen to a database while it's copied.
+fn test_backups_end(folder: String) {
+    let file = join(folder, "copied.db")
+    let to = join(folder, "copied to.db")
+    var e = Engine {}
+    assert(e.copy_off() and not e.has_open(file))
+    let db = filled(mut e, file, "delete")
+    // A call off the tick comes first, and the copy after it.
+    _ = goes_on(mut e, later(db, "insert into t (n) with recursive c(i) as (select 1 union all select i + 1 from c where i < 200000) select 0 from c; delete from t where id > 20000"))
+    match e.copy_on(file, to, pace()) {
+        CopyTurn.Waits => {},
+        _ => panic("it doesn't wait"),
+    }
+    _ = run(mut e, db, "select 1")
+    counts(mut e, db, 1)
+    assert(copied_to(e, file, to).code == SQLITE_DONE and number_in(to) == 1)
+    // A transaction holds it up. What it wrote is in the copy only once it's over.
+    begin_copy(e, file, to)
+    assert(run(mut e, db, "begin; update t set n = 5").code == SQLITE_OK)
+    for _ in 0..2 {
+        let c = copied_to(e, file, to)
+        assert(c.code == SQLITE_BUSY or c.code == SQLITE_LOCKED, "{c.code} {c.words}")
+    }
+    assert(e.copy_off() and left_open() == (1, 0), "{left_open()}")
+    assert(copied_to(e, file, to).code != SQLITE_DONE and run(mut e, db, "rollback").code == SQLITE_OK)
+    assert(copied_to(e, file, to).code == SQLITE_DONE and number_in(to) == 1)
+    // Given up in the middle, also where a call off the tick has the connection.
+    begin_copy(e, file, to)
+    assert(e.copy_off() and left_open() == (1, 0), "{left_open()}")
+    begin_copy(e, file, to)
+    let call = goes_on(mut e, later(db, "insert into t (n) with recursive c(i) as (select 1 union all select i + 1 from c where i < 200000) select 0 from c; delete from t where id > 20001"))
+    assert(not e.copy_off() and left_open().1 == 1)
+    assert(asked(mut e, SqlAsk.Result(call, true)).code == SQLITE_OK)
+    assert(e.copy_off() and left_open() == (1, 0), "{left_open()}")
+    // What the plugin does to the file and the connection in the middle.
+    for sql in ["pragma journal_mode = wal", "vacuum", "pragma journal_mode = delete; pragma page_size = 8192; vacuum", "pragma auto_vacuum = full; vacuum", "attach ':memory:' as m; detach m"] {
+        begin_copy(e, file, to)
+        let r = run(mut e, db, sql)
+        assert(r.code == SQLITE_OK, "{sql}: {r.code} {r.words}")
+        _ = asked(mut e, SqlAsk.Set(db, SET_INTERRUPT, 0))
+        let c = copied_to(e, file, to)
+        assert(c.code == SQLITE_DONE and number_in(to) == 1, "{sql}: {c.code} {c.words}")
+    }
+    // The connection closes, and another takes over where there's one.
+    let second = open(mut e, some(file.copy()))
+    begin_copy(e, file, to)
+    assert(asked(mut e, SqlAsk.Close(db)).code == SQLITE_OK)
+    assert(copied_to(e, file, to).code == SQLITE_DONE and number_in(to) == 1)
+    begin_copy(e, file, to)
+    assert(asked(mut e, SqlAsk.Close(second)).code == SQLITE_OK and left_open() == (0, 0), "{left_open()}")
+    match e.copy_on(file, to, pace()) {
+        CopyTurn.NotOpen => {},
+        _ => panic("nobody has it open"),
+    }
+    // One that's only attached isn't its connection's own.
+    let other = open(mut e, none)
+    assert(read(e.answer(SqlAsk.Run(other, "attach 'copied.db' as c".to_bytes(), false), some(file.copy()), true, 0)!).code == SQLITE_OK)
+    assert(e.has_open(file) and e.files() == [file.copy()])
+    match e.copy_on(file, to, pace()) {
+        CopyTurn.NotOpen => {},
+        _ => panic("it's only attached"),
+    }
+    _ = asked(mut e, SqlAsk.Close(other))
+    // All of them close in the middle.
+    _ = open(mut e, some(file.copy()))
+    begin_copy(e, file, to)
+    e.close_all()
+    assert(left_open() == (0, 0), "{left_open()}")
+    // What isn't a database, and a place where there can't be a copy.
+    write_text(file, "this is something else, and long enough that it can't be taken for an empty file\n".repeat(20))!
+    _ = open(mut e, some(file.copy()))
+    assert(copied_to(e, file, to).code & 0xff == 26)
+    e.close_all()
+    let good = open(mut e, some(join(folder, "good.db")))
+    assert(run(mut e, good, "create table t (v)").code == SQLITE_OK)
+    let c = copied_to(e, join(folder, "good.db"), join(folder, "nowhere/copy.db"))
+    assert(c.code & 0xff == 14 and c.words == "unable to open database file", "{c.code} {c.words}")
+    e.close_all()
+    println("backups that end: ok")
+}
+
 pub fn main() {
     if let way = variable("CALCITE_SQL_ENGINE_ENDS") {
         end(way, variable("CALCITE_SQL_ENGINE_FILE")!)
@@ -715,7 +899,7 @@ pub fn main() {
     }
     let folder = temp_dir()!
     assert(sqlite_version().starts_with("3."))
-    for test in [test_values, test_rows, test_errors, test_transactions, test_attach, test_later, test_ends, test_many, test_process_ends, test_limits, test_columns, test_copies] {
+    for test in [test_values, test_rows, test_errors, test_transactions, test_attach, test_later, test_ends, test_many, test_process_ends, test_limits, test_columns, test_copies, test_backups, test_backups_end] {
         test(folder)
         assert(left_open() == (0, 0), "{left_open()}")
     }
