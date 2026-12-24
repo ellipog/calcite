@@ -77,7 +77,7 @@ A net call runs for every packet its client sends. It runs on the plugin's budge
 | Calls | Capability | Feature |
 | --- | --- | --- |
 | `packet_intercept`, `packet_intercept_for`, `packet_read`, `packet_replace`, `packet_cancel`, `packet_send`, `handshake_read`, `handshake_replace` | `raw_packets` | `raw_packets` |
-| `channel_register`, `custom_payload_channel`, `custom_payload_send`, `config_task_register`, `config_task_finish`, `registry_remap` | `modded_clients` | `modded_clients` |
+| `channel_register`, `custom_payload_channel`, `custom_payload_send`, `config_task_register`, `config_task_finish`, `registry_remap`, `pack_registry_send` | `modded_clients` | `modded_clients` |
 
 `connection_player` needs no capability. The [reference](api/net.md) gives the capability of each connection and frame call a protocol translator uses.
 
@@ -214,12 +214,24 @@ A task that isn't finished within 30 seconds, or whose plugin is disabled while 
 
 ## Registry remapping
 
-A client whose mods add registry entries may number them differently from the server. `registry_remap(connection, registry, mapping)` tells Calcite how that connection's client numbers one registry, and from then on the IDs the server sends that client are translated. `mapping` is little-endian `u32` pairs, the server's ID and then the client's. IDs it doesn't list go out unchanged. An empty mapping removes the connection's remapping for that registry.
+A client whose mods add registry entries may number them differently from the server. `registry_remap(connection, registry, mapping)` tells Calcite how that connection's client numbers one registry, and from then on the IDs the server sends that client are translated. `mapping` is little-endian `u32` pairs, the server's ID and then the client's. IDs it doesn't list go out unchanged. An empty mapping removes the connection's remapping for that registry. Where a configuration task remaps a registry that has tags, the client is sent the tags once more as the tasks end, with the plugins' own blocks where it now knows them.
 
 | Call | Does | Fails with |
 | --- | --- | --- |
 | `registry_remap(connection, registry, mapping)` | Remaps a registry's network IDs for one connection. Works in any net call but a packet call. | `bad_argument` for an unknown registry, a length that isn't a multiple of 8, a server ID listed twice, two server IDs mapped to one client ID, a client ID out of range, or a data-driven registry whose pairs don't swap IDs among themselves. For blocks, also `bad_argument` for an ID that isn't a block, a block other than air mapped to air (0), or a block mapped onto one with a different number of states, unless the blocks swap IDs in a cycle. `wrong_phase` in a packet call. `stale_handle` for another connection. |
 | `registry_remap_fallback(connection, registry, mapping)` | Sets a many-to-one outbound fallback mapping for one connection (for example mapping newer block states to stone). Requires `raw_packets`. For `block`, pairs are `(server_block_state_id, client_block_state_id)`; for other registries, `(server_id, client_id)`. Empty clears it. | `bad_argument` for an unknown registry, a length not divisible by 8, a duplicate server ID or an out-of-range client ID. `stale_handle` for another connection. |
+
+## Data pack registries
+
+A mod can add a data pack registry of its own that the server sends every client, as vanilla does with biomes and enchantments: on Fabric and NeoForge, one the mod syncs. Such a client expects the registry from any server, and fails on the first ID it looks up in one it never got. `pack_registry_send(connection, registry, folder)` sends it from the enabled data packs, the plugin's own [`data` folder](packaging.md) among them. Call it in a configuration task, for a client whose channels say it has the mod.
+
+| Call | Does | Fails with |
+| --- | --- | --- |
+| `pack_registry_send(connection, registry, folder)` | Sends the registry `registry`, such as `mymod:gem_type`, once the call returns, in order with its custom payloads. Its entries are the `.json` files in `data/<namespace>/<folder>/` and the folders below it. Calling it again for the same registry in one configuration does nothing. | `bad_argument` for a registry or folder that can't be a name. `denied` for a registry the server sends itself. `wrong_phase` outside configuration. `stale_handle` for another connection. `budget_exceeded` once the call's queued changes pass 8 MiB. |
+
+An entry's ID is `<namespace>:<path>` without the folder and `.json`. Where more than one pack has a file, the last pack's counts. The entries are sorted by ID, which is also the order the client numbers them in. Each is the file's JSON as NBT: whole numbers in the smallest type that holds them, `true` and `false` as bytes, and fields that are null left out. A mod's codec reads that as it would read the file. A file that isn't JSON, has a null in a list, or is over 1 MiB is left out, and the server log says why. A registry with no files is sent empty.
+
+The server reads the files for the first client and again at each `/reload`. Clients that are connected keep what they got until they go through configuration again.
 
 ## Protocol translation and connection state
 
@@ -239,5 +251,7 @@ A protocol translator plugin can claim a connection during its handshake packet 
 - `connection_use_once(connection, true)` is for a claimed client that's shown another block or item in the place of one it doesn't know. One click is up to four uses: the main hand on the block or entity, the main hand by itself, then the other hand the same way. A client of the server's version stops at the first that's taken. An older one that thinks nothing happened goes on, so a pearl put in a decorated pot is followed by one thrown, and a honeycomb that waxed copper by a torch from the other hand. With this on, the uses behind the one that was taken do nothing, and the client gets its inventory and the clicked blocks again. While a menu is open, the other hand's slot comes as `set_player_inventory`. Where nothing was taken, the next use has its turn. Pass everything on as the client sends it, its moves and tick ends too: anything but a swing or an answer to the server ends the click, and so does more than a tick. Only a move that repeats the position, or gives any while the player rides something, right before a `use_item`, as clients from 1.17 to 1.20.6 send, doesn't. Call it in play. It's off until set, and kept until set again or the connection closes.
 - `connection_resend(connection)` is for a claimed client that's shown the same blocks and items otherwise from now on, such as when it took a resource pack while its player was in. Calcite sends it the chunks it has once more, nearest first, at the pace it takes them and after those it's still to get. Each arrives as a frame like any other, so translate it the way it should be now. The client keeps its chunks meanwhile, and what changes and moves in them is sent as before, so until a chunk comes the client may see blocks in it translated both ways. The items in its inventory and in a menu it has open go at once. Entities aren't sent again. Call it in play, once for each change, as a call while some are still to go starts over.
 - Passing `TRANSLATE_FLAG_CONNECTION_HEAP` (native Calx SDK plugins only; other runtimes and C plugins without `calcite_sdk_frame_root` receive `unsupported`) runs each claimed connection's `CALL_KIND_FRAME` calls in a persistent per-connection heap limited by the plugin's `heap-mb` budget. Dispatch frames through `calcite.abi.connection_frame` with a `ConnectionFrames` handler; the SDK creates the handler on the first frame, reuses it across frames, and frees that connection's heap on close, fault, or plugin unload or disable. Closing a connection that never ran a frame does not allocate a connection heap. At most 256 persistent connection heaps may be active across the server; excess connections fail closed with a warning log without faulting or disabling the plugin. The first is logged at once, and those in the next minute in one line with their number.
+
+The server side of a mod with blocks, menus and payloads of its own usually needs a [live instance](live-instance.md#clients-with-the-mod), which also gets what clients send on any channel in the plugin's namespace.
 
 Reference: [net](api/net.md).

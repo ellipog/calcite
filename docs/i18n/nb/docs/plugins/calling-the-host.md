@@ -77,7 +77,7 @@ Registrene har navn fra `REGISTRY_*`-konstantene. Et handle fra `id_resolve` er 
 | --- | --- | --- |
 | `id_resolve` | Et handle for en ID med navnerom, for eksempel `minecraft:stone`, i et register. | `not_found` |
 | `id_name` | ID-en med navnerom som handlet viser til. | `bad_handle` |
-| `id_in_tag` | Om en oppføring er med i en tagg slik gjeldende datapacks definerer den. | |
+| `id_in_tag` | Om en oppføring er med i en tagg slik gjeldende datapacks definerer den. | `unsupported`, unntatt for en blokk i et kall til [leverandøren `"feature"`](worldgen.md#feature-types). |
 | `block_state_resolve` | Kjøretids-ID-en til en blokktilstand skrevet som i kommandoer, for eksempel `minecraft:oak_stairs[facing=east]`. Utelatte egenskaper får standardverdien. | `not_found` for en blokk som ikke finnes. `bad_argument` for uleselig tekst. `wrong_phase` ved innlasting av en egendefinert blokk som ennå ikke har fått tilstander. |
 | `block_state_name` | En blokktilstand med alle egenskapene skrevet ut, for eksempel `minecraft:chest[facing=north,type=single,waterlogged=false]`. | `bad_argument` for en ID etter siste tilstand. |
 | `text_parse` | En tekstkomponent i NBT-format fra formatering som `<green>Hi <bold>{name}`. `kit.Text.parse` pakker inn kallet. | `unsupported` på arbeidstråder for verdensgenerering. |
@@ -130,7 +130,5 @@ Et kall ser sine egne endringer med en gang: spillere og entiteter der det flytt
 | `player_sound`, `world_sound` | Spiller en lyd med samme navn som i `/playsound`, under en `SOUND_CATEGORY_*`-glidebryter. Finnes også i regionkonteksten. | `bad_argument` for et navn som ikke er en ID, eller en ukjent glidebryter. |
 | `permission_check_default` | `permission_check`, med kallerens standard for en node ingen plugin har registrert. Finnes også i region- og global-konteksten. | `stale_handle` |
 | `server_online_mode`, `server_max_players`, `server_level_name` | `online-mode`, `max-players` og `level-name`. Finnes også i region- og global-konteksten. | `wrong_phase` under innlasting. |
-
-Mangler fortsatt i hosten: `id_in_tag`. Den returnerer `unsupported`.
 
 Du finner signaturer, virkeområder og dataoppsett i referansen for [kjernen](../../../../../docs/plugins/api/core.md), [serveren, tid og tilfeldige tall](../../../../../docs/plugins/api/server.md), [ID-er med navnerom](../../../../../docs/plugins/api/id.md) og [tekst](../../../../../docs/plugins/api/text.md).

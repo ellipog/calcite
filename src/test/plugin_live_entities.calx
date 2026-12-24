@@ -1,0 +1,218 @@
+/// Checks what a live instance reads and changes of the entities, the players and the containers
+/// of its worlds (CAL-2676): an item it dropped, found, moved and taken away in the same call;
+/// vanilla's mobs and carts and its own entity type; what they hold; a player's inventory; what
+/// a block drops; and chests, furnaces and composters as what reaches them sees them.
+module test.plugin_live_entities
+
+import std.env.{variable}
+import test.support.hostile.{answer, stopped}
+import test.support.live_probe.{joined, lines, probe, probe_server, says, step, went}
+import test.support.plugin_fixture.{live_fixture, run_child}
+
+const ID: str = "probe"
+
+const IMPORTS: str = "Aabb, AbiError, BlockBox, Entity, LIVE_ENTITIES_ITEMS, LIVE_ENTITIES_LIVING, LIVE_ENTITIES_OTHERS, LIVE_ENTITIES_OWN, LIVE_ENTITIES_PLAYERS, LIVE_FIELD_AIR, LIVE_FIELD_BODY_YAW, LIVE_FIELD_EXHAUSTION, LIVE_FIELD_FALL_DISTANCE, LIVE_FIELD_FIRE_IMMUNE, LIVE_FIELD_FIRE_TICKS, LIVE_FIELD_GLOWING, LIVE_FIELD_HEAD_YAW, LIVE_FIELD_HEALTH, LIVE_FIELD_INVISIBLE, LIVE_FIELD_INVULNERABLE, LIVE_FIELD_ITEM_AGE, LIVE_FIELD_NO_GRAVITY, LIVE_FIELD_ON_GROUND, LIVE_FIELD_PICKUP_DELAY, LIVE_FIELD_PORTAL_COOLDOWN, LIVE_FIELD_SILENT, LIVE_FIELD_SNEAKING, LIVE_PLACE_SET, LIVE_PLACE_TELEPORT, LIVE_REMOVE_DISCARD, LIVE_REMOVE_KILL, LIVE_SLOT_CHEST, LIVE_SLOT_HEAD, LIVE_SLOT_ITEM, LIVE_SLOT_MAIN_HAND, LiveEntity, Location, REGISTRY_ENTITY_TYPE, REGISTRY_ITEM, RegistryEntry, Uuid, Vec3"
+
+const CODE: str = #"
+struct Probe {
+    held: u64 = 0
+    calls: i32 = 0
+}
+
+fn register(ctx: GlobalCtx) ! AbiError {
+    _ = try ctx.registry_register(REGISTRY_ENTITY_TYPE, "crate", nbt("\{template:'minecraft:interaction',width:1f,height:1f\}"))
+    _ = try ctx.registry_register(REGISTRY_ITEM, "wrench", nbt("\{max_stack:1\}"))
+}
+
+fn vec(x: f64, y: f64, z: f64) -> Vec3 {
+    return Vec3 { x: x, y: y, z: z }
+}
+
+fn around(x: f64, y: f64, z: f64, r: f64) -> Aabb {
+    return Aabb { min_x: x - r, min_y: y - r, min_z: z - r, max_x: x + r, max_y: y + r, max_z: z + r }
+}
+
+fn item(ctx: LiveCtx, name: str) -> u32 ! AbiError {
+    return u32.wrap((try ctx.id_resolve(REGISTRY_ITEM, String(name))).raw)
+}
+
+fn ids(bytes: List<u8>) -> List<u32> {
+    var out: List<u32> = []
+    var at = 0usize
+    while at < bytes.len() {
+        out.push(u32_le(bytes, at))
+        at += 4
+    }
+    return out
+}
+
+// A container's stacks as text, each with its slot.
+fn slots(bytes: List<u8>) -> String {
+    var out: List<String> = []
+    var at = 0usize
+    while at < bytes.len() {
+        let size = usize(u32_le(bytes, at + 4))
+        out.push("{u32_le(bytes, at)}:{shown(bytes[at + 8..at + 8 + size].copy())}")
+        at += 8 + size
+    }
+    return out.join(" ")
+}
+
+fn stacks(bytes: List<u8>) -> String {
+    var out: List<String> = []
+    var at = 0usize
+    while at < bytes.len() {
+        let size = usize(u32_le(bytes, at))
+        out.push(shown(bytes[at + 4..at + 4 + size].copy()))
+        at += 4 + size
+    }
+    return out.join(" ")
+}
+
+fn kind_name(ctx: LiveCtx, e: LiveEntity) -> String {
+    return match ctx.id_name(RegistryEntry { raw: e.kind }) {
+        ok(n) => n,
+        err(x) => "{x.name()} {e.kind}",
+    }
+}
+
+impl Probe {
+    fn other(mut self, _ctx: LiveCtx, _target: u32, _input: List<u8>) -> bool ! AbiError {
+        self.calls += 1
+        return false
+    }
+
+    fn step(mut self, ctx: LiveCtx, n: i32, world: World, player: Player) ! AbiError {
+        let stone = try item(ctx, "stone")
+        if n == 0 {
+            let e = try ctx.live_item_spawn(world, vec(40.5, -58.0, 0.5), vec(0.0, 0.25, 0.0), stack(stone, 3, ""), 40)
+            let now = try ctx.live_entity(e)
+            say(ctx, "{kind_name(ctx, now)} at {now.x} {now.y} {now.z} motion {now.vy} item {now.item == stone} age {now.age} flags {now.flags} size {now.max_x - now.min_x}")
+            let near = try ctx.live_entities(world, around(40.5, -58.0, 0.5, 1.0), LIVE_ENTITIES_ITEMS)
+            say(ctx, "near {near.len()} {near[0].entity == e.raw} living {(try ctx.live_entities(world, around(40.5, -58.0, 0.5, 1.0), LIVE_ENTITIES_LIVING)).len()}")
+            say(ctx, "named {(try ctx.live_entity_by_uuid(Uuid { most: now.uuid_most, least: now.uuid_least })).raw == e.raw}")
+            say(ctx, shown(try ctx.live_entity_stack(e, LIVE_SLOT_ITEM)))
+            try ctx.live_entity_stack_set(e, LIVE_SLOT_ITEM, stack(stone, 7, "\{'minecraft:custom_name':'Rock'\}"))
+            say(ctx, shown(try ctx.live_entity_stack(e, LIVE_SLOT_ITEM)))
+            try ctx.live_entity_place(e, Location { x: 60.5, y: -58.0, z: 0.5, yaw: 90.0f32, pitch: 10.0f32 }, LIVE_PLACE_SET)
+            try ctx.live_entity_motion(e, vec(0.5, 0.0, 0.0), true)
+            for (what, value) in [(LIVE_FIELD_ITEM_AGE, 100.0), (LIVE_FIELD_PICKUP_DELAY, 32767.0), (LIVE_FIELD_FIRE_IMMUNE, 1.0), (LIVE_FIELD_NO_GRAVITY, 1.0), (LIVE_FIELD_GLOWING, 1.0), (LIVE_FIELD_ON_GROUND, 1.0)] {
+                try ctx.live_entity_set(e, what, value)
+            }
+            let moved = try ctx.live_entities(world, around(60.5, -58.0, 0.5, 1.0), LIVE_ENTITIES_ITEMS)
+            say(ctx, "moved {moved.len()} {moved[0].x} yaw {moved[0].yaw} motion {moved[0].vx} age {moved[0].age} flags {moved[0].flags}")
+            say(ctx, "left {(try ctx.live_entities(world, around(40.5, -58.0, 0.5, 1.0), LIVE_ENTITIES_ITEMS)).len()}")
+            self.held = e.raw
+            if let err(x) = ctx.live_entity_set(e, LIVE_FIELD_BODY_YAW, 1.0) { say(ctx, "an item's body: {x.name()}") }
+            if let err(x) = ctx.live_item_spawn(world, vec(4000.0, 0.0, 0.0), vec(0.0, 0.0, 0.0), stack(stone, 1, ""), 0) { say(ctx, "far: {x.name()}") }
+        } else if n == 1 {
+            let e = Entity { raw: self.held }
+            let now = try ctx.live_entity(e)
+            say(ctx, "later {now.age > 100} {now.x > 60.5} {now.y == -58.0}")
+            try ctx.live_entity_remove(e, LIVE_REMOVE_DISCARD)
+            if let err(x) = ctx.live_entity(e) { say(ctx, "gone: {x.name()}") }
+            if let err(x) = ctx.live_entity_motion(e, vec(0.0, 0.0, 0.0), false) { say(ctx, "gone: {x.name()}") }
+        } else if n == 2 {
+            for e in try ctx.live_entities(world, around(30.0, -59.0, 0.0, 6.0), LIVE_ENTITIES_LIVING | LIVE_ENTITIES_OTHERS | LIVE_ENTITIES_OWN | LIVE_ENTITIES_ITEMS) {
+                say(ctx, "{kind_name(ctx, e)} at {e.x} flags {e.flags & ~1025} health {e.health} step {e.step_height} high {e.max_y - e.min_y}")
+            }
+            say(ctx, "own {(try ctx.live_entities(world, around(30.0, -59.0, 0.0, 6.0), LIVE_ENTITIES_OWN)).len()}")
+        } else if n == 3 {
+            let zombie = Entity { raw: (try ctx.live_entities(world, around(26.5, -59.5, 0.5, 0.5), LIVE_ENTITIES_LIVING))[0].entity }
+            say(ctx, "{shown(try ctx.live_entity_stack(zombie, LIVE_SLOT_HEAD)) != "empty"} {shown(try ctx.live_entity_stack(zombie, LIVE_SLOT_CHEST))}")
+            try ctx.live_entity_stack_set(zombie, LIVE_SLOT_MAIN_HAND, stack(stone, 2, ""))
+            say(ctx, shown(try ctx.live_entity_stack(zombie, LIVE_SLOT_MAIN_HAND)))
+            for (what, value) in [(LIVE_FIELD_HEALTH, 7.0), (LIVE_FIELD_HEAD_YAW, 45.0), (LIVE_FIELD_BODY_YAW, 45.0), (LIVE_FIELD_GLOWING, 1.0), (LIVE_FIELD_SILENT, 1.0), (LIVE_FIELD_INVULNERABLE, 1.0), (LIVE_FIELD_FALL_DISTANCE, 2.5), (LIVE_FIELD_AIR, 100.0), (LIVE_FIELD_PORTAL_COOLDOWN, 20.0), (LIVE_FIELD_FIRE_TICKS, 50.0), (LIVE_FIELD_SNEAKING, 1.0), (LIVE_FIELD_INVISIBLE, 1.0)] {
+                try ctx.live_entity_set(zombie, what, value)
+            }
+            let now = try ctx.live_entity(zombie)
+            say(ctx, "health {now.health} head {now.head_yaw} fall {now.fall_distance} flags {now.flags & ~1025}")
+            try ctx.live_entity_place(zombie, Location { world: world.raw, x: 28.5, y: -60.0, z: 2.5 }, LIVE_PLACE_TELEPORT)
+            say(ctx, "at {(try ctx.live_entity(zombie)).x}")
+            try ctx.live_entity_remove(zombie, LIVE_REMOVE_KILL)
+            if let err(x) = ctx.live_entity_set(zombie, 99, 1.0) { say(ctx, "field 99: {x.name()}") }
+        } else if n == 4 {
+            let p = try ctx.live_player(player)
+            say(ctx, "at {p.x} {p.eye_y - p.y} mode {p.game_mode} reach {p.block_reach} {p.entity_reach} flags {p.flags} food {p.food} connection {p.connection != 0}")
+            let e = try ctx.live_entity(Entity { raw: p.entity })
+            say(ctx, "{kind_name(ctx, e)} flags {e.flags} step {e.step_height} world {e.world == world.raw}")
+            say(ctx, "near {(try ctx.live_entities(world, around(p.x, p.y, p.z, 1.0), LIVE_ENTITIES_PLAYERS))[0].entity == p.entity} named {(try ctx.live_entity_by_uuid(Uuid { most: e.uuid_most, least: e.uuid_least })).raw == p.entity}")
+            try ctx.live_player_stack_set(player, 5, stack(stone, 60, ""))
+            try ctx.live_player_stack_set(player, 40, stack(stone, 1, ""))
+            say(ctx, "offhand {shown(try ctx.live_entity_stack(Entity { raw: p.entity }, 1))} chest {shown(try ctx.live_player_stack(player, 38))}")
+            say(ctx, "left {shown(try ctx.live_player_give(player, stack(stone, 10, ""), false))}")
+            say(ctx, "{shown(try ctx.live_player_stack(player, 5))} and {shown(try ctx.live_player_stack(player, 0))}")
+            try ctx.live_entity_set(Entity { raw: p.entity }, LIVE_FIELD_EXHAUSTION, 1.0)
+            try ctx.live_entity_set(Entity { raw: p.entity }, LIVE_FIELD_FIRE_IMMUNE, 1.0)
+            say(ctx, "unburnt {(try ctx.live_entity(Entity { raw: p.entity })).flags & 131072}")
+            try ctx.live_entity_set(Entity { raw: p.entity }, LIVE_FIELD_FIRE_IMMUNE, 0.0)
+            if let err(x) = ctx.live_player_stack(player, 41) { say(ctx, "slot 41: {x.name()}") }
+            try ctx.live_entity_motion(Entity { raw: p.entity }, vec(0.0, 0.1, 0.0), true)
+            try ctx.live_entity_place(Entity { raw: p.entity }, Location { x: 2.25, y: -60.0, z: 3.0 }, LIVE_PLACE_SET)
+            say(ctx, "now at {(try ctx.live_player(player)).x}")
+        } else if n == 5 {
+            let ore = u32_le(try ctx.live_blocks_read(world, BlockBox { min_x: 10, min_y: -60, min_z: 0, max_x: 10, max_y: -60, max_z: 0 }), 0)
+            let pick = try item(ctx, "diamond_pickaxe")
+            say(ctx, "bare {stacks(try ctx.live_drops(world, 10, -60, 0, ore, [], none))} silk {stacks(try ctx.live_drops(world, 10, -60, 0, ore, stack(pick, 1, "\{'minecraft:enchantments':\{'minecraft:silk_touch':1\}\}"), none))}")
+            say(ctx, "coal {try item(ctx, "coal")} ore {try item(ctx, "coal_ore")}")
+        } else if n == 6 {
+            say(ctx, "{try ctx.live_container(world, 12, -60, 0)} slots, {slots(try ctx.live_container_read(world, 12, -60, 0))}")
+            try ctx.live_container_set(world, 13, -60, 0, 53, stack(stone, 64, ""))
+            try ctx.live_container_set(world, 12, -60, 0, 0, [])
+            say(ctx, slots(try ctx.live_container_read(world, 12, -60, 0)))
+            say(ctx, "side {ids(try ctx.live_container_side(world, 12, -60, 0, 1)).len()} may {try ctx.live_container_may(world, 12, -60, 0, 3, stack(stone, 1, ""), 6, false)}")
+            if let err(x) = ctx.live_container(world, 0, -61, 0) { say(ctx, "grass: {x.name()}") }
+            if let err(x) = ctx.live_container_set(world, 12, -60, 0, 54, []) { say(ctx, "slot 54: {x.name()}") }
+        } else if n == 7 {
+            // A furnace's sides, and a composter.
+            let coal = try item(ctx, "coal")
+            say(ctx, "furnace {ids(try ctx.live_container_side(world, 15, -60, 0, 0))} {ids(try ctx.live_container_side(world, 15, -60, 0, 1))} {ids(try ctx.live_container_side(world, 15, -60, 0, 2))}")
+            say(ctx, "fuel {try ctx.live_container_may(world, 15, -60, 0, 1, stack(coal, 1, ""), 2, false)} {try ctx.live_container_may(world, 15, -60, 0, 1, stack(stone, 1, ""), 2, false)} {try ctx.live_container_may(world, 15, -60, 0, 1, stack(coal, 1, ""), 0, true)} result {try ctx.live_container_may(world, 15, -60, 0, 2, stack(stone, 1, ""), 0, true)}")
+            say(ctx, "composter {try ctx.live_container(world, 17, -60, 0)} {try ctx.live_container_may(world, 17, -60, 0, 0, stack(try item(ctx, "cake"), 1, ""), 1, false)} {try ctx.live_container_may(world, 17, -60, 0, 0, stack(stone, 1, ""), 1, false)}")
+            try ctx.live_container_set(world, 17, -60, 0, 0, stack(try item(ctx, "cake"), 1, ""))
+            try ctx.live_container_set(world, 15, -60, 0, 1, stack(coal, 2, ""))
+            say(ctx, slots(try ctx.live_container_read(world, 15, -60, 0)))
+        }
+    }
+}
+"#
+
+pub fn main() {
+    if variable("CALCITE_LIVE_ENTITIES") == none {
+        let built = live_fixture("entities", ID, probe(IMPORTS, CODE), "\"live\", \"registries\", \"modded_clients\"") else return
+        run_child("plugin_live_entities", "CALCITE_LIVE_ENTITIES", built)
+        println("ok")
+        return
+    }
+    let dir = variable("CALCITE_LIVE_ENTITIES")!
+    var rig = probe_server(dir, ID)
+    var got = List<String>()
+    _ = lines(mut rig)
+    let steve = joined(mut rig, "Steve")
+    for command in [
+        "summon zombie 26.5 -60 0.5 \{NoAI:1b,equipment:\{head:\{id:iron_helmet\}\}\}", "summon armor_stand 28.5 -60 0.5", "summon minecart 30.5 -60 0.5",
+        "summon probe:crate 32.5 -60 0.5", "setblock 10 -60 0 coal_ore", "setblock 12 -60 0 chest[type=right,facing=south]", "setblock 13 -60 0 chest[type=left,facing=south]\{Items:[\{Slot:0b,id:stick,count:2\}]\}",
+        "setblock 15 -60 0 furnace", "setblock 17 -60 0 composter", "gamerule random_tick_speed 0",
+    ] {
+        rig.console(String(command))
+    }
+    rig.tick_n(2)
+    rig.console(String("give Steve probe:wrench[minecraft:custom_name='Spanner'] 2"))
+    got.push("given {answer(mut rig, String("execute if items entity Steve container.* probe:wrench"))} {answer(mut rig, String("clear Steve probe:wrench"))}")
+    for n in 0..8 {
+        got.push("{n}: {step(mut rig, steve, n)}")
+    }
+    says(mut rig, steve, 8, [])
+    stopped(mut rig)
+    went(got, [
+        "given Test passed. Count: 2 Removed 2 item(s) from player Steve",
+        "0: [minecraft:item at 40.5 -58.0 0.5 motion 0.25 item true age 0 flags 512 size 0.25, near 1 true living 0, named true, 1 x3, 1 x7 \{\"minecraft:custom_name\":\"Rock\"\}, moved 1 60.5 yaw 90.0 motion 0.5 age 100 flags 135713, left 0, an item's body: bad_argument, far: not_found]",
+        "1: [later false false true, gone: not_found, gone: stale_handle]",
+        "2: [minecraft:zombie at 26.5 flags 32832 health 20.0 step 0.6 high 1.9500000476837158, minecraft:armor_stand at 28.5 flags 64 health 20.0 step 0.0 high 1.975000023841858, minecraft:minecart at 30.5 flags 32768 health 0.0 step 0.0 high 0.699999988079071, probe:crate at 32.5 flags 0 health 0.0 step 0.0 high 1.0, own 1]",
+        "3: [true empty, 1 x2, health 7.0 head 45.0 fall 2.5 flags 32890, at 28.5, field 99: bad_argument]",
+        "4: [at 2.5 1.6200000047683716 mode 1 reach 5.0 5.0 flags 116 food 20 connection true, minecraft:player flags 32961 step 0.6 world true, near true named true, offhand 1 x1 chest empty, left empty, 1 x60 and empty, unburnt 131072, slot 41: bad_argument, now at 2.25]",
+        "5: [bare 1033 x1 silk 105 x1, coal 1033 ore 105]",
+        "6: [54 slots, 27:1083 x2, 27:1083 x2 53:1 x64, side 54 may true, grass: not_found, slot 54: bad_argument]",
+        "7: [furnace [2, 1] [0] [1], fuel true false false result true, composter 1 true false, 1:1033 x2]",
+    ])
+}

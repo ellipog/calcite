@@ -1,0 +1,2387 @@
+---
+title: live インスタンス
+description: live グループの calcite_v1 関数。
+---
+
+# live インスタンス
+
+tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成したファイルです。手動で編集しないでください。
+
+プラグインの live インスタンスが呼び出すもの。各関数は即座に作用し、前の関数がしたことが見えます。位置は、どのワールドのロード済みチャンクでもかまいません。スタックを受け取る、または返す場合、その形式は、アイテムの実行時 ID をリトルエンディアンの `u32` で、個数をリトルエンディアンの `i32` で、続いて、あればコンポーネントの変更を名前なしバイナリ NBT コンパウンドで表したものです。取り除いたものは `!` と ID で書きます。0 バイトは空のスタックです。エンコードできないコンポーネントは返すスタックから省かれ、登録されていないアイテムのスタックは空になります。x か z が 30,000,000 ブロック、y が 20,000,000 ブロックを超える位置と、496 段を超えて入れ子になった NBT は `bad_argument` です。別のプラグインが `world_guards_set` でプラグインから保護しているものは `conflict` を返し、何かが変わったかどうかを返す関数では false を返します。そこにあるこのプラグイン自身のエンティティとブロックは変更できますが、新しく置くことはできません。
+
+## live_event
+
+プラグイン自身の変更で起き、プラグインのブロックを待っているコールバックを 1 つ取り出します。リトルエンディアンの `u64` の対象と、続く入力です。ワールドはその順序で、同じワールドの中では古いものから返します。その時点でブロックは別のものになっていることがあります。待っているものがなければ 0 バイトを返します。取り出さなかったものは呼び出しの終わりに呼ばれ、サーバーが応答を待つ `fall_on` も同じです。`drops` はブロックの `remove` より前に来て、ここでは応答しません。プラグイン自身がスタックをドロップします。プラグインのエンティティから離れた乗り手は最初に来て、対象が 0、その後にリトルエンディアンの `u32` の `LiveCall` `entity_dismount` とその入力が続きます。`live_entity_place` で別の場所に置けます。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 301 | 1.22 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_event(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+結果: `bytes`. コールバック、または空。
+
+## live_block_get
+
+ある位置のブロック状態。チャンクが完全にロードされていなければ `not_found` を、ワールドの上下では空気の状態を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 302 | 1.22 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_block_get(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t* out);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | ワールド。 |
+| `x` | `i32` | X 座標。 |
+| `y` | `i32` | Y 座標。 |
+| `z` | `i32` | Z 座標。 |
+
+結果: `u32`. 実行時のブロック状態 ID。
+
+## live_blocks_read
+
+最大 4,096 ブロックの直方体にあるすべてのブロック状態。完全にロードされていないチャンクが含まれる場合は `not_found` を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 303 | 1.22 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_blocks_read(uint64_t ctx, uint64_t world, const uint8_t* box_ptr, size_t box_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | ワールド。 |
+| `box` | [`layout:BlockBox`](types.md#blockbox) | 直方体。 |
+
+結果: `bytes`. ブロックごとにリトルエンディアンの `u32` 状態が一つ。順序は Y、Z、X。
+
+## live_block_set
+
+バニラの `setBlock` と同じように、`flags` を付けてある位置のブロック状態を設定します。プラグイン自身のブロックに起きたコールバックは `live_event` で待ちます。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 304 | 1.22 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_block_set(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t state, uint32_t flags);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | ワールド。 |
+| `x` | `i32` | X 座標。 |
+| `y` | `i32` | Y 座標。 |
+| `z` | `i32` | Z 座標。 |
+| `state` | `u32` | 実行時のブロック状態 ID。 |
+| `flags` | [`enum:BlockUpdate`](types.md#blockupdate) | 適用方法。 |
+
+該当する場合は 1、そうでなければ 0 を返します。
+
+## live_block_break
+
+バニラの `destroyBlock` と同じように、パーティクルと音を伴ってその位置のブロックを壊します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 305 | 1.22 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_block_break(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t drop);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | ワールド。 |
+| `x` | `i32` | X 座標。 |
+| `y` | `i32` | Y 座標。 |
+| `z` | `i32` | Z 座標。 |
+| `drop` | `bool` | ツールなしで壊したときのドロップを落とすかどうか。 |
+
+該当する場合は 1、そうでなければ 0 を返します。
+
+## live_block_update
+
+ある位置が変わったことを、周囲のブロックまたはクライアントに知らせます。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 306 | 1.22 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_block_update(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t what, uint32_t side, uint32_t source);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | ワールド。 |
+| `x` | `i32` | X 座標。 |
+| `y` | `i32` | Y 座標。 |
+| `z` | `i32` | Z 座標。 |
+| `what` | [`enum:LiveUpdate`](types.md#liveupdate) | 知らせる相手。 |
+| `side` | `u32` | `what` が指す面。0 下、1 上、2 北、3 南、4 西、5 東。 |
+| `source` | `u32` | 変わったブロックのブロック状態。 |
+
+成功時は 0 を返します。
+
+## live_signal
+
+ある位置のレッドストーン信号。0 から 15。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 307 | 1.22 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_signal(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t what, uint32_t side);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | ワールド。 |
+| `x` | `i32` | X 座標。 |
+| `y` | `i32` | Y 座標。 |
+| `z` | `i32` | Z 座標。 |
+| `what` | [`enum:LiveSignal`](types.md#livesignal) | どの信号か。 |
+| `side` | `u32` | `what` が指す面。0 下、1 上、2 北、3 南、4 西、5 東。 |
+
+件数を返します。 信号。
+
+## live_signal_set
+
+プラグインのブロックが、状態のものの代わりに今後出すレッドストーン信号を、ブロックがなくなるまでの間設定します。それ以外のブロックには `bad_argument` を返します。その後、周囲のブロックを更新してください。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 308 | 1.22 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_signal_set(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t weak, uint32_t strong, int32_t analog);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | ワールド。 |
+| `x` | `i32` | X 座標。 |
+| `y` | `i32` | Y 座標。 |
+| `z` | `i32` | Z 座標。 |
+| `weak` | `u32` | 各面の `getSignal`。4 ビットずつで、面 0 が最下位。 |
+| `strong` | `u32` | 各面の `getDirectSignal`。同じ形式です。 |
+| `analog` | `i32` | 比較器が読み取る値。0 から 15。なければ -1。 |
+
+成功時は 0 を返します。
+
+## live_tick_schedule
+
+ある位置のブロックのティックを予約します。`scheduleTick` と同じです。そのブロックのものがすでに待っていれば、そのままにします。別のプラグインが保護している場合は `conflict` です。ただし、プラグイン自身のブロックなら予約できます。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 309 | 1.22 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_tick_schedule(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t delay, int32_t priority);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | ワールド。 |
+| `x` | `i32` | X 座標。 |
+| `y` | `i32` | Y 座標。 |
+| `z` | `i32` | Z 座標。 |
+| `delay` | `u32` | 何ティック後か。最大 72,000。 |
+| `priority` | `i32` | 優先度。-3 から 3 で、低いものが先。0 が通常です。 |
+
+成功時は 0 を返します。
+
+## live_block_entity_read
+
+ある位置のブロックエンティティの保存データ。なければ `not_found` を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 310 | 1.22 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_block_entity_read(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | ワールド。 |
+| `x` | `i32` | X 座標。 |
+| `y` | `i32` | Y 座標。 |
+| `z` | `i32` | Z 座標。 |
+
+結果: `bytes`. 名前なしバイナリ NBT コンパウンド。
+
+## live_block_entity_write
+
+ある位置のブロックエンティティのデータを設定します。タイプと位置は変わりません。プラグインのブロックエンティティでは、`client` が今とチャンク送信時にクライアントが受け取る内容です。それ以外ではバニラが決めます。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 311 | 1.22 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_block_entity_write(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, const uint8_t* saved_ptr, size_t saved_len, const uint8_t* client_ptr, size_t client_len, uint32_t send);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | ワールド。 |
+| `x` | `i32` | X 座標。 |
+| `y` | `i32` | Y 座標。 |
+| `z` | `i32` | Z 座標。 |
+| `saved` | `bytes` | 保存する名前なしバイナリ NBT コンパウンド。そのままにするには空。 |
+| `client` | `bytes` | クライアントが受け取る名前なしバイナリ NBT コンパウンド。そのままにするには空。 |
+| `send` | `bool` | チャンクを見ているプレイヤーに今送るかどうか。 |
+
+成功時は 0 を返します。
+
+## live_chunk_state
+
+チャンクがどこまでロードされているか。ビット: 1 完全にロード済み、2 ブロックがティックを行う、4 エンティティがティックを行う。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 312 | 1.22 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_chunk_state(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | ワールド。 |
+| `chunk_x` | `i32` | チャンクの X 座標。 |
+| `chunk_z` | `i32` | チャンクの Z 座標。 |
+
+件数を返します。 ビット。
+
+## live_worlds
+
+開いているすべてのワールド。オーバーワールドが先頭です。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 313 | 1.22 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_worlds(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+結果: `bytes`. そのハンドル。それぞれリトルエンディアンの `u64`。
+
+## live_world
+
+ワールドの時刻、天候、高さ。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 314 | 1.22 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_world(uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | ワールド。 |
+
+結果: [`layout:LiveWorld`](types.md#liveworld). ワールドの現在の様子。
+
+## live_clip
+
+線が最初に当たるブロックまたは液体。`Level.clip` と同じです。線の長さは各軸で最大 4,096 ブロックです。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 315 | 1.22 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_clip(uint64_t ctx, uint64_t world, const uint8_t* from_ptr, size_t from_len, const uint8_t* to_ptr, size_t to_len, uint32_t blocks, uint32_t fluids, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | ワールド。 |
+| `from` | [`layout:Vec3`](types.md#vec3) | 始点。 |
+| `to` | [`layout:Vec3`](types.md#vec3) | 終点。 |
+| `blocks` | [`enum:LiveClip`](types.md#liveclip) | 各ブロックのどの形を数えるか。 |
+| `fluids` | [`enum:LiveClipFluid`](types.md#liveclipfluid) | どの液体を数えるか。 |
+
+結果: [`layout:LiveHit`](types.md#livehit). 当たったもの。
+
+## live_collide
+
+直方体がどれだけ動けるかを、`Entity.collideBoundingBox` に従って返します。ブロック、ワールドボーダー、固いエンティティに対して調べ、段差は上りません。各軸で最大 1,000 ブロック動き、直方体とその経路は合わせて最大 33,554,432 ブロックに及びます。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 316 | 1.22 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_collide(uint64_t ctx, uint64_t world, const uint8_t* box_ptr, size_t box_len, const uint8_t* motion_ptr, size_t motion_len, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | ワールド。 |
+| `box` | [`layout:Aabb`](types.md#aabb) | 直方体。 |
+| `motion` | [`layout:Vec3`](types.md#vec3) | 動かす距離。 |
+| `entity` | [`handle:entity`](README.md#handles) | 動くエンティティ。直方体を止めない。なければ 0。 ヌルハンドルを指定できます。 |
+
+結果: [`layout:Vec3`](types.md#vec3). 実際に動く距離。
+
+## live_level_event
+
+ある位置の近くのプレイヤーにレベルイベントを送ります。`levelEvent`。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 317 | 1.22 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_level_event(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, int32_t event, int32_t data, uint64_t except);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | ワールド。 |
+| `x` | `i32` | X 座標。 |
+| `y` | `i32` | Y 座標。 |
+| `z` | `i32` | Z 座標。 |
+| `event` | `i32` | イベントの番号。 |
+| `data` | `i32` | そのデータ。 |
+| `except` | [`handle:player`](README.md#handles) | 送らないプレイヤー、または 0。 ヌルハンドルを指定できます。 |
+
+成功時は 0 を返します。
+
+## live_destroy_progress
+
+ブロックがどこまで壊れているかを表示します。`destroyBlockProgress`。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 318 | 1.22 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_destroy_progress(uint64_t ctx, uint64_t world, int32_t breaker, int32_t x, int32_t y, int32_t z, int32_t progress);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | ワールド。 |
+| `breaker` | `i32` | 誰の進み具合か。エンティティのネットワーク ID、または 0 未満のプラグイン独自の数。 |
+| `x` | `i32` | X 座標。 |
+| `y` | `i32` | Y 座標。 |
+| `z` | `i32` | Z 座標。 |
+| `progress` | `i32` | 0 から 9。消すには -1。 |
+
+成功時は 0 を返します。
+
+## live_sound
+
+ある位置で、近くのプレイヤーに音を鳴らします。`Level.playSound` と同じです。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 319 | 1.22 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_sound(uint64_t ctx, uint64_t world, uint64_t sound, uint32_t source, const uint8_t* at_ptr, size_t at_len, float volume, float pitch, uint64_t except);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | ワールド。 |
+| `sound` | [`handle:registry_entry`](README.md#handles) | サウンドイベント。 |
+| `source` | [`enum:SoundSource`](types.md#soundsource) | どの音量設定に従うか。 |
+| `at` | [`layout:Vec3`](types.md#vec3) | 再生位置。 |
+| `volume` | `f32` | 音量。1 が標準です。 |
+| `pitch` | `f32` | ピッチ。1 が標準です。 |
+| `except` | [`handle:player`](README.md#handles) | 送らないプレイヤー、または 0。 ヌルハンドルを指定できます。 |
+
+成功時は 0 を返します。
+
+## live_particles
+
+パーティクルを表示します。`ServerLevel.sendParticles` と同じです。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 320 | 1.22 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_particles(uint64_t ctx, uint64_t world, const uint8_t* particle_ptr, size_t particle_len, const uint8_t* at_ptr, size_t at_len, const uint8_t* spread_ptr, size_t spread_len, float speed, int32_t count, uint32_t far, uint64_t only);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | ワールド。 |
+| `particle` | `bytes` | パーティクルの名前なしバイナリ NBT コンパウンド。`type` とオプションで、`/particle` が読むものと同じです。 |
+| `at` | [`layout:Vec3`](types.md#vec3) | 中心位置。 |
+| `spread` | [`layout:Vec3`](types.md#vec3) | 各軸方向の広がり。 |
+| `speed` | `f32` | パーティクルの速さ。 |
+| `count` | `i32` | 個数。`spread` に沿って動く 1 個なら 0。 |
+| `far` | `bool` | 32 ブロックではなく、512 ブロックまでのプレイヤーに見せるかどうか。 |
+| `only` | [`handle:player`](README.md#handles) | 見せる 1 人のプレイヤー。近くの全員なら 0。 ヌルハンドルを指定できます。 |
+
+成功時は 0 を返します。
+
+## live_game_event
+
+スカルクセンサーなどのリスナーにゲームイベントを知らせます。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 321 | 1.22 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_game_event(uint64_t ctx, uint64_t world, const uint8_t* event_ptr, size_t event_len, const uint8_t* at_ptr, size_t at_len, uint64_t entity);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | ワールド。 |
+| `event` | `str` | ゲームイベントの ID。 |
+| `at` | [`layout:Vec3`](types.md#vec3) | 再生位置。 |
+| `entity` | [`handle:entity`](README.md#handles) | 起こした者、または 0。 ヌルハンドルを指定できます。 |
+
+成功時は 0 を返します。
+
+## live_explode
+
+爆発を起こします。`Level.explode` と同じです。読み込まれていないチャンクは空気として扱います。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 322 | 1.22 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_explode(uint64_t ctx, uint64_t world, const uint8_t* at_ptr, size_t at_len, float power, uint32_t fire, uint32_t blocks, uint64_t source, const uint8_t* damage_ptr, size_t damage_len);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | ワールド。 |
+| `at` | [`layout:Vec3`](types.md#vec3) | 中心位置。 |
+| `power` | `f32` | 威力。TNT は 4。 |
+| `fire` | `bool` | 火を残すかどうか。 |
+| `blocks` | [`enum:LiveExplosion`](types.md#liveexplosion) | ブロックに与える影響。 |
+| `source` | [`handle:entity`](README.md#handles) | 起こした者、または 0。 ヌルハンドルを指定できます。 |
+| `damage` | `str` | ダメージタイプの ID。空なら爆発自身のもの。 |
+
+成功時は 0 を返します。
+
+## live_drops
+
+ブロックを壊さずに、ドロップするものを返します。`Block.getDrops`。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 323 | 1.22 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_drops(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t state, const uint8_t* tool_ptr, size_t tool_len, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | ワールド。 |
+| `x` | `i32` | X 座標。 |
+| `y` | `i32` | Y 座標。 |
+| `z` | `i32` | Z 座標。 |
+| `state` | `u32` | そこで壊すブロック状態の実行時 ID。 |
+| `tool` | `bytes` | 壊すのに使うスタック、または空。 |
+| `entity` | [`handle:entity`](README.md#handles) | 壊す者、または 0。 ヌルハンドルを指定できます。 |
+
+結果: `bytes`. スタック。それぞれ長さをリトルエンディアンの `u32` で前に付けます。
+
+## live_loot
+
+戦利品テーブルを抽選します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 324 | 1.22 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_loot(uint64_t ctx, uint64_t world, const uint8_t* table_ptr, size_t table_len, const uint8_t* at_ptr, size_t at_len, const uint8_t* tool_ptr, size_t tool_len, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | ワールド。 |
+| `table` | `str` | 戦利品テーブルの ID。 |
+| `at` | [`layout:Vec3`](types.md#vec3) | 再生位置。 |
+| `tool` | `bytes` | 抽選に使うツールのスタック、または空。 |
+| `entity` | [`handle:entity`](README.md#handles) | 抽選に使うエンティティ、または 0。 ヌルハンドルを指定できます。 |
+
+結果: `bytes`. スタック。それぞれ長さをリトルエンディアンの `u32` で前に付けます。
+
+## live_light
+
+ある位置の明るさ。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 325 | 1.22 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_light(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t kind);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | ワールド。 |
+| `x` | `i32` | X 座標。 |
+| `y` | `i32` | Y 座標。 |
+| `z` | `i32` | Z 座標。 |
+| `kind` | [`enum:LiveLight`](types.md#livelight) | どの明るさか。 |
+
+件数を返します。 明るさ。0 から 15。
+
+## live_biome
+
+ある位置のバイオーム。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 326 | 1.22 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_biome(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | ワールド。 |
+| `x` | `i32` | X 座標。 |
+| `y` | `i32` | Y 座標。 |
+| `z` | `i32` | Z 座標。 |
+
+結果: `bytes`. バイオームの ID。
+
+## live_survives
+
+ブロック状態がある位置に存在できるかどうか。`canSurvive`。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 327 | 1.22 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_survives(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t state);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | ワールド。 |
+| `x` | `i32` | X 座標。 |
+| `y` | `i32` | Y 座標。 |
+| `z` | `i32` | Z 座標。 |
+| `state` | `u32` | 実行時のブロック状態 ID。 |
+
+該当する場合は 1、そうでなければ 0 を返します。
+
+## live_entities
+
+当たり判定がある直方体に触れるエンティティ。`Level.getEntities` が見つけるものと同じで、スペクテイターは含みません。エンダードラゴンの部位は残りの後に、`others` として並びます。`live_entity`、`live_entity_hurt`、`live_entity_attacked`、`live_explode` はこれを受け取りますが、ほかのすべての関数ではもう存在しないものとして扱います。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 328 | 1.22 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_entities(uint64_t ctx, uint64_t world, const uint8_t* box_ptr, size_t box_len, uint32_t what, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | ワールド。 |
+| `box` | [`layout:Aabb`](types.md#aabb) | 直方体。 |
+| `what` | [`enum:LiveEntities`](types.md#liveentities) | どの種類か。1 つ以上のビット。 |
+
+結果: [`layouts:LiveEntity`](types.md#liveentity). エンティティ。
+
+## live_entity
+
+エンティティの現在の様子。もういなければ `not_found` を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 329 | 1.22 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_entity(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | エンティティ。プレイヤーのものでもかまいません。 |
+
+結果: [`layout:LiveEntity`](types.md#liveentity). エンティティ。
+
+## live_entity_by_uuid
+
+ある UUID のエンティティ。プレイヤーのものも含みます。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 330 | 1.22 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_entity_by_uuid(uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len, uint64_t* out);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `uuid` | [`layout:Uuid`](types.md#uuid) | UUID の値。 |
+
+結果: [`handle:entity`](README.md#handles). エンティティ。
+
+## live_entity_spawn
+
+エンティティをワールドに即座に追加します。`addFreshEntity` と同じです。プラグインのエンティティタイプには NBT は不要です。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 331 | 1.22 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_entity_spawn(uint64_t ctx, uint64_t world, uint64_t kind, const uint8_t* at_ptr, size_t at_len, const uint8_t* nbt_ptr, size_t nbt_len, uint64_t* out);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | ワールド。 |
+| `kind` | [`handle:registry_entry`](README.md#handles) | エンティティの種類。 |
+| `at` | [`layout:Location`](types.md#location) | 移動先。その `world` は読み取りません。 |
+| `nbt` | `bytes` | `/summon` が受け取る内容の名前なしバイナリ NBT コンパウンド、または空。 |
+
+結果: [`handle:entity`](README.md#handles). エンティティ。
+
+## live_item_spawn
+
+スタックをアイテムエンティティとして落とします。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 332 | 1.22 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_item_spawn(uint64_t ctx, uint64_t world, const uint8_t* at_ptr, size_t at_len, const uint8_t* motion_ptr, size_t motion_len, const uint8_t* stack_ptr, size_t stack_len, int32_t delay, uint64_t* out);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | ワールド。 |
+| `at` | [`layout:Vec3`](types.md#vec3) | 再生位置。 |
+| `motion` | [`layout:Vec3`](types.md#vec3) | その速度。 |
+| `stack` | `bytes` | アイテムスタック。 |
+| `delay` | `i32` | 何ティック拾えないか。永久に拾えないようにするには 32767。 |
+
+結果: [`handle:entity`](README.md#handles). アイテムエンティティ。
+
+## live_entity_remove
+
+エンティティをワールドから取り除きます。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 333 | 1.22 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_entity_remove(uint64_t ctx, uint64_t entity, uint32_t how);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | エンティティ。プレイヤーのものは指定できません。 |
+| `how` | [`enum:LiveRemove`](types.md#liveremove) | 消え方。 |
+
+成功時は 0 を返します。
+
+## live_entity_place
+
+間に何があるかを見ずに、エンティティをある位置へ動かします。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 334 | 1.22 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_entity_place(uint64_t ctx, uint64_t entity, const uint8_t* at_ptr, size_t at_len, uint32_t how);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | エンティティ。プレイヤーのものでもかまいません。 |
+| `at` | [`layout:Location`](types.md#location) | 移動先と向き。その `world` は、エンティティがいるワールドか 0 にします。 |
+| `how` | [`enum:LivePlace`](types.md#liveplace) | 移動の方法。 |
+
+成功時は 0 を返します。
+
+## live_entity_move
+
+エンティティをある距離だけ動かします。`Entity.move` と同じで、当たったものに止められ、ブロックと落下の効果も働きます。各軸で最大 1,000 ブロック動き、当たり判定とその経路は合わせて最大 33,554,432 ブロックに及びます。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 335 | 1.22 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_entity_move(uint64_t ctx, uint64_t entity, uint32_t mover, const uint8_t* motion_ptr, size_t motion_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | エンティティ。プレイヤーのものは指定できません。 |
+| `mover` | [`enum:LiveMover`](types.md#livemover) | 動かすもの。 |
+| `motion` | [`layout:Vec3`](types.md#vec3) | 距離。 |
+
+結果: [`layout:Vec3`](types.md#vec3). 動いた距離。
+
+## live_entity_motion
+
+エンティティの速度を設定します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 336 | 1.22 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_entity_motion(uint64_t ctx, uint64_t entity, const uint8_t* motion_ptr, size_t motion_len, uint32_t sync);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | エンティティ。プレイヤーのものでもかまいません。 |
+| `motion` | [`layout:Vec3`](types.md#vec3) | 速度。1 ティックあたりのブロック数。 |
+| `sync` | `bool` | クライアントに今送るかどうか。`hurtMarked`。 |
+
+成功時は 0 を返します。
+
+## live_entity_set
+
+エンティティの数値を 1 つ設定します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 337 | 1.22 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_entity_set(uint64_t ctx, uint64_t entity, uint32_t what, double value);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | エンティティ。プレイヤーのものでもかまいません。 |
+| `what` | [`enum:LiveField`](types.md#livefield) | どの数値か。 |
+| `value` | `f64` | 設定する値。真偽を表すものでは 0 か 1。 |
+
+成功時は 0 を返します。
+
+## live_entity_read
+
+エンティティの保存データ。`/data get entity` が示すものと同じです。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 338 | 1.22 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_entity_read(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | エンティティ。プレイヤーのものでもかまいません。 |
+
+結果: `bytes`. 名前なしバイナリ NBT コンパウンド。
+
+## live_entity_write
+
+エンティティのデータにデータを統合します。`/data merge entity` と同じです。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 339 | 1.22 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_entity_write(uint64_t ctx, uint64_t entity, const uint8_t* nbt_ptr, size_t nbt_len);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | エンティティ。プレイヤーのものは指定できません。 |
+| `nbt` | `bytes` | 名前なしバイナリ NBT コンパウンド。 |
+
+成功時は 0 を返します。
+
+## live_entity_kept
+
+プラグインがエンティティに保存しているもの。自身のタイプのエンティティでは NBT の最上位にあるもので、`/summon`、構造物、保存済みチャンクから来たものも含みます。ただし、どのエンティティも保存するものと、同期データの値は除きます。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 340 | 1.22 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_entity_kept(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | エンティティ。プレイヤーのものでもかまいません。 |
+
+結果: `bytes`. `live_entity_keep` が設定した名前なしバイナリ NBT コンパウンド、または空。
+
+## live_entity_keep
+
+プラグイン独自のデータをエンティティに保存します。エンティティとともに保存され、プラグイン自身のタイプのものなら NBT の最上位に、それ以外ではカスタムデータ `data` の、`calcite:` とプラグインの ID を合わせたキーの下に入ります。自身のエンティティでは、どのエンティティも保存するキーも `data` の下に入り、同期データと同じ名前のキーは、`live_entity_slot` が設定するため省かれます。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 341 | 1.22 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_entity_keep(uint64_t ctx, uint64_t entity, const uint8_t* nbt_ptr, size_t nbt_len);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | エンティティ。プレイヤーのものでもかまいません。 |
+| `nbt` | `bytes` | 名前なしバイナリ NBT コンパウンド。何も保存しない場合は空。 |
+
+成功時は 0 を返します。
+
+## live_entity_client
+
+今後、クライアントがプラグインのタイプのエンティティを見始めたときに、エンティティ自身のパケットの後に受け取るもの。保存されません。新しいエンティティの近くのプレイヤーは、`live_entity_spawn` が追加した時点で見ています。それらのプレイヤー（`live_watchers`）にはペイロードを自分で送ってください。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 342 | 1.22 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_entity_client(uint64_t ctx, uint64_t entity, const uint8_t* channel_ptr, size_t channel_len, const uint8_t* payload_ptr, size_t payload_len);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | エンティティ。 |
+| `channel` | `str` | 送信に使うカスタムペイロードのチャンネル。 |
+| `payload` | `bytes` | ペイロード。 |
+
+成功時は 0 を返します。
+
+## live_entity_slot
+
+プラグインのタイプのエンティティの同期データスロットを設定します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 343 | 1.22 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_entity_slot(uint64_t ctx, uint64_t entity, uint32_t slot, const uint8_t* value_ptr, size_t value_len);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | エンティティ。 |
+| `slot` | `u32` | エンティティタイプの `data` でのスロットの位置。0 から。 |
+| `value` | `bytes` | 値。スロットのコーデックがネットワークに書き込む形。 |
+
+成功時は 0 を返します。
+
+## live_entity_hurt
+
+エンティティにダメージを与えます。`hurtServer` と同じです。ほかのプラグインの保護が先に拒まなければ、その `entity_damage` ハンドラーが変更または取り消しできます。プラグインの種類のエンティティでは、代わりにその `hurt` コールバックが呼ばれます。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 344 | 1.22 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_entity_hurt(uint64_t ctx, uint64_t entity, const uint8_t* damage_ptr, size_t damage_len, float amount, uint64_t source, uint64_t direct);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | エンティティ。プレイヤーのものでもかまいません。 |
+| `damage` | `str` | ダメージタイプの ID。 |
+| `amount` | `f32` | ダメージの量。 |
+| `source` | [`handle:entity`](README.md#handles) | その背後にいる者、または 0。 ヌルハンドルを指定できます。 |
+| `direct` | [`handle:entity`](README.md#handles) | 当たったもの、または 0。 ヌルハンドルを指定できます。 |
+
+該当する場合は 1、そうでなければ 0 を返します。
+
+## live_entity_ride
+
+エンティティを別のエンティティに乗せます。`startRiding` と同じです。乗らなかった場合は false で、どちらかをほかのプラグインが保護している場合も同じです。降りることはそこでもできます。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 345 | 1.22 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_entity_ride(uint64_t ctx, uint64_t entity, uint64_t vehicle, uint32_t force);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | エンティティ。プレイヤーのものでもかまいません。 |
+| `vehicle` | [`handle:entity`](README.md#handles) | 乗る対象。降りるには 0。 ヌルハンドルを指定できます。 |
+| `force` | `bool` | 自力では乗れない場合でも乗せるかどうか。 |
+
+該当する場合は 1、そうでなければ 0 を返します。
+
+## live_entity_riders
+
+あるエンティティに乗っているエンティティを、その順序で返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 346 | 1.22 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_entity_riders(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | エンティティ。 |
+
+結果: `bytes`. そのハンドル。それぞれリトルエンディアンの `u64`。
+
+## live_entity_stack
+
+エンティティが持つ、身に着ける、または表示するスタックか、エンティティ自身であるスタック。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 347 | 1.22 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_entity_stack(uint64_t ctx, uint64_t entity, uint32_t slot, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | エンティティ。 |
+| `slot` | [`enum:LiveSlot`](types.md#liveslot) | どこにあるか。 |
+
+結果: `bytes`. スタック、または空。
+
+## live_entity_stack_set
+
+エンティティが持つ、身に着ける、または表示するスタックか、エンティティ自身であるスタックを設定します。見ているプレイヤーはすぐに受け取ります。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 348 | 1.22 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_entity_stack_set(uint64_t ctx, uint64_t entity, uint32_t slot, const uint8_t* stack_ptr, size_t stack_len);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | エンティティ。 |
+| `slot` | [`enum:LiveSlot`](types.md#liveslot) | どこにあるか。 |
+| `stack` | `bytes` | スタック、または空。 |
+
+成功時は 0 を返します。
+
+## live_watchers
+
+エンティティを見ているプレイヤー。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 349 | 1.22 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_watchers(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | エンティティ。プレイヤーは自分自身も見ています。 |
+
+結果: `bytes`. そのハンドル。それぞれリトルエンディアンの `u64`。
+
+## live_chunk_watchers
+
+チャンクを見ているプレイヤー。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 350 | 1.22 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_chunk_watchers(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | ワールド。 |
+| `chunk_x` | `i32` | チャンクの X 座標。 |
+| `chunk_z` | `i32` | チャンクの Z 座標。 |
+
+結果: `bytes`. そのハンドル。それぞれリトルエンディアンの `u64`。
+
+## live_player
+
+プレイヤーの現在の様子。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 351 | 1.22 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_player(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | プレイヤー。 |
+
+結果: [`layout:LivePlayer`](types.md#liveplayer). プレイヤー。
+
+## live_player_stack
+
+プレイヤーのインベントリのスタック。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 352 | 1.22 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_player_stack(uint64_t ctx, uint64_t player, uint32_t slot, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | プレイヤー。 |
+| `slot` | `u32` | スロット。0 から 35 はホットバーを先頭とするインベントリ、36 から 39 は足、脚、胴、頭、40 はオフハンド。 |
+
+結果: `bytes`. スタック、または空。
+
+## live_player_stack_set
+
+プレイヤーのインベントリのスタックを設定します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 353 | 1.22 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_player_stack_set(uint64_t ctx, uint64_t player, uint32_t slot, const uint8_t* stack_ptr, size_t stack_len);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | プレイヤー。 |
+| `slot` | `u32` | スロット。`live_player_stack` と同じです。 |
+| `stack` | `bytes` | スタック、または空。 |
+
+成功時は 0 を返します。
+
+## live_player_give
+
+スタックをプレイヤーのインベントリに入れます。`Inventory.add`。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 354 | 1.22 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_player_give(uint64_t ctx, uint64_t player, const uint8_t* stack_ptr, size_t stack_len, uint32_t drop, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | プレイヤー。 |
+| `stack` | `bytes` | アイテムスタック。 |
+| `drop` | `bool` | 入らない分を足元に落とすかどうか。 |
+
+結果: `bytes`. 入らず、落とされもしなかった分のスタック、または空。
+
+## live_player_cooldown
+
+プレイヤーがあるアイテムを使えない時間を読み取り、設定します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 355 | 1.22 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_player_cooldown(uint64_t ctx, uint64_t player, uint32_t item, int32_t ticks);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | プレイヤー。 |
+| `item` | `u32` | アイテムの実行時 ID。 |
+| `ticks` | `i32` | 今から何ティックか。そのままにするには -1。 |
+
+件数を返します。 呼び出し前に残っていたティック数。
+
+## live_player_grant
+
+プレイヤーに進捗の達成基準を与えます。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 356 | 1.22 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_player_grant(uint64_t ctx, uint64_t player, const uint8_t* advancement_ptr, size_t advancement_len, const uint8_t* criterion_ptr, size_t criterion_len);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | プレイヤー。 |
+| `advancement` | `str` | 進捗の ID。 |
+| `criterion` | `str` | 達成基準。空ならすべて。 |
+
+該当する場合は 1、そうでなければ 0 を返します。
+
+## live_player_stat_add
+
+プレイヤーの統計に加算します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 357 | 1.22 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_player_stat_add(uint64_t ctx, uint64_t player, const uint8_t* kind_ptr, size_t kind_len, const uint8_t* name_ptr, size_t name_len, int32_t amount);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | プレイヤー。 |
+| `kind` | `str` | 統計のタイプ。`minecraft:used` など。 |
+| `name` | `str` | 数えるもの。`minecraft:stick` など。 |
+| `amount` | `i32` | 加える量。 |
+
+成功時は 0 を返します。
+
+## live_player_using
+
+プレイヤーに、手に持つものの使用を開始または停止させます。アイテムの使用時間だけ続き、アイテムに固有の時間がなければ、プラグインが止めるまで続きます。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 358 | 1.22 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_player_using(uint64_t ctx, uint64_t player, uint32_t hand, uint32_t on);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | プレイヤー。 |
+| `hand` | `u32` | 0 はメインハンド、1 はオフハンド。 |
+| `on` | `bool` | 開始するかどうか。 |
+
+成功時は 0 を返します。
+
+## live_menu_open
+
+プレイヤーが開いているメニューを閉じて、プラグインのメニューを開きます。タイトルを渡していて、クライアントがメニュータイプを知らなければ `unsupported`。その中でのプレイヤーの操作は、live 呼び出しの `menu_click`、`menu_button`、`menu_close` として来ます。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 359 | 1.22 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_menu_open(uint64_t ctx, uint64_t player, uint64_t menu, const uint8_t* title_ptr, size_t title_len);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | プレイヤー。 |
+| `menu` | [`handle:registry_entry`](README.md#handles) | メニューの種類。 |
+| `title` | `bytes` | タイトルの名前なしバイナリ NBT テキストコンポーネント。自分でパケットを送るプラグインでは、空にすると何も送りません。 |
+
+件数を返します。 ウィンドウの番号。
+
+## live_menu_slots
+
+プレイヤーが開いているプラグインのメニューの中身をすべて伝えます。クライアントには、まだ持っていないものだけを送ります。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 360 | 1.22 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_menu_slots(uint64_t ctx, uint64_t player, const uint8_t* stacks_ptr, size_t stacks_len, const uint8_t* carried_ptr, size_t carried_len);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | プレイヤー。 |
+| `stacks` | `bytes` | 各スロットのスタック。長さをリトルエンディアンの `u32` で前に付けます。 |
+| `carried` | `bytes` | カーソルのスタック、または空。 |
+
+成功時は 0 を返します。
+
+## live_menu_slot
+
+プレイヤーが開いているプラグインのメニューのスタックを 1 つ送ります。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 361 | 1.22 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_menu_slot(uint64_t ctx, uint64_t player, int32_t slot, const uint8_t* stack_ptr, size_t stack_len);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | プレイヤー。 |
+| `slot` | `i32` | スロット。カーソルなら -1。 |
+| `stack` | `bytes` | スタック、または空。 |
+
+成功時は 0 を返します。
+
+## live_menu_number
+
+プレイヤーが開いているプラグインのメニューの数値を 1 つ送ります。`ContainerData`。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 362 | 1.22 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_menu_number(uint64_t ctx, uint64_t player, uint32_t index, int32_t value);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | プレイヤー。 |
+| `index` | `u32` | どの数値か。 |
+| `value` | `i32` | 数値。-32768 から 32767。 |
+
+成功時は 0 を返します。
+
+## live_menu_close
+
+プレイヤーが開いているプラグインのメニューを閉じます。live 呼び出し `menu_close` は来ません。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 363 | 1.22 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_menu_close(uint64_t ctx, uint64_t player);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | プレイヤー。 |
+
+成功時は 0 を返します。
+
+## live_container
+
+ある位置のブロックのコンテナ。チェストなどで、ラージチェストでは両方を含みます。なければ `not_found` を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 364 | 1.22 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_container(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | ワールド。 |
+| `x` | `i32` | X 座標。 |
+| `y` | `i32` | Y 座標。 |
+| `z` | `i32` | Z 座標。 |
+
+件数を返します。 スロット数。
+
+## live_container_read
+
+コンテナのスロットの中身。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 365 | 1.22 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_container_read(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | ワールド。 |
+| `x` | `i32` | X 座標。 |
+| `y` | `i32` | Y 座標。 |
+| `z` | `i32` | Z 座標。 |
+
+結果: `bytes`. スタックがあるスロットごとに、番号とスタックの長さをリトルエンディアンの `u32` で、続いてスタックを並べたもの。
+
+## live_container_set
+
+コンテナのスロットを設定し、それを見ているものに知らせます。ほかのプラグインがそれを、またはラージチェストのどちらかの半分を保護していれば `conflict`。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 366 | 1.22 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_container_set(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t slot, const uint8_t* stack_ptr, size_t stack_len);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | ワールド。 |
+| `x` | `i32` | X 座標。 |
+| `y` | `i32` | Y 座標。 |
+| `z` | `i32` | Z 座標。 |
+| `slot` | `u32` | スロット。 |
+| `stack` | `bytes` | スタック、または空。 |
+
+成功時は 0 を返します。
+
+## live_container_side
+
+ある面から届くコンテナのスロット。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 367 | 1.22 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_container_side(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t side, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | ワールド。 |
+| `x` | `i32` | X 座標。 |
+| `y` | `i32` | Y 座標。 |
+| `z` | `i32` | Z 座標。 |
+| `side` | `u32` | 面。0 下、1 上、2 北、3 南、4 西、5 東。 |
+
+結果: `bytes`. 各スロットの番号。リトルエンディアンの `u32`。
+
+## live_container_may
+
+スタックをコンテナのスロットに入れられるか、またはそこから取り出せるか。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 368 | 1.22 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_container_may(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t slot, const uint8_t* stack_ptr, size_t stack_len, uint32_t side, uint32_t take);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | ワールド。 |
+| `x` | `i32` | X 座標。 |
+| `y` | `i32` | Y 座標。 |
+| `z` | `i32` | Z 座標。 |
+| `slot` | `u32` | スロット。 |
+| `stack` | `bytes` | アイテムスタック。 |
+| `side` | `u32` | 通る面。面を通らない場合は 6。 |
+| `take` | `bool` | 取り出すかどうか。 |
+
+該当する場合は 1、そうでなければ 0 を返します。
+
+## live_tag
+
+タグの中身。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 369 | 1.22 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_tag(uint64_t ctx, const uint8_t* registry_ptr, size_t registry_len, const uint8_t* tag_ptr, size_t tag_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `registry` | `str` | レジストリ。`minecraft:item` など。 |
+| `tag` | `str` | `#` を付けないタグの ID。 |
+
+結果: `bytes`. 各エントリの実行時 ID。リトルエンディアンの `u32` で、タグの順序に並びます。
+
+## live_resources
+
+フォルダーとその下にあるデータパックのファイル。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 370 | 1.22 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_resources(uint64_t ctx, const uint8_t* folder_ptr, size_t folder_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `folder` | `str` | 各名前空間の中のフォルダー。`recipe` や `recipe/crafting` など。 |
+
+結果: `bytes`. `create:recipe/crafting/shaft.json` のように、フォルダーと拡張子を含む各ファイルの ID。それぞれゼロバイトで終わり、並べ替え済みです。
+
+## live_resource
+
+データパックのファイル。それを持つ最も優先度の高いパックのものを返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 371 | 1.22 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_resource(uint64_t ctx, const uint8_t* id_ptr, size_t id_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `id` | `str` | ファイル。`live_resources` が返す名前で指定します。 |
+
+結果: `bytes`. その中身。
+
+## live_item
+
+アイテムの既定のコンポーネント。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 372 | 1.22 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_item(uint64_t ctx, uint32_t item, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `item` | `u32` | アイテムの実行時 ID。 |
+
+結果: `bytes`. 各コンポーネントを ID ごとに収めた名前なしバイナリ NBT コンパウンド。データパックで書く形と同じです。
+
+## live_burn_time
+
+かまどの燃料としてアイテムが燃える時間。燃えなければ 0。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 373 | 1.22 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_burn_time(uint64_t ctx, const uint8_t* stack_ptr, size_t stack_len);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `stack` | `bytes` | アイテムスタック。 |
+
+件数を返します。 ティック数。
+
+## live_act
+
+プレイヤーなしで、プレイヤーがスタックを手に持って行うことをします。スタックを使う、ブロックを壊す、エンティティを攻撃する、のいずれかです。ほかのプラグインのうち、尋ねるのは `entity_damage` と `entity_heal` のハンドラーだけです。ほかのプラグインの保護がプラグインに許さないものは変わらず、そのときは 0 と元のままのスタックを返します。統計も進捗も付かず、倒しても経験値は出ず、置くブロックの邪魔にもなりません。使ったり壊したりしたプラグインのブロックに、`use`、`before_break`、`break` は呼ばれません。食べる、弓を引くなど時間のかかる使用は始まるだけで、1 と元のままのスタックを返します。壊したブロックや倒したモブのドロップはワールドに残ります。`living_drops` は呼び出しの後に来ます。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 374 | 1.22 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_act(uint64_t ctx, uint64_t world, const uint8_t* act_ptr, size_t act_len, const uint8_t* stack_ptr, size_t stack_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | ワールド。 |
+| `act` | [`layout:LiveAct`](types.md#liveact) | 何を、どこで、誰が行うか。 |
+| `stack` | `bytes` | メインハンドのスタック、または空。 |
+
+結果: `bytes`. 結果。何かをした場合は 1、そうでなければ 0 をリトルエンディアンの `u32` で、続いて手に残ったスタックを長さを前に付けて、同じ形式で、プレイヤーのインベントリに入るはずだった各スタックを並べます。
+
+## live_stack_encode
+
+スタックを、それを含むペイロードのために、ゲームのパケットが書き込む形で返します。`ItemStack.OPTIONAL_STREAM_CODEC`。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 375 | 1.22 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_stack_encode(uint64_t ctx, const uint8_t* stack_ptr, size_t stack_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `stack` | `bytes` | アイテムスタック。 |
+
+結果: `bytes`. パケットでのスタックのバイト列。
+
+## live_stack_decode
+
+ゲームのパケットが書き込む形のスタックを読み取ります。バイト列がスタックで始まらなければ `bad_argument`。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 376 | 1.22 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_stack_decode(uint64_t ctx, const uint8_t* data_ptr, size_t data_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `data` | `bytes` | バイト列。スタックの後に続きがあってもかまいません。 |
+
+結果: `bytes`. スタックが占めたバイト数をリトルエンディアンの `u32` で、続いてスタック。
+
+## live_stack_json
+
+レシピの結果など、データパックで書く形の JSON からスタックを読み取ります。`id`、`count`、`components` です。読めなければ `bad_argument`。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 377 | 1.22 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_stack_json(uint64_t ctx, const uint8_t* json_ptr, size_t json_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `json` | `str` | JSON。 |
+
+結果: `bytes`. アイテムスタック。
+
+## live_may_build
+
+プレイヤーが、自分のいるワールドのある位置のブロックを変更できるかどうか。`mayInteract`。スポーン地点の保護の外にあるかオペレーターであること、ワールドボーダーの内側にあること、どのプラグインの `world_guards_set` もそこでの建築や破壊を禁じていないことが条件です。ゲームモードは考慮しません。それには `live_may_use` を使います。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 378 | 1.22 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_may_build(uint64_t ctx, uint64_t player, int32_t x, int32_t y, int32_t z);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | プレイヤー。 |
+| `x` | `i32` | X 座標。 |
+| `y` | `i32` | Y 座標。 |
+| `z` | `i32` | Z 座標。 |
+
+該当する場合は 1、そうでなければ 0 を返します。
+
+## live_craft
+
+クラフトグリッドから何ができるかを調べます。花火、染色、修理などの特別なレシピも含みます。何もできなければ `not_found`。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 379 | 1.22 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_craft(uint64_t ctx, uint64_t world, uint32_t width, uint32_t height, const uint8_t* grid_ptr, size_t grid_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | ワールド。地図のレシピはこのワールドの地図を読みます。 |
+| `width` | `u32` | グリッドの幅。1 から 16。 |
+| `height` | `u32` | 高さ。1 から 16。 |
+| `grid` | `bytes` | 行ごとに並べたスタック。それぞれ長さをリトルエンディアンの `u32` で前に付けます。 |
+
+結果: `bytes`. レシピの ID を長さをリトルエンディアンの `u32` で前に付けて、続いて同じ形式で、できるもの、そして 1 回のクラフトがグリッドの各スロットに取ったアイテムの代わりに残すものを並べます。単に消費される場合は空です。
+
+## live_player_stacks
+
+プレイヤーのインベントリのすべてのスタック。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 380 | 1.22 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_player_stacks(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | プレイヤー。 |
+
+結果: `bytes`. `live_player_stack` の番号でスロット 0 から 40 のスタック。それぞれ長さをリトルエンディアンの `u32` で前に付けます。
+
+## live_block_shape
+
+ある面の隣のブロックの形が変わったとき、ある位置のブロック状態が何になるかを返します。`updateShape`。何も設定しませんが、実際と同じように、その状態がそこにティックを予約することがあります。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 381 | 1.22 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_block_shape(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t state, uint32_t side);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | ワールド。 |
+| `x` | `i32` | X 座標。 |
+| `y` | `i32` | Y 座標。 |
+| `z` | `i32` | Z 座標。 |
+| `state` | `u32` | ブロック状態。 |
+| `side` | `u32` | 隣のブロックがある面。0 下、1 上、2 北、3 南、4 西、5 東。 |
+
+件数を返します。 変化後のブロック状態。
+
+## live_block_entity_client
+
+任意のブロックエンティティについてクライアントに送られる内容を、`id` を付けて返します。`getUpdateTag`。なければ `not_found`。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 382 | 1.22 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_block_entity_client(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | ワールド。 |
+| `x` | `i32` | X 座標。 |
+| `y` | `i32` | Y 座標。 |
+| `z` | `i32` | Z 座標。 |
+
+結果: `bytes`. 名前なし NBT コンパウンド。
+
+## live_portal_exit
+
+ネザーポータルのブロックが、そこから入るものをどこへ導くか。サーバーはそのためにチャンクをロードし、向こう側にポータルがなければ作りますが、呼び出し中にはできません。最初の呼び出しは `conflict` を返し、ティックの終わりに、`tick_end` より前に調べられます。その後 100 ティックの間は、同じ呼び出しが答えを返します。どこにも通じなければ `not_found`。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 383 | 1.22 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_portal_exit(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t side, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | ポータルがあるワールド。 |
+| `x` | `i32` | ポータルのブロックの X。 |
+| `y` | `i32` | その Y。 |
+| `z` | `i32` | その Z。 |
+| `side` | `u32` | 入るものの向き。2 北、3 南、4 西、5 東。 |
+
+結果: [`layout:LivePortalExit`](types.md#liveportalexit). 出てくる場所。
+
+## live_entity_effect
+
+生きているエンティティに効果を即座に与えます。プレイヤーでもかまいません。`addEffect`。または 1 つかすべてを取り除きます。`removeEffect` と `removeAllEffects`。それで効果が変わったかどうかを返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 384 | 1.22 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_entity_effect(uint64_t ctx, uint64_t entity, const uint8_t* effect_ptr, size_t effect_len, int32_t ticks, int32_t amplifier, uint32_t flags);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | エンティティ。 |
+| `effect` | `str` | 効果の ID。`ticks` が 0 のとき、空ならすべての効果。 |
+| `ticks` | `i32` | 続く時間。-1 で永久、0 で取り除きます。 |
+| `amplifier` | `i32` | レベルから 1 を引いた値。0 から 255。 |
+| `flags` | `u32` | ビット: 1 ビーコンのような周囲の効果、2 パーティクル、4 アイコン。 |
+
+該当する場合は 1、そうでなければ 0 を返します。
+
+## live_fluid_tick
+
+ある位置の液体のティックを予約するか、そこで待っている液体のティックを取り消します。ティックを行う液体がなければ何も起きません。別のプラグインが保護している場合は `conflict` です。ただし、そこがプラグイン自身のブロックなら変更できます。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 385 | 1.22 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_fluid_tick(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, int32_t delay);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | ワールド。 |
+| `x` | `i32` | X 座標。 |
+| `y` | `i32` | Y 座標。 |
+| `z` | `i32` | Z 座標。 |
+| `delay` | `i32` | 何ティック後か。待っているものを取り消すには -1。 |
+
+成功時は 0 を返します。
+
+## live_scores
+
+スコアボードの目的のスコア。その目的がなければ `not_found`。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 386 | 1.22 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_scores(uint64_t ctx, const uint8_t* objective_ptr, size_t objective_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `objective` | `str` | 目的の名前。 |
+
+結果: `bytes`. タイトルの名前なし NBT テキストコンポーネントを、長さをリトルエンディアンの `u32` で前に付けて、続いてスコアごとに、プレイヤーの名前かエンティティの UUID である持ち主を同じ形式で長さを前に付けて、スコアをリトルエンディアンの `i32` で並べます。
+
+## live_objective_add
+
+スコアボードの目的を追加します。その名前のものがすでにあれば false を返し、それはそのまま残ります。基準が不明なら `not_found`。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 387 | 1.22 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_objective_add(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* criterion_ptr, size_t criterion_len, const uint8_t* title_ptr, size_t title_len);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `name` | `str` | その名前。 |
+| `criterion` | `str` | 数えるもの。手動で設定するだけのものには `dummy`。 |
+| `title` | `bytes` | タイトルの名前なし NBT テキストコンポーネント。空なら名前を使います。 |
+
+該当する場合は 1、そうでなければ 0 を返します。
+
+## live_score_set
+
+スコアを設定します。その目的がなければ `not_found`、`health` のようにゲームが自分で数える基準のものでは `conflict`。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 388 | 1.22 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_score_set(uint64_t ctx, const uint8_t* objective_ptr, size_t objective_len, const uint8_t* holder_ptr, size_t holder_len, int32_t value);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `objective` | `str` | 目的の名前。 |
+| `holder` | `str` | 誰のスコアか。プレイヤーの名前、または任意の文字列。 |
+| `value` | `i32` | スコア。 |
+
+成功時は 0 を返します。
+
+## live_player_stat_value
+
+プレイヤーの統計を読み取ります。一度も数えていなければ 0。不明な統計では `not_found`。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 389 | 1.22 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_player_stat_value(uint64_t ctx, uint64_t player, const uint8_t* kind_ptr, size_t kind_len, const uint8_t* name_ptr, size_t name_len);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | プレイヤー。 |
+| `kind` | `str` | 統計のタイプ。たとえば `minecraft:custom` や `minecraft:used`。 |
+| `name` | `str` | 数えるもの。 |
+
+件数を返します。 数えた値。
+
+## live_text_resolve
+
+テキストコンポーネントのスコア、セレクター、NBT を、それが表すものに置き換えます。`ComponentUtils.resolve`。ある位置のコマンドブロックが行うのと同じです。読めないものがあれば `bad_argument`。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 390 | 1.22 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_text_resolve(uint64_t ctx, uint64_t world, const uint8_t* text_ptr, size_t text_len, int32_t x, int32_t y, int32_t z, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | ワールド。 |
+| `text` | `bytes` | テキストの名前なし NBT テキストコンポーネント。 |
+| `x` | `i32` | 対象のブロックの X。 |
+| `y` | `i32` | その Y。 |
+| `z` | `i32` | その Z。 |
+
+結果: `bytes`. テキストの名前なし NBT テキストコンポーネント。
+
+## live_entity_level
+
+エンティティを別のワールドの位置へ移します。`teleportTo`。プレイヤーでもかまいません。乗っているものから降ろし、乗っているものすべてを連れていきます。その後しばらくはポータルを使えません。`setPortalCooldown`。そこのチャンクが完全にロードされていなければ `not_found`、プラグインがプレイヤーのテレポートを拒否した場合やエンティティがすでにそのワールドにいる場合は `conflict`。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 391 | 1.22 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_entity_level(uint64_t ctx, uint64_t entity, uint64_t world, const uint8_t* at_ptr, size_t at_len, uint64_t* out);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | エンティティ。 |
+| `world` | [`handle:world`](README.md#handles) | 別のワールド。 |
+| `at` | [`layout:Location`](types.md#location) | 移動先。その `world` は読み取りません。 |
+
+結果: [`handle:entity`](README.md#handles). 移動先でのエンティティ。以前のハンドルはもう使わないでください。プレイヤーのもの以外は無効になります。
+
+## live_entity_box
+
+プラグインのタイプのエンティティの当たり判定を設定します。`setBoundingBox`。もう一度設定するまで、位置に対して同じままエンティティとともに動きます。直方体の中のエンティティを探すものは、バニラと同じく、その直方体が触れる 16 ブロックのセクションから 2 ブロック以内に位置がある場合だけ、このエンティティを見つけます。保存されません。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 392 | 1.22 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_entity_box(uint64_t ctx, uint64_t entity, const uint8_t* box_ptr, size_t box_len);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | エンティティ。 |
+| `box` | [`layout:Aabb`](types.md#aabb) | ワールド座標での直方体。最大 33,554,432 ブロック。 |
+
+成功時は 0 を返します。
+
+## live_entity_seat
+
+プラグインのタイプのエンティティの上で、座席の代わりに乗り手の足を置く場所を設定します。すでに乗っているものはすぐにそこへ移り、もう一度設定するか乗り手が降りるまで、毎ティックそこにいます。これから乗るものには、`live_entity_ride` の前に設定してください。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 393 | 1.22 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_entity_seat(uint64_t ctx, uint64_t vehicle, uint64_t rider, const uint8_t* offset_ptr, size_t offset_len);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `vehicle` | [`handle:entity`](README.md#handles) | 乗っているもの、またはこれから乗るもの。 |
+| `rider` | [`handle:entity`](README.md#handles) | 乗り手。プレイヤーのものでもかまいません。 |
+| `offset` | [`layout:Vec3`](types.md#vec3) | 乗り物の位置から乗り手の足まで。乗り物とともに回転せず、乗り手の支えられ方による分も引きません。 |
+
+成功時は 0 を返します。
+
+## live_entity_held
+
+乗っているものがエンティティを足からどれだけ上で支えているか。`getVehicleAttachmentPoint`。今の向きに回転しています。座席からこれを引くと足の位置になります。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 394 | 1.22 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_entity_held(uint64_t ctx, uint64_t rider, uint64_t vehicle, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `rider` | [`handle:entity`](README.md#handles) | 乗り手。プレイヤーのものでもかまいません。 |
+| `vehicle` | [`handle:entity`](README.md#handles) | 乗っているもの、または乗る予定のもの。 |
+
+結果: [`layout:Vec3`](types.md#vec3). 距離。
+
+## live_entity_spawn_data
+
+タイプを知っているクライアントが、プラグインのタイプのエンティティを見始めたときに `add_entity` の代わりに受け取るもの。本体が `add_entity` のもので、先頭がエンティティの ID、その後にここで渡すペイロードが続くカスタムペイロードです。保存されません。`live_entity_spawn` が追加するエンティティの近くのプレイヤーは、live 呼び出しの終わりに、その呼び出しが送るどのペイロードよりも先にエンティティのパケットを受け取るため、追加した直後に設定してください。すでに見ているプレイヤーには何も送りません。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 395 | 1.22 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_entity_spawn_data(uint64_t ctx, uint64_t entity, const uint8_t* channel_ptr, size_t channel_len, const uint8_t* payload_ptr, size_t payload_len, uint32_t when_seen);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | エンティティ。 |
+| `channel` | `str` | カスタムペイロードのチャンネル。空なら `add_entity` に戻します。 |
+| `payload` | `bytes` | `add_entity` の本体の後に続くもの。 |
+| `when_seen` | `bool` | プレイヤーが見始めるたびに、live 呼び出し `entity_seen` でペイロードを尋ねるかどうか。その場合、ここで渡すものは、この live 呼び出しが終わる前に見始めるプレイヤーだけに使われ、空でもかまいません。 |
+
+成功時は 0 を返します。
+
+## live_entity_numbered
+
+ワールド内で、あるネットワーク ID を持つエンティティ。プレイヤーのものも含みます。`Level.getEntity`。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 396 | 1.22 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_entity_numbered(uint64_t ctx, uint64_t world, int32_t id, uint64_t* out);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | ワールド。 |
+| `id` | `i32` | ネットワーク ID。 |
+
+結果: [`handle:entity`](README.md#handles). エンティティ。
+
+## live_entity_extra
+
+プラグインのものでないエンティティに、MOD 独自の `defineId` のように、バニラのクラスが持つものより後の同期値を与えるか、再び設定します。値が変わった場合、ティックの終わりに専用のパケットで、エンティティを見ているプレイヤー（それが表すプレイヤーも含む）と、後から見始めるプレイヤーに送られます。受け取るのは、プラグインのエンティティタイプ、アイテム、またはブロックを持つクライアントだけです。保存されず、別のワールドへ行ったエンティティは別のエンティティになります。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 397 | 1.22 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_entity_extra(uint64_t ctx, uint64_t entity, uint32_t place, uint32_t serializer, const uint8_t* value_ptr, size_t value_len);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | エンティティ。プレイヤーのものでもかまいません。 |
+| `place` | `u32` | どれか。0 は、バニラのクラスが持つ最後のものの次です。 |
+| `serializer` | `u32` | シリアライザーのネットワーク ID。クライアントの番号付けによります。 |
+| `value` | `bytes` | シリアライザーが書き込む形の値。空ならもう送りません。受け取ったクライアントはそれを保ちます。 |
+
+成功時は 0 を返します。
+
+## live_entity_watch
+
+バニラのあるタイプのエンティティについて、live 呼び出しを増やすよう求めます。モブ、トロッコ、ボートのタイプ、またはアイテムです。インスタンスが終わるまで有効です。すでにいるものについても、この呼び出しが終わった後に `entity_load` が来ます。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 398 | 1.22 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_entity_watch(uint64_t ctx, uint64_t kind, uint32_t what);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `kind` | [`handle:registry_entry`](README.md#handles) | エンティティタイプ。バニラのものに限ります。 |
+| `what` | `u32` | `LiveWatch` のビット。何も求めないなら 0。 |
+
+成功時は 0 を返します。
+
+## live_block_projectile
+
+鐘が鳴る、コーラスフラワーが壊れるなど、バニラのブロックが飛び道具を受けたときにすることを行います。`onProjectileHit`。飛び道具に反応するブロックかどうかを返します。飛び道具からは、速さ、燃えているかどうか、タイプを読み取ります。`projectile_hit` でもコールバックでも、プラグインには知らせません。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 399 | 1.22 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_block_projectile(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t side, const uint8_t* at_ptr, size_t at_len, uint64_t projectile, uint64_t owner);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | ワールド。 |
+| `x` | `i32` | ブロックの X。 |
+| `y` | `i32` | その Y。 |
+| `z` | `i32` | その Z。 |
+| `side` | `u32` | 当たった面。0 下、1 上、2 北、3 南、4 西、5 東。 |
+| `at` | [`layout:Vec3`](types.md#vec3) | 当たった場所。 |
+| `projectile` | [`handle:entity`](README.md#handles) | そのワールドの飛び道具。 |
+| `owner` | [`handle:entity`](README.md#handles) | 持ち主。`getOwner`。なければ 0。 ヌルハンドルを指定できます。 |
+
+該当する場合は 1、そうでなければ 0 を返します。
+
+## live_entity_attacked
+
+生きているエンティティが別のエンティティにダメージを与えた後の、ダメージ以外の処理を行います。攻撃者は最後に傷つけた者になり（`setLastHurtMob`）、飼いならしたオオカミが相手に向かいます。被害者が身に着けているものと攻撃者が持つもののエンチャントも、棘の鎧の反撃のように働きます（`EnchantmentHelper.doPostAttackEffects`）。`live_entity_hurt` が 1 を返した後に呼び出してください。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 400 | 1.22 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_entity_attacked(uint64_t ctx, uint64_t victim, uint64_t attacker, uint64_t direct, const uint8_t* damage_ptr, size_t damage_len);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `victim` | [`handle:entity`](README.md#handles) | ダメージを受けたもの。 |
+| `attacker` | [`handle:entity`](README.md#handles) | その背後にいる者、または 0。 ヌルハンドルを指定できます。 |
+| `direct` | [`handle:entity`](README.md#handles) | 飛び道具など、ダメージを直接与えたもの。被害者のワールドにいるもの。攻撃者自身なら 0。 ヌルハンドルを指定できます。 |
+| `damage` | `str` | ダメージタイプの ID。 |
+
+成功時は 0 を返します。
+
+## live_entity_event
+
+エンティティのイベントを、見ているプレイヤーに送ります。それが表すプレイヤーにも送ります。`broadcastEntityEvent`。たとえば 46 はテレポートのパーティクルです。反応するのはクライアントだけです。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 401 | 1.22 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_entity_event(uint64_t ctx, uint64_t entity, uint32_t event);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | エンティティ。 |
+| `event` | `u32` | イベントの番号。0 から 127。 |
+
+成功時は 0 を返します。
+
+## live_tree
+
+苗木がそこで何に育つかを、育てずに調べます。木は専用のワールドで育てます。苗木の下は一面、苗木の下のブロック（`#minecraft:dirt` のものはすべて土）で、周囲の 8 か所のうち同じ種類の苗木も隣にあり、ほかは空気です。ワールドの乱数を使い、その後の乱数は実際に育ったのと同じように続きます。ポドゾルはどこにも置きません。ワールドでの最初の呼び出しは、木を育てるものを作るため時間がかかります。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 402 | 1.22 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_tree(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t state, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | ワールド。 |
+| `x` | `i32` | 苗木の X。 |
+| `y` | `i32` | その Y。 |
+| `z` | `i32` | その Z。 |
+| `state` | `u32` | そのブロック状態の実行時 ID。 |
+
+結果: `bytes`. 木が設定した各ブロックの最終的な状態。苗木からの X、Y、Z をそれぞれリトルエンディアンの `i32` で、状態をリトルエンディアンの `u32` で表します。育つ元の苗木があった場所は空気です。育たなければ空です。
+
+## live_entity_through
+
+エンティティに 1 つのブロックを通り抜けさせ、そのブロックとは衝突しなくします。一度に 1 ブロックだけで、保存されません。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 403 | 1.22 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_entity_through(uint64_t ctx, uint64_t entity, int32_t x, int32_t y, int32_t z, uint32_t on);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | エンティティ。プレイヤーのものでもかまいません。 |
+| `x` | `i32` | ブロックの X。 |
+| `y` | `i32` | その Y。 |
+| `z` | `i32` | その Z。 |
+| `on` | `bool` | false なら、前のブロックがどこであっても、ブロックなしにします。 |
+
+成功時は 0 を返します。
+
+## live_dispense
+
+ディスペンサーなしで、そこにあるディスペンサーと同じように、アイテムの `minecraft:dispense_behavior` に従ってスタックの 1 個を放ちます。音と煙も出ます。周囲のチャンクがロードされていなければ `not_found`、前の場所をほかのプラグインが保護していれば `conflict`。プラグイン自身のアイテムには尋ねません。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 404 | 1.22 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_dispense(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t state, const uint8_t* stack_ptr, size_t stack_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | ワールド。 |
+| `x` | `i32` | ディスペンサーの X。 |
+| `y` | `i32` | その Y。 |
+| `z` | `i32` | その Z。 |
+| `state` | `u32` | ブロック状態の実行時 ID。`facing` が向きを決めます。 |
+| `stack` | `bytes` | アイテムスタック。 |
+
+結果: `bytes`. 残ったスタック。1 個減ったもの、消耗したもの、変化したもの、または何も起きなければ元のまま。複数のうち 1 個から残る空のバケツのように、ほかに残ったものは前に投げ出されます。
+
+## live_entity_block_effects
+
+プラグイン自身のエンティティにブロックを作用させます。`applyEffectsFromBlocks`。前のティックの開始時の位置から今の位置までの、ポータル、クモの巣、気泡柱、粉雪、ハチミツ、感圧板、トリップワイヤー、火、水、そしてプラグインの `inside` と `step_on` が対象です。プラグインが動かすものでは、毎ティック、移動の後に 1 回呼び出してください。ポータルは次のティックで通過させます。物理演算のないものには何も作用しません。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 405 | 1.22 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_entity_block_effects(uint64_t ctx, uint64_t entity, uint32_t alive, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | エンティティ。 |
+| `alive` | `bool` | 生きているエンティティとして数えるかどうか。石の感圧板、スイートベリーの低木、焚き火、マグマブロックが作用します。 |
+
+結果: `bytes`. ダメージを与えるはずのもの。順番に、それぞれダメージタイプの実行時 ID（リトルエンディアンの `u32`）と量（リトルエンディアンの `f32`）。実際にはダメージを受けず、`fire_ticks` は設定され消されますが、減っていきません。どちらもプラグインが行います。
+
+## live_may_build_as
+
+サーバーにいなくてもよい相手について、UUID で `live_may_build` と同じことを調べます。オペレーターであるか、位置がスポーン地点の保護の外にあり、かつワールドボーダーとワールドの高さの内側で、どのプラグインの `world_guards_set` も建築や破壊を禁じていないかどうかです。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 406 | 1.22 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_may_build_as(uint64_t ctx, uint64_t world, const uint8_t* uuid_ptr, size_t uuid_len, int32_t x, int32_t y, int32_t z);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | ワールド。 |
+| `uuid` | [`layout:Uuid`](types.md#uuid) | その UUID。 |
+| `x` | `i32` | X 座標。 |
+| `y` | `i32` | Y 座標。 |
+| `z` | `i32` | Z 座標。 |
+
+該当する場合は 1、そうでなければ 0 を返します。
+
+## live_block_boxes
+
+プラグインのブロックに、その場所で専用の直方体を与え、状態の `collision` と `outline` の代わりにします。動くものはこれに止められ、飛び道具は当たり、`live_clip` を含む輪郭で調べる線も当たります。状態の `collision` が空の場合は `outline` としてだけ働き、飛び道具を含め、動くものは止められません。定義に `own_shape` があるブロックだけが対象で、なければ `unsupported` です。ブロック、ブロックエンティティ、チャンクのいずれかがなくなると消え、保存もクライアントへの送信もされません。ブロックエンティティのロード時と、形を決めるものが変わったときに設定してください。ブロックの上に立つものや下がるものは、引き続き `support` に従います。チャンクがロードされていなければ `not_found`。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 407 | 1.22 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_block_boxes(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, const uint8_t* boxes_ptr, size_t boxes_len, uint32_t set);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | ワールド。 |
+| `x` | `i32` | X 座標。 |
+| `y` | `i32` | Y 座標。 |
+| `z` | `i32` | Z 座標。 |
+| `boxes` | `bytes` | 最大 64 個の直方体。それぞれ `x0`、`y0`、`z0`、`x1`、`y1`、`z1` をリトルエンディアンの `f32` で、ブロックの 16 分の 1 単位、-16 から 32 の範囲で表します。何も当たらないブロックでは 0 個です。 |
+| `set` | `bool` | false なら、直方体なしで状態の形に戻します。 |
+
+成功時は 0 を返します。
+
+## live_may_use
+
+プレイヤーのゲームモードで、スタックをブロックに使えるか、またはそのスタックでブロックを壊せるか。`mayUseItemAt` と `blockActionRestricted`。建築できるなら常に可能で、そうでなければ、アドベンチャーモードで、スタックの `can_place_on` か `can_break` にそのブロックがある場合に可能です。スペクテイターは何も壊せません。スポーン地点の保護とワールドボーダーは `live_may_build` が扱います。チャンクがロードされていなければ `not_found`。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 408 | 1.22 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_may_use(uint64_t ctx, uint64_t player, int32_t x, int32_t y, int32_t z, const uint8_t* stack_ptr, size_t stack_len, uint32_t breaks);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | プレイヤー。 |
+| `x` | `i32` | 隣の場所ではなく、ブロック自身の X。 |
+| `y` | `i32` | Y 座標。 |
+| `z` | `i32` | Z 座標。 |
+| `stack` | `bytes` | スタック。素手なら空。 |
+| `breaks` | `bool` | ブロックを壊すかどうか。そうでなければスタックをブロックに使います。 |
+
+該当する場合は 1、そうでなければ 0 を返します。
+
+## live_entity_swing
+
+プレイヤー、モブ、または防具立ての腕を、見ているプレイヤーに対して振ります。`SwingAnimation.DEFAULT` での `swing` です。バニラと同じく、前の振りが前半の間は何も送らず、その手のアイテムの `swings` が false のプレイヤーでも何も送りません。プレイヤーの攻撃の強さは変わりません。生きていないものには `bad_argument`。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 409 | 1.22 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_entity_swing(uint64_t ctx, uint64_t entity, uint32_t hand, uint32_t to_self);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | 誰の腕か。 |
+| `hand` | `u32` | 手。0 メイン、1 オフハンド。 |
+| `to_self` | `bool` | プレイヤー自身のクライアントにも知らせるかどうか。クライアントが自分で始めたのではない振りに使います。ほかのものでは読み取りません。 |
+
+成功時は 0 を返します。
+
+## live_map
+
+地図の内容。データがない地図では `not_found`。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 410 | 1.22 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_map(uint64_t ctx, int32_t map, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `map` | `i32` | その ID。スタックの `minecraft:map_id`。 |
+
+結果: [`layout:LiveMap`](types.md#livemap). 地図。
+
+## live_map_mark
+
+地図に印を付けるか、そのキーを持つプラグインの印を変えます。表示されるかどうかを返し、地図の中心から 63 ピクセル以内なら表示されます。それより遠いものも保持します。プラグインがない間も地図とともに保存され、プラグインがロードされている間は表示されます。製図台がロックした複製にも付きますが、縮小したものには付きません。プラグインのタイプのエントリを持たないクライアントには送りません。データがない地図では `not_found`。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 411 | 1.22 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_map_mark(uint64_t ctx, int32_t map, const uint8_t* key_ptr, size_t key_len, uint64_t kind, double x, double z, const uint8_t* label_ptr, size_t label_len, const uint8_t* data_ptr, size_t data_len);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `map` | `i32` | 地図の ID。 |
+| `key` | `str` | 印のキー。1 から 256 バイト。ほかのプラグインのキーとは別に扱います。 |
+| `kind` | [`handle:registry_entry`](README.md#handles) | 見た目。プラグインまたはバニラの `map_decoration_type` のエントリ。 |
+| `x` | `f64` | ワールドの X。 |
+| `z` | `f64` | ワールドの Z。 |
+| `label` | `bytes` | その下の名前の名前なし NBT テキストコンポーネント、または空。 |
+| `data` | `bytes` | プラグイン独自の最大 32,768 バイト。`map_mark_check` と `live_map_mark_data` が返します。 |
+
+該当する場合は 1、そうでなければ 0 を返します。
+
+## live_map_unmark
+
+プラグインの印を 1 つ地図から外します。そのキーの印があったかどうかを返します。データがない地図では `not_found`。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 412 | 1.22 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_map_unmark(uint64_t ctx, int32_t map, const uint8_t* key_ptr, size_t key_len);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `map` | `i32` | 地図の ID。 |
+| `key` | `str` | 印のキー。 |
+
+該当する場合は 1、そうでなければ 0 を返します。
+
+## live_map_mark_data
+
+プラグインの印の 1 つが持つ独自のバイト列。地図にその印がないか、データがなければ `not_found`。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 413 | 1.22 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_map_mark_data(uint64_t ctx, int32_t map, const uint8_t* key_ptr, size_t key_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `map` | `i32` | 地図の ID。 |
+| `key` | `str` | 印のキー。 |
+
+結果: `bytes`. `live_map_mark` に最後に渡したもの。
+
+## live_data_fix
+
+サーバーが自身のセーブデータに行うのと同じように、古いバージョンのゲームの値 1 つをこのバージョンのものに更新します。`kind` は、構造物テンプレート全体なら `structure`（`DataFixTypes.STRUCTURE`）、テキスト 1 つなら `text_component`、`Name` と `Properties` からなるブロック状態 1 つなら `block_state`、中身を含むスタック 1 つなら `item_stack` です。このバージョンと同じ新しさの値はそのまま返り、MOD だけが知っているものもそのまま返ります。ほかの種類なら `not_found`、バイト列が NBT でなければ `bad_layout`、値をその種類として読めなければ `bad_argument` を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 418 | 1.22 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_data_fix(uint64_t ctx, const uint8_t* kind_ptr, size_t kind_len, const uint8_t* nbt_ptr, size_t nbt_len, int32_t version, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `kind` | `str` | `structure`、`text_component`、`block_state`、`item_stack` のいずれか。 |
+| `nbt` | `bytes` | 値。名前なし NBT。 |
+| `version` | `i32` | 保存されたときのデータバージョン。`DataVersion`。 |
+
+結果: `bytes`. このバージョンでの値。名前なし NBT。
+
+## live_block_placed
+
+ある位置のブロックが置かれた後にすることを行います。置いた者のない `Block.setPlacedBy` です。ベッドやドアのもう半分、完成した形からのウィザー、トリップワイヤーの線、コマンドブロックの動力などです。`live_block_set` の後に呼び出してください。その後にすることがないブロックでは何も起きません。その位置をほかのプラグインが保護していれば `conflict`。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 419 | 1.22 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_block_placed(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, const uint8_t* stack_ptr, size_t stack_len);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | ワールド。 |
+| `x` | `i32` | X 座標。 |
+| `y` | `i32` | Y 座標。 |
+| `z` | `i32` | Z 座標。 |
+| `stack` | `bytes` | 置くのに使うスタック、または空。 |
+
+成功時は 0 を返します。
+
+## live_guarded
+
+ほかのプラグインが `world_guards_set` で保護しているものによって、このプラグインがある位置を変えられないかどうか。対象はブロック、その中身、そこにいるエンティティで、そこでは `live_block_set`、`live_container_set`、`live_entity_remove` などが拒否されます。何かを 2 回の呼び出しで移すプラグインは、先に確認してください。確認しないと、取り出せなかったものをそのまま渡してしまいます。ラージチェストは、どちらかの半分が保護されていれば両方とも保護されているとみなされます。プラグイン自身の保護は数えません。自分のエンティティと自分のブロックの中身は、これが 2 を返す場所でも変えられます。チャンクがロードされている必要はありません。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 421 | 1.22 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_guarded(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t* out);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | ワールド。 |
+| `x` | `i32` | X 座標。 |
+| `y` | `i32` | Y 座標。 |
+| `z` | `i32` | Z 座標。 |
+
+結果: `u32`. このワールドでプラグインの変更を妨げる保護がまったくなければ 0。その場合、次の呼び出しまでほかの位置を確認する必要はありません。どこかにはあるがここにはなければ 1、ここにあれば 2。
