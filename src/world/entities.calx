@@ -104,7 +104,7 @@ import world.path_ahead.{PathAhead, PathAsk}
 import world.paths.{PathTable, PathTypeCache, state_at}
 import world.poi.{Pois}
 import world.portal.{free_center}
-import world.pos.{BlockPos, ChunkPos}
+import world.pos.{BlockPos, ChunkPos, pack_chunk}
 import world.vibrations.{EntityListener, post_chunk_reads}
 import std.panic.{pop_context, push_context_values}
 import world.lodestone.{TrackerTick, lodestone_tick}
@@ -7335,7 +7335,7 @@ impl Entities {
         if not self.any_boats {
             return true
         }
-        let eps = 1.0e-7
+        let area = b.inflate(1.0e-7, 1.0e-7, 1.0e-7)
         for id in self.collider_ids {
             let row = self.at.get(id) else continue
             let key = self.section_of.get(id) else continue
@@ -7345,7 +7345,7 @@ impl Entities {
             let e = self.stores[self.source(row)].rows[self.offset[row]] else continue
             if hard_box(e.value!) and not removed_of(e.value!) {
                 let o = box_of(e.value!)
-                if o.intersects(b.min_x - eps, b.min_y - eps, b.min_z - eps, b.max_x + eps, b.max_y + eps, b.max_z + eps) {
+                if o.intersects(area.min_x, area.min_y, area.min_z, area.max_x, area.max_y, area.max_z) and o.found_from(area) {
                     return false
                 }
             }
@@ -8951,19 +8951,20 @@ impl Entities {
 
     /// Adds the mob `m`, as `add` adds an item.
     pub fn add_mob(mut self, m: own Mob) {
-        self.add_mob_scheduled(m, none)
+        let now = self.game_time
+        self.add_mob_scheduled(m, none, now)
     }
 
-    /// `add_mob`, where a villager's schedules have the activities `here` at it, a grown one's and
-    /// a baby's, its biome's own there, `getValue(schedule, position())` (CAL-780).
-    pub fn add_mob_scheduled(mut self, m: own Mob, here: (i32, i32)?) {
+    /// `add_mob` at the game time `now`, where a villager's schedules have the activities `here` at
+    /// it, a grown one's and a baby's, `getValue(schedule, position())` (CAL-780).
+    pub fn add_mob_scheduled(mut self, m: own Mob, here: (i32, i32)?, now: i64) {
         var mob = m
         // The level's `mob_drops`, should it die before its first turn (CAL-2872).
         mob.mob_drops = self.mob_drops
         // A villager's brain goes by its schedule from the game time it's made at,
         // `registerBrainGoals` (CAL-160), where it is (CAL-780).
         let (adult, baby) = here ?? (self.villager_activity, self.baby_activity)
-        mob.settle_brain(self.game_time, adult, baby)
+        mob.settle_brain(now, adult, baby)
         if raider_kind(mob.species) and not self.raids.is_empty() {
             mob.raids_near = self.raids.copy()
         }
@@ -15606,6 +15607,15 @@ impl Entities {
         return out
     }
 
+    // `mob_follower` of the mob `id`, as it is now; none where there's none of that ID.
+    fn mob_followed(self, id: i32) -> Follower? {
+        let i = self.at.get(id) else return none
+        let slot = self.stores[self.source(i)].rows[self.offset[i]] else return none
+        let Entity.Mob(boxed) = slot.value else return none
+        let m = boxed.value else return none
+        return some(self.mob_follower(m))
+    }
+
     // The entity at `i`'s ID, what it rides, whether anything rides it, whether it's gone, and
     // whether it's alive, where it's there and not lent (D708).
     fn riding_at(self, i: usize) -> (i32, i32?, bool, bool, bool)? {
@@ -20651,7 +20661,7 @@ impl Entities {
     /// Pure air ticks update in-place (~15 ns); plain full-block landings call `fast_land_block`
     /// and clear `alive` without touching any hash map; complex landings or expirations pop and
     /// return that single entry for exact on-demand promotion.
-    pub fn tick_compact_falling_streak<B: CollisionBlocks + EntityTicking + Gateways>(mut self, limit: u64, f: Facts, m: MovementStates, blocks: mut B, min_y: i32, can_fast_land: bool) -> (usize, i32, i32, i32, bool, CompactFalling?, bool) {
+    pub fn tick_compact_falling_streak<B: CollisionBlocks + EntityTicking + Rain + Gateways>(mut self, limit: u64, f: Facts, m: MovementStates, blocks: mut B, min_y: i32, can_fast_land: bool) -> (usize, i32, i32, i32, bool, CompactFalling?, bool) {
         if self.cut_active or self.frozen or self.yielded_id() != none or self.crash_test != none or self.paused != none or self.paused_start != none or self.paused_base != none or self.paused_use != none or self.paused_equip != none or self.paused_stand_base != none or self.paused_stand_equip != none or self.paused_arrow != none or self.paused_hook != none or self.paused_boat != none or self.paused_cart != none or self.paused_item != none or not self.riders.is_empty() or not self.unseated.is_empty() or not self.landing.is_empty() {
             return (0usize, -1, 0, 0, false, none, false)
         }
@@ -20662,6 +20672,7 @@ impl Entities {
             }
         }
         let ask_intersections = blocks.intersections_asked()
+        let rains = blocks.rains_at_all()
         var ran: usize = 0usize
         var land_dirty = false
         var last_ccx: i32 = 0
@@ -20681,7 +20692,7 @@ impl Entities {
         let has_mobs_here = not self.mob_ids.is_empty()
         let nav_spheres = if allow_land and has_mobs_here { self.nav_spheres_conservative() } else { List<(f64, f64, f64, f64)>() }
         let max_y = self.max_y
-        let hard = if self.any_boats { self.hard_boxes() } else { List<Aabb>() }
+        var hard = HardAbout { boxes: self.hard_boxes() }
         while self.compact_cursor < self.compact_end {
             let idx = self.compact_cursor
             let alive = self.compact_falling[idx].alive
@@ -20739,7 +20750,7 @@ impl Entities {
             var (hit_y, hit_st) = blocks.collision_column_fast(bx, bz, check_hi, check_lo - 1)
             // Whether its tick is made step by step: where a chunk isn't loaded, or something other than a
             // block of the column it falls through may be in its way.
-            var by_steps = holds_up(hard, bx, bz, y1, y0)
+            var by_steps = hard.holds_up(bx, bz, y1, y0)
             // Its move's collisions look at the chunks about it before anything loads them, so its
             // tick leaves no ticket on its own (CAL-3031). Asked once it's known to be made here.
             var looked = false
@@ -20820,9 +20831,7 @@ impl Entities {
                             }
                         }
                         if not by_itself {
-                            if self.compact_falling[idx].fall + (y0 - top) > 0.0 {
-                                ask_as_landed(blocks, bx, land_y, bz)
-                            }
+                            ask_as_landed(blocks, self.compact_falling[idx].fall + (y0 - top) > 0.0, bx, land_y, bz)
                             let (placed_ok, dirty_lv) = blocks.fast_land_block(f, bx, land_y, bz, st)
                             if placed_ok {
                                 if has_mobs_here {
@@ -20875,6 +20884,9 @@ impl Entities {
                 _ = blocks.collision_state(bx, i32.saturate((y1 - f64(0.2f32)).floor()), bz)
                 _ = blocks.collision_state(bx, check_hi, bz)
             }
+            if rains {
+                blocks.ask_rain(bx, i32.saturate(y1.floor()), bz, i32.saturate((y1 + f64(0.98f32)).floor()))
+            }
             let new_time = self.compact_falling[idx].time + 1
             let new_tc = self.compact_falling[idx].tick_count + 1
             let new_fall = self.compact_falling[idx].fall - (y1 - y0)
@@ -20913,7 +20925,7 @@ impl Entities {
     /// Stops (without advancing past the blocking entity) as soon as a non-falling entity, a complex
     /// falling block, or `entered >= before` is reached.
     /// Returns `(ran_count, kind_idx, last_cx, last_cz, land_dirty)`.
-    pub fn tick_quiet_falling_streak<B: CollisionBlocks + EntityTicking + Gateways>(mut self, before: u64, f: Facts, m: MovementStates, blocks: mut B, min_y: i32, can_fast_land: bool, has_tracked_falling: bool, trackers: mut OpenHashMap<i32, ItemTracker>, tracked: mut OpenHashMap<i32, bool>) -> (usize, i32, i32, i32, bool) {
+    pub fn tick_quiet_falling_streak<B: CollisionBlocks + EntityTicking + Rain + Gateways>(mut self, before: u64, f: Facts, m: MovementStates, blocks: mut B, min_y: i32, can_fast_land: bool, has_tracked_falling: bool, trackers: mut OpenHashMap<i32, ItemTracker>, tracked: mut OpenHashMap<i32, bool>) -> (usize, i32, i32, i32, bool) {
         if self.cut_active or self.frozen or self.yielded_id() != none or self.crash_test != none or self.paused != none or self.paused_start != none or self.paused_base != none or self.paused_use != none or self.paused_equip != none or self.paused_stand_base != none or self.paused_stand_equip != none or self.paused_arrow != none or self.paused_hook != none or self.paused_boat != none or self.paused_cart != none or self.paused_item != none or not self.riders.is_empty() or not self.unseated.is_empty() or not self.landing.is_empty() {
             return (0usize, -1, 0, 0, false)
         }
@@ -20937,7 +20949,7 @@ impl Entities {
         var floor0_ok = false
         var floor1_st: u32 = u32.MAX
         var floor1_ok = false
-        let hard = if self.any_boats { self.hard_boxes() } else { List<Aabb>() }
+        var hard = HardAbout { boxes: self.hard_boxes() }
         let hot_len = self.hot.len()
         let allow_land = can_fast_land and self.mob_ids.is_empty()
         var ears = Ears()
@@ -21005,7 +21017,7 @@ impl Entities {
                             last_land_ok = lo
                             (a, c, lo)
                         }
-                        if holds_up(hard, bx, bz, p.body.y + p.body.vy - 0.04, p.body.y) {
+                        if hard.holds_up(bx, bz, p.body.y + p.body.vy - 0.04, p.body.y) {
                             break
                         }
                         let (fk, ly, hst) = p.tick_air_or_land_fast(f, blocks, air, concrete, allow_land and st_land_ok, min_y, self.max_y)
@@ -21066,9 +21078,7 @@ impl Entities {
                 if ears.any(mut blocks, ccx, ccz) {
                     break
                 }
-                if fallen > 0.0 {
-                    ask_as_landed(blocks, bx, land_y, bz)
-                }
+                ask_as_landed(blocks, fallen > 0.0, bx, land_y, bz)
                 let (placed_ok, dirty_lv) = blocks.fast_land_block(f, bx, land_y, bz, land_state)
                 if not placed_ok {
                     break
@@ -22891,7 +22901,7 @@ impl Entities {
         var acts = List<Acted>()
         var afters = List<usize>()
         for (event, at) in body.take_posted() {
-            acts.push(Acted.GameEventBy((event.copy(), at, none, by)))
+            acts.push(Acted.GameEventBy((event.copy(), at, none, by, true)))
             afters.push(heard)
         }
         if not acts.is_empty() {
@@ -23085,10 +23095,6 @@ impl Entities {
                 if not p.body.others.is_empty() {
                     p.body.others.clear()
                 }
-                if let landed = p.body.farmland_fall.take() {
-                    let (fell, _, _, _) = landed
-                    _ = self.farmland_draw(fell)
-                }
                 id = p.body.id
                 if not p.acted.is_empty() {
                     self.keep_acted(id, p.body.bounding_box(), p.acted, p.acted_after)
@@ -23120,18 +23126,13 @@ impl Entities {
     }
 
     // Primed TNT's tick, at `i` (CAL-182): `PrimedTnt.tick`, what blocks did to it kept as what a
-    // living entity shows is, and the fall it took onto farmland drawn for, as it's never big
-    // enough to trample it; then, where its fuse ran out, its explosion, `Shown.Blew`, for its
+    // living entity shows is; then, where its fuse ran out, its explosion, `Shown.Blew`, for its
     // level to make before its removal's sent, after its tick's sounds.
     fn tick_tnt<B: CollisionBlocks + Rain + Gateways>(mut self, i: usize, tnt: own PrimedTnt, f: Facts, m: MovementStates, t: BodyFacts, blocks: B, fast_lava: bool, sounds: mut List<EntitySound>) {
         var p = tnt
         p.body.others = self.boat_boxes_near(p.body)
         let out = p.tick(f, m, t, blocks, fast_lava, mut sounds)
         p.body.others.clear()
-        if let landed = p.body.farmland_fall.take() {
-            let (fell, _, _, _) = landed
-            _ = self.farmland_draw(fell)
-        }
         let id = p.body.id
         self.keep_acted(id, p.body.bounding_box(), p.acted, p.acted_after)
         p.acted.clear()
@@ -25473,28 +25474,8 @@ impl Entities {
                 if not p.body.others.is_empty() {
                     p.body.others.clear()
                 }
-                if let landed = p.body.farmland_fall.take() {
-                    let (fell, _, _, _) = landed
-                    _ = self.farmland_draw(fell)
-                }
                 id = p.body.id
-                var lands = false
-                if let heard = p.honey_heard.take() {
-                    self.shown.push(Shown.Event(54i8))
-                    self.shown_by.push(id)
-                    self.shown_after.push(heard)
-                }
-                if let hurt = p.hurt.take() {
-                    self.shown.push(Shown.FallingHurt(hurt))
-                    self.shown_by.push(id)
-                    self.shown_after.push(p.hurt_heard)
-                    lands = true
-                }
-                if not p.acted.is_empty() {
-                    self.keep_acted(id, p.body.bounding_box(), p.acted, p.acted_after)
-                    p.acted.clear()
-                    p.acted_after.clear()
-                }
+                var lands = self.keep_fallen(mut p)
                 if let fell = p.fell.take() {
                     self.shown.push(Shown.Fell(fell))
                     self.shown_by.push(id)
@@ -25559,6 +25540,30 @@ impl Entities {
         }
     }
 
+    // What blocks did to the falling block `p`, kept as what it shows, and what it hurt as it
+    // landed, `fallOn`'s `causeFallDamage`, in its place there: after what it's inside did to it
+    // and a honey block's slide (CAL-1421), before its `HIT_GROUND` (CAL-3046). Whether it hurt
+    // anything.
+    fn keep_fallen(mut self, p: mut FallingBlock) -> bool {
+        let id = p.body.id
+        var hurts = false
+        if let hurt = p.hurt.take() {
+            hurts = true
+            let (early, early_after) = slice_acted(p.acted, p.acted_after, 0, p.hurt_at)
+            let (late, late_after) = slice_acted(p.acted, p.acted_after, p.hurt_at, p.acted.len())
+            self.keep_acted(id, p.body.bounding_box(), early, early_after)
+            self.shown.push(Shown.FallingHurt(hurt))
+            self.shown_by.push(id)
+            self.shown_after.push(p.hurt_heard)
+            self.keep_acted(id, p.body.bounding_box(), late, late_after)
+        } else if not p.acted.is_empty() {
+            self.keep_acted(id, p.body.bounding_box(), p.acted, p.acted_after)
+        }
+        p.acted.clear()
+        p.acted_after.clear()
+        return hurts
+    }
+
     // A falling block's tick, at `i` (CAL-243): its own, `world.falling_block`'s, in a world from
     // `min_y` to `max_y`, then what its blocks did, kept, and its landing shown, for its level to
     // land or drop it, `Shown.Fell`. Gone through a portal as it landed, it's kept as it was in
@@ -25581,29 +25586,8 @@ impl Entities {
         }
         p.tick(f, m, t, blocks, air, concrete, self.the_end, min_y, self.max_y, mut sounds)
         p.body.others.clear()
-        if let landed = p.body.farmland_fall.take() {
-            let (fell, _, _, _) = landed
-            _ = self.farmland_draw(fell)
-        }
         let id = p.body.id
-        var lands = false
-        // `HoneyBlock.fallOn`'s slide sound and entity event 54 before `causeFallDamage` (CAL-1421).
-        if let heard = p.honey_heard.take() {
-            self.shown.push(Shown.Event(54i8))
-            self.shown_by.push(id)
-            self.shown_after.push(heard)
-        }
-        // What it hurt as it landed, inside its move, `fallOn`'s `causeFallDamage`, so before its
-        // `HIT_GROUND` and what the blocks did to it (CAL-1137).
-        if let hurt = p.hurt.take() {
-            self.shown.push(Shown.FallingHurt(hurt))
-            self.shown_by.push(id)
-            self.shown_after.push(p.hurt_heard)
-            lands = true
-        }
-        self.keep_acted(id, p.body.bounding_box(), p.acted, p.acted_after)
-        p.acted.clear()
-        p.acted_after.clear()
+        var lands = self.keep_fallen(mut p)
         if let fell = p.fell.take() {
             self.shown.push(Shown.Fell(fell))
             self.shown_by.push(id)
@@ -28925,11 +28909,12 @@ impl Entities {
                 }
                 if border_ok and ay > f64(min_y) + 2.0 and no_near_player and not self.any_iron_golem_within_r(ax, ay, az, follow + 4.0) {
                     let h = f64(a.living.body.height)
-                    let x0 = i32.saturate((ax - hw - 0.85).floor())
-                    let x1 = i32.saturate((ax + hw + 0.85).floor())
-                    let z0 = i32.saturate((az - hw - 0.85).floor())
-                    let z1 = i32.saturate((az + hw + 0.85).floor())
-                    if blocks.swept_flat_box(x0, z0, x1, z1) {
+                    // A block about it and where it may move to, which a move's collisions look at.
+                    let speed = a.living.cached_movement_speed_val(lf)
+                    let (rx, rz) = (hw + a.living.body.vx.abs() + speed + 1.0, hw + a.living.body.vz.abs() + speed + 1.0)
+                    let (x0, x1) = (i32.saturate((ax - rx).floor()), i32.saturate((ax + rx).floor()))
+                    let (z0, z1) = (i32.saturate((az - rz).floor()), i32.saturate((az + rz).floor()))
+                    if blocks.flat_about(x0, z0, x1, z1) {
                         let fy = i32.saturate(ay.floor())
                         var surf_y = fy
                         var found_surf = false
@@ -28963,6 +28948,7 @@ impl Entities {
                                 a.border = self.border
                                 if a.try_fast_flat_slime_tick(lf, surf_y, min_y, mut sounds) {
                                     self.fast_slime_hits += 1u64
+                                    a.living.body.ask_rain(blocks)
                                     if not a.living.shown.is_empty() {
                                         _ = self.keep_shown(id, mut a)
                                     }
@@ -31163,19 +31149,13 @@ impl Entities {
     // ignores; a husk's or a zombie villager's its own (CAL-175). A polar bear's only the grown
     // ones, `PolarBearHurtByTargetGoal.alertOther` (CAL-201). None allied to what hurt it,
     // `isAlliedTo` (CAL-517). A tame animal's, a wolf's, only those whose owner is its own, both
-    // none alike, `getOwner`, as `owned`, its own `owned_in`, has it (CAL-530).
+    // none alike, `getOwner`, as `owned`, its own `owned_in`, has it (CAL-530). Each forgot who's
+    // about as its own turn ended, so a mob it's after is found for it again, as it is now: else it
+    // would seem to have no target (CAL-3171).
     fn alert_others(mut self, id: i32, species: i32, owned: i32?, x: f64, y: f64, z: f64, within: f64, target: i32, players: List<Follower>) {
         let near = Aabb { min_x: x - within, min_y: y - 10.0, min_z: z - within, max_x: x + 1.0 + within, max_y: y + 1.0 + 10.0, max_z: z + 1.0 + within }
         // A mob that hurt it, as it is to the others, wherever they are (CAL-244).
-        var hurter: Follower? = none
-        if self.at.contains(target) {
-            if let slot = self.stores[self.source(self.at[target])].rows[self.offset[self.at[target]]] {
-                if let Entity.Mob(__mb366) = slot.value {
-                    let h = __mb366.value else panic("empty mob")
-                    hurter = some(self.mob_follower(h))
-                }
-            }
-        }
+        let hurter = self.mob_followed(target)
         var hurter_side: Allegiance? = none
         if let h = hurter {
             hurter_side = some(h.side)
@@ -31187,10 +31167,12 @@ impl Entities {
         }
         for other in self.found(near, id, 8) {
             let oidx = self.at.get(other) else continue
+            var after: i32? = none
             let should_alert = match self.stores[self.source(oidx)].rows[self.offset[oidx]] {
                 some(eb) => match eb.value! {
                     Entity.Mob(__mb367) => {
                         let o = __mb367.value else panic("empty mob")
+                        after = o.target
                         // A panda alerts only the aggressive ones, `PandaHurtByTargetGoal.alertOther` (CAL-201).
                         let alike = if species == ZOMBIE { o.zombie_class() and o.species != ZOMBIFIED_PIGLIN } else if species == POLAR_BEAR { o.species == species and not o.baby() } else if species == PANDA { o.species == species and o.panda_aggressive() } else { o.species == species }
                         if not alike {
@@ -31214,16 +31196,15 @@ impl Entities {
             if not should_alert {
                 continue
             }
+            let hunted = if let t = after { self.mob_followed(t) } else { none }
             var obx = self.lend_mob_box(other) else continue
             if let Entity.Mob(__mb368) = mut obx.value {
                 let o = mut __mb368.value else panic("empty mob")
-                if let h = hurter {
-                    var known = false
-                    for p in o.prey {
-                        known = known or p.value.id == target
-                    }
-                    if not known {
-                        o.prey.push(Shared(h.copy()))
+                for seen in [hunted, hurter.copy()] {
+                    if let h = seen {
+                        if not o.prey.any(|p| p.value.id == h.id) {
+                            o.prey.push(Shared(h.copy()))
+                        }
                     }
                 }
                 o.alerted_to(target, players)
@@ -34101,7 +34082,12 @@ impl Entities {
     // box `boxed` too, as by the other minecarts on it then, `carts_in` (CAL-315).
     fn keep_acted_as(mut self, id: i32, boxed: Aabb, cart: bool, acted: List<Acted>, after: List<usize>) {
         for k in 0..acted.len() {
+            if let Acted.FarmlandFall(fell) = acted[k] {
+                _ = self.farmland_draw(fell)
+                continue
+            }
             let shown = match acted[k] {
+                Acted.FarmlandFall(_) => continue,
                 Acted.Plate((at, by)) => Shown.Plate((at, self.plate_counts(at, id, some(boxed), false), by)),
                 Acted.Tripwire(at) => Shown.Tripwire(at),
                 Acted.Dripleaf(at) => Shown.Dripleaf(at),
@@ -34120,7 +34106,7 @@ impl Entities {
                 Acted.Pressed(at) => Shown.Pressed(at),
                 Acted.Missing(what) => Shown.Missing(what.copy()),
                 Acted.Event(n) => Shown.Event(n),
-                Acted.GameEventBy((event, at, state, by)) => Shown.GameEvent((event.copy(), at, state, by, false)),
+                Acted.GameEventBy((event, at, state, by, asked)) => Shown.GameEvent((event.copy(), at, state, by, asked)),
                 Acted.GameEventByRider((event, at)) => Shown.GameEvent((event.copy(), at, none, self.rider_source(id), false)),
                 Acted.Travel(way) => Shown.Travel(way.copy()),
                 Acted.Gateway(g) => Shown.Gateway(g),
@@ -34387,10 +34373,6 @@ impl Entities {
                 if not e.body.others.is_empty() {
                     e.body.others.clear()
                 }
-                if let landed = e.body.farmland_fall.take() {
-                    let (fell, _, _, _) = landed
-                    _ = self.farmland_draw(fell)
-                }
                 id = e.body.id
                 into_hopper = went_into_hopper(e.acted)
                 if not e.acted.is_empty() {
@@ -34534,9 +34516,9 @@ impl Entities {
     /// `PushReaction.IGNORE_ENTITY`, clouds and marker armor stands: an armor stand's and a mob's
     /// moves as their own are, their steps among `sounds`, what landing on farmland and turtle eggs
     /// does kept with what they show, as `tramples` keeps it; an arrow's falling again where it's
-    /// in the ground with nothing around, `shoved`; the rest's moves, farmland drawing as they land
-    /// on it, and what isn't alive landing or bouncing heard, `HIT_GROUND` and `BOUNCE` (CAL-426).
-    /// Each is moved into the section it's in then.
+    /// in the ground with nothing around, `shoved`; the rest's moves, what isn't alive bouncing
+    /// heard, `BOUNCE` (CAL-426), but landing only as blocks next act on it, in its own tick, as
+    /// 26.4's `move` takes no fall (CAL-3046). Each is moved into the section it's in then.
     pub fn lid_push<B: CollisionBlocks + EntityTicking + Rain + Warding + Gateways, S: StackSizes + Wearing>(mut self, lf: LivingFacts, f: Facts, m: MovementStates, t: BodyFacts, codecs: S, blocks: mut B, players: List<Follower>, b: Aabb, dx: f64, dy: f64, dz: f64, fast_lava: bool, sounds: mut List<EntitySound>, leave_bed: WakeBedWriter<B, Entities>?) {
         for id in self.found(b, -1, PUSHED | HANGING | KNOTS | PROPS) {
             if self.attached(id) {
@@ -34940,10 +34922,8 @@ impl Entities {
             },
             Entity.Falling(p) => {
                 var it = p
-                it.piston_effects(f, t, blocks, from, mut sounds)
-                self.keep_acted(id, it.body.bounding_box(), it.acted, it.acted_after)
-                it.acted.clear()
-                it.acted_after.clear()
+                it.piston_effects(f, m, t, blocks, from, mut sounds)
+                _ = self.keep_fallen(mut it)
                 Entity.Falling(it)
             },
             Entity.Fireball(b) => {
@@ -35256,15 +35236,13 @@ impl Entities {
             },
             Entity.Item(e) => {
                 var it = e
-                it.body.move_by(f, m, t, blocks, dx, dy, dz)
-                fell = landed_on_farmland(mut it.body)
+                it.body.move_by_no_fall(f, m, t, blocks, dx, dy, dz)
                 self.pushed_acts(id, mut it.body, f, t, blocks, false, mut sounds)
                 Entity.Item(it)
             },
             Entity.Orb(o) => {
                 var it = o
-                it.body.move_by(f, m, t, blocks, dx, dy, dz)
-                fell = landed_on_farmland(mut it.body)
+                it.body.move_by_no_fall(f, m, t, blocks, dx, dy, dz)
                 self.pushed_acts(id, mut it.body, f, t, blocks, true, mut sounds)
                 Entity.Orb(it)
             },
@@ -35276,15 +35254,13 @@ impl Entities {
                     it.body.emits_events = true
                     it.body.emits_sounds = true
                 }
-                it.body.move_by(f, m, t, blocks, dx, dy, dz)
-                fell = landed_on_farmland(mut it.body)
+                it.body.move_by_no_fall(f, m, t, blocks, dx, dy, dz)
                 self.pushed_acts(id, mut it.body, f, t, blocks, true, mut sounds)
                 Entity.Thrown(it)
             },
             Entity.Crystal(c) => {
                 var it = c
-                it.body.move_by(f, m, t, blocks, dx, dy, dz)
-                fell = landed_on_farmland(mut it.body)
+                it.body.move_by_no_fall(f, m, t, blocks, dx, dy, dz)
                 self.pushed_acts(id, mut it.body, f, t, blocks, true, mut sounds)
                 Entity.Crystal(it)
             },
@@ -35293,8 +35269,7 @@ impl Entities {
                 // `MovementEmission.ALL`, an eye of ender's as anything's (CAL-1117).
                 it.body.emits_events = true
                 it.body.emits_sounds = true
-                it.body.move_by(f, m, t, blocks, dx, dy, dz)
-                fell = landed_on_farmland(mut it.body)
+                it.body.move_by_no_fall(f, m, t, blocks, dx, dy, dz)
                 self.pushed_acts(id, mut it.body, f, t, blocks, true, mut sounds)
                 Entity.Eye(it)
             },
@@ -35306,29 +35281,25 @@ impl Entities {
                     it.body.emits_events = true
                     it.body.emits_sounds = true
                 }
-                it.body.move_by(f, m, t, blocks, dx, dy, dz)
-                fell = landed_on_farmland(mut it.body)
+                it.body.move_by_no_fall(f, m, t, blocks, dx, dy, dz)
                 self.pushed_acts(id, mut it.body, f, t, blocks, true, mut sounds)
                 Entity.Fireball(it)
             },
             Entity.Tnt(p) => {
                 var it = p
-                it.body.move_by(f, m, t, blocks, dx, dy, dz)
-                fell = landed_on_farmland(mut it.body)
+                it.body.move_by_no_fall(f, m, t, blocks, dx, dy, dz)
                 self.pushed_acts(id, mut it.body, f, t, blocks, false, mut sounds)
                 Entity.Tnt(it)
             },
             Entity.Knot(p) => {
                 var it = p
-                it.body.move_by(f, m, t, blocks, dx, dy, dz)
-                fell = landed_on_farmland(mut it.body)
+                it.body.move_by_no_fall(f, m, t, blocks, dx, dy, dz)
                 self.pushed_acts(id, mut it.body, f, t, blocks, true, mut sounds)
                 Entity.Knot(it)
             },
             Entity.Hanging(p) => {
                 var it = p
-                it.body.move_by(f, m, t, blocks, dx, dy, dz)
-                fell = landed_on_farmland(mut it.body)
+                it.body.move_by_no_fall(f, m, t, blocks, dx, dy, dz)
                 self.pushed_acts(id, mut it.body, f, t, blocks, true, mut sounds)
                 Entity.Hanging(it)
             },
@@ -35337,8 +35308,7 @@ impl Entities {
                 // `MovementEmission.ALL` (CAL-1117).
                 it.body.emits_events = true
                 it.body.emits_sounds = true
-                it.body.move_by(f, m, t, blocks, dx, dy, dz)
-                fell = landed_on_farmland(mut it.body)
+                it.body.move_by_no_fall(f, m, t, blocks, dx, dy, dz)
                 self.pushed_acts(id, mut it.body, f, t, blocks, true, mut sounds)
                 Entity.Fangs(it)
             },
@@ -35347,15 +35317,13 @@ impl Entities {
                 // `MovementEmission.ALL` (CAL-1117).
                 it.body.emits_events = true
                 it.body.emits_sounds = true
-                it.body.move_by(f, m, t, blocks, dx, dy, dz)
-                fell = landed_on_farmland(mut it.body)
+                it.body.move_by_no_fall(f, m, t, blocks, dx, dy, dz)
                 self.pushed_acts(id, mut it.body, f, t, blocks, true, mut sounds)
                 Entity.Bolt(it)
             },
             Entity.Omen(p) => {
                 var it = p
-                it.body.move_by(f, m, t, blocks, dx, dy, dz)
-                fell = landed_on_farmland(mut it.body)
+                it.body.move_by_no_fall(f, m, t, blocks, dx, dy, dz)
                 self.pushed_acts(id, mut it.body, f, t, blocks, true, mut sounds)
                 Entity.Omen(it)
             },
@@ -35487,22 +35455,7 @@ impl Entities {
             },
             Entity.Falling(p) => {
                 var it = p
-                it.body.move_by(f, m, t, blocks, dx, dy, dz)
-                fell = landed_on_farmland(mut it.body)
-                if let (_, heard) = it.body.honey_fall_act(mut sounds) {
-                    self.shown.push(Shown.Event(54i8))
-                    self.shown_by.push(id)
-                    self.shown_after.push(heard)
-                }
-                if let landed = it.body.fell_on.take() {
-                    let (dist, on) = landed
-                    it.fall_on(f, m, on, dist)
-                    if let hurt = it.hurt.take() {
-                        self.shown.push(Shown.FallingHurt(hurt))
-                        self.shown_by.push(id)
-                        self.shown_after.push(sounds.len())
-                    }
-                }
+                it.body.move_by_no_fall(f, m, t, blocks, dx, dy, dz)
                 self.pushed_acts(id, mut it.body, f, t, blocks, true, mut sounds)
                 Entity.Falling(it)
             },
@@ -35723,9 +35676,9 @@ impl Entities {
         }
     }
 
-    // What a push does that's heard of what isn't alive, `body` after its `move_by` (CAL-426): its
-    // `HIT_GROUND` where it landed from a fall and its `BOUNCE`, `moved_acts`, as `Entity.move` posts
-    // them, `checkFallDamage` and `restituteMovementAfterCollisions`, kept as what it shows.
+    // What a push does that's heard of what isn't alive, `body` after its move (CAL-426): its
+    // `BOUNCE`, `restituteMovementAfterCollisions`, and its steps, `moved_acts`, kept as what it
+    // shows. Its fall comes as blocks next act on it, `Body.land` (CAL-3046).
     fn pushed_acts<B: CollisionBlocks>(mut self, id: i32, body: mut Body, f: Facts, t: BodyFacts, blocks: B, plays: bool, sounds: mut List<EntitySound>) {
         var acted = List<Acted>()
         var after = List<usize>()
@@ -35976,10 +35929,6 @@ impl Entities {
         var after = self.lend_orb(id) else return
         after.tick_rest(f, m, t, types, blocks, players, self.away, mut sounds)
         after.body.others.clear()
-        if let landed = after.body.farmland_fall.take() {
-            let (fell, _, _, _) = landed
-            _ = self.farmland_draw(fell)
-        }
         let done = after.body.removed
         self.keep_acted(id, after.body.bounding_box(), after.acted, after.acted_after)
         after.acted.clear()
@@ -37166,7 +37115,7 @@ fn id_of(e: Entity) -> i32 {
 // at the middle of the block `at` of the state `state`.
 fn land_event(by: EventSource, hit: ThrownHit?, at: (i32, i32, i32), state: u32) -> Acted {
     let l = landing(by, hit, at, state)
-    return Acted.GameEventBy((String("minecraft:projectile_land"), l.at, l.state, l.by))
+    return Acted.GameEventBy((String("minecraft:projectile_land"), l.at, l.state, l.by, false))
 }
 
 // A projectile's `PROJECTILE_LAND`, made by `by`, as `land_event` has it, for its level to post
@@ -38835,24 +38784,61 @@ impl Ears {
     }
 }
 
-// What a block that fell and lands at `x`, `y`, `z` asks the chunk cache for after its move, where nothing
-// hears it: the block it's on, the 9 chunks its `HIT_GROUND` is posted in, which push its own out of the
-// 4, and the block it takes the place of, which loads that one again (CAL-3031).
-fn ask_as_landed<B: CollisionBlocks>(blocks: B, x: i32, y: i32, z: i32) {
-    _ = blocks.collision_state(x, y - 1, z)
-    post_chunk_reads(blocks, String("minecraft:hit_ground"), f64(x) + 0.5, f64(z) + 0.5)
-    _ = blocks.collision_state(x, y, z)
+// What a block that lands at `x`, `y`, `z` asks the chunk cache for after its move, where nothing hears it:
+// where it `fell` at all, the block it's on and the 9 chunks its `HIT_GROUND` is posted in, which push its
+// own out of the 4; whether it's in the rain (CAL-3053); and then the block it takes the place of, which
+// loads its own again (CAL-3031).
+fn ask_as_landed<B: CollisionBlocks + Rain>(blocks: B, fell: bool, x: i32, y: i32, z: i32) {
+    if fell {
+        _ = blocks.collision_state(x, y - 1, z)
+        post_chunk_reads(blocks, String("minecraft:hit_ground"), f64(x) + 0.5, f64(z) + 0.5)
+    }
+    if blocks.rains_at_all() {
+        blocks.ask_rain(x, y, z, y)
+    }
+    if fell {
+        _ = blocks.collision_state(x, y, z)
+    }
 }
 
-// Whether a box of `hard`, `hard_boxes`, is in the way of a block that falls down the column `bx`, `bz` to
-// `y1` from `y0`, a hair wider than it is so what it touches counts too (CAL-3043).
-fn holds_up(hard: List<Aabb>, bx: i32, bz: i32, y1: f64, y0: f64) -> bool {
-    for b in hard {
-        if b.intersects(f64(bx) - 0.01, y1 - 0.01, f64(bz) - 0.01, f64(bx) + 1.01, y0 + 1.0, f64(bz) + 1.01) {
-            return true
+// `hard_boxes` for the blocks that fall in one streak (CAL-3059). Those over a chunk are looked for once, for
+// the first block that falls in it, so a streak costs the boxes times its chunks, not times its blocks.
+struct HardAbout {
+    boxes: List<Aabb>
+    // The place in `over` of each chunk looked at, and the last one's.
+    places: OpenHashMap<i64, usize> = OpenHashMap<i64, usize>()
+    over: List<List<Aabb>> = List<List<Aabb>>()
+    key: i64 = 0
+    at: usize = 0
+}
+
+impl HardAbout {
+    // Whether one of them is in the way of a block that falls down the column `bx`, `bz` to `y1` from
+    // `y0`, a hair wider than it is so what it touches counts too (CAL-3043).
+    fn holds_up(mut self, bx: i32, bz: i32, y1: f64, y0: f64) -> bool {
+        if self.boxes.is_empty() {
+            return false
         }
+        let key = pack_chunk(bx >> 4, bz >> 4)
+        if self.over.is_empty() or self.key != key {
+            self.key = key
+            if let i = self.places.get(key) {
+                self.at = i
+            } else {
+                let x0 = f64(bx & -16) - 0.01
+                let z0 = f64(bz & -16) - 0.01
+                self.at = self.over.len()
+                self.places.insert(key, self.at)
+                self.over.push(self.boxes.filter(|b| b.min_x < x0 + 16.02 and b.max_x > x0 and b.min_z < z0 + 16.02 and b.max_z > z0))
+            }
+        }
+        for b in self.over[self.at] {
+            if b.intersects(f64(bx) - 0.01, y1 - 0.01, f64(bz) - 0.01, f64(bx) + 1.01, y0 + 1.0, f64(bz) + 1.01) {
+                return true
+            }
+        }
+        return false
     }
-    return false
 }
 
 // Whether `e` is collided with as a block is, `canBeCollidedWith`: a boat, or a living shulker

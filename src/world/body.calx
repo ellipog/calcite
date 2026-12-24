@@ -26,6 +26,7 @@ import world.block_facts.{place_sound_pitches, place_sound_volumes, step_sound_n
 import world.callbacks.{BLOCK_FALL_ON, BLOCK_INSIDE, BLOCK_LAND, BLOCK_STEP_ON, BodyAsk}
 import world.event_source.{EventSource}
 import world.uuids.{uuid_tag}
+import world.vibrations.{post_chunk_reads}
 import world.clip.{ResetFacts, border_shape, close_to_border, resets_fall}
 import world.collision.{Aabb, CollisionBlocks, counted_in, full_block_at}
 import world.currents.{FlowFacts, InFluids, InOwn, apply_impulses, current_impulse, fluids_seen_in, in_own, own_impulse}
@@ -979,6 +980,7 @@ impl Body {
             }
             if not self.in_water and not self.first_tick and splashes {
                 self.splash(mut sounds)
+                self.ask_event(blocks, "minecraft:splash")
             }
         }
         self.in_water = wet
@@ -1148,13 +1150,14 @@ impl Body {
     }
 
     /// 26.4 `Entity.updateFallDistanceAndCheckFallDamage(dy, onGround, effectState, effectPos)`
-    /// against the current `getOnPosLegacy` block (used by `AbstractMinecart.move`).
+    /// against the current `getOnPosLegacy` block, read only where it lands: `land`'s, and
+    /// `AbstractMinecart.move`'s.
     pub fn check_fall_now<B: CollisionBlocks>(mut self, f: Facts, t: BodyFacts, blocks: B, dy: f64) {
         self.hit_ground = none
         self.honey_fell = false
-        let (ex, ey, ez) = self.on_pos(f, t, blocks, 0.2f32)
-        let effect_state = blocks.collision_state(ex, ey, ez) ?? 0
         if let fell = self.fall_check(dy) {
+            let (ex, ey, ez) = self.on_pos(f, t, blocks, 0.2f32)
+            let effect_state = blocks.collision_state(ex, ey, ez) ?? 0
             let counted = counted_in(f, blocks, effect_state, ex, ey, ez)
             self.fell_on = some((fell, counted))
             self.ask_block(f, BLOCK_FALL_ON, (ex, ey, ez), effect_state, fell)
@@ -1170,6 +1173,30 @@ impl Body {
                 self.honey_fell = true
             }
         }
+    }
+
+    /// The fall of what isn't alive, in 26.4's `applyEffectsFromBlocks`, after what it's inside has
+    /// acted on it, along moves that took it up by `dy`, `risen`: those of its tick, and any push
+    /// of a shulker box's lid since its last (CAL-3046). Not one a player's client moves, `owned`.
+    /// What its landing does, each with how many of its tick's sounds came before it: farmland's
+    /// draw, a honey block's slide, then its `HIT_GROUND`.
+    pub fn land<B: CollisionBlocks>(mut self, f: Facts, t: BodyFacts, blocks: B, dy: f64, owner: (i64, i64)?, sounds: mut List<EntitySound>) -> List<(Acted, usize)> {
+        var out = List<(Acted, usize)>()
+        if not self.owned {
+            return out
+        }
+        self.check_fall_now(f, t, blocks, dy)
+        let state = self.hit_ground.take() else return out
+        if let (fell, _, _, _) = self.farmland_fall.take() {
+            out.push((Acted.FarmlandFall(fell), sounds.len()))
+        }
+        if let got = self.honey_fall_act(mut sounds) {
+            out.push(got)
+        }
+        let by = EventSource { id: self.id, uuid: some(self.uuid), owner: owner, dampens: self.dampens }
+        self.ask_event(blocks, "minecraft:hit_ground")
+        out.push((Acted.GameEventBy((String("minecraft:hit_ground"), (self.x, self.y, self.z), some(state), by, true)), sounds.len()))
+        return out
     }
 
     /// Keeps the callback `bit` of the block at `at`, whose state is `state`, for its plugin, where
@@ -1205,8 +1232,13 @@ impl Body {
     /// past its next step on what isn't air, a step on the block it's on, `getOnPosLegacy`, felt
     /// only where that's the one it stands on, `getOnPos`, and a step felt on that one where it's
     /// another; else, in water, a swim. Each step only on the ground, on what's climbable or on
-    /// rails, `vibrationAndSoundEffectsFromBlock`. Kept for `moved_acts`.
+    /// rails, `vibrationAndSoundEffectsFromBlock`. Kept for `moved_acts`, but the chunks their game
+    /// events reach, and those of a bounce just before, are asked for here, before the speed factor's
+    /// block is read (CAL-3053).
     pub fn emit_moved<B: CollisionBlocks>(mut self, f: Facts, t: BodyFacts, blocks: B, went: Moved) {
+        if self.bounced_on != none {
+            self.ask_event(blocks, "minecraft:bounce")
+        }
         if not (self.emits_events or self.emits_sounds) or self.vehicle != none {
             return
         }
@@ -1224,15 +1256,18 @@ impl Body {
         let same = (sx, sy, sz) == went.effect
         let heard = self.emits_sounds
         let (ex, ey, ez) = went.effect
-        var stepped = self.step_on(f, t, went.effect_state, heard, same, counted_in(f, blocks, went.effect_state, ex, ey, ez))
+        var stepped = self.step_on(f, t, blocks, went.effect_state, heard, same, counted_in(f, blocks, went.effect_state, ex, ey, ez))
         if not same {
             let felt = self.emits_events
-            stepped = self.step_on(f, t, standing, false, felt, standing) or stepped
+            stepped = self.step_on(f, t, blocks, standing, false, felt, standing) or stepped
         }
         if stepped {
             self.next_step = f32.nearest(f64(i32.saturate(f64(self.move_dist)) + 1))
         } else if self.in_water {
             self.next_step = f32.nearest(f64(i32.saturate(f64(self.move_dist)) + 1))
+            if self.emits_events {
+                self.ask_event(blocks, "minecraft:swim")
+            }
             self.stepped.push(Stepped { state: none, heard: self.emits_sounds, felt: self.emits_events, at: (self.x, self.y, self.z), loud: self.swim_loud() })
         }
     }
@@ -1240,15 +1275,25 @@ impl Body {
     // `vibrationAndSoundEffectsFromBlock` on `state` for what isn't alive, which neither crouches
     // nor swims: on the ground, climbing it or on rails, its step kept, `heard` and `felt` as
     // asked, sounding like `seen`; whether it stepped.
-    fn step_on(mut self, f: Facts, t: BodyFacts, state: u32, heard: bool, felt: bool, seen: u32) -> bool {
+    fn step_on<B: CollisionBlocks>(mut self, f: Facts, t: BodyFacts, blocks: B, state: u32, heard: bool, felt: bool, seen: u32) -> bool {
         if f.is_air(state) {
             return false
         }
         if not (self.on_ground or t.climbable_state(f, state) or self.on_rails) {
             return false
         }
+        if felt {
+            self.ask_event(blocks, "minecraft:step")
+        }
         self.stepped.push(Stepped { state: some(state), heard: heard, felt: felt, at: (self.x, self.y, self.z), sounds_as: some(seen) })
         return true
+    }
+
+    /// Asks for the chunks that the game event `event` of it reaches where it is, `post_chunk_reads`, as
+    /// vanilla's dispatcher does where `gameEvent` is called, in the middle of its tick: before the blocks
+    /// it reads after that. Its level posts the event after the tick without asking again (CAL-3053).
+    pub fn ask_event<B: CollisionBlocks>(self, blocks: B, event: str) {
+        post_chunk_reads(blocks, String(event), self.x, self.z)
     }
 
     // `waterSwimSound`'s loudness: as fast as it moves, mostly up and down, at 0.35 of that, or as
@@ -1304,7 +1349,7 @@ impl Body {
             if s.felt {
                 let by = EventSource { id: self.id, uuid: some(self.uuid), dampens: self.dampens }
                 let event = if s.state == none { "minecraft:swim" } else { "minecraft:step" }
-                out.push((Acted.GameEventBy((String(event), s.at, s.state, by)), sounds.len()))
+                out.push((Acted.GameEventBy((String(event), s.at, s.state, by, true)), sounds.len()))
             }
         }
     }
@@ -1559,9 +1604,32 @@ impl Body {
 
     /// `isInRain`: rain at its block, or in its column where its box's top is (D434).
     pub fn in_rain<B: Rain>(self, blocks: B) -> bool {
+        if not blocks.rains_at_all() {
+            return false
+        }
         let (x, y, z) = self.block()
         let top = i32.saturate((self.y + f64(self.height)).floor())
         return blocks.rains_on(x, y, z) or blocks.rains_on(x, top, z)
+    }
+
+    /// `in_rain` of what has no fire for the rain to put out, which asks the chunk cache for the same
+    /// (CAL-3053).
+    pub fn ask_rain<B: Rain>(self, blocks: B) {
+        if not blocks.rains_at_all() {
+            return
+        }
+        let (x, y, z) = self.block()
+        blocks.ask_rain(x, y, z, i32.saturate((self.y + f64(self.height)).floor()))
+    }
+
+    /// Whether the rain puts its fire out at the end of `applyEffectsFromBlocks`, `in_rain`, looked for
+    /// whether it burns or not (CAL-3053).
+    pub fn doused_by_rain<B: Rain>(self, blocks: B) -> bool {
+        if self.fire > 0 {
+            return self.in_rain(blocks)
+        }
+        self.ask_rain(blocks)
+        return false
     }
 
     /// The end of `applyEffectsFromBlocks` (D434), `was` whether it was on fire and freezing and
@@ -1665,9 +1733,9 @@ impl Body {
             // collides with too, `expandTowards(0, maxUpStep, 0)` (CAL-1106).
             var near = List<Aabb>()
             if not self.others.is_empty() {
-                let reach = swept(area, 0.0, f64(self.step), 0.0)
+                let reach = swept(area, 0.0, f64(self.step), 0.0).inflate(1.0e-7, 1.0e-7, 1.0e-7)
                 for o in self.others {
-                    if o.intersects(reach.min_x - 1.0e-7, reach.min_y - 1.0e-7, reach.min_z - 1.0e-7, reach.max_x + 1.0e-7, reach.max_y + 1.0e-7, reach.max_z + 1.0e-7) {
+                    if o.intersects(reach.min_x, reach.min_y, reach.min_z, reach.max_x, reach.max_y, reach.max_z) and o.found_from(reach) {
                         near.push(o)
                     }
                 }
@@ -2198,11 +2266,12 @@ impl Body {
         }
         if let state = self.hit_ground.take() {
             let by = EventSource { id: self.id, uuid: some(self.uuid), dampens: self.dampens }
-            out.push((Acted.GameEventBy((String("minecraft:hit_ground"), at, some(state), by)), sounds.len()))
+            self.ask_event(blocks, "minecraft:hit_ground")
+            out.push((Acted.GameEventBy((String("minecraft:hit_ground"), at, some(state), by, true)), sounds.len()))
         }
         if self.bounce_on(f, t, blocks, plays, mut sounds) {
             let by = EventSource { id: self.id, uuid: some(self.uuid), dampens: self.dampens }
-            out.push((Acted.GameEventBy((String("minecraft:bounce"), at, none, by)), sounds.len()))
+            out.push((Acted.GameEventBy((String("minecraft:bounce"), at, none, by, true)), sounds.len()))
         }
         self.stepped_acts(f, mut out, mut sounds)
         return out

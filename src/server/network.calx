@@ -393,7 +393,7 @@ import world.rails.{CartOutput, is_rail, rail_shape}
 import world.tnt.{PrimedTnt}
 import world.item_entity.{INFINITE_PICKUP_DELAY, ItemEntity}
 import world.combat.{Blame, CombatEntry, CombatTracker, WATER_FALL, display_name_typed, entity_display_name, fall_location_names, item_display_name, localized_death_message, stack_display_name, without_clicks}
-import world.inside.{Acted, box_clip, BlockEffect, bubble_open_above, Collector, FIRE_IGNITE, fluid_effects, fluid_met, FREEZE, GatewayExit, GatewayMove, Inside, inside_told, intersected, LAVA_IGNITE, Movement, PortalProcess, Touched, touch_block, Travel as PortalWay}
+import world.inside.{Acted, box_clip, BlockEffect, bubble_open_above, Collector, FIRE_IGNITE, fluid_effects, fluid_met, FREEZE, GatewayExit, GatewayMove, Inside, inside_told, intersected, LAVA_IGNITE, Movement, PortalProcess, Touched, touch_block, Travel as PortalWay, Told as WalkTold}
 import world.drops.{award_experience, checked_roll, clone_with_block_entity, get_drops_at_or_throw, holds_items, loot_too_deep, modify_stack_exploring_or_throw, roll_exploring, roll_exploring_or_throw, set_stack_component, with_block_entity_data, loot_table_in as block_loot_table, pop_resource, spill_stack, drop_block_resources, emit_drops, explosion_drops}
 import world.be_components.{collect_components, no_lock}
 import world.bundle_weight.{content_weight}
@@ -10108,8 +10108,10 @@ const SHRIEKER_SHRIEKS: i32 = 3007
 
 // How long `locate structure` waits for its search before it lets the tick go on and answers
 // when it's done (D600), in nanoseconds: most are done by then, and answered at once, as
-// vanilla's are.
+// vanilla's are. Under the rig it's a minute, `rig-unpaced`, whose ticks come back to back, so
+// that every answer comes in vanilla's tick on a busy machine too (CAL-3120).
 const LOCATE_WAIT_NANOS: u64 = 25000000
+const LOCATE_WAIT_RIG_NANOS: u64 = 60000000000
 
 // How long a main-thread pass in the tick parks between its steps when nothing's come back, as
 // `BlockableEventLoop.waitForTasks` parks for 100 microseconds, and how long it waits for a
@@ -11715,6 +11717,9 @@ struct SimpleTriggerPlan {
     always: List<(usize, Listener)> = List<(usize, Listener)>()
     by_biome: Map<i32, List<(usize, Listener)>> = Map<i32, List<(usize, Listener)>>()
     complex_biomes: List<(usize, Listener, Shared<CachedCondition>)> = List<(usize, Listener, Shared<CachedCondition>)>()
+    // Those that read their chunk at once wherever the player is, in order, each with whether it's
+    // for its structures and not its biome (CAL-3051).
+    reads: List<(Listener, bool)> = List<(Listener, bool)>()
     by_dim_general: Map<String, List<(usize, Listener, Shared<CachedCondition>)>> = Map<String, List<(usize, Listener, Shared<CachedCondition>)>>()
     any_dim_general: List<(usize, Listener, Shared<CachedCondition>)> = List<(usize, Listener, Shared<CachedCondition>)>()
 }
@@ -32487,6 +32492,7 @@ impl Network {
         for _ in 0..10 {
             let tx = x + random.next_int_below(16) - 8
             let tz = z + random.next_int_below(16) - 8
+            self.levels[d].ask_column(tx, tz)
             let ty = self.levels[d].height_at(WORLD_SURFACE, tx, tz) ?? self.levels[d].min_y()
             var pois = self.levels[d].lend_pois()
             let village = pois.close_to_village(BlockPos { x: tx, y: ty, z: tz }, 1)
@@ -34551,10 +34557,12 @@ impl Network {
 
     // `getCurrentDifficultyAt` the block at x, y, z of the level `d` (CAL-159), as the spawners
     // find it: the overworld clock's ticks, and the chunk's inhabited time and the moon's
-    // brightness at the block where it's loaded in full, neither where it isn't.
+    // brightness at the block where it's loaded in full, neither where it isn't. The chunk's asked
+    // for as one that isn't to load, `getChunk(x, z, FULL, false)` (CAL-3165).
     fn difficulty_at(mut self, d: usize, x: i32, y: i32, z: i32) -> LocalDifficulty {
         var local: i64 = 0
         var moon = 0.0f32
+        _ = self.levels[d].peek_chunk(ChunkPos { x: x >> 4, z: z >> 4 })
         if let t = self.levels[d].inhabited_at(x >> 4, z >> 4) {
             local = t
             moon = self.moon_at_block(d, x, y, z)
@@ -36043,6 +36051,18 @@ impl Network {
         let con = cx_cb_23382.value else panic("empty conn")
         let cache = con.player.see_cache else return none
         return some((cache.value.watch_entities.len(), cache.value.watch_players.len(), cache.value.watch_viewers.len()))
+    }
+
+    /// For tests: what level `d`'s chunk cache holds, `Level.read_slots`, and the levels of
+    /// `UNKNOWN`'s tickets at the chunk `pos`.
+    pub fn chunk_reads_for_test(self, d: usize, pos: ChunkPos) -> (List<i64>, List<i32>) {
+        var levels = List<i32>()
+        for t in self.levels[d].dm.tickets.tickets_at(pos.pack()) {
+            if t.kind == TicketType.Unknown {
+                levels.push(t.level)
+            }
+        }
+        return (self.levels[d].read_slots(), levels)
     }
 
     pub fn level_track_vis_gen_for_test(self, d: usize) -> u64 {
@@ -57554,11 +57574,15 @@ impl Network {
                             plan.by_biome.insert(want, List<(usize, Listener)>())
                         }
                         plan.by_biome[want].push((idx, key.copy()))
+                        plan.reads.push((key.copy(), false))
                     } else {
                         plan.complex_biomes.push((idx, key.copy(), entry.copy()))
                     }
                 },
-                PlayerCondition.General(_, _, want_dim, _, _) => {
+                PlayerCondition.General(_, _, want_dim, want_biome, needs_struct) => {
+                    if needs_struct and want_dim == none and want_biome == none {
+                        plan.reads.push((key.copy(), true))
+                    }
                     if let wd = want_dim {
                         if not plan.by_dim_general.contains(wd) {
                             plan.by_dim_general.insert(wd.copy(), List<(usize, Listener, Shared<CachedCondition>)>())
@@ -57598,6 +57622,10 @@ impl Network {
         matched_ord: mut List<(usize, Listener)>,
     ) {
         for (ord, key, entry) in list {
+            // The player no longer listens for one that's done, so it reads nothing (CAL-3051).
+            if has_muted and listens_no_more(con.player.advancements, key) {
+                continue
+            }
             if let PlayerCondition.General(reqs, condition, _, want_biome, needs_struct) = entry.value.player {
                 if let wb = want_biome {
                     if not biome_checked {
@@ -57614,15 +57642,9 @@ impl Network {
                 if needs_struct {
                     if not struct_checked {
                         struct_checked = true
-                        cur_no_structs = self.levels[d].has_no_any_structure_refs(bx, bz)
+                        cur_no_structs = self.levels[d].refers_to_no_structure(bx, by, bz)
                     }
                     if cur_no_structs {
-                        continue
-                    }
-                }
-                if has_muted {
-                    let mst = con.player.advancements.muted_at_state(key.at)
-                    if mst == 2u8 or (mst == 1u8 and con.player.advancements.is_muted(key)) {
                         continue
                     }
                 }
@@ -57718,7 +57740,23 @@ impl Network {
                     matched_ord.push((ord, key.copy()))
                 }
             }
-            if not plan.value.by_biome.is_empty() {
+            // The first of each that the player still listens for reads the chunk, so which comes
+            // first settles the order the server's thread remembers the two reads in (CAL-3051).
+            var asks_biome = false
+            for (key, structures) in plan.value.reads {
+                if has_muted and listens_no_more(con.player.advancements, key) {
+                    continue
+                }
+                if not structures {
+                    asks_biome = true
+                    break
+                }
+                if not struct_checked {
+                    struct_checked = true
+                    cur_no_structs = self.levels[d].refers_to_no_structure(bx, by, bz)
+                }
+            }
+            if asks_biome {
                 biome_checked = true
                 cur_loaded = self.levels[d].is_loaded(bx, by, bz)
                 if cur_loaded {
@@ -57864,7 +57902,7 @@ impl Network {
                 if needs_struct {
                     if not struct_checked {
                         struct_checked = true
-                        cur_no_structs = self.levels[d].has_no_any_structure_refs(bx, bz)
+                        cur_no_structs = self.levels[d].refers_to_no_structure(bx, by, bz)
                     }
                     if cur_no_structs {
                         continue
@@ -68959,6 +68997,17 @@ impl Network {
         let adult = self.world.dims[d].environment.value_at(villager_activity(), self.world.mobs[d].attributes.value[bi], self.clocks_in(d), rain, thunder).number
         let baby = self.world.dims[d].environment.value_at(baby_villager_activity(), self.world.mobs[d].attributes.value[bi], self.clocks_in(d), rain, thunder).number
         return some((i32.saturate(f64(adult)), i32.saturate(f64(baby))))
+    }
+
+    // The activities a villager that's added to the level `d` goes by, its biome's or the level's, as
+    // they are now: where no one's been, the level's entities haven't ticked, so what those had
+    // then is long past. None for another mob.
+    fn activities_added(mut self, d: usize, mb: Mob) -> (i32, i32)? {
+        if mb.species != VILLAGER {
+            return none
+        }
+        let level_now = self.villager_activities_now(d)
+        return some(self.mob_activities(d, mb) ?? level_now)
     }
 
     // `villager_activities_in_biome` at a mob that's a villager, as `registerBrainGoals` reads its
@@ -84256,7 +84305,9 @@ impl Network {
             let x = cx + mth_floor(f64(table_cos(f64(angle)) * 32.0f32 * far)) + raid.random.next_int_below(3) * mth_floor(f64(far))
             let z = cz + mth_floor(f64(table_sin(f64(angle)) * 32.0f32 * far)) + raid.random.next_int_below(3) * mth_floor(f64(far))
             // `getHeight`: where the chunk isn't loaded, the level's bottom, and outside the world
-            // its sea level and one, as vanilla's loads nothing (CAL-510).
+            // its sea level and one, as vanilla's loads nothing (CAL-510). A chunk that's loaded is asked
+            // for first (CAL-3051).
+            self.levels[d].ask_column(x, z)
             let y = if x < -30000000 or z < -30000000 or x >= 30000000 or z >= 30000000 {
                 self.world.dims[d].sea_level + 1
             } else {
@@ -109623,8 +109674,8 @@ impl Network {
             self.living_facts = some(lf)
             self.mob_facts = some(facts)
             vex.living.snap_to(x, y, z, 0.0f32, 0.0f32)
-            let biome = self.levels[d].biome(bx, by, bz)
             let local = self.difficulty_at(d, bx, by, bz)
+            let biome = self.levels[d].biome(bx, by, bz)
             let o = Occasion { monsters: self.enemies_in(d), ominous_layers: self.ominous_layers(), local: local, halloween: self.is_halloween(), natural: false, game_time: self.levels[d].game_time }
             var maker = self.mob_making(d)
             maker.ids = self.lend_ids()
@@ -113791,8 +113842,8 @@ impl Network {
             es.track_add(id, false)
             es.trackers.insert(id, tr)
         }
-        let here = self.mob_activities(d, mb)
-        es.list.add_mob_scheduled(mb, here)
+        let here = self.activities_added(d, mb)
+        es.list.add_mob_scheduled(mb, here, self.world.game_time)
         if back_in != none {
             // The raids it's back in among those its level's entities know of, should it be saved
             // before they tick (CAL-1161).
@@ -113895,8 +113946,8 @@ impl Network {
             es.track_add(id, false)
             es.trackers.insert(id, tr)
         }
-        let here = self.mob_activities(d, mb)
-        es.list.add_mob_scheduled(mb, here)
+        let here = self.activities_added(d, mb)
+        es.list.add_mob_scheduled(mb, here, self.world.game_time)
         self.put_entities(d, es)
         if listens {
             self.debug_listener_radii_with(d, id, radii, mut con)
@@ -116220,7 +116271,7 @@ impl Network {
                             let x1 = i32.saturate((max_x + 1.0e-7).floor()) + 1
                             let z0 = i32.saturate((min_z - 1.0e-7).floor()) - 1
                             let z1 = i32.saturate((max_z + 1.0e-7).floor()) + 1
-                            if let (surf_i, top_st) = self.levels[d].flat_box_surface(x0, z0, x1, z1) {
+                            if let (surf_i, top_st) = self.levels[d].flat_about_surface(x0, z0, x1, z1) {
                                 if con.player.y == f64(surf_i) and self.is_flat_plain_unit_surface(d, top_st) {
                                     let vy = con.player.vy
                                     if vy < 0.0 {
@@ -116535,12 +116586,17 @@ impl Network {
     // and a cactus's hurts at once; then the effects in their order, fire lighting them, where its
     // wait is over, 1 or 2 ticks more drawn from their level, fire's and lava's hurts, lava's
     // heard, `generic.burn`, where it hurt them and they aren't silent, its pitch from their own
-    // random; then the rain, and their fire's end, `after_inside`, its hiss heard by all near.
+    // random; then the rain, and their fire's end, `after_inside`, its hiss heard by all near. One
+    // who isn't alive goes into none, and no block is read for them (CAL-3051).
     fn player_inside(mut self, con: mut Connection, f: Facts, moves: List<Movement>) {
         let d = con.player.dim
         let asked = self.levels[d].debug_views.server_on(DEBUG_ENTITY_BLOCK_INTERSECTIONS)
         let (width, height) = size_of_player(con.player)
-        let (inside, said) = inside_told(f, self.levels[d], moves, width, height, con.player.fall, asked)
+        let (inside, said) = if player_alive(con) {
+            inside_told(f, self.levels[d], moves, width, height, con.player.fall, asked)
+        } else {
+            (List<Inside>(), WalkTold())
+        }
         if not asked and inside.is_empty() and con.player.fire <= 0 and con.player.entity_data.number(TICKS_FROZEN) <= 0 and not self.levels[d].place.raining {
             if con.player.fire != -20 {
                 set_player_fire(mut con, -20)
@@ -134345,12 +134401,14 @@ impl Network {
                 // In the level `damage` from another hurt it in, `spawnAtLocation(level, ...)`
                 // (CAL-1175).
                 Acted.Dropped(((x, y, z), stack)) => self.levels[self.hurt_in ?? d].add_dropped(x, y, z, stack.copy()),
-                Acted.GameEventBy((event, (x, y, z), state, by)) => {
+                Acted.GameEventBy((event, (x, y, z), state, by, asked)) => {
                     if let f = self.block_facts(d) {
+                        self.levels[d].post_asked = asked
                         match post(f, mut self.levels[d], event.copy(), x, y, z, by, state) {
                             ok => {},
                             err(thrown) => self.levels[d].unimplemented(thrown.message),
                         }
+                        self.levels[d].post_asked = false
                     }
                 },
                 _ => {},
@@ -157760,7 +157818,9 @@ impl Network {
                     a.reply = reply
                     live = some(LocateCame.Late)
                     if not self.locates_held {
-                        if let found = unsafe { a.reply.wait_for(self.locate_wait) } { live = some(LocateCame.Found(found)) }
+                        let by_rig = self.world.settings.rig_gate and self.world.settings.rig_unpaced
+                        let wait = if by_rig { LOCATE_WAIT_RIG_NANOS } else { self.locate_wait }
+                        if let found = unsafe { a.reply.wait_for(wait) } { live = some(LocateCame.Found(found)) }
                     }
                 }
                 came = self.link.locate_came(LocateStage.Asked(a.dim), live)
@@ -158941,8 +159001,8 @@ impl Network {
         var made = List<Mob>()
         var extra_riders = List<Mob>()
         if finalize {
-            let biome = self.levels[d].biome(bx, by, bz)
             let local = self.difficulty_at(d, bx, by, bz)
+            let biome = self.levels[d].biome(bx, by, bz)
             let o = Occasion { monsters: self.enemies_in(d), ominous_layers: self.ominous_layers(), local: local, halloween: self.is_halloween(), natural: false, game_time: self.levels[d].game_time }
             var maker = self.mob_making(d)
             maker.ids = self.lend_ids()
@@ -159127,8 +159187,8 @@ impl Network {
                 if species == CAT {
                     self.levels[d].read_references_now(ChunkPos { x: bx >> 4, z: bz >> 4 })
                 }
-                let biome = self.levels[d].biome(bx, by, bz)
                 let local = self.difficulty_at(d, bx, by, bz)
+                let biome = self.levels[d].biome(bx, by, bz)
                 let o = Occasion { monsters: self.enemies_in(d), ominous_layers: self.ominous_layers(), local: local, halloween: self.is_halloween(), natural: false, structure: true, game_time: self.levels[d].game_time }
                 var maker = self.mob_making(d)
                 maker.ids = self.lend_ids()
@@ -159755,6 +159815,15 @@ impl Network {
             self.put_entities(d, es)
         }
         self.living_facts = some(lf)
+        return out
+    }
+
+    /// The activities on in the brain of the mob `id` of the level `d`, and the game time it last went
+    /// by its schedule (CAL-3171).
+    pub fn mob_schedule_for_test(mut self, d: usize, id: i32) -> (List<i32>, i64) {
+        let es = self.take_entities(d)
+        let out = es.list.mob(id).schedule_for_test()
+        self.put_entities(d, es)
         return out
     }
 
@@ -164486,7 +164555,7 @@ impl Network {
                         let x1 = i32.saturate((max_x + 1.0e-7).floor()) + 1
                         let z0 = i32.saturate((min_z - 1.0e-7).floor()) - 1
                         let z1 = i32.saturate((max_z + 1.0e-7).floor()) + 1
-                        if let (surf_i, top_st) = self.levels[d].flat_box_surface(x0, z0, x1, z1) {
+                        if let (surf_i, top_st) = self.levels[d].flat_about_surface(x0, z0, x1, z1) {
                             if con.player.y == f64(surf_i) and self.is_flat_plain_unit_surface(d, top_st) {
                                 var fast_moved = false
                                 if let body_box = mut con.player.body {
@@ -171482,8 +171551,9 @@ impl Network {
             return none
         }
         let entity = self.entity_type_of(name.copy())
-        let local = self.difficulty_at(d, x, y, z)
-        var o = Occasion { monsters: self.enemies_in(d), ominous_layers: self.ominous_layers(), local: local, halloween: self.is_halloween(), natural: false, bucket: bucket, game_time: self.levels[d].game_time }
+        // Its difficulty's looked up below, where it is by then.
+        let unknown = LocalDifficulty { base: self.difficulty_in(d), effective: 0.0f32 }
+        var o = Occasion { monsters: self.enemies_in(d), ominous_layers: self.ominous_layers(), local: unknown, halloween: self.is_halloween(), natural: false, bucket: bucket, game_time: self.levels[d].game_time }
         var maker = self.mob_making(d)
         maker.ids = self.lend_ids()
         maker.seeds = self.lend_seeds()
@@ -171511,10 +171581,10 @@ impl Network {
             // its biome's variants, and a cat's by the moon and the structures there too, as a summoned
             // mob's (CAL-1067).
             let (mx, my, mz) = (i32.saturate(mob.living.body.x.floor()), i32.saturate(mob.living.body.y.floor()), i32.saturate(mob.living.body.z.floor()))
-            let biome = self.levels[d].biome(mx, my, mz)
-            // `getCurrentDifficultyAt(mob.blockPosition())`, where it's been moved down to, the
-            // moon there (CAL-1114).
+            // `getCurrentDifficultyAt(mob.blockPosition())` first, where it's been moved down to,
+            // the moon there (CAL-1114).
             o.local = self.difficulty_at(d, mx, my, mz)
+            let biome = self.levels[d].biome(mx, my, mz)
             let moon = self.moon_at_block(d, mx, my, mz)
             let context = self.finalize_context(d, maker, mob, biome, moon)
             maker.spawning_at(mut mob, context)
@@ -184748,6 +184818,15 @@ fn biome_location(condition: Tag, reqs: CondReqs) -> Tag? {
     return some(location.copy())
 }
 
+// Whether a player who starts with every criterion no longer listens for `key`, as it's done.
+fn listens_no_more(a: PlayerAdvancements, key: Listener) -> bool {
+    let state = a.muted_at_state(key.at)
+    return state == 2u8 or (state == 1u8 and a.is_muted(key))
+}
+
+// The dimension and the biome a condition asks the player to be in, and whether a structure is all
+// it asks for besides: then it can't hold where the player's chunk refers to none, and reads no
+// more than that to know. One that asks for anything else is worked out in full (CAL-3051).
 fn fast_location_filter(condition: Tag) -> (String?, String?, bool) {
     var want_dim: String? = none
     var want_biome: String? = none
@@ -184781,8 +184860,14 @@ fn fast_location_filter(condition: Tag) -> (String?, String?, bool) {
                     }
                 }
             }
-            if loc.contains("structures") {
-                needs_struct = true
+            if loc.contains("structures") and items.len() == 1 and p.len() == 1 {
+                var others = loc.len() - 1
+                for (key, _) in loc {
+                    if key == "dimension" or (key == "biomes" and want_biome != none) {
+                        others -= 1
+                    }
+                }
+                needs_struct = others == 0
             }
         }
     }
@@ -190909,7 +190994,7 @@ fn split_at_death(broke: own List<Acted>) -> (List<Acted>, List<Acted>) {
     for a in broke {
         if not died {
             match a {
-                Acted.GameEventBy((event, _, _, _)) => died = event == "minecraft:entity_die",
+                Acted.GameEventBy((event, _, _, _, _)) => died = event == "minecraft:entity_die",
                 _ => {},
             }
         }
