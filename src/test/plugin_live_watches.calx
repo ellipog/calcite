@@ -1,0 +1,331 @@
+/// Checks what a live instance adds to vanilla's entities and is told of them (CAL-2676): synced
+/// values past their own, the ticks, comings and goings of the types it watches, the item entities
+/// with its items before a client has them, and the stack its own entity shows.
+module test.plugin_live_watches
+
+import plugin.abi_v1.{REGISTRY_ENTITY_TYPE}
+import protocol.ids.{packet_names}
+import protocol.play.{ClientboundAddEntity, ServerboundClientTickEnd, ServerboundMovePlayerPos}
+import protocol.state.{Bound, State}
+import protocol.wire.{Reader}
+import std.bytes.{put_u32_le}
+import std.env.{variable}
+import test.support.hostile.{Rig, chunks_received, packet, stopped}
+import test.support.live_probe.{joined, lines, probe, probe_server, step, went}
+import test.support.plugin_fixture.{live_fixture, run_child}
+
+const ID: str = "probe"
+
+// What the client that knows the plugin's type numbers it.
+const CLIENT_KIND: i32 = 500
+
+const IMPORTS: str = "AbiError, Entity, LIVE_CALL_ENTITY_LOAD, LIVE_CALL_ENTITY_TICK, LIVE_CALL_ENTITY_UNLOAD, LIVE_CALL_ITEM_COME, LIVE_REMOVE_DISCARD, LIVE_SLOT_ITEM, LIVE_WATCH_COME, LIVE_WATCH_ITEMS, LIVE_WATCH_TICK, LiveEntityCall, Location, REGISTRY_ENTITY_TYPE, REGISTRY_ITEM, RegistryEntry"
+
+const CODE: str = #"
+struct Probe {
+    pig: u64 = 0
+    cart: u64 = 0
+    ejector: u64 = 0
+    me: u64 = 0
+    ticks: i32 = 0
+    // Where the pig was as its first tick was told.
+    from: f64 = 0.0
+}
+
+fn register(ctx: GlobalCtx) ! AbiError {
+    _ = try ctx.registry_register(REGISTRY_ENTITY_TYPE, "ejector", nbt("\{template:'minecraft:interaction',width:1f,height:1f,data:[\{name:'speed',index:11,serializer:3,codec:'float',default:1f\},\{name:'item',index:12,serializer:7,codec:'item',default:\{\}\}]\}"))
+    _ = try ctx.registry_register(REGISTRY_ITEM, "cog", nbt("\{base:'minecraft:stick'\}"))
+
+}
+
+fn kind_of(ctx: LiveCtx, name: str) -> RegistryEntry ! AbiError {
+    return try ctx.id_resolve(REGISTRY_ENTITY_TYPE, String(name))
+}
+
+fn put(ctx: LiveCtx, world: World, kind: str, x: f64, data: str) -> Entity ! AbiError {
+    let with = if data.is_empty() { List<u8>() } else { nbt(data) }
+    return try ctx.live_entity_spawn(world, try kind_of(ctx, kind), Location { x: x, y: -60.0, z: 1.5, yaw: 0.0f32, pitch: 0.0f32 }, with)
+}
+
+fn extra(ctx: LiveCtx, e: Entity, name: str, place: u32, serializer: u32, value: List<u8>) {
+    if let err(x) = ctx.live_entity_extra(e, place, serializer, value) { say(ctx, "{name}: {x.name()}") }
+}
+
+fn watch(ctx: LiveCtx, kind: str, what: u32) ! AbiError {
+    if let err(x) = ctx.live_entity_watch(try kind_of(ctx, kind), what) { say(ctx, "watch {kind} {what}: {x.name()}") }
+}
+
+
+impl Probe {
+    fn name(self, e: u64) -> str {
+        return if e == 0 { "nothing" } else if e == self.pig { "the pig" } else if e == self.cart { "the cart" } else if e == self.me { "me" } else { "another" }
+    }
+
+
+    fn other(mut self, ctx: LiveCtx, what: u32, input: List<u8>) -> bool ! AbiError {
+        if what == LIVE_CALL_ENTITY_LOAD {
+            let c = LiveEntityCall.read(input, 0)
+            say(ctx, "came {try ctx.id_name(RegistryEntry { raw: c.kind })}, {self.name(c.entity)}")
+        } else if what == LIVE_CALL_ENTITY_UNLOAD {
+            let c = LiveEntityCall.read(input, 0)
+            say(ctx, "gone {try ctx.id_name(RegistryEntry { raw: c.kind })}, {self.name(c.entity)}, for good {u32_le(input, 32)}")
+        } else if what == LIVE_CALL_ENTITY_TICK {
+            let c = LiveEntityCall.read(input, 0)
+            if c.entity == self.pig {
+                if self.ticks == 0 { self.from = (try ctx.live_entity(Entity { raw: self.pig })).y }
+                self.ticks += 1
+            }
+        } else if what == LIVE_CALL_ITEM_COME {
+            let c = LiveEntityCall.read(input, 0)
+            let e = Entity { raw: c.entity }
+            let holds = try ctx.live_entity_stack(e, LIVE_SLOT_ITEM)
+            say(ctx, "item {(try ctx.id_name(RegistryEntry { raw: c.kind }))} {holds[4..].copy()}")
+            if u32_le(holds, 4) == 3 {
+                let at = try ctx.live_entity(e)
+                try ctx.live_entity_remove(e, LIVE_REMOVE_DISCARD)
+                let mine = try ctx.live_entity_spawn(World { raw: c.world }, try kind_of(ctx, "probe:ejector"), Location { x: at.x, y: at.y, z: at.z, yaw: 0.0f32, pitch: 0.0f32 }, [])
+                try ctx.live_entity_stack_set(mine, LIVE_SLOT_ITEM, holds)
+                self.ejector = mine.raw
+            }
+        }
+        return false
+    }
+
+    fn step(mut self, ctx: LiveCtx, n: i32, world: World, player: Player) ! AbiError {
+        self.me = (try ctx.live_player(player)).entity
+        let me = Entity { raw: self.me }
+        let pig = Entity { raw: self.pig }
+        let ejector = Entity { raw: self.ejector }
+        if n == 0 {
+            say(ctx, "{u32.wrap((try kind_of(ctx, "probe:ejector")).raw)}")
+        } else if n == 1 {
+            self.pig = (try put(ctx, world, "pig", 6.5, "\{NoAI:1b,Silent:1b\}")).raw
+            let e = Entity { raw: self.pig }
+            extra(ctx, e, "a flag", 0, 8, [1])
+            extra(ctx, e, "a number", 2, 1, [44])
+            extra(ctx, me, "mine", 4, 8, [1])
+            let mine = try put(ctx, world, "probe:ejector", 8.5, "")
+            extra(ctx, mine, "on its own", 0, 8, [1])
+            try ctx.live_entity_remove(mine, LIVE_REMOVE_DISCARD)
+            extra(ctx, e, "too far", 250, 8, [1])
+            say(ctx, "id {(try ctx.live_entity(e)).id}")
+        } else if n == 2 {
+            extra(ctx, pig, "a flag", 0, 8, [1])
+            extra(ctx, pig, "a number", 2, 1, [45])
+        } else if n == 3 {
+            extra(ctx, pig, "a flag", 0, 8, [])
+            extra(ctx, me, "mine", 4, 8, [])
+        } else if n == 4 {
+            try watch(ctx, "pig", LIVE_WATCH_COME | LIVE_WATCH_TICK)
+            try watch(ctx, "minecart", LIVE_WATCH_TICK)
+            try watch(ctx, "oak_boat", LIVE_WATCH_COME)
+            try watch(ctx, "pig", LIVE_WATCH_ITEMS)
+            try watch(ctx, "arrow", LIVE_WATCH_TICK)
+            try watch(ctx, "player", LIVE_WATCH_COME)
+            try watch(ctx, "probe:ejector", LIVE_WATCH_COME)
+            try watch(ctx, "item", LIVE_WATCH_COME)
+            say(ctx, "watching")
+        } else if n == 5 {
+            say(ctx, "{self.ticks} ticks from {self.from}")
+            self.ticks = 0
+        } else if n == 6 {
+            self.cart = (try put(ctx, world, "minecart", 9.5, "")).raw
+            say(ctx, "rides {try ctx.live_entity_ride(pig, some(Entity { raw: self.cart }), true)}")
+            self.ticks = 0
+        } else if n == 7 {
+            for kind in ["pig", "minecart", "oak_boat"] { try watch(ctx, kind, 0) }
+            self.ticks = 0
+        } else if n == 8 {
+            try watch(ctx, "item", LIVE_WATCH_ITEMS)
+        } else if n == 9 {
+            let holds = try ctx.live_entity_stack(ejector, LIVE_SLOT_ITEM)
+            say(ctx, "a cog {u32_le(holds, 0) == u32.wrap((try ctx.id_resolve(REGISTRY_ITEM, "probe:cog")).raw)} {holds[4..].copy()}, saved {text(try ctx.live_entity_read(ejector))}")
+            try ctx.live_entity_stack_set(ejector, LIVE_SLOT_ITEM, stack(u32.wrap((try ctx.id_resolve(REGISTRY_ITEM, "stone")).raw), 5, ""))
+        } else if n == 10 {
+            say(ctx, "id {(try ctx.live_entity(ejector)).id}")
+        } else if n == 11 {
+            let stone = u32.wrap((try ctx.id_resolve(REGISTRY_ITEM, "stone")).raw)
+            say(ctx, "stone {stone} shows {shown(try ctx.live_entity_stack(ejector, LIVE_SLOT_ITEM))}")
+            try ctx.live_entity_slot(ejector, 1, [2, u8.wrap(stone), 0, 0])
+            say(ctx, "shows {shown(try ctx.live_entity_stack(ejector, LIVE_SLOT_ITEM))}")
+            if let err(x) = ctx.live_entity_slot(ejector, 1, [2]) { say(ctx, "half a stack: {x.name()}") }
+            if let err(x) = ctx.live_entity_slot(ejector, 0, [63, 128, 0]) { say(ctx, "half a number: {x.name()}") }
+            try ctx.live_entity_stack_set(ejector, LIVE_SLOT_ITEM, [])
+            say(ctx, "shows {shown(try ctx.live_entity_stack(ejector, LIVE_SLOT_ITEM))}")
+            if let err(x) = ctx.live_entity_stack(pig, LIVE_SLOT_ITEM) { say(ctx, "a pig's: {x.name()}") }
+            if let err(x) = ctx.live_entity_stack_set(pig, LIVE_SLOT_ITEM, []) { say(ctx, "a pig's: {x.name()}") }
+        } else if n == 12 {
+            try watch(ctx, "item", 0)
+        }
+    }
+}
+"#
+
+// What the player `client` was sent since it was last asked: the types of the entities that came,
+// that some went, and how the entity `id` looks.
+fn wire(rig: mut Rig, client: usize, id: i32) -> String {
+    let names = packet_names(State.Play, Bound.Clientbound)
+    let raw = rig.clients[client].play_bytes.copy() ?? List<(i32, List<u8>)>()
+    rig.clients[client].play_bytes = some(List<(i32, List<u8>)>())
+    var out = List<String>()
+    for (at, body) in raw {
+        let name = names[usize.wrap(at)].copy()
+        var r = Reader.new(body.copy())
+        if name == "add_entity" {
+            var added = Reader.new(ClientboundAddEntity.read(mut r)!.body)
+            _ = added.i64()!
+            _ = added.i64()!
+            let kind = added.varint()!
+            out.push("add {if kind == CLIENT_KIND { String("ejector") } else { "{kind}" }}")
+        } else if name == "remove_entities" {
+            out.push(name)
+        } else if name == "set_entity_data" {
+            if r.varint()! == id { out.push("looks {r.rest()}") }
+        }
+    }
+    return if out.is_empty() { String("nothing") } else { out.join(", ") }
+}
+
+// Has clients number the plugin's entity type `kind` as theirs where they know it.
+fn known(rig: mut Rig, kind: u32, knows: bool) {
+    var hooks = rig.server.driver.value!.host.bindings.net_hooks()
+    if knows {
+        var mapping = List<u8>()
+        put_u32_le(mut mapping, kind)
+        put_u32_le(mut mapping, u32.wrap(CLIENT_KIND))
+        assert(hooks.server_remap.set(REGISTRY_ENTITY_TYPE, mapping) == 0, "the type's number")
+    }
+    rig.server.set_net_hooks(hooks)
+}
+
+// The network ID the plugin said among `said`, -1 where it said none.
+fn numbered(said: List<String>) -> i32 {
+    for s in said {
+        if s.starts_with("id ") { return i32.parse(s.replace("id ", "")) ?? -1 }
+    }
+    return -1
+}
+
+// Sends the player `client` to `x` by a command, gives them the chunks there and has them move, as
+// who they see is looked at then.
+fn go(rig: mut Rig, client: usize, x: i32) {
+    let who = rig.clients[client].name.copy()
+    rig.console("tp {who} {x} -60 3")
+    rig.accept_pending(client)
+    for _ in 0..6 {
+        rig.tick_n(1)
+        rig.send(client, chunks_received())
+    }
+    rig.send(client, packet(ServerboundMovePlayerPos { x: f64(x), y: -60.0, z: 3.125, flags: 1u8 }, State.Play))
+    // Two moves in one of the client's ticks end its connection.
+    rig.send(client, packet(ServerboundClientTickEnd {}, State.Play))
+    rig.tick_n(2)
+}
+
+fn run(rig: mut Rig, commands: List<str>, ticks: i32) {
+    for c in commands { rig.console(String(c)) }
+    rig.tick_n(ticks)
+}
+
+pub fn main() {
+    if variable("CALCITE_LIVE_WATCHES") == none {
+        let built = live_fixture("watches", ID, probe(IMPORTS, CODE), "\"live\", \"registries\", \"modded_clients\"") else return
+        run_child("plugin_live_watches", "CALCITE_LIVE_WATCHES", built)
+        println("ok")
+        return
+    }
+    var rig = probe_server(variable("CALCITE_LIVE_WATCHES")!, ID)
+    var got = List<String>()
+    _ = lines(mut rig)
+    let steve = joined(mut rig, "Steve")
+    let kind = u32.parse(step(mut rig, steve, 0)[0])!
+    known(mut rig, kind, true)
+
+    // Values past vanilla's: as it comes, one that changed, none that didn't, and none any more.
+    rig.clients[steve].play_bytes = some(List<(i32, List<u8>)>())
+    let made = step(mut rig, steve, 1)
+    let pig = numbered(made)
+    let me = rig.clients[steve].id
+    got.push("made {made.filter(|s| not s.starts_with("id "))}")
+    let first = rig.clients[steve].play_bytes.copy()
+    got.push("pig {wire(mut rig, steve, pig)}")
+    rig.clients[steve].play_bytes = first
+    got.push("me {wire(mut rig, steve, me)}")
+    rig.tick_n(3)
+    got.push("still {wire(mut rig, steve, pig)}")
+    got.push("changed {step(mut rig, steve, 2)} {wire(mut rig, steve, pig)}")
+    let alex = rig.join(String("Alex"))
+    rig.clients[alex].play_bytes = some(List<(i32, List<u8>)>())
+    rig.console(String("gamemode creative Alex"))
+    go(mut rig, alex, 600)
+    _ = wire(mut rig, alex, pig)
+    go(mut rig, alex, 2)
+    let whole = rig.clients[alex].play_bytes.copy()
+    got.push("alex sees the pig {wire(mut rig, alex, pig)}")
+    rig.clients[alex].play_bytes = whole
+    got.push("alex sees steve {wire(mut rig, alex, me)}")
+    got.push("no more {step(mut rig, steve, 3)} {wire(mut rig, steve, pig)}")
+    go(mut rig, alex, 600)
+    _ = wire(mut rig, alex, pig)
+    go(mut rig, alex, 2)
+    got.push("alex again {wire(mut rig, alex, pig)}")
+
+    // The types it watches.
+    got.push("watch {step(mut rig, steve, 4)}")
+    _ = step(mut rig, steve, 5)
+    rig.tick_n(9)
+    got.push("ticks {step(mut rig, steve, 5)}")
+    run(mut rig, ["summon pig 8.5 -60 1.5 \{NoAI:1b,Tags:[a]\}", "summon oak_boat 10.5 -60 1.5 \{Tags:[a]\}", "summon cow 9.5 -60 1.5 \{NoAI:1b,Tags:[a]\}"], 1)
+    got.push("came {lines(mut rig)}")
+    run(mut rig, ["kill @e[tag=a]"], 25)
+    got.push("went {lines(mut rig)}")
+    got.push("ride {step(mut rig, steve, 6)}")
+    rig.tick_n(9)
+    got.push("riding {step(mut rig, steve, 5)}")
+    _ = step(mut rig, steve, 7)
+    run(mut rig, ["summon pig 8.5 -60 1.5 \{NoAI:1b,Tags:[a]\}", "kill @e[tag=a]"], 25)
+    got.push("no longer {lines(mut rig)} {step(mut rig, steve, 5)}")
+    run(mut rig, ["kill @e[type=item]"], 2)
+
+    // Items with one of its own.
+    _ = step(mut rig, steve, 8)
+    _ = wire(mut rig, steve, 0)
+    run(mut rig, ["summon item 6.5 -60 5.5 \{Item:\{id:'probe:cog',count:3\}\}"], 1)
+    got.push("three cogs {lines(mut rig)} {wire(mut rig, steve, 0)}")
+    run(mut rig, ["summon item 8.5 -60 5.5 \{Item:\{id:'probe:cog',count:2\}\}"], 1)
+    got.push("two cogs {lines(mut rig)} {wire(mut rig, steve, 0)}")
+    run(mut rig, ["summon item 10.5 -60 5.5 \{Item:\{id:'minecraft:stick',count:3\}\}"], 1)
+    got.push("sticks {lines(mut rig)} {wire(mut rig, steve, 0)}")
+    let shown = numbered(step(mut rig, steve, 10))
+    got.push("shows {step(mut rig, steve, 9)} {wire(mut rig, steve, shown)}")
+    got.push("then {step(mut rig, steve, 11)} {wire(mut rig, steve, shown)}")
+    _ = step(mut rig, steve, 12)
+    run(mut rig, ["summon item 6.5 -60 7.5 \{Item:\{id:'probe:cog',count:3\}\}"], 1)
+    got.push("unwatched {lines(mut rig)} {wire(mut rig, steve, 0)}")
+    run(mut rig, ["kill @e[type=item]"], 2)
+    stopped(mut rig)
+    went(got, [
+        "made [on its own: bad_argument, too far: bad_argument, came probe:ejector, another, gone probe:ejector, another, for good 1]",
+        "pig add 103, looks [4, 8, 1, 9, 3, 65, 32, 0, 0, 15, 0, 1, 255], remove_entities, looks [4, 8, 1, 9, 3, 65, 32, 0, 0, 15, 0, 1, 255], looks [21, 8, 1, 23, 1, 44, 255]",
+        "me add 103, remove_entities, looks [25, 8, 1, 255]",
+        "still nothing",
+        "changed [] looks [23, 1, 45, 255]",
+        "alex sees the pig add 103, looks [4, 8, 1, 9, 3, 65, 32, 0, 0, 15, 0, 1, 255], add 161, looks [21, 8, 1, 23, 1, 45, 255]",
+        "alex sees steve add 103, add 161, looks [9, 3, 65, 160, 0, 0, 16, 0, 127, 255], looks [25, 8, 1, 255]",
+        "no more [] add 161, remove_entities, add 161",
+        "alex again add 103, looks [4, 8, 1, 9, 3, 65, 32, 0, 0, 15, 0, 1, 255], add 161, looks [23, 1, 45, 255]",
+        "watch [watch pig 4: bad_argument, watch arrow 2: unsupported, watch player 1: unsupported, watch probe:ejector 1: bad_argument, watch item 1: bad_argument, watching, came minecraft:pig, the pig]",
+        "ticks [10 ticks from -60.0]",
+        "came [came minecraft:pig, another, came minecraft:oak_boat, another]",
+        "went [gone minecraft:oak_boat, another, for good 1, gone minecraft:pig, another, for good 1]",
+        "ride [rides true]",
+        "riding [10 ticks from -60.0]",
+        "no longer [] [0 ticks from -59.8125]",
+        "three cogs [item minecraft:item [3, 0, 0, 0], came probe:ejector, another] remove_entities, add ejector",
+        "two cogs [item minecraft:item [2, 0, 0, 0]] add 74",
+        "sticks [] add 74",
+        "shows [a cog true [3, 0, 0, 0], saved \{Air:300s,Fire:0s,Invulnerable:0b,Motion:[0.0d,0.0d,0.0d],OnGround:0b,PortalCooldown:0,Pos:[6.5d,-60.0d,5.5d],Rotation:[0.0f,0.0f],UUID:[I;1879214807,817251724,-2088991122,-2011771791],fall_distance:0.0d,item:\{count:3,id:\"probe:cog\"\}\}] looks [12, 7, 5, 1, 0, 0, 255]",
+        "then [stone 1 shows 1 x5, shows 1 x2, half a stack: bad_argument, half a number: bad_argument, shows empty, a pig's: bad_argument, a pig's: bad_argument] looks [12, 7, 2, 1, 0, 0, 255], looks [12, 7, 0, 255]",
+        "unwatched [] add 74",
+    ])
+}
