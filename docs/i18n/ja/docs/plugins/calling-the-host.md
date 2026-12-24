@@ -132,6 +132,7 @@ pub fn visit(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 | `player_has_played` | プレイヤーが以前このサーバーに来たことがあるかどうか。net スコープでも使えます。 | |
 | `players_known` | サーバーにセーブデータがある全員と、最後に保存された時刻。ファイル名を読むため、毎 tick は呼ばないでください。サーバースコープ専用です。 | |
 | `chunk_load` | 戻る前にチャンクをロードし、なければ生成します。サーバーは待ちますが、プラグインの予算には数えません。エンティティのティックの途中など待てないときと、このティックがプラグインの[ファイル](data-and-config.md)とチャンクをすでに 15 秒待ったときは 0 です。チャンクは後のティックでロードされていることがあります。`world_write` が必要です。サーバースコープ専用です。 | ロードされていないワールドには `stale_handle`。ワールドの端を越えると `bad_argument`。 ネイティブプラグインでは、ロードされていないチャンクに `unsupported`。 |
+| `chunks_load` | `chunk_load` と同じ方法で最大 4096 個のチャンクをロードし、新しいものは並行して生成します。その時点でロード済みの数を返します。 | `chunk_load` と同じ。ただしネイティブプラグインでは常に `unsupported`。それより多いと `budget_exceeded`。 |
 | `world_uuid` | ワールド自身の UUID。再起動後も変わりません。ワールドのフォルダーに Bukkit の `uid.dat` があればその値です。リージョンとグローバルのスコープでも使えます。 | ロード中は `wrong_phase`。`stale_handle` |
 | `player_op_level` | UUID で調べたオペレーターレベル。オンラインでなくても使え、それ以外の人は 0 です。リージョン、グローバル、net のスコープでも使えます。 | ロード中は `wrong_phase`。 |
 | `player_sound`、`world_sound` | `/playsound` と同じ名前の書き方で、`SOUND_CATEGORY_*` のスライダーを指定して音を鳴らします。リージョンスコープでも使えます。 | ID でない名前や未知のスライダーには `bad_argument`。 |

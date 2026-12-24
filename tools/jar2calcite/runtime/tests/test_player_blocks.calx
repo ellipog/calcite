@@ -3,20 +3,23 @@
 import code.{start}
 import jrt.base.{NULL, Ref, Thrown}
 import jrt.block_data.{block_table}
-import jrt.block_states.{number_of, replaced_state}
+import jrt.block_states.{get_state, number_of, replaced_state, update}
 import jrt.classes.{BLOCK_BREAK_EVENT, BLOCK_DROP_ITEM_EVENT, BLOCK_MULTI_PLACE_EVENT, BLOCK_PLACE_EVENT, EVENT_PRIORITY, JAVA_PLUGIN, OBJECT}
+import jrt.containers.{get_inventory}
 import jrt.entities
 import jrt.entity_parts
 import jrt.enums_bukkit.{known}
 import jrt.events
 import jrt.game.{elements, set_listed}
 import jrt.happenings.{Happening, Reply}
+import jrt.inventories.{get_item, set_item}
 import jrt.locations.{WORLD}
 import jrt.object.{text_of}
 import jrt.player_blocks
 import jrt.plugins
 import jrt.slots.{new_item}
 import jrt.stack.{Stack}
+import jrt.tile_data.{field, put_field}
 import jrt.vm.{Vm}
 import jrt.worlds.{id_of, position}
 import std.nbt.{Tag}
@@ -33,6 +36,7 @@ fn main() {
     broken()
     dropped()
     placed()
+    filled()
     println("player blocks: all passed")
 }
 
@@ -255,6 +259,80 @@ fn placed() {
     assert(done(mut vm).is_empty() and vm.host.block(HERE, 3, 70, -4) == some("minecraft:short_grass"), "which the server puts there")
     vm.hooks.execute_event = on_place_refused
     assert(ask(mut vm, [player_blocks.places], fields).cancelled == some(true), "one that may not be built")
+}
+
+fn on_place_named(vm: mut Vm, _executor: Ref, _listener: Ref, event: Ref) ! Thrown {
+    let block = vm.peek_r(event, 1)
+    let there = try get_state(mut vm, block)
+    let had = (try field(vm, there, "Lock")) ?? Tag.End
+    vm.host.done.push("had {had}")
+    try put_field(mut vm, there, "Lock", some(Tag.String("theirs")))
+    _ = try update(mut vm, there)
+    let again = try get_state(mut vm, block)
+    let has = (try field(vm, again, "Lock")) ?? Tag.End
+    vm.host.done.push("has {has}")
+}
+
+fn on_place_filled(vm: mut Vm, _executor: Ref, _listener: Ref, event: Ref) ! Thrown {
+    let block = vm.peek_r(event, 1)
+    let there = try get_state(mut vm, block)
+    let bag = try get_inventory(mut vm, there)
+    let first = try get_item(mut vm, bag, 0)
+    vm.host.done.push(if first == NULL { String("empty") } else { try text_of(mut vm, first) })
+    let coal = new_item(mut vm, Stack.new("minecraft:coal", 2))
+    try set_item(mut vm, bag, 26, coal)
+    let last = try get_item(mut vm, bag, 26)
+    vm.host.done.push(try text_of(mut vm, last))
+}
+
+fn on_place_other_chest(vm: mut Vm, executor: Ref, listener: Ref, event: Ref) ! Thrown {
+    let (x, y, z) = try position(vm, vm.peek_r(event, 1))
+    let barrel = state(mut vm, "minecraft:barrel")
+    _ = vm.host.put_state(HERE, x, y, z, barrel, true)
+    try on_place_filled(mut vm, executor, listener, event)
+}
+
+/// What a placed block's own has is what its item gives it, and what a listener changes of that the server's told.
+fn filled() {
+    var vm = server()
+    let chest = state(mut vm, "minecraft:chest")
+    let barrel = state(mut vm, "minecraft:barrel")
+    let apple = Tag.List([slot(0, "minecraft:apple", 1)])
+    let given = tagged([("id", Tag.String("minecraft:chest")), ("Lock", Tag.String("ours")), ("Items", apple.copy())])
+    let fields: List<(str, Tag)> = [("player", Tag.Long(1)), ("pos", Tag.IntArray([3, 70, -4])), ("state", Tag.Int(chest)), ("against", Tag.IntArray([3, 69, -4])), ("hand", Tag.Int(0)), ("data", given)]
+    listen(mut vm, [BLOCK_PLACE_EVENT], on_place)
+    assert(ask(mut vm, [player_blocks.places], fields).changes.is_empty(), "left alone")
+    vm.host.done.clear()
+
+    vm.hooks.execute_event = on_place_named
+    let named = tagged([("id", Tag.String("minecraft:chest")), ("Lock", Tag.String("theirs")), ("Items", apple)])
+    let a = ask(mut vm, [player_blocks.places], fields)
+    assert(a.changes == [("data", named)], "a new lock: {a.changes}")
+    same(done(mut vm), ["had \"ours\"", "has \"theirs\""])
+
+    vm.hooks.execute_event = on_place_filled
+
+    let both = tagged([("id", Tag.String("minecraft:chest")), ("Lock", Tag.String("ours")), ("Items", Tag.List([slot(0, "minecraft:apple", 1), slot(26, "minecraft:coal", 2)]))])
+    let b = ask(mut vm, [player_blocks.places], fields)
+    assert(b.changes == [("data", both)], "coal beside the apple: {b.changes}")
+    same(done(mut vm), ["ItemStack\{APPLE x 1\}", "ItemStack\{COAL x 2\}"])
+
+    // Another block has nothing of what this one would have had.
+    vm.hooks.execute_event = on_place_other_chest
+    let c = ask(mut vm, [player_blocks.places], fields)
+    assert(c.changes == [("state", Tag.Int(barrel)), ("data", tagged([("Items", Tag.List([slot(26, "minecraft:coal", 2)]))]))], "a barrel with coal: {c.changes}")
+    same(done(mut vm), ["empty", "ItemStack\{COAL x 2\}"])
+    assert(vm.host.block(HERE, 3, 70, -4) == some("minecraft:air") and vm.host.tile(HERE, 3, 70, -4) == none, "and nothing's there yet")
+}
+
+fn tagged(fields: List<(str, Tag)>) -> Tag {
+    var all: LinkedMap<String, Tag> = LinkedMap()
+    for (name, to) in fields { all.insert(String(name), to.copy()) }
+    return Tag.Compound(all)
+}
+
+fn slot(at: i8, id: str, count: i32) -> Tag {
+    return tagged([("Slot", Tag.Byte(at)), ("id", Tag.String(String(id))), ("count", Tag.Int(count))])
 }
 
 fn same(got: List<String>, want: List<str>) {

@@ -92,6 +92,8 @@ import world.edits.{Copying, EditJob, JOB_BYTES, MAX_COPY, MAX_EDIT_RATE, count_
 import world.change_log.{MISSED_UNKNOWN}
 import world.game_rule_map.{rule_is_number, rule_range}
 import world.guards.{GuardSet, MAX_MESSAGE, read_guards}
+import world.containers.{chest_connected_pos}
+import plugin.stored_items.{stored_slots, with_slot}
 import world.pos.{pack_chunk}
 import world.chunk.{Chunk}
 import plugin.abi_v1.{FEATURE_FEATURE_TYPES, PROVIDER_FEATURE}
@@ -712,6 +714,16 @@ fn batch_bytes(batch: MineBatch, offset: i32) -> List<u8> ! i32 {
     return try frame_event(fields)
 }
 
+// An inventory a call asked for, with its slots as they were before the call. Where `placed`, it's a block
+// that this call or one before it set or changed and the server hasn't yet, and its slots are as the
+// call has them now (D2972).
+struct FoundBag {
+    handle: AbiHandle
+    bag: BagKey
+    slots: List<Tag?>
+    placed: bool = false
+}
+
 // The effect bytes a block a call sets keeps until the server sets it.
 const BLOCK_WRITE_BYTES: usize = 32
 
@@ -760,6 +772,8 @@ pub enum BlockDeed {
     FluidTick
     /// Gives its block entity all of this data in place of what it has.
     Data(Tag)
+    /// Puts a stack in one of its own slots, or empties it (D2972).
+    Slot(usize, Tag?)
     /// Shows the level event with this number there, with this for it, or with the song of a music disc.
     Event(i32, i32, Tag?)
     /// Gives the 4 by 4 by 4 blocks it's one of this biome.
@@ -806,6 +820,7 @@ enum PlacedData {
     State(u32)
     Merged(Tag)
     Whole(Tag)
+    Slot(usize, Tag?)
 }
 
 impl Placed {
@@ -814,6 +829,7 @@ impl Placed {
         var change: PlacedData? = none
         if let (_, patch) = w.nbt { change = some(PlacedData.Merged(patch.copy())) }
         if let BlockDeed.Data(all) = w.deed { change = some(PlacedData.Whole(all.copy())) }
+        if let BlockDeed.Slot(at, stack) = w.deed { change = some(PlacedData.Slot(at, stack.copy())) }
         if let how = change {
             var each = List<PlacedData>()
             if let had = self.data.remove(key) { each = had } else if let state = self.states.get(key) { each.push(PlacedData.State(state)) }
@@ -834,6 +850,11 @@ impl Placed {
         return self.states.is_empty() and self.data.is_empty()
     }
 
+    // Whether anything was done to the block at `key`.
+    fn has(self, key: (u64, i32, i32, i32)) -> bool {
+        return self.states.contains(key) or self.data.contains(key)
+    }
+
     // What the block entity at `key` has after all this, from `had`, what it has now in the block
     // state `state`: a block of another kind has one of its own, with nothing in it.
     fn data_at(self, f: Facts, key: (u64, i32, i32, i32), had: own Tag?, state: mut u32) -> Tag? {
@@ -850,6 +871,9 @@ impl Placed {
                     },
                     PlacedData.Whole(all) => {
                         if data != none { data = some(all.copy()) }
+                    },
+                    PlacedData.Slot(at, stack) => {
+                        if data != none { data = some(with_slot(data!.copy(), at, stack)) }
                     },
                 }
             }
@@ -870,6 +894,35 @@ fn merged(data: own Tag, patch: Tag) -> Tag {
     var now = fields
     merge_compound(mut now, more)
     return Tag.Compound(now)
+}
+
+// Where the other half of the large chest `state` at `at` is, by what it says itself: none for a chest alone
+// and for what isn't a chest.
+fn chest_beside(f: Facts, state: u32, at: BlockPos) -> BlockPos? {
+    let kind = f.block_entity_kind(f.block(state)) else return none
+    if kind != "minecraft:chest" and kind != "minecraft:trapped_chest" { return none }
+    let ok(some((x, y, z))) = chest_connected_pos(f, state, at.x, at.y, at.z) else return none
+    return some(BlockPos { x: x, y: y, z: z })
+}
+
+// `data`, the block entity's at `pos`, with what `ops` put in its slots, as the blocks are in the level now.
+fn with_puts(data: own Tag?, levels: dyn LentWorlds, f: Facts, dim: usize, world: AbiHandle, pos: BlockPos, ops: List<MenuOp>) -> Tag? {
+    var out = data else return none
+    for op in ops {
+        let MenuOp.Put(BagKey.Block(raw, x, y, z), at, stack) = op else continue
+        if raw != world.raw or y != pos.y or at < 0 { continue }
+        let first = BlockPos { x: x, y: y, z: z }
+        if first == pos {
+            out = with_slot(out, usize.wrap(at), stack)
+            continue
+        }
+        // The other half's slots come after the first one's.
+        if (x - pos.x).abs() + (z - pos.z).abs() != 1 { continue }
+        let state = levels.state(dim, x, y, z) else continue
+        let size = stored_slots(out).len()
+        if chest_beside(f, state, first) == some(pos) and usize.wrap(at) >= size { out = with_slot(out, usize.wrap(at) - size, stack) }
+    }
+    return some(out)
 }
 
 // The data of the block entity at `key` once its block goes from the state `from` to `to`.
@@ -975,6 +1028,14 @@ pub interface LentChunks {
     /// own to make first. A chunk that's made can have entities, which take IDs and seeds of the ones
     /// the call was lent, `draws`: it goes on with those given back.
     fn load(self, dim: usize, cx: i32, cz: i32, by: String, draws: mut EntityDraws?) -> bool
+    /// Loads `chunks` of world `dim` side by side, as `load` loads one, and says how many are full now.
+    fn load_all(self, dim: usize, chunks: List<(i32, i32)>, by: String, draws: mut EntityDraws?) -> usize {
+        var there: usize = 0
+        for (x, z) in chunks {
+            if self.load(dim, x, z, by, mut draws) { there += 1 }
+        }
+        return there
+    }
     /// The part `part` of world `dim`, as `world_look` has it. `none` for a part there isn't.
     fn world_part(self, dim: usize, part: String) -> JavaHashMap<String, Tag>? {
         return none
@@ -3319,8 +3380,8 @@ pub struct CoreState {
     // serials (which start at one in every host). Only current grants resolve.
     next_inventory: u64 = 0
     inventory_grants: List<(AbiHandle, u64)> = []
-    // Those `inventory_find` gave, each with its slots as they were before this call (CAL-2835).
-    bags: List<(AbiHandle, BagKey, List<Tag?>)> = []
+    // Those `inventory_find` gave (CAL-2835).
+    bags: List<FoundBag> = []
     // What reads the recipes this plugin adds, made for the first.
     live_reader: Box<RecipeReader>? = none
     scratch: Map<u64, List<u8>> = Map<u64, List<u8>>()
@@ -4232,6 +4293,42 @@ impl CoreHost {
         return enabled
     }
 
+    // Loads the chunks `wanted` while the call waits, and says how many of them are there then.
+    fn load_lent(self, world: AbiHandle, wanted: List<(i32, i32)>) -> usize ! i32 {
+        for (x, z) in wanted {
+            // The world ends 30,000,000 blocks out, as for `terrain_request`.
+            if x < -1875000 or x >= 1875000 or z < -1875000 or z >= 1875000 { fail STATUS_BAD_ARGUMENT }
+        }
+        let s = unsafe { state_at(self.state) }
+        let b = s.value.bindings.copy()
+        let native = s.value.native
+        let by = s.value.id.copy()
+        unsafe { _ = s.into_ptr() }
+        let frame = b else fail STATUS_UNSUPPORTED
+        // The workers that make chunks are asked over queues, and Calx ends a native plugin's call
+        // that uses one from outside its heap, the host's part of it included.
+        if native { fail STATUS_UNSUPPORTED }
+        let chunks = frame.chunks else fail STATUS_WRONG_PHASE
+        if frame.in_level { return 0 }
+        let worlds = frame.worlds else fail STATUS_WRONG_PHASE
+        let dim = world_slot(worlds.value, world) else fail STATUS_STALE_HANDLE
+        let wall = call_begins_ns()
+        let cpu = unsafe { cx_clock_thread_cpu_ns() }
+        var draws = frame.draws
+        let full = chunks.load_all(dim, wanted, by, mut draws)
+        var drawn = unsafe { state_at(self.state) }
+        if let current = mut drawn.value.bindings { current.draws = draws }
+        if drawn.value.effects != 0 {
+            var e = drawn.value.changes()
+            if e.value.draws != none { e.value.draws = draws }
+            unsafe { _ = e.into_ptr() }
+        }
+        drawn.value.lacks_chunk = full < wanted.len()
+        unsafe { _ = drawn.into_ptr() }
+        self.kept_off(wall, cpu)
+        return full
+    }
+
     // What the server lends to open or close a world while the call waits, and the call's bindings
     // (CAL-2839). Where it can't: as for `chunk_load`, and for a call within another plugin's.
     fn world_lent(self) -> (dyn LentChunks, Bindings, String) ! i32 {
@@ -4979,7 +5076,7 @@ impl CoreHost {
     // The slot of the bag `inventory` names in `bags`, or none if `inventory_find` didn't give it.
     fn bag_at(self, inventory: AbiHandle) -> usize? {
         let s = unsafe { state_at(self.state) }
-        let at = s.value.bags.position(|b| b.0 == inventory)
+        let at = s.value.bags.position(|b| b.handle == inventory)
         unsafe { _ = s.into_ptr() }
         return at
     }
@@ -4987,23 +5084,24 @@ impl CoreHost {
     // A bag's slots, or one of them, with what this call put in them.
     fn bag_slots(self, at: usize) -> List<Tag?> {
         let s = unsafe { state_at(self.state) }
-        let (_, bag, slots) = s.value.bags[at].copy()
+        let found = s.value.bags[at].copy()
         unsafe { _ = s.into_ptr() }
-        return slots_after(some(slots), bag, self.menu_ops()) ?? List<Tag?>()
+        if found.placed { return found.slots.copy() }
+        return slots_after(some(found.slots.copy()), found.bag, self.menu_ops()) ?? List<Tag?>()
     }
 
     fn bag_slot(self, at: usize, slot: u32) -> (i32, Tag?) {
         var s = unsafe { state_at(self.state) }
         var held: Tag? = none
         var status = STATUS_BAD_ARGUMENT
-        if usize(slot) < s.value.bags[at].2.len() {
+        if usize(slot) < s.value.bags[at].slots.len() {
             status = STATUS_OK
-            held = s.value.bags[at].2[usize(slot)].copy()
-            if s.value.effects != 0 {
+            held = s.value.bags[at].slots[usize(slot)].copy()
+            if s.value.effects != 0 and not s.value.bags[at].placed {
                 let e = s.value.changes()
                 for op in e.value.menus {
                     if let MenuOp.Put(bag, n, stack) = op {
-                        if n == i32.wrap(slot) and slots_of(bag) == slots_of(s.value.bags[at].1) { held = stack.copy() }
+                        if n == i32.wrap(slot) and slots_of(bag) == slots_of(s.value.bags[at].bag) { held = stack.copy() }
                     }
                 }
                 unsafe { _ = e.into_ptr() }
@@ -5971,6 +6069,9 @@ impl CoreHost {
         let f = levels.state_facts(dim) else return data
         let key = (world.raw, pos.x, pos.y, pos.z)
         var state = levels.state(dim, pos.x, pos.y, pos.z) ?? f.ids.air_state
+        // What was put in it before anything else was done to it, which the server does first.
+        if let ops = b.menu_ops { data = with_puts(data, levels, f, dim, world, pos, ops.value) }
+        data = with_puts(data, levels, f, dim, world, pos, self.menu_ops())
         if let waiting = b.placed { data = waiting.value.data_at(f, key, data, mut state) }
         var s = unsafe { state_at(self.state) }
         if s.value.effects != 0 {
@@ -5981,6 +6082,81 @@ impl CoreHost {
         }
         unsafe { _ = s.into_ptr() }
         return data
+    }
+
+    // The places of the container at `pos` as the calls so far leave it, both halves of a large chest with
+    // the one its menu begins with first, and whether they did anything to one of them that the server
+    // hasn't done yet (D2972).
+    fn parts_of(self, world: AbiHandle, pos: BlockPos) -> (List<BlockPos>, bool) {
+        let s = unsafe { state_at(self.state) }
+        let bound = s.value.bindings.copy()
+        unsafe { _ = s.into_ptr() }
+        let b = bound else return ([pos], false)
+        let worlds = b.worlds else return ([pos], false)
+        let levels = b.levels else return ([pos], false)
+        let dim = world_slot(worlds.value, world) else return ([pos], false)
+        let f = levels.state_facts(dim) else return ([pos], false)
+        let state = self.placed_state(world, pos.x, pos.y, pos.z) ?? levels.state(dim, pos.x, pos.y, pos.z) else return ([pos], false)
+        var parts: List<BlockPos> = [pos]
+        if let p = chest_beside(f, state, pos) {
+            let other = self.placed_state(world, p.x, p.y, p.z) ?? levels.state(dim, p.x, p.y, p.z) ?? f.ids.air_state
+            if chest_beside(f, other, p) == some(pos) and f.block(other) == f.block(state) {
+                parts = if f.get_name(state, String("type")) == some(String("right")) { [pos, p] } else { [p, pos] }
+            }
+        }
+        var changed = false
+        for p in parts {
+            let key = (world.raw, p.x, p.y, p.z)
+            if let waiting = b.placed { changed = changed or waiting.value.has(key) }
+            changed = changed or self.placed_state(world, p.x, p.y, p.z) != none or self.placed_data(key)
+        }
+        return (parts, changed)
+    }
+
+    // Whether this call did anything to the data of the block entity at `key`.
+    fn placed_data(self, key: (u64, i32, i32, i32)) -> bool {
+        var s = unsafe { state_at(self.state) }
+        var found = false
+        if s.value.effects != 0 {
+            var e = s.value.changes()
+            read_placed(mut e.value)
+            found = e.value.placed.data.contains(key)
+            unsafe { _ = e.into_ptr() }
+        }
+        unsafe { _ = s.into_ptr() }
+        return found
+    }
+
+    // Puts `stack` in the slot `slot` of the bag at `at`, a block whose places are `parts`, after what the
+    // calls did to it that the server hasn't done yet.
+    fn put_placed(self, at: usize, world: AbiHandle, parts: List<BlockPos>, slot: usize, stack: Tag?, bytes: usize) -> i32 {
+        let slots = self.bag_slots(at)
+        var s = unsafe { state_at(self.state) }
+        let b = s.value.bindings.copy() else { unsafe { _ = s.into_ptr() }; return STATUS_UNSUPPORTED }
+        var first = 0usize
+        for p in parts {
+            let there = write_status(b, world, one_block(p), [])
+            if there != STATUS_OK { unsafe { _ = s.into_ptr() }; return there }
+            var size = 0usize
+            if let data = self.block_data(b, world, p) { size = stored_slots(data).len() }
+            if slot >= first + size {
+                first += size
+                continue
+            }
+            var e = s.value.changes()
+            if e.value.blocks.len() >= MAX_BLOCK_WRITES { return leave(s, e, STATUS_BUDGET_EXCEEDED) }
+            let kept = BLOCK_WRITE_BYTES + bytes
+            let reserved = if e.value.blocks.is_empty() { s.value.reserve(kept) } else { s.value.reserve_more(kept) }
+            if not reserved { return leave(s, e, STATUS_BUDGET_EXCEEDED) }
+            e.value.blocks.push(BlockWrite { world: world.raw, x: p.x, y: p.y, z: p.z, state: 0, flags: 0, deed: some(BlockDeed.Slot(slot - first, stack.copy())) })
+            var now = slots.copy()
+            if slot < now.len() { now[slot] = stack.copy() }
+            s.value.bags[at].slots = now
+            s.value.bags[at].placed = true
+            return leave(s, e, STATUS_OK)
+        }
+        unsafe { _ = s.into_ptr() }
+        return STATUS_STALE_HANDLE
     }
 
     // The same for every block of `box`, over `states`, their little-endian states in Y, then Z,
@@ -6537,6 +6713,9 @@ const GOAL_HANDLES: u32 = 0x600000
 // How far up or down `mob_navigate` may send a mob: past every world's top and bottom, so the
 // search for the surface there stays a few thousand blocks at most.
 const MAX_NAVIGATE_Y: f64 = 4096.0
+
+// How many chunks one `chunks_load` can ask for.
+const CHUNKS_AT_ONCE: usize = 4096
 
 // Whether `name`, read as `id`, can be a world's: written out in full, and one its folder can have.
 fn world_name_fits(name: String, id: Identifier) -> bool {
@@ -7211,36 +7390,23 @@ impl HostV1 for CoreHost {
             unsafe { _ = came.into_ptr() }
             return there
         }
-        // The world ends 30,000,000 blocks out, as for `terrain_request`.
-        if chunk_x < -1875000 or chunk_x >= 1875000 or chunk_z < -1875000 or chunk_z >= 1875000 { return STATUS_BAD_ARGUMENT }
-        let s = unsafe { state_at(self.state) }
-        let b = s.value.bindings.copy()
-        let native = s.value.native
-        let by = s.value.id.copy()
-        unsafe { _ = s.into_ptr() }
-        let frame = b else return STATUS_UNSUPPORTED
-        // The workers that make chunks are asked over queues, and Calx ends a native plugin's call
-        // that uses one from outside its heap, the host's part of it included.
-        if native { return STATUS_UNSUPPORTED }
-        let chunks = frame.chunks else return STATUS_WRONG_PHASE
-        if frame.in_level { return 0 }
-        let worlds = frame.worlds else return STATUS_WRONG_PHASE
-        let dim = world_slot(worlds.value, world) else return STATUS_STALE_HANDLE
-        let wall = call_begins_ns()
-        let cpu = unsafe { cx_clock_thread_cpu_ns() }
-        var draws = frame.draws
-        let full = chunks.load(dim, chunk_x, chunk_z, by, mut draws)
-        var drawn = unsafe { state_at(self.state) }
-        if let current = mut drawn.value.bindings { current.draws = draws }
-        if drawn.value.effects != 0 {
-            var e = drawn.value.changes()
-            if e.value.draws != none { e.value.draws = draws }
-            unsafe { _ = e.into_ptr() }
+        return match self.load_lent(world, [(chunk_x, chunk_z)]) {
+            ok(full) => if full == 1 { 1 } else { 0 },
+            err(status) => status,
         }
-        drawn.value.lacks_chunk = not full
-        unsafe { _ = drawn.into_ptr() }
-        self.kept_off(wall, cpu)
-        return if full { 1 } else { 0 }
+    }
+
+    fn chunks_load(mut self, ctx: CtxToken, world: AbiHandle, chunks: List<u8>, out: mut u32) -> i32 {
+        if ctx.in_load() { return STATUS_WRONG_PHASE }
+        if chunks.len() % 8 != 0 { return STATUS_BAD_LAYOUT }
+        if chunks.len() / 8 > CHUNKS_AT_ONCE { return STATUS_BUDGET_EXCEEDED }
+        var wanted = List<(i32, i32)>()
+        for i in 0..chunks.len() / 8 { wanted.push((i32_le(chunks, i * 8), i32_le(chunks, i * 8 + 4))) }
+        match self.load_lent(world, wanted) {
+            ok(full) => out = u32.wrap(full),
+            err(status) => return status,
+        }
+        return STATUS_OK
     }
 
     fn server_protocol(mut self, ctx: CtxToken, out: mut u32) -> i32 {
@@ -7689,11 +7855,17 @@ impl HostV1 for CoreHost {
         }
         if let at = self.bag_at(inventory) {
             let state = unsafe { state_at(self.state) }
-            let (_, bag, had) = state.value.bags[at].copy()
+            let bag = state.value.bags[at].bag
+            let size = state.value.bags[at].slots.len()
             unsafe { _ = state.into_ptr() }
-            if usize(slot) >= had.len() { return STATUS_BAD_ARGUMENT }
+            if usize(slot) >= size { return STATUS_BAD_ARGUMENT }
             let (read, stack) = read_stack(item, self.item_codecs())
             if read != STATUS_OK { return read }
+            if let BagKey.Block(raw, x, y, z) = bag {
+                let world = AbiHandle { raw: raw }
+                let (parts, changed) = self.parts_of(world, BlockPos { x: x, y: y, z: z })
+                if changed { return self.put_placed(at, world, parts, usize(slot), stack, item.len()) }
+            }
             return self.queue_menu(MenuOp.Put(bag, i32.wrap(slot), stack), item.len())
         }
         if let (index, size, _) = self.virtual_inventory(inventory) {
@@ -7743,13 +7915,36 @@ impl HostV1 for CoreHost {
         let (lent, before) = match self.lent_menus() { ok(v) => v, err(e) => return e }
         let (owner, epoch, _) = match self.container_owner() { ok(v) => v, err(e) => return e }
         let ok(named) = component_tag(holder) else return STATUS_BAD_LAYOUT
-        let bag = bag_named(named, (owner, epoch)) else return STATUS_BAD_ARGUMENT
+        var bag = bag_named(named, (owner, epoch)) else return STATUS_BAD_ARGUMENT
         let status = self.check_bag(bag)
         if status != STATUS_OK { return status }
         if let BagKey.Player(raw) = bag { return self.player_inventory(ctx, AbiHandle { raw: raw }, mut out) }
+        var fresh: List<Tag?>? = none
+        if let BagKey.Block(raw, x, y, z) = bag {
+            let world = AbiHandle { raw: raw }
+            let (parts, changed) = self.parts_of(world, BlockPos { x: x, y: y, z: z })
+            // Either half of a large chest is the same one.
+            bag = BagKey.Block(raw, parts[0].x, parts[0].y, parts[0].z)
+            if changed {
+                let state = unsafe { state_at(self.state) }
+                let bound = state.value.bindings.copy()
+                unsafe { _ = state.into_ptr() }
+                let b = bound else return STATUS_UNSUPPORTED
+                var all = List<Tag?>()
+                for p in parts {
+                    if let data = self.block_data(b, world, p) { all.extend(stored_slots(data)) }
+                }
+                if all.is_empty() { return STATUS_NOT_FOUND }
+                fresh = some(all)
+            }
+        }
         var s = unsafe { state_at(self.state) }
-        for (handle, held, _) in s.value.bags {
-            if held == bag { out = handle }
+        if let at = s.value.bags.position(|b| b.bag == bag) {
+            out = s.value.bags[at].handle
+            if let all = fresh {
+                s.value.bags[at].slots = all.copy()
+                s.value.bags[at].placed = true
+            }
         }
         unsafe { _ = s.into_ptr() }
         if out.raw != 0 { return STATUS_OK }
@@ -7759,11 +7954,11 @@ impl HostV1 for CoreHost {
         for op in self.menu_ops() {
             if let MenuOp.Open(_) = op { ops.push(op.copy()) }
         }
-        let slots = slots_after(lent.slots(bag), bag, ops) else return STATUS_NOT_FOUND
+        let slots = (if fresh != none { fresh.copy() } else { slots_after(lent.slots(bag), bag, ops) }) else return STATUS_NOT_FOUND
         s = unsafe { state_at(self.state) }
         s.value.next_inventory = (s.value.next_inventory + 1) & INVENTORY_SERIAL_MASK
         out = AbiHandle.make(HANDLE_INVENTORY, u32.wrap(s.value.next_inventory), u32.wrap(s.value.next_inventory >> 32))
-        s.value.bags.push((out, bag, slots))
+        s.value.bags.push(FoundBag { handle: out, bag: bag, slots: slots, placed: fresh != none })
         unsafe { _ = s.into_ptr() }
         return STATUS_OK
     }
@@ -7836,7 +8031,7 @@ impl HostV1 for CoreHost {
         out = serial + 32768 + i64(opened)
         // Every slot of theirs is another's now.
         var s = unsafe { state_at(self.state) }
-        s.value.bags = s.value.bags.filter(|b| b.1 != BagKey.Menu(player.raw))
+        s.value.bags = s.value.bags.filter(|b| b.bag != BagKey.Menu(player.raw))
         unsafe { _ = s.into_ptr() }
         var kept = slots
         if let size = sized(menu, 0) {
@@ -10597,6 +10792,7 @@ impl HostV1 for CoreHost {
                 let Tag.Str(_) = fields.find(String("generator")) else return STATUS_BAD_ARGUMENT
                 let Tag.Long(_) = fields.find(String("seed")) else return STATUS_BAD_ARGUMENT
             }
+            if fields.contains("temporary") { return STATUS_BAD_ARGUMENT }
             var anvil = true
             if let given = fields.find(String("storage")) {
                 let Tag.Str(kind) = given else return STATUS_BAD_ARGUMENT
@@ -10664,6 +10860,7 @@ impl HostV1 for CoreHost {
         }
         if let given = fields.find(String("flat")) { let Tag.Compound(_) = given else return STATUS_BAD_ARGUMENT }
         if let given = fields.find(String("structures")) { let Tag.Byte(_) = given else return STATUS_BAD_ARGUMENT }
+        if let given = fields.find(String("temporary")) { let Tag.Byte(_) = given else return STATUS_BAD_ARGUMENT }
         if fields.contains("storage") or fields.contains("source") { return STATUS_BAD_ARGUMENT }
         for (part, all) in [("made", ASKED_STAGES), ("without", WITHOUT_ANY)] {
             if let given = fields.find(String(part)) {

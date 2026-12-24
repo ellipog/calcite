@@ -263,6 +263,7 @@ A player is placing a block. It fires before the server writes the block or uses
 | `state` | `u32` | yes | Its runtime block-state ID. |
 | `against` | `block_pos` | no | The block it was placed against. |
 | `hand` | [`enum:Hand`](types.md#hand) | no | The hand that holds the block. Since 1.21. |
+| `data` | `nbt` | yes | What its block entity will have, as the item gives it and as `block_entity_nbt_read` would show it. Missing for a block without one. What a handler sets is given to it once the block is placed. Its `id`, `x`, `y` and `z` can't be changed. Since 1.23. Optional. |
 
 ## item_drop
 
