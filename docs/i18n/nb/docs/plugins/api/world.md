@@ -805,7 +805,7 @@ Resultat: [`handle:world`](README.md#handles). Verdenen.
 
 ## world_close
 
-Lukker en verden som en plugin har åpnet, mens kallet venter. Etterpå er handlet borte. Det kallet gjorde før det, gjøres først: Spillere det sendte til en annen verden, er ute av den, og med `save` lagres også det som kallet endret i den. Plugins får høre om `player_change_world` for disse spillerne når kallet er over. Returnerer `conflict` når en spiller er i den, `denied` for en av serverens egne verdener, `io_error` når den ikke kan lagres, og ellers det samme som `world_open`.
+Lukker en verden som en plugin har åpnet, mens kallet venter. Med `whole_world` lukker det også serverens egen Nether eller End, som åpnes igjen slik de var, med `world_open` eller ved neste start. Etterpå er handlet borte. Det kallet gjorde før det, gjøres først: Spillere det sendte til en annen verden, er ute av den, og med `save` lagres også det som kallet endret i den. Plugins får høre om `player_change_world` for disse spillerne når kallet er over. Returnerer `conflict` når en spiller er i den, `denied` for Oververdenen, og for Nether eller End uten den tillatelsen, `io_error` når den ikke kan lagres, og ellers det samme som `world_open`.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
@@ -994,7 +994,7 @@ Resultat: `bytes`. Stykket, som et NBT-compound.
 
 ## world_remove
 
-Sletter mappen til en verden som ikke er åpen, mens kallet venter. Navnet kan brukes igjen til en ny verden. Den flyttes først til side i ett steg, så en server som stopper imens, etterlater verdenen hel eller borte. For en mappe serveren ikke laget, som en som ble kopiert inn for hånd, trenger pluginen også `whole_world`. Returnerer `not_found` når mappen ikke finnes, `denied` uten den tillatelsen eller for en av serverens egne verdener, `conflict` når verdenen er åpen eller på vei, en lagringsleverandør har den, eller en annen verden eller en lenke ligger i mappen, `io_error` når disken svikter, og ellers det samme som `world_open`. `last_error` gir grunnen.
+Sletter mappen til en verden som ikke er åpen, mens kallet venter. Navnet kan brukes igjen til en ny verden. Den flyttes først til side i ett steg, så en server som stopper imens, etterlater verdenen hel eller borte. For en mappe serveren ikke laget, som en som ble kopiert inn for hånd, trenger pluginen også `whole_world`. Returnerer `not_found` når mappen ikke finnes, `denied` uten den tillatelsen eller for Oververdenen, `conflict` når verdenen er åpen eller på vei, en lagringsleverandør har den, eller en annen verden eller en lenke ligger i mappen, `io_error` når disken svikter, og ellers det samme som `world_open`. `last_error` gir grunnen.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |

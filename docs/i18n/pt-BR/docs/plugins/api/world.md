@@ -805,7 +805,7 @@ Resultado: [`handle:world`](README.md#handles). O mundo.
 
 ## world_close
 
-Fecha um mundo que um plugin abriu enquanto a chamada espera. Depois disso, o identificador dele deixa de existir. O que a chamada fez antes vem primeiro: os jogadores que ela mandou para outro mundo já saíram dele e, com `save`, o que ela mudou nele também é salvo. Os plugins recebem o `player_change_world` desses jogadores quando a chamada termina. Retorna `conflict` se houver um jogador nele, `denied` para um mundo do próprio servidor, `io_error` se não for possível salvá-lo e, nos outros casos, o mesmo que `world_open`.
+Fecha um mundo que um plugin abriu enquanto a chamada espera. Com `whole_world`, fecha também o Nether ou o End do servidor, que voltam a abrir como estavam com `world_open` ou na próxima inicialização. Depois disso, o identificador dele deixa de existir. O que a chamada fez antes vem primeiro: os jogadores que ela mandou para outro mundo já saíram dele e, com `save`, o que ela mudou nele também é salvo. Os plugins recebem o `player_change_world` desses jogadores quando a chamada termina. Retorna `conflict` se houver um jogador nele, `denied` para o Overworld, e para o Nether ou o End sem essa capacidade, `io_error` se não for possível salvá-lo e, nos outros casos, o mesmo que `world_open`.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
@@ -994,7 +994,7 @@ Resultado: `bytes`. A parte, como um compound NBT.
 
 ## world_remove
 
-Exclui a pasta de um mundo que não está aberto, enquanto a chamada espera. O nome pode ser usado de novo para um mundo novo. Primeiro ela é posta de lado em um só passo, então um servidor que pare nesse meio-tempo deixa o mundo inteiro ou excluído. Para uma pasta que o servidor não criou, como uma copiada à mão, o plugin também precisa de `whole_world`. Retorna `not_found` se não houver essa pasta, `denied` sem essa capacidade ou para um mundo do próprio servidor, `conflict` se o mundo estiver aberto ou a caminho, se um provedor de armazenamento o guardar ou se houver outro mundo ou um link na pasta, `io_error` se o disco falhar e, nos outros casos, o mesmo que `world_open`. `last_error` dá o motivo.
+Exclui a pasta de um mundo que não está aberto, enquanto a chamada espera. O nome pode ser usado de novo para um mundo novo. Primeiro ela é posta de lado em um só passo, então um servidor que pare nesse meio-tempo deixa o mundo inteiro ou excluído. Para uma pasta que o servidor não criou, como uma copiada à mão, o plugin também precisa de `whole_world`. Retorna `not_found` se não houver essa pasta, `denied` sem essa capacidade ou para o Overworld, `conflict` se o mundo estiver aberto ou a caminho, se um provedor de armazenamento o guardar ou se houver outro mundo ou um link na pasta, `io_error` se o disco falhar e, nos outros casos, o mesmo que `world_open`. `last_error` dá o motivo.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |

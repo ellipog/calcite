@@ -805,7 +805,7 @@ Resultado: [`handle:world`](README.md#handles). El mundo.
 
 ## world_close
 
-Cierra un mundo que abrió un plugin mientras la llamada espera. Después, su identificador deja de existir. Lo que la llamada hizo antes va primero: los jugadores que envió a otro mundo ya están fuera y, con `save`, también se guarda lo que cambió en él. Los plugins reciben el `player_change_world` de esos jugadores cuando termina la llamada. Devuelve `conflict` si hay un jugador en él, `denied` para un mundo propio del servidor, `io_error` si no se puede guardar y, en los demás casos, lo mismo que `world_open`.
+Cierra un mundo que abrió un plugin mientras la llamada espera. Con `whole_world` también cierra el Nether o el End del servidor, que vuelven a abrirse como estaban con `world_open` o en el próximo arranque. Después, su identificador deja de existir. Lo que la llamada hizo antes va primero: los jugadores que envió a otro mundo ya están fuera y, con `save`, también se guarda lo que cambió en él. Los plugins reciben el `player_change_world` de esos jugadores cuando termina la llamada. Devuelve `conflict` si hay un jugador en él, `denied` para el Overworld, y para el Nether o el End sin esa capacidad, `io_error` si no se puede guardar y, en los demás casos, lo mismo que `world_open`.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
@@ -994,7 +994,7 @@ Resultado: `bytes`. La pieza, como compound NBT.
 
 ## world_remove
 
-Elimina la carpeta de un mundo que no está abierto, mientras la llamada espera. El nombre puede usarse después para un mundo nuevo. Primero se aparta en un solo paso, así que un servidor que se detenga entretanto deja el mundo entero o eliminado. Para una carpeta que no creó el servidor, como una copiada a mano, el plugin también necesita `whole_world`. Devuelve `not_found` si no existe esa carpeta, `denied` sin esa capacidad o para un mundo propio del servidor, `conflict` si el mundo está abierto o en camino, lo guarda un proveedor de almacenamiento o hay otro mundo o un enlace en su carpeta, `io_error` si falla el disco y, en los demás casos, lo mismo que `world_open`. `last_error` da el motivo.
+Elimina la carpeta de un mundo que no está abierto, mientras la llamada espera. El nombre puede usarse después para un mundo nuevo. Primero se aparta en un solo paso, así que un servidor que se detenga entretanto deja el mundo entero o eliminado. Para una carpeta que no creó el servidor, como una copiada a mano, el plugin también necesita `whole_world`. Devuelve `not_found` si no existe esa carpeta, `denied` sin esa capacidad o para el Overworld, `conflict` si el mundo está abierto o en camino, lo guarda un proveedor de almacenamiento o hay otro mundo o un enlace en su carpeta, `io_error` si falla el disco y, en los demás casos, lo mismo que `world_open`. `last_error` da el motivo.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
