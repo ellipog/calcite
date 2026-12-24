@@ -424,7 +424,7 @@ import world.copper.{waxed_state}
 import world.game_events.{force_step, post, vibration_data_changed}
 import world.transformers.{Transformers, transform_at}
 import world.loot.{Asks, Drawless, LentAttribute, LentEntity, LentEnvironment, LootLoan, WorldReads, asks_of, effect_block_at, effect_list, effect_state, item_filtered_value, with_properties, writes_blocks}
-import world.lent_world.{LentWorld}
+import world.lent_world.{LentBoard, LentWorld}
 import world.containers.{chest_connected_pos}
 import worldgen.generator.{GenTime, RegistryGenTables, TerrainHook, TerrainRegistries, same_but_uuid, setup_data, setup_shared_data, start_template_service}
 import worldgen.debug_gen.{MOB_BABY_Y, MOB_Y, debug_entity_index}
@@ -505,6 +505,11 @@ import world.stats.{PlayerStats, stat_ids}
 
 extern "C" fn cx_alloc_idle()
 extern "C" fn cx_alloc_trim() -> usize
+
+// What a command fails with where there's no team called `name`.
+fn no_team(name: String) -> Failure {
+    return Failure.alone(Component.translatable("team.notFound", [Component.literal(name)]))
+}
 
 fn trim_all_mem(flush_pool: bool) {
     if flush_pool {
@@ -49703,7 +49708,7 @@ impl Network {
         if self.world.scoreboard.teams.is_empty() {
             return none
         }
-        if let t = self.world.scoreboard.team(Uuid.new(u.0, u.1).to_string()) {
+        if let t = self.world.scoreboard.team_alone(Uuid.new(u.0, u.1).to_string()) {
             return some(t)
         }
         let o = owner else return none
@@ -49711,7 +49716,7 @@ impl Network {
         let cx_cb_33956 = self.connections[slot] else return none
         let c = cx_cb_33956.value else panic("empty conn")
         let p = c.profile else return none
-        return self.world.scoreboard.team(p.name.copy())
+        return self.world.scoreboard.team_alone(p.name.copy())
     }
 
     // The display name `shown` of the entity of the UUID `u` in the level `d`, `getDisplayName`
@@ -49728,7 +49733,7 @@ impl Network {
         if self.world.scoreboard.team_of.is_empty() {
             return shown
         }
-        let t = self.world.scoreboard.team(Uuid.new(u.0, u.1).to_string()) else return shown
+        let t = self.world.scoreboard.team_alone(Uuid.new(u.0, u.1).to_string()) else return shown
         return team_wrapped(shown, t)
     }
 
@@ -49813,7 +49818,7 @@ impl Network {
             return true
         }
         let p = c.profile else return true
-        return match self.world.scoreboard.team(p.name.copy()) {
+        return match self.world.scoreboard.team_alone(p.name.copy()) {
             some(t) => t.friendly_fire,
             none => true,
         }
@@ -49836,7 +49841,7 @@ impl Network {
             return none
         }
         let p = c.profile else return none
-        let t = self.world.scoreboard.team(p.name.copy()) else return none
+        let t = self.world.scoreboard.team_alone(p.name.copy()) else return none
         let id = t.color else return none
         return some(if id == 0 { -13619152 } else { color_rgb(id) })
     }
@@ -49910,6 +49915,7 @@ impl Network {
     // all (CAL-164): each one's scores gone, `reset_score` of them all, then it out of its team,
     // `set_player_team` taking it out, to every player.
     fn unscore(mut self, es: mut LevelEntities, id: i32?) {
+        self.read_scored(mut es.list)
         var kept = List<(i32, (i64, i64))>()
         var due = List<(i64, i64)>()
         for (gone, u) in es.list.unscored {
@@ -49923,6 +49929,9 @@ impl Network {
         for u in due {
             let name = Uuid.new(u.0, u.1).to_string()
             let (scores, left) = self.world.scoreboard.entity_removed(name.copy())
+            if not self.world.scoreboard.holds_uuid(u) {
+                es.list.scored.remove(u)
+            }
             if scores {
                 self.broadcast(encode_play(ClientboundResetScore { owner: name.copy(), objective: none }))
             }
@@ -49933,13 +49942,23 @@ impl Network {
         if not due.is_empty() {
             self.relend_world()
         }
-        es.list.scored = self.world.scoreboard.uuid_holders()
+        es.list.scored_at = some(self.world.scoreboard.uuid_stamp())
+    }
+
+    // The UUIDs the scoreboard has a score or a team of, `scored`, as they are now, read again only
+    // where one has come or gone since they were.
+    fn read_scored(self, list: mut Entities) {
+        let at = self.world.scoreboard.uuid_stamp()
+        if list.scored_at != some(at) {
+            list.scored = self.world.scoreboard.uuid_holders()
+            list.scored_at = some(at)
+        }
     }
 
     // The player `profile`'s name as vanilla shows it, in their team where they're in one,
     // `Player.getDisplayName` (CAL-164).
     fn player_name(self, profile: GameProfile) -> Component {
-        return team_display_name(profile, self.world.scoreboard.team(profile.name.copy()))
+        return team_display_name(profile, self.world.scoreboard.team_alone(profile.name.copy()))
     }
 
     // `ServerRecipeBook.addRecipes` of `recipes` (CAL-164): each the player didn't know and that
@@ -58532,7 +58551,7 @@ impl Network {
             es.list.pearls_vanish = self.world.pearls_vanish
             es.list.asks_hits = self.dry == none and self.plugins_listen(EVENT_PROJECTILE_HIT)
             es.list.asks_trips = self.dry == none and self.plugins_listen(EVENT_PORTAL_USE)
-            es.list.scored = if self.world.scoreboard.scores.is_empty() and self.world.scoreboard.team_of.is_empty() { List<(i64, i64)>() } else { self.world.scoreboard.uuid_holders() }
+            self.read_scored(mut es.list)
             es.list.game_time = self.world.game_time
             es.list.hard = self.difficulty_in(d) == Difficulty.Hard
             es.list.difficulty = self.difficulty_in(d).id()
@@ -78597,7 +78616,7 @@ impl Network {
     // `onDestroyed`'s `entityRemoved` (CAL-709).
     fn gone_now(mut self, es: own LevelEntities, d: usize, id: i32) -> LevelEntities {
         var all = es
-        all.list.scored = if self.world.scoreboard.scores.is_empty() and self.world.scoreboard.team_of.is_empty() { List<(i64, i64)>() } else { self.world.scoreboard.uuid_holders() }
+        self.read_scored(mut all.list)
         let riders = all.list.passengers_of(id)
         all.list.remove(id)
         let dismounts = all.list.take_dismounts()
@@ -82306,13 +82325,13 @@ impl Network {
         if let killed = victim_name {
             if let p = con.profile.copy() {
                 let follows = self.world.scoreboard.follows_names()
-                if let t = self.world.scoreboard.team(killed.copy()) {
+                if let t = self.world.scoreboard.team_alone(killed.copy()) {
                     if let c = t.color {
                         let shown = if follows { some(self.player_name(p.copy()).to_nbt()) } else { none }
                         self.score_holder(mut con, "teamkill.{color_name(c)}", p.name.copy(), shown)
                     }
                 }
-                if let t = self.world.scoreboard.team(p.name.copy()) {
+                if let t = self.world.scoreboard.team_alone(p.name.copy()) {
                     if let c = t.color {
                         var shown: Tag? = none
                         if follows {
@@ -114425,7 +114444,11 @@ impl Network {
     fn end_dry(mut self, marks: own DryMarks) -> DryRun {
         var dry = self.dry.take()!
         if let saved = dry.saved.take() {
+            // The entities may have read a UUID of the scoreboard the dry run had, so they read
+            // the one put back again.
+            let uuids_at = self.world.scoreboard.uuid_stamp()
             self.world.scoreboard = saved.scoreboard
+            self.world.scoreboard.uuids_after(uuids_at)
             self.world.storage = saved.storage
             self.world.scheduled = saved.scheduled
             self.world_lent = saved.world_lent
@@ -137539,21 +137562,14 @@ impl Network {
         }
         var made = LentWorld()
         var old_storages = List<(String, Shared<JavaHashMap<String, Tag>>)>()
+        var last: Shared<LentBoard>? = none
         if let w = self.world_lent {
-            if scores_at == self.lent_scores_at {
-                made.scores = w.value.scores.copy()
-                made.teams = w.value.teams.copy()
-            } else {
-                made.scores = self.lent_scores()
-                made.teams = self.lent_teams()
-            }
+            last = some(w.value.board.copy())
             for (n, s) in w.value.storages {
                 old_storages.push((n.copy(), s.copy()))
             }
-        } else {
-            made.scores = self.lent_scores()
-            made.teams = self.lent_teams()
         }
+        made.board = self.world.scoreboard.lend(last, self.lent_scores_at)
         // A namespace changed after the last was made, or not in it, is copied; the rest are
         // shared as they were.
         for (namespace, at) in self.world.storage.stamped() {
@@ -137578,19 +137594,6 @@ impl Network {
         self.world_lent = some(out.copy())
         self.lent_scores_at = scores_at
         self.lent_storage_at = storage_at
-        return out
-    }
-
-    // Every holder's score of every objective, by holder, then objective (CAL-802).
-    fn lent_scores(self) -> JavaHashMap<String, JavaHashMap<String, i32>> {
-        var out = JavaHashMap<String, JavaHashMap<String, i32>>()
-        for (holder, held) in self.world.scoreboard.scores {
-            var each = JavaHashMap<String, i32>()
-            for (objective, s) in held {
-                each.insert(objective.copy(), s.value)
-            }
-            out.insert(holder.copy(), each)
-        }
         return out
     }
 
@@ -138439,7 +138442,7 @@ impl Network {
                 return i32.wrap(members.len())
             },
             TeamAction.Join(name, members) => {
-                let t = try self.team_named(name.copy())
+                let t = self.world.scoreboard.team_called(name) else fail no_team(name)
                 var found = List<HolderFound>()
                 match members {
                     some(h) => found = try self.holders_of(source, h, true),
@@ -138607,7 +138610,7 @@ impl Network {
     // `TeamArgument.getTeam`: the team called `name`, else `team.notFound`.
     fn team_named(self, name: String) -> Team ! Failure {
         if not self.world.scoreboard.teams.contains(name) {
-            fail Failure.alone(Component.translatable("team.notFound", [Component.literal(name)]))
+            fail no_team(name)
         }
         return self.world.scoreboard.teams[name].copy()
     }
