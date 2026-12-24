@@ -103,7 +103,7 @@ En spelare sparkas ut. Att avbryta behåller spelaren.
 | `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
 | `reason` | `text` | ja | Orsaken som spelaren ser. |
 | `by_plugin` | `bool` | nej | Om en plugin bad om det med `player_kick`, och inte `/kick`. Sedan 1.26. |
-| `leave_message` | `text` | ja | Det alla andra får veta när spelaren lämnar. Medan en plugin med `whole_world` är laddad är namnet i den utan något att klicka på, som på Paper. Utelämnas det får ingen veta något. Sedan 1.26. Valfritt. |
+| `leave_message` | `text` | ja | Det alla andra får veta när spelaren lämnar. Medan en plugin som följer Paper körs är namnet i den utan något att klicka på, som där. Utelämnas det får ingen veta något. Sedan 1.26. Valfritt. |
 | `cause` | `str` | nej | Varför: `command` för `/kick`, `plugin`, `ban` för `/ban`, `ip_ban` för `/ban-ip`, `whitelist` när de inte står på en vitlista som upprätthålls, `idle` när de inte har gjort något på för länge, eller `flying`, när servern sparkar ut någon som svävar för länge. Alla utom de två första kommer bara medan en plugin med `whole_world` är laddad. Sedan 1.26. Valfritt. |
 
 ## player_move_block

@@ -265,6 +265,19 @@ Calcite keeps a copy of each pack that the game's port serves, in `cache/plugins
 - **Restarts:** With `crash-keep-players` on, a download goes on through a hot restart. Without it the download is cut, and the player has to start it again.
 - **Access:** The game's port sends packs over plain HTTP, and anyone who has a pack's address can download it.
 
+### Plugins converted from Java
+
+A plugin made from a Java plugin for Paper has `follows = "paper"` in its `plugin.toml`, which the converter writes. While such a plugin runs, the server does these things as Paper does:
+
+| What | In the game | As on Paper |
+| --- | --- | --- |
+| What the others are told when a player is kicked | The name can be clicked | The name is plain text |
+| When a player first joined and last logged in | Not saved | Saved in the player's file, in `bukkit` and `Paper` |
+
+Everything else stays as in the game, and so does all of it on a server without such a plugin. To keep these as in the game too, set `follow-paper=false` in `calcite.properties`. The default is `true`. A converted plugin that counts on one of them may then work differently than on Paper.
+
+If the log says that a plugin was converted with an older converter, convert its jar again.
+
 ### The plugin directory
 
 `update --plugins` fetches a signed key list and index from a plugin directory. It updates installed `.calcite` bundles known to that index to newer approved releases, even if the server binary is current. It verifies the exact approved ID, version, and SHA-256 before installing. `--force` does not bypass approval. An installed release the directory has withdrawn since is reported, and left in place. A plugin that's running is reloaded live where it can be, and otherwise its old version runs until the next restart. The server restarts by itself only when Calcite is updated too. Scheduled updates never install plugins. [`/plugin`](installing-plugins.md) installs only from the official directory.
