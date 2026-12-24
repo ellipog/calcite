@@ -2941,7 +2941,7 @@ En spelare är på väg att redigera en skylt, och klienten att öppna redigerar
 | `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
 | `pos` | `block_pos` | nej | Skylten. |
 | `front` | `bool` | nej | Om det är framsidan som det skrivs på. |
-| `cause` | `str` | nej | Varför: `place` för en skylt som spelaren just satte upp, eller `use` för en som klickades på. |
+| `cause` | `str` | nej | Varför: `place` för en skylt som spelaren just satte upp, `use` för en som klickades på, eller `plugin` för en som en plugin öppnade. |
 
 ## deep_sleep
 
@@ -3129,7 +3129,7 @@ En mobb, en spelare eller en annan entitet ska just göra något eller har preci
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
-| 201 | 1.21 | region | ja | `core` |
+| 220 | 1.21 | region | ja | `core` |
 
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |
@@ -3149,7 +3149,7 @@ En mobb ska just förflytta sig. `act` säger hur: `find_path`, `jump`, eller `w
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
-| 202 | 1.21 | region | ja | `core` |
+| 221 | 1.21 | region | ja | `core` |
 
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |
@@ -3166,7 +3166,7 @@ En av en spelares statistikvärden gick upp i den senaste ticken. Tider och avst
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
-| 203 | 1.21 | region | ja | `core` |
+| 222 | 1.21 | region | ja | `core` |
 
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |
@@ -3182,7 +3182,7 @@ En piglin ska just kasta det den ger i ett byte. Avbryter du ger den ingenting, 
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
-| 204 | 1.21 | region | ja | `core` |
+| 223 | 1.21 | region | ja | `core` |
 
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |
@@ -3197,7 +3197,7 @@ En spelare ska just ta det ett byte ger i en handlares meny. Ett skiftklick utl�
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
-| 205 | 1.21 | region | ja | `core` |
+| 224 | 1.21 | region | ja | `core` |
 
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |
@@ -3213,7 +3213,7 @@ En spelares återuppståndelsepunkt ska just sättas, av en säng, ett återupps
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
-| 206 | 1.21 | region | ja | `core` |
+| 225 | 1.21 | region | ja | `core` |
 
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |
@@ -3233,7 +3233,7 @@ En båt eller en gruvvagn körde på en entitet eller ett block i den senaste ti
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
-| 207 | 1.21 | region | ja | `core` |
+| 226 | 1.21 | region | ja | `core` |
 
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |
@@ -3250,7 +3250,7 @@ En mobb eller ett rustningsställ flyttade eller vände sig i den senaste ticken
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
-| 208 | 1.21 | region | ja | `core` |
+| 227 | 1.21 | region | ja | `core` |
 
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |
@@ -3269,7 +3269,7 @@ En båt eller en gruvvagn hade sin tick, vare sig den rörde sig eller inte. Den
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
-| 209 | 1.21 | region | nej | `core` |
+| 228 | 1.21 | region | nej | `core` |
 
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |
@@ -3282,7 +3282,7 @@ En entitet kom så nära att en spelare kan se den, eller försvann ur deras syn
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
-| 210 | 1.21 | region | ja | `core` |
+| 229 | 1.21 | region | ja | `core` |
 
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |
@@ -3296,7 +3296,7 @@ Det en mobb, ett rustningsställ eller en spelare håller i eller har på sig ä
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
-| 211 | 1.21 | region | nej | `core` |
+| 230 | 1.21 | region | nej | `core` |
 
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |
@@ -3310,7 +3310,7 @@ En spelare tryckte på eller släppte en rörelsetangent. `player_state` ger for
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
-| 212 | 1.21 | region | nej | `core` |
+| 231 | 1.21 | region | nej | `core` |
 
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |
@@ -3323,7 +3323,7 @@ En spelare klickade på en entitet som servern inte har, till exempel en som ett
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
-| 213 | 1.21 | region | nej | `core` |
+| 232 | 1.21 | region | nej | `core` |
 
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |
@@ -3339,7 +3339,7 @@ En mobb håller på att dö, om inte en Totem of Undying räddar den. Händelsen
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
-| 214 | 1.21 | region | nej | `core` |
+| 233 | 1.21 | region | nej | `core` |
 
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |
@@ -3384,6 +3384,22 @@ Det är avgjort vem en klient är, av sessionsservern, autentiseringsleverantör
 | `properties` | `list:nbt` | ja | Det sessionsservern säger om dem, en lista med compounds med `name`, `value` och, om den är signerad, `signature`. Skinnet finns i den som heter `textures`. |
 | `reason` | `text` | ja | Varför den avvisas, om händelsen avbryts. |
 
+## sign_written
+
+En klient skickade det spelaren skrev i redigeraren för en skylt. Den utlöses innan något har kontrollerats, så det behöver inte finnas någon skylt där, som när bara klienten visades en. Avbryts händelsen händer inget mer med texten, och `sign_change` utlöses inte.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 242 | 1.21 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
+| `world` | [`handle:world`](README.md#handles) | nej | Världen spelaren är i. |
+| `pos` | `block_pos` | nej | Var skylten är, enligt klienten. |
+| `front` | `bool` | nej | Om det är skyltens framsida. |
+| `lines` | `nbt` | nej | `lines`, de fyra raderna uppifrån, var och en en textkomponent som NBT. |
+
 ## brew_mix
 
 Frågar om en stapel i ett bryggställ, för en blandning som `brew_mix_add` fick med `calcite:asks`. Ett svar gäller den sortens stapel i det stället i en sekund.
@@ -3400,3 +3416,17 @@ Frågar om en stapel i ett bryggställ, för en blandning som `brew_mix_add` fic
 | `ingredient` | `bool` | nej | Om den ligger i ingrediensens plats, och inte i en för flaskor. |
 | `item` | `item` | nej | Stapeln. |
 | `takes` | `bool` | ja | Om blandningen tar den. Till en början är det falskt. |
+
+## custom_click
+
+En klient i spel klickade på en text eller en knapp i en dialog med ett klick av typen `custom`. Klienten skickar själv ID:t och innehållet, så inget av dem bevisar vad spelaren fick se. Klick i virtuella dialoger meddelas inte, och inte heller de som en klient skickar medan den konfigureras, innan spelaren kommer in.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 310 | 1.21 | region | nej | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
+| `id` | `str` | nej | Klickets ID. |
+| `payload` | `nbt` | nej | Det klicket har med sig, en tagg av vilken typ som helst. Det som fyllts i i en dialog kommer som en compound. Valfritt. |

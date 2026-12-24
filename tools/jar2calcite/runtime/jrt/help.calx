@@ -1,20 +1,24 @@
 module jrt.help
 
 import jrt.base.{NULL, Ref, Thrown}
-import jrt.classes.{ALIAS_HELP_TOPIC, COMMAND, COMMAND_EXECUTOR, GENERIC_COMMAND_HELP_TOPIC, HELP_TOPIC, HELP_TOPIC_COMPARATOR, ILLEGAL_ARGUMENT_EXCEPTION, INDEX_HELP_TOPIC, LINKED_HASH_MAP, NULL_POINTER_EXCEPTION, PLUGIN_COMMAND, SIMPLE_HELP_MAP, STRING, TERMINAL_CONSOLE_COMMAND_SENDER, TOPIC_NAME_COMPARATOR, TREE_MAP}
-import jrt.command_map.{ABOUT, ALIASES, LABEL, USAGE, known_commands}
-import jrt.commands.{get_executor, get_plugin, test_permission_silent}
-import jrt.game.{all_plugins, elements, log_thrown, texts_in}
+import jrt.charsets.{text_of_units, units_of}
+import jrt.classes.{ALIAS_HELP_TOPIC, COMMAND, COMMAND_EXECUTOR, CRAFT_PLAYER, GENERIC_COMMAND_HELP_TOPIC, HELP_TOPIC, HELP_TOPIC_COMPARATOR, ILLEGAL_ARGUMENT_EXCEPTION, INDEX_HELP_TOPIC, LINKED_HASH_MAP, NULL_POINTER_EXCEPTION, PLUGIN_COMMAND, PLUGIN_IDENTIFIABLE_COMMAND, SIMPLE_HELP_MAP, STRING, TERMINAL_CONSOLE_COMMAND_SENDER, TOPIC_NAME_COMPARATOR, TREE_MAP}
+import jrt.command_map.{ABOUT, ALIASES, LABEL, REGISTERED, USAGE, known_commands}
+import jrt.commands.{get_executor, test_permission_silent}
+import jrt.data.{Str}
+import jrt.game.{all_plugins, elements, log_thrown, plugin_with, texts_in}
 import jrt.object.{new_table, table_entries, table_put}
 import jrt.permissions.{allowed}
 import jrt.plugins.{is_enabled}
+import jrt.strings.{compare_folded}
 import jrt.trees
 import jrt.vm.{PLUGIN_NAME, Vm}
 
 // `Bukkit.getHelpMap()`: topics by their names, which plugins add to and read, and the factories they have
 // for topics of their own commands. As on Paper it's empty while plugins load and as they're enabled, but
 // for what they add, and once the last of them is it's filled with a topic for each command, each alias
-// and each plugin. The server's `/help` is the game's, which reads none of it.
+// and each plugin, the server's own commands too. A reload of the data packs fills it anew. The server's
+// `/help` is the game's, which reads none of it.
 
 const TOPICS: usize = 0
 const FACTORIES: usize = 1
@@ -28,10 +32,23 @@ const FULL: usize = 2
 const PERMISSION: usize = 3
 /// What a command's topic is of.
 const ITS_COMMAND: usize = 4
+/// Whose command a topic is of where the plugin has no object for it, `OF_SERVER` or `OF_OTHERS`.
+pub const WHOSE: usize = 0
+const OF_SERVER: i32 = 1
+pub const OF_OTHERS: i32 = 2
 /// What an index has of its own: who may see it, what it says first, and its topics.
 const NEEDS: usize = 4
 const PREAMBLE: usize = 5
 const ALL: usize = 6
+
+/// The commands of Minecraft 26.4.1, by their names. What else the server has is Calcite's own.
+const MOJANGS: str = "advancement attribute ban ban-ip banlist bossbar clear clone compute damage data datapack debug defaultgamemode deop dialog difficulty effect enchant execute experience fetchprofile fill fillbiome forceload function gamemode gamerule give help item jfr kick kill list locate loot me msg op pardon pardon-ip particle perf place playsound posteffect random recipe reload return ride rotate save-all save-off save-on say schedule scoreboard seed setblock setidletimeout setworldspawn spawnpoint spectate spreadplayers stop stopsound stopwatch summon swing tag team teammsg teleport tell tellraw test tick time title tm tp transfer trigger version w waypoint weather whitelist worldborder xp"
+/// Those of them anybody may run.
+const EVERYBODYS: str = "help me msg teammsg tell tm trigger w"
+/// Those Bukkit has an index of its own for.
+const BUKKITS: [str; 2] = ["/help", "/reload"]
+/// How wide a line of an index may be for a player, with its color codes.
+const WIDEST: usize = 55
 
 //@ org/bukkit/Server.getHelpMap()Lorg/bukkit/help/HelpMap;
 pub fn help_map(vm: mut Vm, _server: Ref) -> Ref {
@@ -45,7 +62,9 @@ pub fn help_map(vm: mut Vm, _server: Ref) -> Ref {
         vm.put_r(o, FACTORIES, factories)
         if let ok(all) = trees.values(mut vm, topics) {
             let named = vm.new_text("Index")
-            let index = new_index(mut vm, named, NULL, NULL, all, NULL)
+            let nothing = vm.new_text("")
+            let how = vm.new_text("Use /help [n] to get page n of help.")
+            let index = new_index(mut vm, named, nothing, NULL, all, how)
             vm.put_r(o, DEFAULT, index)
         }
         if vm.is_set_up {
@@ -53,6 +72,7 @@ pub fn help_map(vm: mut Vm, _server: Ref) -> Ref {
         } else {
             vm.starters.push(fill)
         }
+        vm.reloaders.push(refill)
     }
     if vm.peek_i(o, PAST_LOADING) == 0 and any_enabled(mut vm) {
         vm.put_i(o, PAST_LOADING, 1)
@@ -102,8 +122,13 @@ pub fn get_topics(vm: mut Vm, this: Ref) -> Ref ! Thrown {
 //@ org/bukkit/help/HelpMap.addTopic(Lorg/bukkit/help/HelpTopic;)V
 pub fn add_topic(vm: mut Vm, this: Ref, topic: Ref) ! Thrown {
     let topics = try vm.get_r(this, TOPICS)
-    try vm.not_null(topic)
+    if topic == NULL {
+        fail vm.raise(NULL_POINTER_EXCEPTION, "Cannot invoke \"org.bukkit.help.HelpTopic.getName()\" because \"topic\" is null")
+    }
     let name = try (vm.hooks.topic_name)(mut vm, topic)
+    if name == NULL {
+        fail nameless(mut vm, "lhs")
+    }
     if not (try trees.contains_key(mut vm, topics, name)) {
         _ = try trees.put(mut vm, topics, name, topic)
     }
@@ -151,6 +176,14 @@ fn factory_for(vm: Vm, map: Ref, command: Ref) -> Ref ! Thrown {
     return NULL
 }
 
+// What the server's reload of the data packs does to the map: what plugins added themselves is gone.
+fn refill(vm: mut Vm) {
+    let map = help_map(mut vm, NULL)
+    let topics = vm.peek_r(map, TOPICS)
+    empty(mut vm, topics)
+    fill(mut vm)
+}
+
 fn fill(vm: mut Vm) {
     if let err(why) = fill_in(mut vm) {
         log_thrown(mut vm, "ERROR", "Could not make the help topics", why)
@@ -163,10 +196,15 @@ fn fill_in(vm: mut Vm) ! Thrown {
     for (label, command) in try table_entries(vm, known_commands(mut vm)) {
         entries.push((try vm.text(label), command))
     }
-    // Each name a command goes by is asked about, and the first topic of a name stays.
+    // Each name a command goes by is asked about, and the first topic of a name stays. One whose factory
+    // threw isn't asked about again.
+    var failed: List<Ref> = []
     for (_, command) in entries {
+        if failed.contains(command) {
+            continue
+        }
         let factory = try factory_for(vm, map, command)
-        let topic = if factory != NULL { try (vm.hooks.create_topic)(mut vm, factory, command) } else { try new_command_topic(mut vm, command) }
+        let topic = if factory != NULL { try made_by(mut vm, factory, command, mut failed) } else { try new_command_topic(mut vm, command) }
         if topic != NULL {
             try add_topic(mut vm, map, topic)
         }
@@ -179,22 +217,130 @@ fn fill_in(vm: mut Vm) ! Thrown {
         }
         let to = vm.new_text("/{main_name}")
         let target = try trees.get(mut vm, topics, to)
-        if target != NULL {
-            let topic = try new_alias(mut vm, label, main_name, target)
-            try add_topic(mut vm, map, topic)
-        }
+        let topic = try new_alias(mut vm, label, main_name, target)
+        try add_topic(mut vm, map, topic)
     }
+    try add_servers(mut vm, map, entries)
     for plugin in all_plugins(mut vm) {
         try add_index(mut vm, map, plugin, entries)
     }
+    var aliases: List<Ref> = []
+    let all = try trees.values(mut vm, topics)
+    for topic in try elements(mut vm, all) {
+        if vm.is_a(topic, ALIAS_HELP_TOPIC) {
+            aliases.push(topic)
+        }
+    }
+    try put_index(mut vm, map, "Aliases", "Lists command aliases", "", aliases)
+}
+
+// What a plugin's factory makes of a command. On Paper one that throws keeps the server from starting. Here
+// it's logged and the command goes without a topic.
+fn made_by(vm: mut Vm, factory: Ref, command: Ref, failed: mut List<Ref>) -> Ref ! Thrown {
+    match (vm.hooks.create_topic)(mut vm, factory, command) {
+        ok(topic) => return topic,
+        err(e) => {
+            if e.passes() {
+                fail e
+            }
+            let label = try vm.text(vm.peek_r(command, LABEL))
+            let class = vm.class_at(factory)
+            let owner = plugin_with(mut vm, class)
+            let whose = if owner == NULL { String() } else { "[{try vm.text(vm.peek_r(owner, PLUGIN_NAME))}] " }
+            log_thrown(mut vm, "ERROR", "{whose}Could not make the help topic for /{label}", e)
+            failed.push(command)
+            return NULL
+        },
+    }
+}
+
+// Topics for the commands the plugin has no object of: the server's own, each after `minecraft:` too, and
+// those of other plugins, of which only the names are known. A plugin that asks whether there's a topic to
+// tell whether there's such a command finds them all. Its own, `entries`, have theirs or were given none.
+fn add_servers(vm: mut Vm, map: Ref, entries: List<(String, Ref)>) ! Thrown {
+    let names = vm.host.command_names()
+    var mojangs: List<Ref> = []
+    var bukkits: List<Ref> = []
+    var calcites: List<Ref> = []
+    for name in names {
+        if name.contains(":") or entries.any(|e| e.0 == name) {
+            continue
+        }
+        let is_mojangs = MOJANGS.split(" ").any(|n| n == name)
+        // One a plugin has goes after its namespace as well.
+        let is_others = names.any(|n| n.ends_with(":{name}") and n != "minecraft:{name}")
+        if is_others and not is_mojangs {
+            let topic = new_topic_of(mut vm, "/{name}", "", "", OF_OTHERS)
+            try add_topic(mut vm, map, topic)
+            continue
+        }
+        if not is_mojangs {
+            let topic = new_topic_of(mut vm, "/{name}", "A command of Calcite's own.", name, OF_SERVER)
+            calcites.push(topic)
+            try add_topic(mut vm, map, topic)
+            continue
+        }
+        var both: List<String> = ["minecraft:{name}"]
+        if not is_others {
+            both.insert(0, name.copy())
+        }
+        for full in both {
+            let is_help = full == "help"
+            let about = if is_help { "Shows the help menu" } else { "A Mojang provided command." }
+            let usage = if is_help { String("/help <pageNumber>\n/help <topic>\n/help <topic> <pageNumber>") } else { full.copy() }
+            let topic = new_topic_of(mut vm, "/{full}", about, usage, OF_SERVER)
+            if BUKKITS.any(|b| b == "/{full}") {
+                bukkits.push(topic)
+            } else {
+                mojangs.push(topic)
+            }
+            try add_topic(mut vm, map, topic)
+        }
+    }
+    for (index, topics) in [("Bukkit", bukkits), ("Calcite", calcites), ("Minecraft", mojangs)] {
+        if not topics.is_empty() {
+            try put_index(mut vm, map, index, "All commands for {index}", "Below is a list of all {index} commands:", topics)
+        }
+    }
+}
+
+fn new_topic_of(vm: mut Vm, name: String, about: String, usage: String, whose: i32) -> Ref {
+    let o = vm.new_object(GENERIC_COMMAND_HELP_TOPIC)
+    vm.put_i(o, WHOSE, whose)
+    for (at, text) in [(NAME, name.copy()), (SHORT, about.copy()), (FULL, "§6Description: §f{about}\n§6Usage: §f{usage}")] {
+        let made = vm.new_text(text.copy())
+        vm.put_r(o, at, made)
+    }
+    return o
+}
+
+// Puts an index of topics in the map, where they're those the map has.
+fn put_index(vm: mut Vm, map: Ref, name: String, short: String, first: String, topics: List<Ref>) ! Thrown {
+    let all = vm.peek_r(map, TOPICS)
+    var held: List<Ref> = []
+    for topic in topics {
+        let key = vm.peek_r(topic, NAME)
+        let there = try trees.get(mut vm, all, key)
+        if there != NULL and not held.contains(there) {
+            held.push(there)
+        }
+    }
+    held = try sorted_topics(mut vm, held)
+    let named = vm.new_text(name.copy())
+    let about = vm.new_text(short.copy())
+    let preamble = vm.new_text(first.copy())
+    let list = vm.new_list(held)
+    let index = new_index(mut vm, named, about, NULL, list, preamble)
+    try add_topic(mut vm, map, index)
 }
 
 fn new_alias(vm: mut Vm, label: String, main_name: String, target: Ref) -> Ref ! Thrown {
-    let of = try (vm.hooks.topic_full)(mut vm, target, NULL)
-    let whole = if of == NULL { String() } else { try vm.text(of) }
+    // A factory can have given its command's topic another name, or none.
+    let of = if target == NULL { NULL } else { try (vm.hooks.topic_full)(mut vm, target, NULL) }
+    let whole = if of == NULL { String() } else { "\n{try vm.text(of)}" }
     let o = vm.new_object(ALIAS_HELP_TOPIC)
     let short = "§eAlias for §f/{main_name}"
-    for (at, text) in [(NAME, "/{label}"), (SHORT, short.copy()), (FULL, "{short}\n{whole}")] {
+    for (at, text) in [(NAME, "/{label}"), (SHORT, short.copy()), (FULL, "{short}{whole}")] {
         let made = vm.new_text(text.copy())
         vm.put_r(o, at, made)
     }
@@ -208,7 +354,7 @@ fn add_index(vm: mut Vm, map: Ref, plugin: Ref, entries: List<(String, Ref)>) ! 
     var seen: List<Ref> = []
     let topics = vm.peek_r(map, TOPICS)
     for (_, command) in entries {
-        if not vm.is_a(command, PLUGIN_COMMAND) or (try get_plugin(vm, command)) != plugin {
+        if not vm.is_a(command, PLUGIN_IDENTIFIABLE_COMMAND) or (try (vm.hooks.command_owner)(mut vm, command)) != plugin {
             continue
         }
         let name_of = try vm.text(vm.peek_r(command, LABEL))
@@ -221,13 +367,7 @@ fn add_index(vm: mut Vm, map: Ref, plugin: Ref, entries: List<(String, Ref)>) ! 
     if seen.is_empty() {
         return
     }
-    seen = try sorted_topics(mut vm, seen)
-    let named = vm.new_text(name.copy())
-    let short = vm.new_text("All commands for {name}")
-    let preamble = vm.new_text("Below is a list of all {name} commands:")
-    let list = vm.new_list(seen)
-    let index = new_index(mut vm, named, short, NULL, list, preamble)
-    try add_topic(mut vm, map, index)
+    try put_index(mut vm, map, name, "All commands for {name}", "Below is a list of all {name} commands:", seen)
 }
 
 fn sorted_topics(vm: mut Vm, topics: List<Ref>) -> List<Ref> ! Thrown {
@@ -250,10 +390,12 @@ fn new_command_topic(vm: mut Vm, command: Ref) -> Ref ! Thrown {
 //@ org/bukkit/help/GenericCommandHelpTopic.<init>(Lorg/bukkit/command/Command;)V
 pub fn init_command_topic(vm: mut Vm, this: Ref, command: Ref) ! Thrown {
     try vm.set_r(this, ITS_COMMAND, command)
-    try vm.not_null(command)
+    if command == NULL {
+        fail vm.raise(NULL_POINTER_EXCEPTION, "Cannot invoke \"org.bukkit.command.Command.getLabel()\" because \"command\" is null")
+    }
     let label = try vm.text(vm.peek_r(command, LABEL))
     let about = if vm.peek_r(command, ABOUT) == NULL { String() } else { try vm.text(vm.peek_r(command, ABOUT)) }
-    let usage = if vm.peek_r(command, USAGE) == NULL { String() } else { try vm.text(vm.peek_r(command, USAGE)) }
+    let usage = if vm.peek_r(command, USAGE) == NULL { "/{label}" } else { try vm.text(vm.peek_r(command, USAGE)) }
     let others = vm.peek_r(command, ALIASES)
     var aliases: List<String> = []
     if others != NULL {
@@ -264,10 +406,22 @@ pub fn init_command_topic(vm: mut Vm, this: Ref, command: Ref) ! Thrown {
         full.push_str("\n§6Aliases: §f{aliases.join(", ")}")
     }
     let name = if label.starts_with("/") { label } else { "/{label}" }
-    for (at, text) in [(NAME, name), (SHORT, about.split("\n")[0].copy()), (FULL, full)] {
+    // As recorded: of a description of two lines the first goes without its last character.
+    let short = if let end = about.find("\n") { start_of(about, units_before(about, end).max(1) - 1) } else { about.copy() }
+    for (at, text) in [(NAME, name), (SHORT, short), (FULL, full)] {
         let made = vm.new_text(text.copy())
         vm.put_r(this, at, made)
     }
+}
+
+// How many of Java's characters come before the byte `at`, and a text's first `most` of them.
+fn units_before(text: String, at: usize) -> usize {
+    return text[..at].utf16_len()
+}
+
+fn start_of(text: String, most: usize) -> String {
+    let all = units_of(text)
+    return if all.len() <= most { text.copy() } else { text_of_units(all[..most].copy()) }
 }
 
 //@ org/bukkit/help/GenericCommandHelpTopic.command:Lorg/bukkit/command/Command;
@@ -282,6 +436,11 @@ fn is_console(vm: Vm, who: Ref) -> bool ! Thrown {
 /// What it was given with `amendCanSee` goes before the command's own permission.
 //@ org/bukkit/help/GenericCommandHelpTopic.canSee(Lorg/bukkit/command/CommandSender;)Z
 pub fn command_seen(vm: mut Vm, this: Ref, who: Ref) -> bool ! Thrown {
+    let held = try vm.get_r(this, ITS_COMMAND)
+    // One that's in no command map can't be run, by the console either.
+    if held != NULL and vm.peek_i(held, REGISTERED) == 0 {
+        return false
+    }
     if try is_console(vm, who) {
         return true
     }
@@ -290,8 +449,14 @@ pub fn command_seen(vm: mut Vm, this: Ref, who: Ref) -> bool ! Thrown {
         let node = try vm.text(instead)
         return try allowed(mut vm, who, node)
     }
-    let command = vm.peek_r(this, ITS_COMMAND)
-    return try test_permission_silent(mut vm, command, who)
+    if held == NULL {
+        let name = (try vm.text(vm.peek_r(this, NAME))).trim_prefix("/").trim_prefix("minecraft:").copy()
+        if vm.peek_i(this, WHOSE) == OF_OTHERS or EVERYBODYS.split(" ").any(|n| n == name) {
+            return true
+        }
+        return try allowed(mut vm, who, "minecraft.command.{name}")
+    }
+    return try test_permission_silent(mut vm, held, who)
 }
 
 //@ calcite/AliasHelpTopic.canSee(Lorg/bukkit/command/CommandSender;)Z
@@ -302,7 +467,7 @@ pub fn alias_seen(vm: mut Vm, this: Ref, who: Ref) -> bool ! Thrown {
         return try allowed(mut vm, who, node)
     }
     let of = vm.peek_r(this, ITS_COMMAND)
-    return (try (vm.hooks.topic_seen)(mut vm, of, who)) != 0
+    return of == NULL or (try (vm.hooks.topic_seen)(mut vm, of, who)) != 0
 }
 
 // An index of topics.
@@ -323,7 +488,8 @@ pub fn init_index(vm: mut Vm, this: Ref, name: Ref, short: Ref, needs: Ref, all:
 //@ org/bukkit/help/IndexHelpTopic.<init>(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/util/Collection;Ljava/lang/String;)V
 pub fn init_index_with(vm: mut Vm, this: Ref, name: Ref, short: Ref, needs: Ref, all: Ref, preamble: Ref) ! Thrown {
     try vm.set_r(this, NAME, name)
-    for (at, value) in [(SHORT, short), (NEEDS, needs), (ALL, all), (PREAMBLE, preamble)] {
+    let about = if short == NULL { vm.new_text("") } else { short }
+    for (at, value) in [(SHORT, about), (NEEDS, needs), (ALL, all), (PREAMBLE, preamble)] {
         vm.put_r(this, at, value)
     }
 }
@@ -363,13 +529,21 @@ pub fn index_seen(vm: mut Vm, this: Ref, who: Ref) -> bool ! Thrown {
         let node = try vm.text(needs)
         return try allowed(mut vm, who, node)
     }
-    let all = vm.peek_r(this, ALL)
+    let all = try topics_of(mut vm, this)
     for topic in try elements(mut vm, all) {
         if (try (vm.hooks.topic_seen)(mut vm, topic, who)) != 0 {
             return true
         }
     }
     return false
+}
+
+fn topics_of(vm: mut Vm, index: Ref) -> Ref ! Thrown {
+    let all = try vm.get_r(index, ALL)
+    if all == NULL {
+        fail vm.raise(NULL_POINTER_EXCEPTION, "Cannot invoke \"java.util.Collection.iterator()\" because \"this.allTopics\" is null")
+    }
+    return all
 }
 
 /// Made anew for whoever asks, without what they may not see.
@@ -382,12 +556,8 @@ pub fn index_text(vm: mut Vm, this: Ref, who: Ref) -> Ref ! Thrown {
         out.push_str(try vm.text(first))
         out.push_str("\n")
     }
-    let all = vm.peek_r(this, ALL)
-    var topics: List<Ref> = []
-    if all != NULL {
-        topics = try elements(mut vm, all)
-    }
-    for topic in topics {
+    let all = try topics_of(mut vm, this)
+    for topic in try elements(mut vm, all) {
         if who == NULL or ((try (vm.hooks.topic_seen)(mut vm, topic, who)) != 0) {
             let line = try (vm.hooks.index_line)(mut vm, this, who, topic)
             let said = if line == NULL { String("null") } else { try vm.text(line) }
@@ -405,13 +575,19 @@ pub fn index_first(vm: mut Vm, this: Ref, _who: Ref) -> Ref ! Thrown {
     return vm.new_text("§7{said}")
 }
 
+/// Cut where it's too long for a player's chat.
 //@ org/bukkit/help/IndexHelpTopic.buildIndexLine(Lorg/bukkit/command/CommandSender;Lorg/bukkit/help/HelpTopic;)Ljava/lang/String;
-pub fn index_line_of(vm: mut Vm, this: Ref, _who: Ref, topic: Ref) -> Ref ! Thrown {
+pub fn index_line_of(vm: mut Vm, this: Ref, who: Ref, topic: Ref) -> Ref ! Thrown {
     try vm.not_null(this)
     let name = try vm.text(try (vm.hooks.topic_name)(mut vm, topic))
     let short = try (vm.hooks.topic_short)(mut vm, topic)
     let said = if short == NULL { String() } else { try vm.text(short) }
-    return vm.new_text("§6{name}: §f{said}")
+    let line = "§6{name}: §f{said}"
+    // A player's chat is only so wide.
+    if vm.is_a(who, CRAFT_PLAYER) and line.utf16_len() > WIDEST {
+        return vm.new_text("{start_of(line, WIDEST - 3)}...")
+    }
+    return vm.new_text(line)
 }
 
 // A topic. What a class that extends it puts in its fields is what these give.
@@ -484,8 +660,12 @@ fn by_name(a: String, b: String) -> i32 {
     if first != second {
         return if first { 1 } else { -1 }
     }
-    let (x, y) = (a.to_lower_root(), b.to_lower_root())
-    return if x == y { 0 } else if x < y { -1 } else { 1 }
+    return compare_folded(Str.new(a.copy()), Str.new(b.copy()))
+}
+
+// A name that's null, `which` of the two being compared.
+fn nameless(vm: mut Vm, which: str) -> Thrown {
+    return vm.raise(NULL_POINTER_EXCEPTION, "Cannot invoke \"String.startsWith(String)\" because \"{which}\" is null")
 }
 
 //@ org/bukkit/help/HelpTopicComparator.topicNameComparatorInstance()Lorg/bukkit/help/HelpTopicComparator$TopicNameComparator;
@@ -500,7 +680,12 @@ pub fn topic_order(vm: mut Vm) -> Ref {
 
 //@ org/bukkit/help/HelpTopicComparator$TopicNameComparator.compare(Ljava/lang/String;Ljava/lang/String;)I
 //@ org/bukkit/help/HelpTopicComparator$TopicNameComparator.compare(Ljava/lang/Object;Ljava/lang/Object;)I
-pub fn compare_names(vm: Vm, _this: Ref, a: Ref, b: Ref) -> i32 ! Thrown {
+pub fn compare_names(vm: mut Vm, _this: Ref, a: Ref, b: Ref) -> i32 ! Thrown {
+    for (name, which) in [(a, "lhs"), (b, "rhs")] {
+        if name == NULL {
+            fail nameless(mut vm, which)
+        }
+    }
     return by_name(try vm.text(try vm.cast(a, STRING)), try vm.text(try vm.cast(b, STRING)))
 }
 

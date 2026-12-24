@@ -2941,7 +2941,7 @@ En spiller er i ferd med å redigere et skilt, og klienten med å åpne redigeri
 | `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
 | `pos` | `block_pos` | nei | Skiltet. |
 | `front` | `bool` | nei | Om det er forsiden det skrives på. |
-| `cause` | `str` | nei | Hvorfor: `place` for et skilt spilleren nettopp satte ut, eller `use` for et som ble klikket på. |
+| `cause` | `str` | nei | Hvorfor: `place` for et skilt spilleren nettopp satte ut, `use` for et som ble klikket på, eller `plugin` for et en plugin åpnet. |
 
 ## deep_sleep
 
@@ -3129,7 +3129,7 @@ En mob, en spiller eller en annen entitet skal til å gjøre noe eller har netto
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 201 | 1.21 | region | ja | `core` |
+| 220 | 1.21 | region | ja | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
@@ -3149,7 +3149,7 @@ En mob skal til å bevege seg. `act` sier hvordan: `find_path`, `jump`, eller `w
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 202 | 1.21 | region | ja | `core` |
+| 221 | 1.21 | region | ja | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
@@ -3166,7 +3166,7 @@ En av statistikkene til en spiller gikk opp i den siste ticken. Tider og avstand
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 203 | 1.21 | region | ja | `core` |
+| 222 | 1.21 | region | ja | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
@@ -3182,7 +3182,7 @@ En piglin skal til å kaste det den gir i en byttehandel. Avbryter du, gir den i
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 204 | 1.21 | region | ja | `core` |
+| 223 | 1.21 | region | ja | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
@@ -3197,7 +3197,7 @@ En spiller skal til å ta det en byttehandel gir, i menyen til en handler. Et sk
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 205 | 1.21 | region | ja | `core` |
+| 224 | 1.21 | region | ja | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
@@ -3213,7 +3213,7 @@ Gjenoppstandelsespunktet til en spiller skal til å settes, av en seng, et livsa
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 206 | 1.21 | region | ja | `core` |
+| 225 | 1.21 | region | ja | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
@@ -3233,7 +3233,7 @@ En båt eller en gruvevogn kjørte på en entitet eller en blokk i den siste tic
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 207 | 1.21 | region | ja | `core` |
+| 226 | 1.21 | region | ja | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
@@ -3250,7 +3250,7 @@ En mob eller et rustningsstativ flyttet eller snudde seg i den siste ticken. Avb
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 208 | 1.21 | region | ja | `core` |
+| 227 | 1.21 | region | ja | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
@@ -3269,7 +3269,7 @@ En båt eller en gruvevogn hadde ticken sin, enten den beveget seg eller ikke. D
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 209 | 1.21 | region | nei | `core` |
+| 228 | 1.21 | region | nei | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
@@ -3282,7 +3282,7 @@ En entitet kom så nær at en spiller kan se den, eller forsvant ut av syne for 
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 210 | 1.21 | region | ja | `core` |
+| 229 | 1.21 | region | ja | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
@@ -3296,7 +3296,7 @@ Det en mob, et rustningsstativ eller en spiller holder eller har på seg, endret
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 211 | 1.21 | region | nei | `core` |
+| 230 | 1.21 | region | nei | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
@@ -3310,7 +3310,7 @@ En spiller trykket på eller slapp en bevegelsestast. `player_state` gir fortsat
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 212 | 1.21 | region | nei | `core` |
+| 231 | 1.21 | region | nei | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
@@ -3323,7 +3323,7 @@ En spiller klikket på en entitet serveren ikke har, for eksempel en som en plug
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 213 | 1.21 | region | nei | `core` |
+| 232 | 1.21 | region | nei | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
@@ -3339,7 +3339,7 @@ En mob er i ferd med å dø, med mindre en Totem of Undying redder den. Hendelse
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 214 | 1.21 | region | nei | `core` |
+| 233 | 1.21 | region | nei | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
@@ -3384,6 +3384,22 @@ Det er avgjort hvem en klient er, av øktserveren, autentiseringsleverandøren, 
 | `properties` | `list:nbt` | ja | Det øktserveren sier om dem, en liste over compounder med `name`, `value` og, hvis den er signert, `signature`. Skinnet er i den som heter `textures`. |
 | `reason` | `text` | ja | Hvorfor den avvises, hvis hendelsen avbrytes. |
 
+## sign_written
+
+En klient sendte det spilleren skrev i redigeringen av et skilt. Den utløses før noe er sjekket, så det trenger ikke å være noe skilt der, som når bare klienten ble vist et. Avbrytes hendelsen, skjer det ikke noe mer med teksten, og `sign_change` utløses ikke.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 242 | 1.21 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
+| `world` | [`handle:world`](README.md#handles) | nei | Verdenen spilleren er i. |
+| `pos` | `block_pos` | nei | Hvor skiltet er, slik klienten sier det. |
+| `front` | `bool` | nei | Om det er forsiden av skiltet. |
+| `lines` | `nbt` | nei | `lines`, de fire linjene ovenfra, hver som en tekstkomponent i NBT. |
+
 ## brew_mix
 
 Spør om en stabel i et bryggestativ, for en blanding `brew_mix_add` fikk med `calcite:asks`. Et svar gjelder den slags stabel i det stativet i ett sekund.
@@ -3400,3 +3416,17 @@ Spør om en stabel i et bryggestativ, for en blanding `brew_mix_add` fikk med `c
 | `ingredient` | `bool` | nei | Om den er i plassen til ingrediensen, og ikke i en til flasker. |
 | `item` | `item` | nei | Stabelen. |
 | `takes` | `bool` | ja | Om blandingen tar den. Til å begynne med er det usant. |
+
+## custom_click
+
+En klient i spill klikket på en tekst eller en knapp i en dialog med et klikk av typen `custom`. Klienten sender ID-en og innholdet selv, så ingen av dem beviser hva spilleren ble vist. Klikk i virtuelle dialoger meldes ikke, og heller ikke dem en klient sender mens den konfigureres, før spilleren kommer inn.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 310 | 1.21 | region | nei | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
+| `id` | `str` | nei | ID-en til klikket. |
+| `payload` | `nbt` | nei | Det klikket har med seg, en tag av en hvilken som helst type. Det som er fylt ut i en dialog, kommer som en compound. Valgfritt. |

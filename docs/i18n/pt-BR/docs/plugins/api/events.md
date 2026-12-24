@@ -2941,7 +2941,7 @@ Um jogador está prestes a editar uma placa, e o cliente dele a abrir o editor. 
 | `player` | [`handle:player`](README.md#handles) | não | O jogador. |
 | `pos` | `block_pos` | não | A placa. |
 | `front` | `bool` | não | Se é a frente que será escrita. |
-| `cause` | `str` | não | Por quê: `place` para uma placa que ele acabou de colocar, ou `use` para uma em que clicou. |
+| `cause` | `str` | não | Por quê: `place` para uma placa que ele acabou de colocar, `use` para uma em que clicou, ou `plugin` para uma que um plugin abriu. |
 
 ## deep_sleep
 
@@ -3129,7 +3129,7 @@ Uma criatura, um jogador ou outra entidade está prestes a fazer algo ou acabou 
 
 | ID | Desde | Escopos | Cancelável | Recurso |
 | --- | --- | --- | --- | --- |
-| 201 | 1.21 | region | sim | `core` |
+| 220 | 1.21 | region | sim | `core` |
 
 | Campo | Tipo | Mutável | Descrição |
 | --- | --- | --- | --- |
@@ -3149,7 +3149,7 @@ Uma criatura está prestes a se mover. `act` diz como: `find_path`, `jump`, ou `
 
 | ID | Desde | Escopos | Cancelável | Recurso |
 | --- | --- | --- | --- | --- |
-| 202 | 1.21 | region | sim | `core` |
+| 221 | 1.21 | region | sim | `core` |
 
 | Campo | Tipo | Mutável | Descrição |
 | --- | --- | --- | --- |
@@ -3166,7 +3166,7 @@ Uma das estatísticas de um jogador subiu no último tick. Tempos e distâncias,
 
 | ID | Desde | Escopos | Cancelável | Recurso |
 | --- | --- | --- | --- | --- |
-| 203 | 1.21 | region | sim | `core` |
+| 222 | 1.21 | region | sim | `core` |
 
 | Campo | Tipo | Mutável | Descrição |
 | --- | --- | --- | --- |
@@ -3182,7 +3182,7 @@ Um piglin está prestes a jogar o que dá em um escambo. Ao cancelar, ele não d
 
 | ID | Desde | Escopos | Cancelável | Recurso |
 | --- | --- | --- | --- | --- |
-| 204 | 1.21 | region | sim | `core` |
+| 223 | 1.21 | region | sim | `core` |
 
 | Campo | Tipo | Mutável | Descrição |
 | --- | --- | --- | --- |
@@ -3197,7 +3197,7 @@ Um jogador está prestes a pegar o que uma troca dá no menu de um mercador. Um 
 
 | ID | Desde | Escopos | Cancelável | Recurso |
 | --- | --- | --- | --- | --- |
-| 205 | 1.21 | region | sim | `core` |
+| 224 | 1.21 | region | sim | `core` |
 
 | Campo | Tipo | Mutável | Descrição |
 | --- | --- | --- | --- |
@@ -3213,7 +3213,7 @@ O ponto de renascimento de um jogador está prestes a ser definido, por uma cama
 
 | ID | Desde | Escopos | Cancelável | Recurso |
 | --- | --- | --- | --- | --- |
-| 206 | 1.21 | region | sim | `core` |
+| 225 | 1.21 | region | sim | `core` |
 
 | Campo | Tipo | Mutável | Descrição |
 | --- | --- | --- | --- |
@@ -3233,7 +3233,7 @@ Um barco ou um carrinho de mina bateu em uma entidade ou em um bloco no último 
 
 | ID | Desde | Escopos | Cancelável | Recurso |
 | --- | --- | --- | --- | --- |
-| 207 | 1.21 | region | sim | `core` |
+| 226 | 1.21 | region | sim | `core` |
 
 | Campo | Tipo | Mutável | Descrição |
 | --- | --- | --- | --- |
@@ -3250,7 +3250,7 @@ Uma criatura ou um suporte de armaduras se moveu ou se virou no último tick. Ca
 
 | ID | Desde | Escopos | Cancelável | Recurso |
 | --- | --- | --- | --- | --- |
-| 208 | 1.21 | region | sim | `core` |
+| 227 | 1.21 | region | sim | `core` |
 
 | Campo | Tipo | Mutável | Descrição |
 | --- | --- | --- | --- |
@@ -3269,7 +3269,7 @@ Um barco ou um carrinho de mina teve seu tick, tenha se movido ou não. Dispara 
 
 | ID | Desde | Escopos | Cancelável | Recurso |
 | --- | --- | --- | --- | --- |
-| 209 | 1.21 | region | não | `core` |
+| 228 | 1.21 | region | não | `core` |
 
 | Campo | Tipo | Mutável | Descrição |
 | --- | --- | --- | --- |
@@ -3282,7 +3282,7 @@ Uma entidade chegou perto o bastante para um jogador vê-la, ou saiu da vista de
 
 | ID | Desde | Escopos | Cancelável | Recurso |
 | --- | --- | --- | --- | --- |
-| 210 | 1.21 | region | sim | `core` |
+| 229 | 1.21 | region | sim | `core` |
 
 | Campo | Tipo | Mutável | Descrição |
 | --- | --- | --- | --- |
@@ -3296,7 +3296,7 @@ O que uma criatura, um suporte de armaduras ou um jogador segura ou veste mudou 
 
 | ID | Desde | Escopos | Cancelável | Recurso |
 | --- | --- | --- | --- | --- |
-| 211 | 1.21 | region | não | `core` |
+| 230 | 1.21 | region | não | `core` |
 
 | Campo | Tipo | Mutável | Descrição |
 | --- | --- | --- | --- |
@@ -3310,7 +3310,7 @@ Um jogador pressionou ou soltou uma tecla de movimento. `player_state` ainda dá
 
 | ID | Desde | Escopos | Cancelável | Recurso |
 | --- | --- | --- | --- | --- |
-| 212 | 1.21 | region | não | `core` |
+| 231 | 1.21 | region | não | `core` |
 
 | Campo | Tipo | Mutável | Descrição |
 | --- | --- | --- | --- |
@@ -3323,7 +3323,7 @@ Um jogador clicou em uma entidade que o servidor não tem, como uma que um plugi
 
 | ID | Desde | Escopos | Cancelável | Recurso |
 | --- | --- | --- | --- | --- |
-| 213 | 1.21 | region | não | `core` |
+| 232 | 1.21 | region | não | `core` |
 
 | Campo | Tipo | Mutável | Descrição |
 | --- | --- | --- | --- |
@@ -3339,7 +3339,7 @@ Uma criatura está prestes a morrer, a menos que um totem da imortalidade a salv
 
 | ID | Desde | Escopos | Cancelável | Recurso |
 | --- | --- | --- | --- | --- |
-| 214 | 1.21 | region | não | `core` |
+| 233 | 1.21 | region | não | `core` |
 
 | Campo | Tipo | Mutável | Descrição |
 | --- | --- | --- | --- |
@@ -3384,6 +3384,22 @@ Já se sabe quem é um cliente, pelo servidor de sessões, pelo provedor de aute
 | `properties` | `list:nbt` | sim | O que o servidor de sessões diz dele, uma lista de compostos com `name`, `value` e, se assinada, `signature`. A skin está na chamada `textures`. |
 | `reason` | `text` | sim | Por que é recusado, se cancelado. |
 
+## sign_written
+
+Um cliente enviou o que seu jogador escreveu no editor de uma placa. É disparado antes de qualquer verificação, então pode não haver placa ali, como quando ela só foi mostrada ao cliente. Se for cancelado, nada mais é feito com o texto e `sign_change` não é disparado.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 242 | 1.21 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador. |
+| `world` | [`handle:world`](README.md#handles) | não | O mundo em que ele está. |
+| `pos` | `block_pos` | não | Onde a placa está, segundo o cliente dele. |
+| `front` | `bool` | não | Se é a frente da placa. |
+| `lines` | `nbt` | não | `lines`, as quatro linhas de cima para baixo, cada uma um componente de texto em NBT. |
+
 ## brew_mix
 
 Pergunta sobre uma pilha em um suporte de poções, para uma mistura que `brew_mix_add` recebeu com `calcite:asks`. Uma resposta vale por um segundo para esse tipo de pilha nesse suporte.
@@ -3400,3 +3416,17 @@ Pergunta sobre uma pilha em um suporte de poções, para uma mistura que `brew_m
 | `ingredient` | `bool` | não | Se está no espaço do ingrediente, e não em um das garrafas. |
 | `item` | `item` | não | A pilha. |
 | `takes` | `bool` | sim | Se a mistura a aceita. Começa como falso. |
+
+## custom_click
+
+Um cliente em jogo clicou em um texto ou em um botão de um diálogo cujo clique é do tipo `custom`. O próprio cliente envia o ID e os dados, então nenhum deles prova o que foi mostrado ao jogador. Cliques em diálogos virtuais não são avisados, nem os que um cliente envia enquanto é configurado, antes de o jogador entrar.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 310 | 1.21 | region | não | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador. |
+| `id` | `str` | não | O ID do clique. |
+| `payload` | `nbt` | não | O que o clique leva, uma tag de qualquer tipo. Os campos de um diálogo chegam como um composto. Opcional. |

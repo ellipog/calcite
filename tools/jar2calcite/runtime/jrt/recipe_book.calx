@@ -1,15 +1,16 @@
 module jrt.recipe_book
 
 import jrt.base.{NULL, Ref, Thrown}
-import jrt.classes.{ILLEGAL_ARGUMENT_EXCEPTION, ILLEGAL_STATE_EXCEPTION, ITEM_CRAFT_RESULT, KEYED, NO_SUCH_ELEMENT_EXCEPTION, RECIPE_ITR}
+import jrt.classes.{BREWING_RECIPE, CRAFT_ITEM_CRAFT_RESULT, ILLEGAL_ARGUMENT_EXCEPTION, ILLEGAL_STATE_EXCEPTION, KEYED, NO_SUCH_ELEMENT_EXCEPTION, RECIPE_ITR}
 import jrt.enums_bukkit.{new_key, whole_key}
 import jrt.game.{elements, listed, need, text_list}
 import jrt.items.{item_array, stack_ref}
 import jrt.iterators.{gathered}
+import jrt.mixes.{put_rules}
 import jrt.players.{uuid_of}
 import jrt.recipes.{recipe_ref, recipe_tag}
 import jrt.sets.{fixed_set}
-import jrt.slots.{set_stack, stack_of}
+import jrt.slots.{stack_of}
 import jrt.stack.{Stack}
 import jrt.vm.{Vm}
 import std.nbt.{Tag}
@@ -96,7 +97,11 @@ pub fn update_recipes(_vm: Vm) {
 
 pub fn recipe_named(vm: mut Vm, name: String) -> Ref ! Thrown {
     let tag = vm.host.bags.recipe(name) else return NULL
-    return try recipe_ref(mut vm, name, tag)
+    let recipe = try recipe_ref(mut vm, name, tag)
+    if vm.is_a(recipe, BREWING_RECIPE) {
+        try put_rules(mut vm, name, tag, recipe)
+    }
+    return recipe
 }
 
 //@ org/bukkit/Bukkit.getRecipe(Lorg/bukkit/NamespacedKey;)Lorg/bukkit/inventory/Recipe;
@@ -196,49 +201,41 @@ pub fn remove(vm: mut Vm, this: Ref) ! Thrown {
 
 // Crafting without a table.
 
-/// The grid's stacks, 9 of them.
-fn grid_of(vm: mut Vm, matrix: Ref) -> List<Stack?> ! Thrown {
-    try need(mut vm, matrix, "craftingMatrix cannot be null")
-    let count = try vm.array_length(matrix)
-    if count > 9 {
-        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "craftingMatrix has more than 9 items")
+/// The grid's 9 stacks.
+fn grid_of(vm: mut Vm, matrix: Ref, world: Ref) -> List<Stack?> ! Thrown {
+    try need(mut vm, matrix, "craftingMatrix must not be null")
+    if try vm.array_length(matrix) != 9 {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "craftingMatrix must be an array of length 9")
     }
+    try need(mut vm, world, "world must not be null")
     var out: List<Stack?> = []
-    for i in 0..count {
+    for i in 0..9 {
         let item = try vm.load_r(matrix, i)
         let s = if item == NULL { Stack() } else { try stack_of(vm, item) }
         out.push(if s.is_empty() { none } else { some(s) })
-    }
-    while out.len() < 9 {
-        out.push(none)
     }
     return out
 }
 
 //@ org/bukkit/Bukkit.getCraftingRecipe([Lorg/bukkit/inventory/ItemStack;Lorg/bukkit/World;)Lorg/bukkit/inventory/Recipe;
-pub fn get_crafting_recipe(vm: mut Vm, matrix: Ref, _world: Ref) -> Ref ! Thrown {
-    let grid = try grid_of(mut vm, matrix)
+pub fn get_crafting_recipe(vm: mut Vm, matrix: Ref, world: Ref) -> Ref ! Thrown {
+    let grid = try grid_of(mut vm, matrix, world)
     let made = vm.host.bags.match_grid(grid) else return NULL
     return try recipe_named(mut vm, made.recipe)
 }
 
-/// Takes one of each from the matrix, as crafting it does, and gives what it makes.
+/// What the matrix makes, which stays as it is.
 //@ org/bukkit/Bukkit.craftItem([Lorg/bukkit/inventory/ItemStack;Lorg/bukkit/World;)Lorg/bukkit/inventory/ItemStack;
-pub fn craft_item(vm: mut Vm, matrix: Ref, _world: Ref) -> Ref ! Thrown {
-    let grid = try grid_of(mut vm, matrix)
+pub fn craft_item(vm: mut Vm, matrix: Ref, world: Ref) -> Ref ! Thrown {
+    let grid = try grid_of(mut vm, matrix, world)
     let made = vm.host.bags.match_grid(grid) else return stack_ref(mut vm, Tag.End)
-    let (left, _) = after_craft(grid, made.left)
-    for i in 0..try vm.array_length(matrix) {
-        let item = try vm.load_r(matrix, i)
-        let now = left[usize.wrap(i)].copy()
-        if item != NULL {
-            try set_stack(mut vm, item, now ?? Stack())
-        } else if let s = now {
-            let put = stack_ref(mut vm, s.to_nbt() ?? Tag.End)
-            try vm.store_r(matrix, i, put)
-        }
-    }
     return stack_ref(mut vm, made.result.to_nbt() ?? Tag.End)
+}
+
+//@ org/bukkit/Bukkit.craftItem([Lorg/bukkit/inventory/ItemStack;Lorg/bukkit/World;Lorg/bukkit/entity/Player;)Lorg/bukkit/inventory/ItemStack;
+pub fn craft_item_for(vm: mut Vm, matrix: Ref, world: Ref, player: Ref) -> Ref ! Thrown {
+    try need(mut vm, player, "player cannot be null")
+    return try craft_item(mut vm, matrix, world)
 }
 
 /// The grid once it's crafted: one less of each, with what that leaves, and what has no room there.
@@ -272,17 +269,23 @@ fn after_craft(grid: List<Stack?>, left: Map<i32, Stack>) -> (List<Stack?>, List
     return (out, over)
 }
 
+//@ org/bukkit/Bukkit.craftItemResult([Lorg/bukkit/inventory/ItemStack;Lorg/bukkit/World;Lorg/bukkit/entity/Player;)Lorg/bukkit/inventory/ItemCraftResult;
+pub fn craft_item_result_for(vm: mut Vm, matrix: Ref, world: Ref, player: Ref) -> Ref ! Thrown {
+    try need(mut vm, player, "player cannot be null")
+    return try craft_item_result(mut vm, matrix, world)
+}
+
 //@ org/bukkit/Bukkit.craftItemResult([Lorg/bukkit/inventory/ItemStack;Lorg/bukkit/World;)Lorg/bukkit/inventory/ItemCraftResult;
-pub fn craft_item_result(vm: mut Vm, matrix: Ref, _world: Ref) -> Ref ! Thrown {
-    let grid = try grid_of(mut vm, matrix)
+pub fn craft_item_result(vm: mut Vm, matrix: Ref, world: Ref) -> Ref ! Thrown {
+    let grid = try grid_of(mut vm, matrix, world)
     let made = vm.host.bags.match_grid(grid)
     let (kept, over) = if let m = made { after_craft(grid, m.left) } else { (grid.copy(), []) }
-    let o = vm.new_object(ITEM_CRAFT_RESULT)
+    let o = vm.new_object(CRAFT_ITEM_CRAFT_RESULT)
     let item = stack_ref(mut vm, if let m = made { m.result.to_nbt() ?? Tag.End } else { Tag.End })
     vm.put_r(o, 0, item)
     var all: List<Ref> = []
     for s in kept {
-        all.push(if let there = s { stack_ref(mut vm, there.to_nbt() ?? Tag.End) } else { NULL })
+        all.push(stack_ref(mut vm, if let there = s { there.to_nbt() ?? Tag.End } else { Tag.End }))
     }
     let array = item_array(mut vm, all)
     vm.put_r(o, 1, array)
@@ -384,6 +387,16 @@ pub fn server_get_crafting_recipe(vm: mut Vm, _this: Ref, matrix: Ref, world: Re
 //@ org/bukkit/Server.craftItem([Lorg/bukkit/inventory/ItemStack;Lorg/bukkit/World;)Lorg/bukkit/inventory/ItemStack;
 pub fn server_craft_item(vm: mut Vm, _this: Ref, matrix: Ref, world: Ref) -> Ref ! Thrown {
     return try craft_item(mut vm, matrix, world)
+}
+
+//@ org/bukkit/Server.craftItem([Lorg/bukkit/inventory/ItemStack;Lorg/bukkit/World;Lorg/bukkit/entity/Player;)Lorg/bukkit/inventory/ItemStack;
+pub fn server_craft_item_for(vm: mut Vm, _this: Ref, matrix: Ref, world: Ref, player: Ref) -> Ref ! Thrown {
+    return try craft_item_for(mut vm, matrix, world, player)
+}
+
+//@ org/bukkit/Server.craftItemResult([Lorg/bukkit/inventory/ItemStack;Lorg/bukkit/World;Lorg/bukkit/entity/Player;)Lorg/bukkit/inventory/ItemCraftResult;
+pub fn server_craft_item_result_for(vm: mut Vm, _this: Ref, matrix: Ref, world: Ref, player: Ref) -> Ref ! Thrown {
+    return try craft_item_result_for(mut vm, matrix, world, player)
 }
 
 //@ org/bukkit/Server.craftItemResult([Lorg/bukkit/inventory/ItemStack;Lorg/bukkit/World;)Lorg/bukkit/inventory/ItemCraftResult;

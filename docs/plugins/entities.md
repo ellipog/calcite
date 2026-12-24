@@ -212,6 +212,7 @@ These are for players:
 | `respawn_point` | Sets where they respawn, or forgets it. | `pos`, `dimension`, `yaw`, `pitch` and `forced`. |
 | `sleep`, `wake` | Puts them to bed, or gets them up. `sleep` answers `slept`. | `pos`, and `forced` to sleep whatever the time. |
 | `sleep_ignored` | Lets the night pass without them. | `on`. |
+| `open_sign` | Opens the editor of a sign in their world, once the call is done. | `pos`, and `front`, 0 for the back. |
 | `camera` | Has a spectator look out of something. | `to`, or nothing for their own eyes. |
 | `stat` | Sets a statistic. | `kind`, `value` and `count`. |
 | `cooldown` | Sets how long an item can't be used. | `group` and `ticks`. |
@@ -236,6 +237,7 @@ And these only change what a player's client shows, until the server next sends 
 | --- | --- | --- |
 | `show_block`, `show_blocks` | Other blocks. | `pos` and `state`, or `blocks`, an int array of `x`, `y`, `z` and state for each. |
 | `show_tile` | Other data in a block entity. | `pos`, `type` and `data`. |
+| `show_sign` | The editor of a sign that doesn't have to be there. What they write comes back as `"sign_written"`. | `pos`, and `front`, 0 for the back. |
 | `show_crack` | A block being broken. | `pos`, `id`, a number for each block shown, and `stage`, 0 to 9. |
 | `show_level_event` | A level event. | `pos`, `event` and `data`, or `record`, the item of the disc whose song an event takes. |
 | `show_map` | What's on a map. | `map`, `scale`, `locked`, `icons`, each with `type`, `x`, `y`, `rotation` and maybe `name`, and `x`, `y`, `width`, `height` and `colors`, the part of the picture that changes. |

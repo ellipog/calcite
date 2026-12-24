@@ -2941,7 +2941,7 @@ A player is about to edit a sign, and their client to open its editor. Cancellin
 | `player` | [`handle:player`](README.md#handles) | no | The player. |
 | `pos` | `block_pos` | no | The sign. |
 | `front` | `bool` | no | Whether it's the front they'll write on. |
-| `cause` | `str` | no | Why: `place` for a sign they just placed, or `use` for one they clicked. |
+| `cause` | `str` | no | Why: `place` for a sign they just placed, `use` for one they clicked, or `plugin` for one a plugin opened. |
 
 ## deep_sleep
 
@@ -3129,7 +3129,7 @@ A mob, a player or another entity is about to do something, or has just begun. `
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
-| 201 | 1.21 | region | yes | `core` |
+| 220 | 1.21 | region | yes | `core` |
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
@@ -3149,7 +3149,7 @@ A mob is about to get about. `act` says how: `find_path`, `jump`, or a slime's `
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
-| 202 | 1.21 | region | yes | `core` |
+| 221 | 1.21 | region | yes | `core` |
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
@@ -3166,7 +3166,7 @@ One of a player's statistics went up in the last tick. Times and distances, whic
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
-| 203 | 1.21 | region | yes | `core` |
+| 222 | 1.21 | region | yes | `core` |
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
@@ -3182,7 +3182,7 @@ A piglin is about to throw what it gives in a barter. Cancelling makes it give n
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
-| 204 | 1.21 | region | yes | `core` |
+| 223 | 1.21 | region | yes | `core` |
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
@@ -3197,7 +3197,7 @@ A player is about to take what a trade gives in a merchant's menu. A shift-click
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
-| 205 | 1.21 | region | yes | `core` |
+| 224 | 1.21 | region | yes | `core` |
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
@@ -3213,7 +3213,7 @@ A player's spawn point is about to be set, by a bed, a respawn anchor or `/spawn
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
-| 206 | 1.21 | region | yes | `core` |
+| 225 | 1.21 | region | yes | `core` |
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
@@ -3233,7 +3233,7 @@ A boat or a minecart ran into an entity or a block in the last tick, or an entit
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
-| 207 | 1.21 | region | yes | `core` |
+| 226 | 1.21 | region | yes | `core` |
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
@@ -3250,7 +3250,7 @@ A mob or an armor stand moved or turned in the last tick. Cancelling puts it bac
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
-| 208 | 1.21 | region | yes | `core` |
+| 227 | 1.21 | region | yes | `core` |
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
@@ -3269,7 +3269,7 @@ A boat or a minecart had its tick, whether it moved or not. It fires in every ti
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
-| 209 | 1.21 | region | no | `core` |
+| 228 | 1.21 | region | no | `core` |
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
@@ -3282,7 +3282,7 @@ An entity came near enough for a player to see it, or went out of their sight. C
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
-| 210 | 1.21 | region | yes | `core` |
+| 229 | 1.21 | region | yes | `core` |
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
@@ -3296,7 +3296,7 @@ What a mob, an armor stand or a player holds or wears changed in the last tick, 
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
-| 211 | 1.21 | region | no | `core` |
+| 230 | 1.21 | region | no | `core` |
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
@@ -3310,7 +3310,7 @@ A player pressed or let go of a movement key. `player_state` still gives what th
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
-| 212 | 1.21 | region | no | `core` |
+| 231 | 1.21 | region | no | `core` |
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
@@ -3323,7 +3323,7 @@ A player clicked an entity the server doesn't have, such as one a plugin only se
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
-| 213 | 1.21 | region | no | `core` |
+| 232 | 1.21 | region | no | `core` |
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
@@ -3339,7 +3339,7 @@ A mob is about to die, unless a totem of undying saves it. Fired whether or not 
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
-| 214 | 1.21 | region | no | `core` |
+| 233 | 1.21 | region | no | `core` |
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
@@ -3384,6 +3384,22 @@ It's settled who a client is, by the session server, the authentication provider
 | `properties` | `list:nbt` | yes | What the session server says of them, a list of compounds with `name`, `value` and, if it's signed, `signature`. The skin is in the one named `textures`. |
 | `reason` | `text` | yes | Why it's turned away, if cancelled. |
 
+## sign_written
+
+A client sent what its player wrote in a sign's editor. This is fired before anything's checked, so there may be no sign there, as with one only their client was shown. If it's cancelled nothing more comes of it, and `sign_change` isn't fired.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 242 | 1.21 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player. |
+| `world` | [`handle:world`](README.md#handles) | no | The world they're in. |
+| `pos` | `block_pos` | no | Where the sign is, as their client says. |
+| `front` | `bool` | no | Whether it's the sign's front. |
+| `lines` | `nbt` | no | `lines`, the four lines from the top, each a text component as NBT. |
+
 ## brew_mix
 
 Asks about a stack in a brewing stand, for a mix `brew_mix_add` got with `calcite:asks`. An answer is good for that kind of stack in that stand for a second.
@@ -3400,3 +3416,17 @@ Asks about a stack in a brewing stand, for a mix `brew_mix_add` got with `calcit
 | `ingredient` | `bool` | no | Whether it's in the ingredient's slot, and not in one for bottles. |
 | `item` | `item` | no | The stack. |
 | `takes` | `bool` | yes | Whether the mix takes it, which is false to begin with. |
+
+## custom_click
+
+A client in play clicked a text or a dialog's button whose click is of the type `custom`. The client sends the ID and the data itself, so neither proves what the player was shown. Clicks in virtual dialogs aren't told, and neither are those a client sends while it's being configured, before the player joins.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 310 | 1.21 | region | no | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player. |
+| `id` | `str` | no | The click's ID. |
+| `payload` | `nbt` | no | What the click carries, a tag of any type. A dialog's inputs come as a compound. Optional. |

@@ -1,0 +1,601 @@
+module jrt.dialog_data
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.boxes.{bool_value, float_value, int_value}
+import jrt.chat.{Click}
+import jrt.classes.{ACTION_BUTTON_IMPL, BOOLEAN_DIALOG_INPUT_IMPL, COMMAND_TEMPLATE_ACTION_IMPL, CONFIRMATION_TYPE_IMPL, CUSTOM_CLICK_ACTION_IMPL, DIALOG_BASE_DIALOG_AFTER_ACTION, DIALOG_BASE_IMPL, DIALOG_LIST_TYPE_IMPL, ILLEGAL_STATE_EXCEPTION, ITEM_DIALOG_BODY_IMPL, MULTI_ACTION_TYPE_IMPL, NOTICE_TYPE_IMPL, NULL_POINTER_EXCEPTION, NUMBER_RANGE_DIALOG_INPUT_IMPL, PLAIN_MESSAGE_BODY_IMPL, RUNTIME_EXCEPTION, SERVER_LINKS_TYPE_IMPL, SINGLE_OPTION_DIALOG_INPUT_IMPL, SINGLE_OPTION_DIALOG_INPUT_IMPL_SINGLE_OPTION_ENTRY_IMPL, TEXT_DIALOG_INPUT_IMPL, TEXT_DIALOG_INPUT_IMPL_MULTILINE_OPTIONS_IMPL, VALUE_SET}
+import jrt.component.{new_click, new_key, style_of}
+import jrt.dialog_parts.{new_part, static_action}
+import jrt.dialog_refs.{DIALOGS, dialog_of, dialog_tag, shown_tag}
+import jrt.enums_bukkit.{constant_name, find_constant}
+import jrt.game.{component, elements, json_of}
+import jrt.items.{most_of}
+import jrt.lists.{fixed_list}
+import jrt.object.{box_bool, box_float, box_int, text_of}
+import jrt.registry_data.{is_there}
+import jrt.registry_keys.{ids_in, set_tag, tag_set, value_set}
+import jrt.registries.{registry_key_ref}
+import jrt.slots.{new_item, stack_of}
+import jrt.stack.{Stack, whole as whole_id}
+import jrt.text_tags.{json_tag, tag_json}
+import jrt.vm.{Vm}
+
+import std.nbt.{Tag, parse_snbt}
+
+// A dialog as Minecraft's data has it, from the parts in `jrt.dialog_parts` and back. What's as it usually is
+// isn't written, as a running Paper 26.4.1 does.
+
+type Fields = LinkedMap<String, Tag>
+
+const BUTTON_WIDTH: i32 = 150
+const INPUT_WIDTH: i32 = 200
+const ITEM_SIZE: i32 = 16
+
+// Paper throws one without a message for whatever has to be there.
+fn need_part(vm: mut Vm, part: Ref) ! Thrown {
+    if part == NULL {
+        fail vm.raise_plain(NULL_POINTER_EXCEPTION)
+    }
+}
+
+fn text_tag(vm: mut Vm, text: Ref) -> Tag ! Thrown {
+    try need_part(mut vm, text)
+    return json_tag((try json_of(vm, text)) ?? "\"\"")
+}
+
+fn string_tag(vm: mut Vm, text: Ref) -> Tag ! Thrown {
+    try need_part(mut vm, text)
+    return Tag.String(try vm.text(text))
+}
+
+// A text, a string and what's in a list that a part has in this place.
+fn text_at(vm: mut Vm, part: Ref, at: usize) -> Tag ! Thrown {
+    let one = vm.peek_r(part, at)
+    return try text_tag(mut vm, one)
+}
+
+fn string_at(vm: mut Vm, part: Ref, at: usize) -> Tag ! Thrown {
+    let one = vm.peek_r(part, at)
+    return try string_tag(mut vm, one)
+}
+
+fn all_at(vm: mut Vm, part: Ref, at: usize) -> List<Ref> ! Thrown {
+    let one = vm.peek_r(part, at)
+    return try elements(mut vm, one)
+}
+
+fn put_flag(vm: Vm, m: mut Fields, name: str, part: Ref, usual: bool) ! Thrown {
+    let on = try bool_value(vm, part)
+    if on != usual {
+        m.insert(String(name), Tag.Byte(if on { 1 } else { 0 }))
+    }
+}
+
+fn put_whole(vm: Vm, m: mut Fields, name: str, part: Ref, usual: i32) ! Thrown {
+    let n = try int_value(vm, part)
+    if n != usual {
+        m.insert(String(name), Tag.Int(n))
+    }
+}
+
+fn put_words(vm: mut Vm, m: mut Fields, name: str, part: Ref, usual: str) ! Thrown {
+    let tag = try string_tag(mut vm, part)
+    if tag != Tag.String(String(usual)) {
+        m.insert(String(name), tag)
+    }
+}
+
+fn typed(kind: String) -> Fields {
+    var m = Fields()
+    m.insert("type", Tag.String("minecraft:{kind}"))
+    return m
+}
+
+/// What Minecraft has in its data for a base and a type.
+pub fn data_of(vm: mut Vm, base: Ref, kind: Ref) -> Tag ! Thrown {
+    var m = try kind_fields(mut vm, kind)
+    m.insert("title", try text_at(mut vm, base, 0))
+    let external = vm.peek_r(base, 1)
+    if external != NULL {
+        m.insert("external_title", try text_tag(mut vm, external))
+    }
+    try put_flag(vm, mut m, "can_close_with_escape", vm.peek_r(base, 2), true)
+    try put_flag(vm, mut m, "pause", vm.peek_r(base, 3), true)
+    let after = vm.peek_r(base, 4)
+    try need_part(mut vm, after)
+    let then = (try constant_name(vm, after)).to_lower_root()
+    if then != "close" {
+        m.insert("after_action", Tag.String(then))
+    }
+    var bodies: List<Tag> = []
+    for one in try all_at(mut vm, base, 5) {
+        bodies.push(try body_tag(mut vm, one))
+    }
+    if not bodies.is_empty() {
+        m.insert("body", if bodies.len() == 1 { bodies[0].copy() } else { Tag.List(bodies) })
+    }
+    var inputs: List<Tag> = []
+    for one in try all_at(mut vm, base, 6) {
+        inputs.push(try input_tag(mut vm, one))
+    }
+    if not inputs.is_empty() {
+        m.insert("inputs", Tag.List(inputs))
+    }
+    return Tag.Compound(m)
+}
+
+fn put_button(vm: mut Vm, m: mut Fields, name: str, part: Ref) ! Thrown {
+    m.insert(String(name), try button_tag(mut vm, part))
+}
+
+// From this place on: the button that leaves a dialog, if it has one, how many buttons there are across, and how
+// wide each is, which one with buttons of its own doesn't say.
+fn put_layout(vm: mut Vm, m: mut Fields, kind: Ref, at: usize) ! Thrown {
+    let exit = vm.peek_r(kind, at)
+    if exit != NULL {
+        try put_button(mut vm, mut m, "exit_action", exit)
+    }
+    try put_whole(vm, mut m, "columns", vm.peek_r(kind, at + 1), 2)
+    if vm.class_at(kind) != MULTI_ACTION_TYPE_IMPL {
+        try put_whole(vm, mut m, "button_width", vm.peek_r(kind, at + 2), BUTTON_WIDTH)
+    }
+}
+
+fn kind_fields(vm: mut Vm, kind: Ref) -> Fields ! Thrown {
+    let class = vm.class_at(kind)
+    let first = vm.peek_r(kind, 0)
+    if class == NOTICE_TYPE_IMPL {
+        var m = typed("notice")
+        let button = try button_tag(mut vm, first)
+        if button != ok_button() {
+            m.insert("action", button)
+        }
+        return m
+    }
+    if class == CONFIRMATION_TYPE_IMPL {
+        var m = typed("confirmation")
+        let no = vm.peek_r(kind, 1)
+        try put_button(mut vm, mut m, "yes", first)
+        try put_button(mut vm, mut m, "no", no)
+        return m
+    }
+    if class == MULTI_ACTION_TYPE_IMPL {
+        var m = typed("multi_action")
+        var actions: List<Tag> = []
+        for one in try elements(mut vm, first) {
+            actions.push(try button_tag(mut vm, one))
+        }
+        m.insert("actions", Tag.List(actions))
+        try put_layout(mut vm, mut m, kind, 1)
+        return m
+    }
+    if class == SERVER_LINKS_TYPE_IMPL {
+        var m = typed("server_links")
+        try put_layout(mut vm, mut m, kind, 0)
+        return m
+    }
+    var m = typed("dialog_list")
+    m.insert("dialogs", try dialogs_tag(mut vm, first))
+    try put_layout(mut vm, mut m, kind, 1)
+    return m
+}
+
+// Dialogs by their IDs or by their tag's, or each as it is.
+fn dialogs_tag(vm: mut Vm, dialogs: Ref) -> Tag ! Thrown {
+    try need_part(mut vm, dialogs)
+    if vm.class_at(dialogs) != VALUE_SET {
+        let tag = try set_tag(mut vm, dialogs)
+        if not (tag.as_str() ?? "").starts_with("#") {
+            for id in try ids_in(mut vm, dialogs) {
+                if not is_there(mut vm, "dialog", DIALOGS, id) {
+                    fail vm.raise(ILLEGAL_STATE_EXCEPTION, "Missing element ResourceKey[minecraft:dialog / {id}]")
+                }
+            }
+        }
+        return tag
+    }
+    var all: List<Tag> = []
+    for one in try all_at(mut vm, dialogs, 1) {
+        all.push(try dialog_tag(vm, one))
+    }
+    return if all.len() == 1 { all[0].copy() } else { Tag.List(all) }
+}
+
+// The button a notice has that wasn't given one.
+fn ok_button() -> Tag {
+    var label = Fields()
+    label.insert("translate", Tag.String("gui.ok"))
+    var m = Fields()
+    m.insert("label", Tag.Compound(label))
+    return Tag.Compound(m)
+}
+
+fn button_tag(vm: mut Vm, button: Ref) -> Tag ! Thrown {
+    try need_part(mut vm, button)
+    var m = Fields()
+    m.insert("label", try text_at(mut vm, button, 0))
+    let tooltip = vm.peek_r(button, 1)
+    if tooltip != NULL {
+        m.insert("tooltip", try text_tag(mut vm, tooltip))
+    }
+    try put_whole(vm, mut m, "width", vm.peek_r(button, 2), BUTTON_WIDTH)
+    let action = vm.peek_r(button, 3)
+    if action != NULL {
+        m.insert("action", try action_tag(mut vm, action))
+    }
+    return Tag.Compound(m)
+}
+
+fn action_tag(vm: mut Vm, action: Ref) -> Tag ! Thrown {
+    let class = vm.class_at(action)
+    let first = vm.peek_r(action, 0)
+    if class == COMMAND_TEMPLATE_ACTION_IMPL {
+        var m = typed("dynamic/run_command")
+        m.insert("template", try string_tag(mut vm, first))
+        return Tag.Compound(m)
+    }
+    if class == CUSTOM_CLICK_ACTION_IMPL {
+        try need_part(mut vm, first)
+        var m = typed("dynamic/custom")
+        m.insert("id", Tag.String(try text_of(mut vm, first)))
+        let additions = vm.peek_r(action, 1)
+        if additions != NULL {
+            let text = try (vm.hooks.tag_text)(mut vm, additions)
+            let snbt = try vm.text(text)
+            m.insert("additions", try tag_in(mut vm, snbt))
+        }
+        return Tag.Compound(m)
+    }
+    let click = (try style_of(vm, first)).click else return Tag.End
+    return try click_tag(mut vm, click)
+}
+
+fn tag_in(vm: mut Vm, snbt: String) -> Tag ! Thrown {
+    return match parse_snbt(snbt) {
+        ok(tag) => tag,
+        err(why) => fail vm.raise(RUNTIME_EXCEPTION, "Failed to encode input: {snbt}; {why}"),
+    }
+}
+
+// What a click does, as a button has it.
+fn click_tag(vm: mut Vm, click: Click) -> Tag ! Thrown {
+    var m = typed(click.action)
+    match click.action {
+        "open_url" => {
+            let is_whole = click.value.starts_with("http://") or click.value.starts_with("https://")
+            m.insert("url", Tag.String(if is_whole { click.value.copy() } else { "https://{click.value}" }))
+        },
+        "run_command" | "suggest_command" => {
+            m.insert("command", Tag.String(click.value.copy()))
+        },
+        "change_page" => {
+            m.insert("page", Tag.Int(i32.parse(click.value) ?? 1))
+        },
+        "custom" => {
+            m.insert("id", Tag.String(click.value.copy()))
+            if let payload = click.payload {
+                m.insert("payload", try tag_in(mut vm, payload))
+            }
+        },
+        "show_dialog" => {
+            m.insert("dialog", shown_tag(click))
+        },
+        _ => {
+            m.insert("value", Tag.String(click.value.copy()))
+        },
+    }
+    return Tag.Compound(m)
+}
+
+fn body_tag(vm: mut Vm, body: Ref) -> Tag ! Thrown {
+    let first = vm.peek_r(body, 0)
+    if vm.class_at(body) == PLAIN_MESSAGE_BODY_IMPL {
+        var m = try message_fields(mut vm, body)
+        m.insert("type", Tag.String("minecraft:plain_message"))
+        return Tag.Compound(m)
+    }
+    var m = typed("item")
+    let stack = try stack_of(vm, first)
+    let most = most_of(mut vm, stack)
+    let count = stack.count
+    let nbt = stack.to_nbt() else fail vm.raise(ILLEGAL_STATE_EXCEPTION, "Stack must be non-empty")
+    if count > most {
+        fail vm.raise(ILLEGAL_STATE_EXCEPTION, "Item stack with stack size of {count} was larger than maximum: {most}")
+    }
+    m.insert("item", nbt)
+    let description = vm.peek_r(body, 1)
+    if description != NULL {
+        m.insert("description", Tag.Compound(try message_fields(mut vm, description)))
+    }
+    try put_flag(vm, mut m, "show_decorations", vm.peek_r(body, 2), true)
+    try put_flag(vm, mut m, "show_tooltip", vm.peek_r(body, 3), true)
+    try put_whole(vm, mut m, "width", vm.peek_r(body, 4), ITEM_SIZE)
+    try put_whole(vm, mut m, "height", vm.peek_r(body, 5), ITEM_SIZE)
+    return Tag.Compound(m)
+}
+
+fn message_fields(vm: mut Vm, message: Ref) -> Fields ! Thrown {
+    var m = Fields()
+    m.insert("contents", try text_at(mut vm, message, 0))
+    try put_whole(vm, mut m, "width", vm.peek_r(message, 1), INPUT_WIDTH)
+    return m
+}
+
+fn input_tag(vm: mut Vm, control: Ref) -> Tag ! Thrown {
+    let class = vm.class_at(control)
+    let has: List<Ref> = [vm.peek_r(control, 1), vm.peek_r(control, 2), vm.peek_r(control, 3), vm.peek_r(control, 4)]
+    var m = Fields()
+    if class == BOOLEAN_DIALOG_INPUT_IMPL {
+        m = typed("boolean")
+        m.insert("label", try text_tag(mut vm, has[0]))
+        try put_flag(vm, mut m, "initial", has[1], false)
+        try put_words(mut vm, mut m, "on_true", has[2], "true")
+        try put_words(mut vm, mut m, "on_false", has[3], "false")
+    } else if class == NUMBER_RANGE_DIALOG_INPUT_IMPL {
+        m = typed("number_range")
+        try put_whole(vm, mut m, "width", has[0], INPUT_WIDTH)
+        m.insert("label", try text_tag(mut vm, has[1]))
+        try put_words(mut vm, mut m, "label_format", has[2], "options.generic_value")
+        m.insert("start", Tag.Float(try float_value(vm, has[3])))
+        m.insert("end", Tag.Float(try float_value(vm, vm.peek_r(control, 5))))
+        for (at, name) in ["initial", "step"].enumerate() {
+            let one = vm.peek_r(control, 6 + at)
+            if one != NULL {
+                m.insert(String(name), Tag.Float(try float_value(vm, one)))
+            }
+        }
+    } else if class == SINGLE_OPTION_DIALOG_INPUT_IMPL {
+        m = typed("single_option")
+        try put_whole(vm, mut m, "width", has[0], INPUT_WIDTH)
+        var options: List<Tag> = []
+        for one in try elements(mut vm, has[1]) {
+            options.push(try option_tag(mut vm, one))
+        }
+        m.insert("options", Tag.List(options))
+        m.insert("label", try text_tag(mut vm, has[2]))
+        try put_flag(vm, mut m, "label_visible", has[3], true)
+    } else {
+        m = typed("text")
+        try put_whole(vm, mut m, "width", has[0], INPUT_WIDTH)
+        m.insert("label", try text_tag(mut vm, has[1]))
+        try put_flag(vm, mut m, "label_visible", has[2], true)
+        try put_words(mut vm, mut m, "initial", has[3], "")
+        try put_whole(vm, mut m, "max_length", vm.peek_r(control, 5), 32)
+        let lines = vm.peek_r(control, 6)
+        if lines != NULL {
+            var many = Fields()
+            for (at, name) in ["max_lines", "height"].enumerate() {
+                let one = vm.peek_r(lines, at)
+                if one != NULL {
+                    many.insert(String(name), Tag.Int(try int_value(vm, one)))
+                }
+            }
+            m.insert("multiline", Tag.Compound(many))
+        }
+    }
+    m.insert("key", try string_at(mut vm, control, 0))
+    return Tag.Compound(m)
+}
+
+fn option_tag(vm: mut Vm, option: Ref) -> Tag ! Thrown {
+    var m = Fields()
+    m.insert("id", try string_at(mut vm, option, 0))
+    let display = vm.peek_r(option, 1)
+    if display != NULL {
+        m.insert("display", try text_tag(mut vm, display))
+    }
+    try put_flag(vm, mut m, "initial", vm.peek_r(option, 2), false)
+    return Tag.Compound(m)
+}
+
+// The other way, for a plugin that starts from a dialog of the server's.
+
+fn text_from(vm: mut Vm, t: Tag, name: str) -> Ref {
+    let one = t.get(name) else return NULL
+    return component(mut vm, tag_json(one))
+}
+
+fn words_from(vm: mut Vm, t: Tag, name: str, usual: str) -> Ref {
+    let word = if let one = t.get(name) { one.as_str() ?? String(usual) } else { String(usual) }
+    return vm.new_text(word)
+}
+
+fn flag_from(vm: mut Vm, t: Tag, name: str, usual: bool) -> Ref {
+    let on = if let one = t.get(name) { (one.as_int() ?? 0) != 0 } else { usual }
+    return box_bool(mut vm, on)
+}
+
+fn whole_from(vm: mut Vm, t: Tag, name: str, usual: i32) -> Ref {
+    let n = if let one = t.get(name) { i32.wrap(one.as_int() ?? i64(usual)) } else { usual }
+    return box_int(mut vm, n)
+}
+
+// The number there, or null.
+fn decimal_from(vm: mut Vm, t: Tag, name: str) -> Ref {
+    let one = t.get(name) else return NULL
+    let n = one.as_float() else return NULL
+    return box_float(mut vm, f32.nearest(n))
+}
+
+// One thing, or a list of them.
+fn each_of(t: Tag, name: str) -> List<Tag> {
+    let one = t.get(name) else return []
+    return if let List(all) = one { all.copy() } else { [one.copy()] }
+}
+
+fn kind_of(t: Tag) -> String {
+    let one = t.get("type") else return ""
+    return (one.as_str() ?? "").trim_prefix("minecraft:").copy()
+}
+
+/// The base of a dialog in Minecraft's data.
+pub fn base_from(vm: mut Vm, t: Tag) -> Ref ! Thrown {
+    let title = text_from(mut vm, t, "title")
+    let external = text_from(mut vm, t, "external_title")
+    let closes = flag_from(mut vm, t, "can_close_with_escape", true)
+    let pauses = flag_from(mut vm, t, "pause", true)
+    let then = if let one = t.get("after_action") { one.as_str() ?? "close" } else { "close" }
+    let after = find_constant(mut vm, DIALOG_BASE_DIALOG_AFTER_ACTION, then.to_upper_root())
+    var bodies: List<Ref> = []
+    for one in each_of(t, "body") {
+        bodies.push(try body_from(mut vm, one))
+    }
+    var inputs: List<Ref> = []
+    for one in each_of(t, "inputs") {
+        inputs.push(try input_from(mut vm, one))
+    }
+    let body = try fixed_list(mut vm, bodies)
+    let controls = try fixed_list(mut vm, inputs)
+    return new_part(mut vm, DIALOG_BASE_IMPL, [title, external, closes, pauses, after, body, controls])
+}
+
+/// What kind of dialog it is.
+pub fn kind_from(vm: mut Vm, t: Tag) -> Ref ! Thrown {
+    let columns = whole_from(mut vm, t, "columns", 2)
+    let width = whole_from(mut vm, t, "button_width", BUTTON_WIDTH)
+    let exit = try button_from(mut vm, t.get("exit_action"))
+    match kind_of(t) {
+        "notice" => {
+            let button = try button_from(mut vm, some(t.get("action") ?? ok_button()))
+            return new_part(mut vm, NOTICE_TYPE_IMPL, [button])
+        },
+        "confirmation" => {
+            let yes = try button_from(mut vm, t.get("yes"))
+            let no = try button_from(mut vm, t.get("no"))
+            return new_part(mut vm, CONFIRMATION_TYPE_IMPL, [yes, no])
+        },
+        "multi_action" => {
+            var actions: List<Ref> = []
+            for one in each_of(t, "actions") {
+                actions.push(try button_from(mut vm, some(one.copy())))
+            }
+            let all = try fixed_list(mut vm, actions)
+            return new_part(mut vm, MULTI_ACTION_TYPE_IMPL, [all, exit, columns])
+        },
+        "server_links" => return new_part(mut vm, SERVER_LINKS_TYPE_IMPL, [exit, columns, width]),
+        _ => {
+            let dialogs = try dialogs_from(mut vm, t)
+            return new_part(mut vm, DIALOG_LIST_TYPE_IMPL, [dialogs, exit, columns, width])
+        },
+    }
+}
+
+fn dialogs_from(vm: mut Vm, t: Tag) -> Ref ! Thrown {
+    let all = each_of(t, "dialogs")
+    if all.all(|one| one.as_str() != none) {
+        return try tag_set(mut vm, "dialog", if all.len() == 1 { all[0].copy() } else { Tag.List(all) })
+    }
+    var dialogs: List<Ref> = []
+    for one in all {
+        dialogs.push(dialog_of(mut vm, one))
+    }
+    let list = try fixed_list(mut vm, dialogs)
+    let registry = registry_key_ref(mut vm, "dialog")
+    return try value_set(mut vm, registry, list)
+}
+
+fn button_from(vm: mut Vm, given: Tag?) -> Ref ! Thrown {
+    let t = given else return NULL
+    let label = text_from(mut vm, t, "label")
+    let tooltip = text_from(mut vm, t, "tooltip")
+    let width = whole_from(mut vm, t, "width", BUTTON_WIDTH)
+    let action = if let one = t.get("action") { try action_from(mut vm, one) } else { NULL }
+    return new_part(mut vm, ACTION_BUTTON_IMPL, [label, tooltip, width, action])
+}
+
+fn action_from(vm: mut Vm, t: Tag) -> Ref ! Thrown {
+    let kind = kind_of(t)
+    if kind == "dynamic/run_command" {
+        let template = words_from(mut vm, t, "template", "")
+        return new_part(mut vm, COMMAND_TEMPLATE_ACTION_IMPL, [template])
+    }
+    let held = t.get("id") ?? t.get("url") ?? t.get("command") ?? t.get("page") ?? t.get("value") ?? Tag.End
+    if kind == "dynamic/custom" {
+        let id = try new_key(mut vm, whole_id(held.as_str() ?? ""))
+        var additions = NULL
+        if let one = t.get("additions") {
+            let text = vm.new_text("{one}")
+            additions = try (vm.hooks.tag_of_text)(mut vm, text)
+        }
+        return new_part(mut vm, CUSTOM_CLICK_ACTION_IMPL, [id, additions])
+    }
+    var click = Click { action: kind.copy(), value: held.as_str() ?? "{held.as_int() ?? 0}" }
+    if kind == "custom" {
+        click.payload = if let one = t.get("payload") { some("{one}") } else { none }
+    } else if kind == "show_dialog" {
+        let dialog = t.get("dialog") ?? Tag.End
+        click.value = tag_json(dialog) ?? "\{\}"
+        click.payload = some("{dialog}")
+    }
+    let event = new_click(mut vm, click)
+    return try static_action(mut vm, event)
+}
+
+fn message_from(vm: mut Vm, t: Tag) -> Ref {
+    let contents = text_from(mut vm, t, "contents")
+    let width = whole_from(mut vm, t, "width", INPUT_WIDTH)
+    return new_part(mut vm, PLAIN_MESSAGE_BODY_IMPL, [contents, width])
+}
+
+fn body_from(vm: mut Vm, t: Tag) -> Ref ! Thrown {
+    if kind_of(t) != "item" {
+        return message_from(mut vm, t)
+    }
+    let item = new_item(mut vm, Stack.from_nbt(t.get("item") ?? Tag.End))
+    let description = if let one = t.get("description") { message_from(mut vm, one) } else { NULL }
+    let decorations = flag_from(mut vm, t, "show_decorations", true)
+    let tooltip = flag_from(mut vm, t, "show_tooltip", true)
+    let width = whole_from(mut vm, t, "width", ITEM_SIZE)
+    let height = whole_from(mut vm, t, "height", ITEM_SIZE)
+    return new_part(mut vm, ITEM_DIALOG_BODY_IMPL, [item, description, decorations, tooltip, width, height])
+}
+
+fn input_from(vm: mut Vm, t: Tag) -> Ref ! Thrown {
+    let key = words_from(mut vm, t, "key", "")
+    let label = text_from(mut vm, t, "label")
+    let width = whole_from(mut vm, t, "width", INPUT_WIDTH)
+    let is_shown = flag_from(mut vm, t, "label_visible", true)
+    match kind_of(t) {
+        "boolean" => {
+            let initial = flag_from(mut vm, t, "initial", false)
+            let on = words_from(mut vm, t, "on_true", "true")
+            let off = words_from(mut vm, t, "on_false", "false")
+            return new_part(mut vm, BOOLEAN_DIALOG_INPUT_IMPL, [key, label, initial, on, off])
+        },
+        "number_range" => {
+            let format = words_from(mut vm, t, "label_format", "options.generic_value")
+            let start = decimal_from(mut vm, t, "start")
+            let end = decimal_from(mut vm, t, "end")
+            let initial = decimal_from(mut vm, t, "initial")
+            let step = decimal_from(mut vm, t, "step")
+            return new_part(mut vm, NUMBER_RANGE_DIALOG_INPUT_IMPL, [key, width, label, format, start, end, initial, step])
+        },
+        "single_option" => {
+            var options: List<Ref> = []
+            for one in each_of(t, "options") {
+                options.push(option_from(mut vm, one))
+            }
+            let all = try fixed_list(mut vm, options)
+            return new_part(mut vm, SINGLE_OPTION_DIALOG_INPUT_IMPL, [key, width, all, label, is_shown])
+        },
+        _ => {
+            let initial = words_from(mut vm, t, "initial", "")
+            let most = whole_from(mut vm, t, "max_length", 32)
+            var lines = NULL
+            if let many = t.get("multiline") {
+                let count = if many.get("max_lines") == none { NULL } else { whole_from(mut vm, many, "max_lines", 1) }
+                let height = if many.get("height") == none { NULL } else { whole_from(mut vm, many, "height", 1) }
+                lines = new_part(mut vm, TEXT_DIALOG_INPUT_IMPL_MULTILINE_OPTIONS_IMPL, [count, height])
+            }
+            return new_part(mut vm, TEXT_DIALOG_INPUT_IMPL, [key, width, label, is_shown, initial, most, lines])
+        },
+    }
+}
+
+// An option can be its ID alone.
+fn option_from(vm: mut Vm, t: Tag) -> Ref {
+    let id = if let alone = t.as_str() { vm.new_text(alone) } else { words_from(mut vm, t, "id", "") }
+    let display = text_from(mut vm, t, "display")
+    let initial = flag_from(mut vm, t, "initial", false)
+    return new_part(mut vm, SINGLE_OPTION_DIALOG_INPUT_IMPL_SINGLE_OPTION_ENTRY_IMPL, [id, display, initial])
+}
