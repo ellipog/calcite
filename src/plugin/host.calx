@@ -2402,7 +2402,10 @@ pub struct CoreState {
     targets: List<u8> = List<u8>()
     kept: List<u8> = List<u8>()
     kept_set: bool = false
+    // Why the last call that failed did, where it said so itself, else its function and status, which
+    // are put in words only for a plugin that asks: some calls fail often.
     error: List<u8> = List<u8>()
+    failed: (u32, i32)? = none
     // Whether the call under way said why it failed itself.
     said: bool = false
     storage_failure: String? = none
@@ -2529,6 +2532,7 @@ impl CoreState {
             self.kept_set = false
         }
         if not self.error.is_empty() { self.error.clear() }
+        self.failed = none
         self.storage_failure = none
         self.log_bytes = 0
         self.log_lines = 0
@@ -2560,6 +2564,13 @@ impl CoreState {
             self.kept_set = false
         }
         if self.load_states != none { self.load_states = none }
+    }
+
+    // Why the last call that failed did, in words, empty if none has.
+    fn last_error(self) -> String {
+        let (id, status) = self.failed else return String.from_utf8(self.error.copy()) ?? String()
+        let name = if let info = fn_info(id) { info.name } else { "unknown" }
+        return "{name}: {status_name(status)}"
     }
 
     fn reserve(mut self, bytes: usize) -> bool {
@@ -9626,11 +9637,22 @@ impl HostV1 for CoreHost {
     fn last_error(mut self, ctx: CtxToken, out: mut String) -> i32 {
         _ = ctx
         let s = unsafe { state_at(self.state) }
-        out.push_str(String.from_utf8(s.value.error.copy()) ?? String())
+        out.push_str(s.value.last_error())
         unsafe {
             _ = s.into_ptr()
         }
         return STATUS_OK
+    }
+
+    fn call_failed(mut self, id: u32, status: i32) {
+        // A token that's no longer the invocation's says nothing of the one there is.
+        if status == STATUS_STALE_CONTEXT { return }
+        var s = unsafe { state_at(self.state) }
+        s.value.failed = if s.value.said { none } else { some((id, status)) }
+        s.value.said = false
+        unsafe {
+            _ = s.into_ptr()
+        }
     }
 
     fn log(mut self, ctx: CtxToken, level: u32, message: String) -> i32 {
@@ -9845,19 +9867,7 @@ impl NativeCtx {
         } else {
             dispatch(mut self.host, mut self.mem, id, ctx, args)
         }
-        if status < 0 and status != STATUS_STALE_CONTEXT {
-            let name = if let info = fn_info(id) { info.name } else { "unknown" }
-            let message = "{name}: {status_name(status)}"
-            var s = unsafe { state_at(self.state) }
-            if not s.value.said {
-                s.value.error.clear()
-                s.value.error.extend(message.to_bytes())
-            }
-            s.value.said = false
-            unsafe {
-                _ = s.into_ptr()
-            }
-        }
+        if status < 0 { self.host.call_failed(id, status) }
         return status
     }
 }
@@ -10080,7 +10090,7 @@ impl HostBox {
         self.state.value.logs.clear()
         if self.state.value.reached { return none }
         return some(AheadRun {
-            status: status, out: self.state.value.out.copy(), error: self.state.value.error.copy(), logs: logs,
+            status: status, out: self.state.value.out.copy(), error: self.state.value.last_error().to_bytes(), logs: logs,
             log_bytes: self.state.value.log_bytes, log_lines: self.state.value.log_lines, ns: ns,
         })
     }
@@ -10090,6 +10100,7 @@ impl HostBox {
     pub fn put_ahead(mut self, run: AheadRun) {
         self.state.value.out = run.out.copy()
         self.state.value.error = run.error.copy()
+        self.state.value.failed = none
         self.state.value.logs.extend(run.logs)
         self.state.value.log_bytes = run.log_bytes
         self.state.value.log_lines = run.log_lines
