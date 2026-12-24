@@ -349,7 +349,7 @@ import world.brain.{BrainTable, MEMORY_ATTACK_TARGET, MEMORY_BREEZE_JUMP_TARGET,
 import world.collision.{Aabb, CollisionBlocks, CollisionStates, EntityCollision, counted_ground, eyes_at, scaled_eye_height, scaled_pose_size}
 import world.push_ups.{lift_by, shape_bounds}
 import world.entities.{AreaEffect, FallShare, AreaPlayer, AreaTargets, NearTnt, Blasted, Blow, BOATS, PROPS, worn_masks, GhastSync, body_looted, snapshot_looted, stand_asked, CARTS, HANGING, Hit, Impact, Redirect, Related, Entities, EntityMail, ShooterEffect, RideEvent, forced_turn, FreeChicken, Picking, NO_CONTROLS, PearlOwner, PortalDue, Reached, RiderTaken, MobAttack, Stabber, Steered, ThrownPicked, Unseat, mob_asked, tag_change}
-import world.body.{BLOCKS_SOURCE, Body, BodyFacts, EntitySound, HORSE_TYPES, HOSTILE_SOURCE, NEUTRAL_SOURCE, PLAYERS_SOURCE, TAMABLE_TYPES, among, across_enough, angles_set, bool_or, death_loot_table_problem, entity_base_problems, FieldErrors, insecure_uuid, int_or, living_base_problems, load_problems, loaded_angles, loaded_motion, player_problems, uuid_problem, on_pos_of, push_between, rotated_delta, short_or, splash_draws, stood_on_at, support_of}
+import world.body.{BLOCKS_SOURCE, Body, BodyFacts, EntitySound, HORSE_TYPES, HOSTILE_SOURCE, NEUTRAL_SOURCE, PLAYERS_SOURCE, TAMABLE_TYPES, UNSEEN, among, across_enough, angles_set, bool_or, death_loot_table_problem, entity_base_problems, FieldErrors, insecure_uuid, int_or, living_base_problems, load_problems, loaded_angles, loaded_motion, player_problems, uuid_problem, on_pos_of, push_between, rotated_delta, saved_unseen, short_or, splash_draws, stood_on_at, support_of}
 import world.uuids.{uuid_of, uuid_tag}
 import world.conduit.{conduit_ambient}
 import world.potent_sulfur.{SULFUR_LAUNCH, geyser_state_passable}
@@ -10407,6 +10407,34 @@ fn player_worn(con: Connection) -> Worn {
 // What a plugin may change of a player's data that's kept as they were saved with it (CAL-2835).
 const PLAYER_KEPT: [str; 6] = ["CustomName", "CustomNameVisible", "Glowing", "HasVisualFire", "Tags", "data"]
 
+// What the player `con`'s file had, for something that's kept in it to be changed, or what a file has for certain
+// where they have none yet.
+fn kept_file(con: Connection) -> JavaHashMap<String, Tag> {
+    if let had = con.player.data { return had.copy() }
+    var kept = JavaHashMap<String, Tag>()
+    if let p = con.profile {
+        kept.insert(String("DataVersion"), Tag.Int(DATA_VERSION))
+        kept.insert(String("UUID"), Tag.IntArray(p.id.ints()))
+    }
+    return kept
+}
+
+// The player whose sound or level event `h` is, by their entity, -1 for none.
+fn heard_of(h: Heard) -> i32 {
+    return match h {
+        Heard.Event(e) => e.except,
+        Heard.Sound(s) => if s.from >= 0 { s.from } else { s.except },
+        _ => -1,
+    }
+}
+
+// What an act says that `changed` something or didn't.
+fn changed_answer(changed: bool) -> LiveAnswer {
+    var out = JavaHashMap<String, Tag>()
+    out.insert(String("changed"), Tag.Byte(if changed { 1 } else { 0 }))
+    return LiveAnswer.Done(Tag.Compound(out))
+}
+
 // The shared flags a plugin may set of an entity, by what `state` calls them.
 const STATE_FLAGS: [(str, i32); 4] = [("gliding", FALL_FLYING_FLAG), ("swimming", SWIMMING_FLAG), ("invisible", INVISIBLE_FLAG), ("glowing", GLOWING_FLAG)]
 
@@ -11954,6 +11982,8 @@ pub struct Network {
     // what they hide changed since, and what everyone's kept from (D2585).
     hiders: List<(String, u64?)> = []
     hiding_due: bool = false
+    // Whether falling blocks that were sent as one packet for many are still to come apart.
+    falls_due: bool = false
     // What plugins are told of it at the end of the tick: whose client, what of, and whether it's hidden.
     hidings_told: List<(u64, (i64, i64), bool)> = []
     // And of the chunks a client was sent or left behind: whose, by their handle, whether it was sent,
@@ -30421,8 +30451,21 @@ impl Network {
                 }
             }
             let (packet, x, y, z, range, except, centered) = self.heard_packet(h)
-            self.send_heard_fanout(d, packet, x, y, z, range, except, centered)
+            let unheard = self.kept_from_hearing(h, none)
+            self.send_heard_fanout(d, packet, x, y, z, range, except, centered, unheard)
         }
+    }
+
+    // The slots of those who don't hear `h`, as the player whose it is, who may be the one of the UUID and the
+    // entity `out`, out of their slot, is hidden from them (CAL-2835).
+    fn kept_from_hearing(self, h: Heard, out: (Uuid, i32)?) -> List<usize> {
+        if self.hiders.is_empty() and self.kept_away.is_empty() { return List<usize>() }
+        let who = heard_of(h)
+        if who < 0 { return List<usize>() }
+        if let (id, entity) = out { if entity == who { return self.kept_from_sender(id) } }
+        let slot = self.slot_of(who) else return List<usize>()
+        let (most, least) = self.uuid_at(slot)
+        return self.kept_from_sender(Uuid.new(most, least))
     }
 
     // `send_level_events`, while the player `con` is taken out of the connections to be handled
@@ -30500,11 +30543,21 @@ impl Network {
                 }
             }
             let (packet, x, y, z, range, except, centered) = self.heard_packet(h)
-            if in_world(con) {
+            if in_world(con) and not self.is_unheard(con, h) {
                 self.hear(mut con, d, packet, x, y, z, range, except, centered)
             }
-            self.send_heard_fanout(d, packet, x, y, z, range, except, centered)
+            let unheard = self.kept_from_hearing(h, some((player_id(con), con.player.entity_id)))
+            self.send_heard_fanout(d, packet, x, y, z, range, except, centered, unheard)
         }
+    }
+
+    // Whether the player `con` doesn't hear `h`, as the player whose it is is hidden from them.
+    fn is_unheard(self, con: Connection, h: Heard) -> bool {
+        let hiding = con.hiding else return false
+        let who = heard_of(h)
+        if who < 0 or who == con.player.entity_id { return false }
+        let slot = self.slot_of(who) else return false
+        return hiding.value.keeps(self.uuid_at(slot), self.kept_away)
     }
 
     // `ServerLevel.globalLevelEvent` of `e`, from the level `d`, for the player `con` (D628): where
@@ -30623,7 +30676,8 @@ impl Network {
         }
     }
 
-    fn send_heard_fanout(mut self, d: usize, packet: List<u8>, x: f64, y: f64, z: f64, range: f64, except: i32, centered: bool) {
+    // Sends `packet` to those within `range` of `x`, `y`, `z`, as `hear` does, but not to those at the slots `unheard`.
+    fn send_heard_fanout(mut self, d: usize, packet: List<u8>, x: f64, y: f64, z: f64, range: f64, except: i32, centered: bool, unheard: List<usize> = []) {
         let r2 = range * range
         var fan: Fanout? = none
         if self.push_grid_active and self.push_grid_dim == d and not self.net_hooks.active() and self.driver.value == none {
@@ -30641,7 +30695,7 @@ impl Network {
                         let candidates = if let bucket = self.push_grid_cells.find(key) { some(bucket.copy()) } else { none }
                         if let list = candidates {
                             for i in list {
-                                if self.slot_in_hear_range(i, d, x, y, z, r2, except, centered) {
+                                if self.slot_in_hear_range(i, d, x, y, z, r2, except, centered) and not unheard.contains(i) {
                                     if fan == none {
                                         fan = some(self.fanout_of(packet))
                                     }
@@ -30670,7 +30724,7 @@ impl Network {
                     continue
                 }
                 let i = pc.slot
-                if self.slot_in_hear_range(i, d, x, y, z, r2, except, centered) {
+                if self.slot_in_hear_range(i, d, x, y, z, r2, except, centered) and not unheard.contains(i) {
                     if fan == none {
                         fan = some(self.fanout_of(packet))
                     }
@@ -30682,7 +30736,7 @@ impl Network {
             return
         }
         for i in 0..self.connections.len() {
-            if self.slot_in_hear_range(i, d, x, y, z, r2, except, centered) {
+            if self.slot_in_hear_range(i, d, x, y, z, r2, except, centered) and not unheard.contains(i) {
                 if fan == none {
                     fan = some(self.fanout_of(packet))
                 }
@@ -40589,7 +40643,7 @@ impl Network {
     fn player_callbacks(mut self, phase: PluginPhase) {
         let net = phase == PluginPhase.Packet and self.net_callbacks()
         let services = phase != PluginPhase.Equipment and self.has_plugin_services()
-        if phase == PluginPhase.Packet and (services or self.plugins_keep_owners()) { self.tell_departures(true) }
+        if phase == PluginPhase.Packet and (services or self.plugins_keep_owners() or not self.hiders.is_empty()) { self.tell_departures(true) }
         var regional = false
         let joins = if let driver = self.driver.value {
             let listens = (phase == PluginPhase.Packet or phase == PluginPhase.Join) and (driver.host.listens(EVENT_PLAYER_JOIN) or driver.host.listens(EVENT_HOT_RESTART_ADOPT))
@@ -46596,7 +46650,7 @@ impl Network {
         self.callback_layouts = none
         self.tick_callbacks = none
         if not self.has_plugin_services() {
-            let kept = self.plugins_keep_owners()
+            let kept = self.plugins_keep_owners() or not self.hiders.is_empty()
             self.tell_departures(kept)
             if kept { self.settle_unloaded_plugins() }
             return
@@ -46649,6 +46703,7 @@ impl Network {
     // plugin keeps anything on an entity or a chunk.
     fn take_departures(mut self, world: PluginSnapshot) -> Departures {
         var gone = Departures()
+        var left = List<(i64, i64)>()
         let kept = self.plugins_keep_owners()
         for d in 0..self.levels.len() {
             if not self.levels[d].unloaded_full.is_empty() {
@@ -46663,6 +46718,8 @@ impl Network {
                     if es.list.removed.is_empty() { continue }
                     // One that's gone for good is hidden from nobody any more (CAL-2835).
                     if not self.kept_away.unseen.is_empty() { for (u, destroyed) in es.list.removed { if destroyed { self.kept_away.unseen.remove(u) } } }
+                    // And one that's unloaded comes back to whom plugins hid it from.
+                    if not self.hiders.is_empty() { for (u, _) in es.list.removed { left.push(u) } }
                     if kept {
                         for (u, destroyed) in es.list.removed {
                             if destroyed { gone.destroyed.push(Uuid.new(u.0, u.1)) } else { gone.entities.push(Uuid.new(u.0, u.1)) }
@@ -46672,6 +46729,7 @@ impl Network {
                 }
             }
         }
+        if not left.is_empty() { self.forget_hidden(left) }
         return gone
     }
 
@@ -49092,8 +49150,9 @@ impl Network {
                 return done
             },
             "by_default" => {
-                self.plugin_seen_by_default(picked, d, plugin, int_or(m, "on", 1) != 0)
-                return done
+                var out = JavaHashMap<String, Tag>()
+                out.insert(String("changed"), Tag.List(self.plugin_seen_by_default(picked, d, int_or(m, "on", 1) != 0).map(|p| Tag.IntArray(p.ints()))))
+                return LiveAnswer.Done(Tag.Compound(out))
             },
             "event" => {
                 let event = i8.wrap(int_or(m, "event", 0))
@@ -49546,13 +49605,7 @@ impl Network {
     // `set` of a player, whose data `data merge` can't change: each value put where it's kept.
     fn plugin_player_set(mut self, slot: usize, m: JavaHashMap<String, Tag>) {
         var con = self.take_conn(slot) else return
-        var kept = con.player.data.copy() ?? JavaHashMap<String, Tag>()
-        if con.player.data == none {
-            if let p = con.profile {
-                kept.insert(String("DataVersion"), Tag.Int(DATA_VERSION))
-                kept.insert(String("UUID"), Tag.IntArray(p.id.ints()))
-            }
-        }
+        var kept = kept_file(con)
         var is_kept = false
         if m.contains("remove") {
             if let Tag.List(keys) = m["remove"] {
@@ -50104,7 +50157,10 @@ impl Network {
             },
             "game_event" => self.send(mut con, ClientboundGameEvent { event: u8.wrap(int_or(m, "event", 0)), param: float_field(m, "param", 0.0f32) }, State.Play),
             "hide" => {
-                if let id = uuid_field(m, "uuid") { self.plugin_hide(mut con, (id.most, id.least), plugin, int_or(m, "on", 1) != 0) }
+                if let id = uuid_field(m, "uuid") {
+                    let by = text_field(m, "by")
+                    answer = changed_answer(self.plugin_hide(mut con, (id.most, id.least), by.copy() ?? plugin.copy(), by != none, int_or(m, "on", 1) != 0))
+                }
             },
             "add_pack" => {
                 if let id = uuid_field(m, "id") {
@@ -50327,41 +50383,99 @@ impl Network {
     }
 
     // The plugins' `hide` of the player or entity of the UUID `who` from the player `con`, or their
-    // showing it again where that isn't `hide` (CAL-2835, D2585). It stays hidden while any plugin
-    // hides it, and nobody's hidden from themselves.
-    fn plugin_hide(mut self, con: mut Connection, who: (i64, i64), plugin: String, hide: bool) {
+    // showing it again where that isn't `hide` (CAL-2835, D2585), and whether that changed what they
+    // see. It stays hidden while any plugin hides it, and nobody's hidden from themselves. `stays` is
+    // for a plugin's name in place of its ID, which counts for as long as something of that name is there.
+    fn plugin_hide(mut self, con: mut Connection, who: (i64, i64), plugin: String, stays: bool, hide: bool) -> bool {
         let me = player_id(con)
-        if who == (me.most, me.least) { return }
-        self.hides_from_now(plugin)
+        if who == (me.most, me.least) { return false }
+        self.hides_from_now(plugin, stays)
+        if self.look_unseen(who) and con.hiding == none { con.hiding = some(Box(Hiding.new((me.most, me.least)))) }
         var h = con.hiding.take() ?? Box(Hiding.new((me.most, me.least)))
         let was = h.value.keeps(who, self.kept_away)
-        h.value.turn(who, plugin, hide, self.kept_away)
+        h.value.turn(who, plugin, stays, hide, self.kept_away)
         let now = h.value.keeps(who, self.kept_away)
         con.hiding = some(h)
         if was != now { self.sight_told(mut con, who, now) }
+        return was != now
     }
 
-    // `plugin` hides something from now on.
-    fn hides_from_now(mut self, plugin: String) {
+    // `plugin` hides something from now on, or something's hidden that `stays` so when plugins go.
+    fn hides_from_now(mut self, plugin: String, stays: bool) {
         self.hiding_due = true
-        for (name, _) in self.hiders { if name == plugin { return } }
-        // Falling blocks sent as one packet for many are shown to everyone near, so there are none
-        // while something may be hidden.
-        if self.hiders.is_empty() { for d in 0..self.entities.len() { self.ensure_falling_materialized(d, true) } }
-        self.hiders.push((plugin.copy(), none))
+        let by = if stays { String() } else { plugin.copy() }
+        for (name, _) in self.hiders { if name == by { return } }
+        if self.hiders.is_empty() { self.falls_apart() }
+        self.hiders.push((by, none))
+    }
+
+    // Falling blocks sent as one packet for many are shown to everyone near, so there are none while something
+    // may be hidden. Those of a level that's in use now come apart as the tick ends.
+    fn falls_apart(mut self) {
+        self.falls_due = false
+        for d in 0..self.entities.len() {
+            let is_here = if let bx = self.entities[d] { bx.value != none } else { true }
+            if is_here { self.ensure_falling_materialized(d, true) } else { self.falls_due = true }
+        }
+    }
+
+    // Has nobody see what has the UUID `who` who isn't shown it, as its save says.
+    fn unseen_comes(mut self, who: (i64, i64)) {
+        self.kept_away.unseen.insert(who)
+        self.hides_from_now(String(), true)
+        self.all_have_hiding()
+    }
+
+    // Every player's connection has a `Hiding`, as something's kept from everyone.
+    fn all_have_hiding(mut self) {
+        for slot in self.by_joining() {
+            if let bx = mut self.connections[slot] {
+                if let con = mut bx.value {
+                    if con.hiding != none { continue }
+                    let me = player_id(con)
+                    con.hiding = some(Box(Hiding.new((me.most, me.least))))
+                }
+            }
+            self.sync_fast_send_slot(slot)
+        }
+    }
+
+    // Whether what has the UUID `who` says in its save that nobody sees it who isn't shown it, and nobody's come near
+    // enough to know: from now on it's so.
+    fn look_unseen(mut self, who: (i64, i64)) -> bool {
+        if self.kept_away.unseen.contains(who) { return false }
+        var is_unseen = false
+        for bx in self.entities {
+            if let level = bx { if let es = level.value { if let id = es.list.id_with_uuid(who) { is_unseen = es.list.is_unseen(id) } } }
+        }
+        if is_unseen { self.unseen_comes(who) }
+        return is_unseen
     }
 
     // Whether everyone sees what was picked who isn't kept from it, `on`, or nobody who isn't shown
-    // it. What plugins turned of it before for one player or another no longer counts.
-    fn plugin_seen_by_default(mut self, picked: Picked, d: usize, plugin: String, on: bool) {
+    // it, which its save says from now on. What plugins turned of it before for one player or another no longer
+    // counts. Gives those whose sight of it that changed, in the order they joined.
+    fn plugin_seen_by_default(mut self, picked: Picked, d: usize, on: bool) -> List<Uuid> {
+        var changed = List<Uuid>()
         let found = match picked {
             Picked.Player(slot) => some(player_id(self.connections[slot]!.value!)),
             Picked.Entity(_, id) => self.uuid_with(d, id),
         }
-        let id = found else return
+        let id = found else return changed
         let who = (id.most, id.least)
-        if on != self.kept_away.unseen.contains(who) { return }
-        self.hides_from_now(plugin)
+        _ = self.look_unseen(who)
+        if on != self.kept_away.unseen.contains(who) { return changed }
+        self.hides_from_now(String(), true)
+        match picked {
+            Picked.Player(slot) => {
+                var con = self.take_conn(slot) else return changed
+                var kept = kept_file(con)
+                if on { _ = kept.remove(UNSEEN) } else { kept.insert(String(UNSEEN), Tag.Byte(0i8)) }
+                con.player.data = some(kept)
+                self.put_conn(slot, con)
+            },
+            Picked.Entity(_, n) => if let bx = mut self.entities[d] { if let es = mut bx.value { es.list.seen_by_all(n, on) } },
+        }
         let slots = self.by_joining()
         var saw = List<bool>()
         for slot in slots {
@@ -50381,9 +50495,11 @@ impl Network {
             let hidden = self.kept_at(slots[n], who)
             if saw[n] != hidden { continue }
             var con = self.take_conn(slots[n]) else continue
+            changed.push(player_id(con))
             self.sight_told(mut con, who, hidden)
             self.put_conn(slots[n], con)
         }
+        return changed
     }
 
     // Whether what has the UUID `who` is hidden from the player at `slot`.
@@ -50469,7 +50585,13 @@ impl Network {
 
     // Whether the entity of `b` is hidden from the player `con`, whose packets that name it are gone
     // through from now on.
-    fn is_hidden_from(self, con: mut Connection, b: Body) -> bool {
+    fn is_hidden_from(mut self, con: mut Connection, b: Body) -> bool {
+        // One that came from a save where nobody sees it who isn't shown it.
+        if not b.extras.is_empty() and b.extras.contains(UNSEEN) and not self.kept_away.unseen.contains(b.uuid) {
+            let me = player_id(con)
+            if con.hiding == none { con.hiding = some(Box(Hiding.new((me.most, me.least)))) }
+            self.unseen_comes(b.uuid)
+        }
         let h = mut con.hiding else return false
         if not h.value.keeps(b.uuid, self.kept_away) { return false }
         h.value.note(b.id)
@@ -50488,6 +50610,7 @@ impl Network {
     // Nothing where no plugin hides anything.
     fn sync_hiding(mut self) {
         if (self.hiders.is_empty() and self.kept_away.joining.is_empty() and not self.hiding_due) or self.driver.value == none { return }
+        if self.falls_due { self.falls_apart() }
         let told = self.hidings_told.copy()
         self.hidings_told.clear()
         for (raw, who, hidden) in told {
@@ -50500,7 +50623,12 @@ impl Network {
             self.put_conn(slot, con)
         }
         var left = List<(String, u64?)>()
+        let hides = self.hides_something()
         for (name, epoch) in self.hiders {
+            if name.is_empty() {
+                if hides { left.push((String(), none)) }
+                continue
+            }
             let now = self.named_epoch(name)
             if now != epoch { self.hiding_due = true }
             if now != none { left.push((name.copy(), now)) }
@@ -50508,6 +50636,20 @@ impl Network {
         self.hiders = left
         if not self.kept_away.joining.is_empty() { self.meet_joined() }
         if self.hiding_due { self.expire_hiding() }
+    }
+
+    // Whether anything is hidden from anyone.
+    fn hides_something(self) -> bool {
+        if not self.kept_away.is_empty() { return true }
+        return self.connections.any(|bx| if let b = bx { if let c = b.value { if let h = c.hiding { not h.value.is_idle() } else { false } } else { false } } else { false })
+    }
+
+    // Forgets what plugins hid of those `gone`, who come back, if they do, as anybody.
+    fn forget_hidden(mut self, gone: List<(i64, i64)>) {
+        self.hiding_due = true
+        for bx in mut self.connections {
+            if let b = mut bx { if let c = mut b.value { if let h = mut c.hiding { for who in gone { h.value.reset(who) } } } }
+        }
     }
 
     fn expire_hiding(mut self) {
@@ -50547,7 +50689,11 @@ impl Network {
         let me = (id.most, id.least)
         let waits = con.player.adoption == none and self.plugins_listen(EVENT_PLAYER_JOIN) and (not self.hiders.is_empty() or self.plugins_listen(EVENT_PLAYER_HIDE))
         if waits { self.kept_away.joining.insert(me) }
+        if let data = con.player.data { if saved_unseen(data) { self.kept_away.unseen.insert(me) } }
         if self.hiders.is_empty() and self.kept_away.is_empty() { return }
+        if self.hiders.is_empty() { self.hides_from_now(String(), true) }
+        // Who comes back is as anybody again, but for a restart they were carried over.
+        if con.player.adoption == none { self.forget_hidden([me]) }
         var h = con.hiding.take() ?? Box(Hiding.new(me))
         for slot in self.by_joining() {
             if let bx = mut self.connections[slot] {
@@ -50743,7 +50889,7 @@ impl Network {
         self.build_commands()
         let set = self.commands.take() else return LiveAnswer.Later
         if ask.what == "suggest" {
-            let known = self.known_names(set.types, source.level)
+            let known = self.known_names(set.types, source.level, source.entity)
             var levels = List<Identifier>()
             for d in self.all_levels() { levels.push(self.world.dims[d].id.copy()) }
             var teams = List<String>()
@@ -51117,6 +51263,7 @@ impl Network {
                 let Tag.Compound(m) = with else return LiveAnswer.Refused(STATUS_BAD_ARGUMENT, "not a compound")
                 let Picked.Player(slot) = who else return LiveAnswer.Refused(STATUS_BAD_ARGUMENT, "not a player")
                 let id = uuid_field(m, "uuid") else return LiveAnswer.Refused(STATUS_BAD_ARGUMENT, "no uuid")
+                _ = self.look_unseen((id.most, id.least))
                 return LiveAnswer.Done(Tag.Byte(if self.kept_at(slot, (id.most, id.least)) { 0 } else { 1 }))
             },
             // Those whose clients have it, and whether everyone may see it who isn't kept from it.
@@ -51129,7 +51276,7 @@ impl Network {
                 var out = JavaHashMap<String, Tag>()
                 out.insert(String("viewers"), Tag.List(all))
                 let id = self.uuid_with(d, self.picked_id(who))
-                let is_unseen = if let u = id { self.kept_away.unseen.contains((u.most, u.least)) } else { false }
+                let is_unseen = if let u = id { self.look_unseen((u.most, u.least)) or self.kept_away.unseen.contains((u.most, u.least)) } else { false }
                 out.insert(String("by_default"), Tag.Byte(if is_unseen { 0 } else { 1 }))
                 return LiveAnswer.Done(Tag.Compound(out))
             },
@@ -93784,6 +93931,7 @@ impl Network {
             dead: health <= 0.0f32,
             no_physics: c.player.no_physics,
             slips: c.player.no_collide,
+            hidden_from: self.shot_through_by(player_id(c)),
             input_forward: c.player.input_flags & 1 != 0,
             input_backward: c.player.input_flags & 2 != 0,
             input_left: c.player.input_flags & 4 != 0,
@@ -97694,7 +97842,7 @@ impl Network {
             return false
         }
         let pid = con.player.entity_id
-        let visible = shown and not (con.hiding != none and self.is_hidden_from(mut con, b)) and self.in_sight(tr, b.x, b.z, con)
+        let visible = shown and not ((con.hiding != none or not b.extras.is_empty()) and self.is_hidden_from(mut con, b)) and self.in_sight(tr, b.x, b.z, con)
         let has = tr.seen_set.contains(pid)
         if visible {
             if not has {
@@ -134759,7 +134907,7 @@ impl Network {
 
     // `playServerSideSound`: `sound` where the player is, from players, loud and high 1 (D416).
     fn player_sound(mut self, d: usize, con: Connection, sound: str) {
-        self.levels[d].play_sound_from_source(String(sound), con.player.x, con.player.y, con.player.z, 7, 1.0f32, 1.0f32)
+        self.levels[d].play_player_sound(String(sound), con.player.x, con.player.y, con.player.z, con.player.entity_id)
     }
 
     // `LivingEntity.die` of the mob `mob` of the level `d`, the player `con` killing it (D416): it
@@ -138771,7 +138919,7 @@ impl Network {
         }
         let (parent, from) = suggestion_context(p, units.len())
         let start = if from < units.len() { from } else { units.len() }
-        let known = self.known_names(set.types, level)
+        let known = self.known_names(set.types, level, some(slot))
         // Each child's own, `builder.build()`, `Suggestions.create`, then all of them as one,
         // `Suggestions.merge`, each through a `HashSet`, whose order those that tie without
         // regard to case keep (CAL-1281).
@@ -139402,9 +139550,9 @@ impl Network {
         return false
     }
 
-    // What a completion draws on for someone at the permission level `level`, with the entity types
-    // `named`.
-    fn known_names(self, named: Registry, level: i32) -> Known {
+    // What a completion draws on for someone at the permission level `level`, the player at `slot` if it's one,
+    // with the entity types `named`.
+    fn known_names(self, named: Registry, level: i32, slot: usize?) -> Known {
         // The entity types with the world's tags of them, which a selector's `type` suggests
         // after `#` (CAL-165).
         var types = named.copy()
@@ -139413,14 +139561,38 @@ impl Network {
                 types.tags = r.value.builtin[e].tags.copy()
             }
         }
-        return Known { players: self.player_names(), level: level, selectors: level >= GAMEMASTERS, objectives: self.world.scoreboard.objective_names(), types: types }
+        return Known { players: self.names_offered(slot), level: level, selectors: level >= GAMEMASTERS, objectives: self.world.scoreboard.objective_names(), types: types }
+    }
+
+    // The players' names a completion offers the player at `slot`: an operator all of them, and others none of
+    // those hidden from them, as on Paper (CAL-2835).
+    fn names_offered(self, slot: usize?) -> List<String> {
+        let at = slot else return self.player_names()
+        let bx = self.connections[at] else return self.player_names()
+        let con = bx.value else return self.player_names()
+        let h = con.hiding else return self.player_names()
+        if (h.value.is_idle() and self.kept_away.is_empty()) or self.con_is_op(con) { return self.player_names() }
+        return self.names_of(self.by_joining().filter(|s| not self.kept_at(at, self.uuid_at(s))))
+    }
+
+    // The UUID of the player at `slot`, as its two halves.
+    fn uuid_at(self, slot: usize) -> (i64, i64) {
+        let bx = self.connections[slot] else return (0, 0)
+        let con = bx.value else return (0, 0)
+        let id = player_id(con)
+        return (id.most, id.least)
     }
 
     /// The players' names, in the order they joined, `getPlayerNames`, the one in `asking`, out
     /// of its slot while it's answered, among them, which a full query lists too (CAL-508).
     pub fn player_names(self) -> List<String> {
+        return self.names_of(self.by_joining())
+    }
+
+    // The names of the players at `slots`, in the order they joined.
+    fn names_of(self, slots: List<usize>) -> List<String> {
         var order = List<(u64, String)>()
-        for slot in self.by_joining() {
+        for slot in slots {
             if let cx_cb_100673 = self.connections[slot] {
                 let c = cx_cb_100673.value else panic("empty conn")
                 if let p = c.profile {
@@ -141658,7 +141830,9 @@ impl Network {
     // `list`, `ListPlayersCommand`: how many players there are of how many may join, and each
     // one's name, or their name and UUID, giving how many players (CAL-165).
     fn list_players(mut self, source: Source, uuids: bool) -> i32 {
-        let players = self.by_joining()
+        var players = self.by_joining()
+        // As on Paper, a player isn't told of those hidden from them, an operator neither (CAL-2835).
+        if let me = source.entity { players = players.filter(|s| not self.kept_at(me, self.uuid_at(s))) }
         var names = List<Component>()
         for slot in players {
             if let cx_cb_102636 = self.connections[slot] {
@@ -161246,6 +161420,13 @@ impl Network {
         return out
     }
 
+    // The players whom the player of the UUID `who` is hidden from, by their entities.
+    fn shot_through_by(self, who: Uuid) -> List<i32> {
+        var out = List<i32>()
+        for slot in self.kept_from_sender(who) { if let bx = self.connections[slot] { if let c = bx.value { out.push(c.player.entity_id) } } }
+        return out
+    }
+
     // A player's message to the player in `con`, if they show all chat, as
     // `ServerPlayer.sendChatMessage` and the listener's `sendPlayerChatMessage` send it: its place
     // among all they were sent, and the signatures its sender had seen by their places in the
@@ -180559,6 +180740,7 @@ fn player_tag(player: Player, id: Uuid, dimension: own String, ridden: (f64, f64
     }
     put_part(mut data, mut parts, "TicksFrozen")
     if let kept = player.data {
+        if saved_unseen(kept) { data.insert(String(UNSEEN), Tag.Byte(0i8)) }
         put_flag(mut data, bool_or(kept, "HasVisualFire"), "HasVisualFire")
         let tags = saved_tags(kept)
         if not tags.is_empty() {

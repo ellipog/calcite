@@ -188,7 +188,7 @@ These are for any entity:
 | `state` | Changes what it's doing. | `sneaking`, `sprinting`, `gliding`, `swimming`, `jumping`, `glowing`, `invisible` and lightning's `visual_only`, 0 or 1, `no_physics` to go through blocks, a player until their next tick, `no_damage_ticks`, `last_damage`, `attack_ticks`, `arrows` and `stingers`, `velocity`, its motion as a list of three numbers, which a hit adds its push to where it's set in the hit's event, and the words under [States](#states). |
 | `swing` | Swings a hand. | `hand`. |
 | `event`, `animate`, `hurt_look` | Shows those who see it an entity event, an animation or the red tilt of being hurt. | `event`, `action` or `yaw`. |
-| `by_default` | Whether players see it whom no plugin showed or hid it from. | `on`, 0 or 1. |
+| `by_default` | Whether players see it whom no plugin showed or hid it from, which is saved with it. Gives `changed`, the UUIDs of the players whose sight of it that changed, in the order they joined. | `on`, 0 or 1. |
 | `target`, `attack` | Has a mob go after something, or hit it once. | `to`. Without it, `target` has the mob let go. |
 | `walk` | Has a mob walk somewhere. | `to` and `speed`. Without `to` it stops. |
 | `look` | Has a mob look somewhere. | `at`, and `turn` and `tilt`, how many degrees a tick it turns and how far it tilts its head at most. |
@@ -222,7 +222,7 @@ These are for players:
 | `view_distance` | Sets how many chunks away they're sent, up to what the server sends. | `chunks`, or 0 for as many as the server has it. |
 | `save` | Saves them now. | |
 | `commands` | Sends them their commands again. | |
-| `hide` | Hides a player or an entity from them, or shows it. | `uuid` and `on`. |
+| `hide` | Hides a player or an entity from them, or shows it. That lasts until the plugin goes, or until who's hidden leaves or is unloaded. With a name under `by` it counts for a plugin of that name, and stays when your plugin goes. Gives `changed`, whether that changed what they see. | `uuid`, `on` and maybe `by`. |
 | `list` | Keeps a player off their tab list, or puts them on it. | `uuid` and `on`. |
 | `tab_name`, `tab_order` | Sets their name in the tab list, or their place. | `name` or `order`. |
 | `tab_text` | Sets the text above and below their tab list. | `header` and `footer`. |

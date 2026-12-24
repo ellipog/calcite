@@ -188,7 +188,7 @@ De här är för alla entiteter:
 | `state` | Ändrar vad den håller på med. | `sneaking`, `sprinting`, `gliding`, `swimming`, `jumping`, `glowing`, `invisible` och en blixts `visual_only`, 0 eller 1, `no_physics` för att gå genom block, en spelare till sin nästa tick, `no_damage_ticks`, `last_damage`, `attack_ticks`, `arrows` och `stingers`, `velocity`, dess rörelse som en lista med tre tal, som ett slag lägger sin knuff till när den sätts i slagets händelse, och orden under [Tillstånd](#states). |
 | `swing` | Svingar en hand. | `hand`. |
 | `event`, `animate`, `hurt_look` | Visar dem som ser den en entitetshändelse, en animation eller det röda rycket vid skada. | `event`, `action` eller `yaw`. |
-| `by_default` | Om spelare ser den som ingen plugin har visat eller dolt den för. | `on`, 0 eller 1. |
+| `by_default` | Om spelare ser den som ingen plugin har visat eller dolt den för, vilket sparas med den. Ger `changed`, UUID:n för spelarna som började eller slutade se den, i den ordning de gick med. | `on`, 0 eller 1. |
 | `target`, `attack` | Får en mobb att ge sig på något eller slå det en gång. | `to`. Utan den släpper mobben sitt mål vid `target`. |
 | `walk` | Får en mobb att gå någonstans. | `to` och `speed`. Utan `to` stannar den. |
 | `look` | Får en mobb att titta någonstans. | `at`, och `turn` och `tilt`, hur många grader den vrider sig per tick och hur långt den lutar huvudet som mest. |
@@ -222,7 +222,7 @@ De här är för spelare:
 | `view_distance` | Anger hur många chunkar bort spelaren får skickade, upp till vad servern skickar. | `chunks`, eller 0 för lika många som servern har. |
 | `save` | Sparar spelaren nu. | |
 | `commands` | Skickar spelaren kommandona igen. | |
-| `hide` | Döljer en spelare eller en entitet för spelaren, eller visar den. | `uuid` och `on`. |
+| `hide` | Döljer en spelare eller en entitet för spelaren, eller visar den. Det varar tills pluginen försvinner, eller tills den som är dold lämnar eller laddas ur. Med ett namn i `by` räknas det för en plugin med det namnet, och ligger kvar när din plugin försvinner. Ger `changed`, om det ändrade vad spelaren ser. | `uuid`, `on` och eventuellt `by`. |
 | `list` | Håller en spelare utanför spelarens spelarlista, eller sätter dit den. | `uuid` och `on`. |
 | `tab_name`, `tab_order` | Sätter spelarens namn eller plats i spelarlistan. | `name` eller `order`. |
 | `tab_text` | Sätter texten ovanför och under spelarlistan. | `header` och `footer`. |

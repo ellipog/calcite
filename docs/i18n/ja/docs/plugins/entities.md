@@ -188,7 +188,7 @@ pub fn strike(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 | `state` | していることを変更します。 | 0 か 1 の `sneaking`、`sprinting`、`gliding`、`swimming`、`jumping`、`glowing`、`invisible`、雷の `visual_only`。ブロックを通り抜けさせる `no_physics` (プレイヤーでは次のティックまで)。`no_damage_ticks`、`last_damage`、`attack_ticks`、`arrows`、`stingers`。3 つの数のリストで表した動きの `velocity` (攻撃のイベントの中で設定すると、攻撃による押し出しがそれに加わります)。そして[状態の語](#states)にある語。 |
 | `swing` | 手を振ります。 | `hand`。 |
 | `event`、`animate`、`hurt_look` | 見ている人に、エンティティイベント、アニメーション、またはダメージを受けたときの赤い揺れを見せます。 | `event`、`action`、または `yaw`。 |
-| `by_default` | どのプラグインも表示や非表示を決めていないプレイヤーに見えるかどうか。 | 0 か 1 の `on`。 |
+| `by_default` | どのプラグインも表示や非表示を決めていないプレイヤーに見えるかどうか。エンティティと一緒に保存されます。見え方が変わったプレイヤーの UUID を、参加した順に `changed` で返します。 | 0 か 1 の `on`。 |
 | `target`、`attack` | モブに何かを狙わせるか、1 回攻撃させます。 | `to`。`target` で省略すると、狙うのをやめます。 |
 | `walk` | モブをどこかへ歩かせます。 | `to` と `speed`。`to` がなければ止まります。 |
 | `look` | モブにどこかを見させます。 | `at`。`turn` は 1 ティックに回る最大の角度、`tilt` は頭を傾ける最大の角度です。 |
@@ -222,7 +222,7 @@ pub fn strike(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 | `view_distance` | 何チャンク先まで送るかを、サーバーが送る範囲内で設定します。 | `chunks`。0 ならサーバーと同じ。 |
 | `save` | 今すぐ保存します。 | |
 | `commands` | コマンドの一覧を送り直します。 | |
-| `hide` | プレイヤーやエンティティを本人から隠すか、見せます。 | `uuid` と `on`。 |
+| `hide` | プレイヤーやエンティティを本人から隠すか、見せます。プラグインがなくなるか、隠されている側が退出またはアンロードされるまで続きます。`by` に名前を入れると、その名前のプラグインがしたものとして数えられ、あなたのプラグインがなくなっても残ります。見え方が変わったかどうかを `changed` で返します。 | `uuid`、`on`、必要なら `by`。 |
 | `list` | プレイヤーを本人のプレイヤーリストから外すか、載せます。 | `uuid` と `on`。 |
 | `tab_name`、`tab_order` | プレイヤーリストでの名前、または順番を設定します。 | `name` または `order`。 |
 | `tab_text` | プレイヤーリストの上と下のテキストを設定します。 | `header` と `footer`。 |

@@ -188,7 +188,7 @@ Estas são para qualquer entidade:
 | `state` | Muda o que ela está fazendo. | `sneaking`, `sprinting`, `gliding`, `swimming`, `jumping`, `glowing`, `invisible` e `visual_only` de um raio, 0 ou 1, `no_physics` para atravessar blocos, um jogador até o seu próximo tick, `no_damage_ticks`, `last_damage`, `attack_ticks`, `arrows` e `stingers`, `velocity`, o seu movimento como uma lista de três números, ao qual um golpe soma o seu empurrão quando é definido no evento do golpe, e as palavras em [Estados](#states). |
 | `swing` | Balança uma mão. | `hand`. |
 | `event`, `animate`, `hurt_look` | Mostra a quem a vê um evento de entidade, uma animação ou o tranco vermelho do dano. | `event`, `action` ou `yaw`. |
-| `by_default` | Se ela é vista pelos jogadores a quem nenhum plugin a mostrou nem escondeu. | `on`, 0 ou 1. |
+| `by_default` | Se ela é vista pelos jogadores a quem nenhum plugin a mostrou nem escondeu, o que é salvo com ela. Dá `changed`, os UUIDs dos jogadores que passaram a vê-la ou deixaram de vê-la, na ordem em que entraram. | `on`, 0 ou 1. |
 | `target`, `attack` | Faz um mob ir atrás de algo ou bater nele uma vez. | `to`. Sem ele, com `target` o mob larga o alvo. |
 | `walk` | Faz um mob andar até algum lugar. | `to` e `speed`. Sem `to` ele para. |
 | `look` | Faz um mob olhar para algum lugar. | `at`, e `turn` e `tilt`, quantos graus ele gira por tick e o quanto inclina a cabeça no máximo. |
@@ -222,7 +222,7 @@ Estas são para jogadores:
 | `view_distance` | Define a quantos chunks de distância ele os recebe, até o que o servidor envia. | `chunks`, ou 0 para tantos quanto o servidor. |
 | `save` | Salva o jogador agora. | |
 | `commands` | Envia os comandos a ele de novo. | |
-| `hide` | Esconde dele um jogador ou uma entidade, ou mostra de novo. | `uuid` e `on`. |
+| `hide` | Esconde dele um jogador ou uma entidade, ou mostra de novo. Isso dura até o plugin sair, ou até quem está escondido sair ou ser descarregado. Com um nome em `by`, conta como de um plugin com esse nome e continua quando o seu plugin sai. Dá `changed`, se isso mudou o que ele vê. | `uuid`, `on` e talvez `by`. |
 | `list` | Deixa um jogador fora da lista de jogadores dele, ou o põe nela. | `uuid` e `on`. |
 | `tab_name`, `tab_order` | Define o nome dele na lista de jogadores, ou o lugar. | `name` ou `order`. |
 | `tab_text` | Define o texto acima e abaixo da lista de jogadores dele. | `header` e `footer`. |
