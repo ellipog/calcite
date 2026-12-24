@@ -2597,3 +2597,34 @@ Um jogador obteve um dos critérios de um progresso, ou o perdeu. Cancelar desfa
 | `advancement` | `str` | não | O ID do progresso. |
 | `criterion` | `str` | não | O nome do critério. |
 | `granted` | `bool` | não | Se o jogador o obteve. Falso quando é retirado. |
+
+## block_harvest
+
+Um jogador está prestes a colher as bagas de um arbusto de bagas doces ou de trepadeiras de caverna, que continuam no lugar. Cancelar deixa as bagas nelas.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 194 | 1.21 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador. |
+| `pos` | `block_pos` | não | O arbusto ou a trepadeira. |
+| `hand` | [`enum:Hand`](types.md#hand) | não | A mão que o jogador usa. |
+| `items` | `list:item` | sim | O que é colhido. |
+
+## bucket_entity
+
+Um jogador está prestes a colocar um peixe, um axolote, um girino ou um cubo de enxofre em um balde. Cancelar o deixa onde está, e o balde não muda.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 195 | 1.21 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador. |
+| `entity` | [`handle:entity`](README.md#handles) | não | O mob. |
+| `item` | `item` | não | O balde que o jogador segura. |
+| `result` | `item` | não | O balde com o mob dentro. |
+| `hand` | [`enum:Hand`](types.md#hand) | não | A mão que segura o balde. |

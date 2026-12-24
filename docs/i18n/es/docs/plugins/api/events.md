@@ -2597,3 +2597,34 @@ Un jugador ha obtenido uno de los criterios de un progreso, o lo ha perdido. Si 
 | `advancement` | `str` | no | El ID del progreso. |
 | `criterion` | `str` | no | El nombre del criterio. |
 | `granted` | `bool` | no | Si lo ha obtenido. Falso cuando se le quita. |
+
+## block_harvest
+
+Un jugador está a punto de recoger las bayas de un arbusto de bayas dulces o de unas enredaderas de cueva, que siguen ahí. Si se cancela, las bayas se quedan.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 194 | 1.21 | region | sí | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | El jugador. |
+| `pos` | `block_pos` | no | El arbusto o la enredadera. |
+| `hand` | [`enum:Hand`](types.md#hand) | no | La mano que usa. |
+| `items` | `list:item` | sí | Lo que se recoge. |
+
+## bucket_entity
+
+Un jugador está a punto de meter un pez, un ajolote, un renacuajo o un cubo de azufre en un cubo. Si se cancela, se queda donde está y el cubo no cambia.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 195 | 1.21 | region | sí | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | El jugador. |
+| `entity` | [`handle:entity`](README.md#handles) | no | El mob. |
+| `item` | `item` | no | El cubo que lleva en la mano. |
+| `result` | `item` | no | El cubo con el mob dentro. |
+| `hand` | [`enum:Hand`](types.md#hand) | no | La mano que sostiene el cubo. |

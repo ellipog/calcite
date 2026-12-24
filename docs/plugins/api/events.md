@@ -2597,3 +2597,34 @@ A player got one of the criteria of an advancement, or had it taken back. Cancel
 | `advancement` | `str` | no | The advancement's ID. |
 | `criterion` | `str` | no | The criterion's name. |
 | `granted` | `bool` | no | Whether they got it. False when it's taken back. |
+
+## block_harvest
+
+A player is about to pick the berries of a sweet berry bush or cave vines, which stay. Cancelling leaves them on.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 194 | 1.21 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player. |
+| `pos` | `block_pos` | no | The bush or the vine. |
+| `hand` | [`enum:Hand`](types.md#hand) | no | The hand they use. |
+| `items` | `list:item` | yes | What comes off it. |
+
+## bucket_entity
+
+A player is about to take a fish, an axolotl, a tadpole or a sulfur cube into a bucket. Cancelling leaves it where it is and the bucket as it was.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 195 | 1.21 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player. |
+| `entity` | [`handle:entity`](README.md#handles) | no | The mob. |
+| `item` | `item` | no | The bucket they hold. |
+| `result` | `item` | no | The bucket with the mob in it. |
+| `hand` | [`enum:Hand`](types.md#hand) | no | The hand that holds the bucket. |

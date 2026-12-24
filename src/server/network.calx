@@ -86,7 +86,7 @@ import plugin.abi_v1.{EVENT_PLAYER_ACTION, EVENT_PLAYER_CHANGE_WORLD, EVENT_PLAY
 import plugin.abi_v1.{EVENT_WEATHER_CHANGE}
 import plugin.abi_v1.{EVENT_COMMAND_PREPROCESS, EVENT_PLAYER_TELEPORT, TELEPORT_CAUSE_CHORUS_FRUIT, TELEPORT_CAUSE_COMMAND, TELEPORT_CAUSE_ENDER_PEARL, TELEPORT_CAUSE_PLUGIN, TELEPORT_CAUSE_PORTAL}
 import plugin.abi_v1.{EVENT_VIRTUAL_INTERACT, VIRTUAL_INTERACT_ACTION_ATTACK, VIRTUAL_INTERACT_ACTION_INTERACT}
-import plugin.abi_v1.{EVENT_ADVANCEMENT_CRITERION, EVENT_ADVANCEMENT_DONE, EVENT_BOOK_EDIT, EVENT_DEEP_SLEEP, EVENT_EGG_THROW, EVENT_ELYTRA_BOOST, EVENT_FALLING_BLOCK_LAND, EVENT_FLOWER_POT, EVENT_LECTERN_TAKE, EVENT_MOVE_FAILED, EVENT_PLAYER_GAME_MODE, EVENT_PLAYER_DIG_ABORT, EVENT_PLAYER_JUMP, EVENT_PLAYER_RIPTIDE, EVENT_PLAYER_VELOCITY, EVENT_SIGN_OPEN, EVENT_PLAYER_HIT_BLOCK, EVENT_PLAYER_RELEASE_ITEM, EVENT_PLAYER_STEP, EVENT_PLAYER_ITEM_WEAR, EVENT_PLAYER_SLOT_CHANGE, EVENT_PLAYER_SWING, EVENT_RESOURCE_PACK_STATUS, HAND_MAIN, RESOURCE_PACK_ACTION_ACCEPTED, RESOURCE_PACK_ACTION_DECLINED, RESOURCE_PACK_ACTION_DISCARDED, RESOURCE_PACK_ACTION_DOWNLOADED, RESOURCE_PACK_ACTION_FAILED_DOWNLOAD, RESOURCE_PACK_ACTION_FAILED_RELOAD, RESOURCE_PACK_ACTION_INVALID_URL, RESOURCE_PACK_ACTION_SUCCESSFULLY_LOADED}
+import plugin.abi_v1.{EVENT_ADVANCEMENT_CRITERION, EVENT_ADVANCEMENT_DONE, EVENT_BLOCK_HARVEST, EVENT_BOOK_EDIT, EVENT_BUCKET_ENTITY, EVENT_DEEP_SLEEP, EVENT_EGG_THROW, EVENT_ELYTRA_BOOST, EVENT_FALLING_BLOCK_LAND, EVENT_FLOWER_POT, EVENT_LECTERN_TAKE, EVENT_MOVE_FAILED, EVENT_PLAYER_GAME_MODE, EVENT_PLAYER_DIG_ABORT, EVENT_PLAYER_JUMP, EVENT_PLAYER_RIPTIDE, EVENT_PLAYER_VELOCITY, EVENT_SIGN_OPEN, EVENT_PLAYER_HIT_BLOCK, EVENT_PLAYER_RELEASE_ITEM, EVENT_PLAYER_STEP, EVENT_PLAYER_ITEM_WEAR, EVENT_PLAYER_SLOT_CHANGE, EVENT_PLAYER_SWING, EVENT_RESOURCE_PACK_STATUS, HAND_MAIN, RESOURCE_PACK_ACTION_ACCEPTED, RESOURCE_PACK_ACTION_DECLINED, RESOURCE_PACK_ACTION_DISCARDED, RESOURCE_PACK_ACTION_DOWNLOADED, RESOURCE_PACK_ACTION_FAILED_DOWNLOAD, RESOURCE_PACK_ACTION_FAILED_RELOAD, RESOURCE_PACK_ACTION_INVALID_URL, RESOURCE_PACK_ACTION_SUCCESSFULLY_LOADED}
 import plugin.loader.{AheadAsk, EventOutcome}
 import plugin.escape.{escaped as escape_log_text}
 import plugin.packs.{Pack as PublishedPack}
@@ -97899,6 +97899,24 @@ impl Network {
         return not self.client_player_event(mut con, EVENT_ENTITY_SHEAR, fields).cancelled
     }
 
+    // Plugins' `bucket_entity` for `con`, about to use the bucket in `hand` on the mob `id` of the level `d`,
+    // where it goes into one: whether they do (CAL-2835).
+    fn bucket_let(mut self, con: mut Connection, d: usize, id: i32, hand: i32) -> bool {
+        if self.dry != none or not self.plugins_listen(EVENT_BUCKET_ENTITY) { return true }
+        let held = held_marked(con, hand) else return true
+        let kind = stack_item(some(held.copy()))
+        if kind != "minecraft:water_bucket" and kind != "minecraft:bucket" { return true }
+        var filled: Tag? = none
+        if let bx = self.entities[d] { if let es = bx.value { if es.list.is_mob(id) and es.list.mob(id).fits_in(kind) { filled = some(es.list.mob(id).bucket_stack()) } } }
+        let result = filled else return true
+        var fields = JavaHashMap<String, Tag>()
+        fields.insert(String("entity"), Tag.Long(i64.wrap(mob_handle(id))))
+        fields.insert(String("item"), bundle_unmarked(held).0)
+        fields.insert(String("result"), result)
+        fields.insert(String("hand"), Tag.Int(hand))
+        return not self.client_player_event(mut con, EVENT_BUCKET_ENTITY, fields).cancelled
+    }
+
     // The player `con`, out of the connections, throws, shoots or puts down what's added next: where
     // plugins are asked of it, they're to find them online. Whether so, for `spawned_by` to have them
     // back.
@@ -111590,7 +111608,7 @@ impl Network {
                     let tool = held_in(con, hand)
                     self.carve_pumpkin(mut con, x, y, z, toward, tool)
                 },
-                Handed.Berries(x, y, z) => self.pick_berries(mut con, x, y, z),
+                Handed.Berries(x, y, z) => self.pick_berries(mut con, x, y, z, hand),
                 Handed.Vault(x, y, z) => self.vault_insert(mut con, hand, x, y, z),
                 _ => true,
             }
@@ -114050,8 +114068,9 @@ impl Network {
     // The berries of the sweet berry bush or cave vines at x, y, z picked by the player of `con`,
     // `SweetBerryBushBlock.useWithoutItem` and `CaveVines.use` (CAL-310): `harvest/sweet_berry_bush`
     // or `harvest/cave_vine` rolled as a block interaction's loot, from its state and middle, drawn
-    // from its random sequence, each stack popped, `popResource`, and made; then `picked_berries`.
-    fn pick_berries(mut self, con: mut Connection, x: i32, y: i32, z: i32) -> bool {
+    // from its random sequence, each stack popped, `popResource`, and made; then `picked_berries`. Plugins
+    // hear of it before anything comes off, `block_harvest`, and can change what does (CAL-2835).
+    fn pick_berries(mut self, con: mut Connection, x: i32, y: i32, z: i32, hand: i32) -> bool {
         let d = con.player.dim
         let env = self.levels[d].shared_env() else return false
         let Env { facts: f, .. } = env.value
@@ -114059,7 +114078,23 @@ impl Network {
         let sweet = f.is_a(f.block(state), "SweetBerryBushBlock")
         let table = if sweet { String("minecraft:harvest/sweet_berry_bush") } else { String("minecraft:harvest/cave_vine") }
         let params = self.block_interact_params(con, d, state, x, y, z, none)
-        let batch = self.checked_loot_with(con, d, table, params, 0, ENTITY_ITEM_DEPTH) else return false
+        var batch = self.checked_loot_with(con, d, table, params, 0, ENTITY_ITEM_DEPTH) else return false
+        if self.dry == none and self.plugins_listen(EVENT_BLOCK_HARVEST) {
+            var fields = JavaHashMap<String, Tag>()
+            fields.insert(String("pos"), Tag.IntArray([x, y, z]))
+            fields.insert(String("hand"), Tag.Int(hand))
+            var given = List<Tag>()
+            for stack in batch { if let s = stack { given.push(s.copy()) } }
+            fields.insert(String("items"), Tag.List(given))
+            let outcome = self.client_player_event(mut con, EVENT_BLOCK_HARVEST, fields)
+            if outcome.cancelled or con.closing or con.gone or con.player.removed or con.player.dim != d or self.block_at(d, f, x, y, z) != some(state) { return false }
+            if outcome.changed("items") {
+                if let Tag.List(left) = outcome.field("items") ?? Tag.End {
+                    batch.clear()
+                    for s in left { if not is_empty_stack(s) { batch.push(some(s.copy())) } }
+                }
+            }
+        }
         for stack in batch {
             pop_resource(mut self.levels[d], x, y, z, stack.copy())
         }
@@ -128348,7 +128383,7 @@ impl Network {
                 return true
             }
         }
-        if not self.shear_let(mut con, d, p.entity_id, hand) or con.player.dim != d {
+        if not self.shear_let(mut con, d, p.entity_id, hand) or con.player.dim != d or not self.bucket_let(mut con, d, p.entity_id, hand) or con.player.dim != d {
             self.send_inventory(mut con)
             return true
         }

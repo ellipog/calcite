@@ -2597,3 +2597,34 @@ En spiller fikk et av kriteriene i en advancement, eller mistet det igjen. Avbry
 | `advancement` | `str` | nei | ID-en til advancementen. |
 | `criterion` | `str` | nei | Navnet på kriteriet. |
 | `granted` | `bool` | nei | Om spilleren fikk det. Usann når det tas tilbake. |
+
+## block_harvest
+
+En spiller er i ferd med å plukke bærene av en søtbærbusk eller huleranker, som blir stående. Avbrytes hendelsen, blir bærene hengende.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 194 | 1.21 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
+| `pos` | `block_pos` | nei | Busken eller ranken. |
+| `hand` | [`enum:Hand`](types.md#hand) | nei | Hånden spilleren bruker. |
+| `items` | `list:item` | ja | Det som plukkes av. |
+
+## bucket_entity
+
+En spiller er i ferd med å ta en fisk, en aksolotl, et rumpetroll eller en svovelkube opp i en bøtte. Avbrytes hendelsen, blir den der den er, og bøtta er som før.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 195 | 1.21 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
+| `entity` | [`handle:entity`](README.md#handles) | nei | Moben. |
+| `item` | `item` | nei | Bøtta spilleren holder. |
+| `result` | `item` | nei | Bøtta med moben i. |
+| `hand` | [`enum:Hand`](types.md#hand) | nei | Hånden som holder bøtta. |

@@ -2597,3 +2597,34 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | `advancement` | `str` | 否 | 进度 ID。 |
 | `criterion` | `str` | 否 | 条件的名称。 |
 | `granted` | `bool` | 否 | 是否为达成。被撤销时为假。 |
+
+## block_harvest
+
+玩家即将采摘甜浆果丛或洞穴藤蔓上的浆果，植物本身会保留。取消后浆果仍留在上面。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 194 | 1.21 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
+| `pos` | `block_pos` | 否 | 浆果丛或藤蔓的位置。 |
+| `hand` | [`enum:Hand`](types.md#hand) | 否 | 所用的手。 |
+| `items` | `list:item` | 是 | 采摘下来的物品。 |
+
+## bucket_entity
+
+玩家即将用桶装起鱼、美西螈、蝌蚪或硫磺立方体。取消后生物留在原处，桶也保持不变。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 195 | 1.21 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
+| `entity` | [`handle:entity`](README.md#handles) | 否 | 生物。 |
+| `item` | `item` | 否 | 玩家手中的桶。 |
+| `result` | `item` | 否 | 装有生物的桶。 |
+| `hand` | [`enum:Hand`](types.md#hand) | 否 | 持桶的手。 |

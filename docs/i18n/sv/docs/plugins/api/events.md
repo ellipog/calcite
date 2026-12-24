@@ -2597,3 +2597,34 @@ En spelare fick ett av kriterierna i ett framsteg, eller blev av med det. Avbryt
 | `advancement` | `str` | nej | Framstegets id. |
 | `criterion` | `str` | nej | Kriteriets namn. |
 | `granted` | `bool` | nej | Om spelaren fick det. Falskt när det tas tillbaka. |
+
+## block_harvest
+
+En spelare är på väg att plocka bären av en sötbärsbuske eller grottrankor, som står kvar. Avbryts händelsen sitter bären kvar.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 194 | 1.21 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
+| `pos` | `block_pos` | nej | Busken eller rankan. |
+| `hand` | [`enum:Hand`](types.md#hand) | nej | Handen spelaren använder. |
+| `items` | `list:item` | ja | Det som plockas av. |
+
+## bucket_entity
+
+En spelare är på väg att ta upp en fisk, en axolotl, ett grodyngel eller en svavelkub i en hink. Avbryts händelsen stannar den där den är, och hinken är som förut.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 195 | 1.21 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
+| `entity` | [`handle:entity`](README.md#handles) | nej | Moben. |
+| `item` | `item` | nej | Hinken spelaren håller. |
+| `result` | `item` | nej | Hinken med moben i. |
+| `hand` | [`enum:Hand`](types.md#hand) | nej | Handen som håller hinken. |
