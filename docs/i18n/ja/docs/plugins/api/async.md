@@ -83,7 +83,7 @@ int32_t calcite_v1_async_socket(uint64_t ctx, uint32_t kind, const uint8_t* addr
 
 | 引数 | 型 | 説明 |
 | --- | --- | --- |
-| `kind` | [`enum:SocketKind`](types.md#socketkind) | プロトコルは TCP、UDP、WebSocket のいずれか。 |
+| `kind` | [`enum:SocketKind`](types.md#socketkind) | プロトコルは TCP、UDP、WebSocket、TLS のいずれか。 |
 | `address` | `str` | `host:port`、または `ws://` か `wss://` で始まる URL。 |
 | `callback` | `u32` | コールバック番号。 |
 

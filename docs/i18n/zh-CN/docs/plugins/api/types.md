@@ -283,6 +283,7 @@ description: calcite_v1 的枚举及批量记录布局。
 | `tcp` | 0 | TCP 连接。 |
 | `udp` | 1 | UDP 套接字。 |
 | `websocket` | 2 | WebSocket 连接。 |
+| `tls` | 3 | 使用 TLS 加密的 TCP 连接，始终会检查服务器的证书。地址中换行之后的 PEM 证书会代替系统的证书受到信任。 |
 
 ### ProtocolState
 

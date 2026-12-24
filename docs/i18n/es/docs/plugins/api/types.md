@@ -283,6 +283,7 @@ Los tipos de sockets asíncronos.
 | `tcp` | 0 | Una conexión TCP. |
 | `udp` | 1 | Un socket UDP. |
 | `websocket` | 2 | Una conexión WebSocket. |
+| `tls` | 3 | Una conexión TCP cifrada con TLS, a un servidor cuyo certificado siempre se comprueba. Los certificados en PEM tras un salto de línea en la dirección sustituyen a los del sistema. |
 
 ### ProtocolState
 

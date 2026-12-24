@@ -283,6 +283,7 @@ Typer asynkrone sockets.
 | `tcp` | 0 | En TCP-tilkobling. |
 | `udp` | 1 | En UDP-socket. |
 | `websocket` | 2 | En WebSocket-tilkobling. |
+| `tls` | 3 | En TCP-tilkobling kryptert med TLS, til en server som alltid får sertifikatet sitt kontrollert. Sertifikater i PEM etter et linjeskift i adressen brukes i stedet for systemets. |
 
 ### ProtocolState
 
