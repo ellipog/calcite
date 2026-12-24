@@ -227,6 +227,7 @@ pub fn strike(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 | `show_tile` | 方块实体的其他数据。 | `pos`、`type` 和 `data`。 |
 | `show_crack` | 正在被破坏的方块。 | `pos`；`id`，每个所显示方块各用一个数字；`stage`，0 到 9。 |
 | `show_level_event` | 世界事件。 | `pos`、`event` 和 `data`；事件需要歌曲时用 `record`，即那张唱片的物品。 |
+| `show_map` | 地图上的内容。 | `map`、`scale`、`locked`，`icons`（每个含 `type`、`x`、`y`、`rotation`，可能有 `name`），以及 `x`、`y`、`width`、`height` 和 `colors`，即图像中变化的部分。 |
 | `show_experience` | 其他经验条。 | `progress`、`level` 和 `total`。 |
 | `show_health` | 其他生命值和饥饿值，或恢复玩家自己的。 | `health`、`food` 和 `saturation`。 |
 | `health_scale` | 把满生命值显示为这么多点，两点为一颗心，持续到玩家离开。 | `scale` 和 `on`。 |
@@ -261,6 +262,7 @@ pub fn strike(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 | --- | --- | --- |
 | `get_ray` | 一条线最先碰到的方块：`at`、`block` 和 `face`。 | `from`；`to`；`solid`，1 表示只看阻挡移动的方块；`fluids`，1 表示液体源，2 表示任何液体。 |
 | `get_near` | `entities`，一个区域内所有对象的句柄；`boxes`，每个对象六个 double。 | `box`，六个 double。 |
+| `get_burn` | 物品作为燃料燃烧的 `ticks`，不能燃烧时为 0。高炉和烟熏炉会更快耗尽它。 | 物品 `item`。 |
 | `get_saved` | 玩家保存的 `data`、一项统计的 `count`，或其首次到来、上次登录和上次出现的时间。玩家不必在线。 | `uuid`，以及 `kind` 和 `value`，或 `times`。 |
 
 ### 状态词 {#states}

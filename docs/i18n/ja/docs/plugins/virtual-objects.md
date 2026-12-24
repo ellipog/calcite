@@ -123,7 +123,7 @@ form.checkbox("gift", "Wrap it")
 
 ## カメラとボーダー {#camera-and-border}
 
-カメラには `world`、`pos`（double 3 個）、任意の `rotation`（ヨーとピッチ、float 2 個）を指定します。同じワールドの送信済みチャンクで、範囲内の場合に有効です。ボーダーには `center`（double 2 個）、`size`（double）、`warning_blocks`、`warning_time`（非負整数、時間は秒）を指定でき、省略時はバニラの既定値を使います。ハンドルが最大のものが優先され、非表示にすると次の表示かゲーム本来の表示に戻ります。実際のボーダーは変わりません。
+カメラには `world`、`pos`（double 3 個）、任意の `rotation`（ヨーとピッチ、float 2 個）を指定します。同じワールドの送信済みチャンクで、範囲内の場合に有効です。ボーダーには `center`（double 2 個）、`size`（double）、`warning_blocks`、`warning_time`（非負整数、時間は tick）を指定でき、省略時はバニラの既定値を使います。`target`（double）と `ticks`（非負整数）を指定すると、その tick 数をかけて `size` から `target` へ動きます。ハンドルが最大のものが優先され、非表示にすると次の表示かゲーム本来の表示に戻ります。実際のボーダーは変わりません。
 
 ## 仮想 HUD {#virtual-hud}
 

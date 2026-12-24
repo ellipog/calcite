@@ -42,6 +42,13 @@ What a converted plugin gets that a running Paper 26.4.1 was recorded to do othe
 | `Locale.getDisplayCountry(Locale)` and the like give names in about 200 languages. | In 23 of them, English among them. For another it's the English name, which is what Java gives where it has no translation. | The rest of CLDR's names, 8 KB a language in each plugin that asks for them. |
 | `getDisplayCountry()` and the like without a locale give names in the default one, which a plugin can set. | They're always in English. | Taking the 23 languages along in each plugin that asks for an English name. |
 
+## Random numbers
+
+| On Paper | In a converted plugin | What the same would take |
+| --- | --- | --- |
+| `nextGaussian()` of a `SplittableRandom` with a seed, or of a plugin's own `RandomGenerator`, comes from McFarland's tables. | It's spread the same, but the numbers are others. `Random.nextGaussian()` gives Java's own. | Those tables, 8 KB in each plugin that asks. |
+| `RandomGenerator.of` starts its generators from numbers nobody can foretell. | The same, by the algorithm of that name. `RandomGeneratorFactory`, which can give one a seed, isn't there. | A recording of what Java makes of a seed for each of ten algorithms. |
+
 ## Requests to the web
 
 | On Paper | In a converted plugin | What the same would take |

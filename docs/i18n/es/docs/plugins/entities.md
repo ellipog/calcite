@@ -227,6 +227,7 @@ Y estas solo cambian lo que muestra el cliente de un jugador, hasta que el servi
 | `show_tile` | Otros datos en una entidad de bloque. | `pos`, `type` y `data`. |
 | `show_crack` | Un bloque que se rompe. | `pos`, `id`, un número para cada bloque mostrado, y `stage`, de 0 a 9. |
 | `show_level_event` | Un evento de nivel. | `pos`, `event` y `data`, o `record`, el objeto del disco cuya canción toma un evento. |
+| `show_map` | Lo que hay en un mapa. | `map`, `scale`, `locked`, `icons`, cada uno con `type`, `x`, `y`, `rotation` y quizá `name`, y `x`, `y`, `width`, `height` y `colors`, la parte de la imagen que cambia. |
 | `show_experience` | Otra barra de experiencia. | `progress`, `level` y `total`. |
 | `show_health` | Otros corazones y otra comida, o los suyos de nuevo. | `health`, `food` y `saturation`. |
 | `health_scale` | La salud completa como tantos puntos, dos por corazón, hasta que se va. | `scale` y `on`. |
@@ -261,6 +262,7 @@ Y de un mundo, con `world_act`:
 | --- | --- | --- |
 | `get_ray` | El primer bloque que toca una línea: `at`, `block` y `face`. | `from`, `to`, `solid`, 1 para solo lo que impide el paso, y `fluids`, 1 para fuentes y 2 para cualquiera. |
 | `get_near` | `entities`, los handles de lo que hay en una caja, y `boxes`, seis double para cada uno. | `box`, seis double. |
+| `get_burn` | Cuántos `ticks` arde un objeto como combustible, 0 si no arde. Un alto horno o un ahumador lo gasta más rápido. | `item`, el objeto. |
 | `get_saved` | Los `data` guardados de un jugador, el `count` de una estadística, o cuándo llegó por primera vez, entró por última vez y se le vio por última vez. No hace falta que esté conectado. | `uuid`, y `kind` y `value`, o `times`. |
 
 ### Estados {#states}
