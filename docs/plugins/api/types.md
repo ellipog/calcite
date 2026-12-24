@@ -65,6 +65,7 @@ The registries a namespaced ID is resolved in or registered into.
 | `loot_table` | 22 | Loot tables. |
 | `dimension` | 23 | Dimensions (level stems). |
 | `villager_profession` | 24 | Villager professions. |
+| `map_decoration_type` | 25 | What marks on maps look like, `live_map_mark`'s. |
 
 ### Heightmap
 
@@ -116,6 +117,15 @@ How a block change is applied, as vanilla's `setBlock` flags. The usual value is
 | `skip_shape_update_on_wire` | 128 | Skip redstone wire's shape updates around the block. |
 | `skip_block_entity_sideeffects` | 256 | The block entity taken away does nothing as it goes: a container doesn't drop what it holds. |
 | `skip_on_place` | 512 | Don't run the new block's `onPlace`. |
+
+### BlockPlaceFlag
+
+How a custom block was placed or taken away, in `BlockPlaceCall`'s `moved`. A bit set.
+
+| Value | Number | Means |
+| --- | --- | --- |
+| `piston` | 1 | A piston moved it. |
+| `skip_side_effects` | 2 | For `remove`: it was taken away with `BlockUpdate`'s `skip_block_entity_sideeffects`, as `/setblock`, `/fill`, `/clone` and pistons do, so what its block entity holds isn't dropped. |
 
 ### Priority
 
@@ -240,6 +250,7 @@ What an async file operation does, inside the plugin's own folder.
 | `append` | 2 | Appends to the file. |
 | `delete` | 3 | Removes the file. |
 | `list` | 4 | Lists a folder's names, one per line. |
+| `entries` | 5 | Lists what's in a folder by name, one per line: its size in bytes, -1 for a folder, when it last changed in milliseconds since 1970, and its name, with a space between them. Links are left out. Since 1.22. |
 
 ### PackSource
 
@@ -311,10 +322,95 @@ Why the host calls a plugin's `calcite_v1_on_call`. The input, if any, is read w
 | `config_task` | 8 | A configuration task step. The target is the task handle. At start, input is the client's NUL-separated channel list (possibly empty). On reply it is the channel as a protocol string followed by the payload. |
 | `reload` | 9 | The plugin was reloaded live, after its new version's `calcite_v1_on_load` succeeded and it took over. The target is 0 and the input the version it replaced, as UTF-8. |
 | `rpc` | 10 | A management server client called a method registered with `rpc_register`. The target is the method handle and the input the request's `params` as JSON text, empty when it has none. The result, set with `invocation_output`, is JSON text, and none answers `null`. A negative status answers error -32603, with the output text, at most 1 KiB, as its `data`, and isn't a fault, as a service's failure isn't; a panic or a budget stop answers it with no `data`. |
-| `callback` | 11 | A custom block's or entity type's callback, one its `callbacks` names, called on the plugin that registered the type. The target is the type's registry entry handle. The input is the callback's bit, a `BlockCallback` or `EntityCallback`, as a little-endian u32, then the layout that callback names. It runs on the tick thread, in the block's or entity's region, on the tick budget: `use`, `break` and `interact` as the player acts, an entity's `tick` and then its `physics` as its turn ends, its `hurt` after the combat chain, and a block's `neighbor`, `place`, `tick` and `random_tick` as the step that brought them about ends, in the order they were brought about. It can read and set the blocks of its region. The answer is empty, or for `use` and `interact` one byte, 1 when the plugin handled it and the template's own doesn't run, or for `hurt` one byte, 1 to accept the hit, or for `physics` a `Vec3`, or for `neighbor`, `tick`, `random_tick` and `place` a little-endian u32 delay of 1 to 72000 ticks, which schedules a tick at the block's position when the block there is still that state. Any other answer is a failure, and a call that fails does nothing more. |
+| `callback` | 11 | A custom block's, item's or entity type's callback, one its `callbacks` names, called on the plugin that registered the type. The target is the type's registry entry handle. The input is the callback's bit, a `BlockCallback`, `ItemCallback` or `EntityCallback`, as a little-endian u32, then the layout that callback names. It runs on the tick thread, in the block's or entity's region, on the tick budget: `use`, `before_break`, `break` and `interact` as the player acts, an entity's `tick` and then its `physics` as its turn ends, its `hurt` after the combat chain, and a block's `neighbor`, `place`, `tick` and `random_tick` as the step that brought them about ends, in the order they were brought about. It can read and set the blocks of its region. The answer is empty, or for `use`, `fall_on`, `before_break`, `interact`, `finish` and `release` one byte, 1 when the plugin handled it and the template's own doesn't run, or for `drops`, `pick`, `stacked_on` and `stacked_on_me` stacks, or for `hurt` one byte, 1 to accept the hit, or for `physics` a `Vec3`, or for `neighbor`, `tick`, `random_tick` and `place` a little-endian u32 delay of 1 to 72000 ticks, which schedules a tick at the block's position when the block there is still that state. Any other answer is a failure, and a call that fails does nothing more. |
 | `dialog` | 12 | The player's first valid answer to a virtual dialog, sent only to its owner on the client budget. The target is the virtual object handle. Input is an NBT compound with player (a Long player handle), button (an Int, zero-based) and fields (a compound of the dialog's inputs by name: an untrusted String for a text box, the chosen ID as a String for a choice, 0 or 1 as a Byte for a checkbox and a Float for a slider). Its return value is a status, not a packet. |
 | `service_undo` | 13 | An opted-in service invocation was undone. Delivered after the outermost call ends, in the invocation's scope, with the original service handle and input. |
 | `frame` | 14 | A raw protocol frame on a connection this plugin claimed with `connection_translate`, or its close or login-accepted notice. `target` packs the protocol state (`target & 0xFF`), `FrameDirection` (`(target >> 8) & 0xFF`: 0 serverbound, 1 clientbound, 2 closed, 3 accepted) and wire packet ID (`target >> 16`, or 0 on `closed` and `accepted`). The input (`packet_read` or `invocation_input`) is the packet body without its length or packet ID, empty on `closed`, or the resolved profile NBT on `accepted`. Use `packet_cancel` to drop, `packet_replace` to keep the same packet ID with a new body, `frame_replace` to change both packet ID and body, and `frame_emit` to emit extra frames in either direction (`clientbound` only on `accepted`). On `closed`, the call is read-only. If a `frame` call fails or traps, Calcite fails closed and disconnects the client. |
+| `live` | 15 | A call of the plugin's live instance. The target is a `LiveCall` and the input what that call says. |
+
+### LiveCall
+
+What the server calls a live instance for, beside the calls every plugin gets.
+
+| Value | Number | Means |
+| --- | --- | --- |
+| `start` | 1 | The worlds are open. It's the first call of the instance, and comes again after a fault or a reload, before anything else. After a call that panicked or ran out of time or memory it's a new instance, as the old one's memory is freed. After one that returned a negative status it's the same instance with its memory, which starts over: `chunk_load`, `entity_load` and `player_join` come again for all there is. What a failed call changed with the `live_*` functions stays, and what it asked of the others, `data_write` too, is dropped. No input. |
+| `stop` | 2 | The instance's last call, after `save`: the server is stopping, before its last save, or the plugin is being reloaded. Where the new version is refused after that, the old one goes on and the same instance gets `start` again. No input. |
+| `level_tick` | 3 | A world's block entities have ticked. Input: the world's handle as a little-endian `u64`. |
+| `tick_end` | 4 | Every world has ticked. No input. |
+| `chunk_load` | 5 | A chunk with block entities of the plugin's is fully loaded. Input: the world's handle as a little-endian `u64`, the chunk's X and Z as little-endian `i32`s, then for each of those block entities its X, Y and Z as little-endian `i32`s and its block state as a little-endian `u32`. |
+| `save` | 6 | The server is about to save everything, or `stop` comes next: write what changed. No input. |
+| `chunk_unload` | 7 | A chunk with block entities of the plugin's is no longer fully loaded: write what changed in it. Input as for `chunk_load`. |
+| `use_block` | 8 | A player uses a block, any block with anything in hand, before the block and what they hold do anything. Input `BlockUseCall`. Answer the byte 1 if it's handled, 2 where the block is used although they sneak with something in a hand, which else only has what they hold used, or 0. |
+| `item_use_on` | 9 | A player uses one of the plugin's items on a block that didn't handle it. Input `BlockUseCall`. Answer the byte 1 if it's handled, or 0. |
+| `item_use` | 10 | A player uses what they hold in the air. Input `EntityInteractCall`, with no entity. Answer the byte 1 if it's handled, or 0. |
+| `use_entity` | 11 | A player uses an entity, any with anything in hand, before the entity does anything. Input `EntityInteractCall`. Answer the byte 1 if it's handled, or 0. |
+| `attack_block` | 12 | A player starts to break a block. Input `BlockUseCall`. Answer the byte 1 if it's handled and the block stays, or 0. |
+| `attack_entity` | 13 | A player attacks an entity. Input `EntityInteractCall`. Answer the byte 1 if it's handled and the entity isn't hurt, or 0. |
+| `menu_click` | 14 | A player clicked in a menu `live_menu_open` opened. Input `LiveMenuCall`. The plugin moves the stacks and sends the menu again. |
+| `menu_button` | 15 | A player pressed a button of a menu `live_menu_open` opened. Input `LiveMenuCall`. |
+| `menu_close` | 16 | A player closed a menu `live_menu_open` opened, left, died or had another opened in its place. Input `LiveMenuCall`. It comes after the call that did so ends. |
+| `entity_load` | 17 | An entity of one of the plugin's types came into a world, new or with its chunk, or was there as the instance started; or its data was written while it was there, by `/data` or anything else but the plugin's own live calls, so read what's kept with it again. Input `LiveEntityCall`, then a little-endian `u32`: 1 where it was there already and its data was written, else 0. For one a live call spawned it comes after that call. |
+| `entity_unload` | 18 | An entity of one of the plugin's types left a world: its chunk was saved, it went to another world, or it's gone for good. Input `LiveEntityCall`, then 1 as a little-endian `u32` where it's gone for good, else 0. It's too late to keep anything with it then: `live_entity_keep` what must last as it changes. |
+| `living_drops` | 19 | A mob died, before what it drops is there; where a live call killed it, after that call. Players and armor stands aren't asked about. Input `LiveEntityCall`, the damage type's ID with its length before it as a little-endian `u32`, then in the same way each stack. Answer nothing to leave the drops as they are, or the byte 1, then in the same way each stack it drops in their place. |
+| `reload` | 20 | The data packs were read again: tags, recipes and the rest may differ. No input. |
+| `player_join` | 21 | A player joined and is in the world, or was there as the instance started. Input: their handle as a little-endian `u64`. |
+| `player_leave` | 22 | A player is about to leave, before they're saved: they can still be read and changed. Input: their handle as a little-endian `u64`. |
+| `payload` | 23 | A player's client sent a custom payload on a channel whose namespace is the plugin's ID, registered or not. Input: the player's handle as a little-endian `u64`, the channel with its length before it as a little-endian `u32`, then the payload's data. |
+| `block_entity_data` | 24 | The server put NBT into one of the plugin's block entities: `/data`, `/setblock`, `/fill` and `/clone`, a structure, or the item it was placed from; or it came into the world without its block's `place`, as `strict` of `/setblock`, `/fill`, `/clone` and `/place template` leaves that out, with NBT or without. It comes after the block's `place` where there's one, as the step that did it ends. What a structure put there has `calcite:placed`, a byte of 1, in a chunk that's generated too, until `live_block_entity_write` puts something else there. What `live_block_entity_write` puts there isn't told. Input: the world's handle as a little-endian `u64`, X, Y and Z as little-endian `i32`s and the block state as a little-endian `u32`, then what it holds now as `live_block_entity_read` gives it. |
+| `container_read` | 25 | A hopper, hopper minecart, dropper or crafter wants to put a stack into one of the plugin's blocks whose definition has `container`, or take one out. Input: the world's handle as a little-endian `u64`, X, Y and Z as little-endian `i32`s, the block state as a little-endian `u32` and the side it's reached from as a little-endian `u32`. Answer nothing where there's no container now, else the byte 1, then for each slot that side reaches, in order, its number and its stack's length as little-endian `u32`s and the stack. |
+| `container_may` | 26 | Whether a stack may go into a slot `container_read` gave, `canPlaceItem` and `canPlaceItemThroughFace`, or be taken from it, `canTakeItem` and `canTakeItemThroughFace`. Input as for `container_read`, then the slot and 1 to take or 0 to put as little-endian `u32`s, and the stack: one that's put, or all of the slot's. Answer the byte 1 if it may, or 0. A plugin that answers `container_fits` is asked this only for a stack to take. |
+| `container_set` | 27 | A slot `container_read` gave holds another stack now. Input as for `container_read`, then the slot as a little-endian `u32` and the stack. |
+| `chunk_watch` | 28 | A player's client is about to get a chunk with block entities of the plugin's: `live_block_entity_write` what changed in them since, and the client gets that. Input: the player's handle as a little-endian `u64`, then as for `chunk_load`. |
+| `block_fit` | 29 | `/setblock` or `/fill` is about to put down one of the plugin's blocks whose definition has the `shape` callback, or a structure just did, `updateFromNeighbourShapes`. Input: the world's handle as a little-endian `u64`, X, Y and Z as little-endian `i32`s and the block state as a little-endian `u32`. Answer the state it has among the blocks around it as a little-endian `u32`, or nothing to leave it. Properties the command names keep their values. |
+| `projectile_hit` | 30 | A projectile hit a block, any block, where one of the plugin's has the `projectile` callback. It comes as the step that did it ends: a thrown item is gone by then, and what came of it, though nothing did where the block's definition `absorbs` it. Input: the world's, the projectile's and its owner's handles as little-endian `u64`s, the last 0 where that isn't a player here, X, Y and Z of the block as little-endian `i32`s, its state and the side as little-endian `u32`s, where it hit as three little-endian `f64`s, the projectile's type with its length before it as a little-endian `u32`, then the stack a thrown item or an arrow is, if any. |
+| `block_entity_read` | 31 | The server is about to read one of the plugin's block entities: `/data`, `/clone`, `/loot`, `/execute if`, a player who saves a structure block, picks the block with its data or copies it with F3+I. `live_block_entity_write` what changed in it. A structure block that redstone has save finds what was written last. Input as for `block_fit`. No answer. |
+| `block_mined` | 32 | A player broke a block, right after `mineBlock` wore what they hold and before the block drops anything. Input: the player's and the world's handles as little-endian `u64`s, X, Y and Z as little-endian `i32`s, the state the block had as a little-endian `u32`, 1 as a little-endian `u32` where `mineBlock` was called or 0 in creative, then the stack in their main hand now. No answer. |
+| `entity_hit` | 33 | A player's attack hit a living entity, or a spear's stab did, right before the weapon's `hurtEnemy`: the damage is done, the weapon isn't worn yet. The hand is the weapon's. An armor stand can't be read or changed during the call. Input `EntityInteractCall`. No answer. |
+| `entity_seen` | 40 | A player starts to see an entity whose `live_entity_spawn_data` asked for it. Input `LiveEntityCall`, then the player's handle as a little-endian `u64`. Answer the payload they get with it, or nothing for one who gets no more than any entity's packets. |
+| `entity_dismount` | 41 | A rider left an entity of one of the plugin's types: by itself, by the plugin, or as either was removed. Input `LiveEntityCall` for the vehicle, the rider's handle as a little-endian `u64`, then where the server puts it as a `Vec3`. Answer nothing, or a `Vec3` to put it there instead, a player too. The answer isn't used where the vehicle or the rider is gone by then. One that a live call of the plugin's brought about is `live_event`'s to take before that call ends, and is called after it otherwise. |
+| `entity_save` | 42 | An entity of one of the plugin's types is about to be saved, with its chunk, the world, the player who rides it or in a structure, or to be taken to another dimension; or its data is about to be read, by `/data`, `nbt=` in a selector and the like, which asks at most once a tick. A live call can't be made within another, so what a live call reads or runs is what was kept last. Input `LiveEntityCall`. Answer what's kept with it from now on, as `live_entity_keep` takes it, or nothing to leave that as it is. |
+| `entity_tick` | 43 | An entity of a type `live_entity_watch` asked for is about to tick, riding or not. Input `LiveEntityCall`. No answer. |
+| `item_come` | 44 | An item entity with one of the plugin's items came into a world, new or with its chunk, where `live_entity_watch` asked for it, and no client has it yet: the plugin may take it out with `live_entity_remove` and put an entity of its own there. Input `LiveEntityCall`. No answer. |
+| `craft` | 45 | What a crafting grid makes by a recipe of one of the plugin's `recipe_serializer`s whose definition has `crafting`, `CustomRecipe`'s `matches` and `assemble`: in a crafting table, a player's own grid or a crafter, before the recipes after it in the recipe manager's order. Input: the grid's width and height as little-endian `u32`s, trimmed to what's in it as `CraftingInput` is, the recipe's ID with its length before it as a little-endian `u32`, then in the same way each slot's stack, row by row, with a count of 1. Answer the stack it makes, or nothing where it doesn't match. The answer is kept for the same grid until the recipes are read again or the instance starts anew, so it can depend on nothing else. |
+| `map_mark_check` | 46 | A map someone carries in a hand was drawn anew where one of the plugin's marks is, `checkBanners`: the plugin may change it with `live_map_mark` or take it off with `live_map_unmark` where what it stood for isn't there any more. It comes by the column of blocks the mark was put at, soon after that's drawn, for a map that isn't locked and in a dimension without a ceiling. Input: the world's handle as a little-endian `u64`, the map's ID as a little-endian `i32`, the mark's key with its length before it as a little-endian `u32`, then its data. No answer. |
+| `container_fits` | 60 | `container_may` for a stack to put, asked once for every slot: which of those `container_read` gives the stack may go into, by `canPlaceItem` and `canPlaceItemThroughFace`. Input as for `container_read`, then the stack. Answer the byte 1, then the numbers of those slots as little-endian `u32`s in any order, none where it goes into none. Leave out a slot with no room for it now, which nothing would go into anyway: a hopper asks this first, and reads the container only where there's a slot. Where the block is no container at that side, answer the byte 1 alone. A plugin that answers nothing, or 0, is asked `container_may` for each slot instead from then on, till its instance starts anew, so answer it for all of the plugin's containers or for none. |
+
+### LiveWatch
+
+What `live_entity_watch` asks for, bits to combine.
+
+| Value | Number | Means |
+| --- | --- | --- |
+| `come` | 1 | `entity_load` and `entity_unload` for them, as for the plugin's own. |
+| `tick` | 2 | `entity_tick` before each of their ticks. |
+| `items` | 4 | For `minecraft:item`, and alone: `item_come` for each with one of the plugin's items. |
+
+### LiveUpdate
+
+What `live_block_update` tells.
+
+| Value | Number | Means |
+| --- | --- | --- |
+| `neighbors` | 0 | `updateNeighborsAt`: the six blocks around it. |
+| `neighbors_except` | 1 | `updateNeighborsAtExceptFromFacing`: the blocks around it but the one on `side`. |
+| `comparators` | 2 | `updateNeighbourForOutputSignal`: the comparators that read it. |
+| `one` | 3 | `neighborChanged` for the block itself. |
+| `clients` | 4 | `sendBlockUpdated`: the block and its block entity are sent again. |
+| `shapes` | 5 | `updateNeighbourShapes`: the blocks around it fit themselves to the state `source` there. |
+| `indirect` | 6 | `updateIndirectNeighbourShapes`: the blocks that the state `source` there reaches farther away, as redstone dust does. |
+
+### LiveSignal
+
+Which redstone signal `live_signal` reads.
+
+| Value | Number | Means |
+| --- | --- | --- |
+| `best` | 0 | `getBestNeighborSignal`: the strongest signal the blocks around it give it. |
+| `from` | 1 | `getSignal`: what the block at the position gives a block on its other side from `side`. |
+| `direct_from` | 2 | `getDirectSignal`, as `from`. |
+| `direct_to` | 3 | `getDirectSignalTo`: the strongest direct signal the blocks around it give it. |
+| `analog` | 4 | `getAnalogOutputSignal`: what a comparator on `side` reads from it. |
 
 ### TranslateFlag
 
@@ -352,12 +448,25 @@ A custom block's callbacks, a bit each, as its definition's `callbacks` names th
 
 | Value | Number | Means |
 | --- | --- | --- |
-| `neighbor` | 1 | `neighborChanged`: a block beside it changed. After the template's own, while the block is still that state. Input `BlockNeighborCall`. |
+| `neighbor` | 1 | `neighborChanged`: a block beside it changed. After the template's own, while the block is still that state. Input `BlockNeighborCall`, and for a live instance the `BlockPos` of the change after it. |
 | `tick` | 2 | `tick`: a tick scheduled at its position ran. After the template's own. Input `BlockTickCall`. |
 | `random_tick` | 4 | `randomTick`: it got a random tick. Its states tick randomly. After the template's own. Input `BlockTickCall`. |
 | `use` | 8 | `useWithoutItem` and `useItemOn`: a player used it. Before the template's own. Input `BlockUseCall`. |
 | `break` | 16 | `playerDestroy`: a player broke it. After the template's own. Input `BlockBreakCall`. |
 | `place` | 32 | `onPlace`: it was placed. After the template's own. Input `BlockPlaceCall`. |
+| `remove` | 64 | It was replaced by a block that isn't it. Input `BlockPlaceCall`, whose `state` is the state it was and `old` the one there now. Where `moved` has `skip_side_effects`, it drops nothing of what it holds. |
+| `shape` | 128 | `updateShape`: a block beside it changed shape. After the template's own. Input `BlockNeighborCall`, whose `source` is the block there and `orientation` the side it's on: 0 down, 1 up, 2 north, 3 south, 4 west, 5 east. |
+| `inside` | 256 | `entityInside`: an entity's box went into the block's space along its moves of a tick, whatever the block's shape. Once a block and tick, after the entities of its world have ticked, a player's after their own tick. Input `BlockEntityCall`. |
+| `land` | 512 | An entity moved and this is the block it's on, `getOnPosLegacy`, whether it fell or not: each move of its own while it stands there. After the same ticks as `inside`. Input `BlockEntityCall`. |
+| `step_on` | 1024 | `stepOn`: an entity is on the ground on it as blocks act on the entity, each tick. After the same ticks as `inside`. Input `BlockEntityCall`. |
+| `fall_on` | 2048 | `fallOn`: an entity landed on it from a fall. Input `BlockEntityCall`, whose `amount` is how far it fell. It's asked before the fall hurts, for anything but a player after the same ticks as `inside`, and an answer of 1 stops the hurt, for a minecart its riders'. Otherwise the block's `fall_damage`, or what it `counts_as`, says what's left of the fall. An answer changes nothing for a falling block or a TNT minecart that blows up. |
+| `projectile` | 4096 | `onProjectileHit`: a projectile hit it. Input `BlockEntityCall`, whose `side` and `at` are where, and `by` the player who shot it. The projectile may be gone by now. |
+| `minecart` | 8192 | A minecart went along it, where it's a rail: each tick, and on the first rail of a tick with `minecart_improvements`. After the same ticks as `inside`. Input `BlockEntityCall`. |
+| `neighbor_changed_entity` | 16384 | What a comparator reads of the block beside it, north, south, west or east, changed, as a container's stacks do. Input `BlockNeighborCall` whose `source` is the block there, then, for a live instance, its `BlockPos`. |
+| `before_break` | 32768 | `playerWillDestroy`: a player is breaking it, and it and its block entity are still there. Input `BlockBreakCall`. An answer of 1 has the block stay as the plugin left it, with nothing dropped, as where `removeBlock` changes nothing. |
+| `drops` | 65536 | `getDrops`: it's about to drop what it does, in place of its loot table, where `block_drops` is on. Input `BlockEntityCall`, whose `entity` is who broke it or 0 and whose `amount` is the radius of the explosion that did or 0, then the tool, a stack as live functions take them, or nothing. As a player breaks it, it and its block entity are still there. Otherwise it's asked as the step ends, before the block's own `remove`. Answer each stack to drop, with its length before it as a little-endian `u32`. A call that fails drops what the loot table says. Taken with `live_event` it isn't answered: the plugin drops the stacks itself. |
+| `pick` | 131072 | `getCloneItemStack`: a player picks it. Input `BlockEntityCall`, whose `entity` is the player and whose `amount` is 1 where its data goes on the stack too, else 0. Answer the stack with its length before it as a little-endian `u32`, or nothing for none. A call that fails picks the state's `picked` item, or else its own. |
+| `open` | 262144 | `DoorBlock.setOpen`: a mob or a wind charge opens or shuts it, a block whose definition has `door`. Input `BlockEntityCall`, whose `entity` is the mob or 0 and whose `amount` is 1 to open it and 0 to shut it. The plugin sets it, plays its sound and makes its game event. Without this callback only its `open` is set. |
 
 ### EntityCallback
 
@@ -367,9 +476,22 @@ A custom entity type's callbacks, a bit each, as its definition's `callbacks` na
 | --- | --- | --- |
 | `tick` | 1 | Its tick, after the template's own. Input `EntityTickCall`. |
 | `physics` | 2 | Its movement and physics. Input `EntityPhysicsCall`. Runs after `tick`; answer with a `Vec3` for collision-aware movement or nothing to stay still. |
-| `collide` | 4 | Its collision with other entities. Input `EntityCollideCall`. Reports overlaps only, without pushes. |
+| `collide` | 4 | Its collision with other entities, those that ride it too. Input `EntityCollideCall`. Reports overlaps only, without pushes. |
 | `interact` | 8 | A player's interaction with it, before the template's own. Input `EntityInteractCall`. |
 | `hurt` | 16 | Its hurt. Input `EntityHurtCall`. Runs after the combat chain; 1 accepts the hit, and 0 or no answer ignores it. |
+
+### ItemCallback
+
+A custom item's callbacks, a bit each, as its definition's `callbacks` names them. Each is called as a player acts, and `dispense` as a dispenser's tick ends, on the tick budget.
+
+| Value | Number | Means |
+| --- | --- | --- |
+| `use_tick` | 1 | `onUseTick`: a player went on using it for a tick, before that tick is taken from what remains. A consumable's particles and sound come first, and a stack with `minecraft:kinetic_weapon` doesn't get it. Input `ItemUseCall`. |
+| `finish` | 2 | `finishUsingItem`: its use lasted all its ticks. Input `ItemUseCall`. Answer 1 where the plugin did what it does, and what the hand holds after the call stays there; else it's used up as its `minecraft:consumable` says. Its cooldown and `minecraft:use_remainder` come after either. |
+| `release` | 4 | `releaseUsing`: the player let go of it before its use ended, still holding the same item. Input `ItemUseCall`. Answer 1 where it did something, and its cooldown and `minecraft:use_remainder` come after. |
+| `stacked_on` | 8 | `overrideStackedOnOther`: a player clicked a slot with it on the cursor. Input `ItemClickCall`. Answer nothing for the click's own effect, or what the slot and then the cursor hold instead, each a stack with its length before it as a little-endian `u32`. A change the slot doesn't allow isn't made, and the click does nothing. |
+| `stacked_on_me` | 16 | `overrideOtherStackedOnMe`: a player clicked a slot it's in, with another stack or nothing on the cursor, and that stack didn't take the click. Input and answer as `stacked_on`. |
+| `dispense` | 32 | `DispenseBehavior.execute`: a dispenser picked it to let go of. Input `ItemDispenseCall`. Answer 1 where one of the stack is used up, with a dispenser's sound and smoke; else what its `minecraft:dispense_behavior` says comes of it. |
 
 ### GoalSelector
 
@@ -602,6 +724,243 @@ How much `hide-ores-raycast` shows one player, for `player_set_visibility_profil
 | `ordinary` | 0 | The operator's settings. |
 | `strict_rays` | 1 | Lines are drawn from where the player's eyes are, and not from where they'll soon be. |
 
+### WorldFlag
+
+What holds in a world, as the bits of `WorldState.flags`. A bit set.
+
+| Value | Number | Means |
+| --- | --- | --- |
+| `raining` | 1 | It rains, as `weather_change` has it. Players see the rain grow over about five seconds. |
+| `thundering` | 2 | Thunder is on, as `weather_change` has it. It only shows while it rains too. |
+| `has_weather` | 4 | The world can have weather. Without this bit it neither rains nor thunders. |
+| `has_clock` | 8 | The world has a clock its time goes by. |
+| `fixed_time` | 16 | The world's type keeps its sky at one time, as the Nether's and the End's do. The End's clock still runs. |
+| `time_running` | 32 | The clock moves: it isn't paused, and the game rule `advance_time` is on. `/tick freeze` doesn't count, though the clock stands still then. |
+| `hardcore` | 64 | The server's world is hardcore. |
+| `pvp` | 128 | Players can hurt each other. |
+| `spawning` | 256 | Mobs spawn by themselves. |
+
+### WorldStateField
+
+What a `world_state_change` event is about, and so what its `before` and `after` hold. Later versions may add more.
+
+| Value | Number | Means |
+| --- | --- | --- |
+| `time` | 0 | `WorldState.time`, moved other than by passing. |
+| `weather` | 1 | The `raining` and `thundering` bits of `WorldFlag`: 0 clear, 1 rain, 3 thunder, 2 thunder without rain, which players see as clear. |
+| `difficulty` | 2 | `WorldState.difficulty`. |
+| `pvp` | 3 | Whether players can hurt each other, 0 or 1. |
+| `spawning` | 4 | Whether mobs spawn by themselves, 0 or 1. |
+| `time_running` | 5 | Whether the clock moves, 0 or 1, which `/tick freeze` doesn't change. |
+
+### StateCause
+
+What changed a world's state or a game rule. Later versions may add more.
+
+| Value | Number | Means |
+| --- | --- | --- |
+| `command` | 0 | A command, whoever ran it. |
+| `sleep` | 1 | Players slept through the night. |
+| `cycle` | 2 | The weather's own cycle. |
+| `plugin` | 3 | A plugin's `world_set_*` call. |
+| `client` | 4 | An operator, in their game's menus. |
+| `management` | 5 | The management server. |
+| `test` | 6 | A game test's environment. |
+
+### SoundSource
+
+Which volume setting a sound follows.
+
+| Value | Number | Means |
+| --- | --- | --- |
+| `master` | 0 | Master. |
+| `music` | 1 | Music. |
+| `records` | 2 | Jukeboxes and note blocks. |
+| `weather` | 3 | Weather. |
+| `blocks` | 4 | Blocks. |
+| `hostile` | 5 | Hostile mobs. |
+| `neutral` | 6 | Friendly mobs. |
+| `players` | 7 | Players. |
+| `ambient` | 8 | Ambient. |
+| `voice` | 9 | Voice. |
+| `ui` | 10 | The interface. |
+
+### LiveClip
+
+Which shape of a block a line meets, `ClipContext.Block`.
+
+| Value | Number | Means |
+| --- | --- | --- |
+| `collider` | 0 | Its collision shape. |
+| `outline` | 1 | Its outline. |
+| `visual` | 2 | Its visual shape. |
+| `fall_damage` | 3 | Its collision shape, or a whole block where it resets falls. |
+
+### LiveClipFluid
+
+Which fluids a line meets, `ClipContext.Fluid`.
+
+| Value | Number | Means |
+| --- | --- | --- |
+| `none` | 0 | None. |
+| `source` | 1 | Sources. |
+| `any` | 2 | All. |
+| `water` | 3 | Water. |
+
+### LiveExplosion
+
+What an explosion does to blocks, `Level.ExplosionInteraction`.
+
+| Value | Number | Means |
+| --- | --- | --- |
+| `none` | 0 | Nothing. |
+| `block` | 1 | Breaks them, as a bed does. |
+| `mob` | 2 | Breaks them where mobs may. |
+| `tnt` | 3 | Breaks them, as TNT does. |
+| `trigger` | 4 | Triggers them, as a wind charge does. |
+
+### LiveLight
+
+Which light `live_light` reads.
+
+| Value | Number | Means |
+| --- | --- | --- |
+| `sky` | 0 | The sky's, not less at night. |
+| `block` | 1 | What blocks give. |
+| `both` | 2 | `getMaxLocalRawBrightness`: the brighter of the two, with the sky's as dark as it is now. |
+
+### LiveEntities
+
+Which entities `live_entities` gives. A bit set.
+
+| Value | Number | Means |
+| --- | --- | --- |
+| `players` | 1 | Players. |
+| `items` | 2 | Item entities. |
+| `living` | 4 | Other living entities. |
+| `own` | 8 | Entities of the plugin's types. |
+| `others` | 16 | The rest. |
+
+### LiveRemove
+
+How `live_entity_remove` takes an entity away.
+
+| Value | Number | Means |
+| --- | --- | --- |
+| `discard` | 0 | It's gone, as `discard` does. |
+| `kill` | 1 | It dies, as `kill` does, with what it drops. |
+
+### LivePlace
+
+How `live_entity_place` moves an entity.
+
+| Value | Number | Means |
+| --- | --- | --- |
+| `set` | 0 | `setPos` and its rotation: clients see it move there. For a player, only the server's side changes. |
+| `teleport` | 1 | `teleportTo`: clients see it there at once. |
+
+### LiveMover
+
+What moves an entity, `MoverType`.
+
+| Value | Number | Means |
+| --- | --- | --- |
+| `self` | 0 | Itself. |
+| `player` | 1 | A player. |
+| `piston` | 2 | A piston. |
+| `shulker_box` | 3 | A shulker box. |
+| `shulker` | 4 | A shulker. |
+
+### LiveField
+
+A number of an entity's that `live_entity_set` sets. One that says whether something is so is 0 or 1. Distances are in blocks.
+
+| Value | Number | Means |
+| --- | --- | --- |
+| `on_ground` | 0 | Whether it's on the ground. |
+| `fall_distance` | 1 | How far it has fallen, in blocks. |
+| `fire_ticks` | 2 | For how many ticks it burns. |
+| `no_gravity` | 3 | Whether gravity doesn't pull it. |
+| `air` | 4 | Its air, in ticks. |
+| `invulnerable` | 5 | Whether it can't be hurt. |
+| `silent` | 6 | Whether it makes no sounds. |
+| `glowing` | 7 | Whether it glows. |
+| `invisible` | 8 | Whether it's invisible. |
+| `head_yaw` | 9 | Its head's yaw, in degrees. A plugin's own entity has one from when it's first set, sent as a living entity's is. It isn't saved. |
+| `body_yaw` | 10 | Its body's yaw, in degrees. It isn't sent, as clients work it out themselves, and does nothing for a plugin's own entity. |
+| `health` | 11 | Its health, in half hearts. |
+| `item_age` | 12 | An item entity's age, in ticks. |
+| `pickup_delay` | 13 | For how many ticks an item entity can't be picked up. |
+| `portal_cooldown` | 14 | For how many ticks it can't use a portal. |
+| `exhaustion` | 15 | What's added to a player's food exhaustion, of which 4 take a point of saturation or food. |
+| `no_physics` | 16 | Whether it goes through blocks. |
+| `sneaking` | 17 | Whether it sneaks. |
+| `fire_immune` | 18 | Whether fire doesn't hurt an item entity, a player or a plugin's own entity. A player's and a plugin's own entity's aren't saved. |
+| `gliding` | 64 | Whether a living entity glides, with an elytra or not. The server stops a player who can't glide on their next tick. |
+| `closed` | 65 | Whether nothing gets on it but by `live_entity_ride` with `force` or `/ride`. The plugin's own entities are always so. It isn't saved. |
+| `shaken` | 66 | A boat or a minecart shakes as one that's hit does, with this damage on it, which goes down by 1 a tick: it breaks as the next hit takes it past 40. |
+| `sitting` | 67 | Whether a wolf, a cat, a parrot or a nautilus is in its sitting pose. |
+| `float_ticks` | 68 | For how many ticks a player has floated in the air, by themselves and on what they steer: the server kicks one who floats for longer than 80. Set 0 each tick for one who's held up. |
+| `furnace_fuel` | 69 | A furnace minecart's fuel, in ticks. |
+| `step_height` | 70 | The base value of a living entity's step height attribute, in blocks. It's saved. |
+| `xxa` | 71 | How a mob walks to its left by itself, `xxa`, below 0 to its right, till it decides on its next move. |
+| `zza` | 72 | How a mob walks ahead by itself, `zza`, below 0 backwards, till it decides on its next move. |
+| `no_action_time` | 73 | How many ticks a living entity has done nothing for: a mob past 100 doesn't stroll, and nothing comes of it for the others. |
+| `breathes` | 74 | How a player breathes: 0 as in vanilla, 1 under water too, as with water breathing, 2 not at all, as with their eyes under water, wherever they are. It isn't saved. |
+| `unseen` | 75 | Whether mobs see a player from no more than 2 blocks away, `getVisibilityPercent` 0, and those that go after them or are angry at them let go of them on every 16th of their ticks. It isn't saved. |
+| `box_width` | 76 | The width of a player's box, in blocks, in place of their pose's, or 0 for that again. It isn't saved. |
+| `box_height` | 77 | The height of a player's box, in blocks, in place of their pose's, or 0 for that again. It isn't saved. |
+| `box_eyes` | 78 | How far a player's eyes are above their feet, in blocks, in place of their pose's, or 0 for that again. It isn't saved. |
+| `heavy` | 79 | Whether a player under water counts as not under it, `isUnderWater`, so that they walk there and don't start to swim. Their breath and how fast they dig don't go by it. It isn't saved. |
+| `damage_cooldown` | 80 | For how many more ticks a living entity takes only the damage past what last hurt it, `damageCooldownTime`: it counts while it's over 10. |
+| `needs_sync` | 81 | Whether its place and motion are sent at its next update, `needsSync`, though it may not be due one. |
+
+### LiveSlot
+
+Where an entity has a stack.
+
+| Value | Number | Means |
+| --- | --- | --- |
+| `main_hand` | 0 | Its main hand. |
+| `off_hand` | 1 | Its offhand. |
+| `feet` | 2 | Its feet. |
+| `legs` | 3 | Its legs. |
+| `chest` | 4 | Its chest. |
+| `head` | 5 | Its head. |
+| `body` | 6 | Its body, such as a horse's armor. |
+| `saddle` | 7 | Its saddle. |
+| `item` | 8 | The stack an item entity is, or the first `item` in the `data` of one of the plugin's types. |
+
+### LiveActKind
+
+What `live_act` does.
+
+| Value | Number | Means |
+| --- | --- | --- |
+| `use_item_on` | 0 | Uses the block at the position, then the stack on it, as a right click does. |
+| `use_item` | 1 | Uses the stack in the air. |
+| `use_entity` | 2 | Uses the entity, then the stack on it. |
+| `attack_entity` | 3 | Hits the entity. |
+| `hit_block` | 4 | Starts to break the block, as a left click does, without breaking it. |
+| `break_block` | 5 | Breaks the block with the stack, `ServerPlayerGameMode.destroyBlock`. |
+| `place_only` | 6 | Uses the stack on the block without using the block first. |
+| `use_block` | 7 | Uses the block with the stack, `useItemOn` and then `useWithoutItem`, and nothing after it, whether they sneak or not. |
+| `eat` | 8 | Has the player `entity` eat or drink one of the stack at once, `finishUsingItem`. It does nothing with food they can't eat, or with a stack that's neither. Only `entity` and the kind are read, and what's left over that doesn't fit the stack is the player's. |
+
+### LiveMenuInput
+
+What a player did in a plugin's menu, `ContainerInput`.
+
+| Value | Number | Means |
+| --- | --- | --- |
+| `pickup` | 0 | Clicked a slot. |
+| `quick_move` | 1 | Clicked a slot with shift. |
+| `swap` | 2 | Pressed a number key or the offhand key over a slot. |
+| `clone` | 3 | Clicked a slot with the middle button. |
+| `throw` | 4 | Pressed the drop key over a slot. |
+| `quick_craft` | 5 | Dragged over slots. |
+| `pickup_all` | 6 | Double-clicked a slot. |
+
 ### DataFolderKind
 
 What a path in the plugin's data folder is.
@@ -791,6 +1150,66 @@ A custom block's `neighbor` callback, after the 4-byte callback bit. 40 bytes, a
 | `moved` | `u32` | 32 | 1 where a piston moved it, else 0. |
 | `orientation` | `u32` | 36 | The index of the vanilla `Orientation` the update came with, `getIndex`, from 0 to 47, where the world has `redstone_experiments`; else 4294967295, `u32` max. |
 
+### BlockEntityCall
+
+What an entity did to a custom block, after the 4-byte callback bit. 80 bytes, aligned to 8.
+
+| Field | Type | Offset | Means |
+| --- | --- | --- | --- |
+| `world` | `u64` | 0 | The world's handle. |
+| `x` | `i32` | 8 | X. |
+| `y` | `i32` | 12 | Y. |
+| `z` | `i32` | 16 | Z. |
+| `state` | `u32` | 20 | The block's runtime block-state ID. |
+| `entity` | `u64` | 24 | The entity's handle, a player's entity too. |
+| `by` | `u64` | 32 | The handle of the player the entity is, or who's behind it, or 0. |
+| `side` | `u32` | 40 | The side it met: 0 down, 1 up, 2 north, 3 south, 4 west, 5 east. |
+| `reserved` | `u32` | 44 | Zero. |
+| `amount` | `f64` | 48 | How much of it, as the callback says. |
+| `at_x` | `f64` | 56 | Where the entity was, or where it hit, X. |
+| `at_y` | `f64` | 64 | Where the entity was, or where it hit, Y. |
+| `at_z` | `f64` | 72 | Where the entity was, or where it hit, Z. |
+
+### ItemUseCall
+
+A custom item's use, after the 4-byte callback bit. The stack in use comes after it, as live functions take one. 32 bytes, aligned to 8.
+
+| Field | Type | Offset | Means |
+| --- | --- | --- | --- |
+| `world` | `u64` | 0 | The world's handle. |
+| `player` | `u64` | 8 | The player's handle. |
+| `hand` | `u32` | 16 | 0 for the main hand, 1 for the off hand. |
+| `remaining` | `i32` | 20 | How many ticks of the use remain. |
+| `duration` | `i32` | 24 | How many ticks the use lasts. |
+| `reserved` | `u32` | 28 | Zero. |
+
+### ItemClickCall
+
+A click in a menu a custom item is asked about, after the 4-byte callback bit. What the slot holds and then what the cursor carries come after it, each a stack with its length before it as a little-endian `u32`. 32 bytes, aligned to 8.
+
+| Field | Type | Offset | Means |
+| --- | --- | --- | --- |
+| `world` | `u64` | 0 | The world's handle. |
+| `player` | `u64` | 8 | The player's handle. |
+| `slot` | `u32` | 16 | The menu's slot that was clicked. |
+| `button` | `u32` | 20 | 0 for the primary button, 1 for the secondary. |
+| `changeable` | `u32` | 24 | 1 where the player can take what's in the slot and put it back, `allowModification`, else 0. |
+| `reserved` | `u32` | 28 | Zero. |
+
+### ItemDispenseCall
+
+A dispenser about to let go of a custom item, after the 4-byte callback bit. The whole stack in its slot comes after it. 32 bytes, aligned to 8.
+
+| Field | Type | Offset | Means |
+| --- | --- | --- | --- |
+| `world` | `u64` | 0 | The world's handle. |
+| `x` | `i32` | 8 | The dispenser's X. |
+| `y` | `i32` | 12 | The dispenser's Y. |
+| `z` | `i32` | 16 | The dispenser's Z. |
+| `side` | `u32` | 20 | The side it faces, in `Direction` order. |
+| `slot` | `u32` | 24 | The dispenser's slot. |
+| `reserved` | `u32` | 28 | Zero. |
+
 ### BlockUseCall
 
 A custom block's `use` callback, after the 4-byte callback bit. 72 bytes, aligned to 8.
@@ -836,7 +1255,7 @@ A custom block's `place` callback, after the 4-byte callback bit. 32 bytes, alig
 | `z` | `i32` | 16 | Z. |
 | `state` | `u32` | 20 | The block's runtime block-state ID. |
 | `old` | `u32` | 24 | The runtime block-state ID it replaced. |
-| `moved` | `u32` | 28 | 1 where a piston moved it, else 0. |
+| `moved` | `u32` | 28 | How it came or went, in bits: `BlockPlaceFlag`. |
 
 ### EntityTickCall
 
@@ -897,7 +1316,7 @@ A custom entity's `collide` callback, after the 4-byte callback bit. Reports ove
 
 ### EntityHurtCall
 
-A custom entity's `hurt` callback, after the 4-byte callback bit. Runs after the combat chain; 1 accepts the hit, and 0 or no answer ignores it. 40 bytes, aligned to 8.
+A custom entity's `hurt` callback, after the 4-byte callback bit. Runs after the combat chain; 1 accepts the hit, and 0 or no answer ignores it. 48 bytes, aligned to 8.
 
 | Field | Type | Offset | Means |
 | --- | --- | --- | --- |
@@ -907,6 +1326,7 @@ A custom entity's `hurt` callback, after the 4-byte callback bit. Runs after the
 | `attacker` | `u64` | 24 | The attacker's handle, or 0 for none. |
 | `amount` | `f32` | 32 | The damage. |
 | `reserved` | `u32` | 36 | Zero. |
+| `direct` | `u64` | 40 | The handle of the entity that dealt it, `getDirectEntity`, such as the attacker's arrow, or 0 for none. |
 
 ### WorldBorderState
 
@@ -1074,6 +1494,200 @@ A player's food level and saturation. 8 bytes, aligned to 4.
 | `food` | `i32` | 0 | Food level from 0 through 20. |
 | `saturation` | `f32` | 4 | Saturation from 0 through the food level. |
 
+### Aabb
+
+A box between two corners. 48 bytes, aligned to 8.
+
+| Field | Type | Offset | Means |
+| --- | --- | --- | --- |
+| `min_x` | `f64` | 0 | The lowest X. |
+| `min_y` | `f64` | 8 | The lowest Y. |
+| `min_z` | `f64` | 16 | The lowest Z. |
+| `max_x` | `f64` | 24 | The highest X. |
+| `max_y` | `f64` | 32 | The highest Y. |
+| `max_z` | `f64` | 40 | The highest Z. |
+
+### LiveWorld
+
+A world's time, weather and height. 64 bytes, aligned to 8.
+
+| Field | Type | Offset | Means |
+| --- | --- | --- | --- |
+| `game_time` | `i64` | 0 | How many ticks it has run, `getGameTime`. |
+| `day_time` | `i64` | 8 | The time of its clock, `getOverworldClockTime` in the overworld, in ticks. |
+| `seed` | `i64` | 16 | Its seed. |
+| `rain` | `f32` | 24 | How hard it rains, 0 to 1. |
+| `thunder` | `f32` | 28 | How hard it thunders, 0 to 1. |
+| `min_y` | `i32` | 32 | Its lowest block. |
+| `height` | `i32` | 36 | How many blocks high it is. |
+| `sea_level` | `i32` | 40 | Its sea level. |
+| `sky_darken` | `i32` | 44 | How much darker than at noon its sky is, `getSkyDarken`. |
+| `difficulty` | `u32` | 48 | Its difficulty: 0 peaceful, 1 easy, 2 normal, 3 hard. |
+| `flags` | `u32` | 52 | Bits: 1 raining, 2 thundering, 4 it has a sky, 8 it has a ceiling, 16 water evaporates in it, 32 its time runs, 64 the server's ticks are frozen, and the game rules 128 `block_drops`, 256 `water_source_conversion`, 512 `lava_source_conversion`, 1024 `entity_drops` and 2048 `mob_griefing`, and 4096 the experiment `minecart_improvements`, `useExperimentalMovement`. |
+| `tick_rate` | `f32` | 56 | Ticks a second, 20 for normal. |
+| `max_entity_cramming` | `i32` | 60 | The game rule `max_entity_cramming`. |
+
+### LiveMap
+
+What a map has. 32 bytes, aligned to 8.
+
+| Field | Type | Offset | Means |
+| --- | --- | --- | --- |
+| `world` | `u64` | 0 | The handle of the world it's of, or 0 where that isn't open. |
+| `center_x` | `i32` | 8 | The X of its middle. |
+| `center_z` | `i32` | 12 | The Z of its middle. |
+| `scale` | `u32` | 16 | Its scale, 0 to 4: each pixel is 1 shifted left by it blocks across. |
+| `counted` | `i32` | 20 | How many of its decorations count toward its limit, `trackCount`. Vanilla adds no banner over 256, `isTrackedCountOverLimit`. |
+| `flags` | `u32` | 24 | Bits: 1 it's locked, 2 it shows who carries it and its frames, 4 it shows them however far they are. |
+| `reserved` | `u32` | 28 | Zero. |
+
+### LivePortalExit
+
+Where a portal leads. 40 bytes, aligned to 8.
+
+| Field | Type | Offset | Means |
+| --- | --- | --- | --- |
+| `world` | `u64` | 0 | The world's handle. |
+| `x` | `f64` | 8 | X. |
+| `y` | `f64` | 16 | Y. |
+| `z` | `f64` | 24 | Z. |
+| `yaw` | `f32` | 32 | How far it turns, in degrees. |
+| `reserved` | `u32` | 36 | Zero. |
+
+### LiveHit
+
+Where a line met a block. 48 bytes, aligned to 8.
+
+| Field | Type | Offset | Means |
+| --- | --- | --- | --- |
+| `x` | `f64` | 0 | Where it met it, X, or the line's end. |
+| `y` | `f64` | 8 | Where it met it, Y, or the line's end. |
+| `z` | `f64` | 16 | Where it met it, Z, or the line's end. |
+| `block_x` | `i32` | 24 | The block's X. |
+| `block_y` | `i32` | 28 | The block's Y. |
+| `block_z` | `i32` | 32 | The block's Z. |
+| `side` | `u32` | 36 | The side it met: 0 down, 1 up, 2 north, 3 south, 4 west, 5 east. |
+| `hit` | `u32` | 40 | 1 where it met a block, else 0. |
+| `inside` | `u32` | 44 | 1 where the line starts inside the block, else 0. |
+
+### LiveEntity
+
+An entity as it is now. 248 bytes, aligned to 8.
+
+| Field | Type | Offset | Means |
+| --- | --- | --- | --- |
+| `entity` | `u64` | 0 | The entity's handle. |
+| `kind` | `u64` | 8 | The entity type's `registry_entry` handle. |
+| `uuid_most` | `u64` | 16 | The most significant half of its UUID. |
+| `uuid_least` | `u64` | 24 | The least significant half of its UUID. |
+| `world` | `u64` | 32 | The world it's in. |
+| `vehicle` | `u64` | 40 | What it rides, the ender dragon a part is of, or 0. |
+| `x` | `f64` | 48 | X. |
+| `y` | `f64` | 56 | Y, of its feet. |
+| `z` | `f64` | 64 | Z. |
+| `vx` | `f64` | 72 | Velocity along X, in blocks per tick. A player's is what they last moved. |
+| `vy` | `f64` | 80 | Velocity along Y, in blocks per tick. |
+| `vz` | `f64` | 88 | Velocity along Z, in blocks per tick. |
+| `min_x` | `f64` | 96 | Its box's lowest X. |
+| `min_y` | `f64` | 104 | Its box's lowest Y. |
+| `min_z` | `f64` | 112 | Its box's lowest Z. |
+| `max_x` | `f64` | 120 | Its box's highest X. |
+| `max_y` | `f64` | 128 | Its box's highest Y. |
+| `max_z` | `f64` | 136 | Its box's highest Z. |
+| `fall_distance` | `f64` | 144 | How far it has fallen, in blocks. |
+| `yaw` | `f32` | 152 | Yaw, in degrees. |
+| `pitch` | `f32` | 156 | Pitch, in degrees. |
+| `head_yaw` | `f32` | 160 | Its head's yaw, in degrees. |
+| `eye_height` | `f32` | 164 | How far its eyes are above its feet. |
+| `health` | `f32` | 168 | Health, or 0 for an entity that isn't living. |
+| `step_height` | `f32` | 172 | How high it steps, `maxUpStep`. |
+| `age` | `i32` | 176 | How many ticks it has lived, or an item entity's age. |
+| `id` | `i32` | 180 | Its network ID. |
+| `flags` | `u32` | 184 | Bits: 1 on ground, 2 sneaking, 4 sprinting, 8 on fire, 16 invisible, 32 glowing, 64 living, 128 a player, 256 dead or gone, 512 an item entity, 1024 in water, 2048 a baby, 4096 without gravity, 8192 it has riders, 16384 others collide with it, 32768 others push it, 65536 a spectator, 131072 fire doesn't hurt it, 262144 pistons ignore it (`PushReaction.IGNORE_ENTITY`; they push every other), 524288 it goes through blocks (`noPhysics`), 1048576 it glides, 2097152 its eyes are in water, 4194304 it's in lava, 8388608 a part of an ender dragon. One that sneaks suppresses bounces too. |
+| `item` | `u32` | 188 | An item entity's item, its runtime ID, else 0. |
+| `xo` | `f64` | 192 | X as its last tick began. |
+| `yo` | `f64` | 200 | Y as its last tick began. |
+| `zo` | `f64` | 208 | Z as its last tick began. |
+| `leash_holder` | `u64` | 216 | The entity that holds its lead, or 0. |
+| `xxa` | `f32` | 224 | How it walks to its left by itself, `xxa`: 0 for one that doesn't, and for players, whose clients move them. |
+| `zza` | `f32` | 228 | How it walks ahead by itself, `zza`, like `xxa`. |
+| `step_base` | `f32` | 232 | The base value of its step height attribute, which `live_entity_set` sets, or `step_height` for one without attributes. |
+| `air` | `i32` | 236 | Its air, in ticks. |
+| `no_action_time` | `i32` | 240 | How many ticks a mob has done nothing for, `getNoActionTime`. |
+| `category` | `u32` | 244 | Its type's mob category: 0 monster, 1 creature, 2 ambient, 3 axolotls, 4 underground water creature, 5 water creature, 6 water ambient, 7 misc. All but the first are friendly. |
+
+### LivePlayer
+
+A player as they are now. 112 bytes, aligned to 8.
+
+| Field | Type | Offset | Means |
+| --- | --- | --- | --- |
+| `player` | `u64` | 0 | The player's handle. |
+| `entity` | `u64` | 8 | Their entity's handle. |
+| `connection` | `u64` | 16 | Their connection's handle. |
+| `world` | `u64` | 24 | The world they're in. |
+| `x` | `f64` | 32 | X. |
+| `y` | `f64` | 40 | Y, of their feet. |
+| `z` | `f64` | 48 | Z. |
+| `eye_y` | `f64` | 56 | Y, of their eyes. |
+| `block_reach` | `f64` | 64 | How far they reach blocks. |
+| `entity_reach` | `f64` | 72 | How far they reach entities. |
+| `yaw` | `f32` | 80 | Yaw, in degrees. |
+| `pitch` | `f32` | 84 | Pitch, in degrees. |
+| `game_mode` | `u32` | 88 | Their `GameMode`. |
+| `selected` | `u32` | 92 | The hotbar slot in hand, 0 to 8. |
+| `flags` | `u32` | 96 | Bits: 1 sneaking, 2 sprinting, 4 on ground, 8 flying, 16 may build, 32 doesn't use up what they place, 64 can't be hurt, 128 swimming, 256 left-handed, 512 dead, 1024 using an item, 2048 in water. |
+| `food` | `i32` | 100 | Food, 0 to 20. |
+| `levels` | `i32` | 104 | Experience levels. |
+| `using_ticks` | `i32` | 108 | For how many more ticks they use what they hold. |
+
+### LiveAct
+
+What `live_act` does, where and by whom. 104 bytes, aligned to 8.
+
+| Field | Type | Offset | Means |
+| --- | --- | --- | --- |
+| `owner_most` | `u64` | 0 | The most significant half of the UUID of the player it's done for, or 0. |
+| `owner_least` | `u64` | 8 | The least significant half of it. |
+| `entity` | `u64` | 16 | The entity used or hit, or 0. |
+| `x` | `f64` | 24 | Where who does it stands, X. |
+| `y` | `f64` | 32 | Where who does it stands, Y, of their feet. |
+| `z` | `f64` | 40 | Where who does it stands, Z. |
+| `hit_x` | `f64` | 48 | Where the click hits, X. |
+| `hit_y` | `f64` | 56 | Where the click hits, Y. |
+| `hit_z` | `f64` | 64 | Where the click hits, Z. |
+| `yaw` | `f32` | 72 | Which way they face, in degrees. |
+| `pitch` | `f32` | 76 | How far down they look, in degrees. |
+| `block_x` | `i32` | 80 | The block's X. |
+| `block_y` | `i32` | 84 | The block's Y. |
+| `block_z` | `i32` | 88 | The block's Z. |
+| `kind` | `u32` | 92 | A `LiveActKind`. |
+| `side` | `u32` | 96 | The side of the block: 0 down, 1 up, 2 north, 3 south, 4 west, 5 east. |
+| `flags` | `u32` | 100 | Bits: 1 sneaking, 2 as in creative mode. |
+
+### LiveMenuCall
+
+The input of the live calls `menu_click`, `menu_button` and `menu_close`. 24 bytes, aligned to 8.
+
+| Field | Type | Offset | Means |
+| --- | --- | --- | --- |
+| `player` | `u64` | 0 | The player's handle. |
+| `window` | `u32` | 8 | The window's number, from `live_menu_open`. |
+| `slot` | `i32` | 12 | The slot clicked, or -999 outside. The button of `menu_button`. |
+| `button` | `i32` | 16 | The mouse button, the hotbar slot or the stage of a drag, as the client sends it. |
+| `input` | `u32` | 20 | A `LiveMenuInput`. |
+
+### LiveEntityCall
+
+The start of the input of the live calls about one entity. 32 bytes, aligned to 8.
+
+| Field | Type | Offset | Means |
+| --- | --- | --- | --- |
+| `entity` | `u64` | 0 | The entity's handle. |
+| `world` | `u64` | 8 | The world's handle. |
+| `kind` | `u64` | 16 | The entity type's `registry_entry` handle. |
+| `source` | `u64` | 24 | Who's behind it, for `living_drops`, or 0. |
+
 ### ExperienceStatus
 
 A player's experience at the start of the callback. 12 bytes, aligned to 4.
@@ -1102,6 +1716,21 @@ What a plugin's code may use on this server. 16 bytes, aligned to 8.
 | --- | --- | --- | --- |
 | `memory_bytes` | `u64` | 0 | The most memory it may have, in bytes. One that needs more is stopped. |
 | `stack_bytes` | `u64` | 8 | How much of the stack a call may use, in bytes, 0 for a native plugin, whose calls run on the server's own. A call that goes deeper is stopped. |
+
+### WorldState
+
+A loaded world's time, weather and settings. 48 bytes, aligned to 8.
+
+| Field | Type | Offset | Means |
+| --- | --- | --- | --- |
+| `time` | `i64` | 0 | How many ticks its clock has run, 0 without a clock. |
+| `day` | `i64` | 8 | The days in `time`, 0 where `day_length` is 0. |
+| `dimension_type` | `u64` | 16 | Its dimension type's `registry_entry` handle. |
+| `day_length` | `u32` | 24 | The ticks in a day on its clock, 24000 for vanilla's Overworld clock, 0 for a clock without days. |
+| `moon_phase` | `u32` | 28 | 0 full moon, 1 waning gibbous, 2 third quarter, 3 waning crescent, 4 new moon, 5 waxing crescent, 6 first quarter, 7 waxing gibbous. |
+| `difficulty` | `u32` | 32 | 0 peaceful, 1 easy, 2 normal, 3 hard. |
+| `flags` | `u32` | 36 | `WorldFlag` bits. |
+| `reserved` | `u32[2]` | 40 | Zero. |
 
 ### DataFolderStat
 

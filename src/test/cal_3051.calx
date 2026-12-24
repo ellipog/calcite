@@ -1,0 +1,251 @@
+/// Every 20 of a player's ticks the criteria of `minecraft:location` they still listen for are
+/// worked out, and those for a biome or a structure have the server's thread read the player's chunk
+/// for it, in the order the player's map has them (CAL-3051). The structures' read is one that loads,
+/// so it tickets the chunk at 36, and both take a place among the 4 chunks the thread last asked for.
+/// Reading them where no structure is, for a player who's done some or all of them, and for a pack's
+/// criterion that asks for more than a structure.
+module test.cal_3051
+
+import nbt.snbt.{parse}
+import nbt.tag.{Tag}
+import resources.identifier.{Identifier}
+import server.log.{Entry}
+import std.crypto.{RsaKey}
+import test.support.hostile.{answer, load_vanilla_data, one_player, stopped, with_registries, Rig, Vanilla}
+import world.advancements.{Advancements}
+import world.chunk_reads.{READ_BIOMES, READ_FULL, READ_STRUCTURES, read_level}
+import world.pos.{ChunkPos}
+
+/// What the reads of 20 of the player's ticks left at their chunk.
+struct Read {
+    /// Whether `UNKNOWN`'s ticket was there at the level a read for its structures has.
+    ticketed: bool
+    /// The statuses the chunk was last asked for, oldest first, as the tick with the reads left them.
+    asked: List<i64>
+}
+
+fn read(rig: mut Rig) -> Read {
+    let at = ChunkPos { x: 0, z: 0 }
+    var out = Read { ticketed: false, asked: List<i64>() }
+    for _ in 0..20 {
+        rig.tick_n(1)
+        let (slots, levels) = rig.server.chunk_reads_for_test(0, at)
+        let ticketed = levels.contains(read_level(READ_STRUCTURES))
+        var asked = List<i64>()
+        for i in 0usize..4 {
+            let status = slots[7 - i]
+            if slots[3 - i] == at.pack() and (status == READ_BIOMES or status == READ_STRUCTURES) {
+                asked.push(status)
+            }
+        }
+        if ticketed and not out.ticketed {
+            out.asked = asked
+        } else if not out.ticketed and out.asked.is_empty() {
+            out.asked = asked
+        }
+        out.ticketed = out.ticketed or ticketed
+    }
+    return out
+}
+
+fn criterion(action: str, rig: mut Rig, id: String, name: String) {
+    let reply = answer(mut rig, "advancement {action} Alice only {id} {name}")
+    assert(reply.contains("ed criterion"), reply)
+}
+
+// An ender dragon's first way asks for the chunk of each of its 24 nodes as it sets them above the ground,
+// `Level.getHeight`, all in one tick.
+fn nodes(v: Vanilla) {
+    let (made, _) = one_player(v, RsaKey.generate(1024), String("cal_3051_nodes"), String("Alice"), true)
+    var rig = made
+    for rule in ["random_tick_speed 0", "mob_griefing false", "advance_weather false"] {
+        rig.console("gamerule {rule}")
+    }
+    rig.console(String("forceload add -64 -64 63 63"))
+    rig.tick_n(40)
+    // Those of the outer ring that no other node is in, so one that's asked for has a ticket.
+    let ring: List<(i32, i32)> = [(3, 0), (3, 1), (1, 3), (-2, 3), (-4, 1), (-4, -2), (-2, -4), (1, -4), (3, -2)]
+    rig.console(String("summon minecraft:ender_dragon 0.5 73 0.5 \{DragonPhase:2\}"))
+    var most: usize = 0
+    for _ in 0..3 {
+        rig.tick_n(1)
+        var asked: usize = 0
+        for (x, z) in ring {
+            let (_, levels) = rig.server.chunk_reads_for_test(0, ChunkPos { x: x, z: z })
+            if levels.contains(read_level(READ_FULL)) {
+                asked += 1
+            }
+        }
+        if asked > most {
+            most = asked
+        }
+    }
+    assert(most == ring.len(), "a dragon asked for the chunks of {most} of its {ring.len()} outer nodes")
+    stopped(mut rig)
+}
+
+/// Whether the chunk at `x`, `z` is among the 4 that the server's thread last asked for, as a tick left them.
+fn among(rig: Rig, x: i32, z: i32) -> bool {
+    let at = ChunkPos { x: x, z: z }
+    let (slots, _) = rig.server.chunk_reads_for_test(0, at)
+    for i in 0usize..4 {
+        if slots[i] == at.pack() and slots[4 + i] == READ_FULL {
+            return true
+        }
+    }
+    return false
+}
+
+/// A server with nothing on it but Alice, who's out of the way at chunk 3, 3.
+fn alone(v: Vanilla, name: str) -> Rig {
+    let (made, a) = one_player(v, RsaKey.generate(1024), String(name), String("Alice"), true)
+    var rig = made
+    for rule in ["random_tick_speed 0", "mob_griefing false", "advance_weather false", "spawn_mobs false"] {
+        rig.console("gamerule {rule}")
+    }
+    rig.console(String("forceload add -64 -64 63 63"))
+    rig.console(String("gamemode spectator Alice"))
+    rig.console(String("tp Alice 56 -50 56"))
+    rig.tick_n(1)
+    rig.accept_pending(a)
+    rig.tick_n(40)
+    return rig
+}
+
+// A pig slides from chunk 0, 0 into the next, and its step there has the 9 chunks about it asked for, which
+// leaves the 4 last of them, neither of those two. The blocks along its way are read after that,
+// `checkInsideBlocks`, from where it was on, but only where it's alive.
+fn slid(v: Vanilla) {
+    var rig = alone(v, "cal_3051_slid")
+    for health in ["10", "0"] {
+        rig.console("summon minecraft:pig 15.9 -60 8.5 \{Health:{health}f,OnGround:1b,Motion:[3.0,-0.1,0.0],Tags:[\"p\"]\}")
+        rig.tick_n(1)
+        assert(among(rig, 1, 0) and among(rig, 2, 1), "a pig with health {health} didn't slide into the next chunk")
+        assert(among(rig, 0, 0) == (health != "0"), "the way of a pig with health {health} was looked along, or wasn't")
+        rig.console(String("kill @e[tag=p]"))
+        rig.tick_n(40)
+    }
+    stopped(mut rig)
+}
+
+// A hovering dragon's wings push Alice from under it, further each tick, so the way they'd go reaches over more
+// than the 4 chunks remembered. The blocks along it are read from where they are on, but only while they're alive.
+fn pushed(v: Vanilla) {
+    var rig = alone(v, "cal_3051_pushed")
+    rig.console(String("tp Alice 8.2 -60 8.2"))
+    rig.tick_n(1)
+    rig.accept_pending(0)
+    rig.console(String("gamemode survival Alice"))
+    rig.tick_n(2)
+    rig.console(String("summon minecraft:ender_dragon 8 -60 8.5 \{DragonPhase:10\}"))
+    for i in 0..8 {
+        rig.tick_n(1)
+        assert(among(rig, 0, 0), "the way of a player who's pushed wasn't looked along, {i}")
+    }
+    rig.console(String("kill Alice"))
+    for i in 0..8 {
+        rig.tick_n(1)
+        assert(not among(rig, 0, 0), "the way of a dead player who's pushed was looked along, {i}")
+    }
+    stopped(mut rig)
+}
+
+// A hovering dragon's head hurts a golem, and what hears that is asked for in the 9 chunks about it, which
+// leaves the 4 last of them, not the golem's own. The dragon's walls are looked for after that,
+// `checkWalls`, so its head's chunk is asked for again.
+fn walls(v: Vanilla) {
+    var rig = alone(v, "cal_3051_walls")
+    let whole = String("execute if entity @e[tag=g,nbt=\{Health:100.0f\}]")
+    rig.console(String("summon minecraft:iron_golem 8 -60 -4.5 \{NoAI:1b,Tags:[\"g\"]\}"))
+    rig.tick_n(3)
+    assert(answer(mut rig, whole.copy()).contains("Test passed"), "the golem isn't whole")
+    rig.console(String("summon minecraft:ender_dragon 8 -60 2 \{DragonPhase:10\}"))
+    var struck = false
+    for _ in 0..5 {
+        rig.tick_n(1)
+        let found = among(rig, 0, -1)
+        if not answer(mut rig, whole.copy()).contains("Test passed") {
+            struck = true
+            assert(found, "a dragon's walls weren't looked for after its strike")
+            break
+        }
+    }
+    assert(struck, "the dragon never struck the golem")
+    stopped(mut rig)
+}
+
+pub fn main() {
+    let vanilla = load_vanilla_data()
+    nodes(vanilla)
+    slid(vanilla)
+    pushed(vanilla)
+    walls(vanilla)
+    // It's on the ground, so the first fails before its structure is asked for, and the second doesn't.
+    let high = parse(String(#"{criteria:{in:{trigger:"minecraft:location",conditions:{player:{type:"minecraft:entity_properties",entity:"this",predicate:{"minecraft:location":{structures:"minecraft:trial_chambers",position:{y:{min:200}}}}}}}},requirements:[["in"]]}"#))!
+    let low = parse(String(#"{criteria:{in:{trigger:"minecraft:location",conditions:{player:{type:"minecraft:entity_properties",entity:"this",predicate:{"minecraft:location":{structures:"minecraft:trial_chambers",position:{y:{max:200}}}}}}}},requirements:[["in"]]}"#))!
+    let fixtures: List<(str, Tag)> = [("high", high), ("low", low)]
+    var regs = vanilla.registries.value.copy()
+    let at = regs.find_reloadable(String("advancement")) ?? panic("no advancement registry")
+    for (path, tag) in fixtures {
+        var bytes = List<u8>()
+        tag.write_any(mut bytes)!
+        regs.reloadable[at].add(Identifier { namespace: "test", path: String(path) }, none)
+        regs.reloadable[at].contents.push(bytes)
+    }
+    var v = with_registries(vanilla, regs)
+    var logs = List<Entry>()
+    v.advancements = Shared(Advancements.of(v.registries.value, mut logs))
+    v.world.advancements = some(v.advancements.copy())
+    let (made, _) = one_player(v, RsaKey.generate(1024), String("cal_3051"), String("Alice"), true)
+    var rig = made
+    rig.console(String("tp Alice 8 -60 8"))
+    // The pack's own are out of the way until they're looked at.
+    criterion("grant", mut rig, String("test:high"), String("in"))
+    criterion("grant", mut rig, String("test:low"), String("in"))
+    rig.tick_n(21)
+
+    let fresh = read(mut rig)
+    assert(fresh.ticketed, "the chunk's structures weren't read")
+    assert(fresh.asked == [READ_BIOMES, READ_STRUCTURES], "read in another order: {fresh.asked}")
+
+    // The biomes before the first structure in the map: with them done a structure is first.
+    let biomes = ["ice_caves", "ocean", "snowy_taiga", "sulfur_caves", "windswept_savanna", "warm_ocean", "grove"]
+    for b in biomes {
+        criterion("grant", mut rig, String("minecraft:adventure/adventuring_time"), "minecraft:{b}")
+    }
+    let later = read(mut rig)
+    assert(later.ticketed, "the chunk's structures weren't read once some biomes were done")
+    assert(later.asked == [READ_STRUCTURES, READ_BIOMES], "read in another order once some biomes were done: {later.asked}")
+
+    // One that's done isn't listened for, so nothing asks for a structure.
+    let places: List<(str, str)> = [
+        ("adventure/minecraft_trials_edition", "minecraft_trials_edition"),
+        ("nether/find_fortress", "fortress"),
+        ("story/follow_ender_eye", "in_stronghold"),
+        ("nether/find_bastion", "bastion"),
+        ("end/find_end_city", "in_city"),
+    ]
+    for (id, name) in places {
+        criterion("grant", mut rig, "minecraft:{id}", String(name))
+    }
+    rig.tick_n(3)
+    let done = read(mut rig)
+    assert(not done.ticketed, "structures were read for criteria that are done")
+    assert(done.asked == [READ_BIOMES], "the biome wasn't read alone: {done.asked}")
+
+    // A player who's had one revoked listens by a map of their own.
+    criterion("revoke", mut rig, String("test:high"), String("in"))
+    let above = read(mut rig)
+    assert(not above.ticketed, "a structure was asked for of a player who's too low for it")
+    criterion("revoke", mut rig, String("test:low"), String("in"))
+    let below = read(mut rig)
+    assert(below.ticketed, "no structure was asked for of a player who's low enough for it")
+    criterion("grant", mut rig, String("test:low"), String("in"))
+    criterion("revoke", mut rig, String("minecraft:end/find_end_city"), String("in_city"))
+    rig.tick_n(3)
+    let again = read(mut rig)
+    assert(again.ticketed, "the chunk's structures weren't read for one listened for again")
+
+    stopped(mut rig)
+    println("ok")
+}

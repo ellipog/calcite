@@ -34,7 +34,7 @@ module plugin.isolation
 import plugin.abi_v1.{FRAME_DIRECTION_ACCEPTED, FRAME_DIRECTION_CLIENTBOUND, FRAME_DIRECTION_CLOSED, STATUS_BUDGET_EXCEEDED, status_name}
 import plugin.data_folder.{TICK_WAIT_NS}
 import plugin.capabilities.{Budgets}
-import plugin.host.{Effects, LogLine, NativeDeadline, arm_native_deadline, collect_effects, disarm_native_deadline}
+import plugin.host.{Effects, LogLine, NativeDeadline, arm_native_deadline, collect_effects, disarm_native_deadline, reserved_only}
 import plugin.thread_clock.{call_begins_ns, call_clock_ns, call_time_since, leave_out_waits, leave_out_waits_at, thread_can_run, thread_waited_ns}
 import protocol.ids.{PROTOCOL_VERSION, packet_names}
 import protocol.state.{Bound, State}
@@ -62,6 +62,8 @@ pub const REFUSAL_WINDOW: u64 = 1200
 pub const FUEL_PER_MS: i64 = 1000000
 /// A load's or an unload's budget, in milliseconds.
 pub const LOAD_BUDGET_MS: i32 = 5000
+/// The `FrameCall.connection` of a plugin's live instance, no connection's handle.
+pub const LIVE_ROOT: u64 = u64.MAX
 /// `plugin-fault-limit`'s default: faults within the window that disable a plugin.
 pub const DEFAULT_FAULT_LIMIT: i32 = 5
 /// `plugin-fault-window-seconds`'s default.
@@ -140,7 +142,8 @@ pub const HELD_UP_NS: u64 = 50000000
 /// The seconds without a tick from which the limits above fit under the hang restart as they are. Of
 /// fewer, each gets its share: a fifth for a plugin that may hold the tick up, half as long again on a
 /// busy machine; a twenty-fifth for others like it to have started before; and three fifths for
-/// waiting. That's under the whole.
+/// waiting. That's under the whole. A live instance's `start` has two fifths, as it comes once: a
+/// tick is over the whole only if that runs out and plugins wait as long as they may in it too.
 const HANG_ROOM: i32 = 25
 
 /// How many seconds without a tick end the server, 0 for never: `crash-hang-seconds`, or
@@ -204,6 +207,10 @@ pub enum Budget {
     /// that would start after it is skipped, its packet going as it was, so however many packets a
     /// tick sends, its hooks add at most a tick budget and one call to the tick.
     Outbound
+    /// A call of a plugin's live instance, or any call of a plugin that keeps one made from the
+    /// server's own steps: `Budgets.live_ms`, for each call. One that runs past it hangs, and none
+    /// starts after it till the next tick, so the hang restart doesn't come for those together.
+    Live
 }
 
 // Whether a call on `budget` is for what the client `Guard.client` sent, and spends that client's
@@ -458,6 +465,15 @@ impl StageAccount {
         var state = self.take()
         state.disabled = true
         self.put(state)
+    }
+
+    /// Whether the plugin is disabled, and whether it had a fault within its fault window.
+    pub fn standing(self) -> (bool, bool) {
+        var state = self.take()
+        state.window.expire(state.fault_time_ns ?? unsafe { Instant.now() }.nanos_since(self.epoch))
+        let standing = (state.disabled, not state.window.times.is_empty())
+        self.put(state)
+        return standing
     }
 
     pub fn next_invocation(self) -> u64 {
@@ -861,6 +877,9 @@ pub struct Guard {
     untold_since: u64? = none
     pending_report: FaultReport? = none
     pub deadline_watch: Shared<DeadlineWatch>? = none
+    /// The least time on the clock, in nanoseconds, after which a call is over whatever its CPU time,
+    /// however small its budget is: a storage call's, which waits for the disk (CAL-3188).
+    pub least_wall_ns: u64 = 0
     pub native_timing: NativeTiming? = none
     pub native_poll_stop_for_test: u64 = 0
     pub native_entry_stop_for_test: i64 = -1
@@ -868,6 +887,8 @@ pub struct Guard {
     pub wasm_timing: WasmTiming? = none
     // Only claimed native connections. Handles include a generation, not just a socket slot.
     connections: Map<u64, ConnectionHeap> = Map<u64, ConnectionHeap>()
+    // How many times the memory of its live instance was made (CAL-2676).
+    lives: u32 = 0
     /// Process-wide cap enforced for this guard's persistent connection heaps, clamped to `MAX_CONNECTION_HEAPS`.
     pub connection_heap_limit: usize = MAX_CONNECTION_HEAPS
     // The tick of the last warning about a connection that got no heap, till its window ends, and
@@ -889,6 +910,14 @@ pub struct Guard {
     /// Whether it starts no more calls in this tick, as plugins that may hold it up have held it for
     /// long enough (CAL-2839).
     pub waits: bool = false
+    /// Whether the plugin has been handed a message this tick.
+    pub mailed: bool = false
+    /// Whether messages of it waited for this tick, as it had no time left for them in the last one.
+    pub behind: bool = false
+    // Whether a call on `Budget.Live` ran past its budget in this tick (CAL-2676).
+    live_spent: bool = false
+    /// Whether its next call on `Budget.Live` is its live instance's `start`, which has longer.
+    pub starts_live: bool = false
     tick_cutoff_ns: u64 = 0
     // The clock that gathers the time of data folder calls, and what it held as the tick began.
     folder_clock: u64 = 0
@@ -1018,6 +1047,8 @@ pub struct FrameCall {
     pub len: u32
     pub invoke: fn(u64, u64, u32, u64, u32) -> i32
     pub swap: (fn(u64, u64) -> u64)? = none
+    /// Whether it's a call of the plugin's live instance, `LIVE_ROOT`, rather than a connection's.
+    pub live: bool = false
 }
 
 fn swap_root(entry: u64, value: u64) -> u64 {
@@ -1083,6 +1114,25 @@ enum PrepareConnection {
 }
 
 impl Guard {
+    /// Whether it holds the memory of its plugin's live instance: not before that's first called,
+    /// nor once a call of it failed.
+    pub fn holds_live(self) -> bool {
+        return self.connections.contains(LIVE_ROOT)
+    }
+
+    /// Whether a live call or an event of its instance's may start now: none does in a tick after one
+    /// that hung.
+    pub fn takes_live(self) -> bool {
+        return not self.live_spent
+    }
+
+    /// Which live instance the plugin's next live call reaches, counted from 1: the one it holds,
+    /// or the one that call makes. What an event or a task of the plugin's makes after a call that
+    /// failed is another than the one before it.
+    pub fn live_number(self) -> u32 {
+        return if self.holds_live() { self.lives } else { u32.wrap(u64(self.lives) + 1) }
+    }
+
     pub fn release_connection(mut self, handle: u64) {
         _ = self.connections.remove(handle)
     }
@@ -1093,16 +1143,21 @@ impl Guard {
 
     fn prepare_connection(mut self, handle: u64, bytes: usize, fuel: i64) -> PrepareConnection {
         if self.connections.contains(handle) { return PrepareConnection.Ready }
-        let cap = self.connection_heap_cap()
-        if cap == 0 or unsafe { calcite_connection_heap_try_acquire(u64(cap)) } == 0 {
-            return PrepareConnection.LimitExceeded
+        // A live instance's isn't one of the connections', so they can't take its place.
+        let counted = handle != LIVE_ROOT
+        if counted {
+            let cap = self.connection_heap_cap()
+            if cap == 0 or unsafe { calcite_connection_heap_try_acquire(u64(cap)) } == 0 {
+                return PrepareConnection.LimitExceeded
+            }
         }
         // Heap reservation can fail independently of the guest's own budget.
         let ok(instance) = isolate(|| Instance<u64>.start(|| 1u64, bytes, fuel)!) else {
-            unsafe { calcite_connection_heap_release(1) }
+            if counted { unsafe { calcite_connection_heap_release(1) } }
             return PrepareConnection.HeapUnavailable
         }
-        self.connections.insert(handle, ConnectionHeap { instance: some(instance), fuel: fuel, reserved: true })
+        if not counted { self.lives = self.live_number() }
+        self.connections.insert(handle, ConnectionHeap { instance: some(instance), fuel: fuel, reserved: counted })
         return PrepareConnection.Ready
     }
 }
@@ -1649,6 +1704,9 @@ impl Guard {
     pub fn new_tick(mut self, cutoff_ns: u64 = 0) {
         self.wasm_timing = none
         self.waits = false
+        self.mailed = false
+        self.behind = false
+        self.live_spent = false
         self.tick_cutoff_ns = cutoff_ns
         self.folder_before = clock_ns(self.folder_clock)
         self.tick = SharedCalls()
@@ -1843,9 +1901,9 @@ impl Guard {
 
     // The wall time a call given `limit_ns` on `budget` may take: `backstop_of`, or for the calls of a
     // plugin that may hold the tick up, half as long again, as the hang restart comes on the same clock
-    // where the machine holds nothing back (CAL-2839).
+    // where the machine holds nothing back (CAL-2839). It's never less than `least_wall_ns`.
     fn wall_ns(self, budget: Budget, limit_ns: u64) -> u64 {
-        return if self.may_hold(budget) { (limit_ns / 2 * 3).max(BACKSTOP_MIN_NS) } else { backstop_of(budget, limit_ns) }
+        return (if self.may_hold(budget) { (limit_ns / 2 * 3).max(BACKSTOP_MIN_NS) } else { backstop_of(budget, limit_ns) }).max(self.least_wall_ns)
     }
 
     // Whether a call on `budget` may hold the tick up. A plugin's frames, loads and world generation
@@ -1853,6 +1911,7 @@ impl Guard {
     fn may_hold(self, budget: Budget) -> bool {
         return match budget {
             Budget.Tick | Budget.Outbound | Budget.Client | Budget.Packet | Budget.Service => self.budgets.holds,
+            Budget.Live => true,
             _ => false,
         }
     }
@@ -1862,7 +1921,13 @@ impl Guard {
     /// hang restart comes (CAL-3082).
     pub fn real_end_ns(self, budget: Budget) -> u64 {
         if not self.may_hold(budget) or self.forced != none or self.call_clock.is_set() { return 0 }
-        return unsafe { cx_clock_ns() } + u64.wrap(self.budgets.tick_ms.max(self.budgets.hold_ms)) * 1500000
+        let ms = if budget == Budget.Live { self.live_ms() } else { self.budgets.tick_ms.max(self.budgets.hold_ms) }
+        return unsafe { cx_clock_ns() } + u64.wrap(ms) * 1500000
+    }
+
+    // The milliseconds the next call on `Budget.Live` may take.
+    fn live_ms(self) -> i32 {
+        return if self.starts_live { self.budgets.live_start_ms } else { self.budgets.live_ms }
     }
 
     /// The milliseconds a call on `budget` may take now.
@@ -1884,6 +1949,7 @@ impl Guard {
             },
             Budget.Worldgen => i64(self.budgets.worldgen_ms),
             Budget.Load => i64(LOAD_BUDGET_MS),
+            Budget.Live => if self.live_spent { 0 } else { i64(self.live_ms()) },
             Budget.Service => i64(self.budgets.tick_ms),
             Budget.Client => {
                 let theirs = self.clients.get(self.client) ?? 0
@@ -2130,12 +2196,15 @@ impl Guard {
         var detach: u64 = 0
         var ran_frame = false
         var reject_reason: String? = none
-        let closing_frame = if let call = frame { ((call.target >> 8) & 0xFFu64) == u64(FRAME_DIRECTION_CLOSED) } else { false }
+        let live_call = if let call = frame { call.live } else { false }
+        let closing_frame = if let call = frame { not live_call and ((call.target >> 8) & 0xFFu64) == u64(FRAME_DIRECTION_CLOSED) } else { false }
         let use_connection_heap = if let call = frame { not closing_frame or self.connections.contains(call.connection) } else { false }
         let fuel = if limited { cap } else { ms * FUEL_PER_MS }
         let frame_limit = self.budgets.frame_limit_ms()
         let frame_ms = if frame_limit < 1 { 1i64 } else { i64(frame_limit) }
-        let frame_fuel = frame_ms * FUEL_PER_MS
+        // A live instance keeps the fuel it's made with, so that's its `start`'s. The clock holds its
+        // later calls to their own time.
+        let frame_fuel = if live_call { i64(self.budgets.live_start_ms) * FUEL_PER_MS } else { frame_ms * FUEL_PER_MS }
         let guest_cpu_start = if trace { unsafe { cx_clock_thread_cpu_ns() } } else { 0u64 }
         let guest_start = if trace { unsafe { cx_clock_ns() } } else { 0u64 }
         if use_connection_heap {
@@ -2224,7 +2293,7 @@ impl Guard {
                 }
             }
         }
-        if ran_frame and (stop != none or closing_frame or (returned ?? 0) < 0) {
+        if ran_frame and (stop != none or closing_frame or (not live_call and (returned ?? 0) < 0)) {
             if let call = frame {
                 self.release_connection(call.connection)
             }
@@ -2242,7 +2311,9 @@ impl Guard {
             if old_timing[0] != 0 { _ = set_interrupt_timing(old_timing.as_ptr().cast<*u64>().read()) }
         }
         self.call_clock.end()
-        let effects = collect_effects(state, stop == none and (returned ?? -1) >= 0)
+        let kept = stop == none and (returned ?? -1) >= 0
+        let reserved = reserved_only(state)
+        var effects: Effects? = if reserved == none { some(collect_effects(state, kept)) } else { none }
         let wall = self.took(start)
         let ns = own_ns(wall, clock, nested)
         pop_context()
@@ -2263,10 +2334,10 @@ impl Guard {
         let excluded_cpu = clock_ns(cpu_clock).saturating_sub(cpu_before)
         var out = self.settle(handler, budget, status_faults, ms, returned, stop, ns, some(start), stopped_at, late_fuel: late_fuel, excluded_cpu: excluded_cpu, cutoff: cutoff)
         if out.fault == none and out.code() >= 0 {
-            out.effects = effects
+            if let made = effects.take() { out.effects = made } else if kept { out.effects.reserved = reserved ?? 0 }
             if loading { self.slots = fresh }
-        } else {
-            out.effects.reload_registration_rejected = effects.reload_registration_rejected
+        } else if let made = effects {
+            out.effects.reload_registration_rejected = made.reload_registration_rejected
         }
         out.ran = true
         out.wall = wall
@@ -2368,11 +2439,13 @@ impl Guard {
             none => natural,
         }
         self.last_clock = Clocked { ms: ms, fault: verdict, fuel: stopped_at }
+        let unseen = if (verdict == CLOCK_OVER or verdict == CLOCK_EPOCH) and not over { self.unseen_ns(start, ns, excluded_cpu, limit_ns - spent) } else { 0u64 }
         // A call over the tick budget spends it, one past the backstop with CPU time to spare too.
         if budget == Budget.Tick and (verdict == CLOCK_OVER or verdict == CLOCK_EPOCH) { self.tick.spend(limit_ns) }
         // So does one over the budget for what the server sends, or stopped for its fuel, whose
         // later packets in the tick go as they are (CAL-2072).
         if budget == Budget.Outbound and (verdict == CLOCK_OVER or verdict == CLOCK_FUEL or verdict == CLOCK_EPOCH) { self.outbound.spend(limit_ns) }
+        if budget == Budget.Live and (verdict == CLOCK_OVER or verdict == CLOCK_FUEL or verdict == CLOCK_EPOCH) { self.live_spent = true }
         let status = returned ?? 0
         var out = if verdict == CLOCK_CUTOFF {
             Outcome { status: none, fault: none, micros: micros }
@@ -2380,12 +2453,12 @@ impl Guard {
             // A call held up past the backstop says so where the watchdog stopped it too, not that
             // it spent a budget it had most of left.
             let stopped = stopped_at != -1 or (if let Stop.OutOfFuel(_) = stop.copy() { true } else { false })
-            let message = if stopped or (held and spent <= limit_ns) { self.stopped_words(spent, limit_ns, wall, backstop) } else { "{f64.nearest(spent) / 1000000.0:.6} ms / {limit} ms" }
+            let message = if stopped or (held and spent <= limit_ns) { self.stopped_words(spent + unseen, limit_ns, wall + unseen, backstop) } else { "{f64.nearest(spent) / 1000000.0:.6} ms / {limit} ms" }
             let fault = self.fault(handler, FaultKind.OverBudget, message, micros, none)
             Outcome { status: some(status), fault: some(fault), micros: micros }
         } else if verdict == CLOCK_EPOCH {
             // A replay's own clock saw none of the time that stopped the call in the recording.
-            let message = if replayed { "ran past its {limit} ms budget" } else { self.stopped_words(spent, limit_ns, wall, backstop) }
+            let message = if replayed { "ran past its {limit} ms budget" } else { self.stopped_words(spent + unseen, limit_ns, wall + unseen, backstop) }
             var detail: Panic? = none
             if let Stop.Panicked(p) = stop {
                 var told = p.copy()
@@ -2424,6 +2497,19 @@ impl Guard {
         }
         out.nanos = ns
         return out
+    }
+
+    // How much longer than `ns`, its own wall time, a call that `begin_call` began at `start` was on the
+    // processor, where that's past the `left` of its budget. The machine may have held the thread back
+    // for up to a millisecond just before the call, which comes off its wall time once that's read, and
+    // no call is charged more than its wall time. One the clock stopped for its CPU time took that all
+    // the same, and says so (CAL-3223).
+    fn unseen_ns(self, start: Stamp?, ns: u64, excluded_cpu: u64, left: u64) -> u64 {
+        let s = start else return 0
+        let used = self.call_clock.cpu_since(s.cpu, read: true)
+        if used == u64.MAX { return 0 }
+        let more = used.saturating_sub(excluded_cpu).saturating_sub(ns)
+        return if more > left { more } else { 0 }
     }
 
     // What the clock stopped a call for: the `spent` CPU time past its budget of `limit_ns`, or, with
@@ -3006,6 +3092,33 @@ fn a_stopped_call_names_the_limit_it_hit() {
     assert(burned.fault!.message == "ran out of fuel, the instructions its 10 ms budget allows", "out of fuel: {burned.fault!.message}")
 }
 
+// The machine held the thread back for 0.4 ms just before a call that's stopped after 10.02 ms on the
+// processor, and that came off the call's time (CAL-3223).
+@test
+fn a_stopped_call_says_the_cpu_time_it_was_stopped_for() {
+    var cells: [u64; 2] = [1000000000, 5000000]
+    var last: [u64; 2] = [0, 0]
+    let at = unsafe { u64(cells.as_mut_ptr().addr()) }
+    let mark = unsafe { u64(last.as_mut_ptr().addr()) }
+    for budget in [Budget.Tick, Budget.Packet] {
+        for epoch in [false, true] {
+            var g = Guard.new(String("unread"), Budgets {}, 5, 60, native: false)!
+            g.defer_report = true
+            unsafe { g.use_call_clock(CallClock.set_at(at).marked(mark)) }
+            for (cpu_ns, wall_ns, said) in [(10020000u64, 9620000u64, "10.020000"), (7000000, 6600000, "6.600000")] {
+                g.new_tick()
+                set_clock(mark, 0)
+                let start = g.begin_call(budget)
+                set_clock(at, clock_ns(at) + wall_ns)
+                set_clock(at + 8, clock_ns(at + 8) + cpu_ns)
+                let out = g.settle(String("net"), budget, true, 10, none, some(Stop.Stopped), wall_ns, some(start), if epoch { -1 } else { 7 }, epoch: epoch)
+                let message = out.fault!.message.copy()
+                assert(message == "ran past its 10 ms budget: {said} ms on the CPU, {said} ms on the wall clock", message)
+            }
+        }
+    }
+}
+
 @test
 fn a_translator_frame_that_only_waited_is_no_fault() {
     var g = Guard.new(String("waiting"), Budgets {}, 5, 60, native: false)!
@@ -3086,13 +3199,14 @@ fn shared_client_pool_rotates_after_contention() {
     assert(g.client_turn == some(3u64), "a third contender never got its turn")
 }
 
-// Whether the watchdog, at its next turn, stops a call on a limit of a millisecond that began 2 ms
-// ago from `cpu`, a reading of the thread CPU clock.
+// Whether the watchdog, at its next turn, stops a call on a limit of a millisecond that began 10 s
+// ago from `cpu`, a reading of the thread CPU clock. What this thread waits for a processor meanwhile
+// comes off the call's time, which leaves it far over all the same (CAL-3217).
 fn watchdog_stops(cpu: u64) -> bool {
     return unsafe {
         let now = call_clock_ns()
         let watch = calcite_deadline_watch_new(thread_waited_ns, thread_can_run)
-        let call = calcite_deadline_arm(watch, now - 2000000, cpu, 1000000, 1000000, now + 60000000000, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+        let call = calcite_deadline_arm(watch, now - 10000000000, cpu, 1000000, 1000000, now + 60000000000, 0, 0, 0, 0, 0, 0, 0, 0, 0)
         calcite_deadline_watch_poll(watch, 0)
         let stopped = calcite_deadline_flag(call).read() != 0
         calcite_deadline_disarm(watch, call)

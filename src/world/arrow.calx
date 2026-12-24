@@ -55,11 +55,12 @@ import server.log.{Entry}
 import world.body.{Body, BodyFacts, EntitySound, PROJECTILE_PORTAL_DELAY, bool_or, byte_or, int_or, short_or}
 import world.uuids.{uuid_of, uuid_tag}
 import world.clip.{BlockHit, clip_including_border}
+import world.callbacks.{BLOCK_PROJECTILE}
 import world.collision.{Aabb, CollisionBlocks}
 import world.damage.{Aim, ShotAim}
 import world.effects.{contents_color, contents_empty}
 import world.entity_data.{AIR_SUPPLY, ARROW_FLAGS, CRIT_FLAG, CUSTOM_NAME, CUSTOM_NAME_VISIBLE, EFFECT_COLOR, EntityData, FOIL, LOYALTY, spectral_data, trident_data, GLOWING_FLAG, IN_GROUND, NO_GRAVITY, NO_PHYSICS_FLAG, ON_FIRE_FLAG, PIERCE_LEVEL, SHARED_FLAGS, SILENT, TICKS_FROZEN, Value, arrow_data}
-import world.inside.{Acted, BlockEffect, Collector, EXTINGUISH, FIRE_IGNITE, FREEZE, LAVA_IGNITE, Gateways, Movement, Rain, Touched, box_clip, bubble_open_above, fluid_effects, inside_told, touch_block_with}
+import world.inside.{Acted, BlockEffect, Collector, EXTINGUISH, FIRE_IGNITE, FREEZE, LAVA_IGNITE, Gateways, Movement, Rain, Touched, box_clip, bubble_open_above, fluid_effects, inside_told, risen, touch_block_with}
 import world.pos.{BlockPos}
 import world.event_source.{EventSource}
 import world.loot.{LootEntity, nonliving_snapshot}
@@ -207,6 +208,8 @@ pub struct BlockStruck {
     /// The stack an arrow is picked up as, `getPickupItemStackOrigin`, which TNT reads in
     /// adventure mode; none, `ItemStack.EMPTY`, for any other projectile (CAL-491).
     pub item: Tag? = none
+    /// The stack a thrown item is, for the plugins the hit's told (CAL-2676).
+    pub thrown: Tag? = none
     /// The projectile, as what breaks what it breaks, `destroyBlock(pos, true, projectile)`
     /// (CAL-491).
     pub by: EventSource = EventSource {}
@@ -221,8 +224,15 @@ pub struct BlockStruck {
 /// Whether the block of the state `state` does anything of a projectile that hits it,
 /// `onProjectileHit`, which its level deals (CAL-159, CAL-491): amethyst, a chorus flower, a
 /// decorated pot, a target, a bell or a big dripleaf; where it's on fire, `burning`, a campfire,
-/// a candle or TNT; and where it's a trident, `trident`, a speleothem, `SpeleothemBlock`.
+/// a candle or TNT; and where it's a trident, `trident`, a speleothem, `SpeleothemBlock`. A
+/// custom block does where its plugin handles that (CAL-2676).
 pub fn block_reacts_to(f: Facts, state: u32, burning: bool, trident: bool) -> bool {
+    // Every hit's told where a plugin handles them (CAL-2676).
+    return f.any_callbacks(BLOCK_PROJECTILE) or block_reacts_itself(f, state, burning, trident)
+}
+
+/// `block_reacts_to` of the block's own class alone, whatever plugins handle.
+pub fn block_reacts_itself(f: Facts, state: u32, burning: bool, trident: bool) -> bool {
     let block = f.block(state)
     for cls in ["AmethystBlock", "AmethystClusterBlock", "ChorusFlowerBlock", "DecoratedPotBlock", "TargetBlock", "BellBlock", "BigDripleafBlock"] {
         if f.is_a(block, String(cls)) {
@@ -1186,7 +1196,7 @@ impl Arrow {
     pub fn landed(mut self, state: u32, heard: usize) {
         let at = (f64(self.way.bx) + 0.5, f64(self.way.by) + 0.5, f64(self.way.bz) + 0.5)
         let made_by = EventSource { id: self.body.id, uuid: some(self.body.uuid), owner: self.owner }
-        self.act(Acted.GameEventBy((String("minecraft:projectile_land"), at, some(state), made_by)), heard)
+        self.act(Acted.GameEventBy((String("minecraft:projectile_land"), at, some(state), made_by, false)), heard)
     }
 
     /// Whether what a block of the state `state` does of it as it lands is its level's to deal
@@ -1236,7 +1246,8 @@ impl Arrow {
             // level's entities.
             let at = (self.body.x, self.body.y, self.body.z)
             let by = EventSource { uuid: self.owner }
-            self.act(Acted.GameEventBy((String("minecraft:projectile_shoot"), at, none, by)), sounds.len())
+            self.body.ask_event(blocks, "minecraft:projectile_shoot")
+            self.act(Acted.GameEventBy((String("minecraft:projectile_shoot"), at, none, by, true)), sounds.len())
         }
         self.shot = true
         // `baseTick`: its portal cooldown, and its way through the nether portal it's in, where
@@ -1250,7 +1261,7 @@ impl Arrow {
         // Its splash's `SPLASH`, made by it (CAL-275).
         for (event, at) in self.body.take_posted() {
             let made_by = EventSource { id: self.body.id, uuid: some(self.body.uuid), owner: self.owner }
-            self.act(Acted.GameEventBy((event.copy(), at, none, made_by)), sounds.len())
+            self.act(Acted.GameEventBy((event.copy(), at, none, made_by, true)), sounds.len())
         }
         if self.body.fire_tick(false) {
             self.hurt_marked()
@@ -1352,7 +1363,7 @@ impl Arrow {
     /// `AbstractArrow.move` by dx, dy, dz for what isn't itself, as a shulker box's lid pushes it
     /// (D695): `Entity.move`, then where it's in the ground with nothing around, it falls again.
     pub fn shoved<B: CollisionBlocks>(mut self, f: Facts, m: MovementStates, t: BodyFacts, blocks: B, dx: f64, dy: f64, dz: f64) {
-        self.body.move_by(f, m, t, blocks, dx, dy, dz)
+        self.body.move_by_no_fall(f, m, t, blocks, dx, dy, dz)
         if self.should_fall(f, m, blocks) {
             self.start_falling()
         }
@@ -1471,6 +1482,7 @@ impl Arrow {
         if not self.body.removed {
             self.tell_met(told.rest(), sounds.len())
         }
+        self.body.ask_inside(f, mut c)
         for e in c.finish() {
             if self.body.removed {
                 break
@@ -1518,14 +1530,8 @@ impl Arrow {
                 },
             }
         }
-        // `Entity.applyEffectsFromBlocks` (`Entity.java:975-983`, 26.4): accumulate fallDistance
-        // along `moves` before rain/extinguish checks.
-        if self.body.owned {
-            var move_dy = 0.0
-            for mv in moves {
-                move_dy = move_dy + (mv.to.1 - mv.from.1)
-            }
-            _ = self.body.fall_check(move_dy)
+        for (a, heard) in self.body.land(f, t, blocks, risen(moves), self.owner, mut sounds) {
+            self.act(a.copy(), heard)
         }
         let rained = self.body.in_rain(blocks)
         let freezing = self.data.number(TICKS_FROZEN) > 0

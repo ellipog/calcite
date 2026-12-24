@@ -1,0 +1,569 @@
+---
+title: Instancias live
+description: Cómo conservar la memoria de un plugin nativo desde el inicio hasta la descarga, cambiar mundos, entidades y jugadores al momento en el hilo del servidor, y en qué fijarse.
+---
+
+# Instancias live
+
+Un plugin con la capacidad `live` tiene una instancia live: un valor propio del plugin que se queda en memoria entre llamadas. El servidor la llama en el hilo del servidor, y lo que cambia con las funciones `live_*` cambia al momento, así que la línea siguiente ya lee el bloque, la entidad o la pila nuevos. Está pensada para mods con máquinas, redes o vehículos propios, donde un cambio lleva a otro dentro del mismo tick.
+
+Solo pueden tener una los plugins nativos compilados con el SDK 1.22 o posterior: `abi.live_call` necesita la parte nativa del SDK. El servidor no carga ningún otro plugin al que se le haya concedido `live`.
+
+## Cuándo usar una {#when-to-use-one}
+
+| Usa una instancia live para | Usa la API normal para |
+| --- | --- |
+| Bloques y entidades cuyo estado guardas como structs y calculas en cada tick. | Comandos, chat, permisos, economía, protección y otros plugins que reaccionan a un evento y terminan. |
+| Cambios que dependen de lo que hizo el cambio anterior, como mover una pila por cinco contenedores en un tick. | Cambios que pueden esperar al final de la llamada, con `block_set` o `blocks_write`. |
+| Puntos de enganche que los eventos no tienen, como cualquier uso de cualquier bloque antes de que el bloque haga nada. | Cancelar o cambiar lo que hacen los jugadores, con los [eventos](events.md) y sus prioridades. |
+| Menús con ranuras propias, y clientes con tu mod. | Menús de cofre y diálogos en clientes de vanilla, con los [inventarios](inventories.md). |
+
+La API normal también hace mejor esto:
+
+- Un manejador que falla no cambia nada. Una llamada live que falla ya ha cambiado lo que ha cambiado.
+- Un manejador tiene un presupuesto de tick, así que un plugin lento se detiene. Una llamada live puede retener el servidor un minuto.
+- Los registros guardados con [`@save`](data-and-config.md) se guardan por ti. Lo que una instancia live tiene en memoria se pierde si no lo escribe.
+- Alrededor de los manejadores sigue el resto del trabajo del tick donde es posible. Durante una llamada live, el resto del tick espera.
+- El plugin también se puede compilar como [WebAssembly](wasm.md).
+
+Un plugin con una instancia live puede seguir usando la mayor parte de la API normal: consulta [las llamadas normales](#the-ordinary-api).
+
+## Ejemplo {#example}
+
+Usar un cristal hace crecer sobre él una columna de vidrio de hasta 8 bloques de alto, en una sola llamada. La instancia recuerda cuántos bloques ha hecho crecer desde que empezó.
+
+```calx
+import calcite.{AbiError, BLOCK_UPDATE_CLIENTS, BLOCK_UPDATE_NEIGHBORS, BlockUseCall, CALL_KIND_CALLBACK, CALL_KIND_LIVE, GlobalCtx, LIVE_CALL_START, LOG_LEVEL_ERROR, LOG_LEVEL_INFO, LiveCtx, REGISTRY_BLOCK, REGISTRY_ITEM, STATUS_BAD_ARGUMENT, World}
+import calcite.abi
+import calcite.attrs.{plugin}
+import calcite.kit.{Part, to_bytes}
+import std.nbt.{parse_snbt}
+
+@plugin(id: "crystals", name: "Crystals", version: "0.1.0", api: "1.22")
+pub struct Crystals {
+    crystal: Crystal
+}
+
+pub struct Crystal {}
+
+impl Part for Crystal {
+    fn part_load(ctx: GlobalCtx) ! AbiError {
+        _ = try ctx.registry_register(REGISTRY_BLOCK, String("crystal"), try nbt(#"{shown: "minecraft:amethyst_block", hardness: 1.5f, item: "crystals:crystal", callbacks: ["use"]}"#))
+        _ = try ctx.registry_register(REGISTRY_ITEM, String("crystal"), try nbt(#"{block: "crystals:crystal", base: "minecraft:amethyst_block"}"#))
+    }
+
+    fn part_call(token: u64, kind: u32, target: u64, data: List<u8>) -> i32? {
+        if kind != CALL_KIND_LIVE and kind != CALL_KIND_CALLBACK { return none }
+        return some(abi.live_call(token, kind, target, u32.wrap(data.len()), create))
+    }
+}
+
+fn create() -> dyn abi.LiveInstance { return Grower {} }
+
+/// Stays in memory between calls.
+struct Grower {
+    air: u32 = 0
+    glass: u32 = 0
+    grown: i32 = 0
+}
+
+impl abi.LiveInstance for Grower {
+    fn call(mut self, ctx: u64, kind: u32, target: u64, input_len: u32) -> i32 {
+        let c = LiveCtx { token: ctx }
+        var input = List<u8>()
+        if input_len > 0 {
+            let n = abi.invocation_input(ctx, mut input)
+            if n < 0 { return n }
+        }
+        match self.run(c, kind, target, input) {
+            ok(handled) => if handled { return abi.invocation_output(ctx, [1]) },
+            // A negative status is a fault, so a failed call is only logged.
+            err(e) => if let err(_) = c.log(LOG_LEVEL_ERROR, "call {kind} {target}: {e.name()}") {},
+        }
+        return 0
+    }
+}
+
+impl Grower {
+    fn run(mut self, c: LiveCtx, kind: u32, target: u64, input: List<u8>) -> bool ! AbiError {
+        if kind == CALL_KIND_LIVE {
+            if u32.wrap(target) == LIVE_CALL_START {
+                self.air = try c.block_state_resolve("minecraft:air")
+                self.glass = try c.block_state_resolve("minecraft:glass")
+            }
+            return false
+        }
+        // The crystal lists one callback, `use`. The input starts with the callback's bit.
+        let u = BlockUseCall.read(input, 4)
+        let world = World { raw: u.world }
+        for y in u.y + 1..u.y + 9 {
+            if (try c.live_block_get(world, u.x, y, u.z)) != self.air { break }
+            if try c.live_block_set(world, u.x, y, u.z, self.glass, BLOCK_UPDATE_NEIGHBORS | BLOCK_UPDATE_CLIENTS) { self.grown += 1 }
+        }
+        try c.log(LOG_LEVEL_INFO, "{self.grown} blocks grown")
+        return true
+    }
+}
+
+fn nbt(snbt: str) -> List<u8> ! AbiError {
+    let ok(tag) = parse_snbt(String(snbt)) else fail AbiError { code: STATUS_BAD_ARGUMENT }
+    return to_bytes(tag)
+}
+```
+
+El [ejemplo live showcase](../../../../../plugins/samples/live_showcase/live_showcase.calx) va más allá: un bloque con una entidad de bloque que hace ticks, guarda su número, lo pasa a sus vecinos y lo muestra a los comparadores.
+
+## Capacidad y manifiesto {#capability-and-manifest}
+
+`plugins/<id>.toml`, o `plugin.toml` en un paquete, pide `live`:
+
+```toml
+id = "crystals"
+version = "0.1.0"
+api_version = "1.22"
+capabilities = ["live", "registries"]
+```
+
+`live` cubre todas las funciones `live_*`. Las demás funciones necesitan sus propias capacidades, como siempre: `registries` para registrar bloques y objetos, `modded_clients` para los bloques y menús que solo conoce un cliente con tu mod y para enviarle cargas útiles, `files` para `async_file`.
+
+Con `require-trusted-plugins=true`, el operador tiene que incluir el plugin en `trusted-plugins` o conceder `live` ([capacidades](capabilities-and-budgets.md#capabilities)). Sin la capacidad, el plugin se carga igualmente, pero el servidor nunca llama a una instancia live. Para avisar al operador, consulta `has_capability(CAP_LIVE)` en `part_load`. `has_feature(FEATURE_LIVE)` dice si el servidor tiene instancias live, que llegaron con la ABI 1.22.
+
+`calx.toml` permite que el paquete use el módulo `calcite.abi`, que contiene `LiveInstance` y `live_call`:
+
+```toml
+[package]
+name = "crystals"
+version = "0.1.0"
+allow_unsafe_modules = ["calcite.abi"]
+```
+
+## Las llamadas que recibe {#the-calls-it-gets}
+
+`abi.live_call` pasa una llamada a la instancia, y en la primera crea la instancia con `create`. No hay atributos para las llamadas live, así que el `part_call` de una parte elige qué tipos de llamada van ahí. Devuelve `none` para el resto, que llega entonces a las demás partes del plugin.
+
+| Tipo | Llega por | Funciones `live_*` |
+| --- | --- | --- |
+| `CALL_KIND_LIVE` | Lo que el servidor comunica a cada instancia live, con un número `LIVE_CALL_*` como destino. | Sí |
+| `CALL_KIND_CALLBACK` | Los [callbacks](registries.md#callbacks) de los bloques, objetos y tipos de entidad del plugin, con la entrada de registro del tipo como destino. La entrada es el bit del callback como `u32` little-endian, seguido de su layout. | Sí |
+| `CALL_KIND_COMMAND` | Un comando registrado con el ámbito `live`. | Sí |
+| `CALL_KIND_EVENT`, `CALL_KIND_TASK`, `CALL_KIND_MESSAGE`, `CALL_KIND_ASYNC` y los demás | Como en cualquier plugin. La memoria de la instancia está ahí, pero la llamada es del ámbito de región o global. | No, `wrong_scope` |
+
+Las llamadas de worldgen y los frames de paquetes sin procesar (`CALL_KIND_FRAME`) se ejecutan en otro sitio y no tienen acceso a la instancia. No los pases.
+
+Un comando va a la instancia live con el ámbito `"live"` en su [`command_spec`](commands-and-permissions.md): `command_spec([String("crystals")], [], -1, "", "live")`. Pueden ejecutarlo la consola y los jugadores. `@command` no puede hacer esto.
+
+### Llamadas live {#live-calls}
+
+| Llamada | Cuándo | Respuesta |
+| --- | --- | --- |
+| `LIVE_CALL_START` | Los mundos están abiertos, o la instancia empieza de nuevo. Siempre es la primera llamada. | |
+| `LIVE_CALL_RELOAD` | Se han vuelto a leer los paquetes de datos. Lee de nuevo las etiquetas y las recetas. | |
+| `LIVE_CALL_LEVEL_TICK` | Las entidades de bloque de un mundo han hecho su tick. | |
+| `LIVE_CALL_TICK_END` | Todos los mundos han hecho su tick. | |
+| `LIVE_CALL_CHUNK_LOAD`, `LIVE_CALL_CHUNK_UNLOAD` | Un chunk con entidades de bloque del plugin está cargado por completo, o deja de estarlo. | |
+| `LIVE_CALL_CHUNK_WATCH` | El cliente de un jugador está a punto de recibir un chunk así. | |
+| `LIVE_CALL_SAVE`, `LIVE_CALL_STOP` | El servidor está a punto de guardarlo todo. Después viene `stop`, si el servidor se detiene o el plugin se recarga. | |
+| `LIVE_CALL_BLOCK_ENTITY_DATA` | El servidor puso NBT en una de las entidades de bloque del plugin. | |
+| `LIVE_CALL_BLOCK_ENTITY_READ` | El servidor está a punto de leer una. | |
+| `LIVE_CALL_BLOCK_FIT` | `/setblock`, `/fill` o una estructura pone un bloque con el callback `shape`. | El estado que tiene ahí. |
+| `LIVE_CALL_USE_BLOCK`, `LIVE_CALL_ITEM_USE_ON`, `LIVE_CALL_ITEM_USE`, `LIVE_CALL_USE_ENTITY`, `LIVE_CALL_ATTACK_BLOCK`, `LIVE_CALL_ATTACK_ENTITY` | El clic de un jugador, antes de que tenga efecto. `use_block`, `item_use`, `use_entity` y los ataques llegan para cualquier bloque, objeto y entidad. `item_use_on` llega para los objetos del propio plugin. | El byte 1 si se manejó. `use_block` también admite 2, consulta la referencia. |
+| `LIVE_CALL_BLOCK_MINED`, `LIVE_CALL_ENTITY_HIT` | Un jugador rompió un bloque, o golpeó a una entidad viva. | |
+| `LIVE_CALL_PROJECTILE_HIT` | Un proyectil golpeó un bloque. Solo si uno de los bloques del plugin tiene el callback `projectile`. | |
+| `LIVE_CALL_MENU_CLICK`, `LIVE_CALL_MENU_BUTTON`, `LIVE_CALL_MENU_CLOSE` | Un jugador usó un menú del plugin. | |
+| `LIVE_CALL_PLAYER_JOIN`, `LIVE_CALL_PLAYER_LEAVE` | Un jugador está en el mundo, o a punto de salir. | |
+| `LIVE_CALL_PAYLOAD` | Un cliente envió una carga útil por un canal del espacio de nombres del plugin. | |
+| `LIVE_CALL_ENTITY_LOAD`, `LIVE_CALL_ENTITY_UNLOAD`, `LIVE_CALL_ENTITY_SAVE`, `LIVE_CALL_ENTITY_SEEN`, `LIVE_CALL_ENTITY_DISMOUNT` | Una entidad de uno de los tipos del plugin llegó, se fue, está a punto de guardarse, entró en la vista de un jugador o perdió a quien la montaba. | Para las tres últimas, consulta [entidades](#entities). |
+| `LIVE_CALL_ENTITY_TICK`, `LIVE_CALL_ITEM_COME` | Lo que pidió `live_entity_watch`. | |
+| `LIVE_CALL_LIVING_DROPS` | Murió un mob. | El byte 1, y después las pilas que suelta en lugar de las suyas. |
+| `LIVE_CALL_CONTAINER_READ`, `LIVE_CALL_CONTAINER_MAY`, `LIVE_CALL_CONTAINER_FITS`, `LIVE_CALL_CONTAINER_SET` | Una tolva, un soltador o un fabricador accede a uno de los bloques del plugin. | Consulta [contenedores](#containers-and-stacks). |
+| `LIVE_CALL_MAP_MARK_CHECK` | Un mapa se volvió a dibujar donde está una de las marcas del plugin. | Consulta [marcas en los mapas](#marks-on-maps). |
+| `LIVE_CALL_CRAFT` | Se prueba una cuadrícula de fabricación con un tipo de receta del plugin. | Consulta [paquetes de datos](registries.md#in-a-data-pack). |
+
+La entrada de cada llamada está en la [referencia](../../../../../docs/plugins/api/types.md#livecall). Las entradas que tienen un registro en el SDK, como `BlockUseCall` o `LiveMenuCall`, se leen con su `read(input, at)`. Lee las demás con `u32_le` y `u64_le` de `std.bytes`. Donde un plugin no responde nada, el servidor sigue como si no estuviera, así que llama a `invocation_output` solo donde haya una respuesta. Donde la respuesta empieza con si el plugin manejó la llamada, eso es un byte.
+
+La entrada de un chunk tiene 16 bytes para el mundo y el chunk, y después 16 por cada entidad de bloque:
+
+```calx
+fn places(input: List<u8>) -> List<(i32, i32, i32)> {
+    var all = List<(i32, i32, i32)>()
+    var at = 16usize
+    while at + 16 <= input.len() {
+        all.push((i32.wrap(u32_le(input, at)), i32.wrap(u32_le(input, at + 4)), i32.wrap(u32_le(input, at + 8))))
+        at += 16
+    }
+    return all
+}
+```
+
+## La vida de una instancia {#the-life-of-an-instance}
+
+1. **Carga.** `part_load` se ejecuta en el heap normal, antes de que se abra ningún mundo. Registra aquí los bloques, objetos, comandos y canales. Nada de lo que guarda en memoria llega a la instancia.
+2. **Inicio.** Cuando los mundos están abiertos se crea la instancia y recibe `start`. Después llegan `chunk_load` por cada chunk cargado con entidades de bloque del plugin, `entity_load` por cada entidad de sus tipos y `player_join` por cada jugador.
+3. **Funcionamiento.** Ticks, callbacks y lo demás.
+4. **Parada.** `save` y después `stop` llegan antes del último guardado. La memoria se libera con el servidor.
+
+Un `/restart` precalentado entrega el mundo a un proceso nuevo. La instancia antigua recibe `save` antes de eso, pero no `stop`, y el proceso nuevo inicia la suya. Si el reinicio falla, la instancia antigua sigue con todo lo que tiene en memoria. Los jugadores siguen en la partida, y los que tienen el mod del plugin conservan sus canales e IDs. Todos se configuran de nuevo, con una breve pantalla de carga, si ha cambiado lo que registran los plugins o lo que envió `pack_registry_send`.
+
+`/plugin reload` sustituye la instancia. La antigua recibe `entity_save` por sus entidades, `save` y `stop`, como cuando se detiene el servidor. Después se ejecuta `on_unload` en el heap normal, sin la instancia. La nueva recibe la llamada de tipo `CALL_KIND_RELOAD` en el ámbito global si la parte la pasa, luego `start`, y `chunk_load`, `entity_load` y `player_join` por todo lo que hay, como tras un reinicio. Sus menús se cierran. Si la versión nueva se rechaza después de que la antigua se haya detenido, la memoria de la antigua sigue ahí, y vuelve a recibir `start` y lo demás. Así que vacíalo todo en `start`. Un plugin que registra bloques solo se puede recargar donde lo permiten las [reglas de recarga](reloading.md#when-its-refused).
+
+### Ticks {#ticks}
+
+`level_tick` llega por cada mundo, uno tras otro, justo después del tick de sus entidades de bloque. No llega mientras los ticks están congelados con `/tick freeze`, ni en un mundo que lleva 300 ticks sin nadie dentro y sin nada que fuerce chunks. `tick_end` llega una vez en cada tick, congelado o no. Las máquinas van en `level_tick`. El envío de lo que cambió y la recogida de resultados de lecturas de archivos van en `tick_end`.
+
+No todos los chunks cargados hacen ticks. `live_chunk_state` da bits: 1 cargado por completo, 2 sus bloques hacen ticks, 4 sus entidades hacen ticks. Pregunta por el 2 antes de que una entidad de bloque haga su trabajo, como hace vanilla.
+
+### Chunks {#chunks}
+
+`chunk_load` y `chunk_unload` solo llegan para los chunks que tienen entidades de bloque del plugin. En `chunk_load`, lee cada una con `live_block_entity_read`. Vuelve a fijar lo que no se guarda: las señales de `live_signal_set` y las cajas de `live_block_boxes`. En `chunk_unload`, escribe lo que cambió y olvida las entidades de bloque. Durante la llamada, las entidades de bloque todavía se pueden leer y escribir, pero los bloques del chunk ya dan `not_found`.
+
+Una estructura o máquina más larga que un chunk puede estar cargada solo en parte. `live_block_get` y `live_blocks_read` dan `not_found` para un chunk que no está cargado por completo. Eso no es aire: vuelve a preguntar cuando se cargue el chunk.
+
+### Guardado {#saving}
+
+La memoria no se guarda. Esto sí:
+
+| Qué | Dónde |
+| --- | --- |
+| El estado de un bloque | En su entidad de bloque, con `live_block_entity_write` |
+| El estado de una entidad | En la entidad, con `live_entity_keep` |
+| Una marca en un mapa | En el mapa, con `live_map_mark` |
+| Lo propio del plugin | En un registro con `data_write`, o en un archivo con `async_file` |
+
+Escribir una entidad de bloque en cada tick es lento. Márcala como cambiada y escríbela cuando se pida: en `save`, `stop`, `chunk_unload`, `chunk_watch` y `block_entity_read`. Esta última es la que hace que `/data get block` y `/clone` vean el estado tal como está ahora.
+
+Un `data_write` solo cuenta si la llamada en la que está no falla. El servidor cancela al detenerse las operaciones de archivo que siguen en curso, así que no dejes un archivo para escribirlo en `stop`.
+
+### Fallos {#faults}
+
+Una llamada que entra en pánico o agota su presupuesto se detiene, y se libera la memoria de la instancia. Lo que había cambiado en el mundo con funciones `live_*` se queda. Lo que había pedido a la API normal se descarta. Sus menús abiertos se cierran. La llamada siguiente crea una instancia nueva y la inicia como arriba, normalmente dentro del mismo tick.
+
+Una llamada que devuelve un estado negativo también es un fallo, pero la memoria no se libera: la misma instancia vuelve a recibir `start`, `chunk_load` y lo demás. Así que vacíalo todo en `start`, o cada entidad de bloque estará dos veces. Mejor aún, no devuelvas nunca un estado negativo. Registra el error y devuelve 0, como hace el ejemplo.
+
+Tras 5 fallos en 60 segundos, el plugin queda [desactivado](capabilities-and-budgets.md#faults) hasta que se reinicie el servidor. Su instancia no recibe entonces `save` ni `stop`, porque sus llamadas ya no se ejecutan: se pierde lo que no había escrito en entidades de bloque, entidades o registros. Sus bloques se quedan y no hacen nada.
+
+## Lo que desencadena un cambio {#what-a-change-sets-off}
+
+El servidor pone en cola los callbacks de los bloques del plugin y los llama en orden al terminar el paso que los provocó: un paquete de un jugador, un comando, un tick programado. En una función, cada comando es un paso. No se puede hacer una llamada live dentro de otra, así que también espera lo que desencadenan los cambios del propio plugin. Hay dos formas de recibirlo:
+
+- Tomarlo con `live_event` durante la llamada, justo después del cambio. Da el primero que espera: 8 bytes de destino, luego la entrada tal como la tendría el callback, y nada cuando no queda ninguno. Los mundos llegan en su orden, y dentro de uno, lo más antiguo primero. Con 0 como destino es alguien que se bajó de una de las entidades del plugin, `LIVE_CALL_ENTITY_DISMOUNT`, seguido de su entrada.
+- Dejarlo. Lo que no se tomó llega como llamadas propias cuando termina la llamada. Un `fall_on` por una caída que hace daño siempre llega así, porque el servidor espera su respuesta.
+
+`drops` llega antes del `remove` del bloque, así que la instancia aún tiene lo que guardaba de la entidad de bloque, aunque la del servidor ya no está. Tomado con `live_event` no se responde: suelta tú las pilas con `live_item_spawn`. Como llamada propia, se responde con ellas.
+
+Tomarlos mantiene el orden de vanilla: después de `setBlock` en vanilla, los vecinos ya han sido avisados.
+
+```calx
+/// Sets a block, then deals with what that set off among the plugin's blocks.
+fn set_block(c: LiveCtx, world: World, x: i32, y: i32, z: i32, state: u32) ! AbiError {
+    _ = try c.live_block_set(world, x, y, z, state, BLOCK_UPDATE_NEIGHBORS | BLOCK_UPDATE_CLIENTS)
+    var due = List<(u64, List<u8>)>()
+    loop {
+        let one = try c.live_event()
+        if one.is_empty() { break }
+        due.push((u64_le(one, 0), one[8..].copy()))
+    }
+    // Take them all before acting on any, since acting sets off more.
+    for (target, input) in due { try happened(c, target, input) }
+}
+```
+
+En ambos casos el bloque puede ser ya otro, o no estar, así que mira antes de actuar sobre él. Una entidad que nombra un callback puede haberse ido en el mismo tick, y entonces no se puede leer.
+
+Una cadena de callbacks que se provocan unos a otros se detiene tras 512 en un mundo, con una advertencia en el registro.
+
+Solo llegan los callbacks que la definición del bloque lista en `callbacks`. A un bloque sin `neighbor` ahí nunca se le avisa de sus vecinos.
+
+También llegan después de la llamada que los provocó: `entity_load` y `entity_unload` de entidades que añadió o quitó, `menu_close` de un menú que cerró otra cosa, y `living_drops` de un mob que mató. De `live_menu_close` y de lo que escribe `live_block_entity_write` no se avisa al plugin.
+
+## Bloques {#blocks}
+
+Las posiciones son tres `i32` después del handle del mundo. Los mundos vienen con la mayoría de las llamadas. `live_worlds` los lista, y `world_by_name("minecraft:overworld")` encuentra uno.
+
+| Función | Qué hace |
+| --- | --- |
+| `live_block_get`, `live_blocks_read` | Leen un estado, o una caja de hasta 4.096. |
+| `live_block_set` | Fija un estado como el `setBlock` de vanilla, con indicadores `BLOCK_UPDATE_*`. Da false donde no cambió nada. |
+| `live_block_break` | Rompe un bloque con sus partículas, su sonido y, si se pide, lo que suelta. |
+| `live_block_update` | Avisa a los vecinos, a los comparadores o a los clientes de que un bloque cambió, según un `LIVE_UPDATE_*`. |
+| `live_block_shape`, `live_survives` | En qué se convertiría un estado junto a otro, y si podría estar en un lugar. |
+| `live_block_boxes` | Da a un bloque cajas de colisión y de contorno propias, si su definición tiene `own_shape`. Donde la `collision` de su estado está vacía solo son su contorno, y las cosas siguen atravesándolo. |
+| `live_signal`, `live_signal_set` | Leen una señal de redstone, y fijan las que da uno de los bloques del plugin. |
+| `live_tick_schedule`, `live_fluid_tick` | Programan un tick del bloque o del fluido de un lugar, el de un bloque con 72.000 ticks de antelación como mucho. |
+| `live_block_entity_read`, `live_block_entity_write`, `live_block_entity_client` | Los datos guardados de una entidad de bloque, y lo que reciben de ella los clientes. |
+| `live_chunk_state`, `live_chunk_watchers` | Hasta qué punto está cargado un chunk, y quién lo ve. |
+| `live_drops`, `live_tree` | Lo que soltaría un bloque, y en qué crecería un brote. |
+| `live_block_projectile` | Hace que un bloque de vanilla reaccione a un proyectil. |
+| `live_block_placed` | Hace lo que hace un bloque una vez colocado, como la otra mitad de una cama. Llámala después de `live_block_set`. |
+
+`live_block_set` con el estado que ya está ahí no hace nada. Otro estado del mismo bloque conserva la entidad de bloque y no llama a `remove`, pero sí llega `place`, igual que el `onPlace` de vanilla. Así que comprueba en `place` si ya conoces el bloque, o pasa `BLOCK_UPDATE_SKIP_ON_PLACE`.
+
+Cuando `remove` llega con `BLOCK_PLACE_FLAG_SKIP_SIDE_EFFECTS` en el `moved` de su llamada, no sueltes nada de lo que contenía la entidad de bloque. `/setblock`, `/fill`, `/clone` y los pistones quitan así los bloques, salvo con `destroy`, y también `live_block_set` con `BLOCK_UPDATE_SKIP_BLOCK_ENTITY_SIDEEFFECTS`.
+
+Las señales de `live_signal_set` sustituyen a las del estado del bloque. `weak` y `strong` tienen 4 bits por cada lado, con el lado 0 (abajo) en los más bajos, y `analog` es lo que lee un comparador, de 0 a 15 o -1 para nada. Para que el comparador llegue a mirar el bloque, su definición necesita `analog: 1b`. La función no avisa a nadie: llama después a `live_block_update` con `LIVE_UPDATE_NEIGHBORS` o `LIVE_UPDATE_COMPARATORS`.
+
+### Entidades de bloque {#block-entities}
+
+Un bloque nombra su tipo de entidad de bloque en `block_entity`, y el tipo nombra el bloque en `blocks`. El servidor crea y quita la entidad de bloque con el bloque, así que no hay nada que crear. La instancia guarda su propio struct para cada una, por mundo y posición.
+
+`live_block_entity_write` recibe los datos guardados y lo que reciben los clientes, cada uno un compuesto NBT binario sin nombre. Unos bytes vacíos dejan esa parte como estaba. Cada escritura sustituye el compuesto entero, así que escríbelo completo. Con `send`, todos los que ven el chunk reciben ahora la parte de los clientes.
+
+```calx
+/// Saves a machine, and shows it to those who see it.
+fn write_machine(c: LiveCtx, world: World, x: i32, y: i32, z: i32, heat: i32, lit: bool) ! AbiError {
+    try c.live_block_entity_write(world, x, y, z, try nbt("\{heat: {heat}\}"), try nbt("\{lit: {lit}\}"), true)
+}
+```
+
+Los comandos, las estructuras y los objetos ponen NBT en una entidad de bloque sin preguntar. `block_entity_data` lo comunica, con los datos después de 24 bytes de mundo, posición y estado. Llega después de `place`, pero `/setblock` y `/fill` con `strict` omiten `place`, así que acepta también ahí una entidad de bloque que no conozcas.
+
+## Entidades {#entities}
+
+| Función | Qué hace |
+| --- | --- |
+| `live_entities`, `live_entity` | Las entidades de una caja, por tipos `LIVE_ENTITIES_*`, o una sola, como `LiveEntity`. |
+| `live_entity_by_uuid`, `live_entity_numbered` | Encuentran una por su UUID, o por el ID de red que nombra el paquete de un cliente. |
+| `live_entity_spawn`, `live_item_spawn`, `live_entity_remove` | Añaden una, sueltan una pila, quitan una. |
+| `live_entity_place`, `live_entity_move`, `live_entity_motion`, `live_entity_level` | La ponen en un sitio, la mueven hasta donde dejan los bloques, fijan su velocidad, la llevan a otro mundo. |
+| `live_entity_set` | Fija un número suyo, según un `LIVE_FIELD_*`: la salud en medios corazones, el fuego en ticks, la distancia de caída en bloques, etc. |
+| `live_entity_read`, `live_entity_write` | Sus datos guardados, leídos y combinados como hace `/data`. Más lentas que las demás. |
+| `live_entity_kept`, `live_entity_keep` | Los datos propios del plugin en una entidad, cualquiera, guardados con ella. |
+| `live_entity_hurt`, `live_entity_attacked`, `live_entity_effect`, `live_entity_event`, `live_entity_swing` | Le hacen daño, hacen lo que sigue a un ataque, le dan o quitan un efecto, envían su evento a los clientes, mueven su brazo. |
+| `live_entity_ride`, `live_entity_riders`, `live_entity_seat`, `live_entity_held` | Montar, quién monta, dónde se sienta. |
+| `live_entity_stack`, `live_entity_stack_set` | Lo que sostiene, lleva puesto o es, según un `LIVE_SLOT_*`. |
+| `live_entity_slot`, `live_entity_client`, `live_entity_spawn_data`, `live_entity_extra` | Lo que se dice de ella a los clientes: valores sincronizados, datos cuando empiezan a verla, un paquete de aparición propio del mod, valores sincronizados en entidades que no son del plugin. |
+| `live_entity_box`, `live_entity_through`, `live_entity_block_effects` | Su caja, un bloque que atraviesa, y lo que le hacen los bloques en los que está. |
+| `live_entity_watch` | Pide `entity_load`, `entity_unload` y `entity_tick` de las entidades de vanilla de un tipo, o `item_come`. |
+| `live_watchers` | Los jugadores que la ven. |
+| `live_collide`, `live_clip` | Hasta dónde puede moverse una caja, y con qué se encuentra una línea. |
+
+Un tipo de entidad del plugin se [registra](registries.md#what-can-be-registered) durante la carga. Su estado se guarda como el de una entidad de bloque: un struct en memoria, y `live_entity_keep` para lo que debe durar. En `entity_unload` ya es tarde para conservar nada. O lo conservas cuando cambia, o respondes a `entity_save` con el NBT que conservar, que llega justo antes de que la entidad se guarde o se lea.
+
+```calx
+/// Puts a cart of the plugin's at a place, with what it carries kept on it.
+fn add_cart(c: LiveCtx, kind: RegistryEntry, world: World, x: f64, y: f64, z: f64, load: i32) -> Entity ! AbiError {
+    let cart = try c.live_entity_spawn(world, kind, Location { world: world.raw, x: x, y: y, z: z, yaw: 0.0f32, pitch: 0.0f32 }, [])
+    try c.live_entity_keep(cart, try nbt("\{load: {load}\}"))
+    return cart
+}
+```
+
+Los handles siguen siendo válidos mientras la entidad está en su mundo. Una que pasa a otro mundo es allí otra entidad con otro handle, el que da `live_entity_level`. Los jugadores conservan el suyo. Cuando una entidad ya no está, las funciones dan `not_found` para ella. No es un error, solo algo que comprobar cada vez.
+
+`entity_dismount` permite al plugin elegir dónde queda quien se baja: responde un `Vec3`, o nada para usar el lugar del servidor. `entity_seen` solo llega para las entidades cuyo `live_entity_spawn_data` lo pidió con `when_seen`, y se responde con la carga útil para ese jugador. A los clientes solo se les envía una entidad de los tipos del plugin después de su `entity_load`, así que lo que se fija ahí les llega a tiempo, también para una añadida con `/summon`.
+
+## Jugadores {#players}
+
+| Función | Qué hace |
+| --- | --- |
+| `live_player` | Posición, alcance, modo de juego, ranura elegida, comida, niveles e indicadores, como `LivePlayer`. |
+| `live_player_stack`, `live_player_stacks`, `live_player_stack_set`, `live_player_give` | Su inventario, ranuras de 0 a 40. |
+| `live_player_cooldown`, `live_player_using` | El enfriamiento de un objeto, y mantener pulsado el uso. |
+| `live_player_grant`, `live_player_stat_add`, `live_player_stat_value` | Dan un criterio de un avance, suman a una estadística, leen una. |
+| `live_may_build`, `live_may_build_as`, `live_may_use` | Si la protección del punto de aparición, el borde del mundo y las protecciones de otros plugins les dejan cambiar un bloque, a ellos o a alguien que no está conectado, y si su modo de juego lo permite. |
+| `live_guarded` | Si las protecciones de otros plugins dejan que el propio plugin cambie lo que hay en una posición. |
+
+Un jugador tiene dos handles: el suyo, que recibe `live_player`, y el de su entidad, `LivePlayer.entity`, que reciben las funciones de entidades. Antes de que el plugin cambie un bloque en nombre de un jugador donde vanilla no lo habría comprobado ya, llama a `live_may_build` y `live_may_use`. El servidor no comprueba ninguno de los dos para `live_block_set`. Lo que otro plugin protege frente a los plugins con `world_guards_set` sí se queda como está: cambiar ahí un bloque, una entidad o un contenedor da `conflict`, o false en `live_block_set` y `live_block_break`, y `live_act` no hace nada. Las entidades y entidades de bloque del propio plugin que están ahí se pueden seguir cambiando, pero no añadir.
+
+Un plugin que mueve algo lo quita en una llamada y lo da en otra, y puede que solo se niegue la primera: una máquina en el borde de un lugar protegido copiaría un cofre de allí con todo lo que contiene, o en cada tick un objeto que está allí en el suelo. Por eso, pregunta con `live_guarded` por cada posición antes de quitar o dar nada, y trata lo protegido como si no estuviera. Da 2 donde el plugin no puede cambiar nada, 1 donde solo están protegidas otras posiciones, y 0 donde no hay nada protegido en el mundo, y entonces basta con una pregunta.
+
+De los eventos de otros plugins, durante una llamada live solo se disparan `"entity_damage"` y `"entity_heal"`, y sus manejadores pueden cambiar o cancelar lo que la llamada le hace a un jugador o a una criatura. Si cancelan un golpe, `live_entity_hurt` da false y no hay empujón, ni `entity_hit`, ni botín. Las protecciones van primero: un golpe que rechazan no se consulta a nadie. Los manejadores del propio plugin para esos dos eventos no se ejecutan durante sus llamadas live, ni tampoco los de un plugin cuyo servicio esté atendiendo la llamada o cuyo manejador esté respondiendo a un evento que ella disparó. Una entidad del tipo de un plugin nunca los dispara, y recibe su callback `hurt` como siempre. Lo que cambian los manejadores se aplica después de la llamada live, salvo lo que le dan al jugador golpeado. En ese momento no pueden cargar chunks ni crear mundos, y su tiempo cuenta como el de la llamada live.
+
+Las llamadas de clic llegan antes de que el servidor haya hecho nada con el clic. Responder 1 significa que ya está hecho: no se usa ningún bloque, no se coloca ningún objeto y no se pregunta a la instancia live de ningún otro plugin. Respóndelo solo para los clics que son tuyos.
+
+## Contenedores y pilas {#containers-and-stacks}
+
+Una pila es el ID de ejecución de su objeto como `u32` little-endian, la cantidad como `i32` little-endian y después sus componentes como NBT sin nombre, si los tiene. Ningún byte es una pila vacía. El ID de ejecución de un objeto son los 32 bits bajos del handle que da `id_resolve(REGISTRY_ITEM, ...)`.
+
+| Función | Qué hace |
+| --- | --- |
+| `live_container`, `live_container_read`, `live_container_set` | Un cofre, un horno u otro contenedor en una posición: cuántas ranuras tiene, qué hay en ellas, fijar una. |
+| `live_container_side`, `live_container_may` | Las ranuras a las que llega un lado, y si una pila puede entrar o salir. |
+| `live_stack_encode`, `live_stack_decode`, `live_stack_json` | Una pila tal como la escriben los paquetes, leída de un paquete o leída del JSON de una receta. |
+| `live_item`, `live_burn_time` | Los componentes predeterminados de un objeto, y cuánto arde. |
+| `live_craft` | Lo que da una cuadrícula de fabricación. |
+| `live_act`, `live_dispense` | Usan una pila como lo haría un jugador, sin jugador, o como lo haría un dispensador. |
+
+Para que las tolvas, los soltadores y los fabricadores accedan a un bloque del propio plugin, su definición tiene `container: 1b` y la instancia responde a tres llamadas: `container_read` con el byte 1 y las ranuras a las que llega el lado, `container_may` con si una pila puede entrar o salir, y `container_set` recibe la nueva pila de la ranura. Responde también a `container_fits`, con el byte 1 y todas las ranuras en las que puede entrar una pila y que tienen sitio para ella: es una sola llamada para todas las ranuras en vez de un `container_may` por cada una, y la única que hace una tolva sobre un contenedor lleno.
+
+## Menús {#menus}
+
+`live_menu_open(player, menu, title)` abre un menú y da su número de ventana. `menu` es cualquier tipo de menú: los de vanilla, como `generic_9x1` de `REGISTRY_MENU`, funcionan en todos los clientes. Un tipo del propio plugin necesita un cliente con el mod, y da `unsupported` para los demás. Con un título vacío el servidor no envía nada, para un plugin que abre la pantalla con una carga útil propia.
+
+El servidor muestra lo que se le dice y no guarda ninguna ranura:
+
+| Función | Qué hace |
+| --- | --- |
+| `live_menu_slots` | Dice qué hay en cada ranura, incluidas las 36 del propio jugador, y en el cursor. El cliente recibe lo que difiere. |
+| `live_menu_slot` | Envía una ranura. |
+| `live_menu_number` | Envía uno de los números del menú, como el de una barra de progreso. |
+| `live_menu_close` | Lo cierra, sin `menu_close`. |
+
+Cada clic llega como `menu_click` con un `LiveMenuCall`: la ranura, el botón y el tipo de clic, un `LIVE_MENU_INPUT_*`. El plugin mueve las pilas, pone las del jugador en su inventario con `live_player_stack_set` y vuelve a enviar `live_menu_slots`. El servidor ya ha comprobado que el menú es el que tiene abierto y que está vivo y no es espectador. Comprueba el resto: que la ranura existe, que el botón encaja, que sigue cerca y que el bloque sigue ahí. Envía `live_menu_slots` también después de un clic que rechazas, porque el cliente ya ha movido la pila por su lado.
+
+## Clientes con el mod {#clients-with-the-mod}
+
+Un cliente dice qué canales conoce. Lo que envía por un canal del espacio de nombres del plugin, como `crystals:grow` para el plugin `crystals`, llega como `LIVE_CALL_PAYLOAD` sin registrar el canal: el handle del jugador, el canal precedido de su longitud, y después los datos. Los bytes vienen del cliente, así que comprueba cada longitud y cada número que contienen, y que el jugador puede hacer lo que piden.
+
+Para enviar una, registra el canal durante la carga con `channel_register`, y después:
+
+```calx
+/// Sends a payload to a player's client.
+fn send(c: LiveCtx, player: Player, channel: String, data: List<u8>) ! AbiError {
+    let now = try c.live_player(player)
+    try c.custom_payload_send(Connection { raw: now.connection }, channel, data)
+}
+```
+
+Ambas cosas necesitan `modded_clients`. Sale cuando termina la llamada. Para todos los que ven un bloque o una entidad, usa `live_chunk_watchers` y `live_watchers`. En [Paquetes sin procesar y clientes con mods](raw-packets.md) están los ID de registro que necesita un cliente con el mod, y lo que se muestra en su lugar a los clientes de vanilla.
+
+## El mundo alrededor {#the-world-around}
+
+| Función | Qué hace |
+| --- | --- |
+| `live_worlds`, `live_world` | Los mundos abiertos, y la hora, el tiempo, la altura, la dificultad y los indicadores de uno. |
+| `live_light`, `live_biome` | La luz y el bioma en una posición. |
+| `live_sound`, `live_particles`, `live_level_event`, `live_destroy_progress` | Sonidos, partículas, eventos de nivel y grietas, para los jugadores cercanos. |
+| `live_game_event`, `live_explode` | Avisan a los sensores de sculk, provocan una explosión. |
+| `live_loot` | Tira una tabla de botín. |
+| `live_portal_exit` | Adónde lleva un portal del Nether. |
+| `live_scores`, `live_score_set`, `live_objective_add` | Objetivos del marcador. |
+| `live_text_resolve` | Rellena las puntuaciones, los selectores y el NBT de un texto. |
+| `live_map`, `live_map_mark`, `live_map_unmark`, `live_map_mark_data` | El lugar y la escala de un mapa, y las marcas del plugin en él. |
+
+`live_portal_exit` puede tener que cargar chunks, y eso no puede ocurrir durante una llamada. La primera vez da `conflict`, y la misma llamada da la respuesta desde el final de ese tick, durante 100 ticks. Así que guarda lo que querías y vuelve a preguntar en el tick siguiente.
+
+### Marcas en los mapas {#marks-on-maps}
+
+`live_map_mark` pone una marca en un mapa, por el ID del mapa, el `minecraft:map_id` de su pila, y una clave del plugin. La misma clave otra vez cambia esa marca. Tiene el aspecto de un `minecraft:map_decoration_type`, de vanilla o uno que el plugin [registró](registries.md#what-can-be-registered). Se muestra a menos de 63 píxeles del centro del mapa, y la función dice si es así. Los bytes de `data` son del propio plugin, como dónde está el bloque que representa la marca. A un cliente con el mod del plugin solo se le envía una marca de un tipo registrado por el plugin cuando este ha llamado a `registry_remap` para `REGISTRY_MAP_DECORATION_TYPE`.
+
+Las marcas se guardan con el mapa. Mientras el plugin no está cargado se conservan y no se muestran. Las marcas de otro plugin pueden tener las mismas claves, y ningún plugin ve ni cambia las del otro. Una copia bloqueada del mapa también tiene las marcas.
+
+Vanilla quita un estandarte de un mapa cuando el mapa se vuelve a dibujar ahí y el estandarte ya no está. `map_mark_check` es lo mismo para una marca: llega con el ID del mapa, la clave y `data` cuando se ha dibujado la columna de bloques en la que se puso la marca. Mira el bloque en el mundo, y llama a `live_map_unmark` o `live_map_mark` si no está como estaba. La entrada:
+
+| Bytes | |
+| --- | --- |
+| De 0 a 7 | El handle del mundo, un `u64` |
+| De 8 a 11 | El ID del mapa, un `i32` |
+| De 12 a 15 | Cuántos bytes tiene la clave, un `u32` |
+| Desde 16 | La clave, y después `data` |
+
+Para que un clic con un mapa ponga o quite una marca, como con un estandarte, responde a `use_block` para `minecraft:filled_map`: `live_map_unmark` si `live_map_mark_data` da lo mismo que tendría la marca, y si no `live_map_mark`, salvo que `live_map` diga que hay más de 256 en `counted`.
+
+## Paquetes de datos {#data-packs}
+
+La carpeta `data/` de un plugin es un [paquete de datos](registries.md#in-a-data-pack) con sus recetas, etiquetas, tablas de botín y avances. Un `pack.mcmeta` a su lado con `below_world` permite que los paquetes de un mundo los cambien.
+
+| Función | Qué da |
+| --- | --- |
+| `live_resources` | Los archivos de una carpeta en todos los paquetes, como `recipe` o `recipe/crafting`: el ID de cada uno, como `create:recipe/crafting/shaft.json`. |
+| `live_resource` | Un archivo, del paquete más alto que lo tiene. |
+| `live_tag` | Lo que hay en una etiqueta, como ID de ejecución. |
+| `live_data_fix` | Lleva una estructura, un texto, un estado de bloque o una pila de una versión anterior del juego a la de esta. |
+
+Lee lo que necesites en `start` y de nuevo en `reload`, no en cada tick. Las dos primeras pueden leer archivos propios del plugin que vanilla no usa, como las recetas de sus propias máquinas. Un nombre que no tiene nada da `not_found`, y es fácil registrarlo y no mirarlo nunca, así que haz que una prueba busque cada etiqueta, sonido y avance que nombra el código.
+
+## La API normal {#the-ordinary-api}
+
+En una llamada live también funcionan las funciones del ámbito de región y global que no dependen de una región: `log`, `id_resolve`, `player_send`, `data_read` y `data_write`, `task_schedule`, `message_send`, `async_file`, `custom_payload_send`, etc. Funcionan para cualquier jugador, esté donde esté, y necesitan las mismas capacidades que en otros sitios. Lo que cambian ocurre cuando la llamada ha terminado, y no ocurre si falla.
+
+Estas no funcionan, y tienen en su lugar una función live:
+
+| En lugar de | Que da | Usa |
+| --- | --- | --- |
+| `block_get`, `block_set`, `blocks_read`, `blocks_write` | `out_of_region` | `live_block_get`, `live_block_set`, `live_blocks_read` |
+| `entity_spawn` y otras llamadas sobre las entidades de una región | `wrong_phase` o `unsupported` | `live_entity_spawn` y las demás |
+| `entity_by_uuid` | `wrong_scope` | `live_entity_by_uuid` |
+
+Un comando que ejecuta `command_run_console` también llega después de la llamada, así que su efecto no se puede leer en la misma llamada.
+
+Lo que se registra durante la carga, como `registry_register`, `command_register` y `event_subscribe`, no tiene método en `LiveCtx`.
+
+Un plugin puede tener además [`whole_world`](calling-the-host.md#the-whole-world). Sus eventos, comandos y tareas llegan entonces a todo el mundo con las funciones normales, y tienen la memoria de la instancia. Sus llamadas live siguen igual, y en ellas `chunk_load` y `player_has_played` dan `wrong_scope`. Cuando el `chunk_load` de otro plugin hace que se carguen o descarguen chunks, la instancia se entera al terminar la llamada de ese plugin.
+
+## Más tarde {#later}
+
+- **Para un bloque**: `live_tick_schedule`, que llama a su callback `tick`.
+- **Para cualquier cosa de la instancia**: un número de ticks en el struct, que se descuenta en `level_tick` o `tick_end`. Es la forma habitual.
+- **Con `task_schedule`**: la llamada de la tarea tiene la memoria de la instancia pero no el ámbito live, así que solo puede dejar una nota. Lo mismo vale para los eventos, los mensajes y los resultados de `async_file` y `async_http`.
+
+```calx
+struct Notes {
+    /// Results that came in and wait for the end of the tick.
+    arrived: List<List<u8>> = List<List<u8>>()
+}
+
+impl Notes {
+    fn run(mut self, c: LiveCtx, kind: u32, target: u64, input: List<u8>) ! AbiError {
+        if kind == CALL_KIND_ASYNC {
+            // No `live_*` function works here.
+            self.arrived.push(try c.async_result(AsyncOp { raw: u64_le(input, 0) }))
+        } else if kind == CALL_KIND_LIVE and u32.wrap(target) == LIVE_CALL_TICK_END {
+            for one in self.arrived.copy() { try use_result(c, one) }
+            self.arrived.clear()
+        }
+    }
+}
+```
+
+Para esto `part_call` tiene que pasar `CALL_KIND_ASYNC`, y un plugin que también usa `@io` o `kit.file` necesita entonces distinguir sus propias operaciones de esas.
+
+## Límites {#limits}
+
+| Límite | |
+| --- | --- |
+| Tiempo | 60 segundos por llamada, aparte del presupuesto de tick del plugin. Eso solo detiene una llamada que se cuelga. Un tick tiene 50 ms para todo, así que intenta que sean pocos. Vale para todas las llamadas que tienen la memoria de la instancia, también eventos y tareas, pero no para sus servicios ni sus manejadores de eventos de otros plugins, que tienen el [presupuesto de tick](capabilities-and-budgets.md#budgets) para cada llamada. `hold_tick` no cambia nada de esto, y las llamadas live no cuentan para los plugins que lo tienen. |
+| Memoria | `plugin-heap-mb`, 256 MiB por defecto, o el `heap-mb` propio del plugin en `plugins/capabilities.toml`, hasta 1024. Contiene todo lo que guarda la instancia, mientras esté en marcha. |
+| Registro | 128 líneas o 64 KiB en una llamada. |
+| `live_blocks_read` | 4.096 bloques. |
+| `live_clip` | 4.096 bloques en cada eje. |
+| `live_collide`, `live_entity_move`, `live_entity_box` | 33.554.432 bloques que abarquen la caja y su recorrido, y un recorrido de 1.000 en cada eje. |
+| `live_tick_schedule` | 72.000 ticks. |
+| Posiciones | 30.000.000 de bloques desde el centro en x y z, y 20.000.000 en y. |
+| NBT | 496 niveles de profundidad. |
+
+Lo que pasa de uno de los seis últimos da `bad_argument`.
+
+Compila con `calx build --plugin --release`. El plugin de Create va así unas cinco veces más rápido que en una compilación de depuración.
+
+## Hilos {#threads}
+
+Todo lo que recibe la instancia se ejecuta en el hilo del servidor, una llamada cada vez, y el resto del servidor espera. No necesita bloqueos. Fuera de ese hilo están:
+
+- las etapas de worldgen, que se ejecutan en hilos de trabajo sin la memoria de la instancia,
+- los frames de paquetes sin procesar, que tienen la suya,
+- el trabajo de archivos, HTTP, SQL y sockets, cuyos resultados vuelven como llamadas.
+
+Tampoco puede colarse en medio una llamada live de otro plugin. Dos plugins con instancias live se turnan, en el orden de carga.
+
+## Errores frecuentes {#pitfalls}
+
+La mayoría de estos salieron al convertir el mod Create en un plugin.
+
+- **Un callback que nunca llega.** Su nombre no está en `callbacks` de la definición. Nada lo avisa.
+- **Redstone o cajas que desaparecen tras un reinicio.** `live_signal_set` y `live_block_boxes` duran hasta que se va el bloque o su chunk. Vuelve a fijarlos en `chunk_load`.
+- **Todo dos veces tras un fallo.** `start` no vació lo que había. Consulta [fallos](#faults).
+- **Una lista que cambia durante un bucle.** Fijar un bloque puede traer callbacks que añaden y quitan entidades de bloque. Recorre una copia, y comprueba que cada una sigue ahí.
+- **Actuar sobre el primer `live_event` antes de tomar el segundo.** Lo que haces entonces desencadena más, y se pierde el orden. Tómalos todos y después actúa.
+- **Una máquina cortada por la mitad por un chunk sin cargar.** Su otro extremo se lee como `not_found`. Déjala como está, y arréglala en el `chunk_load` de ese chunk.
+- **Datos enviados demasiado a menudo.** Un cliente recibe los datos de una entidad de bloque con el chunk, y `chunk_watch` llega justo antes. Escribe ahí lo que avanza solo, como un ángulo, y usa `send` solo para los cambios que un cliente no puede deducir.
+- **Lo que los clientes pueden hacer que recuerde el plugin.** Una carga útil puede nombrar cualquier posición, jugador o número. Limita cuánto se guarda por cada jugador, y descártalo en `player_leave`.
+- **Un handle antiguo.** Una entidad en otro mundo tiene otro handle. Guarda los UUID para lo que tiene que durar, y búscalos con `live_entity_by_uuid`.
+- **Una respuesta a `craft` que depende de algo más que la cuadrícula.** El servidor guarda cada respuesta.
+- **`live_craft` para una receta del código del propio plugin.** No se puede hacer una llamada live dentro de otra, así que `live_craft` no pregunta a `craft` y no encuentra ninguna de las recetas cuyo `recipe_serializer` tiene `crafting`. Un plugin que fabrica por sí mismo tiene que probarlas también. Por la misma razón, `entity_save` y `block_entity_read` no llegan durante una llamada: `live_entity_read` da lo último que se conservó.
+- **Una compilación de depuración en uso.** Consulta [límites](#limits).
+
+## Pruebas {#testing}
+
+Una instancia live necesita un servidor con mundos, así que [una prueba solo del host](testing.md) no basta. Inicia un servidor de pruebas en una carpeta de mundo propia, nunca en una que te importe, y comprueba con comandos: `/setblock`, `/data get block`, `/execute if block`, `/tick step` y `/forceload`. Lo que muestra `data get block` es lo que se guarda, así que también prueba `block_entity_read`.
+
+Pruebas que vale la pena tener para cada entidad de bloque:
+
+1. Colócala, úsala y compara `/data get block` con lo que esperas.
+2. Descarga su chunk y vuelve a cargarlo. `/forceload remove` solo descarga un chunk si no hay ningún chunk forzado a tres o menos y nadie está cerca.
+3. Detén el servidor, inícialo y mira otra vez.
+4. `/setblock` con NBT, `/setblock` con `strict`, y `/clone`.
+5. Un pánico a propósito, y que todo siga después.
+
+En el repositorio de Calcite, `src/test/plugin_live*.calx` prueban las funciones live con un plugin pequeño y un servidor en un solo proceso, y `src/test/support/live_probe.calx` lo prepara. `src/test/plugin_live_showcase.calx` ejecuta el ejemplo.
+
+Referencia (en inglés): [live](../../../../../docs/plugins/api/live.md), [layouts y constantes](../../../../../docs/plugins/api/types.md).

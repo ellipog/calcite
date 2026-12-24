@@ -5,7 +5,7 @@ description: Finding and creating worlds, changing their borders and rules, read
 
 # Worlds and blocks
 
-A plugin names a world with a `World` handle, one per loaded dimension. Block calls take a world and a `BlockPos` in the calling region, and blocks are runtime block-state IDs, as in [World generation](worldgen.md).
+A plugin names a world with a `World` handle, one per loaded dimension. Block calls take a world and a `BlockPos` in the calling region, and blocks are runtime block-state IDs, as in [World generation](worldgen.md). For machines whose changes depend on each other within a tick, a native plugin can have a [live instance](live-instance.md), which changes blocks in any world at once.
 
 ```calx
 import calcite.{AbiError, RegionCtx}
@@ -48,7 +48,7 @@ Each call only queues the work, which happens off the tick. Keep the `World` han
 
 | Call | Does | Fails with |
 | --- | --- | --- |
-| `world_create(name, settings)` | Creates a world in the plugin's namespace, or opens the one already saved under that name. Returns a handle that starts pending. | `denied` for another plugin's namespace. `bad_argument` for a name over 255 bytes or one that can't be a folder, or settings with a key missing or of the wrong type. `conflict` for a world that's loaded or on its way. `unsupported` for a `source` with another `storage`. `wrong_phase` during load or in a service call. |
+| `world_create(name, settings)` | Creates a world in the plugin's namespace, or opens the one already saved under that name. Returns a handle that starts pending. | `denied` for another plugin's namespace. `bad_argument` for a name over 255 bytes or one that can't be a folder, or settings with a key missing or of the wrong type. `conflict` for a world that's loaded or on its way. `unsupported` for a `source` with another `storage`. `wrong_phase` during load, in a service call or in an event handler run during a [live call](live-instance.md). |
 | `world_open_state(world)` | `WORLD_OPEN_STATE_PENDING`, `WORLD_OPEN_STATE_READY` or `WORLD_OPEN_STATE_FAILED`, as of the last tick boundary. A failure's reason is in the server log. A world that isn't ready can't be found by name. | `stale_handle` for a handle that isn't one of these or a world that's gone. |
 | `world_unload(world, save)` | Saves and unloads a world the plugin created. `save` must be true. It fails with `pending` until it's done: call it again on later ticks. | `conflict` while a player is in the world or it's still loading or saving chunks. Nobody is moved, so teleport them out and call it again. `bad_argument` when `save` is false. `denied` for another plugin's world. `io_error` when it couldn't be saved. |
 | `world_snapshot(world)` | Saves and unloads the world, then keeps a copy of it, in place of the last one. | As `world_unload`, and see below. |
@@ -130,9 +130,17 @@ To clone a template, set `world-templates` in `calcite.properties` to a director
 
 ### Snapshots, rollback and deletion
 
-`world_snapshot`, `world_rollback` and `world_delete` work only with `rescue-journal=false` in `calcite.properties`. It's `true` by default, and then they fail with `unsupported`, as they do for a world in a plugin's storage. The world has to be one the server made, fresh or from a template: a folder that was there before fails with `conflict`. So does an occupied or busy world, or one with another of these operations or an unload waiting.
+`world_snapshot`, `world_rollback` and `world_delete` fail with `unsupported` for a world in a plugin's storage. The world has to be one the server made, fresh or from a template: a folder that was there before fails with `conflict`. So does an occupied or busy world, or one with another of these operations or an unload waiting.
 
 Each fails with `pending` until it's done, so call the same one again on later ticks. Afterwards the handle is dead. Open the world again by name with `world_create` for a new one.
+
+With `io_error` nothing is lost. A world that couldn't be saved is still open. One whose files couldn't be changed is as it was, but closed, so open it by name to go on with it. The log says why. While the server can't write something it saved before, as on a full disk, these calls give `io_error`, until it can. They also do while a [storage plugin](STORAGE.md) refuses a save, until it takes it.
+
+They're safe with `rescue-journal=true`, the default. Before a world is deleted or rolled back, the journal lets go of what it holds of it, so a crash later can't bring the world back or put newer chunks into it. A crash before the world's files change leaves it as it was when it closed. If the server couldn't remove an older file of the journal, `world_delete` and `world_rollback` fail with `conflict` and leave the world open. The next full save tries to remove it again.
+
+For that the server writes the journal anew without the world, away from the tick. It took up to a quarter of a second for a 32 MiB journal on the machine it was measured on, about a second for 256 MiB, past which its files are merged by default, and two to three seconds for 500 MiB, about the most it holds. With the CPU and the disk busy it can take several times as long. Until it's done, the tick waits if you unload another world or make one of these calls for it. To clear several worlds, wait for one to be done before you start the next.
+
+A plugin's own [saved records](data-and-config.md) aren't deleted or rolled back with the world. Those for the world and its chunks are kept under its name, so a new world with the same name has them. Clear what you don't want before you delete the world, or once the new one is open.
 
 ### Storage
 
@@ -154,7 +162,28 @@ Unlike the [virtual border](virtual-objects.md#camera-and-border), the real one 
 
 ## Rules, time and weather
 
-These also run in the global instance on any loaded world, need `world_write`, and are applied at the tick barrier after the call succeeds:
+These read any loaded world, from a region or the global instance, and need no capability. They came with API 1.23.
+
+| Call | Does | Fails with |
+| --- | --- | --- |
+| `world_state(world)` | A `WorldState`: the clock's `time`, the `day` it's in, the `day_length`, the `moon_phase`, the `difficulty` and `WORLD_FLAG_` bits for rain, thunder, PvP, mob spawning and more. | `stale_handle` for a world that isn't loaded, `pending` for one that's still opening and `io_error` for one that couldn't be opened. `bad_handle` for a handle that isn't a world's. `wrong_phase` while the plugin loads. |
+| `world_game_rule(world, rule)` | The rule's value as `/gamerule` shows it: `true`, `false` or a number. `pvp` and `spawn_mobs` are the world's own where a plugin set them. | The same, and `not_found` for a rule the server doesn't have. |
+
+Both already show what the same call changed with the calls below, except the moon, which follows a new time once it's applied. `WORLD_FLAG_TIME_RUNNING` stays set during `/tick freeze`. `calcite.worlds` answers the usual questions from them:
+
+```calx
+import calcite.{AbiError, GlobalCtx, World}
+import calcite.worlds.{is_night, rule_on}
+
+fn dark_and_dangerous(ctx: GlobalCtx, world: World) -> bool ! AbiError {
+    let state = try ctx.world_state(world)
+    return is_night(state) and state.difficulty != 0 and try rule_on(ctx, world, "spawn_mobs")
+}
+```
+
+[`"world_state_change"` and `"game_rule_change"`](events.md#world) tell a plugin when one of these changes.
+
+The calls that change them run in the global instance on any loaded world, need `world_write`, and are applied at the tick barrier after the call succeeds:
 
 | Call | Does | Fails with |
 | --- | --- | --- |

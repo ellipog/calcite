@@ -15,7 +15,9 @@
 /// wherever it's offset to, and one in another column nowhere.
 module world.collision
 
+import nbt.tag.{Tag}
 import world.block_flags.{BLOCK_ENTITY, COLLISION_TOP_FULL, FLUID, LARGE_COLLISION, OFFSET, state_flags}
+import world.blocks.{STATE_COUNT}
 import world.chunk.{BlockStates}
 import world.collision_shapes.{shape_boxes, shape_starts, state_shapes}
 import world.state_shapes.{ShapeTable}
@@ -89,6 +91,19 @@ impl Rings {
 pub interface CollisionBlocks {
     fn collision_state(self, x: i32, y: i32, z: i32) -> u32?
 
+    /// The block entity at the block, for what a custom block there counts as (CAL-2676).
+    fn collision_entity(self, x: i32, y: i32, z: i32) -> Tag? {
+        _ = (x, y, z)
+        return none
+    }
+
+    /// The boxes the plugin gave the block at x, y, z, from its least corner, one of a state that's
+    /// `Facts.own_shaped`; none where it has its state's (CAL-2676).
+    fn own_shape(self, x: i32, y: i32, z: i32) -> List<Aabb>? {
+        _ = (x, y, z)
+        return none
+    }
+
     fn has_path_calls(self) -> bool {
         return false
     }
@@ -139,6 +154,20 @@ pub interface CollisionBlocks {
 
     fn swept_flat_box(self, x0: i32, z0: i32, x1: i32, z1: i32) -> bool {
         _ = x0 + z0 + x1 + z1
+        return false
+    }
+
+    /// Whether the chunks from `x0`, `z0` to `x1`, `z1` are as the flat world has them, and the chunk cache
+    /// asked for all that the whole tick of something there does, `look_about` (CAL-3053).
+    fn flat_about(self, x0: i32, z0: i32, x1: i32, z1: i32) -> bool {
+        return self.swept_flat_box(x0, z0, x1, z1)
+    }
+
+    /// Whether they're as the flat world has them, with no fluid in it and the block row `top` in the world,
+    /// and the chunk cache would hand back each, with nothing asked of it yet: what ticks quickly there asks
+    /// for what its whole tick does itself (CAL-3225). False where a level can't tell.
+    fn flat_to_ask(self, x0: i32, z0: i32, x1: i32, z1: i32, top: i32) -> bool {
+        _ = x0 + z0 + x1 + z1 + top
         return false
     }
 
@@ -451,6 +480,9 @@ pub fn entity_can_stand_on<B: CollisionBlocks>(f: Facts, blocks: B, state: u32, 
         let pieces = blocks.moving_shape(x, y, z, -1) else return false
         return f.pieces_face_full(pieces, UP)
     }
+    if f.scaffolds(state) {
+        return ctx.y > f64(y) + 1.0 - f64(1.0e-5f32) and not ctx.descending and f.flags(state) & COLLISION_TOP_FULL != 0u32
+    }
     if block == f.ids.scaffolding {
         if ctx.y > f64(y) + 1.0 - f64(1.0e-5f32) and not ctx.descending {
             return true
@@ -465,6 +497,17 @@ pub fn entity_can_stand_on<B: CollisionBlocks>(f: Facts, blocks: B, state: u32, 
         return ctx.falling_block or (ctx.walks_on_snow and ctx.y > f64(y) + 1.0 - f64(1.0e-5f32) and not ctx.descending)
     }
     return f.flags(state) & COLLISION_TOP_FULL != 0u32
+}
+
+/// What the block `state` at x, y, z counts as, `Facts.counted_as` (CAL-2676).
+pub fn counted_in<B: CollisionBlocks>(f: Facts, blocks: B, state: u32, x: i32, y: i32, z: i32) -> u32 {
+    if not f.may_count_as(state) { return state }
+    return f.counted_as(state, blocks.collision_entity(x, y, z))
+}
+
+/// What the block at x, y, z counts as, air where it can't be read.
+pub fn counted_ground<B: CollisionBlocks>(f: Facts, blocks: B, x: i32, y: i32, z: i32) -> u32 {
+    return counted_in(f, blocks, blocks.collision_state(x, y, z) ?? 0, x, y, z)
 }
 
 /// `isFaceSturdy` of `state`, the block at x, y, z, toward `d`, for `support`, as `blocks` has
@@ -581,6 +624,21 @@ impl Aabb {
         return self.min_x < x1 and self.max_x > x0 and self.min_y < y1 and self.max_y > y0 and self.min_z < z1 and self.max_z > z0
     }
 
+    /// Whether a search of `area` for entities finds the one this is the box of, past whether they meet:
+    /// it only goes through the sections up to 2 blocks to each side of it and 4 below,
+    /// `forEachAccessibleNonEmptySection`, and an entity's in the one its feet are in. So what's far wider
+    /// or taller than that, as an open shulker scaled up, isn't found all the way to its edge (CAL-3059).
+    pub fn found_from(self, area: Aabb) -> bool {
+        if self.max_x - self.min_x <= 4.0 and self.max_z - self.min_z <= 4.0 and self.max_y - self.min_y <= 4.0 {
+            return true
+        }
+        let (x, _, z) = self.center()
+        let sx = section_of(x)
+        let sy = section_of(self.min_y)
+        let sz = section_of(z)
+        return sx >= section_of(area.min_x - 2.0) and sx <= section_of(area.max_x + 2.0) and sy >= section_of(area.min_y - 4.0) and sy <= section_of(area.max_y) and sz >= section_of(area.min_z - 2.0) and sz <= section_of(area.max_z + 2.0)
+    }
+
     /// Whether the point `p` is in it, `AABB.contains`: its least sides in, its greatest out
     /// (CAL-1337).
     pub fn holds(self, p: (f64, f64, f64)) -> bool {
@@ -609,6 +667,11 @@ impl Aabb {
     pub fn minmax(self, other: Aabb) -> Aabb {
         return Aabb { min_x: self.min_x.min(other.min_x), min_y: self.min_y.min(other.min_y), min_z: self.min_z.min(other.min_z), max_x: self.max_x.max(other.max_x), max_y: self.max_y.max(other.max_y), max_z: self.max_z.max(other.max_z) }
     }
+}
+
+// `SectionPos.posToSectionCoord`.
+fn section_of(v: f64) -> i32 {
+    return i32.saturate(v.floor()) >> 4
 }
 
 /// A player's box standing at the bottom middle of the block `x`, `y`, `z`, as
@@ -858,6 +921,12 @@ impl CollisionStates {
                             continue
                         }
                     }
+                    if edges < 2 {
+                        if let met = self.own_met(blocks, state, x, y, z, b) {
+                            if met { return false }
+                            continue
+                        }
+                    }
                     if edges == 2 or (edges == 1 and flags & LARGE_COLLISION == 0) {
                         continue
                     }
@@ -946,6 +1015,12 @@ impl CollisionStates {
                             continue
                         }
                     }
+                    if edges < 2 {
+                        if let met = self.own_met(blocks, state, x, y, z, b) {
+                            if met { return false }
+                            continue
+                        }
+                    }
                     if edges == 2 or (edges == 1 and flags & LARGE_COLLISION == 0 and not f.lidded(state)) {
                         continue
                     }
@@ -961,6 +1036,7 @@ impl CollisionStates {
                     }
                     if let c = ctx {
                         let block = f.block(state)
+                        if f.scaffolds(state) and (c.descending or not (c.y > f64(y) + 1.0 - f64(1.0e-5f32))) { continue }
                         if block == f.ids.scaffolding {
                             let fy = f64(y)
                             if c.y > fy + 1.0 - f64(1.0e-5f32) and not c.descending {
@@ -1009,6 +1085,18 @@ impl CollisionStates {
             }
         }
         return true
+    }
+
+    // Whether `b` meets the boxes a plugin gave the block at x, y, z, which may reach out of it; none
+    // where it has its state's, or its state has none, as they're only its outline then (CAL-2676).
+    fn own_met<B: CollisionBlocks>(self, blocks: B, state: u32, x: i32, y: i32, z: i32, b: Aabb) -> bool? {
+        if state < STATE_COUNT or self.shape_kind[usize(self.shapes[usize(state)])] == SHAPE_EMPTY { return none }
+        let boxes = blocks.own_shape(x, y, z) else return none
+        let (fx, fy, fz) = (f64(x), f64(y), f64(z))
+        for p in boxes {
+            if overlaps(Aabb { min_x: p.min_x + fx, min_y: p.min_y + fy, min_z: p.min_z + fz, max_x: p.max_x + fx, max_y: p.max_y + fy, max_z: p.max_z + fz }, b) { return some(true) }
+        }
+        return some(false)
     }
 
     /// Whether the state's collision shape is empty, `getCollisionShape(...).isEmpty()`, as with

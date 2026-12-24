@@ -56,7 +56,9 @@
 /// files after it, or that file's older records would be the last. A journal of 8 MiB or less, an
 /// entity thread's, and the saver's with a storage provider's records are written again whole instead, by
 /// the thread that owns them: the last in the batches it had, as what was saved together stays together,
-/// and the others in batches of 8 MiB at most, but for one record that's bigger.
+/// and the others in batches of 8 MiB at most, but for one record that's bigger. That's read and written about
+/// 8 MiB at a time as well, beside the new file's place, so it takes little memory however big the journal is
+/// (CAL-3206).
 ///
 /// **A provider's own** (CAL-2829, D2650). The journals of a world that a storage provider keeps have every
 /// change of a record, as each builds on the one before, so they'd be as big written again and only grow.
@@ -64,6 +66,15 @@
 /// covers are let go of. While the provider refuses some, theirs are written again, so that waits till the
 /// journal holds more than it may. A crash before the file before is gone leaves changes in both, and
 /// recovery takes each once.
+///
+/// **Letting go of a world** (D2610): before a plugin's world is deleted or rolled back, the saver
+/// stops a merge under way and writes one new journal from all its files, without the records in the
+/// world's folder and with every other as it was. Then it removes the files before it, the oldest
+/// first, so the world's last record is the last to go. The world's entity logs are removed after
+/// that, as their records are newer than the saver's. Only then is the folder changed, so a crash
+/// before leaves the world as it was when it closed, and one after finds nothing of it to put back.
+/// What's removed is first moved, with a sync, to a name no recovery reads, so a power cut can't
+/// bring it back.
 ///
 /// **Recovery**, `recover`, on every start before the world's read: each journal read to its last
 /// whole batch, then refused whole, and moved aside to `refused-<time>/`, unless every batch
@@ -87,7 +98,14 @@
 /// (CAL-3141, D2659). Where another program has a file on Windows it's a minute, and the log says at once
 /// which file (CAL-3067). On a full disk its line says about how many megabytes are missing. A file whose name
 /// the disk can't take was never in the world and never will be, so the log names it and the rest is put back
-/// (CAL-3150). Where something doesn't read back as it was written, what was replaced is put back,
+/// (CAL-3150). So it does with a chunk that has more in it than the server reads, 32 MiB, which is then as its
+/// newest record that can be read has it, or as it was saved where there's none or that's newer by its
+/// `LastUpdate` (CAL-2959, CAL-3208, D2667, D2678). What the journal has and this
+/// doesn't change, as the world holds the same or something newer, is written again as the world shows it: after
+/// a sync that failed, the system goes on showing what never got to the disk (CAL-2953). That's no change, so
+/// the log doesn't count it. A plugin's file that's to go is moved to `<name>.gone` first, which syncs its folder,
+/// also where it's gone already: a removal alone may not be on the disk when the journal is let go of (CAL-3208).
+/// Where something doesn't read back as it was written, what was replaced is put back,
 /// the folder becomes `applied-<time>/` the same way, and the journal is moved to `refused-<time>/`. A chunk
 /// the journal doesn't write that was damaged before isn't such a thing. The folder is only given up once
 /// the world is all as it was or all the journal's. So where something can't be put back (CAL-2940), or the
@@ -99,7 +117,8 @@
 /// any is a store's of its own, an instance's, or an attempt was begun, recovery is restartable instead.
 /// Each store is opened before anything changes, and one that can't be leaves the world and the
 /// journal as they are. Each file and record is read, and only those that differ from the
-/// journal's are written. Before the first is, the attempt's folder, `recovering-<id>/`, is made,
+/// journal's are written, once the world's own files and region files have the others again as above.
+/// Before the first is, the attempt's folder, `recovering-<id>/`, is made,
 /// then its marker, `attempt.bin`: the level, the world's ID, the attempt's random ID, each region
 /// folder it writes and whether through a provider's store or the world's own region files, each
 /// journal it applies with its length and SHA-256, the SHA-256 of what it writes, and each record it leaves
@@ -171,7 +190,7 @@ import json.tree.{Json, parse_object}
 import nbt.tag.{Accounter, Tag}
 import plugin.storage.{FOLDER as PLUGIN_FOLDER, file_problem as plugin_file_problem}
 import protocol.ids.{DATA_VERSION}
-import server.i18n.{Locale, log_rescue_apply_failed, log_rescue_cant_let_go, log_rescue_empty, log_rescue_full, log_rescue_half_applied, log_rescue_held, log_rescue_left_out, log_rescue_level_unread, log_rescue_lost, log_rescue_matched, log_rescue_merge_failed, log_rescue_recovering, log_rescue_mkdir_failed, log_rescue_none, log_rescue_not_put_back, log_rescue_open_failed, log_rescue_other_level, log_rescue_prune_left, log_rescue_prune_unlisted, log_rescue_recovered, log_rescue_refused, log_rescue_removed_unmoved, log_rescue_retiring_changed, log_rescue_retiring_finished, log_rescue_retiring_unreadable, log_rescue_start_failed, log_rescue_unfinished, log_rescue_unread, log_rescue_unreadable, log_rescue_waits, log_rescue_write_failed, log_rescue_written_again, rescue_why_also, rescue_why_begun_anvil, rescue_why_begun_pinned, rescue_why_begun_unasked, rescue_why_begun_unnamed, rescue_why_begun_world, rescue_why_damaged, rescue_why_folder_unseen, rescue_why_full, rescue_why_move_unknown, rescue_why_not_file, rescue_why_not_retiring, rescue_why_other_world, rescue_why_pinned_anvil, rescue_why_record_kept, rescue_why_record_stuck, rescue_why_record_unknown, rescue_why_unread, rescue_why_unremovable, rescue_why_unsized}
+import server.i18n.{Locale, log_rescue_apply_failed, log_rescue_cant_let_go, log_rescue_empty, log_rescue_full, log_rescue_half_applied, log_rescue_held, log_rescue_left_out, log_rescue_level_unread, log_rescue_lost, log_rescue_matched, log_rescue_merge_failed, log_rescue_recovering, log_rescue_mkdir_failed, log_rescue_none, log_rescue_not_put_back, log_rescue_open_failed, log_rescue_other_level, log_rescue_prune_left, log_rescue_prune_unlisted, log_rescue_recovered, log_rescue_refused, log_rescue_removed_unmoved, log_rescue_retiring_changed, log_rescue_retiring_finished, log_rescue_retiring_unreadable, log_rescue_start_failed, log_rescue_too_large, log_rescue_too_large_older, log_rescue_unfinished, log_rescue_unread, log_rescue_unreadable, log_rescue_waits, log_rescue_write_failed, log_rescue_written_again, rescue_why_also, rescue_why_begun_anvil, rescue_why_begun_pinned, rescue_why_begun_unasked, rescue_why_begun_unnamed, rescue_why_begun_world, rescue_why_damaged, rescue_why_folder_unseen, rescue_why_full, rescue_why_move_unknown, rescue_why_not_file, rescue_why_not_retiring, rescue_why_other_world, rescue_why_pinned_anvil, rescue_why_record_kept, rescue_why_record_stuck, rescue_why_record_unknown, rescue_why_unread, rescue_why_unremovable, rescue_why_unsized}
 import server.log.{Entry, Log}
 import server.i18n.{rescue_why_changed_record, rescue_why_corrupt_revision}
 import std.bytes.{from_hex, hex, put_u32_le, u16_le, u32_le, u64_le}
@@ -185,7 +204,7 @@ import std.signal.{Signal, pending as signal_waits, raise, take}
 import std.time.{Instant, Timestamp}
 import storage.check.{Checked, RegionKind, check_json, check_nbt, check_region}
 import storage.pin.{pin_read}
-import storage.region.{External, Stored, file_name as region_file, index_of, saved_times, unpack}
+import storage.region.{External, Stored, file_name as region_file, index_of, saved_times, unpack, write_chunks_again}
 import storage.regions.{ChunkRead, RegionStorage, unpack_root}
 import storage.section_delta.{SectionEntry, decode_section_entry, validate_section_entry, wire_section_revision}
 import storage.store.{JournalReplay, JournalRevision, JournalWrite, ProviderRevision, RecordKind, RecordStore, RevisionRead, RevisionWrite, StoreId, WorldId, changed_elsewhere, keep_late, revision_start, revision_step}
@@ -604,10 +623,15 @@ const CRC_T7: [u32; 256] = [
 ]
 
 fn crc32c_range(data: List<u8>, from: usize, to: usize) -> u32 {
-    var crc: u32 = 0xFFFFFFFF
+    return crc32c_more(0, data, from, to)
+}
+
+// The CRC-32C of `data[from..to]` after what has the CRC-32C `before`, 0 for nothing.
+fn crc32c_more(before: u32, data: List<u8>, from: usize, to: usize) -> u32 {
+    var crc = before ^ 0xFFFFFFFF
     let n = to - from
     if n == 0 {
-        return 0u32
+        return before
     }
     unsafe {
         let p = data.as_ptr().add(from)
@@ -1391,6 +1415,27 @@ pub fn chunk_root(pos: ChunkPos, payload: List<u8>) -> JavaHashMap<String, Tag> 
     match found {
         Tag.Compound(m) => return m.copy(),
         _ => fail String("isn't a compound"),
+    }
+}
+
+// Whether the chunk that `payload`, the record for `key`, has is whole and only holds more than the server reads
+// of one, 32 MiB (CAL-2959).
+fn too_large(key: String, payload: List<u8>) -> bool {
+    let (_, pos) = place_of(target_of(key)) else return false
+    var ignored = List<Entry>()
+    return match unpack(pos, Stored { sectors: payload.copy(), length: i64.wrap(payload.len()), external: External.None }, mut ignored) {
+        ok(_) => false,
+        err(e) => e.too_large(),
+    }
+}
+
+// The folder of region files that `target` is in, and where it is there, for a chunk of any kind.
+fn place_of(target: Target?) -> (String, ChunkPos)? {
+    return match target {
+        some(Target.Chunk(folder, pos)) => some((folder.copy(), pos)),
+        some(Target.Entities(folder, pos)) => some((folder.copy(), pos)),
+        some(Target.Poi(folder, pos)) => some((folder.copy(), pos)),
+        _ => none,
     }
 }
 
@@ -2662,6 +2707,13 @@ fn marks_in(world: String) -> List<Past> ! String {
     return out
 }
 
+// What a journal's start or removal cut short left in `rescue`, under a name no recovery reads. It's only
+// removed once every journal there is could be read: a start that waits or stops leaves the folder as it is.
+fn clear_cut_journals(rescue: String) {
+    let ok(names) = listed(rescue.copy()) else return
+    for name in names { if name.ends_with(".bin.tmp") or name.ends_with(".bin.gone") { forget(join(rescue.copy(), name.copy())) } }
+}
+
 // The marks removed from the world's folder, once no journal is there that they could be of.
 fn forget_marks(rescue: String, world: String) {
     let ok(left) = listed_journals(rescue) else return
@@ -2715,15 +2767,41 @@ fn older_than_world(world: String, latest: Map<String, Latest>, order: List<Stri
 
 // Whether the world's own chunk at `pos` in `folder` reads, or why its files can't be read now.
 fn saved_reads(world: String, folder: String, pos: ChunkPos) -> bool ! String {
+    return (try saved_chunk(world, folder, pos)).0
+}
+
+// The chunks in `large`, whose newest record can't be read, that stay as the world has them: it saved them after
+// the record that would be put back. The files that merges leave have each chunk's last record only, so the
+// newest that can be read may be from before the world's last save of it (CAL-3208). With the same time, or none
+// in the world's, the journal's goes back as any other does. Only a chunk says when it was saved, not its entities.
+fn kept_as_saved(world: String, latest: Map<String, Latest>, large: List<String>, older: Set<String>) -> List<String> ! String {
+    var out = List<String>()
+    for key in large {
+        if older.contains(key) or not latest.contains(key) or latest[key].payload.is_empty() { continue }
+        let Target.Chunk(folder, pos) = target_of(key) else continue
+        let ok(root) = chunk_root(pos, latest[key].payload) else continue
+        let recorded = last_update(root) else continue
+        let (_, held) = try saved_chunk(world, folder, pos)
+        let Tag.Compound(m) = held else continue
+        let saved = last_update(m) else continue
+        if saved > recorded { out.push(key.copy()) }
+    }
+    return out
+}
+
+// Whether the world's own chunk at `pos` in `folder` reads, and what it holds, none where it doesn't or isn't
+// there; or why its files can't be read now. What's wrong with another chunk of its region file, which opening
+// that tells of, says nothing of this one.
+fn saved_chunk(world: String, folder: String, pos: ChunkPos) -> (bool, Tag?) ! String {
     var again = false
     loop {
         var regions = RegionStorage.new(join(world.copy(), folder.copy()), false)
         var problems = List<Entry>()
-        var none_there = false
+        var held: Tag? = none
         let reads = match regions.read(pos, mut problems) {
             ok(t) => {
-                none_there = t == none
-                problems.is_empty()
+                held = t
+                held != none or problems.is_empty()
             },
             err(_) => false,
         }
@@ -2731,10 +2809,11 @@ fn saved_reads(world: String, folder: String, pos: ChunkPos) -> bool ! String {
             ok => {},
             err(_) => {},
         }
-        if reads and none_there {
+        if reads and held == none {
             if let why = not_absent(world, folder, pos) { fail why }
         }
-        if reads or again { return reads }
+        if reads { return (true, held) }
+        if again { return (false, none) }
         // Damaged, unless the file couldn't be read just then (CAL-3141).
         for name in ["{folder}/{region_file(pos)}", "{folder}/c.{pos.x}.{pos.z}.mcc"] { _ = try held_now(world, name) }
         again = true
@@ -2759,7 +2838,10 @@ fn recover_with<S: RecoveryStores>(rescue: String, world: String, level: String,
         }
         // The world is part way to the journal's still, or not begun on, and the next start needs the marks.
         if let Recovery.Retry(_) = result { return result }
-        if not previewed { forget_marks(rescue, world) }
+        if not previewed {
+            forget_marks(rescue, world)
+            clear_cut_journals(rescue)
+        }
         return result
     }
 }
@@ -3005,6 +3087,8 @@ fn recover_marked<S: RecoveryStores>(rescue: String, world: String, level: Strin
     var saver_known = Set<String>()
     var latest = Map<String, Latest>()
     var order = List<String>()
+    // Each chunk whose newest record is too large to read, and that record without its payload.
+    var oversized = Map<String, Latest>()
     var tick: u64 = 0
     var batches: usize = 0
     var torn: usize = 0
@@ -3157,6 +3241,13 @@ fn recover_marked<S: RecoveryStores>(rescue: String, world: String, level: Strin
                     break
                 }
                 if let p = journal_record_problem(rec.key, rec.payload, DATA_VERSION, poi) {
+                    // The checksum says that the server wrote it so. That's no reason to lose everything else, so
+                    // only this record is left out, and the chunk's newest that can be read stands (CAL-2959).
+                    if too_large(rec.key, rec.payload) {
+                        let newer = (latest.contains(rec.key) and latest[rec.key].tick > rec.tick) or (oversized.contains(rec.key) and oversized[rec.key].tick > rec.tick)
+                        if not newer { oversized.insert(rec.key.copy(), Latest { tick: rec.tick, payload: List<u8>(), past: past }) }
+                        continue
+                    }
                     problem = some("{name}: {p}")
                     break
                 }
@@ -3173,6 +3264,7 @@ fn recover_marked<S: RecoveryStores>(rescue: String, world: String, level: Strin
                 } else if chunk and latest[rec.key].tick > rec.tick {
                     continue
                 }
+                if oversized.contains(rec.key) and oversized[rec.key].tick <= rec.tick { _ = oversized.remove(rec.key) }
                 latest.insert(rec.key.copy(), Latest { tick: rec.tick, payload: rec.payload.copy(), past: past })
             }
             if not deferred_records.is_empty() {
@@ -3265,6 +3357,9 @@ fn recover_marked<S: RecoveryStores>(rescue: String, world: String, level: Strin
         order.retain(|key| not nameless.contains(on_disk(key)))
     }
     var older = Set<String>()
+    var large = List<String>()
+    for (key, _) in oversized { large.push(key.copy()) }
+    large.sort()
     if let a = begun {
         for key in a.older { older.insert(key.copy()) }
     } else {
@@ -3272,7 +3367,33 @@ fn recover_marked<S: RecoveryStores>(rescue: String, world: String, level: Strin
             ok(keys) => keys,
             err(why) => return waits(rescue, why, false, loc, mut stuck),
         }
+        // Where the world has a newer one of it, nothing is missing.
+        let newer = match older_than_world(world, oversized, large, marks) {
+            ok(keys) => keys,
+            err(why) => return waits(rescue, why, false, loc, mut stuck),
+        }
+        large.retain(|key| not newer.contains(key))
     }
+    // What's told of them once it's done, as till then it may all be put back.
+    var large_lines = List<Entry>()
+    if preview == none {
+        // By the times in the chunks alone, so a start that goes on with an attempt finds the same.
+        match kept_as_saved(world, latest, large, older) {
+            ok(keys) => {
+                for key in keys { older.insert(key.copy()) }
+            },
+            err(why) => return waits(rescue, why, half_applied, loc, mut stuck),
+        }
+        for key in large {
+            // Told of already, with all else in a folder whose name the disk can't take.
+            if nameless.contains(on_disk(key)) { continue }
+            // A chunk with nothing in its record is left to the world's own saves.
+            let stays = not latest.contains(key) or older.contains(key) or (is_chunk_key(key) and latest[key].payload.is_empty())
+            large_lines.push(Entry.error(if stays { log_rescue_too_large(loc, key.copy()) } else { log_rescue_too_large_older(loc, key.copy()) }))
+        }
+    }
+    // What's left out is nowhere else, so the journal is kept then.
+    let left_some = not nameless.is_empty() or not large.is_empty()
     var left_out = List<String>()
     for key in order {
         if older.contains(key) { left_out.push(key.copy()) }
@@ -3429,6 +3550,8 @@ fn recover_marked<S: RecoveryStores>(rescue: String, world: String, level: Strin
         lines.push(Entry.error(log_rescue_unfinished(loc, rescue.copy(), why.copy())))
         return Recovery.Retry(why)
     }
+    // One cut short may be as large as the journal, and what's put back needs the room.
+    if preview == none { clear_cut_journals(rescue) }
     if not held.is_empty() or half_applied or provider_journal or not dynamic_worlds.is_empty() {
         if not half_applied and not ordinary_journal and apply_order.is_empty() { return Recovery.Nothing }
         for (folder, kind) in anvil_folders {
@@ -3455,7 +3578,7 @@ fn recover_marked<S: RecoveryStores>(rescue: String, world: String, level: Strin
                 }
             }
         }
-        return recover_restartable(rescue, world, stamp, after_crash, loc, files, latest, apply_order, older, tick, torn, mut stores, held, attempt, half_applied, deferred_batches, not nameless.is_empty(), mut lines, mut stuck, mut wait)
+        return recover_restartable(rescue, world, stamp, after_crash, loc, files, latest, apply_order, older, tick, torn, mut stores, held, attempt, half_applied, deferred_batches, left_some, large_lines, mut lines, mut stuck, mut wait)
     }
     var done = Applied()
     done.tick = tick
@@ -3483,15 +3606,29 @@ fn recover_marked<S: RecoveryStores>(rescue: String, world: String, level: Strin
     // The chunks to write, by their folder, in the order the keys came.
     var folders = List<String>()
     var chunks = Map<String, List<(ChunkPos, List<u8>?)>>()
+    // The places in region files that are written again as they are.
+    var again = Map<String, List<ChunkPos>>()
     for key in order {
         if failed != none { break }
-        if older.contains(key) { continue }
         let payload = latest[key].payload.copy()
         let target = target_of(key) else continue
+        if older.contains(key) {
+            if let (folder, pos) = place_of(target_of(key)) {
+                add_again(mut again, folder, pos)
+                continue
+            }
+            match held_now(world, key) {
+                ok(some((b, _))) => failed = write_again(world, key, b, mut stores),
+                ok(none) => {},
+                err(why) => failed = some(why),
+            }
+            continue
+        }
         match target {
             Target.Chunk(folder, pos) => {
                 // One the journal left to its saves stays as saved.
                 if payload.is_empty() {
+                    add_again(mut again, folder, pos)
                     continue
                 }
                 // Every change in play is in the batch after it, so a saved chunk newer than its record
@@ -3518,12 +3655,15 @@ fn recover_marked<S: RecoveryStores>(rescue: String, world: String, level: Strin
                 done.chunks += 1
                 continue
             },
+            // The region writer doesn't clear one again that reads as cleared.
             Target.Entities(folder, pos) => {
+                if payload.is_empty() { add_again(mut again, folder, pos) }
                 add_chunk(mut folders, mut chunks, folder, pos, if payload.is_empty() { none } else { some(payload) })
                 done.entities += 1
                 continue
             },
             Target.Poi(folder, pos) => {
+                if payload.is_empty() { add_again(mut again, folder, pos) }
                 add_chunk(mut folders, mut chunks, folder, pos, if payload.is_empty() { none } else { some(payload) })
                 done.pois += 1
                 continue
@@ -3555,16 +3695,16 @@ fn recover_marked<S: RecoveryStores>(rescue: String, world: String, level: Strin
                     failed = some(e)
                     break
                 }
+                before.push((key.copy(), some(o)))
                 stores.before_change()
-                if let err(e) = remove_file(file) {
+                if let err(e) = remove_for_good(file, mut stores) {
                     failed = some("{key} can't be removed: {e}")
                     break
                 }
-                before.push((key.copy(), some(o)))
                 done.plugins += 1
             } else {
-                match file_kind(file) {
-                    ok(none) => {},
+                match file_kind(file.copy()) {
+                    ok(none) => if let err(e) = remove_for_good(file, mut stores) { failed = some("{key} can't be removed: {e}") },
                     _ => {
                         failed = some("{key} can't be removed: expected a readable file")
                         break
@@ -3575,6 +3715,7 @@ fn recover_marked<S: RecoveryStores>(rescue: String, world: String, level: Strin
         }
         if let o = old {
             if o == payload {
+                failed = write_again(world, key, payload, mut stores)
                 continue
             }
         }
@@ -3663,6 +3804,7 @@ fn recover_marked<S: RecoveryStores>(rescue: String, world: String, level: Strin
             }
         }
     }
+    if failed == none { failed = chunks_again(world, again, mut stores) }
     // Each file written read back, as `calcite --check-world` reads it, and as the bytes written.
     if failed == none {
         var checked = Checked.new()
@@ -3760,15 +3902,16 @@ fn recover_marked<S: RecoveryStores>(rescue: String, world: String, level: Strin
     }
     if written.is_empty() and regions_written.is_empty() and done.plugins == 0 {
         // Removed as one too: a journal left behind as one after it couldn't be removed would put
-        // its older records back over what the world holds (CAL-1938). With a record that's left out it's kept
-        // like one that was applied, as that's nowhere else.
-        let keeps: String? = if nameless.is_empty() { none } else { some(to.copy()) }
+        // its older records back over what the world holds (CAL-1938).
+        let keeps: String? = if left_some { some(to.copy()) } else { none }
         if let why = retire(rescue.copy(), level.copy(), keeps, files, sums, mut stores, loc, mut lines, mut wait) {
             return cant_let_go(rescue, why, loc, mut lines)
         }
-        if not nameless.is_empty() { prune_applied(rescue) }
+        if left_some { prune_applied(rescue) }
+        lines.extend(large_lines)
         if let report = after_crash {
-            lines.push(Entry.info(log_rescue_matched(loc, report.copy())))
+            // Which says that nothing was lost.
+            if large.is_empty() { lines.push(Entry.info(log_rescue_matched(loc, report.copy()))) }
         }
         return Recovery.Matched
     }
@@ -3776,6 +3919,7 @@ fn recover_marked<S: RecoveryStores>(rescue: String, world: String, level: Strin
         return cant_let_go(rescue, why, loc, mut lines)
     }
     prune_applied(rescue)
+    lines.extend(large_lines)
     lines.push(Entry.warn(log_rescue_recovered(loc, after_crash, done.players, done.levels, done.saved, done.progress, done.chunks, done.entities, done.plugins, tick, torn > 0, applied)))
     return Recovery.Done(done)
 }
@@ -3817,8 +3961,9 @@ struct PlannedRecord {
 
 // The journal applied through `held`, each region folder's store, restartably, as the module's
 // top says: nothing put back where it fails, and every step one a second start can take again. With
-// `left_some` it has records that are left out, so it's kept though the world has all the others.
-fn recover_restartable<S: RecoveryStores>(rescue: String, world: String, stamp: String, after_crash: String?, loc: Locale, files: List<(u64, String)>, latest: Map<String, Latest>, order: List<String>, older: Set<String>, tick: u64, torn: usize, stores: mut S, held: own List<FolderStore>, attempt: Attempt, resumed: bool, deferred: List<Batch>, left_some: bool, lines: mut List<Entry>, stuck: mut Entry?, wait: mut Patience) -> Recovery {
+// `left_some` it has records that are left out, so it's kept though the world has all the others, and with
+// `large`, the lines that tell of them, some of them are chunks too large to read.
+fn recover_restartable<S: RecoveryStores>(rescue: String, world: String, stamp: String, after_crash: String?, loc: Locale, files: List<(u64, String)>, latest: Map<String, Latest>, order: List<String>, older: Set<String>, tick: u64, torn: usize, stores: mut S, held: own List<FolderStore>, attempt: Attempt, resumed: bool, deferred: List<Batch>, left_some: bool, large: List<Entry>, lines: mut List<Entry>, stuck: mut Entry?, wait: mut Patience) -> Recovery {
     var folders = held
     let recovering = join(rescue.copy(), attempt.folder())
     let replaced = join(recovering.copy(), String("replaced"))
@@ -3851,6 +3996,35 @@ fn recover_restartable<S: RecoveryStores>(rescue: String, world: String, stamp: 
     }
     if failed == none {
         failed = plan_records(world, latest, order, older, mut folders, mut planned, mut done, loc, mut lines)
+    }
+    // What stays as it is may only seem to be on the disk, also as a start before this one may have written it and
+    // failed. Writing it again changes nothing, so that needs no attempt (CAL-2953). A provider's store answers
+    // for its own.
+    for p in planned_files {
+        if failed != none { break }
+        if p.differs { continue }
+        if p.payload.is_empty() {
+            // One that the world's own is newer than isn't to go, whatever is there.
+            if older.contains(p.key) { continue }
+            stores.before_change()
+            if let err(e) = remove_for_good(file_in(world, p.key), mut stores) { failed = some("{p.key} can't be removed: {e}") }
+            continue
+        }
+        failed = write_again(world, p.key, p.payload, mut stores)
+    }
+    if failed == none {
+        var not_again = Set<String>()
+        for p in planned { if p.differs { not_again.insert(p.key.copy()) } }
+        var elsewhere = Set<String>()
+        for (folder, through) in attempt.stores { if through { elsewhere.insert(folder.copy()) } }
+        var again = Map<String, List<ChunkPos>>()
+        for key in order {
+            if not_again.contains(key) { continue }
+            if let (folder, pos) = place_of(target_of(key)) {
+                if not elsewhere.contains(folder) { add_again(mut again, folder, pos) }
+            }
+        }
+        failed = chunks_again(world, again, mut stores)
     }
     var changes = not deferred.is_empty()
     for p in planned_files {
@@ -3892,8 +4066,10 @@ fn recover_restartable<S: RecoveryStores>(rescue: String, world: String, stamp: 
             return cant_let_go(rescue, why, loc, mut lines)
         }
         if left_some { prune_applied(rescue) }
+        lines.extend(large)
         if let report = after_crash {
-            lines.push(Entry.info(log_rescue_matched(loc, report.copy())))
+            // Which says that nothing was lost.
+            if large.is_empty() { lines.push(Entry.info(log_rescue_matched(loc, report.copy()))) }
         }
         return Recovery.Matched
     }
@@ -3941,7 +4117,7 @@ fn recover_restartable<S: RecoveryStores>(rescue: String, world: String, stamp: 
             }
             stores.before_change()
             if p.payload.is_empty() {
-                if let err(e) = remove_file(file) {
+                if let err(e) = remove_for_good(file, mut stores) {
                     failed = some("{p.key} can't be removed: {e}")
                     break
                 }
@@ -4136,6 +4312,7 @@ fn recover_restartable<S: RecoveryStores>(rescue: String, world: String, stamp: 
     }
     stores.before_change()
     prune_applied(rescue)
+    lines.extend(large)
     lines.push(Entry.warn(log_rescue_recovered(loc, after_crash, done.players, done.levels, done.saved, done.progress, done.chunks, done.entities, done.plugins, tick, torn > 0, kept)))
     return Recovery.Done(done)
 }
@@ -4294,6 +4471,66 @@ fn held_now(world: String, key: String) -> (List<u8>, Timestamp)? ! String {
         ok(b) => some((b, m.modified)),
         err(e) => fail "{key} can't be read: {e}",
     }
+}
+
+// Writes the world's file `key` again, which stays as it is, `bytes`. After a sync that failed the system goes on
+// showing what never got to the disk, and once the journal is let go of nothing else has it (CAL-2953). Why
+// not, where it can't be. The next try may take it for one saved past the journal then, and does the same.
+fn write_again<S: RecoveryStores>(world: String, key: String, bytes: List<u8>, stores: mut S) -> String? {
+    stores.before_change()
+    let err(e) = replace_file(file_in(world, key), bytes.copy(), anew: true) else return none
+    return some("{key} can't be written: {e}")
+}
+
+// Removes a plugin's data file, and has the disk know it before the journal is let go of. A removal alone isn't
+// there once another folder is synced, on btrfs for one, so after a power cut the file would be back with nothing
+// left to remove it. So it's moved first, which syncs its folder. One that's gone already may only seem to be,
+// so a file made for that is moved in its place (CAL-3208). After a power cut the moved one may be back, which
+// nothing reads.
+fn remove_for_good<S: RecoveryStores>(file: String, stores: mut S) ! FsError {
+    let aside = "{file}.gone"
+    var from = file.copy()
+    if try file_kind(file.copy()) == none {
+        // With no folder there's no file in it.
+        if not is_dir(path.parent_dir(file.copy()) ?? String(".")) { return }
+        from = "{file}.going"
+        if let err(e) = write_anew(from, List<u8>()) {
+            forget(from)
+            fail e
+        }
+        stores.before_change()
+    }
+    if let err(e) = rename_synced(from.copy(), aside.copy()) {
+        if from != file { forget(from) }
+        forget(aside)
+        fail e
+    }
+    stores.before_change()
+    if let err(e) = remove_file(aside.copy()) {
+        if e == FsError.NotFound { return }
+        // Windows moves a read-only file and doesn't remove it. It's as it was then, not left under another name.
+        if let err(_) = rename(aside, file) {}
+        fail e
+    }
+}
+
+// Adds the place `pos` in `folder` to those of its region file in `again`.
+fn add_again(again: mut Map<String, List<ChunkPos>>, folder: String, pos: ChunkPos) {
+    let rel = "{folder}/{region_file(pos)}"
+    if not again.contains(rel) { again.insert(rel.copy(), List<ChunkPos>()) }
+    again[rel].push(pos)
+}
+
+// The same as `write_again` for the places `again` names in each region file of the world.
+fn chunks_again<S: RecoveryStores>(world: String, again: Map<String, List<ChunkPos>>, stores: mut S) -> String? {
+    var files = List<String>()
+    for (rel, _) in again { files.push(rel.copy()) }
+    files.sort()
+    for rel in files {
+        stores.before_change()
+        if let err(e) = write_chunks_again(join(world.copy(), rel.copy()), again[rel]) { return some("{rel} can't be written: {e}") }
+    }
+    return none
 }
 
 // Each file the journal writes, in `order`, as `latest` has it and as the world holds it now, which
@@ -5351,6 +5588,8 @@ pub struct JournalSetup {
     /// How much the saver's journal holds before it goes on in a new file, and a merge has what's
     /// before, rather than be written again itself (CAL-3004).
     pub merge_from: u64 = MERGE_PIECE
+    /// The most of its records that's held at once as it's written again (CAL-3206).
+    pub piece: u64 = MERGE_PIECE
 }
 
 struct SyncedFile {
@@ -5367,9 +5606,11 @@ pub struct SectionJournalIo {
     pub written: u64 = 0
 }
 
-// The files of each prefix, by number.
+// The files of each prefix, by number, and the paths of all that its writer has, is about to make or
+// is about to remove.
 struct SyncedFiles {
     files: Map<String, List<SyncedFile>> = Map<String, List<SyncedFile>>()
+    known: Map<String, List<String>> = Map<String, List<String>>()
 }
 
 impl SyncedFiles {
@@ -5418,6 +5659,29 @@ impl LiveJournal {
         var set = from.wait() ?? panic("synced journal queue closed")
         set.files.insert(prefix.copy(), files)
         to.send(set)
+    }
+
+    // The writer of the journal `prefix` has the files `paths`: with `only`, no others, and else
+    // those it had as well.
+    fn know(self, prefix: String, paths: own List<String>, only: bool) {
+        var from = self.files.value.share()
+        var to = from.sender()
+        var set = from.wait() ?? panic("synced journal queue closed")
+        var all = if only { List<String>() } else { set.known.remove(prefix) ?? List<String>() }
+        for file in paths { if not all.contains(file) { all.push(file.copy()) } }
+        set.known.insert(prefix.copy(), all)
+        to.send(set)
+    }
+
+    /// Whether the folder `rescue` has no file of the saver's journal but those the saver has, is
+    /// making or is removing. One from before it, or one it couldn't remove, is there until a full
+    /// save removes it, and may hold records that it doesn't know of.
+    pub fn alone(self, rescue: String) -> bool {
+        let ok(all) = listed_journals(rescue) else return false
+        let set = self.published()
+        let known = if let paths = set.known.find(String(SAVER)) { paths.copy() } else { List<String>() }
+        // One that went since it was listed is no longer known, and not there either.
+        return not all.any(|j| j.0 == SAVER and not known.contains(j.2) and exists(j.2.copy()))
     }
 
     fn published(self) -> SyncedFiles {
@@ -5806,12 +6070,27 @@ impl JournalReplay for LiveProviderJournal {
 
 // What a new journal file keeps of the one before: nothing; every chunk's records; those taken
 // after the base of the full save numbered as given (CAL-1976), and those of the keys given,
-// whenever they were; or every key's last record.
+// whenever they were; every key's last record; or every key's but those in the folder of the world
+// given, `in_world`.
 enum Keep {
     Nothing
     Spatial
     Since(u64, Set<String>)
     All
+    Without(String)
+}
+
+// Whether `key` names a chunk or saved data of the world whose folder is `world`, such as
+// `dimensions/ridge/arena`. One of a world in a folder inside that isn't its own.
+fn in_world(key: String, world: String) -> bool {
+    if not key.starts_with("{world}/") { return false }
+    return match target_of(key) {
+        some(Target.Chunk(folder, _)) => folder == "{world}/region",
+        some(Target.Entities(folder, _)) => folder == "{world}/entities",
+        some(Target.Poi(folder, _)) => folder == "{world}/poi",
+        some(Target.Saved) => key.starts_with("{world}/data/"),
+        _ => false,
+    }
 }
 
 // Metadata kept in memory per journal key instead of duplicating full compressed payloads in RAM:
@@ -5989,6 +6268,280 @@ fn lower(a: u64?, b: u64) -> u64? {
     return some(b)
 }
 
+impl Keep {
+    // Whether it keeps the last record of `key`, `m`.
+    fn keeps(self, key: String, m: LatestMeta) -> bool {
+        return match self {
+            Keep.Nothing => false,
+            Keep.Spatial => spatial(key),
+            // A file's record is still held only where a base hasn't let go of it.
+            Keep.Since(from, keys) => not spatial(key) or m.gen >= from or keys.contains(key),
+            Keep.All => true,
+            Keep.Without(world) => not in_world(key, world),
+        }
+    }
+}
+
+// What a journal written again came to: its last batch's sequence, its size, where the last record of each
+// key's payload is, at the key's place in `order`, and whether a storage provider's records are in it.
+struct Again {
+    seq: u64 = 0
+    size: u64 = 0
+    places: List<u64> = []
+    shared: bool = false
+}
+
+// A record a journal written again keeps: its head, which of `Rewrite.from` has its payload and where, and
+// that payload's CRC-32C.
+struct Kept {
+    kind: u8
+    tick: u64
+    key: String
+    file: usize
+    at: u64
+    len: usize
+    sum: u32
+}
+
+// A batch read without its records' payloads.
+struct Heads {
+    tick: u64
+    records: List<Kept>
+}
+
+// A file of a journal's that's written again, up to what's synced of it: what's read of it, from byte `at`
+// of the file on, and how far into that it has got.
+@handle
+struct Source {
+    number: u64
+    path: String
+    size: u64
+    file: File
+    read: List<u8> = []
+    at: u64 = 0
+    pos: usize = 0
+}
+
+impl Source {
+    fn place(self) -> u64 { return self.at + u64(self.pos) }
+
+    // Has the next `n` bytes in `read`, with more after them up to `piece`: whether there are as many.
+    fn need(mut self, n: usize, piece: usize) -> bool ! FsError {
+        let there = self.read.len() - self.pos
+        if there >= n { return true }
+        let next = self.at + u64(self.read.len())
+        let left = self.size - next
+        if u64(n - there) > left { return false }
+        let more = try self.file.read_part(next, usize.wrap(left.min(u64(piece.max(n)))))
+        self.at = self.place()
+        var bytes = self.read[self.pos..].copy()
+        bytes.extend(more)
+        self.read = bytes
+        self.pos = 0
+        return self.read.len() >= n
+    }
+
+    // The next batch, none after the last. Its checksum is checked, and each payload's taken. Nothing where
+    // it doesn't read as one.
+    fn next(mut self, index: usize, piece: usize) -> (bool, Heads?) ! FsError {
+        if self.place() == self.size { return (true, none) }
+        if not try self.need(FRAME_HEAD + BATCH_HEAD, piece) { return (false, none) }
+        let size = usize(u32_le(self.read, self.pos))
+        let want = u32_le(self.read, self.pos + 4)
+        let end = self.place() + u64(FRAME_HEAD) + u64(size)
+        if size < BATCH_HEAD or end > self.size { return (false, none) }
+        let body = self.pos + FRAME_HEAD
+        let count = u32_le(self.read, body + 16)
+        var out = Heads { tick: u64_le(self.read, body + 8), records: [] }
+        var sum = crc32c_more(0, self.read, body, body + BATCH_HEAD)
+        self.pos = body + BATCH_HEAD
+        for _ in 0..count {
+            if end - self.place() < u64(RECORD_HEAD) or not try self.need(RECORD_HEAD, piece) { return (false, none) }
+            let key_len = usize(u16_le(self.read, self.pos + 9))
+            let head = RECORD_HEAD + key_len
+            if end - self.place() < u64(head) or not try self.need(head, piece) { return (false, none) }
+            let from = self.pos
+            let key = String.from_utf8(self.read[from + 11..from + 11 + key_len].copy()) else return (false, none)
+            let kind = self.read[from]
+            let tick = u64_le(self.read, from + 1)
+            let len = usize(u32_le(self.read, from + 11 + key_len))
+            sum = crc32c_more(sum, self.read, from, from + head)
+            self.pos += head
+            let at = self.place()
+            if end - at < u64(len) { return (false, none) }
+            var left = len
+            var its: u32 = 0
+            while left > 0 {
+                if not try self.need(1, piece) { return (false, none) }
+                let to = self.pos + left.min(self.read.len() - self.pos)
+                its = crc32c_more(its, self.read, self.pos, to)
+                sum = crc32c_more(sum, self.read, self.pos, to)
+                left -= to - self.pos
+                self.pos = to
+            }
+            out.records.push(Kept { kind: kind, tick: tick, key: key, file: index, at: at, len: len, sum: its })
+        }
+        if self.place() != end or sum != want { return (false, none) }
+        return (true, some(out))
+    }
+}
+
+fn close_sources(files: own List<Source>) {
+    var left = files
+    while let s = left.pop() { close_quietly(s.file) }
+}
+
+// How much of a file is read at once as a journal is written again.
+const READ_PIECE: usize = 1048576
+
+// A journal being written again to a new file: `to`, which is to be moved to `name`, from the files `from`.
+// What's written next waits in `waiting`, the one part there is, with its place in the file: up to `piece`
+// bytes, or `READ_PIECE` more.
+@handle
+struct Rewrite {
+    name: String
+    to: File
+    from: List<Source>
+    locale: Locale
+    piece: usize
+    waiting: List<(u64, List<u8>)>
+    seq: u64 = 0
+}
+
+impl Rewrite {
+    fn read_piece(self) -> usize { return self.piece.min(READ_PIECE) }
+
+    fn damaged(self, f: usize) -> String {
+        return log_rescue_start_failed(self.locale, self.from[f].path.copy(), rescue_why_damaged(self.locale))
+    }
+
+    // Which of `from` is the file numbered `number`.
+    fn source(self, number: u64) -> usize ! String {
+        let f = self.from.position(|s| s.number == number) else fail log_rescue_start_failed(self.locale, self.name.copy(), rescue_why_damaged(self.locale))
+        return f
+    }
+
+    // Begins reading the batches of `from[f]`, after its header.
+    fn begin(mut self, f: usize) ! String {
+        self.from[f].read = []
+        self.from[f].at = 0
+        self.from[f].pos = 0
+        let magic = MAGIC.to_bytes()
+        let there = match self.from[f].need(magic.len(), self.read_piece()) {
+            ok(b) => b,
+            err(e) => fail log_rescue_start_failed(self.locale, self.from[f].path.copy(), "{e}"),
+        }
+        if not there or not is_prefix(magic, self.from[f].read) { fail self.damaged(f) }
+        self.from[f].pos = magic.len()
+        let header = try self.next(f) else fail self.damaged(f)
+        if header.records.len() != 1 or header.records[0].kind != KIND_HEADER { fail self.damaged(f) }
+    }
+
+    // The next batch of `from[f]`, none after its last.
+    fn next(mut self, f: usize) -> Heads? ! String {
+        match self.from[f].next(f, self.read_piece()) {
+            ok((whole, batch)) => {
+                if not whole { fail self.damaged(f) }
+                return batch
+            },
+            err(e) => fail log_rescue_start_failed(self.locale, self.from[f].path.copy(), "{e}"),
+        }
+    }
+
+    // The new file's size, with what waits.
+    fn size(self) -> u64 { return self.waiting[0].0 + u64(self.waiting[0].1.len()) }
+
+    fn write(mut self) ! String {
+        if let err(e) = self.to.write_parts(self.waiting, false) { fail log_rescue_start_failed(self.locale, self.name.copy(), "{e}") }
+        self.waiting[0].0 = self.size()
+        self.waiting[0].1.clear()
+    }
+
+    // Adds one batch of `records`, framed as `frame` does: where each one's payload is in the new file.
+    fn batch(mut self, tick: u64, records: List<Kept>) -> List<u64> ! String {
+        var body = BATCH_HEAD
+        for r in records { body += RECORD_HEAD + r.key.len() + r.len }
+        if self.waiting[0].1.len() + FRAME_HEAD + body > self.piece { try self.write() }
+        self.seq += 1
+        let start = self.size()
+        var head = List<u8>()
+        add_u64(mut head, self.seq)
+        add_u64(mut head, tick)
+        add_u32(mut head, u32.wrap(records.len()))
+        var crc = crc32c_more(0, head, 0, head.len())
+        add_u32(mut self.waiting[0].1, u32.wrap(body))
+        add_u32(mut self.waiting[0].1, 0)
+        self.waiting[0].1.extend(head)
+        var places = List<u64>()
+        places.reserve(records.len())
+        for r in records {
+            head.clear()
+            head.push(r.kind)
+            add_u64(mut head, r.tick)
+            head.push(u8.wrap(r.key.len()))
+            head.push(u8.wrap(r.key.len() >> 8))
+            head.extend(r.key.to_bytes())
+            add_u32(mut head, u32.wrap(r.len))
+            crc = crc32c_more(crc, head, 0, head.len())
+            self.waiting[0].1.extend(head)
+            places.push(self.size())
+            var sum: u32 = 0
+            var done: usize = 0
+            while done < r.len {
+                let bytes = match self.from[r.file].file.read_part(r.at + u64(done), (r.len - done).min(self.read_piece())) {
+                    ok(b) => b,
+                    err(e) => fail log_rescue_start_failed(self.locale, self.from[r.file].path.copy(), "{e}"),
+                }
+                if bytes.is_empty() { fail self.damaged(r.file) }
+                sum = crc32c_more(sum, bytes, 0, bytes.len())
+                crc = crc32c_more(crc, bytes, 0, bytes.len())
+                self.waiting[0].1.extend(bytes)
+                done += bytes.len()
+                if self.waiting[0].1.len() > self.piece { try self.write() }
+            }
+            // As it was written, or none of the new file is used.
+            if sum != r.sum { fail self.damaged(r.file) }
+            if self.waiting[0].1.len() > self.piece { try self.write() }
+        }
+        // Its checksum, wherever its start is by now.
+        head.clear()
+        add_u32(mut head, crc)
+        if start >= self.waiting[0].0 {
+            let at = usize.wrap(start - self.waiting[0].0) + 4
+            for i in 0..head.len() { self.waiting[0].1[at + i] = head[i] }
+        } else if let err(e) = self.to.write_parts([(start + 4, head)], false) {
+            fail log_rescue_start_failed(self.locale, self.name.copy(), "{e}")
+        }
+        return places
+    }
+
+    // As `batch`, with where each key's payload is now in `last`.
+    fn put(mut self, tick: u64, records: List<Kept>, last: mut Map<String, u64>) ! String {
+        let places = try self.batch(tick, records)
+        for i in 0..records.len() { last.insert(records[i].key.copy(), places[i]) }
+    }
+
+    // The rest written, and all of it on the disk.
+    fn sync(mut self) ! String {
+        try self.write()
+        if let err(e) = self.to.sync() { fail log_rescue_start_failed(self.locale, self.name.copy(), "{e}") }
+    }
+
+    fn close(own self) ! String {
+        close_sources(self.from)
+        if let err(e) = self.to.close() { fail log_rescue_start_failed(self.locale, self.name.copy(), "{e}") }
+    }
+}
+
+fn add_u32(out: mut List<u8>, v: u32) {
+    for i in 0..4 { out.push(u8.wrap(v >> (i * 8))) }
+}
+
+fn add_u64(out: mut List<u8>, v: u64) {
+    add_u32(mut out, u32.wrap(v))
+    add_u32(mut out, u32.wrap(v >> 32))
+}
+
 /// The journal the saver, or an entity thread, writes, as the module's top says.
 @handle
 pub struct Journal {
@@ -6119,6 +6672,22 @@ impl Journal {
     pub fn publish_to(mut self, live: own LiveJournal) {
         self.live = some(live)
         self.publish()
+        self.know_held()
+    }
+
+    // `file` is about to be made, and is one of its own.
+    fn know_of(self, file: String) {
+        if let live = self.live { live.know(self.setup.prefix, [file.copy()], false) }
+    }
+
+    // It has no files but those it holds: what else is there of its prefix is no longer its own.
+    fn know_held(self) {
+        let live = self.live else return
+        var paths = List<String>()
+        for f in self.closed { paths.push(f.path.copy()) }
+        if let p = self.current_path { paths.push(p.copy()) }
+        if let m = self.merging { paths.push(m.into.path.copy()) }
+        live.know(self.setup.prefix, paths, true)
     }
 
     fn publish(self) {
@@ -6183,149 +6752,48 @@ impl Journal {
     fn start_file(mut self, keep: Keep, older: bool, lines: mut List<Entry>) -> bool {
         self.stop_merge()
         // The ones before it may be all that says which `level.dat` the world has, so they aren't let go of for
-        // one that doesn't (CAL-3141). It's asked before the whole journal is read, and once more below.
-        if older {
-            if let why = self.start_bytes(true).1 {
+        // one that doesn't (CAL-3141). Nor for one without a world, after which they go too.
+        let only = older or (if let Keep.Without(_) = keep { true } else { false })
+        let (start, untold) = self.start_bytes(true)
+        if let why = untold {
+            if only {
                 lines.push(Entry.error(log_rescue_start_failed(self.setup.locale, self.setup.folder.copy(), why)))
                 return false
             }
         }
-        var want = Map<String, LatestMeta>()
-        var order = List<String>()
         var most: u64 = 0
         var oldest: u64? = none
         for key in self.order {
-            if not self.meta.contains(key) {
-                continue
-            }
-            let m = self.meta[key]
-            let kept = match keep {
-                Keep.Nothing => false,
-                Keep.Spatial => spatial(key),
-                // A file's record is still held only where a base hasn't let go of it.
-                Keep.Since(from, keys) => not spatial(key) or m.gen >= from or keys.contains(key),
-                Keep.All => true,
-            }
-            if kept {
-                if m.tick > most {
-                    most = m.tick
-                }
-                oldest = lower(oldest, m.gen)
-                want.insert(key.copy(), m)
-                order.push(key.copy())
-            }
-        }
-        var records = List<Record>()
-        var shared_frames = List<Batch>()
-        var kept_order = List<String>()
-        if not want.is_empty() {
-            if let f = self.file.take() {
-                close_quietly(f)
-            }
-            let damaged = rescue_why_damaged(self.setup.locale)
-            let prev = self.current_path else {
-                lines.push(Entry.error(log_rescue_start_failed(self.setup.locale, self.setup.folder.copy(), damaged)))
-                return false
-            }
-            let batches = match self.batches_held() {
-                ok(b) => b,
-                err(line) => {
-                    lines.push(Entry.error(line))
-                    return false
-                },
-            }
-            var payloads = Map<String, Record>()
-            var provider_keys = Set<String>()
-            var last_file = Map<String, usize>()
-            var i = 0usize
-            for b in batches {
-                for r in b.records {
-                    if want.contains(r.key) {
-                        if shared_kind(r.kind) {
-                            if self.setup.prefix != SAVER { records.push(r.copy()) }
-                            provider_keys.insert(r.key.copy())
-                        } else {
-                            last_file.insert(r.key.copy(), i)
-                            payloads.insert(r.key.copy(), r.copy())
-                        }
-                    }
-                }
-                i += 1
-            }
-            if self.setup.prefix == SAVER and not provider_keys.is_empty() {
-                i = 0
-                for b in batches {
-                    let provider = b.records.any(|r| shared_kind(r.kind) and provider_keys.contains(r.key))
-                    var batch_records = List<Record>()
-                    for r in b.records {
-                        if not want.contains(r.key) { continue }
-                        if shared_kind(r.kind) or last_file[r.key] == i or (provider and r.key.starts_with("players/data/")) {
-                            batch_records.push(r.copy())
-                        }
-                    }
-                    if not batch_records.is_empty() {
-                        shared_frames.push(Batch { seq: b.seq, tick: b.tick, records: batch_records })
-                    }
-                    i += 1
-                }
-            }
-            for key in order {
-                if provider_keys.contains(key) {
-                    kept_order.push(key.copy())
-                    continue
-                }
-                let expected = want[key]
-                let found = payloads.remove(key) else {
-                    lines.push(Entry.error(log_rescue_start_failed(self.setup.locale, prev, damaged)))
-                    return false
-                }
-                if found.tick != expected.tick or found.payload.len() != expected.len or crc32c_range(found.payload, 0, found.payload.len()) != expected.sum {
-                    lines.push(Entry.error(log_rescue_start_failed(self.setup.locale, prev, damaged)))
-                    return false
-                }
-                records.push(found)
-                kept_order.push(key.copy())
-            }
+            let m = self.meta.get(key) else continue
+            if not keep.keeps(key, m) { continue }
+            most = most.max(m.tick)
+            oldest = lower(oldest, m.gen)
         }
         if let err(e) = make_dir_all(self.setup.folder.copy()) {
             lines.push(Entry.error(log_rescue_mkdir_failed(self.setup.locale, self.setup.folder.copy(), "{e}")))
             return false
         }
         let n = self.last_number() + 1
-        let (start, untold) = self.start_bytes(true)
-        if let why = untold {
-            if older {
-                lines.push(Entry.error(log_rescue_start_failed(self.setup.locale, self.setup.folder.copy(), why)))
-                return false
+        var made = Again { size: u64(start.len()) }
+        // Every kept record has a number, so with none there's nothing to write again.
+        if oldest != none {
+            match self.write_again(n, start, keep, most) {
+                ok(again) => made = again,
+                err(line) => {
+                    // The next batch goes on in the file there is only once it's seen to be there still.
+                    if let f = self.file.take() { close_quietly(f) }
+                    forget("{self.file_name(n)}.tmp")
+                    lines.push(Entry.error(line))
+                    return false
+                },
             }
         }
-        var bytes = start
-        var new_seq: u64 = 0
-        if not shared_frames.is_empty() {
-            for batch in shared_frames {
-                new_seq += 1
-                place(mut want, batch.records, n, u64(bytes.len()))
-                bytes.extend(frame(new_seq, batch.tick, batch.records))
-            }
-        } else {
-            // A batch's length is written in 32 bits (CAL-2829).
-            var from: usize = 0
-            while from < records.len() {
-                var to = from
-                var size: u64 = 0
-                while to < records.len() and (to == from or size + u64(records[to].payload.len()) <= MERGE_PIECE) {
-                    size += u64(records[to].payload.len())
-                    to += 1
-                }
-                new_seq += 1
-                place(mut want, records[from..to], n, u64(bytes.len()))
-                bytes.extend(frame(new_seq, most, records[from..to]))
-                from = to
-            }
-        }
-        match self.make_file(n, bytes) {
+        match self.start_with(n, if oldest == none { some(start) } else { none }) {
             ok(f) => self.write_to(n, f),
             err(why) => {
+                if oldest != none {
+                    if let f = self.file.take() { close_quietly(f) }
+                }
                 lines.push(Entry.error(why))
                 return false
             },
@@ -6338,14 +6806,13 @@ impl Journal {
         self.untold = untold != none
         self.closed = []
         self.merge_due = false
-        self.shared = not shared_frames.is_empty()
-        self.meta = want
-        self.order = kept_order
+        self.shared = made.shared
+        self.now_in(n, keep, made.places)
         self.oldest = oldest
-        self.seq = new_seq
-        self.batches += new_seq
-        self.bytes += u64(bytes.len())
-        self.size = u64(bytes.len())
+        self.seq = made.seq
+        self.batches += made.seq
+        self.bytes += made.size
+        self.size = made.size
         self.publish()
         self.set_cap()
         if older { self.sweep() }
@@ -6353,23 +6820,212 @@ impl Journal {
         return true
     }
 
-    // Every batch of its files, in order, each file up to what's synced of it, or the line that says
-    // which can't be read back.
-    fn batches_held(self) -> List<Batch> ! String {
-        var files = List<(String, u64)>()
-        for f in self.closed { files.push((f.path.copy(), f.size)) }
-        if not self.lost { files.push((self.current_path.copy() ?? self.setup.folder.copy(), self.size)) }
-        var out = List<Batch>()
-        for (file, size) in files {
-            let bytes = match read_part(file.copy(), 0, usize.wrap(size)) {
-                ok(b) => b,
-                err(e) => fail log_rescue_start_failed(self.setup.locale, file, "{e}"),
+    // Lets go of each key that `keep` doesn't keep. The others' last records are in the file numbered `n`, at
+    // `places`, each at its key's place in `order`.
+    fn now_in(mut self, n: u64, keep: Keep, places: List<u64>) {
+        var order = List<String>()
+        while let key = self.order.pop() {
+            if not self.stays(keep, key) {
+                _ = self.meta.remove(key)
+                continue
             }
-            let parsed = read_journal_format(bytes, self.format())
-            if u64(bytes.len()) != size or parsed.header == none or parsed.problem != none {
-                fail log_rescue_start_failed(self.setup.locale, file, rescue_why_damaged(self.setup.locale))
+            if let m = mut self.meta.find(key) {
+                m.file = n
+                m.at = places[self.order.len()]
             }
-            out.extend(parsed.batches)
+            order.push(key)
+        }
+        order.reverse()
+        self.order = order
+    }
+
+    // Writes what `keep` keeps of its files beside the place of the one numbered `n`, after `start` and synced,
+    // or the line that says why it can't be. `most` is the newest tick of it. However much that is, hardly more
+    // of it than `setup.piece` is held at once (CAL-3206).
+    fn write_again(self, n: u64, start: List<u8>, keep: Keep, most: u64) -> Again ! String {
+        let locale = self.setup.locale
+        let name = self.file_name(n)
+        // One with none of the last records doesn't matter, nor whether it's there, where only those are read.
+        let all = self.shared or self.own_provider()
+        var wanted = Set<u64>()
+        for key in self.order {
+            let m = self.meta.get(key) else continue
+            if keep.keeps(key, m) { wanted.insert(m.file) }
+        }
+        var files = List<(u64, String, u64)>()
+        for f in self.closed {
+            if all or wanted.contains(f.number) { files.push((f.number, f.path.copy(), f.size)) }
+        }
+        if not self.lost and (all or wanted.contains(self.number)) {
+            let current = self.current_path else fail log_rescue_start_failed(locale, self.setup.folder.copy(), rescue_why_damaged(locale))
+            files.push((self.number, current.copy(), self.size))
+        }
+        var from = List<Source>()
+        for (number, its_path, size) in files {
+            match open_read(its_path.copy()) {
+                ok(f) => from.push(Source { number: number, path: its_path.copy(), size: size, file: f }),
+                err(e) => {
+                    close_sources(from)
+                    fail log_rescue_start_failed(locale, its_path, "{e}")
+                },
+            }
+        }
+        let to = match create("{name}.tmp") {
+            ok(f) => f,
+            err(e) => {
+                close_sources(from)
+                fail log_rescue_start_failed(locale, name, "{e}")
+            },
+        }
+        // A batch goes in one write where it fits.
+        let piece = usize.wrap(self.setup.piece.max(1))
+        var work = Rewrite { name: name, to: to, from: from, locale: locale, piece: piece, waiting: [(0u64, start.copy())] }
+        var out = Again {}
+        var refused: String? = none
+        match self.copy_kept(mut work, keep, most) {
+            ok(made) => out = made,
+            err(why) => refused = some(why),
+        }
+        if refused == none {
+            if let err(why) = work.sync() { refused = some(why) }
+        }
+        out.seq = work.seq
+        out.size = work.size()
+        if let err(why) = work.close() { refused = some(refused ?? why) }
+        if let why = refused { fail why }
+        return out
+    }
+
+    fn copy_kept(self, work: mut Rewrite, keep: Keep, most: u64) -> Again ! String {
+        if self.shared { return try self.copy_shared(mut work, keep, most) }
+        if self.own_provider() { return try self.copy_all(mut work, keep, most) }
+        return try self.copy_last(mut work, keep, most)
+    }
+
+    // The last record of each key that `keep` keeps, in batches of `setup.piece` at most, but for one record
+    // that's bigger: read where `meta` has it, in the order of its files, so each is read from its start.
+    fn copy_last(self, work: mut Rewrite, keep: Keep, most: u64) -> Again ! String {
+        var out = Again {}
+        out.places.reserve(self.order.len())
+        var picks = List<(u64, u64, usize)>()
+        for i in 0..self.order.len() {
+            out.places.push(0)
+            let m = self.meta.get(self.order[i]) else continue
+            if keep.keeps(self.order[i], m) { picks.push((m.file, m.at, i)) }
+        }
+        picks.sort_by(|a, b| (a.0, a.1).cmp((b.0, b.1)))
+        var next: usize = 0
+        while next < picks.len() {
+            let first = next
+            var batch = List<Kept>()
+            var size: usize = FRAME_HEAD + BATCH_HEAD
+            while next < picks.len() {
+                let key = self.order[picks[next].2].copy()
+                let m = self.meta[key]
+                size += RECORD_HEAD + key.len() + m.len
+                if next > first and size > work.piece { break }
+                let file = try work.source(m.file)
+                batch.push(Kept { kind: self.record_kind(), tick: m.tick, key: key, file: file, at: m.at, len: m.len, sum: m.sum })
+                next += 1
+            }
+            let places = try work.batch(most, batch)
+            for i in 0..places.len() { out.places[picks[first + i].2] = places[i] }
+        }
+        return out
+    }
+
+    // Every record of each key that `keep` keeps, in their order, as in a journal of a storage provider's own
+    // each builds on the one before.
+    fn copy_all(self, work: mut Rewrite, keep: Keep, most: u64) -> Again ! String {
+        var last = Map<String, u64>()
+        var batch = List<Kept>()
+        var size: usize = FRAME_HEAD + BATCH_HEAD
+        for f in 0..work.from.len() {
+            try work.begin(f)
+            while let b = try work.next(f) {
+                var records = b.records
+                records.reverse()
+                while let r = records.pop() {
+                    if not shared_kind(r.kind) or not self.stays(keep, r.key) { continue }
+                    let more = RECORD_HEAD + r.key.len() + r.len
+                    if not batch.is_empty() and size + more > work.piece {
+                        try work.put(most, batch, mut last)
+                        batch = List<Kept>()
+                        size = FRAME_HEAD + BATCH_HEAD
+                    }
+                    size += more
+                    batch.push(r)
+                }
+            }
+        }
+        if not batch.is_empty() { try work.put(most, batch, mut last) }
+        return Again { places: try self.places_of(work, keep, last) }
+    }
+
+    // The saver's journal with a storage provider's records in it: the last record of each other key, and every
+    // one of the provider's with the players' beside it, each in the batch it had, as what was saved together
+    // stays together. Where `keep` keeps none of a provider's it's as any other.
+    fn copy_shared(self, work: mut Rewrite, keep: Keep, most: u64) -> Again ! String {
+        var provided = Set<String>()
+        // The number of the last batch with a record of each other key, and that record.
+        var newest = Map<String, (usize, LatestMeta)>()
+        var i: usize = 0
+        for f in 0..work.from.len() {
+            try work.begin(f)
+            while let b = try work.next(f) {
+                for r in b.records {
+                    if not self.stays(keep, r.key) { continue }
+                    if shared_kind(r.kind) {
+                        provided.insert(r.key.copy())
+                    } else {
+                        newest.insert(r.key.copy(), (i, LatestMeta { tick: r.tick, sum: r.sum, len: r.len }))
+                    }
+                }
+                i += 1
+            }
+        }
+        if provided.is_empty() { return try self.copy_last(mut work, keep, most) }
+        for key in self.order {
+            if provided.contains(key) or not self.stays(keep, key) { continue }
+            let m = self.meta[key]
+            let found = if let (_, last) = newest.get(key) { last.tick == m.tick and last.len == m.len and last.sum == m.sum } else { false }
+            if not found { fail work.damaged(work.from.len() - 1) }
+        }
+        var last = Map<String, u64>()
+        i = 0
+        for f in 0..work.from.len() {
+            try work.begin(f)
+            while let b = try work.next(f) {
+                let provider = b.records.any(|r| shared_kind(r.kind) and self.stays(keep, r.key))
+                var batch = List<Kept>()
+                var records = b.records
+                records.reverse()
+                while let r = records.pop() {
+                    if not self.stays(keep, r.key) { continue }
+                    if shared_kind(r.kind) or newest[r.key].0 == i or (provider and r.key.starts_with("players/data/")) { batch.push(r) }
+                }
+                if not batch.is_empty() { try work.put(b.tick, batch, mut last) }
+                i += 1
+            }
+        }
+        return Again { places: try self.places_of(work, keep, last), shared: true }
+    }
+
+    fn stays(self, keep: Keep, key: String) -> bool {
+        return if let m = self.meta.get(key) { keep.keeps(key, m) } else { false }
+    }
+
+    // The place of each key that `keep` keeps in `last`, at its place in `order`.
+    fn places_of(self, work: Rewrite, keep: Keep, last: Map<String, u64>) -> List<u64> ! String {
+        var out = List<u64>()
+        out.reserve(self.order.len())
+        for key in self.order {
+            if not self.stays(keep, key) {
+                out.push(0)
+                continue
+            }
+            let at = last.get(key) else fail work.damaged(work.from.len() - 1)
+            out.push(at)
         }
         return out
     }
@@ -6405,26 +7061,43 @@ impl Journal {
         return join(self.setup.folder.copy(), "{self.setup.prefix}-{n}.bin")
     }
 
-    // Its file numbered `n` made with `bytes` in it, its name on the disk too, and opened, or the
-    // line that says why not.
+    // Its file numbered `n` made with `bytes` in it, or as it's written beside its place with none, its name on
+    // the disk too, and opened, or the line that says why not.
+    fn start_with(mut self, n: u64, bytes: List<u8>?) -> File ! String {
+        return if let b = bytes { try self.make_file(n, b) } else { try self.put_in_place(n, none) }
+    }
+
     fn make_file(mut self, n: u64, bytes: List<u8>) -> File ! String {
-        let name = self.file_name(n)
-        let temp = "{name}.tmp"
-        let unsynced = self.start_fails
-        self.start_fails = false
-        let refused: String? = match write_parts(temp.copy(), [(0u64, bytes.copy())], true) {
-            ok => match rename_synced(temp.copy(), name.copy()) {
-                ok => if unsynced { some(String(FAILED_FOR_TEST)) } else { none },
-                err(e) => some("{e}"),
-            },
+        let refused: String? = match write_anew("{self.file_name(n)}.tmp", bytes) {
+            ok => none,
             err(e) => some("{e}"),
         }
-        if let why = refused {
+        return try self.put_in_place(n, refused)
+    }
+
+    // The file numbered `n`, written and synced beside its place unless `refused` says why it isn't, moved
+    // into it, its name on the disk too, and opened, or the line that says why not.
+    fn put_in_place(mut self, n: u64, refused: String?) -> File ! String {
+        let name = self.file_name(n)
+        let temp = "{name}.tmp"
+        self.know_of(name)
+        let unsynced = self.start_fails
+        self.start_fails = false
+        let why_not: String? = if refused != none {
+            refused.copy()
+        } else {
+            match rename_synced(temp.copy(), name.copy()) {
+                ok => if unsynced { some(String(FAILED_FOR_TEST)) } else { none },
+                err(e) => some("{e}"),
+            }
+        }
+        if let why = why_not {
             forget(temp)
             // It may be in place, with only that not synced. A recovery would take it for newer than
             // the file the journal goes on in. It goes, and may be back after a crash (CAL-2891).
             if is_file(name.copy()) { self.passed_by = n }
             forget(name.copy())
+            self.know_held()
             fail log_rescue_start_failed(self.setup.locale, name, why)
         }
         match open(name.copy()) {
@@ -6432,6 +7105,7 @@ impl Journal {
             err(e) => {
                 self.passed_by = n
                 forget(name.copy())
+                self.know_held()
                 fail log_rescue_open_failed(self.setup.locale, name, "{e}")
             },
         }
@@ -6577,6 +7251,7 @@ impl Journal {
         let done = Receiver<Merged>()
         let stop = Receiver<bool>()
         let to_stop = stop.sender()
+        self.know_of(into.path)
         let thread = unsafe { Thread.spawn(Merge { number: into.number, into: into.path.copy(), start: self.start_bytes(false).0, files: files, records: records, stop: stop, done: done.sender(), pause: self.merge_pause.take() }) }
         self.merging = some(Merging { first: first, into: into, thread: thread, stop: to_stop, done: done })
     }
@@ -6646,6 +7321,7 @@ impl Journal {
             if n < self.renewed_at or self.holds(file) or (self.stuck and n <= self.forgot) { continue }
             if let err(_) = remove_file(file.copy()) { self.stuck = true }
         }
+        self.know_held()
     }
 
     /// Adds `entries`, files and chunks of the world by their keys, ticks and bytes, as one batch
@@ -7110,6 +7786,31 @@ impl Journal {
         }
     }
 
+    /// Lets go of every record in the folder of the world `world`, which is about to be deleted or
+    /// put back to a snapshot: a recovery would write them into it again. The rest is kept, in a
+    /// new journal, and each file before it is gone from the disk, one a merge was making too. Why
+    /// not, where one may be left. Never between `begin_base` and `end_base`, as a new journal
+    /// can't name the `level.dat` the world will have, nor while it can't be told which one it has, as the
+    /// files before may be all that does (CAL-3141).
+    pub fn forget_world(mut self, world: String) ! String {
+        if self.writing != none { fail "a full save's files are being written" }
+        // A file may still have records of keys that a full save's base let go of, or a batch that failed.
+        if not self.active() or self.tail or self.passed_by != 0 or self.untold or self.order.any(|key| in_world(key, world)) or self.closed.any(|f| f.number <= self.forgot) {
+            // With no room for another file, the next batch still goes on in the one before.
+            var lines = List<Entry>()
+            if not self.start_file(Keep.Without(world.copy()), false, mut lines) { fail lines[0].message.copy() }
+            self.last_ok = true
+        }
+        // The oldest first, as a recovery takes a key's last record.
+        var problem: String? = none
+        for file in try self.left_behind() {
+            problem = remove_synced(file)
+            if problem != none { break }
+        }
+        self.know_held()
+        if let why = problem { fail why }
+    }
+
     // Whether a file of its holds a record that a prune by `gen` lets go of beside one that stays.
     fn mixed(self, gen: u64) -> bool {
         return (self.oldest ?? gen) < gen or self.closed.any(|f| f.oldest < gen and f.newest >= gen)
@@ -7187,12 +7888,43 @@ impl Journal {
         self.publish()
         self.last_ok = false
         remove_oldest_first(self.setup.folder.copy(), self.setup.prefix.copy())
+        self.know_held()
         self.meta = Map<String, LatestMeta>()
         self.order = []
         self.size = 0
         self.seq = 0
         release_thread_mem()
     }
+}
+
+// `bytes` as all of the file `name`, synced: what a removal cut short left there may be longer, and
+// its last batches would be read after these.
+fn write_anew(name: String, bytes: List<u8>) ! FsError {
+    let file = try create(name)
+    if let err(e) = file.write_parts([(0u64, bytes.copy())], true) {
+        close_quietly(file)
+        fail e
+    }
+    try file.close()
+}
+
+/// Every journal of the prefix `prefix` in `folder` removed, as an entity thread's logs once it has
+/// closed, and gone from the disk: why not, where one's still there.
+pub fn remove_logs(folder: String, prefix: String) ! String {
+    for (found, _, file) in try listed_journals(folder) {
+        if found != prefix { continue }
+        if let why = remove_synced(file) { fail why }
+    }
+}
+
+// The journal `file` removed, and gone even if the power's cut right after: moved first to a name
+// no recovery reads and no journal's started under, which syncs the folder. Why not, where it's
+// still there.
+fn remove_synced(file: String) -> String? {
+    let aside = "{file}.gone"
+    if let err(e) = rename_synced(file.copy(), aside.copy()) { return some("{file}: {e}") }
+    forget(aside)
+    return none
 }
 
 /// Why a batch can't be written where a test has it fail.

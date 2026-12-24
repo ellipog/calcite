@@ -69,7 +69,7 @@ El receptor distingue los mensajes por canal, un número. Una struct con `@messa
 
 `Delivery` indica qué hacer con un mensaje para un jugador que ya se ha ido cuando se entrega. Por defecto se descarta. Con `Delivery { offline_keep: true }` se guarda hasta que el jugador vuelve a entrar, hasta 1.024 mensajes guardados y 8 MiB de ellos en el servidor; por encima de eso, se descarta. Con `Delivery { load: true }`, un mensaje a un chunk que no está cargado se guarda dentro de los mismos límites mientras el servidor carga el chunk. El chunk ocupa uno de los [`plugin-terrain-tickets`](../guide/configuration.md) que comparten todos los plugins, así que el mensaje espera mientras estén todos ocupados. El chunk puede volver a descargarse cuando el mensaje se ha entregado.
 
-Un mensaje también puede llegar en un tick al que no le queda tiempo para el plugin. Entonces espera al tick siguiente y va por delante de los más nuevos. En el servidor pueden esperar así hasta 1.024 mensajes y 8 MiB de ellos; por encima de eso, se descartan y el log lo indica.
+Un mensaje también puede llegar en un tick al que no le queda tiempo para el plugin. Entonces espera al tick siguiente y va por delante de los más nuevos. Lo mismo hacen los demás mensajes de un tick cuando al plugin ya le ha llegado uno y le queda menos de una décima parte de su presupuesto de tick, de modo que muchos mensajes pequeños no suman un fallo. En el servidor pueden esperar así hasta 1.024 mensajes y 8 MiB de ellos; por encima de eso, se descartan y el log lo indica. Cuando la mitad de eso está ocupada, un plugin que aún tenía mensajes en espera los recibe hasta agotar su presupuesto, y sobrepasarlo vuelve a ser un fallo.
 
 El host enruta los mensajes en la barrera del final de cada tick y otra vez al empezar las fases global y de mundo. Cada uno va, en un orden fijo, a la siguiente fase que ejecuta su objetivo: primero los mensajes guardados, después los de la instancia global y después los de cada región en orden ascendente de ID de región, y los de cada remitente en el orden en que los envió. Un mensaje de la instancia global llega a la región de un jugador en la fase de mundo del mismo tick. Un mensaje de una región a la instancia global llega en la siguiente fase global, que es más tarde en el mismo tick si se envió en la fase de paquetes. Un mensaje de una región a un jugador llega en la fase de paquetes del tick siguiente. Hoy el servidor ejecuta el mundo como una sola región.
 
@@ -81,5 +81,7 @@ El host enruta los mensajes en la barrera del final de cada tick y otra vez al e
 El plugin receptor recibe el payload en el canal en su instancia global, igual que recibe sus propios mensajes. Allí lo lee una struct `@message` con un `channel:` explícito y un manejador `global`, así que el remitente pasa ese canal y el NBT de una struct con los mismos campos: `send_plugin(ctx, String("other"), 7, to_bytes(m.to_nbt()))`.
 
 Cuando un plugin se descarga, se descartan sus tareas y los mensajes que envió o que iban a él.
+
+En un plugin con una [instancia live](live-instance.md#later), las tareas y los mensajes ven su memoria, pero no pueden usar las funciones `live_*`.
 
 Referencia (en inglés): [tarea](../../../../../docs/plugins/api/task.md), [mensaje](../../../../../docs/plugins/api/message.md).

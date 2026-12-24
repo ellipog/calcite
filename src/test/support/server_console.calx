@@ -1,0 +1,200 @@
+/// A real server for a test: its set-up, its console typed into and read, and an update to a release
+/// that stands for a newer one.
+module test.support.server_console
+
+import pack.vanilla.{data_path, vanilla_data}
+import server.build_info.{current_target}
+import server.log.{Entry}
+import server.updater.{archive_name}
+import std.bytes.{hex}
+import std.env.{os}
+import std.fs.{copy, make_dir_all, read, remove_dir_all, set_mode, write_text}
+import std.hash.{sha256}
+import std.http.server.{Response, Server}
+import std.path.{join}
+import std.process.{Child, Status}
+import std.tar.{Writer as TarWriter}
+import std.thread.{sleep}
+import std.zip.{Writer as ZipWriter}
+
+/// The longest the server may take to its next log line: a busy CI runner can be slow.
+pub const QUIET_MS: u64 = 120000
+
+/// Puts vanilla's data where a server in `startup` looks for it, so only the first one ever
+/// downloads it.
+pub fn give_vanilla(startup: String) {
+    var lines = List<Entry>()
+    if let err(e) = vanilla_data(data_path(), mut lines) { panic("the test's server needs vanilla's data: {e}") }
+    make_dir_all(join(startup.copy(), "cache"))!
+    copy(data_path(), join(startup, data_path()))!
+}
+
+/// Puts a copy of `program` in `startup` as a server's own, which an update replaces.
+pub fn give_program(startup: String, program: String) -> String {
+    let exe = join(startup, if os() == "windows" { "calcite.exe" } else { "calcite" })
+    copy(program, exe.copy())!
+    set_mode(exe.copy(), 0o755)!
+    return exe
+}
+
+/// Deletes `folder`, which a server that has just ended ran in: on Windows its files can stay open for
+/// a moment after its process has ended.
+pub fn clear_folder(folder: String) {
+    for _ in 0..100 {
+        if let ok = remove_dir_all(folder.copy()) { return }
+        unsafe { sleep(100000000) }
+    }
+    if let err(e) = remove_dir_all(folder.copy()) { panic("{folder} can't be deleted: {e}") }
+}
+
+/// The process a test started for the server, and what it and the servers after it have logged.
+pub struct Console {
+    pub server: Child
+    pub lines: List<String> = List<String>()
+}
+
+impl Console {
+    pub fn give_up(self, why: String) -> never {
+        self.server.kill_tree()
+        panic("{why}:\n{self.lines.join(String("\n"))}")
+    }
+
+    pub fn enter(self, command: String) {
+        if let err(e) = self.server.write_text("{command}\n") { self.give_up("typing {command}: {e}") }
+    }
+
+    pub fn heard(self, from: usize, text: str) -> bool {
+        for i in from..self.lines.len() {
+            if self.lines[i].contains(text) { return true }
+        }
+        return false
+    }
+
+    /// Reads on till a line from `from` on holds `text`.
+    pub fn hear(mut self, from: usize, text: str) {
+        while not self.heard(from, text) {
+            let line = self.server.read_line(QUIET_MS) else self.give_up("the server never said {text}")
+            self.lines.push(line)
+        }
+    }
+
+    // Types `command`, again while the chunk it's about still loads, or, as a server that has none
+    // says it, its level is without its blocks. The server must say `text`.
+    fn enter_loaded(mut self, command: String, text: str) {
+        for _ in 0..480 {
+            let from = self.lines.len()
+            self.enter(command.copy())
+            while not self.heard(from, "That position is not loaded") and not self.heard(from, "in a level without its blocks") {
+                let line = self.server.read_line(QUIET_MS) else self.give_up("{command} got no answer")
+                self.lines.push(line)
+                if self.heard(from, text) { return }
+                if self.heard(from, "Test failed") or self.heard(from, "Could not set the block") { self.give_up("{command} wasn't answered with {text}") }
+            }
+            if let line = self.server.read_line(250) { self.lines.push(line) }
+        }
+        self.give_up("the chunk of {command} never loaded")
+    }
+
+    /// Types `list` till a server answers it: one that hands over to the next may take a line with it.
+    pub fn answers(mut self) {
+        for _ in 0..120 {
+            let from = self.lines.len()
+            self.enter(String("list"))
+            while let line = self.server.read_line(1000) {
+                self.lines.push(line)
+                if self.heard(from, "There are 0 of a max of") { return }
+            }
+        }
+        self.give_up("no server answers")
+    }
+
+    /// Places a gold block `at`.
+    pub fn place(mut self, at: String) {
+        self.enter_loaded("setblock {at} minecraft:gold_block", "Changed the block at")
+    }
+
+    /// The gold block `at` must be there.
+    pub fn holds(mut self, at: str) {
+        self.enter_loaded("execute if block {at} minecraft:gold_block", "Test passed")
+    }
+
+    /// How the process that was started ends, once no server has the console any more.
+    pub fn end(mut self) -> Status {
+        while let line = self.server.read_line(QUIET_MS) { self.lines.push(line) }
+        return self.server.wait_timeout(QUIET_MS) ?? self.give_up("the process that was started never ended")
+    }
+
+    /// The process that was started must end, and well.
+    pub fn ends_well(mut self) {
+        let ended = self.end()
+        if not ended.success() { self.give_up("the process that was started {ended}") }
+    }
+
+    /// Has the server stop, and what started it end with it, well.
+    pub fn stop(mut self) {
+        self.enter(String("stop"))
+        self.ends_well()
+    }
+
+    /// Has the server update to a release that `program` stands for, which `web` serves, and waits for
+    /// that to be up, or only for the server to say that it starts it, without `up`.
+    pub fn update(mut self, web: mut Server, program: String, up: bool = true) {
+        let name = archive_name(current_target()!)!
+        // Not one there ever was, so nothing real is fetched if the server doesn't ask `web`.
+        let tag = "nightly-2000-01-01"
+        let archive = release(program)
+        // What's said as it's started: by itself, or on Windows by the server before it.
+        let runs: str = if os() == "windows" { "Launching upgraded binary" } else { "The update runs" }
+        let from = self.lines.len()
+        self.enter("update {tag} --force")
+        var quiet = 0u64
+        while not (self.heard(from, runs) and (not up or self.heard(from, "Done ("))) {
+            if let request = web.next(20) {
+                let answer = if request.path == "/api/releases.json" {
+                    Response.json(String("\{\"latest_version\":\"99.0\",\"lines\":[]\}"))
+                } else if request.path == "/releases/download/{tag}/SHA256SUMS" {
+                    Response.text("{hex(sha256(archive))}  {name}\n")
+                } else if request.path == "/releases/download/{tag}/{name}" {
+                    Response.new(200, String("application/octet-stream"), archive.copy())
+                } else {
+                    Response.text(String("not found"), 404)
+                }
+                web.respond(request, answer)
+            }
+            if let line = self.server.read_line(20) {
+                self.lines.push(line)
+                quiet = 0
+            } else {
+                quiet += 20
+                if self.server.ended() or quiet > QUIET_MS { self.give_up("the update never ran") }
+            }
+        }
+    }
+}
+
+/// What follows the program's own bytes in the release on Windows, where it can't be a script.
+pub const NEWER: str = "a newer one"
+
+// The release's archive: a script that runs `program`, or on Windows a copy of it.
+fn release(program: String) -> List<u8> {
+    if os() == "windows" {
+        var bytes = read(program)!
+        bytes.extend(NEWER.to_bytes())
+        var zip = ZipWriter.new()
+        zip.add(String("calcite/calcite.exe"), bytes, level: 1)
+        return zip.finish()
+    }
+    let quoted = program.replace("'", "'\"'\"'")
+    var tar = TarWriter.new()
+    tar.add_dir(String("calcite"))
+    tar.add(String("calcite/calcite"), "#!/bin/sh\necho 'The update runs'\nexec '{quoted}' \"$@\"\n".to_bytes(), mode: 0o755)
+    return tar.finish_gz(6)
+}
+
+/// Writes the files a server in `startup` needs to start, `calcite` being more of its
+/// `calcite.properties`.
+pub fn give_settings(startup: String, calcite: String) {
+    write_text(join(startup.copy(), "eula.txt"), "eula=true\n")!
+    write_text(join(startup.copy(), "server.properties"), "server-ip=127.0.0.1\nserver-port=0\nonline-mode=false\nlevel-seed=1234\nlevel-type=minecraft:flat\n")!
+    write_text(join(startup, "calcite.properties"), "console-dashboard=off\nheartbeat=false\nauto-update=off\n{calcite}")!
+}

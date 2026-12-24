@@ -5,7 +5,7 @@ description: 查找和创建世界，更改世界的边界和规则，读取和�
 
 # 世界和方块
 
-插件用 `World` 句柄指代世界，每个已加载的维度对应一个。方块调用接受一个世界和调用方区域中的一个 `BlockPos`，方块以运行时方块状态 ID 表示，与[世界生成](worldgen.md)中相同。
+插件用 `World` 句柄指代世界，每个已加载的维度对应一个。方块调用接受一个世界和调用方区域中的一个 `BlockPos`，方块以运行时方块状态 ID 表示，与[世界生成](worldgen.md)中相同。对于在一刻之内各项更改相互依赖的机器，原生插件可以使用 [live 实例](live-instance.md)，它能立即更改任何世界中的方块。
 
 ```calx
 import calcite.{AbiError, RegionCtx}
@@ -48,7 +48,7 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 
 | 调用 | 作用 | 失败情况 |
 | --- | --- | --- |
-| `world_create(name, settings)` | 在插件的命名空间中创建一个世界，如果该名称下已有保存的世界，则打开它。返回的句柄起初处于等待状态。 | 命名空间属于其他插件时返回 `denied`。名称超过 255 字节或不能用作文件夹名，或者设置缺少某个键或类型错误时返回 `bad_argument`。世界已加载或正在打开时返回 `conflict`。`source` 与其他 `storage` 一起使用时返回 `unsupported`。在加载期间或服务调用中返回 `wrong_phase`。 |
+| `world_create(name, settings)` | 在插件的命名空间中创建一个世界，如果该名称下已有保存的世界，则打开它。返回的句柄起初处于等待状态。 | 命名空间属于其他插件时返回 `denied`。名称超过 255 字节或不能用作文件夹名，或者设置缺少某个键或类型错误时返回 `bad_argument`。世界已加载或正在打开时返回 `conflict`。`source` 与其他 `storage` 一起使用时返回 `unsupported`。在加载期间、服务调用中，或在 [live 调用](live-instance.md)期间运行的事件处理函数中返回 `wrong_phase`。 |
 | `world_open_state(world)` | `WORLD_OPEN_STATE_PENDING`、`WORLD_OPEN_STATE_READY` 或 `WORLD_OPEN_STATE_FAILED`，以上一个游戏刻边界时的状态为准。失败原因记录在服务器日志中。尚未就绪的世界无法按名称查找。 | 句柄不是这类句柄，或世界已不存在时返回 `stale_handle`。 |
 | `world_unload(world, save)` | 保存并卸载插件创建的世界。`save` 必须为 true。完成之前返回 `pending`：请在之后的游戏刻再次调用。 | 世界中有玩家，或仍在加载或保存区块时返回 `conflict`。不会移动任何人，因此请先将玩家传送出去，再重新调用。`save` 为 false 时返回 `bad_argument`。世界属于其他插件时返回 `denied`。无法保存时返回 `io_error`。 |
 | `world_snapshot(world)` | 保存并卸载世界，然后保留它的一份副本，取代上一份。 | 与 `world_unload` 相同，另见下文。 |
@@ -130,9 +130,17 @@ pub fn watch(ctx: GlobalCtx) ! AbiError {
 
 ### 快照、回滚和删除 {#snapshots-rollback-and-deletion}
 
-`world_snapshot`、`world_rollback` 和 `world_delete` 仅在 `calcite.properties` 中设置了 `rescue-journal=false` 时可用。该设置默认为 `true`，此时它们返回 `unsupported`；对于保存在插件存储中的世界，也返回 `unsupported`。世界必须由服务器创建，无论是全新创建还是来自模板：之前就已存在的文件夹会返回 `conflict`。世界中有玩家或正忙，或者已有另一个此类操作或卸载在等待时，也返回 `conflict`。
+对于保存在插件存储中的世界，`world_snapshot`、`world_rollback` 和 `world_delete` 返回 `unsupported`。世界必须由服务器创建，无论是全新创建还是来自模板：之前就已存在的文件夹会返回 `conflict`。世界中有玩家或正忙，或者已有另一个此类操作或卸载在等待时，也返回 `conflict`。
 
 每个操作在完成之前都返回 `pending`，因此请在之后的游戏刻再次调用同一个函数。完成后句柄即失效。请用 `world_create` 按名称重新打开世界，以获取新句柄。
+
+返回 `io_error` 时不会丢失任何数据。未能保存的世界仍然处于打开状态。文件未能更改的世界保持原样，但已经关闭，请按名称重新打开后继续使用。原因记录在服务器日志中。如果服务器无法写入之前保存的内容（例如磁盘已满），这些调用都返回 `io_error`，直到能够写入为止。当[存储插件](../../../../../docs/plugins/STORAGE.md)拒绝保存时也是如此，直到它接受为止。
+
+在默认的 `rescue-journal=true` 下，它们可以安全使用。删除或回滚世界之前，救援日志会先清除其中该世界的数据，因此之后即使崩溃，也不会让该世界重新出现，或将较新的区块写入其中。如果在世界的文件更改之前崩溃，世界会保持关闭时的状态。如果服务器未能移除救援日志的某个旧文件，`world_delete` 和 `world_rollback` 会返回 `conflict`，世界保持打开。下次完整保存时会再次尝试移除该文件。
+
+为此，服务器会在 tick 线程之外重写救援日志，去掉该世界的数据。在测量所用的机器上，32 MiB 的救援日志最多需要 0.25 秒，256 MiB（默认情况下超过该大小就会合并其文件）约需 1 秒，500 MiB（大致是它的上限）需要 2 到 3 秒。CPU 和磁盘繁忙时，耗时可能是平时的数倍。完成之前，卸载另一个世界，或对它进行上述任一调用，都会让游戏刻等待。要清理多个世界时，请等一个完成后再开始下一个。
+
+插件自己的[已保存记录](data-and-config.md)不会随世界一起删除或回滚。世界及其区块的记录按世界名称保留，因此同名的新世界会带有这些记录。请在删除世界之前，或在新世界打开之后，移除不需要的记录。
 
 ### 存储 {#storage}
 
@@ -154,7 +162,28 @@ pub fn watch(ctx: GlobalCtx) ! AbiError {
 
 ## 规则、时间和天气 {#rules-time-and-weather}
 
-以下调用也在全局实例中运行，适用于任何已加载的世界，需要 `world_write`，并在调用成功后的刻屏障处应用：
+以下调用可从区域或全局实例读取任何已加载的世界，不需要任何能力。它们随 API 1.23 加入。
+
+| 调用 | 作用 | 失败情况 |
+| --- | --- | --- |
+| `world_state(world)` | 一个 `WorldState`：时钟的 `time`、所处的天数 `day`、一天的长度 `day_length`、月相 `moon_phase`、难度 `difficulty`，以及表示下雨、打雷、PvP、生物生成等的 `WORLD_FLAG_` 位。 | 世界未加载时返回 `stale_handle`，仍在打开时返回 `pending`，未能打开时返回 `io_error`。句柄不是世界的句柄时返回 `bad_handle`。插件加载期间返回 `wrong_phase`。 |
+| `world_game_rule(world, rule)` | 规则的值，与 `/gamerule` 显示的一致：`true`、`false` 或数字。插件为该世界设置过 `pvp` 和 `spawn_mobs` 时，返回该世界自己的值。 | 同上，服务器没有该规则时还会返回 `not_found`。 |
+
+两者都已反映同一次调用中通过下面的调用所做的更改，但月相要在新时间应用之后才会变化。`WORLD_FLAG_TIME_RUNNING` 在 `/tick freeze` 期间保持不变。`calcite.worlds` 用它们回答常见的问题：
+
+```calx
+import calcite.{AbiError, GlobalCtx, World}
+import calcite.worlds.{is_night, rule_on}
+
+fn dark_and_dangerous(ctx: GlobalCtx, world: World) -> bool ! AbiError {
+    let state = try ctx.world_state(world)
+    return is_night(state) and state.difficulty != 0 and try rule_on(ctx, world, "spawn_mobs")
+}
+```
+
+其中任何一项改变时，[`"world_state_change"` 和 `"game_rule_change"`](events.md#world) 会通知插件。
+
+更改它们的调用在全局实例中运行，适用于任何已加载的世界，需要 `world_write`，并在调用成功后的刻屏障处应用：
 
 | 调用 | 作用 | 失败情况 |
 | --- | --- | --- |

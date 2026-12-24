@@ -9,6 +9,8 @@
 /// still to be sent, and the decorations it shows: where each player who carries it is, those
 /// its stack's `map_decorations` name, the banners it's been used on, `MapBanner`, each gone as
 /// the map's drawn where it isn't there any more, and the item frames it was saved in, `MapFrame`.
+/// Plugins put marks of their own on it, each kept by its plugin's ID and a key, saved with the map
+/// under `calcite:marks` and shown while its plugin is loaded (CAL-2676).
 module world.maps
 
 import chat.component.{Component}
@@ -22,7 +24,7 @@ import world.block_facts.{state_map_colors}
 import world.block_level.{BlockLevel, legacy_block}
 import math.mth.{SinTable}
 import world.crafting.{dye_name}
-import world.placing.{component_of, stack_item}
+import world.placing.{component_of}
 import worldgen.access.{BlockAccess}
 import worldgen.facts.{Facts, UP, FULL}
 import worldgen.interval.{Thrown}
@@ -42,6 +44,9 @@ const COLOR_WATER: u32 = 12
 const LOW: u32 = 0
 const NORMAL: u32 = 1
 const HIGH: u32 = 2
+
+/// How many decoration types vanilla has, which the plugins' are numbered after.
+pub const DECORATION_TYPES: i32 = 40
 
 /// Whether a decoration of the type `kind` counts toward a map's tracked limit,
 /// `MapDecorationType.trackCount`: the players', on the map and off it, frames', markers' and
@@ -95,6 +100,23 @@ pub struct Decoration {
     pub y: i8
     pub rot: i8
     pub name: Tag? = none
+    /// Whether it counts toward the map's tracked limit, its type's `trackCount`.
+    pub counted: bool = false
+}
+
+// A plugin's mark: the plugin's ID and its key there, its decoration's type by name, the x and z it
+// was put with, its name, and the plugin's own bytes; whether the plugin is loaded, and the
+// type's ID and whether it counts toward the tracked limit, where it's one the server has.
+struct Mark {
+    plugin: String
+    key: String
+    kind: String
+    x: f64
+    z: f64
+    name: Tag?
+    data: List<u8>
+    here: bool = false
+    shows: (i32, bool)? = none
 }
 
 // A banner a map shows, `MapBanner`: where it is, its base color by `DyeColor`'s ID, and its
@@ -131,6 +153,55 @@ pub struct Carrier {
     pub y_rot: f32
     pub maps: List<(String, i32)>
     pub hidden: bool
+}
+
+/// Players in play as maps see them, each found by their entity's ID and life.
+pub struct Carriers {
+    pub players: Map<(i32, i64), Carrier> = Map<(i32, i64), Carrier>()
+}
+
+impl Carriers {
+    /// Those of `players`.
+    pub fn of(players: List<Carrier>) -> Carriers {
+        var out = Carriers()
+        for p in players {
+            out.add(p.copy())
+        }
+        return out
+    }
+
+    /// With `p` too.
+    pub fn add(mut self, p: own Carrier) {
+        self.players.insert((p.entity, p.serial), p)
+    }
+
+    // What a map sees of the player `entity`'s life `serial`, `Carrier.seen`, where they're one of
+    // them.
+    fn seen(self, entity: i32, serial: i64, item: String, map: i32, dimension: String) -> Seen? {
+        if let p = self.players.find((entity, serial)) {
+            return some(p.seen(item, map, dimension))
+        }
+        return none
+    }
+}
+
+// What a map sees of a player who carries it: whether they wear what hides them from maps, whether
+// it's in their inventory, whether they're in its level, and where they are.
+struct Seen {
+    hidden: bool
+    has_it: bool
+    here: bool
+    x: f64
+    z: f64
+    y_rot: f32
+}
+
+impl Carrier {
+    // What the map `map` of the level `dimension`, a stack of the item `item`, sees of them.
+    fn seen(self, item: String, map: i32, dimension: String) -> Seen {
+        let has_it = self.maps.any(|m| m.1 == map and m.0 == item)
+        return Seen { hidden: self.hidden, has_it: has_it, here: self.dimension == dimension, x: self.x, z: self.z, y_rot: self.y_rot }
+    }
 }
 
 /// What a player's sent of a map, `ClientboundMapItemDataPacket`: its scale, whether it's locked,
@@ -201,6 +272,10 @@ pub struct MapData {
     tracked: i32 = 0
     // Where a drawing stopped for chunks to be read, `update`'s.
     drawing: Drawing? = none
+    // The plugins' marks, in the order first put, and those a drawing came to since `take_asked`,
+    // each its plugin's ID and its key.
+    marks: List<Mark> = List<Mark>()
+    asked: List<(String, String)> = List<(String, String)>()
 }
 
 impl MapData {
@@ -216,12 +291,14 @@ impl MapData {
     }
 
     /// `locked`, a locked copy, with its banners, decorations, how many it tracks and its colors,
-    /// and no one carrying it, as a cartography table's glass pane makes it.
+    /// and no one carrying it, as a cartography table's glass pane makes it. The plugins' marks
+    /// go with their decorations.
     pub fn locked_copy(self) -> MapData {
         var d = MapData { dimension: self.dimension.copy(), center_x: self.center_x, center_z: self.center_z, scale: self.scale, colors: self.colors.copy(), tracking: self.tracking, unlimited: self.unlimited, locked: true }
         d.banners = self.banners.copy()
         d.decorations = self.decorations.copy()
         d.tracked = self.tracked
+        d.marks = self.marks.copy()
         return d
     }
 
@@ -320,6 +397,14 @@ impl MapData {
         if let e = last_first(frame_errors) {
             fields.push(e)
         }
+        var marks = List<Mark>()
+        if m.contains(MARKS) {
+            var mark_errors = List<String>()
+            marks = read_marks(m[MARKS].copy(), mut mark_errors)
+            if let e = last_first(mark_errors) {
+                fields.push(e)
+            }
+        }
         // A record's errors, and a list's, go the last first, as `DataResult.ap` joins them.
         if let e = last_first(fields) {
             errors.push(e)
@@ -341,6 +426,8 @@ impl MapData {
             d.frames.insert(frame_key(fr.x, fr.y, fr.z), fr)
             d.add_decoration(FRAME, false, 0, "frame-{fr.entity}", f64(fr.x), f64(fr.z), f64(fr.rotation), none)
         }
+        // Theirs are shown once it's known which plugins are loaded.
+        d.marks = marks
         return some(d)
     }
 
@@ -394,11 +481,50 @@ impl MapData {
             }
             m.insert(String("frames"), Tag.List(out))
         }
+        if not self.marks.is_empty() {
+            m.insert(String(MARKS), self.pack_marks())
+        }
         return Tag.Compound(m)
     }
 
+    // The plugins' marks as they're saved, a list for each plugin's ID, those of plugins that
+    // aren't loaded too.
+    fn pack_marks(self) -> Tag {
+        var by_plugin = JavaHashMap<String, Tag>()
+        for mark in self.marks {
+            var t = JavaHashMap<String, Tag>()
+            t.insert(String("key"), Tag.Str(mark.key.copy()))
+            t.insert(String("type"), Tag.Str(mark.kind.copy()))
+            t.insert(String("x"), Tag.Double(mark.x))
+            t.insert(String("z"), Tag.Double(mark.z))
+            if let n = mark.name {
+                t.insert(String("name"), n.copy())
+            }
+            if not mark.data.is_empty() {
+                t.insert(String("data"), Tag.ByteArray(mark.data.map(|b| i8.wrap(b))))
+            }
+            var list = List<Tag>()
+            if let Tag.List(l) = by_plugin.find(mark.plugin) {
+                list = l.copy()
+            }
+            list.push(Tag.Compound(t))
+            by_plugin.insert(mark.plugin.copy(), Tag.List(list))
+        }
+        return Tag.Compound(by_plugin)
+    }
+
+    /// The players kept among those who carry it, each by their entity's ID and life.
+    pub fn carried_by(self) -> Set<(i32, i64)> {
+        var out = Set<(i32, i64)>()
+        for h in self.carried {
+            out.insert((h.entity, h.serial))
+        }
+        return out
+    }
+
     /// `tickCarriedBy` of the map `stack` by the player `ticking`, in no frame, with `players`
-    /// those in play and `time` the game time: the player kept among those who carry it; each of
+    /// the others in play, of whom only those who carry it are looked for, and `time` the game
+    /// time: the player kept among those who carry it; each of
     /// those, in turn, shown where they are where they're still in play, carry it and are in its
     /// level, and it tracks them, else let go, which skips the next as vanilla's loop does, and
     /// hidden from it where they wear what hides them and aren't `ticking`; then the
@@ -407,34 +533,48 @@ impl MapData {
     /// kept but not shown, and where it tracks, the frame's marker is: one of another frame on the
     /// same block gone, its own decoration, `frame-id`, and the frame kept, changed where it's
     /// different.
-    pub fn tick_carried_by(mut self, ticking: Carrier, stack: Tag, map: i32, players: List<Carrier>, time: i64, frame: (i32, (i32, i32, i32), i32)?) {
+    ///
+    /// A frame's is ticked by one player after another, with the same `players`. Gives whether every
+    /// one who carries it is one of them and none is hidden, `settled` for the next: to look for
+    /// them again would change nothing.
+    pub fn tick_carried_by(mut self, ticking: Carrier, stack: Tag, map: i32, players: Carriers, time: i64, frame: (i32, (i32, i32, i32), i32)?, settled: bool = false) -> bool {
         _ = self.holding(ticking)
-        let item = stack_item(some(stack.copy()))
-        if not ticking.maps.contains((item.copy(), map)) {
+        let item = item_of(stack)
+        let me = ticking.seen(item, map, self.dimension)
+        if not me.has_it {
             self.remove_decoration(ticking.name)
         }
-        var i: usize = 0
+        // One who's ticked by it but isn't in play, as the dead are, is let go by the next.
+        var still = not me.hidden and players.players.contains((ticking.entity, ticking.serial))
+        var i = if settled and frame != none { self.carried.len() } else { 0 }
         while i < self.carried.len() {
-            let h = self.carried[i].copy()
-            let found = carrier_of(players, h.entity, h.serial)
-            var hidden = h.hidden
+            let (entity, serial) = (self.carried[i].entity, self.carried[i].serial)
+            let is_ticking = entity == ticking.entity and serial == ticking.serial
+            var hidden = self.carried[i].hidden
             var gone = true
-            if let c = found {
+            if let c = if is_ticking { some(me) } else { players.seen(entity, serial, item, map, self.dimension) } {
                 hidden = c.hidden
                 self.carried[i].hidden = c.hidden
-                if frame != none or c.maps.contains((item.copy(), map)) {
+                if frame != none or c.has_it {
                     gone = false
-                    if frame == none and c.dimension == self.dimension and self.tracking {
-                        self.add_decoration(PLAYER, true, time, h.name, c.x, c.z, f64(c.y_rot), none)
+                    if frame == none and c.here and self.tracking {
+                        let name = self.carried[i].name.copy()
+                        self.add_decoration(PLAYER, true, time, name, c.x, c.z, f64(c.y_rot), none)
                     }
                 }
             }
-            if gone {
-                _ = self.carried.remove(i)
-                self.remove_decoration(h.name)
+            if gone or hidden {
+                still = false
             }
-            if not (h.entity == ticking.entity and h.serial == ticking.serial) and hidden {
-                self.remove_decoration(h.name)
+            if gone or (hidden and not is_ticking) {
+                let name = self.carried[i].name.copy()
+                if gone {
+                    _ = self.carried.remove(i)
+                    self.remove_decoration(name.copy())
+                }
+                if hidden and not is_ticking {
+                    self.remove_decoration(name)
+                }
             }
             i += 1
         }
@@ -462,7 +602,21 @@ impl MapData {
             }
         }
         // The decorations the stack names, `MapDecorations`, those it hasn't added in their order.
-        let Tag.Compound(named) = component_of(some(stack.copy()), "minecraft:map_decorations") ?? Tag.End else return
+        self.add_named(stack, time)
+        return still
+    }
+
+    // The decorations `map_decorations` of `stack` names that it hasn't, added.
+    fn add_named(mut self, stack: Tag, time: i64) {
+        let Tag.Compound(m) = stack else return
+        if not m.contains("components") {
+            return
+        }
+        let Tag.Compound(components) = m["components"] else return
+        if not components.contains("minecraft:map_decorations") {
+            return
+        }
+        let Tag.Compound(named) = components["minecraft:map_decorations"] else return
         var all = true
         for (key, _) in named {
             if not self.has_decoration(key) {
@@ -550,6 +704,9 @@ impl MapData {
             }
             consecutive = false
             var previous = 0.0
+            // The plugins' marks among this column's blocks, none under a ceiling, where
+            // `checkBanners` isn't called.
+            let marked = if ceiling or self.marks.is_empty() { List<usize>() } else { self.marks_across((cx / scale + img_x - 64) * scale, scale) }
             for img_y in (py - radius - 1)..(py + radius) {
                 if img_x < 0 or img_y < -1 or img_x >= 128 or img_y >= 128 {
                     continue
@@ -611,6 +768,11 @@ impl MapData {
                             }
                             height += f64(y) / f64(scale * scale)
                             add_count(mut counts, colors[usize(state)], 1)
+                        }
+                    }
+                    for i in marked {
+                        if in_blocks(self.marks[i].z, az, scale) {
+                            self.asked.push((self.marks[i].plugin.copy(), self.marks[i].key.copy()))
                         }
                     }
                 }
@@ -675,11 +837,7 @@ impl MapData {
                 self.carried[i].tick = t + 1
                 if t % 5 == 0 {
                     self.carried[i].dirty_decorations = false
-                    var shown = List<Decoration>()
-                    for (_, d) in self.decorations {
-                        shown.push(d.copy())
-                    }
-                    decorations = some(shown)
+                    decorations = some(self.shown())
                 }
             }
             if decorations == none and patch == none {
@@ -751,6 +909,141 @@ impl MapData {
         }
     }
 
+    /// Whether a plugin put marks on it.
+    pub fn has_marks(self) -> bool {
+        return not self.marks.is_empty()
+    }
+
+    /// The decorations it shows, in the order first put.
+    pub fn shown(self) -> List<Decoration> {
+        var out = List<Decoration>()
+        for (_, d) in self.decorations {
+            out.push(d.copy())
+        }
+        return out
+    }
+
+    /// How many of its decorations count toward its tracked limit.
+    pub fn counted(self) -> i32 {
+        return self.tracked
+    }
+
+    /// The marks whose plugin came or went since they were last shown, with `loaded` those there
+    /// are now, or whose type the server hadn't: each one's place, whether its plugin is loaded and
+    /// its type's name, for `mark_follows`. Only plugin `only`'s where it's given.
+    pub fn marks_due(self, loaded: List<String>, only: String? = none) -> List<(usize, bool, String)> {
+        var out = List<(usize, bool, String)>()
+        for i in 0..self.marks.len() {
+            if let p = only {
+                if self.marks[i].plugin != p {
+                    continue
+                }
+            }
+            let here = loaded.contains(self.marks[i].plugin)
+            if here != self.marks[i].here or (here and self.marks[i].shows == none) {
+                out.push((i, here, self.marks[i].kind.copy()))
+            }
+        }
+        return out
+    }
+
+    /// The mark at the place `i`, whose plugin is loaded where `here` is, with its type's ID and
+    /// whether that counts toward the limit, shown or not by that. Nothing of it is to be saved.
+    pub fn mark_follows(mut self, i: usize, here: bool, shows: (i32, bool)?) {
+        if self.marks[i].here == here and self.marks[i].shows == shows {
+            return
+        }
+        self.marks[i].here = here
+        self.marks[i].shows = if here { shows } else { none }
+        _ = self.show_mark(i)
+    }
+
+    /// Puts the mark `key` of the loaded plugin `plugin` on it, in place of its own of that key,
+    /// with the decoration type named `kind`, its ID and whether it counts in `shows`, at x, z,
+    /// `name` and the plugin's `data`: whether it's shown, within 63 pixels of the middle. One
+    /// further out is kept all the same.
+    pub fn set_mark(mut self, plugin: String, key: String, kind: String, shows: (i32, bool), x: f64, z: f64, name: Tag?, data: List<u8>) -> bool {
+        let mark = Mark { plugin: plugin.copy(), key: key.copy(), kind: kind.copy(), x: x, z: z, name: name.copy(), data: data.copy(), here: true, shows: some(shows) }
+        if let i = self.mark_at(plugin, key) {
+            let was = self.marks[i].copy()
+            if was.kind != kind or was.x != x or was.z != z or was.data != data or not same_name(was.name, name) {
+                self.dirty = true
+            }
+            self.marks[i] = mark
+            return self.show_mark(i)
+        }
+        self.dirty = true
+        let last = self.marks.len()
+        self.marks.push(mark)
+        return self.show_mark(last)
+    }
+
+    /// Takes the mark `key` of the plugin `plugin` off it: whether there was one.
+    pub fn remove_mark(mut self, plugin: String, key: String) -> bool {
+        let i = self.mark_at(plugin, key) else return false
+        _ = self.marks.remove(i)
+        self.remove_decoration(mark_key(plugin, key))
+        self.dirty = true
+        return true
+    }
+
+    /// The plugin's own bytes of the mark `key` of the plugin `plugin`, none where there's no such
+    /// mark.
+    pub fn mark_data(self, plugin: String, key: String) -> List<u8>? {
+        let i = self.mark_at(plugin, key) else return none
+        return some(self.marks[i].data.copy())
+    }
+
+    /// The marks of loaded plugins whose column of blocks `update` drew since this was last asked,
+    /// each its plugin's ID and its key.
+    pub fn take_asked(mut self) -> List<(String, String)> {
+        if self.asked.is_empty() {
+            return List<(String, String)>()
+        }
+        let out = self.asked.copy()
+        self.asked.clear()
+        return out
+    }
+
+    fn mark_at(self, plugin: String, key: String) -> usize? {
+        for i in 0..self.marks.len() {
+            if self.marks[i].key == key and self.marks[i].plugin == plugin {
+                return some(i)
+            }
+        }
+        return none
+    }
+
+    // The loaded plugins' marks among the `scale` blocks from `ax` on, by their places.
+    fn marks_across(self, ax: i32, scale: i32) -> List<usize> {
+        var out = List<usize>()
+        for i in 0..self.marks.len() {
+            if self.marks[i].here and in_blocks(self.marks[i].x, ax, scale) {
+                out.push(i)
+            }
+        }
+        return out
+    }
+
+    // The mark's decoration put on, or taken off where its plugin isn't loaded, the server hasn't
+    // its type or it's more than 63 pixels from the middle, however far the map tracks: whether
+    // it's on.
+    fn show_mark(mut self, i: usize) -> bool {
+        let m = self.marks[i].copy()
+        let key = mark_key(m.plugin, m.key)
+        if let (kind, counted) = m.shows {
+            let scaling = f32.nearest(f64(1 << self.scale))
+            let dx = f32.nearest(m.x - f64(self.center_x)) / scaling
+            let dz = f32.nearest(m.z - f64(self.center_z)) / scaling
+            if inside_map(dx, dz) {
+                self.put_decoration(key, Decoration { kind: kind, x: mark_spot(dx), y: mark_spot(dz), rot: 0, name: m.name.copy(), counted: counted })
+                return true
+            }
+        }
+        self.remove_decoration(key)
+        return false
+    }
+
     // `getHoldingPlayer`: where `p` is among those carrying it, made where they weren't.
     fn holding(mut self, p: Carrier) -> usize {
         for i in 0..self.carried.len() {
@@ -797,7 +1090,7 @@ impl MapData {
         for i in 0..self.decorations.len() {
             if self.decorations[i].0 == key {
                 let (_, d) = self.decorations.remove(i)
-                if tracks(d.kind) {
+                if d.counted {
                     self.tracked -= 1
                 }
                 break
@@ -832,26 +1125,31 @@ impl MapData {
             return
         }
         let rot = self.rotation(in_level, time, y_rot)
-        let d = Decoration { kind: shown, x: clamp_coordinate(dx), y: clamp_coordinate(dz), rot: rot & 15, name: name.copy() }
+        self.put_decoration(key, Decoration { kind: shown, x: clamp_coordinate(dx), y: clamp_coordinate(dz), rot: rot & 15, name: name.copy(), counted: tracks(shown) })
+    }
+
+    // The decoration `d` kept as `key` in place of one there, `decorations.put`: changed only where
+    // it's different, those carrying it to be sent its decorations then.
+    fn put_decoration(mut self, key: String, d: Decoration) {
         for i in 0..self.decorations.len() {
             if self.decorations[i].0 == key {
                 let before = self.decorations[i].1.copy()
                 if same_decoration(before, d) {
                     return
                 }
-                self.decorations[i] = (key.copy(), d)
-                if tracks(before.kind) {
+                self.decorations[i] = (key.copy(), d.copy())
+                if before.counted {
                     self.tracked -= 1
                 }
-                if tracks(shown) {
+                if d.counted {
                     self.tracked += 1
                 }
                 self.decorations_dirty()
                 return
             }
         }
-        self.decorations.push((key.copy(), d))
-        if tracks(shown) {
+        self.decorations.push((key.copy(), d.copy()))
+        if d.counted {
             self.tracked += 1
         }
         self.decorations_dirty()
@@ -1067,6 +1365,11 @@ impl Maps {
         self.maps.insert(id, d)
     }
 
+    /// Whether there's data for the map `id`, to lend.
+    pub fn has(self, id: i32) -> bool {
+        return self.maps.contains(id)
+    }
+
     /// The map `id`, where there's one, lent: it's to be given back with `give_back`.
     pub fn lend(mut self, id: i32) -> MapData? {
         return self.maps.remove(id)
@@ -1074,6 +1377,13 @@ impl Maps {
 
     pub fn give_back(mut self, id: i32, data: own MapData) {
         self.maps.insert(id, data)
+    }
+
+    /// The plugin's own bytes of the mark `key` of the plugin `plugin` on the map `id`, none where
+    /// there's no such map or mark.
+    pub fn mark_data(self, id: i32, plugin: String, key: String) -> List<u8>? {
+        let d = self.maps.find(id) else return none
+        return d.mark_data(plugin, key)
     }
 
     /// The color of the pixel `at`, `x + y * 128`, of the map `id`, where there's data for it
@@ -1314,6 +1624,9 @@ fn list_field(m: JavaHashMap<String, Tag>, key: str, errors: mut List<String>) -
     }
 }
 
+// What the plugins' marks are saved under.
+const MARKS: str = "calcite:marks"
+
 /// The first decoration type of a banner, `banner_white`, the rest after it by `DyeColor`.
 pub const BANNERS: i32 = 10
 
@@ -1391,6 +1704,63 @@ fn read_frame(t: Tag, errors: mut List<String>) -> Frame? {
     return some(Frame { x: x, y: y, z: z, rotation: rotation, entity: entity })
 }
 
+// The plugins' marks as `pack_marks` writes them: one that can't be read is left out, with its
+// error, as a banner is.
+fn read_marks(t: Tag, errors: mut List<String>) -> List<Mark> {
+    var out = List<Mark>()
+    let Tag.Compound(by_plugin) = t else {
+        errors.push("Not a map: {t.to_snbt()}")
+        return out
+    }
+    for (plugin, list) in by_plugin {
+        let Tag.List(each) = list else {
+            errors.push("Not a list: {list.to_snbt()}")
+            continue
+        }
+        for e in each {
+            match read_mark(plugin, e) {
+                some(mark) => out.push(mark),
+                none => errors.push("Not a mark of {plugin}: {e.to_snbt()}"),
+            }
+        }
+    }
+    return out
+}
+
+fn read_mark(plugin: String, t: Tag) -> Mark? {
+    let Tag.Compound(m) = t else return none
+    let Tag.Str(key) = m.find("key") else return none
+    let Tag.Str(kind) = m.find("type") else return none
+    let xt = m.find("x") else return none
+    let zt = m.find("z") else return none
+    let x = xt.number_double() else return none
+    let z = zt.number_double() else return none
+    if not x.is_finite() or not z.is_finite() {
+        return none
+    }
+    var name: Tag? = none
+    if let n = m.find("name") {
+        name = lenient_name(n.copy())
+    }
+    var data = List<u8>()
+    if let Tag.ByteArray(bytes) = m.find("data") {
+        data = bytes.map(|b| u8.wrap(b))
+    }
+    return some(Mark { plugin: plugin.copy(), key: key.copy(), kind: kind.copy(), x: x, z: z, name: name, data: data })
+}
+
+// What a mark's decoration is kept by among the map's, apart from other plugins' and from players'
+// names, which have no `:`.
+fn mark_key(plugin: String, key: String) -> String {
+    return "{plugin}:{key}"
+}
+
+// Whether the block at the coordinate `at` is among the `scale` from `from` on.
+fn in_blocks(at: f64, from: i32, scale: i32) -> bool {
+    let block = at.floor()
+    return block >= f64(from) and block < f64(from) + f64(scale)
+}
+
 // `errors` joined the last first, as `DataResult.ap` joins a record's or a list's, or none.
 fn last_first(errors: List<String>) -> String? {
     if errors.is_empty() {
@@ -1463,14 +1833,14 @@ fn same_name(a: Tag?, b: Tag?) -> bool {
     }
 }
 
-// The player `entity`'s life `serial` among those in play, if they are.
-fn carrier_of(players: List<Carrier>, entity: i32, serial: i64) -> Carrier? {
-    for p in players {
-        if p.entity == entity and p.serial == serial {
-            return some(p.copy())
-        }
+// The item `stack` is of, or nothing where it names none.
+fn item_of(stack: Tag) -> String {
+    let Tag.Compound(m) = stack else return String()
+    if not m.contains("id") {
+        return String()
     }
-    return none
+    let Tag.Str(id) = m["id"] else return String()
+    return id.copy()
 }
 
 // The type of a `map_decorations` entry, by its ID in `map_decoration_type`.
@@ -1479,6 +1849,11 @@ fn decoration_kind(e: JavaHashMap<String, Tag>) -> i32? {
         return none
     }
     let Tag.Str(name) = e["type"] else return none
+    return decoration_type(name)
+}
+
+/// The ID of vanilla's decoration type `name` in `map_decoration_type`.
+pub fn decoration_type(name: String) -> i32? {
     let bare = if name.starts_with("minecraft:") { name[10..].copy() } else { name.copy() }
     let entries = builtin_entries(builtin_index("map_decoration_type") ?? 0)
     for i in 0..entries.len() {
@@ -1521,6 +1896,12 @@ fn clamp_coordinate(d: f32) -> i8 {
         return 127
     }
     return i8.wrap(java_cast(f64(d * 2.0f32) + 0.5))
+}
+
+// Where a mark's decoration goes, half pixels from the middle, `(byte) (int) (d * 2.0F + 0.5F)`:
+// all in floats, with no edge of its own as `clampMapCoordinate` has, so -126 to 126.
+fn mark_spot(d: f32) -> i8 {
+    return i8.wrap(java_cast(f64(d * 2.0f32 + 0.5f32)))
 }
 
 // One more `n` of the color `c`, a `LinkedHashMultiset`'s `add`, each color where first added.

@@ -43,6 +43,7 @@ export const CAPABILITIES = {
 	whole_world: 'trusted',
 	data_folder: 'trusted',
 	hold_tick: 'trusted',
+	live: 'trusted',
 } as const;
 export type Capability = keyof typeof CAPABILITIES;
 

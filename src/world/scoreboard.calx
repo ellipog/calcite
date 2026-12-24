@@ -12,6 +12,7 @@ module world.scoreboard
 
 import nbt.tag.{Tag}
 import registry.components.{ItemCodecs}
+import world.lent_world.{BOARD_PARTS, LentBoard, LentPart, board_part}
 import world.stats.{stat_criteria}
 import resources.identifier.{Identifier}
 import java.uuid.{Uuid}
@@ -290,6 +291,15 @@ pub struct Team {
 }
 
 impl Team {
+    // It with none of its players in it.
+    fn alone(self) -> Team {
+        return Team {
+            name: self.name.copy(), display_name: self.display_name.copy(), color: self.color, friendly_fire: self.friendly_fire,
+            see_invisibles: self.see_invisibles, prefix: self.prefix.copy(), suffix: self.suffix.copy(), name_tags: self.name_tags,
+            death_messages: self.death_messages, collision: self.collision, serial: self.serial,
+        }
+    }
+
     /// Its options, `packOptions`: friendly fire 1, seeing friendly invisibles 2.
     pub fn options(self) -> i8 {
         var out: i8 = 0
@@ -345,12 +355,134 @@ pub struct Scoreboard {
     // How many times a score may have changed, made, set or taken away, by which what's lent a
     // level's loot is made again only after a change (CAL-802).
     changes: u64 = 0
+    // The holders changed since the scoreboard was lent at `lent_at`, `changes` then, or, where
+    // they were too many to be worth naming, that all may have.
+    changed: List<String> = List<String>()
+    changed_all: bool = true
+    lent_at: u64 = 0
+    // The holders of scores and the team players that are UUIDs, each with how many names it goes
+    // by, and how many times one has come or gone.
+    uuids: Map<(i64, i64), i32> = Map<(i64, i64), i32>()
+    uuid_changes: u64 = 0
 }
+
+// Past this many changes the scoreboard's lent whole again.
+const MOST_CHANGED: usize = 1024
 
 impl Scoreboard {
     /// How many times a score may have changed so far (CAL-802): the same where none has since.
     pub fn stamp(self) -> u64 {
         return self.changes
+    }
+
+    // The scores or the team of `holder` may have changed.
+    fn note(mut self, holder: String) {
+        self.changes += 1
+        if self.changed_all {
+            return
+        }
+        if self.changed.len() >= MOST_CHANGED {
+            self.note_all()
+            return
+        }
+        self.changed.push(holder.copy())
+    }
+
+    // Any holder's may have.
+    fn note_all(mut self) {
+        self.changed_all = true
+        self.changed.clear()
+    }
+
+    // `holder` is about to have a score or a team, and is counted by its UUID where it has had
+    // neither.
+    fn come(mut self, holder: String) {
+        if self.scores.contains(holder) or self.team_of.contains(holder) {
+            return
+        }
+        let u = Uuid.parse(holder.copy()) else return
+        self.uuids.insert((u.most, u.least), (self.uuids.get((u.most, u.least)) ?? 0) + 1)
+        self.uuid_changes += 1
+    }
+
+    // `holder` has lost its scores or its team, and is counted no more where it has neither.
+    fn leave(mut self, holder: String) {
+        if self.scores.contains(holder) or self.team_of.contains(holder) {
+            return
+        }
+        let u = Uuid.parse(holder.copy()) else return
+        let n = self.uuids.get((u.most, u.least)) ?? 0
+        if n > 1 {
+            self.uuids.insert((u.most, u.least), n - 1)
+        } else {
+            _ = self.uuids.remove((u.most, u.least))
+        }
+        self.uuid_changes += 1
+    }
+
+    /// The scores and teams for the levels' loot to read (CAL-802): `last`, lent at the stamp `then`,
+    /// with the parts of the holders changed since made again, or all made where there's none, or
+    /// it isn't what was lent last.
+    pub fn lend(mut self, last: Shared<LentBoard>?, then: u64) -> Shared<LentBoard> {
+        var made = LentBoard()
+        var whole = true
+        if let was = last {
+            if then == self.changes {
+                return was.copy()
+            }
+            if then == self.lent_at and not self.changed_all {
+                whole = false
+                made = LentBoard { parts: was.value.parts.copy() }
+            }
+        }
+        var open = Map<usize, LentPart>()
+        if whole {
+            for (holder, _) in self.scores {
+                self.lend_holder(mut open, made, holder)
+            }
+            for (holder, _) in self.team_of {
+                self.lend_holder(mut open, made, holder)
+            }
+        } else {
+            for holder in self.changed {
+                self.lend_holder(mut open, made, holder)
+            }
+        }
+        if made.parts.is_empty() and not open.is_empty() {
+            let empty = Shared(LentPart())
+            for _ in 0..BOARD_PARTS {
+                made.parts.push(empty.copy())
+            }
+        }
+        for (part, p) in open {
+            made.parts[part] = Shared(p.copy())
+        }
+        self.changed.clear()
+        self.changed_all = false
+        self.lent_at = self.changes
+        return Shared(made)
+    }
+
+    // Puts what `holder` has now in its part of `was`, made its own in `open`.
+    fn lend_holder(self, open: mut Map<usize, LentPart>, was: LentBoard, holder: String) {
+        let part = board_part(holder)
+        if not open.contains(part) {
+            open.insert(part, if was.parts.is_empty() { LentPart() } else { was.parts[part].value.copy() })
+        }
+        if self.scores.contains(holder) {
+            var each = Map<String, i32>()
+            for (objective, s) in self.scores[holder] {
+                each.insert(objective.copy(), s.value)
+            }
+            open[part].scores.insert(holder.copy(), each)
+        } else {
+            _ = open[part].scores.remove(holder)
+        }
+        if self.team_of.contains(holder) {
+            open[part].teams.insert(holder.copy(), self.team_of[holder].copy())
+        } else {
+            _ = open[part].teams.remove(holder)
+        }
     }
 
     /// An empty one, as `computeIfAbsent` makes it where there's no file: to be saved.
@@ -590,12 +722,13 @@ impl Scoreboard {
 
     // `loadPlayerScore`: the score set, `setScore`, of an objective there is.
     fn load_score(mut self, owner: String, objective: String, score: Score, lines: mut List<Entry>) {
-        self.changes += 1
+        self.note(owner)
         if not self.objectives.contains(objective) {
             lines.push(Entry.error("Unknown objective {objective} for name {owner}, ignoring"))
             return
         }
         if not self.scores.contains(owner) {
+            self.come(owner)
             self.scores.insert(owner.copy(), LinkedMap<String, Score>())
         }
         self.scores[owner].insert(objective.copy(), score.copy())
@@ -638,9 +771,10 @@ impl Scoreboard {
                 self.teams[was].players.remove(player)
             }
         }
+        self.come(player)
         self.team_of.insert(player.copy(), team.copy())
         self.teams[team].players.insert(player.copy())
-        self.changes += 1
+        self.note(player)
     }
 
     /// `ScoreboardSaveData.Packed` as `store` packs it and its codec writes it: each list or map
@@ -746,21 +880,28 @@ impl Scoreboard {
 
     /// The holders of scores and the team players that are UUIDs, as an entity that isn't a
     /// player is on the scoreboard by its UUID, `getScoreboardName`.
-    pub fn uuid_holders(self) -> List<(i64, i64)> {
-        var out = List<(i64, i64)>()
-        for (name, _) in self.scores {
-            if let u = Uuid.parse(name.copy()) {
-                out.push((u.most, u.least))
-            }
-        }
-        for (name, _) in self.team_of {
-            if let u = Uuid.parse(name.copy()) {
-                if not out.contains((u.most, u.least)) {
-                    out.push((u.most, u.least))
-                }
-            }
+    pub fn uuid_holders(self) -> Set<(i64, i64)> {
+        var out = Set<(i64, i64)>()
+        for (u, _) in self.uuids {
+            out.insert(u)
         }
         return out
+    }
+
+    /// Whether the UUID `u` is one of `uuid_holders`.
+    pub fn holds_uuid(self, u: (i64, i64)) -> bool {
+        return self.uuids.contains(u)
+    }
+
+    /// How many times one of `uuid_holders` has come or gone: the same where none has since.
+    pub fn uuid_stamp(self) -> u64 {
+        return self.uuid_changes
+    }
+
+    /// Counts on from `read`, `uuid_stamp` of the scoreboard this one takes the place of, so what was
+    /// read of that one is read again.
+    pub fn uuids_after(mut self, read: u64) {
+        self.uuid_changes = self.uuid_changes.max(read) + 1
     }
 
     /// The team players that are UUIDs, with their teams' serials, as an entity that isn't a
@@ -797,7 +938,8 @@ impl Scoreboard {
     /// `removePlayerFromTeam`, which they're told of too. Whether its scores went, and the team
     /// it went from.
     pub fn entity_removed(mut self, name: String) -> (bool, String?) {
-        self.changes += 1
+        let held = self.scores.contains(name) or self.team_of.contains(name)
+        self.note(name)
         var scores = false
         if self.scores.contains(name) {
             var keys = List<String>()
@@ -818,6 +960,9 @@ impl Scoreboard {
                 self.teams[t].players.remove(name)
             }
             left = some(t)
+        }
+        if held {
+            self.leave(name)
         }
         return (scores, left)
     }
@@ -867,6 +1012,23 @@ impl Scoreboard {
         return some(self.teams[t].copy())
     }
 
+    /// `team` with none of its players in it, for who reads only what the team's like: a team may
+    /// have thousands.
+    pub fn team_alone(self, name: String) -> Team? {
+        if not self.team_of.contains(name) {
+            return none
+        }
+        return self.team_called(self.team_of[name])
+    }
+
+    /// The team `name`, with none of its players in it.
+    pub fn team_called(self, name: String) -> Team? {
+        if not self.teams.contains(name) {
+            return none
+        }
+        return some(self.teams[name].alone())
+    }
+
     /// `addPlayerTeam` of a team called `name`, whose name isn't taken, every option its default,
     /// shown as its name (CAL-165).
     pub fn add_team(mut self, name: String) {
@@ -880,6 +1042,8 @@ impl Scoreboard {
         let gone = self.teams.remove(name) else return
         for p in gone.players {
             _ = self.team_of.remove(p)
+            self.leave(p)
+            self.note(p)
         }
         self.changes += 1
         self.dirty = true
@@ -896,9 +1060,10 @@ impl Scoreboard {
     /// let into then, even where it's the one they left.
     pub fn join_team(mut self, player: String, team: String) -> String? {
         let left = self.leave_team(player)
+        self.come(player)
         self.team_of.insert(player.copy(), team.copy())
         self.teams[team].players.insert(player.copy())
-        self.changes += 1
+        self.note(player)
         self.dirty = true
         return left
     }
@@ -911,7 +1076,8 @@ impl Scoreboard {
         if self.teams.contains(t) {
             self.teams[t].players.remove(player)
         }
-        self.changes += 1
+        self.leave(player)
+        self.note(player)
         self.dirty = true
         return some(t)
     }
@@ -949,7 +1115,7 @@ impl Scoreboard {
     /// and what the players are to be told of; or why not, `arguments.objective.notFound`,
     /// `commands.trigger.failed.invalid` or `commands.trigger.failed.unprimed` (CAL-165).
     pub fn trigger(mut self, objective: String, holder: String, shown: Tag?, count: i32, value: i32?) -> (i32, List<ScoreSent>) ! String {
-        self.changes += 1
+        self.note(holder)
         if not self.objectives.contains(objective) {
             fail String("arguments.objective.notFound")
         }
@@ -990,6 +1156,15 @@ impl Scoreboard {
     pub fn objective_names(self) -> List<String> {
         var out = List<String>()
         for (name, _) in self.objectives {
+            out.push(name.copy())
+        }
+        return out
+    }
+
+    /// The teams' names, `getTeamNames`, in the order the map keeps them.
+    pub fn team_names(self) -> List<String> {
+        var out = List<String>()
+        for (name, _) in self.teams {
             out.push(name.copy())
         }
         return out
@@ -1078,6 +1253,7 @@ impl Scoreboard {
     /// doesn't look at.
     pub fn remove(mut self, name: String) -> List<Change> {
         self.changes += 1
+        self.note_all()
         var out = List<Change>()
         for slot in 0..self.display.len() {
             if self.display[slot] == some(name.copy()) {
@@ -1231,8 +1407,9 @@ impl Scoreboard {
     /// there's none, as a new one is, 0 and locked, which the players aren't told of till it's
     /// changed. Whether it was made, as `requiresSync` holds it.
     pub fn touch(mut self, holder: String, objective: String) -> bool {
-        self.changes += 1
+        self.note(holder)
         if not self.scores.contains(holder) {
+            self.come(holder)
             self.scores.insert(holder.copy(), LinkedMap<String, Score>())
         }
         if self.scores[holder].contains(objective) {
@@ -1249,7 +1426,7 @@ impl Scoreboard {
     /// objective's shown. What the players are to be told, and whether it was sent, which makes
     /// it new no more.
     pub fn set_value(mut self, holder: String, objective: String, value: i32, shown: Tag?, fresh: bool) -> (List<Change>, bool) {
-        self.changes += 1
+        self.note(holder)
         var changed = fresh
         let follows = match self.objective_held(objective.copy()) {
             some(o) => o.auto_update,
@@ -1303,7 +1480,7 @@ impl Scoreboard {
     /// `resetAllPlayerScores` (CAL-165): every score of the holder's taken away, which, where
     /// they had any, `onPlayerRemoved` tells the players of where any objective's shown.
     pub fn reset_all(mut self, holder: String) -> List<Change> {
-        self.changes += 1
+        self.note(holder)
         var out = List<Change>()
         if not self.scores.contains(holder) {
             return out
@@ -1313,6 +1490,7 @@ impl Scoreboard {
             keys.push(key.copy())
         }
         _ = self.scores.remove(holder)
+        self.leave(holder)
         for key in keys {
             self.release_orphan(key)
         }
@@ -1327,7 +1505,7 @@ impl Scoreboard {
     /// they've none left, they go too, `onPlayerRemoved`, even where they had none of it, else,
     /// where it went, `onPlayerScoreRemoved` tells the players of it where it's shown.
     pub fn reset_one(mut self, holder: String, objective: String) -> List<Change> {
-        self.changes += 1
+        self.note(holder)
         var out = List<Change>()
         if not self.scores.contains(holder) {
             return out
@@ -1339,6 +1517,7 @@ impl Scoreboard {
         }
         if self.scores[holder].is_empty() {
             _ = self.scores.remove(holder)
+            self.leave(holder)
             self.dirty = true
             if self.any_tracked() {
                 out.push(Change.Reset(holder.copy(), none))
@@ -1367,13 +1546,14 @@ impl Scoreboard {
     // where there's none, then set to `value` where it's given, else added `count` to: what's
     // changed, or is new, sent where its objective's shown, as `ScoreAccess.set` does.
     fn for_all(mut self, criteria: String, holder: String, shown: Tag?, count: i32, value: i32?) -> List<ScoreSent> {
-        self.changes += 1
+        self.note(holder)
         var out = List<ScoreSent>()
         for name in self.added.copy() {
             if self.objectives[name].criteria != criteria {
                 continue
             }
             if not self.scores.contains(holder) {
+                self.come(holder)
                 self.scores.insert(holder.copy(), LinkedMap<String, Score>())
             }
             var fresh = false
@@ -1776,10 +1956,10 @@ fn colors() -> List<str> {
     return out
 }
 
-// The criteria `ObjectiveCriteria.byName` finds for `name`, by its name: a custom one, or a
-// stat's where there are `items` to find it with, else any with a `:`; none where there's none,
-// or its type or value isn't a valid ID.
-fn criteria_named(name: String, items: ItemCodecs?) -> String? {
+/// The criteria `ObjectiveCriteria.byName` finds for `name`, by its name: a custom one, or a
+/// stat's where there are `items` to find it with, else any with a `:`; none where there's none,
+/// or its type or value isn't a valid ID.
+pub fn criteria_named(name: String, items: ItemCodecs?) -> String? {
     if custom_criteria().contains(name) {
         return some(name.copy())
     }

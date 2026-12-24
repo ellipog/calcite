@@ -8,6 +8,7 @@ module test.cal_1902_late
 import java.uuid.{Uuid}
 import nbt.snbt.{parse_compound}
 import nbt.tag.{Accounter, Tag}
+import pack.repository.{Setup as PackSetup}
 import resources.identifier.{Identifier}
 import server.link.{Link}
 import server.log.{Entry}
@@ -20,11 +21,12 @@ import std.pool.{set_workers, workers}
 import std.thread.{sleep}
 import std.time.{Instant}
 import storage.entities.{write_entities}
-import storage.level.{Spawn}
+import storage.level.{DataPacks, Spawn, VANILLA_FEATURES}
 import storage.players.{PlayerFiles}
 import storage.region.{Compression}
 import storage.regions.{RegionStorage, encode_tag}
 import storage.rescue.{JournalSetup, Recovery, recover}
+import storage.symlinks.{AllowList}
 import storage.world.{read_compressed}
 import test.support.hostile.{Rig, Vanilla, WORLDS, answer, load_vanilla_data, open_server_on}
 import world.pos.{BlockPos, ChunkPos}
@@ -443,7 +445,9 @@ fn player_file(c: Case, name: str) -> String {
 
 // An empty server pauses with a cow teleported into a chunk nobody asked for, 5 ticks before at the first and
 // none at the last, and then others while it's paused, with a save asked for after. Then a boat's destroyed
-// in the pause, whose rider is over the border of the loaded chunks (CAL-2978).
+// in the pause, whose rider is over the border of the loaded chunks (CAL-2978). Then a plugin's world, which
+// the End stands in for, is saved as it unloads in the pause, with every world's part of the journal, after a
+// cow's teleported in the overworld (CAL-3074).
 fn pauses(v: Vanilla) {
     var c = start(v, String("pauses"), true)
     for i in 0..10 { c.rig.console("summon cow {962 + i}.5 -60 4.5 \{NoAI:1b,PersistenceRequired:1b,Tags:[\"cow{i}\"]\}") }
@@ -489,8 +493,41 @@ fn pauses(v: Vanilla) {
     let left = c.after_crash()
     assert(times(left, "\"boat\"") == 0, "the boat's still there: {left}")
     once(left, [PIG, COW, "\"rider\""], "with the boat destroyed in a pause")
+    let told = answer(mut c.rig, String("tp @e[tag=came] 1220.5 -60 4.5"))
+    assert(told.contains("Teleported"), "the last teleport: {told}")
+    assert(c.rig.server.save_before_unload_for_test(2) == 0, "the End wasn't saved")
+    let last = c.after_crash()
+    once(last.copy(), [PIG, COW, "\"rider\""], "with another world unloaded in a pause")
+    assert(times(last.split("chunk 76: ")[1].copy(), COW) == 1, "the cow isn't in chunk 76: {last}")
     c.stop()
     println("ok pauses")
+}
+
+// A cow's teleported into a chunk nobody asked for while an empty server is paused, and `/reload` saves the
+// players, with a batch of the journal first (CAL-3193).
+fn reloads_in_a_pause(v: Vanilla) {
+    let packs = "{WORLDS}/cal1902-packs"
+    fresh(packs.copy())
+    var with_packs = v.copy()
+    with_packs.world.packs_setup = some(PackSetup { datapacks: packs, make: false, safe: false, init: true, features: VANILLA_FEATURES, config: DataPacks { enabled: [String("vanilla")], disabled: [] } })
+    with_packs.world.allow = some(AllowList.nothing())
+    var c = start(with_packs, String("reloads"), true)
+    c.rig.server.set_pause_when_empty(1)
+    c.rig.tick_n(30)
+    let time = answer(mut c.rig, String("time query gametime"))
+    c.rig.tick_n(10)
+    assert(answer(mut c.rig, String("time query gametime")) == time, "the server isn't paused: {time}")
+    let told = answer(mut c.rig, String("tp @e[tag=came] 900.5 -60 4.5"))
+    assert(told.contains("Teleported"), "the teleport: {told}")
+    _ = c.rig.server.take_logs()
+    c.run("reload")
+    let logged = c.rig.server.take_logs()
+    assert(not logged.any(|e| e.message.contains("Failed to execute reload")), "the packs weren't loaded again: {logged}")
+    let found = c.after_crash()
+    once(found.copy(), [PIG, COW], "with the packs loaded again in a pause")
+    assert(times(found.split("chunk 56: ")[1].split("\n")[0].copy(), COW) == 1, "the cow isn't in chunk 56: {found}")
+    c.stop()
+    println("ok reloads-in-a-pause")
 }
 
 // Nothing has loaded in the Nether since the start as the cow's teleported there. What's saved in its chunk is
@@ -876,7 +913,10 @@ pub fn main() {
         player_dismounts(v, "pig")
         player_dismounts(v, "oak_boat")
     }
-    if only.is_empty() or only == "pauses" { pauses(v) }
+    if only.is_empty() or only == "pauses" {
+        pauses(v)
+        reloads_in_a_pause(v)
+    }
     if only.is_empty() or only == "leaves" { leaves(v) }
     if only.is_empty() or only == "stops" {
         stops(v, false)

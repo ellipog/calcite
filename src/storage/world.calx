@@ -88,8 +88,7 @@ impl WorldFolder {
             },
         }
         let lock_path = join(path, "session.lock")
-        let snowman: List<u8> = [226, 152, 131]
-        let lock = match try_lock(lock_path, snowman) {
+        let lock = match take_lock(lock_path) {
             ok(some(l)) => some(l),
             ok(none) => {
                 if not later {
@@ -136,8 +135,7 @@ impl WorldFolder {
             none => {},
         }
         let lock_path = join(self.path, "session.lock")
-        let snowman: List<u8> = [226, 152, 131]
-        match try_lock(lock_path, snowman) {
+        match take_lock(lock_path) {
             ok(some(l)) => self.lock = some(l),
             ok(none) => {
                 fail "net.minecraft.util.DirectoryLock$LockException: {absolute(lock_path)}: already locked (possibly by other Minecraft instance?)"
@@ -200,6 +198,14 @@ impl WorldFolder {
     }
 }
 
+// Takes the lock on the `session.lock` at `path` as `DirectoryLock.create` does, with `☃` written
+// at its start and synced. A file that holds it already is locked as it is, since a start waits for
+// what it writes to reach the disk, up to 9 ms on an NVMe one (CAL-1820).
+fn take_lock(path: String) -> FileLock? ! FsError {
+    let snowman: List<u8> = [226, 152, 131]
+    return try try_lock(path, if holds(path, snowman) { [] } else { snowman })
+}
+
 /// Writes `data` as the `level.dat` of the world whose folder is `path`, under `Data`, as
 /// `saveLevelData` does: to a new file in the folder, then moved over `level.dat` with
 /// `safe_replace`, the old one kept as `level.dat_old`. What goes wrong is logged, as vanilla
@@ -228,6 +234,45 @@ pub fn save_level_bytes_checked(path: String, bytes: own List<u8>, lines: mut Li
     if safe_replace(join(path, "level.dat"), temp.copy(), join(path, "level.dat_old"), false, mut lines) { return true }
     remove_quietly(temp)
     return false
+}
+
+/// The `level.dat` that a start writes before anything else of the world, where the saver writes it so
+/// that the start needn't wait for the disk (CAL-3152, D2670).
+pub struct FirstLevel {
+    world: String
+    data: Tag
+    done: Receiver<bool>
+    // Goes with it once it's written, which ends every wait on `done`.
+    writing: Sender<bool>
+    held: Receiver<bool>? = none
+}
+
+impl FirstLevel {
+    /// `data`, for the world whose folder is `world`.
+    pub fn new(world: own String, data: own Tag) -> FirstLevel {
+        let done = Receiver<bool>()
+        let writing = done.sender()
+        return FirstLevel { world: world, data: data, done: done, writing: writing }
+    }
+
+    /// What a `wait` on gives none once it's written, or couldn't be, or was let go of: nothing else of
+    /// the world is written till then.
+    pub fn written(self) -> Receiver<bool> { return self.done.share() }
+
+    /// For a test: it isn't written till what this gives is dropped.
+    pub fn hold_for_test(mut self) -> Sender<bool> {
+        let held = Receiver<bool>()
+        let release = held.sender()
+        self.held = some(held)
+        return release
+    }
+
+    /// Writes it as `save_level_in` does.
+    pub fn write(own self, lines: mut List<Entry>) {
+        var level = self
+        if let held = mut level.held { _ = held.wait() }
+        save_level_in(level.world, level.data, mut lines)
+    }
 }
 
 // The `Data` of a `level.dat`, as `getUnfixedDataTag` reads it, an empty compound if it isn't
