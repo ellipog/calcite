@@ -171,7 +171,7 @@ pub fn strike(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 
 一个操作由一个词和一个装有所需内容的 NBT 复合标签组成，没有特别说明的键都可以省略。其中，实体用它的句柄表示，类型为 long；`at` 和 `to` 是三个 double 的列表；`pos` 是三个 int 的数组；文本是组件的 NBT。
 
-操作会立即执行，排在本次调用先前为实体排队的更改之后，因此调用接下来读到的内容已包含结果。即使调用随后失败，操作也不会撤销，插件也不会收到相关事件。复合标签中带有 `after` 时，操作会在调用结束后执行，插件会收到事件。
+操作会立即执行，排在本次调用先前为实体排队的更改之后，因此调用接下来读到的内容已包含结果。即使调用随后失败，操作也不会撤销，插件也不会收到相关事件，只有它生成的实体会在调用结束后触发 `"entity_spawn"`。如果有其他插件处理 `"entity_damage"`，`hurt` 也会等到那时才执行，以便该插件阻止它。复合标签中带有 `after` 时，操作会在调用结束后执行，插件会收到事件。
 
 在事件的处理函数中，服务器正处于一个步骤中间，因此操作会在该步骤结束时执行，返回 `{later:1b}`。`"server_started"`、`"server_stopping"`、`"restart_handoff"` 和 `"player_join"` 是例外：操作在那里会立即执行。原生插件的操作总是等到调用结束后才执行。
 
@@ -181,7 +181,7 @@ pub fn strike(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 | --- | --- | --- |
 | `set` | 更改保存的数据。 | `patch`，要合并进去的复合标签；`remove`，先移除的键的列表，因此同时出现在两者中的键会被整个替换。对玩家只能更改物品、位置和能力以外游戏所保存的内容，例如 `Health`、`Fire`、`Air`、`Tags` 和 `data`。 |
 | `attribute` | 更改属性。 | `attribute`，以及以下之一：`base`，一个 double；`reset`；`add`，修饰符的 ID，附带 `amount` 和 `operation`；`remove`，修饰符的 ID。以 `keep` 0 添加的修饰符不会保存。 |
-| `hurt` | 造成伤害。返回 `hurt` 和 `dead`。 | `amount`；`type`，伤害类型；`by`，攻击者；`direct`，击中它的东西，例如箭；`at`，伤害来自哪里。`final` 是无论有何防护最终扣除的数值。 |
+| `hurt` | 造成伤害。返回 `hurt` 和 `dead`。 | `amount`；`type`，伤害类型；`by`，攻击者；`direct`，击中它的东西，例如箭；`at`，伤害来自哪里。`final` 是无论有何防护最终扣除的数值。带有 `told` 时，不会运行该插件自己的 `"entity_damage"` 处理程序。 |
 | `kill` | 杀死它。 | `type`。 |
 | `effect`、`remove_effect` | 施加或移除状态效果。返回 `changed`。 | `id`、以游戏刻为单位的 `duration`、`amplifier` 和 `flags`，与 `entity_add_effect` 相同。`remove_effect` 不带 `id` 时移除全部。 |
 | `ride` | 让它骑乘某物或下来。做不到时返回 `conflict`。 | `on`，不带则下来。 |

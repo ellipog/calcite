@@ -171,7 +171,7 @@ pub fn strike(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 
 En handling er et ord og en sammensatt NBT-tagg med det den trenger. Nøklene kan utelates der ikke noe annet står. En entitet i den er handlet som en long, `at` og `to` er lister med tre doubler, `pos` er en int-array med tre tall, og en tekst er NBT-en til en komponent.
 
-En handling utføres med en gang, etter det kallet allerede har lagt i kø for entiteter, så det neste kallet leser, har med resultatet. Den blir stående hvis kallet feiler senere, og pluginer får ingen hendelser om den. Med `after` i taggen utføres den når kallet er ferdig, og da får pluginer hendelser.
+En handling utføres med en gang, etter det kallet allerede har lagt i kø for entiteter, så det neste kallet leser, har med resultatet. Den blir stående hvis kallet feiler senere, og pluginer får ingen hendelser om den, bortsett fra at det den satte ut, utløser `"entity_spawn"` når kallet er ferdig. Håndterer en annen plugin `"entity_damage"`, venter `hurt` også til da, så den kan stoppe det. Med `after` i taggen utføres den når kallet er ferdig, og da får pluginer hendelser.
 
 I en håndterer for en hendelse er serveren midt i et steg. Der utføres en handling når steget er ferdig, og svaret er `{later:1b}`. `"server_started"`, `"server_stopping"`, `"restart_handoff"` og `"player_join"` er unntak: Der utføres handlinger med en gang. Handlingene til en native plugin venter alltid til kallet er ferdig.
 
@@ -181,7 +181,7 @@ Disse er for alle entiteter:
 | --- | --- | --- |
 | `set` | Endrer de lagrede dataene. | `patch`, en sammensatt tagg som flettes inn, og `remove`, en liste over nøkler som fjernes først, så en nøkkel i begge blir erstattet. For en spiller bare det spillet lagrer utenom items, steder og evner, for eksempel `Health`, `Fire`, `Air`, `Tags` og `data`. |
 | `attribute` | Endrer et attributt. | `attribute` og en av `base`, en double, `reset`, `add`, ID-en til en modifikator med `amount` og `operation`, eller `remove`, ID-en til en modifikator. En modifikator som legges til med `keep` 0, lagres ikke. |
-| `hurt` | Gir skade. Svarer med `hurt` og `dead`. | `amount`, `type`, en skadetype, `by`, angriperen, `direct`, det som traff, for eksempel en pil, og `at`, hvor det kom fra. `final` er det som trekkes fra til slutt, uansett beskyttelse. |
+| `hurt` | Gir skade. Svarer med `hurt` og `dead`. | `amount`, `type`, en skadetype, `by`, angriperen, `direct`, det som traff, for eksempel en pil, og `at`, hvor det kom fra. `final` er det som trekkes fra til slutt, uansett beskyttelse. Med `told` kjører ikke pluginens egne behandlere av `"entity_damage"`. |
 | `kill` | Dreper den. | `type`. |
 | `effect`, `remove_effect` | Gir en mob-effekt eller fjerner en. Svarer med `changed`. | `id`, `duration` i tick, `amplifier` og `flags`, som i `entity_add_effect`. `remove_effect` uten `id` fjerner alle. |
 | `ride` | Setter den på noe eller får den av. Gir `conflict` der det ikke går. | `on`, eller ingenting for å gå av. |
