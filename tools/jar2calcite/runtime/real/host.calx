@@ -8,11 +8,12 @@ import jrt.bag_host.{BagHost}
 import jrt.block_host.{BlockHost}
 import jrt.outside.{Abilities, Border, CommandRun, CommandSpec, EntityInfo, Experience, FileError, FileInfo, Granted, Held, Look, Place, PortCaller, PortState, RunsAs, SocketNews, SqlAsk, TitleTimes, Uuid, WorldDone, WorldInfo}
 import jrt.packet_host.{PacketHost}
+import jrt.packet_ids.{CLIENTBOUND_CLEAR_TITLES, CLIENTBOUND_SET_SUBTITLE_TEXT, CLIENTBOUND_SET_TITLES_ANIMATION, CLIENTBOUND_SET_TITLE_TEXT, CLIENTBOUND_SYSTEM_CHAT}
 import jrt.awaited_blocks.{Shown}
 import jrt.bodies.{Made, Unborn, Waiting, tag_uuid}
 import jrt.waits.{HttpAnswer, HttpAsk, HttpFailure, HttpHeader, HttpResult}
 import jrt.wire.{component_bytes}
-import std.bytes.{put_u32_le}
+import std.bytes.{put_i32_be, put_u32_le}
 import std.nbt.{Tag}
 
 // Everything outside the machine, on Calcite's plugin SDK. It has the same functions as the stand-in
@@ -35,6 +36,30 @@ pub const SOCKET_CALLBACK: u32 = 2
 // the plugin's memory, so one that goes past this is closed.
 const MOST_UNREAD: usize = 16777216
 const MOST_UNREAD_IN_ALL: usize = 67108864
+
+// How much for players' screens is kept until a call that may show it, in things and in bytes. A client can send
+// packets faster than that, and a plugin may have something to say to each.
+const MOST_KEPT: usize = 4096
+const MOST_KEPT_BYTES: usize = 4194304
+
+/// Something for players' screens that the server didn't take in the call the plugin asked for it in, such as one
+/// about a packet, which Java sends from any thread.
+pub enum ToShow {
+    Text(Uuid, String, bool)
+    Title(Uuid, String?, String?, TitleTimes)
+    NoTitle(Uuid, bool)
+    Sound(Uuid, String, String, (f64, f64, f64), f32, f32)
+    SoundIn(String, String, String, (f64, f64, f64), f32, f32)
+    Particles(String, Tag, (f64, f64, f64), (f64, f64, f64), i32, f32, bool, Uuid?)
+    Payload(Uuid, String, List<u8>)
+    Hud(String, Tag?)
+    HudFor(String, Uuid, bool)
+    OwnTime(Uuid, i32, i32)
+    OwnWeather(Uuid, i32)
+    Book(Uuid, Tag)
+    /// An act on the player that only their client hears of, with the entity it's about, and what does it.
+    Act(Uuid, String, Uuid?, Tag, fn(mut Host, Uuid, String, Uuid?, Tag))
+}
 
 // A port, and the connections that came to it which the plugin hasn't taken.
 struct OpenPort {
@@ -155,6 +180,10 @@ pub struct Host {
     owed: List<(Uuid, List<(String, bool)>)> = []
     /// Whether it's to answer for players' permissions, which couldn't be said in the call that began it.
     owes_answers: bool = false
+    /// What's for players' screens in the next call that may show it, each with whose it is, or none for something
+    /// that's for more than one, and how many bytes that is.
+    to_show: List<(Uuid?, ToShow)> = []
+    to_show_bytes: usize = 0
     /// The commands the server has of the plugin's, each with its handles.
     offered: List<(CommandSpec, List<u64>)> = []
     /// The console's commands it asked for, until they run.
@@ -525,15 +554,25 @@ impl Host {
     pub fn hud(mut self, key: String, spec: Tag?) {
         let had = self.huds.get(key)
         let to = spec else {
-            if let raw = had {
-                _ = abi.virtual_destroy(self.token, raw)
+            if self.shows_later(none) or (had != none and abi.virtual_destroy(self.token, had!) == STATUS_WRONG_SCOPE) {
+                self.show_later(none, ToShow.Hud(key.copy(), none), key.len())
+            } else {
                 _ = self.huds.remove(key)
             }
             return
         }
         if let raw = had {
-            let code = abi.virtual_update(self.token, raw, to_bytes(to))
+            let bytes = to_bytes(to)
+            let code = if self.shows_later(none) { STATUS_WRONG_SCOPE } else { abi.virtual_update(self.token, raw, bytes) }
+            if code == STATUS_WRONG_SCOPE {
+                self.show_later(none, ToShow.Hud(key.copy(), some(to.copy())), bytes.len())
+                return
+            }
             _ = self.did("changing what's shown", code)
+            return
+        }
+        if self.shows_later(none) {
+            self.show_later(none, ToShow.Hud(key.copy(), some(to.copy())), to_bytes(to).len())
             return
         }
         let kind = match key[..key.find(" ") ?? key.len()] {
@@ -543,7 +582,12 @@ impl Host {
             _ => VIRTUAL_KIND_SCOREBOARD,
         }
         var raw: u64 = 0
-        let code = abi.virtual_create(self.token, kind, to_bytes(to), mut raw)
+        let bytes = to_bytes(to)
+        let code = abi.virtual_create(self.token, kind, bytes, mut raw)
+        if code == STATUS_WRONG_SCOPE {
+            self.show_later(none, ToShow.Hud(key.copy(), some(to.copy())), bytes.len())
+            return
+        }
         if self.did("something to show", code) {
             self.huds.insert(key.copy(), raw)
         }
@@ -551,9 +595,18 @@ impl Host {
 
     /// Shows a player one of those, or hides it from them.
     pub fn hud_show(mut self, key: String, who: Uuid, on: bool) {
-        let raw = self.huds.get(key) else return
         let p = self.here(who) else return
+        // It may be one that's still to be made.
+        if self.shows_later(some(who)) {
+            self.show_later(some(who), ToShow.HudFor(key.copy(), who, on), key.len())
+            return
+        }
+        let raw = self.huds.get(key) else return
         let code = if on { abi.virtual_show(self.token, raw, p.raw) } else { abi.virtual_hide(self.token, raw, p.raw) }
+        if code == STATUS_WRONG_SCOPE {
+            self.show_later(some(who), ToShow.HudFor(key.copy(), who, on), key.len())
+            return
+        }
         _ = self.did("showing something", code)
     }
 
@@ -566,7 +619,11 @@ impl Host {
     /// Sends a player's client a message on a channel, if it has it.
     pub fn send_payload(mut self, who: Uuid, channel: String, bytes: List<u8>) {
         let p = self.here(who) else return
-        let code = abi.player_send_payload(self.token, p.raw, channel, bytes)
+        let code = if self.shows_later(some(who)) { STATUS_WRONG_SCOPE } else { abi.player_send_payload(self.token, p.raw, channel, bytes) }
+        if code == STATUS_WRONG_SCOPE {
+            self.show_later(some(who), ToShow.Payload(who, channel.copy(), bytes.copy()), channel.len() + bytes.len())
+            return
+        }
         _ = self.did("a message on {channel}", code)
     }
 
@@ -1497,10 +1554,90 @@ impl Host {
 
     // What a player sees.
 
-    pub fn send(mut self, who: Uuid, json: String) {
+    // Whether what's for this player, or for more than one, has to wait behind something that does.
+    pub fn shows_later(self, who: Uuid?) -> bool {
+        return self.to_show.any(|t| who == none or t.0 == none or t.0 == who)
+    }
+
+    pub fn show_later(mut self, who: Uuid?, what: ToShow, bytes: usize) {
+        if self.to_show.len() >= MOST_KEPT or self.to_show_bytes + bytes > MOST_KEPT_BYTES {
+            if not self.refused.contains("to_show") {
+                self.refused.insert(String("to_show"))
+                _ = abi.log(self.token, LOG_LEVEL_WARN, "The plugin has more to show players while their packets go by than is kept until the next tick, so some of it is left out")
+            }
+            return
+        }
+        self.to_show.push((who, what))
+        self.to_show_bytes += bytes
+    }
+
+    /// Shows what an earlier call couldn't, in the order it was asked for. What this one can't either stays.
+    pub fn show_rest(mut self) {
+        if self.to_show.is_empty() {
+            return
+        }
+        let all = self.to_show.copy()
+        self.to_show.clear()
+        self.to_show_bytes = 0
+        for (_, what) in all {
+            match what {
+                Text(who, json, over) => self.tell(who, json, over),
+                Title(who, title, subtitle, times) => self.show_title(who, title, subtitle, some(times)),
+                NoTitle(who, reset) => self.clear_title(who, reset),
+                Sound(who, sound, category, at, volume, pitch) => self.play_sound(who, sound, category, at, volume, pitch),
+                SoundIn(world, sound, category, at, volume, pitch) => self.world_sound(world, sound, category, at, volume, pitch),
+                Particles(world, particle, at, spread, count, speed, force, who) => self.show_particle(world, particle, at, spread, count, speed, force, who),
+                Payload(who, channel, bytes) => self.send_payload(who, channel, bytes),
+                Hud(key, spec) => self.hud(key, spec),
+                HudFor(key, who, on) => self.hud_show(key, who, on),
+                OwnTime(who, mode, ticks) => _ = self.own_time(who, mode, ticks),
+                OwnWeather(who, weather) => _ = self.own_weather(who, weather),
+                Book(who, book) => _ = self.open_book(who, book),
+                Act(who, act, other, with, does) => does(mut self, who, act, other, with),
+            }
+        }
+    }
+
+    // Sends it at once to the player whose packet the call is about, so a packet the plugin sends them next comes
+    // after it. False in any other call, and where something of theirs already waits.
+    fn sends_now(self, who: Uuid, all: List<(i32, List<u8>)>) -> bool {
+        let send = self.packets.sends_now else return false
+        if self.shows_later(some(who)) or not self.packets.is_of(who) {
+            return false
+        }
+        for (i, (id, body)) in all.enumerate() {
+            if not send(self.packets, id, body) and i == 0 {
+                return false
+            }
+        }
+        return true
+    }
+
+    fn tell(mut self, who: Uuid, json: String, over: bool) {
         let p = self.here(who) else return
-        let code = abi.player_send(self.token, p.raw, component_bytes(json), false)
-        _ = self.did("a message", code)
+        var body = component_bytes(json)
+        let size = body.len()
+        if self.packets.is_of(who) {
+            // Somebody who has the chat hidden still gets the line over the hotbar.
+            if not over and self.client_option(who, "chat_visibility").as_str() == some("hidden") {
+                return
+            }
+            body.push(if over { 1 } else { 0 })
+            if self.sends_now(who, [(CLIENTBOUND_SYSTEM_CHAT, body)]) {
+                return
+            }
+            _ = body.pop()
+        }
+        let code = if self.shows_later(some(who)) { STATUS_WRONG_SCOPE } else { abi.player_send(self.token, p.raw, body, over) }
+        if code == STATUS_WRONG_SCOPE {
+            self.show_later(some(who), ToShow.Text(who, json.copy(), over), size)
+            return
+        }
+        _ = self.did(if over { "an action bar" } else { "a message" }, code)
+    }
+
+    pub fn send(mut self, who: Uuid, json: String) {
+        self.tell(who, json, false)
     }
 
     /// Tells whoever gave the command that's running. A command block and RCON hear nothing after their command.
@@ -1514,9 +1651,7 @@ impl Host {
     }
 
     pub fn action_bar(mut self, who: Uuid, json: String) {
-        let p = self.here(who) else return
-        let code = abi.player_send(self.token, p.raw, component_bytes(json), true)
-        _ = self.did("an action bar", code)
+        self.tell(who, json, true)
     }
 
     pub fn show_title(mut self, who: Uuid, title: String?, subtitle: String?, times: TitleTimes?) {
@@ -1528,7 +1663,24 @@ impl Host {
         self.titles.insert(key, t)
         let first = if let s = title { component_bytes(s) } else { [] }
         let second = if let s = subtitle { component_bytes(s) } else { [] }
-        let code = abi.player_send_title(self.token, p.raw, first, second, t.fade_in.max(0), t.stay.max(0), t.fade_out.max(0))
+        var all: List<(i32, List<u8>)> = []
+        if self.packets.is_of(who) {
+            var times_body: List<u8> = []
+            for n in [t.fade_in, t.stay, t.fade_out] {
+                put_i32_be(mut times_body, n.max(0))
+            }
+            all.push((CLIENTBOUND_SET_TITLES_ANIMATION, times_body))
+            if not second.is_empty() { all.push((CLIENTBOUND_SET_SUBTITLE_TEXT, second.copy())) }
+            if not first.is_empty() { all.push((CLIENTBOUND_SET_TITLE_TEXT, first.copy())) }
+        }
+        if self.sends_now(who, all) {
+            return
+        }
+        let code = if self.shows_later(some(who)) { STATUS_WRONG_SCOPE } else { abi.player_send_title(self.token, p.raw, first, second, t.fade_in.max(0), t.stay.max(0), t.fade_out.max(0)) }
+        if code == STATUS_WRONG_SCOPE {
+            self.show_later(some(who), ToShow.Title(who, title.copy(), subtitle.copy(), t), first.len() + second.len())
+            return
+        }
         _ = self.did("a title", code)
     }
 
@@ -1537,13 +1689,57 @@ impl Host {
         if reset {
             _ = self.titles.remove((who.most, who.least))
         }
-        let code = abi.player_clear_title(self.token, p.raw, reset)
+        if self.sends_now(who, [(CLIENTBOUND_CLEAR_TITLES, [if reset { 1u8 } else { 0u8 }])]) {
+            return
+        }
+        let code = if self.shows_later(some(who)) { STATUS_WRONG_SCOPE } else { abi.player_clear_title(self.token, p.raw, reset) }
+        if code == STATUS_WRONG_SCOPE {
+            self.show_later(some(who), ToShow.NoTitle(who, reset), 1)
+            return
+        }
         _ = self.did("a title", code)
+    }
+
+    /// The time only this player sees, as `player_set_time` has it. False if they aren't here.
+    pub fn own_time(mut self, who: Uuid, mode: i32, ticks: i32) -> bool {
+        let p = self.here(who) else return false
+        let code = if self.shows_later(some(who)) { STATUS_WRONG_SCOPE } else { abi.player_set_time(self.token, p.raw, mode, ticks) }
+        if code == STATUS_WRONG_SCOPE {
+            self.show_later(some(who), ToShow.OwnTime(who, mode, ticks), 1)
+            return true
+        }
+        return self.did("a player's own time", code)
+    }
+
+    /// The same for the weather.
+    pub fn own_weather(mut self, who: Uuid, weather: i32) -> bool {
+        let p = self.here(who) else return false
+        let code = if self.shows_later(some(who)) { STATUS_WRONG_SCOPE } else { abi.player_set_weather(self.token, p.raw, weather) }
+        if code == STATUS_WRONG_SCOPE {
+            self.show_later(some(who), ToShow.OwnWeather(who, weather), 1)
+            return true
+        }
+        return self.did("a player's own weather", code)
+    }
+
+    pub fn open_book(mut self, who: Uuid, book: Tag) -> bool {
+        let p = self.here(who) else return false
+        let bytes = to_bytes(book)
+        let code = if self.shows_later(some(who)) { STATUS_WRONG_SCOPE } else { abi.player_open_book(self.token, p.raw, bytes) }
+        if code == STATUS_WRONG_SCOPE {
+            self.show_later(some(who), ToShow.Book(who, book.copy()), bytes.len())
+            return true
+        }
+        return self.did("a book", code)
     }
 
     pub fn play_sound(mut self, who: Uuid, sound: String, category: String, at: (f64, f64, f64), volume: f32, pitch: f32) {
         let p = self.here(who) else return
-        let code = abi.player_sound(self.token, p.raw, sound, category_number(category), Vec3 { x: at.0, y: at.1, z: at.2 }.encode(), volume.max(0.0), pitch.max(0.0))
+        let code = if self.shows_later(some(who)) { STATUS_WRONG_SCOPE } else { abi.player_sound(self.token, p.raw, sound, category_number(category), Vec3 { x: at.0, y: at.1, z: at.2 }.encode(), volume.max(0.0), pitch.max(0.0)) }
+        if code == STATUS_WRONG_SCOPE {
+            self.show_later(some(who), ToShow.Sound(who, sound.copy(), category.copy(), at, volume, pitch), sound.len())
+            return
+        }
         _ = self.did("a sound", code)
     }
 
@@ -1975,7 +2171,11 @@ impl Host {
 
     pub fn world_sound(mut self, id: String, sound: String, category: String, at: (f64, f64, f64), volume: f32, pitch: f32) {
         let w = self.world(id) else return
-        let code = abi.world_sound(self.token, w.raw, sound, category_number(category), Vec3 { x: at.0, y: at.1, z: at.2 }.encode(), volume.max(0.0), pitch.max(0.0))
+        let code = if self.shows_later(none) { STATUS_WRONG_SCOPE } else { abi.world_sound(self.token, w.raw, sound, category_number(category), Vec3 { x: at.0, y: at.1, z: at.2 }.encode(), volume.max(0.0), pitch.max(0.0)) }
+        if code == STATUS_WRONG_SCOPE {
+            self.show_later(none, ToShow.SoundIn(id.copy(), sound.copy(), category.copy(), at, volume, pitch), sound.len())
+            return
+        }
         _ = self.did("a sound", code)
     }
 
@@ -1988,7 +2188,12 @@ impl Host {
             let p = self.player(one) else return
             only = p.raw
         }
-        let code = abi.particle_show(self.token, w.raw, to_bytes(particle), Vec3 { x: at.0, y: at.1, z: at.2 }.encode(), Vec3 { x: spread.0, y: spread.1, z: spread.2 }.encode(), count.max(0), speed.max(0.0), if force { 1 } else { 0 }, only)
+        let bytes = to_bytes(particle)
+        let code = if self.shows_later(who) { STATUS_WRONG_SCOPE } else { abi.particle_show(self.token, w.raw, bytes, Vec3 { x: at.0, y: at.1, z: at.2 }.encode(), Vec3 { x: spread.0, y: spread.1, z: spread.2 }.encode(), count.max(0), speed.max(0.0), if force { 1 } else { 0 }, only) }
+        if code == STATUS_WRONG_SCOPE {
+            self.show_later(who, ToShow.Particles(id.copy(), particle.copy(), at, spread, count, speed, force, who), bytes.len())
+            return
+        }
         _ = self.did("particles", code)
     }
 
