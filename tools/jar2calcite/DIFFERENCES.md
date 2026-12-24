@@ -53,6 +53,13 @@ What a converted plugin gets that a running Paper 26.4.1 was recorded to do othe
 | A plugin that listens for `EntityDamageEvent` hears of a shulker's bullet that's hit. | It doesn't. | The server asking before one is hit, as it does for items and end crystals. |
 | `EntityCombustEvent` comes for boats, armor stands and small fireballs too. | It comes for mobs, players, items and orbs. | The server asking before it sets the others alight. |
 
+## Libraries that plugins load
+
+| On Paper | In a converted plugin | What the same would take |
+| --- | --- | --- |
+| CraftEngine downloads about 90 libraries as it runs, from a list in a file of its own, and makes classes with ASM and Byte Buddy. | The libraries aren't there and no class is made, so it doesn't enable. | Reading that file, and writing by hand in Calx what the classes it makes do. A converted plugin never makes code as it runs. |
+| InteractiveChat's add-on for DiscordSRV asks its author's site which libraries to download. | They aren't there, so what needs them fails. The converter asks no such site. | A list in the plugin's jar, or the jars themselves given with `--libraries`. |
+
 ## Databases
 
 | On Paper | In a converted plugin | What the same would take |
