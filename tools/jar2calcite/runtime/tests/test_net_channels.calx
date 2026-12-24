@@ -1,0 +1,410 @@
+// The channels of `java.nio` over the network, and Selectors, on the stand-in for a server: an event loop as Netty has one,
+// which takes in who comes, echoes what they say and connects itself, channels that wait, and what each call says where it
+// can't.
+import code.{start}
+import jrt.addresses.{new_socket}
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.buffers.{allocate, flip, position, remaining, take_bytes, wrap_bytes}
+import jrt.classes.{OBJECT_ARRAY, PACKAGE, SOCKET_ADDRESS, THREAD}
+import jrt.interfaces.{option}
+import jrt.iterators.{elements}
+import jrt.jobs.{IS_INTERRUPTED, current, run_due}
+import jrt.net_channels as channels
+import jrt.object.{box_bool, box_int, text_of}
+import jrt.outside.{SocketNews}
+import jrt.selectors
+import jrt.server_sockets as ports
+import jrt.sockets
+import jrt.threads.{thread_init_both, thread_run, thread_start}
+import jrt.vm.{MESSAGE, Vm}
+import std.memory.{Global}
+
+const READ: i32 = 1
+const WRITE: i32 = 4
+const CONNECT: i32 = 8
+const ACCEPT: i32 = 16
+
+fn main() {
+    without_waiting()
+    connecting()
+    what_it_says()
+    waiting()
+    a_loop()
+    println("net_channels: all passed")
+}
+
+fn t(vm: mut Vm, s: str) -> Ref {
+    return vm.new_text(String(s))
+}
+
+fn is(got: String, want: String, what: str) {
+    assert(got == want, "{what}\n got  {got}\n want {want}")
+}
+
+fn shown(vm: mut Vm, o: Ref) -> String {
+    return if o == NULL { String("null") } else { text_of(mut vm, o)! }
+}
+
+// The name of what was thrown, without its package.
+fn kind(vm: mut Vm, e: Thrown) -> String {
+    let caught = vm.caught(e)
+    let name = vm.class_name(vm.class_at(caught))
+    let message = vm.peek_r(caught, MESSAGE)
+    let short = name[(name.find_last(".") ?? 0) + 1..].copy()
+    return if message == NULL { short } else { "{short}: {vm.text(message)!}" }
+}
+
+fn address(vm: mut Vm, port: i32) -> Ref {
+    return new_socket(mut vm, "127.0.0.1", port)
+}
+
+fn read(vm: mut Vm, channel: Ref, room: i32) -> String {
+    let buffer = allocate(mut vm, room)!
+    let n = channels.read(mut vm, channel, buffer)!
+    if n < 0 {
+        return String("the end")
+    }
+    _ = flip(mut vm, buffer)!
+    return String.from_utf8(take_bytes(mut vm, buffer, 1000)!)!
+}
+
+fn bytes(vm: mut Vm, text: str) -> Ref {
+    return wrap_bytes(mut vm, String(text).to_bytes())
+}
+
+fn sent(vm: mut Vm, n: i64) -> String {
+    let i = usize.wrap(n) - 1
+    let got = String.from_utf8(vm.host.sockets[i].sent.copy())!
+    vm.host.sockets[i].sent.clear()
+    return got
+}
+
+// A selector asked again and again, without waiting.
+fn without_waiting() {
+    var vm = start()
+    let server = channels.open_server(mut vm)
+    let selector = selectors.open(mut vm)
+    is(shown(mut vm, server), "java.nio.channels.ServerSocketChannel[unbound]", "toString of a new one")
+    if let err(e) = selectors.register(mut vm, server, selector, ACCEPT) { is(kind(mut vm, e), "IllegalBlockingModeException", "one that waits") } else { panic("it waits") }
+    _ = channels.configure(mut vm, server, false)!
+    if let err(e) = channels.accept(mut vm, server) { is(kind(mut vm, e), "NotYetBoundException", "accept") } else { panic("not bound") }
+    if let err(e) = selectors.register(mut vm, server, selector, READ) { is(kind(mut vm, e), "IllegalArgumentException", "a server reads nothing") } else { panic("READ") }
+    let name = t(mut vm, "the server")
+    let key = selectors.register_with(mut vm, server, selector, ACCEPT, name)!
+    assert(selectors.select_now(mut vm, selector)! == 0, "it isn't bound")
+    let a1 = address(mut vm, 9000)
+    _ = channels.bind_server(mut vm, server, a1)!
+    let a2 = channels.local(mut vm, server)!
+    is(shown(mut vm, a2), "/127.0.0.1:9000", "getLocalAddress")
+    if let err(e) = channels.bind_server(mut vm, server, NULL) { is(kind(mut vm, e), "AlreadyBoundException", "bind twice") } else { panic("twice") }
+    assert(selectors.select_now(mut vm, selector)! == 0 and channels.accept(mut vm, server)! == NULL, "nobody is there")
+
+    let n = vm.host.come_to(1, [SocketNews.Came("hello".to_bytes())])
+    assert(selectors.select_now(mut vm, selector)! == 1 and selectors.is_acceptable(mut vm, key)! and selectors.ready_ops(mut vm, key)! == ACCEPT)
+    // It's among the selected keys already, so there's nothing new.
+    assert(selectors.select_now(mut vm, selector)! == 0)
+    let chosen = selectors.selected(mut vm, selector)!
+    assert(elements(mut vm, chosen)! == [key])
+    if let err(e) = (vm.hooks.add)(mut vm, chosen, key) { is(kind(mut vm, e), "UnsupportedOperationException", "adding one") } else { panic("added") }
+    assert((vm.hooks.remove)(mut vm, chosen, key)! == 1)
+    let one = channels.accept(mut vm, server)!
+    assert(channels.accept(mut vm, server)! == NULL and channels.is_blocking(vm, one)! and channels.is_connected(vm, one)!)
+    is(shown(mut vm, one), "java.nio.channels.SocketChannel[connected local=/127.0.0.1:9000 remote=/127.0.0.1:{50000 + n}]", "toString")
+    assert(sockets.channel(vm, channels.socket_of(vm, one)!)! == one and ports.channel(vm, channels.socket_of(vm, server)!)! == server)
+
+    // Reading what's there, nothing, and the end.
+    _ = channels.configure(mut vm, one, false)!
+    let its = selectors.register(mut vm, one, selector, READ | WRITE)!
+    assert(selectors.select_now(mut vm, selector)! == 1 and selectors.ready_ops(mut vm, its)! == READ | WRITE)
+    is(read(mut vm, one, 3), "hel", "three bytes")
+    is(read(mut vm, one, 30), "lo", "the rest")
+    is(read(mut vm, one, 30), "", "nothing more yet")
+    let a3 = allocate(mut vm, 0)!
+    assert(channels.read(mut vm, one, a3)! == 0, "no room")
+    _ = selectors.select_now(mut vm, selector)!
+    _ = selectors.set_interest(mut vm, its, READ)!
+    (vm.hooks.clear)(mut vm, chosen)!
+    assert(selectors.select_now(mut vm, selector)! == 0, "nothing to read")
+    assert(selectors.add_interest(mut vm, its, WRITE)! == READ and selectors.keep_interest(mut vm, its, ~READ)! == READ | WRITE and selectors.interest(mut vm, its)! == WRITE)
+    // A client that reads slowly.
+    vm.host.slow.insert(n)
+    let a4 = bytes(mut vm, "x")
+    assert(selectors.select_now(mut vm, selector)! == 0 and channels.write(mut vm, one, a4)! == 0, "no room for more")
+    vm.host.slow.clear()
+    let whole = bytes(mut vm, "good day")
+    assert(selectors.select_now(mut vm, selector)! == 1 and channels.write(mut vm, one, whole)! == 8 and remaining(vm, whole)! == 0 and position(vm, whole)! == 8)
+    is(sent(mut vm, n), "good day", "what was written")
+    let part_a = bytes(mut vm, "a")
+    let part_b = bytes(mut vm, "")
+    let part_c = bytes(mut vm, "bc")
+    let parts = vm.new_array_of(OBJECT_ARRAY, [part_a, part_b, part_c])
+    assert(channels.write_all(mut vm, one, parts)! == 3)
+    is(sent(mut vm, n), "abc", "several buffers")
+    // What comes after something was sent is there in the next tick.
+    vm.host.clock += 50
+    vm.host.sockets[usize.wrap(n) - 1].news.push(SocketNews.Came("1234567".to_bytes()))
+    let first = allocate(mut vm, 3)!
+    let second = allocate(mut vm, 10)!
+    let into = vm.new_array_of(OBJECT_ARRAY, [first, second])
+    assert(channels.read_all(mut vm, one, into)! == 7 and position(vm, first)! == 3 and position(vm, second)! == 4)
+    vm.host.sockets[usize.wrap(n) - 1].news.push(SocketNews.Ended("closed"))
+    _ = selectors.set_interest(mut vm, its, READ)!
+    (vm.hooks.clear)(mut vm, chosen)!
+    assert(selectors.select_now(mut vm, selector)! == 1, "the end can be read")
+    is(read(mut vm, one, 5), "the end", "the end")
+
+    // Closing and cancelling. A key goes at the next selection.
+    channels.close(mut vm, one)!
+    assert(not selectors.is_valid(vm, its)! and channels.is_registered(mut vm, one)! and not channels.is_open(vm, one)! and sockets.is_closed(vm, channels.socket_of(vm, one)!)!)
+    if let err(e) = selectors.ready_ops(mut vm, its) { is(kind(mut vm, e), "CancelledKeyException", "readyOps") } else { panic("it's closed") }
+    if let err(e) = channels.read(mut vm, one, first) { is(kind(mut vm, e), "ClosedChannelException", "read") } else { panic("it's closed") }
+    _ = selectors.select_now(mut vm, selector)!
+    let a5 = selectors.keys(mut vm, selector)!
+    assert(not channels.is_registered(mut vm, one)! and elements(mut vm, a5)! == [key])
+    selectors.cancel(mut vm, key)!
+    if let err(e) = selectors.register(mut vm, server, selector, ACCEPT) { is(kind(mut vm, e), "CancelledKeyException", "register") } else { panic("it's cancelled") }
+    _ = selectors.select_now(mut vm, selector)!
+    assert(selectors.key_for(mut vm, server, selector)! == NULL)
+    let again = selectors.register(mut vm, server, selector, ACCEPT)!
+    assert(again != key and selectors.attachment(vm, again)! == NULL and selectors.attachment(vm, key)! == name and selectors.selector_of(vm, again)! == selector)
+    if let err(e) = channels.configure(mut vm, server, true) { is(kind(mut vm, e), "IllegalBlockingModeException", "configureBlocking") } else { panic("it's registered") }
+    selectors.close(mut vm, selector)!
+    assert(not selectors.is_valid(vm, again)! and not selectors.is_open(vm, selector)! and not channels.is_registered(mut vm, server)!)
+    if let err(e) = selectors.select_now(mut vm, selector) { is(kind(mut vm, e), "ClosedSelectorException", "selectNow") } else { panic("it's closed") }
+    // The ServerSocket closes its channel.
+    let a6 = channels.socket_of(vm, server)!
+    ports.close(mut vm, a6)!
+    assert(not channels.is_open(vm, server)! and vm.host.ports[0].closed)
+    is(shown(mut vm, server), "java.nio.channels.ServerSocketChannel[closed]", "toString once it's closed")
+}
+
+fn connecting() {
+    var vm = start()
+    vm.host.peers.insert("127.0.0.1:7000", [("", ""), ("ping", "pong")])
+    let selector = selectors.open(mut vm)
+    let one = channels.open_socket(mut vm)
+    is(shown(mut vm, one), "java.nio.channels.SocketChannel[unconnected]", "a new one")
+    let a1 = bytes(mut vm, "x")
+    if let err(e) = channels.write(mut vm, one, a1) { is(kind(mut vm, e), "NotYetConnectedException", "write") } else { panic("nobody there") }
+    if let err(e) = channels.finish_connect(mut vm, one) { is(kind(mut vm, e), "NoConnectionPendingException", "finishConnect") } else { panic("nothing began") }
+    _ = channels.configure(mut vm, one, false)!
+    let a2 = address(mut vm, 7000)
+    assert(not channels.connect(mut vm, one, a2)! and channels.is_connecting(vm, one)! and not channels.is_connected(vm, one)!)
+    is(shown(mut vm, one), "java.nio.channels.SocketChannel[connection-pending]", "one that connects")
+    let a3 = address(mut vm, 7000)
+    if let err(e) = channels.connect(mut vm, one, a3) { is(kind(mut vm, e), "ConnectionPendingException", "connect twice") } else { panic("twice") }
+    let key = selectors.register(mut vm, one, selector, CONNECT | READ)!
+    assert(not channels.finish_connect(mut vm, one)! and selectors.select_now(mut vm, selector)! == 0)
+    vm.host.clock += 50
+    assert(selectors.select_now(mut vm, selector)! == 1 and selectors.is_connectable(mut vm, key)! and not selectors.is_readable(mut vm, key)!)
+    assert(channels.finish_connect(mut vm, one)! and channels.finish_connect(mut vm, one)! and channels.is_connected(vm, one)! and not channels.is_connecting(vm, one)!)
+    let a4 = channels.remote(mut vm, one)!
+    is(shown(mut vm, a4), "/127.0.0.1:7000", "getRemoteAddress")
+    let a5 = address(mut vm, 7000)
+    if let err(e) = channels.connect(mut vm, one, a5) { is(kind(mut vm, e), "AlreadyConnectedException", "connect again") } else { panic("again") }
+    let a6 = bytes(mut vm, "ping")
+    assert(channels.write(mut vm, one, a6)! == 4)
+    vm.host.clock += 50
+    is(read(mut vm, one, 10), "pong", "an answer")
+    _ = channels.shut_output(mut vm, one)!
+    let a7 = bytes(mut vm, "x")
+    if let err(e) = channels.write(mut vm, one, a7) { is(kind(mut vm, e), "ClosedChannelException", "write after shutdownOutput") } else { panic("shut") }
+
+    // Nobody there: the selector says so, and finishConnect why.
+    let two = channels.open_socket(mut vm)
+    _ = channels.configure(mut vm, two, false)!
+    let a8 = address(mut vm, 7001)
+    _ = channels.connect(mut vm, two, a8)!
+    let its = selectors.register(mut vm, two, selector, CONNECT)!
+    vm.host.clock += 50
+    _ = selectors.select_now(mut vm, selector)!
+    assert(selectors.is_connectable(mut vm, its)!)
+    if let err(e) = channels.finish_connect(mut vm, two) { is(kind(mut vm, e), "ConnectException: Connection refused", "nobody there") } else { panic("nobody there") }
+    assert(not channels.is_open(vm, two)! and not selectors.is_valid(vm, its)!)
+
+    // In the mode that waits, on the server's own thread.
+    let a9 = address(mut vm, 7000)
+    let three = channels.open_to(mut vm, a9)!
+    assert(channels.is_connected(vm, three)!)
+    let a10 = bytes(mut vm, "ping")
+    assert(channels.write(mut vm, three, a10)! == 4)
+    is(read(mut vm, three, 10), "pong", "it waited for the answer")
+    let a11 = address(mut vm, 7001)
+    if let err(e) = channels.open_to(mut vm, a11) { is(kind(mut vm, e), "ConnectException: Connection refused", "nobody there") } else { panic("nobody there") }
+    let odd = vm.new_object(SOCKET_ADDRESS)
+    if let err(e) = channels.open_to(mut vm, odd) { is(kind(mut vm, e), "UnsupportedAddressTypeException", "another address") } else { panic("an address") }
+}
+
+fn what_it_says() {
+    var vm = start()
+    let provider = channels.provider(mut vm)
+    let one = channels.provide_socket(mut vm, provider)!
+    let server = channels.provide_server(mut vm, provider)!
+    let a1 = selectors.provide(mut vm, provider)!
+    assert(channels.provider_of(mut vm, one)! == provider and selectors.provider_of(mut vm, a1)! == provider)
+    assert(channels.socket_ops(one) == READ | WRITE | CONNECT and channels.server_ops(server) == ACCEPT)
+    let no_delay = option(mut vm, "TCP_NODELAY")
+    let room = option(mut vm, "SO_RCVBUF")
+    let reuse = option(mut vm, "SO_REUSEADDR")
+    let on = box_bool(mut vm, true)
+    _ = channels.set_option(mut vm, one, no_delay, on)!
+    let a2 = channels.get_option(mut vm, one, no_delay)!
+    is(shown(mut vm, a2), "true", "TCP_NODELAY")
+    let size = box_int(mut vm, 5000)
+    _ = channels.set_option(mut vm, server, room, size)!
+    let a3 = channels.get_option(mut vm, server, room)!
+    is(shown(mut vm, a3), "5000", "SO_RCVBUF")
+    let a4 = channels.get_option(mut vm, server, reuse)!
+    is(shown(mut vm, a4), "true", "SO_REUSEADDR")
+    if let err(e) = channels.set_option(mut vm, server, no_delay, on) { is(kind(mut vm, e), "UnsupportedOperationException: 'TCP_NODELAY' not supported", "a server's TCP_NODELAY") } else { panic("supported") }
+    // The sockets themselves have the same ones.
+    let inside = channels.socket_of(vm, server)!
+    let a5 = channels.get_port_option(mut vm, inside, room)!
+    is(shown(mut vm, a5), "5000", "SO_RCVBUF of the ServerSocket")
+    let a6 = box_int(mut vm, 6000)
+    assert(channels.set_port_option(mut vm, inside, room, a6)! == inside)
+    let a7 = channels.get_option(mut vm, server, room)!
+    is(shown(mut vm, a7), "6000", "SO_RCVBUF set there")
+    let a8 = channels.socket_of(vm, one)!
+    let a9 = channels.get_socket_option(mut vm, a8, no_delay)!
+    is(shown(mut vm, a9), "true", "TCP_NODELAY of the Socket")
+    let a10 = channels.port_options(mut vm, inside)!
+    assert(elements(mut vm, a10)!.len() == 3)
+    let a11 = channels.options(mut vm, one)!
+    let a12 = channels.options(mut vm, server)!
+    assert(elements(mut vm, a11)!.len() == 8 and elements(mut vm, a12)!.len() == 3)
+    let inet = channels.family(mut vm, "INET")
+    let unix = channels.family(mut vm, "UNIX")
+    _ = channels.open_server_in(mut vm, inet)!
+    if let err(e) = channels.open_socket_in(mut vm, unix) { is(kind(mut vm, e), "UnsupportedOperationException: Protocol family not supported", "UNIX") } else { panic("supported") }
+    vm.host.no_ports.insert("127.0.0.1:80", "Permission denied")
+    let a13 = address(mut vm, 80)
+    if let err(e) = channels.bind_server(mut vm, server, a13) { is(kind(mut vm, e), "BindException: Permission denied", "port 80") } else { panic("allowed") }
+    let selector = selectors.open(mut vm)
+    if let err(e) = selectors.select_for(mut vm, selector, -1) { is(kind(mut vm, e), "IllegalArgumentException: Negative timeout", "select(-1)") } else { panic("before now") }
+}
+
+// The server's own thread waits, as in Java, for as long as it may.
+fn waiting() {
+    var vm = start()
+    let selector = selectors.open(mut vm)
+    _ = selectors.wake(mut vm, selector)!
+    let from = vm.host.clock
+    assert(selectors.select(mut vm, selector)! == 0 and vm.host.clock == from, "it was woken before")
+    let server = channels.open_server(mut vm)
+    let a1 = address(mut vm, 9000)
+    _ = channels.bind_server(mut vm, server, a1)!
+    let began = vm.host.clock
+    vm.host.comes_later.push((began + 300, 1, [SocketNews.Came("late".to_bytes())]))
+    let one = channels.accept(mut vm, server)!
+    assert(one != NULL and vm.host.clock >= began + 300, "it waited for somebody")
+    is(read(mut vm, one, 10), "late", "and for what they say")
+    _ = channels.configure(mut vm, server, false)!
+    _ = selectors.register(mut vm, server, selector, ACCEPT)!
+    vm.host.held_most = 60000
+    let then = vm.host.clock
+    assert(selectors.select_for(mut vm, selector, 700)! == 0 and vm.host.clock - then == 700, "select(700) took {vm.host.clock - then} ms")
+}
+
+// One thread with a selector: a server that echoes.
+const SELECTOR_AT: usize = 0
+const SERVER_AT: usize = 1
+
+fn runs(vm: mut Vm, o: Ref) ! Thrown {
+    if vm.is_a(o, THREAD) {
+        try thread_run(mut vm, o)
+        return
+    }
+    let selector = vm.peek_r(o, SELECTOR_AT)
+    loop {
+        let n = try selectors.select(mut vm, selector)
+        if n == 0 {
+            tell("woken")
+            let me = current(mut vm)
+            if vm.peek_i(me, IS_INTERRUPTED) != 0 {
+                tell("interrupted")
+                return
+            }
+        }
+        let chosen = try selectors.selected(mut vm, selector)
+        for key in try elements(mut vm, chosen) {
+            _ = try (vm.hooks.remove)(mut vm, chosen, key)
+            if try selectors.is_acceptable(mut vm, key) {
+                let a1 = vm.peek_r(o, SERVER_AT)
+                let one = try channels.accept(mut vm, a1)
+                _ = try channels.configure(mut vm, one, false)
+                _ = try selectors.register(mut vm, one, selector, READ)
+                tell("accepted")
+            } else {
+                let channel = try selectors.channel_of(vm, key)
+                let buffer = try allocate(mut vm, 100)
+                let got = try channels.read(mut vm, channel, buffer)
+                tell("read {got}")
+                if got < 0 {
+                    try channels.close(mut vm, channel)
+                } else {
+                    _ = try flip(mut vm, buffer)
+                    _ = try channels.write(mut vm, channel, buffer)
+                }
+            }
+        }
+    }
+}
+
+fn tell(line: String) {
+    var told = unsafe { Global<List<String>>.take() }!
+    told.push(line.copy())
+    unsafe { Global.put(told) }
+}
+
+fn a_loop() {
+    var vm = start()
+    vm.classes[usize.wrap(PACKAGE)].refs = 2
+    vm.hooks.run = runs
+    vm.pausable.run = runs
+    unsafe { Global.put(List<String>()) }
+    let selector = selectors.open(mut vm)
+    let server = channels.open_server(mut vm)
+    _ = channels.configure(mut vm, server, false)!
+    let a1 = address(mut vm, 9000)
+    _ = channels.bind_server(mut vm, server, a1)!
+    _ = selectors.register(mut vm, server, selector, ACCEPT)!
+    let world = vm.new_object(PACKAGE)
+    vm.put_r(world, SELECTOR_AT, selector)
+    vm.put_r(world, SERVER_AT, server)
+    let thread = vm.new_object(THREAD)
+    let a2 = t(mut vm, "nio")
+    thread_init_both(mut vm, thread, world, a2)!
+    thread_start(mut vm, thread)!
+    vm.host.held_most = 0
+    for i in 0..60 {
+        if i == 5 or i == 6 {
+            _ = vm.host.come_to(1, [SocketNews.Came("hello {i}".to_bytes())])
+        }
+        if i == 20 {
+            vm.host.sockets[0].news.push(SocketNews.Came("again".to_bytes()))
+            vm.host.sockets[1].news.push(SocketNews.Ended("closed"))
+        }
+        if i == 40 {
+            _ = selectors.wake(mut vm, selector)!
+        }
+        if i == 50 {
+            vm.put_i(thread, IS_INTERRUPTED, 1)
+        }
+        vm.host.clock += 50
+        let now = vm.host.now_millis()
+        run_due(mut vm, now)
+        if i == 6 {
+            assert(vm.host.sockets[0].sent == "hello 5".to_bytes(), "the answer to the first comes in the same tick or the next")
+        }
+    }
+    is(sent(mut vm, 1), "hello 5again", "the first")
+    is(sent(mut vm, 2), "hello 6", "the second")
+    assert(vm.host.sockets[1].closed and not vm.host.sockets[0].closed)
+    let told = unsafe { Global<List<String>>.take() }!
+    var counts = Map<String, i32>()
+    for line in told {
+        counts.insert(line.copy(), (counts.get(line) ?? 0) + 1)
+    }
+    assert(counts.get("accepted") == some(2) and counts.get("read 7") == some(2) and counts.get("read 5") == some(1) and counts.get("read -1") == some(1) and counts.get("woken") == some(2) and counts.get("interrupted") == some(1), told.join(", "))
+}

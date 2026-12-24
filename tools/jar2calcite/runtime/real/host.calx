@@ -1,12 +1,12 @@
 module jrt.host
 
-import calcite.{ASYNC_WAIT_END_NOTHING, ASYNC_WAIT_END_RESULT, ASYNC_WAIT_END_TIME_UP, AbiError, AsyncOp, BlockPos, CAP_DATA_FOLDER, Connection, Entity, EntitySnapshot, ExperienceStatus, LOG_LEVEL_DEBUG, LOG_LEVEL_ERROR, LOG_LEVEL_INFO, LOG_LEVEL_WARN, Location, PERMISSION_DEFAULT_EVERYONE, PERMISSION_DEFAULT_NOBODY, PERMISSION_DEFAULT_NOT_OP, PERMISSION_DEFAULT_OP_LEVEL_1, Player, REGISTRY_BIOME, RegistryEntry, SOCKET_KIND_TCP, STATUS_BAD_HANDLE, STATUS_NOT_FOUND, STATUS_DENIED, STATUS_OK, STATUS_STALE_HANDLE, STATUS_UNSUPPORTED, STATUS_WRONG_PHASE, STATUS_WRONG_SCOPE, ServerCtx, VIRTUAL_KIND_BOSS_BAR, VIRTUAL_KIND_SCOREBOARD, VIRTUAL_KIND_TAB_LIST, VIRTUAL_KIND_WORLD_BORDER, Vec3, World, Abilities as ServerAbilities, Uuid as ServerUuid}
+import calcite.{ASYNC_WAIT_END_NOTHING, ASYNC_WAIT_END_RESULT, ASYNC_WAIT_END_TIME_UP, AbiError, AsyncOp, BlockPos, CAP_DATA_FOLDER, Connection, Entity, EntitySnapshot, ExperienceStatus, LOG_LEVEL_DEBUG, LOG_LEVEL_ERROR, LOG_LEVEL_INFO, LOG_LEVEL_WARN, Location, PERMISSION_DEFAULT_EVERYONE, PERMISSION_DEFAULT_NOBODY, PERMISSION_DEFAULT_NOT_OP, PERMISSION_DEFAULT_OP_LEVEL_1, Player, REGISTRY_BIOME, RegistryEntry, SOCKET_KIND_TCP, STATUS_BAD_HANDLE, STATUS_MISSING_CAPABILITY, STATUS_NOT_FOUND, STATUS_DENIED, STATUS_OK, STATUS_STALE_HANDLE, STATUS_UNSUPPORTED, STATUS_WRONG_PHASE, STATUS_WRONG_SCOPE, ServerCtx, VIRTUAL_KIND_BOSS_BAR, VIRTUAL_KIND_SCOREBOARD, VIRTUAL_KIND_TAB_LIST, VIRTUAL_KIND_WORLD_BORDER, Vec3, World, Abilities as ServerAbilities, Uuid as ServerUuid}
 import calcite.abi
 import calcite.kit.{IoResult, Request, arg_spec, command_spec, from_bytes, to_bytes}
 import jrt.access_lists.{OPERATORS, changed, whose}
 import jrt.bag_host.{BagHost}
 import jrt.block_host.{BlockHost}
-import jrt.outside.{Abilities, Border, CommandRun, CommandSpec, EntityInfo, Experience, FileError, FileInfo, Granted, Held, Look, Place, RunsAs, Shown, SocketNews, SqlAsk, TitleTimes, Uuid, WorldDone, WorldInfo}
+import jrt.outside.{Abilities, Border, CommandRun, CommandSpec, EntityInfo, Experience, FileError, FileInfo, Granted, Held, Look, Place, PortCaller, PortState, RunsAs, Shown, SocketNews, SqlAsk, TitleTimes, Uuid, WorldDone, WorldInfo}
 import jrt.packet_host.{PacketHost}
 import jrt.bodies.{Made, Unborn, Waiting, tag_uuid}
 import jrt.waits.{HttpAnswer, HttpAsk, HttpFailure, HttpHeader, HttpResult}
@@ -25,8 +25,20 @@ pub const CAREFUL: bool = false
 
 /// What the answer to a request comes back to.
 pub const HTTP_CALLBACK: u32 = 1
-/// What comes of a TCP connection.
+/// What comes of a TCP connection, or of a port and the connections that come to it.
 pub const SOCKET_CALLBACK: u32 = 2
+
+// How much one connection that came to a port may have sent that the plugin hasn't read, and how much all of them. Java
+// leaves it with the system, which has the other side wait, and the server can't yet. Whoever connects can't be let fill
+// the plugin's memory, so one that goes past this is closed.
+const MOST_UNREAD: usize = 16777216
+const MOST_UNREAD_IN_ALL: usize = 67108864
+
+// A port, and the connections that came to it which the plugin hasn't taken.
+struct OpenPort {
+    state: PortState
+    callers: List<PortCaller> = []
+}
 
 /// Every server has this one. A plugin that makes sure of it gets on, and one that writes there is refused.
 const LOGS_FOLDER: str = "logs"
@@ -97,8 +109,9 @@ pub struct Host {
     made: usize = 0
     clock: i64 = 0
     worlds: List<(u64, WorldInfo)> = []
-    /// Who has the plugin's own permissions.
+    /// Who has the plugin's own permissions, and which of them the server knows.
     nodes: Map<String, u32> = Map()
+    server_nodes: Set<String> = Set()
     going: List<Going> = []
     /// The virtual objects the library made, by its names for them, and how many calls there have been.
     huds: Map<String, u64> = Map()
@@ -118,6 +131,12 @@ pub struct Host {
     never_started: i64 = 0
     /// What has come of each connection since the plugin last asked.
     sockets: Map<i64, List<SocketNews>> = Map()
+    ports: Map<i64, OpenPort> = Map()
+    // The connections that came to a port, each with how much of what it sent is still in `sockets`.
+    unread: Map<i64, usize> = Map()
+    // What the plugin sent on those that the server has no room for yet, and which of them the plugin has closed.
+    unsent: Map<i64, List<u8>> = Map()
+    parting: Set<i64> = Set()
     /// How long each player's titles last, once the plugin has said.
     titles: Map<(i64, i64), TitleTimes> = Map()
     /// What the server has refused, so it's only said once.
@@ -271,6 +290,10 @@ impl Host {
     /// Takes what came of a connection.
     pub fn take_news(mut self, op: u64) {
         let number = i64.wrap(op)
+        if self.ports.contains(number) {
+            self.take_port_news(op)
+            return
+        }
         if not self.sockets.contains(number) {
             return
         }
@@ -281,8 +304,61 @@ impl Host {
             },
             err(e) => SocketNews.Ended(String(e.name())),
         }
+        var size = 0usize
+        if let Came(bytes) = news {
+            size = bytes.len()
+        }
+        if let waits = mut self.unread.find(number) {
+            waits += size
+            size = waits
+        } else {
+            size = 0
+        }
+        if size > 0 {
+            var in_all = 0usize
+            for n in self.unread.values() {
+                in_all += n
+            }
+            if size > MOST_UNREAD or in_all > MOST_UNREAD_IN_ALL {
+                self.log("WARN", "Closed a connection to one of the plugin's ports, as it had sent {size} bytes that the plugin hadn't read")
+                if let err(_) = self.ctx().async_cancel(AsyncOp { raw: op }) {}
+                _ = self.unread.remove(number)
+                self.sockets.insert(number, [SocketNews.Ended("closed")])
+                return
+            }
+        }
         if let all = mut self.sockets.find(number) {
             all.push(news)
+        }
+    }
+
+    // What came of a port: that it's open, or why not, or a connection.
+    fn take_port_news(mut self, op: u64) {
+        var why = String()
+        var opened: i32 = -1
+        match self.ctx().async_result(AsyncOp { raw: op }) {
+            ok(bytes) => match IoResult.read(bytes) {
+                ok(r) => if not r.ok {
+                    why = r.error
+                } else if let c = r.connection {
+                    self.sockets.insert(i64.wrap(c.raw), [])
+                    self.unread.insert(i64.wrap(c.raw), 0)
+                    if let p = mut self.ports.find(i64.wrap(op)) {
+                        p.callers.push(PortCaller { number: i64.wrap(c.raw), address: r.address, port: r.port })
+                        p.state.waiting = p.callers.len()
+                    }
+                } else {
+                    opened = r.port
+                },
+                err(e) => why = e,
+            },
+            err(e) => why = String(e.name()),
+        }
+        if let p = mut self.ports.find(i64.wrap(op)) {
+            if opened >= 0 {
+                p.state.port = opened
+            }
+            p.state.why.push_str(why)
         }
     }
 
@@ -779,7 +855,7 @@ impl Host {
         // `server_now_millis` stands still in a tick.
         self.clock += i64(w.waited_ms)
         if w.op != 0 {
-            if self.sockets.contains(i64.wrap(w.op)) {
+            if self.sockets.contains(i64.wrap(w.op)) or self.ports.contains(i64.wrap(w.op)) {
                 self.take_news(w.op)
             } else {
                 self.take_answer(w.op)
@@ -811,20 +887,127 @@ impl Host {
         let news = mut self.sockets.find(number) else return []
         let all = news.copy()
         news.clear()
+        if let waits = mut self.unread.find(number) {
+            waits = 0
+        }
         return all
     }
 
-    pub fn socket_send(self, number: i64, bytes: List<u8>) -> bool {
+    pub fn socket_send(mut self, number: i64, bytes: List<u8>) -> bool {
         if number < 0 {
             return false
         }
-        return if let ok = self.ctx().async_send(AsyncOp { raw: u64.wrap(number) }, bytes) { true } else { false }
+        if let waits = mut self.unsent.find(number) {
+            waits.extend(bytes)
+            return true
+        }
+        match self.ctx().async_send(AsyncOp { raw: u64.wrap(number) }, bytes) {
+            ok => return true,
+            err(e) => {
+                if e.code != STATUS_DENIED or not self.unread.contains(number) {
+                    return false
+                }
+                self.unsent.insert(number, bytes.copy())
+                return true
+            },
+        }
+    }
+
+    pub fn socket_room(mut self, number: i64) -> bool {
+        if number <= 0 or not self.unread.contains(number) {
+            return true
+        }
+        self.send_on()
+        if self.unsent.contains(number) {
+            return false
+        }
+        if let err(e) = self.ctx().async_send(AsyncOp { raw: u64.wrap(number) }, []) {
+            return e.code != STATUS_DENIED
+        }
+        return true
+    }
+
+    /// Sends what the server had no room for, as far as it has now. Each tick does.
+    pub fn send_on(mut self) {
+        if self.unsent.is_empty() {
+            return
+        }
+        var gone = List<i64>()
+        for (number, _) in self.unsent {
+            gone.push(number)
+        }
+        for number in gone {
+            let waits = self.unsent.remove(number) else continue
+            let op = AsyncOp { raw: u64.wrap(number) }
+            var at = 0usize
+            var is_over = false
+            while at < waits.len() {
+                let end = waits.len().min(at + 1048576)
+                if let err(e) = self.ctx().async_send(op, waits[at..end].copy()) {
+                    is_over = e.code != STATUS_DENIED
+                    break
+                }
+                at = end
+            }
+            if at < waits.len() and not is_over {
+                self.unsent.insert(number, waits[at..].copy())
+            } else if self.parting.contains(number) {
+                self.parting.remove(number)
+                if let err(_) = self.ctx().async_cancel(op) {}
+            }
+        }
     }
 
     pub fn socket_close(mut self, number: i64) {
         _ = self.sockets.remove(number)
+        _ = self.unread.remove(number)
+        if self.unsent.contains(number) {
+            self.parting.insert(number)
+            return
+        }
         if number > 0 {
             // The server has closed one that's over already.
+            if let err(_) = self.ctx().async_cancel(AsyncOp { raw: u64.wrap(number) }) {}
+        }
+    }
+
+    pub fn port_open(mut self, address: String) -> i64 {
+        match self.ctx().async_tcp_listen(address, SOCKET_CALLBACK) {
+            ok(op) => {
+                self.ports.insert(i64.wrap(op.raw), OpenPort { state: PortState {} })
+                return i64.wrap(op.raw)
+            },
+            err(e) => {
+                // The operator doesn't allow it, and the server's log says so.
+                let why = if e.code == STATUS_DENIED or e.code == STATUS_MISSING_CAPABILITY { String("Permission denied") } else { "the server refused the port: {e.name()}" }
+                self.never_started -= 1
+                self.ports.insert(self.never_started, OpenPort { state: PortState { why: why } })
+                return self.never_started
+            },
+        }
+    }
+
+    pub fn port_state(self, number: i64) -> PortState {
+        let p = self.ports.find(number) else return PortState {}
+        return p.state.copy()
+    }
+
+    pub fn port_take(mut self, number: i64) -> PortCaller? {
+        let p = mut self.ports.find(number) else return none
+        if p.callers.is_empty() {
+            return none
+        }
+        let first = p.callers.remove(0)
+        p.state.waiting = p.callers.len()
+        return some(first)
+    }
+
+    pub fn port_close(mut self, number: i64) {
+        let p = self.ports.remove(number) else return
+        for c in p.callers {
+            self.socket_close(c.number)
+        }
+        if number > 0 {
             if let err(_) = self.ctx().async_cancel(AsyncOp { raw: u64.wrap(number) }) {}
         }
     }
@@ -1020,8 +1203,8 @@ impl Host {
         self.nodes.insert(node.copy(), default)
         // The server takes them only as a plugin loads, and only those with a plain name. It hears of
         // the others each time they're asked about.
-        if self.loading {
-            _ = abi.permission_register(self.token, node, default)
+        if self.loading and abi.permission_register(self.token, node, default) >= 0 {
+            self.server_nodes.insert(node.copy())
         }
     }
 
@@ -1041,7 +1224,7 @@ impl Host {
         var m = LinkedMap<String, Tag>()
         for (name, has) in nodes {
             // One the server can't have is the plugin's own business.
-            if name.to_bytes().all(|b| (b >= b'a' and b <= b'z') or (b >= b'0' and b <= b'9') or b == b'_' or b == b'-' or b == b'.') and not name.is_empty() and name.len() <= 128 and not name.starts_with(".") and not name.ends_with(".") and not name.contains("..") {
+            if can_be_node(name) {
                 m.insert(name.copy(), Tag.Byte(if has { 1 } else { 0 }))
             }
         }
@@ -1386,6 +1569,21 @@ impl Host {
         return if code == STATUS_NOT_FOUND or code == STATUS_UNSUPPORTED { false } else { self.did("a change to a world", code) }
     }
 
+    /// What a search in a world finds, as `world_act`'s acts that only look have it, or `none` for nothing.
+    pub fn seek(mut self, id: String, what: str, how: Tag) -> Tag? {
+        let w = self.world(id) else return none
+        match self.ctx().world_act(w, String(what), to_bytes(how)) {
+            ok(bytes) => {
+                let ok(t) = from_bytes(bytes) else return none
+                return if t == Tag.End { none } else { some(t) }
+            },
+            err(why) => {
+                _ = self.did("a search in a world", why.code)
+                return none
+            },
+        }
+    }
+
     /// Gives a world a difficulty of its own, or says whether players can fight or mobs spawn there.
     pub fn set_world(mut self, id: String, what: str, to: i32) {
         let w = self.world(id) else return
@@ -1534,7 +1732,11 @@ impl Host {
         var needed = String()
         if not spec.permission.is_empty() and not spec.permission.contains(";") {
             let node = spec.permission.to_lower_root()
-            if self.nodes.contains(node) or abi.permission_register(self.token, node, PERMISSION_DEFAULT_OP_LEVEL_1) >= 0 {
+            // The server gives one it hasn't heard of to operators of level 4, and hears of none once a plugin
+            // has loaded, which is before `onEnable`. So it can't know of one of those everyone has.
+            let default = self.nodes.get(node) ?? PERMISSION_DEFAULT_OP_LEVEL_1
+            let open = default == PERMISSION_DEFAULT_EVERYONE or default == PERMISSION_DEFAULT_NOT_OP
+            if can_be_node(node) and (self.server_nodes.contains(node) or not open) {
                 needed = node
             }
         }
@@ -1556,10 +1758,6 @@ impl Host {
             let args: List<Tag> = [arg_spec("args", "greedy_string", LinkedMap<String, Tag>(), true)]
             var handle: u64 = 0
             var made = self.register(command_spec([name.copy()], args, 0, needed, "global", replace: true, namespace: owner, blocks: true), mut handle)
-            if made < 0 and not needed.is_empty() {
-                // A permission whose name Calcite can't take.
-                made = self.register(command_spec([name.copy()], args, 0, "", "global", replace: true, namespace: owner, blocks: true), mut handle)
-            }
             if made < 0 and not owner.is_empty() {
                 // A name before it that isn't the plugin's own, which only its own ID can stand in for.
                 made = self.register(command_spec([name.copy()], args, 0, needed, "global", replace: true, blocks: true), mut handle)
@@ -1718,6 +1916,12 @@ fn came_to(said: LinkedMap<String, Tag>) -> CommandRun {
     let is_known = if let k = said.find("known") { k.as_int() == some(1) } else { false }
     let fault = if let f = said.find("fault") { f.as_str() } else { none }
     return CommandRun { known: is_known, fault: fault }
+}
+
+// Whether the server can have a permission of that name.
+fn can_be_node(name: String) -> bool {
+    let fine = name.to_bytes().all(|b| (b >= b'a' and b <= b'z') or (b >= b'0' and b <= b'9') or b == b'_' or b == b'-' or b == b'.')
+    return fine and not name.is_empty() and name.len() <= 128 and not name.starts_with(".") and not name.ends_with(".") and not name.contains("..")
 }
 
 pub fn ours(id: ServerUuid) -> Uuid {

@@ -158,7 +158,7 @@ import chat.component.{Component}
 import world.recipes.{Recipes}
 import world.end_portal.{PortalMatch, exit_portal_match}
 import world.combat.{LADDER_FALL, OTHER_CLIMBABLE_FALL, SCAFFOLDING_FALL, TWISTING_VINES_FALL, VINES_FALL, WEEPING_VINES_FALL}
-import world.living.{COMBAT_KNOCKBACK, CombatAsks, CombatCalls, HEARS_KNOCKBACK, HitLeft, Knock, LivingFacts, Reductions, Victim, Wake, Warding, random_teleport_spot}
+import world.living.{COMBAT_KNOCKBACK, CombatAsks, CombatCalls, HEARS_KNOCKBACK, HitLeft, Knock, LivingFacts, Reductions, Victim, Wake, Warding, held_totem, random_teleport_spot}
 import math.mth.{floor as mth_floor}
 import world.explosion.{Calculator, Explosion, Rays, seen_percent, trace_rays}
 import world.movement.{MovementStates, Mover}
@@ -4387,6 +4387,9 @@ pub struct Level {
     /// runs with its entities in their places among the others, `resume_block_entities`, as do
     /// those rung since (CAL-394, CAL-1157).
     pub ringing_bells: OpenHashSet<i64> = OpenHashSet<i64>()
+    /// How far those are, by their places as `ringing_bells` has them: what `EntityList.bell_ticks`
+    /// says after each of their ticks, for the plugins that ask (CAL-2839).
+    pub bell_ticks: Map<i64, u32> = Map<i64, u32>()
     // The spawners whose block entities ticked, in their order, for the server to tick with the
     // level's entities, `BaseSpawner.serverTick` (CAL-408).
     spawners_ticked: List<(i32, i32, i32)> = List<(i32, i32, i32)>()
@@ -4631,7 +4634,7 @@ pub struct Level {
     pub item_moves: bool = false
     pub item_pickups: bool = false
     /// What else they're asked of blocks at work, `ask_bit`'s.
-    pub work_asks: u32 = 0
+    pub work_asks: u64 = 0
     // Whether plugins had their say of what's written now, or are having it, and the place they let
     // change before it's written, with the kind of cause it changes by.
     had_say: bool = false
@@ -6708,13 +6711,13 @@ impl Level {
     }
 
     /// What plugins are asked of blocks at work from now on, `ask_bit`'s.
-    pub fn set_work_asks(mut self, works: u32) {
+    pub fn set_work_asks(mut self, works: u64) {
         self.work_asks = works
         self.follow_causes()
     }
 
     fn follow_causes(mut self) {
-        self.causing = self.changes.on or self.guards != none or (self.work_asks & CAUSED_ASKS) != 0u32
+        self.causing = self.changes.on or self.guards != none or (self.work_asks & CAUSED_ASKS) != 0u64
     }
 
     // What plugins leave of the block at `x`, `y`, `z` becoming `state` by what the level is doing
@@ -9686,7 +9689,19 @@ impl Level {
         let Env { facts: f, .. } = shared.value
         let y = self.height_at(MOTION_BLOCKING, 0, 0) ?? (self.min_section * 16)
         match f.named_block("dragon_egg") {
-            ok(egg) => _ = self.set_block_limited(0, y, 0, f.default_state(egg), 3, UPDATE_LIMIT),
+            ok(egg) => {
+                var state = f.default_state(egg)
+                if self.asks_now(WorkAsk.EggForm) {
+                    // Plugins may have none, or something else there (CAL-2839).
+                    var fields = JavaHashMap<String, Tag>()
+                    fields.insert(String("was"), Tag.Int(i32.wrap(self.state_here(0, y, 0) ?? f.ids.air_state)))
+                    fields.insert(String("state"), Tag.Int(i32.wrap(state)))
+                    let said = self.asked_aside(WorkAsk.EggForm, 0, y, 0, fields)
+                    if said.cancelled { return }
+                    state = self.known_state(said.int("state", i32.wrap(state)), state)
+                }
+                _ = self.set_block_limited(0, y, 0, state, 3, UPDATE_LIMIT)
+            },
             err(thrown) => self.unimplemented(thrown.message),
         }
     }
@@ -16854,7 +16869,9 @@ impl Level {
         let k = BlockPos { x: x, y: y, z: z }.pack()
         if let o = self.container_openers.get(k) { return u32.wrap(o.count.max(0).min(0xFFFF)) | (if o.held { 0x10000 } else { 0 }) }
         if let c = self.conduits.get(k) { return if c.active { 1 } else { 0 } }
-        return 0
+        // One rung since the bells last ticked shakes from the start.
+        if self.bells_hit.contains((x, y, z)) { return 1 | ((self.bell_ticks.get(k) ?? 0) & 0xFFFF0000) }
+        return self.bell_ticks.get(k) ?? 0
     }
 
     /// Whether the level has drops waiting to be spawned (CAL-1421).
@@ -22164,6 +22181,7 @@ impl Level {
         if kind == "minecraft:bell" {
             self.bells_gone.push((pos.pack(), self.bells_hit.len()))
             self.ringing_bells.remove(pos.pack())
+            _ = self.bell_ticks.remove(pos.pack())
         }
         if kind == "minecraft:beacon" {
             self.play_sound_at(f64(pos.x) + 0.5, f64(pos.y) + 0.5, f64(pos.z) + 0.5, String("block.beacon.deactivate"), 1.0f32, 1.0f32)
@@ -24594,6 +24612,63 @@ impl Level {
         }
         g.problems.clear()
         self.generator = some(g)
+        return found
+    }
+
+    /// The nearest of the structures `names`, by their IDs, out to `radius` sectors from the block x,
+    /// y, z, vanilla's way, for a plugin (CAL-2839): with `skip` only one no map has led to, which
+    /// it's then taken for.
+    pub fn seek_structure(mut self, names: List<String>, x: i32, y: i32, z: i32, radius: i32, skip: bool, lines: mut List<Entry>) -> Nearest {
+        let reach = if skip { Reach.Unclaimed(radius, self.referenced_starts()) } else { Reach.Sectors(radius) }
+        let found = self.locate(Wanted.Many(names.copy()), x, y, z, reach, mut lines)
+        self.note_structure_reads(found.reads)
+        if skip {
+            if let (cx, cz) = found.chunk { self.claim_start(cx, cz, found.structure.copy()) }
+        }
+        return found
+    }
+
+    /// Makes a map about px, pz with the ground's outlines drawn, as an explorer map has them, in the
+    /// maps the level's lent, and gives its ID; none where it's lent none, or there's no ID for it.
+    pub fn preview_map(mut self, px: i32, pz: i32, zoom: i32, lines: mut List<Entry>) -> i32? {
+        let held = self.map_loan.take() else return none
+        var loan = held
+        var data = MapData.fresh(f64(px), f64(pz), zoom, true, true, loan.dimension.copy())
+        // Only snapshot the loan if this roll actually allocates a map.
+        if self.staging_maps() and self.maps_before_roll == none {
+            self.maps_before_roll = some(loan.copy())
+        }
+        let id = loan.next_id(u64.wrap(BlockPos { x: px, y: 0, z: pz }.pack())) else {
+            self.map_loan = some(loan)
+            return none
+        }
+        let step = 1 << data.scale
+        let sx = data.center_x / step - 64
+        let sz = data.center_z / step - 64
+        let sea = self.sea_level()
+        var quarts = List<(i32, i32, i32)>()
+        for row in 0..128 {
+            for column in 0..128 {
+                quarts.push(corner(self.zoom_seed, (sx + column) * step, sea, (sz + row) * step))
+            }
+        }
+        var watery = List<bool>()
+        for b in self.noise_biomes_at(quarts, mut lines) {
+            watery.push(loan.watery.contains(b))
+        }
+        data.draw_preview(watery)
+        data.dirty = true
+        loan.maps.set(id, data)
+        self.map_loan = some(loan)
+        return some(id)
+    }
+
+    /// The points of interest of the types `wanted` holds within `radius` of `center`, `getInRange`,
+    /// read where they aren't yet, for a plugin (CAL-2839).
+    pub fn pois_in_range(mut self, wanted: List<bool>, center: BlockPos, radius: i32, occupancy: Occupancy) -> List<PoiRecord> {
+        var pois = self.lend_pois()
+        let found = pois.in_range(wanted, center, radius, occupancy)
+        self.give_back_pois(pois)
         return found
     }
 
@@ -28779,8 +28854,11 @@ impl Level {
         for (k, id) in gone { self.hold_for_plugin(unpacked(k), id, false) }
     }
 
-    /// Whether the chunk at `pos`, which isn't loaded, is saved and finished (CAL-2839).
+    /// Whether the chunk at `pos`, which isn't loaded, was full since the start or is saved so
+    /// (CAL-2839). A flat world's chunk that nothing's been set in is never saved, as it's made
+    /// again.
     pub fn saved_full(mut self, pos: ChunkPos) -> bool {
+        if self.known_full.contains(pos.pack()) { return true }
         let jobs = mut self.jobs else return false
         return jobs.saved_full(pos)
     }
@@ -29582,6 +29660,7 @@ impl Level {
                     self.tell_full(k, now_full)
                 }
                 self.sync_loaded(k)
+                self.known_full.insert(k)
                 self.put_column_body(k, Body.Flat)
                 self.came(k, LightBody.Flat, [], [], false)
             },
@@ -33290,7 +33369,7 @@ impl Level {
 
     /// The structures `destination` is for, by their IDs: a tag's, its ID after `#`, or the one
     /// it names (CAL-449, drawn out of `claim_structure_at` for CAL-519).
-    fn structures_named(self, destination: String) -> List<String> {
+    pub fn structures_named(self, destination: String) -> List<String> {
         if destination.starts_with("#") {
             if let loot = self.loot.copy() {
                 return loot.value.structures_tagged(destination[1..].copy())
@@ -34261,6 +34340,12 @@ impl Warding for Level {
         let calls = self.plugin_combat else return some(amount)
         return calls.heal(unsafe { u64(addr_of(self).addr()) }, mob, victim, amount, reason)
     }
+
+    // What plugins' `mob_totem` leaves of what saves a mob from dying, as `ask_hurt` (CAL-2835).
+    fn ask_totem(self, mob: u64, victim: Victim, totem: (usize, Tag)?) -> (usize?, Tag)? {
+        let calls = self.plugin_combat else return held_totem(totem)
+        return calls.totem(unsafe { u64(addr_of(self).addr()) }, mob, victim, totem)
+    }
 }
 
 impl Rain for Level {
@@ -34539,16 +34624,10 @@ impl DropLevel for Level {
             self.explored_lines(lines)
             return some(Explored { found: false })
         }
-        let held = self.map_loan.take() else return none
-        var loan = held
-        var data = MapData.fresh(f64(px), f64(pz), ask.zoom, true, true, loan.dimension.copy())
-        // Only snapshot the loan if this roll actually allocates a map.
-        if self.staging_maps() and self.maps_before_roll == none {
-            self.maps_before_roll = some(loan.copy())
-        }
-        let id = loan.next_id(u64.wrap(BlockPos { x: px, y: 0, z: pz }.pack())) else {
-            self.explored_lines(lines)
-            self.map_loan = some(loan)
+        if self.map_loan == none { return none }
+        let made = self.preview_map(px, pz, ask.zoom, mut lines)
+        self.explored_lines(lines)
+        let id = made else {
             if let s = mut self.mined_stage {
                 s.unsupported = true
             } else {
@@ -34556,25 +34635,6 @@ impl DropLevel for Level {
             }
             return some(Explored { found: false })
         }
-        let step = 1 << data.scale
-        let sx = data.center_x / step - 64
-        let sz = data.center_z / step - 64
-        let sea = self.sea_level()
-        var quarts = List<(i32, i32, i32)>()
-        for row in 0..128 {
-            for column in 0..128 {
-                quarts.push(corner(self.zoom_seed, (sx + column) * step, sea, (sz + row) * step))
-            }
-        }
-        var watery = List<bool>()
-        for b in self.noise_biomes_at(quarts, mut lines) {
-            watery.push(loan.watery.contains(b))
-        }
-        self.explored_lines(lines)
-        data.draw_preview(watery)
-        data.dirty = true
-        loan.maps.set(id, data)
-        self.map_loan = some(loan)
         return some(Explored { found: true, map: id, x: px, z: pz })
     }
 
@@ -37749,7 +37809,7 @@ impl BlockLevel for Level {
     }
 
     fn asks_work(self, what: WorkAsk) -> bool {
-        return self.work_asks != 0u32 and (self.work_asks & ask_bit(what)) != 0u32
+        return self.work_asks != 0u64 and (self.work_asks & ask_bit(what)) != 0u64
     }
 
     fn ask_work(mut self, what: WorkAsk, x: i32, y: i32, z: i32, fields: own JavaHashMap<String, Tag>) -> WorkSaid {
@@ -38853,7 +38913,7 @@ impl Level {
         if not in_valid_across(x, z) or (self.causing and self.write_refused(x, y, z)) {
             return false
         }
-        if (self.work_asks & BLOCK_ASKS) != 0u32 {
+        if (self.work_asks & BLOCK_ASKS) != 0u64 {
             if not self.had_say or self.forms_after(x, y, z) {
                 let now = self.asked_write(x, y, z, state) else return false
                 // What follows from it, as its neighbours change, isn't asked of again, but for what

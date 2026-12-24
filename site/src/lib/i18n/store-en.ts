@@ -501,6 +501,7 @@ export const STORE_EN: StoreDict = {
 		whole_world: 'Reaches every player, block and entity from any call',
 		data_folder: 'Reads and writes one folder in plugins, such as its old Java folder',
 		hold_tick: 'Can hold the server up for up to 5 seconds at a time',
+		tcp_listen: 'Opens network ports of its own, for a web page or other programs to connect to',
 	},
 	targets: {
 		'linux-x64': 'Linux x64',

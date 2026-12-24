@@ -2,13 +2,13 @@ module jrt.sockets
 
 import jrt.addresses.{any_address, ip_text, name_of, socket_address, socket_to, to_string as address_text}
 import jrt.base.{NULL, Ref, Thrown}
-import jrt.classes.{CONNECT_EXCEPTION, ILLEGAL_ARGUMENT_EXCEPTION, INET_SOCKET_ADDRESS, IOEXCEPTION, SOCKET, SOCKET_EXCEPTION, SOCKET_FACTORY_IMPL, SOCKET_INPUT, SOCKET_OUTPUT, SOCKET_TIMEOUT_EXCEPTION, UNKNOWN_HOST_EXCEPTION}
+import jrt.classes.{CONNECT_EXCEPTION, ILLEGAL_ARGUMENT_EXCEPTION, INET_SOCKET_ADDRESS, IOEXCEPTION, SOCKET, SOCKET_EXCEPTION, SOCKET_FACTORY_IMPL, PORT_OUTPUT, SOCKET_INPUT, SOCKET_OUTPUT, SOCKET_TIMEOUT_EXCEPTION, UNKNOWN_HOST_EXCEPTION}
 import jrt.data.{Data}
-import jrt.jobs.{NEVER, pause, until}
+import jrt.jobs.{NEVER, is_server_thread, pause, until}
 import jrt.live.{check_range, count as left_in, feed, store, take}
 
 import jrt.vm.{Vm, Want}
-import jrt.waits.{CONNECT_FRAME, CREATE_FRAME}
+import jrt.waits.{ANSWER_FRAME, CONNECT_FRAME, CREATE_FRAME}
 
 // `java.net.Socket`, over the server's own TCP connections. The server tells what came of one between two ticks, so
 // connecting and reading wait for a later tick on a thread. On the server's own they hold it up, as in Java.
@@ -44,6 +44,8 @@ const THROUGH_PROXY: i32 = 1024
 // Its stream.
 const OWNER: usize = 0
 const WHY: usize = 1
+const LOCAL: usize = 2
+const CHANNEL: usize = 3
 const AT: usize = 0
 
 /// What the server takes of a write at once.
@@ -91,6 +93,85 @@ pub fn init(vm: mut Vm, this: Ref) {
     let output = vm.new_object(SOCKET_OUTPUT)
     vm.put_r(output, OWNER, this)
     vm.put_r(this, OUTPUT, output)
+}
+
+/// Makes `this` the connection `number` that came to a port, `from` one InetSocketAddress `at` another.
+pub fn joins(vm: mut Vm, this: Ref, number: i64, from: Ref, at: Ref) {
+    if vm.peek_r(this, INPUT) == NULL {
+        init(mut vm, this)
+    }
+    vm.put_l(this, NUMBER, number)
+    vm.put_r(this, REMOTE, from)
+    let input = vm.peek_r(this, INPUT)
+    vm.put_r(input, LOCAL, at)
+    let output = vm.new_object(PORT_OUTPUT)
+    vm.put_r(output, OWNER, this)
+    vm.put_r(this, OUTPUT, output)
+    put(mut vm, this, IS_CONNECTED | IS_BOUND, true)
+}
+
+// Whoever connects to a port may read slowly, and what's written for them can't all be kept in memory. So a write to one
+// waits, as Java's does, until most of what was written before has gone.
+
+/// Whether a wait can hand its turn to others, so that the server needn't stand still for it.
+pub fn can_wait(vm: mut Vm) -> bool {
+    return vm.waits.pins == 0 and not is_server_thread(mut vm)
+}
+
+fn has_room(vm: mut Vm, _on: Ref, number: i64) -> bool {
+    vm.touch()
+    return vm.host.socket_room(number)
+}
+
+/// Waits until the other side of the connection `number` has taken most of what it was sent. Where that would hold up more
+/// than the thread, it doesn't, and what's written is kept until there's room.
+//~ pausable
+pub fn make_room(vm: mut Vm, number: i64) ! Thrown {
+    if not vm.goes_on() and (vm.host.socket_room(number) or not can_wait(mut vm)) {
+        return
+    }
+    let ends = until(mut vm, NEVER)
+    _ = try pause(mut vm, Want { what: "sending on a socket", check: has_room, n: number, until: ends, breaks: false })
+}
+
+fn number_behind(vm: Vm, output: Ref) -> i64 ! Thrown {
+    return vm.peek_l(try vm.get_r(output, OWNER), NUMBER)
+}
+
+//@ calcite/PortOutput.write(I)V
+//~ pausable
+pub fn port_write(vm: mut Vm, this: Ref, b: i32) ! Thrown {
+    let number = try number_behind(vm, this)
+    try make_room(mut vm, number)
+    try write(mut vm, this, b)
+}
+
+//@ calcite/PortOutput.write([B)V
+//~ pausable
+pub fn port_write_all(vm: mut Vm, this: Ref, from: Ref) ! Thrown {
+    let n = try vm.array_length(from)
+    try port_write_part(mut vm, this, from, 0, n)
+}
+
+//@ calcite/PortOutput.write([BII)V
+//~ pausable
+pub fn port_write_part(vm: mut Vm, this: Ref, from: Ref, off: i32, len: i32) ! Thrown {
+    var at = off
+    if let f = vm.back_to(ANSWER_FRAME) {
+        at = i32.wrap(f.prims[0])
+    } else {
+        let size = try vm.array_length(from)
+        try check_range(mut vm, off, len, size)
+    }
+    let number = try number_behind(vm, this)
+    while at < off + len {
+        if let err(e) = make_room(mut vm, number) {
+            fail vm.leave(e, ANSWER_FRAME, [], [i64(at)])
+        }
+        let part = (off + len - at).min(MOST)
+        try write_part(mut vm, this, from, at, part)
+        at += part
+    }
 }
 
 //@ java/net/Socket.<init>(Ljava/net/Proxy;)V
@@ -182,27 +263,9 @@ pub fn connect_within(vm: mut Vm, this: Ref, address: Ref, millis: i32) ! Thrown
         if millis < 0 {
             fail wrong(mut vm, String("connect: timeout can't be negative"))
         }
-        try open(mut vm, this)
-        if has(vm, this, IS_CONNECTED) {
-            fail trouble(mut vm, "already connected")
-        }
-        if not vm.is_a(address, INET_SOCKET_ADDRESS) {
-            fail wrong(mut vm, String("Unsupported address type"))
-        }
-        let port = vm.peek_i(address, 0)
-        let to = try server_name(mut vm, address)
-        if has(vm, this, THROUGH_PROXY) {
-            fail vm.raise(IOEXCEPTION, "Calcite can't connect to {to}:{port} through a proxy")
-        }
-
-        let given = vm.host.socket_open(if to.contains(":") { "[{to}]:{port}" } else { "{to}:{port}" })
-        vm.put_l(this, NUMBER, given)
-        vm.put_r(this, REMOTE, address)
-        put(mut vm, this, IS_BOUND, true)
-        put(mut vm, this, IS_OVER, false)
+        try dial(mut vm, this, address)
     }
     let input = vm.peek_r(this, INPUT)
-    let number = vm.peek_l(this, NUMBER)
     let ends = until(mut vm, if millis == 0 { NEVER } else { i64(millis) * 1000000 })
     var is_there = false
     match pause(mut vm, Want { what: "connecting", check: is_open, on: input, until: ends, outside: true, breaks: false }) {
@@ -212,19 +275,61 @@ pub fn connect_within(vm: mut Vm, this: Ref, address: Ref, millis: i32) ! Thrown
     if has(vm, this, IS_CONNECTED) and not has(vm, this, IS_CLOSED) {
         return
     }
+    if is_there or has(vm, this, IS_CLOSED) {
+        try dialled(mut vm, this)
+    }
+    let number = vm.peek_l(this, NUMBER)
     vm.host.socket_close(number)
+    put(mut vm, this, IS_CLOSED, true)
+    if ends == NEVER {
+        let to = try server_name(mut vm, address)
+        fail too_long(mut vm, "a connection to {to}")
+    }
+    fail vm.raise(SOCKET_TIMEOUT_EXCEPTION, "Connect timed out")
+}
+
+/// Begins to connect to an InetSocketAddress, and doesn't wait for what comes of it.
+pub fn dial(vm: mut Vm, this: Ref, address: Ref) ! Thrown {
+    try open(mut vm, this)
+    if has(vm, this, IS_CONNECTED) {
+        fail trouble(mut vm, "already connected")
+    }
+    if not vm.is_a(address, INET_SOCKET_ADDRESS) {
+        fail wrong(mut vm, String("Unsupported address type"))
+    }
+    let port = vm.peek_i(address, 0)
+    let to = try server_name(mut vm, address)
+    if has(vm, this, THROUGH_PROXY) {
+        fail vm.raise(IOEXCEPTION, "Calcite can't connect to {to}:{port} through a proxy")
+    }
+
+    let given = vm.host.socket_open(if to.contains(":") { "[{to}]:{port}" } else { "{to}:{port}" })
+    vm.put_l(this, NUMBER, given)
+    vm.put_r(this, REMOTE, address)
+    put(mut vm, this, IS_BOUND, true)
+    put(mut vm, this, IS_OVER, false)
+}
+
+/// Whether something has come of that.
+pub fn is_settled(vm: mut Vm, this: Ref) -> bool {
+    let input = vm.peek_r(this, INPUT)
+    return is_open(mut vm, input, 0)
+}
+
+/// What came of it: nothing more to say if it's there. Otherwise the Socket is closed and this says why.
+pub fn dialled(vm: mut Vm, this: Ref) ! Thrown {
     let was_closed = has(vm, this, IS_CLOSED)
+    if has(vm, this, IS_CONNECTED) and not was_closed {
+        return
+    }
+    let number = vm.peek_l(this, NUMBER)
+    vm.host.socket_close(number)
     put(mut vm, this, IS_CLOSED, true)
     if was_closed {
         fail trouble(mut vm, "Closed by interrupt")
     }
-    if not is_there {
-        if ends == NEVER {
-            let to = try server_name(mut vm, address)
-            fail too_long(mut vm, "a connection to {to}")
-        }
-        fail vm.raise(SOCKET_TIMEOUT_EXCEPTION, "Connect timed out")
-    }
+    let input = vm.peek_r(this, INPUT)
+    let address = vm.peek_r(this, REMOTE)
     let why = try vm.text(vm.peek_r(input, WHY))
     if why.contains("resolve") {
         let to = try server_name(mut vm, address)
@@ -381,6 +486,67 @@ fn send(vm: mut Vm, this: Ref, bytes: List<u8>) ! Thrown {
     }
 }
 
+// For its SocketChannel, `jrt.net_channels`.
+
+/// What has come and isn't read, `most` bytes of it. None at the end.
+pub fn take_now(vm: mut Vm, this: Ref, most: i32) -> List<i8>? {
+    let input = vm.peek_r(this, INPUT)
+    if has_news(mut vm, input, 0) {
+        return if left_in(vm, input) > 0 { some(take(mut vm, input, AT, most)) } else { none }
+    }
+    return some([])
+}
+
+/// Whether a read would find something, or the end.
+pub fn is_readable(vm: mut Vm, this: Ref) -> bool {
+    let input = vm.peek_r(this, INPUT)
+    return has_news(mut vm, input, 0)
+}
+
+/// Whether the server takes more for it now.
+pub fn is_writable(vm: mut Vm, this: Ref) -> bool {
+    vm.touch()
+    let number = vm.peek_l(this, NUMBER)
+    return has(vm, this, IS_OVER | IS_CLOSED) or vm.host.socket_room(number)
+}
+
+/// Waits until something has come of a connection that's being made.
+//~ pausable
+pub fn await_connection(vm: mut Vm, this: Ref) ! Thrown {
+    let input = vm.peek_r(this, INPUT)
+    let ends = until(mut vm, NEVER)
+    if not try pause(mut vm, Want { what: "connecting", check: is_open, on: input, until: ends, outside: true, breaks: false }) {
+        fail too_long(mut vm, "a connection")
+    }
+}
+
+/// Waits until a read would find something, or the end.
+//~ pausable
+pub fn await_input(vm: mut Vm, this: Ref) ! Thrown {
+    let input = vm.peek_r(this, INPUT)
+    let ends = until(mut vm, NEVER)
+    if not try pause(mut vm, Want { what: "reading from a channel", check: has_news, on: input, until: ends, outside: true, breaks: false }) {
+        fail too_long(mut vm, "what a channel gets")
+    }
+}
+
+/// Sends bytes on it.
+pub fn send_now(vm: mut Vm, this: Ref, bytes: List<u8>) ! Thrown {
+    let output = vm.peek_r(this, OUTPUT)
+    try send(mut vm, output, bytes)
+}
+
+/// Its number at the host.
+pub fn number_of(vm: Vm, this: Ref) -> i64 {
+    return vm.peek_l(this, NUMBER)
+}
+
+/// Says which SocketChannel it's of.
+pub fn belongs_to(vm: mut Vm, this: Ref, to: Ref) {
+    let input = vm.peek_r(this, INPUT)
+    vm.put_r(input, CHANNEL, to)
+}
+
 // The Socket itself.
 
 //@ java/net/Socket.getInputStream()Ljava/io/InputStream;
@@ -484,17 +650,27 @@ pub fn remote_port(vm: Vm, this: Ref) -> i32 ! Thrown {
 }
 
 // The server doesn't say what it connects from, so these give what Java has for a Socket that's bound to nothing in
-// particular.
+// particular, but for a connection that came to a port.
+
+fn came_to(vm: Vm, this: Ref) -> Ref {
+    let input = vm.peek_r(this, INPUT)
+    return if input == NULL { NULL } else { vm.peek_r(input, LOCAL) }
+}
 
 //@ java/net/Socket.getLocalAddress()Ljava/net/InetAddress;
 pub fn local_address(vm: mut Vm, this: Ref) -> Ref ! Thrown {
     try vm.not_null(this)
-    return any_address(mut vm)
+    let here = came_to(vm, this)
+    return if here == NULL or has(vm, this, IS_CLOSED) { any_address(mut vm) } else { try socket_address(vm, here) }
 }
 
 //@ java/net/Socket.getLocalPort()I
 pub fn local_port(vm: Vm, this: Ref) -> i32 ! Thrown {
-    return if try is_bound(vm, this) { 0 } else { -1 }
+    if not try is_bound(vm, this) {
+        return -1
+    }
+    let here = came_to(vm, this)
+    return if here == NULL { 0 } else { vm.peek_i(here, 0) }
 }
 
 //@ java/net/Socket.getLocalSocketAddress()Ljava/net/SocketAddress;
@@ -502,8 +678,9 @@ pub fn local(vm: mut Vm, this: Ref) -> Ref ! Thrown {
     if not try is_bound(vm, this) {
         return NULL
     }
-    let any = any_address(mut vm)
-    return try socket_to(mut vm, any, 0)
+    let address = try local_address(mut vm, this)
+    let port = try local_port(vm, this)
+    return try socket_to(mut vm, address, port)
 }
 
 //@ java/net/Socket.setOption(Ljava/net/SocketOption;Ljava/lang/Object;)Ljava/net/Socket;
@@ -525,8 +702,8 @@ pub fn set_option(vm: mut Vm, this: Ref, option: Ref, value: Ref) -> Ref ! Throw
 
 //@ java/net/Socket.getChannel()Ljava/nio/channels/SocketChannel;
 pub fn channel(vm: Vm, this: Ref) -> Ref ! Thrown {
-    try vm.not_null(this)
-    return NULL
+    let input = try vm.get_r(this, INPUT)
+    return if input == NULL { NULL } else { vm.peek_r(input, CHANNEL) }
 }
 
 //@ java/net/Socket.toString()Ljava/lang/String;
@@ -538,7 +715,8 @@ pub fn to_string(vm: mut Vm, this: Ref) -> Ref ! Thrown {
     let address = try socket_address(vm, to)
     let shown = if address == NULL { "{try name_of(mut vm, to)}/<unresolved>" } else { try vm.text(try address_text(mut vm, address)) }
     let port = vm.peek_i(to, 0)
-    return vm.new_text("Socket[addr={shown},port={port},localport=0]")
+    let here = try local_port(vm, this)
+    return vm.new_text("Socket[addr={shown},port={port},localport={here}]")
 }
 
 // Its options. The server has its own for its connections, so they only come back as they were set.
