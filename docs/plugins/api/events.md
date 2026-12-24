@@ -3507,6 +3507,18 @@ A block is about to fall: sand, gravel, an anvil, scaffolding, a stalactite and 
 | `state` | `u32` | no | The runtime block-state ID that falls. |
 | `left` | `u32` | no | The runtime block-state ID it leaves behind, air or water. |
 
+## player_respawned
+
+A player has respawned and is where they go.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 239 | 1.25 | region | no | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player. |
+
 ## player_join_place
 
 Where a player who's joining comes into the game, before the chunks there are loaded. They aren't online yet, but their handle gives their name and UUID meanwhile. It isn't fired for a player a hot restart carried over.

@@ -85,7 +85,7 @@ import plugin.abi_v1.{EVENT_BLOCK_BREAK, EVENT_BLOCK_PHYSICS, EVENT_BREW, EVENT_
 import plugin.abi_v1.{EVENT_VIRTUAL_MENU, VIRTUAL_MENU_PHASE_OPENED, VIRTUAL_MENU_PHASE_CLICK, VIRTUAL_MENU_PHASE_CLOSED, VIRTUAL_MENU_PHASE_REJECTED}
 import plugin.abi_v1.{EVENT_PLAYER_BOXES_CHANGED}
 import plugin.abi_v1.{EVENT_BLOCK_PLACED, EVENT_BLOCK_PLACE, EVENT_CRAFT_ITEM, EVENT_INVENTORY_CLICK, EVENT_ITEM_DROP, EVENT_PLAYER_ATTACK_ENTITY, EVENT_PLAYER_CRAFTED, EVENT_PLAYER_EFFECT_REMOVED, EVENT_PLAYER_INTERACT_BLOCK, EVENT_PLAYER_INTERACT_ENTITY, EVENT_PLAYER_USE_ITEM}
-import plugin.abi_v1.{EVENT_PLAYER_ACTION, EVENT_PLAYER_CHANGE_WORLD, EVENT_PLAYER_EQUIPMENT_CHANGED, EVENT_PLAYER_OP_CHANGE, EVENT_PLAYER_RESPAWN}
+import plugin.abi_v1.{EVENT_PLAYER_ACTION, EVENT_PLAYER_CHANGE_WORLD, EVENT_PLAYER_EQUIPMENT_CHANGED, EVENT_PLAYER_OP_CHANGE, EVENT_PLAYER_RESPAWN, EVENT_PLAYER_RESPAWNED}
 import plugin.host.{BeforeClosing, LentLive, LiveAnswer, LiveCommand, LiveRun, NowAct, Staged}
 import plugin.abi_v1.{EVENT_WEATHER_CHANGE}
 import plugin.abi_v1.{EVENT_GAME_RULE_CHANGE, EVENT_WORLD_STATE_CHANGE, STATE_CAUSE_CLIENT, STATE_CAUSE_COMMAND, STATE_CAUSE_CYCLE, STATE_CAUSE_MANAGEMENT, STATE_CAUSE_PLUGIN, STATE_CAUSE_SLEEP, STATE_CAUSE_TEST, WORLD_FLAG_FIXED_TIME, WORLD_FLAG_HARDCORE, WORLD_FLAG_HAS_CLOCK, WORLD_FLAG_HAS_WEATHER, WORLD_FLAG_PVP, WORLD_FLAG_RAINING, WORLD_FLAG_SPAWNING, WORLD_FLAG_THUNDERING, WORLD_FLAG_TIME_RUNNING, WORLD_STATE_FIELD_DIFFICULTY, WORLD_STATE_FIELD_PVP, WORLD_STATE_FIELD_SPAWNING, WORLD_STATE_FIELD_TIME, WORLD_STATE_FIELD_TIME_RUNNING, WORLD_STATE_FIELD_WEATHER}
@@ -10627,6 +10627,9 @@ fn player_worn(con: Connection) -> Worn {
 
 // What a plugin may change of a player's data that's kept as they were saved with it (CAL-2835).
 const PLAYER_KEPT: [str; 7] = ["CustomName", "CustomNameVisible", "Glowing", "HasVisualFire", "Paper.FireOverride", "Tags", "data"]
+
+// What a player is saved with once a plugin wanted what it makes of them to outlast a respawn (CAL-2835).
+const LASTS: str = "Calcite.Lasts"
 
 // What the player `con`'s file had, for something that's kept in it to be changed, or what a file has for certain
 // where they have none yet.
@@ -51926,6 +51929,10 @@ impl Network {
         var con = self.take_conn(slot) else return
         var kept = kept_file(con)
         var is_kept = false
+        if int_or(m, "lasts", 0) != 0 and not kept.contains(LASTS) {
+            kept.insert(String(LASTS), Tag.Byte(1i8))
+            is_kept = true
+        }
         if m.contains("remove") {
             if let Tag.List(keys) = m["remove"] {
                 for key in keys {
@@ -181271,6 +181278,7 @@ impl Network {
             self.dimension_criteria(mut con, String("minecraft:the_end"), destination)
             let client = plugin_player(con)
             self.player_changed_world(mut con, from, client)
+            self.player_is_back(mut con, client)
             return
         }
         if self.world.settings.hardcore {
@@ -181278,6 +181286,24 @@ impl Network {
         }
         let client = plugin_player(con)
         self.player_changed_world(mut con, from, client)
+        self.player_is_back(mut con, client)
+    }
+
+    // Plugins' `player_respawned`, for who's in their level again (CAL-2835). The plugin that has them respawn in the
+    // middle of its call tells its own listeners.
+    fn player_is_back(mut self, con: mut Connection, client: u64) {
+        if self.called_back {
+            if not self.asked_apart(EVENT_PLAYER_RESPAWNED) { return }
+        } else if not self.plugins_listen(EVENT_PLAYER_RESPAWNED) {
+            return
+        }
+        let who = plugin_player(con)
+        let lent = self.lend_player(con)
+        if not lent { return }
+        var fields = JavaHashMap<String, Tag>()
+        fields.insert(String("player"), Tag.Long(i64.wrap(who)))
+        _ = self.slot_event_apart(con.conn.slot(), EVENT_PLAYER_RESPAWNED, fields, client: client)
+        self.take_lent(mut con, lent)
     }
 
     // What a player respawns at, as `player_respawn` says it (CAL-2835).
@@ -184703,6 +184729,7 @@ fn player_tag(player: Player, id: Uuid, dimension: own String, ridden: (f64, f64
     put_part(mut data, mut parts, "TicksFrozen")
     if let kept = player.data {
         if saved_unseen(kept) { data.insert(String(UNSEEN), Tag.Byte(0i8)) }
+        if kept.contains(LASTS) { data.insert(String(LASTS), Tag.Byte(1i8)) }
         if fire_hidden(kept) { data.insert(String(FIRE_SHOWS), Tag.Str(String("FALSE"))) }
         save_player_said(mut data, kept)
         put_flag(mut data, bool_or(kept, "HasVisualFire"), "HasVisualFire")
@@ -186301,10 +186328,28 @@ fn keep_said(next: mut Player, old: Player) {
     next.flying_falls = old.flying_falls
     next.view_limit = old.view_limit
     next.simulation_chosen = old.simulation_chosen
+    if old.pose_held {
+        next.pose_held = true
+        next.entity_data.set(POSE_ID, Value.Number(old.entity_data.number(POSE_ID)))
+    }
     let said = old.data else return
     var kept = if let had = next.data { had.copy() } else { JavaHashMap<String, Tag>() }
     for key in [MOST_AIR, FREEZE_LOCK, FIRE_SHOWS, UNSEEN] {
         if said.contains(key) { kept.insert(String(key), said[key].copy()) }
+    }
+    if said.contains(LASTS) {
+        kept.insert(String(LASTS), said[LASTS].copy())
+        for key in PLAYER_KEPT {
+            if said.contains(key) { kept.insert(String(key), said[key].copy()) }
+        }
+        next.entity_data.set(SILENT, Value.Bool(old.entity_data.flag(SILENT)))
+        next.entity_data.set(NO_GRAVITY, Value.Bool(old.entity_data.flag(NO_GRAVITY)))
+        next.invulnerable = old.invulnerable
+        next.portal_cooldown = old.portal_cooldown
+        next.abilities.walking_speed = old.abilities.walking_speed
+        next.abilities.flying_speed = old.abilities.flying_speed
+        // What shows them glowing goes by both.
+        next.effects.dirty = true
     }
     if not kept.is_empty() { next.data = some(kept) }
 }

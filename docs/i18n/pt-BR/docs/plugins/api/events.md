@@ -3507,6 +3507,18 @@ Um bloco está prestes a cair: areia, cascalho, uma bigorna, um andaime, uma est
 | `state` | `u32` | não | O ID de estado de bloco em execução que cai. |
 | `left` | `u32` | não | O ID de estado de bloco em execução que ele deixa, ar ou água. |
 
+## player_respawned
+
+Um jogador renasceu e está no lugar para onde foi.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 239 | 1.25 | region | não | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador. |
+
 ## player_join_place
 
 Onde um jogador que está entrando aparece no jogo, antes de os chunks de lá serem carregados. Ele ainda não está online, mas o identificador já dá o nome e o UUID dele. Não é disparado para um jogador mantido em uma reinicialização a quente.

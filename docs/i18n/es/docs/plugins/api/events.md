@@ -3507,6 +3507,18 @@ Un bloque está a punto de caer: arena, grava, un yunque, un andamio, una estala
 | `state` | `u32` | no | El ID de estado de bloque en ejecución que cae. |
 | `left` | `u32` | no | El ID de estado de bloque en ejecución que deja, aire o agua. |
 
+## player_respawned
+
+Un jugador ha reaparecido y está donde le corresponde.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 239 | 1.25 | region | no | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | El jugador. |
+
 ## player_join_place
 
 Dónde entra en el juego un jugador que se está conectando, antes de que se carguen los chunks de ese lugar. Todavía no está en línea, pero su identificador ya da su nombre y su UUID. No se dispara para un jugador que se conservó en un reinicio en caliente.
