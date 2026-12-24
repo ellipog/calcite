@@ -2695,7 +2695,7 @@ Water or lava that isn't fed any more is about to sink or dry up. Cancelling kee
 
 ## world_load
 
-A world was opened while the server runs. It fires once the call that opened it is over, also for the plugin that did.
+A world was opened while the server runs. It fires once the call that opened it is over, also for the plugin that did. For a world that's closed again by then, neither this nor `world_unload` fires.
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |

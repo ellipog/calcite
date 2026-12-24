@@ -2695,7 +2695,7 @@ As entidades de um chunk entraram no mundo, ou estão prestes a ser salvas e sai
 
 ## world_load
 
-Um mundo foi aberto enquanto o servidor funciona. O evento dispara quando a chamada que o abriu termina, também para o plugin que fez isso.
+Um mundo foi aberto enquanto o servidor funciona. O evento dispara quando a chamada que o abriu termina, também para o plugin que fez isso. Se o mundo já tiver sido fechado até lá, nem este evento nem `world_unload` dispara.
 
 | ID | Desde | Escopos | Cancelável | Recurso |
 | --- | --- | --- | --- | --- |

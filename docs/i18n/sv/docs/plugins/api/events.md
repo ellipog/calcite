@@ -2695,7 +2695,7 @@ Vatten eller lava som inte fylls på längre är på väg att sjunka eller torka
 
 ## world_load
 
-En värld öppnades medan servern kör. Händelsen utlöses när anropet som öppnade den är över, även för pluginen som gjorde det.
+En värld öppnades medan servern kör. Händelsen utlöses när anropet som öppnade den är över, även för pluginen som gjorde det. Är världen stängd igen vid det laget utlöses varken den här eller `world_unload`.
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |

@@ -2695,7 +2695,7 @@ Agua o lava que ya no recibe más está a punto de bajar o secarse. Cancelarlo l
 
 ## world_load
 
-Se abrió un mundo mientras el servidor funciona. Se dispara cuando termina la llamada que lo abrió, también para el plugin que lo hizo.
+Se abrió un mundo mientras el servidor funciona. Se dispara cuando termina la llamada que lo abrió, también para el plugin que lo hizo. Si para entonces el mundo ya se ha cerrado, no se dispara ni este evento ni `world_unload`.
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
