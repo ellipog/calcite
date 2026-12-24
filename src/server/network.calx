@@ -485,7 +485,7 @@ import world.environment.{BiomeEntry, Environment, creaking_active, cloud_alpha,
 import world.natural.{Natural, Mobs, spawn_creaking, MobMaker, MobSettings, SpawnCharges, SpawnChunk, SpawnPlace, SpawnPlayerIndex, SpawnRead, cats_spawn_in, SpawnState, spawn_box, spawn_box_free, spawner_mob_ok, spawner_rules, custom_spawn_ok, reinforce, summon_golem, summon_warden, spawn_for_chunk, spawn_for_chunk_span, spawn_patrol, spawn_phantoms, monster_spawn_rules, spawn_position_ok, spawn_for_generation, spawning_categories, spawns_in, category_mask, filter_categories_by_mask}
 import world.natural.{SpawnChooser, SpawnReadResult, max_per_chunk, spawn_for_chunk_with, spawn_for_chunk_span_with, spawning_categories_with_caps}
 import world.random_sequences.{SequenceRandom, saved_id as sequences_id}
-import world.command_storage.{CommandStorage, storage_id}
+import world.command_storage.{CommandStorage, StorageEdit, storage_id}
 import world.lodestone.{TrackerTick, lodestone_tick, with_component}
 import world.maps.{Carrier, DECORATION_TYPES, MapData, MapLoan, collect_map_ids, decoration_type, tracks as decoration_counts, decoration_name, filled_map, index_id, is_filled_map, map_id, map_of, next_map_id}
 import world.boss_bars.{BossBar, BossSent, Viewer as BarViewer, color_named, overlay_named, same_text, saved_id as boss_bars_id}
@@ -10701,6 +10701,9 @@ pub struct Network {
     // may run; and the result callbacks, commands, lists of sources and sums its entries name by
     // place, all let go once it's done.
     queue_running: bool = false
+    // The levels commands have run in since the levels' loot was last lent the world, where all
+    // they did was read or change command storage, `settle_lent`.
+    lend_owed: List<usize> = List<usize>()
     // Whether plugins' live instances are told between its commands what each did to their blocks,
     // `told_between` (CAL-2676).
     queue_tells: bool = false
@@ -126782,8 +126785,16 @@ impl Network {
     fn perform(mut self, source: Source, p: own Parsed, signed: List<(String, ChatMessage)>) -> i32 ! Failure {
         self.active_cmd_locale = self.source_locale(source)
         // What the loot its level rolls by itself reads of the world lent it as it is now, as the
-        // commands before may have changed it (CAL-678).
-        self.lend_loot(source.dim)
+        // commands before may have changed it (CAL-678); but a `data` of command storage alone,
+        // which rolls none, leaves it to be lent before what may, as lending copies the namespace.
+        let alone = match p {
+            Parsed.Data(action) => storage_alone(action),
+            _ => false,
+        }
+        if not alone {
+            self.settle_lent()
+            self.lend_loot(source.dim)
+        }
         var done: Failure? = none
         var result = 0
         match p {
@@ -127481,7 +127492,11 @@ impl Network {
             Parsed.Unrun(_) => done = some(Failure.alone(Component.literal(cmd_unrun(self.source_locale(source))))),
         }
         // And after, as it may have changed them (CAL-802).
-        self.relend_world()
+        if not alone {
+            self.relend_world()
+        } else if not self.lend_owed.contains(source.dim) {
+            self.lend_owed.push(source.dim)
+        }
         if let f = done {
             fail f
         }
@@ -129081,13 +129096,13 @@ impl Network {
                 // long a string is in UTF-16 units; or `getNumeric`, a number scaled and
                 // rounded down, giving that.
                 let a = try self.data_accessor(source, target)
-                let data = self.data_read(a)
                 let p = path else {
+                    let data = self.data_read(a)
                     let told = self.data_printed(a, data)
                     self.success(source, told, false)
                     return 1
                 }
-                let tag = try single_tag(p, data)
+                let tag = try single_tag(try self.data_at(a, p))
                 if let s = scale {
                     let n = tag.number_double() else fail Failure.alone(Component.translatable("commands.data.get.invalid", [Component.literal(p.original.copy())]))
                     let got = mth_floor(n * s)
@@ -129111,22 +129126,7 @@ impl Network {
             },
             DataAction.Remove(target, path) => {
                 let a = try self.data_accessor(source, target)
-                var data = self.data_read(a)
-                var count: i32 = 0
-                var failure: PathFailure? = none
-                match path.remove(mut data) {
-                    ok(n) => count = n,
-                    err(f) => failure = some(f),
-                }
-                if let f = failure {
-                    self.data_in_place(a, data)
-                    fail path_failure(f)
-                }
-                if count == 0 {
-                    self.data_in_place(a, data)
-                    fail Failure.alone(Component.translatable("commands.data.merge.failed", []))
-                }
-                try self.data_write(a, data)
+                let count = try self.data_change(a, path, StorageEdit.Remove)
                 let told = self.data_modified(a)
                 self.success(source, told, true)
                 return count
@@ -129136,22 +129136,9 @@ impl Network {
                 // path, which must change something.
                 let sources = try self.data_sources(source, from)
                 let a = try self.data_accessor(source, target)
-                var data = self.data_read(a)
-                var count: i32 = 0
-                var failure: PathFailure? = none
-                match how {
-                    DataHow.Insert(index) => {
-                        match to.insert(index, mut data, sources) {
-                            ok(n) => count = n,
-                            err(f) => failure = some(f),
-                        }
-                    },
-                    DataHow.Set => {
-                        match to.set(mut data, sources[sources.len() - 1]) {
-                            ok(n) => count = n,
-                            err(f) => failure = some(f),
-                        }
-                    },
+                let edit = match how {
+                    DataHow.Insert(index) => StorageEdit.Insert(index, sources),
+                    DataHow.Set => StorageEdit.Set(sources[sources.len() - 1].copy()),
                     DataHow.Merge => {
                         // Each source no deeper than 512 and a compound, all merged into one,
                         // then merged into each compound the path finds or makes.
@@ -129165,21 +129152,10 @@ impl Network {
                                 _ => fail path_failure(PathFailure.ExpectedObject(s.copy())),
                             }
                         }
-                        match to.merge(mut data, combined) {
-                            ok(n) => count = n,
-                            err(f) => failure = some(f),
-                        }
+                        StorageEdit.Merge(combined)
                     },
                 }
-                if let f = failure {
-                    self.data_in_place(a, data)
-                    fail path_failure(f)
-                }
-                if count == 0 {
-                    self.data_in_place(a, data)
-                    fail Failure.alone(Component.translatable("commands.data.merge.failed", []))
-                }
-                try self.data_write(a, data)
+                let count = try self.data_change(a, to, edit)
                 let told = self.data_modified(a)
                 self.success(source, told, true)
                 return count
@@ -129219,17 +129195,63 @@ impl Network {
     // in it (CAL-165).
     fn data_found(mut self, source: Source, target: DataTarget, path: NbtPath?) -> List<Tag> ! Failure {
         let a = try self.data_accessor(source, target)
-        let data = self.data_read(a)
-        var out = List<Tag>()
         if let p = path {
-            match p.get(data) {
+            return try self.data_at(a, p)
+        }
+        return [self.data_read(a)]
+    }
+
+    // What `path` finds in a target's data, a storage compound's looked at where it's stored.
+    fn data_at(mut self, a: Accessor, path: NbtPath) -> List<Tag> ! Failure {
+        var out = List<Tag>()
+        var failure: PathFailure? = none
+        if let Accessor.Storage(id) = a {
+            self.ready_storage(id.namespace.copy())
+            match self.world.storage.found(id, path) {
                 ok(tags) => out = tags,
-                err(f) => fail path_failure(f),
+                err(f) => failure = some(f),
             }
         } else {
-            out.push(data)
+            match path.get(self.data_read(a)) {
+                ok(tags) => out = tags,
+                err(f) => failure = some(f),
+            }
+        }
+        if let f = failure {
+            fail path_failure(f)
         }
         return out
+    }
+
+    // A target's data changed at `path`, which must change something, then written, and how many
+    // tags that changed: a storage compound where it's stored, so what a change made on the way
+    // stays where it fails, as vanilla's changes to the compound `get` gave stay (CAL-165).
+    fn data_change(mut self, a: Accessor, path: NbtPath, edit: StorageEdit) -> i32 ! Failure {
+        var count: i32 = 0
+        var failure: PathFailure? = none
+        if let Accessor.Storage(id) = a {
+            self.ready_storage(id.namespace.copy())
+            match self.world.storage.change(id, path, edit) {
+                ok(n) => count = n,
+                err(f) => failure = some(f),
+            }
+        } else {
+            var data = self.data_read(a)
+            match edit.done(path, mut data) {
+                ok(n) => count = n,
+                err(f) => failure = some(f),
+            }
+            if failure == none and count != 0 {
+                try self.data_write(a, data)
+            }
+        }
+        if let f = failure {
+            fail path_failure(f)
+        }
+        if count == 0 {
+            fail Failure.alone(Component.translatable("commands.data.merge.failed", []))
+        }
+        return count
     }
 
     // A `data` target found, as its `ArgProvider` finds it (CAL-165): the one entity the
@@ -129345,15 +129367,6 @@ impl Network {
         }
     }
 
-    // Keeps what a change made to a storage compound where the command fails, as vanilla's
-    // changes to the compound `get` gave stay (CAL-165).
-    fn data_in_place(mut self, a: Accessor, data: own Tag) {
-        match a {
-            Accessor.Storage(id) => self.world.storage.changed_in_place(id.copy(), data),
-            _ => {},
-        }
-    }
-
     // `Commands.executeCommandInContext` (D567): `top`, the top of a command queue for `sender`,
     // whose return `back` is told, then the queue run, where none runs; else `top` queued to run
     // in the one that does, a frame deeper than its entry running, or at the top where that's at
@@ -129395,9 +129408,15 @@ impl Network {
         self.frames.push(QueueFrame { depth: 0, back: back, discard_from: -1 })
         let at = self.frames.len() - 1
         self.queue_next(at, top)
+        var stopped: Failure? = none
         match self.run_queue() {
             ok => {},
-            err(f) => {
+            err(f) => stopped = some(f),
+        }
+        self.settle_lent()
+        match stopped {
+            none => {},
+            some(f) => {
                 match function {
                     // Vanilla's log has the exception's trace below it.
                     some(id) => self.logs.push(Entry.warn("Failed to execute function {id.to_string()}")),
@@ -131115,7 +131134,10 @@ impl Network {
     // one's there. What the last command did is told as the step ends, as any command's is. A dry run
     // tells nothing.
     fn told_between(mut self) {
-        if self.queue_tells and self.dry == none and not (self.queue.is_empty() and self.queue_new.is_empty()) { self.drain_between() }
+        if self.queue_tells and self.dry == none and not (self.queue.is_empty() and self.queue_new.is_empty()) {
+            if self.any_queued() { self.settle_lent() }
+            self.drain_between()
+        }
     }
 
     // `Frame.discard` (D567): what's queued at the frame's depth or deeper, from the front, or
@@ -131308,6 +131330,9 @@ impl Network {
             if forks(step) {
                 modifiers = modifiers | FORKED
             }
+            if may_roll(step) {
+                self.settle_lent()
+            }
             self.quota -= 1
             let forked = modifiers & FORKED != 0
             var next = List<Source>()
@@ -131448,6 +131473,9 @@ impl Network {
                 }
             },
             ExecuteEnd.Test(expected, cond) => {
+                if condition_rolls(cond) {
+                    self.settle_lent()
+                }
                 match self.execute_test(s, expected, cond) {
                     ok(r) => result = r,
                     err(f) => failure = some(f),
@@ -131594,9 +131622,8 @@ impl Network {
             FunctionArgs.Given(t) => return some(t.copy()),
             FunctionArgs.With(target, path) => {
                 let a = try self.data_accessor(s, target)
-                let data = self.data_read(a)
-                let p = path else return some(data)
-                let found = try single_tag(p, data)
+                let p = path else return some(self.data_read(a))
+                let found = try single_tag(try self.data_at(a, p))
                 if let Tag.Compound(_) = found {
                     return some(found)
                 }
@@ -131743,8 +131770,17 @@ impl Network {
                 // `BlockDataAccessor.setData` (CAL-498), which loads every type's data where
                 // there are registries (CAL-1112); with none, which no world is, it's reported,
                 // as vanilla's load wouldn't fail.
-                var data = self.data_read(a)
                 let tag = stored_tag(kind.copy(), f64(value) * scale)
+                if let Accessor.Storage(id) = a {
+                    self.ready_storage(id.namespace.copy())
+                    match self.world.storage.change(id, path, StorageEdit.Set(tag), always: true) {
+                        ok(_) => {},
+                        err(_) => {},
+                    }
+                    return
+                }
+                self.settle_lent()
+                var data = self.data_read(a)
                 match path.set(mut data, tag) {
                     ok(_) => {
                         match self.data_write(a, data) {
@@ -131756,7 +131792,7 @@ impl Network {
                             },
                         }
                     },
-                    err(_) => self.data_in_place(a, data),
+                    err(_) => {},
                 }
             },
         }
@@ -132090,6 +132126,10 @@ impl Network {
             },
             Condition.Data(target, path) => {
                 let a = try self.data_accessor(s, target)
+                if let Accessor.Storage(id) = a {
+                    self.ready_storage(id.namespace.copy())
+                    return i32.wrap(self.world.storage.count_matching(id, path))
+                }
                 let data = self.data_read(a)
                 return i32.wrap(path.count_matching(data))
             },
@@ -137477,6 +137517,19 @@ impl Network {
             fresh
         }
         return Shared(LentEnvironment { env: env, biomes: biomes, clocks: self.clocks_in(d), rain: self.world.dims[d].weather.rain_level(), thunder: self.world.dims[d].weather.thunder_level() })
+    }
+
+    // Lends the levels' loot what `perform` left for later, before anything that may roll some.
+    fn settle_lent(mut self) {
+        if self.lend_owed.is_empty() {
+            return
+        }
+        let owed = self.lend_owed.copy()
+        self.lend_owed.clear()
+        for d in owed {
+            self.lend_loot(d)
+        }
+        self.relend_world()
     }
 
     // The scoreboard and command storage lent again to every level that's been lent its loot's
@@ -171710,14 +171763,56 @@ fn merged_tag(base: own Tag, nbt: Tag) -> Tag {
     return Tag.Compound(m)
 }
 
-// `getSingleTag`: the one tag `path` finds in `data`, `commands.data.get.multiple` where it finds
-// more (CAL-165).
-fn single_tag(path: NbtPath, data: Tag) -> Tag ! Failure {
-    var found = List<Tag>()
-    match path.get(data) {
-        ok(tags) => found = tags,
-        err(f) => fail path_failure(f),
+// Whether `action` reads and changes command storage and nothing else, so no loot's rolled as it runs.
+fn storage_alone(action: DataAction) -> bool {
+    return match action {
+        DataAction.Merge(target, _) => is_storage(target),
+        DataAction.Get(target, _, _) => is_storage(target),
+        DataAction.Remove(target, _) => is_storage(target),
+        DataAction.Modify(target, _, _, from) => is_storage(target) and match from {
+            DataSource.Value(_) => true,
+            DataSource.From(source, _) => is_storage(source),
+            DataSource.Text(source, _, _, _) => is_storage(source),
+            DataSource.Compute(_, _, _) => false,
+        },
     }
+}
+
+fn is_storage(target: DataTarget) -> bool {
+    return match target {
+        DataTarget.Storage(_) => true,
+        _ => false,
+    }
+}
+
+// Whether testing `cond` may read what the levels' loot is lent, as a predicate, or a selector with
+// one, may.
+fn condition_rolls(cond: Condition) -> bool {
+    return match cond {
+        Condition.Data(target, _) => not is_storage(target),
+        Condition.Function(_, _) => false,
+        Condition.Score(Holder.Named(_), _, _, Holder.Named(_), _) => false,
+        Condition.Matches(Holder.Named(_), _, _) => false,
+        _ => true,
+    }
+}
+
+// `condition_rolls` of one of `execute`'s steps.
+fn may_roll(step: ExecuteStep) -> bool {
+    return match step {
+        ExecuteStep.Test(_, cond) => condition_rolls(cond),
+        ExecuteStep.Store(_, StoreTarget.Data(target, _, _, _)) => not is_storage(target),
+        ExecuteStep.Store(_, StoreTarget.Score(Holder.Named(_), _)) => false,
+        ExecuteStep.Align(_) => false,
+        ExecuteStep.Anchored(_) => false,
+        ExecuteStep.ReturnRun => false,
+        _ => true,
+    }
+}
+
+// `getSingleTag`: the one tag of those a path `found`, `commands.data.get.multiple` where there are
+// more (CAL-165).
+fn single_tag(found: List<Tag>) -> Tag ! Failure {
     if found.len() > 1 {
         fail Failure.alone(Component.translatable("commands.data.get.multiple", []))
     }
