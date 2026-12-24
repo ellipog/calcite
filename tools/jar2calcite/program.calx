@@ -1,6 +1,7 @@
 module tools.jar2calcite.program
 
-import tools.jar2calcite.classfile.{ACC_ABSTRACT, ACC_NATIVE, ACC_PRIVATE, ACC_PUBLIC, ACC_STATIC, ClassFile, Member, names_in, signature}
+import tools.jar2calcite.bytecode.{ALOAD, ILOAD, INVOKESPECIAL, IRETURN, RETURN, decode}
+import tools.jar2calcite.classfile.{ACC_ABSTRACT, ACC_NATIVE, ACC_PRIVATE, ACC_PUBLIC, ACC_STATIC, ClassFile, Member, is_half, names_in, signature}
 import tools.jar2calcite.ir.{Body, CallKind, Kind, Lambda, kind_of, translate, unsupported}
 import tools.jar2calcite.library.{Bringer, Lib, LibFn, word_parts}
 import tools.jar2calcite.loaders.{Found, Source, World, shown_text}
@@ -242,6 +243,8 @@ pub struct Program {
     pub sources: List<Source> = []
     pub classes: List<Class>
     pub class_ids: Map<String, i32>
+    /// The classes by what their names have before the first `$`.
+    nests: Map<String, List<i32>>
     pub functions: List<Function>
     pub lambdas: List<LambdaClass>
     pub virtuals: List<Virtual>
@@ -297,6 +300,9 @@ pub struct Program {
     /// The classes the code names that neither it nor Paper has, such as another plugin's or an older
     /// server's, with a method that needs each. Java throws a `NoClassDefFoundError` for those.
     pub nowhere: SortedMap<String, String> = SortedMap()
+    /// What it calls of the classes among those that are in a library left out for its licence, with the library and
+    /// a method that needs it. Paper has them, so they count as missing.
+    pub licensed_away: SortedMap<String, (String, String)> = SortedMap()
     /// Whether every exception is to say which methods it came through.
     pub has_traces: bool = false
     /// The names of Bukkit's methods it calls, alone and after their class, as `update` and `Sign.update`.
@@ -364,6 +370,7 @@ pub fn begin(lib: own Lib, world: own World, mains: List<String>) -> Program ! S
         world: world,
         classes: [],
         class_ids: Map(),
+        nests: Map(),
         functions: [],
         lambdas: [],
         virtuals: [],
@@ -457,6 +464,24 @@ pub fn begin(lib: own Lib, world: own World, mains: List<String>) -> Program ! S
 pub const BOOTSTRAP: str = "(Lio/papermc/paper/plugin/bootstrap/BootstrapContext;)V"
 pub const CREATE_PLUGIN: str = "(Lio/papermc/paper/plugin/bootstrap/PluginProviderContext;)Lorg/bukkit/plugin/java/JavaPlugin;"
 
+// The local that holds what a method was given in the place `n`, itself first.
+fn loaded_at(desc: String, n: usize) -> i32 {
+    if n == 0 { return 0 }
+    let ok(sig) = signature(desc) else return -1
+    if n > sig.params.len() { return -1 }
+    var at = 1
+    for p in sig.params[..n - 1] {
+        at += if p == "J" or p == "D" { 2 } else { 1 }
+    }
+    return at
+}
+
+// What a class's name has before the first `$`, which all that are in one class share.
+fn outermost_of(name: String) -> String {
+    let at = name.find("$") else return name.copy()
+    return name[..at].copy()
+}
+
 fn is_plugins(o: Origin) -> bool {
     return if let Plugin(_) = o { true } else { false }
 }
@@ -482,7 +507,68 @@ impl Program {
         if not b.kinds.is_empty() and self.classes.any(|c| c.made and is_plugins(c.origin) and c.above.any(|a| b.kinds.contains(self.classes[usize.wrap(a)].name))) {
             return true
         }
+        for (owner, method) in b.overrides {
+            if self.overrides(owner, method) { return true }
+        }
         return self.listens_to().any(|e| b.classes.any(|c| self.is_told(e, c)))
+    }
+
+    /// Whether a class that the plugin makes has a `method`, `name(TYPES)TYPE`, of its own in place of the one of the
+    /// library's class `owner`, and one that does something else.
+    pub fn overrides(self, owner: String, method: String) -> bool {
+        let of = self.class_ids.get(owner) else return false
+        let paren = method.find("(") else return false
+        for c in self.classes {
+            if not c.made or not c.above.contains(of) { continue }
+            for up in c.above {
+                if let Plugin(k) = self.classes[usize.wrap(up)].origin {
+                    let m = self.files[k].find_method(method[..paren], method[paren..]) else continue
+                    if not self.files[k].methods[m].flags & (ACC_ABSTRACT | ACC_STATIC) != 0 and not self.only_calls_above(k, m) { return true }
+                }
+            }
+        }
+        return false
+    }
+
+    /// The methods of the plugin's own entities of Minecraft's that the game would ask and the library doesn't, as
+    /// `CLASS.name`, each once and only with its own class.
+    pub fn unasked(self) -> List<String> {
+        var out: List<String> = []
+        for (owner, method) in self.lib.unasked {
+            let of = self.class_ids.get(owner) else continue
+            let paren = method.find("(") else continue
+            for c in self.classes {
+                let Plugin(k) = c.origin else continue
+                // One that's only there for others to extend is made as part of them.
+                if not c.above.contains(of) or not self.classes.any(|d| d.made and d.above.contains(self.class_ids.get(c.name) ?? -1)) { continue }
+                let m = self.files[k].find_method(method[..paren], method[paren..]) else continue
+                if self.files[k].methods[m].flags & (ACC_ABSTRACT | ACC_STATIC) == 0 and not self.only_calls_above(k, m) { out.push("{c.name.replace("/", ".")}.{method[..paren]}") }
+            }
+        }
+        out.sort()
+        return out
+    }
+
+    /// Whether all that a method does is to call the same one of a class above it that isn't the plugin's.
+    pub fn only_calls_above(self, file: usize, method: usize) -> bool {
+        let (name, desc) = (self.files[file].methods[method].name.copy(), self.files[file].methods[method].desc.copy())
+        let code = self.files[file].methods[method].code.copy() else return false
+        let ok(all) = decode(code.bytes) else return false
+        var called = false
+        for (n, x) in all.enumerate() {
+            if x.op == INVOKESPECIAL and not called {
+                let ok(to) = self.files[file].member(usize.wrap(x.a)) else return false
+                if to.name != name or to.desc != desc { return false }
+                let above = self.class_ids.get(to.owner) else return false
+                if is_plugins(self.classes[usize.wrap(above)].origin) { return false }
+                called = true
+            } else if x.op >= IRETURN and x.op <= RETURN {
+                return called and n + 1 == all.len()
+            } else if x.op < ILOAD or x.op > ALOAD or called or x.a != loaded_at(desc, n) {
+                return false
+            }
+        }
+        return false
     }
 
     /// The events that it has a handler for, and those it registers a listener for by their classes.
@@ -694,6 +780,9 @@ impl Program {
                 left.insert(what.copy(), where_at.copy())
                 continue
             }
+            if let library = self.world.licensed_away.find(owner)?.copy() {
+                self.licensed_away.insert(what.copy(), (library, where_at.copy()))
+            }
             if self.nowhere[owner].is_empty() or not self.only_libraries.contains(what) {
                 self.nowhere.insert(owner, where_at.copy())
             }
@@ -896,7 +985,13 @@ impl Program {
     }
 
     fn add_class(mut self, name: String, origin: own Origin) {
-        self.class_ids.insert(name.copy(), i32.wrap(self.classes.len()))
+        let id = i32.wrap(self.classes.len())
+        self.class_ids.insert(name.copy(), id)
+        let outermost = outermost_of(name)
+        if not self.nests.contains(outermost) {
+            self.nests.insert(outermost.copy(), [])
+        }
+        self.nests[outermost].push(id)
         self.classes.push(Class { name: name.copy(), origin: origin, parent: -1, interfaces: [], is_interface: false, above: [], refs: 0, prims: 0 })
     }
 
@@ -1195,12 +1290,24 @@ impl Program {
                 self.there_below.insert(a, [])
             }
             self.there_below[a].push(c)
-            var calls: List<usize> = []
-            if let all = self.calls_on.find(a) {
-                calls = all.copy()
+        }
+        // A call on what it was before can lead elsewhere now, as to a method `up` has of its own for one of
+        // the interfaces it extends.
+        for (n, (c, _)) in there.enumerate() {
+            if n > 0 and there[n - 1].0 == c {
+                continue
             }
-            for v in calls {
-                self.reach(c, v)
+            var calls: List<usize> = []
+            for a in self.classes[usize.wrap(c)].above {
+                if let all = self.calls_on.find(a) {
+                    calls.extend(all.copy())
+                }
+            }
+            calls.sort()
+            for (k, v) in calls.enumerate() {
+                if k == 0 or calls[k - 1] != v {
+                    self.reach(c, v)
+                }
             }
         }
     }
@@ -2564,9 +2671,13 @@ impl Program {
             name = name[..outer].copy()
         }
         var out: List<i32> = []
-        for (i, c) in self.classes.enumerate() {
-            if c.name == name or c.name.starts_with("{name}$") {
-                out.push(i32.wrap(i))
+        let inside = "{name}$"
+        if let near = self.nests.find(outermost_of(name)) {
+            for id in near {
+                let one = self.classes[usize.wrap(id)].name.copy()
+                if one == name or one.starts_with(inside) {
+                    out.push(id)
+                }
             }
         }
         return out
@@ -2868,7 +2979,7 @@ pub fn simple_name(name: String) -> String {
 /// Whether `r` ends a line, can't be seen or turns the text around it, so a name from a jar that has
 /// it would read as something else.
 pub fn is_unseen(r: rune) -> bool {
-    return r < ' ' or (r >= '\u{7F}' and r <= '\u{9F}') or r == '\u{61C}' or (r >= '\u{200E}' and r <= '\u{200F}') or (r >= '\u{2028}' and r <= '\u{202E}') or (r >= '\u{2066}' and r <= '\u{2069}') or r == '\u{FEFF}'
+    return r < ' ' or (r >= '\u{7F}' and r <= '\u{9F}') or r == '\u{61C}' or (r >= '\u{200E}' and r <= '\u{200F}') or (r >= '\u{2028}' and r <= '\u{202E}') or (r >= '\u{2066}' and r <= '\u{2069}') or r == '\u{FEFF}' or is_half(r)
 }
 
 fn add_place(all: mut Map<String, Set<String>>, what: String, where_at: String) {

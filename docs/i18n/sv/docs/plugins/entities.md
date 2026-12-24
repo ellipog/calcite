@@ -124,7 +124,7 @@ import calcite.attrs.{command, plugin}
 import calcite.kit.{Source, Text, from_bytes, to_bytes}
 import std.nbt.{Tag}
 
-@plugin(id: "strike", name: "Strike", version: "0.1.0", api: "1.25")
+@plugin(id: "strike", name: "Strike", version: "0.1.0", api: "1.26")
 pub struct StrikePlugin {
     strike: Strike
 }
@@ -179,7 +179,7 @@ De här är för alla entiteter:
 
 | Handling | Gör | Tar |
 | --- | --- | --- |
-| `set` | Ändrar dess sparade data. | `patch`, ett compound som slås ihop med dem, och `remove`, en lista över nycklar som tas bort först, så en nyckel i båda byts ut. För en spelare bara det spelet sparar utöver föremål, platser och förmågor, som `Health`, `Fire`, `Air`, `Tags` och `data`. |
+| `set` | Ändrar dess sparade data. | `patch`, ett compound som slås ihop med dem, och `remove`, en lista över nycklar som tas bort först, så en nyckel i båda byts ut. För en spelare bara det spelet sparar utöver föremål, platser och förmågor, som `Health`, `Fire`, `Air`, `Tags` och `data`. Med `lasts` 1 finns det `set` ändrade hos en spelare kvar när spelaren återuppstår, liksom gång- och flyghastigheten och portalväntetiden. |
 | `attribute` | Ändrar ett attribut. | `attribute` och en av `base`, ett double-värde, `reset`, `add`, en modifierares id med `amount` och `operation`, eller `remove`, en modifierares id. En modifierare som läggs till med `keep` 0 sparas inte. `register` ger entiteten ett attribut som dess typ inte har, med attributets eget standardvärde. Ett den har börjar om från början. |
 | `hurt` | Tilldelar skada. Svarar med `hurt` och `dead`. | `amount`, `type`, en skadetyp, `by`, angriparen, `direct`, det som träffade, som en pil, och `at`, var det kom ifrån. `final` är det som dras av till slut, vad som än skyddar. Med `told` körs inte pluginens egna hanterare av `"entity_damage"`. |
 | `kill` | Dödar den. | `type`. |

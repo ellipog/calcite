@@ -34,7 +34,7 @@ Calcite サーバーのフォルダ構成はバニラサーバーと同じであ
 | `player-idle-timeout` | この分数のあいだ何も操作しないプレイヤーをキックします。デフォルトの 0 ではキックしません |
 | `op-permission-level`, `function-permission-level` | 新しい OP の権限レベル（デフォルトは 4）と、データパックのファンクションの権限レベル（デフォルトは 2） |
 | `broadcast-console-to-ops`, `broadcast-rcon-to-ops` | コンソールや RCON から実行したコマンドの結果を OP に通知します。デフォルトは有効 |
-| `pause-when-empty-seconds` | 誰もオンラインでない状態がこの秒数続くとワールドを一時停止します。デフォルトは 60、0 以下では一時停止しません |
+| `pause-when-empty-seconds` | 誰もオンラインでない状態がこの秒数続くとワールドを一時停止します。デフォルトは 60、0 以下では一時停止しません。[ディープスリープ](../hosting.md#deep-sleep)ではサーバー自体を停止します |
 | `max-chained-neighbor-updates` | 1 つの変更から連鎖できるブロック更新の数。デフォルトは 1000000、0 未満で無制限 |
 | `view-distance`, `simulation-distance` | プレイヤーの描画距離とワールドのシミュレーション距離（チャンク単位） |
 | `network-compression-threshold`, `rate-limit` | 指定サイズを超えるパケットを圧縮します。1 秒あたりのパケット数が `rate-limit` を超えたプレイヤーはキックされます |

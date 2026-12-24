@@ -107,7 +107,7 @@ The IDs in a registry, a data pack's and a plugin's too, or those of its tags as
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 524 | 1.25 | region, global, worldgen, net, storage, server, live | none | `core` | version-resilient |
+| 524 | 1.26 | region, global, worldgen, net, storage, server, live | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_registry_names(uint64_t ctx, const uint8_t* registry_ptr, size_t registry_len, uint32_t tags, uint8_t* out_ptr, size_t out_cap);
@@ -126,7 +126,7 @@ The entries of a tag, as data packs define it now. `not_found` if there's no suc
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 539 | 1.25 | region, global, worldgen, net, storage, server, live | none | `core` | version-resilient |
+| 539 | 1.26 | region, global, worldgen, net, storage, server, live | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_tag_entries(uint64_t ctx, const uint8_t* registry_ptr, size_t registry_len, const uint8_t* tag_ptr, size_t tag_len, uint8_t* out_ptr, size_t out_cap);
@@ -141,11 +141,11 @@ Result: `bytes`. An NBT list with the ID of each, in the tag's order.
 
 ## registry_read
 
-An entry of a registry that data packs define, such as an enchantment, a song or a painting. It stays the same until the server restarts. `not_found` if there's no such registry or entry, and `unsupported` for one the server only has the ID of: those the game defines in code, such as items, and most of what worldgen uses. A mob effect is there: its `category`, `color` and `instant`, and its `attribute_modifiers` at the first level, as an item has them.
+An entry of a registry that data packs define, such as an enchantment, a song or a painting. It stays the same until the server restarts. `not_found` if there's no such registry or entry, and `unsupported` for one the server only has the ID of: those the game defines in code, such as items, and the few whose file isn't an object, such as a density function that's a number. A mob effect is there: its `category`, `color` and `instant`, and its `attribute_modifiers` at the first level, as an item has them.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 549 | 1.25 | region, global, worldgen, net, storage, server, live | none | `core` | version-resilient |
+| 549 | 1.26 | region, global, worldgen, net, storage, server, live | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_registry_read(uint64_t ctx, const uint8_t* registry_ptr, size_t registry_len, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap);
@@ -164,7 +164,7 @@ Every block with its states and their properties, to read once: with it a plugin
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 580 | 1.25 | region, global, worldgen, net, storage, server, live | none | `core` | version-resilient |
+| 580 | 1.26 | region, global, worldgen, net, storage, server, live | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_block_table(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
@@ -178,10 +178,10 @@ What every block state is like, wherever it is, to read once.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 581 | 1.25 | region, global, worldgen, net, storage, server, live | none | `core` | version-resilient |
+| 581 | 1.26 | region, global, worldgen, net, storage, server, live | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_block_facts(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
 ```
 
-Result: `bytes`. An NBT compound. By state: the byte arrays `light`, `map_color` and `sound`, a place in `sounds`, the int array `shape`, a place in `shapes`, and the int array `flags`. By block: `hardness`, `resistance`, `push_reaction` (0 normal, 1 destroy, 2 block, 3 ignore, 4 push only), `redstone` (1 gives a signal, 2 is read by comparators, 3 both) and `item`. A shape is a list of boxes' lowest and highest corners, six numbers each. The flags are 1 solid, 2 replaceable, 4 nothing to collide with, 8 a full cube to collide with, 16 liquid, 32 lava sets it on fire, 64 conducts redstone, 128 random ticks, 256 can hide faces next to it, 512 has a fluid, 1024 has a block entity, 2048 drops nothing without the right tool, 4096 says itself whether it suffocates, and 8192 that it does. From bit 14, six bits each: the faces, down, up, north, south, west and east, that hold up something whole, something in their middle, and something rigid.
+Result: `bytes`. An NBT compound. By state: the byte arrays `light`, `map_color` and `sound`, a place in `sounds`, the int array `shape`, a place in `shapes`, and the int array `flags`. By block: `hardness`, `resistance`, `push_reaction` (0 normal, 1 destroy, 2 block, 3 ignore, 4 push only), `redstone` (1 gives a signal, 2 is read by comparators, 3 both), `reacts` (1 does something when a block beside it changes, 2 as it's placed, 3 both) and `item`. A shape is a list of boxes' lowest and highest corners, six numbers each. The flags are 1 solid, 2 replaceable, 4 nothing to collide with, 8 a full cube to collide with, 16 liquid, 32 lava sets it on fire, 64 conducts redstone, 128 random ticks, 256 can hide faces next to it, 512 has a fluid, 1024 has a block entity, 2048 drops nothing without the right tool, 4096 says itself whether it suffocates, and 8192 that it does. From bit 14, six bits each: the faces, down, up, north, south, west and east, that hold up something whole, something in their middle, and something rigid.

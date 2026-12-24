@@ -34,7 +34,7 @@ Vad varje inställning gör:
 | `player-idle-timeout` | Sparkar ut spelare som inte gör något på så här många minuter. 0, standardvärdet, gör det aldrig |
 | `op-permission-level`, `function-permission-level` | Behörighetsnivån för nya operatörer, 4 som standard, och för funktioner från datapaket, 2 som standard |
 | `broadcast-console-to-ops`, `broadcast-rcon-to-ops` | Berättar för operatörerna vad kommandon från konsolen och RCON gjorde. På som standard |
-| `pause-when-empty-seconds` | Pausar världen efter så här många sekunder utan någon inloggad. 60 som standard, 0 eller lägre gör det aldrig |
+| `pause-when-empty-seconds` | Pausar världen efter så här många sekunder utan någon inloggad. 60 som standard, 0 eller lägre gör det aldrig. [Viloläge](../hosting.md#deep-sleep) stänger av servern i stället |
 | `max-chained-neighbor-updates` | Hur många blockuppdateringar en ändring får sätta igång. 1000000 som standard, under 0 är ingen gräns |
 | `view-distance`, `simulation-distance` | Hur långt spelarna ser, och hur långt världen körs, i chunkar |
 | `network-compression-threshold`, `rate-limit` | Paket som är större än detta komprimeras. En spelare som skickar fler paket per sekund än `rate-limit` sparkas ut |

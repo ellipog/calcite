@@ -258,13 +258,33 @@ int32_t calcite_v1_player_item_lore(uint64_t ctx, uint64_t player, const uint8_t
 
 Returnerer 0 når kallet lykkes.
 
+## inventory_set_virtual_interactive
+
+Lar spillere flytte items i en virtuell meny som følges, i kallet som åpner den. `put` og `take` har én bit for hver plass, den laveste for plass 0: en plass kan ta imot items, gi dem fra seg, gjøre begge deler eller være låst som en knapp, ved alle klikk en kiste godtar. Uten noen bit er det en meny med knapper, som uten dette kallet. `inventory_click` kommer fortsatt før et klikk og kan avbryte det. Deretter sender `virtual_menu` `click` når items er flyttet, også for et klikk som ikke flyttet noe, og `closed` med det som lå i plassene. De er pluginens, så den bør lagre dem ved hvert klikk: når menyen lukkes, gis bare det markøren holder, tilbake. `conflict` for en meny som ikke følges, `unsupported` for en ambolt, `bad_argument` for en bit etter den siste plassen, og `denied` for menyen til en annen plugin eller en som allerede er åpen.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 425 | 1.25 | region, server, live | `virtual` | `virtual` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_inventory_set_virtual_interactive(uint64_t ctx, uint64_t inventory, uint64_t put, uint64_t take);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `inventory` | [`handle:inventory`](README.md#handles) | Inventaret som `inventory_open_virtual` returnerte. |
+| `put` | `u64` | Plassene spillere kan legge items i. |
+| `take` | `u64` | Plassene spillere kan ta items ut av. |
+
+Returnerer 0 når kallet lykkes.
+
 ## item_parse
 
 Leser en gjenstand skrevet som i en kommando, for eksempel `minecraft:stick[max_stack_size=5]`. Det som kommer etter den, leses ikke.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 516 | 1.25 | region, global, server, live | ingen | `core` | versjonsuavhengig |
+| 516 | 1.26 | region, global, server, live | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_item_parse(uint64_t ctx, const uint8_t* text_ptr, size_t text_len, uint8_t* out_ptr, size_t out_cap);
@@ -282,7 +302,7 @@ Menyen en spiller har åpen, med det dette kallet har endret på den. Spillerens
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 525 | 1.25 | server | ingen | `core` | versjonsuavhengig |
+| 525 | 1.26 | server | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_menu_info(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
@@ -300,7 +320,7 @@ Inventaret til alt som har et. Det som legges i det, gjelder når kallet er ferd
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 526 | 1.25 | server | ingen | `core` | versjonsuavhengig |
+| 526 | 1.26 | server | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_inventory_find(uint64_t ctx, const uint8_t* holder_ptr, size_t holder_len, uint64_t* out);
@@ -318,7 +338,7 @@ Alle plassene i et inventar på én gang.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 527 | 1.25 | server | ingen | `core` | versjonsuavhengig |
+| 527 | 1.26 | server | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_inventory_read(uint64_t ctx, uint64_t inventory, uint8_t* out_ptr, size_t out_cap);
@@ -336,7 +356,7 @@ Resultat: `bytes`. En NBT-liste med en gjenstandsstabel for hver plass, og en to
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 528 | 1.25 | server | `world_write` | `core` | versjonsuavhengig |
+| 528 | 1.26 | server | `world_write` | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_menu_open(uint64_t ctx, uint64_t player, const uint8_t* menu_ptr, size_t menu_len, const uint8_t* title_ptr, size_t title_len, const uint8_t* over_ptr, size_t over_len, const uint8_t* items_ptr, size_t items_len, int64_t* out);
@@ -358,7 +378,7 @@ Lukker menyen en spiller har åpen når kallet er ferdig. Er ingen åpen, lukkes
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 529 | 1.25 | server | `world_write` | `core` | versjonsuavhengig |
+| 529 | 1.26 | server | `world_write` | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_menu_close(uint64_t ctx, uint64_t player);
@@ -376,7 +396,7 @@ Endrer tittelen på menyen en spiller har åpen, som sendes til spilleren på ny
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 530 | 1.25 | server | `world_write` | `core` | versjonsuavhengig |
+| 530 | 1.26 | server | `world_write` | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_menu_set_title(uint64_t ctx, uint64_t player, const uint8_t* title_ptr, size_t title_len);
@@ -395,7 +415,7 @@ Sender en spiller alt i inventaret og menyen de har åpen på nytt.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 531 | 1.25 | server | ingen | `core` | versjonsuavhengig |
+| 531 | 1.26 | server | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_menu_refresh(uint64_t ctx, uint64_t player);
@@ -413,7 +433,7 @@ Et av tallene en meny viser utenom gjenstandene, for eksempel hvor langt pilen i
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 532 | 1.25 | server | ingen | `core` | versjonsuavhengig |
+| 532 | 1.26 | server | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_menu_property(uint64_t ctx, uint64_t player, int32_t property, int32_t* out);
@@ -432,7 +452,7 @@ Endrer et av disse tallene. I en meny som holder på det, slik som kostnaden på
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 533 | 1.25 | server | `world_write` | `core` | versjonsuavhengig |
+| 533 | 1.26 | server | `world_write` | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_menu_set_property(uint64_t ctx, uint64_t player, int32_t property, int32_t value);
@@ -452,7 +472,7 @@ Forteller om en av pluginens beholdere er endret, uten å lese den. `not_found` 
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 537 | 1.25 | server | ingen | `core` | versjonsuavhengig |
+| 537 | 1.26 | server | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_container_revision(uint64_t ctx, int64_t container, int64_t* out);
@@ -470,7 +490,7 @@ En gjenstandsstabel som en eldre versjon av Minecraft lagret, slik denne lagrer 
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 538 | 1.25 | region, global, worldgen, net, storage, server, live | ingen | `core` | versjonsuavhengig |
+| 538 | 1.26 | region, global, worldgen, net, storage, server, live | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_item_upgrade(uint64_t ctx, const uint8_t* item_ptr, size_t item_len, int32_t version, uint8_t* out_ptr, size_t out_cap);
@@ -489,7 +509,7 @@ Endrer hva menyen til en handelsmann selger, der pluginen åpnet den med `offers
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 548 | 1.25 | server | `world_write` | `core` | versjonsuavhengig |
+| 548 | 1.26 | server | `world_write` | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_menu_set_offers(uint64_t ctx, uint64_t player, const uint8_t* offers_ptr, size_t offers_len, uint32_t show);
@@ -509,7 +529,7 @@ En gjenstandsstabel slik en pakke til en klient har den, for en pakke som en plu
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 620 | 1.25 | region, global, worldgen, net, storage, server, live | ingen | `core` | versjonsuavhengig |
+| 620 | 1.26 | region, global, worldgen, net, storage, server, live | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_item_to_packet(uint64_t ctx, const uint8_t* item_ptr, size_t item_len, uint8_t* out_ptr, size_t out_cap);
@@ -527,7 +547,7 @@ Gjenstandsstabelen som en pakke til en klient har på et sted. `bad_argument` de
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 621 | 1.25 | region, global, worldgen, net, storage, server, live | ingen | `core` | versjonsuavhengig |
+| 621 | 1.26 | region, global, worldgen, net, storage, server, live | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_item_from_packet(uint64_t ctx, const uint8_t* data_ptr, size_t data_len, uint8_t* out_ptr, size_t out_cap);
@@ -545,7 +565,7 @@ Lukker menyen en spiller har åpen når kallet er ferdig, uten å si fra til kli
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 622 | 1.25 | server | `world_write` | `core` | versjonsuavhengig |
+| 622 | 1.26 | server | `world_write` | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_menu_leave(uint64_t ctx, uint64_t player);

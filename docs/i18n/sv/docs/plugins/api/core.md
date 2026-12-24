@@ -210,7 +210,7 @@ Skickar konsolen ett meddelande: en rad i serverloggen utan pluginens namn framf
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 651 | 1.25 | region, global, net, server, live | ingen | `core` | versionstålig |
+| 651 | 1.26 | region, global, net, server, live | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_console_send(uint64_t ctx, const uint8_t* message_ptr, size_t message_len);
@@ -228,7 +228,7 @@ Säger vilken del av pluginen som körs härifrån i det här anropet, för en p
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 653 | 1.25 | region, global, net, server, live | ingen | `core` | versionstålig |
+| 653 | 1.26 | region, global, net, server, live | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_part_running(uint64_t ctx, const uint8_t* name_ptr, size_t name_len);
