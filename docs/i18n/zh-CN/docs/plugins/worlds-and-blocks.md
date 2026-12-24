@@ -372,6 +372,11 @@ fn list(ctx: RegionCtx) ! AbiError {
 | [`block_drops(world, pos, state, how)`](api/block.md#block_drops) | 方块被破坏时会掉落什么，但不破坏它。 |
 | [`block_act(world, pos, act)`](api/block.md#block_act) | 像游戏那样对方块做某件事，在发起调用的步骤结束时执行，与该调用设置的方块按顺序进行。 |
 | [`feature_look(world, pos, feature)`](api/world.md#feature_look) | 某个 feature（例如一棵树）在某处会放置什么，但不实际放置。 |
+| [`loot_look(world, roll)`](api/world.md#loot_look) | 用插件自己的随机数从某个战利品表抽取出的内容，但不放到任何地方。 |
+| [`template_read(name)`](api/world.md#template_read) | 按文件中的样子读取一个结构模板：来自数据包，或来自世界的 `generated` 文件夹。 |
+| [`template_look(world, template)`](api/world.md#template_look) | 某个结构模板在某处会放置什么，但不实际放置。 |
+| [`map_look(map, part)`](api/world.md#map_look) | 读取一张地图的一部分。 |
+| [`map_change(act)`](api/world.md#map_change) | 立即创建或更改一张地图。 |
 | [`chunk_look(world, chunk_x, chunk_z, part)`](api/world.md#chunk_look) | 在不加载区块的情况下读取它当前状况的一部分。 |
 | [`chunk_layer(world, chunk_x, chunk_z, layer)`](api/world.md#chunk_layer) | 一次调用返回整个已加载区块的方块、生物群系或光照。 |
 | [`world_look(world, part)`](api/world.md#world_look) | 读取已加载世界的一个部分，并计入本次调用和之前的调用对它所做的更改。 |
