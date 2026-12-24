@@ -177,7 +177,7 @@ import world.pos.{BlockPos}
 import world.vibrations.{Carried, EntityListener, Hearing, Vibration}
 import world.warden.{Anger, Suspect, ANGRY, SUSPECT_VALID, SUSPECT_GONE, warden_anger_sound}
 import world.brain.{warden_sensors, warden_memories, warden_activities, MEMORY_ROAR_TARGET, MEMORY_DISTURBANCE_LOCATION, MEMORY_RECENT_PROJECTILE, MEMORY_IS_SNIFFING, MEMORY_IS_EMERGING, MEMORY_ROAR_SOUND_DELAY, MEMORY_DIG_COOLDOWN, MEMORY_ROAR_SOUND_COOLDOWN, MEMORY_TOUCH_COOLDOWN, MEMORY_VIBRATION_COOLDOWN, MEMORY_SONIC_BOOM_COOLDOWN, MEMORY_SONIC_BOOM_SOUND_COOLDOWN, MEMORY_SONIC_BOOM_SOUND_DELAY, ACTIVITY_EMERGE, ACTIVITY_ROAR, ACTIVITY_INVESTIGATE, SENSOR_WARDEN_ENTITY, LOOK_TARGET_ONLY, STOP_WARDEN}
-import world.entity_data.{FALL_FLYING_FLAG, ROARING, SNIFFING, EMERGING, DIGGING, warden_data, creaking_data, copper_golem_data}
+import world.entity_data.{ARROW_COUNT, FALL_FLYING_FLAG, ROARING, SNIFFING, EMERGING, DIGGING, warden_data, creaking_data, copper_golem_data}
 import world.brain.{creaking_sensors, creaking_activities, STOP_CREAKING, FIND_CREAKING, WHO_CAN_MOVE}
 import world.brain.{BrainEdit}
 import world.brain.{copper_golem_sensors, copper_golem_activities, MEMORY_TRANSPORT_ITEMS_COOLDOWN_TICKS, MEMORY_VISITED_BLOCK_POSITIONS, MEMORY_UNREACHABLE_TRANSPORT_BLOCK_POSITIONS, TRANSPORT_TRAVELLING, TRANSPORT_QUEUING, TRANSPORT_INTERACTING, CONTAINER_PICKUP_ITEM, CONTAINER_PICKUP_NO_ITEM, CONTAINER_PLACE_ITEM, CONTAINER_PLACE_NO_ITEM}
@@ -1973,6 +1973,8 @@ pub struct BeeLife {
     /// had nectar, `numCropsGrownSincePollination`.
     pub without_nectar: i32 = 0
     pub stay_out: i32 = 0
+    /// Whether plugins let it into the hive it stands at (CAL-2835).
+    pub let_in: bool = false
     pub crops_grown: i32 = 0
     /// How long till it looks for a hive again, `remainingCooldownBeforeLocatingNewHive`, and a
     /// flower, `remainingCooldownBeforeLocatingNewFlower`.
@@ -2132,6 +2134,7 @@ pub struct MobAct {
     /// What it takes to undo or do it, which plugins aren't told.
     pub was: i64 = 0
     pub spare: List<i32> = []
+    pub arms: Tag? = none
 }
 
 // The target of a mob's brain as plugins know it, none for nobody.
@@ -2569,6 +2572,9 @@ pub struct Mob {
     trap_let: bool = false
     // Its pose as they know it, -1 where they've not asked.
     known_pose: i32 = -1
+    // The same of the arrows stuck in it, and the crossbow it loads as it was.
+    known_arrows: i32 = -1
+    unloaded: Tag? = none
     pub leash_snapped: bool = false
     known_target: KnownTarget? = none
     /// A wither's friends, `#wither_friends`, by the kinds of mob in it and whether players are,
@@ -6790,7 +6796,11 @@ impl Mob {
             // `ejectPassengers`, and its leash dropped with a lead, `dropLeash` (CAL-487); then its
             // tag as it saves now, for the hive to keep, and it gone.
             if let h = self.bee.hive {
-                if self.hive_held(blocks) != none {
+                if self.asks_act and not self.bee.let_in {
+                    // Plugins are asked first, and it goes in with its next try (CAL-2835).
+                    if self.hive_held(blocks) != none { self.act_waits(MobAct { act: "enter_block", at: some((f64(h.0), f64(h.1), f64(h.2))) }, heard) }
+                } else if self.hive_held(blocks) != none {
+                    self.bee.let_in = false
                     if let v = self.living.body.vehicle {
                         self.living.show(Shown.Dismount(v), heard)
                     }
@@ -10750,8 +10760,13 @@ impl Mob {
             let had = self.known_pose
             if had >= 0 and had != pose { self.act_waits(MobAct { act: "pose", amount: f64(pose), before: some(f64(had)) }, heard) }
             self.known_pose = pose
+            let arrows = self.living.data.number(ARROW_COUNT)
+            let stuck = self.known_arrows
+            if stuck >= 0 and stuck != arrows { self.act_waits(MobAct { act: "stick_arrows", amount: f64(arrows), before: some(f64(stuck)), was: i64(stuck) }, heard) }
+            self.known_arrows = arrows
         } else {
             self.known_pose = -1
+            self.known_arrows = -1
         }
         if not self.targets.is_empty() {
             self.living.show(Shown.Targets, heard)
@@ -16960,6 +16975,28 @@ impl Mob {
             "notice_stare" => self.stares_told.push((act.other ?? 0, may and amount != 0.0)),
             "cast_spell" => self.spell_refused = not may,
             "jump" => self.living.leap = if may { LEAP_MAY } else { LEAP_NONE },
+            "enter_block" => if may { self.bee.let_in = true } else { self.bee.stay_out = 400 },
+            "stick_arrows" => {
+                let count = if may { i32.saturate(amount).max(0) } else { i32.wrap(act.was) }
+                self.living.data.set(ARROW_COUNT, Value.Number(count))
+                self.known_arrows = count
+            },
+            "load_crossbow" => {
+                let hand = usize.wrap(act.spare[0])
+                let ammo = usize.wrap(act.spare[1])
+                if not may and self.living.equipment[hand] != none {
+                    self.living.equipment[hand] = act.data.copy()
+                    if self.living.use_item != none { self.living.use_item = act.data.copy() }
+                }
+                // What it held for it is back where it isn't used up.
+                if (not may or amount == 0.0) and act.was != 0 {
+                    if let still = self.living.equipment[ammo].copy() {
+                        self.living.equipment[ammo] = with_count(still.copy(), count_of(some(still)) + 1)
+                    } else if let one = act.arms.copy() {
+                        self.living.equipment[ammo] = some(one)
+                    }
+                }
+            },
             "sit_down" => if not may { self.sits(false) },
             "stand_up" => if not may { self.sits(true) },
             "ignite" => {
@@ -32827,6 +32864,7 @@ impl Mob {
         if count < 1 {
             return false
         }
+        self.unloaded = if self.asks_act { some(weapon.copy()) } else { none }
         var item = stack_of(String("minecraft:arrow"))
         var from: usize? = none
         for k in [1usize, 0usize] {
@@ -32857,6 +32895,12 @@ impl Mob {
         }
         self.living.equipment[hand] = some(charged.copy())
         self.living.use_item = some(charged)
+        if self.asks_act {
+            let word = if hand == 0 { "mainhand" } else { "offhand" }
+            let slots: List<i32> = [i32.wrap(hand), i32.wrap(from ?? 0)]
+            let had = self.unloaded.take()
+            self.act_waits(MobAct { act: "load_crossbow", word: String(word), amount: 1.0, data: had, was: if from == none { 0 } else { 1 }, spare: slots, arms: some(item) }, sounds.len())
+        }
         return true
     }
 
@@ -45985,6 +46029,29 @@ impl Mob {
         return true
     }
 
+    /// The color it has where a dye in the player's hand may change it, a sheep's wool or the collar of
+    /// their own wolf or cat, or `none` (CAL-2835).
+    pub fn dyeable_by(self, player: (i64, i64)) -> i32? {
+        if not self.living.alive() { return none }
+        if self.species == SHEEP { return if self.sheared() { none } else { some(self.color()) } }
+        if (self.species != WOLF and self.species != CAT) or not self.is_tame() or self.living.data.uuid(OWN + 1) != some(player) { return none }
+        return some(if self.species == WOLF { self.living.data.number(OWN + 3) } else { self.collar_color() })
+    }
+
+    /// Whether `item` would lock its age or let it go, and which it is: true where it's locked by it
+    /// (CAL-2835).
+    pub fn age_locks(self, lf: LivingFacts, item: String) -> bool? {
+        if item != "minecraft:golden_dandelion" or self.age_lock_particles != 0 or lf.age_unlockable.contains(self.living.kind) { return none }
+        if self.species != TADPOLE and (not self.ageable or not self.baby()) { return none }
+        return some(not self.living.data.flag(AGE_LOCKED))
+    }
+
+    /// Its egg, or a frog's spawn, isn't after all, as plugins refused it (CAL-2835).
+    pub fn egg_refused(mut self) {
+        if self.species == TURTLE { self.living.data.set(OWN, Value.Bool(false)) }
+        if self.species == FROG { self.forget(MEMORY_IS_PREGNANT) }
+    }
+
     /// A sheep dyed, `DyeItem.interactLivingEntity` (CAL-179): one alive with its wool whose
     /// colour isn't `color`, a dye's `minecraft:dye`, of that colour now, `setColor`; whether it
     /// was.
@@ -50569,8 +50636,8 @@ fn object_of(players: List<Follower>, id: i32?) -> u64 {
     return players[at].object
 }
 
-// The name of the dye `id`, in `DyeColor`'s order (D416).
-fn dye_name(id: i32) -> str {
+/// The name of the dye `id`, in `DyeColor`'s order (D416).
+pub fn dye_name(id: i32) -> str {
     let names: List<str> = ["white", "orange", "magenta", "light_blue", "yellow", "lime", "pink", "gray", "light_gray", "cyan", "purple", "blue", "brown", "green", "red", "black"]
     if id < 0 or usize.wrap(id) >= names.len() {
         return "white"

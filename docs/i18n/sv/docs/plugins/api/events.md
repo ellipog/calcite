@@ -1443,6 +1443,9 @@ En spelare ska just lägga sig i en säng, eller går ur en. Avbryts det första
 | `pos` | `block_pos` | nej | Sängen. |
 | `what` | `str` | nej | `enter` eller `leave`. |
 | `result` | `str` | nej | Om spelaren får sova: `ok`, `not_possible_now`, `not_safe`, `too_far_away` eller `obstructed`. Bara `ok` frågar: de andra har redan nekats. |
+| `allows` | `bool` | ja | @@ to be translated |
+| `explodes` | `bool` | ja | @@ to be translated Valfritt. |
+| `message` | `text` | ja | @@ to be translated Valfritt. |
 
 ## player_hide
 
@@ -3256,6 +3259,63 @@ Menyn en spelare har öppen är på väg att stängas, med allt kvar på platser
 | --- | --- | --- | --- |
 | `entity` | [`handle:entity`](README.md#handles) | nej | @@ to be translated |
 | `world` | [`handle:world`](README.md#handles) | nej | @@ to be translated |
+
+## entity_track
+
+@@ to be translated
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 210 | 1.21 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | @@ to be translated |
+| `entity` | [`handle:entity`](README.md#handles) | nej | @@ to be translated |
+| `on` | `bool` | nej | @@ to be translated |
+
+## equipment_change
+
+@@ to be translated
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 211 | 1.21 | region | nej | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nej | @@ to be translated |
+| `world` | [`handle:world`](README.md#handles) | nej | @@ to be translated |
+| `changes` | `nbt` | nej | @@ to be translated |
+
+## player_input
+
+@@ to be translated
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 212 | 1.21 | region | nej | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | @@ to be translated |
+| `input` | `i32` | nej | @@ to be translated |
+
+## player_use_unknown
+
+@@ to be translated
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 213 | 1.21 | region | nej | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | @@ to be translated |
+| `entity_id` | `i32` | nej | @@ to be translated |
+| `attack` | `bool` | nej | @@ to be translated |
+| `hand` | [`enum:Hand`](types.md#hand) | nej | @@ to be translated Valfritt. |
+| `at` | `vec3` | nej | @@ to be translated Valfritt. |
 
 ## player_join_place
 

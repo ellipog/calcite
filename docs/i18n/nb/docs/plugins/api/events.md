@@ -1443,6 +1443,9 @@ En spiller skal til å legge seg i en seng, eller går ut av en. Avbryter du det
 | `pos` | `block_pos` | nei | Sengen. |
 | `what` | `str` | nei | `enter` eller `leave`. |
 | `result` | `str` | nei | Om de får sove: `ok`, `not_possible_now`, `not_safe`, `too_far_away` eller `obstructed`. Bare `ok` spør: de andre er allerede avvist. |
+| `allows` | `bool` | ja | @@ to be translated |
+| `explodes` | `bool` | ja | @@ to be translated Valgfritt. |
+| `message` | `text` | ja | @@ to be translated Valgfritt. |
 
 ## player_hide
 
@@ -3256,6 +3259,63 @@ Menyen en spiller har åpen, er i ferd med å lukkes, med alt fortsatt i plassen
 | --- | --- | --- | --- |
 | `entity` | [`handle:entity`](README.md#handles) | nei | @@ to be translated |
 | `world` | [`handle:world`](README.md#handles) | nei | @@ to be translated |
+
+## entity_track
+
+@@ to be translated
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 210 | 1.21 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nei | @@ to be translated |
+| `entity` | [`handle:entity`](README.md#handles) | nei | @@ to be translated |
+| `on` | `bool` | nei | @@ to be translated |
+
+## equipment_change
+
+@@ to be translated
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 211 | 1.21 | region | nei | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nei | @@ to be translated |
+| `world` | [`handle:world`](README.md#handles) | nei | @@ to be translated |
+| `changes` | `nbt` | nei | @@ to be translated |
+
+## player_input
+
+@@ to be translated
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 212 | 1.21 | region | nei | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nei | @@ to be translated |
+| `input` | `i32` | nei | @@ to be translated |
+
+## player_use_unknown
+
+@@ to be translated
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 213 | 1.21 | region | nei | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nei | @@ to be translated |
+| `entity_id` | `i32` | nei | @@ to be translated |
+| `attack` | `bool` | nei | @@ to be translated |
+| `hand` | [`enum:Hand`](types.md#hand) | nei | @@ to be translated Valgfritt. |
+| `at` | `vec3` | nei | @@ to be translated Valgfritt. |
 
 ## player_join_place
 

@@ -1443,6 +1443,9 @@ Um jogador está prestes a se deitar em uma cama ou sai de uma. Cancelar o prime
 | `pos` | `block_pos` | não | A cama. |
 | `what` | `str` | não | `enter` ou `leave`. |
 | `result` | `str` | não | Se ele dormiria: `ok`, `not_possible_now`, `not_safe`, `too_far_away` ou `obstructed`. Só `ok` pergunta: os outros já foram recusados. |
+| `allows` | `bool` | sim | @@ to be translated |
+| `explodes` | `bool` | sim | @@ to be translated Opcional. |
+| `message` | `text` | sim | @@ to be translated Opcional. |
 
 ## player_hide
 
@@ -3256,6 +3259,63 @@ O menu que um jogador tem aberto está prestes a fechar, com tudo ainda nos slot
 | --- | --- | --- | --- |
 | `entity` | [`handle:entity`](README.md#handles) | não | @@ to be translated |
 | `world` | [`handle:world`](README.md#handles) | não | @@ to be translated |
+
+## entity_track
+
+@@ to be translated
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 210 | 1.21 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | não | @@ to be translated |
+| `entity` | [`handle:entity`](README.md#handles) | não | @@ to be translated |
+| `on` | `bool` | não | @@ to be translated |
+
+## equipment_change
+
+@@ to be translated
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 211 | 1.21 | region | não | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | não | @@ to be translated |
+| `world` | [`handle:world`](README.md#handles) | não | @@ to be translated |
+| `changes` | `nbt` | não | @@ to be translated |
+
+## player_input
+
+@@ to be translated
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 212 | 1.21 | region | não | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | não | @@ to be translated |
+| `input` | `i32` | não | @@ to be translated |
+
+## player_use_unknown
+
+@@ to be translated
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 213 | 1.21 | region | não | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | não | @@ to be translated |
+| `entity_id` | `i32` | não | @@ to be translated |
+| `attack` | `bool` | não | @@ to be translated |
+| `hand` | [`enum:Hand`](types.md#hand) | não | @@ to be translated Opcional. |
+| `at` | `vec3` | não | @@ to be translated Opcional. |
 
 ## player_join_place
 

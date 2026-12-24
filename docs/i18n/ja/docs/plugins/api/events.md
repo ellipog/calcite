@@ -1443,6 +1443,9 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `pos` | `block_pos` | いいえ | ベッド。 |
 | `what` | `str` | いいえ | `enter` か `leave`。 |
 | `result` | `str` | いいえ | 眠れるかどうか。`ok`、`not_possible_now`、`not_safe`、`too_far_away`、`obstructed` のどれかです。確認するのは `ok` だけで、ほかはすでに断られています。 |
+| `allows` | `bool` | はい | @@ to be translated |
+| `explodes` | `bool` | はい | @@ to be translated 省略できます。 |
+| `message` | `text` | はい | @@ to be translated 省略できます。 |
 
 ## player_hide
 
@@ -3256,6 +3259,63 @@ TNT ブロックに着火しようとしています。キャンセルすると�
 | --- | --- | --- | --- |
 | `entity` | [`handle:entity`](README.md#handles) | いいえ | @@ to be translated |
 | `world` | [`handle:world`](README.md#handles) | いいえ | @@ to be translated |
+
+## entity_track
+
+@@ to be translated
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 210 | 1.21 | region | はい | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | いいえ | @@ to be translated |
+| `entity` | [`handle:entity`](README.md#handles) | いいえ | @@ to be translated |
+| `on` | `bool` | いいえ | @@ to be translated |
+
+## equipment_change
+
+@@ to be translated
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 211 | 1.21 | region | いいえ | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | いいえ | @@ to be translated |
+| `world` | [`handle:world`](README.md#handles) | いいえ | @@ to be translated |
+| `changes` | `nbt` | いいえ | @@ to be translated |
+
+## player_input
+
+@@ to be translated
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 212 | 1.21 | region | いいえ | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | いいえ | @@ to be translated |
+| `input` | `i32` | いいえ | @@ to be translated |
+
+## player_use_unknown
+
+@@ to be translated
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 213 | 1.21 | region | いいえ | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | いいえ | @@ to be translated |
+| `entity_id` | `i32` | いいえ | @@ to be translated |
+| `attack` | `bool` | いいえ | @@ to be translated |
+| `hand` | [`enum:Hand`](types.md#hand) | いいえ | @@ to be translated 省略できます。 |
+| `at` | `vec3` | いいえ | @@ to be translated 省略できます。 |
 
 ## player_join_place
 

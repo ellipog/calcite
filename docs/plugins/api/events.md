@@ -1430,7 +1430,7 @@ A player is about to shear a mob. Cancelling leaves the mob and the shears as th
 
 ## player_bed
 
-A player is about to lie down in a bed, or gets out of one. Cancelling the first keeps them up. The second can't be cancelled.
+A player is about to lie down in a bed, wants to in one that won't do, or gets out of one. Cancelling the first keeps them up. Cancelling the second keeps back what they'd be told and an explosion. The last can't be cancelled.
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
@@ -1442,7 +1442,10 @@ A player is about to lie down in a bed, or gets out of one. Cancelling the first
 | `world` | [`handle:world`](README.md#handles) | no | The world. |
 | `pos` | `block_pos` | no | The bed. |
 | `what` | `str` | no | `enter` or `leave`. |
-| `result` | `str` | no | Whether they'd sleep: `ok`, `not_possible_now`, `not_safe`, `too_far_away` or `obstructed`. Only `ok` asks: the others have been refused already. |
+| `result` | `str` | no | Whether they'd sleep: `ok`, `not_possible_now`, `not_possible_here`, `not_safe`, `too_far_away`, `obstructed` or `explosion`. |
+| `allows` | `bool` | yes | Whether they get in: so for `ok`, and not for the others. |
+| `explodes` | `bool` | yes | Whether the bed explodes, or a straw bed breaks, where it does that here. Optional. |
+| `message` | `text` | yes | What they're told of a bed that won't do. Optional. |
 
 ## player_hide
 
@@ -3256,6 +3259,63 @@ A boat or a minecart was there in the last tick, whether it moved or not. A plug
 | --- | --- | --- | --- |
 | `entity` | [`handle:entity`](README.md#handles) | no | The boat or the minecart. |
 | `world` | [`handle:world`](README.md#handles) | no | Its world. |
+
+## entity_track
+
+A player is about to see an entity, once it's near enough, or no longer sees it. Asked at the end of the tick, and again in each tick it's kept from them. Cancelling keeps it out of their sight. One they've lost sight of isn't cancellable, and an entity that's gone from the world isn't told of.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 210 | 1.21 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player. |
+| `entity` | [`handle:entity`](README.md#handles) | no | The entity, a player too. |
+| `on` | `bool` | no | Whether they come to see it, and not that they've lost sight of it. |
+
+## equipment_change
+
+What a mob, an armor stand or a player holds or wears changed in the last tick, or it came into the world with something. Damage to an item is a change too.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 211 | 1.21 | region | no | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | no | Whose it is, a player too. |
+| `world` | [`handle:world`](README.md#handles) | no | Its world. |
+| `changes` | `nbt` | no | A list of what changed, each with `slot`, such as `mainhand` or `chest`, the item `from` and the item `to`. An empty slot's item is left out. |
+
+## player_input
+
+A player pressed or let go of a key they move with. What `player_state` says is still what they pressed before.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 212 | 1.21 | region | no | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player. |
+| `input` | `i32` | no | What they press now, a bit each from the lowest: forward, backward, left, right, jump, sneak, sprint. |
+
+## player_use_unknown
+
+A player clicked an entity the server doesn't have, such as one a plugin only sent them in packets. A plugin's own objects are told of by `virtual_interact`.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 213 | 1.21 | region | no | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player. |
+| `entity_id` | `i32` | no | The number their client knows it by. |
+| `attack` | `bool` | no | Whether they hit it, and didn't use it. |
+| `hand` | [`enum:Hand`](types.md#hand) | no | The hand they used it with, left out for a hit. Optional. |
+| `at` | `vec3` | no | Where they clicked, from its place, left out for a hit. Optional. |
 
 ## player_join_place
 

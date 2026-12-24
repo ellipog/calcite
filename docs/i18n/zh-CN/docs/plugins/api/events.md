@@ -1443,6 +1443,9 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | `pos` | `block_pos` | 否 | 床。 |
 | `what` | `str` | 否 | `enter` 或 `leave`。 |
 | `result` | `str` | 否 | 是否能入睡：`ok`、`not_possible_now`、`not_safe`、`too_far_away` 或 `obstructed`。只有 `ok` 会询问，其他的已经被拒绝。 |
+| `allows` | `bool` | 是 | @@ to be translated |
+| `explodes` | `bool` | 是 | @@ to be translated 可选。 |
+| `message` | `text` | 是 | @@ to be translated 可选。 |
 
 ## player_hide
 
@@ -3256,6 +3259,63 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | --- | --- | --- | --- |
 | `entity` | [`handle:entity`](README.md#handles) | 否 | @@ to be translated |
 | `world` | [`handle:world`](README.md#handles) | 否 | @@ to be translated |
+
+## entity_track
+
+@@ to be translated
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 210 | 1.21 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 否 | @@ to be translated |
+| `entity` | [`handle:entity`](README.md#handles) | 否 | @@ to be translated |
+| `on` | `bool` | 否 | @@ to be translated |
+
+## equipment_change
+
+@@ to be translated
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 211 | 1.21 | region | 否 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | 否 | @@ to be translated |
+| `world` | [`handle:world`](README.md#handles) | 否 | @@ to be translated |
+| `changes` | `nbt` | 否 | @@ to be translated |
+
+## player_input
+
+@@ to be translated
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 212 | 1.21 | region | 否 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 否 | @@ to be translated |
+| `input` | `i32` | 否 | @@ to be translated |
+
+## player_use_unknown
+
+@@ to be translated
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 213 | 1.21 | region | 否 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 否 | @@ to be translated |
+| `entity_id` | `i32` | 否 | @@ to be translated |
+| `attack` | `bool` | 否 | @@ to be translated |
+| `hand` | [`enum:Hand`](types.md#hand) | 否 | @@ to be translated 可选。 |
+| `at` | `vec3` | 否 | @@ to be translated 可选。 |
 
 ## player_join_place
 
